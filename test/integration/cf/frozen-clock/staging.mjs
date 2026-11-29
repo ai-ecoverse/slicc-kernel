@@ -24,26 +24,54 @@ const name = `slicc-kernel-waits-${run}-${attempt}`;
 const key = randomBytes(24).toString('hex');
 const config = ['--config', 'test/integration/cf/cloudflare-fixture/wrangler.json'];
 const exec = promisify(execFile);
-const wrangler = (verb, args) =>
-  exec(join(REPO, 'node_modules/.bin/wrangler'), [verb, ...args, ...config], {
-    cwd: REPO,
-    env: {
-      ...env,
-      CLOUDFLARE_API_TOKEN: token,
-      CLOUDFLARE_ACCOUNT_ID: account,
-      WRANGLER_SEND_METRICS: 'false',
-    },
-    timeout: 120_000,
-  }).catch(() => {
-    throw new Error(`wrangler ${verb} failed for ${name}`);
+const deploy = (secrets) =>
+  exec(
+    join(REPO, 'node_modules/.bin/wrangler'),
+    ['deploy', '--name', name, '--secrets-file', secrets, ...config],
+    {
+      cwd: REPO,
+      env: {
+        ...env,
+        CLOUDFLARE_API_TOKEN: token,
+        CLOUDFLARE_ACCOUNT_ID: account,
+        WRANGLER_SEND_METRICS: 'false',
+      },
+      timeout: 120_000,
+    }
+  ).catch(() => {
+    throw new Error(`wrangler deploy failed for ${name}`);
   });
+
+async function removeWorker() {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${account}/workers/scripts/${name}`;
+  const headers = { authorization: `Bearer ${token}` };
+  const response = await fetch(`${url}?force=true`, {
+    method: 'DELETE',
+    headers,
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!response.ok && response.status !== 404) {
+    throw new Error(`deleting ${name} returned HTTP ${response.status}`);
+  }
+  await until(
+    async () => {
+      const settings = await fetch(`${url}/settings`, {
+        headers,
+        signal: AbortSignal.timeout(10_000),
+      });
+      return settings.status === 404;
+    },
+    { timeoutMs: 30_000, everyMs: 1000 }
+  );
+  console.log(`Deleted ${name} (verified HTTP 404)`);
+}
 
 const scratch = await mkdtemp(join(tmpdir(), 'slicc-frozen-clock-'));
 try {
   const secrets = join(scratch, 'secrets.json');
   await writeFile(secrets, JSON.stringify({ KEY: key }), { mode: 0o600 });
   try {
-    const { stdout } = await wrangler('deploy', ['--name', name, '--secrets-file', secrets]);
+    const { stdout } = await deploy(secrets);
     const origin = deployedOrigin(stdout, name);
     if (!origin) throw new Error(`missing workers.dev address for ${name}`);
     await until(
@@ -71,8 +99,7 @@ try {
     });
     process.exitCode = status ?? 1;
   } finally {
-    await wrangler('delete', [name, '--force']);
-    console.log(`Deleted ${name}`);
+    await removeWorker();
   }
 } finally {
   await rm(scratch, { recursive: true, force: true });

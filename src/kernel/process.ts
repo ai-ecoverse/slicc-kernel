@@ -292,6 +292,7 @@ export type WasmSyscall =
   | { op: 'sig-mask'; caught: number; ignored: number; defaults?: number; nocldwait?: boolean }
   | { op: 'sig-inherited' }
   | { op: 'sig-waiting'; tid: number; set: number }
+  | { op: 'sig-timeout'; timeoutMs: number }
   | { op: 'sig-info'; sig: number; tid?: number }
   | { op: 'sig-pause' }
   | SocketSyscall
@@ -483,6 +484,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'sig-mask',
   'sig-inherited',
   'sig-waiting',
+  'sig-timeout',
   'sig-info',
   'sig-pause',
   ...SOCKET_OPS,
@@ -1251,9 +1253,13 @@ export class WasmProcess {
       throw new KernelError('EINTR');
     }
     if (this.options.hasPending?.() || cancelled.aborted) throw new KernelError('EINTR');
-    if (owing) this.waiting.add(cancelled);
-    if (owing) this.blocks.get(cancelled)?.();
+    if (owing) this.block(cancelled);
     return this.cancelSignal(cancelled);
+  }
+
+  private block(cancelled: AbortSignal): void {
+    this.waiting.add(cancelled);
+    this.blocks.get(cancelled)?.();
   }
 
   private cancelSignal(cancelled: AbortSignal): AbortSignal {
@@ -2405,6 +2411,10 @@ export class WasmProcess {
         return { ok: true, kind: 'void' };
       case 'sig-waiting':
         this.setSigwaiter(req.tid, req.set);
+        return { ok: true, kind: 'void' };
+      case 'sig-timeout':
+        this.block(cancelled);
+        await selectFds(this.fds, [], [], req.timeoutMs, cancelled);
         return { ok: true, kind: 'void' };
       case 'sig-mask':
       case 'sig-inherited':

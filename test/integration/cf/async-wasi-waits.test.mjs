@@ -10,7 +10,6 @@ import {
 import { installPackage, kernelPair, shown, skip } from './async-wasi-harness.mjs';
 
 const WAIT_MS = 300;
-const SLICE_MS = 50;
 const REALTIME_STEP_MS = 1;
 const FUTEX_FLOOR = (WAIT_MS - REALTIME_STEP_MS) / 1000;
 
@@ -43,9 +42,10 @@ print(info.si_signo, time.monotonic() - t < 2)`,
 };
 
 function counting(t) {
-  const seen = { selects: 0 };
+  const seen = { selects: 0, signalWaits: 0 };
   setTestSyscallHook(({ op }) => {
     if (op === 'fd-select') seen.selects++;
+    if (op === 'sig-timeout') seen.signalWaits++;
   });
   t.after(() => setTestSyscallHook(undefined));
   return seen;
@@ -58,15 +58,16 @@ test('timed waits on the async host wait in the kernel, never on a local timer, 
   const seen = counting(t);
   for (const [name, code] of Object.entries(cases)) {
     seen.selects = 0;
+    seen.signalWaits = 0;
     const sync = shown(await pair.sync.run(['python', '-c', code], { cwd: '/' }));
-    const before = seen.selects;
+    assert.deepEqual(seen, { selects: 0, signalWaits: 0 }, name);
     const async = shown(await pair.async.run(['python', '-c', code], { cwd: '/' }));
     assert.deepEqual(async, sync, name);
     assert.equal(sync.status, 0, name);
     assert.match(sync.stdout, / True\n$/, name);
-    assert.equal(before, 0, `${name}: the sync kernel waits locally`);
-    const least = name.startsWith('sigtimedwait') ? WAIT_MS / SLICE_MS / 2 : 1;
-    assert.ok(seen.selects >= least, `${name}: ${seen.selects} kernel waits`);
+    if (name.startsWith('sigtimedwait'))
+      assert.deepEqual(seen, { selects: 0, signalWaits: 1 }, name);
+    else assert.ok(seen.selects >= 1, `${name}: ${seen.selects} kernel waits`);
   }
 });
 
@@ -92,9 +93,10 @@ test('a WASIX futex_wait and a slicc.sigwait with a timeout take their time on t
   const runs = {};
   for (const mode of ['sync', 'async']) {
     seen.selects = 0;
+    seen.signalWaits = 0;
     const r = await pair[mode].run(['timedwaits'], { cwd: '/' });
     assert.deepEqual({ status: r.status, stderr: r.stderr }, { status: 0, stderr: '' }, mode);
-    runs[mode] = { lines: parsed(r.stdout), selects: seen.selects };
+    runs[mode] = { lines: parsed(r.stdout), ...seen };
   }
   const shape = (lines) => lines.map(({ kind, errno, extra }) => [kind, errno, extra]);
   assert.deepEqual(shape(runs.async.lines), shape(runs.sync.lines));
@@ -107,5 +109,7 @@ test('a WASIX futex_wait and a slicc.sigwait with a timeout take their time on t
   );
   for (const { kind, ms } of runs.async.lines) assert.ok(ms >= FIXTURE_MS, `${kind} took ${ms} ms`);
   assert.equal(runs.sync.selects, 0);
-  assert.ok(runs.async.selects >= (ROUNDS * FIXTURE_MS) / SLICE_MS, `${runs.async.selects}`);
+  assert.equal(runs.sync.signalWaits, 0);
+  assert.equal(runs.async.selects, ROUNDS);
+  assert.equal(runs.async.signalWaits, ROUNDS);
 });

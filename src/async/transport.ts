@@ -61,7 +61,7 @@ export interface AsyncTransport {
   ): Promise<SyncFsResult>;
   wait(view: Int32Array, index: number, value: number, timeoutMs?: number): Promise<WaitResult>;
   notify(view: Int32Array, index: number): void;
-  watch(): { changed: Promise<void>; forget(): void };
+  watch(ready?: () => boolean): { changed: Promise<void>; forget(): void };
   cancel(): void;
   publish(): void;
   post(message: unknown, transfer?: Transferable[]): void;
@@ -103,6 +103,12 @@ interface Waiter {
   value: number;
   settle: (result: WaitResult) => void;
   fail: (err: Error) => void;
+}
+
+interface Watcher {
+  ready: () => boolean;
+  settle(): void;
+  fail(err: Error): void;
 }
 
 const CLOCK_BLOCKED = 0;
@@ -165,7 +171,7 @@ class Mirrors {
   private readonly early = new Map<number, MirrorUpdate>();
   private readonly settled = new Map<number, Array<() => void>>();
   readonly waiters = new Set<Waiter>();
-  private readonly watchers = new Set<Waiter>();
+  private readonly watchers = new Set<Watcher>();
 
   start(mirror: AsyncInit['mirror']): void {
     this.header.set(mirror.header.subarray(0, SAB_HEADER_I32));
@@ -214,18 +220,19 @@ class Mirrors {
     return done;
   }
 
-  watch(): { changed: Promise<void>; forget(): void } {
-    let watcher: Waiter | undefined;
-    const changed = new Promise<void>((resolve, reject) => {
-      watcher = { view: this.header, index: 0, value: 0, settle: () => resolve(), fail: reject };
-      this.watchers.add(watcher);
-    });
-    return { changed, forget: () => void (watcher && this.watchers.delete(watcher)) };
+  watch(ready = () => true): { changed: Promise<void>; forget(): void } {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const watcher = { ready, settle: resolve, fail: reject };
+    this.watchers.add(watcher);
+    return { changed: promise, forget: () => void this.watchers.delete(watcher) };
   }
 
   wake(): void {
-    for (const watcher of [...this.watchers]) watcher.settle('ok');
-    this.watchers.clear();
+    for (const watcher of this.watchers) {
+      if (!watcher.ready()) continue;
+      this.watchers.delete(watcher);
+      watcher.settle();
+    }
     for (const waiter of [...this.waiters]) {
       if (Atomics.load(waiter.view, waiter.index) === waiter.value) continue;
       this.waiters.delete(waiter);
@@ -530,8 +537,8 @@ export function createAsyncTransport(
       return mirrors.wait(view, index, value, timeoutMs);
     },
     notify: (view, index) => mirrors.notify(view, index),
-    watch() {
-      if (closedBy === undefined) return mirrors.watch();
+    watch(ready) {
+      if (closedBy === undefined) return mirrors.watch(ready);
       const changed = Promise.reject(syncError('EIO', `kernel link closed: ${closedBy}`));
       return { changed, forget: () => {} };
     },

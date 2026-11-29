@@ -11,6 +11,7 @@ export const config = {
     returnSeed('src/process/wasi/wasm-reentry.ts', 'reentered'),
     memberSeed('src/process/wasi/wasi-futex.ts', 'Futexes', 'wait'),
     memberSeed('src/process/wasi/wasi-futex.ts', 'Futexes', 'pause'),
+    typeSeed('src/process/wasi/wasi-sigmask.ts', 'SignalWait'),
   ],
   asyncCallbacks: ['Promise.then', 'Promise.catch', 'Promise.finally'],
   lostInto: ['WebAssembly.ImportValue', 'WebAssembly.ModuleImports', 'WebAssembly.Imports'],
