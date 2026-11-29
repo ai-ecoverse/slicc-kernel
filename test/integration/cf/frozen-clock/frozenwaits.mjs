@@ -15,6 +15,7 @@ export const MODES = {
   poll: 'p',
   pipe: 'f',
   rearmed: 'r',
+  trips: 'k',
 };
 
 export async function frozenwaitsWasm() {
@@ -33,7 +34,7 @@ export function measured(stamps) {
   for (const [at, text] of stamps) {
     for (const line of text.split(/\r?\n/)) {
       const fields = line.trim().split(' ');
-      if (!['a', 'c', 'b'].includes(fields[0]) || seen[fields[0]]) continue;
+      if (!['a', 'c', 'b', 'k'].includes(fields[0]) || seen[fields[0]]) continue;
       seen[fields[0]] = { at, numbers: fields.slice(1).map(Number) };
     }
   }
@@ -47,5 +48,7 @@ export function measured(stamps) {
     ownOp: op,
     errno,
     extra,
+    ...(seen.k ? { trips: seen.k.numbers } : {}),
+    stampC: seen.c.at,
   };
 }

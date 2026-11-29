@@ -31,6 +31,7 @@ test('probe #1927: timed waits after compute with no I/O on a deployed Dynamic W
       mode === MODES.pipe
         ? ['bash', '-c', `sleep 3 | frozenwaits ${mode} ${count}`]
         : ['frozenwaits', mode, String(count)];
+    await call('/kernel/syscalls', {});
     const { id } = await call('/kernel/terminal', { argv });
     const done = await until(
       async () => {
@@ -42,7 +43,16 @@ test('probe #1927: timed waits after compute with no I/O on a deployed Dynamic W
     assert.equal(done.ended.status, 0, JSON.stringify(done).slice(0, 800));
     const got = measured(done.stamps);
     assert.ok(got, JSON.stringify(done).slice(0, 800));
-    return got;
+    const { calls } = await call('/kernel/syscalls', {});
+    const { stampC, ...rest } = got;
+    const after = calls.filter(([at]) => at >= stampC);
+    return {
+      ...rest,
+      selects: after.filter(([, , op]) => op === 'fd-select').length,
+      callsAt: after
+        .map(([at, , op]) => `${op === 'fd-select' ? 's' : 'w'}${at - stampC}`)
+        .join(','),
+    };
   };
   let count = 100_000_000;
   const calibration = [];
@@ -64,11 +74,11 @@ test('probe #1927: timed waits after compute with no I/O on a deployed Dynamic W
   const lines = [
     `count ${count}; calibration ${JSON.stringify(calibration)}`,
     '',
-    '| mode | round | compute gap | compute+wait gap | wait | own compute 1 | own compute 2 | own op | errno | extra |',
-    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+    '| mode | round | compute gap | compute+wait gap | wait | own compute 1 | own compute 2 | own op | errno | extra | selects | kernel calls after c | trips |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
     ...rows.map(
       (r) =>
-        `| ${r.name} | ${r.round} | ${r.computeGap} | ${r.waitGap} | ${r.wait} | ${r.ownFirst} | ${r.ownCompute} | ${r.ownOp} | ${r.errno} | ${r.extra} |`
+        `| ${r.name} | ${r.round} | ${r.computeGap} | ${r.waitGap} | ${r.wait} | ${r.ownFirst} | ${r.ownCompute} | ${r.ownOp} | ${r.errno} | ${r.extra} | ${r.selects} | ${r.callsAt} | ${r.trips ?? ''} |`
     ),
   ];
   console.log(lines.join('\n'));

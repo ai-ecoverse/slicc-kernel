@@ -129,6 +129,10 @@ export class KernelRoutes {
     this.fetched = [];
     this.tree = new Map();
     this.next = 1;
+    this.syscalls = [];
+    globalThis[Symbol.for('slicc-kernel.test.syscall')] = ({ pid, op }) => {
+      if (op === 'fd-select' || op === 'sig-waiting') this.syscalls.push([Date.now(), pid, op]);
+    };
   }
 
   async mountTree({ target }) {
@@ -359,6 +363,8 @@ export class KernelRoutes {
         );
         return json({ made, patched: WebAssembly.instantiate.name });
       }
+      case '/kernel/syscalls':
+        return json({ calls: this.syscalls.splice(0) });
       case '/kernel/clock-reads':
         return json({ reads: this.clockReads.splice(0) });
       case '/kernel/timers':
