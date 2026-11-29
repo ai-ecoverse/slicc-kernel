@@ -21,6 +21,14 @@ export const SIG_BLOCK = 0;
 export const SIG_UNBLOCK = 1;
 export const SIG_SETMASK = 2;
 
+export type SignalWait = (timeoutMs: number, ready: () => boolean) => boolean;
+
+const signalWaits = new WeakMap<ArrayBufferLike, SignalWait>();
+
+export function registerSignalWait(buffer: ArrayBufferLike, wait: SignalWait): void {
+  signalWaits.set(buffer, wait);
+}
+
 export const kernelBits = (lo: number): number => (lo << 1) & ~UNBLOCKABLE;
 
 export const libcBits = (bits: number): number => (bits >>> 1) & ~LIBC_UNBLOCKABLE;
@@ -93,9 +101,13 @@ export class WasiSigmask {
     if (taken !== 0) Atomics.or(this.header, SAB_I_SIGNALS, taken);
   }
 
-  deliverUnblocked(): boolean {
+  private unblocked(): boolean {
     const now = Atomics.load(this.header, SAB_I_BLOCKED);
-    if ((Atomics.load(this.header, SAB_I_SIGNALS) & ~now) === 0) return false;
+    return (Atomics.load(this.header, SAB_I_SIGNALS) & ~now) !== 0;
+  }
+
+  deliverUnblocked(): boolean {
+    if (!this.unblocked()) return false;
     this.deliver();
     return true;
   }
@@ -130,12 +142,13 @@ export class WasiSigmask {
   ): number {
     const set = kernelBits(setLo | 0);
     const value = BigInt.asUintN(64, timeoutNs);
+    const wait = value === FOREVER ? undefined : signalWaits.get(this.header.buffer);
+    const timeoutMs = Number((value + NS_PER_MS - 1n) / NS_PER_MS);
     const deadline =
-      value === FOREVER
-        ? Number.POSITIVE_INFINITY
-        : performance.now() + Number((value + NS_PER_MS - 1n) / NS_PER_MS);
+      wait || value === FOREVER ? Number.POSITIVE_INFINITY : performance.now() + timeoutMs;
     publish(set);
     try {
+      if (wait) return this.timedSigwait(set, timeoutMs, wait, took, entered);
       for (;;) {
         const seen = Atomics.load(this.header, SAB_I_SIGNALS);
         const sig = this.take(set);
@@ -151,6 +164,34 @@ export class WasiSigmask {
     } finally {
       publish(0);
     }
+  }
+
+  private timedSigwait(
+    set: number,
+    timeoutMs: number,
+    wait: SignalWait,
+    took: (sig: number) => void,
+    entered: boolean
+  ): number {
+    const process = this.process ?? this.header;
+    let sig = 0;
+    const ready = () => {
+      sig ||= this.take(set);
+      return (
+        sig !== 0 ||
+        this.unblocked() ||
+        Atomics.load(process, SAB_I_KILLED) !== 0 ||
+        Atomics.load(process, SAB_I_STOP) === 1
+      );
+    };
+    const expired = !entered && !ready() && (timeoutMs === 0 || wait(timeoutMs, ready));
+    sig ||= this.take(set);
+    if (sig !== 0) {
+      took(sig);
+      return E.SUCCESS;
+    }
+    if (!entered && (this.deliverUnblocked() || this.interrupted())) return E.INTR;
+    return expired ? E.AGAIN : E.INTR;
   }
 
   private take(set: number): number {

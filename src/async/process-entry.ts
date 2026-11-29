@@ -17,6 +17,7 @@ import {
   runWasiThread,
   type TransportFactory,
 } from '../process/wasi/wasi-runtime.ts';
+import { registerSignalWait, type SignalWait } from '../process/wasi/wasi-sigmask.ts';
 import type { SabPostLike, SyncSabTransport } from '../realm/sync-sab-bridge.ts';
 import { asyncFutexes, FutexHub } from './futexes.ts';
 import { type AsyncWaiter, jspiAvailable, localWaiter, registerWaiter } from './jspi.ts';
@@ -110,6 +111,26 @@ export function kernelWaiter(
     await kernel.call({ op: 'fd-select', read: [], write: [], timeoutMs }, Infinity, KERNEL_WAIT);
     return forever || Atomics.load(view, index) !== value ? 'ok' : 'timed-out';
   };
+}
+
+export function signalWaiter(
+  transport: Pick<AsyncTransport, 'call' | 'watch' | 'cancel'>,
+  main?: Pick<AsyncTransport, 'watch'>
+): SignalWait {
+  return (async (timeoutMs: number, ready: () => boolean) => {
+    const own = transport.watch(ready);
+    const shared = main?.watch(ready);
+    try {
+      const waited = transport.call({ op: 'sig-timeout', timeoutMs }, Infinity, 'sig-timeout');
+      const result = await Promise.race([waited, own.changed, ...(shared ? [shared.changed] : [])]);
+      if (result !== undefined) return result.ok;
+      transport.cancel();
+      return false;
+    } finally {
+      own.forget();
+      shared?.forget();
+    }
+  }) as unknown as SignalWait;
 }
 
 function waitsOn(waiter: AsyncWaiter, buffer: ArrayBufferLike | undefined): void {
@@ -270,6 +291,8 @@ function running(transport: AsyncTransport, threads: ProcessThreads): Running {
   waitsOn(mirrored, transport.buffer);
   waitsOn(mirrored, transport.changes);
   waitsOn(mirrored, transport.cwds);
+  const main = threads.main === transport ? undefined : threads.main;
+  registerSignalWait(transport.buffer, signalWaiter(transport, main));
   const port: SabPostLike = {
     postMessage: (message, transfer) => transport.post(threads.outgoing(message), transfer),
   };
