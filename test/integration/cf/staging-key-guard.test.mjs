@@ -249,5 +249,6 @@ test("this shard's own environment holds no staging key, no secret it was not gi
   const key = why ? undefined : await maskedKey(env);
   const secret = why ? undefined : env[SECRET].trim();
   const places = Object.fromEntries(Object.entries(env).filter(([name]) => name !== SECRET));
+  t.diagnostic(`scanned ${Object.keys(places).length} variables of this shard`);
   assert.deepEqual(leaks(places, key, secret), []);
 });
