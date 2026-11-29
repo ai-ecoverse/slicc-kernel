@@ -452,6 +452,19 @@ A command's name is any single path component without whitespace or control char
 
 A package can also name a command that runs files by their suffix, as `binfmt_misc` does: `"slicc": { "binfmt": { ".jsh": "jsh" } }`. Executing a file that has no `#!` line and is not a wasm module, whose name ends in a mapped suffix, runs that command with the file's path as invoked and the arguments after it, as a `#!` line naming the command would; a `#!` line still wins. The longest matching suffix wins, the whole name is never a suffix (`.jsh` alone is not one), and of two packages that map one suffix, the one whose name sorts first wins, as for commands; the kernel warns once (`console.warn`) when another package maps that suffix to a different command. A suffix starts with a dot and the command must be a name the catalog resolves when the file runs.
 
+**By magic** ([binfmt_misc](https://docs.kernel.org/admin-guide/binfmt-misc.html)'s `M` type): a `binfmt` key that is a rule name (`[a-z][a-z0-9-]*`, no leading dot) maps to `{ "magic": "<hex>", "mask": "<hex>", "offset": 0, "command": "<name>", "preserveArgv0": false }`. A file that has no `#!` line and is not a wasm module, whose bytes from `offset` match `magic` under `mask` (each byte ANDed with the mask byte on both sides; `mask` defaults to all `ff` and must be as long as `magic`), runs `command` as a suffix would. `offset` plus the magic's length must be at most 128 bytes (binfmt_misc's limit); a rule that breaks any of this is ignored. Magic rules are tried before suffixes, in package order (the first package to name a rule wins it, and another package's different command for the same name is warned about, as for suffixes), and the first match wins. With `preserveArgv0: true` (binfmt_misc's `P` flag) the command gets the file's path as invoked and then the caller's `argv[0]` before the other arguments, so an emulator can hand the program the name it was run by. The read and exec permissions are those of a script. For example, an aarch64 Linux ELF (`EI_CLASS` 64-bit, little-endian, `e_type` `EXEC` or `DYN`, `e_machine` 183):
+
+```json
+{ "slicc": { "binfmt": { "elf-aarch64": {
+  "magic": "7f454c460201010000000000000000000200b700",
+  "mask": "ffffffffffffff000000000000000000feffffff",
+  "command": "linux-binfmt",
+  "preserveArgv0": true
+} } } }
+```
+
+A kernel before this ignores rule names (it reads only suffixes), so such a file stays `ENOEXEC` there.
+
 ### WASI programs
 
 A WASI program runs in a process worker of its own like an Emscripten one, against the same kernel: its descriptors, pipes, terminals and job control are the kernel's, and its files are OPFS. **Preopens**, in order:
