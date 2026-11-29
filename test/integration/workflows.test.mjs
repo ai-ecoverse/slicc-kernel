@@ -51,10 +51,7 @@ test('the pipeline picks its runners and reviews no Renovate pull request, and n
 });
 
 test('a pull request deploys the staging Worker with a token of its own', () => {
-  assert.match(
-    ci,
-    /\n {6}deploy: \|\n {8}node test\/integration\/cf\/frozen-clock\/staging\.mjs\n {8}node tools\/cf-staging\.mjs >> "\$GITHUB_STEP_SUMMARY"\n {6}deploy-secrets:/
-  );
+  assert.equal(input('deploy'), 'node tools/cf-staging.mjs >> "$GITHUB_STEP_SUMMARY"');
   assert.equal(
     input('deploy-secrets'),
     'SLICC_KERNEL_CLOUDFLARE_API_TOKEN SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID'
