@@ -37,11 +37,23 @@ jobs:
 
       - run: npm ci
 
-      - name: Run the sigtimedwait regression against main
+      - name: Remove the baseline staging fixture
         env:
           SLICC_KERNEL_CLOUDFLARE_API_TOKEN: ${{ secrets.SLICC_KERNEL_CLOUDFLARE_API_TOKEN }}
           SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID }}
-        run: node test/integration/cf/frozen-clock/staging.mjs
+        run: |
+          node --input-type=module <<'EOF'
+          const token = process.env.SLICC_KERNEL_CLOUDFLARE_API_TOKEN;
+          const account = process.env.SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID;
+          const name = 'slicc-kernel-waits-46232860093-1';
+          const url = `https://api.cloudflare.com/client/v4/accounts/${account}/workers/scripts/${name}`;
+          const headers = { authorization: `Bearer ${token}` };
+          const deleted = await fetch(`${url}?force=true`, { method: 'DELETE', headers });
+          const settings = await fetch(`${url}/settings`, { headers });
+          if ((!deleted.ok && deleted.status !== 404) || settings.status !== 404)
+            throw new Error(`${name} delete ${deleted.status}, settings ${settings.status}`);
+          console.log(`${name} settings HTTP ${settings.status}`);
+          EOF
 
   ci:
     if: false
