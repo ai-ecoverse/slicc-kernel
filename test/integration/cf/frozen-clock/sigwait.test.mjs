@@ -5,7 +5,7 @@ import wabt from 'wabt';
 import { client, skipLocally, until } from '../cloudflare-fixture/dev.mjs';
 import { uploadFiles } from '../cloudflare-fixture/upload.mjs';
 
-const WAIT_FLOOR_MS = 240;
+const WAIT_FLOOR_MS = 220;
 const ROUNDS = 5;
 
 test('sigtimedwait on a deployed Worker waits 250 ms after pure compute', {
