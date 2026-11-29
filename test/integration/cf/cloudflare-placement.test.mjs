@@ -3,7 +3,14 @@ import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { PACKAGE, timedwaitsWasm, WAIT_MS } from './async-waits/timedwaits.mjs';
-import { client, REPO, skipLocally, startDev, until } from './cloudflare-fixture/dev.mjs';
+import {
+  client,
+  deployedAt,
+  REPO,
+  skipLocally,
+  startDev,
+  until,
+} from './cloudflare-fixture/dev.mjs';
 import { uploadFiles, uploadTree } from './cloudflare-fixture/upload.mjs';
 
 const config = fileURLToPath(new URL('./cloudflare-fixture/wrangler.json', import.meta.url));
@@ -52,7 +59,7 @@ before(async () => {
     .PROCESS_SOURCE;
   if (!processHost) return;
   dev = await startDev(config, {
-    remote: { url: process.env.SLICC_CF_FIXTURE_URL, key: process.env.SLICC_CF_FIXTURE_KEY },
+    remote: await deployedAt(process.env.SLICC_CF_FIXTURE_URL),
   });
 });
 

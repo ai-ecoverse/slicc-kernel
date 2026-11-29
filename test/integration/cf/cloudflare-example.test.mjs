@@ -39,7 +39,7 @@ before(async () => {
   const sources = await import(join(REPO, 'dist/cloudflare-sources.js')).catch(() => ({}));
   processHost = sources.PROCESS_SOURCE;
   state = await mkdtemp(join(tmpdir(), 'slicc-cf-example-'));
-  dev = await startDev(config, { remote, persist: join(state, 'state') });
+  dev = await startDev(config, { remote, persist: join(state, 'state'), plainKey: true });
 });
 
 after(async () => {
@@ -72,7 +72,7 @@ describe('the example Worker', { concurrency: false }, () => {
     assert.equal(again.cold, false);
     if (remote.url) return;
     await dev.stop();
-    dev = await startDev(config, { persist: join(state, 'state') });
+    dev = await startDev(config, { persist: join(state, 'state'), plainKey: true });
     if (skipLocally(t, dev.skip)) return;
     const restarted = await (await request(dev, '/boot')).json();
     assert.equal(restarted.cold, true);

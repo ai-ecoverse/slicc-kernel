@@ -2,7 +2,14 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { client, REPO, skipLocally, startDev, until } from './cloudflare-fixture/dev.mjs';
+import {
+  client,
+  deployedAt,
+  REPO,
+  skipLocally,
+  startDev,
+  until,
+} from './cloudflare-fixture/dev.mjs';
 import { uploadTree } from './cloudflare-fixture/upload.mjs';
 import { printfOf } from './message-wasm.mjs';
 
@@ -44,7 +51,7 @@ before(async () => {
     .PROCESS_SOURCE;
   if (!processHost) return;
   dev = await startDev(config, {
-    remote: { url: process.env.SLICC_CF_FIXTURE_URL, key: process.env.SLICC_CF_FIXTURE_KEY },
+    remote: await deployedAt(process.env.SLICC_CF_FIXTURE_URL),
   });
   if (dev.skip) return;
   call = client(dev);

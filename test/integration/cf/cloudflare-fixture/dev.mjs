@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { maskedKey, stagingKey } from '../../../../tools/staging-key.mjs';
 
 export const REPO = fileURLToPath(new URL('../../../../', import.meta.url));
 
@@ -56,7 +57,20 @@ async function reaped(group, { graceMs = 5000, timeoutMs = 10_000 } = {}) {
   }
 }
 
-export async function startDev(config, { timeoutMs = 90_000, remote, persist } = {}) {
+async function access(dir, plainKey) {
+  if (plainKey) {
+    const key = crypto.randomUUID();
+    return { key, vars: ['--var', `KEY:${key}`] };
+  }
+  const secret = `${crypto.randomUUID()}${crypto.randomUUID()}`;
+  const run = String(Date.now());
+  const file = join(dir, 'staging.env');
+  await writeFile(file, `KEY_SECRET=${secret}\n`, { mode: 0o600 });
+  const key = await stagingKey(secret, run);
+  return { key, secret, run, vars: ['--env-file', file, '--var', `RUN:${run}`] };
+}
+
+export async function startDev(config, { timeoutMs = 90_000, remote, persist, plainKey } = {}) {
   if (remote?.url && remote?.key) {
     return {
       url: remote.url,
@@ -72,7 +86,7 @@ export async function startDev(config, { timeoutMs = 90_000, remote, persist } =
     return { skip: 'wrangler is not installed; run npm install' };
   }
   const dir = await mkdtemp(join(tmpdir(), 'slicc-cf-'));
-  const key = crypto.randomUUID();
+  const { vars, ...keyed } = await access(dir, plainKey);
   const child = spawn(
     join(REPO, 'node_modules/.bin/wrangler'),
     [
@@ -87,8 +101,7 @@ export async function startDev(config, { timeoutMs = 90_000, remote, persist } =
       '0',
       '--persist-to',
       persist ?? join(dir, 'state'),
-      '--var',
-      `KEY:${key}`,
+      ...vars,
       '--show-interactive-dev-session=false',
     ],
     {
@@ -133,7 +146,7 @@ export async function startDev(config, { timeoutMs = 90_000, remote, persist } =
     if (url) {
       try {
         await fetch(`${url}/ready`);
-        return { url, key, stop, log: () => log, fetch };
+        return { url, ...keyed, stop, log: () => log, fetch };
       } catch {}
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
@@ -141,6 +154,10 @@ export async function startDev(config, { timeoutMs = 90_000, remote, persist } =
   const why = ended ?? `it was not ready in ${timeoutMs} ms`;
   await stop();
   return { skip: `wrangler dev did not start, ${why}:\n${log.split('\n').slice(-20).join('\n')}` };
+}
+
+export async function deployedAt(url, env = process.env) {
+  return url ? { url, key: await maskedKey(env) } : {};
 }
 
 export function client({ url, key }, scope = crypto.randomUUID()) {

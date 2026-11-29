@@ -2,7 +2,14 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { client, REPO, skipLocally, startDev, until } from './cloudflare-fixture/dev.mjs';
+import {
+  client,
+  deployedAt,
+  REPO,
+  skipLocally,
+  startDev,
+  until,
+} from './cloudflare-fixture/dev.mjs';
 import { uploadTree } from './cloudflare-fixture/upload.mjs';
 
 const config = fileURLToPath(new URL('./cloudflare-fixture/wrangler.json', import.meta.url));
@@ -16,7 +23,7 @@ before(async () => {
     .PROCESS_SOURCE;
   if (!processHost) return;
   dev = await startDev(config, {
-    remote: { url: process.env.SLICC_CF_FIXTURE_URL, key: process.env.SLICC_CF_FIXTURE_KEY },
+    remote: await deployedAt(process.env.SLICC_CF_FIXTURE_URL),
   });
 });
 

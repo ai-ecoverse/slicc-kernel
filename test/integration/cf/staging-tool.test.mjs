@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
+  answers,
+  childEnv,
   deployedOrigin,
   fixtureName,
   main,
@@ -16,6 +18,8 @@ import {
   sweep,
   workerName,
 } from '../../../tools/cf-staging.mjs';
+import { SECRET, stagingKey } from '../../../tools/staging-key.mjs';
+import { fakeCloudflare } from './staging-cloud.mjs';
 
 test('a pull request ref names its staging Worker, and nothing else does', () => {
   assert.equal(pullRequestOf('refs/pull/1815/merge'), 1815);
@@ -30,30 +34,26 @@ test('the address comes from what wrangler deploy printed for that Worker', () =
   const printed = `Uploaded ${name} (5 sec)\n  https://${name}.some-account.workers.dev\nCurrent Version ID: x`;
   assert.equal(deployedOrigin(printed, name), `https://${name}.some-account.workers.dev`);
   assert.equal(deployedOrigin(printed, workerName(70)), undefined);
-  assert.equal(stagingUrl('https://w.a.workers.dev', 'k'), 'https://w.a.workers.dev/?key=k');
+  assert.equal(stagingUrl('https://w.a.workers.dev'), 'https://w.a.workers.dev/');
   assert.equal(fixtureName(7), `${PREFIX}7-waits`);
-  const both = new URL(stagingUrl('https://w.a.workers.dev', 'k', 'https://f.a.workers.dev'));
+  const both = new URL(stagingUrl('https://w.a.workers.dev', 'https://f.a.workers.dev'));
   assert.equal(both.origin, 'https://w.a.workers.dev');
-  assert.equal(both.searchParams.get('key'), 'k');
+  assert.deepEqual([...both.searchParams.keys()], ['fixture']);
   assert.equal(both.searchParams.get('fixture'), 'https://f.a.workers.dev');
 });
 
-function fakeWrangler({ silent = [] } = {}) {
-  const calls = [];
-  const run = async (args, env, input) => {
-    calls.push({ args, env, input });
-    const name = args[args.indexOf('--name') + 1];
-    if (args[0] !== 'deploy' || silent.includes(name)) return 'Uploaded\n';
-    return `Uploaded ${name}\n  https://${name}.acct.workers.dev\nCurrent Version ID: x\n`;
-  };
-  return { run, calls };
-}
+const RUN = '24681357';
+const FAKE = `fake-staging-secret-${'s'.repeat(24)}`;
+const PULL = {
+  GITHUB_REF: 'refs/pull/7/merge',
+  GITHUB_RUN_ID: RUN,
+  SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID: 'acct',
+  [SECRET]: FAKE,
+};
 
-const PULL = { GITHUB_REF: 'refs/pull/7/merge', SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID: 'acct' };
-
-test('a pull request deploys the example and the frozen-clock fixture with one key, and hands both in one address', async () => {
-  const { run, calls } = fakeWrangler();
-  const result = await staging(PULL, true, run);
+test('a pull request deploys the example and the frozen-clock fixture with the run and the staging secret, and hands out both origins without a key', async () => {
+  const { run, calls, probe } = fakeCloudflare();
+  const result = await staging({ ...PULL, [SECRET]: `${FAKE}\n` }, true, run, probe);
   const example = workerName(7);
   const fixture = fixtureName(7);
   assert.deepEqual(
@@ -70,25 +70,30 @@ test('a pull request deploys the example and the frozen-clock fixture with one k
     ]
   );
   for (const { args } of calls.filter(({ args }) => args[0] === 'deploy')) {
-    assert.equal(args.at(-1), `EXPIRES:${result.expires}`);
+    assert.deepEqual(args.slice(-4), ['--var', `EXPIRES:${result.expires}`, '--var', `RUN:${RUN}`]);
   }
-  const [, first, , second] = calls;
-  assert.match(first.input, /^[0-9a-f]{48}$/);
-  assert.equal(second.input, first.input);
-  assert.deepEqual(first.env, { CLOUDFLARE_ACCOUNT_ID: 'acct' });
+  const key = await stagingKey(FAKE, RUN);
+  for (const { args, env, input } of calls) {
+    assert.ok(!JSON.stringify(args).includes(FAKE) && !JSON.stringify(args).includes(key));
+    assert.deepEqual(env, { CLOUDFLARE_ACCOUNT_ID: 'acct' });
+    assert.equal(input, args[0] === 'secret' ? FAKE : undefined);
+    if (args[0] === 'secret') assert.equal(args[2], 'KEY_SECRET');
+  }
   const url = new URL(result.url);
   assert.equal(url.origin, `https://${example}.acct.workers.dev`);
-  assert.equal(url.searchParams.get('key'), first.input);
+  assert.deepEqual([...url.searchParams.keys()], ['fixture']);
   assert.equal(url.searchParams.get('fixture'), `https://${fixture}.acct.workers.dev`);
+  assert.equal(result.answered, true);
   assert.deepEqual(result.fixture, {
     name: fixture,
     origin: `https://${fixture}.acct.workers.dev`,
+    answered: true,
   });
 });
 
 test('a fixture that does not deploy leaves the example staged and its address without a fixture', async () => {
-  const { run } = fakeWrangler({ silent: [fixtureName(7)] });
-  const result = await staging(PULL, true, run);
+  const { run, probe } = fakeCloudflare({ silent: [fixtureName(7)] });
+  const result = await staging(PULL, true, run, probe);
   assert.equal(new URL(result.url).searchParams.get('fixture'), null);
   assert.equal(result.fixture.origin, undefined);
   assert.match(result.fixture.failed, /printed no workers\.dev address for .*-waits$/);
@@ -101,23 +106,40 @@ test('the deploy step writes the address to its output and names both Workers in
   t.mock.method(console, 'log', (line) => lines.push(line));
   t.mock.method(console, 'error', (line) => lines.push(line));
   const output = join(dir, 'output');
-  await main(['--wrangler-login'], { ...PULL, GITHUB_OUTPUT: output }, fakeWrangler().run);
+  const staged = (options) => {
+    const { run, probe } = fakeCloudflare(options);
+    return [run, probe];
+  };
+  await main(['--wrangler-login'], { ...PULL, GITHUB_OUTPUT: output }, ...staged());
   const written = (await readFile(output, 'utf8')).match(/^url=(\S+)\n$/)?.[1];
   assert.equal(
     new URL(written).searchParams.get('fixture'),
     `https://${fixtureName(7)}.acct.workers.dev`
   );
+  assert.equal(lines.length, 2);
   assert.match(lines[0], new RegExp(`^Staging Worker \`${workerName(7)}\` at `));
   assert.match(lines[1], new RegExp(`^Frozen-clock fixture \`${fixtureName(7)}\` at https://`));
   lines.length = 0;
-  const silent = fakeWrangler({ silent: [fixtureName(7)] }).run;
-  await main(['--wrangler-login'], { ...PULL, GITHUB_OUTPUT: output }, silent);
+  const silent = staged({ silent: [fixtureName(7)] });
+  await main(['--wrangler-login'], { ...PULL, GITHUB_OUTPUT: output }, ...silent);
   assert.match(
     lines[1],
     /^::warning title=Staging::no frozen-clock fixture: wrangler deploy printed/
   );
   lines.length = 0;
-  await main(['--wrangler-login'], PULL, fakeWrangler({ silent: [workerName(7)] }).run);
+  const deaf = staged({ deaf: [workerName(7), fixtureName(7)] });
+  await main(['--wrangler-login'], { ...PULL, GITHUB_OUTPUT: output }, ...deaf);
+  assert.equal(lines.length, 4);
+  assert.equal(
+    lines[1],
+    `::warning title=Staging::${workerName(7)} does not answer the run's staging key`
+  );
+  assert.equal(
+    lines[3],
+    `::warning title=Staging::${fixtureName(7)} does not answer the run's staging key`
+  );
+  lines.length = 0;
+  await main(['--wrangler-login'], PULL, ...staged({ silent: [workerName(7)] }));
   assert.deepEqual(lines, [
     `::warning title=Staging::wrangler deploy printed no workers.dev address for ${workerName(7)}`,
     `No staging Worker: the deploy failed: wrangler deploy printed no workers.dev address for ${workerName(7)}.`,
@@ -140,13 +162,62 @@ test('only staging Workers of other pull requests, deployed longer ago than they
   assert.deepEqual(staleWorkers(scripts, `${PREFIX}3`, now), [`${PREFIX}1`, fixtureName(1)]);
 });
 
-test('without a token, or outside a pull request, nothing is deployed', async () => {
+test('without a token, outside a pull request, or without a staging secret of its own, nothing is deployed', async () => {
   assert.match(
     (await staging({ GITHUB_REF: 'refs/pull/1/merge' })).skipped,
     /API_TOKEN is not set/
   );
   const env = { SLICC_KERNEL_CLOUDFLARE_API_TOKEN: 'x', GITHUB_REF: 'refs/heads/main' };
   assert.match((await staging(env)).skipped, /not a pull request/);
+  const token = `cloudflare-token-${'t'.repeat(32)}`;
+  for (const [given, why] of [
+    [{ [SECRET]: undefined }, `${SECRET} is not set`],
+    [{ [SECRET]: ' \n' }, `${SECRET} is not set`],
+    [{ [SECRET]: 'short' }, `${SECRET} is shorter than 32 characters`],
+    [
+      { [SECRET]: token, SLICC_KERNEL_CLOUDFLARE_API_TOKEN: token },
+      `${SECRET} must be a secret of its own, not the Cloudflare token`,
+    ],
+    [{ GITHUB_RUN_ID: undefined }, 'GITHUB_RUN_ID is not set'],
+  ]) {
+    const { run, calls } = fakeCloudflare();
+    assert.deepEqual(await staging({ ...PULL, ...given }, true, run), { skipped: why });
+    assert.deepEqual(calls, []);
+  }
+});
+
+test("the probe waits for a Worker that refuses no key and takes the run's, and gives up on one that never does", async () => {
+  const seen = [];
+  const answer = (statuses) => async (url, init) => {
+    seen.push([url, init.headers['x-slicc-key'] ?? '']);
+    const status = statuses.shift();
+    if (status === undefined) throw new Error('unreachable');
+    return new Response('x', { status });
+  };
+  assert.equal(
+    await answers('https://w', 'k', { call: answer([404, 404, 403, 404]), pauseMs: 0 }),
+    true
+  );
+  assert.deepEqual(seen, [
+    ['https://w/ready', ''],
+    ['https://w/ready', 'k'],
+    ['https://w/ready', ''],
+    ['https://w/ready', 'k'],
+  ]);
+  for (const statuses of [[403, 403], [403, 410], [403], []]) {
+    assert.equal(await answers('https://w', 'k', { call: answer(statuses), tries: 1 }), false);
+  }
+});
+
+test('wrangler runs without the staging secret in its environment', () => {
+  const env = childEnv({ PATH: '/bin', [SECRET]: FAKE }, { CLOUDFLARE_ACCOUNT_ID: 'acct' });
+  assert.deepEqual(env, {
+    PATH: '/bin',
+    CLOUDFLARE_ACCOUNT_ID: 'acct',
+    WRANGLER_SEND_METRICS: 'false',
+    NO_COLOR: '1',
+    CI: '1',
+  });
 });
 
 test('the sweep deletes every expired staging Worker through the API, and reports one it could not', async () => {

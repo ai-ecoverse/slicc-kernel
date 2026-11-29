@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { HEADER, maskedKey, SECRET, unusable } from './staging-key.mjs';
 
 const REPO = fileURLToPath(new URL('..', import.meta.url));
 const CONFIG = 'examples/cloudflare-computer/wrangler.json';
@@ -37,18 +37,44 @@ export function staleWorkers(scripts, keep, now = Date.now()) {
     .map((script) => script.id);
 }
 
-export function stagingUrl(origin, key, fixture) {
+export function stagingUrl(origin, fixture) {
   const url = new URL(`${origin}/`);
-  url.searchParams.set('key', key);
   if (fixture) url.searchParams.set('fixture', fixture);
   return url.href;
 }
 
-function wrangler(args, env, input) {
+async function status(call, url, headers) {
+  return call(url, { headers, signal: AbortSignal.timeout(10_000) }).then(
+    async (response) => {
+      await response.body?.cancel();
+      return response.status;
+    },
+    () => undefined
+  );
+}
+
+export async function answers(origin, key, { call = fetch, tries = 12, pauseMs = 5000 } = {}) {
+  const url = `${origin}/ready`;
+  for (let left = tries; left > 0; left--) {
+    const refused = await status(call, url, {});
+    const allowed = await status(call, url, { [HEADER]: key });
+    if (refused === 403 && allowed !== undefined && allowed !== 403 && allowed !== 410) return true;
+    if (left > 1) await new Promise((resolve) => setTimeout(resolve, pauseMs));
+  }
+  return false;
+}
+
+export function childEnv(inherited, extra) {
+  const env = { ...inherited, ...extra, WRANGLER_SEND_METRICS: 'false', NO_COLOR: '1', CI: '1' };
+  delete env[SECRET];
+  return env;
+}
+
+export function wrangler(args, env, input) {
   return new Promise((resolve, reject) => {
     const child = spawn(`${REPO}node_modules/.bin/wrangler`, args, {
       cwd: REPO,
-      env: { ...process.env, ...env, WRANGLER_SEND_METRICS: 'false', NO_COLOR: '1', CI: '1' },
+      env: childEnv(process.env, env),
       stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     });
     let output = '';
@@ -109,22 +135,29 @@ export async function sweep(token, account, keep, call = fetch) {
   return { gone, kept };
 }
 
-async function deployed(run, config, name, expires, auth, key) {
+async function deployed(run, config, name, { expires, runId, auth, secret }) {
+  const vars = ['--var', `EXPIRES:${expires}`, '--var', `RUN:${runId}`];
   const printed = await retried(() =>
-    run(['deploy', '--config', config, '--name', name, '--var', `EXPIRES:${expires}`], auth)
+    run(['deploy', '--config', config, '--name', name, ...vars], auth)
   );
   const origin = deployedOrigin(printed, name);
   if (!origin) throw new Error(`wrangler deploy printed no workers.dev address for ${name}`);
-  await retried(() => run(['secret', 'put', 'KEY', '--config', config, '--name', name], auth, key));
+  const put = ['secret', 'put', 'KEY_SECRET', '--config', config, '--name', name];
+  await retried(() => run(put, auth, secret));
   return origin;
 }
 
-export async function staging(env = process.env, login = false, run = wrangler) {
+export async function staging(env = process.env, login = false, run = wrangler, probe = {}) {
   const token = env.SLICC_KERNEL_CLOUDFLARE_API_TOKEN;
   if (!token && !login) return { skipped: 'SLICC_KERNEL_CLOUDFLARE_API_TOKEN is not set' };
   const pr = pullRequestOf(env.GITHUB_REF);
   if (pr === undefined) return { skipped: `${env.GITHUB_REF || 'this run'} is not a pull request` };
   if (!existsSync(`${REPO}dist/cloudflare.js`)) return { skipped: 'dist/cloudflare.js is missing' };
+  const unfit = unusable(env);
+  if (unfit) return { skipped: unfit };
+  const key = await maskedKey(env);
+  const secret = env[SECRET].trim();
+  const runId = env.GITHUB_RUN_ID;
   const name = workerName(pr);
   const account = token
     ? await accountOf(token, env.SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID)
@@ -134,28 +167,31 @@ export async function staging(env = process.env, login = false, run = wrangler) 
     ...(account ? { CLOUDFLARE_ACCOUNT_ID: account } : {}),
   };
   const expires = Date.now() + LIFETIME_MS;
-  const key = randomBytes(24).toString('hex');
-  const origin = await deployed(run, CONFIG, name, expires, auth, key);
+  const given = { expires, runId, auth, secret };
+  const origin = await deployed(run, CONFIG, name, given);
   const waits = fixtureName(pr);
-  const fixture = await deployed(run, FIXTURE, waits, expires, auth, key).then(
+  const fixture = await deployed(run, FIXTURE, waits, given).then(
     (at) => ({ name: waits, origin: at }),
     (error) => ({ name: waits, failed: error.message })
   );
+  const answered = await answers(origin, key, probe);
+  if (fixture.origin) fixture.answered = await answers(fixture.origin, key, probe);
   const none = { gone: [], kept: [] };
   const swept =
     token && account
       ? await sweep(token, account, name).catch((error) => ({ gone: [], kept: [error.message] }))
       : none;
-  return { name, origin, url: stagingUrl(origin, key, fixture.origin), expires, fixture, swept };
+  const url = stagingUrl(origin, fixture.origin);
+  return { name, origin, url, answered, expires, fixture, swept };
 }
 
 const headline = (message) => String(message).split('\n')[0];
 
-export async function main(argv = process.argv, env = process.env, run = wrangler) {
+export async function main(argv = process.argv, env = process.env, run = wrangler, probe = {}) {
   const login = argv.includes('--wrangler-login');
   let result;
   try {
-    result = await staging(env, login, run);
+    result = await staging(env, login, run, probe);
   } catch (error) {
     result = { skipped: `the deploy failed: ${error.message}` };
     console.error(`::warning title=Staging::${headline(error.message)}`);
@@ -169,8 +205,16 @@ export async function main(argv = process.argv, env = process.env, run = wrangle
   const until = new Date(result.expires).toISOString();
   console.log(`Staging Worker \`${result.name}\` at ${result.origin}, until ${until}.`);
   const { fixture } = result;
+  if (!result.answered) {
+    console.error(`::warning title=Staging::${result.name} does not answer the run's staging key`);
+  }
   if (fixture.origin) {
     console.log(`Frozen-clock fixture \`${fixture.name}\` at ${fixture.origin}, until ${until}.`);
+    if (!fixture.answered) {
+      console.error(
+        `::warning title=Staging::${fixture.name} does not answer the run's staging key`
+      );
+    }
   } else {
     console.error(`::warning title=Staging::no frozen-clock fixture: ${headline(fixture.failed)}`);
   }

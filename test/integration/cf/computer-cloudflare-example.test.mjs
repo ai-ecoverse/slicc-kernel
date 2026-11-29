@@ -4,13 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { skipLocally, startDev } from './cloudflare-fixture/dev.mjs';
+import { stagingKey } from '../../../tools/staging-key.mjs';
+import { deployedAt, skipLocally, startDev } from './cloudflare-fixture/dev.mjs';
 import { messageWasm, printfOf } from './message-wasm.mjs';
 
 const config = fileURLToPath(
   new URL('../../../examples/cloudflare-computer/wrangler.json', import.meta.url)
 );
-const remote = { url: process.env.SLICC_CF_COMPUTER_URL, key: process.env.SLICC_CF_COMPUTER_KEY };
+const remote = await deployedAt(process.env.SLICC_CF_COMPUTER_URL);
 const computer = `test-${crypto.randomUUID()}`;
 let state;
 let dev;
@@ -84,6 +85,12 @@ const skipped = (t) => skipLocally(t, dev?.skip);
 describe('the Computer example Worker', { concurrency: false }, () => {
   test('every route is behind the key', async (t) => {
     if (skipped(t)) return;
+    const others = remote.url
+      ? []
+      : [
+          await stagingKey(dev.secret, String(Number(dev.run) + 1)),
+          await stagingKey(`${dev.secret}x`, dev.run),
+        ];
     for (const [method, path] of [
       ['GET', '/boot'],
       ['GET', '/file?path=/workspace/x'],
@@ -94,9 +101,30 @@ describe('the Computer example Worker', { concurrency: false }, () => {
       ['POST', '/abort'],
       ['GET', '/nowhere'],
     ]) {
-      assert.equal((await call(method, path, undefined, { key: '' })).status, 403, path);
-      assert.equal((await call(method, path, undefined, { key: 'wrong' })).status, 403, path);
+      for (const key of ['', 'wrong', ...others]) {
+        const response = await call(method, path, undefined, { key });
+        assert.equal(response.status, 403, path);
+        assert.equal(await response.text(), 'forbidden\n', path);
+      }
+      if (remote.url) continue;
+      const inUrl = await call(method, path, undefined, { key: '', query: `&key=${dev.key}` });
+      assert.equal(inUrl.status, 403, `${path} with the key in its URL`);
+      await inUrl.body?.cancel();
     }
+  });
+
+  test("the run's key opens it as a Bearer or an x-slicc-key header, and its log holds neither the key nor the secret", async (t) => {
+    if (skipped(t)) return;
+    const bearer = await call('GET', '/nowhere');
+    assert.equal(bearer.status, 404, await bearer.text());
+    const header = await dev.fetch(`${dev.url}/nowhere?computer=${computer}`, {
+      headers: { 'x-slicc-key': dev.key },
+    });
+    assert.equal(header.status, 404, await header.text());
+    if (remote.url) return;
+    const log = dev.log();
+    assert.ok(!log.includes(dev.secret), 'the wrangler dev log holds the secret');
+    assert.ok(!log.includes(dev.key), 'the wrangler dev log holds the key');
   });
 
   test('boots cold, installs bash and coreutils, and runs the first command', async (t) => {
