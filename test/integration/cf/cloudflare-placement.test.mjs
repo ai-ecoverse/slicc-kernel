@@ -197,10 +197,8 @@ describe('sleeping in a Dynamic Worker', { concurrency: false }, () => {
     const rounds = Number(process.env.SLICC_CF_SLEEP_ROUNDS ?? 1);
     const gaps = [];
     const totals = [];
-    const waits = [];
     const reported = [];
     for (let round = 0; round < rounds; round++) {
-      await call('/kernel/clock-reads', {});
       const started = performance.now();
       const { id } = await call('/kernel/terminal', { argv: ['timedwaits'] });
       const done = await until(
@@ -227,22 +225,17 @@ describe('sleeping in a Dynamic Worker', { concurrency: false }, () => {
       }
       assert.equal(lines.length, 8, done.out);
       for (let i = 1; i < lines.length; i++) gaps.push(lines[i][0] - lines[i - 1][0]);
-      if (clock) {
-        const { reads } = await call('/kernel/clock-reads', {});
-        waits.push(...waitsOf(reads, done.stamps, /^(futex|sigwait) /));
-      }
     }
     t.diagnostic(
       `totals ${totals.join(' ')} ms; gaps ${Math.min(...gaps)}..${Math.max(...gaps)} ms; reported ${Math.min(...reported)}..${Math.max(...reported)} ms`
     );
-    if (clock) t.diagnostic(`kernel waits ${Math.min(...waits)}..${Math.max(...waits)} ms`);
     for (const total of totals)
       assert.ok(total >= 8 * (WAIT_MS - EARLY_MS), `a round took ${total} ms`);
     for (const ms of reported) {
       assert.ok(ms >= WAIT_MS - EARLY_MS, `a wait of ${ms} ms`);
     }
-    for (const wait of clock ? waits : gaps) {
-      assert.ok(wait >= WAIT_MS - EARLY_MS, `a wait of ${wait} ms`);
+    for (const gap of gaps) {
+      assert.ok(gap >= WAIT_MS - EARLY_MS, `a gap of ${gap} ms`);
     }
   });
 });
