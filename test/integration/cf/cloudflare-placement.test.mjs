@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { PACKAGE, timedwaitsWasm, WAIT_MS } from './async-waits/timedwaits.mjs';
-import { client, REPO, startDev, until } from './cloudflare-fixture/dev.mjs';
+import { client, REPO, skipLocally, startDev, until } from './cloudflare-fixture/dev.mjs';
 import { uploadFiles, uploadTree } from './cloudflare-fixture/upload.mjs';
 
 const config = fileURLToPath(new URL('./cloudflare-fixture/wrangler.json', import.meta.url));
@@ -60,11 +60,8 @@ after(async () => {
   await dev?.stop?.();
 });
 
-const skipped = (t) => {
-  const why = processHost ? dev.skip : 'dist/async-process.js is not built yet (workstream B2)';
-  if (why) t.skip(why);
-  return Boolean(why);
-};
+const skipped = (t) =>
+  skipLocally(t, processHost ? dev.skip : 'dist/async-process.js is not built yet (workstream B2)');
 
 describe('placing processes by isolate memory', { concurrency: false }, () => {
   test('10- and 16-stage pipelines spread over isolates of one image', async (t) => {

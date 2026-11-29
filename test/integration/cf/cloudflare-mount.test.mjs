@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { client, REPO, startDev } from './cloudflare-fixture/dev.mjs';
+import { client, REPO, skipLocally, startDev } from './cloudflare-fixture/dev.mjs';
 import { uploadTree } from './cloudflare-fixture/upload.mjs';
 
 const config = fileURLToPath(new URL('./cloudflare-fixture/wrangler.json', import.meta.url));
@@ -38,11 +38,8 @@ after(async () => {
   await dev?.stop?.();
 });
 
-const skipped = (t) => {
-  const why = processHost ? dev.skip : 'dist/async-process.js is not built yet (workstream B2)';
-  if (why) t.skip(why);
-  return Boolean(why);
-};
+const skipped = (t) =>
+  skipLocally(t, processHost ? dev.skip : 'dist/async-process.js is not built yet (workstream B2)');
 
 describe('a file system the Durable Object serves itself', { concurrency: false }, () => {
   test('nothing runs before the mount: the root has no packages', async (t) => {

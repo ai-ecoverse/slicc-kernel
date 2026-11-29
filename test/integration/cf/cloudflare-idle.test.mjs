@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { client, REPO, startDev, until } from './cloudflare-fixture/dev.mjs';
+import { client, REPO, skipLocally, startDev, until } from './cloudflare-fixture/dev.mjs';
 import { uploadTree } from './cloudflare-fixture/upload.mjs';
 
 const config = fileURLToPath(new URL('./cloudflare-fixture/wrangler.json', import.meta.url));
@@ -25,8 +25,7 @@ after(async () => {
 });
 
 test('a kernel with no process running leaves no timer pending, so its Durable Object can go idle', async (t) => {
-  const why = processHost ? dev.skip : 'dist/async-process.js is not built';
-  if (why) return t.skip(why);
+  if (skipLocally(t, processHost ? dev.skip : 'dist/async-process.js is not built')) return;
   const call = client(dev);
   assert.equal((await call('/kernel/boot', { persist: true })).status, 200);
   for (const name of ['wasm-bash', 'wasm-coreutils']) {

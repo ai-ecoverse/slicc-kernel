@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import wabtInit from 'wabt';
-import { client, startDev, until } from './cloudflare-fixture/dev.mjs';
+import { client, skipLocally, startDev, until } from './cloudflare-fixture/dev.mjs';
 
 const WAT = `(module
  (import "env" "sys" (func $sys (param i32) (result i32)))
@@ -53,11 +53,7 @@ after(async () => {
   await dev?.stop?.();
 });
 
-const skipped = (t) => {
-  if (!dev?.skip) return false;
-  t.skip(dev.skip);
-  return true;
-};
+const skipped = (t) => skipLocally(t, dev?.skip);
 
 const RUN = crypto.randomUUID().slice(0, 8);
 

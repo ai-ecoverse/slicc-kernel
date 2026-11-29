@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,15 +28,32 @@ function noteRetry(err, { url, method, attempt }) {
   );
 }
 
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
+function readyUrl(log) {
+  return log.match(/Ready on \S*?(http:\/\/127\.0\.0\.1:\d+)/)?.[1];
+}
+
+export function skipLocally(t, why) {
+  if (!why) return false;
+  if (process.env.CI) throw new Error(why);
+  t.skip(why);
+  return true;
+}
+
+function signal(group, name) {
+  try {
+    process.kill(-group, name);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function reaped(group, { graceMs = 5000, timeoutMs = 10_000 } = {}) {
+  const started = Date.now();
+  while (signal(group, 0) && Date.now() - started < timeoutMs) {
+    if (Date.now() - started >= graceMs) signal(group, 'SIGKILL');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
 }
 
 export async function startDev(config, { timeoutMs = 90_000, remote, persist } = {}) {
@@ -56,8 +72,6 @@ export async function startDev(config, { timeoutMs = 90_000, remote, persist } =
     return { skip: 'wrangler is not installed; run npm install' };
   }
   const dir = await mkdtemp(join(tmpdir(), 'slicc-cf-'));
-  const port = await freePort();
-  const inspector = await freePort();
   const key = crypto.randomUUID();
   const child = spawn(
     join(REPO, 'node_modules/.bin/wrangler'),
@@ -68,9 +82,9 @@ export async function startDev(config, { timeoutMs = 90_000, remote, persist } =
       '--ip',
       '127.0.0.1',
       '--port',
-      String(port),
+      '0',
       '--inspector-port',
-      String(inspector),
+      '0',
       '--persist-to',
       persist ?? join(dir, 'state'),
       '--var',
@@ -90,28 +104,33 @@ export async function startDev(config, { timeoutMs = 90_000, remote, persist } =
   };
   child.stdout.on('data', gather);
   child.stderr.on('data', gather);
-  const exited = new Promise((resolve) => child.once('exit', resolve));
-  const stop = async () => {
-    try {
-      process.kill(-child.pid, 'SIGTERM');
-    } catch {}
-    const timer = setTimeout(() => {
-      try {
-        process.kill(-child.pid, 'SIGKILL');
-      } catch {}
-    }, 5000);
+  const exited = new Promise((resolve) =>
+    child.once('exit', (code, cause) => resolve(cause ?? code))
+  );
+  const reap = () => signal(child.pid, 'SIGKILL');
+  process.once('exit', reap);
+  let stopping;
+  const halt = async () => {
+    signal(child.pid, 'SIGTERM');
+    const timer = setTimeout(() => signal(child.pid, 'SIGKILL'), 5000);
     await exited;
     clearTimeout(timer);
+    await reaped(child.pid);
+    process.off('exit', reap);
     await rm(dir, { recursive: true, force: true });
   };
-  const url = `http://127.0.0.1:${port}`;
+  const stop = () => {
+    stopping ??= halt();
+    return stopping;
+  };
   const deadline = Date.now() + timeoutMs;
-  let ended = false;
-  void exited.then(() => {
-    ended = true;
+  let ended;
+  void exited.then((why) => {
+    ended = `it exited (${why})`;
   });
   while (Date.now() < deadline && !ended) {
-    if (log.includes('Ready on')) {
+    const url = readyUrl(log);
+    if (url) {
       try {
         await fetch(`${url}/ready`);
         return { url, key, stop, log: () => log, fetch };
@@ -119,8 +138,9 @@ export async function startDev(config, { timeoutMs = 90_000, remote, persist } =
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
+  const why = ended ?? `it was not ready in ${timeoutMs} ms`;
   await stop();
-  return { skip: `wrangler dev did not start:\n${log.split('\n').slice(-20).join('\n')}` };
+  return { skip: `wrangler dev did not start, ${why}:\n${log.split('\n').slice(-20).join('\n')}` };
 }
 
 export function client({ url, key }, scope = crypto.randomUUID()) {

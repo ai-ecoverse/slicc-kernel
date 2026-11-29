@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { REPO, startDev } from './cloudflare-fixture/dev.mjs';
+import { REPO, skipLocally, startDev } from './cloudflare-fixture/dev.mjs';
 
 const config = fileURLToPath(
   new URL('../../../examples/cloudflare/wrangler.json', import.meta.url)
@@ -47,11 +47,7 @@ after(async () => {
   await rm(state, { recursive: true, force: true });
 });
 
-const skipped = (t) => {
-  if (!dev?.skip) return false;
-  t.skip(dev.skip);
-  return true;
-};
+const skipped = (t) => skipLocally(t, dev?.skip);
 
 describe('the example Worker', { concurrency: false }, () => {
   test('every route is behind the key', async (t) => {
@@ -77,7 +73,7 @@ describe('the example Worker', { concurrency: false }, () => {
     if (remote.url) return;
     await dev.stop();
     dev = await startDev(config, { persist: join(state, 'state') });
-    if (dev.skip) return t.skip(dev.skip);
+    if (skipLocally(t, dev.skip)) return;
     const restarted = await (await request(dev, '/boot')).json();
     assert.equal(restarted.cold, true);
     assert.equal(restarted.installed, 0);
@@ -86,7 +82,8 @@ describe('the example Worker', { concurrency: false }, () => {
 
   test('POST /run runs bash with coreutils', async (t) => {
     if (skipped(t)) return;
-    if (!processHost) return t.skip('dist/async-process.js is not built yet (workstream B2)');
+    const why = processHost ? undefined : 'dist/async-process.js is not built yet (workstream B2)';
+    if (skipLocally(t, why)) return;
     const hi = await run(dev, ['bash', '-c', 'echo hi']);
     assert.deepEqual(
       { status: hi.status, stdout: hi.stdout, stderr: hi.stderr },

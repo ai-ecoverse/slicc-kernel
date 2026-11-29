@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { client, startDev } from './cloudflare-fixture/dev.mjs';
+import { client, skipLocally, startDev } from './cloudflare-fixture/dev.mjs';
 import { bundledProcess } from './cloudflare-fixture/process-bundle.mjs';
 
 const config = fileURLToPath(new URL('./cloudflare-fixture/wrangler.json', import.meta.url));
@@ -15,7 +15,7 @@ test('a file written in one run is there after the Durable Object restarts', asy
   const process = await bundledProcess();
   try {
     const first = await startDev(config, { persist: state });
-    if (first.skip) return t.skip(first.skip);
+    if (skipLocally(t, first.skip)) return;
     try {
       const call = client(first, scope);
       assert.equal((await call('/kernel/boot', { process, persist: true })).status, 200);
@@ -29,7 +29,7 @@ test('a file written in one run is there after the Durable Object restarts', asy
       await first.stop();
     }
     const second = await startDev(config, { persist: state });
-    if (second.skip) return t.skip(second.skip);
+    if (skipLocally(t, second.skip)) return;
     try {
       const call = client(second, scope);
       assert.equal((await call('/kernel/boot', { process, persist: true })).status, 200);

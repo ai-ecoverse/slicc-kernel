@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { client, REPO, startDev, until } from './cloudflare-fixture/dev.mjs';
+import { client, REPO, skipLocally, startDev, until } from './cloudflare-fixture/dev.mjs';
 import { uploadTree } from './cloudflare-fixture/upload.mjs';
 import { messageWasm, whole } from './message-wasm.mjs';
 
@@ -49,11 +49,8 @@ after(async () => {
   await dev?.stop?.();
 });
 
-const skipped = (t) => {
-  const why = processHost ? dev.skip : 'dist/async-process.js is not built yet';
-  if (why) t.skip(why);
-  return Boolean(why);
-};
+const skipped = (t) =>
+  skipLocally(t, processHost ? dev.skip : 'dist/async-process.js is not built yet');
 
 async function held(argv) {
   await until(async () => (await call('/kernel/stats')).active === 0);
