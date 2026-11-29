@@ -3,7 +3,7 @@ import { fixtureAdapter } from './lease-adapter.mjs';
 
 const pkg = '/node_modules/@ai-ecoverse/slicc-cdp';
 const file = `${pkg}/bin/playwright-cli.wasm`;
-const sha256 = 'c3978b88a9190e50ad60ed93aeaf0c1db98d86b03e181f2a9207a7ac1ad99d96';
+const sha256 = 'f15bf773c3377c298a5a825a113c7e0d4dc061a9ad777ba2d4c1cde9545f1f28';
 const options = { metadata: false, media: false, ca: false };
 
 export async function observe() {
