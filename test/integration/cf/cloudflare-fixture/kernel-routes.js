@@ -231,13 +231,7 @@ export class KernelRoutes {
       onData: (bytes) => {
         const text = decoder.decode(bytes, { stream: true });
         entry.out += text;
-        const at = entry.stamps.length;
         entry.stamps.push([Date.now(), text, this.clockReads.length]);
-        this.env.PLUMBING.get(this.ctx.id)
-          .now()
-          .then((now) => {
-            entry.stamps[at][0] = now;
-          });
       },
     });
     entry.terminal.ended.then(
