@@ -35,9 +35,7 @@ jobs:
           node-version: '26'
           cache: npm
 
-      - run: npm ci
-
-      - name: Remove the baseline staging fixture
+      - name: Remove the staging Worker for the fix
         env:
           SLICC_KERNEL_CLOUDFLARE_API_TOKEN: ${{ secrets.SLICC_KERNEL_CLOUDFLARE_API_TOKEN }}
           SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID }}
@@ -45,7 +43,7 @@ jobs:
           node --input-type=module <<'EOF'
           const token = process.env.SLICC_KERNEL_CLOUDFLARE_API_TOKEN;
           const account = process.env.SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID;
-          const name = 'slicc-kernel-waits-46232860093-1';
+          const name = 'slicc-kernel-do-pr-1932';
           const url = `https://api.cloudflare.com/client/v4/accounts/${account}/workers/scripts/${name}`;
           const headers = { authorization: `Bearer ${token}` };
           const deleted = await fetch(`${url}?force=true`, { method: 'DELETE', headers });
