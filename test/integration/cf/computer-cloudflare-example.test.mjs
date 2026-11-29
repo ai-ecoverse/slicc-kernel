@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { startDev } from './cloudflare-fixture/dev.mjs';
+import { skipLocally, startDev } from './cloudflare-fixture/dev.mjs';
 import { messageWasm, printfOf } from './message-wasm.mjs';
 
 const config = fileURLToPath(
@@ -79,11 +79,7 @@ after(async () => {
   await rm(state, { recursive: true, force: true });
 });
 
-const skipped = (t) => {
-  if (!dev?.skip) return false;
-  t.skip(dev.skip);
-  return true;
-};
+const skipped = (t) => skipLocally(t, dev?.skip);
 
 describe('the Computer example Worker', { concurrency: false }, () => {
   test('every route is behind the key', async (t) => {
@@ -306,7 +302,7 @@ describe('the Computer example Worker', { concurrency: false }, () => {
     );
     assert.equal(seen.stdout, 'kept by fs\nkept by bash\n', JSON.stringify(seen));
     await restartedDev();
-    if (dev.skip) return t.skip(dev.skip);
+    if (skipLocally(t, dev.skip)) return;
     assert.equal((await read('/workspace/kept/by-bash.txt')).text, 'kept by bash\n');
     assert.equal((await exec('cat kept/by-fs.txt')).stdout, 'kept by fs\n');
   });

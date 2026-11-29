@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { startDev } from './cloudflare-fixture/dev.mjs';
+import { skipLocally, startDev } from './cloudflare-fixture/dev.mjs';
 
 const config = fileURLToPath(
   new URL('../../../examples/cloudflare-computer/wrangler.json', import.meta.url)
@@ -36,11 +36,7 @@ after(async () => {
   await dev?.stop?.();
 });
 
-const skipped = (t) => {
-  if (!dev?.skip) return false;
-  t.skip(dev.skip);
-  return true;
-};
+const skipped = (t) => skipLocally(t, dev?.skip);
 
 describe('kernel port pairs inside the Durable Object', { concurrency: false }, () => {
   test('every tmpfs the kernel mounts by default reads and writes', async (t) => {
