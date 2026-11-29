@@ -50,12 +50,9 @@ test('the pipeline picks its runners and reviews no Renovate pull request, and n
   assert.match(input('review-prompt'), /^\|$/);
 });
 
-test('a pull request deploys the staging Worker with a token of its own', () => {
-  assert.equal(input('deploy'), 'node tools/cf-staging.mjs >> "$GITHUB_STEP_SUMMARY"');
-  assert.equal(
-    input('deploy-secrets'),
-    'SLICC_KERNEL_CLOUDFLARE_API_TOKEN SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID'
-  );
+test('the staging deploy is paused: no deploy step and no deploy secrets', () => {
+  assert.equal(input('deploy'), undefined);
+  assert.equal(input('deploy-secrets'), undefined);
 });
 
 test('the shards split exactly the files npm test runs, on the Node the package asks for', () => {

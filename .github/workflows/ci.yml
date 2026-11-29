@@ -29,8 +29,6 @@ jobs:
       shards: 4
       timeout-minutes: 30
       review-timeout-minutes: 90
-      deploy: node tools/cf-staging.mjs >> "$GITHUB_STEP_SUMMARY"
-      deploy-secrets: SLICC_KERNEL_CLOUDFLARE_API_TOKEN SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID
       review-prompt: |
         SLICC-KERNEL
 
