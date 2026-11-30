@@ -2,13 +2,14 @@ import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, lstatSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { chmod, mkdtemp, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HEADER, maskedKey, SECRET, unusable } from './staging-key.mjs';
 
 const REPO = fileURLToPath(new URL('..', import.meta.url));
 const CHECKOUT = realpathSync(REPO);
 export const RUN_DIR = 'slicc-staging-run-';
+export const RUN_DIR_NAME = new RegExp(`^${RUN_DIR}[A-Za-z0-9]{6}$`);
 export const STALE_DIR_MS = 60 * 60 * 1000;
 const CONFIG = 'examples/cloudflare-computer/wrangler.json';
 const FIXTURE = 'test/integration/cf/cloudflare-fixture/wrangler.json';
@@ -185,24 +186,34 @@ export async function absent(token, account, name, call = fetch) {
   }
 }
 
-export function staleRunDirs(env, now = Date.now()) {
-  const root = env.RUNNER_TEMP;
-  if (!root) return [];
-  const own = env.SLICC_STAGING_SECRETS ? resolve(env.SLICC_STAGING_SECRETS) : undefined;
-  let names = [];
-  try {
-    names = readdirSync(root);
-  } catch {
-    return [];
+const real = (path) => (path && existsSync(path) ? realpathSync(path) : undefined);
+
+export function sweptRoot(env) {
+  const root = real(env.RUNNER_TEMP);
+  if (!root || `${root}/`.startsWith(`${CHECKOUT}/`)) return undefined;
+  return root;
+}
+
+function newest(path, stat) {
+  let at = stat.mtimeMs;
+  for (const entry of readdirSync(path)) {
+    const inner = lstatSync(join(path, entry), { throwIfNoEntry: false });
+    if (inner && inner.mtimeMs > at) at = inner.mtimeMs;
   }
+  return at;
+}
+
+export function staleRunDirs(env, now = Date.now()) {
+  const root = sweptRoot(env);
+  if (!root) return [];
+  const own = real(env.SLICC_STAGING_SECRETS);
   const gone = [];
-  for (const name of names.filter((entry) => entry.startsWith(RUN_DIR))) {
-    const path = resolve(root, name);
-    try {
-      if (path === own || now - lstatSync(path).mtimeMs <= STALE_DIR_MS) continue;
-      rmSync(path, { recursive: true, force: true });
-      gone.push(name);
-    } catch {}
+  for (const name of readdirSync(root).filter((entry) => RUN_DIR_NAME.test(entry))) {
+    const path = join(root, name);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat?.isDirectory() || path === own || now - newest(path, stat) <= STALE_DIR_MS) continue;
+    rmSync(path, { recursive: true, force: true });
+    gone.push(name);
   }
   return gone;
 }
@@ -212,7 +223,7 @@ export function secretsBase(env) {
   if (env.GITHUB_ACTIONS !== 'true') return { at: given || env.RUNNER_TEMP || tmpdir() };
   try {
     const at = realpathSync(given);
-    if (dirname(at) === realpathSync(env.RUNNER_TEMP) && basename(at).startsWith(RUN_DIR)) {
+    if (dirname(at) === realpathSync(env.RUNNER_TEMP) && RUN_DIR_NAME.test(basename(at))) {
       return { at };
     }
   } catch {}

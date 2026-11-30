@@ -23,6 +23,7 @@ import {
   PREFIX,
   pullRequestOf,
   RUN_DIR,
+  STALE_DIR_MS,
   STALE_MS,
   staging,
   stagingUrl,
@@ -198,6 +199,7 @@ test('on GitHub Actions the deploy runs only in the directory tools/cf-staging.s
   const elsewhere = await mkdtemp(join(tmpdir(), RUN_DIR));
   t.after(() => rm(elsewhere, { recursive: true, force: true }));
   await mkdir(join(dir, 'other'));
+  await mkdir(join(dir, `${RUN_DIR}abc`));
   const actions = { ...PULL, GITHUB_ACTIONS: 'true', RUNNER_TEMP: dir };
   const why =
     'on GitHub Actions the deploy runs through tools/cf-staging.sh, which gives it its own directory under RUNNER_TEMP';
@@ -206,6 +208,7 @@ test('on GitHub Actions the deploy runs only in the directory tools/cf-staging.s
     { SLICC_STAGING_SECRETS: join(dir, 'other') },
     { SLICC_STAGING_SECRETS: elsewhere },
     { SLICC_STAGING_SECRETS: join(dir, `${RUN_DIR}gone`) },
+    { SLICC_STAGING_SECRETS: join(dir, `${RUN_DIR}abc`) },
     { SLICC_STAGING_SECRETS: own, RUNNER_TEMP: undefined },
   ]) {
     const cloud = fakeCloudflare();
@@ -223,22 +226,88 @@ test('on GitHub Actions the deploy runs only in the directory tools/cf-staging.s
   );
 });
 
-test('at start, the deploy removes its own stale directories under RUNNER_TEMP, older than an hour, and nothing else', async (t) => {
+const HOUR = 60 * 60 * 1000;
+
+async function aged(path, ms) {
+  const at = new Date(Date.now() - ms);
+  await utimes(path, at, at);
+}
+
+async function runDir(root, name, ms, inner = ms) {
+  await mkdir(join(root, name));
+  await writeFile(join(root, name, 'secrets.json'), '{}');
+  await aged(join(root, name, 'secrets.json'), inner);
+  await aged(join(root, name), ms);
+}
+
+const started = (env) => staging({ ...PULL, ...env, GITHUB_REF: 'refs/heads/main' }, true);
+
+test('the startup sweep deletes only directories named exactly as tools/cf-staging.sh names them, never files, symlinks or other names', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-temp-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
-  for (const name of [`${RUN_DIR}old`, `${RUN_DIR}fresh`, `${RUN_DIR}own`, 'other-old']) {
-    await mkdir(join(dir, name));
-    await writeFile(join(dir, name, 'secrets.json'), '{}');
-    if (!name.endsWith('fresh')) await utimes(join(dir, name), old, old);
-  }
-  await writeFile(join(dir, `${RUN_DIR}file`), 'x');
-  await utimes(join(dir, `${RUN_DIR}file`), old, old);
-  const env = { ...PULL, RUNNER_TEMP: dir, SLICC_STAGING_SECRETS: join(dir, `${RUN_DIR}own`) };
-  assert.deepEqual(await staging({ ...env, GITHUB_REF: 'refs/heads/main' }, true), {
+  const outside = await mkdtemp(join(tmpdir(), 'slicc-staging-temp-'));
+  t.after(() => Promise.all([dir, outside].map((at) => rm(at, { recursive: true, force: true }))));
+  await runDir(dir, `${RUN_DIR}aB3xY9`, 2 * HOUR);
+  await runDir(dir, `${RUN_DIR}abc`, 2 * HOUR);
+  await runDir(dir, `${RUN_DIR}abcdefg`, 2 * HOUR);
+  await runDir(dir, `${RUN_DIR}ab-cde`, 2 * HOUR);
+  await runDir(dir, 'other-old', 2 * HOUR);
+  await writeFile(join(dir, `${RUN_DIR}file01`), 'x');
+  await aged(join(dir, `${RUN_DIR}file01`), 2 * HOUR);
+  await writeFile(join(outside, 'kept'), 'x');
+  await symlink(outside, join(dir, `${RUN_DIR}link01`));
+  assert.deepEqual(await started({ RUNNER_TEMP: dir }), {
     skipped: 'refs/heads/main is not a pull request',
   });
-  assert.deepEqual((await readdir(dir)).sort(), ['other-old', `${RUN_DIR}fresh`, `${RUN_DIR}own`]);
+  assert.deepEqual((await readdir(dir)).sort(), [
+    'other-old',
+    `${RUN_DIR}ab-cde`,
+    `${RUN_DIR}abc`,
+    `${RUN_DIR}abcdefg`,
+    `${RUN_DIR}file01`,
+    `${RUN_DIR}link01`,
+  ]);
+  assert.deepEqual(await readdir(outside), ['kept']);
+});
+
+test('the startup sweep validates RUNNER_TEMP by its real path first, and sweeps nothing inside the checkout, through a symlink either', async (t) => {
+  await mkdir(join(REPO, 'node_modules/.cache'), { recursive: true });
+  const inside = await mkdtemp(join(REPO, 'node_modules/.cache/slicc-staging-sweep-'));
+  const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-temp-'));
+  t.after(() => Promise.all([inside, dir].map((at) => rm(at, { recursive: true, force: true }))));
+  await runDir(inside, `${RUN_DIR}inside`, 2 * HOUR);
+  await symlink(inside, join(dir, 'to-checkout'));
+  for (const root of [inside, join(dir, 'to-checkout'), join(dir, 'missing'), REPO]) {
+    await started({ RUNNER_TEMP: root });
+    assert.deepEqual(await readdir(inside), [`${RUN_DIR}inside`], root);
+  }
+  const real = await mkdtemp(join(tmpdir(), 'slicc-staging-temp-'));
+  t.after(() => rm(real, { recursive: true, force: true }));
+  await runDir(real, `${RUN_DIR}linked`, 2 * HOUR);
+  await symlink(real, join(dir, 'to-real'));
+  await started({ RUNNER_TEMP: join(dir, 'to-real') });
+  assert.deepEqual(await readdir(real), []);
+});
+
+test('a live run directory stays: the sweep removes one only past an hour, twice the deploy job limit, counting its newest entry, and never its own', async (t) => {
+  const ci = await readFile(join(REPO, '.github/workflows/ci.yml'), 'utf8');
+  const limit = Number(ci.match(/\n {6}timeout-minutes: (\d+)\n/)?.[1]);
+  assert.equal(limit, 30);
+  assert.ok(
+    STALE_DIR_MS >= 2 * limit * 60_000,
+    'the sweep could remove the directory of a live deploy'
+  );
+  const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-temp-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await runDir(dir, `${RUN_DIR}live30`, limit * 60_000);
+  await runDir(dir, `${RUN_DIR}busy01`, 3 * HOUR, 60_000);
+  await runDir(dir, `${RUN_DIR}ownown`, 3 * HOUR);
+  await runDir(dir, `${RUN_DIR}gone01`, HOUR + 60_000);
+  await started({ RUNNER_TEMP: dir, SLICC_STAGING_SECRETS: join(dir, `${RUN_DIR}ownown`) });
+  assert.deepEqual((await readdir(dir)).sort(), [
+    `${RUN_DIR}busy01`,
+    `${RUN_DIR}live30`,
+    `${RUN_DIR}ownown`,
+  ]);
 });
 
 test('a fixture that does not deploy leaves the example staged and its address without a fixture', async () => {

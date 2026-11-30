@@ -132,7 +132,7 @@ async function deployed(t) {
   const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-guard-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await mkdir(join(dir, 'stub'));
-  await mkdir(join(dir, 'runner', `${RUN_DIR}guard`), { recursive: true, mode: 0o700 });
+  await mkdir(join(dir, 'runner', `${RUN_DIR}guard1`), { recursive: true, mode: 0o700 });
   const stub = await stubCloudflare(join(dir, 'stub'));
   const planted = canaries(t);
   const secret = randomBytes(36).toString('base64url');
@@ -147,7 +147,7 @@ async function deployed(t) {
     GITHUB_REF: 'refs/pull/7/merge',
     GITHUB_RUN_ID: RUN,
     RUNNER_TEMP: join(dir, 'runner'),
-    SLICC_STAGING_SECRETS: join(dir, 'runner', `${RUN_DIR}guard`),
+    SLICC_STAGING_SECRETS: join(dir, 'runner', `${RUN_DIR}guard1`),
     SLICC_KERNEL_CLOUDFLARE_API_TOKEN: TOKEN,
     SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID: 'acct',
     [SECRET]: secret,
