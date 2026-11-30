@@ -131,3 +131,84 @@ test("a user's own pnpm-global command run by a bare name through timeout (posix
   const r = await sh('timeout 5 mine; timeout 5 both; echo done', 'cone');
   assert.equal(r.stdout, 'mine ran\nmine ran\ndone\n', r.stderr);
 });
+
+const BARE = [
+  'import errno, os',
+  'env = dict(os.environ)',
+  'def go(name):',
+  '    try:',
+  '        pid = os.posix_spawn(name, [name], env)',
+  "        print(name, 'ran', os.waitpid(pid, 0)[1] >> 8, flush=True)",
+  '    except OSError as e:',
+  '        print(name, errno.errorcode.get(e.errno, e.errno), flush=True)',
+  "for name in ('noexec', 'nox', 'unread', 'unread.bsh', 'ok', 'ok.bsh', 'plain', 'true', 'missing'):",
+  '    go(name)',
+  "os.chdir('d')",
+  "os.chmod('/home/cone/w/d', 0o600)",
+  "go('inner')",
+  "os.chmod('/home/cone/w/d', 0o700)",
+  "go('inner')",
+  "os.chdir('..')",
+  'try:',
+  "    os.execv('noexec', ['noexec'])",
+  'except OSError as e:',
+  "    print('execv noexec', errno.errorcode.get(e.errno, e.errno), flush=True)",
+  "os.execv('ok', ['ok'])",
+].join('\n');
+
+test('a bare name that asks for no PATH search and names a file in the cwd is checked as ./name would be: no x, no r on a #! or binfmt script, or no search on the cwd is EACCES; a permitted one runs, and a catalog command still wins (#1955)', {
+  timeout: 180_000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  await kernel.writeFile(
+    '/node_modules/bsh/package.json',
+    JSON.stringify({ name: 'bsh', version: '1.0.0', slicc: { binfmt: { '.bsh': 'sh' } } })
+  );
+  await kernel.users.add({ name: 'cone' });
+  const sh = "'#!/bin/sh\\nexit 7\\n'";
+  const setup = [
+    'mkdir -p w/d && cd w',
+    `printf ${sh} > noexec && chmod 644 noexec`,
+    'cp /usr/bin/true nox && chmod 644 nox',
+    `printf ${sh} > unread && chmod 311 unread`,
+    "printf 'exit 7\\n' > unread.bsh && chmod 311 unread.bsh",
+    `printf ${sh} > ok && chmod 755 ok`,
+    "printf 'exit 7\\n' > ok.bsh && chmod 755 ok.bsh",
+    "printf 'exit 7\\n' > plain && chmod 755 plain",
+    `printf ${sh} > true && chmod 644 true`,
+    `printf ${sh} > d/inner && chmod 755 d/inner`,
+  ].join(' && ');
+  const user = { cwd: '/home/cone', user: 'cone' };
+  const made = await kernel.run(['bash', '-c', setup], user);
+  assert.equal(made.status, 0, made.stderr);
+  const py = `python3 -c "$(echo ${Buffer.from(BARE).toString('base64')} | base64 -d)"`;
+  const r = await kernel.run(['bash', '-c', `cd w && ${py}`], user);
+  assert.deepEqual(
+    { status: r.status, stdout: r.stdout.trim().split('\n') },
+    {
+      status: 7,
+      stdout: [
+        'noexec EACCES',
+        'nox EACCES',
+        'unread EACCES',
+        'unread.bsh EACCES',
+        'ok ran 7',
+        'ok.bsh ran 7',
+        'plain ENOEXEC',
+        'true ran 0',
+        'missing ENOENT',
+        'inner EACCES',
+        'inner ran 7',
+        'execv noexec EACCES',
+      ],
+    },
+    r.stderr
+  );
+  const cwd = { cwd: '/home/cone/w', user: 'cone' };
+  await assert.rejects(kernel.run(['noexec'], cwd), { code: 'EACCES' });
+  await assert.rejects(kernel.run(['unread.bsh'], cwd), { code: 'EACCES' });
+  assert.equal((await kernel.run(['ok.bsh'], cwd)).status, 7);
+});

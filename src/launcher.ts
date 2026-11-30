@@ -1738,7 +1738,7 @@ export class Launcher {
 
   private async mayExec(
     cred: Readonly<Cred>,
-    req: { file: string; cwd: string; pid: number; tag?: string | undefined },
+    req: { file: string; cwd: string; pid: number; scope: string; tag?: string | undefined },
     planned: Planned | undefined
   ): Promise<void> {
     const { dac } = this;
@@ -1752,7 +1752,7 @@ export class Launcher {
       links: this.links.get(req.pid),
     };
     const byPath = (file: string) => file.includes('/') && !COMMAND.test(file);
-    if (byPath(req.file)) {
+    if (byPath(req.file) || (await this.inCwd(req.file, req.scope))) {
       const path = this.fs.resolvePath(req.cwd, req.file);
       await need(g, 'exec', path, planned?.script ? R_OK | X_OK : X_OK);
     }
@@ -1764,6 +1764,10 @@ export class Launcher {
     }
     for (const bin of planned?.bins ?? []) await need(g, 'exec', bin, R_OK | X_OK);
     if (planned?.target.copy) await need(g, 'exec', planned.target.copy, R_OK | X_OK);
+  }
+
+  private async inCwd(file: string, scope: string): Promise<boolean> {
+    return file !== '' && !file.includes('/') && !(await this.commandAt(file, scope));
   }
 
   private async checkedPlan(
@@ -1823,7 +1827,7 @@ export class Launcher {
     };
     const file = await this.execFile(req.file, req.cwd, this.execGuard(cred, ppid)).catch(refused);
     const planned = await this.plan(file, req.argv, req.cwd, scope, req.argv0, catalogOnly);
-    await this.mayExec(cred, { ...req, file, pid: ppid }, planned).catch(refused);
+    await this.mayExec(cred, { ...req, file, pid: ppid, scope }, planned).catch(refused);
     if (planned) return planned;
     throw new SpawnError(catalogOnly ? 'ENOENT' : await this.unrunnable(file, req.cwd, scope));
   }
@@ -4347,7 +4351,7 @@ export class Launcher {
     }
     const plan = async () => {
       const found = await this.plan(file, argv, cwd, scope);
-      await this.mayExec(credOf(account), { file, cwd, pid: 0, tag }, found);
+      await this.mayExec(credOf(account), { file, cwd, pid: 0, scope, tag }, found);
       return found;
     };
     const planned = await plan();
