@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import {
   answers,
@@ -19,7 +20,8 @@ import {
   workerName,
 } from '../../../tools/cf-staging.mjs';
 import { SECRET, stagingKey } from '../../../tools/staging-key.mjs';
-import { fakeCloudflare } from './staging-cloud.mjs';
+import { REPO } from './cloudflare-fixture/dev.mjs';
+import { fakeCloudflare, TOKEN } from './staging-cloud.mjs';
 
 test('a pull request ref names its staging Worker, and nothing else does', () => {
   assert.equal(pullRequestOf('refs/pull/1815/merge'), 1815);
@@ -47,37 +49,89 @@ const FAKE = `fake-staging-secret-${'s'.repeat(24)}`;
 const PULL = {
   GITHUB_REF: 'refs/pull/7/merge',
   GITHUB_RUN_ID: RUN,
+  SLICC_KERNEL_CLOUDFLARE_API_TOKEN: TOKEN,
   SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID: 'acct',
   [SECRET]: FAKE,
 };
+const AUTH = { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: 'acct' };
+const EXAMPLE = 'examples/cloudflare-computer/wrangler.json';
+const FIXTURE = 'test/integration/cf/cloudflare-fixture/wrangler.json';
+const OLD = { KEY_SECRET: 'the-old-secret-of-an-earlier-run-xyz', RUN: '1', EXPIRES: '9' };
 
-test('a pull request deploys the example and the frozen-clock fixture with the run and the staging secret, and hands out both origins without a key', async () => {
-  const { run, calls, options } = fakeCloudflare();
-  const result = await staging({ ...PULL, [SECRET]: `${FAKE}\n` }, true, run, options);
+function collect(t) {
+  const lines = [];
+  t.mock.method(console, 'log', (line) => lines.push(line));
+  t.mock.method(console, 'error', (line) => lines.push(line));
+  t.after(() => {
+    process.exitCode = undefined;
+  });
+  return lines;
+}
+
+async function outputFile(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return join(dir, 'output');
+}
+
+const written = (output) => readFile(output, 'utf8').catch(() => undefined);
+const verbs = (cloud) => cloud.calls.map(({ args }) => args[0]);
+
+test('a pull request deploys each Worker in one upload that carries the run, the expiry and the secret file, and hands out both origins without a key', async () => {
+  const cloud = fakeCloudflare();
+  const result = await staging({ ...PULL, [SECRET]: `${FAKE}\n` }, true, cloud.run, cloud.options);
   const example = workerName(7);
   const fixture = fixtureName(7);
+  const [first, second] = cloud.files;
   assert.deepEqual(
-    calls.map(({ args }) => [
-      args[0],
-      args[args.indexOf('--config') + 1],
-      args[args.indexOf('--name') + 1],
-    ]),
+    cloud.calls.map(({ args }) => args),
     [
-      ['deploy', 'examples/cloudflare-computer/wrangler.json', example],
-      ['secret', 'examples/cloudflare-computer/wrangler.json', example],
-      ['deploy', 'test/integration/cf/cloudflare-fixture/wrangler.json', fixture],
-      ['secret', 'test/integration/cf/cloudflare-fixture/wrangler.json', fixture],
+      [
+        'deploy',
+        '--config',
+        EXAMPLE,
+        '--name',
+        example,
+        '--var',
+        `EXPIRES:${result.expires}`,
+        '--var',
+        `RUN:${RUN}`,
+        '--secrets-file',
+        first.path,
+      ],
+      [
+        'deploy',
+        '--config',
+        FIXTURE,
+        '--name',
+        fixture,
+        '--var',
+        `EXPIRES:${result.expires}`,
+        '--var',
+        `RUN:${RUN}`,
+        '--secrets-file',
+        second.path,
+      ],
     ]
   );
-  for (const { args } of calls.filter(({ args }) => args[0] === 'deploy')) {
-    assert.deepEqual(args.slice(-4), ['--var', `EXPIRES:${result.expires}`, '--var', `RUN:${RUN}`]);
-  }
   const key = await stagingKey(FAKE, RUN);
-  for (const { args, env, input } of calls) {
+  for (const { args, env } of cloud.calls) {
     assert.ok(!JSON.stringify(args).includes(FAKE) && !JSON.stringify(args).includes(key));
-    assert.deepEqual(env, { CLOUDFLARE_ACCOUNT_ID: 'acct' });
-    assert.equal(input, args[0] === 'secret' ? FAKE : undefined);
-    if (args[0] === 'secret') assert.equal(args[2], 'KEY_SECRET');
+    assert.deepEqual(env, AUTH);
+  }
+  for (const file of cloud.files) {
+    assert.equal(file.mode, 0o600);
+    assert.equal(file.dirMode, 0o700);
+    assert.deepEqual(file.keys, ['KEY_SECRET']);
+    assert.ok(file.parsed.KEY_SECRET === FAKE, 'the file holds another secret');
+    assert.ok(file.path.startsWith(join(tmpdir(), 'slicc-staging-')), 'the file is elsewhere');
+    assert.equal(existsSync(dirname(file.path)), false, 'the secrets directory stays');
+  }
+  assert.notEqual(dirname(first.path), dirname(second.path));
+  for (const name of [example, fixture]) {
+    const worker = cloud.workers.get(name);
+    assert.ok(worker.KEY_SECRET === FAKE && worker.RUN === RUN, `${name} lacks its run or secret`);
+    assert.equal(worker.EXPIRES, String(result.expires));
   }
   const url = new URL(result.url);
   assert.equal(url.origin, `https://${example}.acct.workers.dev`);
@@ -87,6 +141,23 @@ test('a pull request deploys the example and the frozen-clock fixture with the r
     name: fixture,
     origin: `https://${fixture}.acct.workers.dev`,
   });
+});
+
+test('the secrets file lives under RUNNER_TEMP, never in the checkout', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-temp-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cloud = fakeCloudflare();
+  await staging({ ...PULL, RUNNER_TEMP: dir }, true, cloud.run, cloud.options);
+  assert.ok(
+    cloud.files.every((file) => file.path.startsWith(join(dir, 'slicc-staging-'))),
+    'a secrets file is outside RUNNER_TEMP'
+  );
+  const inside = fakeCloudflare();
+  const at = { ...PULL, RUNNER_TEMP: join(REPO, 'node_modules') };
+  await assert.rejects(staging(at, true, inside.run, inside.options), {
+    message: `the secrets file must live outside the checkout, so ${workerName(7)} is deleted`,
+  });
+  assert.deepEqual(verbs(inside), ['delete', 'delete', 'delete']);
 });
 
 test('a fixture that does not deploy leaves the example staged and its address without a fixture', async () => {
@@ -100,79 +171,95 @@ test('a fixture that does not deploy leaves the example staged and its address w
   );
 });
 
-const OLD = { KEY_SECRET: 'the-old-secret-of-an-earlier-run-xyz', RUN: '1', EXPIRES: '9' };
-
-test('a failed secret put on an existing Worker deletes it, and the deploy hands out no address', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const lines = [];
-  t.mock.method(console, 'log', (line) => lines.push(line));
-  t.mock.method(console, 'error', (line) => lines.push(line));
-  const output = join(dir, 'output');
+test('a failed upload deletes the Worker, proven by a 404 from the API, removes the secrets file, and hands out no address', async (t) => {
+  const lines = collect(t);
+  const output = await outputFile(t);
   const example = workerName(7);
-  const cloud = fakeCloudflare({ fail: { secret: [example] }, existing: { [example]: OLD } });
+  const cloud = fakeCloudflare({ fail: { deploy: [example] }, existing: { [example]: OLD } });
   await main(['--wrangler-login'], { ...PULL, GITHUB_OUTPUT: output }, cloud.run, cloud.options);
   assert.equal(cloud.workers.has(example), false);
-  assert.deepEqual(
-    cloud.calls.map(({ args }) => args[0]),
-    ['deploy', 'secret', 'secret', 'secret', 'delete']
+  assert.deepEqual(verbs(cloud), ['deploy', 'deploy', 'deploy', 'delete']);
+  assert.deepEqual(cloud.calls.at(-1).args, ['delete', example, '--config', EXAMPLE, '--force']);
+  assert.deepEqual(cloud.asked.at(-1), {
+    hostname: 'api.cloudflare.com',
+    pathname: `/client/v4/accounts/acct/workers/scripts/${example}`,
+    method: 'GET',
+    redirect: 'manual',
+    authorized: true,
+  });
+  assert.equal(cloud.files.length, 3);
+  assert.ok(
+    cloud.files.every((file) => !existsSync(dirname(file.path))),
+    'a secrets file stays'
   );
-  assert.deepEqual(cloud.calls.at(-1).args, [
-    'delete',
-    example,
-    '--config',
-    'examples/cloudflare-computer/wrangler.json',
-    '--force',
-  ]);
-  assert.equal(await readFile(output, 'utf8').catch(() => undefined), undefined);
+  assert.equal(await written(output), undefined);
   assert.deepEqual(lines, [
-    `::warning title=Staging::wrangler secret exited with 1, so ${example} is deleted`,
-    `No staging Worker: the deploy failed: wrangler secret exited with 1, so ${example} is deleted.`,
+    `::warning title=Staging::wrangler deploy exited with 1, so ${example} is deleted`,
+    `No staging Worker: the deploy failed: wrangler deploy exited with 1, so ${example} is deleted.`,
   ]);
   assert.equal(process.exitCode, undefined);
   const fixture = fixtureName(7);
-  const waits = fakeCloudflare({ fail: { secret: [fixture] }, existing: { [fixture]: OLD } });
+  const waits = fakeCloudflare({ fail: { deploy: [fixture] }, existing: { [fixture]: OLD } });
   const result = await staging(PULL, true, waits.run, waits.options);
   assert.equal(waits.workers.has(fixture), false);
   assert.equal(new URL(result.url).searchParams.get('fixture'), null);
-  assert.equal(result.fixture.failed, `wrangler secret exited with 1, so ${fixture} is deleted`);
+  assert.equal(result.fixture.failed, `wrangler deploy exited with 1, so ${fixture} is deleted`);
 });
 
-test('a Worker that cannot be deleted after a failure fails the deploy step, and the shards get no address', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-'));
-  t.after(() => {
-    process.exitCode = undefined;
-    return rm(dir, { recursive: true, force: true });
-  });
-  const lines = [];
-  t.mock.method(console, 'log', (line) => lines.push(line));
-  t.mock.method(console, 'error', (line) => lines.push(line));
-  const output = join(dir, 'output');
+test('a delete that fails, even naming a missing Worker, or that no 404 confirms, strands the Worker: the step fails and the shards get no address', async (t) => {
+  const lines = collect(t);
+  const output = await outputFile(t);
   for (const name of [workerName(7), fixtureName(7)]) {
-    lines.length = 0;
-    process.exitCode = undefined;
-    const fail = { secret: [name], delete: [name] };
-    const cloud = fakeCloudflare({ fail, existing: { [name]: OLD } });
-    await main(['--wrangler-login'], { ...PULL, GITHUB_OUTPUT: output }, cloud.run, cloud.options);
-    assert.equal(cloud.workers.get(name)?.KEY_SECRET, OLD.KEY_SECRET);
-    assert.equal(cloud.calls.filter(({ args }) => args[0] === 'delete').length, 3);
-    assert.equal(await readFile(output, 'utf8').catch(() => undefined), undefined);
-    const why = `wrangler secret exited with 1, and ${name} could not be deleted`;
-    assert.deepEqual(lines, [
-      `::error title=Staging::${why}`,
-      `No staging Worker: the deploy failed: ${why}.`,
-    ]);
-    assert.equal(process.exitCode, 1);
+    for (const [given, deletes] of [
+      [{ fail: { deploy: [name], delete: [name] }, codes: { delete: [10000, 10090] } }, 3],
+      [{ fail: { deploy: [name] }, lookup: { [name]: 200 } }, 1],
+      [{ fail: { deploy: [name] }, lookup: { [name]: 302 } }, 1],
+      [{ fail: { deploy: [name] }, lookup: { [name]: 500 } }, 1],
+    ]) {
+      lines.length = 0;
+      process.exitCode = undefined;
+      const cloud = fakeCloudflare({ ...given, existing: { [name]: OLD } });
+      await main(
+        ['--wrangler-login'],
+        { ...PULL, GITHUB_OUTPUT: output },
+        cloud.run,
+        cloud.options
+      );
+      assert.equal(verbs(cloud).filter((verb) => verb === 'delete').length, deletes);
+      assert.ok(
+        cloud.asked.every(({ redirect }) => redirect === 'manual'),
+        'a lookup followed'
+      );
+      assert.equal(await written(output), undefined);
+      const why = `wrangler deploy exited with 1, and ${name} could not be deleted`;
+      assert.deepEqual(lines, [
+        `::error title=Staging::${why}`,
+        `No staging Worker: the deploy failed: ${why}.`,
+      ]);
+      assert.equal(process.exitCode, 1);
+    }
   }
+  lines.length = 0;
+  process.exitCode = undefined;
+  const { SLICC_KERNEL_CLOUDFLARE_API_TOKEN: _, ...login } = PULL;
+  const unseen = fakeCloudflare({ fail: { deploy: [workerName(7)] } });
+  await main(['--wrangler-login'], login, unseen.run, unseen.options);
+  assert.deepEqual(unseen.asked, []);
+  assert.equal(
+    lines[0],
+    `::error title=Staging::wrangler deploy exited with 1, and ${workerName(7)} could not be deleted`
+  );
+  assert.equal(process.exitCode, 1);
 });
 
-test('a Worker whose deploy failed before it existed counts as deleted', async () => {
+test('a Worker whose upload failed before it existed counts as deleted once the API answers 404', async () => {
   const example = workerName(7);
   const cloud = fakeCloudflare({ fail: { deploy: [example] } });
   await assert.rejects(staging(PULL, true, cloud.run, cloud.options), {
     message: `wrangler deploy exited with 1, so ${example} is deleted`,
   });
-  assert.equal(cloud.calls.filter(({ args }) => args[0] === 'delete').length, 1);
+  assert.deepEqual(verbs(cloud), ['deploy', 'deploy', 'deploy', 'delete', 'delete', 'delete']);
+  assert.equal(cloud.asked.at(-1).pathname, `/client/v4/accounts/acct/workers/scripts/${example}`);
 });
 
 test('the deploy step writes the address to its output and names both Workers in its summary, or warns', async (t) => {
@@ -259,7 +346,7 @@ test('without a token, outside a pull request, or without a staging secret of it
   }
 });
 
-test("the probe waits for a Worker that refuses no key and takes the run's, follows no redirect, and gives up on one that never does", async () => {
+test("the probe waits for a Worker that refuses no key with 403 and answers the run's with the authenticated 404 of /ready, follows no redirect, and gives up on one that never does", async () => {
   const seen = [];
   const answer = (statuses) => async (url, init) => {
     assert.equal(init.redirect, 'manual');
@@ -278,7 +365,18 @@ test("the probe waits for a Worker that refuses no key and takes the run's, foll
     ['https://w/ready', ''],
     ['https://w/ready', 'k'],
   ]);
-  for (const statuses of [[403, 403], [403, 410], [403], [], [403, 302], [403, 307]]) {
+  for (const statuses of [
+    [403, 403],
+    [403, 410],
+    [403],
+    [],
+    [403, 302],
+    [403, 307],
+    [403, 401],
+    [403, 500],
+    [403, 200],
+    [401, 404],
+  ]) {
     assert.equal(await answers('https://w', 'k', { call: answer(statuses), tries: 1 }), false);
   }
 });

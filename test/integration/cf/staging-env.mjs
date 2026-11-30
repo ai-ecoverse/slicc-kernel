@@ -8,6 +8,7 @@ export const SECRET_NAMES = [
   'CLOUDFLARE_API_TOKEN',
   'AWS_BEARER_TOKEN_BEDROCK',
   'SLICC_ISSUES_TOKEN',
+  'ISSUES_TOKEN',
   'GITHUB_TOKEN',
   'GH_TOKEN',
   'SECRETS',
@@ -19,11 +20,30 @@ const SHAPES = [
   [/key=/i, '"key="'],
 ];
 
+const BREAK = /\r?\n|\r/;
+
+function splitKey(text) {
+  for (const run of text.match(/[0-9a-f]+(?:(?:\r?\n|\r)[0-9a-f]+)+/gi) ?? []) {
+    const pieces = run.split(BREAK).map((piece) => piece.length);
+    for (let from = 0; from < pieces.length; from++) {
+      let total = pieces[from];
+      for (let to = from + 1; to < pieces.length && total < 64; to++) {
+        total += pieces[to];
+        if (total === 64) return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function leaks(places, ...exact) {
   const found = [];
-  for (const [place, text] of Object.entries(places)) {
+  for (const [place, given] of Object.entries(places)) {
+    const text = String(given ?? '');
     for (const [shape, what] of SHAPES) if (shape.test(text)) found.push(`${place} holds ${what}`);
-    if (exact.some((value) => value && text.includes(value))) {
+    if (splitKey(text)) found.push(`${place} holds a staging key split across lines`);
+    const joined = text.replace(/\s+/g, '');
+    if (exact.some((value) => value && joined.includes(value.replace(/\s+/g, '')))) {
       found.push(`${place} holds the staging key or its secret`);
     }
   }

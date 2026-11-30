@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -24,12 +24,25 @@ import {
   unusable,
   verified,
 } from '../../../tools/staging-key.mjs';
-import { client, deployedAt, keyed, REPO, startDev } from './cloudflare-fixture/dev.mjs';
-import { stubCloudflare } from './staging-cloud.mjs';
+import {
+  client,
+  deployedAt,
+  keyed,
+  REPO,
+  skipLocally,
+  startDev,
+} from './cloudflare-fixture/dev.mjs';
+import { stubCloudflare, TOKEN } from './staging-cloud.mjs';
 import { guardLines, keyFor, leaks, SECRET_NAMES, scanEnv, wholeSecrets } from './staging-env.mjs';
 
 const RUN = '13572468';
-const FORCED = ['CLOUDFLARE_ACCOUNT_ID', 'WRANGLER_SEND_METRICS', 'NO_COLOR', 'CI'];
+const FORCED = [
+  'CLOUDFLARE_API_TOKEN',
+  'CLOUDFLARE_ACCOUNT_ID',
+  'WRANGLER_SEND_METRICS',
+  'NO_COLOR',
+  'CI',
+];
 const SYSTEM = ['__CF_USER_TEXT_ENCODING'];
 const GUARD = join(REPO, 'test/integration/staging-env-guard.cjs');
 const CONFIG = fileURLToPath(new URL('./cloudflare-fixture/wrangler.json', import.meta.url));
@@ -101,6 +114,7 @@ async function deployed(t) {
   const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-guard-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await mkdir(join(dir, 'stub'));
+  await mkdir(join(dir, 'runner'));
   const stub = await stubCloudflare(join(dir, 'stub'));
   const planted = canaries(t);
   const secret = randomBytes(36).toString('base64url');
@@ -114,6 +128,8 @@ async function deployed(t) {
     GITHUB_EVENT_NAME: 'pull_request',
     GITHUB_REF: 'refs/pull/7/merge',
     GITHUB_RUN_ID: RUN,
+    RUNNER_TEMP: join(dir, 'runner'),
+    SLICC_KERNEL_CLOUDFLARE_API_TOKEN: TOKEN,
     SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID: 'acct',
     [SECRET]: secret,
     ...files,
@@ -122,7 +138,7 @@ async function deployed(t) {
   const log = [];
   const logged = t.mock.method(console, 'log', (line) => summary.push(String(line)));
   const errored = t.mock.method(console, 'error', (line) => log.push(String(line)));
-  await main(['--wrangler-login'], env, wranglerAt(stub.bin), stub.options);
+  await main([], env, wranglerAt(stub.bin), stub.options);
   logged.mock.restore();
   errored.mock.restore();
   const output = await readFile(files.GITHUB_OUTPUT, 'utf8');
@@ -132,6 +148,7 @@ async function deployed(t) {
     stub,
     planted,
     files,
+    runner: env.RUNNER_TEMP,
     output,
     outputs: outputsOf(output),
     summary,
@@ -139,19 +156,20 @@ async function deployed(t) {
   };
 }
 
-test("the deploy step's output, summary and log, and what its wrangler children received, hold no staging key, and the secret reaches them only on the put's input", async (t) => {
-  const { secret, key, stub, planted, files, output, outputs, summary, log } = await deployed(t);
+test("the deploy step's output, summary and log, and everything its wrangler children received, hold no staging key, and the secret reaches wrangler only in a removed 0600 JSON file", async (t) => {
+  const { secret, key, stub, planted, files, runner, output, outputs, summary, log } =
+    await deployed(t);
   const received = await stub.calls();
   const places = {
     'the deploy output': output,
     'the step summary': summary.join('\n'),
     'the deploy log after the mask': log.slice(1).join('\n'),
     'the review prompt': reviewPrompt(outputs.url ?? ''),
+    "the stub's capture": await stub.captured(),
   };
-  for (const [at, { args, env, input }] of received.entries()) {
+  for (const [at, { args, env }] of received.entries()) {
     places[`the arguments wrangler ${args[0]} (call ${at}) received`] = JSON.stringify(args);
     places[`the environment wrangler ${args[0]} (call ${at}) received`] = JSON.stringify(env);
-    if (args[0] !== 'secret') places[`the input wrangler ${args[0]} (call ${at}) received`] = input;
   }
   assert.deepEqual(leaks(places, key, secret, ...planted), []);
   assert.ok(log[0] === `::add-mask::${key}`, 'the first line the deploy logs is not the mask');
@@ -170,22 +188,28 @@ test("the deploy step's output, summary and log, and what its wrangler children 
   assert.equal(existsSync(files.GITHUB_STEP_SUMMARY), false, 'the summary goes through stdout');
   assert.equal(summary.length, 2);
   assert.deepEqual(
-    received.map(({ args }) => args.slice(0, 2)),
+    received.map(({ args }) => [args[0], args.filter((arg) => arg.startsWith('--'))]),
     [
-      ['deploy', '--config'],
-      ['secret', 'put'],
-      ['deploy', '--config'],
-      ['secret', 'put'],
+      ['deploy', ['--config', '--name', '--var', '--var', '--secrets-file']],
+      ['deploy', ['--config', '--name', '--var', '--var', '--secrets-file']],
     ]
   );
   assert.deepEqual(
     received.flatMap(({ env }) => outside(env)),
     []
   );
-  assert.ok(
-    received.every(({ args, input }) => args[0] !== 'secret' || input === secret),
-    'a Worker got another secret'
-  );
+  for (const { file } of received) {
+    assert.ok(
+      file.path.startsWith(join(runner, 'slicc-staging-')),
+      'the file is not in RUNNER_TEMP'
+    );
+    assert.ok(!file.path.startsWith(REPO), 'the file is in the checkout');
+    assert.equal(file.mode, 0o600);
+    assert.equal(file.dirMode, 0o700);
+    assert.deepEqual(file.keys, ['KEY_SECRET']);
+    assert.equal(existsSync(dirname(file.path)), false, 'the secrets directory stays');
+  }
+  assert.deepEqual(await readdir(runner), []);
   const state = await stub.state();
   assert.deepEqual(Object.keys(state).sort(), [workerName(7), fixtureName(7)].sort());
   for (const worker of Object.values(state)) {
@@ -196,28 +220,80 @@ test("the deploy step's output, summary and log, and what its wrangler children 
   }
 });
 
-test("wrangler's own diagnostics never reach the deploy's log or summary", async (t) => {
+test("wrangler's own diagnostics never reach the deploy's log or summary, and a failed upload leaves no secrets file", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-guard-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, 'runner'));
   const said = `diagnostic-canary-${randomBytes(9).toString('base64url')}`;
-  const stub = await stubCloudflare(dir, { fail: { secret: `${said} [code: 10000]\n` } });
+  const stub = await stubCloudflare(dir, { fail: { deploy: `${said} [code: 10000]\n` } });
   const lines = [];
   t.mock.method(console, 'log', (line) => lines.push(String(line)));
   t.mock.method(console, 'error', (line) => lines.push(String(line)));
   const env = {
     GITHUB_REF: 'refs/pull/7/merge',
     GITHUB_RUN_ID: RUN,
+    RUNNER_TEMP: join(dir, 'runner'),
+    SLICC_KERNEL_CLOUDFLARE_API_TOKEN: TOKEN,
+    SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID: 'acct',
     [SECRET]: randomBytes(36).toString('base64url'),
   };
-  await main(['--wrangler-login'], env, wranglerAt(stub.bin), stub.options);
+  await main([], env, wranglerAt(stub.bin), stub.options);
   assert.deepEqual(leaks({ 'the deploy lines': lines.join('\n') }, said), []);
-  const why = `wrangler secret exited with 1 (Cloudflare API codes 10000), so ${workerName(7)} is deleted`;
+  const why = `wrangler deploy exited with 1 (Cloudflare API codes 10000), so ${workerName(7)} is deleted`;
   assert.deepEqual(lines, [
     `::warning title=Staging::${why}`,
     `No staging Worker: the deploy failed: ${why}.`,
   ]);
   assert.deepEqual(await stub.state(), {});
+  const received = await stub.calls();
+  assert.equal(received.filter(({ args }) => args[0] === 'deploy').length, 3);
+  assert.ok(received.every(({ file }) => file === undefined || file.mode === 0o600));
+  assert.deepEqual(await readdir(env.RUNNER_TEMP), []);
 });
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  test(`a deploy cancelled with ${signal} during the upload leaves no secrets file`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-guard-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await mkdir(join(dir, 'runner'));
+    const stub = await stubCloudflare(dir, { fail: { hang: 'deploy' } });
+    const script = [
+      `import { main, wranglerAt } from ${JSON.stringify(join(REPO, 'tools/cf-staging.mjs'))};`,
+      `await main(['--wrangler-login'], process.env, wranglerAt(${JSON.stringify(stub.bin)}));`,
+    ].join('\n');
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: REPO,
+      env: {
+        PATH: process.env.PATH,
+        GITHUB_REF: 'refs/pull/7/merge',
+        GITHUB_RUN_ID: RUN,
+        RUNNER_TEMP: join(dir, 'runner'),
+        [SECRET]: randomBytes(36).toString('base64url'),
+      },
+      stdio: 'ignore',
+    });
+    const exited = new Promise((resolve) =>
+      child.once('exit', (code, why) => resolve(why ?? code))
+    );
+    let received;
+    for (let tries = 0; tries < 200 && !received; tries++) {
+      received = (await stub.calls())[0];
+      if (!received) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    t.after(() => {
+      try {
+        process.kill(received.pid, 'SIGKILL');
+      } catch {}
+    });
+    assert.ok(received?.file, 'the upload never started');
+    assert.equal(existsSync(received.file.path), true);
+    assert.equal(received.file.mode, 0o600);
+    child.kill(signal);
+    assert.equal(await exited, signal);
+    assert.equal(existsSync(dirname(received.file.path)), false, 'the secrets directory stays');
+    assert.deepEqual(await readdir(join(dir, 'runner')), []);
+  });
+}
 
 test('a shard derives the key itself, masks it before anything else, and gets no key from the pipeline', async (t) => {
   const { secret, key, outputs } = await deployed(t);
@@ -293,9 +369,9 @@ test('a request with the staging key follows no redirect, so the key never reach
   await assert.rejects(keyed(fetch)(`${url}/x`, { headers }), /answered 307/);
   const dev = await startDev(CONFIG, { remote: { url, key } });
   await assert.rejects(dev.fetch(`${url}/y`, { headers }), /answered 307/);
-  assert.deepEqual(seen, []);
+  assert.equal(seen.length, 0, 'a request with the key reached the second origin');
   await (await fetch(`${url}/followed`, { headers })).text();
-  assert.equal(seen.length, 1);
+  assert.equal(seen.length, 1, 'the control request did not follow the redirect');
   assert.ok(seen[0]['x-slicc-key'] === key, 'the redirecting stub did not see a followed key');
 });
 
@@ -385,7 +461,28 @@ test('no key is derived from a missing, empty, short or borrowed secret: a stagi
   }
 });
 
-test('the scan finds a key, "key=", a copy of the secret and the secrets object wherever they are', () => {
+test('a deployed Worker without a usable secret skips its rows outside a pull request, also on CI, while any other reason to skip still fails on CI', async (t) => {
+  const before = process.env.CI;
+  process.env.CI = '1';
+  t.after(() => {
+    if (before === undefined) delete process.env.CI;
+    else process.env.CI = before;
+  });
+  const skipped = [];
+  const row = { skip: (why) => skipped.push(why) };
+  const env = { GITHUB_EVENT_NAME: 'merge_group', GITHUB_RUN_ID: RUN };
+  const remote = await deployedAt('https://w.a.workers.dev/', env);
+  const dev = await startDev(CONFIG, { remote });
+  assert.equal(skipLocally(row, dev.skip), true);
+  assert.deepEqual(skipped, [remote.skip]);
+  assert.equal(skipLocally(row, undefined), false);
+  assert.throws(() => skipLocally(row, 'wrangler dev did not start'), {
+    message: 'wrangler dev did not start',
+  });
+  assert.equal(skipped.length, 1);
+});
+
+test('the scan finds a key, also split across lines, "key=", a copy of the secret and the secrets object wherever they are', () => {
   const key = 'ab'.repeat(32);
   assert.deepEqual(
     leaks({ a: 'https://w/?key=1', b: `x${key.toUpperCase()}x`, c: 'the s3cret' }, 's3cret'),
@@ -395,6 +492,19 @@ test('the scan finds a key, "key=", a copy of the secret and the secrets object 
       'c holds the staging key or its secret',
     ]
   );
+  const halves = `${key.slice(0, 30)}\n${key.slice(30)}`;
+  assert.deepEqual(
+    leaks({
+      d: `x ${halves} y`,
+      e: `${key.slice(0, 20)}\r\n${key.slice(20, 50)}\n${key.slice(50)}`,
+    }),
+    ['d holds a staging key split across lines', 'e holds a staging key split across lines']
+  );
+  assert.deepEqual(leaks({ f: 'the s3\ncret' }, 's3cret'), [
+    'f holds the staging key or its secret',
+  ]);
+  const shas = `${'1'.repeat(40)}\n${'2'.repeat(40)}\n${'3'.repeat(20)}`;
+  assert.deepEqual(leaks({ g: shas, h: `${'a'.repeat(63)}\nzz` }), []);
   const inputs = { GITHUB_ACTION_INPUTS: '{"github_token":true,"anthropic_api_key":false}' };
   assert.deepEqual(wholeSecrets({ ...inputs, A: '{ "github_token": "***", "B": "x" }' }), ['A']);
   assert.deepEqual(wholeSecrets(inputs), []);

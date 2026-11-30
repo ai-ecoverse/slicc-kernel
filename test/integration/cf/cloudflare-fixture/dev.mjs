@@ -45,9 +45,11 @@ function readyUrl(log) {
   return log.match(/Ready on \S*?(http:\/\/127\.0\.0\.1:\d+)/)?.[1];
 }
 
+const unreachable = new Set();
+
 export function skipLocally(t, why) {
   if (!why) return false;
-  if (process.env.CI) throw new Error(why);
+  if (process.env.CI && !unreachable.has(why)) throw new Error(why);
   t.skip(why);
   return true;
 }
@@ -184,7 +186,9 @@ export async function deployedAt(url, env = process.env) {
   const why = unusable(env);
   if (!why) return { url, key: await maskedKey(env) };
   const reason = `${why}: a deployed Worker takes only the key derived from it`;
-  return { url, [env.GITHUB_EVENT_NAME === 'pull_request' ? 'fail' : 'skip']: reason };
+  if (env.GITHUB_EVENT_NAME === 'pull_request') return { url, fail: reason };
+  unreachable.add(reason);
+  return { url, skip: reason };
 }
 
 export function client({ url, key }, scope = crypto.randomUUID()) {

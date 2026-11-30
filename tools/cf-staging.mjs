@@ -1,5 +1,8 @@
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync } from 'node:fs';
+import { appendFileSync, existsSync, rmSync } from 'node:fs';
+import { chmod, mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HEADER, maskedKey, SECRET, unusable } from './staging-key.mjs';
 
@@ -60,10 +63,7 @@ export async function answers(origin, key, { call = fetch, tries = 12, pauseMs =
   for (let left = tries; left > 0; left--) {
     const refused = await status(call, url, {});
     const allowed = await status(call, url, { [HEADER]: key });
-    const redirected = allowed >= 300 && allowed < 400;
-    if (refused === 403 && allowed !== undefined && !redirected && ![403, 410].includes(allowed)) {
-      return true;
-    }
+    if (refused === 403 && allowed === 404) return true;
     if (left > 1) await new Promise((resolve) => setTimeout(resolve, pauseMs));
   }
   return false;
@@ -104,12 +104,12 @@ export function apiCodes(output) {
   return [...new Set([...output.matchAll(/\[code: (\d+)\]/g)].map((found) => Number(found[1])))];
 }
 
-export const wranglerAt = (bin) => (args, env, input) =>
-  new Promise((resolve, reject) => {
+export const wranglerAt = (bin) => (args, env) =>
+  new Promise((done, reject) => {
     const child = spawn(bin, args, {
       cwd: REPO,
       env: childEnv(process.env, env),
-      stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
     let output = '';
     child.stdout.on('data', (chunk) => {
@@ -120,12 +120,11 @@ export const wranglerAt = (bin) => (args, env, input) =>
     });
     child.on('error', () => reject(new Error(`wrangler ${args[0]} did not start`)));
     child.on('close', (code) => {
-      if (code === 0) return resolve(output);
+      if (code === 0) return done(output);
       const codes = apiCodes(output);
       const said = codes.length > 0 ? ` (Cloudflare API codes ${codes.join(', ')})` : '';
       reject(Object.assign(new Error(`wrangler ${args[0]} exited with ${code}${said}`), { codes }));
     });
-    if (input !== undefined) child.stdin.end(input);
   });
 
 export const wrangler = wranglerAt(`${REPO}node_modules/.bin/wrangler`);
@@ -141,21 +140,66 @@ async function retried(work, pauseMs = 5000, tries = 3) {
   }
 }
 
-async function api(path, token, { method = 'GET', call = fetch } = {}) {
-  const response = await call(`${API}${path}`, {
+function asked(path, token, method, call) {
+  return call(`${API}${path}`, {
     method,
     headers: { authorization: `Bearer ${token}` },
+    redirect: 'manual',
     signal: AbortSignal.timeout(30_000),
   });
-  const body = await response.json();
-  if (!response.ok || !body.success) throw new Error(`${method} ${path}: ${response.status}`);
+}
+
+async function api(path, token, { method = 'GET', call = fetch } = {}) {
+  const response = await asked(path, token, method, call);
+  const body = response.ok ? await response.json().catch(() => undefined) : undefined;
+  if (!body?.success) {
+    if (!response.bodyUsed) await response.body?.cancel();
+    throw new Error(`${method} ${path}: ${response.status}`);
+  }
   return body.result;
 }
 
-async function accountOf(token, given) {
+async function accountOf(token, given, call) {
   if (given) return given;
-  const accounts = await api('/accounts', token);
+  const accounts = await api('/accounts', token, { call });
   return accounts.length === 1 ? accounts[0].id : undefined;
+}
+
+export async function absent(token, account, name, call = fetch) {
+  if (!token || !account) return false;
+  const path = `/accounts/${account}/workers/scripts/${name}`;
+  const response = await asked(path, token, 'GET', call).catch(() => undefined);
+  await response?.body?.cancel();
+  return response?.status === 404;
+}
+
+export async function withSecrets(secrets, base, work) {
+  const root = resolve(base);
+  if (`${root}/`.startsWith(REPO))
+    throw new Error('the secrets file must live outside the checkout');
+  const dir = await mkdtemp(join(root, 'slicc-staging-'));
+  const drop = () => rmSync(dir, { recursive: true, force: true });
+  const signals = ['SIGINT', 'SIGTERM'];
+  const quiet = () => {
+    for (const name of signals) process.off(name, stopped);
+    process.off('exit', drop);
+  };
+  const stopped = (signal) => {
+    drop();
+    quiet();
+    process.kill(process.pid, signal);
+  };
+  for (const name of signals) process.on(name, stopped);
+  process.on('exit', drop);
+  try {
+    await chmod(dir, 0o700);
+    const file = join(dir, 'secrets.json');
+    await writeFile(file, JSON.stringify(secrets), { mode: 0o600, flag: 'wx' });
+    return await work(file);
+  } finally {
+    quiet();
+    drop();
+  }
 }
 
 export async function sweep(token, account, keep, call = fetch) {
@@ -172,32 +216,22 @@ export async function sweep(token, account, keep, call = fetch) {
   return { gone, kept };
 }
 
-const GONE = [10007, 10090];
-
-async function removed(run, config, name, auth, retryMs) {
+async function removed(run, config, name, given, options) {
   const args = ['delete', name, '--config', config, '--force'];
-  const gone = (error) => {
-    if (error.codes?.some((code) => GONE.includes(code))) return '';
-    throw error;
-  };
-  return retried(() => run(args, auth).catch(gone), retryMs).then(
-    () => true,
-    () => false
-  );
+  await retried(() => run(args, given.auth), options.retryMs).catch(() => undefined);
+  return absent(given.token, given.account, name, options.api);
 }
 
 async function deployed(run, config, name, given, options) {
-  const { expires, runId, auth, secret, key } = given;
+  const { expires, runId, auth, secret, key, temp } = given;
   try {
+    const args = ['deploy', '--config', config, '--name', name];
     const vars = ['--var', `EXPIRES:${expires}`, '--var', `RUN:${runId}`];
-    const printed = await retried(
-      () => run(['deploy', '--config', config, '--name', name, ...vars], auth),
-      options.retryMs
+    const printed = await withSecrets({ KEY_SECRET: secret }, temp, (file) =>
+      retried(() => run([...args, ...vars, '--secrets-file', file], auth), options.retryMs)
     );
     const origin = deployedOrigin(printed, name);
     if (!origin) throw new Error(`wrangler deploy printed no workers.dev address for ${name}`);
-    const put = ['secret', 'put', 'KEY_SECRET', '--config', config, '--name', name];
-    await retried(() => run(put, auth, secret), options.retryMs);
     if (!(await answers(origin, key, options))) {
       throw new Error(
         `${name} does not refuse a request without the run's staging key and take one with it`
@@ -205,7 +239,7 @@ async function deployed(run, config, name, given, options) {
     }
     return origin;
   } catch (error) {
-    if (await removed(run, config, name, auth, options.retryMs)) {
+    if (await removed(run, config, name, given, options)) {
       throw new Error(`${headline(error.message)}, so ${name} is deleted`);
     }
     const stranded = `${headline(error.message)}, and ${name} could not be deleted`;
@@ -226,14 +260,15 @@ export async function staging(env = process.env, login = false, run = wrangler, 
   const runId = env.GITHUB_RUN_ID;
   const name = workerName(pr);
   const account = token
-    ? await accountOf(token, env.SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID)
+    ? await accountOf(token, env.SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID, options.api)
     : env.SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID;
   const auth = {
     ...(token ? { CLOUDFLARE_API_TOKEN: token } : {}),
     ...(account ? { CLOUDFLARE_ACCOUNT_ID: account } : {}),
   };
   const expires = Date.now() + LIFETIME_MS;
-  const given = { expires, runId, auth, secret, key };
+  const temp = env.RUNNER_TEMP || tmpdir();
+  const given = { expires, runId, auth, secret, key, temp, token, account };
   const origin = await deployed(run, CONFIG, name, given, options);
   const waits = fixtureName(pr);
   const fixture = await deployed(run, FIXTURE, waits, given, options).then(
@@ -246,7 +281,10 @@ export async function staging(env = process.env, login = false, run = wrangler, 
   const none = { gone: [], kept: [] };
   const swept =
     token && account
-      ? await sweep(token, account, name).catch((error) => ({ gone: [], kept: [error.message] }))
+      ? await sweep(token, account, name, options.api).catch((error) => ({
+          gone: [],
+          kept: [headline(error.message)],
+        }))
       : none;
   const url = stagingUrl(origin, fixture.origin);
   return { name, origin, url, expires, fixture, swept };
