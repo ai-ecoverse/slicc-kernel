@@ -6,8 +6,9 @@ import type { CdpHook } from './cdp/types.ts';
 import { serveClient } from './client/serve-client.ts';
 import {
   type Abi,
-  binfmtOf,
-  binfmtSuffix,
+  type BinfmtRule,
+  binfmtFor,
+  binfmtHex,
   type Command,
   type CommandVariant,
   pnpmGlobalRoots,
@@ -130,7 +131,7 @@ import type { TlsEngine, TlsEngineModule } from './kernel/net/tls-engine.ts';
 import type { RealmTransport } from './kernel/net/transport.ts';
 import type { NetworkUplink } from './kernel/net/uplink.ts';
 import { PackageSwaps } from './kernel/package-swaps.ts';
-import { fileIdentity, type ProcessInfo } from './kernel/proc-info.ts';
+import { type BinfmtLine, fileIdentity, type ProcessInfo } from './kernel/proc-info.ts';
 import { DEFAULT_UMASK } from './kernel/process.ts';
 import type { ForkState, Program } from './kernel/protocol.ts';
 import { PtyTable } from './kernel/pty.ts';
@@ -915,7 +916,7 @@ export class Launcher {
   private readonly env: Record<string, string>;
   private readonly catalogs = new Map<string, Promise<Map<string, Command>>>();
   private readonly ownCatalogs = new Map<string, Promise<ReadonlySet<string>>>();
-  private readonly binfmts = new Map<string, Promise<Map<string, string>>>();
+  private readonly binfmts = new Map<string, Promise<BinfmtRule[]>>();
   private scopes: Promise<UserScopes> | undefined;
   private unwatchScopes: () => void = () => undefined;
   private readonly warned = new Set<string>();
@@ -1355,7 +1356,8 @@ export class Launcher {
     return new Set(roots.flat());
   }
 
-  private interpreters(scope = ''): Promise<Map<string, string>> {
+  private interpreters(scope = ''): Promise<BinfmtRule[]> {
+    if (this.leaseImage) return Promise.resolve([]);
     let found = this.binfmts.get(scope);
     if (!found) {
       found = this.roots(scope).then((roots) =>
@@ -1660,6 +1662,31 @@ export class Launcher {
     return command?.script ? command : undefined;
   }
 
+  private async interpreterWords(
+    head: Uint8Array,
+    script: string,
+    argv0: string,
+    scope: string
+  ): Promise<{ words: string[]; kept: string[] } | undefined> {
+    const bang = shebang(head);
+    if (bang) return { words: bang, kept: [] };
+    if (isWasm(head)) return undefined;
+    const binfmt = binfmtFor(await this.interpreters(scope), script, head);
+    if (!binfmt) return undefined;
+    return { words: [binfmt.command], kept: binfmt.preserveArgv0 ? [argv0] : [] };
+  }
+
+  async binfmtLines(uid = 0): Promise<BinfmtLine[]> {
+    const rules = await this.interpreters(await this.scopeOf(uid));
+    return rules.map(({ name, pkg, command, preserveArgv0, offset, magic, mask }) => ({
+      name,
+      pkg,
+      command,
+      preserveArgv0,
+      ...(magic && mask ? { offset, magic: binfmtHex(magic), mask: binfmtHex(mask) } : {}),
+    }));
+  }
+
   private async interpreted(
     file: string,
     argv: string[],
@@ -1673,11 +1700,10 @@ export class Launcher {
     const named = byPath ? { [script]: this.fs.resolvePath(cwd, file) } : {};
     const head = await this.head(script);
     if (!head) return undefined;
-    const binfmt = isWasm(head) ? undefined : binfmtOf(await this.interpreters(scope), script);
-    const words = shebang(head) ?? (binfmt ? [binfmt] : undefined);
+    const words = await this.interpreterWords(head, script, argv[0] ?? file, scope);
     if (!words) return undefined;
-    const { interp, args } = shebangCommand(words);
-    const passed = [...args, command ? script : file, ...argv.slice(1)];
+    const { interp, args } = shebangCommand(words.words);
+    const passed = [...args, command ? script : file, ...words.kept, ...argv.slice(1)];
     if (!interp) return undefined;
     const found = await this.resolve(interp, interp, cwd, scope);
     if (!found) {
@@ -2018,13 +2044,12 @@ export class Launcher {
   }
 
   private async binfmtManifests(scripts: string[]): Promise<string[]> {
-    const sources = new Map<string, string>();
-    const binfmts = await scanBinfmts(this.scanned, await this.roots(), undefined, sources);
+    const binfmts = await scanBinfmts(this.scanned, await this.roots());
     const manifests: string[] = [];
     for (const script of scripts) {
       const head = await this.head(script);
       if (!head || isWasm(head) || shebang(head)) continue;
-      const pkg = sources.get(binfmtSuffix(binfmts, script) ?? '');
+      const pkg = binfmtFor(binfmts, script, head)?.pkg;
       if (pkg !== undefined) manifests.push(`${pkg}/package.json`);
     }
     return manifests;
@@ -2066,9 +2091,10 @@ export class Launcher {
   ): Promise<'ENOEXEC' | 'ENOENT' | 'EACCES'> {
     const path = this.fs.resolvePath(cwd, file);
     if (await this.directory(file, path)) return 'EACCES';
-    const head = await this.base.readFileBuffer(path).catch(() => null);
-    if (!head || (head[0] === 0x23 && head[1] === 0x21)) return 'ENOENT';
-    return binfmtOf(await this.interpreters(scope), path) ? 'ENOENT' : 'ENOEXEC';
+    const bytes = await this.base.readFileBuffer(path).catch(() => null);
+    if (!bytes || (bytes[0] === 0x23 && bytes[1] === 0x21)) return 'ENOENT';
+    const head = bytes.subarray(0, SHEBANG_MAX);
+    return binfmtFor(await this.interpreters(scope), path, head) ? 'ENOENT' : 'ENOEXEC';
   }
 
   private async directory(file: string, path: string): Promise<boolean> {
@@ -2813,6 +2839,7 @@ export class Launcher {
           : undefined,
       renameSeq: (from, to) => this.renameLog.seqOf(from, to),
       mounts: () => this.mounts.list(),
+      binfmts: () => this.binfmtLines(this.credOf(pid).euid),
       mount: (call, signal) => this.processMount(pid, call, signal),
       umount: (target, flags) => this.processUmount(pid, target, flags),
       jobs: this.jobs,

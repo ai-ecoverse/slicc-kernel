@@ -3,7 +3,7 @@ import type { DeviceNodeInfo } from '../kernel/devices.ts';
 import type { DeviceMeta, HeldMeta, PollState } from '../kernel/fd-table.ts';
 import { type CwdAnswer, HeldCwd, type HeldCwdReply } from '../kernel/held-cwd.ts';
 import { initHostname } from '../kernel/net/loopback-names.ts';
-import type { MountLine, ProcessListing } from '../kernel/proc-info.ts';
+import type { BinfmtLine, MountLine, ProcessListing } from '../kernel/proc-info.ts';
 import {
   type ForkState,
   type InheritedFd,
@@ -293,6 +293,9 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     },
     mountList() {
       return json(call({ op: 'mount-list' }, 'mount-list')) as MountLine[];
+    },
+    binfmtList() {
+      return json(call({ op: 'binfmt-list' }, 'binfmt-list')) as BinfmtLine[];
     },
     setLock(target, kind, start, len, wait) {
       const req = { op: 'lk-set' as const, ...target, kind, start, len, ...(wait ? { wait } : {}) };

@@ -1,9 +1,9 @@
 import type { DeviceNodeInfo } from '../../kernel/devices.ts';
-import type { MountLine, ProcessListing } from '../../kernel/proc-info.ts';
+import type { BinfmtLine, MountLine, ProcessListing } from '../../kernel/proc-info.ts';
 import { inSys, SysTree } from '../../kernel/sysfs.ts';
 import type { SyncSabRequestBody } from '../../realm/sync-sab-wire.ts';
 import { memorySource } from '../procfs.ts';
-import { inProc, ProcTree } from '../wasi/wasi-procfs.ts';
+import { inBinfmtMisc, inProc, ProcTree } from '../wasi/wasi-procfs.ts';
 import { type DevStep, devAsync, devSync } from './js-dev.ts';
 import { index, readingInto } from './js-io.ts';
 import { JsCallError } from './js-kernel.ts';
@@ -39,8 +39,9 @@ export function* sysStep<T>(abs: string, run: (tree: ReadTree) => T): DevStep<T>
 export function* procStep<T>(abs: string, pid: number, run: (tree: ProcTree) => T): DevStep<T> {
   const listing = (yield { op: 'proc-list' }) as ProcessListing;
   const mounts = abs === '/proc/mounts' ? ((yield { op: 'mount-list' }) as MountLine[]) : [];
+  const binfmts = inBinfmtMisc(abs) ? ((yield { op: 'binfmt-list' }) as BinfmtLine[]) : [];
   const tree = new ProcTree(
-    { procList: () => listing, mountList: () => mounts },
+    { procList: () => listing, mountList: () => mounts, binfmtList: () => binfmts },
     pid,
     memorySource()
   );

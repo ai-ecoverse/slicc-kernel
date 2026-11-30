@@ -1,6 +1,6 @@
 import type { DeviceMetaChange, DeviceNodeInfo } from '../kernel/devices.ts';
 import type { HeldMeta, PollState } from '../kernel/fd-table.ts';
-import type { MountLine, ProcessListing } from '../kernel/proc-info.ts';
+import type { BinfmtLine, MountLine, ProcessListing } from '../kernel/proc-info.ts';
 import type { Termios } from '../kernel/tty.ts';
 import type { EmscriptenFsForHook } from '../realm/emscripten-vfs-hook.ts';
 import { useKernelFdMetadata } from './fd-metadata.ts';
@@ -252,6 +252,7 @@ export interface ProcessSys {
   openEmbedder?(flags: number): number;
   procList?(): ProcessListing;
   mountList?(): MountLine[];
+  binfmtList?(): BinfmtLine[];
 }
 
 export interface StreamOps {

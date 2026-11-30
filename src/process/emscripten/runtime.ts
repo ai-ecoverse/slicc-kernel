@@ -1,5 +1,5 @@
 import type { DeviceNodeInfo } from '../../kernel/devices.ts';
-import type { MountLine, ProcessListing } from '../../kernel/proc-info.ts';
+import type { BinfmtLine, MountLine, ProcessListing } from '../../kernel/proc-info.ts';
 import type { WasmSyscall } from '../../kernel/process.ts';
 import { WASM_PROCESS_READY, type WasmProcessInitMsg } from '../../kernel/protocol.ts';
 import { SIG } from '../../kernel/signals.ts';
@@ -45,6 +45,7 @@ function procTree(call: (req: WasmSyscall) => unknown, pid: number): ProcTree {
     {
       procList: () => call({ op: 'proc-list' }) as ProcessListing,
       mountList: () => call({ op: 'mount-list' }) as MountLine[],
+      binfmtList: () => call({ op: 'binfmt-list' }) as BinfmtLine[],
     },
     pid
   );

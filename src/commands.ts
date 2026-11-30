@@ -504,14 +504,64 @@ export async function scanFilesystems(
 }
 
 const SUFFIX = /^\.[A-Za-z0-9_+-][A-Za-z0-9._+-]*$/;
+const RULE = /^[a-z][a-z0-9-]*$/;
+const HEX = /^(?:[0-9a-fA-F]{2})+$/;
+export const BINFMT_MAGIC_MAX = 256;
+
+export interface BinfmtRule {
+  name: string;
+  pkg: string;
+  command: string;
+  preserveArgv0: boolean;
+  offset?: number;
+  magic?: Uint8Array;
+  mask?: Uint8Array;
+}
+
+function hexBytes(text: unknown): Uint8Array | undefined {
+  if (typeof text !== 'string' || !HEX.test(text)) return undefined;
+  return Uint8Array.from(text.match(/../g) as string[], (pair) => Number.parseInt(pair, 16));
+}
+
+export function binfmtHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export function magicRule(name: string, pkg: string, declared: unknown): BinfmtRule | undefined {
+  if (!RULE.test(name) || !declared || typeof declared !== 'object') return undefined;
+  const rule = declared as Record<string, unknown>;
+  const magic = hexBytes(rule.magic);
+  const offset = rule.offset ?? 0;
+  if (!magic || typeof rule.command !== 'string' || !NAME.test(rule.command)) return undefined;
+  if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0) return undefined;
+  if (offset + magic.length > BINFMT_MAGIC_MAX) return undefined;
+  const mask =
+    rule.mask === undefined ? new Uint8Array(magic.length).fill(0xff) : hexBytes(rule.mask);
+  if (mask?.length !== magic.length) return undefined;
+  const preserveArgv0 = rule.preserveArgv0 === true;
+  return { name, pkg, command: rule.command, preserveArgv0, offset, magic, mask };
+}
+
+export function magicMatches(rule: BinfmtRule, head: Uint8Array): boolean {
+  const { magic, mask, offset = 0 } = rule;
+  if (!magic || !mask || head.length < offset + magic.length) return false;
+  return magic.every(
+    (byte, i) => (((head[offset + i] as number) ^ byte) & (mask[i] as number)) === 0
+  );
+}
+
+function binfmtEntry(pkg: string, key: string, value: unknown): BinfmtRule | undefined {
+  if (!SUFFIX.test(key)) return magicRule(key, pkg, value);
+  if (typeof value !== 'string' || !NAME.test(value)) return undefined;
+  return { name: key, pkg, command: value, preserveArgv0: false };
+}
 
 export async function scanBinfmts(
   fs: KernelFs,
   modules: string | string[],
-  warn: (message: string) => void = () => {},
-  owners = new Map<string, string>()
-): Promise<Map<string, string>> {
-  const found = new Map<string, string>();
+  warn: (message: string) => void = () => {}
+): Promise<BinfmtRule[]> {
+  const found = new Map<string, BinfmtRule>();
   for (const pkg of await packagesIn(fs, modules)) {
     let manifest: Manifest;
     try {
@@ -521,37 +571,32 @@ export async function scanBinfmts(
     }
     const declared = manifest.slicc?.binfmt;
     if (!declared || typeof declared !== 'object') continue;
-    for (const [suffix, command] of Object.entries(declared)) {
-      if (!SUFFIX.test(suffix) || typeof command !== 'string' || !NAME.test(command)) continue;
-      const owner = owners.get(suffix);
-      if (owner === undefined) {
-        found.set(suffix, command);
-        owners.set(suffix, pkg);
-      } else if (found.get(suffix) !== command) {
+    for (const [key, value] of Object.entries(declared)) {
+      const rule = binfmtEntry(pkg, key, value);
+      if (!rule) continue;
+      const had = found.get(key);
+      if (had === undefined) found.set(key, rule);
+      else if (had.command !== rule.command)
         warn(
-          `binfmt ${suffix}: ${owner} maps it to ${found.get(suffix)}, so ${pkg}'s ${command} is ignored`
+          `binfmt ${key}: ${had.pkg} maps it to ${had.command}, so ${pkg}'s ${rule.command} is ignored`
         );
-      }
     }
   }
-  return found;
+  return [...found.values()];
 }
 
-export function binfmtSuffix(
-  binfmts: ReadonlyMap<string, string>,
-  path: string
-): string | undefined {
+export function binfmtFor(
+  rules: readonly BinfmtRule[],
+  path: string,
+  head?: Uint8Array
+): BinfmtRule | undefined {
+  const magic = head && rules.find((rule) => magicMatches(rule, head));
+  if (magic) return magic;
   const name = path.slice(path.lastIndexOf('/') + 1);
-  let best: string | undefined;
-  for (const suffix of binfmts.keys()) {
-    if (name.length > suffix.length && name.endsWith(suffix)) {
-      if (best === undefined || suffix.length > best.length) best = suffix;
-    }
+  let best: BinfmtRule | undefined;
+  for (const rule of rules) {
+    if (rule.magic || name.length <= rule.name.length || !name.endsWith(rule.name)) continue;
+    if (best === undefined || rule.name.length > best.name.length) best = rule;
   }
   return best;
-}
-
-export function binfmtOf(binfmts: ReadonlyMap<string, string>, path: string): string | undefined {
-  const best = binfmtSuffix(binfmts, path);
-  return best === undefined ? undefined : binfmts.get(best);
 }
