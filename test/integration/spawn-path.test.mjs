@@ -131,3 +131,202 @@ test("a user's own pnpm-global command run by a bare name through timeout (posix
   const r = await sh('timeout 5 mine; timeout 5 both; echo done', 'cone');
   assert.equal(r.stdout, 'mine ran\nmine ran\ndone\n', r.stderr);
 });
+
+const BARE = [
+  'import errno, os',
+  'env = dict(os.environ)',
+  'def go(name):',
+  '    try:',
+  '        pid = os.posix_spawn(name, [name], env)',
+  "        print(name, 'ran', os.waitpid(pid, 0)[1] >> 8, flush=True)",
+  '    except OSError as e:',
+  '        print(name, errno.errorcode.get(e.errno, e.errno), flush=True)',
+  "for name in ('noexec', 'nox', 'unread', 'unread.bsh', 'ok', 'ok.bsh', 'plain', 'true', 'missing'):",
+  '    go(name)',
+  "os.chdir('d')",
+  "os.chmod('/home/cone/w/d', 0o600)",
+  "go('inner')",
+  "os.chmod('/home/cone/w/d', 0o700)",
+  "go('inner')",
+  "os.chdir('..')",
+  'try:',
+  "    os.execv('noexec', ['noexec'])",
+  'except OSError as e:',
+  "    print('execv noexec', errno.errorcode.get(e.errno, e.errno), flush=True)",
+  "os.execv('ok', ['ok'])",
+].join('\n');
+
+test('a bare name that asks for no PATH search and names a file in the cwd is checked as ./name would be: no x, no r on a #! or binfmt script, or no search on the cwd is EACCES; a permitted one runs, and a catalog command still wins (#1955)', {
+  timeout: 180_000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  await kernel.writeFile(
+    '/node_modules/bsh/package.json',
+    JSON.stringify({ name: 'bsh', version: '1.0.0', slicc: { binfmt: { '.bsh': 'sh' } } })
+  );
+  await kernel.users.add({ name: 'cone' });
+  const sh = "'#!/bin/sh\\nexit 7\\n'";
+  const setup = [
+    'mkdir -p w/d && cd w',
+    `printf ${sh} > noexec && chmod 644 noexec`,
+    'cp /usr/bin/true nox && chmod 644 nox',
+    `printf ${sh} > unread && chmod 311 unread`,
+    "printf 'exit 7\\n' > unread.bsh && chmod 311 unread.bsh",
+    `printf ${sh} > ok && chmod 755 ok`,
+    "printf 'exit 7\\n' > ok.bsh && chmod 755 ok.bsh",
+    "printf 'exit 7\\n' > plain && chmod 755 plain",
+    `printf ${sh} > true && chmod 644 true`,
+    `printf ${sh} > d/inner && chmod 755 d/inner`,
+  ].join(' && ');
+  const user = { cwd: '/home/cone', user: 'cone' };
+  const made = await kernel.run(['bash', '-c', setup], user);
+  assert.equal(made.status, 0, made.stderr);
+  const py = `python3 -c "$(echo ${Buffer.from(BARE).toString('base64')} | base64 -d)"`;
+  const r = await kernel.run(['bash', '-c', `cd w && ${py}`], user);
+  assert.deepEqual(
+    { status: r.status, stdout: r.stdout.trim().split('\n') },
+    {
+      status: 7,
+      stdout: [
+        'noexec EACCES',
+        'nox EACCES',
+        'unread EACCES',
+        'unread.bsh EACCES',
+        'ok ran 7',
+        'ok.bsh ran 7',
+        'plain ENOEXEC',
+        'true ran 0',
+        'missing ENOENT',
+        'inner EACCES',
+        'inner ran 7',
+        'execv noexec EACCES',
+      ],
+    },
+    r.stderr
+  );
+  const cwd = { cwd: '/home/cone/w', user: 'cone' };
+  await assert.rejects(kernel.run(['noexec'], cwd), { code: 'EACCES' });
+  await assert.rejects(kernel.run(['unread.bsh'], cwd), { code: 'EACCES' });
+  assert.equal((await kernel.run(['ok.bsh'], cwd)).status, 7);
+});
+
+const RACE = [
+  'import errno, os',
+  "os.chdir('w')",
+  'try:',
+  "    pid = os.posix_spawn('later', ['later'], dict(os.environ))",
+  "    print('ran', os.waitpid(pid, 0)[1] >> 8, flush=True)",
+  'except OSError as e:',
+  '    print(errno.errorcode.get(e.errno, e.errno), flush=True)',
+].join('\n');
+
+async function fileHandle(kernel, path) {
+  const parts = path.split('/').filter(Boolean);
+  const name = parts.pop();
+  let dir = kernel.root;
+  for (const part of parts) dir = await dir.getDirectoryHandle(part);
+  return dir.getFileHandle(name);
+}
+
+function held(handle) {
+  const reached = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const getFile = handle.getFile.bind(handle);
+  handle.getFile = async () => {
+    const file = await getFile();
+    file.arrayBuffer = async () => {
+      delete handle.getFile;
+      reached.resolve('held');
+      await release.promise;
+      return (await getFile()).arrayBuffer();
+    };
+    return file;
+  };
+  return { reached: reached.promise, release: () => release.resolve() };
+}
+
+test('a bare name whose plan chose the file in the cwd is checked as that file even when the catalog gains the name before the check: kernel.run and a WASIX posix_spawn are EACCES, and the next exec runs the new command (#1955 review)', {
+  timeout: 180_000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  await kernel.users.add({ name: 'cone' });
+  const user = { cwd: '/home/cone', user: 'cone' };
+  const inW = { cwd: '/home/cone/w', user: 'cone' };
+  const script = "'#!/bin/sh\\necho cwd ran\\n'";
+  const made = await kernel.run(
+    [
+      'bash',
+      '-c',
+      `mkdir w && printf ${script} > w/late && printf ${script} > w/later && chmod 644 w/late w/later`,
+    ],
+    user
+  );
+  assert.equal(made.status, 0, made.stderr);
+  const race = async (name, start) => {
+    const hold = held(await fileHandle(kernel, `/home/cone/w/${name}`));
+    const running = start();
+    const settled = running.then(
+      () => 'settled',
+      () => 'settled'
+    );
+    assert.equal(await Promise.race([hold.reached, settled]), 'held');
+    const manifest = { name, slicc: { commands: { [name]: { script: 'run' } } } };
+    await kernel.writeFile(`/node_modules/${name}/package.json`, JSON.stringify(manifest));
+    await kernel.writeFile(`/node_modules/${name}/run`, '#!/bin/sh\necho catalog ran\n');
+    assert.equal((await kernel.run(['true'])).status, 0);
+    hold.release();
+    return running;
+  };
+  await assert.rejects(
+    race('late', () => kernel.run(['late'], inW)),
+    { code: 'EACCES' }
+  );
+  assert.deepEqual(await race('later', () => kernel.run(['python3', '-c', RACE], user)), {
+    status: 0,
+    stdout: 'EACCES\n',
+    stderr: '',
+  });
+  assert.equal((await kernel.run(['late'], inW)).stdout, 'catalog ran\n');
+  assert.equal((await kernel.run(['python3', '-c', RACE], user)).stdout, 'catalog ran\nran 0\n');
+});
+
+test('a real file under /usr/bin or /bin that no catalog command provides needs x like any other file: kernel.run, a spawn by its path and a PATH search that reaches it are EACCES (126) without it, while root with x, a permitted one and a catalog entry still run (#1955 review)', {
+  timeout: 180_000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  await kernel.users.add({ name: 'cone' });
+  await kernel.writeFile('/usr/bin/realx', '#!/bin/sh\necho real ran\n', { mode: 0o744 });
+  await kernel.writeFile('/usr/bin/realnox', '#!/bin/sh\necho never\n', { mode: 0o644 });
+  await kernel.writeFile('/bin/realok', '#!/bin/sh\necho ok ran\n', { mode: 0o755 });
+  const cone = { cwd: '/home/cone', user: 'cone' };
+  await assert.rejects(kernel.run(['/usr/bin/realx'], cone), { code: 'EACCES' });
+  await assert.rejects(kernel.run(['/usr/bin/realnox'], { cwd: '/' }), { code: 'EACCES' });
+  assert.deepEqual(await kernel.run(['/usr/bin/realx'], { cwd: '/' }), {
+    status: 0,
+    stdout: 'real ran\n',
+    stderr: '',
+  });
+  const r = await kernel.run(
+    [
+      'bash',
+      '-c',
+      'for c in /usr/bin/realx realx /bin/realok realok /usr/bin/true; do out=$(timeout 5 $c 2>&1); rc=$?; echo "$c => rc $rc${out:+ $out}"; done',
+    ],
+    cone
+  );
+  const lines = r.stdout.trim().split('\n');
+  assert.equal(lines.length, 5, r.stdout + r.stderr);
+  assert.match(lines[0], /^\/usr\/bin\/realx => rc 126 .*Permission denied$/);
+  assert.match(lines[1], /^realx => rc 126 .*Permission denied$/);
+  assert.equal(lines[2], '/bin/realok => rc 0 ok ran');
+  assert.equal(lines[3], 'realok => rc 0 ok ran');
+  assert.equal(lines[4], '/usr/bin/true => rc 0');
+});

@@ -456,6 +456,11 @@ interface Planned {
   recheck?: ((planned: Planned) => Promise<void>) | undefined;
 }
 
+interface Plan {
+  planned?: Planned | undefined;
+  examined?: string;
+}
+
 interface Redeemed {
   env: Record<string, string>;
   pid?: number;
@@ -1660,9 +1665,9 @@ export class Launcher {
     argv: string[],
     cwd: string,
     scope: string,
+    command: Command | undefined,
     depth = 0
   ): Promise<Planned | undefined> {
-    const command = await this.scriptCommand(file, cwd, scope);
     const script = command?.script ?? this.fs.resolvePath(cwd, file);
     const byPath = command && file.includes('/') && !COMMAND.test(file);
     const named = byPath ? { [script]: this.fs.resolvePath(cwd, file) } : {};
@@ -1676,10 +1681,17 @@ export class Launcher {
     if (!interp) return undefined;
     const found = await this.resolve(interp, interp, cwd, scope);
     if (!found) {
-      if (depth >= MAX_INTERPRETERS || !(await this.scriptCommand(interp, cwd, scope))) {
-        return undefined;
-      }
-      const inner = await this.interpreted(interp, [interp, ...passed], cwd, scope, depth + 1);
+      const next =
+        depth < MAX_INTERPRETERS ? await this.scriptCommand(interp, cwd, scope) : undefined;
+      if (!next) return undefined;
+      const inner = await this.interpreted(
+        interp,
+        [interp, ...passed],
+        cwd,
+        scope,
+        next,
+        depth + 1
+      );
       const via = [interp, ...(inner?.via ?? [])];
       const sources = [script, ...(inner?.sources ?? [])];
       const bins = [...(command?.bin ? [script] : []), ...(inner?.bins ?? [])];
@@ -1712,7 +1724,7 @@ export class Launcher {
     scope: string,
     argv0?: unknown,
     catalogOnly = false
-  ): Promise<Planned | undefined> {
+  ): Promise<Plan> {
     if (
       this.leaseImage &&
       file !== 'playwright-cli' &&
@@ -1729,17 +1741,20 @@ export class Launcher {
       const shim = direct.shim
         ? { sources: [direct.shim], asked: direct.asked ? { [direct.shim]: direct.asked } : {} }
         : {};
-      return { target: direct, args: [...(direct.prefix ?? []), ...argv.slice(1)], ...shim };
+      const args = [...(direct.prefix ?? []), ...argv.slice(1)];
+      return { planned: { target: direct, args, ...shim } };
     }
-    if (catalogOnly && !(await this.scriptCommand(file, cwd, scope))) return undefined;
-    const script = await this.interpreted(file, argv, cwd, scope);
-    return script && { ...script, script: true };
+    const command = await this.scriptCommand(file, cwd, scope);
+    if (catalogOnly && !command) return {};
+    const examined = command || file === '' ? {} : { examined: this.fs.resolvePath(cwd, file) };
+    const script = await this.interpreted(file, argv, cwd, scope, command);
+    return { planned: script && { ...script, script: true }, ...examined };
   }
 
   private async mayExec(
     cred: Readonly<Cred>,
     req: { file: string; cwd: string; pid: number; tag?: string | undefined },
-    planned: Planned | undefined
+    { planned, examined }: Plan
   ): Promise<void> {
     const { dac } = this;
     if (!dac) return;
@@ -1752,10 +1767,8 @@ export class Launcher {
       links: this.links.get(req.pid),
     };
     const byPath = (file: string) => file.includes('/') && !COMMAND.test(file);
-    if (byPath(req.file)) {
-      const path = this.fs.resolvePath(req.cwd, req.file);
-      await need(g, 'exec', path, planned?.script ? R_OK | X_OK : X_OK);
-    }
+    const path = byPath(req.file) ? this.fs.resolvePath(req.cwd, req.file) : examined;
+    if (path !== undefined) await need(g, 'exec', path, planned?.script ? R_OK | X_OK : X_OK);
     const via = planned?.via ?? [];
     for (const [i, file] of via.entries()) {
       if (!byPath(file)) continue;
@@ -1822,9 +1835,9 @@ export class Launcher {
       throw codeOf(err) === 'EACCES' ? new SpawnError('EACCES') : err;
     };
     const file = await this.execFile(req.file, req.cwd, this.execGuard(cred, ppid)).catch(refused);
-    const planned = await this.plan(file, req.argv, req.cwd, scope, req.argv0, catalogOnly);
-    await this.mayExec(cred, { ...req, file, pid: ppid }, planned).catch(refused);
-    if (planned) return planned;
+    const plan = await this.plan(file, req.argv, req.cwd, scope, req.argv0, catalogOnly);
+    await this.mayExec(cred, { ...req, file, pid: ppid }, plan).catch(refused);
+    if (plan.planned) return plan.planned;
     throw new SpawnError(catalogOnly ? 'ENOENT' : await this.unrunnable(file, req.cwd, scope));
   }
 
@@ -2019,7 +2032,7 @@ export class Launcher {
 
   private async backing(asked: string, cwd: string): Promise<string[] | undefined> {
     const file = await this.execFile(asked, cwd);
-    const planned = await this.plan(file, [file], cwd, '');
+    const { planned } = await this.plan(file, [file], cwd, '');
     return planned && this.backingOf(planned, file, cwd, '');
   }
 
@@ -4348,7 +4361,7 @@ export class Launcher {
     const plan = async () => {
       const found = await this.plan(file, argv, cwd, scope);
       await this.mayExec(credOf(account), { file, cwd, pid: 0, tag }, found);
-      return found;
+      return found.planned;
     };
     const planned = await plan();
     return { cwd, file, planned: planned && { ...planned, replan: plan } };
