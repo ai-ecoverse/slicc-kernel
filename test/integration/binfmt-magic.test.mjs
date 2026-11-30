@@ -367,24 +367,32 @@ test('the listing leaves out a rule whose manifest the reader can’t read', asy
   assert.equal((await sh(listing, { cwd: '/' })).stdout, 'open-id private-id status cat 0\n');
 });
 
-test('a rule whose magic or mask is longer than 256 bytes of hex is dropped before it is decoded', async (t) => {
+test('a rule whose magic or mask is longer than 256 bytes of hex is dropped before it is decoded, costing no more than reading as large a manifest', async (t) => {
   const { kernel, sh } = await boot(t);
   const huge = 'ab'.repeat(16 * 1024 * 1024);
   await pkg(kernel, '/node_modules/rules', {
     binfmt: { 'small-id': { magic: 'cafe', command: 'echoer' } },
   });
-  await pkg(kernel, '/node_modules/huge', {
-    binfmt: {
-      'huge-id': { magic: huge, command: 'echoer' },
-      'mask-id': { magic: 'ab', mask: huge, command: 'echoer' },
-    },
-  });
   await put(kernel, '/tmp/small', bytes('cafe'));
-  const started = performance.now();
-  const r = await sh('./small; ls /proc/sys/fs/binfmt_misc | tr "\\n" " "');
-  const took = performance.now() - started;
-  assert.equal(r.stdout, 'echoer|./small\nsmall-id status ');
-  assert.ok(took < 2000, `took ${Math.round(took)} ms`);
+  const timed = async (binfmt) => {
+    await pkg(kernel, '/node_modules/huge', { binfmt });
+    const started = performance.now();
+    const r = await sh('./small; ls /proc/sys/fs/binfmt_misc | tr "\\n" " "');
+    return { ms: performance.now() - started, stdout: r.stdout };
+  };
+  const plain = await timed({
+    'note-id': { magic: '01', command: 'echoer', note: huge, other: huge },
+  });
+  const dropped = await timed({
+    'huge-id': { magic: huge, command: 'echoer' },
+    'mask-id': { magic: 'ab', mask: huge, command: 'echoer' },
+  });
+  assert.equal(plain.stdout, 'echoer|./small\nnote-id small-id status ');
+  assert.equal(dropped.stdout, 'echoer|./small\nsmall-id status ');
+  assert.ok(
+    dropped.ms < 2 * plain.ms + 250,
+    `${Math.round(dropped.ms)} ms against ${Math.round(plain.ms)} ms`
+  );
 });
 
 test('a sealed exec is trusted only when the rule that picked its interpreter comes from a root-only manifest', async (t) => {
