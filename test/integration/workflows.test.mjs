@@ -11,7 +11,7 @@ test('CI is one caller of slicc-shared-web pipeline.yml, at the release of the h
   assert.deepEqual(await readdir(new URL('../../.github/workflows/', import.meta.url)), ['ci.yml']);
   assert.deepEqual(await readdir(new URL('../../.github/', import.meta.url)), ['workflows']);
   const version = pkg.devDependencies['@ai-ecoverse/slicc-shared-web'];
-  assert.match(version, /^2\.\d+\.\d+$/);
+  assert.match(version, /^3\.\d+\.\d+$/);
   assert.match(
     ci,
     new RegExp(
