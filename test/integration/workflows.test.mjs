@@ -55,6 +55,15 @@ test('the staging deploy is paused: no deploy step and no deploy secrets', () =>
   assert.equal(input('deploy-secrets'), undefined);
 });
 
+test('every shard runs npm test, whose test script loads the staging env guard', () => {
+  assert.equal(input('test'), undefined);
+  assert.match(pkg.scripts.test, /^node --test /);
+  assert.ok(
+    pkg.scripts.test.split(' ').includes('--require=./test/integration/staging-env-guard.cjs'),
+    pkg.scripts.test
+  );
+});
+
 test('the shards split exactly the files npm test runs, on the Node the package asks for', () => {
   assert.equal(input('test'), undefined);
   assert.equal(input('test-glob'), 'test/integration/{,cf/}*.test.mjs');
