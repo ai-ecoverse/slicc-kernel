@@ -43,6 +43,10 @@ function leaks(places, ...exact) {
   return found;
 }
 
+function wholeSecrets(env) {
+  return Object.keys(env).filter((name) => /"github_token"\s*:\s*"/.test(env[name]));
+}
+
 function reviewPrompt(url) {
   const lines = ci.split('\n');
   const at = lines.indexOf('      review-prompt: |');
@@ -220,7 +224,7 @@ test('no key is derived from a missing, empty, short or borrowed secret: a stagi
   assert.equal(await verified(request, { KEY_SECRET: 'x'.repeat(32), RUN }), true);
 });
 
-test('the scan finds a key, "key=" and a copy of the secret wherever they are', () => {
+test('the scan finds a key, "key=", a copy of the secret and the secrets object wherever they are', () => {
   const key = 'ab'.repeat(32);
   assert.deepEqual(
     leaks({ a: 'https://w/?key=1', b: `x${key.toUpperCase()}x`, c: 'the s3cret' }, 's3cret'),
@@ -230,6 +234,9 @@ test('the scan finds a key, "key=" and a copy of the secret wherever they are', 
       'c holds the staging key or its secret',
     ]
   );
+  const inputs = { GITHUB_ACTION_INPUTS: '{"github_token":true,"anthropic_api_key":false}' };
+  assert.deepEqual(wholeSecrets({ ...inputs, A: '{ "github_token": "***", "B": "x" }' }), ['A']);
+  assert.deepEqual(wholeSecrets(inputs), []);
 });
 
 test("this shard's own environment holds nothing shaped like a staging key, and with the secret, no secret it was not given and the secret only under its name", async (t) => {
@@ -238,7 +245,7 @@ test("this shard's own environment holds nothing shaped like a staging key, and 
     t.skip('outside GitHub Actions: the row reads the environment the pipeline gave the shard');
     return;
   }
-  const whole = Object.keys(env).filter((name) => env[name].includes('"github_token"'));
+  const whole = wholeSecrets(env);
   assert.deepEqual(whole, [], `the shard got the whole secrets object: ${whole.join(' ')}`);
   const why = unusable(env);
   if (env.STAGING_URL && env.GITHUB_EVENT_NAME === 'pull_request') {
