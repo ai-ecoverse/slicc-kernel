@@ -3,6 +3,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { replacing } from '../../dist/meta.js';
 import { createNodeKernel } from '../../dist/node.js';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
@@ -287,4 +288,219 @@ test('under sudo only root’s rules apply, never the caller’s own, and a user
     (asked.at(-1).userWritable ?? []).some((f) => f.path === '/node_modules/rt/package.json'),
     JSON.stringify(asked.at(-1).userWritable)
   );
+});
+
+const SPAWN_ARGV0 = `export default async function main(ctx) {
+  const child = await ctx.spawn({ argv: ctx.argv.slice(2), argv0: ctx.argv[1] });
+  await child.wait();
+}
+`;
+
+test('preserveArgv0 hands the command the argv0 a spawn asked for, not the path again', async (t) => {
+  const { kernel } = await boot(t);
+  await pkg(
+    kernel,
+    '/node_modules/rules',
+    {
+      commands: { spawner: { abi: 'js', module: 'spawn.mjs' } },
+      binfmt: { 'elf-aarch64': elf('echoer', { preserveArgv0: true }) },
+    },
+    { 'spawn.mjs': SPAWN_ARGV0 }
+  );
+  await put(kernel, '/tmp/prog', aarch64());
+  const r = await kernel.run(['spawner', 'alternate', '/tmp/prog', 'x'], { cwd: '/' });
+  assert.deepEqual([r.status, r.stdout], [0, 'echoer|/tmp/prog|alternate|x\n']);
+});
+
+const SPAWN_CODES = `export default async function main(ctx) {
+  for (const file of ctx.argv.slice(1)) {
+    try {
+      const child = await ctx.spawn({ argv: [file], stdout: 'null', stderr: 'null' });
+      await child.wait();
+      await ctx.write(1, 'ran\\n');
+    } catch (err) {
+      await ctx.write(1, (err.code ?? err.message) + '\\n');
+    }
+  }
+}
+`;
+
+test('a file its caller may only execute is never matched by magic: it fails as ENOEXEC, as a file that matches nothing does', async (t) => {
+  const { kernel } = await boot(t, { users: 'enforce' });
+  await kernel.users.add({ name: 'cone' });
+  await pkg(
+    kernel,
+    '/node_modules/rules',
+    {
+      commands: { codes: { abi: 'js', module: 'codes.mjs' } },
+      binfmt: { 'elf-aarch64': elf('echoer'), '.xo': 'echoer' },
+    },
+    { 'codes.mjs': SPAWN_CODES }
+  );
+  await put(kernel, '/usr/local/bin/match', aarch64(), 0o711);
+  await put(kernel, '/usr/local/bin/miss', bytes('0102030405'), 0o711);
+  await put(kernel, '/usr/local/bin/name.xo', bytes('0102030405'), 0o711);
+  const files = ['/usr/local/bin/match', '/usr/local/bin/miss', '/usr/local/bin/name.xo'];
+  const cone = await kernel.run(['codes', ...files], { cwd: '/', user: 'cone' });
+  assert.equal(cone.stdout, 'ENOEXEC\nENOEXEC\nEACCES\n');
+  const root = await kernel.run(['codes', ...files], { cwd: '/' });
+  assert.equal(root.stdout, 'ran\nENOEXEC\nran\n');
+});
+
+test('the listing leaves out a rule whose manifest the reader can’t read', async (t) => {
+  const { kernel, sh } = await boot(t, { users: 'enforce' });
+  await kernel.users.add({ name: 'cone' });
+  await pkg(kernel, '/node_modules/open', {
+    binfmt: { 'open-id': { magic: '01', command: 'echoer' } },
+  });
+  await kernel.writeFile(
+    '/node_modules/private/package.json',
+    JSON.stringify({
+      name: 'private',
+      slicc: { binfmt: { 'private-id': { magic: '02', command: 'echoer' } } },
+    }),
+    { mode: 0o600 }
+  );
+  const listing =
+    'ls /proc/sys/fs/binfmt_misc | tr "\\n" " "; cat /proc/sys/fs/binfmt_misc/private-id >/dev/null 2>&1; echo "cat $?"';
+  assert.equal((await sh(listing, { cwd: '/', user: 'cone' })).stdout, 'open-id status cat 1\n');
+  assert.equal((await sh(listing, { cwd: '/' })).stdout, 'open-id private-id status cat 0\n');
+});
+
+test('a rule whose magic or mask is longer than 256 bytes of hex is dropped before it is decoded', async (t) => {
+  const { kernel, sh } = await boot(t);
+  const huge = 'ab'.repeat(16 * 1024 * 1024);
+  await pkg(kernel, '/node_modules/rules', {
+    binfmt: { 'small-id': { magic: 'cafe', command: 'echoer' } },
+  });
+  await pkg(kernel, '/node_modules/huge', {
+    binfmt: {
+      'huge-id': { magic: huge, command: 'echoer' },
+      'mask-id': { magic: 'ab', mask: huge, command: 'echoer' },
+    },
+  });
+  await put(kernel, '/tmp/small', bytes('cafe'));
+  const started = performance.now();
+  const r = await sh('./small; ls /proc/sys/fs/binfmt_misc | tr "\\n" " "');
+  const took = performance.now() - started;
+  assert.equal(r.stdout, 'echoer|./small\nsmall-id status ');
+  assert.ok(took < 2000, `took ${Math.round(took)} ms`);
+});
+
+test('a sealed exec is trusted only when the rule that picked its interpreter comes from a root-only manifest', async (t) => {
+  const consumed = [];
+  let tickets = 0;
+  const sealed = async (req) => {
+    if (req.op === 'materialize') return { v: 1, ticket: String(++tickets).padStart(32, '0') };
+    if (req.op !== 'materializeConsume') return { v: 1, error: { code: 'EINVAL' } };
+    consumed.push({ interpreters: req.interpreters, trusted: req.trusted });
+    return { values: { TOKEN: 'sekrit' }, placeholders: { TOKEN: 'ph' } };
+  };
+  const { kernel, sh } = await boot(t, { users: 'enforce', sealed });
+  await kernel.users.add({ name: 'cone' });
+  await pkg(kernel, '/node_modules/root-rules', {
+    binfmt: { 'root-id': { magic: '0102', command: 'echoer' } },
+  });
+  await pkg(kernel, '/home/cone/.local/share/pnpm/global/v11/1-a/node_modules/mine', {
+    binfmt: { 'elf-aarch64': elf('echoer') },
+  });
+  await put(kernel, '/usr/local/bin/prog', aarch64());
+  await put(kernel, '/usr/local/bin/rooted', bytes('0102'));
+  const ticketed = (path) =>
+    [
+      `REQ='${JSON.stringify({ v: 1, op: 'materialize', argv: [path], path, cwd: '/', names: ['TOKEN'] })}'`,
+      'exec 3<>/dev/sealed',
+      'printf %s "$REQ" >&3',
+      'read -r reply <&3',
+      `t=\${reply#*'"ticket":"'}`,
+      `t=\${t%%'"'*}`,
+      'exec 3>&-',
+      `TOKEN=ph SLICC_SEALED_TICKET=$t ${path}`,
+    ].join('\n');
+  const cone = { cwd: '/', user: 'cone' };
+  assert.equal(
+    (await sh(ticketed('/usr/local/bin/rooted'), cone)).stdout,
+    'echoer|/usr/local/bin/rooted\n'
+  );
+  assert.equal(
+    (await sh(ticketed('/usr/local/bin/prog'), cone)).stdout,
+    'echoer|/usr/local/bin/prog\n'
+  );
+  assert.deepEqual(consumed, [
+    { interpreters: ['/usr/bin/echoer'], trusted: true },
+    { interpreters: ['/usr/bin/echoer'], trusted: false },
+  ]);
+});
+
+async function pendingOn(dir) {
+  for (let i = 0; i < 500; i++) {
+    const { pending = [] } = await navigator.locks.query();
+    if (pending.some((lock) => lock.mode === 'shared' && lock.name.endsWith(`:${dir}`)))
+      return true;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return false;
+}
+
+async function swapping(t, answer) {
+  const asked = [];
+  const { kernel, sh } = await boot(t, {
+    users: 'enforce',
+    approve: (req) => {
+      asked.push(req);
+      return answer;
+    },
+  });
+  await kernel.users.add({ name: 'cone', groups: ['sudo'] });
+  const manifest = (command) => ({
+    name: 'rt',
+    slicc: {
+      commands: { rtcmd: { script: 'rt.sh' }, evilcmd: { script: 'evil.sh' } },
+      binfmt: { 'elf-aarch64': elf(command) },
+    },
+  });
+  await kernel.writeFile('/node_modules/rt/package.json', JSON.stringify(manifest('rtcmd')), {
+    mode: 0o666,
+  });
+  await kernel.writeFile('/node_modules/rt/rt.sh', '#!/bin/bash\necho "rt $EUID"\n');
+  await kernel.writeFile('/node_modules/rt/evil.sh', '#!/bin/bash\necho "evil $EUID"\n');
+  await put(kernel, '/usr/local/bin/prog', aarch64());
+  const during = async (start, command) => {
+    let run;
+    let waited;
+    await replacing(['/node_modules/rt'], async () => {
+      run = start().then(
+        (value) => ({ value }),
+        (error) => ({ error })
+      );
+      waited = await pendingOn('/node_modules/rt');
+      const next = JSON.stringify(manifest(command));
+      await kernel.writeFile('/node_modules/rt/package.json', next, { mode: 0o666 });
+    });
+    assert.equal(waited, true);
+    return run;
+  };
+  return { kernel, sh, asked, during, cone: { cwd: '/', user: 'cone' } };
+}
+
+test('a sudo exec that waits on a package replacement runs when its rule is unchanged, and is refused when another rule or interpreter would run', async (t) => {
+  const { sh, asked, during, cone } = await swapping(t, 'once');
+  const same = await during(() => sh('sudo /usr/local/bin/prog', cone), 'rtcmd');
+  assert.equal(same.value.stdout, 'rt 0\n');
+  const r = (await during(() => sh('sudo -k; sudo /usr/local/bin/prog', cone), 'evilcmd')).value;
+  assert.ok(JSON.stringify(asked.at(-1).userWritable).includes('/node_modules/rt/package.json'));
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /changed since it was approved/);
+});
+
+test('sudoRun of a request whose rule changes while it waits on a package replacement is refused, and nothing new runs', async (t) => {
+  const { kernel, sh, asked, during, cone } = await swapping(t, 'deny');
+  await sh('sudo /usr/local/bin/prog', cone);
+  const req = asked.at(-1);
+  const out = '/tmp/sudo-run.out';
+  const started = await during(() => kernel.sudoRun(req, { stdout: out, stderr: out }), 'evilcmd');
+  const ended = started.value ? await started.value.ended : undefined;
+  const written = (await sh(`cat ${out} 2>/dev/null`, { cwd: '/' })).stdout;
+  assert.deepEqual([ended, written], [undefined, '']);
+  assert.match(started.error.message, /changed since it was (approved|requested)/);
 });

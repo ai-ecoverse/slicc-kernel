@@ -520,7 +520,8 @@ export interface BinfmtRule {
 }
 
 function hexBytes(text: unknown): Uint8Array | undefined {
-  if (typeof text !== 'string' || !HEX.test(text)) return undefined;
+  if (typeof text !== 'string' || text.length > 2 * BINFMT_MAGIC_MAX || !HEX.test(text))
+    return undefined;
   return Uint8Array.from(text.match(/../g) as string[], (pair) => Number.parseInt(pair, 16));
 }
 
