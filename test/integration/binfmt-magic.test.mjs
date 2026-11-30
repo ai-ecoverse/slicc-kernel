@@ -512,3 +512,26 @@ test('sudoRun of a request whose rule changes while it waits on a package replac
   assert.deepEqual([ended, written], [undefined, '']);
   assert.match(started.error.message, /changed since it was (approved|requested)/);
 });
+
+test('a magic-matched file run by a bare name in the working directory is checked as ./name: r and x, and with only x it fails as a file that matches nothing', async (t) => {
+  const { kernel } = await boot(t, { users: 'enforce' });
+  await kernel.users.add({ name: 'cone' });
+  await pkg(kernel, '/node_modules/rules', { binfmt: { 'elf-aarch64': elf('echoer') } });
+  await kernel.run(['mkdir', '-p', '/srv/bin'], { cwd: '/' });
+  for (const [name, mode] of [
+    ['open', 0o755],
+    ['shut', 0o700],
+    ['xonly', 0o711],
+  ])
+    await put(kernel, `/srv/bin/${name}`, aarch64(), mode);
+  const run = (name) =>
+    kernel.run([name, 'a'], { cwd: '/srv/bin', user: 'cone' }).then(
+      (r) => [r.status, r.stdout],
+      (err) => err.code
+    );
+  assert.deepEqual(await run('open'), [0, 'echoer|open|a\n']);
+  assert.equal(await run('shut'), 'EACCES');
+  await put(kernel, '/srv/bin/miss', bytes('010203'), 0o711);
+  const miss = await run('miss');
+  assert.deepEqual([await run('xonly'), miss[0]], [miss, 127]);
+});
