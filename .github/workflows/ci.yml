@@ -30,10 +30,27 @@ jobs:
         set -- test/integration/append-tabs-page.test.mjs test/integration/notice-caches.test.mjs
         shift $(( SLICC_TEST_SHARD % 2 ))
         f=$1
+        m=$(( (SLICC_TEST_SHARD / 2) % 4 ))
+        M=$m node --input-type=module <<'EOF'
+        import { readFileSync, writeFileSync } from 'node:fs';
+        const m = Number(process.env.M);
+        const taken = ['throw this.taken(physical, path);', "throw fsError('EEXIST', path);"];
+        const [file, from, to, nth, count] = [
+          ['src/fs/opfs.ts', ...taken, 1, 2],
+          ['src/fs/opfs.ts', ...taken, 0, 2],
+          ['src/process/wasi/wasi-fds.ts', '(oflags & OFLAGS.TRUNC) !== 0\n    );', 'empty\n    );', 0, 1],
+          ['src/process/wasi/wasi-fds.ts', 'const truncate = (oflags & OFLAGS.TRUNC) !== 0;', 'const truncate = made || (oflags & OFLAGS.TRUNC) !== 0;', 0, 1],
+        ][m];
+        const parts = readFileSync(file, 'utf8').split(from);
+        if (parts.length !== count + 1) throw new Error(`mutant ${m}: ${parts.length - 1} matches in ${file}`);
+        writeFileSync(file, parts.slice(0, nth + 1).join(from) + to + parts.slice(nth + 1).join(from));
+        console.log(`mutant ${m}: ${file}, match ${nth}: ${JSON.stringify(from)} -> ${JSON.stringify(to)}`);
+        EOF
+        git diff --stat
         npm run build
         out=junit/$SLICC_TEST_SHARD-probe
         NODE_OPTIONS="$SLICC_TEST_NODE_OPTIONS --require $PWD/node_modules/@ai-ecoverse/slicc-shared-web/harness/shard.cjs --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=$PWD/$out.xml" SLICC_TEST_JUNIT=$PWD/$out.xml SLICC_TEST_FILES=$f SLICC_TEST_SHARD=1 node --test --test-timeout=180000 --test-global-setup=node_modules/@ai-ecoverse/slicc-shared-web/harness/global.mjs "$f"
-      shards: 24
+      shards: 16
       timeout-minutes: 30
       review-timeout-minutes: 90
       review-prompt: |
