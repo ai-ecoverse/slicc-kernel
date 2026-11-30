@@ -64,12 +64,16 @@ test('every shard runs npm test, whose test script loads the staging env guard',
   );
 });
 
-test('the shards split exactly the files npm test runs, on the Node the package asks for', () => {
+test('the shards split exactly the files npm test runs, on a Node that semantic-release 26 and the package both accept', async () => {
   assert.equal(input('test'), undefined);
   assert.equal(input('test-glob'), 'test/integration/{,cf/}*.test.mjs');
   assert.ok(pkg.scripts.test.endsWith(` '${input('test-glob')}'`), pkg.scripts.test);
   assert.doesNotMatch(pkg.scripts.test, /NODE_OPTIONS/);
-  assert.equal(input('node-version'), `'${pkg.engines.node.replace(/^>=/, '')}'`);
+  assert.equal(input('node-version'), "'>=26.13.0 <27'");
+  assert.equal(pkg.engines.node, '>=26');
+  const releaser = JSON.parse(await read('node_modules/semantic-release/package.json'));
+  assert.match(releaser.engines.node, /^>=26\.13(\.0)?$/);
+
   assert.match(pkg.scripts.pretest, /slicc-cdp install-browser/);
   assert.equal(pkg.devDependencies['playwright-core'], undefined);
 });
