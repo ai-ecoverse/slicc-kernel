@@ -131,9 +131,10 @@ test('a trace on a tag reports every program a bash -c ran, with its exe and exi
     assert.equal(typeof e.status, 'number');
     assert.ok(e.at >= named(name).at);
   }
-  for (const name of ['sed', 'head', 'timeout', 'true', 'node']) {
+  for (const name of ['head', 'timeout', 'true', 'node']) {
     assert.equal(exit(named(name).pid).status, 0, name);
   }
+  assert.ok([0, 141].includes(exit(named('sed').pid).status), 'sed ends or gets SIGPIPE from head');
   assert.equal(typeof exit(named('seq').pid).utime, 'number');
   const forks = events.filter((e) => e.type === 'fork');
   assert.ok(forks.length >= 3, 'the pipeline children are forks of bash');
