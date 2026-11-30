@@ -52,11 +52,9 @@ if (process.env.GITHUB_EVENT_NAME === 'merge_group') {
   test(NAME, {
     skip: 'the merge queue deploys no fixture: tools/cf-staging.mjs deploys one for a pull request',
   });
-} else if (!staging) {
-  test(NAME, { skip: 'the staging deploy is paused in ci.yml: no STAGING_URL' });
-} else if (staging.fail) {
+} else if (staging?.fail) {
   test(NAME, () => assert.fail(staging.fail));
-} else if (staging.skip) {
+} else if (staging?.skip) {
   test(NAME, { skip: staging.skip });
 } else {
   test(NAME, { timeout: 180_000 }, async (t) => {

@@ -22,13 +22,23 @@ concurrency:
 jobs:
   ci:
     uses: ai-ecoverse/slicc-shared-web/.github/workflows/pipeline.yml@v3.0.1
-    secrets: inherit
+    secrets:
+      AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+      SLICC_ISSUES_TOKEN: ${{ secrets.SLICC_ISSUES_TOKEN }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      PIPELINE_DEPLOY_SECRET_1: ${{ secrets.SLICC_KERNEL_CLOUDFLARE_API_TOKEN }}
+      PIPELINE_DEPLOY_SECRET_2: ${{ secrets.SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID }}
+      PIPELINE_DEPLOY_SECRET_3: ${{ secrets.SLICC_KERNEL_STAGING_KEY_SECRET }}
+      PIPELINE_TEST_SECRET_1: ${{ secrets.SLICC_KERNEL_STAGING_KEY_SECRET }}
     with:
       node-version: '>=26.13.0 <27'
       test-glob: test/integration/{,cf/}*.test.mjs
       shards: 4
       timeout-minutes: 30
       review-timeout-minutes: 90
+      deploy: sh tools/cf-staging.sh >> "$GITHUB_STEP_SUMMARY"
+      deploy-secrets: SLICC_KERNEL_CLOUDFLARE_API_TOKEN SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID SLICC_KERNEL_STAGING_KEY_SECRET
+      test-secrets: SLICC_KERNEL_STAGING_KEY_SECRET
       review-prompt: |
         SLICC-KERNEL
 

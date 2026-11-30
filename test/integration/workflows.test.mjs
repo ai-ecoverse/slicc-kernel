@@ -6,6 +6,16 @@ const read = (path) => readFile(new URL(`../../${path}`, import.meta.url), 'utf8
 const ci = await read('.github/workflows/ci.yml');
 const pkg = JSON.parse(await read('package.json'));
 const input = (name) => ci.match(new RegExp(`\\n {6}${name}: (.+)\\n`))?.[1];
+const secretsOf = () => {
+  const block = ci.match(/\n {4}secrets:\n((?: {6}.+\n)+) {4}with:\n/)?.[1] ?? '';
+  const lines = block.split('\n').filter(Boolean);
+  const pairs = lines.map((line) =>
+    line.match(/^ {6}([A-Z][A-Z0-9_]*): \$\{\{ secrets\.([A-Z][A-Z0-9_]*) \}\}$/)
+  );
+  assert.ok(pairs.length > 0 && pairs.every(Boolean), block);
+  assert.equal(new Set(pairs.map(([, slot]) => slot)).size, pairs.length, block);
+  return Object.fromEntries(pairs.map(([, slot, from]) => [slot, from]));
+};
 
 test('CI is one caller of slicc-shared-web pipeline.yml, at the release of the harness the tests use', async () => {
   assert.deepEqual(await readdir(new URL('../../.github/workflows/', import.meta.url)), ['ci.yml']);
@@ -15,9 +25,10 @@ test('CI is one caller of slicc-shared-web pipeline.yml, at the release of the h
   assert.match(
     ci,
     new RegExp(
-      `\\njobs:\\n {2}ci:\\n {4}uses: ai-ecoverse/slicc-shared-web/\\.github/workflows/pipeline\\.yml@v${version.replaceAll('.', '\\.')}\\n {4}secrets: inherit\\n {4}with:\\n`
+      `\\njobs:\\n {2}ci:\\n {4}uses: ai-ecoverse/slicc-shared-web/\\.github/workflows/pipeline\\.yml@v${version.replaceAll('.', '\\.')}\\n {4}secrets:\\n(?: {6}.+\\n)+ {4}with:\\n`
     )
   );
+  assert.doesNotMatch(ci, /secrets: inherit/);
   assert.deepEqual(ci.split('\njobs:\n')[1].match(/^ {2}[a-z-]+:$/gm), ['  ci:']);
 });
 
@@ -50,9 +61,23 @@ test('the pipeline picks its runners and reviews no Renovate pull request, and n
   assert.match(input('review-prompt'), /^\|$/);
 });
 
-test('the staging deploy is paused: no deploy step and no deploy secrets', () => {
-  assert.equal(input('deploy'), undefined);
-  assert.equal(input('deploy-secrets'), undefined);
+test('a pull request deploys staging through tools/cf-staging.sh, and the deploy and the shards get their secrets only through numbered slots', () => {
+  assert.equal(input('deploy'), 'sh tools/cf-staging.sh >> "$GITHUB_STEP_SUMMARY"');
+  assert.equal(
+    input('deploy-secrets'),
+    'SLICC_KERNEL_CLOUDFLARE_API_TOKEN SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID SLICC_KERNEL_STAGING_KEY_SECRET'
+  );
+  assert.equal(input('test-secrets'), 'SLICC_KERNEL_STAGING_KEY_SECRET');
+  assert.equal(input('release-secrets'), undefined);
+  assert.deepEqual(secretsOf(), {
+    AWS_BEARER_TOKEN_BEDROCK: 'AWS_BEARER_TOKEN_BEDROCK',
+    SLICC_ISSUES_TOKEN: 'SLICC_ISSUES_TOKEN',
+    CLOUDFLARE_API_TOKEN: 'CLOUDFLARE_API_TOKEN',
+    PIPELINE_DEPLOY_SECRET_1: 'SLICC_KERNEL_CLOUDFLARE_API_TOKEN',
+    PIPELINE_DEPLOY_SECRET_2: 'SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID',
+    PIPELINE_DEPLOY_SECRET_3: 'SLICC_KERNEL_STAGING_KEY_SECRET',
+    PIPELINE_TEST_SECRET_1: 'SLICC_KERNEL_STAGING_KEY_SECRET',
+  });
 });
 
 test('every shard runs npm test, whose test script loads the staging env guard', () => {
