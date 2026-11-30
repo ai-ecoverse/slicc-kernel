@@ -257,3 +257,31 @@ test('root-owned commands and scripts behave as before: no user-writable files i
   const bare = await cone('sudo t.sh');
   assert.equal(bare.stderr, 'sudo: t.sh: command not found\n');
 });
+
+test('a real script under /usr/bin or /bin that no catalog command provides is bound like any user-writable script, and a catalog command spelled there is not hashed', async (t) => {
+  const { kernel, root, cone, box, last } = await boot(t, () => 'once');
+  for (const dir of ['/usr/bin', '/bin']) {
+    const path = `${dir}/realx`;
+    await kernel.writeFile(path, SCRIPT, { mode: 0o755 });
+    assert.equal((await root(`chown cone ${path}`)).status, 0);
+    box.approve = () => 'once';
+    const ran = await cone(`sudo ${path}`);
+    assert.deepEqual([ran.status, ran.stdout, ran.stderr], [0, '0\n', ''], dir);
+    assert.deepEqual(last().userWritable, [{ path, sha256: sha(SCRIPT) }]);
+    box.approve = async () => {
+      await cone(`printf %s ${quote(SWAPPED)} > ${path}`);
+      return 'once';
+    };
+    const swapped = await cone(`sudo ${path}`);
+    assert.deepEqual(
+      [swapped.status, swapped.stdout, swapped.stderr],
+      [1, '', `sudo: ${path} changed since it was approved\n`],
+      dir
+    );
+    box.approve = () => 'once';
+    const catalog = await cone(`sudo ${dir}/id -u`);
+    assert.deepEqual([catalog.status, catalog.stdout, catalog.stderr], [0, '0\n', ''], dir);
+    assert.equal(last().path, `${dir}/id`);
+    assert.equal(Object.hasOwn(last(), 'userWritable'), false);
+  }
+});

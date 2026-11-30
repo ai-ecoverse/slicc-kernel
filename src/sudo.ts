@@ -748,6 +748,7 @@ export class Sudo {
     for (const file of new Set(files)) {
       if (await this.trusted(file)) continue;
       const real = await this.real(file);
+      if (Object.hasOwn(found, real)) continue;
       found[real] = await fs.readFileBuffer(real).then(sha256, () => '');
     }
     return found;

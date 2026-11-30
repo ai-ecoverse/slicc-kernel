@@ -1985,8 +1985,7 @@ export class Launcher {
     const stamp = await this.sealed.stamp(ids, cred, this.tagsOf(ppid));
     const interpreters = await this.interpreterChain(planned, booked.cwd, scope);
     const trusted =
-      this.usersMode === 'enforce' &&
-      (await this.trustedFiles(planned, req.file, booked.cwd, scope));
+      this.usersMode === 'enforce' && (await this.trustedFiles(planned, req.file, booked.cwd));
     const swap = await this.sealed.consume({
       ticket,
       stamp,
@@ -2010,8 +2009,8 @@ export class Launcher {
       const same =
         sameList(planFiles(next), planFiles(planned)) &&
         sameList(await this.interpreterChain(next, booked.cwd, scope), interpreters) &&
-        (this.usersMode === 'enforce' &&
-          (await this.trustedFiles(next, req.file, booked.cwd, scope))) === trusted;
+        (this.usersMode === 'enforce' && (await this.trustedFiles(next, req.file, booked.cwd))) ===
+          trusted;
       if (!same) throw new SpawnError('EACCES');
     };
     return { env, pid, cwd: booked.cwd, ...(scrub ? { scrub } : {}), recheck };
@@ -2039,13 +2038,8 @@ export class Launcher {
     return scoped.glue;
   }
 
-  private async trustedFiles(
-    planned: Planned,
-    file: string,
-    cwd: string,
-    scope: string
-  ): Promise<boolean> {
-    const files = await this.backingOf(planned, file, cwd, scope);
+  private async trustedFiles(planned: Planned, file: string, cwd: string): Promise<boolean> {
+    const files = await this.backingOf(planned, file, cwd);
     for (const at of files) {
       if (!(await rootOnly(this.base, await physicalPathAsync(this.base, at)))) return false;
     }
@@ -2060,7 +2054,7 @@ export class Launcher {
   ): Promise<{ pinned?: Readonly<Record<string, string>> }> {
     const approved = grant?.files;
     if (!approved) return {};
-    const files = await this.backingOf(planned, file, cwd, '');
+    const files = await this.backingOf(planned, file, cwd);
     refuseChanged(approved, await this.sudoer.digests([file, ...files]));
     return { pinned: approved };
   }
@@ -2103,24 +2097,19 @@ export class Launcher {
   private async backing(asked: string, cwd: string): Promise<string[] | undefined> {
     const file = await this.execFile(asked, cwd);
     const { planned } = await this.plan(file, [file], cwd, '');
-    return planned && this.backingOf(planned, file, cwd, '');
+    return planned && this.backingOf(planned, file, cwd);
   }
 
-  private async backingOf(
-    planned: Planned,
-    file: string,
-    cwd: string,
-    scope: string
-  ): Promise<string[]> {
-    const { glue, wasm, imports } = planned.target;
+  private async backingOf(planned: Planned, file: string, cwd: string): Promise<string[]> {
+    const { glue, wasm, imports, copy } = planned.target;
     const files = [glue, wasm, ...(imports ? [imports] : [])];
-    const scripts: string[] = [];
-    for (const name of [file, ...(planned.via ?? [])]) {
-      if (name.includes('/') && !COMMAND.test(name)) scripts.push(this.fs.resolvePath(cwd, name));
-      const script = (await this.scriptCommand(name, cwd, scope))?.script;
-      if (script) scripts.push(script);
+    const sources = planned.sources ?? [];
+    for (const [i, name] of [file, ...(planned.via ?? [])].entries()) {
+      if (name.includes('/') && !COMMAND.test(name)) files.push(this.fs.resolvePath(cwd, name));
+      const source = sources[i];
+      if (source !== undefined) files.push(source);
     }
-    files.push(...scripts, ...(planned.binfmts ?? []));
+    files.push(...(copy ? [copy] : []), ...(planned.binfmts ?? []));
     const roots = await this.roots();
     for (const at of [...files]) {
       const root = packageRootOf(at, roots) ?? PACKAGE_ROOT.exec(at)?.[1];
