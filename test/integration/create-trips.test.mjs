@@ -35,17 +35,23 @@ const py = (lines) =>
 const N = 60;
 
 const per = async (sh, n, body) => {
-  const calls = async () => Number((await sh('cat /proc/sys/kernel/slicc_fs_calls')).stdout);
-  const run = async (count) => {
-    const before = await calls();
-    const r = await sh(
-      py([`for i in range(${count}):`, ...body.map((line) => `  ${line}`), "print('ok')"])
-    );
-    assert.deepEqual(r, { status: 0, stdout: 'ok\n', stderr: '' });
-    return (await calls()) - before;
-  };
-  const none = await run(0);
-  return ((await run(n)) - none) / n;
+  const r = await sh(
+    py([
+      'def calls():',
+      "  fd = os.open('/proc/sys/kernel/slicc_fs_calls', os.O_RDONLY)",
+      '  n = int(os.read(fd, 64))',
+      '  os.close(fd)',
+      '  return n',
+      'a = calls()',
+      'b = calls()',
+      `for i in range(${n}):`,
+      ...body.map((line) => `  ${line}`),
+      'print(calls() - b - (b - a))',
+    ])
+  );
+  assert.deepEqual({ status: r.status, stderr: r.stderr }, { status: 0, stderr: '' });
+  assert.match(r.stdout, /^-?\d+\n$/);
+  return Number(r.stdout) / n;
 };
 
 test('a WASI program creating a file asks the kernel 3 times with O_CREAT|O_EXCL and 5 with O_CREAT|O_TRUNC and a write (#1017)', {
