@@ -232,23 +232,30 @@ test('the scan finds a key, "key=" and a copy of the secret wherever they are', 
   );
 });
 
-test("this shard's own environment holds no staging key, no secret it was not given, and the secret only under its name", async (t) => {
+test("this shard's own environment holds nothing shaped like a staging key, and with the secret, no secret it was not given and the secret only under its name", async (t) => {
   const env = process.env;
-  if (env.GITHUB_ACTIONS !== 'true' || env.SLICC_TEST_SHARD === undefined) {
-    t.skip('outside a CI test shard: the row reads the environment the pipeline gave the shard');
+  if (env.GITHUB_ACTIONS !== 'true') {
+    t.skip('outside GitHub Actions: the row reads the environment the pipeline gave the shard');
     return;
   }
-  const undeclared = UNDECLARED.filter((name) => env[name] !== undefined);
-  assert.deepEqual(undeclared, [], `the shard got undeclared secrets: ${undeclared.join(' ')}`);
   const whole = Object.keys(env).filter((name) => env[name].includes('"github_token"'));
   assert.deepEqual(whole, [], `the shard got the whole secrets object: ${whole.join(' ')}`);
   const why = unusable(env);
   if (env.STAGING_URL && env.GITHUB_EVENT_NAME === 'pull_request') {
     assert.equal(why, undefined, 'a pull request with a deploy URL needs its staging secret');
   }
-  const key = why ? undefined : await maskedKey(env);
-  const secret = why ? undefined : env[SECRET].trim();
   const places = Object.fromEntries(Object.entries(env).filter(([name]) => name !== SECRET));
-  t.diagnostic(`scanned ${Object.keys(places).length} variables of this shard`);
-  assert.deepEqual(leaks(places, key, secret), []);
+  t.diagnostic(
+    `scanned ${Object.keys(places).length} variables of this shard for a key's shape and key=`
+  );
+  assert.deepEqual(leaks(places), []);
+  if (env[SECRET] === undefined) {
+    t.diagnostic(`${SECRET} is not set, so no checks of the secret`);
+    return;
+  }
+  const undeclared = UNDECLARED.filter((name) => env[name] !== undefined);
+  assert.deepEqual(undeclared, [], `the shard got undeclared secrets: ${undeclared.join(' ')}`);
+  const key = why ? undefined : await maskedKey(env);
+  assert.deepEqual(leaks(places, key, env[SECRET].trim()), []);
+  t.diagnostic(`checked the secret and ${key ? 'the key' : 'no key'} against those variables`);
 });
