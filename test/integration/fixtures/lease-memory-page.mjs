@@ -95,6 +95,19 @@ export async function isolation() {
     const extra = await code(() => a.run([other], { cwd: '/' }));
     await a.fs.writeFile('/tmp/script', '#!/usr/bin/playwright-cli\n');
     const script = await code(() => a.run(['/tmp/script'], { cwd: '/' }));
+    const elf = Uint8Array.from([
+      0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0xb7, 0,
+    ]);
+    const rule = await code(() =>
+      a.fs.writeFile(
+        '/node_modules/rt/package.json',
+        JSON.stringify({
+          slicc: { binfmt: { 'elf-aarch64': { magic: '7f454c46', command: 'playwright-cli' } } },
+        })
+      )
+    );
+    await a.fs.writeFile('/tmp/prog', elf);
+    const magic = await code(() => a.run(['/tmp/prog'], { cwd: '/' }));
     const quota = await code(() => a.fs.writeFile('/tmp/full', new Uint8Array(64 * 1024 * 1024)));
     const cli = (c, ...args) => c.run(['playwright-cli', ...args], { cwd: '/' });
     const req = await cli(
@@ -154,6 +167,8 @@ export async function isolation() {
         refusals,
         extra,
         script,
+        rule,
+        magic,
         quota,
         req,
         snap,

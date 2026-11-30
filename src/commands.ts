@@ -506,6 +506,7 @@ export async function scanFilesystems(
 const SUFFIX = /^\.[A-Za-z0-9_+-][A-Za-z0-9._+-]*$/;
 const RULE = /^[a-z][a-z0-9-]*$/;
 const HEX = /^(?:[0-9a-fA-F]{2})+$/;
+const RESERVED = new Set(['status', 'register']);
 export const BINFMT_MAGIC_MAX = 256;
 
 export interface BinfmtRule {
@@ -528,7 +529,8 @@ export function binfmtHex(bytes: Uint8Array): string {
 }
 
 export function magicRule(name: string, pkg: string, declared: unknown): BinfmtRule | undefined {
-  if (!RULE.test(name) || !declared || typeof declared !== 'object') return undefined;
+  if (!RULE.test(name) || RESERVED.has(name) || !declared || typeof declared !== 'object')
+    return undefined;
   const rule = declared as Record<string, unknown>;
   const magic = hexBytes(rule.magic);
   const offset = rule.offset ?? 0;
