@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { launch } from './chrome.mjs';
 import { booted, installPackage, ok } from './kernel.mjs';
 
@@ -80,6 +81,81 @@ test('O_CREAT whose parent and name this kernel cached as missing succeeds once 
   );
   assert.deepEqual(opened, ok('ok\n'), JSON.stringify(opened));
   assert.deepEqual(await other('cat /tmp/e1777/ap/log'), ok('x\n'));
+});
+
+async function waiting(page, lines) {
+  await page.evaluate(
+    async (s) => {
+      const decoder = new TextDecoder();
+      window.held = { out: '' };
+      const term = await window.a.openTerminal(['python3', '-c', s], {
+        cwd: '/',
+        onData: (bytes) => {
+          window.held.out += decoder.decode(bytes, { stream: true });
+        },
+      });
+      window.held.term = term;
+      window.held.ended = term.ended;
+    },
+    ['import os, sys', ...lines].join('\n')
+  );
+  for (let i = 0; ; i++) {
+    const out = await page.evaluate(() => window.held.out);
+    if (out.includes('primed')) break;
+    if (i === 1200) throw new Error(`python never looked the name up: ${JSON.stringify(out)}`);
+    await sleep(50);
+  }
+  return async () => {
+    await page.evaluate(() => window.held.term.write('go\r'));
+    const { status } = await page.evaluate(() => window.held.ended);
+    return { status, out: await page.evaluate(() => window.held.out) };
+  };
+}
+
+test('O_CREAT of a name another kernel made just after this kernel looked it up opens that file, even before the create notice (#1627)', async (t) => {
+  const { page, bash } = await booted(chrome, t);
+  await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
+  assert.deepEqual(await bash('rm -rf /tmp/e1627 && mkdir -p /tmp/e1627/ap', { cwd: '/' }), ok());
+  const { other } = await pair(page);
+  await freeze(page);
+  const go = await waiting(page, [
+    "p = '/tmp/e1627/ap/log'",
+    'first = os.path.exists(p)',
+    "print('primed', flush=True)",
+    'sys.stdin.readline()',
+    'stale = os.path.exists(p)',
+    'fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)',
+    "os.write(fd, b'x\\n')",
+    'os.close(fd)',
+    "print('result', first, stale, 'opened', flush=True)",
+  ]);
+  assert.deepEqual(await other('echo y > /tmp/e1627/ap/log && echo made'), ok('made\n'));
+  const opened = await go();
+  assert.equal(opened.status, 0, opened.out);
+  assert.match(opened.out, /result False False opened\r?\n/);
+  assert.deepEqual(await other('cat /tmp/e1627/ap/log'), ok('y\nx\n'));
+});
+
+test('os.makedirs with exist_ok of a directory another kernel made just after this kernel looked it up succeeds, even before the create notice (#1627)', async (t) => {
+  const { page, bash } = await booted(chrome, t);
+  await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
+  assert.deepEqual(await bash('rm -rf /tmp/m1627 && mkdir -p /tmp/m1627', { cwd: '/' }), ok());
+  const { other } = await pair(page);
+  await freeze(page);
+  const go = await waiting(page, [
+    "p = '/tmp/m1627/d'",
+    'first = os.path.exists(p)',
+    "print('primed', flush=True)",
+    'sys.stdin.readline()',
+    'stale = os.path.exists(p)',
+    'os.makedirs(p, exist_ok=True)',
+    "print('result', first, stale, os.path.isdir(p), flush=True)",
+  ]);
+  assert.deepEqual(await other('mkdir /tmp/m1627/d && echo made'), ok('made\n'));
+  const made = await go();
+  assert.equal(made.status, 0, made.out);
+  assert.match(made.out, /result False False True\r?\n/);
+  assert.deepEqual(await other('test -d /tmp/m1627/d && echo there'), ok('there\n'));
 });
 
 test('mkdir under an existing parent does not refresh via readdir of the grandparent (#1780)', async (t) => {

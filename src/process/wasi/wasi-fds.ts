@@ -1079,7 +1079,7 @@ export class WasiFds {
         st
       );
     const buffer = new FileBuffer(io, path, empty, st.maxFile, ranged, st.version, watch).emptied(
-      empty
+      (oflags & OFLAGS.TRUNC) !== 0
     );
     buffer.moved = (missing) => this.followRenames(missing);
     buffer.bound = st;
@@ -1107,14 +1107,16 @@ export class WasiFds {
 
     const made = created || (!existing && this.createNew(path, oflags, mode));
 
-    const truncate = made || (oflags & OFLAGS.TRUNC) !== 0;
+    const truncate = (oflags & OFLAGS.TRUNC) !== 0;
     const fd = this.kernel.sys.openVfs(path, flags, 0, {
       ...(truncate ? { truncate } : {}),
       ...(made ? { created: true } : {}),
       ...(this.nofollow && !made ? { nofollow: true } : {}),
     });
     const ino = writable ? (this.openedIno(fd) ?? this.inoOf(path)) : undefined;
-    if (truncate) (this.fs as { touched?(path?: string, ino?: number): void }).touched?.(path, ino);
+    if (truncate || made) {
+      (this.fs as { touched?(path?: string, ino?: number): void }).touched?.(path, ino);
+    }
     this.table.set(fd, { type: 'kernel', kind: 'file', nonblock: false, append, path, ino });
     if (append) this.publishFlags(fd, { nonblock: false, append });
     this.bump(fd);
