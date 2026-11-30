@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { skipLocally, startDev } from './cloudflare-fixture/dev.mjs';
+import { deployedAt, skipLocally, startDev } from './cloudflare-fixture/dev.mjs';
 
 const config = fileURLToPath(
   new URL('../../../examples/cloudflare-computer/wrangler.json', import.meta.url)
 );
-const remote = { url: process.env.SLICC_CF_COMPUTER_URL, key: process.env.SLICC_CF_COMPUTER_KEY };
+const remote = await deployedAt(process.env.SLICC_CF_COMPUTER_URL);
 const computer = `ports-${crypto.randomUUID()}`;
 let dev;
 

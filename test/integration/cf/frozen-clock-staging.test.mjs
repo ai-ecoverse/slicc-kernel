@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import wabt from 'wabt';
+import { stagingAccess } from '../../../tools/staging-key.mjs';
 import { client, skipLocally, until } from './cloudflare-fixture/dev.mjs';
 import { uploadFiles } from './cloudflare-fixture/upload.mjs';
 
@@ -10,9 +11,9 @@ const COMPUTE_FLOOR_MS = 200;
 const ROUNDS = 5;
 const NAME = 'sigtimedwait on a deployed Worker waits 250 ms after pure compute';
 
-const staging = process.env.STAGING_URL ? new URL(process.env.STAGING_URL) : undefined;
-const url = staging?.searchParams.get('fixture');
-const key = staging?.searchParams.get('key');
+const staging = await stagingAccess(process.env);
+const url = staging?.fixture;
+const key = staging?.key;
 
 function line(stamps, text) {
   const found = stamps.find(([, written]) => written.trim() === text);
@@ -53,6 +54,10 @@ if (process.env.GITHUB_EVENT_NAME === 'merge_group') {
   });
 } else if (!staging) {
   test(NAME, { skip: 'the staging deploy is paused in ci.yml: no STAGING_URL' });
+} else if (staging.fail) {
+  test(NAME, () => assert.fail(staging.fail));
+} else if (staging.skip) {
+  test(NAME, { skip: staging.skip });
 } else {
   test(NAME, { timeout: 180_000 }, async (t) => {
     const why = 'no fixture in STAGING_URL: tools/cf-staging.mjs deploys one for a pull request';

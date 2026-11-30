@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import wabtInit from 'wabt';
-import { client, skipLocally, startDev, until } from './cloudflare-fixture/dev.mjs';
+import { client, deployedAt, skipLocally, startDev, until } from './cloudflare-fixture/dev.mjs';
 
 const WAT = `(module
  (import "env" "sys" (func $sys (param i32) (result i32)))
@@ -41,7 +41,7 @@ let base;
 
 before(async () => {
   dev = await startDev(config, {
-    remote: { url: process.env.SLICC_CF_FIXTURE_URL, key: process.env.SLICC_CF_FIXTURE_KEY },
+    remote: await deployedAt(process.env.SLICC_CF_FIXTURE_URL),
   });
   if (dev.skip) return;
   call = client(dev);

@@ -9,6 +9,7 @@ import {
 } from '../../../dist/cloudflare.js';
 import createTlsEngine from '../../../node_modules/@ai-ecoverse/wasm-tls-engine/dist/slicc-tls-engine.mjs';
 import tlsWasm from '../../../node_modules/@ai-ecoverse/wasm-tls-engine/dist/slicc-tls-engine.wasm';
+import { verified } from '../../../tools/staging-key.mjs';
 import { PACKAGES } from './packages.js';
 
 const MOUNT = '/workspace';
@@ -20,19 +21,6 @@ function outbound(self) {
     const text = await self().echo(init.method, url);
     return new Response(text, { headers: { 'x-answered-by': 'the Worker' } });
   };
-}
-
-function keyOf(request) {
-  const auth = request.headers.get('authorization') ?? '';
-  if (auth.startsWith('Bearer ')) return auth.slice(7);
-  return request.headers.get('x-slicc-key') ?? new URL(request.url).searchParams.get('key');
-}
-
-function same(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
 }
 
 async function installed(kernel, name, manifest) {
@@ -261,7 +249,7 @@ export default {
     if (env.EXPIRES && Date.now() > Number(env.EXPIRES)) {
       return new Response('this staging Worker has expired\n', { status: 410 });
     }
-    if (!env.KEY || !same(keyOf(request), env.KEY)) {
+    if (!(await verified(request, env))) {
       return new Response('forbidden\n', { status: 403 });
     }
     const name = new URL(request.url).searchParams.get('computer') ?? 'main';

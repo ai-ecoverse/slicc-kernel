@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { client, skipLocally, startDev, until } from './cloudflare-fixture/dev.mjs';
+import { client, deployedAt, skipLocally, startDev, until } from './cloudflare-fixture/dev.mjs';
 import { bundledProcess } from './cloudflare-fixture/process-bundle.mjs';
 
 const config = fileURLToPath(new URL('./cloudflare-fixture/wrangler.json', import.meta.url));
@@ -12,7 +12,7 @@ let bootMs;
 
 before(async () => {
   dev = await startDev(config, {
-    remote: { url: process.env.SLICC_CF_FIXTURE_URL, key: process.env.SLICC_CF_FIXTURE_KEY },
+    remote: await deployedAt(process.env.SLICC_CF_FIXTURE_URL),
   });
   if (dev.skip) return;
   call = client(dev);

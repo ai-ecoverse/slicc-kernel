@@ -6,6 +6,7 @@ import {
   IsolateGate,
   PROCESS_HOST_SOURCE,
 } from '../../../../dist/cloudflare.js';
+import { verified } from '../../../../tools/staging-key.mjs';
 import { KernelRoutes } from './kernel-routes.js';
 import TEST_PROCESS from './test-process.js';
 
@@ -230,12 +231,11 @@ export class Plumbing extends DurableObject {
 }
 
 export default {
-  fetch(request, env) {
+  async fetch(request, env) {
     if (env.EXPIRES && Date.now() > Number(env.EXPIRES)) {
       return new Response('this staging fixture has expired\n', { status: 410 });
     }
-    if (request.headers.get('x-slicc-key') !== env.KEY)
-      return new Response('forbidden', { status: 403 });
+    if (!(await verified(request, env))) return new Response('forbidden', { status: 403 });
     const name = new URL(request.url).searchParams.get('do') ?? 'main';
     return env.PLUMBING.get(env.PLUMBING.idFromName(name)).fetch(request);
   },
