@@ -1,18 +1,20 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { existsSync, realpathSync } from 'node:fs';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { format } from 'node:util';
 import {
   answers,
   fixtureName,
   main,
   PASSED,
+  RUN_DIR,
   workerName,
   wranglerAt,
 } from '../../../tools/cf-staging.mjs';
@@ -85,6 +87,22 @@ function canaries(t) {
   return Object.values(planted);
 }
 
+function printed(...args) {
+  return format(...args);
+}
+
+function raw(value) {
+  if (Array.isArray(value)) return value.join('\n');
+  return Object.entries(value ?? {})
+    .map(([name, text]) => `${name}=${text}`)
+    .join('\n');
+}
+
+function both(places, name, value) {
+  places[`${name} (as JSON)`] = JSON.stringify(value);
+  places[`${name} (as written)`] = raw(value);
+}
+
 function outside(env) {
   const allowed = [...PASSED, ...FORCED, ...SYSTEM];
   return Object.keys(env).filter((name) => !allowed.includes(name));
@@ -114,7 +132,7 @@ async function deployed(t) {
   const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-guard-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await mkdir(join(dir, 'stub'));
-  await mkdir(join(dir, 'runner'));
+  await mkdir(join(dir, 'runner', `${RUN_DIR}guard`), { recursive: true, mode: 0o700 });
   const stub = await stubCloudflare(join(dir, 'stub'));
   const planted = canaries(t);
   const secret = randomBytes(36).toString('base64url');
@@ -129,6 +147,7 @@ async function deployed(t) {
     GITHUB_REF: 'refs/pull/7/merge',
     GITHUB_RUN_ID: RUN,
     RUNNER_TEMP: join(dir, 'runner'),
+    SLICC_STAGING_SECRETS: join(dir, 'runner', `${RUN_DIR}guard`),
     SLICC_KERNEL_CLOUDFLARE_API_TOKEN: TOKEN,
     SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID: 'acct',
     [SECRET]: secret,
@@ -136,8 +155,8 @@ async function deployed(t) {
   };
   const summary = [];
   const log = [];
-  const logged = t.mock.method(console, 'log', (line) => summary.push(String(line)));
-  const errored = t.mock.method(console, 'error', (line) => log.push(String(line)));
+  const logged = t.mock.method(console, 'log', (...args) => summary.push(printed(...args)));
+  const errored = t.mock.method(console, 'error', (...args) => log.push(printed(...args)));
   await main([], env, wranglerAt(stub.bin), stub.options);
   logged.mock.restore();
   errored.mock.restore();
@@ -148,7 +167,7 @@ async function deployed(t) {
     stub,
     planted,
     files,
-    runner: env.RUNNER_TEMP,
+    runner: env.SLICC_STAGING_SECRETS,
     output,
     outputs: outputsOf(output),
     summary,
@@ -168,8 +187,8 @@ test("the deploy step's output, summary and log, and everything its wrangler chi
     "the stub's capture": await stub.captured(),
   };
   for (const [at, { args, env }] of received.entries()) {
-    places[`the arguments wrangler ${args[0]} (call ${at}) received`] = JSON.stringify(args);
-    places[`the environment wrangler ${args[0]} (call ${at}) received`] = JSON.stringify(env);
+    both(places, `the arguments wrangler ${args[0]} (call ${at}) received`, args);
+    both(places, `the environment wrangler ${args[0]} (call ${at}) received`, env);
   }
   assert.deepEqual(leaks(places, key, secret, ...planted), []);
   assert.ok(log[0] === `::add-mask::${key}`, 'the first line the deploy logs is not the mask');
@@ -200,7 +219,7 @@ test("the deploy step's output, summary and log, and everything its wrangler chi
   );
   for (const { file } of received) {
     assert.ok(
-      file.path.startsWith(join(runner, 'slicc-staging-')),
+      file.path.startsWith(join(realpathSync(runner), 'slicc-staging-')),
       'the file is not in RUNNER_TEMP'
     );
     assert.ok(!file.path.startsWith(REPO), 'the file is in the checkout');
@@ -227,8 +246,8 @@ test("wrangler's own diagnostics never reach the deploy's log or summary, and a 
   const said = `diagnostic-canary-${randomBytes(9).toString('base64url')}`;
   const stub = await stubCloudflare(dir, { fail: { deploy: `${said} [code: 10000]\n` } });
   const lines = [];
-  t.mock.method(console, 'log', (line) => lines.push(String(line)));
-  t.mock.method(console, 'error', (line) => lines.push(String(line)));
+  t.mock.method(console, 'log', (...args) => lines.push(printed(...args)));
+  t.mock.method(console, 'error', (...args) => lines.push(printed(...args)));
   const env = {
     GITHUB_REF: 'refs/pull/7/merge',
     GITHUB_RUN_ID: RUN,
@@ -295,6 +314,82 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
   });
 }
 
+async function wrapped(t, fail) {
+  const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-guard-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const repo = join(dir, 'repo');
+  await mkdir(join(repo, 'tools'), { recursive: true });
+  await mkdir(join(repo, 'dist'));
+  await mkdir(join(repo, 'node_modules/.bin'), { recursive: true });
+  for (const file of ['cf-staging.sh', 'cf-staging.mjs', 'staging-key.mjs']) {
+    await copyFile(join(REPO, 'tools', file), join(repo, 'tools', file));
+  }
+  await writeFile(join(repo, 'dist/cloudflare.js'), '');
+  const stub = await stubCloudflare(join(repo, 'node_modules/.bin'), { fail });
+  const runner = join(dir, 'runner');
+  await mkdir(join(runner, 'keep-me'), { recursive: true });
+  const child = spawn('sh', [join(repo, 'tools/cf-staging.sh'), '--wrangler-login'], {
+    cwd: repo,
+    env: {
+      PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+      GITHUB_ACTIONS: 'true',
+      GITHUB_REF: 'refs/pull/7/merge',
+      GITHUB_RUN_ID: RUN,
+      RUNNER_TEMP: runner,
+      [SECRET]: randomBytes(36).toString('base64url'),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout.on('data', (chunk) => {
+    output += chunk;
+  });
+  child.stderr.on('data', (chunk) => {
+    output += chunk;
+  });
+  const exited = new Promise((resolve) => child.once('exit', (code, why) => resolve(why ?? code)));
+  return { stub, runner, child, exited, output: () => output };
+}
+
+test('the documented deploy command, tools/cf-staging.sh, removes its directory under RUNNER_TEMP when the deploy is SIGKILLed during the upload', async (t) => {
+  const { stub, runner, exited } = await wrapped(t, { hang: 'deploy' });
+  let received;
+  for (let tries = 0; tries < 200 && !received; tries++) {
+    received = (await stub.calls())[0];
+    if (!received) await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  t.after(() => {
+    try {
+      process.kill(received.pid, 'SIGKILL');
+    } catch {}
+  });
+  assert.ok(received?.file, 'the upload never started');
+  const own = dirname(dirname(received.file.path));
+  assert.ok(basename(own).startsWith(RUN_DIR), 'the file is not in a directory of the wrapper');
+  assert.equal(dirname(own), realpathSync(runner));
+  assert.equal(received.env.SLICC_STAGING_SECRETS, undefined);
+  assert.equal(existsSync(received.file.path), true);
+  process.kill(received.ppid, 'SIGKILL');
+  assert.equal(await exited, 137);
+  assert.equal(existsSync(own), false, 'the directory of the wrapper stays');
+  assert.deepEqual(await readdir(runner), ['keep-me']);
+});
+
+test('tools/cf-staging.sh passes on the deploy status and removes its directory when the deploy fails', async (t) => {
+  const { stub, runner, exited, output } = await wrapped(t, { deploy: 'failed\n' });
+  assert.equal(await exited, 1);
+  const [received] = await stub.calls();
+  assert.ok(received?.file, 'the upload never started');
+  assert.equal(existsSync(dirname(dirname(received.file.path))), false);
+  assert.deepEqual(await readdir(runner), ['keep-me']);
+  assert.match(
+    output(),
+    new RegExp(
+      `::error title=Staging::wrangler deploy exited with 1, and ${workerName(7)} could not be deleted`
+    )
+  );
+});
+
 test('a shard derives the key itself, masks it before anything else, and gets no key from the pipeline', async (t) => {
   const { secret, key, outputs } = await deployed(t);
   const script = [
@@ -318,7 +413,8 @@ test('a shard derives the key itself, masks it before anything else, and gets no
     .filter((line) => !line.startsWith('::add-mask::'))
     .join('\n');
   const places = {
-    'the environment the shard received': JSON.stringify(result.env ?? {}),
+    'the environment the shard received (as JSON)': JSON.stringify(result.env ?? {}),
+    'the environment the shard received (as written)': raw(result.env),
     'the shard output after the masks': unmasked,
   };
   assert.deepEqual(leaks(places, key, secret), []);
@@ -385,10 +481,9 @@ test('local wrangler dev gets only the allowed variables: no pipeline or declare
   const [received, ...more] = await stub.calls();
   assert.deepEqual(more, []);
   assert.equal(received.args[0], 'dev');
-  const places = {
-    'the arguments wrangler dev received': JSON.stringify(received.args),
-    'the environment wrangler dev received': JSON.stringify(received.env),
-  };
+  const places = {};
+  both(places, 'the arguments wrangler dev received', received.args);
+  both(places, 'the environment wrangler dev received', received.env);
   assert.deepEqual(leaks(places, ...planted), []);
   assert.deepEqual(outside(received.env), []);
   assert.ok(received.args.includes('--env-file'), 'the dev secret is not in an env file');
@@ -396,8 +491,8 @@ test('local wrangler dev gets only the allowed variables: no pipeline or declare
 });
 
 test('no key is derived from a missing, empty, short or borrowed secret: a staging row skips, and on a pull request with a deploy URL it fails', async (t) => {
-  const printed = [];
-  t.mock.method(console, 'error', (line) => printed.push(String(line)));
+  const said = [];
+  t.mock.method(console, 'error', (...args) => said.push(printed(...args)));
   const token = `cloudflare-token-${'t'.repeat(32)}`;
   const base = { STAGING_URL: 'https://w.a.workers.dev/', GITHUB_RUN_ID: RUN };
   for (const given of [
@@ -437,7 +532,7 @@ test('no key is derived from a missing, empty, short or borrowed secret: a stagi
     });
     await assert.rejects(startDev(CONFIG, { remote: failing }), { message: reason });
   }
-  assert.deepEqual(printed, []);
+  assert.deepEqual(said, []);
   assert.deepEqual(await deployedAt(undefined, {}), {});
   const key = await stagingKey('x'.repeat(32), RUN);
   const request = new Request('https://w.a.workers.dev/', { headers: { 'x-slicc-key': key } });

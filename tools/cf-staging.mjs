@@ -1,12 +1,15 @@
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, rmSync } from 'node:fs';
-import { chmod, mkdtemp, writeFile } from 'node:fs/promises';
+import { appendFileSync, existsSync, lstatSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { chmod, mkdtemp, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HEADER, maskedKey, SECRET, unusable } from './staging-key.mjs';
 
 const REPO = fileURLToPath(new URL('..', import.meta.url));
+const CHECKOUT = realpathSync(REPO);
+export const RUN_DIR = 'slicc-staging-run-';
+export const STALE_DIR_MS = 60 * 60 * 1000;
 const CONFIG = 'examples/cloudflare-computer/wrangler.json';
 const FIXTURE = 'test/integration/cf/cloudflare-fixture/wrangler.json';
 const API = 'https://api.cloudflare.com/client/v4';
@@ -167,15 +170,61 @@ async function accountOf(token, given, call) {
 
 export async function absent(token, account, name, call = fetch) {
   if (!token || !account) return false;
-  const path = `/accounts/${account}/workers/scripts/${name}`;
-  const response = await asked(path, token, 'GET', call).catch(() => undefined);
-  await response?.body?.cancel();
-  return response?.status === 404;
+  try {
+    const response = await asked(
+      `/accounts/${account}/workers/scripts/${name}`,
+      token,
+      'GET',
+      call
+    );
+    const status = response.status;
+    await response.body?.cancel();
+    return status === 404;
+  } catch {
+    return false;
+  }
+}
+
+export function staleRunDirs(env, now = Date.now()) {
+  const root = env.RUNNER_TEMP;
+  if (!root) return [];
+  const own = env.SLICC_STAGING_SECRETS ? resolve(env.SLICC_STAGING_SECRETS) : undefined;
+  let names = [];
+  try {
+    names = readdirSync(root);
+  } catch {
+    return [];
+  }
+  const gone = [];
+  for (const name of names.filter((entry) => entry.startsWith(RUN_DIR))) {
+    const path = resolve(root, name);
+    try {
+      if (path === own || now - lstatSync(path).mtimeMs <= STALE_DIR_MS) continue;
+      rmSync(path, { recursive: true, force: true });
+      gone.push(name);
+    } catch {}
+  }
+  return gone;
+}
+
+export function secretsBase(env) {
+  const given = env.SLICC_STAGING_SECRETS;
+  if (env.GITHUB_ACTIONS !== 'true') return { at: given || env.RUNNER_TEMP || tmpdir() };
+  try {
+    const at = realpathSync(given);
+    if (dirname(at) === realpathSync(env.RUNNER_TEMP) && basename(at).startsWith(RUN_DIR)) {
+      return { at };
+    }
+  } catch {}
+  return {
+    skipped:
+      'on GitHub Actions the deploy runs through tools/cf-staging.sh, which gives it its own directory under RUNNER_TEMP',
+  };
 }
 
 export async function withSecrets(secrets, base, work) {
-  const root = resolve(base);
-  if (`${root}/`.startsWith(REPO))
+  const root = await realpath(base);
+  if (`${root}/`.startsWith(`${CHECKOUT}/`))
     throw new Error('the secrets file must live outside the checkout');
   const dir = await mkdtemp(join(root, 'slicc-staging-'));
   const drop = () => rmSync(dir, { recursive: true, force: true });
@@ -224,12 +273,14 @@ async function removed(run, config, name, given, options) {
 
 async function deployed(run, config, name, given, options) {
   const { expires, runId, auth, secret, key, temp } = given;
+  let armed = false;
   try {
     const args = ['deploy', '--config', config, '--name', name];
     const vars = ['--var', `EXPIRES:${expires}`, '--var', `RUN:${runId}`];
-    const printed = await withSecrets({ KEY_SECRET: secret }, temp, (file) =>
-      retried(() => run([...args, ...vars, '--secrets-file', file], auth), options.retryMs)
-    );
+    const printed = await withSecrets({ KEY_SECRET: secret }, temp, (file) => {
+      armed = true;
+      return retried(() => run([...args, ...vars, '--secrets-file', file], auth), options.retryMs);
+    });
     const origin = deployedOrigin(printed, name);
     if (!origin) throw new Error(`wrangler deploy printed no workers.dev address for ${name}`);
     if (!(await answers(origin, key, options))) {
@@ -239,15 +290,17 @@ async function deployed(run, config, name, given, options) {
     }
     return origin;
   } catch (error) {
+    const why = headline(error?.message);
+    if (!armed) throw new Error(`${why}, before any upload of ${name}`);
     if (await removed(run, config, name, given, options)) {
-      throw new Error(`${headline(error.message)}, so ${name} is deleted`);
+      throw new Error(`${why}, so ${name} is deleted`);
     }
-    const stranded = `${headline(error.message)}, and ${name} could not be deleted`;
-    throw Object.assign(new Error(stranded), { stranded: true });
+    throw Object.assign(new Error(`${why}, and ${name} could not be deleted`), { stranded: true });
   }
 }
 
 export async function staging(env = process.env, login = false, run = wrangler, options = {}) {
+  staleRunDirs(env);
   const token = env.SLICC_KERNEL_CLOUDFLARE_API_TOKEN;
   if (!token && !login) return { skipped: 'SLICC_KERNEL_CLOUDFLARE_API_TOKEN is not set' };
   const pr = pullRequestOf(env.GITHUB_REF);
@@ -255,6 +308,8 @@ export async function staging(env = process.env, login = false, run = wrangler, 
   if (!existsSync(`${REPO}dist/cloudflare.js`)) return { skipped: 'dist/cloudflare.js is missing' };
   const unfit = unusable(env);
   if (unfit) return { skipped: unfit };
+  const base = secretsBase(env);
+  if (base.skipped) return base;
   const key = await maskedKey(env);
   const secret = env[SECRET].trim();
   const runId = env.GITHUB_RUN_ID;
@@ -267,7 +322,7 @@ export async function staging(env = process.env, login = false, run = wrangler, 
     ...(account ? { CLOUDFLARE_ACCOUNT_ID: account } : {}),
   };
   const expires = Date.now() + LIFETIME_MS;
-  const temp = env.RUNNER_TEMP || tmpdir();
+  const temp = base.at;
   const given = { expires, runId, auth, secret, key, temp, token, account };
   const origin = await deployed(run, CONFIG, name, given, options);
   const waits = fixtureName(pr);
@@ -323,4 +378,5 @@ export async function main(argv = process.argv, env = process.env, run = wrangle
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) await main();
+const started = existsSync(process.argv[1] ?? '') ? realpathSync(process.argv[1]) : undefined;
+if (started === fileURLToPath(import.meta.url)) await main();

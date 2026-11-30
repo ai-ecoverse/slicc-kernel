@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { existsSync, realpathSync } from 'node:fs';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import {
+  absent,
   answers,
   childEnv,
   deployedOrigin,
@@ -12,6 +22,7 @@ import {
   main,
   PREFIX,
   pullRequestOf,
+  RUN_DIR,
   STALE_MS,
   staging,
   stagingUrl,
@@ -124,7 +135,10 @@ test('a pull request deploys each Worker in one upload that carries the run, the
     assert.equal(file.dirMode, 0o700);
     assert.deepEqual(file.keys, ['KEY_SECRET']);
     assert.ok(file.parsed.KEY_SECRET === FAKE, 'the file holds another secret');
-    assert.ok(file.path.startsWith(join(tmpdir(), 'slicc-staging-')), 'the file is elsewhere');
+    assert.ok(
+      file.path.startsWith(join(realpathSync(tmpdir()), 'slicc-staging-')),
+      'the file is elsewhere'
+    );
     assert.equal(existsSync(dirname(file.path)), false, 'the secrets directory stays');
   }
   assert.notEqual(dirname(first.path), dirname(second.path));
@@ -143,21 +157,88 @@ test('a pull request deploys each Worker in one upload that carries the run, the
   });
 });
 
-test('the secrets file lives under RUNNER_TEMP, never in the checkout', async (t) => {
+test('the secrets file lives under RUNNER_TEMP, never in the checkout, also through a symlink, and a refused base touches no Worker', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-temp-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const cloud = fakeCloudflare();
   await staging({ ...PULL, RUNNER_TEMP: dir }, true, cloud.run, cloud.options);
   assert.ok(
-    cloud.files.every((file) => file.path.startsWith(join(dir, 'slicc-staging-'))),
+    cloud.files.every((file) => file.path.startsWith(join(realpathSync(dir), 'slicc-staging-'))),
     'a secrets file is outside RUNNER_TEMP'
   );
-  const inside = fakeCloudflare();
-  const at = { ...PULL, RUNNER_TEMP: join(REPO, 'node_modules') };
-  await assert.rejects(staging(at, true, inside.run, inside.options), {
-    message: `the secrets file must live outside the checkout, so ${workerName(7)} is deleted`,
+  await symlink(join(REPO, 'node_modules'), join(dir, 'link'));
+  for (const base of [join(REPO, 'node_modules'), REPO, join(dir, 'link'), join(dir, 'missing')]) {
+    const example = workerName(7);
+    const fixture = fixtureName(7);
+    const inside = fakeCloudflare({ existing: { [example]: OLD, [fixture]: OLD } });
+    const at = { ...PULL, RUNNER_TEMP: base };
+    await assert.rejects(staging(at, true, inside.run, inside.options), (error) => {
+      assert.match(error.message, new RegExp(`, before any upload of ${example}$`));
+      assert.equal(error.stranded, undefined);
+      return true;
+    });
+    assert.deepEqual(inside.calls, [], base);
+    assert.deepEqual(inside.asked, [], base);
+    assert.ok(inside.workers.get(example)?.KEY_SECRET === OLD.KEY_SECRET, 'the Worker was touched');
+  }
+  const inside = fakeCloudflare({ existing: { [fixtureName(7)]: OLD } });
+  const mixed = async (args, env) => {
+    if (args[0] === 'deploy' && args[4] === fixtureName(7)) throw new Error('no fixture run');
+    return inside.run(args, env);
+  };
+  const result = await staging({ ...PULL, RUNNER_TEMP: dir }, true, mixed, inside.options);
+  assert.equal(result.fixture.failed, `no fixture run, so ${fixtureName(7)} is deleted`);
+  assert.equal(inside.workers.has(fixtureName(7)), false);
+});
+
+test('on GitHub Actions the deploy runs only in the directory tools/cf-staging.sh made under RUNNER_TEMP', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-temp-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const own = await mkdtemp(join(dir, RUN_DIR));
+  const elsewhere = await mkdtemp(join(tmpdir(), RUN_DIR));
+  t.after(() => rm(elsewhere, { recursive: true, force: true }));
+  await mkdir(join(dir, 'other'));
+  const actions = { ...PULL, GITHUB_ACTIONS: 'true', RUNNER_TEMP: dir };
+  const why =
+    'on GitHub Actions the deploy runs through tools/cf-staging.sh, which gives it its own directory under RUNNER_TEMP';
+  for (const given of [
+    {},
+    { SLICC_STAGING_SECRETS: join(dir, 'other') },
+    { SLICC_STAGING_SECRETS: elsewhere },
+    { SLICC_STAGING_SECRETS: join(dir, `${RUN_DIR}gone`) },
+    { SLICC_STAGING_SECRETS: own, RUNNER_TEMP: undefined },
+  ]) {
+    const cloud = fakeCloudflare();
+    assert.deepEqual(await staging({ ...actions, ...given }, true, cloud.run, cloud.options), {
+      skipped: why,
+    });
+    assert.deepEqual(cloud.calls, []);
+  }
+  t.mock.method(console, 'error', () => {});
+  const cloud = fakeCloudflare();
+  await staging({ ...actions, SLICC_STAGING_SECRETS: own }, true, cloud.run, cloud.options);
+  assert.ok(
+    cloud.files.every((file) => file.path.startsWith(join(realpathSync(own), 'slicc-staging-'))),
+    'a secrets file is outside the directory of tools/cf-staging.sh'
+  );
+});
+
+test('at start, the deploy removes its own stale directories under RUNNER_TEMP, older than an hour, and nothing else', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-temp-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  for (const name of [`${RUN_DIR}old`, `${RUN_DIR}fresh`, `${RUN_DIR}own`, 'other-old']) {
+    await mkdir(join(dir, name));
+    await writeFile(join(dir, name, 'secrets.json'), '{}');
+    if (!name.endsWith('fresh')) await utimes(join(dir, name), old, old);
+  }
+  await writeFile(join(dir, `${RUN_DIR}file`), 'x');
+  await utimes(join(dir, `${RUN_DIR}file`), old, old);
+  const env = { ...PULL, RUNNER_TEMP: dir, SLICC_STAGING_SECRETS: join(dir, `${RUN_DIR}own`) };
+  assert.deepEqual(await staging({ ...env, GITHUB_REF: 'refs/heads/main' }, true), {
+    skipped: 'refs/heads/main is not a pull request',
   });
-  assert.deepEqual(verbs(inside), ['delete', 'delete', 'delete']);
+  assert.deepEqual((await readdir(dir)).sort(), ['other-old', `${RUN_DIR}fresh`, `${RUN_DIR}own`]);
 });
 
 test('a fixture that does not deploy leaves the example staged and its address without a fixture', async () => {
@@ -206,7 +287,7 @@ test('a failed upload deletes the Worker, proven by a 404 from the API, removes 
   assert.equal(result.fixture.failed, `wrangler deploy exited with 1, so ${fixture} is deleted`);
 });
 
-test('a delete that fails, even naming a missing Worker, or that no 404 confirms, strands the Worker: the step fails and the shards get no address', async (t) => {
+test('a delete that fails, even naming a missing Worker, or that no 404 confirms, or whose lookup errors in its body, strands the Worker: the step fails and the shards get no address', async (t) => {
   const lines = collect(t);
   const output = await outputFile(t);
   for (const name of [workerName(7), fixtureName(7)]) {
@@ -215,6 +296,15 @@ test('a delete that fails, even naming a missing Worker, or that no 404 confirms
       [{ fail: { deploy: [name] }, lookup: { [name]: 200 } }, 1],
       [{ fail: { deploy: [name] }, lookup: { [name]: 302 } }, 1],
       [{ fail: { deploy: [name] }, lookup: { [name]: 500 } }, 1],
+      [
+        {
+          fail: { deploy: [name], delete: [name] },
+          lookup: { [name]: { status: 200, broken: true } },
+        },
+        3,
+      ],
+      [{ fail: { deploy: [name] }, lookup: { [name]: { status: 404, broken: true } } }, 1],
+      [{ fail: { deploy: [name] }, lookup: { [name]: { status: 404, thrown: true } } }, 1],
     ]) {
       lines.length = 0;
       process.exitCode = undefined;
@@ -250,6 +340,18 @@ test('a delete that fails, even naming a missing Worker, or that no 404 confirms
     `::error title=Staging::wrangler deploy exited with 1, and ${workerName(7)} could not be deleted`
   );
   assert.equal(process.exitCode, 1);
+});
+
+test('the lookup of a deleted Worker proves nothing when its answer errors, even a 404', async () => {
+  for (const given of [
+    { status: 404, broken: true },
+    { status: 200, broken: true },
+    { status: 404, thrown: true },
+  ]) {
+    const cloud = fakeCloudflare({ lookup: { w: given } });
+    assert.equal(await absent(TOKEN, 'acct', 'w', cloud.options.api), false);
+  }
+  assert.equal(await absent(TOKEN, 'acct', 'w', fakeCloudflare().options.api), true);
 });
 
 test('a Worker whose upload failed before it existed counts as deleted once the API answers 404', async () => {
@@ -304,6 +406,14 @@ test('the deploy step writes the address to its output and names both Workers in
     `::warning title=Staging::${why}`,
     `No staging Worker: the deploy failed: ${why}.`,
   ]);
+});
+
+test('neither wrangler config names an account, so the deploy and the lookup of a deleted Worker use the same one', async () => {
+  for (const config of [EXAMPLE, FIXTURE]) {
+    const text = await readFile(join(REPO, config), 'utf8');
+    assert.doesNotMatch(text, /account_id/, config);
+    assert.equal(JSON.parse(text).account_id, undefined, config);
+  }
 });
 
 test('only staging Workers of other pull requests, deployed longer ago than they answer, are stale', () => {

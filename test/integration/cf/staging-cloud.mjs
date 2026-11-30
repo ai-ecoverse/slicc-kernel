@@ -26,7 +26,19 @@ function cloudApi(workerOf, asked, { lookup = {}, remove } = {}) {
       await remove?.(name);
       return Response.json({ success: true, result: null });
     }
-    if (lookup[name] !== undefined) return new Response('', { status: lookup[name] });
+    const given = lookup[name];
+    if (typeof given === 'number') return new Response('', { status: given });
+    if (given?.thrown) {
+      return {
+        get status() {
+          throw new Error('the connection reset');
+        },
+      };
+    }
+    if (given?.broken) {
+      const cancel = () => Promise.reject(new Error('the connection reset'));
+      return { status: given.status, body: { cancel } };
+    }
     const present = (await workerOf(name)) !== undefined;
     return new Response(present ? 'script' : '{"success":false}', { status: present ? 200 : 404 });
   };
@@ -118,7 +130,7 @@ if (at >= 0) {
   parsed = JSON.parse(readFileSync(path, 'utf8'));
   file = { path, mode: statSync(path).mode & 0o777, dirMode: statSync(dirname(path)).mode & 0o777, keys: Object.keys(parsed) };
 }
-appendFileSync(join(dir, 'calls.jsonl'), JSON.stringify({ pid: process.pid, args, env: process.env, file }) + '\\n');
+appendFileSync(join(dir, 'calls.jsonl'), JSON.stringify({ pid: process.pid, ppid: process.ppid, args, env: process.env, file }) + '\\n');
 const name = args[0] === 'delete' ? args[1] : args[args.indexOf('--name') + 1];
 if (fail.hang === args[0]) {
   setTimeout(() => process.exit(3), 60000);
