@@ -4,9 +4,21 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { maskedKey, stagingKey } from '../../../../tools/staging-key.mjs';
+import { childEnv } from '../../../../tools/cf-staging.mjs';
+import { maskedKey, stagingKey, unusable } from '../../../../tools/staging-key.mjs';
 
 export const REPO = fileURLToPath(new URL('../../../../', import.meta.url));
+
+export function keyed(send = fetch) {
+  return async (url, init) => {
+    const response = await send(url, { ...init, redirect: 'manual' });
+    if (response.status < 300 || response.status >= 400) return response;
+    await response.body?.cancel();
+    throw new Error(
+      `${new URL(url).pathname} answered ${response.status}: a request with the staging key follows no redirect`
+    );
+  };
+}
 
 export function resetRetried(send = fetch, { tries = 3, waitMs = 250, onRetry = () => {} } = {}) {
   return async (url, init) => {
@@ -57,7 +69,7 @@ async function reaped(group, { graceMs = 5000, timeoutMs = 10_000 } = {}) {
   }
 }
 
-async function access(dir, plainKey) {
+async function accessOf(dir, plainKey) {
   if (plainKey) {
     const key = crypto.randomUUID();
     return { key, vars: ['--var', `KEY:${key}`] };
@@ -70,13 +82,24 @@ async function access(dir, plainKey) {
   return { key, secret, run, vars: ['--env-file', file, '--var', `RUN:${run}`] };
 }
 
-export async function startDev(config, { timeoutMs = 90_000, remote, persist, plainKey } = {}) {
+export async function startDev(
+  config,
+  {
+    timeoutMs = 90_000,
+    remote,
+    persist,
+    plainKey,
+    bin = join(REPO, 'node_modules/.bin/wrangler'),
+  } = {}
+) {
+  if (remote?.fail) throw new Error(remote.fail);
+  if (remote?.skip) return { skip: remote.skip };
   if (remote?.url && remote?.key) {
     return {
       url: remote.url,
       key: remote.key,
       stop: async () => {},
-      fetch: resetRetried(fetch, { onRetry: noteRetry }),
+      fetch: keyed(resetRetried(fetch, { onRetry: noteRetry })),
     };
   }
   if (!existsSync(join(REPO, 'dist/cloudflare.js'))) {
@@ -86,9 +109,9 @@ export async function startDev(config, { timeoutMs = 90_000, remote, persist, pl
     return { skip: 'wrangler is not installed; run npm install' };
   }
   const dir = await mkdtemp(join(tmpdir(), 'slicc-cf-'));
-  const { vars, ...keyed } = await access(dir, plainKey);
+  const { vars, ...access } = await accessOf(dir, plainKey);
   const child = spawn(
-    join(REPO, 'node_modules/.bin/wrangler'),
+    bin,
     [
       'dev',
       '--config',
@@ -108,7 +131,7 @@ export async function startDev(config, { timeoutMs = 90_000, remote, persist, pl
       cwd: dirname(config),
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, WRANGLER_SEND_METRICS: 'false', NO_COLOR: '1', CI: '1' },
+      env: childEnv(process.env),
     }
   );
   let log = '';
@@ -146,7 +169,7 @@ export async function startDev(config, { timeoutMs = 90_000, remote, persist, pl
     if (url) {
       try {
         await fetch(`${url}/ready`);
-        return { url, ...keyed, stop, log: () => log, fetch };
+        return { url, ...access, stop, log: () => log, fetch: keyed(fetch) };
       } catch {}
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
@@ -157,13 +180,17 @@ export async function startDev(config, { timeoutMs = 90_000, remote, persist, pl
 }
 
 export async function deployedAt(url, env = process.env) {
-  return url ? { url, key: await maskedKey(env) } : {};
+  if (!url) return {};
+  const why = unusable(env);
+  if (!why) return { url, key: await maskedKey(env) };
+  const reason = `${why}: a deployed Worker takes only the key derived from it`;
+  return { url, [env.GITHUB_EVENT_NAME === 'pull_request' ? 'fail' : 'skip']: reason };
 }
 
 export function client({ url, key }, scope = crypto.randomUUID()) {
   return async (path, body, { raw, query = '' } = {}) => {
     const joined = `${query}${query ? '&' : '?'}do=${scope}`;
-    const response = await fetch(`${url}${path}${joined}`, {
+    const response = await keyed(fetch)(`${url}${path}${joined}`, {
       method: body === undefined ? 'GET' : 'POST',
       headers: { 'x-slicc-key': key },
       ...(body === undefined ? {} : { body: raw ? body : JSON.stringify(body) }),

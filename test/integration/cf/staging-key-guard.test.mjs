@@ -1,11 +1,21 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { fixtureName, main, workerName } from '../../../tools/cf-staging.mjs';
+import { fileURLToPath } from 'node:url';
+import {
+  answers,
+  fixtureName,
+  main,
+  PASSED,
+  workerName,
+  wranglerAt,
+} from '../../../tools/cf-staging.mjs';
 import {
   maskedKey,
   SECRET,
@@ -14,38 +24,17 @@ import {
   unusable,
   verified,
 } from '../../../tools/staging-key.mjs';
-import { client, deployedAt } from './cloudflare-fixture/dev.mjs';
-import { fakeCloudflare } from './staging-cloud.mjs';
+import { client, deployedAt, keyed, REPO, startDev } from './cloudflare-fixture/dev.mjs';
+import { stubCloudflare } from './staging-cloud.mjs';
+import { guardLines, keyFor, leaks, SECRET_NAMES, scanEnv, wholeSecrets } from './staging-env.mjs';
 
-const SHAPES = [
-  [/[0-9a-f]{64}/i, 'something shaped like a staging key (64 hex characters)'],
-  [/key=/i, '"key="'],
-];
-const UNDECLARED = [
-  'SLICC_KERNEL_CLOUDFLARE_API_TOKEN',
-  'SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID',
-  'CLOUDFLARE_API_TOKEN',
-  'AWS_BEARER_TOKEN_BEDROCK',
-  'SLICC_ISSUES_TOKEN',
-  'SECRETS',
-];
 const RUN = '13572468';
-const ci = await readFile(new URL('../../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-
-function leaks(places, ...exact) {
-  const found = [];
-  for (const [place, text] of Object.entries(places)) {
-    for (const [shape, what] of SHAPES) if (shape.test(text)) found.push(`${place} holds ${what}`);
-    if (exact.some((value) => value && text.includes(value))) {
-      found.push(`${place} holds the staging key or its secret`);
-    }
-  }
-  return found;
-}
-
-function wholeSecrets(env) {
-  return Object.keys(env).filter((name) => /"github_token"\s*:\s*"/.test(env[name]));
-}
+const FORCED = ['CLOUDFLARE_ACCOUNT_ID', 'WRANGLER_SEND_METRICS', 'NO_COLOR', 'CI'];
+const SYSTEM = ['__CF_USER_TEXT_ENCODING'];
+const GUARD = join(REPO, 'test/integration/staging-env-guard.cjs');
+const CONFIG = fileURLToPath(new URL('./cloudflare-fixture/wrangler.json', import.meta.url));
+const ci = await readFile(join(REPO, '.github/workflows/ci.yml'), 'utf8');
+const pkg = JSON.parse(await readFile(join(REPO, 'package.json'), 'utf8'));
 
 function reviewPrompt(url) {
   const lines = ci.split('\n');
@@ -68,9 +57,52 @@ function outputsOf(text) {
   );
 }
 
+function canaries(t) {
+  const planted = Object.fromEntries(
+    SECRET_NAMES.map((name) => [name, `canary-${randomBytes(12).toString('base64url')}`])
+  );
+  const before = Object.fromEntries(SECRET_NAMES.map((name) => [name, process.env[name]]));
+  Object.assign(process.env, planted);
+  t.after(() => {
+    for (const [name, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  return Object.values(planted);
+}
+
+function outside(env) {
+  const allowed = [...PASSED, ...FORCED, ...SYSTEM];
+  return Object.keys(env).filter((name) => !allowed.includes(name));
+}
+
+function ran(args, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, {
+      cwd: REPO,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
 async function deployed(t) {
   const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-guard-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, 'stub'));
+  const stub = await stubCloudflare(join(dir, 'stub'));
+  const planted = canaries(t);
   const secret = randomBytes(36).toString('base64url');
   const files = {
     GITHUB_OUTPUT: join(dir, 'output'),
@@ -86,19 +118,19 @@ async function deployed(t) {
     [SECRET]: secret,
     ...files,
   };
-  const cloud = fakeCloudflare();
   const summary = [];
   const log = [];
   const logged = t.mock.method(console, 'log', (line) => summary.push(String(line)));
   const errored = t.mock.method(console, 'error', (line) => log.push(String(line)));
-  await main(['--wrangler-login'], env, cloud.run, cloud.probe);
+  await main(['--wrangler-login'], env, wranglerAt(stub.bin), stub.options);
   logged.mock.restore();
   errored.mock.restore();
   const output = await readFile(files.GITHUB_OUTPUT, 'utf8');
   return {
     secret,
     key: await stagingKey(secret, RUN),
-    cloud,
+    stub,
+    planted,
     files,
     output,
     outputs: outputsOf(output),
@@ -107,76 +139,184 @@ async function deployed(t) {
   };
 }
 
-test("the deploy step's output, summary and log hold no staging key, and its log masks the key before anything else", async (t) => {
-  const { secret, key, cloud, files, output, outputs, summary, log } = await deployed(t);
+test("the deploy step's output, summary and log, and what its wrangler children received, hold no staging key, and the secret reaches them only on the put's input", async (t) => {
+  const { secret, key, stub, planted, files, output, outputs, summary, log } = await deployed(t);
+  const received = await stub.calls();
+  const places = {
+    'the deploy output': output,
+    'the step summary': summary.join('\n'),
+    'the deploy log after the mask': log.slice(1).join('\n'),
+    'the review prompt': reviewPrompt(outputs.url ?? ''),
+  };
+  for (const [at, { args, env, input }] of received.entries()) {
+    places[`the arguments wrangler ${args[0]} (call ${at}) received`] = JSON.stringify(args);
+    places[`the environment wrangler ${args[0]} (call ${at}) received`] = JSON.stringify(env);
+    if (args[0] !== 'secret') places[`the input wrangler ${args[0]} (call ${at}) received`] = input;
+  }
+  assert.deepEqual(leaks(places, key, secret, ...planted), []);
+  assert.ok(log[0] === `::add-mask::${key}`, 'the first line the deploy logs is not the mask');
   assert.deepEqual(Object.keys(outputs), ['url']);
   const url = new URL(outputs.url);
-  assert.equal(url.origin, `https://${workerName(7)}.acct.workers.dev`);
-  assert.equal(url.searchParams.get('fixture'), `https://${fixtureName(7)}.acct.workers.dev`);
+  assert.ok(
+    url.origin === `https://${workerName(7)}.acct.workers.dev`,
+    'the origin is not the example'
+  );
+  assert.deepEqual([...url.searchParams.keys()], ['fixture']);
+  assert.ok(
+    url.searchParams.get('fixture') === `https://${fixtureName(7)}.acct.workers.dev`,
+    'the fixture parameter is not the fixture origin'
+  );
   assert.equal(existsSync(files.GITHUB_ENV), false, 'the deploy wrote to GITHUB_ENV');
   assert.equal(existsSync(files.GITHUB_STEP_SUMMARY), false, 'the summary goes through stdout');
   assert.equal(summary.length, 2);
-  assert.ok(log[0] === `::add-mask::${key}`, 'the first line the deploy logs is not the mask');
-  const places = {
-    'the deploy output': output,
-    'environment.url': outputs.url,
-    'the step summary': summary.join('\n'),
-    'the deploy log after the mask': log.slice(1).join('\n'),
-    "the shards' STAGING_URL": outputs.url,
-    "the reviewers' STAGING_URL": outputs.url,
-    'the review prompt': reviewPrompt(outputs.url),
-    'the wrangler arguments': JSON.stringify(cloud.calls.map(({ args }) => args)),
-    'the wrangler environment': JSON.stringify(cloud.calls.map(({ env }) => env)),
-  };
-  assert.deepEqual(leaks(places, key, secret), []);
-  const given = cloud.calls.filter(({ input }) => input !== undefined);
   assert.deepEqual(
-    given.map(({ args }) => args.slice(0, 3)),
+    received.map(({ args }) => args.slice(0, 2)),
     [
-      ['secret', 'put', 'KEY_SECRET'],
-      ['secret', 'put', 'KEY_SECRET'],
+      ['deploy', '--config'],
+      ['secret', 'put'],
+      ['deploy', '--config'],
+      ['secret', 'put'],
     ]
   );
-  assert.ok(
-    given.every(({ input }) => input === secret),
-    'the secret goes to each Worker as is'
+  assert.deepEqual(
+    received.flatMap(({ env }) => outside(env)),
+    []
   );
-  for (const worker of cloud.workers.values()) {
-    assert.ok(!Object.values(worker).includes(key), 'a Worker holds the staging key');
-    assert.equal(worker.RUN, RUN);
+  assert.ok(
+    received.every(({ args, input }) => args[0] !== 'secret' || input === secret),
+    'a Worker got another secret'
+  );
+  const state = await stub.state();
+  assert.deepEqual(Object.keys(state).sort(), [workerName(7), fixtureName(7)].sort());
+  for (const worker of Object.values(state)) {
+    assert.ok(
+      worker.KEY_SECRET === secret && worker.RUN === RUN,
+      'a Worker lacks the run or secret'
+    );
   }
 });
 
-test('a shard derives the key itself, masks it before anything else, and sends it only in a header', async (t) => {
-  const { secret, key, cloud, outputs } = await deployed(t);
+test("wrangler's own diagnostics never reach the deploy's log or summary", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-guard-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const said = `diagnostic-canary-${randomBytes(9).toString('base64url')}`;
+  const stub = await stubCloudflare(dir, { fail: { secret: `${said} [code: 10000]\n` } });
+  const lines = [];
+  t.mock.method(console, 'log', (line) => lines.push(String(line)));
+  t.mock.method(console, 'error', (line) => lines.push(String(line)));
   const env = {
-    STAGING_URL: outputs.url,
+    GITHUB_REF: 'refs/pull/7/merge',
+    GITHUB_RUN_ID: RUN,
+    [SECRET]: randomBytes(36).toString('base64url'),
+  };
+  await main(['--wrangler-login'], env, wranglerAt(stub.bin), stub.options);
+  assert.deepEqual(leaks({ 'the deploy lines': lines.join('\n') }, said), []);
+  const why = `wrangler secret exited with 1 (Cloudflare API codes 10000), so ${workerName(7)} is deleted`;
+  assert.deepEqual(lines, [
+    `::warning title=Staging::${why}`,
+    `No staging Worker: the deploy failed: ${why}.`,
+  ]);
+  assert.deepEqual(await stub.state(), {});
+});
+
+test('a shard derives the key itself, masks it before anything else, and gets no key from the pipeline', async (t) => {
+  const { secret, key, outputs } = await deployed(t);
+  const script = [
+    `import { stagingAccess, SECRET } from ${JSON.stringify(join(REPO, 'tools/staging-key.mjs'))};`,
+    'const access = await stagingAccess(process.env);',
+    'const { [SECRET]: secret, ...env } = process.env;',
+    'console.log(`RESULT ${JSON.stringify({ env, origin: access.origin, fixture: access.fixture, derived: access.key?.length })}`);',
+  ].join('\n');
+  const shard = await ran(['--require', GUARD, '--input-type=module', '-e', script], {
+    PATH: process.env.PATH,
     GITHUB_ACTIONS: 'true',
     GITHUB_EVENT_NAME: 'pull_request',
     GITHUB_RUN_ID: RUN,
+    STAGING_URL: outputs.url,
     [SECRET]: secret,
-  };
-  const printed = [];
-  t.mock.method(console, 'log', (line) => printed.push(['log', String(line)]));
-  t.mock.method(console, 'error', (line) => printed.push(['error', String(line)]));
-  const access = await stagingAccess(env);
-  assert.ok(access.key === key, 'the shard derived another key');
-  assert.ok(
-    printed.length === 1 && printed[0][0] === 'error' && printed[0][1] === `::add-mask::${key}`,
-    'the shard printed something other than the mask'
-  );
-  assert.deepEqual(leaks({ origin: access.origin, fixture: access.fixture }, key, secret), []);
-  const sent = [];
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
-    sent.push({ url: String(url), headers: init.headers });
-    return cloud.call(url, init);
   });
-  assert.equal((await client({ url: access.fixture, key: access.key })('/ready')).status, 404);
-  const remote = await deployedAt(access.origin, env);
-  assert.ok(remote.key === key && remote.url === access.origin);
-  assert.equal(sent.length, 1);
-  assert.deepEqual(leaks({ 'the request URL': sent[0].url }, key, secret), []);
-  assert.ok(sent[0].headers['x-slicc-key'] === key, 'the key is not in the header');
+  const result = JSON.parse(shard.stdout.match(/^RESULT (.*)$/m)?.[1] ?? '{}');
+  const masks = shard.stderr.split('\n').filter((line) => line.startsWith('::add-mask::'));
+  const unmasked = `${shard.stdout}\n${shard.stderr}`
+    .split('\n')
+    .filter((line) => !line.startsWith('::add-mask::'))
+    .join('\n');
+  const places = {
+    'the environment the shard received': JSON.stringify(result.env ?? {}),
+    'the shard output after the masks': unmasked,
+  };
+  assert.deepEqual(leaks(places, key, secret), []);
+  assert.equal(shard.code, 0);
+  assert.equal(masks.length, 2);
+  assert.ok(
+    masks.every((line) => line === `::add-mask::${key}`) && shard.stderr.startsWith(masks[0]),
+    'the shard printed something before the mask, or masked another value'
+  );
+  assert.match(shard.stdout, /^staging env guard: scanned \d+ variables: /m);
+  assert.equal(result.derived, 64);
+  assert.ok(
+    result.origin === `https://${workerName(7)}.acct.workers.dev` &&
+      result.fixture === `https://${fixtureName(7)}.acct.workers.dev`,
+    'the shard read other origins'
+  );
+});
+
+test('a request with the staging key follows no redirect, so the key never reaches a second origin', async (t) => {
+  const seen = [];
+  const second = createServer((request, response) => {
+    seen.push(request.headers);
+    response.end('second');
+  });
+  const asked = [];
+  const first = createServer((request, response) => {
+    asked.push({ url: request.url, key: request.headers['x-slicc-key'] });
+    response.writeHead(307, { location: `${origin(second)}${request.url}` });
+    response.end();
+  });
+  const origin = (server) => `http://127.0.0.1:${server.address().port}`;
+  await Promise.all(
+    [second, first].map((server) => new Promise((go) => server.listen(0, '127.0.0.1', go)))
+  );
+  t.after(() =>
+    Promise.all([first, second].map((server) => new Promise((go) => server.close(go))))
+  );
+  const key = randomBytes(32).toString('hex');
+  const url = origin(first);
+  await assert.rejects(
+    client({ url, key })('/ready'),
+    /answered 307: a request with the staging key follows no redirect/
+  );
+  assert.deepEqual(leaks({ 'the request URL': asked[0].url }, key), []);
+  assert.ok(asked[0].key === key, 'the key is not in the x-slicc-key header');
+  assert.equal(await answers(url, key, { tries: 1 }), false);
+  const headers = { 'x-slicc-key': key, authorization: `Bearer ${key}` };
+  await assert.rejects(keyed(fetch)(`${url}/x`, { headers }), /answered 307/);
+  const dev = await startDev(CONFIG, { remote: { url, key } });
+  await assert.rejects(dev.fetch(`${url}/y`, { headers }), /answered 307/);
+  assert.deepEqual(seen, []);
+  await (await fetch(`${url}/followed`, { headers })).text();
+  assert.equal(seen.length, 1);
+  assert.ok(seen[0]['x-slicc-key'] === key, 'the redirecting stub did not see a followed key');
+});
+
+test('local wrangler dev gets only the allowed variables: no pipeline or declared secret arrives', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'slicc-staging-guard-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stub = await stubCloudflare(dir);
+  const planted = canaries(t);
+  const dev = await startDev(CONFIG, { bin: stub.bin, timeoutMs: 10_000 });
+  assert.match(dev.skip ?? '', /^wrangler dev did not start, it exited \(0\)/);
+  const [received, ...more] = await stub.calls();
+  assert.deepEqual(more, []);
+  assert.equal(received.args[0], 'dev');
+  const places = {
+    'the arguments wrangler dev received': JSON.stringify(received.args),
+    'the environment wrangler dev received': JSON.stringify(received.env),
+  };
+  assert.deepEqual(leaks(places, ...planted), []);
+  assert.deepEqual(outside(received.env), []);
+  assert.ok(received.args.includes('--env-file'), 'the dev secret is not in an env file');
+  assert.ok(!JSON.stringify(received.args).includes('KEY_SECRET'), 'the dev secret is an argument');
 });
 
 test('no key is derived from a missing, empty, short or borrowed secret: a staging row skips, and on a pull request with a deploy URL it fails', async (t) => {
@@ -206,11 +346,25 @@ test('no key is derived from a missing, empty, short or borrowed secret: a stagi
     assert.equal(pull.key, undefined);
     await assert.rejects(maskedKey(env), /^Error: no staging key: /);
     if (given[SECRET] !== token) await assert.rejects(stagingKey(env[SECRET], RUN), TypeError);
+    const reason = `${why}: a deployed Worker takes only the key derived from it`;
+    assert.deepEqual(await deployedAt(base.STAGING_URL, env), {
+      url: base.STAGING_URL,
+      skip: reason,
+    });
+    const failing = await deployedAt(base.STAGING_URL, {
+      ...env,
+      GITHUB_EVENT_NAME: 'pull_request',
+    });
+    assert.deepEqual(failing, { url: base.STAGING_URL, fail: reason });
+    assert.deepEqual(await startDev(CONFIG, { remote: { url: base.STAGING_URL, skip: reason } }), {
+      skip: reason,
+    });
+    await assert.rejects(startDev(CONFIG, { remote: failing }), { message: reason });
   }
   assert.deepEqual(printed, []);
-  const request = new Request('https://w.a.workers.dev/', {
-    headers: { 'x-slicc-key': await stagingKey('x'.repeat(32), RUN) },
-  });
+  assert.deepEqual(await deployedAt(undefined, {}), {});
+  const key = await stagingKey('x'.repeat(32), RUN);
+  const request = new Request('https://w.a.workers.dev/', { headers: { 'x-slicc-key': key } });
   for (const env of [
     {},
     { RUN },
@@ -221,7 +375,14 @@ test('no key is derived from a missing, empty, short or borrowed secret: a stagi
   ]) {
     assert.equal(await verified(request, env), false, JSON.stringify(Object.keys(env)));
   }
-  assert.equal(await verified(request, { KEY_SECRET: 'x'.repeat(32), RUN }), true);
+  const worker = { KEY_SECRET: 'x'.repeat(32), RUN };
+  assert.equal(await verified(request, worker), true);
+  for (const query of ['?key=1', '?key=', '?a=1&key=2']) {
+    const asked = new Request(`https://w.a.workers.dev/${query}`, {
+      headers: { 'x-slicc-key': key },
+    });
+    assert.equal(await verified(asked, worker), false, query);
+  }
 });
 
 test('the scan finds a key, "key=", a copy of the secret and the secrets object wherever they are', () => {
@@ -239,30 +400,105 @@ test('the scan finds a key, "key=", a copy of the secret and the secrets object 
   assert.deepEqual(wholeSecrets(inputs), []);
 });
 
-test("this shard's own environment holds nothing shaped like a staging key, and with the secret, no secret it was not given and the secret only under its name", async (t) => {
-  const env = process.env;
-  if (env.GITHUB_ACTIONS !== 'true') {
-    t.skip('outside GitHub Actions: the row reads the environment the pipeline gave the shard');
-    return;
-  }
-  const whole = wholeSecrets(env);
-  assert.deepEqual(whole, [], `the shard got the whole secrets object: ${whole.join(' ')}`);
-  const why = unusable(env);
-  if (env.STAGING_URL && env.GITHUB_EVENT_NAME === 'pull_request') {
-    assert.equal(why, undefined, 'a pull request with a deploy URL needs its staging secret');
-  }
-  const places = Object.fromEntries(Object.entries(env).filter(([name]) => name !== SECRET));
-  t.diagnostic(
-    `scanned ${Object.keys(places).length} variables of this shard for a key's shape and key=`
+test("every shard's env guard skips without the secret, saying so, and otherwise finds each leak", async () => {
+  const secret = randomBytes(36).toString('base64url');
+  assert.equal(keyFor(` ${secret}\n`, RUN), await stagingKey(secret, RUN));
+  const key = keyFor(secret, RUN);
+  const actions = { GITHUB_ACTIONS: 'true', GITHUB_RUN_ID: RUN };
+  const armed = { ...actions, [SECRET]: secret };
+  assert.deepEqual(scanEnv({}), { skipped: 'outside GitHub Actions' });
+  assert.match(
+    scanEnv(actions).skipped,
+    new RegExp(`^${SECRET} is not set, as on a run without secrets`)
   );
-  assert.deepEqual(leaks(places), []);
-  if (env[SECRET] === undefined) {
-    t.diagnostic(`${SECRET} is not set, so no checks of the secret`);
-    return;
-  }
-  const undeclared = UNDECLARED.filter((name) => env[name] !== undefined);
-  assert.deepEqual(undeclared, [], `the shard got undeclared secrets: ${undeclared.join(' ')}`);
-  const key = why ? undefined : await maskedKey(env);
-  assert.deepEqual(leaks(places, key, env[SECRET].trim()), []);
-  t.diagnostic(`checked the secret and ${key ? 'the key' : 'no key'} against those variables`);
+  assert.deepEqual(scanEnv({ ...armed, STAGING_URL: 'https://w/' }), {
+    key,
+    unusable: undefined,
+    scanned: 3,
+    problems: [],
+  });
+  const deployed = { ...actions, STAGING_URL: 'https://w/', GITHUB_EVENT_NAME: 'pull_request' };
+  assert.deepEqual(scanEnv(deployed).problems, [
+    `a pull request with a deploy URL needs its staging secret: ${SECRET} is not set`,
+  ]);
+  assert.deepEqual(scanEnv({ ...deployed, [SECRET]: '' }).problems, [
+    `a pull request with a deploy URL needs its staging secret: ${SECRET} is not set`,
+  ]);
+  assert.deepEqual(
+    scanEnv({ ...armed, GH_TOKEN: 'x', SECRETS: '{"github_token":"***"}' }).problems,
+    [
+      `GH_TOKEN is set, but the shards declare only ${SECRET}`,
+      `SECRETS is set, but the shards declare only ${SECRET}`,
+      'SECRETS holds the whole secrets object',
+    ]
+  );
+  assert.deepEqual(
+    scanEnv({ ...armed, A: 'b'.repeat(64), B: 'x?key=1', C: secret, D: `Bearer ${key}` }).problems,
+    [
+      'A holds something shaped like a staging key (64 hex characters)',
+      'B holds "key="',
+      'C holds the staging key or its secret',
+      'D holds something shaped like a staging key (64 hex characters)',
+      'D holds the staging key or its secret',
+    ]
+  );
+  const short = scanEnv({ ...actions, [SECRET]: 'short' });
+  assert.deepEqual(short, {
+    key: undefined,
+    unusable: `${SECRET} is shorter than 32 characters`,
+    scanned: 2,
+    problems: [],
+  });
+  assert.deepEqual(guardLines(short).out, [
+    `staging env guard: scanned 2 variables: nothing shaped like a staging key, no undeclared secret, the secret only under its name, and no key: ${SECRET} is shorter than 32 characters.`,
+  ]);
+});
+
+test('npm test loads the env guard in every shard, and the guard fails the run on a leak without printing it', async () => {
+  assert.ok(pkg.scripts.test.startsWith('node --test '), pkg.scripts.test);
+  assert.ok(
+    pkg.scripts.test.includes(' --require=./test/integration/staging-env-guard.cjs '),
+    pkg.scripts.test
+  );
+  const secret = randomBytes(36).toString('base64url');
+  const base = { PATH: process.env.PATH, GITHUB_ACTIONS: 'true', GITHUB_RUN_ID: RUN };
+  const go = (env) => ran(['--require', GUARD, '-e', 'console.log("the tests ran")'], env);
+  const bare = await go(base);
+  assert.equal(bare.code, 0);
+  assert.match(
+    bare.stdout,
+    /^staging env guard: skipped: SLICC_KERNEL_STAGING_KEY_SECRET is not set, as on a run without secrets/
+  );
+  assert.match(bare.stdout, /^the tests ran$/m);
+  const clean = await go({ ...base, [SECRET]: secret });
+  assert.equal(clean.code, 0);
+  assert.match(
+    clean.stdout,
+    /^staging env guard: scanned \d+ variables: nothing shaped like a staging key/
+  );
+  assert.ok(
+    clean.stderr === `::add-mask::${keyFor(secret, RUN)}\n`,
+    'the guard printed more than the mask'
+  );
+  const leaked = await go({ ...base, [SECRET]: secret, COPY: secret, SLICC_ISSUES_TOKEN: 'x' });
+  assert.equal(leaked.code, 1);
+  assert.doesNotMatch(leaked.stdout, /the tests ran/);
+  assert.deepEqual(
+    leaks(
+      { 'the guard output': `${leaked.stdout}${leaked.stderr.split('\n').slice(1).join('\n')}` },
+      secret
+    ),
+    []
+  );
+  assert.match(
+    leaked.stderr,
+    /^::error title=Staging env guard::SLICC_ISSUES_TOKEN is set, but the shards declare only SLICC_KERNEL_STAGING_KEY_SECRET; COPY holds the staging key or its secret$/m
+  );
+  const child = await go({
+    ...base,
+    [SECRET]: secret,
+    COPY: secret,
+    NODE_TEST_CONTEXT: 'child-v8',
+  });
+  assert.deepEqual([child.code, child.stdout, child.stderr], [0, 'the tests ran\n', '']);
 });

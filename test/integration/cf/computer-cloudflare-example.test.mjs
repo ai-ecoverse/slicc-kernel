@@ -106,6 +106,9 @@ describe('the Computer example Worker', { concurrency: false }, () => {
         assert.equal(response.status, 403, path);
         assert.equal(await response.text(), 'forbidden\n', path);
       }
+      const asked = await call(method, path, undefined, { query: '&key=1' });
+      assert.equal(asked.status, 403, `${path} with the key and a key parameter in its URL`);
+      await asked.body?.cancel();
       if (remote.url) continue;
       const inUrl = await call(method, path, undefined, { key: '', query: `&key=${dev.key}` });
       assert.equal(inUrl.status, 403, `${path} with the key in its URL`);
@@ -113,7 +116,7 @@ describe('the Computer example Worker', { concurrency: false }, () => {
     }
   });
 
-  test("the run's key opens it as a Bearer or an x-slicc-key header, and its log holds neither the key nor the secret", async (t) => {
+  test("the run's key opens it as a Bearer or an x-slicc-key header, no answer to it redirects, and its log holds neither the key nor the secret", async (t) => {
     if (skipped(t)) return;
     const bearer = await call('GET', '/nowhere');
     assert.equal(bearer.status, 404, await bearer.text());
@@ -121,6 +124,16 @@ describe('the Computer example Worker', { concurrency: false }, () => {
       headers: { 'x-slicc-key': dev.key },
     });
     assert.equal(header.status, 404, await header.text());
+    for (const [method, path] of [
+      ['GET', '/nowhere'],
+      ['PUT', '/file?path=relative'],
+      ['POST', '/exec'],
+      ['POST', '/kill'],
+    ]) {
+      const response = await call(method, path);
+      assert.ok(response.status < 300 || response.status >= 400, `${path} redirects`);
+      await response.body?.cancel();
+    }
     if (remote.url) return;
     const log = dev.log();
     assert.ok(!log.includes(dev.secret), 'the wrangler dev log holds the secret');

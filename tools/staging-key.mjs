@@ -57,6 +57,7 @@ export function same(a, b) {
 }
 
 export async function verified(request, env) {
+  if (new URL(request.url).searchParams.has('key')) return false;
   const given = keyOf(request);
   const expected = await stagingKey(env.KEY_SECRET, env.RUN).catch(() => undefined);
   return expected !== undefined && same(given, expected);
