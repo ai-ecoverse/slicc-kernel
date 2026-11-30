@@ -109,9 +109,7 @@ test('O_APPEND writes from a JS program in one tab and a WASI program in another
   assert.deepEqual(counted, ok(`${N} ${N} ${2 * N}\n`));
 });
 
-test('a record another tab appends while this tab is making the file with O_CREAT is kept, since O_CREAT without O_TRUNC never truncates (#1627)', {
-  timeout: 600_000,
-}, async (t) => {
+async function racedCreate(t, prelude) {
   const { page, exists } = await booted(chrome, t, {
     worker: '/create-hold-worker.js?name=new.log',
   });
@@ -122,7 +120,8 @@ test('a record another tab appends while this tab is making the file with O_CREA
     ok('made\n')
   );
   const maker = [
-    'import os',
+    'import os, threading',
+    ...prelude,
     "fd = os.open('/root/ap/new.log', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)",
     "os.write(fd, b'x\\n')",
     'os.close(fd)',
@@ -142,7 +141,23 @@ test('a record another tab appends while this tab is making the file with O_CREA
   const made = await page.evaluate(() => window.making);
   assert.deepEqual(made, ok('opened\n'), JSON.stringify(made));
   assert.deepEqual(await sh(page, 'cat /root/ap/new.log'), ok('y\nx\n'));
-});
+}
+
+test(
+  'a record another tab appends while this tab is making the file with O_CREAT is kept, since O_CREAT without O_TRUNC never truncates (#1627)',
+  {
+    timeout: 600_000,
+  },
+  (t) => racedCreate(t, [])
+);
+
+test(
+  'a record another tab appends while a threaded program in this tab is making the file with O_CREAT, through a descriptor the kernel holds, is kept (#1627)',
+  {
+    timeout: 600_000,
+  },
+  (t) => racedCreate(t, ['t = threading.Thread(target=lambda: None)', 't.start()', 't.join()'])
+);
 
 test('a tab appending while another tab truncates once and pwrites in the middle keeps every record after the truncation, with no hole (#1520)', {
   timeout: 600_000,
