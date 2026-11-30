@@ -36,6 +36,16 @@ export interface MountLine {
   state: 'ok' | 'failed' | 'nomedium' | 'pending';
 }
 
+export interface BinfmtLine {
+  name: string;
+  pkg: string;
+  command: string;
+  preserveArgv0: boolean;
+  offset?: number;
+  magic?: string;
+  mask?: string;
+}
+
 export interface ProcessListing {
   boot: number;
   processes: ProcessInfo[];

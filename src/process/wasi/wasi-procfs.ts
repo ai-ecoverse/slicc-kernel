@@ -1,4 +1,5 @@
 import {
+  type BinfmtLine,
   fileIdentity,
   type MountLine,
   mayTrace,
@@ -20,6 +21,7 @@ import {
   pidFile,
   SYSTEM_FILES,
   sysEntry,
+  sysNames,
   sysText,
   systemFile,
   taskIds,
@@ -30,6 +32,7 @@ import { normalize, SHARED_TTL_MS } from './wasi-files.ts';
 export interface ProcSource {
   procList(): ProcessListing;
   mountList(): MountLine[];
+  binfmtList?(): BinfmtLine[];
 }
 
 type Node =
@@ -46,6 +49,10 @@ const SYSTEM_NAMES: readonly string[] = SYSTEM_FILES;
 
 export function inProc(path: string): boolean {
   return path === '/proc' || path.startsWith('/proc/');
+}
+
+export function inBinfmtMisc(path: string): boolean {
+  return path === '/proc/sys/fs/binfmt_misc' || path.startsWith('/proc/sys/fs/binfmt_misc/');
 }
 
 export class ProcTree {
@@ -82,11 +89,11 @@ export class ProcTree {
       };
     }
     if (top === 'sys') {
-      const entry = sysEntry(parts.slice(1));
+      const entry = sysEntry(parts.slice(1), this.source);
       if (typeof entry === 'string' || typeof entry === 'function') {
         return { kind: 'file', content: () => sysText(entry, () => this.listing()) };
       }
-      return entry && { kind: 'dir', names: () => Object.keys(entry) };
+      return entry && { kind: 'dir', names: () => sysNames(entry, this.source) };
     }
     if (top === 'self') {
       return leaf === undefined ? { kind: 'link', target: String(this.pid) } : undefined;

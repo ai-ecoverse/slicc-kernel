@@ -46,7 +46,7 @@ import { type Admission, JsThreads, jsThreadCap } from './js-threads.ts';
 import type { KernelLocks } from './lock-service.ts';
 import type { HttpHandles } from './net/http-syscalls.ts';
 import type { Resolver } from './net/resolver.ts';
-import type { MountLine, ProcessListing } from './proc-info.ts';
+import type { BinfmtLine, MountLine, ProcessListing } from './proc-info.ts';
 import {
   isWasmSyscall,
   type StateListener,
@@ -157,6 +157,7 @@ export interface SpawnWasmOptions {
   ) => Promise<void> | undefined;
   renameSeq?: (from: string, to: string) => number | undefined;
   mounts?: () => MountLine[];
+  binfmts?: () => Promise<BinfmtLine[]>;
   mount?: WasmProcessOptions['mount'];
   umount?: WasmProcessOptions['umount'];
   held?: Set<HeldPaths>;
@@ -553,6 +554,7 @@ function processOptions(
     openFiles: opts.openFiles,
     ...(opts.nodes ? { nodes: opts.nodes } : {}),
     mounts: opts.mounts,
+    binfmts: opts.binfmts,
     ...(opts.mount ? { mount: opts.mount } : {}),
     ...(opts.umount ? { umount: opts.umount } : {}),
     jobs: opts.jobs,

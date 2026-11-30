@@ -1,5 +1,6 @@
 import { ROOT } from '../kernel/cred.ts';
 import {
+  type BinfmtLine,
   type MountLine,
   mayTrace,
   type ProcessInfo,
@@ -25,11 +26,36 @@ export const SYSTEM_FILES = ['loadavg', 'meminfo', 'stat', 'uptime', 'version'] 
 
 export type ProcSysFile = string | ((listing: ProcessListing) => string);
 
-export interface ProcSysTree {
-  readonly [name: string]: ProcSysFile | ProcSysTree;
+export interface ProcSysSource {
+  binfmtList?(): BinfmtLine[];
 }
 
+export const SYS_DYNAMIC: unique symbol = Symbol('dynamic');
+
+export interface ProcSysTree {
+  readonly [name: string]: ProcSysFile | ProcSysTree;
+  readonly [SYS_DYNAMIC]?: (source: ProcSysSource) => Readonly<Record<string, string>>;
+}
+
+export function binfmtEntry(line: BinfmtLine): string {
+  const rows = [
+    'enabled',
+    `interpreter ${line.command}`,
+    `flags: ${line.preserveArgv0 ? 'P' : ''}`,
+  ];
+  if (line.magic === undefined) rows.push(`extension ${line.name}`);
+  else rows.push(`offset ${line.offset ?? 0}`, `magic ${line.magic}`, `mask ${line.mask}`);
+  return `${[...rows, `package ${line.pkg}`].join('\n')}\n`;
+}
+
+const BINFMT_MISC: ProcSysTree = {
+  status: 'enabled\n',
+  [SYS_DYNAMIC]: (source) =>
+    Object.fromEntries((source.binfmtList?.() ?? []).map((line) => [line.name, binfmtEntry(line)])),
+};
+
 export const SYS_TREE: ProcSysTree = {
+  fs: { binfmt_misc: BINFMT_MISC },
   kernel: {
     osrelease: `${OS_RELEASE}\n`,
     ostype: 'Linux\n',
@@ -65,11 +91,31 @@ function isSysFile(at: ProcSysFile | ProcSysTree): at is ProcSysFile {
   return typeof at === 'string' || typeof at === 'function';
 }
 
-export function sysEntry(parts: readonly string[]): ProcSysFile | ProcSysTree | undefined {
+export function sysChild(
+  tree: ProcSysTree,
+  name: string,
+  source: ProcSysSource
+): ProcSysFile | ProcSysTree | undefined {
+  if (Object.hasOwn(tree, name)) return tree[name];
+  const dynamic = tree[SYS_DYNAMIC]?.(source);
+  return dynamic && Object.hasOwn(dynamic, name) ? dynamic[name] : undefined;
+}
+
+export function sysNames(tree: ProcSysTree, source: ProcSysSource): string[] {
+  const names = Object.keys(tree);
+  const dynamic = Object.keys(tree[SYS_DYNAMIC]?.(source) ?? {});
+  return [...names, ...dynamic.filter((name) => !Object.hasOwn(tree, name))];
+}
+
+export function sysEntry(
+  parts: readonly string[],
+  source: ProcSysSource = {}
+): ProcSysFile | ProcSysTree | undefined {
   let at: ProcSysFile | ProcSysTree | undefined = SYS_TREE;
   for (const part of parts) {
-    if (isSysFile(at) || !Object.hasOwn(at, part)) return undefined;
-    at = at[part];
+    if (isSysFile(at)) return undefined;
+    at = sysChild(at, part, source);
+    if (at === undefined) return undefined;
   }
   return at;
 }
@@ -81,7 +127,7 @@ export function sysText(file: ProcSysFile, listing: () => ProcessListing): strin
 type PidFile = (typeof PID_FILES)[number];
 type SystemFile = (typeof SYSTEM_FILES)[number];
 
-export interface ProcSys {
+export interface ProcSys extends ProcSysSource {
   procList?(): ProcessListing;
   mountList?(): MountLine[];
 }
@@ -442,13 +488,13 @@ export function useProcfs(Fs: ProcFs, sys: ProcSys, pid: number, memory = memory
   const sysDir = (parent: ProcNode, name: string, tree: ProcSysTree): ProcNode => {
     const dir = fresh(parent, name, DIR_MODE);
     dir.node_ops.lookup = (at, child) => {
-      if (!Object.hasOwn(tree, child)) throw error();
-      const next = tree[child] as ProcSysFile | ProcSysTree;
+      const next = sysChild(tree, child, sys);
+      if (next === undefined) throw error();
       return isSysFile(next)
         ? file(at, child, () => sysText(next, procList))
         : sysDir(at, child, next);
     };
-    dir.node_ops.readdir = () => ['.', '..', ...Object.keys(tree)];
+    dir.node_ops.readdir = () => ['.', '..', ...sysNames(tree, sys)];
     return dir;
   };
   const exe = exeNodes(fresh, (at, own) => find(procList().processes, at, own), error, pid);

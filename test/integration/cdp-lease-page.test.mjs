@@ -25,6 +25,8 @@ test('browser memory lease kernels run only their sealed released CLI and never 
   assert.equal(r.remaining, 'second job only');
   assert.equal(r.extra, 'EACCES');
   assert.equal(r.script, 'EACCES');
+  assert.ok(['EACCES', 'EROFS', 'EPERM'].includes(r.rule), r.rule);
+  assert.equal(r.magic, 'EACCES');
   assert.equal(r.quota, 'ENOSPC');
   assert.equal(r.late, 'EPERM');
   assert.ok(

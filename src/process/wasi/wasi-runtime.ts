@@ -1,7 +1,7 @@
 import { physicalPath } from '../../fs/physical-path.ts';
 import type { DeviceNodeInfo } from '../../kernel/devices.ts';
 import { type CwdAnswer, HeldCwd } from '../../kernel/held-cwd.ts';
-import type { MountLine, ProcessListing } from '../../kernel/proc-info.ts';
+import type { BinfmtLine, MountLine, ProcessListing } from '../../kernel/proc-info.ts';
 import type { WasmSyscall } from '../../kernel/process.ts';
 import {
   type HeldCwdInit,
@@ -559,6 +559,7 @@ function procTree(call: (req: WasmSyscall) => unknown, pid: number): ProcTree {
     {
       procList: () => call({ op: 'proc-list' }) as ProcessListing,
       mountList: () => call({ op: 'mount-list' }) as MountLine[],
+      binfmtList: () => call({ op: 'binfmt-list' }) as BinfmtLine[],
     },
     pid
   );

@@ -6,8 +6,9 @@ import type { CdpHook } from './cdp/types.ts';
 import { serveClient } from './client/serve-client.ts';
 import {
   type Abi,
-  binfmtOf,
-  binfmtSuffix,
+  type BinfmtRule,
+  binfmtFor,
+  binfmtHex,
   type Command,
   type CommandVariant,
   pnpmGlobalRoots,
@@ -130,7 +131,7 @@ import type { TlsEngine, TlsEngineModule } from './kernel/net/tls-engine.ts';
 import type { RealmTransport } from './kernel/net/transport.ts';
 import type { NetworkUplink } from './kernel/net/uplink.ts';
 import { PackageSwaps } from './kernel/package-swaps.ts';
-import { fileIdentity, type ProcessInfo } from './kernel/proc-info.ts';
+import { type BinfmtLine, fileIdentity, type ProcessInfo } from './kernel/proc-info.ts';
 import { DEFAULT_UMASK } from './kernel/process.ts';
 import type { ForkState, Program } from './kernel/protocol.ts';
 import { PtyTable } from './kernel/pty.ts';
@@ -451,6 +452,7 @@ interface Planned {
   via?: string[];
   sources?: string[];
   bins?: string[];
+  binfmts?: string[];
   asked?: Record<string, string>;
   replan?: Replan;
   recheck?: ((planned: Planned) => Promise<void>) | undefined;
@@ -727,8 +729,19 @@ function planFiles(planned: Planned): string[] {
     target.copy,
     ...(target.variants ?? []).map((variant) => variant.wasm),
     ...(planned.sources ?? []),
+    ...(planned.binfmts ?? []),
   ];
   return files.filter((file): file is string => file !== undefined);
+}
+
+function both(
+  ...checks: Array<((planned: Planned) => Promise<void>) | undefined>
+): ((planned: Planned) => Promise<void>) | undefined {
+  const set = checks.filter((check) => check !== undefined);
+  if (set.length === 0) return undefined;
+  return async (planned) => {
+    for (const check of set) await check(planned);
+  };
 }
 
 function sameList(a: readonly string[], b: readonly string[]): boolean {
@@ -915,7 +928,7 @@ export class Launcher {
   private readonly env: Record<string, string>;
   private readonly catalogs = new Map<string, Promise<Map<string, Command>>>();
   private readonly ownCatalogs = new Map<string, Promise<ReadonlySet<string>>>();
-  private readonly binfmts = new Map<string, Promise<Map<string, string>>>();
+  private readonly binfmts = new Map<string, Promise<BinfmtRule[]>>();
   private scopes: Promise<UserScopes> | undefined;
   private unwatchScopes: () => void = () => undefined;
   private readonly warned = new Set<string>();
@@ -1355,7 +1368,8 @@ export class Launcher {
     return new Set(roots.flat());
   }
 
-  private interpreters(scope = ''): Promise<Map<string, string>> {
+  private interpreters(scope = ''): Promise<BinfmtRule[]> {
+    if (this.leaseImage) return Promise.resolve([]);
     let found = this.binfmts.get(scope);
     if (!found) {
       found = this.roots(scope).then((roots) =>
@@ -1660,24 +1674,72 @@ export class Launcher {
     return command?.script ? command : undefined;
   }
 
+  private async mayRead(reader: Readonly<Cred> | undefined, path: string): Promise<boolean> {
+    if (!reader || !this.dac) return true;
+    return (await access(this.fs, reader, path, R_OK)).denied === undefined;
+  }
+
+  private async binfmtOf(
+    path: string,
+    head: Uint8Array,
+    scope: string,
+    reader: Readonly<Cred> | undefined
+  ): Promise<BinfmtRule | undefined> {
+    const shown = (await this.mayRead(reader, path)) ? head : undefined;
+    return binfmtFor(await this.interpreters(scope), path, shown);
+  }
+
+  private async interpreterWords(
+    head: Uint8Array,
+    script: string,
+    who: {
+      argv: string[];
+      argv0?: string | undefined;
+      scope: string;
+      reader?: Readonly<Cred> | undefined;
+    }
+  ): Promise<{ words: string[]; kept: string[]; binfmts: string[] } | undefined> {
+    const bang = shebang(head);
+    if (bang) return { words: bang, kept: [], binfmts: [] };
+    if (isWasm(head)) return undefined;
+    const binfmt = await this.binfmtOf(script, head, who.scope, who.reader);
+    if (!binfmt) return undefined;
+    const kept = binfmt.preserveArgv0 ? [who.argv0 ?? (who.argv[0] as string)] : [];
+    return { words: [binfmt.command], kept, binfmts: [`${binfmt.pkg}/package.json`] };
+  }
+
+  async binfmtLines(cred: Readonly<Cred> = ROOT): Promise<BinfmtLine[]> {
+    const rules = await this.interpreters(await this.scopeOf(cred.euid));
+    const shown: BinfmtRule[] = [];
+    for (const rule of rules)
+      if (await this.mayRead(cred, `${rule.pkg}/package.json`)) shown.push(rule);
+    return shown.map(({ name, pkg, command, preserveArgv0, offset, magic, mask }) => ({
+      name,
+      pkg,
+      command,
+      preserveArgv0,
+      ...(magic && mask ? { offset, magic: binfmtHex(magic), mask: binfmtHex(mask) } : {}),
+    }));
+  }
+
   private async interpreted(
     file: string,
     argv: string[],
     cwd: string,
-    scope: string,
+    who: { scope: string; reader?: Readonly<Cred> | undefined; argv0?: string | undefined },
     command: Command | undefined,
     depth = 0
   ): Promise<Planned | undefined> {
+    const { scope, reader } = who;
     const script = command?.script ?? this.fs.resolvePath(cwd, file);
     const byPath = command && file.includes('/') && !COMMAND.test(file);
     const named = byPath ? { [script]: this.fs.resolvePath(cwd, file) } : {};
     const head = await this.head(script);
     if (!head) return undefined;
-    const binfmt = isWasm(head) ? undefined : binfmtOf(await this.interpreters(scope), script);
-    const words = shebang(head) ?? (binfmt ? [binfmt] : undefined);
+    const words = await this.interpreterWords(head, script, { ...who, argv: [...argv, file] });
     if (!words) return undefined;
-    const { interp, args } = shebangCommand(words);
-    const passed = [...args, command ? script : file, ...argv.slice(1)];
+    const { interp, args } = shebangCommand(words.words);
+    const passed = [...args, command ? script : file, ...words.kept, ...argv.slice(1)];
     if (!interp) return undefined;
     const found = await this.resolve(interp, interp, cwd, scope);
     if (!found) {
@@ -1688,13 +1750,14 @@ export class Launcher {
         interp,
         [interp, ...passed],
         cwd,
-        scope,
+        { scope, reader },
         next,
         depth + 1
       );
       const via = [interp, ...(inner?.via ?? [])];
       const sources = [script, ...(inner?.sources ?? [])];
       const bins = [...(command?.bin ? [script] : []), ...(inner?.bins ?? [])];
+      const chain = [...words.binfmts, ...(inner?.binfmts ?? [])];
       return (
         inner && {
           ...inner,
@@ -1702,6 +1765,7 @@ export class Launcher {
           via,
           sources,
           ...(bins.length > 0 ? { bins } : {}),
+          binfmts: chain,
           asked: { ...inner.asked, ...named },
         }
       );
@@ -1713,6 +1777,7 @@ export class Launcher {
       via: [interp],
       sources: [script],
       ...(command?.bin ? { bins: [script] } : {}),
+      ...(words.binfmts.length > 0 ? { binfmts: words.binfmts } : {}),
       asked: named,
     };
   }
@@ -1723,7 +1788,8 @@ export class Launcher {
     cwd: string,
     scope: string,
     argv0?: unknown,
-    catalogOnly = false
+    catalogOnly = false,
+    reader?: Readonly<Cred>
   ): Promise<Plan> {
     if (
       this.leaseImage &&
@@ -1747,7 +1813,9 @@ export class Launcher {
     const command = await this.scriptCommand(file, cwd, scope);
     if (catalogOnly && !command) return {};
     const examined = command || file === '' ? {} : { examined: this.fs.resolvePath(cwd, file) };
-    const script = await this.interpreted(file, argv, cwd, scope, command);
+    const given = typeof argv0 === 'string' ? { argv0 } : {};
+    const who = { scope, reader, ...given };
+    const script = await this.interpreted(file, argv, cwd, who, command);
     return { planned: script && { ...script, script: true }, ...examined };
   }
 
@@ -1835,10 +1903,11 @@ export class Launcher {
       throw codeOf(err) === 'EACCES' ? new SpawnError('EACCES') : err;
     };
     const file = await this.execFile(req.file, req.cwd, this.execGuard(cred, ppid)).catch(refused);
-    const plan = await this.plan(file, req.argv, req.cwd, scope, req.argv0, catalogOnly);
+    const plan = await this.plan(file, req.argv, req.cwd, scope, req.argv0, catalogOnly, cred);
     await this.mayExec(cred, { ...req, file, pid: ppid }, plan).catch(refused);
     if (plan.planned) return plan.planned;
-    throw new SpawnError(catalogOnly ? 'ENOENT' : await this.unrunnable(file, req.cwd, scope));
+    if (catalogOnly) throw new SpawnError('ENOENT');
+    throw new SpawnError(await this.unrunnable(file, req.cwd, scope, cred));
   }
 
   private async enterable(g: Guard | undefined, cwd: string): Promise<void> {
@@ -1996,6 +2065,20 @@ export class Launcher {
     return { pinned: approved };
   }
 
+  private approvedChain(
+    planned: Planned,
+    file: string,
+    cwd: string,
+    grant: SpawnGrant | undefined
+  ): ((next: Planned) => Promise<void>) | undefined {
+    if (!grant) return undefined;
+    return async (next) => {
+      const chain = (p: Planned) => [...(p.via ?? []), ...(p.binfmts ?? [])];
+      if (!sameList(chain(next), chain(planned))) throw new ChangedError(changedText(file), file);
+      await this.unchanged(next, file, cwd, grant);
+    };
+  }
+
   private async pinOf(path: string, caller: LoadCaller): Promise<Record<string, string>> {
     const { pinned } = caller;
     if (!pinned) return {};
@@ -2015,19 +2098,6 @@ export class Launcher {
   private async grantedCwd(caller: Cred, cwd: string): Promise<boolean> {
     const real = await physicalPathAsync(this.base, cwd).catch(() => undefined);
     return real === cwd && (await this.sudoer.reachable(caller, cwd));
-  }
-
-  private async binfmtManifests(scripts: string[]): Promise<string[]> {
-    const sources = new Map<string, string>();
-    const binfmts = await scanBinfmts(this.scanned, await this.roots(), undefined, sources);
-    const manifests: string[] = [];
-    for (const script of scripts) {
-      const head = await this.head(script);
-      if (!head || isWasm(head) || shebang(head)) continue;
-      const pkg = sources.get(binfmtSuffix(binfmts, script) ?? '');
-      if (pkg !== undefined) manifests.push(`${pkg}/package.json`);
-    }
-    return manifests;
   }
 
   private async backing(asked: string, cwd: string): Promise<string[] | undefined> {
@@ -2050,7 +2120,7 @@ export class Launcher {
       const script = (await this.scriptCommand(name, cwd, scope))?.script;
       if (script) scripts.push(script);
     }
-    files.push(...scripts, ...(await this.binfmtManifests(scripts)));
+    files.push(...scripts, ...(planned.binfmts ?? []));
     const roots = await this.roots();
     for (const at of [...files]) {
       const root = packageRootOf(at, roots) ?? PACKAGE_ROOT.exec(at)?.[1];
@@ -2062,13 +2132,15 @@ export class Launcher {
   private async unrunnable(
     file: string,
     cwd: string,
-    scope: string
+    scope: string,
+    reader: Readonly<Cred>
   ): Promise<'ENOEXEC' | 'ENOENT' | 'EACCES'> {
     const path = this.fs.resolvePath(cwd, file);
     if (await this.directory(file, path)) return 'EACCES';
-    const head = await this.base.readFileBuffer(path).catch(() => null);
-    if (!head || (head[0] === 0x23 && head[1] === 0x21)) return 'ENOENT';
-    return binfmtOf(await this.interpreters(scope), path) ? 'ENOENT' : 'ENOEXEC';
+    const bytes = await this.base.readFileBuffer(path).catch(() => null);
+    if (!bytes || (bytes[0] === 0x23 && bytes[1] === 0x21)) return 'ENOENT';
+    const head = bytes.subarray(0, SHEBANG_MAX);
+    return (await this.binfmtOf(path, head, scope, reader)) ? 'ENOENT' : 'ENOEXEC';
   }
 
   private async directory(file: string, path: string): Promise<boolean> {
@@ -2813,6 +2885,7 @@ export class Launcher {
           : undefined,
       renameSeq: (from, to) => this.renameLog.seqOf(from, to),
       mounts: () => this.mounts.list(),
+      binfmts: () => this.binfmtLines(this.credOf(pid)),
       mount: (call, signal) => this.processMount(pid, call, signal),
       umount: (target, flags) => this.processUmount(pid, target, flags),
       jobs: this.jobs,
@@ -3213,7 +3286,8 @@ export class Launcher {
       const exec = req.exec ? { exec: true } : {};
       const deciding = req.exec ? undefined : this.undecided(ppid);
       const replan = () => this.planOrSearch({ ...req, file }, { ppid, cred, scope });
-      const again = { ...planned, replan, recheck };
+      const approved = this.approvedChain(planned, file, req.cwd, grant);
+      const again = { ...planned, replan, recheck: both(recheck, approved) };
       const handle = await this.launch(again, {
         ...pin,
         ...(deciding ? { decided: deciding.promise } : {}),
@@ -4359,7 +4433,7 @@ export class Launcher {
       await this.stackFor(tags, base).fs.mkdir(cwd, { recursive: true });
     }
     const plan = async () => {
-      const found = await this.plan(file, argv, cwd, scope);
+      const found = await this.plan(file, argv, cwd, scope, undefined, false, credOf(account));
       await this.mayExec(credOf(account), { file, cwd, pid: 0, tag }, found);
       return found.planned;
     };
@@ -4503,12 +4577,13 @@ export class Launcher {
     const report = (message: string) =>
       void Promise.resolve(err.write?.(encoder.encode(`${message}\n`))).catch(() => undefined);
     const replan = () => this.planOne(req, ctx);
+    const recheck = this.approvedChain(planned, grant.file, grant.cwd, grant);
     if (!(await this.grantedCwd(grant.caller, grant.cwd))) {
       await fds.closeAll();
       throw sudoFailure('EACCES', `sudo: ${grant.cwd} changed since it was requested`);
     }
     const handle = await this.launch(
-      { ...planned, replan },
+      { ...planned, replan, recheck },
       {
         ...pin,
         env: grant.env,

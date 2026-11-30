@@ -16,7 +16,7 @@ import { chownAs } from '../fs/owners.ts';
 import type { FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
 import type { MountCall } from '../mount/syscall.ts';
-import { inProc, ProcTree, procAlias } from '../process/wasi/wasi-procfs.ts';
+import { inBinfmtMisc, inProc, ProcTree, procAlias } from '../process/wasi/wasi-procfs.ts';
 import type { LinkRecord } from '../process/wasi/wasix-linker.ts';
 import type { SourceCheck } from '../realm/sync-fs-token-registry.ts';
 import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
@@ -71,7 +71,7 @@ import { HTTP_OPS, type HttpHandles, type HttpSyscall } from './net/http-syscall
 import { NO_TRANSPORT } from './net/network.ts';
 import { Resolver } from './net/resolver.ts';
 import { Routes } from './net/routes.ts';
-import type { MountLine, ProcessListing } from './proc-info.ts';
+import type { BinfmtLine, MountLine, ProcessListing } from './proc-info.ts';
 import type { DlState, ForkState } from './protocol.ts';
 import { PTY_OPS, type PtySyscall, type PtyTable, ptsNumber, ptySyscall, sizeKey } from './pty.ts';
 import { type RunRequest, runChild } from './run-child.ts';
@@ -279,6 +279,7 @@ export type WasmSyscall =
   | { op: 'thread-kill'; tid: number; sig: number }
   | { op: 'proc-list' }
   | { op: 'mount-list' }
+  | { op: 'binfmt-list' }
   | ({ op: 'mount' } & MountCall)
   | { op: 'umount'; target: string; flags: number }
   | { op: 'proc-exec'; pid: number }
@@ -471,6 +472,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'thread-kill',
   'proc-list',
   'mount-list',
+  'binfmt-list',
   'mount',
   'umount',
   'proc-exec',
@@ -623,6 +625,8 @@ export interface WasmProcessOptions {
   writesBack?: (pid: number) => boolean;
 
   processes?: () => ProcessListing;
+
+  binfmts?: () => Promise<BinfmtLine[]>;
 
   sudo?: (
     call: SudoCall,
@@ -1800,10 +1804,12 @@ export class WasmProcess {
       const sys = new SysTree(() => this.options.devices?.list() ?? []);
       return memoryFile(sys.read(path), path, req.position);
     }
+    const binfmts = inBinfmtMisc(path) ? await this.binfmtList() : [];
     const tree = new ProcTree(
       {
         procList: () => this.options.processes?.() ?? { boot: 0, processes: [] },
         mountList: () => this.options.mounts?.() ?? [],
+        binfmtList: () => binfmts,
       },
       (await this.options.identity?.())?.pid ?? this.pid
     );
@@ -2366,6 +2372,8 @@ export class WasmProcess {
         };
       case 'mount-list':
         return { ok: true, kind: 'json', json: this.options.mounts?.() ?? [] };
+      case 'binfmt-list':
+        return { ok: true, kind: 'json', json: await this.binfmtList() };
       case 'mount':
       case 'umount':
         return this.mountSyscall(req, cancelled);
@@ -2435,6 +2443,10 @@ export class WasmProcess {
       case 'proc-crontab':
         return { ok: true, kind: 'json', json: await this.crontab(req) };
     }
+  }
+
+  private async binfmtList(): Promise<BinfmtLine[]> {
+    return (await this.options.binfmts?.()) ?? [];
   }
 
   private async visudo(req: VisudoCall): Promise<VisudoResult> {
