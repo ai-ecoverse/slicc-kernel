@@ -82,6 +82,31 @@ test('O_CREAT whose parent and name this kernel cached as missing succeeds once 
   assert.deepEqual(await other('cat /tmp/e1777/ap/log'), ok('x\n'));
 });
 
+test('O_CREAT of a name another kernel made while this kernel still has it as missing opens that file (#1627)', async (t) => {
+  const { page, bash } = await booted(chrome, t);
+  await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
+  assert.deepEqual(await bash('rm -rf /tmp/e1627 && mkdir -p /tmp/e1627/ap', { cwd: '/' }), ok());
+  const { mine, other } = await pair(page);
+  await freeze(page);
+  assert.deepEqual(
+    await mine('[ -d /tmp/e1627/ap ] && [ ! -e /tmp/e1627/ap/log ] && echo missing'),
+    ok('missing\n')
+  );
+  assert.deepEqual(await other('echo y > /tmp/e1627/ap/log && echo made'), ok('made\n'));
+  const opened = await mine(
+    py([
+      'p = "/tmp/e1627/ap/log"',
+      'seen = os.path.exists(p)',
+      'fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)',
+      'os.write(fd, b"x\\n")',
+      'os.close(fd)',
+      'print(seen, "opened")',
+    ])
+  );
+  assert.deepEqual(opened, ok('False opened\n'), JSON.stringify(opened));
+  assert.deepEqual(await other('cat /tmp/e1627/ap/log'), ok('y\nx\n'));
+});
+
 test('mkdir under an existing parent does not refresh via readdir of the grandparent (#1780)', async (t) => {
   const { bash } = await booted(chrome, t);
   assert.deepEqual(await bash('rm -rf /tmp/e1780f && mkdir -p /tmp/e1780f/ap', { cwd: '/' }), ok());

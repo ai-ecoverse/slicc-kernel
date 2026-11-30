@@ -1841,7 +1841,7 @@ export class OpfsFs implements KernelFs {
     const name = baseOf(path);
     const physical = resolvePath(parent.path, name);
     await this.locked(physical, async () => {
-      if (await this.handleExists(dir, name)) throw fsError('EEXIST', path);
+      if (await this.handleExists(dir, name)) throw this.taken(physical, path);
       const freshMeta = this.meta.fresh
         ? await this.meta.fresh([path])
         : await this.meta.get([path]);
@@ -1866,7 +1866,7 @@ export class OpfsFs implements KernelFs {
     const name = baseOf(path);
     const physical = resolvePath(parent.path, name);
     await this.locked(physical, async () => {
-      if (await this.handleExists(dir, name)) throw fsError('EEXIST', path);
+      if (await this.handleExists(dir, name)) throw this.taken(physical, path);
       const freshMeta = this.meta.fresh
         ? await this.meta.fresh([path])
         : await this.meta.get([path]);
@@ -1882,6 +1882,11 @@ export class OpfsFs implements KernelFs {
       await this.stampNew(made, owner, false);
       this.touch(now, parent.path, made);
     });
+  }
+
+  private taken(physical: string, path: string): Error {
+    this.forget(physical);
+    return fsError('EEXIST', path);
   }
 
   private async handleExists(dir: FileSystemDirectoryHandle, name: string): Promise<boolean> {
