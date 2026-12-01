@@ -49,7 +49,7 @@ const O_APPEND = 0o2000;
 
 export type WasiForkFd =
   | { fd: number; type: 'kernel'; nonblock: boolean; append: boolean }
-  | { fd: number; type: 'dir'; path: string; preopen?: string; twin?: number }
+  | { fd: number; type: 'dir'; path: string; preopen?: string; rootId?: string; twin?: number }
   | { fd: number; type: 'device'; device: Device; access?: DeviceAccess };
 
 function stdioAlias(path: string): number | undefined {
@@ -177,7 +177,10 @@ export class WasiFds {
   }
 
   preopenAt(path: string, name: string): number {
-    return this.install({ type: 'dir', path: normalize(path), preopen: name });
+    const at = normalize(path);
+    if (!name || name === '.' || name === './')
+      return this.install({ type: 'dir', path: at, preopen: name });
+    return this.install(namedPreopen(at, name, this.fs.stat(at)));
   }
 
   private preopens(cwd: string, root: boolean): WasiEntry[] {
@@ -198,7 +201,8 @@ export class WasiFds {
         continue;
       }
       try {
-        if (this.fs.stat(path).isDirectory) out.push({ type: 'dir', path, preopen: path });
+        const st = this.fs.stat(path);
+        if (st.isDirectory) out.push(namedPreopen(path, path, st));
       } catch {}
     }
     if (root) {
@@ -803,11 +807,14 @@ export class WasiFds {
     return this.held !== undefined && this.cwdEntry(dir) && !this.held.alive(dir.path);
   }
 
-  preopened(path: string): boolean {
+  preopened(path: string, st: SyncFsBridgeStat): boolean {
+    if (!st.isDirectory) return false;
+    const id = directoryId(st);
     const entries = this.shared ? this.listed().map(([, entry]) => entry) : this.table.values();
-    for (const e of entries)
-      if (e.type === 'dir' && e.preopen !== undefined && !this.cwdEntry(e) && e.path === path)
-        return true;
+    for (const e of entries) {
+      if (e.type !== 'dir' || !e.preopen || this.cwdEntry(e)) continue;
+      if (e.rootId !== undefined ? e.rootId === id : e.path === path) return true;
+    }
     return false;
   }
 
@@ -1265,8 +1272,26 @@ function refuseWrite(s: { readonly?: boolean } | undefined, oflags: number, righ
   if (s?.readonly && writes) throw new WasiError('EROFS');
 }
 
-function preopenOf(e: { preopen?: string; twin?: number }): { preopen?: string; twin?: number } {
+function directoryId(st: SyncFsBridgeStat): string | undefined {
+  return st.ino === undefined ? undefined : `${st.dev ?? 0}:${st.ino}`;
+}
+
+function namedPreopen(
+  path: string,
+  preopen: string,
+  st: SyncFsBridgeStat
+): Extract<WasiEntry, { type: 'dir' }> {
+  const rootId = directoryId(st);
+  return { type: 'dir', path, preopen, ...(rootId !== undefined && { rootId }) };
+}
+
+function preopenOf(e: { preopen?: string; rootId?: string; twin?: number }): {
+  preopen?: string;
+  rootId?: string;
+  twin?: number;
+} {
   return {
+    ...(e.rootId !== undefined && { rootId: e.rootId }),
     ...(e.preopen ? { preopen: e.preopen } : {}),
     ...(e.twin !== undefined ? { twin: e.twin } : {}),
   };

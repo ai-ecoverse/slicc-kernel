@@ -154,6 +154,55 @@ test('rmdir distinguishes a WASI name ending in dot from the literal name of a p
   assert.equal((await kernel.run(['test', '-d', '/top'])).status, 0);
 });
 
+const PREOPEN_RENAME = [
+  'import errno, os',
+  'def remove(path):',
+  '    try:',
+  '        os.rmdir(path)',
+  "        print(path, 'removed')",
+  '    except OSError as e:',
+  '        print(path, errno.errorcode[e.errno])',
+  "remove('/top')",
+  "remove('/tmp/root-link/top')",
+  "os.rename('/top9', '/moved')",
+  "os.mkdir('/top9')",
+  "remove('/top9')",
+  "remove('/moved')",
+  "os.rename('/stickyroot', '/tmp/held-preopen')",
+].join('\n');
+
+for (const users of ['off', 'enforce']) {
+  test(`WASI rmdir protects the preopen identity through a symlinked parent and rename, users ${users} (#1997 review)`, {
+    timeout: 180_000,
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users });
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    const setup = await kernel.run([
+      'bash',
+      '-c',
+      'mkdir /top /top9 /stickyroot && ln -s / /tmp/root-link && chmod 1777 /tmp',
+    ]);
+    assert.equal(setup.status, 0, setup.stderr);
+    const args =
+      users === 'enforce'
+        ? PREOPEN_RENAME +
+          `\nuid = __import__('pwd').getpwnam('cone').pw_uid\nos.setuid(uid)\nremove('/tmp/held-preopen')`
+        : PREOPEN_RENAME;
+    if (users === 'enforce') await kernel.users.add({ name: 'cone' });
+    const r = await kernel.run(['python3', '-c', args], { cwd: '/' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.stdout.trim().split('\n'), [
+      '/top EBUSY',
+      '/tmp/root-link/top EBUSY',
+      '/top9 removed',
+      '/moved EBUSY',
+      ...(users === 'enforce' ? ['/tmp/held-preopen EPERM'] : []),
+    ]);
+  });
+}
+
 async function run(t, users, user) {
   const kernel = await createNodeKernel({ users });
   t.after(() => kernel.terminate());
