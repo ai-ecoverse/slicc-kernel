@@ -836,7 +836,10 @@ function linkStdio(Fs: ProcessFs): void {
   }
 }
 
-export function useDevFd(Fs: ProcessFs): void {
+export function useDevFd(
+  Fs: ProcessFs,
+  reopen?: (stream: ProcessStream, flags: number) => ProcessStream | undefined
+): void {
   if (typeof Fs.open !== 'function') return;
   try {
     Fs.symlink?.('/proc/self/fd', '/dev/fd');
@@ -860,7 +863,8 @@ export function useDevFd(Fs: ProcessFs): void {
   Fs.open = (path, flags, mode) => {
     const fd = fdOf(path);
     if (fd === undefined) return open(path, flags, mode);
-    const copy = Fs.dupStream(target(fd), -1);
+    const stream = target(fd);
+    const copy = reopen?.(stream, flags) ?? Fs.dupStream(stream, -1);
     setCloseOnExec(copy, typeof flags === 'number' && (flags & O_CLOEXEC) !== 0);
     return copy;
   };
