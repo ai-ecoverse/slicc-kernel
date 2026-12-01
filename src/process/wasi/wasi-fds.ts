@@ -803,6 +803,14 @@ export class WasiFds {
     return this.held !== undefined && this.cwdEntry(dir) && !this.held.alive(dir.path);
   }
 
+  preopened(path: string): boolean {
+    const entries = this.shared ? this.listed().map(([, entry]) => entry) : this.table.values();
+    for (const e of entries)
+      if (e.type === 'dir' && e.preopen !== undefined && !this.cwdEntry(e) && e.path === path)
+        return true;
+    return false;
+  }
+
   written(dirfd: number, path: string): string {
     if (path !== '.') return path;
     const e = this.find(dirfd);

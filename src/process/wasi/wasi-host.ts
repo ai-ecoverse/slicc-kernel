@@ -1,5 +1,7 @@
+import { W_OK } from '../../fs/access.ts';
 import { inDevTree } from '../../fs/dev-removal.ts';
 import { physicalLeaf, physicalPath } from '../../fs/physical-path.ts';
+import { parentOf } from '../../fs/walk.ts';
 import { localCpuNanos } from '../../kernel/cpu-clock.ts';
 import { type Cred, type CredChange, MAX_GROUPS } from '../../kernel/cred.ts';
 import { DEVICE_NAME, type DeviceMetaChange } from '../../kernel/devices.ts';
@@ -1157,8 +1159,14 @@ export class WasiHost {
         o.fs.mkdir(path);
         this.created(path, 0o777);
       },
-      path_remove_directory: (dirfd: number, p: number, l: number) =>
-        void o.fs.rmdir(named(dirfd, p, l, 'EINVAL', 'ENOTEMPTY')[0]),
+      path_remove_directory: (dirfd: number, p: number, l: number) => {
+        const [path] = named(dirfd, p, l, 'EINVAL', 'ENOTEMPTY');
+        if (!inDevTree(path) && fds.preopened(path) && o.fs.lstat(path).isDirectory) {
+          if (o.fs.owners) o.fs.access?.(parentOf(path), W_OK | X_OK, 'eaccess');
+          throw new WasiError('EBUSY');
+        }
+        o.fs.rmdir(path);
+      },
       path_unlink_file: (dirfd: number, p: number, l: number) => {
         const [path, dir] = named(dirfd, p, l, 'EISDIR');
         if (inDevTree(path)) return void o.fs.unlink(path);
