@@ -360,7 +360,7 @@ function* aliasOf(
     const at = (yield { op: 'fd-vfs-stat', fd }) as { path: string; size: number; orphan?: true };
     if (!at.orphan)
       return { fd: (yield openRequest(at.path, { ...o, create: false })) as number, file };
-    if (wantWrite && info.access === 'read') throw new JsCallError('EBADF', abs);
+    if (wantWrite && info.access === 'read') throw new JsCallError('EACCES', abs);
     if (!wantWrite && info.access === 'write') throw new JsCallError('EBADF', abs);
   }
   const copy = (yield { op: 'fd-reopen', fd, write: wantWrite }) as number;

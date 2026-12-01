@@ -251,7 +251,7 @@ export function memoryFile(data: Uint8Array, path: string, position = 0, orphan 
     ...(orphan
       ? {
           reopen(write: boolean) {
-            if (write) throw new KernelError('EBADF');
+            if (write) throw new KernelError('EACCES');
             return memoryFile(data, path, 0, true);
           },
         }
