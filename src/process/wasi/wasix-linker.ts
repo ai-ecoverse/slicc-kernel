@@ -47,7 +47,14 @@ export interface LinkerHost {
 
   resolve(path: string): string;
 
+  directory(path: string): string;
+
   allowed(asked: string, real: string): boolean;
+}
+
+interface Found {
+  asked: string;
+  real: string;
 }
 
 interface Linked {
@@ -222,11 +229,11 @@ export class WasixLinker {
   }
 
   open(name: string, cwd: string, ldPath: readonly string[]): number {
-    const path = this.locate(name, cwd, ldPath);
-    if (this.isMain(path)) return 0;
+    const found = this.locate(name, cwd, ldPath);
+    if (this.isMain(found.real)) return 0;
     this.indices?.lock();
     try {
-      return this.load(name, path, cwd, ldPath).handle;
+      return this.load(name, found, cwd, ldPath).handle;
     } finally {
       this.indices?.unlock();
     }
@@ -369,7 +376,7 @@ export class WasixLinker {
     return m;
   }
 
-  private locate(name: string, cwd: string, ldPath: readonly string[]): string {
+  private locate(name: string, cwd: string, ldPath: readonly string[]): Found {
     if (name.includes('/')) {
       const asked = name.startsWith('/') ? name : `${cwd}/${name}`;
       let real: string;
@@ -378,7 +385,7 @@ export class WasixLinker {
       } catch (e) {
         throw openError(name, codeOf(e));
       }
-      return this.checked(asked, real, name);
+      return { asked, real: this.checked(asked, real, name) };
     }
     for (const dir of [...ldPath, ...LIBRARY_DIRS]) {
       const path = this.candidate(`${dir.startsWith('/') ? '' : `${cwd}/`}${dir}/${name}`, name);
@@ -387,7 +394,7 @@ export class WasixLinker {
     throw new DlError(`${name}: not found`);
   }
 
-  private candidate(asked: string, name: string): string | undefined {
+  private candidate(asked: string, name: string): Found | undefined {
     let path: string;
     try {
       path = this.host.resolve(asked);
@@ -396,7 +403,7 @@ export class WasixLinker {
       return undefined;
     }
     return this.byPath.has(path) || this.host.read(path)
-      ? this.checked(asked, path, name)
+      ? { asked, real: this.checked(asked, path, name) }
       : undefined;
   }
 
@@ -405,7 +412,8 @@ export class WasixLinker {
     return real;
   }
 
-  private load(name: string, path: string, cwd: string, ldPath: readonly string[]): Linked {
+  private load(name: string, found: Found, cwd: string, ldPath: readonly string[]): Linked {
+    const path = found.real;
     const loaded = this.byPath.get(path);
     if (loaded) return loaded;
     let bytes: Uint8Array<ArrayBuffer>;
@@ -423,7 +431,12 @@ export class WasixLinker {
     const info = dylinkInfo(module);
     if (!info) throw new DlError(`${path}: not a side module (no dylink.0)`);
 
-    const dir = path.slice(0, path.lastIndexOf('/')) || '/';
+    let dir: string;
+    try {
+      dir = this.host.directory(found.asked);
+    } catch (e) {
+      throw openError(name, codeOf(e));
+    }
     const search = [dir, ...ldPath, ...info.runtimePath.map((p) => expandOrigin(p, dir))];
     const needed: number[] = [];
     for (const n of info.needed)

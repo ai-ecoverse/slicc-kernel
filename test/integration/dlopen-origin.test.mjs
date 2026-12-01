@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createNodeKernel } from '../../dist/node.js';
+
+const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
+const fixture = new URL('fixtures/dlfork/', import.meta.url);
+
+async function install(kernel, name) {
+  const base = new URL(`${name}/`, modules);
+  const entries = await readdir(base, { recursive: true, withFileTypes: true });
+  for (const entry of entries.filter((e) => e.isFile())) {
+    const file = join(entry.parentPath, entry.name);
+    await kernel.writeFile(
+      `/node_modules/@ai-ecoverse/${name}/${relative(fileURLToPath(base), file)}`,
+      await readFile(file)
+    );
+  }
+}
+
+const uleb = (n) => {
+  const out = [];
+  do {
+    let b = n & 0x7f;
+    n = Math.floor(n / 128);
+    if (n) b |= 0x80;
+    out.push(b);
+  } while (n);
+  return out;
+};
+
+const encoded = (s) => {
+  const bytes = [...new TextEncoder().encode(s)];
+  return [...uleb(bytes.length), ...bytes];
+};
+
+const subsection = (kind, strings) => {
+  const body = [...uleb(strings.length), ...strings.flatMap(encoded)];
+  return [kind, ...uleb(body.length), ...body];
+};
+
+function readUleb(bytes, at) {
+  let value = 0;
+  let shift = 0;
+  for (;;) {
+    const b = bytes[at++];
+    value += (b & 0x7f) * 2 ** shift;
+    if (!(b & 0x80)) return [value, at];
+    shift += 7;
+  }
+}
+
+function withDylink(bytes, needed, runpath) {
+  const [size, start] = readUleb(bytes, 9);
+  const [length, at] = readUleb(bytes, start);
+  assert.equal(bytes[8], 0);
+  assert.equal(new TextDecoder().decode(bytes.subarray(at, at + length)), 'dylink.0');
+  const payload = [
+    ...bytes.subarray(start, start + size),
+    ...subsection(2, needed),
+    ...(runpath.length > 0 ? subsection(5, runpath) : []),
+  ];
+  return new Uint8Array([
+    ...bytes.subarray(0, 8),
+    0,
+    ...uleb(payload.length),
+    ...payload,
+    ...bytes.subarray(start + size),
+  ]);
+}
+
+for (const users of ['off', 'enforce']) {
+  test(`a WASIX side module reached through a symlink in another directory finds its needed libraries from the directory of the link, as $ORIGIN and as the first search entry, with users ${users} (#1999)`, {
+    timeout: 180_000,
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users });
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    for (const file of ['package.json', 'bin/dlfork.wasm']) {
+      await kernel.writeFile(
+        `/node_modules/dlfork/${file}`,
+        await readFile(new URL(file, fixture))
+      );
+    }
+    const side = await readFile(new URL('lib/libdlside.so', fixture));
+    await kernel.writeFile('/tmp/side.so', side);
+    await kernel.writeFile('/tmp/up.so', withDylink(side, ['libup.so'], ['$ORIGIN/../share']));
+    await kernel.writeFile('/tmp/next.so', withDylink(side, ['libnext.so'], []));
+    const as = users === 'off' ? {} : { user: 'cone' };
+    if (users === 'off') await kernel.run(['mkdir', '-p', '/home/cone'], { cwd: '/' });
+    else await kernel.users.add({ name: 'cone' });
+    const setup = [
+      'mkdir -p app/lib app/share pkgs/x pkgs/share && cd pkgs/x',
+      'cp /tmp/up.so libtop.so && cp /tmp/next.so libnear.so && cd ../..',
+      'cp /tmp/side.so app/share/libup.so && cp /tmp/side.so app/lib/libnext.so',
+      'ln -s ../../pkgs/x/libtop.so app/lib/libtop.so',
+      'ln -s ../../pkgs/x/libnear.so app/lib/libnear.so',
+    ].join(' && ');
+    const cwd = '/home/cone';
+    const made = await kernel.run(['bash', '-c', setup], { cwd, ...as });
+    assert.equal(made.status, 0, made.stderr);
+    for (const name of ['libtop.so', 'libnear.so']) {
+      const r = await kernel.run(['dlfork', `${cwd}/app/lib/${name}`], { cwd, ...as });
+      assert.equal(
+        r.stdout.split('\n')[0],
+        'parent: add=47 count=42 inits=1',
+        `${name}: ${r.stdout}`
+      );
+    }
+  });
+}
