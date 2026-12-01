@@ -104,10 +104,11 @@ export {
 
 const FS_OPS: ReadonlySet<string> = new Set(SYNC_FS_OPS);
 
+const json = (r: SyncFsResult): unknown => (r.ok && r.kind === 'json' ? r.json : undefined);
+
 function deviceSys(
   call: (req: SyncSabRequestBody, label: string) => SyncFsResult
 ): Pick<ProcessSys, 'devNodes' | 'openDev' | 'devIoctl' | 'devMeta'> {
-  const json = (r: SyncFsResult): unknown => (r.ok && r.kind === 'json' ? r.json : undefined);
   return {
     devNodes() {
       return json(call({ op: 'fd-dev-nodes' }, 'fd-dev-nodes')) as DeviceNodeInfo[];
@@ -140,7 +141,6 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     if (!r.ok) throw new SyscallError(r.errno);
     return r;
   };
-  const json = (r: SyncFsResult): unknown => (r.ok && r.kind === 'json' ? r.json : undefined);
   return {
     ...deviceSys(call),
     read(fd, max, opts) {
@@ -195,6 +195,11 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
           `fd-open-vfs ${path}`
         )
       ) as number;
+    },
+    reopen(fd, write) {
+      return json(call({ op: 'fd-reopen', fd, write, ifAvailable: true }, 'fd-reopen')) as
+        | number
+        | null;
     },
     seek(fd, offset, whence) {
       return json(call({ op: 'fd-seek', fd, offset, whence }, `fd-seek ${fd}`)) as number;
@@ -846,7 +851,7 @@ export async function runWasmProcess(
   if (pipefs) streams.usePipes(pipefs);
   streams.useControllingTerminal();
   streams.useKernelFdMetadata();
-  useDevFd(running.FS);
+  useDevFd(running.FS, (stream, flags) => streams.reopenFile(stream, flags));
   useDevRemoval(running.FS);
   useFifoOpens(running.FS, (stream, path) => streams.attachFifo(stream, path));
   useFileMmap(running.FS, {

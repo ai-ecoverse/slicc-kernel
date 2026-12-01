@@ -51,6 +51,10 @@ export function ptsBridge<T extends SyncFsPosixBridge>(
     }
   };
   const over: Partial<SyncFsPosixBridge> = {
+    ...(fs.unscoped && { unscoped: () => ptsBridge(fs.unscoped!(), call) }),
+    ...(fs.fromDirectory && {
+      fromDirectory: (route, target) => ptsBridge(fs.fromDirectory!(route, target), call),
+    }),
     stat: (p: string) => statOf(p, () => fs.stat(p)),
     lstat: (p: string) => statOf(p, () => fs.lstat(p), false),
     readlink: (p: string) =>

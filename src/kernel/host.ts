@@ -467,6 +467,7 @@ function heldBy(process: WasmProcess, holds: HeldPaths, replacements?: Replaceme
 function holdingToken(
   opts: SpawnWasmOptions,
   holds: HeldPaths,
+  process: WasmProcess,
   caller: {
     cred: () => Cred;
     umask: () => number;
@@ -475,7 +476,9 @@ function holdingToken(
   }
 ): string {
   return mintSyncFsToken({
-    ...(opts.owners ? caller : { umask: caller.umask }),
+    ...(opts.owners
+      ? { ...caller, directoryPath: (fd: number, id: string) => process.directoryPath(fd, id) }
+      : { umask: caller.umask }),
     ...(opts.dac ? { dac: opts.dac, pid: opts.pid, created: caller.created } : {}),
     ...(opts.links !== undefined ? { links: opts.links } : {}),
     ...(opts.fresh ? { fresh: (path: string) => opts.fresh?.(path, caller.umask()) } : {}),
@@ -490,6 +493,7 @@ function holdingToken(
     ...(opts.fileId ? { fileId: opts.fileId } : {}),
     ...(opts.announceHold ? { announceHold: opts.announceHold } : {}),
     ...(opts.renameSeq ? { renameSeq: opts.renameSeq } : {}),
+    ...(opts.program.abi === 'wasi' && { preopened: opts.fds.preopened.bind(opts.fds) }),
     hold: (path, on, open, real, handle, ino, fid) =>
       holds.hold(path, on, open, real, handle, ino, fid),
     boundIno: holds.boundIno.bind(holds),
@@ -710,7 +714,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   publishStops(process, header);
   const holds = new HeldPaths();
   opts.held?.add(holds);
-  const token = holdingToken(opts, holds, {
+  const token = holdingToken(opts, holds, process, {
     cred: () => process.cred,
     umask: () => process.umask,
     created,

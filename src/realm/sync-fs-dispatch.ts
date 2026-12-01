@@ -31,9 +31,10 @@ import {
   type PwriteOptions,
   rangedOps,
 } from '../fs/types.ts';
-import { joinName, realTarget } from '../fs/walk.ts';
+import { joinName, parentOf, realTarget } from '../fs/walk.ts';
 import { resolveSyncFsToken, type SyncFsTokenEntry } from './sync-fs-token-registry.ts';
 import {
+  type DirectoryRoute,
   HOLD_CREATED,
   HOLD_READ,
   HOLD_WRITE,
@@ -260,6 +261,10 @@ function readSource(entry: SyncFsTokenEntry, path: string): Promise<Uint8Array> 
   return entry.source ? entry.source.read(path, plain) : plain();
 }
 
+function renameSource(path: string, raw: string): string {
+  return raw.endsWith('/') ? `${path}/` : path;
+}
+
 async function run(
   entry: SyncFsTokenEntry,
   path: string,
@@ -297,13 +302,8 @@ async function run(
     case 'rm':
       await fs.rm(path, { recursive: true });
       return done;
-    case 'rename': {
-      const to = fs.resolvePath(cwd, req.arg2 ?? '');
-      await fs.rename(path, to);
-      entry.renamed?.(path, to);
-      const seq = entry.renameSeq?.(path, to);
-      return seq === undefined ? done : json({ seq });
-    }
+    case 'rename':
+      return runRename(entry, path, fs.resolvePath(cwd, req.arg2 ?? ''), req.path);
     case 'link':
       await fs.link(path, fs.resolvePath(cwd, req.arg2 ?? ''), req.mode === 1);
       return done;
@@ -375,7 +375,7 @@ export function guardOf(entry: SyncFsTokenEntry): Guard | undefined {
   const cred = entry.dac && entry.cred?.();
   if (!cred || !entry.dac) return undefined;
   const links = entry.links === undefined ? {} : { links: entry.links };
-  return { fs: entry.fs, cred, pid: entry.pid ?? 0, dac: entry.dac, ...links };
+  return { fs: entry.fs, cred, pid: entry.pid ?? 0, dac: entry.dac, start: entry.start, ...links };
 }
 
 const FOLLOWING = new Set<SyncFsOp>(['exists', 'stat', 'chown', 'statfs']);
@@ -384,7 +384,7 @@ const NOT_FOLLOWING = new Set<SyncFsOp>(['lstat', 'readlink', 'lchown']);
 
 async function walkSafe(g: Guard, path: string, follow: boolean): Promise<string> {
   try {
-    const walked = await walk(g.fs, g.cred, path, follow, g.links);
+    const walked = await walk(g.fs, g.cred, path, follow, g.links, g.start);
     return walked.path;
   } catch {
     return path;
@@ -400,7 +400,8 @@ async function guard(
   g: Guard,
   path: string,
   req: SyncFsRequest,
-  cwd: string
+  cwd: string,
+  target: Guard
 ): Promise<GuardPaths | undefined> {
   const { op } = req;
   if (FOLLOWING.has(op) || NOT_FOLLOWING.has(op)) {
@@ -437,9 +438,9 @@ async function guard(
     }
     case 'rename': {
       const to = other();
-      await renamable(g, path, to);
+      await renamable(g, path, to, target);
       const fromWalked = await walkSafe(g, path, false);
-      const toWalked = await walkSafe(g, to, false);
+      const toWalked = await walkSafe(target, to, false);
       return { path: fromWalked, arg2: toWalked };
     }
     case 'copy': {
@@ -451,15 +452,15 @@ async function guard(
           () => true,
           () => false
         ));
-      await (there ? writable(g, op, to) : inParent(g, op, to));
-      return { path: await walkSafe(g, path, true), arg2: await walkSafe(g, to, false) };
+      await (there ? writable(target, op, to) : inParent(target, op, to));
+      return { path: await walkSafe(g, path, true), arg2: await walkSafe(target, to, false) };
     }
     case 'link': {
       const to = other();
       const follow = req.mode === 1;
-      await linkable(g, path, to, follow);
+      await linkable(g, path, to, follow, target);
       const fromWalked = await walkSafe(g, path, follow);
-      const toWalked = await walkSafe(g, to, false);
+      const toWalked = await walkSafe(target, to, false);
       return { path: fromWalked, arg2: toWalked };
     }
     case 'utimes':
@@ -653,7 +654,8 @@ async function guarded(
   if (LOOKS.has(req.op) && (await entry.holdsKept?.(path))) return {};
   try {
     await mayChange(entry, path, req);
-    const paths = await guard(g, path, req, entry.cwd);
+    const target = entry.targetStart === g.start ? g : { ...g, start: entry.targetStart };
+    const paths = await guard(g, path, req, entry.cwd, target);
     return { paths };
   } catch (err) {
     const refusal = (err as { code?: unknown }).code === 'EACCES';
@@ -676,6 +678,52 @@ async function copyOp(
   if (!owner) await fs.chmod(to, mode);
   entry.fresh?.(to);
   return done;
+}
+
+async function runRename(
+  entry: SyncFsTokenEntry,
+  from: string,
+  to: string,
+  raw: string
+): Promise<SyncFsResult> {
+  if (entry.preopened && (await samePreopen(entry.fs, entry.preopened, from, to))) return done;
+  await entry.fs.rename(renameSource(from, raw), to);
+  entry.renamed?.(from, to);
+  const seq = entry.renameSeq?.(from, to);
+  return seq === undefined ? done : json({ seq });
+}
+
+async function samePreopen(
+  fs: KernelFs,
+  preopened: NonNullable<SyncFsTokenEntry['preopened']>,
+  from: string,
+  to: string
+): Promise<boolean> {
+  const source = await fs.lstat(from);
+  if (!source.isDirectory) return false;
+  const dest = await fs.lstat(to).catch((err: unknown) => {
+    if ((err as { code?: string })?.code !== 'ENOENT') throw err;
+    return undefined;
+  });
+  const root = async (path: string, st: FsStat | undefined) => {
+    if (!st?.isDirectory) return false;
+    const id = `${st.dev ?? 0}:${st.ino}`;
+    if (preopened(path, id)) return true;
+    const real = await fs.realpath?.(path, false);
+    return real !== undefined && real !== path && preopened(real, id);
+  };
+  if (!(await root(from, source)) && !(await root(to, dest))) return false;
+  if (from === to || (dest && source.ino === dest.ino && source.dev === dest.dev)) return true;
+  const parent = parentOf(to);
+  const dir = await fs.stat(parent);
+  if (!dir.isDirectory) throw syncError('ENOTDIR', to);
+  if ((source.dev ?? 0) !== (dir.dev ?? 0)) throw syncError('EXDEV', to);
+  const physical = (await fs.realpath?.(parent, true)) ?? parent;
+  const old = (await fs.realpath?.(from, false)) ?? from;
+  if (physical === old || physical.startsWith(old === '/' ? '/' : old + '/'))
+    throw syncError('EINVAL', to);
+  if (dest && !dest.isDirectory) throw syncError('ENOTDIR', to);
+  throw syncError('EBUSY', to);
 }
 
 async function rmdir(fs: KernelFs, path: string): Promise<SyncFsResult> {
@@ -859,6 +907,43 @@ export async function dispatchSyncFs(req: SyncFsRequest): Promise<SyncFsResult> 
   served++;
   const entry = resolveSyncFsToken(req.token);
   if (!entry) return { ok: false, errno: 'EACCES', message: 'sync-fs: unknown or revoked token' };
+  if (!req.directory && !req.targetDirectory) return serveRequest(entry, req);
+  return routedRequest(entry, req);
+}
+
+function beneath(path: string, root: string): boolean {
+  return root === '/' || path === root || path.startsWith(`${root}/`);
+}
+
+async function rebase(entry: SyncFsTokenEntry, route: DirectoryRoute | undefined, path: string) {
+  if (!route || !beneath(path, route.root)) return { path };
+  const root = await entry.directoryPath?.(route.fd, route.id);
+  if (root === undefined) throw syncError('EBADF', path);
+  const tail = path.slice(route.root.length).replace(/^\/+/, '');
+  return { path: tail ? joinName(root, tail) : root, start: root };
+}
+
+async function routedRequest(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<SyncFsResult> {
+  try {
+    const pair = NAMING.has(req.op);
+    const src =
+      !pair && req.targetDirectory?.path === req.path ? req.targetDirectory : req.directory;
+    const from = await rebase(entry, src, req.path);
+    const to = pair ? await rebase(entry, req.targetDirectory, req.arg2 ?? '') : undefined;
+    return await serveRequest(
+      {
+        ...entry,
+        ...(from.start && { start: from.start }),
+        ...(to?.start && { targetStart: to.start }),
+      },
+      { ...req, path: from.path, ...(to && { arg2: to.path }) }
+    );
+  } catch (e) {
+    return toErrno(e);
+  }
+}
+
+async function serveRequest(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<SyncFsResult> {
   if (req.identity && req.op === 'create') return created(entry, req);
   if (!req.identity || !IDENTITY_OPS.has(req.op))
     return devsOf(entry, req, await dispatchOne(entry, req));

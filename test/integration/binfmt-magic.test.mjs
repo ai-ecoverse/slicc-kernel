@@ -492,7 +492,8 @@ test('sudo binds a user-writable magic-matched file under /usr/bin or /bin as it
     assert.equal((await sh(`chown cone ${path}`, { cwd: '/' })).status, 0);
     box.approve = () => 'once';
     const ran = await sh(`sudo ${path} a`, cone);
-    assert.deepEqual(ran, { status: 0, stdout: `echoer|${path}|a\n`, stderr: '' });
+    assert.deepEqual([ran.status, ran.stderr], [0, '']);
+    assert.match(ran.stdout, /^echoer\|\/dev\/fd\/\d+\|a\n$/);
     assert.deepEqual(
       asked.at(-1).userWritable.map((file) => file.path),
       [path]

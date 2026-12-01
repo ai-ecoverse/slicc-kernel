@@ -99,7 +99,17 @@ export class WasiFds {
   private readonly ids = new Map<FileBuffer, string>();
 
   private readonly kernel: WasiKernel;
-  private readonly fs: SyncFsPosixBridge;
+  private fs: SyncFsPosixBridge;
+
+  withDirectory<T>(fs: SyncFsPosixBridge, run: () => T): T {
+    const saved = this.fs;
+    this.fs = fs;
+    try {
+      return run();
+    } finally {
+      this.fs = saved;
+    }
+  }
   private renamesSeen: number;
   constructor(kernel: WasiKernel, fs: SyncFsPosixBridge) {
     this.kernel = kernel;
@@ -199,20 +209,19 @@ export class WasiFds {
 
     for (const name of [...new Set([...names, 'dev', ...SYNTHETIC_DIRS])].sort()) {
       const path = `/${name}`;
-      if (path === '/dev') {
-        out.push({ type: 'dir', path, preopen: path });
-        continue;
-      }
       try {
         const st = this.fs.stat(path);
         if (st.isDirectory) out.push(namedPreopen(path, path, st));
-      } catch {}
+      } catch {
+        if (path === '/dev') out.push({ type: 'dir', path, preopen: path });
+      }
     }
     if (root) {
-      out.push(
-        { type: 'dir', path: '/', preopen: '/' },
-        { type: 'dir', path: here, preopen: './' }
-      );
+      out.push(namedPreopen('/', '/', this.fs.stat('/')), {
+        type: 'dir',
+        path: here,
+        preopen: './',
+      });
       dot.twin = 3 + out.length - 1;
     }
     return out;
@@ -891,10 +900,34 @@ export class WasiFds {
     return this.joined(`${parentOf(dir.path)}/${path.slice(2)}`, kind);
   }
 
+  descendAlias?: (path: string, suffix: string, kind?: SearchKind) => string | undefined;
+
   private joined(joined: string, kind?: SearchKind): string {
+    const child = this.aliasChild(joined, kind);
+    if (child && this.descendAlias) {
+      const resolved = this.descendAlias(child.path, child.suffix, kind);
+      if (resolved !== undefined) return resolved;
+    }
     return joined.split('/').includes('..')
       ? physical(this.fs, joined, false, kind)
       : normalize(joined);
+  }
+
+  aliasChild(joined: string, kind?: SearchKind): { path: string; suffix: string } | undefined {
+    if (joined.includes('/fd/') || joined.includes('/std')) {
+      const m =
+        /^(.*?\/(?:dev\/(?:fd\/\d+|stdin|stdout|stderr)|proc\/(?:self|[1-9]\d*)\/fd\/\d+))\/(.+)$/.exec(
+          joined
+        );
+      if (m?.[2]?.split('/').some((s) => s !== '' && s !== '.')) {
+        const prefix = m[1] as string;
+        const path = prefix.split('/').includes('..')
+          ? physical(this.fs, prefix, false, kind)
+          : normalize(prefix);
+        return { path, suffix: m[2] };
+      }
+    }
+    return undefined;
   }
 
   private openKernelDevice(
@@ -1041,7 +1074,7 @@ export class WasiFds {
     const alias = stdioAlias(path);
     if (alias === undefined) return undefined;
     if (this.nofollow) throw new WasiError('ELOOP');
-    return this.reopen(alias);
+    return this.reopen(alias, (rights & RIGHTS.FD_WRITE) !== 0n || (oflags & OFLAGS.TRUNC) !== 0);
   }
 
   private escaped(path: string, oflags: number, rights: bigint): string | undefined {
@@ -1152,7 +1185,8 @@ export class WasiFds {
       ...(this.nofollow ? { nofollow: true } : {}),
       ...(st.ino !== undefined ? { ino: st.ino } : {}),
     });
-    const io = handle !== undefined && this.fs.pinned ? this.fs.pinned(handle) : this.fs;
+    const backing = this.fs.unscoped?.() ?? this.fs;
+    const io = handle !== undefined && backing.pinned ? backing.pinned(handle) : backing;
     const view = this.fs.changes;
     const watch =
       view &&
@@ -1311,10 +1345,10 @@ export class WasiFds {
     }
   }
 
-  private reopen(fd: number): number {
+  private reopen(fd: number, write: boolean): number {
     const e = this.get(fd);
     if (e.type === 'kernel') {
-      const at = this.kernel.call({ op: 'fd-dup', fd }) as number;
+      const at = this.kernel.call({ op: 'fd-reopen', fd, write }) as number;
       this.table.set(at, { ...e });
       this.bump(at);
       return at;

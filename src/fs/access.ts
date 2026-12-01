@@ -85,17 +85,23 @@ export function trustedLink(perm: Perm, links: number | undefined): boolean {
   return links === undefined || perm.uid === 0 || perm.uid === links;
 }
 
+function walkStart(path: string, held?: string): string {
+  if (!held || held === '/') return '/';
+  return path === held || path.startsWith(`${held}/`) ? held : '/';
+}
+
 export async function walk(
   fs: KernelFs,
   cred: Readonly<Cred>,
   path: string,
   follow: boolean,
-  links?: number
+  links?: number,
+  start?: string
 ): Promise<Walked> {
   const perms = new Perms(fs);
   await perms.learn(path);
-  const queue = parts(path);
-  let at = '/';
+  let at = walkStart(path, start);
+  const queue = parts(at === '/' ? path : path.slice(at.length));
   for (let hops = 0; queue.length > 0; ) {
     const part = queue.shift() as string;
     const dir = await perms.at(at);
@@ -127,6 +133,7 @@ export async function present(fs: KernelFs, path: string, directory: boolean): P
 }
 
 export interface AccessOptions {
+  start?: string | undefined;
   follow?: boolean;
   directory?: boolean;
   links?: number | undefined;
@@ -157,7 +164,7 @@ export async function access(
   want: number,
   options: AccessOptions = {}
 ): Promise<Walked> {
-  const walked = await walk(fs, cred, path, options.follow !== false, options.links);
+  const walked = await walk(fs, cred, path, options.follow !== false, options.links, options.start);
   if (walked.denied !== undefined) {
     if (walked.link || (await present(fs, walked.denied, true))) return walked;
     return { path, perm: undefined, missing: true };

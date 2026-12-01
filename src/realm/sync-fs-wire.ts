@@ -42,8 +42,17 @@ export const HOLD_CREATED = 16;
 
 export type SyncFsOp = (typeof SYNC_FS_OPS)[number];
 
+export interface DirectoryRoute {
+  fd: number;
+  root: string;
+  id: string;
+  path: string;
+}
+
 export interface SyncFsRequest {
   token: string;
+  directory?: DirectoryRoute;
+  targetDirectory?: DirectoryRoute;
   op: SyncFsOp;
   path: string;
   body?: Uint8Array;
@@ -151,6 +160,8 @@ export type ChownArgs = [
 ];
 
 export interface SyncFsPosixBridge {
+  fromDirectory?(route: DirectoryRoute | undefined, target?: DirectoryRoute): SyncFsPosixBridge;
+  unscoped?(): SyncFsPosixBridge;
   changes?: ChangeView;
   pinned?(handle: number): SyncFsFileIo;
   kept?(handle: number): boolean;

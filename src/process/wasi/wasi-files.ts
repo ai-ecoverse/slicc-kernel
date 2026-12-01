@@ -505,7 +505,18 @@ export function physical(
   magic?: (remaining: string) => boolean,
   last: LastLookup = 'follow'
 ): string {
-  let done: string[] = [];
+  return physicalFrom(fs, [], path, every, kind, magic, last);
+}
+
+export function physicalFrom(
+  fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'access' | 'links' | 'owners'>,
+  done: string[],
+  path: string,
+  every = false,
+  kind: SearchKind = 'eaccess',
+  magic?: (remaining: string) => boolean,
+  last: LastLookup = 'follow'
+): string {
   let todo = path.split('/').filter((part) => part !== '' && part !== '.');
   let hops = 0;
   while (todo.length > 0) {
@@ -901,6 +912,20 @@ function fetched(
   return hit;
 }
 
+function cachedRoutes(
+  bridge: SyncFsPosixBridge,
+  now: () => number,
+  shared?: Int32Array
+): Pick<SyncFsPosixBridge, 'fromDirectory' | 'unscoped'> {
+  const { fromDirectory, unscoped } = bridge;
+  return {
+    ...(fromDirectory && {
+      fromDirectory: (from, to) => cachingBridge(fromDirectory.call(bridge, from, to), now, shared),
+    }),
+    ...(unscoped && { unscoped: () => cachingBridge(unscoped.call(bridge), now, shared) }),
+  };
+}
+
 export function cachingBridge(
   bridge: SyncFsPosixBridge,
   now: () => number = () => performance.now(),
@@ -989,6 +1014,7 @@ export function cachingBridge(
   };
   const entry = (p: string) => [p, p.slice(0, p.lastIndexOf('/')) || '/'];
   return {
+    ...cachedRoutes(bridge, now, shared),
     ...(bridge.changes ? { changes: bridge.changes } : {}),
     ...(bridge.renames ? { renames: bridge.renames.bind(bridge) } : {}),
     readFile: (p) => bridge.readFile(p),
