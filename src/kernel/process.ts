@@ -156,6 +156,7 @@ export type WasmSyscall =
       create?: boolean;
 
       exclusive?: boolean;
+      directory?: boolean;
 
       created?: boolean;
 
@@ -1684,6 +1685,8 @@ export class WasmProcess {
       this.openPath.bind(this, req, marked),
       async (at) => {
         if (own) await notLink(this.options.fs, at);
+        if (req.directory && !(await this.heldStat({ path: at })).isDirectory)
+          throw new KernelError('ENOTDIR');
         await this.stillOpen(at, req.handle);
         return nodes.identify(at);
       },
