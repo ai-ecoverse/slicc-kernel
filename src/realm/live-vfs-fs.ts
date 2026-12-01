@@ -1148,7 +1148,7 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
           bridge.pread &&
           bridge.pwrite &&
           bridge.truncate &&
-          statOf(stream.node).ranged
+          (statOf(stream.node).ranged || !reads(stream.flags))
         );
         const shared = h.linked.sharedWith(stream.node);
         if (shared) stream.node.live = shared;
@@ -1167,7 +1167,10 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
       const live = stream.node.live;
       try {
         takeHold(h, stream, created);
-        if (++live.openCount === 1) h.track(stream.node, true);
+        if (++live.openCount === 1) {
+          h.track(stream.node, true);
+          h.linked.opening(stream.node, true);
+        }
       } catch (err) {
         if (stream.fd !== undefined) Fs.closeStream?.(stream.fd);
         throw err;
@@ -1206,6 +1209,7 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
         s.loaded = false;
         held(stream, -1);
         h.track(node, false);
+        h.linked.opening(node, false);
         releaseHold(h, stream);
       }
     },
@@ -1239,18 +1243,9 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
       const bytes = () => new Uint8Array(buffer.buffer, buffer.byteOffset + offset, length).slice();
       if (stream.flags & O_APPEND && appendThrough(h, stream, bytes)) return length;
       const ranged = rangedOf(node);
-      if (!reads(stream.flags) && !s.orphan && stream.sliccHold && h.bridgeOf(node).pwrite) {
-        h.flushNode(node);
-        const io = pinnedIo(h.bridgeOf(node), s, HOLD_WRITE);
-        h.call(() => io.pwrite!(liveNodePath(h.linked.holder(node)), position, bytes(), true));
-        ranged?.wrote(position, length);
-        s.loaded = false;
-        s.stat = undefined;
-        return length;
-      }
       if (ranged) {
         const bytes = new Uint8Array(buffer.buffer, buffer.byteOffset + offset, length);
-        h.call(() => ranged.write(position, bytes));
+        h.call(() => ranged.write(position, bytes, reads(stream.flags)));
         h.markDirty(node);
         return length;
       }

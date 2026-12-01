@@ -41,7 +41,10 @@ static void calls(void) {
   int reader = open("sample", O_RDONLY);
   int writer = open("sample", O_WRONLY);
   row("ordinary", reader >= 0 && writer >= 0 && read(reader, &byte, 1) == 1 && byte == 's' &&
-      write(writer, "s", 1) == 1 && !close(writer) && !close(reader));
+      write(writer, "s", 1) == 1);
+  const struct timespec stamps[2] = {{1500000000, 0}, {1500000001, 0}};
+  row("writer futimens", !futimens(writer, stamps) && !fstat(writer, &st) && st.st_mtime == 1500000001);
+  row("ordinary close", !close(writer) && !close(reader));
   row("read", refused(read(fd, &byte, 1)));
   row("write", refused(write(fd, "x", 1)));
   row("pread", refused(pread(fd, &byte, 1, 0)));

@@ -16,6 +16,8 @@ const MODES = [
 ];
 const CALLS = [
   'ordinary',
+  'writer futimens',
+  'ordinary close',
   'read',
   'write',
   'pread',

@@ -1210,6 +1210,24 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
     __syscall_utimensat: negated((dirfd: number, p: number, ptr: number, flags: number) => {
       const [atime, mtime] = times(ctx, ptr);
       if ((mtime ?? atime) === null) return;
+      if (dirfd !== AT_FDCWD && (!p || (flags & AT_EMPTY_PATH && !str(p)))) {
+        if (!p) refusePathOnly(ctx, dirfd);
+        const entry = ctx.host.fds.get(dirfd);
+        if (
+          entry.type === 'kernel' &&
+          ctx.host.fds.kind(dirfd, entry) === 'file' &&
+          !entry.pathOnly
+        ) {
+          ctx.call({
+            op: 'fd-utimes',
+            fd: dirfd,
+            atimeMs: atime,
+            mtimeMs: mtime,
+            now: touching(ctx, ptr),
+          });
+          return;
+        }
+      }
       const path = at(dirfd, p, true);
       setTimes(ctx, path, atime, mtime, (flags & AT_SYMLINK_NOFOLLOW) === 0, touching(ctx, ptr));
     }),

@@ -219,7 +219,7 @@ export class FileBuffer {
     if (this.maxFile !== undefined && end > this.maxFile) throw new WasiError('EFBIG');
   }
 
-  pwrite(bytes: Uint8Array, at: number): number {
+  pwrite(bytes: Uint8Array, at: number, readable = true): number {
     this.live();
     if (bytes.length === 0) return 0;
     const end = at + bytes.length;
@@ -233,7 +233,7 @@ export class FileBuffer {
     }
     this.dirty = true;
     if (this.ranged) {
-      this.ranged.write(at, bytes);
+      this.ranged.write(at, bytes, readable);
       return bytes.length;
     }
     this.load();
@@ -364,7 +364,7 @@ export class LocalFile {
   }
 
   pwrite(bytes: Uint8Array, at: number): number {
-    return this.buffer.pwrite(bytes, at);
+    return this.buffer.pwrite(bytes, at, this.readable);
   }
 
   write(bytes: Uint8Array): number {
@@ -377,7 +377,7 @@ export class LocalFile {
       }
     }
     if (this.append) this.offset = this.buffer.size();
-    const n = this.buffer.pwrite(bytes, this.offset);
+    const n = this.buffer.pwrite(bytes, this.offset, this.readable);
     this.offset += n;
     return n;
   }

@@ -1142,8 +1142,9 @@ export class WasiFds {
     if (buffer && !this.otherFile(buffer, s)) this.promoteFiles(buffer);
     const access = openAccess(s, oflags, rights);
     const openingWrite = (oflags & (OFLAGS.TRUNC | OFLAGS.CREAT)) !== 0;
+    const empty = !s || created || (oflags & OFLAGS.TRUNC) !== 0;
     if (
-      !access.readable ||
+      (!access.readable && !empty && !s?.ranged && !(fdflags & FDFLAGS.APPEND)) ||
       (!access.writable && openingWrite) ||
       this.shared ||
       this.kernelHolds(path, s)
@@ -1241,7 +1242,8 @@ export class WasiFds {
         },
         st
       );
-    const buffer = new FileBuffer(io, path, empty, st.maxFile, ranged, st.version, watch).emptied(
+    const size = ranged ?? (want === 2 ? st.size : undefined);
+    const buffer = new FileBuffer(io, path, empty, st.maxFile, size, st.version, watch).emptied(
       (oflags & OFLAGS.TRUNC) !== 0
     );
     buffer.moved = (missing) => this.followRenames(missing);

@@ -2155,7 +2155,13 @@ export class WasmProcess {
     const vfs = await file.stat();
     if (!req.full || 'stat' in vfs) return { ok: true, kind: 'json', json: vfs };
     const st = await this.heldStat(vfs).catch(() => undefined);
-    return { ok: true, kind: 'json', json: { ...vfs, ...(st ? { stat: st } : {}) } };
+    const stat = st && {
+      ...st,
+      atimeMs: st.atime.getTime(),
+      mtimeMs: st.mtime.getTime(),
+      ctimeMs: st.ctime.getTime(),
+    };
+    return { ok: true, kind: 'json', json: { ...vfs, ...(stat && { stat }) } };
   }
 
   keptPath?: (path: string) => string | undefined;
