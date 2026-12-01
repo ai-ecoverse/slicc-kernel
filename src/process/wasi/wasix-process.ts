@@ -1,6 +1,5 @@
-import { physicalPath } from '../../fs/physical-path.ts';
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
-import { slashed } from './wasi-files.ts';
+import { dotted, slashed } from './wasi-files.ts';
 import { WasiExit, type WasiHost } from './wasi-host.ts';
 import type { AsyncifyDriver, WasiForkState } from './wasix-fork.ts';
 
@@ -42,6 +41,7 @@ const O_WRONLY = 0o1;
 const O_RDWR = 0o2;
 const O_APPEND = 0o2000;
 const OFLAG_CREAT = 1;
+const OFLAG_EXCL = 4;
 const OFLAG_TRUNC = 8;
 const JOIN_NON_BLOCKING = 1;
 const JOIN_WAKE_STOPPED = 2;
@@ -150,15 +150,16 @@ export class WasixProcess {
       const kfd = this.openFor(op, cwd);
       if (kfd !== undefined) opened.push(kfd);
       point(op.fd, kfd);
-    } else if (op.cmd === 'chdir') {
-      return physicalPath(this.host.o.fs, this.host.fds.resolve(3, from(cwd, op.path)));
-    } else return physicalPath(this.host.o.fs, fds.dir(op.fd).path);
+    } else if (op.cmd === 'chdir') return this.host.enterPath(cwd, op.path);
+    else return this.host.enterFd(op.fd);
     return cwd;
   }
 
   private openFor(op: SpawnFdOp, cwd: string): number | undefined {
     const create = (op.oflags & OFLAG_CREAT) !== 0;
-    if (create && slashed(op.path)) this.host.creating(3, from(cwd, op.path));
+    if (create && (slashed(op.path) || dotted(op.path))) {
+      this.host.creating(3, from(cwd, op.path), (op.oflags & OFLAG_EXCL) !== 0);
+    }
     const path = this.host.lookup(3, from(cwd, op.path));
     if (path === '/dev/null') return undefined;
     if (!create && !this.host.o.fs.exists(path)) {

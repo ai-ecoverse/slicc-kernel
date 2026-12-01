@@ -437,6 +437,20 @@ export function slashed(path: string): boolean {
   return /\/\.?$/.test(path);
 }
 
+export function finalOf(raw: string): string {
+  return (
+    raw
+      .split('/')
+      .filter((part) => part !== '')
+      .at(-1) ?? ''
+  );
+}
+
+export function dotted(raw: string): boolean {
+  const last = finalOf(raw);
+  return last === '.' || last === '..';
+}
+
 export function dirOf(raw: string): string {
   const parts = raw.split('/');
   while (parts.length > 1 && parts.at(-1) === '') parts.pop();

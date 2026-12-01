@@ -34,7 +34,16 @@ import {
 } from './fs/attest.ts';
 import { FileChanges } from './fs/changes.ts';
 import { type EntryTarget, followLinks, withCommandDirs } from './fs/commands.ts';
-import { Dac, type DenialHook, type Guard, need, readable, TTY_MODE, writable } from './fs/dac.ts';
+import {
+  Dac,
+  type DenialHook,
+  execDirectory,
+  type Guard,
+  need,
+  readable,
+  TTY_MODE,
+  writable,
+} from './fs/dac.ts';
 import { SHM } from './fs/dev-removal.ts';
 import { HOSTNAME_PATH, withEtcFiles } from './fs/etc-files.ts';
 import { FreshModules } from './fs/fresh-modules.ts';
@@ -464,6 +473,7 @@ interface Plan {
 }
 
 interface Redeemed {
+  trusted?: boolean;
   env: Record<string, string>;
   pid?: number;
   cwd?: string;
@@ -489,6 +499,7 @@ interface LoadedProgram {
 }
 
 interface Redeemer {
+  resolved: string;
   ppid: number;
   cred: Readonly<Cred>;
   scope: string;
@@ -583,6 +594,7 @@ interface HeldTrace {
 }
 
 interface StartRequest {
+  trusted?: boolean;
   pinned?: Readonly<Record<string, string>> | undefined;
   quietOom?: boolean | undefined;
   program: Program;
@@ -766,12 +778,10 @@ function shebang(head: Uint8Array): string[] | undefined {
     .split(/[ \t]+/);
 }
 
-async function rootOnly(fs: KernelFs, path: string, dir = false): Promise<boolean> {
-  const names = chain(path);
-  for (const [i, at] of names.entries()) {
+async function rootOnlyDir(fs: KernelFs, path: string): Promise<boolean> {
+  for (const at of chain(path)) {
     const st = await fs.lstat(at).catch(() => undefined);
-    const kind = i === names.length - 1 && !dir ? st?.isFile : st?.isDirectory;
-    if (!kind || st?.uid !== 0 || (st.mode & 0o022) !== 0) return false;
+    if (!st?.isDirectory || st.uid !== 0 || (st.mode & 0o022) !== 0) return false;
   }
   return true;
 }
@@ -1400,7 +1410,7 @@ export class Launcher {
   private async rootOnlyPath(root: string): Promise<boolean> {
     for (const at of chain(root)) {
       const real = await physicalPathAsync(this.base, at);
-      if (!(await rootOnly(this.base, real, true))) return false;
+      if (!(await rootOnlyDir(this.base, real))) return false;
     }
     return true;
   }
@@ -1930,10 +1940,7 @@ export class Launcher {
     const path = file.startsWith('/') ? file : `${cwd}/${file}`;
     const slash = path.lastIndexOf('/');
     const dir = path.slice(0, slash);
-    const walked = g && (await need(g, 'exec', dir, X_OK, { directory: true }));
-    const real =
-      walked && walked.denied === undefined ? walked.path : await physicalPathAsync(this.base, dir);
-    return joinName(real, path.slice(slash + 1));
+    return joinName(await execDirectory(this.fs, dir, g), path.slice(slash + 1));
   }
 
   private async ticketFile(req: ChildSpawnRequest, fds: FdTable): Promise<string> {
@@ -1966,7 +1973,7 @@ export class Launcher {
 
   private async redeem(
     req: ChildSpawnRequest,
-    { ppid, cred, scope, booked }: Redeemer,
+    { ppid, cred, scope, booked, resolved }: Redeemer,
     planned: Planned
   ): Promise<Redeemed & { pid: number; cwd: string }> {
     const { [TICKET_ENV]: ticket = '', ...env } = req.env;
@@ -1975,17 +1982,20 @@ export class Launcher {
     const argv = named ? [req.argv0 as string, ...req.argv.slice(1)] : req.argv;
     const exact =
       booked?.pid === caller &&
-      req.file === booked.path &&
+      resolved === booked.path &&
       (await physicalPathAsync(this.base, req.cwd)) === booked.cwd &&
       (await argvDigest(argv)) === booked.argv;
     if (!exact) throw new SpawnError('EACCES');
-    const { requested: path, requestedCwd: cwd, path: resolved } = booked;
+    const { requested: path, requestedCwd: cwd } = booked;
     const pid = this.nextPid++;
     const ids = { pid: req.exec ? caller : pid, ppid: caller };
     const stamp = await this.sealed.stamp(ids, cred, this.tagsOf(ppid));
     const interpreters = await this.interpreterChain(planned, booked.cwd, scope);
-    const trusted =
-      this.usersMode === 'enforce' && (await this.trustedFiles(planned, req.file, booked.cwd));
+    const trust = async (plan: Planned) =>
+      this.usersMode === 'enforce' &&
+      (req.file === resolved || (await this.sudoer.trustedThrough(req.file))) &&
+      (await this.trustedFiles(plan, resolved, booked.cwd));
+    const trusted = await trust(planned);
     const swap = await this.sealed.consume({
       ticket,
       stamp,
@@ -2009,11 +2019,10 @@ export class Launcher {
       const same =
         sameList(planFiles(next), planFiles(planned)) &&
         sameList(await this.interpreterChain(next, booked.cwd, scope), interpreters) &&
-        (this.usersMode === 'enforce' && (await this.trustedFiles(next, req.file, booked.cwd))) ===
-          trusted;
+        (await trust(next)) === trusted;
       if (!same) throw new SpawnError('EACCES');
     };
-    return { env, pid, cwd: booked.cwd, ...(scrub ? { scrub } : {}), recheck };
+    return { env, pid, trusted, cwd: booked.cwd, ...(scrub ? { scrub } : {}), recheck };
   }
 
   private async interpreterChain(planned: Planned, cwd: string, scope: string): Promise<string[]> {
@@ -2042,7 +2051,8 @@ export class Launcher {
     const files = await this.backingOf(planned, file, cwd);
     files.push(...(planned.target.variants ?? []).map((variant) => variant.wasm));
     for (const at of files) {
-      if (!(await rootOnly(this.base, await physicalPathAsync(this.base, at)))) return false;
+      if (!(await this.sudoer.trustedThrough(at))) return false;
+      if (!(await this.base.stat(at).catch(() => undefined))?.isFile) return false;
     }
     return true;
   }
@@ -2682,6 +2692,13 @@ export class Launcher {
     };
   }
 
+  private sealedOptions(trusted: boolean | undefined) {
+    return {
+      sealed: this.sealed,
+      dlAllowed: trusted ? this.sudoer.trustedThrough.bind(this.sudoer) : undefined,
+    };
+  }
+
   private treeScrubs(req: StartRequest): Scrubber[] | undefined {
     const inherited = req.ppid !== undefined ? this.scrubs.get(req.ppid) : undefined;
     return req.scrub ? [...(inherited ?? []), req.scrub] : inherited;
@@ -2809,7 +2826,7 @@ export class Launcher {
       ...(this.owners ? { owners: true } : {}),
       ...this.sourceCheck(pid, stack.writer),
       ...linksOf(req),
-      sealed: this.sealed,
+      ...this.sealedOptions(req.trusted),
       ...(scrubs ? { outputFilter: (file: OpenFile) => scrubbedAll(file, scrubs) } : {}),
       clipboard: this.clipboard,
       embedder: { broker: this.embedder, session: () => this.sessionOf(pid) },
@@ -3268,8 +3285,8 @@ export class Launcher {
       const planned = await this.checkedPlan({ ...req, file }, { ppid, cred, scope }, fds);
       const pin = await this.unchanged(planned, file, req.cwd, grant);
       const { recheck, ...redeemed } = await this.redeemed(
-        { ...req, file },
-        { ppid, cred, scope, booked },
+        req,
+        { ppid, cred, scope, booked, resolved: file },
         planned,
         fds
       );
@@ -4413,14 +4430,22 @@ export class Launcher {
     const scope = account.uid === 0 ? '' : pnpmHomeOf(account, this.pnpmHome);
     const start = dir ?? '/';
     const cwd = await physicalPathAsync(this.base, start.startsWith('/') ? start : `/${start}`);
-    await this.enterable(this.execGuard(credOf(account), 0, tag), cwd);
-    const file = await this.execFile(argv[0] ?? '', cwd, this.execGuard(credOf(account), 0, tag));
+    const guard = this.execGuard(credOf(account), 0, tag);
+    await this.enterable(guard, cwd);
     if (!(await this.base.exists(cwd))) {
       if (missing === 'error')
         throw Object.assign(new Error(`cannot change to ${cwd}: No such file or directory`), {
           code: 'ENOENT',
         });
       await this.stackFor(tags, base).fs.mkdir(cwd, { recursive: true });
+    }
+    const asked = argv[0] ?? '';
+    let file: string;
+    try {
+      file = await this.execFile(asked, cwd, guard);
+    } catch (err) {
+      if (codeOf(err) !== 'ENOENT' && codeOf(err) !== 'ENOTDIR') throw err;
+      return { cwd, file: asked, planned: undefined, missingFile: true };
     }
     const plan = async () => {
       const found = await this.plan(file, argv, cwd, scope, undefined, false, credOf(account));
@@ -4498,7 +4523,7 @@ export class Launcher {
     const missing = cwdMissingOption(options.cwdMissing);
     const { tags } = tagged;
     const account = await this.account(options.user);
-    const { cwd, file, planned } = await this.starting(
+    const { cwd, file, planned, missingFile } = await this.starting(
       argv,
       options.cwd,
       account,
@@ -4519,7 +4544,8 @@ export class Launcher {
     const stderr = collect(err, options.onStderr);
     const report = (message: string) => stderr(encoder.encode(`${message}\n`));
     if (!planned) {
-      const directory = await this.directory(file, this.fs.resolvePath(cwd, file));
+      const directory =
+        !missingFile && (await this.directory(file, this.fs.resolvePath(cwd, file)));
       report(`${file}: ${directory ? 'Is a directory' : 'command not found'}`);
       const status = directory ? NOT_EXECUTABLE : NOT_FOUND;
       return { status, stdout: concat(out), stderr: concat(err) };
