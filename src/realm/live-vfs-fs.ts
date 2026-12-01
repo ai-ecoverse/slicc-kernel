@@ -170,6 +170,7 @@ export interface LiveFsApi {
   isLink(mode: number): boolean;
   ErrnoError: new (errno: number) => Error & { errno: number };
   closeStream?(fd: number): void;
+  doTruncate?(stream: LiveFsStream | null, node: LiveFsNode, size: number): void;
   sliccTouch?: boolean;
   sliccReading?: LiveFsNode | undefined;
   sliccCred?: LiveCred;
@@ -627,6 +628,33 @@ function adopted(
   return true;
 }
 
+function checkResize(
+  Fs: LiveFsApi,
+  node: LiveFsNode,
+  size: number,
+  stream: LiveFsStream | null | undefined,
+  statOf: (node: LiveFsNode) => SyncFsBridgeStat
+): void {
+  if (stream && ((stream.flags & 3) === 0 || stream.flags & O_PATH))
+    throw new Fs.ErrnoError(wasiErrno('EINVAL'));
+  const bridge = node.mount.opts.bridge;
+  if (node.live.orphan) {
+    if (!stream && bridge.owners) throw new Fs.ErrnoError(wasiErrno('ENOENT'));
+    return;
+  }
+  const st = statOf(node);
+  if (st.readonly) throw new Fs.ErrnoError(wasiErrno('EROFS'));
+  if (!stream && bridge.owners) {
+    if (!bridge.access) throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
+    try {
+      bridge.access(liveNodePath(node), 2, 'open');
+    } catch (err) {
+      throw toErrno(Fs, err);
+    }
+  }
+  if (st.maxFile !== undefined && size > st.maxFile) throw new Fs.ErrnoError(wasiErrno('EFBIG'));
+}
+
 function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
   const bridgeOf = (node: LiveFsNode): SyncFsPosixBridge => node.mount.opts.bridge;
   const fileIo = (node: LiveFsNode): SyncFsFileIo => pinnedIo(bridgeOf(node), node.live.handle);
@@ -746,15 +774,9 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
     s.stat = undefined;
   }
 
-  function truncate(node: LiveFsNode, size: number): void {
+  function truncate(node: LiveFsNode, size: number, stream?: LiveFsStream | null): void {
+    checkResize(Fs, node, size, stream, statOf);
     const s = node.live;
-    if (!s.orphan) {
-      const st = statOf(node);
-      if (st.readonly) throw new Fs.ErrnoError(wasiErrno('EROFS'));
-      if (st.maxFile !== undefined && size > st.maxFile) {
-        throw new Fs.ErrnoError(wasiErrno('EFBIG'));
-      }
-    }
     const ranged = s.openCount > 0 ? rangedOf(node) : undefined;
     if (ranged) {
       ranged.truncate(size);
@@ -1266,6 +1288,16 @@ export function createLiveVfsPlugin(Fs: LiveFsApi): LiveVfsPlugin {
   const ops: LiveOpsTables = {};
   const h = createHelpers(Fs, ops);
   countOpens(Fs);
+  const doTruncate = Fs.doTruncate?.bind(Fs);
+  if (doTruncate) {
+    Fs.doTruncate = (stream, node, size) => {
+      if (!node.live || !Fs.isFile(node.mode) || !h.bridgeOf(node).owners)
+        return doTruncate(stream, node, size);
+      if (size < 0) throw new Fs.ErrnoError(wasiErrno('EINVAL'));
+      h.truncate(node, size, stream);
+      node.live.stat = undefined;
+    };
+  }
   const nodeOps = createNodeOps(h);
   const streamOps = createStreamOps(h);
   ops.node = nodeOps;
