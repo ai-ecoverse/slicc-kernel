@@ -21,13 +21,18 @@ async function install(kernel, name) {
 }
 
 const SCRIPT = [
-  'pathtrunc 2 f l',
+  'pathtrunc 4 f',
+  'pathtrunc32 2 l',
+  'pathtrunc32 -4294967296 f',
   'echo "f=$(cat f)"',
   'pathtrunc 0 dd missing ro /dev/null noexec/f fifo missing/x',
   'pathtrunc -1 f',
   'pathtrunc 9223372036854775807 f dd',
   'echo "f=$(cat f)"',
   'pathtrunc 0 /node_modules/pathtrunc/bin/pathtrunc.wasm',
+  'pathtrunc 9223372036854775807 "" /node_modules/pathtrunc/bin/pathtrunc.wasm',
+  'pathtrunc 0 dd/.',
+  'pathtrunc held f l',
   'link dd/. free 2>&1',
   'link dd free 2>&1',
   'echo $(ls)',
@@ -38,6 +43,7 @@ function expected(users, glue) {
   return [
     'f ok',
     'l ok',
+    'f Invalid argument',
     'f=he',
     'dd Is a directory',
     'missing No such file or directory',
@@ -51,6 +57,10 @@ function expected(users, glue) {
     'dd Is a directory',
     'f=he',
     `/node_modules/pathtrunc/bin/pathtrunc.wasm ${users === 'enforce' ? 'Permission denied' : 'Text file busy'}`,
+    ' No such file or directory',
+    `/node_modules/pathtrunc/bin/pathtrunc.wasm ${users === 'enforce' ? 'Permission denied' : 'Text file busy'}`,
+    'dd/. Is a directory',
+    'held 1',
     "link: cannot create link 'free' to 'dd/.': Operation not permitted",
     "link: cannot create link 'free' to 'dd': Operation not permitted",
     'dd f fifo l noexec ro',
@@ -73,7 +83,13 @@ for (const [where, options] of [
       const kernel = await createNodeKernel({ users, ...options });
       t.after(() => kernel.terminate());
       for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
-      for (const file of ['package.json', 'bin/pathtrunc', 'bin/pathtrunc.wasm']) {
+      for (const file of [
+        'package.json',
+        'bin/pathtrunc',
+        'bin/pathtrunc.wasm',
+        'bin/pathtrunc32',
+        'bin/pathtrunc32.wasm',
+      ]) {
         await kernel.writeFile(
           `/node_modules/pathtrunc/${file}`,
           await readFile(new URL(file, fixture))
@@ -88,6 +104,10 @@ for (const [where, options] of [
       ].join(' && ');
       const made = await kernel.run(['bash', '-c', setup], { cwd: '/home/cone', ...as });
       assert.equal(made.status, 0, made.stderr);
+      if (options.emscripten) {
+        const slash = await kernel.run(['pathtrunc', '0', 'f/'], { cwd: '/home/cone/w', ...as });
+        assert.equal(slash.stdout, 'f/ Not a directory\n', slash.stderr);
+      }
       const r = await kernel.run(['bash', '-c', SCRIPT], { cwd: '/home/cone/w', ...as });
       assert.deepEqual(
         r.stdout.trimEnd().split('\n'),

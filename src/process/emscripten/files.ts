@@ -9,11 +9,18 @@ import { devFdStat, devReaddir, devResolveTarget, devStat, devSync, inDev } from
 import { accounts } from '../process-fds.ts';
 import { FDFLAGS, OFLAGS, RIGHTS } from '../wasi/wasi-abi.ts';
 import { deviceOf } from '../wasi/wasi-fds.ts';
-import { finalOf, type SearchKind, type WasiEntry, dirOf as within } from '../wasi/wasi-files.ts';
+import {
+  finalOf,
+  type SearchKind,
+  slashed,
+  type WasiEntry,
+  dirOf as within,
+} from '../wasi/wasi-files.ts';
 import { wasiErrno } from '../wasi-errno.ts';
 import type { EmContext } from './context.ts';
 import { AT_FDCWD } from './cwd.ts';
 import { EM, EmError, negated } from './errno.ts';
+import { signed64 } from './i64.ts';
 import {
   DIRENT_SIZE,
   type EmStat,
@@ -170,7 +177,7 @@ function ptmxStat(): SyncFsBridgeStat {
   };
 }
 
-function bridgeStat(ctx: EmContext, path: string, follow: boolean): SyncFsBridgeStat {
+function bridgeStat(ctx: EmContext, path: string, follow: boolean, flush = true): SyncFsBridgeStat {
   const fs = ctx.host.o.fs;
   if (path === PTMX && ctx.sys.openPty) return ptmxStat();
   if (inDev(path)) {
@@ -180,13 +187,13 @@ function bridgeStat(ctx: EmContext, path: string, follow: boolean): SyncFsBridge
       if ((err as { code?: string }).code !== 'ENOENT') throw err;
     }
   }
-  ctx.host.fds.flushPath(path);
+  if (flush) ctx.host.fds.flushPath(path);
   try {
     return follow ? fs.stat(path) : fs.lstat(path);
   } catch (err) {
     const real = follow && missing(err) ? devTarget(ctx, path) : undefined;
     if (real === undefined) throw err;
-    return bridgeStat(ctx, real, true);
+    return bridgeStat(ctx, real, true, flush);
   }
 }
 
@@ -875,17 +882,16 @@ function truncateFd(ctx: EmContext, fd: number, size: number): void {
   throw new EmError(EM.INVAL);
 }
 
-function truncatePath(ctx: EmContext, path: string, size: number): void {
-  const st = bridgeStat(ctx, path, true);
+function truncatePath(ctx: EmContext, raw: string, size: number): void {
+  const path = ctx.cwd.resolve(AT_FDCWD, raw);
+  if (slashed(raw) || dotted(raw)) {
+    if (!procFdDir(ctx, path) && path !== DEV_FD) ctx.host.looked(path, raw);
+    throw new EmError(EM.ISDIR);
+  }
+  const st = bridgeStat(ctx, path, true, false);
   if (st.isDirectory) throw new EmError(EM.ISDIR);
   if (!st.isFile) throw new EmError(EM.INVAL);
-  const fd = openPath(ctx, path, O_WRONLY, 0);
-  try {
-    if (!Number.isSafeInteger(size)) throw new EmError(EM.FBIG);
-    truncateFd(ctx, fd, size);
-  } finally {
-    ctx.host.fds.close(fd);
-  }
+  ctx.host.fds.resizePath(path, st, size);
 }
 
 function syncFd(ctx: EmContext, fd: number): void {
@@ -985,12 +991,13 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
         namelen: 255,
       });
     }),
-    __syscall_truncate64: negated((p: number, length: bigint) => {
+    __syscall_truncate64: negated((p: number, low: number | bigint, high?: number) => {
+      const length = signed64(low, high);
       if (length < 0n) return -EM.INVAL;
-      truncatePath(ctx, at(AT_FDCWD, p), Number(length));
+      truncatePath(ctx, str(p), Number(length));
     }),
-    __syscall_ftruncate64: negated((fd: number, length: bigint) => {
-      const size = Number(length);
+    __syscall_ftruncate64: negated((fd: number, low: number | bigint, high?: number) => {
+      const size = Number(signed64(low, high));
       if (!Number.isSafeInteger(size)) return -EM.OVERFLOW;
       if (size < 0) return -EM.INVAL;
       truncateFd(ctx, fd, size);

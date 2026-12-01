@@ -9,9 +9,14 @@ if ! command -v emcc >/dev/null; then
   eval "$(cd "$work" && node -e 'const e=require("emsdk"); for (const [k,v] of Object.entries(e.env())) console.log(`export ${k}=${JSON.stringify(String(v))}`)')"
 fi
 emcc --version | head -1
-emcc -O2 -Wall -Wextra -Werror "$here/pathtrunc.c" -o "$work/pathtrunc.js" \
-  -sALLOW_MEMORY_GROWTH=1 -sFORCE_FILESYSTEM=1 -sINVOKE_RUN=0 -sEXIT_RUNTIME=1 \
-  -sEXPORTED_RUNTIME_METHODS=FS,callMain -sENVIRONMENT=web,worker,node
-cp "$work/pathtrunc.js" "$here/bin/pathtrunc"
-cp "$work/pathtrunc.wasm" "$here/bin/pathtrunc.wasm"
-shasum -a 256 "$here/bin/pathtrunc" "$here/bin/pathtrunc.wasm"
+build() {
+  local name="$1" bigint="$2"
+  emcc -O2 -Wall -Wextra -Werror "$here/pathtrunc.c" -o "$work/$name.js" \
+    -sWASM_BIGINT="$bigint" -sALLOW_MEMORY_GROWTH=1 -sFORCE_FILESYSTEM=1 -sINVOKE_RUN=0 -sEXIT_RUNTIME=1 \
+    -sEXPORTED_RUNTIME_METHODS=FS,callMain -sENVIRONMENT=web,worker,node
+  cp "$work/$name.js" "$here/bin/$name"
+  cp "$work/$name.wasm" "$here/bin/$name.wasm"
+  shasum -a 256 "$here/bin/$name" "$here/bin/$name.wasm"
+}
+build pathtrunc 1
+build pathtrunc32 0

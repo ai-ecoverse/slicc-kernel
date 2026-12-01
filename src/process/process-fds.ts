@@ -2,7 +2,9 @@ import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
 import type { MountLine } from '../kernel/proc-info.ts';
 import { type LiveFsNode, type LiveLinkFs, linkLive, liveNodePath } from '../realm/live-vfs-fs.ts';
+import { withWriteHold } from '../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../version.ts';
+import { signed64 } from './emscripten/i64.ts';
 import type { ProcessFs, ProcessStream, ProcessSys } from './kernel-streams.ts';
 import { type LockDeps, recordLock } from './process-locks.ts';
 import { type PtyKernel, ptyIoctl } from './process-pty.ts';
@@ -1105,6 +1107,7 @@ interface TruncateFs extends AccessFs {
 function tooLarge(Fs: TruncateFs, heap: WebAssembly.Memory, path: number): number {
   try {
     const name = cString(heap, path);
+    if (!name) return -wasiErrno('ENOENT');
     const abs = name.startsWith('/') ? name : `${baseOf(Fs, AT_FDCWD)}/${name}`;
     const { node } = (Fs.lookupPath as NonNullable<AccessFs['lookupPath']>).call(Fs, abs, {
       follow: true,
@@ -1112,8 +1115,9 @@ function tooLarge(Fs: TruncateFs, heap: WebAssembly.Memory, path: number): numbe
     if (Fs.isDir(node.mode)) return -wasiErrno('EISDIR');
     if (!Fs.isFile(node.mode)) return -wasiErrno('EINVAL');
     const bridge = node.live ? node.mount.opts.bridge : undefined;
-    if (bridge?.owners) bridge.access?.(liveNodePath(node), W_ACCESS, 'eaccess');
-    return -wasiErrno('EFBIG');
+    if (!bridge) return -wasiErrno('EFBIG');
+    const real = liveNodePath(node);
+    return withWriteHold(bridge, real, bridge.stat(real), () => -wasiErrno('EFBIG'));
   } catch (err) {
     return -errnoOf(err);
   }
@@ -1129,12 +1133,16 @@ export function kernelTruncate(
     imports,
     'truncate64',
     glue,
-    (own) => (path, length) => {
-      const Fs = fs() as TruncateFs | undefined;
-      const heap = memory();
-      const big = (length as unknown as bigint) > MAX_LENGTH;
-      return big && Fs?.lookupPath && heap ? tooLarge(Fs, heap, path) : own(path, length);
-    },
+    (own) =>
+      (path, ...words) => {
+        const length = signed64(words[0] as number, words[1]);
+        if (length < 0n) return -wasiErrno('EINVAL');
+        const Fs = fs() as TruncateFs | undefined;
+        const heap = memory();
+        return length > MAX_LENGTH && Fs?.lookupPath && heap
+          ? tooLarge(Fs, heap, path)
+          : own(path, ...words);
+      },
     true
   );
 }
