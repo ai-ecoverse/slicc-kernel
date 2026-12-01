@@ -1970,23 +1970,36 @@ export class OpfsFs implements KernelFs {
   async rename(from: string, to: string): Promise<void> {
     const call = this.renameCall;
     this.renameCall = undefined;
-    if (from === to) return;
+    const directory = from.endsWith('/') || to.endsWith('/');
+    if (directory) {
+      from = from.replace(/\/+$/, '') || '/';
+      to = to.replace(/\/+$/, '') || '/';
+    } else if (from === to) return;
     for (;;) {
       try {
-        return await this.renameOnce(from, to, call);
+        return await this.renameOnce(from, to, directory, call);
       } catch (err) {
         if (err !== RETRY) throw err;
       }
     }
   }
 
-  private async renameOnce(from: string, to: string, call?: Inflight): Promise<void> {
+  private async renameOnce(
+    from: string,
+    to: string,
+    directory: boolean,
+    call?: Inflight
+  ): Promise<void> {
     const source = await this.locate(from, false);
     this.refuse(source.path, true);
     this.forget(source.path);
     const parent = await this.locate(parentOf(to), true);
     const destination = resolvePath(parent.path, baseOf(to));
     this.refuse(destination, true);
+    if (directory) {
+      if (source.handle?.kind !== 'directory') throw fsError('ENOTDIR', from);
+      if (source.path === destination) return;
+    }
     await this.entering(destination, () => this.moveTo(source, parent, destination, to, call));
   }
 

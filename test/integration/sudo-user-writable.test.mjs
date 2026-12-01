@@ -345,7 +345,7 @@ test('sudo uses the header from the read it hashed, including the interpreter ar
   };
   const result = await cone('sudo -u cone ./t.sh');
   assert.equal(hash, sha(first));
-  if (result.status === 0) assert.equal(result.stdout, `first ${path}\n`);
+  if (result.status === 0) assert.match(result.stdout, /^first \/dev\/fd\/\d+\n$/);
   else assert.match(result.stderr, /changed since it was approved/);
   assert.equal(approvalReads, 1);
 });

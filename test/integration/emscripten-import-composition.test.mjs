@@ -36,8 +36,8 @@ async function probe(t, missing) {
   const body = [
     'var reads=0;',
     'function begin(){const cwd=FS.cwd.bind(FS);FS.cwd=()=>{reads++;return cwd()};reads=0}',
-    'function ___syscall_mkdirat(fd,path,mode){return reads===0?1:mode!==493?2:0}',
-    ...(missing ? ['function ___syscall_symlinkat(){return 0}'] : []),
+    'function ___syscall_mkdirat(fd,path,mode){return reads===0?1:mode!==493?2:typeof path!=="object"||SYSCALLS.getStr(path)!=="example"?3:0}',
+    ...(missing ? [`function ___syscall_${missing}(){return 0}`] : []),
     `${marker}m:___syscall_mkdirat,begin,`,
   ].join('\n');
   await kernel.writeFile('/node_modules/compose/main.js', base.replace(marker, body));
@@ -55,8 +55,10 @@ test('a minified creation import keeps both the mode mask and the checked relati
   assert.equal(r.status, 0, `status ${r.status}: ${r.stderr}`);
 });
 
-test('a declared creation import with no matching binding prevents startup', async (t) => {
-  const r = await probe(t, true);
-  assert.notEqual(r.status, 0);
-  assert.match(r.stderr, /cannot find the glue's __syscall_symlinkat/);
-});
+for (const missing of ['symlinkat', 'linkat']) {
+  test(`a declared ${missing} handler with no matching import prevents startup`, async (t) => {
+    const r = await probe(t, missing);
+    assert.notEqual(r.status, 0);
+    assert.ok(r.stderr.includes(`cannot find the glue's __syscall_${missing}`), r.stderr);
+  });
+}
