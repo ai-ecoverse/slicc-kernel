@@ -11,8 +11,45 @@ export const STACK_SIZE = 8 * 1024 * 1024;
 
 const LIBRARY_DIRS = ['/lib', '/usr/lib', '/usr/local/lib'];
 
-function expandOrigin(entry: string, dir: string): string {
-  return entry.replace(/\$(?:ORIGIN\b|\{ORIGIN\})/g, () => dir);
+interface Requester {
+  origin: string | undefined;
+  runpath: readonly string[];
+}
+
+function originOf(path: string): string {
+  return path.slice(0, path.lastIndexOf('/')) || '/';
+}
+
+function expand(entry: string, origin: string | undefined): string | undefined {
+  let usable = true;
+  const text = entry.replace(
+    /\$(?:\{(ORIGIN|LIB|PLATFORM)\}|(ORIGIN|LIB|PLATFORM)(?![A-Za-z0-9_]))/g,
+    (_token, braced: string | undefined, bare: string | undefined) => {
+      switch (braced ?? bare) {
+        case 'LIB':
+          return 'lib';
+        case 'PLATFORM':
+          return 'wasm32';
+        default:
+          if (origin === undefined) usable = false;
+          return origin ?? '';
+      }
+    }
+  );
+  return usable ? text : undefined;
+}
+
+export function libraryPath(value: string | undefined): string[] {
+  return value ? value.split(/[:;]/) : [];
+}
+
+function expanded(entries: readonly string[], origin: string | undefined): string[] {
+  const paths: string[] = [];
+  for (const entry of entries) {
+    const path = expand(entry, origin);
+    if (path !== undefined) paths.push(path);
+  }
+  return paths;
 }
 
 export type LinkRecord =
@@ -23,6 +60,7 @@ export type LinkRecord =
       memoryBase: number;
       tableBase: number;
       needed?: number[];
+      origin?: string;
     }
   | { kind: 'slot'; index: number; handle: number; name: string }
   | { kind: 'closure'; index: number }
@@ -37,6 +75,7 @@ export type LinkRecord =
     };
 
 export interface LinkerHost {
+  secure?: boolean;
   read(path: string): Uint8Array<ArrayBuffer> | undefined;
 
   open(path: string): Uint8Array<ArrayBuffer>;
@@ -155,6 +194,9 @@ export class WasixLinker {
 
   private readonly memory: WebAssembly.Memory;
   private readonly host: LinkerHost;
+  private readonly mainInfo: DylinkInfo;
+  private caller: Requester | undefined;
+  private mainOrigin: string | undefined;
   constructor(
     memory: WebAssembly.Memory,
     mainInfo: DylinkInfo,
@@ -162,6 +204,7 @@ export class WasixLinker {
 
     thread = false
   ) {
+    this.mainInfo = mainInfo;
     this.memory = memory;
     this.host = host;
     this.memoryBase = Math.max(1, 2 ** mainInfo.memoryAlign);
@@ -225,10 +268,21 @@ export class WasixLinker {
     for (const resolve of this.mainGot) resolve();
   }
 
-  bindMain(instance: WebAssembly.Instance, relocate: boolean): void {
+  bindMain(
+    instance: WebAssembly.Instance,
+    relocate: boolean,
+    cwd: string,
+    path: string | undefined,
+    ldPath: readonly string[]
+  ): void {
     this.main = instance;
-
-    if (relocate) call(instance, '__wasm_apply_data_relocs');
+    if (path !== undefined) {
+      this.mainPath = path.startsWith('/') ? path : cwd + '/' + path;
+      this.mainOrigin = originOf(this.host.real?.(this.mainPath) ?? this.mainPath);
+    }
+    if (!relocate) return;
+    for (const name of this.mainInfo.needed) this.open(name, cwd, ldPath);
+    call(instance, '__wasm_apply_data_relocs');
   }
 
   mainPath: string | undefined;
@@ -246,11 +300,16 @@ export class WasixLinker {
   }
 
   open(name: string, cwd: string, ldPath: readonly string[]): number {
-    const found = this.locate(name, cwd, [ldPath]);
+    const main = this.mainOrigin;
+    const caller = this.caller ?? { origin: main, runpath: this.mainInfo.runtimePath };
+    const requested = expand(name, caller.origin);
+    if (!requested) throw openError(name, 'ENOENT');
+    const env = this.host.secure ? [] : expanded(ldPath, main);
+    const found = this.locate(requested, cwd, [env, expanded(caller.runpath, caller.origin)]);
     if (this.isMain(found.real)) return 0;
     this.indices?.lock();
     try {
-      return this.load(name, found, cwd, ldPath).handle;
+      return this.load(requested, found, cwd, env).handle;
     } finally {
       this.indices?.unlock();
     }
@@ -467,17 +526,21 @@ export class WasixLinker {
     const info = dylinkInfo(module);
     if (!info) throw new DlError(`${path}: not a side module (no dylink.0)`);
 
-    const dir = found.asked.slice(0, found.asked.lastIndexOf('/')) || '/';
-    const search = [[dir], ldPath, info.runtimePath.map((p) => expandOrigin(p, dir))];
+    const dir = originOf(found.asked);
+    const search = [[dir], ldPath, expanded(info.runtimePath, dir)];
     const needed: number[] = [];
-    for (const n of info.needed)
-      needed.push(this.load(n, this.locate(n, cwd, search), cwd, ldPath).handle);
+    for (const n of info.needed) {
+      const requested = expand(n, dir);
+      if (!requested) throw openError(n, 'ENOENT');
+      needed.push(this.load(requested, this.locate(requested, cwd, search), cwd, ldPath).handle);
+    }
     const memoryBase = this.allocate(info.memorySize, 2 ** info.memoryAlign);
     const { base: tableBase, handle } = this.reserveLoad(info.tableSize);
     const record: LinkRecord = {
       kind: 'load',
       handle,
       path,
+      origin: dir,
       memoryBase,
       tableBase,
       ...(needed.length > 0 ? { needed } : {}),
@@ -491,7 +554,7 @@ export class WasixLinker {
   private instantiate(
     path: string,
     module: WebAssembly.Module,
-    at: { handle: number; memoryBase: number; tableBase: number },
+    at: { handle: number; memoryBase: number; tableBase: number; origin?: string },
     init: boolean
   ): Linked {
     const info = dylinkInfo(module) as DylinkInfo;
@@ -537,7 +600,10 @@ export class WasixLinker {
       }
     }
     const imports: WebAssembly.Imports = {
-      ...this.host.hostImports(module),
+      ...this.callerImports(module, {
+        origin: at.origin ?? originOf(path),
+        runpath: info.runtimePath,
+      }),
       env,
       'GOT.mem': gotMem,
       'GOT.func': gotFunc,
@@ -555,6 +621,28 @@ export class WasixLinker {
       call(linked.instance, '__wasix_init_tls');
     }
     return linked;
+  }
+
+  private callerImports(module: WebAssembly.Module, caller: Requester): WebAssembly.Imports {
+    const imports = this.host.hostImports(module);
+    const ns = imports.wasix_32v1;
+    const open = ns?.dlopen;
+    if (typeof open !== 'function') return imports;
+    return {
+      ...imports,
+      wasix_32v1: {
+        ...ns,
+        dlopen: (...args: number[]) => {
+          const was = this.caller;
+          this.caller = caller;
+          try {
+            return open(...args);
+          } finally {
+            this.caller = was;
+          }
+        },
+      },
+    };
   }
 
   private functionImport(name: string): WebAssembly.ImportValue {

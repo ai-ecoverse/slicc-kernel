@@ -71,6 +71,49 @@ function withDylink(bytes, needed, runpath) {
   ]);
 }
 
+test('WASIX uses dynamic string tokens in main and side dependencies, runpaths, dlopen names and the library path', async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  const base = '/node_modules/dst/bin';
+  const main = await readFile(new URL('bin/dlfork.wasm', fixture));
+  const side = await readFile(new URL('lib/libdlside.so', fixture));
+  await kernel.writeFile(
+    '/node_modules/dst/package.json',
+    JSON.stringify({
+      slicc: {
+        abi: 'wasi',
+        commands: { dst: { wasm: 'bin/run.wasm' }, needed: { wasm: 'bin/needed.wasm' } },
+      },
+    })
+  );
+  await kernel.writeFile(`${base}/run.wasm`, withDylink(main, [], ['${ORIGIN}/$LIB/$PLATFORM']));
+  await kernel.writeFile(`${base}/needed.wasm`, withDylink(main, ['$ORIGIN/boot.so'], []));
+  await kernel.writeFile(`${base}/boot.so`, side);
+  await kernel.writeFile(
+    `${base}/lib/wasm32/run.so`,
+    withDylink(side, ['${ORIGIN}/nested/$LIB/dep.so'], [])
+  );
+  await kernel.writeFile(`${base}/lib/wasm32/nested/lib/dep.so`, side);
+  await kernel.writeFile(`${base}/env/lib/wasm32/env.so`, side);
+  const lines = [];
+  for (const [cmd, name] of [
+    ['dst', 'run.so'],
+    ['dst', '${ORIGIN}/boot.so'],
+    ['dst', 'env.so'],
+    ['needed', '$ORIGIN/needed.wasm'],
+  ]) {
+    const r = await kernel.run([cmd, name], {
+      cwd: '/tmp',
+      env: { LD_LIBRARY_PATH: '/absent:$ORIGIN/env/${LIB}/${PLATFORM}' },
+    });
+    lines.push([r.status, r.stdout.split('\n')[0]]);
+  }
+  assert.deepEqual(
+    lines,
+    Array.from({ length: 4 }, () => [0, 'parent: add=47 count=42 inits=1'])
+  );
+});
+
 for (const users of ['off', 'enforce']) {
   test(`a WASIX side module reached through a symlink in another directory finds its needed libraries from the directory of the link, as $ORIGIN and as the first search entry, $ORIGIN keeps the spelling the library was found by, and a $& in it stays literal, with users ${users} (#1999)`, {
     timeout: 180_000,

@@ -2785,9 +2785,13 @@ export class Launcher {
     const [program, exeId] = await this.loaded(planned.target, env, caller);
     const libc = program.abi === 'js' ? undefined : this.libcs.get(program.module);
     if (readsEtcHostname(program, libc)) setOrDrop(env, 'HOSTNAME', own);
+    const secure =
+      req.pinned !== undefined ||
+      req.cred.ruid !== req.cred.euid ||
+      req.cred.rgid !== req.cred.egid;
     const image =
-      req.trusted && program.abi === 'wasi'
-        ? { ...program, checkedLibraries: true as const }
+      program.abi === 'wasi' && (secure || req.trusted)
+        ? { ...program, checkedLibraries: secure ? ('secure' as const) : (true as const) }
         : program;
     return { planned, env, program: image, exeId };
   }
@@ -2884,7 +2888,8 @@ export class Launcher {
     };
   }
 
-  private sealedOptions(trusted: boolean | undefined) {
+  private sealedOptions(req: StartRequest) {
+    const trusted = req.trusted || (req.program.abi === 'wasi' && req.program.checkedLibraries);
     return {
       sealed: this.sealed,
       dlAllowed: trusted ? this.sudoer.trustedThrough.bind(this.sudoer) : undefined,
@@ -3019,7 +3024,7 @@ export class Launcher {
       ...(this.owners ? { owners: true } : {}),
       ...this.sourceCheck(pid, stack.writer),
       ...linksOf(req),
-      ...this.sealedOptions(req.trusted),
+      ...this.sealedOptions(req),
       ...(scrubs ? { outputFilter: (file: OpenFile) => scrubbedAll(file, scrubs) } : {}),
       clipboard: this.clipboard,
       embedder: { broker: this.embedder, session: () => this.sessionOf(pid) },

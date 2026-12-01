@@ -45,7 +45,13 @@ import { sysfsBridge } from './wasi-sysfs.ts';
 import { MAIN_TID, ThreadExit, threadCap, WasiThreads } from './wasi-threads.ts';
 import { AsyncifyDriver, type WasiForkState } from './wasix-fork.ts';
 import { WasixHost } from './wasix-host.ts';
-import { type LinkerHost, type LinkRecord, TABLE_BASE, WasixLinker } from './wasix-linker.ts';
+import {
+  type LinkerHost,
+  type LinkRecord,
+  libraryPath,
+  TABLE_BASE,
+  WasixLinker,
+} from './wasix-linker.ts';
 import { definedFunctions, mainModule, nameFrame, sidecarNames } from './wasm-names.ts';
 import { reentered } from './wasm-reentry.ts';
 
@@ -542,8 +548,13 @@ function bindLinker(
     path: string | undefined;
   }
 ): void {
-  sync.linker.bindMain(instance, !at.thread && !at.forked);
-  if (at.path !== undefined) sync.linker.mainPath = at.path;
+  sync.linker.bindMain(
+    instance,
+    !at.thread && !at.forked,
+    host.workingDir(),
+    at.path,
+    libraryPath(host.o.env.LD_LIBRARY_PATH)
+  );
   host.linkedTls = () => sync.linker.tlsBases();
   host.linkedModules = () => sync.linker.compiled();
   if (at.forked) {
@@ -577,6 +588,7 @@ function exportedTable(instance: WebAssembly.Instance): WebAssembly.Table | unde
 export function linkerHost(host: WasiHost, imports: () => WebAssembly.Imports): LinkerHost {
   const open = (path: string) => host.o.fs.readFile(path) as Uint8Array<ArrayBuffer>;
   return {
+    secure: host.o.checkedLibraries === 'secure',
     read: (path) => {
       try {
         return open(path);
