@@ -1,14 +1,18 @@
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
 import type { FdInfo } from '../../kernel/process.ts';
-import { dotted, slashed, WasiError } from './wasi-files.ts';
+import { OFLAGS } from './wasi-abi.ts';
+import { WasiError } from './wasi-files.ts';
 import { type SpawnDirectory, WasiExit, type WasiHost } from './wasi-host.ts';
 import type { AsyncifyDriver, WasiForkState } from './wasix-fork.ts';
+
+export const ACTION_PATH_MAX = 4096;
 
 export interface SpawnFdOp {
   cmd: 'close' | 'dup2' | 'open' | 'chdir' | 'fchdir';
   fd: number;
   srcFd: number;
   path: string;
+  pathLength: number;
   oflags: number;
   rightsWrite: boolean;
   append: boolean;
@@ -38,12 +42,14 @@ function from(cwd: string, path: string): string {
   return path.startsWith('/') ? path : `${cwd}/${path}`;
 }
 
+function checkActionPath(op: SpawnFdOp): void {
+  if (op.pathLength >= ACTION_PATH_MAX) throw new WasiError('ENAMETOOLONG');
+  if (!op.path) throw new WasiError('ENOENT');
+}
+
 const O_WRONLY = 0o1;
 const O_RDWR = 0o2;
 const O_APPEND = 0o2000;
-const OFLAG_CREAT = 1;
-const OFLAG_EXCL = 4;
-const OFLAG_TRUNC = 8;
 const JOIN_NON_BLOCKING = 1;
 const JOIN_WAKE_STOPPED = 2;
 const JOIN_STOPPED = 3;
@@ -91,6 +97,7 @@ export class WasixProcess {
     let cwd: SpawnDirectory = { path: this.host.workingDir() };
     try {
       for (const op of ops) {
+        if (op.cmd === 'chdir' || op.cmd === 'open') checkActionPath(op);
         if (op.cmd === 'chdir' || op.cmd === 'fchdir') {
           const next =
             op.cmd === 'fchdir'
@@ -159,20 +166,19 @@ export class WasixProcess {
   }
 
   private openFor(op: SpawnFdOp, cwd: string): number | undefined {
-    const create = (op.oflags & OFLAG_CREAT) !== 0;
-    if (create && (slashed(op.path) || dotted(op.path))) {
-      this.host.creating(3, from(cwd, op.path), (op.oflags & OFLAG_EXCL) !== 0);
-    }
-    const path = this.host.lookup(3, from(cwd, op.path));
+    const create = (op.oflags & OFLAGS.CREAT) !== 0;
+    const exclusive = create && (op.oflags & OFLAGS.EXCL) !== 0;
+    const directory = (op.oflags & OFLAGS.DIRECTORY) !== 0;
+    const truncate = (op.oflags & OFLAGS.TRUNC) !== 0;
+    const path = this.host.spawnOpenPath(from(cwd, op.path), op.oflags, op.rightsWrite);
     if (path === '/dev/null') return undefined;
-    if (!create && !this.host.o.fs.exists(path)) {
-      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-    }
     const flags = (op.rightsWrite ? O_RDWR : 0) | (op.append ? O_APPEND : 0);
 
     return this.host.o.kernel.sys.openVfs(path, op.rightsWrite ? flags || O_WRONLY : 0, 0, {
       ...(create ? { create } : {}),
-      ...(op.oflags & OFLAG_TRUNC ? { truncate: true } : {}),
+      ...(exclusive ? { exclusive } : {}),
+      ...(directory ? { directory } : {}),
+      ...(truncate ? { truncate } : {}),
     });
   }
 
