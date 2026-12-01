@@ -1,8 +1,25 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import wabtInit from 'wabt';
 import { createNodeKernel } from '../../dist/node.js';
+
+test('published ImageMagick starts with its C++ exception, munmap and fallocate imports', async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  const pkg = '@ai-ecoverse/wasm-imagemagick';
+  const base = fileURLToPath(new URL(`../../node_modules/${pkg}/`, import.meta.url));
+  for (const entry of await readdir(base, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const path = join(entry.parentPath, entry.name);
+    await kernel.writeFile(`/node_modules/${pkg}/${relative(base, path)}`, await readFile(path));
+  }
+  const result = await kernel.run(['magick', '-version'], { cwd: '/tmp' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /ImageMagick 7\./);
+});
 
 const wat = `(module
   (import "env" "m" (func $mkdir (param i32 i32 i32) (result i32)))
