@@ -808,7 +808,7 @@ export class Sudo {
   reads(): SudoReads {
     return new SudoReads({
       real: (at) => this.real(at),
-      trusted: (at) => this.trusted(at),
+      trusted: (at) => this.trustedThrough(at),
       read: (at) => this.o.fs.readFileBuffer(at),
     });
   }

@@ -258,6 +258,40 @@ test('root-owned commands and scripts behave as before: no user-writable files i
   assert.equal(bare.stderr, 'sudo: t.sh: command not found\n');
 });
 
+test("sudo's request, timestamp and recorded rule treat root's links to a root-only command or interpreter like the direct path", async (t) => {
+  const { kernel, root, cone, policy, rules, asked, box } = await boot(t, () => 'once');
+  await policy('Defaults timestamp_type=global');
+  await kernel.writeFile('/opt/hi.sh', '#!/bin/bash\nprintf hi\n', { mode: 0o755 });
+  await kernel.writeFile('/opt/via.sh', '#!/opt/root-bash\nprintf hi\n', { mode: 0o755 });
+  const setup = await root(
+    'mkdir -p /usr/local/bin && ln -s /opt/hi.sh /usr/local/bin/hi && ln -s /bin/bash /opt/root-bash'
+  );
+  assert.equal(setup.status, 0, setup.stderr);
+  const hi = async (command) =>
+    assert.deepEqual(await cone(command), { status: 0, stdout: 'hi', stderr: '' });
+  await hi('sudo hi');
+  box.approve = () => ({ answer: 'once', timestamp: true });
+  await hi('sudo /opt/hi.sh');
+  await hi('sudo -n hi');
+  assert.equal((await cone('sudo -K')).status, 0);
+  box.approve = () => 'once';
+  await hi('sudo /opt/via.sh');
+  box.approve = () => 'always';
+  await hi('sudo hi');
+  assert.deepEqual(
+    asked.map((req) => req.path),
+    ['/opt/hi.sh', '/opt/hi.sh', '/opt/via.sh', '/opt/hi.sh']
+  );
+  for (const req of asked) {
+    assert.equal(Object.hasOwn(req, 'userWritable'), false);
+    assert.equal(Object.hasOwn(req, 'routeSha256'), false);
+  }
+  assert.equal(
+    await rules(),
+    'Defaults timestamp_type=global\nNOPASSWD cone (root) Cwd /home/cone Stdin none Cmnd /opt/hi.sh ""\n'
+  );
+});
+
 test('a real script under /usr/bin or /bin that no catalog command provides is bound like any user-writable script, and a catalog command spelled there is not hashed', async (t) => {
   const { kernel, root, cone, box, last } = await boot(t, () => 'once');
   for (const dir of ['/usr/bin', '/bin']) {
