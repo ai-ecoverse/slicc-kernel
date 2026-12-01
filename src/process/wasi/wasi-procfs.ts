@@ -30,6 +30,7 @@ import {
 import { normalize, SHARED_TTL_MS } from './wasi-files.ts';
 
 export interface ProcSource {
+  fdList?(): number[];
   procList(): ProcessListing;
   mountList(): MountLine[];
   binfmtList?(): BinfmtLine[];
@@ -111,9 +112,14 @@ export class ProcTree {
     if (!/^[1-9]\d*$/.test(top) || !this.alive(Number(top))) return undefined;
     if (leaf === 'task') return this.task(Number(top), rest);
     if (rest.length > 0) return undefined;
+    const ownFds = Number(top) === this.pid && this.source.fdList;
+    if (leaf === 'fd' && ownFds) return { kind: 'dir', names: () => ownFds().map(String) };
     if (leaf === undefined) {
       const exe = () => (this.info(Number(top))?.exe === undefined ? [] : ['exe']);
-      return { kind: 'dir', names: () => [...PID_NAMES, ...exe(), 'task'] };
+      return {
+        kind: 'dir',
+        names: () => [...PID_NAMES, ...exe(), ...(ownFds ? ['fd'] : []), 'task'],
+      };
     }
     if (leaf === 'exe') return this.exe(Number(top));
     if (!PID_NAMES.includes(leaf)) return undefined;
@@ -178,6 +184,16 @@ export class ProcTree {
     const node = this.node(this.parts(path, follow));
     if (!node) throw syncError('ENOENT', path);
     return node;
+  }
+
+  directoryLink(path: string): string | undefined {
+    const node = this.find(path, false);
+    if (node.kind === 'dir') return undefined;
+    if (node.kind === 'link') {
+      if (node.denied) throw syncError('EACCES', path);
+      if (!node.target.startsWith('/')) return node.target;
+    }
+    throw syncError('ENOTDIR', path);
   }
 
   stat(path: string, follow = true): SyncFsBridgeStat {
@@ -477,23 +493,30 @@ function routing(
   };
 }
 
-export function procfsBridge<T extends SyncFsPosixBridge>(fs: T, tree: ProcTree): T {
+export function procfsBridge<T extends SyncFsPosixBridge>(
+  fs: T,
+  tree: ProcTree,
+  state = { snapshots: new Map<number, Uint8Array>(), last: 0 }
+): T {
   const toProc = (path: string, follow: boolean) => procPath(fs, path, follow);
   const shadowing = physicalProc(fs);
   const via = routing(fs, tree, toProc, shadowing);
   const readOnly = guard(toProc, shadowing);
-  const snapshots = new Map<number, Uint8Array>();
-  let lastSnapshot = 0;
+  const { snapshots } = state;
   const snapshot = (q: string): number => {
-    lastSnapshot--;
-    snapshots.set(lastSnapshot, tree.read(q));
-    return lastSnapshot;
+    const handle = --state.last;
+    snapshots.set(handle, tree.read(q));
+    return handle;
   };
   const late = (p: string): number | undefined => {
     const q = toProc(p, true);
     return q === undefined ? undefined : snapshot(q);
   };
   const over: Partial<SyncFsPosixBridge> = {
+    ...(fs.fromDirectory && {
+      fromDirectory: (route, target) => procfsBridge(fs.fromDirectory!(route, target), tree, state),
+    }),
+    ...(fs.unscoped && { unscoped: () => procfsBridge(fs.unscoped!(), tree, state) }),
     readFile: (p: string) =>
       via(
         p,

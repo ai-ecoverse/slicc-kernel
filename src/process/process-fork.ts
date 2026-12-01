@@ -10,8 +10,6 @@ const O_CREAT = 0o100;
 const O_EXCL = 0o200;
 const O_TRUNC = 0o1000;
 
-const PLACEHOLDER_DIR = '/dev/slicc-fd';
-
 interface LiveNodeBag {
   live?: {
     orphan?: boolean;
@@ -203,8 +201,7 @@ function placeholder(
   if (entry.kind === 'socket') return streams.socketStream(access);
   if (entry.kind === 'tty') return Fs.open('/dev/tty', O_RDWR);
   if (entry.kind === 'stream' || DEVICE_KINDS.has(entry.kind)) return Fs.open('/dev/null', access);
-  Fs.mkdirTree(PLACEHOLDER_DIR);
-  return Fs.open(`${PLACEHOLDER_DIR}/${entry.fd}`, access | O_CREAT);
+  return streams.fileStream(entry.fd, access);
 }
 
 const FIFO_MODE = 0o010600;

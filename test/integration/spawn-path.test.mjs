@@ -383,6 +383,20 @@ for (const users of ['off', 'enforce']) {
       ...as,
     });
     assert.equal(virtual.stdout, 'ok\n', virtual.stderr);
+    const throughProc = await kernel.run(
+      [
+        'python3',
+        '-c',
+        [
+          'import os',
+          "os.environ['PATH'] = '/proc/../home/cone/w/a'",
+          "pid = os.posix_spawnp('prog', ['prog'], dict(os.environ))",
+          'print(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))',
+        ].join('\n'),
+      ],
+      { cwd: '/home/cone/w', ...as }
+    );
+    assert.deepEqual(throughProc, { status: 0, stdout: '5\n', stderr: '' });
     const cwd = '/home/cone/new';
     assert.equal((await kernel.run(['../../../../usr/bin/true'], { cwd, ...as })).status, 0);
     assert.equal((await kernel.run(['test', '-d', cwd], as)).status, 0);

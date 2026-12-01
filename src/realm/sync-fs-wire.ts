@@ -42,8 +42,17 @@ export const HOLD_CREATED = 16;
 
 export type SyncFsOp = (typeof SYNC_FS_OPS)[number];
 
+export interface DirectoryRoute {
+  fd: number;
+  root: string;
+  id: string;
+  path: string;
+}
+
 export interface SyncFsRequest {
   token: string;
+  directory?: DirectoryRoute;
+  targetDirectory?: DirectoryRoute;
   op: SyncFsOp;
   path: string;
   body?: Uint8Array;
@@ -151,6 +160,8 @@ export type ChownArgs = [
 ];
 
 export interface SyncFsPosixBridge {
+  fromDirectory?(route: DirectoryRoute | undefined, target?: DirectoryRoute): SyncFsPosixBridge;
+  unscoped?(): SyncFsPosixBridge;
   changes?: ChangeView;
   pinned?(handle: number): SyncFsFileIo;
   kept?(handle: number): boolean;
@@ -204,6 +215,27 @@ export interface SyncFsPosixBridge {
 export interface SyncFsRenames {
   now: number;
   renames: Array<[string, string]>;
+}
+
+export function withWriteHold<T>(
+  fs: SyncFsPosixBridge,
+  path: string,
+  st: SyncFsBridgeStat,
+  run: (io: SyncFsFileIo, real: string) => T
+): T {
+  if (st.readonly) throw syncError('EROFS', path);
+  if (!fs.hold) {
+    if (fs.owners) fs.access?.(path, 2, 'open');
+    return run(fs, path);
+  }
+  const handle = fs.hold(path, true, true, undefined, HOLD_WRITE, { gen: st.gen, ino: st.ino });
+  try {
+    return handle === undefined
+      ? run(fs, path)
+      : run(fs.pinned?.(handle) ?? fs, fs.heldReal?.(handle) ?? path);
+  } finally {
+    fs.hold(path, false, true, handle);
+  }
 }
 
 export function syncError(code: string, label: string): Error & { code: string } {

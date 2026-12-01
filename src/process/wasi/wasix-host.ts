@@ -249,9 +249,7 @@ export class WasixHost {
         return E.SUCCESS;
       },
       chdir: (ptr: number, len: number) => {
-        const path = host.fds.resolve(3, host.readPath(3, ptr, len, undefined, true));
-        if (!host.o.fs.stat(path).isDirectory) throw new WasiError('ENOTDIR');
-        host.fds.chdir(path);
+        host.chdir(mem.path(ptr, len, true));
       },
     };
   }

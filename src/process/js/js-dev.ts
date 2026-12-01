@@ -103,6 +103,22 @@ function serialNode(abs: string, nodes: DeviceNodeInfo[]): DevNode | undefined {
   return undefined;
 }
 
+export function execDevDirectory(
+  path: string,
+  nodes: () => DeviceNodeInfo[],
+  pts: () => number[]
+): string | undefined {
+  if (path === '/dev/fd') return SELF_FD;
+  if (path === '/dev/pts') return undefined;
+  const n = /^\/dev\/pts\/(\d+)$/.exec(path)?.[1];
+  if (n !== undefined && pts().includes(Number(n))) throw new JsCallError('ENOTDIR', path);
+  const serial = serialNode(path, nodes());
+  if (serial?.kind === 'dir') return undefined;
+  if (serial?.kind === 'devlink') return serial.target;
+  if (serial) throw new JsCallError('ENOTDIR', path);
+  return missing(path);
+}
+
 function* deviceNodes(): DevStep<DeviceNodeInfo[]> {
   return (yield { op: 'fd-dev-nodes' }) as DeviceNodeInfo[];
 }
@@ -339,15 +355,15 @@ function* aliasOf(
 ): DevStep<Omit<DevOpened, 'read' | 'write'>> {
   const info = yield* fdInfo(fd, abs);
   const file = info.kind === 'file';
+  const wantWrite = o.write === true || o.append === true || o.truncate === true;
   if (file) {
     const at = (yield { op: 'fd-vfs-stat', fd }) as { path: string; size: number; orphan?: true };
     if (!at.orphan)
       return { fd: (yield openRequest(at.path, { ...o, create: false })) as number, file };
-    const wantWrite = o.write === true || o.append === true || o.truncate === true;
     if (wantWrite && info.access === 'read') throw new JsCallError('EBADF', abs);
     if (!wantWrite && info.access === 'write') throw new JsCallError('EBADF', abs);
   }
-  const copy = (yield { op: 'fd-dup', fd, min: 3 }) as number;
+  const copy = (yield { op: 'fd-reopen', fd, write: wantWrite }) as number;
   if (file && o.truncate) {
     try {
       yield { op: 'fd-resize', fd: copy, size: 0 };

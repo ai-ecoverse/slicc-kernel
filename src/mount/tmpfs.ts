@@ -197,6 +197,7 @@ export function tmpfs(): FilesystemHandlers {
       const node = source.dir.children.get(source.name);
       if (!node) throw fsError('ENOENT', from);
       const target = parent(to);
+      if (from.endsWith('/') && node.kind !== 'directory') throw fsError('ENOTDIR', from);
       const replaced = target.dir.children.get(target.name);
       if (replaced === node) return;
       if (

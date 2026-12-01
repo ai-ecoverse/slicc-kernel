@@ -181,6 +181,13 @@ export class SysTree {
     return { at, entry: entries.get(at) as Entry };
   }
 
+  directoryLink(path: string): string | undefined {
+    const { entry } = this.find(path, false);
+    if (entry.kind === 'link') return entry.target;
+    if (entry.kind !== 'dir') throw sysError('ENOTDIR', path);
+    return undefined;
+  }
+
   resolve(path: string, follow = true): string {
     return this.find(path, follow).at;
   }
