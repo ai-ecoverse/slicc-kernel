@@ -16,7 +16,9 @@ const RENAMES = FOREIGN + 1;
 const HELD = RENAMES + 1;
 const HELD_SLOTS = 1024;
 
-export const CHANGES_BYTES = (HELD + HELD_SLOTS) * 4;
+const MOVES = HELD + HELD_SLOTS;
+const MOVE_COUNT = 64;
+export const CHANGES_BYTES = (MOVES + MOVE_COUNT * 2) * 4;
 
 function heldSlot(path: string): number {
   return HELD + (changeHash(normal(path)) & (HELD_SLOTS - 1));
@@ -70,8 +72,14 @@ export class FileChanges {
     }
   }
 
-  renamed(): number {
+  renamed(from?: string): number {
     const seq = (Atomics.add(this.view, RENAMES, 1) + 1) | 0;
+    if (this.view.length >= CHANGES_BYTES / 4) {
+      const at = MOVES + (seq & (MOVE_COUNT - 1)) * 2;
+      Atomics.store(this.view, at, 0);
+      Atomics.store(this.view, at + 1, from === undefined ? 0 : changeHash(from));
+      Atomics.store(this.view, at, seq);
+    }
     Atomics.notify(this.view, RENAMES);
     return seq;
   }
@@ -112,6 +120,24 @@ export class ChangeView {
 
   renames(): number {
     return this.view.length > RENAMES ? Atomics.load(this.view, RENAMES) : 0;
+  }
+
+  movedSince(seen: number, now: number, path: string): boolean {
+    const count = (now - seen) >>> 0;
+    if (count > MOVE_COUNT || this.view.length < CHANGES_BYTES / 4) return true;
+    const names = new Set<number>();
+    for (let prefix = path; ; prefix = prefix.slice(0, prefix.lastIndexOf('/')) || '/') {
+      names.add(changeHash(prefix));
+      if (prefix === '/') break;
+    }
+    for (let i = 1; i <= count; i++) {
+      const seq = (seen + i) | 0;
+      const at = MOVES + (seq & (MOVE_COUNT - 1)) * 2;
+      if (Atomics.load(this.view, at) !== seq) return true;
+      const hash = Atomics.load(this.view, at + 1);
+      if (!hash || names.has(hash) || Atomics.load(this.view, at) !== seq) return true;
+    }
+    return false;
   }
 
   awaitRename(seen: number, ms: number): number {

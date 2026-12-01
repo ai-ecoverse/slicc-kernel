@@ -1,6 +1,8 @@
+import { fsError } from '../fs/types.ts';
 import type { HeldCwdInit } from './protocol.ts';
 
 export const CWD_SLOTS = 1024;
+export const DIRECTORY_RETRIES = 40;
 
 export const UNTRACKED = CWD_SLOTS - 1;
 
@@ -14,6 +16,7 @@ export interface CwdAnswer {
   gen: number;
   alive: boolean;
   slot?: number;
+  path?: string;
 }
 
 interface Held {
@@ -29,11 +32,24 @@ export type InodeOf = (path: string) => Promise<string | number | undefined>;
 const under = (path: string, changed: string): boolean =>
   changed === '/' || path === changed || path.startsWith(`${changed}/`);
 
+export interface HeldDirectory {
+  meta: { dir: string };
+  id: string;
+  current(): Promise<string>;
+}
+
+export type TrackDirectory = (meta: { dir: string }) => () => void;
+
+function relocated(path: string, from: string, to: string): string {
+  return under(path, from) ? to + path.slice(from.length) : path;
+}
+
 export class CwdTable {
   readonly sab = new SharedArrayBuffer(CWD_SLOTS * 4);
   private readonly view = new Int32Array(this.sab);
   private readonly held = new Map<number, Held>();
   private readonly free: number[] = [];
+  private readonly directories = new Set<{ dir: string }>();
   private next = 0;
   checks = 0;
   private readonly inodeOf: InodeOf;
@@ -42,10 +58,12 @@ export class CwdTable {
     this.inodeOf = inodeOf;
   }
 
-  async hold(path: string, from?: number): Promise<number> {
-    const shared = from === undefined ? undefined : this.held.get(from);
-    if (shared && shared.path === path) return this.share(from);
+  async hold(path: string): Promise<number> {
     const ino = await this.inodeOf(path).catch(() => undefined);
+    return this.holdKnown(path, ino);
+  }
+
+  holdKnown(path: string, ino: Held['ino']): number {
     const slot = this.free.pop() ?? (this.next < UNTRACKED ? this.next++ : UNTRACKED);
     if (slot === UNTRACKED) return slot;
     this.held.set(slot, {
@@ -73,6 +91,11 @@ export class CwdTable {
     this.free.push(slot as number);
   }
 
+  pathOf(slot: number | undefined): string | undefined {
+    const held = slot === undefined ? undefined : this.held.get(slot);
+    return held && !held.dead ? held.path : undefined;
+  }
+
   stateOf(slot: number): { seen: number; dead: boolean } {
     const held = this.held.get(slot);
     return { seen: held?.verified ?? Atomics.load(this.view, slot), dead: held?.dead === true };
@@ -88,17 +111,36 @@ export class CwdTable {
     }
   }
 
+  trackDirectory(meta: { dir: string }): () => void {
+    this.directories.add(meta);
+    return () => void this.directories.delete(meta);
+  }
+
+  renamed(from: string, to: string): void {
+    for (const meta of this.directories) meta.dir = relocated(meta.dir, from, to);
+    for (const [slot, held] of this.held) {
+      const moved = relocated(held.path, from, to);
+      if (held.dead || moved === held.path) continue;
+      held.path = moved;
+      Atomics.add(this.view, slot, 1);
+    }
+  }
+
   async check(slot: number): Promise<CwdAnswer> {
     this.checks++;
-    const gen = Atomics.load(this.view, slot);
     const held = this.held.get(slot);
-    if (!held) return { gen, alive: true };
-    if (!held.dead) {
+    for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
+      const gen = Atomics.load(this.view, slot);
+      if (!held) return { gen, alive: slot === UNTRACKED };
+      if (held.dead) return { gen, alive: false };
       const ino = await this.inodeOf(held.path).catch(() => null);
+      if (this.held.get(slot) !== held) throw fsError('EAGAIN', 'working directory changed');
+      if (gen !== Atomics.load(this.view, slot)) continue;
       held.dead = ino === null || (held.ino !== undefined && ino !== held.ino);
       held.verified = gen;
+      return held.dead ? { gen, alive: false } : { gen, alive: true, path: held.path };
     }
-    return { gen, alive: !held.dead };
+    throw fsError('EAGAIN', 'working directory changed');
   }
 }
 
@@ -136,9 +178,14 @@ export class HeldCwd {
   private follow(): boolean {
     const answer = this.ask();
     if (answer.slot !== undefined) this.slot = answer.slot;
+    if (answer.path !== undefined) this.at = answer.path;
     this.seen = answer.gen;
     this.dead = !answer.alive;
     return answer.alive;
+  }
+
+  get path(): string | undefined {
+    return this.at;
   }
 
   alive(path?: string): boolean {
@@ -157,6 +204,7 @@ export class HeldCwd {
 }
 
 export interface HeldOptions {
+  trackDirectory?: TrackDirectory;
   cwds?: SharedArrayBuffer;
   cwdSlot?: number;
   cwdState?: { seen: number; dead: boolean };
@@ -170,9 +218,15 @@ export function heldInit(o: HeldOptions): { held?: HeldCwdInit } {
   return { held: { sab: o.cwds, slot: o.cwdSlot, ...state } };
 }
 
-export function heldHooks(o: HeldOptions): Pick<HeldOptions, 'cwdCheck' | 'cwdChdir'> {
+export function heldHooks(
+  o: HeldOptions
+): Pick<HeldOptions, 'cwdCheck' | 'cwdChdir' | 'trackDirectory'> {
   if (!o.cwdCheck || !o.cwdChdir) return {};
-  return { cwdCheck: o.cwdCheck, cwdChdir: o.cwdChdir };
+  return {
+    cwdCheck: o.cwdCheck,
+    cwdChdir: o.cwdChdir,
+    ...(o.trackDirectory && { trackDirectory: o.trackDirectory }),
+  };
 }
 
 export function inheritedCwd(chdir: boolean | undefined, parent: number | undefined) {

@@ -5,8 +5,11 @@ export const DELETED = ' (deleted)';
 export const relativeHere = (path: string): boolean =>
   !path.startsWith('/') && path.split('/')[0] !== '..';
 
-export const cwdFor = (cwd: string, held: HeldCwd | undefined, path: string): string =>
-  held && relativeHere(path) && !held.alive() ? `${cwd}${DELETED}` : cwd;
+export function cwdFor(cwd: string, held: HeldCwd | undefined, path: string): string {
+  if (!held || path.startsWith('/')) return cwd;
+  if (!held.alive()) return relativeHere(path) ? `${cwd}${DELETED}` : cwd;
+  return held.path ?? cwd;
+}
 
 export interface HeldCwdFs {
   chdir?(path: string): void;
@@ -22,12 +25,16 @@ export function holdingCwd(
 ): void {
   const { chdir, cwd } = Fs;
   if (!chdir || !cwd) return;
-  Fs.sliccHeldCwd = () => cwd.call(Fs);
-  Fs.sliccCwdGone = () => !held.alive();
-  Fs.cwd = () => {
+  const current = (): string => {
     const path = cwd.call(Fs);
-    return held.alive() ? path : `${path}${DELETED}`;
+    const renamed = held.path;
+    if (renamed === undefined || renamed === path) return path;
+    chdir.call(Fs, renamed);
+    return cwd.call(Fs);
   };
+  Fs.sliccHeldCwd = () => (held.alive() ? current() : cwd.call(Fs));
+  Fs.sliccCwdGone = () => !held.alive();
+  Fs.cwd = () => (held.alive() ? current() : `${cwd.call(Fs)}${DELETED}`);
   Fs.chdir = (path: string) => {
     chdir.call(Fs, path);
     held.moved(chdirred(cwd.call(Fs)));

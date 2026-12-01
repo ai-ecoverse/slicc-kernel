@@ -1,5 +1,7 @@
+import { sticky, W_OK } from '../../fs/access.ts';
 import { inDevTree } from '../../fs/dev-removal.ts';
 import { physicalLeaf, physicalPath } from '../../fs/physical-path.ts';
+import { parentOf } from '../../fs/walk.ts';
 import { localCpuNanos } from '../../kernel/cpu-clock.ts';
 import { type Cred, type CredChange, MAX_GROUPS } from '../../kernel/cred.ts';
 import { DEVICE_NAME, type DeviceMetaChange } from '../../kernel/devices.ts';
@@ -7,6 +9,7 @@ import type { DeviceMeta, KernelFdKind } from '../../kernel/fd-table.ts';
 import type { HeldCwd } from '../../kernel/held-cwd.ts';
 import type { FdInfo } from '../../kernel/process.ts';
 import { KERNEL_SIGINFO, SIG, type SigInfo } from '../../kernel/signals.ts';
+import type { SpawnAttributes } from '../../kernel/spawn-setup.ts';
 import type { SyncFsBridgeStat, SyncFsPosixBridge } from '../../realm/sync-fs-wire.ts';
 import { devFdStat, devMeta, devStat, devSync, inDev } from '../js/js-dev.ts';
 import type { LockHeld } from '../process-locks.ts';
@@ -74,6 +77,7 @@ export class WasiExit extends Error {
 }
 
 export interface WasiHostOptions {
+  checkedLibraries?: boolean | undefined;
   args: readonly string[];
   env: Readonly<Record<string, string>>;
   cwd: string;
@@ -182,8 +186,14 @@ interface Positional {
   truncate(size: number): void;
 }
 
+export interface SpawnDirectory {
+  path: string;
+  fd?: number;
+}
+
 interface Filestat {
   filetype: number;
+  id?: string;
   size: bigint;
   ino: bigint;
   nlink?: bigint;
@@ -217,6 +227,7 @@ function filetypeOf(s: SyncFsBridgeStat | null | undefined): number {
 function filestatOf(path: string, s: SyncFsBridgeStat): Filestat {
   return {
     filetype: filetypeOf(s),
+    ...(s.isDirectory && s.ino !== undefined ? { id: `${s.dev ?? 0}:${s.ino}` } : {}),
     size: BigInt(s.size),
     ino: s.ino !== undefined ? BigInt(s.ino) : pathInode(path),
     ...(s.nlink !== undefined ? { nlink: BigInt(s.nlink) } : {}),
@@ -282,6 +293,8 @@ export class WasiHost {
   sigmask: WasiSigmask | undefined;
 
   tid = 1;
+
+  spawnSetup?: (attrs: SpawnAttributes, cwd: string) => { host: WasiHost; close(): void };
 
   linkedTls: (() => Array<[number, number]>) | undefined;
 
@@ -354,7 +367,7 @@ export class WasiHost {
     return this.looked(this.fds.resolve(dirfd, written, kind), written, kind);
   }
 
-  private looked(path: string, raw: string, kind?: SearchKind): string {
+  looked(path: string, raw: string, kind?: SearchKind): string {
     const node = this.lookupNode(path, raw, kind);
     return typeof node === 'string' ? node : physical(this.o.fs, this.refPath(node), true, kind);
   }
@@ -417,9 +430,10 @@ export class WasiHost {
     return ref;
   }
 
-  enterPath(cwd: string, raw: string): string {
+  enterPath(cwd: string, raw: string): SpawnDirectory {
     if (!raw) throw new WasiError('ENOENT');
-    const path = this.fds.resolve(3, raw.startsWith('/') ? raw : `${cwd}/${raw}`);
+    const joined = raw.startsWith('/') ? raw : `${cwd}/${raw}`;
+    const path = this.actionPath(joined);
     const alias = this.fdAlias(path);
     if (alias) {
       try {
@@ -432,13 +446,15 @@ export class WasiHost {
     return this.searchDirectory(this.looked(path, raw));
   }
 
-  enterFd(fd: number): string {
+  enterFd(fd: number): SpawnDirectory {
     const e = this.fds.get(fd);
     if (e.type === 'dir') {
-      if (this.o.fs.owners) {
-        const dir = this.o.kernel.call({ op: 'fd-search-dir', fd }) as string | null;
-        if (dir !== null) return dir;
-      }
+      const dir = this.o.kernel.call({
+        op: 'fd-search-dir',
+        fd,
+        hold: true,
+      }) as SpawnDirectory | null;
+      if (dir !== null) return dir;
       return this.searchDirectory(e.path);
     }
     const path = e.type === 'kernel' && this.fds.kind(fd, e) === 'file' && this.kernelStat(fd).path;
@@ -446,11 +462,55 @@ export class WasiHost {
     return this.searchDirectory(path);
   }
 
-  private searchDirectory(path: string): string {
-    if (this.pathFilestat(path, LOOKUP_SYMLINK_FOLLOW).filetype !== FILETYPE.DIRECTORY)
-      throw new WasiError('ENOTDIR');
+  private actionPath(joined: string, create = false, exclusive = false): string {
+    if (!joined.split('/').includes('..')) return this.fds.resolve(3, joined);
+    return physical(
+      this.o.fs,
+      joined,
+      true,
+      'eaccess',
+      (rest) =>
+        this.fdAlias(rest) !== undefined ||
+        this.synthetic(rest) ||
+        (kernelDev(rest) && this.devChar(rest, true)),
+      exclusive ? 'entry' : create ? 'create' : 'follow'
+    );
+  }
+
+  spawnOpenPath(raw: string, oflags: number, write: boolean): string {
+    const create = (oflags & OFLAGS.CREAT) !== 0;
+    const exclusive = create && (oflags & OFLAGS.EXCL) !== 0;
+    const directory = (oflags & OFLAGS.DIRECTORY) !== 0;
+    if (create && directory) throw new WasiError('EINVAL');
+    if (create && (dotted(raw) || slashed(raw))) {
+      const dir = dirOf(raw);
+      return this.createsIn(this.looked(this.actionPath(dir), dir), exclusive && dotted(raw));
+    }
+    const path = this.looked(this.actionPath(raw, create, exclusive), raw);
+    let kind: number;
+    try {
+      kind = this.pathFilestat(path, exclusive ? 0 : LOOKUP_SYMLINK_FOLLOW).filetype;
+    } catch (e) {
+      if (!create || (e as { code?: string }).code !== 'ENOENT') throw e;
+      return path;
+    }
+    if (exclusive) throw new WasiError('EEXIST');
+    if (directory && kind !== FILETYPE.DIRECTORY) throw new WasiError('ENOTDIR');
+    if (kind === FILETYPE.DIRECTORY && (create || write || oflags & OFLAGS.TRUNC))
+      throw new WasiError('EISDIR');
+    return path;
+  }
+
+  private searchDirectory(path: string): SpawnDirectory {
+    const st = this.pathFilestat(path, LOOKUP_SYMLINK_FOLLOW);
+    if (st.filetype !== FILETYPE.DIRECTORY) throw new WasiError('ENOTDIR');
     if (this.o.fs.owners) this.o.fs.access?.(path, X_OK, 'eaccess');
-    return physicalPath(this.o.fs, path);
+    const real = physicalPath(this.o.fs, path);
+    const fd =
+      st.id === undefined
+        ? null
+        : (this.o.kernel.call({ op: 'fd-hold-dir', path: real, id: st.id }) as number | null);
+    return fd === null ? { path: real } : { path: real, fd };
   }
 
   private undotted(path: string, raw: string, dot: string, dotdot = dot): string {
@@ -464,6 +524,30 @@ export class WasiHost {
     return this.createsIn(this.lookup(dirfd, dirOf(raw)), exclusive && dotted(raw));
   }
 
+  private removeDirectory(path: string): void {
+    const fs = this.o.fs;
+    if (!inDevTree(path)) {
+      const entry = fs.lstat(path);
+      if (this.fds.preopened(path, entry)) {
+        if (fs.owners) {
+          const parent = parentOf(path);
+          fs.access?.(parent, W_OK | X_OK, 'eaccess');
+          const dir = fs.stat(parent);
+          if (
+            !sticky(
+              this.creds.get(),
+              { uid: dir.uid ?? 0, gid: dir.gid ?? 0, mode: dir.mode ?? 0 },
+              { uid: entry.uid ?? 0, gid: entry.gid ?? 0 }
+            )
+          )
+            throw new WasiError('EPERM');
+        }
+        throw new WasiError('EBUSY');
+      }
+    }
+    fs.rmdir(path);
+  }
+
   private createsIn(dir: string, there = false): never {
     if (this.o.fs.owners) this.o.fs.access?.(dir, X_OK, 'eaccess');
     throw new WasiError(there ? 'EEXIST' : 'EISDIR');
@@ -471,7 +555,7 @@ export class WasiHost {
 
   private parentsOf(dirfd: number, path: string, raw: string): void {
     if (dotted(raw)) this.looked(path, raw);
-    else this.lookup(dirfd, dirOf(raw));
+    else this.lookup(dirfd, `${dirOf(raw)}.`);
   }
 
   private slashedName(path: string): never {
@@ -1216,7 +1300,7 @@ export class WasiHost {
         this.created(path, 0o777);
       },
       path_remove_directory: (dirfd: number, p: number, l: number) =>
-        void o.fs.rmdir(named(dirfd, p, l, 'EINVAL', 'ENOTEMPTY')[0]),
+        void this.removeDirectory(named(dirfd, p, l, 'EINVAL', 'ENOTEMPTY')[0]),
       path_unlink_file: (dirfd: number, p: number, l: number) => {
         const [path, dir] = named(dirfd, p, l, 'EISDIR');
         if (inDevTree(path)) return void o.fs.unlink(path);
@@ -1852,9 +1936,12 @@ export class WasiHost {
     const e = ref.entry;
     if (e.type === 'file') e.file.flush();
     if (e.type === 'file' || e.type === 'dir') this.setTimes(this.refPath(ref), atim, mtim, flags);
-    else if (this.serialFd(ref)) {
+    else if (ref.kind === 'file' || this.serialFd(ref)) {
+      if ((flags & TIMES) === 0) return;
+      const { sys } = this.o.kernel;
+      if (!sys.fdUtimes) throw new WasiError('ENOSYS');
       const { atimeMs, mtimeMs, now } = timesChange(atim, mtim, flags);
-      this.o.kernel.sys.fdUtimes?.(ref.fd, atimeMs, mtimeMs, now);
+      sys.fdUtimes(ref.fd, atimeMs, mtimeMs, now && atimeMs !== null && mtimeMs !== null);
     }
   }
 

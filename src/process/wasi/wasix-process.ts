@@ -1,15 +1,22 @@
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
-import type { SpawnFdOp } from '../../kernel/spawn-actions.ts';
-import type { BlockedMask } from '../../realm/sync-sab-wire.ts';
-import { dotted, slashed } from './wasi-files.ts';
-import { WasiExit, type WasiHost } from './wasi-host.ts';
+import type { FdInfo } from '../../kernel/process.ts';
+import type { SpawnAttributes } from '../../kernel/spawn-setup.ts';
+import { OFLAGS } from './wasi-abi.ts';
+import { WasiError } from './wasi-files.ts';
+import { type SpawnDirectory, WasiExit, type WasiHost } from './wasi-host.ts';
 import type { AsyncifyDriver, WasiForkState } from './wasix-fork.ts';
 
-export interface SpawnAttributes {
-  resetIds?: true;
-  pgid?: number;
-  session?: true;
-  blocked?: BlockedMask;
+export const ACTION_PATH_MAX = 4096;
+
+export interface SpawnFdOp {
+  cmd: 'close' | 'dup2' | 'open' | 'chdir' | 'fchdir';
+  fd: number;
+  srcFd: number;
+  path: string;
+  pathLength: number;
+  oflags: number;
+  rightsWrite: boolean;
+  append: boolean;
 }
 
 export interface ChildRequest {
@@ -38,12 +45,14 @@ function from(cwd: string, path: string): string {
   return path.startsWith('/') ? path : `${cwd}/${path}`;
 }
 
+function checkActionPath(op: SpawnFdOp): void {
+  if (op.pathLength >= ACTION_PATH_MAX) throw new WasiError('ENAMETOOLONG');
+  if (!op.path) throw new WasiError('ENOENT');
+}
+
 const O_WRONLY = 0o1;
 const O_RDWR = 0o2;
 const O_APPEND = 0o2000;
-const OFLAG_CREAT = 1;
-const OFLAG_EXCL = 4;
-const OFLAG_TRUNC = 8;
 const JOIN_NON_BLOCKING = 1;
 const JOIN_WAKE_STOPPED = 2;
 const JOIN_STOPPED = 3;
@@ -70,32 +79,16 @@ export class WasixProcess {
     return { ...this.host.o.env, PWD: this.host.workingDir() };
   }
 
-  private locate(name: string, search: boolean, path: string): string {
-    const cwd = this.host.workingDir();
-    if (name.includes('/')) return this.host.lookup(3, from(cwd, name));
-    if (!search) return name;
-    for (const dir of path.split(':')) {
-      if (!dir) continue;
-      const candidate = this.candidate(from(cwd, `${dir}/${name}`));
-      if (candidate !== undefined) return candidate;
-    }
-    return name;
-  }
-
-  private candidate(path: string): string | undefined {
-    try {
-      const at = this.host.fds.resolve(3, path);
-      return this.host.o.fs.exists(at) ? at : undefined;
-    } catch (e) {
-      if (typeof (e as { code?: unknown } | null)?.code !== 'string') throw e;
-      return undefined;
-    }
+  private located(req: ChildRequest, cwd: string): { file: string; search: string | false } {
+    if (req.name === '') throw new WasiError('ENOENT');
+    const file = req.name.includes('/') ? this.host.lookup(3, from(cwd, req.name)) : req.name;
+    return { file, search: req.search ? req.path : false };
   }
 
   private childFds(ops: readonly SpawnFdOp[]): {
     stdio: ChildStdio[];
     inherit: InheritedSlot[];
-    cwd: string;
+    cwd: SpawnDirectory;
     opened: number[];
   } {
     const { fds } = this.host;
@@ -104,10 +97,21 @@ export class WasixProcess {
 
     const nulls = new Set<number>();
     const opened: number[] = [];
-    let cwd = this.host.workingDir();
+    let cwd: SpawnDirectory = { path: this.host.workingDir() };
     try {
-      for (const op of ops) cwd = this.applyFdOp(op, { map, nulls, opened }, cwd);
+      for (const op of ops) {
+        if (op.cmd === 'chdir' || op.cmd === 'open') checkActionPath(op);
+        if (op.cmd === 'chdir' || op.cmd === 'fchdir') {
+          const next =
+            op.cmd === 'fchdir'
+              ? this.host.enterFd(op.fd)
+              : this.host.enterPath(this.fromDir(cwd, op.path), op.path);
+          if (cwd.fd !== undefined) this.host.o.kernel.sys.close(cwd.fd);
+          cwd = next;
+        } else this.applyFdOp(op, { map, nulls, opened }, cwd);
+      }
     } catch (e) {
+      if (cwd.fd !== undefined) this.host.o.kernel.sys.close(cwd.fd);
       for (const kfd of opened) this.host.o.kernel.sys.close(kfd);
       throw e;
     }
@@ -119,14 +123,24 @@ export class WasixProcess {
       ...[...map].filter(([fd]) => fd > 2).map(([fd, kernel]) => ({ fd, kernel })),
       ...[...nulls].filter((fd) => fd > 2).map((fd) => ({ fd, device: 'null' as const })),
     ];
+    if (cwd.fd !== undefined) opened.push(cwd.fd);
     return { stdio, inherit, cwd, opened };
+  }
+
+  private fromDir(cwd: SpawnDirectory, path: string): string {
+    if (cwd.fd !== undefined && !path.startsWith('/')) {
+      const { meta } = this.call({ op: 'fd-info', fd: cwd.fd }) as FdInfo;
+      if (!meta || !('dir' in meta)) throw Object.assign(new Error('EBADF'), { code: 'EBADF' });
+      return meta.dir;
+    }
+    return cwd.path;
   }
 
   private applyFdOp(
     op: SpawnFdOp,
     slots: { map: Map<number, number>; nulls: Set<number>; opened: number[] },
-    cwd: string
-  ): string {
+    cwd: SpawnDirectory
+  ): void {
     const { map, nulls, opened } = slots;
     const { fds } = this.host;
     const point = (fd: number, kfd: number | undefined) => {
@@ -148,68 +162,60 @@ export class WasixProcess {
       if (src === undefined) throw Object.assign(new Error('EBADF'), { code: 'EBADF' });
       point(op.fd, src);
     } else if (op.cmd === 'open') {
-      const kfd = this.openFor(op, cwd);
+      const kfd = this.openFor(op, this.fromDir(cwd, op.path));
       if (kfd !== undefined) opened.push(kfd);
       point(op.fd, kfd);
-    } else if (op.cmd === 'chdir') return this.host.enterPath(cwd, op.path);
-    else return this.host.enterFd(op.fd);
-    return cwd;
+    }
   }
 
   private openFor(op: SpawnFdOp, cwd: string): number | undefined {
-    const create = (op.oflags & OFLAG_CREAT) !== 0;
-    if (create && (slashed(op.path) || dotted(op.path))) {
-      this.host.creating(3, from(cwd, op.path), (op.oflags & OFLAG_EXCL) !== 0);
-    }
-    const path = this.host.lookup(3, from(cwd, op.path));
+    const create = (op.oflags & OFLAGS.CREAT) !== 0;
+    const exclusive = create && (op.oflags & OFLAGS.EXCL) !== 0;
+    const directory = (op.oflags & OFLAGS.DIRECTORY) !== 0;
+    const truncate = (op.oflags & OFLAGS.TRUNC) !== 0;
+    const path = this.host.spawnOpenPath(from(cwd, op.path), op.oflags, op.rightsWrite);
     if (path === '/dev/null') return undefined;
-    if (!create && !this.host.o.fs.exists(path)) {
-      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-    }
     const flags = (op.rightsWrite ? O_RDWR : 0) | (op.append ? O_APPEND : 0);
 
     return this.host.o.kernel.sys.openVfs(path, op.rightsWrite ? flags || O_WRONLY : 0, 0, {
       ...(create ? { create } : {}),
-      ...(op.oflags & OFLAG_TRUNC ? { truncate: true } : {}),
+      ...(exclusive ? { exclusive } : {}),
+      ...(directory ? { directory } : {}),
+      ...(truncate ? { truncate } : {}),
     });
   }
 
   spawn(req: ChildRequest, exec = false): number {
-    const ops = req.ops ?? [];
-    const common = {
-      op: 'proc-spawn' as const,
-      argv: req.argv.length > 0 ? req.argv : [req.name],
-      env: req.env ?? this.environment(),
-      ...(req.search ? {} : { search: false as const }),
-      ...(req.dispositions ? { dispositions: req.dispositions } : {}),
-    };
-    if (req.attrs) {
-      this.host.fds.promoteFiles();
-      const keep = [...this.host.fds.inheritable().keys()];
-      const spawn = {
-        ...common,
-        ...req.attrs,
-        file: req.name,
-        cwd: this.host.workingDir(),
-        actions: { ops, keep, path: req.path },
-        stdio: [],
-      };
-      try {
-        return this.call(spawn) as number;
-      } finally {
-        this.host.o.fs.invalidate?.();
-      }
+    if (!req.attrs) return this.runSpawn(req, exec);
+    if (!this.host.spawnSetup) throw new WasiError('ENOSYS');
+    this.host.fds.promoteFiles();
+    const setup = this.host.spawnSetup(req.attrs, this.host.workingDir());
+    try {
+      setup.host.fds.copyForSpawn(this.host.fds);
+      const child = new WasixProcess(setup.host, this.driver, this.inThread);
+      return child.runSpawn(req, false);
+    } finally {
+      setup.close();
+      this.host.o.fs.invalidate?.();
     }
+  }
+
+  private runSpawn(req: ChildRequest, exec: boolean): number {
+    const ops = req.ops ?? [];
     const { stdio, inherit, cwd, opened } = this.childFds(ops);
     const moved = ops.some((op) => op.cmd === 'chdir' || op.cmd === 'fchdir');
     try {
       const spawn = {
-        ...common,
-        file: this.locate(req.name, req.search, req.path),
-        cwd,
+        op: 'proc-spawn' as const,
+        ...this.located(req, cwd.path),
+        argv: req.argv.length > 0 ? req.argv : [req.name],
+        env: req.env ?? this.environment(),
+        cwd: cwd.path,
+        ...(cwd.fd !== undefined ? { dirfd: cwd.fd } : {}),
         ...(moved ? { chdir: true as const } : {}),
         stdio,
         inherit,
+        ...(req.dispositions ? { dispositions: req.dispositions } : {}),
         ...(exec ? { exec } : {}),
         ...this.restart(),
       };

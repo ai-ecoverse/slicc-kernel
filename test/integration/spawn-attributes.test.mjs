@@ -16,6 +16,7 @@ const report = [
   '    usr1=signal.getsignal(signal.SIGUSR1) == signal.SIG_IGN)))',
 ].join('\n');
 
+const spawnerImage = new URL('./fixtures/spawnattrs/bin/spawnattrs.wasm', import.meta.url);
 let kernel;
 let uid;
 
@@ -34,11 +35,7 @@ before(async () => {
   }
   ({ uid } = await kernel.users.add({ name: 'cone' }));
   await kernel.writeFile('/tmp/report.py', report);
-  await kernel.writeFile(
-    '/tmp/spawnattrs.wasm',
-    await readFile(new URL('./fixtures/spawnattrs/bin/spawnattrs.wasm', import.meta.url)),
-    { mode: 0o755 }
-  );
+  await kernel.writeFile('/tmp/spawnattrs.wasm', await readFile(spawnerImage), { mode: 0o755 });
   const setup = await kernel.run(['bash', '-c', 'mkdir -m 700 /tmp/attr-dir']);
   assert.equal(setup.status, 0, setup.stderr);
 });
@@ -105,6 +102,35 @@ test('an attribute spawn searches its supplied PATH from the action cwd, even fo
   assert.deepEqual(await run(1, '', 'true'), { status: 0, stdout: 'cwd\n', stderr: '' });
   assert.deepEqual(await run(1, 'bin', 'path-only'), { status: 0, stdout: 'found\n', stderr: '' });
   assert.deepEqual(await run(0, 'bin', 'path-only'), { status: 44, stdout: '', stderr: '' });
+});
+
+test('proc_spawn3 and posix_spawn1 report the same open-action errors', async () => {
+  const setup = await kernel.run(['bash', '-c', 'ln -s /tmp/attr-loop /tmp/attr-loop']);
+  assert.equal(setup.status, 0, setup.stderr);
+  for (const [path, oflags, errno] of [
+    ['/tmp/report.py', 0, 0],
+    ['/tmp/report.py', 2, 54],
+    ['/tmp', 8, 31],
+    ['/tmp/attr-dir/inner', 0, 2],
+    ['/tmp/attr-loop', 0, 32],
+    ['a'.repeat(4096), 0, 37],
+  ]) {
+    const got = await kernel.run(['/tmp/spawnattrs.wasm', 'open', path, String(oflags)], {
+      user: 'cone',
+      cwd: '/tmp',
+    });
+    assert.deepEqual(got, { status: 0, stdout: String(errno) + ' ' + errno + '\n', stderr: '' });
+  }
+});
+
+test('the async WASIX host uses the same open-action checks for both spawn imports', {
+  skip: typeof WebAssembly.Suspending !== 'function',
+}, async (t) => {
+  const k = await createNodeKernel({ users: 'enforce', blocking: 'async' });
+  t.after(() => k.terminate());
+  await k.writeFile('/tmp/tool.wasm', await readFile(spawnerImage), { mode: 0o755 });
+  const got = await k.run(['/tmp/tool.wasm', 'open', '/tmp/tool.wasm', '2']);
+  assert.deepEqual(got, { status: 0, stdout: '54 54\n', stderr: '' });
 });
 
 test('a stock posix_spawn resets only the signal dispositions requested by SETSIGDEF', async () => {

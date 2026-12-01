@@ -32,6 +32,7 @@ import {
   rangedOps,
 } from '../fs/types.ts';
 import { joinName, realTarget } from '../fs/walk.ts';
+import type { Cred } from '../kernel/cred.ts';
 import { resolveSyncFsToken, type SyncFsTokenEntry } from './sync-fs-token-registry.ts';
 import {
   HOLD_CREATED,
@@ -276,7 +277,11 @@ async function run(
       return json(await fs.exists(path));
     case 'stat': {
       const gen = entry.replacements?.generation();
-      const st = statJson(await shownAs(entry, path, await fs.stat(path)));
+      const found = await shownAs(entry, path, await fs.stat(path));
+      const st = {
+        ...statJson(found),
+        ...(found.isDirectory && found.directoryPath === req.path ? { plainDir: true } : {}),
+      };
       return json(gen === undefined ? st : { ...st, gen });
     }
     case 'lstat': {
@@ -822,9 +827,14 @@ export function staleFdCount(): number {
   return staleFds;
 }
 
-export async function dispatchSyncFs(req: SyncFsRequest): Promise<SyncFsResult> {
+export async function dispatchSyncFs(
+  req: SyncFsRequest,
+  viewer?: Readonly<Cred>
+): Promise<SyncFsResult> {
   served++;
-  const entry = resolveSyncFsToken(req.token);
+  const original = resolveSyncFsToken(req.token);
+  const entry =
+    original && viewer && original.cred ? { ...original, cred: () => viewer } : original;
   if (!entry) return { ok: false, errno: 'EACCES', message: 'sync-fs: unknown or revoked token' };
   if (req.identity && req.op === 'create') return created(entry, req);
   if (!req.identity || !IDENTITY_OPS.has(req.op))

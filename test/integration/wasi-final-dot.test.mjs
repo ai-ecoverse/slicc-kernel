@@ -3,6 +3,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import wabtInit from 'wabt';
 import { createNodeKernel } from '../../dist/node.js';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
@@ -49,6 +50,9 @@ const CHECKS = [
   "t('stat x/.', lambda: kind('x/.'))",
   "t('stat .', lambda: kind('.'))",
   "t('stat /top', lambda: kind('/top'))",
+  "t('rmdir /top/.', lambda: os.rmdir('/top/.'))",
+  "t('rmdir /top', lambda: os.rmdir('/top'))",
+  "t('preopen remains', lambda: os.path.isdir('/top'))",
   "t('stat absolute d/.', lambda: kind(os.getcwd() + '/d/.'))",
   "t('rmdir d/.', lambda: os.rmdir('d/.'))",
   "t('rmdir e/.', lambda: os.rmdir('e/.'))",
@@ -72,6 +76,8 @@ const CHECKS = [
   "t('spawn exclusive e/..', lambda: spawned('e/..'))",
   "t('rename e/. to missing/m', lambda: os.rename('e/.', 'missing/m'))",
   "t('rename missing/m to e/..', lambda: os.rename('missing/m', 'e/..'))",
+  "t('rename e/. to d/m', lambda: os.rename('e/.', 'd/m'))",
+  "t('rename d/m to e/..', lambda: os.rename('d/m', 'e/..'))",
   "t('link missing to e/..', lambda: os.link('missing', 'e/..'))",
   "t('omitted d/.', lambda: omitted('d/.'))",
   "t('left', lambda: sorted(os.listdir('.')))",
@@ -84,6 +90,9 @@ function expected(searched) {
     'stat x/. ENOTDIR',
     'stat . dir',
     'stat /top dir',
+    `rmdir /top/. ${searched ? 'EBUSY' : 'EACCES'}`,
+    `rmdir /top ${searched ? 'EBUSY' : 'EACCES'}`,
+    'preopen remains True',
     `stat absolute d/. ${searched ? 'dir' : 'EACCES'}`,
     `rmdir d/. ${searched ? 'EINVAL' : 'EACCES'}`,
     'rmdir e/. EINVAL',
@@ -107,10 +116,95 @@ function expected(searched) {
     'spawn exclusive e/.. EEXIST',
     'rename e/. to missing/m ENOENT',
     'rename missing/m to e/.. ENOENT',
+    `rename e/. to d/m ${searched ? 'EBUSY' : 'EACCES'}`,
+    `rename d/m to e/.. ${searched ? 'EBUSY' : 'EACCES'}`,
     'link missing to e/.. ENOENT',
     'omitted d/. 0',
     "left ['d', 'e', 'x']",
   ];
+}
+
+test('rmdir distinguishes a WASI name ending in dot from the literal name of a preopen root (#1997)', async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasm-coreutils');
+  assert.equal((await kernel.run(['mkdir', '/top'])).status, 0);
+  const wasm = await wabtInit();
+  for (const [name, path, status] of [
+    ['dot', '/top/.', 28],
+    ['root', '/top', 10],
+  ]) {
+    const mod = wasm.parseWat(
+      `${name}.wat`,
+      `(module
+      (import "wasi_snapshot_preview1" "path_remove_directory" (func $rmdir (param i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "${path}")
+      (func (export "_start") (call $exit (call $rmdir (i32.const 3) (i32.const 0) (i32.const ${path.length}))))
+    )`
+    );
+    await kernel.writeFile(`/node_modules/rmdir-${name}/main.wasm`, mod.toBinary({}).buffer);
+    mod.destroy();
+    await kernel.writeFile(
+      `/node_modules/rmdir-${name}/package.json`,
+      JSON.stringify({
+        slicc: { abi: 'wasi', commands: { [`rmdir-${name}`]: { wasm: 'main.wasm' } } },
+      })
+    );
+    const r = await kernel.run([`rmdir-${name}`], { cwd: '/' });
+    assert.equal(r.status, status, `${path}: ${r.stderr}`);
+  }
+  assert.equal((await kernel.run(['test', '-d', '/top'])).status, 0);
+});
+
+const PREOPEN_RENAME = [
+  'import errno, os',
+  'def remove(path):',
+  '    try:',
+  '        os.rmdir(path)',
+  "        print(path, 'removed')",
+  '    except OSError as e:',
+  '        print(path, errno.errorcode[e.errno])',
+  "remove('/top')",
+  "remove('/tmp/root-link/top')",
+  "os.rename('/top9', '/moved')",
+  "os.mkdir('/top9')",
+  "remove('/top9')",
+  "remove('/moved')",
+  "os.rename('/stickyroot', '/tmp/held-preopen')",
+].join('\n');
+
+for (const users of ['off', 'enforce']) {
+  test(`WASI rmdir protects the preopen identity through a symlinked parent and rename, users ${users} (#1997 review)`, {
+    timeout: 180_000,
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users });
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    const setup = await kernel.run([
+      'bash',
+      '-c',
+      'mkdir /top /top9 /stickyroot && ln -s / /tmp/root-link && chmod 1777 /tmp',
+    ]);
+    assert.equal(setup.status, 0, setup.stderr);
+    const args =
+      users === 'enforce'
+        ? PREOPEN_RENAME +
+          `\nuid = __import__('pwd').getpwnam('cone').pw_uid\nos.setuid(uid)\nremove('/tmp/held-preopen')`
+        : PREOPEN_RENAME;
+    if (users === 'enforce') await kernel.users.add({ name: 'cone' });
+    const r = await kernel.run(['python3', '-c', args], { cwd: '/' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.stdout.trim().split('\n'), [
+      '/top EBUSY',
+      '/tmp/root-link/top EBUSY',
+      '/top9 removed',
+      '/moved EBUSY',
+      ...(users === 'enforce' ? ['/tmp/held-preopen EPERM'] : []),
+    ]);
+  });
 }
 
 async function run(t, users, user) {
@@ -131,7 +225,7 @@ async function run(t, users, user) {
   return r.stdout.trim().split('\n');
 }
 
-test('a final . keeps its meaning for a WASIX program with users on: d/. needs search on d (a top-level directory named without one needs none), and rmdir, rename, unlink, mkdir, symlink, link, mkfifo and a create refuse it with Linux errno, leaving d and e in place (#1977)', {
+test('a final . keeps its meaning for a WASIX program with users on: d/. needs search on d (a top-level directory named without one needs none), and rmdir, rename (after a search check on the directory of each name), unlink, mkdir, symlink, link, mkfifo and a create refuse it with Linux errno, leaving d and e in place (#1977, #1996)', {
   timeout: 300_000,
 }, async (t) => {
   assert.deepEqual(await run(t, 'enforce', 'cone'), expected(false));

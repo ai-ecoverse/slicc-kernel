@@ -1,5 +1,6 @@
 import { renameWait } from '../../fs/changes.ts';
 import { linkedWatch } from '../../fs/ranged.ts';
+import { parentOf } from '../../fs/walk.ts';
 import { BY_ID } from '../../kernel/devices.ts';
 import {
   type DeviceAccess,
@@ -49,7 +50,7 @@ const O_APPEND = 0o2000;
 
 export type WasiForkFd =
   | { fd: number; type: 'kernel'; nonblock: boolean; append: boolean }
-  | { fd: number; type: 'dir'; path: string; preopen?: string; twin?: number }
+  | { fd: number; type: 'dir'; path: string; preopen?: string; rootId?: string; twin?: number }
   | { fd: number; type: 'device'; device: Device; access?: DeviceAccess };
 
 function stdioAlias(path: string): number | undefined {
@@ -177,7 +178,10 @@ export class WasiFds {
   }
 
   preopenAt(path: string, name: string): number {
-    return this.install({ type: 'dir', path: normalize(path), preopen: name });
+    const at = normalize(path);
+    if (!name || name === '.' || name === './')
+      return this.install({ type: 'dir', path: at, preopen: name });
+    return this.install(namedPreopen(at, name, this.fs.stat(at)));
   }
 
   private preopens(cwd: string, root: boolean): WasiEntry[] {
@@ -198,7 +202,8 @@ export class WasiFds {
         continue;
       }
       try {
-        if (this.fs.stat(path).isDirectory) out.push({ type: 'dir', path, preopen: path });
+        const st = this.fs.stat(path);
+        if (st.isDirectory) out.push(namedPreopen(path, path, st));
       } catch {}
     }
     if (root) {
@@ -345,7 +350,9 @@ export class WasiFds {
 
   cwd(): string | undefined {
     const dot = this.find(3);
-    return dot?.type === 'dir' && dot.preopen === '.' ? dot.path : undefined;
+    if (dot?.type !== 'dir' || dot.preopen !== '.') return undefined;
+    this.goneCwd(dot);
+    return dot.path;
   }
 
   terminals(): number[] {
@@ -372,10 +379,24 @@ export class WasiFds {
     this.bump(fd);
   }
 
+  private readonly dirEpoch = new WeakMap<WasiEntry, number>();
+
   get(fd: number): WasiEntry {
     const e = this.find(fd);
     if (!e) throw new WasiError('EBADF');
     if (e.type === 'file') this.followRenames();
+    if (e.type === 'dir' && e.preopen === undefined) {
+      const view = this.fs.changes;
+      const epoch = view?.renames();
+      const seen = this.dirEpoch.get(e) ?? 0;
+      if (epoch !== seen) {
+        if (!view || epoch === undefined || view.movedSince(seen, epoch, e.path)) {
+          const { meta } = this.kernel.call({ op: 'fd-info', fd }) as FdInfo;
+          if (meta && 'dir' in meta) e.path = meta.dir;
+        }
+        if (epoch !== undefined) this.dirEpoch.set(e, epoch);
+      }
+    }
     return e;
   }
 
@@ -391,10 +412,11 @@ export class WasiFds {
     return e;
   }
 
-  private install(e: WasiEntry, min = 3): number {
+  private install(e: WasiEntry, min = 3, directoryId?: string): number {
     const meta = metaOf(e);
     const fd = this.kernel.call({
       op: 'fd-reserve',
+      ...(directoryId !== undefined ? { directoryId } : {}),
       ...(min > 3 ? { min } : {}),
       ...(meta ? { meta } : {}),
     }) as number;
@@ -431,8 +453,14 @@ export class WasiFds {
   }
 
   chdir(path: string): void {
+    if (!this.moveCwd(path)) return;
+    this.held?.moved(this.kernel.call({ op: 'cwd-chdir', path }) as HeldCwdReply, path);
+    this.bump();
+  }
+
+  private moveCwd(path: string): boolean {
     const dot = this.find(3);
-    if (dot?.type !== 'dir' || dot.preopen !== '.') return;
+    if (dot?.type !== 'dir' || dot.preopen !== '.') return false;
     const moved: Array<[number, Extract<WasiEntry, { type: 'dir' }>]> = [[3, dot]];
     const twin = dot.twin === undefined ? undefined : this.find(dot.twin);
     if (twin?.type === 'dir' && twin.preopen === './') moved.push([dot.twin as number, twin]);
@@ -440,8 +468,7 @@ export class WasiFds {
       e.path = path;
       this.kernel.call({ op: 'fd-meta', fd, meta: metaOf(e) as HeldMeta });
     }
-    this.held?.moved(this.kernel.call({ op: 'cwd-chdir', path }) as HeldCwdReply, path);
-    this.bump();
+    return true;
   }
 
   promote(fd: number, moved = false): void {
@@ -503,6 +530,16 @@ export class WasiFds {
       else this.table.set(f.fd, deviceEntry(f));
     }
     for (const fd of cloexec) this.cloexec.add(fd);
+  }
+
+  copyForSpawn(parent: WasiFds): void {
+    if (parent.shared) {
+      for (const [fd, entry, cloexec] of this.listed()) {
+        this.table.set(fd, entry);
+        if (cloexec) this.cloexec.add(fd);
+      }
+    } else this.restore(parent.snapshot(), [...parent.cloexec]);
+    this.implicitCloexec = parent.implicitCloexec;
   }
 
   inheritable(): Map<number, number> {
@@ -800,7 +837,23 @@ export class WasiFds {
   }
 
   goneCwd(dir: Extract<WasiEntry, { type: 'dir' }>): boolean {
-    return this.held !== undefined && this.cwdEntry(dir) && !this.held.alive(dir.path);
+    if (this.held === undefined || !this.cwdEntry(dir)) return false;
+    const alive = this.held.alive(dir.path);
+    const renamed = this.held.path;
+    if (alive && renamed !== undefined && renamed !== dir.path && this.moveCwd(renamed))
+      this.bump();
+    return !alive;
+  }
+
+  preopened(path: string, st: SyncFsBridgeStat): boolean {
+    if (!st.isDirectory) return false;
+    const id = directoryId(st);
+    const entries = this.shared ? this.listed().map(([, entry]) => entry) : this.table.values();
+    for (const e of entries) {
+      if (e.type !== 'dir' || !e.preopen || this.cwdEntry(e)) continue;
+      if (e.rootId !== undefined ? e.rootId === id : e.path === path) return true;
+    }
+    return false;
   }
 
   written(dirfd: number, path: string): string {
@@ -813,8 +866,9 @@ export class WasiFds {
     if (path === '') throw new WasiError('ENOENT');
     if (path.startsWith('/')) return this.joined(path, kind);
     const dir = this.dir(dirfd);
-    if (path.split('/')[0] !== '..' && this.goneCwd(dir)) throw new WasiError('ENOENT');
-    return this.joined(`${dir.path}/${path}`, kind);
+    if (!this.goneCwd(dir)) return this.joined(`${dir.path}/${path}`, kind);
+    if (path.split('/')[0] !== '..') throw new WasiError('ENOENT');
+    return this.joined(`${parentOf(dir.path)}/${path.slice(2)}`, kind);
   }
 
   private joined(joined: string, kind?: SearchKind): string {
@@ -926,11 +980,17 @@ export class WasiFds {
     if (s?.isDirectory) {
       const asked = (oflags & OFLAGS.DIRECTORY) === 0 && (rights & RIGHTS.FD_WRITE) !== 0n;
       if (asked || (oflags & (OFLAGS.CREAT | OFLAGS.TRUNC)) !== 0) throw new WasiError('EISDIR');
-      return this.install({ type: 'dir', path });
+      return this.openDirectory(path, s);
     }
     if (!s && !(oflags & OFLAGS.CREAT)) throw new WasiError('ENOENT');
     refuseWrite(s, oflags, rights);
     return this.regular(path, s, oflags, rights, fdflags, mode);
+  }
+
+  private openDirectory(path: string, st: SyncFsBridgeStat): number {
+    const real = st.plainDir ? path : physical(this.fs, path, true);
+    const id = !this.fs.owners && st.ino !== undefined ? `${st.dev ?? 0}:${st.ino}` : undefined;
+    return this.install({ type: 'dir', path: real }, 3, id);
   }
 
   private nofollow = false;
@@ -1257,8 +1317,26 @@ function refuseWrite(s: { readonly?: boolean } | undefined, oflags: number, righ
   if (s?.readonly && writes) throw new WasiError('EROFS');
 }
 
-function preopenOf(e: { preopen?: string; twin?: number }): { preopen?: string; twin?: number } {
+function directoryId(st: SyncFsBridgeStat): string | undefined {
+  return st.ino === undefined ? undefined : `${st.dev ?? 0}:${st.ino}`;
+}
+
+function namedPreopen(
+  path: string,
+  preopen: string,
+  st: SyncFsBridgeStat
+): Extract<WasiEntry, { type: 'dir' }> {
+  const rootId = directoryId(st);
+  return { type: 'dir', path, preopen, ...(rootId !== undefined && { rootId }) };
+}
+
+function preopenOf(e: { preopen?: string; rootId?: string; twin?: number }): {
+  preopen?: string;
+  rootId?: string;
+  twin?: number;
+} {
   return {
+    ...(e.rootId !== undefined && { rootId: e.rootId }),
     ...(e.preopen ? { preopen: e.preopen } : {}),
     ...(e.twin !== undefined ? { twin: e.twin } : {}),
   };
