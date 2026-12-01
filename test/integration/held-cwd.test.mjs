@@ -42,21 +42,23 @@ const SPAWN_IN_DIR = [
   'libc.posix_spawn_file_actions_addchdir_np.argtypes = [ctypes.c_void_p, ctypes.c_char_p]',
   "assert libc.posix_spawn_file_actions_addchdir_np(actions, b'd') == 0",
   'pid = ctypes.c_int()',
-  "argv = (ctypes.c_char_p * 4)(b'/bin/sh', b'-c', b'cat marker; /bin/pwd', None)",
+  "argv = (ctypes.c_char_p * 2)(b'./tool', None)",
   'envp = (ctypes.c_char_p * 1)(None)',
-  "assert libc.posix_spawn(ctypes.byref(pid), b'/bin/sh', actions, None, argv, envp) == 0",
+  "assert libc.posix_spawn(ctypes.byref(pid), b'./tool', actions, None, argv, envp) == 0",
   'assert os.waitpid(pid.value, 0)[1] == 0',
 ].join('\n');
 
 test(
-  'a spawn chdir hands its directory to the child when its name is replaced before launch (#1988)',
+  'a spawn chdir hands its directory to the child and runs ./tool there when its name is replaced before launch (#1988, #2003)',
   TIMEOUT,
   async (t) => {
     const { kernel } = await booted(t);
     await kernel.users.add({ name: 'cone' });
     const as = { user: 'cone', cwd: '/home/cone' };
     const shell = (s) => kernel.run(['bash', '-c', s], as);
-    assert.equal((await shell('mkdir d && echo held > d/marker')).status, 0);
+    const setup =
+      "mkdir d && echo held > d/marker && printf '#!/bin/sh\\ncat marker; /bin/pwd\\n' > d/tool && chmod 755 d/tool";
+    assert.equal((await shell(setup)).status, 0);
     const paused = Promise.withResolvers();
     const release = Promise.withResolvers();
     let pid;

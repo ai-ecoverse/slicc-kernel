@@ -338,6 +338,7 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
 }
 
 export function wireKernelFd(Fs: ProcessFs, streams: KernelStreams, entry: InheritedFd): void {
+  if (entry.dir !== undefined && openHeld(Fs, entry.fd, { dir: entry.dir })) return;
   if (entry.device && openDevice(Fs, entry.fd, entry.device)) return;
 
   placeKernelStream(Fs, streams, {
@@ -851,7 +852,7 @@ export async function runWasmProcess(
   atExit = () => streams.exiting();
   useMounts(running.FS, { ...init.env, HOSTNAME: initHostname(init) }, true);
   useZeroDevices(running.FS);
-  useProcfs(running.FS as unknown as ProcFs, sys, init.pid);
+  useProcfs(running.FS as unknown as ProcFs, sys, id.pid);
   if (init.fork) restoreForkedStreams(running.FS, streams, init.fork.streams ?? []);
   else {
     wireKernelStdio(running.FS, streams, sys);

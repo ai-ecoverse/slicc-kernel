@@ -96,7 +96,12 @@ import {
 import { KernelSocket, LoopbackNet } from './socket.ts';
 import { socketNames } from './socket-nodes.ts';
 import { SOCKET_OPS, type SocketSyscall, socketSyscall } from './socket-syscalls.ts';
-import { childGroup, type SpawnAttributes, type SpawnFrame } from './spawn-setup.ts';
+import {
+  childGroup,
+  type SpawnAttributes,
+  type SpawnDirectory,
+  type SpawnFrame,
+} from './spawn-setup.ts';
 import { inSys, SysTree } from './sysfs.ts';
 import { testSyscallHook } from './test-hooks.ts';
 import { repeating } from './timer.ts';
@@ -195,7 +200,7 @@ export type WasmSyscall =
   | { op: 'fd-setfl'; fd: number; flags: number }
   | { op: 'fd-cloexec'; fd: number; on: boolean }
   | { op: 'fd-list' }
-  | { op: 'dl-allowed'; asked: string; real: string }
+  | { op: 'dl-allowed'; asked: string; real: string; rootOnly?: true }
   | { op: 'dl-log'; append?: LinkRecord; from: number }
   | { op: 'dl-closure'; floor: number }
   | { op: 'dl-reserve'; floor: number; size: number }
@@ -260,7 +265,6 @@ export type WasmSyscall =
       env: Record<string, string>;
       cwd: string;
       chdir?: true;
-      dirfd?: number;
       stdio: ChildStdio[];
       pgid?: number;
       session?: true;
@@ -659,7 +663,9 @@ export interface WasmProcessOptions {
 
   processes?: (viewer: Cred) => ProcessListing;
 
-  dlAllowed?: ((asked: string, real: string) => Promise<boolean>) | undefined;
+  dlAllowed?:
+    | ((asked: string, real: string, effective: number, rootOnly: boolean) => Promise<boolean>)
+    | undefined;
 
   binfmts?: (viewer: Cred) => Promise<BinfmtLine[]>;
 
@@ -937,9 +943,9 @@ export class WasmProcess {
   private async spawn(
     req: Extract<WasmSyscall, { op: 'proc-spawn' }>,
     prepared?: WasmProcess,
-    attrs?: SpawnAttributes
+    attrs?: SpawnAttributes,
+    directory?: OpenDirectory
   ): Promise<number> {
-    const source = prepared?.fds ?? this.fds;
     const { file, argv, argv0, env, cwd, chdir, stdio, inherit, exec, deathSignal } = req;
     const { pgid, session, blocked } = attrs ?? req;
     if (deathSignal !== undefined && (exec || !isSignal(deathSignal))) {
@@ -961,13 +967,13 @@ export class WasmProcess {
       ...(blocked ? { blocked } : {}),
       ...(req.dispositions ? { dispositions: req.dispositions } : {}),
     };
-    const descriptor = req.dirfd === undefined ? undefined : source.get(req.dirfd);
-    const directory = descriptor && directories.get(descriptor);
-    if (descriptor && (!directory || !chdir)) throw new KernelError('ENOTDIR');
-    descriptor?.retain();
-    const pid = await this.children
-      .spawn(directory ? { ...spawned, directory } : spawned, stdio, inherit, undefined, prepared)
-      .finally(() => descriptor?.release());
+    const pid = await this.children.spawn(
+      directory ? { ...spawned, directory } : spawned,
+      stdio,
+      inherit,
+      undefined,
+      prepared
+    );
     if (deathSignal !== undefined) this.onDeath(pgid === 0 || session ? -pid : pid, deathSignal);
     if (!exec) return pid;
     if (this.killed) void Promise.allSettled([this.options.kill?.(pid, SIG.KILL)]);
@@ -975,7 +981,7 @@ export class WasmProcess {
     return pid;
   }
 
-  spawnFrame(attrs: SpawnAttributes): SpawnFrame {
+  spawnFrame(attrs: SpawnAttributes, cwd: string): SpawnFrame {
     const group = childGroup(this.options.jobs, this.pid, attrs);
     if (typeof group === 'string') throw new SpawnError(group === 'ESRCH' ? 'EPERM' : group);
     const caller = this.cred;
@@ -989,7 +995,40 @@ export class WasmProcess {
       nodes: this.nodes,
     });
     child.replacements = this.replacements;
-    return { child, launch: (req) => this.spawn(req, child, attrs) };
+    let held: OpenFile | undefined;
+    let tracked: OpenDirectory | undefined;
+    let moved = false;
+    const current = () => tracked?.meta.dir ?? cwd;
+    const directory = async (next?: SpawnDirectory) => {
+      if (next) {
+        const at = next.fd === undefined ? undefined : directories.get(child.fds.get(next.fd));
+        if (next.fd !== undefined && !at) throw new KernelError('ENOTDIR');
+        const previous = held;
+        held = next.fd === undefined ? undefined : child.fds.take(next.fd);
+        tracked = at;
+        cwd = next.path;
+        moved = true;
+        await previous?.release();
+      }
+      return current();
+    };
+    return {
+      child,
+      directory,
+      launch: (req, signal) =>
+        this.syscall(req, signal, undefined, () =>
+          this.spawn(
+            { ...req, cwd: current(), ...(moved ? { chdir: true } : {}) },
+            child,
+            attrs,
+            tracked
+          )
+        ),
+      close: async () => {
+        await held?.release();
+        await child.fds.closeAll();
+      },
+    };
   }
 
   private onDeath(target: number, sig: number): void {
@@ -1086,7 +1125,8 @@ export class WasmProcess {
   async syscall(
     req: WasmSyscall,
     cancelled?: AbortSignal,
-    block?: () => void
+    block?: () => void,
+    preparedSpawn?: () => Promise<number>
   ): Promise<SyncFsResult> {
     const hook = testSyscallHook();
     if (hook) await hook({ pid: this.pid, op: req.op });
@@ -1104,7 +1144,7 @@ export class WasmProcess {
       if (cancelled?.aborted) scope.abort();
       cancelled?.addEventListener('abort', forward, { once: true });
       if (block) this.blocks.set(scope.signal, block);
-      const result = await this.dispatch(current, scope.signal).finally(() => {
+      const result = await this.dispatch(current, scope.signal, preparedSpawn).finally(() => {
         cancelled?.removeEventListener('abort', forward);
         this.waiting.delete(scope.signal);
       });
@@ -1134,7 +1174,11 @@ export class WasmProcess {
     this.wake?.();
   }
 
-  private async dispatch(req: WasmSyscall, cancelled: AbortSignal): Promise<SyncFsResult> {
+  private async dispatch(
+    req: WasmSyscall,
+    cancelled: AbortSignal,
+    preparedSpawn?: () => Promise<number>
+  ): Promise<SyncFsResult> {
     try {
       if (isFdSyscall(req)) return await this.fdSyscall(req, cancelled);
       if (isTtySyscall(req)) return await this.ttySyscall(req, cancelled);
@@ -1181,7 +1225,7 @@ export class WasmProcess {
         };
         return ptySyscall(req, ctx);
       }
-      return await this.procSyscall(req, cancelled);
+      return await this.procSyscall(req, cancelled, preparedSpawn);
     } catch (e) {
       if (e instanceof KernelError || e instanceof SpawnError) {
         return { ok: false, errno: e.code, message: (e as KernelError).detail ?? e.code };
@@ -2544,6 +2588,14 @@ export class WasmProcess {
     return tty;
   }
 
+  private async spawnResult(
+    req: Extract<WasmSyscall, { op: 'proc-spawn' }>,
+    prepared?: () => Promise<number>
+  ): Promise<SyncFsResult> {
+    this.refuseIfPending(req.restart);
+    return { ok: true, kind: 'json', json: await (prepared ? prepared() : this.spawn(req)) };
+  }
+
   private async procSyscall(
     req: Exclude<
       WasmSyscall,
@@ -2558,15 +2610,15 @@ export class WasmProcess {
       | HostSyscall
       | WatchSyscall
     >,
-    cancelled: AbortSignal
+    cancelled: AbortSignal,
+    preparedSpawn?: () => Promise<number>
   ): Promise<SyncFsResult> {
     switch (req.op) {
       case 'proc-fork':
         this.refuseIfPending(req.restart);
         return { ok: true, kind: 'json', json: await this.children.fork(this.withDl(req.state)) };
       case 'proc-spawn':
-        this.refuseIfPending(req.restart);
-        return { ok: true, kind: 'json', json: await this.spawn(req) };
+        return this.spawnResult(req, preparedSpawn);
       case 'proc-wait':
         return { ok: true, kind: 'json', json: await this.procWait(req, cancelled) };
       case 'proc-run':
@@ -2635,7 +2687,11 @@ export class WasmProcess {
         this.cred = changeCred(this.cred, req.change);
         return { ok: true, kind: 'json', json: copyCred(this.cred) };
       case 'dl-allowed':
-        return { ok: true, kind: 'json', json: await this.libraryAllowed(req.asked, req.real) };
+        return {
+          ok: true,
+          kind: 'json',
+          json: await this.libraryAllowed(req.asked, req.real, req.rootOnly === true),
+        };
       case 'dl-log':
         if (req.append) this.dlLog.push(req.append);
         return { ok: true, kind: 'json', json: this.dlLog.slice(req.from) };
@@ -2791,8 +2847,11 @@ export class WasmProcess {
   }
 
   private alarm: (() => void) | undefined;
-  private async libraryAllowed(asked: string, real: string): Promise<boolean> {
-    return (await this.options.dlAllowed?.(asked, real).catch(() => false)) ?? true;
+  private async libraryAllowed(asked: string, real: string, rootOnly: boolean): Promise<boolean> {
+    return (
+      (await this.options.dlAllowed?.(asked, real, this.cred.euid, rootOnly).catch(() => false)) ??
+      true
+    );
   }
 
   private readonly dlLog: LinkRecord[] = [];

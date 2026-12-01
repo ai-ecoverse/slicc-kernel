@@ -10,7 +10,7 @@ import type { DeviceMeta, KernelFdKind } from '../../kernel/fd-table.ts';
 import type { HeldCwd } from '../../kernel/held-cwd.ts';
 import type { FdInfo } from '../../kernel/process.ts';
 import { KERNEL_SIGINFO, SIG, type SigInfo } from '../../kernel/signals.ts';
-import type { SpawnAttributes } from '../../kernel/spawn-setup.ts';
+import type { SpawnAttributes, SpawnDirectory } from '../../kernel/spawn-setup.ts';
 import type {
   DirectoryRoute,
   SyncFsBridgeStat,
@@ -83,7 +83,7 @@ export class WasiExit extends Error {
 }
 
 export interface WasiHostOptions {
-  checkedLibraries?: boolean | undefined;
+  checkedLibraries?: boolean | 'secure' | undefined;
   args: readonly string[];
   env: Readonly<Record<string, string>>;
   cwd: string;
@@ -98,6 +98,7 @@ export interface WasiHostOptions {
   inherited?: ReadonlyArray<{
     fd: number;
     kind?: KernelFdKind;
+    dir?: string;
     flags?: number;
     device?: DeviceMeta;
   }>;
@@ -217,11 +218,6 @@ interface Positional {
   truncate(size: number): void;
 }
 
-export interface SpawnDirectory {
-  path: string;
-  fd?: number;
-}
-
 interface Filestat {
   filetype: number;
   id?: string;
@@ -325,7 +321,10 @@ export class WasiHost {
 
   tid = 1;
 
-  spawnSetup?: (attrs: SpawnAttributes, cwd: string) => { host: WasiHost; close(): void };
+  spawnSetup?: (
+    attrs: SpawnAttributes,
+    cwd: string
+  ) => { host: WasiHost; directory(next?: SpawnDirectory): string; close(): void };
 
   linkedTls: (() => Array<[number, number]>) | undefined;
 
