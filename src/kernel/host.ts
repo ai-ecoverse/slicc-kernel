@@ -477,7 +477,7 @@ function holdingToken(
 ): string {
   return mintSyncFsToken({
     ...(opts.owners
-      ? { ...caller, directoryPath: (fd: number) => process.directoryPath(fd) }
+      ? { ...caller, directoryPath: (fd: number, id: string) => process.directoryPath(fd, id) }
       : { umask: caller.umask }),
     ...(opts.dac ? { dac: opts.dac, pid: opts.pid, created: caller.created } : {}),
     ...(opts.links !== undefined ? { links: opts.links } : {}),

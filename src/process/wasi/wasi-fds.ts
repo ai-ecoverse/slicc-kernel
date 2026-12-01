@@ -1139,7 +1139,8 @@ export class WasiFds {
       ...(this.nofollow ? { nofollow: true } : {}),
       ...(st.ino !== undefined ? { ino: st.ino } : {}),
     });
-    const io = handle !== undefined && this.fs.pinned ? this.fs.pinned(handle) : this.fs;
+    const backing = this.fs.unscoped?.() ?? this.fs;
+    const io = handle !== undefined && backing.pinned ? backing.pinned(handle) : backing;
     const view = this.fs.changes;
     const watch =
       view &&

@@ -483,23 +483,30 @@ function routing(
   };
 }
 
-export function procfsBridge<T extends SyncFsPosixBridge>(fs: T, tree: ProcTree): T {
+export function procfsBridge<T extends SyncFsPosixBridge>(
+  fs: T,
+  tree: ProcTree,
+  state = { snapshots: new Map<number, Uint8Array>(), last: 0 }
+): T {
   const toProc = (path: string, follow: boolean) => procPath(fs, path, follow);
   const shadowing = physicalProc(fs);
   const via = routing(fs, tree, toProc, shadowing);
   const readOnly = guard(toProc, shadowing);
-  const snapshots = new Map<number, Uint8Array>();
-  let lastSnapshot = 0;
+  const { snapshots } = state;
   const snapshot = (q: string): number => {
-    lastSnapshot--;
-    snapshots.set(lastSnapshot, tree.read(q));
-    return lastSnapshot;
+    const handle = --state.last;
+    snapshots.set(handle, tree.read(q));
+    return handle;
   };
   const late = (p: string): number | undefined => {
     const q = toProc(p, true);
     return q === undefined ? undefined : snapshot(q);
   };
   const over: Partial<SyncFsPosixBridge> = {
+    ...(fs.fromDirectory && {
+      fromDirectory: (route, target) => procfsBridge(fs.fromDirectory!(route, target), tree, state),
+    }),
+    ...(fs.unscoped && { unscoped: () => procfsBridge(fs.unscoped!(), tree, state) }),
     readFile: (p: string) =>
       via(
         p,

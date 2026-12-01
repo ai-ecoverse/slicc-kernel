@@ -7,7 +7,11 @@ import type { DeviceMeta, KernelFdKind } from '../../kernel/fd-table.ts';
 import type { HeldCwd } from '../../kernel/held-cwd.ts';
 import type { FdInfo } from '../../kernel/process.ts';
 import { KERNEL_SIGINFO, SIG, type SigInfo } from '../../kernel/signals.ts';
-import type { SyncFsBridgeStat, SyncFsPosixBridge } from '../../realm/sync-fs-wire.ts';
+import type {
+  DirectoryRoute,
+  SyncFsBridgeStat,
+  SyncFsPosixBridge,
+} from '../../realm/sync-fs-wire.ts';
 import { devFdStat, devMeta, devStat, devSync, inDev } from '../js/js-dev.ts';
 import type { LockHeld } from '../process-locks.ts';
 import { type LockedFile, type LockHost, lockImports } from './slicc-lock.ts';
@@ -48,6 +52,7 @@ import {
   normalize,
   pathInode,
   physical,
+  physicalFrom,
   resolveUnder,
   type SearchKind,
   slashed,
@@ -165,7 +170,20 @@ const METADATA_PATHS = {
   path_mode: 1,
   path_access: 1,
   path_chmod: 1,
-};
+  path_mkfifo: 1,
+  path_copy_file: [
+    [0, 1],
+    [3, 4],
+  ],
+} as const;
+
+type PathSlots = number | readonly (readonly [number, number])[];
+interface RouteOperand {
+  dir: number;
+  raw: string;
+  p?: number;
+  l?: number;
+}
 const STDIO_FDS: Readonly<Record<string, number>> = { stdin: 0, stdout: 1, stderr: 2 };
 
 interface FdRef {
@@ -399,64 +417,91 @@ export class WasiHost {
     return real;
   }
 
-  private withAlias<T>(dirfd: number, raw: string, run: () => T): T {
-    const fs = this.o.fs;
-    if (!fs.owners || !fs.fromDirectory) return run();
-    const at = raw.startsWith('/') ? raw : `${this.fds.dir(dirfd).path}/${raw}`;
-    const path = this.fds.aliasChild(at)?.path ?? normalize(at);
-    const alias = this.fdAlias(path);
-    if (!alias) return run();
-    let e: WasiEntry;
-    try {
-      e = this.fds.get(alias.fd);
-    } catch {
-      throw new WasiError('ENOENT');
+  private routedEntries?: Map<number, WasiEntry>;
+  private spellings: readonly RouteOperand[] = [];
+
+  private pathString(p: number, l: number): string {
+    return this.spellings.find((s) => s.p === p && s.l === l)?.raw ?? this.mem.string(p, l);
+  }
+
+  private operandRoute(
+    op: RouteOperand,
+    entries: Map<number, WasiEntry>
+  ): DirectoryRoute | undefined {
+    const { dir, raw } = op;
+    const at = raw.startsWith('/')
+      ? raw
+      : `${dir === AT_FDCWD ? this.workingDir() : this.fds.dir(dir).path}/${raw}`;
+    const child = this.fds.aliasChild(at);
+    const alias = this.fdAlias(child?.path ?? normalize(at));
+    if (!alias) return undefined;
+    let e = entries.get(alias.fd);
+    if (!e) {
+      try {
+        e = this.fds.get(alias.fd);
+      } catch {
+        return undefined;
+      }
+      entries.set(alias.fd, e);
     }
-    if (e.type !== 'dir' || e.preopen !== undefined) return run();
-    const held = this.routedEntry;
-    this.routedEntry = { fd: alias.fd, entry: e };
-    const relative = fs.fromDirectory({ fd: alias.fd, root: e.path });
-    this.o.fs = relative;
+    if (e.type !== 'dir' || e.preopen !== undefined) return undefined;
+    const held = this.o.kernel.call({ op: 'fd-directory-route', fd: alias.fd }) as {
+      id: string;
+      root: string;
+    } | null;
+    if (!held) return undefined;
+    entries.set(alias.fd, { ...e, path: held.root });
+    return {
+      fd: alias.fd,
+      ...held,
+      path: child ? normalize(held.root + '/' + child.suffix) : held.root,
+    };
+  }
+
+  private withRoutes<T>(operands: readonly RouteOperand[], run: () => T): T {
+    const fs = this.o.fs;
+    if (!fs.fromDirectory || !fs.owners) return run();
+    const entries = new Map<number, WasiEntry>();
+    const routes: Array<DirectoryRoute | undefined> = [];
+    for (const op of operands) routes.push(this.operandRoute(op, entries));
+    const [from, to] = routes;
+    const prev = this.spellings;
+    const saved = this.routedEntries;
+    this.spellings = operands;
+    this.routedEntries = entries;
     try {
+      if (!from && !to) return run();
+      const relative = fs.fromDirectory(from, to);
+      this.o.fs = relative;
       return this.fds.withDirectory(relative, run);
     } finally {
       this.o.fs = fs;
-      this.routedEntry = held;
+      this.routedEntries = saved;
+      this.spellings = prev;
     }
-  }
-
-  private routedEntry?: { fd: number; entry: WasiEntry };
-  private spelling?: { p: number; l: number; raw: string };
-
-  private pathString(p: number, l: number): string {
-    const read = this.spelling;
-    return read && read.p === p && read.l === l ? read.raw : this.mem.string(p, l);
   }
 
   private routedImports(
     table: Record<string, WasiFunction>,
-    paths: Record<string, number>
+    paths: Record<string, PathSlots>
   ): Record<string, WasiFunction> {
-    for (const [name, offset] of Object.entries(paths)) {
+    for (const [name, spec] of Object.entries(paths)) {
       const fn = table[name] as WasiFunction;
+      const slots: readonly (readonly [number, number])[] =
+        typeof spec === 'number' ? [[0, spec]] : spec;
       table[name] = (...args: never[]) => {
-        const dir = args[0] as number;
-        const p = args[offset] as number;
-        const l = args[offset + 1] as number;
         if (
           !this.o.fs.owners ||
           !this.o.fs.fromDirectory ||
           (name === 'path_filestat_set_times' && (Number(args[6]) & TIMES) === 0)
         )
           return fn(...args);
-        const saved = this.spelling;
-        const raw = this.mem.string(p, l);
-        this.spelling = { p, l, raw };
-        try {
-          return this.withAlias(dir, raw, () => fn(...args));
-        } finally {
-          this.spelling = saved;
-        }
+        const operands = slots.map(([dir, ptr]) => {
+          const p = args[ptr] as number,
+            l = args[ptr + 1] as number;
+          return { dir: args[dir] as number, p, l, raw: this.mem.string(p, l) };
+        });
+        return this.withRoutes(operands, () => fn(...args));
       };
     }
     return table;
@@ -465,19 +510,25 @@ export class WasiHost {
   private descendAlias(path: string, suffix: string, kind?: SearchKind): string | undefined {
     const alias = this.fdAlias(path);
     if (!alias) return undefined;
-    const dir = this.refPath(this.aliasDir(alias.fd));
+    const captured = this.routedEntries?.get(alias.fd);
+    const dir = captured?.type === 'dir' ? captured.path : this.refPath(this.aliasDir(alias.fd));
     const joined = `${dir}/${suffix}`;
-    return joined.split('/').includes('..')
-      ? physical(this.o.fs, joined, false, kind)
+    return suffix.split('/').includes('..')
+      ? physicalFrom(this.o.fs, dir.split('/').filter(Boolean), suffix, false, kind)
       : normalize(joined);
   }
 
   private entryAlias(path: string, raw: string, errno: string): void {
     const alias = slashed(raw) && !dotted(raw) && this.fdAlias(path);
-    if (alias) {
-      this.openFd(alias.fd);
-      throw new WasiError(errno);
+    if (!alias) return;
+    if (errno !== 'EXDEV') {
+      try {
+        this.openFd(alias.fd);
+      } catch {
+        throw new WasiError(errno === 'EEXIST' ? 'EPERM' : 'ENOENT');
+      }
     }
+    throw new WasiError(errno);
   }
 
   private ref(fd: number, captured?: WasiEntry): FdRef {
@@ -501,7 +552,7 @@ export class WasiHost {
   private aliasDir(fd: number): FdRef {
     let e: WasiEntry;
     try {
-      e = this.routedEntry?.fd === fd ? this.routedEntry.entry : this.fds.get(fd);
+      e = this.routedEntries?.get(fd) ?? this.fds.get(fd);
     } catch {
       throw new WasiError('ENOENT');
     }
@@ -512,6 +563,27 @@ export class WasiHost {
     )
       throw new WasiError('ENOTDIR');
     return ref;
+  }
+
+  chdir(raw: string): void {
+    this.withRoutes([{ dir: 3, raw }], () => {
+      const path = this.fds.resolve(3, raw);
+      const alias = this.fdAlias(path);
+      if (alias) {
+        const dir = this.enterFd(alias.fd);
+        try {
+          this.fds.chdir(dir.path);
+        } finally {
+          if (dir.fd !== undefined) this.o.kernel.sys.close(dir.fd);
+        }
+      } else {
+        if (this.pathFilestat(path, LOOKUP_SYMLINK_FOLLOW).filetype !== FILETYPE.DIRECTORY)
+          throw new WasiError('ENOTDIR');
+        if (this.o.fs.owners) this.o.fs.access?.(path, X_OK, 'eaccess');
+        const physical = this.o.fs.stat(path);
+        this.fds.chdir(physical.plainDir ? path : physicalPath(this.o.fs, path));
+      }
+    });
   }
 
   enterPath(cwd: string, raw: string): SpawnDirectory {
@@ -567,7 +639,6 @@ export class WasiHost {
   creating(dirfd: number, raw: string, exclusive = false): never {
     const alias = this.fdAlias(this.fds.resolve(dirfd, raw));
     if (alias && !dotted(raw)) {
-      this.aliasDir(alias.fd);
       throw new WasiError('EISDIR');
     }
     return this.createsIn(this.lookup(dirfd, dirOf(raw)), exclusive && dotted(raw));
@@ -597,13 +668,13 @@ export class WasiHost {
   }
 
   private copyImport(): WasiFunction {
-    const { mem, fds } = this;
+    const { fds } = this;
     const place = (dirfd: number, raw: string): string => {
       if (raw.startsWith('/')) return fds.resolve(3, raw);
       return dirfd === AT_FDCWD ? this.fromCwd(raw) : fds.resolve(dirfd, raw);
     };
     const named = (dirfd: number, p: number, l: number): [string, string] => {
-      const raw = fds.written(dirfd, mem.string(p, l));
+      const raw = fds.written(dirfd, this.pathString(p, l));
       if (raw === '') throw new WasiError('ENOENT');
       return [place(dirfd, raw), raw];
     };
@@ -791,7 +862,7 @@ export class WasiHost {
       path_mkfifo: (dirfd: number, p: number, l: number, mode: number) => {
         const { mkfifo } = this.o.fs;
         if (!mkfifo) return E.NOSYS;
-        const raw = fds.written(dirfd, mem.string(p, l));
+        const raw = fds.written(dirfd, this.pathString(p, l));
         if (raw === '') throw new WasiError('ENOENT');
         const path = this.undotted(
           dirfd === AT_FDCWD && !raw.startsWith('/') ? this.fromCwd(raw) : fds.resolve(dirfd, raw),
@@ -1119,6 +1190,15 @@ export class WasiHost {
         path_remove_directory: 1,
         path_unlink_file: 1,
         path_readlink: 1,
+        path_symlink: [[2, 3]],
+        path_link: [
+          [0, 2],
+          [4, 5],
+        ],
+        path_rename: [
+          [0, 1],
+          [3, 4],
+        ],
       }),
       ...this.socketImports(),
       poll_oneoff: (inPtr: number, outPtr: number, n: number, nevents: number) =>
@@ -1250,7 +1330,7 @@ export class WasiHost {
 
   private pathImports(): Record<string, WasiFunction> {
     const { mem, fds, o } = this;
-    const at = (dirfd: number, p: number, l: number) => this.lookup(dirfd, mem.string(p, l));
+    const at = (dirfd: number, p: number, l: number) => this.lookup(dirfd, this.pathString(p, l));
     const str = (dirfd: number, p: number, l: number) => fds.written(dirfd, this.pathString(p, l));
     const named = (
       dirfd: number,

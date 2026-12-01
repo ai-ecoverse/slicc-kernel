@@ -1,6 +1,7 @@
 import { ChangeView } from '../fs/changes.ts';
 import { rawWait } from '../kernel/cpu-clock.ts';
 import {
+  type DirectoryRoute,
   parseSyncFsStat,
   parseSyncFsUsage,
   SYNC_FS_OPS,
@@ -250,16 +251,46 @@ function holds(
   };
 }
 
+interface BridgeOptions {
+  timeoutMs?: number;
+  owners?: boolean;
+  links?: boolean;
+  changes?: SharedArrayBuffer;
+  direct?: boolean;
+  directory?: DirectoryRoute | undefined;
+  targetDirectory?: DirectoryRoute | undefined;
+  unscoped?: (() => SyncFsPosixBridge) | undefined;
+}
+
+function routed(req: SyncSabRequestBody, opts: BridgeOptions): SyncSabRequestBody {
+  if (!('path' in req) || ('handle' in req && req.handle !== undefined)) return req;
+  return {
+    ...req,
+    ...(opts.directory && { directory: opts.directory }),
+    ...(opts.targetDirectory && { targetDirectory: opts.targetDirectory }),
+  };
+}
+
+function directoryViews(
+  transport: SyncSabTransport,
+  opts: BridgeOptions,
+  base: () => SyncFsPosixBridge
+): Pick<SyncFsPosixBridge, 'fromDirectory' | 'unscoped'> {
+  return {
+    fromDirectory: (directory, targetDirectory) =>
+      createSyncFsSabBridge(transport, {
+        ...opts,
+        directory,
+        targetDirectory,
+        unscoped: opts.unscoped ?? base,
+      }),
+    ...(opts.unscoped && { unscoped: opts.unscoped }),
+  };
+}
+
 export function createSyncFsSabBridge(
   transport: SyncSabTransport,
-  opts: {
-    timeoutMs?: number;
-    owners?: boolean;
-    links?: boolean;
-    changes?: SharedArrayBuffer;
-    direct?: boolean;
-    directory?: import('./sync-fs-wire.ts').DirectoryRoute;
-  } = {}
+  opts: BridgeOptions = {}
 ): SyncFsPosixBridge {
   const direct = opts.direct ? { direct: true } : {};
   const timeoutMs = opts.timeoutMs ?? SYNC_FS_REQUEST_TIMEOUT_MS;
@@ -270,8 +301,12 @@ export function createSyncFsSabBridge(
   function run(req: SyncSabRequestBody, path: string, transfer?: Transferable[]): SyncFsResult {
     last = null;
     const silence = SYNC_FS_READ_ONLY.has(req.op) ? timeoutMs : Number.POSITIVE_INFINITY;
-    const routed = opts.directory ? { ...req, directory: opts.directory } : req;
-    const result = transport.call(routed, silence, `sync-sab bridge, '${path}'`, transfer);
+    const result = transport.call(
+      routed(req, opts),
+      silence,
+      `sync-sab bridge, '${path}'`,
+      transfer
+    );
     if (!result.ok) throw errnoError(result.errno, path, result.direct);
     return result;
   }
@@ -312,9 +347,9 @@ export function createSyncFsSabBridge(
     append: (path, body) => json({ op: 'append', path, body, ...id }, path) as number,
   });
 
-  return {
+  const bridge: SyncFsPosixBridge = {
     ...io({}),
-    fromDirectory: (directory) => createSyncFsSabBridge(transport, { ...opts, directory }),
+    ...directoryViews(transport, opts, () => bridge),
     pinned: (handle) => io({ handle }),
     kept: (handle) => json({ op: 'kept', path: '/', handle }, '/') === true,
     keptStat: (handle) => {
@@ -445,4 +480,5 @@ export function createSyncFsSabBridge(
         '/'
       ) as SyncFsRenames,
   };
+  return bridge;
 }

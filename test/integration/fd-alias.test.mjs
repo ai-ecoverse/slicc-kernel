@@ -153,12 +153,48 @@ const CHILDREN = [
   "os.chdir('..')",
   "base = os.open('parent/held', os.O_RDONLY | os.O_DIRECTORY)",
   "held = f'/proc/self/fd/{base}'",
+  "other = os.open('parent/other', os.O_RDONLY | os.O_DIRECTORY)",
+  "dst = f'/proc/self/fd/{other}'",
   "os.chmod('parent', 0o600)",
   "print('parent search', result(lambda: stat.S_ISDIR(os.stat(held + '/').st_mode)), result(lambda: contents(held + '/inside')), result(lambda: contents('parent/held/inside')))",
+  "print('rename through two fds', result(lambda: os.rename(held + '/rename-me', dst + '/renamed')))",
+  "print('link through two fds', result(lambda: os.link(dst + '/renamed', held + '/hard')))",
+  "print('symlink under fd', result(lambda: os.symlink('hard', held + '/soft')))",
+  "print('fifo under fd', result(lambda: os.mkfifo(dst + '/fifo')))",
+  'import ctypes',
+  'raw_chdir = ctypes.CDLL(None).__wasi_chdir',
+  'raw_chdir.argtypes = [ctypes.c_char_p, ctypes.c_size_t]',
+  "name = (held + '/sub').encode()",
+  "print('chdir under fd', raw_chdir(name, len(name)), flush=True)",
+  "os.chdir(os.environ['HOME_BASE'])",
   "os.chmod('parent', 0o700)",
   "os.chmod('parent/held', 0o600)",
   "print('held search', result(lambda: contents(held + '/inside')))",
   'os.close(base)',
+  'os.close(other)',
+  "print('closed entries', result(lambda: os.open(held + '/', os.O_CREAT | os.O_RDONLY)), result(lambda: os.mkdir(held + '/')), result(lambda: os.rename(held + '/', '/tmp/absent')))",
+  "keep = os.open('d', flags := os.O_RDONLY | os.O_DIRECTORY)",
+  "route = f'/proc/self/fd/{keep}'",
+  "r = os.open(route + '/unread', os.O_RDONLY)",
+  "w = os.open(route + '/written', os.O_WRONLY | os.O_CREAT, 0o600)",
+  "also = os.open('d/unread', os.O_RDONLY)",
+  'os.close(keep)',
+  "print('after close', result(lambda: os.read(r, 3)), result(lambda: os.read(also, 3)), result(lambda: os.write(w, b'written')), result(lambda: os.close(w)))",
+  'os.close(also)',
+  'os.close(r)',
+  "print('persisted', result(lambda: contents('d/written')))",
+  "renamed = os.open('d', flags)",
+  "os.rename('d', 'moved')",
+  "os.mkdir('d')",
+  "print('renamed route', result(lambda: contents(f'/proc/self/fd/{renamed}/child')))",
+  'os.close(renamed)',
+  "os.mkdir('gone')",
+  "os.chdir('gone')",
+  "home = os.environ['HOME_BASE']",
+  "os.rmdir(home + '/gone')",
+  "os.mkdir(home + '/gone')",
+  "os.mkdir(home + '/gone/sub')",
+  "print('deleted cwd', result(lambda: os.chdir('sub')))",
 ].join('\n');
 
 for (const users of ['off', 'enforce']) {
@@ -174,12 +210,12 @@ for (const users of ['off', 'enforce']) {
       [
         'bash',
         '-c',
-        'mkdir -p d/s parent/held && echo ok > d/child && touch d/s/mark && echo held > parent/held/inside',
+        'mkdir -p d/s parent/held/sub parent/other && echo ok > d/child && echo ok > d/unread && touch d/s/mark parent/held/rename-me && echo held > parent/held/inside',
       ],
       opts
     );
     assert.equal(made.status, 0, made.stderr);
-    const r = await kernel.run(['python3', '-c', CHILDREN], opts);
+    const r = await kernel.run(['python3', '-c', CHILDREN], { ...opts, env: { HOME_BASE: cwd } });
     assert.deepEqual(
       r.stdout.trim().split('\n'),
       [
@@ -199,7 +235,17 @@ for (const users of ['off', 'enforce']) {
         'name EEXIST ENOTDIR ENOTDIR EXDEV',
         'closed ENOENT',
         `parent search True held ${users === 'off' ? 'held' : 'EACCES'}`,
+        'rename through two fds None',
+        'link through two fds EPERM',
+        'symlink under fd None',
+        'fifo under fd None',
+        'chdir under fd 0',
         `held search ${users === 'off' ? 'held' : 'EACCES'}`,
+        'closed entries EISDIR EPERM EXDEV',
+        "after close b'ok\\n' b'ok\\n' 7 None",
+        'persisted written',
+        'renamed route ok',
+        'deleted cwd ENOENT',
       ],
       r.stderr
     );

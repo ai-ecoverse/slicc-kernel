@@ -34,6 +34,7 @@ import {
 import { joinName, realTarget } from '../fs/walk.ts';
 import { resolveSyncFsToken, type SyncFsTokenEntry } from './sync-fs-token-registry.ts';
 import {
+  type DirectoryRoute,
   HOLD_CREATED,
   HOLD_READ,
   HOLD_WRITE,
@@ -400,7 +401,8 @@ async function guard(
   g: Guard,
   path: string,
   req: SyncFsRequest,
-  cwd: string
+  cwd: string,
+  target: Guard
 ): Promise<GuardPaths | undefined> {
   const { op } = req;
   if (FOLLOWING.has(op) || NOT_FOLLOWING.has(op)) {
@@ -437,9 +439,9 @@ async function guard(
     }
     case 'rename': {
       const to = other();
-      await renamable(g, path, to);
+      await renamable(g, path, to, target);
       const fromWalked = await walkSafe(g, path, false);
-      const toWalked = await walkSafe(g, to, false);
+      const toWalked = await walkSafe(target, to, false);
       return { path: fromWalked, arg2: toWalked };
     }
     case 'copy': {
@@ -451,15 +453,15 @@ async function guard(
           () => true,
           () => false
         ));
-      await (there ? writable(g, op, to) : inParent(g, op, to));
-      return { path: await walkSafe(g, path, true), arg2: await walkSafe(g, to, false) };
+      await (there ? writable(target, op, to) : inParent(target, op, to));
+      return { path: await walkSafe(g, path, true), arg2: await walkSafe(target, to, false) };
     }
     case 'link': {
       const to = other();
       const follow = req.mode === 1;
-      await linkable(g, path, to, follow);
+      await linkable(g, path, to, follow, target);
       const fromWalked = await walkSafe(g, path, follow);
-      const toWalked = await walkSafe(g, to, false);
+      const toWalked = await walkSafe(target, to, false);
       return { path: fromWalked, arg2: toWalked };
     }
     case 'utimes':
@@ -624,7 +626,8 @@ async function guarded(
   if (LOOKS.has(req.op) && (await entry.holdsKept?.(path))) return {};
   try {
     await mayChange(entry, path, req);
-    const paths = await guard(g, path, req, entry.cwd);
+    const target = entry.targetStart === g.start ? g : { ...g, start: entry.targetStart };
+    const paths = await guard(g, path, req, entry.cwd, target);
     return { paths };
   } catch (err) {
     const refusal = (err as { code?: unknown }).code === 'EACCES';
@@ -828,17 +831,42 @@ export function staleFdCount(): number {
 
 export async function dispatchSyncFs(req: SyncFsRequest): Promise<SyncFsResult> {
   served++;
-  let entry = resolveSyncFsToken(req.token);
+  const entry = resolveSyncFsToken(req.token);
   if (!entry) return { ok: false, errno: 'EACCES', message: 'sync-fs: unknown or revoked token' };
-  if (req.directory) {
-    try {
-      const root = await entry.directoryPath?.(req.directory.fd);
-      if (root !== undefined && root === req.directory.root) entry = { ...entry, start: root };
-    } catch (err) {
-      return toErrno(err);
-    }
+  if (!req.directory && !req.targetDirectory) return serveRequest(entry, req);
+  return routedRequest(entry, req);
+}
+
+function beneath(path: string, root: string): boolean {
+  return root === '/' || path === root || path.startsWith(`${root}/`);
+}
+
+async function rebase(entry: SyncFsTokenEntry, route: DirectoryRoute | undefined, path: string) {
+  if (!route || !beneath(path, route.root)) return { path };
+  const root = await entry.directoryPath?.(route.fd, route.id);
+  if (root === undefined) throw syncError('EBADF', path);
+  const tail = path.slice(route.root.length).replace(/^\/+/, '');
+  return { path: tail ? joinName(root, tail) : root, start: root };
+}
+
+async function routedRequest(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<SyncFsResult> {
+  try {
+    const pair = NAMING.has(req.op);
+    const src =
+      !pair && req.targetDirectory?.path === req.path ? req.targetDirectory : req.directory;
+    const from = await rebase(entry, src, req.path);
+    const to = pair ? await rebase(entry, req.targetDirectory, req.arg2 ?? '') : undefined;
+    return await serveRequest(
+      {
+        ...entry,
+        ...(from.start && { start: from.start }),
+        ...(to?.start && { targetStart: to.start }),
+      },
+      { ...req, path: from.path, ...(to && { arg2: to.path }) }
+    );
+  } catch (e) {
+    return toErrno(e);
   }
-  return serveRequest(entry, req);
 }
 
 async function serveRequest(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<SyncFsResult> {
