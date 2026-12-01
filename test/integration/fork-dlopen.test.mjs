@@ -4,6 +4,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { setTestSyscallHook } from '../../dist/testing.js';
 
 const fixture = new URL('fixtures/dlfork/', import.meta.url);
 
@@ -23,6 +24,11 @@ test('a forked WASIX child keeps the side modules its parent loaded, their data 
     '/usr/lib/libdlside.so',
     await readFile(new URL('lib/libdlside.so', fixture))
   );
+  let checks = 0;
+  setTestSyscallHook(({ op }) => {
+    if (op === 'dl-allowed') checks++;
+  });
+  t.after(() => setTestSyscallHook(undefined));
   const expected = {
     status: 0,
     stdout:
@@ -40,6 +46,7 @@ test('a forked WASIX child keeps the side modules its parent loaded, their data 
       'parent: add=47 count=42 inits=1\nchild: add=48 count=42 bump=43 inits=1\nparent: child exit=7 count=42\n',
     stderr: '',
   });
+  assert.equal(checks, 0);
 });
 
 function needsFrom(name, dir) {

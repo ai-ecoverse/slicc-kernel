@@ -286,7 +286,7 @@ async function sudoKernel(t, variants, answer) {
   return { asked, root, cone };
 }
 
-test("sudo runs the variant the kept environment picks from a package behind root's own links, hashing only what it hashed before", async (t) => {
+test("sudo runs the variant the kept environment picks from a root-only package behind root's own links without listing it as user-writable", async (t) => {
   const { asked, root, cone } = await sudoKernel(t, VARIANTS, () => 'once');
   await root(
     'mkdir -p /opt/store && mv /node_modules/pick /opt/store/pick && ln -s /opt/store/pick /node_modules/pick'
@@ -296,11 +296,11 @@ test("sudo runs the variant the kept environment picks from a package behind roo
     stdout: 'fork\nplain\n',
     stderr: '',
   });
-  const store = '/opt/store/pick';
-  assert.deepEqual(
-    asked.at(-1).userWritable.map((file) => file.path),
-    [`${store}/bin/plain.wasm`, `${store}/package.json`]
-  );
+  assert.equal(asked.length, 2);
+  for (const req of asked) {
+    assert.equal(Object.hasOwn(req, 'userWritable'), false);
+    assert.equal(Object.hasOwn(req, 'routeSha256'), false);
+  }
 });
 
 test('a swap of the default and variant links after the approval runs neither, and sudo refuses a variant behind a link the caller can repoint', async (t) => {
