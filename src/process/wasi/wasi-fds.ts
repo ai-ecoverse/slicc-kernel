@@ -816,6 +816,12 @@ export class WasiFds {
     return !alive;
   }
 
+  written(dirfd: number, path: string): string {
+    if (path !== '.') return path;
+    const e = this.find(dirfd);
+    return e?.type === 'dir' && e.preopen !== undefined && !this.cwdEntry(e) ? e.path : path;
+  }
+
   resolve(dirfd: number, path: string, kind?: SearchKind): string {
     if (path === '') throw new WasiError('ENOENT');
     if (path.startsWith('/')) return this.joined(path, kind);

@@ -489,6 +489,7 @@ interface LoadedProgram {
 }
 
 interface Redeemer {
+  resolved: string;
   ppid: number;
   cred: Readonly<Cred>;
   scope: string;
@@ -766,12 +767,10 @@ function shebang(head: Uint8Array): string[] | undefined {
     .split(/[ \t]+/);
 }
 
-async function rootOnly(fs: KernelFs, path: string, dir = false): Promise<boolean> {
-  const names = chain(path);
-  for (const [i, at] of names.entries()) {
+async function rootOnlyDir(fs: KernelFs, path: string): Promise<boolean> {
+  for (const at of chain(path)) {
     const st = await fs.lstat(at).catch(() => undefined);
-    const kind = i === names.length - 1 && !dir ? st?.isFile : st?.isDirectory;
-    if (!kind || st?.uid !== 0 || (st.mode & 0o022) !== 0) return false;
+    if (!st?.isDirectory || st.uid !== 0 || (st.mode & 0o022) !== 0) return false;
   }
   return true;
 }
@@ -1400,7 +1399,7 @@ export class Launcher {
   private async rootOnlyPath(root: string): Promise<boolean> {
     for (const at of chain(root)) {
       const real = await physicalPathAsync(this.base, at);
-      if (!(await rootOnly(this.base, real, true))) return false;
+      if (!(await rootOnlyDir(this.base, real))) return false;
     }
     return true;
   }
@@ -1966,7 +1965,7 @@ export class Launcher {
 
   private async redeem(
     req: ChildSpawnRequest,
-    { ppid, cred, scope, booked }: Redeemer,
+    { ppid, cred, scope, booked, resolved }: Redeemer,
     planned: Planned
   ): Promise<Redeemed & { pid: number; cwd: string }> {
     const { [TICKET_ENV]: ticket = '', ...env } = req.env;
@@ -1975,17 +1974,20 @@ export class Launcher {
     const argv = named ? [req.argv0 as string, ...req.argv.slice(1)] : req.argv;
     const exact =
       booked?.pid === caller &&
-      req.file === booked.path &&
+      resolved === booked.path &&
       (await physicalPathAsync(this.base, req.cwd)) === booked.cwd &&
       (await argvDigest(argv)) === booked.argv;
     if (!exact) throw new SpawnError('EACCES');
-    const { requested: path, requestedCwd: cwd, path: resolved } = booked;
+    const { requested: path, requestedCwd: cwd } = booked;
     const pid = this.nextPid++;
     const ids = { pid: req.exec ? caller : pid, ppid: caller };
     const stamp = await this.sealed.stamp(ids, cred, this.tagsOf(ppid));
     const interpreters = await this.interpreterChain(planned, booked.cwd, scope);
-    const trusted =
-      this.usersMode === 'enforce' && (await this.trustedFiles(planned, req.file, booked.cwd));
+    const trust = async (plan: Planned) =>
+      this.usersMode === 'enforce' &&
+      (req.file === resolved || (await this.sudoer.trustedThrough(req.file))) &&
+      (await this.trustedFiles(plan, resolved, booked.cwd));
+    const trusted = await trust(planned);
     const swap = await this.sealed.consume({
       ticket,
       stamp,
@@ -2009,8 +2011,7 @@ export class Launcher {
       const same =
         sameList(planFiles(next), planFiles(planned)) &&
         sameList(await this.interpreterChain(next, booked.cwd, scope), interpreters) &&
-        (this.usersMode === 'enforce' && (await this.trustedFiles(next, req.file, booked.cwd))) ===
-          trusted;
+        (await trust(next)) === trusted;
       if (!same) throw new SpawnError('EACCES');
     };
     return { env, pid, cwd: booked.cwd, ...(scrub ? { scrub } : {}), recheck };
@@ -2042,7 +2043,8 @@ export class Launcher {
     const files = await this.backingOf(planned, file, cwd);
     files.push(...(planned.target.variants ?? []).map((variant) => variant.wasm));
     for (const at of files) {
-      if (!(await rootOnly(this.base, await physicalPathAsync(this.base, at)))) return false;
+      if (!(await this.sudoer.trustedThrough(at))) return false;
+      if (!(await this.base.stat(at).catch(() => undefined))?.isFile) return false;
     }
     return true;
   }
@@ -3273,8 +3275,8 @@ export class Launcher {
       const planned = await this.checkedPlan({ ...req, file }, { ppid, cred, scope }, fds);
       const pin = await this.unchanged(planned, file, req.cwd, grant);
       const { recheck, ...redeemed } = await this.redeemed(
-        { ...req, file },
-        { ppid, cred, scope, booked },
+        req,
+        { ppid, cred, scope, booked, resolved: file },
         planned,
         fds
       );

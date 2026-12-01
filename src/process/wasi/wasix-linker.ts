@@ -1,5 +1,4 @@
 import { type DylinkInfo, dylinkInfo } from './dylink.ts';
-import { normalize } from './wasi-files.ts';
 import { reseatTls } from './wasix-fork.ts';
 import { type Scalar, Trampolines } from './wasix-trampoline.ts';
 import { FuncTypes } from './wasm-functypes.ts';
@@ -42,6 +41,8 @@ export interface LinkerHost {
   hostImports(module: WebAssembly.Module): WebAssembly.Imports;
 
   real?(path: string): string;
+
+  resolve(path: string): string;
 }
 
 interface Linked {
@@ -57,6 +58,12 @@ interface Linked {
 }
 
 export class DlError extends Error {}
+
+function codeOf(e: unknown): string {
+  const code = (e as { code?: unknown } | null)?.code;
+  if (typeof code !== 'string') throw e;
+  return code;
+}
 
 export class WasixLinker {
   readonly table: WebAssembly.Table;
@@ -334,13 +341,29 @@ export class WasixLinker {
   }
 
   private locate(name: string, cwd: string, ldPath: readonly string[]): string {
-    if (name.includes('/'))
-      return name.startsWith('/') ? normalize(name) : normalize(`${cwd}/${name}`);
+    if (name.includes('/')) {
+      try {
+        return this.host.resolve(name.startsWith('/') ? name : `${cwd}/${name}`);
+      } catch (e) {
+        throw new DlError(`${name}: cannot open shared object file (${codeOf(e)})`);
+      }
+    }
     for (const dir of [...ldPath.filter(Boolean), ...LIBRARY_DIRS]) {
-      const path = normalize(`${dir.startsWith('/') ? '' : `${cwd}/`}${dir}/${name}`);
-      if (this.byPath.has(path) || this.host.read(path)) return path;
+      const path = this.candidate(`${dir.startsWith('/') ? '' : `${cwd}/`}${dir}/${name}`);
+      if (path !== undefined) return path;
     }
     throw new DlError(`${name}: not found`);
+  }
+
+  private candidate(name: string): string | undefined {
+    let path: string;
+    try {
+      path = this.host.resolve(name);
+    } catch (e) {
+      codeOf(e);
+      return undefined;
+    }
+    return this.byPath.has(path) || this.host.read(path) ? path : undefined;
   }
 
   private load(path: string, cwd: string, ldPath: readonly string[]): Linked {
