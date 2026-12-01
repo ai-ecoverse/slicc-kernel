@@ -231,7 +231,7 @@ const IDS = [
   "C = pwd.getpwnam('cone').pw_uid",
   'def run(label):',
   '    print(label, flush=True)',
-  "    args = ['dotaccess', 'r/.', 'r/..', 'e/.'] + (['r/d/../x'] if os.environ.get('DEEP') else [])",
+  "    args = ['dotaccess', 'r/.', 'r/..', 'e/.'] + (['r/d/../x', 'dn'] if os.environ.get('DEEP') else [])",
   "    pid = os.posix_spawn('/usr/bin/dotaccess', args, dict(os.environ))",
   '    os.waitpid(pid, 0)',
   'os.setresuid(C, 0, 0)',
@@ -253,7 +253,7 @@ async function ids(t, options) {
     );
   }
   await kernel.users.add({ name: 'cone' });
-  const setup = 'mkdir -p w/r/d w/e && touch w/r/x && chmod 700 w/r';
+  const setup = 'mkdir -p w/r/d w/e && touch w/r/x && chmod 700 w/r && ln -s /dev/null w/dn';
   const made = await kernel.run(['bash', '-c', setup], { cwd: '/home/cone' });
   assert.equal(made.status, 0, made.stderr);
   const r = await kernel.run(['python3', '-c', IDS], {
@@ -296,9 +296,16 @@ for (const [where, options] of [
         expected.indexOf('effective cone'),
         0,
         'r/d/../x access Permission denied',
-        'r/d/../x eaccess ok'
+        'r/d/../x eaccess ok',
+        'dn access ok',
+        'dn eaccess ok'
       );
-      expected.push('r/d/../x access ok', 'r/d/../x eaccess Permission denied');
+      expected.push(
+        'r/d/../x access ok',
+        'r/d/../x eaccess Permission denied',
+        'dn access ok',
+        'dn eaccess ok'
+      );
     }
     assert.deepEqual(await ids(t, options), expected);
   });

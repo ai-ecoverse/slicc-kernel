@@ -4,6 +4,8 @@ import { NAME_MAX, storedSize } from './limits.ts';
 import { fsError } from './types.ts';
 import { joinName, parentOf } from './walk.ts';
 
+const VIRTUAL_ROOTS = new Set(['/dev', '/proc', '/sys']);
+
 async function child(g: Guard, dir: string, name: string): Promise<string> {
   const st = await g.fs.stat(dir);
   if (!st.isDirectory) throw fsError('ENOTDIR', dir);
@@ -31,7 +33,7 @@ export async function checkPathAccess(
   mode: number,
   effective: boolean,
   nofollow: boolean
-): Promise<void> {
+): Promise<boolean> {
   if (!raw) throw fsError('ENOENT', raw);
   if (mode & ~7) throw fsError('EINVAL', raw);
   const g = effective ? given : { ...given, cred: realIds(given.cred) };
@@ -43,6 +45,7 @@ export async function checkPathAccess(
   while (todo.length) {
     const name = todo.shift() as string;
     const next = await child(g, at, name);
+    if (VIRTUAL_ROOTS.has(next)) return false;
     const st = await g.fs.lstat(next);
     if (st.isSymbolicLink && (todo.length || !nofollow)) {
       if (!trustedLink(permOf(st), g.links)) deny(g, 'follow', next);
@@ -55,4 +58,5 @@ export async function checkPathAccess(
   const st = await (nofollow ? g.fs.lstat(at) : g.fs.stat(at));
   if (mode & W_OK && st.readonly) throw fsError('EROFS', at);
   await need(g, 'access', at, mode, { follow: !nofollow });
+  return true;
 }
