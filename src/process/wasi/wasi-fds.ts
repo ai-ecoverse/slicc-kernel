@@ -1256,7 +1256,7 @@ export class WasiFds {
   ): number {
     const { readable, writable } = openAccess(existing, oflags, rights);
     const append = (fdflags & FDFLAGS.APPEND) !== 0;
-    const flags = (writable ? (readable ? O_RDWR : O_WRONLY) : 0) | (append ? O_APPEND : 0);
+    const flags = fileFlags(readable, writable, append);
 
     const made = created || (!existing && this.createNew(path, oflags, mode));
 
@@ -1467,6 +1467,10 @@ function openAccess(
   return { readable: (rights & RIGHTS.FD_READ) !== 0n || !writable, writable };
 }
 
+function fileFlags(readable: boolean, writable: boolean, append: boolean): number {
+  return (writable ? (readable ? O_RDWR : O_WRONLY) : 0) | (append ? O_APPEND : 0);
+}
+
 function promoteRequest(
   fd: number,
   f: LocalFile,
@@ -1479,7 +1483,7 @@ function promoteRequest(
     op: 'fd-promote',
     fd,
     path: f.path,
-    flags: (f.writable ? (f.readable ? O_RDWR : O_WRONLY) : 0) | (f.append ? O_APPEND : 0),
+    flags: fileFlags(f.readable, f.writable, f.append),
     position: f.offset,
     ...(joins ? {} : { contents: f.buffer.contents() }),
     ...(orphan ? { orphan: true } : {}),
