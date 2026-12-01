@@ -85,7 +85,12 @@ export interface PollState {
   error?: boolean;
 }
 
+export const PATH_ONLY = 0o10000000;
+
 export interface KernelFile {
+  pathOnly?: true;
+  reopen?(write: boolean): OpenFile;
+
   read?(max: number, signal?: AbortSignal): Promise<Uint8Array>;
 
   peek?(max: number, signal?: AbortSignal): Promise<Uint8Array>;
@@ -240,9 +245,17 @@ export function bytesSource(data: Uint8Array): OpenFile {
   });
 }
 
-export function memoryFile(data: Uint8Array, path: string, position = 0): OpenFile {
+export function memoryFile(data: Uint8Array, path: string, position = 0, orphan = false): OpenFile {
   let offset = position;
   return new OpenFile({
+    ...(orphan
+      ? {
+          reopen(write: boolean) {
+            if (write) throw new KernelError('EBADF');
+            return memoryFile(data, path, 0, true);
+          },
+        }
+      : {}),
     read: async (max) => {
       const out = data.subarray(offset, offset + max);
       offset += out.length;
@@ -261,7 +274,7 @@ export function memoryFile(data: Uint8Array, path: string, position = 0): OpenFi
     resize: async () => {
       throw new KernelError('EBADF');
     },
-    stat: async () => ({ path, size: data.length }),
+    stat: async () => ({ path, size: data.length, ...(orphan ? { orphan: true as const } : {}) }),
     close: () => {},
   });
 }
@@ -360,6 +373,15 @@ export class FdTable {
 
   private readonly status = new Map<number, number>();
 
+  preopened(path: string, id: string): boolean {
+    for (const open of this.fds.values()) {
+      const m = open.file.heldMeta;
+      if (!m || !('dir' in m) || !m.preopen || m.preopen === '.' || m.preopen === './') continue;
+      if (m.rootId !== undefined ? m.rootId === id : m.dir === path) return true;
+    }
+    return false;
+  }
+
   get(fd: number): OpenFile {
     const file = this.fds.get(fd);
     if (!file) throw new KernelError('EBADF');
@@ -440,6 +462,12 @@ export class FdTable {
     await Promise.resolve(previous?.release()).catch(() => undefined);
   }
 
+  reopen(fd: number, write: boolean, ifAvailable = false): number | null {
+    const source = this.get(fd);
+    if (!source.file.reopen) return ifAvailable ? null : this.dup(fd, 3);
+    return this.install(source.file.reopen(write), 3);
+  }
+
   dup(fd: number, min = 0): number {
     return this.install(this.get(fd).retain(), min);
   }
@@ -464,11 +492,16 @@ export class FdTable {
     return file.release();
   }
 
-  fork(): FdTable {
+  copyFiles(): FdTable {
     const child = new FdTable();
     for (const [fd, file] of this.fds) child.fds.set(fd, file.retain());
     for (const fd of this.cloexec) child.cloexec.add(fd);
     for (const [fd, flags] of this.status) child.status.set(fd, flags);
+    return child;
+  }
+
+  fork(): FdTable {
+    const child = this.copyFiles();
     child.handles = this.handles?.fork();
     return child;
   }

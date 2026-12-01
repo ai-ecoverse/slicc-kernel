@@ -55,6 +55,8 @@ export interface SyncFsRequest {
   targetDirectory?: DirectoryRoute;
   op: SyncFsOp;
   path: string;
+  accessPath?: string;
+  effective?: boolean;
   body?: Uint8Array;
   arg2?: string;
   mode?: number;
@@ -193,6 +195,14 @@ export interface SyncFsPosixBridge {
     seen?: { gen?: number; nofollow?: boolean; ino?: number }
   ): number | undefined;
   heldReal?(handle: number): string | undefined;
+  checkPath?(
+    raw: string,
+    dir: string,
+    mode: number,
+    effective: boolean,
+    nofollow: boolean
+  ): boolean | string;
+  resizeAccess?(path: string, handle: number): void;
   access?(path: string, mode: number, kind?: AccessKind, nofollow?: boolean): void;
   create?(path: string, mode?: number, opening?: boolean): SyncFsCreated | undefined | void;
   mkfifo?(path: string, mode: number): void;

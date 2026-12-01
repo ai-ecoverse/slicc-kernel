@@ -22,6 +22,7 @@ import type { LinkRecord } from '../process/wasi/wasix-linker.ts';
 import { statJson } from '../realm/sync-fs-dispatch.ts';
 import type { SourceCheck } from '../realm/sync-fs-token-registry.ts';
 import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
+import type { BlockedMask } from '../realm/sync-sab-wire.ts';
 import {
   type SudoCall,
   type SudoResult,
@@ -95,6 +96,7 @@ import {
 import { KernelSocket, LoopbackNet } from './socket.ts';
 import { socketNames } from './socket-nodes.ts';
 import { SOCKET_OPS, type SocketSyscall, socketSyscall } from './socket-syscalls.ts';
+import { childGroup, type SpawnAttributes, type SpawnFrame } from './spawn-setup.ts';
 import { inSys, SysTree } from './sysfs.ts';
 import { testSyscallHook } from './test-hooks.ts';
 import { repeating } from './timer.ts';
@@ -170,7 +172,7 @@ export type WasmSyscall =
     }
   | { op: 'fd-pread'; fd: number; offset: number; max: number }
   | { op: 'fd-pwrite'; fd: number; offset: number; body: Uint8Array }
-  | { op: 'fd-resize'; fd: number; size: number }
+  | { op: 'fd-resize'; fd: number; size: number; posix?: true }
   | { op: 'fd-vfs-stat'; fd: number; identity?: boolean; full?: boolean }
   | { op: 'fd-chmod'; fd: number; mode: number }
   | { op: 'fd-chown'; fd: number; uid?: number; gid?: number }
@@ -183,6 +185,7 @@ export type WasmSyscall =
   | { op: 'fd-select'; read: number[]; write: number[]; timeoutMs: number }
   | { op: 'fd-info'; fd: number }
   | { op: 'fd-dup'; fd: number; min?: number }
+  | { op: 'fd-reopen'; fd: number; write: boolean; ifAvailable?: boolean }
   | { op: 'fd-reserve'; fd?: number; min?: number; meta?: HeldMeta; directoryId?: string }
   | { op: 'fd-search-dir'; fd: number; hold?: true }
   | { op: 'fd-directory-route'; fd: number }
@@ -261,6 +264,8 @@ export type WasmSyscall =
       stdio: ChildStdio[];
       pgid?: number;
       session?: true;
+      blocked?: BlockedMask;
+      dispositions?: { defaults: number; ignored: number };
       deathSignal?: number;
 
       inherit?: InheritedSlot[];
@@ -389,6 +394,12 @@ function isVfsSyscall(req: FdSyscall): req is VfsSyscall {
   );
 }
 
+function resizeRights(file: KernelFile, posix?: boolean): void {
+  if (!posix) return;
+  if (file.pathOnly) throw new KernelError('EBADF');
+  if (!file.write) throw new KernelError('EINVAL');
+}
+
 function isFdSyscall(req: WasmSyscall): req is FdSyscall {
   return req.op.startsWith('fd-');
 }
@@ -434,6 +445,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'fd-select',
   'fd-info',
   'fd-dup',
+  'fd-reopen',
   'fd-reserve',
   'fd-search-dir',
   'fd-directory-route',
@@ -645,11 +657,11 @@ export interface WasmProcessOptions {
 
   writesBack?: (pid: number) => boolean;
 
-  processes?: () => ProcessListing;
+  processes?: (viewer: Cred) => ProcessListing;
 
   dlAllowed?: ((asked: string, real: string) => Promise<boolean>) | undefined;
 
-  binfmts?: () => Promise<BinfmtLine[]>;
+  binfmts?: (viewer: Cred) => Promise<BinfmtLine[]>;
 
   sudo?: (
     call: SudoCall,
@@ -922,9 +934,14 @@ export class WasmProcess {
     return true;
   }
 
-  private async spawn(req: Extract<WasmSyscall, { op: 'proc-spawn' }>): Promise<number> {
-    const { file, argv, argv0, env, cwd, chdir, stdio, inherit, exec, pgid, session, deathSignal } =
-      req;
+  private async spawn(
+    req: Extract<WasmSyscall, { op: 'proc-spawn' }>,
+    prepared?: WasmProcess,
+    attrs?: SpawnAttributes
+  ): Promise<number> {
+    const source = prepared?.fds ?? this.fds;
+    const { file, argv, argv0, env, cwd, chdir, stdio, inherit, exec, deathSignal } = req;
+    const { pgid, session, blocked } = attrs ?? req;
     if (deathSignal !== undefined && (exec || !isSignal(deathSignal))) {
       throw new KernelError('EINVAL');
     }
@@ -941,19 +958,38 @@ export class WasmProcess {
       ...group,
       ...(exec ? { exec } : {}),
       search: req.search,
+      ...(blocked ? { blocked } : {}),
+      ...(req.dispositions ? { dispositions: req.dispositions } : {}),
     };
-    const descriptor = req.dirfd === undefined ? undefined : this.fds.get(req.dirfd);
+    const descriptor = req.dirfd === undefined ? undefined : source.get(req.dirfd);
     const directory = descriptor && directories.get(descriptor);
     if (descriptor && (!directory || !chdir)) throw new KernelError('ENOTDIR');
     descriptor?.retain();
     const pid = await this.children
-      .spawn(directory ? { ...spawned, directory } : spawned, stdio, inherit)
+      .spawn(directory ? { ...spawned, directory } : spawned, stdio, inherit, undefined, prepared)
       .finally(() => descriptor?.release());
     if (deathSignal !== undefined) this.onDeath(pgid === 0 || session ? -pid : pid, deathSignal);
     if (!exec) return pid;
     if (this.killed) void Promise.allSettled([this.options.kill?.(pid, SIG.KILL)]);
     else this.adoptExec(pid);
     return pid;
+  }
+
+  spawnFrame(attrs: SpawnAttributes): SpawnFrame {
+    const group = childGroup(this.options.jobs, this.pid, attrs);
+    if (typeof group === 'string') throw new SpawnError(group === 'ESRCH' ? 'EPERM' : group);
+    const caller = this.cred;
+    const cred = attrs.resetIds
+      ? { ...caller, euid: caller.ruid, suid: caller.ruid, egid: caller.rgid, sgid: caller.rgid }
+      : caller;
+    const child = new WasmProcess(this.pid, this.fds.copyFiles(), {
+      ...this.options,
+      cred,
+      umask: this.umask,
+      nodes: this.nodes,
+    });
+    child.replacements = this.replacements;
+    return { child, launch: (req) => this.spawn(req, child, attrs) };
   }
 
   private onDeath(target: number, sig: number): void {
@@ -1838,7 +1874,7 @@ export class WasmProcess {
     const binfmts = inBinfmtMisc(path) ? await this.binfmtList() : [];
     const tree = new ProcTree(
       {
-        procList: () => this.options.processes?.() ?? { boot: 0, processes: [] },
+        procList: () => this.options.processes?.(this.cred) ?? { boot: 0, processes: [] },
         mountList: () => this.options.mounts?.() ?? [],
         binfmtList: () => binfmts,
       },
@@ -1922,6 +1958,12 @@ export class WasmProcess {
         if (req.on) this.fds.setCloseOnExec(req.fd);
         else this.fds.clearCloseOnExec(req.fd);
         return { ok: true, kind: 'void' };
+      case 'fd-reopen':
+        return {
+          ok: true,
+          kind: 'json',
+          json: this.fds.reopen(req.fd, req.write, req.ifAvailable),
+        };
       case 'fd-dup':
         return { ok: true, kind: 'json', json: this.fds.dup(req.fd, req.min ?? 3) };
       case 'fd-reserve':
@@ -2037,6 +2079,7 @@ export class WasmProcess {
       case 'fd-pwrite':
         return { ok: true, kind: 'json', json: await file.pwrite(req.body, req.offset) };
       case 'fd-resize':
+        resizeRights(file, req.posix);
         await file.resize(req.size);
         return { ok: true, kind: 'void' };
       case 'fd-vfs-stat': {
@@ -2562,7 +2605,7 @@ export class WasmProcess {
         return {
           ok: true,
           kind: 'json',
-          json: this.options.processes?.() ?? { boot: 0, processes: [] },
+          json: this.options.processes?.(this.cred) ?? { boot: 0, processes: [] },
         };
       case 'mount-list':
         return { ok: true, kind: 'json', json: this.options.mounts?.() ?? [] };
@@ -2644,7 +2687,7 @@ export class WasmProcess {
   }
 
   private async binfmtList(): Promise<BinfmtLine[]> {
-    return (await this.options.binfmts?.()) ?? [];
+    return (await this.options.binfmts?.(this.cred)) ?? [];
   }
 
   private async visudo(req: VisudoCall): Promise<VisudoResult> {
