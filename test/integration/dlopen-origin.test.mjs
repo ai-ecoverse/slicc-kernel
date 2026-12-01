@@ -114,6 +114,50 @@ test('WASIX uses dynamic string tokens in main and side dependencies, runpaths, 
   );
 });
 
+test('an ordinary WASIX launch searches an environment-only directory; sudo-pinned and unequal-ID launches do not', {
+  timeout: 180_000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasm-coreutils');
+  await install(kernel, 'wasix-python');
+  await kernel.users.add({ name: 'cone' });
+  const folder = '/opt/dst-test';
+  const lib = 'only-in-env.so';
+  await kernel.writeFile(`${folder}/${lib}`, await readFile(new URL('lib/libdlside.so', fixture)));
+  const env = { LD_LIBRARY_PATH: folder };
+  await kernel.writeFile(
+    '/node_modules/probe/package.json',
+    JSON.stringify({
+      slicc: { abi: 'wasi', commands: { dlprobe: { wasm: 'bin/run.wasm', env } } },
+    })
+  );
+  await kernel.writeFile(
+    '/node_modules/probe/bin/run.wasm',
+    await readFile(new URL('bin/dlfork.wasm', fixture))
+  );
+  await kernel.writeFile(
+    '/etc/sudoers.d/dlprobe',
+    'NOPASSWD cone (cone) Cmnd /usr/bin/dlprobe only-in-env.so\n'
+  );
+  assert.equal((await kernel.run(['chmod', '440', '/etc/sudoers.d/dlprobe'])).status, 0);
+  const as = { user: 'cone', cwd: '/home/cone', env };
+  const normal = await kernel.run(['dlprobe', lib], as);
+  assert.equal(normal.status, 0, normal.stderr + normal.stdout);
+  assert.match(normal.stdout, /^parent: add=47/);
+  const missing = `dlopen: ${lib}: cannot open shared object file: No such file or directory\n`;
+  const sudo = await kernel.run(['sudo', '-n', '-u', 'cone', '/usr/bin/dlprobe', lib], as);
+  assert.deepEqual([sudo.status, sudo.stdout], [1, missing], sudo.stderr);
+  const script = [
+    'import os',
+    "uid = os.stat('/home/cone').st_uid",
+    'os.setresuid(0, uid, uid)',
+    `os.execve('/usr/bin/dlprobe', ['dlprobe','${lib}'], dict(os.environ))`,
+  ].join('\n');
+  const different = await kernel.run(['python3', '-c', script], { cwd: '/', env });
+  assert.deepEqual([different.status, different.stdout], [1, missing], different.stderr);
+});
+
 for (const users of ['off', 'enforce']) {
   test(`a WASIX side module reached through a symlink in another directory finds its needed libraries from the directory of the link, as $ORIGIN and as the first search entry, $ORIGIN keeps the spelling the library was found by, and a $& in it stays literal, with users ${users} (#1999)`, {
     timeout: 180_000,
