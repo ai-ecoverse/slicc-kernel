@@ -650,15 +650,21 @@ function absoluteOf(path: string, cwd: string): string {
 export function fdOfPath(
   Fs: ProcessFs,
   path: string,
-  cwd = path.startsWith('/') ? '/' : Fs.cwd()
+  cwd = path.startsWith('/') ? '/' : Fs.cwd(),
+  create?: 'entry' | 'open'
 ): number | undefined {
-  const alias = descriptorPath(path, cwd);
+  const alias = descriptorPath(path, cwd, Fs.sliccPid);
   if (!alias?.tail) return alias?.fd;
+  if (create && /^\/+$/.test(alias.tail)) {
+    if (create === 'open') throw new Fs.ErrnoError(wasiErrno('EISDIR'));
+    if (Fs.getStream(alias.fd)) throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+    return undefined;
+  }
   const stream = Fs.getStream(alias.fd);
   if (!stream) throw new Fs.ErrnoError(wasiErrno('ENOENT'));
   const mode = (Fs.fstat?.(alias.fd) as { mode?: number } | undefined)?.mode ?? stream.node.mode;
   if (!Fs.isDir(mode)) throw new Fs.ErrnoError(wasiErrno('ENOTDIR'));
-  return alias.tail === '/' || alias.tail === '/.' ? alias.fd : undefined;
+  return /^(?:\/|\/\.)+$/.test(alias.tail) ? alias.fd : undefined;
 }
 
 const DIR_MODE = 0o040555;
@@ -1115,12 +1121,15 @@ function refusedCreation(
   Fs: ProcessFs & CreationFs,
   heap: WebAssembly.Memory,
   dirfd: number,
-  ptr: number
+  ptr: number,
+  create: 'entry' | 'open' | undefined
 ) {
   const name = cString(heap, ptr);
+  if (!name) return -wasiErrno('ENOENT');
+  if (!create) return 0;
   const cwd = name.startsWith('/') ? '/' : baseOf(Fs, dirfd);
   try {
-    fdOfPath(Fs, name, cwd);
+    fdOfPath(Fs, name, cwd, create);
   } catch (err) {
     return -errnoOf(err);
   }
@@ -1141,38 +1150,38 @@ export function devCreations(
   memory: () => WebAssembly.Memory | undefined,
   glue?: KernelImports
 ): void {
-  const check = (dirfd: number, ptr: number) => {
+  const check = (dirfd: number, ptr: number, create: 'entry' | 'open' | undefined) => {
     const Fs = fs() as (ProcessFs & CreationFs) | undefined;
     const heap = memory();
-    return Fs && heap ? refusedCreation(Fs, heap, dirfd, ptr) : 0;
+    return Fs && heap ? refusedCreation(Fs, heap, dirfd, ptr, create) : 0;
   };
   wrapImport(
     imports,
     'openat',
     glue,
     (own) => (dirfd, path, flags, varargs) =>
-      (flags & O_CREAT && check(dirfd, path)) || own(dirfd, path, flags, varargs),
+      check(dirfd, path, flags & O_CREAT ? 'open' : undefined) || own(dirfd, path, flags, varargs),
     true
   );
   wrapImport(
     imports,
     'mkdirat',
     glue,
-    (own) => (dirfd, path, mode) => check(dirfd, path) || own(dirfd, path, mode),
+    (own) => (dirfd, path, mode) => check(dirfd, path, 'entry') || own(dirfd, path, mode),
     true
   );
   wrapImport(
     imports,
     'mknodat',
     glue,
-    (own) => (dirfd, path, mode, dev) => check(dirfd, path) || own(dirfd, path, mode, dev),
+    (own) => (dirfd, path, mode, dev) => check(dirfd, path, 'entry') || own(dirfd, path, mode, dev),
     true
   );
   wrapImport(
     imports,
     'symlinkat',
     glue,
-    (own) => (target, dirfd, path) => check(dirfd, path) || own(target, dirfd, path),
+    (own) => (target, dirfd, path) => check(dirfd, path, 'entry') || own(target, dirfd, path),
     true
   );
 }

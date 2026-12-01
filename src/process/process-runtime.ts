@@ -831,7 +831,7 @@ export async function runWasmProcess(
   atExit = () => streams.exiting();
   useMounts(running.FS, { ...init.env, HOSTNAME: initHostname(init) }, true);
   useZeroDevices(running.FS);
-  useProcfs(running.FS as unknown as ProcFs, sys, init.pid);
+  useProcfs(running.FS as unknown as ProcFs, sys, id.pid);
   if (init.fork) restoreForkedStreams(running.FS, streams, init.fork.streams ?? []);
   else {
     wireKernelStdio(running.FS, streams, sys);

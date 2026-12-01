@@ -191,6 +191,50 @@ const JSPI =
 const ASYNC = { emscripten: 'kernel', blocking: 'async' };
 const NO_JSPI = JSPI ? false : 'this Node has no WebAssembly.Suspending (JSPI)';
 
+for (const [name, options, skip] of [
+  ['glue', {}, false],
+  ['kernel', { emscripten: 'kernel' }, false],
+  ['JSPI', ASYNC, NO_JSPI],
+]) {
+  test(`Emscripten ${name} distinguishes a slashed fd creation from a traversal past the fd`, {
+    skip,
+  }, async (t) => {
+    const kernel = await createNodeKernel(options);
+    t.after(() => kernel.terminate());
+    for (const path of ['package.json', 'bin/fdtail', 'bin/fdtail.wasm']) {
+      await kernel.writeFile(
+        '/node_modules/fdtail/' + path,
+        await readFile(new URL('fixtures/fdtail/' + path, import.meta.url))
+      );
+    }
+    const r = await kernel.run(['fdtail'], { cwd: '/tmp' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(
+      r.stdout.trimEnd().split('\n'),
+      [
+        'pid chmod slash Not a directory',
+        'pid stat slash Not a directory',
+        'pid read slash Not a directory',
+        'mkdir slash File exists',
+        'mkfifo slash File exists',
+        'symlink slash File exists',
+        'create slash Is a directory',
+        'utime slash Not a directory',
+        'create dot Not a directory',
+        'mkdir dot Not a directory',
+        'rmdir dot Not a directory',
+        'unlink dot Not a directory',
+        'stat directory dot ok',
+        'directory 1',
+        'closed empty No such file or directory',
+        'pipe empty No such file or directory',
+        'original 644',
+      ],
+      r.stderr
+    );
+  });
+}
+
 test('a final . keeps its meaning for an Emscripten program on the async (JSPI) host, with users on (#1996)', {
   timeout: 300_000,
   skip: NO_JSPI,

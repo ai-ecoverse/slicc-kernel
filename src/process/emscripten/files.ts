@@ -982,10 +982,18 @@ function lookup(
   dirfd: number,
   raw: string,
   empty = false,
-  kind?: SearchKind
+  kind?: SearchKind,
+  creation?: number
 ): string {
+  if (!raw) return ctx.cwd.resolve(dirfd, raw, empty, kind);
   const alias = descriptorPath(raw, raw.startsWith('/') ? '/' : ctx.cwd.base(dirfd), ctx.pid);
   if (alias?.tail) {
+    if (
+      creation &&
+      /^\/+$/.test(alias.tail) &&
+      (creation === EM.ISDIR || ctx.host.fds.find(alias.fd))
+    )
+      throw new EmError(creation);
     if (!ctx.host.fds.find(alias.fd)) throw new EmError(EM.NOENT);
     if ((fdStat(ctx, alias.fd).mode & S_IFMT) !== S_IFDIR) throw new EmError(EM.NOTDIR);
   }
@@ -1001,7 +1009,7 @@ function dotted(raw: string): '.' | '..' | undefined {
 }
 
 function named(ctx: EmContext, dirfd: number, raw: string, dot: number, dotdot = dot): string {
-  const path = lookup(ctx, dirfd, raw);
+  const path = lookup(ctx, dirfd, raw, false, undefined, dot === EM.EXIST ? EM.EXIST : undefined);
   const last = dotted(raw);
   if (last !== undefined) throw new EmError(last === '.' ? dot : dotdot);
   return path;
@@ -1056,7 +1064,14 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
     __syscall_openat: negated((dirfd: number, p: number, flags: number, varargs: number) => {
       const mode = varargs ? mem.view().getInt32(varargs, true) : 0;
       const raw = str(p);
-      const path = lookup(ctx, dirfd, raw);
+      const path = lookup(
+        ctx,
+        dirfd,
+        raw,
+        false,
+        undefined,
+        flags & O_CREAT ? EM.ISDIR : undefined
+      );
       if (dotted(raw) === undefined) return openPath(ctx, path, flags, mode);
       if ((flags & O_ACCMODE) !== 0 || flags & (O_CREAT | O_TRUNC)) {
         throw new EmError(flags & O_CREAT && flags & O_EXCL ? EM.EXIST : EM.ISDIR);
