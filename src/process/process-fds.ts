@@ -960,6 +960,51 @@ function cString(memory: WebAssembly.Memory, at: number): string {
   return new TextDecoder().decode(bytes.subarray(0, bytes.indexOf(0)));
 }
 
+export interface StackExports {
+  _emscripten_stack_alloc?: unknown;
+  _emscripten_stack_restore?: unknown;
+  emscripten_stack_get_current?: unknown;
+}
+
+export type Stack = () => StackExports | undefined;
+
+export function onStack(
+  exports: StackExports | undefined,
+  heap: WebAssembly.Memory,
+  names: readonly string[],
+  run: (ptrs: number[]) => number
+): number | undefined {
+  const alloc = exports?._emscripten_stack_alloc;
+  const restore = exports?._emscripten_stack_restore;
+  const current = exports?.emscripten_stack_get_current;
+  if (typeof alloc !== 'function' || typeof restore !== 'function') return undefined;
+  if (typeof current !== 'function') return undefined;
+  const sp = current() as number;
+  try {
+    const ptrs = names.map((name) => {
+      const bytes = new TextEncoder().encode(name);
+      const at = alloc(bytes.length + 1) as number;
+      const view = new Uint8Array(heap.buffer, at, bytes.length + 1);
+      view.set(bytes);
+      view[bytes.length] = 0;
+      return at;
+    });
+    return run(ptrs);
+  } finally {
+    restore(sp);
+  }
+}
+
+function once(
+  stack: Stack,
+  heap: WebAssembly.Memory,
+  names: readonly string[],
+  run: (ptrs: number[]) => number,
+  given: () => number
+): number {
+  return onStack(stack(), heap, names, run) ?? given();
+}
+
 function baseOf(Fs: AccessFs, dirfd: number): string {
   return dirfd === AT_FDCWD ? (Fs.cwd?.() ?? '/') : (Fs.getStream?.(dirfd)?.path ?? '/');
 }
@@ -967,14 +1012,17 @@ function baseOf(Fs: AccessFs, dirfd: number): string {
 const W_ACCESS = 2;
 const X_ACCESS = 1;
 
-function readonlyRefusal(
-  Fs: AccessFs,
-  memory: WebAssembly.Memory,
-  call: { dirfd: number; path: number; amode: number; flags: number }
-): number {
+interface AccessCall {
+  dirfd: number;
+  name: string;
+  amode: number;
+  flags: number;
+}
+
+function readonlyRefusal(Fs: AccessFs, call: AccessCall): number {
   if (!(call.amode & W_ACCESS)) return 0;
   try {
-    const name = cString(memory, call.path);
+    const name = call.name;
     const abs = name.startsWith('/') ? name : `${baseOf(Fs, call.dirfd)}/${name}`;
     const follow = (call.flags & AT_SYMLINK_NOFOLLOW) === 0;
     const { node } = (Fs.lookupPath as NonNullable<AccessFs['lookupPath']>).call(Fs, abs, {
@@ -990,12 +1038,8 @@ function readonlyRefusal(
   }
 }
 
-function kernelChecks(
-  Fs: AccessFs,
-  memory: WebAssembly.Memory,
-  call: { dirfd: number; path: number; amode: number; flags: number }
-): number {
-  const name = cString(memory, call.path);
+function kernelChecks(Fs: AccessFs, call: AccessCall): number {
+  const name = call.name;
   const abs = name.startsWith('/') ? name : `${baseOf(Fs, call.dirfd)}/${name}`;
   const lookupPath = Fs.lookupPath as NonNullable<AccessFs['lookupPath']>;
   const { node } = lookupPath.call(Fs, abs, { follow: (call.flags & AT_SYMLINK_NOFOLLOW) === 0 });
@@ -1026,15 +1070,23 @@ function checkedAccess(
   Fs: AccessFs,
   heap: WebAssembly.Memory | undefined,
   own: Syscall,
+  stack: Stack,
   { dirfd, path, amode, flags }: { dirfd: number; path: number; amode: number; flags: number }
 ): number {
-  const call = { dirfd, path, amode: amode & 7, flags };
-  const refused = Fs.lookupPath && heap ? readonlyRefusal(Fs, heap, call) : 0;
+  if (!Fs.lookupPath || !heap) return own(dirfd, path, amode, flags);
+  const call = { dirfd, name: cString(heap, path), amode: amode & 7, flags };
+  const refused = readonlyRefusal(Fs, call);
   if (refused !== 0) return refused;
-  const rc = own(dirfd, path, amode, flags) as number;
-  if (rc !== 0 || !Fs.lookupPath || !heap) return rc;
+  const rc = once(
+    stack,
+    heap,
+    [call.name],
+    ([copy]) => own(dirfd, copy as number, amode, flags),
+    () => own(dirfd, path, amode, flags)
+  );
+  if (rc !== 0) return rc;
   try {
-    return kernelChecks(Fs, heap, call);
+    return kernelChecks(Fs, call);
   } catch (err) {
     return -errnoOf(err);
   }
@@ -1044,7 +1096,8 @@ export function kernelAccess(
   imports: WebAssembly.Imports,
   fs: () => ProcessFs | undefined,
   memory: () => WebAssembly.Memory | undefined,
-  glue?: KernelImports
+  glue?: KernelImports,
+  stack: Stack = () => undefined
 ): void {
   wrapImport(imports, 'faccessat', glue, (own) => (dirfd, path, amode, flags) => {
     const Fs = fs() as AccessFs | undefined;
@@ -1052,7 +1105,7 @@ export function kernelAccess(
     const was = Fs.sliccSearch;
     Fs.sliccSearch = flags & AT_EACCESS ? 'eaccess' : 'access';
     try {
-      return checkedAccess(Fs, memory(), own, { dirfd, path, amode, flags });
+      return checkedAccess(Fs, memory(), own, stack, { dirfd, path, amode, flags });
     } finally {
       Fs.sliccSearch = was;
     }
@@ -1065,7 +1118,8 @@ export function kernelLink(
   imports: WebAssembly.Imports,
   fs: () => ProcessFs | undefined,
   memory: () => WebAssembly.Memory | undefined,
-  glue?: KernelImports
+  glue?: KernelImports,
+  stack: Stack = () => undefined
 ): void {
   wrapImport(
     imports,
@@ -1075,19 +1129,24 @@ export function kernelLink(
       const Fs = fs() as (AccessFs & Partial<LiveLinkFs>) | undefined;
       const heap = memory();
       if (!Fs?.lookupPath || !heap) return own(olddirfd, oldpath, newdirfd, newpath, flags);
-      const at = (dirfd: number, ptr: number) => {
-        const name = cString(heap, ptr);
-        return name.startsWith('/') ? name : `${baseOf(Fs, dirfd)}/${name}`;
-      };
+      const names = [cString(heap, oldpath), cString(heap, newpath)];
+      const at = (dirfd: number, name: string) =>
+        name.startsWith('/') ? name : `${baseOf(Fs, dirfd)}/${name}`;
       try {
-        const from = at(olddirfd, oldpath);
-        const to = at(newdirfd, newpath);
+        const from = at(olddirfd, names[0] as string);
+        const to = at(newdirfd, names[1] as string);
         const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
         if (linkLive(Fs as LiveLinkFs, from, to, follow)) return 0;
       } catch (err) {
         return -errnoOf(err);
       }
-      return own(olddirfd, oldpath, newdirfd, newpath, flags);
+      return once(
+        stack,
+        heap,
+        names,
+        ([a, b]) => own(olddirfd, a as number, newdirfd, b as number, flags),
+        () => own(olddirfd, oldpath, newdirfd, newpath, flags)
+      );
     },
     true
   );
@@ -1097,8 +1156,7 @@ interface CreationFs extends AccessFs {
   sliccCred?: { euid: number };
 }
 
-function refusedCreation(Fs: CreationFs, heap: WebAssembly.Memory, dirfd: number, ptr: number) {
-  const name = cString(heap, ptr);
+function refusedCreation(Fs: CreationFs, dirfd: number, name: string) {
   const path = absoluteOf(name, name.startsWith('/') ? '/' : baseOf(Fs, dirfd));
   const refused = devCreation(path, Fs.sliccCred);
   if (!refused || !Fs.lookupPath) return 0;
@@ -1114,40 +1172,53 @@ export function devCreations(
   imports: WebAssembly.Imports,
   fs: () => ProcessFs | undefined,
   memory: () => WebAssembly.Memory | undefined,
-  glue?: KernelImports
+  glue?: KernelImports,
+  stack: Stack = () => undefined
 ): void {
-  const check = (dirfd: number, ptr: number) => {
+  const creating = (dirfd: number, ptr: number, made: (ptr: number) => number): number => {
     const Fs = fs() as CreationFs | undefined;
     const heap = memory();
-    return Fs && heap ? refusedCreation(Fs, heap, dirfd, ptr) : 0;
+    if (!Fs || !heap) return made(ptr);
+    const name = cString(heap, ptr);
+    const refused = refusedCreation(Fs, dirfd, name);
+    if (refused !== 0) return refused;
+    return once(
+      stack,
+      heap,
+      [name],
+      ([copy]) => made(copy as number),
+      () => made(ptr)
+    );
   };
   wrapImport(
     imports,
     'openat',
     glue,
     (own) => (dirfd, path, flags, varargs) =>
-      (flags & O_CREAT && check(dirfd, path)) || own(dirfd, path, flags, varargs),
+      flags & O_CREAT
+        ? creating(dirfd, path, (p) => own(dirfd, p, flags, varargs))
+        : own(dirfd, path, flags, varargs),
     true
   );
   wrapImport(
     imports,
     'mkdirat',
     glue,
-    (own) => (dirfd, path, mode) => check(dirfd, path) || own(dirfd, path, mode),
+    (own) => (dirfd, path, mode) => creating(dirfd, path, (p) => own(dirfd, p, mode)),
     true
   );
   wrapImport(
     imports,
     'mknodat',
     glue,
-    (own) => (dirfd, path, mode, dev) => check(dirfd, path) || own(dirfd, path, mode, dev),
+    (own) => (dirfd, path, mode, dev) => creating(dirfd, path, (p) => own(dirfd, p, mode, dev)),
     true
   );
   wrapImport(
     imports,
     'symlinkat',
     glue,
-    (own) => (target, dirfd, path) => check(dirfd, path) || own(target, dirfd, path),
+    (own) => (target, dirfd, path) => creating(dirfd, path, (p) => own(target, dirfd, p)),
     true
   );
 }

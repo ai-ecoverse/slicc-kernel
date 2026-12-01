@@ -57,6 +57,7 @@ import {
   noFollowUtimes,
   pathOpensLinks,
   positionalIo,
+  type Stack,
   syncFsync,
   trackCloseOnExec,
   useDevFd,
@@ -610,6 +611,7 @@ interface WrapperDeps {
   transport: SyncSabTransport;
   sys: ProcessSys & LockKernel;
   memory: () => WebAssembly.Memory | undefined;
+  stack: Stack;
   ppid: () => number;
   poll: () => void;
 }
@@ -627,10 +629,10 @@ function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: Wrap
   });
   const fsOf = () => ownValue<ProcessFs>(module, 'FS');
   noFollowUtimes(imports, fsOf, kernelGlue?.utimensat ?? utimensatOf(module), memory);
-  kernelAccess(imports, fsOf, memory, kernelGlue);
+  kernelAccess(imports, fsOf, memory, kernelGlue, deps.stack);
   goneCwdGetcwd(imports, fsOf, kernelGlue);
-  kernelLink(imports, fsOf, memory, kernelGlue);
-  devCreations(imports, fsOf, memory, kernelGlue);
+  kernelLink(imports, fsOf, memory, kernelGlue, deps.stack);
+  devCreations(imports, fsOf, memory, kernelGlue, deps.stack);
   kernelUname(imports, initHostname(init), memory, kernelGlue);
   wrapImport(
     imports,
@@ -768,7 +770,7 @@ export async function runWasmProcess(
             init,
             transport,
             sys,
-            memory: () => memory,
+            ...{ memory: () => memory, stack: () => exports },
             ppid: () => identify(transport, init).ppid,
             poll: () => void signals.interrupt(),
           });
