@@ -6,7 +6,6 @@ import { createNodeKernel } from '../../dist/node.js';
 
 const wat = `(module
   (import "env" "m" (func $mkdir (param i32 i32 i32) (result i32)))
-  (import "env" "begin" (func $begin))
   (memory (export "memory") 2)
   (table (export "__indirect_function_table") 1 funcref)
   (global $sp (mut i32) (i32.const 65536))
@@ -20,26 +19,19 @@ const wat = `(module
     (global.set $sp (i32.and (i32.sub (global.get $sp) (local.get 0)) (i32.const -16)))
     (global.get $sp))
   (func (export "__main_argc_argv") (param i32 i32) (result i32)
-    (call $begin)
     (call $mkdir (i32.const -100) (i32.const 1024) (i32.const 511))))`;
 
-async function probe(t, missing) {
+async function run(t, source, bindings) {
   const kernel = await createNodeKernel({ users: 'off' });
   t.after(() => kernel.terminate());
   const wabt = await wabtInit();
-  const mod = wabt.parseWat('composed.wat', wat);
+  const mod = wabt.parseWat('composed.wat', source);
   await kernel.writeFile('/node_modules/compose/main.wasm', mod.toBinary({}).buffer);
   mod.destroy();
   const base = await readFile(new URL('fixtures/dotaccess/bin/dotaccess', import.meta.url), 'utf8');
   const marker = 'var wasmImports={';
   assert.ok(base.includes(marker));
-  const body = [
-    'var reads=0;',
-    'function begin(){const cwd=FS.cwd.bind(FS);FS.cwd=()=>{reads++;return cwd()};reads=0}',
-    'function ___syscall_mkdirat(fd,path,mode){return reads===0?1:mode!==493?2:typeof path!=="object"||SYSCALLS.getStr(path)!=="example"?3:0}',
-    ...(missing ? [`function ___syscall_${missing}(){return 0}`] : []),
-    `${marker}m:___syscall_mkdirat,begin,`,
-  ].join('\n');
+  const body = bindings(marker);
   await kernel.writeFile('/node_modules/compose/main.js', base.replace(marker, body));
   await kernel.writeFile(
     '/node_modules/compose/package.json',
@@ -50,9 +42,112 @@ async function probe(t, missing) {
   return kernel.run(['compose'], { cwd: '/tmp' });
 }
 
+function probe(t, missing) {
+  return run(t, wat, (marker) =>
+    [
+      'function ___syscall_mkdirat(fd,path,mode){return mode!==493?2:typeof path!=="object"||SYSCALLS.getStr(path)!=="example"?3:0}',
+      ...(missing ? [`function ___syscall_${missing}(){return 0}`] : []),
+      `${marker}m:___syscall_mkdirat,`,
+    ].join('\n')
+  );
+}
+
 test('a minified creation import keeps both the mode mask and the checked relative-path lookup', async (t) => {
   const r = await probe(t, false);
   assert.equal(r.status, 0, `status ${r.status}: ${r.stderr}`);
+});
+
+const rows = [
+  [
+    'openat',
+    'i32 i32 i32 i32',
+    '-100 1024 64 1400',
+    'd,p,f,v',
+    'd===-100&&path(p)&&f===64&&HEAP32[v>>2]===493',
+  ],
+  [
+    'mknodat',
+    'i32 i32 i32 i32',
+    '-100 1024 511 1',
+    'd,p,m,dev',
+    'd===-100&&path(p)&&m===493&&dev===1',
+  ],
+  ['symlinkat', 'i32 i32 i32', '1100 -100 1024', 's,d,p', 's===1100&&d===-100&&path(p)'],
+  [
+    'linkat',
+    'i32 i32 i32 i32 i32',
+    '-100 1100 -100 1024 0',
+    'a,s,b,p,f',
+    'a===-100&&b===-100&&source(s)&&path(p)&&f===0',
+  ],
+  [
+    'renameat',
+    'i32 i32 i32 i32',
+    '-100 1100 -100 1024',
+    'a,s,b,p',
+    'a===-100&&b===-100&&source(s)&&path(p)',
+  ],
+  [
+    'renameat2',
+    'i32 i32 i32 i32 i32',
+    '-100 1100 -100 1024 1',
+    'a,s,b,p,f',
+    'a===-100&&b===-100&&source(s)&&path(p)&&f===1',
+  ],
+  ['open', 'i32 i32 i32', '1024 64 1400', 'p,f,v', 'path(p)&&f===64&&HEAP32[v>>2]===493'],
+  ['rename', 'i32 i32', '1100 1024', 's,p', 'source(s)&&path(p)'],
+];
+
+for (const [name, params, args, jsArgs, check] of rows) {
+  test(`a minified ${name} import receives a checked pathname and its original ABI arguments`, async (t) => {
+    const source = wat
+      .replace('"m" (func $mkdir (param i32 i32 i32)', `"q" (func $mkdir (param ${params})`)
+      .replace(
+        '(func (export "__wasm_call_ctors"))',
+        '(data (i32.const 1100) "/dev/null\\00") (data (i32.const 1400) "\\ff\\01\\00\\00") (func (export "__wasm_call_ctors"))'
+      )
+      .replace(
+        '(call $mkdir (i32.const -100) (i32.const 1024) (i32.const 511))',
+        `(call $mkdir ${args
+          .split(' ')
+          .map((x) => `(i32.const ${x})`)
+          .join(' ')})`
+      );
+    const r = await run(t, source, (marker) =>
+      [
+        'const path=p=>typeof p==="object"&&SYSCALLS.getStr(p)==="example";',
+        'const source=p=>typeof p==="object"&&SYSCALLS.getStr(p)==="/dev/null";',
+        `function ___syscall_${name}(${jsArgs}){return ${check}?0:4}`,
+        `${marker}q:___syscall_${name},`,
+      ].join('\n')
+    );
+    assert.equal(r.status, 0, r.stderr);
+  });
+}
+
+test('a mounted glue whose minified function cannot be identified does not start', async (t) => {
+  const r = await run(t, wat, (marker) => `const z=()=>0;${marker}m:z,`);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /cannot verify the mounted glue import env\.m/);
+});
+
+test('a descriptive Wasm renameat import is checked even if the JS handler has an opaque name', async (t) => {
+  const source = wat
+    .replace(
+      '"m" (func $mkdir (param i32 i32 i32)',
+      '"__syscall_renameat" (func $mkdir (param i32 i32 i32 i32)'
+    )
+    .replace(
+      '(call $mkdir (i32.const -100) (i32.const 1024) (i32.const 511))',
+      '(call $mkdir (i32.const -100) (i32.const 1024) (i32.const -100) (i32.const 1024))'
+    );
+  const r = await run(
+    t,
+    source,
+    (marker) =>
+      `const z=(fd,a,nd,b)=>typeof a==="object"&&typeof b==="object"&&SYSCALLS.getStr(a)==="example"&&SYSCALLS.getStr(b)==="example"?0:4;${marker}__syscall_renameat:z,`
+  );
+  assert.equal(r.status, 0, r.stderr);
 });
 
 for (const missing of ['symlinkat', 'linkat']) {
