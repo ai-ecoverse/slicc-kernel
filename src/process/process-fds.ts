@@ -2,7 +2,9 @@ import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
 import type { MountLine } from '../kernel/proc-info.ts';
 import { type LiveFsNode, type LiveLinkFs, linkLive, liveNodePath } from '../realm/live-vfs-fs.ts';
+import { withWriteHold } from '../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../version.ts';
+import { signed64 } from './emscripten/i64.ts';
 import type { ProcessFs, ProcessStream, ProcessSys } from './kernel-streams.ts';
 import { type LockDeps, recordLock } from './process-locks.ts';
 import { type PtyKernel, ptyIoctl } from './process-pty.ts';
@@ -253,6 +255,7 @@ export interface KernelImports {
   umask?: unknown;
   faccessat?: unknown;
   linkat?: unknown;
+  truncate64?: unknown;
   symlinkat?: unknown;
   uname?: unknown;
   utimensat?: unknown;
@@ -272,6 +275,7 @@ const LITERALS: Record<keyof KernelImports, string> = {
   umask: '__syscall_umask',
   faccessat: '__syscall_faccessat',
   linkat: '__syscall_linkat',
+  truncate64: '__syscall_truncate64',
   symlinkat: '__syscall_symlinkat',
   uname: '__syscall_uname',
   utimensat: '__syscall_utimensat',
@@ -1223,6 +1227,59 @@ export function kernelLink(
         forward(own, olddirfd, x as PathArg, newdirfd, y as PathArg, flags)
       );
     },
+    true
+  );
+}
+
+const MAX_LENGTH = BigInt(Number.MAX_SAFE_INTEGER);
+
+interface TruncateFs extends AccessFs {
+  isDir(mode: number): boolean;
+  isFile(mode: number): boolean;
+}
+
+function tooLarge(Fs: TruncateFs, heap: WebAssembly.Memory, path: number): number {
+  try {
+    const captured = capturePath(Fs, heap, path);
+    if (captured === null) return -wasiErrno('EFAULT');
+    if (typeof captured === 'number') return captured;
+    const { name } = captured;
+    if (!name) return -wasiErrno('ENOENT');
+    const abs = name.startsWith('/') ? name : `${baseOf(Fs, AT_FDCWD)}/${name}`;
+    const { node } = (Fs.lookupPath as NonNullable<AccessFs['lookupPath']>).call(Fs, abs, {
+      follow: true,
+    });
+    if (Fs.isDir(node.mode)) return -wasiErrno('EISDIR');
+    if (!Fs.isFile(node.mode)) return -wasiErrno('EINVAL');
+    const bridge = node.live ? node.mount.opts.bridge : undefined;
+    if (!bridge) return -wasiErrno('EFBIG');
+    const real = liveNodePath(node);
+    return withWriteHold(bridge, real, bridge.stat(real), () => -wasiErrno('EFBIG'));
+  } catch (err) {
+    return -errnoOf(err);
+  }
+}
+
+export function kernelTruncate(
+  imports: WebAssembly.Imports,
+  fs: () => ProcessFs | undefined,
+  memory: () => WebAssembly.Memory | undefined,
+  glue?: KernelImports
+): void {
+  wrapImport(
+    imports,
+    'truncate64',
+    glue,
+    (own) =>
+      (path, ...words) => {
+        const length = signed64(words[0] as number, words[1]);
+        if (length < 0n) return -wasiErrno('EINVAL');
+        const Fs = fs() as TruncateFs | undefined;
+        const heap = memory();
+        return length > MAX_LENGTH && Fs?.lookupPath && heap
+          ? tooLarge(Fs, heap, path)
+          : own(path, ...words);
+      },
     true
   );
 }

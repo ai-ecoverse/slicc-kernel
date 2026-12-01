@@ -17,6 +17,7 @@ import {
   HOLD_WRITE,
   type SyncFsBridgeStat,
   type SyncFsPosixBridge,
+  withWriteHold,
 } from '../../realm/sync-fs-wire.ts';
 import type { ProcessSys } from '../kernel-streams.ts';
 import { FDFLAGS, OFLAGS, RIGHTS } from './wasi-abi.ts';
@@ -50,7 +51,7 @@ const O_APPEND = 0o2000;
 
 export type WasiForkFd =
   | { fd: number; type: 'kernel'; nonblock: boolean; append: boolean }
-  | { fd: number; type: 'dir'; path: string; preopen?: string; twin?: number }
+  | { fd: number; type: 'dir'; path: string; preopen?: string; rootId?: string; twin?: number }
   | { fd: number; type: 'device'; device: Device; access?: DeviceAccess };
 
 function stdioAlias(path: string): number | undefined {
@@ -178,7 +179,10 @@ export class WasiFds {
   }
 
   preopenAt(path: string, name: string): number {
-    return this.install({ type: 'dir', path: normalize(path), preopen: name });
+    const at = normalize(path);
+    if (!name || name === '.' || name === './')
+      return this.install({ type: 'dir', path: at, preopen: name });
+    return this.install(namedPreopen(at, name, this.fs.stat(at)));
   }
 
   private preopens(cwd: string, root: boolean): WasiEntry[] {
@@ -199,7 +203,8 @@ export class WasiFds {
         continue;
       }
       try {
-        if (this.fs.stat(path).isDirectory) out.push({ type: 'dir', path, preopen: path });
+        const st = this.fs.stat(path);
+        if (st.isDirectory) out.push(namedPreopen(path, path, st));
       } catch {}
     }
     if (root) {
@@ -716,6 +721,34 @@ export class WasiFds {
     if (e.type === 'file') e.file.buffer.reread();
   }
 
+  resizePath(path: string, st: SyncFsBridgeStat, size: number): void {
+    withWriteHold(this.fs, path, st, (io, real) => {
+      if (!Number.isSafeInteger(size) || (st.maxFile !== undefined && size > st.maxFile))
+        throw new WasiError('EFBIG');
+      const buffers = new Set<FileBuffer>();
+      for (const b of new Set(this.buffers.values())) {
+        if (!this.sameTarget(b, st, real)) continue;
+        b.flush();
+        buffers.add(b);
+      }
+      if (io.truncate) io.truncate(real, size);
+      else {
+        const buffer = new FileBuffer(io, real, size === 0, st.maxFile);
+        buffer.truncate(size);
+        buffer.flush();
+      }
+      for (const b of buffers) b.reread();
+    });
+  }
+
+  private sameTarget(b: FileBuffer, st: SyncFsBridgeStat, real: string): boolean {
+    if (b.isOrphan() || (b.handle !== undefined && this.fs.kept?.(b.handle))) return false;
+    if (st.fid !== undefined && b.bound?.fid !== undefined) return st.fid === b.bound.fid;
+    if (st.ino !== undefined && b.bound?.ino !== undefined)
+      return st.ino === b.bound.ino && st.dev === b.bound.dev;
+    return (b.real ?? b.path) === real;
+  }
+
   flushPath(path: string): void {
     for (const [p, buffer] of this.buffers) if (within(p, path)) buffer.flush();
 
@@ -829,6 +862,17 @@ export class WasiFds {
     if (alive && renamed !== undefined && renamed !== dir.path && this.moveCwd(renamed))
       this.bump();
     return !alive;
+  }
+
+  preopened(path: string, st: SyncFsBridgeStat): boolean {
+    if (!st.isDirectory) return false;
+    const id = directoryId(st);
+    const entries = this.shared ? this.listed().map(([, entry]) => entry) : this.table.values();
+    for (const e of entries) {
+      if (e.type !== 'dir' || !e.preopen || this.cwdEntry(e)) continue;
+      if (e.rootId !== undefined ? e.rootId === id : e.path === path) return true;
+    }
+    return false;
   }
 
   written(dirfd: number, path: string): string {
@@ -1292,8 +1336,26 @@ function refuseWrite(s: { readonly?: boolean } | undefined, oflags: number, righ
   if (s?.readonly && writes) throw new WasiError('EROFS');
 }
 
-function preopenOf(e: { preopen?: string; twin?: number }): { preopen?: string; twin?: number } {
+function directoryId(st: SyncFsBridgeStat): string | undefined {
+  return st.ino === undefined ? undefined : `${st.dev ?? 0}:${st.ino}`;
+}
+
+function namedPreopen(
+  path: string,
+  preopen: string,
+  st: SyncFsBridgeStat
+): Extract<WasiEntry, { type: 'dir' }> {
+  const rootId = directoryId(st);
+  return { type: 'dir', path, preopen, ...(rootId !== undefined && { rootId }) };
+}
+
+function preopenOf(e: { preopen?: string; rootId?: string; twin?: number }): {
+  preopen?: string;
+  rootId?: string;
+  twin?: number;
+} {
   return {
+    ...(e.rootId !== undefined && { rootId: e.rootId }),
     ...(e.preopen ? { preopen: e.preopen } : {}),
     ...(e.twin !== undefined ? { twin: e.twin } : {}),
   };

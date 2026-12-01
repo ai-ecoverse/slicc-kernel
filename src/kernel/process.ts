@@ -156,6 +156,7 @@ export type WasmSyscall =
       create?: boolean;
 
       exclusive?: boolean;
+      directory?: boolean;
 
       created?: boolean;
 
@@ -266,7 +267,7 @@ export type WasmSyscall =
       inherit?: InheritedSlot[];
 
       exec?: boolean;
-      search?: false;
+      search?: false | string;
 
       restart?: true;
     }
@@ -1684,6 +1685,8 @@ export class WasmProcess {
       this.openPath.bind(this, req, marked),
       async (at) => {
         if (own) await notLink(this.options.fs, at);
+        if (req.directory && !(await this.heldStat({ path: at })).isDirectory)
+          throw new KernelError('ENOTDIR');
         await this.stillOpen(at, req.handle);
         return nodes.identify(at);
       },
@@ -2035,9 +2038,11 @@ export class WasmProcess {
         const st = await this.heldStat(vfs).catch(() => undefined);
         return { ok: true, kind: 'json', json: { ...vfs, ...(st ? { stat: st } : {}) } };
       }
+      case 'fd-utimes':
+        await file.flush?.();
+        return this.fdMetadata(await file.stat(), req);
       case 'fd-chmod':
       case 'fd-chown':
-      case 'fd-utimes':
         return this.fdMetadata(await file.stat(), req);
     }
   }
@@ -2250,6 +2255,8 @@ export class WasmProcess {
     vfs: { path?: string; orphan?: boolean },
     req: Extract<VfsSyscall, { op: 'fd-chmod' | 'fd-chown' | 'fd-utimes' }>
   ): Promise<SyncFsResult> {
+    if (req.op === 'fd-utimes' && (vfs.orphan || !vfs.path || kernelTree(vfs.path)))
+      return { ok: true, kind: 'void' };
     const path = this.heldPath(vfs);
     const fs = this.heldFs();
     const g = this.guarded();
