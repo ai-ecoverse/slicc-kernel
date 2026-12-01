@@ -125,3 +125,71 @@ for (const users of ['off', 'enforce']) {
     });
   });
 }
+
+const OWN = [
+  'import errno, os, stat',
+  'def t(label, fn):',
+  '    try:',
+  '        print(label, fn(), flush=True)',
+  '    except OSError as e:',
+  '        print(label, errno.errorcode.get(e.errno, e.errno), flush=True)',
+  "kind = lambda m: 'dir' if stat.S_ISDIR(m) else 'link' if stat.S_ISLNK(m) else 'other'",
+  'flags = os.O_RDONLY | os.O_DIRECTORY',
+  "d, l, f = os.open('d', flags), os.open('ld', flags), os.open('file', os.O_RDONLY)",
+  "alias = lambda n: f'/proc/self/fd/{n}/'",
+  "t('lstat d', lambda: kind(os.lstat(alias(d)).st_mode))",
+  "t('readlink d', lambda: os.readlink(alias(d)))",
+  "t('lstat ld', lambda: kind(os.lstat(alias(l)).st_mode))",
+  "t('readlink ld', lambda: os.readlink(alias(l)))",
+  "t('lstat file', lambda: kind(os.lstat(alias(f)).st_mode))",
+  "t('chmod d', lambda: os.chmod(alias(d), 0o750))",
+  "t('mode d', lambda: oct(os.stat('d').st_mode & 0o777))",
+  "os.rename('d', 'old')",
+  "os.mkdir('d')",
+  'def which(ns):',
+  "    return [n for n in ('old', 'd') if os.stat(n).st_mtime_ns == ns]",
+  "t('utime alias', lambda: os.utime(alias(d), ns=(1000000000, 1000000000)) or which(1000000000))",
+  "t('utime fd', lambda: os.utime(d, ns=(2000000000, 2000000000)) or which(2000000000))",
+].join('\n');
+
+test('a WASIX program reaches through its own directory descriptor N with a trailing slash what the fd calls on N reach: a directory opened through a symlink is that directory, a file is ENOTDIR, and a chmod or utime through the alias lands where futimens(N) lands, as a user with users enforced (#1981 review)', {
+  timeout: 300_000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  const base = new URL('wasix-python/', modules);
+  for (const entry of (await readdir(base, { recursive: true, withFileTypes: true })).filter((e) =>
+    e.isFile()
+  )) {
+    const rel = relative(fileURLToPath(base), join(entry.parentPath, entry.name));
+    if (/^lib\/libpython[^/]*\.a$/.test(rel)) continue;
+    await kernel.writeFile(
+      `/node_modules/@ai-ecoverse/wasix-python/${rel}`,
+      await readFile(join(entry.parentPath, entry.name))
+    );
+  }
+  await kernel.users.add({ name: 'cone' });
+  const cone = { cwd: '/home/cone', user: 'cone' };
+  const made = await kernel.run(
+    ['bash', '-c', 'mkdir w w/d && cd w && ln -s d ld && echo f > file'],
+    cone
+  );
+  assert.equal(made.status, 0, made.stderr);
+  const r = await kernel.run(['python3', '-c', OWN], { ...cone, cwd: '/home/cone/w' });
+  assert.deepEqual(
+    r.stdout.trim().split('\n'),
+    [
+      'lstat d dir',
+      'readlink d EINVAL',
+      'lstat ld dir',
+      'readlink ld EINVAL',
+      'lstat file ENOTDIR',
+      'chmod d None',
+      'mode d 0o750',
+      "utime alias ['d']",
+      "utime fd ['d']",
+    ],
+    r.stderr
+  );
+});

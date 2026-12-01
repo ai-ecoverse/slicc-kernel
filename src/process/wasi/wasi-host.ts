@@ -345,12 +345,27 @@ export class WasiHost {
 
   private looked(path: string, raw: string, kind?: SearchKind): string {
     if (!slashed(raw)) return path;
+    const alias = this.fdAlias(path);
+    if (alias) return this.aliasDir(alias.fd, kind);
     if (this.pathFilestat(path, LOOKUP_SYMLINK_FOLLOW).filetype !== FILETYPE.DIRECTORY) {
       throw new WasiError('ENOTDIR');
     }
-    const alias = this.fdAlias(path);
-    if (alias) return this.fdTarget({ fd: alias.fd, stdio: false });
     return this.lstatOrNull(path)?.isSymbolicLink ? physical(this.o.fs, path, true, kind) : path;
+  }
+
+  private aliasDir(fd: number, kind?: SearchKind): string {
+    let e: WasiEntry;
+    try {
+      e = this.fds.get(fd);
+    } catch {
+      throw new WasiError('ENOENT');
+    }
+    const kernelFile = e.type === 'kernel' && this.fds.kind(fd, e) === 'file';
+    const named = e.type === 'dir' ? e.path : kernelFile ? this.kernelStat(fd).path : undefined;
+    if (named === undefined) throw new WasiError('ENOTDIR');
+    const real = physical(this.o.fs, named, true, kind);
+    if (!this.o.fs.stat(real).isDirectory) throw new WasiError('ENOTDIR');
+    return real;
   }
 
   creating(dirfd: number, raw: string): never {
