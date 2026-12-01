@@ -82,6 +82,7 @@ export type ForkStream = KernelStreamEntry | { fd: number; path: string; flags: 
 export interface InheritedFd {
   fd: number;
   kind: KernelFdKind;
+  dir?: string;
   device?: DeviceMeta;
   flags?: number;
   cloexec?: boolean;

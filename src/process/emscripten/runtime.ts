@@ -81,7 +81,8 @@ function stdioEntries(
   }
   for (const entry of init.fds ?? []) {
     if (entry.fd <= 2) continue;
-    if (entry.device) {
+    if (entry.dir !== undefined) fds.push({ fd: entry.fd, type: 'dir', path: entry.dir });
+    else if (entry.device) {
       const access = entry.device.access ? { access: entry.device.access } : {};
       fds.push({ fd: entry.fd, type: 'device', device: entry.device.device, ...access });
     } else {

@@ -508,12 +508,16 @@ export class FdTable {
     return newFd;
   }
 
-  close(fd: number): void | Promise<void> {
+  take(fd: number): OpenFile {
     const file = this.get(fd);
     this.fds.delete(fd);
     this.cloexec.delete(fd);
     this.status.delete(fd);
-    return file.release();
+    return file;
+  }
+
+  close(fd: number): void | Promise<void> {
+    return this.take(fd).release();
   }
 
   copyFiles(): FdTable {
