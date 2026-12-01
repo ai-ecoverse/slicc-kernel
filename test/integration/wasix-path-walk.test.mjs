@@ -201,6 +201,81 @@ test('a create with a trailing slash resolves the directory it names first, in o
   );
 });
 
+test('one walk counts symlinks on both sides of .. and does not follow a final lstat entry', {
+  timeout: 180_000,
+}, async () => {
+  const lines = [
+    "for i in range(40): os.symlink('h' + str(i+1) if i < 39 else 'a/b', 'h' + str(i))",
+    "os.symlink('c', 'a/last')",
+    "os.symlink('b', 'a/again')",
+    "t('40', lambda: last('h1/../last'))",
+    "t('stat 41', lambda: kind(os.stat('h0/../last').st_mode))",
+    "t('open 41', lambda: last('h0/../last'))",
+    "t('lstat 40', lambda: kind(os.lstat('h0/../last').st_mode))",
+    "t('parent 41', lambda: os.mkdir('h0/../again/new'))",
+    "t('missing', lambda: os.stat('missing/../last'))",
+    "os.symlink('x'*256,'longlink')",
+    "t('long link', lambda: os.stat('a/../longlink'))",
+    "t('long link child', lambda: os.stat('a/../longlink/f'))",
+    "t('long link create', lambda: opened('a/../longlink', os.O_CREAT|os.O_WRONLY))",
+    "t('dot after 41', lambda: os.mkdir('h0/../again/.'))",
+    "t('long after 41', lambda: os.stat('h0/../again/'+'x'*256))",
+  ];
+  assert.deepEqual(await python('hops', lines), [
+    '40 exit 5',
+    'stat 41 ELOOP',
+    'open 41 ELOOP',
+    'lstat 40 link',
+    'parent 41 ELOOP',
+    'missing ENOENT',
+    'long link ENAMETOOLONG',
+    'long link child ENAMETOOLONG',
+    'long link create ENAMETOOLONG',
+    'dot after 41 ELOOP',
+    'long after 41 ELOOP',
+  ]);
+});
+
+test('real-ID access searches intermediate directories with the real IDs, not the effective IDs', {
+  timeout: 180_000,
+}, async () => {
+  const lines = [
+    "C = os.stat('.').st_uid",
+    "os.makedirs('private/d')",
+    "open('private/file','w').close()",
+    "os.symlink('/dev/null', 'dn')",
+    "os.symlink('/proc/self', 'ps')",
+    "t('device link', lambda: os.access('dn', os.W_OK))",
+    "t('proc link child', lambda: os.access('ps/status', os.R_OK))",
+    "os.symlink('/dev/null','private/target')",
+    "os.symlink('private/','trailing')",
+    "os.makedirs('dev/q')",
+    "os.chmod('dev', 0o700)",
+    "os.chmod('private', 0o700)",
+    'os.seteuid(C)',
+    "t('slash', lambda: os.access('private/', os.F_OK, effective_ids=True))",
+    "t('link slash', lambda: os.access('trailing', os.F_OK, effective_ids=True))",
+    "t('explicit dot', lambda: os.access('private/.', os.F_OK, effective_ids=True))",
+    "t('ordinary dev component', lambda: os.access('dev/q/../q', os.F_OK))",
+    "t('real across device link', lambda: os.access('private/d/../target', os.F_OK))",
+    "t('access', lambda: os.access('private/d/../file', os.F_OK))",
+    "t('eaccess', lambda: os.access('private/d/../file', os.F_OK, effective_ids=True))",
+    "t('stat', lambda: os.stat('private/d/../file').st_size)",
+  ];
+  assert.deepEqual(await python('realwalk', lines, 'root'), [
+    'device link True',
+    'proc link child True',
+    'slash True',
+    'link slash True',
+    'explicit dot False',
+    'ordinary dev component True',
+    'real across device link True',
+    'access True',
+    'eaccess False',
+    'stat EACCES',
+  ]);
+});
+
 test('access walks .. with the ids it checks with: the real ids without AT_EACCESS, the effective ones with it, as stat does (#1960 review)', {
   timeout: 300_000,
 }, async () => {

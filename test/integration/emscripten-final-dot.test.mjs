@@ -302,7 +302,8 @@ const IDS = [
   "C = pwd.getpwnam('cone').pw_uid",
   'def run(label):',
   '    print(label, flush=True)',
-  "    pid = os.posix_spawn('/usr/bin/dotaccess', ['dotaccess', 'r/.', 'r/..', 'e/.'], dict(os.environ))",
+  "    args = ['dotaccess', 'r/.', 'r/..', 'e/.'] + (['r/d/../x', 'dn'] if os.environ.get('DEEP') else [])",
+  "    pid = os.posix_spawn('/usr/bin/dotaccess', args, dict(os.environ))",
   '    os.waitpid(pid, 0)',
   'os.setresuid(C, 0, 0)',
   "run('real cone')",
@@ -323,10 +324,13 @@ async function ids(t, options) {
     );
   }
   await kernel.users.add({ name: 'cone' });
-  const setup = 'mkdir -p w/r w/e && chmod 700 w/r';
+  const setup = 'mkdir -p w/r/d w/e && touch w/r/x && chmod 700 w/r && ln -s /dev/null w/dn';
   const made = await kernel.run(['bash', '-c', setup], { cwd: '/home/cone' });
   assert.equal(made.status, 0, made.stderr);
-  const r = await kernel.run(['python3', '-c', IDS], { cwd: '/home/cone/w' });
+  const r = await kernel.run(['python3', '-c', IDS], {
+    cwd: '/home/cone/w',
+    env: options.emscripten ? { DEEP: '1' } : {},
+  });
   assert.equal(r.status, 0, r.stderr);
   return r.stdout.trim().split('\n');
 }
@@ -357,6 +361,23 @@ for (const [where, options] of [
     timeout: 300_000,
     skip: options.blocking ? NO_JSPI : false,
   }, async (t) => {
-    assert.deepEqual(await ids(t, options), CHECKED);
+    const expected = [...CHECKED];
+    if (options.emscripten) {
+      expected.splice(
+        expected.indexOf('effective cone'),
+        0,
+        'r/d/../x access Permission denied',
+        'r/d/../x eaccess ok',
+        'dn access ok',
+        'dn eaccess ok'
+      );
+      expected.push(
+        'r/d/../x access ok',
+        'r/d/../x eaccess Permission denied',
+        'dn access ok',
+        'dn eaccess ok'
+      );
+    }
+    assert.deepEqual(await ids(t, options), expected);
   });
 }
