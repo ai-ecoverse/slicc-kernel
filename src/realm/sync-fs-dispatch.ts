@@ -20,6 +20,7 @@ import {
 } from '../fs/dac.ts';
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { chownAs, ownerOf } from '../fs/owners.ts';
+import { checkPathAccess } from '../fs/path-access.ts';
 import { physicalPathAsync } from '../fs/physical-path.ts';
 import {
   type FsStat,
@@ -32,6 +33,7 @@ import {
   rangedOps,
 } from '../fs/types.ts';
 import { joinName, parentOf, realTarget } from '../fs/walk.ts';
+import type { Cred } from '../kernel/cred.ts';
 import { resolveSyncFsToken, type SyncFsTokenEntry } from './sync-fs-token-registry.ts';
 import {
   type DirectoryRoute,
@@ -596,6 +598,20 @@ async function resizeAccess(entry: SyncFsTokenEntry, path: string, handle: numbe
 
 async function accessOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
   const g = guardOf(entry);
+  if (req.accessPath !== undefined) {
+    return json(
+      g
+        ? await checkPathAccess(
+            g,
+            path,
+            req.accessPath,
+            req.mode ?? 0,
+            req.effective === true,
+            req.nofollow === true
+          )
+        : false
+    );
+  }
   if (!g) return done;
   if (req.arg2 === 'resize') return resizeAccess(entry, path, req.handle ?? -1, g);
   if (req.arg2 === 'follow') return followed(g, path);
@@ -903,9 +919,14 @@ export function staleFdCount(): number {
   return staleFds;
 }
 
-export async function dispatchSyncFs(req: SyncFsRequest): Promise<SyncFsResult> {
+export async function dispatchSyncFs(
+  req: SyncFsRequest,
+  viewer?: Readonly<Cred>
+): Promise<SyncFsResult> {
   served++;
-  const entry = resolveSyncFsToken(req.token);
+  const original = resolveSyncFsToken(req.token);
+  const entry =
+    original && viewer && original.cred ? { ...original, cred: () => viewer } : original;
   if (!entry) return { ok: false, errno: 'EACCES', message: 'sync-fs: unknown or revoked token' };
   if (!req.directory && !req.targetDirectory) return serveRequest(entry, req);
   return routedRequest(entry, req);

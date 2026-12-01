@@ -288,18 +288,35 @@ const LITERALS: Record<keyof KernelImports, string> = {
   getcwd: '__syscall_getcwd',
 };
 
+const originals = new WeakMap<Syscall, Syscall>();
+
+function sameImport(value: unknown, expected: unknown): boolean {
+  return (
+    value === expected ||
+    (typeof value === 'function' && originals.get(value as Syscall) === expected)
+  );
+}
+
+function importKeys(
+  namespace: WebAssembly.ModuleImports,
+  name: keyof KernelImports,
+  glue: KernelImports | undefined
+): string[] {
+  const own = glue?.[name];
+  const literal = LITERALS[name];
+  return Object.keys(namespace).filter(
+    (key) =>
+      typeof namespace[key] === 'function' &&
+      (key === literal || (typeof own === 'function' && sameImport(namespace[key], own)))
+  );
+}
+
 export function importKey(
   namespace: WebAssembly.ModuleImports,
   name: keyof KernelImports,
   glue: KernelImports | undefined
 ): string | undefined {
-  const own = glue?.[name];
-  if (typeof own === 'function') {
-    const found = Object.keys(namespace).find((k) => namespace[k] === own);
-    if (found !== undefined) return found;
-  }
-  const literal = LITERALS[name];
-  return typeof namespace[literal] === 'function' ? literal : undefined;
+  return importKeys(namespace, name, glue)[0];
 }
 
 export function wrapImport(
@@ -311,10 +328,13 @@ export function wrapImport(
 ): void {
   let wrapped = false;
   for (const ns of namespaces(imports)) {
-    const key = importKey(ns, name, glue);
-    if (key === undefined) continue;
-    ns[key] = wrap(ns[key] as Syscall);
-    wrapped = true;
+    for (const key of importKeys(ns, name, glue)) {
+      const current = ns[key] as Syscall;
+      const next = wrap(current);
+      originals.set(next, originals.get(current) ?? current);
+      ns[key] = next;
+      wrapped = true;
+    }
   }
   if (!wrapped && !optional && typeof glue?.[name] === 'function') {
     throw new Error(`slicc-kernel cannot find the glue's ${LITERALS[name]} among its imports`);
@@ -1202,37 +1222,31 @@ export function kernelLink(
   glue?: KernelImports,
   stack: Stack = () => undefined
 ): void {
-  wrapImport(
-    imports,
-    'linkat',
-    glue,
-    (own) => (olddirfd, oldpath, newdirfd, newpath, flags) => {
-      const Fs = fs() as (AccessFs & Partial<LiveLinkFs>) | undefined;
-      const heap = memory();
-      if (!Fs?.lookupPath || !heap) return own(olddirfd, oldpath, newdirfd, newpath, flags);
-      const a = capturePath(Fs, heap, oldpath);
-      if (typeof a === 'number') return a;
-      const b = capturePath(Fs, heap, newpath);
-      if (typeof b === 'number') return b;
-      if (!a && !b) return own(olddirfd, 0, newdirfd, 0, flags);
-      const at = (dirfd: number, name: string) =>
-        name.startsWith('/') ? name : `${baseOf(Fs, dirfd)}/${name}`;
-      try {
-        if (a && b) {
-          const from = at(olddirfd, a.name);
-          const to = at(newdirfd, b.name);
-          const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
-          if (linkLive(Fs as LiveLinkFs, from, to, follow)) return 0;
-        }
-      } catch (err) {
-        return -errnoOf(err);
+  wrapImport(imports, 'linkat', glue, (own) => (olddirfd, oldpath, newdirfd, newpath, flags) => {
+    const Fs = fs() as (AccessFs & Partial<LiveLinkFs>) | undefined;
+    const heap = memory();
+    if (!Fs?.lookupPath || !heap) return own(olddirfd, oldpath, newdirfd, newpath, flags);
+    const a = capturePath(Fs, heap, oldpath);
+    if (typeof a === 'number') return a;
+    const b = capturePath(Fs, heap, newpath);
+    if (typeof b === 'number') return b;
+    if (!a && !b) return own(olddirfd, 0, newdirfd, 0, flags);
+    const at = (dirfd: number, name: string) =>
+      name.startsWith('/') ? name : `${baseOf(Fs, dirfd)}/${name}`;
+    try {
+      if (a && b) {
+        const from = at(olddirfd, a.name);
+        const to = at(newdirfd, b.name);
+        const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
+        if (linkLive(Fs as LiveLinkFs, from, to, follow)) return 0;
       }
-      return once(Fs, stack, heap, [a, b], ([x, y]) =>
-        forward(own, olddirfd, x as PathArg, newdirfd, y as PathArg, flags)
-      );
-    },
-    true
-  );
+    } catch (err) {
+      return -errnoOf(err);
+    }
+    return once(Fs, stack, heap, [a, b], ([x, y]) =>
+      forward(own, olddirfd, x as PathArg, newdirfd, y as PathArg, flags)
+    );
+  });
 }
 
 const MAX_LENGTH = BigInt(Number.MAX_SAFE_INTEGER);
@@ -1329,30 +1343,26 @@ export function devCreations(
     (own) => (dirfd, path, flags, varargs) =>
       flags & O_CREAT
         ? creating(dirfd, path, (p) => forward(own, dirfd, p, flags, varargs))
-        : own(dirfd, path, flags, varargs),
-    true
+        : own(dirfd, path, flags, varargs)
   );
   wrapImport(
     imports,
     'mkdirat',
     glue,
-    (own) => (dirfd, path, mode) => creating(dirfd, path, (p) => forward(own, dirfd, p, mode)),
-    true
+    (own) => (dirfd, path, mode) => creating(dirfd, path, (p) => forward(own, dirfd, p, mode))
   );
   wrapImport(
     imports,
     'mknodat',
     glue,
     (own) => (dirfd, path, mode, dev) =>
-      creating(dirfd, path, (p) => forward(own, dirfd, p, mode, dev)),
-    true
+      creating(dirfd, path, (p) => forward(own, dirfd, p, mode, dev))
   );
   wrapImport(
     imports,
     'symlinkat',
     glue,
-    (own) => (target, dirfd, path) => creating(dirfd, path, (p) => forward(own, target, dirfd, p)),
-    true
+    (own) => (target, dirfd, path) => creating(dirfd, path, (p) => forward(own, target, dirfd, p))
   );
 }
 
