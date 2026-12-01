@@ -1086,7 +1086,14 @@ export class WasiFds {
   ): number | undefined {
     if (exclusive && namedDevice(path)) throw new WasiError('EEXIST');
     const device = deviceOf(path);
-    if (device) return this.install({ type: 'device', device });
+    if (device) {
+      const { readable, writable } = openAccess(undefined, oflags, rights);
+      return this.install({
+        type: 'device',
+        device,
+        ...(readable && writable ? {} : { access: writable ? 'write' : 'read' }),
+      });
+    }
     const serial = this.openSerial(path, oflags, fdflags, rights);
     if (serial !== undefined) return serial;
     const kernelDevice = this.openKernelDevice(path, oflags, fdflags, rights);

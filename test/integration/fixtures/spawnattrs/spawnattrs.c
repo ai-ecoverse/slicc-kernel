@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -38,6 +39,22 @@ static void *thread_stdin(void *out) {
     int status = probe_child("read-stdin", 1, 0, 0);
     *(int *)out = status ? status : probe_child("read-stdin", 0, 0, 0);
     return NULL;
+}
+
+static void *opened_stdio(void *out) {
+    int stock = probe_child("use-stdio", 1, 0, 0);
+    int extended = probe_child("use-stdio", 0, 0, 0);
+    *(int *)out = stock ? stock : extended;
+    return NULL;
+}
+
+static int redirect_device(const char *path, int mode, int target) {
+    int fd = open(path, mode);
+    if (fd < 0) return -1;
+    if (fd == target) return 0;
+    int result = dup2(fd, target);
+    close(fd);
+    return result;
 }
 
 static int report_mask(void) {
@@ -88,6 +105,22 @@ static int action_errno(const char *path, int oflags, int extended) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "open-stdio") == 0) {
+        int status = 1;
+        if (redirect_device("/dev/zero", O_RDONLY, 0) < 0 || redirect_device("/dev/null", O_WRONLY, 1) < 0) return 1;
+        if (strcmp(argv[2], "thread") == 0) {
+            pthread_t thread;
+            if (pthread_create(&thread, NULL, opened_stdio, &status) || pthread_join(thread, NULL)) return 1;
+        } else opened_stdio(&status);
+        return status;
+    }
+    if (argc == 2 && strcmp(argv[1], "use-stdio") == 0) {
+        unsigned char byte = 1;
+        int n = read(0, &byte, 1);
+        int written = write(1, "discarded\n", 10);
+        fprintf(stderr, "read=%d byte=%u written=%d\n", n, byte, written);
+        return n != 1 || byte != 0 || written != 10 || write(0, &byte, 1) != -1 || read(1, &byte, 1) != -1;
+    }
     if (argc == 4 && strcmp(argv[1], "open") == 0) {
         printf("%d %d\n", action_errno(argv[2], atoi(argv[3]), 0),
                action_errno(argv[2], atoi(argv[3]), POSIX_SPAWN_RESETIDS));
