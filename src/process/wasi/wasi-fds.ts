@@ -382,10 +382,14 @@ export class WasiFds {
     if (!e) throw new WasiError('EBADF');
     if (e.type === 'file') this.followRenames();
     if (e.type === 'dir' && e.preopen === undefined) {
-      const epoch = this.fs.changes?.renames();
-      if (epoch === undefined || epoch !== (this.dirEpoch.get(e) ?? 0)) {
-        const { meta } = this.kernel.call({ op: 'fd-info', fd }) as FdInfo;
-        if (meta && 'dir' in meta) e.path = meta.dir;
+      const view = this.fs.changes;
+      const epoch = view?.renames();
+      const seen = this.dirEpoch.get(e) ?? 0;
+      if (epoch !== seen) {
+        if (!view || epoch === undefined || view.movedSince(seen, epoch, e.path)) {
+          const { meta } = this.kernel.call({ op: 'fd-info', fd }) as FdInfo;
+          if (meta && 'dir' in meta) e.path = meta.dir;
+        }
         if (epoch !== undefined) this.dirEpoch.set(e, epoch);
       }
     }
@@ -404,10 +408,11 @@ export class WasiFds {
     return e;
   }
 
-  private install(e: WasiEntry, min = 3): number {
+  private install(e: WasiEntry, min = 3, directoryId?: string): number {
     const meta = metaOf(e);
     const fd = this.kernel.call({
       op: 'fd-reserve',
+      ...(directoryId !== undefined ? { directoryId } : {}),
       ...(min > 3 ? { min } : {}),
       ...(meta ? { meta } : {}),
     }) as number;
@@ -950,11 +955,17 @@ export class WasiFds {
     if (s?.isDirectory) {
       const asked = (oflags & OFLAGS.DIRECTORY) === 0 && (rights & RIGHTS.FD_WRITE) !== 0n;
       if (asked || (oflags & (OFLAGS.CREAT | OFLAGS.TRUNC)) !== 0) throw new WasiError('EISDIR');
-      return this.install({ type: 'dir', path: physical(this.fs, path, true) });
+      return this.openDirectory(path, s);
     }
     if (!s && !(oflags & OFLAGS.CREAT)) throw new WasiError('ENOENT');
     refuseWrite(s, oflags, rights);
     return this.regular(path, s, oflags, rights, fdflags, mode);
+  }
+
+  private openDirectory(path: string, st: SyncFsBridgeStat): number {
+    const real = st.plainDir ? path : physical(this.fs, path, true);
+    const id = !this.fs.owners && st.ino !== undefined ? `${st.dev ?? 0}:${st.ino}` : undefined;
+    return this.install({ type: 'dir', path: real }, 3, id);
   }
 
   private nofollow = false;

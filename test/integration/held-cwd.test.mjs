@@ -85,6 +85,45 @@ test(
   }
 );
 
+test(
+  'a child that inherits its cwd follows a rename while its image is being read (#1988 review)',
+  TIMEOUT,
+  async (t) => {
+    const { kernel, sh } = await booted(t);
+    const made = await sh('mkdir -p /t/d && echo held > /t/d/marker');
+    assert.equal(made.status, 0, made.stderr);
+    let dir = kernel.root;
+    for (const part of ['node_modules', '@ai-ecoverse', 'wasix-python', 'bin'])
+      dir = await dir.getDirectoryHandle(part);
+    const image = await dir.getFileHandle('python.wasm');
+    const get = image.getFile.bind(image);
+    const paused = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    image.getFile = async () => {
+      const f = await get();
+      const bytes = f.arrayBuffer.bind(f);
+      f.arrayBuffer = async () => {
+        delete image.getFile;
+        paused.resolve(true);
+        await resume.promise;
+        return bytes();
+      };
+      return f;
+    };
+    const child = sh(
+      `cd /t/d && python3 -c 'import os; print(os.getcwd(), open("marker").read().strip())'`
+    );
+    try {
+      assert.equal(await Promise.race([paused.promise, child.then(() => false)]), true);
+      const moved = await sh('mv /t/d /t/away && mkdir /t/d && echo replacement > /t/d/marker');
+      assert.equal(moved.status, 0, moved.stderr);
+    } finally {
+      resume.resolve();
+    }
+    assert.deepEqual(await child, { status: 0, stdout: '/t/away held\n', stderr: '' });
+  }
+);
+
 const fixture = new URL('fixtures/heldcwd/', import.meta.url);
 
 const REPLACEMENTS = [

@@ -1,6 +1,8 @@
+import { fsError } from '../fs/types.ts';
 import type { HeldCwdInit } from './protocol.ts';
 
 export const CWD_SLOTS = 1024;
+export const DIRECTORY_RETRIES = 40;
 
 export const UNTRACKED = CWD_SLOTS - 1;
 
@@ -56,9 +58,7 @@ export class CwdTable {
     this.inodeOf = inodeOf;
   }
 
-  async hold(path: string, from?: number): Promise<number> {
-    const shared = from === undefined ? undefined : this.held.get(from);
-    if (shared && shared.path === path) return this.share(from);
+  async hold(path: string): Promise<number> {
     const ino = await this.inodeOf(path).catch(() => undefined);
     return this.holdKnown(path, ino);
   }
@@ -128,17 +128,19 @@ export class CwdTable {
 
   async check(slot: number): Promise<CwdAnswer> {
     this.checks++;
-    for (;;) {
+    const held = this.held.get(slot);
+    for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
       const gen = Atomics.load(this.view, slot);
-      const held = this.held.get(slot);
-      if (!held) return { gen, alive: true };
+      if (!held) return { gen, alive: slot === UNTRACKED };
       if (held.dead) return { gen, alive: false };
       const ino = await this.inodeOf(held.path).catch(() => null);
+      if (this.held.get(slot) !== held) throw fsError('EAGAIN', 'working directory changed');
       if (gen !== Atomics.load(this.view, slot)) continue;
       held.dead = ino === null || (held.ino !== undefined && ino !== held.ino);
       held.verified = gen;
       return held.dead ? { gen, alive: false } : { gen, alive: true, path: held.path };
     }
+    throw fsError('EAGAIN', 'working directory changed');
   }
 }
 

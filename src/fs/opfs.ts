@@ -1321,6 +1321,7 @@ export class OpfsFs implements KernelFs {
 
   private async describe(found: Located): Promise<FsStat> {
     const stat = await this.described(found);
+    if (stat.isDirectory) stat.directoryPath = found.path;
     return isProtected(this.guarded, found.path) ? { ...stat, readonly: true } : stat;
   }
 

@@ -29,11 +29,7 @@ export function holdingCwd(
     const path = cwd.call(Fs);
     const renamed = held.path;
     if (renamed === undefined || renamed === path) return path;
-    try {
-      chdir.call(Fs, renamed);
-    } catch {
-      return path;
-    }
+    chdir.call(Fs, renamed);
     return cwd.call(Fs);
   };
   Fs.sliccHeldCwd = () => (held.alive() ? current() : cwd.call(Fs));

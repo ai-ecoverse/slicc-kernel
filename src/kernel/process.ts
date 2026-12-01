@@ -63,7 +63,13 @@ import {
   pollFile,
 } from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
-import type { CwdAnswer, HeldCwdReply, HeldDirectory, TrackDirectory } from './held-cwd.ts';
+import {
+  type CwdAnswer,
+  DIRECTORY_RETRIES,
+  type HeldCwdReply,
+  type HeldDirectory,
+  type TrackDirectory,
+} from './held-cwd.ts';
 import { AsyncOps, HOST_OPS, type HostSyscall, hostSyscall, type LockTarget } from './host-ops.ts';
 import type { JobTable } from './jobs.ts';
 import type { KernelLocks } from './lock-service.ts';
@@ -180,7 +186,7 @@ export type WasmSyscall =
   | { op: 'fd-select'; read: number[]; write: number[]; timeoutMs: number }
   | { op: 'fd-info'; fd: number }
   | { op: 'fd-dup'; fd: number; min?: number }
-  | { op: 'fd-reserve'; fd?: number; min?: number; meta?: HeldMeta }
+  | { op: 'fd-reserve'; fd?: number; min?: number; meta?: HeldMeta; directoryId?: string }
   | { op: 'fd-search-dir'; fd: number; hold?: true }
   | { op: 'fd-hold-dir'; path: string; id: string }
   | { op: 'fd-meta'; fd: number; meta: HeldMeta }
@@ -1913,7 +1919,11 @@ export class WasmProcess {
       case 'fd-dup':
         return { ok: true, kind: 'json', json: this.fds.dup(req.fd, req.min ?? 3) };
       case 'fd-reserve':
-        return { ok: true, kind: 'json', json: await this.reserve(req.fd, req.min, req.meta) };
+        return {
+          ok: true,
+          kind: 'json',
+          json: await this.reserve(req.fd, req.min, req.meta, req.directoryId),
+        };
       case 'fd-search-dir':
         return { ok: true, kind: 'json', json: await this.searchDir(req.fd, req.hold) };
       case 'fd-hold-dir':
@@ -2162,7 +2172,12 @@ export class WasmProcess {
     );
   }
 
-  private reserve(fd: number | undefined, min = 3, meta?: HeldMeta): Promise<number> | number {
+  private reserve(
+    fd: number | undefined,
+    min = 3,
+    meta?: HeldMeta,
+    directoryId?: string
+  ): Promise<number> | number {
     if (
       !meta ||
       !('dir' in meta) ||
@@ -2171,6 +2186,8 @@ export class WasmProcess {
       inDevTree(meta.dir)
     )
       return this.reserveFile(fd, min, heldFile(meta));
+    if (!this.options.guard && directoryId !== undefined)
+      return this.reserveDirectory(fd, min, meta, directoryId);
     return this.unmissed(
       async () => meta.dir,
       (path) => this.directoryId(path),
@@ -2194,13 +2211,14 @@ export class WasmProcess {
   }
 
   private async currentDirectory(meta: { dir: string }, id: string): Promise<string> {
-    for (;;) {
+    for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
       const path = meta.dir;
       const st = await this.heldStat({ path }).catch(() => undefined);
       if (path !== meta.dir) continue;
       if (!st?.isDirectory || identityKey(st, path) !== id) throw new KernelError('ENOENT');
       return path;
     }
+    throw new KernelError('EAGAIN');
   }
 
   private reserveFile(fd: number | undefined, min: number, file: OpenFile): number {

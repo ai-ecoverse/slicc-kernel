@@ -99,6 +99,7 @@ export const SYNC_FS_READ_ONLY: ReadonlySet<string> = new Set([
 ]);
 
 export interface SyncFsBridgeStat {
+  plainDir?: true;
   isFile: boolean;
   isDirectory: boolean;
   isSymbolicLink?: boolean;
@@ -222,6 +223,7 @@ export function parseSyncFsStat(json: unknown): SyncFsBridgeStat | null {
   return {
     isFile: s.isFile,
     isDirectory: s.isDirectory,
+    ...(s.plainDir === true && s.isDirectory ? { plainDir: true } : {}),
     isSymbolicLink: s.isSymbolicLink,
     ...(s.isSocket === true ? { isSocket: true } : {}),
     ...(s.isFifo === true ? { isFifo: true } : {}),

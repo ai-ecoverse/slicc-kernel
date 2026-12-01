@@ -1,4 +1,5 @@
 export interface FsStat {
+  directoryPath?: string;
   isFile: boolean;
   isDirectory: boolean;
   isSymbolicLink: boolean;
