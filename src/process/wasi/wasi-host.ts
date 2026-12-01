@@ -83,7 +83,7 @@ export class WasiExit extends Error {
 }
 
 export interface WasiHostOptions {
-  checkedLibraries?: boolean | undefined;
+  checkedLibraries?: boolean | 'secure' | undefined;
   args: readonly string[];
   env: Readonly<Record<string, string>>;
   cwd: string;

@@ -50,8 +50,8 @@ const OPERANDS_MAX = 256;
 const PATH_MAX = 4096;
 const LINKS_MAX = 40;
 
-function heldByRoot(st: FsStat | undefined): boolean {
-  return st?.uid === 0 && (st.isSymbolicLink || (st.mode & 0o022) === 0);
+function heldBy(st: FsStat | undefined, uid: number): boolean {
+  return !!st && (st.uid === 0 || st.uid === uid) && (st.isSymbolicLink || (st.mode & 0o022) === 0);
 }
 
 function userWritable(bound: Record<string, string>): { userWritable?: SudoFile[] } {
@@ -639,8 +639,13 @@ export class Sudo {
     return true;
   }
 
-  async trustedThrough(path: string, destination?: string, fs = this.o.fs): Promise<boolean> {
-    if (!heldByRoot(await fs.lstat('/').catch(() => undefined))) return false;
+  async trustedThrough(
+    path: string,
+    destination?: string,
+    fs = this.o.fs,
+    uid = 0
+  ): Promise<boolean> {
+    if (!heldBy(await fs.lstat('/').catch(() => undefined), uid)) return false;
     const queue = path.split('/').filter(Boolean);
     const done: string[] = [];
     for (let hops = 0; queue.length > 0; ) {
@@ -651,7 +656,7 @@ export class Sudo {
       }
       const at = `/${[...done, part].join('/')}`;
       const st = await fs.lstat(at).catch(() => undefined);
-      if (!heldByRoot(st)) return false;
+      if (!heldBy(st, uid)) return false;
       if (!st?.isSymbolicLink) {
         done.push(part);
         continue;

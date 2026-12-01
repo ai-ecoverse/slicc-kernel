@@ -46,7 +46,14 @@ import { sysfsBridge } from './wasi-sysfs.ts';
 import { MAIN_TID, ThreadExit, threadCap, WasiThreads } from './wasi-threads.ts';
 import { AsyncifyDriver, type WasiForkState } from './wasix-fork.ts';
 import { WasixHost } from './wasix-host.ts';
-import { type LinkerHost, type LinkRecord, TABLE_BASE, WasixLinker } from './wasix-linker.ts';
+import {
+  type LinkerHost,
+  type LinkRecord,
+  libraryPath,
+  StartupDlError,
+  TABLE_BASE,
+  WasixLinker,
+} from './wasix-linker.ts';
 import { definedFunctions, mainModule, nameFrame, sidecarNames } from './wasm-names.ts';
 import { reentered } from './wasm-reentry.ts';
 
@@ -497,7 +504,7 @@ async function instantiate(
     path,
   }: {
     thread?: boolean;
-    forked?: Pick<WasiForkState, 'tls' | 'modules'>;
+    forked?: Pick<WasiForkState, 'tls' | 'modules'> | undefined;
     stats?: WasiStats;
     signals?: WasiSignals;
     program?: ProgramOption;
@@ -598,16 +605,23 @@ function bindLinker(
     path: string | undefined;
   }
 ): void {
-  sync.linker.bindMain(instance, !at.thread && !at.forked);
-  if (at.path !== undefined) sync.linker.mainPath = at.path;
+  sync.linker.bindMain(
+    instance,
+    !at.thread && !at.forked,
+    host.workingDir(),
+    at.path,
+    libraryPath(host.o.env.LD_LIBRARY_PATH)
+  );
   host.linkedTls = () => sync.linker.tlsBases();
   host.linkedModules = () => sync.linker.compiled();
   if (at.forked) {
     sync.linker.forkedTls = new Map(at.forked.tls ?? []);
     sync.linker.cache = at.forked.modules;
   }
-  if (at.thread || at.forked) sync.catchUp();
-  sync.linker.bindMainGot();
+  if (at.thread || at.forked) {
+    sync.catchUp();
+    sync.linker.bindReplay();
+  }
 }
 
 export function procTree(call: (req: WasmSyscall) => unknown, pid: number): ProcTree {
@@ -634,6 +648,7 @@ function exportedTable(instance: WebAssembly.Instance): WebAssembly.Table | unde
 export function linkerHost(host: WasiHost, imports: () => WebAssembly.Imports): LinkerHost {
   const open = (path: string) => host.o.fs.readFile(path) as Uint8Array<ArrayBuffer>;
   return {
+    secure: host.o.checkedLibraries === 'secure',
     read: (path) => {
       try {
         return open(path);
@@ -655,8 +670,14 @@ export function linkerHost(host: WasiHost, imports: () => WebAssembly.Imports): 
         return false;
       }
     },
-    allowed: (asked, real) =>
-      !host.o.checkedLibraries || host.o.kernel.call({ op: 'dl-allowed', asked, real }) === true,
+    allowed: (asked, real, rootOnly) =>
+      !host.o.checkedLibraries ||
+      host.o.kernel.call({
+        op: 'dl-allowed',
+        asked,
+        real,
+        ...(rootOnly ? { rootOnly: true as const } : {}),
+      }) === true,
   };
 }
 
@@ -811,6 +832,12 @@ function mainThreads(
     : undefined;
 }
 
+function startupFailure(error: unknown, say: (message: string) => void): undefined {
+  if (!(error instanceof StartupDlError)) throw error;
+  say(error.message);
+  return undefined;
+}
+
 export interface WasiProcessHost {
   transport?: TransportFactory;
   threadCap?: number;
@@ -881,14 +908,16 @@ export async function runWasiProcess(
     };
   }
   const program = await programImports(init.program, host, transport, MAIN_TID, given.imports);
-  const { instance, driver, linkedStack } = await instantiate(host, module, memory, threads, {
-    ...(fork ? { forked: fork } : {}),
+  const linked = await instantiate(host, module, memory, threads, {
+    forked: fork,
     stats,
     signals,
     foreign: init.program.foreign,
     path: init.program.path,
     ...(program ? { program } : {}),
-  });
+  }).catch((error: unknown) => startupFailure(error, say));
+  if (!linked) return 127;
+  const { instance, driver, linkedStack } = linked;
   restoreExportedMemory(instance, memory, init);
   main.memory = memoryOf(instance, memory);
   publishMemory(init.sab, sizeOf(main)());
