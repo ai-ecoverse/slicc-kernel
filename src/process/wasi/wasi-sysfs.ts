@@ -40,6 +40,10 @@ export function sysfsBridge<T extends SyncFsPosixBridge>(
 ): T {
   const tree = (): SysTree => new SysTree(nodes);
   const over: Partial<SyncFsPosixBridge> = {
+    ...(fs.unscoped && { unscoped: () => sysfsBridge(fs.unscoped!(), nodes) }),
+    ...(fs.fromDirectory && {
+      fromDirectory: (route, target) => sysfsBridge(fs.fromDirectory!(route, target), nodes),
+    }),
     readFile: (p: string) => (inSys(p) ? tree().read(p) : fs.readFile(p)),
     stat: (p: string) => (inSys(p) ? tree().stat(p) : fs.stat(p)),
     lstat: (p: string) => (inSys(p) ? tree().stat(p, false) : fs.lstat(p)),
