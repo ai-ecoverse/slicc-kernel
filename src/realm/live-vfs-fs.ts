@@ -645,9 +645,16 @@ function checkResize(
   const st = statOf(node);
   if (st.readonly) throw new Fs.ErrnoError(wasiErrno('EROFS'));
   if (!stream && bridge.owners) {
-    if (!bridge.access) throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
     try {
-      bridge.access(liveNodePath(node), 2, 'open');
+      const path = liveNodePath(node);
+      if (node.live.openCount > 0) {
+        if (node.live.handle === undefined || !bridge.resizeAccess)
+          throw new Fs.ErrnoError(wasiErrno('ESTALE'));
+        bridge.resizeAccess(path, node.live.handle);
+      } else {
+        if (!bridge.access) throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
+        bridge.access(path, 2, 'open');
+      }
     } catch (err) {
       throw toErrno(Fs, err);
     }
@@ -1291,6 +1298,7 @@ export function createLiveVfsPlugin(Fs: LiveFsApi): LiveVfsPlugin {
   const doTruncate = Fs.doTruncate?.bind(Fs);
   if (doTruncate) {
     Fs.doTruncate = (stream, node, size) => {
+      if (stream && stream.flags & O_PATH) throw new Fs.ErrnoError(wasiErrno('EBADF'));
       if (!node.live || !Fs.isFile(node.mode) || !h.bridgeOf(node).owners)
         return doTruncate(stream, node, size);
       if (size < 0) throw new Fs.ErrnoError(wasiErrno('EINVAL'));

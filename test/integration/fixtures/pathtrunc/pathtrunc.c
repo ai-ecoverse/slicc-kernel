@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int rights(const char *path) {
@@ -29,6 +30,17 @@ int main(int argc, char **argv) {
     return 2;
   }
   if (!strcmp(argv[1], "rights")) return rights(argv[2]);
+  if (!strcmp(argv[1], "readonly")) {
+    int fd = open(argv[2], O_CREAT | O_EXCL | O_RDWR, 0600);
+    return fd < 0 || write(fd, "abc", 3) != 3 || fchmod(fd, 0444) || close(fd);
+  }
+  if (!strcmp(argv[1], "check")) {
+    int reader = open(argv[2], O_RDONLY);
+    if (reader < 0) return 1;
+    int rc = truncate(argv[2], 3);
+    puts(rc ? strerror(errno) : "ok");
+    return close(reader) != 0;
+  }
   if (!strcmp(argv[1], "held") && argc == 4) {
     int fd = open(argv[2], O_RDONLY);
     char buf[32];

@@ -434,6 +434,9 @@ export function createSyncFsSabBridge(
     access: (path, mode, kind = 'access', nofollow) => {
       run({ op: 'access', path, mode, arg2: kind, ...(nofollow ? { nofollow } : {}) }, path);
     },
+    resizeAccess: (path, handle) => {
+      run({ op: 'access', path, arg2: 'resize', handle }, path);
+    },
     ...holds(json, run),
     statfs: (path = '/') => parseSyncFsUsage(json({ op: 'statfs', path }, path)),
     renames: (since, held) =>
