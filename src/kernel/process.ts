@@ -1,5 +1,5 @@
 import { type CrontabCall, type CrontabResult, crontabCall } from '../cron/crontab.ts';
-import { R_OK, W_OK, walk } from '../fs/access.ts';
+import { permits, permOf, R_OK, W_OK, walk, X_OK } from '../fs/access.ts';
 import {
   type Created,
   type Dac,
@@ -181,6 +181,7 @@ export type WasmSyscall =
   | { op: 'fd-info'; fd: number }
   | { op: 'fd-dup'; fd: number; min?: number }
   | { op: 'fd-reserve'; fd?: number; min?: number; meta?: HeldMeta }
+  | { op: 'fd-search-dir'; fd: number }
   | { op: 'fd-meta'; fd: number; meta: HeldMeta }
   | { op: 'fd-setfl'; fd: number; flags: number }
   | { op: 'fd-cloexec'; fd: number; on: boolean }
@@ -425,6 +426,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'fd-info',
   'fd-dup',
   'fd-reserve',
+  'fd-search-dir',
   'fd-meta',
   'fd-setfl',
   'fd-cloexec',
@@ -547,6 +549,8 @@ function clipboardLine(text: string): string {
 let nextOpenKey = 1;
 
 const fileKeys = new WeakMap<object, string>();
+
+const directories = new WeakMap<OpenFile, { meta: { dir: string }; id: string }>();
 
 function identityKey(st: { ino?: number; dev?: number }, path: string): string {
   return st.ino === undefined ? path : `${st.dev ?? 0}:${st.ino}`;
@@ -1897,6 +1901,8 @@ export class WasmProcess {
         return { ok: true, kind: 'json', json: this.fds.dup(req.fd, req.min ?? 3) };
       case 'fd-reserve':
         return { ok: true, kind: 'json', json: await this.reserve(req.fd, req.min, req.meta) };
+      case 'fd-search-dir':
+        return { ok: true, kind: 'json', json: await this.searchDir(req.fd) };
       case 'fd-promote':
         await this.promote(req);
         return { ok: true, kind: 'void' };
@@ -2098,38 +2104,52 @@ export class WasmProcess {
     );
   }
 
-  private async trackableDir(path: string): Promise<boolean> {
+  private async searchDir(fd: number): Promise<string | null> {
+    const held = directories.get(this.fds.get(fd));
+    const g = this.guarded();
+    if (!held || !g) return null;
+    const path = held.meta.dir;
+    const st = await g.fs.stat(path);
+    if (!st.isDirectory) throw new KernelError('ENOTDIR');
+    if (held.id !== identityKey(st, path)) throw new KernelError('ENOENT');
+    if (!permits(g.cred, permOf(st), X_OK)) deny(g, 'fchdir', path);
+    return held.meta.dir;
+  }
+
+  private async directoryId(path: string): Promise<string | undefined> {
     try {
       const g = this.guarded();
       if (g) {
         const walked = await walk(g.fs, g.cred, path, true, g.links);
-        if (walked.denied || !walked.perm || walked.path !== path) return false;
+        if (walked.denied || !walked.perm || walked.path !== path) return undefined;
       }
-      return (await this.heldStat({ path })).isDirectory;
+      const st = await this.heldStat({ path });
+      return st.isDirectory && st.ino !== undefined ? identityKey(st, path) : undefined;
     } catch (err) {
       if (typeof (err as { code?: unknown } | null)?.code !== 'string') throw err;
-      return false;
+      return undefined;
     }
   }
 
   private reserve(fd: number | undefined, min = 3, meta?: HeldMeta): Promise<number> | number {
-    const track = this.options.trackDirectory;
+    const file = heldFile(meta);
     if (
-      !track ||
       !meta ||
       !('dir' in meta) ||
       meta.preopen !== undefined ||
       kernelTree(meta.dir) ||
       inDevTree(meta.dir)
     )
-      return this.reserveFile(fd, min, heldFile(meta));
+      return this.reserveFile(fd, min, file);
     return this.unmissed(
       async () => meta.dir,
-      (path) => this.trackableDir(path),
-      (valid) => {
-        const file = heldFile(meta);
+      (path) => this.directoryId(path),
+      (id) => {
         const at = this.reserveFile(fd, min, file);
-        if (valid) file.onClose(track(meta));
+        if (id !== undefined) {
+          directories.set(file, { meta, id });
+          if (this.options.trackDirectory) file.onClose(this.options.trackDirectory(meta));
+        }
         return at;
       }
     );
