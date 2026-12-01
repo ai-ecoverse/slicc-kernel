@@ -217,3 +217,35 @@ test('a sealed exec is trusted only when every variant its environment can pick 
   }
   assert.deepEqual(consumed, [true, false, false]);
 });
+
+test('sudo hashes each variant of a package it reaches through a link, so the variant the kept environment picks loads as approved', async (t) => {
+  const asked = [];
+  const approve = (req) => {
+    asked.push(req);
+    return 'once';
+  };
+  const { kernel } = await kernelWith(t, VARIANTS, { users: 'enforce', approve });
+  await kernel.users.add({ name: 'cone', groups: ['sudo'] });
+  const root = (script) => kernel.run(['bash', '-c', script], { cwd: '/' });
+  const moved = await root(
+    `mkdir -p /opt/store && mv /node_modules/pick /opt/store/pick && ln -s /opt/store/pick /node_modules/pick && printf 'Defaults env_keep += "PYTHON_FORK"\\n' > /etc/sudoers.d/keep && chmod 440 /etc/sudoers.d/keep`
+  );
+  assert.equal(moved.status, 0, moved.stderr);
+  const cone = (script) =>
+    kernel.run(['bash', '-c', script], { cwd: '/', user: 'cone', env: { PATH: '/usr/bin:/bin' } });
+  assert.deepEqual(await cone('PYTHON_FORK=true sudo pick; sudo pick'), {
+    status: 0,
+    stdout: 'fork\nplain\n',
+    stderr: '',
+  });
+  const store = '/opt/store/pick';
+  assert.deepEqual(
+    asked.at(-1).userWritable.map((file) => file.path),
+    [
+      `${store}/bin/plain.wasm`,
+      `${store}/bin/both.wasm`,
+      `${store}/bin/fork.wasm`,
+      `${store}/package.json`,
+    ]
+  );
+});

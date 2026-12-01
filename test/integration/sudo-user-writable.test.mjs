@@ -285,3 +285,60 @@ test('a real script under /usr/bin or /bin that no catalog command provides is b
     assert.equal(Object.hasOwn(last(), 'userWritable'), false);
   }
 });
+
+async function fileHandle(kernel, path) {
+  const parts = path.split('/').filter(Boolean);
+  const name = parts.pop();
+  let dir = kernel.root;
+  for (const part of parts) dir = await dir.getDirectoryHandle(part);
+  return dir.getFileHandle(name);
+}
+
+function onRead(handle, nth, during) {
+  const box = { count: -1, reached: false };
+  const getFile = handle.getFile.bind(handle);
+  handle.getFile = async () => {
+    const file = await getFile();
+    const bytes = file.arrayBuffer.bind(file);
+    file.arrayBuffer = async () => {
+      if (box.count >= 0 && ++box.count === nth) {
+        box.reached = true;
+        await during();
+      }
+      return bytes();
+    };
+    return file;
+  };
+  return {
+    arm: () => {
+      box.count = 0;
+    },
+    reached: () => box.reached,
+  };
+}
+
+test('a directory link on the approved interpreter path, repointed at another root-only program after sudo hashed it and before the load, is refused, and that program never runs as root', async (t) => {
+  const { kernel, root, cone, script, box } = await boot(t, () => 'once');
+  const bash = '/node_modules/@ai-ecoverse/wasm-bash/bin';
+  const core = '/node_modules/@ai-ecoverse/wasm-coreutils/bin';
+  const made = await root(
+    `mkdir -p /opt/a /opt/b && cp ${bash}/bash /opt/a/echo && cp ${bash}/bash.wasm /opt/a/echo.wasm && cp ${core}/coreutils /opt/b/echo && cp ${core}/coreutils.wasm /opt/b/echo.wasm && chmod 755 /opt/a/echo /opt/b/echo`
+  );
+  assert.equal(made.status, 0, made.stderr);
+  await script('#!/home/cone/d/echo\nid -u\n');
+  assert.equal((await cone('ln -s /opt/a d')).status, 0);
+  assert.deepEqual(await cone('sudo ./t.sh'), { status: 0, stdout: '0\n', stderr: '' });
+  const repointed = async () => {
+    assert.equal((await cone('ln -sfn /opt/b d')).status, 0);
+  };
+  const hold = onRead(await fileHandle(kernel, '/opt/a/echo.wasm'), 2, repointed);
+  box.approve = () => {
+    hold.arm();
+    return 'once';
+  };
+  const r = await cone('sudo ./t.sh');
+  assert.equal(hold.reached(), true);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /^sudo: \/opt\/b\/echo(\.wasm)? changed since it was approved\n$/);
+  assert.equal(r.status, 1);
+});
