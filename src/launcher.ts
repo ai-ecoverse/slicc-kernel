@@ -473,6 +473,7 @@ interface Plan {
 }
 
 interface Redeemed {
+  trusted?: boolean;
   env: Record<string, string>;
   pid?: number;
   cwd?: string;
@@ -593,6 +594,7 @@ interface HeldTrace {
 }
 
 interface StartRequest {
+  trusted?: boolean;
   pinned?: Readonly<Record<string, string>> | undefined;
   quietOom?: boolean | undefined;
   program: Program;
@@ -2048,7 +2050,7 @@ export class Launcher {
         (await trust(next)) === trusted;
       if (!same) throw new SpawnError('EACCES');
     };
-    return { env, pid, cwd: booked.cwd, ...(scrub ? { scrub } : {}), recheck };
+    return { env, pid, trusted, cwd: booked.cwd, ...(scrub ? { scrub } : {}), recheck };
   }
 
   private async interpreterChain(planned: Planned, cwd: string, scope: string): Promise<string[]> {
@@ -2718,6 +2720,13 @@ export class Launcher {
     };
   }
 
+  private sealedOptions(trusted: boolean | undefined) {
+    return {
+      sealed: this.sealed,
+      dlAllowed: trusted ? this.sudoer.trustedThrough.bind(this.sudoer) : undefined,
+    };
+  }
+
   private treeScrubs(req: StartRequest): Scrubber[] | undefined {
     const inherited = req.ppid !== undefined ? this.scrubs.get(req.ppid) : undefined;
     return req.scrub ? [...(inherited ?? []), req.scrub] : inherited;
@@ -2845,7 +2854,7 @@ export class Launcher {
       ...(this.owners ? { owners: true } : {}),
       ...this.sourceCheck(pid, stack.writer),
       ...linksOf(req),
-      sealed: this.sealed,
+      ...this.sealedOptions(req.trusted),
       ...(scrubs ? { outputFilter: (file: OpenFile) => scrubbedAll(file, scrubs) } : {}),
       clipboard: this.clipboard,
       embedder: { broker: this.embedder, session: () => this.sessionOf(pid) },
