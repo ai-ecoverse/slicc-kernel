@@ -395,16 +395,31 @@ test('a rule whose magic or mask is longer than 256 bytes of hex is dropped befo
   );
 });
 
-test('a sealed exec is trusted only when the rule that picked its interpreter comes from a root-only manifest', async (t) => {
-  const consumed = [];
+function sealedHook(consumed) {
   let tickets = 0;
-  const sealed = async (req) => {
+  return async (req) => {
     if (req.op === 'materialize') return { v: 1, ticket: String(++tickets).padStart(32, '0') };
     if (req.op !== 'materializeConsume') return { v: 1, error: { code: 'EINVAL' } };
-    consumed.push({ interpreters: req.interpreters, trusted: req.trusted });
+    consumed.push({ path: req.path, interpreters: req.interpreters, trusted: req.trusted });
     return { values: { TOKEN: 'sekrit' }, placeholders: { TOKEN: 'ph' } };
   };
-  const { kernel, sh } = await boot(t, { users: 'enforce', sealed });
+}
+
+const ticketed = (path) =>
+  [
+    `REQ='${JSON.stringify({ v: 1, op: 'materialize', argv: [path], path, cwd: '/', names: ['TOKEN'] })}'`,
+    'exec 3<>/dev/sealed',
+    'printf %s "$REQ" >&3',
+    'read -r reply <&3',
+    `t=\${reply#*'"ticket":"'}`,
+    `t=\${t%%'"'*}`,
+    'exec 3>&-',
+    `TOKEN=ph SLICC_SEALED_TICKET=$t ${path}`,
+  ].join('\n');
+
+test('a sealed exec is trusted only when the rule that picked its interpreter comes from a root-only manifest', async (t) => {
+  const consumed = [];
+  const { kernel, sh } = await boot(t, { users: 'enforce', sealed: sealedHook(consumed) });
   await kernel.users.add({ name: 'cone' });
   await pkg(kernel, '/node_modules/root-rules', {
     binfmt: { 'root-id': { magic: '0102', command: 'echoer' } },
@@ -414,17 +429,6 @@ test('a sealed exec is trusted only when the rule that picked its interpreter co
   });
   await put(kernel, '/usr/local/bin/prog', aarch64());
   await put(kernel, '/usr/local/bin/rooted', bytes('0102'));
-  const ticketed = (path) =>
-    [
-      `REQ='${JSON.stringify({ v: 1, op: 'materialize', argv: [path], path, cwd: '/', names: ['TOKEN'] })}'`,
-      'exec 3<>/dev/sealed',
-      'printf %s "$REQ" >&3',
-      'read -r reply <&3',
-      `t=\${reply#*'"ticket":"'}`,
-      `t=\${t%%'"'*}`,
-      'exec 3>&-',
-      `TOKEN=ph SLICC_SEALED_TICKET=$t ${path}`,
-    ].join('\n');
   const cone = { cwd: '/', user: 'cone' };
   assert.equal(
     (await sh(ticketed('/usr/local/bin/rooted'), cone)).stdout,
@@ -435,9 +439,74 @@ test('a sealed exec is trusted only when the rule that picked its interpreter co
     'echoer|/usr/local/bin/prog\n'
   );
   assert.deepEqual(consumed, [
-    { interpreters: ['/usr/bin/echoer'], trusted: true },
-    { interpreters: ['/usr/bin/echoer'], trusted: false },
+    { path: '/usr/local/bin/rooted', interpreters: ['/usr/bin/echoer'], trusted: true },
+    { path: '/usr/local/bin/prog', interpreters: ['/usr/bin/echoer'], trusted: false },
   ]);
+});
+
+test('a sealed exec of a real file under /usr/bin or /bin that no catalog command provides is trusted only when that file is root-only, a script or a magic-matched program', async (t) => {
+  const consumed = [];
+  const { kernel, sh } = await boot(t, { users: 'enforce', sealed: sealedHook(consumed) });
+  await kernel.users.add({ name: 'cone' });
+  await pkg(kernel, '/node_modules/root-rules', { binfmt: { 'elf-aarch64': elf('echoer') } });
+  const files = { rootsh: '#!/usr/bin/echoer\n', minesh: '#!/usr/bin/echoer\n' };
+  Object.assign(files, { rootelf: aarch64(), mineelf: aarch64() });
+  const expected = [];
+  for (const dir of ['/usr/bin', '/bin']) {
+    for (const [name, data] of Object.entries(files)) {
+      await put(kernel, `${dir}/${name}`, data);
+      const trusted = name.startsWith('root');
+      expected.push({ path: `${dir}/${name}`, interpreters: ['/usr/bin/echoer'], trusted });
+    }
+  }
+  const owned = await sh('chown cone /usr/bin/mine* /bin/mine*', { cwd: '/' });
+  assert.equal(owned.status, 0, owned.stderr);
+  const cone = { cwd: '/', user: 'cone' };
+  for (const { path } of expected) {
+    assert.deepEqual(await sh(ticketed(path), cone), {
+      status: 0,
+      stdout: `echoer|${path}\n`,
+      stderr: '',
+    });
+  }
+  assert.equal((await sh(ticketed('/usr/bin/true'), cone)).status, 0);
+  expected.push({ path: '/usr/bin/true', interpreters: [], trusted: true });
+  assert.deepEqual(consumed, expected);
+});
+
+test('sudo binds a user-writable magic-matched file under /usr/bin or /bin as it binds a script, so a change before it starts is refused', async (t) => {
+  const asked = [];
+  const box = { approve: () => 'once' };
+  const approve = (req) => {
+    asked.push(req);
+    return box.approve(req);
+  };
+  const { kernel, sh } = await boot(t, { users: 'enforce', approve });
+  await kernel.users.add({ name: 'cone', groups: ['sudo'] });
+  await pkg(kernel, '/node_modules/root-rules', { binfmt: { 'elf-aarch64': elf('echoer') } });
+  await put(kernel, '/tmp/dyn', aarch64(3), 0o644);
+  const cone = { cwd: '/', user: 'cone' };
+  for (const dir of ['/usr/bin', '/bin']) {
+    const path = `${dir}/mineelf`;
+    await put(kernel, path, aarch64());
+    assert.equal((await sh(`chown cone ${path}`, { cwd: '/' })).status, 0);
+    box.approve = () => 'once';
+    const ran = await sh(`sudo ${path} a`, cone);
+    assert.deepEqual(ran, { status: 0, stdout: `echoer|${path}|a\n`, stderr: '' });
+    assert.deepEqual(
+      asked.at(-1).userWritable.map((file) => file.path),
+      [path]
+    );
+    box.approve = async () => {
+      await sh(`cp /tmp/dyn ${path}`, cone);
+      return 'once';
+    };
+    assert.deepEqual(await sh(`sudo ${path} a`, cone), {
+      status: 1,
+      stdout: '',
+      stderr: `sudo: ${path} changed since it was approved\n`,
+    });
+  }
 });
 
 async function pendingOn(dir) {
