@@ -3561,7 +3561,7 @@ export class Launcher {
   private heldFor(pid: number, slot: number): HeldOptions {
     return {
       cwds: this.cwds.sab,
-      trackDirectory: (meta) => this.cwds.trackDirectory(meta),
+      trackDirectory: (meta, refresh) => this.cwds.trackDirectory(meta, refresh),
       cwdSlot: slot,
       cwdState: this.cwds.stateOf(slot),
       cwdCheck: async () => {
@@ -3587,7 +3587,9 @@ export class Launcher {
   }
 
   private async chdirHeld(pid: number, path: string, dir?: HeldDirectory): Promise<HeldCwdReply> {
-    const slot = dir ? this.cwds.holdKnown(dir.meta.dir, dir.id) : await this.cwds.hold(path);
+    const slot = dir
+      ? this.cwds.holdKnown(dir.meta.dir, dir.id, dir.meta.detached === true)
+      : await this.cwds.hold(path);
     const at = dir?.meta.dir ?? path;
     this.cwdPaths.set(pid, at);
     this.cwds.release(this.cwdSlots.get(pid));
@@ -4539,7 +4541,9 @@ export class Launcher {
   }
 
   private rooted(mounted: KernelFs): KernelFs {
-    const watched = this.watchers.wrap(mounted);
+    const watched = this.watchers.wrap(mounted, (path, replacing) =>
+      this.cwds.retiring(path, (p) => mounted.lstat(p), replacing)
+    );
     return this.owners ? this.freshModules.wrap(watched) : watched;
   }
 

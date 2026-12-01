@@ -1,4 +1,5 @@
-import { fsError } from '../fs/types.ts';
+import { type FsStat, fsError } from '../fs/types.ts';
+import type { DirectoryLocation } from './open-directory.ts';
 import type { HeldCwdInit } from './protocol.ts';
 
 export const CWD_SLOTS = 1024;
@@ -34,14 +35,17 @@ const under = (path: string, changed: string): boolean =>
   changed === '/' || path === changed || path.startsWith(`${changed}/`);
 
 export interface HeldDirectory {
-  meta: { dir: string };
+  meta: DirectoryLocation;
   id: string;
   current(): Promise<string>;
 }
 
 export type ChangeDirectory = (path: string, directory?: HeldDirectory) => Promise<HeldCwdReply>;
 
-export type TrackDirectory = (meta: { dir: string }) => () => void;
+export type TrackDirectory = (
+  meta: DirectoryLocation,
+  remember?: (st: FsStat) => void
+) => () => void;
 
 function relocated(path: string, from: string, to: string): string {
   return under(path, from) ? to + path.slice(from.length) : path;
@@ -52,7 +56,7 @@ export class CwdTable {
   private readonly view = new Int32Array(this.sab);
   private readonly held = new Map<number, Held>();
   private readonly free: number[] = [];
-  private readonly directories = new Set<{ dir: string }>();
+  private readonly directories = new Map<DirectoryLocation, ((st: FsStat) => void) | undefined>();
   private next = 0;
   checks = 0;
   private readonly inodeOf: InodeOf;
@@ -66,14 +70,14 @@ export class CwdTable {
     return this.holdKnown(path, ino);
   }
 
-  holdKnown(path: string, ino: Held['ino']): number {
+  holdKnown(path: string, ino: Held['ino'], dead = false): number {
     const slot = this.free.pop() ?? (this.next < UNTRACKED ? this.next++ : UNTRACKED);
     if (slot === UNTRACKED) return slot;
     this.held.set(slot, {
       path,
       ino,
       refs: 1,
-      dead: false,
+      dead,
       verified: Atomics.load(this.view, slot),
     });
     return slot;
@@ -115,22 +119,55 @@ export class CwdTable {
   }
 
   directoryPaths(): string[] {
-    return [...this.directories].map((meta) => meta.dir);
+    return [...this.directories.keys()].filter((meta) => !meta.detached).map((meta) => meta.dir);
   }
 
-  trackDirectory(meta: { dir: string }): () => void {
-    this.directories.add(meta);
+  trackDirectory(meta: DirectoryLocation, remember?: (st: FsStat) => void): () => void {
+    this.directories.set(meta, remember);
     return () => void this.directories.delete(meta);
   }
 
   renamed(from: string, to: string): void {
-    for (const meta of this.directories) meta.dir = relocated(meta.dir, from, to);
+    for (const meta of this.directories.keys())
+      if (!meta.detached) meta.dir = relocated(meta.dir, from, to);
     for (const [slot, held] of this.held) {
       const moved = relocated(held.path, from, to);
       if (held.dead || moved === held.path) continue;
       held.path = moved;
       Atomics.add(this.view, slot, 1);
     }
+  }
+
+  async retiring(path: string, stat: (p: string) => Promise<FsStat>, replacing = false) {
+    const dirs = [...this.directories].filter(([m]) => !m.detached && under(m.dir, path));
+    const cwds = [...this.held].filter(([, h]) => !h.dead && under(h.path, path));
+    if (!dirs.length && !cwds.length) return undefined;
+    const before = replacing && (await stat(path).catch(() => undefined));
+    const snapshots = new Map<string, FsStat>();
+    const paths = new Set(dirs.map(([m]) => m.dir));
+    await Promise.all(
+      [...paths].map(async (p) => {
+        const st = await stat(p).catch(() => undefined);
+        if (st) snapshots.set(p, { ...st });
+      })
+    );
+    return async () => {
+      if (before && before.ino !== undefined) {
+        const after = await stat(path).catch(() => undefined);
+        if (after && before.ino === after.ino && before.dev === after.dev) return;
+      }
+      for (const [m, remember] of dirs) {
+        if (!under(m.dir, path)) continue;
+        const st = snapshots.get(m.dir);
+        if (st) remember?.(st);
+        m.detached = true;
+      }
+      for (const [slot, h] of cwds) {
+        if (this.held.get(slot) !== h || !under(h.path, path)) continue;
+        h.dead = true;
+        Atomics.add(this.view, slot, 1);
+      }
+    };
   }
 
   async check(slot: number): Promise<CwdAnswer> {

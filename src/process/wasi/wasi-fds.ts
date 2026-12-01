@@ -389,7 +389,7 @@ export class WasiFds {
     this.bump(fd);
   }
 
-  private readonly dirEpoch = new WeakMap<WasiEntry, number>();
+  private readonly dirEpoch = new WeakMap<WasiEntry, { gen: number; moves: number }>();
 
   get(fd: number): WasiEntry {
     const e = this.find(fd);
@@ -397,14 +397,20 @@ export class WasiFds {
     if (e.type === 'file') this.followRenames();
     if (e.type === 'dir' && e.preopen === undefined) {
       const view = this.fs.changes;
-      const epoch = view?.renames();
-      const seen = this.dirEpoch.get(e) ?? 0;
-      if (epoch !== seen) {
-        if (!view || epoch === undefined || view.movedSince(seen, epoch, e.path)) {
-          const { meta } = this.kernel.call({ op: 'fd-info', fd }) as FdInfo;
-          if (meta && 'dir' in meta) e.path = meta.dir;
+      const gen = view?.now();
+      const moves = view?.renames();
+      const seen = this.dirEpoch.get(e);
+      if (!seen || seen.gen !== gen || seen.moves !== moves || e.detached || view?.foreign()) {
+        const state = this.kernel.call({ op: 'fd-directory-state', fd }) as {
+          path: string;
+          detached?: SyncFsBridgeStat;
+        } | null;
+        if (state) {
+          e.held = true;
+          e.path = state.path;
+          if (state.detached) e.detached = state.detached;
         }
-        if (epoch !== undefined) this.dirEpoch.set(e, epoch);
+        if (gen !== undefined && moves !== undefined) this.dirEpoch.set(e, { gen, moves });
       }
     }
     return e;
@@ -847,6 +853,7 @@ export class WasiFds {
   }
 
   goneCwd(dir: Extract<WasiEntry, { type: 'dir' }>): boolean {
+    if (dir.detached) return true;
     if (this.held === undefined || !this.cwdEntry(dir)) return false;
     const alive = this.held.alive(dir.path);
     const renamed = this.held.path;

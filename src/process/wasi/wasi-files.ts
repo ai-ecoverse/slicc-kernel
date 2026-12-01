@@ -411,6 +411,8 @@ export type WasiEntry =
   | {
       type: 'dir';
       path: string;
+      held?: true;
+      detached?: SyncFsBridgeStat;
 
       preopen?: string;
       rootId?: string;

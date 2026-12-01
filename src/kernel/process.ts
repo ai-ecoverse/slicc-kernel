@@ -19,6 +19,7 @@ import type { Replacements } from '../fs/unlinked.ts';
 import type { MountCall } from '../mount/syscall.ts';
 import { inBinfmtMisc, inProc, ProcTree, procAlias } from '../process/wasi/wasi-procfs.ts';
 import type { LinkRecord } from '../process/wasi/wasix-linker.ts';
+import { statJson } from '../realm/sync-fs-dispatch.ts';
 import type { SourceCheck } from '../realm/sync-fs-token-registry.ts';
 import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
 import {
@@ -63,13 +64,7 @@ import {
   pollFile,
 } from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
-import {
-  type ChangeDirectory,
-  type CwdAnswer,
-  DIRECTORY_RETRIES,
-  type HeldDirectory,
-  type TrackDirectory,
-} from './held-cwd.ts';
+import type { ChangeDirectory, CwdAnswer, TrackDirectory } from './held-cwd.ts';
 import { AsyncOps, HOST_OPS, type HostSyscall, hostSyscall, type LockTarget } from './host-ops.ts';
 import type { JobTable } from './jobs.ts';
 import type { KernelLocks } from './lock-service.ts';
@@ -78,6 +73,7 @@ import { HTTP_OPS, type HttpHandles, type HttpSyscall } from './net/http-syscall
 import { NO_TRANSPORT } from './net/network.ts';
 import { Resolver } from './net/resolver.ts';
 import { Routes } from './net/routes.ts';
+import { changesDirectory, type DirectoryChange, OpenDirectory } from './open-directory.ts';
 import type { BinfmtLine, MountLine, ProcessListing } from './proc-info.ts';
 import type { DlState, ForkState } from './protocol.ts';
 import { PTY_OPS, type PtySyscall, type PtyTable, ptsNumber, ptySyscall, sizeKey } from './pty.ts';
@@ -189,6 +185,7 @@ export type WasmSyscall =
   | { op: 'fd-reserve'; fd?: number; min?: number; meta?: HeldMeta; directoryId?: string }
   | { op: 'fd-search-dir'; fd: number; hold?: true }
   | { op: 'fd-directory-route'; fd: number }
+  | { op: 'fd-directory-state'; fd: number }
   | { op: 'fd-hold-dir'; path: string; id: string }
   | { op: 'fd-meta'; fd: number; meta: HeldMeta }
   | { op: 'fd-setfl'; fd: number; flags: number }
@@ -438,6 +435,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'fd-reserve',
   'fd-search-dir',
   'fd-directory-route',
+  'fd-directory-state',
   'fd-hold-dir',
   'fd-meta',
   'fd-setfl',
@@ -563,7 +561,7 @@ let nextOpenKey = 1;
 
 const fileKeys = new WeakMap<object, string>();
 
-const directories = new WeakMap<OpenFile, HeldDirectory>();
+const directories = new WeakMap<OpenFile, OpenDirectory>();
 
 function identityKey(st: { ino?: number; dev?: number }, path: string): string {
   return st.ino === undefined ? path : `${st.dev ?? 0}:${st.ino}`;
@@ -1926,6 +1924,8 @@ export class WasmProcess {
           kind: 'json',
           json: await this.reserve(req.fd, req.min, req.meta, req.directoryId),
         };
+      case 'fd-directory-state':
+        return { ok: true, kind: 'json', json: await this.directoryState(req.fd) };
       case 'fd-directory-route': {
         const held = directories.get(this.fds.get(req.fd));
         return {
@@ -2013,11 +2013,12 @@ export class WasmProcess {
       }
       return { ok: true, kind: 'void' };
     }
-    const file = this.fds.get(req.fd).file;
-    const device = file.device;
-    if (device && (req.op === 'fd-chmod' || req.op === 'fd-chown' || req.op === 'fd-utimes')) {
-      const { op: _, fd: __, ...change } = req;
-      return this.devMeta(device.path, change);
+    const open = this.fds.get(req.fd);
+    const file = open.file;
+    const dir = directories.get(open);
+    if (changesDirectory(req)) {
+      const handled = this.specialMetadata(dir, file.device, req);
+      if (handled !== undefined) return handled;
     }
     if (!file.pread || !file.pwrite || !file.resize || !file.stat) throw new KernelError('ESPIPE');
     switch (req.op) {
@@ -2145,6 +2146,31 @@ export class WasmProcess {
     return held.current();
   }
 
+  private specialMetadata(
+    dir: OpenDirectory | undefined,
+    device: { path: string } | undefined,
+    req: DirectoryChange
+  ) {
+    if (dir) return this.directoryMetadata(dir, req);
+    if (!device) return undefined;
+    const { op: _, fd: __, ...change } = req;
+    return this.devMeta(device.path, change);
+  }
+
+  private async directoryMetadata(dir: OpenDirectory, req: DirectoryChange): Promise<SyncFsResult> {
+    await dir.stat();
+    if (!dir.meta.detached) return this.fdMetadata({ path: dir.meta.dir }, req);
+    dir.changeDetached(req, this.cred, this.guarded(), this.options.owners === true);
+    return { ok: true, kind: 'void' };
+  }
+
+  private async directoryState(fd: number) {
+    const held = directories.get(this.fds.get(fd));
+    if (!held) return null;
+    const st = await held.stat();
+    return { path: held.meta.dir, ...(held.meta.detached && { detached: statJson(st) }) };
+  }
+
   private async changeDirectory(path: string, fd?: number) {
     if (fd === undefined) return (await this.options.cwdChdir?.(path)) ?? {};
     const dir = directories.get(this.fds.get(fd));
@@ -2161,15 +2187,13 @@ export class WasmProcess {
     const held = directories.get(file);
     if (!held) return null;
     const g = this.guarded();
+    const st = await held.stat();
     const path = held.meta.dir;
-    const st = await this.heldStat({ path });
-    if (!st.isDirectory) throw new KernelError('ENOTDIR');
-    if (held.id !== identityKey(st, path)) throw new KernelError('ENOENT');
     if (g && !permits(g.cred, permOf(st), X_OK)) deny(g, 'fchdir', path);
     return hold ? { path: held.meta.dir, fd: this.fds.install(file.retain(), 3) } : held.meta.dir;
   }
 
-  private async directoryId(path: string): Promise<string | undefined> {
+  private async directoryStat(path: string): Promise<FsStat | undefined> {
     try {
       const g = this.guarded();
       if (g) {
@@ -2177,7 +2201,7 @@ export class WasmProcess {
         if (walked.denied || !walked.perm || walked.path !== path) return undefined;
       }
       const st = await this.heldStat({ path });
-      return st.isDirectory && st.ino !== undefined ? identityKey(st, path) : undefined;
+      return st.isDirectory && st.ino !== undefined ? st : undefined;
     } catch (err) {
       if (typeof (err as { code?: unknown } | null)?.code !== 'string') throw err;
       return undefined;
@@ -2188,10 +2212,10 @@ export class WasmProcess {
     if (kernelTree(path) || inDevTree(path)) return null;
     return this.unmissed(
       async () => path,
-      (at) => this.directoryId(at),
-      (id) => {
-        if (id === undefined || id !== expected) throw new KernelError('ENOENT');
-        return this.reserveDirectory(undefined, 3, { dir: path }, id);
+      (at) => this.directoryStat(at),
+      (st) => {
+        if (!st || identityKey(st, path) !== expected) throw new KernelError('ENOENT');
+        return this.reserveDirectory(undefined, 3, { dir: path }, st);
       }
     );
   }
@@ -2210,12 +2234,14 @@ export class WasmProcess {
       inDevTree(meta.dir)
     )
       return this.reserveFile(fd, min, heldFile(meta));
-    if (!this.options.guard && directoryId !== undefined)
-      return this.reserveDirectory(fd, min, meta, directoryId);
     return this.unmissed(
       async () => meta.dir,
-      (path) => this.directoryId(path),
-      (id) => this.reserveDirectory(fd, min, meta, id)
+      (path) => this.directoryStat(path),
+      (st) => {
+        if (directoryId !== undefined && (!st || identityKey(st, meta.dir) !== directoryId))
+          throw new KernelError('ENOENT');
+        return this.reserveDirectory(fd, min, meta, st);
+      }
     );
   }
 
@@ -2223,26 +2249,17 @@ export class WasmProcess {
     fd: number | undefined,
     min: number,
     meta: { dir: string },
-    id?: string
+    st?: FsStat
   ): number {
     const file = heldFile(meta);
     const at = this.reserveFile(fd, min, file);
-    if (id !== undefined) {
-      directories.set(file, { meta, id, current: () => this.currentDirectory(meta, id) });
-      if (this.options.trackDirectory) file.onClose(this.options.trackDirectory(meta));
+    if (st) {
+      const held = new OpenDirectory(meta, st, (path) => this.heldStat({ path }));
+      directories.set(file, held);
+      if (this.options.trackDirectory)
+        file.onClose(this.options.trackDirectory(meta, (st) => held.remember(st)));
     }
     return at;
-  }
-
-  private async currentDirectory(meta: { dir: string }, id: string): Promise<string> {
-    for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
-      const path = meta.dir;
-      const st = await this.heldStat({ path }).catch(() => undefined);
-      if (path !== meta.dir) continue;
-      if (!st?.isDirectory || identityKey(st, path) !== id) throw new KernelError('ENOENT');
-      return path;
-    }
-    throw new KernelError('EAGAIN');
   }
 
   private reserveFile(fd: number | undefined, min: number, file: OpenFile): number {
