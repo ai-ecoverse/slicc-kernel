@@ -1128,7 +1128,19 @@ export class WasmProcess {
     preparedSpawn?: () => Promise<number>
   ): Promise<SyncFsResult> {
     const hook = testSyscallHook();
-    if (hook) await hook({ pid: this.pid, op: req.op });
+    if (hook) {
+      const clockBlock = block;
+      await hook({
+        pid: this.pid,
+        op: req.op,
+        onBlock: (notify) => {
+          block = () => {
+            clockBlock?.();
+            notify();
+          };
+        },
+      });
+    }
     this.options.onSyscall?.(req);
     this.calls += 1;
     const started = performance.now();
