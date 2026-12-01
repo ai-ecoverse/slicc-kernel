@@ -364,7 +364,7 @@ export class WasiHost {
     if (!raw) throw new WasiError('ENOENT');
     const joined = raw.startsWith('/') ? raw : `${cwd}/${raw}`;
     const path = joined.split('/').includes('..')
-      ? physical(this.o.fs, joined, true)
+      ? physical(this.o.fs, joined, true, 'eaccess', (rest) => this.fdAlias(rest) !== undefined)
       : this.fds.resolve(3, joined);
     const alias = this.fdAlias(path);
     if (alias) {

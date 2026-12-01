@@ -464,20 +464,41 @@ export type SearchKind = 'access' | 'eaccess';
 const MAX_LINKS = 40;
 export const X_OK = 1;
 
+function magicTail(
+  done: string[],
+  todo: string[],
+  magic?: (remaining: string) => boolean
+): string | undefined {
+  if (!magic || todo.includes('..')) return undefined;
+  const remaining = `/${[...done, ...todo].join('/')}`;
+  return magic(remaining) ? remaining : undefined;
+}
+
+function leaveDirectory(
+  fs: Pick<SyncFsPosixBridge, 'access' | 'owners'>,
+  done: string[],
+  kind: SearchKind
+): void {
+  if (fs.owners && done.length > 0) fs.access?.(`/${done.join('/')}`, X_OK, kind);
+  done.pop();
+}
+
 export function physical(
   fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'access' | 'links' | 'owners'>,
   path: string,
   every = false,
-  kind: SearchKind = 'eaccess'
+  kind: SearchKind = 'eaccess',
+  magic?: (remaining: string) => boolean
 ): string {
   let done: string[] = [];
   let todo = path.split('/').filter((part) => part !== '' && part !== '.');
   let hops = 0;
   while (todo.length > 0) {
+    const remaining = magicTail(done, todo, magic);
+    if (remaining !== undefined) return remaining;
     const part = todo.shift() as string;
     if (part === '..') {
-      if (fs.owners && done.length > 0) fs.access?.(`/${done.join('/')}`, X_OK, kind);
-      done.pop();
+      leaveDirectory(fs, done, kind);
       continue;
     }
     if (!every && !todo.includes('..')) {
