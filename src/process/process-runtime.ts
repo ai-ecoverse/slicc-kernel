@@ -338,6 +338,7 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
 }
 
 export function wireKernelFd(Fs: ProcessFs, streams: KernelStreams, entry: InheritedFd): void {
+  if (entry.dir !== undefined && openHeld(Fs, entry.fd, { dir: entry.dir })) return;
   if (entry.device && openDevice(Fs, entry.fd, entry.device)) return;
 
   placeKernelStream(Fs, streams, {
