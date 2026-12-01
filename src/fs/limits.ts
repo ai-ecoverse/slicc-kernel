@@ -17,6 +17,7 @@ export function overName(part: string): boolean {
 }
 
 export function longParent(path: string): string | undefined {
+  if (path.length <= NAME_MAX / 3) return undefined;
   let start = 0;
   for (const part of path.split('/')) {
     if (overName(part)) {

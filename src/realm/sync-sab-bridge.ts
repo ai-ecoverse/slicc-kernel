@@ -300,9 +300,11 @@ function accessMethods(
 ): Pick<SyncFsPosixBridge, 'checkPath' | 'access'> {
   return {
     checkPath: (raw, dir, mode, effective, nofollow) => {
-      return (
-        json({ op: 'access', path: dir, accessPath: raw, mode, effective, nofollow }, raw) === true
+      const reply = json(
+        { op: 'access', path: dir, accessPath: raw, mode, effective, nofollow },
+        raw
       );
+      return typeof reply === 'string' ? reply : reply === true;
     },
     access: (path, mode, kind = 'access', nofollow) => {
       run({ op: 'access', path, mode, arg2: kind, ...(nofollow ? { nofollow } : {}) }, path);

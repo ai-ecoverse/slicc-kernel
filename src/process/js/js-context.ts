@@ -826,7 +826,8 @@ function limitPaths(
 ): void {
   const fs = ctx.fs;
   const sync = ctx.sync.fs;
-  const check = async (prefix: string) => {
+  const check = async (prefix: string, create?: { mode?: number }) => {
+    if (create) await fs.mkdir(prefix, { ...create, recursive: true });
     const st = await fs.stat(prefix);
     if (!st.isDirectory) throw new JsCallError('ENOTDIR', prefix);
     if (o.fs?.owners)
@@ -838,7 +839,8 @@ function limitPaths(
         effective: true,
       });
   };
-  const syncCheck = (prefix: string) => {
+  const syncCheck = (prefix: string, create?: { mode?: number }) => {
+    if (create) sync.mkdir(prefix, { ...create, recursive: true });
     const st = sync.stat(prefix);
     if (!st.isDirectory) throw new JsCallError('ENOTDIR', prefix);
     if (o.fs?.owners)
@@ -850,9 +852,9 @@ function limitPaths(
         effective: true,
       });
   };
-  ctx.fs = limitFilesystem(fs, check);
+  ctx.fs = limitFilesystem(fs, check, true);
   ctx.sync.fs = limitFilesystem(sync, syncCheck);
-  ctx.open = limitOperation('open', ctx.open, check);
+  ctx.open = limitOperation('open', ctx.open, check, true);
   ctx.sync.open = limitOperation('open', ctx.sync.open, syncCheck);
 }
 

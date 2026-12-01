@@ -28,6 +28,14 @@ const js = `export default async function main(ctx) {
     await row(label+' component', () => fs.mkdir('/tmp/'+'é'.repeat(128)));
     await row(label+' missing prefix', () => fs.stat('/missing/'+'x'.repeat(256)));
   }
+  await ctx.write(1,'promise '+await ctx.fs.stat('/'.repeat(4096)).catch(e=>e.code)+'\\n');
+  for (const [label,fs] of [['async',ctx.fs],['sync',ctx.sync.fs]]) {
+    const long='x'.repeat(256), first='/tmp/'+label+'/new';
+    await ctx.write(1,'absent '+await fs.exists('/missing/'+long)+'\\n');
+    await row(label+' recursive', ()=>fs.mkdir(first+'/'+long,{recursive:true}));
+    await ctx.write(1,'created '+await fs.exists(first)+'\\n');
+    for (const op of ['rename','link']) await row(label+' '+op,()=>fs[op]('/missing/'+long,'/'.repeat(4096)));
+  }
   await row('make link', () => ctx.fs.symlink('x'.repeat(256), '/tmp/link'));
   await row('lstat link', () => ctx.fs.lstat('/tmp/link'));
   await row('follow link', () => ctx.fs.stat('/tmp/link'));
@@ -50,6 +58,14 @@ test('JS async and sync paths enforce storage limits; an overlong symlink compon
       `${k} slashes ENAMETOOLONG`,
       `${k} component ENAMETOOLONG`,
       `${k} missing prefix ENOENT`,
+    ]),
+    'promise ENAMETOOLONG',
+    ...['async', 'sync'].flatMap((k) => [
+      'absent false',
+      k + ' recursive ENAMETOOLONG',
+      'created true',
+      k + ' rename ENAMETOOLONG',
+      k + ' link ENAMETOOLONG',
     ]),
     'make link ok',
     'lstat link ok',
@@ -82,6 +98,22 @@ for (const [mode, options] of [
       [' access Filename too long', ' eaccess Filename too long']
     );
     await install(kernel, 'wasm-coreutils');
+    const cwd = '/tmp/a/deep/enough/directory';
+    await kernel.writeFile(cwd + '/f', 'hello');
+    const padded = './'.repeat(2040) + 'f';
+    const cat = await kernel.run(['cat', padded], { cwd });
+    assert.deepEqual([cat.status, cat.stdout], [0, 'hello'], cat.stderr);
+    const slashFixture = new URL('fixtures/slashcalls/', import.meta.url);
+    for (const file of ['package.json', 'bin/slashcalls', 'bin/slashcalls.wasm'])
+      await kernel.writeFile(
+        `/node_modules/slashcalls/${file}`,
+        await readFile(new URL(file, slashFixture))
+      );
+    const fromFd = await kernel.run(['slashcalls', cwd, padded], { cwd: '/' });
+    assert.deepEqual([fromFd.status, fromFd.stdout], [0, 'opened\n'], fromFd.stderr);
+    const bare = await kernel.run(['x'.repeat(256)], { cwd });
+    assert.equal(bare.status, 127);
+    assert.match(bare.stderr, /command not found/);
     const tooLong = await kernel.run([path + 'usr/bin/true'], { cwd: '/' });
     assert.equal(tooLong.status, 126);
     assert.match(tooLong.stderr, /File name too long/);

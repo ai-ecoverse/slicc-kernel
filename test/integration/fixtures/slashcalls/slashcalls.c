@@ -12,7 +12,17 @@ static void result(const char *label, int rc) {
   printf("%s: %s\n", label, rc < 0 ? strerror(errno) : "ok");
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  if (argc == 3) {
+    int dir = open(argv[1], O_RDONLY | O_DIRECTORY);
+    if (dir < 0) return 1;
+    int fd = openat(dir, argv[2], O_RDONLY);
+    if (fd < 0) return 2;
+    char c = 0;
+    if (read(fd, &c, 1) != 1) return 3;
+    puts(c == 'h' ? "opened" : "wrong file");
+    return close(fd) || close(dir);
+  }
   struct stat st;
   result("directory open", open("dir/", O_RDONLY));
   result("directory write open", open("dir/", O_WRONLY));

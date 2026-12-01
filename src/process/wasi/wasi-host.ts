@@ -404,8 +404,8 @@ export class WasiHost {
     const before = prefix + '.';
     const parent =
       dirfd === AT_FDCWD && !before.startsWith('/')
-        ? this.fromCwd(before)
-        : this.fds.resolve(dirfd, before, kind);
+        ? this.fromCwd(before, true)
+        : this.fds.resolve(dirfd, before, kind, true);
     this.looked(parent, before, kind);
     throw new WasiError('ENAMETOOLONG');
   }
@@ -422,7 +422,7 @@ export class WasiHost {
     amode: number,
     effective: boolean,
     nofollow: boolean
-  ): boolean {
+  ): boolean | string {
     if (!this.o.fs.owners || !this.o.fs.checkPath) return false;
     if (raw.startsWith('/')) return this.checkAccess(raw, '/', amode, effective, nofollow);
     const dir = this.fds.dir(dirfd);
@@ -435,11 +435,9 @@ export class WasiHost {
     amode: number,
     effective: boolean,
     nofollow: boolean
-  ): boolean {
+  ): boolean | string {
     const fs = this.o.fs;
     if (!fs.owners || !fs.checkPath || this.routedEntries?.size) return false;
-    const path = raw.startsWith('/') ? raw : dir + '/' + raw;
-    if (/\/(?:proc|sys|dev)(?:\/|$)/.test(path)) return false;
     return fs.checkPath(raw, dir, amode, effective, nofollow);
   }
 
@@ -881,6 +879,32 @@ export class WasiHost {
     return wrap(sliccTty(this.mem, this.fds, this.o.kernel, () => this.interrupted?.()));
   }
 
+  private pathAccess(
+    dirfd: number,
+    p: number,
+    l: number,
+    amode: number,
+    flags: number,
+    pathOwned: (path: string, follow: boolean) => unknown
+  ): void {
+    if (amode & ~7) throw new WasiError('EINVAL');
+    const kind = flags & AT_EACCESS ? 'eaccess' : 'access';
+    const raw = this.fds.written(dirfd, this.captured(p, l));
+    const nofollow = (flags & AT_SYMLINK_NOFOLLOW) !== 0;
+    const checked = this.accessFrom(dirfd, raw, amode, kind === 'eaccess', nofollow);
+    if (checked === true) return;
+    const operand = typeof checked === 'string' ? checked : raw;
+    const path = this.lookup(dirfd, this.checkedPath(dirfd, operand, kind), kind, !nofollow);
+    if (this.synthetic(path)) {
+      if (this.o.fs.owners && amode & 1) throw new WasiError('EACCES');
+      return;
+    }
+    const st = pathOwned(path, !nofollow);
+    if (amode & 2 && (st as { readonly?: boolean }).readonly) throw new WasiError('EROFS');
+    if (!this.o.fs.owners) return;
+    this.o.fs.access?.(path, amode & 7, kind, nofollow);
+  }
+
   sliccFsImports(): Record<string, WasiFunction> {
     const { mem, fds } = this;
     const at = (dirfd: number, p: number, l: number, follow: boolean) =>
@@ -1002,21 +1026,8 @@ export class WasiHost {
         if (!this.o.fs.owners) throw new WasiError('ENOTSUP');
         owner(pathOwned(path, (flags & AT_SYMLINK_NOFOLLOW) === 0), out);
       },
-      path_access: (dirfd: number, p: number, l: number, amode: number, flags: number) => {
-        const kind = flags & AT_EACCESS ? 'eaccess' : 'access';
-        const raw = this.fds.written(dirfd, this.captured(p, l));
-        const nofollow = (flags & AT_SYMLINK_NOFOLLOW) !== 0;
-        if (this.accessFrom(dirfd, raw, amode, kind === 'eaccess', nofollow)) return;
-        const path = this.lookup(dirfd, this.checkedPath(dirfd, raw, kind), kind, !nofollow);
-        if (this.synthetic(path)) {
-          if (this.o.fs.owners && amode & 1) throw new WasiError('EACCES');
-          return;
-        }
-        const st = pathOwned(path, !nofollow);
-        if (amode & 2 && (st as { readonly?: boolean }).readonly) throw new WasiError('EROFS');
-        if (!this.o.fs.owners) return;
-        this.o.fs.access?.(path, amode & 7, kind, nofollow);
-      },
+      path_access: (dirfd: number, p: number, l: number, amode: number, flags: number) =>
+        void this.pathAccess(dirfd, p, l, amode, flags, pathOwned),
       fd_chmod: (fd: number, mode: number) => void this.fdChmod(this.ref(fd), mode),
       path_chmod: (dirfd: number, p: number, l: number, mode: number, flags: number) => {
         const node = at(dirfd, p, l, !(flags & AT_SYMLINK_NOFOLLOW));
@@ -1488,7 +1499,7 @@ export class WasiHost {
   }
 
   private madeName(dirfd: number, raw: string, source?: () => unknown): string {
-    const path = this.fds.resolve(dirfd, raw);
+    const path = this.fds.resolve(dirfd, raw, undefined, dotted(raw));
     if (!dotted(raw) && !slashed(raw)) return path;
     source?.();
     return this.slashedName(this.undotted(path, raw, 'EEXIST'));
@@ -1521,7 +1532,7 @@ export class WasiHost {
       ...dots: string[]
     ): [string, boolean, string] => {
       const raw = str(dirfd, p, l);
-      const path = fds.resolve(dirfd, raw);
+      const path = fds.resolve(dirfd, raw, undefined, dotted(raw));
       const [dot, dotdot] = dots;
       return [dot === undefined ? path : this.undotted(path, raw, dot, dotdot), slashed(raw), raw];
     };

@@ -969,21 +969,20 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
     ),
     __syscall_faccessat: negated((dirfd: number, p: number, amode: number, flags: number) => {
       const kind = flags & AT_EACCESS ? 'eaccess' : 'access';
-      const raw = str(p);
+      let raw = str(p);
       if (amode & ~7) return -EM.INVAL;
       if (overPath(raw)) return -EM.NAMETOOLONG;
       if (ctx.host.o.fs.owners && (raw.startsWith('/') || !ctx.cwd.gone())) {
         const base = raw.startsWith('/') ? '/' : ctx.cwd.base(dirfd);
-        if (
-          ctx.host.checkAccess(
-            raw,
-            base,
-            amode,
-            kind === 'eaccess',
-            (flags & AT_SYMLINK_NOFOLLOW) !== 0
-          )
-        )
-          return;
+        const checked = ctx.host.checkAccess(
+          raw,
+          base,
+          amode,
+          kind === 'eaccess',
+          !!(flags & AT_SYMLINK_NOFOLLOW)
+        );
+        if (checked === true) return;
+        if (typeof checked === 'string') raw = checked;
       }
       access(
         ctx,
@@ -1164,6 +1163,7 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
     }),
     __syscall_renameat: negated((od: number, op: number, nd: number, np: number) => {
       const [from, to] = [str(op), str(np)];
+      if (overPath(from) || overPath(to)) return -EM.NAMETOOLONG;
       if (dotted(from) === undefined && dotted(to) === undefined) {
         const [source, target] = [ctx.cwd.resolve(od, from), ctx.cwd.resolve(nd, to)];
         const directory = slashed(from) || slashed(to);
@@ -1190,8 +1190,10 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
     }),
     __syscall_linkat: negated((od: number, op: number, nd: number, np: number, flags: number) => {
       const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
-      const from = at(od, op, false, follow);
+      const source = str(op);
       const raw = str(np);
+      if (overPath(source) || overPath(raw)) return -EM.NAMETOOLONG;
+      const from = lookup(ctx, od, source, false, undefined, follow);
       if (dotted(raw) !== undefined || slashed(raw)) {
         if (follow) ctx.host.o.fs.stat(from);
         else ctx.host.o.fs.lstat(from);

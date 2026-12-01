@@ -1874,6 +1874,8 @@ type LookupOpts = {
 type LookupNode = NonNullable<LiveFsApi['lookupNode']>;
 
 export interface LiveDotsFs extends LiveFsApi {
+  sliccOperandLengths?: boolean;
+  sliccOperandSize?(path: string): void;
   cwd?(): string;
   sliccCwdGone?(): boolean;
   rmdir?(path: string): void;
@@ -1974,7 +1976,7 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
   };
   function checkLength(path: string): void {
     if (!path) fail('ENOENT');
-    if (overPath(path)) fail('ENAMETOOLONG');
+    if (!Fs.sliccOperandLengths && overPath(path)) fail('ENAMETOOLONG');
     const prefix = longParent(path);
     if (prefix !== undefined) {
       searched(looked(prefix || '.', { follow: true }).node);
@@ -2037,6 +2039,9 @@ export function finalDots(Fs: LiveDotsFs): void {
   const lookupPath = Fs.lookupPath?.bind(Fs);
   if (!lookupPath || !Fs.lookupNode || Fs.sliccDots) return;
   Fs.sliccDots = true;
+  Fs.sliccOperandSize = (path) => {
+    if (overPath(path)) throw new Fs.ErrnoError(wasiErrno('ENAMETOOLONG'));
+  };
   const { fail, dot, looked, parent, searched, taken, checkLength } = dotChecks(
     Fs,
     () => lookupPath('/').node as LiveFsNode,

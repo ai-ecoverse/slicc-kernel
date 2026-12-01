@@ -4857,13 +4857,14 @@ export class Launcher {
     if (!planned) {
       const directory =
         !missingFile && (await this.directory(file, this.fs.resolvePath(cwd, file)));
-      const why = tooLong
+      const pathTooLong = tooLong && file.includes('/');
+      const why = pathTooLong
         ? 'File name too long'
         : directory
           ? 'Is a directory'
           : 'command not found';
       report(`${file}: ${why}`);
-      const status = tooLong || directory ? NOT_EXECUTABLE : NOT_FOUND;
+      const status = pathTooLong || directory ? NOT_EXECUTABLE : NOT_FOUND;
       return { status, stdout: concat(out), stderr: concat(err) };
     }
     const fds = new FdTable();
