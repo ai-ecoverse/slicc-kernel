@@ -1115,10 +1115,13 @@ export class Launcher {
 
   private peerHeldPaths: ReadonlySet<string> = new Set();
   private readonly renameLog = new RenameLog(this.changes);
-  readonly cwds = new CwdTable(async (path) => {
-    const { dev, ino } = await this.base.stat(path);
-    return `${dev ?? 0}:${ino}`;
-  });
+  readonly cwds = new CwdTable(
+    async (path) => {
+      const { dev, ino } = await this.base.stat(path);
+      return `${dev ?? 0}:${ino}`;
+    },
+    (path) => this.changes.renamed(path)
+  );
   private readonly cwdSlots = new Map<number, number>();
   private readonly pnpmHome: string;
   private readonly pnpmChain: ReadonlySet<string>;
@@ -1544,6 +1547,9 @@ export class Launcher {
   private remoteChanged(change: HeardChange): void {
     this.held.doubt(change.paths, change.moved?.to);
     if (change.moved) this.moved(change.moved.from, change.moved.to);
+    for (const p of change.trees ?? []) {
+      if (p !== change.moved?.from) this.changes.renamed(p);
+    }
     this.changes.flush();
     this.cwds.touched(change.paths, change.trees);
     this.rewritten(change.paths, change.trees);
@@ -3589,6 +3595,12 @@ export class Launcher {
       trackDirectory: (meta, refresh) => this.cwds.trackDirectory(meta, refresh),
       cwdSlot: slot,
       cwdState: this.cwds.stateOf(slot),
+      cwdRoute: () => {
+        const loc = this.cwds.location(this.cwdSlots.get(pid));
+        return loc && !loc.dead && typeof loc.ino === 'string'
+          ? { root: loc.path, id: loc.ino }
+          : null;
+      },
       cwdCheck: async () => {
         const current = this.cwdSlots.get(pid) as number;
         return { ...(await this.cwds.check(current)), slot: current };

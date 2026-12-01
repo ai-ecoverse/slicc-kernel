@@ -412,6 +412,7 @@ export type WasiEntry =
       type: 'dir';
       path: string;
       held?: true;
+      heldId?: string;
       detached?: SyncFsBridgeStat;
 
       preopen?: string;
@@ -480,10 +481,14 @@ function magicTail(
 function leaveDirectory(
   fs: Pick<SyncFsPosixBridge, 'access' | 'owners'>,
   done: string[],
-  kind: SearchKind
+  kind: SearchKind,
+  baseDepth: number,
+  remaining: number
 ): void {
   if (fs.owners && done.length > 0) fs.access?.(`/${done.join('/')}`, X_OK, kind);
   done.pop();
+  if (fs.owners && done.length < baseDepth && remaining)
+    fs.access?.('/' + done.join('/'), X_OK, kind);
 }
 
 type LastLookup = 'follow' | 'entry' | 'create';
@@ -518,6 +523,7 @@ export function physicalFrom(
   magic?: (remaining: string) => boolean,
   last: LastLookup = 'follow'
 ): string {
+  const depth = done.length;
   let todo = path.split('/').filter((part) => part !== '' && part !== '.');
   let hops = 0;
   while (todo.length > 0) {
@@ -525,7 +531,7 @@ export function physicalFrom(
     if (remaining !== undefined) return remaining;
     const part = todo.shift() as string;
     if (part === '..') {
-      leaveDirectory(fs, done, kind);
+      leaveDirectory(fs, done, kind, depth, todo.length);
       continue;
     }
     if (!every && !todo.includes('..')) {

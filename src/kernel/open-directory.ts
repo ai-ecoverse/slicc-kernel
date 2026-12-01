@@ -19,19 +19,24 @@ export interface DirectoryLocation {
 export class OpenDirectory implements HeldDirectory {
   readonly meta: DirectoryLocation;
   readonly id: string;
-  private saved: FsStat;
+  private saved: FsStat | undefined;
   private readonly lookup: (path: string) => Promise<FsStat>;
 
-  constructor(meta: DirectoryLocation, st: FsStat, lookup: (path: string) => Promise<FsStat>) {
+  constructor(
+    meta: DirectoryLocation,
+    st: FsStat | string,
+    lookup: (path: string) => Promise<FsStat>
+  ) {
     this.meta = meta;
-    this.id = `${st.dev ?? 0}:${st.ino}`;
-    this.saved = { ...st };
+    this.id = typeof st === 'string' ? st : `${st.dev ?? 0}:${st.ino}`;
+    if (typeof st !== 'string') this.saved = { ...st };
     this.lookup = lookup;
   }
 
   async stat(): Promise<FsStat> {
     for (let i = 0; i < DIRECTORY_RETRIES; i++) {
       if (this.meta.detached) {
+        if (!this.saved) throw fsError('ENOENT', this.meta.dir);
         this.saved.nlink = 0;
         return this.saved;
       }
@@ -46,7 +51,7 @@ export class OpenDirectory implements HeldDirectory {
         this.saved = { ...found };
         return this.saved;
       }
-      this.meta.detached = true;
+      throw fsError('EAGAIN', path);
     }
     throw fsError('EAGAIN', this.meta.dir);
   }
@@ -61,7 +66,7 @@ export class OpenDirectory implements HeldDirectory {
     guard: Guard | undefined,
     now: Date
   ): void {
-    const st = this.saved;
+    const st = this.saved!;
     if (guard) heldRetimable(guard, this.meta.dir, st, req.now === true);
     if (req.atimeMs !== null) st.atime = req.now ? now : new Date(req.atimeMs);
     if (req.mtimeMs !== null) st.mtime = req.now ? now : new Date(req.mtimeMs);
@@ -75,7 +80,7 @@ export class OpenDirectory implements HeldDirectory {
   ): void {
     const st = this.saved;
     const path = this.meta.dir;
-    if (!this.meta.detached) throw fsError('EAGAIN', path);
+    if (!this.meta.detached || !st) throw fsError('EAGAIN', path);
     const now = new Date();
     if (req.op === 'fd-chmod')
       st.mode = (st.mode & ~0o7777) | (guard ? heldChmodMode(guard, path, st, req.mode) : req.mode);

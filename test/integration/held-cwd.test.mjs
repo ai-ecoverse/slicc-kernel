@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
 import { setTestSyscallHook } from '../../dist/testing.js';
+import { MemoryMeta } from '../../src/fs/meta.ts';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 const TIMEOUT = { timeout: 300_000 };
@@ -548,7 +549,7 @@ test(
 
 for (const users of ['off', 'enforce']) {
   test(
-    `a removed WASIX directory fd retains its stat and empty listing, users ${users}`,
+    `a removed WASIX directory fd retains its stat but readdir fails with ENOENT, users ${users}`,
     TIMEOUT,
     async (t) => {
       const kernel = await createNodeKernel({ users });
@@ -566,7 +567,8 @@ for (const users of ['off', 'enforce']) {
         "open('held/new', 'w').close()",
         "a = f'/proc/self/fd/{fd}'",
         "print('stat', os.fstat(fd).st_ino == old, os.fstat(fd).st_nlink, os.stat(a + '/').st_ino == old, flush=True)",
-        "print('list', sorted(os.listdir(dup)), flush=True)",
+        "try: print('list', os.listdir(dup),flush=True)",
+        "except OSError as e: print('list',errno.errorcode[e.errno],flush=True)",
         "try: os.open('child', os.O_CREAT | os.O_WRONLY, dir_fd=fd)",
         "except OSError as e: print('open', errno.errorcode[e.errno], flush=True)",
         'os.fchmod(dup, 0o701)',
@@ -582,7 +584,7 @@ for (const users of ['off', 'enforce']) {
       assert.deepEqual(r, {
         status: 0,
         stdout:
-          "stat True 0 True\nlist []\nopen ENOENT\nmeta 0o701 4000000000\nnew ['new'] True\nlink True\n",
+          "stat True 0 True\nlist ENOENT\nopen ENOENT\nmeta 0o701 4000000000\nnew ['new'] True\nlink True\n",
         stderr: '',
       });
     }
@@ -618,6 +620,148 @@ test(
     });
   }
 );
+
+test(
+  'relative directory-fd and proc cwd lookups start at the held directory below an unsearchable parent',
+  TIMEOUT,
+  async (t) => {
+    const { kernel } = await booted(t);
+    await kernel.users.add({ name: 'cone' });
+    const code = [
+      'import errno,os',
+      "os.makedirs('parent/base')",
+      "open('parent/base/inside','w').write('held')",
+      "base=os.open('parent/base',os.O_RDONLY | os.O_DIRECTORY)",
+      "os.chdir('parent/base')",
+      "os.chmod('/home/cone/parent',0o600)",
+      'def read(name,fd=None):',
+      '    try:',
+      '        f=os.open(name,os.O_RDONLY,dir_fd=fd); print(os.read(f,16).decode()); os.close(f)',
+      '    except OSError as e: print(errno.errorcode[e.errno])',
+      "read('inside',base)",
+      "read('/proc/self/cwd/inside')",
+      "read(f'/proc/{os.getpid()}/cwd/inside')",
+      "read('/home/cone/parent/base/inside')",
+      "read('../base/inside',base)",
+    ].join('\n');
+    const r = await kernel.run(['python3', '-c', code], { user: 'cone', cwd: '/home/cone' });
+    assert.deepEqual(r, { status: 0, stdout: 'held\nheld\nheld\nEACCES\nEACCES\n', stderr: '' });
+  }
+);
+
+test(
+  'fchmod on a held directory during an ancestor rename never retires the live descriptor',
+  TIMEOUT,
+  async (t) => {
+    const meta = new MemoryMeta();
+    const kernel = await createNodeKernel({ users: 'off', meta });
+    t.after(() => kernel.terminate());
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    const entered = Promise.withResolvers(),
+      resume = Promise.withResolvers(),
+      attempt = Promise.withResolvers();
+    const move = meta.move.bind(meta);
+    let armed = true;
+    meta.move = async (from, to, ...args) => {
+      if (armed && from === '/tmp/w' && to === '/tmp/e') {
+        armed = false;
+        entered.resolve();
+        await resume.promise;
+      }
+      return move(from, to, ...args);
+    };
+    let pid, rename;
+    const py = (code) => kernel.run(['python3', '-c', code], { cwd: '/tmp' });
+    const child = kernel.run(
+      [
+        'python3',
+        '-c',
+        [
+          'import os, errno, stat',
+          "os.makedirs('w/d')",
+          "fd=os.open('w/d',os.O_DIRECTORY|os.O_RDONLY)",
+          'ino=os.fstat(fd).st_ino',
+          'try: os.fchmod(fd,0o711)',
+          'except OSError as e: assert e.errno==errno.EAGAIN',
+          'os.fchmod(fd,0o721)',
+          "print(os.fstat(fd).st_ino==ino,stat.S_IMODE(os.stat('e/d').st_mode)==0o721)",
+        ].join('\n'),
+      ],
+      {
+        cwd: '/tmp',
+        onStarted: (p) => {
+          pid = p;
+        },
+      }
+    );
+    let count = 0;
+    setTestSyscallHook(async (call) => {
+      if (call.pid !== pid || call.op !== 'fd-chmod') return;
+      if (++count === 1) {
+        rename = py("import os;os.rename('w','e')");
+        await entered.promise;
+        attempt.resolve();
+      } else await rename;
+    });
+    t.after(() => setTestSyscallHook(undefined));
+    try {
+      assert.equal(
+        await Promise.race([attempt.promise.then(() => true), child.then(() => false)]),
+        true
+      );
+      await Promise.race([
+        child,
+        new Promise((r) => {
+          setTimeout(r, 150).unref();
+        }),
+      ]);
+    } finally {
+      resume.resolve();
+    }
+    const r = await child,
+      moved = await rename;
+    assert.equal(moved.status, 0, moved.stderr);
+    assert.deepEqual(r, { status: 0, stdout: 'True True\n', stderr: '' });
+  }
+);
+
+test('unrelated writes do not add a directory-state syscall to each fstat', TIMEOUT, async (t) => {
+  const { kernel } = await booted(t);
+  let pid,
+    checks = 0,
+    counting = false;
+  setTestSyscallHook((call) => {
+    if (call.pid !== pid) return;
+    if (call.op === 'fd-chmod') counting = !counting;
+    if (counting && call.op === 'fd-directory-state') checks++;
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  const r = await kernel.run(
+    [
+      'python3',
+      '-c',
+      [
+        'import os',
+        "os.mkdir('held')",
+        "fd=os.open('held',os.O_DIRECTORY|os.O_RDONLY)",
+        'ino=os.fstat(fd).st_ino',
+        'os.fchmod(fd,0o755)',
+        'for i in range(24):',
+        "    with open('unrelated','w') as f: f.write(str(i))",
+        '    assert os.fstat(fd).st_ino==ino',
+        'os.fchmod(fd,0o755)',
+      ].join('\n'),
+    ],
+    {
+      cwd: '/tmp',
+      onStarted: (p) => {
+        pid = p;
+      },
+    }
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(checks, 0, `${checks} directory-state calls for 24 unrelated writes`);
+});
 
 const DIRECTORY_FD = [
   'import os, stat',

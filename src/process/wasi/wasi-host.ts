@@ -355,6 +355,12 @@ export class WasiHost {
     this.o = { ...o, kernel: { sys, call } };
     this.startCwd = o.cwd;
     this.fds = new WasiFds(this.o.kernel, o.fs);
+    this.fds.routedCwd = (p) => {
+      const e = this.routedEntries?.get(AT_FDCWD);
+      return e?.type === 'dir' && (p === '/proc/self/cwd' || p === `/proc/${this.o.pid}/cwd`)
+        ? e.path
+        : undefined;
+    };
     this.fds.descendAlias = (path, suffix, kind) => this.descendAlias(path, suffix, kind);
     if (o.held) this.fds.held = o.held;
     this.creds = new CredCache(
@@ -398,6 +404,10 @@ export class WasiHost {
 
   private nodeAt(dirfd: number, raw: string): string | FdRef {
     const written = this.fds.written(dirfd, raw);
+    if (written === '.' && dirfd !== AT_FDCWD) {
+      const dir = this.fds.dir(dirfd);
+      if (dir.detached) return this.ref(dirfd, dir);
+    }
     return this.lookupNode(this.fds.resolve(dirfd, written), written);
   }
 
@@ -441,7 +451,7 @@ export class WasiHost {
       : `${dir === AT_FDCWD ? this.workingDir() : this.fds.dir(dir).path}/${raw}`;
     const child = this.fds.aliasChild(at);
     const alias = this.fdAlias(child?.path ?? normalize(at));
-    if (!alias) return undefined;
+    if (!alias) return this.directRoute(dir, raw, at, entries);
     let e = entries.get(alias.fd);
     if (!e) {
       try {
@@ -456,10 +466,12 @@ export class WasiHost {
       if (child) throw new WasiError('ENOENT');
       return undefined;
     }
-    const held = this.o.kernel.call({ op: 'fd-directory-route', fd: alias.fd }) as {
-      id: string;
-      root: string;
-    } | null;
+    const held = e.heldId
+      ? { id: e.heldId, root: e.path }
+      : (this.o.kernel.call({ op: 'fd-directory-route', fd: alias.fd }) as {
+          id: string;
+          root: string;
+        } | null);
     if (!held) return undefined;
     entries.set(alias.fd, { ...e, path: held.root });
     return {
@@ -467,6 +479,25 @@ export class WasiHost {
       ...held,
       path: child ? normalize(held.root + '/' + child.suffix) : held.root,
     };
+  }
+
+  private directRoute(
+    fd: number,
+    raw: string,
+    at: string,
+    entries: Map<number, WasiEntry>
+  ): DirectoryRoute | undefined {
+    const cwd = /^\/proc\/(self|[1-9]\d*)\/cwd(?:\/(.*))?$/.exec(at.replace(/\/{2,}/g, '/'));
+    if (cwd && (cwd[1] === 'self' || Number(cwd[1]) === this.o.pid)) {
+      const held = this.o.kernel.call({ op: 'cwd-route' }) as { root: string; id: string } | null;
+      if (!held) return undefined;
+      entries.set(AT_FDCWD, { type: 'dir', path: held.root });
+      return { fd: AT_FDCWD, ...held, path: normalize(held.root + '/' + (cwd[2] ?? '')) };
+    }
+    if (raw.startsWith('/') || fd === AT_FDCWD) return undefined;
+    const e = this.fds.dir(fd);
+    if (!e.heldId || e.detached) return undefined;
+    return { fd, id: e.heldId, root: e.path, path: normalize(e.path + '/' + raw) };
   }
 
   private withRoutes<T>(operands: readonly RouteOperand[], run: () => T): T {
@@ -2191,7 +2222,8 @@ export class WasiHost {
 
   private readdir(fd: number, buf: number, len: number, cookie: number, usedPtr: number): void {
     const dir = this.fds.dir(fd);
-    if (cookie === 0 || !dir.listing || dir.detached) {
+    if (dir.detached) throw new WasiError('ENOENT');
+    if (cookie === 0 || !dir.listing) {
       dir.listing = this.fds.goneCwd(dir) ? { names: [], stats: new Map() } : this.list(dir.path);
     }
     const { names, stats } = dir.listing;

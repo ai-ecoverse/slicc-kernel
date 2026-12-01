@@ -105,6 +105,7 @@ export interface SpawnWasmOptions {
   cwdSlot?: number;
   cwdState?: { seen: number; dead: boolean };
   cwdCheck?: () => Promise<CwdAnswer>;
+  cwdRoute?: () => { root: string; id: string } | null;
   cwdChdir?: ChangeDirectory;
   ignored?: number;
   blocked?: BlockedMask;

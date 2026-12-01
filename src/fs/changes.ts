@@ -72,6 +72,10 @@ export class FileChanges {
     }
   }
 
+  renameSequence(): number {
+    return Atomics.load(this.view, RENAMES);
+  }
+
   renamed(from?: string): number {
     const seq = (Atomics.add(this.view, RENAMES, 1) + 1) | 0;
     if (this.view.length >= CHANGES_BYTES / 4) {

@@ -35,7 +35,7 @@ export class RenameLog {
   }
 
   since(seen: number, held: readonly string[]): RenamesSince {
-    const now = this.entries.at(-1)?.seq ?? seen;
+    const now = this.changes.renameSequence();
     const renames: Array<[string, string]> = [];
     let paths = [...held];
     for (const { seq, from, to } of this.entries) {

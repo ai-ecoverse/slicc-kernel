@@ -27,6 +27,7 @@ import {
   LocalFile,
   normalize,
   physical,
+  physicalFrom,
   realOf,
   type SearchKind,
   type WasiEntry,
@@ -389,7 +390,7 @@ export class WasiFds {
     this.bump(fd);
   }
 
-  private readonly dirEpoch = new WeakMap<WasiEntry, { gen: number; moves: number }>();
+  private readonly dirEpoch = new WeakMap<WasiEntry, number>();
 
   get(fd: number): WasiEntry {
     const e = this.find(fd);
@@ -397,21 +398,26 @@ export class WasiFds {
     if (e.type === 'file') this.followRenames();
     if (e.type === 'dir' && e.preopen === undefined) {
       const view = this.fs.changes;
-      const gen = view?.now();
       const moves = view?.renames();
       const seen = this.dirEpoch.get(e);
-      if (!seen || seen.gen !== gen || seen.moves !== moves || e.detached || view?.foreign()) {
+      if (
+        seen === undefined ||
+        e.detached ||
+        (moves !== undefined && moves !== seen && view!.movedSince(seen, moves, e.path))
+      ) {
         const state = this.kernel.call({ op: 'fd-directory-state', fd }) as {
           path: string;
+          id: string;
           detached?: SyncFsBridgeStat;
         } | null;
         if (state) {
           e.held = true;
+          e.heldId = state.id;
           e.path = state.path;
           if (state.detached) e.detached = state.detached;
         }
-        if (gen !== undefined && moves !== undefined) this.dirEpoch.set(e, { gen, moves });
       }
+      if (moves !== undefined && seen !== moves) this.dirEpoch.set(e, moves);
     }
     return e;
   }
@@ -883,12 +889,17 @@ export class WasiFds {
     if (path === '') throw new WasiError('ENOENT');
     if (path.startsWith('/')) return this.joined(path, kind);
     const dir = this.dir(dirfd);
-    if (!this.goneCwd(dir)) return this.joined(`${dir.path}/${path}`, kind);
+    if (!this.goneCwd(dir)) {
+      if (dir.held && path.split('/').includes('..'))
+        return physicalFrom(this.fs, dir.path.split('/').filter(Boolean), path, false, kind);
+      return this.joined(`${dir.path}/${path}`, kind);
+    }
     if (path.split('/')[0] !== '..') throw new WasiError('ENOENT');
     return this.joined(`${parentOf(dir.path)}/${path.slice(2)}`, kind);
   }
 
   descendAlias?: (path: string, suffix: string, kind?: SearchKind) => string | undefined;
+  routedCwd?: (path: string) => string | undefined;
 
   private joined(joined: string, kind?: SearchKind): string {
     const cwd = joined.includes('/cwd/')
@@ -898,8 +909,12 @@ export class WasiFds {
       const parent = cwd[1].split('/').includes('..')
         ? physical(this.fs, cwd[1], false, kind)
         : normalize(cwd[1]);
-      const target = this.fs.escape?.(parent);
-      if (target) joined = `${target}/${cwd[2]}`;
+      const target = this.routedCwd?.(parent) ?? this.fs.escape?.(parent);
+      if (target) {
+        if (cwd[2].split('/').includes('..'))
+          return physicalFrom(this.fs, target.split('/').filter(Boolean), cwd[2], false, kind);
+        joined = `${target}/${cwd[2]}`;
+      }
     }
     const child = this.aliasChild(joined, kind);
     if (child && this.descendAlias) {
@@ -1041,7 +1056,15 @@ export class WasiFds {
   private openDirectory(path: string, st: SyncFsBridgeStat): number {
     const real = st.plainDir ? path : physical(this.fs, path, true);
     const id = !this.fs.owners && st.ino !== undefined ? `${st.dev ?? 0}:${st.ino}` : undefined;
-    return this.install({ type: 'dir', path: real }, 3, id);
+    const e: Extract<WasiEntry, { type: 'dir' }> = {
+      type: 'dir',
+      path: real,
+      ...(id !== undefined && { held: true as const, heldId: id }),
+    };
+    const seen = this.fs.changes?.renames();
+    const fd = this.install(e, 3, id);
+    if (id !== undefined && seen !== undefined) this.dirEpoch.set(e, seen);
+    return fd;
   }
 
   private nofollow = false;
