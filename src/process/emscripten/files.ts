@@ -1,4 +1,5 @@
 import { devCreation, devRemoval } from '../../fs/dev-removal.ts';
+import { longParent, overPath } from '../../fs/limits.ts';
 import { physicalPath } from '../../fs/physical-path.ts';
 import { inodeOf } from '../../fs/types.ts';
 import type { Cred } from '../../kernel/cred.ts';
@@ -281,7 +282,7 @@ function kernelFdStat(ctx: EmContext, fd: number, kind: string): EmStat {
 export function fdStat(ctx: EmContext, fd: number): EmStat {
   const { fds } = ctx.host;
   const e = fds.get(fd);
-  if (e.type === 'dir') return emStat(ctx, e.path, bridgeStat(ctx, e.path, true));
+  if (e.type === 'dir') return pathStat(ctx, e.path, true);
   if (e.type === 'device') {
     return emStat(ctx, `/dev/${e.device}`, bridgeStat(ctx, `/dev/${e.device}`, true));
   }
@@ -449,7 +450,8 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
     rightsOf(flags),
     fdflagsOf(flags),
     created,
-    nofollow
+    nofollow,
+    (flags & O_PATH) !== 0
   );
   dirAccess(ctx, fd, flags);
   if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
@@ -812,7 +814,13 @@ function removeDir(ctx: EmContext, state: FilesState, path: string): void {
   ctx.host.o.fs.rmdir(path);
 }
 
-function renamePath(ctx: EmContext, state: FilesState, from: string, to: string): void {
+function renamePath(
+  ctx: EmContext,
+  state: FilesState,
+  from: string,
+  to: string,
+  directory: boolean
+): void {
   const fs = ctx.host.o.fs;
   const { fds } = ctx.host;
   const points = mountPoints(ctx, state);
@@ -837,7 +845,7 @@ function renamePath(ctx: EmContext, state: FilesState, from: string, to: string)
     } catch {}
   }
   if (replaced === undefined) fds.replacing(to);
-  const seq = fs.rename(from, to);
+  const seq = fs.rename(directory ? `${from}/` : from, to);
   fds.renamed(from, to, replaced);
   fds.ownRename(typeof seq === 'number' ? seq : undefined);
 }
@@ -870,12 +878,13 @@ function linkable(ctx: EmContext, path: string): boolean {
 function truncateFd(ctx: EmContext, fd: number, size: number): void {
   const e = ctx.host.fds.get(fd);
   if (e.type === 'file') {
+    if (e.file.pathOnly) throw new EmError(EM.BADF);
     if (!e.file.writable) throw new EmError(EM.INVAL);
     e.file.buffer.truncate(size);
     return;
   }
   if (e.type === 'kernel' && ctx.host.fds.kind(fd, e) === 'file') {
-    ctx.call({ op: 'fd-resize', fd, size });
+    ctx.call({ op: 'fd-resize', fd, size, posix: true });
     ctx.host.o.fs.touched?.(e.path, e.ino);
     return;
   }
@@ -883,7 +892,7 @@ function truncateFd(ctx: EmContext, fd: number, size: number): void {
 }
 
 function truncatePath(ctx: EmContext, raw: string, size: number): void {
-  const path = ctx.cwd.resolve(AT_FDCWD, raw);
+  const path = ctx.cwd.resolve(AT_FDCWD, raw, false, undefined, true);
   if (slashed(raw) || dotted(raw)) {
     if (!procFdDir(ctx, path) && path !== DEV_FD) ctx.host.looked(path, raw);
     throw new EmError(EM.ISDIR);
@@ -912,7 +921,8 @@ function readlink(ctx: EmContext, path: string): string {
 export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleImports {
   const { mem } = ctx;
   const str = (ptr: number) => mem.cString(ptr);
-  const at = (dirfd: number, ptr: number, empty = false) => lookup(ctx, dirfd, str(ptr), empty);
+  const at = (dirfd: number, ptr: number, empty = false, follow = true) =>
+    lookup(ctx, dirfd, str(ptr), empty, undefined, follow);
   const fds = () => ctx.host.fds;
   return {
     __syscall_chdir: negated((p: number) => ctx.cwd.chdir(at(AT_FDCWD, p))),
@@ -931,7 +941,12 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
     ),
     __syscall_fchmod: negated((fd: number, mode: number) => chmodFd(ctx, fd, mode)),
     __syscall_fchmodat2: negated((dirfd: number, p: number, mode: number, flags: number) =>
-      chmodPath(ctx, at(dirfd, p), mode, (flags & AT_SYMLINK_NOFOLLOW) === 0)
+      chmodPath(
+        ctx,
+        at(dirfd, p, false, !(flags & AT_SYMLINK_NOFOLLOW)),
+        mode,
+        !(flags & AT_SYMLINK_NOFOLLOW)
+      )
     ),
     __syscall_fchown32: negated((fd: number, uid: number, gid: number) => {
       const e = fds().get(fd);
@@ -946,7 +961,7 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
       (dirfd: number, p: number, uid: number, gid: number, flags: number) =>
         chown(
           ctx,
-          at(dirfd, p, (flags & AT_EMPTY_PATH) !== 0),
+          at(dirfd, p, (flags & AT_EMPTY_PATH) !== 0, !(flags & AT_SYMLINK_NOFOLLOW)),
           uid,
           gid,
           !(flags & AT_SYMLINK_NOFOLLOW)
@@ -954,7 +969,28 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
     ),
     __syscall_faccessat: negated((dirfd: number, p: number, amode: number, flags: number) => {
       const kind = flags & AT_EACCESS ? 'eaccess' : 'access';
-      access(ctx, lookup(ctx, dirfd, str(p), false, kind), amode, flags, kind);
+      let raw = str(p);
+      if (amode & ~7) return -EM.INVAL;
+      if (overPath(raw)) return -EM.NAMETOOLONG;
+      if (ctx.host.o.fs.owners && (raw.startsWith('/') || !ctx.cwd.gone())) {
+        const base = raw.startsWith('/') ? '/' : ctx.cwd.base(dirfd);
+        const checked = ctx.host.checkAccess(
+          raw,
+          base,
+          amode,
+          kind === 'eaccess',
+          !!(flags & AT_SYMLINK_NOFOLLOW)
+        );
+        if (checked === true) return;
+        if (typeof checked === 'string') raw = checked;
+      }
+      access(
+        ctx,
+        lookup(ctx, dirfd, raw, false, kind, !(flags & AT_SYMLINK_NOFOLLOW)),
+        amode,
+        flags,
+        kind
+      );
     }),
     __syscall_fadvise64: () => 0,
     __syscall_fdatasync: negated((fd: number) => syncFd(ctx, fd)),
@@ -963,14 +999,21 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
       writeStat(mem, buf, pathStat(ctx, at(AT_FDCWD, p), true))
     ),
     __syscall_lstat64: negated((p: number, buf: number) =>
-      writeStat(mem, buf, pathStat(ctx, at(AT_FDCWD, p), false))
+      writeStat(mem, buf, pathStat(ctx, at(AT_FDCWD, p, false, false), false))
     ),
     __syscall_newfstatat: negated((dirfd: number, p: number, buf: number, flags: number) => {
       const raw = str(p);
       if (raw === '' && flags & AT_EMPTY_PATH && dirfd !== AT_FDCWD) {
         return writeStat(mem, buf, fdStat(ctx, dirfd));
       }
-      const path = lookup(ctx, dirfd, raw, (flags & AT_EMPTY_PATH) !== 0);
+      const path = lookup(
+        ctx,
+        dirfd,
+        raw,
+        (flags & AT_EMPTY_PATH) !== 0,
+        undefined,
+        !(flags & AT_SYMLINK_NOFOLLOW)
+      );
       writeStat(mem, buf, pathStat(ctx, path, (flags & AT_SYMLINK_NOFOLLOW) === 0));
     }),
     __syscall_statfs64: negated((p: number, _size: number, buf: number) => {
@@ -1013,12 +1056,18 @@ function lookup(
   dirfd: number,
   raw: string,
   empty = false,
-  kind?: SearchKind
+  kind?: SearchKind,
+  follow = true
 ): string {
-  const path = ctx.cwd.resolve(dirfd, raw, empty, kind);
-  if (finalOf(raw) !== '.') return path;
+  const path = ctx.cwd.resolve(dirfd, raw, empty, kind, follow || slashed(raw));
+  if (finalOf(raw) !== '.' && !slashed(raw)) return path;
   const own = path === DEV_FD ? '/proc/self/fd' : path;
-  return procFdDir(ctx, own) ? own : ctx.host.looked(path, raw, kind);
+  if (procFdDir(ctx, own)) return own;
+  const alias = fdAlias(ctx, own);
+  const entry = alias === undefined ? undefined : ctx.host.fds.get(alias);
+  if (entry?.type === 'dir' && (entry.path === DEV_FD || procFdDir(ctx, entry.path)))
+    return entry.path;
+  return ctx.host.looked(path, raw, kind);
 }
 
 function dotted(raw: string): '.' | '..' | undefined {
@@ -1027,10 +1076,16 @@ function dotted(raw: string): '.' | '..' | undefined {
 }
 
 function named(ctx: EmContext, dirfd: number, raw: string, dot: number, dotdot = dot): string {
-  const path = lookup(ctx, dirfd, raw);
   const last = dotted(raw);
-  if (last !== undefined) throw new EmError(last === '.' ? dot : dotdot);
-  return path;
+  if (last === undefined) return ctx.cwd.resolve(dirfd, raw);
+  lookup(ctx, dirfd, raw);
+  throw new EmError(last === '.' ? dot : dotdot);
+}
+
+function free(ctx: EmContext, raw: string, path: string): string {
+  if (!slashed(raw)) return path;
+  ctx.host.o.fs.lstat(path);
+  throw new EmError(EM.EXIST);
 }
 
 function parentsOf(ctx: EmContext, dirfd: number, raw: string): void {
@@ -1041,7 +1096,8 @@ function parentsOf(ctx: EmContext, dirfd: number, raw: string): void {
 function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleImports {
   const { mem } = ctx;
   const str = (ptr: number) => mem.cString(ptr);
-  const at = (dirfd: number, ptr: number, empty = false) => lookup(ctx, dirfd, str(ptr), empty);
+  const at = (dirfd: number, ptr: number, empty = false, follow = true) =>
+    lookup(ctx, dirfd, str(ptr), empty, undefined, follow);
   return {
     __syscall_getdents64: negated((fd: number, dirp: number, count: number) =>
       getdents(ctx, state, fd, dirp, count)
@@ -1066,7 +1122,8 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
       ) {
         return -EM.INVAL;
       }
-      const path = named(ctx, dirfd, str(p), EM.EXIST);
+      const raw = str(p);
+      const path = free(ctx, raw, named(ctx, dirfd, raw, EM.EXIST));
       refusedCreation(ctx, path);
       const fs = ctx.host.o.fs;
       const perm = mode & 0o7777 & ~ctx.host.umask();
@@ -1082,15 +1139,22 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
     __syscall_openat: negated((dirfd: number, p: number, flags: number, varargs: number) => {
       const mode = varargs ? mem.view().getInt32(varargs, true) : 0;
       const raw = str(p);
-      const path = lookup(ctx, dirfd, raw);
-      if (dotted(raw) === undefined) return openPath(ctx, path, flags, mode);
+      if (overPath(raw)) return -EM.NAMETOOLONG;
+      if (flags & O_CREAT && dotted(raw) === undefined && slashed(raw)) {
+        if (longParent(raw) !== undefined) ctx.cwd.resolve(dirfd, raw);
+        lookup(ctx, dirfd, `${within(raw)}.`);
+        throw new EmError(EM.ISDIR);
+      }
+      const follow = !(flags & O_NOFOLLOW) && !(flags & O_CREAT && flags & O_EXCL);
+      const path = lookup(ctx, dirfd, raw, false, undefined, follow);
+      if (dotted(raw) === undefined && !slashed(raw)) return openPath(ctx, path, flags, mode);
       if ((flags & O_ACCMODE) !== 0 || flags & (O_CREAT | O_TRUNC)) {
         throw new EmError(flags & O_CREAT && flags & O_EXCL ? EM.EXIST : EM.ISDIR);
       }
       return openPath(ctx, path, flags | O_DIRECTORY, mode);
     }),
     __syscall_readlinkat: negated((dirfd: number, p: number, buf: number, bufsize: number) => {
-      const path = at(dirfd, p);
+      const path = at(dirfd, p, false, false);
       if (bufsize <= 0) return -EM.INVAL;
       const target = encoder.encode(readlink(ctx, path));
       const n = Math.min(bufsize, target.length);
@@ -1099,8 +1163,15 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
     }),
     __syscall_renameat: negated((od: number, op: number, nd: number, np: number) => {
       const [from, to] = [str(op), str(np)];
+      if (overPath(from) || overPath(to)) return -EM.NAMETOOLONG;
       if (dotted(from) === undefined && dotted(to) === undefined) {
-        return void renamePath(ctx, state, lookup(ctx, od, from), lookup(ctx, nd, to));
+        const [source, target] = [ctx.cwd.resolve(od, from), ctx.cwd.resolve(nd, to)];
+        const directory = slashed(from) || slashed(to);
+        if (directory) {
+          lookup(ctx, od, `${within(from)}.`);
+          lookup(ctx, nd, `${within(to)}.`);
+        }
+        return void renamePath(ctx, state, source, target, directory);
       }
       parentsOf(ctx, od, from);
       parentsOf(ctx, nd, to);
@@ -1111,31 +1182,38 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
     ),
     __syscall_symlinkat: negated((target: number, dirfd: number, p: number) => {
       const [to, raw] = [str(target), str(p)];
+      if (overPath(to)) throw new EmError(EM.NAMETOOLONG);
       if (to === '') throw new EmError(EM.NOENT);
-      const path = named(ctx, dirfd, raw, EM.EXIST);
+      const path = free(ctx, raw, named(ctx, dirfd, raw, EM.EXIST));
       refusedCreation(ctx, path);
       ctx.host.o.fs.symlink(to, path);
     }),
     __syscall_linkat: negated((od: number, op: number, nd: number, np: number, flags: number) => {
-      const from = at(od, op);
       const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
+      const source = str(op);
       const raw = str(np);
-      if (dotted(raw) !== undefined) {
+      if (overPath(source) || overPath(raw)) return -EM.NAMETOOLONG;
+      const from = lookup(ctx, od, source, false, undefined, follow);
+      if (dotted(raw) !== undefined || slashed(raw)) {
         if (follow) ctx.host.o.fs.stat(from);
         else ctx.host.o.fs.lstat(from);
       }
-      linkPath(ctx, from, named(ctx, nd, raw, EM.EXIST), follow);
+      linkPath(ctx, from, free(ctx, raw, named(ctx, nd, raw, EM.EXIST)), follow);
     }),
     __syscall_unlinkat: negated((dirfd: number, p: number, flags: number) => {
       if (flags !== 0 && flags !== AT_REMOVEDIR) return -EM.INVAL;
       const raw = str(p);
+      if (flags === 0 && slashed(raw) && dotted(raw) === undefined) {
+        const st = ctx.host.o.fs.lstat(ctx.cwd.resolve(dirfd, raw));
+        throw new EmError(st.isDirectory ? EM.ISDIR : EM.NOTDIR);
+      }
       if (flags === 0) return void unlinkPath(ctx, named(ctx, dirfd, raw, EM.ISDIR));
       removeDir(ctx, state, named(ctx, dirfd, raw, EM.INVAL, EM.NOTEMPTY));
     }),
     __syscall_utimensat: negated((dirfd: number, p: number, ptr: number, flags: number) => {
       const [atime, mtime] = times(ctx, ptr);
       if ((mtime ?? atime) === null) return;
-      const path = at(dirfd, p, true);
+      const path = at(dirfd, p, true, !(flags & AT_SYMLINK_NOFOLLOW));
       setTimes(ctx, path, atime, mtime, (flags & AT_SYMLINK_NOFOLLOW) === 0, touching(ctx, ptr));
     }),
     __syscall_umask: (mask: number) => ctx.host.umask(mask & 0o777),

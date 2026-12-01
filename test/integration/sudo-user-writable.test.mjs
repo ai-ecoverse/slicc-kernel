@@ -345,7 +345,7 @@ test('sudo uses the header from the read it hashed, including the interpreter ar
   };
   const result = await cone('sudo -u cone ./t.sh');
   assert.equal(hash, sha(first));
-  if (result.status === 0) assert.equal(result.stdout, `first ${path}\n`);
+  if (result.status === 0) assert.match(result.stdout, /^first \/dev\/fd\/\d+\n$/);
   else assert.match(result.stderr, /changed since it was approved/);
   assert.equal(approvalReads, 1);
 });
@@ -407,7 +407,7 @@ test('sudoRun and a recorded approval reject exchanged backing paths even when b
   const hold = onRead(await fileHandle(kernel, files[0]), () => links(files.toReversed()));
   box.approve = () => {
     hold.arm(2);
-    return 'once';
+    return { answer: 'once', timestamp: true };
   };
   const late = await cone(`sudo -u cone ${path}`);
   assert.equal(hold.reached(), true);
@@ -486,7 +486,7 @@ test('a directory link on the approved interpreter path, repointed at another ro
     await link('/opt/a');
     box.approve = () => {
       hold.arm(nth);
-      return 'once';
+      return { answer: 'once', timestamp: true };
     };
     const r = await cone('sudo ./t.sh');
     assert.equal(hold.reached(), true, `read ${nth}`);

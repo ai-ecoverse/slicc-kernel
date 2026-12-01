@@ -1,11 +1,11 @@
+import { longParent, PATH_MAX } from '../../fs/limits.ts';
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
 import type { FdInfo } from '../../kernel/process.ts';
+import type { SpawnAttributes } from '../../kernel/spawn-setup.ts';
 import { OFLAGS } from './wasi-abi.ts';
 import { WasiError } from './wasi-files.ts';
 import { type SpawnDirectory, WasiExit, type WasiHost } from './wasi-host.ts';
 import type { AsyncifyDriver, WasiForkState } from './wasix-fork.ts';
-
-export const ACTION_PATH_MAX = 4096;
 
 export interface SpawnFdOp {
   cmd: 'close' | 'dup2' | 'open' | 'chdir' | 'fchdir';
@@ -23,9 +23,11 @@ export interface ChildRequest {
   argv: string[];
 
   env?: Record<string, string>;
-  search: boolean;
-  path: string;
+  pathLength: number;
+  search: string | false;
   ops?: readonly SpawnFdOp[];
+  attrs?: SpawnAttributes;
+  dispositions?: { defaults: number; ignored: number };
 }
 
 export function restarted(issue: () => unknown): unknown {
@@ -43,7 +45,7 @@ function from(cwd: string, path: string): string {
 }
 
 function checkActionPath(op: SpawnFdOp): void {
-  if (op.pathLength >= ACTION_PATH_MAX) throw new WasiError('ENAMETOOLONG');
+  if (op.pathLength >= PATH_MAX) throw new WasiError('ENAMETOOLONG');
   if (!op.path) throw new WasiError('ENOENT');
 }
 
@@ -76,10 +78,22 @@ export class WasixProcess {
     return { ...this.host.o.env, PWD: this.host.workingDir() };
   }
 
-  private located(req: ChildRequest, cwd: string): { file: string; search: string | false } {
+  private componentLimit(path: string, cwd: SpawnDirectory): void {
+    const prefix = longParent(path);
+    if (prefix === undefined) return;
+    this.host.lookup(3, from(this.fromDir(cwd, prefix), prefix + '.'));
+    throw new WasiError('ENAMETOOLONG');
+  }
+
+  private located(
+    req: ChildRequest,
+    cwd: SpawnDirectory
+  ): { file: string; search: string | false } {
+    if (req.pathLength >= PATH_MAX) throw new WasiError('ENAMETOOLONG');
+    this.componentLimit(req.name, cwd);
     if (req.name === '') throw new WasiError('ENOENT');
-    const file = req.name.includes('/') ? this.host.lookup(3, from(cwd, req.name)) : req.name;
-    return { file, search: req.search ? req.path : false };
+    const file = req.name.includes('/') ? this.host.lookup(3, from(cwd.path, req.name)) : req.name;
+    return { file, search: req.search };
   }
 
   private childFds(ops: readonly SpawnFdOp[]): {
@@ -97,7 +111,10 @@ export class WasixProcess {
     let cwd: SpawnDirectory = { path: this.host.workingDir() };
     try {
       for (const op of ops) {
-        if (op.cmd === 'chdir' || op.cmd === 'open') checkActionPath(op);
+        if (op.cmd === 'chdir' || op.cmd === 'open') {
+          checkActionPath(op);
+          this.componentLimit(op.path, cwd);
+        }
         if (op.cmd === 'chdir' || op.cmd === 'fchdir') {
           const next =
             op.cmd === 'fchdir'
@@ -183,13 +200,28 @@ export class WasixProcess {
   }
 
   spawn(req: ChildRequest, exec = false): number {
+    if (!req.attrs) return this.runSpawn(req, exec);
+    if (!this.host.spawnSetup) throw new WasiError('ENOSYS');
+    this.host.fds.promoteFiles();
+    const setup = this.host.spawnSetup(req.attrs, this.host.workingDir());
+    try {
+      setup.host.fds.copyForSpawn(this.host.fds);
+      const child = new WasixProcess(setup.host, this.driver, this.inThread);
+      return child.runSpawn(req, false);
+    } finally {
+      setup.close();
+      this.host.o.fs.invalidate?.();
+    }
+  }
+
+  private runSpawn(req: ChildRequest, exec: boolean): number {
     const ops = req.ops ?? [];
     const { stdio, inherit, cwd, opened } = this.childFds(ops);
     const moved = ops.some((op) => op.cmd === 'chdir' || op.cmd === 'fchdir');
     try {
       const spawn = {
         op: 'proc-spawn' as const,
-        ...this.located(req, cwd.path),
+        ...this.located(req, cwd),
         argv: req.argv.length > 0 ? req.argv : [req.name],
         env: req.env ?? this.environment(),
         cwd: cwd.path,
@@ -197,6 +229,7 @@ export class WasixProcess {
         ...(moved ? { chdir: true as const } : {}),
         stdio,
         inherit,
+        ...(req.dispositions ? { dispositions: req.dispositions } : {}),
         ...(exec ? { exec } : {}),
         ...this.restart(),
       };

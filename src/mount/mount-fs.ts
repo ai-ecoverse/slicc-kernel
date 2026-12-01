@@ -253,6 +253,10 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     }
   }
 
+  heldIdentity(handle: number): { ino: number; fid?: string } | undefined {
+    return this.bound.get(handle);
+  }
+
   boundIno(handle: number): { ino: number; fid?: string; doubt: number } | undefined {
     const doubt = this.doubted.get(handle);
     const bound = this.bound.get(handle);
@@ -1621,6 +1625,8 @@ class MountFs implements KernelFs {
   }
 
   async rename(from: string, to: string, redirects = 0): Promise<void> {
+    const source = (path: string) =>
+      from.endsWith('/') && !path.endsWith('/') ? `${path}/` : path;
     const a = this.at(from);
     const b = this.at(to);
     if (!a && !b) {
@@ -1628,12 +1634,12 @@ class MountFs implements KernelFs {
         [from, to],
         redirects,
         () => this.base.rename(from, to),
-        ([f, t], n) => this.rename(f as string, t as string, n)
+        ([f, t], n) => this.rename(source(f as string), t as string, n)
       );
     }
     if (!a || !b) {
       const [f, t] = await this.across(from, to, redirects);
-      return this.rename(f, t, redirects + 1);
+      return this.rename(source(f), t, redirects + 1);
     }
     if (a.mount !== b.mount) throw errnoError('EXDEV', `${from} -> ${to}`);
     this.writable(a.mount, normalizePath(to));
@@ -1642,7 +1648,7 @@ class MountFs implements KernelFs {
     this.table.forget(a.mount, normalizePath(from));
     this.table.forget(a.mount, normalizePath(to));
     try {
-      await a.mount.conn.call({ op: 'rename', from: a.rel, to: b.rel });
+      await a.mount.conn.call({ op: 'rename', from: source(a.rel), to: b.rel });
     } finally {
       this.table.forget(a.mount, normalizePath(from));
       this.table.forget(a.mount, normalizePath(to));

@@ -9,6 +9,7 @@ import {
   deviceAt,
   type HeldMeta,
   type KernelFdKind,
+  PATH_ONLY,
 } from '../../kernel/fd-table.ts';
 import type { HeldCwd, HeldCwdReply } from '../../kernel/held-cwd.ts';
 import type { FdInfo, WasmSyscall } from '../../kernel/process.ts';
@@ -210,20 +211,19 @@ export class WasiFds {
 
     for (const name of [...new Set([...names, 'dev', ...SYNTHETIC_DIRS])].sort()) {
       const path = `/${name}`;
-      if (path === '/dev') {
-        out.push({ type: 'dir', path, preopen: path });
-        continue;
-      }
       try {
         const st = this.fs.stat(path);
         if (st.isDirectory) out.push(namedPreopen(path, path, st));
-      } catch {}
+      } catch {
+        if (path === '/dev') out.push({ type: 'dir', path, preopen: path });
+      }
     }
     if (root) {
-      out.push(
-        { type: 'dir', path: '/', preopen: '/' },
-        { type: 'dir', path: here, preopen: './' }
-      );
+      out.push(namedPreopen('/', '/', this.fs.stat('/')), {
+        type: 'dir',
+        path: here,
+        preopen: './',
+      });
       dot.twin = 3 + out.length - 1;
     }
     return out;
@@ -564,6 +564,16 @@ export class WasiFds {
       else this.table.set(f.fd, deviceEntry(f));
     }
     for (const fd of cloexec) this.cloexec.add(fd);
+  }
+
+  copyForSpawn(parent: WasiFds): void {
+    if (parent.shared) {
+      for (const [fd, entry, cloexec] of this.listed()) {
+        this.table.set(fd, entry);
+        if (cloexec) this.cloexec.add(fd);
+      }
+    } else this.restore(parent.snapshot(), [...parent.cloexec]);
+    this.implicitCloexec = parent.implicitCloexec;
   }
 
   inheritable(): Map<number, number> {
@@ -915,23 +925,37 @@ export class WasiFds {
     return e?.type === 'dir' && e.preopen !== undefined && !this.cwdEntry(e) ? e.path : path;
   }
 
-  resolve(dirfd: number, path: string, kind?: SearchKind): string {
+  resolve(dirfd: number, path: string, kind?: SearchKind, follow = false): string {
     if (path === '') throw new WasiError('ENOENT');
-    if (path.startsWith('/')) return this.joined(path, kind);
+    if (path.startsWith('/')) return this.joined(path, kind, follow);
     const dir = this.dir(dirfd);
     if (!this.goneCwd(dir)) {
       if (dir.held && path.split('/').includes('..'))
-        return physicalFrom(this.fs, dir.path.split('/').filter(Boolean), path, false, kind);
-      return this.joined(`${dir.path}/${path}`, kind);
+        return physicalFrom(
+          this.fs,
+          dir.path.split('/').filter(Boolean),
+          path,
+          true,
+          kind,
+          this.magic,
+          follow ? 'create' : 'entry'
+        );
+      return this.joined(`${dir.path}/${path}`, kind, follow);
     }
     if (path.split('/')[0] !== '..') throw new WasiError('ENOENT');
-    return this.joined(`${parentOf(dir.path)}/${path.slice(2)}`, kind);
+    return this.joined(`${parentOf(dir.path)}/${path.slice(2)}`, kind, follow);
   }
 
-  descendAlias?: (path: string, suffix: string, kind?: SearchKind) => string | undefined;
   routedCwd?: (path: string) => string | undefined;
+  descendAlias?: (
+    path: string,
+    suffix: string,
+    kind?: SearchKind,
+    follow?: boolean
+  ) => string | undefined;
+  magic?: (path: string) => boolean;
 
-  private joined(joined: string, kind?: SearchKind): string {
+  private joined(joined: string, kind: SearchKind | undefined, follow: boolean): string {
     const cwd = joined.includes('/cwd/')
       ? /^(.*?\/proc\/(?:self|[1-9]\d*)\/cwd)\/(.+)$/s.exec(joined)
       : null;
@@ -942,17 +966,25 @@ export class WasiFds {
       const target = this.routedCwd?.(parent) ?? this.fs.escape?.(parent);
       if (target) {
         if (cwd[2].split('/').includes('..'))
-          return physicalFrom(this.fs, target.split('/').filter(Boolean), cwd[2], false, kind);
+          return physicalFrom(
+            this.fs,
+            target.split('/').filter(Boolean),
+            cwd[2],
+            true,
+            kind,
+            this.magic,
+            follow ? 'create' : 'entry'
+          );
         joined = `${target}/${cwd[2]}`;
       }
     }
     const child = this.aliasChild(joined, kind);
     if (child && this.descendAlias) {
-      const resolved = this.descendAlias(child.path, child.suffix, kind);
+      const resolved = this.descendAlias(child.path, child.suffix, kind, follow);
       if (resolved !== undefined) return resolved;
     }
     return joined.split('/').includes('..')
-      ? physical(this.fs, joined, false, kind)
+      ? physical(this.fs, joined, true, kind, this.magic, follow ? 'create' : 'entry')
       : normalize(joined);
   }
 
@@ -1049,7 +1081,8 @@ export class WasiFds {
     rights: bigint,
     fdflags: number,
     mode?: number,
-    nofollow = false
+    nofollow = false,
+    pathOnly = false
   ): number {
     this.made = undefined;
     this.created = false;
@@ -1058,9 +1091,10 @@ export class WasiFds {
     const special = this.openSpecial(path, oflags, rights, fdflags, exclusive);
     if (special !== undefined) return special;
     const outside = this.escaped(path, oflags, rights);
-    if (outside !== undefined) return this.open(outside, oflags, rights, fdflags, mode);
+    if (outside !== undefined)
+      return this.open(outside, oflags, rights, fdflags, mode, false, pathOnly);
     if (exclusive && !(oflags & OFLAGS.DIRECTORY) && this.madeAtOnce(path, mode)) {
-      return this.regular(path, undefined, oflags, rights, fdflags, mode, true);
+      return this.regular(path, undefined, oflags, rights, fdflags, mode, true, pathOnly);
     }
     if (exclusive && !nofollow && this.isLink(path)) throw new WasiError('EEXIST');
     const s = nofollow ? this.lstatOrMissing(path) : this.statOrMissing(path);
@@ -1068,7 +1102,7 @@ export class WasiFds {
     if (exclusive && s) throw new WasiError('EEXIST');
     if (s?.escape !== undefined) {
       refuseWrite({ readonly: true }, oflags, rights);
-      return this.open(s.escape, oflags, rights, fdflags, mode);
+      return this.open(s.escape, oflags, rights, fdflags, mode, false, pathOnly);
     }
     if (oflags & OFLAGS.DIRECTORY && !s?.isDirectory) {
       throw new WasiError(s ? 'ENOTDIR' : 'ENOENT');
@@ -1080,7 +1114,7 @@ export class WasiFds {
     }
     if (!s && !(oflags & OFLAGS.CREAT)) throw new WasiError('ENOENT');
     refuseWrite(s, oflags, rights);
-    return this.regular(path, s, oflags, rights, fdflags, mode);
+    return this.regular(path, s, oflags, rights, fdflags, mode, false, pathOnly);
   }
 
   private openDirectory(path: string, st: SyncFsBridgeStat): number {
@@ -1123,7 +1157,7 @@ export class WasiFds {
     const alias = stdioAlias(path);
     if (alias === undefined) return undefined;
     if (this.nofollow) throw new WasiError('ELOOP');
-    return this.reopen(alias);
+    return this.reopen(alias, (rights & RIGHTS.FD_WRITE) !== 0n || (oflags & OFLAGS.TRUNC) !== 0);
   }
 
   private escaped(path: string, oflags: number, rights: bigint): string | undefined {
@@ -1139,18 +1173,18 @@ export class WasiFds {
     oflags: number,
     rights: bigint,
     fdflags: number,
-    mode?: number,
-    created = false
+    mode: number | undefined,
+    created: boolean,
+    pathOnly: boolean
   ): number {
     if (s?.isFifo) return this.kernelFifo(path, s, oflags, rights, fdflags);
     if (s?.isSocket) throw new WasiError('ENXIO');
     if (this.shared || this.kernelHolds(path, s)) {
-      return this.kernelFile(path, s, oflags, rights, fdflags, mode, created);
+      return this.kernelFile(path, s, oflags, rights, fdflags, mode, created, pathOnly);
     }
-    return this.install({
-      type: 'file',
-      file: this.file(path, s, oflags, rights, fdflags, mode, created),
-    });
+    const file = this.file(path, s, oflags, rights, fdflags, mode, created);
+    file.pathOnly = pathOnly;
+    return this.install({ type: 'file', file });
   }
 
   private kernelHolds(path: string, st: SyncFsBridgeStat | undefined): boolean {
@@ -1272,12 +1306,16 @@ export class WasiFds {
     oflags: number,
     rights: bigint,
     fdflags: number,
-    mode?: number,
-    created = false
+    mode: number | undefined,
+    created: boolean,
+    pathOnly: boolean
   ): number {
     const { readable, writable } = openAccess(existing, oflags, rights);
     const append = (fdflags & FDFLAGS.APPEND) !== 0;
-    const flags = (writable ? (readable ? O_RDWR : O_WRONLY) : 0) | (append ? O_APPEND : 0);
+    const flags =
+      (writable ? (readable ? O_RDWR : O_WRONLY) : 0) |
+      (append ? O_APPEND : 0) |
+      (pathOnly ? PATH_ONLY : 0);
 
     const made = created || (!existing && this.createNew(path, oflags, mode));
 
@@ -1390,10 +1428,10 @@ export class WasiFds {
     }
   }
 
-  private reopen(fd: number): number {
+  private reopen(fd: number, write: boolean): number {
     const e = this.get(fd);
     if (e.type === 'kernel') {
-      const at = this.kernel.call({ op: 'fd-dup', fd }) as number;
+      const at = this.kernel.call({ op: 'fd-reopen', fd, write }) as number;
       this.table.set(at, { ...e });
       this.bump(at);
       return at;
@@ -1498,7 +1536,10 @@ function promoteRequest(
     op: 'fd-promote',
     fd,
     path: f.path,
-    flags: (f.writable ? (f.readable ? O_RDWR : O_WRONLY) : 0) | (f.append ? O_APPEND : 0),
+    flags:
+      (f.writable ? (f.readable ? O_RDWR : O_WRONLY) : 0) |
+      (f.append ? O_APPEND : 0) |
+      (f.pathOnly ? PATH_ONLY : 0),
     position: f.offset,
     ...(joins ? {} : { contents: f.buffer.contents() }),
     ...(orphan ? { orphan: true } : {}),

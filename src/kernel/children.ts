@@ -1,3 +1,4 @@
+import type { BlockedMask } from '../realm/sync-sab-wire.ts';
 import type { SudoFiles } from '../sudo-files.ts';
 import type { Cred } from './cred.ts';
 import {
@@ -50,6 +51,8 @@ export interface ChildSpawnRequest {
   exec?: boolean;
 
   search?: false | string | undefined;
+  blocked?: BlockedMask;
+  dispositions?: { defaults: number; ignored: number };
 }
 
 export interface ChildHandle {
@@ -112,7 +115,8 @@ export interface SpawnGrant {
 export type ChildSpawner = (
   req: ChildSpawnRequest,
   fds: FdTable,
-  grant?: SpawnGrant
+  grant?: SpawnGrant,
+  cred?: Cred
 ) => Promise<ChildHandle>;
 
 export type ChildForker = (state: ForkState, fds: FdTable) => Promise<ChildHandle>;
@@ -244,8 +248,10 @@ export class ChildTable {
     req: ChildSpawnRequest,
     stdio: readonly ChildStdio[],
     inherit: readonly InheritedSlot[] = [],
-    grant?: SpawnGrant
+    grant?: SpawnGrant,
+    prepared?: { fds: FdTable; cred: Cred }
   ): Promise<number> {
+    const source = prepared?.fds ?? this.parentFds;
     const { spawner } = this;
     if (!spawner) throw new SpawnError('ENOSYS');
     const fds = new FdTable();
@@ -254,7 +260,9 @@ export class ChildTable {
       for (const [n, slot] of stdio.entries()) {
         fds.installAt(
           n,
-          'sameAs' in slot ? fds.get(slot.sameAs).retain() : this.openSlot(slot, n, captured)
+          'sameAs' in slot
+            ? fds.get(slot.sameAs).retain()
+            : this.openSlot(slot, n, captured, source)
         );
       }
 
@@ -264,14 +272,14 @@ export class ChildTable {
           fds.installAt(slot.fd, deviceFile(slot.device, slot.access));
           continue;
         }
-        fds.installAt(slot.fd, this.parentFds.get(slot.kernel).retain());
+        fds.installAt(slot.fd, source.get(slot.kernel).retain());
         if (slot.flags !== undefined) fds.setStatusFlags(slot.fd, slot.flags);
       }
     } catch (e) {
       await fds.closeAll();
       throw e;
     }
-    return this.track(req, fds, captured, (r, f) => spawner(r, f, grant));
+    return this.track(req, fds, captured, (r, f) => spawner(r, f, grant, prepared?.cred));
   }
 
   private async track<R>(
@@ -324,8 +332,13 @@ export class ChildTable {
       listener('stopped', child.stoppedBy);
   }
 
-  private openSlot(slot: ChildStdio, n: number, captured: Map<number, Uint8Array[]>): OpenFile {
-    if ('fd' in slot) return this.parentFds.get(slot.fd).retain();
+  private openSlot(
+    slot: ChildStdio,
+    n: number,
+    captured: Map<number, Uint8Array[]>,
+    source: FdTable
+  ): OpenFile {
+    if ('fd' in slot) return source.get(slot.fd).retain();
     if ('input' in slot) return bytesSource(slot.input);
     if ('device' in slot) return deviceFile(slot.device, slot.access);
     if ('dir' in slot) return heldFile({ dir: slot.dir });
