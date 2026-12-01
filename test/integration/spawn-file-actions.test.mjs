@@ -38,6 +38,9 @@ d = os.open('sub', os.O_RDONLY | os.O_DIRECTORY)
 f = os.open('parent.txt', os.O_RDONLY)
 hole = os.dup(f)
 os.close(hole)
+null_input = b"import os, stat; assert stat.S_ISCHR(os.fstat(0).st_mode) and os.read(0,1) == b''"
+print('null stdin:', spawn(b'/usr/bin/python3', (O,0,b'/dev/null',os.O_RDONLY,0), args=(b'-c', null_input)))
+print('parent stdin:', os.read(0,4).decode())
 print('closed dir:', spawn(b'/bin/true', (C,d), (F,d)))
 print('closed file:', spawn(b'/bin/true', (C,f), (D,f,1)))
 print('relative:', spawn(b'./tool', (P,b'sub')))
@@ -57,11 +60,13 @@ test('each WASIX spawn action sees the previous descriptor and cwd changes; a re
   await kernel.writeFile(`${cwd}/tool`, '#!/bin/sh\nexit 11\n', { mode: 0o755 });
   await kernel.writeFile(`${cwd}/sub/tool`, '#!/bin/sh\nexit 22\n', { mode: 0o755 });
   await kernel.writeFile(`${cwd}/parent.txt`, 'kept');
-  const r = await kernel.run(['python3', '-c', probe], { cwd });
+  const r = await kernel.run(['python3', '-c', probe], { cwd, stdin: 'kept' });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(
     r.stdout.trim().split('\n'),
     [
+      'null stdin: 0',
+      'parent stdin: kept',
       'closed dir: EBADF',
       'closed file: EBADF',
       'relative: 22',

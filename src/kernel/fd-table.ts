@@ -1,6 +1,8 @@
+import type { FsStat } from '../fs/types.ts';
 import type { ClipboardChannel } from './clipboard.ts';
 import type { DeviceChannel } from './devices.ts';
 import type { EmbedderChannel } from './embedder.ts';
+import { InodeTimes } from './inode-times.ts';
 import { KernelPipe, type PipeError } from './pipe.ts';
 import type { PtyPair } from './pty.ts';
 import type { SealedChannel } from './sealed.ts';
@@ -24,6 +26,7 @@ export type KernelErrno =
   | 'ECHILD'
   | 'ENOSYS'
   | 'ESPIPE'
+  | 'ESTALE'
   | 'ENOSPC'
   | 'EINTR'
   | 'ESRCH'
@@ -114,7 +117,7 @@ export interface KernelFile {
 
   resize?(size: number): Promise<void>;
 
-  stat?(): Promise<{ path: string; size: number; orphan?: true }>;
+  stat?(): Promise<{ path: string; size: number; orphan?: true; times?: InodeTimes }>;
 
   known?(): number | undefined;
 
@@ -136,6 +139,10 @@ export interface KernelFile {
   identity?: object;
 
   fifo?: string;
+  fifoId?: string;
+  fifoStat?: FsStat;
+  clock?: import('./inode-times.ts').InodeTimes;
+  clockOwner?: { uid: number; gid: number; mode: number };
 }
 
 export type HeldMeta =
@@ -156,7 +163,7 @@ export function openAccess(flags: number): OpenAccess {
   return mode === 0 ? 'read' : mode === 1 ? 'write' : 'both';
 }
 
-export type KernelDevice = 'null' | 'zero' | 'full' | 'urandom';
+export type KernelDevice = 'null' | 'zero' | 'full' | 'random' | 'urandom';
 
 export function pollFile(file: KernelFile): PollState {
   return file.poll?.() ?? { readable: !!file.read, writable: !!file.write, hangup: false };
@@ -194,8 +201,12 @@ export class OpenFile {
   }
 }
 
-export function openPipe(capacity?: number): { read: OpenFile; write: OpenFile } {
+export function openPipe(
+  capacity?: number,
+  clockOwner = { uid: 0, gid: 0, mode: 0o600 }
+): { read: OpenFile; write: OpenFile } {
   const pipe = new KernelPipe(capacity);
+  const shared = { identity: pipe, clock: new InodeTimes(), clockOwner };
   pipe.openRead();
   pipe.openWrite();
   return {
@@ -215,7 +226,7 @@ export function openPipe(capacity?: number): { read: OpenFile; write: OpenFile }
         nread: pipe.buffered,
       }),
       changed: (signal) => pipe.changed(signal),
-      identity: pipe,
+      ...shared,
     }),
     write: new OpenFile({
       write: async (bytes, signal) => {
@@ -228,7 +239,7 @@ export function openPipe(capacity?: number): { read: OpenFile; write: OpenFile }
       close: () => pipe.closeWrite(),
       poll: () => ({ readable: false, writable: pipe.writeReady, hangup: pipe.readersGone }),
       changed: (signal) => pipe.changed(signal),
-      identity: pipe,
+      ...shared,
     }),
   };
 }
@@ -245,14 +256,20 @@ export function bytesSource(data: Uint8Array): OpenFile {
   });
 }
 
-export function memoryFile(data: Uint8Array, path: string, position = 0, orphan = false): OpenFile {
+export function memoryFile(
+  data: Uint8Array,
+  path: string,
+  position = 0,
+  orphan = false,
+  clock = new InodeTimes()
+): OpenFile {
   let offset = position;
   return new OpenFile({
     ...(orphan
       ? {
           reopen(write: boolean) {
             if (write) throw new KernelError('EACCES');
-            return memoryFile(data, path, 0, true);
+            return memoryFile(data, path, 0, true, clock);
           },
         }
       : {}),
@@ -274,7 +291,14 @@ export function memoryFile(data: Uint8Array, path: string, position = 0, orphan 
     resize: async () => {
       throw new KernelError('EBADF');
     },
-    stat: async () => ({ path, size: data.length, ...(orphan ? { orphan: true as const } : {}) }),
+    stat: async () => ({
+      path,
+      size: data.length,
+      times: clock,
+      ...(orphan ? { orphan: true as const } : {}),
+    }),
+    clock,
+    clockOwner: { uid: 0, gid: 0, mode: 0o444 },
     close: () => {},
   });
 }
@@ -307,7 +331,7 @@ const DEVICE_PATHS: ReadonlyMap<string, KernelDevice> = new Map([
   ['/dev/zero', 'zero'],
   ['/dev/full', 'full'],
   ['/dev/urandom', 'urandom'],
-  ['/dev/random', 'urandom'],
+  ['/dev/random', 'random'],
 ]);
 
 export function deviceAt(path: string): KernelDevice | undefined {
@@ -318,7 +342,7 @@ export function deviceFile(device: KernelDevice, access?: DeviceAccess): OpenFil
   const read = async (max: number): Promise<Uint8Array> => {
     if (device === 'null') return new Uint8Array(0);
     const out = new Uint8Array(max);
-    if (device === 'urandom') {
+    if (device === 'urandom' || device === 'random') {
       for (let at = 0; at < max; at += 65536) {
         crypto.getRandomValues(out.subarray(at, Math.min(max, at + 65536)));
       }

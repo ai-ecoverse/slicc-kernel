@@ -16,6 +16,7 @@ export interface Replacements {
   changedSince(path: string, gen: number): boolean;
   inFlight?(path: string): boolean;
   landed?(path: string): Promise<void>;
+  metadata?<T>(path: string, op: () => Promise<T>): Promise<T>;
 }
 
 export class PathMarks {
@@ -24,6 +25,8 @@ export class PathMarks {
   private readonly touched = new Map<string, number>();
   private readonly flying = new Map<string, number>();
   private readonly waiting = new Set<() => void>();
+  private readonly active = new Map<Promise<void>, string>();
+  private readonly naming = new Map<Promise<void>, readonly string[]>();
 
   generation(): number {
     return this.gen;
@@ -63,6 +66,37 @@ export class PathMarks {
         for (const wake of [...this.waiting]) wake();
         this.touch(p);
       }
+    }
+  }
+
+  async namingOperation<T>(paths: readonly string[], op: () => Promise<T>): Promise<T> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.naming.set(promise, paths);
+    try {
+      if (this.active.size) {
+        const pending = [...this.active].filter(([, at]) => paths.some((p) => within(at, p)));
+        await Promise.all(pending.map(([done]) => done));
+      }
+      return await op();
+    } finally {
+      this.naming.delete(promise);
+      resolve();
+    }
+  }
+
+  async metadata<T>(path: string, op: () => Promise<T>): Promise<T> {
+    while (this.naming.size) {
+      const pending = [...this.naming].filter(([, paths]) => paths.some((p) => within(path, p)));
+      if (!pending.length) break;
+      await Promise.all(pending.map(([done]) => done));
+    }
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.active.set(promise, path);
+    try {
+      return await op();
+    } finally {
+      this.active.delete(promise);
+      resolve();
     }
   }
 
@@ -323,7 +357,10 @@ export class UnlinkedKeeper {
     return next;
   }
 
-  wrap(fs: KernelFs = this.fs): KernelFs {
+  wrap(
+    fs: KernelFs = this.fs,
+    entryKey: (p: string) => Promise<string> = async (p) => p
+  ): KernelFs {
     const keeper = this;
     const { replacing } = this;
     const replace = async (
@@ -386,30 +423,37 @@ export class UnlinkedKeeper {
       stat: (path) => unreplaced(path, async () => counted(await fs.stat(path))),
       lstat: (path) => unreplaced(path, async () => counted(await fs.lstat(path))),
       async rm(path, options) {
-        const target = fs.resolvePath('/', path);
-        const kept = await keeper.peerKeep(target, false, () => keeper.removable(target, options));
-        if (kept.whole) return kept.undoing(async () => undefined);
-        await kept.undoing(() =>
-          replace(target, async (gated, sealed) => {
-            const pinned = await keeper.pin(target, gated, sealed);
-            if (pinned.moved.has(target)) pinned.commit();
-            else await keeper.settle(pinned, () => fs.rm(path, options));
-          })
-        );
-      },
-      async rename(from, to) {
-        const target = fs.resolvePath('/', to);
-        const source = fs.resolvePath('/', from);
-        if (target === source) return fs.rename(from, to);
-        const kept = await keeper.peerKeep(target, true, () => keeper.renamable(source, target));
-        await kept.undoing(() =>
-          keeper.marks.around([source], () =>
+        const target = await entryKey(fs.resolvePath('/', path));
+        await keeper.marks.namingOperation([target], async () => {
+          const kept = await keeper.peerKeep(target, false, () =>
+            keeper.removable(target, options)
+          );
+          if (kept.whole) return kept.undoing(async () => undefined);
+          await kept.undoing(() =>
             replace(target, async (gated, sealed) => {
               const pinned = await keeper.pin(target, gated, sealed);
-              await keeper.settle(pinned, () => fs.rename(from, to));
+              if (pinned.moved.has(target)) pinned.commit();
+              else await keeper.settle(pinned, () => fs.rm(path, options));
             })
-          )
+          );
+        });
+      },
+      async rename(from, to) {
+        const [source, target] = await Promise.all(
+          [from, to].map((p) => entryKey(fs.resolvePath('/', p)))
         );
+        if (target === source) return fs.rename(from, to);
+        await keeper.marks.namingOperation([source, target], async () => {
+          const kept = await keeper.peerKeep(target, true, () => keeper.renamable(source, target));
+          await kept.undoing(() =>
+            keeper.marks.around([source], () =>
+              replace(target, async (gated, sealed) => {
+                const pinned = await keeper.pin(target, gated, sealed);
+                await keeper.settle(pinned, () => fs.rename(from, to));
+              })
+            )
+          );
+        });
       },
       symlink: (target, path, owner) =>
         keeper.marks.around([fs.resolvePath('/', path)], () => fs.symlink(target, path, owner)),
@@ -434,6 +478,10 @@ export class UnlinkedKeeper {
 
   changedSince(path: string, gen: number): boolean {
     return this.marks.changedSince(path, gen);
+  }
+
+  metadata<T>(path: string, op: () => Promise<T>): Promise<T> {
+    return this.marks.metadata(path, op);
   }
 
   landed(path: string): Promise<void> {

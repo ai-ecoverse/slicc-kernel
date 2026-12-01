@@ -81,7 +81,7 @@ export interface SyncFsStatJson {
   gid?: number;
 }
 
-function statJson(s: FsStat): SyncFsStatJson {
+export function statJson(s: FsStat): SyncFsStatJson {
   return {
     isDirectory: s.isDirectory,
     isFile: s.isFile,
