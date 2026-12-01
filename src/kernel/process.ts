@@ -2038,9 +2038,11 @@ export class WasmProcess {
         const st = await this.heldStat(vfs).catch(() => undefined);
         return { ok: true, kind: 'json', json: { ...vfs, ...(st ? { stat: st } : {}) } };
       }
+      case 'fd-utimes':
+        await file.flush?.();
+        return this.fdMetadata(await file.stat(), req);
       case 'fd-chmod':
       case 'fd-chown':
-      case 'fd-utimes':
         return this.fdMetadata(await file.stat(), req);
     }
   }
@@ -2253,6 +2255,8 @@ export class WasmProcess {
     vfs: { path?: string; orphan?: boolean },
     req: Extract<VfsSyscall, { op: 'fd-chmod' | 'fd-chown' | 'fd-utimes' }>
   ): Promise<SyncFsResult> {
+    if (req.op === 'fd-utimes' && (vfs.orphan || !vfs.path || kernelTree(vfs.path)))
+      return { ok: true, kind: 'void' };
     const path = this.heldPath(vfs);
     const fs = this.heldFs();
     const g = this.guarded();

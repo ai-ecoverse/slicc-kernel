@@ -1933,9 +1933,12 @@ export class WasiHost {
     const e = ref.entry;
     if (e.type === 'file') e.file.flush();
     if (e.type === 'file' || e.type === 'dir') this.setTimes(this.refPath(ref), atim, mtim, flags);
-    else if (this.serialFd(ref)) {
+    else if (ref.kind === 'file' || this.serialFd(ref)) {
+      if ((flags & TIMES) === 0) return;
+      const { sys } = this.o.kernel;
+      if (!sys.fdUtimes) throw new WasiError('ENOSYS');
       const { atimeMs, mtimeMs, now } = timesChange(atim, mtim, flags);
-      this.o.kernel.sys.fdUtimes?.(ref.fd, atimeMs, mtimeMs, now);
+      sys.fdUtimes(ref.fd, atimeMs, mtimeMs, now && atimeMs !== null && mtimeMs !== null);
     }
   }
 
