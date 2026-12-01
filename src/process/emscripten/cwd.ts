@@ -1,3 +1,4 @@
+import { longParent, overPath } from '../../fs/limits.ts';
 import { physicalPath } from '../../fs/physical-path.ts';
 import { parentOf } from '../../fs/walk.ts';
 import { type CwdAnswer, HeldCwd, type HeldCwdReply } from '../../kernel/held-cwd.ts';
@@ -55,6 +56,13 @@ export class EmCwd {
     kind?: SearchKind,
     follow = false
   ): string {
+    if (overPath(raw)) throw new EmError(EM.NAMETOOLONG);
+    const prefix = longParent(raw);
+    if (prefix !== undefined) {
+      const before = prefix + '.';
+      this.host.looked(this.resolve(dirfd, before, false, kind, true), before, kind);
+      throw new EmError(EM.NAMETOOLONG);
+    }
     if (raw === '') {
       if (!allowEmpty) throw new EmError(EM.NOENT);
       return this.base(dirfd);

@@ -1,4 +1,5 @@
 import { SHARED_TTL_MS } from './changes.ts';
+import { longParent, overName, overPath } from './limits.ts';
 import {
   MemoryMeta,
   type MetaEntry,
@@ -1069,8 +1070,10 @@ export class OpfsFs implements KernelFs {
         if (!link) throw err;
         if (link.path === current && !follow) return { path: current, link };
         if (this.rejectLinks) throw fsError('ELOOP', path);
-        const target = `${link.link}${current.slice(link.path.length)}`;
-        if (target.split('/').includes('..')) {
+        const stored = link.link as string;
+        if (overPath(stored)) throw fsError('ENAMETOOLONG', link.path);
+        const target = stored + current.slice(link.path.length);
+        if (target.split('/').includes('..') || longParent(stored) !== undefined) {
           const resolved = await this.physical(parentOf(link.path), target, hops + 1, path);
           current = resolved.path;
           hops = resolved.hops - 1;
@@ -1081,6 +1084,12 @@ export class OpfsFs implements KernelFs {
       }
     }
     throw fsError('ELOOP', path);
+  }
+
+  private async walkLink(at: string): Promise<string | undefined> {
+    const st = await this.lstat(at);
+    if (!st.isSymbolicLink && !st.isDirectory) throw fsError('ENOTDIR', at);
+    return st.isSymbolicLink ? this.readlink(at) : undefined;
   }
 
   private async physical(
@@ -1096,18 +1105,16 @@ export class OpfsFs implements KernelFs {
     let hops = used;
     while (todo.length > 0) {
       const part = todo.shift() as string;
+      if (overName(part)) throw fsError('ENAMETOOLONG', path);
       if (part === '..') done.pop();
-      else if (!todo.includes('..')) done.push(part);
+      else if (!todo.includes('..') && !todo.some(overName)) done.push(part);
       else {
         const at = `/${[...done, part].join('/')}`;
         this.crossing(of, [at, ...todo].join('/'));
-        const st = await this.lstat(at);
-        if (!st.isSymbolicLink && !st.isDirectory) throw fsError('ENOTDIR', at);
-        if (!st.isSymbolicLink) done.push(part);
-        else if (this.rejectLinks) throw fsError('ELOOP', of);
-        else if (++hops > MAX_LINKS) throw fsError('ELOOP', path);
+        const link = await this.walkLink(at);
+        if (link === undefined) done.push(part);
+        else if (this.rejectLinks || ++hops > MAX_LINKS) throw fsError('ELOOP', of);
         else {
-          const link = await this.readlink(at);
           if (link.startsWith('/')) done = [];
           todo = [...link.split('/').filter((p) => p !== '' && p !== '.'), ...todo];
         }
@@ -2741,6 +2748,7 @@ export class OpfsFs implements KernelFs {
   }
 
   async symlink(target: string, path: string, owner?: NewOwner): Promise<void> {
+    if (overPath(target)) throw fsError('ENAMETOOLONG', path);
     const parent = await this.exactly(() => this.locate(parentOf(path), true));
     if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', path);
     const at = resolvePath(parent.path, baseOf(path));

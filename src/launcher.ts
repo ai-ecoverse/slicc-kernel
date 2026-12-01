@@ -780,7 +780,7 @@ async function planOrSearch(req: ChildSpawnRequest, s: Searcher): Promise<Planne
   return s.plan(req, searched);
 }
 
-async function checkSpelling(file: string, s: Searcher): Promise<void> {
+async function checkSpelling(file: string, s: Pick<Searcher, 'searchable'>): Promise<void> {
   if (storedSize(file) >= PATH_MAX) throw new SpawnError('ENAMETOOLONG');
   const prefix = longParent(file);
   if (prefix === undefined) return;
@@ -4718,10 +4718,26 @@ export class Launcher {
     const reserved = asked.split('/').includes('..') ? { pid: this.nextPid++ } : {};
     let file: string;
     try {
+      await checkSpelling(asked, {
+        searchable: (parent) =>
+          this.execDirectory(
+            parent.startsWith('/') ? parent : `${cwd}/${parent}`,
+            guard,
+            reserved.pid
+          ),
+      });
       file = await this.execFile(asked, cwd, guard, reserved.pid);
     } catch (err) {
-      if (codeOf(err) !== 'ENOENT' && codeOf(err) !== 'ENOTDIR') throw err;
-      return { cwd, file: asked, planned: undefined, missingFile: true, reserved };
+      const code = codeOf(err);
+      if (code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'ENAMETOOLONG') throw err;
+      return {
+        cwd,
+        file: asked,
+        planned: undefined,
+        missingFile: true,
+        tooLong: code === 'ENAMETOOLONG',
+        reserved,
+      };
     }
     const plan = async () => {
       const found = await this.plan(file, argv, cwd, scope, { reader: credOf(account) });
@@ -4737,7 +4753,7 @@ export class Launcher {
     const missing = cwdMissingOption(options.cwdMissing);
     const { tags } = tagged;
     const { account, tty: ttyGroup } = await this.terminalAccount(options.user);
-    const { cwd, file, planned, reserved } = await this.starting(
+    const { cwd, file, planned, reserved, tooLong } = await this.starting(
       argv,
       options.cwd,
       account,
@@ -4745,6 +4761,7 @@ export class Launcher {
       tagged.tagBase,
       missing
     );
+    if (tooLong) throw new SpawnError('ENAMETOOLONG');
     if (!planned) throw new Error(`${file}: command not found`);
     let leader = 0;
     const tty: KernelTty = new KernelTty(
@@ -4800,7 +4817,7 @@ export class Launcher {
     const missing = cwdMissingOption(options.cwdMissing);
     const { tags } = tagged;
     const account = await this.account(options.user);
-    const { cwd, file, planned, missingFile, reserved } = await this.starting(
+    const { cwd, file, planned, missingFile, reserved, tooLong } = await this.starting(
       argv,
       options.cwd,
       account,
@@ -4823,8 +4840,13 @@ export class Launcher {
     if (!planned) {
       const directory =
         !missingFile && (await this.directory(file, this.fs.resolvePath(cwd, file)));
-      report(`${file}: ${directory ? 'Is a directory' : 'command not found'}`);
-      const status = directory ? NOT_EXECUTABLE : NOT_FOUND;
+      const why = tooLong
+        ? 'File name too long'
+        : directory
+          ? 'Is a directory'
+          : 'command not found';
+      report(`${file}: ${why}`);
+      const status = tooLong || directory ? NOT_EXECUTABLE : NOT_FOUND;
       return { status, stdout: concat(out), stderr: concat(err) };
     }
     const fds = new FdTable();

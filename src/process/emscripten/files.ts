@@ -1,4 +1,5 @@
 import { devCreation, devRemoval } from '../../fs/dev-removal.ts';
+import { longParent, overPath } from '../../fs/limits.ts';
 import { physicalPath } from '../../fs/physical-path.ts';
 import { inodeOf } from '../../fs/types.ts';
 import type { Cred } from '../../kernel/cred.ts';
@@ -968,6 +969,7 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
       const kind = flags & AT_EACCESS ? 'eaccess' : 'access';
       const raw = str(p);
       if (amode & ~7) return -EM.INVAL;
+      if (overPath(raw)) return -EM.NAMETOOLONG;
       if (ctx.host.o.fs.owners && (raw.startsWith('/') || !ctx.cwd.gone())) {
         const base = raw.startsWith('/') ? '/' : ctx.cwd.base(dirfd);
         if (
@@ -1136,7 +1138,9 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
     __syscall_openat: negated((dirfd: number, p: number, flags: number, varargs: number) => {
       const mode = varargs ? mem.view().getInt32(varargs, true) : 0;
       const raw = str(p);
+      if (overPath(raw)) return -EM.NAMETOOLONG;
       if (flags & O_CREAT && dotted(raw) === undefined && slashed(raw)) {
+        if (longParent(raw) !== undefined) ctx.cwd.resolve(dirfd, raw);
         lookup(ctx, dirfd, `${within(raw)}.`);
         throw new EmError(EM.ISDIR);
       }
@@ -1176,6 +1180,7 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
     ),
     __syscall_symlinkat: negated((target: number, dirfd: number, p: number) => {
       const [to, raw] = [str(target), str(p)];
+      if (overPath(to)) throw new EmError(EM.NAMETOOLONG);
       if (to === '') throw new EmError(EM.NOENT);
       const path = free(ctx, raw, named(ctx, dirfd, raw, EM.EXIST));
       refusedCreation(ctx, path);

@@ -65,6 +65,7 @@ import {
   umaskRequest,
 } from './js-kernel.ts';
 import { type JsNet, netOps } from './js-net.ts';
+import { limitFilesystem, limitOperation } from './js-path-limits.ts';
 import { procFsAsync, procOpenAsync } from './js-proc.ts';
 import {
   type JsReceived,
@@ -817,6 +818,44 @@ function policyOps(
   };
 }
 
+function limitPaths(
+  ctx: JsProgramContext,
+  o: ContextOptions,
+  syncKernel: JsSyncKernel,
+  base: (p: string) => string
+): void {
+  const fs = ctx.fs;
+  const sync = ctx.sync.fs;
+  const check = async (prefix: string) => {
+    const st = await fs.stat(prefix);
+    if (!st.isDirectory) throw new JsCallError('ENOTDIR', prefix);
+    if (o.fs?.owners)
+      await o.kernel.call({
+        op: 'access',
+        path: base(prefix),
+        accessPath: prefix,
+        mode: 1,
+        effective: true,
+      });
+  };
+  const syncCheck = (prefix: string) => {
+    const st = sync.stat(prefix);
+    if (!st.isDirectory) throw new JsCallError('ENOTDIR', prefix);
+    if (o.fs?.owners)
+      syncKernel.call({
+        op: 'access',
+        path: base(prefix),
+        accessPath: prefix,
+        mode: 1,
+        effective: true,
+      });
+  };
+  ctx.fs = limitFilesystem(fs, check);
+  ctx.sync.fs = limitFilesystem(sync, syncCheck);
+  ctx.open = limitOperation('open', ctx.open, check);
+  ctx.sync.open = limitOperation('open', ctx.sync.open, syncCheck);
+}
+
 export function createContext(o: ContextOptions): CreatedContext {
   const { kernel } = o;
   const infos = new Map<number, FdInfo>();
@@ -978,6 +1017,7 @@ export function createContext(o: ContextOptions): CreatedContext {
     }
     await terminal.restore();
   };
+  limitPaths(ctx, o, syncKernel, (path) => cwdFor(o.cwd, held, path));
   return { ctx, drain };
 }
 
