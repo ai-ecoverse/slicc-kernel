@@ -8,15 +8,14 @@ import { createNodeKernel } from '../../dist/node.js';
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 const fixture = new URL('./fixtures/fdalias/', import.meta.url);
 
-async function install(kernel, name) {
+async function install(kernel, name, skip) {
   const base = new URL(`${name}/`, modules);
   const entries = await readdir(base, { recursive: true, withFileTypes: true });
   for (const entry of entries.filter((e) => e.isFile())) {
     const file = join(entry.parentPath, entry.name);
-    await kernel.writeFile(
-      `/node_modules/@ai-ecoverse/${name}/${relative(fileURLToPath(base), file)}`,
-      await readFile(file)
-    );
+    const rel = relative(fileURLToPath(base), file);
+    if (skip?.test(rel)) continue;
+    await kernel.writeFile(`/node_modules/@ai-ecoverse/${name}/${rel}`, await readFile(file));
   }
 }
 
@@ -102,4 +101,128 @@ test('on a terminal, /dev/stdin and /proc/self/fd/0 stat as a character device (
     out,
     '/dev/stdin: stat chr, lstat lnk, link /proc/self/fd/0\r\n/proc/self/fd/0: stat chr, lstat lnk, link /dev/tty\r\n'
   );
+});
+
+for (const users of ['off', 'enforce']) {
+  test(`a trailing slash on a WASIX fd alias follows it to the directory it holds, as on Linux, and a descriptor that holds no directory is ENOTDIR, users ${users} (#1981)`, {
+    timeout: 60_000,
+  }, async (t) => {
+    const { bash } = await kernelWith(t, users);
+    const r = await bash(
+      'mkdir -p /tmp/d && echo x > /tmp/f && fdalias /proc/self/fd/0/ /dev/fd/0/ /proc/self/fd/0 < /tmp/d && fdalias /proc/self/fd/0/ < /tmp/f'
+    );
+    assert.deepEqual(r, {
+      status: 0,
+      stdout: [
+        '/proc/self/fd/0/: stat dir, lstat dir, link Invalid argument',
+        '/dev/fd/0/: stat dir, lstat dir, link Invalid argument',
+        '/proc/self/fd/0: stat dir, lstat lnk, link /tmp/d',
+        '/proc/self/fd/0/: stat Not a directory, lstat Not a directory, link Not a directory',
+        '',
+      ].join('\n'),
+      stderr: '',
+    });
+  });
+}
+
+const OWN = [
+  'import errno, os, stat',
+  'def t(label, fn):',
+  '    try:',
+  '        print(label, fn(), flush=True)',
+  '    except OSError as e:',
+  '        print(label, errno.errorcode.get(e.errno, e.errno), flush=True)',
+  "kind = lambda m: 'dir' if stat.S_ISDIR(m) else 'link' if stat.S_ISLNK(m) else 'other'",
+  'flags = os.O_RDONLY | os.O_DIRECTORY',
+  "d, l, f = os.open('d', flags), os.open('ld', flags), os.open('file', os.O_RDONLY)",
+  "alias = lambda n: f'/proc/self/fd/{n}/'",
+  "t('lstat d', lambda: kind(os.lstat(alias(d)).st_mode))",
+  "t('readlink d', lambda: os.readlink(alias(d)))",
+  "t('lstat ld', lambda: kind(os.lstat(alias(l)).st_mode))",
+  "t('readlink ld', lambda: os.readlink(alias(l)))",
+  "t('lstat file', lambda: kind(os.lstat(alias(f)).st_mode))",
+  "t('chmod d', lambda: os.chmod(alias(d), 0o750))",
+  "t('mode d', lambda: oct(os.stat('d').st_mode & 0o777))",
+  "os.rename('d', 'old')",
+  "os.mkdir('d')",
+  'def which(ns):',
+  "    return [n for n in ('old', 'd') if os.stat(n).st_mtime_ns == ns]",
+  "t('utime alias', lambda: os.utime(alias(d), ns=(1000000000, 1000000000)) or which(1000000000))",
+  "t('utime fd', lambda: os.utime(d, ns=(2000000000, 2000000000)) or which(2000000000))",
+].join('\n');
+
+test('a WASIX program reaches through its own directory descriptor N with a trailing slash what the fd calls on N reach: a directory opened through a symlink is that directory, a file is ENOTDIR, and a chmod or utime through the alias lands where futimens(N) lands, as a user with users enforced (#1981 review)', {
+  timeout: 300_000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  await kernel.users.add({ name: 'cone' });
+  const cone = { cwd: '/home/cone', user: 'cone' };
+  const made = await kernel.run(
+    ['bash', '-c', 'mkdir w w/d && cd w && ln -s d ld && echo f > file'],
+    cone
+  );
+  assert.equal(made.status, 0, made.stderr);
+  const r = await kernel.run(['python3', '-c', OWN], { ...cone, cwd: '/home/cone/w' });
+  assert.deepEqual(
+    r.stdout.trim().split('\n'),
+    [
+      'lstat d dir',
+      'readlink d EINVAL',
+      'lstat ld dir',
+      'readlink ld EINVAL',
+      'lstat file ENOTDIR',
+      'chmod d None',
+      'mode d 0o750',
+      "utime alias ['d']",
+      "utime fd ['d']",
+    ],
+    r.stderr
+  );
+  const orphan = [
+    'import errno, os, stat',
+    "os.unlink('file')",
+    "os.mkdir('file')",
+    'print(stat.S_ISREG(os.fstat(0).st_mode))',
+    'try:',
+    "    os.lstat('/proc/self/fd/0/')",
+    "    print('not refused')",
+    'except OSError as e:',
+    '    print(errno.errorcode[e.errno])',
+  ].join('\n');
+  const replaced = await kernel.run(['bash', '-c', 'python3 -c "$1" < file', 'bash', orphan], {
+    ...cone,
+    cwd: '/home/cone/w',
+  });
+  assert.deepEqual(replaced, { status: 0, stdout: 'True\nENOTDIR\n', stderr: '' });
+});
+
+test('stat and timestamp operations through a slashed alias of a kernel-backed directory match the fd calls', async (t) => {
+  const { kernel } = await kernelWith(t, 'enforce');
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  const probe = [
+    'import os, stat',
+    'fd = 42',
+    "alias = f'/proc/self/fd/{fd}/'",
+    'print(stat.S_ISDIR(os.fstat(fd).st_mode), os.lstat(alias) == os.fstat(fd))',
+    'def changed(path, stamp):',
+    '    os.utime(path, ns=(stamp, stamp))',
+    "    return os.stat('d').st_mtime_ns == stamp",
+    'print(changed(alias, 3000000000) == changed(fd, 4000000000))',
+  ].join('\n');
+  const parent = [
+    'import os, sys',
+    "os.mkdir('d')",
+    "action = (os.POSIX_SPAWN_OPEN, 42, 'd', os.O_RDONLY, 0)",
+    "child = os.posix_spawnp('python3', ['python3', '-c', sys.argv[1]], os.environ, file_actions=[action])",
+    'sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))',
+  ].join('\n');
+  await kernel.users.add({ name: 'cone' });
+  const result = await kernel.run(['python3', '-c', parent, probe], {
+    user: 'cone',
+    cwd: '/home/cone',
+  });
+  assert.deepEqual(result, { status: 0, stdout: 'True True\nTrue\n', stderr: '' });
 });
