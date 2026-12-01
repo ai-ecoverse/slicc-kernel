@@ -399,7 +399,7 @@ test(
 );
 
 const RELINKED = [
-  'import errno, os',
+  'import ctypes, errno, os',
   'def t(label, fn):',
   '    try:',
   '        print(label, fn(), flush=True)',
@@ -409,6 +409,7 @@ const RELINKED = [
   '    with open(p) as f:',
   '        return f.read().strip()',
   'def check(tag):',
+  "    t(tag + ' dlopen', lambda: ctypes.c_int.in_dll(ctypes.CDLL('../side-' + tag + '.so'), 'side_count').value)",
   "    t(tag + ' getcwd', os.getcwd)",
   "    t(tag + ' x', lambda: read('x'))",
   "    t(tag + ' ../m', lambda: read('../m'))",
@@ -486,14 +487,18 @@ for (const options of [{ users: 'off' }, { users: 'enforce' }, { emscripten: 'ke
       for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
       await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
       await kernel.run(['bash', '-c', SETUP], { cwd: '/' });
+      const side = await readFile(new URL('fixtures/dlfork/lib/libdlside.so', import.meta.url));
+      for (const tag of ['own', 'other']) await kernel.writeFile(`/w/side-${tag}.so`, side);
       const py = await kernel.run(['python3', '-c', RELINKED], { cwd: '/' });
       assert.deepEqual(
         py.stdout.trim().split('\n'),
         [
+          'own dlopen 40',
           'own getcwd /w/held',
           'own x held-x',
           'own ../m w-m',
           "own listdir ['x']",
+          'other dlopen 40',
           'other getcwd /w/away',
           'other x held-x',
           'other ../m w-m',

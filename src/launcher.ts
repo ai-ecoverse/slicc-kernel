@@ -622,6 +622,7 @@ interface StartRequest {
   pid?: number;
   scrub?: Scrubber;
   cwdFrom?: number | undefined;
+  directory?: ChildSpawnRequest['directory'];
   exactCwd?: true;
   cwdSlot?: number | undefined;
 }
@@ -2525,7 +2526,7 @@ export class Launcher {
     asked: Planned,
     req: Omit<StartRequest, 'program' | 'argv0' | 'args'>
   ): Promise<WasmProcessHandle> {
-    const cwd = await physicalPathAsync(this.base, req.cwd);
+    const cwd = req.directory?.meta.dir ?? (await physicalPathAsync(this.base, req.cwd));
     if (req.exactCwd && cwd !== req.cwd) {
       await req.fds.closeAll();
       throw sudoFailure('EACCES', `sudo: ${req.cwd} changed since it was requested`);
@@ -2543,16 +2544,19 @@ export class Launcher {
     const { target, args } = planned;
     const done = this.heldUrl(program);
     try {
-      const cwdSlot = await this.cwds.hold(cwd, req.cwdFrom);
+      const cwdSlot = req.directory
+        ? this.cwds.holdKnown(req.directory.meta.dir, req.directory.id)
+        : await this.cwds.hold(cwd, req.cwdFrom);
       const handle = await this.admitted(
         program,
         req.fds,
-        (fds, quietOom) =>
-          this.start({
+        async (fds, quietOom) => {
+          if (req.directory) await req.directory.current();
+          return this.start({
             ...req,
             fds,
             quietOom,
-            cwd,
+            cwd: req.directory?.meta.dir ?? cwd,
             program,
             argv0: target.argv0,
             exe: target.copy ?? target.glue,
@@ -2563,7 +2567,8 @@ export class Launcher {
             args,
             env,
             cwdSlot,
-          }),
+          });
+        },
         req.ppid
       ).finally(() => this.cwds.release(cwdSlot));
       void handle.exited.finally(done);
@@ -2723,7 +2728,7 @@ export class Launcher {
   private async admitted(
     program: Program,
     fds: FdTable,
-    start: (fds: FdTable, quietOom?: boolean) => WasmProcessHandle,
+    start: (fds: FdTable, quietOom?: boolean) => WasmProcessHandle | Promise<WasmProcessHandle>,
     ppid?: number
   ): Promise<WasmProcessHandle> {
     const wasm = program.abi !== 'js';
@@ -2740,7 +2745,7 @@ export class Launcher {
       };
       if (!wasm || !this.memories.near()) {
         try {
-          return counted(start(fds));
+          return counted(await start(fds));
         } catch (err) {
           this.memories.ended();
           throw err;
@@ -2750,7 +2755,8 @@ export class Launcher {
       }
       const forked = fds.fork();
       const handle = await Promise.resolve()
-        .then(() => counted(start(forked, true)))
+        .then(() => start(forked, true))
+        .then(counted)
         .catch(async (err) => {
           this.memories.ended();
           await forked.closeAll();
@@ -3259,6 +3265,7 @@ export class Launcher {
     return async (req, fds, grant) => {
       const booked = this.takeTicket(req);
       await this.swaps.settled();
+      req = { ...req, cwd: req.directory?.meta.dir ?? req.cwd };
       if (grant && !(await this.grantedCwd(grant.caller, req.cwd))) {
         await fds.closeAll();
         throw new SpawnError('EACCES');
@@ -3296,6 +3303,7 @@ export class Launcher {
         ...(deciding ? { decided: deciding.promise } : {}),
         cwd: this.childCwd(req, ppid),
         cwdFrom: inheritedCwd(req.chdir, this.cwdSlots.get(ppid)),
+        directory: req.directory,
         ...redeemed,
         fds,
         report,

@@ -175,8 +175,14 @@ interface Positional {
   truncate(size: number): void;
 }
 
+export interface SpawnDirectory {
+  path: string;
+  fd?: number;
+}
+
 interface Filestat {
   filetype: number;
+  id?: string;
   size: bigint;
   ino: bigint;
   nlink?: bigint;
@@ -210,6 +216,7 @@ function filetypeOf(s: SyncFsBridgeStat | null | undefined): number {
 function filestatOf(path: string, s: SyncFsBridgeStat): Filestat {
   return {
     filetype: filetypeOf(s),
+    ...(s.isDirectory && s.ino !== undefined ? { id: `${s.dev ?? 0}:${s.ino}` } : {}),
     size: BigInt(s.size),
     ino: s.ino !== undefined ? BigInt(s.ino) : pathInode(path),
     ...(s.nlink !== undefined ? { nlink: BigInt(s.nlink) } : {}),
@@ -360,7 +367,7 @@ export class WasiHost {
     return real;
   }
 
-  enterPath(cwd: string, raw: string): string {
+  enterPath(cwd: string, raw: string): SpawnDirectory {
     if (!raw) throw new WasiError('ENOENT');
     const path = this.fds.resolve(3, raw.startsWith('/') ? raw : `${cwd}/${raw}`);
     const alias = this.fdAlias(path);
@@ -375,13 +382,15 @@ export class WasiHost {
     return this.searchDirectory(this.looked(path, raw));
   }
 
-  enterFd(fd: number): string {
+  enterFd(fd: number): SpawnDirectory {
     const e = this.fds.get(fd);
     if (e.type === 'dir') {
-      if (this.o.fs.owners) {
-        const dir = this.o.kernel.call({ op: 'fd-search-dir', fd }) as string | null;
-        if (dir !== null) return dir;
-      }
+      const dir = this.o.kernel.call({
+        op: 'fd-search-dir',
+        fd,
+        hold: true,
+      }) as SpawnDirectory | null;
+      if (dir !== null) return dir;
       return this.searchDirectory(e.path);
     }
     const path = e.type === 'kernel' && this.fds.kind(fd, e) === 'file' && this.kernelStat(fd).path;
@@ -389,11 +398,16 @@ export class WasiHost {
     return this.searchDirectory(path);
   }
 
-  private searchDirectory(path: string): string {
-    if (this.pathFilestat(path, LOOKUP_SYMLINK_FOLLOW).filetype !== FILETYPE.DIRECTORY)
-      throw new WasiError('ENOTDIR');
+  private searchDirectory(path: string): SpawnDirectory {
+    const st = this.pathFilestat(path, LOOKUP_SYMLINK_FOLLOW);
+    if (st.filetype !== FILETYPE.DIRECTORY) throw new WasiError('ENOTDIR');
     if (this.o.fs.owners) this.o.fs.access?.(path, X_OK, 'eaccess');
-    return physicalPath(this.o.fs, path);
+    const real = physicalPath(this.o.fs, path);
+    const fd =
+      st.id === undefined
+        ? null
+        : (this.o.kernel.call({ op: 'fd-hold-dir', path: real, id: st.id }) as number | null);
+    return fd === null ? { path: real } : { path: real, fd };
   }
 
   private undotted(path: string, raw: string, dot: string, dotdot = dot): string {

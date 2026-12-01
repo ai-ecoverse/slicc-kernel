@@ -30,6 +30,12 @@ export type InodeOf = (path: string) => Promise<string | number | undefined>;
 const under = (path: string, changed: string): boolean =>
   changed === '/' || path === changed || path.startsWith(`${changed}/`);
 
+export interface HeldDirectory {
+  meta: { dir: string };
+  id: string;
+  current(): Promise<string>;
+}
+
 export type TrackDirectory = (meta: { dir: string }) => () => void;
 
 function relocated(path: string, from: string, to: string): string {
@@ -54,6 +60,10 @@ export class CwdTable {
     const shared = from === undefined ? undefined : this.held.get(from);
     if (shared && shared.path === path) return this.share(from);
     const ino = await this.inodeOf(path).catch(() => undefined);
+    return this.holdKnown(path, ino);
+  }
+
+  holdKnown(path: string, ino: Held['ino']): number {
     const slot = this.free.pop() ?? (this.next < UNTRACKED ? this.next++ : UNTRACKED);
     if (slot === UNTRACKED) return slot;
     this.held.set(slot, {
