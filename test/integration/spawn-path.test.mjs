@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { readdir, readFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { hostfsProxy } from './hostfs-proxy.mjs';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 
@@ -445,6 +447,8 @@ const ORDERED = [
   "spawn('unset PATH', 'true', None)",
   "spawn('the caller PATH', 'prog', 'a', envpath='b')",
   "spawn('empty name', '', 'a')",
+  "spawn('links then b', 'prog', 'lk:b')",
+  "spawn('interpreter loop then b', 'prog', 'il:b')",
 ].join('\n');
 
 for (const users of ['off', 'enforce']) {
@@ -455,13 +459,17 @@ for (const users of ['off', 'enforce']) {
     t.after(() => kernel.terminate());
     for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
     await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    await kernel.writeFile(
+      '/tmp/rg.wasm',
+      await readFile(new URL('wasi-ripgrep/bin/rg.wasm', modules))
+    );
     const as = users === 'off' ? {} : { user: 'cone' };
     if (users === 'off') await kernel.run(['mkdir', '-p', '/home/cone'], { cwd: '/' });
     else await kernel.users.add({ name: 'cone' });
     const script = (path, status, mode = 755) =>
       `printf '#!/bin/sh\\nexit ${status}\\n' > ${path} && chmod ${mode} ${path}`;
     const setup = [
-      'mkdir -p w/a w/b w/n w/c w/e w/t w/rel w/sub/rel && cd w',
+      'mkdir -p w/a w/b w/n w/c w/e w/t w/rel w/sub/rel w/lk/sub/dir w/il && cd w',
       script('prog', 9),
       script('a/prog', 5),
       script('b/prog', 7),
@@ -471,6 +479,9 @@ for (const users of ['off', 'enforce']) {
       script('sub/rel/prog', 4),
       "printf 'echo plain\\n' > t/prog && chmod 755 t/prog",
       'ln -s lp lp',
+      'cp /tmp/rg.wasm lk/tool.wasm && chmod 755 lk/tool.wasm',
+      'ln -s via/../tool.wasm lk/prog && ln -s sub/dir lk/via',
+      "printf '#!/home/cone/w/lp\\n' > il/prog && chmod 755 il/prog",
     ].join(' && ');
     const made = await kernel.run(['bash', '-c', setup], { cwd: '/home/cone', ...as });
     assert.equal(made.status, 0, made.stderr);
@@ -495,6 +506,8 @@ for (const users of ['off', 'enforce']) {
         'unset PATH ran 0',
         'the caller PATH ran 5',
         'empty name ENOENT',
+        'links then b ran 7',
+        'interpreter loop then b ELOOP',
       ],
       r.stderr
     );
@@ -503,3 +516,82 @@ for (const users of ['off', 'enforce']) {
     assert.match(loop.stderr, /lp\/prog: Symbolic link loop/);
   });
 }
+
+const UNSEARCHED = [
+  'import errno, os',
+  "os.environ['PATH'] = '/usr/bin:b'",
+  'try:',
+  "    pid = os.posix_spawnp('true', ['true'], dict(os.environ))",
+  "    print('ran', os.waitpid(pid, 0)[1] >> 8, flush=True)",
+  'except OSError as e:',
+  '    print(errno.errorcode.get(e.errno, e.errno), flush=True)',
+].join('\n');
+
+test('a PATH entry gets its search check before anything in it is run, a catalog command included: with a real /usr/bin cone cannot search, a WASIX posix_spawnp of true on PATH=/usr/bin:b runs b/true, while root still runs the catalog one (#2006 review)', {
+  timeout: 180_000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  await kernel.users.add({ name: 'cone' });
+  const made = await kernel.run(
+    [
+      'bash',
+      '-c',
+      "mkdir -p w/b && printf '#!/bin/sh\\nexit 3\\n' > w/b/true && chmod 755 w/b/true",
+    ],
+    { cwd: '/home/cone', user: 'cone' }
+  );
+  assert.equal(made.status, 0, made.stderr);
+  await kernel.writeFile('/usr/bin/real', 'x');
+  assert.equal((await kernel.run(['chmod', '700', '/usr/bin'], { cwd: '/' })).status, 0);
+  const cwd = '/home/cone/w';
+  const cone = await kernel.run(['python3', '-c', UNSEARCHED], { cwd, user: 'cone' });
+  assert.equal(cone.stdout, 'ran 3\n', cone.stderr);
+  const root = await kernel.run(['python3', '-c', UNSEARCHED], { cwd });
+  assert.equal(root.stdout, 'ran 0\n', root.stderr);
+});
+
+const FAILED_READ = [
+  'import errno, os',
+  "os.environ['PATH'] = '/mnt/h:/tmp/b'",
+  'try:',
+  "    pid = os.posix_spawnp('prog', ['prog'], dict(os.environ))",
+  "    print('ran', os.waitpid(pid, 0)[1] >> 8, flush=True)",
+  'except OSError as e:',
+  '    print(errno.errorcode.get(e.errno, e.errno), flush=True)',
+].join('\n');
+
+test('a PATH search stops at a candidate whose read fails with an errno glibc does not pass over: an EIO from a hostfs read of /mnt/h/prog ends a WASIX posix_spawnp with EIO, never running /tmp/b/prog (#2006 review)', {
+  timeout: 180_000,
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'slicc-spawn-eio-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'prog'), '#!/bin/sh\nexit 5\n', { mode: 0o755 });
+  const proxy = await hostfsProxy({ folders: { project: dir } });
+  t.after(() => proxy.close());
+  let failing = false;
+  const hostfsFetch = (url, init) => {
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
+    if (!failing || body?.op !== 'read') return fetch(url, init);
+    const headers = { 'X-Hostfs-Errno': 'EIO', 'Content-Type': 'application/json' };
+    return Promise.resolve(new Response('{"errno":"EIO"}', { status: 500, headers }));
+  };
+  const kernel = await createNodeKernel({
+    users: 'off',
+    hostfs: async (source, { readonly }) => proxy.grant(source, readonly),
+    hostfsFetch,
+  });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  await kernel.writeFile('/mnt/h/.keep', '');
+  await kernel.mount({ type: 'hostfs', source: 'project', target: '/mnt/h' });
+  await kernel.writeFile('/tmp/b/prog', '#!/bin/sh\nexit 7\n', { mode: 0o755 });
+  assert.equal((await kernel.run(['ls', '/mnt/h'], { cwd: '/' })).stdout, 'prog\n');
+  failing = true;
+  const r = await kernel.run(['python3', '-c', FAILED_READ], { cwd: '/' });
+  failing = false;
+  assert.equal(r.stdout, 'EIO\n', r.stderr);
+});

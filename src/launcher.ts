@@ -101,7 +101,14 @@ const NO_SESSION: EmbedderSession = { client: -1, uid: -1 };
 import type { CpuTimes } from './kernel/cpu-clock.ts';
 import { type Cred, copyCred, maySee, maySignal, ROOT } from './kernel/cred.ts';
 import { argvDigest, type Booked, TICKET_ENV } from './kernel/exec-ticket.ts';
-import { bytesSource, deviceFile, FdTable, type OpenFile, sinkFile } from './kernel/fd-table.ts';
+import {
+  bytesSource,
+  deviceFile,
+  FdTable,
+  type KernelErrno,
+  type OpenFile,
+  sinkFile,
+} from './kernel/fd-table.ts';
 import { FifoTable } from './kernel/fifo.ts';
 import { CwdTable, type HeldCwdReply, type HeldOptions, inheritedCwd } from './kernel/held-cwd.ts';
 import { spawnWasmProcess, type WasmProcessHandle, type WasmWorkerLike } from './kernel/host.ts';
@@ -735,7 +742,16 @@ function packageRootOf(path: string, roots: readonly string[]): string | undefin
 interface Searcher {
   listed(file: string): Promise<unknown>;
   plan(req: ChildSpawnRequest, catalogOnly?: boolean): Promise<Planned>;
+  searchable(dir: string): Promise<unknown>;
 }
+
+const PASSED: ReadonlySet<unknown> = new Set([
+  'ENOENT',
+  'ENOTDIR',
+  'ESTALE',
+  'ENODEV',
+  'ETIMEDOUT',
+]);
 
 async function planOrSearch(req: ChildSpawnRequest, s: Searcher): Promise<Planned> {
   const bare = !req.file.includes('/') && !COMMAND.test(req.file);
@@ -755,32 +771,43 @@ async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned | un
   for (const dir of path.split(':')) {
     const file = dir === '' ? `./${req.file}` : `${dir.replace(/\/+$/, '')}/${req.file}`;
     try {
+      await s.searchable(dir === '' ? '.' : dir);
       return await s.plan({ ...req, file });
     } catch (err) {
       const code = codeOf(err);
       if (code === 'EACCES') denied = true;
-      else if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
+      else if (!PASSED.has(code)) throw err;
     }
   }
   if (denied) throw new SpawnError('EACCES');
   return undefined;
 }
 
-type Unrunnable = 'ENOEXEC' | 'ENOENT' | 'EACCES' | 'ELOOP';
-
 async function unrunnable(file: {
   directory(): Promise<boolean>;
   read(): Promise<Uint8Array>;
   binfmt(head: Uint8Array): Promise<unknown>;
-}): Promise<Unrunnable> {
+  interpreter(path: string): Promise<unknown>;
+}): Promise<string> {
   if (await file.directory()) return 'EACCES';
-  let looped = false;
+  let failed: unknown;
   const bytes = await file.read().catch((err: unknown) => {
-    looped = codeOf(err) === 'ELOOP';
+    failed = codeOf(err);
     return null;
   });
-  if (looped) return 'ELOOP';
-  if (!bytes || (bytes[0] === 0x23 && bytes[1] === 0x21)) return 'ENOENT';
+  if (!bytes)
+    return failed === 'EISDIR' ? 'EACCES' : typeof failed === 'string' ? failed : 'ENOENT';
+  const interp = shebang(bytes)?.[0];
+  if (interp) {
+    const missing = codeOf(
+      await file.interpreter(interp).then(
+        () => undefined,
+        (err) => err
+      )
+    );
+    return typeof missing === 'string' ? missing : 'ENOENT';
+  }
+  if (bytes[0] === 0x23 && bytes[1] === 0x21) return 'ENOENT';
   return (await file.binfmt(bytes.subarray(0, SHEBANG_MAX))) ? 'ENOENT' : 'ENOEXEC';
 }
 
@@ -1929,6 +1956,12 @@ export class Launcher {
     return planOrSearch(req, {
       listed: (file) => this.commandAt(file, ctx.scope),
       plan: (candidate, catalogOnly) => this.planOne(candidate, ctx, catalogOnly),
+      searchable: (dir) =>
+        execDirectory(
+          this.fs,
+          dir.startsWith('/') ? dir : `${req.cwd}/${dir}`,
+          this.execGuard(ctx.cred, ctx.ppid)
+        ),
     });
   }
 
@@ -2162,13 +2195,14 @@ export class Launcher {
     cwd: string,
     scope: string,
     reader: Readonly<Cred>
-  ): Promise<Unrunnable> {
+  ): Promise<KernelErrno> {
     const path = this.fs.resolvePath(cwd, file);
     return unrunnable({
       directory: () => this.directory(file, path),
       read: () => this.base.readFileBuffer(path),
       binfmt: (head) => this.binfmtOf(path, head, scope, reader),
-    });
+      interpreter: (interp) => this.base.stat(interp.startsWith('/') ? interp : `${cwd}/${interp}`),
+    }) as Promise<KernelErrno>;
   }
 
   private async directory(file: string, path: string): Promise<boolean> {
