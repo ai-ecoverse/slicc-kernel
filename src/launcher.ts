@@ -37,7 +37,7 @@ import { type EntryTarget, followLinks, withCommandDirs } from './fs/commands.ts
 import {
   Dac,
   type DenialHook,
-  execDirectory,
+  execDirLink,
   type Guard,
   need,
   readable,
@@ -78,7 +78,7 @@ import {
   type UnlinkOwner,
   webLocks,
 } from './fs/unlinked.ts';
-import { joinName, parentOf, realDir } from './fs/walk.ts';
+import { joinName, parentOf, realDir, walkDir } from './fs/walk.ts';
 import { FsWatchers } from './fs/watch.ts';
 import {
   ChangedError,
@@ -166,6 +166,7 @@ import { SettlingChildren } from './kernel/settling.ts';
 import { SI, SIG, type SigInfo, sigbit, signalField } from './kernel/signals.ts';
 import { LoopbackNet } from './kernel/socket.ts';
 import { childGroup } from './kernel/spawn-setup.ts';
+import { inSys, SysTree } from './kernel/sysfs.ts';
 import { type TraceDraft, TraceHub } from './kernel/trace.ts';
 import { KernelTty } from './kernel/tty.ts';
 import { keepingOpen, type VfsFileFs, type VfsNode, VfsNodes, vfsFile } from './kernel/vfs-file.ts';
@@ -213,6 +214,7 @@ import {
 } from './mount/syscall.ts';
 import { tmpfs } from './mount/tmpfs.ts';
 import { type MakePortPair, messageChannel } from './ports.ts';
+import { execDevDirectory } from './process/js/js-dev.ts';
 import {
   customSectionsOf,
   type ForeignResults,
@@ -221,6 +223,7 @@ import {
   importedMemory,
   libcVersionOf,
 } from './process/wasi/wasi-module.ts';
+import { inProc, ProcTree } from './process/wasi/wasi-procfs.ts';
 import { servedFsCalls, staleFdCount } from './realm/sync-fs-dispatch.ts';
 import type { SourceCheck } from './realm/sync-fs-token-registry.ts';
 import { anyBlocked, type BlockedMask } from './realm/sync-sab-wire.ts';
@@ -1315,7 +1318,7 @@ export class Launcher {
       hostname,
       env: () => this.env,
       pnpmHome: this.pnpmHome,
-      backing: (path, cwd, reads) => this.backing(path, cwd, reads),
+      backing: (path, cwd, reads, pid) => this.backing(path, cwd, reads, pid),
       approve: options.approve,
       timeoutMs: options.sudoTimeoutMs,
       now: sudoClock ? () => sudoClock.now() : undefined,
@@ -2001,10 +2004,10 @@ export class Launcher {
       listed: (file) => this.commandAt(file, ctx.scope),
       plan: (candidate, catalogOnly) => this.planOne(candidate, ctx, catalogOnly),
       searchable: (dir) =>
-        execDirectory(
-          this.fs,
+        this.execDirectory(
           dir.startsWith('/') ? dir : `${req.cwd}/${dir}`,
-          this.execGuard(ctx.cred, ctx.ppid)
+          this.execGuard(ctx.cred, ctx.ppid),
+          ctx.ppid
         ),
     });
   }
@@ -2017,7 +2020,9 @@ export class Launcher {
     const refused = (err: unknown): never => {
       throw codeOf(err) === 'EACCES' ? new SpawnError('EACCES') : err;
     };
-    const file = await this.execFile(req.file, req.cwd, this.execGuard(cred, ppid)).catch(refused);
+    const file = await this.execFile(req.file, req.cwd, this.execGuard(cred, ppid), ppid).catch(
+      refused
+    );
     const reads = grant && this.sudoer.reads();
     if (grant?.files) await this.checkRoutes(grant.files, false);
     const plan = await this.plan(file, req.argv, req.cwd, scope, {
@@ -2047,12 +2052,41 @@ export class Launcher {
     return dac && { fs: this.fs, cred, pid, dac, tag, links: this.links.get(pid) };
   }
 
-  private async execFile(file: string, cwd: string, g?: Guard): Promise<string> {
+  private async execFile(file: string, cwd: string, g?: Guard, pid?: number): Promise<string> {
     if (!file.split('/').includes('..')) return file;
     const path = file.startsWith('/') ? file : `${cwd}/${file}`;
     const slash = path.lastIndexOf('/');
-    const dir = path.slice(0, slash);
-    return joinName(await execDirectory(this.fs, dir, g), path.slice(slash + 1));
+    return joinName(await this.execDirectory(path.slice(0, slash), g, pid), path.slice(slash + 1));
+  }
+
+  private async execDirectory(dir: string, g: Guard | undefined, pid?: number): Promise<string> {
+    const shown = pid === undefined ? undefined : this.jobs.shown(pid);
+    let sys: SysTree | undefined;
+    let proc: ProcTree | undefined;
+    let binfmts: BinfmtLine[] = [];
+    await execDirLink(this.fs, '/', g);
+    return walkDir(dir, async (part) => {
+      if (inSys(part)) return (sys ??= new SysTree(() => this.devices.list())).directoryLink(part);
+      if (/^\/dev\/(?:fd$|(?:pts|serial)(?:\/|$)|tty(?:USB|ACM)\d+$)/.test(part))
+        return execDevDirectory(
+          part,
+          () => this.devices.list(),
+          () => this.ptys.numbers()
+        );
+      if (!inProc(part)) return execDirLink(this.fs, part, g);
+      if (shown && (part === `/proc/${shown}` || part === `/proc/${shown}/fd`)) return undefined;
+      const viewer = g?.cred ?? this.credOf(pid ?? 0);
+      if (part.startsWith('/proc/sys/fs/binfmt_misc/')) binfmts = await this.binfmtLines(viewer);
+      proc ??= new ProcTree(
+        {
+          procList: () => ({ boot: this.boot, processes: this.list(viewer) }),
+          mountList: this.mounts.list.bind(this.mounts),
+          binfmtList: () => binfmts,
+        },
+        shown ?? 0
+      );
+      return proc.directoryLink(part);
+    });
   }
 
   private async ticketFile(req: ChildSpawnRequest, fds: FdTable): Promise<string> {
@@ -2228,9 +2262,10 @@ export class Launcher {
   private async backing(
     asked: string,
     cwd: string,
-    reads: SudoReads
+    reads: SudoReads,
+    pid?: number
   ): Promise<string[] | undefined> {
-    const file = await this.execFile(asked, cwd);
+    const file = await this.execFile(asked, cwd, undefined, pid);
     const { planned } = await this.plan(file, [file], cwd, '', { reads });
     return planned && this.backingOf(planned, file, cwd);
   }
@@ -4615,12 +4650,13 @@ export class Launcher {
       await this.stackFor(tags, base).fs.mkdir(cwd, { recursive: true });
     }
     const asked = argv[0] ?? '';
+    const reserved = asked.split('/').includes('..') ? { pid: this.nextPid++ } : {};
     let file: string;
     try {
-      file = await this.execFile(asked, cwd, guard);
+      file = await this.execFile(asked, cwd, guard, reserved.pid);
     } catch (err) {
       if (codeOf(err) !== 'ENOENT' && codeOf(err) !== 'ENOTDIR') throw err;
-      return { cwd, file: asked, planned: undefined, missingFile: true };
+      return { cwd, file: asked, planned: undefined, missingFile: true, reserved };
     }
     const plan = async () => {
       const found = await this.plan(file, argv, cwd, scope, { reader: credOf(account) });
@@ -4628,7 +4664,7 @@ export class Launcher {
       return found.planned;
     };
     const planned = await plan();
-    return { cwd, file, planned: planned && { ...planned, replan: plan } };
+    return { cwd, file, planned: planned && { ...planned, replan: plan }, reserved };
   }
 
   async openTerminal(argv: string[], options: TerminalOptions): Promise<TerminalSession> {
@@ -4636,7 +4672,7 @@ export class Launcher {
     const missing = cwdMissingOption(options.cwdMissing);
     const { tags } = tagged;
     const { account, tty: ttyGroup } = await this.terminalAccount(options.user);
-    const { cwd, file, planned } = await this.starting(
+    const { cwd, file, planned, reserved } = await this.starting(
       argv,
       options.cwd,
       account,
@@ -4671,6 +4707,7 @@ export class Launcher {
     );
     const report = (message: string) => options.onData(encoder.encode(`${message}\r\n`));
     const handle = await this.launch(planned, {
+      ...reserved,
       env,
       cwd,
       fds,
@@ -4698,7 +4735,7 @@ export class Launcher {
     const missing = cwdMissingOption(options.cwdMissing);
     const { tags } = tagged;
     const account = await this.account(options.user);
-    const { cwd, file, planned, missingFile } = await this.starting(
+    const { cwd, file, planned, missingFile, reserved } = await this.starting(
       argv,
       options.cwd,
       account,
@@ -4736,6 +4773,7 @@ export class Launcher {
       fds,
       report,
       ...group,
+      ...reserved,
       ...this.identity(account, tagged, options.session),
     });
     options.onStarted?.(handle.pid);

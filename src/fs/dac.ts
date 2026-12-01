@@ -16,7 +16,7 @@ import {
 } from './access.ts';
 import { inGroup } from './owners.ts';
 import { type FsStat, type KernelFs, normalizePath, type Perm } from './types.ts';
-import { joinName, parentOf, walkDir } from './walk.ts';
+import { joinName, parentOf } from './walk.ts';
 
 export interface Denial {
   pid: number;
@@ -160,19 +160,19 @@ export function ttyOpenable(g: Guard | undefined, tty: { name?: string; owner?: 
   deny(g, 'open', tty.name ?? '/dev/tty');
 }
 
-export async function execDirectory(fs: KernelFs, dir: string, g?: Guard): Promise<string> {
-  const visit = async (path: string): Promise<string | undefined> => {
-    const st = await fs.lstat(path);
-    if (st.isSymbolicLink) {
-      if (g && !trustedLink(permOf(st), g.links)) deny(g, 'exec', path);
-      return fs.readlink(path);
-    }
-    if (!st.isDirectory) throw refused(path, 'ENOTDIR');
-    if (g && !permits(g.cred, permOf(st), X_OK)) deny(g, 'exec', path);
-    return undefined;
-  };
-  await visit('/');
-  return walkDir(dir, visit);
+export async function execDirLink(
+  fs: KernelFs,
+  path: string,
+  g?: Guard
+): Promise<string | undefined> {
+  const st = await fs.lstat(path);
+  if (st.isSymbolicLink) {
+    if (g && !trustedLink(permOf(st), g.links)) deny(g, 'exec', path);
+    return fs.readlink(path);
+  }
+  if (!st.isDirectory) throw refused(path, 'ENOTDIR');
+  if (g && !permits(g.cred, permOf(st), X_OK)) deny(g, 'exec', path);
+  return undefined;
 }
 
 export async function need(
