@@ -112,12 +112,15 @@ export interface Guard {
   cred: Readonly<Cred>;
   pid: number;
   dac: Dac;
+  start?: string | undefined;
   tag?: string | undefined;
   links?: number | undefined;
 }
 
 function linked(g: Guard, options: AccessOptions): AccessOptions {
-  return g.links === undefined ? options : { ...options, links: g.links };
+  return g.links === undefined && g.start === undefined
+    ? options
+    : { ...options, links: g.links, start: g.start };
 }
 
 export function deny(g: Guard, op: string, path: string, errno = 'EACCES'): void {

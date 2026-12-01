@@ -125,6 +125,88 @@ for (const users of ['off', 'enforce']) {
   });
 }
 
+const CHILDREN = [
+  'import errno, os, stat',
+  "fd = os.open('d', os.O_RDONLY | os.O_DIRECTORY)",
+  "a = f'/proc/self/fd/{fd}'",
+  'def result(f):',
+  '    try: return f()',
+  '    except OSError as e: return errno.errorcode[e.errno]',
+  'def contents(p):',
+  '    with open(p) as f: return f.read().strip()',
+  "print('read', result(lambda: contents(a + '/child')))",
+  "print('own pid', result(lambda: contents(f'/proc/{os.getpid()}/fd/{fd}/s/../child')))",
+  "print('dot', result(lambda: stat.S_ISDIR(os.lstat(a + '/.').st_mode)), result(lambda: os.readlink(a + '/.')))",
+  "print('entries', result(lambda: sorted(os.listdir(a + '/s'))))",
+  "print('walk', result(lambda: contents(a + '/child/../child')))",
+  "print('file', result(lambda: contents(f'/dev/fd/{os.open(\"d/child\", os.O_RDONLY)}/x')))",
+  "print('mkdir', result(lambda: os.mkdir(a + '/new')))",
+  "print('rename', result(lambda: os.rename(a + '/new', a + '/renamed')))",
+  "print('remove', result(lambda: os.rmdir(a + '/renamed')))",
+  "print('resolve', result(lambda: os.path.realpath(a + '/', strict=True)))",
+  "print('chdir', result(lambda: os.chdir(a + '/')))",
+  "print('cwd', result(os.getcwd))",
+  "print('create', result(lambda: os.open(a + '/', os.O_CREAT | os.O_RDONLY)))",
+  "print('name', result(lambda: os.mkdir(a + '/')), result(lambda: os.rmdir(a + '/')), result(lambda: os.unlink(a + '/')), result(lambda: os.rename(a + '/', '/tmp/moved-alias')))",
+  'os.close(fd)',
+  "print('closed', result(lambda: os.stat(a + '/child')))",
+  "os.chdir('..')",
+  "base = os.open('parent/held', os.O_RDONLY | os.O_DIRECTORY)",
+  "held = f'/proc/self/fd/{base}'",
+  "os.chmod('parent', 0o600)",
+  "print('parent search', result(lambda: stat.S_ISDIR(os.stat(held + '/').st_mode)), result(lambda: contents(held + '/inside')), result(lambda: contents('parent/held/inside')))",
+  "os.chmod('parent', 0o700)",
+  "os.chmod('parent/held', 0o600)",
+  "print('held search', result(lambda: contents(held + '/inside')))",
+  'os.close(base)',
+].join('\n');
+
+for (const users of ['off', 'enforce']) {
+  test(`names under a WASIX directory fd alias start at that directory, and a slash does not turn the alias into a removable entry, users ${users} (#1993)`, {
+    timeout: 180_000,
+  }, async (t) => {
+    const { kernel } = await kernelWith(t, users);
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    if (users === 'enforce') await kernel.users.add({ name: 'cone' });
+    const cwd = users === 'enforce' ? '/home/cone' : '/home';
+    const opts = { cwd, ...(users === 'enforce' && { user: 'cone' }) };
+    const made = await kernel.run(
+      [
+        'bash',
+        '-c',
+        'mkdir -p d/s parent/held && echo ok > d/child && touch d/s/mark && echo held > parent/held/inside',
+      ],
+      opts
+    );
+    assert.equal(made.status, 0, made.stderr);
+    const r = await kernel.run(['python3', '-c', CHILDREN], opts);
+    assert.deepEqual(
+      r.stdout.trim().split('\n'),
+      [
+        'read ok',
+        'own pid ok',
+        'dot True EINVAL',
+        "entries ['mark']",
+        'walk ENOTDIR',
+        'file ENOTDIR',
+        'mkdir None',
+        'rename None',
+        'remove None',
+        `resolve ${cwd}/d`,
+        'chdir None',
+        `cwd ${cwd}/d`,
+        'create EISDIR',
+        'name EEXIST ENOTDIR ENOTDIR EXDEV',
+        'closed ENOENT',
+        `parent search True held ${users === 'off' ? 'held' : 'EACCES'}`,
+        `held search ${users === 'off' ? 'held' : 'EACCES'}`,
+      ],
+      r.stderr
+    );
+    assert.equal(r.status, 0, r.stderr);
+  });
+}
+
 const OWN = [
   'import errno, os, stat',
   'def t(label, fn):',

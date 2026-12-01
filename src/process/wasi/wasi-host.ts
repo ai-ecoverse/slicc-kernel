@@ -158,6 +158,14 @@ const SIGINFO_BYTES = 24;
 
 const FD_ALIAS =
   /^\/(?:dev\/(stdin|stdout|stderr)|dev\/fd\/(\d+)|proc\/(self|[1-9]\d*)\/fd\/(\d+))$/;
+const METADATA_PATHS = {
+  path_chown: 1,
+  path_filestat_owner: 2,
+  path_owner: 1,
+  path_mode: 1,
+  path_access: 1,
+  path_chmod: 1,
+};
 const STDIO_FDS: Readonly<Record<string, number>> = { stdin: 0, stdout: 1, stderr: 2 };
 
 interface FdRef {
@@ -319,6 +327,7 @@ export class WasiHost {
     this.o = { ...o, kernel: { sys, call } };
     this.startCwd = o.cwd;
     this.fds = new WasiFds(this.o.kernel, o.fs);
+    this.fds.descendAlias = (path, suffix, kind) => this.descendAlias(path, suffix, kind);
     if (o.held) this.fds.held = o.held;
     this.creds = new CredCache(
       () => this.o.kernel.call({ op: 'proc-cred' }) as Cred,
@@ -383,6 +392,87 @@ export class WasiHost {
     return real;
   }
 
+  private withAlias<T>(dirfd: number, raw: string, run: () => T): T {
+    const fs = this.o.fs;
+    if (!fs.owners || !fs.fromDirectory) return run();
+    const at = raw.startsWith('/') ? raw : `${this.fds.dir(dirfd).path}/${raw}`;
+    const path = this.fds.aliasChild(at)?.path ?? normalize(at);
+    const alias = this.fdAlias(path);
+    if (!alias) return run();
+    let e: WasiEntry;
+    try {
+      e = this.fds.get(alias.fd);
+    } catch {
+      throw new WasiError('ENOENT');
+    }
+    if (e.type !== 'dir' || e.preopen !== undefined) return run();
+    const held = this.routedEntry;
+    this.routedEntry = { fd: alias.fd, entry: e };
+    const relative = fs.fromDirectory({ fd: alias.fd, root: e.path });
+    this.o.fs = relative;
+    try {
+      return this.fds.withDirectory(relative, run);
+    } finally {
+      this.o.fs = fs;
+      this.routedEntry = held;
+    }
+  }
+
+  private routedEntry?: { fd: number; entry: WasiEntry };
+  private spelling?: { p: number; l: number; raw: string };
+
+  private pathString(p: number, l: number): string {
+    const read = this.spelling;
+    return read && read.p === p && read.l === l ? read.raw : this.mem.string(p, l);
+  }
+
+  private routedImports(
+    table: Record<string, WasiFunction>,
+    paths: Record<string, number>
+  ): Record<string, WasiFunction> {
+    for (const [name, offset] of Object.entries(paths)) {
+      const fn = table[name] as WasiFunction;
+      table[name] = (...args: never[]) => {
+        const dir = args[0] as number;
+        const p = args[offset] as number;
+        const l = args[offset + 1] as number;
+        if (
+          !this.o.fs.owners ||
+          !this.o.fs.fromDirectory ||
+          (name === 'path_filestat_set_times' && (Number(args[6]) & TIMES) === 0)
+        )
+          return fn(...args);
+        const saved = this.spelling;
+        const raw = this.mem.string(p, l);
+        this.spelling = { p, l, raw };
+        try {
+          return this.withAlias(dir, raw, () => fn(...args));
+        } finally {
+          this.spelling = saved;
+        }
+      };
+    }
+    return table;
+  }
+
+  private descendAlias(path: string, suffix: string, kind?: SearchKind): string | undefined {
+    const alias = this.fdAlias(path);
+    if (!alias) return undefined;
+    const dir = this.refPath(this.aliasDir(alias.fd));
+    const joined = `${dir}/${suffix}`;
+    return joined.split('/').includes('..')
+      ? physical(this.o.fs, joined, false, kind)
+      : normalize(joined);
+  }
+
+  private entryAlias(path: string, raw: string, errno: string): void {
+    const alias = slashed(raw) && !dotted(raw) && this.fdAlias(path);
+    if (alias) {
+      this.openFd(alias.fd);
+      throw new WasiError(errno);
+    }
+  }
+
   private ref(fd: number, captured?: WasiEntry): FdRef {
     const entry = captured ?? this.fds.get(fd);
     const kind = entry.type === 'kernel' ? this.fds.kind(fd, entry) : undefined;
@@ -404,7 +494,7 @@ export class WasiHost {
   private aliasDir(fd: number): FdRef {
     let e: WasiEntry;
     try {
-      e = this.fds.get(fd);
+      e = this.routedEntry?.fd === fd ? this.routedEntry.entry : this.fds.get(fd);
     } catch {
       throw new WasiError('ENOENT');
     }
@@ -461,6 +551,11 @@ export class WasiHost {
   }
 
   creating(dirfd: number, raw: string, exclusive = false): never {
+    const alias = this.fdAlias(this.fds.resolve(dirfd, raw));
+    if (alias && !dotted(raw)) {
+      this.aliasDir(alias.fd);
+      throw new WasiError('EISDIR');
+    }
     return this.createsIn(this.lookup(dirfd, dirOf(raw)), exclusive && dotted(raw));
   }
 
@@ -540,7 +635,7 @@ export class WasiHost {
 
   sliccFsImports(): Record<string, WasiFunction> {
     const { mem, fds } = this;
-    const at = (dirfd: number, p: number, l: number) => this.nodeAt(dirfd, mem.string(p, l));
+    const at = (dirfd: number, p: number, l: number) => this.nodeAt(dirfd, this.pathString(p, l));
     const target = (path: string, flags: number): string => {
       if (flags & AT_SYMLINK_NOFOLLOW && this.o.fs.lstat(path).isSymbolicLink) {
         throw new WasiError('ENOTSUP');
@@ -616,7 +711,7 @@ export class WasiHost {
       const fileMode = (st: SyncFsBridgeStat) => (st.isFifo ? S_IFIFO : 0) | modeOf(st);
       return this.viaDev(path, follow, () => fileMode(this.statOf(path, follow)), pathMode);
     };
-    return wrap({
+    const table: Record<string, WasiFunction> = {
       fd_chown: (fd: number, uid: number, gid: number) => void this.fdChown(this.ref(fd), uid, gid),
       path_chown: (
         dirfd: number,
@@ -660,7 +755,7 @@ export class WasiHost {
       },
       path_access: (dirfd: number, p: number, l: number, amode: number, flags: number) => {
         const kind = flags & AT_EACCESS ? 'eaccess' : 'access';
-        const path = this.lookup(dirfd, mem.string(p, l), kind);
+        const path = this.lookup(dirfd, this.pathString(p, l), kind);
         const nofollow = (flags & AT_SYMLINK_NOFOLLOW) !== 0;
         if (this.synthetic(path)) {
           if (this.o.fs.owners && amode & 1) throw new WasiError('EACCES');
@@ -709,7 +804,8 @@ export class WasiHost {
         const mode = pathMode(path, (flags & AT_SYMLINK_NOFOLLOW) === 0);
         mem.view().setUint32(out, mode, true);
       },
-    });
+    };
+    return wrap(this.routedImports(table, METADATA_PATHS));
   }
 
   private fdChown(ref: FdRef, uid: number, gid: number): void {
@@ -1001,7 +1097,15 @@ export class WasiHost {
       ...this.processImports(),
       ...this.ioImports(),
       ...this.statImports(),
-      ...this.pathImports(),
+      ...this.routedImports(this.pathImports(), {
+        path_open: 2,
+        path_filestat_get: 2,
+        path_filestat_set_times: 2,
+        path_create_directory: 1,
+        path_remove_directory: 1,
+        path_unlink_file: 1,
+        path_readlink: 1,
+      }),
       ...this.socketImports(),
       poll_oneoff: (inPtr: number, outPtr: number, n: number, nevents: number) =>
         this.poll(inPtr, outPtr, n, nevents),
@@ -1123,10 +1227,17 @@ export class WasiHost {
     };
   }
 
+  private madeName(dirfd: number, raw: string, source?: () => unknown): string {
+    const path = this.fds.resolve(dirfd, raw);
+    if (!dotted(raw) && !slashed(raw)) return path;
+    source?.();
+    return this.slashedName(this.undotted(path, raw, 'EEXIST'));
+  }
+
   private pathImports(): Record<string, WasiFunction> {
     const { mem, fds, o } = this;
     const at = (dirfd: number, p: number, l: number) => this.lookup(dirfd, mem.string(p, l));
-    const str = (dirfd: number, p: number, l: number) => fds.written(dirfd, mem.string(p, l));
+    const str = (dirfd: number, p: number, l: number) => fds.written(dirfd, this.pathString(p, l));
     const named = (
       dirfd: number,
       p: number,
@@ -1137,13 +1248,6 @@ export class WasiHost {
       const path = fds.resolve(dirfd, raw);
       const [dot, dotdot] = dots;
       return [dot === undefined ? path : this.undotted(path, raw, dot, dotdot), slashed(raw), raw];
-    };
-    const made = (dirfd: number, p: number, l: number, source?: () => unknown): string => {
-      const raw = str(dirfd, p, l);
-      const path = fds.resolve(dirfd, raw);
-      if (!dotted(raw) && !slashed(raw)) return path;
-      source?.();
-      return this.slashedName(this.undotted(path, raw, 'EEXIST'));
     };
     return {
       path_open: (
@@ -1184,10 +1288,13 @@ export class WasiHost {
       },
       path_filestat_get: (dirfd: number, lookup: number, p: number, l: number, out: number) => {
         try {
-          this.writeFilestat(out, this.pathFilestat(this.nodeAt(dirfd, mem.string(p, l)), lookup));
+          this.writeFilestat(
+            out,
+            this.pathFilestat(this.nodeAt(dirfd, this.pathString(p, l)), lookup)
+          );
         } catch (err) {
           if ((err as { code?: string }).code !== 'ENOENT') throw err;
-          const raw = mem.string(p, l);
+          const raw = this.pathString(p, l);
           const joined = raw.startsWith('/') ? raw : `${fds.dir(dirfd).path}/${raw}`;
           const resolved = this.resolveForDev(joined, (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0);
           if (!resolved) throw err;
@@ -1204,21 +1311,26 @@ export class WasiHost {
         flags: number
       ) => {
         if (o.fs.owners && (flags & TIMES) === 0) return;
-        const path = this.nodeAt(dirfd, mem.string(p, l));
+        const path = this.nodeAt(dirfd, this.pathString(p, l));
         if (typeof path !== 'string') return void this.fdTimes(path, atim, mtim, flags);
         fds.flushPath(path);
         this.setTimes(path, atim, mtim, flags, (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0);
       },
       path_create_directory: (dirfd: number, p: number, l: number) => {
-        const [path] = named(dirfd, p, l, 'EEXIST');
+        const [path, , raw] = named(dirfd, p, l, 'EEXIST');
+        this.entryAlias(path, raw, 'EEXIST');
         if (o.fs.exists(path)) throw new WasiError('EEXIST');
         o.fs.mkdir(path);
         this.created(path, 0o777);
       },
-      path_remove_directory: (dirfd: number, p: number, l: number) =>
-        void o.fs.rmdir(named(dirfd, p, l, 'EINVAL', 'ENOTEMPTY')[0]),
+      path_remove_directory: (dirfd: number, p: number, l: number) => {
+        const [path, , raw] = named(dirfd, p, l, 'EINVAL', 'ENOTEMPTY');
+        this.entryAlias(path, raw, 'ENOTDIR');
+        o.fs.rmdir(path);
+      },
       path_unlink_file: (dirfd: number, p: number, l: number) => {
-        const [path, dir] = named(dirfd, p, l, 'EISDIR');
+        const [path, dir, raw] = named(dirfd, p, l, 'EISDIR');
+        this.entryAlias(path, raw, 'ENOTDIR');
         if (inDevTree(path)) return void o.fs.unlink(path);
         const st = o.fs.lstat(path);
         if (st.isDirectory) throw new WasiError('EISDIR');
@@ -1231,6 +1343,8 @@ export class WasiHost {
       path_rename: (fd: number, p: number, l: number, fd2: number, p2: number, l2: number) => {
         const [from, fromDir, fromRaw] = named(fd, p, l);
         const [to, toDir, toRaw] = named(fd2, p2, l2);
+        if (!to.startsWith('/proc/')) this.entryAlias(from, fromRaw, 'EXDEV');
+        if (!from.startsWith('/proc/')) this.entryAlias(to, toRaw, 'EXDEV');
         if (dotted(fromRaw) || dotted(toRaw)) {
           this.parentsOf(fd, from, fromRaw);
           this.parentsOf(fd2, to, toRaw);
@@ -1246,7 +1360,7 @@ export class WasiHost {
       },
       path_symlink: (tp: number, tl: number, dirfd: number, p: number, l: number) => {
         if (tl === 0) throw new WasiError('ENOENT');
-        const path = made(dirfd, p, l);
+        const path = this.madeName(dirfd, str(dirfd, p, l));
         o.fs.symlink(mem.string(tp, tl), path);
       },
       path_readlink: (
@@ -1257,7 +1371,7 @@ export class WasiHost {
         len: number,
         used: number
       ) => {
-        const path = this.nodeAt(dirfd, mem.string(p, l));
+        const path = this.nodeAt(dirfd, this.pathString(p, l));
         if (typeof path !== 'string') throw new WasiError('EINVAL');
         const alias = this.fdAlias(path);
         const target = new TextEncoder().encode(alias ? this.fdTarget(alias) : o.fs.readlink(path));
@@ -1277,7 +1391,9 @@ export class WasiHost {
       ) => {
         const from = at(fd, p, l);
         const follow = (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0;
-        const to = made(fd2, p2, l2, () => (follow ? o.fs.stat(from) : o.fs.lstat(from)));
+        const to = this.madeName(fd2, str(fd2, p2, l2), () =>
+          follow ? o.fs.stat(from) : o.fs.lstat(from)
+        );
         const source = follow ? physicalPath(o.fs, from) : from;
         fds.flushPath(from);
         if (source !== from) fds.flushPath(source);

@@ -371,7 +371,7 @@ export function guardOf(entry: SyncFsTokenEntry): Guard | undefined {
   const cred = entry.dac && entry.cred?.();
   if (!cred || !entry.dac) return undefined;
   const links = entry.links === undefined ? {} : { links: entry.links };
-  return { fs: entry.fs, cred, pid: entry.pid ?? 0, dac: entry.dac, ...links };
+  return { fs: entry.fs, cred, pid: entry.pid ?? 0, dac: entry.dac, start: entry.start, ...links };
 }
 
 const FOLLOWING = new Set<SyncFsOp>(['exists', 'stat', 'chown', 'statfs']);
@@ -380,7 +380,7 @@ const NOT_FOLLOWING = new Set<SyncFsOp>(['lstat', 'readlink', 'lchown']);
 
 async function walkSafe(g: Guard, path: string, follow: boolean): Promise<string> {
   try {
-    const walked = await walk(g.fs, g.cred, path, follow, g.links);
+    const walked = await walk(g.fs, g.cred, path, follow, g.links, g.start);
     return walked.path;
   } catch {
     return path;
@@ -824,8 +824,20 @@ export function staleFdCount(): number {
 
 export async function dispatchSyncFs(req: SyncFsRequest): Promise<SyncFsResult> {
   served++;
-  const entry = resolveSyncFsToken(req.token);
+  let entry = resolveSyncFsToken(req.token);
   if (!entry) return { ok: false, errno: 'EACCES', message: 'sync-fs: unknown or revoked token' };
+  if (req.directory) {
+    try {
+      const root = await entry.directoryPath?.(req.directory.fd);
+      if (root !== undefined && root === req.directory.root) entry = { ...entry, start: root };
+    } catch (err) {
+      return toErrno(err);
+    }
+  }
+  return serveRequest(entry, req);
+}
+
+async function serveRequest(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<SyncFsResult> {
   if (req.identity && req.op === 'create') return created(entry, req);
   if (!req.identity || !IDENTITY_OPS.has(req.op))
     return devsOf(entry, req, await dispatchOne(entry, req));

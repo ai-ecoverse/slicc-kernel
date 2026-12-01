@@ -96,7 +96,17 @@ export class WasiFds {
   private readonly ids = new Map<FileBuffer, string>();
 
   private readonly kernel: WasiKernel;
-  private readonly fs: SyncFsPosixBridge;
+  private fs: SyncFsPosixBridge;
+
+  withDirectory<T>(fs: SyncFsPosixBridge, run: () => T): T {
+    const saved = this.fs;
+    this.fs = fs;
+    try {
+      return run();
+    } finally {
+      this.fs = saved;
+    }
+  }
   private renamesSeen: number;
   constructor(kernel: WasiKernel, fs: SyncFsPosixBridge) {
     this.kernel = kernel;
@@ -817,10 +827,34 @@ export class WasiFds {
     return this.joined(`${dir.path}/${path}`, kind);
   }
 
+  descendAlias?: (path: string, suffix: string, kind?: SearchKind) => string | undefined;
+
   private joined(joined: string, kind?: SearchKind): string {
+    const child = this.aliasChild(joined, kind);
+    if (child && this.descendAlias) {
+      const resolved = this.descendAlias(child.path, child.suffix, kind);
+      if (resolved !== undefined) return resolved;
+    }
     return joined.split('/').includes('..')
       ? physical(this.fs, joined, false, kind)
       : normalize(joined);
+  }
+
+  aliasChild(joined: string, kind?: SearchKind): { path: string; suffix: string } | undefined {
+    if (joined.includes('/fd/') || joined.includes('/std')) {
+      const m =
+        /^(.*?\/(?:dev\/(?:fd\/\d+|stdin|stdout|stderr)|proc\/(?:self|[1-9]\d*)\/fd\/\d+))\/(.+)$/.exec(
+          joined
+        );
+      if (m?.[2]?.split('/').some((s) => s !== '' && s !== '.')) {
+        const prefix = m[1] as string;
+        const path = prefix.split('/').includes('..')
+          ? physical(this.fs, prefix, false, kind)
+          : normalize(prefix);
+        return { path, suffix: m[2] };
+      }
+    }
+    return undefined;
   }
 
   private openKernelDevice(

@@ -30,6 +30,7 @@ import {
 import { normalize, SHARED_TTL_MS } from './wasi-files.ts';
 
 export interface ProcSource {
+  fdList?(): number[];
   procList(): ProcessListing;
   mountList(): MountLine[];
   binfmtList?(): BinfmtLine[];
@@ -111,9 +112,14 @@ export class ProcTree {
     if (!/^[1-9]\d*$/.test(top) || !this.alive(Number(top))) return undefined;
     if (leaf === 'task') return this.task(Number(top), rest);
     if (rest.length > 0) return undefined;
+    const ownFds = Number(top) === this.pid && this.source.fdList;
+    if (leaf === 'fd' && ownFds) return { kind: 'dir', names: () => ownFds().map(String) };
     if (leaf === undefined) {
       const exe = () => (this.info(Number(top))?.exe === undefined ? [] : ['exe']);
-      return { kind: 'dir', names: () => [...PID_NAMES, ...exe(), 'task'] };
+      return {
+        kind: 'dir',
+        names: () => [...PID_NAMES, ...exe(), ...(ownFds ? ['fd'] : []), 'task'],
+      };
     }
     if (leaf === 'exe') return this.exe(Number(top));
     if (!PID_NAMES.includes(leaf)) return undefined;

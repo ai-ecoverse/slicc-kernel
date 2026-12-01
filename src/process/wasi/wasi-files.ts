@@ -953,6 +953,7 @@ export function cachingBridge(
   };
   const entry = (p: string) => [p, p.slice(0, p.lastIndexOf('/')) || '/'];
   return {
+    ...(bridge.fromDirectory ? { fromDirectory: bridge.fromDirectory.bind(bridge) } : {}),
     ...(bridge.changes ? { changes: bridge.changes } : {}),
     ...(bridge.renames ? { renames: bridge.renames.bind(bridge) } : {}),
     readFile: (p) => bridge.readFile(p),

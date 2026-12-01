@@ -2107,6 +2107,14 @@ export class WasmProcess {
     );
   }
 
+  async directoryPath(fd: number): Promise<string | undefined> {
+    const held = directories.get(this.fds.get(fd));
+    if (!held) return undefined;
+    const st = await this.heldStat({ path: held.path }).catch(() => undefined);
+    if (!st?.isDirectory || identityKey(st, held.path) !== held.id) return undefined;
+    return held.path;
+  }
+
   private async searchDir(fd: number): Promise<string | null> {
     const held = directories.get(this.fds.get(fd));
     const g = this.guarded();
