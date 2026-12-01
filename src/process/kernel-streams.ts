@@ -296,6 +296,7 @@ export interface ProcessStream {
 }
 
 export interface ProcessFs extends EmscriptenFsForHook {
+  sliccPid?: number;
   streams: (ProcessStream | null | undefined)[];
   getStream(fd: number): ProcessStream | null;
   open(path: string, flags: number, mode?: number): ProcessStream;
