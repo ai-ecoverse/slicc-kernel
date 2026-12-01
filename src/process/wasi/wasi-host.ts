@@ -481,28 +481,56 @@ export class WasiHost {
     return this.createsIn(this.lookup(dirfd, dirOf(raw)), exclusive && dotted(raw));
   }
 
+  private writableParent(path: string, entry: SyncFsBridgeStat | null): void {
+    const fs = this.o.fs;
+    const parent = parentOf(path);
+    const dir = fs.stat(parent);
+    if (!dir.isDirectory) throw new WasiError('ENOTDIR');
+    if (!fs.owners) return;
+    fs.access?.(parent, W_OK | X_OK, 'eaccess');
+    if (
+      entry &&
+      !sticky(
+        this.creds.get(),
+        { uid: dir.uid ?? 0, gid: dir.gid ?? 0, mode: dir.mode ?? 0 },
+        { uid: entry.uid ?? 0, gid: entry.gid ?? 0 }
+      )
+    )
+      throw new WasiError('EPERM');
+  }
+
   private removeDirectory(path: string): void {
     const fs = this.o.fs;
+    const alias = this.fdAlias(path);
+    if (alias && !alias.stdio) {
+      this.openFd(alias.fd);
+      throw new WasiError('ENOTDIR');
+    }
+    if (path === '/proc') throw new WasiError('EBUSY');
     if (!inDevTree(path)) {
       const entry = fs.lstat(path);
       if (this.fds.preopened(path, entry)) {
-        if (fs.owners) {
-          const parent = parentOf(path);
-          fs.access?.(parent, W_OK | X_OK, 'eaccess');
-          const dir = fs.stat(parent);
-          if (
-            !sticky(
-              this.creds.get(),
-              { uid: dir.uid ?? 0, gid: dir.gid ?? 0, mode: dir.mode ?? 0 },
-              { uid: entry.uid ?? 0, gid: entry.gid ?? 0 }
-            )
-          )
-            throw new WasiError('EPERM');
-        }
+        this.writableParent(path, entry);
         throw new WasiError('EBUSY');
       }
     }
     fs.rmdir(path);
+  }
+
+  private samePreopen(from: string, to: string): boolean {
+    const source = this.o.fs.lstat(from);
+    const dest = this.lstatOrNull(to);
+    if (!this.fds.preopened(from, source) && !(dest && this.fds.preopened(to, dest))) return false;
+    if (
+      from === to ||
+      (source.ino !== undefined && source.ino === dest?.ino && source.dev === dest.dev)
+    )
+      return true;
+    this.writableParent(from, source);
+    this.writableParent(to, dest);
+    if (dest && source.isDirectory !== dest.isDirectory)
+      throw new WasiError(source.isDirectory ? 'ENOTDIR' : 'EISDIR');
+    throw new WasiError('EBUSY');
   }
 
   private createsIn(dir: string, there = false): never {
@@ -1278,6 +1306,7 @@ export class WasiHost {
           throw new WasiError('EBUSY');
         }
         if ((fromDir || toDir) && !o.fs.lstat(from).isDirectory) throw new WasiError('ENOTDIR');
+        if (this.samePreopen(from, to)) return;
         fds.flushPath(from);
         const replaced = fds.holdsUnder(to) ? linkedElsewhere(o.fs, to) : undefined;
         if (replaced === undefined) fds.replacing(to);
