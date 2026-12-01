@@ -64,6 +64,39 @@ test('a command entry reads as its program: the script, or the wasm, with its si
   );
 });
 
+test('exists returns false when a command link crosses a missing or non-directory component before ..', async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasm-coreutils');
+  const pkg = '/node_modules/probe';
+  await kernel.writeFile(
+    `${pkg}/package.json`,
+    JSON.stringify({
+      name: 'probe',
+      slicc: { commands: { probe: { abi: 'js', module: 'probe.mjs' } } },
+    })
+  );
+  await kernel.writeFile(
+    `${pkg}/probe.mjs`,
+    `export default async function main(ctx) {
+    for (const path of ctx.argv.slice(1)) await ctx.write(1, [path, await ctx.fs.exists(path), ctx.sync.fs.exists(path)].join(' ') + '\\n');
+  }`
+  );
+  await kernel.writeFile('/work/x', 'fixture');
+  for (const [name, target] of [
+    ['missing-link', 'missing/../x'],
+    ['file-link', 'x/../x'],
+    ['catalog', '/usr/bin/probe'],
+  ]) {
+    const result = await kernel.run(['ln', '-s', target, name], { cwd: '/work' });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  assert.deepEqual(
+    await kernel.run(['probe', 'missing-link', 'file-link', 'x', 'catalog'], { cwd: '/work' }),
+    ok('missing-link false false\nfile-link false false\nx true true\ncatalog true true\n')
+  );
+});
+
 test('under enforce, a user command entry is read as the user: a target the user cannot read is EACCES and shows size 0 (#762)', async (t) => {
   const { kernel, bash } = await booted(t);
   await kernel.users.add({ name: 'cone' });

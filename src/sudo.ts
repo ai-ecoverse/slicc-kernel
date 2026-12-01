@@ -1,7 +1,9 @@
 import { access, X_OK } from './fs/access.ts';
 import { storedSize } from './fs/limits.ts';
+import { physicalPathAsync } from './fs/physical-path.ts';
 import type { FsStat, KernelFs, UsersMode } from './fs/types.ts';
 import { normalizePath } from './fs/types.ts';
+import { askedPath } from './fs/walk.ts';
 import type { Cred } from './kernel/cred.ts';
 import { TICKET_ENV } from './kernel/exec-ticket.ts';
 import { tagFields } from './kernel/sealed.ts';
@@ -843,13 +845,14 @@ export class Sudo {
 
   async real(file: string): Promise<string> {
     const { fs } = this.o;
+    if (file.split('/').includes('..')) return physicalPathAsync(fs, file, true);
     return (await fs.realpath?.(file, true).catch(() => file)) ?? file;
   }
 
   async moved({ routes }: SudoFiles, loading = false): Promise<string | undefined> {
     for (const [asked, approved] of Object.entries(routes)) {
-      const real = await this.real(asked);
-      if (real !== approved) return loading ? real : approved;
+      const real = await this.real(asked).catch(() => undefined);
+      if (real !== approved) return loading ? (real ?? asked) : approved;
     }
     return undefined;
   }
@@ -909,12 +912,16 @@ export class Sudo {
   ): Promise<{ path: string; asked: string } | undefined> {
     const fs = this.o.planFs?.(reads) ?? this.o.fs;
     const candidates = word.includes('/')
-      ? [fs.resolvePath(cwd, word)]
+      ? [askedPath(cwd, word)]
       : SECURE_PATH.split(':').map((dir) => `${dir}/${word}`);
-    for (const path of candidates) {
+    for (const asked of candidates) {
+      const path = asked.split('/').includes('..')
+        ? await physicalPathAsync(fs, asked, true).catch(() => undefined)
+        : asked;
+      if (path === undefined) continue;
       const st = await fs.stat(path).catch(() => undefined);
       if (!st?.isFile || (st.mode & 0o111) === 0) continue;
-      return { path: await this.real(path), asked: path };
+      return { path: await this.real(path), asked };
     }
     return undefined;
   }
