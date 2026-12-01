@@ -492,11 +492,16 @@ export class FdTable {
     return file.release();
   }
 
-  fork(): FdTable {
+  copyFiles(): FdTable {
     const child = new FdTable();
     for (const [fd, file] of this.fds) child.fds.set(fd, file.retain());
     for (const fd of this.cloexec) child.cloexec.add(fd);
     for (const [fd, flags] of this.status) child.status.set(fd, flags);
+    return child;
+  }
+
+  fork(): FdTable {
+    const child = this.copyFiles();
     child.handles = this.handles?.fork();
     return child;
   }
