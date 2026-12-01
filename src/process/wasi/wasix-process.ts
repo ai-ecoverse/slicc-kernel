@@ -1,7 +1,8 @@
-import type { SearchPath } from '../../fs/limits.ts';
+import { longParent, PATH_MAX } from '../../fs/limits.ts';
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
 import type { FdInfo } from '../../kernel/process.ts';
-import { dotted, slashed, WasiError } from './wasi-files.ts';
+import { OFLAGS } from './wasi-abi.ts';
+import { WasiError } from './wasi-files.ts';
 import { type SpawnDirectory, WasiExit, type WasiHost } from './wasi-host.ts';
 import type { AsyncifyDriver, WasiForkState } from './wasix-fork.ts';
 
@@ -10,7 +11,7 @@ export interface SpawnFdOp {
   fd: number;
   srcFd: number;
   path: string;
-  tooLong: boolean;
+  pathLength: number;
   oflags: number;
   rightsWrite: boolean;
   append: boolean;
@@ -21,7 +22,8 @@ export interface ChildRequest {
   argv: string[];
 
   env?: Record<string, string>;
-  search: SearchPath | false;
+  pathLength: number;
+  search: string | false;
   ops?: readonly SpawnFdOp[];
 }
 
@@ -39,12 +41,14 @@ function from(cwd: string, path: string): string {
   return path.startsWith('/') ? path : `${cwd}/${path}`;
 }
 
+function checkActionPath(op: SpawnFdOp): void {
+  if (op.pathLength >= PATH_MAX) throw new WasiError('ENAMETOOLONG');
+  if (!op.path) throw new WasiError('ENOENT');
+}
+
 const O_WRONLY = 0o1;
 const O_RDWR = 0o2;
 const O_APPEND = 0o2000;
-const OFLAG_CREAT = 1;
-const OFLAG_EXCL = 4;
-const OFLAG_TRUNC = 8;
 const JOIN_NON_BLOCKING = 1;
 const JOIN_WAKE_STOPPED = 2;
 const JOIN_STOPPED = 3;
@@ -71,9 +75,21 @@ export class WasixProcess {
     return { ...this.host.o.env, PWD: this.host.workingDir() };
   }
 
-  private located(req: ChildRequest, cwd: string): { file: string; search: SearchPath | false } {
+  private componentLimit(path: string, cwd: SpawnDirectory): void {
+    const prefix = longParent(path);
+    if (prefix === undefined) return;
+    this.host.lookup(3, from(this.fromDir(cwd, prefix), prefix + '.'));
+    throw new WasiError('ENAMETOOLONG');
+  }
+
+  private located(
+    req: ChildRequest,
+    cwd: SpawnDirectory
+  ): { file: string; search: string | false } {
+    if (req.pathLength >= PATH_MAX) throw new WasiError('ENAMETOOLONG');
+    this.componentLimit(req.name, cwd);
     if (req.name === '') throw new WasiError('ENOENT');
-    const file = req.name.includes('/') ? this.host.lookup(3, from(cwd, req.name)) : req.name;
+    const file = req.name.includes('/') ? this.host.lookup(3, from(cwd.path, req.name)) : req.name;
     return { file, search: req.search };
   }
 
@@ -92,7 +108,10 @@ export class WasixProcess {
     let cwd: SpawnDirectory = { path: this.host.workingDir() };
     try {
       for (const op of ops) {
-        if (op.tooLong) throw new WasiError('ENAMETOOLONG');
+        if (op.cmd === 'chdir' || op.cmd === 'open') {
+          checkActionPath(op);
+          this.componentLimit(op.path, cwd);
+        }
         if (op.cmd === 'chdir' || op.cmd === 'fchdir') {
           const next =
             op.cmd === 'fchdir'
@@ -161,20 +180,19 @@ export class WasixProcess {
   }
 
   private openFor(op: SpawnFdOp, cwd: string): number | undefined {
-    const create = (op.oflags & OFLAG_CREAT) !== 0;
-    if (create && (slashed(op.path) || dotted(op.path))) {
-      this.host.creating(3, from(cwd, op.path), (op.oflags & OFLAG_EXCL) !== 0);
-    }
-    const path = this.host.lookup(3, from(cwd, op.path));
+    const create = (op.oflags & OFLAGS.CREAT) !== 0;
+    const exclusive = create && (op.oflags & OFLAGS.EXCL) !== 0;
+    const directory = (op.oflags & OFLAGS.DIRECTORY) !== 0;
+    const truncate = (op.oflags & OFLAGS.TRUNC) !== 0;
+    const path = this.host.spawnOpenPath(from(cwd, op.path), op.oflags, op.rightsWrite);
     if (path === '/dev/null') return undefined;
-    if (!create && !this.host.o.fs.exists(path)) {
-      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-    }
     const flags = (op.rightsWrite ? O_RDWR : 0) | (op.append ? O_APPEND : 0);
 
     return this.host.o.kernel.sys.openVfs(path, op.rightsWrite ? flags || O_WRONLY : 0, 0, {
       ...(create ? { create } : {}),
-      ...(op.oflags & OFLAG_TRUNC ? { truncate: true } : {}),
+      ...(exclusive ? { exclusive } : {}),
+      ...(directory ? { directory } : {}),
+      ...(truncate ? { truncate } : {}),
     });
   }
 
@@ -185,7 +203,7 @@ export class WasixProcess {
     try {
       const spawn = {
         op: 'proc-spawn' as const,
-        ...this.located(req, cwd.path),
+        ...this.located(req, cwd),
         argv: req.argv.length > 0 ? req.argv : [req.name],
         env: req.env ?? this.environment(),
         cwd: cwd.path,

@@ -196,6 +196,8 @@ export interface ProcessSys {
       orphan?: boolean;
       truncate?: boolean;
       create?: boolean;
+      exclusive?: boolean;
+      directory?: boolean;
       created?: boolean;
       pin?: { version: string; size: number };
       handle?: number;

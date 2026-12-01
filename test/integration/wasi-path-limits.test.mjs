@@ -3,13 +3,15 @@ import { test } from 'node:test';
 import wabtInit from 'wabt';
 import { createNodeKernel } from '../../dist/node.js';
 
-test('WASI path lookup counts raw bytes before decoding or normalizing (#2035)', async (t) => {
+test('WASI path lookup counts the stored UTF-8 spelling before normalization (#2035)', async (t) => {
   const kernel = await createNodeKernel({ users: 'off' });
   t.after(() => kernel.terminate());
   const wasm = await wabtInit();
   const statuses = [];
   for (const [name, bytes] of [
-    ['max-name', Buffer.alloc(255, 0xff)],
+    ['max-name', Buffer.alloc(85, 0xff)],
+    ['long-invalid-name', Buffer.alloc(86, 0xff)],
+    ['missing-parent', Buffer.from(`/absent/${'x'.repeat(256)}`)],
     ['long-name', Buffer.from('é'.repeat(128))],
     ['long-parent', Buffer.from(`${'x'.repeat(256)}/../tmp`)],
     ['max-path', Buffer.alloc(4095, 47)],
@@ -33,5 +35,5 @@ test('WASI path lookup counts raw bytes before decoding or normalizing (#2035)',
     );
     statuses.push((await kernel.run([name], { cwd: '/' })).status);
   }
-  assert.deepEqual(statuses, [44, 37, 37, 0, 37]);
+  assert.deepEqual(statuses, [44, 37, 44, 37, 37, 0, 37]);
 });

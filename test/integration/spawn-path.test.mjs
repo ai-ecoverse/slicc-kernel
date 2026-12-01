@@ -538,6 +538,19 @@ for size in (4095, 4096):
     directory = '/' * (size - len(suffix)) + 'usr/bin'
     spawn('candidate' + str(size), 'true', directory)
 spawn('first', 'true', '/usr/bin:' + 'a' * 256)
+spawn('prefix missing', 'true', '/missing/' + 'a' * 256 + ':/usr/bin')
+os.mkdir('/tmp/roundtrip')
+os.chdir('/tmp/roundtrip')
+os.mkdir(bytes([255]) * 85)
+name, = os.listdir(b'.')
+print('stored', len(name), os.path.isdir(name))
+os.rmdir(name)
+try:
+    os.mkdir(bytes([255]) * 86)
+except OSError as e:
+    print('create', errno.errorcode[e.errno])
+os.mkdir(bytes.fromhex('efbbbf') + b'x')
+print('BOM', os.listdir(b'.') == [b'x'])
 try:
     os.execv('/' * 4096 + 'absent', ['absent'])
 except OSError as e:
@@ -560,6 +573,10 @@ test('spawn and exec count the program path and each PATH candidate in bytes bef
     'candidate4095 0',
     'candidate4096 ENAMETOOLONG',
     'first 0',
+    'prefix missing 0',
+    'stored 255 True',
+    'create ENAMETOOLONG',
+    'BOM True',
     'exec ENAMETOOLONG',
   ]);
 });

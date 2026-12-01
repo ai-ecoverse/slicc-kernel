@@ -1,4 +1,3 @@
-import { overLimits, PATH_MAX, pathText, type SearchPath, searchPath } from '../../fs/limits.ts';
 import { E, FDFLAGS, wasiErrnoOf, wasixSignal } from './wasi-abi.ts';
 import { WasiError } from './wasi-files.ts';
 import { WasiExit, type WasiFunction, type WasiHost, wrap } from './wasi-host.ts';
@@ -80,16 +79,9 @@ export class WasixHost {
     search = 0,
     p = 0,
     pl = 0
-  ): { name: string; search: SearchPath | false } {
-    const bytes = this.mem.pathBytes(ptr, len, true);
-    const name = pathText(bytes);
-    return {
-      name,
-      search:
-        search && !name.includes('/')
-          ? searchPath(this.mem.copied(p, pl, true), bytes.length)
-          : false,
-    };
+  ): { name: string; pathLength: number; search: string | false } {
+    const { path: name, pathLength } = this.mem.measured(ptr, len, true);
+    return { name, pathLength, search: search && !name.includes('/') ? this.str(p, pl) : false };
   }
 
   private str(ptr: number, len: number): string {
@@ -138,15 +130,15 @@ export class WasixHost {
       const p = ptr + i * SPAWN_OP_SIZE;
       const cmd = SPAWN_OPS[v.getUint8(p)];
       if (!cmd) throw new WasiError('EINVAL');
-      const len = cmd === 'open' || cmd === 'chdir' ? v.getUint32(p + 16, true) : 0;
-      const bytes =
-        len && len <= PATH_MAX ? this.mem.copied(v.getUint32(p + 12, true), len, true) : undefined;
+      const pathArg =
+        cmd === 'open' || cmd === 'chdir'
+          ? this.mem.measured(v.getUint32(p + 12, true), v.getUint32(p + 16, true), true)
+          : { path: '', pathLength: 0 };
       return {
         cmd,
         fd: v.getUint32(p + 4, true),
         srcFd: v.getUint32(p + 8, true),
-        path: bytes ? pathText(bytes) : '',
-        tooLong: len > PATH_MAX || (bytes !== undefined && overLimits(bytes)),
+        ...pathArg,
         oflags: v.getUint16(p + 24, true),
         rightsWrite: (v.getBigUint64(p + 32, true) & RIGHTS_FD_WRITE) !== 0n,
         append: (v.getUint16(p + 48, true) & FDFLAGS.APPEND) !== 0,
@@ -257,7 +249,7 @@ export class WasixHost {
         return E.SUCCESS;
       },
       chdir: (ptr: number, len: number) => {
-        const path = host.fds.resolve(3, mem.path(ptr, len, true));
+        const path = host.fds.resolve(3, host.readPath(3, ptr, len, undefined, true));
         if (!host.o.fs.stat(path).isDirectory) throw new WasiError('ENOTDIR');
         host.fds.chdir(path);
       },

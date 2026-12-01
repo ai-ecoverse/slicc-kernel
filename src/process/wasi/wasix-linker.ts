@@ -1,4 +1,4 @@
-import { fitsPath } from '../../fs/limits.ts';
+import { longParent, PATH_MAX, storedSize } from '../../fs/limits.ts';
 import { type DylinkInfo, dylinkInfo } from './dylink.ts';
 import { E, wasiErrnoOf } from './wasi-abi.ts';
 import { reseatTls } from './wasix-fork.ts';
@@ -13,7 +13,7 @@ export const STACK_SIZE = 8 * 1024 * 1024;
 const LIBRARY_DIRS = ['/lib', '/usr/lib', '/usr/local/lib'];
 
 function expandOrigin(entry: string, dir: string): string {
-  return entry.replace(/\$(?:ORIGIN\b|\{ORIGIN\})/g, dir);
+  return entry.replace(/\$(?:ORIGIN\b|\{ORIGIN\})/g, () => dir);
 }
 
 export type LinkRecord =
@@ -101,12 +101,12 @@ function openError(name: string, code: string): DlError {
 
 const PASSED: ReadonlySet<string> = new Set(['ENOENT', 'EACCES', 'ENOTDIR']);
 
-type Candidate = { real: string } | { code: string; ends: boolean };
-
-function written(path: string, asked: string): string {
-  if (!fitsPath(path)) throw Object.assign(new Error('ENAMETOOLONG'), { code: 'ENAMETOOLONG' });
-  return asked;
+interface Found {
+  asked: string;
+  real: string;
 }
+
+type Candidate = Found | { code: string; ends: boolean };
 
 export class WasixLinker {
   readonly table: WebAssembly.Table;
@@ -236,11 +236,11 @@ export class WasixLinker {
   }
 
   open(name: string, cwd: string, ldPath: readonly string[]): number {
-    const path = this.locate(name, cwd, [ldPath]);
-    if (this.isMain(path)) return 0;
+    const found = this.locate(name, cwd, [ldPath]);
+    if (this.isMain(found.real)) return 0;
     this.indices?.lock();
     try {
-      return this.load(name, path, cwd, ldPath).handle;
+      return this.load(name, found, cwd, ldPath).handle;
     } finally {
       this.indices?.unlock();
     }
@@ -383,22 +383,31 @@ export class WasixLinker {
     return m;
   }
 
-  private locate(name: string, cwd: string, lists: readonly (readonly string[])[]): string {
+  private resolved(path: string, asked: string): string {
+    if (storedSize(path) < PATH_MAX) {
+      const prefix = longParent(path);
+      if (prefix === undefined) return this.host.resolve(asked);
+      this.host.resolve(asked.slice(0, asked.length - path.length) + prefix + '.');
+    }
+    throw Object.assign(new Error('ENAMETOOLONG'), { code: 'ENAMETOOLONG' });
+  }
+
+  private locate(name: string, cwd: string, lists: readonly (readonly string[])[]): Found {
     if (name.includes('/')) {
       const asked = name.startsWith('/') ? name : `${cwd}/${name}`;
       let real: string;
       try {
-        real = this.host.resolve(written(name, asked));
+        real = this.resolved(name, asked);
       } catch (e) {
         throw openError(name, codeOf(e));
       }
-      return this.checked(asked, real, name);
+      return { asked, real: this.checked(asked, real, name) };
     }
     let last = 'ENOENT';
     for (const list of [...lists, LIBRARY_DIRS]) {
       for (const dir of list) {
         const found = this.candidate(dir, name, cwd);
-        if ('real' in found) return found.real;
+        if ('real' in found) return found;
         last = found.code;
         if (found.ends) break;
       }
@@ -412,7 +421,7 @@ export class WasixLinker {
     const asked = dir.startsWith('/') ? entry : `${cwd}/${entry}`;
     let path: string;
     try {
-      path = this.host.resolve(written(entry, asked));
+      path = this.resolved(entry, asked);
     } catch (e) {
       const code = codeOf(e);
       return { code, ends: !PASSED.has(code) && this.existing(base || '/', dir) };
@@ -426,11 +435,14 @@ export class WasixLinker {
         throw openError(code === 'EISDIR' ? entry : name, code);
       }
     }
-    return { real: this.checked(asked, path, name) };
+    return { asked, real: this.checked(asked, path, name) };
   }
 
   private existing(base: string, dir: string): boolean {
-    return !dir.startsWith('/') || (fitsPath(base) && this.host.isDirectory(base));
+    return (
+      !dir.startsWith('/') ||
+      (storedSize(base) < PATH_MAX && longParent(base) === undefined && this.host.isDirectory(base))
+    );
   }
 
   private checked(asked: string, real: string, name = asked): string {
@@ -438,7 +450,8 @@ export class WasixLinker {
     return real;
   }
 
-  private load(name: string, path: string, cwd: string, ldPath: readonly string[]): Linked {
+  private load(name: string, found: Found, cwd: string, ldPath: readonly string[]): Linked {
+    const path = found.real;
     const loaded = this.byPath.get(path);
     if (loaded) return loaded;
     let bytes: Uint8Array<ArrayBuffer>;
@@ -456,7 +469,7 @@ export class WasixLinker {
     const info = dylinkInfo(module);
     if (!info) throw new DlError(`${path}: not a side module (no dylink.0)`);
 
-    const dir = path.slice(0, path.lastIndexOf('/')) || '/';
+    const dir = found.asked.slice(0, found.asked.lastIndexOf('/')) || '/';
     const search = [[dir], ldPath, info.runtimePath.map((p) => expandOrigin(p, dir))];
     const needed: number[] = [];
     for (const n of info.needed)

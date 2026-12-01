@@ -1,4 +1,3 @@
-import type { SearchPath } from '../fs/limits.ts';
 import type { SudoFiles } from '../sudo-files.ts';
 import type { Cred } from './cred.ts';
 import {
@@ -50,7 +49,7 @@ export interface ChildSpawnRequest {
 
   exec?: boolean;
 
-  search?: false | string | SearchPath | undefined;
+  search?: false | string | undefined;
 }
 
 export interface ChildHandle {

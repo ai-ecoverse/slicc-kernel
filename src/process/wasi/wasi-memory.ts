@@ -1,4 +1,4 @@
-import { overLimits, PATH_MAX, pathText } from '../../fs/limits.ts';
+import { PATH_MAX, storedSize } from '../../fs/limits.ts';
 import { WasiError } from './wasi-files.ts';
 
 const decoder = new TextDecoder();
@@ -27,20 +27,17 @@ export class WasiMemory {
     return decoder.decode(this.bytes(ptr, len).slice());
   }
 
-  copied(ptr: number, len: number, trimNul: boolean): Uint8Array<ArrayBuffer> {
-    const bytes = this.bytes(ptr, len).slice();
-    return trimNul && bytes.at(-1) === 0 ? bytes.subarray(0, -1) : bytes;
-  }
-
-  pathBytes(ptr: number, len: number, trimNul = false): Uint8Array<ArrayBuffer> {
-    if (len >>> 0 >= PATH_MAX + Number(trimNul)) throw new WasiError('ENAMETOOLONG');
-    const bytes = this.copied(ptr, len, trimNul);
-    if (overLimits(bytes)) throw new WasiError('ENAMETOOLONG');
-    return bytes;
+  measured(ptr: number, len: number, trimNul = false): { path: string; pathLength: number } {
+    if (len >>> 0 >= PATH_MAX + 3 + Number(trimNul)) return { path: '', pathLength: PATH_MAX };
+    const text = this.string(ptr, len);
+    const path = trimNul && text.endsWith('\0') ? text.slice(0, -1) : text;
+    return { path, pathLength: storedSize(path) };
   }
 
   path(ptr: number, len: number, trimNul = false): string {
-    return pathText(this.pathBytes(ptr, len, trimNul));
+    const { path, pathLength } = this.measured(ptr, len, trimNul);
+    if (pathLength >= PATH_MAX) throw new WasiError('ENAMETOOLONG');
+    return path;
   }
 
   cString(ptr: number): string {
