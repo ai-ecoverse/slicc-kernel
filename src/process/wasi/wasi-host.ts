@@ -517,22 +517,6 @@ export class WasiHost {
     fs.rmdir(path);
   }
 
-  private samePreopen(from: string, to: string): boolean {
-    const source = this.o.fs.lstat(from);
-    const dest = this.lstatOrNull(to);
-    if (!this.fds.preopened(from, source) && !(dest && this.fds.preopened(to, dest))) return false;
-    if (
-      from === to ||
-      (source.ino !== undefined && source.ino === dest?.ino && source.dev === dest.dev)
-    )
-      return true;
-    this.writableParent(from, source);
-    this.writableParent(to, dest);
-    if (dest && source.isDirectory !== dest.isDirectory)
-      throw new WasiError(source.isDirectory ? 'ENOTDIR' : 'EISDIR');
-    throw new WasiError('EBUSY');
-  }
-
   private createsIn(dir: string, there = false): never {
     if (this.o.fs.owners) this.o.fs.access?.(dir, X_OK, 'eaccess');
     throw new WasiError(there ? 'EEXIST' : 'EISDIR');
@@ -1306,7 +1290,6 @@ export class WasiHost {
           throw new WasiError('EBUSY');
         }
         if ((fromDir || toDir) && !o.fs.lstat(from).isDirectory) throw new WasiError('ENOTDIR');
-        if (this.samePreopen(from, to)) return;
         fds.flushPath(from);
         const replaced = fds.holdsUnder(to) ? linkedElsewhere(o.fs, to) : undefined;
         if (replaced === undefined) fds.replacing(to);

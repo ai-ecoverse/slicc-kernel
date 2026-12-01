@@ -360,6 +360,15 @@ export class FdTable {
 
   private readonly status = new Map<number, number>();
 
+  preopened(path: string, id: string): boolean {
+    for (const open of this.fds.values()) {
+      const m = open.file.heldMeta;
+      if (!m || !('dir' in m) || !m.preopen || m.preopen === '.' || m.preopen === './') continue;
+      if (m.rootId !== undefined ? m.rootId === id : m.dir === path) return true;
+    }
+    return false;
+  }
+
   get(fd: number): OpenFile {
     const file = this.fds.get(fd);
     if (!file) throw new KernelError('EBADF');
