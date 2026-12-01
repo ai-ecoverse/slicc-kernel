@@ -230,7 +230,7 @@ export class CwdTable {
       if (this.held.get(slot) !== held) throw fsError('EAGAIN', 'working directory changed');
       if (gen !== Atomics.load(this.view, slot)) continue;
       if (ino === null || (held.ino !== undefined && ino !== held.ino))
-        throw fsError('EAGAIN', 'working directory changed');
+        throw fsError('ENOENT', held.path);
       held.verified = gen;
       return { gen, alive: true, path: held.path };
     }

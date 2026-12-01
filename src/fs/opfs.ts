@@ -720,8 +720,12 @@ export class OpfsFs implements KernelFs {
         : owner?.fifo
           ? 'fifo'
           : undefined;
-    const unique = kind === 'fifo' ? { ino: inodeOf(`${path}\0${crypto.randomUUID()}`) } : {};
-    const fields = kind ? { ...owned, ...unique, [kind]: true as const } : owned;
+    const ino =
+      directory || kind === 'fifo' ? inodeOf(`${path}\0${crypto.randomUUID()}`) : undefined;
+    const fields =
+      ino !== undefined || kind
+        ? { ...owned, ...(ino !== undefined && { ino }), ...(kind && { [kind]: true as const }) }
+        : owned;
     if (fields) await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
   }
 
@@ -1893,7 +1897,7 @@ export class OpfsFs implements KernelFs {
       const handle = await this.io(dir.getFileHandle(name, { create: true }));
       const now = Date.now();
       const made = `${parent.path === '/' ? '' : parent.path}/${name}`;
-      this.remember(made, handle, true);
+      void this.remember(made, handle, true);
       await this.stampNew(made, owner, false);
       this.touch(now, parent.path, made);
     });
@@ -1916,6 +1920,22 @@ export class OpfsFs implements KernelFs {
     }
   }
 
+  private async removalStats(found: Located, recursive: boolean): Promise<FsStat[]> {
+    if (!this.channel || found.handle?.kind !== 'directory') return [];
+    const removed: FsStat[] = [];
+    const todo = [found];
+    while (todo.length) {
+      const next = todo.pop()!;
+      removed.push(await this.describe(next));
+      if (!recursive) break;
+      for await (const handle of (next.handle as FileSystemDirectoryHandle).values()) {
+        if (handle.kind === 'directory')
+          todo.push({ path: resolvePath(next.path, handle.name), handle });
+      }
+    }
+    return removed;
+  }
+
   async rm(
     path: string,
     options: { recursive?: boolean; force?: boolean; file?: boolean } = {}
@@ -1930,8 +1950,7 @@ export class OpfsFs implements KernelFs {
     }
     if (options.file && found.handle?.kind === 'directory') throw fsError('EISDIR', path);
     this.refuse(found.path, true);
-    const removed =
-      this.channel && found.handle?.kind === 'directory' ? await this.describe(found) : undefined;
+    const removed = await this.removalStats(found, options.recursive === true && this.shared());
     if (found.handle) {
       const [dir, name] = await this.parent(found.path);
       try {
@@ -1962,7 +1981,7 @@ export class OpfsFs implements KernelFs {
       [found.path],
       found.handle?.kind === 'directory' ? vacatedAt(found.path) : undefined
     );
-    if (removed) this.channel?.postMessage({ removed });
+    for (const st of removed) this.channel?.postMessage({ removed: st });
     this.touch(Date.now(), parentOf(found.path));
   }
 

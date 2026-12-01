@@ -22,21 +22,25 @@ test('a directory fd keeps its zero-link inode after another tab removes and rep
     "fd=os.open('held',os.O_RDONLY|os.O_DIRECTORY)",
     'ino=os.fstat(fd).st_ino',
     "sub=os.open('tree/sub',os.O_RDONLY|os.O_DIRECTORY)",
+    "os.chdir('tree/sub')",
     "print('ready',flush=True)",
     'end=time.monotonic()+30',
-    "while not os.path.exists('done') and time.monotonic()<end: time.sleep(0.02)",
-    "assert os.path.exists('done')",
+    "while not os.path.exists('/tmp/fd-peer/done') and time.monotonic()<end: time.sleep(0.02)",
+    "assert os.path.exists('/tmp/fd-peer/done')",
     'while True:',
     '    try:',
     '        st=os.fstat(fd)',
-    '        if st.st_nlink==0: break',
+    '        if st.st_nlink==0 and os.fstat(sub).st_nlink==0: break',
     '    except OSError as e:',
     '        if e.errno not in (errno.EAGAIN,errno.ENOENT): raise',
     "    if time.monotonic()>=end: raise RuntimeError('no notification for the held inode')",
     '    time.sleep(0.02)',
-    "print(st.st_ino==ino,st.st_nlink,os.stat('held').st_ino!=ino)",
+    "print(st.st_ino==ino,st.st_nlink,os.stat('/tmp/fd-peer/held').st_ino!=ino)",
     'for held in [fd,sub]:',
     '    try: print(os.listdir(held))',
+    '    except OSError as e: print(errno.errorcode[e.errno])',
+    "for action in [lambda:os.listdir('.'),lambda:open('new','w')]:",
+    '    try: print(action())',
     '    except OSError as e: print(errno.errorcode[e.errno])',
   ].join('\n');
   const ready = await page.evaluate(async (code) => {
@@ -61,7 +65,7 @@ test('a directory fd keeps its zero-link inode after another tab removes and rep
   );
   assert.deepEqual(
     await page.evaluate(() => window.peerHeldFd),
-    ok('ready\nTrue 0 True\nENOENT\nENOENT\n')
+    ok('ready\nTrue 0 True\nENOENT\nENOENT\nENOENT\nENOENT\n')
   );
 });
 
