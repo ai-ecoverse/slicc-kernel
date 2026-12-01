@@ -1,14 +1,17 @@
+import { sigbit } from '../../kernel/signals.ts';
+import type { SpawnFdOp } from '../../kernel/spawn-actions.ts';
 import { E, FDFLAGS, wasiErrnoOf, wasixSignal } from './wasi-abi.ts';
 import { WasiError } from './wasi-files.ts';
 import { WasiExit, type WasiFunction, type WasiHost, wrap } from './wasi-host.ts';
 import { libcVersion } from './wasi-module.ts';
+import { kernelBits } from './wasi-sigmask.ts';
 import type { WasiSignals } from './wasi-signals.ts';
 import { MAIN_TID, ThreadExit, type WasiThreads } from './wasi-threads.ts';
 import { wasixEpollImports } from './wasix-epoll.ts';
 import { callDynamic } from './wasix-ffi.ts';
 import type { AsyncifyDriver } from './wasix-fork.ts';
 import { DlError, type WasixLinker } from './wasix-linker.ts';
-import { type SpawnFdOp, WasixProcess } from './wasix-process.ts';
+import { type SpawnAttributes, WasixProcess } from './wasix-process.ts';
 import { wasixSocketImports } from './wasix-sockets.ts';
 import { valueTypes } from './wasix-trampoline.ts';
 import { FuncTypes } from './wasm-functypes.ts';
@@ -16,6 +19,14 @@ import { FuncTypes } from './wasm-functypes.ts';
 const FDFLAGSEXT_CLOEXEC = 1;
 const SPAWN_OP_SIZE = 56;
 const SPAWN_OPS = ['close', 'dup2', 'open', 'chdir', 'fchdir'] as const;
+const RESETIDS = 1;
+const SETPGROUP = 2;
+const SETSIGDEF = 4;
+const SETSIGMASK = 8;
+const SCHEDULING = 16 | 32;
+const USEVFORK = 64;
+const SETSID = 128;
+const SPAWN_FLAGS = RESETIDS | SETPGROUP | SETSIGDEF | SETSIGMASK | SCHEDULING | USEVFORK | SETSID;
 const RIGHTS_FD_WRITE = 1n << 6n;
 
 const ICANON = 0o2;
@@ -116,6 +127,7 @@ export class WasixHost {
   }
 
   private spawnOps(ptr: number, count: number): SpawnFdOp[] {
+    this.mem.bytes(ptr, count * SPAWN_OP_SIZE);
     const v = this.mem.view();
     return Array.from({ length: count }, (_, i) => {
       const p = ptr + i * SPAWN_OP_SIZE;
@@ -127,9 +139,62 @@ export class WasixHost {
         srcFd: v.getUint32(p + 8, true),
         path: this.str(v.getUint32(p + 12, true), v.getUint32(p + 16, true)),
         oflags: v.getUint16(p + 24, true),
+        rightsRead: (v.getBigUint64(p + 32, true) & 2n) !== 0n,
         rightsWrite: (v.getBigUint64(p + 32, true) & RIGHTS_FD_WRITE) !== 0n,
         append: (v.getUint16(p + 48, true) & FDFLAGS.APPEND) !== 0,
       };
+    });
+  }
+
+  private dispositions(ptr: number, count: number) {
+    const entries = this.mem.bytes(ptr, count * 2);
+    let defaults = 0;
+    let ignored = 0;
+    for (let i = 0; i < entries.length; i += 2) {
+      const sig = entries[i] as number;
+      const disposition = entries[i + 1] as number;
+      if (sig < 1 || sig > 64 || disposition > 1) throw new WasiError('EINVAL');
+      if (sig > 31) {
+        if (disposition) throw new WasiError('ENOTSUP');
+        continue;
+      }
+      const bit = sigbit(sig);
+      defaults = disposition ? defaults & ~bit : defaults | bit;
+      ignored = disposition ? ignored | bit : ignored & ~bit;
+    }
+    return { defaults, ignored };
+  }
+
+  private spawnVector(args: number[], out: number, attrs?: SpawnAttributes) {
+    const [n, nl, a, ac, e, ec, ops, opc, d, dc, search, p, pl] = args;
+    this.mem.bytes(out, 4);
+    const pid = this.process.spawn({
+      name: this.str(n, nl),
+      argv: this.cStrings(a, ac),
+      env: WasixHost.env(e === 0 ? undefined : this.cStrings(e, ec)),
+      search: search !== 0,
+      path: this.str(p, pl),
+      ops: this.spawnOps(ops, opc),
+      dispositions: this.dispositions(d, dc),
+      ...(attrs ? { attrs } : {}),
+    });
+    this.mem.view().setUint32(out, pid, true);
+  }
+
+  sliccSpawn(): Record<string, WasiFunction> {
+    return wrap({
+      posix_spawn1: (...args: number[]) => {
+        const [, , , , , , , , , , , , , flags, pgid, lo, hi, out] = args;
+        if (flags & ~SPAWN_FLAGS) throw new WasiError('EINVAL');
+        if (flags & SCHEDULING) throw new WasiError('ENOTSUP');
+        if (flags & SETSID && flags & SETPGROUP) throw new WasiError('EPERM');
+        this.spawnVector(args, out, {
+          ...(flags & RESETIDS ? { resetIds: true } : {}),
+          ...(flags & SETPGROUP ? { pgid } : {}),
+          ...(flags & SETSID ? { session: true } : {}),
+          ...(flags & SETSIGMASK ? { blocked: [kernelBits(lo), hi] } : {}),
+        });
+      },
     });
   }
 
@@ -347,7 +412,7 @@ export class WasixHost {
           path: this.str(p, pl),
         }),
       proc_spawn2: (...args: number[]) => {
-        const [n, nl, a, al, e, el, ops, opc, , , search, p, pl, out] = args;
+        const [n, nl, a, al, e, el, ops, opc, d, dc, search, p, pl, out] = args;
         const pid = process.spawn({
           name: this.str(n, nl),
           argv: WasixHost.lines(this.str(a, al)),
@@ -355,21 +420,11 @@ export class WasixHost {
           search: search !== 0,
           path: this.str(p, pl),
           ops: this.spawnOps(ops, opc),
+          dispositions: this.dispositions(d, dc),
         });
         mem.view().setUint32(out, pid, true);
       },
-      proc_spawn3: (...args: number[]) => {
-        const [n, nl, a, ac, e, ec, ops, opc, , , search, p, pl, out] = args;
-        const pid = process.spawn({
-          name: this.str(n, nl),
-          argv: this.cStrings(a, ac),
-          env: WasixHost.env(e === 0 ? undefined : this.cStrings(e, ec)),
-          search: search !== 0,
-          path: this.str(p, pl),
-          ops: this.spawnOps(ops, opc),
-        });
-        mem.view().setUint32(out, pid, true);
-      },
+      proc_spawn3: (...args: number[]) => void this.spawnVector(args, args[13]),
     };
   }
 

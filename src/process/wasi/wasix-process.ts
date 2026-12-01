@@ -1,17 +1,16 @@
 import { physicalPath } from '../../fs/physical-path.ts';
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
+import type { SpawnFdOp } from '../../kernel/spawn-actions.ts';
+import type { BlockedMask } from '../../realm/sync-sab-wire.ts';
 import { dotted, slashed } from './wasi-files.ts';
 import { WasiExit, type WasiHost } from './wasi-host.ts';
 import type { AsyncifyDriver, WasiForkState } from './wasix-fork.ts';
 
-export interface SpawnFdOp {
-  cmd: 'close' | 'dup2' | 'open' | 'chdir' | 'fchdir';
-  fd: number;
-  srcFd: number;
-  path: string;
-  oflags: number;
-  rightsWrite: boolean;
-  append: boolean;
+export interface SpawnAttributes {
+  resetIds?: true;
+  pgid?: number;
+  session?: true;
+  blocked?: BlockedMask;
 }
 
 export interface ChildRequest {
@@ -22,6 +21,8 @@ export interface ChildRequest {
   search: boolean;
   path: string;
   ops?: readonly SpawnFdOp[];
+  attrs?: SpawnAttributes;
+  dispositions?: { defaults: number; ignored: number };
 }
 
 export function restarted(issue: () => unknown): unknown {
@@ -177,15 +178,36 @@ export class WasixProcess {
 
   spawn(req: ChildRequest, exec = false): number {
     const ops = req.ops ?? [];
+    const common = {
+      op: 'proc-spawn' as const,
+      argv: req.argv.length > 0 ? req.argv : [req.name],
+      env: req.env ?? this.environment(),
+      ...(req.search ? {} : { search: false as const }),
+      ...(req.dispositions ? { dispositions: req.dispositions } : {}),
+    };
+    if (req.attrs) {
+      this.host.fds.promoteFiles();
+      const keep = [...this.host.fds.inheritable().keys()];
+      const spawn = {
+        ...common,
+        ...req.attrs,
+        file: req.name,
+        cwd: this.host.workingDir(),
+        actions: { ops, keep, path: req.path },
+        stdio: [],
+      };
+      try {
+        return this.call(spawn) as number;
+      } finally {
+        this.host.o.fs.invalidate?.();
+      }
+    }
     const { stdio, inherit, cwd, opened } = this.childFds(ops);
     const moved = ops.some((op) => op.cmd === 'chdir' || op.cmd === 'fchdir');
     try {
       const spawn = {
-        op: 'proc-spawn' as const,
+        ...common,
         file: this.locate(req.name, req.search, req.path),
-        ...(req.search ? {} : { search: false as const }),
-        argv: req.argv.length > 0 ? req.argv : [req.name],
-        env: req.env ?? this.environment(),
         cwd,
         ...(moved ? { chdir: true as const } : {}),
         stdio,

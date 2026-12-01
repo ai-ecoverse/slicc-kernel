@@ -138,7 +138,7 @@ export interface SpawnWasmOptions {
   shownPid?: number;
   kill?: (pid: number, sig: number, info?: SigInfo) => boolean | Promise<boolean>;
   writesBack?: (pid: number) => boolean;
-  processes?: () => ProcessListing;
+  processes?: (viewer: Cred) => ProcessListing;
   sudo?: WasmProcessOptions['sudo'];
   visudo?: WasmProcessOptions['visudo'];
   crontab?: WasmProcessOptions['crontab'];
@@ -157,7 +157,7 @@ export interface SpawnWasmOptions {
   ) => Promise<void> | undefined;
   renameSeq?: (from: string, to: string) => number | undefined;
   mounts?: () => MountLine[];
-  binfmts?: () => Promise<BinfmtLine[]>;
+  binfmts?: (viewer: Cred) => Promise<BinfmtLine[]>;
   mount?: WasmProcessOptions['mount'];
   umount?: WasmProcessOptions['umount'];
   held?: Set<HeldPaths>;

@@ -452,9 +452,10 @@ async function instantiate(
   linkedStack: WebAssembly.Global | undefined;
 }> {
   const driver = new AsyncifyDriver(host.mem);
-  const wasixHost = WebAssembly.Module.imports(module).some((i) => i.module === WASIX)
-    ? new WasixHost(host, driver, module)
-    : undefined;
+  const wasixHost =
+    isWasix(module) || importsSlicc(module, 'posix_spawn1')
+      ? new WasixHost(host, driver, module)
+      : undefined;
   if (wasixHost) {
     wasixHost.threads = threads;
     wasixHost.signals = signals;
@@ -496,7 +497,7 @@ async function instantiate(
     () => memory ?? (instance?.exports.memory as WebAssembly.Memory),
     () => instance
   );
-  const slicc = traced(stats, 'slicc', host.sliccImports());
+  const slicc = traced(stats, 'slicc', { ...host.sliccImports(), ...wasixHost?.sliccSpawn() });
   const sliccFs = traced(stats, 'slicc_fs', host.sliccFsImports());
   const sliccTty = traced(stats, 'slicc_tty', host.sliccTtyImports());
   const hostImports = linkImports(

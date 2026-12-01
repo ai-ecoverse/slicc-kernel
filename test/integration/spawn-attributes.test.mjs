@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
+import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createNodeKernel } from '../../dist/node.js';
+
+const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
+const report = [
+  'import json, os, signal',
+  "stat = open('/proc/self/stat').read().rsplit(')', 1)[1].split()",
+  'blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])',
+  'print(json.dumps(dict(ids=[os.getuid(), os.geteuid(), os.getgid(), os.getegid()],',
+  '    group=int(stat[2]) == os.getpid(), session=int(stat[3]) == os.getpid(),',
+  '    blocked=sorted(map(int,blocked)), hup=signal.getsignal(signal.SIGHUP) == signal.SIG_IGN,',
+  '    usr1=signal.getsignal(signal.SIGUSR1) == signal.SIG_IGN)))',
+].join('\n');
+
+let kernel;
+let uid;
+
+before(async () => {
+  kernel = await createNodeKernel({ users: 'enforce' });
+  for (const pkg of ['wasm-bash', 'wasm-coreutils', 'wasix-python']) {
+    const base = new URL(`${pkg}/`, modules);
+    const entries = await readdir(base, { recursive: true, withFileTypes: true });
+    for (const entry of entries.filter((e) => e.isFile() && !e.name.endsWith('.a'))) {
+      const file = join(entry.parentPath, entry.name);
+      await kernel.writeFile(
+        `/node_modules/@ai-ecoverse/${pkg}/${relative(fileURLToPath(base), file)}`,
+        await readFile(file)
+      );
+    }
+  }
+  ({ uid } = await kernel.users.add({ name: 'cone' }));
+  await kernel.writeFile('/tmp/report.py', report);
+  await kernel.writeFile(
+    '/tmp/spawnattrs.wasm',
+    await readFile(new URL('./fixtures/spawnattrs/bin/spawnattrs.wasm', import.meta.url)),
+    { mode: 0o755 }
+  );
+  const setup = await kernel.run(['bash', '-c', 'mkdir -m 700 /tmp/attr-dir']);
+  assert.equal(setup.status, 0, setup.stderr);
+});
+
+after(() => kernel?.terminate());
+
+async function spawn(flags, cwd = '', group = '0') {
+  const got = await kernel.run(['/tmp/spawnattrs.wasm', String(flags), String(uid), cwd, group]);
+  assert.equal(got.status, 0, got.stderr);
+  return got.stdout.trim();
+}
+
+test('RESETIDS selects the real UID and GID before the first chdir; without it both effective IDs are inherited', async () => {
+  assert.deepEqual(JSON.parse(await spawn(1)).ids, [uid, uid, uid + 1, uid + 1]);
+  assert.equal(await spawn(1, '/tmp/attr-dir'), 'errno 2');
+  assert.deepEqual(JSON.parse(await spawn(0, '/tmp/attr-dir')).ids, [uid, 0, uid + 1, 0]);
+});
+
+test('spawn attributes select the process group, session and signal mask and reject unsupported flags before acting', async () => {
+  const grouped = JSON.parse(await spawn(2 | 4 | 8));
+  assert.deepEqual(
+    [grouped.group, grouped.session, grouped.blocked, grouped.hup, grouped.usr1],
+    [true, false, [12], false, true]
+  );
+  const session = JSON.parse(await spawn(128));
+  assert.deepEqual([session.group, session.session, session.blocked], [true, true, []]);
+  assert.equal(await spawn(256, '/absent'), 'errno 28');
+  assert.equal(await spawn(16), 'errno 58');
+  assert.equal(await spawn(2 | 128), 'errno 63');
+});
+
+test('a stock posix_spawn resets only the signal dispositions requested by SETSIGDEF', async () => {
+  const program = [
+    'import os, signal',
+    'for sig in [signal.SIGHUP, signal.SIGUSR1]: signal.signal(sig, signal.SIG_IGN)',
+    "p = os.posix_spawn('/usr/bin/python3', ['python3', '/tmp/report.py'], dict(os.environ), setsigdef=(signal.SIGHUP,))",
+    'assert os.waitpid(p, 0)[1] == 0',
+  ].join('\n');
+  const got = await kernel.run(['python3', '-c', program]);
+  assert.equal(got.status, 0, got.stderr);
+  const child = JSON.parse(got.stdout);
+  assert.deepEqual([child.hup, child.usr1], [false, true]);
+});

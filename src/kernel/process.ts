@@ -20,6 +20,7 @@ import { inBinfmtMisc, inProc, ProcTree, procAlias } from '../process/wasi/wasi-
 import type { LinkRecord } from '../process/wasi/wasix-linker.ts';
 import type { SourceCheck } from '../realm/sync-fs-token-registry.ts';
 import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
+import type { BlockedMask } from '../realm/sync-sab-wire.ts';
 import {
   type SudoCall,
   type SudoResult,
@@ -92,6 +93,7 @@ import {
 import { KernelSocket, LoopbackNet } from './socket.ts';
 import { socketNames } from './socket-nodes.ts';
 import { SOCKET_OPS, type SocketSyscall, socketSyscall } from './socket-syscalls.ts';
+import { type SpawnActions, spawnActions } from './spawn-actions.ts';
 import { inSys, SysTree } from './sysfs.ts';
 import { testSyscallHook } from './test-hooks.ts';
 import { repeating } from './timer.ts';
@@ -250,6 +252,10 @@ export type WasmSyscall =
       stdio: ChildStdio[];
       pgid?: number;
       session?: true;
+      resetIds?: true;
+      actions?: SpawnActions;
+      blocked?: BlockedMask;
+      dispositions?: { defaults: number; ignored: number };
       deathSignal?: number;
 
       inherit?: InheritedSlot[];
@@ -507,6 +513,7 @@ export function isWasmSyscall(req: object): req is WasmSyscall {
 
 const MAX_READ = 1024 * 1024;
 const MAX_PREAD = 16 * 1024 * 1024;
+const O_APPEND = 0o2000;
 const O_NONBLOCK = 0o4000;
 const WRITE_ACCESS = 0o3;
 const KEYBOARD: ReadonlySet<number> = new Set([SIG.INT, SIG.QUIT, SIG.TSTP]);
@@ -624,9 +631,9 @@ export interface WasmProcessOptions {
 
   writesBack?: (pid: number) => boolean;
 
-  processes?: () => ProcessListing;
+  processes?: (viewer: Cred) => ProcessListing;
 
-  binfmts?: () => Promise<BinfmtLine[]>;
+  binfmts?: (viewer: Cred) => Promise<BinfmtLine[]>;
 
   sudo?: (
     call: SudoCall,
@@ -918,13 +925,59 @@ export class WasmProcess {
       ...group,
       ...(exec ? { exec } : {}),
       search: req.search,
+      ...(req.blocked ? { blocked: req.blocked } : {}),
+      ...(req.dispositions ? { dispositions: req.dispositions } : {}),
     };
+    if (req.actions) {
+      if (exec || deathSignal !== undefined) throw new KernelError('EINVAL');
+      const actions = req.actions;
+      return this.children.spawnPrepared({
+        ...spawned,
+        ...(req.resetIds ? { resetIds: true } : {}),
+        searchPath: actions.path,
+        prepare: (fds, cred) => this.prepareActions(fds, cred, cwd, actions),
+      });
+    }
     const pid = await this.children.spawn(spawned, stdio, inherit);
     if (deathSignal !== undefined) this.onDeath(pgid === 0 || session ? -pid : pid, deathSignal);
     if (!exec) return pid;
     if (this.killed) void Promise.allSettled([this.options.kill?.(pid, SIG.KILL)]);
     else this.adoptExec(pid);
     return pid;
+  }
+
+  private prepareActions(fds: FdTable, cred: Cred, cwd: string, actions: SpawnActions) {
+    const fs = this.options.fs as KernelFs;
+    const child = new WasmProcess(this.pid, fds, {
+      ...this.options,
+      cred,
+      umask: this.umask,
+      nodes: this.nodes,
+    });
+    child.replacements = this.replacements;
+    return spawnActions(
+      {
+        fs,
+        fds,
+        guard: child.guarded(),
+        open: (path, op) =>
+          child.openVfs(
+            {
+              op: 'fd-open-vfs',
+              path,
+              position: 0,
+              flags: (op.rightsWrite ? (op.rightsRead ? 2 : 1) : 0) | (op.append ? O_APPEND : 0),
+              create: (op.oflags & 1) !== 0,
+              exclusive: (op.oflags & 5) === 5,
+              truncate: (op.oflags & 8) !== 0,
+              existing: (op.oflags & 1) === 0,
+            },
+            this.gone.signal
+          ),
+      },
+      cwd,
+      actions
+    );
   }
 
   private onDeath(target: number, sig: number): void {
@@ -1807,7 +1860,7 @@ export class WasmProcess {
     const binfmts = inBinfmtMisc(path) ? await this.binfmtList() : [];
     const tree = new ProcTree(
       {
-        procList: () => this.options.processes?.() ?? { boot: 0, processes: [] },
+        procList: () => this.options.processes?.(this.cred) ?? { boot: 0, processes: [] },
         mountList: () => this.options.mounts?.() ?? [],
         binfmtList: () => binfmts,
       },
@@ -2368,7 +2421,7 @@ export class WasmProcess {
         return {
           ok: true,
           kind: 'json',
-          json: this.options.processes?.() ?? { boot: 0, processes: [] },
+          json: this.options.processes?.(this.cred) ?? { boot: 0, processes: [] },
         };
       case 'mount-list':
         return { ok: true, kind: 'json', json: this.options.mounts?.() ?? [] };
@@ -2446,7 +2499,7 @@ export class WasmProcess {
   }
 
   private async binfmtList(): Promise<BinfmtLine[]> {
-    return (await this.options.binfmts?.()) ?? [];
+    return (await this.options.binfmts?.(this.cred)) ?? [];
   }
 
   private async visudo(req: VisudoCall): Promise<VisudoResult> {

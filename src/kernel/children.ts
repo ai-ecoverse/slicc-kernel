@@ -1,3 +1,4 @@
+import type { BlockedMask } from '../realm/sync-sab-wire.ts';
 import type { Cred } from './cred.ts';
 import {
   bytesSource,
@@ -47,6 +48,11 @@ export interface ChildSpawnRequest {
   exec?: boolean;
 
   search?: false | undefined;
+  searchPath?: string;
+  resetIds?: true;
+  blocked?: BlockedMask;
+  dispositions?: { defaults: number; ignored: number };
+  prepare?: (fds: FdTable, cred: Cred) => Promise<{ cwd: string; chdir?: true }>;
 }
 
 export interface ChildHandle {
@@ -234,6 +240,11 @@ export class ChildTable {
   async fork(state: ForkState): Promise<number> {
     if (!this.forker) throw new SpawnError('ENOSYS');
     return this.track(state, this.parentFds.fork(), new Map(), this.forker);
+  }
+
+  async spawnPrepared(req: ChildSpawnRequest): Promise<number> {
+    if (!this.spawner) throw new SpawnError('ENOSYS');
+    return this.track(req, this.parentFds.copyFiles(), new Map(), this.spawner);
   }
 
   async spawn(

@@ -1876,7 +1876,7 @@ export class Launcher {
     req: ChildSpawnRequest,
     ctx: { ppid: number; cred: Readonly<Cred>; scope: string }
   ): Promise<Planned | undefined> {
-    const path = req.env.PATH;
+    const path = req.searchPath ?? req.env.PATH;
     if (typeof path !== 'string') return undefined;
     let denied = false;
     for (const dir of path.split(':')) {
@@ -2842,9 +2842,9 @@ export class Launcher {
       forker: this.forker(pid, req),
       kill: (target, sig, info) => this.kill(target, sig, this.credOf(pid), pid, info),
       writesBack: (target) => this.processes.get(target)?.writesBack() === true,
-      processes: () => ({
+      processes: (viewer) => ({
         boot: this.boot,
-        processes: this.list(this.credOf(pid)),
+        processes: this.list(viewer),
         load: this.loadAverage(),
         cpu: this.cpuTotal(),
         wasm: this.memories.count(),
@@ -2877,7 +2877,7 @@ export class Launcher {
           : undefined,
       renameSeq: (from, to) => this.renameLog.seqOf(from, to),
       mounts: () => this.mounts.list(),
-      binfmts: () => this.binfmtLines(this.credOf(pid)),
+      binfmts: (viewer) => this.binfmtLines(viewer),
       mount: (call, signal) => this.processMount(pid, call, signal),
       umount: (target, flags) => this.processUmount(pid, target, flags),
       jobs: this.jobs,
@@ -3252,12 +3252,9 @@ export class Launcher {
         await fds.closeAll();
         throw new SpawnError('EACCES');
       }
-      const group = this.childGroup(ppid, req);
-      if (typeof group === 'string') {
-        await fds.closeAll();
-        throw new SpawnError(group);
-      }
-      const cred = grant ? grant.cred : this.credOf(ppid);
+      const group = await this.spawnGroup(ppid, req, fds);
+      const cred = this.spawnCred(grant?.cred ?? this.credOf(ppid), req.resetIds);
+      if (req.prepare) req = { ...req, ...(await req.prepare(fds, cred)) };
       if (req.chdir && !grant) {
         const g = this.execGuard(cred, ppid);
         await this.enterable(g, req.cwd).catch(async (err: { code?: unknown }) => {
@@ -3289,8 +3286,7 @@ export class Launcher {
         fds,
         report,
         ppid,
-        ignored: this.ignoredBy(ppid),
-        blocked: this.blockedBy(ppid),
+        ...this.spawnSignals(ppid, req),
         umask: this.umaskOf(ppid),
         cred,
         tags: this.tagsOf(ppid),
@@ -3302,6 +3298,32 @@ export class Launcher {
       deciding?.attach();
       if (grant) this.granted.set(handle.pid, ppid);
       return childHandle(handle);
+    };
+  }
+
+  private async spawnGroup(ppid: number, req: ChildSpawnRequest, fds: FdTable) {
+    const group = this.childGroup(ppid, req);
+    if (typeof group !== 'string') return group;
+    await fds.closeAll();
+    throw new SpawnError(req.prepare && group === 'ESRCH' ? 'EPERM' : group);
+  }
+
+  private spawnCred(caller: Cred, reset?: boolean): Cred {
+    return reset
+      ? { ...caller, euid: caller.ruid, suid: caller.ruid, egid: caller.rgid, sgid: caller.rgid }
+      : caller;
+  }
+
+  private spawnSignals(
+    ppid: number,
+    req: ChildSpawnRequest
+  ): { ignored: number; blocked: BlockedMask } {
+    const allowed = ~(sigbit(SIG.KILL) | sigbit(SIG.STOP));
+    const { dispositions: d } = req;
+    const inherited = this.ignoredBy(ppid);
+    return {
+      ignored: d ? ((inherited & ~d.defaults) | d.ignored) & allowed : inherited,
+      blocked: req.blocked ? [req.blocked[0] & allowed, req.blocked[1]] : this.blockedBy(ppid),
     };
   }
 
