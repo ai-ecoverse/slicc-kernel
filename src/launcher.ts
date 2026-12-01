@@ -2040,6 +2040,7 @@ export class Launcher {
 
   private async trustedFiles(planned: Planned, file: string, cwd: string): Promise<boolean> {
     const files = await this.backingOf(planned, file, cwd);
+    files.push(...(planned.target.variants ?? []).map((variant) => variant.wasm));
     for (const at of files) {
       if (!(await rootOnly(this.base, await physicalPathAsync(this.base, at)))) return false;
     }
