@@ -659,6 +659,7 @@ async function samePreopen(
   to: string
 ): Promise<boolean> {
   const source = await fs.lstat(from);
+  if (!source.isDirectory) return false;
   const dest = await fs.lstat(to).catch((err: unknown) => {
     if ((err as { code?: string })?.code !== 'ENOENT') throw err;
     return undefined;
@@ -667,8 +668,7 @@ async function samePreopen(
     st?.isDirectory && preopened(path, `${st.dev ?? 0}:${st.ino}`);
   if (!root(from, source) && !root(to, dest)) return false;
   if (from === to || (dest && source.ino === dest.ino && source.dev === dest.dev)) return true;
-  if (dest && source.isDirectory !== dest.isDirectory)
-    throw syncError(source.isDirectory ? 'ENOTDIR' : 'EISDIR', to);
+  if (dest && !dest.isDirectory) throw syncError('ENOTDIR', to);
   if (!dest && !(await fs.stat(parentOf(to))).isDirectory) throw syncError('ENOTDIR', to);
   throw syncError('EBUSY', to);
 }
