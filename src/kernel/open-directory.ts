@@ -51,7 +51,7 @@ export class OpenDirectory implements HeldDirectory {
         this.saved = { ...found };
         return this.saved;
       }
-      throw fsError('EAGAIN', path);
+      throw fsError('ENOENT', path);
     }
     throw fsError('EAGAIN', this.meta.dir);
   }

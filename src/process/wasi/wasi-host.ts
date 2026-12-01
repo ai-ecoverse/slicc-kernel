@@ -2226,7 +2226,9 @@ export class WasiHost {
     const dir = this.fds.dir(fd);
     if (dir.detached) throw new WasiError('ENOENT');
     if (cookie === 0 || !dir.listing) {
-      dir.listing = this.fds.goneCwd(dir) ? { names: [], stats: new Map() } : this.list(dir.path);
+      dir.listing = this.fds.goneCwd(dir)
+        ? { names: [], stats: new Map() }
+        : this.list(dir.path, fd, dir.heldId);
     }
     const { names, stats } = dir.listing;
     let at = 0;
@@ -2253,9 +2255,11 @@ export class WasiHost {
     this.mem.view().setUint32(usedPtr, at, true);
   }
 
-  private list(path: string): DirListing {
+  private list(path: string, fd: number, id?: string): DirListing {
     const { fs } = this.o;
-    const listed = fs.readdirStat(path);
+    const view =
+      id !== undefined && fs.fromDirectory ? fs.fromDirectory({ fd, id, root: path, path }) : fs;
+    const listed = view.readdirStat(path);
     return { names: ['.', '..', ...listed.map(([name]) => name)], stats: new Map(listed) };
   }
 
