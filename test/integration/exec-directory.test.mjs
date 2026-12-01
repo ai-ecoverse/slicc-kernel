@@ -23,7 +23,7 @@ const SPAWNER = `export default async function main(ctx) {
   for (const file of ctx.argv.slice(1)) {
     try {
       const child = await ctx.spawn({ argv: [file] });
-      await ctx.write(1, 'spawned ' + (await child.wait()) + '\\n');
+      await ctx.write(1, 'spawned ' + (await child.wait()).status + '\\n');
     } catch (err) {
       await ctx.write(1, (err.code ?? err.message) + '\\n');
     }
@@ -57,5 +57,18 @@ for (const users of ['off', 'enforce']) {
     assert.equal(direct.status, 126);
     assert.match(direct.stderr, /\/tmp: Is a directory/);
     assert.equal((await kernel.run(['/tmp/missing'], { cwd: '/' })).status, 127);
+    assert.deepEqual(await kernel.run(['bash', '-c', '/proc/../bin/echo ok'], { cwd: '/' }), {
+      status: 0,
+      stdout: 'ok\n',
+      stderr: '',
+    });
+    const paths = await kernel.run([
+      'spawner',
+      '/proc/self/../../bin/true',
+      '/proc/sys/../../bin/true',
+      '/proc/missing/../../bin/true',
+      '/proc/meminfo/../../bin/true',
+    ]);
+    assert.equal(paths.stdout, 'spawned 0\nspawned 0\nENOENT\nENOTDIR\n', paths.stderr);
   });
 }

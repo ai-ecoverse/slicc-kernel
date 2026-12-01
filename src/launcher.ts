@@ -37,7 +37,7 @@ import { type EntryTarget, followLinks, withCommandDirs } from './fs/commands.ts
 import {
   Dac,
   type DenialHook,
-  execDirectory,
+  execDirLink,
   type Guard,
   need,
   readable,
@@ -78,7 +78,7 @@ import {
   type UnlinkOwner,
   webLocks,
 } from './fs/unlinked.ts';
-import { joinName, parentOf, realDir } from './fs/walk.ts';
+import { joinName, parentOf, realDir, walkDir } from './fs/walk.ts';
 import { FsWatchers } from './fs/watch.ts';
 import {
   ChangedError,
@@ -213,6 +213,7 @@ import {
   importedMemory,
   libcVersionOf,
 } from './process/wasi/wasi-module.ts';
+import { inProc, ProcTree } from './process/wasi/wasi-procfs.ts';
 import { servedFsCalls, staleFdCount } from './realm/sync-fs-dispatch.ts';
 import type { SourceCheck } from './realm/sync-fs-token-registry.ts';
 import { anyBlocked, type BlockedMask } from './realm/sync-sab-wire.ts';
@@ -1952,7 +1953,9 @@ export class Launcher {
     const refused = (err: unknown): never => {
       throw codeOf(err) === 'EACCES' ? new SpawnError('EACCES') : err;
     };
-    const file = await this.execFile(req.file, req.cwd, this.execGuard(cred, ppid)).catch(refused);
+    const file = await this.execFile(req.file, req.cwd, this.execGuard(cred, ppid), ppid).catch(
+      refused
+    );
     const reads = grant && this.sudoer.reads();
     if (grant?.files) await this.checkRoutes(grant.files, false);
     const plan = await this.plan(file, req.argv, req.cwd, scope, {
@@ -1982,12 +1985,29 @@ export class Launcher {
     return dac && { fs: this.fs, cred, pid, dac, tag, links: this.links.get(pid) };
   }
 
-  private async execFile(file: string, cwd: string, g?: Guard): Promise<string> {
+  private async execFile(file: string, cwd: string, g?: Guard, pid = 0): Promise<string> {
     if (!file.split('/').includes('..')) return file;
     const path = file.startsWith('/') ? file : `${cwd}/${file}`;
     const slash = path.lastIndexOf('/');
     const dir = path.slice(0, slash);
-    return joinName(await execDirectory(this.fs, dir, g), path.slice(slash + 1));
+    let proc: ProcTree | undefined;
+    let binfmts: BinfmtLine[] = [];
+    await execDirLink(this.fs, '/', g);
+    const real = await walkDir(dir, async (part) => {
+      if (!inProc(part)) return execDirLink(this.fs, part, g);
+      const viewer = g?.cred ?? this.credOf(pid);
+      if (part.startsWith('/proc/sys/fs/binfmt_misc/')) binfmts = await this.binfmtLines(viewer);
+      proc ??= new ProcTree(
+        {
+          procList: () => ({ boot: this.boot, processes: this.list(viewer) }),
+          mountList: this.mounts.list.bind(this.mounts),
+          binfmtList: () => binfmts,
+        },
+        this.jobs.shown(pid)
+      );
+      return proc.directoryLink(part);
+    });
+    return joinName(real, path.slice(slash + 1));
   }
 
   private async ticketFile(req: ChildSpawnRequest, fds: FdTable): Promise<string> {
