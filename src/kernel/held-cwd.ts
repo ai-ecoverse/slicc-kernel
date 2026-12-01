@@ -30,11 +30,18 @@ export type InodeOf = (path: string) => Promise<string | number | undefined>;
 const under = (path: string, changed: string): boolean =>
   changed === '/' || path === changed || path.startsWith(`${changed}/`);
 
+export type TrackDirectory = (meta: { dir: string }) => () => void;
+
+function relocated(path: string, from: string, to: string): string {
+  return under(path, from) ? to + path.slice(from.length) : path;
+}
+
 export class CwdTable {
   readonly sab = new SharedArrayBuffer(CWD_SLOTS * 4);
   private readonly view = new Int32Array(this.sab);
   private readonly held = new Map<number, Held>();
   private readonly free: number[] = [];
+  private readonly directories = new Set<{ dir: string }>();
   private next = 0;
   checks = 0;
   private readonly inodeOf: InodeOf;
@@ -94,10 +101,17 @@ export class CwdTable {
     }
   }
 
+  trackDirectory(meta: { dir: string }): () => void {
+    this.directories.add(meta);
+    return () => void this.directories.delete(meta);
+  }
+
   renamed(from: string, to: string): void {
+    for (const meta of this.directories) meta.dir = relocated(meta.dir, from, to);
     for (const [slot, held] of this.held) {
-      if (held.dead || !under(held.path, from)) continue;
-      held.path = to + held.path.slice(from.length);
+      const moved = relocated(held.path, from, to);
+      if (held.dead || moved === held.path) continue;
+      held.path = moved;
       Atomics.add(this.view, slot, 1);
     }
   }
@@ -178,6 +192,7 @@ export class HeldCwd {
 }
 
 export interface HeldOptions {
+  trackDirectory?: TrackDirectory;
   cwds?: SharedArrayBuffer;
   cwdSlot?: number;
   cwdState?: { seen: number; dead: boolean };
@@ -191,9 +206,15 @@ export function heldInit(o: HeldOptions): { held?: HeldCwdInit } {
   return { held: { sab: o.cwds, slot: o.cwdSlot, ...state } };
 }
 
-export function heldHooks(o: HeldOptions): Pick<HeldOptions, 'cwdCheck' | 'cwdChdir'> {
+export function heldHooks(
+  o: HeldOptions
+): Pick<HeldOptions, 'cwdCheck' | 'cwdChdir' | 'trackDirectory'> {
   if (!o.cwdCheck || !o.cwdChdir) return {};
-  return { cwdCheck: o.cwdCheck, cwdChdir: o.cwdChdir };
+  return {
+    cwdCheck: o.cwdCheck,
+    cwdChdir: o.cwdChdir,
+    ...(o.trackDirectory && { trackDirectory: o.trackDirectory }),
+  };
 }
 
 export function inheritedCwd(chdir: boolean | undefined, parent: number | undefined) {

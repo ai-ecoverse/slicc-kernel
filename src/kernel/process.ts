@@ -12,6 +12,7 @@ import {
   TTY_MODE,
   ttyOpenable,
 } from '../fs/dac.ts';
+import { inDevTree } from '../fs/dev-removal.ts';
 import { chownAs } from '../fs/owners.ts';
 import type { FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
@@ -62,7 +63,7 @@ import {
   pollFile,
 } from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
-import type { CwdAnswer, HeldCwdReply } from './held-cwd.ts';
+import type { CwdAnswer, HeldCwdReply, TrackDirectory } from './held-cwd.ts';
 import { AsyncOps, HOST_OPS, type HostSyscall, hostSyscall, type LockTarget } from './host-ops.ts';
 import type { JobTable } from './jobs.ts';
 import type { KernelLocks } from './lock-service.ts';
@@ -575,6 +576,7 @@ export interface WasmProcessOptions {
   ignored?: number;
 
   cwdCheck?: () => Promise<CwdAnswer>;
+  trackDirectory?: TrackDirectory;
 
   cwdChdir?: (path: string) => Promise<HeldCwdReply>;
 
@@ -1894,7 +1896,7 @@ export class WasmProcess {
       case 'fd-dup':
         return { ok: true, kind: 'json', json: this.fds.dup(req.fd, req.min ?? 3) };
       case 'fd-reserve':
-        return { ok: true, kind: 'json', json: this.reserve(req.fd, req.min, req.meta) };
+        return { ok: true, kind: 'json', json: await this.reserve(req.fd, req.min, req.meta) };
       case 'fd-promote':
         await this.promote(req);
         return { ok: true, kind: 'void' };
@@ -2096,10 +2098,49 @@ export class WasmProcess {
     );
   }
 
-  private reserve(fd: number | undefined, min = 3, meta?: HeldMeta): number {
-    if (fd === undefined) return this.fds.install(heldFile(meta), Math.max(3, min));
-    if (this.fds.has(fd)) throw new KernelError('EBADF');
-    this.fds.installAt(fd, heldFile(meta));
+  private async trackableDir(path: string): Promise<boolean> {
+    try {
+      const g = this.guarded();
+      if (g) {
+        const walked = await walk(g.fs, g.cred, path, true, g.links);
+        if (walked.denied || !walked.perm || walked.path !== path) return false;
+      }
+      return (await this.heldStat({ path })).isDirectory;
+    } catch (err) {
+      if (typeof (err as { code?: unknown } | null)?.code !== 'string') throw err;
+      return false;
+    }
+  }
+
+  private reserve(fd: number | undefined, min = 3, meta?: HeldMeta): Promise<number> | number {
+    const track = this.options.trackDirectory;
+    if (
+      !track ||
+      !meta ||
+      !('dir' in meta) ||
+      meta.preopen !== undefined ||
+      kernelTree(meta.dir) ||
+      inDevTree(meta.dir)
+    )
+      return this.reserveFile(fd, min, heldFile(meta));
+    return this.unmissed(
+      async () => meta.dir,
+      (path) => this.trackableDir(path),
+      (valid) => {
+        const file = heldFile(meta);
+        const at = this.reserveFile(fd, min, file);
+        if (valid) file.onClose(track(meta));
+        return at;
+      }
+    );
+  }
+
+  private reserveFile(fd: number | undefined, min: number, file: OpenFile): number {
+    if (fd === undefined) fd = this.fds.install(file, Math.max(3, min));
+    else {
+      if (this.fds.has(fd)) throw new KernelError('EBADF');
+      this.fds.installAt(fd, file);
+    }
     return fd;
   }
 

@@ -375,10 +375,20 @@ export class WasiFds {
     this.bump(fd);
   }
 
+  private readonly dirEpoch = new WeakMap<WasiEntry, number>();
+
   get(fd: number): WasiEntry {
     const e = this.find(fd);
     if (!e) throw new WasiError('EBADF');
     if (e.type === 'file') this.followRenames();
+    if (e.type === 'dir' && e.preopen === undefined) {
+      const epoch = this.fs.changes?.renames();
+      if (epoch === undefined || epoch !== (this.dirEpoch.get(e) ?? 0)) {
+        const { meta } = this.kernel.call({ op: 'fd-info', fd }) as FdInfo;
+        if (meta && 'dir' in meta) e.path = meta.dir;
+        if (epoch !== undefined) this.dirEpoch.set(e, epoch);
+      }
+    }
     return e;
   }
 
@@ -940,7 +950,7 @@ export class WasiFds {
     if (s?.isDirectory) {
       const asked = (oflags & OFLAGS.DIRECTORY) === 0 && (rights & RIGHTS.FD_WRITE) !== 0n;
       if (asked || (oflags & (OFLAGS.CREAT | OFLAGS.TRUNC)) !== 0) throw new WasiError('EISDIR');
-      return this.install({ type: 'dir', path });
+      return this.install({ type: 'dir', path: physical(this.fs, path, true) });
     }
     if (!s && !(oflags & OFLAGS.CREAT)) throw new WasiError('ENOENT');
     refuseWrite(s, oflags, rights);

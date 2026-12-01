@@ -373,6 +373,53 @@ const RELINKED = [
 const SETUP =
   'rm -rf /w /v; mkdir -p /w/d /w/e /v/sub && echo held-x > /w/d/x && echo held-x > /w/e/x && echo w-m > /w/m && echo v-m > /v/m && echo v-x > /v/sub/x';
 
+const DIRECTORY_FD = [
+  'import os, stat',
+  'flags = os.O_RDONLY | os.O_DIRECTORY',
+  "fd = os.open('link', flags)",
+  'dup = os.dup(fd)',
+  "child = os.posix_spawn('/bin/sh', ['sh', '-c', 'mv tree moved && mkdir -p tree/d'], dict(os.environ))",
+  'assert os.waitpid(child, 0)[1] == 0',
+  "ino = os.stat('moved/d').st_ino",
+  "print('stat', os.fstat(fd).st_ino == ino, os.stat(f'/proc/self/fd/{fd}/').st_ino == ino)",
+  'os.fchmod(dup, 0o751)',
+  'os.utime(fd, ns=(3000000000, 3000000000))',
+  "print('changed', [p for p in ('tree/d', 'moved/d') if stat.S_IMODE(os.stat(p).st_mode) == 0o751 and os.stat(p).st_mtime_ns == 3000000000])",
+  "os.rename('moved/d', 'moved/again')",
+  "print('again', os.fstat(dup).st_ino == os.stat('moved/again').st_ino, sorted(os.listdir(fd)))",
+  'os.close(dup)',
+  'os.close(fd)',
+].join('\n');
+
+for (const users of ['off', 'enforce']) {
+  test(
+    `a directory descriptor follows its directory and parent across renames, including when opened through a symlink, users ${users} (#1988)`,
+    TIMEOUT,
+    async (t) => {
+      const kernel = await createNodeKernel({ users });
+      t.after(() => kernel.terminate());
+      for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+      await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+      if (users === 'enforce') await kernel.users.add({ name: 'cone' });
+      const opts = {
+        cwd: users === 'off' ? '/home' : '/home/cone',
+        ...(users === 'enforce' && { user: 'cone' }),
+      };
+      const made = await kernel.run(
+        ['bash', '-c', 'mkdir -p tree/d && touch tree/d/mark && ln -s tree/d link'],
+        opts
+      );
+      assert.equal(made.status, 0, made.stderr);
+      const result = await kernel.run(['python3', '-c', DIRECTORY_FD], opts);
+      assert.deepEqual(result, {
+        status: 0,
+        stdout: "stat True True\nchanged ['moved/d']\nagain True ['mark']\n",
+        stderr: '',
+      });
+    }
+  );
+}
+
 const SHELL_RELINKED =
   'cd /w/d && mv /w/d /w/held && ln -s /v/sub /w/d && cat x; cat ../m; /bin/pwd; cd /w/e && (cd / && mv /w/e /w/away && ln -s /v/sub /w/e) && cat x; cat ../m; /bin/pwd';
 

@@ -3383,6 +3383,7 @@ export class Launcher {
   private heldFor(pid: number, slot: number): HeldOptions {
     return {
       cwds: this.cwds.sab,
+      trackDirectory: (meta) => this.cwds.trackDirectory(meta),
       cwdSlot: slot,
       cwdState: this.cwds.stateOf(slot),
       cwdCheck: async () => {

@@ -40,7 +40,13 @@ import type { DeviceNodes } from './devices.ts';
 import type { EmbedderBroker } from './embedder.ts';
 import { type FdTable, kernelFdKind, type OpenFile } from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
-import { type CwdAnswer, type HeldCwdReply, heldHooks, heldInit } from './held-cwd.ts';
+import {
+  type CwdAnswer,
+  type HeldCwdReply,
+  heldHooks,
+  heldInit,
+  type TrackDirectory,
+} from './held-cwd.ts';
 import type { JobTable } from './jobs.ts';
 import { type Admission, JsThreads, jsThreadCap } from './js-threads.ts';
 import type { KernelLocks } from './lock-service.ts';
@@ -95,6 +101,7 @@ export interface SpawnWasmOptions {
   admission: Admission;
   changes?: SharedArrayBuffer;
   cwds?: SharedArrayBuffer;
+  trackDirectory?: TrackDirectory;
   cwdSlot?: number;
   cwdState?: { seen: number; dead: boolean };
   cwdCheck?: () => Promise<CwdAnswer>;
