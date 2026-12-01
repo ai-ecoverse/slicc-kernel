@@ -424,6 +424,27 @@ test('the exec directory walk observes search permission on each directory it tr
   );
 });
 
+test('a dangling PATH entry cannot reach a cwd Wasm through a missing directory followed by ..', async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-coreutils', 'wasix-python'])
+    await install(kernel, name, /^lib\/libpython[^/]*\.a$/);
+  await kernel.writeFile(
+    '/work/prog',
+    await readFile(new URL('./fixtures/exetest/bin/exetest.wasm', import.meta.url)),
+    { mode: 0o755 }
+  );
+  await kernel.run(['mkdir', 'bin'], { cwd: '/work' });
+  const made = await kernel.run(['ln', '-s', '../missing/../prog', 'bin/prog'], { cwd: '/work' });
+  assert.equal(made.status, 0, made.stderr);
+  const code =
+    'import os\nos.environ["PATH"] = "bin"\ntry:\n p = os.posix_spawnp("prog", ["prog"], {})\nexcept FileNotFoundError:\n print("ENOENT")\nelse:\n print("ran", os.waitpid(p, 0)[1])';
+  const run = () => kernel.run(['python3', '-c', code], { cwd: '/work' });
+  assert.deepEqual(await run(), { status: 0, stdout: 'ENOENT\n', stderr: '' });
+  assert.equal((await kernel.run(['mkdir', 'missing'], { cwd: '/work' })).status, 0);
+  assert.match((await run()).stdout, /ran 0\n$/);
+});
+
 const ORDERED = [
   'import ctypes, errno, os',
   'libc = ctypes.CDLL(None)',
@@ -530,6 +551,70 @@ for (const users of ['off', 'enforce']) {
     assert.match(loop.stderr, /lp\/prog: Symbolic link loop/);
   });
 }
+
+const LIMITS = `import errno, os
+
+def spawn(label, name, path=None):
+    try:
+        if path is not None:
+            os.environ['PATH'] = path
+        fn = os.posix_spawn if path is None else os.posix_spawnp
+        pid = fn(name, ['true'], dict(os.environ))
+        print(label, os.waitpid(pid, 0)[1] >> 8)
+    except OSError as e:
+        print(label, errno.errorcode[e.errno])
+
+suffix = 'usr/bin/true'
+for size in (4095, 4096):
+    spawn(size, '/' * (size - len(suffix)) + suffix)
+for size in (255, 256):
+    spawn(size, 'true', 'a' * size + ':/usr/bin')
+for size in (4095, 4096):
+    directory = '/' * (size - len(suffix)) + 'usr/bin'
+    spawn('candidate' + str(size), 'true', directory)
+spawn('first', 'true', '/usr/bin:' + 'a' * 256)
+spawn('prefix missing', 'true', '/missing/' + 'a' * 256 + ':/usr/bin')
+os.mkdir('/tmp/roundtrip')
+os.chdir('/tmp/roundtrip')
+os.mkdir(bytes([255]) * 85)
+name, = os.listdir(b'.')
+print('stored', len(name), os.path.isdir(name))
+os.rmdir(name)
+try:
+    os.mkdir(bytes([255]) * 86)
+except OSError as e:
+    print('create', errno.errorcode[e.errno])
+os.mkdir(bytes.fromhex('efbbbf') + b'x')
+print('BOM', os.listdir(b'.') == [b'x'])
+try:
+    os.execv('/' * 4096 + 'absent', ['absent'])
+except OSError as e:
+    print('exec', errno.errorcode[e.errno])`;
+
+test('spawn and exec count the program path and each PATH candidate in bytes before stripping slashes; an overlong candidate stops the search (#2035)', {
+  timeout: 180_000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  const r = await kernel.run(['python3', '-c', LIMITS], { cwd: '/' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.stdout.trim().split('\n'), [
+    '4095 0',
+    '4096 ENAMETOOLONG',
+    '255 0',
+    '256 ENAMETOOLONG',
+    'candidate4095 0',
+    'candidate4096 ENAMETOOLONG',
+    'first 0',
+    'prefix missing 0',
+    'stored 255 True',
+    'create ENAMETOOLONG',
+    'BOM True',
+    'exec ENAMETOOLONG',
+  ]);
+});
 
 const UNSEARCHED = [
   'import errno, os',

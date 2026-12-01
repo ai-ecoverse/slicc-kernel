@@ -26,7 +26,7 @@ const SPAWN = [
   'libc.posix_spawn_file_actions_addchdir_np.argtypes = [ctypes.c_void_p, ctypes.c_char_p]',
   'libc.posix_spawn_file_actions_addfchdir_np.argtypes = [ctypes.c_void_p, ctypes.c_int]',
   'libc.posix_spawn_file_actions_addopen.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]',
-  'def spawn(label, *dirs):',
+  "def spawn(label, *dirs, program=b'/bin/sh'):",
   '    actions = ctypes.create_string_buffer(256)',
   '    libc.posix_spawn_file_actions_init(actions)',
   '    for d in dirs:',
@@ -41,7 +41,7 @@ const SPAWN = [
   "    argv = (ctypes.c_char_p * 4)(b'/bin/sh', b'-c', b'echo \"  in $(pwd)\"', None)",
   '    envp = (ctypes.c_char_p * 1)(None)',
   '    print(label, flush=True)',
-  "    rc = libc.posix_spawn(ctypes.byref(pid), b'/bin/sh', actions, None, argv, envp)",
+  '    rc = libc.posix_spawn(ctypes.byref(pid), program, actions, None, argv, envp)',
   "    print('  ' + (errno.errorcode.get(rc, str(rc)) if rc else 'exit %d' % (os.waitpid(pid.value, 0)[1] >> 8)), flush=True)",
   "spawn('missing then valid', 'missing', '/tmp')",
   "spawn('valid then relative', 'a', 'b')",
@@ -84,8 +84,11 @@ const SPAWN = [
   "spawn('open directory for writing', ('a', os.O_WRONLY))",
   "spawn('open directory with truncate', ('a', os.O_RDONLY | os.O_TRUNC))",
   "spawn('chdir to tty', '/tmp/../dev/tty')",
-  "spawn('invalid bytes are not three bytes each', b'\\xff' * 1366 + b'x')",
-  "spawn('BOM counts in the byte length', b'\\xef\\xbb\\xbf' + b'/' * 4093)",
+  "spawn('missing action before long program', '/missing', program=b'/' * 4096)",
+  "spawn('create before long program', ('early', os.O_CREAT | os.O_WRONLY), program=b'/' * 4096)",
+  "print('early exists', os.path.exists('early'), flush=True)",
+  "spawn('overlong stored component', b'\\xff' * 1366 + b'x')",
+  "spawn('leading BOM is not stored', b'\\xef\\xbb\\xbf' + b'/' * 4093)",
 ].join('\n');
 
 for (const users of ['off', 'enforce']) {
@@ -176,10 +179,16 @@ for (const users of ['off', 'enforce']) {
       '  EISDIR',
       'chdir to tty',
       '  ENOTDIR',
-      'invalid bytes are not three bytes each',
+      'missing action before long program',
       '  ENOENT',
-      'BOM counts in the byte length',
+      'create before long program',
       '  ENAMETOOLONG',
+      'early exists True',
+      'overlong stored component',
+      '  ENAMETOOLONG',
+      'leading BOM is not stored',
+      '  in /',
+      '  exit 0',
     ]);
   });
 }

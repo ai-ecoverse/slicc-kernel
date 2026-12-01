@@ -35,8 +35,8 @@ export function useKernelFdMetadata(Fs: ProcessFs, sys: ProcessSys, call: Call):
   };
   const ofPath = (path: string | object, follow: boolean): number | undefined => {
     if (typeof path !== 'string') return find((s) => s.node === path);
-    const fd = follow ? fdOfPath(path, Fs.cwd()) : undefined;
-    if (fd !== undefined) return kernelFd(Fs.getStream(fd));
+    const fd = fdOfPath(Fs, path);
+    if (follow && fd !== undefined) return kernelFd(Fs.getStream(fd));
     return find((s) => s.path === path);
   };
   const ofFd = (fd: number): number | undefined => kernelFd(Fs.getStream(fd));

@@ -3,6 +3,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import wabtInit from 'wabt';
 import { createNodeKernel } from '../../dist/node.js';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
@@ -70,6 +71,291 @@ function withDylink(bytes, needed, runpath) {
     ...bytes.subarray(start + size),
   ]);
 }
+
+const probePackage = (commands) => JSON.stringify({ slicc: { abi: 'wasi', commands } });
+
+async function linkedWat(wabt, name, wat) {
+  const compiled = wabt.parseWat(name, wat);
+  try {
+    const { buffer } = compiled.toBinary({});
+    const section = [...encoded('dylink.0'), 1, 4, 96, 0, 0, 0];
+    return new Uint8Array([
+      ...buffer.subarray(0, 8),
+      0,
+      ...uleb(section.length),
+      ...section,
+      ...buffer.subarray(8),
+    ]);
+  } finally {
+    compiled.destroy();
+  }
+}
+
+const dl =
+  '(import "wasix_32v1" "dlopen" (func $open (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))';
+const mem = '(import "env" "memory" (memory 1)) (import "env" "__memory_base" (global $base i32))';
+const openAt = (name) =>
+  `(call $open (global.get $base) (i32.const ${name.length}) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.add (global.get $base) (i32.const 80)))`;
+
+test('initial relocation binds a pointer in main to a needed object before its constructor runs', async (t) => {
+  const k = await createNodeKernel({ users: 'off' });
+  t.after(() => k.terminate());
+  const base = new URL('fixtures/dst-reloc/', import.meta.url);
+  await k.writeFile(
+    '/node_modules/reloc/package.json',
+    probePackage({ reloc: { wasm: 'main.wasm' } })
+  );
+  for (const file of ['main.wasm', 'libreloc.so'])
+    await k.writeFile('/node_modules/reloc/' + file, await readFile(new URL(file, base)));
+  const r = await k.run(['reloc'], { env: { LD_LIBRARY_PATH: '/node_modules/reloc' } });
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('a constructor using main dlopen gets main origin, while a direct side import gets its own origin', async (t) => {
+  const k = await createNodeKernel({ users: 'off' });
+  t.after(() => k.terminate());
+  const wabt = await wabtInit();
+  const a = '$ORIGIN/side/a.so',
+    b = '$ORIGIN/b.so',
+    c = '$ORIGIN/main-only.so';
+  const main = await linkedWat(
+    wabt,
+    'main',
+    `(module ${mem} ${dl}
+    (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+    (data (global.get $base) "${a}")
+    (func (export "main_opens") (result i32)
+      (call $open (i32.add (global.get $base) (i32.const 32)) (i32.const ${c.length}) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.add (global.get $base) (i32.const 84))))
+    (data $c "${c}")
+    (func (export "_start")
+      (memory.init $c (i32.add (global.get $base) (i32.const 32)) (i32.const 0) (i32.const ${c.length}))
+      (call $exit ${openAt(a)})))`
+  );
+  const side = await linkedWat(
+    wabt,
+    'side',
+    `(module ${mem} ${dl}
+    (data (global.get $base) "${b}")
+    (func (export "__wasm_call_ctors") (if ${openAt(b)} (then unreachable))))`
+  );
+  const inner = await linkedWat(
+    wabt,
+    'inner',
+    `(module (import "env" "main_opens" (func $main (result i32))) (func (export "__wasm_call_ctors") (if (call $main) (then unreachable))))`
+  );
+  await k.writeFile(
+    '/node_modules/caller/package.json',
+    probePackage({ caller: { wasm: 'run.wasm' } })
+  );
+  for (const [name, bytes] of [
+    ['run.wasm', main],
+    ['side/a.so', side],
+    ['side/b.so', inner],
+    ['main-only.so', await linkedWat(wabt, 'leaf', '(module)')],
+  ])
+    await k.writeFile('/node_modules/caller/' + name, bytes);
+  const r = await k.run(['caller'], { cwd: '/tmp' });
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('a dlopen basename remains literal and diagnostics retain the asked spelling', async (t) => {
+  const k = await createNodeKernel({ users: 'off' });
+  t.after(() => k.terminate());
+  await k.writeFile(
+    '/node_modules/literal/package.json',
+    probePackage({ literal: { wasm: 'run.wasm' } })
+  );
+  await k.writeFile(
+    '/node_modules/literal/run.wasm',
+    await readFile(new URL('bin/dlfork.wasm', fixture))
+  );
+  const side = await readFile(new URL('lib/libdlside.so', fixture));
+  const dir = '/opt/names';
+  for (const name of ['$LIB', '${PLATFORM}', '$ORIGIN', '${LIB}suffix', '$PLATFORM_x']) {
+    await k.writeFile(dir + '/' + name, side);
+    const r = await k.run(['literal', name], {
+      cwd: '/tmp',
+      env: { LD_LIBRARY_PATH: '/absent;' + dir },
+    });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+  }
+  for (const name of ['$ORIGIN/missing.so', '$LIB/lost.so', '${ORIGIN}suffix/not-here']) {
+    const r = await k.run(['literal', name], { cwd: '/tmp' });
+    assert.deepEqual(
+      [r.status, r.stdout],
+      [1, `dlopen: ${name}: cannot open shared object file: No such file or directory\n`]
+    );
+  }
+});
+
+test('a missing main NEEDED produces a loader diagnostic and status 127', async (t) => {
+  const k = await createNodeKernel({ users: 'off' });
+  t.after(() => k.terminate());
+  await k.writeFile(
+    '/node_modules/missing/package.json',
+    probePackage({ missing: { wasm: 'run.wasm' } })
+  );
+  await k.writeFile(
+    '/node_modules/missing/run.wasm',
+    withDylink(await readFile(new URL('bin/dlfork.wasm', fixture)), ['not-installed.so'], [])
+  );
+  const r = await k.run(['missing']);
+  assert.equal(r.status, 127);
+  assert.match(
+    r.stderr,
+    /^[^\n]+: error while loading shared libraries: not-installed\.so: cannot open shared object file: No such file or directory\n$/
+  );
+  assert.equal(r.stdout, '');
+});
+
+test('WASIX uses dynamic string tokens in main and side dependencies, runpaths, dlopen names and the library path', async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  const base = '/node_modules/dst/bin';
+  const main = await readFile(new URL('bin/dlfork.wasm', fixture));
+  const side = await readFile(new URL('lib/libdlside.so', fixture));
+  await kernel.writeFile(
+    '/node_modules/dst/package.json',
+    JSON.stringify({
+      slicc: {
+        abi: 'wasi',
+        commands: { dst: { wasm: 'bin/run.wasm' }, needed: { wasm: 'bin/needed.wasm' } },
+      },
+    })
+  );
+  await kernel.writeFile(`${base}/run.wasm`, withDylink(main, [], ['${ORIGIN}/$LIB/$PLATFORM']));
+  await kernel.writeFile(`${base}/needed.wasm`, withDylink(main, ['$ORIGIN/boot.so'], []));
+  await kernel.writeFile(`${base}/boot.so`, side);
+  await kernel.writeFile(
+    `${base}/lib/wasm32/run.so`,
+    withDylink(side, ['${ORIGIN}/nested/$LIB/dep.so'], [])
+  );
+  await kernel.writeFile(`${base}/lib/wasm32/nested/lib/dep.so`, side);
+  await kernel.writeFile(`${base}/env/lib/wasm32/env.so`, side);
+  const lines = [];
+  for (const [cmd, name] of [
+    ['dst', 'run.so'],
+    ['dst', '${ORIGIN}/boot.so'],
+    ['dst', 'env.so'],
+    ['needed', '$ORIGIN/needed.wasm'],
+  ]) {
+    const r = await kernel.run([cmd, name], {
+      cwd: '/tmp',
+      env: { LD_LIBRARY_PATH: '/absent:$ORIGIN/env/${LIB}/${PLATFORM}' },
+    });
+    lines.push([r.status, r.stdout.split('\n')[0]]);
+  }
+  assert.deepEqual(
+    lines,
+    Array.from({ length: 4 }, () => [0, 'parent: add=47 count=42 inits=1'])
+  );
+});
+
+test('an ordinary WASIX launch searches an environment-only directory; sudo-pinned and unequal-ID launches do not', {
+  timeout: 180_000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasm-coreutils');
+  await install(kernel, 'wasix-python');
+  await kernel.users.add({ name: 'cone' });
+  const folder = '/opt/dst-test';
+  const lib = 'only-in-env.so';
+  await kernel.writeFile(`${folder}/${lib}`, await readFile(new URL('lib/libdlside.so', fixture)));
+  const env = { LD_LIBRARY_PATH: folder };
+  await kernel.writeFile(
+    '/node_modules/probe/package.json',
+    JSON.stringify({
+      slicc: { abi: 'wasi', commands: { dlprobe: { wasm: 'bin/run.wasm', env } } },
+    })
+  );
+  await kernel.writeFile(
+    '/node_modules/probe/bin/run.wasm',
+    await readFile(new URL('bin/dlfork.wasm', fixture))
+  );
+  await kernel.writeFile(
+    '/etc/sudoers.d/dlprobe',
+    'NOPASSWD cone (cone) Cmnd /usr/bin/dlprobe only-in-env.so\n'
+  );
+  assert.equal((await kernel.run(['chmod', '440', '/etc/sudoers.d/dlprobe'])).status, 0);
+  const as = { user: 'cone', cwd: '/home/cone', env };
+  const normal = await kernel.run(['dlprobe', lib], as);
+  assert.equal(normal.status, 0, normal.stderr + normal.stdout);
+  assert.match(normal.stdout, /^parent: add=47/);
+  const missing = `dlopen: ${lib}: cannot open shared object file: No such file or directory\n`;
+  const sudo = await kernel.run(['sudo', '-n', '-u', 'cone', '/usr/bin/dlprobe', lib], as);
+  assert.deepEqual([sudo.status, sudo.stdout], [1, missing], sudo.stderr);
+  const script = [
+    'import os',
+    "uid = os.stat('/home/cone').st_uid",
+    'os.setresuid(0, uid, uid)',
+    `os.execve('/usr/bin/dlprobe', ['dlprobe','${lib}'], dict(os.environ))`,
+  ].join('\n');
+  const different = await kernel.run(['python3', '-c', script], { cwd: '/', env });
+  assert.deepEqual([different.status, different.stdout], [1, missing], different.stderr);
+});
+
+test('secure libraries use the target owner, filter ORIGIN runpaths, and refuse tokenized NEEDED', {
+  timeout: 180_000,
+}, async (t) => {
+  const k = await createNodeKernel({ users: 'enforce' });
+  t.after(() => k.terminate());
+  await install(k, 'wasm-coreutils');
+  await k.users.add({ name: 'cone' });
+  const base = '/node_modules/secure/bin';
+  const main = await readFile(new URL('bin/dlfork.wasm', fixture));
+  const side = await readFile(new URL('lib/libdlside.so', fixture));
+  const own = '/home/cone/own.so';
+  await k.writeFile(own, side);
+  await k.writeFile(`/prefix${base}/lib/pick.so`, 'invalid origin position');
+  await k.writeFile(`${base}tail/pick.so`, 'invalid origin suffix');
+  const change = await k.run(['chown', 'cone', own]);
+  assert.equal(change.status, 0, change.stderr);
+  const paths = ['/prefix/$ORIGIN/lib', '${ORIGIN}tail', '$ORIGIN/owned', '$ORIGIN/trusted'];
+  await k.writeFile(
+    '/node_modules/secure/package.json',
+    probePackage({ sprobe: { wasm: 'bin/run.wasm' }, sneeded: { wasm: 'bin/needed.wasm' } })
+  );
+  await k.writeFile(`${base}/run.wasm`, withDylink(main, [], paths));
+  await k.writeFile(`${base}/needed.wasm`, withDylink(main, ['${LIB}/boot.so'], []));
+  await k.writeFile(`${base}/trusted/pick.so`, side);
+  await k.writeFile(`${base}/owned/pick.so`, 'not a library');
+  assert.equal((await k.run(['chown', 'cone', `${base}/owned`])).status, 0);
+  await k.writeFile(`${base}/side-token.so`, withDylink(side, ['$ORIGIN/own-source.so'], []));
+  const policy = [
+    `NOPASSWD cone (root) Cmnd /usr/bin/sprobe ${own}`,
+    `NOPASSWD cone (cone) Cmnd /usr/bin/sprobe ${own}`,
+    'NOPASSWD cone (cone) Cmnd /usr/bin/sprobe pick.so',
+    `NOPASSWD cone (cone) Cmnd /usr/bin/sprobe ${base}/side-token.so`,
+    'NOPASSWD cone (cone) Cmnd /usr/bin/sneeded x',
+  ];
+  await k.writeFile('/etc/sudoers.d/probes', policy.join('\n') + '\n');
+  assert.equal((await k.run(['chmod', '440', '/etc/sudoers.d/probes'])).status, 0);
+  const run = (user, cmd, arg) =>
+    k.run(['sudo', '-n', '-u', user, '/usr/bin/' + cmd, arg], { cwd: '/home/cone', user: 'cone' });
+  const denied = await run('root', 'sprobe', own);
+  assert.deepEqual(
+    [denied.status, denied.stdout],
+    [1, `dlopen: ${own}: cannot open shared object file: Permission denied\n`],
+    denied.stderr
+  );
+  for (const arg of [own, 'pick.so']) {
+    const loaded = await run('cone', 'sprobe', arg);
+    assert.equal(loaded.status, 0, loaded.stdout + loaded.stderr);
+  }
+  const blocked = await run('cone', 'sprobe', `${base}/side-token.so`);
+  assert.deepEqual(
+    [blocked.status, blocked.stdout],
+    [1, 'dlopen: $ORIGIN/own-source.so: DST not allowed in SUID/SGID programs\n'],
+    blocked.stderr
+  );
+  const startup = await run('cone', 'sneeded', 'x');
+  assert.equal(startup.status, 127, startup.stderr);
+  assert.match(
+    startup.stderr,
+    /error while loading shared libraries: \$\{LIB\}\/boot\.so: DST not allowed in SUID\/SGID programs/
+  );
+});
 
 for (const users of ['off', 'enforce']) {
   test(`a WASIX side module reached through a symlink in another directory finds its needed libraries from the directory of the link, as $ORIGIN and as the first search entry, $ORIGIN keeps the spelling the library was found by, and a $& in it stays literal, with users ${users} (#1999)`, {

@@ -26,7 +26,7 @@ export const JS_THREAD_OWNED_FDS = 1024;
 export interface WasmProgram {
   abi?: 'emscripten' | 'wasi';
   emscripten?: 'kernel';
-  checkedLibraries?: true;
+  checkedLibraries?: true | 'secure';
   glue: string;
   module: WebAssembly.Module;
   memory?: ImportedMemory;
@@ -82,6 +82,7 @@ export type ForkStream = KernelStreamEntry | { fd: number; path: string; flags: 
 export interface InheritedFd {
   fd: number;
   kind: KernelFdKind;
+  dir?: string;
   device?: DeviceMeta;
   flags?: number;
   cloexec?: boolean;

@@ -233,7 +233,7 @@ type FsRequest = Omit<SyncFsRequest, 'token'>;
 function holds(
   json: (req: FsRequest, path: string) => unknown,
   run: (req: FsRequest, path: string) => SyncFsResult
-): Pick<SyncFsPosixBridge, 'hold' | 'heldReal'> {
+): Pick<SyncFsPosixBridge, 'hold' | 'heldReal' | 'resizeAccess'> {
   const reals = new Map<number, string>();
   return {
     hold: (path, held, open, handle, want = 0, seen = {}) => {
@@ -251,6 +251,9 @@ function holds(
       return undefined;
     },
     heldReal: (handle) => reals.get(handle),
+    resizeAccess: (path, handle) => {
+      run({ op: 'access', path, arg2: 'resize', handle }, path);
+    },
   };
 }
 
@@ -288,6 +291,24 @@ function directoryViews(
         unscoped: opts.unscoped ?? base,
       }),
     ...(opts.unscoped && { unscoped: opts.unscoped }),
+  };
+}
+
+function accessMethods(
+  run: (req: FsRequest, label: string) => unknown,
+  json: (req: FsRequest, label: string) => unknown
+): Pick<SyncFsPosixBridge, 'checkPath' | 'access'> {
+  return {
+    checkPath: (raw, dir, mode, effective, nofollow) => {
+      const reply = json(
+        { op: 'access', path: dir, accessPath: raw, mode, effective, nofollow },
+        raw
+      );
+      return typeof reply === 'string' ? reply : reply === true;
+    },
+    access: (path, mode, kind = 'access', nofollow) => {
+      run({ op: 'access', path, mode, arg2: kind, ...(nofollow ? { nofollow } : {}) }, path);
+    },
   };
 }
 
@@ -472,9 +493,7 @@ export function createSyncFsSabBridge(
     ...(opts.owners ? { owners: true } : {}),
     ...(opts.links ? { links: true } : {}),
     ...(opts.changes ? { changes: new ChangeView(opts.changes) } : {}),
-    access: (path, mode, kind = 'access', nofollow) => {
-      run({ op: 'access', path, mode, arg2: kind, ...(nofollow ? { nofollow } : {}) }, path);
-    },
+    ...accessMethods(run, json),
     ...holds(json, run),
     statfs: (path = '/') => parseSyncFsUsage(json({ op: 'statfs', path }, path)),
     renames: (since, held) =>

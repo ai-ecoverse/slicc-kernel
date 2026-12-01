@@ -8,12 +8,22 @@ export interface SudoFiles {
   hashes: FileMap;
   routes: FileMap;
   routeSha256?: string;
+  chainSha256?: string;
   scripts?: string[];
 }
 
 interface Read {
   head: Uint8Array;
   hash: string;
+}
+
+async function fingerprint(bytes: Uint8Array): Promise<Read> {
+  return { head: new Uint8Array(bytes.subarray(0, HEADER_BYTES)), hash: await sha256(bytes) };
+}
+
+interface ManifestRead {
+  text: string;
+  read: Read;
 }
 
 interface FileAccess {
@@ -26,6 +36,11 @@ export class SudoReads {
   private readonly access: FileAccess;
   private readonly reads = new Map<string, Promise<Read | undefined>>();
   private readonly names = new Map<string, string>();
+  private readonly documents = new Map<string, Promise<string>>();
+  private readonly manifestFiles = new Map<string, Promise<ManifestRead>>();
+  private readonly observed = new Set<string>();
+  readonly interpreters: string[][] = [];
+  chainSha256?: string;
 
   readonly operandsFromEnd = new Map<number, string>();
   readonly snapshots: ReadonlyMap<string, Uint8Array>;
@@ -38,17 +53,65 @@ export class SudoReads {
   private bytes(real: string): Promise<Read | undefined> {
     let read = this.reads.get(real);
     if (!read) {
-      const saved = this.snapshots.get(real);
-      read = (saved ? Promise.resolve(saved) : this.access.read(real)).then(
-        async (data) => ({
-          head: new Uint8Array(data.subarray(0, HEADER_BYTES)),
-          hash: await sha256(data),
-        }),
-        () => undefined
-      );
+      read = this.raw(real).then(fingerprint, () => undefined);
       this.reads.set(real, read);
     }
     return read;
+  }
+
+  private raw(real: string): Promise<Uint8Array> {
+    const saved = this.snapshots.get(real);
+    return saved ? Promise.resolve(saved) : this.access.read(real);
+  }
+
+  manifest(
+    path: string,
+    verify: (real: string, hash: string) => Promise<void>,
+    raw: (real: string) => Promise<Uint8Array>
+  ): Promise<string> {
+    let found = this.documents.get(path);
+    if (!found) {
+      found = this.readManifest(path, verify, raw);
+      this.documents.set(path, found);
+    }
+    return found;
+  }
+
+  private async readManifest(
+    path: string,
+    verify: (real: string, hash: string) => Promise<void>,
+    raw: (real: string) => Promise<Uint8Array>
+  ): Promise<string> {
+    const real = await this.access.real(path);
+    this.saw(path, real);
+    const { text, read } = await this.document(real, raw);
+    this.observed.add(path);
+    await verify(real, read.hash);
+    return text;
+  }
+
+  private document(
+    real: string,
+    raw: (real: string) => Promise<Uint8Array>
+  ): Promise<ManifestRead> {
+    let found = this.manifestFiles.get(real);
+    if (!found) {
+      const saved = this.snapshots.get(real);
+      found = (saved ? Promise.resolve(saved) : raw(real)).then(async (data) => {
+        const bytes = new Uint8Array(data);
+        return { text: new TextDecoder().decode(bytes), read: await fingerprint(bytes) };
+      });
+      this.manifestFiles.set(real, found);
+      const earlier = this.reads.get(real);
+      this.reads.set(
+        real,
+        found.then(
+          async ({ read }) => (!earlier || (await earlier)?.hash === read.hash ? read : undefined),
+          () => undefined
+        )
+      );
+    }
+    return found;
   }
 
   private saw(path: string, real: string): void {
@@ -66,12 +129,19 @@ export class SudoReads {
     return (await this.bytes(real))?.head;
   }
 
+  private *inputs(paths: readonly string[]): Iterable<string> {
+    const primary = new Set(paths);
+    yield* primary;
+    for (const path of this.observed) if (!primary.has(path)) yield path;
+  }
+
   async bind(paths: readonly string[]): Promise<SudoFiles> {
     const hashes: FileMap = {};
     const routes: FileMap = {};
-    for (const path of new Set(paths)) {
+    for (const path of this.inputs(paths)) {
       if (await this.access.trusted(path)) continue;
-      const real = await this.access.real(path);
+      const real = await this.access.real(path).catch(() => undefined);
+      if (real === undefined) return { hashes: { ...hashes, [path]: '' }, routes };
       routes[path] = real;
       const seen = this.names.get(path);
       if (seen !== undefined && seen !== real) return { hashes: { ...hashes, [real]: '' }, routes };
@@ -80,7 +150,12 @@ export class SudoReads {
     const scripts = [...new Set(this.operandsFromEnd.values())].filter((path) =>
       Object.hasOwn(routes, path)
     );
-    const binding = { hashes, routes, ...(scripts.length ? { scripts } : {}) };
+    const binding = {
+      hashes,
+      routes,
+      ...(scripts.length ? { scripts } : {}),
+      ...(this.chainSha256 ? { chainSha256: this.chainSha256 } : {}),
+    };
     if (!Object.keys(routes).some((path) => path !== routes[path])) return binding;
     const pairs = Object.keys(routes)
       .sort()

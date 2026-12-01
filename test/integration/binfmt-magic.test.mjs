@@ -290,6 +290,177 @@ test('under sudo only root’s rules apply, never the caller’s own, and a user
   );
 });
 
+test('sudo reads a linked binfmt manifest for each decision instead of using a rule cached before its target changed', async (t) => {
+  const first = '/home/cone/first.json';
+  const second = '/home/cone/second.json';
+  const manifest = '/home/cone/rule.json';
+  const path = '/opt/program';
+  let changeWhilePending = false;
+  const { kernel, sh } = await boot(t, {
+    users: 'enforce',
+    approve: async () => {
+      if (changeWhilePending) await kernel.writeFile(manifest, await kernel.readFile(first));
+      return 'once';
+    },
+  });
+  await kernel.users.add({ name: 'cone', groups: ['sudo'] });
+  await kernel.writeFile('/etc/sudoers.d/self', 'cone (cone) Cmnd *\n', { mode: 0o440 });
+  for (const [file, command] of [
+    [first, 'echoer'],
+    [second, 'other'],
+  ]) {
+    await kernel.writeFile(
+      file,
+      JSON.stringify({ name: 'rules', slicc: { binfmt: { fmt: elf(command) } } })
+    );
+  }
+  await kernel.writeFile(manifest, await kernel.readFile(first), { mode: 0o666 });
+  const setup = await sh(
+    `mkdir -p /node_modules/rules && ln -s ${manifest} /node_modules/rules/package.json`
+  );
+  assert.equal(setup.status, 0, setup.stderr);
+  await put(kernel, path, aarch64());
+  const cone = { cwd: '/', user: 'cone' };
+  const sudo = `sudo -u cone ${path}`;
+  assert.deepEqual(await sh(`${sudo} && cp ${second} ${manifest} && ${sudo}`, cone), {
+    status: 0,
+    stdout: `echoer|${path}\nother|${path}\n`,
+    stderr: '',
+  });
+  changeWhilePending = true;
+  assert.deepEqual(await sh(sudo, cone), {
+    status: 1,
+    stdout: '',
+    stderr: `sudo: ${manifest} changed since it was approved\n`,
+  });
+});
+
+test('sudo uses the current linked catalog entry for both a named command and a binfmt interpreter', async (t) => {
+  const { kernel, sh } = await boot(t, { users: 'enforce', approve: () => 'once' });
+  await kernel.users.add({ name: 'cone', groups: ['sudo'] });
+  await kernel.writeFile('/etc/sudoers.d/self', 'cone (cone) Cmnd *\n', { mode: 0o440 });
+  const entry = (label) => {
+    const cmd = { abi: 'js', module: 'show.mjs', args: [label], env: { LABEL: label } };
+    return JSON.stringify({
+      name: 'pick',
+      slicc: { commands: { pick: cmd, ...(label === 'two' ? { newpick: cmd } : {}) } },
+    });
+  };
+  const dir = '/node_modules/pick';
+  const backing = '/home/cone/entry.json';
+  await kernel.writeFile(backing, entry('one'), { mode: 0o666 });
+  await kernel.writeFile('/home/cone/next.json', entry('two'));
+  await kernel.writeFile(
+    `${dir}/show.mjs`,
+    'export default async function main(ctx) { await ctx.write(1, ctx.argv[1] + " " + ctx.env.LABEL + "\\n"); }'
+  );
+  await pkg(kernel, '/node_modules/rules', { binfmt: { 'elf-aarch64': elf('pick') } });
+  await put(kernel, '/opt/input', aarch64());
+  const setup = await sh(`ln -s ${backing} ${dir}/package.json`);
+  assert.equal(setup.status, 0, setup.stderr);
+  const ran = await sh(
+    'sudo -u cone pick && cp next.json entry.json && sudo -u cone pick && sudo -u cone /opt/input && sudo -u cone newpick',
+    { user: 'cone', cwd: '/home/cone' }
+  );
+  assert.deepEqual(ran, { status: 0, stdout: 'one one\ntwo two\ntwo two\ntwo two\n', stderr: '' });
+});
+
+test('sudo binds an earlier writable manifest even when it supplied no winning rule', async (t) => {
+  const early = '/node_modules/aaa/package.json';
+  const path = '/opt/sample';
+  let asked;
+  const { kernel, sh } = await boot(t, {
+    users: 'enforce',
+    approve: async (req) => {
+      asked = req;
+      await kernel.writeFile(
+        early,
+        JSON.stringify({ slicc: { binfmt: { primary: { magic: '1234', command: 'echoer' } } } })
+      );
+      return 'once';
+    },
+  });
+  await kernel.users.add({ name: 'cone', groups: ['sudo'] });
+  await kernel.writeFile('/etc/sudoers.d/self', 'cone (cone) Cmnd *\n', { mode: 0o440 });
+  await kernel.writeFile(early, '{}', { mode: 0o666 });
+  await pkg(kernel, '/node_modules/rt', {
+    binfmt: { primary: elf('echoer'), secondary: elf('other') },
+  });
+  await put(kernel, path, aarch64());
+  const ran = await sh(`sudo -u cone ${path}`, { cwd: '/', user: 'cone' });
+  assert.deepEqual(ran, {
+    status: 1,
+    stdout: '',
+    stderr: `sudo: ${early} changed since it was approved\n`,
+  });
+  assert.deepEqual(
+    asked.userWritable.map((f) => f.path),
+    [early]
+  );
+});
+
+test('sudo compares the interpreter chain from approval at start and on replay even when no files needed hashing', async (t) => {
+  const path = '/opt/root-input';
+  const dir = '/node_modules/root-rules';
+  let saved;
+  let during;
+  const { kernel, sh } = await boot(t, {
+    users: 'enforce',
+    approve: (req) => {
+      saved = req;
+      return during();
+    },
+  });
+  await kernel.users.add({ name: 'cone', groups: ['sudo'] });
+  await kernel.writeFile('/etc/sudoers.d/self', 'cone (cone) Cmnd *\n', { mode: 0o440 });
+  const rule = (command) => pkg(kernel, dir, { binfmt: { fmt: elf(command) } });
+  await rule('echoer');
+  await put(kernel, path, aarch64());
+  const run = () => sh(`sudo -u cone ${path}`, { user: 'cone', cwd: '/' });
+  during = async () => {
+    await rule('other');
+    return 'once';
+  };
+  assert.deepEqual(await run(), {
+    status: 1,
+    stdout: '',
+    stderr: `sudo: ${path} changed since it was approved\n`,
+  });
+  assert.equal(saved.userWritable, undefined);
+  await rule('echoer');
+  during = () => 'deny';
+  assert.equal((await run()).status, 1);
+  await rule('other');
+  await assert.rejects(kernel.sudoRun(saved), {
+    code: 'EPERM',
+    message: `sudo: ${path} changed since it was requested`,
+  });
+});
+
+test('a vanished rule manifest reports the changed file rather than an unknown interpreter', async (t) => {
+  const manifest = '/node_modules/vanishing/package.json';
+  const path = '/opt/input';
+  const { kernel, sh } = await boot(t, {
+    users: 'enforce',
+    approve: async () => {
+      const removed = await sh(`rm ${manifest}`);
+      assert.equal(removed.status, 0, removed.stderr);
+      return 'once';
+    },
+  });
+  await kernel.users.add({ name: 'cone', groups: ['sudo'] });
+  await kernel.writeFile('/etc/sudoers.d/self', 'cone (cone) Cmnd *\n', { mode: 0o440 });
+  await kernel.writeFile(manifest, JSON.stringify({ slicc: { binfmt: { fmt: elf('echoer') } } }), {
+    mode: 0o666,
+  });
+  await put(kernel, path, aarch64());
+  assert.deepEqual(await sh(`sudo -u cone ${path}`, { user: 'cone', cwd: '/' }), {
+    status: 1,
+    stdout: '',
+    stderr: `sudo: ${manifest} changed since it was approved\n`,
+  });
+});
+
 const SPAWN_ARGV0 = `export default async function main(ctx) {
   const child = await ctx.spawn({ argv: ctx.argv.slice(2), argv0: ctx.argv[1] });
   await child.wait();

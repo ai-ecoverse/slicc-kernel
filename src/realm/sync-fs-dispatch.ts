@@ -20,6 +20,7 @@ import {
 } from '../fs/dac.ts';
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { chownAs, ownerOf } from '../fs/owners.ts';
+import { checkPathAccess } from '../fs/path-access.ts';
 import { physicalPathAsync } from '../fs/physical-path.ts';
 import {
   type FsStat,
@@ -31,7 +32,8 @@ import {
   type PwriteOptions,
   rangedOps,
 } from '../fs/types.ts';
-import { joinName, realTarget } from '../fs/walk.ts';
+import { joinName, parentOf, realTarget } from '../fs/walk.ts';
+import type { Cred } from '../kernel/cred.ts';
 import { resolveSyncFsToken, type SyncFsTokenEntry } from './sync-fs-token-registry.ts';
 import {
   type DirectoryRoute,
@@ -302,13 +304,8 @@ async function run(
     case 'rm':
       await fs.rm(path, { recursive: true });
       return done;
-    case 'rename': {
-      const to = fs.resolvePath(cwd, req.arg2 ?? '');
-      await fs.rename(renameSource(path, req.path), to);
-      entry.renamed?.(path, to);
-      const seq = entry.renameSeq?.(path, to);
-      return seq === undefined ? done : json({ seq });
-    }
+    case 'rename':
+      return runRename(entry, path, fs.resolvePath(cwd, req.arg2 ?? ''), req.path);
     case 'link':
       await fs.link(path, fs.resolvePath(cwd, req.arg2 ?? ''), req.mode === 1);
       return done;
@@ -571,9 +568,52 @@ async function followed(g: Guard, path: string) {
   return done;
 }
 
+async function resizeAccess(entry: SyncFsTokenEntry, path: string, handle: number, g: Guard) {
+  const changes = entry.replacements;
+  const gen = changes?.generation() ?? 0;
+  const identity = entry.heldIdentity?.(handle);
+  const held = entry.heldAt?.(handle);
+  if (!identity || !held || entry.keptFor?.(handle)) throw syncError('ESTALE', path);
+  const real = (await entry.fs.realpath?.(path, true)) ?? path;
+  const st = await entry.fs.stat(real);
+  if (!st.isFile || st.ino !== identity.ino) throw syncError('ESTALE', path);
+  if (identity.fid !== undefined && (st.fid ?? (await idOf(entry, real))) !== identity.fid)
+    throw syncError('ESTALE', path);
+  if (held !== real) {
+    if ((st.nlink ?? 1) < 2) throw syncError('ESTALE', path);
+    const other = await entry.fs.stat(held);
+    if (other.ino !== st.ino || other.dev !== st.dev) throw syncError('ESTALE', path);
+  }
+  if (st.readonly) throw syncError('EROFS', path);
+  await need(g, 'open', path, W_OK, { directory: false });
+  await writing(entry, real, HOLD_WRITE);
+  if (
+    entry.heldAt?.(handle) !== held ||
+    entry.keptFor?.(handle) ||
+    [path, real, held].some((p) => changes?.inFlight?.(p) || changes?.changedSince(p, gen))
+  )
+    throw syncError('ESTALE', path);
+  return done;
+}
+
 async function accessOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
   const g = guardOf(entry);
+  if (req.accessPath !== undefined) {
+    return json(
+      g
+        ? await checkPathAccess(
+            g,
+            path,
+            req.accessPath,
+            req.mode ?? 0,
+            req.effective === true,
+            req.nofollow === true
+          )
+        : false
+    );
+  }
   if (!g) return done;
+  if (req.arg2 === 'resize') return resizeAccess(entry, path, req.handle ?? -1, g);
   if (req.arg2 === 'follow') return followed(g, path);
   const open = req.arg2 === 'open';
   const cred = open || req.arg2 === 'eaccess' ? g.cred : realIds(g.cred);
@@ -654,6 +694,52 @@ async function copyOp(
   if (!owner) await fs.chmod(to, mode);
   entry.fresh?.(to);
   return done;
+}
+
+async function runRename(
+  entry: SyncFsTokenEntry,
+  from: string,
+  to: string,
+  raw: string
+): Promise<SyncFsResult> {
+  if (entry.preopened && (await samePreopen(entry.fs, entry.preopened, from, to))) return done;
+  await entry.fs.rename(renameSource(from, raw), to);
+  entry.renamed?.(from, to);
+  const seq = entry.renameSeq?.(from, to);
+  return seq === undefined ? done : json({ seq });
+}
+
+async function samePreopen(
+  fs: KernelFs,
+  preopened: NonNullable<SyncFsTokenEntry['preopened']>,
+  from: string,
+  to: string
+): Promise<boolean> {
+  const source = await fs.lstat(from);
+  if (!source.isDirectory) return false;
+  const dest = await fs.lstat(to).catch((err: unknown) => {
+    if ((err as { code?: string })?.code !== 'ENOENT') throw err;
+    return undefined;
+  });
+  const root = async (path: string, st: FsStat | undefined) => {
+    if (!st?.isDirectory) return false;
+    const id = `${st.dev ?? 0}:${st.ino}`;
+    if (preopened(path, id)) return true;
+    const real = await fs.realpath?.(path, false);
+    return real !== undefined && real !== path && preopened(real, id);
+  };
+  if (!(await root(from, source)) && !(await root(to, dest))) return false;
+  if (from === to || (dest && source.ino === dest.ino && source.dev === dest.dev)) return true;
+  const parent = parentOf(to);
+  const dir = await fs.stat(parent);
+  if (!dir.isDirectory) throw syncError('ENOTDIR', to);
+  if ((source.dev ?? 0) !== (dir.dev ?? 0)) throw syncError('EXDEV', to);
+  const physical = (await fs.realpath?.(parent, true)) ?? parent;
+  const old = (await fs.realpath?.(from, false)) ?? from;
+  if (physical === old || physical.startsWith(old === '/' ? '/' : old + '/'))
+    throw syncError('EINVAL', to);
+  if (dest && !dest.isDirectory) throw syncError('ENOTDIR', to);
+  throw syncError('EBUSY', to);
 }
 
 async function rmdir(fs: KernelFs, path: string): Promise<SyncFsResult> {
@@ -833,9 +919,14 @@ export function staleFdCount(): number {
   return staleFds;
 }
 
-export async function dispatchSyncFs(req: SyncFsRequest): Promise<SyncFsResult> {
+export async function dispatchSyncFs(
+  req: SyncFsRequest,
+  viewer?: Readonly<Cred>
+): Promise<SyncFsResult> {
   served++;
-  const entry = resolveSyncFsToken(req.token);
+  const original = resolveSyncFsToken(req.token);
+  const entry =
+    original && viewer && original.cred ? { ...original, cred: () => viewer } : original;
   if (!entry) return { ok: false, errno: 'EACCES', message: 'sync-fs: unknown or revoked token' };
   if (!req.directory && !req.targetDirectory) return serveRequest(entry, req);
   return routedRequest(entry, req);

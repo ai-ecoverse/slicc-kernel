@@ -85,7 +85,10 @@ export interface PollState {
   error?: boolean;
 }
 
+export const PATH_ONLY = 0o10000000;
+
 export interface KernelFile {
+  pathOnly?: true;
   reopen?(write: boolean): OpenFile;
 
   read?(max: number, signal?: AbortSignal): Promise<Uint8Array>;
@@ -370,6 +373,15 @@ export class FdTable {
 
   private readonly status = new Map<number, number>();
 
+  preopened(path: string, id: string): boolean {
+    for (const open of this.fds.values()) {
+      const m = open.file.heldMeta;
+      if (!m || !('dir' in m) || !m.preopen || m.preopen === '.' || m.preopen === './') continue;
+      if (m.rootId !== undefined ? m.rootId === id : m.dir === path) return true;
+    }
+    return false;
+  }
+
   get(fd: number): OpenFile {
     const file = this.fds.get(fd);
     if (!file) throw new KernelError('EBADF');
@@ -472,19 +484,28 @@ export class FdTable {
     return newFd;
   }
 
-  close(fd: number): void | Promise<void> {
+  take(fd: number): OpenFile {
     const file = this.get(fd);
     this.fds.delete(fd);
     this.cloexec.delete(fd);
     this.status.delete(fd);
-    return file.release();
+    return file;
   }
 
-  fork(): FdTable {
+  close(fd: number): void | Promise<void> {
+    return this.take(fd).release();
+  }
+
+  copyFiles(): FdTable {
     const child = new FdTable();
     for (const [fd, file] of this.fds) child.fds.set(fd, file.retain());
     for (const fd of this.cloexec) child.cloexec.add(fd);
     for (const [fd, flags] of this.status) child.status.set(fd, flags);
+    return child;
+  }
+
+  fork(): FdTable {
+    const child = this.copyFiles();
     child.handles = this.handles?.fork();
     return child;
   }
