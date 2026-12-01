@@ -217,3 +217,85 @@ test('a sealed exec is trusted only when every variant its environment can pick 
   }
   assert.deepEqual(consumed, [true, false, false]);
 });
+
+async function sudoKernel(t, variants, answer) {
+  const asked = [];
+  const approve = (req) => {
+    asked.push(req);
+    return answer(req);
+  };
+  const { kernel } = await kernelWith(t, variants, { users: 'enforce', approve });
+  await kernel.users.add({ name: 'cone', groups: ['sudo'] });
+  const root = async (script) => {
+    const r = await kernel.run(['bash', '-c', script], { cwd: '/' });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  await root(
+    `printf 'Defaults env_keep += "PYTHON_FORK"\\n' > /etc/sudoers.d/keep && chmod 440 /etc/sudoers.d/keep`
+  );
+  const cone = (script) =>
+    kernel.run(['bash', '-c', script], { cwd: '/', user: 'cone', env: { PATH: '/usr/bin:/bin' } });
+  return { asked, root, cone };
+}
+
+test("sudo runs the variant the kept environment picks from a package behind root's own links, hashing only what it hashed before", async (t) => {
+  const { asked, root, cone } = await sudoKernel(t, VARIANTS, () => 'once');
+  await root(
+    'mkdir -p /opt/store && mv /node_modules/pick /opt/store/pick && ln -s /opt/store/pick /node_modules/pick'
+  );
+  assert.deepEqual(await cone('PYTHON_FORK=true sudo pick; sudo pick'), {
+    status: 0,
+    stdout: 'fork\nplain\n',
+    stderr: '',
+  });
+  const store = '/opt/store/pick';
+  assert.deepEqual(
+    asked.at(-1).userWritable.map((file) => file.path),
+    [`${store}/bin/plain.wasm`, `${store}/package.json`]
+  );
+});
+
+test('a swap of the default and variant links after the approval runs neither, and sudo refuses a variant behind a link the caller can repoint', async (t) => {
+  const links = (plain, fork) =>
+    `cd /node_modules/pick/bin && ln -sfn /opt/x/${plain}.wasm plain.wasm && ln -sfn /opt/x/${fork}.wasm fork.wasm`;
+  const swap = { now: false };
+  const { root, cone } = await sudoKernel(t, VARIANTS, async () => {
+    if (swap.now) {
+      const r = await cone(links('fork', 'plain'));
+      assert.equal(r.status, 0, r.stderr);
+    }
+    return 'once';
+  });
+  await root(
+    `mkdir -p /opt/x && mv /node_modules/pick/bin/plain.wasm /node_modules/pick/bin/fork.wasm /opt/x/ && ${links('plain', 'fork')} && chown cone .`
+  );
+  assert.deepEqual(await cone('sudo pick'), { status: 0, stdout: 'plain\n', stderr: '' });
+  swap.now = true;
+  const swapped = await cone('sudo pick');
+  assert.equal(swapped.stdout, '');
+  assert.match(swapped.stderr, /^sudo: \/opt\/x\/\w+\.wasm changed since it was approved\n$/);
+  swap.now = false;
+  assert.equal((await cone(links('plain', 'fork'))).status, 0);
+  assert.deepEqual(await cone('PYTHON_FORK=true sudo pick'), {
+    status: 1,
+    stdout: '',
+    stderr: 'sudo: /opt/x/fork.wasm changed since it was approved\n',
+  });
+});
+
+test("an 'always' rule recorded while a command had no user-writable files doesn't run a variant that appears later where the caller can write", async (t) => {
+  const variants = [{ env: { PYTHON_FORK: 'true' }, wasm: 'opt/fork.wasm' }];
+  const { asked, root, cone } = await sudoKernel(t, variants, () => 'always');
+  await root('mkdir /node_modules/pick/opt && chown cone /node_modules/pick/opt');
+  assert.deepEqual(await cone('sudo pick'), { status: 0, stdout: 'plain\n', stderr: '' });
+  assert.equal(Object.hasOwn(asked.at(-1), 'userWritable'), false);
+  const n = asked.length;
+  const made = await cone('cp /node_modules/pick/bin/fork.wasm /node_modules/pick/opt/fork.wasm');
+  assert.equal(made.status, 0, made.stderr);
+  assert.deepEqual(await cone('PYTHON_FORK=true sudo -n pick'), {
+    status: 1,
+    stdout: '',
+    stderr: 'sudo: /node_modules/pick/opt/fork.wasm changed since it was approved\n',
+  });
+  assert.equal(asked.length, n);
+});

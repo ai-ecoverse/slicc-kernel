@@ -1,6 +1,6 @@
 import { access, X_OK } from './fs/access.ts';
 import { sha256 } from './fs/integrity.ts';
-import type { KernelFs, UsersMode } from './fs/types.ts';
+import type { FsStat, KernelFs, UsersMode } from './fs/types.ts';
 import { normalizePath } from './fs/types.ts';
 import type { Cred } from './kernel/cred.ts';
 import { TICKET_ENV } from './kernel/exec-ticket.ts';
@@ -47,6 +47,11 @@ const RAN_ONCE = "sudo: ran once; this command line can't be recorded as always"
 const ROOT_ONLY_MAX = 64;
 const OPERANDS_MAX = 256;
 const PATH_MAX = 4096;
+const LINKS_MAX = 40;
+
+function heldByRoot(st: FsStat | undefined): boolean {
+  return st?.uid === 0 && (st.isSymbolicLink || (st.mode & 0o022) === 0);
+}
 
 function userWritable(bound: Record<string, string>): { userWritable?: SudoFile[] } {
   const files = Object.entries(bound).map(([path, hex]) => ({ path, sha256: hex }));
@@ -561,6 +566,32 @@ export class Sudo {
       const at = `/${parts.slice(0, n).join('/')}`;
       const st = await this.o.fs.lstat(at).catch(() => undefined);
       if (!st || st.isSymbolicLink || st.uid !== 0 || (st.mode & 0o022) !== 0) return false;
+    }
+    return true;
+  }
+
+  async trustedThrough(path: string): Promise<boolean> {
+    const { fs } = this.o;
+    if (!heldByRoot(await fs.lstat('/').catch(() => undefined))) return false;
+    const queue = normalizePath(path).split('/').filter(Boolean);
+    const done: string[] = [];
+    for (let hops = 0; queue.length > 0; ) {
+      const part = queue.shift() as string;
+      if (part === '.' || part === '..') {
+        if (part === '..') done.pop();
+        continue;
+      }
+      const at = `/${[...done, part].join('/')}`;
+      const st = await fs.lstat(at).catch(() => undefined);
+      if (!heldByRoot(st)) return false;
+      if (!st?.isSymbolicLink) {
+        done.push(part);
+        continue;
+      }
+      if (++hops > LINKS_MAX) return false;
+      const target = await fs.readlink(at);
+      if (target.startsWith('/')) done.length = 0;
+      queue.unshift(...target.split('/').filter(Boolean));
     }
     return true;
   }

@@ -2080,7 +2080,7 @@ export class Launcher {
     const real = await this.sudoer.real(path);
     const hex = pinned[real];
     if (hex !== undefined) return { [real]: hex };
-    if (await this.sudoer.trusted(real)) return {};
+    if (await this.sudoer.trustedThrough(path)) return {};
     throw new ChangedError(changedText(real), real);
   }
 
