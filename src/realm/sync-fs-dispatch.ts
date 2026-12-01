@@ -276,7 +276,11 @@ async function run(
       return json(await fs.exists(path));
     case 'stat': {
       const gen = entry.replacements?.generation();
-      const st = statJson(await shownAs(entry, path, await fs.stat(path)));
+      const found = await shownAs(entry, path, await fs.stat(path));
+      const st = {
+        ...statJson(found),
+        ...(found.isDirectory && found.directoryPath === req.path ? { plainDir: true } : {}),
+      };
       return json(gen === undefined ? st : { ...st, gen });
     }
     case 'lstat': {

@@ -624,6 +624,7 @@ interface StartRequest {
   pid?: number;
   scrub?: Scrubber;
   cwdFrom?: number | undefined;
+  directory?: ChildSpawnRequest['directory'];
   exactCwd?: true;
   cwdSlot?: number | undefined;
 }
@@ -879,6 +880,15 @@ function withScriptEnv(target: Target, command: Command | undefined): Target {
 
 function memoriesOf(given: LauncherOptions['wasmMemories']): WasmMemories {
   return new WasmMemories(given?.ceiling ?? defaultCeiling(), given?.idleMs);
+}
+
+function forkInCwd(state: ForkState, cwd: string): ForkState {
+  const wasi = state.wasi;
+  if (!wasi || wasi.cwd === cwd) return { ...state, cwd };
+  const fds = wasi.fds.map((fd) =>
+    fd.type === 'dir' && (fd.preopen === '.' || fd.preopen === './') ? { ...fd, path: cwd } : fd
+  );
+  return { ...state, cwd, wasi: { ...wasi, cwd, fds } };
 }
 
 function childHandle(handle: WasmProcessHandle): ChildHandle {
@@ -2527,7 +2537,24 @@ export class Launcher {
     asked: Planned,
     req: Omit<StartRequest, 'program' | 'argv0' | 'args'>
   ): Promise<WasmProcessHandle> {
-    const cwd = await physicalPathAsync(this.base, req.cwd);
+    if (req.cwdFrom === undefined) return this.launchHeld(asked, req);
+    const inherited = this.cwds.share(req.cwdFrom);
+    try {
+      return await this.launchHeld(asked, req, inherited);
+    } finally {
+      this.cwds.release(inherited);
+    }
+  }
+
+  private async launchHeld(
+    asked: Planned,
+    req: Omit<StartRequest, 'program' | 'argv0' | 'args'>,
+    inherited?: number
+  ): Promise<WasmProcessHandle> {
+    const cwd =
+      this.cwds.pathOf(inherited) ??
+      req.directory?.meta.dir ??
+      (await physicalPathAsync(this.base, req.cwd));
     if (req.exactCwd && cwd !== req.cwd) {
       await req.fds.closeAll();
       throw sudoFailure('EACCES', `sudo: ${req.cwd} changed since it was requested`);
@@ -2545,16 +2572,21 @@ export class Launcher {
     const { target, args } = planned;
     const done = this.heldUrl(program);
     try {
-      const cwdSlot = await this.cwds.hold(cwd, req.cwdFrom);
+      const cwdSlot =
+        inherited ??
+        (req.directory
+          ? this.cwds.holdKnown(req.directory.meta.dir, req.directory.id)
+          : await this.cwds.hold(cwd));
       const handle = await this.admitted(
         program,
         req.fds,
-        (fds, quietOom) =>
-          this.start({
+        async (fds, quietOom) => {
+          if (req.directory) await req.directory.current();
+          return this.start({
             ...req,
             fds,
             quietOom,
-            cwd,
+            cwd: req.directory?.meta.dir ?? this.cwds.pathOf(cwdSlot) ?? cwd,
             program,
             argv0: target.argv0,
             exe: target.copy ?? target.glue,
@@ -2565,9 +2597,12 @@ export class Launcher {
             args,
             env,
             cwdSlot,
-          }),
+          });
+        },
         req.ppid
-      ).finally(() => this.cwds.release(cwdSlot));
+      ).finally(() => {
+        if (inherited === undefined) this.cwds.release(cwdSlot);
+      });
       void handle.exited.finally(done);
       return handle;
     } catch (err) {
@@ -2732,7 +2767,7 @@ export class Launcher {
   private async admitted(
     program: Program,
     fds: FdTable,
-    start: (fds: FdTable, quietOom?: boolean) => WasmProcessHandle,
+    start: (fds: FdTable, quietOom?: boolean) => WasmProcessHandle | Promise<WasmProcessHandle>,
     ppid?: number
   ): Promise<WasmProcessHandle> {
     const wasm = program.abi !== 'js';
@@ -2749,7 +2784,7 @@ export class Launcher {
       };
       if (!wasm || !this.memories.near()) {
         try {
-          return counted(start(fds));
+          return counted(await start(fds));
         } catch (err) {
           this.memories.ended();
           throw err;
@@ -2759,7 +2794,8 @@ export class Launcher {
       }
       const forked = fds.fork();
       const handle = await Promise.resolve()
-        .then(() => counted(start(forked, true)))
+        .then(() => start(forked, true))
+        .then(counted)
         .catch(async (err) => {
           this.memories.ended();
           await forked.closeAll();
@@ -3263,6 +3299,7 @@ export class Launcher {
     return async (req, fds, grant) => {
       const booked = this.takeTicket(req);
       await this.swaps.settled();
+      req = { ...req, cwd: req.directory?.meta.dir ?? req.cwd };
       if (grant && !(await this.grantedCwd(grant.caller, req.cwd))) {
         await fds.closeAll();
         throw new SpawnError('EACCES');
@@ -3300,6 +3337,7 @@ export class Launcher {
         ...(deciding ? { decided: deciding.promise } : {}),
         cwd: req.cwd,
         cwdFrom: inheritedCwd(req.chdir, this.cwdSlots.get(ppid)),
+        directory: req.directory,
         ...redeemed,
         fds,
         report,
@@ -3393,6 +3431,7 @@ export class Launcher {
   private heldFor(pid: number, slot: number): HeldOptions {
     return {
       cwds: this.cwds.sab,
+      trackDirectory: (meta) => this.cwds.trackDirectory(meta),
       cwdSlot: slot,
       cwdState: this.cwds.stateOf(slot),
       cwdCheck: async () => {
@@ -3428,15 +3467,17 @@ export class Launcher {
   private forker(ppid: number, parent: StartRequest): ChildForker {
     const { exec: _exec, pgid: _pgid, group: _group, pid: _pid, scrub: _scrub, ...image } = parent;
     return async (state, given) => {
-      const fresh = (fds: FdTable, quietOom?: boolean) =>
-        this.start({
+      const slot = this.cwds.share(this.cwdSlots.get(ppid));
+      const fresh = (fds: FdTable, quietOom?: boolean) => {
+        const cwd = this.cwds.pathOf(slot) ?? state.cwd ?? parent.cwd;
+        return this.start({
           ...image,
           quietOom,
-          cwd: state.cwd ?? parent.cwd,
-          cwdSlot: this.cwdSlots.get(ppid),
+          cwd,
+          cwdSlot: slot,
           fds,
           ppid,
-          fork: state,
+          fork: forkInCwd(state, cwd),
           ignored: this.ignoredBy(ppid, true),
           blocked: this.blockedBy(ppid),
           umask: this.umaskOf(ppid),
@@ -3445,7 +3486,12 @@ export class Launcher {
           tagBase: this.tagBases.get(ppid),
           links: this.links.get(ppid),
         });
-      return childHandle(await this.admitted(parent.program, given, fresh, ppid));
+      };
+      try {
+        return childHandle(await this.admitted(parent.program, given, fresh, ppid));
+      } finally {
+        this.cwds.release(slot);
+      }
     };
   }
 
@@ -4400,7 +4446,12 @@ export class Launcher {
   }
 
   private moved(from: string, to: string, source?: VfsNodes): void {
+    this.cwds.renamed(from, to);
     this.renameLog.add(from, to);
+    for (const [pid, at] of this.cwdPaths) {
+      if (at === from || at.startsWith(`${from}/`))
+        this.cwdPaths.set(pid, to + at.slice(from.length));
+    }
     for (const holds of this.held) holds.renamed(from, to);
     this.textBusy.renamed(from, to);
     if (source) return;
