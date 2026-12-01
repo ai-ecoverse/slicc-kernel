@@ -16,6 +16,7 @@ export interface Replacements {
   changedSince(path: string, gen: number): boolean;
   inFlight?(path: string): boolean;
   landed?(path: string): Promise<void>;
+  metadata?<T>(path: string, op: () => Promise<T>): Promise<T>;
 }
 
 export class PathMarks {
@@ -24,6 +25,7 @@ export class PathMarks {
   private readonly touched = new Map<string, number>();
   private readonly flying = new Map<string, number>();
   private readonly waiting = new Set<() => void>();
+  private readonly active = new Map<Promise<void>, string>();
 
   generation(): number {
     return this.gen;
@@ -54,6 +56,10 @@ export class PathMarks {
       this.touch(p);
     }
     try {
+      if (this.active.size) {
+        const pending = [...this.active].filter(([, at]) => paths.some((p) => within(at, p)));
+        await Promise.all(pending.map(([done]) => done));
+      }
       return await op();
     } finally {
       for (const p of paths) {
@@ -63,6 +69,18 @@ export class PathMarks {
         for (const wake of [...this.waiting]) wake();
         this.touch(p);
       }
+    }
+  }
+
+  async metadata<T>(path: string, op: () => Promise<T>): Promise<T> {
+    while (this.inFlight(path)) await this.landed(path);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.active.set(promise, path);
+    try {
+      return await op();
+    } finally {
+      this.active.delete(promise);
+      resolve();
     }
   }
 
@@ -341,7 +359,7 @@ export class UnlinkedKeeper {
         if (mine) mine.sealed = true;
       };
       try {
-        await keeper.marks.around([target], () => op(gated, sealed));
+        await op(gated, sealed);
       } finally {
         keeper.replaced += 1;
         resolve();
@@ -387,29 +405,33 @@ export class UnlinkedKeeper {
       lstat: (path) => unreplaced(path, async () => counted(await fs.lstat(path))),
       async rm(path, options) {
         const target = fs.resolvePath('/', path);
-        const kept = await keeper.peerKeep(target, false, () => keeper.removable(target, options));
-        if (kept.whole) return kept.undoing(async () => undefined);
-        await kept.undoing(() =>
-          replace(target, async (gated, sealed) => {
-            const pinned = await keeper.pin(target, gated, sealed);
-            if (pinned.moved.has(target)) pinned.commit();
-            else await keeper.settle(pinned, () => fs.rm(path, options));
-          })
-        );
+        await keeper.marks.around([target], async () => {
+          const kept = await keeper.peerKeep(target, false, () =>
+            keeper.removable(target, options)
+          );
+          if (kept.whole) return kept.undoing(async () => undefined);
+          await kept.undoing(() =>
+            replace(target, async (gated, sealed) => {
+              const pinned = await keeper.pin(target, gated, sealed);
+              if (pinned.moved.has(target)) pinned.commit();
+              else await keeper.settle(pinned, () => fs.rm(path, options));
+            })
+          );
+        });
       },
       async rename(from, to) {
         const target = fs.resolvePath('/', to);
         const source = fs.resolvePath('/', from);
         if (target === source) return fs.rename(from, to);
-        const kept = await keeper.peerKeep(target, true, () => keeper.renamable(source, target));
-        await kept.undoing(() =>
-          keeper.marks.around([source], () =>
+        await keeper.marks.around([source, target], async () => {
+          const kept = await keeper.peerKeep(target, true, () => keeper.renamable(source, target));
+          await kept.undoing(() =>
             replace(target, async (gated, sealed) => {
               const pinned = await keeper.pin(target, gated, sealed);
               await keeper.settle(pinned, () => fs.rename(from, to));
             })
-          )
-        );
+          );
+        });
       },
       symlink: (target, path, owner) =>
         keeper.marks.around([fs.resolvePath('/', path)], () => fs.symlink(target, path, owner)),
@@ -434,6 +456,10 @@ export class UnlinkedKeeper {
 
   changedSince(path: string, gen: number): boolean {
     return this.marks.changedSince(path, gen);
+  }
+
+  metadata<T>(path: string, op: () => Promise<T>): Promise<T> {
+    return this.marks.metadata(path, op);
   }
 
   landed(path: string): Promise<void> {

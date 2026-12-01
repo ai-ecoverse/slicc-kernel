@@ -2040,10 +2040,10 @@ export class WasmProcess {
       }
       case 'fd-utimes':
         await file.flush?.();
-        return this.fdMetadata(await file.stat(), req);
+        return this.heldMetadata(file.stat.bind(file), req);
       case 'fd-chmod':
       case 'fd-chown':
-        return this.fdMetadata(await file.stat(), req);
+        return this.heldMetadata(file.stat.bind(file), req);
     }
   }
 
@@ -2249,6 +2249,25 @@ export class WasmProcess {
     const stat = this.heldFs().stat;
     if (!stat) throw new KernelError('ENOSYS');
     return stat.call(this.heldFs(), this.heldPath(vfs));
+  }
+
+  private async heldMetadata(
+    stat: NonNullable<KernelFile['stat']>,
+    req: Extract<VfsSyscall, { op: 'fd-chmod' | 'fd-chown' | 'fd-utimes' }>
+  ): Promise<SyncFsResult> {
+    const keeper = this.replacements;
+    for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
+      const vfs = await stat();
+      if (!keeper?.metadata || !vfs.path || vfs.orphan || kernelTree(vfs.path))
+        return this.fdMetadata(vfs, req);
+      const result = await keeper.metadata(vfs.path, async () => {
+        const live = await stat();
+        if (live.path !== vfs.path || live.orphan) return undefined;
+        return this.fdMetadata(live, req);
+      });
+      if (result) return result;
+    }
+    throw new KernelError('EAGAIN');
   }
 
   private async fdMetadata(

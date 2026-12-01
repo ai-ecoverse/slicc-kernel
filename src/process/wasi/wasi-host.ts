@@ -794,13 +794,19 @@ export class WasiHost {
   }
 
   private fdChown(ref: FdRef, uid: number, gid: number): void {
-    if (this.serialFd(ref)) return void this.o.kernel.sys.fdChown?.(ref.fd, idOf(uid), idOf(gid));
+    if (ref.kind === 'file' || this.serialFd(ref)) {
+      if (!this.o.kernel.sys.fdChown) throw new WasiError('ENOSYS');
+      return void this.o.kernel.sys.fdChown(ref.fd, idOf(uid), idOf(gid));
+    }
     const handle = ref.entry.type === 'file' ? ref.entry.file.buffer.handle : undefined;
     this.chownPath(this.refPath(ref), uid, gid, true, handle);
   }
 
   private fdChmod(ref: FdRef, mode: number): void {
-    if (this.serialFd(ref)) return void this.o.kernel.sys.fdChmod?.(ref.fd, mode & 0o7777);
+    if (ref.kind === 'file' || this.serialFd(ref)) {
+      if (!this.o.kernel.sys.fdChmod) throw new WasiError('ENOSYS');
+      return void this.o.kernel.sys.fdChmod(ref.fd, mode & 0o7777);
+    }
     this.o.fs.chmod(this.refPath(ref), mode & 0o7777);
   }
 

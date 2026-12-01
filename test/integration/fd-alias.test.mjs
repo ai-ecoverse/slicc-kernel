@@ -4,6 +4,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { MemoryMeta } from '../../src/fs/meta.ts';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 const fixture = new URL('./fixtures/fdalias/', import.meta.url);
@@ -236,6 +237,61 @@ test('stat and timestamp operations through a slashed alias of a kernel-backed d
   });
   const times = await kernel.run(['stat', '-c', '%X %Y', '/home/cone/d'], { user: 'cone' });
   assert.deepEqual(times, { status: 0, stdout: '3 4\n', stderr: '' });
+});
+
+test('futimens stays on the held inode when its parent is renamed during the timestamp update', async (t) => {
+  const meta = new MemoryMeta();
+  const kernel = await createNodeKernel({ meta, users: 'off' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  const py = (code, ...args) => kernel.run(['python3', '-c', code, ...args], { cwd: '/tmp' });
+  const setup = await py("import os; os.mkdir('d'); open('d/f','w').close()");
+  assert.equal(setup.status, 0, setup.stderr);
+  const entered = Promise.withResolvers(),
+    resume = Promise.withResolvers();
+  const update = meta.update.bind(meta);
+  let armed = true;
+  meta.update = async (path, change) => {
+    if (path === '/tmp/d/f' && armed) {
+      const [before] = await meta.get([path]);
+      if (change(before)?.mtimeMs === 3000) {
+        armed = false;
+        entered.resolve();
+        await resume.promise;
+      }
+    }
+    return update(path, change);
+  };
+  const child = 'import os;os.utime(47,ns=(2000000000,3000000000))';
+  const writer = py(
+    "import os,sys; a=(os.POSIX_SPAWN_OPEN,47,'d/f',os.O_RDONLY,0); p=os.posix_spawnp('python3',['python3','-c',sys.argv[1]],os.environ,file_actions=[a]);sys.exit(os.waitstatus_to_exitcode(os.waitpid(p,0)[1]))",
+    child
+  );
+  let renamer;
+  try {
+    assert.equal(
+      await Promise.race([entered.promise.then(() => true), writer.then(() => false)]),
+      true
+    );
+    renamer = py("import os;os.rename('d','moved');os.mkdir('d');open('d/f','w').close()");
+    await Promise.race([
+      renamer,
+      new Promise((r) => {
+        const timer = setTimeout(r, 750);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    resume.resolve();
+  }
+  for (const task of [writer, renamer]) {
+    const r = await task;
+    assert.equal(r.status, 0, r.stderr);
+  }
+  const read = await py(
+    "import os;print(os.stat('moved/f').st_mtime_ns,os.stat('d/f').st_mtime_ns != 3000000000)"
+  );
+  assert.deepEqual(read, { status: 0, stdout: '3000000000 True\n', stderr: '' });
 });
 
 for (const users of ['off', 'enforce']) {
