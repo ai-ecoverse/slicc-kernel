@@ -347,7 +347,7 @@ export class WasiHost {
     return this.looked(this.fds.resolve(dirfd, written, kind), written, kind);
   }
 
-  private looked(path: string, raw: string, kind?: SearchKind): string {
+  looked(path: string, raw: string, kind?: SearchKind): string {
     const dot = finalOf(raw) === '.';
     if (!dot && !slashed(raw)) return path;
     if (this.pathFilestat(path, LOOKUP_SYMLINK_FOLLOW).filetype !== FILETYPE.DIRECTORY) {
@@ -378,7 +378,7 @@ export class WasiHost {
 
   private parentsOf(dirfd: number, path: string, raw: string): void {
     if (dotted(raw)) this.looked(path, raw);
-    else this.lookup(dirfd, dirOf(raw));
+    else this.lookup(dirfd, `${dirOf(raw)}.`);
   }
 
   private slashedName(path: string): never {

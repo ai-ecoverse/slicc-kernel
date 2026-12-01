@@ -72,6 +72,8 @@ const CHECKS = [
   "t('spawn exclusive e/..', lambda: spawned('e/..'))",
   "t('rename e/. to missing/m', lambda: os.rename('e/.', 'missing/m'))",
   "t('rename missing/m to e/..', lambda: os.rename('missing/m', 'e/..'))",
+  "t('rename e/. to d/m', lambda: os.rename('e/.', 'd/m'))",
+  "t('rename d/m to e/..', lambda: os.rename('d/m', 'e/..'))",
   "t('link missing to e/..', lambda: os.link('missing', 'e/..'))",
   "t('omitted d/.', lambda: omitted('d/.'))",
   "t('left', lambda: sorted(os.listdir('.')))",
@@ -107,6 +109,8 @@ function expected(searched) {
     'spawn exclusive e/.. EEXIST',
     'rename e/. to missing/m ENOENT',
     'rename missing/m to e/.. ENOENT',
+    `rename e/. to d/m ${searched ? 'EBUSY' : 'EACCES'}`,
+    `rename d/m to e/.. ${searched ? 'EBUSY' : 'EACCES'}`,
     'link missing to e/.. ENOENT',
     'omitted d/. 0',
     "left ['d', 'e', 'x']",
@@ -131,7 +135,7 @@ async function run(t, users, user) {
   return r.stdout.trim().split('\n');
 }
 
-test('a final . keeps its meaning for a WASIX program with users on: d/. needs search on d (a top-level directory named without one needs none), and rmdir, rename, unlink, mkdir, symlink, link, mkfifo and a create refuse it with Linux errno, leaving d and e in place (#1977)', {
+test('a final . keeps its meaning for a WASIX program with users on: d/. needs search on d (a top-level directory named without one needs none), and rmdir, rename (after a search check on the directory of each name), unlink, mkdir, symlink, link, mkfifo and a create refuse it with Linux errno, leaving d and e in place (#1977, #1996)', {
   timeout: 300_000,
 }, async (t) => {
   assert.deepEqual(await run(t, 'enforce', 'cone'), expected(false));

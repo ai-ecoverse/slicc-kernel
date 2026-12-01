@@ -2,7 +2,7 @@ import { physicalPath } from '../../fs/physical-path.ts';
 import { type CwdAnswer, HeldCwd, type HeldCwdReply } from '../../kernel/held-cwd.ts';
 import type { WasmSyscall } from '../../kernel/process.ts';
 import type { HeldCwdInit } from '../../kernel/protocol.ts';
-import type { SearchKind } from '../wasi/wasi-files.ts';
+import { finalOf, type SearchKind } from '../wasi/wasi-files.ts';
 import type { WasiHost } from '../wasi/wasi-host.ts';
 import { EM, EmError } from './errno.ts';
 
@@ -53,6 +53,11 @@ export class EmCwd {
     if (dirfd === AT_FDCWD && relativeHere && this.gone()) throw new EmError(EM.NOENT);
     const base = this.base(dirfd);
     return this.host.fds.resolve(0, `${base === '/' ? '' : base}/${raw}`, kind);
+  }
+
+  lookup(dirfd: number, raw: string, allowEmpty = false, kind?: SearchKind): string {
+    const path = this.resolve(dirfd, raw, allowEmpty, kind);
+    return finalOf(raw) === '.' ? this.host.looked(path, raw, kind) : path;
   }
 
   chdir(abs: string): void {
