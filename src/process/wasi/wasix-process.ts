@@ -1,7 +1,8 @@
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
+import type { FdInfo } from '../../kernel/process.ts';
 import { OFLAGS } from './wasi-abi.ts';
 import { WasiError } from './wasi-files.ts';
-import { WasiExit, type WasiHost } from './wasi-host.ts';
+import { type SpawnDirectory, WasiExit, type WasiHost } from './wasi-host.ts';
 import type { AsyncifyDriver, WasiForkState } from './wasix-fork.ts';
 
 export const ACTION_PATH_MAX = 4096;
@@ -100,7 +101,7 @@ export class WasixProcess {
   private childFds(ops: readonly SpawnFdOp[]): {
     stdio: ChildStdio[];
     inherit: InheritedSlot[];
-    cwd: string;
+    cwd: SpawnDirectory;
     opened: number[];
   } {
     const { fds } = this.host;
@@ -109,10 +110,21 @@ export class WasixProcess {
 
     const nulls = new Set<number>();
     const opened: number[] = [];
-    let cwd = this.host.workingDir();
+    let cwd: SpawnDirectory = { path: this.host.workingDir() };
     try {
-      for (const op of ops) cwd = this.applyFdOp(op, { map, nulls, opened }, cwd);
+      for (const op of ops) {
+        if (op.cmd === 'chdir' || op.cmd === 'open') checkActionPath(op);
+        if (op.cmd === 'chdir' || op.cmd === 'fchdir') {
+          const next =
+            op.cmd === 'fchdir'
+              ? this.host.enterFd(op.fd)
+              : this.host.enterPath(this.fromDir(cwd, op.path), op.path);
+          if (cwd.fd !== undefined) this.host.o.kernel.sys.close(cwd.fd);
+          cwd = next;
+        } else this.applyFdOp(op, { map, nulls, opened }, cwd);
+      }
     } catch (e) {
+      if (cwd.fd !== undefined) this.host.o.kernel.sys.close(cwd.fd);
       for (const kfd of opened) this.host.o.kernel.sys.close(kfd);
       throw e;
     }
@@ -124,17 +136,26 @@ export class WasixProcess {
       ...[...map].filter(([fd]) => fd > 2).map(([fd, kernel]) => ({ fd, kernel })),
       ...[...nulls].filter((fd) => fd > 2).map((fd) => ({ fd, device: 'null' as const })),
     ];
+    if (cwd.fd !== undefined) opened.push(cwd.fd);
     return { stdio, inherit, cwd, opened };
+  }
+
+  private fromDir(cwd: SpawnDirectory, path: string): string {
+    if (cwd.fd !== undefined && !path.startsWith('/')) {
+      const { meta } = this.call({ op: 'fd-info', fd: cwd.fd }) as FdInfo;
+      if (!meta || !('dir' in meta)) throw Object.assign(new Error('EBADF'), { code: 'EBADF' });
+      return meta.dir;
+    }
+    return cwd.path;
   }
 
   private applyFdOp(
     op: SpawnFdOp,
     slots: { map: Map<number, number>; nulls: Set<number>; opened: number[] },
-    cwd: string
-  ): string {
+    cwd: SpawnDirectory
+  ): void {
     const { map, nulls, opened } = slots;
     const { fds } = this.host;
-    if (op.cmd === 'chdir' || op.cmd === 'open') checkActionPath(op);
     const point = (fd: number, kfd: number | undefined) => {
       if (kfd === undefined) {
         map.delete(fd);
@@ -154,12 +175,10 @@ export class WasixProcess {
       if (src === undefined) throw Object.assign(new Error('EBADF'), { code: 'EBADF' });
       point(op.fd, src);
     } else if (op.cmd === 'open') {
-      const kfd = this.openFor(op, cwd);
+      const kfd = this.openFor(op, this.fromDir(cwd, op.path));
       if (kfd !== undefined) opened.push(kfd);
       point(op.fd, kfd);
-    } else if (op.cmd === 'chdir') return this.host.enterPath(cwd, op.path);
-    else return this.host.enterFd(op.fd);
-    return cwd;
+    }
   }
 
   private openFor(op: SpawnFdOp, cwd: string): number | undefined {
@@ -190,7 +209,8 @@ export class WasixProcess {
         ...(req.search ? {} : { search: false as const }),
         argv: req.argv.length > 0 ? req.argv : [req.name],
         env: req.env ?? this.environment(),
-        cwd,
+        cwd: cwd.path,
+        ...(cwd.fd !== undefined ? { dirfd: cwd.fd } : {}),
         ...(moved ? { chdir: true as const } : {}),
         stdio,
         inherit,
