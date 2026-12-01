@@ -85,7 +85,10 @@ export interface PollState {
   error?: boolean;
 }
 
+export const PATH_ONLY = 0o10000000;
+
 export interface KernelFile {
+  pathOnly?: true;
   reopen?(write: boolean): OpenFile;
 
   read?(max: number, signal?: AbortSignal): Promise<Uint8Array>;
