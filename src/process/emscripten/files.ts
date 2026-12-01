@@ -922,7 +922,7 @@ function truncateFd(ctx: EmContext, fd: number, size: number): void {
     return;
   }
   if (e.type === 'kernel' && ctx.host.fds.kind(fd, e) === 'file') {
-    ctx.call({ op: 'fd-resize', fd, size });
+    ctx.call({ op: 'fd-resize', fd, size, posix: true });
     ctx.host.o.fs.touched?.(e.path, e.ino);
     return;
   }

@@ -409,7 +409,8 @@ function validHandle(entry: SyncFsTokenEntry, req: SyncFsRequest): boolean {
   if (req.handle === undefined) return true;
   const access = entry.accessOf?.(req.handle);
   if (access === undefined) return false;
-  if (req.op === 'stat' || req.op === 'kept') return true;
+  if (req.op === 'stat' || req.op === 'kept' || (req.op === 'access' && req.arg2 === 'resize'))
+    return true;
   if (req.op === 'hold') return req.mode === 2;
   if (CHOWN_OPS.has(req.op)) return access !== 0;
   const need = CONTENT_NEEDS.get(req.op);
@@ -589,9 +590,38 @@ async function followed(g: Guard, path: string) {
   return done;
 }
 
+async function resizeAccess(entry: SyncFsTokenEntry, path: string, handle: number, g: Guard) {
+  const changes = entry.replacements;
+  const gen = changes?.generation() ?? 0;
+  const identity = entry.heldIdentity?.(handle);
+  const held = entry.heldAt?.(handle);
+  if (!identity || !held || entry.keptFor?.(handle)) throw syncError('ESTALE', path);
+  const real = (await entry.fs.realpath?.(path, true)) ?? path;
+  const st = await entry.fs.stat(real);
+  if (!st.isFile || st.ino !== identity.ino) throw syncError('ESTALE', path);
+  if (identity.fid !== undefined && (st.fid ?? (await idOf(entry, real))) !== identity.fid)
+    throw syncError('ESTALE', path);
+  if (held !== real) {
+    if ((st.nlink ?? 1) < 2) throw syncError('ESTALE', path);
+    const other = await entry.fs.stat(held);
+    if (other.ino !== st.ino || other.dev !== st.dev) throw syncError('ESTALE', path);
+  }
+  if (st.readonly) throw syncError('EROFS', path);
+  await need(g, 'open', path, W_OK, { directory: false });
+  await writing(entry, real, HOLD_WRITE);
+  if (
+    entry.heldAt?.(handle) !== held ||
+    entry.keptFor?.(handle) ||
+    [path, real, held].some((p) => changes?.inFlight?.(p) || changes?.changedSince(p, gen))
+  )
+    throw syncError('ESTALE', path);
+  return done;
+}
+
 async function accessOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
   const g = guardOf(entry);
   if (!g) return done;
+  if (req.arg2 === 'resize') return resizeAccess(entry, path, req.handle ?? -1, g);
   if (req.arg2 === 'follow') return followed(g, path);
   const open = req.arg2 === 'open';
   const cred = open || req.arg2 === 'eaccess' ? g.cred : realIds(g.cred);
@@ -902,7 +932,7 @@ export async function dispatchSyncFs(req: SyncFsRequest): Promise<SyncFsResult> 
   const entry = resolveSyncFsToken(req.token);
   if (!entry) return { ok: false, errno: 'EACCES', message: 'sync-fs: unknown or revoked token' };
   if (!validHandle(entry, req)) return { ok: false, errno: 'EBADF', message: req.path };
-  if (req.handle !== undefined) {
+  if (req.handle !== undefined && req.op !== 'access') {
     const path = entry.heldAt?.(req.handle);
     if (path === undefined) return { ok: false, errno: 'EBADF', message: req.path };
     return serveRequest(entry, { ...req, path });

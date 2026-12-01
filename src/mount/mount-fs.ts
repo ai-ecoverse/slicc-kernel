@@ -254,6 +254,10 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     }
   }
 
+  heldIdentity(handle: number): { ino: number; fid?: string } | undefined {
+    return this.bound.get(handle);
+  }
+
   boundIno(handle: number): { ino: number; fid?: string; doubt: number } | undefined {
     const doubt = this.doubted.get(handle);
     const bound = this.bound.get(handle);

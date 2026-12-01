@@ -11,7 +11,7 @@ import {
 } from '../fs/types.ts';
 import type { KeptFile, UnlinkHolder } from '../fs/unlinked.ts';
 import { joinName, parentOf, realDir, realTarget } from '../fs/walk.ts';
-import { KernelError, OpenFile } from './fd-table.ts';
+import { KernelError, OpenFile, PATH_ONLY } from './fd-table.ts';
 
 export interface VfsFileFs extends Partial<AsyncRangedIo> {
   readFileBuffer(path: string): Promise<Uint8Array>;
@@ -43,7 +43,6 @@ const O_ACCMODE = 0o3;
 const O_WRONLY = 0o1;
 const O_RDWR = 0o2;
 const O_APPEND = 0o2000;
-export const O_PATH = 0o10000000;
 const POSITIONAL_MS = 100;
 
 const SEEK_SET = 0;
@@ -1158,7 +1157,7 @@ export function keepingOpen(
 
 export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): OpenFile {
   const access = opts.flags & O_ACCMODE;
-  const named = (opts.flags & O_PATH) !== 0;
+  const named = (opts.flags & PATH_ONLY) !== 0;
   const readable = !named && access !== O_WRONLY;
   const writable = !named && (access === O_WRONLY || access === O_RDWR);
 
@@ -1192,6 +1191,7 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
     });
 
   return new OpenFile({
+    ...(opts.flags & PATH_ONLY ? { pathOnly: true } : {}),
     read: readable
       ? (max) =>
           serial(async () => {
@@ -1240,7 +1240,6 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
         ...(node.orphaned ? { orphan: true as const } : {}),
       })),
     known: () => node.known(),
-    ...(named ? { pathOnly: true as const } : {}),
     flush: () => serial(() => node.flush()),
     reread: () => serial(async () => node.reread()),
 
