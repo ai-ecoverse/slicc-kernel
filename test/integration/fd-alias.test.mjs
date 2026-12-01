@@ -238,6 +238,33 @@ test('stat and timestamp operations through a slashed alias of a kernel-backed d
   assert.deepEqual(times, { status: 0, stdout: '3 4\n', stderr: '' });
 });
 
+for (const users of ['off', 'enforce']) {
+  test(`two omitted times do not resolve a bad fd or touch file or directory ctime, users ${users}`, async (t) => {
+    const { kernel, bash } = await kernelWith(t, users);
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    const setup = await bash('mkdir -p /tmp/keep-dir && touch /tmp/keep-file');
+    assert.equal(setup.status, 0, setup.stderr);
+    const ctimes = async () => (await bash("stat -c '%z' /tmp/keep-dir /tmp/keep-file")).stdout;
+    const before = await ctimes();
+    const run = await kernel.run([
+      'python3',
+      '-c',
+      [
+        'import os, ctypes',
+        'change=ctypes.CDLL(None).__wasi_fd_filestat_set_times',
+        'change.argtypes=[ctypes.c_int,ctypes.c_uint64,ctypes.c_uint64,ctypes.c_int]',
+        "for fd in [9999,os.open('/tmp/keep-file',os.O_RDONLY),os.open('/tmp/keep-dir',os.O_RDONLY | os.O_DIRECTORY)]:",
+        '    print(change(fd,0,0,0))',
+      ].join('\n'),
+    ]);
+    assert.deepEqual(
+      [run.status, run.stdout, await ctimes()],
+      [0, '0\n0\n0\n', before],
+      run.stderr
+    );
+  });
+}
+
 test('futimens on inherited kernel fds keeps buffered writes and uses the two-NOW permission rule', async (t) => {
   const { kernel } = await kernelWith(t, 'enforce');
   await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);

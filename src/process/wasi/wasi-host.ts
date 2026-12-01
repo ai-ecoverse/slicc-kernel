@@ -1188,8 +1188,9 @@ export class WasiHost {
         void this.writeFilestat(out, this.fdFilestat(fd)),
       fd_filestat_set_size: (fd: number, size: bigint) =>
         void this.positional(fd, 'write').truncate(Number(size)),
-      fd_filestat_set_times: (fd: number, atim: bigint, mtim: bigint, flags: number) =>
-        void this.fdTimes(this.ref(fd), atim, mtim, flags),
+      fd_filestat_set_times: (fd: number, atim: bigint, mtim: bigint, flags: number) => {
+        if (flags & TIMES) this.fdTimes(this.ref(fd), atim, mtim, flags);
+      },
       fd_prestat_get: (fd: number, out: number) => {
         const name = new TextEncoder().encode(fds.preopen(fd).preopen);
         mem.view().setUint8(out, PREOPENTYPE_DIR);
@@ -1284,7 +1285,7 @@ export class WasiHost {
         mtim: bigint,
         flags: number
       ) => {
-        if (o.fs.owners && (flags & TIMES) === 0) return;
+        if ((flags & TIMES) === 0) return;
         const path = this.nodeAt(dirfd, mem.string(p, l));
         if (typeof path !== 'string') return void this.fdTimes(path, atim, mtim, flags);
         fds.flushPath(path);
@@ -1934,7 +1935,6 @@ export class WasiHost {
     if (e.type === 'file') e.file.flush();
     if (e.type === 'file' || e.type === 'dir') this.setTimes(this.refPath(ref), atim, mtim, flags);
     else if (ref.kind === 'file' || this.serialFd(ref)) {
-      if ((flags & TIMES) === 0) return;
       const { sys } = this.o.kernel;
       if (!sys.fdUtimes) throw new WasiError('ENOSYS');
       const { atimeMs, mtimeMs, now } = timesChange(atim, mtim, flags);
@@ -1943,7 +1943,6 @@ export class WasiHost {
   }
 
   private setTimes(path: string, atim: bigint, mtim: bigint, flags: number, follow = true): void {
-    if (this.o.fs.owners && (flags & TIMES) === 0) return;
     this.devChange(path, follow, timesChange(atim, mtim, flags), () =>
       this.fileTimes(path, atim, mtim, flags, follow)
     );
