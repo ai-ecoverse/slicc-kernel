@@ -1,3 +1,13 @@
+export interface HeardChange {
+  removed?: FsStat;
+  descendants?: readonly FsStat[];
+  paths: readonly string[];
+  trees?: readonly string[];
+  moved?: { from: string; to: string };
+  content?: true;
+  outside?: true;
+}
+
 export interface FsStat {
   directoryPath?: string;
   isFile: boolean;
@@ -102,17 +112,10 @@ export interface KernelFs {
   trackOwners?(): void;
   onPeer?(settle: () => Promise<void>): void;
   heldBy?(held: (dir: string) => readonly string[]): void;
+  directoryHolds?(held: (dir: string) => string[]): void;
   fileId?(path: string): Promise<string>;
   bindId?(path: string): Promise<string | undefined>;
-  remoteChanges?(
-    listener: (change: {
-      paths: readonly string[];
-      trees?: readonly string[];
-      moved?: { from: string; to: string };
-      content?: true;
-      outside?: true;
-    }) => void
-  ): () => void;
+  remoteChanges?(listener: (change: HeardChange) => void): () => void;
   refresh?(trees: readonly string[]): void;
   peers?(): Peers | undefined;
   crossings?(mounted: (path: string) => boolean): void;

@@ -459,11 +459,16 @@ export class OpfsFs implements KernelFs {
         for (const path of [...c.paths, ...c.trees]) this.forget(path);
       });
       this.channel.onmessage = ({ data }) => {
-        const removed = removedDirectory(data);
+        const removed = removedDirectory(data?.removed);
         if (removed) {
           const path = removed.directoryPath!;
           this.forget(path);
-          remote?.emit({ paths: [], trees: [path], removed });
+          const descendants = Array.isArray(data.descendants)
+            ? data.descendants
+                .map(removedDirectory)
+                .filter((st: FsStat | undefined) => st?.directoryPath?.startsWith(path + '/'))
+            : [];
+          remote?.emit({ paths: [], trees: [path], removed, descendants });
           return;
         }
         const { paths, trees, outside } = noticeOf(data);
@@ -536,13 +541,20 @@ export class OpfsFs implements KernelFs {
     this.heldUnder = held;
   }
 
-  private async pinHeld(dir: string): Promise<void> {
-    const held = this.heldUnder(dir);
+  directoryHolds(held: (dir: string) => string[]): void {
+    if (this.remote) this.remote.directoriesUnder = held;
+  }
+
+  private async pinHeld(held: readonly string[]): Promise<void> {
     if (held.length === 0) return;
     const known = await this.meta.get(held);
     const bare = held.filter((_, i) => known[i]?.ino === undefined);
     for (const p of bare) {
-      await this.meta.update(p, (entry) => ({ ...occupied(entry), path: p, ino: inodeOf(p) }));
+      await this.meta.update(p, (entry) => ({
+        ...occupied(entry),
+        path: p,
+        ino: entry?.ino ?? inodeOf(p),
+      }));
     }
   }
 
@@ -720,12 +732,8 @@ export class OpfsFs implements KernelFs {
         : owner?.fifo
           ? 'fifo'
           : undefined;
-    const ino =
-      directory || kind === 'fifo' ? inodeOf(`${path}\0${crypto.randomUUID()}`) : undefined;
-    const fields =
-      ino !== undefined || kind
-        ? { ...owned, ...(ino !== undefined && { ino }), ...(kind && { [kind]: true as const }) }
-        : owned;
+    const unique = kind === 'fifo' ? { ino: inodeOf(`${path}\0${crypto.randomUUID()}`) } : {};
+    const fields = kind ? { ...owned, ...unique, [kind]: true as const } : owned;
     if (fields) await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
   }
 
@@ -1814,6 +1822,18 @@ export class OpfsFs implements KernelFs {
     );
   }
 
+  private async prepareDirectory(path: string, exclusive = false): Promise<void> {
+    const read = exclusive || this.shared() ? (this.meta.fresh ?? this.meta.get) : this.meta.get;
+    const [self, parent] = await read.call(this.meta, [path, parentOf(path)]);
+    if (self?.link !== undefined) throw fsError('EEXIST', path);
+    if (exclusive && self && !self.vacated) await this.meta.remove([path]);
+    else if (self?.ino !== undefined) return;
+    if (parent?.ino === undefined || parent.ino === inodeOf(parent.path)) return;
+    await this.meta.update(path, (entry) =>
+      entry?.ino !== undefined ? entry : { ...entry, ...vacatedAt(path) }
+    );
+  }
+
   async mkdir(
     path: string,
     options: { recursive?: boolean; owner?: NewOwner } = {}
@@ -1830,8 +1850,6 @@ export class OpfsFs implements KernelFs {
       if (directory) return;
       throw fsError('ENOTDIR', path);
     }
-    const [entry] = await this.meta.get([path]);
-    if (entry?.link !== undefined) throw fsError('EEXIST', path);
     const { owner } = options;
     const mode = owner?.parents;
     const above = owner && {
@@ -1845,6 +1863,7 @@ export class OpfsFs implements KernelFs {
     const made = resolvePath(parent.path, baseOf(path));
     this.forget(made);
     this.refuse(made);
+    await this.prepareDirectory(made);
     const handle = await this.io(parent.handle.getDirectoryHandle(baseOf(path), { create: true }));
     this.remember(made, handle, true);
     const now = Date.now();
@@ -1861,14 +1880,9 @@ export class OpfsFs implements KernelFs {
     const physical = resolvePath(parent.path, name);
     await this.locked(physical, async () => {
       if (await this.handleExists(dir, name)) throw this.taken(physical, path);
-      const freshMeta = this.meta.fresh
-        ? await this.meta.fresh([path])
-        : await this.meta.get([path]);
-      const found = freshMeta[0];
-      if (found?.link !== undefined) throw fsError('EEXIST', path);
-      if (found !== undefined && !found.vacated) await this.meta.remove([path]);
       this.forget(physical);
       this.refuse(physical);
+      await this.prepareDirectory(physical, true);
       await this.io(dir.getDirectoryHandle(name, { create: true }));
       const now = Date.now();
       const made = `${parent.path === '/' ? '' : parent.path}/${name}`;
@@ -1922,18 +1936,28 @@ export class OpfsFs implements KernelFs {
 
   private async removalStats(found: Located, recursive: boolean): Promise<FsStat[]> {
     if (!this.channel || found.handle?.kind !== 'directory') return [];
-    const removed: FsStat[] = [];
-    const todo = [found];
-    while (todo.length) {
-      const next = todo.pop()!;
-      removed.push(await this.describe(next));
-      if (!recursive) break;
-      for await (const handle of (next.handle as FileSystemDirectoryHandle).values()) {
-        if (handle.kind === 'directory')
-          todo.push({ path: resolvePath(next.path, handle.name), handle });
-      }
-    }
-    return removed;
+    const root = await this.describe(found);
+    const paths = recursive ? await this.remote!.heldDirectories(found.path) : [];
+    const stats = await Promise.all(
+      paths
+        .filter((p) => p.startsWith(found.path + '/') && normalizePath(p) === p)
+        .map(async (p) => {
+          const handle = await this.exactly(() => this.handle(p)).catch((err: unknown) => {
+            if (!missing(err)) throw err;
+          });
+          return handle?.kind === 'directory' ? this.describe({ path: p, handle }) : undefined;
+        })
+    );
+    return [root, ...stats.filter((st): st is FsStat => st !== undefined)];
+  }
+
+  private async removePhysical(path: string, recursive: boolean): Promise<void> {
+    const [dir, name] = await this.parent(path);
+    await this.inDir(dir, (parent) =>
+      unlocked(name, () => this.io(parent.removeEntry(name, { recursive })))
+    ).catch((err: unknown) => {
+      throw translate(err, path);
+    });
   }
 
   async rm(
@@ -1950,17 +1974,13 @@ export class OpfsFs implements KernelFs {
     }
     if (options.file && found.handle?.kind === 'directory') throw fsError('EISDIR', path);
     this.refuse(found.path, true);
-    const removed = await this.removalStats(found, options.recursive === true && this.shared());
+    const [removed, ...descendants] = await this.removalStats(found, options.recursive === true);
     if (found.handle) {
-      const [dir, name] = await this.parent(found.path);
       try {
-        await this.inDir(dir, (parent) =>
-          unlocked(name, () =>
-            this.io(parent.removeEntry(name, { recursive: options.recursive === true }))
-          )
-        );
+        await this.removePhysical(found.path, options.recursive === true);
       } catch (err) {
-        throw translate(err, path);
+        if (options.force && (err as { code?: string }).code === 'ENOENT') return;
+        throw err;
       }
       const now = Date.now();
       const file = found.handle.kind === 'file';
@@ -1981,7 +2001,7 @@ export class OpfsFs implements KernelFs {
       [found.path],
       found.handle?.kind === 'directory' ? vacatedAt(found.path) : undefined
     );
-    for (const st of removed) this.channel?.postMessage({ removed: st });
+    if (removed) this.channel?.postMessage({ removed, descendants });
     this.touch(Date.now(), parentOf(found.path));
   }
 
@@ -2060,7 +2080,7 @@ export class OpfsFs implements KernelFs {
     if (targetStat?.isDirectory && (await this.readdir(destination)).length > 0) {
       throw fsError('ENOTEMPTY', to);
     }
-    if (sourceStat.isDirectory) await this.pinHeld(source.path);
+    if (sourceStat.isDirectory) await this.pinHeld(this.heldUnder(source.path));
     const now = Date.now();
     const moving = await this.movedOwner(source);
     const carry = (entry: MetaEntry | undefined): MetaEntry => ({
@@ -2110,15 +2130,11 @@ export class OpfsFs implements KernelFs {
         if (first) await this.rollBack(staged, source.path, [first, second]);
         throw err;
       });
-      if (swap) await this.rm(destination, { recursive: true });
+      if (swap) await this.rm(destination);
       if (second) await this.intend({ from: staged, to: destination, root, ...owned }, second);
-      if (targetStat?.isDirectory) this.channel?.postMessage({ removed: targetStat });
       await this.meta.move(source.path, destination, carry, left);
       this.movePending(source.path, destination);
-      if (!moved) {
-        await this.rm(source.path, { recursive: true });
-        await this.meta.update(source.path, () => left);
-      }
+      if (!moved) await this.removePhysical(source.path, true);
       if (first) await this.meta.update(first, () => undefined);
       if (swap) {
         const hidden = await dir.getDirectoryHandle(staging);
@@ -2335,6 +2351,7 @@ export class OpfsFs implements KernelFs {
         return op.waiting.promise;
       })
     );
+    await this.pinHeld(this.remote?.directoriesUnder?.(from) ?? []);
   }
 
   private peerAt(at: string, listing: boolean, removing = false): PeerMove | undefined {
@@ -2942,8 +2959,8 @@ export class OpfsFs implements KernelFs {
   }
 }
 
-function removedDirectory(data: unknown): FsStat | undefined {
-  const st = (data as { removed?: FsStat } | null)?.removed;
+function removedDirectory(value: unknown): FsStat | undefined {
+  const st = value as Partial<FsStat> | undefined;
   if (
     st?.isDirectory === true &&
     typeof st.directoryPath === 'string' &&
@@ -2952,7 +2969,7 @@ function removedDirectory(data: unknown): FsStat | undefined {
     st.atime instanceof Date &&
     st.ctime instanceof Date
   )
-    return st;
+    return st as FsStat;
   return undefined;
 }
 

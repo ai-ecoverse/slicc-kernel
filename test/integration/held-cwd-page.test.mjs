@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { launch } from './chrome.mjs';
 import { booted, installPackage, ok } from './kernel.mjs';
-import { peerTab, sh } from './rename-tabs.mjs';
+import { peerTab, RMTREE, sh } from './rename-tabs.mjs';
 
 const chrome = await launch();
 after(() => chrome.close());
@@ -13,6 +13,7 @@ test('a directory fd keeps its zero-link inode after another tab removes and rep
   const { page, bash } = await booted(chrome, t);
   await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
   const other = await peerTab(page);
+  assert.deepEqual(await sh(other, RMTREE), ok('installed\n'));
   assert.deepEqual(
     await bash('mkdir -p /tmp/fd-peer/held /tmp/fd-peer/tree/sub', { cwd: '/' }),
     ok()
@@ -59,7 +60,7 @@ test('a directory fd keeps its zero-link inode after another tab removes and rep
   assert.deepEqual(
     await sh(
       other,
-      'cd /tmp/fd-peer && rmdir held && mkdir held && : > held/new && rm -r tree && : > done'
+      'cd /tmp/fd-peer && rmdir held && mkdir held && : > held/new && rmtree /tmp/fd-peer/tree && : > done'
     ),
     ok()
   );

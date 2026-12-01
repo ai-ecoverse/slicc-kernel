@@ -747,7 +747,7 @@ async function rmdir(fs: KernelFs, path: string): Promise<SyncFsResult> {
   if (!st.isDirectory) throw syncError('ENOTDIR', path);
   if (st.readonly) throw syncError('EROFS', path);
   if ((await fs.readdir(path)).length > 0) throw syncError('ENOTEMPTY', path);
-  await fs.rm(path, { recursive: true });
+  await fs.rm(path);
   return done;
 }
 

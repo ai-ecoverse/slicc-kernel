@@ -67,7 +67,7 @@ import {
   writerTags,
 } from './fs/protect.ts';
 import { TextBusy } from './fs/text-busy.ts';
-import type { FsStat, KernelFs, NewOwner, PeerKeeps, Peers, UsersMode } from './fs/types.ts';
+import type { HeardChange, KernelFs, NewOwner, PeerKeeps, Peers, UsersMode } from './fs/types.ts';
 import { fsError, normalizePath } from './fs/types.ts';
 import {
   type KeptFile,
@@ -516,15 +516,6 @@ interface Redeemed {
 }
 
 type Replan = () => Promise<Planned | undefined>;
-
-interface HeardChange {
-  removed?: FsStat;
-  paths: readonly string[];
-  trees?: readonly string[];
-  moved?: { from: string; to: string };
-  content?: true;
-  outside?: true;
-}
 
 interface LoadedProgram {
   planned: Planned;
@@ -1310,10 +1301,13 @@ export class Launcher {
     this.openFiles.add(this.nodes);
     options.fs.onPeer?.(() => this.flushOpen());
     options.fs.remoteChanges?.((change) => this.remoteChanged(change));
+    options.fs.directoryHolds?.((dir) =>
+      this.cwds.heldPaths(dir).filter((p) => this.mounts.locate(p) === undefined)
+    );
     const holders = [this.held, this.openFiles];
     options.fs.heldBy?.((dir) =>
       [
-        ...this.cwds.directoryPaths(),
+        ...this.cwds.heldPaths(dir),
         ...holders.flatMap((set) => [...set].flatMap((holder) => [...holder.held()])),
       ].filter((p) => p.startsWith(`${dir}/`) && this.mounts.locate(p) === undefined)
     );
@@ -1619,8 +1613,10 @@ export class Launcher {
 
   private remoteChanged(change: HeardChange): void {
     this.held.doubt(change.paths, change.moved?.to);
-    if (change.removed?.directoryPath)
+    if (change.removed?.directoryPath) {
       this.cwds.removed(change.removed.directoryPath, change.removed);
+      for (const st of change.descendants ?? []) this.cwds.removed(st.directoryPath!, st);
+    }
     if (change.moved) this.moved(change.moved.from, change.moved.to);
     for (const p of change.trees ?? []) {
       if (p !== change.moved?.from) this.changes.renamed(p);
