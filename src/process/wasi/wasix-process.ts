@@ -76,26 +76,10 @@ export class WasixProcess {
     return { ...this.host.o.env, PWD: this.host.workingDir() };
   }
 
-  private locate(name: string, search: boolean, path: string): string {
-    const cwd = this.host.workingDir();
-    if (name.includes('/')) return this.host.lookup(3, from(cwd, name));
-    if (!search) return name;
-    for (const dir of path.split(':')) {
-      if (!dir) continue;
-      const candidate = this.candidate(from(cwd, `${dir}/${name}`));
-      if (candidate !== undefined) return candidate;
-    }
-    return name;
-  }
-
-  private candidate(path: string): string | undefined {
-    try {
-      const at = this.host.fds.resolve(3, path);
-      return this.host.o.fs.exists(at) ? at : undefined;
-    } catch (e) {
-      if (typeof (e as { code?: unknown } | null)?.code !== 'string') throw e;
-      return undefined;
-    }
+  private located(req: ChildRequest, cwd: string): { file: string; search: string | false } {
+    if (req.name === '') throw new WasiError('ENOENT');
+    const file = req.name.includes('/') ? this.host.lookup(3, from(cwd, req.name)) : req.name;
+    return { file, search: req.search ? req.path : false };
   }
 
   private childFds(ops: readonly SpawnFdOp[]): {
@@ -205,8 +189,7 @@ export class WasixProcess {
     try {
       const spawn = {
         op: 'proc-spawn' as const,
-        file: this.locate(req.name, req.search, req.path),
-        ...(req.search ? {} : { search: false as const }),
+        ...this.located(req, cwd.path),
         argv: req.argv.length > 0 ? req.argv : [req.name],
         env: req.env ?? this.environment(),
         cwd: cwd.path,

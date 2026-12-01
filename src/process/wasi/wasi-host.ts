@@ -1,5 +1,7 @@
+import { sticky, W_OK } from '../../fs/access.ts';
 import { inDevTree } from '../../fs/dev-removal.ts';
 import { physicalLeaf, physicalPath } from '../../fs/physical-path.ts';
+import { parentOf } from '../../fs/walk.ts';
 import { localCpuNanos } from '../../kernel/cpu-clock.ts';
 import { type Cred, type CredChange, MAX_GROUPS } from '../../kernel/cred.ts';
 import { DEVICE_NAME, type DeviceMetaChange } from '../../kernel/devices.ts';
@@ -517,6 +519,30 @@ export class WasiHost {
 
   creating(dirfd: number, raw: string, exclusive = false): never {
     return this.createsIn(this.lookup(dirfd, dirOf(raw)), exclusive && dotted(raw));
+  }
+
+  private removeDirectory(path: string): void {
+    const fs = this.o.fs;
+    if (!inDevTree(path)) {
+      const entry = fs.lstat(path);
+      if (this.fds.preopened(path, entry)) {
+        if (fs.owners) {
+          const parent = parentOf(path);
+          fs.access?.(parent, W_OK | X_OK, 'eaccess');
+          const dir = fs.stat(parent);
+          if (
+            !sticky(
+              this.creds.get(),
+              { uid: dir.uid ?? 0, gid: dir.gid ?? 0, mode: dir.mode ?? 0 },
+              { uid: entry.uid ?? 0, gid: entry.gid ?? 0 }
+            )
+          )
+            throw new WasiError('EPERM');
+        }
+        throw new WasiError('EBUSY');
+      }
+    }
+    fs.rmdir(path);
   }
 
   private createsIn(dir: string, there = false): never {
@@ -1271,7 +1297,7 @@ export class WasiHost {
         this.created(path, 0o777);
       },
       path_remove_directory: (dirfd: number, p: number, l: number) =>
-        void o.fs.rmdir(named(dirfd, p, l, 'EINVAL', 'ENOTEMPTY')[0]),
+        void this.removeDirectory(named(dirfd, p, l, 'EINVAL', 'ENOTEMPTY')[0]),
       path_unlink_file: (dirfd: number, p: number, l: number) => {
         const [path, dir] = named(dirfd, p, l, 'EISDIR');
         if (inDevTree(path)) return void o.fs.unlink(path);
