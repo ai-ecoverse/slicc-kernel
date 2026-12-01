@@ -111,16 +111,19 @@ test('trusted sealed dlopen checks the selected library route without removing t
         },
       }
     );
-  for (const [name, search] of [
+  for (const [name, search, refused = name] of [
     ['m.so', '.'],
     ['m.so', ':/lib'],
     ['./alias.so', '/lib'],
     ['/home/cone/../../lib/m.so'],
-    ['/opt/libs/needs.so'],
+    ['/opt/libs/needs.so', undefined, 'm.so'],
   ]) {
     const result = await run(name, search);
     assert.equal(result.status, 1, result.stderr);
-    assert.match(result.stdout, /^dlopen: .*: cannot open shared object file \(EACCES\)\n$/);
+    assert.equal(
+      result.stdout,
+      `dlopen: ${refused}: cannot open shared object file: Permission denied\n`
+    );
   }
   for (const [name, search] of [
     ['m.so', '/lib'],
