@@ -379,3 +379,58 @@ test('a WASIX dlopen keys a library by its real path, so two spellings of one fi
     r.stderr
   );
 });
+
+test('a WASIX dlopen keeps the errno of the step that failed, and an empty LD_LIBRARY_PATH entry searches the cwd while an empty LD_LIBRARY_PATH searches nothing (#1989)', {
+  timeout: 300_000,
+}, async (t) => {
+  const own = await createNodeKernel({ users: 'enforce' });
+  t.after(() => own.terminate());
+  const fixture = new URL('fixtures/dlfork/', import.meta.url);
+  const entries = await readdir(fixture, { recursive: true, withFileTypes: true });
+  for (const entry of entries.filter((e) => e.isFile())) {
+    const file = join(entry.parentPath, entry.name);
+    await own.writeFile(
+      `/node_modules/dlfork/${relative(fileURLToPath(fixture), file)}`,
+      await readFile(file)
+    );
+  }
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(own, name);
+  await own.users.add({ name: 'cone' });
+  await own.writeFile('/tmp/side.so', await readFile(new URL('lib/libdlside.so', fixture)));
+  const setup = [
+    'mkdir -p w/denied && cd w',
+    'cp /tmp/side.so m.so && cp /tmp/side.so unread.so && cp /tmp/side.so denied/m.so',
+    'chmod 200 unread.so && chmod 600 denied',
+  ].join(' && ');
+  const made = await own.run(['bash', '-c', setup], { cwd: '/home/cone', user: 'cone' });
+  assert.equal(made.status, 0, made.stderr);
+  const first = async (name, env) => {
+    const r = await own.run(['dlfork', name], {
+      cwd: '/home/cone/w',
+      user: 'cone',
+      ...(env ? { env } : {}),
+    });
+    return `${name} ${JSON.stringify(env ?? {})} ${r.stdout.split('\n')[0]}`;
+  };
+  const loaded = 'parent: add=47 count=42 inits=1';
+  assert.deepEqual(
+    [
+      await first('./unread.so'),
+      await first('./denied/m.so'),
+      await first('m.so', { LD_LIBRARY_PATH: ':/nowhere' }),
+      await first('m.so', { LD_LIBRARY_PATH: '/nowhere:' }),
+      await first('m.so', { LD_LIBRARY_PATH: '/nowhere::/none' }),
+      await first('m.so', { LD_LIBRARY_PATH: '' }),
+      await first('m.so'),
+    ],
+    [
+      './unread.so {} dlopen: /home/cone/w/unread.so: cannot open shared object file (EACCES)',
+      './denied/m.so {} dlopen: ./denied/m.so: cannot open shared object file (EACCES)',
+      `m.so {"LD_LIBRARY_PATH":":/nowhere"} ${loaded}`,
+      `m.so {"LD_LIBRARY_PATH":"/nowhere:"} ${loaded}`,
+      `m.so {"LD_LIBRARY_PATH":"/nowhere::/none"} ${loaded}`,
+      'm.so {"LD_LIBRARY_PATH":""} dlopen: m.so: not found',
+      'm.so {} dlopen: m.so: not found',
+    ]
+  );
+});

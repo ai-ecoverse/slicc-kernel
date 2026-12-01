@@ -38,6 +38,8 @@ export type LinkRecord =
 export interface LinkerHost {
   read(path: string): Uint8Array<ArrayBuffer> | undefined;
 
+  open(path: string): Uint8Array<ArrayBuffer>;
+
   hostImports(module: WebAssembly.Module): WebAssembly.Imports;
 
   real?(path: string): string;
@@ -348,7 +350,7 @@ export class WasixLinker {
         throw new DlError(`${name}: cannot open shared object file (${codeOf(e)})`);
       }
     }
-    for (const dir of [...ldPath.filter(Boolean), ...LIBRARY_DIRS]) {
+    for (const dir of [...ldPath, ...LIBRARY_DIRS]) {
       const path = this.candidate(`${dir.startsWith('/') ? '' : `${cwd}/`}${dir}/${name}`);
       if (path !== undefined) return path;
     }
@@ -369,8 +371,12 @@ export class WasixLinker {
   private load(path: string, cwd: string, ldPath: readonly string[]): Linked {
     const loaded = this.byPath.get(path);
     if (loaded) return loaded;
-    const bytes = this.host.read(path);
-    if (!bytes) throw new DlError(`${path}: no such file`);
+    let bytes: Uint8Array<ArrayBuffer>;
+    try {
+      bytes = this.host.open(path);
+    } catch (e) {
+      throw new DlError(`${path}: cannot open shared object file (${codeOf(e)})`);
+    }
     let module: WebAssembly.Module;
     try {
       module = new WebAssembly.Module(bytes);

@@ -418,7 +418,11 @@ export class WasixHost {
           buf,
           len,
           (l) =>
-            l.open(this.str(p, pl), host.workingDir(), lp === 0 ? [] : this.str(lp, ll).split(':')),
+            l.open(
+              this.str(p, pl),
+              host.workingDir(),
+              lp === 0 || ll === 0 ? [] : this.str(lp, ll).split(':')
+            ),
           (h) => void mem.view().setUint32(out, h === 0 ? MAIN_HANDLE : h, true)
         );
       },
