@@ -2080,7 +2080,7 @@ export class Launcher {
     const real = await this.sudoer.real(path);
     const hex = pinned[real];
     if (hex !== undefined) return { [real]: hex };
-    if (await this.sudoer.trusted(path)) return {};
+    if (await this.sudoer.trustedThrough(path)) return {};
     throw new ChangedError(changedText(real), real);
   }
 
@@ -2111,9 +2111,6 @@ export class Launcher {
       if (source !== undefined) files.push(source);
     }
     files.push(...(copy ? [copy] : []), ...(planned.binfmts ?? []));
-    for (const { wasm: variant } of planned.target.variants ?? []) {
-      if (await this.base.exists(variant)) files.push(variant);
-    }
     const roots = await this.roots();
     for (const at of [...files]) {
       const root = packageRootOf(at, roots) ?? PACKAGE_ROOT.exec(at)?.[1];

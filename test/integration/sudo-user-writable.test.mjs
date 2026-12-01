@@ -294,14 +294,14 @@ async function fileHandle(kernel, path) {
   return dir.getFileHandle(name);
 }
 
-function onRead(handle, nth, during) {
-  const box = { count: -1, reached: false };
+function onRead(handle, during) {
+  const box = { left: 0, reached: false };
   const getFile = handle.getFile.bind(handle);
   handle.getFile = async () => {
     const file = await getFile();
     const bytes = file.arrayBuffer.bind(file);
     file.arrayBuffer = async () => {
-      if (box.count >= 0 && ++box.count === nth) {
+      if (box.left > 0 && --box.left === 0) {
         box.reached = true;
         await during();
       }
@@ -310,14 +310,15 @@ function onRead(handle, nth, during) {
     return file;
   };
   return {
-    arm: () => {
-      box.count = 0;
+    arm: (nth) => {
+      box.left = nth;
+      box.reached = false;
     },
     reached: () => box.reached,
   };
 }
 
-test('a directory link on the approved interpreter path, repointed at another root-only program after sudo hashed it and before the load, is refused, and that program never runs as root', async (t) => {
+test('a directory link on the approved interpreter path, repointed at another root-only program after the last hash, is refused when the kernel loads it, and that program never runs as root', async (t) => {
   const { kernel, root, cone, script, box } = await boot(t, () => 'once');
   const bash = '/node_modules/@ai-ecoverse/wasm-bash/bin';
   const core = '/node_modules/@ai-ecoverse/wasm-coreutils/bin';
@@ -326,19 +327,27 @@ test('a directory link on the approved interpreter path, repointed at another ro
   );
   assert.equal(made.status, 0, made.stderr);
   await script('#!/home/cone/d/echo\nid -u\n');
-  assert.equal((await cone('ln -s /opt/a d')).status, 0);
+  const link = async (dir) => {
+    assert.equal((await cone(`ln -sfn ${dir} d`)).status, 0);
+  };
+  await link('/opt/a');
   assert.deepEqual(await cone('sudo ./t.sh'), { status: 0, stdout: '0\n', stderr: '' });
-  const repointed = async () => {
-    assert.equal((await cone('ln -sfn /opt/b d')).status, 0);
-  };
-  const hold = onRead(await fileHandle(kernel, '/opt/a/echo.wasm'), 2, repointed);
-  box.approve = () => {
-    hold.arm();
-    return 'once';
-  };
-  const r = await cone('sudo ./t.sh');
-  assert.equal(hold.reached(), true);
-  assert.equal(r.stdout, '');
-  assert.match(r.stderr, /^sudo: \/opt\/b\/echo(\.wasm)? changed since it was approved\n$/);
-  assert.equal(r.status, 1);
+  const hold = onRead(await fileHandle(kernel, '/opt/a/echo.wasm'), () => link('/opt/b'));
+  for (const [nth, named] of [
+    [1, '/opt/a/echo'],
+    [2, '/opt/b/echo'],
+  ]) {
+    await link('/opt/a');
+    box.approve = () => {
+      hold.arm(nth);
+      return 'once';
+    };
+    const r = await cone('sudo ./t.sh');
+    assert.equal(hold.reached(), true, `read ${nth}`);
+    assert.deepEqual([r.status, r.stdout], [1, ''], `read ${nth}`);
+    assert.match(
+      r.stderr,
+      new RegExp(`^sudo: ${named}(\\.wasm)? changed since it was approved\n$`)
+    );
+  }
 });
