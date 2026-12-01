@@ -168,6 +168,7 @@ import { SemTable } from './kernel/sem.ts';
 import { SettlingChildren } from './kernel/settling.ts';
 import { SI, SIG, type SigInfo, sigbit, signalField } from './kernel/signals.ts';
 import { LoopbackNet } from './kernel/socket.ts';
+import { childGroup } from './kernel/spawn-setup.ts';
 import { inSys, SysTree } from './kernel/sysfs.ts';
 import { type TraceDraft, TraceHub } from './kernel/trace.ts';
 import { KernelTty } from './kernel/tty.ts';
@@ -1502,20 +1503,34 @@ export class Launcher {
     return new Set(roots.flat());
   }
 
-  private interpreters(scope = ''): Promise<BinfmtRule[]> {
+  private interpreters(scope = '', reads?: SudoReads): Promise<BinfmtRule[]> {
     if (this.leaseImage) return Promise.resolve([]);
+    if (reads) return this.scanInterpreters(scope, reads);
     let found = this.binfmts.get(scope);
     if (!found) {
-      found = this.roots(scope).then((roots) =>
-        scanBinfmts(this.scanned, roots, (message) => {
-          if (this.warned.has(message)) return;
-          this.warned.add(message);
-          console.warn(message);
-        })
-      );
+      found = this.scanInterpreters(scope);
       this.binfmts.set(scope, found);
     }
     return found;
+  }
+
+  private async scanInterpreters(scope: string, reads?: SudoReads): Promise<BinfmtRule[]> {
+    const read =
+      reads &&
+      ((path: string) =>
+        reads.manifest(path, async (real, bytes) => {
+          await this.integrity?.checkSnapshot(path, real, bytes, KERNEL_CALLER);
+        }));
+    return scanBinfmts(
+      this.scanned,
+      await this.roots(scope),
+      (message) => {
+        if (this.warned.has(message)) return;
+        this.warned.add(message);
+        console.warn(message);
+      },
+      read
+    );
   }
 
   private async tiers(scope = '', appended?: readonly string[]): Promise<string[][]> {
@@ -1830,10 +1845,11 @@ export class Launcher {
     path: string,
     head: Uint8Array,
     scope: string,
-    reader: Readonly<Cred> | undefined
+    reader: Readonly<Cred> | undefined,
+    reads?: SudoReads
   ): Promise<BinfmtRule | undefined> {
     const shown = (await this.mayRead(reader, path)) ? head : undefined;
-    return binfmtFor(await this.interpreters(scope), path, shown);
+    return binfmtFor(await this.interpreters(scope, reads), path, shown);
   }
 
   private async interpreterWords(
@@ -1844,12 +1860,13 @@ export class Launcher {
       argv0?: string | undefined;
       scope: string;
       reader?: Readonly<Cred> | undefined;
+      reads?: SudoReads | undefined;
     }
   ): Promise<{ words: string[]; kept: string[]; binfmts: string[] } | undefined> {
     const bang = shebang(head);
     if (bang) return { words: bang, kept: [], binfmts: [] };
     if (isWasm(head)) return undefined;
-    const binfmt = await this.binfmtOf(script, head, who.scope, who.reader);
+    const binfmt = await this.binfmtOf(script, head, who.scope, who.reader, who.reads);
     if (!binfmt) return undefined;
     const kept = binfmt.preserveArgv0 ? [who.argv0 ?? (who.argv[0] as string)] : [];
     return { words: [binfmt.command], kept, binfmts: [`${binfmt.pkg}/package.json`] };
@@ -3116,9 +3133,9 @@ export class Launcher {
       forker: this.forker(pid, req),
       kill: (target, sig, info) => this.kill(target, sig, this.credOf(pid), pid, info),
       writesBack: (target) => this.processes.get(target)?.writesBack() === true,
-      processes: () => ({
+      processes: (viewer) => ({
         boot: this.boot,
-        processes: this.list(this.credOf(pid)),
+        processes: this.list(viewer),
         load: this.loadAverage(),
         cpu: this.cpuTotal(),
         wasm: this.memories.count(),
@@ -3151,7 +3168,7 @@ export class Launcher {
           : undefined,
       renameSeq: (from, to) => this.renameLog.seqOf(from, to),
       mounts: () => this.mounts.list(),
-      binfmts: () => this.binfmtLines(this.credOf(pid)),
+      binfmts: (viewer) => this.binfmtLines(viewer),
       mount: (call, signal) => this.processMount(pid, call, signal),
       umount: (target, flags) => this.processUmount(pid, target, flags),
       jobs: this.jobs,
@@ -3519,7 +3536,7 @@ export class Launcher {
   }
 
   private spawner(ppid: number, report: (message: string) => void): ChildSpawner {
-    return async (req, fds, grant) => {
+    return async (req, fds, grant, prepared) => {
       const booked = this.takeTicket(req);
       await this.swaps.settled();
       req = { ...req, cwd: req.directory?.meta.dir ?? req.cwd };
@@ -3527,12 +3544,8 @@ export class Launcher {
         await fds.closeAll();
         throw new SpawnError('EACCES');
       }
-      const group = this.childGroup(ppid, req);
-      if (typeof group === 'string') {
-        await fds.closeAll();
-        throw new SpawnError(group);
-      }
-      const cred = grant ? grant.cred : this.credOf(ppid);
+      const group = await this.spawnGroup(ppid, req, fds, prepared);
+      const cred = grant?.cred ?? prepared ?? this.credOf(ppid);
       if (req.chdir && !grant) {
         const g = this.execGuard(cred, ppid);
         await this.enterable(g, req.cwd).catch(async (err: { code?: unknown }) => {
@@ -3566,8 +3579,7 @@ export class Launcher {
         fds,
         report,
         ppid,
-        ignored: this.ignoredBy(ppid),
-        blocked: this.blockedBy(ppid),
+        ...this.spawnSignals(ppid, req),
         umask: this.umaskOf(ppid),
         cred,
         tags: this.tagsOf(ppid),
@@ -3582,19 +3594,24 @@ export class Launcher {
     };
   }
 
-  private childGroup(
+  private async spawnGroup(ppid: number, req: ChildSpawnRequest, fds: FdTable, prepared?: Cred) {
+    const group = childGroup(this.jobs, ppid, req);
+    if (typeof group !== 'string') return group;
+    await fds.closeAll();
+    throw new SpawnError(prepared && group === 'ESRCH' ? 'EPERM' : group);
+  }
+
+  private spawnSignals(
     ppid: number,
-    req: { pgid?: unknown; session?: unknown; exec?: boolean }
-  ): { pgid?: number; group?: 'lead' | 'session' } | 'EINVAL' | 'ESRCH' | 'EPERM' {
-    const { pgid, session } = req;
-    if (pgid === undefined && session === undefined) return {};
-    const valid = pgid === undefined || (Number.isInteger(pgid) && (pgid as number) >= 0);
-    if (req.exec || !valid || (session !== undefined && session !== true)) return 'EINVAL';
-    if (session) return pgid === undefined ? { group: 'session' } : 'EINVAL';
-    if (pgid === 0) return { group: 'lead' };
-    const sid = this.jobs.sessionOf(pgid as number);
-    if (sid === undefined) return 'ESRCH';
-    return sid === this.jobs.sidOf(ppid) ? { pgid: pgid as number } : 'EPERM';
+    req: ChildSpawnRequest
+  ): { ignored: number; blocked: BlockedMask } {
+    const allowed = ~(sigbit(SIG.KILL) | sigbit(SIG.STOP));
+    const { dispositions: d } = req;
+    const inherited = this.ignoredBy(ppid);
+    return {
+      ignored: d ? ((inherited & ~d.defaults) | d.ignored) & allowed : inherited,
+      blocked: req.blocked ? [req.blocked[0] & allowed, req.blocked[1]] : this.blockedBy(ppid),
+    };
   }
 
   private undecided(ppid: number) {

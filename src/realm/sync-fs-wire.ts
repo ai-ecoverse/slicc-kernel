@@ -202,6 +202,7 @@ export interface SyncFsPosixBridge {
     effective: boolean,
     nofollow: boolean
   ): boolean;
+  resizeAccess?(path: string, handle: number): void;
   access?(path: string, mode: number, kind?: AccessKind, nofollow?: boolean): void;
   create?(path: string, mode?: number, opening?: boolean): SyncFsCreated | undefined | void;
   mkfifo?(path: string, mode: number): void;

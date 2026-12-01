@@ -233,7 +233,7 @@ type FsRequest = Omit<SyncFsRequest, 'token'>;
 function holds(
   json: (req: FsRequest, path: string) => unknown,
   run: (req: FsRequest, path: string) => SyncFsResult
-): Pick<SyncFsPosixBridge, 'hold' | 'heldReal'> {
+): Pick<SyncFsPosixBridge, 'hold' | 'heldReal' | 'resizeAccess'> {
   const reals = new Map<number, string>();
   return {
     hold: (path, held, open, handle, want = 0, seen = {}) => {
@@ -251,6 +251,9 @@ function holds(
       return undefined;
     },
     heldReal: (handle) => reals.get(handle),
+    resizeAccess: (path, handle) => {
+      run({ op: 'access', path, arg2: 'resize', handle }, path);
+    },
   };
 }
 
