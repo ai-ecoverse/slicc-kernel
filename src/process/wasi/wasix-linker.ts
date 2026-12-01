@@ -67,6 +67,21 @@ function codeOf(e: unknown): string {
   return code;
 }
 
+const OPEN_ERRORS: Readonly<Record<string, string>> = {
+  EACCES: 'Permission denied',
+  ENOENT: 'No such file or directory',
+  ENOTDIR: 'Not a directory',
+  ELOOP: 'Too many levels of symbolic links',
+  ENAMETOOLONG: 'File name too long',
+  EISDIR: 'Is a directory',
+  EIO: 'Input/output error',
+};
+
+function openError(name: string, err: unknown): DlError {
+  const code = codeOf(err);
+  return new DlError(`${name}: cannot open shared object file: ${OPEN_ERRORS[code] ?? code}`);
+}
+
 export class WasixLinker {
   readonly table: WebAssembly.Table;
   readonly stackPointer: WebAssembly.Global;
@@ -199,7 +214,7 @@ export class WasixLinker {
     if (this.isMain(path)) return 0;
     this.indices?.lock();
     try {
-      return this.load(path, cwd, ldPath).handle;
+      return this.load(name, path, cwd, ldPath).handle;
     } finally {
       this.indices?.unlock();
     }
@@ -347,7 +362,7 @@ export class WasixLinker {
       try {
         return this.host.resolve(name.startsWith('/') ? name : `${cwd}/${name}`);
       } catch (e) {
-        throw new DlError(`${name}: cannot open shared object file (${codeOf(e)})`);
+        throw openError(name, e);
       }
     }
     for (const dir of [...ldPath, ...LIBRARY_DIRS]) {
@@ -368,14 +383,14 @@ export class WasixLinker {
     return this.byPath.has(path) || this.host.read(path) ? path : undefined;
   }
 
-  private load(path: string, cwd: string, ldPath: readonly string[]): Linked {
+  private load(name: string, path: string, cwd: string, ldPath: readonly string[]): Linked {
     const loaded = this.byPath.get(path);
     if (loaded) return loaded;
     let bytes: Uint8Array<ArrayBuffer>;
     try {
       bytes = this.host.open(path);
     } catch (e) {
-      throw new DlError(`${path}: cannot open shared object file (${codeOf(e)})`);
+      throw openError(name, e);
     }
     let module: WebAssembly.Module;
     try {
@@ -390,7 +405,7 @@ export class WasixLinker {
     const search = [dir, ...ldPath, ...info.runtimePath.map((p) => expandOrigin(p, dir))];
     const needed: number[] = [];
     for (const n of info.needed)
-      needed.push(this.load(this.locate(n, cwd, search), cwd, ldPath).handle);
+      needed.push(this.load(n, this.locate(n, cwd, search), cwd, ldPath).handle);
     const memoryBase = this.allocate(info.memorySize, 2 ** info.memoryAlign);
     const { base: tableBase, handle } = this.reserveLoad(info.tableSize);
     const record: LinkRecord = {
