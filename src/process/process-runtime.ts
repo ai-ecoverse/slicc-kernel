@@ -103,10 +103,11 @@ export {
 
 const FS_OPS: ReadonlySet<string> = new Set(SYNC_FS_OPS);
 
+const json = (r: SyncFsResult): unknown => (r.ok && r.kind === 'json' ? r.json : undefined);
+
 function deviceSys(
   call: (req: SyncSabRequestBody, label: string) => SyncFsResult
 ): Pick<ProcessSys, 'devNodes' | 'openDev' | 'devIoctl' | 'devMeta'> {
-  const json = (r: SyncFsResult): unknown => (r.ok && r.kind === 'json' ? r.json : undefined);
   return {
     devNodes() {
       return json(call({ op: 'fd-dev-nodes' }, 'fd-dev-nodes')) as DeviceNodeInfo[];
@@ -139,7 +140,6 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     if (!r.ok) throw new SyscallError(r.errno);
     return r;
   };
-  const json = (r: SyncFsResult): unknown => (r.ok && r.kind === 'json' ? r.json : undefined);
   return {
     ...deviceSys(call),
     read(fd, max, opts) {
@@ -182,6 +182,8 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
             ...(opts?.orphan ? { orphan: true } : {}),
             ...(opts?.truncate ? { truncate: true } : {}),
             ...(opts?.create ? { create: true } : {}),
+            ...(opts?.exclusive ? { exclusive: true } : {}),
+            ...(opts?.directory ? { directory: true } : {}),
             ...(opts?.created ? { created: true } : {}),
             ...(opts?.pin ? { pin: opts.pin } : {}),
             ...(opts?.handle !== undefined ? { handle: opts.handle } : {}),

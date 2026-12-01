@@ -103,6 +103,22 @@ function serialNode(abs: string, nodes: DeviceNodeInfo[]): DevNode | undefined {
   return undefined;
 }
 
+export function execDevDirectory(
+  path: string,
+  nodes: () => DeviceNodeInfo[],
+  pts: () => number[]
+): string | undefined {
+  if (path === '/dev/fd') return SELF_FD;
+  if (path === '/dev/pts') return undefined;
+  const n = /^\/dev\/pts\/(\d+)$/.exec(path)?.[1];
+  if (n !== undefined && pts().includes(Number(n))) throw new JsCallError('ENOTDIR', path);
+  const serial = serialNode(path, nodes());
+  if (serial?.kind === 'dir') return undefined;
+  if (serial?.kind === 'devlink') return serial.target;
+  if (serial) throw new JsCallError('ENOTDIR', path);
+  return missing(path);
+}
+
 function* deviceNodes(): DevStep<DeviceNodeInfo[]> {
   return (yield { op: 'fd-dev-nodes' }) as DeviceNodeInfo[];
 }
