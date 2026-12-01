@@ -47,6 +47,8 @@ export interface LinkerHost {
 
   resolve(path: string): string;
 
+  isDirectory(path: string): boolean;
+
   allowed(asked: string, real: string): boolean;
 }
 
@@ -88,10 +90,25 @@ const OPEN_ERRORS: Readonly<Record<string, string>> = {
 };
 
 function openError(name: string, code: string): DlError {
+  if (code === 'EISDIR')
+    return new DlError(`${name}: cannot read file data: Is a directory`, E.ISDIR);
   return new DlError(
     `${name}: cannot open shared object file: ${OPEN_ERRORS[code] ?? code}`,
     wasiErrnoOf(code)
   );
+}
+
+const PASSED: ReadonlySet<string> = new Set(['ENOENT', 'EACCES', 'ENOTDIR']);
+
+const PATH_MAX = 4096;
+
+function fits(path: string): boolean {
+  return new TextEncoder().encode(path).length < PATH_MAX;
+}
+
+function written(path: string, asked: string): string {
+  if (!fits(path)) throw Object.assign(new Error('ENAMETOOLONG'), { code: 'ENAMETOOLONG' });
+  return asked;
 }
 
 export class WasixLinker {
@@ -374,30 +391,44 @@ export class WasixLinker {
       const asked = name.startsWith('/') ? name : `${cwd}/${name}`;
       let real: string;
       try {
-        real = this.host.resolve(asked);
+        real = this.host.resolve(written(name, asked));
       } catch (e) {
         throw openError(name, codeOf(e));
       }
       return this.checked(asked, real, name);
     }
     for (const dir of [...ldPath, ...LIBRARY_DIRS]) {
-      const path = this.candidate(`${dir.startsWith('/') ? '' : `${cwd}/`}${dir}/${name}`, name);
+      const path = this.candidate(dir, name, cwd);
       if (path !== undefined) return path;
     }
     throw new DlError(`${name}: not found`);
   }
 
-  private candidate(asked: string, name: string): string | undefined {
+  private candidate(dir: string, name: string, cwd: string): string | undefined {
+    const entry = `${dir}/${name}`;
+    const asked = dir.startsWith('/') ? entry : `${cwd}/${entry}`;
     let path: string;
     try {
-      path = this.host.resolve(asked);
+      path = this.host.resolve(written(entry, asked));
     } catch (e) {
-      codeOf(e);
-      return undefined;
+      const code = codeOf(e);
+      if (PASSED.has(code) || !this.existing(dir, cwd)) return undefined;
+      throw openError(name, code);
     }
-    return this.byPath.has(path) || this.host.read(path)
-      ? this.checked(asked, path, name)
-      : undefined;
+    if (!this.byPath.has(path)) {
+      try {
+        this.host.open(path);
+      } catch (e) {
+        const code = codeOf(e);
+        if (PASSED.has(code)) return undefined;
+        throw openError(code === 'EISDIR' ? entry : name, code);
+      }
+    }
+    return this.checked(asked, path, name);
+  }
+
+  private existing(dir: string, cwd: string): boolean {
+    return fits(dir) && this.host.isDirectory(dir.startsWith('/') ? dir : `${cwd}/${dir}`);
   }
 
   private checked(asked: string, real: string, name = asked): string {

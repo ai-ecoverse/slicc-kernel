@@ -591,6 +591,13 @@ export function linkerHost(host: WasiHost, imports: () => WebAssembly.Imports): 
     },
     real: (path) => physicalPath(host.o.fs, path),
     resolve: (path) => realFile(host.o.fs, path),
+    isDirectory: (path) => {
+      try {
+        return host.o.fs.stat(path).isDirectory === true;
+      } catch {
+        return false;
+      }
+    },
     allowed: (asked, real) => host.o.kernel.call({ op: 'dl-allowed', asked, real }) === true,
   };
 }
