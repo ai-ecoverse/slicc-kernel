@@ -261,6 +261,10 @@ function readSource(entry: SyncFsTokenEntry, path: string): Promise<Uint8Array> 
   return entry.source ? entry.source.read(path, plain) : plain();
 }
 
+function renameSource(path: string, raw: string): string {
+  return raw.endsWith('/') ? `${path}/` : path;
+}
+
 async function run(
   entry: SyncFsTokenEntry,
   path: string,
@@ -300,7 +304,7 @@ async function run(
       return done;
     case 'rename': {
       const to = fs.resolvePath(cwd, req.arg2 ?? '');
-      await fs.rename(path, to);
+      await fs.rename(renameSource(path, req.path), to);
       entry.renamed?.(path, to);
       const seq = entry.renameSeq?.(path, to);
       return seq === undefined ? done : json({ seq });
