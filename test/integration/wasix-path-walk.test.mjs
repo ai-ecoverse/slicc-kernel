@@ -232,6 +232,10 @@ test('real-ID access searches intermediate directories with the real IDs, not th
     "C = os.stat('.').st_uid",
     "os.makedirs('private/d')",
     "open('private/file','w').close()",
+    "os.symlink('/dev/null', 'dn')",
+    "os.symlink('/proc/self', 'ps')",
+    "t('device link', lambda: os.access('dn', os.W_OK))",
+    "t('proc link child', lambda: os.access('ps/status', os.R_OK))",
     "os.chmod('private', 0o700)",
     'os.seteuid(C)',
     "t('access', lambda: os.access('private/d/../file', os.F_OK))",
@@ -239,6 +243,8 @@ test('real-ID access searches intermediate directories with the real IDs, not th
     "t('stat', lambda: os.stat('private/d/../file').st_size)",
   ];
   assert.deepEqual(await python('realwalk', lines, 'root'), [
+    'device link True',
+    'proc link child True',
     'access True',
     'eaccess False',
     'stat EACCES',

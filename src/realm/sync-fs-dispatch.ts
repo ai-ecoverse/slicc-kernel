@@ -574,18 +574,21 @@ async function followed(g: Guard, path: string) {
 
 async function accessOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
   const g = guardOf(entry);
-  if (!g) return done;
   if (req.accessPath !== undefined) {
-    await checkPathAccess(
-      g,
-      path,
-      req.accessPath,
-      req.mode ?? 0,
-      req.effective === true,
-      req.nofollow === true
+    return json(
+      g
+        ? await checkPathAccess(
+            g,
+            path,
+            req.accessPath,
+            req.mode ?? 0,
+            req.effective === true,
+            req.nofollow === true
+          )
+        : false
     );
-    return done;
   }
+  if (!g) return done;
   if (req.arg2 === 'follow') return followed(g, path);
   const open = req.arg2 === 'open';
   const cred = open || req.arg2 === 'eaccess' ? g.cred : realIds(g.cred);

@@ -437,8 +437,7 @@ export class WasiHost {
     if (!fs.owners || !fs.checkPath || this.routedEntries?.size) return false;
     const path = raw.startsWith('/') ? raw : dir + '/' + raw;
     if (/\/(?:proc|sys|dev)(?:\/|$)/.test(path)) return false;
-    fs.checkPath(raw, dir, amode, effective, nofollow);
-    return true;
+    return fs.checkPath(raw, dir, amode, effective, nofollow);
   }
 
   lookup(dirfd: number, raw: string, kind?: SearchKind, follow = true): string {
