@@ -1,6 +1,6 @@
 import { physicalPath } from '../../fs/physical-path.ts';
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
-import { slashed } from './wasi-files.ts';
+import { slashed, WasiError, X_OK } from './wasi-files.ts';
 import { WasiExit, type WasiHost } from './wasi-host.ts';
 import type { AsyncifyDriver, WasiForkState } from './wasix-fork.ts';
 
@@ -151,9 +151,17 @@ export class WasixProcess {
       if (kfd !== undefined) opened.push(kfd);
       point(op.fd, kfd);
     } else if (op.cmd === 'chdir') {
-      return physicalPath(this.host.o.fs, this.host.fds.resolve(3, from(cwd, op.path)));
-    } else return physicalPath(this.host.o.fs, fds.dir(op.fd).path);
+      const dir = this.host.lookup(3, from(cwd, op.path));
+      if (!this.host.o.fs.stat(dir).isDirectory) throw new WasiError('ENOTDIR');
+      return this.entered(dir);
+    } else return this.entered(fds.dir(op.fd).path);
     return cwd;
+  }
+
+  private entered(dir: string): string {
+    const { fs } = this.host.o;
+    if (fs.owners) fs.access?.(dir, X_OK, 'eaccess');
+    return physicalPath(fs, dir);
   }
 
   private openFor(op: SpawnFdOp, cwd: string): number | undefined {
