@@ -111,7 +111,7 @@ export interface KernelFile {
 
   resize?(size: number): Promise<void>;
 
-  stat?(): Promise<{ path: string; size: number; orphan?: true }>;
+  stat?(): Promise<{ path: string; size: number; orphan?: true; times?: InodeTimes }>;
 
   known?(): number | undefined;
 
@@ -251,6 +251,7 @@ export function bytesSource(data: Uint8Array): OpenFile {
 
 export function memoryFile(data: Uint8Array, path: string, position = 0): OpenFile {
   let offset = position;
+  const clock = new InodeTimes();
   return new OpenFile({
     read: async (max) => {
       const out = data.subarray(offset, offset + max);
@@ -270,7 +271,9 @@ export function memoryFile(data: Uint8Array, path: string, position = 0): OpenFi
     resize: async () => {
       throw new KernelError('EBADF');
     },
-    stat: async () => ({ path, size: data.length }),
+    stat: async () => ({ path, size: data.length, times: clock }),
+    clock,
+    clockOwner: { uid: 0, gid: 0, mode: 0o444 },
     close: () => {},
   });
 }

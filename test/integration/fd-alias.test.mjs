@@ -368,7 +368,7 @@ test('futimens on inherited kernel fds keeps buffered writes and uses the two-NO
     "print(os.stat('written').st_mtime_ns, open('written').read(), flush=True)",
     "os.unlink('orphan')",
     'for fd in [45, 46]:',
-    '    try: os.utime(fd, ns=(1000000000, 1000000000)); print(fd, 0)',
+    '    try: os.utime(fd, ns=(1000000000, 1000000000)); print(fd, os.fstat(fd).st_mtime_ns)',
     '    except OSError as e: print(fd, errno.errorcode.get(e.errno, e.errno))',
   ].join('\n');
   const parent = [
@@ -384,7 +384,7 @@ test('futimens on inherited kernel fds keeps buffered writes and uses the two-NO
   });
   assert.deepEqual(result, {
     status: 0,
-    stdout: 'EPERM\n0\nEACCES\n3000000000 data\n45 0\n46 0\n',
+    stdout: 'EPERM\n0\nEACCES\n3000000000 data\n45 1000000000\n46 EPERM\n',
     stderr: '',
   });
 });

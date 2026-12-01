@@ -167,7 +167,14 @@ interface FdRef {
   fd: number;
   entry: WasiEntry;
   kind?: KernelFdKind | undefined;
-  vfs?: { path?: string; size: number; orphan?: true } | undefined;
+  vfs?:
+    | {
+        path?: string;
+        size: number;
+        orphan?: true;
+        times?: Pick<SyncFsBridgeStat, 'atimeMs' | 'mtimeMs' | 'ctimeMs'>;
+      }
+    | undefined;
 }
 
 interface FdAlias {
@@ -1547,12 +1554,8 @@ export class WasiHost {
     };
   }
 
-  private kernelStat(fd: number): { path?: string; size: number; orphan?: true } {
-    return this.o.kernel.call({ op: 'fd-vfs-stat', fd }) as {
-      path?: string;
-      size: number;
-      orphan?: true;
-    };
+  private kernelStat(fd: number): NonNullable<FdRef['vfs']> {
+    return this.o.kernel.call({ op: 'fd-vfs-stat', fd }) as NonNullable<FdRef['vfs']>;
   }
 
   private write(fd: number, data: Uint8Array): number {
@@ -1687,6 +1690,14 @@ export class WasiHost {
     const vfs = this.refVfs(ref);
     if (e.type === 'dir') return filestatOf(e.path, this.o.fs.stat(e.path));
     if (e.type === 'file') return this.localFilestat(e.file);
+    if (vfs?.times)
+      return filestatOf(vfs.path ?? '', {
+        ...vfs.times,
+        isDirectory: false,
+        isFile: true,
+        size: vfs.size,
+        ...(vfs.orphan && { nlink: 0 }),
+      });
     if (vfs?.path) return this.statOrphanable(vfs.path, vfs.size, vfs.orphan, vfs.orphan);
     if (kind === 'stream') {
       const { fifo, terminal, times } = this.o.kernel.call({ op: 'fd-info', fd }) as FdInfo;

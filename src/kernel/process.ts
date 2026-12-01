@@ -2056,7 +2056,7 @@ export class WasmProcess {
       }
       case 'fd-utimes':
         await file.flush?.();
-        return this.heldMetadata(file.stat.bind(file), req);
+        return this.heldMetadata(file.stat.bind(file), req, file);
       case 'fd-chmod':
       case 'fd-chown':
         return this.heldMetadata(file.stat.bind(file), req);
@@ -2284,7 +2284,7 @@ export class WasmProcess {
       return this.replacements?.metadata ? this.replacements.metadata(path, apply) : apply();
     }
     if (req.op !== 'fd-utimes') return undefined;
-    if (file.clock && file.clockOwner) {
+    if (!file.stat && file.clock && file.clockOwner) {
       file.clock.update(req, file.clockOwner, 'pipe', this.guarded());
       return { ok: true, kind: 'void' } as const;
     }
@@ -2305,11 +2305,16 @@ export class WasmProcess {
 
   private async heldMetadata(
     stat: NonNullable<KernelFile['stat']>,
-    req: Extract<VfsSyscall, { op: 'fd-chmod' | 'fd-chown' | 'fd-utimes' }>
+    req: Extract<VfsSyscall, { op: 'fd-chmod' | 'fd-chown' | 'fd-utimes' }>,
+    file?: KernelFile
   ): Promise<SyncFsResult> {
     const keeper = this.replacements;
     for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
       const vfs = await stat();
+      if (req.op === 'fd-utimes' && vfs.times && file?.clockOwner) {
+        vfs.times.update(req, file.clockOwner, vfs.path, this.guarded());
+        return { ok: true, kind: 'void' };
+      }
       if (!keeper?.metadata || !vfs.path || vfs.orphan || kernelTree(vfs.path))
         return this.fdMetadata(vfs, req);
       const result = await keeper.metadata(vfs.path, async () => {
@@ -2372,7 +2377,7 @@ export class WasmProcess {
       ...(file.tty?.name ? { name: file.tty.name } : file.pty ? { name: '/dev/ptmx' } : {}),
       ...(terminal ? { terminal } : {}),
       ...(file.fifo !== undefined ? { fifo: file.fifo } : {}),
-      ...(file.clock && { times: file.clock }),
+      ...(!file.stat && file.clock && { times: file.clock }),
     };
   }
 
