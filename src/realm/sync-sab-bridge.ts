@@ -294,6 +294,24 @@ function directoryViews(
   };
 }
 
+function accessMethods(
+  run: (req: FsRequest, label: string) => unknown,
+  json: (req: FsRequest, label: string) => unknown
+): Pick<SyncFsPosixBridge, 'checkPath' | 'access'> {
+  return {
+    checkPath: (raw, dir, mode, effective, nofollow) => {
+      const reply = json(
+        { op: 'access', path: dir, accessPath: raw, mode, effective, nofollow },
+        raw
+      );
+      return typeof reply === 'string' ? reply : reply === true;
+    },
+    access: (path, mode, kind = 'access', nofollow) => {
+      run({ op: 'access', path, mode, arg2: kind, ...(nofollow ? { nofollow } : {}) }, path);
+    },
+  };
+}
+
 export function createSyncFsSabBridge(
   transport: SyncSabTransport,
   opts: BridgeOptions = {}
@@ -475,9 +493,7 @@ export function createSyncFsSabBridge(
     ...(opts.owners ? { owners: true } : {}),
     ...(opts.links ? { links: true } : {}),
     ...(opts.changes ? { changes: new ChangeView(opts.changes) } : {}),
-    access: (path, mode, kind = 'access', nofollow) => {
-      run({ op: 'access', path, mode, arg2: kind, ...(nofollow ? { nofollow } : {}) }, path);
-    },
+    ...accessMethods(run, json),
     ...holds(json, run),
     statfs: (path = '/') => parseSyncFsUsage(json({ op: 'statfs', path }, path)),
     renames: (since, held) =>

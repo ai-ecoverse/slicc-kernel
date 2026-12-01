@@ -339,6 +339,7 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
 }
 
 export function wireKernelFd(Fs: ProcessFs, streams: KernelStreams, entry: InheritedFd): void {
+  if (entry.dir !== undefined && openHeld(Fs, entry.fd, { dir: entry.dir })) return;
   if (entry.device && openDevice(Fs, entry.fd, entry.device)) return;
 
   placeKernelStream(Fs, streams, {
@@ -452,7 +453,8 @@ const GLUE_TRAILER = [
   '  const names = new WeakMap();',
   '  const get = SYSCALLS.getStr.bind(SYSCALLS);',
   '  FS.sliccPathArg = name => { const arg = Object.freeze(Object.create(null)); names.set(arg, name); return arg; };',
-  '  SYSCALLS.getStr = (ptr, ...args) => names.has(ptr) ? names.get(ptr) : get(ptr, ...args);',
+  '  FS.sliccOperandLengths = true;',
+  '  SYSCALLS.getStr = (ptr, ...args) => { const path = names.has(ptr) ? names.get(ptr) : get(ptr, ...args); FS.sliccOperandSize?.(path); return path; };',
   '}',
   "if (typeof callMain === 'function') __sliccTake('callMain', callMain);",
   "if (typeof sliccRunMain === 'function') __sliccTake('sliccRunMain', sliccRunMain);",
@@ -875,7 +877,7 @@ export async function runWasmProcess(
   atExit = () => streams.exiting();
   useMounts(running.FS, { ...init.env, HOSTNAME: initHostname(init) }, true);
   useZeroDevices(running.FS);
-  useProcfs(running.FS as unknown as ProcFs, sys, init.pid);
+  useProcfs(running.FS as unknown as ProcFs, sys, id.pid);
   if (init.fork) restoreForkedStreams(running.FS, streams, init.fork.streams ?? []);
   else {
     wireKernelStdio(running.FS, streams, sys);

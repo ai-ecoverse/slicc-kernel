@@ -5,6 +5,7 @@ import { type LiveFsNode, type LiveLinkFs, linkLive, liveNodePath } from '../rea
 import { withWriteHold } from '../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../version.ts';
 import { signed64 } from './emscripten/i64.ts';
+import { descriptorPath } from './fd-path.ts';
 import type { ProcessFs, ProcessStream, ProcessSys } from './kernel-streams.ts';
 import { type LockDeps, recordLock } from './process-locks.ts';
 import { type PtyKernel, ptyIoctl } from './process-pty.ts';
@@ -695,12 +696,24 @@ function absoluteOf(path: string, cwd: string): string {
   return `/${parts.join('/')}`;
 }
 
-export function fdOfPath(path: string, cwd: string): number | undefined {
-  const abs = absoluteOf(path, cwd);
-  const std = ['/dev/stdin', '/dev/stdout', '/dev/stderr'].indexOf(abs);
-  if (std >= 0) return std;
-  const m = /^\/(?:dev|proc\/self)\/fd\/(\d+)$/.exec(abs);
-  return m ? Number(m[1]) : undefined;
+export function fdOfPath(
+  Fs: ProcessFs,
+  path: string,
+  cwd = path.startsWith('/') ? '/' : Fs.cwd(),
+  create?: 'entry' | 'open'
+): number | undefined {
+  const alias = descriptorPath(path, cwd, Fs.sliccPid);
+  if (!alias?.tail) return alias?.fd;
+  if (create && /^\/+$/.test(alias.tail)) {
+    if (create === 'open') throw new Fs.ErrnoError(wasiErrno('EISDIR'));
+    if (Fs.getStream(alias.fd)) throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+    return undefined;
+  }
+  const stream = Fs.getStream(alias.fd);
+  if (!stream) throw new Fs.ErrnoError(wasiErrno('ENOENT'));
+  const mode = (Fs.fstat?.(alias.fd) as { mode?: number } | undefined)?.mode ?? stream.node.mode;
+  if (!Fs.isDir(mode)) throw new Fs.ErrnoError(wasiErrno('ENOTDIR'));
+  return /^(?:\/|\/\.)+$/.test(alias.tail) ? alias.fd : undefined;
 }
 
 const DIR_MODE = 0o040555;
@@ -847,6 +860,7 @@ export function useDevRemoval(Fs: ProcessFs): void {
     const remove = fs[name];
     if (typeof remove !== 'function') continue;
     fs[name] = (path: string) => {
+      fdOfPath(Fs, path);
       const refused = devRemoval(absoluteOf(path, Fs.cwd()), fs.sliccCred);
       if (refused) throw new Fs.ErrnoError(wasiErrno(refused));
       remove.call(Fs, path);
@@ -878,7 +892,13 @@ export function useDevFd(
   linkStdio(Fs);
   describeFdDir(Fs);
   const fdOf = (path: unknown): number | undefined =>
-    typeof path === 'string' ? fdOfPath(path, Fs.cwd()) : undefined;
+    typeof path === 'string' ? fdOfPath(Fs, path) : undefined;
+  const lookup = Fs.lookupPath?.bind(Fs);
+  if (lookup)
+    Fs.lookupPath = (path, opts) => {
+      fdOf(path);
+      return lookup(path, opts);
+    };
   const target = (fd: number): ProcessStream => {
     const stream = Fs.getStream(fd);
     if (!stream) throw new Fs.ErrnoError(wasiErrno('EBADF'));
@@ -896,8 +916,8 @@ export function useDevFd(
   const { stat, fstat } = Fs;
   if (typeof stat !== 'function' || typeof fstat !== 'function') return;
   Fs.stat = (path, dontFollow) => {
-    const fd = dontFollow ? undefined : fdOf(path);
-    if (fd === undefined) return stat.call(Fs, path, dontFollow);
+    const fd = fdOf(path);
+    if (fd === undefined || dontFollow) return stat.call(Fs, path, dontFollow);
     target(fd);
     return fstat.call(Fs, fd);
   };
@@ -1246,7 +1266,7 @@ interface PathPair {
 }
 
 function checkedPair(
-  fs: CreationFs,
+  fs: ProcessFs & CreationFs,
   heap: WebAssembly.Memory,
   src: number,
   dst: number,
@@ -1256,7 +1276,7 @@ function checkedPair(
   if (typeof from === 'number') return from;
   const to = capturePath(fs, heap, dst);
   if (typeof to === 'number') return to;
-  const refused = to ? refusedCreation(fs, dirfd, to.name) : 0;
+  const refused = to ? refusedCreation(fs, dirfd, to.name, 'entry') : 0;
   return refused || { from, to };
 }
 
@@ -1268,7 +1288,7 @@ export function kernelLink(
   stack: Stack = () => undefined
 ): void {
   wrapImport(imports, 'linkat', glue, (own) => (olddirfd, oldpath, newdirfd, newpath, flags) => {
-    const Fs = fs() as (AccessFs & Partial<LiveLinkFs>) | undefined;
+    const Fs = fs() as (ProcessFs & CreationFs & Partial<LiveLinkFs>) | undefined;
     const heap = memory();
     if (!Fs) return own(olddirfd, oldpath, newdirfd, newpath, flags);
     if (!Fs.lookupPath || !heap) return -wasiErrno('ENOTSUP');
@@ -1351,8 +1371,21 @@ interface CreationFs extends AccessFs {
   sliccCred?: { euid: number };
 }
 
-function refusedCreation(Fs: CreationFs, dirfd: number, name: string) {
-  const path = absoluteOf(name, name.startsWith('/') ? '/' : baseOf(Fs, dirfd));
+function refusedCreation(
+  Fs: ProcessFs & CreationFs,
+  dirfd: number,
+  name: string,
+  create: 'entry' | 'open' | undefined
+) {
+  if (!name) return -wasiErrno('ENOENT');
+  if (!create) return 0;
+  const cwd = name.startsWith('/') ? '/' : baseOf(Fs, dirfd);
+  try {
+    fdOfPath(Fs, name, cwd, create);
+  } catch (err) {
+    return -errnoOf(err);
+  }
+  const path = absoluteOf(name, cwd);
   const refused = devCreation(path, Fs.sliccCred);
   if (!refused) return 0;
   if (!Fs.lookupPath) return -wasiErrno(refused);
@@ -1377,7 +1410,7 @@ function renameCreations(
     dest: number
   ) => {
     wrapImport(imports, name, glue, (own) => (...args) => {
-      const Fs = fs() as CreationFs | undefined;
+      const Fs = fs() as (ProcessFs & CreationFs) | undefined;
       const heap = memory();
       if (!Fs) return own(...args);
       if (!heap) return -wasiErrno('ENOTSUP');
@@ -1405,15 +1438,20 @@ export function devCreations(
   glue?: KernelImports,
   stack: Stack = () => undefined
 ): void {
-  const creating = (dirfd: number, ptr: number, made: (ptr: PathArg) => number): number => {
-    const Fs = fs() as CreationFs | undefined;
+  const creating = (
+    dirfd: number,
+    ptr: number,
+    made: (ptr: PathArg) => number,
+    create: 'entry' | 'open' | undefined
+  ): number => {
+    const Fs = fs() as (ProcessFs & CreationFs) | undefined;
     const heap = memory();
     if (!Fs) return made(ptr);
     if (!heap) return -wasiErrno('ENOTSUP');
     const snapshot = capturePath(Fs, heap, ptr);
     if (snapshot === null) return made(0);
     if (typeof snapshot === 'number') return snapshot;
-    const refused = refusedCreation(Fs, dirfd, snapshot.name);
+    const refused = refusedCreation(Fs, dirfd, snapshot.name, create);
     if (refused !== 0) return refused;
     return once(Fs, stack, heap, [snapshot], ([copy]) => made(copy as PathArg));
   };
@@ -1423,55 +1461,64 @@ export function devCreations(
     'open',
     glue,
     (own) => (path, flags, mode) =>
-      flags & O_CREAT
-        ? creating(AT_FDCWD, path, (p) => forward(own, p, flags, mode))
-        : own(path, flags, mode)
+      creating(
+        AT_FDCWD,
+        path,
+        (p) => forward(own, p, flags, mode),
+        flags & O_CREAT ? 'open' : undefined
+      )
   );
   wrapImport(
     imports,
     'mkdir',
     glue,
-    (own) => (path, mode) => creating(AT_FDCWD, path, (p) => forward(own, p, mode))
+    (own) => (path, mode) => creating(AT_FDCWD, path, (p) => forward(own, p, mode), 'entry')
   );
   wrapImport(
     imports,
     'mknod',
     glue,
-    (own) => (path, mode, dev) => creating(AT_FDCWD, path, (p) => forward(own, p, mode, dev))
+    (own) => (path, mode, dev) =>
+      creating(AT_FDCWD, path, (p) => forward(own, p, mode, dev), 'entry')
   );
   wrapImport(
     imports,
     'symlink',
     glue,
-    (own) => (target, path) => creating(AT_FDCWD, path, (p) => forward(own, target, p))
+    (own) => (target, path) => creating(AT_FDCWD, path, (p) => forward(own, target, p), 'entry')
   );
   wrapImport(
     imports,
     'openat',
     glue,
     (own) => (dirfd, path, flags, varargs) =>
-      flags & O_CREAT
-        ? creating(dirfd, path, (p) => forward(own, dirfd, p, flags, varargs))
-        : own(dirfd, path, flags, varargs)
+      creating(
+        dirfd,
+        path,
+        (p) => forward(own, dirfd, p, flags, varargs),
+        flags & O_CREAT ? 'open' : undefined
+      )
   );
   wrapImport(
     imports,
     'mkdirat',
     glue,
-    (own) => (dirfd, path, mode) => creating(dirfd, path, (p) => forward(own, dirfd, p, mode))
+    (own) => (dirfd, path, mode) =>
+      creating(dirfd, path, (p) => forward(own, dirfd, p, mode), 'entry')
   );
   wrapImport(
     imports,
     'mknodat',
     glue,
     (own) => (dirfd, path, mode, dev) =>
-      creating(dirfd, path, (p) => forward(own, dirfd, p, mode, dev))
+      creating(dirfd, path, (p) => forward(own, dirfd, p, mode, dev), 'entry')
   );
   wrapImport(
     imports,
     'symlinkat',
     glue,
-    (own) => (target, dirfd, path) => creating(dirfd, path, (p) => forward(own, target, dirfd, p))
+    (own) => (target, dirfd, path) =>
+      creating(dirfd, path, (p) => forward(own, target, dirfd, p), 'entry')
   );
 }
 

@@ -159,10 +159,81 @@ test('a final . keeps its meaning for an Emscripten program the kernel runs itse
   assert.deepEqual(await run(t, { users: 'off', emscripten: 'kernel' }), expected(true));
 });
 
+for (const emscripten of ['glue', 'kernel']) {
+  test(`a component after a regular-file fd alias is ENOTDIR in Emscripten ${emscripten}`, async (t) => {
+    const kernel = await createNodeKernel(emscripten === 'kernel' ? { emscripten } : {});
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    const probe = [
+      'echo x > x && chmod 644 x',
+      'cat /proc/self/fd/7 7<x',
+      'cat /proc/self/fd/7/. 7<x',
+      'chmod 600 /proc/self/fd/7/. 7<x',
+      'stat -L -c %F /dev/fd/7/./ 7<x',
+      'stat -c %F /proc/self/fd/7/missing 7<x',
+      'stat -c %a x',
+    ].join('\n');
+    const result = await kernel.run(['bash', '-c', probe], { cwd: '/tmp' });
+    assert.equal(result.status, 0);
+    assert.equal(result.stdout, 'x\n644\n');
+    assert.deepEqual(
+      result.stderr
+        .trim()
+        .split('\n')
+        .map((line) => line.split(': ').at(-1)),
+      Array(4).fill('Not a directory')
+    );
+  });
+}
+
 const JSPI =
   typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function';
 const ASYNC = { emscripten: 'kernel', blocking: 'async' };
 const NO_JSPI = JSPI ? false : 'this Node has no WebAssembly.Suspending (JSPI)';
+
+for (const [name, options, skip] of [
+  ['glue', {}, false],
+  ['kernel', { emscripten: 'kernel' }, false],
+  ['JSPI', ASYNC, NO_JSPI],
+]) {
+  test(`Emscripten ${name} distinguishes a slashed fd creation from a traversal past the fd`, {
+    skip,
+  }, async (t) => {
+    const kernel = await createNodeKernel(options);
+    t.after(() => kernel.terminate());
+    for (const path of ['package.json', 'bin/fdtail', 'bin/fdtail.wasm']) {
+      await kernel.writeFile(
+        '/node_modules/fdtail/' + path,
+        await readFile(new URL('fixtures/fdtail/' + path, import.meta.url))
+      );
+    }
+    const r = await kernel.run(['fdtail'], { cwd: '/tmp' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(
+      r.stdout.trimEnd().split('\n'),
+      [
+        'pid chmod slash Not a directory',
+        'pid stat slash Not a directory',
+        'pid read slash Not a directory',
+        'mkdir slash File exists',
+        'mkfifo slash File exists',
+        'symlink slash File exists',
+        'create slash Is a directory',
+        'utime slash Not a directory',
+        'create dot Not a directory',
+        'mkdir dot Not a directory',
+        'rmdir dot Not a directory',
+        'unlink dot Not a directory',
+        'stat directory dot ok',
+        'directory 1',
+        'closed empty No such file or directory',
+        'pipe empty No such file or directory',
+        'original 644',
+      ],
+      r.stderr
+    );
+  });
+}
 
 test('a final . keeps its meaning for an Emscripten program on the async (JSPI) host, with users on (#1996)', {
   timeout: 300_000,
@@ -231,7 +302,8 @@ const IDS = [
   "C = pwd.getpwnam('cone').pw_uid",
   'def run(label):',
   '    print(label, flush=True)',
-  "    pid = os.posix_spawn('/usr/bin/dotaccess', ['dotaccess', 'r/.', 'r/..', 'e/.'], dict(os.environ))",
+  "    args = ['dotaccess', 'r/.', 'r/..', 'e/.'] + (['r/d/../x', 'dn'] if os.environ.get('DEEP') else [])",
+  "    pid = os.posix_spawn('/usr/bin/dotaccess', args, dict(os.environ))",
   '    os.waitpid(pid, 0)',
   'os.setresuid(C, 0, 0)',
   "run('real cone')",
@@ -252,10 +324,13 @@ async function ids(t, options) {
     );
   }
   await kernel.users.add({ name: 'cone' });
-  const setup = 'mkdir -p w/r w/e && chmod 700 w/r';
+  const setup = 'mkdir -p w/r/d w/e && touch w/r/x && chmod 700 w/r && ln -s /dev/null w/dn';
   const made = await kernel.run(['bash', '-c', setup], { cwd: '/home/cone' });
   assert.equal(made.status, 0, made.stderr);
-  const r = await kernel.run(['python3', '-c', IDS], { cwd: '/home/cone/w' });
+  const r = await kernel.run(['python3', '-c', IDS], {
+    cwd: '/home/cone/w',
+    env: options.emscripten ? { DEEP: '1' } : {},
+  });
   assert.equal(r.status, 0, r.stderr);
   return r.stdout.trim().split('\n');
 }
@@ -286,6 +361,23 @@ for (const [where, options] of [
     timeout: 300_000,
     skip: options.blocking ? NO_JSPI : false,
   }, async (t) => {
-    assert.deepEqual(await ids(t, options), CHECKED);
+    const expected = [...CHECKED];
+    if (options.emscripten) {
+      expected.splice(
+        expected.indexOf('effective cone'),
+        0,
+        'r/d/../x access Permission denied',
+        'r/d/../x eaccess ok',
+        'dn access ok',
+        'dn eaccess ok'
+      );
+      expected.push(
+        'r/d/../x access ok',
+        'r/d/../x eaccess Permission denied',
+        'dn access ok',
+        'dn eaccess ok'
+      );
+    }
+    assert.deepEqual(await ids(t, options), expected);
   });
 }

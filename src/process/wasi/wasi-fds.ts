@@ -155,6 +155,7 @@ export class WasiFds {
     inherited: ReadonlyArray<{
       fd: number;
       kind?: KernelFdKind;
+      dir?: string;
       flags?: number;
       device?: DeviceMeta;
     }>,
@@ -163,11 +164,15 @@ export class WasiFds {
     for (const fd of [0, 1, 2]) this.table.set(fd, this.stdioEntry(fd));
     const preopens = this.preopens(cwd, root);
     const top = 3 + preopens.length;
-    for (const { fd, kind, flags, device } of inherited) {
+    for (const { fd, kind, dir, flags, device } of inherited) {
       let at = fd;
       if (fd < top) {
         at = this.kernel.call({ op: 'fd-dup', fd, min: top }) as number;
         this.kernel.sys.close(fd);
+      }
+      if (dir !== undefined) {
+        this.table.set(at, { type: 'dir', path: dir });
+        continue;
       }
       if (device) {
         this.table.set(at, deviceEntry(device));
@@ -553,8 +558,8 @@ export class WasiFds {
     this.implicitCloexec = parent.implicitCloexec;
   }
 
-  inheritable(): Map<number, number> {
-    const out = new Map<number, number>();
+  inheritable(): Set<number> {
+    const out = new Set<number>();
     const all = this.shared
       ? this.listed()
       : [...this.table].map(([fd, e]): [number, WasiEntry, boolean] => [
@@ -565,7 +570,7 @@ export class WasiFds {
     for (const [fd, e, cloexec] of all) {
       if (e.type !== 'kernel' || cloexec) continue;
       if (this.implicitCloexec && fd > 2) continue;
-      out.set(fd, fd);
+      out.add(fd);
     }
     return out;
   }
@@ -901,25 +906,31 @@ export class WasiFds {
     return e?.type === 'dir' && e.preopen !== undefined && !this.cwdEntry(e) ? e.path : path;
   }
 
-  resolve(dirfd: number, path: string, kind?: SearchKind): string {
+  resolve(dirfd: number, path: string, kind?: SearchKind, follow = false): string {
     if (path === '') throw new WasiError('ENOENT');
-    if (path.startsWith('/')) return this.joined(path, kind);
+    if (path.startsWith('/')) return this.joined(path, kind, follow);
     const dir = this.dir(dirfd);
-    if (!this.goneCwd(dir)) return this.joined(`${dir.path}/${path}`, kind);
+    if (!this.goneCwd(dir)) return this.joined(`${dir.path}/${path}`, kind, follow);
     if (path.split('/')[0] !== '..') throw new WasiError('ENOENT');
-    return this.joined(`${parentOf(dir.path)}/${path.slice(2)}`, kind);
+    return this.joined(`${parentOf(dir.path)}/${path.slice(2)}`, kind, follow);
   }
 
-  descendAlias?: (path: string, suffix: string, kind?: SearchKind) => string | undefined;
+  descendAlias?: (
+    path: string,
+    suffix: string,
+    kind?: SearchKind,
+    follow?: boolean
+  ) => string | undefined;
+  magic?: (path: string) => boolean;
 
-  private joined(joined: string, kind?: SearchKind): string {
+  private joined(joined: string, kind: SearchKind | undefined, follow: boolean): string {
     const child = this.aliasChild(joined, kind);
     if (child && this.descendAlias) {
-      const resolved = this.descendAlias(child.path, child.suffix, kind);
+      const resolved = this.descendAlias(child.path, child.suffix, kind, follow);
       if (resolved !== undefined) return resolved;
     }
     return joined.split('/').includes('..')
-      ? physical(this.fs, joined, false, kind)
+      ? physical(this.fs, joined, true, kind, this.magic, follow ? 'create' : 'entry')
       : normalize(joined);
   }
 
