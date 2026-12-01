@@ -38,6 +38,10 @@ static void calls(void) {
     row("open", 0);
     return;
   }
+  int reader = open("sample", O_RDONLY);
+  int writer = open("sample", O_WRONLY);
+  row("ordinary", reader >= 0 && writer >= 0 && read(reader, &byte, 1) == 1 && byte == 's' &&
+      write(writer, "s", 1) == 1 && !close(writer) && !close(reader));
   row("read", refused(read(fd, &byte, 1)));
   row("write", refused(write(fd, "x", 1)));
   row("pread", refused(pread(fd, &byte, 1, 0)));
@@ -57,18 +61,22 @@ static void calls(void) {
   row("setfd", fcntl(fd, F_SETFD, FD_CLOEXEC) == 0);
   row("getfd", fcntl(fd, F_GETFD) == FD_CLOEXEC);
   int copy = dup(fd);
-  row("dup", copy >= 0 && !fstat(copy, &st) && (fcntl(copy, F_GETFL) & O_PATH) && !close(copy));
+  row("dup", copy >= 0 && !fstat(copy, &st) && fcntl(copy, F_GETFL) == O_PATH && !close(copy));
   int moved = dup2(fd, 40);
   row("dup2", moved == 40 && !fstat(moved, &st) && refused(read(moved, &byte, 1)) && !close(moved));
-  row("fchdir", fchdir(dir) == 0);
-  row("dirfd", fstatat(dir, "sample", &st, 0) == 0 && S_ISREG(st.st_mode));
+  int elsewhere = chdir("/") == 0;
+  row("dirfd", elsewhere && !fstatat(dir, "sample", &st, 0) && S_ISREG(st.st_mode));
+  row("fchdir", elsewhere && !fchdir(dir) && !stat("sample", &st) && st.st_size == 7);
   row("close", !close(dir) && !close(fd));
 }
 
-static void guarded(const char *path) {
+static void guarded(const char *path, mode_t mode) {
+  struct stat st;
   char byte;
   char name[96];
   int fd = open(path, O_PATH);
+  snprintf(name, sizeof name, "%s metadata", path);
+  row(name, !stat(path, &st) && st.st_uid == 0 && (st.st_mode & 0777) == mode);
   snprintf(name, sizeof name, "%s open", path);
   row(name, fd >= 0);
   if (fd < 0) return;
@@ -84,8 +92,8 @@ int main(int argc, char **argv) {
   if (argc < 2) return 2;
   if (!strcmp(argv[1], "calls")) calls();
   else if (!strcmp(argv[1], "guarded")) {
-    guarded("/srv/open");
-    guarded("/srv/private");
+    guarded("/srv/open", 0644);
+    guarded("/srv/private", 0600);
   }
   else
     return 2;

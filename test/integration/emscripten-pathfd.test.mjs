@@ -15,6 +15,7 @@ const MODES = [
   ['JSPI', { emscripten: 'kernel', blocking: 'async' }],
 ];
 const CALLS = [
+  'ordinary',
   'read',
   'write',
   'pread',
@@ -33,8 +34,8 @@ const CALLS = [
   'getfd',
   'dup',
   'dup2',
-  'fchdir',
   'dirfd',
+  'fchdir',
   'close',
 ];
 const ROOTS = { '/srv/open': ['open\n', 0o644], '/srv/private': ['private\n', 0o600] };
@@ -87,7 +88,11 @@ async function rooted(kernel, files) {
 
 async function unchanged(kernel, files) {
   for (const [path, [text]] of Object.entries(files)) {
-    assert.equal(decoder.decode(await kernel.readFile(path)), text, path);
+    assert.deepEqual(
+      new Uint8Array(await kernel.readFile(path)),
+      new TextEncoder().encode(text),
+      path
+    );
   }
 }
 
@@ -118,7 +123,7 @@ for (const [name, options] of MODES) {
     await rooted(kernel, ROOTS);
     const run = await asCone(kernel, ['pathfd', 'guarded']);
     const rows = Object.keys(ROOTS).flatMap((path) =>
-      ['open', 'read', 'write', 'close'].map((row) => `${path} ${row} ok`)
+      ['metadata', 'open', 'read', 'write', 'close'].map((row) => `${path} ${row} ok`)
     );
     assert.deepEqual(lines(run), rows, run.stderr);
     assert.equal(run.status, 0, run.stderr);

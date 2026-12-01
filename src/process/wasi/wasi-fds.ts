@@ -1127,10 +1127,17 @@ export class WasiFds {
   ): number {
     if (s?.isFifo) return this.kernelFifo(path, s, oflags, rights, fdflags);
     if (s?.isSocket) throw new WasiError('ENXIO');
+    this.followRenames();
     const buffer = !created && (this.buffers.get(path) ?? this.sharing(path, s));
     if (buffer && !this.otherFile(buffer, s)) this.promoteFiles(buffer);
     const access = openAccess(s, oflags, rights);
-    if (!access.readable || this.shared || this.kernelHolds(path, s)) {
+    const openingWrite = (oflags & (OFLAGS.TRUNC | OFLAGS.CREAT)) !== 0;
+    if (
+      !access.readable ||
+      (!access.writable && openingWrite) ||
+      this.shared ||
+      this.kernelHolds(path, s)
+    ) {
       return this.kernelFile(path, s, oflags, rights, fdflags, mode, created);
     }
     return this.install({
@@ -1175,21 +1182,7 @@ export class WasiFds {
     created = false
   ): LocalFile {
     const { readable, writable } = openAccess(existing, oflags, rights);
-    this.followRenames();
-    let buffer = created ? undefined : this.buffers.get(path);
-    if (buffer?.handle !== undefined && this.fs.kept?.(buffer.handle)) {
-      this.buffers.delete(path);
-      buffer = undefined;
-    }
-    buffer ??= this.sharing(path, existing);
-    if (buffer && this.nofollow && this.otherFile(buffer, existing)) buffer = undefined;
-    const want = wantOf(oflags, rights);
-    if (buffer) {
-      if (this.fs.owners) this.fs.access?.(path, want, 'open');
-      if (oflags & OFLAGS.TRUNC) buffer.truncate(0);
-    } else {
-      buffer = this.freshBuffer(path, existing, oflags, want, mode, created);
-    }
+    const buffer = this.freshBuffer(path, existing, oflags, wantOf(oflags, rights), mode, created);
     buffer.opens++;
     const file = new LocalFile(buffer, readable, writable, (fdflags & FDFLAGS.APPEND) !== 0);
     file.ino = existing?.ino;
@@ -1469,9 +1462,8 @@ function openAccess(
   rights: bigint
 ): { readable: boolean; writable: boolean } {
   const readonly = existing?.readonly === true;
-  const mutating = readonly ? OFLAGS.TRUNC : OFLAGS.CREAT | OFLAGS.TRUNC;
-  const writable = (rights & RIGHTS.FD_WRITE) !== 0n || (oflags & mutating) !== 0;
-  if (writable && readonly) throw new WasiError('EROFS');
+  const writable = (rights & RIGHTS.FD_WRITE) !== 0n;
+  if (readonly && (writable || (oflags & OFLAGS.TRUNC) !== 0)) throw new WasiError('EROFS');
   return { readable: (rights & RIGHTS.FD_READ) !== 0n || !writable, writable };
 }
 
