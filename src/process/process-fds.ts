@@ -647,7 +647,11 @@ function absoluteOf(path: string, cwd: string): string {
   return `/${parts.join('/')}`;
 }
 
-export function fdOfPath(Fs: ProcessFs, path: string, cwd = Fs.cwd()): number | undefined {
+export function fdOfPath(
+  Fs: ProcessFs,
+  path: string,
+  cwd = path.startsWith('/') ? '/' : Fs.cwd()
+): number | undefined {
   const alias = descriptorPath(path, cwd);
   if (!alias?.tail) return alias?.fd;
   const stream = Fs.getStream(alias.fd);
