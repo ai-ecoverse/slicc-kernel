@@ -589,7 +589,8 @@ export function linkerHost(host: WasiHost, imports: () => WebAssembly.Imports): 
     },
     real: (path) => physicalPath(host.o.fs, path),
     resolve: (path) => realFile(host.o.fs, path),
-    allowed: (asked, real) => host.o.kernel.call({ op: 'dl-allowed', asked, real }) === true,
+    allowed: (asked, real) =>
+      !host.o.checkedLibraries || host.o.kernel.call({ op: 'dl-allowed', asked, real }) === true,
   };
 }
 
@@ -795,6 +796,7 @@ export async function runWasiProcess(
     args: [init.argv0, ...init.args],
     env: init.env,
     cwd: fork?.cwd ?? init.cwd,
+    checkedLibraries: init.program.checkedLibraries,
     pid: id.pid,
     ppid: id.ppid,
     parent: () => identify(transport, init).ppid,
@@ -967,6 +969,7 @@ export async function runWasiThread(
     args: [init.argv0, ...init.args],
     env: init.env,
     cwd: init.cwd,
+    checkedLibraries: init.program.checkedLibraries,
     pid: id.pid,
     ppid: id.ppid,
     parent: () => identify(transport, init).ppid,

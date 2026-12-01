@@ -1,3 +1,4 @@
+import type { SudoFiles } from '../sudo-files.ts';
 import type { Cred } from './cred.ts';
 import {
   bytesSource,
@@ -102,7 +103,8 @@ export class ChangedError extends SpawnError {
 export interface SpawnGrant {
   cred: Cred;
   caller: Cred;
-  files?: Readonly<Record<string, string>>;
+  files?: SudoFiles;
+  asked?: string;
 }
 
 export type ChildSpawner = (

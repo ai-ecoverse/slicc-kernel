@@ -2543,7 +2543,7 @@ export class WasmProcess {
     if (!('grant' in answer)) return answer;
     if (this.dying) throw new KernelError('EINTR');
     if (answer.notice !== undefined) await this.complainLine(answer.notice);
-    const { file, argv, env, cwd, cred, caller, files } = answer.grant;
+    const { file, asked, argv, env, cwd, cred, caller, files } = answer.grant;
     const stdio = [{ fd: 0 }, { fd: 1 }, { fd: 2 }];
     try {
       return {
@@ -2551,6 +2551,7 @@ export class WasmProcess {
           cred,
           caller,
           files,
+          asked,
         }),
       };
     } catch (err) {
