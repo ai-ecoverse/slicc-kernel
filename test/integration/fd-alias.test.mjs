@@ -3,6 +3,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import wabtInit from 'wabt';
 import { createNodeKernel } from '../../dist/node.js';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
@@ -192,4 +193,52 @@ test('a WASIX program reaches through its own directory descriptor N with a trai
     ],
     r.stderr
   );
+  const orphan = [
+    'import errno, os, stat',
+    "os.unlink('file')",
+    "os.mkdir('file')",
+    'print(stat.S_ISREG(os.fstat(0).st_mode))',
+    'try:',
+    "    os.lstat('/proc/self/fd/0/')",
+    "    print('not refused')",
+    'except OSError as e:',
+    '    print(errno.errorcode[e.errno])',
+  ].join('\n');
+  const replaced = await kernel.run(['bash', '-c', 'python3 -c "$1" < file', 'bash', orphan], {
+    ...cone,
+    cwd: '/home/cone/w',
+  });
+  assert.deepEqual(replaced, { status: 0, stdout: 'True\nENOTDIR\n', stderr: '' });
+});
+
+test('setting times through a slashed alias of a kernel-backed directory has the same effect as the fd call', async (t) => {
+  const { kernel, bash } = await kernelWith(t, 'enforce');
+  const wabt = await wabtInit();
+  const wasi = 'wasi_snapshot_preview1';
+  for (const which of ['fd', 'path']) {
+    const path = which === 'path';
+    const name = `time-${which}`;
+    const wat = `(module
+      (import "${wasi}" "${which}_filestat_set_times" (func $set (param ${path ? 'i32 i32 i32 i32' : 'i32'} i64 i64 i32) (result i32)))
+      (import "${wasi}" "proc_exit" (func $exit (param i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "/dev/fd/0/")
+      (func (export "_start") (call $exit (call $set
+        ${path ? '(i32.const 3) (i32.const 0) (i32.const 0) (i32.const 10)' : '(i32.const 0)'}
+        (i64.const 123000000000) (i64.const 123000000000) (i32.const 5)))))`;
+    const mod = wabt.parseWat(name, wat);
+    await kernel.writeFile(`/node_modules/${name}/main.wasm`, mod.toBinary({}).buffer);
+    mod.destroy();
+    await kernel.writeFile(
+      `/node_modules/${name}/package.json`,
+      JSON.stringify({ slicc: { abi: 'wasi', commands: { [name]: { wasm: 'main.wasm' } } } })
+    );
+  }
+  const result = await bash(
+    'mkdir d && touch -d @10 d && time-fd < d && stat -c %Y d && touch -d @10 d && time-path < d && stat -c %Y d'
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const [fd, alias] = result.stdout.trim().split('\n');
+  assert.ok(fd === '10' || fd === '123', result.stdout);
+  assert.equal(alias, fd);
 });

@@ -157,6 +157,13 @@ const FD_ALIAS =
   /^\/(?:dev\/(stdin|stdout|stderr)|dev\/fd\/(\d+)|proc\/(self|[1-9]\d*)\/fd\/(\d+))$/;
 const STDIO_FDS: Readonly<Record<string, number>> = { stdin: 0, stdout: 1, stderr: 2 };
 
+interface FdRef {
+  fd: number;
+  entry: WasiEntry;
+  kind?: KernelFdKind | undefined;
+  vfs?: { path?: string; size: number; orphan?: true } | undefined;
+}
+
 interface FdAlias {
   fd: number;
   stdio: boolean;
@@ -344,28 +351,48 @@ export class WasiHost {
   }
 
   private looked(path: string, raw: string, kind?: SearchKind): string {
+    const node = this.lookupNode(path, raw, kind);
+    return typeof node === 'string' ? node : physical(this.o.fs, this.refPath(node), true, kind);
+  }
+
+  private nodeAt(dirfd: number, raw: string): string | FdRef {
+    return this.lookupNode(this.fds.resolve(dirfd, raw), raw);
+  }
+
+  private lookupNode(path: string, raw: string, kind?: SearchKind): string | FdRef {
     if (!slashed(raw)) return path;
     const alias = this.fdAlias(path);
-    if (alias) return this.aliasDir(alias.fd, kind);
+    if (alias) return this.aliasDir(alias.fd);
     if (this.pathFilestat(path, LOOKUP_SYMLINK_FOLLOW).filetype !== FILETYPE.DIRECTORY) {
       throw new WasiError('ENOTDIR');
     }
     return this.lstatOrNull(path)?.isSymbolicLink ? physical(this.o.fs, path, true, kind) : path;
   }
 
-  private aliasDir(fd: number, kind?: SearchKind): string {
+  private ref(fd: number, captured?: WasiEntry): FdRef {
+    const entry = captured ?? this.fds.get(fd);
+    const kind = entry.type === 'kernel' ? this.fds.kind(fd, entry) : undefined;
+    return { fd, entry, kind, vfs: kind === 'file' ? this.kernelStat(fd) : undefined };
+  }
+
+  private refPath(ref: FdRef): string {
+    if (ref.entry.type === 'dir') return ref.entry.path;
+    if (ref.entry.type === 'file') return ref.entry.file.path;
+    if (ref.vfs?.path === undefined) throw new WasiError('EBADF');
+    return ref.vfs.path;
+  }
+
+  private aliasDir(fd: number): FdRef {
     let e: WasiEntry;
     try {
       e = this.fds.get(fd);
     } catch {
       throw new WasiError('ENOENT');
     }
-    const kernelFile = e.type === 'kernel' && this.fds.kind(fd, e) === 'file';
-    const named = e.type === 'dir' ? e.path : kernelFile ? this.kernelStat(fd).path : undefined;
-    if (named === undefined) throw new WasiError('ENOTDIR');
-    const real = physical(this.o.fs, named, true, kind);
-    if (!this.o.fs.stat(real).isDirectory) throw new WasiError('ENOTDIR');
-    return real;
+    const ref = this.ref(fd, e);
+    if ((e.type !== 'dir' && !ref.vfs) || this.refStat(ref).filetype !== FILETYPE.DIRECTORY)
+      throw new WasiError('ENOTDIR');
+    return ref;
   }
 
   creating(dirfd: number, raw: string): never {
@@ -442,16 +469,7 @@ export class WasiHost {
 
   sliccFsImports(): Record<string, WasiFunction> {
     const { mem, fds } = this;
-    const at = (dirfd: number, p: number, l: number) => this.lookup(dirfd, mem.string(p, l));
-    const pathOf = (fd: number): string => {
-      const e = fds.get(fd);
-      if (e.type === 'dir') return e.path;
-      if (e.type === 'file') return e.file.path;
-      const path =
-        e.type === 'kernel' && fds.kind(fd, e) === 'file' ? this.kernelStat(fd).path : undefined;
-      if (path === undefined) throw new WasiError('EBADF');
-      return path;
-    };
+    const at = (dirfd: number, p: number, l: number) => this.nodeAt(dirfd, mem.string(p, l));
     const target = (path: string, flags: number): string => {
       if (flags & AT_SYMLINK_NOFOLLOW && this.o.fs.lstat(path).isSymbolicLink) {
         throw new WasiError('ENOTSUP');
@@ -473,45 +491,46 @@ export class WasiHost {
     const dev = {
       json: (req: Parameters<WasiHost['o']['kernel']['call']>[0]) => this.o.kernel.call(req),
     };
-    const fdOwned = (fd: number): { uid?: number; gid?: number } | undefined => {
-      const e = fds.get(fd);
-      if (e.type === 'device') return ROOT_IDS;
-      const kind = e.type === 'kernel' ? fds.kind(fd, e) : 'file';
+    const fdOwned = (ref: FdRef): { uid?: number; gid?: number } | undefined => {
+      const { entry, fd } = ref;
+      if (entry.type === 'device') return ROOT_IDS;
+      const kind = ref.kind ?? 'file';
       if (kind === 'sealed' || kind === 'clipboard') return ROOT_IDS;
       if (kind === 'tty') return devSync(dev, devFdStat(fd));
       if (kind !== 'file') return undefined;
       try {
-        return this.o.fs.stat(pathOf(fd));
+        return this.o.fs.stat(this.refPath(ref));
       } catch (err) {
         if (!GONE.has((err as { code?: unknown })?.code as string)) throw err;
         return undefined;
       }
     };
-    const fdMode = (fd: number): number => {
-      const e = fds.get(fd);
-      if (e.type === 'device') return DEVICE_MODE;
-      const kind = e.type === 'kernel' ? fds.kind(fd, e) : undefined;
+    const fdMode = (ref: FdRef): number => {
+      const { fd, kind } = ref;
+      if (ref.entry.type === 'device') return DEVICE_MODE;
       if (kind === 'stream') return S_IFIFO | 0o600;
       if (kind === 'sealed' || kind === 'clipboard') return SEALED_MODE;
       if (kind !== undefined && kind !== 'file')
         return devSync(dev, devFdStat(fd)).mode ?? DEVICE_MODE;
-      return modeOf(this.o.fs.stat(pathOf(fd)));
+      return modeOf(this.o.fs.stat(this.refPath(ref)));
     };
     const pathOwned = (
-      path: string,
+      path: string | FdRef,
       follow: boolean
     ): { uid?: number; gid?: number } | undefined => {
+      if (typeof path !== 'string') return fdOwned(path);
       const alias = this.fdAlias(path);
       if (alias && !follow) return alias.stdio ? ROOT_IDS : undefined;
       if (alias) {
         this.openFd(alias.fd);
-        return fdOwned(alias.fd);
+        return fdOwned(this.ref(alias.fd));
       }
       if (this.synthetic(path)) return ROOT_IDS;
       if (kernelDev(path)) return devSync(dev, devStat(path, follow));
       return this.viaDev(path, follow, () => this.statOf(path, follow), pathOwned);
     };
-    const pathMode = (path: string, follow: boolean): number => {
+    const pathMode = (path: string | FdRef, follow: boolean): number => {
+      if (typeof path !== 'string') return fdMode(path);
       const alias = this.fdAlias(path);
       if (alias && !follow) {
         this.fdTarget(alias);
@@ -519,30 +538,45 @@ export class WasiHost {
       }
       if (alias) {
         this.openFd(alias.fd);
-        return fdMode(alias.fd);
+        return fdMode(this.ref(alias.fd));
       }
       if (this.synthetic(path) && deviceOf(path) === undefined) return SEALED_MODE;
       if (kernelDev(path)) return devSync(dev, devStat(path, follow)).mode ?? DEVICE_MODE;
       const fileMode = (st: SyncFsBridgeStat) => (st.isFifo ? S_IFIFO : 0) | modeOf(st);
       return this.viaDev(path, follow, () => fileMode(this.statOf(path, follow)), pathMode);
     };
+    const fdChown = (ref: FdRef, uid: number, gid: number) => {
+      if (this.serialFd(ref)) return void this.o.kernel.sys.fdChown?.(ref.fd, idOf(uid), idOf(gid));
+      const handle = ref.entry.type === 'file' ? ref.entry.file.buffer.handle : undefined;
+      this.chownPath(this.refPath(ref), uid, gid, true, handle);
+    };
+    const fdChmod = (ref: FdRef, mode: number) => {
+      if (this.serialFd(ref)) return void this.o.kernel.sys.fdChmod?.(ref.fd, mode & 0o7777);
+      this.o.fs.chmod(this.refPath(ref), mode & 0o7777);
+    };
     return wrap({
-      fd_chown: (fd: number, uid: number, gid: number) => {
-        if (this.serialFd(fd)) return void this.o.kernel.sys.fdChown?.(fd, idOf(uid), idOf(gid));
-        const e = fds.get(fd);
-        const handle = e.type === 'file' ? e.file.buffer.handle : undefined;
-        void this.chownPath(pathOf(fd), uid, gid, true, handle);
+      fd_chown: (fd: number, uid: number, gid: number) => fdChown(this.ref(fd), uid, gid),
+      path_chown: (
+        dirfd: number,
+        p: number,
+        l: number,
+        uid: number,
+        gid: number,
+        flags: number
+      ) => {
+        const node = at(dirfd, p, l);
+        if (typeof node !== 'string') return fdChown(node, uid, gid);
+        this.pathChown(node, uid, gid, (flags & AT_SYMLINK_NOFOLLOW) === 0);
       },
-      path_chown: (dirfd: number, p: number, l: number, uid: number, gid: number, flags: number) =>
-        void this.pathChown(at(dirfd, p, l), uid, gid, (flags & AT_SYMLINK_NOFOLLOW) === 0),
       fd_owner: (fd: number, out: number) => {
         if (!this.o.fs.owners) throw new WasiError('ENOTSUP');
-        owner(fdOwned(fd), out);
+        owner(fdOwned(this.ref(fd)), out);
       },
       fd_filestat_owner: (fd: number, statOut: number, out: number) => {
         if (!this.o.fs.owners) throw new WasiError('ENOTSUP');
-        this.writeFilestat(statOut, this.fdFilestat(fd));
-        owner(fdOwned(fd), out);
+        const ref = this.ref(fd);
+        this.writeFilestat(statOut, this.refStat(ref));
+        owner(fdOwned(ref), out);
       },
       path_filestat_owner: (
         dirfd: number,
@@ -575,12 +609,11 @@ export class WasiHost {
         if (!this.o.fs.owners) return;
         this.o.fs.access?.(path, amode & 7, kind, nofollow);
       },
-      fd_chmod: (fd: number, mode: number) => {
-        if (this.serialFd(fd)) return void this.o.kernel.sys.fdChmod?.(fd, mode & 0o7777);
-        this.o.fs.chmod(pathOf(fd), mode & 0o7777);
-      },
+      fd_chmod: (fd: number, mode: number) => fdChmod(this.ref(fd), mode),
       path_chmod: (dirfd: number, p: number, l: number, mode: number, flags: number) => {
-        const path = target(at(dirfd, p, l), flags);
+        const node = at(dirfd, p, l);
+        if (typeof node !== 'string') return fdChmod(node, mode);
+        const path = target(node, flags);
         const bits = mode & 0o7777;
         this.devChange(path, true, { mode: bits }, () => this.o.fs.chmod(path, bits));
       },
@@ -604,7 +637,8 @@ export class WasiHost {
         const old = this.umasks.set(mask);
         mem.view().setUint32(out, old, true);
       },
-      fd_mode: (fd: number, out: number) => void mem.view().setUint32(out, fdMode(fd), true),
+      fd_mode: (fd: number, out: number) =>
+        void mem.view().setUint32(out, fdMode(this.ref(fd)), true),
       path_mode: (dirfd: number, p: number, l: number, flags: number, out: number) => {
         const path = at(dirfd, p, l);
         const mode = pathMode(path, (flags & AT_SYMLINK_NOFOLLOW) === 0);
@@ -997,17 +1031,8 @@ export class WasiHost {
         void this.writeFilestat(out, this.fdFilestat(fd)),
       fd_filestat_set_size: (fd: number, size: bigint) =>
         void this.positional(fd, 'write').truncate(Number(size)),
-      fd_filestat_set_times: (fd: number, atim: bigint, mtim: bigint, flags: number) => {
-        const e = fds.get(fd);
-        if (e.type === 'file') {
-          e.file.flush();
-          this.setTimes(e.file.path, atim, mtim, flags);
-        } else if (e.type === 'dir') this.setTimes(e.path, atim, mtim, flags);
-        else if (this.serialFd(fd)) {
-          const { atimeMs, mtimeMs, now } = timesChange(atim, mtim, flags);
-          this.o.kernel.sys.fdUtimes?.(fd, atimeMs, mtimeMs, now);
-        }
-      },
+      fd_filestat_set_times: (fd: number, atim: bigint, mtim: bigint, flags: number) =>
+        void this.fdTimes(this.ref(fd), atim, mtim, flags),
       fd_prestat_get: (fd: number, out: number) => {
         const name = new TextEncoder().encode(fds.preopen(fd).preopen);
         mem.view().setUint8(out, PREOPENTYPE_DIR);
@@ -1072,7 +1097,7 @@ export class WasiHost {
       },
       path_filestat_get: (dirfd: number, lookup: number, p: number, l: number, out: number) => {
         try {
-          this.writeFilestat(out, this.pathFilestat(at(dirfd, p, l), lookup));
+          this.writeFilestat(out, this.pathFilestat(this.nodeAt(dirfd, mem.string(p, l)), lookup));
         } catch (err) {
           if ((err as { code?: string }).code !== 'ENOENT') throw err;
           const raw = mem.string(p, l);
@@ -1091,7 +1116,8 @@ export class WasiHost {
         mtim: bigint,
         flags: number
       ) => {
-        const path = at(dirfd, p, l);
+        const path = this.nodeAt(dirfd, mem.string(p, l));
+        if (typeof path !== 'string') return void this.fdTimes(path, atim, mtim, flags);
         fds.flushPath(path);
         this.setTimes(path, atim, mtim, flags, (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0);
       },
@@ -1138,7 +1164,8 @@ export class WasiHost {
         len: number,
         used: number
       ) => {
-        const path = at(dirfd, p, l);
+        const path = this.nodeAt(dirfd, mem.string(p, l));
+        if (typeof path !== 'string') throw new WasiError('EINVAL');
         const alias = this.fdAlias(path);
         const target = new TextEncoder().encode(alias ? this.fdTarget(alias) : o.fs.readlink(path));
         const n = Math.min(len, target.length);
@@ -1467,14 +1494,14 @@ export class WasiHost {
   }
 
   private fdFilestat(fd: number): Filestat {
-    const e = this.fds.get(fd);
+    return this.refStat(this.ref(fd));
+  }
+
+  private refStat(ref: FdRef): Filestat {
+    const { entry: e, fd, kind, vfs } = ref;
     if (e.type === 'dir') return filestatOf(e.path, this.o.fs.stat(e.path));
     if (e.type === 'file') return this.localFilestat(e.file);
-    const kind = e.type === 'kernel' ? this.fds.kind(fd, e) : undefined;
-    if (kind === 'file') {
-      const vfs = this.kernelStat(fd);
-      if (vfs.path) return this.statOrphanable(vfs.path, vfs.size, vfs.orphan, vfs.orphan);
-    }
+    if (vfs?.path) return this.statOrphanable(vfs.path, vfs.size, vfs.orphan, vfs.orphan);
     const filetype = kind ? kernelFiletype(kind).filetype : FILETYPE.CHARACTER_DEVICE;
     return this.local({ filetype, size: 0n, ino: BigInt(fd + 1), mtimeNs: 0n });
   }
@@ -1536,9 +1563,8 @@ export class WasiHost {
     );
   }
 
-  private serialFd(fd: number): boolean {
-    const e = this.fds.get(fd);
-    if (e.type !== 'kernel' || this.fds.kind(fd, e) !== 'tty') return false;
+  private serialFd({ fd, kind }: FdRef): boolean {
+    if (kind !== 'tty') return false;
     const { terminal } = this.o.kernel.call({ op: 'fd-info', fd }) as FdInfo;
     return terminal?.startsWith('/dev/') === true && DEVICE_NAME.test(terminal.slice(5));
   }
@@ -1688,7 +1714,8 @@ export class WasiHost {
     return this.fdFilestat(alias.fd);
   }
 
-  private pathFilestat(path: string, lookup: number): Filestat {
+  private pathFilestat(path: string | FdRef, lookup: number): Filestat {
+    if (typeof path !== 'string') return this.refStat(path);
     const alias = this.fdAlias(path);
     if (alias) return this.aliasFilestat(path, alias, lookup);
     if (this.synthetic(path)) {
@@ -1724,6 +1751,16 @@ export class WasiHost {
         ino: pathInode(resolved),
         mtimeNs: 0n,
       });
+    }
+  }
+
+  private fdTimes(ref: FdRef, atim: bigint, mtim: bigint, flags: number): void {
+    const e = ref.entry;
+    if (e.type === 'file') e.file.flush();
+    if (e.type === 'file' || e.type === 'dir') this.setTimes(this.refPath(ref), atim, mtim, flags);
+    else if (this.serialFd(ref)) {
+      const { atimeMs, mtimeMs, now } = timesChange(atim, mtim, flags);
+      this.o.kernel.sys.fdUtimes?.(ref.fd, atimeMs, mtimeMs, now);
     }
   }
 
