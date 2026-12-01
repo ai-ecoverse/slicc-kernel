@@ -1,0 +1,13 @@
+{
+  "name": "dotaccess",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "dotaccess": {
+        "glue": "bin/dotaccess",
+        "wasm": "bin/dotaccess.wasm"
+      }
+    }
+  }
+}

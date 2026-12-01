@@ -575,14 +575,16 @@ function exportedTable(instance: WebAssembly.Instance): WebAssembly.Table | unde
 }
 
 export function linkerHost(host: WasiHost, imports: () => WebAssembly.Imports): LinkerHost {
+  const open = (path: string) => host.o.fs.readFile(path) as Uint8Array<ArrayBuffer>;
   return {
     read: (path) => {
       try {
-        return host.o.fs.readFile(path) as Uint8Array<ArrayBuffer>;
+        return open(path);
       } catch {
         return undefined;
       }
     },
+    open,
     hostImports: () => {
       const { env: _env, 'GOT.mem': _mem, 'GOT.func': _func, ...rest } = imports();
       return rest;
