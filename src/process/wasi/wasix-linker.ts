@@ -1,4 +1,5 @@
 import { type DylinkInfo, dylinkInfo } from './dylink.ts';
+import { E } from './wasi-abi.ts';
 import { reseatTls } from './wasix-fork.ts';
 import { type Scalar, Trampolines } from './wasix-trampoline.ts';
 import { FuncTypes } from './wasm-functypes.ts';
@@ -43,6 +44,8 @@ export interface LinkerHost {
   real?(path: string): string;
 
   resolve(path: string): string;
+
+  allowed(asked: string, real: string): boolean;
 }
 
 interface Linked {
@@ -57,7 +60,14 @@ interface Linked {
   needed: number[];
 }
 
-export class DlError extends Error {}
+export class DlError extends Error {
+  readonly errno: number;
+
+  constructor(message: string, errno: number = E.NOEXEC) {
+    super(message);
+    this.errno = errno;
+  }
+}
 
 function codeOf(e: unknown): string {
   const code = (e as { code?: unknown } | null)?.code;
@@ -329,7 +339,7 @@ export class WasixLinker {
   private moduleAt(path: string): WebAssembly.Module {
     const cached = this.cache?.[path];
     if (cached) return cached;
-    const bytes = this.host.read(path);
+    const bytes = this.host.read(this.checked(path, path));
     if (!bytes) throw new DlError(`${path}: gone`);
     return new WebAssembly.Module(bytes);
   }
@@ -342,13 +352,16 @@ export class WasixLinker {
 
   private locate(name: string, cwd: string, ldPath: readonly string[]): string {
     if (name.includes('/')) {
+      const asked = name.startsWith('/') ? name : `${cwd}/${name}`;
+      let real: string;
       try {
-        return this.host.resolve(name.startsWith('/') ? name : `${cwd}/${name}`);
+        real = this.host.resolve(asked);
       } catch (e) {
         throw new DlError(`${name}: cannot open shared object file (${codeOf(e)})`);
       }
+      return this.checked(asked, real);
     }
-    for (const dir of [...ldPath.filter(Boolean), ...LIBRARY_DIRS]) {
+    for (const dir of [...ldPath, ...LIBRARY_DIRS]) {
       const path = this.candidate(`${dir.startsWith('/') ? '' : `${cwd}/`}${dir}/${name}`);
       if (path !== undefined) return path;
     }
@@ -363,7 +376,14 @@ export class WasixLinker {
       codeOf(e);
       return undefined;
     }
-    return this.byPath.has(path) || this.host.read(path) ? path : undefined;
+    return this.byPath.has(path) || this.host.read(path) ? this.checked(name, path) : undefined;
+  }
+
+  private checked(asked: string, real: string): string {
+    if (!this.host.allowed(asked, real)) {
+      throw new DlError(`${real}: cannot open shared object file (EACCES)`, E.ACCES);
+    }
+    return real;
   }
 
   private load(path: string, cwd: string, ldPath: readonly string[]): Linked {
