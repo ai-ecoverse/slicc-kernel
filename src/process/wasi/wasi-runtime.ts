@@ -12,6 +12,7 @@ import {
   type WasmThreadInitMsg,
 } from '../../kernel/protocol.ts';
 import { defaultAction } from '../../kernel/signals.ts';
+import type { SpawnSetupCall } from '../../kernel/spawn-setup.ts';
 import type { SyncFsResult } from '../../realm/sync-fs-wire.ts';
 import {
   createSyncFsSabBridge,
@@ -355,14 +356,63 @@ function kernelOf(
   const gate = new SignalGate(raw, new Int32Array(init.sab, 0, SAB_HEADER_I32), hooks);
   const transport = gate.transport();
   const sys = kernelSys(transport);
-  const call = (req: WasmSyscall): unknown => {
-    const r: SyncFsResult = transport.call(req, Number.POSITIVE_INFINITY, req.op);
-    if (!r.ok) throw new SyscallError(r.errno);
-    return r.kind === 'json' ? r.json : r.kind === 'bytes' ? r.bytes : undefined;
-  };
+  const call = (req: WasmSyscall) => kernelResult(transport, req);
   const say = (text: string) => sys.write(2, new TextEncoder().encode(`${init.argv0}: ${text}\n`));
   const published = raw.publish && (() => raw.publish?.());
   return { transport, sys, call, say, gate, published };
+}
+
+function kernelResult(transport: SyncSabTransport, req: WasmSyscall | SpawnSetupCall): unknown {
+  const r: SyncFsResult = transport.call(req, Infinity, req.op);
+  if (!r.ok) throw new SyscallError(r.errno);
+  return r.kind === 'json' ? r.json : r.kind === 'bytes' ? r.bytes : undefined;
+}
+
+function processFs(
+  transport: SyncSabTransport,
+  init: Parameters<typeof ownersOf>[0],
+  call: (req: WasmSyscall) => unknown,
+  pid: number,
+  ids?: Int32Array,
+  stats?: WasiStats
+) {
+  const fs = traced(
+    stats,
+    'fs',
+    createSyncFsSabBridge(transport, { ...ownersOf(init), direct: true })
+  );
+  return ptsBridge(
+    sysfsBridge(
+      procfsBridge(cachingBridge(fs, undefined, ids), procTree(call, pid)),
+      devNodes(call)
+    ),
+    call
+  );
+}
+
+function wireSpawnSetup(
+  host: WasiHost,
+  transport: SyncSabTransport,
+  init: Parameters<typeof ownersOf>[0]
+) {
+  host.spawnSetup = (attrs, cwd) => {
+    const scoped: SyncSabTransport = {
+      call: (step, timeout, label, transfer, sink) =>
+        transport.call({ op: 'spawn-step', step }, timeout, label, transfer, sink),
+    };
+    const call = (req: WasmSyscall) => kernelResult(scoped, req);
+    const { args, env, pid } = host.o;
+    const view = new WasiHost({
+      args,
+      env,
+      cwd,
+      pid,
+      kernel: { sys: kernelSys(scoped), call },
+      fs: processFs(scoped, init, call, pid),
+    });
+    kernelResult(transport, { op: 'spawn-enter', attrs });
+    return { host: view, close: () => void kernelResult(transport, { op: 'spawn-leave' }) };
+  };
 }
 
 function traced<T extends object>(stats: WasiStats | undefined, tag: string, table: T): T {
@@ -459,9 +509,7 @@ async function instantiate(
   linkedStack: WebAssembly.Global | undefined;
 }> {
   const driver = new AsyncifyDriver(host.mem);
-  const wasixHost = WebAssembly.Module.imports(module).some((i) => i.module === WASIX)
-    ? new WasixHost(host, driver, module)
-    : undefined;
+  const wasixHost = isWasix(module) ? new WasixHost(host, driver, module) : undefined;
   if (wasixHost) {
     wasixHost.threads = threads;
     wasixHost.signals = signals;
@@ -503,7 +551,7 @@ async function instantiate(
     () => memory ?? (instance?.exports.memory as WebAssembly.Memory),
     () => instance
   );
-  const slicc = traced(stats, 'slicc', host.sliccImports());
+  const slicc = traced(stats, 'slicc', { ...host.sliccImports(), ...wasixHost?.sliccSpawn() });
   const sliccFs = traced(stats, 'slicc_fs', host.sliccFsImports());
   const sliccTty = traced(stats, 'slicc_tty', host.sliccTtyImports());
   const hostImports = linkImports(
@@ -838,28 +886,12 @@ export async function runWasiProcess(
     ppid: id.ppid,
     parent: () => identify(transport, init).ppid,
     kernel: { sys: traced(stats, 'kernel', sys), call },
-    fs: ptsBridge(
-      sysfsBridge(
-        procfsBridge(
-          cachingBridge(
-            traced(
-              stats,
-              'fs',
-              createSyncFsSabBridge(transport, { ...ownersOf(init), direct: true })
-            ),
-            undefined,
-            threads?.ids
-          ),
-          procTree(call, id.pid)
-        ),
-        devNodes(call)
-      ),
-      call
-    ),
+    fs: processFs(transport, init, call, id.pid, threads?.ids, stats),
     ...descriptors(init, fork, threads),
     ...heldOf(init, call),
     ...(threads ? { credGen: threads.ids } : {}),
   }).attach();
+  wireSpawnSetup(host, transport, init);
   if (given.futexes) host.futexes = given.futexes;
   host.sigmask = sigmaskOf(module, init.sab, gate, threads, undefined, published);
   if (threads) {
@@ -1013,23 +1045,11 @@ export async function runWasiThread(
     ppid: id.ppid,
     parent: () => identify(transport, init).ppid,
     kernel: { sys, call },
-    fs: ptsBridge(
-      sysfsBridge(
-        procfsBridge(
-          cachingBridge(
-            createSyncFsSabBridge(transport, { ...ownersOf(init), direct: true }),
-            undefined,
-            threads.ids
-          ),
-          procTree(call, id.pid)
-        ),
-        devNodes(call)
-      ),
-      call
-    ),
+    fs: processFs(transport, init, call, id.pid, threads.ids),
     shared: threads.ids,
     ...heldOf(init, call),
   }).attach();
+  wireSpawnSetup(host, transport, init);
   host.tid = thread.tid;
   if (given.futexes) host.futexes = given.futexes;
   host.sigmask = sigmaskOf(init.program.module, init.sab, gate, threads, init.signals, published);

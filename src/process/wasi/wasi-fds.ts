@@ -8,6 +8,7 @@ import {
   deviceAt,
   type HeldMeta,
   type KernelFdKind,
+  PATH_ONLY,
 } from '../../kernel/fd-table.ts';
 import type { HeldCwd, HeldCwdReply } from '../../kernel/held-cwd.ts';
 import type { FdInfo, WasmSyscall } from '../../kernel/process.ts';
@@ -542,6 +543,16 @@ export class WasiFds {
     for (const fd of cloexec) this.cloexec.add(fd);
   }
 
+  copyForSpawn(parent: WasiFds): void {
+    if (parent.shared) {
+      for (const [fd, entry, cloexec] of this.listed()) {
+        this.table.set(fd, entry);
+        if (cloexec) this.cloexec.add(fd);
+      }
+    } else this.restore(parent.snapshot(), [...parent.cloexec]);
+    this.implicitCloexec = parent.implicitCloexec;
+  }
+
   inheritable(): Map<number, number> {
     const out = new Map<number, number>();
     const all = this.shared
@@ -1005,7 +1016,8 @@ export class WasiFds {
     rights: bigint,
     fdflags: number,
     mode?: number,
-    nofollow = false
+    nofollow = false,
+    pathOnly = false
   ): number {
     this.made = undefined;
     this.created = false;
@@ -1014,9 +1026,10 @@ export class WasiFds {
     const special = this.openSpecial(path, oflags, rights, fdflags, exclusive);
     if (special !== undefined) return special;
     const outside = this.escaped(path, oflags, rights);
-    if (outside !== undefined) return this.open(outside, oflags, rights, fdflags, mode);
+    if (outside !== undefined)
+      return this.open(outside, oflags, rights, fdflags, mode, false, pathOnly);
     if (exclusive && !(oflags & OFLAGS.DIRECTORY) && this.madeAtOnce(path, mode)) {
-      return this.regular(path, undefined, oflags, rights, fdflags, mode, true);
+      return this.regular(path, undefined, oflags, rights, fdflags, mode, true, pathOnly);
     }
     if (exclusive && !nofollow && this.isLink(path)) throw new WasiError('EEXIST');
     const s = nofollow ? this.lstatOrMissing(path) : this.statOrMissing(path);
@@ -1024,7 +1037,7 @@ export class WasiFds {
     if (exclusive && s) throw new WasiError('EEXIST');
     if (s?.escape !== undefined) {
       refuseWrite({ readonly: true }, oflags, rights);
-      return this.open(s.escape, oflags, rights, fdflags, mode);
+      return this.open(s.escape, oflags, rights, fdflags, mode, false, pathOnly);
     }
     if (oflags & OFLAGS.DIRECTORY && !s?.isDirectory) {
       throw new WasiError(s ? 'ENOTDIR' : 'ENOENT');
@@ -1036,7 +1049,7 @@ export class WasiFds {
     }
     if (!s && !(oflags & OFLAGS.CREAT)) throw new WasiError('ENOENT');
     refuseWrite(s, oflags, rights);
-    return this.regular(path, s, oflags, rights, fdflags, mode);
+    return this.regular(path, s, oflags, rights, fdflags, mode, false, pathOnly);
   }
 
   private openDirectory(path: string, st: SyncFsBridgeStat): number {
@@ -1087,18 +1100,18 @@ export class WasiFds {
     oflags: number,
     rights: bigint,
     fdflags: number,
-    mode?: number,
-    created = false
+    mode: number | undefined,
+    created: boolean,
+    pathOnly: boolean
   ): number {
     if (s?.isFifo) return this.kernelFifo(path, s, oflags, rights, fdflags);
     if (s?.isSocket) throw new WasiError('ENXIO');
     if (this.shared || this.kernelHolds(path, s)) {
-      return this.kernelFile(path, s, oflags, rights, fdflags, mode, created);
+      return this.kernelFile(path, s, oflags, rights, fdflags, mode, created, pathOnly);
     }
-    return this.install({
-      type: 'file',
-      file: this.file(path, s, oflags, rights, fdflags, mode, created),
-    });
+    const file = this.file(path, s, oflags, rights, fdflags, mode, created);
+    file.pathOnly = pathOnly;
+    return this.install({ type: 'file', file });
   }
 
   private kernelHolds(path: string, st: SyncFsBridgeStat | undefined): boolean {
@@ -1220,12 +1233,16 @@ export class WasiFds {
     oflags: number,
     rights: bigint,
     fdflags: number,
-    mode?: number,
-    created = false
+    mode: number | undefined,
+    created: boolean,
+    pathOnly: boolean
   ): number {
     const { readable, writable } = openAccess(existing, oflags, rights);
     const append = (fdflags & FDFLAGS.APPEND) !== 0;
-    const flags = (writable ? (readable ? O_RDWR : O_WRONLY) : 0) | (append ? O_APPEND : 0);
+    const flags =
+      (writable ? (readable ? O_RDWR : O_WRONLY) : 0) |
+      (append ? O_APPEND : 0) |
+      (pathOnly ? PATH_ONLY : 0);
 
     const made = created || (!existing && this.createNew(path, oflags, mode));
 
@@ -1446,7 +1463,10 @@ function promoteRequest(
     op: 'fd-promote',
     fd,
     path: f.path,
-    flags: (f.writable ? (f.readable ? O_RDWR : O_WRONLY) : 0) | (f.append ? O_APPEND : 0),
+    flags:
+      (f.writable ? (f.readable ? O_RDWR : O_WRONLY) : 0) |
+      (f.append ? O_APPEND : 0) |
+      (f.pathOnly ? PATH_ONLY : 0),
     position: f.offset,
     ...(joins ? {} : { contents: f.buffer.contents() }),
     ...(orphan ? { orphan: true } : {}),

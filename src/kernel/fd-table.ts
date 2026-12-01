@@ -85,7 +85,10 @@ export interface PollState {
   error?: boolean;
 }
 
+export const PATH_ONLY = 0o10000000;
+
 export interface KernelFile {
+  pathOnly?: true;
   reopen?(write: boolean): OpenFile;
 
   read?(max: number, signal?: AbortSignal): Promise<Uint8Array>;
@@ -489,11 +492,16 @@ export class FdTable {
     return file.release();
   }
 
-  fork(): FdTable {
+  copyFiles(): FdTable {
     const child = new FdTable();
     for (const [fd, file] of this.fds) child.fds.set(fd, file.retain());
     for (const fd of this.cloexec) child.cloexec.add(fd);
     for (const [fd, flags] of this.status) child.status.set(fd, flags);
+    return child;
+  }
+
+  fork(): FdTable {
+    const child = this.copyFiles();
     child.handles = this.handles?.fork();
     return child;
   }

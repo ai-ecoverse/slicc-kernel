@@ -1,4 +1,5 @@
 import type { WasmSyscall } from '../kernel/process.ts';
+import type { SpawnSetupCall } from '../kernel/spawn-setup.ts';
 import type { SyncFsRequest, SyncFsResult } from './sync-fs-wire.ts';
 
 const atomicLoad = Atomics.load;
@@ -97,7 +98,7 @@ export const SYNC_SAB_REQ_MSG = 'sync-sab-req';
 
 export const SYNC_SAB_NEXT_MSG = 'sync-sab-next';
 
-export type SyncSabRequestBody = Omit<SyncFsRequest, 'token'> | WasmSyscall;
+export type SyncSabRequestBody = Omit<SyncFsRequest, 'token'> | WasmSyscall | SpawnSetupCall;
 
 export const CALL_ABORT: unique symbol = Symbol('slicc-call-abort');
 
