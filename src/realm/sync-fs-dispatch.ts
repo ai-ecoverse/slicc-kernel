@@ -32,6 +32,7 @@ import {
   rangedOps,
 } from '../fs/types.ts';
 import { joinName, parentOf, realTarget } from '../fs/walk.ts';
+import type { Cred } from '../kernel/cred.ts';
 import { resolveSyncFsToken, type SyncFsTokenEntry } from './sync-fs-token-registry.ts';
 import {
   type DirectoryRoute,
@@ -927,9 +928,14 @@ export function staleFdCount(): number {
   return staleFds;
 }
 
-export async function dispatchSyncFs(req: SyncFsRequest): Promise<SyncFsResult> {
+export async function dispatchSyncFs(
+  req: SyncFsRequest,
+  viewer?: Readonly<Cred>
+): Promise<SyncFsResult> {
   served++;
-  const entry = resolveSyncFsToken(req.token);
+  const original = resolveSyncFsToken(req.token);
+  const entry =
+    original && viewer && original.cred ? { ...original, cred: () => viewer } : original;
   if (!entry) return { ok: false, errno: 'EACCES', message: 'sync-fs: unknown or revoked token' };
   if (!validHandle(entry, req)) return { ok: false, errno: 'EBADF', message: req.path };
   if (req.handle !== undefined && req.op !== 'access') {

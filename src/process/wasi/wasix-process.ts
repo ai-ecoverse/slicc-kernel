@@ -1,6 +1,7 @@
 import { longParent, PATH_MAX } from '../../fs/limits.ts';
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
 import type { FdInfo } from '../../kernel/process.ts';
+import type { SpawnAttributes } from '../../kernel/spawn-setup.ts';
 import { OFLAGS } from './wasi-abi.ts';
 import { WasiError } from './wasi-files.ts';
 import { type SpawnDirectory, WasiExit, type WasiHost } from './wasi-host.ts';
@@ -25,6 +26,8 @@ export interface ChildRequest {
   pathLength: number;
   search: string | false;
   ops?: readonly SpawnFdOp[];
+  attrs?: SpawnAttributes;
+  dispositions?: { defaults: number; ignored: number };
 }
 
 export function restarted(issue: () => unknown): unknown {
@@ -197,6 +200,21 @@ export class WasixProcess {
   }
 
   spawn(req: ChildRequest, exec = false): number {
+    if (!req.attrs) return this.runSpawn(req, exec);
+    if (!this.host.spawnSetup) throw new WasiError('ENOSYS');
+    this.host.fds.promoteFiles();
+    const setup = this.host.spawnSetup(req.attrs, this.host.workingDir());
+    try {
+      setup.host.fds.copyForSpawn(this.host.fds);
+      const child = new WasixProcess(setup.host, this.driver, this.inThread);
+      return child.runSpawn(req, false);
+    } finally {
+      setup.close();
+      this.host.o.fs.invalidate?.();
+    }
+  }
+
+  private runSpawn(req: ChildRequest, exec: boolean): number {
     const ops = req.ops ?? [];
     const { stdio, inherit, cwd, opened } = this.childFds(ops);
     const moved = ops.some((op) => op.cmd === 'chdir' || op.cmd === 'fchdir');
@@ -211,6 +229,7 @@ export class WasixProcess {
         ...(moved ? { chdir: true as const } : {}),
         stdio,
         inherit,
+        ...(req.dispositions ? { dispositions: req.dispositions } : {}),
         ...(exec ? { exec } : {}),
         ...this.restart(),
       };

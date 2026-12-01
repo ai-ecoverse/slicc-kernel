@@ -1,10 +1,6 @@
 import { headerNotified } from '../async/header-hook.ts';
-import type { WasmSyscall } from '../kernel/process.ts';
-import {
-  SYNC_FS_REQUEST_TIMEOUT_MS,
-  type SyncFsRequest,
-  type SyncFsResult,
-} from './sync-fs-wire.ts';
+import { SYNC_FS_REQUEST_TIMEOUT_MS, type SyncFsResult } from './sync-fs-wire.ts';
+import type { SyncSabRequestBody } from './sync-sab-wire.ts';
 import {
   encodeSabResult,
   SAB_I_CHUNK,
@@ -44,7 +40,7 @@ interface PendingPayload {
 
 const PENDING_TTL_MS = SYNC_FS_REQUEST_TIMEOUT_MS + 5_000;
 
-export type SyncSabDispatchRequest = SyncFsRequest | (WasmSyscall & { token: string });
+export type SyncSabDispatchRequest = SyncSabRequestBody & { token: string };
 
 export interface SyncSabResponderOptions {
   dispatch: (req: SyncSabDispatchRequest) => Promise<SyncFsResult>;

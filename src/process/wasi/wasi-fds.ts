@@ -577,6 +577,16 @@ export class WasiFds {
     for (const fd of cloexec) this.cloexec.add(fd);
   }
 
+  copyForSpawn(parent: WasiFds): void {
+    if (parent.shared) {
+      for (const [fd, entry, cloexec] of this.listed()) {
+        this.table.set(fd, entry);
+        if (cloexec) this.cloexec.add(fd);
+      }
+    } else this.restore(parent.snapshot(), [...parent.cloexec]);
+    this.implicitCloexec = parent.implicitCloexec;
+  }
+
   inheritable(): Map<number, number> {
     const out = new Map<number, number>();
     const all = this.shared
