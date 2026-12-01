@@ -2281,7 +2281,7 @@ export class WasmProcess {
       });
       directories.set(file, held);
       if (this.options.trackDirectory)
-        file.onClose(this.options.trackDirectory(meta, (st) => held.remember(st)));
+        file.onClose(this.options.trackDirectory(meta, (st) => held.remember(st), held.id));
     }
     return at;
   }

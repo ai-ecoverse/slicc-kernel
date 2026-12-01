@@ -47,7 +47,8 @@ export type ChangeDirectory = (path: string, directory?: HeldDirectory) => Promi
 
 export type TrackDirectory = (
   meta: DirectoryLocation,
-  remember?: (st: FsStat) => void
+  remember?: (st: FsStat) => void,
+  id?: string
 ) => () => void;
 
 function relocated(path: string, from: string, to: string): string {
@@ -66,6 +67,7 @@ export class CwdTable {
   private readonly free: number[] = [];
   private readonly directories = new HeldIndex<DirectoryLocation>();
   private readonly slots = new HeldIndex<number>();
+  private readonly identities = new WeakMap<DirectoryLocation, string>();
   private readonly snapshots = new WeakMap<DirectoryLocation, (st: FsStat) => void>();
   private readonly changed: (path: string) => void;
   private next = 0;
@@ -136,8 +138,13 @@ export class CwdTable {
     return this.directories.paths();
   }
 
-  trackDirectory(meta: DirectoryLocation, remember?: (st: FsStat) => void): () => void {
+  trackDirectory(
+    meta: DirectoryLocation,
+    remember?: (st: FsStat) => void,
+    id?: string
+  ): () => void {
     this.directories.add(meta.dir, meta);
+    if (id !== undefined) this.identities.set(meta, id);
     if (remember) this.snapshots.set(meta, remember);
     return () => this.directories.delete(meta.dir, meta);
   }
@@ -156,6 +163,26 @@ export class CwdTable {
       this.slots.add(held.path, slot);
       Atomics.add(this.view, slot, 1);
     }
+  }
+
+  removed(path: string, st: FsStat): void {
+    const id = `${st.dev ?? 0}:${st.ino}`;
+    const saved = { ...st, nlink: 0 };
+    for (const m of this.directories.under(path)) {
+      if (m.dir !== path || this.identities.get(m) !== id) continue;
+      this.snapshots.get(m)?.(saved);
+      m.detached = true;
+      this.directories.delete(path, m);
+    }
+    for (const slot of this.slots.under(path)) {
+      const h = this.held.get(slot)!;
+      if (h.path !== path || h.ino !== id) continue;
+      h.stat = saved;
+      h.dead = true;
+      this.slots.delete(path, slot);
+      Atomics.add(this.view, slot, 1);
+    }
+    this.changed(path);
   }
 
   async retiring(path: string, stat: (p: string) => Promise<FsStat>, replacing = false) {

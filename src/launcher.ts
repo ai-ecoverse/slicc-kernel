@@ -66,7 +66,7 @@ import {
   writerTags,
 } from './fs/protect.ts';
 import { TextBusy } from './fs/text-busy.ts';
-import type { KernelFs, NewOwner, PeerKeeps, Peers, UsersMode } from './fs/types.ts';
+import type { FsStat, KernelFs, NewOwner, PeerKeeps, Peers, UsersMode } from './fs/types.ts';
 import { fsError, normalizePath } from './fs/types.ts';
 import {
   type KeptFile,
@@ -514,6 +514,7 @@ interface Redeemed {
 type Replan = () => Promise<Planned | undefined>;
 
 interface HeardChange {
+  removed?: FsStat;
   paths: readonly string[];
   trees?: readonly string[];
   moved?: { from: string; to: string };
@@ -1549,6 +1550,8 @@ export class Launcher {
 
   private remoteChanged(change: HeardChange): void {
     this.held.doubt(change.paths, change.moved?.to);
+    if (change.removed?.directoryPath)
+      this.cwds.removed(change.removed.directoryPath, change.removed);
     if (change.moved) this.moved(change.moved.from, change.moved.to);
     for (const p of change.trees ?? []) {
       if (p !== change.moved?.from) this.changes.renamed(p);
@@ -3633,7 +3636,7 @@ export class Launcher {
   private heldFor(pid: number, slot: number): HeldOptions {
     return {
       cwds: this.cwds.sab,
-      trackDirectory: (meta, refresh) => this.cwds.trackDirectory(meta, refresh),
+      trackDirectory: (meta, refresh, id) => this.cwds.trackDirectory(meta, refresh, id),
       cwdSlot: slot,
       cwdState: this.cwds.stateOf(slot),
       cwdRoute: () => {

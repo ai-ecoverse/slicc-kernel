@@ -1,4 +1,7 @@
+import type { FsStat } from './types.ts';
+
 export interface RemoteChange {
+  removed?: FsStat;
   paths: readonly string[];
   trees: readonly string[];
   moved?: { from: string; to: string };
