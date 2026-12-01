@@ -568,8 +568,7 @@ export class WasiFds {
           this.cloexec.has(fd),
         ]);
     for (const [fd, e, cloexec] of all) {
-      if (e.type !== 'kernel' || cloexec) continue;
-      if (this.implicitCloexec && fd > 2) continue;
+      if (cloexec || (fd > 2 && (e.type !== 'kernel' || this.implicitCloexec))) continue;
       out.add(fd);
     }
     return out;

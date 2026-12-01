@@ -1,4 +1,4 @@
-import { SIG, sigbit } from '../../kernel/signals.ts';
+import { kernelSignalWord, libcSignalWord, SIG, sigbit } from '../../kernel/signals.ts';
 import {
   type BlockedMask,
   SAB_I_BLOCKED,
@@ -29,9 +29,9 @@ export function registerSignalWait(buffer: ArrayBufferLike, wait: SignalWait): v
   signalWaits.set(buffer, wait);
 }
 
-export const kernelBits = (lo: number): number => (lo << 1) & ~UNBLOCKABLE;
+export const kernelBits = (lo: number): number => kernelSignalWord(lo) & ~UNBLOCKABLE;
 
-export const libcBits = (bits: number): number => (bits >>> 1) & ~LIBC_UNBLOCKABLE;
+export const libcBits = (bits: number): number => libcSignalWord(bits) & ~LIBC_UNBLOCKABLE;
 
 const apply = (how: number, mask: number, set: number): number => {
   if (how === SIG_BLOCK) return mask | set;
@@ -121,7 +121,9 @@ export class WasiSigmask {
   }
 
   blocks(sig: number): boolean {
-    return (Atomics.load(this.header, SAB_I_BLOCKED) & sigbit(sig)) !== 0;
+    if (!Number.isInteger(sig) || sig < 1 || sig > 64) return false;
+    if (sig > 32) return (Atomics.load(this.header, SAB_I_BLOCKED_HI) & (1 << (sig - 33))) !== 0;
+    return (this.blockedBits() & sigbit(sig)) !== 0;
   }
 
   inherited(): BlockedMask {

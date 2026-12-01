@@ -3908,11 +3908,16 @@ export class Launcher {
     if (!open) void this.mounts.commit(at).catch(() => undefined);
   }
 
-  private signalMasksOf(pid: number): { sigIgn?: number; sigCgt?: number; sigBlk?: number } {
+  private signalMasksOf(
+    pid: number
+  ): Pick<ProcessInfo, 'sigIgn' | 'sigCgt' | 'sigBlk' | 'sigBlkHi'> {
     const masks = this.processes.get(pid)?.signalMasks?.();
-    const [blocked] = this.blockedBy(pid);
-    const sigBlk = blocked ? { sigBlk: blocked } : {};
-    return masks ? { sigIgn: masks.ignored, sigCgt: masks.caught, ...sigBlk } : sigBlk;
+    const [low, high] = this.blockedBy(pid);
+    return {
+      ...(masks ? { sigIgn: masks.ignored, sigCgt: masks.caught } : {}),
+      ...(low ? { sigBlk: low } : {}),
+      ...(high ? { sigBlkHi: high } : {}),
+    };
   }
 
   private controlsJobs(pid: number): boolean {
