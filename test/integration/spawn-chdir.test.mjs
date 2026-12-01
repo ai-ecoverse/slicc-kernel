@@ -45,10 +45,11 @@ const SPAWN = [
   "spawn('noexec then valid', 'noexec', '/tmp')",
   "spawn('fchdir noexec', os.open('noexec', os.O_RDONLY | os.O_DIRECTORY))",
   "spawn('through l', 'l/..')",
+  "spawn('empty', '')",
 ].join('\n');
 
 for (const users of ['off', 'enforce']) {
-  test(`a WASIX spawn's chdir file actions run in order, each from the one before, and the first that fails fails the spawn with its errno, with users ${users} (#1978)`, {
+  test(`a WASIX spawn's chdir file actions run in order, each from the one before, and the first that fails fails the spawn with its errno, an empty one included, with users ${users} (#1978)`, {
     timeout: 180_000,
   }, async (t) => {
     const kernel = await createNodeKernel({ users });
@@ -79,6 +80,8 @@ for (const users of ['off', 'enforce']) {
       'through l',
       '  in /home/cone/w/x',
       '  exit 0',
+      'empty',
+      '  ENOENT',
     ]);
   });
 }

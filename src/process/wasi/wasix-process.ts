@@ -150,12 +150,16 @@ export class WasixProcess {
       const kfd = this.openFor(op, cwd);
       if (kfd !== undefined) opened.push(kfd);
       point(op.fd, kfd);
-    } else if (op.cmd === 'chdir') {
-      const dir = this.host.lookup(3, from(cwd, op.path));
-      if (!this.host.o.fs.stat(dir).isDirectory) throw new WasiError('ENOTDIR');
-      return this.entered(dir);
-    } else return this.entered(fds.dir(op.fd).path);
+    } else if (op.cmd === 'chdir') return this.chdirTo(cwd, op.path);
+    else return this.entered(fds.dir(op.fd).path);
     return cwd;
+  }
+
+  private chdirTo(cwd: string, path: string): string {
+    if (path === '') throw new WasiError('ENOENT');
+    const dir = this.host.lookup(3, from(cwd, path));
+    if (!this.host.o.fs.stat(dir).isDirectory) throw new WasiError('ENOTDIR');
+    return this.entered(dir);
   }
 
   private entered(dir: string): string {
