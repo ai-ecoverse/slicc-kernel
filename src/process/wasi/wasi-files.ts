@@ -1,4 +1,5 @@
 import { type ChangeView, SHARED_TTL_MS } from '../../fs/changes.ts';
+import { overName } from '../../fs/limits.ts';
 
 export { SHARED_TTL_MS };
 
@@ -509,6 +510,19 @@ export function physical(
   return physicalFrom(fs, [], path, every, kind, magic, last);
 }
 
+function checkedPart(
+  fs: Pick<SyncFsPosixBridge, 'access' | 'owners'>,
+  done: string[],
+  part: string,
+  kind: SearchKind
+): string {
+  if (overName(part)) {
+    if (fs.owners) fs.access?.('/' + done.join('/'), X_OK, kind);
+    throw new WasiError('ENAMETOOLONG');
+  }
+  return part;
+}
+
 export function physicalFrom(
   fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'access' | 'links' | 'owners'>,
   done: string[],
@@ -523,7 +537,7 @@ export function physicalFrom(
   while (todo.length > 0) {
     const remaining = magicTail(done, todo, magic);
     if (remaining !== undefined) return remaining;
-    const part = todo.shift() as string;
+    const part = checkedPart(fs, done, todo.shift() as string, kind);
     if (part === '..') {
       leaveDirectory(fs, done, kind);
       continue;
@@ -1063,6 +1077,7 @@ export function cachingBridge(
     ...(bridge.hold ? { hold: bridge.hold.bind(bridge) } : {}),
     ...(bridge.heldReal ? { heldReal: bridge.heldReal.bind(bridge) } : {}),
     ...(bridge.access ? { access: bridge.access.bind(bridge) } : {}),
+    ...(bridge.checkPath ? { checkPath: bridge.checkPath.bind(bridge) } : {}),
     ...(bridge.kept ? { kept: bridge.kept.bind(bridge) } : {}),
     ...(bridge.keptStat ? { keptStat: bridge.keptStat.bind(bridge) } : {}),
     ...(bridge.pinned ? { pinned: (handle: number) => pinnedIo(bridge, handle, rewriting) } : {}),

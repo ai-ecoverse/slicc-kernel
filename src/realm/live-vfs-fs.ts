@@ -1,5 +1,6 @@
 import { permits, X_OK } from '../fs/access.ts';
 import { type ChangeView, renameWait, SHARED_TTL_MS } from '../fs/changes.ts';
+import { longParent, overName, overPath } from '../fs/limits.ts';
 import {
   linkedWatch,
   RangedFile,
@@ -1881,6 +1882,8 @@ type LookupOpts = {
 type LookupNode = NonNullable<LiveFsApi['lookupNode']>;
 
 export interface LiveDotsFs extends LiveFsApi {
+  sliccOperandLengths?: boolean;
+  sliccOperandSize?(path: string): void;
   cwd?(): string;
   sliccCwdGone?(): boolean;
   rmdir?(path: string): void;
@@ -1979,12 +1982,28 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
     if (slash && !Fs.isDir(node.mode)) fail('ENOTDIR');
     return node;
   };
+  function checkLength(path: string): void {
+    if (!path) fail('ENOENT');
+    if (!Fs.sliccOperandLengths && overPath(path)) fail('ENAMETOOLONG');
+    const prefix = longParent(path);
+    if (prefix !== undefined) {
+      searched(looked(prefix || '.', { follow: true }).node);
+      fail('ENAMETOOLONG');
+    }
+  }
+  const child = (parent: LiveFsNode, name: string, opts: LookupOpts, last: boolean) => {
+    if (overName(name)) {
+      searched(parent);
+      fail('ENAMETOOLONG');
+    }
+    return childIn(lookupNode, parent, name, opts, last);
+  };
   function looked(
     path: string,
     opts?: LookupOpts & { noent_okay?: false }
   ): { node: LiveFsNode; path: string };
   function looked(path: string, opts: LookupOpts = {}): { node?: LiveFsNode; path: string } {
-    if (!path) return fail('ENOENT');
+    checkLength(path);
     const parts = walkParts(Fs, path, opts.parent);
     const at = position(root());
     const slash = !opts.parent && trailing(path);
@@ -1999,7 +2018,7 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
         continue;
       }
       const last = !parts.length && !opts.parent;
-      const node = childIn(lookupNode, parent, name, options, last);
+      const node = child(parent, name, options, last);
       if (!node) return { path: at.path().replace(/\/$/, '') + '/' + name };
       if (Fs.isLink(node.mode) && (!last || options.follow)) {
         if (++links > 40) return fail('ELOOP');
@@ -2017,17 +2036,21 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
     if (dot(path) === undefined) searched(looked(path, { parent: true }).node as LiveFsNode);
   };
   const taken = (path: string): never => {
+    checkLength(path);
     looked(stripped(path), { follow: false });
     return fail('EEXIST');
   };
-  return { fail, dot, looked, parent, searched, taken };
+  return { fail, dot, looked, parent, searched, taken, checkLength };
 }
 
 export function finalDots(Fs: LiveDotsFs): void {
   const lookupPath = Fs.lookupPath?.bind(Fs);
   if (!lookupPath || !Fs.lookupNode || Fs.sliccDots) return;
   Fs.sliccDots = true;
-  const { fail, dot, looked, parent, searched, taken } = dotChecks(
+  Fs.sliccOperandSize = (path) => {
+    if (overPath(path)) throw new Fs.ErrnoError(wasiErrno('ENAMETOOLONG'));
+  };
+  const { fail, dot, looked, parent, searched, taken, checkLength } = dotChecks(
     Fs,
     () => lookupPath('/').node as LiveFsNode,
     (parent, name) => (Fs.lookupNode as LookupNode)(parent, name)
@@ -2045,6 +2068,7 @@ export function finalDots(Fs: LiveDotsFs): void {
     Fs.unlink = (path) => {
       if (dot(path) !== undefined) return fail('EISDIR');
       if (!trailing(path)) return unlink.call(Fs, path);
+      checkLength(path);
       const node = looked(stripped(path), { follow: false }).node as LiveFsNode;
       return fail(Fs.isDir(node.mode) ? 'EISDIR' : 'ENOTDIR');
     };
@@ -2057,6 +2081,7 @@ export function finalDots(Fs: LiveDotsFs): void {
         return fail('EBUSY');
       }
       if (!trailing(from) && !trailing(to)) return rename.call(Fs, from, to);
+      checkLength(from);
       parent(to);
       const node = looked(stripped(from), { follow: false }).node as LiveFsNode;
       if (!Fs.isDir(node.mode)) fail('ENOTDIR');
@@ -2071,6 +2096,7 @@ export function finalDots(Fs: LiveDotsFs): void {
   }
   if (symlink) {
     Fs.symlink = (target, path) => {
+      if (overPath(target)) fail('ENAMETOOLONG');
       const dotted = FINAL_DOT.test(path);
       if (!dotted && !trailing(path)) return symlink.call(Fs, target, path);
       if (target === '') fail('ENOENT');
@@ -2089,6 +2115,7 @@ export function finalDots(Fs: LiveDotsFs): void {
       if (typeof path !== 'string' || !(Number(flags) & O_CREAT_FLAG) || !trailing(path)) {
         return open.apply(Fs, args);
       }
+      checkLength(path);
       searched(looked(stripped(path), { parent: true }).node as LiveFsNode);
       return fail('EISDIR');
     };

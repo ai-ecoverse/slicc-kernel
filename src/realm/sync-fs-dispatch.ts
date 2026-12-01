@@ -20,6 +20,7 @@ import {
 } from '../fs/dac.ts';
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { chownAs, ownerOf } from '../fs/owners.ts';
+import { checkPathAccess } from '../fs/path-access.ts';
 import { physicalPathAsync } from '../fs/physical-path.ts';
 import {
   type FsStat,
@@ -621,6 +622,20 @@ async function resizeAccess(entry: SyncFsTokenEntry, path: string, handle: numbe
 
 async function accessOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
   const g = guardOf(entry);
+  if (req.accessPath !== undefined) {
+    return json(
+      g
+        ? await checkPathAccess(
+            g,
+            path,
+            req.accessPath,
+            req.mode ?? 0,
+            req.effective === true,
+            req.nofollow === true
+          )
+        : false
+    );
+  }
   if (!g) return done;
   if (req.arg2 === 'resize') return resizeAccess(entry, path, req.handle ?? -1, g);
   if (req.arg2 === 'follow') return followed(g, path);

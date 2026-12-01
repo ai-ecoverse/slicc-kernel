@@ -562,14 +562,13 @@ function binfmtEntry(pkg: string, key: string, value: unknown): BinfmtRule | und
 export async function scanBinfmts(
   fs: KernelFs,
   modules: string | string[],
-  warn: (message: string) => void = () => {},
-  readManifest: (path: string) => Promise<string> = (path) => fs.readFile(path)
+  warn: (message: string) => void = () => {}
 ): Promise<BinfmtRule[]> {
   const found = new Map<string, BinfmtRule>();
   for (const pkg of await packagesIn(fs, modules)) {
     let manifest: Manifest;
     try {
-      manifest = JSON.parse(await readManifest(`${pkg}/package.json`));
+      manifest = JSON.parse(await fs.readFile(`${pkg}/package.json`));
     } catch {
       continue;
     }

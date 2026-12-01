@@ -1,3 +1,4 @@
+import { longParent, overPath } from '../../fs/limits.ts';
 import { physicalPath } from '../../fs/physical-path.ts';
 import { parentOf } from '../../fs/walk.ts';
 import { type CwdAnswer, HeldCwd, type HeldCwdReply } from '../../kernel/held-cwd.ts';
@@ -40,7 +41,7 @@ export class EmCwd {
     return !alive;
   }
 
-  private base(dirfd: number, empty = false): string {
+  base(dirfd: number, empty = false): string {
     if (dirfd === AT_FDCWD) return this.path;
     const e = this.host.fds.get(dirfd);
     if (e.type === 'dir') return e.path;
@@ -53,17 +54,30 @@ export class EmCwd {
     throw new EmError(EM.NOTDIR);
   }
 
-  resolve(dirfd: number, raw: string, allowEmpty = false, kind?: SearchKind): string {
+  resolve(
+    dirfd: number,
+    raw: string,
+    allowEmpty = false,
+    kind?: SearchKind,
+    follow = false
+  ): string {
+    if (overPath(raw)) throw new EmError(EM.NAMETOOLONG);
+    const prefix = longParent(raw);
+    if (prefix !== undefined) {
+      const before = prefix + '.';
+      this.host.looked(this.resolve(dirfd, before, false, kind, true), before, kind);
+      throw new EmError(EM.NAMETOOLONG);
+    }
     if (raw === '') {
       if (!allowEmpty) throw new EmError(EM.NOENT);
       return this.base(dirfd, true);
     }
-    if (raw.startsWith('/')) return this.host.fds.resolve(0, raw, kind);
+    if (raw.startsWith('/')) return this.host.fds.resolve(0, raw, kind, follow);
     const gone = dirfd === AT_FDCWD && this.gone();
     if (gone && raw.split('/')[0] !== '..') throw new EmError(EM.NOENT);
     const base = this.base(dirfd);
     const from = gone ? `${parentOf(base)}/${raw.slice(2)}` : `${base === '/' ? '' : base}/${raw}`;
-    return this.host.fds.resolve(0, from, kind);
+    return this.host.fds.resolve(0, from, kind, follow);
   }
 
   chdir(abs: string): void {
