@@ -101,7 +101,14 @@ const NO_SESSION: EmbedderSession = { client: -1, uid: -1 };
 import type { CpuTimes } from './kernel/cpu-clock.ts';
 import { type Cred, copyCred, maySee, maySignal, ROOT } from './kernel/cred.ts';
 import { argvDigest, type Booked, TICKET_ENV } from './kernel/exec-ticket.ts';
-import { bytesSource, deviceFile, FdTable, type OpenFile, sinkFile } from './kernel/fd-table.ts';
+import {
+  bytesSource,
+  deviceFile,
+  FdTable,
+  type KernelErrno,
+  type OpenFile,
+  sinkFile,
+} from './kernel/fd-table.ts';
 import { FifoTable } from './kernel/fifo.ts';
 import { CwdTable, type HeldCwdReply, type HeldOptions, inheritedCwd } from './kernel/held-cwd.ts';
 import { spawnWasmProcess, type WasmProcessHandle, type WasmWorkerLike } from './kernel/host.ts';
@@ -239,6 +246,7 @@ import {
   VISUDO_PATH,
   VISUDO_SOURCE,
 } from './sudo-command.ts';
+import { HEADER_BYTES as SHEBANG_MAX, type SudoFiles, type SudoReads } from './sudo-files.ts';
 import {
   type Account,
   credOf,
@@ -455,6 +463,7 @@ interface UserScopes {
 }
 
 interface Planned {
+  reads?: SudoReads;
   target: Target;
   args: string[];
   script?: true;
@@ -465,6 +474,13 @@ interface Planned {
   asked?: Record<string, string>;
   replan?: Replan;
   recheck?: ((planned: Planned) => Promise<void>) | undefined;
+}
+
+interface PlanContext {
+  ppid: number;
+  cred: Readonly<Cred>;
+  scope: string;
+  grant?: SpawnGrant | undefined;
 }
 
 interface Plan {
@@ -526,7 +542,7 @@ function describe(req: StartRequest, tty: string | null) {
   return { argv: [req.argv0, ...req.args], tty, started: Date.now(), ...exe };
 }
 
-type LoadCaller = IntegrityCaller & { pinned?: Readonly<Record<string, string>> | undefined };
+type LoadCaller = IntegrityCaller & { pinned?: SudoFiles | undefined };
 
 function refuseChanged(
   approved: Readonly<Record<string, string>>,
@@ -595,7 +611,7 @@ interface HeldTrace {
 
 interface StartRequest {
   trusted?: boolean;
-  pinned?: Readonly<Record<string, string>> | undefined;
+  pinned?: SudoFiles | undefined;
   quietOom?: boolean | undefined;
   program: Program;
   argv0: string;
@@ -640,7 +656,6 @@ const PACKAGE_ROOT = /^(.*\/node_modules\/(?:@[^/]+\/)?[^/]+)\//;
 const NODE_MODULES = /\/node_modules(?:\/|$)/;
 const ENV_REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d];
-const SHEBANG_MAX = 256;
 const MAX_INTERPRETERS = 4;
 const NOT_FOUND = 127;
 const NOT_EXECUTABLE = 126;
@@ -731,6 +746,78 @@ function packageRootOf(path: string, roots: readonly string[]): string | undefin
       : `${base}/${first}`;
   }
   return undefined;
+}
+
+interface Searcher {
+  listed(file: string): Promise<unknown>;
+  plan(req: ChildSpawnRequest, catalogOnly?: boolean): Promise<Planned>;
+  searchable(dir: string): Promise<unknown>;
+}
+
+const PASSED: ReadonlySet<unknown> = new Set([
+  'ENOENT',
+  'ENOTDIR',
+  'ESTALE',
+  'ENODEV',
+  'ETIMEDOUT',
+]);
+
+async function planOrSearch(req: ChildSpawnRequest, s: Searcher): Promise<Planned> {
+  const bare = !req.file.includes('/') && !COMMAND.test(req.file);
+  const searched = bare && req.search !== false;
+  if (searched && (typeof req.search === 'string' || !(await s.listed(req.file)))) {
+    const found = await onPath(req, s);
+    if (found) return found;
+    throw new SpawnError('ENOENT');
+  }
+  return s.plan(req, searched);
+}
+
+async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned | undefined> {
+  const path = typeof req.search === 'string' ? req.search : req.env.PATH;
+  if (typeof path !== 'string') return undefined;
+  let denied = false;
+  for (const dir of path.split(':')) {
+    const file = dir === '' ? `./${req.file}` : `${dir.replace(/\/+$/, '')}/${req.file}`;
+    try {
+      await s.searchable(dir === '' ? '.' : dir);
+      return await s.plan({ ...req, file });
+    } catch (err) {
+      const code = codeOf(err);
+      if (code === 'EACCES') denied = true;
+      else if (!PASSED.has(code)) throw err;
+    }
+  }
+  if (denied) throw new SpawnError('EACCES');
+  return undefined;
+}
+
+async function unrunnable(file: {
+  directory(): Promise<boolean>;
+  read(): Promise<Uint8Array>;
+  binfmt(head: Uint8Array): Promise<unknown>;
+  interpreter(path: string): Promise<unknown>;
+}): Promise<string> {
+  if (await file.directory()) return 'EACCES';
+  let failed: unknown;
+  const bytes = await file.read().catch((err: unknown) => {
+    failed = codeOf(err);
+    return null;
+  });
+  if (!bytes)
+    return failed === 'EISDIR' ? 'EACCES' : typeof failed === 'string' ? failed : 'ENOENT';
+  const interp = shebang(bytes)?.[0];
+  if (interp) {
+    const missing = codeOf(
+      await file.interpreter(interp).then(
+        () => undefined,
+        (err) => err
+      )
+    );
+    return typeof missing === 'string' ? missing : 'ENOENT';
+  }
+  if (bytes[0] === 0x23 && bytes[1] === 0x21) return 'ENOENT';
+  return (await file.binfmt(bytes.subarray(0, SHEBANG_MAX))) ? 'ENOENT' : 'ENOEXEC';
 }
 
 function planFiles(planned: Planned): string[] {
@@ -1228,7 +1315,7 @@ export class Launcher {
       hostname,
       env: () => this.env,
       pnpmHome: this.pnpmHome,
-      backing: (path, cwd) => this.backing(path, cwd),
+      backing: (path, cwd, reads) => this.backing(path, cwd, reads),
       approve: options.approve,
       timeoutMs: options.sudoTimeoutMs,
       now: sudoClock ? () => sudoClock.now() : undefined,
@@ -1518,24 +1605,30 @@ export class Launcher {
     return (await this.commands(owner)).get(file.slice(slash + 1));
   }
 
-  async resolve(file: string, argv0: string, cwd: string, scope = ''): Promise<Target | undefined> {
+  async resolve(
+    file: string,
+    argv0: string,
+    cwd: string,
+    scope = '',
+    reads?: SudoReads
+  ): Promise<Target | undefined> {
     if (!file.includes('/') || COMMAND.test(file)) {
       const command = await this.commandAt(file, scope);
       return command && !command.script ? targetOf(command) : undefined;
     }
     const path = this.fs.resolvePath(cwd, file);
-    const glue = await followLinks(this.base, path);
+    const glue = await this.followCommand(path, reads);
     const asked = glue === path ? {} : { asked: path };
     const linked = COMMAND.exec(glue)?.[1];
     if (linked !== undefined) {
-      const found = await this.resolve(`/bin/${linked}`, argv0, cwd);
+      const found = await this.resolve(`/bin/${linked}`, argv0, cwd, '', reads);
       const target = found && { ...found, ...asked };
       const byPath = !COMMAND.test(path) && (await this.commands()).get(linked)?.argv0Path === true;
       return target && byPath ? { ...target, argv0: path } : target;
     }
     const own = await this.ownOrRefused(glue, baseName(file), scope);
     if (own) return own.script ? undefined : { ...targetOf(own), ...asked };
-    const head = await this.head(glue);
+    const head = await this.head(glue, reads);
     if (!head) return undefined;
     if (isWasm(head)) {
       const owner = await this.wasmOwner(glue, baseName(file).replace(/\.wasm$/, ''), scope);
@@ -1680,7 +1773,8 @@ export class Launcher {
     return owners.find((c) => c.name === name) ?? owners[0];
   }
 
-  private async head(path: string): Promise<Uint8Array | undefined> {
+  private async head(path: string, reads?: SudoReads): Promise<Uint8Array | undefined> {
+    if (reads) return reads.head(path);
     try {
       return (await this.base.readFileBuffer(path)).subarray(0, SHEBANG_MAX);
     } catch {
@@ -1688,9 +1782,15 @@ export class Launcher {
     }
   }
 
-  private async scriptCommand(file: string, cwd: string, scope: string) {
+  private async followCommand(path: string, reads?: SudoReads): Promise<string> {
+    const at = await followLinks(this.base, path);
+    if (at !== path) await reads?.through(path, at);
+    return at;
+  }
+
+  private async scriptCommand(file: string, cwd: string, scope: string, reads?: SudoReads) {
     const direct = !file.includes('/') || COMMAND.test(file);
-    const at = direct ? file : await followLinks(this.base, this.fs.resolvePath(cwd, file));
+    const at = direct ? file : await this.followCommand(this.fs.resolvePath(cwd, file), reads);
     const command = await this.commandAt(at, scope);
     return command?.script ? command : undefined;
   }
@@ -1747,7 +1847,12 @@ export class Launcher {
     file: string,
     argv: string[],
     cwd: string,
-    who: { scope: string; reader?: Readonly<Cred> | undefined; argv0?: string | undefined },
+    who: {
+      scope: string;
+      reader?: Readonly<Cred> | undefined;
+      argv0?: string | undefined;
+      reads?: SudoReads | undefined;
+    },
     command: Command | undefined,
     depth = 0
   ): Promise<Planned | undefined> {
@@ -1755,23 +1860,25 @@ export class Launcher {
     const script = command?.script ?? this.fs.resolvePath(cwd, file);
     const byPath = command && file.includes('/') && !COMMAND.test(file);
     const named = byPath ? { [script]: this.fs.resolvePath(cwd, file) } : {};
-    const head = await this.head(script);
+    const head = await this.head(script, who.reads);
     if (!head) return undefined;
     const words = await this.interpreterWords(head, script, { ...who, argv: [...argv, file] });
     if (!words) return undefined;
     const { interp, args } = shebangCommand(words.words);
     const passed = [...args, command ? script : file, ...words.kept, ...argv.slice(1)];
     if (!interp) return undefined;
-    const found = await this.resolve(interp, interp, cwd, scope);
+    const found = await this.resolve(interp, interp, cwd, scope, who.reads);
     if (!found) {
       const next =
-        depth < MAX_INTERPRETERS ? await this.scriptCommand(interp, cwd, scope) : undefined;
+        depth < MAX_INTERPRETERS
+          ? await this.scriptCommand(interp, cwd, scope, who.reads)
+          : undefined;
       if (!next) return undefined;
       const inner = await this.interpreted(
         interp,
         [interp, ...passed],
         cwd,
-        { scope, reader },
+        { scope, reader, reads: who.reads },
         next,
         depth + 1
       );
@@ -1808,9 +1915,17 @@ export class Launcher {
     argv: string[],
     cwd: string,
     scope: string,
-    argv0?: unknown,
-    catalogOnly = false,
-    reader?: Readonly<Cred>
+    {
+      argv0,
+      catalogOnly,
+      reader,
+      reads,
+    }: {
+      argv0?: unknown;
+      catalogOnly?: boolean;
+      reader?: Readonly<Cred>;
+      reads?: SudoReads | undefined;
+    }
   ): Promise<Plan> {
     if (
       this.leaseImage &&
@@ -1819,7 +1934,7 @@ export class Launcher {
       file !== CLI_FILE
     )
       throw fsError('EACCES', 'only the installed lease CLI can execute');
-    const found = await this.resolve(file, argv[0] ?? file, cwd, scope);
+    const found = await this.resolve(file, argv[0] ?? file, cwd, scope, reads);
     const named = typeof argv0 === 'string' && found && !found.fixed;
     const direct = named ? { ...found, argv0 } : found;
     if (this.leaseImage && (!direct || direct.wasm !== CLI_FILE || direct.shim || direct.copy))
@@ -1831,11 +1946,11 @@ export class Launcher {
       const args = [...(direct.prefix ?? []), ...argv.slice(1)];
       return { planned: { target: direct, args, ...shim } };
     }
-    const command = await this.scriptCommand(file, cwd, scope);
+    const command = await this.scriptCommand(file, cwd, scope, reads);
     if (catalogOnly && !command) return {};
     const examined = command || file === '' ? {} : { examined: this.fs.resolvePath(cwd, file) };
     const given = typeof argv0 === 'string' ? { argv0 } : {};
-    const who = { scope, reader, ...given };
+    const who = { scope, reader, reads, ...given };
     const script = await this.interpreted(file, argv, cwd, who, command);
     return { planned: script && { ...script, script: true }, ...examined };
   }
@@ -1870,7 +1985,7 @@ export class Launcher {
 
   private async checkedPlan(
     req: ChildSpawnRequest,
-    ctx: { ppid: number; cred: Readonly<Cred>; scope: string },
+    ctx: PlanContext,
     fds: FdTable
   ): Promise<Planned> {
     try {
@@ -1881,52 +1996,38 @@ export class Launcher {
     }
   }
 
-  private async planOrSearch(
-    req: ChildSpawnRequest,
-    ctx: { ppid: number; cred: Readonly<Cred>; scope: string }
-  ): Promise<Planned> {
-    const bare = !req.file.includes('/') && !COMMAND.test(req.file);
-    if (bare && req.search !== false && !(await this.commandAt(req.file, ctx.scope))) {
-      const found = await this.onPath(req, ctx);
-      if (found) return found;
-      throw new SpawnError('ENOENT');
-    }
-    return this.planOne(req, ctx, bare && req.search !== false);
-  }
-
-  private async onPath(
-    req: ChildSpawnRequest,
-    ctx: { ppid: number; cred: Readonly<Cred>; scope: string }
-  ): Promise<Planned | undefined> {
-    const path = req.env.PATH;
-    if (typeof path !== 'string') return undefined;
-    let denied = false;
-    for (const dir of path.split(':')) {
-      const file = dir === '' ? `./${req.file}` : `${dir.replace(/\/+$/, '')}/${req.file}`;
-      try {
-        return await this.planOne({ ...req, file }, ctx);
-      } catch (err) {
-        const code = codeOf(err);
-        if (code === 'EACCES') denied = true;
-        else if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
-      }
-    }
-    if (denied) throw new SpawnError('EACCES');
-    return undefined;
+  private planOrSearch(req: ChildSpawnRequest, ctx: PlanContext): Promise<Planned> {
+    return planOrSearch(req, {
+      listed: (file) => this.commandAt(file, ctx.scope),
+      plan: (candidate, catalogOnly) => this.planOne(candidate, ctx, catalogOnly),
+      searchable: (dir) =>
+        execDirectory(
+          this.fs,
+          dir.startsWith('/') ? dir : `${req.cwd}/${dir}`,
+          this.execGuard(ctx.cred, ctx.ppid)
+        ),
+    });
   }
 
   private async planOne(
     req: ChildSpawnRequest,
-    { ppid, cred, scope }: { ppid: number; cred: Readonly<Cred>; scope: string },
+    { ppid, cred, scope, grant }: PlanContext,
     catalogOnly = false
   ): Promise<Planned> {
     const refused = (err: unknown): never => {
       throw codeOf(err) === 'EACCES' ? new SpawnError('EACCES') : err;
     };
     const file = await this.execFile(req.file, req.cwd, this.execGuard(cred, ppid)).catch(refused);
-    const plan = await this.plan(file, req.argv, req.cwd, scope, req.argv0, catalogOnly, cred);
+    const reads = grant && this.sudoer.reads();
+    if (grant?.files) await this.checkRoutes(grant.files, false);
+    const plan = await this.plan(file, req.argv, req.cwd, scope, {
+      argv0: req.argv0,
+      catalogOnly,
+      reader: cred,
+      reads,
+    });
     await this.mayExec(cred, { ...req, file, pid: ppid }, plan).catch(refused);
-    if (plan.planned) return plan.planned;
+    if (plan.planned) return reads ? { ...plan.planned, reads } : plan.planned;
     if (catalogOnly) throw new SpawnError('ENOENT');
     throw new SpawnError(await this.unrunnable(file, req.cwd, scope, cred));
   }
@@ -2073,11 +2174,13 @@ export class Launcher {
     file: string,
     cwd: string,
     grant: SpawnGrant | undefined
-  ): Promise<{ pinned?: Readonly<Record<string, string>> }> {
+  ): Promise<{ pinned?: SudoFiles }> {
     const approved = grant?.files;
     if (!approved) return {};
     const files = await this.backingOf(planned, file, cwd);
-    refuseChanged(approved, await this.sudoer.digests([file, ...files]));
+    const now = await (planned.reads as SudoReads).bind([file, grant.asked ?? file, ...files]);
+    refuseChanged(approved.hashes, now.hashes);
+    refuseChanged(approved.routes, now.routes);
     return { pinned: approved };
   }
 
@@ -2095,14 +2198,20 @@ export class Launcher {
     };
   }
 
+  private async checkRoutes(files: SudoFiles, loading: boolean): Promise<void> {
+    const file = await this.sudoer.moved(files, loading);
+    if (file !== undefined) throw new ChangedError(changedText(file), file);
+  }
+
   private async pinOf(path: string, caller: LoadCaller): Promise<Record<string, string>> {
     const { pinned } = caller;
     if (!pinned) return {};
     const real = await this.sudoer.real(path);
-    const hex = pinned[real];
-    if (hex !== undefined) return { [real]: hex };
-    if (await this.sudoer.trustedThrough(path)) return {};
-    throw new ChangedError(changedText(real), real);
+    const approved = pinned.routes[path];
+    if (approved !== real && (approved !== undefined || !(await this.sudoer.trustedThrough(path))))
+      throw new ChangedError(changedText(real), real);
+    const hex = pinned.hashes[real];
+    return hex === undefined ? {} : { [real]: hex };
   }
 
   private async pinnedBytes(pin: Record<string, string>, bytes: Uint8Array): Promise<Uint8Array> {
@@ -2116,9 +2225,13 @@ export class Launcher {
     return real === cwd && (await this.sudoer.reachable(caller, cwd));
   }
 
-  private async backing(asked: string, cwd: string): Promise<string[] | undefined> {
+  private async backing(
+    asked: string,
+    cwd: string,
+    reads: SudoReads
+  ): Promise<string[] | undefined> {
     const file = await this.execFile(asked, cwd);
-    const { planned } = await this.plan(file, [file], cwd, '');
+    const { planned } = await this.plan(file, [file], cwd, '', { reads });
     return planned && this.backingOf(planned, file, cwd);
   }
 
@@ -2140,18 +2253,19 @@ export class Launcher {
     return [...new Set(files)].filter((path) => path !== '' && !IN_TREE.has(path));
   }
 
-  private async unrunnable(
+  private unrunnable(
     file: string,
     cwd: string,
     scope: string,
     reader: Readonly<Cred>
-  ): Promise<'ENOEXEC' | 'ENOENT' | 'EACCES'> {
+  ): Promise<KernelErrno> {
     const path = this.fs.resolvePath(cwd, file);
-    if (await this.directory(file, path)) return 'EACCES';
-    const bytes = await this.base.readFileBuffer(path).catch(() => null);
-    if (!bytes || (bytes[0] === 0x23 && bytes[1] === 0x21)) return 'ENOENT';
-    const head = bytes.subarray(0, SHEBANG_MAX);
-    return (await this.binfmtOf(path, head, scope, reader)) ? 'ENOENT' : 'ENOEXEC';
+    return unrunnable({
+      directory: () => this.directory(file, path),
+      read: () => this.base.readFileBuffer(path),
+      binfmt: (head) => this.binfmtOf(path, head, scope, reader),
+      interpreter: (interp) => this.base.stat(interp.startsWith('/') ? interp : `${cwd}/${interp}`),
+    }) as Promise<KernelErrno>;
   }
 
   private async directory(file: string, path: string): Promise<boolean> {
@@ -2183,11 +2297,12 @@ export class Launcher {
   private keyed(
     path: string,
     caller: IntegrityCaller,
-    asked?: string
+    asked?: string,
+    destination?: string
   ): Promise<{ bytes: Uint8Array; key?: string | undefined }> {
-    const plain = async () => this.base.readFileBuffer(path);
+    const plain = async () => this.base.readFileBuffer(destination ?? path);
     return this.integrity
-      ? this.integrity.readKeyed(path, caller, plain, asked)
+      ? this.integrity.readKeyed(path, caller, plain, asked, destination)
       : plain().then((bytes) => ({ bytes }));
   }
 
@@ -2215,13 +2330,14 @@ export class Launcher {
 
   private async module(path: string, caller: LoadCaller, asked?: string): Promise<Compiled> {
     const pin = await this.pinOf(path, caller);
-    const sum = Object.values(pin)[0];
+    const [destination] = Object.keys(pin);
+    const sum = destination === undefined ? undefined : pin[destination];
     const key = sum === undefined ? await this.cacheKey(path, asked) : `${path}:sha256:${sum}`;
     const checked = this.leaseImage ? await this.leaseImage.bytes(path) : undefined;
     const loaded = this.cached(this.compiled, key, async () => {
       const { bytes: read, key: readKey } = checked
         ? { bytes: checked, key }
-        : await this.keyed(path, caller, asked);
+        : await this.keyed(path, caller, asked, destination);
       const bytes = sum === undefined ? read : await this.pinnedBytes(pin, read);
       const memory = importedMemory(bytes);
       const foreign = foreignImports(bytes);
@@ -2284,8 +2400,9 @@ export class Launcher {
 
   private async text(path: string, caller: LoadCaller, asked?: string): Promise<string> {
     const pin = await this.pinOf(path, caller);
-    if (Object.keys(pin).length > 0) {
-      const { bytes } = await this.keyed(path, caller, asked);
+    const [destination] = Object.keys(pin);
+    if (destination !== undefined) {
+      const { bytes } = await this.keyed(path, caller, asked, destination);
       return new TextDecoder().decode(await this.pinnedBytes(pin, bytes));
     }
     if (!this.integrity) return this.base.readFile(path);
@@ -2623,6 +2740,7 @@ export class Launcher {
     const own = env.HOSTNAME;
     if (asked.target.abi === 'wasi') env.HOSTNAME = this.hostname;
     const planned = chosen(asked, env);
+    if (req.pinned) await this.checkRoutes(req.pinned, true);
     const caller = {
       pid: req.ppid ?? 0,
       uid: req.cred.euid,
@@ -2633,7 +2751,11 @@ export class Launcher {
     const [program, exeId] = await this.loaded(planned.target, env, caller);
     const libc = program.abi === 'js' ? undefined : this.libcs.get(program.module);
     if (readsEtcHostname(program, libc)) setOrDrop(env, 'HOSTNAME', own);
-    return { planned, env, program, exeId };
+    const image =
+      req.trusted && program.abi === 'wasi'
+        ? { ...program, checkedLibraries: true as const }
+        : program;
+    return { planned, env, program: image, exeId };
   }
 
   private packageRootIs(path: string): boolean {
@@ -3320,7 +3442,8 @@ export class Launcher {
       }
       const scope = grant ? '' : await this.scopeOf(cred.euid);
       const file = booked === undefined ? req.file : await this.ticketFile(req, fds);
-      const planned = await this.checkedPlan({ ...req, file }, { ppid, cred, scope }, fds);
+      const ctx = { ppid, cred, scope, grant };
+      const planned = await this.checkedPlan({ ...req, file }, ctx, fds);
       const pin = await this.unchanged(planned, file, req.cwd, grant);
       const { recheck, ...redeemed } = await this.redeemed(
         req,
@@ -3330,7 +3453,7 @@ export class Launcher {
       );
       const exec = req.exec ? { exec: true } : {};
       const deciding = req.exec ? undefined : this.undecided(ppid);
-      const replan = () => this.planOrSearch({ ...req, file }, { ppid, cred, scope });
+      const replan = () => this.planOrSearch({ ...req, file }, ctx);
       const approved = this.approvedChain(planned, file, req.cwd, grant);
       const again = { ...planned, replan, recheck: both(recheck, approved) };
       const handle = await this.launch(again, {
@@ -4500,7 +4623,7 @@ export class Launcher {
       return { cwd, file: asked, planned: undefined, missingFile: true };
     }
     const plan = async () => {
-      const found = await this.plan(file, argv, cwd, scope, undefined, false, credOf(account));
+      const found = await this.plan(file, argv, cwd, scope, { reader: credOf(account) });
       await this.mayExec(credOf(account), { file, cwd, pid: 0, tag }, found);
       return found.planned;
     };
@@ -4632,8 +4755,9 @@ export class Launcher {
     await this.swaps.settled();
     this.resetCatalogs();
     const req = { file: grant.file, argv: grant.argv, env: grant.env, cwd: grant.cwd };
-    const ctx = { ppid: 0, cred: grant.cred, scope: '' };
+    const ctx = { ppid: 0, cred: grant.cred, scope: '', grant };
     const planned = await this.planOne(req, ctx).catch((err: unknown) => {
+      if (err instanceof ChangedError) requested(err);
       const code = sudoCause(err);
       const word = grant.argv[0] ?? grant.file;
       if (code === 'ENOENT') throw sudoFailure(code, `sudo: ${word}: command not found`);

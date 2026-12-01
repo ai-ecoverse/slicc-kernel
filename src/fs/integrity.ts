@@ -133,9 +133,10 @@ export class Integrity {
     path: string,
     caller: IntegrityCaller,
     plain: () => Promise<Uint8Array>,
-    asked?: string
+    asked?: string,
+    destination?: string
   ): Promise<{ bytes: Uint8Array; key?: string }> {
-    const found = await this.real(path, asked);
+    const found = await this.real(path, asked, destination);
     if (found === undefined) return { bytes: await plain() };
     const { real, name } = found;
     const read =

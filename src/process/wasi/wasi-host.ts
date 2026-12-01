@@ -1,5 +1,7 @@
+import { sticky, W_OK } from '../../fs/access.ts';
 import { inDevTree } from '../../fs/dev-removal.ts';
 import { physicalLeaf, physicalPath } from '../../fs/physical-path.ts';
+import { parentOf } from '../../fs/walk.ts';
 import { localCpuNanos } from '../../kernel/cpu-clock.ts';
 import { type Cred, type CredChange, MAX_GROUPS } from '../../kernel/cred.ts';
 import { DEVICE_NAME, type DeviceMetaChange } from '../../kernel/devices.ts';
@@ -79,6 +81,7 @@ export class WasiExit extends Error {
 }
 
 export interface WasiHostOptions {
+  checkedLibraries?: boolean | undefined;
   args: readonly string[];
   env: Readonly<Record<string, string>>;
   cwd: string;
@@ -570,7 +573,7 @@ export class WasiHost {
       const path = this.fds.resolve(3, raw);
       const alias = this.fdAlias(path);
       if (alias) {
-        const dir = this.enterFd(alias.fd);
+        const dir = this.enterAlias(alias.fd);
         try {
           this.fds.chdir(dir.path);
         } finally {
@@ -590,15 +593,16 @@ export class WasiHost {
     if (!raw) throw new WasiError('ENOENT');
     const path = this.fds.resolve(3, raw.startsWith('/') ? raw : `${cwd}/${raw}`);
     const alias = this.fdAlias(path);
-    if (alias) {
-      try {
-        return this.enterFd(alias.fd);
-      } catch (err) {
-        if ((err as { code?: string }).code === 'EBADF') throw new WasiError('ENOENT');
-        throw err;
-      }
+    return alias ? this.enterAlias(alias.fd) : this.searchDirectory(this.looked(path, raw));
+  }
+
+  private enterAlias(fd: number): SpawnDirectory {
+    try {
+      return this.enterFd(fd);
+    } catch (err) {
+      if ((err as { code?: string }).code === 'EBADF') throw new WasiError('ENOENT');
+      throw err;
     }
-    return this.searchDirectory(this.looked(path, raw));
   }
 
   enterFd(fd: number): SpawnDirectory {
@@ -642,6 +646,30 @@ export class WasiHost {
       throw new WasiError('EISDIR');
     }
     return this.createsIn(this.lookup(dirfd, dirOf(raw)), exclusive && dotted(raw));
+  }
+
+  private removeDirectory(path: string): void {
+    const fs = this.o.fs;
+    if (!inDevTree(path)) {
+      const entry = fs.lstat(path);
+      if (this.fds.preopened(path, entry)) {
+        if (fs.owners) {
+          const parent = parentOf(path);
+          fs.access?.(parent, W_OK | X_OK, 'eaccess');
+          const dir = fs.stat(parent);
+          if (
+            !sticky(
+              this.creds.get(),
+              { uid: dir.uid ?? 0, gid: dir.gid ?? 0, mode: dir.mode ?? 0 },
+              { uid: entry.uid ?? 0, gid: entry.gid ?? 0 }
+            )
+          )
+            throw new WasiError('EPERM');
+        }
+        throw new WasiError('EBUSY');
+      }
+    }
+    fs.rmdir(path);
   }
 
   private createsIn(dir: string, there = false): never {
@@ -1420,7 +1448,7 @@ export class WasiHost {
       path_remove_directory: (dirfd: number, p: number, l: number) => {
         const [path, , raw] = named(dirfd, p, l, 'EINVAL', 'ENOTEMPTY');
         this.entryAlias(path, raw, 'ENOTDIR');
-        o.fs.rmdir(path);
+        this.removeDirectory(path);
       },
       path_unlink_file: (dirfd: number, p: number, l: number) => {
         const [path, dir, raw] = named(dirfd, p, l, 'EISDIR');

@@ -413,6 +413,7 @@ export type WasiEntry =
       path: string;
 
       preopen?: string;
+      rootId?: string;
       twin?: number;
       listing?: DirListing;
     }
