@@ -1,3 +1,4 @@
+import type { SearchPath } from '../../fs/limits.ts';
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
 import type { FdInfo } from '../../kernel/process.ts';
 import { dotted, slashed, WasiError } from './wasi-files.ts';
@@ -9,6 +10,7 @@ export interface SpawnFdOp {
   fd: number;
   srcFd: number;
   path: string;
+  tooLong: boolean;
   oflags: number;
   rightsWrite: boolean;
   append: boolean;
@@ -19,8 +21,7 @@ export interface ChildRequest {
   argv: string[];
 
   env?: Record<string, string>;
-  search: boolean;
-  path: string;
+  search: SearchPath | false;
   ops?: readonly SpawnFdOp[];
 }
 
@@ -70,10 +71,10 @@ export class WasixProcess {
     return { ...this.host.o.env, PWD: this.host.workingDir() };
   }
 
-  private located(req: ChildRequest, cwd: string): { file: string; search: string | false } {
+  private located(req: ChildRequest, cwd: string): { file: string; search: SearchPath | false } {
     if (req.name === '') throw new WasiError('ENOENT');
     const file = req.name.includes('/') ? this.host.lookup(3, from(cwd, req.name)) : req.name;
-    return { file, search: req.search ? req.path : false };
+    return { file, search: req.search };
   }
 
   private childFds(ops: readonly SpawnFdOp[]): {
@@ -91,6 +92,7 @@ export class WasixProcess {
     let cwd: SpawnDirectory = { path: this.host.workingDir() };
     try {
       for (const op of ops) {
+        if (op.tooLong) throw new WasiError('ENAMETOOLONG');
         if (op.cmd === 'chdir' || op.cmd === 'fchdir') {
           const next =
             op.cmd === 'fchdir'

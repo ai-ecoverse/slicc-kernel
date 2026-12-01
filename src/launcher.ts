@@ -54,6 +54,7 @@ import {
   KERNEL_CALLER,
   sha256,
 } from './fs/integrity.ts';
+import { fitsPath, searchPath } from './fs/limits.ts';
 import { META_DB } from './fs/meta.ts';
 import { chain } from './fs/owners.ts';
 import { physicalPathAsync } from './fs/physical-path.ts';
@@ -763,9 +764,12 @@ const PASSED: ReadonlySet<unknown> = new Set([
 ]);
 
 async function planOrSearch(req: ChildSpawnRequest, s: Searcher): Promise<Planned> {
+  if ((req.search === undefined || typeof req.search === 'string') && !fitsPath(req.file)) {
+    throw new SpawnError('ENAMETOOLONG');
+  }
   const bare = !req.file.includes('/') && !COMMAND.test(req.file);
   const searched = bare && req.search !== false;
-  if (searched && (typeof req.search === 'string' || !(await s.listed(req.file)))) {
+  if (searched && (req.search !== undefined || !(await s.listed(req.file)))) {
     const found = await onPath(req, s);
     if (found) return found;
     throw new SpawnError('ENOENT');
@@ -774,10 +778,14 @@ async function planOrSearch(req: ChildSpawnRequest, s: Searcher): Promise<Planne
 }
 
 async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned | undefined> {
-  const path = typeof req.search === 'string' ? req.search : req.env.PATH;
-  if (typeof path !== 'string') return undefined;
+  const path = req.search ?? req.env.PATH;
+  if (path === undefined || path === false) return undefined;
+  const entries =
+    typeof path === 'string'
+      ? searchPath(new TextEncoder().encode(path), new TextEncoder().encode(req.file).length)
+      : path;
   let denied = false;
-  for (const dir of path.split(':')) {
+  for (const dir of entries.directories) {
     const file = dir === '' ? `./${req.file}` : `${dir.replace(/\/+$/, '')}/${req.file}`;
     try {
       await s.searchable(dir === '' ? '.' : dir);
@@ -788,6 +796,7 @@ async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned | un
       else if (!PASSED.has(code)) throw err;
     }
   }
+  if (entries.tooLong) throw new SpawnError('ENAMETOOLONG');
   if (denied) throw new SpawnError('EACCES');
   return undefined;
 }

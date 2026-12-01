@@ -13,6 +13,7 @@ import {
   ttyOpenable,
 } from '../fs/dac.ts';
 import { inDevTree } from '../fs/dev-removal.ts';
+import type { SearchPath } from '../fs/limits.ts';
 import { chownAs } from '../fs/owners.ts';
 import type { FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
@@ -266,7 +267,7 @@ export type WasmSyscall =
       inherit?: InheritedSlot[];
 
       exec?: boolean;
-      search?: false | string;
+      search?: false | string | SearchPath;
 
       restart?: true;
     }

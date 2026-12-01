@@ -1,3 +1,4 @@
+import { fitsPath } from '../../fs/limits.ts';
 import { type DylinkInfo, dylinkInfo } from './dylink.ts';
 import { E, wasiErrnoOf } from './wasi-abi.ts';
 import { reseatTls } from './wasix-fork.ts';
@@ -100,16 +101,10 @@ function openError(name: string, code: string): DlError {
 
 const PASSED: ReadonlySet<string> = new Set(['ENOENT', 'EACCES', 'ENOTDIR']);
 
-const PATH_MAX = 4096;
-
 type Candidate = { real: string } | { code: string; ends: boolean };
 
-function fits(path: string): boolean {
-  return new TextEncoder().encode(path).length < PATH_MAX;
-}
-
 function written(path: string, asked: string): string {
-  if (!fits(path)) throw Object.assign(new Error('ENAMETOOLONG'), { code: 'ENAMETOOLONG' });
+  if (!fitsPath(path)) throw Object.assign(new Error('ENAMETOOLONG'), { code: 'ENAMETOOLONG' });
   return asked;
 }
 
@@ -435,7 +430,7 @@ export class WasixLinker {
   }
 
   private existing(base: string, dir: string): boolean {
-    return !dir.startsWith('/') || (fits(base) && this.host.isDirectory(base));
+    return !dir.startsWith('/') || (fitsPath(base) && this.host.isDirectory(base));
   }
 
   private checked(asked: string, real: string, name = asked): string {
