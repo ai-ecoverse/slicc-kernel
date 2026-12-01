@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { createNodeKernel, nodeTransport } from '../../../dist/node.js';
 import { installPackage, shown, skip } from './async-wasi-harness.mjs';
 import {
@@ -45,6 +45,16 @@ async function same(kernels, script) {
   assert.equal(shown(own).stderr, shown(oracle).stderr, script);
 }
 
+function compare(packages, scripts, options = {}) {
+  const kernels = {};
+  const ends = [];
+  before(async () => {
+    Object.assign(kernels, await pair({ after: (end) => ends.push(end) }, packages, options));
+  });
+  after(() => Promise.all(ends.map((end) => end())));
+  for (const script of scripts) test(script, () => same(kernels, script));
+}
+
 test('bash diagnostic process IDs in stderr are masked before kernels are compared', () => {
   const a = shown({
     status: 137,
@@ -66,12 +76,11 @@ test('bash diagnostic process IDs in stderr are masked before kernels are compar
   );
 });
 
-test('bash and coreutils on the async host with the kernel personality match the glue on the sync kernel', {
-  skip,
-}, async (t) => {
-  const kernels = await pair(t);
-  for (const script of TIER1) await t.test(script, () => same(kernels, script));
-});
+describe(
+  'bash and coreutils on the async host with the kernel personality match the glue on the sync kernel',
+  { skip },
+  () => compare(BASE, TIER1)
+);
 
 test('the milestone pipeline runs on the async host', { skip }, async (t) => {
   const kernels = await pair(t);
@@ -82,23 +91,17 @@ test('the milestone pipeline runs on the async host', { skip }, async (t) => {
   assert.deepEqual(r, { status: 0, stdout: 'a\nLinux\nbin\ndev\netc\n3\n', stderr: '' });
 });
 
-test('a background job, a subshell and wait on the async host', { skip }, async (t) => {
-  const kernels = await pair(t);
-  for (const script of [
+describe('a background job, a subshell and wait on the async host', { skip }, () =>
+  compare(BASE, [
     'echo data > f; cat f; (sleep 0.1; echo bg) & wait; echo done',
     'sleep 0.05 & p=$!; wait $p; echo "waited $?"; (exit 4) & wait $!; echo $?',
     'trap "echo trapped" USR1; kill -USR1 $$; echo after',
-  ]) {
-    await t.test(script, () => same(kernels, script));
-  }
-});
+  ])
+);
 
-test('tier 2 on the async host with the kernel personality matches the glue', {
-  skip,
-}, async (t) => {
-  const kernels = await pair(t, TIER2_PACKAGES);
-  for (const script of TIER2) await t.test(script, () => same(kernels, script));
-});
+describe('tier 2 on the async host with the kernel personality matches the glue', { skip }, () =>
+  compare(TIER2_PACKAGES, TIER2)
+);
 
 test('tier 3: an interactive bash on a terminal on the async host matches the glue', {
   skip,
@@ -109,31 +112,25 @@ test('tier 3: an interactive bash on a terminal on the async host matches the gl
   assert.deepEqual(own, oracle);
 });
 
-test('tier 3: git on the async host matches the glue', { skip }, async (t) => {
-  const kernels = await pair(t, [...BASE, 'wasm-git']);
-  for (const script of GIT) await t.test(script, () => same(kernels, script));
-});
+describe('tier 3: git on the async host matches the glue', { skip }, () =>
+  compare([...BASE, 'wasm-git'], GIT)
+);
 
-test('tier 3: jq, linked with pthreads, on the async host matches the glue', {
-  skip,
-}, async (t) => {
-  const kernels = await pair(t, [...BASE, 'wasm-jq']);
-  for (const script of JQ) await t.test(script, () => same(kernels, script));
-});
+describe('tier 3: jq, linked with pthreads, on the async host matches the glue', { skip }, () =>
+  compare([...BASE, 'wasm-jq'], JQ)
+);
 
-test('tier 3: curl on the async host matches the glue', { skip }, async (t) => {
+describe('tier 3: curl on the async host matches the glue', { skip }, async () => {
   const server = createServer((req, res) => {
     res.setHeader('x-test', 'yes');
     res.end(`host says ${req.method} ${req.url}\n`);
-  });
+  }).unref();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
   const url = `http://host.slicc.internal:${server.address().port}`;
-  const transport = nodeTransport({ hostLoopback: true });
-  const kernels = await pair(t, [...BASE, 'wasm-curl', 'wasm-tls-engine'], {
-    network: { transport },
+  compare([...BASE, 'wasm-curl', 'wasm-tls-engine'], CURL(url), {
+    network: { transport: nodeTransport({ hostLoopback: true }) },
   });
-  for (const script of CURL(url)) await t.test(script, () => same(kernels, script));
+  after(() => server.close());
 });
 
 for (const c of REFUSALS) {
