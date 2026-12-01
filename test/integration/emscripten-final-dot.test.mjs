@@ -159,6 +159,33 @@ test('a final . keeps its meaning for an Emscripten program the kernel runs itse
   assert.deepEqual(await run(t, { users: 'off', emscripten: 'kernel' }), expected(true));
 });
 
+for (const emscripten of ['glue', 'kernel']) {
+  test(`a component after a regular-file fd alias is ENOTDIR in Emscripten ${emscripten}`, async (t) => {
+    const kernel = await createNodeKernel(emscripten === 'kernel' ? { emscripten } : {});
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    const probe = [
+      'echo x > x && chmod 644 x',
+      'cat /proc/self/fd/7 7<x',
+      'cat /proc/self/fd/7/. 7<x',
+      'chmod 600 /proc/self/fd/7/. 7<x',
+      'stat -L -c %F /dev/fd/7/./ 7<x',
+      'stat -c %F /proc/self/fd/7/missing 7<x',
+      'stat -c %a x',
+    ].join('\n');
+    const result = await kernel.run(['bash', '-c', probe], { cwd: '/tmp' });
+    assert.equal(result.status, 0);
+    assert.equal(result.stdout, 'x\n644\n');
+    assert.deepEqual(
+      result.stderr
+        .trim()
+        .split('\n')
+        .map((line) => line.split(': ').at(-1)),
+      Array(4).fill('Not a directory')
+    );
+  });
+}
+
 const JSPI =
   typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function';
 const ASYNC = { emscripten: 'kernel', blocking: 'async' };

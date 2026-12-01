@@ -5,6 +5,7 @@ import type { Cred } from '../../kernel/cred.ts';
 import { hostnameOf, hostsFile, initHostname } from '../../kernel/net/loopback-names.ts';
 import type { SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../../version.ts';
+import { descriptorPath } from '../fd-path.ts';
 import { devFdStat, devReaddir, devResolveTarget, devStat, devSync, inDev } from '../js/js-dev.ts';
 import { accounts } from '../process-fds.ts';
 import { FDFLAGS, OFLAGS, RIGHTS } from '../wasi/wasi-abi.ts';
@@ -52,10 +53,6 @@ const AT_EMPTY_PATH = 0x1000;
 const UTIME_NOW = 0x3fffffff;
 const UTIME_OMIT = 0x3ffffffe;
 
-const FD_ALIAS =
-  /^\/(?:dev\/(stdin|stdout|stderr)|dev\/fd\/(\d+)|proc\/(self|[1-9]\d*)\/fd\/(\d+))$/;
-const STDIO: Readonly<Record<string, number>> = { stdin: 0, stdout: 1, stderr: 2 };
-
 const DT_CHR = 2;
 const DT_DIR = 4;
 const DT_REG = 8;
@@ -75,11 +72,8 @@ export interface FilesState {
 }
 
 export function fdAlias(ctx: EmContext, path: string): number | undefined {
-  const m = FD_ALIAS.exec(path);
-  if (!m) return undefined;
-  if (m[1]) return STDIO[m[1]];
-  if (m[3] !== undefined && m[3] !== 'self' && Number(m[3]) !== ctx.pid) return undefined;
-  return Number(m[2] ?? m[4]);
+  const alias = descriptorPath(path, '/', ctx.pid);
+  return alias?.tail ? undefined : alias?.fd;
 }
 
 function credOf(ctx: EmContext): Cred {
@@ -990,6 +984,11 @@ function lookup(
   empty = false,
   kind?: SearchKind
 ): string {
+  const alias = descriptorPath(raw, raw.startsWith('/') ? '/' : ctx.cwd.base(dirfd), ctx.pid);
+  if (alias?.tail) {
+    if (!ctx.host.fds.find(alias.fd)) throw new EmError(EM.NOENT);
+    if ((fdStat(ctx, alias.fd).mode & S_IFMT) !== S_IFDIR) throw new EmError(EM.NOTDIR);
+  }
   const path = ctx.cwd.resolve(dirfd, raw, empty, kind);
   if (finalOf(raw) !== '.') return path;
   const own = path === DEV_FD ? '/proc/self/fd' : path;
