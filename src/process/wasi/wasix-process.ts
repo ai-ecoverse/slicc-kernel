@@ -1,4 +1,3 @@
-import { physicalPath } from '../../fs/physical-path.ts';
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
 import type { SpawnFdOp } from '../../kernel/spawn-actions.ts';
 import type { BlockedMask } from '../../realm/sync-sab-wire.ts';
@@ -152,9 +151,8 @@ export class WasixProcess {
       const kfd = this.openFor(op, cwd);
       if (kfd !== undefined) opened.push(kfd);
       point(op.fd, kfd);
-    } else if (op.cmd === 'chdir') {
-      return physicalPath(this.host.o.fs, this.host.fds.resolve(3, from(cwd, op.path)));
-    } else return physicalPath(this.host.o.fs, fds.dir(op.fd).path);
+    } else if (op.cmd === 'chdir') return this.host.enterPath(cwd, op.path);
+    else return this.host.enterFd(op.fd);
     return cwd;
   }
 

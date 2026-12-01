@@ -430,13 +430,18 @@ export class WasixHost {
 
   private dlImports(): Record<string, WasiFunction> {
     const { mem, host } = this;
-    const failed = (message: string, buf: number, len: number): number => {
+    const failed = (
+      message: string,
+      buf: number,
+      len: number,
+      errno: number = E.NOEXEC
+    ): number => {
       if (len > 0) {
         const bytes = new TextEncoder().encode(message).subarray(0, len - 1);
         mem.bytes(buf, bytes.length).set(bytes);
         mem.view().setUint8(buf + bytes.length, 0);
       }
-      return E.NOEXEC;
+      return errno;
     };
     const linked = <T>(
       buf: number,
@@ -449,7 +454,7 @@ export class WasixHost {
         out(op(this.linker));
         return E.SUCCESS;
       } catch (e) {
-        if (e instanceof DlError) return failed(e.message, buf, len);
+        if (e instanceof DlError) return failed(e.message, buf, len, e.errno);
         throw e;
       }
     };
@@ -473,7 +478,11 @@ export class WasixHost {
           buf,
           len,
           (l) =>
-            l.open(this.str(p, pl), host.workingDir(), lp === 0 ? [] : this.str(lp, ll).split(':')),
+            l.open(
+              this.str(p, pl),
+              host.workingDir(),
+              lp === 0 || ll === 0 ? [] : this.str(lp, ll).split(':')
+            ),
           (h) => void mem.view().setUint32(out, h === 0 ? MAIN_HANDLE : h, true)
         );
       },

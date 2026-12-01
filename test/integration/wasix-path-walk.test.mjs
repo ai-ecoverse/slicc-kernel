@@ -325,8 +325,8 @@ test('a WASIX dlopen walks its path as written: with l -> a/b, l/../m.so loads a
     [
       `l/../m.so ${loaded}`,
       `/home/cone/w/l/../m.so ${loaded}`,
-      'noexec/../a/m.so dlopen: noexec/../a/m.so: cannot open shared object file (EACCES)',
-      'a/m.so/ dlopen: a/m.so/: cannot open shared object file (ENOTDIR)',
+      'noexec/../a/m.so dlopen: noexec/../a/m.so: cannot open shared object file: Permission denied',
+      'a/m.so/ dlopen: a/m.so/: cannot open shared object file: Not a directory',
       `a/m.so ${loaded}`,
       `m.so ${loaded}`,
       `m.so ${loaded}`,
@@ -341,7 +341,7 @@ const ONCE = [
   '    try:',
   '        return ctypes.CDLL(p)',
   '    except OSError as e:',
-  "        return 'ELOOP' if 'ELOOP' in str(e) else str(e)",
+  '        return str(e)',
   "a = load('alias/d/../m.so')",
   "b = load('alias/m.so')",
   "print('same handle', a._handle == b._handle)",
@@ -373,9 +373,64 @@ test('a WASIX dlopen keys a library by its real path, so two spellings of one fi
       'same handle True',
       'inits 1 True',
       'count seen through b 41',
-      'x/d/../y/m.so ELOOP',
+      'x/d/../y/m.so x/d/../y/m.so: cannot open shared object file: Too many levels of symbolic links',
       'x1/d/../y/m.so CDLL',
     ],
     r.stderr
+  );
+});
+
+test('a WASIX dlopen keeps the errno of the step that failed, and an empty LD_LIBRARY_PATH entry searches the cwd while an empty LD_LIBRARY_PATH searches nothing (#1989)', {
+  timeout: 300_000,
+}, async (t) => {
+  const own = await createNodeKernel({ users: 'enforce' });
+  t.after(() => own.terminate());
+  const fixture = new URL('fixtures/dlfork/', import.meta.url);
+  const entries = await readdir(fixture, { recursive: true, withFileTypes: true });
+  for (const entry of entries.filter((e) => e.isFile())) {
+    const file = join(entry.parentPath, entry.name);
+    await own.writeFile(
+      `/node_modules/dlfork/${relative(fileURLToPath(fixture), file)}`,
+      await readFile(file)
+    );
+  }
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(own, name);
+  await own.users.add({ name: 'cone' });
+  await own.writeFile('/tmp/side.so', await readFile(new URL('lib/libdlside.so', fixture)));
+  const setup = [
+    'mkdir -p w/denied && cd w',
+    'cp /tmp/side.so m.so && cp /tmp/side.so unread.so && cp /tmp/side.so denied/m.so',
+    'chmod 200 unread.so && chmod 600 denied',
+  ].join(' && ');
+  const made = await own.run(['bash', '-c', setup], { cwd: '/home/cone', user: 'cone' });
+  assert.equal(made.status, 0, made.stderr);
+  const first = async (name, env) => {
+    const r = await own.run(['dlfork', name], {
+      cwd: '/home/cone/w',
+      user: 'cone',
+      ...(env ? { env } : {}),
+    });
+    return `${name} ${JSON.stringify(env ?? {})} ${r.stdout.split('\n')[0]}`;
+  };
+  const loaded = 'parent: add=47 count=42 inits=1';
+  assert.deepEqual(
+    [
+      await first('./unread.so'),
+      await first('./denied/m.so'),
+      await first('m.so', { LD_LIBRARY_PATH: ':/nowhere' }),
+      await first('m.so', { LD_LIBRARY_PATH: '/nowhere:' }),
+      await first('m.so', { LD_LIBRARY_PATH: '/nowhere::/none' }),
+      await first('m.so', { LD_LIBRARY_PATH: '' }),
+      await first('m.so'),
+    ],
+    [
+      './unread.so {} dlopen: ./unread.so: cannot open shared object file: Permission denied',
+      './denied/m.so {} dlopen: ./denied/m.so: cannot open shared object file: Permission denied',
+      `m.so {"LD_LIBRARY_PATH":":/nowhere"} ${loaded}`,
+      `m.so {"LD_LIBRARY_PATH":"/nowhere:"} ${loaded}`,
+      `m.so {"LD_LIBRARY_PATH":"/nowhere::/none"} ${loaded}`,
+      'm.so {"LD_LIBRARY_PATH":""} dlopen: m.so: not found',
+      'm.so {} dlopen: m.so: not found',
+    ]
   );
 });

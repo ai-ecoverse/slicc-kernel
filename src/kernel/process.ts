@@ -1,5 +1,5 @@
 import { type CrontabCall, type CrontabResult, crontabCall } from '../cron/crontab.ts';
-import { R_OK, W_OK, walk } from '../fs/access.ts';
+import { permits, permOf, R_OK, W_OK, walk, X_OK } from '../fs/access.ts';
 import {
   type Created,
   type Dac,
@@ -12,6 +12,7 @@ import {
   TTY_MODE,
   ttyOpenable,
 } from '../fs/dac.ts';
+import { inDevTree } from '../fs/dev-removal.ts';
 import { chownAs } from '../fs/owners.ts';
 import type { FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
@@ -182,10 +183,12 @@ export type WasmSyscall =
   | { op: 'fd-info'; fd: number }
   | { op: 'fd-dup'; fd: number; min?: number }
   | { op: 'fd-reserve'; fd?: number; min?: number; meta?: HeldMeta }
+  | { op: 'fd-search-dir'; fd: number }
   | { op: 'fd-meta'; fd: number; meta: HeldMeta }
   | { op: 'fd-setfl'; fd: number; flags: number }
   | { op: 'fd-cloexec'; fd: number; on: boolean }
   | { op: 'fd-list' }
+  | { op: 'dl-allowed'; asked: string; real: string }
   | { op: 'dl-log'; append?: LinkRecord; from: number }
   | { op: 'dl-closure'; floor: number }
   | { op: 'dl-reserve'; floor: number; size: number }
@@ -430,6 +433,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'fd-info',
   'fd-dup',
   'fd-reserve',
+  'fd-search-dir',
   'fd-meta',
   'fd-setfl',
   'fd-cloexec',
@@ -440,6 +444,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'cwd-chdir',
   'proc-cred',
   'proc-setcred',
+  'dl-allowed',
   'dl-log',
   'dl-closure',
   'dl-closure-free',
@@ -554,6 +559,8 @@ let nextOpenKey = 1;
 
 const fileKeys = new WeakMap<object, string>();
 
+const directories = new WeakMap<OpenFile, { path: string; id: string }>();
+
 function identityKey(st: { ino?: number; dev?: number }, path: string): string {
   return st.ino === undefined ? path : `${st.dev ?? 0}:${st.ino}`;
 }
@@ -632,6 +639,8 @@ export interface WasmProcessOptions {
   writesBack?: (pid: number) => boolean;
 
   processes?: (viewer: Cred) => ProcessListing;
+
+  dlAllowed?: ((asked: string, real: string) => Promise<boolean>) | undefined;
 
   binfmts?: (viewer: Cred) => Promise<BinfmtLine[]>;
 
@@ -1947,7 +1956,9 @@ export class WasmProcess {
       case 'fd-dup':
         return { ok: true, kind: 'json', json: this.fds.dup(req.fd, req.min ?? 3) };
       case 'fd-reserve':
-        return { ok: true, kind: 'json', json: this.reserve(req.fd, req.min, req.meta) };
+        return { ok: true, kind: 'json', json: await this.reserve(req.fd, req.min, req.meta) };
+      case 'fd-search-dir':
+        return { ok: true, kind: 'json', json: await this.searchDir(req.fd) };
       case 'fd-promote':
         await this.promote(req);
         return { ok: true, kind: 'void' };
@@ -2149,10 +2160,42 @@ export class WasmProcess {
     );
   }
 
-  private reserve(fd: number | undefined, min = 3, meta?: HeldMeta): number {
-    if (fd === undefined) return this.fds.install(heldFile(meta), Math.max(3, min));
+  private async searchDir(fd: number): Promise<string | null> {
+    const held = directories.get(this.fds.get(fd));
+    const g = this.guarded();
+    if (!held || !g) return null;
+    const st = await g.fs.stat(held.path);
+    if (!st.isDirectory) throw new KernelError('ENOTDIR');
+    if (held.id !== identityKey(st, held.path)) throw new KernelError('ENOENT');
+    if (!permits(g.cred, permOf(st), X_OK)) deny(g, 'fchdir', held.path);
+    return held.path;
+  }
+
+  private async reserve(fd: number | undefined, min = 3, meta?: HeldMeta): Promise<number> {
+    const file = heldFile(meta);
+    const g = this.guarded();
+    if (g && meta && 'dir' in meta && meta.preopen === undefined) {
+      const held = await this.unmissed(
+        async () => meta.dir,
+        async (path) => {
+          const walked = await walk(g.fs, g.cred, path, true, g.links);
+          if (!walked.perm || walked.denied || kernelTree(walked.path) || inDevTree(walked.path))
+            return undefined;
+          const st = await g.fs.stat(walked.path);
+          return st.isDirectory && st.ino !== undefined
+            ? { path: walked.path, id: identityKey(st, walked.path) }
+            : undefined;
+        },
+        (dir) => dir
+      ).catch((err: unknown) => {
+        if (typeof (err as { code?: unknown } | null)?.code !== 'string') throw err;
+        return undefined;
+      });
+      if (held) directories.set(file, held);
+    }
+    if (fd === undefined) return this.fds.install(file, Math.max(3, min));
     if (this.fds.has(fd)) throw new KernelError('EBADF');
-    this.fds.installAt(fd, heldFile(meta));
+    this.fds.installAt(fd, file);
     return fd;
   }
 
@@ -2448,6 +2491,8 @@ export class WasmProcess {
       case 'proc-setcred':
         this.cred = changeCred(this.cred, req.change);
         return { ok: true, kind: 'json', json: copyCred(this.cred) };
+      case 'dl-allowed':
+        return { ok: true, kind: 'json', json: await this.libraryAllowed(req.asked, req.real) };
       case 'dl-log':
         if (req.append) this.dlLog.push(req.append);
         return { ok: true, kind: 'json', json: this.dlLog.slice(req.from) };
@@ -2602,6 +2647,10 @@ export class WasmProcess {
   }
 
   private alarm: (() => void) | undefined;
+  private async libraryAllowed(asked: string, real: string): Promise<boolean> {
+    return (await this.options.dlAllowed?.(asked, real).catch(() => false)) ?? true;
+  }
+
   private readonly dlLog: LinkRecord[] = [];
   private readonly closures = {
     next: 0,
