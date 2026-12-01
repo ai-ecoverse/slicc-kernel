@@ -173,6 +173,14 @@ export class WasixProcess {
     }
   }
 
+  private childStdio(fd: number, keep: ReadonlySet<number>): ChildStdio {
+    if (!keep.has(fd)) return { none: true };
+    const entry = this.host.fds.get(fd);
+    if (entry.type === 'device')
+      return { device: entry.device, ...(entry.access ? { access: entry.access } : {}) };
+    return { fd };
+  }
+
   private runSpawn(
     req: ChildRequest,
     exec: boolean,
@@ -186,7 +194,8 @@ export class WasixProcess {
       const ops = req.ops ?? [];
       if (directory) this.fileActions(ops, keep, directory);
       const cwd = directory ? directory() : this.host.workingDir();
-      const stdio: ChildStdio[] = [0, 1, 2].map((fd) => (keep.has(fd) ? { fd } : { none: true }));
+      const stdio: ChildStdio[] = [];
+      for (const fd of [0, 1, 2]) stdio.push(this.childStdio(fd, keep));
       const inherit: InheritedSlot[] = [...keep]
         .filter((fd) => fd > 2)
         .map((fd) => ({ fd, kernel: fd }));

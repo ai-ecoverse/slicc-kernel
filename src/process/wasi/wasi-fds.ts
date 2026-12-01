@@ -568,8 +568,7 @@ export class WasiFds {
           this.cloexec.has(fd),
         ]);
     for (const [fd, e, cloexec] of all) {
-      if (e.type !== 'kernel' || cloexec) continue;
-      if (this.implicitCloexec && fd > 2) continue;
+      if (cloexec || (fd > 2 && (e.type !== 'kernel' || this.implicitCloexec))) continue;
       out.add(fd);
     }
     return out;
@@ -1087,7 +1086,14 @@ export class WasiFds {
   ): number | undefined {
     if (exclusive && namedDevice(path)) throw new WasiError('EEXIST');
     const device = deviceOf(path);
-    if (device) return this.install({ type: 'device', device });
+    if (device) {
+      const { readable, writable } = openAccess(undefined, oflags, rights);
+      return this.install({
+        type: 'device',
+        device,
+        ...(readable && writable ? {} : { access: writable ? 'write' : 'read' }),
+      });
+    }
     const serial = this.openSerial(path, oflags, fdflags, rights);
     if (serial !== undefined) return serial;
     const kernelDevice = this.openKernelDevice(path, oflags, fdflags, rights);
