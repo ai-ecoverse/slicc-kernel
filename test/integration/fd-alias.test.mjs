@@ -3,21 +3,19 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import wabtInit from 'wabt';
 import { createNodeKernel } from '../../dist/node.js';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 const fixture = new URL('./fixtures/fdalias/', import.meta.url);
 
-async function install(kernel, name) {
+async function install(kernel, name, skip) {
   const base = new URL(`${name}/`, modules);
   const entries = await readdir(base, { recursive: true, withFileTypes: true });
   for (const entry of entries.filter((e) => e.isFile())) {
     const file = join(entry.parentPath, entry.name);
-    await kernel.writeFile(
-      `/node_modules/@ai-ecoverse/${name}/${relative(fileURLToPath(base), file)}`,
-      await readFile(file)
-    );
+    const rel = relative(fileURLToPath(base), file);
+    if (skip?.test(rel)) continue;
+    await kernel.writeFile(`/node_modules/@ai-ecoverse/${name}/${rel}`, await readFile(file));
   }
 }
 
@@ -159,17 +157,7 @@ test('a WASIX program reaches through its own directory descriptor N with a trai
   const kernel = await createNodeKernel({ users: 'enforce' });
   t.after(() => kernel.terminate());
   for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
-  const base = new URL('wasix-python/', modules);
-  for (const entry of (await readdir(base, { recursive: true, withFileTypes: true })).filter((e) =>
-    e.isFile()
-  )) {
-    const rel = relative(fileURLToPath(base), join(entry.parentPath, entry.name));
-    if (/^lib\/libpython[^/]*\.a$/.test(rel)) continue;
-    await kernel.writeFile(
-      `/node_modules/@ai-ecoverse/wasix-python/${rel}`,
-      await readFile(join(entry.parentPath, entry.name))
-    );
-  }
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
   await kernel.users.add({ name: 'cone' });
   const cone = { cwd: '/home/cone', user: 'cone' };
   const made = await kernel.run(
@@ -211,34 +199,30 @@ test('a WASIX program reaches through its own directory descriptor N with a trai
   assert.deepEqual(replaced, { status: 0, stdout: 'True\nENOTDIR\n', stderr: '' });
 });
 
-test('setting times through a slashed alias of a kernel-backed directory has the same effect as the fd call', async (t) => {
-  const { kernel, bash } = await kernelWith(t, 'enforce');
-  const wabt = await wabtInit();
-  const wasi = 'wasi_snapshot_preview1';
-  for (const which of ['fd', 'path']) {
-    const path = which === 'path';
-    const name = `time-${which}`;
-    const wat = `(module
-      (import "${wasi}" "${which}_filestat_set_times" (func $set (param ${path ? 'i32 i32 i32 i32' : 'i32'} i64 i64 i32) (result i32)))
-      (import "${wasi}" "proc_exit" (func $exit (param i32)))
-      (memory (export "memory") 1)
-      (data (i32.const 0) "/dev/fd/0/")
-      (func (export "_start") (call $exit (call $set
-        ${path ? '(i32.const 3) (i32.const 0) (i32.const 0) (i32.const 10)' : '(i32.const 0)'}
-        (i64.const 123000000000) (i64.const 123000000000) (i32.const 5)))))`;
-    const mod = wabt.parseWat(name, wat);
-    await kernel.writeFile(`/node_modules/${name}/main.wasm`, mod.toBinary({}).buffer);
-    mod.destroy();
-    await kernel.writeFile(
-      `/node_modules/${name}/package.json`,
-      JSON.stringify({ slicc: { abi: 'wasi', commands: { [name]: { wasm: 'main.wasm' } } } })
-    );
-  }
-  const result = await bash(
-    'mkdir d && touch -d @10 d && time-fd < d && stat -c %Y d && touch -d @10 d && time-path < d && stat -c %Y d'
-  );
-  assert.equal(result.status, 0, result.stderr);
-  const [fd, alias] = result.stdout.trim().split('\n');
-  assert.ok(fd === '10' || fd === '123', result.stdout);
-  assert.equal(alias, fd);
+test('stat and timestamp operations through a slashed alias of a kernel-backed directory match the fd calls', async (t) => {
+  const { kernel } = await kernelWith(t, 'enforce');
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  const probe = [
+    'import os, stat',
+    'fd = 42',
+    "alias = f'/proc/self/fd/{fd}/'",
+    'print(stat.S_ISDIR(os.fstat(fd).st_mode), os.lstat(alias) == os.fstat(fd))',
+    'def changed(path, stamp):',
+    '    os.utime(path, ns=(stamp, stamp))',
+    "    return os.stat('d').st_mtime_ns == stamp",
+    'print(changed(alias, 3000000000) == changed(fd, 4000000000))',
+  ].join('\n');
+  const parent = [
+    'import os, sys',
+    "os.mkdir('d')",
+    "action = (os.POSIX_SPAWN_OPEN, 42, 'd', os.O_RDONLY, 0)",
+    "child = os.posix_spawnp('python3', ['python3', '-c', sys.argv[1]], os.environ, file_actions=[action])",
+    'sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))',
+  ].join('\n');
+  await kernel.users.add({ name: 'cone' });
+  const result = await kernel.run(['python3', '-c', parent, probe], {
+    user: 'cone',
+    cwd: '/home/cone',
+  });
+  assert.deepEqual(result, { status: 0, stdout: 'True True\nTrue\n', stderr: '' });
 });

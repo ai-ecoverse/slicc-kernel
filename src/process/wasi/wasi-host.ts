@@ -372,14 +372,19 @@ export class WasiHost {
   private ref(fd: number, captured?: WasiEntry): FdRef {
     const entry = captured ?? this.fds.get(fd);
     const kind = entry.type === 'kernel' ? this.fds.kind(fd, entry) : undefined;
-    return { fd, entry, kind, vfs: kind === 'file' ? this.kernelStat(fd) : undefined };
+    return { fd, entry, kind };
+  }
+
+  private refVfs(ref: FdRef): FdRef['vfs'] {
+    return ref.kind === 'file' ? (ref.vfs ??= this.kernelStat(ref.fd)) : undefined;
   }
 
   private refPath(ref: FdRef): string {
     if (ref.entry.type === 'dir') return ref.entry.path;
     if (ref.entry.type === 'file') return ref.entry.file.path;
-    if (ref.vfs?.path === undefined) throw new WasiError('EBADF');
-    return ref.vfs.path;
+    const path = this.refVfs(ref)?.path;
+    if (path === undefined) throw new WasiError('EBADF');
+    return path;
   }
 
   private aliasDir(fd: number): FdRef {
@@ -390,7 +395,10 @@ export class WasiHost {
       throw new WasiError('ENOENT');
     }
     const ref = this.ref(fd, e);
-    if ((e.type !== 'dir' && !ref.vfs) || this.refStat(ref).filetype !== FILETYPE.DIRECTORY)
+    if (
+      (e.type !== 'dir' && ref.kind !== 'file') ||
+      this.refStat(ref).filetype !== FILETYPE.DIRECTORY
+    )
       throw new WasiError('ENOTDIR');
     return ref;
   }
@@ -1498,7 +1506,8 @@ export class WasiHost {
   }
 
   private refStat(ref: FdRef): Filestat {
-    const { entry: e, fd, kind, vfs } = ref;
+    const { entry: e, fd, kind } = ref;
+    const vfs = this.refVfs(ref);
     if (e.type === 'dir') return filestatOf(e.path, this.o.fs.stat(e.path));
     if (e.type === 'file') return this.localFilestat(e.file);
     if (vfs?.path) return this.statOrphanable(vfs.path, vfs.size, vfs.orphan, vfs.orphan);
