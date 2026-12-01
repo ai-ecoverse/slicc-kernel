@@ -403,8 +403,16 @@ function wireSpawnSetup(
       kernel: { sys: kernelSys(scoped), call },
       fs: processFs(scoped, init, call, pid),
     });
-    kernelResult(transport, { op: 'spawn-enter', attrs });
-    return { host: view, close: () => void kernelResult(transport, { op: 'spawn-leave' }) };
+    kernelResult(transport, { op: 'spawn-enter', attrs, cwd });
+    return {
+      host: view,
+      directory: (next) =>
+        kernelResult(transport, {
+          op: 'spawn-step',
+          step: { op: 'spawn-directory', ...(next ? { next } : {}) },
+        }) as string,
+      close: () => void kernelResult(transport, { op: 'spawn-leave' }),
+    };
   };
 }
 
