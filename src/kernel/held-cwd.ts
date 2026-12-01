@@ -104,15 +104,17 @@ export class CwdTable {
 
   async check(slot: number): Promise<CwdAnswer> {
     this.checks++;
-    const gen = Atomics.load(this.view, slot);
-    const held = this.held.get(slot);
-    if (!held) return { gen, alive: true };
-    if (!held.dead) {
+    for (;;) {
+      const gen = Atomics.load(this.view, slot);
+      const held = this.held.get(slot);
+      if (!held) return { gen, alive: true };
+      if (held.dead) return { gen, alive: false };
       const ino = await this.inodeOf(held.path).catch(() => null);
+      if (gen !== Atomics.load(this.view, slot)) continue;
       held.dead = ino === null || (held.ino !== undefined && ino !== held.ino);
       held.verified = gen;
+      return held.dead ? { gen, alive: false } : { gen, alive: true, path: held.path };
     }
-    return held.dead ? { gen, alive: false } : { gen, alive: true, path: held.path };
   }
 }
 
