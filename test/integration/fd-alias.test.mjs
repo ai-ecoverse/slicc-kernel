@@ -237,3 +237,47 @@ test('stat and timestamp operations through a slashed alias of a kernel-backed d
   const times = await kernel.run(['stat', '-c', '%X %Y', '/home/cone/d'], { user: 'cone' });
   assert.deepEqual(times, { status: 0, stdout: '3 4\n', stderr: '' });
 });
+
+test('futimens on inherited kernel fds keeps buffered writes and uses the two-NOW permission rule', async (t) => {
+  const { kernel } = await kernelWith(t, 'enforce');
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  await kernel.users.add({ name: 'cone' });
+  const prep = await kernel.run([
+    'bash',
+    '-c',
+    'mkdir /tmp/wdir /tmp/rdir && chmod 777 /tmp/wdir && chmod 555 /tmp/rdir',
+  ]);
+  assert.equal(prep.status, 0, prep.stderr);
+  const probe = [
+    'import ctypes, errno, os',
+    'set_times = ctypes.CDLL(None).__wasi_fd_filestat_set_times',
+    'set_times.argtypes = [ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int]',
+    'for fd, flags in [(42, 2), (42, 10), (43, 10)]:',
+    '    rc = set_times(fd, 0, 0, flags)',
+    '    print(errno.errorcode.get(rc, rc), flush=True)',
+    "os.write(44, b'data')",
+    'os.utime(44, ns=(2000000000, 3000000000))',
+    'os.close(44)',
+    "print(os.stat('written').st_mtime_ns, open('written').read(), flush=True)",
+    "os.unlink('orphan')",
+    'for fd in [45, 46]:',
+    '    try: os.utime(fd, ns=(1000000000, 1000000000)); print(fd, 0)',
+    '    except OSError as e: print(fd, errno.errorcode.get(e.errno, e.errno))',
+  ].join('\n');
+  const parent = [
+    'import os, sys',
+    'entries = [(42, "/tmp/wdir", os.O_RDONLY), (43, "/tmp/rdir", os.O_RDONLY), (44, "written", os.O_WRONLY | os.O_CREAT), (45, "orphan", os.O_RDWR | os.O_CREAT), (46, "/proc/version", os.O_RDONLY)]',
+    'actions = [(os.POSIX_SPAWN_OPEN, fd, path, flags, 0o600) for fd, path, flags in entries]',
+    "child = os.posix_spawnp('python3', ['python3', '-c', sys.argv[1]], os.environ, file_actions=actions)",
+    'sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))',
+  ].join('\n');
+  const result = await kernel.run(['python3', '-c', parent, probe], {
+    user: 'cone',
+    cwd: '/home/cone',
+  });
+  assert.deepEqual(result, {
+    status: 0,
+    stdout: 'EPERM\n0\nEACCES\n3000000000 data\n45 0\n46 0\n',
+    stderr: '',
+  });
+});
