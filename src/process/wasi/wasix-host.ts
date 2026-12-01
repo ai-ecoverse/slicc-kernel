@@ -236,7 +236,12 @@ export class WasixHost {
         return E.SUCCESS;
       },
       chdir: (ptr: number, len: number) => {
-        host.fds.chdir(host.enterPath(host.workingDir(), this.str(ptr, len)));
+        const entered = host.enterPath(host.workingDir(), this.str(ptr, len));
+        try {
+          host.fds.chdir(entered.path);
+        } finally {
+          if (entered.fd !== undefined) host.o.kernel.sys.close(entered.fd);
+        }
       },
     };
   }

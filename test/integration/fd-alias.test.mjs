@@ -258,8 +258,8 @@ test('a WASIX program reaches through its own directory descriptor N with a trai
       'lstat file ENOTDIR',
       'chmod d None',
       'mode d 0o750',
-      "utime alias ['d']",
-      "utime fd ['d']",
+      "utime alias ['old']",
+      "utime fd ['old']",
     ],
     r.stderr
   );

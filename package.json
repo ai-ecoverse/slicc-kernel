@@ -74,7 +74,7 @@
   },
   "devDependencies": {
     "@ai-ecoverse/py-numpy": "2.5.4-5",
-    "@ai-ecoverse/slicc-cdp": "2.7.0",
+    "@ai-ecoverse/slicc-cdp": "2.8.0",
     "@ai-ecoverse/slicc-scrub": "1.1.1",
     "@ai-ecoverse/slicc-shared-web": "3.1.0",
     "@ai-ecoverse/wasi-cargo": "0.99.0-6",
@@ -102,7 +102,7 @@
     "esbuild": "0.28.2",
     "fake-indexeddb": "6.2.8",
     "lefthook": "2.2.2",
-    "monocart-coverage-reports": "3.2.1",
+    "monocart-coverage-reports": "3.3.0",
     "pg-gateway": "0.3.0-beta.4",
     "semantic-release": "26.0.1",
     "typescript": "7.0.2",

@@ -10,6 +10,7 @@ import {
   OpenFile,
   sinkFile,
 } from './fd-table.ts';
+import type { HeldDirectory } from './held-cwd.ts';
 import type { ForkState } from './protocol.ts';
 
 export type ChildStdio =
@@ -39,6 +40,7 @@ export interface ChildSpawnRequest {
   env: Record<string, string>;
   cwd: string;
   chdir?: true;
+  directory?: HeldDirectory;
 
   pgid?: number;
 
