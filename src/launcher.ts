@@ -4825,7 +4825,7 @@ export class Launcher {
 
   private processView(fs: KernelFs, nodes: VfsNodes, unlinked: UnlinkedKeeper): KernelFs {
     const kept = keepingOpen(fs, nodes, (path) => this.changes.publish(path));
-    return this.textBusy.view(this.swaps.wrap(unlinked.wrap(kept)));
+    return this.textBusy.view(this.swaps.wrap(unlinked.wrap(kept, (p) => nodes.entryKey(p))));
   }
 
   private async starting(

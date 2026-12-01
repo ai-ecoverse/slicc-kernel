@@ -160,21 +160,9 @@ function devKernel(ctx: EmContext) {
 
 const PTMX = '/dev/ptmx';
 
-function ptmxStat(): SyncFsBridgeStat {
-  return {
-    isFile: false,
-    isDirectory: false,
-    size: 0,
-    mode: S_IFCHR | 0o666,
-    mtimeMs: Date.now(),
-    uid: 0,
-    gid: 0,
-  };
-}
-
 function bridgeStat(ctx: EmContext, path: string, follow: boolean, flush = true): SyncFsBridgeStat {
   const fs = ctx.host.o.fs;
-  if (path === PTMX && ctx.sys.openPty) return ptmxStat();
+  if (path === PTMX && ctx.sys.openPty) return devSync(devKernel(ctx), devStat(PTMX, true));
   if (inDev(path)) {
     try {
       return devSync(devKernel(ctx), devStat(path, follow));
@@ -249,24 +237,24 @@ export function pathStat(ctx: EmContext, path: string, follow: boolean): EmStat 
 function kernelFdStat(ctx: EmContext, fd: number, kind: string): EmStat {
   if (kind === 'file') {
     const st = ctx.call({ op: 'fd-vfs-stat', fd, full: true }) as {
-      path?: string;
+      path: string;
       size: number;
       stat?: SyncFsBridgeStat;
+      times?: Pick<SyncFsBridgeStat, 'atimeMs' | 'mtimeMs' | 'ctimeMs'>;
+      orphan?: true;
     };
-    const path = st.path ?? `/proc/self/fd/${fd}`;
-    const base = st.stat ?? { isFile: true, isDirectory: false, size: st.size };
-    return emStat(ctx, path, base, st.size);
+    const base = st.stat ?? { isDirectory: false, isFile: true, size: st.size };
+    return emStat(ctx, st.path, { ...base, ...st.times, ...(st.orphan && { nlink: 0 }) }, st.size);
   }
-  if (kind === 'tty' || kind === 'device') {
+  if (kind === 'tty' || kind === 'device' || kind === 'stream') {
     return emStat(ctx, fdTarget(ctx, fd), devSync(devKernel(ctx), devFdStat(fd)));
   }
-  const type = kind === 'socket' ? S_IFSOCK : kind === 'stream' ? S_IFIFO : S_IFCHR;
+  const type = kind === 'socket' ? S_IFSOCK : S_IFCHR;
   const now = Date.now();
   return emStat(ctx, `pipe:${fd}`, {
     isFile: false,
     isDirectory: false,
     ...(type === S_IFSOCK ? { isSocket: true } : {}),
-    ...(type === S_IFIFO ? { isFifo: true } : {}),
     size: 0,
     mode: type | 0o600,
     mtimeMs: now,

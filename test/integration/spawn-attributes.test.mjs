@@ -104,10 +104,11 @@ test('an attribute spawn searches its supplied PATH from the action cwd, even fo
   assert.deepEqual(await run(0, 'bin', 'path-only'), { status: 44, stdout: '', stderr: '' });
 });
 
-test('proc_spawn3 and posix_spawn1 report the same open-action errors', async () => {
+test('proc_spawn3 and posix_spawn1 report the same open-action results', async () => {
   const setup = await kernel.run(['bash', '-c', 'ln -s /tmp/attr-loop /tmp/attr-loop']);
   assert.equal(setup.status, 0, setup.stderr);
   for (const [path, oflags, errno] of [
+    ['/dev/null', 0, 0],
     ['/tmp/report.py', 0, 0],
     ['/tmp/report.py', 2, 54],
     ['/tmp', 8, 31],
