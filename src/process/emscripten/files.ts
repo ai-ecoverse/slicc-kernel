@@ -845,6 +845,7 @@ function linkPath(ctx: EmContext, from: string, to: string, follow: boolean): vo
     fs.link(from, to, follow);
   } catch (err) {
     if ((err as { code?: unknown }).code !== 'EPERM' || linkable(ctx, source)) throw err;
+    if (fs.lstat(source).isDirectory) throw err;
     throw new EmError(EM.MLINK);
   }
   fds.linked(from, to);
@@ -872,6 +873,19 @@ function truncateFd(ctx: EmContext, fd: number, size: number): void {
     return;
   }
   throw new EmError(EM.INVAL);
+}
+
+function truncatePath(ctx: EmContext, path: string, size: number): void {
+  const st = bridgeStat(ctx, path, true);
+  if (st.isDirectory) throw new EmError(EM.ISDIR);
+  if (!st.isFile) throw new EmError(EM.INVAL);
+  const fd = openPath(ctx, path, O_WRONLY, 0);
+  try {
+    if (!Number.isSafeInteger(size)) throw new EmError(EM.FBIG);
+    truncateFd(ctx, fd, size);
+  } finally {
+    ctx.host.fds.close(fd);
+  }
 }
 
 function syncFd(ctx: EmContext, fd: number): void {
@@ -970,6 +984,10 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
         flags: 2,
         namelen: 255,
       });
+    }),
+    __syscall_truncate64: negated((p: number, length: bigint) => {
+      if (length < 0n) return -EM.INVAL;
+      truncatePath(ctx, at(AT_FDCWD, p), Number(length));
     }),
     __syscall_ftruncate64: negated((fd: number, length: bigint) => {
       const size = Number(length);

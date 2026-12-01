@@ -1,0 +1,13 @@
+{
+  "name": "pathtrunc",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "pathtrunc": {
+        "glue": "bin/pathtrunc",
+        "wasm": "bin/pathtrunc.wasm"
+      }
+    }
+  }
+}

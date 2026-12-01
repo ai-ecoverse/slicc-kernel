@@ -50,6 +50,7 @@ import {
   type KernelImports,
   kernelAccess,
   kernelLink,
+  kernelTruncate,
   kernelUmask,
   kernelUname,
   linuxDevices,
@@ -458,6 +459,7 @@ const GLUE_TRAILER = [
   "  umask: typeof ___syscall_umask === 'function' ? ___syscall_umask : undefined,",
   "  faccessat: typeof ___syscall_faccessat === 'function' ? ___syscall_faccessat : undefined,",
   "  linkat: typeof ___syscall_linkat === 'function' ? ___syscall_linkat : undefined,",
+  "  truncate64: typeof ___syscall_truncate64 === 'function' ? ___syscall_truncate64 : undefined,",
   "  symlinkat: typeof ___syscall_symlinkat === 'function' ? ___syscall_symlinkat : undefined,",
   "  uname: typeof ___syscall_uname === 'function' ? ___syscall_uname : undefined,",
   "  utimensat: typeof ___syscall_utimensat === 'function' ? ___syscall_utimensat : undefined,",
@@ -630,6 +632,7 @@ function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: Wrap
   kernelAccess(imports, fsOf, memory, kernelGlue);
   goneCwdGetcwd(imports, fsOf, kernelGlue);
   kernelLink(imports, fsOf, memory, kernelGlue);
+  kernelTruncate(imports, fsOf, memory, kernelGlue);
   devCreations(imports, fsOf, memory, kernelGlue);
   kernelUname(imports, initHostname(init), memory, kernelGlue);
   wrapImport(
