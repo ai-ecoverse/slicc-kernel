@@ -433,11 +433,28 @@ export function normalize(path: string): string {
   return `/${out.join('/')}`;
 }
 
+export function slashed(path: string): boolean {
+  return /\/\.?$/.test(path);
+}
+
+export function dirOf(raw: string): string {
+  const parts = raw.split('/');
+  while (parts.length > 1 && parts.at(-1) === '') parts.pop();
+  const last = parts.at(-1);
+  const dir = (last === '.' || last === '..' ? parts : parts.slice(0, -1)).join('/');
+  return `${dir || (raw.startsWith('/') ? '' : '.')}/`;
+}
+
+export type SearchKind = 'access' | 'eaccess';
+
 const MAX_LINKS = 40;
+export const X_OK = 1;
 
 export function physical(
-  fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'access' | 'links'>,
-  path: string
+  fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'access' | 'links' | 'owners'>,
+  path: string,
+  every = false,
+  kind: SearchKind = 'eaccess'
 ): string {
   let done: string[] = [];
   let todo = path.split('/').filter((part) => part !== '' && part !== '.');
@@ -445,10 +462,11 @@ export function physical(
   while (todo.length > 0) {
     const part = todo.shift() as string;
     if (part === '..') {
+      if (fs.owners && done.length > 0) fs.access?.(`/${done.join('/')}`, X_OK, kind);
       done.pop();
       continue;
     }
-    if (!todo.includes('..')) {
+    if (!every && !todo.includes('..')) {
       done.push(part);
       continue;
     }

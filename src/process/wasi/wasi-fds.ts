@@ -27,6 +27,7 @@ import {
   normalize,
   physical,
   realOf,
+  type SearchKind,
   type WasiEntry,
   WasiError,
 } from './wasi-files.ts';
@@ -802,16 +803,18 @@ export class WasiFds {
     return this.held !== undefined && this.cwdEntry(dir) && !this.held.alive(dir.path);
   }
 
-  resolve(dirfd: number, path: string): string {
+  resolve(dirfd: number, path: string, kind?: SearchKind): string {
     if (path === '') throw new WasiError('ENOENT');
-    if (path.startsWith('/')) return this.joined(path);
+    if (path.startsWith('/')) return this.joined(path, kind);
     const dir = this.dir(dirfd);
     if (path.split('/')[0] !== '..' && this.goneCwd(dir)) throw new WasiError('ENOENT');
-    return this.joined(`${dir.path}/${path}`);
+    return this.joined(`${dir.path}/${path}`, kind);
   }
 
-  private joined(joined: string): string {
-    return joined.split('/').includes('..') ? physical(this.fs, joined) : normalize(joined);
+  private joined(joined: string, kind?: SearchKind): string {
+    return joined.split('/').includes('..')
+      ? physical(this.fs, joined, false, kind)
+      : normalize(joined);
   }
 
   private openKernelDevice(
