@@ -546,6 +546,48 @@ test(
   }
 );
 
+for (const users of ['off', 'enforce']) {
+  test(
+    `a removed WASIX directory fd retains its stat and empty listing, users ${users}`,
+    TIMEOUT,
+    async (t) => {
+      const kernel = await createNodeKernel({ users });
+      t.after(() => kernel.terminate());
+      await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+      const probe = [
+        'import errno, os, stat',
+        "os.mkdir('held')",
+        "fd = os.open('held', os.O_DIRECTORY | os.O_RDONLY)",
+        'dup = os.dup(fd)',
+        'old = os.fstat(fd).st_ino',
+        "os.rmdir('held')",
+        "os.mkdir('held')",
+        "open('held/new', 'w').close()",
+        "a = f'/proc/self/fd/{fd}'",
+        "print('stat', os.fstat(fd).st_ino == old, os.fstat(fd).st_nlink, os.stat(a + '/').st_ino == old, flush=True)",
+        "print('list', sorted(os.listdir(dup)), flush=True)",
+        "try: os.open('child', os.O_CREAT | os.O_WRONLY, dir_fd=fd)",
+        "except OSError as e: print('open', errno.errorcode[e.errno], flush=True)",
+        'os.fchmod(dup, 0o701)',
+        'os.utime(fd, ns=(3000000000, 4000000000))',
+        "print('meta', oct(stat.S_IMODE(os.fstat(fd).st_mode)), os.fstat(dup).st_mtime_ns, flush=True)",
+        "print('new', sorted(os.listdir('held')), stat.S_IMODE(os.stat('held').st_mode) != 0o701, flush=True)",
+        "os.rename('held','replacement')",
+        "print('link', os.readlink(a).endswith('/held (deleted)'), flush=True)",
+      ].join('\n');
+      if (users === 'enforce') await kernel.users.add({ name: 'cone' });
+      const opts = users === 'off' ? { cwd: '/tmp' } : { cwd: '/home/cone', user: 'cone' };
+      const r = await kernel.run(['python3', '-c', probe], opts);
+      assert.deepEqual(r, {
+        status: 0,
+        stdout:
+          "stat True 0 True\nlist []\nopen ENOENT\nmeta 0o701 4000000000\nnew ['new'] True\nlink True\n",
+        stderr: '',
+      });
+    }
+  );
+}
+
 const DIRECTORY_FD = [
   'import os, stat',
   'flags = os.O_RDONLY | os.O_DIRECTORY',
