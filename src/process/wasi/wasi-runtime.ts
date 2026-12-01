@@ -25,7 +25,7 @@ import { identify, kernelSys } from '../process-runtime.ts';
 import { SignalGate, type SignalHooks } from '../process-signals.ts';
 import { rawStack } from '../raw-stack.ts';
 import { dylinkInfo } from './dylink.ts';
-import { cachingBridge } from './wasi-files.ts';
+import { cachingBridge, realFile } from './wasi-files.ts';
 import type { Futexes } from './wasi-futex.ts';
 import { WasiExit, type WasiFunction, WasiHost, type WasiHostOptions } from './wasi-host.ts';
 import {
@@ -574,7 +574,7 @@ function exportedTable(instance: WebAssembly.Instance): WebAssembly.Table | unde
   return table instanceof WebAssembly.Table ? table : undefined;
 }
 
-function linkerHost(host: WasiHost, imports: () => WebAssembly.Imports): LinkerHost {
+export function linkerHost(host: WasiHost, imports: () => WebAssembly.Imports): LinkerHost {
   return {
     read: (path) => {
       try {
@@ -588,6 +588,7 @@ function linkerHost(host: WasiHost, imports: () => WebAssembly.Imports): LinkerH
       return rest;
     },
     real: (path) => physicalPath(host.o.fs, path),
+    resolve: (path) => realFile(host.o.fs, path),
   };
 }
 
