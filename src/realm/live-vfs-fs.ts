@@ -635,8 +635,8 @@ function checkResize(
   stream: LiveFsStream | null | undefined,
   statOf: (node: LiveFsNode) => SyncFsBridgeStat
 ): void {
-  if (stream && ((stream.flags & 3) === 0 || stream.flags & O_PATH))
-    throw new Fs.ErrnoError(wasiErrno('EINVAL'));
+  if (stream && stream.flags & O_PATH) throw new Fs.ErrnoError(wasiErrno('EBADF'));
+  if (stream && (stream.flags & 3) === 0) throw new Fs.ErrnoError(wasiErrno('EINVAL'));
   const bridge = node.mount.opts.bridge;
   if (node.live.orphan) {
     if (!stream && bridge.owners) throw new Fs.ErrnoError(wasiErrno('ENOENT'));
@@ -1817,6 +1817,7 @@ export function linkLive(Fs: LiveLinkFs, from: string, to: string, follow: boole
   } catch (err) {
     const refused = toErrno(Fs, err) as Error & { errno: number };
     if (refused.errno !== wasiErrno('EPERM') || linkable(bridge, path)) throw refused;
+    if (Fs.isDir(source.mode)) throw refused;
     throw new Fs.ErrnoError(wasiErrno('EMLINK'));
   }
   source.live.stat = undefined;

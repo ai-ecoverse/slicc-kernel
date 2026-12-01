@@ -8,7 +8,7 @@ import { wasixEpollImports } from './wasix-epoll.ts';
 import { callDynamic } from './wasix-ffi.ts';
 import type { AsyncifyDriver } from './wasix-fork.ts';
 import { DlError, type WasixLinker } from './wasix-linker.ts';
-import { type SpawnFdOp, WasixProcess } from './wasix-process.ts';
+import { ACTION_PATH_MAX, type SpawnFdOp, WasixProcess } from './wasix-process.ts';
 import { wasixSocketImports } from './wasix-sockets.ts';
 import { valueTypes } from './wasix-trampoline.ts';
 import { FuncTypes } from './wasm-functypes.ts';
@@ -121,11 +121,13 @@ export class WasixHost {
       const p = ptr + i * SPAWN_OP_SIZE;
       const cmd = SPAWN_OPS[v.getUint8(p)];
       if (!cmd) throw new WasiError('EINVAL');
+      const pathLength = v.getUint32(p + 16, true);
       return {
         cmd,
         fd: v.getUint32(p + 4, true),
         srcFd: v.getUint32(p + 8, true),
-        path: this.str(v.getUint32(p + 12, true), v.getUint32(p + 16, true)),
+        pathLength,
+        path: pathLength < ACTION_PATH_MAX ? this.str(v.getUint32(p + 12, true), pathLength) : '',
         oflags: v.getUint16(p + 24, true),
         rightsWrite: (v.getBigUint64(p + 32, true) & RIGHTS_FD_WRITE) !== 0n,
         append: (v.getUint16(p + 48, true) & FDFLAGS.APPEND) !== 0,

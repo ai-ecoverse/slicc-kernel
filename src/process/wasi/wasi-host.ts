@@ -429,7 +429,8 @@ export class WasiHost {
 
   enterPath(cwd: string, raw: string): SpawnDirectory {
     if (!raw) throw new WasiError('ENOENT');
-    const path = this.fds.resolve(3, raw.startsWith('/') ? raw : `${cwd}/${raw}`);
+    const joined = raw.startsWith('/') ? raw : `${cwd}/${raw}`;
+    const path = this.actionPath(joined);
     const alias = this.fdAlias(path);
     if (alias) {
       try {
@@ -456,6 +457,45 @@ export class WasiHost {
     const path = e.type === 'kernel' && this.fds.kind(fd, e) === 'file' && this.kernelStat(fd).path;
     if (!path) throw new WasiError('ENOTDIR');
     return this.searchDirectory(path);
+  }
+
+  private actionPath(joined: string, create = false, exclusive = false): string {
+    if (!joined.split('/').includes('..')) return this.fds.resolve(3, joined);
+    return physical(
+      this.o.fs,
+      joined,
+      true,
+      'eaccess',
+      (rest) =>
+        this.fdAlias(rest) !== undefined ||
+        this.synthetic(rest) ||
+        (kernelDev(rest) && this.devChar(rest, true)),
+      exclusive ? 'entry' : create ? 'create' : 'follow'
+    );
+  }
+
+  spawnOpenPath(raw: string, oflags: number, write: boolean): string {
+    const create = (oflags & OFLAGS.CREAT) !== 0;
+    const exclusive = create && (oflags & OFLAGS.EXCL) !== 0;
+    const directory = (oflags & OFLAGS.DIRECTORY) !== 0;
+    if (create && directory) throw new WasiError('EINVAL');
+    if (create && (dotted(raw) || slashed(raw))) {
+      const dir = dirOf(raw);
+      return this.createsIn(this.looked(this.actionPath(dir), dir), exclusive && dotted(raw));
+    }
+    const path = this.looked(this.actionPath(raw, create, exclusive), raw);
+    let kind: number;
+    try {
+      kind = this.pathFilestat(path, exclusive ? 0 : LOOKUP_SYMLINK_FOLLOW).filetype;
+    } catch (e) {
+      if (!create || (e as { code?: string }).code !== 'ENOENT') throw e;
+      return path;
+    }
+    if (exclusive) throw new WasiError('EEXIST');
+    if (directory && kind !== FILETYPE.DIRECTORY) throw new WasiError('ENOTDIR');
+    if (kind === FILETYPE.DIRECTORY && (create || write || oflags & OFLAGS.TRUNC))
+      throw new WasiError('EISDIR');
+    return path;
   }
 
   private searchDirectory(path: string): SpawnDirectory {
@@ -1893,9 +1933,12 @@ export class WasiHost {
     const e = ref.entry;
     if (e.type === 'file') e.file.flush();
     if (e.type === 'file' || e.type === 'dir') this.setTimes(this.refPath(ref), atim, mtim, flags);
-    else if (this.serialFd(ref)) {
+    else if (ref.kind === 'file' || this.serialFd(ref)) {
+      if ((flags & TIMES) === 0) return;
+      const { sys } = this.o.kernel;
+      if (!sys.fdUtimes) throw new WasiError('ENOSYS');
       const { atimeMs, mtimeMs, now } = timesChange(atim, mtim, flags);
-      this.o.kernel.sys.fdUtimes?.(ref.fd, atimeMs, mtimeMs, now);
+      sys.fdUtimes(ref.fd, atimeMs, mtimeMs, now && atimeMs !== null && mtimeMs !== null);
     }
   }
 
