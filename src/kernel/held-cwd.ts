@@ -14,6 +14,7 @@ export interface CwdAnswer {
   gen: number;
   alive: boolean;
   slot?: number;
+  path?: string;
 }
 
 interface Held {
@@ -73,6 +74,11 @@ export class CwdTable {
     this.free.push(slot as number);
   }
 
+  pathOf(slot: number | undefined): string | undefined {
+    const held = slot === undefined ? undefined : this.held.get(slot);
+    return held && !held.dead ? held.path : undefined;
+  }
+
   stateOf(slot: number): { seen: number; dead: boolean } {
     const held = this.held.get(slot);
     return { seen: held?.verified ?? Atomics.load(this.view, slot), dead: held?.dead === true };
@@ -88,6 +94,14 @@ export class CwdTable {
     }
   }
 
+  renamed(from: string, to: string): void {
+    for (const [slot, held] of this.held) {
+      if (held.dead || !under(held.path, from)) continue;
+      held.path = to + held.path.slice(from.length);
+      Atomics.add(this.view, slot, 1);
+    }
+  }
+
   async check(slot: number): Promise<CwdAnswer> {
     this.checks++;
     const gen = Atomics.load(this.view, slot);
@@ -98,7 +112,7 @@ export class CwdTable {
       held.dead = ino === null || (held.ino !== undefined && ino !== held.ino);
       held.verified = gen;
     }
-    return { gen, alive: !held.dead };
+    return held.dead ? { gen, alive: false } : { gen, alive: true, path: held.path };
   }
 }
 
@@ -136,9 +150,14 @@ export class HeldCwd {
   private follow(): boolean {
     const answer = this.ask();
     if (answer.slot !== undefined) this.slot = answer.slot;
+    if (answer.path !== undefined) this.at = answer.path;
     this.seen = answer.gen;
     this.dead = !answer.alive;
     return answer.alive;
+  }
+
+  get path(): string | undefined {
+    return this.at;
   }
 
   alive(path?: string): boolean {

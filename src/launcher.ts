@@ -3242,6 +3242,11 @@ export class Launcher {
     return this.sudoer.check(this.credOf(pid), call);
   }
 
+  private childCwd(req: Pick<ChildSpawnRequest, 'chdir' | 'cwd'>, ppid: number): string {
+    if (req.chdir) return req.cwd;
+    return this.cwds.pathOf(this.cwdSlots.get(ppid)) ?? req.cwd;
+  }
+
   private spawner(ppid: number, report: (message: string) => void): ChildSpawner {
     return async (req, fds, grant) => {
       const booked = this.takeTicket(req);
@@ -3281,7 +3286,7 @@ export class Launcher {
       const handle = await this.launch(again, {
         ...pin,
         ...(deciding ? { decided: deciding.promise } : {}),
-        cwd: req.cwd,
+        cwd: this.childCwd(req, ppid),
         cwdFrom: inheritedCwd(req.chdir, this.cwdSlots.get(ppid)),
         ...redeemed,
         fds,
@@ -4384,6 +4389,11 @@ export class Launcher {
 
   private moved(from: string, to: string, source?: VfsNodes): void {
     this.renameLog.add(from, to);
+    this.cwds.renamed(from, to);
+    for (const [pid, at] of this.cwdPaths) {
+      if (at === from || at.startsWith(`${from}/`))
+        this.cwdPaths.set(pid, to + at.slice(from.length));
+    }
     for (const holds of this.held) holds.renamed(from, to);
     this.textBusy.renamed(from, to);
     if (source) return;

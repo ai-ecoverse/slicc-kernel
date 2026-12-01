@@ -37,8 +37,9 @@ const fixture = new URL('fixtures/heldcwd/', import.meta.url);
 const REPLACEMENTS = [
   ['rm -r d; mv n d', 'mkdir /t/n && touch /t/n/x && rm -r /t/d && mv /t/n /t/d'],
   ['rm -r d; mkdir d', 'rm -r /t/d && mkdir /t/d && touch /t/d/x'],
-  ['mv d away; mv n d', 'mkdir /t/n && touch /t/n/x && mv /t/d /t/away && mv /t/n /t/d'],
 ];
+
+const RENAMED = 'mkdir /t/n && touch /t/n/x && mv /t/d /t/away && mv /t/n /t/d';
 
 const held = (replace) =>
   [
@@ -67,15 +68,34 @@ for (const [name, replace] of REPLACEMENTS) {
         );
       }
       const r = await sh(held(replace));
-      const parent = name.startsWith('mv d away') ? '[away,d,n,s]' : '[d,s]';
       assert.equal(
         r.stdout,
-        `before [old]\nafter error entity not found\ncreate NotFound\nstat NotFound\nparent ${parent.replace(',n,', ',')}\n`,
+        'before [old]\nafter error entity not found\ncreate NotFound\nstat NotFound\nparent [d,s]\n',
         r.stderr
       );
     }
   );
 }
+
+test(
+  'a wasip1 program whose cwd is renamed by "mv d away; mv n d" follows it to away, as on Linux: . lists it, a relative create lands there, and .. lists the parent (#1988)',
+  TIMEOUT,
+  async (t) => {
+    const { sh, kernel } = await booted(t);
+    for (const file of ['package.json', 'bin/heldcwd.wasm']) {
+      await kernel.writeFile(
+        `/node_modules/heldcwd/${file}`,
+        await readFile(new URL(file, fixture))
+      );
+    }
+    const r = await sh(held(RENAMED));
+    assert.equal(
+      r.stdout,
+      'before [old]\nafter [old]\ncreate ok\nstat NotFound\nparent [away,d,s]\n',
+      r.stderr
+    );
+  }
+);
 
 test(
   'a wasip1 program making relative lookups in a held cwd with no directory changes asks the kernel nothing about the cwd, and once after one (#1164)',
@@ -139,6 +159,16 @@ for (const [name, replace] of REPLACEMENTS) {
   );
 }
 
+test(
+  'bash, its children and a subshell in a cwd renamed by "mv d away; mv n d" follow it to away, as on Linux: ls and a glob see it, a create lands there, pwd is /t/away, and cd .. still reaches the new d (#1988)',
+  TIMEOUT,
+  async (t) => {
+    const { sh } = await booted(t);
+    const r = await sh(SHELL(RENAMED));
+    assert.equal(r.stdout, 'ls=0\n*\ntouch=0\nsub made\n/t/away\npwd=0\nx\n', r.stderr);
+  }
+);
+
 const JSPROG = `export default async function main(ctx) {
   const dec = new TextDecoder();
   const tried = async (f) => {
@@ -161,7 +191,7 @@ const JSPROG = `export default async function main(ctx) {
 `;
 
 test(
-  'a JS program whose cwd is replaced keeps the removed directory: readdir and a relative write are ENOENT, and ../d reaches the new one (#1164)',
+  'a JS program whose cwd is replaced keeps the removed directory: readdir and a relative write are ENOENT, and ../d reaches the new one (#1164); one whose cwd is renamed away follows it (#1988)',
   TIMEOUT,
   async (t) => {
     const { sh, kernel } = await booted(t);
@@ -187,6 +217,25 @@ test(
       ].join('\n')
     );
     assert.equal(r.stdout, 'before ["old"]\nafter ENOENT\nwrite ENOENT\nparent ["x"]\n', r.stderr);
+    const moved = await sh(
+      [
+        'rm -rf /t; mkdir -p /t/d /t/s && touch /t/d/old',
+        'cd /t/d',
+        '{ until [ -e /t/s/go ]; do sleep 0.05; done; } | jsheld > /t/s/out &',
+        'p=$!',
+        'cd /',
+        'n=0; until [ -e /t/s/ready ] || [ $n -ge 2400 ]; do sleep 0.05; n=$((n+1)); done',
+        `${RENAMED} && touch /t/s/go`,
+        'wait $p',
+        'cat /t/s/out',
+        'ls /t/away',
+      ].join('\n')
+    );
+    assert.equal(
+      moved.stdout,
+      'before ["old"]\nafter ["old"]\nwrite undefined\nparent ["x"]\nmade\nold\n',
+      moved.stderr
+    );
   }
 );
 
@@ -267,15 +316,94 @@ for (const [name, replace] of REPLACEMENTS) {
       for (const file of ['package.json', 'bin/cwdfd.wasm', 'bin/cwdfd-old.wasm']) {
         await kernel.writeFile(`/node_modules/cwdfd/${file}`, await readFile(new URL(file, cwdfd)));
       }
-      const parent = name.startsWith('mv d away') ? '[away,d,s]' : '[d,s]';
       const r = await sh(heldWasix('cwdfd', replace));
       assert.equal(
         r.stdout,
-        `before [old]\ngetcwd /t/d\nafter error No such file or directory\ncreate ENOENT\nstat ENOENT\ngetcwd ENOENT\nchdir ok\nthen /t\nparent ${parent}\n`,
+        'before [old]\ngetcwd /t/d\nafter error No such file or directory\ncreate ENOENT\nstat ENOENT\ngetcwd ENOENT\nchdir ok\nthen /t\nparent [d,s]\n',
         r.stderr
       );
       const old = await sh(heldWasix('cwdfd-old', replace));
       assert.match(old.stdout, /\ngetcwd \/t\/d\nchdir ok\nthen \/t\n/, old.stderr);
+    }
+  );
+}
+
+test(
+  'a WASIX program built on wasix-sysroot -41 whose cwd is renamed by "mv d away; mv n d" follows it to away, as on Linux: listing . and a relative create work there, getcwd is /t/away, and chdir("..") reaches the parent, with an older libc too (#1988)',
+  TIMEOUT,
+  async (t) => {
+    const { sh, kernel } = await booted(t);
+    for (const file of ['package.json', 'bin/cwdfd.wasm', 'bin/cwdfd-old.wasm']) {
+      await kernel.writeFile(`/node_modules/cwdfd/${file}`, await readFile(new URL(file, cwdfd)));
+    }
+    const followed =
+      'before [old]\ngetcwd /t/d\nafter [old]\ncreate ok\nstat ENOENT\ngetcwd /t/away\nchdir ok\nthen /t\nparent [away,d,s]\n';
+    for (const command of ['cwdfd', 'cwdfd-old']) {
+      const r = await sh(heldWasix(command, RENAMED));
+      assert.equal(r.stdout, followed, `${command}: ${r.stderr}`);
+    }
+  }
+);
+
+const RELINKED = [
+  'import errno, os',
+  'def t(label, fn):',
+  '    try:',
+  '        print(label, fn(), flush=True)',
+  '    except OSError as e:',
+  '        print(label, errno.errorcode.get(e.errno, e.errno), flush=True)',
+  'def read(p):',
+  '    with open(p) as f:',
+  '        return f.read().strip()',
+  'def check(tag):',
+  "    t(tag + ' getcwd', os.getcwd)",
+  "    t(tag + ' x', lambda: read('x'))",
+  "    t(tag + ' ../m', lambda: read('../m'))",
+  "    t(tag + ' listdir', lambda: sorted(os.listdir('.')))",
+  "os.chdir('/w/d')",
+  "os.rename('/w/d', '/w/held')",
+  "os.symlink('/v/sub', '/w/d')",
+  "check('own')",
+  "os.chdir('/w/e')",
+  "pid = os.posix_spawn('/bin/sh', ['sh', '-c', 'mv /w/e /w/away && ln -s /v/sub /w/e'], dict(os.environ))",
+  'os.waitpid(pid, 0)',
+  "check('other')",
+].join('\n');
+
+const SETUP =
+  'rm -rf /w /v; mkdir -p /w/d /w/e /v/sub && echo held-x > /w/d/x && echo held-x > /w/e/x && echo w-m > /w/m && echo v-m > /v/m && echo v-x > /v/sub/x';
+
+const SHELL_RELINKED =
+  'cd /w/d && mv /w/d /w/held && ln -s /v/sub /w/d && cat x; cat ../m; /bin/pwd; cd /w/e && (cd / && mv /w/e /w/away && ln -s /v/sub /w/e) && cat x; cat ../m; /bin/pwd';
+
+for (const options of [{ users: 'off' }, { users: 'enforce' }, { emscripten: 'kernel' }]) {
+  test(
+    `a cwd renamed away and its old name made a symlink elsewhere is still the renamed directory, as on Linux: a relative name and .. resolve from it in a WASIX program and in bash, whether the program or another process renamed it, ${JSON.stringify(options)} (#1988)`,
+    TIMEOUT,
+    async (t) => {
+      const kernel = await createNodeKernel(options);
+      t.after(() => kernel.terminate());
+      for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+      await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+      await kernel.run(['bash', '-c', SETUP], { cwd: '/' });
+      const py = await kernel.run(['python3', '-c', RELINKED], { cwd: '/' });
+      assert.deepEqual(
+        py.stdout.trim().split('\n'),
+        [
+          'own getcwd /w/held',
+          'own x held-x',
+          'own ../m w-m',
+          "own listdir ['x']",
+          'other getcwd /w/away',
+          'other x held-x',
+          'other ../m w-m',
+          "other listdir ['x']",
+        ],
+        py.stderr
+      );
+      await kernel.run(['bash', '-c', SETUP], { cwd: '/' });
+      const sh = await kernel.run(['bash', '-c', SHELL_RELINKED], { cwd: '/' });
+      assert.equal(sh.stdout, 'held-x\nw-m\n/w/held\nheld-x\nw-m\n/w/away\n', sh.stderr);
     }
   );
 }
