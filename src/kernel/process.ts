@@ -943,7 +943,7 @@ export class WasmProcess {
       return this.children.spawnPrepared({
         ...spawned,
         ...(req.resetIds ? { resetIds: true } : {}),
-        searchPath: actions.path,
+        ...(req.search === false ? {} : { searchPath: actions.path }),
         prepare: (fds, cred) => this.prepareActions(fds, cred, cwd, actions),
       });
     }

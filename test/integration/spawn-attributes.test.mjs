@@ -86,6 +86,27 @@ test('spawn attributes select the process group, session and signal mask and rej
   assert.equal(await spawn(2 | 128), 'errno 63');
 });
 
+test('an attribute spawn searches its supplied PATH from the action cwd, even for a catalog name', async () => {
+  const cwd = '/tmp/attr-path';
+  for (const [name, text] of [
+    ['true', 'cwd'],
+    ['bin/true', 'bin'],
+    ['bin/path-only', 'found'],
+  ]) {
+    await kernel.writeFile(`${cwd}/${name}`, `#!/bin/sh\necho ${text}\n`, { mode: 0o755 });
+  }
+  const run = (search, path, name) =>
+    kernel.run(['/tmp/spawnattrs.wasm', 'path', String(search), cwd, path, name], { cwd: '/' });
+  assert.deepEqual(await run(1, 'bin:/usr/bin', 'true'), {
+    status: 0,
+    stdout: 'bin\n',
+    stderr: '',
+  });
+  assert.deepEqual(await run(1, '', 'true'), { status: 0, stdout: 'cwd\n', stderr: '' });
+  assert.deepEqual(await run(1, 'bin', 'path-only'), { status: 0, stdout: 'found\n', stderr: '' });
+  assert.deepEqual(await run(0, 'bin', 'path-only'), { status: 44, stdout: '', stderr: '' });
+});
+
 test('a stock posix_spawn resets only the signal dispositions requested by SETSIGDEF', async () => {
   const program = [
     'import os, signal',

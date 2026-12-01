@@ -1875,12 +1875,16 @@ export class Launcher {
     ctx: { ppid: number; cred: Readonly<Cred>; scope: string }
   ): Promise<Planned> {
     const bare = !req.file.includes('/') && !COMMAND.test(req.file);
-    if (bare && req.search !== false && !(await this.commandAt(req.file, ctx.scope))) {
+    const searched = bare && req.search !== false;
+    if (
+      searched &&
+      (req.searchPath !== undefined || !(await this.commandAt(req.file, ctx.scope)))
+    ) {
       const found = await this.onPath(req, ctx);
       if (found) return found;
       throw new SpawnError('ENOENT');
     }
-    return this.planOne(req, ctx, bare && req.search !== false);
+    return this.planOne(req, ctx, searched);
   }
 
   private async onPath(

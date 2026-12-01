@@ -36,6 +36,18 @@ static void *thread_spawn(void *out) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 6 && strcmp(argv[1], "path") == 0) {
+        const char *args[] = {argv[5]};
+        __wasi_proc_spawn_fd_op_t action = {.cmd = __WASI_PROC_SPAWN_FD_OP_NAME_CHDIR,
+            .path = (uint8_t *)argv[3], .path_len = strlen(argv[3])};
+        __wasi_pid_t pid;
+        int err = spawn1(args[0], strlen(args[0]), args, 1, NULL, 0, &action, 1,
+                         NULL, 0, atoi(argv[2]), argv[4], strlen(argv[4]),
+                         POSIX_SPAWN_RESETIDS, 0, 0, 0, &pid);
+        if (err) return err;
+        int status;
+        return waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    }
     if (argc == 2 && strcmp(argv[1], "close") == 0) return stdio_spawn(1);
     if (argc == 2 && strcmp(argv[1], "thread") == 0) {
         int status = 1;
