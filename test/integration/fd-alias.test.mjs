@@ -126,6 +126,137 @@ for (const users of ['off', 'enforce']) {
   });
 }
 
+const CHILDREN = [
+  'import errno, os, stat',
+  "fd = os.open('d', os.O_RDONLY | os.O_DIRECTORY)",
+  "a = f'/proc/self/fd/{fd}'",
+  'def result(f):',
+  '    try: return f()',
+  '    except OSError as e: return errno.errorcode[e.errno]',
+  'def contents(p):',
+  '    with open(p) as f: return f.read().strip()',
+  "print('read', result(lambda: contents(a + '/child')))",
+  "print('own pid', result(lambda: contents(f'/proc/{os.getpid()}/fd/{fd}/s/../child')))",
+  "print('dot', result(lambda: stat.S_ISDIR(os.lstat(a + '/.').st_mode)), result(lambda: os.readlink(a + '/.')))",
+  "print('entries', result(lambda: sorted(os.listdir(a + '/s'))))",
+  "print('walk', result(lambda: contents(a + '/child/../child')))",
+  "print('file', result(lambda: contents(f'/dev/fd/{os.open(\"d/child\", os.O_RDONLY)}/x')))",
+  "print('mkdir', result(lambda: os.mkdir(a + '/new')))",
+  "print('rename', result(lambda: os.rename(a + '/new', a + '/renamed')))",
+  "print('remove', result(lambda: os.rmdir(a + '/renamed')))",
+  "print('resolve', result(lambda: os.path.realpath(a + '/', strict=True)))",
+  "print('chdir', result(lambda: os.chdir(a + '/')))",
+  "print('cwd', result(os.getcwd))",
+  "print('create', result(lambda: os.open(a + '/', os.O_CREAT | os.O_RDONLY)))",
+  "print('name', result(lambda: os.mkdir(a + '/')), result(lambda: os.rmdir(a + '/')), result(lambda: os.unlink(a + '/')), result(lambda: os.rename(a + '/', '/tmp/moved-alias')))",
+  'os.close(fd)',
+  "print('closed', result(lambda: os.stat(a + '/child')))",
+  "os.chdir('..')",
+  "base = os.open('parent/held', os.O_RDONLY | os.O_DIRECTORY)",
+  "held = f'/proc/self/fd/{base}'",
+  "other = os.open('parent/other', os.O_RDONLY | os.O_DIRECTORY)",
+  "dst = f'/proc/self/fd/{other}'",
+  "os.chmod('parent', 0o600)",
+  "print('parent search', result(lambda: stat.S_ISDIR(os.stat(held + '/').st_mode)), result(lambda: contents(held + '/inside')), result(lambda: contents('parent/held/inside')))",
+  "print('rename through two fds', result(lambda: os.rename(held + '/rename-me', dst + '/renamed')))",
+  "print('link through two fds', result(lambda: os.link(dst + '/renamed', held + '/hard')))",
+  "print('symlink under fd', result(lambda: os.symlink('hard', held + '/soft')))",
+  "print('fifo under fd', result(lambda: os.mkfifo(dst + '/fifo')))",
+  'import ctypes',
+  'raw_chdir = ctypes.CDLL(None).__wasi_chdir',
+  'raw_chdir.argtypes = [ctypes.c_char_p, ctypes.c_size_t]',
+  "absent = b'/proc/self/fd/9999'",
+  "print('closed chdir', raw_chdir(absent, len(absent)))",
+  "name = (held + '/sub').encode()",
+  "print('chdir under fd', raw_chdir(name, len(name)), flush=True)",
+  "os.chdir(os.environ['HOME_BASE'])",
+  "os.chmod('parent', 0o700)",
+  "os.chmod('parent/held', 0o600)",
+  "print('held search', result(lambda: contents(held + '/inside')))",
+  'os.close(base)',
+  'os.close(other)',
+  "print('closed entries', result(lambda: os.open(held + '/', os.O_CREAT | os.O_RDONLY)), result(lambda: os.mkdir(held + '/')), result(lambda: os.rename(held + '/', '/tmp/absent')))",
+  "keep = os.open('d', flags := os.O_RDONLY | os.O_DIRECTORY)",
+  "route = f'/proc/self/fd/{keep}'",
+  "r = os.open(route + '/unread', os.O_RDONLY)",
+  "w = os.open(route + '/written', os.O_WRONLY | os.O_CREAT, 0o600)",
+  "also = os.open('d/unread', os.O_RDONLY)",
+  'os.close(keep)',
+  "print('after close', result(lambda: os.read(r, 3)), result(lambda: os.read(also, 3)), result(lambda: os.write(w, b'written')), result(lambda: os.close(w)))",
+  'os.close(also)',
+  'os.close(r)',
+  "print('persisted', result(lambda: contents('d/written')))",
+  "renamed = os.open('d', flags)",
+  "os.rename('d', 'moved')",
+  "os.mkdir('d')",
+  "print('renamed route', result(lambda: contents(f'/proc/self/fd/{renamed}/child')))",
+  'os.close(renamed)',
+  "os.mkdir('gone')",
+  "os.chdir('gone')",
+  "home = os.environ['HOME_BASE']",
+  "os.rmdir(home + '/gone')",
+  "os.mkdir(home + '/gone')",
+  "os.mkdir(home + '/gone/sub')",
+  "print('deleted cwd', result(lambda: os.chdir('sub')))",
+].join('\n');
+
+for (const users of ['off', 'enforce']) {
+  test(`names under a WASIX directory fd alias start at that directory, and a slash does not turn the alias into a removable entry, users ${users} (#1993)`, {
+    timeout: 180_000,
+  }, async (t) => {
+    const { kernel } = await kernelWith(t, users);
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    if (users === 'enforce') await kernel.users.add({ name: 'cone' });
+    const cwd = users === 'enforce' ? '/home/cone' : '/home';
+    const opts = { cwd, ...(users === 'enforce' && { user: 'cone' }) };
+    const made = await kernel.run(
+      [
+        'bash',
+        '-c',
+        'mkdir -p d/s parent/held/sub parent/other && echo ok > d/child && echo ok > d/unread && touch d/s/mark parent/held/rename-me && echo held > parent/held/inside',
+      ],
+      opts
+    );
+    assert.equal(made.status, 0, made.stderr);
+    const r = await kernel.run(['python3', '-c', CHILDREN], { ...opts, env: { HOME_BASE: cwd } });
+    assert.deepEqual(
+      r.stdout.trim().split('\n'),
+      [
+        'read ok',
+        'own pid ok',
+        'dot True EINVAL',
+        "entries ['mark']",
+        'walk ENOTDIR',
+        'file ENOTDIR',
+        'mkdir None',
+        'rename None',
+        'remove None',
+        `resolve ${cwd}/d`,
+        'chdir None',
+        `cwd ${cwd}/d`,
+        'create EISDIR',
+        'name EEXIST ENOTDIR ENOTDIR EXDEV',
+        'closed ENOENT',
+        `parent search True held ${users === 'off' ? 'held' : 'EACCES'}`,
+        'rename through two fds None',
+        'link through two fds EPERM',
+        'symlink under fd None',
+        'fifo under fd None',
+        'closed chdir 44',
+        'chdir under fd 0',
+        `held search ${users === 'off' ? 'held' : 'EACCES'}`,
+        'closed entries EISDIR EPERM EXDEV',
+        "after close b'ok\\n' b'ok\\n' 7 None",
+        'persisted written',
+        'renamed route ok',
+        'deleted cwd ENOENT',
+      ],
+      r.stderr
+    );
+    assert.equal(r.status, 0, r.stderr);
+  });
+}
+
 const OWN = [
   'import errno, os, stat',
   'def t(label, fn):',

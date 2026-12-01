@@ -16,7 +16,7 @@ import {
 } from './access.ts';
 import { inGroup } from './owners.ts';
 import { type FsStat, type KernelFs, normalizePath, type Perm } from './types.ts';
-import { joinName, parentOf, walkDir } from './walk.ts';
+import { joinName, parentOf } from './walk.ts';
 
 export interface Denial {
   pid: number;
@@ -112,12 +112,15 @@ export interface Guard {
   cred: Readonly<Cred>;
   pid: number;
   dac: Dac;
+  start?: string | undefined;
   tag?: string | undefined;
   links?: number | undefined;
 }
 
 function linked(g: Guard, options: AccessOptions): AccessOptions {
-  return g.links === undefined ? options : { ...options, links: g.links };
+  return g.links === undefined && g.start === undefined
+    ? options
+    : { ...options, links: g.links, start: g.start };
 }
 
 export function deny(g: Guard, op: string, path: string, errno = 'EACCES'): void {
@@ -160,19 +163,19 @@ export function ttyOpenable(g: Guard | undefined, tty: { name?: string; owner?: 
   deny(g, 'open', tty.name ?? '/dev/tty');
 }
 
-export async function execDirectory(fs: KernelFs, dir: string, g?: Guard): Promise<string> {
-  const visit = async (path: string): Promise<string | undefined> => {
-    const st = await fs.lstat(path);
-    if (st.isSymbolicLink) {
-      if (g && !trustedLink(permOf(st), g.links)) deny(g, 'exec', path);
-      return fs.readlink(path);
-    }
-    if (!st.isDirectory) throw refused(path, 'ENOTDIR');
-    if (g && !permits(g.cred, permOf(st), X_OK)) deny(g, 'exec', path);
-    return undefined;
-  };
-  await visit('/');
-  return walkDir(dir, visit);
+export async function execDirLink(
+  fs: KernelFs,
+  path: string,
+  g?: Guard
+): Promise<string | undefined> {
+  const st = await fs.lstat(path);
+  if (st.isSymbolicLink) {
+    if (g && !trustedLink(permOf(st), g.links)) deny(g, 'exec', path);
+    return fs.readlink(path);
+  }
+  if (!st.isDirectory) throw refused(path, 'ENOTDIR');
+  if (g && !permits(g.cred, permOf(st), X_OK)) deny(g, 'exec', path);
+  return undefined;
 }
 
 export async function need(
@@ -267,16 +270,31 @@ export async function removable(g: Guard, op: string, path: string): Promise<voi
   if (st?.isDirectory) await tree(g, op, path, permOf(st));
 }
 
-export async function renamable(g: Guard, from: string, to: string): Promise<void> {
-  if (from === to) return void (await need(g, 'rename', from, 0, { follow: false }));
+export async function renamable(
+  g: Guard,
+  from: string,
+  to: string,
+  target: Guard = g
+): Promise<void> {
+  if (from === to) {
+    await need(g, 'rename', from, 0, { follow: false });
+    if (target !== g) await need(target, 'rename', to, 0, { follow: false });
+    return;
+  }
   await inParent(g, 'rename', from, true);
-  await inParent(g, 'rename', to, 'replaced');
+  await inParent(target, 'rename', to, 'replaced');
   if (g.cred.euid === 0 || parentOf(from) === parentOf(to)) return;
   const st = await g.fs.lstat(from).catch(() => undefined);
   if (st?.isDirectory && !permits(g.cred, permOf(st), W_OK)) deny(g, 'rename', from);
 }
 
-export async function linkable(g: Guard, from: string, to: string, follow: boolean) {
+export async function linkable(
+  g: Guard,
+  from: string,
+  to: string,
+  follow: boolean,
+  target: Guard = g
+) {
   await fence(g, 'link', from);
   const source = await need(g, 'link', from, 0, { follow });
   const perm = source.perm;
@@ -284,7 +302,7 @@ export async function linkable(g: Guard, from: string, to: string, follow: boole
     const safe = permits(g.cred, perm, R_OK | W_OK, false);
     if (!safe && (await present(g.fs, source.path, false))) deny(g, 'link', from, 'EPERM');
   }
-  await inParent(g, 'link', to);
+  await inParent(target, 'link', to);
 }
 
 export async function chmodMode(g: Guard, path: string, mode: number): Promise<number> {

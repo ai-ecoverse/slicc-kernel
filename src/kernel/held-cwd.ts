@@ -111,6 +111,10 @@ export class CwdTable {
     }
   }
 
+  directoryPaths(): string[] {
+    return [...this.directories].map((meta) => meta.dir);
+  }
+
   trackDirectory(meta: { dir: string }): () => void {
     this.directories.add(meta);
     return () => void this.directories.delete(meta);

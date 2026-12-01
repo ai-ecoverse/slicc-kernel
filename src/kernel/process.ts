@@ -189,6 +189,7 @@ export type WasmSyscall =
   | { op: 'fd-dup'; fd: number; min?: number }
   | { op: 'fd-reserve'; fd?: number; min?: number; meta?: HeldMeta; directoryId?: string }
   | { op: 'fd-search-dir'; fd: number; hold?: true }
+  | { op: 'fd-directory-route'; fd: number }
   | { op: 'fd-hold-dir'; path: string; id: string }
   | { op: 'fd-meta'; fd: number; meta: HeldMeta }
   | { op: 'fd-setfl'; fd: number; flags: number }
@@ -439,6 +440,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'fd-dup',
   'fd-reserve',
   'fd-search-dir',
+  'fd-directory-route',
   'fd-hold-dir',
   'fd-meta',
   'fd-setfl',
@@ -1944,6 +1946,14 @@ export class WasmProcess {
           kind: 'json',
           json: await this.reserve(req.fd, req.min, req.meta, req.directoryId),
         };
+      case 'fd-directory-route': {
+        const held = directories.get(this.fds.get(req.fd));
+        return {
+          ok: true,
+          kind: 'json',
+          json: held ? { root: await held.current(), id: held.id } : null,
+        };
+      }
       case 'fd-search-dir':
         return { ok: true, kind: 'json', json: await this.searchDir(req.fd, req.hold) };
       case 'fd-hold-dir':
@@ -2148,6 +2158,12 @@ export class WasmProcess {
       },
       install
     );
+  }
+
+  async directoryPath(fd: number, id: string): Promise<string> {
+    const held = directories.get(this.fds.get(fd));
+    if (!held || held.id !== id) throw new KernelError('EBADF');
+    return held.current();
   }
 
   private async searchDir(

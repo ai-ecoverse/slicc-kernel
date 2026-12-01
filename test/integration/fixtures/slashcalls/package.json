@@ -1,0 +1,13 @@
+{
+  "name": "slashcalls",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "slashcalls": {
+        "glue": "bin/slashcalls",
+        "wasm": "bin/slashcalls.wasm"
+      }
+    }
+  }
+}

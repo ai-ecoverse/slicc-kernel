@@ -402,7 +402,12 @@ export interface SudoOptions {
   hostname: string;
   env: () => Record<string, string>;
   pnpmHome: string;
-  backing?: (path: string, cwd: string, reads: SudoReads) => Promise<string[] | undefined>;
+  backing?: (
+    path: string,
+    cwd: string,
+    reads: SudoReads,
+    pid?: number
+  ) => Promise<string[] | undefined>;
   approve?: ApproveHook | undefined;
   timeoutMs?: number | undefined;
   warn?: (message: string) => void;
@@ -813,9 +818,14 @@ export class Sudo {
     });
   }
 
-  private async bound(path: string, cwd: string, asked = path): Promise<SudoFiles | undefined> {
+  private async bound(
+    path: string,
+    cwd: string,
+    asked = path,
+    pid?: number
+  ): Promise<SudoFiles | undefined> {
     const reads = this.reads();
-    const files = this.o.backing ? await this.o.backing(path, cwd, reads) : [];
+    const files = this.o.backing ? await this.o.backing(path, cwd, reads, pid) : [];
     const bound = files && (await reads.bind([path, asked, ...files]));
     return bound &&
       !Object.values(bound.hashes).includes('') &&
@@ -824,10 +834,10 @@ export class Sudo {
       : undefined;
   }
 
-  private async writable(rule: Rule): Promise<boolean> {
+  private async writable(rule: Rule, pid: number): Promise<boolean> {
     if (rule.cmnd === '*') return false;
     const { path } = rule.cmnd;
-    const bound = await this.bound(path, '/');
+    const bound = await this.bound(path, '/', path, pid);
     if (bound) return Object.keys(bound.hashes).length > 0;
     return !(await this.trusted(await this.existing(path)));
   }
@@ -880,7 +890,7 @@ export class Sudo {
     const root = cred.euid === 0;
     const rules = root ? [] : policy.rules;
     const mine = rules.filter((rule) => applies(rule.who));
-    if (parsed.list) return await this.listed(self, root, mine, settings.matching);
+    if (parsed.list) return await this.listed(self, root, mine, settings.matching, caller.pid);
     const kept = keptEnv(call.env ?? {}, settings.envKeep);
     const session = {
       caller,
@@ -995,7 +1005,7 @@ export class Sudo {
       );
     }
     const located = await this.locate(word, cwd);
-    const bound = located && (await this.bound(located.path, cwd, located.asked));
+    const bound = located && (await this.bound(located.path, cwd, located.asked, caller.pid));
     if (!located || !bound) return failed('ENOENT', `sudo: ${word}: command not found`);
     const { path, asked } = located;
     const argv = [path, ...args];
@@ -1038,7 +1048,7 @@ export class Sudo {
       }
       const moved = await this.moved(bound);
       if (moved !== undefined) return failed('EPERM', changedText(moved));
-      const now = await this.bound(path, cwd, asked);
+      const now = await this.bound(path, cwd, asked, caller.pid);
       if (!now) return failed('ENOENT', `sudo: ${word}: command not found`);
       const shown = recordable(cwd, [...parsed.command, ...Object.keys(bound.hashes)]);
       const result =
@@ -1132,7 +1142,8 @@ export class Sudo {
     self: Account,
     root: boolean,
     rules: Rule[],
-    defaults: DefaultsEntry[]
+    defaults: DefaultsEntry[],
+    pid: number
   ): Promise<SudoResult> {
     const host = this.o.hostname;
     if (root) {
@@ -1144,7 +1155,7 @@ export class Sudo {
       return failed('EPERM', `User ${self.name} is not allowed to run sudo on ${host}.`);
     }
     const shown: string[] = [];
-    for (const rule of rules) shown.push(described(rule, await this.writable(rule)));
+    for (const rule of rules) shown.push(described(rule, await this.writable(rule, pid)));
     const lines = shown.join('\n');
     const params = defaults.flatMap((d) => d.params).join(', ');
     const matching =
