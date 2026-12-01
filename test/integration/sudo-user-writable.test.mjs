@@ -478,6 +478,42 @@ test('sudo plans and hashes the physical interpreter when a linked directory com
   assert.match(denied.stderr, /EACCES|Permission denied/);
 });
 
+test('sudo does not offer a digest for a route that becomes unwalkable before binding', async (t) => {
+  const { kernel, cone, root, policy, asked, box } = await boot(t, () => 'deny');
+  await policy('cone (cone) Cmnd *');
+  const dir = '/opt/interpreters';
+  const wasm = await readFile(new URL('./fixtures/exetest/bin/exetest.wasm', import.meta.url));
+  assert.equal((await root(`mkdir -p ${dir}`)).status, 0);
+  await kernel.mount({ type: 'tmpfs', source: 'tmpfs', target: dir });
+  await kernel.writeFile(`${dir}/reader`, wasm, { mode: 0o755 });
+  const sh = (command) => kernel.run(['bash', '-c', command], { cwd: dir });
+  assert.equal((await sh('mkdir -p a/b && ln -s a/b link && ln -s /opt/probe a/reader')).status, 0);
+  await kernel.writeFile('/opt/probe', wasm, { mode: 0o777 });
+  const script = '/opt/test-input';
+  await kernel.writeFile(script, `#!${dir}/link/../reader\n`, { mode: 0o755 });
+  const handle = await fileHandle(kernel, '/opt/probe');
+  const hold = onRead(handle, async () => {
+    const removed = await sh('rmdir a/b');
+    assert.equal(removed.status, 0, removed.stderr);
+  });
+  hold.arm(1);
+  const run = await cone(`sudo -u cone ${script}`);
+  assert.equal(hold.reached(), true);
+  assert.equal(run.status, 1, run.stderr);
+  assert.equal(asked.length, 0);
+  assert.equal((await sh('mkdir a/b')).status, 0);
+  box.approve = async () => {
+    assert.equal((await sh('rmdir a/b')).status, 0);
+    return 'once';
+  };
+  const changed = await cone(`sudo -u cone ${script}`);
+  assert.deepEqual(changed, {
+    status: 1,
+    stdout: '',
+    stderr: 'sudo: /opt/probe changed since it was approved\n',
+  });
+});
+
 async function fileHandle(kernel, path) {
   const parts = path.split('/').filter(Boolean);
   const name = parts.pop();
