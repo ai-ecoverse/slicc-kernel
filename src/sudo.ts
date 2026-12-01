@@ -805,12 +805,15 @@ export class Sudo {
     return undefined;
   }
 
-  reads(): SudoReads {
-    return new SudoReads({
-      real: (at) => this.real(at),
-      trusted: (at) => this.trustedThrough(at),
-      read: (at) => this.o.fs.readFileBuffer(at),
-    });
+  reads(snapshots?: ReadonlyMap<string, Uint8Array>): SudoReads {
+    return new SudoReads(
+      {
+        real: (at) => this.real(at),
+        trusted: (at) => this.trustedThrough(at),
+        read: (at) => this.o.fs.readFileBuffer(at),
+      },
+      snapshots
+    );
   }
 
   private async bound(path: string, cwd: string, asked = path): Promise<SudoFiles | undefined> {
@@ -849,6 +852,12 @@ export class Sudo {
   }
 
   async request(caller: SudoCaller, call: SudoCall, signal: AbortSignal): Promise<SudoResult> {
+    if (call.args.length === 1 && (call.args[0] === '--help' || call.args[0] === '-h'))
+      return {
+        list:
+          USAGE +
+          '\n\nA user-writable interpreted script runs from /dev/fd/N under sudo. Its $0 is /dev/fd/N, so dirname "$0" does not locate the script directory. Root-only scripts keep their paths.\n',
+      };
     const parsed = parseArgs(call.args);
     if (typeof parsed === 'string') return failed('EINVAL', parsed);
     if (this.o.mode !== 'enforce') {

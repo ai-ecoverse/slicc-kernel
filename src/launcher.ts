@@ -101,7 +101,15 @@ const NO_SESSION: EmbedderSession = { client: -1, uid: -1 };
 import type { CpuTimes } from './kernel/cpu-clock.ts';
 import { type Cred, copyCred, maySee, maySignal, ROOT } from './kernel/cred.ts';
 import { argvDigest, type Booked, TICKET_ENV } from './kernel/exec-ticket.ts';
-import { bytesSource, deviceFile, FdTable, type OpenFile, sinkFile } from './kernel/fd-table.ts';
+import {
+  bytesSource,
+  deviceFile,
+  FdTable,
+  KernelError,
+  memoryFile,
+  type OpenFile,
+  sinkFile,
+} from './kernel/fd-table.ts';
 import { FifoTable } from './kernel/fifo.ts';
 import { CwdTable, type HeldCwdReply, type HeldOptions, inheritedCwd } from './kernel/held-cwd.ts';
 import { spawnWasmProcess, type WasmProcessHandle, type WasmWorkerLike } from './kernel/host.ts';
@@ -863,6 +871,16 @@ function targetOf(command: Command): Target {
     ...(command.preopenRoot ? { preopenRoot: true } : {}),
     ...(command.variants ? { variants: command.variants } : {}),
   };
+}
+
+function scriptFd(fds: FdTable, bytes: Uint8Array): string {
+  for (let fd = FdTable.MAX_FDS - 1; fd >= 3; fd--) {
+    if (fds.has(fd)) continue;
+    const name = `/dev/fd/${fd}`;
+    fds.installAt(fd, memoryFile(bytes, name, 0, true));
+    return name;
+  }
+  throw new KernelError('EMFILE');
 }
 
 function chosen(planned: Planned, env: Record<string, string>): Planned {
@@ -1787,6 +1805,7 @@ export class Launcher {
     const { interp, args } = shebangCommand(words.words);
     const passed = [...args, command ? script : file, ...words.kept, ...argv.slice(1)];
     if (!interp) return undefined;
+    who.reads?.operandsFromEnd.set(passed.length - args.length, script);
     const found = await this.resolve(interp, interp, cwd, scope, who.reads);
     if (!found) {
       const next =
@@ -1953,8 +1972,7 @@ export class Launcher {
       throw codeOf(err) === 'EACCES' ? new SpawnError('EACCES') : err;
     };
     const file = await this.execFile(req.file, req.cwd, this.execGuard(cred, ppid)).catch(refused);
-    const reads = grant && this.sudoer.reads();
-    if (grant?.files) await this.checkRoutes(grant.files, false);
+    const reads = grant?.files && (await this.scriptReads(grant.files, cred, ppid));
     const plan = await this.plan(file, req.argv, req.cwd, scope, {
       argv0: req.argv0,
       catalogOnly,
@@ -2131,6 +2149,37 @@ export class Launcher {
       if (!sameList(chain(next), chain(planned))) throw new ChangedError(changedText(file), file);
       await this.unchanged(next, file, cwd, grant);
     };
+  }
+
+  private async scriptReads(
+    files: SudoFiles,
+    cred: Readonly<Cred>,
+    pid: number
+  ): Promise<SudoReads> {
+    await this.checkRoutes(files, false);
+    const snapshots = new Map<string, Uint8Array>();
+    const guard = { fs: this.fs, dac: this.dac as Dac, cred, pid, links: cred.euid };
+    for (const path of files.scripts ?? []) {
+      const real = files.routes[path] as string;
+      const walked = await need(guard, 'open', path, R_OK, { directory: false });
+      if (walked.missing || walked.path !== real) throw new ChangedError(changedText(path), path);
+      if (!snapshots.has(real))
+        snapshots.set(real, new Uint8Array(await this.noLinksFs.readFileBuffer(real)));
+    }
+    return this.sudoer.reads(snapshots);
+  }
+
+  private scriptArgs(planned: Planned, files: SudoFiles, fds: FdTable): Planned {
+    const reads = planned.reads as SudoReads;
+    const args = [...planned.args];
+    for (const [fromEnd, path] of reads.operandsFromEnd) {
+      const real = files.routes[path];
+      if (real === undefined) continue;
+      const bytes = reads.snapshots.get(real);
+      if (!bytes) throw new ChangedError(changedText(path), path);
+      args[args.length - fromEnd] = scriptFd(fds, bytes);
+    }
+    return { ...planned, args };
   }
 
   private async checkRoutes(files: SudoFiles, loading: boolean): Promise<void> {
@@ -2310,7 +2359,11 @@ export class Launcher {
     return { path, real, id };
   }
 
-  private async checkedSources(planned: Planned, caller: IntegrityCaller): Promise<void> {
+  private async checkedSources(
+    planned: Planned,
+    caller: LoadCaller,
+    integrity: Integrity
+  ): Promise<void> {
     const { target } = planned;
     const files = [
       target.wasm,
@@ -2325,7 +2378,12 @@ export class Launcher {
       if (root !== undefined) manifests.add(`${root}/package.json`);
     }
     for (const source of planned.sources ?? []) {
-      await this.text(source, caller, planned.asked?.[source]);
+      const asked = planned.asked?.[source];
+      const real = caller.pinned?.routes[source];
+      const snapshot = real === undefined ? undefined : planned.reads?.snapshots.get(real);
+      if (snapshot && real !== undefined) {
+        await integrity.checkSnapshot(source, real, snapshot, caller, asked);
+      } else await this.text(source, caller, asked);
     }
     for (const manifest of manifests) {
       if (await this.base.exists(manifest)) await this.text(manifest, caller);
@@ -2681,7 +2739,7 @@ export class Launcher {
       tag: req.tags?.[0],
       pinned: req.pinned,
     };
-    if (this.integrity) await this.checkedSources(planned, caller);
+    if (this.integrity) await this.checkedSources(planned, caller, this.integrity);
     const [program, exeId] = await this.loaded(planned.target, env, caller);
     const libc = program.abi === 'js' ? undefined : this.libcs.get(program.module);
     if (readsEtcHostname(program, libc)) setOrDrop(env, 'HOSTNAME', own);
@@ -2689,7 +2747,9 @@ export class Launcher {
       req.trusted && program.abi === 'wasi'
         ? { ...program, checkedLibraries: true as const }
         : program;
-    return { planned, env, program: image, exeId };
+    const ready =
+      req.pinned && planned.script ? this.scriptArgs(planned, req.pinned, req.fds) : planned;
+    return { planned: ready, env, program: image, exeId };
   }
 
   private packageRootIs(path: string): boolean {

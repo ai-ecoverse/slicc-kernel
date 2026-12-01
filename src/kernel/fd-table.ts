@@ -238,7 +238,7 @@ export function bytesSource(data: Uint8Array): OpenFile {
   });
 }
 
-export function memoryFile(data: Uint8Array, path: string, position = 0): OpenFile {
+export function memoryFile(data: Uint8Array, path: string, position = 0, orphan = false): OpenFile {
   let offset = position;
   return new OpenFile({
     read: async (max) => {
@@ -259,7 +259,7 @@ export function memoryFile(data: Uint8Array, path: string, position = 0): OpenFi
     resize: async () => {
       throw new KernelError('EBADF');
     },
-    stat: async () => ({ path, size: data.length }),
+    stat: async () => ({ path, size: data.length, ...(orphan ? { orphan: true as const } : {}) }),
     close: () => {},
   });
 }

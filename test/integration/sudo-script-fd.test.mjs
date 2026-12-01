@@ -1,0 +1,147 @@
+import assert from 'node:assert/strict';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createNodeKernel } from '../../dist/node.js';
+import { setTestSyscallHook } from '../../dist/testing.js';
+
+const cwd = '/home/cone';
+const path = `${cwd}/program`;
+const asCone = { cwd, user: 'cone' };
+
+async function install(kernel, name) {
+  const pkg = `@ai-ecoverse/${name}`;
+  const base = fileURLToPath(new URL(`../../node_modules/${pkg}/`, import.meta.url));
+  for (const entry of await readdir(base, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const host = join(entry.parentPath, entry.name);
+    const at = relative(base, host);
+    if (/^lib\/libpython[^/]*\.a$/.test(at)) continue;
+    await kernel.writeFile(`/node_modules/${pkg}/${at}`, await readFile(host));
+  }
+}
+
+async function boot(t, approve = () => 'once', env = {}) {
+  const kernel = await createNodeKernel({ users: 'enforce', approve, env });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasm-bash');
+  await install(kernel, 'wasm-coreutils');
+  await kernel.users.add({ name: 'cone', groups: ['sudo'] });
+  await kernel.writeFile('/etc/sudoers.d/self', 'cone (cone) Cmnd *\n', { mode: 0o440 });
+  return kernel;
+}
+
+test('sudo bash runs the approved script snapshot if its pathname is overwritten after the child starts', async (t) => {
+  let swapped = false;
+  const kernel = await boot(t, ({ pid }) => {
+    setTestSyscallHook(async (call) => {
+      if (call.pid === pid || swapped) return;
+      swapped = true;
+      await kernel.writeFile(path, '');
+    });
+    return 'once';
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  await kernel.writeFile(path, '#!/bin/bash\nprintf "approved %s %s\\n" "$0" "$1"\n', {
+    mode: 0o755,
+  });
+  const result = await kernel.run(['sudo', '-u', 'cone', path, path], asCone);
+  assert.equal(swapped, true);
+  assert.equal((await kernel.readFile(path)).length, 0);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^approved /, 'bash must run the captured body, not the empty file');
+  assert.match(result.stdout, /^approved \/dev\/fd\/\d+ \/home\/cone\/program\n$/);
+});
+
+test('sudo changes only writable script operands: a root-only script keeps its path, and a nested catalog interpreter gets a separate fd', async (t) => {
+  const kernel = await boot(t);
+  const source = '#!/bin/bash\nprintf "%s|%s\\n" "$0" "$1"\n';
+  await kernel.writeFile('/opt/show.sh', source, { mode: 0o755 });
+  await kernel.writeFile(path, source, { mode: 0o755 });
+  assert.deepEqual(await kernel.run(['sudo', '/opt/show.sh', 'x'], asCone), {
+    status: 0,
+    stdout: '/opt/show.sh|x\n',
+    stderr: '',
+  });
+  assert.deepEqual(await kernel.run([path, 'x'], asCone), {
+    status: 0,
+    stdout: `${path}|x\n`,
+    stderr: '',
+  });
+  const pkg = '/node_modules/inner';
+  await kernel.writeFile(
+    `${pkg}/package.json`,
+    JSON.stringify({ name: 'inner', slicc: { commands: { inner: { script: 'read.sh' } } } })
+  );
+  await kernel.writeFile(
+    `${pkg}/read.sh`,
+    '#!/bin/bash\nprintf "%s|%s|%s\\n" "$0" "$1" "$2"\nIFS= read -r head < "$1"; printf "%s\\n" "$head"\n',
+    { mode: 0o777 }
+  );
+  await kernel.writeFile(path, '#!/usr/bin/inner\n');
+  const nested = await kernel.run(['sudo', path, path], asCone);
+  assert.equal(nested.status, 0, nested.stderr);
+  const match =
+    /^(\/dev\/fd\/\d+)\|(\/dev\/fd\/\d+)\|\/home\/cone\/program\n#!\/usr\/bin\/inner\n$/.exec(
+      nested.stdout
+    );
+  assert.ok(match, nested.stdout);
+  assert.notEqual(match[1], match[2]);
+  await kernel.chmod(pkg, 0o777);
+  await kernel.chmod(`${pkg}/read.sh`, 0o700);
+  const unreadable = await kernel.run(['sudo', '-u', 'cone', path, path], asCone);
+  assert.notEqual(unreadable.status, 0);
+  assert.equal(unreadable.stdout, '');
+  assert.match(unreadable.stderr, /EACCES|Permission denied/);
+});
+
+test('sudoRun passes wasix-python a read-only script fd that can be duplicated and read after a fork', {
+  timeout: 180000,
+}, async (t) => {
+  let saved;
+  const kernel = await boot(
+    t,
+    (req) => {
+      saved = req;
+      return 'deny';
+    },
+    { PYTHON_FORK: 'true' }
+  );
+  await install(kernel, 'wasix-python');
+  const program = [
+    '#!/usr/bin/python3 -u',
+    'import errno, os, sys',
+    'print(sys.argv[0], sys.argv[1], flush=True)',
+    'fd = int(sys.argv[0].rsplit("/", 1)[1])',
+    'kept = os.dup(fd)',
+    'os.close(fd)',
+    'try: os.write(kept, b"x")',
+    'except OSError as e: assert e.errno == errno.EBADF',
+    'else: raise AssertionError("descriptor is writable")',
+    'pid = os.fork()',
+    'if pid == 0:',
+    '    assert os.pread(kept, 2, 0) == b"#!"',
+    '    os._exit(0)',
+    'assert os.waitpid(pid, 0)[1] == 0',
+    'print("snapshot intact")',
+  ].join('\n');
+  await kernel.writeFile(path, program, { mode: 0o755 });
+  const ask = await kernel.run(['sudo', '-u', 'cone', path, 'keep-me'], asCone);
+  assert.equal(ask.status, 1, ask.stderr);
+  assert.equal(saved.path, path);
+  const output = `${cwd}/stdout`;
+  const errors = `${cwd}/stderr`;
+  const run = await kernel.sudoRun(saved, { stdout: output, stderr: errors });
+  const text = async (at) => new TextDecoder().decode(await kernel.readFile(at));
+  assert.equal((await run.ended).status, 0, await text(errors));
+  assert.match(await text(output), /^\/dev\/fd\/\d+ keep-me\nsnapshot intact\n$/);
+});
+
+test('sudo help explains the descriptor path and the effect on dirname "$0"', async (t) => {
+  const kernel = await boot(t);
+  const result = await kernel.run(['sudo', '--help'], asCone);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /\$0 is \/dev\/fd\/N/);
+  assert.match(result.stdout, /dirname "\$0" does not locate the script directory/);
+});
