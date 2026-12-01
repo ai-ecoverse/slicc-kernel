@@ -276,3 +276,106 @@ test('an Emscripten program run by the kernel shares the walk: noexec/../x is EA
   assert.match(r.stderr, /stat: cannot statx 'noexec\/\.\.\/x': Permission denied/);
   assert.match(r.stderr, /cat: noexec\/\.\.\/x: Permission denied/);
 });
+
+test('a WASIX dlopen walks its path as written: with l -> a/b, l/../m.so loads a/m.so, noexec/../a/m.so is EACCES, a/m.so/ is ENOTDIR, and an LD_LIBRARY_PATH entry the walk refuses is skipped (#1980)', {
+  timeout: 300_000,
+}, async (t) => {
+  const own = await createNodeKernel({ users: 'enforce' });
+  t.after(() => own.terminate());
+  const fixture = new URL('fixtures/dlfork/', import.meta.url);
+  const entries = await readdir(fixture, { recursive: true, withFileTypes: true });
+  for (const entry of entries.filter((e) => e.isFile())) {
+    const file = join(entry.parentPath, entry.name);
+    await own.writeFile(
+      `/node_modules/dlfork/${relative(fileURLToPath(fixture), file)}`,
+      await readFile(file)
+    );
+  }
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(own, name);
+  await own.users.add({ name: 'cone' });
+  await own.writeFile('/tmp/side.so', await readFile(new URL('lib/libdlside.so', fixture)));
+  const setup = [
+    'mkdir -p w/noexec w/a/b w/lib && cd w',
+    'cp /tmp/side.so a/m.so && cp /tmp/side.so lib/m.so && echo junk > m.so',
+    'ln -s a/b l && chmod 644 noexec',
+  ].join(' && ');
+  const made = await own.run(['bash', '-c', setup], { cwd: '/home/cone', user: 'cone' });
+  assert.equal(made.status, 0, made.stderr);
+  const first = async (name, env, user = 'cone') => {
+    const as = user === 'root' ? {} : { user };
+    const r = await own.run(['dlfork', name], {
+      cwd: '/home/cone/w',
+      ...as,
+      ...(env ? { env } : {}),
+    });
+    return `${name} ${r.stdout.split('\n')[0]}`;
+  };
+  const loaded = 'parent: add=47 count=42 inits=1';
+  assert.deepEqual(
+    [
+      await first('l/../m.so'),
+      await first('/home/cone/w/l/../m.so'),
+      await first('noexec/../a/m.so'),
+      await first('a/m.so/'),
+      await first('a/m.so'),
+      await first('m.so', { LD_LIBRARY_PATH: 'l/..' }),
+      await first('m.so', { LD_LIBRARY_PATH: 'noexec/..:lib' }),
+      await first('noexec/../a/m.so', undefined, 'root'),
+    ],
+    [
+      `l/../m.so ${loaded}`,
+      `/home/cone/w/l/../m.so ${loaded}`,
+      'noexec/../a/m.so dlopen: noexec/../a/m.so: cannot open shared object file (EACCES)',
+      'a/m.so/ dlopen: a/m.so/: cannot open shared object file (ENOTDIR)',
+      `a/m.so ${loaded}`,
+      `m.so ${loaded}`,
+      `m.so ${loaded}`,
+      `noexec/../a/m.so ${loaded}`,
+    ]
+  );
+});
+
+const ONCE = [
+  'import ctypes',
+  'def load(p):',
+  '    try:',
+  '        return ctypes.CDLL(p)',
+  '    except OSError as e:',
+  "        return 'ELOOP' if 'ELOOP' in str(e) else str(e)",
+  "a = load('alias/d/../m.so')",
+  "b = load('alias/m.so')",
+  "print('same handle', a._handle == b._handle)",
+  "inits = [ctypes.c_int.in_dll(lib, 'side_inits') for lib in (a, b)]",
+  "print('inits', inits[0].value, ctypes.addressof(inits[0]) == ctypes.addressof(inits[1]))",
+  'a.side_bump()',
+  "print('count seen through b', ctypes.c_int.in_dll(b, 'side_count').value)",
+  "print('x/d/../y/m.so', load('x/d/../y/m.so'))",
+  "print('x1/d/../y/m.so', type(load('x1/d/../y/m.so')).__name__)",
+].join('\n');
+
+test('a WASIX dlopen keys a library by its real path, so two spellings of one file give one handle and one constructor run, and its symlinks share one budget of 40 across the whole path (#1980 review)', {
+  timeout: 300_000,
+}, async () => {
+  const fixture = new URL('fixtures/dlfork/', import.meta.url);
+  await kernel.writeFile('/tmp/side.so', await readFile(new URL('lib/libdlside.so', fixture)));
+  const setup = [
+    'mkdir -p once/real/d once/real/yy && cd once',
+    'cp /tmp/side.so real/m.so && cp /tmp/side.so real/yy/m.so && ln -s real alias',
+    'for i in $(seq 1 19); do ln -s x$((i + 1)) x$i; done && ln -s real x20 && ln -s x1 x',
+    'for i in $(seq 1 18); do ln -s y$((i + 1)) real/y$i; done && ln -s yy real/y19 && ln -s y1 real/y',
+  ].join(' && ');
+  const made = await kernel.run(['bash', '-c', setup], { cwd: '/home/cone', user: 'cone' });
+  assert.equal(made.status, 0, made.stderr);
+  const r = await kernel.run(['python3', '-c', ONCE], { cwd: '/home/cone/once', user: 'cone' });
+  assert.deepEqual(
+    r.stdout.trim().split('\n'),
+    [
+      'same handle True',
+      'inits 1 True',
+      'count seen through b 41',
+      'x/d/../y/m.so ELOOP',
+      'x1/d/../y/m.so CDLL',
+    ],
+    r.stderr
+  );
+});
