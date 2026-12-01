@@ -1,5 +1,6 @@
 import { sticky, W_OK } from '../../fs/access.ts';
 import { inDevTree } from '../../fs/dev-removal.ts';
+import { longParent } from '../../fs/limits.ts';
 import { physicalLeaf, physicalPath } from '../../fs/physical-path.ts';
 import { parentOf } from '../../fs/walk.ts';
 import { localCpuNanos } from '../../kernel/cpu-clock.ts';
@@ -380,6 +381,24 @@ export class WasiHost {
     return this;
   }
 
+  private readPath(dirfd: number, ptr: number, len: number, kind?: SearchKind): string {
+    const path =
+      this.spellings.find((s) => s.p === ptr && s.l === len)?.raw ?? this.mem.path(ptr, len);
+    return this.checkedPath(dirfd, path, kind);
+  }
+
+  private checkedPath(dirfd: number, path: string, kind?: SearchKind): string {
+    const prefix = longParent(path);
+    if (prefix === undefined) return path;
+    const before = prefix + '.';
+    const parent =
+      dirfd === AT_FDCWD && !before.startsWith('/')
+        ? this.fromCwd(before)
+        : this.fds.resolve(dirfd, before, kind);
+    this.looked(parent, before, kind);
+    throw new WasiError('ENAMETOOLONG');
+  }
+
   private fromCwd(raw: string): string {
     return this.fds.cwd() === undefined
       ? this.fds.resolve(3, `${this.workingDir()}/${raw}`)
@@ -422,10 +441,6 @@ export class WasiHost {
 
   private routedEntries?: Map<number, WasiEntry>;
   private spellings: readonly RouteOperand[] = [];
-
-  private pathString(p: number, l: number): string {
-    return this.spellings.find((s) => s.p === p && s.l === l)?.raw ?? this.mem.string(p, l);
-  }
 
   private operandRoute(
     op: RouteOperand,
@@ -502,7 +517,7 @@ export class WasiHost {
         const operands = slots.map(([dir, ptr]) => {
           const p = args[ptr] as number,
             l = args[ptr + 1] as number;
-          return { dir: args[dir] as number, p, l, raw: this.mem.string(p, l) };
+          return { dir: args[dir] as number, p, l, raw: this.mem.path(p, l) };
         });
         return this.withRoutes(operands, () => fn(...args));
       };
@@ -570,7 +585,7 @@ export class WasiHost {
 
   chdir(raw: string): void {
     this.withRoutes([{ dir: 3, raw }], () => {
-      const path = this.fds.resolve(3, raw);
+      const path = this.fds.resolve(3, this.checkedPath(3, raw));
       const alias = this.fdAlias(path);
       if (alias) {
         const dir = this.enterAlias(alias.fd);
@@ -688,24 +703,39 @@ export class WasiHost {
     return this.createsIn(this.lookup(dirfd, dirOf(raw)), exclusive && dotted(raw));
   }
 
+  private writableParent(path: string, entry: SyncFsBridgeStat | null): void {
+    const fs = this.o.fs;
+    const parent = parentOf(path);
+    const dir = fs.stat(parent);
+    if (!dir.isDirectory) throw new WasiError('ENOTDIR');
+    if (!fs.owners) return;
+    fs.access?.(parent, W_OK | X_OK, 'eaccess');
+    if (
+      entry &&
+      !sticky(
+        this.creds.get(),
+        { uid: dir.uid ?? 0, gid: dir.gid ?? 0, mode: dir.mode ?? 0 },
+        { uid: entry.uid ?? 0, gid: entry.gid ?? 0 }
+      )
+    )
+      throw new WasiError('EPERM');
+  }
+
   private removeDirectory(path: string): void {
     const fs = this.o.fs;
+    const alias = this.fdAlias(path);
+    if (alias && !alias.stdio) {
+      this.openFd(alias.fd);
+      throw new WasiError('ENOTDIR');
+    }
+    if (path === '/proc') {
+      this.writableParent(path, null);
+      throw new WasiError('EBUSY');
+    }
     if (!inDevTree(path)) {
       const entry = fs.lstat(path);
       if (this.fds.preopened(path, entry)) {
-        if (fs.owners) {
-          const parent = parentOf(path);
-          fs.access?.(parent, W_OK | X_OK, 'eaccess');
-          const dir = fs.stat(parent);
-          if (
-            !sticky(
-              this.creds.get(),
-              { uid: dir.uid ?? 0, gid: dir.gid ?? 0, mode: dir.mode ?? 0 },
-              { uid: entry.uid ?? 0, gid: entry.gid ?? 0 }
-            )
-          )
-            throw new WasiError('EPERM');
-        }
+        this.writableParent(path, entry);
         throw new WasiError('EBUSY');
       }
     }
@@ -742,7 +772,7 @@ export class WasiHost {
       return dirfd === AT_FDCWD ? this.fromCwd(raw) : fds.resolve(dirfd, raw);
     };
     const named = (dirfd: number, p: number, l: number): [string, string] => {
-      const raw = fds.written(dirfd, this.pathString(p, l));
+      const raw = fds.written(dirfd, this.readPath(dirfd, p, l));
       if (raw === '') throw new WasiError('ENOENT');
       return [place(dirfd, raw), raw];
     };
@@ -788,7 +818,8 @@ export class WasiHost {
 
   sliccFsImports(): Record<string, WasiFunction> {
     const { mem, fds } = this;
-    const at = (dirfd: number, p: number, l: number) => this.nodeAt(dirfd, this.pathString(p, l));
+    const at = (dirfd: number, p: number, l: number) =>
+      this.nodeAt(dirfd, this.readPath(dirfd, p, l));
     const target = (path: string, flags: number): string => {
       if (flags & AT_SYMLINK_NOFOLLOW && this.o.fs.lstat(path).isSymbolicLink) {
         throw new WasiError('ENOTSUP');
@@ -908,7 +939,7 @@ export class WasiHost {
       },
       path_access: (dirfd: number, p: number, l: number, amode: number, flags: number) => {
         const kind = flags & AT_EACCESS ? 'eaccess' : 'access';
-        const path = this.lookup(dirfd, this.pathString(p, l), kind);
+        const path = this.lookup(dirfd, this.readPath(dirfd, p, l, kind), kind);
         const nofollow = (flags & AT_SYMLINK_NOFOLLOW) !== 0;
         if (this.synthetic(path)) {
           if (this.o.fs.owners && amode & 1) throw new WasiError('EACCES');
@@ -930,7 +961,7 @@ export class WasiHost {
       path_mkfifo: (dirfd: number, p: number, l: number, mode: number) => {
         const { mkfifo } = this.o.fs;
         if (!mkfifo) return E.NOSYS;
-        const raw = fds.written(dirfd, this.pathString(p, l));
+        const raw = fds.written(dirfd, this.readPath(dirfd, p, l));
         if (raw === '') throw new WasiError('ENOENT');
         const path = this.undotted(
           dirfd === AT_FDCWD && !raw.startsWith('/') ? this.fromCwd(raw) : fds.resolve(dirfd, raw),
@@ -1019,7 +1050,7 @@ export class WasiHost {
   sliccImports(): Record<string, WasiFunction> {
     const { mem } = this;
     const path = (p: number, l: number) => {
-      const text = mem.string(p, l);
+      const text = this.readPath(AT_FDCWD, p, l);
       return text === '' || text.startsWith('/') ? text : normalize(`${this.workingDir()}/${text}`);
     };
     return wrap({
@@ -1398,8 +1429,10 @@ export class WasiHost {
 
   private pathImports(): Record<string, WasiFunction> {
     const { mem, fds, o } = this;
-    const at = (dirfd: number, p: number, l: number) => this.lookup(dirfd, this.pathString(p, l));
-    const str = (dirfd: number, p: number, l: number) => fds.written(dirfd, this.pathString(p, l));
+    const at = (dirfd: number, p: number, l: number) =>
+      this.lookup(dirfd, this.readPath(dirfd, p, l));
+    const str = (dirfd: number, p: number, l: number) =>
+      fds.written(dirfd, this.readPath(dirfd, p, l));
     const named = (
       dirfd: number,
       p: number,
@@ -1449,14 +1482,11 @@ export class WasiHost {
         }
       },
       path_filestat_get: (dirfd: number, lookup: number, p: number, l: number, out: number) => {
+        const raw = this.readPath(dirfd, p, l);
         try {
-          this.writeFilestat(
-            out,
-            this.pathFilestat(this.nodeAt(dirfd, this.pathString(p, l)), lookup)
-          );
+          this.writeFilestat(out, this.pathFilestat(this.nodeAt(dirfd, raw), lookup));
         } catch (err) {
           if ((err as { code?: string }).code !== 'ENOENT') throw err;
-          const raw = this.pathString(p, l);
           const joined = raw.startsWith('/') ? raw : `${fds.dir(dirfd).path}/${raw}`;
           const resolved = this.resolveForDev(joined, (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0);
           if (!resolved) throw err;
@@ -1473,7 +1503,7 @@ export class WasiHost {
         flags: number
       ) => {
         if (o.fs.owners && (flags & TIMES) === 0) return;
-        const path = this.nodeAt(dirfd, this.pathString(p, l));
+        const path = this.nodeAt(dirfd, this.readPath(dirfd, p, l));
         if (typeof path !== 'string') return void this.fdTimes(path, atim, mtim, flags);
         fds.flushPath(path);
         this.setTimes(path, atim, mtim, flags, (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0);
@@ -1522,8 +1552,9 @@ export class WasiHost {
       },
       path_symlink: (tp: number, tl: number, dirfd: number, p: number, l: number) => {
         if (tl === 0) throw new WasiError('ENOENT');
+        const target = mem.path(tp, tl);
         const path = this.madeName(dirfd, str(dirfd, p, l));
-        o.fs.symlink(mem.string(tp, tl), path);
+        o.fs.symlink(target, path);
       },
       path_readlink: (
         dirfd: number,
@@ -1533,7 +1564,7 @@ export class WasiHost {
         len: number,
         used: number
       ) => {
-        const path = this.nodeAt(dirfd, this.pathString(p, l));
+        const path = this.nodeAt(dirfd, this.readPath(dirfd, p, l));
         if (typeof path !== 'string') throw new WasiError('EINVAL');
         const alias = this.fdAlias(path);
         const target = new TextEncoder().encode(alias ? this.fdTarget(alias) : o.fs.readlink(path));

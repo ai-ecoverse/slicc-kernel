@@ -34,6 +34,7 @@ export interface SyncFsTokenEntry {
   unlinked?: (path: string) => KeptFile | undefined;
   own?: <T>(path: string, op: () => Promise<T>) => Promise<T>;
   revoked?: (path: string) => boolean;
+  preopened?: (path: string, id: string) => boolean;
   renamed?: (from: string, to: string) => void;
   renames?: (
     since: number,

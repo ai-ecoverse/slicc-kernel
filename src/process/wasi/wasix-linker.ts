@@ -1,3 +1,4 @@
+import { longParent, PATH_MAX, storedSize } from '../../fs/limits.ts';
 import { type DylinkInfo, dylinkInfo } from './dylink.ts';
 import { E, wasiErrnoOf } from './wasi-abi.ts';
 import { reseatTls } from './wasix-fork.ts';
@@ -139,23 +140,12 @@ function openError(name: string, code: string): DlError {
 
 const PASSED: ReadonlySet<string> = new Set(['ENOENT', 'EACCES', 'ENOTDIR']);
 
-const PATH_MAX = 4096;
-
 interface Found {
   asked: string;
   real: string;
 }
 
 type Candidate = Found | { code: string; ends: boolean };
-
-function fits(path: string): boolean {
-  return new TextEncoder().encode(path).length < PATH_MAX;
-}
-
-function written(path: string, asked: string): string {
-  if (!fits(path)) throw Object.assign(new Error('ENAMETOOLONG'), { code: 'ENAMETOOLONG' });
-  return asked;
-}
 
 export class WasixLinker {
   readonly table: WebAssembly.Table;
@@ -452,12 +442,21 @@ export class WasixLinker {
     return m;
   }
 
+  private resolved(path: string, asked: string): string {
+    if (storedSize(path) < PATH_MAX) {
+      const prefix = longParent(path);
+      if (prefix === undefined) return this.host.resolve(asked);
+      this.host.resolve(asked.slice(0, asked.length - path.length) + prefix + '.');
+    }
+    throw Object.assign(new Error('ENAMETOOLONG'), { code: 'ENAMETOOLONG' });
+  }
+
   private locate(name: string, cwd: string, lists: readonly (readonly string[])[]): Found {
     if (name.includes('/')) {
       const asked = name.startsWith('/') ? name : `${cwd}/${name}`;
       let real: string;
       try {
-        real = this.host.resolve(written(name, asked));
+        real = this.resolved(name, asked);
       } catch (e) {
         throw openError(name, codeOf(e));
       }
@@ -481,7 +480,7 @@ export class WasixLinker {
     const asked = dir.startsWith('/') ? entry : `${cwd}/${entry}`;
     let path: string;
     try {
-      path = this.host.resolve(written(entry, asked));
+      path = this.resolved(entry, asked);
     } catch (e) {
       const code = codeOf(e);
       return { code, ends: !PASSED.has(code) && this.existing(base || '/', dir) };
@@ -499,7 +498,10 @@ export class WasixLinker {
   }
 
   private existing(base: string, dir: string): boolean {
-    return !dir.startsWith('/') || (fits(base) && this.host.isDirectory(base));
+    return (
+      !dir.startsWith('/') ||
+      (storedSize(base) < PATH_MAX && longParent(base) === undefined && this.host.isDirectory(base))
+    );
   }
 
   private checked(asked: string, real: string, name = asked): string {
