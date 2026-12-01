@@ -362,7 +362,10 @@ export class WasiHost {
 
   enterPath(cwd: string, raw: string): string {
     if (!raw) throw new WasiError('ENOENT');
-    const path = this.fds.resolve(3, raw.startsWith('/') ? raw : `${cwd}/${raw}`);
+    const joined = raw.startsWith('/') ? raw : `${cwd}/${raw}`;
+    const path = joined.split('/').includes('..')
+      ? physical(this.o.fs, joined, true)
+      : this.fds.resolve(3, joined);
     const alias = this.fdAlias(path);
     if (alias) {
       try {

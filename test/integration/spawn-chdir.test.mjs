@@ -25,11 +25,14 @@ const SPAWN = [
   'libc = ctypes.CDLL(None)',
   'libc.posix_spawn_file_actions_addchdir_np.argtypes = [ctypes.c_void_p, ctypes.c_char_p]',
   'libc.posix_spawn_file_actions_addfchdir_np.argtypes = [ctypes.c_void_p, ctypes.c_int]',
+  'libc.posix_spawn_file_actions_addopen.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]',
   'def spawn(label, *dirs):',
   '    actions = ctypes.create_string_buffer(256)',
   '    libc.posix_spawn_file_actions_init(actions)',
   '    for d in dirs:',
-  '        if isinstance(d, int):',
+  '        if isinstance(d, tuple):',
+  '            libc.posix_spawn_file_actions_addopen(actions, 0, d[0].encode(), os.O_RDONLY, 0)',
+  '        elif isinstance(d, int):',
   '            libc.posix_spawn_file_actions_addfchdir_np(actions, d)',
   '        else:',
   '            libc.posix_spawn_file_actions_addchdir_np(actions, d.encode())',
@@ -55,6 +58,16 @@ const SPAWN = [
   "spawn('virtual directory', '/proc/self', '/tmp')",
   "spawn('through l', 'l/..')",
   "spawn('empty', '')",
+  "spawn('boundary length', '/' * 4095)",
+  "spawn('over length', '/' * 4096)",
+  "spawn('over byte length', './' * 2047 + 'é')",
+  "for prefix, count, target in [('first', 20, 'x/y'), ('last', 21, 'y')]:",
+  '    for i in range(count):',
+  "        at = '' if prefix == 'first' else 'x/'",
+  '        os.symlink(prefix + str(i + 1) if i + 1 < count else target, at + prefix + str(i))',
+  "spawn('40 links split by parent', 'first0/../last1')",
+  "spawn('41 links split by parent', 'first0/../last0')",
+  "spawn('open after chdir', 'a', ('private/f',))",
 ].join('\n');
 
 for (const users of ['off', 'enforce']) {
@@ -69,7 +82,7 @@ for (const users of ['off', 'enforce']) {
     if (users === 'off') await kernel.run(['mkdir', '-p', '/home/cone'], { cwd: '/' });
     else await kernel.users.add({ name: 'cone' });
     const setup =
-      'mkdir -p w/a/b w/noexec w/x/y && cd w && echo f > file && ln -s x/y l && chmod 644 noexec';
+      'mkdir -p w/a/b w/noexec w/x/y && cd w && echo f > file && ln -s x/y l && chmod 644 noexec && mkdir a/private && touch a/private/f && chmod 600 a/private';
     const made = await kernel.run(['bash', '-c', setup], { cwd: '/home/cone', ...as });
     assert.equal(made.status, 0, made.stderr);
     const r = await kernel.run(['python3', '-c', SPAWN], { cwd: '/home/cone/w', ...as });
@@ -100,6 +113,20 @@ for (const users of ['off', 'enforce']) {
       '  exit 0',
       'empty',
       '  ENOENT',
+      'boundary length',
+      '  in /',
+      '  exit 0',
+      'over length',
+      '  ENAMETOOLONG',
+      'over byte length',
+      '  ENAMETOOLONG',
+      '40 links split by parent',
+      '  in /home/cone/w/x/y',
+      '  exit 0',
+      '41 links split by parent',
+      '  ELOOP',
+      'open after chdir',
+      ...(users === 'off' ? ['  in /home/cone/w/a', '  exit 0'] : refused),
     ]);
   });
 }

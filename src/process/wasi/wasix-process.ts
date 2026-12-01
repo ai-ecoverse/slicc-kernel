@@ -1,5 +1,5 @@
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
-import { dotted, slashed } from './wasi-files.ts';
+import { dotted, slashed, WasiError } from './wasi-files.ts';
 import { WasiExit, type WasiHost } from './wasi-host.ts';
 import type { AsyncifyDriver, WasiForkState } from './wasix-fork.ts';
 
@@ -35,6 +35,18 @@ export function restarted(issue: () => unknown): unknown {
 
 function from(cwd: string, path: string): string {
   return path.startsWith('/') ? path : `${cwd}/${path}`;
+}
+
+const PATH_MAX = 4096;
+const pathBytes = new TextEncoder();
+
+function checkActionPath(path: string): void {
+  if (!path) throw new WasiError('ENOENT');
+  if (
+    path.length >= PATH_MAX ||
+    (path.length * 3 >= PATH_MAX && pathBytes.encode(path).length >= PATH_MAX)
+  )
+    throw new WasiError('ENAMETOOLONG');
 }
 
 const O_WRONLY = 0o1;
@@ -128,6 +140,7 @@ export class WasixProcess {
   ): string {
     const { map, nulls, opened } = slots;
     const { fds } = this.host;
+    if (op.cmd === 'chdir' || op.cmd === 'open') checkActionPath(op.path);
     const point = (fd: number, kfd: number | undefined) => {
       if (kfd === undefined) {
         map.delete(fd);
@@ -162,9 +175,7 @@ export class WasixProcess {
     }
     const path = this.host.lookup(3, from(cwd, op.path));
     if (path === '/dev/null') return undefined;
-    if (!create && !this.host.o.fs.exists(path)) {
-      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-    }
+    if (!create) this.host.o.fs.stat(path);
     const flags = (op.rightsWrite ? O_RDWR : 0) | (op.append ? O_APPEND : 0);
 
     return this.host.o.kernel.sys.openVfs(path, op.rightsWrite ? flags || O_WRONLY : 0, 0, {
