@@ -1072,7 +1072,7 @@ export class WasiFds {
     const alias = stdioAlias(path);
     if (alias === undefined) return undefined;
     if (this.nofollow) throw new WasiError('ELOOP');
-    return this.reopen(alias);
+    return this.reopen(alias, (rights & RIGHTS.FD_WRITE) !== 0n || (oflags & OFLAGS.TRUNC) !== 0);
   }
 
   private escaped(path: string, oflags: number, rights: bigint): string | undefined {
@@ -1339,10 +1339,10 @@ export class WasiFds {
     }
   }
 
-  private reopen(fd: number): number {
+  private reopen(fd: number, write: boolean): number {
     const e = this.get(fd);
     if (e.type === 'kernel') {
-      const at = this.kernel.call({ op: 'fd-dup', fd }) as number;
+      const at = this.kernel.call({ op: 'fd-reopen', fd, write }) as number;
       this.table.set(at, { ...e });
       this.bump(at);
       return at;

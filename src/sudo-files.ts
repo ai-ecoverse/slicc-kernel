@@ -8,6 +8,7 @@ export interface SudoFiles {
   hashes: FileMap;
   routes: FileMap;
   routeSha256?: string;
+  scripts?: string[];
 }
 
 interface Read {
@@ -26,14 +27,19 @@ export class SudoReads {
   private readonly reads = new Map<string, Promise<Read | undefined>>();
   private readonly names = new Map<string, string>();
 
-  constructor(access: FileAccess) {
+  readonly operandsFromEnd = new Map<number, string>();
+  readonly snapshots: ReadonlyMap<string, Uint8Array>;
+
+  constructor(access: FileAccess, snapshots: ReadonlyMap<string, Uint8Array> = new Map()) {
     this.access = access;
+    this.snapshots = snapshots;
   }
 
   private bytes(real: string): Promise<Read | undefined> {
     let read = this.reads.get(real);
     if (!read) {
-      read = this.access.read(real).then(
+      const saved = this.snapshots.get(real);
+      read = (saved ? Promise.resolve(saved) : this.access.read(real)).then(
         async (data) => ({
           head: new Uint8Array(data.subarray(0, HEADER_BYTES)),
           hash: await sha256(data),
@@ -71,11 +77,15 @@ export class SudoReads {
       if (seen !== undefined && seen !== real) return { hashes: { ...hashes, [real]: '' }, routes };
       hashes[real] = (await this.bytes(real))?.hash ?? '';
     }
-    if (!Object.keys(routes).some((path) => path !== routes[path])) return { hashes, routes };
+    const scripts = [...new Set(this.operandsFromEnd.values())].filter((path) =>
+      Object.hasOwn(routes, path)
+    );
+    const binding = { hashes, routes, ...(scripts.length ? { scripts } : {}) };
+    if (!Object.keys(routes).some((path) => path !== routes[path])) return binding;
     const pairs = Object.keys(routes)
       .sort()
       .map((path) => [path, routes[path]]);
     const routeSha256 = await sha256(new TextEncoder().encode(JSON.stringify(pairs)));
-    return { hashes, routes, routeSha256 };
+    return { ...binding, routeSha256 };
   }
 }
