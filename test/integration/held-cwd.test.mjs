@@ -4,6 +4,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { setTestSyscallHook } from '../../dist/testing.js';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 const TIMEOUT = { timeout: 300_000 };
@@ -31,6 +32,58 @@ async function booted(t) {
 
 const py = (lines) =>
   `python3 -c "$(echo ${Buffer.from(['import os, sys', ...lines].join('\n')).toString('base64')} | base64 -d)"`;
+
+const SPAWN_IN_DIR = [
+  'import ctypes, os',
+  'libc = ctypes.CDLL(None)',
+  'actions = ctypes.create_string_buffer(256)',
+  'assert libc.posix_spawn_file_actions_init(actions) == 0',
+  'libc.posix_spawn_file_actions_addchdir_np.argtypes = [ctypes.c_void_p, ctypes.c_char_p]',
+  "assert libc.posix_spawn_file_actions_addchdir_np(actions, b'd') == 0",
+  'pid = ctypes.c_int()',
+  "argv = (ctypes.c_char_p * 4)(b'/bin/sh', b'-c', b'cat marker; /bin/pwd', None)",
+  'envp = (ctypes.c_char_p * 1)(None)',
+  "assert libc.posix_spawn(ctypes.byref(pid), b'/bin/sh', actions, None, argv, envp) == 0",
+  'assert os.waitpid(pid.value, 0)[1] == 0',
+].join('\n');
+
+test(
+  'a spawn chdir hands its directory to the child when its name is replaced before launch (#1988)',
+  TIMEOUT,
+  async (t) => {
+    const { kernel } = await booted(t);
+    await kernel.users.add({ name: 'cone' });
+    const as = { user: 'cone', cwd: '/home/cone' };
+    const shell = (s) => kernel.run(['bash', '-c', s], as);
+    assert.equal((await shell('mkdir d && echo held > d/marker')).status, 0);
+    const paused = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let pid;
+    setTestSyscallHook(async (call) => {
+      if (call.pid !== pid || call.op !== 'proc-spawn') return;
+      paused.resolve();
+      await release.promise;
+    });
+    t.after(() => setTestSyscallHook(undefined));
+    const child = kernel.run(['python3', '-c', SPAWN_IN_DIR], {
+      ...as,
+      onStarted: (p) => {
+        pid = p;
+      },
+    });
+    try {
+      assert.equal(
+        await Promise.race([paused.promise.then(() => true), child.then(() => false)]),
+        true
+      );
+      const moved = await shell('mv d moved && mkdir d && echo replacement > d/marker');
+      assert.equal(moved.status, 0, moved.stderr);
+    } finally {
+      release.resolve();
+    }
+    assert.deepEqual(await child, { status: 0, stdout: 'held\n/home/cone/moved\n', stderr: '' });
+  }
+);
 
 const fixture = new URL('fixtures/heldcwd/', import.meta.url);
 
