@@ -33,7 +33,14 @@ const SPAWNER = `export default async function main(ctx) {
 
 for (const users of ['off', 'enforce']) {
   test(`running a directory fails as on Linux: EACCES, "Is a directory", 126 (users: ${users})`, async (t) => {
-    const kernel = await createNodeKernel({ users });
+    const kernel = await createNodeKernel({
+      users,
+      devices: {
+        open() {
+          throw new Error('not opened');
+        },
+      },
+    });
     t.after(() => kernel.terminate());
     for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
     await kernel.writeFile(
@@ -62,6 +69,19 @@ for (const users of ['off', 'enforce']) {
       stdout: 'ok\n',
       stderr: '',
     });
+    assert.equal((await kernel.run(['/dev/serial/../../bin/true'])).status, 127);
+    await kernel.devices.add({ path: 'ttyUSB0', links: ['exec-test'] });
+    for (const command of [
+      '/proc/self/../../bin/true',
+      '/sys/class/../../bin/true',
+      '/dev/pts/../../bin/true',
+      '/dev/fd/../../../bin/true',
+      '/dev/serial/by-id/../../../bin/true',
+    ]) {
+      const direct = await kernel.run([command]);
+      assert.equal(direct.status, 0, command + ': ' + direct.stderr);
+    }
+    assert.equal((await kernel.run(['/dev/fd/../../bin/true'])).status, 127);
     const paths = await kernel.run([
       'spawner',
       '/proc/self/../../bin/true',

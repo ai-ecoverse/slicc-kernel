@@ -429,8 +429,8 @@ test('a WASIX dlopen keeps the errno of the step that failed, and an empty LD_LI
       `m.so {"LD_LIBRARY_PATH":":/nowhere"} ${loaded}`,
       `m.so {"LD_LIBRARY_PATH":"/nowhere:"} ${loaded}`,
       `m.so {"LD_LIBRARY_PATH":"/nowhere::/none"} ${loaded}`,
-      'm.so {"LD_LIBRARY_PATH":""} dlopen: m.so: not found',
-      'm.so {} dlopen: m.so: not found',
+      'm.so {"LD_LIBRARY_PATH":""} dlopen: m.so: cannot open shared object file: No such file or directory',
+      'm.so {} dlopen: m.so: cannot open shared object file: No such file or directory',
     ]
   );
 });
