@@ -110,8 +110,13 @@ const json = (r: SyncFsResult): unknown => (r.ok && r.kind === 'json' ? r.json :
 
 function deviceSys(
   call: (req: SyncSabRequestBody, label: string) => SyncFsResult
-): Pick<ProcessSys, 'devNodes' | 'openDev' | 'devIoctl' | 'devMeta'> {
+): Pick<ProcessSys, 'devNodes' | 'openDev' | 'devIoctl' | 'devMeta' | 'fifoStat'> {
   return {
+    fifoStat(fd) {
+      return (
+        json(call({ op: 'fd-info', fd }, `fd-info ${fd}`)) as import('../kernel/process.ts').FdInfo
+      ).fifoStat;
+    },
     devNodes() {
       return json(call({ op: 'fd-dev-nodes' }, 'fd-dev-nodes')) as DeviceNodeInfo[];
     },
@@ -136,6 +141,19 @@ function deviceSys(
 interface FdAccess {
   access?: 'read' | 'write';
   pathOnly?: true;
+}
+
+function heldAttrs(value: unknown): object | undefined {
+  const r = value as
+    | {
+        stat?: object;
+        times?: { atimeMs: number; mtimeMs: number; ctimeMs: number };
+        size: number;
+        orphan?: true;
+      }
+    | undefined;
+  if (!r?.times) return r?.stat;
+  return { ...r.stat, ...r.times, size: r.size, ...(r.orphan && { nlink: 0 }) };
 }
 
 export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel & LockKernel {
@@ -246,10 +264,7 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
       return (json(call({ op: 'fd-vfs-stat', fd }, `fd-vfs-stat ${fd}`)) as { size: number }).size;
     },
     fdStat(fd) {
-      const r = json(call({ op: 'fd-vfs-stat', fd, full: true }, `fd-vfs-stat ${fd}`)) as
-        | { stat?: object }
-        | undefined;
-      return r?.stat;
+      return heldAttrs(json(call({ op: 'fd-vfs-stat', fd, full: true }, `fd-vfs-stat ${fd}`)));
     },
     fdChmod(fd, mode) {
       call({ op: 'fd-chmod', fd, mode }, `fd-chmod ${fd}`);
@@ -344,6 +359,7 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
 }
 
 export function wireKernelFd(Fs: ProcessFs, streams: KernelStreams, entry: InheritedFd): void {
+  if (entry.dir !== undefined && openHeld(Fs, entry.fd, { dir: entry.dir })) return;
   if (entry.device && openDevice(Fs, entry.fd, entry.device)) return;
 
   placeKernelStream(Fs, streams, {
@@ -863,7 +879,7 @@ export async function runWasmProcess(
   atExit = () => streams.exiting();
   useMounts(running.FS, { ...init.env, HOSTNAME: initHostname(init) }, true);
   useZeroDevices(running.FS);
-  useProcfs(running.FS as unknown as ProcFs, sys, init.pid);
+  useProcfs(running.FS as unknown as ProcFs, sys, id.pid);
   if (init.fork) restoreForkedStreams(running.FS, streams, init.fork.streams ?? []);
   else {
     wireKernelStdio(running.FS, streams, sys);

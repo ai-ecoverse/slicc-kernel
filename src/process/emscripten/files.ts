@@ -6,6 +6,7 @@ import type { Cred } from '../../kernel/cred.ts';
 import { hostnameOf, hostsFile, initHostname } from '../../kernel/net/loopback-names.ts';
 import type { SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../../version.ts';
+import { descriptorPath } from '../fd-path.ts';
 import { devFdStat, devReaddir, devResolveTarget, devStat, devSync, inDev } from '../js/js-dev.ts';
 import { accounts } from '../process-fds.ts';
 import { FDFLAGS, OFLAGS, RIGHTS } from '../wasi/wasi-abi.ts';
@@ -62,10 +63,6 @@ const AT_EMPTY_PATH = 0x1000;
 const UTIME_NOW = 0x3fffffff;
 const UTIME_OMIT = 0x3ffffffe;
 
-const FD_ALIAS =
-  /^\/(?:dev\/(stdin|stdout|stderr)|dev\/fd\/(\d+)|proc\/(self|[1-9]\d*)\/fd\/(\d+))$/;
-const STDIO: Readonly<Record<string, number>> = { stdin: 0, stdout: 1, stderr: 2 };
-
 const DT_CHR = 2;
 const DT_DIR = 4;
 const DT_REG = 8;
@@ -85,11 +82,8 @@ export interface FilesState {
 }
 
 export function fdAlias(ctx: EmContext, path: string): number | undefined {
-  const m = FD_ALIAS.exec(path);
-  if (!m) return undefined;
-  if (m[1]) return STDIO[m[1]];
-  if (m[3] !== undefined && m[3] !== 'self' && Number(m[3]) !== ctx.pid) return undefined;
-  return Number(m[2] ?? m[4]);
+  const alias = descriptorPath(path, '/', ctx.pid);
+  return alias?.tail ? undefined : alias?.fd;
 }
 
 function credOf(ctx: EmContext): Cred {
@@ -168,21 +162,9 @@ function devKernel(ctx: EmContext) {
 
 const PTMX = '/dev/ptmx';
 
-function ptmxStat(): SyncFsBridgeStat {
-  return {
-    isFile: false,
-    isDirectory: false,
-    size: 0,
-    mode: S_IFCHR | 0o666,
-    mtimeMs: Date.now(),
-    uid: 0,
-    gid: 0,
-  };
-}
-
 function bridgeStat(ctx: EmContext, path: string, follow: boolean, flush = true): SyncFsBridgeStat {
   const fs = ctx.host.o.fs;
-  if (path === PTMX && ctx.sys.openPty) return ptmxStat();
+  if (path === PTMX && ctx.sys.openPty) return devSync(devKernel(ctx), devStat(PTMX, true));
   if (inDev(path)) {
     try {
       return devSync(devKernel(ctx), devStat(path, follow));
@@ -257,24 +239,24 @@ export function pathStat(ctx: EmContext, path: string, follow: boolean): EmStat 
 function kernelFdStat(ctx: EmContext, fd: number, kind: string): EmStat {
   if (kind === 'file') {
     const st = ctx.call({ op: 'fd-vfs-stat', fd, full: true }) as {
-      path?: string;
+      path: string;
       size: number;
       stat?: SyncFsBridgeStat;
+      times?: Pick<SyncFsBridgeStat, 'atimeMs' | 'mtimeMs' | 'ctimeMs'>;
+      orphan?: true;
     };
-    const path = st.path ?? `/proc/self/fd/${fd}`;
-    const base = st.stat ?? { isFile: true, isDirectory: false, size: st.size };
-    return emStat(ctx, path, base, st.size);
+    const base = st.stat ?? { isDirectory: false, isFile: true, size: st.size };
+    return emStat(ctx, st.path, { ...base, ...st.times, ...(st.orphan && { nlink: 0 }) }, st.size);
   }
-  if (kind === 'tty' || kind === 'device') {
+  if (kind === 'tty' || kind === 'device' || kind === 'stream') {
     return emStat(ctx, fdTarget(ctx, fd), devSync(devKernel(ctx), devFdStat(fd)));
   }
-  const type = kind === 'socket' ? S_IFSOCK : kind === 'stream' ? S_IFIFO : S_IFCHR;
+  const type = kind === 'socket' ? S_IFSOCK : S_IFCHR;
   const now = Date.now();
   return emStat(ctx, `pipe:${fd}`, {
     isFile: false,
     isDirectory: false,
     ...(type === S_IFSOCK ? { isSocket: true } : {}),
-    ...(type === S_IFIFO ? { isFifo: true } : {}),
     size: 0,
     mode: type | 0o600,
     mtimeMs: now,
@@ -1092,6 +1074,22 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
 
 const DEV_FD = '/dev/fd';
 
+function checkFdTail(ctx: EmContext, dirfd: number, raw: string, creation?: number): void {
+  if (!raw) return;
+  if (overPath(raw)) throw new EmError(EM.NAMETOOLONG);
+  const alias = descriptorPath(raw, raw.startsWith('/') ? '/' : ctx.cwd.base(dirfd), ctx.pid);
+  if (alias?.tail) {
+    if (
+      creation &&
+      /^\/+$/.test(alias.tail) &&
+      (creation === EM.ISDIR || ctx.host.fds.find(alias.fd))
+    )
+      throw new EmError(creation);
+    if (!ctx.host.fds.find(alias.fd)) throw new EmError(EM.NOENT);
+    if ((fdStat(ctx, alias.fd).mode & S_IFMT) !== S_IFDIR) throw new EmError(EM.NOTDIR);
+  }
+}
+
 function lookup(
   ctx: EmContext,
   dirfd: number,
@@ -1100,6 +1098,7 @@ function lookup(
   kind?: SearchKind,
   follow = true
 ): string {
+  checkFdTail(ctx, dirfd, raw);
   const path = ctx.cwd.resolve(dirfd, raw, empty, kind, follow || slashed(raw));
   if (finalOf(raw) !== '.' && !slashed(raw)) return path;
   const own = path === DEV_FD ? '/proc/self/fd' : path;
@@ -1118,7 +1117,10 @@ function dotted(raw: string): '.' | '..' | undefined {
 
 function named(ctx: EmContext, dirfd: number, raw: string, dot: number, dotdot = dot): string {
   const last = dotted(raw);
-  if (last === undefined) return ctx.cwd.resolve(dirfd, raw);
+  if (last === undefined) {
+    checkFdTail(ctx, dirfd, raw, dot === EM.EXIST ? EM.EXIST : undefined);
+    return ctx.cwd.resolve(dirfd, raw);
+  }
   lookup(ctx, dirfd, raw);
   throw new EmError(last === '.' ? dot : dotdot);
 }
@@ -1182,6 +1184,7 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
       const raw = str(p);
       if (overPath(raw)) return -EM.NAMETOOLONG;
       if (flags & O_CREAT && dotted(raw) === undefined && slashed(raw)) {
+        checkFdTail(ctx, dirfd, raw, EM.ISDIR);
         if (longParent(raw) !== undefined) ctx.cwd.resolve(dirfd, raw);
         lookup(ctx, dirfd, `${within(raw)}.`);
         throw new EmError(EM.ISDIR);
@@ -1206,6 +1209,8 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
       const [from, to] = [str(op), str(np)];
       if (overPath(from) || overPath(to)) return -EM.NAMETOOLONG;
       if (dotted(from) === undefined && dotted(to) === undefined) {
+        checkFdTail(ctx, od, from);
+        checkFdTail(ctx, nd, to);
         const [source, target] = [ctx.cwd.resolve(od, from), ctx.cwd.resolve(nd, to)];
         const directory = slashed(from) || slashed(to);
         if (directory) {
@@ -1245,6 +1250,7 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
       if (flags !== 0 && flags !== AT_REMOVEDIR) return -EM.INVAL;
       const raw = str(p);
       if (flags === 0 && slashed(raw) && dotted(raw) === undefined) {
+        checkFdTail(ctx, dirfd, raw);
         const st = ctx.host.o.fs.lstat(ctx.cwd.resolve(dirfd, raw));
         throw new EmError(st.isDirectory ? EM.ISDIR : EM.NOTDIR);
       }

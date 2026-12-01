@@ -12,9 +12,18 @@ export interface SpawnAttributes {
   blocked?: BlockedMask;
 }
 
-export type SpawnStep = WasmSyscall | Omit<SyncFsRequest, 'token'> | SpawnSetupCall;
+export interface SpawnDirectory {
+  path: string;
+  fd?: number;
+}
+
+export type SpawnStep =
+  | WasmSyscall
+  | Omit<SyncFsRequest, 'token'>
+  | SpawnSetupCall
+  | { op: 'spawn-directory'; next?: SpawnDirectory };
 export type SpawnSetupCall =
-  | { op: 'spawn-enter'; attrs: SpawnAttributes }
+  | { op: 'spawn-enter'; attrs: SpawnAttributes; cwd: string }
   | { op: 'spawn-step'; step: SpawnStep }
   | { op: 'spawn-leave' };
 
@@ -36,7 +45,12 @@ export function childGroup(
 
 export interface SpawnFrame {
   child: WasmProcess;
-  launch(req: Extract<WasmSyscall, { op: 'proc-spawn' }>): Promise<number>;
+  directory(next?: SpawnDirectory): Promise<string>;
+  close(): Promise<void>;
+  launch(
+    req: Extract<WasmSyscall, { op: 'proc-spawn' }>,
+    signal?: AbortSignal
+  ): Promise<SyncFsResult>;
 }
 
 type Lookup = (req: Omit<SyncFsRequest, 'token'>, cred: Cred) => Promise<SyncFsResult>;
@@ -45,10 +59,10 @@ export class SpawnLane {
   private frame: SpawnFrame | undefined;
   private launched = false;
   private pending: Promise<SyncFsResult> | undefined;
-  private readonly enter: (attrs: SpawnAttributes) => SpawnFrame;
+  private readonly enter: (attrs: SpawnAttributes, cwd: string) => SpawnFrame;
   private readonly lookup: Lookup;
 
-  constructor(enter: (attrs: SpawnAttributes) => SpawnFrame, lookup: Lookup) {
+  constructor(enter: (attrs: SpawnAttributes, cwd: string) => SpawnFrame, lookup: Lookup) {
     this.enter = enter;
     this.lookup = lookup;
   }
@@ -57,14 +71,14 @@ export class SpawnLane {
     const frame = this.frame;
     this.frame = undefined;
     await this.pending?.catch(() => undefined);
-    await frame?.child.fds.closeAll();
+    await frame?.close();
   }
 
   async serve(req: SpawnSetupCall, signal?: AbortSignal): Promise<SyncFsResult> {
     try {
       if (req.op === 'spawn-enter') {
         if (this.frame || this.pending !== undefined) throw new KernelError('EBUSY');
-        this.frame = this.enter(req.attrs);
+        this.frame = this.enter(req.attrs, req.cwd);
         this.launched = false;
       } else if (req.op === 'spawn-step') {
         if (!this.frame) throw new KernelError('EINVAL');
@@ -89,11 +103,15 @@ export class SpawnLane {
   ): Promise<SyncFsResult> {
     const { child } = frame;
     switch (req.op) {
-      case 'proc-spawn':
+      case 'spawn-directory':
+        return { ok: true, kind: 'json', json: await frame.directory(req.next) };
+      case 'proc-spawn': {
         if (this.launched || req.exec || req.deathSignal !== undefined)
           throw new KernelError('EINVAL');
-        this.launched = true;
-        return { ok: true, kind: 'json', json: await frame.launch(req) };
+        const result = await frame.launch(req, signal);
+        this.launched = result.ok || result.errno !== 'EINTR';
+        return result;
+      }
       case 'fd-close':
         await child.fds.close(req.fd);
         return { ok: true, kind: 'void' };
@@ -113,12 +131,14 @@ export class SpawnLane {
           signal
         );
       }
+      case 'fd-renumber':
       case 'fd-info':
       case 'fd-list':
       case 'fd-vfs-stat':
       case 'fd-search-dir':
       case 'fd-hold-dir':
       case 'fd-dev-nodes':
+      case 'fd-dev-times':
       case 'fd-tty-names':
       case 'fd-tty-owner':
       case 'pty-list':

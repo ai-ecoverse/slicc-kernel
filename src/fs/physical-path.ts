@@ -81,22 +81,36 @@ export function physicalLeaf(fs: LinkReader, path: string): string | undefined {
 }
 
 export interface AsyncLinkReader {
-  lstat(path: string): Promise<{ isSymbolicLink?: boolean }>;
+  lstat(path: string): Promise<{ isSymbolicLink?: boolean; isDirectory?: boolean }>;
   readlink(path: string): Promise<string>;
 }
 
-export async function physicalPathAsync(fs: AsyncLinkReader, path: string): Promise<string> {
+export async function physicalPathAsync(
+  fs: AsyncLinkReader,
+  path: string,
+  strict = false
+): Promise<string> {
   const walk = start(path);
   for (let part = next(walk); part !== undefined; part = next(walk)) {
     const at = `/${[...walk.done, part].join('/')}`;
     let target: string | undefined;
     try {
-      target = (await fs.lstat(at)).isSymbolicLink ? await fs.readlink(at) : undefined;
-    } catch {
+      const st = await fs.lstat(at);
+      if (st.isSymbolicLink) {
+        target = await fs.readlink(at);
+      } else if (strict && walk.todo.length && !st.isDirectory) {
+        throw Object.assign(new Error(at), { code: 'ENOTDIR' });
+      }
+    } catch (err) {
+      if (strict && ((err as { code?: string }).code !== 'ENOENT' || walk.todo.includes('..')))
+        throw err;
       return rest(walk, part);
     }
     if (target === undefined) walk.done.push(part);
-    else if (!follow(walk, target)) return lexical(path);
+    else if (!follow(walk, target)) {
+      if (strict) throw Object.assign(new Error(path), { code: 'ELOOP' });
+      return lexical(path);
+    }
   }
   return `/${walk.done.join('/')}`;
 }

@@ -366,6 +366,7 @@ interface DirStreamOps {
 }
 
 export interface ProcFs {
+  sliccPid?: number;
   lookupPath?(path: string, opts?: { follow?: boolean }): { node: object };
   createNode?(parent: object, name: string, mode: number, rdev: number): object;
   hashRemoveNode?(node: object): void;
@@ -420,6 +421,7 @@ function exeNodes(
 }
 
 export function useProcfs(Fs: ProcFs, sys: ProcSys, pid: number, memory = memorySource()): void {
+  Fs.sliccPid = pid;
   const { lookupPath, createNode, hashRemoveNode } = Fs;
   const procList = sys.procList?.bind(sys);
   if (!lookupPath || !createNode || !hashRemoveNode || !procList) return;

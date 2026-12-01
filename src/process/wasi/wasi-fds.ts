@@ -42,7 +42,7 @@ export interface WasiKernel {
   call(req: WasmSyscall): unknown;
 }
 
-type Device = 'null' | 'zero' | 'full' | 'urandom';
+type Device = DeviceMeta['device'];
 
 const O_NONBLOCK = 0o4000;
 const O_WRONLY = 0o1;
@@ -154,6 +154,7 @@ export class WasiFds {
     inherited: ReadonlyArray<{
       fd: number;
       kind?: KernelFdKind;
+      dir?: string;
       flags?: number;
       device?: DeviceMeta;
     }>,
@@ -162,11 +163,15 @@ export class WasiFds {
     for (const fd of [0, 1, 2]) this.table.set(fd, this.stdioEntry(fd));
     const preopens = this.preopens(cwd, root);
     const top = 3 + preopens.length;
-    for (const { fd, kind, flags, device } of inherited) {
+    for (const { fd, kind, dir, flags, device } of inherited) {
       let at = fd;
       if (fd < top) {
         at = this.kernel.call({ op: 'fd-dup', fd, min: top }) as number;
         this.kernel.sys.close(fd);
+      }
+      if (dir !== undefined) {
+        this.table.set(at, { type: 'dir', path: dir });
+        continue;
       }
       if (device) {
         this.table.set(at, deviceEntry(device));
@@ -585,8 +590,8 @@ export class WasiFds {
     this.implicitCloexec = parent.implicitCloexec;
   }
 
-  inheritable(): Map<number, number> {
-    const out = new Map<number, number>();
+  inheritable(): Set<number> {
+    const out = new Set<number>();
     const all = this.shared
       ? this.listed()
       : [...this.table].map(([fd, e]): [number, WasiEntry, boolean] => [
@@ -597,7 +602,7 @@ export class WasiFds {
     for (const [fd, e, cloexec] of all) {
       if (e.type !== 'kernel' || cloexec) continue;
       if (this.implicitCloexec && fd > 2) continue;
-      out.set(fd, fd);
+      out.add(fd);
     }
     return out;
   }

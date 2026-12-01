@@ -1,0 +1,13 @@
+{
+  "name": "fdtail",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "fdtail": {
+        "glue": "bin/fdtail",
+        "wasm": "bin/fdtail.wasm"
+      }
+    }
+  }
+}

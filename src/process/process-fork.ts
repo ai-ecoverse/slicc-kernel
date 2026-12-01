@@ -138,7 +138,7 @@ const DEVICES: Readonly<Record<string, KernelDevice>> = {
   '/dev/zero': 'zero',
   '/dev/full': 'full',
   '/dev/urandom': 'urandom',
-  '/dev/random': 'urandom',
+  '/dev/random': 'random',
 };
 
 export function describeInherited(
@@ -243,8 +243,8 @@ export function placeKernelStream(
     streams.nameDevice(stream, entry.kind as 'sealed' | 'clipboard' | 'embedder');
   if (entry.kind === 'tty') streams.nameTerminal(stream);
   if (entry.kind === 'stream') {
-    asFifo(stream, streams, entry.desc !== undefined ? `d${entry.desc}` : `k${entry.kernel}`);
-    if (entry.fifo) stream.path = entry.fifo;
+    if (entry.fifo) streams.fifoAttrs(stream, entry.kernel, entry.fifo);
+    else asFifo(stream, streams, entry.desc !== undefined ? `d${entry.desc}` : `k${entry.kernel}`);
   }
   setCloseOnExec(stream, entry.cloexec === true);
   return stream;
