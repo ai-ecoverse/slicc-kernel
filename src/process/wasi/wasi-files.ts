@@ -483,12 +483,25 @@ function leaveDirectory(
   done.pop();
 }
 
+type LastLookup = 'follow' | 'entry' | 'create';
+
+function walkStat(fs: Pick<SyncFsPosixBridge, 'lstat'>, at: string, last: LastLookup) {
+  if (last === 'entry') return undefined;
+  try {
+    return fs.lstat(at);
+  } catch (err) {
+    if (last === 'create' && (err as { code?: string }).code === 'ENOENT') return undefined;
+    throw err;
+  }
+}
+
 export function physical(
   fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'access' | 'links' | 'owners'>,
   path: string,
   every = false,
   kind: SearchKind = 'eaccess',
-  magic?: (remaining: string) => boolean
+  magic?: (remaining: string) => boolean,
+  last: LastLookup = 'follow'
 ): string {
   let done: string[] = [];
   let todo = path.split('/').filter((part) => part !== '' && part !== '.');
@@ -506,14 +519,14 @@ export function physical(
       continue;
     }
     const at = `/${[...done, part].join('/')}`;
-    const st = fs.lstat(at);
-    if (st.isSymbolicLink) {
+    const st = walkStat(fs, at, todo.length === 0 ? last : 'follow');
+    if (st?.isSymbolicLink) {
       if (++hops > MAX_LINKS) throw new WasiError('ELOOP');
       if (fs.links) fs.access?.(at, 0, 'follow', true);
       const target = fs.readlink(at);
       if (target.startsWith('/')) done = [];
       todo = [...target.split('/').filter((p) => p !== '' && p !== '.'), ...todo];
-    } else if (!st.isDirectory && todo.length > 0) {
+    } else if (todo.length > 0 && !st?.isDirectory) {
       throw new WasiError('ENOTDIR');
     } else {
       done.push(part);
