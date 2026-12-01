@@ -1,6 +1,6 @@
 import { physicalPath } from '../../fs/physical-path.ts';
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
-import { slashed } from './wasi-files.ts';
+import { dotted, slashed } from './wasi-files.ts';
 import { WasiExit, type WasiHost } from './wasi-host.ts';
 import type { AsyncifyDriver, WasiForkState } from './wasix-fork.ts';
 
@@ -158,7 +158,7 @@ export class WasixProcess {
 
   private openFor(op: SpawnFdOp, cwd: string): number | undefined {
     const create = (op.oflags & OFLAG_CREAT) !== 0;
-    if (create && slashed(op.path)) this.host.creating(3, from(cwd, op.path));
+    if (create && (slashed(op.path) || dotted(op.path))) this.host.creating(3, from(cwd, op.path));
     const path = this.host.lookup(3, from(cwd, op.path));
     if (path === '/dev/null') return undefined;
     if (!create && !this.host.o.fs.exists(path)) {
