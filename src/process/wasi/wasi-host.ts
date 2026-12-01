@@ -354,7 +354,7 @@ export class WasiHost {
     return this.looked(this.fds.resolve(dirfd, written, kind), written, kind);
   }
 
-  private looked(path: string, raw: string, kind?: SearchKind): string {
+  looked(path: string, raw: string, kind?: SearchKind): string {
     const node = this.lookupNode(path, raw, kind);
     return typeof node === 'string' ? node : physical(this.o.fs, this.refPath(node), true, kind);
   }
@@ -471,7 +471,7 @@ export class WasiHost {
 
   private parentsOf(dirfd: number, path: string, raw: string): void {
     if (dotted(raw)) this.looked(path, raw);
-    else this.lookup(dirfd, dirOf(raw));
+    else this.lookup(dirfd, `${dirOf(raw)}.`);
   }
 
   private slashedName(path: string): never {
