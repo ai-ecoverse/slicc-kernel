@@ -988,7 +988,7 @@ function capturePath(
     const b = heap[i++] as number;
     if (b === 0) {
       const length = bytes.length;
-      bytes.push(0, 0, 0, 0);
+      bytes.push(0, heap[i] ?? 0, heap[i + 1] ?? 0, 0, 0, 0, 0);
       const copy = Uint8Array.from(bytes);
       const name = Fs.sliccPathText?.(copy) ?? new TextDecoder().decode(copy.subarray(0, length));
       return { bytes: copy, name };

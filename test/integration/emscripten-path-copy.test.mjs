@@ -13,7 +13,7 @@ const probe = `(module
   (global $word (mut i32) (i32.const 0))
   (global $budget (mut i32) (i32.const 1024))
   (global $padding (mut i32) (i32.const -1))
-  (data (i32.const 1024) "x\\e9\\00\\00")
+  (data (i32.const 1024) "x\\e9\\00y!")
   (func (export "emscripten_stack_get_free") (result i32) (global.get $budget))
   (func (export "__wasm_call_ctors"))
   (func (export "__funcs_on_exit"))
@@ -21,7 +21,7 @@ const probe = `(module
   (func (export "emscripten_stack_get_current") (result i32) (global.get $sp))
   (func (export "_emscripten_stack_restore") (param i32)
     (global.set $word (i32.load (global.get $sp)))
-    (global.set $padding (i32.load offset=2 (global.get $sp)))
+    (global.set $padding (i32.load offset=5 (global.get $sp)))
     (global.set $sp (local.get 0)))
   (func (export "_emscripten_stack_alloc") (param i32) (result i32)
     (global.set $sp (i32.and (i32.sub (global.get $sp) (local.get 0)) (i32.const -16)))
@@ -68,4 +68,54 @@ test('a checked Emscripten path reserves and restores one stack slot containing 
   );
   const r = await kernel.run(['pathcopy'], { cwd: '/tmp' });
   assert.equal(r.status, 0, `status ${r.status}: ${r.stderr}`);
+});
+
+test('the JS path snapshot and the unwrapped glue decode a short incomplete UTF-8 pathname identically', async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  const withoutBounds = probe
+    .slice(0, probe.indexOf('  (func (export "__main_argc_argv")'))
+    .replace('(export "emscripten_stack_get_free")', '')
+    .replace(
+      '  (memory (export "memory") 2)',
+      '(import "env" "__syscall_mkdirat" (func $mkdir (param i32 i32 i32) (result i32)))\n  (memory (export "memory") 2)'
+    );
+  const src = `${withoutBounds}
+    (func (export "__main_argc_argv") (param i32 i32) (result i32)
+      (global.set $allocs (i32.const 0))
+      (if (call $mkdir (i32.const -100) (i32.const 1024) (i32.const 511)) (then (return (i32.const 1))))
+      (if (call $access (i32.const -100) (i32.const 1024) (i32.const 0) (i32.const 0)) (then (return (i32.const 2))))
+      (if (global.get $allocs) (then (return (i32.const 3))))
+      (i32.const 0)))`;
+  const wabt = await wabtInit();
+  const mod = wabt.parseWat('short-name.wat', src);
+  await kernel.writeFile('/node_modules/fallback/probe.wasm', mod.toBinary({}).buffer);
+  mod.destroy();
+  const fixture = await readFile(
+    new URL('fixtures/dotaccess/bin/dotaccess', import.meta.url),
+    'utf8'
+  );
+  const key = 'var wasmImports={';
+  assert.ok(fixture.includes(key));
+  const glue = fixture.replace(
+    key,
+    `function ___syscall_mkdirat(fd,p,mode){
+    const name=SYSCALLS.getStr(p);
+    if(typeof p==="number")return -28;
+    FS.mkdir(name,mode);
+    return FS.lookupPath(UTF8ToString(1024)).node?0:-44;
+  }${key}__syscall_mkdirat:___syscall_mkdirat,`
+  );
+  await kernel.writeFile('/node_modules/fallback/probe.js', glue);
+  await kernel.writeFile(
+    '/node_modules/fallback/package.json',
+    JSON.stringify({
+      slicc: {
+        abi: 'emscripten',
+        commands: { fallback: { glue: 'probe.js', wasm: 'probe.wasm' } },
+      },
+    })
+  );
+  const r = await kernel.run(['fallback'], { cwd: '/tmp' });
+  assert.equal(r.status, 0, r.stderr);
 });
