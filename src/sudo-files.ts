@@ -16,6 +16,10 @@ interface Read {
   hash: string;
 }
 
+async function fingerprint(bytes: Uint8Array): Promise<Read> {
+  return { head: new Uint8Array(bytes.subarray(0, HEADER_BYTES)), hash: await sha256(bytes) };
+}
+
 interface FileAccess {
   real(path: string): Promise<string>;
   trusted(path: string): Promise<boolean>;
@@ -38,17 +42,30 @@ export class SudoReads {
   private bytes(real: string): Promise<Read | undefined> {
     let read = this.reads.get(real);
     if (!read) {
-      const saved = this.snapshots.get(real);
-      read = (saved ? Promise.resolve(saved) : this.access.read(real)).then(
-        async (data) => ({
-          head: new Uint8Array(data.subarray(0, HEADER_BYTES)),
-          hash: await sha256(data),
-        }),
-        () => undefined
-      );
+      read = this.raw(real).then(fingerprint, () => undefined);
       this.reads.set(real, read);
     }
     return read;
+  }
+
+  private raw(real: string): Promise<Uint8Array> {
+    const saved = this.snapshots.get(real);
+    return saved ? Promise.resolve(saved) : this.access.read(real);
+  }
+
+  async manifest(
+    path: string,
+    verify: (real: string, bytes: Uint8Array) => Promise<void>
+  ): Promise<string> {
+    const real = await this.access.real(path);
+    this.saw(path, real);
+    const bytes = new Uint8Array(await this.raw(real));
+    await verify(real, bytes);
+    const read = await fingerprint(bytes);
+    const earlier = this.reads.get(real);
+    const consistent = !earlier || (await earlier)?.hash === read.hash;
+    this.reads.set(real, Promise.resolve(consistent ? read : undefined));
+    return new TextDecoder().decode(bytes);
   }
 
   private saw(path: string, real: string): void {

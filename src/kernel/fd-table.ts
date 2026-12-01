@@ -87,7 +87,10 @@ export interface PollState {
   error?: boolean;
 }
 
+export const PATH_ONLY = 0o10000000;
+
 export interface KernelFile {
+  pathOnly?: true;
   reopen?(write: boolean): OpenFile;
 
   read?(max: number, signal?: AbortSignal): Promise<Uint8Array>;
@@ -391,6 +394,15 @@ export class FdTable {
   private readonly cloexec = new Set<number>();
 
   private readonly status = new Map<number, number>();
+
+  preopened(path: string, id: string): boolean {
+    for (const open of this.fds.values()) {
+      const m = open.file.heldMeta;
+      if (!m || !('dir' in m) || !m.preopen || m.preopen === '.' || m.preopen === './') continue;
+      if (m.rootId !== undefined ? m.rootId === id : m.dir === path) return true;
+    }
+    return false;
+  }
 
   get(fd: number): OpenFile {
     const file = this.fds.get(fd);

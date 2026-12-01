@@ -174,7 +174,7 @@ export type WasmSyscall =
     }
   | { op: 'fd-pread'; fd: number; offset: number; max: number }
   | { op: 'fd-pwrite'; fd: number; offset: number; body: Uint8Array }
-  | { op: 'fd-resize'; fd: number; size: number }
+  | { op: 'fd-resize'; fd: number; size: number; posix?: true }
   | { op: 'fd-vfs-stat'; fd: number; identity?: boolean; full?: boolean }
   | { op: 'fd-chmod'; fd: number; mode: number }
   | { op: 'fd-chown'; fd: number; uid?: number; gid?: number }
@@ -391,6 +391,12 @@ function isVfsSyscall(req: FdSyscall): req is VfsSyscall {
     req.op === 'fd-chown' ||
     req.op === 'fd-utimes'
   );
+}
+
+function resizeRights(file: KernelFile, posix?: boolean): void {
+  if (!posix) return;
+  if (file.pathOnly) throw new KernelError('EBADF');
+  if (!file.write) throw new KernelError('EINVAL');
 }
 
 function isFdSyscall(req: WasmSyscall): req is FdSyscall {
@@ -2057,6 +2063,7 @@ export class WasmProcess {
       case 'fd-pwrite':
         return { ok: true, kind: 'json', json: await file.pwrite(req.body, req.offset) };
       case 'fd-resize':
+        resizeRights(file, req.posix);
         await file.resize(req.size);
         return { ok: true, kind: 'void' };
       case 'fd-vfs-stat': {

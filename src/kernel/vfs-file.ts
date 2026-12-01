@@ -11,7 +11,7 @@ import {
 } from '../fs/types.ts';
 import type { KeptFile, UnlinkHolder } from '../fs/unlinked.ts';
 import { joinName, parentOf, realDir, realTarget } from '../fs/walk.ts';
-import { KernelError, OpenFile } from './fd-table.ts';
+import { KernelError, OpenFile, PATH_ONLY } from './fd-table.ts';
 import { InodeTimes } from './inode-times.ts';
 
 export interface VfsFileFs extends Partial<AsyncRangedIo> {
@@ -1210,6 +1210,7 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
     });
 
   return new OpenFile({
+    ...(opts.flags & PATH_ONLY ? { pathOnly: true } : {}),
     read: readable
       ? (max) =>
           serial(async () => {
