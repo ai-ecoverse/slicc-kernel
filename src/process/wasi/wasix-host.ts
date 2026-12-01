@@ -146,7 +146,7 @@ export class WasixHost {
     });
   }
 
-  private dispositions(ptr: number, count: number) {
+  private dispositions(ptr: number, count: number, strict: boolean) {
     const entries = this.mem.bytes(ptr, count * 2);
     let defaults = 0;
     let ignored = 0;
@@ -155,7 +155,7 @@ export class WasixHost {
       const disposition = entries[i + 1] as number;
       if (sig < 1 || sig > 64 || disposition > 1) throw new WasiError('EINVAL');
       if (sig > 31) {
-        if (disposition) throw new WasiError('ENOTSUP');
+        if (strict && disposition) throw new WasiError('ENOTSUP');
         continue;
       }
       const bit = sigbit(sig);
@@ -175,7 +175,7 @@ export class WasixHost {
       search: search !== 0,
       path: this.str(p, pl),
       ops: this.spawnOps(ops, opc),
-      dispositions: this.dispositions(d, dc),
+      dispositions: this.dispositions(d, dc, attrs !== undefined),
       ...(attrs ? { attrs } : {}),
     });
     this.mem.view().setUint32(out, pid, true);
@@ -420,7 +420,7 @@ export class WasixHost {
           search: search !== 0,
           path: this.str(p, pl),
           ops: this.spawnOps(ops, opc),
-          dispositions: this.dispositions(d, dc),
+          dispositions: this.dispositions(d, dc, false),
         });
         mem.view().setUint32(out, pid, true);
       },

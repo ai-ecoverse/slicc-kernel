@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include <errno.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,7 +17,32 @@ extern int spawn1(const char *, size_t, const char **, size_t, const char **, si
 __attribute__((import_module("slicc"), import_name("cred_set")))
 extern int cred_set(int, int, int, int, int, int);
 
+static int stdio_spawn(int close_stdin) {
+    const char *bash[] = {"/usr/bin/bash", "-c", "read -r value || echo thread-eof"};
+    const char *python[] = {"/usr/bin/python3", "-c", "import os; print('closed-eof' if os.read(0, 1) == b'' else 'unexpected input')"};
+    const char **args = close_stdin ? python : bash;
+    __wasi_proc_spawn_fd_op_t action = {.cmd = __WASI_PROC_SPAWN_FD_OP_NAME_CLOSE, .fd = 0};
+    __wasi_pid_t pid;
+    int err = spawn1(args[0], strlen(args[0]), args, 3, NULL, 0, &action, close_stdin,
+                     NULL, 0, 0, "", 0, 0, 0, 0, 0, &pid);
+    if (err) return err;
+    int status;
+    return waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+static void *thread_spawn(void *out) {
+    *(int *)out = stdio_spawn(0);
+    return NULL;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "close") == 0) return stdio_spawn(1);
+    if (argc == 2 && strcmp(argv[1], "thread") == 0) {
+        int status = 1;
+        pthread_t t;
+        if (pthread_create(&t, NULL, thread_spawn, &status) || pthread_join(t, NULL)) return 1;
+        return status;
+    }
     if (argc != 5) return 2;
     int flags = atoi(argv[1]);
     int id = atoi(argv[2]);

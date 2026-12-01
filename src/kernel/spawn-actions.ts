@@ -2,7 +2,7 @@ import { X_OK } from '../fs/access.ts';
 import { type Guard, need } from '../fs/dac.ts';
 import type { KernelFs } from '../fs/types.ts';
 import { joinName, parentOf, realDir } from '../fs/walk.ts';
-import { type FdTable, KernelError } from './fd-table.ts';
+import { deviceFile, type FdTable, KernelError } from './fd-table.ts';
 
 export interface SpawnFdOp {
   cmd: 'close' | 'dup2' | 'open' | 'chdir' | 'fchdir';
@@ -34,8 +34,9 @@ function from(cwd: string, path: string): string {
 }
 
 async function directory(host: ActionHost, path: string): Promise<string> {
-  if (host.guard) await need(host.guard, 'chdir', path, X_OK, { directory: true });
-  const real = await realDir(host.fs, path);
+  const real = host.guard
+    ? (await need(host.guard, 'chdir', path, X_OK, { directory: true })).path
+    : await realDir(host.fs, path);
   if (!(await host.fs.stat(real)).isDirectory) throw new KernelError('ENOTDIR');
   return real;
 }
@@ -86,5 +87,6 @@ export async function spawnActions(host: ActionHost, cwd: string, actions: Spawn
     } else throw new KernelError('EINVAL');
   }
   for (const fd of fds.numbers()) if (!keep.has(fd)) await fds.close(fd);
+  for (const fd of [0, 1, 2]) if (!fds.has(fd)) fds.installAt(fd, deviceFile('null'));
   return { cwd, ...(moved ? { chdir: true as const } : {}) };
 }

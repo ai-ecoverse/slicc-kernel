@@ -51,10 +51,26 @@ async function spawn(flags, cwd = '', group = '0') {
   return got.stdout.trim();
 }
 
-test('RESETIDS selects the real UID and GID before the first chdir; without it both effective IDs are inherited', async () => {
+test('a spawn can select real IDs or inherit effective IDs', async () => {
   assert.deepEqual(JSON.parse(await spawn(1)).ids, [uid, uid, uid + 1, uid + 1]);
   assert.equal(await spawn(1, '/tmp/attr-dir'), 'errno 2');
   assert.deepEqual(JSON.parse(await spawn(0, '/tmp/attr-dir')).ids, [uid, 0, uid + 1, 0]);
+});
+
+test('a WASIX spawn from a pthread supplies standard input when starting bash', async () => {
+  assert.deepEqual(await kernel.run(['bash', '-c', '/tmp/spawnattrs.wasm thread </dev/null']), {
+    status: 0,
+    stdout: 'thread-eof\n',
+    stderr: '',
+  });
+});
+
+test('a WASIX spawn with a close action on stdin starts Python with an empty input device', async () => {
+  assert.deepEqual(await kernel.run(['/tmp/spawnattrs.wasm', 'close'], { stdin: 'parent input' }), {
+    status: 0,
+    stdout: 'closed-eof\n',
+    stderr: '',
+  });
 });
 
 test('spawn attributes select the process group, session and signal mask and reject unsupported flags before acting', async () => {

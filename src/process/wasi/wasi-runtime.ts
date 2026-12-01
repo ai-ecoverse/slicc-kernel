@@ -452,10 +452,7 @@ async function instantiate(
   linkedStack: WebAssembly.Global | undefined;
 }> {
   const driver = new AsyncifyDriver(host.mem);
-  const wasixHost =
-    isWasix(module) || importsSlicc(module, 'posix_spawn1')
-      ? new WasixHost(host, driver, module)
-      : undefined;
+  const wasixHost = isWasix(module) ? new WasixHost(host, driver, module) : undefined;
   if (wasixHost) {
     wasixHost.threads = threads;
     wasixHost.signals = signals;
