@@ -406,11 +406,13 @@ export type WasiEntry =
       append: boolean;
       path?: string;
       ino?: number;
+      pathOnly?: true;
     }
   | { type: 'file'; file: LocalFile }
   | {
       type: 'dir';
       path: string;
+      pathOnly?: true;
 
       preopen?: string;
       rootId?: string;

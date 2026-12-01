@@ -1,0 +1,13 @@
+{
+  "name": "pathfd",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "pathfd": {
+        "glue": "bin/pathfd",
+        "wasm": "bin/pathfd.wasm"
+      }
+    }
+  }
+}

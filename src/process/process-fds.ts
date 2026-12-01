@@ -87,6 +87,27 @@ function marker(deps: CloexecDeps): (fd: number, on: boolean) => void {
   };
 }
 
+const PATH_FCNTL: ReadonlySet<number> = new Set([
+  F_DUPFD,
+  F_DUPFD_CLOEXEC,
+  F_GETFD,
+  F_SETFD,
+  F_GETFL,
+]);
+
+function pathOnly(deps: CloexecDeps, fd: number): boolean {
+  return ((deps.fs()?.getStream(fd)?.flags ?? 0) & O_PATH) !== 0;
+}
+
+function pathless(syscall: GlueSyscall, deps: CloexecDeps): GlueSyscall {
+  return (fd = -1, ...rest) => (pathOnly(deps, fd) ? -EBADF : syscall(fd, ...rest));
+}
+
+function pathFcntl(fcntl: GlueSyscall, deps: CloexecDeps): GlueSyscall {
+  return (fd = -1, cmd = -1, ...rest) =>
+    !PATH_FCNTL.has(cmd) && pathOnly(deps, fd) ? -EBADF : fcntl(fd, cmd, ...rest);
+}
+
 function cloexecFcntl(fcntl: GlueSyscall, deps: CloexecDeps): GlueSyscall {
   const mark = marker(deps);
   return (fd, cmd, varargs) => {
@@ -166,15 +187,17 @@ function wrapperFactories(
   return {
     ...(timer ? { setitimer: (f: GlueSyscall) => kernelTimer(f, timer) } : {}),
     fcntl: (f) =>
-      cloexecFcntl(deps.locks ? recordLock(f, { ...deps.locks, fs: deps.fs }) : f, deps),
+      pathFcntl(
+        cloexecFcntl(deps.locks ? recordLock(f, { ...deps.locks, fs: deps.fs }) : f, deps),
+        deps
+      ),
     pipe2: (f) => cloexecPipe2(f, deps),
 
     dup3: (f) => cloexecByFlag(quietTarget(f, deps), 2, deps),
     socket: (f) => cloexecByFlag(f, 1, deps),
     accept4: (f) => cloexecByFlag(f, 3, deps),
-    ...(pty
-      ? { ioctl: (f: GlueSyscall) => ptyIoctl(f, { fs: deps.fs, heap: deps.heap, kernel: pty }) }
-      : {}),
+    ioctl: (f) =>
+      pathless(pty ? ptyIoctl(f, { fs: deps.fs, heap: deps.heap, kernel: pty }) : f, deps),
   };
 }
 
@@ -231,7 +254,48 @@ interface UtimeFs {
   ErrnoError?: new (errno: number) => Error;
 }
 
-const O_PATH = 0o10000000;
+export const O_PATH = 0o10000000;
+
+type StreamCall = (stream: ProcessStream, ...rest: unknown[]) => unknown;
+type FdCall = (fd: number, ...rest: unknown[]) => unknown;
+
+interface PathOnlyFs {
+  getStream(fd: number): ProcessStream | null;
+  ErrnoError: new (errno: number) => Error;
+  read?: StreamCall;
+  write?: StreamCall;
+  llseek?: StreamCall;
+  mmap?: StreamCall;
+  ftruncate?: FdCall;
+  fchmod?: FdCall;
+  fchown?: FdCall;
+}
+
+const STREAM_CALLS = ['read', 'write', 'llseek'] as const;
+const FD_CALLS = ['ftruncate', 'fchmod', 'fchown'] as const;
+
+export function refusePathOnly(Fs: ProcessFs): void {
+  const fs = Fs as unknown as PathOnlyFs;
+  const refuse = (flags: number | undefined) => {
+    if ((flags ?? 0) & O_PATH) throw new fs.ErrnoError(EBADF);
+  };
+  for (const name of STREAM_CALLS) {
+    const own = fs[name];
+    if (typeof own !== 'function') continue;
+    fs[name] = (stream, ...rest) => {
+      refuse(stream?.flags);
+      return own.call(fs, stream, ...rest);
+    };
+  }
+  for (const name of FD_CALLS) {
+    const own = fs[name];
+    if (typeof own !== 'function') continue;
+    fs[name] = (fd, ...rest) => {
+      refuse(fs.getStream(fd)?.flags);
+      return own.call(fs, fd, ...rest);
+    };
+  }
+}
 
 interface MayOpenFs {
   mayOpen?(node: { mode: number }, flags: number): number;
@@ -242,8 +306,7 @@ export function pathOpensLinks(Fs: ProcessFs): void {
   const fs = Fs as unknown as MayOpenFs;
   const { mayOpen, isLink } = fs;
   if (!mayOpen || !isLink) return;
-  fs.mayOpen = (node, flags) =>
-    flags & O_PATH && isLink.call(fs, node.mode) ? 0 : mayOpen.call(fs, node, flags);
+  fs.mayOpen = (node, flags) => (flags & O_PATH ? 0 : mayOpen.call(fs, node, flags));
 }
 
 type Syscall = (...args: number[]) => number;
@@ -333,6 +396,7 @@ export function kernelUmask(imports: WebAssembly.Imports, deps: UmaskDeps): void
   const { glue } = deps;
   wrapImport(imports, 'openat', glue, (openat) => (dirfd, path, flags, varargs) => {
     const memory = deps.memory();
+    if (flags & O_PATH) flags &= O_PATH | O_CLOEXEC | 0o200000 | 0o400000;
     if (flags & O_CREAT && varargs && memory) new Int32Array(memory.buffer)[varargs >> 2] &= ~umask;
     return openat(dirfd, path, flags, varargs);
   });
@@ -468,7 +532,7 @@ export function syncFsync(
     if (key === undefined || !original?.isAsync) continue;
     namespace[key] = (fd: number) => {
       const stream = fs()?.getStream(fd);
-      if (!stream) return EBADF;
+      if (!stream || stream.flags & O_PATH) return EBADF;
       if (persistsItself(stream)) return original(fd);
       try {
         const result = stream.stream_ops.fsync?.(stream);
@@ -511,6 +575,7 @@ function readInto(sys: PositionalDeps['sys'], kfd: number, target: Uint8Array, a
 function positioned(original: Positional, write: boolean, deps: PositionalDeps): Positional {
   return (fd, iov, iovcnt, ...rest) => {
     const stream = deps.fs()?.getStream(Number(fd));
+    if (stream && stream.flags & O_PATH) return EBADF;
     const memory = deps.memory();
     const kfd = stream?.sliccKernelFile ? stream.sliccKernelFd : undefined;
     if (kfd === undefined || !memory || !(write ? deps.sys.pwrite : deps.sys.pread)) {
@@ -585,9 +650,11 @@ function staging(Fs: ProcessFs, length: number): Uint8Array {
 
 export function useFileMmap(Fs: ProcessFs, deps: MmapDeps): void {
   const fs = Fs as ProcessFs & { mmap?: Mmap };
+  refusePathOnly(Fs);
   const mmap = fs.mmap;
   if (typeof mmap !== 'function') return;
   fs.mmap = (stream, length, position, prot, flags) => {
+    if (stream.flags & O_PATH) throw new Fs.ErrnoError(EBADF);
     const memalign = deps.memalign();
     const memory = deps.memory();
     const shared = (flags & MAP_TYPE) !== MAP_PRIVATE && (prot & PROT_WRITE) !== 0;

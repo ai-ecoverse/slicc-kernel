@@ -50,7 +50,7 @@ const O_RDWR = 0o2;
 const O_APPEND = 0o2000;
 
 export type WasiForkFd =
-  | { fd: number; type: 'kernel'; nonblock: boolean; append: boolean }
+  | { fd: number; type: 'kernel'; nonblock: boolean; append: boolean; pathOnly?: true }
   | { fd: number; type: 'dir'; path: string; preopen?: string; rootId?: string; twin?: number }
   | { fd: number; type: 'device'; device: Device; access?: DeviceAccess };
 
@@ -174,7 +174,12 @@ export class WasiFds {
       }
 
       const nonblock = ((flags ?? 0) & O_NONBLOCK) !== 0;
-      this.table.set(at, { ...kernelEntry(), nonblock, ...(kind ? { kind } : {}) });
+      this.table.set(at, {
+        ...kernelEntry(),
+        nonblock,
+        ...(kind ? { kind } : {}),
+        ...(kind === 'file' && this.kernel.sys.access?.(at) === 'path' && { pathOnly: true }),
+      });
     }
     for (const [i, entry] of preopens.entries()) {
       this.kernel.call({ op: 'fd-reserve', fd: 3 + i, meta: metaOf(entry) as HeldMeta });
@@ -188,10 +193,15 @@ export class WasiFds {
     return at;
   }
 
-  preopenAt(path: string, name: string): number {
+  preopenAt(path: string, name: string, pathOnly = false): number {
     const at = normalize(path);
     if (!name || name === '.' || name === './')
-      return this.install({ type: 'dir', path: at, preopen: name });
+      return this.install({
+        type: 'dir',
+        path: at,
+        preopen: name,
+        ...(pathOnly && { pathOnly: true }),
+      });
     return this.install(namedPreopen(at, name, this.fs.stat(at)));
   }
 
@@ -306,7 +316,9 @@ export class WasiFds {
     } catch {
       return kernelEntry();
     }
-    return info?.meta && 'dir' in info.meta ? { type: 'dir', path: info.meta.dir } : kernelEntry();
+    return info?.meta && 'dir' in info.meta
+      ? { type: 'dir', path: info.meta.dir, ...preopenOf(info.meta) }
+      : { ...kernelEntry(), ...(info?.pathOnly && { pathOnly: true }) };
   }
 
   private fetch(fd: number): WasiEntry | undefined {
@@ -382,6 +394,18 @@ export class WasiFds {
       .filter(([, e]) => e.type === 'kernel' && e.kind === 'socket')
       .map(([fd]) => fd)
       .sort((a, b) => a - b);
+  }
+
+  adoptPathOnly(fd: number, path: string): void {
+    this.table.set(fd, {
+      type: 'kernel',
+      kind: 'file',
+      nonblock: false,
+      append: false,
+      path,
+      pathOnly: true,
+    });
+    this.bump(fd);
   }
 
   adopt(fd: number, kind: KernelFdKind, nonblock: boolean, dgram = false): void {
@@ -524,7 +548,13 @@ export class WasiFds {
     if (this.shared) return out;
     for (const [fd, e] of this.table) {
       if (e.type === 'kernel')
-        out.push({ fd, type: 'kernel', nonblock: e.nonblock, append: e.append });
+        out.push({
+          fd,
+          type: 'kernel',
+          nonblock: e.nonblock,
+          append: e.append,
+          ...(e.pathOnly && { pathOnly: true }),
+        });
       else if (e.type === 'dir') out.push({ fd, type: 'dir', path: e.path, ...preopenOf(e) });
       else if (e.type === 'device') out.push({ fd, ...deviceEntry(e) });
     }
@@ -535,7 +565,12 @@ export class WasiFds {
     this.table.clear();
     for (const f of fds) {
       if (f.type === 'kernel')
-        this.table.set(f.fd, { type: 'kernel', nonblock: f.nonblock, append: f.append });
+        this.table.set(f.fd, {
+          type: 'kernel',
+          nonblock: f.nonblock,
+          append: f.append,
+          ...(f.pathOnly && { pathOnly: true }),
+        });
       else if (f.type === 'dir')
         this.table.set(f.fd, { type: 'dir', path: f.path, ...preopenOf(f) });
       else this.table.set(f.fd, deviceEntry(f));
@@ -1040,10 +1075,10 @@ export class WasiFds {
     return this.regular(path, s, oflags, rights, fdflags, mode);
   }
 
-  private openDirectory(path: string, st: SyncFsBridgeStat): number {
+  openDirectory(path: string, st: SyncFsBridgeStat, pathOnly = false): number {
     const real = st.plainDir ? path : physical(this.fs, path, true);
     const id = !this.fs.owners && st.ino !== undefined ? `${st.dev ?? 0}:${st.ino}` : undefined;
-    return this.install({ type: 'dir', path: real }, 3, id);
+    return this.install({ type: 'dir', path: real, ...(pathOnly && { pathOnly: true }) }, 3, id);
   }
 
   private nofollow = false;
@@ -1093,7 +1128,10 @@ export class WasiFds {
   ): number {
     if (s?.isFifo) return this.kernelFifo(path, s, oflags, rights, fdflags);
     if (s?.isSocket) throw new WasiError('ENXIO');
-    if (this.shared || this.kernelHolds(path, s)) {
+    const buffer = !created && (this.buffers.get(path) ?? this.sharing(path, s));
+    if (buffer && !this.otherFile(buffer, s)) this.promoteFiles(buffer);
+    const access = openAccess(s, oflags, rights);
+    if (!access.readable || this.shared || this.kernelHolds(path, s)) {
       return this.kernelFile(path, s, oflags, rights, fdflags, mode, created);
     }
     return this.install({
@@ -1177,7 +1215,7 @@ export class WasiFds {
     const ranged = st.ranged ? st.size : undefined;
     const asked =
       (want & 4 ? HOLD_READ : 0) | (want & 2 ? HOLD_WRITE : 0) | (made ? HOLD_CREATED : 0);
-    const asking = this.fs.owners ? asked : asked & HOLD_WRITE;
+    const asking = this.fs.owners ? asked : asked & ~HOLD_CREATED;
     const handle = this.fs.hold?.(path, true, true, undefined, asking, {
       gen: st.gen,
       ...(this.nofollow ? { nofollow: true } : {}),
@@ -1384,12 +1422,14 @@ function namedPreopen(
   return { type: 'dir', path, preopen, ...(rootId !== undefined && { rootId }) };
 }
 
-function preopenOf(e: { preopen?: string; rootId?: string; twin?: number }): {
+function preopenOf(e: { preopen?: string; rootId?: string; twin?: number; pathOnly?: true }): {
+  pathOnly?: true;
   preopen?: string;
   rootId?: string;
   twin?: number;
 } {
   return {
+    ...(e.pathOnly && { pathOnly: true }),
     ...(e.rootId !== undefined && { rootId: e.rootId }),
     ...(e.preopen ? { preopen: e.preopen } : {}),
     ...(e.twin !== undefined ? { twin: e.twin } : {}),
@@ -1414,6 +1454,7 @@ function entryOf(info: FdInfo): WasiEntry | undefined {
     dgram: info.dgram === true,
     nonblock: ((info.flags ?? 0) & O_NONBLOCK) !== 0,
     append: ((info.flags ?? 0) & O_APPEND) !== 0,
+    ...(info.pathOnly ? { pathOnly: true as const } : {}),
   };
 }
 
@@ -1456,7 +1497,7 @@ function promoteRequest(
       : {}),
 
     ...(!joins && f.buffer.isDirty() ? { dirty: true } : {}),
-    ...(f.buffer.handle !== undefined ? { handle: f.buffer.handle } : {}),
+    ...(!orphan && f.buffer.handle !== undefined ? { handle: f.buffer.handle } : {}),
     ...(f.buffer.handle !== undefined && f.ino !== undefined ? { ino: f.ino } : {}),
   };
 }

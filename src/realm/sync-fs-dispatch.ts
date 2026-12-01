@@ -401,6 +401,26 @@ interface GuardPaths {
   arg2?: string;
 }
 
+const CONTENT_NEEDS: ReadonlyMap<SyncFsOp, number> = new Map<SyncFsOp, number>([
+  ['read', HOLD_READ],
+  ['pread', HOLD_READ],
+  ['write', HOLD_WRITE],
+  ['pwrite', HOLD_WRITE],
+  ['append', HOLD_WRITE],
+  ['truncate', HOLD_WRITE],
+]);
+
+function validHandle(entry: SyncFsTokenEntry, req: SyncFsRequest): boolean {
+  if (req.handle === undefined) return true;
+  const access = entry.accessOf?.(req.handle);
+  if (access === undefined) return false;
+  if (req.op === 'stat' || req.op === 'kept') return true;
+  if (req.op === 'hold') return req.mode === 2;
+  if (CHOWN_OPS.has(req.op)) return access !== 0;
+  const need = CONTENT_NEEDS.get(req.op);
+  return need !== undefined && (access & need) === need;
+}
+
 async function guard(
   g: Guard,
   path: string,
@@ -485,7 +505,7 @@ async function guard(
       if (req.handle === undefined) await fileWritable(g, op, path);
       return { path: await walkSafe(g, path, true) };
     case 'write':
-      if (req.handle === undefined && req.mode !== 1) await writable(g, op, path);
+      if (req.handle === undefined) await writable(g, op, path);
       return { path: await walkSafe(g, path, true) };
     default:
       return { path: await walkSafe(g, path, true) };
@@ -496,7 +516,7 @@ async function opening(entry: SyncFsTokenEntry, path: string, mode: number): Pro
   const g = guardOf(entry);
   const want = (mode & HOLD_READ ? R_OK : 0) | (mode & HOLD_WRITE ? W_OK : 0);
   const created = (mode & HOLD_CREATED) !== 0 && entry.created?.take(path) === true;
-  if (g && want !== 0 && !created) {
+  if (g && !created) {
     await need(g, 'open', path, want, { directory: false });
   }
 }
@@ -511,30 +531,32 @@ async function writing(entry: SyncFsTokenEntry, path: string, mode: number): Pro
   if (mode & HOLD_WRITE) await entry.fs.mayWrite?.(path);
 }
 
+const ACCESS_BITS = HOLD_READ | HOLD_WRITE;
+
 async function holdOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
   const mode = req.mode ?? 0;
   const [on, open] = [(mode & 1) === 1, (mode & 2) === 2];
-  if (on && open) {
-    for (;;) {
-      const r = entry.replacements;
-      await r?.settled(path);
-      const gen = r?.generation() ?? 0;
-      await opening(entry, path, mode);
-      if (req.nofollow && (await entry.fs.lstat(path).catch(() => undefined))?.isSymbolicLink) {
-        throw syncError('ELOOP', path);
-      }
-      const real = await entry.fs.realpath?.(path, true).catch(() => path);
-      await writing(entry, real ?? path, mode);
-      await entry.source?.open(path, real);
-      await stillThere(entry, path, req);
-      if (req.nofollow && !(await ownEntry(entry, path, real ?? path))) continue;
-      const fid = req.ino === undefined ? undefined : await idOf(entry, real ?? path);
-      if (!r || (!r.missed(path) && !r.changedSince(path, gen) && !r.inFlight?.(path)))
-        return json(await heldOpen(entry, path, real, req, fid));
-    }
+  if (!(on && open)) {
+    entry.hold?.(path, on, open, undefined, req.handle);
+    return done;
   }
-  entry.hold?.(path, on, open, undefined, req.handle);
-  return done;
+  for (;;) {
+    const r = entry.replacements;
+    await r?.settled(path);
+    const gen = r?.generation() ?? 0;
+    await opening(entry, path, mode);
+    if (req.nofollow && (await entry.fs.lstat(path).catch(() => undefined))?.isSymbolicLink) {
+      throw syncError('ELOOP', path);
+    }
+    const real = await entry.fs.realpath?.(path, true).catch(() => path);
+    await writing(entry, real ?? path, mode);
+    if (mode & ACCESS_BITS) await entry.source?.open(path, real);
+    await stillThere(entry, path, req);
+    if (req.nofollow && !(await ownEntry(entry, path, real ?? path))) continue;
+    const fid = req.ino === undefined ? undefined : await idOf(entry, real ?? path);
+    if (!r || (!r.missed(path) && !r.changedSince(path, gen) && !r.inFlight?.(path)))
+      return json(await heldOpen(entry, path, real, req, fid));
+  }
 }
 
 async function heldOpen(
@@ -544,7 +566,8 @@ async function heldOpen(
   req: SyncFsRequest,
   fid: string | undefined
 ): Promise<number | { handle: number; real: string } | null> {
-  const handle = entry.hold?.(path, true, true, real, undefined, req.ino, fid);
+  const access = (req.mode ?? 0) & ACCESS_BITS;
+  const handle = entry.hold?.(path, true, true, real, undefined, req.ino, fid, access);
   if (handle === undefined) return null;
   await entry.announceHold?.(real ?? path, fid, ((req.mode ?? 0) & HOLD_CREATED) !== 0);
   return real !== undefined && real !== path ? { handle, real } : handle;
@@ -837,6 +860,12 @@ export async function dispatchSyncFs(req: SyncFsRequest): Promise<SyncFsResult> 
   served++;
   const entry = resolveSyncFsToken(req.token);
   if (!entry) return { ok: false, errno: 'EACCES', message: 'sync-fs: unknown or revoked token' };
+  if (!validHandle(entry, req)) return { ok: false, errno: 'EBADF', message: req.path };
+  if (req.handle !== undefined) {
+    const path = entry.heldAt?.(req.handle);
+    if (path === undefined) return { ok: false, errno: 'EBADF', message: req.path };
+    return serveRequest(entry, { ...req, path });
+  }
   if (!req.directory && !req.targetDirectory) return serveRequest(entry, req);
   return routedRequest(entry, req);
 }
@@ -1103,7 +1132,10 @@ async function dispatchPath(entry: SyncFsTokenEntry, req: SyncFsRequest): Promis
       return json((await usageAt(entry, resolvedPath)) ?? (await storageUsage()));
     if (entry.revoked?.(resolvedPath))
       return { ok: false, errno: 'EIO', message: `${resolvedPath} was unmounted` };
-    if ((req.op === 'write' && req.mode === 1) || UNLINKED_OPS.has(req.op)) {
+    if (
+      (req.op === 'write' && (req.mode === 1 || req.handle !== undefined)) ||
+      UNLINKED_OPS.has(req.op)
+    ) {
       return await gatedByHandle(entry, opEntry, resolvedPath, req, opReq);
     }
     if (!entry.own || !OWN_OPS.has(req.op)) return await run(opEntry, resolvedPath, opReq);

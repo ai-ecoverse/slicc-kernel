@@ -224,7 +224,7 @@ export interface ProcessSys {
 
   heldMeta?(fd: number): HeldMeta | undefined;
 
-  access?(fd: number): 'read' | 'write' | undefined;
+  access?(fd: number): 'read' | 'write' | 'path' | undefined;
 
   size?(fd: number): number;
   fdStat?(fd: number): object | undefined;
@@ -271,6 +271,7 @@ export interface StreamOps {
 }
 
 export interface ProcessStream {
+  sliccHold?: { handle: number };
   fd: number;
   stream_ops: StreamOps;
   sliccKernelFd?: number;

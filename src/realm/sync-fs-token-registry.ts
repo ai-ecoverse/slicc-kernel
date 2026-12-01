@@ -18,8 +18,10 @@ export interface SyncFsTokenEntry {
     real?: string,
     handle?: number,
     ino?: number,
-    fid?: string
+    fid?: string,
+    access?: number
   ) => number | undefined;
+  accessOf?: (handle: number) => number | undefined;
   keptFor?: (handle: number) => KeptFile | undefined;
   heldAt?: (handle: number) => string | undefined;
   boundIno?: (handle: number) => { ino: number; fid?: string; doubt: number } | undefined;

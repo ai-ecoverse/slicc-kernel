@@ -128,6 +128,8 @@ export interface KernelFile {
 
   held?: true;
 
+  pathOnly?: true;
+
   heldMeta?: HeldMeta;
 
   identity?: object;
@@ -136,7 +138,7 @@ export interface KernelFile {
 }
 
 export type HeldMeta =
-  | { dir: string; preopen?: string; rootId?: string; twin?: number }
+  | { dir: string; preopen?: string; rootId?: string; twin?: number; pathOnly?: true }
   | DeviceMeta;
 
 export interface DeviceMeta {
@@ -332,7 +334,12 @@ export function deviceFile(device: KernelDevice, access?: DeviceAccess): OpenFil
 }
 
 export function heldFile(meta?: HeldMeta): OpenFile {
-  return new OpenFile({ held: true, ...(meta ? { heldMeta: meta } : {}), close: () => {} });
+  return new OpenFile({
+    held: true,
+    ...(meta ? { heldMeta: meta } : {}),
+    ...(meta && 'dir' in meta && meta.pathOnly ? { pathOnly: true } : {}),
+    close: () => {},
+  });
 }
 
 export type KernelFdKind =
@@ -353,7 +360,7 @@ export function kernelFdKind(file: KernelFile): Exclude<KernelFdKind, 'socket'> 
   if (file.sealed) return 'sealed';
   if (file.clipboard) return 'clipboard';
   if (file.embedder) return 'embedder';
-  return file.seek ? 'file' : 'stream';
+  return file.seek || file.pathOnly ? 'file' : 'stream';
 }
 
 export interface ForkedHandles {

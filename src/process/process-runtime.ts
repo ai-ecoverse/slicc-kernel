@@ -56,6 +56,7 @@ import {
   linuxDevices,
   type Memalign,
   noFollowUtimes,
+  O_PATH,
   pathOpensLinks,
   positionalIo,
   syncFsync,
@@ -129,6 +130,11 @@ function deviceSys(
       call({ op: 'fd-dev-meta', path, ...change }, `fd-dev-meta ${path}`);
     },
   };
+}
+
+interface FdAccess {
+  access?: 'read' | 'write';
+  pathOnly?: true;
 }
 
 export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel & LockKernel {
@@ -232,8 +238,8 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
       return (json(call({ op: 'fd-info', fd }, `fd-info ${fd}`)) as { meta?: HeldMeta }).meta;
     },
     access(fd) {
-      return (json(call({ op: 'fd-info', fd }, `fd-info ${fd}`)) as { access?: 'read' | 'write' })
-        .access;
+      const info = json(call({ op: 'fd-info', fd }, `fd-info ${fd}`)) as FdAccess;
+      return info.pathOnly ? 'path' : info.access;
     },
     size(fd) {
       return (json(call({ op: 'fd-vfs-stat', fd }, `fd-vfs-stat ${fd}`)) as { size: number }).size;
@@ -353,8 +359,14 @@ const O_ACCMODE = 3;
 
 const O_DIRECTORY = 0o200000;
 
-const accessMode = (access: 'read' | 'write' | undefined): number =>
-  access === 'read' ? O_RDONLY : access === 'write' ? O_WRONLY : O_RDWR;
+const accessMode = (access: ReturnType<NonNullable<ProcessSys['access']>>): number =>
+  access === 'path'
+    ? O_PATH
+    : access === 'read'
+      ? O_RDONLY
+      : access === 'write'
+        ? O_WRONLY
+        : O_RDWR;
 
 function openDevice(Fs: ProcessFs, fd: number, meta: DeviceMeta): boolean {
   return openAt(Fs, fd, `/dev/${meta.device}`, accessMode(meta.access));
@@ -362,7 +374,7 @@ function openDevice(Fs: ProcessFs, fd: number, meta: DeviceMeta): boolean {
 
 function openHeld(Fs: ProcessFs, fd: number, meta: HeldMeta): boolean {
   return 'dir' in meta
-    ? openAt(Fs, fd, meta.dir, O_RDONLY | O_DIRECTORY)
+    ? openAt(Fs, fd, meta.dir, (meta.pathOnly ? O_PATH : O_RDONLY) | O_DIRECTORY)
     : openDevice(Fs, fd, meta);
 }
 

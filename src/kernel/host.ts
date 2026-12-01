@@ -459,8 +459,9 @@ function inherited(opts: SpawnWasmOptions): { ignored?: number; umask?: number; 
 
 function heldBy(process: WasmProcess, holds: HeldPaths, replacements?: Replacements): void {
   process.keptPath = (path) => holds.keptAt(path)?.hidden;
-  process.keptHandle = (handle) => holds.keptFor(handle)?.hidden;
+  process.keptHandle = (handle) => holds.keptFor(handle)?.hidden ?? holds.pathOf(handle);
   process.holdsHandle = (handle) => holds.holdsHandle(handle);
+  process.handleAccess = (handle) => holds.accessOf(handle);
   if (replacements) process.replacements = replacements;
 }
 
@@ -493,8 +494,9 @@ function holdingToken(
     ...(opts.fileId ? { fileId: opts.fileId } : {}),
     ...(opts.announceHold ? { announceHold: opts.announceHold } : {}),
     ...(opts.renameSeq ? { renameSeq: opts.renameSeq } : {}),
-    hold: (path, on, open, real, handle, ino, fid) =>
-      holds.hold(path, on, open, real, handle, ino, fid),
+    hold: (path, on, open, real, handle, ino, fid, access) =>
+      holds.hold(path, on, open, real, handle, ino, fid, access),
+    accessOf: (handle) => holds.accessOf(handle),
     boundIno: holds.boundIno.bind(holds),
     trust: holds.trust.bind(holds),
     keptFor: (handle) => holds.keptFor(handle),

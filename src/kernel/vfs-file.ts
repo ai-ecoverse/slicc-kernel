@@ -43,6 +43,7 @@ const O_ACCMODE = 0o3;
 const O_WRONLY = 0o1;
 const O_RDWR = 0o2;
 const O_APPEND = 0o2000;
+export const O_PATH = 0o10000000;
 const POSITIONAL_MS = 100;
 
 const SEEK_SET = 0;
@@ -1157,8 +1158,9 @@ export function keepingOpen(
 
 export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): OpenFile {
   const access = opts.flags & O_ACCMODE;
-  const readable = access !== O_WRONLY;
-  const writable = access === O_WRONLY || access === O_RDWR;
+  const named = (opts.flags & O_PATH) !== 0;
+  const readable = !named && access !== O_WRONLY;
+  const writable = !named && (access === O_WRONLY || access === O_RDWR);
 
   const node =
     !nodes || opts.orphan
@@ -1238,6 +1240,7 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
         ...(node.orphaned ? { orphan: true as const } : {}),
       })),
     known: () => node.known(),
+    ...(named ? { pathOnly: true as const } : {}),
     flush: () => serial(() => node.flush()),
     reread: () => serial(async () => node.reread()),
 

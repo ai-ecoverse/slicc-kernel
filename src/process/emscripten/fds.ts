@@ -2,7 +2,7 @@ import type { Termios } from '../../kernel/tty.ts';
 import { TIOCGPTN, TIOCPKT, TIOCSCTTY, TIOCSPTLCK, TIOCSWINSZ } from '../process-pty.ts';
 import type { EmContext } from './context.ts';
 import { EM, negated } from './errno.ts';
-import { fdFlags, O_APPEND, O_CLOEXEC, O_NONBLOCK } from './files.ts';
+import { fdFlags, O_APPEND, O_CLOEXEC, O_NONBLOCK, pathOnly } from './files.ts';
 import { emscriptenErrno } from './wasi.ts';
 
 const F_DUPFD = 0;
@@ -15,6 +15,14 @@ const F_SETLK = 13;
 const F_SETLKW = 14;
 const F_DUPFD_CLOEXEC = 1030;
 const FD_CLOEXEC = 1;
+
+const PATH_FCNTL: ReadonlySet<number> = new Set([
+  F_DUPFD,
+  F_DUPFD_CLOEXEC,
+  F_GETFD,
+  F_SETFD,
+  F_GETFL,
+]);
 
 const TCGETS = 21505;
 const TCSETS = 21506;
@@ -131,6 +139,7 @@ function winsize(ctx: EmContext, fd: number, argp: () => number): number {
 }
 
 function ioctl(ctx: EmContext, fd: number, op: number, varargs: number): number {
+  if (pathOnly(ctx, fd)) return -EM.BADF;
   const request = op >>> 0;
   const argp = () => ctx.mem.view().getUint32(varargs, true);
   if (PTY_REQUESTS.has(request)) return ptyRequest(ctx, fd, request, argp);
@@ -162,6 +171,7 @@ function fcntl(ctx: EmContext, fd: number, cmd: number, varargs: number): number
   const { fds } = ctx.host;
   const arg = () => ctx.mem.view().getInt32(varargs, true);
   fds.get(fd);
+  if (!PATH_FCNTL.has(cmd) && pathOnly(ctx, fd)) return -EM.BADF;
   switch (cmd) {
     case F_DUPFD:
     case F_DUPFD_CLOEXEC: {
