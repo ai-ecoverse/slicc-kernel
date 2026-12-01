@@ -27,6 +27,29 @@ for (const [pkg, args, version] of [
   });
 }
 
+for (const [name, output] of [
+  ['plain', 'plain\n'],
+  ['small', 'plain\n'],
+  ['custom', 'custom 23\n'],
+]) {
+  test(`an optimized emcc ${name} build runs with a mounted FS`, async (t) => {
+    const k = await createNodeKernel({ users: 'off' });
+    t.after(() => k.terminate());
+    for (const file of ['package.json', 'bin/' + name, 'bin/' + name + '.wasm']) {
+      const contents = await readFile(new URL('fixtures/gluestart/' + file, import.meta.url));
+      if (name === 'small' && file.endsWith('.wasm')) {
+        const fields = WebAssembly.Module.imports(new WebAssembly.Module(contents));
+        assert.ok(
+          fields.some((i) => i.kind === 'function' && i.module.length <= 2 && i.name.length <= 2)
+        );
+      }
+      await k.writeFile('/node_modules/gluestart/' + file, contents);
+    }
+    const r = await k.run([name], { cwd: '/tmp' });
+    assert.deepEqual([r.status, r.stdout], [0, output], r.stderr);
+  });
+}
+
 const wat = `(module
   (import "env" "m" (func $mkdir (param i32 i32 i32) (result i32)))
   (memory (export "memory") 2)
@@ -44,8 +67,8 @@ const wat = `(module
   (func (export "__main_argc_argv") (param i32 i32) (result i32)
     (call $mkdir (i32.const -100) (i32.const 1024) (i32.const 511))))`;
 
-async function run(t, source, bindings) {
-  const kernel = await createNodeKernel({ users: 'off' });
+async function run(t, source, bindings, user) {
+  const kernel = await createNodeKernel({ users: user ? 'enforce' : 'off' });
   t.after(() => kernel.terminate());
   const wabt = await wabtInit();
   const mod = wabt.parseWat('composed.wat', source);
@@ -62,15 +85,21 @@ async function run(t, source, bindings) {
       slicc: { abi: 'emscripten', commands: { compose: { glue: 'main.js', wasm: 'main.wasm' } } },
     })
   );
-  return kernel.run(['compose'], { cwd: '/tmp' });
+  if (user && user !== 'root') await kernel.users.add({ name: user });
+  return kernel.run(['compose'], { cwd: '/tmp', ...(user && user !== 'root' ? { user } : {}) });
 }
 
 function probe(t, missing) {
-  return run(t, wat, (marker) =>
+  const source = wat
+    .replace('(memory (export', '(import "env" "begin" (func $begin))\n  (memory (export')
+    .replace('(call $mkdir', '(call $begin)\n    (call $mkdir');
+  return run(t, source, (marker) =>
     [
-      'function ___syscall_mkdirat(fd,path,mode){return mode!==493?2:typeof path!=="object"||SYSCALLS.getStr(path)!=="example"?3:0}',
+      'var reads=0;',
+      'function begin(){const cwd=FS.cwd.bind(FS);FS.cwd=()=>{reads++;return cwd()};reads=0}',
+      'function ___syscall_mkdirat(fd,path,mode){return reads===0?1:mode!==493?2:typeof path!=="object"||SYSCALLS.getStr(path)!=="example"?3:0}',
       ...(missing ? [`function ___syscall_${missing}(){return 0}`] : []),
-      `${marker}m:___syscall_mkdirat,`,
+      `${marker}m:___syscall_mkdirat,begin,`,
     ].join('\n')
   );
 }
@@ -148,6 +177,17 @@ for (const [name, params, args, jsArgs, check] of rows) {
   });
 }
 
+test('a fully minified function outside the creation ABIs may start', async (t) => {
+  const source = wat
+    .replace('(func $mkdir (param i32 i32 i32)', '(func $mkdir (param i32)')
+    .replace(
+      '(call $mkdir (i32.const -100) (i32.const 1024) (i32.const 511))',
+      '(call $mkdir (i32.const 0))'
+    );
+  const r = await run(t, source, (marker) => `const z=()=>0;${marker}m:z,`);
+  assert.equal(r.status, 0, r.stderr);
+});
+
 test('an instrumented import keeps both the creation wrappers and the JS interposer', async (t) => {
   const source = wat.replace('"m" (func $mkdir', '"__syscall_mkdirat" (func $mkdir');
   const r = await run(t, source, (marker) =>
@@ -184,6 +224,41 @@ test('a descriptive Wasm renameat import is checked even if the JS handler has a
   );
   assert.equal(r.status, 0, r.stderr);
 });
+
+for (const [op, target, user, errno] of [
+  ['renameat', '/dev/x', 'root', 63],
+  ['renameat', '/dev/x', 'cone', 2],
+  ['linkat', '/dev/x', 'root', 63],
+  ['linkat', '/dev/x', 'cone', 2],
+  ['linkat', '/proc/x', 'root', 69],
+  ['linkat', '/proc/x', 'cone', 69],
+]) {
+  test(`the glue refuses ${op} into ${target} for ${user} before calling its handler`, async (t) => {
+    const link = op === 'linkat';
+    const source = wat
+      .replace(
+        '"m" (func $mkdir (param i32 i32 i32)',
+        `"q" (func $mkdir (param i32 i32 i32 i32${link ? ' i32' : ''})`
+      )
+      .replace('example', target)
+      .replace(
+        '(func (export "__wasm_call_ctors"))',
+        '(data (i32.const 1200) "/dev/null") (func (export "__wasm_call_ctors"))'
+      )
+      .replace(
+        '(call $mkdir (i32.const -100) (i32.const 1024) (i32.const 511))',
+        `(i32.ne (call $mkdir (i32.const -100) (i32.const 1200) (i32.const -100) (i32.const 1024)${link ? ' (i32.const 0)' : ''}) (i32.const -${errno}))`
+      );
+    const r = await run(
+      t,
+      source,
+      (marker) =>
+        `function ___syscall_${op}(){throw new Error("unexpected glue invocation")}${marker}q:___syscall_${op},`,
+      user
+    );
+    assert.equal(r.status, 0, r.stderr);
+  });
+}
 
 for (const missing of ['symlinkat', 'linkat']) {
   test(`a declared ${missing} handler with no matching import prevents startup`, async (t) => {

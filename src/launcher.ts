@@ -460,6 +460,7 @@ interface Compiled {
   module: WebAssembly.Module;
   memory?: ImportedMemory;
   foreign?: ForeignResults | undefined;
+  pathImports: boolean[];
   named: boolean;
 }
 
@@ -2522,7 +2523,8 @@ export class Launcher {
         : await this.keyed(path, caller, asked, destination);
       const bytes = sum === undefined ? read : await this.pinnedBytes(pin, read);
       const memory = importedMemory(bytes);
-      const foreign = foreignImports(bytes);
+      const pathImports: boolean[] = [];
+      const foreign = foreignImports(bytes, pathImports);
       const libc = libcVersionOf(bytes);
       const named = customSectionsOf(bytes, 'name').length > 0;
       const compiled = this.compile
@@ -2530,7 +2532,7 @@ export class Launcher {
         : await WebAssembly.compile(bytes as BufferSource);
       if (libc !== undefined) this.libcs.set(compiled, libc);
       return {
-        value: { module: compiled, ...(memory ? { memory } : {}), foreign, named },
+        value: { module: compiled, ...(memory ? { memory } : {}), foreign, pathImports, named },
         key: sum === undefined ? readKey : key,
       };
     });
@@ -2819,11 +2821,11 @@ export class Launcher {
       return this.kernelProgram(target, caller);
     }
     if (target.abi !== 'wasi') {
-      const [glue, { module }] = await Promise.all([
+      const [glue, { module, pathImports }] = await Promise.all([
         this.text(target.glue, caller, asked),
         this.module(target.wasm, caller, asked && modulePath(asked)),
       ]);
-      return { glue, module, path: target.glue };
+      return { glue, module, path: target.glue, pathImports };
     }
     const { module, memory, foreign, named } = await this.module(target.wasm, caller, asked);
     const names =

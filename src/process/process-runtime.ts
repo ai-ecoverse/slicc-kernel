@@ -635,11 +635,13 @@ function utimensatOf(module: object): unknown {
 
 function checkedHandlers(
   module: object,
-  wasm: WebAssembly.Module,
+  program: WasmProcessInitMsg['program'],
   imports: WebAssembly.Imports
 ): KernelImports | undefined {
   const glue = ownValue<KernelImports>(module, 'sliccKernelImports');
-  return ownValue(module, 'FS') ? identifyPathImports(wasm, imports, glue) : glue;
+  return ownValue(module, 'FS')
+    ? identifyPathImports(program.module, imports, glue, program.pathImports)
+    : glue;
 }
 
 function alarmTimer(transport: SyncSabTransport) {
@@ -801,7 +803,7 @@ export async function runWasmProcess(
     ): object {
       Promise.resolve()
         .then(() => {
-          const kernelGlue = checkedHandlers(module, init.program.module, imports);
+          const kernelGlue = checkedHandlers(module, init.program, imports);
           wrapCloexecSyscalls(imports, ownValue<GlueSyscalls>(module, 'sliccSyscalls'), {
             fs: () => ownValue<ProcessFs>(module, 'FS'),
             heap: () => (memory ? new Int32Array(memory.buffer) : undefined),

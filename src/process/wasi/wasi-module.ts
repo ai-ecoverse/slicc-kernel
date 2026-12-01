@@ -127,14 +127,17 @@ class Reader {
   }
 }
 
-function readTypes(r: Reader): ForeignResult[] | undefined {
+function readTypes(r: Reader, pathTypes?: boolean[]): ForeignResult[] | undefined {
   const types: ForeignResult[] = [];
   for (let i = r.u32(); i > 0; i--) {
     if (r.byte() !== 0x60) return undefined;
-    for (let n = r.u32(); n > 0; n--) r.valtype();
+    const count = r.u32();
+    let pathArgs = count >= 2 && count <= 5;
+    for (let n = count; n > 0; n--) if (r.valtype() !== 127) pathArgs = false;
     const results: number[] = [];
     for (let n = r.u32(); n > 0; n--) results.push(r.valtype());
     types.push(resultOf(results));
+    pathTypes?.push(pathArgs && results.length === 1 && results[0] === 127);
   }
   return types;
 }
@@ -153,7 +156,12 @@ function skipImport(r: Reader, kind: number): void {
   }
 }
 
-function readImports(r: Reader, types: ForeignResult[]): ForeignResults {
+function readImports(
+  r: Reader,
+  types: ForeignResult[],
+  pathTypes?: boolean[],
+  pathImports?: boolean[]
+): ForeignResults {
   const foreign: ForeignResults = {};
   for (let i = r.u32(); i > 0; i--) {
     const module = r.name();
@@ -161,22 +169,28 @@ function readImports(r: Reader, types: ForeignResult[]): ForeignResults {
     const kind = r.byte();
     if (kind !== 0) skipImport(r, kind);
     else {
-      const type = types[r.u32()] ?? 'other';
+      const index = r.u32();
+      const type = types[index] ?? 'other';
+      pathImports?.push(pathTypes?.[index] ?? true);
       if (!RESERVED_NAMESPACES.has(module)) (foreign[module] ??= {})[field] = type;
     }
   }
   return foreign;
 }
 
-export function foreignImports(bytes: Uint8Array): ForeignResults | undefined {
+export function foreignImports(
+  bytes: Uint8Array,
+  pathImports?: boolean[]
+): ForeignResults | undefined {
   const r = new Reader(bytes);
+  const pathTypes = pathImports && [];
   let types: ForeignResult[] | undefined = [];
   while (r.at < bytes.length) {
     const id = r.byte();
     const end = r.u32() + r.at;
-    if (id === 1) types = readTypes(r);
+    if (id === 1) types = readTypes(r, pathTypes);
     if (!types) return undefined;
-    if (id === 2) return readImports(r, types);
+    if (id === 2) return readImports(r, types, pathTypes, pathImports);
     r.at = end;
   }
   return {};

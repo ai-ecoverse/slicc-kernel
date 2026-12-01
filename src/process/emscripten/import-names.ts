@@ -21,14 +21,16 @@ function syscall(name: string): string | undefined {
   return match?.[1];
 }
 
-const RUNTIME =
-  /^(?:_*(?:emscripten_|slicc_|invoke_|llvm_|__cxa_|__assert_|__call_|__pthread_)\w+|_?\w+_js|__resumeException|__throw_exception_with_stack_trace|_?(?:exit|getaddrinfo|strptime))$/;
-const WASI = /^(?:args_|clock_|environ_|fd_|path_|proc_|random_|sched_|sock_|poll_)\w+$/;
+function descriptive(name: string): boolean {
+  const id = name.replace(/^bound /, '').replace(/^[_$]+/, '');
+  return id.length > 2 && /[A-Za-z]/.test(id) && !/^sys(?:call\d|_)/.test(id);
+}
 
 export function identifyPathImports(
   module: WebAssembly.Module,
   imports: WebAssembly.Imports,
-  handlers: KernelImports = {}
+  handlers: KernelImports = {},
+  pathImports?: readonly boolean[]
 ): KernelImports {
   const known = new Set(
     Object.entries(handlers)
@@ -36,8 +38,10 @@ export function identifyPathImports(
       .map(([, v]) => v)
   );
   const result = { ...handlers };
+  let index = 0;
   for (const imp of WebAssembly.Module.imports(module)) {
     if (imp.kind !== 'function') continue;
+    const candidate = pathImports?.[index++] !== false;
     const fn = imports[imp.module]?.[imp.name];
     if (typeof fn !== 'function') continue;
     const field = syscall(imp.name);
@@ -53,8 +57,7 @@ export function identifyPathImports(
       continue;
     }
     if (name) continue;
-    if (known.has(fn) || RUNTIME.test(imp.name) || RUNTIME.test(fn.name)) continue;
-    if (imp.module === 'wasi_snapshot_preview1' && WASI.test(imp.name)) continue;
+    if (!candidate || known.has(fn) || descriptive(imp.name) || descriptive(fn.name)) continue;
     throw new Error(`slicc-kernel cannot verify the mounted glue import ${imp.module}.${imp.name}`);
   }
   return result;

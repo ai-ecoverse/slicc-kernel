@@ -31,6 +31,7 @@ export interface WasmProgram {
   module: WebAssembly.Module;
   memory?: ImportedMemory;
   foreign?: ForeignResults | undefined;
+  pathImports?: readonly boolean[];
   path?: string;
   names?: string;
   imports?: string;
