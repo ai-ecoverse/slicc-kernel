@@ -3,6 +3,7 @@ import type { HeldMeta, PollState } from '../kernel/fd-table.ts';
 import type { BinfmtLine, MountLine, ProcessListing } from '../kernel/proc-info.ts';
 import type { Termios } from '../kernel/tty.ts';
 import type { EmscriptenFsForHook } from '../realm/emscripten-vfs-hook.ts';
+import type { SyncFsBridgeStat } from '../realm/sync-fs-wire.ts';
 import { useKernelFdMetadata } from './fd-metadata.ts';
 import { wasiErrno } from './wasi-errno.ts';
 
@@ -228,6 +229,7 @@ export interface ProcessSys {
 
   size?(fd: number): number;
   fdStat?(fd: number): object | undefined;
+  fifoStat?(fd: number): SyncFsBridgeStat | undefined;
   fdChmod?(fd: number, mode: number): void;
   fdChown?(fd: number, uid: number | undefined, gid: number | undefined): void;
   fdUtimes?(fd: number, atimeMs: number | null, mtimeMs: number | null, now: boolean): void;
@@ -358,8 +360,8 @@ function nonblocking(stream: ProcessStream): { nonblock: true } | undefined {
 function datesOf(real: object | undefined): Record<string, Date> {
   const dates: Record<string, Date> = {};
   for (const [key, value] of Object.entries(real ?? {}))
-    if (/^[amc]time$/.test(key) && (typeof value === 'string' || typeof value === 'number'))
-      dates[key] = new Date(value);
+    if (/^[amc]time(?:Ms)?$/.test(key) && (typeof value === 'string' || typeof value === 'number'))
+      dates[key.replace(/Ms$/, '')] = new Date(value);
   return dates;
 }
 
@@ -408,7 +410,29 @@ export class KernelStreams {
       this.restarting(() => this.sys.openVfs(path, stream.flags, 0, { fifo: true }))
     );
     this.attach(stream, kfd, false);
+    this.fifoAttrs(stream, kfd, path);
+  }
+
+  fifoAttrs(stream: ProcessStream, kfd: number, path: string): void {
     stream.sliccKernelFifo = path;
+    stream.path = path;
+    if (!this.sys.fifoStat) return;
+    const getattr = () => {
+      const st = this.call(() => this.sys.fifoStat!(kfd));
+      if (!st) throw new this.Fs.ErrnoError(wasiErrno('EBADF'));
+      return {
+        dev: 0,
+        rdev: 0,
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        blocks: 0,
+        blksize: 4096,
+        ...st,
+        ...datesOf(st),
+      };
+    };
+    stream.stream_ops = { ...stream.stream_ops, getattr };
   }
 
   attachSocket(stream: ProcessStream, kfd: number): void {

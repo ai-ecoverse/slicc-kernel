@@ -1,3 +1,4 @@
+import type { FsStat } from '../fs/types.ts';
 import type { ClipboardChannel } from './clipboard.ts';
 import type { DeviceChannel } from './devices.ts';
 import type { EmbedderChannel } from './embedder.ts';
@@ -139,6 +140,7 @@ export interface KernelFile {
 
   fifo?: string;
   fifoId?: string;
+  fifoStat?: FsStat;
   clock?: import('./inode-times.ts').InodeTimes;
   clockOwner?: { uid: number; gid: number; mode: number };
 }
@@ -161,7 +163,7 @@ export function openAccess(flags: number): OpenAccess {
   return mode === 0 ? 'read' : mode === 1 ? 'write' : 'both';
 }
 
-export type KernelDevice = 'null' | 'zero' | 'full' | 'urandom';
+export type KernelDevice = 'null' | 'zero' | 'full' | 'random' | 'urandom';
 
 export function pollFile(file: KernelFile): PollState {
   return file.poll?.() ?? { readable: !!file.read, writable: !!file.write, hangup: false };
@@ -329,7 +331,7 @@ const DEVICE_PATHS: ReadonlyMap<string, KernelDevice> = new Map([
   ['/dev/zero', 'zero'],
   ['/dev/full', 'full'],
   ['/dev/urandom', 'urandom'],
-  ['/dev/random', 'urandom'],
+  ['/dev/random', 'random'],
 ]);
 
 export function deviceAt(path: string): KernelDevice | undefined {
@@ -340,7 +342,7 @@ export function deviceFile(device: KernelDevice, access?: DeviceAccess): OpenFil
   const read = async (max: number): Promise<Uint8Array> => {
     if (device === 'null') return new Uint8Array(0);
     const out = new Uint8Array(max);
-    if (device === 'urandom') {
+    if (device === 'urandom' || device === 'random') {
       for (let at = 0; at < max; at += 65536) {
         crypto.getRandomValues(out.subarray(at, Math.min(max, at + 65536)));
       }

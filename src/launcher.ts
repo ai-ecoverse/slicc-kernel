@@ -4704,7 +4704,7 @@ export class Launcher {
     nodes.movedAway = (from, to) => this.moved(from, to, nodes);
     nodes.dirtied = (delta) => this.changes.dirtied(delta);
     const kept = keepingOpen(fs, nodes, (path) => this.changes.publish(path));
-    return this.textBusy.view(this.swaps.wrap(unlinked.wrap(kept)));
+    return this.textBusy.view(this.swaps.wrap(unlinked.wrap(kept, (p) => nodes.entryKey(p))));
   }
 
   private async starting(

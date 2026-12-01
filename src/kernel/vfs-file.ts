@@ -227,7 +227,7 @@ export class VfsNode {
   }
 
   async retainMetadata(): Promise<void> {
-    const st = await this.fs.stat?.(this.path);
+    const st = await this.fs.stat?.(this.path).catch(() => undefined);
     if (!st) return;
     this.owner.uid = st.uid ?? 0;
     this.owner.gid = st.gid ?? 0;

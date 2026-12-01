@@ -1,7 +1,9 @@
+import type { FsStat } from '../fs/types.ts';
 import { KernelError, type OpenAccess, OpenFile } from './fd-table.ts';
 import { KernelPipe, type PipeError } from './pipe.ts';
 
 interface Fifo {
+  stat: FsStat;
   pipe: KernelPipe;
   readers: number;
   writers: number;
@@ -22,13 +24,14 @@ export class FifoTable {
   }
 
   async open(
-    key: string,
     path: string,
+    st: FsStat,
     access: OpenAccess,
     nonblock: boolean,
     signal: AbortSignal
   ): Promise<OpenFile> {
-    const fifo = this.entry(key);
+    const key = `${st.dev ?? 0}:${st.ino}`;
+    const fifo = this.entry(key, st);
     if (access === 'write' && nonblock && fifo.readers === 0) {
       this.drop(key, fifo);
       throw new KernelError('ENXIO');
@@ -57,10 +60,11 @@ export class FifoTable {
     return this.end(key, path, fifo, reads, writes);
   }
 
-  private entry(key: string): Fifo {
+  private entry(key: string, st: FsStat): Fifo {
     let fifo = this.fifos.get(key);
     if (!fifo) {
       fifo = {
+        stat: { ...st },
         pipe: new KernelPipe(),
         readers: 0,
         writers: 0,
@@ -69,7 +73,7 @@ export class FifoTable {
         waiters: [],
       };
       this.fifos.set(key, fifo);
-    }
+    } else Object.assign(fifo.stat, st);
     return fifo;
   }
 
@@ -126,6 +130,7 @@ export class FifoTable {
     return new OpenFile({
       fifo: path,
       fifoId: key,
+      fifoStat: fifo.stat,
       identity: fifo,
       ...(reads
         ? {

@@ -188,23 +188,37 @@ function* terminalStat(name: string): DevStep<SyncFsBridgeStat> {
 function* fdStat(fd: number, path: string): DevStep<SyncFsBridgeStat> {
   const info = yield* fdInfo(fd, path);
   if (info.meta && 'dir' in info.meta) return yield* pathStat(info.meta.dir);
+  if (info.fifoStat) return info.fifoStat;
+  if (info.name === '/dev/ptmx') return yield* devStat(info.name, true);
   if (info.kind === 'file') {
-    const file = (yield { op: 'fd-vfs-stat', fd }) as { path: string; size: number; orphan?: true };
-    if (file.orphan) return { ...nodeStat(0o100600, file.size), isFile: true };
-    const st = yield* pathStat(file.path);
-    return { ...st, size: file.size };
+    const file = (yield { op: 'fd-vfs-stat', fd, full: true }) as {
+      path: string;
+      size: number;
+      orphan?: true;
+      stat?: SyncFsBridgeStat;
+      times?: FdInfo['times'];
+    };
+    const st = file.stat ?? nodeStat(0o100600, file.size);
+    return {
+      ...st,
+      isFile: file.stat?.isFile ?? true,
+      size: file.size,
+      ...file.times,
+      ...(file.orphan && { nlink: 0 }),
+    };
   }
   if (info.meta && 'device' in info.meta) return yield* devStat('/dev/' + info.meta.device, true);
   if (info.terminal) return yield* devStat(info.terminal, true);
   if (CHAR_KINDS.has(info.kind)) return nodeStat(CHAR | 0o666);
   if (info.kind === 'socket') return nodeStat(0o140777);
-  return nodeStat(0o010600);
+  return { ...nodeStat(0o010600), isFifo: true, ...info.times };
 }
 
 function* fdTarget(fd: number, path: string): DevStep<string> {
   const info = yield* fdInfo(fd, path);
   if (info.meta && 'dir' in info.meta) return info.meta.dir;
   if (info.kind === 'file') return ((yield { op: 'fd-vfs-stat', fd }) as { path: string }).path;
+  if (info.name === '/dev/ptmx') return info.name;
   if (info.terminal) return info.terminal;
   if (info.meta && 'device' in info.meta) return `/dev/${(info.meta as DeviceMeta).device}`;
   if (info.kind === 'clipboard' || info.kind === 'sealed' || info.kind === 'embedder')
@@ -230,6 +244,7 @@ function linkStat(target: string): SyncFsBridgeStat {
 }
 
 export function* devStat(abs: string, follow: boolean): DevStep<SyncFsBridgeStat> {
+  if (abs === '/dev/ptmx') return { ...nodeStat(CHAR | 0o666), ...(yield* nodeTimes(abs)) };
   const node = yield* lookup(abs);
   switch (node.kind) {
     case 'dir':
@@ -257,7 +272,10 @@ export function* devStat(abs: string, follow: boolean): DevStep<SyncFsBridgeStat
 
 export function* devMeta(abs: string, follow: boolean, change: DeviceMetaChange): DevStep<boolean> {
   if (!abs.startsWith('/dev/')) return false;
-  if ('mtimeMs' in change && (DEVICES.includes(abs.slice(5)) || /^\/dev\/pts\/\d+$/.test(abs))) {
+  if (
+    'mtimeMs' in change &&
+    (abs === '/dev/ptmx' || DEVICES.includes(abs.slice(5)) || /^\/dev\/pts\/\d+$/.test(abs))
+  ) {
     yield { op: 'fd-dev-meta', path: abs, ...change };
     return true;
   }

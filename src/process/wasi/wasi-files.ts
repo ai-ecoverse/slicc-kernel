@@ -420,7 +420,7 @@ export type WasiEntry =
     }
   | {
       type: 'device';
-      device: 'null' | 'zero' | 'full' | 'urandom';
+      device: 'null' | 'zero' | 'full' | 'random' | 'urandom';
 
       access?: DeviceAccess;
     };

@@ -852,24 +852,14 @@ export class WasiHost {
     const dev = {
       json: (req: Parameters<WasiHost['o']['kernel']['call']>[0]) => this.o.kernel.call(req),
     };
-    const fdOwned = (ref: FdRef): { uid?: number; gid?: number } | undefined => {
-      const { entry, fd } = ref;
-      if (entry.type === 'device') return ROOT_IDS;
-      const kind = ref.kind ?? 'file';
-      if (kind === 'sealed' || kind === 'clipboard') return ROOT_IDS;
-      if (kind === 'tty') return devSync(dev, devFdStat(fd));
-      if (kind !== 'file') return undefined;
-      try {
-        return this.o.fs.stat(this.refPath(ref));
-      } catch (err) {
-        if (!GONE.has((err as { code?: unknown })?.code as string)) throw err;
-        return undefined;
-      }
-    };
+    const fdOwned = (ref: FdRef) => this.fdOwner(ref);
     const fdMode = (ref: FdRef): number => {
       const { fd, kind } = ref;
       if (ref.entry.type === 'device') return DEVICE_MODE;
-      if (kind === 'stream') return S_IFIFO | 0o600;
+      if (kind === 'stream')
+        return (
+          S_IFIFO | ((this.o.kernel.call({ op: 'fd-info', fd }) as FdInfo).fifoStat?.mode ?? 0o600)
+        );
       if (kind === 'sealed' || kind === 'clipboard') return SEALED_MODE;
       if (kind !== undefined && kind !== 'file')
         return devSync(dev, devFdStat(fd)).mode ?? DEVICE_MODE;
@@ -1001,6 +991,22 @@ export class WasiHost {
       },
     };
     return wrap(this.routedImports(table, METADATA_PATHS));
+  }
+
+  private fdOwner(ref: FdRef): { uid?: number; gid?: number } | undefined {
+    const { entry, fd } = ref;
+    const kind = ref.kind ?? 'file';
+    if (entry.type === 'device' || kind === 'sealed' || kind === 'clipboard') return ROOT_IDS;
+    const json = (req: Parameters<WasiHost['o']['kernel']['call']>[0]) => this.o.kernel.call(req);
+    if (kind === 'stream') return (json({ op: 'fd-info', fd }) as FdInfo).fifoStat;
+    if (kind === 'tty') return devSync({ json }, devFdStat(fd));
+    if (kind !== 'file') return undefined;
+    try {
+      return this.o.fs.stat(this.refPath(ref));
+    } catch (err) {
+      if (!GONE.has((err as { code?: unknown })?.code as string)) throw err;
+      return undefined;
+    }
   }
 
   private fdChown(ref: FdRef, uid: number, gid: number): void {
@@ -1830,7 +1836,7 @@ export class WasiHost {
       if (e.access === 'write') throw new WasiError('EBADF');
       if (e.device === 'null') return new Uint8Array(0);
       const out = new Uint8Array(Math.min(max, 65536));
-      return e.device === 'urandom' ? crypto.getRandomValues(out) : out;
+      return e.device === 'urandom' || e.device === 'random' ? crypto.getRandomValues(out) : out;
     }
     return this.file(fd, 'read').read(max);
   }
@@ -1928,7 +1934,11 @@ export class WasiHost {
       });
     if (vfs?.path) return this.statOrphanable(vfs.path, vfs.size, vfs.orphan, vfs.orphan);
     if (kind === 'stream') {
-      const { fifo, terminal, times } = this.o.kernel.call({ op: 'fd-info', fd }) as FdInfo;
+      const { fifoStat, name, terminal, times } = this.o.kernel.call({
+        op: 'fd-info',
+        fd,
+      }) as FdInfo;
+      if (fifoStat) return filestatOf('fifo', fifoStat);
       if (times)
         return filestatOf('pipe', {
           ...times,
@@ -1937,11 +1947,11 @@ export class WasiHost {
           size: 0,
           ino: fd + 1,
         });
-      if (fifo) return filestatOf(fifo, this.o.fs.stat(fifo));
-      if (terminal) {
+      if (terminal || name === '/dev/ptmx') {
+        const target = name ?? terminal!;
         const json = (req: Parameters<WasiHost['o']['kernel']['call']>[0]) =>
           this.o.kernel.call(req);
-        return filestatOf(terminal, devSync({ json }, devStat(terminal, true)));
+        return filestatOf(target, devSync({ json }, devStat(target, true)));
       }
     }
     if (e.type === 'device' || kind === 'device' || kind === 'tty') {
@@ -2166,7 +2176,7 @@ export class WasiHost {
     if (typeof path !== 'string') return this.refStat(path);
     const alias = this.fdAlias(path);
     if (alias) return this.aliasFilestat(path, alias, lookup);
-    if (deviceOf(path)) {
+    if (deviceOf(path) || path === '/dev/ptmx') {
       const json = (req: Parameters<WasiHost['o']['kernel']['call']>[0]) => this.o.kernel.call(req);
       return filestatOf(path, devSync({ json }, devStat(path, true)));
     }

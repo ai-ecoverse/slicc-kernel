@@ -26,6 +26,7 @@ export class PathMarks {
   private readonly flying = new Map<string, number>();
   private readonly waiting = new Set<() => void>();
   private readonly active = new Map<Promise<void>, string>();
+  private readonly naming = new Map<Promise<void>, readonly string[]>();
 
   generation(): number {
     return this.gen;
@@ -56,10 +57,6 @@ export class PathMarks {
       this.touch(p);
     }
     try {
-      if (this.active.size) {
-        const pending = [...this.active].filter(([, at]) => paths.some((p) => within(at, p)));
-        await Promise.all(pending.map(([done]) => done));
-      }
       return await op();
     } finally {
       for (const p of paths) {
@@ -72,8 +69,27 @@ export class PathMarks {
     }
   }
 
+  async namingOperation<T>(paths: readonly string[], op: () => Promise<T>): Promise<T> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.naming.set(promise, paths);
+    try {
+      if (this.active.size) {
+        const pending = [...this.active].filter(([, at]) => paths.some((p) => within(at, p)));
+        await Promise.all(pending.map(([done]) => done));
+      }
+      return await op();
+    } finally {
+      this.naming.delete(promise);
+      resolve();
+    }
+  }
+
   async metadata<T>(path: string, op: () => Promise<T>): Promise<T> {
-    while (this.inFlight(path)) await this.landed(path);
+    while (this.naming.size) {
+      const pending = [...this.naming].filter(([, paths]) => paths.some((p) => within(path, p)));
+      if (!pending.length) break;
+      await Promise.all(pending.map(([done]) => done));
+    }
     const { promise, resolve } = Promise.withResolvers<void>();
     this.active.set(promise, path);
     try {
@@ -341,7 +357,10 @@ export class UnlinkedKeeper {
     return next;
   }
 
-  wrap(fs: KernelFs = this.fs): KernelFs {
+  wrap(
+    fs: KernelFs = this.fs,
+    entryKey: (p: string) => Promise<string> = async (p) => p
+  ): KernelFs {
     const keeper = this;
     const { replacing } = this;
     const replace = async (
@@ -359,7 +378,7 @@ export class UnlinkedKeeper {
         if (mine) mine.sealed = true;
       };
       try {
-        await op(gated, sealed);
+        await keeper.marks.around([target], () => op(gated, sealed));
       } finally {
         keeper.replaced += 1;
         resolve();
@@ -404,8 +423,8 @@ export class UnlinkedKeeper {
       stat: (path) => unreplaced(path, async () => counted(await fs.stat(path))),
       lstat: (path) => unreplaced(path, async () => counted(await fs.lstat(path))),
       async rm(path, options) {
-        const target = fs.resolvePath('/', path);
-        await keeper.marks.around([target], async () => {
+        const target = await entryKey(fs.resolvePath('/', path));
+        await keeper.marks.namingOperation([target], async () => {
           const kept = await keeper.peerKeep(target, false, () =>
             keeper.removable(target, options)
           );
@@ -420,16 +439,19 @@ export class UnlinkedKeeper {
         });
       },
       async rename(from, to) {
-        const target = fs.resolvePath('/', to);
-        const source = fs.resolvePath('/', from);
+        const [source, target] = await Promise.all(
+          [from, to].map((p) => entryKey(fs.resolvePath('/', p)))
+        );
         if (target === source) return fs.rename(from, to);
-        await keeper.marks.around([source, target], async () => {
+        await keeper.marks.namingOperation([source, target], async () => {
           const kept = await keeper.peerKeep(target, true, () => keeper.renamable(source, target));
           await kept.undoing(() =>
-            replace(target, async (gated, sealed) => {
-              const pinned = await keeper.pin(target, gated, sealed);
-              await keeper.settle(pinned, () => fs.rename(from, to));
-            })
+            keeper.marks.around([source], () =>
+              replace(target, async (gated, sealed) => {
+                const pinned = await keeper.pin(target, gated, sealed);
+                await keeper.settle(pinned, () => fs.rename(from, to));
+              })
+            )
           );
         });
       },

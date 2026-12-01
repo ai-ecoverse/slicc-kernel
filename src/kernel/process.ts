@@ -19,6 +19,7 @@ import type { Replacements } from '../fs/unlinked.ts';
 import type { MountCall } from '../mount/syscall.ts';
 import { inBinfmtMisc, inProc, ProcTree, procAlias } from '../process/wasi/wasi-procfs.ts';
 import type { LinkRecord } from '../process/wasi/wasix-linker.ts';
+import { statJson } from '../realm/sync-fs-dispatch.ts';
 import type { SourceCheck } from '../realm/sync-fs-token-registry.ts';
 import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
 import {
@@ -420,6 +421,7 @@ export interface FdInfo {
   name?: string;
   terminal?: string;
   fifo?: string;
+  fifoStat?: ReturnType<typeof statJson>;
   times?: Pick<import('./inode-times.ts').InodeTimes, 'atimeMs' | 'mtimeMs' | 'ctimeMs'>;
 }
 
@@ -1457,7 +1459,7 @@ export class WasmProcess {
   }
 
   private devTimes(path: string, change?: DeviceMetaChange): SyncFsResult {
-    if (deviceAt(path)) {
+    if (deviceAt(path) || path === '/dev/ptmx') {
       const devices = this.options.devices;
       if (!devices) throw new KernelError('ENOSYS');
       return { ok: true, kind: 'json', json: devices.builtinTimes(path, change, this.guarded()) };
@@ -1469,7 +1471,10 @@ export class WasmProcess {
   }
 
   private devMeta(path: string, change: DeviceMetaChange): SyncFsResult {
-    if ((deviceAt(path) || ptsNumber(path) !== undefined) && 'mtimeMs' in change)
+    if (
+      (deviceAt(path) || path === '/dev/ptmx' || ptsNumber(path) !== undefined) &&
+      'mtimeMs' in change
+    )
       return this.devTimes(path, change);
     const devices = this.options.devices;
     if (!devices) throw new KernelError('ENOENT');
@@ -1629,7 +1634,7 @@ export class WasmProcess {
     const nonblock = (req.flags & O_NONBLOCK) !== 0;
     const blocks = !nonblock && access !== 'both';
     const signal = blocks ? this.blockingSignal(cancelled) : cancelled;
-    const end = await fifos.open(`${st.dev ?? 0}:${st.ino}`, path, access, nonblock, signal);
+    const end = await fifos.open(path, st, access, nonblock, signal);
     return this.fds.install(end, 3);
   }
 
@@ -2076,8 +2081,8 @@ export class WasmProcess {
         }
         const vfs = await file.stat();
         if (!req.full) return { ok: true, kind: 'json', json: vfs };
-        const st = await this.heldStat(vfs).catch(() => undefined);
-        return { ok: true, kind: 'json', json: { ...vfs, ...(st ? { stat: st } : {}) } };
+        const st = vfs.orphan ? undefined : await this.heldStat(vfs).catch(() => undefined);
+        return { ok: true, kind: 'json', json: { ...vfs, ...(st ? { stat: statJson(st) } : {}) } };
       }
       case 'fd-utimes':
         await file.flush?.();
@@ -2310,7 +2315,10 @@ export class WasmProcess {
       const apply = async () => {
         if (identityKey(await this.heldStat({ path }), path) !== id)
           throw new KernelError('ESTALE');
-        return this.fdMetadata({ path }, req);
+        const changed = await this.fdMetadata({ path }, req);
+        const after = await this.heldStat({ path });
+        if (file.fifoStat && identityKey(after, path) === id) Object.assign(file.fifoStat, after);
+        return changed;
       };
       return this.replacements?.metadata ? this.replacements.metadata(path, apply) : apply();
     }
@@ -2321,7 +2329,8 @@ export class WasmProcess {
     }
     const meta = file.heldMeta;
     if (meta && 'device' in meta) return this.devTimes('/dev/' + meta.device, req);
-    const tty = file.tty ?? file.pty?.slave;
+    if (file.pty) return this.devTimes('/dev/ptmx', req);
+    const tty = file.tty;
     if (tty) {
       tty.times.update(
         req,
@@ -2408,6 +2417,7 @@ export class WasmProcess {
       ...(file.tty?.name ? { name: file.tty.name } : file.pty ? { name: '/dev/ptmx' } : {}),
       ...(terminal ? { terminal } : {}),
       ...(file.fifo !== undefined ? { fifo: file.fifo } : {}),
+      ...(file.fifoStat && { fifoStat: statJson(file.fifoStat) }),
       ...(!file.stat && file.clock && { times: file.clock }),
     };
   }
