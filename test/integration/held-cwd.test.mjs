@@ -768,11 +768,11 @@ test('unrelated writes do not add a directory-state syscall to each fstat', TIME
 
 for (const subtree of [false, true])
   test(
-    `readdir after direct removal of the held directory's ${subtree ? 'ancestor' : 'name'} reports ENOENT on every call`,
+    `fd and cwd operations after direct removal of the held directory's ${subtree ? 'ancestor' : 'name'} report ENOENT on every call`,
     TIMEOUT,
     async (t) => {
       const root = memoryRoot();
-      const kernel = await createNodeKernel({ root });
+      const kernel = await createNodeKernel({ root, users: subtree ? 'enforce' : 'off' });
       t.after(() => kernel.terminate());
       await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
       let pid,
@@ -785,17 +785,19 @@ for (const subtree of [false, true])
       t.after(() => setTestSyscallHook(undefined));
       const program = [
         'import os,errno,time',
-        `held='${subtree ? 'held-dir/sub' : 'held-dir'}'`,
+        `held='/tmp/${subtree ? 'held-dir/sub' : 'held-dir'}'`,
         'os.makedirs(held)',
         'fd=os.open(held,os.O_RDONLY|os.O_DIRECTORY)',
+        'os.chdir(held)',
         'try: os.fchmod(fd,0o755)',
         'except OSError: pass',
         'deadline=time.monotonic()+5',
         'while os.path.exists(held) and time.monotonic()<deadline: time.sleep(0.02)',
         'assert not os.path.exists(held)',
         'for _ in range(4):',
-        '    try: print(os.listdir(fd))',
-        '    except OSError as e: print(errno.errorcode[e.errno])',
+        "    for op in [lambda:os.listdir(fd),lambda:os.listdir('.'),lambda:open('new','w'),lambda:os.stat('child')]:",
+        '        try: print(op())',
+        '        except OSError as e: print(errno.errorcode[e.errno])',
       ].join('\n');
       const run = kernel.run(['python3', '-c', program], {
         cwd: '/tmp',
@@ -805,7 +807,7 @@ for (const subtree of [false, true])
       });
       const result = await run;
       assert.equal(removed, true);
-      assert.deepEqual(result, { status: 0, stdout: 'ENOENT\n'.repeat(4), stderr: '' });
+      assert.deepEqual(result, { status: 0, stdout: 'ENOENT\n'.repeat(16), stderr: '' });
     }
   );
 
