@@ -2337,7 +2337,8 @@ export class Launcher {
     files.push(...(planned.target.variants ?? []).map((variant) => variant.wasm));
     for (const at of files) {
       if (!(await this.sudoer.trustedThrough(at))) return false;
-      if (!(await this.base.stat(at).catch(() => undefined))?.isFile) return false;
+      const path = at.split('/').includes('..') ? await physicalPathAsync(this.base, at, true) : at;
+      if (!(await this.base.stat(path).catch(() => undefined))?.isFile) return false;
     }
     return true;
   }
