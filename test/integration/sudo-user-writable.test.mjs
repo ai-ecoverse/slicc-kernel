@@ -407,7 +407,7 @@ test('sudoRun and a recorded approval reject exchanged backing paths even when b
   const hold = onRead(await fileHandle(kernel, files[0]), () => links(files.toReversed()));
   box.approve = () => {
     hold.arm(2);
-    return 'once';
+    return { answer: 'once', timestamp: true };
   };
   const late = await cone(`sudo -u cone ${path}`);
   assert.equal(hold.reached(), true);
@@ -486,7 +486,7 @@ test('a directory link on the approved interpreter path, repointed at another ro
     await link('/opt/a');
     box.approve = () => {
       hold.arm(nth);
-      return 'once';
+      return { answer: 'once', timestamp: true };
     };
     const r = await cone('sudo ./t.sh');
     assert.equal(hold.reached(), true, `read ${nth}`);
