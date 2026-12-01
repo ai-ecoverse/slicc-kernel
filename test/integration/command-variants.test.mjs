@@ -168,3 +168,52 @@ test("under enforce, sudo's environment reset drops the caller's variable, so th
     stderr: '',
   });
 });
+
+test('a sealed exec is trusted only when every variant its environment can pick is root-only, so a user-writable variant gets no sealed values', async (t) => {
+  const consumed = [];
+  let tickets = 0;
+  const sealed = async (req) => {
+    if (req.op === 'materialize') return { v: 1, ticket: String(++tickets).padStart(32, '0') };
+    if (req.op !== 'materializeConsume') return { v: 1, error: { code: 'EINVAL' } };
+    consumed.push(req.trusted);
+    if (!req.trusted) return { v: 1, error: { code: 'EACCES' } };
+    return { values: { TOKEN: 'sekrit' }, placeholders: { TOKEN: 'ph' } };
+  };
+  const { kernel } = await kernelWith(t, VARIANTS, { users: 'enforce', sealed });
+  await kernel.users.add({ name: 'cone' });
+  const path = '/usr/bin/pick';
+  const request = JSON.stringify({
+    v: 1,
+    op: 'materialize',
+    argv: [path],
+    path,
+    cwd: '/',
+    names: ['TOKEN'],
+  });
+  const ticketed = (vars) =>
+    kernel.run(
+      [
+        'bash',
+        '-c',
+        [
+          'exec 3<>/dev/sealed',
+          'printf %s "$REQ" >&3',
+          'read -r reply <&3',
+          `t=\${reply#*'"ticket":"'}`,
+          `t=\${t%%'"'*}`,
+          'exec 3>&-',
+          `TOKEN=ph ${vars} SLICC_SEALED_TICKET=$t ${path}`,
+        ].join('\n'),
+      ],
+      { cwd: '/', user: 'cone', env: { PATH: '/usr/bin:/bin', REQ: request } }
+    );
+  const rooted = await ticketed('PYTHON_FORK=true');
+  assert.deepEqual([rooted.status, rooted.stdout], [0, 'fork\n'], rooted.stderr);
+  await kernel.chmod('/node_modules/pick/bin/fork.wasm', 0o666);
+  for (const vars of ['PYTHON_FORK=true', 'PYTHON_FORK=false']) {
+    const r = await ticketed(vars);
+    assert.equal(r.stdout, '', vars);
+    assert.match(r.stderr, /Permission denied/, vars);
+  }
+  assert.deepEqual(consumed, [true, false, false]);
+});
