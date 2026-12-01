@@ -1,6 +1,7 @@
 import type { ClipboardChannel } from './clipboard.ts';
 import type { DeviceChannel } from './devices.ts';
 import type { EmbedderChannel } from './embedder.ts';
+import { InodeTimes } from './inode-times.ts';
 import { KernelPipe, type PipeError } from './pipe.ts';
 import type { PtyPair } from './pty.ts';
 import type { SealedChannel } from './sealed.ts';
@@ -24,6 +25,7 @@ export type KernelErrno =
   | 'ECHILD'
   | 'ENOSYS'
   | 'ESPIPE'
+  | 'ESTALE'
   | 'ENOSPC'
   | 'EINTR'
   | 'ESRCH'
@@ -131,6 +133,9 @@ export interface KernelFile {
   identity?: object;
 
   fifo?: string;
+  fifoId?: string;
+  clock?: import('./inode-times.ts').InodeTimes;
+  clockOwner?: { uid: number; gid: number; mode: number };
 }
 
 export type HeldMeta =
@@ -189,8 +194,12 @@ export class OpenFile {
   }
 }
 
-export function openPipe(capacity?: number): { read: OpenFile; write: OpenFile } {
+export function openPipe(
+  capacity?: number,
+  clockOwner = { uid: 0, gid: 0, mode: 0o600 }
+): { read: OpenFile; write: OpenFile } {
   const pipe = new KernelPipe(capacity);
+  const shared = { identity: pipe, clock: new InodeTimes(), clockOwner };
   pipe.openRead();
   pipe.openWrite();
   return {
@@ -210,7 +219,7 @@ export function openPipe(capacity?: number): { read: OpenFile; write: OpenFile }
         nread: pipe.buffered,
       }),
       changed: (signal) => pipe.changed(signal),
-      identity: pipe,
+      ...shared,
     }),
     write: new OpenFile({
       write: async (bytes, signal) => {
@@ -223,7 +232,7 @@ export function openPipe(capacity?: number): { read: OpenFile; write: OpenFile }
       close: () => pipe.closeWrite(),
       poll: () => ({ readable: false, writable: pipe.writeReady, hangup: pipe.readersGone }),
       changed: (signal) => pipe.changed(signal),
-      identity: pipe,
+      ...shared,
     }),
   };
 }

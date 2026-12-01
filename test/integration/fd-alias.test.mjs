@@ -321,6 +321,30 @@ for (const users of ['off', 'enforce']) {
   });
 }
 
+test('futimens updates the inode read through a FIFO, device and terminal fd and their names', async (t) => {
+  const { kernel } = await kernelWith(t, 'enforce');
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  const body = [
+    'import os',
+    "os.mkfifo('pipe')",
+    "for name,fd in [('pipe', os.open('pipe',os.O_RDWR)),('/dev/null',os.open('/dev/null',os.O_RDONLY)),('/dev/pts/0',47)]:",
+    '    os.utime(fd,ns=(3000000000,4000000000))',
+    '    def times(st): return (st.st_atime_ns,st.st_mtime_ns)',
+    '    print(name,times(os.fstat(fd)),times(os.stat(name)),flush=True)',
+  ].join('\n');
+  const r = await kernel.run(
+    ['bash', '-c', 'exec 47</dev/ptmx; exec python3 -c "$1"', 'test', body],
+    { cwd: '/tmp' }
+  );
+  assert.deepEqual(r, {
+    status: 0,
+    stdout: ['pipe', '/dev/null', '/dev/pts/0']
+      .map((n) => n + ' (3000000000, 4000000000) (3000000000, 4000000000)\n')
+      .join(''),
+    stderr: '',
+  });
+});
+
 test('futimens on inherited kernel fds keeps buffered writes and uses the two-NOW permission rule', async (t) => {
   const { kernel } = await kernelWith(t, 'enforce');
   await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);

@@ -125,6 +125,7 @@ export class FifoTable {
     let open = true;
     return new OpenFile({
       fifo: path,
+      fifoId: key,
       identity: fifo,
       ...(reads
         ? {

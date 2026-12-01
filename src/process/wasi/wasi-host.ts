@@ -196,7 +196,9 @@ interface Filestat {
   size: bigint;
   ino: bigint;
   nlink?: bigint;
+  atimeNs?: bigint;
   mtimeNs: bigint;
+  ctimeNs?: bigint;
 }
 
 function linkedOf(st: SyncFsBridgeStat): SyncFsBridgeStat | undefined {
@@ -230,7 +232,9 @@ function filestatOf(path: string, s: SyncFsBridgeStat): Filestat {
     size: BigInt(s.size),
     ino: s.ino !== undefined ? BigInt(s.ino) : pathInode(path),
     ...(s.nlink !== undefined ? { nlink: BigInt(s.nlink) } : {}),
+    atimeNs: BigInt(Math.round(s.atimeMs ?? s.mtimeMs ?? 0)) * NS_PER_MS,
     mtimeNs: BigInt(Math.round(s.mtimeMs ?? 0)) * NS_PER_MS,
+    ctimeNs: BigInt(Math.round(s.ctimeMs ?? s.mtimeMs ?? 0)) * NS_PER_MS,
   };
 }
 
@@ -1669,9 +1673,9 @@ export class WasiHost {
     v.setUint8(ptr + 16, f.filetype);
     v.setBigUint64(ptr + 24, f.nlink ?? 1n, true);
     v.setBigUint64(ptr + 32, f.size, true);
-    v.setBigUint64(ptr + 40, f.mtimeNs, true);
+    v.setBigUint64(ptr + 40, f.atimeNs ?? f.mtimeNs, true);
     v.setBigUint64(ptr + 48, f.mtimeNs, true);
-    v.setBigUint64(ptr + 56, f.mtimeNs, true);
+    v.setBigUint64(ptr + 56, f.ctimeNs ?? f.mtimeNs, true);
   }
 
   private fdFilestat(fd: number): Filestat {
@@ -1684,6 +1688,29 @@ export class WasiHost {
     if (e.type === 'dir') return filestatOf(e.path, this.o.fs.stat(e.path));
     if (e.type === 'file') return this.localFilestat(e.file);
     if (vfs?.path) return this.statOrphanable(vfs.path, vfs.size, vfs.orphan, vfs.orphan);
+    if (kind === 'stream') {
+      const { fifo, terminal, times } = this.o.kernel.call({ op: 'fd-info', fd }) as FdInfo;
+      if (times)
+        return filestatOf('pipe', {
+          ...times,
+          isFile: false,
+          isDirectory: false,
+          size: 0,
+          ino: fd + 1,
+        });
+      if (fifo) return filestatOf(fifo, this.o.fs.stat(fifo));
+      if (terminal) {
+        const json = (req: Parameters<WasiHost['o']['kernel']['call']>[0]) =>
+          this.o.kernel.call(req);
+        return filestatOf(terminal, devSync({ json }, devStat(terminal, true)));
+      }
+    }
+    if (e.type === 'device' || kind === 'device' || kind === 'tty') {
+      const dev = {
+        json: (req: Parameters<WasiHost['o']['kernel']['call']>[0]) => this.o.kernel.call(req),
+      };
+      return filestatOf(`/proc/self/fd/${fd}`, devSync(dev, devFdStat(fd)));
+    }
     const filetype = kind ? kernelFiletype(kind).filetype : FILETYPE.CHARACTER_DEVICE;
     return this.local({ filetype, size: 0n, ino: BigInt(fd + 1), mtimeNs: 0n });
   }
@@ -1900,6 +1927,10 @@ export class WasiHost {
     if (typeof path !== 'string') return this.refStat(path);
     const alias = this.fdAlias(path);
     if (alias) return this.aliasFilestat(path, alias, lookup);
+    if (deviceOf(path)) {
+      const json = (req: Parameters<WasiHost['o']['kernel']['call']>[0]) => this.o.kernel.call(req);
+      return filestatOf(path, devSync({ json }, devStat(path, true)));
+    }
     if (this.synthetic(path)) {
       return this.local({
         filetype: FILETYPE.CHARACTER_DEVICE,
@@ -1940,7 +1971,13 @@ export class WasiHost {
     const e = ref.entry;
     if (e.type === 'file') e.file.flush();
     if (e.type === 'file' || e.type === 'dir') this.setTimes(this.refPath(ref), atim, mtim, flags);
-    else if (ref.kind === 'file' || this.serialFd(ref)) {
+    else if (
+      e.type === 'device' ||
+      ref.kind === 'file' ||
+      ref.kind === 'tty' ||
+      ref.kind === 'device' ||
+      ref.kind === 'stream'
+    ) {
       const { sys } = this.o.kernel;
       if (!sys.fdUtimes) throw new WasiError('ENOSYS');
       const { atimeMs, mtimeMs, now } = timesChange(atim, mtim, flags);

@@ -238,6 +238,7 @@ export type WasmSyscall =
   | { op: 'fd-open-tty'; name?: string }
   | { op: 'fd-tty-names' }
   | { op: 'fd-tty-owner'; name: string }
+  | { op: 'fd-dev-times'; path: string }
   | { op: 'fd-open-sealed'; flags: number }
   | { op: 'fd-open-clipboard'; flags: number }
   | { op: 'fd-clipboard-abort'; fd: number }
@@ -411,6 +412,7 @@ export interface FdInfo {
   name?: string;
   terminal?: string;
   fifo?: string;
+  times?: Pick<import('./inode-times.ts').InodeTimes, 'atimeMs' | 'mtimeMs' | 'ctimeMs'>;
 }
 
 const SYSCALL_OPS: ReadonlySet<string> = new Set([
@@ -461,6 +463,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'fd-open-tty',
   'fd-tty-names',
   'fd-tty-owner',
+  'fd-dev-times',
   'fd-open-sealed',
   'fd-open-clipboard',
   'fd-clipboard-abort',
@@ -1443,7 +1446,21 @@ export class WasmProcess {
     return this.fds.install(this.options.outputFilter?.(file) ?? file, 3);
   }
 
+  private devTimes(path: string, change?: DeviceMetaChange): SyncFsResult {
+    if (deviceAt(path)) {
+      const devices = this.options.devices;
+      if (!devices) throw new KernelError('ENOSYS');
+      return { ok: true, kind: 'json', json: devices.builtinTimes(path, change, this.guarded()) };
+    }
+    const tty = this.terminalByName(path);
+    if (change)
+      tty.times.update(change, tty.owner ?? { uid: 0, gid: 0, mode: 0o666 }, path, this.guarded());
+    return { ok: true, kind: 'json', json: tty.times };
+  }
+
   private devMeta(path: string, change: DeviceMetaChange): SyncFsResult {
+    if ((deviceAt(path) || ptsNumber(path) !== undefined) && 'mtimeMs' in change)
+      return this.devTimes(path, change);
     const devices = this.options.devices;
     if (!devices) throw new KernelError('ENOENT');
     devices.meta(path, change, this.guarded());
@@ -1882,7 +1899,7 @@ export class WasmProcess {
         await this.closeFd(req.fd);
         return { ok: true, kind: 'void' };
       case 'fd-pipe': {
-        const pipe = openPipe();
+        const pipe = openPipe(undefined, { uid: this.cred.euid, gid: this.cred.egid, mode: 0o600 });
         const read = this.fds.install(pipe.read, 3);
         let write: number;
         try {
@@ -1965,6 +1982,8 @@ export class WasmProcess {
         file.file.clipboard?.abort();
         return { ok: true, kind: 'void' };
       }
+      case 'fd-dev-times':
+        return this.devTimes(req.path);
       case 'fd-tty-owner':
         return { ok: true, kind: 'json', json: this.terminalByName(req.name).owner ?? null };
       case 'fd-select': {
@@ -2007,11 +2026,8 @@ export class WasmProcess {
       return { ok: true, kind: 'void' };
     }
     const file = this.fds.get(req.fd).file;
-    const device = file.device;
-    if (device && (req.op === 'fd-chmod' || req.op === 'fd-chown' || req.op === 'fd-utimes')) {
-      const { op: _, fd: __, ...change } = req;
-      return this.devMeta(device.path, change);
-    }
+    const result = this.specialFileMetadata(file, req);
+    if (result !== undefined) return result;
     if (!file.pread || !file.pwrite || !file.resize || !file.stat) throw new KernelError('ESPIPE');
     switch (req.op) {
       case 'fd-pread':
@@ -2251,6 +2267,42 @@ export class WasmProcess {
     return stat.call(this.heldFs(), this.heldPath(vfs));
   }
 
+  private specialFileMetadata(file: KernelFile, req: VfsSyscall) {
+    if (req.op !== 'fd-chmod' && req.op !== 'fd-chown' && req.op !== 'fd-utimes') return undefined;
+    if (file.device) {
+      const { op: _, fd: __, ...change } = req;
+      return this.devMeta(file.device.path, change);
+    }
+    if (file.fifo && file.fifoId) {
+      const path = file.fifo;
+      const id = file.fifoId;
+      const apply = async () => {
+        if (identityKey(await this.heldStat({ path }), path) !== id)
+          throw new KernelError('ESTALE');
+        return this.fdMetadata({ path }, req);
+      };
+      return this.replacements?.metadata ? this.replacements.metadata(path, apply) : apply();
+    }
+    if (req.op !== 'fd-utimes') return undefined;
+    if (file.clock && file.clockOwner) {
+      file.clock.update(req, file.clockOwner, 'pipe', this.guarded());
+      return { ok: true, kind: 'void' } as const;
+    }
+    const meta = file.heldMeta;
+    if (meta && 'device' in meta) return this.devTimes('/dev/' + meta.device, req);
+    const tty = file.tty ?? file.pty?.slave;
+    if (tty) {
+      tty.times.update(
+        req,
+        tty.owner ?? { uid: 0, gid: 0, mode: 0o666 },
+        tty.name ?? '/dev/tty',
+        this.guarded()
+      );
+      return { ok: true, kind: 'void' } as const;
+    }
+    return file.stat ? undefined : ({ ok: true, kind: 'void' } as const);
+  }
+
   private async heldMetadata(
     stat: NonNullable<KernelFile['stat']>,
     req: Extract<VfsSyscall, { op: 'fd-chmod' | 'fd-chown' | 'fd-utimes' }>
@@ -2320,6 +2372,7 @@ export class WasmProcess {
       ...(file.tty?.name ? { name: file.tty.name } : file.pty ? { name: '/dev/ptmx' } : {}),
       ...(terminal ? { terminal } : {}),
       ...(file.fifo !== undefined ? { fifo: file.fifo } : {}),
+      ...(file.clock && { times: file.clock }),
     };
   }
 
