@@ -47,6 +47,8 @@ export interface LinkerHost {
 
   resolve(path: string): string;
 
+  isDirectory(path: string): boolean;
+
   allowed(asked: string, real: string): boolean;
 }
 
@@ -88,10 +90,27 @@ const OPEN_ERRORS: Readonly<Record<string, string>> = {
 };
 
 function openError(name: string, code: string): DlError {
+  if (code === 'EISDIR')
+    return new DlError(`${name}: cannot read file data: Is a directory`, E.ISDIR);
   return new DlError(
     `${name}: cannot open shared object file: ${OPEN_ERRORS[code] ?? code}`,
     wasiErrnoOf(code)
   );
+}
+
+const PASSED: ReadonlySet<string> = new Set(['ENOENT', 'EACCES', 'ENOTDIR']);
+
+const PATH_MAX = 4096;
+
+type Candidate = { real: string } | { code: string; ends: boolean };
+
+function fits(path: string): boolean {
+  return new TextEncoder().encode(path).length < PATH_MAX;
+}
+
+function written(path: string, asked: string): string {
+  if (!fits(path)) throw Object.assign(new Error('ENAMETOOLONG'), { code: 'ENAMETOOLONG' });
+  return asked;
 }
 
 export class WasixLinker {
@@ -222,7 +241,7 @@ export class WasixLinker {
   }
 
   open(name: string, cwd: string, ldPath: readonly string[]): number {
-    const path = this.locate(name, cwd, ldPath);
+    const path = this.locate(name, cwd, [ldPath]);
     if (this.isMain(path)) return 0;
     this.indices?.lock();
     try {
@@ -369,35 +388,54 @@ export class WasixLinker {
     return m;
   }
 
-  private locate(name: string, cwd: string, ldPath: readonly string[]): string {
+  private locate(name: string, cwd: string, lists: readonly (readonly string[])[]): string {
     if (name.includes('/')) {
       const asked = name.startsWith('/') ? name : `${cwd}/${name}`;
       let real: string;
       try {
-        real = this.host.resolve(asked);
+        real = this.host.resolve(written(name, asked));
       } catch (e) {
         throw openError(name, codeOf(e));
       }
       return this.checked(asked, real, name);
     }
-    for (const dir of [...ldPath, ...LIBRARY_DIRS]) {
-      const path = this.candidate(`${dir.startsWith('/') ? '' : `${cwd}/`}${dir}/${name}`, name);
-      if (path !== undefined) return path;
+    let last = 'ENOENT';
+    for (const list of [...lists, LIBRARY_DIRS]) {
+      for (const dir of list) {
+        const found = this.candidate(dir, name, cwd);
+        if ('real' in found) return found.real;
+        last = found.code;
+        if (found.ends) break;
+      }
     }
-    throw new DlError(`${name}: not found`);
+    throw openError(name, last);
   }
 
-  private candidate(asked: string, name: string): string | undefined {
+  private candidate(dir: string, name: string, cwd: string): Candidate {
+    const base = dir.replace(/\/+$/, '');
+    const entry = dir === '' ? name : `${base}/${name}`;
+    const asked = dir.startsWith('/') ? entry : `${cwd}/${entry}`;
     let path: string;
     try {
-      path = this.host.resolve(asked);
+      path = this.host.resolve(written(entry, asked));
     } catch (e) {
-      codeOf(e);
-      return undefined;
+      const code = codeOf(e);
+      return { code, ends: !PASSED.has(code) && this.existing(base || '/', dir) };
     }
-    return this.byPath.has(path) || this.host.read(path)
-      ? this.checked(asked, path, name)
-      : undefined;
+    if (!this.byPath.has(path)) {
+      try {
+        this.host.open(path);
+      } catch (e) {
+        const code = codeOf(e);
+        if (PASSED.has(code)) return { code, ends: false };
+        throw openError(code === 'EISDIR' ? entry : name, code);
+      }
+    }
+    return { real: this.checked(asked, path, name) };
+  }
+
+  private existing(base: string, dir: string): boolean {
+    return !dir.startsWith('/') || (fits(base) && this.host.isDirectory(base));
   }
 
   private checked(asked: string, real: string, name = asked): string {
@@ -424,7 +462,7 @@ export class WasixLinker {
     if (!info) throw new DlError(`${path}: not a side module (no dylink.0)`);
 
     const dir = path.slice(0, path.lastIndexOf('/')) || '/';
-    const search = [dir, ...ldPath, ...info.runtimePath.map((p) => expandOrigin(p, dir))];
+    const search = [[dir], ldPath, info.runtimePath.map((p) => expandOrigin(p, dir))];
     const needed: number[] = [];
     for (const n of info.needed)
       needed.push(this.load(n, this.locate(n, cwd, search), cwd, ldPath).handle);

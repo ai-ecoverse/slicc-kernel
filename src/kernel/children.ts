@@ -49,7 +49,7 @@ export interface ChildSpawnRequest {
 
   exec?: boolean;
 
-  search?: false | undefined;
+  search?: false | string | undefined;
 }
 
 export interface ChildHandle {

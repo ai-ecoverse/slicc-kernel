@@ -135,7 +135,9 @@ export interface KernelFile {
   fifo?: string;
 }
 
-export type HeldMeta = { dir: string; preopen?: string; twin?: number } | DeviceMeta;
+export type HeldMeta =
+  | { dir: string; preopen?: string; rootId?: string; twin?: number }
+  | DeviceMeta;
 
 export interface DeviceMeta {
   device: KernelDevice;

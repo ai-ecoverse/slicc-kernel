@@ -267,7 +267,7 @@ export type WasmSyscall =
       inherit?: InheritedSlot[];
 
       exec?: boolean;
-      search?: false;
+      search?: false | string;
 
       restart?: true;
     }
