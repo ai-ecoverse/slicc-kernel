@@ -1785,6 +1785,7 @@ export function linkLive(Fs: LiveLinkFs, from: string, to: string, follow: boole
   } catch (err) {
     const refused = toErrno(Fs, err) as Error & { errno: number };
     if (refused.errno !== wasiErrno('EPERM') || linkable(bridge, path)) throw refused;
+    if (Fs.isDir(source.mode)) throw refused;
     throw new Fs.ErrnoError(wasiErrno('EMLINK'));
   }
   source.live.stat = undefined;

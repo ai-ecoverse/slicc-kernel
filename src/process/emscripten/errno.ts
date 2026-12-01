@@ -6,6 +6,7 @@ export const EM = {
   BUSY: 10,
   CHILD: 12,
   EXIST: 20,
+  FBIG: 22,
   FAULT: 21,
   INTR: 27,
   INVAL: 28,

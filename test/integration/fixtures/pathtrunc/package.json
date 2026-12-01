@@ -1,0 +1,17 @@
+{
+  "name": "pathtrunc",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "pathtrunc": {
+        "glue": "bin/pathtrunc",
+        "wasm": "bin/pathtrunc.wasm"
+      },
+      "pathtrunc32": {
+        "glue": "bin/pathtrunc32",
+        "wasm": "bin/pathtrunc32.wasm"
+      }
+    }
+  }
+}
