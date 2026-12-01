@@ -115,6 +115,7 @@ export interface SpawnWasmOptions {
   fresh?: (path: string, umask: number) => void;
   source?: SourceCheck;
   sealed?: SealedBroker;
+  dlAllowed?: WasmProcessOptions['dlAllowed'];
   outputFilter?: (file: OpenFile) => OpenFile;
   clipboard?: ClipboardBroker;
   embedder?: { broker: EmbedderBroker; session: () => { client: number; uid: number } };
@@ -535,6 +536,7 @@ function processOptions(
     ...inherited(opts),
     ...(opts.owners ? { owners: true } : {}),
     ...(opts.sealed ? { sealed: opts.sealed } : {}),
+    dlAllowed: opts.dlAllowed,
     ...(opts.outputFilter ? { outputFilter: opts.outputFilter } : {}),
     ...(opts.clipboard ? { clipboard: opts.clipboard, ...clipboardName(opts) } : {}),
     ...embedderOptions(opts),

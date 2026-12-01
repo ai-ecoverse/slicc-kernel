@@ -20,6 +20,7 @@ export interface VfsFileFs extends Partial<AsyncRangedIo> {
   mayWrite?(path: string): Promise<void>;
   stat?(path: string): Promise<{
     readonly?: boolean;
+    isDirectory?: boolean;
     maxFile?: number;
     size?: number;
     ranged?: boolean;
@@ -288,6 +289,17 @@ export class VfsNode {
     }
     const ranged = await this.prepare();
     return ranged ? ranged.size() : this.length;
+  }
+
+  async statSize(): Promise<number> {
+    try {
+      return await this.size();
+    } catch (err) {
+      if (errCode(err) !== 'EISDIR' || this.orphaned) throw err;
+      const st = await this.fs.stat?.(this.path);
+      if (!st?.isDirectory) throw err;
+      return st.size ?? 0;
+    }
   }
 
   private peered = false;
@@ -1222,7 +1234,7 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
     stat: () =>
       serial(async () => ({
         path: node.path,
-        size: await node.size(),
+        size: await node.statSize(),
         ...(node.orphaned ? { orphan: true as const } : {}),
       })),
     known: () => node.known(),

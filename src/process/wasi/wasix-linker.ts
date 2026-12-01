@@ -1,4 +1,5 @@
 import { type DylinkInfo, dylinkInfo } from './dylink.ts';
+import { E, wasiErrnoOf } from './wasi-abi.ts';
 import { reseatTls } from './wasix-fork.ts';
 import { type Scalar, Trampolines } from './wasix-trampoline.ts';
 import { FuncTypes } from './wasm-functypes.ts';
@@ -38,11 +39,15 @@ export type LinkRecord =
 export interface LinkerHost {
   read(path: string): Uint8Array<ArrayBuffer> | undefined;
 
+  open(path: string): Uint8Array<ArrayBuffer>;
+
   hostImports(module: WebAssembly.Module): WebAssembly.Imports;
 
   real?(path: string): string;
 
   resolve(path: string): string;
+
+  allowed(asked: string, real: string): boolean;
 }
 
 interface Linked {
@@ -57,12 +62,36 @@ interface Linked {
   needed: number[];
 }
 
-export class DlError extends Error {}
+export class DlError extends Error {
+  readonly errno: number;
+
+  constructor(message: string, errno: number = E.NOEXEC) {
+    super(message);
+    this.errno = errno;
+  }
+}
 
 function codeOf(e: unknown): string {
   const code = (e as { code?: unknown } | null)?.code;
   if (typeof code !== 'string') throw e;
   return code;
+}
+
+const OPEN_ERRORS: Readonly<Record<string, string>> = {
+  EACCES: 'Permission denied',
+  ENOENT: 'No such file or directory',
+  ENOTDIR: 'Not a directory',
+  ELOOP: 'Too many levels of symbolic links',
+  ENAMETOOLONG: 'File name too long',
+  EISDIR: 'Is a directory',
+  EIO: 'Input/output error',
+};
+
+function openError(name: string, code: string): DlError {
+  return new DlError(
+    `${name}: cannot open shared object file: ${OPEN_ERRORS[code] ?? code}`,
+    wasiErrnoOf(code)
+  );
 }
 
 export class WasixLinker {
@@ -197,7 +226,7 @@ export class WasixLinker {
     if (this.isMain(path)) return 0;
     this.indices?.lock();
     try {
-      return this.load(path, cwd, ldPath).handle;
+      return this.load(name, path, cwd, ldPath).handle;
     } finally {
       this.indices?.unlock();
     }
@@ -329,7 +358,7 @@ export class WasixLinker {
   private moduleAt(path: string): WebAssembly.Module {
     const cached = this.cache?.[path];
     if (cached) return cached;
-    const bytes = this.host.read(path);
+    const bytes = this.host.read(this.checked(path, path));
     if (!bytes) throw new DlError(`${path}: gone`);
     return new WebAssembly.Module(bytes);
   }
@@ -342,35 +371,49 @@ export class WasixLinker {
 
   private locate(name: string, cwd: string, ldPath: readonly string[]): string {
     if (name.includes('/')) {
+      const asked = name.startsWith('/') ? name : `${cwd}/${name}`;
+      let real: string;
       try {
-        return this.host.resolve(name.startsWith('/') ? name : `${cwd}/${name}`);
+        real = this.host.resolve(asked);
       } catch (e) {
-        throw new DlError(`${name}: cannot open shared object file (${codeOf(e)})`);
+        throw openError(name, codeOf(e));
       }
+      return this.checked(asked, real, name);
     }
-    for (const dir of [...ldPath.filter(Boolean), ...LIBRARY_DIRS]) {
-      const path = this.candidate(`${dir.startsWith('/') ? '' : `${cwd}/`}${dir}/${name}`);
+    for (const dir of [...ldPath, ...LIBRARY_DIRS]) {
+      const path = this.candidate(`${dir.startsWith('/') ? '' : `${cwd}/`}${dir}/${name}`, name);
       if (path !== undefined) return path;
     }
     throw new DlError(`${name}: not found`);
   }
 
-  private candidate(name: string): string | undefined {
+  private candidate(asked: string, name: string): string | undefined {
     let path: string;
     try {
-      path = this.host.resolve(name);
+      path = this.host.resolve(asked);
     } catch (e) {
       codeOf(e);
       return undefined;
     }
-    return this.byPath.has(path) || this.host.read(path) ? path : undefined;
+    return this.byPath.has(path) || this.host.read(path)
+      ? this.checked(asked, path, name)
+      : undefined;
   }
 
-  private load(path: string, cwd: string, ldPath: readonly string[]): Linked {
+  private checked(asked: string, real: string, name = asked): string {
+    if (!this.host.allowed(asked, real)) throw openError(name, 'EACCES');
+    return real;
+  }
+
+  private load(name: string, path: string, cwd: string, ldPath: readonly string[]): Linked {
     const loaded = this.byPath.get(path);
     if (loaded) return loaded;
-    const bytes = this.host.read(path);
-    if (!bytes) throw new DlError(`${path}: no such file`);
+    let bytes: Uint8Array<ArrayBuffer>;
+    try {
+      bytes = this.host.open(path);
+    } catch (e) {
+      throw openError(name, codeOf(e));
+    }
     let module: WebAssembly.Module;
     try {
       module = new WebAssembly.Module(bytes);
@@ -384,7 +427,7 @@ export class WasixLinker {
     const search = [dir, ...ldPath, ...info.runtimePath.map((p) => expandOrigin(p, dir))];
     const needed: number[] = [];
     for (const n of info.needed)
-      needed.push(this.load(this.locate(n, cwd, search), cwd, ldPath).handle);
+      needed.push(this.load(n, this.locate(n, cwd, search), cwd, ldPath).handle);
     const memoryBase = this.allocate(info.memorySize, 2 ** info.memoryAlign);
     const { base: tableBase, handle } = this.reserveLoad(info.tableSize);
     const record: LinkRecord = {
