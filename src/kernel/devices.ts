@@ -255,11 +255,12 @@ function checkMeta(
 
 export class DeviceNodes {
   private readonly builtinClocks = new Map<KernelDevice, InodeTimes>();
+  private readonly createdAt = Date.now();
 
   builtinTimes(path: string, change?: TimesUpdate, guard?: Guard): InodeTimes {
     const name = deviceAt(path);
     if (!name) throw new KernelError('ENOENT');
-    const times = this.builtinClocks.get(name) ?? new InodeTimes();
+    const times = this.builtinClocks.get(name) ?? new InodeTimes(this.createdAt);
     this.builtinClocks.set(name, times);
     if (change) times.update(change, { uid: 0, gid: 0, mode: 0o666 }, path, guard);
     return times;
