@@ -589,6 +589,36 @@ for (const users of ['off', 'enforce']) {
   );
 }
 
+test(
+  'the proc cwd link names the working directory by identity while live, renamed, and removed',
+  TIMEOUT,
+  async (t) => {
+    const { kernel } = await booted(t);
+    const probe = [
+      'import os, stat',
+      "os.mkdir('start')",
+      "os.chdir('start')",
+      "own='/proc/self/cwd'",
+      "pid=f'/proc/{os.getpid()}/cwd'",
+      'print(stat.S_ISLNK(os.lstat(own).st_mode), os.readlink(own), os.readlink(pid))',
+      "open('inside','w').close()",
+      "print(os.path.samefile(own + '/inside', 'inside'))",
+      "os.rename('../start','../moved')",
+      "print(os.readlink(own), os.path.samefile(own, '.'))",
+      "os.unlink('inside')",
+      "os.rmdir('../moved')",
+      "os.mkdir('/tmp/moved')",
+      'print(os.readlink(own), os.stat(own).st_nlink)',
+    ].join('\n');
+    const r = await kernel.run(['python3', '-c', probe], { cwd: '/tmp' });
+    assert.deepEqual(r, {
+      status: 0,
+      stdout: 'True /tmp/start /tmp/start\nTrue\n/tmp/moved True\n/tmp/moved (deleted) 0\n',
+      stderr: '',
+    });
+  }
+);
+
 const DIRECTORY_FD = [
   'import os, stat',
   'flags = os.O_RDONLY | os.O_DIRECTORY',

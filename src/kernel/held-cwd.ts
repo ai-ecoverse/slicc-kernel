@@ -27,6 +27,7 @@ interface Held {
   refs: number;
   dead: boolean;
   verified: number;
+  stat?: FsStat;
 }
 
 export type InodeOf = (path: string) => Promise<string | number | undefined>;
@@ -38,6 +39,7 @@ export interface HeldDirectory {
   meta: DirectoryLocation;
   id: string;
   current(): Promise<string>;
+  readonly snapshot?: FsStat | undefined;
 }
 
 export type ChangeDirectory = (path: string, directory?: HeldDirectory) => Promise<HeldCwdReply>;
@@ -70,7 +72,7 @@ export class CwdTable {
     return this.holdKnown(path, ino);
   }
 
-  holdKnown(path: string, ino: Held['ino'], dead = false): number {
+  holdKnown(path: string, ino: Held['ino'], dead = false, stat?: FsStat): number {
     const slot = this.free.pop() ?? (this.next < UNTRACKED ? this.next++ : UNTRACKED);
     if (slot === UNTRACKED) return slot;
     this.held.set(slot, {
@@ -79,6 +81,7 @@ export class CwdTable {
       refs: 1,
       dead,
       verified: Atomics.load(this.view, slot),
+      ...(stat && { stat }),
     });
     return slot;
   }
@@ -101,6 +104,10 @@ export class CwdTable {
   pathOf(slot: number | undefined): string | undefined {
     const held = slot === undefined ? undefined : this.held.get(slot);
     return held && !held.dead ? held.path : undefined;
+  }
+
+  location(slot: number | undefined) {
+    return slot === undefined ? undefined : this.held.get(slot);
   }
 
   stateOf(slot: number): { seen: number; dead: boolean } {
@@ -144,7 +151,7 @@ export class CwdTable {
     if (!dirs.length && !cwds.length) return undefined;
     const before = replacing && (await stat(path).catch(() => undefined));
     const snapshots = new Map<string, FsStat>();
-    const paths = new Set(dirs.map(([m]) => m.dir));
+    const paths = new Set([...dirs.map(([m]) => m.dir), ...cwds.map(([, h]) => h.path)]);
     await Promise.all(
       [...paths].map(async (p) => {
         const st = await stat(p).catch(() => undefined);
@@ -164,6 +171,8 @@ export class CwdTable {
       }
       for (const [slot, h] of cwds) {
         if (this.held.get(slot) !== h || !under(h.path, path)) continue;
+        const st = snapshots.get(h.path);
+        if (st) h.stat = st;
         h.dead = true;
         Atomics.add(this.view, slot, 1);
       }

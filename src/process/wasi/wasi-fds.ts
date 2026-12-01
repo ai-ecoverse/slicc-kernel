@@ -891,6 +891,16 @@ export class WasiFds {
   descendAlias?: (path: string, suffix: string, kind?: SearchKind) => string | undefined;
 
   private joined(joined: string, kind?: SearchKind): string {
+    const cwd = joined.includes('/cwd/')
+      ? /^(.*?\/proc\/(?:self|[1-9]\d*)\/cwd)\/(.+)$/s.exec(joined)
+      : null;
+    if (cwd?.[1] && cwd[2]?.split('/').some((part) => part !== '' && part !== '.')) {
+      const parent = cwd[1].split('/').includes('..')
+        ? physical(this.fs, cwd[1], false, kind)
+        : normalize(cwd[1]);
+      const target = this.fs.escape?.(parent);
+      if (target) joined = `${target}/${cwd[2]}`;
+    }
     const child = this.aliasChild(joined, kind);
     if (child && this.descendAlias) {
       const resolved = this.descendAlias(child.path, child.suffix, kind);

@@ -89,6 +89,10 @@ export class OpenDirectory implements HeldDirectory {
     st.ctime = now;
   }
 
+  get snapshot(): FsStat | undefined {
+    return this.meta.detached ? this.saved : undefined;
+  }
+
   async current(): Promise<string> {
     await this.stat();
     if (this.meta.detached) throw fsError('ENOENT', this.meta.dir);

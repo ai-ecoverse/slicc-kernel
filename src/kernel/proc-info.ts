@@ -1,3 +1,4 @@
+import type { SyncFsBridgeStat } from '../realm/sync-fs-wire.ts';
 import type { Cred } from './cred.ts';
 
 export interface ProcessInfo {
@@ -8,6 +9,7 @@ export interface ProcessInfo {
   sid: number;
   argv: string[];
   exe?: string;
+  cwd?: { denied: true } | { path: string; id?: string; dead?: true; stat?: SyncFsBridgeStat };
   exeId?: string;
   tty: string | null;
   started: number;
@@ -72,8 +74,13 @@ export interface ProcessListing {
 }
 
 export function mayTrace(viewer: ProcessInfo | undefined, target: ProcessInfo): boolean {
-  const by = viewer?.cred;
-  const of = target.cred;
+  return traceCredentials(viewer?.cred, target.cred);
+}
+
+export function traceCredentials(
+  by: Readonly<Cred> | undefined,
+  of: Readonly<Cred> | undefined
+): boolean {
   if (!by || !of || by.euid === 0) return true;
   const uid = of.ruid === by.euid && of.euid === by.euid && of.suid === by.euid;
   return uid && of.rgid === by.egid && of.egid === by.egid && of.sgid === by.egid;

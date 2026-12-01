@@ -153,7 +153,12 @@ import type { TlsEngine, TlsEngineModule } from './kernel/net/tls-engine.ts';
 import type { RealmTransport } from './kernel/net/transport.ts';
 import type { NetworkUplink } from './kernel/net/uplink.ts';
 import { PackageSwaps } from './kernel/package-swaps.ts';
-import { type BinfmtLine, fileIdentity, type ProcessInfo } from './kernel/proc-info.ts';
+import {
+  type BinfmtLine,
+  fileIdentity,
+  type ProcessInfo,
+  traceCredentials,
+} from './kernel/proc-info.ts';
 import { DEFAULT_UMASK } from './kernel/process.ts';
 import type { ForkState, Program } from './kernel/protocol.ts';
 import { PtyTable } from './kernel/pty.ts';
@@ -226,7 +231,7 @@ import {
   importedMemory,
   libcVersionOf,
 } from './process/wasi/wasi-module.ts';
-import { servedFsCalls, staleFdCount } from './realm/sync-fs-dispatch.ts';
+import { servedFsCalls, staleFdCount, statJson } from './realm/sync-fs-dispatch.ts';
 import type { SourceCheck } from './realm/sync-fs-token-registry.ts';
 import { anyBlocked, type BlockedMask } from './realm/sync-sab-wire.ts';
 import { REFUSED_PATH, REFUSED_SOURCE, refusing } from './refused-command.ts';
@@ -3351,6 +3356,7 @@ export class Launcher {
         pgid: member.pgid,
         sid: member.sid,
         ...described,
+        ...this.procCwd(member.pid, viewer, cred),
         started: (this.described.get(root.pid) ?? described).started,
         state: this.stateOf(member.pid),
         ...this.threadsOf(member.pid),
@@ -3558,6 +3564,25 @@ export class Launcher {
     }, 0);
   }
 
+  private procCwd(
+    pid: number,
+    viewer: Readonly<Cred>,
+    cred: Readonly<Cred>
+  ): Pick<ProcessInfo, 'cwd'> {
+    const held = this.cwds.location(this.cwdSlots.get(pid));
+    if (!held || typeof held.ino !== 'string') return {};
+    if (!traceCredentials(viewer, cred)) return { cwd: { denied: true } };
+    const stat = held.dead && held.stat ? { ...statJson(held.stat), nlink: 0 } : undefined;
+    return {
+      cwd: {
+        path: held.path,
+        id: 'dir:' + held.ino,
+        ...(held.dead && { dead: true }),
+        ...(stat && { stat }),
+      },
+    };
+  }
+
   private heldFor(pid: number, slot: number): HeldOptions {
     return {
       cwds: this.cwds.sab,
@@ -3588,7 +3613,7 @@ export class Launcher {
 
   private async chdirHeld(pid: number, path: string, dir?: HeldDirectory): Promise<HeldCwdReply> {
     const slot = dir
-      ? this.cwds.holdKnown(dir.meta.dir, dir.id, dir.meta.detached === true)
+      ? this.cwds.holdKnown(dir.meta.dir, dir.id, dir.meta.detached === true, dir.snapshot)
       : await this.cwds.hold(path);
     const at = dir?.meta.dir ?? path;
     this.cwdPaths.set(pid, at);
