@@ -124,6 +124,50 @@ test(
   }
 );
 
+test(
+  'directory fd operations after unrelated renames need no fd-info lookup (#1988 review)',
+  TIMEOUT,
+  async (t) => {
+    const { kernel, sh } = await booted(t);
+    assert.equal((await sh('mkdir /t && mkdir /t/d && touch /t/unrelated')).status, 0);
+    let active = false;
+    let markers = 0;
+    let pid;
+    let lookups = 0;
+    setTestSyscallHook((call) => {
+      if (call.pid !== pid) return;
+      if (call.op === 'proc-alarm') {
+        markers++;
+        active = !active;
+      }
+      if (active && call.op === 'fd-info') lookups++;
+    });
+    t.after(() => setTestSyscallHook(undefined));
+    const probe = [
+      'import os, signal',
+      "fd = os.open('/t/d', os.O_RDONLY | os.O_DIRECTORY)",
+      'os.fstat(fd)',
+      'signal.alarm(0)',
+      'for i in range(6):',
+      "    os.rename('/t/unrelated', '/t/other')",
+      '    os.fstat(fd)',
+      "    os.rename('/t/other', '/t/unrelated')",
+      '    os.fstat(fd)',
+      'signal.alarm(0)',
+      'os.close(fd)',
+    ].join('\n');
+    const r = await kernel.run(['python3', '-c', probe], {
+      cwd: '/t',
+      onStarted: (n) => {
+        pid = n;
+      },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(markers, 2);
+    assert.equal(lookups, 0);
+  }
+);
+
 const fixture = new URL('fixtures/heldcwd/', import.meta.url);
 
 const REPLACEMENTS = [
