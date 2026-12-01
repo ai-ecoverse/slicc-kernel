@@ -203,20 +203,25 @@ test('stat and timestamp operations through a slashed alias of a kernel-backed d
   const { kernel } = await kernelWith(t, 'enforce');
   await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
   const probe = [
-    'import os, stat',
+    'import errno, os, stat',
     'fd = 42',
     "alias = f'/proc/self/fd/{fd}/'",
     'print(stat.S_ISDIR(os.fstat(fd).st_mode), os.lstat(alias) == os.fstat(fd))',
     'def changed(path, stamp):',
-    '    os.utime(path, ns=(stamp, stamp))',
-    "    return os.stat('d').st_mtime_ns == stamp",
-    'print(changed(alias, 3000000000) == changed(fd, 4000000000))',
+    '    os.utime(path, ns=(stamp - 1000000000, stamp))',
+    "    return os.stat('d').st_mtime_ns",
+    'print(changed(alias, 3000000000), changed(fd, 4000000000))',
+    'try:',
+    '    os.utime(43, ns=(1000000000, 1000000000))',
+    'except OSError as e:',
+    '    print(errno.errorcode[e.errno])',
   ].join('\n');
   const parent = [
     'import os, sys',
     "os.mkdir('d')",
     "action = (os.POSIX_SPAWN_OPEN, 42, 'd', os.O_RDONLY, 0)",
-    "child = os.posix_spawnp('python3', ['python3', '-c', sys.argv[1]], os.environ, file_actions=[action])",
+    "other = (os.POSIX_SPAWN_OPEN, 43, '/home', os.O_RDONLY, 0)",
+    "child = os.posix_spawnp('python3', ['python3', '-c', sys.argv[1]], os.environ, file_actions=[action, other])",
     'sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))',
   ].join('\n');
   await kernel.users.add({ name: 'cone' });
@@ -224,5 +229,11 @@ test('stat and timestamp operations through a slashed alias of a kernel-backed d
     user: 'cone',
     cwd: '/home/cone',
   });
-  assert.deepEqual(result, { status: 0, stdout: 'True True\nTrue\n', stderr: '' });
+  assert.deepEqual(result, {
+    status: 0,
+    stdout: 'True True\n3000000000 4000000000\nEPERM\n',
+    stderr: '',
+  });
+  const times = await kernel.run(['stat', '-c', '%X %Y', '/home/cone/d'], { user: 'cone' });
+  assert.deepEqual(times, { status: 0, stdout: '3 4\n', stderr: '' });
 });
