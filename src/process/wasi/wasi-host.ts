@@ -506,7 +506,10 @@ export class WasiHost {
       this.openFd(alias.fd);
       throw new WasiError('ENOTDIR');
     }
-    if (path === '/proc') throw new WasiError('EBUSY');
+    if (path === '/proc') {
+      this.writableParent(path, null);
+      throw new WasiError('EBUSY');
+    }
     if (!inDevTree(path)) {
       const entry = fs.lstat(path);
       if (this.fds.preopened(path, entry)) {

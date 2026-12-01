@@ -176,7 +176,11 @@ const PREOPEN_RENAME = [
   '    except OSError as e:',
   '        print(src, dst, errno.errorcode.get(e.errno, e.errno))',
   "os.mkdir('/new')",
+  "rename('/tmp/root-link/dev', '/devx')",
+  "print('shm still mounted', os.path.isdir('/dev/shm'))",
   "rename('/top9', '/moved')",
+  "rename('/top', '/dev/shm/x')",
+  "rename('/top', '/tmp/root-link/top/sub')",
   "rename('/new', '/tmp/root-link/top')",
   "open('/new-file','w').close()",
   "rename('/new-file','/top')",
@@ -223,7 +227,7 @@ for (const users of ['off', 'enforce']) {
     const args =
       users === 'enforce'
         ? PREOPEN_RENAME +
-          `\nuid = __import__('pwd').getpwnam('cone').pw_uid\nos.setuid(uid)\nremove('/tmp/held-preopen')`
+          `\nuid = __import__('pwd').getpwnam('cone').pw_uid\nos.setuid(uid)\nremove('/tmp/held-preopen')\nremove('/proc')`
         : PREOPEN_RENAME;
     if (users === 'enforce') await kernel.users.add({ name: 'cone' });
     const r = await kernel.run(['python3', '-c', args], { cwd: '/' });
@@ -232,7 +236,11 @@ for (const users of ['off', 'enforce']) {
       '/proc EBUSY',
       '/top EBUSY',
       '/tmp/root-link/top EBUSY',
+      '/tmp/root-link/dev /devx EBUSY',
+      'shm still mounted True',
       '/top9 /moved EBUSY',
+      '/top /dev/shm/x EXDEV',
+      '/top /tmp/root-link/top/sub EINVAL',
       '/new /tmp/root-link/top EBUSY',
       '/new-file /top EISDIR',
       '/proc/self/fd ENOTDIR',
@@ -240,7 +248,7 @@ for (const users of ['off', 'enforce']) {
       'still directory True',
       '/top9 removed',
       '/moved EBUSY',
-      ...(users === 'enforce' ? ['/tmp/held-preopen EPERM'] : []),
+      ...(users === 'enforce' ? ['/tmp/held-preopen EPERM', '/proc EACCES'] : []),
     ]);
   });
 }

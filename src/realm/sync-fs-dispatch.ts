@@ -664,12 +664,24 @@ async function samePreopen(
     if ((err as { code?: string })?.code !== 'ENOENT') throw err;
     return undefined;
   });
-  const root = (path: string, st: FsStat | undefined) =>
-    st?.isDirectory && preopened(path, `${st.dev ?? 0}:${st.ino}`);
-  if (!root(from, source) && !root(to, dest)) return false;
+  const root = async (path: string, st: FsStat | undefined) => {
+    if (!st?.isDirectory) return false;
+    const id = `${st.dev ?? 0}:${st.ino}`;
+    if (preopened(path, id)) return true;
+    const real = await fs.realpath?.(path, false);
+    return real !== undefined && real !== path && preopened(real, id);
+  };
+  if (!(await root(from, source)) && !(await root(to, dest))) return false;
   if (from === to || (dest && source.ino === dest.ino && source.dev === dest.dev)) return true;
+  const parent = parentOf(to);
+  const dir = await fs.stat(parent);
+  if (!dir.isDirectory) throw syncError('ENOTDIR', to);
+  if ((source.dev ?? 0) !== (dir.dev ?? 0)) throw syncError('EXDEV', to);
+  const physical = (await fs.realpath?.(parent, true)) ?? parent;
+  const old = (await fs.realpath?.(from, false)) ?? from;
+  if (physical === old || physical.startsWith(old === '/' ? '/' : old + '/'))
+    throw syncError('EINVAL', to);
   if (dest && !dest.isDirectory) throw syncError('ENOTDIR', to);
-  if (!dest && !(await fs.stat(parentOf(to))).isDirectory) throw syncError('ENOTDIR', to);
   throw syncError('EBUSY', to);
 }
 
