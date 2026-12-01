@@ -11,6 +11,7 @@ import {
   type SyncFsFileIo,
   type SyncFsPosixBridge,
   type SyncFsRenames,
+  type SyncFsRequest,
   type SyncFsResult,
   syncError,
 } from './sync-fs-wire.ts';
@@ -227,9 +228,11 @@ function holdSeen(seen: { gen?: number; nofollow?: boolean; ino?: number }) {
   return { gen: seen.gen, ino: seen.ino, ...(seen.nofollow ? { nofollow: true } : {}) };
 }
 
+type FsRequest = Omit<SyncFsRequest, 'token'>;
+
 function holds(
-  json: (req: SyncSabRequestBody, path: string) => unknown,
-  run: (req: SyncSabRequestBody, path: string) => SyncFsResult
+  json: (req: FsRequest, path: string) => unknown,
+  run: (req: FsRequest, path: string) => SyncFsResult
 ): Pick<SyncFsPosixBridge, 'hold' | 'heldReal'> {
   const reals = new Map<number, string>();
   return {
@@ -262,8 +265,8 @@ interface BridgeOptions {
   unscoped?: (() => SyncFsPosixBridge) | undefined;
 }
 
-function routed(req: SyncSabRequestBody, opts: BridgeOptions): SyncSabRequestBody {
-  if (!('path' in req) || ('handle' in req && req.handle !== undefined)) return req;
+function routed(req: FsRequest, opts: BridgeOptions): FsRequest {
+  if (req.handle !== undefined) return req;
   return {
     ...req,
     ...(opts.directory && { directory: opts.directory }),
@@ -298,7 +301,7 @@ export function createSyncFsSabBridge(
   let once = false;
   let last: SyncFsBridgeStat | null = null;
 
-  function run(req: SyncSabRequestBody, path: string, transfer?: Transferable[]): SyncFsResult {
+  function run(req: FsRequest, path: string, transfer?: Transferable[]): SyncFsResult {
     last = null;
     const silence = SYNC_FS_READ_ONLY.has(req.op) ? timeoutMs : Number.POSITIVE_INFINITY;
     const result = transport.call(
@@ -310,18 +313,18 @@ export function createSyncFsSabBridge(
     if (!result.ok) throw errnoError(result.errno, path, result.direct);
     return result;
   }
-  function bytes(req: SyncSabRequestBody, path: string): Uint8Array {
+  function bytes(req: FsRequest, path: string): Uint8Array {
     const r = run(req, path);
     if (r.ok && r.kind === 'bytes') return r.bytes;
     throw errnoError('EIO', path);
   }
-  function json(req: SyncSabRequestBody, path: string): unknown {
+  function json(req: FsRequest, path: string): unknown {
     const r = run(req, path);
     if (r.ok && r.kind === 'json') return r.json;
     throw errnoError('EIO', path);
   }
 
-  const changing = (req: SyncSabRequestBody, path: string, transfer?: Transferable[]): void => {
+  const changing = (req: FsRequest, path: string, transfer?: Transferable[]): void => {
     const ask = once ? { identity: true as const } : identity;
     once = false;
     const r = run({ ...req, ...ask }, path, transfer);
