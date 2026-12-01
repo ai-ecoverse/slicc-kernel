@@ -1,4 +1,5 @@
 import { physicalPath } from '../../fs/physical-path.ts';
+import { parentOf } from '../../fs/walk.ts';
 import { type CwdAnswer, HeldCwd, type HeldCwdReply } from '../../kernel/held-cwd.ts';
 import type { WasmSyscall } from '../../kernel/process.ts';
 import type { HeldCwdInit } from '../../kernel/protocol.ts';
@@ -32,7 +33,11 @@ export class EmCwd {
   }
 
   gone(): boolean {
-    return this.held !== undefined && !this.held.alive(this.path);
+    if (this.held === undefined) return false;
+    const alive = this.held.alive(this.path);
+    const renamed = this.held.path;
+    if (alive && renamed !== undefined) this.path = renamed;
+    return !alive;
   }
 
   base(dirfd: number): string {
@@ -49,10 +54,11 @@ export class EmCwd {
       return this.base(dirfd);
     }
     if (raw.startsWith('/')) return this.host.fds.resolve(0, raw, kind);
-    const relativeHere = raw.split('/')[0] !== '..';
-    if (dirfd === AT_FDCWD && relativeHere && this.gone()) throw new EmError(EM.NOENT);
+    const gone = dirfd === AT_FDCWD && this.gone();
+    if (gone && raw.split('/')[0] !== '..') throw new EmError(EM.NOENT);
     const base = this.base(dirfd);
-    return this.host.fds.resolve(0, `${base === '/' ? '' : base}/${raw}`, kind);
+    const from = gone ? `${parentOf(base)}/${raw.slice(2)}` : `${base === '/' ? '' : base}/${raw}`;
+    return this.host.fds.resolve(0, from, kind);
   }
 
   chdir(abs: string): void {

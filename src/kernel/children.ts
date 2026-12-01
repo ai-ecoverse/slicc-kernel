@@ -1,3 +1,4 @@
+import type { SudoFiles } from '../sudo-files.ts';
 import type { Cred } from './cred.ts';
 import {
   bytesSource,
@@ -10,6 +11,7 @@ import {
   OpenFile,
   sinkFile,
 } from './fd-table.ts';
+import type { HeldDirectory } from './held-cwd.ts';
 import type { ForkState } from './protocol.ts';
 
 export type ChildStdio =
@@ -39,6 +41,7 @@ export interface ChildSpawnRequest {
   env: Record<string, string>;
   cwd: string;
   chdir?: true;
+  directory?: HeldDirectory;
 
   pgid?: number;
 
@@ -102,7 +105,8 @@ export class ChangedError extends SpawnError {
 export interface SpawnGrant {
   cred: Cred;
   caller: Cred;
-  files?: Readonly<Record<string, string>>;
+  files?: SudoFiles;
+  asked?: string;
 }
 
 export type ChildSpawner = (
