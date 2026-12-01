@@ -1981,7 +1981,7 @@ export function finalDots(Fs: LiveDotsFs): void {
   const { fail, dot, looked, parent, searched, taken } = dotChecks(
     Fs,
     () => lookupPath('/').node as LiveFsNode,
-    Fs.lookupNode.bind(Fs)
+    (parent, name) => (Fs.lookupNode as LookupNode)(parent, name)
   );
   Fs.lookupPath = looked;
   const { rmdir, unlink, rename, symlink, mknod, open } = Fs;
