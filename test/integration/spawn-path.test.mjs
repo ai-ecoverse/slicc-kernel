@@ -330,3 +330,80 @@ test('a real file under /usr/bin or /bin that no catalog command provides needs 
   assert.equal(lines[3], 'realok => rc 0 ok ran');
   assert.equal(lines[4], '/usr/bin/true => rc 0');
 });
+
+const ENTRIES = [
+  'import errno, os',
+  "for p in ['missing/..', 'file/..', 'missing/..:a', 'l/..', 'missing/..:', 'noexec/..:a', 'noexec/..']:",
+  "    os.environ['PATH'] = p",
+  '    try:',
+  "        pid = os.posix_spawnp('prog', ['prog'], dict(os.environ))",
+  "        print(p, 'ran', os.waitpid(pid, 0)[1] >> 8, flush=True)",
+  '    except OSError as e:',
+  '        print(p, errno.errorcode.get(e.errno, e.errno), flush=True)',
+].join('\n');
+
+for (const users of ['off', 'enforce']) {
+  test(`a WASIX posix_spawnp tries each PATH entry as written, with users ${users}: an entry through a missing name or a file is ENOENT and the search goes on, never to the prog in the cwd, l/.. reaches a/prog through the link, and an empty entry is the cwd, and a .. after the catalog's /usr/bin or /bin still reaches the other (#1979)`, {
+    timeout: 180_000,
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users });
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    const as = users === 'off' ? {} : { user: 'cone' };
+    if (users === 'off') await kernel.run(['mkdir', '-p', '/home/cone'], { cwd: '/' });
+    else await kernel.users.add({ name: 'cone' });
+    const setup = [
+      'mkdir -p w/noexec w/a/b && cd w',
+      "printf '#!/bin/sh\\nexit 9\\n' > prog && chmod 755 prog",
+      "printf '#!/bin/sh\\nexit 5\\n' > a/prog && chmod 755 a/prog",
+      'echo f > file && ln -s a/b l && chmod 644 noexec',
+    ].join(' && ');
+    const made = await kernel.run(['bash', '-c', setup], { cwd: '/home/cone', ...as });
+    assert.equal(made.status, 0, made.stderr);
+    const r = await kernel.run(['python3', '-c', ENTRIES], { cwd: '/home/cone/w', ...as });
+    assert.deepEqual(
+      r.stdout.trim().split('\n'),
+      [
+        'missing/.. ENOENT',
+        'file/.. ENOENT',
+        'missing/..:a ran 5',
+        'l/.. ran 5',
+        'missing/..: ran 9',
+        `noexec/..:a ran ${users === 'off' ? 9 : 5}`,
+        `noexec/.. ${users === 'off' ? 'ran 9' : 'EACCES'}`,
+      ],
+      r.stderr
+    );
+    assert.equal((await kernel.run(['/usr/bin/../bin/true'], { cwd: '/', ...as })).status, 0);
+    const virtual = await kernel.run(['bash', '-c', '/bin/../usr/bin/echo ok'], {
+      cwd: '/',
+      ...as,
+    });
+    assert.equal(virtual.stdout, 'ok\n', virtual.stderr);
+    const cwd = '/home/cone/new';
+    assert.equal((await kernel.run(['../../../../usr/bin/true'], { cwd, ...as })).status, 0);
+    assert.equal((await kernel.run(['test', '-d', cwd], as)).status, 0);
+    const absent = await kernel.run(['missing/../absent'], { cwd, ...as });
+    assert.equal(absent.status, 127);
+    assert.match(absent.stderr, /command not found/);
+  });
+}
+
+test('the exec directory walk observes search permission on each directory it traverses through a link and ..', async (t) => {
+  const denials = [];
+  const kernel = await createNodeKernel({ users: 'report', onDenial: (d) => denials.push(d) });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  await kernel.users.add({ name: 'cone' });
+  const as = { cwd: '/home/cone', user: 'cone' };
+  const setup = 'mkdir -p a/b && ln -s a/b l && chmod 600 a/b a';
+  assert.equal((await kernel.run(['bash', '-c', setup], as)).status, 0);
+  denials.length = 0;
+  const r = await kernel.run(['l/../../../../usr/bin/true'], as);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(
+    denials.filter((d) => d.op === 'exec').map((d) => d.path),
+    ['/home/cone/a', '/home/cone/a/b']
+  );
+});

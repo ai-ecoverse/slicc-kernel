@@ -570,10 +570,10 @@ export class Sudo {
     return true;
   }
 
-  async trustedThrough(path: string): Promise<boolean> {
+  async trustedThrough(path: string, destination?: string): Promise<boolean> {
     const { fs } = this.o;
     if (!heldByRoot(await fs.lstat('/').catch(() => undefined))) return false;
-    const queue = normalizePath(path).split('/').filter(Boolean);
+    const queue = path.split('/').filter(Boolean);
     const done: string[] = [];
     for (let hops = 0; queue.length > 0; ) {
       const part = queue.shift() as string;
@@ -593,7 +593,7 @@ export class Sudo {
       if (target.startsWith('/')) done.length = 0;
       queue.unshift(...target.split('/').filter(Boolean));
     }
-    return true;
+    return destination === undefined || destination === `/${done.join('/')}`;
   }
 
   private async rootOnly(cwd: string, args: readonly string[]): Promise<Record<string, boolean>> {

@@ -25,9 +25,25 @@ interface Budget {
   hops: number;
 }
 
-export async function realDir(
+export function realDir(
   fs: LinkReader,
   dir: string,
+  budget: Budget = { hops: 0 }
+): Promise<string> {
+  return walkDir(
+    dir,
+    async (next, beforeParent) => {
+      const link = await linkOf(fs, next);
+      if (link === undefined && beforeParent) await mustBeDir(fs, next);
+      return link;
+    },
+    budget
+  );
+}
+
+export async function walkDir(
+  dir: string,
+  visit: (path: string, beforeParent: boolean) => Promise<string | undefined>,
   budget: Budget = { hops: 0 }
 ): Promise<string> {
   const queue = dir.split('/').filter(Boolean);
@@ -40,9 +56,8 @@ export async function realDir(
       continue;
     }
     const next = at === '/' ? `/${part}` : `${at}/${part}`;
-    const link = await linkOf(fs, next);
+    const link = await visit(next, queue.find((p) => p !== '.') === '..');
     if (link === undefined) {
-      if (queue.find((p) => p !== '.') === '..') await mustBeDir(fs, next);
       at = next;
       continue;
     }
