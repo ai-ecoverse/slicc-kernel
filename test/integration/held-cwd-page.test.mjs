@@ -13,11 +13,15 @@ test('a directory fd keeps its zero-link inode after another tab removes and rep
   const { page, bash } = await booted(chrome, t);
   await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
   const other = await peerTab(page);
-  assert.deepEqual(await bash('mkdir -p /tmp/fd-peer/held', { cwd: '/' }), ok());
+  assert.deepEqual(
+    await bash('mkdir -p /tmp/fd-peer/held /tmp/fd-peer/tree/sub', { cwd: '/' }),
+    ok()
+  );
   const probe = [
     'import errno,os,time',
     "fd=os.open('held',os.O_RDONLY|os.O_DIRECTORY)",
     'ino=os.fstat(fd).st_ino',
+    "sub=os.open('tree/sub',os.O_RDONLY|os.O_DIRECTORY)",
     "print('ready',flush=True)",
     'end=time.monotonic()+30',
     "while not os.path.exists('done') and time.monotonic()<end: time.sleep(0.02)",
@@ -31,8 +35,9 @@ test('a directory fd keeps its zero-link inode after another tab removes and rep
     "    if time.monotonic()>=end: raise RuntimeError('no notification for the held inode')",
     '    time.sleep(0.02)',
     "print(st.st_ino==ino,st.st_nlink,os.stat('held').st_ino!=ino)",
-    'try: print(os.listdir(fd))',
-    'except OSError as e: print(errno.errorcode[e.errno])',
+    'for held in [fd,sub]:',
+    '    try: print(os.listdir(held))',
+    '    except OSError as e: print(errno.errorcode[e.errno])',
   ].join('\n');
   const ready = await page.evaluate(async (code) => {
     const gate = Promise.withResolvers();
@@ -48,12 +53,15 @@ test('a directory fd keeps its zero-link inode after another tab removes and rep
   }, probe);
   assert.equal(ready, true);
   assert.deepEqual(
-    await sh(other, 'cd /tmp/fd-peer && rmdir held && mkdir held && : > held/new && : > done'),
+    await sh(
+      other,
+      'cd /tmp/fd-peer && rmdir held && mkdir held && : > held/new && rm -r tree && : > done'
+    ),
     ok()
   );
   assert.deepEqual(
     await page.evaluate(() => window.peerHeldFd),
-    ok('ready\nTrue 0 True\nENOENT\n')
+    ok('ready\nTrue 0 True\nENOENT\nENOENT\n')
   );
 });
 

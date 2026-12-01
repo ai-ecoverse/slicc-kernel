@@ -766,46 +766,48 @@ test('unrelated writes do not add a directory-state syscall to each fstat', TIME
   assert.equal(checks, 0, `${checks} directory-state calls for 24 unrelated writes`);
 });
 
-test(
-  'readdir of a held directory removed directly from the backing root reports ENOENT on every call',
-  TIMEOUT,
-  async (t) => {
-    const root = memoryRoot();
-    const kernel = await createNodeKernel({ root });
-    t.after(() => kernel.terminate());
-    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
-    let pid,
-      removed = false;
-    setTestSyscallHook(async (call) => {
-      if (call.pid !== pid || call.op !== 'fd-chmod' || removed) return;
-      removed = true;
-      await (await root.getDirectoryHandle('tmp')).removeEntry('held-dir', { recursive: true });
-    });
-    t.after(() => setTestSyscallHook(undefined));
-    const program = [
-      'import os,errno,time',
-      "os.mkdir('held-dir')",
-      "fd=os.open('held-dir',os.O_RDONLY|os.O_DIRECTORY)",
-      'try: os.fchmod(fd,0o755)',
-      'except OSError: pass',
-      'deadline=time.monotonic()+5',
-      "while os.path.exists('held-dir') and time.monotonic()<deadline: time.sleep(0.02)",
-      "assert not os.path.exists('held-dir')",
-      'for _ in range(4):',
-      '    try: print(os.listdir(fd))',
-      '    except OSError as e: print(errno.errorcode[e.errno])',
-    ].join('\n');
-    const run = kernel.run(['python3', '-c', program], {
-      cwd: '/tmp',
-      onStarted: (p) => {
-        pid = p;
-      },
-    });
-    const result = await run;
-    assert.equal(removed, true);
-    assert.deepEqual(result, { status: 0, stdout: 'ENOENT\n'.repeat(4), stderr: '' });
-  }
-);
+for (const subtree of [false, true])
+  test(
+    `readdir after direct removal of the held directory's ${subtree ? 'ancestor' : 'name'} reports ENOENT on every call`,
+    TIMEOUT,
+    async (t) => {
+      const root = memoryRoot();
+      const kernel = await createNodeKernel({ root });
+      t.after(() => kernel.terminate());
+      await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+      let pid,
+        removed = false;
+      setTestSyscallHook(async (call) => {
+        if (call.pid !== pid || call.op !== 'fd-chmod' || removed) return;
+        removed = true;
+        await (await root.getDirectoryHandle('tmp')).removeEntry('held-dir', { recursive: true });
+      });
+      t.after(() => setTestSyscallHook(undefined));
+      const program = [
+        'import os,errno,time',
+        `held='${subtree ? 'held-dir/sub' : 'held-dir'}'`,
+        'os.makedirs(held)',
+        'fd=os.open(held,os.O_RDONLY|os.O_DIRECTORY)',
+        'try: os.fchmod(fd,0o755)',
+        'except OSError: pass',
+        'deadline=time.monotonic()+5',
+        'while os.path.exists(held) and time.monotonic()<deadline: time.sleep(0.02)',
+        'assert not os.path.exists(held)',
+        'for _ in range(4):',
+        '    try: print(os.listdir(fd))',
+        '    except OSError as e: print(errno.errorcode[e.errno])',
+      ].join('\n');
+      const run = kernel.run(['python3', '-c', program], {
+        cwd: '/tmp',
+        onStarted: (p) => {
+          pid = p;
+        },
+      });
+      const result = await run;
+      assert.equal(removed, true);
+      assert.deepEqual(result, { status: 0, stdout: 'ENOENT\n'.repeat(4), stderr: '' });
+    }
+  );
 
 const DIRECTORY_FD = [
   'import os, stat',
