@@ -20,7 +20,7 @@ export class RenameLog {
   }
 
   add(from: string, to: string): number {
-    const seq = this.changes.renamed();
+    const seq = this.changes.renamed(from);
     this.entries.push({ seq, from, to });
     if (this.entries.length > RENAME_LOG_SIZE) this.entries.shift();
     return seq;

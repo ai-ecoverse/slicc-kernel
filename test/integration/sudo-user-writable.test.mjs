@@ -258,6 +258,40 @@ test('root-owned commands and scripts behave as before: no user-writable files i
   assert.equal(bare.stderr, 'sudo: t.sh: command not found\n');
 });
 
+test("sudo's request, timestamp and recorded rule treat root's links to a root-only command or interpreter like the direct path", async (t) => {
+  const { kernel, root, cone, policy, rules, asked, box } = await boot(t, () => 'once');
+  await policy('Defaults timestamp_type=global');
+  await kernel.writeFile('/opt/hi.sh', '#!/bin/bash\nprintf hi\n', { mode: 0o755 });
+  await kernel.writeFile('/opt/via.sh', '#!/opt/root-bash\nprintf hi\n', { mode: 0o755 });
+  const setup = await root(
+    'mkdir -p /usr/local/bin && ln -s /opt/hi.sh /usr/local/bin/hi && ln -s /bin/bash /opt/root-bash'
+  );
+  assert.equal(setup.status, 0, setup.stderr);
+  const hi = async (command) =>
+    assert.deepEqual(await cone(command), { status: 0, stdout: 'hi', stderr: '' });
+  await hi('sudo hi');
+  box.approve = () => ({ answer: 'once', timestamp: true });
+  await hi('sudo /opt/hi.sh');
+  await hi('sudo -n hi');
+  assert.equal((await cone('sudo -K')).status, 0);
+  box.approve = () => 'once';
+  await hi('sudo /opt/via.sh');
+  box.approve = () => 'always';
+  await hi('sudo hi');
+  assert.deepEqual(
+    asked.map((req) => req.path),
+    ['/opt/hi.sh', '/opt/hi.sh', '/opt/via.sh', '/opt/hi.sh']
+  );
+  for (const req of asked) {
+    assert.equal(Object.hasOwn(req, 'userWritable'), false);
+    assert.equal(Object.hasOwn(req, 'routeSha256'), false);
+  }
+  assert.equal(
+    await rules(),
+    'Defaults timestamp_type=global\nNOPASSWD cone (root) Cwd /home/cone Stdin none Cmnd /opt/hi.sh ""\n'
+  );
+});
+
 test('a real script under /usr/bin or /bin that no catalog command provides is bound like any user-writable script, and a catalog command spelled there is not hashed', async (t) => {
   const { kernel, root, cone, box, last } = await boot(t, () => 'once');
   for (const dir of ['/usr/bin', '/bin']) {
@@ -284,6 +318,118 @@ test('a real script under /usr/bin or /bin that no catalog command provides is b
     assert.equal(last().path, `${dir}/id`);
     assert.equal(Object.hasOwn(last(), 'userWritable'), false);
   }
+});
+
+test('sudo uses the header from the read it hashed, including the interpreter argument', async (t) => {
+  const { kernel, box, cone, policy, script } = await boot(t);
+  await policy('cone (cone) Cmnd *');
+  const first = '#!/usr/bin/echo first\n';
+  const second = '#!/usr/bin/echo other\n';
+  const path = '/home/cone/t.sh';
+  await script(first);
+  const handle = await fileHandle(kernel, path);
+  const get = handle.getFile.bind(handle);
+  let reads = 0;
+  handle.getFile = async () => {
+    const file = await get();
+    file.arrayBuffer = async () =>
+      new TextEncoder().encode(++reads % 3 === 2 ? second : first).buffer;
+    return file;
+  };
+  let approvalReads;
+  let hash;
+  box.approve = (req) => {
+    approvalReads = reads;
+    hash = req.userWritable.find((f) => f.path === path).sha256;
+    return 'once';
+  };
+  const result = await cone('sudo -u cone ./t.sh');
+  assert.equal(hash, sha(first));
+  if (result.status === 0) assert.equal(result.stdout, `first ${path}\n`);
+  else assert.match(result.stderr, /changed since it was approved/);
+  assert.equal(approvalReads, 1);
+});
+
+test('a sudo approval keeps the script and interpreter routes distinct even when their links still name the same pair of files', async (t) => {
+  const { kernel, box, cone, policy, script } = await boot(t);
+  await policy('cone (cone) Cmnd *');
+  const base = '/home/cone';
+  await script(`#!${base}/engine\n`, `${base}/source`);
+  await kernel.writeFile(
+    `${base}/reader`,
+    await readFile(new URL('./fixtures/exetest/bin/exetest.wasm', import.meta.url))
+  );
+  const links = async (swap) => {
+    const out = await cone(
+      `ln -sfn ${swap ? 'reader' : 'source'} run && ln -sfn ${swap ? 'source' : 'reader'} engine`
+    );
+    assert.equal(out.status, 0, out.stderr);
+  };
+  await links(false);
+  await kernel.chmod(`${base}/reader`, 0o755);
+  let files;
+  box.approve = async (req) => {
+    files = req.userWritable.map((f) => f.path).sort();
+    await links(true);
+    return 'once';
+  };
+  const refused = await cone('sudo -u cone ./run');
+  assert.deepEqual(files, [`${base}/reader`, `${base}/source`]);
+  assert.deepEqual(refused, {
+    status: 1,
+    stdout: '',
+    stderr: `sudo: ${base}/source changed since it was approved\n`,
+  });
+});
+
+test('sudoRun and a recorded approval reject exchanged backing paths even when both files have identical bytes', async (t) => {
+  const { kernel, box, cone, root, policy, last } = await boot(t, () => 'always');
+  await policy('cone (cone) Cmnd *');
+  const path = '/node_modules/start/run';
+  const interp = '/node_modules/finish/reader';
+  await kernel.writeFile(path, `#!${interp}\n`, { mode: 0o755 });
+  await kernel.writeFile(
+    interp,
+    await readFile(new URL('./fixtures/exetest/bin/exetest.wasm', import.meta.url)),
+    { mode: 0o755 }
+  );
+  const files = ['/opt/store/a.json', '/opt/store/b.json'];
+  for (const at of files) await kernel.writeFile(at, '{}');
+  const links = async ([a, b]) => {
+    const r = await cone(`ln -sfn ${a} start && ln -sfn ${b} finish`);
+    assert.equal(r.status, 0, r.stderr);
+  };
+  await links(files);
+  const setup = await root(
+    'ln -s /home/cone/start /node_modules/start/package.json && ln -s /home/cone/finish /node_modules/finish/package.json'
+  );
+  assert.equal(setup.status, 0, setup.stderr);
+  const hold = onRead(await fileHandle(kernel, files[0]), () => links(files.toReversed()));
+  box.approve = () => {
+    hold.arm(2);
+    return 'once';
+  };
+  const late = await cone(`sudo -u cone ${path}`);
+  assert.equal(hold.reached(), true);
+  assert.deepEqual([late.status, late.stdout], [1, '']);
+  assert.match(late.stderr, /^sudo: \/opt\/store\/[ab]\.json changed since it was approved\n$/);
+  await links(files);
+  box.approve = () => 'always';
+  const run = () => cone(`sudo -u cone -n ${path}`);
+  const original = await cone(`sudo -u cone ${path}`);
+  assert.equal(original.status, 0, original.stderr);
+  const saved = structuredClone(last());
+  assert.deepEqual(saved.userWritable.map((f) => f.path).sort(), files);
+  assert.deepEqual(await run(), original);
+  box.approve = () => 'deny';
+  await links(files.toReversed());
+  assert.equal((await run()).stderr, 'sudo: a password is required\n');
+  await assert.rejects(kernel.sudoRun(saved), {
+    code: 'EPERM',
+    message: `sudo: ${path} changed since it was requested`,
+  });
+  await links(files);
+  assert.deepEqual(await run(), original);
 });
 
 async function fileHandle(kernel, path) {
