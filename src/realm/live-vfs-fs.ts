@@ -1774,6 +1774,10 @@ export function linkLive(Fs: LiveLinkFs, from: string, to: string, follow: boole
     Fs.lookupPath(to, { follow: true });
     throw new Fs.ErrnoError(wasiErrno('EEXIST'));
   }
+  if (trailing(to)) {
+    Fs.lookupPath(target, { follow: false });
+    throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+  }
   const parent = Fs.lookupPath(target.slice(0, slash) || '/', { follow: true }).node as LiveFsNode;
   if (!source.live || !parent.live) return false;
   flushOne(Fs, source);
@@ -1813,15 +1817,40 @@ export function readingLinks(Fs: LiveReadlinkFs): void {
 
 const FINAL_DOT = /(?:^|\/)(\.\.?)\/*$/;
 
-type LookupPath = (path: string, opts?: { follow?: boolean; parent?: boolean }) => { node: object };
+const O_CREAT_FLAG = 0o100;
+
+type LookupOpts = { follow?: boolean; parent?: boolean; noent_okay?: boolean };
+
+type LookupPath = (path: string, opts?: LookupOpts) => { node: object };
 
 export interface LiveDotsFs extends LiveFsApi {
   cwd?(): string;
+  sliccCwdGone?(): boolean;
   rmdir?(path: string): void;
   unlink?(path: string): void;
   rename?(from: string, to: string): void;
   symlink?(target: string, path: string): unknown;
+  mknod?(path: string, mode: number, dev?: number): unknown;
+  open?(...args: unknown[]): unknown;
   sliccDots?: true;
+}
+
+export function trailing(path: string): boolean {
+  return /[^/]\/+$/.test(path) && !FINAL_DOT.test(path);
+}
+
+function stripped(path: string): string {
+  return path.replace(/\/+$/, '') || '/';
+}
+
+function dotdots(path: string): number[] {
+  const at: number[] = [];
+  let offset = 0;
+  for (const part of path.split('/')) {
+    if (part === '..') at.push(Math.max(0, offset - 1));
+    offset += part.length + 1;
+  }
+  return at;
 }
 
 function dotChecks(Fs: LiveDotsFs, lookupPath: LookupPath) {
@@ -1840,14 +1869,23 @@ function dotChecks(Fs: LiveDotsFs, lookupPath: LookupPath) {
   };
   const above = (path: string, at: number): string =>
     path.slice(0, at) || (path.startsWith('/') ? '/' : (Fs.cwd?.() ?? '/'));
-  const looked: LookupPath = (path, opts) => {
+  const climbed = (path: string): void => {
+    if (!path.includes('..')) return;
+    for (const at of dotdots(path)) {
+      if (at === 0 && !path.startsWith('/') && Fs.sliccCwdGone?.()) continue;
+      searched(lookupPath(above(path, at), { follow: true }).node as LiveFsNode);
+    }
+  };
+  const looked: LookupPath = (path, opts = {}) => {
+    climbed(path);
     const found = FINAL_DOT.exec(path);
-    if (found?.[1] === '..')
-      searched(looked(above(path, found.index), { follow: true }).node as LiveFsNode);
-    const result = lookupPath(path, opts);
-    const node = result.node as LiveFsNode;
+    const slash = !opts.parent && trailing(path);
+    const result = lookupPath(path, slash ? { ...opts, follow: true } : opts);
+    const node = result.node as LiveFsNode | undefined;
+    if (!found && !slash) return result;
+    if (!node) return fail('ENOENT');
     if (found?.[1] === '.') searched(node);
-    else if (found && !Fs.isDir(node.mode)) fail('ENOTDIR');
+    else if (!Fs.isDir(node.mode)) fail('ENOTDIR');
     return result;
   };
   const dot = (path: string): string | undefined => {
@@ -1858,16 +1896,20 @@ function dotChecks(Fs: LiveDotsFs, lookupPath: LookupPath) {
   const parent = (path: string): void => {
     if (dot(path) === undefined) searched(lookupPath(path, { parent: true }).node as LiveFsNode);
   };
-  return { fail, dot, looked, parent };
+  const taken = (path: string): never => {
+    lookupPath(stripped(path), { follow: false });
+    return fail('EEXIST');
+  };
+  return { fail, dot, looked, parent, searched, taken };
 }
 
 export function finalDots(Fs: LiveDotsFs): void {
   const lookupPath = Fs.lookupPath?.bind(Fs);
   if (!lookupPath || Fs.sliccDots) return;
   Fs.sliccDots = true;
-  const { fail, dot, looked, parent } = dotChecks(Fs, lookupPath);
+  const { fail, dot, looked, parent, searched, taken } = dotChecks(Fs, lookupPath);
   Fs.lookupPath = looked;
-  const { rmdir, unlink, rename, symlink } = Fs;
+  const { rmdir, unlink, rename, symlink, mknod, open } = Fs;
   if (rmdir) {
     Fs.rmdir = (path) => {
       const last = dot(path);
@@ -1876,22 +1918,49 @@ export function finalDots(Fs: LiveDotsFs): void {
     };
   }
   if (unlink) {
-    Fs.unlink = (path) => (dot(path) === undefined ? unlink.call(Fs, path) : fail('EISDIR'));
+    Fs.unlink = (path) => {
+      if (dot(path) !== undefined) return fail('EISDIR');
+      if (!trailing(path)) return unlink.call(Fs, path);
+      const node = lookupPath(stripped(path), { follow: false }).node as LiveFsNode;
+      return fail(Fs.isDir(node.mode) ? 'EISDIR' : 'ENOTDIR');
+    };
   }
   if (rename) {
     Fs.rename = (from, to) => {
-      if (!FINAL_DOT.test(from) && !FINAL_DOT.test(to)) return rename.call(Fs, from, to);
-      parent(from);
-      parent(to);
-      fail('EBUSY');
+      if (FINAL_DOT.test(from) || FINAL_DOT.test(to)) {
+        parent(from);
+        parent(to);
+        return fail('EBUSY');
+      }
+      if (!trailing(from) && !trailing(to)) return rename.call(Fs, from, to);
+      lookupPath(to, { parent: true });
+      const node = lookupPath(stripped(from), { follow: false }).node as LiveFsNode;
+      if (!Fs.isDir(node.mode)) fail('ENOTDIR');
+      rename.call(Fs, stripped(from), stripped(to));
     };
   }
   if (symlink) {
     Fs.symlink = (target, path) => {
-      if (!FINAL_DOT.test(path)) return symlink.call(Fs, target, path);
+      const dotted = FINAL_DOT.test(path);
+      if (!dotted && !trailing(path)) return symlink.call(Fs, target, path);
       if (target === '') fail('ENOENT');
+      if (!dotted) return taken(path);
       dot(path);
       return fail('EEXIST');
+    };
+  }
+  if (mknod) {
+    Fs.mknod = (path, mode, dev) =>
+      trailing(path) && !Fs.isDir(mode) ? taken(path) : mknod.call(Fs, path, mode, dev);
+  }
+  if (open) {
+    Fs.open = (...args: unknown[]) => {
+      const [path, flags] = args;
+      if (typeof path !== 'string' || !(Number(flags) & O_CREAT_FLAG) || !trailing(path)) {
+        return open.apply(Fs, args);
+      }
+      searched(lookupPath(stripped(path), { parent: true }).node as LiveFsNode);
+      return fail('EISDIR');
     };
   }
 }

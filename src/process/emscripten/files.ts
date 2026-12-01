@@ -9,7 +9,13 @@ import { devFdStat, devReaddir, devResolveTarget, devStat, devSync, inDev } from
 import { accounts } from '../process-fds.ts';
 import { FDFLAGS, OFLAGS, RIGHTS } from '../wasi/wasi-abi.ts';
 import { deviceOf } from '../wasi/wasi-fds.ts';
-import { finalOf, type SearchKind, type WasiEntry, dirOf as within } from '../wasi/wasi-files.ts';
+import {
+  finalOf,
+  type SearchKind,
+  slashed,
+  type WasiEntry,
+  dirOf as within,
+} from '../wasi/wasi-files.ts';
 import { wasiErrno } from '../wasi-errno.ts';
 import type { EmContext } from './context.ts';
 import { AT_FDCWD } from './cwd.ts';
@@ -991,7 +997,7 @@ function lookup(
   kind?: SearchKind
 ): string {
   const path = ctx.cwd.resolve(dirfd, raw, empty, kind);
-  if (finalOf(raw) !== '.') return path;
+  if (finalOf(raw) !== '.' && !slashed(raw)) return path;
   const own = path === DEV_FD ? '/proc/self/fd' : path;
   return procFdDir(ctx, own) ? own : ctx.host.looked(path, raw, kind);
 }
@@ -1002,10 +1008,16 @@ function dotted(raw: string): '.' | '..' | undefined {
 }
 
 function named(ctx: EmContext, dirfd: number, raw: string, dot: number, dotdot = dot): string {
-  const path = lookup(ctx, dirfd, raw);
   const last = dotted(raw);
-  if (last !== undefined) throw new EmError(last === '.' ? dot : dotdot);
-  return path;
+  if (last === undefined) return ctx.cwd.resolve(dirfd, raw);
+  lookup(ctx, dirfd, raw);
+  throw new EmError(last === '.' ? dot : dotdot);
+}
+
+function free(ctx: EmContext, raw: string, path: string): string {
+  if (!slashed(raw)) return path;
+  ctx.host.o.fs.lstat(path);
+  throw new EmError(EM.EXIST);
 }
 
 function parentsOf(ctx: EmContext, dirfd: number, raw: string): void {
@@ -1041,7 +1053,8 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
       ) {
         return -EM.INVAL;
       }
-      const path = named(ctx, dirfd, str(p), EM.EXIST);
+      const raw = str(p);
+      const path = free(ctx, raw, named(ctx, dirfd, raw, EM.EXIST));
       refusedCreation(ctx, path);
       const fs = ctx.host.o.fs;
       const perm = mode & 0o7777 & ~ctx.host.umask();
@@ -1057,6 +1070,10 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
     __syscall_openat: negated((dirfd: number, p: number, flags: number, varargs: number) => {
       const mode = varargs ? mem.view().getInt32(varargs, true) : 0;
       const raw = str(p);
+      if (flags & O_CREAT && dotted(raw) === undefined && slashed(raw)) {
+        lookup(ctx, dirfd, `${within(raw)}.`);
+        throw new EmError(EM.ISDIR);
+      }
       const path = lookup(ctx, dirfd, raw);
       if (dotted(raw) === undefined) return openPath(ctx, path, flags, mode);
       if ((flags & O_ACCMODE) !== 0 || flags & (O_CREAT | O_TRUNC)) {
@@ -1075,7 +1092,11 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
     __syscall_renameat: negated((od: number, op: number, nd: number, np: number) => {
       const [from, to] = [str(op), str(np)];
       if (dotted(from) === undefined && dotted(to) === undefined) {
-        return void renamePath(ctx, state, lookup(ctx, od, from), lookup(ctx, nd, to));
+        const [source, target] = [ctx.cwd.resolve(od, from), ctx.cwd.resolve(nd, to)];
+        if ((slashed(from) || slashed(to)) && !ctx.host.o.fs.lstat(source).isDirectory) {
+          throw new EmError(EM.NOTDIR);
+        }
+        return void renamePath(ctx, state, source, target);
       }
       parentsOf(ctx, od, from);
       parentsOf(ctx, nd, to);
@@ -1087,7 +1108,7 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
     __syscall_symlinkat: negated((target: number, dirfd: number, p: number) => {
       const [to, raw] = [str(target), str(p)];
       if (to === '') throw new EmError(EM.NOENT);
-      const path = named(ctx, dirfd, raw, EM.EXIST);
+      const path = free(ctx, raw, named(ctx, dirfd, raw, EM.EXIST));
       refusedCreation(ctx, path);
       ctx.host.o.fs.symlink(to, path);
     }),
@@ -1099,11 +1120,15 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
         if (follow) ctx.host.o.fs.stat(from);
         else ctx.host.o.fs.lstat(from);
       }
-      linkPath(ctx, from, named(ctx, nd, raw, EM.EXIST), follow);
+      linkPath(ctx, from, free(ctx, raw, named(ctx, nd, raw, EM.EXIST)), follow);
     }),
     __syscall_unlinkat: negated((dirfd: number, p: number, flags: number) => {
       if (flags !== 0 && flags !== AT_REMOVEDIR) return -EM.INVAL;
       const raw = str(p);
+      if (flags === 0 && slashed(raw) && dotted(raw) === undefined) {
+        const st = ctx.host.o.fs.lstat(ctx.cwd.resolve(dirfd, raw));
+        throw new EmError(st.isDirectory ? EM.ISDIR : EM.NOTDIR);
+      }
       if (flags === 0) return void unlinkPath(ctx, named(ctx, dirfd, raw, EM.ISDIR));
       removeDir(ctx, state, named(ctx, dirfd, raw, EM.INVAL, EM.NOTEMPTY));
     }),
