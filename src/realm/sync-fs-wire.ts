@@ -217,6 +217,27 @@ export interface SyncFsRenames {
   renames: Array<[string, string]>;
 }
 
+export function withWriteHold<T>(
+  fs: SyncFsPosixBridge,
+  path: string,
+  st: SyncFsBridgeStat,
+  run: (io: SyncFsFileIo, real: string) => T
+): T {
+  if (st.readonly) throw syncError('EROFS', path);
+  if (!fs.hold) {
+    if (fs.owners) fs.access?.(path, 2, 'open');
+    return run(fs, path);
+  }
+  const handle = fs.hold(path, true, true, undefined, HOLD_WRITE, { gen: st.gen, ino: st.ino });
+  try {
+    return handle === undefined
+      ? run(fs, path)
+      : run(fs.pinned?.(handle) ?? fs, fs.heldReal?.(handle) ?? path);
+  } finally {
+    fs.hold(path, false, true, handle);
+  }
+}
+
 export function syncError(code: string, label: string): Error & { code: string } {
   return Object.assign(new Error(`${code}: ${label}`), { code });
 }

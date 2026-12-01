@@ -221,6 +221,17 @@ export class ProcTree {
     return node;
   }
 
+  directoryLink(path: string): string | undefined {
+    const node = this.find(path, false);
+    if (node.kind === 'dir') return undefined;
+    if (node.kind === 'link') {
+      if (node.denied) throw syncError('EACCES', path);
+      if (node.dead) throw syncError('ENOENT', path);
+      if (node.id?.startsWith('dir:') || !node.target.startsWith('/')) return node.target;
+    }
+    throw syncError('ENOTDIR', path);
+  }
+
   stat(path: string, follow = true): SyncFsBridgeStat {
     const node = this.find(path, follow);
     const base = {

@@ -2177,10 +2177,12 @@ export class WasiHost {
     if (e.type === 'file') e.file.flush();
     if (e.type === 'file' || (e.type === 'dir' && !e.held))
       this.setTimes(this.refPath(ref), atim, mtim, flags);
-    else if (e.type === 'dir' || this.serialFd(ref)) {
+    else if (e.type === 'dir' || ref.kind === 'file' || this.serialFd(ref)) {
       if ((flags & TIMES) === 0) return;
+      const { sys } = this.o.kernel;
+      if (!sys.fdUtimes) throw new WasiError('ENOSYS');
       const { atimeMs, mtimeMs, now } = timesChange(atim, mtim, flags);
-      this.o.kernel.sys.fdUtimes?.(ref.fd, atimeMs, mtimeMs, now);
+      sys.fdUtimes(ref.fd, atimeMs, mtimeMs, now && atimeMs !== null && mtimeMs !== null);
     }
   }
 

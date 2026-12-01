@@ -17,6 +17,7 @@ import {
   HOLD_WRITE,
   type SyncFsBridgeStat,
   type SyncFsPosixBridge,
+  withWriteHold,
 } from '../../realm/sync-fs-wire.ts';
 import type { ProcessSys } from '../kernel-streams.ts';
 import { FDFLAGS, OFLAGS, RIGHTS } from './wasi-abi.ts';
@@ -750,6 +751,34 @@ export class WasiFds {
   reread(fd: number): void {
     const e = this.get(fd);
     if (e.type === 'file') e.file.buffer.reread();
+  }
+
+  resizePath(path: string, st: SyncFsBridgeStat, size: number): void {
+    withWriteHold(this.fs, path, st, (io, real) => {
+      if (!Number.isSafeInteger(size) || (st.maxFile !== undefined && size > st.maxFile))
+        throw new WasiError('EFBIG');
+      const buffers = new Set<FileBuffer>();
+      for (const b of new Set(this.buffers.values())) {
+        if (!this.sameTarget(b, st, real)) continue;
+        b.flush();
+        buffers.add(b);
+      }
+      if (io.truncate) io.truncate(real, size);
+      else {
+        const buffer = new FileBuffer(io, real, size === 0, st.maxFile);
+        buffer.truncate(size);
+        buffer.flush();
+      }
+      for (const b of buffers) b.reread();
+    });
+  }
+
+  private sameTarget(b: FileBuffer, st: SyncFsBridgeStat, real: string): boolean {
+    if (b.isOrphan() || (b.handle !== undefined && this.fs.kept?.(b.handle))) return false;
+    if (st.fid !== undefined && b.bound?.fid !== undefined) return st.fid === b.bound.fid;
+    if (st.ino !== undefined && b.bound?.ino !== undefined)
+      return st.ino === b.bound.ino && st.dev === b.bound.dev;
+    return (b.real ?? b.path) === real;
   }
 
   flushPath(path: string): void {

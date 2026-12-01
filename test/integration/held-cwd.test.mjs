@@ -605,6 +605,9 @@ test(
       'print(stat.S_ISLNK(os.lstat(own).st_mode), os.readlink(own), os.readlink(pid))',
       "open('inside','w').close()",
       "print(os.path.samefile(own + '/inside', 'inside'))",
+      "program = '/proc/self/cwd/../../bin/true'",
+      'p=os.posix_spawn(program,[program],os.environ)',
+      "print('exec',os.waitstatus_to_exitcode(os.waitpid(p,0)[1]))",
       "os.rename('../start','../moved')",
       "print(os.readlink(own), os.path.samefile(own, '.'))",
       "os.unlink('inside')",
@@ -615,7 +618,7 @@ test(
     const r = await kernel.run(['python3', '-c', probe], { cwd: '/tmp' });
     assert.deepEqual(r, {
       status: 0,
-      stdout: 'True /tmp/start /tmp/start\nTrue\n/tmp/moved True\n/tmp/moved (deleted) 0\n',
+      stdout: 'True /tmp/start /tmp/start\nTrue\nexec 0\n/tmp/moved True\n/tmp/moved (deleted) 0\n',
       stderr: '',
     });
   }
