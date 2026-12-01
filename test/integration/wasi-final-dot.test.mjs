@@ -166,13 +166,37 @@ const PREOPEN_RENAME = [
   "        print(path, 'removed')",
   '    except OSError as e:',
   '        print(path, errno.errorcode[e.errno])',
+  "remove('/proc')",
   "remove('/top')",
   "remove('/tmp/root-link/top')",
-  "os.rename('/top9', '/moved')",
+  'def rename(src, dst):',
+  '    try:',
+  '        os.rename(src, dst)',
+  "        print('renamed', src, dst)",
+  '    except OSError as e:',
+  '        print(src, dst, errno.errorcode.get(e.errno, e.errno))',
+  "os.mkdir('/new')",
+  "rename('/tmp/root-link/dev', '/devx')",
+  "print('shm still mounted', os.path.isdir('/dev/shm'))",
+  "rename('/top9', '/moved')",
+  "rename('/top', '/dev/shm/x')",
+  "rename('/top', '/tmp/root-link/top/sub')",
+  "rename('/new', '/tmp/root-link/top')",
+  "open('/new-file','w').close()",
+  "rename('/new-file','/top')",
+  "fd = os.open('/new', os.O_RDONLY)",
+  "for base in ['/proc/self/fd', '/dev/fd']:",
+  "    try: os.rmdir(f'{base}/{fd}')",
+  '    except OSError as e: print(base, errno.errorcode.get(e.errno, e.errno))',
+  "print('still directory', __import__('stat').S_ISDIR(os.fstat(fd).st_mode))",
+  'def move_outside(src, dst):',
+  "    child = os.posix_spawnp('external-rename', ['external-rename', src, dst], os.environ)",
+  '    assert os.waitpid(child, 0)[1] == 0',
+  "move_outside('/top9', '/moved')",
   "os.mkdir('/top9')",
   "remove('/top9')",
   "remove('/moved')",
-  "os.rename('/stickyroot', '/tmp/held-preopen')",
+  "move_outside('/stickyroot', '/tmp/held-preopen')",
 ].join('\n');
 
 for (const users of ['off', 'enforce']) {
@@ -183,6 +207,17 @@ for (const users of ['off', 'enforce']) {
     t.after(() => kernel.terminate());
     for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
     await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    await kernel.writeFile(
+      '/node_modules/external-rename/package.json',
+      JSON.stringify({
+        name: 'external-rename',
+        slicc: { commands: { 'external-rename': { abi: 'js', module: 'main.mjs' } } },
+      })
+    );
+    await kernel.writeFile(
+      '/node_modules/external-rename/main.mjs',
+      'export default async function main(ctx) { await ctx.fs.rename(ctx.argv[1], ctx.argv[2]); }'
+    );
     const setup = await kernel.run([
       'bash',
       '-c',
@@ -192,17 +227,28 @@ for (const users of ['off', 'enforce']) {
     const args =
       users === 'enforce'
         ? PREOPEN_RENAME +
-          `\nuid = __import__('pwd').getpwnam('cone').pw_uid\nos.setuid(uid)\nremove('/tmp/held-preopen')`
+          `\nuid = __import__('pwd').getpwnam('cone').pw_uid\nos.setuid(uid)\nremove('/tmp/held-preopen')\nremove('/proc')`
         : PREOPEN_RENAME;
     if (users === 'enforce') await kernel.users.add({ name: 'cone' });
     const r = await kernel.run(['python3', '-c', args], { cwd: '/' });
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(r.stdout.trim().split('\n'), [
+      '/proc EBUSY',
       '/top EBUSY',
       '/tmp/root-link/top EBUSY',
+      '/tmp/root-link/dev /devx EBUSY',
+      'shm still mounted True',
+      '/top9 /moved EBUSY',
+      '/top /dev/shm/x EXDEV',
+      '/top /tmp/root-link/top/sub EINVAL',
+      '/new /tmp/root-link/top EBUSY',
+      '/new-file /top EISDIR',
+      '/proc/self/fd ENOTDIR',
+      '/dev/fd ENOTDIR',
+      'still directory True',
       '/top9 removed',
       '/moved EBUSY',
-      ...(users === 'enforce' ? ['/tmp/held-preopen EPERM'] : []),
+      ...(users === 'enforce' ? ['/tmp/held-preopen EPERM', '/proc EACCES'] : []),
     ]);
   });
 }

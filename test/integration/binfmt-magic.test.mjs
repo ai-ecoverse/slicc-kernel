@@ -290,6 +290,51 @@ test('under sudo only root’s rules apply, never the caller’s own, and a user
   );
 });
 
+test('sudo reads a linked binfmt manifest for each decision instead of using a rule cached before its target changed', async (t) => {
+  const first = '/home/cone/first.json';
+  const second = '/home/cone/second.json';
+  const manifest = '/home/cone/rule.json';
+  const path = '/opt/program';
+  let changeWhilePending = false;
+  const { kernel, sh } = await boot(t, {
+    users: 'enforce',
+    approve: async () => {
+      if (changeWhilePending) await kernel.writeFile(manifest, await kernel.readFile(first));
+      return 'once';
+    },
+  });
+  await kernel.users.add({ name: 'cone', groups: ['sudo'] });
+  await kernel.writeFile('/etc/sudoers.d/self', 'cone (cone) Cmnd *\n', { mode: 0o440 });
+  for (const [file, command] of [
+    [first, 'echoer'],
+    [second, 'other'],
+  ]) {
+    await kernel.writeFile(
+      file,
+      JSON.stringify({ name: 'rules', slicc: { binfmt: { fmt: elf(command) } } })
+    );
+  }
+  await kernel.writeFile(manifest, await kernel.readFile(first), { mode: 0o666 });
+  const setup = await sh(
+    `mkdir -p /node_modules/rules && ln -s ${manifest} /node_modules/rules/package.json`
+  );
+  assert.equal(setup.status, 0, setup.stderr);
+  await put(kernel, path, aarch64());
+  const cone = { cwd: '/', user: 'cone' };
+  const sudo = `sudo -u cone ${path}`;
+  assert.deepEqual(await sh(`${sudo} && cp ${second} ${manifest} && ${sudo}`, cone), {
+    status: 0,
+    stdout: `echoer|${path}\nother|${path}\n`,
+    stderr: '',
+  });
+  changeWhilePending = true;
+  assert.deepEqual(await sh(sudo, cone), {
+    status: 1,
+    stdout: '',
+    stderr: `sudo: ${manifest} changed since it was approved\n`,
+  });
+});
+
 const SPAWN_ARGV0 = `export default async function main(ctx) {
   const child = await ctx.spawn({ argv: ctx.argv.slice(2), argv0: ctx.argv[1] });
   await child.wait();

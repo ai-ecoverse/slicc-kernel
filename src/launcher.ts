@@ -54,6 +54,7 @@ import {
   KERNEL_CALLER,
   sha256,
 } from './fs/integrity.ts';
+import { longParent, PATH_MAX, storedSize } from './fs/limits.ts';
 import { META_DB } from './fs/meta.ts';
 import { chain } from './fs/owners.ts';
 import { physicalPathAsync } from './fs/physical-path.ts';
@@ -768,6 +769,7 @@ const PASSED: ReadonlySet<unknown> = new Set([
 ]);
 
 async function planOrSearch(req: ChildSpawnRequest, s: Searcher): Promise<Planned> {
+  if (req.search !== false) await checkSpelling(req.file, s);
   const bare = !req.file.includes('/') && !COMMAND.test(req.file);
   const searched = bare && req.search !== false;
   if (searched && (typeof req.search === 'string' || !(await s.listed(req.file)))) {
@@ -778,6 +780,14 @@ async function planOrSearch(req: ChildSpawnRequest, s: Searcher): Promise<Planne
   return s.plan(req, searched);
 }
 
+async function checkSpelling(file: string, s: Searcher): Promise<void> {
+  if (storedSize(file) >= PATH_MAX) throw new SpawnError('ENAMETOOLONG');
+  const prefix = longParent(file);
+  if (prefix === undefined) return;
+  await s.searchable(prefix || '.');
+  throw new SpawnError('ENAMETOOLONG');
+}
+
 async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned | undefined> {
   const path = typeof req.search === 'string' ? req.search : req.env.PATH;
   if (typeof path !== 'string') return undefined;
@@ -785,6 +795,7 @@ async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned | un
   for (const dir of path.split(':')) {
     const file = dir === '' ? `./${req.file}` : `${dir.replace(/\/+$/, '')}/${req.file}`;
     try {
+      await checkSpelling(dir === '' ? req.file : `${dir}/${req.file}`, s);
       await s.searchable(dir === '' ? '.' : dir);
       return await s.plan({ ...req, file });
     } catch (err) {
@@ -1491,20 +1502,34 @@ export class Launcher {
     return new Set(roots.flat());
   }
 
-  private interpreters(scope = ''): Promise<BinfmtRule[]> {
+  private interpreters(scope = '', reads?: SudoReads): Promise<BinfmtRule[]> {
     if (this.leaseImage) return Promise.resolve([]);
+    if (reads) return this.scanInterpreters(scope, reads);
     let found = this.binfmts.get(scope);
     if (!found) {
-      found = this.roots(scope).then((roots) =>
-        scanBinfmts(this.scanned, roots, (message) => {
-          if (this.warned.has(message)) return;
-          this.warned.add(message);
-          console.warn(message);
-        })
-      );
+      found = this.scanInterpreters(scope);
       this.binfmts.set(scope, found);
     }
     return found;
+  }
+
+  private async scanInterpreters(scope: string, reads?: SudoReads): Promise<BinfmtRule[]> {
+    const read =
+      reads &&
+      ((path: string) =>
+        reads.manifest(path, async (real, bytes) => {
+          await this.integrity?.checkSnapshot(path, real, bytes, KERNEL_CALLER);
+        }));
+    return scanBinfmts(
+      this.scanned,
+      await this.roots(scope),
+      (message) => {
+        if (this.warned.has(message)) return;
+        this.warned.add(message);
+        console.warn(message);
+      },
+      read
+    );
   }
 
   private async tiers(scope = '', appended?: readonly string[]): Promise<string[][]> {
@@ -1819,10 +1844,11 @@ export class Launcher {
     path: string,
     head: Uint8Array,
     scope: string,
-    reader: Readonly<Cred> | undefined
+    reader: Readonly<Cred> | undefined,
+    reads?: SudoReads
   ): Promise<BinfmtRule | undefined> {
     const shown = (await this.mayRead(reader, path)) ? head : undefined;
-    return binfmtFor(await this.interpreters(scope), path, shown);
+    return binfmtFor(await this.interpreters(scope, reads), path, shown);
   }
 
   private async interpreterWords(
@@ -1833,12 +1859,13 @@ export class Launcher {
       argv0?: string | undefined;
       scope: string;
       reader?: Readonly<Cred> | undefined;
+      reads?: SudoReads | undefined;
     }
   ): Promise<{ words: string[]; kept: string[]; binfmts: string[] } | undefined> {
     const bang = shebang(head);
     if (bang) return { words: bang, kept: [], binfmts: [] };
     if (isWasm(head)) return undefined;
-    const binfmt = await this.binfmtOf(script, head, who.scope, who.reader);
+    const binfmt = await this.binfmtOf(script, head, who.scope, who.reader, who.reads);
     if (!binfmt) return undefined;
     const kept = binfmt.preserveArgv0 ? [who.argv0 ?? (who.argv[0] as string)] : [];
     return { words: [binfmt.command], kept, binfmts: [`${binfmt.pkg}/package.json`] };

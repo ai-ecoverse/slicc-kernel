@@ -59,6 +59,7 @@ import {
   O_PATH,
   pathOpensLinks,
   positionalIo,
+  type Stack,
   syncFsync,
   trackCloseOnExec,
   useDevFd,
@@ -457,6 +458,13 @@ const GLUE_TRAILER = [
   '  Object.defineProperty(Module, name, { value, writable: true, configurable: true, enumerable: true });',
   '};',
   "if (typeof FS !== 'undefined') __sliccTake('FS', FS);",
+  "if (typeof FS !== 'undefined' && typeof UTF8ArrayToString === 'function') FS.sliccPathText = bytes => UTF8ArrayToString(bytes, 0);",
+  "if (typeof FS !== 'undefined' && typeof SYSCALLS !== 'undefined' && typeof SYSCALLS.getStr === 'function') {",
+  '  const names = new WeakMap();',
+  '  const get = SYSCALLS.getStr.bind(SYSCALLS);',
+  '  FS.sliccPathArg = name => { const arg = Object.freeze(Object.create(null)); names.set(arg, name); return arg; };',
+  '  SYSCALLS.getStr = (ptr, ...args) => names.has(ptr) ? names.get(ptr) : get(ptr, ...args);',
+  '}',
   "if (typeof callMain === 'function') __sliccTake('callMain', callMain);",
   "if (typeof sliccRunMain === 'function') __sliccTake('sliccRunMain', sliccRunMain);",
   "if (typeof sliccForkChild === 'function') __sliccTake('sliccForkChild', sliccForkChild);",
@@ -631,6 +639,7 @@ interface WrapperDeps {
   transport: SyncSabTransport;
   sys: ProcessSys & LockKernel;
   memory: () => WebAssembly.Memory | undefined;
+  stack: Stack;
   ppid: () => number;
   poll: () => void;
 }
@@ -648,11 +657,11 @@ function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: Wrap
   });
   const fsOf = () => ownValue<ProcessFs>(module, 'FS');
   noFollowUtimes(imports, fsOf, kernelGlue?.utimensat ?? utimensatOf(module), memory);
-  kernelAccess(imports, fsOf, memory, kernelGlue);
+  kernelAccess(imports, fsOf, memory, kernelGlue, deps.stack);
   goneCwdGetcwd(imports, fsOf, kernelGlue);
-  kernelLink(imports, fsOf, memory, kernelGlue);
+  kernelLink(imports, fsOf, memory, kernelGlue, deps.stack);
   kernelTruncate(imports, fsOf, memory, kernelGlue);
-  devCreations(imports, fsOf, memory, kernelGlue);
+  devCreations(imports, fsOf, memory, kernelGlue, deps.stack);
   kernelUname(imports, initHostname(init), memory, kernelGlue);
   wrapImport(
     imports,
@@ -790,7 +799,7 @@ export async function runWasmProcess(
             init,
             transport,
             sys,
-            memory: () => memory,
+            ...{ memory: () => memory, stack: () => exports },
             ppid: () => identify(transport, init).ppid,
             poll: () => void signals.interrupt(),
           });

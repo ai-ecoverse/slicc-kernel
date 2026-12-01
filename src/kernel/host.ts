@@ -494,6 +494,7 @@ function holdingToken(
     ...(opts.fileId ? { fileId: opts.fileId } : {}),
     ...(opts.announceHold ? { announceHold: opts.announceHold } : {}),
     ...(opts.renameSeq ? { renameSeq: opts.renameSeq } : {}),
+    ...(opts.program.abi === 'wasi' && { preopened: opts.fds.preopened.bind(opts.fds) }),
     hold: (path, on, open, real, handle, ino, fid, access) =>
       holds.hold(path, on, open, real, handle, ino, fid, access),
     accessOf: (handle) => holds.accessOf(handle),
