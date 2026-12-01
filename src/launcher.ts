@@ -54,6 +54,7 @@ import {
   KERNEL_CALLER,
   sha256,
 } from './fs/integrity.ts';
+import { longParent, PATH_MAX, storedSize } from './fs/limits.ts';
 import { META_DB } from './fs/meta.ts';
 import { chain } from './fs/owners.ts';
 import { physicalPathAsync } from './fs/physical-path.ts';
@@ -768,6 +769,7 @@ const PASSED: ReadonlySet<unknown> = new Set([
 ]);
 
 async function planOrSearch(req: ChildSpawnRequest, s: Searcher): Promise<Planned> {
+  if (req.search !== false) await checkSpelling(req.file, s);
   const bare = !req.file.includes('/') && !COMMAND.test(req.file);
   const searched = bare && req.search !== false;
   if (searched && (typeof req.search === 'string' || !(await s.listed(req.file)))) {
@@ -778,6 +780,14 @@ async function planOrSearch(req: ChildSpawnRequest, s: Searcher): Promise<Planne
   return s.plan(req, searched);
 }
 
+async function checkSpelling(file: string, s: Searcher): Promise<void> {
+  if (storedSize(file) >= PATH_MAX) throw new SpawnError('ENAMETOOLONG');
+  const prefix = longParent(file);
+  if (prefix === undefined) return;
+  await s.searchable(prefix || '.');
+  throw new SpawnError('ENAMETOOLONG');
+}
+
 async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned | undefined> {
   const path = typeof req.search === 'string' ? req.search : req.env.PATH;
   if (typeof path !== 'string') return undefined;
@@ -785,6 +795,7 @@ async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned | un
   for (const dir of path.split(':')) {
     const file = dir === '' ? `./${req.file}` : `${dir.replace(/\/+$/, '')}/${req.file}`;
     try {
+      await checkSpelling(dir === '' ? req.file : `${dir}/${req.file}`, s);
       await s.searchable(dir === '' ? '.' : dir);
       return await s.plan({ ...req, file });
     } catch (err) {
