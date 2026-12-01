@@ -892,7 +892,7 @@ function readlink(ctx: EmContext, path: string): string {
 export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleImports {
   const { mem } = ctx;
   const str = (ptr: number) => mem.cString(ptr);
-  const at = (dirfd: number, ptr: number, empty = false) => ctx.cwd.lookup(dirfd, str(ptr), empty);
+  const at = (dirfd: number, ptr: number, empty = false) => lookup(ctx, dirfd, str(ptr), empty);
   const fds = () => ctx.host.fds;
   return {
     __syscall_chdir: negated((p: number) => ctx.cwd.chdir(at(AT_FDCWD, p))),
@@ -934,7 +934,7 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
     ),
     __syscall_faccessat: negated((dirfd: number, p: number, amode: number, flags: number) => {
       const kind = flags & AT_EACCESS ? 'eaccess' : 'access';
-      access(ctx, ctx.cwd.lookup(dirfd, str(p), false, kind), amode, flags, kind);
+      access(ctx, lookup(ctx, dirfd, str(p), false, kind), amode, flags, kind);
     }),
     __syscall_fadvise64: () => 0,
     __syscall_fdatasync: negated((fd: number) => syncFd(ctx, fd)),
@@ -950,7 +950,7 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
       if (raw === '' && flags & AT_EMPTY_PATH && dirfd !== AT_FDCWD) {
         return writeStat(mem, buf, fdStat(ctx, dirfd));
       }
-      const path = ctx.cwd.lookup(dirfd, raw, (flags & AT_EMPTY_PATH) !== 0);
+      const path = lookup(ctx, dirfd, raw, (flags & AT_EMPTY_PATH) !== 0);
       writeStat(mem, buf, pathStat(ctx, path, (flags & AT_SYMLINK_NOFOLLOW) === 0));
     }),
     __syscall_statfs64: negated((p: number, _size: number, buf: number) => {
@@ -981,27 +981,42 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
   };
 }
 
+const DEV_FD = '/dev/fd';
+
+function lookup(
+  ctx: EmContext,
+  dirfd: number,
+  raw: string,
+  empty = false,
+  kind?: SearchKind
+): string {
+  const path = ctx.cwd.resolve(dirfd, raw, empty, kind);
+  if (finalOf(raw) !== '.') return path;
+  const own = path === DEV_FD ? '/proc/self/fd' : path;
+  return procFdDir(ctx, own) ? own : ctx.host.looked(path, raw, kind);
+}
+
 function dotted(raw: string): '.' | '..' | undefined {
   const last = finalOf(raw);
   return last === '.' || last === '..' ? last : undefined;
 }
 
 function named(ctx: EmContext, dirfd: number, raw: string, dot: number, dotdot = dot): string {
-  const path = ctx.cwd.lookup(dirfd, raw);
+  const path = lookup(ctx, dirfd, raw);
   const last = dotted(raw);
   if (last !== undefined) throw new EmError(last === '.' ? dot : dotdot);
   return path;
 }
 
 function parentsOf(ctx: EmContext, dirfd: number, raw: string): void {
-  ctx.cwd.lookup(dirfd, raw);
-  if (dotted(raw) === undefined) ctx.cwd.lookup(dirfd, `${within(raw)}.`);
+  lookup(ctx, dirfd, raw);
+  if (dotted(raw) === undefined) lookup(ctx, dirfd, `${within(raw)}.`);
 }
 
 function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleImports {
   const { mem } = ctx;
   const str = (ptr: number) => mem.cString(ptr);
-  const at = (dirfd: number, ptr: number, empty = false) => ctx.cwd.lookup(dirfd, str(ptr), empty);
+  const at = (dirfd: number, ptr: number, empty = false) => lookup(ctx, dirfd, str(ptr), empty);
   return {
     __syscall_getdents64: negated((fd: number, dirp: number, count: number) =>
       getdents(ctx, state, fd, dirp, count)
@@ -1041,9 +1056,13 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
     }),
     __syscall_openat: negated((dirfd: number, p: number, flags: number, varargs: number) => {
       const mode = varargs ? mem.view().getInt32(varargs, true) : 0;
-      const created = flags & O_EXCL ? EM.EXIST : EM.ISDIR;
-      const path = flags & O_CREAT ? named(ctx, dirfd, str(p), created) : at(dirfd, p);
-      return openPath(ctx, path, flags, mode);
+      const raw = str(p);
+      const path = lookup(ctx, dirfd, raw);
+      if (dotted(raw) === undefined) return openPath(ctx, path, flags, mode);
+      if ((flags & O_ACCMODE) !== 0 || flags & (O_CREAT | O_TRUNC)) {
+        throw new EmError(flags & O_CREAT && flags & O_EXCL ? EM.EXIST : EM.ISDIR);
+      }
+      return openPath(ctx, path, flags | O_DIRECTORY, mode);
     }),
     __syscall_readlinkat: negated((dirfd: number, p: number, buf: number, bufsize: number) => {
       const path = at(dirfd, p);
@@ -1056,7 +1075,7 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
     __syscall_renameat: negated((od: number, op: number, nd: number, np: number) => {
       const [from, to] = [str(op), str(np)];
       if (dotted(from) === undefined && dotted(to) === undefined) {
-        return void renamePath(ctx, state, ctx.cwd.lookup(od, from), ctx.cwd.lookup(nd, to));
+        return void renamePath(ctx, state, lookup(ctx, od, from), lookup(ctx, nd, to));
       }
       parentsOf(ctx, od, from);
       parentsOf(ctx, nd, to);

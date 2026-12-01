@@ -173,6 +173,7 @@ export interface LiveFsApi {
   sliccTouch?: boolean;
   sliccReading?: LiveFsNode | undefined;
   sliccCred?: LiveCred;
+  sliccSearch?: 'access' | 'eaccess' | undefined;
   sliccOpenFifo?(stream: LiveFsStream, path: string): void;
 
   nameTable?: (LiveFsNode | null)[] | null;
@@ -1832,21 +1833,27 @@ function dotChecks(Fs: LiveDotsFs, lookupPath: LookupPath) {
     const bridge = node.live ? node.mount.opts.bridge : undefined;
     if (!bridge?.owners) return;
     try {
-      bridge.access?.(liveNodePath(node), X_OK, 'eaccess');
+      bridge.access?.(liveNodePath(node), X_OK, Fs.sliccSearch ?? 'eaccess');
     } catch (err) {
       throw toErrno(Fs, err);
     }
   };
+  const above = (path: string, at: number): string =>
+    path.slice(0, at) || (path.startsWith('/') ? '/' : (Fs.cwd?.() ?? '/'));
+  const looked: LookupPath = (path, opts) => {
+    const found = FINAL_DOT.exec(path);
+    if (found?.[1] === '..')
+      searched(looked(above(path, found.index), { follow: true }).node as LiveFsNode);
+    const result = lookupPath(path, opts);
+    const node = result.node as LiveFsNode;
+    if (found?.[1] === '.') searched(node);
+    else if (found && !Fs.isDir(node.mode)) fail('ENOTDIR');
+    return result;
+  };
   const dot = (path: string): string | undefined => {
     const found = FINAL_DOT.exec(path);
-    if (!found) return undefined;
-    const dir = path.slice(0, found.index) || (path.startsWith('/') ? '/' : (Fs.cwd?.() ?? '/'));
-    searched(looked(dir, { follow: true }).node as LiveFsNode);
-    return found[1];
-  };
-  const looked: LookupPath = (path, opts) => {
-    dot(path);
-    return lookupPath(path, opts);
+    if (found) looked(path, { follow: true });
+    return found?.[1];
   };
   const parent = (path: string): void => {
     if (dot(path) === undefined) searched(lookupPath(path, { parent: true }).node as LiveFsNode);

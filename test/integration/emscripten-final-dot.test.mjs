@@ -4,14 +4,16 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { setTestSyscallHook } from '../../dist/testing.js';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 
-async function install(kernel, name) {
+async function install(kernel, name, skip) {
   const base = new URL(`${name}/`, modules);
   const entries = await readdir(base, { recursive: true, withFileTypes: true });
   for (const entry of entries.filter((e) => e.isFile())) {
     const file = join(entry.parentPath, entry.name);
+    if (skip?.test(relative(fileURLToPath(base), file))) continue;
     await kernel.writeFile(
       `/node_modules/@ai-ecoverse/${name}/${relative(fileURLToPath(base), file)}`,
       await readFile(file)
@@ -56,6 +58,10 @@ const ROWS = [
   ['rename e/..', 'mv e/.. m'],
   ['rename e/. to missing/m', 'mv e/. missing/m'],
   ['rename e2 to e/.', 'mv -T e2 e/.'],
+  ['stat /proc/self/fd/.', 'stat -c %F /proc/self/fd/.'],
+  ['stat /dev/fd/.', 'stat -c %F /dev/fd/.'],
+  ['list /dev/fd/.', 'ls /dev/fd/. >/dev/null'],
+  ['stat /proc/self/.', 'stat -c %F /proc/self/.'],
   ['left', 'echo $(ls)'],
 ];
 
@@ -103,6 +109,10 @@ function expected(searched) {
     'rename e/.. Resource busy',
     'rename e/. to missing/m No such file or directory',
     'rename e2 to e/. Resource busy',
+    'stat /proc/self/fd/. directory',
+    'stat /dev/fd/. directory',
+    'list /dev/fd/. ok',
+    'stat /proc/self/. directory',
     'left d e e2 l x',
   ];
 }
@@ -148,3 +158,134 @@ test('a final . keeps its meaning for an Emscripten program the kernel runs itse
 }, async (t) => {
   assert.deepEqual(await run(t, { users: 'off', emscripten: 'kernel' }), expected(true));
 });
+
+const JSPI =
+  typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function';
+const ASYNC = { emscripten: 'kernel', blocking: 'async' };
+const NO_JSPI = JSPI ? false : 'this Node has no WebAssembly.Suspending (JSPI)';
+
+test('a final . keeps its meaning for an Emscripten program on the async (JSPI) host, with users on (#1996)', {
+  timeout: 300_000,
+  skip: NO_JSPI,
+}, async (t) => {
+  assert.deepEqual(await run(t, { users: 'enforce', ...ASYNC }, 'cone'), expected(false));
+});
+
+test('a final . keeps its meaning for an Emscripten program on the async (JSPI) host, with users off (#1996)', {
+  timeout: 300_000,
+  skip: NO_JSPI,
+}, async (t) => {
+  assert.deepEqual(await run(t, { users: 'off', ...ASYNC }), expected(true));
+});
+
+async function swapping(t, options) {
+  const kernel = await createNodeKernel({ users: 'enforce', ...options });
+  t.after(() => kernel.terminate());
+  t.after(() => setTestSyscallHook(undefined));
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  await kernel.users.add({ name: 'cone' });
+  const as = { cwd: '/home/cone/w', user: 'cone' };
+  const made = await kernel.run(['bash', '-c', 'mkdir -p w/d w/e'], { ...as, cwd: '/home/cone' });
+  assert.equal(made.status, 0, made.stderr);
+  const rows = [];
+  for (const [dir, argv] of [
+    ['d', ['dd', 'of=d/.', 'conv=nocreat', 'count=0', 'status=none']],
+    ['e', ['cat', 'e/.']],
+  ]) {
+    let armed = true;
+    setTestSyscallHook(async ({ op }) => {
+      if (!armed || op !== 'proc-umask') return;
+      armed = false;
+      await kernel.run(['bash', '-c', `rmdir ${dir} && printf keep > ${dir}`], as);
+    });
+    const r = await kernel.run(argv, as);
+    setTestSyscallHook(undefined);
+    const left = await kernel.run(['bash', '-c', `echo $(stat -c %F ${dir}) $(cat ${dir})`], as);
+    rows.push(`${argv[0]} ${r.status} ${r.stdout}${r.stderr.trim()} | ${left.stdout.trim()}`);
+  }
+  return rows;
+}
+
+const SWAPPED = [
+  "dd 1 dd: failed to open 'd/.': Is a directory | directory",
+  'cat 1 cat: e/.: Not a directory | regular file keep',
+];
+
+test('an open of d/. never reaches a file put in place of d after the lookup: dd of=d/. conv=nocreat is EISDIR without opening anything, and a read-only open is ENOTDIR for the file, which keeps its data (#1996 review)', {
+  timeout: 300_000,
+}, async (t) => {
+  assert.deepEqual(await swapping(t, { emscripten: 'kernel' }), SWAPPED);
+});
+
+test('an open of d/. never reaches a file put in place of d after the lookup, on the async (JSPI) host (#1996 review)', {
+  timeout: 300_000,
+  skip: NO_JSPI,
+}, async (t) => {
+  assert.deepEqual(await swapping(t, ASYNC), SWAPPED);
+});
+
+const fixture = new URL('fixtures/dotaccess/', import.meta.url);
+
+const IDS = [
+  'import os, pwd',
+  "C = pwd.getpwnam('cone').pw_uid",
+  'def run(label):',
+  '    print(label, flush=True)',
+  "    pid = os.posix_spawn('/usr/bin/dotaccess', ['dotaccess', 'r/.', 'r/..', 'e/.'], dict(os.environ))",
+  '    os.waitpid(pid, 0)',
+  'os.setresuid(C, 0, 0)',
+  "run('real cone')",
+  'os.setresuid(0, 0, 0)',
+  'os.seteuid(C)',
+  "run('effective cone')",
+].join('\n');
+
+async function ids(t, options) {
+  const kernel = await createNodeKernel({ users: 'enforce', ...options });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  for (const file of ['package.json', 'bin/dotaccess', 'bin/dotaccess.wasm']) {
+    await kernel.writeFile(
+      `/node_modules/dotaccess/${file}`,
+      await readFile(new URL(file, fixture))
+    );
+  }
+  await kernel.users.add({ name: 'cone' });
+  const setup = 'mkdir -p w/r w/e && chmod 700 w/r';
+  const made = await kernel.run(['bash', '-c', setup], { cwd: '/home/cone' });
+  assert.equal(made.status, 0, made.stderr);
+  const r = await kernel.run(['python3', '-c', IDS], { cwd: '/home/cone/w' });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim().split('\n');
+}
+
+const CHECKED = [
+  'real cone',
+  'r/. access Permission denied',
+  'r/. eaccess ok',
+  'r/.. access Permission denied',
+  'r/.. eaccess ok',
+  'e/. access ok',
+  'e/. eaccess ok',
+  'effective cone',
+  'r/. access ok',
+  'r/. eaccess Permission denied',
+  'r/.. access ok',
+  'r/.. eaccess Permission denied',
+  'e/. access ok',
+  'e/. eaccess ok',
+];
+
+for (const [where, options] of [
+  ['in its glue', {}],
+  ['the kernel runs itself', { emscripten: 'kernel' }],
+  ['on the async (JSPI) host', ASYNC],
+]) {
+  test(`access("r/.") of an Emscripten program ${where} checks search on r with the real ids, and with AT_EACCESS the effective ones (#1996 review)`, {
+    timeout: 300_000,
+    skip: options.blocking ? NO_JSPI : false,
+  }, async (t) => {
+    assert.deepEqual(await ids(t, options), CHECKED);
+  });
+}
