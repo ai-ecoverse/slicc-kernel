@@ -949,6 +949,7 @@ const AT_FDCWD = -100;
 const AT_EACCESS = 0x200;
 
 interface AccessFs {
+  sliccSearch?: 'access' | 'eaccess' | undefined;
   lookupPath?(path: string, opts: { follow: boolean }): { node: LiveFsNode };
   cwd?(): string;
   getStream?(fd: number): { path?: string } | null | undefined;
@@ -1021,6 +1022,24 @@ export function goneCwdGetcwd(
   );
 }
 
+function checkedAccess(
+  Fs: AccessFs,
+  heap: WebAssembly.Memory | undefined,
+  own: Syscall,
+  { dirfd, path, amode, flags }: { dirfd: number; path: number; amode: number; flags: number }
+): number {
+  const call = { dirfd, path, amode: amode & 7, flags };
+  const refused = Fs.lookupPath && heap ? readonlyRefusal(Fs, heap, call) : 0;
+  if (refused !== 0) return refused;
+  const rc = own(dirfd, path, amode, flags) as number;
+  if (rc !== 0 || !Fs.lookupPath || !heap) return rc;
+  try {
+    return kernelChecks(Fs, heap, call);
+  } catch (err) {
+    return -errnoOf(err);
+  }
+}
+
 export function kernelAccess(
   imports: WebAssembly.Imports,
   fs: () => ProcessFs | undefined,
@@ -1029,16 +1048,13 @@ export function kernelAccess(
 ): void {
   wrapImport(imports, 'faccessat', glue, (own) => (dirfd, path, amode, flags) => {
     const Fs = fs() as AccessFs | undefined;
-    const heap = memory();
-    const call = { dirfd, path, amode: amode & 7, flags };
-    const refused = Fs?.lookupPath && heap ? readonlyRefusal(Fs, heap, call) : 0;
-    if (refused !== 0) return refused;
-    const rc = own(dirfd, path, amode, flags);
-    if (rc !== 0 || !Fs?.lookupPath || !heap) return rc;
+    if (!Fs) return own(dirfd, path, amode, flags);
+    const was = Fs.sliccSearch;
+    Fs.sliccSearch = flags & AT_EACCESS ? 'eaccess' : 'access';
     try {
-      return kernelChecks(Fs, heap, { dirfd, path, amode: amode & 7, flags });
-    } catch (err) {
-      return -errnoOf(err);
+      return checkedAccess(Fs, memory(), own, { dirfd, path, amode, flags });
+    } finally {
+      Fs.sliccSearch = was;
     }
   });
 }

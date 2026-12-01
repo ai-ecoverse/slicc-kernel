@@ -1,10 +1,10 @@
 import { access, X_OK } from './fs/access.ts';
-import { sha256 } from './fs/integrity.ts';
 import type { FsStat, KernelFs, UsersMode } from './fs/types.ts';
 import { normalizePath } from './fs/types.ts';
 import type { Cred } from './kernel/cred.ts';
 import { TICKET_ENV } from './kernel/exec-ticket.ts';
 import { tagFields } from './kernel/sealed.ts';
+import { type SudoFiles, SudoReads } from './sudo-files.ts';
 import { type TimestampOwner, type TimestampPolicy, Timestamps } from './sudo-timestamp.ts';
 import {
   commandMatches,
@@ -82,8 +82,19 @@ export function changedFile(
   return [...files].find((file) => approved[file] !== now[file]);
 }
 
-function pinned(rule: Rule, bound: Readonly<Record<string, string>>): boolean {
-  return rule.sha256 === undefined || changedFile(rule.sha256, bound) === undefined;
+function pinned(
+  rule: Rule,
+  hashes: Readonly<Record<string, string>>,
+  routeSha256?: string
+): boolean {
+  return (
+    rule.sha256 === undefined ||
+    (rule.routeSha256 === routeSha256 && changedFile(rule.sha256, hashes) === undefined)
+  );
+}
+
+function stampOf({ hashes, routeSha256 }: SudoFiles): Record<string, string> {
+  return routeSha256 ? { ...hashes, routeSha256 } : hashes;
 }
 
 export interface SudoRequest {
@@ -105,6 +116,7 @@ export interface SudoRequest {
   stdin?: SudoStdin;
   rootOnly?: Record<string, boolean>;
   userWritable?: SudoFile[];
+  routeSha256?: string;
   validate?: true;
   timestamp?: true;
 }
@@ -126,6 +138,7 @@ export type SudoReplay = Pick<
   | 'stdin'
   | 'rootOnly'
   | 'userWritable'
+  | 'routeSha256'
   | 'tag'
   | 'tags'
   | 'validate'
@@ -186,6 +199,7 @@ interface Replay {
   stdin: 'tty' | 'none';
   rootOnly: Record<string, boolean>;
   bound: Record<string, string>;
+  routeSha256?: string;
   tags: string[];
 }
 
@@ -199,6 +213,12 @@ function replayOf(value: unknown): Replay | Failure {
   const { id, user, uid, target, argv, path, cwd, stdin, tag, tags } = r;
   const rootOnly = flagsOf(r.rootOnly);
   const bound = filesOf(r.userWritable);
+  const { routeSha256 } = r;
+  if (
+    routeSha256 !== undefined &&
+    (typeof routeSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(routeSha256))
+  )
+    return failed('EINVAL', NOT_A_REQUEST);
   const named = (s: unknown): s is string => typeof s === 'string' && s !== '';
   const absolute = (s: unknown): s is string =>
     typeof s === 'string' && s.startsWith('/') && s.length <= PATH_MAX && !s.includes('\0');
@@ -230,6 +250,7 @@ function replayOf(value: unknown): Replay | Failure {
     stdin,
     rootOnly,
     bound,
+    ...(routeSha256 === undefined ? {} : { routeSha256 }),
     tags: [...new Set(all)],
   };
 }
@@ -265,12 +286,13 @@ export interface SudoCall {
 
 export interface SudoGrant {
   file: string;
+  asked: string;
   argv: string[];
   env: Record<string, string>;
   cwd: string;
   cred: Cred;
   caller: Cred;
-  files: Record<string, string>;
+  files: SudoFiles;
 }
 
 export type SudoResult =
@@ -369,6 +391,7 @@ interface Asked {
   path: string;
   cwd: string;
   bound: Record<string, string>;
+  routeSha256?: string;
   validate?: true;
 }
 
@@ -379,7 +402,7 @@ export interface SudoOptions {
   hostname: string;
   env: () => Record<string, string>;
   pnpmHome: string;
-  backing?: (path: string, cwd: string) => Promise<string[] | undefined>;
+  backing?: (path: string, cwd: string, reads: SudoReads) => Promise<string[] | undefined>;
   approve?: ApproveHook | undefined;
   timeoutMs?: number | undefined;
   warn?: (message: string) => void;
@@ -526,8 +549,9 @@ function described(rule: Rule, writable: boolean): string {
   const sums = Object.entries(rule.sha256 ?? {})
     .map(([path, hex]) => `SHA256=${quoteWord(path)}:${hex} `)
     .join('');
+  const route = rule.routeSha256 ? `ROUTE_SHA256=${rule.routeSha256} ` : '';
   const flag = writable ? '  # user-writable command' : '';
-  return `    (${rule.target}) ${cwd}${stdin}${sums}${rule.nopasswd ? 'NOPASSWD: ' : ''}${cmnd}${flag}`;
+  return `    (${rule.target}) ${cwd}${stdin}${route}${sums}${rule.nopasswd ? 'NOPASSWD: ' : ''}${cmnd}${flag}`;
 }
 
 export class Sudo {
@@ -773,33 +797,45 @@ export class Sudo {
     return (await fs.realpath?.(file, true).catch(() => file)) ?? file;
   }
 
-  async digests(files: readonly string[]): Promise<Record<string, string>> {
-    const { fs } = this.o;
-    const found: Record<string, string> = {};
-    for (const file of new Set(files)) {
-      if (await this.trusted(file)) continue;
-      const real = await this.real(file);
-      if (Object.hasOwn(found, real)) continue;
-      found[real] = await fs.readFileBuffer(real).then(sha256, () => '');
+  async moved({ routes }: SudoFiles, loading = false): Promise<string | undefined> {
+    for (const [asked, approved] of Object.entries(routes)) {
+      const real = await this.real(asked);
+      if (real !== approved) return loading ? real : approved;
     }
-    return found;
+    return undefined;
   }
 
-  private async bound(path: string, cwd: string): Promise<Record<string, string> | undefined> {
-    const files = this.o.backing ? await this.o.backing(path, cwd) : [];
-    const bound = files && (await this.digests([path, ...files]));
-    return bound && !Object.values(bound).includes('') ? bound : undefined;
+  reads(): SudoReads {
+    return new SudoReads({
+      real: (at) => this.real(at),
+      trusted: (at) => this.trustedThrough(at),
+      read: (at) => this.o.fs.readFileBuffer(at),
+    });
+  }
+
+  private async bound(path: string, cwd: string, asked = path): Promise<SudoFiles | undefined> {
+    const reads = this.reads();
+    const files = this.o.backing ? await this.o.backing(path, cwd, reads) : [];
+    const bound = files && (await reads.bind([path, asked, ...files]));
+    return bound &&
+      !Object.values(bound.hashes).includes('') &&
+      (bound.routes[asked] ?? path) === path
+      ? bound
+      : undefined;
   }
 
   private async writable(rule: Rule): Promise<boolean> {
     if (rule.cmnd === '*') return false;
     const { path } = rule.cmnd;
     const bound = await this.bound(path, '/');
-    if (bound) return Object.keys(bound).length > 0;
+    if (bound) return Object.keys(bound.hashes).length > 0;
     return !(await this.trusted(await this.existing(path)));
   }
 
-  private async locate(word: string, cwd: string): Promise<string | undefined> {
+  private async locate(
+    word: string,
+    cwd: string
+  ): Promise<{ path: string; asked: string } | undefined> {
     const { fs } = this.o;
     const candidates = word.includes('/')
       ? [fs.resolvePath(cwd, word)]
@@ -807,7 +843,7 @@ export class Sudo {
     for (const path of candidates) {
       const st = await fs.stat(path).catch(() => undefined);
       if (!st?.isFile || (st.mode & 0o111) === 0) continue;
-      return fs.realpath ? fs.realpath(path, true).catch(() => path) : path;
+      return { path: await this.real(path), asked: path };
     }
     return undefined;
   }
@@ -890,17 +926,31 @@ export class Sudo {
         `sudo: cannot run in ${r.cwd}: it isn't a directory ${self.name} can enter`
       );
     }
-    const path = await this.locate(word, r.cwd);
-    if (!path) return failed('ENOENT', `sudo: ${word}: command not found`);
+    const located = await this.locate(word, r.cwd);
+    if (!located) return failed('ENOENT', `sudo: ${word}: command not found`);
+    const { path, asked } = located;
     if (path !== r.path) return failed('EPERM', `sudo: ${word} now runs ${path}, not ${r.path}`);
-    const bound = await this.bound(path, r.cwd);
+    const bound = await this.bound(path, r.cwd, asked);
     if (!bound) return failed('ENOENT', `sudo: ${word}: command not found`);
-    const changed = changedFile(r.bound, bound);
+    const changed =
+      changedFile(r.bound, bound.hashes) ??
+      (r.routeSha256 !== bound.routeSha256 ? path : undefined);
     if (changed !== undefined) return failed('EPERM', requestedText(changed));
     const now = await this.rootOnly(r.cwd, args);
     const flipped = Object.keys(r.rootOnly).find((at) => r.rootOnly[at] && now[at] !== true);
     if (flipped !== undefined) return failed('EPERM', `sudo: ${flipped} is no longer root-only`);
-    const { grant } = this.grant(self, target, cred, r.argv, path, r.cwd, undefined, bound, {});
+    const { grant } = this.grant(
+      self,
+      target,
+      cred,
+      r.argv,
+      path,
+      r.cwd,
+      undefined,
+      bound,
+      {},
+      asked
+    );
     (this.o.warn ?? console.warn)(
       `sudo: ${self.name} : TTY=unknown ; PWD=${quoteWord(r.cwd)} ; USER=${target.name} ; REPLAY=${r.id} ; COMMAND=${argv.map(quoteWord).join(' ')}`
     );
@@ -924,7 +974,7 @@ export class Sudo {
         (rule.cwd === undefined || rule.cwd === r.cwd) &&
         stdinMatches(rule, r.stdin) &&
         commandMatches(rule.cmnd, argv) &&
-        pinned(rule, r.bound)
+        pinned(rule, r.bound, r.routeSha256)
     );
   }
 
@@ -944,9 +994,10 @@ export class Sudo {
         `sudo: cannot run in ${call.cwd}: it isn't a directory you can enter`
       );
     }
-    const path = await this.locate(word, cwd);
-    const bound = path && (await this.bound(path, cwd));
-    if (!path || !bound) return failed('ENOENT', `sudo: ${word}: command not found`);
+    const located = await this.locate(word, cwd);
+    const bound = located && (await this.bound(located.path, cwd, located.asked));
+    if (!located || !bound) return failed('ENOENT', `sudo: ${word}: command not found`);
+    const { path, asked } = located;
     const argv = [path, ...args];
     const matching = mine.filter(
       (rule) =>
@@ -954,10 +1005,10 @@ export class Sudo {
         (rule.cwd === undefined || rule.cwd === cwd) &&
         stdinMatches(rule, caller.stdin) &&
         commandMatches(rule.cmnd, argv) &&
-        pinned(rule, bound)
+        pinned(rule, bound.hashes, bound.routeSha256)
     );
     const grant = () =>
-      this.grant(self, target, cred, parsed.command, path, cwd, call.term, bound, s.kept);
+      this.grant(self, target, cred, parsed.command, path, cwd, call.term, bound, s.kept, asked);
     if (root || matching.some((rule) => rule.nopasswd)) return grant();
     const quoted = argv.map(quoteWord).join(' ');
     if (matching.length === 0) {
@@ -966,26 +1017,42 @@ export class Sudo {
         `sudo: ${self.name} is not allowed to run ${quoted} as ${target.name}`
       );
     }
-    if (!parsed.reset && this.timestamps.current(s.owner, s.policy, bound)) {
-      this.timestamps.stamp(s.owner, s.policy, bound);
+    if (!parsed.reset && this.timestamps.current(s.owner, s.policy, stampOf(bound))) {
+      this.timestamps.stamp(s.owner, s.policy, stampOf(bound));
       this.logged(s, cwd, argv);
       return grant();
     }
     if (parsed.nonInteractive) return failed('EPERM', 'sudo: a password is required');
     return this.pendingFor(cred.ruid, async () => {
-      const answer = await this.ask(s, { argv: parsed.command, path, cwd, bound });
+      const routes = bound.routeSha256 ? { routeSha256: bound.routeSha256 } : {};
+      const answer = await this.ask(s, {
+        argv: parsed.command,
+        path,
+        cwd,
+        bound: bound.hashes,
+        ...routes,
+      });
       if ('error' in answer) return answer;
       if ((await this.canonical(call.cwd)) !== cwd || !(await this.reachable(cred, cwd))) {
         return failed('EACCES', `sudo: ${call.cwd} changed while the request waited`);
       }
-      const now = await this.bound(path, cwd);
+      const moved = await this.moved(bound);
+      if (moved !== undefined) return failed('EPERM', changedText(moved));
+      const now = await this.bound(path, cwd, asked);
       if (!now) return failed('ENOENT', `sudo: ${word}: command not found`);
-      const shown = recordable(cwd, [...parsed.command, ...Object.keys(bound)]);
+      const shown = recordable(cwd, [...parsed.command, ...Object.keys(bound.hashes)]);
       const result =
         answer.answer === 'once'
           ? grant()
-          : await this.always(self, target, { cwd, argv, bound }, now, shown, grant);
-      if (!('error' in result)) this.stamped(s, answer, bound);
+          : await this.always(
+              self,
+              target,
+              { cwd, argv, bound: bound.hashes, ...routes },
+              now,
+              shown,
+              grant
+            );
+      if (!('error' in result)) this.stamped(s, answer, stampOf(bound));
       return result;
     });
   }
@@ -1044,14 +1111,16 @@ export class Sudo {
   private async always(
     self: Account,
     target: Account,
-    line: { cwd: string; argv: string[]; bound: Record<string, string> },
-    now: Record<string, string>,
+    line: { cwd: string; argv: string[]; bound: Record<string, string>; routeSha256?: string },
+    now: SudoFiles,
     shown: boolean,
     grant: () => { grant: SudoGrant }
   ): Promise<SudoResult> {
     const { cwd, argv, bound } = line;
     if (!shown || !recordable(cwd, argv)) return { ...grant(), notice: RAN_ONCE };
-    const changed = changedFile(bound, now);
+    const changed =
+      changedFile(bound, now.hashes) ??
+      (line.routeSha256 !== now.routeSha256 ? argv[0] : undefined);
     if (changed !== undefined) return failed('EPERM', changedText(changed));
     if (!(await this.remember(self, target, line))) {
       return failed('EIO', 'sudo: the rule could not be recorded');
@@ -1114,6 +1183,7 @@ export class Sudo {
       stdin: caller.stdin,
       rootOnly: asked.validate ? {} : await this.rootOnly(cwd, argv.slice(1)),
       ...userWritable(asked.bound),
+      ...(asked.routeSha256 ? { routeSha256: asked.routeSha256 } : {}),
       ...(asked.validate ? { validate: true as const } : {}),
       timestamp: true,
     };
@@ -1140,7 +1210,12 @@ export class Sudo {
   private async remember(
     self: Account,
     target: Account,
-    { cwd, argv, bound }: { cwd: string; argv: string[]; bound: Record<string, string> }
+    {
+      cwd,
+      argv,
+      bound,
+      routeSha256,
+    }: { cwd: string; argv: string[]; bound: Record<string, string>; routeSha256?: string }
   ): Promise<boolean> {
     const { fs } = this.o;
     const path = `${SUDOERS_D}/${self.name}`;
@@ -1152,7 +1227,7 @@ export class Sudo {
       if (st && !(await this.trusted(path))) return false;
       const old = st ? await fs.readFile(path) : '';
       const words = recordedCommand(argv);
-      const line = `NOPASSWD ${self.name} (${target.name}) Cwd ${quoteWord(cwd)} Stdin none ${sha256Text(bound)}Cmnd ${words}\n`;
+      const line = `NOPASSWD ${self.name} (${target.name}) Cwd ${quoteWord(cwd)} Stdin none ${sha256Text(bound, routeSha256)}Cmnd ${words}\n`;
       const text = old === '' || old.endsWith('\n') ? `${old}${line}` : `${old}\n${line}`;
       await fs.writeFile(path, text);
       await fs.chown?.(path, { uid: 0, gid: 0, mode: 0o440, follow: false });
@@ -1170,8 +1245,9 @@ export class Sudo {
     file: string,
     cwd: string,
     term: string | undefined,
-    files: Record<string, string>,
-    kept: Readonly<Record<string, string>>
+    files: SudoFiles,
+    kept: Readonly<Record<string, string>>,
+    asked: string
   ): { grant: SudoGrant } {
     const { TERM: _term, [TICKET_ENV]: _ticket, ...caller } = kept;
     const env = {
@@ -1188,7 +1264,7 @@ export class Sudo {
       SUDO_COMMAND: [file, ...argv.slice(1)].join(' '),
     };
     return {
-      grant: { file, argv: [...argv], env, cwd, cred: credOf(target), caller: cred, files },
+      grant: { file, asked, argv: [...argv], env, cwd, cred: credOf(target), caller: cred, files },
     };
   }
 }
