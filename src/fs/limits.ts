@@ -1,5 +1,5 @@
 export const PATH_MAX = 4096;
-const NAME_MAX = 255;
+export const NAME_MAX = 255;
 const encoder = new TextEncoder();
 
 export function storedSize(text: string): number {

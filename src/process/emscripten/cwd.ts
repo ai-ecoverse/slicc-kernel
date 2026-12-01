@@ -48,17 +48,23 @@ export class EmCwd {
     throw new EmError(EM.NOTDIR);
   }
 
-  resolve(dirfd: number, raw: string, allowEmpty = false, kind?: SearchKind): string {
+  resolve(
+    dirfd: number,
+    raw: string,
+    allowEmpty = false,
+    kind?: SearchKind,
+    follow = false
+  ): string {
     if (raw === '') {
       if (!allowEmpty) throw new EmError(EM.NOENT);
       return this.base(dirfd);
     }
-    if (raw.startsWith('/')) return this.host.fds.resolve(0, raw, kind);
+    if (raw.startsWith('/')) return this.host.fds.resolve(0, raw, kind, follow);
     const gone = dirfd === AT_FDCWD && this.gone();
     if (gone && raw.split('/')[0] !== '..') throw new EmError(EM.NOENT);
     const base = this.base(dirfd);
     const from = gone ? `${parentOf(base)}/${raw.slice(2)}` : `${base === '/' ? '' : base}/${raw}`;
-    return this.host.fds.resolve(0, from, kind);
+    return this.host.fds.resolve(0, from, kind, follow);
   }
 
   chdir(abs: string): void {
