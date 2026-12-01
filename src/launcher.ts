@@ -730,6 +730,58 @@ function packageRootOf(path: string, roots: readonly string[]): string | undefin
   return undefined;
 }
 
+interface Searcher {
+  listed(file: string): Promise<unknown>;
+  plan(req: ChildSpawnRequest, catalogOnly?: boolean): Promise<Planned>;
+}
+
+async function planOrSearch(req: ChildSpawnRequest, s: Searcher): Promise<Planned> {
+  const bare = !req.file.includes('/') && !COMMAND.test(req.file);
+  const searched = bare && req.search !== false;
+  if (searched && (typeof req.search === 'string' || !(await s.listed(req.file)))) {
+    const found = await onPath(req, s);
+    if (found) return found;
+    throw new SpawnError('ENOENT');
+  }
+  return s.plan(req, searched);
+}
+
+async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned | undefined> {
+  const path = typeof req.search === 'string' ? req.search : req.env.PATH;
+  if (typeof path !== 'string') return undefined;
+  let denied = false;
+  for (const dir of path.split(':')) {
+    const file = dir === '' ? `./${req.file}` : `${dir.replace(/\/+$/, '')}/${req.file}`;
+    try {
+      return await s.plan({ ...req, file });
+    } catch (err) {
+      const code = codeOf(err);
+      if (code === 'EACCES') denied = true;
+      else if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
+    }
+  }
+  if (denied) throw new SpawnError('EACCES');
+  return undefined;
+}
+
+type Unrunnable = 'ENOEXEC' | 'ENOENT' | 'EACCES' | 'ELOOP';
+
+async function unrunnable(file: {
+  directory(): Promise<boolean>;
+  read(): Promise<Uint8Array>;
+  binfmt(head: Uint8Array): Promise<unknown>;
+}): Promise<Unrunnable> {
+  if (await file.directory()) return 'EACCES';
+  let looped = false;
+  const bytes = await file.read().catch((err: unknown) => {
+    looped = codeOf(err) === 'ELOOP';
+    return null;
+  });
+  if (looped) return 'ELOOP';
+  if (!bytes || (bytes[0] === 0x23 && bytes[1] === 0x21)) return 'ENOENT';
+  return (await file.binfmt(bytes.subarray(0, SHEBANG_MAX))) ? 'ENOENT' : 'ENOEXEC';
+}
+
 function planFiles(planned: Planned): string[] {
   const { target } = planned;
   const files = [
@@ -1868,38 +1920,14 @@ export class Launcher {
     }
   }
 
-  private async planOrSearch(
+  private planOrSearch(
     req: ChildSpawnRequest,
     ctx: { ppid: number; cred: Readonly<Cred>; scope: string }
   ): Promise<Planned> {
-    const bare = !req.file.includes('/') && !COMMAND.test(req.file);
-    if (bare && req.search !== false && !(await this.commandAt(req.file, ctx.scope))) {
-      const found = await this.onPath(req, ctx);
-      if (found) return found;
-      throw new SpawnError('ENOENT');
-    }
-    return this.planOne(req, ctx, bare && req.search !== false);
-  }
-
-  private async onPath(
-    req: ChildSpawnRequest,
-    ctx: { ppid: number; cred: Readonly<Cred>; scope: string }
-  ): Promise<Planned | undefined> {
-    const path = req.env.PATH;
-    if (typeof path !== 'string') return undefined;
-    let denied = false;
-    for (const dir of path.split(':')) {
-      const file = dir === '' ? `./${req.file}` : `${dir.replace(/\/+$/, '')}/${req.file}`;
-      try {
-        return await this.planOne({ ...req, file }, ctx);
-      } catch (err) {
-        const code = codeOf(err);
-        if (code === 'EACCES') denied = true;
-        else if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
-      }
-    }
-    if (denied) throw new SpawnError('EACCES');
-    return undefined;
+    return planOrSearch(req, {
+      listed: (file) => this.commandAt(file, ctx.scope),
+      plan: (candidate, catalogOnly) => this.planOne(candidate, ctx, catalogOnly),
+    });
   }
 
   private async planOne(
@@ -2127,18 +2155,18 @@ export class Launcher {
     return [...new Set(files)].filter((path) => path !== '' && !IN_TREE.has(path));
   }
 
-  private async unrunnable(
+  private unrunnable(
     file: string,
     cwd: string,
     scope: string,
     reader: Readonly<Cred>
-  ): Promise<'ENOEXEC' | 'ENOENT' | 'EACCES'> {
+  ): Promise<Unrunnable> {
     const path = this.fs.resolvePath(cwd, file);
-    if (await this.directory(file, path)) return 'EACCES';
-    const bytes = await this.base.readFileBuffer(path).catch(() => null);
-    if (!bytes || (bytes[0] === 0x23 && bytes[1] === 0x21)) return 'ENOENT';
-    const head = bytes.subarray(0, SHEBANG_MAX);
-    return (await this.binfmtOf(path, head, scope, reader)) ? 'ENOENT' : 'ENOEXEC';
+    return unrunnable({
+      directory: () => this.directory(file, path),
+      read: () => this.base.readFileBuffer(path),
+      binfmt: (head) => this.binfmtOf(path, head, scope, reader),
+    });
   }
 
   private async directory(file: string, path: string): Promise<boolean> {

@@ -407,3 +407,99 @@ test('the exec directory walk observes search permission on each directory it tr
     ['/home/cone/a', '/home/cone/a/b']
   );
 });
+
+const ORDERED = [
+  'import ctypes, errno, os',
+  'libc = ctypes.CDLL(None)',
+  'libc.posix_spawn_file_actions_addchdir_np.argtypes = [ctypes.c_void_p, ctypes.c_char_p]',
+  'def spawn(label, name, path, dirs=(), p=True, envpath=None):',
+  '    if path is None:',
+  "        os.environ.pop('PATH', None)",
+  '    else:',
+  "        os.environ['PATH'] = path",
+  '    actions = ctypes.create_string_buffer(256)',
+  '    libc.posix_spawn_file_actions_init(actions)',
+  '    for d in dirs:',
+  '        libc.posix_spawn_file_actions_addchdir_np(actions, d.encode())',
+  '    pid = ctypes.c_int()',
+  '    argv = (ctypes.c_char_p * 2)(name.encode() or b"x", None)',
+  "    env = [] if envpath is None else [b'PATH=' + envpath.encode()]",
+  '    envp = (ctypes.c_char_p * (len(env) + 1))(*env, None)',
+  '    fn = libc.posix_spawnp if p else libc.posix_spawn',
+  '    rc = fn(ctypes.byref(pid), name.encode(), actions, None, argv, envp)',
+  "    out = errno.errorcode.get(rc, str(rc)) if rc else 'ran %d' % (os.waitpid(pid.value, 0)[1] >> 8)",
+  '    print(label, out, flush=True)',
+  "spawn('empty first', 'prog', ':a')",
+  "spawn('empty last', 'prog', 'c:')",
+  "spawn('unrunnable then b', 'prog', 'n:b')",
+  "spawn('unrunnable only', 'prog', 'n')",
+  "spawn('loop then b', 'prog', 'lp:b')",
+  "spawn('no program then b', 'prog', 't:b')",
+  "spawn('missing', 'prog', 'c')",
+  "spawn('chdir, relative entry', 'prog', 'rel', ['sub'])",
+  "spawn('chdir, empty entry', 'prog', ':b', ['sub/rel'])",
+  "spawn('chdir, name with a slash', './prog', 'a', ['sub/rel'], p=False)",
+  "spawn('earlier true', 'true', 'e:/usr/bin')",
+  "spawn('catalog true', 'true', '/usr/bin')",
+  "spawn('no true on PATH', 'true', 'c')",
+  "spawn('unset PATH', 'true', None)",
+  "spawn('the caller PATH', 'prog', 'a', envpath='b')",
+  "spawn('empty name', '', 'a')",
+].join('\n');
+
+for (const users of ['off', 'enforce']) {
+  test(`a WASIX posix_spawnp searches its PATH in order with no catalog first, with users ${users}: an empty entry is the cwd wherever it is, EACCES is remembered while the search goes on, ELOOP and ENOEXEC end it, and relative entries and names resolve from the directory the chdir actions leave (#2006)`, {
+    timeout: 180_000,
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users });
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    const as = users === 'off' ? {} : { user: 'cone' };
+    if (users === 'off') await kernel.run(['mkdir', '-p', '/home/cone'], { cwd: '/' });
+    else await kernel.users.add({ name: 'cone' });
+    const script = (path, status, mode = 755) =>
+      `printf '#!/bin/sh\\nexit ${status}\\n' > ${path} && chmod ${mode} ${path}`;
+    const setup = [
+      'mkdir -p w/a w/b w/n w/c w/e w/t w/rel w/sub/rel && cd w',
+      script('prog', 9),
+      script('a/prog', 5),
+      script('b/prog', 7),
+      script('n/prog', 8, 644),
+      script('e/true', 3),
+      script('rel/prog', 6),
+      script('sub/rel/prog', 4),
+      "printf 'echo plain\\n' > t/prog && chmod 755 t/prog",
+      'ln -s lp lp',
+    ].join(' && ');
+    const made = await kernel.run(['bash', '-c', setup], { cwd: '/home/cone', ...as });
+    assert.equal(made.status, 0, made.stderr);
+    const r = await kernel.run(['python3', '-c', ORDERED], { cwd: '/home/cone/w', ...as });
+    const on = users !== 'off';
+    assert.deepEqual(
+      r.stdout.trim().split('\n'),
+      [
+        'empty first ran 9',
+        'empty last ran 9',
+        `unrunnable then b ran ${on ? 7 : 8}`,
+        `unrunnable only ${on ? 'EACCES' : 'ran 8'}`,
+        'loop then b ELOOP',
+        'no program then b ENOEXEC',
+        'missing ENOENT',
+        'chdir, relative entry ran 4',
+        'chdir, empty entry ran 4',
+        'chdir, name with a slash ran 4',
+        'earlier true ran 3',
+        'catalog true ran 0',
+        'no true on PATH ENOENT',
+        'unset PATH ran 0',
+        'the caller PATH ran 5',
+        'empty name ENOENT',
+      ],
+      r.stderr
+    );
+    const loop = await kernel.run(['bash', '-c', './lp/prog'], { cwd: '/home/cone/w', ...as });
+    assert.equal(loop.status, 126, loop.stderr);
+    assert.match(loop.stderr, /lp\/prog: Symbolic link loop/);
+  });
+}
