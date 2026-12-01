@@ -9,7 +9,7 @@ import { devFdStat, devReaddir, devResolveTarget, devStat, devSync, inDev } from
 import { accounts } from '../process-fds.ts';
 import { FDFLAGS, OFLAGS, RIGHTS } from '../wasi/wasi-abi.ts';
 import { deviceOf } from '../wasi/wasi-fds.ts';
-import type { WasiEntry } from '../wasi/wasi-files.ts';
+import type { SearchKind, WasiEntry } from '../wasi/wasi-files.ts';
 import { wasiErrno } from '../wasi-errno.ts';
 import type { EmContext } from './context.ts';
 import { AT_FDCWD } from './cwd.ts';
@@ -722,7 +722,13 @@ function chmodFd(ctx: EmContext, fd: number, mode: number): void {
   throw new EmError(EM.PERM);
 }
 
-function access(ctx: EmContext, path: string, amode: number, flags: number): void {
+function access(
+  ctx: EmContext,
+  path: string,
+  amode: number,
+  flags: number,
+  kind: SearchKind
+): void {
   if (amode & ~7) throw new EmError(EM.INVAL);
   const fs = ctx.host.o.fs;
   const follow = (flags & AT_SYMLINK_NOFOLLOW) === 0;
@@ -734,7 +740,6 @@ function access(ctx: EmContext, path: string, amode: number, flags: number): voi
   const st = bridgeStat(ctx, path, follow);
   if (amode & 2 && st.readonly) throw new EmError(69);
   if (!fs.owners || !fs.access || inDev(path)) return;
-  const kind = flags & AT_EACCESS ? 'eaccess' : 'access';
   fs.access(path, amode & 7, kind, !follow);
 }
 
@@ -927,9 +932,10 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
           !(flags & AT_SYMLINK_NOFOLLOW)
         )
     ),
-    __syscall_faccessat: negated((dirfd: number, p: number, amode: number, flags: number) =>
-      access(ctx, at(dirfd, p), amode, flags)
-    ),
+    __syscall_faccessat: negated((dirfd: number, p: number, amode: number, flags: number) => {
+      const kind = flags & AT_EACCESS ? 'eaccess' : 'access';
+      access(ctx, ctx.cwd.resolve(dirfd, str(p), false, kind), amode, flags, kind);
+    }),
     __syscall_fadvise64: () => 0,
     __syscall_fdatasync: negated((fd: number) => syncFd(ctx, fd)),
     __syscall_fstat64: negated((fd: number, buf: number) => writeStat(mem, buf, fdStat(ctx, fd))),

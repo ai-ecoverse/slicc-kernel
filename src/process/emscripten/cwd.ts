@@ -2,6 +2,7 @@ import { physicalPath } from '../../fs/physical-path.ts';
 import { type CwdAnswer, HeldCwd, type HeldCwdReply } from '../../kernel/held-cwd.ts';
 import type { WasmSyscall } from '../../kernel/process.ts';
 import type { HeldCwdInit } from '../../kernel/protocol.ts';
+import type { SearchKind } from '../wasi/wasi-files.ts';
 import type { WasiHost } from '../wasi/wasi-host.ts';
 import { EM, EmError } from './errno.ts';
 
@@ -42,16 +43,16 @@ export class EmCwd {
     throw new EmError(EM.NOTDIR);
   }
 
-  resolve(dirfd: number, raw: string, allowEmpty = false): string {
+  resolve(dirfd: number, raw: string, allowEmpty = false, kind?: SearchKind): string {
     if (raw === '') {
       if (!allowEmpty) throw new EmError(EM.NOENT);
       return this.base(dirfd);
     }
-    if (raw.startsWith('/')) return this.host.fds.resolve(0, raw);
+    if (raw.startsWith('/')) return this.host.fds.resolve(0, raw, kind);
     const relativeHere = raw.split('/')[0] !== '..';
     if (dirfd === AT_FDCWD && relativeHere && this.gone()) throw new EmError(EM.NOENT);
     const base = this.base(dirfd);
-    return this.host.fds.resolve(0, `${base === '/' ? '' : base}/${raw}`);
+    return this.host.fds.resolve(0, `${base === '/' ? '' : base}/${raw}`, kind);
   }
 
   chdir(abs: string): void {

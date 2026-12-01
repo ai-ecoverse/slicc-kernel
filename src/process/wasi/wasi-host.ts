@@ -41,14 +41,17 @@ import {
 } from './wasi-fds.ts';
 import {
   type DirListing,
+  dirOf,
   type LocalFile,
   normalize,
   pathInode,
   physical,
   resolveUnder,
+  type SearchKind,
   slashed,
   type WasiEntry,
   WasiError,
+  X_OK,
 } from './wasi-files.ts';
 import { atomicFutexes, type Futexes } from './wasi-futex.ts';
 import { WasiMemory } from './wasi-memory.ts';
@@ -336,16 +339,25 @@ export class WasiHost {
       : this.fds.resolve(3, raw);
   }
 
-  lookup(dirfd: number, raw: string): string {
-    return this.looked(this.fds.resolve(dirfd, raw), raw);
+  lookup(dirfd: number, raw: string, kind?: SearchKind): string {
+    return this.looked(this.fds.resolve(dirfd, raw, kind), raw, kind);
   }
 
-  private looked(path: string, raw: string): string {
+  private looked(path: string, raw: string, kind?: SearchKind): string {
     if (!slashed(raw)) return path;
     if (this.pathFilestat(path, LOOKUP_SYMLINK_FOLLOW).filetype !== FILETYPE.DIRECTORY) {
       throw new WasiError('ENOTDIR');
     }
-    return this.lstatOrNull(path)?.isSymbolicLink ? physical(this.o.fs, path, true) : path;
+    return this.lstatOrNull(path)?.isSymbolicLink ? physical(this.o.fs, path, true, kind) : path;
+  }
+
+  creating(dirfd: number, raw: string): never {
+    return this.createsIn(this.lookup(dirfd, dirOf(raw)));
+  }
+
+  private createsIn(dir: string): never {
+    if (this.o.fs.owners) this.o.fs.access?.(dir, X_OK, 'eaccess');
+    throw new WasiError('EISDIR');
   }
 
   private slashedName(path: string): never {
@@ -363,11 +375,14 @@ export class WasiHost {
 
   private copyImport(): WasiFunction {
     const { mem, fds } = this;
+    const place = (dirfd: number, raw: string): string => {
+      if (raw.startsWith('/')) return fds.resolve(3, raw);
+      return dirfd === AT_FDCWD ? this.fromCwd(raw) : fds.resolve(dirfd, raw);
+    };
     const named = (dirfd: number, p: number, l: number): [string, string] => {
       const raw = mem.string(p, l);
       if (raw === '') throw new WasiError('ENOENT');
-      if (raw.startsWith('/')) return [fds.resolve(3, raw), raw];
-      return [dirfd === AT_FDCWD ? this.fromCwd(raw) : fds.resolve(dirfd, raw), raw];
+      return [place(dirfd, raw), raw];
     };
     return (...args: number[]) => {
       const [srcDirfd, sp, sl, dstDirfd, dp, dl, mode, flags] = args as [
@@ -384,7 +399,8 @@ export class WasiHost {
       if ((flags & ~(COPY_EXCL | COPY_MODE)) !== 0) throw new WasiError('EINVAL');
       const from = this.looked(...named(srcDirfd, sp, sl));
       const [to, raw] = named(dstDirfd, dp, dl);
-      if (slashed(raw)) throw new WasiError('EISDIR');
+      const dir = slashed(raw) ? dirOf(raw) : undefined;
+      if (dir !== undefined) this.createsIn(this.looked(place(dstDirfd, dir), dir));
       const bits = flags & COPY_MODE ? (this.o.fs.stat(from).mode ?? 0) : mode;
       this.copyFile(from, to, bits, (flags & COPY_EXCL) !== 0);
       return E.SUCCESS;
@@ -530,7 +546,8 @@ export class WasiHost {
         owner(pathOwned(path, (flags & AT_SYMLINK_NOFOLLOW) === 0), out);
       },
       path_access: (dirfd: number, p: number, l: number, amode: number, flags: number) => {
-        const path = at(dirfd, p, l);
+        const kind = flags & AT_EACCESS ? 'eaccess' : 'access';
+        const path = this.lookup(dirfd, mem.string(p, l), kind);
         const nofollow = (flags & AT_SYMLINK_NOFOLLOW) !== 0;
         if (this.synthetic(path)) {
           if (this.o.fs.owners && amode & 1) throw new WasiError('EACCES');
@@ -539,7 +556,6 @@ export class WasiHost {
         const st = pathOwned(path, !nofollow);
         if (amode & 2 && (st as { readonly?: boolean }).readonly) throw new WasiError('EROFS');
         if (!this.o.fs.owners) return;
-        const kind = flags & AT_EACCESS ? 'eaccess' : 'access';
         this.o.fs.access?.(path, amode & 7, kind, nofollow);
       },
       fd_chmod: (fd: number, mode: number) => {
@@ -1014,10 +1030,8 @@ export class WasiHost {
         out: number
       ) => {
         const follow = (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0;
-        if (oflags & OFLAGS.CREAT && slashed(mem.string(p, l))) {
-          named(dirfd, p, l);
-          throw new WasiError('EISDIR');
-        }
+        if (oflags & OFLAGS.CREAT && slashed(mem.string(p, l)))
+          this.creating(dirfd, mem.string(p, l));
         try {
           const asked = at(dirfd, p, l);
           const alias = this.fdAlias(asked);

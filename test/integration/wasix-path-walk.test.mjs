@@ -53,6 +53,10 @@ const HELPERS = [
   'def opened(p, flags=os.O_RDONLY):',
   '    os.close(os.open(p, flags, 0o644))',
   "    return 'ok'",
+  'def creates(p):',
+  '    acts = [(os.POSIX_SPAWN_OPEN, 1, p, os.O_CREAT | os.O_WRONLY, 0o644)]',
+  "    pid = os.posix_spawn('/usr/bin/true', ['true'], dict(os.environ), file_actions=acts)",
+  '    return os.waitpid(pid, 0)[1] >> 8',
 ].join('\n');
 
 let kernel;
@@ -113,6 +117,8 @@ test('root passes the search check before .. as on Linux, and walks the rest of 
     ...SEARCH.slice(0, 4),
     "t('spawn x/', lambda: run('x/'))",
     "t('spawn l/../c', lambda: run('l/../c'))",
+    "t('create noexec/new/', lambda: opened('noexec/new/', os.O_CREAT | os.O_WRONLY))",
+    "t('spawn creating noexec/new/', lambda: creates('noexec/new/'))",
   ];
   assert.deepEqual(await python('root', lines, 'root'), [
     'stat noexec/../x 17',
@@ -121,6 +127,8 @@ test('root passes the search check before .. as on Linux, and walks the rest of 
     'spawn reading noexec/../x 3',
     'spawn x/ ENOTDIR',
     'spawn l/../c 5',
+    'create noexec/new/ EISDIR',
+    'spawn creating noexec/new/ EISDIR',
   ]);
 });
 
@@ -172,6 +180,51 @@ test('a trailing slash keeps its directory requirement through to the WASIX call
     'readlink ld/ EINVAL',
     'mkdir made/ None',
     'made dir',
+  ]);
+});
+
+test('a create with a trailing slash resolves the directory it names first, in open and in a spawn file action: a missing one is ENOENT, a file ENOTDIR, one the caller cannot search EACCES, and only a directory it can reach gives EISDIR (#1960 review)', {
+  timeout: 300_000,
+}, async () => {
+  const names = ['missing/new/', 'file/new/', 'noexec/new/', 'dir/new/', 'ld/new/', 'new/'];
+  const lines = names.flatMap((name) => [
+    `t('create ${name}', lambda: opened('${name}', os.O_CREAT | os.O_WRONLY))`,
+    `t('spawn creating ${name}', lambda: creates('${name}'))`,
+  ]);
+  const errors = ['ENOENT', 'ENOTDIR', 'EACCES', 'EISDIR', 'EISDIR', 'EISDIR'];
+  assert.deepEqual(
+    await python('creates', lines),
+    names.flatMap((name, i) => [
+      `create ${name} ${errors[i]}`,
+      `spawn creating ${name} ${errors[i]}`,
+    ])
+  );
+});
+
+test('access walks .. with the ids it checks with: the real ids without AT_EACCESS, the effective ones with it, as stat does (#1960 review)', {
+  timeout: 300_000,
+}, async () => {
+  const lines = [
+    "C = os.stat('.').st_uid",
+    'os.setresuid(C, 0, 0)',
+    "t('real cone access', lambda: os.access('noexec/../x', os.F_OK))",
+    "t('real cone eaccess', lambda: os.access('noexec/../x', os.F_OK, effective_ids=True))",
+    "t('real cone stat', lambda: os.stat('noexec/../x').st_size)",
+    'os.setresuid(0, 0, 0)',
+    'os.seteuid(C)',
+    "t('effective cone access', lambda: os.access('noexec/../x', os.F_OK))",
+    "t('effective cone eaccess', lambda: os.access('noexec/../x', os.F_OK, effective_ids=True))",
+    "t('effective cone stat', lambda: os.stat('noexec/../x').st_size)",
+    "t('effective cone access x', lambda: os.access('x', os.F_OK, effective_ids=True))",
+  ];
+  assert.deepEqual(await python('ids', lines, 'root'), [
+    'real cone access False',
+    'real cone eaccess True',
+    'real cone stat 17',
+    'effective cone access True',
+    'effective cone eaccess False',
+    'effective cone stat EACCES',
+    'effective cone access x True',
   ]);
 });
 
