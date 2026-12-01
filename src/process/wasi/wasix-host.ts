@@ -11,7 +11,7 @@ import { wasixEpollImports } from './wasix-epoll.ts';
 import { callDynamic } from './wasix-ffi.ts';
 import type { AsyncifyDriver } from './wasix-fork.ts';
 import { DlError, type WasixLinker } from './wasix-linker.ts';
-import { ACTION_PATH_MAX, type SpawnFdOp, WasixProcess } from './wasix-process.ts';
+import { type SpawnFdOp, WasixProcess } from './wasix-process.ts';
 import { wasixSocketImports } from './wasix-sockets.ts';
 import { valueTypes } from './wasix-trampoline.ts';
 import { FuncTypes } from './wasm-functypes.ts';
@@ -84,6 +84,17 @@ export class WasixHost {
     return this.host.mem;
   }
 
+  private program(
+    ptr: number,
+    len: number,
+    search = 0,
+    p = 0,
+    pl = 0
+  ): { name: string; pathLength: number; search: string | false } {
+    const { path: name, pathLength } = this.mem.measured(ptr, len, true);
+    return { name, pathLength, search: search && !name.includes('/') ? this.str(p, pl) : false };
+  }
+
   private str(ptr: number, len: number): string {
     const s = this.mem.string(ptr, len);
     return s.endsWith('\0') ? s.slice(0, -1) : s;
@@ -99,11 +110,9 @@ export class WasixHost {
   private execOrExit(n: number, nl: number, a: number, al: number, e: number, el: number): never {
     try {
       return this.process.exec({
-        name: this.str(n, nl),
+        ...this.program(n, nl),
         argv: WasixHost.lines(this.str(a, al)),
         env: WasixHost.env(e === 0 ? undefined : WasixHost.lines(this.str(e, el))),
-        search: false,
-        path: '',
       });
     } catch (err) {
       if (err instanceof WasiExit) throw err;
@@ -133,13 +142,15 @@ export class WasixHost {
       const p = ptr + i * SPAWN_OP_SIZE;
       const cmd = SPAWN_OPS[v.getUint8(p)];
       if (!cmd) throw new WasiError('EINVAL');
-      const pathLength = v.getUint32(p + 16, true);
+      const pathArg =
+        cmd === 'open' || cmd === 'chdir'
+          ? this.mem.measured(v.getUint32(p + 12, true), v.getUint32(p + 16, true), true)
+          : { path: '', pathLength: 0 };
       return {
         cmd,
         fd: v.getUint32(p + 4, true),
         srcFd: v.getUint32(p + 8, true),
-        pathLength,
-        path: pathLength < ACTION_PATH_MAX ? this.str(v.getUint32(p + 12, true), pathLength) : '',
+        ...pathArg,
         oflags: v.getUint16(p + 24, true),
         rightsWrite: (v.getBigUint64(p + 32, true) & RIGHTS_FD_WRITE) !== 0n,
         append: (v.getUint16(p + 48, true) & FDFLAGS.APPEND) !== 0,
@@ -170,11 +181,9 @@ export class WasixHost {
     const [n, nl, a, ac, e, ec, ops, opc, d, dc, search, p, pl] = args;
     this.mem.bytes(out, 4);
     const pid = this.process.spawn({
-      name: this.str(n, nl),
+      ...this.program(n, nl, search, p, pl),
       argv: this.cStrings(a, ac),
       env: WasixHost.env(e === 0 ? undefined : this.cStrings(e, ec)),
-      search: search !== 0,
-      path: this.str(p, pl),
       ops: this.spawnOps(ops, opc),
       dispositions: this.dispositions(d, dc, attrs !== undefined),
       ...(attrs ? { attrs } : {}),
@@ -302,7 +311,7 @@ export class WasixHost {
         return E.SUCCESS;
       },
       chdir: (ptr: number, len: number) => {
-        host.chdir(this.str(ptr, len));
+        host.chdir(mem.path(ptr, len, true));
       },
     };
   }
@@ -385,11 +394,9 @@ export class WasixHost {
         pl: number
       ) =>
         process.exec({
-          name: this.str(n, nl),
+          ...this.program(n, nl, search, p, pl),
           argv: WasixHost.lines(this.str(a, al)),
           env: WasixHost.env(WasixHost.lines(this.str(e, el))),
-          search: search !== 0,
-          path: this.str(p, pl),
         }),
 
       proc_exec4: (
@@ -404,20 +411,16 @@ export class WasixHost {
         pl: number
       ) =>
         process.exec({
-          name: this.str(n, nl),
+          ...this.program(n, nl, search, p, pl),
           argv: this.cStrings(a, ac),
           env: WasixHost.env(e === 0 ? undefined : this.cStrings(e, ec)),
-          search: search !== 0,
-          path: this.str(p, pl),
         }),
       proc_spawn2: (...args: number[]) => {
         const [n, nl, a, al, e, el, ops, opc, d, dc, search, p, pl, out] = args;
         const pid = process.spawn({
-          name: this.str(n, nl),
+          ...this.program(n, nl, search, p, pl),
           argv: WasixHost.lines(this.str(a, al)),
           env: WasixHost.env(WasixHost.lines(this.str(e, el))),
-          search: search !== 0,
-          path: this.str(p, pl),
           ops: this.spawnOps(ops, opc),
           dispositions: this.dispositions(d, dc, false),
         });

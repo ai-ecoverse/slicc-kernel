@@ -208,20 +208,19 @@ export class WasiFds {
 
     for (const name of [...new Set([...names, 'dev', ...SYNTHETIC_DIRS])].sort()) {
       const path = `/${name}`;
-      if (path === '/dev') {
-        out.push({ type: 'dir', path, preopen: path });
-        continue;
-      }
       try {
         const st = this.fs.stat(path);
         if (st.isDirectory) out.push(namedPreopen(path, path, st));
-      } catch {}
+      } catch {
+        if (path === '/dev') out.push({ type: 'dir', path, preopen: path });
+      }
     }
     if (root) {
-      out.push(
-        { type: 'dir', path: '/', preopen: '/' },
-        { type: 'dir', path: here, preopen: './' }
-      );
+      out.push(namedPreopen('/', '/', this.fs.stat('/')), {
+        type: 'dir',
+        path: here,
+        preopen: './',
+      });
       dot.twin = 3 + out.length - 1;
     }
     return out;
