@@ -72,7 +72,7 @@ function withDylink(bytes, needed, runpath) {
 }
 
 for (const users of ['off', 'enforce']) {
-  test(`a WASIX side module reached through a symlink in another directory finds its needed libraries from the directory of the link, as $ORIGIN and as the first search entry, with users ${users} (#1999)`, {
+  test(`a WASIX side module reached through a symlink in another directory finds its needed libraries from the directory of the link, as $ORIGIN and as the first search entry, $ORIGIN keeps the spelling the library was found by, and a $& in it stays literal, with users ${users} (#1999)`, {
     timeout: 180_000,
   }, async (t) => {
     const kernel = await createNodeKernel({ users });
@@ -88,6 +88,8 @@ for (const users of ['off', 'enforce']) {
     await kernel.writeFile('/tmp/side.so', side);
     await kernel.writeFile('/tmp/up.so', withDylink(side, ['libup.so'], ['$ORIGIN/../share']));
     await kernel.writeFile('/tmp/next.so', withDylink(side, ['libnext.so'], []));
+    await kernel.writeFile('/tmp/dot.so', withDylink(side, ['libdotdep.so'], ['${ORIGIN}.deps']));
+    await kernel.writeFile('/tmp/amp.so', withDylink(side, ['libampdep.so'], ['$ORIGIN/deps']));
     const as = users === 'off' ? {} : { user: 'cone' };
     if (users === 'off') await kernel.run(['mkdir', '-p', '/home/cone'], { cwd: '/' });
     else await kernel.users.add({ name: 'cone' });
@@ -97,17 +99,23 @@ for (const users of ['off', 'enforce']) {
       'cp /tmp/side.so app/share/libup.so && cp /tmp/side.so app/lib/libnext.so',
       'ln -s ../../pkgs/x/libtop.so app/lib/libtop.so',
       'ln -s ../../pkgs/x/libnear.so app/lib/libnear.so',
+      'mkdir -p store/lib alias.deps && ln -s store/lib alias && cp /tmp/dot.so store/lib/libdot.so',
+      'cp /tmp/side.so alias.deps/libdotdep.so',
+      "mkdir -p 'amp$&/deps' && cp /tmp/amp.so 'amp$&/libamp.so'",
+      "cp /tmp/side.so 'amp$&/deps/libampdep.so'",
     ].join(' && ');
     const cwd = '/home/cone';
     const made = await kernel.run(['bash', '-c', setup], { cwd, ...as });
     assert.equal(made.status, 0, made.stderr);
-    for (const name of ['libtop.so', 'libnear.so']) {
-      const r = await kernel.run(['dlfork', `${cwd}/app/lib/${name}`], { cwd, ...as });
-      assert.equal(
-        r.stdout.split('\n')[0],
-        'parent: add=47 count=42 inits=1',
-        `${name}: ${r.stdout}`
-      );
+    const names = ['app/lib/libtop.so', 'app/lib/libnear.so', 'alias/libdot.so', 'amp$&/libamp.so'];
+    const lines = [];
+    for (const name of names) {
+      const r = await kernel.run(['dlfork', `${cwd}/${name}`], { cwd, ...as });
+      lines.push(`${name}: ${r.stdout.split('\n')[0]}`);
     }
+    assert.deepEqual(
+      lines,
+      names.map((name) => `${name}: parent: add=47 count=42 inits=1`)
+    );
   });
 }

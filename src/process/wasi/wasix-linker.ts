@@ -12,7 +12,7 @@ export const STACK_SIZE = 8 * 1024 * 1024;
 const LIBRARY_DIRS = ['/lib', '/usr/lib', '/usr/local/lib'];
 
 function expandOrigin(entry: string, dir: string): string {
-  return entry.replace(/\$(?:ORIGIN\b|\{ORIGIN\})/g, dir);
+  return entry.replace(/\$(?:ORIGIN\b|\{ORIGIN\})/g, () => dir);
 }
 
 export type LinkRecord =
@@ -46,8 +46,6 @@ export interface LinkerHost {
   real?(path: string): string;
 
   resolve(path: string): string;
-
-  directory(path: string): string;
 
   allowed(asked: string, real: string): boolean;
 }
@@ -431,12 +429,7 @@ export class WasixLinker {
     const info = dylinkInfo(module);
     if (!info) throw new DlError(`${path}: not a side module (no dylink.0)`);
 
-    let dir: string;
-    try {
-      dir = this.host.directory(found.asked);
-    } catch (e) {
-      throw openError(name, codeOf(e));
-    }
+    const dir = found.asked.slice(0, found.asked.lastIndexOf('/')) || '/';
     const search = [dir, ...ldPath, ...info.runtimePath.map((p) => expandOrigin(p, dir))];
     const needed: number[] = [];
     for (const n of info.needed)
