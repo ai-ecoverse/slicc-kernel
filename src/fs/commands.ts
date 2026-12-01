@@ -1,5 +1,6 @@
 import type { Cred } from '../kernel/cred.ts';
 import { access, R_OK } from './access.ts';
+import { physicalPathAsync } from './physical-path.ts';
 import {
   type FsStat,
   fsError,
@@ -42,7 +43,8 @@ export async function followLinks(fs: KernelFs, path: string): Promise<string> {
     const st = await fs.lstat(current).catch(() => undefined);
     if (!st?.isSymbolicLink) return current;
     const parent = current.slice(0, current.lastIndexOf('/')) || '/';
-    current = fs.resolvePath(parent, await fs.readlink(current));
+    const target = await fs.readlink(current);
+    current = await physicalPathAsync(fs, target.startsWith('/') ? target : `${parent}/${target}`);
   }
   return current;
 }
