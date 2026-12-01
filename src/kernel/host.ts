@@ -85,6 +85,7 @@ import type { SealedBroker } from './sealed.ts';
 import type { SemTable } from './sem.ts';
 import { SIG, type SigInfo, sigbit } from './signals.ts';
 import { KernelSocket, type LoopbackNet } from './socket.ts';
+import { SpawnLane } from './spawn-setup.ts';
 import { isDatagram } from './unix-dgram.ts';
 import type { VfsNodes } from './vfs-file.ts';
 
@@ -146,7 +147,7 @@ export interface SpawnWasmOptions {
   shownPid?: number;
   kill?: (pid: number, sig: number, info?: SigInfo) => boolean | Promise<boolean>;
   writesBack?: (pid: number) => boolean;
-  processes?: () => ProcessListing;
+  processes?: (viewer: Cred) => ProcessListing;
   sudo?: WasmProcessOptions['sudo'];
   visudo?: WasmProcessOptions['visudo'];
   crontab?: WasmProcessOptions['crontab'];
@@ -165,7 +166,7 @@ export interface SpawnWasmOptions {
   ) => Promise<void> | undefined;
   renameSeq?: (from: string, to: string) => number | undefined;
   mounts?: () => MountLine[];
-  binfmts?: () => Promise<BinfmtLine[]>;
+  binfmts?: (viewer: Cred) => Promise<BinfmtLine[]>;
   mount?: WasmProcessOptions['mount'];
   umount?: WasmProcessOptions['umount'];
   held?: Set<HeldPaths>;
@@ -342,15 +343,44 @@ function unblocked(header: Int32Array): number {
   return Atomics.load(header, SAB_I_SIGNALS) & ~Atomics.load(header, SAB_I_BLOCKED);
 }
 
-function threadCall(
+function processCall(
   process: WasmProcess,
   req: SyncSabDispatchRequest,
-  cancelled: AbortSignal,
-  block: () => void
+  setup: SpawnLane | undefined,
+  cancelled?: AbortSignal,
+  block?: () => void
 ): Promise<SyncFsResult> {
-  if (!isWasmSyscall(req)) return dispatchSyncFs(req);
   const abort = callAbort(req);
-  return process.syscall(req, abort ? AbortSignal.any([cancelled, abort]) : cancelled, block);
+  const signal = abort && cancelled ? AbortSignal.any([cancelled, abort]) : (abort ?? cancelled);
+  if (req.op === 'spawn-enter' || req.op === 'spawn-step' || req.op === 'spawn-leave') {
+    return setup
+      ? setup.serve(req, signal)
+      : Promise.resolve({ ok: false, errno: 'ENOSYS', message: 'not a WASI worker' });
+  }
+  return isWasmSyscall(req) ? process.syscall(req, signal, block) : dispatchSyncFs(req);
+}
+
+function workerCalls(
+  process: WasmProcess,
+  token: string,
+  dying: Dying,
+  abi: Program['abi'],
+  thread?: ThreadSignals
+) {
+  const setup =
+    abi === 'wasi'
+      ? new SpawnLane(
+          (attrs) => process.spawnFrame(attrs),
+          (req, cred) => dispatchSyncFs({ ...req, token }, cred)
+        )
+      : undefined;
+  return {
+    dispatch: (req: SyncSabDispatchRequest, block?: () => void) =>
+      dying.serve(req, () =>
+        processCall(process, req, setup, thread && threadCancel(thread), block)
+      ),
+    close: () => void setup?.close(),
+  };
 }
 
 function threadSignalsOf(sab: SharedArrayBuffer): ThreadSignals {
@@ -724,10 +754,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   heldBy(process, holds, opts.replacements);
   const worker = opts.createWorker();
   const dying = new Dying();
-  const dispatch = (req: SyncSabDispatchRequest, block?: () => void): Promise<SyncFsResult> =>
-    dying.serve(req, () =>
-      isWasmSyscall(req) ? process.syscall(req, callAbort(req), block) : dispatchSyncFs(req)
-    );
+  const { dispatch, close } = workerCalls(process, token, dying, opts.program.abi);
   const clocks = new ProcessClocks(sab, opts.program.abi !== 'js', process);
   const responder = attachSyncSabResponder(worker, sab, token, {
     dispatch: clocks.timed(undefined, dispatch),
@@ -752,6 +779,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     worker.removeEventListener('error', onError);
     for (const tid of [...threads.keys()]) endThread(tid);
     jsThreads?.close();
+    close();
     responder.dispose();
     lane?.dispose();
     revokeSyncFsToken(token);
@@ -808,10 +836,9 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     const tsignals = threadSignalsOf(tsab);
     if (thread.blocked) storeBlocked(tsignals.header, thread.blocked);
     threadSignals.set(thread.tid, tsignals);
-    const tdispatch = (req: SyncSabDispatchRequest, block: () => void) =>
-      dying.serve(req, () => threadCall(process, req, threadCancel(tsignals), block));
+    const calls = workerCalls(process, token, dying, program.abi, tsignals);
     const tresponder = attachSyncSabResponder(tw, tsab, token, {
-      dispatch: clocks.timed(clocks.thread(thread.tid, tsab), tdispatch),
+      dispatch: clocks.timed(clocks.thread(thread.tid, tsab), calls.dispatch),
     });
     const onThreadMessage = (event: MessageEvent): void => {
       const data = event.data as WorkerSays | undefined;
@@ -824,6 +851,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
       threadSignals.delete(thread.tid);
       tw.removeEventListener('message', onThreadMessage);
       tw.removeEventListener('error', onError);
+      calls.close();
       tresponder.dispose();
       tw.terminate();
     });

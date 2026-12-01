@@ -10,6 +10,7 @@ import type { DeviceMeta, KernelFdKind } from '../../kernel/fd-table.ts';
 import type { HeldCwd } from '../../kernel/held-cwd.ts';
 import type { FdInfo } from '../../kernel/process.ts';
 import { KERNEL_SIGINFO, SIG, type SigInfo } from '../../kernel/signals.ts';
+import type { SpawnAttributes } from '../../kernel/spawn-setup.ts';
 import type {
   DirectoryRoute,
   SyncFsBridgeStat,
@@ -319,6 +320,8 @@ export class WasiHost {
   sigmask: WasiSigmask | undefined;
 
   tid = 1;
+
+  spawnSetup?: (attrs: SpawnAttributes, cwd: string) => { host: WasiHost; close(): void };
 
   linkedTls: (() => Array<[number, number]>) | undefined;
 
