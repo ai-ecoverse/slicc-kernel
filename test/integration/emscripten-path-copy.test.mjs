@@ -11,22 +11,31 @@ const probe = `(module
   (global $sp (mut i32) (i32.const 65536))
   (global $allocs (mut i32) (i32.const 0))
   (global $word (mut i32) (i32.const 0))
-  (data (i32.const 1024) "x\\c3(\\00")
+  (global $budget (mut i32) (i32.const 1024))
+  (global $padding (mut i32) (i32.const -1))
+  (data (i32.const 1024) "x\\e9\\00\\00")
+  (func (export "emscripten_stack_get_free") (result i32) (global.get $budget))
   (func (export "__wasm_call_ctors"))
   (func (export "__funcs_on_exit"))
   (func (export "fflush") (param i32) (result i32) (i32.const 0))
   (func (export "emscripten_stack_get_current") (result i32) (global.get $sp))
   (func (export "_emscripten_stack_restore") (param i32)
     (global.set $word (i32.load (global.get $sp)))
+    (global.set $padding (i32.load offset=2 (global.get $sp)))
     (global.set $sp (local.get 0)))
   (func (export "_emscripten_stack_alloc") (param i32) (result i32)
     (global.set $sp (i32.and (i32.sub (global.get $sp) (local.get 0)) (i32.const -16)))
+    (memory.fill (global.get $sp) (i32.const 91) (local.get 0))
     (global.set $allocs (i32.add (global.get $allocs) (i32.const 1)))
     (global.get $sp))
   (func (export "__main_argc_argv") (param i32 i32) (result i32) (local $saved i32)
     (local.set $saved (global.get $sp))
     (global.set $allocs (i32.const 0))
-    (drop (call $access (i32.const -100) (i32.const 1024) (i32.const 0) (i32.const 0)))
+    (if (i32.ne (call $access (i32.const -100) (i32.const 1024) (i32.const 0) (i32.const 0)) (i32.const -28)) (then (return (i32.const 3))))
+    (if (global.get $padding) (then (return (i32.const 4))))
+    (if (i32.ne (call $access (i32.const -100) (i32.const 0) (i32.const 0) (i32.const 0)) (i32.const -44)) (then (return (i32.const 5))))
+    (global.set $budget (i32.const 1))
+    (if (i32.ne (call $access (i32.const -100) (i32.const 1024) (i32.const 0) (i32.const 0)) (i32.const -48)) (then (return (i32.const 6))))
     (if (i32.ne (global.get $allocs) (i32.const 1)) (then (return (i32.const 1))))
     (if (i32.ne (global.get $sp) (local.get $saved)) (then (return (i32.const 2))))
     (i32.ne (global.get $word) (i32.load (i32.const 1024)))))`;
@@ -38,9 +47,15 @@ test('a checked Emscripten path reserves and restores one stack slot containing 
   const mod = wabt.parseWat('path-copy.wat', probe);
   await kernel.writeFile('/node_modules/copy/probe.wasm', mod.toBinary({}).buffer);
   mod.destroy();
+  const glue = await readFile(new URL('fixtures/dotaccess/bin/dotaccess', import.meta.url), 'utf8');
+  const key = '__syscall_faccessat:___syscall_faccessat';
+  assert.ok(glue.includes(key));
   await kernel.writeFile(
     '/node_modules/copy/probe.js',
-    await readFile(new URL('fixtures/dotaccess/bin/dotaccess', import.meta.url))
+    glue.replace(
+      key,
+      '__syscall_faccessat:(fd,p)=>p===0?-44:p===wasmExports.emscripten_stack_get_current()?-28:-29'
+    )
   );
   await kernel.writeFile(
     '/node_modules/copy/package.json',
