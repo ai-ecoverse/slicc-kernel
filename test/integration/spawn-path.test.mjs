@@ -343,7 +343,7 @@ const ENTRIES = [
 ].join('\n');
 
 for (const users of ['off', 'enforce']) {
-  test(`a WASIX posix_spawnp tries each PATH entry as written, with users ${users}: an entry through a missing name or a file is ENOENT and the search goes on, never to the prog in the cwd, l/.. reaches a/prog through the link, and an empty entry is the cwd (#1979)`, {
+  test(`a WASIX posix_spawnp tries each PATH entry as written, with users ${users}: an entry through a missing name or a file is ENOENT and the search goes on, never to the prog in the cwd, l/.. reaches a/prog through the link, and an empty entry is the cwd, and a .. after the catalog's /usr/bin or /bin still reaches the other (#1979)`, {
     timeout: 180_000,
   }, async (t) => {
     const kernel = await createNodeKernel({ users });
@@ -375,5 +375,11 @@ for (const users of ['off', 'enforce']) {
       ],
       r.stderr
     );
+    assert.equal((await kernel.run(['/usr/bin/../bin/true'], { cwd: '/', ...as })).status, 0);
+    const virtual = await kernel.run(['bash', '-c', '/bin/../usr/bin/echo ok'], {
+      cwd: '/',
+      ...as,
+    });
+    assert.equal(virtual.stdout, 'ok\n', virtual.stderr);
   });
 }

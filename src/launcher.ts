@@ -1931,7 +1931,7 @@ export class Launcher {
     const slash = path.lastIndexOf('/');
     const dir = path.slice(0, slash);
     if (g) await need(g, 'exec', dir, X_OK, { directory: true });
-    return joinName(await realDir(this.base, dir), path.slice(slash + 1));
+    return joinName(await realDir(this.fs, dir), path.slice(slash + 1));
   }
 
   private async ticketFile(req: ChildSpawnRequest, fds: FdTable): Promise<string> {
