@@ -438,6 +438,7 @@ const GLUE_TRAILER = [
   '  Object.defineProperty(Module, name, { value, writable: true, configurable: true, enumerable: true });',
   '};',
   "if (typeof FS !== 'undefined') __sliccTake('FS', FS);",
+  "if (typeof FS !== 'undefined' && typeof UTF8ArrayToString === 'function') FS.sliccPathText = bytes => UTF8ArrayToString(bytes, 0);",
   "if (typeof callMain === 'function') __sliccTake('callMain', callMain);",
   "if (typeof sliccRunMain === 'function') __sliccTake('sliccRunMain', sliccRunMain);",
   "if (typeof sliccForkChild === 'function') __sliccTake('sliccForkChild', sliccForkChild);",

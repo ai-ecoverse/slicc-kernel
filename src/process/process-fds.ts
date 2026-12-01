@@ -949,15 +949,28 @@ const AT_FDCWD = -100;
 const AT_EACCESS = 0x200;
 
 interface AccessFs {
+  sliccPathText?(bytes: Uint8Array): string;
   sliccSearch?: 'access' | 'eaccess' | undefined;
   lookupPath?(path: string, opts: { follow: boolean }): { node: LiveFsNode };
   cwd?(): string;
   getStream?(fd: number): { path?: string } | null | undefined;
 }
 
-function cString(memory: WebAssembly.Memory, at: number): string {
-  const bytes = new Uint8Array(memory.buffer, at);
-  return new TextDecoder().decode(bytes.subarray(0, bytes.indexOf(0)));
+function capturePath(Fs: AccessFs, memory: WebAssembly.Memory, at: number) {
+  const heap = new Uint8Array(memory.buffer);
+  const bytes: number[] = [];
+  let i = at >>> 0;
+  while (i < heap.length) {
+    const b = heap[i++] as number;
+    if (b === 0) break;
+    bytes.push(b);
+  }
+  const length = bytes.length;
+  bytes.push(0);
+  if (length <= 16) bytes.push(heap[i] ?? 0, heap[i + 1] ?? 0);
+  const copy = Uint8Array.from(bytes);
+  const name = Fs.sliccPathText?.(copy) ?? new TextDecoder().decode(copy.subarray(0, length));
+  return { bytes: copy, name };
 }
 
 export interface StackExports {
@@ -971,7 +984,7 @@ export type Stack = () => StackExports | undefined;
 export function onStack(
   exports: StackExports | undefined,
   heap: WebAssembly.Memory,
-  names: readonly string[],
+  names: readonly Uint8Array[],
   run: (ptrs: number[]) => number
 ): number | undefined {
   const alloc = exports?._emscripten_stack_alloc;
@@ -981,12 +994,9 @@ export function onStack(
   if (typeof current !== 'function') return undefined;
   const sp = current() as number;
   try {
-    const ptrs = names.map((name) => {
-      const bytes = new TextEncoder().encode(name);
-      const at = alloc(bytes.length + 1) as number;
-      const view = new Uint8Array(heap.buffer, at, bytes.length + 1);
-      view.set(bytes);
-      view[bytes.length] = 0;
+    const ptrs = names.map((bytes) => {
+      const at = alloc(bytes.length) as number;
+      new Uint8Array(heap.buffer, at, bytes.length).set(bytes);
       return at;
     });
     return run(ptrs);
@@ -998,7 +1008,7 @@ export function onStack(
 function once(
   stack: Stack,
   heap: WebAssembly.Memory,
-  names: readonly string[],
+  names: readonly Uint8Array[],
   run: (ptrs: number[]) => number,
   given: () => number
 ): number {
@@ -1074,13 +1084,14 @@ function checkedAccess(
   { dirfd, path, amode, flags }: { dirfd: number; path: number; amode: number; flags: number }
 ): number {
   if (!Fs.lookupPath || !heap) return own(dirfd, path, amode, flags);
-  const call = { dirfd, name: cString(heap, path), amode: amode & 7, flags };
+  const { bytes, name } = capturePath(Fs, heap, path);
+  const call = { dirfd, name, amode: amode & 7, flags };
   const refused = readonlyRefusal(Fs, call);
   if (refused !== 0) return refused;
   const rc = once(
     stack,
     heap,
-    [call.name],
+    [bytes],
     ([copy]) => own(dirfd, copy as number, amode, flags),
     () => own(dirfd, path, amode, flags)
   );
@@ -1129,12 +1140,13 @@ export function kernelLink(
       const Fs = fs() as (AccessFs & Partial<LiveLinkFs>) | undefined;
       const heap = memory();
       if (!Fs?.lookupPath || !heap) return own(olddirfd, oldpath, newdirfd, newpath, flags);
-      const names = [cString(heap, oldpath), cString(heap, newpath)];
+      const a = capturePath(Fs, heap, oldpath);
+      const b = capturePath(Fs, heap, newpath);
       const at = (dirfd: number, name: string) =>
         name.startsWith('/') ? name : `${baseOf(Fs, dirfd)}/${name}`;
       try {
-        const from = at(olddirfd, names[0] as string);
-        const to = at(newdirfd, names[1] as string);
+        const from = at(olddirfd, a.name);
+        const to = at(newdirfd, b.name);
         const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
         if (linkLive(Fs as LiveLinkFs, from, to, follow)) return 0;
       } catch (err) {
@@ -1143,7 +1155,7 @@ export function kernelLink(
       return once(
         stack,
         heap,
-        names,
+        [a.bytes, b.bytes],
         ([a, b]) => own(olddirfd, a as number, newdirfd, b as number, flags),
         () => own(olddirfd, oldpath, newdirfd, newpath, flags)
       );
@@ -1179,13 +1191,13 @@ export function devCreations(
     const Fs = fs() as CreationFs | undefined;
     const heap = memory();
     if (!Fs || !heap) return made(ptr);
-    const name = cString(heap, ptr);
+    const { name, bytes } = capturePath(Fs, heap, ptr);
     const refused = refusedCreation(Fs, dirfd, name);
     if (refused !== 0) return refused;
     return once(
       stack,
       heap,
-      [name],
+      [bytes],
       ([copy]) => made(copy as number),
       () => made(ptr)
     );
