@@ -193,6 +193,11 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
         )
       ) as number;
     },
+    reopen(fd, write) {
+      return json(call({ op: 'fd-reopen', fd, write, ifAvailable: true }, 'fd-reopen')) as
+        | number
+        | null;
+    },
     seek(fd, offset, whence) {
       return json(call({ op: 'fd-seek', fd, offset, whence }, `fd-seek ${fd}`)) as number;
     },
@@ -841,7 +846,7 @@ export async function runWasmProcess(
   if (pipefs) streams.usePipes(pipefs);
   streams.useControllingTerminal();
   streams.useKernelFdMetadata();
-  useDevFd(running.FS);
+  useDevFd(running.FS, (stream, flags) => streams.reopenFile(stream, flags));
   useDevRemoval(running.FS);
   useFifoOpens(running.FS, (stream, path) => streams.attachFifo(stream, path));
   useFileMmap(running.FS, {

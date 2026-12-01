@@ -22,8 +22,8 @@ async function install(kernel, name) {
   }
 }
 
-async function boot(t, approve = () => 'once', env = {}) {
-  const kernel = await createNodeKernel({ users: 'enforce', approve, env });
+async function boot(t, approve = () => 'once', env = {}, emscripten = 'glue') {
+  const kernel = await createNodeKernel({ users: 'enforce', approve, env, emscripten });
   t.after(() => kernel.terminate());
   await install(kernel, 'wasm-bash');
   await install(kernel, 'wasm-coreutils');
@@ -52,6 +52,56 @@ test('sudo bash runs the approved script snapshot if its pathname is overwritten
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^approved /, 'bash must run the captured body, not the empty file');
   assert.match(result.stdout, /^approved \/dev\/fd\/\d+ \/home\/cone\/program\n$/);
+});
+
+for (const engine of ['glue', 'kernel']) {
+  test(`sudo bash can read its own $0 without consuming the interpreter's input (${engine})`, async (t) => {
+    const kernel = await boot(t, undefined, {}, engine);
+    const lines = [
+      '#!/bin/bash',
+      'echo "begin $0"',
+      'IFS= read -r first < "$0"; echo "first=$first"',
+      'head -c 11 "$0"; echo',
+      'wc -l < "$0"',
+      'echo end',
+    ];
+    await kernel.writeFile(path, `${lines.join('\n')}\n`, { mode: 0o755 });
+    const ran = await kernel.run(['sudo', '-u', 'cone', path], asCone);
+    assert.equal(ran.status, 0, ran.stderr);
+    const [start, ...rest] = ran.stdout.trimEnd().split('\n');
+    assert.match(start, /^begin \/dev\/fd\/\d+$/);
+    assert.deepEqual(
+      rest.map((s) => s.trim()),
+      ['first=#!/bin/bash', '#!/bin/bash', String(lines.length), 'end']
+    );
+  });
+}
+
+test('a JS interpreter gets separate cursors from async and sync opens of its approved input', async (t) => {
+  const kernel = await boot(t);
+  const pkg = '/node_modules/reread';
+  await kernel.writeFile(
+    `${pkg}/package.json`,
+    JSON.stringify({
+      name: 'reread',
+      slicc: { commands: { reread: { abi: 'js', module: 'read.mjs' } } },
+    })
+  );
+  await kernel.writeFile(
+    `${pkg}/read.mjs`,
+    `export default async function main(ctx) {
+    const path = ctx.argv[1];
+    const a = await ctx.open(path);
+    const b = ctx.sync.open(path);
+    const read = async (fd, n) => new TextDecoder().decode(await ctx.read(fd, n));
+    try { await ctx.write(1, [path, await read(a.fd, 1), await read(b.fd, 2), await read(a.fd, 1)].join('|')); }
+    finally { await a.close(); b.close(); }
+  }`
+  );
+  await kernel.writeFile(path, '#!/usr/bin/reread\n', { mode: 0o755 });
+  const ran = await kernel.run(['sudo', '-u', 'cone', path], asCone);
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^\/dev\/fd\/\d+\|#\|#!\|!$/);
 });
 
 test('sudo changes only writable script operands: a root-only script keeps its path, and a nested catalog interpreter gets a separate fd', async (t) => {
@@ -114,7 +164,11 @@ test('sudoRun passes wasix-python a read-only script fd that can be duplicated a
     'import errno, os, sys',
     'print(sys.argv[0], sys.argv[1], flush=True)',
     'fd = int(sys.argv[0].rsplit("/", 1)[1])',
+    'with open(sys.argv[0], "rb", buffering=0) as a, open(sys.argv[0], "rb", buffering=0) as b:',
+    '    assert a.read(1) == b"#" and b.read(2) == b"#!" and a.read(1) == b"!"',
+    'os.lseek(fd, 0, os.SEEK_SET)',
     'kept = os.dup(fd)',
+    'assert os.read(fd, 1) == b"#" and os.read(kept, 1) == b"!"',
     'os.close(fd)',
     'try: os.write(kept, b"x")',
     'except OSError as e: assert e.errno == errno.EBADF',

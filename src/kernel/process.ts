@@ -186,6 +186,7 @@ export type WasmSyscall =
   | { op: 'fd-select'; read: number[]; write: number[]; timeoutMs: number }
   | { op: 'fd-info'; fd: number }
   | { op: 'fd-dup'; fd: number; min?: number }
+  | { op: 'fd-reopen'; fd: number; write: boolean; ifAvailable?: boolean }
   | { op: 'fd-reserve'; fd?: number; min?: number; meta?: HeldMeta; directoryId?: string }
   | { op: 'fd-search-dir'; fd: number; hold?: true }
   | { op: 'fd-hold-dir'; path: string; id: string }
@@ -434,6 +435,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'fd-select',
   'fd-info',
   'fd-dup',
+  'fd-reopen',
   'fd-reserve',
   'fd-search-dir',
   'fd-hold-dir',
@@ -1916,6 +1918,12 @@ export class WasmProcess {
         if (req.on) this.fds.setCloseOnExec(req.fd);
         else this.fds.clearCloseOnExec(req.fd);
         return { ok: true, kind: 'void' };
+      case 'fd-reopen':
+        return {
+          ok: true,
+          kind: 'json',
+          json: this.fds.reopen(req.fd, req.write, req.ifAvailable),
+        };
       case 'fd-dup':
         return { ok: true, kind: 'json', json: this.fds.dup(req.fd, req.min ?? 3) };
       case 'fd-reserve':

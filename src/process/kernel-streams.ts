@@ -205,6 +205,7 @@ export interface ProcessSys {
     }
   ): number;
 
+  reopen?(fd: number, write: boolean): number | null;
   seek(fd: number, offset: number, whence: number): number;
 
   flush(fd: number): void;
@@ -811,6 +812,29 @@ export class KernelStreams {
         fsync: () => {},
       },
     };
+  }
+
+  fileStream(id: number, flags: number): ProcessStream {
+    const dir = '/dev/slicc-fd';
+    this.Fs.mkdirTree(dir);
+    return this.Fs.open(`${dir}/${id}`, flags | O_CREAT);
+  }
+
+  reopenFile(stream: ProcessStream, flags: number | string): ProcessStream | undefined {
+    const kfd = stream.sliccKernelFd;
+    if (!stream.sliccKernelFile || kfd === undefined) return undefined;
+    const write = typeof flags === 'number' ? (flags & (3 | O_TRUNC)) !== 0 : flags !== 'r';
+    const fresh = this.call(() => this.sys.reopen?.(kfd, write));
+    if (fresh == null) return undefined;
+    try {
+      const copy = this.fileStream(fresh, 0);
+      this.attachFile(copy, fresh);
+      this.fstatFromKernel(copy, fresh);
+      return copy;
+    } catch (err) {
+      this.sys.close(fresh);
+      throw err;
+    }
   }
 
   attachFile(stream: ProcessStream, kfd: number): void {
