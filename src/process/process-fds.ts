@@ -313,6 +313,15 @@ function sameImport(value: unknown, expected: unknown): boolean {
   );
 }
 
+function literalImport(key: string, literal: string): boolean {
+  return (
+    key === literal ||
+    (literal.startsWith('__syscall_') &&
+      /^_{1,3}syscall_/.test(key) &&
+      key.replace(/^_+/, '') === literal.slice(2))
+  );
+}
+
 function importKeys(
   namespace: WebAssembly.ModuleImports,
   name: keyof KernelImports,
@@ -323,7 +332,8 @@ function importKeys(
   return Object.keys(namespace).filter(
     (key) =>
       typeof namespace[key] === 'function' &&
-      (key === literal || (typeof own === 'function' && sameImport(namespace[key], own)))
+      (literalImport(key, literal) ||
+        (typeof own === 'function' && sameImport(namespace[key], own)))
   );
 }
 

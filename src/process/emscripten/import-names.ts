@@ -22,7 +22,7 @@ function syscall(name: string): string | undefined {
 }
 
 const RUNTIME =
-  /^(?:_*(?:emscripten_|slicc_|invoke_|__cxa_|__assert_|__call_|__pthread_)\w+|_?\w+_js|__resumeException|__throw_exception_with_stack_trace|_?(?:exit|getaddrinfo|strptime))$/;
+  /^(?:_*(?:emscripten_|slicc_|invoke_|llvm_|__cxa_|__assert_|__call_|__pthread_)\w+|_?\w+_js|__resumeException|__throw_exception_with_stack_trace|_?(?:exit|getaddrinfo|strptime))$/;
 const WASI = /^(?:args_|clock_|environ_|fd_|path_|proc_|random_|sched_|sock_|poll_)\w+$/;
 
 export function identifyPathImports(
@@ -47,9 +47,9 @@ export function identifyPathImports(
     const name = field ?? handler;
     if (name && CREATIONS.has(name)) {
       const key = name as keyof KernelImports;
-      if (result[key] && result[key] !== fn)
+      if (!field && result[key] && result[key] !== fn)
         throw new Error(`slicc-kernel cannot verify the glue's __syscall_${name} binding`);
-      result[key] = fn;
+      result[key] ??= fn;
       continue;
     }
     if (name) continue;

@@ -6,20 +6,26 @@ import { fileURLToPath } from 'node:url';
 import wabtInit from 'wabt';
 import { createNodeKernel } from '../../dist/node.js';
 
-test('published ImageMagick starts with its C++ exception, munmap and fallocate imports', async (t) => {
-  const kernel = await createNodeKernel({ users: 'off' });
-  t.after(() => kernel.terminate());
-  const pkg = '@ai-ecoverse/wasm-imagemagick';
-  const base = fileURLToPath(new URL(`../../node_modules/${pkg}/`, import.meta.url));
-  for (const entry of await readdir(base, { recursive: true, withFileTypes: true })) {
-    if (!entry.isFile()) continue;
-    const path = join(entry.parentPath, entry.name);
-    await kernel.writeFile(`/node_modules/${pkg}/${relative(base, path)}`, await readFile(path));
-  }
-  const result = await kernel.run(['magick', '-version'], { cwd: '/tmp' });
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /ImageMagick 7\./);
-});
+for (const [pkg, args, version] of [
+  ['wasm-imagemagick', ['magick', '-version'], /ImageMagick 7\./],
+  ['wasm-imagemagick-heif', ['magick', '-version'], /ImageMagick 7\./],
+  ['wasm-screen', ['screen', '--version'], /Screen version 5\./i],
+]) {
+  test(`published ${pkg} starts with its shipped glue and imports`, async (t) => {
+    const kernel = await createNodeKernel({ users: 'off' });
+    t.after(() => kernel.terminate());
+    const dir = `node_modules/@ai-ecoverse/${pkg}`;
+    const base = fileURLToPath(new URL(`../../${dir}/`, import.meta.url));
+    for (const entry of await readdir(base, { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const path = join(entry.parentPath, entry.name);
+      await kernel.writeFile(`/${dir}/${relative(base, path)}`, await readFile(path));
+    }
+    const result = await kernel.run(args, { cwd: '/tmp' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, version);
+  });
+}
 
 const wat = `(module
   (import "env" "m" (func $mkdir (param i32 i32 i32) (result i32)))
@@ -141,6 +147,18 @@ for (const [name, params, args, jsArgs, check] of rows) {
     assert.equal(r.status, 0, r.stderr);
   });
 }
+
+test('an instrumented import keeps both the creation wrappers and the JS interposer', async (t) => {
+  const source = wat.replace('"m" (func $mkdir', '"__syscall_mkdirat" (func $mkdir');
+  const r = await run(t, source, (marker) =>
+    [
+      'let interposed=false;',
+      'function ___syscall_mkdirat(fd,p,mode){return interposed&&typeof p==="object"&&SYSCALLS.getStr(p)==="example"&&mode===493?0:4}',
+      `${marker}__syscall_mkdirat:(...args)=>{interposed=true;return ___syscall_mkdirat(...args)},`,
+    ].join('\n')
+  );
+  assert.equal(r.status, 0, r.stderr);
+});
 
 test('a mounted glue whose minified function cannot be identified does not start', async (t) => {
   const r = await run(t, wat, (marker) => `const z=()=>0;${marker}m:z,`);
