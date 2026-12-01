@@ -360,6 +360,42 @@ export class WasiHost {
     return real;
   }
 
+  enterPath(cwd: string, raw: string): string {
+    if (!raw) throw new WasiError('ENOENT');
+    const path = this.fds.resolve(3, raw.startsWith('/') ? raw : `${cwd}/${raw}`);
+    const alias = this.fdAlias(path);
+    if (alias) {
+      try {
+        return this.enterFd(alias.fd);
+      } catch (err) {
+        if ((err as { code?: string }).code === 'EBADF') throw new WasiError('ENOENT');
+        throw err;
+      }
+    }
+    return this.searchDirectory(this.looked(path, raw));
+  }
+
+  enterFd(fd: number): string {
+    const e = this.fds.get(fd);
+    if (e.type === 'dir') {
+      if (this.o.fs.owners) {
+        const dir = this.o.kernel.call({ op: 'fd-search-dir', fd }) as string | null;
+        if (dir !== null) return dir;
+      }
+      return this.searchDirectory(e.path);
+    }
+    const path = e.type === 'kernel' && this.fds.kind(fd, e) === 'file' && this.kernelStat(fd).path;
+    if (!path) throw new WasiError('ENOTDIR');
+    return this.searchDirectory(path);
+  }
+
+  private searchDirectory(path: string): string {
+    if (this.pathFilestat(path, LOOKUP_SYMLINK_FOLLOW).filetype !== FILETYPE.DIRECTORY)
+      throw new WasiError('ENOTDIR');
+    if (this.o.fs.owners) this.o.fs.access?.(path, X_OK, 'eaccess');
+    return physicalPath(this.o.fs, path);
+  }
+
   private undotted(path: string, raw: string, dot: string, dotdot = dot): string {
     const last = finalOf(raw);
     if (last !== '.' && last !== '..') return path;
