@@ -73,6 +73,8 @@ export interface Peers {
   fresh?(): void;
 }
 
+export type DirectoryMatch = (path: string, id: string) => boolean;
+
 export interface KernelFs {
   resolvePath(base: string, path: string): string;
   exclusive?<T>(path: string, run: (held: HeldEntry) => Promise<T>, follow?: boolean): Promise<T>;
@@ -90,6 +92,7 @@ export interface KernelFs {
     options?: { recursive?: boolean; force?: boolean; file?: boolean }
   ): Promise<void>;
   rename(from: string, to: string): Promise<void>;
+  mayMatchDirectory?(paths: readonly string[], matches: DirectoryMatch): Promise<boolean>;
   link(from: string, to: string, follow?: boolean): Promise<void>;
   links?(path: string): boolean;
   symlink(target: string, path: string, owner?: NewOwner): Promise<void>;

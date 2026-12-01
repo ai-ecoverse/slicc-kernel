@@ -715,6 +715,8 @@ async function samePreopen(
   from: string,
   to: string
 ): Promise<boolean> {
+  if (from !== to && fs.mayMatchDirectory && !(await fs.mayMatchDirectory([from, to], preopened)))
+    return false;
   const source = await fs.lstat(from);
   if (!source.isDirectory) return false;
   const dest = await fs.lstat(to).catch((err: unknown) => {

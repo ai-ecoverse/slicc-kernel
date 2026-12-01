@@ -247,6 +247,7 @@ export function withCommandDirs(
     mkdir: (path, options) => fs.mkdir(path, options),
     rm: (path, options) => fs.rm(path, options),
     rename: (from, to) => fs.rename(from, to),
+    ...(fs.mayMatchDirectory ? { mayMatchDirectory: fs.mayMatchDirectory.bind(fs) } : {}),
     symlink: (target, path, owner) => fs.symlink(target, path, owner),
     readlink: (path) => fs.readlink(path),
     ...(fs.realpath ? { realpath: fs.realpath.bind(fs) } : {}),
