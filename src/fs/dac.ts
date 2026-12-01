@@ -9,13 +9,14 @@ import {
   R_OK,
   refused,
   sticky,
+  trustedLink,
   W_OK,
   type Walked,
   X_OK,
 } from './access.ts';
 import { inGroup } from './owners.ts';
 import { type FsStat, type KernelFs, normalizePath, type Perm } from './types.ts';
-import { joinName, parentOf } from './walk.ts';
+import { joinName, parentOf, walkDir } from './walk.ts';
 
 export interface Denial {
   pid: number;
@@ -157,6 +158,21 @@ export const TTY_MODE = 0o620;
 export function ttyOpenable(g: Guard | undefined, tty: { name?: string; owner?: Perm }): void {
   if (!g || !tty.owner || permits(g.cred, tty.owner, R_OK | W_OK, false)) return;
   deny(g, 'open', tty.name ?? '/dev/tty');
+}
+
+export async function execDirectory(fs: KernelFs, dir: string, g?: Guard): Promise<string> {
+  const visit = async (path: string): Promise<string | undefined> => {
+    const st = await fs.lstat(path);
+    if (st.isSymbolicLink) {
+      if (g && !trustedLink(permOf(st), g.links)) deny(g, 'exec', path);
+      return fs.readlink(path);
+    }
+    if (!st.isDirectory) throw refused(path, 'ENOTDIR');
+    if (g && !permits(g.cred, permOf(st), X_OK)) deny(g, 'exec', path);
+    return undefined;
+  };
+  await visit('/');
+  return walkDir(dir, visit);
 }
 
 export async function need(

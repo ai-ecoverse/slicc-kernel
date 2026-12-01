@@ -381,5 +381,29 @@ for (const users of ['off', 'enforce']) {
       ...as,
     });
     assert.equal(virtual.stdout, 'ok\n', virtual.stderr);
+    const cwd = '/home/cone/new';
+    assert.equal((await kernel.run(['../../../../usr/bin/true'], { cwd, ...as })).status, 0);
+    assert.equal((await kernel.run(['test', '-d', cwd], as)).status, 0);
+    const absent = await kernel.run(['missing/../absent'], { cwd, ...as });
+    assert.equal(absent.status, 127);
+    assert.match(absent.stderr, /command not found/);
   });
 }
+
+test('the exec directory walk observes search permission on each directory it traverses through a link and ..', async (t) => {
+  const denials = [];
+  const kernel = await createNodeKernel({ users: 'report', onDenial: (d) => denials.push(d) });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  await kernel.users.add({ name: 'cone' });
+  const as = { cwd: '/home/cone', user: 'cone' };
+  const setup = 'mkdir -p a/b && ln -s a/b l && chmod 600 a/b a';
+  assert.equal((await kernel.run(['bash', '-c', setup], as)).status, 0);
+  denials.length = 0;
+  const r = await kernel.run(['l/../../../../usr/bin/true'], as);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(
+    denials.filter((d) => d.op === 'exec').map((d) => d.path),
+    ['/home/cone/a', '/home/cone/a/b']
+  );
+});

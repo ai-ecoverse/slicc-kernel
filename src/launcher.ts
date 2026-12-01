@@ -34,7 +34,16 @@ import {
 } from './fs/attest.ts';
 import { FileChanges } from './fs/changes.ts';
 import { type EntryTarget, followLinks, withCommandDirs } from './fs/commands.ts';
-import { Dac, type DenialHook, type Guard, need, readable, TTY_MODE, writable } from './fs/dac.ts';
+import {
+  Dac,
+  type DenialHook,
+  execDirectory,
+  type Guard,
+  need,
+  readable,
+  TTY_MODE,
+  writable,
+} from './fs/dac.ts';
 import { SHM } from './fs/dev-removal.ts';
 import { HOSTNAME_PATH, withEtcFiles } from './fs/etc-files.ts';
 import { FreshModules } from './fs/fresh-modules.ts';
@@ -1930,8 +1939,7 @@ export class Launcher {
     const path = file.startsWith('/') ? file : `${cwd}/${file}`;
     const slash = path.lastIndexOf('/');
     const dir = path.slice(0, slash);
-    if (g) await need(g, 'exec', dir, X_OK, { directory: true });
-    return joinName(await realDir(this.fs, dir), path.slice(slash + 1));
+    return joinName(await execDirectory(this.fs, dir, g), path.slice(slash + 1));
   }
 
   private async ticketFile(req: ChildSpawnRequest, fds: FdTable): Promise<string> {
@@ -4411,14 +4419,22 @@ export class Launcher {
     const scope = account.uid === 0 ? '' : pnpmHomeOf(account, this.pnpmHome);
     const start = dir ?? '/';
     const cwd = await physicalPathAsync(this.base, start.startsWith('/') ? start : `/${start}`);
-    await this.enterable(this.execGuard(credOf(account), 0, tag), cwd);
-    const file = await this.execFile(argv[0] ?? '', cwd, this.execGuard(credOf(account), 0, tag));
+    const guard = this.execGuard(credOf(account), 0, tag);
+    await this.enterable(guard, cwd);
     if (!(await this.base.exists(cwd))) {
       if (missing === 'error')
         throw Object.assign(new Error(`cannot change to ${cwd}: No such file or directory`), {
           code: 'ENOENT',
         });
       await this.stackFor(tags, base).fs.mkdir(cwd, { recursive: true });
+    }
+    const asked = argv[0] ?? '';
+    let file: string;
+    try {
+      file = await this.execFile(asked, cwd, guard);
+    } catch (err) {
+      if (codeOf(err) !== 'ENOENT' && codeOf(err) !== 'ENOTDIR') throw err;
+      return { cwd, file: asked, planned: undefined, missingFile: true };
     }
     const plan = async () => {
       const found = await this.plan(file, argv, cwd, scope, undefined, false, credOf(account));
@@ -4496,7 +4512,7 @@ export class Launcher {
     const missing = cwdMissingOption(options.cwdMissing);
     const { tags } = tagged;
     const account = await this.account(options.user);
-    const { cwd, file, planned } = await this.starting(
+    const { cwd, file, planned, missingFile } = await this.starting(
       argv,
       options.cwd,
       account,
@@ -4517,7 +4533,8 @@ export class Launcher {
     const stderr = collect(err, options.onStderr);
     const report = (message: string) => stderr(encoder.encode(`${message}\n`));
     if (!planned) {
-      const directory = await this.directory(file, this.fs.resolvePath(cwd, file));
+      const directory =
+        !missingFile && (await this.directory(file, this.fs.resolvePath(cwd, file)));
       report(`${file}: ${directory ? 'Is a directory' : 'command not found'}`);
       const status = directory ? NOT_EXECUTABLE : NOT_FOUND;
       return { status, stdout: concat(out), stderr: concat(err) };
