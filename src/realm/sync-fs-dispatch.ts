@@ -31,7 +31,7 @@ import {
   type PwriteOptions,
   rangedOps,
 } from '../fs/types.ts';
-import { joinName, realTarget } from '../fs/walk.ts';
+import { joinName, parentOf, realTarget } from '../fs/walk.ts';
 import { resolveSyncFsToken, type SyncFsTokenEntry } from './sync-fs-token-registry.ts';
 import {
   type DirectoryRoute,
@@ -302,13 +302,8 @@ async function run(
     case 'rm':
       await fs.rm(path, { recursive: true });
       return done;
-    case 'rename': {
-      const to = fs.resolvePath(cwd, req.arg2 ?? '');
-      await fs.rename(renameSource(path, req.path), to);
-      entry.renamed?.(path, to);
-      const seq = entry.renameSeq?.(path, to);
-      return seq === undefined ? done : json({ seq });
-    }
+    case 'rename':
+      return runRename(entry, path, fs.resolvePath(cwd, req.arg2 ?? ''), req.path);
     case 'link':
       await fs.link(path, fs.resolvePath(cwd, req.arg2 ?? ''), req.mode === 1);
       return done;
@@ -654,6 +649,52 @@ async function copyOp(
   if (!owner) await fs.chmod(to, mode);
   entry.fresh?.(to);
   return done;
+}
+
+async function runRename(
+  entry: SyncFsTokenEntry,
+  from: string,
+  to: string,
+  raw: string
+): Promise<SyncFsResult> {
+  if (entry.preopened && (await samePreopen(entry.fs, entry.preopened, from, to))) return done;
+  await entry.fs.rename(renameSource(from, raw), to);
+  entry.renamed?.(from, to);
+  const seq = entry.renameSeq?.(from, to);
+  return seq === undefined ? done : json({ seq });
+}
+
+async function samePreopen(
+  fs: KernelFs,
+  preopened: NonNullable<SyncFsTokenEntry['preopened']>,
+  from: string,
+  to: string
+): Promise<boolean> {
+  const source = await fs.lstat(from);
+  if (!source.isDirectory) return false;
+  const dest = await fs.lstat(to).catch((err: unknown) => {
+    if ((err as { code?: string })?.code !== 'ENOENT') throw err;
+    return undefined;
+  });
+  const root = async (path: string, st: FsStat | undefined) => {
+    if (!st?.isDirectory) return false;
+    const id = `${st.dev ?? 0}:${st.ino}`;
+    if (preopened(path, id)) return true;
+    const real = await fs.realpath?.(path, false);
+    return real !== undefined && real !== path && preopened(real, id);
+  };
+  if (!(await root(from, source)) && !(await root(to, dest))) return false;
+  if (from === to || (dest && source.ino === dest.ino && source.dev === dest.dev)) return true;
+  const parent = parentOf(to);
+  const dir = await fs.stat(parent);
+  if (!dir.isDirectory) throw syncError('ENOTDIR', to);
+  if ((source.dev ?? 0) !== (dir.dev ?? 0)) throw syncError('EXDEV', to);
+  const physical = (await fs.realpath?.(parent, true)) ?? parent;
+  const old = (await fs.realpath?.(from, false)) ?? from;
+  if (physical === old || physical.startsWith(old === '/' ? '/' : old + '/'))
+    throw syncError('EINVAL', to);
+  if (dest && !dest.isDirectory) throw syncError('ENOTDIR', to);
+  throw syncError('EBUSY', to);
 }
 
 async function rmdir(fs: KernelFs, path: string): Promise<SyncFsResult> {

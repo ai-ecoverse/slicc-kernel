@@ -703,24 +703,39 @@ export class WasiHost {
     return this.createsIn(this.lookup(dirfd, dirOf(raw)), exclusive && dotted(raw));
   }
 
+  private writableParent(path: string, entry: SyncFsBridgeStat | null): void {
+    const fs = this.o.fs;
+    const parent = parentOf(path);
+    const dir = fs.stat(parent);
+    if (!dir.isDirectory) throw new WasiError('ENOTDIR');
+    if (!fs.owners) return;
+    fs.access?.(parent, W_OK | X_OK, 'eaccess');
+    if (
+      entry &&
+      !sticky(
+        this.creds.get(),
+        { uid: dir.uid ?? 0, gid: dir.gid ?? 0, mode: dir.mode ?? 0 },
+        { uid: entry.uid ?? 0, gid: entry.gid ?? 0 }
+      )
+    )
+      throw new WasiError('EPERM');
+  }
+
   private removeDirectory(path: string): void {
     const fs = this.o.fs;
+    const alias = this.fdAlias(path);
+    if (alias && !alias.stdio) {
+      this.openFd(alias.fd);
+      throw new WasiError('ENOTDIR');
+    }
+    if (path === '/proc') {
+      this.writableParent(path, null);
+      throw new WasiError('EBUSY');
+    }
     if (!inDevTree(path)) {
       const entry = fs.lstat(path);
       if (this.fds.preopened(path, entry)) {
-        if (fs.owners) {
-          const parent = parentOf(path);
-          fs.access?.(parent, W_OK | X_OK, 'eaccess');
-          const dir = fs.stat(parent);
-          if (
-            !sticky(
-              this.creds.get(),
-              { uid: dir.uid ?? 0, gid: dir.gid ?? 0, mode: dir.mode ?? 0 },
-              { uid: entry.uid ?? 0, gid: entry.gid ?? 0 }
-            )
-          )
-            throw new WasiError('EPERM');
-        }
+        this.writableParent(path, entry);
         throw new WasiError('EBUSY');
       }
     }
