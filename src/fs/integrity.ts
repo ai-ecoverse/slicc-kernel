@@ -163,6 +163,16 @@ export class Integrity {
     if (found) await this.verify(found.name, bytes, caller, EXEC_OPS);
   }
 
+  async checkManifest(
+    path: string,
+    real: string,
+    hash: string,
+    caller: IntegrityCaller
+  ): Promise<void> {
+    const found = await this.real(path, undefined, real);
+    if (found) await this.checkHash(found.name, hash, caller, EXEC_OPS);
+  }
+
   get readsChecked(): boolean {
     return this.sources.length > 0;
   }
@@ -224,7 +234,15 @@ export class Integrity {
     caller: IntegrityCaller,
     ops: Ops
   ): Promise<void> {
-    const actual = await sha256(bytes);
+    return this.checkHash(name, await sha256(bytes), caller, ops);
+  }
+
+  private async checkHash(
+    name: string,
+    actual: string,
+    caller: IntegrityCaller,
+    ops: Ops
+  ): Promise<void> {
     const denial = { pid: caller.pid, uid: caller.uid, path: name, actual };
     const tagged = caller.tag !== undefined ? { tag: caller.tag } : {};
     let expected: string | undefined;
