@@ -58,6 +58,18 @@ function quiet<T>(promise: Promise<T>): Promise<T | undefined> {
   return promise.catch(() => undefined);
 }
 
+async function exists(
+  fs: KernelFs,
+  path: string,
+  linked: (at: string) => Promise<FsStat | undefined>
+): Promise<boolean> {
+  try {
+    return (await fs.exists(path)) || (await linked(path)) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
 async function readsAs(fs: KernelFs, cred: Readonly<Cred>, target: string): Promise<boolean> {
   const walked = await quiet(access(fs, cred, target, R_OK, { directory: false }));
   return walked !== undefined && walked.denied === undefined && !walked.missing;
@@ -200,9 +212,7 @@ export function withCommandDirs(
       fs.writeFile(path, content, await madeFor(owner, () => entryTarget(path))),
     link: (from, to, follow) => fs.link(from, to, follow),
     links: (path) => mayLink(fs, path),
-    async exists(path) {
-      return (await fs.exists(path)) || (await linked(path)) !== undefined;
-    },
+    exists: (path) => exists(fs, path, linked),
     stat: (path) => stat(path, (p) => fs.stat(p)),
     lstat: (path) => stat(path, (p) => fs.lstat(p)),
     async readdir(path) {
