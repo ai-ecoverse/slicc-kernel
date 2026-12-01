@@ -196,7 +196,7 @@ export type WasmSyscall =
   | { op: 'fd-setfl'; fd: number; flags: number }
   | { op: 'fd-cloexec'; fd: number; on: boolean }
   | { op: 'fd-list' }
-  | { op: 'dl-allowed'; asked: string; real: string }
+  | { op: 'dl-allowed'; asked: string; real: string; rootOnly?: true }
   | { op: 'dl-log'; append?: LinkRecord; from: number }
   | { op: 'dl-closure'; floor: number }
   | { op: 'dl-reserve'; floor: number; size: number }
@@ -648,7 +648,9 @@ export interface WasmProcessOptions {
 
   processes?: () => ProcessListing;
 
-  dlAllowed?: ((asked: string, real: string) => Promise<boolean>) | undefined;
+  dlAllowed?:
+    | ((asked: string, real: string, effective: number, rootOnly: boolean) => Promise<boolean>)
+    | undefined;
 
   binfmts?: () => Promise<BinfmtLine[]>;
 
@@ -2554,7 +2556,11 @@ export class WasmProcess {
         this.cred = changeCred(this.cred, req.change);
         return { ok: true, kind: 'json', json: copyCred(this.cred) };
       case 'dl-allowed':
-        return { ok: true, kind: 'json', json: await this.libraryAllowed(req.asked, req.real) };
+        return {
+          ok: true,
+          kind: 'json',
+          json: await this.libraryAllowed(req.asked, req.real, req.rootOnly === true),
+        };
       case 'dl-log':
         if (req.append) this.dlLog.push(req.append);
         return { ok: true, kind: 'json', json: this.dlLog.slice(req.from) };
@@ -2710,8 +2716,11 @@ export class WasmProcess {
   }
 
   private alarm: (() => void) | undefined;
-  private async libraryAllowed(asked: string, real: string): Promise<boolean> {
-    return (await this.options.dlAllowed?.(asked, real).catch(() => false)) ?? true;
+  private async libraryAllowed(asked: string, real: string, rootOnly: boolean): Promise<boolean> {
+    return (
+      (await this.options.dlAllowed?.(asked, real, this.cred.euid, rootOnly).catch(() => false)) ??
+      true
+    );
   }
 
   private readonly dlLog: LinkRecord[] = [];

@@ -2955,10 +2955,18 @@ export class Launcher {
   }
 
   private sealedOptions(req: StartRequest) {
-    const trusted = req.trusted || (req.program.abi === 'wasi' && req.program.checkedLibraries);
+    const secure = req.program.abi === 'wasi' && req.program.checkedLibraries === 'secure';
+    const trusted = req.trusted || secure;
     return {
       sealed: this.sealed,
-      dlAllowed: trusted ? this.sudoer.trustedThrough.bind(this.sudoer) : undefined,
+      dlAllowed: trusted
+        ? (asked: string, real: string, effective: number, rootOnly: boolean) =>
+            this.sudoer.trustedThrough(
+              asked,
+              real,
+              secure && !req.trusted && !rootOnly ? effective : 0
+            )
+        : undefined,
     };
   }
 
