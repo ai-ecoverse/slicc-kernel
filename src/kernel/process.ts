@@ -8,11 +8,11 @@ import {
   heldChmodMode,
   heldRetimable,
   inParent,
-  need,
   openable,
   TTY_MODE,
   ttyOpenable,
 } from '../fs/dac.ts';
+import { inDevTree } from '../fs/dev-removal.ts';
 import { chownAs } from '../fs/owners.ts';
 import type { FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
@@ -2121,15 +2121,19 @@ export class WasmProcess {
       const held = await this.unmissed(
         async () => meta.dir,
         async (path) => {
-          const walked = await need(g, 'open', path, 0);
-          if (!walked.perm || walked.denied) return undefined;
+          const walked = await walk(g.fs, g.cred, path, true, g.links);
+          if (!walked.perm || walked.denied || kernelTree(walked.path) || inDevTree(walked.path))
+            return undefined;
           const st = await g.fs.stat(walked.path);
           return st.isDirectory && st.ino !== undefined
             ? { path: walked.path, id: identityKey(st, walked.path) }
             : undefined;
         },
         (dir) => dir
-      );
+      ).catch((err: unknown) => {
+        if (typeof (err as { code?: unknown } | null)?.code !== 'string') throw err;
+        return undefined;
+      });
       if (held) directories.set(file, held);
     }
     if (fd === undefined) return this.fds.install(file, Math.max(3, min));
