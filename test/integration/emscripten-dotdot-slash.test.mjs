@@ -104,6 +104,28 @@ async function run(t, options, user) {
   return r.stdout.trimEnd().split('\n');
 }
 
+const fixture = new URL('fixtures/slashcalls/', import.meta.url);
+
+async function slashcalls(t, options) {
+  const kernel = await createNodeKernel(options);
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  for (const file of ['package.json', 'bin/slashcalls', 'bin/slashcalls.wasm']) {
+    await kernel.writeFile(
+      `/node_modules/slashcalls/${file}`,
+      await readFile(new URL(file, fixture))
+    );
+  }
+  const setup = await kernel.run(
+    ['bash', '-c', 'mkdir dir && echo x > file && ln -s file/../dir badwalk'],
+    { cwd: '/tmp' }
+  );
+  assert.equal(setup.status, 0, setup.stderr);
+  const r = await kernel.run(['slashcalls'], { cwd: '/tmp' });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim().split('\n');
+}
+
 const JSPI =
   typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function';
 
@@ -112,6 +134,24 @@ for (const [where, options] of [
   ['the kernel runs itself', { emscripten: 'kernel' }],
   ['on the async (JSPI) host', { emscripten: 'kernel', blocking: 'async' }],
 ]) {
+  test(`directory-only operations retain their path requirements ${where} (#1974 read)`, {
+    timeout: 180_000,
+    skip: options.blocking && !JSPI ? 'JSPI unavailable' : false,
+  }, async (t) => {
+    assert.deepEqual(await slashcalls(t, options), [
+      'directory open: ok',
+      'directory write open: Is a directory',
+      'walk link: Not a directory',
+      'open: Not a directory',
+      'unlink: Not a directory',
+      'symlink: Not a directory',
+      'fifo: Not a directory',
+      'rename: Not a directory',
+      'rename parent: No such file or directory',
+      'link source: No such file or directory',
+      'descriptor directory: ok',
+    ]);
+  });
   for (const users of ['enforce', 'off']) {
     test(`an Emscripten program ${where} checks search on a directory it leaves by .., and a trailing slash asks for a directory, with users ${users}: file/ is ENOTDIR, ld/ is the directory, unlink, rename and a create refuse a slashed name as Linux does, and mkdir and rmdir take it as it is (#1974)`, {
       timeout: 300_000,
