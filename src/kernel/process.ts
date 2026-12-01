@@ -64,9 +64,9 @@ import {
 } from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
 import {
+  type ChangeDirectory,
   type CwdAnswer,
   DIRECTORY_RETRIES,
-  type HeldCwdReply,
   type HeldDirectory,
   type TrackDirectory,
 } from './held-cwd.ts';
@@ -214,7 +214,7 @@ export type WasmSyscall =
   | { op: 'fd-renumber'; from: number; to: number; keep?: boolean }
   | { op: 'proc-umask'; mask?: number }
   | { op: 'cwd-check' }
-  | { op: 'cwd-chdir'; path: string }
+  | { op: 'cwd-chdir'; path: string; fd?: number }
   | { op: 'proc-cred' }
   | { op: 'proc-setcred'; change: CredChange }
   | {
@@ -595,7 +595,7 @@ export interface WasmProcessOptions {
   cwdCheck?: () => Promise<CwdAnswer>;
   trackDirectory?: TrackDirectory;
 
-  cwdChdir?: (path: string) => Promise<HeldCwdReply>;
+  cwdChdir?: ChangeDirectory;
 
   source?: SourceCheck;
 
@@ -2145,6 +2145,14 @@ export class WasmProcess {
     return held.current();
   }
 
+  private async changeDirectory(path: string, fd?: number) {
+    if (fd === undefined) return (await this.options.cwdChdir?.(path)) ?? {};
+    const dir = directories.get(this.fds.get(fd));
+    if (!dir) throw new KernelError('ENOTDIR');
+    await this.searchDir(fd);
+    return (await this.options.cwdChdir?.(dir.meta.dir, dir)) ?? {};
+  }
+
   private async searchDir(
     fd: number,
     hold?: true
@@ -2532,7 +2540,7 @@ export class WasmProcess {
           json: (await this.options.cwdCheck?.()) ?? { gen: 0, alive: true },
         };
       case 'cwd-chdir':
-        return { ok: true, kind: 'json', json: (await this.options.cwdChdir?.(req.path)) ?? {} };
+        return { ok: true, kind: 'json', json: await this.changeDirectory(req.path, req.fd) };
       case 'proc-cred':
         return { ok: true, kind: 'json', json: copyCred(this.cred) };
       case 'proc-setcred':

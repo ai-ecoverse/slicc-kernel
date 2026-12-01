@@ -110,7 +110,13 @@ import {
   sinkFile,
 } from './kernel/fd-table.ts';
 import { FifoTable } from './kernel/fifo.ts';
-import { CwdTable, type HeldCwdReply, type HeldOptions, inheritedCwd } from './kernel/held-cwd.ts';
+import {
+  CwdTable,
+  type HeldCwdReply,
+  type HeldDirectory,
+  type HeldOptions,
+  inheritedCwd,
+} from './kernel/held-cwd.ts';
 import { spawnWasmProcess, type WasmProcessHandle, type WasmWorkerLike } from './kernel/host.ts';
 import { type JobMember, JobTable } from './kernel/jobs.ts';
 import { type KernelLocks, kernelLocks } from './kernel/lock-service.ts';
@@ -3562,7 +3568,7 @@ export class Launcher {
         const current = this.cwdSlots.get(pid) as number;
         return { ...(await this.cwds.check(current)), slot: current };
       },
-      cwdChdir: (path: string) => this.chdirHeld(pid, path),
+      cwdChdir: (path, directory) => this.chdirHeld(pid, path, directory),
     };
   }
 
@@ -3580,12 +3586,13 @@ export class Launcher {
     };
   }
 
-  private async chdirHeld(pid: number, path: string): Promise<HeldCwdReply> {
-    this.cwdPaths.set(pid, path);
+  private async chdirHeld(pid: number, path: string, dir?: HeldDirectory): Promise<HeldCwdReply> {
+    const slot = dir ? this.cwds.holdKnown(dir.meta.dir, dir.id) : await this.cwds.hold(path);
+    const at = dir?.meta.dir ?? path;
+    this.cwdPaths.set(pid, at);
     this.cwds.release(this.cwdSlots.get(pid));
-    const slot = await this.cwds.hold(path);
     this.cwdSlots.set(pid, slot);
-    return { slot, ...this.cwds.stateOf(slot) };
+    return { slot, path: at, ...this.cwds.stateOf(slot) };
   }
 
   private forker(ppid: number, parent: StartRequest): ChildForker {

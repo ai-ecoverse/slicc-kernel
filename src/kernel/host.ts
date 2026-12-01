@@ -41,8 +41,8 @@ import type { EmbedderBroker } from './embedder.ts';
 import { type FdTable, kernelFdKind, type OpenFile } from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
 import {
+  type ChangeDirectory,
   type CwdAnswer,
-  type HeldCwdReply,
   heldHooks,
   heldInit,
   type TrackDirectory,
@@ -105,7 +105,7 @@ export interface SpawnWasmOptions {
   cwdSlot?: number;
   cwdState?: { seen: number; dead: boolean };
   cwdCheck?: () => Promise<CwdAnswer>;
-  cwdChdir?: (path: string) => Promise<HeldCwdReply>;
+  cwdChdir?: ChangeDirectory;
   ignored?: number;
   blocked?: BlockedMask;
   umask?: number;

@@ -7,6 +7,7 @@ export const DIRECTORY_RETRIES = 40;
 export const UNTRACKED = CWD_SLOTS - 1;
 
 export interface HeldCwdReply {
+  path?: string;
   slot?: number;
   seen?: number;
   dead?: boolean;
@@ -37,6 +38,8 @@ export interface HeldDirectory {
   id: string;
   current(): Promise<string>;
 }
+
+export type ChangeDirectory = (path: string, directory?: HeldDirectory) => Promise<HeldCwdReply>;
 
 export type TrackDirectory = (meta: { dir: string }) => () => void;
 
@@ -213,7 +216,7 @@ export interface HeldOptions {
   cwdSlot?: number;
   cwdState?: { seen: number; dead: boolean };
   cwdCheck?: () => Promise<CwdAnswer>;
-  cwdChdir?: (path: string) => Promise<HeldCwdReply>;
+  cwdChdir?: ChangeDirectory;
 }
 
 export function heldInit(o: HeldOptions): { held?: HeldCwdInit } {

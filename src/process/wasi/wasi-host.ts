@@ -575,7 +575,7 @@ export class WasiHost {
       if (alias) {
         const dir = this.enterAlias(alias.fd);
         try {
-          this.fds.chdir(dir.path);
+          this.fds.chdir(dir.path, dir.fd);
         } finally {
           if (dir.fd !== undefined) this.o.kernel.sys.close(dir.fd);
         }

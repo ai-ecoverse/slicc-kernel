@@ -462,9 +462,19 @@ export class WasiFds {
     return [r, w];
   }
 
-  chdir(path: string): void {
-    if (!this.moveCwd(path)) return;
-    this.held?.moved(this.kernel.call({ op: 'cwd-chdir', path }) as HeldCwdReply, path);
+  chdir(path: string, fd?: number): void {
+    const dot = this.find(3);
+    if (dot?.type !== 'dir' || dot.preopen !== '.') return;
+    if (this.held) {
+      const reply = this.kernel.call({
+        op: 'cwd-chdir',
+        path,
+        ...(fd !== undefined && { fd }),
+      }) as HeldCwdReply;
+      path = reply.path ?? path;
+      this.held.moved(reply, path);
+    }
+    this.moveCwd(path);
     this.bump();
   }
 
