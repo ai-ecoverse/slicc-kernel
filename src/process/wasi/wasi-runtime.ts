@@ -574,7 +574,7 @@ function exportedTable(instance: WebAssembly.Instance): WebAssembly.Table | unde
   return table instanceof WebAssembly.Table ? table : undefined;
 }
 
-function linkerHost(host: WasiHost, imports: () => WebAssembly.Imports): LinkerHost {
+export function linkerHost(host: WasiHost, imports: () => WebAssembly.Imports): LinkerHost {
   return {
     read: (path) => {
       try {
@@ -588,6 +588,7 @@ function linkerHost(host: WasiHost, imports: () => WebAssembly.Imports): LinkerH
       return rest;
     },
     real: (path) => physicalPath(host.o.fs, path),
+    resolve: (path) => host.lookup(3, path),
   };
 }
 

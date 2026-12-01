@@ -276,3 +276,61 @@ test('an Emscripten program run by the kernel shares the walk: noexec/../x is EA
   assert.match(r.stderr, /stat: cannot statx 'noexec\/\.\.\/x': Permission denied/);
   assert.match(r.stderr, /cat: noexec\/\.\.\/x: Permission denied/);
 });
+
+test('a WASIX dlopen walks its path as written: with l -> a/b, l/../m.so loads a/m.so, noexec/../a/m.so is EACCES, a/m.so/ is ENOTDIR, and an LD_LIBRARY_PATH entry the walk refuses is skipped (#1980)', {
+  timeout: 300_000,
+}, async (t) => {
+  const own = await createNodeKernel({ users: 'enforce' });
+  t.after(() => own.terminate());
+  const fixture = new URL('fixtures/dlfork/', import.meta.url);
+  const entries = await readdir(fixture, { recursive: true, withFileTypes: true });
+  for (const entry of entries.filter((e) => e.isFile())) {
+    const file = join(entry.parentPath, entry.name);
+    await own.writeFile(
+      `/node_modules/dlfork/${relative(fileURLToPath(fixture), file)}`,
+      await readFile(file)
+    );
+  }
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(own, name);
+  await own.users.add({ name: 'cone' });
+  await own.writeFile('/tmp/side.so', await readFile(new URL('lib/libdlside.so', fixture)));
+  const setup = [
+    'mkdir -p w/noexec w/a/b w/lib && cd w',
+    'cp /tmp/side.so a/m.so && cp /tmp/side.so lib/m.so && echo junk > m.so',
+    'ln -s a/b l && chmod 644 noexec',
+  ].join(' && ');
+  const made = await own.run(['bash', '-c', setup], { cwd: '/home/cone', user: 'cone' });
+  assert.equal(made.status, 0, made.stderr);
+  const first = async (name, env, user = 'cone') => {
+    const as = user === 'root' ? {} : { user };
+    const r = await own.run(['dlfork', name], {
+      cwd: '/home/cone/w',
+      ...as,
+      ...(env ? { env } : {}),
+    });
+    return `${name} ${r.stdout.split('\n')[0]}`;
+  };
+  const loaded = 'parent: add=47 count=42 inits=1';
+  assert.deepEqual(
+    [
+      await first('l/../m.so'),
+      await first('/home/cone/w/l/../m.so'),
+      await first('noexec/../a/m.so'),
+      await first('a/m.so/'),
+      await first('a/m.so'),
+      await first('m.so', { LD_LIBRARY_PATH: 'l/..' }),
+      await first('m.so', { LD_LIBRARY_PATH: 'noexec/..:lib' }),
+      await first('noexec/../a/m.so', undefined, 'root'),
+    ],
+    [
+      `l/../m.so ${loaded}`,
+      `/home/cone/w/l/../m.so ${loaded}`,
+      'noexec/../a/m.so dlopen: noexec/../a/m.so: cannot open shared object file (EACCES)',
+      'a/m.so/ dlopen: a/m.so/: cannot open shared object file (ENOTDIR)',
+      `a/m.so ${loaded}`,
+      `m.so ${loaded}`,
+      `m.so ${loaded}`,
+      `noexec/../a/m.so ${loaded}`,
+    ]
+  );
+});
