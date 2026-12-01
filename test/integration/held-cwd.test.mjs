@@ -510,6 +510,42 @@ const RELINKED = [
 const SETUP =
   'rm -rf /w /v; mkdir -p /w/d /w/e /v/sub && echo held-x > /w/d/x && echo held-x > /w/e/x && echo w-m > /w/m && echo v-m > /v/m && echo v-x > /v/sub/x';
 
+test(
+  'WASIX chdir through a directory fd takes the held directory even if it moves during the handoff',
+  TIMEOUT,
+  async (t) => {
+    const { kernel } = await booted(t);
+    const cwd = '/tmp';
+    const shell = (s) => kernel.run(['bash', '-c', s], { cwd });
+    assert.equal((await shell('mkdir before')).status, 0);
+    let pid;
+    let moved = false;
+    setTestSyscallHook(async (call) => {
+      if (call.pid !== pid || call.op !== 'cwd-chdir' || moved) return;
+      moved = true;
+      const result = await shell('mv before after');
+      assert.equal(result.status, 0, result.stderr);
+    });
+    t.after(() => setTestSyscallHook(undefined));
+    const probe = [
+      'import os, ctypes',
+      "fd = os.open('before', os.O_DIRECTORY | os.O_RDONLY)",
+      "name = f'/proc/self/fd/{fd}'.encode()",
+      'fn = ctypes.CDLL(None).__wasi_chdir',
+      'fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t]',
+      'print(fn(name, len(name)), os.getcwd())',
+    ].join('\n');
+    const r = await kernel.run(['python3', '-c', probe], {
+      cwd,
+      onStarted: (p) => {
+        pid = p;
+      },
+    });
+    assert.equal(moved, true);
+    assert.deepEqual(r, { status: 0, stdout: '0 /tmp/after\n', stderr: '' });
+  }
+);
+
 const DIRECTORY_FD = [
   'import os, stat',
   'flags = os.O_RDONLY | os.O_DIRECTORY',
