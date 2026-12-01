@@ -433,11 +433,17 @@ export function normalize(path: string): string {
   return `/${out.join('/')}`;
 }
 
+export function slashed(path: string): boolean {
+  return /\/\.?$/.test(path);
+}
+
 const MAX_LINKS = 40;
+const X_OK = 1;
 
 export function physical(
-  fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'access' | 'links'>,
-  path: string
+  fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'access' | 'links' | 'owners'>,
+  path: string,
+  every = false
 ): string {
   let done: string[] = [];
   let todo = path.split('/').filter((part) => part !== '' && part !== '.');
@@ -445,10 +451,11 @@ export function physical(
   while (todo.length > 0) {
     const part = todo.shift() as string;
     if (part === '..') {
+      if (fs.owners && done.length > 0) fs.access?.(`/${done.join('/')}`, X_OK, 'eaccess');
       done.pop();
       continue;
     }
-    if (!todo.includes('..')) {
+    if (!every && !todo.includes('..')) {
       done.push(part);
       continue;
     }

@@ -1,6 +1,6 @@
 import { physicalPath } from '../../fs/physical-path.ts';
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
-import { normalize } from './wasi-files.ts';
+import { slashed, WasiError } from './wasi-files.ts';
 import { WasiExit, type WasiHost } from './wasi-host.ts';
 import type { AsyncifyDriver, WasiForkState } from './wasix-fork.ts';
 
@@ -34,8 +34,8 @@ export function restarted(issue: () => unknown): unknown {
   }
 }
 
-function resolveFrom(cwd: string, path: string): string {
-  return normalize(path.startsWith('/') ? path : `${cwd}/${path}`);
+function from(cwd: string, path: string): string {
+  return path.startsWith('/') ? path : `${cwd}/${path}`;
 }
 
 const O_WRONLY = 0o1;
@@ -70,17 +70,25 @@ export class WasixProcess {
   }
 
   private locate(name: string, search: boolean, path: string): string {
-    if (name.includes('/'))
-      return name.startsWith('/') ? name : normalize(`${this.host.workingDir()}/${name}`);
+    const cwd = this.host.workingDir();
+    if (name.includes('/')) return this.host.lookup(3, from(cwd, name));
     if (!search) return name;
     for (const dir of path.split(':')) {
       if (!dir) continue;
-      const candidate = normalize(
-        `${dir.startsWith('/') ? '' : `${this.host.workingDir()}/`}${dir}/${name}`
-      );
-      if (this.host.o.fs.exists(candidate)) return candidate;
+      const candidate = this.candidate(from(cwd, `${dir}/${name}`));
+      if (candidate !== undefined) return candidate;
     }
     return name;
+  }
+
+  private candidate(path: string): string | undefined {
+    try {
+      const at = this.host.fds.resolve(3, path);
+      return this.host.o.fs.exists(at) ? at : undefined;
+    } catch (e) {
+      if (typeof (e as { code?: unknown } | null)?.code !== 'string') throw e;
+      return undefined;
+    }
   }
 
   private childFds(ops: readonly SpawnFdOp[]): {
@@ -138,24 +146,24 @@ export class WasixProcess {
         map.get(op.srcFd) ?? (fds.find(op.srcFd)?.type === 'kernel' ? op.srcFd : undefined);
       if (src === undefined) throw Object.assign(new Error('EBADF'), { code: 'EBADF' });
       point(op.fd, src);
-    } else if (op.cmd === 'open' && resolveFrom(cwd, op.path) === '/dev/null') {
-      point(op.fd, undefined);
     } else if (op.cmd === 'open') {
       const kfd = this.openFor(op, cwd);
-      opened.push(kfd);
+      if (kfd !== undefined) opened.push(kfd);
       point(op.fd, kfd);
-    } else if (op.cmd === 'chdir') return this.physicalFrom(cwd, op.path);
-    else return physicalPath(this.host.o.fs, fds.dir(op.fd).path);
+    } else if (op.cmd === 'chdir') {
+      return physicalPath(this.host.o.fs, this.host.fds.resolve(3, from(cwd, op.path)));
+    } else return physicalPath(this.host.o.fs, fds.dir(op.fd).path);
     return cwd;
   }
 
-  private physicalFrom(cwd: string, path: string): string {
-    return physicalPath(this.host.o.fs, path.startsWith('/') ? path : `${cwd}/${path}`);
-  }
-
-  private openFor(op: SpawnFdOp, cwd: string): number {
-    const path = resolveFrom(cwd, op.path);
+  private openFor(op: SpawnFdOp, cwd: string): number | undefined {
     const create = (op.oflags & OFLAG_CREAT) !== 0;
+    if (create && slashed(op.path)) {
+      this.host.fds.resolve(3, from(cwd, op.path));
+      throw new WasiError('EISDIR');
+    }
+    const path = this.host.lookup(3, from(cwd, op.path));
+    if (path === '/dev/null') return undefined;
     if (!create && !this.host.o.fs.exists(path)) {
       throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
     }
