@@ -1930,10 +1930,8 @@ export class Launcher {
     const path = file.startsWith('/') ? file : `${cwd}/${file}`;
     const slash = path.lastIndexOf('/');
     const dir = path.slice(0, slash);
-    const walked = g && (await need(g, 'exec', dir, X_OK, { directory: true }));
-    const real =
-      walked && walked.denied === undefined ? walked.path : await physicalPathAsync(this.base, dir);
-    return joinName(real, path.slice(slash + 1));
+    if (g) await need(g, 'exec', dir, X_OK, { directory: true });
+    return joinName(await realDir(this.base, dir), path.slice(slash + 1));
   }
 
   private async ticketFile(req: ChildSpawnRequest, fds: FdTable): Promise<string> {
