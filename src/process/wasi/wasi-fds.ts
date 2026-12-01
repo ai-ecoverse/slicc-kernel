@@ -17,6 +17,7 @@ import {
   HOLD_WRITE,
   type SyncFsBridgeStat,
   type SyncFsPosixBridge,
+  withWriteHold,
 } from '../../realm/sync-fs-wire.ts';
 import type { ProcessSys } from '../kernel-streams.ts';
 import { FDFLAGS, OFLAGS, RIGHTS } from './wasi-abi.ts';
@@ -97,7 +98,17 @@ export class WasiFds {
   private readonly ids = new Map<FileBuffer, string>();
 
   private readonly kernel: WasiKernel;
-  private readonly fs: SyncFsPosixBridge;
+  private fs: SyncFsPosixBridge;
+
+  withDirectory<T>(fs: SyncFsPosixBridge, run: () => T): T {
+    const saved = this.fs;
+    this.fs = fs;
+    try {
+      return run();
+    } finally {
+      this.fs = saved;
+    }
+  }
   private renamesSeen: number;
   constructor(kernel: WasiKernel, fs: SyncFsPosixBridge) {
     this.kernel = kernel;
@@ -730,6 +741,34 @@ export class WasiFds {
     if (e.type === 'file') e.file.buffer.reread();
   }
 
+  resizePath(path: string, st: SyncFsBridgeStat, size: number): void {
+    withWriteHold(this.fs, path, st, (io, real) => {
+      if (!Number.isSafeInteger(size) || (st.maxFile !== undefined && size > st.maxFile))
+        throw new WasiError('EFBIG');
+      const buffers = new Set<FileBuffer>();
+      for (const b of new Set(this.buffers.values())) {
+        if (!this.sameTarget(b, st, real)) continue;
+        b.flush();
+        buffers.add(b);
+      }
+      if (io.truncate) io.truncate(real, size);
+      else {
+        const buffer = new FileBuffer(io, real, size === 0, st.maxFile);
+        buffer.truncate(size);
+        buffer.flush();
+      }
+      for (const b of buffers) b.reread();
+    });
+  }
+
+  private sameTarget(b: FileBuffer, st: SyncFsBridgeStat, real: string): boolean {
+    if (b.isOrphan() || (b.handle !== undefined && this.fs.kept?.(b.handle))) return false;
+    if (st.fid !== undefined && b.bound?.fid !== undefined) return st.fid === b.bound.fid;
+    if (st.ino !== undefined && b.bound?.ino !== undefined)
+      return st.ino === b.bound.ino && st.dev === b.bound.dev;
+    return (b.real ?? b.path) === real;
+  }
+
   flushPath(path: string): void {
     for (const [p, buffer] of this.buffers) if (within(p, path)) buffer.flush();
 
@@ -871,10 +910,34 @@ export class WasiFds {
     return this.joined(`${parentOf(dir.path)}/${path.slice(2)}`, kind);
   }
 
+  descendAlias?: (path: string, suffix: string, kind?: SearchKind) => string | undefined;
+
   private joined(joined: string, kind?: SearchKind): string {
+    const child = this.aliasChild(joined, kind);
+    if (child && this.descendAlias) {
+      const resolved = this.descendAlias(child.path, child.suffix, kind);
+      if (resolved !== undefined) return resolved;
+    }
     return joined.split('/').includes('..')
       ? physical(this.fs, joined, false, kind)
       : normalize(joined);
+  }
+
+  aliasChild(joined: string, kind?: SearchKind): { path: string; suffix: string } | undefined {
+    if (joined.includes('/fd/') || joined.includes('/std')) {
+      const m =
+        /^(.*?\/(?:dev\/(?:fd\/\d+|stdin|stdout|stderr)|proc\/(?:self|[1-9]\d*)\/fd\/\d+))\/(.+)$/.exec(
+          joined
+        );
+      if (m?.[2]?.split('/').some((s) => s !== '' && s !== '.')) {
+        const prefix = m[1] as string;
+        const path = prefix.split('/').includes('..')
+          ? physical(this.fs, prefix, false, kind)
+          : normalize(prefix);
+        return { path, suffix: m[2] };
+      }
+    }
+    return undefined;
   }
 
   private openKernelDevice(
@@ -1019,7 +1082,7 @@ export class WasiFds {
     const alias = stdioAlias(path);
     if (alias === undefined) return undefined;
     if (this.nofollow) throw new WasiError('ELOOP');
-    return this.reopen(alias);
+    return this.reopen(alias, (rights & RIGHTS.FD_WRITE) !== 0n || (oflags & OFLAGS.TRUNC) !== 0);
   }
 
   private escaped(path: string, oflags: number, rights: bigint): string | undefined {
@@ -1130,7 +1193,8 @@ export class WasiFds {
       ...(this.nofollow ? { nofollow: true } : {}),
       ...(st.ino !== undefined ? { ino: st.ino } : {}),
     });
-    const io = handle !== undefined && this.fs.pinned ? this.fs.pinned(handle) : this.fs;
+    const backing = this.fs.unscoped?.() ?? this.fs;
+    const io = handle !== undefined && backing.pinned ? backing.pinned(handle) : backing;
     const view = this.fs.changes;
     const watch =
       view &&
@@ -1285,10 +1349,10 @@ export class WasiFds {
     }
   }
 
-  private reopen(fd: number): number {
+  private reopen(fd: number, write: boolean): number {
     const e = this.get(fd);
     if (e.type === 'kernel') {
-      const at = this.kernel.call({ op: 'fd-dup', fd }) as number;
+      const at = this.kernel.call({ op: 'fd-reopen', fd, write }) as number;
       this.table.set(at, { ...e });
       this.bump(at);
       return at;
