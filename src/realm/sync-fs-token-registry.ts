@@ -7,6 +7,9 @@ export interface SyncFsTokenEntry {
   fs: KernelFs;
   noLinks?: KernelFs;
   cwd: string;
+  directoryPath?(fd: number, id: string): Promise<string>;
+  start?: string;
+  targetStart?: string;
   statfs?: (path: string) => Promise<{ quota: number; usage: number } | undefined>;
   hold?: (
     path: string,

@@ -565,9 +565,10 @@ function bindLinker(
   sync.linker.bindMainGot();
 }
 
-function procTree(call: (req: WasmSyscall) => unknown, pid: number): ProcTree {
+export function procTree(call: (req: WasmSyscall) => unknown, pid: number): ProcTree {
   return new ProcTree(
     {
+      fdList: () => (call({ op: 'fd-list' }) as { fd: number }[]).map(({ fd }) => fd),
       procList: () => call({ op: 'proc-list' }) as ProcessListing,
       mountList: () => call({ op: 'mount-list' }) as MountLine[],
       binfmtList: () => call({ op: 'binfmt-list' }) as BinfmtLine[],

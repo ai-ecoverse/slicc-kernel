@@ -152,6 +152,17 @@ export class Integrity {
     return keyed;
   }
 
+  async checkSnapshot(
+    path: string,
+    real: string,
+    bytes: Uint8Array,
+    caller: IntegrityCaller,
+    asked?: string
+  ): Promise<void> {
+    const found = await this.real(path, asked, real);
+    if (found) await this.verify(found.name, bytes, caller, EXEC_OPS);
+  }
+
   get readsChecked(): boolean {
     return this.sources.length > 0;
   }

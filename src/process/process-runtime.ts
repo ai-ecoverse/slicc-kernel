@@ -50,6 +50,7 @@ import {
   type KernelImports,
   kernelAccess,
   kernelLink,
+  kernelTruncate,
   kernelUmask,
   kernelUname,
   linuxDevices,
@@ -103,10 +104,11 @@ export {
 
 const FS_OPS: ReadonlySet<string> = new Set(SYNC_FS_OPS);
 
+const json = (r: SyncFsResult): unknown => (r.ok && r.kind === 'json' ? r.json : undefined);
+
 function deviceSys(
   call: (req: SyncSabRequestBody, label: string) => SyncFsResult
 ): Pick<ProcessSys, 'devNodes' | 'openDev' | 'devIoctl' | 'devMeta'> {
-  const json = (r: SyncFsResult): unknown => (r.ok && r.kind === 'json' ? r.json : undefined);
   return {
     devNodes() {
       return json(call({ op: 'fd-dev-nodes' }, 'fd-dev-nodes')) as DeviceNodeInfo[];
@@ -139,7 +141,6 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     if (!r.ok) throw new SyscallError(r.errno);
     return r;
   };
-  const json = (r: SyncFsResult): unknown => (r.ok && r.kind === 'json' ? r.json : undefined);
   return {
     ...deviceSys(call),
     read(fd, max, opts) {
@@ -194,6 +195,11 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
           `fd-open-vfs ${path}`
         )
       ) as number;
+    },
+    reopen(fd, write) {
+      return json(call({ op: 'fd-reopen', fd, write, ifAvailable: true }, 'fd-reopen')) as
+        | number
+        | null;
     },
     seek(fd, offset, whence) {
       return json(call({ op: 'fd-seek', fd, offset, whence }, `fd-seek ${fd}`)) as number;
@@ -460,6 +466,7 @@ const GLUE_TRAILER = [
   "  umask: typeof ___syscall_umask === 'function' ? ___syscall_umask : undefined,",
   "  faccessat: typeof ___syscall_faccessat === 'function' ? ___syscall_faccessat : undefined,",
   "  linkat: typeof ___syscall_linkat === 'function' ? ___syscall_linkat : undefined,",
+  "  truncate64: typeof ___syscall_truncate64 === 'function' ? ___syscall_truncate64 : undefined,",
   "  symlinkat: typeof ___syscall_symlinkat === 'function' ? ___syscall_symlinkat : undefined,",
   "  uname: typeof ___syscall_uname === 'function' ? ___syscall_uname : undefined,",
   "  utimensat: typeof ___syscall_utimensat === 'function' ? ___syscall_utimensat : undefined,",
@@ -632,6 +639,7 @@ function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: Wrap
   kernelAccess(imports, fsOf, memory, kernelGlue);
   goneCwdGetcwd(imports, fsOf, kernelGlue);
   kernelLink(imports, fsOf, memory, kernelGlue);
+  kernelTruncate(imports, fsOf, memory, kernelGlue);
   devCreations(imports, fsOf, memory, kernelGlue);
   kernelUname(imports, initHostname(init), memory, kernelGlue);
   wrapImport(
@@ -843,7 +851,7 @@ export async function runWasmProcess(
   if (pipefs) streams.usePipes(pipefs);
   streams.useControllingTerminal();
   streams.useKernelFdMetadata();
-  useDevFd(running.FS);
+  useDevFd(running.FS, (stream, flags) => streams.reopenFile(stream, flags));
   useDevRemoval(running.FS);
   useFifoOpens(running.FS, (stream, path) => streams.attachFifo(stream, path));
   useFileMmap(running.FS, {
