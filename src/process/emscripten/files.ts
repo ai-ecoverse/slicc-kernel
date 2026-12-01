@@ -443,7 +443,8 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
     rightsOf(flags),
     fdflagsOf(flags),
     created,
-    nofollow
+    nofollow,
+    (flags & O_PATH) !== 0
   );
   dirAccess(ctx, fd, flags);
   if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
@@ -870,12 +871,13 @@ function linkable(ctx: EmContext, path: string): boolean {
 function truncateFd(ctx: EmContext, fd: number, size: number): void {
   const e = ctx.host.fds.get(fd);
   if (e.type === 'file') {
+    if (e.file.pathOnly) throw new EmError(EM.BADF);
     if (!e.file.writable) throw new EmError(EM.INVAL);
     e.file.buffer.truncate(size);
     return;
   }
   if (e.type === 'kernel' && ctx.host.fds.kind(fd, e) === 'file') {
-    ctx.call({ op: 'fd-resize', fd, size });
+    ctx.call({ op: 'fd-resize', fd, size, posix: true });
     ctx.host.o.fs.touched?.(e.path, e.ino);
     return;
   }
