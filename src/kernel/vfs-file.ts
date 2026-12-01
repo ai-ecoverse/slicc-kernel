@@ -1166,6 +1166,8 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
   const named = (opts.flags & PATH_ONLY) !== 0;
   const readable = !named && access !== O_WRONLY;
   const writable = !named && (access === O_WRONLY || access === O_RDWR);
+  if (!opts.orphan && !writable && (opts.dirty || opts.contents !== undefined))
+    throw new KernelError('EBADF');
 
   const node =
     !nodes || opts.orphan

@@ -300,10 +300,6 @@ export class FileBuffer {
     return this.orphaned;
   }
 
-  isDirty(): boolean {
-    return this.dirty;
-  }
-
   contents(): Uint8Array {
     this.live();
     if (this.ranged) return this.ranged.read(0, this.ranged.size());

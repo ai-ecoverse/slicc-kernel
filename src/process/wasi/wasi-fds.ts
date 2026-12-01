@@ -513,15 +513,13 @@ export class WasiFds {
   promoteFiles(only?: FileBuffer): void {
     const promoted = new Map<LocalFile, number>();
 
-    const handed = new Set<FileBuffer>();
     for (const [fd, e] of [...this.table]) {
       if (e.type !== 'file' || (only && e.file.buffer !== only)) continue;
       const first = promoted.get(e.file);
       if (first !== undefined) {
         this.kernel.call({ op: 'fd-promote', fd, share: first });
       } else {
-        this.kernel.call(promoteRequest(fd, e.file, handed));
-        handed.add(e.file.buffer);
+        this.kernel.call(promoteRequest(fd, e.file));
         promoted.set(e.file, fd);
       }
       this.table.set(fd, {
@@ -1489,27 +1487,20 @@ function fileFlags(readable: boolean, writable: boolean, append: boolean): numbe
   return (writable ? (readable ? O_RDWR : O_WRONLY) : 0) | (append ? O_APPEND : 0);
 }
 
-function promoteRequest(
-  fd: number,
-  f: LocalFile,
-  handed: ReadonlySet<FileBuffer>
-): Extract<WasmSyscall, { op: 'fd-promote' }> {
+function promoteRequest(fd: number, f: LocalFile): Extract<WasmSyscall, { op: 'fd-promote' }> {
   const orphan = f.buffer.isOrphan() || (f.buffer.handle ?? 0) < 0;
-  if (!orphan && f.buffer.isRanged) f.buffer.flush();
-  const joins = !orphan && (handed.has(f.buffer) || f.buffer.isRanged);
+  if (!orphan) f.buffer.flush();
   return {
     op: 'fd-promote',
     fd,
     path: f.path,
     flags: fileFlags(f.readable, f.writable, f.append),
     position: f.offset,
-    ...(joins ? {} : { contents: f.buffer.contents() }),
-    ...(orphan ? { orphan: true } : {}),
+    ...(orphan ? { orphan: true, contents: f.buffer.contents() } : {}),
     ...(!orphan && f.buffer.pin !== undefined
       ? { pin: { version: f.buffer.pin, size: f.buffer.size() } }
       : {}),
 
-    ...(!joins && f.buffer.isDirty() ? { dirty: true } : {}),
     ...(!orphan && f.buffer.handle !== undefined ? { handle: f.buffer.handle } : {}),
     ...(f.buffer.handle !== undefined && f.ino !== undefined ? { ino: f.ino } : {}),
   };

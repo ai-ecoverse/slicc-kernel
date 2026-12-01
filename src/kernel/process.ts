@@ -2220,15 +2220,17 @@ export class WasmProcess {
       await this.fds.dup2Clipboard(req.share, req.fd);
       return;
     }
-    const asked =
-      req.handle === undefined
-        ? req.path
-        : this.heldTarget(req.handle, openWants(req.flags ?? 0, req.dirty));
+    const flags = req.flags ?? 0;
+    const want = openWants(flags);
+    if (!req.orphan && (req.dirty || req.contents !== undefined)) {
+      if (req.handle === undefined || !(want & HOLD_WRITE)) throw new KernelError('EBADF');
+    }
+    const asked = req.handle === undefined ? req.path : this.heldTarget(req.handle, want);
     if (asked === undefined) throw new KernelError('EINVAL');
     await this.mayOpen({
       op: 'fd-open-vfs',
       path: asked,
-      flags: req.flags ?? 0,
+      flags,
       position: 0,
       ...(req.orphan ? { orphan: true } : {}),
       ...(req.handle !== undefined ? { handle: req.handle } : {}),
@@ -2239,7 +2241,7 @@ export class WasmProcess {
         this.options.fs,
         {
           path,
-          flags: req.flags ?? 0,
+          flags,
           position: req.position ?? 0,
           ...(req.contents !== undefined ? { contents: req.contents } : {}),
           ...(req.orphan ? { orphan: true } : {}),
@@ -2974,6 +2976,7 @@ function pathReference(path: string, stat: SyncFsBridgeStat): OpenFile {
 function pathOpen(
   req: Extract<FdSyscall, { op: 'fd-open-vfs' }>
 ): Extract<FdSyscall, { op: 'fd-open-vfs' }> {
+  if (!req.orphan && req.contents !== undefined) throw new KernelError('EBADF');
   if (!(req.flags & O_PATH)) return { ...req };
   return {
     ...req,
@@ -2987,7 +2990,9 @@ function pathOpen(
 function openWants(flags: number, truncate?: boolean): number {
   if (flags & O_PATH) return 0;
   const access = flags & WRITE_ACCESS;
-  return (access === 1 ? 0 : HOLD_READ) | (access !== 0 || truncate ? HOLD_WRITE : 0);
+  return (
+    (access === 1 ? 0 : HOLD_READ) | (access === 1 || access === 2 || truncate ? HOLD_WRITE : 0)
+  );
 }
 
 function accessBits(want: number): number {
