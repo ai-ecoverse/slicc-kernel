@@ -103,3 +103,25 @@ test('on a terminal, /dev/stdin and /proc/self/fd/0 stat as a character device (
     '/dev/stdin: stat chr, lstat lnk, link /proc/self/fd/0\r\n/proc/self/fd/0: stat chr, lstat lnk, link /dev/tty\r\n'
   );
 });
+
+for (const users of ['off', 'enforce']) {
+  test(`a trailing slash on a WASIX fd alias follows it to the directory it holds, as on Linux, and a descriptor that holds no directory is ENOTDIR, users ${users} (#1981)`, {
+    timeout: 60_000,
+  }, async (t) => {
+    const { bash } = await kernelWith(t, users);
+    const r = await bash(
+      'mkdir -p /tmp/d && echo x > /tmp/f && fdalias /proc/self/fd/0/ /dev/fd/0/ /proc/self/fd/0 < /tmp/d && fdalias /proc/self/fd/0/ < /tmp/f'
+    );
+    assert.deepEqual(r, {
+      status: 0,
+      stdout: [
+        '/proc/self/fd/0/: stat dir, lstat dir, link Invalid argument',
+        '/dev/fd/0/: stat dir, lstat dir, link Invalid argument',
+        '/proc/self/fd/0: stat dir, lstat lnk, link /tmp/d',
+        '/proc/self/fd/0/: stat Not a directory, lstat Not a directory, link Not a directory',
+        '',
+      ].join('\n'),
+      stderr: '',
+    });
+  });
+}

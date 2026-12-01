@@ -348,6 +348,8 @@ export class WasiHost {
     if (this.pathFilestat(path, LOOKUP_SYMLINK_FOLLOW).filetype !== FILETYPE.DIRECTORY) {
       throw new WasiError('ENOTDIR');
     }
+    const alias = this.fdAlias(path);
+    if (alias) return this.fdTarget({ fd: alias.fd, stdio: false });
     return this.lstatOrNull(path)?.isSymbolicLink ? physical(this.o.fs, path, true, kind) : path;
   }
 
