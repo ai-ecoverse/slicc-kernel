@@ -432,6 +432,52 @@ test('sudoRun and a recorded approval reject exchanged backing paths even when b
   assert.deepEqual(await run(), original);
 });
 
+test('sudo plans and hashes the physical interpreter when a linked directory comes before .. in a shebang or link target', async (t) => {
+  const { kernel, cone, root, policy, box } = await boot(t);
+  await policy('cone (cone) Cmnd *');
+  const base = '/opt/walk';
+  const physical = `${base}/a/x`;
+  const lexical = `${base}/x`;
+  const bytes = await readFile(new URL('./fixtures/exetest/bin/exetest.wasm', import.meta.url));
+  await kernel.writeFile(physical, bytes, { mode: 0o777 });
+  await kernel.writeFile(lexical, bytes, { mode: 0o755 });
+  const made = await root(`cd ${base} && mkdir -p a/b && ln -s a/b l && ln -s l/../x via`);
+  assert.equal(made.status, 0, made.stderr);
+  for (const via of ['via', 'l/../x']) {
+    const input = `${base}/script`;
+    await kernel.writeFile(input, `#!${base}/${via}\n`, { mode: 0o755 });
+    let approved;
+    box.approve = (req) => {
+      approved = req.userWritable;
+      return 'once';
+    };
+    const ran = await cone(`sudo -u cone ${input}`);
+    assert.equal(ran.status, 0, ran.stderr);
+    assert.match(ran.stdout, /^exe=\/opt\/walk\/a\/x /);
+    assert.deepEqual(approved, [{ path: physical, sha256: sha(bytes) }]);
+    box.approve = async () => {
+      await kernel.writeFile(physical, new Uint8Array([...bytes, 0, 1, 0]));
+      return 'once';
+    };
+    const refused = await cone(`sudo -u cone ${input}`);
+    assert.deepEqual(refused, {
+      status: 1,
+      stdout: '',
+      stderr: `sudo: ${physical} changed since it was approved\n`,
+    });
+    await kernel.writeFile(physical, bytes);
+  }
+  box.approve = () => 'once';
+  const named = await cone(`sudo -u cone ${base}/l/../x`);
+  assert.equal(named.status, 0, named.stderr);
+  assert.match(named.stdout, /^exe=\/opt\/walk\/a\/x /);
+  assert.equal((await root(`chmod 700 ${base}/a/b`)).status, 0);
+  const denied = await cone(`sudo -u cone ${base}/script`);
+  assert.equal(denied.status, 1);
+  assert.equal(denied.stdout, '');
+  assert.match(denied.stderr, /EACCES|Permission denied/);
+});
+
 async function fileHandle(kernel, path) {
   const parts = path.split('/').filter(Boolean);
   const name = parts.pop();

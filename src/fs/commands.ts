@@ -15,7 +15,6 @@ import {
 const S_IFDIR = 0o040000;
 const S_IFREG = 0o100000;
 const COMMAND = /^\/(?:usr\/)?bin\/([^/]+)$/;
-const MAX_LINKS = 40;
 const BIN_ENTRY = /\/bin\/[^/]+$/;
 
 function missing(err: unknown): boolean {
@@ -38,15 +37,8 @@ function synthetic(directory: boolean, path: string): FsStat {
 }
 
 export async function followLinks(fs: KernelFs, path: string): Promise<string> {
-  let current = path;
-  for (let hops = 0; hops < MAX_LINKS; hops++) {
-    const st = await fs.lstat(current).catch(() => undefined);
-    if (!st?.isSymbolicLink) return current;
-    const parent = current.slice(0, current.lastIndexOf('/')) || '/';
-    const target = await fs.readlink(current);
-    current = await physicalPathAsync(fs, target.startsWith('/') ? target : `${parent}/${target}`);
-  }
-  return current;
+  const st = await fs.lstat(path).catch(() => undefined);
+  return st?.isSymbolicLink ? physicalPathAsync(fs, path, true) : path;
 }
 
 export type UserCommandDir = (dir: string) => Promise<ReadonlySet<string> | undefined>;

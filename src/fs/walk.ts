@@ -69,6 +69,14 @@ export async function walkDir(
   return at;
 }
 
+export function askedPath(cwd: string, file: string): string {
+  const path = file.startsWith('/') ? file : joinName(cwd, file);
+  return `/${path
+    .split('/')
+    .filter((part) => part !== '' && part !== '.')
+    .join('/')}`;
+}
+
 export function joinName(dir: string, name: string): string {
   return dir === '/' ? `/${name}` : `${dir}/${name}`;
 }

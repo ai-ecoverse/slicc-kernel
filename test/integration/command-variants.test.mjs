@@ -260,10 +260,17 @@ test('sealed exec checks the route named by the exec even when ticket matching r
   const alias = '/home/cone/pick';
   const link = await kernel.run(['ln', '-s', '/usr/bin/pick', alias], { user: 'cone' });
   assert.equal(link.status, 0, link.stderr);
-  const refused = await ticketed('', alias);
-  assert.deepEqual(consumed, [false]);
-  assert.equal(refused.status, 126, refused.stderr);
-  assert.equal(refused.stdout, '');
+  const setup = await kernel.run(
+    ['bash', '-c', 'mkdir -p a/b/c usr/bin && ln -s a/b/c x && ln -s /usr/bin/pick usr/bin/pick'],
+    { cwd: '/home/cone', user: 'cone' }
+  );
+  assert.equal(setup.status, 0, setup.stderr);
+  for (const asked of [alias, '/home/cone/x/../../../usr/bin/pick']) {
+    const refused = await ticketed('', asked);
+    assert.equal(refused.status, 126, refused.stderr);
+    assert.equal(refused.stdout, '');
+  }
+  assert.deepEqual(consumed, [false, false]);
 });
 
 async function sudoKernel(t, variants, answer) {

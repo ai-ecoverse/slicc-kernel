@@ -79,7 +79,7 @@ import {
   type UnlinkOwner,
   webLocks,
 } from './fs/unlinked.ts';
-import { joinName, parentOf, realDir, walkDir } from './fs/walk.ts';
+import { askedPath, joinName, parentOf, realDir, walkDir } from './fs/walk.ts';
 import { FsWatchers } from './fs/watch.ts';
 import {
   ChangedError,
@@ -475,6 +475,7 @@ interface Planned {
   args: string[];
   script?: true;
   via?: string[];
+  walkedVia?: string[];
   sources?: string[];
   bins?: string[];
   binfmts?: string[];
@@ -1946,6 +1947,22 @@ export class Launcher {
     }));
   }
 
+  private async interpreterFile(
+    interp: string,
+    cwd: string,
+    reader?: Readonly<Cred>,
+    pid?: number
+  ): Promise<string | undefined> {
+    const guard = reader && this.execGuard(reader, pid ?? 0);
+    try {
+      return await this.execFile(interp, cwd, guard, pid);
+    } catch (err) {
+      const code = codeOf(err);
+      if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+      throw err;
+    }
+  }
+
   private async interpreted(
     file: string,
     argv: string[],
@@ -1955,10 +1972,11 @@ export class Launcher {
       reader?: Readonly<Cred> | undefined;
       argv0?: string | undefined;
       reads?: SudoReads | undefined;
+      pid?: number | undefined;
     },
     command: Command | undefined,
     depth = 0
-  ): Promise<Planned | undefined> {
+  ): Promise<(Planned & { walkedVia: string[] }) | undefined> {
     const { scope, reader } = who;
     const script = command?.script ?? this.fs.resolvePath(cwd, file);
     const byPath = command && file.includes('/') && !COMMAND.test(file);
@@ -1972,18 +1990,20 @@ export class Launcher {
     if (!interp) return undefined;
     who.reads?.operandsFromEnd.set(passed.length - args.length, script);
     who.reads?.interpreters.push([script, ...words.words, String(words.kept.length)]);
-    const found = await this.resolve(interp, interp, cwd, scope, who.reads);
+    const walked = await this.interpreterFile(interp, cwd, reader, who.pid);
+    if (walked === undefined) return undefined;
+    const found = await this.resolve(walked, interp, cwd, scope, who.reads);
     if (!found) {
       const next =
         depth < MAX_INTERPRETERS
-          ? await this.scriptCommand(interp, cwd, scope, who.reads)
+          ? await this.scriptCommand(walked, cwd, scope, who.reads)
           : undefined;
       if (!next) return undefined;
       const inner = await this.interpreted(
-        interp,
+        walked,
         [interp, ...passed],
         cwd,
-        { scope, reader, reads: who.reads },
+        { scope, reader, reads: who.reads, pid: who.pid },
         next,
         depth + 1
       );
@@ -1996,6 +2016,7 @@ export class Launcher {
           ...inner,
           target: withScriptEnv(inner.target, command),
           via,
+          walkedVia: [walked, ...inner.walkedVia],
           sources,
           ...(bins.length > 0 ? { bins } : {}),
           binfmts: chain,
@@ -2008,6 +2029,7 @@ export class Launcher {
       target,
       args: [...(target.prefix ?? []), ...passed],
       via: [interp],
+      walkedVia: [walked],
       sources: [script],
       ...(command?.bin ? { bins: [script] } : {}),
       ...(words.binfmts.length > 0 ? { binfmts: words.binfmts } : {}),
@@ -2025,8 +2047,10 @@ export class Launcher {
       catalogOnly,
       reader,
       reads,
+      pid,
     }: {
       argv0?: unknown;
+      pid?: number | undefined;
       catalogOnly?: boolean;
       reader?: Readonly<Cred>;
       reads?: SudoReads | undefined;
@@ -2055,7 +2079,7 @@ export class Launcher {
     if (catalogOnly && !command) return {};
     const examined = command || file === '' ? {} : { examined: this.fs.resolvePath(cwd, file) };
     const given = typeof argv0 === 'string' ? { argv0 } : {};
-    const who = { scope, reader, reads, ...given };
+    const who = { scope, reader, reads, pid, ...given };
     const script = await this.interpreted(file, argv, cwd, who, command);
     if (reads && script)
       reads.chainSha256 = await sha256(
@@ -2085,7 +2109,7 @@ export class Launcher {
     const byPath = (file: string) => file.includes('/') && !COMMAND.test(file);
     const path = byPath(req.file) ? this.fs.resolvePath(req.cwd, req.file) : examined;
     if (path !== undefined) await need(g, 'exec', path, planned?.script ? R_OK | X_OK : X_OK);
-    const via = planned?.via ?? [];
+    const via = planned?.walkedVia ?? [];
     for (const [i, file] of via.entries()) {
       if (!byPath(file)) continue;
       const want = i < via.length - 1 ? R_OK | X_OK : X_OK;
@@ -2140,6 +2164,7 @@ export class Launcher {
       catalogOnly,
       reader: cred,
       reads,
+      pid: ppid,
     });
     await this.mayExec(cred, { ...req, file, pid: ppid }, plan, reads).catch(refused);
     if (plan.planned) return reads ? { ...plan.planned, reads } : plan.planned;
@@ -2287,7 +2312,7 @@ export class Launcher {
 
   private async interpreterChain(planned: Planned, cwd: string, scope: string): Promise<string[]> {
     const out: string[] = [];
-    for (const entry of planned.via ?? []) {
+    for (const entry of planned.walkedVia ?? []) {
       if (entry.includes('/')) {
         out.push(await physicalPathAsync(this.base, this.fs.resolvePath(cwd, entry)));
         continue;
@@ -2413,7 +2438,7 @@ export class Launcher {
     pid?: number
   ): Promise<string[] | undefined> {
     const file = await this.execFile(asked, cwd, undefined, pid);
-    const { planned } = await this.plan(file, [file], cwd, '', { reads });
+    const { planned } = await this.plan(file, [file], cwd, '', { reads, pid });
     return planned && this.backingOf(planned, file, cwd);
   }
 
@@ -2422,7 +2447,7 @@ export class Launcher {
     const files = [glue, wasm, ...(imports ? [imports] : [])];
     const sources = planned.sources ?? [];
     for (const [i, name] of [file, ...(planned.via ?? [])].entries()) {
-      if (name.includes('/') && !COMMAND.test(name)) files.push(this.fs.resolvePath(cwd, name));
+      if (name.includes('/') && !COMMAND.test(name)) files.push(askedPath(cwd, name));
       const source = sources[i];
       if (source !== undefined) files.push(source);
     }
@@ -4821,7 +4846,10 @@ export class Launcher {
       return { cwd, file: asked, planned: undefined, missingFile: true, reserved };
     }
     const plan = async () => {
-      const found = await this.plan(file, argv, cwd, scope, { reader: credOf(account) });
+      const found = await this.plan(file, argv, cwd, scope, {
+        reader: credOf(account),
+        pid: reserved.pid,
+      });
       await this.mayExec(credOf(account), { file, cwd, pid: 0, tag }, found);
       return found.planned;
     };
