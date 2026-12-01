@@ -202,9 +202,10 @@ export class CwdTable {
       const ino = await this.inodeOf(held.path).catch(() => null);
       if (this.held.get(slot) !== held) throw fsError('EAGAIN', 'working directory changed');
       if (gen !== Atomics.load(this.view, slot)) continue;
-      held.dead = ino === null || (held.ino !== undefined && ino !== held.ino);
+      if (ino === null || (held.ino !== undefined && ino !== held.ino))
+        throw fsError('EAGAIN', 'working directory changed');
       held.verified = gen;
-      return held.dead ? { gen, alive: false } : { gen, alive: true, path: held.path };
+      return { gen, alive: true, path: held.path };
     }
     throw fsError('EAGAIN', 'working directory changed');
   }
