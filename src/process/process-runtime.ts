@@ -32,6 +32,7 @@ import {
   SAB_I_TIMERS,
   type SyncSabRequestBody,
 } from '../realm/sync-sab-wire.ts';
+import { identifyPathImports } from './emscripten/import-names.ts';
 import {
   KernelStreams,
   type ProcessFs,
@@ -486,6 +487,14 @@ const GLUE_TRAILER = [
   '};',
   'Module.sliccKernelImports ??= {',
   "  openat: typeof ___syscall_openat === 'function' ? ___syscall_openat : undefined,",
+  "  open: typeof ___syscall_open === 'function' ? ___syscall_open : undefined,",
+  "  mkdir: typeof ___syscall_mkdir === 'function' ? ___syscall_mkdir : undefined,",
+  "  mknod: typeof ___syscall_mknod === 'function' ? ___syscall_mknod : undefined,",
+  "  symlink: typeof ___syscall_symlink === 'function' ? ___syscall_symlink : undefined,",
+  "  link: typeof ___syscall_link === 'function' ? ___syscall_link : undefined,",
+  "  rename: typeof ___syscall_rename === 'function' ? ___syscall_rename : undefined,",
+  "  renameat: typeof ___syscall_renameat === 'function' ? ___syscall_renameat : undefined,",
+  "  renameat2: typeof ___syscall_renameat2 === 'function' ? ___syscall_renameat2 : undefined,",
   "  mkdirat: typeof ___syscall_mkdirat === 'function' ? ___syscall_mkdirat : undefined,",
   "  mknodat: typeof ___syscall_mknodat === 'function' ? ___syscall_mknodat : undefined,",
   "  umask: typeof ___syscall_umask === 'function' ? ___syscall_umask : undefined,",
@@ -639,7 +648,31 @@ function utimensatOf(module: object): unknown {
   return ownValue<{ utimensat?: unknown }>(module, 'sliccSyscalls')?.utimensat;
 }
 
+function checkedHandlers(
+  module: object,
+  program: WasmProcessInitMsg['program'],
+  imports: WebAssembly.Imports
+): KernelImports | undefined {
+  const glue = ownValue<KernelImports>(module, 'sliccKernelImports');
+  return ownValue(module, 'FS')
+    ? identifyPathImports(program.module, imports, glue, program.pathImports)
+    : glue;
+}
+
+function alarmTimer(transport: SyncSabTransport) {
+  return {
+    arm: (ms: number) => {
+      transport.call(
+        { op: 'proc-alarm', sig: SIG.ALRM, ms, repeat: false, timer: 0 },
+        Number.POSITIVE_INFINITY,
+        'alarm'
+      );
+    },
+  };
+}
+
 interface WrapperDeps {
+  kernelGlue?: KernelImports | undefined;
   init: WasmProcessInitMsg;
   transport: SyncSabTransport;
   sys: ProcessSys & LockKernel;
@@ -651,7 +684,7 @@ interface WrapperDeps {
 
 function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: WrapperDeps): void {
   const { init, transport, sys, memory } = deps;
-  const kernelGlue = ownValue<KernelImports>(module, 'sliccKernelImports');
+  const kernelGlue = deps.kernelGlue;
   liveParent(imports, deps.ppid, kernelGlue);
   kernelUmask(imports, {
     glue: kernelGlue,
@@ -785,22 +818,16 @@ export async function runWasmProcess(
     ): object {
       Promise.resolve()
         .then(() => {
+          const kernelGlue = checkedHandlers(module, init.program, imports);
           wrapCloexecSyscalls(imports, ownValue<GlueSyscalls>(module, 'sliccSyscalls'), {
             fs: () => ownValue<ProcessFs>(module, 'FS'),
             heap: () => (memory ? new Int32Array(memory.buffer) : undefined),
             pty: sys,
             locks: { kernel: sys, memory: () => memory?.buffer, flush: () => early() },
-            timer: {
-              arm: (ms) => {
-                transport.call(
-                  { op: 'proc-alarm', sig: SIG.ALRM, ms, repeat: false, timer: 0 },
-                  Number.POSITIVE_INFINITY,
-                  'alarm'
-                );
-              },
-            },
+            timer: alarmTimer(transport),
           });
           kernelWrappers(imports, module, {
+            kernelGlue,
             init,
             transport,
             sys,
