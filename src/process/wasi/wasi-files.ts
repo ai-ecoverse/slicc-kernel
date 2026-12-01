@@ -478,13 +478,22 @@ export function physical(
       const target = fs.readlink(at);
       if (target.startsWith('/')) done = [];
       todo = [...target.split('/').filter((p) => p !== '' && p !== '.'), ...todo];
-    } else if (!st.isDirectory) {
+    } else if (!st.isDirectory && todo.length > 0) {
       throw new WasiError('ENOTDIR');
     } else {
       done.push(part);
     }
   }
   return `/${done.join('/')}`;
+}
+
+export function realFile(
+  fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'access' | 'links' | 'owners' | 'stat'>,
+  path: string
+): string {
+  const real = physical(fs, path, true);
+  if (slashed(path) && !fs.stat(real).isDirectory) throw new WasiError('ENOTDIR');
+  return real;
 }
 
 export function realOf(fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink'>, path: string): string {
