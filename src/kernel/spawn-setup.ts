@@ -139,6 +139,7 @@ export class SpawnLane {
       case 'fd-search-dir':
       case 'fd-hold-dir':
       case 'fd-dev-nodes':
+      case 'fd-dev-times':
       case 'fd-tty-names':
       case 'fd-tty-owner':
       case 'pty-list':

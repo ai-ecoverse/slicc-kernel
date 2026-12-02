@@ -29,6 +29,9 @@ export interface FdInfo {
   kind?: KernelFdKind;
   meta?: DeviceMeta | { dir: string };
   terminal?: string;
+  name?: string;
+  fifoStat?: SyncFsBridgeStat;
+  times?: Pick<SyncFsBridgeStat, 'atimeMs' | 'mtimeMs' | 'ctimeMs'>;
   access?: 'read' | 'write';
 }
 
@@ -95,7 +98,7 @@ export function readDevice(
   if (dev.access === 'write') throw new JsCallError('EBADF', 'read');
   if (dev.device === 'null') return new Uint8Array(0);
   const out = new Uint8Array(Math.min(max, CHUNK));
-  if (dev.device === 'urandom') random(out);
+  if (dev.device === 'urandom' || dev.device === 'random') random(out);
   return out;
 }
 

@@ -44,7 +44,7 @@ export interface WasiKernel {
   call(req: WasmSyscall): unknown;
 }
 
-type Device = 'null' | 'zero' | 'full' | 'urandom';
+type Device = DeviceMeta['device'];
 
 const O_NONBLOCK = 0o4000;
 const O_WRONLY = 0o1;
