@@ -1,5 +1,6 @@
 import { type FsStat, fsError } from '../fs/types.ts';
 import { parentOf } from '../fs/walk.ts';
+import type { SyncFsBridgeStat } from '../realm/sync-fs-wire.ts';
 import { HeldIndex } from './held-index.ts';
 import type { DirectoryLocation } from './open-directory.ts';
 import type { HeldCwdInit } from './protocol.ts';
@@ -17,6 +18,7 @@ export interface HeldCwdReply {
 }
 
 export interface CwdAnswer {
+  stat?: SyncFsBridgeStat;
   gen: number;
   alive: boolean;
   slot?: number;
@@ -116,6 +118,31 @@ export class CwdTable {
     this.slots.delete(held.path, slot as number);
     Atomics.add(this.view, slot as number, 1);
     this.free.push(slot as number);
+  }
+
+  binding(slot: number) {
+    const held = this.location(slot);
+    const path = held?.path;
+    const generation = Atomics.load(this.view, slot);
+    const check = () => {
+      if (
+        held?.ino === undefined ||
+        held.dead ||
+        held !== this.location(slot) ||
+        Atomics.load(this.view, slot) !== generation
+      )
+        throw fsError('ENOENT', 'working directory changed');
+      return held;
+    };
+    return {
+      path,
+      check,
+      verify: async () => {
+        const current = check();
+        if ((await this.inodeOf(current.path)) !== current.ino)
+          throw fsError('ENOENT', current.path);
+      },
+    };
   }
 
   pathOf(slot: number | undefined): string | undefined {

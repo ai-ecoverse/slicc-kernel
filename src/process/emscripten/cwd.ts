@@ -1,9 +1,9 @@
 import { longParent, overPath } from '../../fs/limits.ts';
 import { physicalPath } from '../../fs/physical-path.ts';
-import { parentOf } from '../../fs/walk.ts';
 import { type CwdAnswer, HeldCwd, type HeldCwdReply } from '../../kernel/held-cwd.ts';
 import type { WasmSyscall } from '../../kernel/process.ts';
 import type { HeldCwdInit } from '../../kernel/protocol.ts';
+import { departedPath } from '../../realm/emscripten-held-cwd.ts';
 import type { SearchKind } from '../wasi/wasi-files.ts';
 import type { WasiHost } from '../wasi/wasi-host.ts';
 import { EM, EmError } from './errno.ts';
@@ -69,14 +69,16 @@ export class EmCwd {
       throw new EmError(EM.NAMETOOLONG);
     }
     if (raw === '') {
-      if (!allowEmpty) throw new EmError(EM.NOENT);
+      if (!allowEmpty || (dirfd === AT_FDCWD && this.gone())) throw new EmError(EM.NOENT);
       return this.base(dirfd, true);
     }
     if (raw.startsWith('/')) return this.host.fds.resolve(0, raw, kind, follow);
     const gone = dirfd === AT_FDCWD && this.gone();
-    if (gone && raw.split('/')[0] !== '..') throw new EmError(EM.NOENT);
     const base = this.base(dirfd);
-    const from = gone ? `${parentOf(base)}/${raw.slice(2)}` : `${base === '/' ? '' : base}/${raw}`;
+    const from = gone
+      ? departedPath(raw, () => (this.call({ op: 'cwd-parent' }) as { root: string }).root)
+      : `${base === '/' ? '' : base}/${raw}`;
+    if (from === undefined) throw new EmError(EM.NOENT);
     return this.host.fds.resolve(0, from, kind, follow);
   }
 

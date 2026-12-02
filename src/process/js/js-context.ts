@@ -3,7 +3,7 @@ import { physicalPathAsync } from '../../fs/physical-path.ts';
 import { type CwdAnswer, HeldCwd } from '../../kernel/held-cwd.ts';
 import type { HeldCwdInit } from '../../kernel/protocol.ts';
 import { SIG } from '../../kernel/signals.ts';
-import { cwdFor } from '../../realm/emscripten-held-cwd.ts';
+import { cwdOperand } from '../../realm/emscripten-held-cwd.ts';
 import { parseSyncFsStat, type SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
 import { KERNEL_VERSION } from '../../version.ts';
 import {
@@ -822,7 +822,7 @@ function limitPaths(
   ctx: JsProgramContext,
   o: ContextOptions,
   syncKernel: JsSyncKernel,
-  base: (p: string) => string
+  operand: (p: string) => string
 ): void {
   const fs = ctx.fs;
   const sync = ctx.sync.fs;
@@ -833,8 +833,8 @@ function limitPaths(
     if (o.fs?.owners)
       await o.kernel.call({
         op: 'access',
-        path: base(prefix),
-        accessPath: prefix,
+        path: '/',
+        accessPath: operand(prefix),
         mode: 1,
         effective: true,
       });
@@ -846,8 +846,8 @@ function limitPaths(
     if (o.fs?.owners)
       syncKernel.call({
         op: 'access',
-        path: base(prefix),
-        accessPath: prefix,
+        path: '/',
+        accessPath: operand(prefix),
         mode: 1,
         effective: true,
       });
@@ -865,7 +865,9 @@ export function createContext(o: ContextOptions): CreatedContext {
   const pending = new Set<Promise<unknown>>();
   const random = o.random ?? cryptoRandom;
   let held: HeldCwd | undefined;
-  const resolve = (path: string) => resolvePath(cwdFor(o.cwd, held, path), path);
+  const parent = () => (syncKernel.json({ op: 'cwd-parent' }) as { root: string }).root;
+  const operand = (path: string) => cwdOperand(o.cwd, held, path, parent);
+  const resolve = (path: string) => resolvePath('/', operand(path));
   const tryDev = (abs: string) => resolveDevAsync(kernel, abs);
   const clean = cleanOf(o.changes);
   let exiting: number | undefined;
@@ -1019,7 +1021,7 @@ export function createContext(o: ContextOptions): CreatedContext {
     }
     await terminal.restore();
   };
-  limitPaths(ctx, o, syncKernel, (path) => cwdFor(o.cwd, held, path));
+  limitPaths(ctx, o, syncKernel, operand);
   return { ctx, drain };
 }
 

@@ -1,8 +1,10 @@
+import { wasiErrno } from '../process/wasi-errno.ts';
 import {
   finalDots,
   flushLiveVfs,
   invalidateLiveVfs,
   type LiveCred,
+  type LiveFsNode,
   type LiveMountFsApi,
   liveRoot,
   mountLiveVfsDirs,
@@ -21,6 +23,7 @@ export interface EmscriptenFsForHook extends LiveMountFsApi {
   sliccChdirAt?(path: string): void;
   sliccHeldCwd?(): string;
   sliccCwdGone?(): boolean;
+  sliccCwdOperand?(path: string): string;
   chown?(path: string | object, uid: number, gid: number, dontFollow?: boolean): void;
 }
 
@@ -76,7 +79,24 @@ function topLevelDirs(
 
 interface MayDeleteFs {
   mayDelete?(dir: object, name: string, isdir: boolean): number;
-  lookupNode?(parent: object, name: string): { parent?: object };
+  lookupNode?(parent: object, name: string): { parent?: object; mode: number };
+  nodePermissions?(node: object, perms: string): number;
+}
+
+function storeSymlinks(
+  Fs: EmscriptenFsForHook & { mayCreate?(parent: LiveFsNode, name: string): number }
+): void {
+  const { mayCreate } = Fs;
+  if (!Fs.symlink || !mayCreate || !Fs.lookupPath) return;
+  Fs.symlink = (target, path) => {
+    if (!target || !path) throw new Fs.ErrnoError(wasiErrno('ENOENT'));
+    const parent = Fs.lookupPath!(path, { parent: true }).node as LiveFsNode;
+    const name = path.slice(path.lastIndexOf('/') + 1);
+    const refused = mayCreate.call(Fs, parent, name);
+    if (refused) throw new Fs.ErrnoError(refused);
+    if (!parent.node_ops.symlink) throw new Fs.ErrnoError(wasiErrno('EPERM'));
+    return parent.node_ops.symlink(parent, name, target);
+  };
 }
 
 function linuxRmdir(Fs: EmscriptenFsForHook): void {
@@ -84,6 +104,13 @@ function linuxRmdir(Fs: EmscriptenFsForHook): void {
   const { mayDelete, lookupNode } = raw;
   if (!mayDelete || !lookupNode) return;
   raw.mayDelete = (dir: object, name: string, isdir: boolean): number => {
+    if (isdir && raw.nodePermissions && Fs.sliccCwdGone?.()) {
+      const node = lookupNode.call(raw, dir, name);
+      const code = raw.nodePermissions(dir, 'wx');
+      if (code) return code;
+      if (!Fs.isDir(node.mode)) return wasiErrno('ENOTDIR');
+      return node === node.parent ? wasiErrno('EBUSY') : 0;
+    }
     const code = mayDelete.call(raw, dir, name, isdir);
     if (code !== 10 || !isdir) return code;
     try {
@@ -102,6 +129,7 @@ export function mountVfsIntoEmscripten(
 ): EmscriptenVfsHandle {
   const { bridge, warn } = deps;
   const dirs = topLevelDirs(bridge, warn);
+  storeSymlinks(Fs);
   const { plugin, mounted } = mountLiveVfsDirs(
     Fs,
     bridge,
