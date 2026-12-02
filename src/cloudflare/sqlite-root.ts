@@ -649,6 +649,10 @@ abstract class SqliteHandle {
     this.name = name;
   }
 
+  async getUniqueId(): Promise<string> {
+    return String(this.id);
+  }
+
   async isSameEntry(other: unknown): Promise<boolean> {
     return other instanceof SqliteHandle && other.files === this.files && other.id === this.id;
   }

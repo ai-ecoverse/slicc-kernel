@@ -1,5 +1,7 @@
 import { BatchedReads, Invalidations, type ReadBatch, type ReadResult } from './meta-reads.ts';
 import { PathMap } from './path-map.ts';
+import type { CleanupEntry } from './rename-cleanup.ts';
+
 export interface MetaEntry {
   path: string;
   mode?: number;
@@ -27,6 +29,9 @@ export interface MetaEntry {
     at: number;
     replace?: true;
     privateCopy?: true;
+    sourceCleanup?: number;
+    physicalSource?: string;
+    copiedEntries?: CleanupEntry[];
     emptyBackup?: string;
     cleanupOnly?: true;
     lock?: string;
