@@ -132,7 +132,71 @@ static int action_errno(const char *path, int oflags, int extended) {
     return waitpid(pid, &status, 0) == pid && status == 0 ? 0 : -1;
 }
 
+static int device_child(const char *mode, int session, __wasi_proc_spawn_fd_op_t *ops, int n) {
+    const char *args[] = {"/tmp/spawnattrs.wasm", mode};
+    __wasi_pid_t pid;
+    int err = spawn1(args[0], strlen(args[0]), args, 2, NULL, 0, ops, n, NULL, 0, 0, "", 0,
+                     session ? POSIX_SPAWN_SETSID : 0, 0, 0, 0, &pid);
+    if (err) return err;
+    int status;
+    return waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 127;
+}
+
+static __wasi_proc_spawn_fd_op_t device_open(int fd, const char *path, int rights, int oflags, int fdflags) {
+    __wasi_proc_spawn_fd_op_t op = {.cmd = __WASI_PROC_SPAWN_FD_OP_NAME_OPEN, .fd = fd,
+        .path = (uint8_t *)path, .path_len = strlen(path), .fs_rights_base = rights,
+        .oflags = oflags, .fdflags = fdflags};
+    return op;
+}
+
+static int mode_checks(const char *path, int session) {
+    int flags = __WASI_FDFLAGS_NONBLOCK | __WASI_FDFLAGS_APPEND;
+    __wasi_proc_spawn_fd_op_t ops[] = {
+        device_open(80, path, __WASI_RIGHTS_FD_READ, session ? 0 : __WASI_OFLAGS_TRUNC, flags),
+        device_open(81, session ? "/dev/tty" : "/dev/null", __WASI_RIGHTS_FD_WRITE, 0, __WASI_FDFLAGS_NONBLOCK),
+    };
+    return device_child(session ? "check-session" : "check-device", session, ops, 2);
+}
+
+static int check_device(int session) {
+    char c;
+    if ((fcntl(80, F_GETFL) & (O_APPEND | O_NONBLOCK)) != (O_APPEND | O_NONBLOCK)) return 3;
+    if (!(fcntl(81, F_GETFL) & O_NONBLOCK)) return 4;
+    if (write(80, "x", 1) != -1 || errno != EBADF) return 5;
+    if (read(81, &c, 1) != -1 || errno != EBADF) return 6;
+    if (!session) return read(80,&c,1) != 1 || c != 0;
+    int tty = open("/dev/tty", O_RDWR);
+    if (tty < 0 || !isatty(tty) || !isatty(80) || !isatty(81)) return 7;
+    return close(tty);
+}
+
+static int truncate_action(void) {
+    int source = open("inode", O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (source < 0 || write(source,"kept",4) != 4) return 1;
+    int ro = open("inode", O_RDONLY);
+    if (ro < 0 || unlink("inode")) return 2;
+    int replacement = open("inode", O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (replacement < 0 || write(replacement,"replacement",11)!=11) return 3;
+    char name[48]; snprintf(name,sizeof name,"/proc/self/fd/%d",ro);
+    __wasi_proc_spawn_fd_op_t op = device_open(80,name,__WASI_RIGHTS_FD_READ,__WASI_OFLAGS_TRUNC,0);
+    if (device_child("empty",0,&op,1) != EACCES) return 4;
+    snprintf(name,sizeof name,"/proc/self/fd/%d",source);
+    op = device_open(80,name,__WASI_RIGHTS_FD_READ,__WASI_OFLAGS_TRUNC,0);
+    int result = device_child("empty",0,&op,1);
+    if (result) return result;
+    return lseek(replacement,0,SEEK_END)!=11;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "truncated")) return truncate_action();
+    if (argc == 2 && !strcmp(argv[1], "empty")) {
+        char c;
+        return read(80,&c,1)!=0 || write(80,"x",1)!=-1 || errno!=EBADF;
+    }
+    if (argc == 2 && !strcmp(argv[1], "device-flags")) return mode_checks("/dev/zero",0);
+    if (argc == 3 && !strcmp(argv[1], "session-slave")) return mode_checks(argv[2],1);
+    if (argc == 2 && !strcmp(argv[1], "check-device")) return check_device(0);
+    if (argc == 2 && !strcmp(argv[1], "check-session")) return check_device(1);
     if (argc == 3 && strcmp(argv[1], "thread-mask") == 0) {
         struct mask_call call = {strcmp(argv[2], "exec") == 0, 1};
         pthread_t thread;

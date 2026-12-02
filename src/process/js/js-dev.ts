@@ -388,66 +388,73 @@ export interface DevOpened {
 function* aliasOf(
   fd: number,
   abs: string,
-  o: JsOpenOptions
+  o: JsOpenOptions,
+  flags: number
 ): DevStep<Omit<DevOpened, 'read' | 'write'>> {
   const info = yield* fdInfo(fd, abs);
   const file = info.kind === 'file';
   if (file) {
     const at = (yield { op: 'fd-vfs-stat', fd }) as { path: string; orphan?: true; kept?: true };
     if (!at.orphan && !at.kept)
-      return { fd: (yield openRequest(at.path, { ...o, create: false })) as number, file };
+      return {
+        fd: (yield { ...openRequest(at.path, { ...o, create: false }), flags }) as number,
+        file,
+      };
   }
   const copy = (yield {
     op: 'fd-reopen',
     fd,
-    flags: flagsOf(o) | (file && o.truncate ? 0o1000 : 0),
+    flags: flags | (file && o.truncate ? 0o1000 : 0),
   }) as number;
   return { fd: copy, file };
 }
 
-function accessFlags(o: JsOpenOptions): number {
-  const write = o.write === true || o.append === true || o.truncate === true;
-  return write ? (o.read === true ? 2 : 1) : 0;
-}
-
-function* opened(abs: string, o: JsOpenOptions): DevStep<Omit<DevOpened, 'read' | 'write'>> {
+function* opened(
+  abs: string,
+  o: JsOpenOptions,
+  flags: number,
+  posix: boolean
+): DevStep<Omit<DevOpened, 'read' | 'write'>> {
   const node = yield* lookup(abs);
   if (isExclusive(o)) throw new JsCallError('EEXIST', abs);
   switch (node.kind) {
     case 'device':
-      return { fd: (yield openRequest(abs, { ...o, create: false })) as number, file: false };
+      return {
+        fd: (yield { ...openRequest(abs, { ...o, create: false }), flags }) as number,
+        file: false,
+      };
     case 'tty':
-      return { fd: (yield { op: 'fd-open-tty' }) as number, file: false };
+      return { fd: (yield { op: 'fd-open-tty', flags }) as number, file: false };
     case 'clipboard':
       return {
-        fd: (yield { op: 'fd-open-clipboard', flags: accessFlags(o) }) as number,
+        fd: (yield { op: 'fd-open-clipboard', flags }) as number,
         file: false,
       };
     case 'embedder':
       return {
-        fd: (yield { op: 'fd-open-embedder', flags: accessFlags(o) }) as number,
+        fd: (yield { op: 'fd-open-embedder', flags }) as number,
         file: false,
       };
     case 'sealed':
-      return { fd: (yield { op: 'fd-open-sealed', flags: accessFlags(o) }) as number, file: false };
+      return { fd: (yield { op: 'fd-open-sealed', flags }) as number, file: false };
     case 'serial':
     case 'devlink':
       return {
-        fd: (yield { op: 'fd-open-dev', path: node.node.path, flags: accessFlags(o) }) as number,
+        fd: (yield { op: 'fd-open-dev', path: node.node.path, flags }) as number,
         file: false,
         device: true,
       };
     case 'terminal': {
       const req =
         node.pts === undefined
-          ? { op: 'fd-open-tty' as const, name: node.name }
-          : { op: 'pty-slave-open' as const, n: node.pts, noctty: true };
+          ? { op: 'fd-open-tty' as const, name: node.name, flags }
+          : { op: 'pty-slave-open' as const, n: node.pts, noctty: !posix, flags };
       return { fd: (yield req) as number, file: false };
     }
     case 'fd':
-      return yield* aliasOf(node.fd, abs, o);
+      return yield* aliasOf(node.fd, abs, o, flags);
     case 'link':
-      if (node.fd !== undefined) return yield* aliasOf(node.fd, abs, o);
+      if (node.fd !== undefined) return yield* aliasOf(node.fd, abs, o, flags);
       throw new JsCallError('EISDIR', abs);
     case 'dir':
       throw new JsCallError('EISDIR', abs);
@@ -456,7 +463,13 @@ function* opened(abs: string, o: JsOpenOptions): DevStep<Omit<DevOpened, 'read' 
 
 export function* devOpen(abs: string, o: JsOpenOptions): DevStep<DevOpened> {
   const write = o.write === true || o.append === true || o.truncate === true;
-  return { ...(yield* opened(abs, o)), read: o.read === true || !write, write };
+  return { ...(yield* opened(abs, o, flagsOf(o), false)), read: o.read === true || !write, write };
+}
+
+export function* devOpenFlags(abs: string, flags: number, truncate: boolean): DevStep<DevOpened> {
+  const read = (flags & 3) !== 1;
+  const write = (flags & 3) !== 0;
+  return { ...(yield* opened(abs, { read, write, truncate }, flags, true)), read, write };
 }
 
 export async function devAsync<T>(

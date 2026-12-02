@@ -16,8 +16,7 @@ import type {
   SyncFsBridgeStat,
   SyncFsPosixBridge,
 } from '../../realm/sync-fs-wire.ts';
-import { devFdStat, devMeta, devOpen, devStat, devSync, inDev } from '../js/js-dev.ts';
-import type { JsOpenOptions } from '../js/js-io.ts';
+import { devFdStat, devMeta, devOpenFlags, devStat, devSync, inDev } from '../js/js-dev.ts';
 import type { LockHeld } from '../process-locks.ts';
 import { type LockedFile, type LockHost, lockImports } from './slicc-lock.ts';
 import { semImports } from './slicc-sem.ts';
@@ -800,13 +799,13 @@ export class WasiHost {
     return { path };
   }
 
-  spawnDevice(target: string, options: JsOpenOptions): number {
+  spawnDevice(target: string, flags: number, truncate: boolean): number {
     const json = (req: Parameters<typeof this.o.kernel.call>[0]) => this.o.kernel.call(req);
-    if (target === '/dev/ptmx') return json({ op: 'pty-open' }) as number;
+    if (target === '/dev/ptmx') return json({ op: 'pty-open', flags }) as number;
     const alias = this.fdAlias(target);
     const entry = alias && this.fds.get(alias.fd);
     if (entry && entry.type === 'device') target = '/dev/' + entry.device;
-    return devSync({ json }, devOpen(target, options)).fd;
+    return devSync({ json }, devOpenFlags(target, flags, truncate)).fd;
   }
 
   private searchDirectory(path: string): SpawnDirectory {
@@ -2035,6 +2034,8 @@ export class WasiHost {
       const kind = this.fds.kind(fd, e);
       if (kind === 'device') this.interrupted?.();
       ({ filetype, seeks } = kernelFiletype(this.fds.datagram(fd, e) ? 'dgram' : kind));
+    }
+    if (e.type === 'kernel' || e.type === 'device') {
       const status = this.fds.statusFlags(fd);
       if (status & O_NONBLOCK) flags |= FDFLAGS.NONBLOCK;
       if (status & O_APPEND) flags |= FDFLAGS.APPEND;
@@ -2048,11 +2049,14 @@ export class WasiHost {
     v.setUint16(out + 2, flags, true);
 
     let rights = seeks ? RIGHTS.ALL : RIGHTS.ALL & ~(RIGHTS.FD_SEEK | RIGHTS.FD_TELL);
-    if (e.type === 'kernel') {
-      const access = this.o.kernel.sys.access?.(fd);
-      if (access === 'read') rights &= ~RIGHTS.FD_WRITE;
-      else if (access === 'write') rights &= ~RIGHTS.FD_READ;
-    }
+    const access =
+      e.type === 'device'
+        ? e.access
+        : e.type === 'kernel'
+          ? this.o.kernel.sys.access?.(fd)
+          : undefined;
+    if (access === 'read') rights &= ~RIGHTS.FD_WRITE;
+    else if (access === 'write') rights &= ~RIGHTS.FD_READ;
     v.setBigUint64(out + 8, rights, true);
     v.setBigUint64(out + 16, RIGHTS.ALL, true);
   }

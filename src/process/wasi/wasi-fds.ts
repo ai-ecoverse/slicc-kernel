@@ -379,7 +379,8 @@ export class WasiFds {
       e.append = append;
       this.publishFlags(fd, e);
       this.bump(fd);
-    } else if (e.type === 'file') {
+    } else if (e.type === 'device') this.publishFlags(fd, { nonblock, append });
+    else if (e.type === 'file') {
       e.file.append = append;
       e.file.nonblock = nonblock;
     }

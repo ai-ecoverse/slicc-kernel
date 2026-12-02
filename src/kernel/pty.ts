@@ -1,7 +1,7 @@
 import { type Guard, TTY_MODE, ttyOpenable } from '../fs/dac.ts';
 import type { Perm } from '../fs/types.ts';
 import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
-import { type FdTable, KernelError, OpenFile, type PollState } from './fd-table.ts';
+import { type FdTable, KernelError, OpenFile, openAccess, type PollState } from './fd-table.ts';
 import type { JobTable } from './jobs.ts';
 import { KernelTty } from './tty.ts';
 
@@ -185,8 +185,8 @@ export function ptsNumber(path: string): number | undefined {
 }
 
 export type PtySyscall =
-  | { op: 'pty-open' }
-  | { op: 'pty-slave-open'; n: number; noctty: boolean }
+  | { op: 'pty-open'; flags?: number }
+  | { op: 'pty-slave-open'; n: number; noctty: boolean; flags?: number }
   | { op: 'pty-number'; fd: number }
   | { op: 'pty-lock'; fd: number; lock: boolean }
   | { op: 'pty-ctty'; fd: number }
@@ -210,6 +210,7 @@ export interface PtyContext {
   fds: FdTable;
   ptys?: PtyTable;
   jobs?: JobTable;
+  acquireTerminal: (tty: KernelTty) => void;
   guard?: Guard;
   owner?: Perm;
   outputFilter?: (file: OpenFile) => OpenFile;
@@ -240,16 +241,17 @@ export function ptySyscall(req: PtySyscall, ctx: PtyContext): SyncFsResult {
   switch (req.op) {
     case 'pty-open': {
       if (!ctx.ptys) throw new KernelError('ENOENT');
-      return json(ctx.fds.install(ctx.ptys.open(ctx.owner).master, 3));
+      return json(ctx.fds.installOpened(ctx.ptys.open(ctx.owner).master, req.flags ?? 2));
     }
     case 'pty-slave-open': {
       if (!ctx.ptys) throw new KernelError('ENOENT');
       const pair = ctx.ptys.get(req.n);
-      ttyOpenable(ctx.guard, pair.slave);
+      const flags = req.flags ?? 2;
+      ttyOpenable(ctx.guard, pair.slave, openAccess(flags));
       const slave = pair.openSlave();
-      const fd = ctx.fds.install(ctx.outputFilter?.(slave) ?? slave, 3);
+      const fd = ctx.fds.installOpened(ctx.outputFilter?.(slave) ?? slave, flags);
 
-      if (!req.noctty) ctx.jobs?.acquireTerminal(ctx.pid, pair.slave);
+      if (!req.noctty) ctx.acquireTerminal(pair.slave);
       return json(fd);
     }
     case 'pty-number':

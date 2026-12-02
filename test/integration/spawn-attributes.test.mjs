@@ -3,6 +3,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import wabtInit from 'wabt';
 import { createNodeKernel } from '../../dist/node.js';
 import { setTestSyscallHook } from '../../dist/testing.js';
 
@@ -241,6 +242,38 @@ test('an attribute spawn searches its supplied PATH from the action cwd, even fo
   assert.deepEqual(await run(1, '', 'true'), { status: 0, stdout: 'cwd\n', stderr: '' });
   assert.deepEqual(await run(1, 'bin', 'path-only'), { status: 0, stdout: 'found\n', stderr: '' });
   assert.deepEqual(await run(0, 'bin', 'path-only'), { status: 44, stdout: '', stderr: '' });
+});
+
+test('device open actions keep access separate from append, truncate and nonblock', async () => {
+  const r = await kernel.run(['/tmp/spawnattrs.wasm', 'device-flags']);
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('a truncating open action uses the writable detached inode, not its replacement', async () => {
+  const r = await kernel.run(['/tmp/spawnattrs.wasm', 'truncated'], { cwd: '/tmp' });
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('a SETSID open action can claim an unowned pty for the new session', async () => {
+  const wabt = await wabtInit();
+  const mod = wabt.parseWat(
+    'stage.wat',
+    `(module (import "test" "run" (func $run (result i32))) (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) (memory (export "memory") 1) (func (export "_start") (call $exit (call $run))))`
+  );
+  await kernel.writeFile('/node_modules/pty-stage/main.wasm', mod.toBinary({}).buffer);
+  mod.destroy();
+  await kernel.writeFile(
+    '/node_modules/pty-stage/package.json',
+    JSON.stringify({
+      slicc: { abi: 'wasi', commands: { 'pty-stage': { wasm: 'main.wasm', imports: 'host.mjs' } } },
+    })
+  );
+  await kernel.writeFile(
+    '/node_modules/pty-stage/host.mjs',
+    `export function createImports(ctx){return {test:{run(){const fd=ctx.syscall({op:'pty-open'});try{const n=ctx.syscall({op:'pty-number',fd});ctx.syscall({op:'pty-lock',fd,lock:false});const child=ctx.spawn({argv:['/tmp/spawnattrs.wasm','session-slave','/dev/pts/'+n]});return ctx.wait(child.pid).status;}finally{ctx.syscall({op:'fd-close',fd});}}}};}`
+  );
+  const r = await kernel.run(['pty-stage']);
+  assert.equal(r.status, 0, r.stderr);
 });
 
 test('a spawn /dev/tty open succeeds on the parent terminal but fails after SETSID', async () => {
