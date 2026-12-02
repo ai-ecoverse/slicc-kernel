@@ -469,7 +469,13 @@ export class OpfsFs implements KernelFs {
                 .map(removedDirectory)
                 .filter((st: FsStat | undefined) => st?.directoryPath?.startsWith(path + '/'))
             : [];
-          remote?.emit({ paths: [], trees: [path], removed, descendants });
+          remote?.emit({
+            paths: [],
+            trees: [path],
+            removed,
+            descendants,
+            ...(typeof data.parentId === 'string' && { parentId: data.parentId }),
+          });
           return;
         }
         const { paths, trees, outside } = noticeOf(data);
@@ -1952,6 +1958,11 @@ export class OpfsFs implements KernelFs {
     return [root, ...stats.filter((st): st is FsStat => st !== undefined)];
   }
 
+  private async removalParentId(path: string): Promise<string | undefined> {
+    const parent = await this.lstat(parentOf(path));
+    return parent.isDirectory ? `${parent.dev ?? 0}:${parent.ino}` : undefined;
+  }
+
   private async removePhysical(path: string, recursive: boolean): Promise<void> {
     const [dir, name] = await this.parent(path);
     await this.inDir(dir, (parent) =>
@@ -1976,6 +1987,7 @@ export class OpfsFs implements KernelFs {
     if (options.file && found.handle?.kind === 'directory') throw fsError('EISDIR', path);
     this.refuse(found.path, true);
     const [removed, ...descendants] = await this.removalStats(found, options.recursive === true);
+    const parentId = removed && (await this.removalParentId(found.path));
     if (found.handle) {
       try {
         await this.removePhysical(found.path, options.recursive === true);
@@ -2002,7 +2014,7 @@ export class OpfsFs implements KernelFs {
       [found.path],
       found.handle?.kind === 'directory' ? vacatedAt(found.path) : undefined
     );
-    if (removed) this.channel?.postMessage({ removed, descendants });
+    if (removed) this.channel?.postMessage({ removed, descendants, parentId });
     this.touch(Date.now(), parentOf(found.path));
   }
 

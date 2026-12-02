@@ -88,6 +88,7 @@ import { createSocketKernel } from './process-sockets.ts';
 import { type ProcFs, useProcfs } from './procfs.ts';
 import { credAbi, type Owner, ownByCaller } from './realm-user.ts';
 import { type SysFs, useSysfs } from './sysfs.ts';
+import { wasiErrno } from './wasi-errno.ts';
 
 function ownBytes(bytes: Uint8Array): Uint8Array {
   if (bytes.constructor === Uint8Array) return bytes;
@@ -750,8 +751,15 @@ function heldIn(fs: unknown, init: WasmProcessInitMsg, transport: SyncSabTranspo
     return r.ok && r.kind === 'json' ? r.json : {};
   };
   const check = () => ask({ op: 'cwd-check' }) as CwdAnswer;
+  const Fs = fs as ProcessFs & HeldCwdFs;
+  Fs.sliccCwdParent = () => {
+    const reply = transport.call({ op: 'cwd-parent' }, Number.POSITIVE_INFINITY, 'cwd-parent');
+    if (!reply.ok || reply.kind !== 'json' || !reply.json)
+      throw new Fs.ErrnoError(wasiErrno(reply.ok ? 'ENOENT' : reply.errno));
+    return reply.json as { root: string; id: string };
+  };
   holdingCwd(
-    fs as HeldCwdFs,
+    Fs,
     new HeldCwd(init.held.sab, init.held.slot, check, init.held),
     (path) => ask({ op: 'cwd-chdir', path }) as HeldCwdReply
   );
