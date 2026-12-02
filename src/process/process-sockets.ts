@@ -130,6 +130,7 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
   const install = (k: number, nonblock: boolean, cloexec = false): number => {
     let stream: ProcessStream;
     try {
+      if (nonblock) sys.setStatusFlags?.(k, O_NONBLOCK);
       stream = streams.socketStream(O_RDWR | (nonblock ? O_NONBLOCK : 0));
     } catch (e) {
       sys.close(k);
@@ -170,7 +171,7 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
         const req = {
           op: 'sock-accept' as const,
           fd: listener.sliccKernelFd,
-          nonblock: (listener.flags & O_NONBLOCK) !== 0,
+          nonblock: false,
         };
         const got = json(req) as {
           fd: number;
@@ -181,12 +182,11 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
     connect: (fd, addr) =>
       guard(() => {
         const stream = socketAt(fd);
-        const nonblock = (stream.flags & O_NONBLOCK) !== 0;
         return done({
           op: 'sock-connect',
           fd: stream.sliccKernelFd,
           addr: resolved(Fs, addr),
-          nonblock,
+          nonblock: false,
         });
       }),
     shutdown: (fd, how) => guard(() => done({ op: 'sock-shutdown', fd: kfd(fd), how })),
@@ -200,7 +200,7 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
     send: (fd, bytes, flags) =>
       guard(() => {
         const stream = socketAt(fd);
-        const nonblock = flags.dontwait === true || (stream.flags & O_NONBLOCK) !== 0;
+        const nonblock = flags.dontwait === true;
         try {
           return sys.write(stream.sliccKernelFd, bytes, { nonblock });
         } catch (e) {
@@ -213,7 +213,7 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
     recv: (fd, max, flags) =>
       guard(() => {
         const stream = socketAt(fd);
-        const nonblock = flags.dontwait === true || (stream.flags & O_NONBLOCK) !== 0;
+        const nonblock = flags.dontwait === true;
         return sys.read(stream.sliccKernelFd, max, { nonblock, peek: flags.peek === true });
       }),
   };

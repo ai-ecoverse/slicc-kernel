@@ -135,6 +135,21 @@ for (const emscripten of ['kernel', 'glue']) {
   });
 }
 
+test('glue bash honours read -t on a reopened process-substitution pipe', {
+  timeout: 60000,
+}, async (t) => {
+  const kernel = await createNodeKernel();
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasm-bash');
+  await install(kernel, 'wasm-coreutils');
+  const result = await kernel.run([
+    'bash',
+    '-c',
+    'read -t 0.3 x < <(sleep 2; echo late); echo "$?:$x"',
+  ]);
+  assert.deepEqual(result, { status: 0, stdout: '142:\n', stderr: '' });
+});
+
 test('JS reopens its pipe stdin read/write', { timeout: 60000 }, async (t) => {
   const kernel = await createNodeKernel({ users: 'enforce' });
   t.after(() => kernel.terminate());

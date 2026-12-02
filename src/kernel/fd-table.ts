@@ -89,6 +89,7 @@ export interface PollState {
 }
 
 export const PATH_ONLY = 0o10000000;
+export const STATUS_FLAGS = 0o2000 | 0o4000;
 
 export interface KernelFile {
   pathOnly?: true;
@@ -172,6 +173,7 @@ export function pollFile(file: KernelFile): PollState {
 export type ReopenFile = (source: OpenFile) => Promise<OpenFile | undefined>;
 
 export class OpenFile {
+  statusFlags?: number;
   private refs = 1;
 
   private closers: Set<() => void> | undefined;
@@ -395,8 +397,6 @@ export class FdTable {
   private fds = new Map<number, OpenFile>();
   private readonly cloexec = new Set<number>();
 
-  private readonly status = new Map<number, number>();
-
   preopened(path: string, id: string): boolean {
     for (const open of this.fds.values()) {
       const m = open.file.heldMeta;
@@ -443,12 +443,12 @@ export class FdTable {
   }
 
   setStatusFlags(fd: number, flags: number): void {
-    this.get(fd);
-    this.status.set(fd, flags);
+    const open = this.get(fd);
+    open.statusFlags = ((open.statusFlags ?? 0) & ~STATUS_FLAGS) | (flags & STATUS_FLAGS);
   }
 
   statusFlags(fd: number): number | undefined {
-    return this.status.get(fd);
+    return this.get(fd).statusFlags;
   }
 
   install(file: OpenFile, min = 0): number {
@@ -470,7 +470,6 @@ export class FdTable {
     const previous = this.fds.get(fd);
     this.fds.set(fd, file);
     this.cloexec.delete(fd);
-    this.status.delete(fd);
     void Promise.resolve(previous?.release()).catch(() => undefined);
   }
 
@@ -482,7 +481,6 @@ export class FdTable {
     const previous = this.fds.get(fd);
     this.fds.set(fd, file);
     this.cloexec.delete(fd);
-    this.status.delete(fd);
     await Promise.resolve(previous?.release()).catch(() => undefined);
   }
 
@@ -524,7 +522,6 @@ export class FdTable {
     const file = this.get(fd);
     this.fds.delete(fd);
     this.cloexec.delete(fd);
-    this.status.delete(fd);
     return file;
   }
 
@@ -536,7 +533,6 @@ export class FdTable {
     const child = new FdTable();
     for (const [fd, file] of this.fds) child.fds.set(fd, file.retain());
     for (const fd of this.cloexec) child.cloexec.add(fd);
-    for (const [fd, flags] of this.status) child.status.set(fd, flags);
     return child;
   }
 
@@ -550,7 +546,6 @@ export class FdTable {
     const files = [...this.fds.values()];
     this.fds.clear();
     this.cloexec.clear();
-    this.status.clear();
     this.handles?.clear();
     await Promise.allSettled(files.map((file) => Promise.resolve().then(() => file.release())));
   }
