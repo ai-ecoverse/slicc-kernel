@@ -621,7 +621,7 @@ class DriverState {
           throw err;
         });
     const pending = !st && this.drafts.get(at)?.created === true;
-    if ((st || pending) && flags.exclusive) throw fsError('EEXIST', path);
+    if ((st || pending) && (flags.exclusive || flags.newEntry)) throw fsError('EEXIST', path);
     if (st?.isDirectory && flags.write) throw fsError('EISDIR', path);
     if (!st && !pending && !flags.create) throw fsError('ENOENT', path);
     if (flags.write || flags.truncate || (!st && !pending)) await this.refuseBelow(at, path);
@@ -776,6 +776,7 @@ export function workspaceDriver(
     serial(() => work().finally(() => state.forgetDirs()));
   let served: ServedFilesystem | undefined;
   const capabilities: DriverCapabilities = {
+    deferredCreate: true,
     symlinks: true,
     chmod: true,
     ranges: true,

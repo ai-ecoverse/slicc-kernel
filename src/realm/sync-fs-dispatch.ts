@@ -174,6 +174,17 @@ function ownerFor(entry: SyncFsTokenEntry, mode?: number): NewOwner | undefined 
   return ownerOf(cred, mode === undefined ? undefined : mode & ~(entry.umask?.() ?? 0o022));
 }
 
+function createOwner(entry: SyncFsTokenEntry, req: SyncFsRequest): NewOwner {
+  const mode = (req.mode ?? 0o666) & 0o7777;
+  const owner = ownerFor(entry, mode) ?? {
+    uid: 0,
+    gid: 0,
+    mode: mode & ~(entry.umask?.() ?? 0o022),
+  };
+  if (req.op === 'mkfifo') return { ...owner, fifo: true };
+  return req.exclusive === false ? { ...owner, plainCreate: true } : owner;
+}
+
 function writeOwner(entry: SyncFsTokenEntry, req: SyncFsRequest): NewOwner | undefined {
   const owner = ownerFor(entry, 0o666);
   if (req.handle === undefined || req.mode !== 1) return owner;
@@ -331,13 +342,7 @@ async function run(
       return copyOp(entry, path, req);
     case 'mkfifo':
     case 'create': {
-      const mode = (req.mode ?? 0o666) & 0o7777;
-      const owner = ownerFor(entry, mode) ?? {
-        uid: 0,
-        gid: 0,
-        mode: mode & ~(entry.umask?.() ?? 0o022),
-      };
-      await createExclusive(fs, path, req.op === 'mkfifo' ? { ...owner, fifo: true } : owner);
+      await createExclusive(fs, path, createOwner(entry, req));
       if (req.op === 'create' && req.opening) entry.created?.add(path);
       entry.fresh?.(path);
       return done;

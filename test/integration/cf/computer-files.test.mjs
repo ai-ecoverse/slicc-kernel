@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { after, before, describe, it } from 'node:test';
 import { computerWith, run, workspaceDriver } from './computer-harness.mjs';
 
@@ -186,8 +187,7 @@ describe('closed files committed behind the run', () => {
         if (key !== 'writeFile' && key !== 'rm') return value.bind(target);
         return async (path, ...rest) => {
           const done = await value.call(target, path, ...rest);
-          const op = key === 'writeFile' && rest[1]?.exclusive ? 'claim' : key;
-          writes.push(`${op} ${path}`);
+          writes.push(`${key} ${path}`);
           return done;
         };
       },
@@ -201,7 +201,7 @@ describe('closed files committed behind the run', () => {
   });
   after(() => computer.close());
 
-  it('lands every file before the result without committing a removed temporary file’s buffered contents', async () => {
+  it('lands every file before the result, and a removed temporary file never', async () => {
     writes.length = 0;
     const result = await run(
       ws,
@@ -213,9 +213,31 @@ describe('closed files committed behind the run', () => {
       assert.equal(await ws.fs.readFile(`${MOUNT}/wb/f${i}`, 'utf8'), `${i}\n`);
     await assert.rejects(ws.fs.lstat(`${MOUNT}/wb/tmp`), { code: 'ENOENT' });
     await assert.rejects(ws.fs.lstat(`${MOUNT}/wb/d`), { code: 'ENOENT' });
-    const tmp = `${MOUNT}/wb/tmp`;
-    const changes = writes.filter((entry) => entry.endsWith(` ${tmp}`));
-    if (changes.length) assert.deepEqual(changes, [`claim ${tmp}`, `rm ${tmp}`]);
+    assert.ok(!writes.some((entry) => entry.endsWith('/wb/tmp')), writes.join('\n'));
+    for (const i of [1, 2, 3])
+      assert.equal(writes.filter((entry) => entry === `writeFile ${MOUNT}/wb/f${i}`).length, 1);
+  });
+
+  it('a WASI create commits once unless O_EXCL requests an immediate claim', async () => {
+    const fixture = new URL('../fixtures/excltest/', import.meta.url);
+    for (const file of ['package.json', 'bin/excltest.wasm']) {
+      await computer.kernel.writeFile(
+        `/node_modules/excltest/${file}`,
+        await readFile(new URL(file, fixture))
+      );
+    }
+    for (const [how, count] of [
+      ['trunc', 1],
+      ['excl', 2],
+    ]) {
+      const dir = `${MOUNT}/wasi-${how}`;
+      await ws.fs.mkdir(dir, { recursive: true });
+      writes.length = 0;
+      const result = await run(ws, `excltest create ${dir} 1 ${how}`);
+      assert.equal(result.exitCode, 0, result.stderr);
+      assert.equal(await ws.fs.readFile(`${dir}/f0`, 'utf8'), 'x');
+      assert.equal(writes.filter((entry) => entry === `writeFile ${dir}/f0`).length, count);
+    }
   });
 
   for (const competing of [false, true]) {
@@ -285,6 +307,24 @@ describe('closed files committed behind the run', () => {
     });
   }
 
+  it('publishes an ordinary create as an overwrite if another Workspace writer creates the name before flush', async () => {
+    const fs = ws.fs;
+    const path = '/plain-race';
+    const driver = workspaceDriver(fs, { writeBehind: { idleMs: 60_000, maxMs: 60_000 } });
+    const fh = await driver.open(path, {
+      write: true,
+      create: true,
+      truncate: true,
+      exclusive: false,
+    });
+    await driver.write(fh, 0, new TextEncoder().encode('buffered'));
+    await driver.release(fh);
+    await assert.rejects(fs.lstat(path), { code: 'ENOENT' });
+    await fs.writeFile(path, 'competing');
+    await driver.flush();
+    assert.equal(await fs.readFile(path, 'utf8'), 'buffered');
+  });
+
   it('discards a closed draft only after an exclusive create replaces the deleted file', async () => {
     const fs = ws.fs;
     const driver = workspaceDriver(fs, { writeBehind: { idleMs: 60_000, maxMs: 60_000 } });
@@ -333,10 +373,9 @@ describe('closed files committed behind the run', () => {
       assert.equal(result.exitCode, 0);
       const deadline = Date.now() + 5000;
       let text;
-      while (Date.now() < deadline && (text === undefined || text === '')) {
+      while (Date.now() < deadline && text === undefined) {
         text = await fs.readFile(`${MOUNT}/wb/late.txt`, 'utf8').catch(() => undefined);
-        if (text === undefined || text === '')
-          await new Promise((resolve) => setTimeout(resolve, 50));
+        if (text === undefined) await new Promise((resolve) => setTimeout(resolve, 50));
       }
       assert.equal(text, 'late\n');
     } finally {

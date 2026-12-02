@@ -469,9 +469,9 @@ export function createSyncFsSabBridge(
     copy: (from, to, mode, exclusive) => {
       run({ op: 'copy', path: from, arg2: to, mode, ...(exclusive ? { exclusive } : {}) }, to);
     },
-    create: (path, mode, opening) => {
+    create: (path, mode, opening, exclusive = true) => {
       const flags = { ...(mode !== undefined ? { mode } : {}), ...(opening ? { opening } : {}) };
-      const r = run({ op: 'create', path, ...flags, identity: true }, path);
+      const r = run({ op: 'create', path, ...flags, exclusive, identity: true }, path);
       if (!r.ok || r.kind !== 'json') return undefined;
       const st = parseSyncFsStat(r.json);
       if (!st) return undefined;

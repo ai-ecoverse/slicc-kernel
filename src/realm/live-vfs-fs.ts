@@ -969,9 +969,10 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       if (Fs.isDir(mode)) {
         call(() => bridge.mkdir(path, perm));
       } else if (Fs.isFile(mode)) {
+        const exclusive = opening.get(h.Fs);
         call(() =>
           bridge.create
-            ? bridge.create(path, perm, (opening.get(h.Fs) as number) > 0)
+            ? bridge.create(path, perm, exclusive !== undefined, exclusive)
             : bridge.writeFile(path, new Uint8Array(0))
         );
       } else if ((mode & S_IFMT) === S_IFIFO && bridge.mkfifo) {
@@ -1282,18 +1283,20 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
   };
 }
 
-const opening = new WeakMap<LiveFsApi, number>();
+const opening = new WeakMap<LiveFsApi, boolean | undefined>();
+const O_EXCL = 0o200;
 
-function countOpens(Fs: LiveFsApi): void {
+function trackOpenFlags(Fs: LiveFsApi): void {
   const { open } = Fs;
   if (typeof open !== 'function' || opening.has(Fs)) return;
-  opening.set(Fs, 0);
+  opening.set(Fs, undefined);
   Fs.open = function (this: unknown, ...args: unknown[]) {
-    opening.set(Fs, (opening.get(Fs) ?? 0) + 1);
+    const previous = opening.get(Fs);
+    opening.set(Fs, (Number(args[1]) & O_EXCL) !== 0);
     try {
       return open.apply(this, args);
     } finally {
-      opening.set(Fs, (opening.get(Fs) ?? 1) - 1);
+      opening.set(Fs, previous);
     }
   };
 }
@@ -1302,7 +1305,7 @@ export function createLiveVfsPlugin(Fs: LiveFsApi): LiveVfsPlugin {
   const mounts = new Set<LiveFsMount>();
   const ops: LiveOpsTables = {};
   const h = createHelpers(Fs, ops);
-  countOpens(Fs);
+  trackOpenFlags(Fs);
   const doTruncate = Fs.doTruncate?.bind(Fs);
   if (doTruncate) {
     Fs.doTruncate = (stream, node, size) => {

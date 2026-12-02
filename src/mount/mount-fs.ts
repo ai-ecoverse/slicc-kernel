@@ -1473,6 +1473,7 @@ class MountFs implements KernelFs {
     this.writable(mount, real);
     if (owner?.fifo) return this.mkfifo(found, real, owner);
     const made = await this.driverOwner(found, real, owner, false);
+    const defer = owner?.plainCreate === true && mount.caps.deferredCreate === true;
     await this.table.commit(real);
     this.table.forget(mount, real);
     try {
@@ -1481,7 +1482,8 @@ class MountFs implements KernelFs {
         path: rel,
         write: true,
         create: true,
-        exclusive: true,
+        exclusive: !defer,
+        ...(defer ? { newEntry: true as const } : {}),
         truncate: false,
         ...made,
       });

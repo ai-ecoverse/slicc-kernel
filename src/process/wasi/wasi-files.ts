@@ -1090,10 +1090,10 @@ export function cachingBridge(
     ...(bridge.pinned ? { pinned: (handle: number) => pinnedIo(bridge, handle, rewriting) } : {}),
     ...(bridge.create
       ? {
-          create: (p: string, mode?: number, opening?: boolean) =>
+          create: (p: string, mode?: number, opening?: boolean, exclusive?: boolean) =>
             kept(
               p,
-              mutating(() => bridge.create?.(p, mode, opening), ...entry(p))
+              mutating(() => bridge.create?.(p, mode, opening, exclusive), ...entry(p))
             ),
         }
       : {}),

@@ -1502,8 +1502,8 @@ export class WasiFds {
 
   private made: { st: SyncFsBridgeStat; seen: number | undefined } | undefined;
 
-  private creating(path: string, mode?: number): void {
-    const st = this.fs.create?.(path, mode, true);
+  private creating(path: string, mode?: number, exclusive = true): void {
+    const st = this.fs.create?.(path, mode, true, exclusive);
     this.made = st ? { st, seen: st.seen } : undefined;
     this.created = true;
   }
@@ -1526,7 +1526,7 @@ export class WasiFds {
       return true;
     }
     try {
-      this.creating(path, mode);
+      this.creating(path, mode, (oflags & OFLAGS.EXCL) !== 0);
       return true;
     } catch (err) {
       if (oflags & OFLAGS.EXCL || (err as { code?: string }).code !== 'EEXIST') throw err;
