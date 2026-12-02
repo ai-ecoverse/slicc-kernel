@@ -29,7 +29,7 @@ for (const [mode, options] of [
       const got = await k.run(['fdtail', 'umask'], { cwd: '/tmp' });
       assert.equal(got.status, 0, got.stderr);
       assert.ok(calls >= 2);
-      assert.equal(got.stdout, '666 777 666\n');
+      assert.equal(got.stdout, '666 777 666\n600 640 600 750 640\n');
     });
 }
 

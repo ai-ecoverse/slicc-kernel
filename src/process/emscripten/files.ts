@@ -540,7 +540,7 @@ function readOnlyCreate(
   if (exists && flags & O_EXCL) throw new EmError(EM.EXIST);
   if (!exists) {
     try {
-      if (fs.create) fs.create(path, fs.owners ? mode : undefined, false);
+      if (fs.create) fs.create(path, mode, false);
       else fs.writeFile(path, new Uint8Array(0));
     } catch (err) {
       if ((err as { code?: unknown }).code !== 'EEXIST' || flags & O_EXCL) throw err;
@@ -1209,7 +1209,7 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
       if (type === S_IFIFO && fs.mkfifo) return void fs.mkfifo(path, perm);
       if (type === S_IFREG) {
         if (fs.exists(path)) throw new EmError(EM.EXIST);
-        if (fs.create) fs.create(path, fs.owners ? perm : undefined);
+        if (fs.create) fs.create(path, perm);
         else fs.writeFile(path, new Uint8Array(0));
         return;
       }
