@@ -632,6 +632,7 @@ const DYING: SyncFsResult = { ok: false, errno: 'EINTR', message: 'the process i
 const HOSTS_ONLY = new Resolver({ routes: new Routes() });
 
 export interface WasmProcessOptions {
+  perCallNonblock?: boolean;
   ignored?: number;
 
   cwdCheck?: () => Promise<CwdAnswer>;
@@ -2031,7 +2032,10 @@ export class WasmProcess {
   }
 
   private nonblocking(fd: number, requested?: boolean): boolean {
-    return ((this.fds.statusFlags(fd) ?? 0) & O_NONBLOCK) !== 0 || requested === true;
+    return (
+      requested === true ||
+      (!this.options.perCallNonblock && ((this.fds.statusFlags(fd) ?? 0) & O_NONBLOCK) !== 0)
+    );
   }
 
   private async fdSyscall(req: FdSyscall, cancelled: AbortSignal): Promise<SyncFsResult> {
@@ -2080,8 +2084,11 @@ export class WasmProcess {
           kind: 'json',
           json: this.fds.install(pathReference(req.path, req.stat), 3),
         };
-      case 'fd-open-vfs':
-        return { ok: true, kind: 'json', json: await this.openVfs(req, cancelled) };
+      case 'fd-open-vfs': {
+        const fd = await this.openVfs(req, cancelled);
+        this.fds.setStatusFlags(fd, req.flags);
+        return { ok: true, kind: 'json', json: fd };
+      }
       case 'fd-info':
         return { ok: true, kind: 'json', json: this.fdInfo(req.fd) };
       case 'fd-list':

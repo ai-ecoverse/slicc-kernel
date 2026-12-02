@@ -30,9 +30,7 @@ export interface CaptureControl {
   ended(): void;
 }
 
-export type InheritedSlot =
-  | { fd: number; kernel: number; flags?: number }
-  | ({ fd: number } & DeviceMeta);
+export type InheritedSlot = { fd: number; kernel: number } | ({ fd: number } & DeviceMeta);
 
 export interface ChildSpawnRequest {
   file: string;
@@ -273,7 +271,6 @@ export class ChildTable {
           continue;
         }
         fds.installAt(slot.fd, source.get(slot.kernel).retain());
-        if (slot.flags !== undefined) fds.setStatusFlags(slot.fd, slot.flags);
       }
     } catch (e) {
       await fds.closeAll();

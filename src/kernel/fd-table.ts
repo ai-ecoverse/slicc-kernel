@@ -89,6 +89,7 @@ export interface PollState {
 }
 
 export const PATH_ONLY = 0o10000000;
+export const STATUS_FLAGS = 0o2000 | 0o4000;
 
 export interface KernelFile {
   pathOnly?: true;
@@ -447,7 +448,8 @@ export class FdTable {
   }
 
   setStatusFlags(fd: number, flags: number): void {
-    this.get(fd).statusFlags = flags;
+    const open = this.get(fd);
+    open.statusFlags = ((open.statusFlags ?? 0) & ~STATUS_FLAGS) | (flags & STATUS_FLAGS);
   }
 
   statusFlags(fd: number): number | undefined {

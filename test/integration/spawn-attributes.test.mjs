@@ -4,6 +4,7 @@ import { join, relative } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { setTestSyscallHook } from '../../dist/testing.js';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 const report = [
@@ -84,6 +85,95 @@ test('a spawned child inherits O_NONBLOCK through a duplicated pipe, and clearin
     stdout: 'nonblock shared\n'.repeat(2),
     stderr: '',
   });
+});
+
+async function python(lines) {
+  const got = await kernel.run([
+    'python3',
+    '-c',
+    ['import os, socket, subprocess, sys', ...lines].join('\n'),
+  ]);
+  assert.equal(got.status, 0, got.stderr);
+  return got.stdout;
+}
+
+test('glue bash can clear the nonblocking stdin set by a WASIX child', async () => {
+  const script = [
+    `with os.fdopen(r,'rb') as stdin:`,
+    `    subprocess.run(['/usr/bin/bash','-c', 'python3 -c "import os; os.set_blocking(0, False)"; exec /usr/bin/bash'], stdin=stdin, check=True)`,
+  ];
+  const out = await python([
+    'r,w=os.pipe()',
+    `os.write(w,b'python3 -c "import os; print(os.get_blocking(0))"\\n'); os.close(w)`,
+    ...script,
+  ]);
+  assert.equal(out, 'True\n');
+});
+
+test('a WASIX pipe write end stays writable in glue bash after F_SETFL', async () => {
+  const out = await python([
+    'r,w=os.pipe()',
+    'os.set_blocking(w,False)',
+    `p=os.posix_spawn('/usr/bin/bash',['bash','-c','echo pipe-ok >&4'],dict(os.environ),file_actions=[(os.POSIX_SPAWN_DUP2,w,4)])`,
+    'os.close(w)',
+    'assert os.waitpid(p,0)[1] == 0',
+    'sys.stdout.buffer.write(os.read(r,64))',
+  ]);
+  assert.equal(out, 'pipe-ok\n');
+});
+
+test('spawning from glue does not overwrite a shared socket flag changed by a WASIX child', async () => {
+  const out = await python([
+    'a,b=socket.socketpair()',
+    `shell='python3 -c "import os; os.set_blocking(90,False)" && /usr/bin/true && echo socket-ok'`,
+    `p=os.posix_spawn('/usr/bin/bash',['bash','-c',shell],dict(os.environ),file_actions=[(os.POSIX_SPAWN_DUP2,a.fileno(),90)])`,
+    'assert os.waitpid(p,0)[1] == 0',
+    'print(os.get_blocking(a.fileno()))',
+  ]);
+  assert.equal(out, 'socket-ok\nFalse\n');
+});
+
+test('a JS reader still waits when its inherited stdin description is nonblocking', {
+  timeout: 60_000,
+}, async (t) => {
+  await kernel.writeFile(
+    '/node_modules/js-reader/package.json',
+    JSON.stringify({
+      name: 'js-reader',
+      slicc: { commands: { 'js-reader': { abi: 'js', module: 'main.mjs' } } },
+    })
+  );
+  await kernel.writeFile(
+    '/node_modules/js-reader/main.mjs',
+    'export default async function main(ctx) { const data=await ctx.read(0,1); await ctx.write(1,new TextDecoder().decode(data)); }'
+  );
+  const waiting = Promise.withResolvers();
+  setTestSyscallHook(({ op, onBlock }) => {
+    if (op === 'fd-read') onBlock(waiting.resolve);
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  const program = [
+    'import os,time',
+    'r,w=os.pipe()',
+    'os.set_blocking(r,False)',
+    "p=os.posix_spawn('/usr/bin/js-reader',['js-reader'],dict(os.environ),file_actions=[(os.POSIX_SPAWN_DUP2,r,0)])",
+    "while not os.path.exists('/tmp/release-js-reader'):",
+    "    assert os.waitpid(p,os.WNOHANG)[0] == 0, 'reader exited before blocking'",
+    '    time.sleep(0.01)',
+    "os.write(w,b'x'); os.close(w)",
+    'assert os.waitpid(p,0)[1] == 0',
+    'assert not os.get_blocking(r)',
+  ].join('\n');
+  const running = kernel.run(['python3', '-c', program]);
+  try {
+    await Promise.race([
+      waiting.promise,
+      running.then((r) => assert.fail('reader exited before blocking: ' + JSON.stringify(r))),
+    ]);
+  } finally {
+    await kernel.writeFile('/tmp/release-js-reader', '');
+  }
+  assert.deepEqual(await running, { status: 0, stdout: 'x', stderr: '' });
 });
 
 for (const mode of ['spawn', 'exec']) {
