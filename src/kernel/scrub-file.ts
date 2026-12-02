@@ -143,6 +143,7 @@ export function scrubbed(inner: OpenFile, scrubber: Scrubber, idleMs = SCRUB_IDL
       ...bound(file, 'read'),
       ...bound(file, 'peek'),
       ...bound(file, 'stat'),
+      ...bound(file, 'metadataRef'),
       poll: () => {
         const state = pollFile(file);
         return quiet() ? state : { ...state, writable: false };

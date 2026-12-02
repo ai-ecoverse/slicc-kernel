@@ -12,6 +12,7 @@ import { inodeOf, normalizePath, resolvePath } from '../fs/types.ts';
 import { parentOf } from '../fs/walk.ts';
 import type { Cred } from '../kernel/cred.ts';
 import { wasiErrno } from '../process/wasi-errno.ts';
+import { EMSCRIPTEN_FIXED_DIRS } from './emscripten-mounts.ts';
 import {
   type DirectoryAlias,
   type DirectoryLease,
@@ -1497,9 +1498,15 @@ export function invalidateLiveVfs(Fs: LiveFsApi, plugin: LiveVfsPlugin): void {
 }
 
 export interface LiveMountFsApi extends LiveFsApi {
+  rmdir?(path: string): void;
+  unmount?(path: string): void;
+  destroyNode?(node: LiveFsNode): void;
   root?: MemfsRoot;
   rename?(from: string, to: string): void;
-  lookupPath?(path: string, opts?: { follow?: boolean; parent?: boolean }): { node: object };
+  lookupPath?(
+    path: string,
+    opts?: { follow?: boolean; parent?: boolean; follow_mount?: boolean }
+  ): { node: object };
   cwd?(): string;
   sliccRename?: true;
   sliccCreateParent?: true;
@@ -1557,6 +1564,27 @@ export function mountLiveVfsDirs(
   return { plugin, mounted };
 }
 
+function removableMounts(Fs: LiveMountFsApi, plugin: LiveVfsPlugin, root: MemfsRoot): void {
+  const { rmdir, unmount, destroyNode, lookupPath } = Fs;
+  if (!rmdir || !unmount || !destroyNode || !lookupPath) return;
+  Fs.rmdir = (path) => {
+    const node = lookupPath.call(Fs, path, { follow_mount: false }).node as LiveFsNode;
+    const mounted = node.mounted as LiveFsMount | undefined;
+    if (
+      node.parent !== root ||
+      !mounted ||
+      !plugin.mounts.has(mounted) ||
+      EMSCRIPTEN_FIXED_DIRS.includes(mounted.mountpoint)
+    )
+      return rmdir.call(Fs, path);
+    plugin.node_ops.rmdir(root, node.name);
+    unmount.call(Fs, mounted.mountpoint);
+    plugin.mounts.delete(mounted);
+    delete root.contents?.[node.name];
+    destroyNode.call(Fs, node);
+  };
+}
+
 type MemfsRoot = LiveFsNode & { contents?: Record<string, unknown>; memfs?: LiveNodeOps };
 
 export function liveRoot(Fs: LiveMountFsApi, bridge: SyncFsPosixBridge): void {
@@ -1576,6 +1604,7 @@ export function liveRoot(Fs: LiveMountFsApi, bridge: SyncFsPosixBridge): void {
   const memfs = root.memfs ?? root.node_ops;
   const live = plugin.node_ops;
   root.memfs = memfs;
+  removableMounts(Fs, plugin, root);
   const own = (name: string) => Object.hasOwn(root.contents ?? {}, name);
   root.node_ops = {
     ...memfs,

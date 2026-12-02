@@ -506,6 +506,7 @@ export class VfsNode {
   }
 
   private markDirty(): void {
+    if (this.orphaned) this.clock.mtimeMs = this.clock.ctimeMs = Date.now();
     this.dirty = true;
     this.recount();
     if (!this.orphaned) this.onDirty?.();
@@ -1235,6 +1236,16 @@ function description(
 
   const open: OpenFile = new OpenFile({
     ...(opts.flags & PATH_ONLY ? { pathOnly: true } : {}),
+    metadataRef() {
+      if (nodes) node.opens++;
+      return description(
+        node,
+        nodes,
+        { path: node.path, flags: PATH_ONLY, position: 0 },
+        false,
+        false
+      );
+    },
     reopen(flags) {
       if (!node.orphaned) return undefined;
       if ((flags & (O_ACCMODE | O_TRUNC)) !== 0 || !readable) throw new KernelError('EACCES');
