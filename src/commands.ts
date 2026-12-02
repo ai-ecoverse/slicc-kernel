@@ -6,6 +6,7 @@ export type Abi = 'emscripten' | 'wasi' | 'js';
 
 export interface Command {
   manifests?: readonly string[];
+  envPaths?: readonly string[];
   name: string;
   abi: Abi;
   glue: string;
@@ -223,14 +224,21 @@ export function commandsOf(pkg: string, manifest: Manifest): Command[] {
   return out;
 }
 
-async function withPackagePaths(fs: KernelFs, pkg: string, command: Command): Promise<Command> {
+async function withPackagePaths(
+  fs: KernelFs,
+  pkg: string,
+  command: Command,
+  provenance: boolean
+): Promise<Command> {
   if (!command.env) return command;
   const env: Record<string, string> = {};
+  const envPaths = new Set<string>();
   for (const [key, value] of Object.entries(command.env)) {
     const path = !value.startsWith('/') && value.includes('/') && inside(pkg, value);
+    if (path && provenance) envPaths.add(path);
     env[key] = path && (await fs.exists(path)) ? path : value;
   }
-  return { ...command, env };
+  return { ...command, env, ...(envPaths.size ? { envPaths: [...envPaths] } : {}) };
 }
 
 async function packages(fs: KernelFs, modules: string): Promise<string[]> {
@@ -483,7 +491,7 @@ export async function scanCommands(
   );
   const take = async (tier: Provided[]) => {
     for (const [name, { pkg, command }] of winners(tier)) {
-      if (!found.has(name)) found.set(name, await withPackagePaths(fs, pkg, command));
+      if (!found.has(name)) found.set(name, await withPackagePaths(fs, pkg, command, provenance));
     }
   };
   const dependencies: Provided[][] = [];
