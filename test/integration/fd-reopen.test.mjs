@@ -20,7 +20,7 @@ test('a sealed guest writing a token across stdout and its reopened pipe emits o
   for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
   const path = '/usr/bin/bash';
   const code =
-    'test "${#TOKEN}" = 13 || exit 7; exec 7>/dev/stdout; printf %s "${TOKEN:0:8}"; printf %s "${TOKEN:8}" >&7';
+    'test "${#TOKEN}" = 13 || exit 7; exec 7>/proc/self/fd/1; printf %s "${TOKEN:0:8}"; printf %s "${TOKEN:8}" >&7';
   const request = JSON.stringify({
     v: 1,
     op: 'materialize',
