@@ -3,12 +3,20 @@ import { normalizePath } from '../fs/types.ts';
 import { joinName } from '../fs/walk.ts';
 import { descriptorPath } from '../process/fd-path.ts';
 import { wasiErrno } from '../process/wasi-errno.ts';
-import type { LiveFsApi, LiveFsNode } from './live-vfs-fs.ts';
-import { type DirectoryRoute, directoryBasis, type SyncFsPosixBridge } from './sync-fs-wire.ts';
+import { type LiveFsApi, type LiveFsNode, liveNodePath } from './live-vfs-fs.ts';
+import {
+  type DirectoryRoute,
+  directoryBasis,
+  type SyncFsBridgeStat,
+  type SyncFsPosixBridge,
+} from './sync-fs-wire.ts';
 import type { SyncSabTransport } from './sync-sab-bridge.ts';
 
 export interface DirectoryLease {
+  readonly fd: number;
   current(): string;
+  stat(): SyncFsBridgeStat;
+  name(): string;
   retain(): void;
   release(): void;
   view(node: LiveFsNode, path: string): LiveFsNode;
@@ -19,11 +27,40 @@ interface Anchor {
   bridge: SyncFsPosixBridge;
   lease: DirectoryLease;
   nodes: Set<LiveFsNode>;
+  epoch?: number | undefined;
 }
 
 const anchors = new WeakMap<LiveFsNode, Anchor>();
 const active = new WeakMap<object, number>();
-export const directoryRoot = (node: LiveFsNode) => anchors.get(node)?.route.root;
+export function directoryRoot(node: LiveFsNode): string | undefined {
+  const a = anchors.get(node);
+  if (!a) return undefined;
+  const epoch = a.bridge.changes?.renames();
+  if (epoch !== a.epoch) a.lease.current();
+  return a.route.root;
+}
+
+function moveView(a: Anchor, path: string, epoch: number | undefined): void {
+  const before = a.route.root;
+  a.epoch = epoch;
+  if (before === path) return;
+  a.route.root = a.route.path = path;
+  for (const n of a.nodes) {
+    if (anchor(n) !== a) continue;
+    n.live.stat = n.live.listed = undefined;
+    const r = n.live.ranged;
+    if (r?.path.startsWith(before + '/')) r.path = path + r.path.slice(before.length);
+  }
+}
+
+export function directoryView(node: LiveFsNode): DirectoryAlias | undefined {
+  const a = anchor(node);
+  if (!a) return undefined;
+  const current = a.lease.current();
+  const suffix = directoryBasis(a.route, liveNodePath(node))?.suffix;
+  if (suffix === undefined) return undefined;
+  return { node: a.lease.view(node, current), current, spelling: current, suffix: '/' + suffix };
+}
 
 function anchor(node: LiveFsNode): Anchor | undefined {
   if (!active.has(node.mount)) return undefined;
@@ -77,6 +114,8 @@ export function directoryAliases(
     if (!r.ok) throw new fs.ErrnoError(wasiErrno(r.errno));
     return r.kind === 'json' ? r.json : undefined;
   };
+  const getPath = fs.getPath?.bind(fs);
+  if (getPath) fs.getPath = (node) => (anchor(node) ? liveNodePath(node) : getPath(node));
   fs.sliccDirectoryHold = (path, st, bridge, from) => {
     const base = bridge.unscoped?.() ?? bridge;
     const scope = base.fromDirectory;
@@ -93,12 +132,26 @@ export function directoryAliases(
     let refs = 1,
       root: LiveFsNode | undefined;
     const lease: DirectoryLease = {
+      fd,
+      name() {
+        const state = call({ op: 'fd-directory-state', fd }) as {
+          path: string;
+          detached?: SyncFsBridgeStat;
+        };
+        return state.path + (state.detached ? ' (deleted)' : '');
+      },
+      stat() {
+        return (call({ op: 'fd-directory-state', fd, full: true }) as { stat: SyncFsBridgeStat })
+          .stat;
+      },
       current() {
+        const epoch = base.changes?.renames();
         const route = call({ op: 'fd-directory-route', fd, directoryLease: true }) as {
           root: string;
           id: string;
         } | null;
         if (route?.id !== id) throw new fs.ErrnoError(wasiErrno('ENOENT'));
+        if (root) moveView(anchors.get(root)!, route.root, epoch);
         return route.root;
       },
       retain() {
@@ -125,11 +178,16 @@ export function directoryAliases(
         const node = fs.createNode(null, source.name, source.mode, 0);
         fs.hashRemoveNode?.(node);
         node.mount = source.mount;
-        node.parent = source === source.mount.root ? node : source.parent;
         node.live = { loaded: false, dirty: false, openCount: 0, len: 0 };
         node.node_ops = source.node_ops;
         node.stream_ops = source.stream_ops;
-        anchors.set(node, { route, bridge: scope.call(base, route), lease, nodes: new Set() });
+        anchors.set(node, {
+          route,
+          bridge: scope.call(base, route),
+          lease,
+          nodes: new Set(),
+          epoch: undefined,
+        });
         active.set(node.mount, (active.get(node.mount) ?? 0) + 1);
         root = node;
         return node;

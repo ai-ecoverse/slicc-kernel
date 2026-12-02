@@ -1,3 +1,4 @@
+import { leaseOf } from '../realm/live-directory.ts';
 import { type LiveFsNode, liveNodePath } from '../realm/live-vfs-fs.ts';
 import type { ProcessFs, ProcessStream } from './kernel-streams.ts';
 import { wasiErrno } from './wasi-errno.ts';
@@ -18,6 +19,7 @@ const O_WRONLY = 1;
 export type LockKind = 'read' | 'write';
 
 export interface LockTarget {
+  handle?: number;
   path?: string;
   fd?: number;
 }
@@ -58,7 +60,9 @@ export function lockTarget(stream: ProcessStream): LockTarget | undefined {
     return { fd: stream.sliccKernelFd };
   }
   const node = stream.node as unknown as Partial<LiveFsNode>;
-  return node.live && node.mount ? { path: liveNodePath(node as LiveFsNode) } : undefined;
+  if (!node.live || !node.mount) return undefined;
+  if (leaseOf(node as LiveFsNode) && stream.sliccHold) return { handle: stream.sliccHold.handle };
+  return { path: liveNodePath(node as LiveFsNode) };
 }
 
 function errnoOf(err: unknown): number {
@@ -159,11 +163,17 @@ export function closeDropsLocks(Fs: ProcessFs, kernel: LockKernel): void {
   if (typeof close !== 'function') return;
   (Fs as { close: (stream: ProcessStream) => void }).close = (stream) => {
     const target = held.has(Fs) && !stream.sliccKernelFile ? lockTarget(stream) : undefined;
+    if (target?.handle !== undefined) {
+      try {
+        kernel.closeLocks(target);
+      } catch {}
+    }
     close.call(Fs, stream);
-    if (!target) return;
-    try {
-      kernel.closeLocks(target);
-    } catch {}
+    if (target && target.handle === undefined) {
+      try {
+        kernel.closeLocks(target);
+      } catch {}
+    }
   };
 }
 

@@ -191,12 +191,85 @@ const JSPI =
 const ASYNC = { emscripten: 'kernel', blocking: 'async' };
 const NO_JSPI = JSPI ? false : 'this Node has no WebAssembly.Suspending (JSPI)';
 
+async function fdtailKernel(t, options = {}) {
+  const kernel = await createNodeKernel(options);
+  t.after(() => kernel.terminate());
+  for (const file of ['package.json', 'bin/fdtail', 'bin/fdtail.wasm']) {
+    await kernel.writeFile(
+      '/node_modules/fdtail/' + file,
+      await readFile(new URL('fixtures/fdtail/' + file, import.meta.url))
+    );
+  }
+  return kernel;
+}
+
+test('an Emscripten file opened under a directory alias locks the held inode after its containing directory moves', async (t) => {
+  const kernel = await fdtailKernel(t);
+  for (const file of ['package.json', 'bin/locktest', 'bin/locktest.wasm'])
+    await kernel.writeFile(
+      '/node_modules/locktest/' + file,
+      await readFile(new URL('fixtures/locktest/' + file, import.meta.url))
+    );
+  const ready = Promise.withResolvers();
+  let out = '';
+  const holder = kernel.run(['fdtail', 'row', 'lock'], {
+    cwd: '/tmp',
+    onStdout: (s) => {
+      out += s;
+      if (out.includes('locked\n')) ready.resolve();
+    },
+  });
+  try {
+    await Promise.race([
+      ready.promise,
+      holder.then((r) => {
+        throw Error(JSON.stringify(r));
+      }),
+    ]);
+    for (const [path, expected] of [
+      ['e/a', /^getlk w pid=/],
+      ['d/a', /^getlk none/],
+    ]) {
+      const probe = await kernel.run(['locktest', 'open', path, 'rw', 'getlk', 'w', '0', '0'], {
+        cwd: '/tmp',
+      });
+      assert.equal(probe.status, 0, probe.stderr);
+      assert.match(probe.stdout, expected);
+    }
+  } finally {
+    await kernel.writeFile('/tmp/go', 'go');
+    assert.equal((await holder).status, 0);
+  }
+});
+
+test('a glue directory open retries a cached inode that changes before the lease is registered', async (t) => {
+  const kernel = await fdtailKernel(t);
+  for (const pkg of ['wasm-bash', 'wasm-coreutils']) await install(kernel, pkg);
+  assert.equal((await kernel.run(['mkdir', '/tmp/d'])).status, 0);
+  let primed = false;
+  let attempts = 0;
+  t.after(() => setTestSyscallHook(undefined));
+  setTestSyscallHook(async ({ op }) => {
+    if (!primed || op !== 'fd-reserve' || ++attempts !== 1) return;
+    const r = await kernel.run(['bash', '-c', 'rmdir /tmp/d && mkdir /tmp/d']);
+    assert.equal(r.status, 0, r.stderr);
+  });
+  const r = await kernel.run(['fdtail', 'stale'], {
+    cwd: '/tmp',
+    onStdout: () => {
+      primed = true;
+    },
+  });
+  assert.ok(attempts >= 2);
+  assert.deepEqual(r, { status: 0, stdout: 'cached\n', stderr: '' });
+});
+
 function childResults(moved) {
   return {
     status: 0,
     stderr: '',
     stdout: [
-      ...(moved ? ['ready'] : []),
+      ...(moved ? ['ready', 'relative child ok', 'held cwd /home/cone/parent/moved'] : []),
       'read child ok',
       'create child ok',
       'mkdir child ok',
@@ -218,6 +291,16 @@ for (const [name, options, skip] of [
   ['kernel', { emscripten: 'kernel' }, false],
   ['JSPI', ASYNC, NO_JSPI],
 ]) {
+  for (const row of ['single', 'cache', 'removed', 'view', 'names']) {
+    test(`Emscripten ${name} keeps the held directory for ${row} operations`, {
+      skip,
+    }, async (t) => {
+      const kernel = await fdtailKernel(t, options);
+      const r = await kernel.run(['fdtail', 'row', row], { cwd: '/tmp' });
+      assert.deepEqual(r, { status: 0, stdout: '', stderr: '' });
+    });
+  }
+
   test(`Emscripten ${name} resolves children and a trailing slash on directory descriptor aliases`, {
     skip,
   }, async (t) => {

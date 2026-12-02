@@ -2,7 +2,7 @@ import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { STATUS_FLAGS } from '../kernel/fd-table.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
 import type { MountLine } from '../kernel/proc-info.ts';
-import { liveBridge } from '../realm/live-directory.ts';
+import { directoryView, leaseOf, liveBridge } from '../realm/live-directory.ts';
 import { type LiveFsNode, type LiveLinkFs, linkLive, liveNodePath } from '../realm/live-vfs-fs.ts';
 import { withWriteHold } from '../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../version.ts';
@@ -414,6 +414,10 @@ export interface KernelImports {
   mkdirat?: unknown;
   mknodat?: unknown;
   umask?: unknown;
+  fchdir?: unknown;
+  unlinkat?: unknown;
+  newfstatat?: unknown;
+  readlinkat?: unknown;
   faccessat?: unknown;
   linkat?: unknown;
   truncate64?: unknown;
@@ -442,6 +446,10 @@ export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
   mkdirat: '__syscall_mkdirat',
   mknodat: '__syscall_mknodat',
   umask: '__syscall_umask',
+  fchdir: '__syscall_fchdir',
+  unlinkat: '__syscall_unlinkat',
+  newfstatat: '__syscall_newfstatat',
+  readlinkat: '__syscall_readlinkat',
   faccessat: '__syscall_faccessat',
   linkat: '__syscall_linkat',
   truncate64: '__syscall_truncate64',
@@ -901,6 +909,7 @@ interface FdDirNode {
   id?: number;
   node_ops?: {
     lookup?: (parent: FdDirNode, name: string) => FdDirNode;
+    readlink?: () => string;
     getattr?: (node: FdDirNode) => object;
   };
 }
@@ -920,8 +929,16 @@ function describeFdDir(Fs: ProcessFs): void {
     getattr: () => syntheticAttr(DIR_MODE, 1),
     lookup: (parent, name) => {
       const entry = lookup(parent, name);
+      const stream = Fs.getStream(Number(name));
+      const lease = stream?.sliccDirectory;
+      const scoped = stream?.node as LiveFsNode | undefined;
       entry.node_ops = {
         ...entry.node_ops,
+        ...(lease
+          ? { readlink: () => lease.name() }
+          : scoped?.live && leaseOf(scoped)
+            ? { readlink: () => liveNodePath(scoped) }
+            : {}),
         getattr: () => syntheticAttr(LINK_MODE, entry.id ?? 0),
       };
       return entry;
@@ -1078,9 +1095,18 @@ function reopenLive(
     throw new Fs.ErrnoError(wasiErrno('ELOOP'));
   }
   if (node.live.orphan) return reopenDetached(Fs, stream, flags);
-  if (Fs.lookupPath?.(liveNodePath(node), { follow: true }).node !== node)
-    throw new Fs.ErrnoError(wasiErrno('ESTALE'));
-  return open(liveNodePath(node), flags & ~O_CREAT, mode);
+  const scoped = directoryView(node);
+  const at = liveNodePath(node);
+  const alias = Fs.sliccDirectoryAlias;
+  if (scoped && alias)
+    Fs.sliccDirectoryAlias = (p, ...args) => (p === at ? scoped : alias(p, ...args));
+  try {
+    if (Fs.lookupPath?.(at, { follow: true }).node !== node)
+      throw new Fs.ErrnoError(wasiErrno('ESTALE'));
+    return open(at, flags & ~O_CREAT, mode);
+  } finally {
+    if (scoped && alias) Fs.sliccDirectoryAlias = alias;
+  }
 }
 
 export function useDevFd(
@@ -1131,7 +1157,6 @@ export function useDevFd(
   Fs.stat = (path, dontFollow) => {
     const fd = fdOf(path);
     if (fd === undefined || dontFollow) return stat.call(Fs, path, dontFollow);
-    if (target(fd).sliccDirectory) return stat.call(Fs, path, false);
     return fstat.call(Fs, fd);
   };
 }
@@ -1470,18 +1495,21 @@ function checkedAccess(
   const snapshot = capturePath(Fs, heap, path);
   if (snapshot === null) return own(dirfd, 0, amode, flags);
   if (typeof snapshot === 'number') return snapshot;
-  const call = { dirfd, name: snapshot.name, amode: amode & 7, flags };
-  const refused = readonlyRefusal(Fs, call);
-  if (refused !== 0) return refused;
-  const rc = once(Fs, stack, heap, [snapshot], ([copy]) =>
-    forward(own, dirfd, copy as PathArg, amode, flags)
-  );
-  if (rc !== 0) return rc;
-  try {
-    return kernelChecks(Fs, call);
-  } catch (err) {
-    return -errnoOf(err);
-  }
+  const target = atOperand(Fs as ProcessFs, dirfd, snapshot)!;
+  return withOperandLengths(Fs, [target], () => {
+    const call = { dirfd, name: target.name, amode: amode & 7, flags };
+    const refused = readonlyRefusal(Fs, call);
+    if (refused !== 0) return refused;
+    const rc = once(Fs, stack, heap, [target], ([copy]) =>
+      forward(own, dirfd, copy as PathArg, amode, flags)
+    );
+    if (rc !== 0) return rc;
+    try {
+      return kernelChecks(Fs, call);
+    } catch (err) {
+      return -errnoOf(err);
+    }
+  });
 }
 
 export function kernelAccess(
@@ -1807,7 +1835,7 @@ export function devCreations(
     ptr: number,
     made: (ptr: PathArg) => number,
     create: 'entry' | 'open' | undefined,
-    directoryOperand = false
+    directoryOperand = dirfd !== AT_FDCWD
   ): number => {
     const Fs = fs() as (ProcessFs & CreationFs) | undefined;
     const heap = memory();
@@ -1823,6 +1851,43 @@ export function devCreations(
       return once(Fs, stack, heap, [target], ([copy]) => made(copy as PathArg));
     });
   };
+  for (const name of ['unlinkat', 'readlinkat', 'newfstatat', 'utimensat'] as const)
+    wrapImport(
+      imports,
+      name,
+      glue,
+      (own) =>
+        (fd, path, ...rest) => {
+          const Fs = fs() as (ProcessFs & AccessFs) | undefined;
+          if (!Fs?.getStream?.(fd)?.sliccDirectory || !path) return own(fd, path, ...rest);
+          const heap = memory();
+          if (!heap) return -wasiErrno('ENOTSUP');
+          const snap = capturePath(Fs, heap, path);
+          if (typeof snap === 'number') return snap;
+          const target = atOperand(Fs, fd, snap);
+          return withOperandLengths(Fs, [target], () =>
+            once(Fs, stack, heap, [target], ([p]) => forward(own, fd, p as PathArg, ...rest))
+          );
+        },
+      true
+    );
+  wrapImport(
+    imports,
+    'fchdir',
+    glue,
+    (own) => (fd) => {
+      const Fs = fs();
+      const lease = Fs?.getStream(fd)?.sliccDirectory;
+      if (!lease || !Fs?.sliccFchdir) return own(fd);
+      try {
+        Fs.sliccFchdir(lease.fd);
+        return 0;
+      } catch (err) {
+        return -errnoOf(err);
+      }
+    },
+    true
+  );
   renameCreations(imports, fs, memory, glue, stack);
   wrapImport(
     imports,

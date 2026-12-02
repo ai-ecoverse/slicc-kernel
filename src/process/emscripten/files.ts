@@ -266,7 +266,8 @@ function kernelFdStat(ctx: EmContext, fd: number, kind: string): EmStat {
 export function fdStat(ctx: EmContext, fd: number): EmStat {
   const { fds } = ctx.host;
   const e = fds.get(fd);
-  if (e.type === 'dir') return pathStat(ctx, e.path, true);
+  if (e.type === 'dir')
+    return e.detached ? emStat(ctx, e.path, e.detached) : pathStat(ctx, e.path, true);
   if (e.type === 'device') {
     return emStat(ctx, `/dev/${e.device}`, bridgeStat(ctx, `/dev/${e.device}`, true));
   }
@@ -987,7 +988,7 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
   const fds = () => ctx.host.fds;
   const table: WebAssembly.ModuleImports = {
     __syscall_chdir: negated((p: number) => ctx.cwd.chdir(at(AT_FDCWD, p))),
-    __syscall_fchdir: negated((fd: number) => ctx.cwd.chdir(dirOf(ctx, fd).path)),
+    __syscall_fchdir: negated((fd: number) => ctx.cwd.fchdir(fd)),
     __syscall_getcwd: negated((buf: number, size: number) => {
       if (size === 0) return -EM.INVAL;
       if (ctx.cwd.gone()) return -EM.NOENT;
@@ -1132,8 +1133,10 @@ function aliasOperand(ctx: EmContext, dirfd: number, raw: string): string | unde
         : undefined;
   if (cwd === undefined) return undefined;
   const parsed = descriptorPath(raw, cwd, ctx.pid);
-  if (!parsed?.tail) return undefined;
-  return raw.startsWith('/') ? raw : cwd + '/' + raw;
+  if (parsed?.tail) return raw.startsWith('/') ? raw : cwd + '/' + raw;
+  if (entry?.type === 'dir' && entry.preopen === undefined && !parsed)
+    return '/proc/self/fd/' + dirfd + '/' + raw;
+  return undefined;
 }
 
 const ALIAS_PATHS: Record<string, readonly (readonly [number, number])[]> = {

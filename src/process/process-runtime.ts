@@ -528,6 +528,10 @@ const GLUE_TRAILER = [
   "  mkdirat: typeof ___syscall_mkdirat === 'function' ? ___syscall_mkdirat : undefined,",
   "  mknodat: typeof ___syscall_mknodat === 'function' ? ___syscall_mknodat : undefined,",
   "  umask: typeof ___syscall_umask === 'function' ? ___syscall_umask : undefined,",
+  "  fchdir: typeof ___syscall_fchdir === 'function' ? ___syscall_fchdir : undefined,",
+  "  unlinkat: typeof ___syscall_unlinkat === 'function' ? ___syscall_unlinkat : undefined,",
+  "  newfstatat: typeof ___syscall_newfstatat === 'function' ? ___syscall_newfstatat : undefined,",
+  "  readlinkat: typeof ___syscall_readlinkat === 'function' ? ___syscall_readlinkat : undefined,",
   "  faccessat: typeof ___syscall_faccessat === 'function' ? ___syscall_faccessat : undefined,",
   "  linkat: typeof ___syscall_linkat === 'function' ? ___syscall_linkat : undefined,",
   "  truncate64: typeof ___syscall_truncate64 === 'function' ? ___syscall_truncate64 : undefined,",
@@ -748,7 +752,7 @@ function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: Wrap
 
 function heldIn(fs: unknown, init: WasmProcessInitMsg, transport: SyncSabTransport): void {
   if (!init.held) return;
-  const ask = (req: { op: 'cwd-check' } | { op: 'cwd-chdir'; path: string }) => {
+  const ask = (req: { op: 'cwd-check' } | { op: 'cwd-chdir'; path: string; fd?: number }) => {
     const r = transport.call(req, Number.POSITIVE_INFINITY, req.op);
     return r.ok && r.kind === 'json' ? r.json : {};
   };
@@ -760,11 +764,12 @@ function heldIn(fs: unknown, init: WasmProcessInitMsg, transport: SyncSabTranspo
       throw new Fs.ErrnoError(wasiErrno(reply.ok ? 'ENOENT' : reply.errno));
     return reply.json as { root: string; id: string };
   };
-  holdingCwd(
-    Fs,
-    new HeldCwd(init.held.sab, init.held.slot, check, init.held),
-    (path) => ask({ op: 'cwd-chdir', path }) as HeldCwdReply
-  );
+  holdingCwd(Fs, new HeldCwd(init.held.sab, init.held.slot, check, init.held), (path, fd) => {
+    if (fd === undefined) return ask({ op: 'cwd-chdir', path }) as HeldCwdReply;
+    const reply = transport.call({ op: 'cwd-chdir', fd, path }, Infinity, 'fchdir');
+    if (!reply.ok) throw new Fs.ErrnoError(wasiErrno(reply.errno));
+    return reply.kind === 'json' ? (reply.json as HeldCwdReply) : {};
+  });
 }
 
 function bridgeFlags(init: WasmProcessInitMsg): {

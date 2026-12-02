@@ -1723,29 +1723,35 @@ export class OpfsFs implements KernelFs {
     return new TextDecoder().decode(await this.readFileBuffer(path));
   }
 
-  private async writeTarget(path: string): Promise<[string, boolean]> {
-    const [target, existed] = await this.locateWrite(path);
+  private async writeTarget(path: string, create = false): Promise<[string, boolean]> {
+    const [target, existed] = await this.locateWrite(path, create);
     this.refuse(target);
     return [target, existed];
   }
 
-  private async locateWrite(path: string): Promise<[string, boolean]> {
+  private async locateWrite(path: string, create: boolean): Promise<[string, boolean]> {
     try {
       return [(await this.locate(path, true)).path, true];
     } catch (err) {
       if (!missing(err)) throw err;
     }
-    const [entry] = await this.meta.get([path]);
+    const [entry, above] = await this.meta.get(create ? [path, parentOf(path)] : [path]);
     const wanted = entry?.link === undefined ? path : resolvePath(parentOf(path), entry.link);
     const parent = await this.exactly(() => this.locate(parentOf(wanted), true));
-    return [resolvePath(parent.path, baseOf(wanted)), false];
+    const target = resolvePath(parent.path, baseOf(wanted));
+    if (create) {
+      this.refuse(target);
+      if (target !== path) await this.prepareCreation(target);
+      else if (entry?.ino === undefined) await this.childIdentity(target, above);
+    }
+    return [target, false];
   }
 
   private async fileFor(
     path: string,
     create = true
   ): Promise<[FileSystemFileHandle, boolean, string]> {
-    const [target, existed] = await this.writeTarget(path);
+    const [target, existed] = await this.writeTarget(path, create);
     if (!existed && !create) throw fsError('ENOENT', path);
     if (existed) {
       const [entry] = await this.meta.get([target]);
@@ -1829,12 +1835,16 @@ export class OpfsFs implements KernelFs {
     );
   }
 
-  private async prepareDirectory(path: string, exclusive = false): Promise<void> {
+  private async prepareCreation(path: string, exclusive = false): Promise<void> {
     const read = exclusive || this.shared() ? (this.meta.fresh ?? this.meta.get) : this.meta.get;
     const [self, parent] = await read.call(this.meta, [path, parentOf(path)]);
     if (self?.link !== undefined) throw fsError('EEXIST', path);
     if (exclusive && self && !self.vacated) await this.meta.remove([path]);
     else if (self?.ino !== undefined) return;
+    await this.childIdentity(path, parent);
+  }
+
+  private async childIdentity(path: string, parent: MetaEntry | undefined): Promise<void> {
     if (parent?.ino === undefined || parent.ino === inodeOf(parent.path)) return;
     await this.meta.update(path, (entry) =>
       entry?.ino !== undefined ? entry : { ...entry, ...vacatedAt(path) }
@@ -1870,7 +1880,7 @@ export class OpfsFs implements KernelFs {
     const made = resolvePath(parent.path, baseOf(path));
     this.forget(made);
     this.refuse(made);
-    await this.prepareDirectory(made);
+    await this.prepareCreation(made);
     const handle = await this.io(parent.handle.getDirectoryHandle(baseOf(path), { create: true }));
     this.remember(made, handle, true);
     const now = Date.now();
@@ -1889,7 +1899,7 @@ export class OpfsFs implements KernelFs {
       if (await this.handleExists(dir, name)) throw this.taken(physical, path);
       this.forget(physical);
       this.refuse(physical);
-      await this.prepareDirectory(physical, true);
+      await this.prepareCreation(physical, true);
       await this.io(dir.getDirectoryHandle(name, { create: true }));
       const now = Date.now();
       const made = `${parent.path === '/' ? '' : parent.path}/${name}`;
@@ -1907,14 +1917,9 @@ export class OpfsFs implements KernelFs {
     const physical = resolvePath(parent.path, name);
     await this.locked(physical, async () => {
       if (await this.handleExists(dir, name)) throw this.taken(physical, path);
-      const freshMeta = this.meta.fresh
-        ? await this.meta.fresh([path])
-        : await this.meta.get([path]);
-      const found = freshMeta[0];
-      if (found?.link !== undefined) throw fsError('EEXIST', path);
-      if (found !== undefined && !found.vacated) await this.meta.remove([path]);
       this.forget(physical);
       this.refuse(physical);
+      await this.prepareCreation(physical, true);
       const handle = await this.io(dir.getFileHandle(name, { create: true }));
       const now = Date.now();
       const made = `${parent.path === '/' ? '' : parent.path}/${name}`;

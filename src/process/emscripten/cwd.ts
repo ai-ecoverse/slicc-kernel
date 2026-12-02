@@ -44,7 +44,10 @@ export class EmCwd {
   base(dirfd: number, empty = false): string {
     if (dirfd === AT_FDCWD) return this.path;
     const e = this.host.fds.get(dirfd);
-    if (e.type === 'dir') return e.path;
+    if (e.type === 'dir') {
+      if (e.detached && !empty) throw new EmError(EM.NOENT);
+      return e.path;
+    }
     if (empty && e.type === 'file') return e.file.path;
     if (empty && e.type === 'kernel' && this.host.fds.kind(dirfd, e) === 'file') {
       const st = this.call({ op: 'fd-vfs-stat', fd: dirfd }) as { path: string; orphan?: true };
@@ -78,6 +81,17 @@ export class EmCwd {
     const base = this.base(dirfd);
     const from = gone ? `${parentOf(base)}/${raw.slice(2)}` : `${base === '/' ? '' : base}/${raw}`;
     return this.host.fds.resolve(0, from, kind, follow);
+  }
+
+  fchdir(fd: number): void {
+    const e = this.host.fds.dir(fd);
+    if (!e.held) {
+      this.chdir(e.path);
+      return;
+    }
+    const reply = this.call({ op: 'cwd-chdir', path: e.path, fd }) as HeldCwdReply;
+    this.path = reply.path ?? e.path;
+    this.held?.moved(reply, this.path);
   }
 
   chdir(abs: string): void {

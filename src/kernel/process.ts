@@ -218,7 +218,7 @@ export type WasmSyscall =
     }
   | { op: 'fd-search-dir'; fd: number; hold?: true }
   | { op: 'fd-directory-route'; fd: number; directoryLease?: true }
-  | { op: 'fd-directory-state'; fd: number }
+  | { op: 'fd-directory-state'; fd: number; full?: true }
   | { op: 'fd-hold-dir'; path: string; id: string }
   | { op: 'fd-meta'; fd: number; meta: HeldMeta }
   | { op: 'fd-setfl'; fd: number; flags: number }
@@ -1316,6 +1316,24 @@ export class WasmProcess {
   }
 
   private readonly pathKeys = new Map<string, string>();
+  private readonly lockHandles = new WeakMap<OpenFile, number>();
+
+  private heldLockKey(handle: number, want: number): Promise<string> {
+    return this.unmissed(
+      async () => this.heldTarget(handle, want),
+      (path) => this.heldStat({ path }),
+      (st, path) => {
+        const bound = this.handleIdentity?.(handle);
+        if (
+          st.ino === undefined ||
+          (bound && st.ino !== bound.ino) ||
+          this.heldTarget(handle, want) !== path
+        )
+          throw new KernelError('ESTALE');
+        return identityKey(st, path);
+      }
+    );
+  }
 
   private async lockPath(target: LockTarget, want: number): Promise<string> {
     if (target.fd !== undefined) {
@@ -1341,12 +1359,19 @@ export class WasmProcess {
     setting = false
   ): Promise<string> {
     const file = target.fd === undefined ? undefined : this.fds.get(target.fd);
-    const access = file?.file;
-    if (setting && ((kind === 'read' && !access?.read) || (kind === 'write' && !access?.write)))
-      throw new KernelError('EBADF');
-    const known = file ? fileKeys.get(file) : this.pathKeys.get(target.path ?? '');
+    const wantHandle = !setting
+      ? 0
+      : kind === 'write'
+        ? HOLD_WRITE
+        : kind === 'read'
+          ? HOLD_READ
+          : 0;
+    if (file) {
+      const held = await this.openLockKey(file, wantHandle);
+      if (held !== undefined) return held;
+    } else if (target.handle !== undefined) return this.heldLockKey(target.handle, wantHandle);
+    const known = file ? undefined : this.pathKeys.get(target.path ?? '');
     if (kind === 'close' && !file && target.path !== undefined) this.pathKeys.delete(target.path);
-    if (access && !access.stat) return objectKey(access);
     const want = kind === 'read' ? R_OK : kind === 'write' ? W_OK : 0;
     const path = await this.lockPath(target, want);
     if (known !== undefined) return known;
@@ -1359,6 +1384,20 @@ export class WasmProcess {
     if (kind === 'close') return key;
     if (file) fileKeys.set(file, key);
     else if (this.pathKeys.size < 4096) this.pathKeys.set(path, key);
+    return key;
+  }
+
+  private async openLockKey(file: OpenFile, want: number): Promise<string | undefined> {
+    const access = file.file;
+    if ((want === HOLD_READ && !access.read) || (want === HOLD_WRITE && !access.write))
+      throw new KernelError('EBADF');
+    if (!access.stat) return objectKey(access);
+    const known = fileKeys.get(file);
+    if (known !== undefined) return known;
+    const handle = this.lockHandles.get(file);
+    if (handle === undefined || !this.holdsHandle?.(handle)) return undefined;
+    const key = await this.heldLockKey(handle, want);
+    fileKeys.set(file, key);
     return key;
   }
 
@@ -2035,7 +2074,7 @@ export class WasmProcess {
     id?: string,
     fs = this.options.fs
   ): OpenFile {
-    return vfsFile(
+    const file = vfsFile(
       fs,
       {
         path: req.path,
@@ -2051,6 +2090,8 @@ export class WasmProcess {
       },
       this.nodes
     );
+    if (req.handle !== undefined) this.lockHandles.set(file, req.handle);
+    return file;
   }
 
   private nonblocking(fd: number, requested?: boolean): boolean {
@@ -2148,7 +2189,7 @@ export class WasmProcess {
           json: await this.reserve(req.fd, req.min, req.meta, req.directoryId, req.parent),
         };
       case 'fd-directory-state':
-        return { ok: true, kind: 'json', json: await this.directoryState(req.fd) };
+        return { ok: true, kind: 'json', json: await this.directoryState(req.fd, req.full) };
       case 'fd-directory-route': {
         const held = directories.get(this.fds.get(req.fd));
         return {
@@ -2298,6 +2339,7 @@ export class WasmProcess {
   holdsHandle?: (handle: number) => boolean;
 
   handleAccess?: (handle: number) => number | undefined;
+  handleIdentity?: (handle: number) => { ino: number } | undefined;
 
   replacements?: Replacements;
 
@@ -2419,13 +2461,14 @@ export class WasmProcess {
     return { ok: true, kind: 'void' };
   }
 
-  private async directoryState(fd: number) {
+  private async directoryState(fd: number, full?: true) {
     const held = directories.get(this.fds.get(fd));
     if (!held) return null;
     const st = await held.stat();
     return {
       path: held.meta.dir,
       id: held.id,
+      ...(full && { stat: statJson(st) }),
       ...(held.meta.detached && { detached: statJson(st) }),
     };
   }

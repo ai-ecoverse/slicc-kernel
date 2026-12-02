@@ -5,6 +5,7 @@ import { type FlockKind, type LockKind, lockRange } from './locks.ts';
 import { timerAfter } from './timer.ts';
 
 export interface LockTarget {
+  handle?: number;
   path?: string;
   fd?: number;
 }
@@ -304,17 +305,18 @@ async function recordLock(
   const { locks, fileKey } = ctx;
   if (!locks || !fileKey) throw new KernelError('ENOLCK');
   const owner = ctx.owner?.() ?? ctx.pid;
-  const target = {
-    ...(req.path !== undefined ? { path: req.path } : {}),
-    ...(req.fd !== undefined ? { fd: req.fd } : {}),
-  };
+  const target = req;
   if (req.op === 'lk-close') {
     if (req.fd !== undefined && locks.shared?.()) await ctx.settle?.(req.fd, false);
     locks.dropFile(await fileKey(target, 'close'), owner);
     return done;
   }
   const range = lockRange(req.start, req.len);
-  const key = await fileKey(target, req.kind, req.op === 'lk-set' && req.fd !== undefined);
+  const key = await fileKey(
+    target,
+    req.kind,
+    req.op === 'lk-set' && (req.fd !== undefined || req.handle !== undefined)
+  );
   if (req.op === 'lk-get') {
     const held = await locks.holder(key, owner, { key, kind: req.kind, ...range });
     if (!held) return json(null);

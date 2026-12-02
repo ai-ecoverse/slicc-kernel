@@ -103,6 +103,7 @@ export interface LiveFsNode {
 export interface LiveFsStream {
   node: LiveFsNode;
   position: number;
+  stream_ops?: LiveStreamOps;
   flags: number;
   fd?: number;
   sliccHold?: { handle: number; refs: number };
@@ -159,6 +160,7 @@ export interface LiveNodeOps {
 }
 
 export interface LiveStreamOps {
+  getattr?(stream: LiveFsStream): LiveAttr;
   open(stream: LiveFsStream): void;
 
   dup(stream: LiveFsStream): void;
@@ -183,6 +185,7 @@ export interface LiveStreamOps {
 
 export interface LiveFsApi {
   createNode(parent: LiveFsNode | null, name: string, mode: number, dev?: number): LiveFsNode;
+  getPath?(node: LiveFsNode): string;
   isDir(mode: number): boolean;
   isFile(mode: number): boolean;
   isLink(mode: number): boolean;
@@ -484,6 +487,7 @@ function inCache(Fs: LiveFsApi, node: LiveFsNode): boolean {
 function heldUnder(held: LiveFsNode, from: string): LiveFsNode | undefined {
   let moving: LiveFsNode | undefined = held;
   while (moving && moving !== moving.mount.root && liveNodePath(moving) !== from) {
+    if (directoryRoot(moving) !== undefined) return undefined;
     moving = moving.parent;
   }
   return moving && moving !== moving.mount.root && liveNodePath(moving) === from
@@ -631,6 +635,12 @@ function renameThrough(
     pairBridge(node, dir, from, to).rename(h.Fs.sliccRenameDirectory ? `${from}/` : from, to)
   );
   h.ownRename(h.bridgeOf(node), typeof seq === 'number' ? seq : undefined);
+  if (from !== to && (routeOf(node) || routeOf(dir))) {
+    for (const other of h.open) {
+      const peer = heldUnder(other, from);
+      if (peer && peer !== node && inCache(h.Fs, peer)) relinked(h.Fs, peer, to);
+    }
+  }
 }
 
 function heldStream(h: LiveHelpers, stream: LiveFsStream, change: 1 | -1): void {
@@ -902,6 +912,30 @@ function orphaned(h: LiveHelpers, node: LiveFsNode, st: SyncFsBridgeStat): void 
   if (id !== undefined) h.linked.know(s, id);
 }
 
+function attributes(
+  node: LiveFsNode,
+  st: SyncFsBridgeStat,
+  owned: boolean,
+  size: number
+): LiveAttr {
+  const mtime = new Date(st.mtimeMs ?? 0);
+  return {
+    dev: st.dev ?? 1,
+    ino: st.ino ?? inodeOf(liveNodePath(node)),
+    mode: node.mode,
+    nlink: st.nlink ?? 1,
+    uid: owned ? (st.uid ?? 0) : 0,
+    gid: owned ? (st.gid ?? 0) : 0,
+    rdev: 0,
+    size,
+    atime: new Date(st.atimeMs ?? mtime.getTime()),
+    mtime,
+    ctime: new Date(st.ctimeMs ?? mtime.getTime()),
+    blksize: 4096,
+    blocks: Math.ceil(size / 4096) * 8,
+  };
+}
+
 function createNodeOps(h: LiveHelpers): LiveNodeOps {
   const { Fs, bridgeOf, call, metadataCall, makeNode, statOf, childPath, flushNode, truncate } = h;
   const { ensureLoaded } = h;
@@ -933,22 +967,7 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       if (cached) searchParents(Fs, node, bridgeOf(node), call);
       const s = node.live;
       const size = Fs.isDir(node.mode) ? 4096 : (s.ranged?.size() ?? (s.loaded ? s.len : st.size));
-      const mtime = new Date(st.mtimeMs ?? 0);
-      return {
-        dev: st.dev ?? 1,
-        ino: st.ino ?? inodeOf(liveNodePath(node)),
-        mode: node.mode,
-        nlink: st.nlink ?? 1,
-        uid: owned ? (st.uid ?? 0) : 0,
-        gid: owned ? (st.gid ?? 0) : 0,
-        rdev: 0,
-        size,
-        atime: new Date(st.atimeMs ?? mtime.getTime()),
-        mtime,
-        ctime: new Date(st.ctimeMs ?? mtime.getTime()),
-        blksize: 4096,
-        blocks: Math.ceil(size / 4096) * 8,
-      };
+      return attributes(node, st, owned, size);
     },
     setattr(node, attr) {
       if (node.live.orphan) {
@@ -1345,6 +1364,17 @@ function directoryStreams(h: LiveHelpers, raw: LiveStreamOps): LiveStreamOps {
             )
           );
           if (lease) s.sliccDirectory = lease;
+        }
+        if (s.sliccDirectory) {
+          const dir = s.sliccDirectory;
+          s.stream_ops = {
+            ...s.node.stream_ops,
+            getattr: () => {
+              const st = dir.stat();
+              const owned = h.bridgeOf(s.node).owners === true;
+              return { ...attributes(s.node, st, owned, 4096), mode: modeFromStat(st, owned) };
+            },
+          };
         }
         if (enclosing && enclosing !== s.sliccDirectory) {
           enclosing.retain();

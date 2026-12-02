@@ -37,6 +37,11 @@ static int children(int moved) {
       if (emscripten_get_now() > end) return 4;
       usleep(10000);
     }
+    payload("relative child", openat(fd, "original", O_RDONLY));
+    char cwd[96];
+    if (!getcwd(cwd, sizeof(cwd)) || fchdir(fd) || !getcwd(path, sizeof(path))) return 8;
+    printf("held cwd %s\n", path);
+    if (chdir(cwd)) return 9;
   }
   snprintf(path, sizeof(path), "/proc/self/fd/%d/original", fd);
   payload("read child", open(path, O_RDONLY));
@@ -81,7 +86,100 @@ static int children(int moved) {
   return close(fd);
 }
 
+static void fdname(char *out, int fd) {
+  snprintf(out, 96, "/proc/self/fd/%d", fd);
+}
+
+static int rows(const char *row) {
+  char path[96], target[128];
+  struct stat st, before;
+  if (mkdir("d", 0755)) return 1;
+  int d = open("d", O_DIRECTORY | O_RDONLY);
+  if (d < 0) return 2;
+  if (!strcmp(row, "removed")) {
+    if (fstat(d, &before) || rmdir("d") || mkdir("d", 0755)) return 3;
+    snprintf(path, sizeof(path), "/dev/fd/%d", d);
+    if (stat(path, &st) || st.st_ino != before.st_ino || st.st_nlink != 0) return 4;
+    if (openat(d, "new", O_CREAT | O_WRONLY, 0644) != -1 || errno != ENOENT) return 5;
+    if (fchdir(d)) return 6;
+    if (getcwd(target, sizeof(target)) || errno != ENOENT) return 7;
+    return close(d);
+  }
+  int a = open("d/a", O_CREAT | O_RDWR, 0644);
+  if (a < 0 || write(a, "old", 3) != 3 || fsync(a) || fstat(a, &before)) return 8;
+  if (!strcmp(row, "cache")) {
+    if (stat("d/a", &st) || renameat(d, "a", d, "b")) return 9;
+    if (!stat("d/a", &st) || errno != ENOENT) return 10;
+    int n = openat(d, "a", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (n < 0 || stat("d/b", &st) || st.st_ino != before.st_ino) return 11;
+    return close(n) || close(a) || close(d);
+  }
+  if (symlink("original", "d/l") || mkdir("d/sub", 0755)) return 12;
+  if (!strcmp(row, "lock")) {
+    snprintf(path, sizeof(path), "/dev/fd/%d/a", d);
+    int held = open(path, O_RDWR);
+    if (held < 0 || rename("d", "e") || mkdir("d", 0755)) return 28;
+    int replacement = open("d/a", O_CREAT | O_RDWR, 0644);
+    if (replacement < 0 || fstat(replacement, &st) || st.st_ino == before.st_ino || close(replacement)) return 29;
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    if (fcntl(held, F_SETLK, &lock)) return 30;
+    puts("locked");
+    fflush(stdout);
+    double end = emscripten_get_now() + 30000;
+    while (access("go", F_OK)) {
+      if (emscripten_get_now() > end) return 31;
+      usleep(10000);
+    }
+    return close(held) || close(a) || close(d);
+  }
+  if (!strcmp(row, "view")) {
+    snprintf(path, sizeof(path), "/dev/fd/%d/a", d);
+    int held = open(path, O_RDONLY);
+    if (held < 0 || rename("d", "e") || mkdir("d", 0755)) return 13;
+    if (truncate("e/a", 2)) return 26;
+    if (stat(path, &st)) return 27;
+    if (st.st_size != 2) return 14;
+    fdname(path, held);
+    int copy = open(path, O_RDONLY);
+    if (copy < 0 || read(copy, target, 2) != 2 || memcmp(target, "ol", 2)) return 15;
+    return close(copy) || close(held) || close(a) || close(d);
+  }
+  if (rename("d", "e") || mkdir("d", 0755) || mkdir("d/sub", 0755)) return 16;
+  if (!strcmp(row, "names")) {
+    snprintf(path, sizeof(path), "/dev/fd/%d/sub", d);
+    int sub = open(path, O_RDONLY | O_DIRECTORY);
+    if (sub < 0) return 17;
+    fdname(path, sub);
+    ssize_t n = readlink(path, target, sizeof(target));
+    if (n != 10 || memcmp(target, "/tmp/e/sub", 10)) return 18;
+    if (fchdir(sub) || !getcwd(target, sizeof(target)) || strcmp(target, "/tmp/e/sub")) return 19;
+    if (rename("/tmp/e", "/tmp/later")) return 32;
+    n = readlink(path, target, sizeof(target));
+    if (n != 14 || memcmp(target, "/tmp/later/sub", 14)) return 33;
+    return close(sub) || close(a) || close(d);
+  }
+  if (fstatat(d, "a", &st, 0) || st.st_ino != before.st_ino || faccessat(d, "a", R_OK, 0)) return 20;
+  if (readlinkat(d, "l", target, sizeof(target)) != 8 || memcmp(target, "original", 8)) return 21;
+  struct timespec times[2] = {{123, 0}, {234, 0}};
+  if (utimensat(d, "a", times, 0) || stat("e/a", &st) || st.st_mtime != 234) return 22;
+  int n = openat(d, "created", O_CREAT | O_EXCL | O_WRONLY, 0600);
+  if (n < 0 || close(n) || mkdirat(d, "newdir", 0755) || unlinkat(d, "l", 0)) return 23;
+  if (stat("e/created", &st) || stat("e/newdir", &st) || !lstat("e/l", &st) || errno != ENOENT) return 24;
+  if (fchdir(d) || !getcwd(target, sizeof(target)) || strcmp(target, "/tmp/e")) return 25;
+  return close(a) || close(d);
+}
+
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "stale")) {
+    struct stat old, st, by_name;
+    if (stat("d", &old)) return 34;
+    puts("cached");
+    fflush(stdout);
+    int fd = open("d", O_DIRECTORY | O_RDONLY);
+    if (fd < 0 || fstat(fd, &st) || stat("d", &by_name) || st.st_ino != by_name.st_ino || st.st_ino == old.st_ino) return 35;
+    return close(fd);
+  }
+  if (argc == 3 && !strcmp(argv[1], "row")) return rows(argv[2]);
   if (argc == 2 && !strcmp(argv[1], "children")) return children(0);
   if (argc == 2 && !strcmp(argv[1], "moved")) return children(1);
   char path[96];
