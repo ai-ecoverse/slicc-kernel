@@ -1041,9 +1041,10 @@ function linkStdio(Fs: ProcessFs): void {
 function reopenDetached(fs: ProcessFs, original: ProcessStream, flags: number): ProcessStream {
   if (flags & 0o200000) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
   if (
-    (flags & (O_ACCMODE | O_PATH | O_TRUNC)) !== 0 ||
-    (original.flags & O_ACCMODE) === O_WRONLY ||
-    original.flags & O_PATH
+    !(flags & O_PATH) &&
+    ((flags & (O_ACCMODE | O_TRUNC)) !== 0 ||
+      (original.flags & O_ACCMODE) === O_WRONLY ||
+      original.flags & O_PATH)
   )
     throw new fs.ErrnoError(wasiErrno('EACCES'));
   const copy = fs.dupStream(original, -1);
