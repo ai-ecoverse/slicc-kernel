@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
   push:
     branches: [main]
@@ -21,7 +22,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: ai-ecoverse/slicc-shared-web/.github/workflows/pipeline.yml@v3.2.0
+    uses: ai-ecoverse/slicc-shared-web/.github/workflows/pipeline.yml@4a47f4f2dc7f6f1d6a4c17f30cbbb103611db5d3
     secrets:
       AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
       SLICC_ISSUES_TOKEN: ${{ secrets.SLICC_ISSUES_TOKEN }}
