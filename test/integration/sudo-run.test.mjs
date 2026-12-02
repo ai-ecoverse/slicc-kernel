@@ -244,7 +244,7 @@ test('a replay that omits a required digest is refused and names the missing fie
   const req = await ask('sudo ./alias');
   assert.match(req.chainSha256, /^[0-9a-f]{64}$/);
   assert.match(req.routeSha256, /^[0-9a-f]{64}$/);
-  const changed = `sudo: ${path} changed since it was requested`;
+  const changed = 'sudo: ./alias changed since it was requested';
   for (const fields of [['chainSha256'], ['routeSha256'], ['chainSha256', 'routeSha256']]) {
     const saved = { ...req };
     for (const field of fields) delete saved[field];
