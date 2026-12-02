@@ -60,7 +60,7 @@ import {
   type DeviceAccess,
   deviceAt,
   deviceFile,
-  type FdTable,
+  FdTable,
   type HeldMeta,
   heldFile,
   KernelError,
@@ -124,6 +124,7 @@ import { repeating } from './timer.ts';
 import type { KernelTty, Termios } from './tty.ts';
 import { isDatagram } from './unix-dgram.ts';
 import {
+  detachedDescriptions,
   present,
   refuseReadonly,
   type VersionPin,
@@ -145,7 +146,16 @@ function aborted(signal: AbortSignal): Promise<never> {
   });
 }
 
+export interface DetachedGroup {
+  op: 'fd-detached-group';
+  path: string;
+  orphan: DetachedInode;
+  contents: Uint8Array;
+  descriptions: { flags: number; position: number; slots?: number[] }[];
+}
+
 export type WasmSyscall =
+  | DetachedGroup
   | {
       op: 'fd-read';
       fd: number;
@@ -195,7 +205,7 @@ export type WasmSyscall =
   | { op: 'fd-pwrite'; fd: number; offset: number; body: Uint8Array }
   | { op: 'fd-resize'; fd: number; size: number; posix?: true }
   | { op: 'fd-vfs-stat'; fd: number; identity?: boolean; full?: boolean }
-  | { op: 'fd-chmod'; fd: number; mode: number }
+  | { op: 'fd-chmod'; fd: number; mode: number; viaAlias?: true }
   | { op: 'fd-chown'; fd: number; uid?: number; gid?: number }
   | { op: 'fd-utimes'; fd: number; atimeMs: number | null; mtimeMs: number | null; now?: boolean }
   | { op: 'fd-path-flush'; path: string; durable?: true }
@@ -418,6 +428,7 @@ function isVfsSyscall(req: FdSyscall): req is VfsSyscall {
 }
 
 const PATH_FD_OPS: ReadonlySet<string> = new Set([
+  'fd-reopen',
   'fd-info',
   'fd-vfs-stat',
   'fd-close',
@@ -512,6 +523,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'dl-unlock',
   'fd-renumber',
   'fd-promote',
+  'fd-detached-group',
   'fd-open-tty',
   'fd-tty-names',
   'fd-tty-owner',
@@ -1264,6 +1276,7 @@ export class WasmProcess {
         'fd' in req &&
         typeof req.fd === 'number' &&
         !PATH_FD_OPS.has(req.op) &&
+        !(req.op === 'fd-chmod' && req.viaAlias) &&
         this.fds.has(req.fd) &&
         this.fds.get(req.fd).file.pathOnly
       )
@@ -2087,14 +2100,17 @@ export class WasmProcess {
     req: Extract<FdSyscall, { op: 'fd-reopen' }>,
     cancelled: AbortSignal
   ): Promise<number | null> {
-    if (!(req.flags & O_PATH))
-      return this.fds.reopen(
+    const file = this.fds.get(req.fd).file;
+    if (!(req.flags & O_PATH)) {
+      const opened = await this.fds.reopen(
         req.fd,
         req.flags,
         (source) => this.reopenFile(source, req.flags, cancelled),
-        req.ifAvailable
+        req.ifAvailable || file.pathOnly
       );
-    const file = this.fds.get(req.fd).file;
+      if (opened === null && !req.ifAvailable) throw new KernelError('EBADF');
+      return opened;
+    }
     if (req.flags & 0o200000 && !file.stat) throw new KernelError('ENOTDIR');
     if (file.metadataRef) return this.fds.install(file.metadataRef(), 3);
     if (file.stat)
@@ -2247,6 +2263,8 @@ export class WasmProcess {
         return { ok: true, kind: 'json', json: await this.searchDir(req.fd, req.hold) };
       case 'fd-hold-dir':
         return { ok: true, kind: 'json', json: await this.holdDirectory(req.path, req.id) };
+      case 'fd-detached-group':
+        return { ok: true, kind: 'json', json: this.promoteDetached(req) };
       case 'fd-promote':
         await this.promote(req);
         return { ok: true, kind: 'void' };
@@ -2348,7 +2366,7 @@ export class WasmProcess {
         return this.heldMetadata(file.stat.bind(file), req, file);
       case 'fd-chmod':
       case 'fd-chown':
-        return this.heldMetadata(file.stat.bind(file), req);
+        return this.heldMetadata(file.stat.bind(file), req, file);
     }
   }
 
@@ -2365,6 +2383,22 @@ export class WasmProcess {
       };
     const vfs = await file.stat();
     if (!req.full || 'stat' in vfs) return { ok: true, kind: 'json', json: vfs };
+    if (vfs.orphan && file.clockOwner)
+      return {
+        ok: true,
+        kind: 'json',
+        json: {
+          ...vfs,
+          stat: {
+            ...file.clockOwner,
+            isFile: true,
+            isDirectory: false,
+            size: vfs.size,
+            mode: 0o100000 | (file.clockOwner.mode & 0o7777),
+            nlink: 0,
+          },
+        },
+      };
     const st = vfs.orphan ? undefined : await this.heldStat(vfs).catch(() => undefined);
     return { ok: true, kind: 'json', json: { ...vfs, ...(st ? { stat: statJson(st) } : {}) } };
   }
@@ -2417,6 +2451,38 @@ export class WasmProcess {
     if (handle !== undefined) return this.keptHandle?.(handle) ?? path;
     const kept = this.keptPath?.(path);
     return kept !== undefined && !(await present(this.options.fs, path, true)) ? kept : path;
+  }
+
+  private promoteDetached(req: DetachedGroup): number[] {
+    const used = new Set(this.fds.numbers());
+    const reserved = new Set<number>();
+    let next = 3;
+    const targets = req.descriptions.map(({ flags, position, slots }) => {
+      if (!Number.isSafeInteger(position) || position < 0 || (flags & 3) === 3)
+        throw new KernelError('EINVAL');
+      if (!slots) {
+        while (used.has(next)) next++;
+        if (next >= FdTable.MAX_FDS) throw new KernelError('EMFILE');
+        return [next++];
+      }
+      if (!slots.length) throw new KernelError('EINVAL');
+      for (const fd of slots) {
+        if (!this.fds.get(fd).file.held || reserved.has(fd)) throw new KernelError('EBADF');
+        reserved.add(fd);
+      }
+      return slots;
+    });
+    const describe = detachedDescriptions(this.options.fs, req.path, req.orphan, req.contents);
+    return req.descriptions.map(({ flags, position }, i) => {
+      const open = describe(flags, position);
+      const slots = targets[i]!;
+      for (const [index, fd] of slots.entries()) {
+        const cloexec = this.fds.closesOnExec(fd);
+        this.fds.installAt(fd, index ? open.retain() : open);
+        if (cloexec) this.fds.setCloseOnExec(fd);
+      }
+      return slots[0]!;
+    });
   }
 
   private async promote(req: Extract<WasmSyscall, { op: 'fd-promote' }>): Promise<void> {
@@ -2682,6 +2748,14 @@ export class WasmProcess {
     const keeper = this.replacements;
     for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
       const vfs = await stat();
+      if (req.op === 'fd-chmod' && vfs.orphan && file?.metadataRef && file.clockOwner) {
+        const inode = file.clockOwner,
+          g = this.guarded();
+        if (inode.readonly) throw new KernelError('EROFS');
+        inode.mode = (g ? heldChmodMode(g, vfs.path, inode, req.mode) : req.mode) & 0o7777;
+        if (file.clock) file.clock.ctimeMs = Date.now();
+        return { ok: true, kind: 'void' };
+      }
       if (req.op === 'fd-utimes' && vfs.times && file?.clockOwner) {
         vfs.times.update(req, file.clockOwner, vfs.path, this.guarded());
         return { ok: true, kind: 'void' };

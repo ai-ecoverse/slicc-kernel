@@ -361,7 +361,7 @@ export class WasiHost {
   constructor(o: WasiHostOptions) {
     const { kernel } = o;
     const call: WasiKernel['call'] = (req) => {
-      if (req.op !== 'fd-promote') this.fds.flushEarly();
+      if (req.op !== 'fd-promote' && req.op !== 'fd-detached-group') this.fds.flushEarly();
       return kernel.call(req);
     };
     const sys = new Proxy(kernel.sys, {
@@ -1013,7 +1013,7 @@ export class WasiHost {
       if (kind === 'sealed' || kind === 'clipboard') return SEALED_MODE;
       if (kind !== undefined && kind !== 'file')
         return devSync(dev, devFdStat(fd)).mode ?? DEVICE_MODE;
-      return modeOf(this.o.fs.stat(this.refPath(ref)));
+      return modeOf(this.fileMetadata(ref) ?? {});
     };
     const pathOwned = (
       path: string | FdRef,
@@ -1095,6 +1095,12 @@ export class WasiHost {
         const node = at(dirfd, p, l, !(flags & AT_SYMLINK_NOFOLLOW));
         if (typeof node !== 'string') return void this.fdChmod(node, mode);
         const path = target(node, flags);
+        const alias = !(flags & AT_SYMLINK_NOFOLLOW) && this.fdAlias(path);
+        if (alias) {
+          const ref = this.ref(alias.fd);
+          if (ref.entry.type === 'file' || ref.kind === 'file')
+            return void this.fdChmod(ref, mode, true);
+        }
         const bits = mode & 0o7777;
         this.devChange(path, true, { mode: bits }, () => this.o.fs.chmod(path, bits));
       },
@@ -1140,6 +1146,18 @@ export class WasiHost {
     );
   }
 
+  private fileMetadata(ref: FdRef): SyncFsBridgeStat | undefined {
+    if (ref.kind === 'file')
+      return (
+        this.o.kernel.call({ op: 'fd-vfs-stat', fd: ref.fd, full: true }) as {
+          stat?: SyncFsBridgeStat;
+        }
+      ).stat;
+    if (ref.entry.type === 'file' && ref.entry.file.buffer.isOrphan())
+      return ref.entry.file.buffer.bound;
+    return this.o.fs.stat(this.refPath(ref));
+  }
+
   private fdOwner(ref: FdRef): { uid?: number; gid?: number } | undefined {
     const { entry, fd } = ref;
     if (entry.type === 'dir' && entry.detached) return entry.detached;
@@ -1150,7 +1168,7 @@ export class WasiHost {
     if (kind === 'tty') return devSync({ json }, devFdStat(fd));
     if (kind !== 'file') return undefined;
     try {
-      return this.o.fs.stat(this.refPath(ref));
+      return this.fileMetadata(ref);
     } catch (err) {
       if (!GONE.has((err as { code?: unknown })?.code as string)) throw err;
       return undefined;
@@ -1169,10 +1187,14 @@ export class WasiHost {
     this.chownPath(this.refPath(ref), uid, gid, true, handle);
   }
 
-  private fdChmod(ref: FdRef, mode: number): void {
+  private fdChmod(ref: FdRef, mode: number, viaAlias?: true): void {
+    if (ref.entry.type === 'file') {
+      this.fds.promote(ref.fd, true);
+      ref = this.ref(ref.fd);
+    }
     if (this.kernelMetaFd(ref)) {
       if (!this.o.kernel.sys.fdChmod) throw new WasiError('ENOSYS');
-      return void this.o.kernel.sys.fdChmod(ref.fd, mode & 0o7777);
+      return void this.o.kernel.sys.fdChmod(ref.fd, mode & 0o7777, viaAlias);
     }
     this.o.fs.chmod(this.refPath(ref), mode & 0o7777);
   }

@@ -1196,6 +1196,27 @@ export function keepingOpen(
   };
 }
 
+export function detachedDescriptions(
+  fs: VfsFileFs,
+  path: string,
+  inode: DetachedInode,
+  contents: Uint8Array
+) {
+  const node = new VfsNode(fs, path, contents, true);
+  Object.assign(node.owner, detachedInode(inode));
+  return (flags: number, position: number) => {
+    const access = flags & O_ACCMODE;
+    const data = !(flags & PATH_ONLY);
+    return description(
+      node,
+      undefined,
+      { path, flags, position },
+      data && access !== O_WRONLY,
+      data && access !== 0
+    );
+  };
+}
+
 export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): OpenFile {
   const access = opts.flags & O_ACCMODE;
   const named = (opts.flags & PATH_ONLY) !== 0;

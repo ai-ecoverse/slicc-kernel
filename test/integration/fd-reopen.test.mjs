@@ -216,6 +216,16 @@ for (const [name, options] of [
 }
 
 const wasiDetached = `import os
+for alias_first in (False, True):
+    path = "metadata-" + str(alias_first)
+    held = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.unlink(path)
+    os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o644))
+    if alias_first: os.chmod("/proc/self/fd/%d" % held, 0o400)
+    else: os.fchmod(held, 0o400)
+    assert os.stat(path).st_mode & 0o777 == 0o644
+    assert os.fstat(held).st_mode & 0o777 == 0o400
+    os.close(held)
 p = "detached"
 f = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
 os.write(f, b"seed")

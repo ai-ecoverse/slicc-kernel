@@ -363,8 +363,13 @@ export async function chmodMode(g: Guard, path: string, mode: number): Promise<n
   return mode & ~S_ISGID;
 }
 
-export function heldChmodMode(g: Guard, path: string, st: FsStat, mode: number): number {
-  const perm = permOf(st);
+export function heldChmodMode(
+  g: Guard,
+  path: string,
+  st: Pick<FsStat, 'uid' | 'gid' | 'fat'>,
+  mode: number
+): number {
+  const perm = { uid: st.uid ?? 0, gid: st.gid ?? 0 };
   if (!st.fat && g.cred.euid !== 0 && perm.uid !== g.cred.euid) deny(g, 'fchmod', path, 'EPERM');
   if (!g.dac.enforcing || g.cred.euid === 0 || st.fat || inGroup(g.cred, perm.gid)) return mode;
   return mode & ~S_ISGID;
