@@ -285,6 +285,29 @@ describe('closed files committed behind the run', () => {
     });
   }
 
+  it('discards a closed draft only after an exclusive create replaces the deleted file', async () => {
+    const fs = ws.fs;
+    const driver = workspaceDriver(fs, { writeBehind: { idleMs: 60_000, maxMs: 60_000 } });
+    const path = '/recreated';
+    const flags = { write: true, create: true, exclusive: false, truncate: true };
+    const claim = () => driver.open(path, { ...flags, exclusive: true, truncate: false });
+    const draft = async (text) => {
+      const fh = await driver.open(path, flags);
+      await driver.write(fh, 0, new TextEncoder().encode(text));
+      await driver.release(fh);
+    };
+    await fs.writeFile(path, 'first');
+    await draft('retained');
+    await assert.rejects(claim(), { code: 'EEXIST' });
+    await driver.flush();
+    assert.equal(await fs.readFile(path, 'utf8'), 'retained');
+    await draft('obsolete');
+    await fs.rm(path);
+    await driver.release(await claim());
+    await driver.flush(true);
+    assert.equal(await fs.readFile(path, 'utf8'), '');
+  });
+
   it('commits a file rewritten many times in one run about once', async () => {
     await ws.fs.mkdir(`${MOUNT}/wb`, { recursive: true });
     await ws.fs.writeFile(`${MOUNT}/wb/again.sh`, 'old', { mode: 0o750 });

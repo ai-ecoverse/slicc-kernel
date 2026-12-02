@@ -582,6 +582,12 @@ class DriverState {
     const mode = (flags.owner?.mode ?? 0o644) & 0o7777;
     if (flags.exclusive) {
       await this.fs.writeFile(at, new Uint8Array(0), { mode, exclusive: true });
+      const stale = this.drafts.get(at);
+      if (stale) {
+        this.drafts.delete(at);
+        this.closed.delete(at);
+        await stale.abandon();
+      }
       return false;
     }
     const st = {
