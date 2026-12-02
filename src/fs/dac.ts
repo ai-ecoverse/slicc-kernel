@@ -15,7 +15,7 @@ import {
   X_OK,
 } from './access.ts';
 import { inGroup } from './owners.ts';
-import { type FsStat, fsError, type KernelFs, normalizePath, type Perm } from './types.ts';
+import { type FsStat, fsError, type KernelFs, mayLink, normalizePath, type Perm } from './types.ts';
 import { joinName, parentOf } from './walk.ts';
 
 export interface Denial {
@@ -302,10 +302,12 @@ export async function linkable(
   const st = await g.fs.lstat(source.path);
   await inParent(target, 'link', to);
   const dir = await need(target, 'link', parentOf(to), X_OK, DIR);
+  const dest = joinName(dir.path, to.slice(to.lastIndexOf('/') + 1));
+  const checked = { path: source.path, arg2: dest, expected: st };
+  if (!mayLink(g.fs, source.path)) return checked;
   const parent = await target.fs.stat(dir.path);
   if (!parent.isDirectory) throw fsError('ENOTDIR', to);
   if ((parent.dev ?? 0) !== (st.dev ?? 0)) throw fsError('EXDEV', to);
-  const dest = joinName(dir.path, to.slice(to.lastIndexOf('/') + 1));
   const exists = await target.fs.lstat(dest).then(
     () => true,
     (err: unknown) => {
@@ -320,7 +322,7 @@ export async function linkable(
     if (!st.isFile || privileged || !permits(g.cred, perm, R_OK | W_OK, false))
       deny(g, 'link', from, 'EPERM');
   }
-  return { path: source.path, arg2: dest, expected: st };
+  return checked;
 }
 
 export async function chmodMode(g: Guard, path: string, mode: number): Promise<number> {
