@@ -167,12 +167,18 @@ test('a base that does not build fails the check with the build error', async ()
 test('a test file that drives Chrome is refused, as are a missing file list and an unknown option', async () => {
   const { dir } = await fixture('chrome', {
     'test/integration/tab-page.test.mjs': "import { launch } from './chrome.mjs';\n",
+    'test/integration/tabs.test.mjs':
+      "import { launch } from '@ai-ecoverse/slicc-shared-web/harness';\n",
   });
-  const chrome = onBase(dir, 'test/integration/tab-page.test.mjs');
+  const chrome = onBase(
+    dir,
+    'test/integration/tab-page.test.mjs',
+    'test/integration/tabs.test.mjs'
+  );
   assert.equal(chrome.status, 2, chrome.out);
   assert.match(
     chrome.out,
-    /^on-base: test\/integration\/tab-page\.test\.mjs drives Chrome: run its rows on CI, not on this host$/m
+    /^on-base: test\/integration\/tab-page\.test\.mjs, test\/integration\/tabs\.test\.mjs drives Chrome: run its rows on CI, not on this host$/m
   );
   assert.doesNotMatch(chrome.out, /on-base: base /);
   for (const args of [[], ['--fast', 'test/integration/add.test.mjs'], ['--base']]) {

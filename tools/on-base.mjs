@@ -141,7 +141,9 @@ export async function main(argv, { cwd = process.cwd(), log = console.log } = {}
       return shown.stdout;
     };
     const files = options.files.map((file) => relative(root, resolve(realpathSync(cwd), file)));
-    const chrome = files.filter((file) => /from '\.\/chrome\.mjs'/.test(String(read(file))));
+    const chrome = files.filter((file) =>
+      /from '(?:\.\/chrome\.mjs|@ai-ecoverse\/slicc-shared-web\/harness)'/.test(String(read(file)))
+    );
     if (chrome.length > 0) {
       log(`on-base: ${chrome.join(', ')} drives Chrome: run its rows on CI, not on this host`);
       return 2;
