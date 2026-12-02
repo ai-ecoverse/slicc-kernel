@@ -4,8 +4,14 @@ import { KERNEL_VERSION } from './version.ts';
 
 export type Abi = 'emscripten' | 'wasi' | 'js';
 
+export interface PackageDefault {
+  pkg: string;
+  value: string;
+}
+
 export interface Command {
   manifests?: readonly string[];
+  missingEnv?: Record<string, PackageDefault>;
   envPaths?: readonly string[];
   name: string;
   abi: Abi;
@@ -233,12 +239,22 @@ async function withPackagePaths(
   if (!command.env) return command;
   const env: Record<string, string> = {};
   const envPaths = new Set<string>();
+  const missingEnv: Record<string, PackageDefault> = {};
   for (const [key, value] of Object.entries(command.env)) {
     const path = !value.startsWith('/') && value.includes('/') && inside(pkg, value);
-    if (path && provenance) envPaths.add(path);
-    env[key] = path && (await fs.exists(path)) ? path : value;
+    const present = path && (await fs.exists(path));
+    if (path && provenance) {
+      envPaths.add(path);
+      if (!present) missingEnv[key] = { pkg, value };
+    }
+    env[key] = present ? path : value;
   }
-  return { ...command, env, ...(envPaths.size ? { envPaths: [...envPaths] } : {}) };
+  return {
+    ...command,
+    env,
+    ...(envPaths.size ? { envPaths: [...envPaths] } : {}),
+    ...(Object.keys(missingEnv).length ? { missingEnv } : {}),
+  };
 }
 
 async function packages(fs: KernelFs, modules: string): Promise<string[]> {
