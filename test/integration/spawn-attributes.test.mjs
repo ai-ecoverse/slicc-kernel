@@ -254,25 +254,65 @@ test('a truncating open action uses the writable detached inode, not its replace
   assert.equal(r.status, 0, r.stderr);
 });
 
-test('a SETSID open action can claim an unowned pty for the new session', async () => {
+async function installPtyProbe(name, body) {
   const wabt = await wabtInit();
   const mod = wabt.parseWat(
     'stage.wat',
     `(module (import "test" "run" (func $run (result i32))) (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) (memory (export "memory") 1) (func (export "_start") (call $exit (call $run))))`
   );
-  await kernel.writeFile('/node_modules/pty-stage/main.wasm', mod.toBinary({}).buffer);
+  const dir = '/node_modules/' + name;
+  await kernel.writeFile(dir + '/main.wasm', mod.toBinary({}).buffer);
   mod.destroy();
   await kernel.writeFile(
-    '/node_modules/pty-stage/package.json',
+    dir + '/package.json',
     JSON.stringify({
-      slicc: { abi: 'wasi', commands: { 'pty-stage': { wasm: 'main.wasm', imports: 'host.mjs' } } },
+      slicc: { abi: 'wasi', commands: { [name]: { wasm: 'main.wasm', imports: 'host.mjs' } } },
     })
   );
   await kernel.writeFile(
-    '/node_modules/pty-stage/host.mjs',
-    `export function createImports(ctx){return {test:{run(){const fd=ctx.syscall({op:'pty-open'});try{const n=ctx.syscall({op:'pty-number',fd});ctx.syscall({op:'pty-lock',fd,lock:false});const child=ctx.spawn({argv:['/tmp/spawnattrs.wasm','session-slave','/dev/pts/'+n]});return ctx.wait(child.pid).status;}finally{ctx.syscall({op:'fd-close',fd});}}}};}`
+    dir + '/host.mjs',
+    `export function createImports(ctx){return {test:{run(){const call=r=>ctx.syscall(r);const drop=()=>call({op:'proc-setcred',change:{euid:${uid},ruid:${uid},suid:${uid}}});const denied=(code,fn)=>{try{fn();return false;}catch(e){return e.code===code;}};${body}}}};}`
   );
-  const r = await kernel.run(['pty-stage']);
+}
+
+const withUnownedPty = (body) =>
+  `const master=call({op:'pty-open'});const n=call({op:'pty-number',fd:master});call({op:'pty-lock',fd:master,lock:false});${body}`;
+
+for (const [name, mode, change] of [
+  ['pty-stage', 'session-slave', ''],
+  ['pty-write', 'session-write', 'drop();'],
+]) {
+  test(`SETSID controlling-terminal acquisition through a ${mode} action`, async () => {
+    await installPtyProbe(
+      name,
+      withUnownedPty(
+        `${change}const child=ctx.spawn({argv:['/tmp/spawnattrs.wasm','${mode}','/dev/pts/'+n]});return ctx.wait(child.pid).status;`
+      )
+    );
+    const r = await kernel.run([name]);
+    assert.equal(r.status, 0, r.stderr);
+  });
+}
+
+test('a group-write-only pty descriptor cannot become a non-root controlling terminal by ioctl', async () => {
+  await installPtyProbe(
+    'pty-write-ioctl',
+    withUnownedPty(
+      `drop();const fd=call({op:'pty-slave-open',n,flags:1,noctty:true});try{return denied('EPERM',()=>call({op:'pty-ctty',fd})) && denied('ENXIO',()=>call({op:'fd-open-tty',flags:1})) ? 0 : 1;}finally{call({op:'fd-close',fd});}`
+    )
+  );
+  const r = await kernel.run(['pty-write-ioctl']);
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('opening /dev/tty checks the controlling inode with the current credentials', async () => {
+  await installPtyProbe(
+    'pty-ctty-mode',
+    withUnownedPty(
+      `const fd=call({op:'pty-slave-open',n,flags:1,noctty:true});try{call({op:'pty-ctty',fd});drop();const w=call({op:'fd-open-tty',flags:1});call({op:'fd-close',fd:w});return denied('EACCES',()=>call({op:'fd-open-tty',flags:2})) ? 0 : 1;}finally{call({op:'fd-close',fd});}`
+    )
+  );
+  const r = await kernel.run(['pty-ctty-mode']);
   assert.equal(r.status, 0, r.stderr);
 });
 

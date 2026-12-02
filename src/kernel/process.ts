@@ -1283,6 +1283,7 @@ export class WasmProcess {
         const sizesRead = this.sizesRead;
         const ctx = {
           pid: this.pid,
+          euid: this.cred.euid,
           fds: this.fds,
           ptys,
           jobs,
@@ -1915,7 +1916,7 @@ export class WasmProcess {
     const tty =
       name === undefined ? this.controllingTerminal() : this.options.jobs?.terminalNamed(name);
     if (!tty) throw new KernelError('ENXIO');
-    if (name !== undefined) ttyOpenable(this.guarded(), tty, openAccess(flags));
+    ttyOpenable(this.guarded(), tty, openAccess(flags));
     const file = tty.file();
     return this.fds.installOpened(this.options.outputFilter?.(file) ?? file, flags);
   }

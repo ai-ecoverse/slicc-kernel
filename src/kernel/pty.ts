@@ -207,6 +207,7 @@ export const PTY_OPS: readonly PtySyscall['op'][] = [
 
 export interface PtyContext {
   pid: number;
+  euid: number;
   fds: FdTable;
   ptys?: PtyTable;
   jobs?: JobTable;
@@ -251,7 +252,7 @@ export function ptySyscall(req: PtySyscall, ctx: PtyContext): SyncFsResult {
       const slave = pair.openSlave();
       const fd = ctx.fds.installOpened(ctx.outputFilter?.(slave) ?? slave, flags);
 
-      if (!req.noctty) ctx.acquireTerminal(pair.slave);
+      if (!req.noctty && ctx.fds.get(fd).file.read) ctx.acquireTerminal(pair.slave);
       return json(fd);
     }
     case 'pty-number':
@@ -261,7 +262,8 @@ export function ptySyscall(req: PtySyscall, ctx: PtyContext): SyncFsResult {
       return done;
     case 'pty-ctty': {
       const tty = terminalOf(ctx, req.fd);
-      if (ctx.fds.get(req.fd).file.device) throw new KernelError('EPERM');
+      const { file } = ctx.fds.get(req.fd);
+      if (file.device || (!file.read && ctx.euid !== 0)) throw new KernelError('EPERM');
 
       const leader = ctx.jobs?.getsid(ctx.pid, 0) === ctx.pid;
       if (leader && ctx.jobs?.controllingTerminal(ctx.pid) === tty) return done;

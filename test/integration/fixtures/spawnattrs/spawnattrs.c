@@ -195,6 +195,17 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && !strcmp(argv[1], "device-flags")) return mode_checks("/dev/zero",0);
     if (argc == 3 && !strcmp(argv[1], "session-slave")) return mode_checks(argv[2],1);
+    if (argc == 3 && !strcmp(argv[1], "session-write")) {
+        __wasi_proc_spawn_fd_op_t op = device_open(80, argv[2], __WASI_RIGHTS_FD_WRITE, 0, 0);
+        return device_child("no-ctty", 1, &op, 1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "no-ctty")) {
+        if (!isatty(80)) return 8;
+        int tty = open("/dev/tty", O_WRONLY);
+        if (tty < 0) return errno == ENXIO ? 0 : errno;
+        close(tty);
+        return 9;
+    }
     if (argc == 2 && !strcmp(argv[1], "check-device")) return check_device(0);
     if (argc == 2 && !strcmp(argv[1], "check-session")) return check_device(1);
     if (argc == 3 && strcmp(argv[1], "thread-mask") == 0) {
