@@ -34,7 +34,9 @@ export type DenialHook = (denial: Denial) => void;
 
 export const MAX_DENIAL_KEYS = 10_000;
 
+const S_ISUID = 0o4000;
 const S_ISGID = 0o2000;
+const S_IXGRP = 0o010;
 const DIR = { directory: true } as const;
 
 export class Dac {
@@ -299,8 +301,10 @@ export async function linkable(
   const source = await need(g, 'link', from, 0, { follow });
   const perm = source.perm;
   if (perm && g.cred.euid !== 0 && perm.uid !== g.cred.euid) {
-    const safe = permits(g.cred, perm, R_OK | W_OK, false);
-    if (!safe && (await present(g.fs, source.path, false))) deny(g, 'link', from, 'EPERM');
+    const st = await g.fs.lstat(source.path);
+    const privileged = st.mode & S_ISUID || (st.mode & S_ISGID && st.mode & S_IXGRP);
+    if (!st.isFile || privileged || !permits(g.cred, permOf(st), R_OK | W_OK, false))
+      deny(g, 'link', from, 'EPERM');
   }
   await inParent(target, 'link', to);
 }

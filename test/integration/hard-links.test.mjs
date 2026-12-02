@@ -83,6 +83,78 @@ test('protected hard links under enforce: who may link whose file', async (t) =>
   assert.deepEqual(lines(root), ['2'], root.stderr);
 });
 
+for (const [runtime, options] of [
+  ['glue', {}],
+  ['kernel', { emscripten: 'kernel' }],
+  ['JSPI', { emscripten: 'kernel', blocking: 'async' }],
+  ['WASI', {}],
+  ['JS', {}],
+]) {
+  test(`protected hardlinks check file type and privileged mode bits in ${runtime}`, {
+    skip: !!options.blocking && typeof WebAssembly.Suspending !== 'function',
+    timeout: 60000,
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce', ...options });
+    t.after(() => kernel.terminate());
+    await install(kernel, 'wasm-coreutils');
+    const run = async (argv, user) => kernel.run(argv, { cwd: '/', user });
+    const ok = async (argv, user) => {
+      const result = await run(argv, user);
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+    };
+    await kernel.users.add({ name: 'bob' });
+    await ok(['mkdir', '-p', '/mnt/t']);
+    await kernel.mount({ type: 'tmpfs', source: 'tmpfs', target: '/mnt/t' });
+    await ok(['chmod', '1777', '/mnt/t']);
+    const probe = async (from, to, user) =>
+      run(
+        runtime === 'WASI'
+          ? ['linktest', from, to]
+          : runtime === 'JS'
+            ? ['jslink', from, to]
+            : ['ln', from, to],
+        user
+      );
+    if (runtime === 'WASI')
+      for (const f of ['package.json', 'bin/linktest.wasm'])
+        await kernel.writeFile(
+          '/node_modules/linktest/' + f,
+          await readFile(new URL('fixtures/linktest/' + f, import.meta.url))
+        );
+    if (runtime === 'JS') {
+      await kernel.writeFile(
+        '/node_modules/jslink/package.json',
+        JSON.stringify({ slicc: { commands: { jslink: { abi: 'js', module: 'probe.mjs' } } } })
+      );
+      await kernel.writeFile(
+        '/node_modules/jslink/probe.mjs',
+        'export default async function main(ctx) { try { await ctx.fs.link(ctx.argv[1],ctx.argv[2]); } catch(e) { await ctx.write(2,e.code); return 1; } }'
+      );
+    }
+    for (const [name, mode, safe] of [
+      ['fifo', '0666', false],
+      ['setuid', '4666', false],
+      ['setgid-exec', '2676', false],
+      ['setgid', '2666', true],
+      ['plain', '0666', true],
+    ]) {
+      const source = '/mnt/t/' + name;
+      await ok([name === 'fifo' ? 'mkfifo' : 'touch', source]);
+      await ok(['chmod', mode, source]);
+      const dest = source + '-bob';
+      const result = await probe(source, dest, 'bob');
+      if (safe) assert.equal(result.status, 0, result.stderr + result.stdout);
+      else {
+        assert.notEqual(result.status, 0, name);
+        assert.match(result.stderr + result.stdout, /EPERM|Operation not permitted/i, name);
+        assert.notEqual((await run(['stat', dest])).status, 0);
+      }
+      const owner = await probe(source, source + '-owner');
+      assert.equal(owner.status, 0, name + ': ' + owner.stderr + owner.stdout);
+    }
+  });
+}
+
 const PACK = 'cd /mnt/t && mkdir src && printf hi > src/a && ln src/a src/b && tar cf l.tar src';
 
 test('tar cf stores the second name of a linked file as a link member (users: enforce)', async (t) => {
