@@ -864,15 +864,21 @@ function mountPoints(ctx: EmContext, state: FilesState): Set<string> {
   return out;
 }
 
+const FIXED_LEAVES = new Set([
+  ...OWN_MOUNTS,
+  ...EMSCRIPTEN_FIXED_DIRS.map((p) => p.slice(p.lastIndexOf('/') + 1)),
+]);
+
 function removeDir(ctx: EmContext, state: FilesState, path: string): void {
   const fs = ctx.host.o.fs;
-  const entry = joinName(physicalPath(fs, parentOf(path)), path.slice(path.lastIndexOf('/') + 1));
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  const entry = FIXED_LEAVES.has(name) ? joinName(physicalPath(fs, parentOf(path)), name) : path;
   devRemove(ctx, entry);
   if (entry === '/' || OWN_MOUNTS.has(entry.slice(1)) || EMSCRIPTEN_FIXED_DIRS.includes(entry)) {
-    if (!fs.lstat(path).isDirectory) throw new EmError(EM.NOTDIR);
+    if (!fs.lstat(entry).isDirectory) throw new EmError(EM.NOTDIR);
     throw new EmError(EM.BUSY);
   }
-  fs.rmdir(path);
+  fs.rmdir(entry);
   state.mounts?.delete(entry);
 }
 
