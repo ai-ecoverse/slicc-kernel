@@ -12,6 +12,7 @@ import { inodeOf, normalizePath, resolvePath } from '../fs/types.ts';
 import { parentOf } from '../fs/walk.ts';
 import type { Cred } from '../kernel/cred.ts';
 import { wasiErrno } from '../process/wasi-errno.ts';
+import { departedPath } from './emscripten-held-cwd.ts';
 import { EMSCRIPTEN_FIXED_DIRS } from './emscripten-mounts.ts';
 import {
   type DirectoryAlias,
@@ -1950,11 +1951,11 @@ function parentOperand(
   Fs: Pick<LiveLinkFs, 'sliccCwdGone' | 'sliccCwdParent' | 'ErrnoError'>,
   path: string
 ): { path: string; route?: DirectoryRoute } {
-  if ((path !== '..' && !path.startsWith('../')) || !Fs.sliccCwdGone?.()) return { path };
-  const parent = Fs.sliccCwdParent?.();
-  if (!parent) throw new Fs.ErrnoError(wasiErrno('ENOENT'));
-  const name = parent.root.replace(/\/$/, '') + path.slice(2);
-  return { path: name || '/', route: { ...parent, fd: DEPARTED_PARENT, path: name || '/' } };
+  if (path.startsWith('/') || !Fs.sliccCwdGone?.()) return { path };
+  let parent: { root: string; id: string } | undefined;
+  const name = departedPath(path, () => (parent = Fs.sliccCwdParent?.())?.root);
+  if (!parent || name === undefined) throw new Fs.ErrnoError(wasiErrno('ENOENT'));
+  return { path: name, route: { ...parent, fd: DEPARTED_PARENT, path: name } };
 }
 
 function crossMountLink(Fs: LiveLinkFs, parent: LiveFsNode, to: string): never {
@@ -2072,7 +2073,6 @@ function stripped(path: string): string {
 }
 
 function walkParts(Fs: LiveDotsFs, path: string, parent?: boolean): string[] {
-  path = parentOperand(Fs, path).path;
   const base = path.startsWith('/') ? '' : (Fs.cwd?.() ?? '/');
   const parts = (base + '/' + path).split('/').filter(Boolean).reverse();
   if (parent) parts.shift();
@@ -2142,6 +2142,7 @@ function directoryStart(Fs: LiveDotsFs, path: string, opts: LookupOpts) {
 }
 
 function startWalk(Fs: LiveDotsFs, root: () => LiveFsNode, path: string, opts: LookupOpts) {
+  path = parentOperand(Fs, path).path;
   const start = directoryStart(Fs, path, opts);
   return {
     parts: walkParts(Fs, start ? start.suffix || '/' : path, opts.parent),

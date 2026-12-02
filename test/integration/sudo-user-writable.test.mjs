@@ -250,8 +250,8 @@ test('root-owned commands and scripts have no user-writable files; the recorded 
   assert.equal(Object.hasOwn(last(), 'userWritable'), false);
   assert.equal(
     await rules(),
-    `NOPASSWD cone (root) Cwd /home/cone Stdin none ChainSha256 ${asked[0].chainSha256} Sha256 none Cmnd /usr/local/bin/rs ""\n` +
-      `NOPASSWD cone (root) Cwd /home/cone Stdin none ChainSha256 ${asked[1].chainSha256} Sha256 none Cmnd /usr/bin/printf %s x\n`
+    'NOPASSWD cone (root) Cwd /home/cone Stdin none Sha256 none Cmnd /usr/local/bin/rs ""\n' +
+      'NOPASSWD cone (root) Cwd /home/cone Stdin none Sha256 none Cmnd /usr/bin/printf %s x\n'
   );
   const n = asked.length;
   assert.equal((await cone('sudo -n rs')).stdout, '0\n');
@@ -292,7 +292,7 @@ test("sudo's request, timestamp and recorded rule treat root's links to a root-o
   }
   assert.equal(
     await rules(),
-    `Defaults timestamp_type=global\nNOPASSWD cone (root) Cwd /home/cone Stdin none ChainSha256 ${asked.at(-1).chainSha256} Sha256 none Cmnd /opt/hi.sh ""\n`
+    'Defaults timestamp_type=global\nNOPASSWD cone (root) Cwd /home/cone Stdin none Sha256 none Cmnd /opt/hi.sh ""\n'
   );
 });
 

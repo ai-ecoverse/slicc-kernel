@@ -92,6 +92,7 @@ const LISTINGS = new Set(['readdir', 'readdirStat']);
 const REMOVALS = new Set(['rm', 'rename']);
 const RETRY = Symbol('retry');
 const PRIVATE_COPY = Symbol('private-copy');
+const PRIVATE_NATIVE = Symbol('private-native');
 const ACK_SAMPLES = 4096;
 const INTENT_POLL_MS = 5;
 
@@ -1841,6 +1842,9 @@ export class OpfsFs implements KernelFs {
       const name = baseOf(link.path);
       if (!children.has(name)) children.set(name, link);
     }
+    for (const backup of this.hiddenBackups) {
+      if (parentOf(backup) === found.path) children.delete(baseOf(backup));
+    }
     return [found.path, [...children].sort(([a], [b]) => (a < b ? -1 : 1))];
   }
 
@@ -2626,6 +2630,7 @@ export class OpfsFs implements KernelFs {
     await gate.enter(op);
     const leave = () => gate.leave(op);
     let sessionOwnsAdmission = false;
+    let native = false;
     try {
       if (name === 'writeSession') {
         const session = (await inner.apply(inside, args)) as WriteSession;
@@ -2637,21 +2642,59 @@ export class OpfsFs implements KernelFs {
       try {
         return await inner.apply(inside, args);
       } catch (err) {
-        if (err !== PRIVATE_COPY) throw err;
+        native = err === PRIVATE_NATIVE;
+        if (!native && err !== PRIVATE_COPY) throw err;
       }
     } finally {
       if (!sessionOwnsAdmission) leave();
     }
-    const exclusive = view(inside, { privateCopyReady: true });
-    return gate.exclusive(op, () => inner.apply(exclusive, args));
+    const exclusive = view(inside, {
+      privateCopyReady: true,
+      beforePrivateCopy: () => gate.drain(op, false),
+    });
+    return gate.exclusive(op, () => inner.apply(exclusive, args), native);
+  }
+
+  private swapEntry(path: string): Promise<Handle | undefined> {
+    return this.exactly(() => this.handle(path)).catch((err: unknown) => {
+      if (!missing(err)) throw err;
+      return undefined;
+    });
   }
 
   private privateCopyReady = false;
+  private beforePrivateCopy?: () => Promise<void>;
 
   private usePrivateCopy(handle: Handle, staging: boolean): boolean {
     if (!this.privateRename) return false;
     if (this.privateCopyReady) return true;
+    if (staging && movable(handle)) throw PRIVATE_NATIVE;
     if (staging || !movable(handle)) throw PRIVATE_COPY;
+    return false;
+  }
+
+  private async swapNative(
+    source: Located,
+    parent: FileSystemDirectoryHandle,
+    name: string,
+    target: FileSystemDirectoryHandle,
+    emptyBackup: string,
+    intent: string
+  ): Promise<boolean> {
+    let staged = false;
+    const reset = async () => {
+      if (staged && !(await this.moved(target, parent, name, false))) throw fsError('EIO', name);
+      await this.dropSwapIntent(intent, emptyBackup);
+    };
+    try {
+      staged = await this.moved(target, parent, baseOf(emptyBackup), false);
+      if (staged) this.forget(resolvePath(parentOf(emptyBackup), name));
+      if (staged && (await this.moved(source.handle as Handle, parent, name, false))) return true;
+    } catch (err) {
+      await reset();
+      throw err;
+    }
+    await reset();
     return false;
   }
 
@@ -2668,6 +2711,18 @@ export class OpfsFs implements KernelFs {
     const copies: Copies = new Map();
     const [entry] = await this.meta.get([source.path]);
     const root = { ino: occupied(entry).ino ?? inodeOf(source.path), ...owner };
+    if (target?.kind === 'directory' && movable(target) && movable(handle)) {
+      const backup = '.slicc-empty-' + crypto.randomUUID();
+      const emptyBackup = resolvePath(parent.path, backup);
+      const intent = await this.intend({ from: source.path, to, root, emptyBackup });
+      if (await this.swapNative(source, dir, name, target, emptyBackup, intent)) {
+        this.forget(source.path);
+        this.forget(to);
+        await this.commitPrivateCopy(source.path, to, root, intent, copies, emptyBackup);
+        return;
+      }
+    }
+    await this.beforePrivateCopy?.();
     const intent = await this.intend({ from: source.path, to, root, privateCopy: true });
     try {
       await this.duplicate(handle, dir, name, copies, '');
@@ -2687,12 +2742,33 @@ export class OpfsFs implements KernelFs {
     await this.commitPrivateCopy(source.path, to, root, intent, copies);
   }
 
+  private async dropSwapIntent(intent: string, backup: string) {
+    await this.meta.update(intent, () => undefined);
+    this.hiddenBackups.delete(backup);
+  }
+
+  private async cleanSwapIntent(intent: string, backup: string): Promise<void> {
+    try {
+      await this.clearPrivateBackup(backup);
+    } catch {
+      return;
+    }
+    await this.dropSwapIntent(intent, backup);
+  }
+
+  private async clearPrivateBackup(backup: string) {
+    await this.removePhysical(backup, false).catch((err: unknown) => {
+      if (!missing(err)) throw err;
+    });
+  }
+
   private async commitPrivateCopy(
     from: string,
     to: string,
     root: RenameRoot,
     intent: string,
-    copies: Copies
+    copies: Copies,
+    emptyBackup?: string
   ) {
     const { ino, ...owner } = root;
     const entries = await this.meta.get([from, to]);
@@ -2705,11 +2781,15 @@ export class OpfsFs implements KernelFs {
       );
     }
     this.movePending(from, to);
-    await this.removePhysical(from, true);
-    await this.meta.update(intent, () => undefined);
+    if (!emptyBackup) await this.removePhysical(from, true);
     await this.restamp(to, copies);
     this.changed(from, to);
     this.touch(Date.now(), parentOf(from), parentOf(to));
+    if (emptyBackup) {
+      await this.intend({ from, to, root, emptyBackup, cleanupOnly: true }, intent);
+      return this.cleanSwapIntent(intent, emptyBackup);
+    }
+    await this.meta.update(intent, () => undefined);
   }
 
   private async duplicate(
@@ -2726,6 +2806,8 @@ export class OpfsFs implements KernelFs {
       await this.duplicate(child, dir, child.name, copies, rest + '/' + child.name);
   }
 
+  private readonly hiddenBackups = new Set<string>();
+
   private readonly renamingDirs = new Set<{ from: string; to: string; done: Promise<void> }>();
 
   private intents = 0;
@@ -2736,6 +2818,7 @@ export class OpfsFs implements KernelFs {
   ): Promise<string> {
     const record = { ...rename, at: Date.now() * 1000 + (this.intents++ % 1000) };
     await this.meta.update(at, () => ({ path: at, rename: record }));
+    if (rename.emptyBackup) this.hiddenBackups.add(rename.emptyBackup);
     return at;
   }
 
@@ -2795,16 +2878,58 @@ export class OpfsFs implements KernelFs {
     return intents.length;
   }
 
+  private async finishPrivateSwap(
+    intent: string,
+    from: string,
+    to: string,
+    root: RenameRoot,
+    backup: string,
+    left: boolean
+  ) {
+    const [src, dest] = await this.meta.get([from, to]);
+    if (dest?.ino === root.ino && (src?.vacated || src?.ino !== root.ino)) {
+      await this.intend({ from, to, root, emptyBackup: backup, cleanupOnly: true }, intent);
+      return this.cleanSwapIntent(intent, backup);
+    }
+    if (!left) {
+      if ((await this.swapEntry(to))?.kind !== 'directory') throw fsError('EIO', to);
+      return this.commitPrivateCopy(from, to, root, intent, new Map(), backup);
+    }
+    const staged = await this.swapEntry(backup);
+    if (staged) {
+      if (await this.swapEntry(to)) {
+        await this.intend({ from, to, root, emptyBackup: backup, cleanupOnly: true }, intent);
+        return this.cleanSwapIntent(intent, backup);
+      }
+      const dir = await this.dir(parentOf(to));
+      if (!(await this.moved(staged, dir, baseOf(to), false))) throw fsError('EIO', to);
+    }
+    await this.dropSwapIntent(intent, backup);
+  }
+
   private async finishRename(entry: MetaEntry): Promise<void> {
     const [current] = await this.meta.under(entry.path);
     if (current?.rename === undefined) return;
-    const { from, to, replace, root } = current.rename;
+    const { from, to, replace, root, emptyBackup, cleanupOnly } = current.rename;
+    if (emptyBackup) this.hiddenBackups.add(emptyBackup);
+    if (emptyBackup && cleanupOnly) return this.cleanSwapIntent(entry.path, emptyBackup);
     const { promise, resolve } = Promise.withResolvers<void>();
     const barrier = { from, to, done: promise };
     this.renamingDirs.add(barrier);
     this.forget(from);
     this.forget(to);
     try {
+      if (current.rename.emptyBackup && root) {
+        await this.finishPrivateSwap(
+          entry.path,
+          from,
+          to,
+          root,
+          current.rename.emptyBackup,
+          !!(await this.swapEntry(from))
+        );
+        return;
+      }
       const left = await this.real(from);
       if (current.rename.privateCopy) {
         if (left) {
@@ -3251,7 +3376,9 @@ export class OpfsFs implements KernelFs {
     let removed = 0;
     const entries = await this.meta.all();
     const carried = new Set(entries.filter((e) => !e.vacated).map((e) => e.ino));
-    const checked = entries.filter((e) => !(e.vacated && carried.has(inodeOf(e.path))));
+    const checked = entries.filter(
+      (e) => !e.rename && !(e.vacated && carried.has(inodeOf(e.path)))
+    );
     const real = await this.present(
       checked.flatMap((e) => (e.link === undefined ? [e.path] : [e.path, parentOf(e.path)]))
     );

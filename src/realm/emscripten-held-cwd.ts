@@ -1,17 +1,33 @@
+import { fsError } from '../fs/types.ts';
 import type { HeldCwd, HeldCwdReply } from '../kernel/held-cwd.ts';
 
-export const DELETED = ' (deleted)';
+export function departedPath(path: string, parent: () => string | undefined): string | undefined {
+  const head = /^(?:\.\/+)*\.\.(?=\/|$)/.exec(path);
+  if (!head) return undefined;
+  const root = parent();
+  return root === undefined
+    ? undefined
+    : root.replace(/\/$/, '') + path.slice(head[0].length) || '/';
+}
 
-export const relativeHere = (path: string): boolean =>
-  !path.startsWith('/') && path.split('/')[0] !== '..';
-
-export function cwdFor(cwd: string, held: HeldCwd | undefined, path: string): string {
-  if (!held || path.startsWith('/')) return cwd;
-  if (!held.alive()) return relativeHere(path) ? `${cwd}${DELETED}` : cwd;
-  return held.path ?? cwd;
+export function cwdOperand(
+  cwd: string,
+  held: HeldCwd | undefined,
+  path: string,
+  parent: () => string
+): string {
+  if (path.startsWith('/')) return path;
+  if (held && !held.alive()) {
+    const name = departedPath(path, parent);
+    if (name === undefined) throw fsError('ENOENT', path);
+    return name;
+  }
+  return (held?.path ?? cwd).replace(/\/$/, '') + '/' + path;
 }
 
 export interface HeldCwdFs {
+  ErrnoError: new (errno: number) => Error;
+  sliccCwdOperand?(path: string): string;
   chdir?(path: string): void;
   cwd?(): string;
   currentPath?: string;
@@ -38,7 +54,16 @@ export function holdingCwd(
   };
   Fs.sliccHeldCwd = () => (held.alive() ? current() : cwd.call(Fs));
   Fs.sliccCwdGone = () => !held.alive();
-  Fs.cwd = () => (held.alive() ? current() : `${cwd.call(Fs)}${DELETED}`);
+  Fs.sliccCwdOperand = (path) => {
+    if (path.startsWith('/') || held.alive()) return path;
+    const name = departedPath(path, () => Fs.sliccCwdParent?.().root);
+    if (name === undefined) throw new Fs.ErrnoError(44);
+    return name;
+  };
+  Fs.cwd = () => {
+    if (!held.alive()) throw new Fs.ErrnoError(44);
+    return current();
+  };
   Fs.sliccFchdir = (fd) => {
     const reply = chdirred('', fd);
     if (reply.path === undefined) throw new Error('missing held cwd');
