@@ -127,7 +127,7 @@ test('policy matches the resolved command but a refusal names only the supplied 
   const { kernel, root, policy, asked } = await boot(t);
   await kernel.writeFile('/opt/probe', '#!/bin/bash\nexit 0\n', { mode: 0o755 });
   assert.equal((await root('ln -s /opt/probe /home/cone/alias')).status, 0);
-  await policy('NOPASSWD cone (cone) Cmnd /opt/probe allow');
+  await policy('cone ALL=(cone) NOPASSWD: /opt/probe allow');
   const run = (arg) =>
     kernel.run(['sudo', '-n', '-u', 'cone', './alias', arg], { user: 'cone', cwd: '/home/cone' });
   assert.deepEqual(await run('allow'), { status: 0, stdout: '', stderr: '' });
