@@ -22,19 +22,44 @@ const install = (kernel, name) =>
     `/node_modules/@ai-ecoverse/${name}`
   );
 
-async function booted(t, users = 'enforce') {
+async function booted(t, users = 'enforce', probe = 'linktest') {
   const kernel = await createNodeKernel({ users });
   t.after(() => kernel.terminate());
   for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
   await installDir(
     kernel,
-    fileURLToPath(new URL('fixtures/linktest/', import.meta.url)),
-    '/node_modules/linktest'
+    fileURLToPath(new URL(`fixtures/${probe}/`, import.meta.url)),
+    `/node_modules/${probe}`
   );
   await kernel.run(['mkdir', '-p', '/mnt/t'], { cwd: '/' });
   await kernel.mount({ type: 'tmpfs', source: 'tmpfs', target: '/mnt/t' });
   return (script) => kernel.run(['bash', '-c', script], { cwd: '/' });
 }
+
+test('a legacy Emscripten link uses the live inode and does not follow a final symlink', async (t) => {
+  const bash = await booted(t, 'enforce', 'legacylink');
+  const r = await bash(
+    [
+      'cd /mnt/t',
+      'printf hi > original',
+      'legacylink original other',
+      'printf ! >> other',
+      'cat original',
+      'echo',
+      'stat -c "%i %h" original other',
+      'ln -s original sym',
+      'legacylink sym alias',
+      'stat -c "%F %i %h" sym alias',
+    ].join(' && ')
+  );
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const [link, data, first, second, symlink, sym, alias] = r.stdout.trim().split('\n');
+  assert.deepEqual([link, data, symlink], ['link: ok', 'hi!', 'link: ok']);
+  assert.equal(first, second);
+  assert.match(first, /^\d+ 2$/);
+  assert.equal(sym, alias);
+  assert.match(sym, /^symbolic link \d+ 2$/);
+});
 
 test('ln -L through a symlink on tmpfs links the target', async (t) => {
   const bash = await booted(t);
