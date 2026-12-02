@@ -323,7 +323,7 @@ function accessFlags(ctx: EmContext, fd: number, e: WasiEntry): number {
 function rightsOf(flags: number): bigint {
   const acc = flags & O_ACCMODE;
   if (acc === O_WRONLY) return RIGHTS.ALL & ~RIGHTS.FD_READ;
-  if (acc === O_RDWR) return RIGHTS.ALL;
+  if (acc !== 0) return RIGHTS.ALL;
   return RIGHTS.ALL & ~RIGHTS.FD_WRITE;
 }
 
@@ -447,7 +447,7 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
   if (target === path && !deviceOf(path) && !inDev(path)) refusedLookup(ctx, path);
   const opened = readOnlyCreate(ctx, target, flags, created);
   const fd = fds.open(
-    target,
+    alias === undefined ? target : `/dev/fd/${alias}`,
     oflagsOf(opened),
     rightsOf(flags),
     fdflagsOf(flags),
@@ -485,9 +485,7 @@ function reopenAlias(
     const fd =
       src.type === 'file'
         ? fds.detachedReader(src.file, !!(flags & O_NONBLOCK), !!(flags & O_APPEND))
-        : (ctx.call({ op: 'fd-reopen', fd: alias, write: false, ifAvailable: true }) as
-            | number
-            | null);
+        : (ctx.call({ op: 'fd-reopen', fd: alias, flags, ifAvailable: true }) as number | null);
     if (fd === null) throw new EmError(EM.BADF);
     if (src.type === 'kernel') fds.adopt(fd, 'file', !!(flags & O_NONBLOCK));
     if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
