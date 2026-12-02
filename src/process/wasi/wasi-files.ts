@@ -327,6 +327,7 @@ export class FileBuffer {
 }
 
 export class LocalFile {
+  nonblock = false;
   offset = 0;
   refs = 1;
   ino: number | undefined;

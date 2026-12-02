@@ -1,4 +1,5 @@
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
+import { STATUS_FLAGS } from '../kernel/fd-table.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
 import type { MountLine } from '../kernel/proc-info.ts';
 import { type LiveFsNode, type LiveLinkFs, linkLive, liveNodePath } from '../realm/live-vfs-fs.ts';
@@ -6,7 +7,12 @@ import { withWriteHold } from '../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../version.ts';
 import { signed64 } from './emscripten/i64.ts';
 import { descriptorPath } from './fd-path.ts';
-import type { ProcessFs, ProcessStream, ProcessSys } from './kernel-streams.ts';
+import {
+  O_NONBLOCK,
+  type ProcessFs,
+  type ProcessStream,
+  type ProcessSys,
+} from './kernel-streams.ts';
 import { type LockDeps, recordLock } from './process-locks.ts';
 import { type PtyKernel, ptyIoctl } from './process-pty.ts';
 import { wasiErrno } from './wasi-errno.ts';
@@ -18,6 +24,7 @@ const F_DUPFD = 0;
 const F_GETFD = 1;
 const F_SETFD = 2;
 const F_GETFL = 3;
+const F_SETFL = 4;
 const F_DUPFD_CLOEXEC = 1030;
 
 type CloexecStream = Pick<ProcessStream, 'sliccCloexec'>;
@@ -74,6 +81,7 @@ export interface CloexecDeps {
 
   heap(): Int32Array | undefined;
 
+  status?: Pick<ProcessSys, 'statusFlags' | 'setStatusFlags'>;
   pty?: PtyKernel;
 
   timer?: { arm(ms: number): void };
@@ -109,6 +117,35 @@ function pathFcntl(fcntl: GlueSyscall, deps: CloexecDeps): GlueSyscall {
     !PATH_FCNTL.has(cmd) && pathOnly(deps, fd) ? -EBADF : fcntl(fd, cmd, ...rest);
 }
 
+function statusFcntl(
+  fcntl: GlueSyscall,
+  deps: CloexecDeps,
+  fd: number,
+  cmd: number,
+  varargs: number
+): number {
+  const stream = deps.fs()?.getStream(fd);
+  const kfd = stream?.sliccKernelFd;
+  try {
+    if (stream && kfd !== undefined && deps.status?.statusFlags && deps.status.setStatusFlags) {
+      if (cmd === F_GETFL)
+        return (
+          (stream.flags & ~(STATUS_FLAGS | O_CLOEXEC)) |
+          (deps.status.statusFlags(kfd) & STATUS_FLAGS)
+        );
+      const arg = deps.heap()?.[varargs >> 2];
+      if (arg === undefined) return -wasiErrno('EINVAL');
+      deps.status.setStatusFlags(kfd, arg & STATUS_FLAGS);
+      stream.flags = (stream.flags & ~STATUS_FLAGS) | (arg & STATUS_FLAGS);
+      return 0;
+    }
+    const result = fcntl(fd, cmd, varargs);
+    return cmd === F_GETFL && result >= 0 ? result & ~O_CLOEXEC : result;
+  } catch (e) {
+    return -errnoOf(e);
+  }
+}
+
 function cloexecFcntl(fcntl: GlueSyscall, deps: CloexecDeps): GlueSyscall {
   const mark = marker(deps);
   return (fd, cmd, varargs) => {
@@ -117,10 +154,7 @@ function cloexecFcntl(fcntl: GlueSyscall, deps: CloexecDeps): GlueSyscall {
       if (copy >= 0) mark(copy, true);
       return copy;
     }
-    if (cmd === F_GETFL) {
-      const flags = fcntl(fd, cmd, varargs);
-      return flags < 0 ? flags : flags & ~O_CLOEXEC;
-    }
+    if (cmd === F_GETFL || cmd === F_SETFL) return statusFcntl(fcntl, deps, fd, cmd, varargs);
     if (cmd !== F_GETFD && cmd !== F_SETFD) return fcntl(fd, cmd, varargs);
     const stream = deps.fs()?.getStream(fd);
     if (!stream) return -wasiErrno('EBADF');
@@ -137,9 +171,14 @@ function cloexecPipe2(pipe2: GlueSyscall, deps: CloexecDeps): GlueSyscall {
   return (fdPtr, flags) => {
     const r = pipe2(fdPtr, flags & ~O_CLOEXEC);
     const heap = deps.heap();
-    if (r === 0 && flags & O_CLOEXEC && heap) {
-      mark(heap[fdPtr >> 2] as number, true);
-      mark(heap[(fdPtr >> 2) + 1] as number, true);
+    if (r === 0 && heap) {
+      for (const fd of [heap[fdPtr >> 2], heap[(fdPtr >> 2) + 1]]) {
+        if (flags & O_CLOEXEC) mark(fd, true);
+        if (flags & O_NONBLOCK) {
+          const kfd = deps.fs()?.getStream(fd)?.sliccKernelFd;
+          if (kfd !== undefined) deps.status?.setStatusFlags?.(kfd, O_NONBLOCK);
+        }
+      }
     }
     return r;
   };
@@ -1342,35 +1381,88 @@ interface PathPair {
   to: Snapshot | null;
 }
 
+type PairLookup = 'parent' | boolean;
+
+function pairPath(fs: ProcessFs, name: string, fd: number): string | undefined {
+  if (!name || name.startsWith('/') || fd === AT_FDCWD) return name;
+  try {
+    const stream = fs.getStream(fd);
+    return stream?.path && fs.isDir(stream.node.mode) ? `${stream.path}/${name}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function devicePairError(
+  fs: ProcessFs,
+  from: string | undefined,
+  to: string | undefined,
+  lookup: PairLookup,
+  refused: number
+): number {
+  if (!from || !to || !fs.sliccSearchedPath) return refused;
+  let sourceFound = false;
+  try {
+    const source = fs.sliccSearchedPath(
+      from,
+      lookup === 'parent' ? { parent: true } : { follow: lookup }
+    );
+    sourceFound = true;
+    const destination = fs.sliccSearchedPath(to, { parent: true });
+    if (lookup !== 'parent' && to.endsWith('/')) {
+      fs.sliccSearchedPath(to, { follow: true });
+      return -wasiErrno('EEXIST');
+    }
+    if (
+      destination.mount &&
+      !destination.live &&
+      source.mount &&
+      (source.live || source.mount !== destination.mount)
+    )
+      return -wasiErrno('EXDEV');
+  } catch (err) {
+    const n = (err as { errno?: number } | null)?.errno;
+    if (
+      n === wasiErrno('EACCES') ||
+      n === wasiErrno('ENAMETOOLONG') ||
+      ((sourceFound || lookup !== 'parent') &&
+        (n === wasiErrno('ENOENT') || n === wasiErrno('ENOTDIR')))
+    )
+      return -n;
+  }
+  return refused;
+}
+
 function checkedPair(
   fs: ProcessFs & CreationFs,
   heap: WebAssembly.Memory,
+  sourceFd: number,
   src: number,
-  dst: number,
   dirfd: number,
-  link?: { fd: number; flags: number }
+  dst: number,
+  lookup: PairLookup,
+  flags = 0
 ): PathPair | number {
   const from = capturePath(fs, heap, src);
   if (typeof from === 'number') return from;
-  if (link && from?.name === '')
-    return -wasiErrno(link.flags & AT_EMPTY_PATH ? 'ENOTSUP' : 'ENOENT');
+  if (lookup !== 'parent' && from?.name === '')
+    return -wasiErrno(flags & AT_EMPTY_PATH ? 'ENOTSUP' : 'ENOENT');
   const to = capturePath(fs, heap, dst);
   if (typeof to === 'number') return to;
   const refused = to ? refusedCreation(fs, dirfd, to.name, 'entry') : 0;
   if (
     refused &&
-    link &&
     from &&
+    to &&
     (refused === -wasiErrno('EPERM') || refused === -wasiErrno('EACCES'))
   ) {
-    try {
-      fs.lookupPath?.(linkOperand(fs, link.fd, from.name), {
-        follow: (link.flags & AT_SYMLINK_FOLLOW) !== 0,
-      });
-    } catch (err) {
-      const n = (err as { errno?: number } | null)?.errno;
-      if (n === wasiErrno('ENOENT') || n === wasiErrno('ENOTDIR')) return -n;
-    }
+    return devicePairError(
+      fs,
+      pairPath(fs, from.name, sourceFd),
+      pairPath(fs, to.name, dirfd),
+      lookup,
+      refused
+    );
   }
   return refused || { from, to };
 }
@@ -1390,12 +1482,12 @@ export function kernelLink(
       if (!Fs) return own(olddirfd, oldpath, newdirfd, newpath, flags);
       if (flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) return -wasiErrno('EINVAL');
       if (!heap || (!Fs.lookupPath && !legacy)) return -wasiErrno('ENOTSUP');
-      const pair = checkedPair(Fs, heap, oldpath, newpath, newdirfd, { fd: olddirfd, flags });
+      const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
+      const pair = checkedPair(Fs, heap, olddirfd, oldpath, newdirfd, newpath, follow, flags);
       if (typeof pair === 'number') return pair;
       const { from: a, to: b } = pair;
       if (!a && !b) return own(olddirfd, 0, newdirfd, 0, flags);
       try {
-        const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
         if (
           a &&
           b &&
@@ -1403,7 +1495,7 @@ export function kernelLink(
           linkLive(
             Fs as LiveLinkFs,
             linkOperand(Fs, olddirfd, a.name),
-            linkOperand(Fs, newdirfd, b.name),
+            () => linkOperand(Fs, newdirfd, b.name),
             follow
           )
         )
@@ -1519,7 +1611,16 @@ function renameCreations(
       if (!Fs) return own(...args);
       if (!heap) return -wasiErrno('ENOTSUP');
       const fd = dest === 1 ? AT_FDCWD : (args[dest - 1] as number);
-      const pair = checkedPair(Fs, heap, args[source] as number, args[dest] as number, fd);
+      const sourceFd = source === 0 ? AT_FDCWD : (args[source - 1] as number);
+      const pair = checkedPair(
+        Fs,
+        heap,
+        sourceFd,
+        args[source] as number,
+        fd,
+        args[dest] as number,
+        'parent'
+      );
       if (typeof pair === 'number') return pair;
       return once(Fs, stack, heap, [pair.from, pair.to], (copies) => {
         const sent: PathArg[] = [...args];

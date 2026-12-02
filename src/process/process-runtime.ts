@@ -88,6 +88,7 @@ import { createSocketKernel } from './process-sockets.ts';
 import { type ProcFs, useProcfs } from './procfs.ts';
 import { credAbi, type Owner, ownByCaller } from './realm-user.ts';
 import { type SysFs, useSysfs } from './sysfs.ts';
+import { wasiErrno } from './wasi-errno.ts';
 
 function ownBytes(bytes: Uint8Array): Uint8Array {
   if (bytes.constructor === Uint8Array) return bytes;
@@ -155,6 +156,16 @@ function heldAttrs(value: unknown): object | undefined {
     | undefined;
   if (!r?.times) return r?.stat;
   return { ...r.stat, ...r.times, size: r.size, ...(r.orphan && { nlink: 0 }) };
+}
+
+function statusSys(
+  call: (req: SyncSabRequestBody, label: string) => SyncFsResult
+): Pick<ProcessSys, 'statusFlags' | 'setStatusFlags'> {
+  return {
+    statusFlags: (fd) =>
+      (json(call({ op: 'fd-info', fd }, 'fd-info')) as { flags?: number }).flags ?? 0,
+    setStatusFlags: (fd, flags) => void call({ op: 'fd-setfl', fd, flags }, 'fd-setfl'),
+  };
 }
 
 export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel & LockKernel {
@@ -257,6 +268,7 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     heldMeta(fd) {
       return (json(call({ op: 'fd-info', fd }, `fd-info ${fd}`)) as { meta?: HeldMeta }).meta;
     },
+    ...statusSys(call),
     access(fd) {
       const info = json(call({ op: 'fd-info', fd }, `fd-info ${fd}`)) as FdAccess;
       return info.pathOnly ? 'path' : info.access;
@@ -735,8 +747,15 @@ function heldIn(fs: unknown, init: WasmProcessInitMsg, transport: SyncSabTranspo
     return r.ok && r.kind === 'json' ? r.json : {};
   };
   const check = () => ask({ op: 'cwd-check' }) as CwdAnswer;
+  const Fs = fs as ProcessFs & HeldCwdFs;
+  Fs.sliccCwdParent = () => {
+    const reply = transport.call({ op: 'cwd-parent' }, Number.POSITIVE_INFINITY, 'cwd-parent');
+    if (!reply.ok || reply.kind !== 'json' || !reply.json)
+      throw new Fs.ErrnoError(wasiErrno(reply.ok ? 'ENOENT' : reply.errno));
+    return reply.json as { root: string; id: string };
+  };
   holdingCwd(
-    fs as HeldCwdFs,
+    Fs,
     new HeldCwd(init.held.sab, init.held.slot, check, init.held),
     (path) => ask({ op: 'cwd-chdir', path }) as HeldCwdReply
   );
@@ -835,6 +854,7 @@ export async function runWasmProcess(
             fs: () => ownValue<ProcessFs>(module, 'FS'),
             heap: () => (memory ? new Int32Array(memory.buffer) : undefined),
             pty: sys,
+            status: sys,
             locks: { kernel: sys, memory: () => memory?.buffer, flush: () => early() },
             timer: alarmTimer(transport),
           });

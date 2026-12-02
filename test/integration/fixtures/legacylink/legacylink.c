@@ -17,9 +17,10 @@ int main(int argc, char **argv) {
   struct stat before, src, dst;
   if (!strcmp(mode, "view") && lstat(argv[1], &before)) return 3;
   if (!strcmp(mode, "wait")) alarm(0);
-  int rc = mode[0] == '0'
-      ? raw_linkat(AT_FDCWD, argv[1], AT_FDCWD, argv[2], (int)strtol(mode, NULL, 0))
-      : raw_link(argv[1], argv[2]);
+  int rc;
+  if (!strcmp(mode, "closed")) rc = raw_linkat(AT_FDCWD, argv[1], -1, argv[2], 0);
+  else if (mode[0] == '0') rc = raw_linkat(AT_FDCWD, argv[1], AT_FDCWD, argv[2], (int)strtol(mode, NULL, 0));
+  else rc = raw_link(argv[1], argv[2]);
   puts(rc < 0 ? strerror(-rc) : "link: ok");
   if (rc == 0 && !strcmp(mode, "view")) {
     if (lstat(argv[1], &src) || lstat(argv[2], &dst)) return 4;

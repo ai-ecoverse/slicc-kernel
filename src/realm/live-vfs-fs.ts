@@ -12,6 +12,8 @@ import { inodeOf, normalizePath, resolvePath } from '../fs/types.ts';
 import type { Cred } from '../kernel/cred.ts';
 import { wasiErrno } from '../process/wasi-errno.ts';
 import {
+  DEPARTED_PARENT,
+  type DirectoryRoute,
   HOLD_CREATED,
   HOLD_READ,
   HOLD_WRITE,
@@ -178,6 +180,7 @@ export interface LiveFsApi {
   sliccReading?: LiveFsNode | undefined;
   sliccCred?: LiveCred;
   sliccSearch?: 'access' | 'eaccess' | undefined;
+  sliccSearchedPath?(path: string, opts: { parent?: boolean; follow?: boolean }): LiveFsNode;
   sliccRenameDirectory?: boolean | undefined;
   sliccOpenFifo?(stream: LiveFsStream, path: string): void;
 
@@ -1790,6 +1793,8 @@ export function useLiveChown(Fs: LiveChownFs): void {
 }
 
 export interface LiveLinkFs extends LiveFsApi {
+  sliccCwdGone?(): boolean;
+  sliccCwdParent?(): { root: string; id: string };
   lookupPath(path: string, opts?: { follow?: boolean; parent?: boolean }): { node: object };
 }
 
@@ -1817,11 +1822,42 @@ function linkable(bridge: SyncFsPosixBridge, path: string): boolean {
   }
 }
 
-export function linkLive(Fs: LiveLinkFs, from: string, to: string, follow: boolean): boolean {
+function parentOperand(
+  Fs: Pick<LiveLinkFs, 'sliccCwdGone' | 'sliccCwdParent' | 'ErrnoError'>,
+  path: string
+): { path: string; route?: DirectoryRoute } {
+  if ((path !== '..' && !path.startsWith('../')) || !Fs.sliccCwdGone?.()) return { path };
+  const parent = Fs.sliccCwdParent?.();
+  if (!parent) throw new Fs.ErrnoError(wasiErrno('ENOENT'));
+  const name = parent.root.replace(/\/$/, '') + path.slice(2);
+  return { path: name || '/', route: { ...parent, fd: DEPARTED_PARENT, path: name || '/' } };
+}
+
+function crossMountLink(Fs: LiveLinkFs, parent: LiveFsNode, to: string): never {
+  try {
+    Fs.lookupPath(to, { follow: false });
+  } catch (err) {
+    if ((err as { errno?: number }).errno !== wasiErrno('ENOENT')) throw err;
+    if (parent.live && parent.mount.opts.bridge.stat(liveNodePath(parent)).readonly)
+      throw new Fs.ErrnoError(wasiErrno('EROFS'));
+    throw new Fs.ErrnoError(wasiErrno('EXDEV'));
+  }
+  throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+}
+
+export function linkLive(
+  Fs: LiveLinkFs,
+  from: string,
+  targetOf: string | (() => string),
+  follow: boolean
+): boolean {
+  const src = parentOperand(Fs, from);
+  const source = Fs.lookupPath(src.path, { follow }).node as LiveFsNode;
+  const dst = parentOperand(Fs, typeof targetOf === 'function' ? targetOf() : targetOf);
+  const to = dst.path;
   const target = to.replace(/\/+$/, '');
   const slash = target.lastIndexOf('/');
   const name = target.slice(slash + 1);
-  const source = Fs.lookupPath(from, { follow }).node as LiveFsNode;
   if (name === '.' || name === '..') {
     Fs.lookupPath(to, { follow: true });
     throw new Fs.ErrnoError(wasiErrno('EEXIST'));
@@ -1834,20 +1870,16 @@ export function linkLive(Fs: LiveLinkFs, from: string, to: string, follow: boole
   if (overName(name)) throw new Fs.ErrnoError(wasiErrno('ENAMETOOLONG'));
   if (!source.live || !parent.live) {
     if (!source.live && !parent.live) return false;
-    try {
-      Fs.lookupPath(to, { follow: false });
-    } catch (err) {
-      if ((err as { errno?: number }).errno !== wasiErrno('ENOENT')) throw err;
-      throw new Fs.ErrnoError(wasiErrno('EXDEV'));
-    }
-    throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+    return crossMountLink(Fs, parent, to);
   }
   flushOne(Fs, source);
   const base = liveNodePath(parent);
   const bridge = source.mount.opts.bridge;
   const path = liveNodePath(source);
   try {
-    bridge.link(path, base === '/' ? `/${name}` : `${base}/${name}`);
+    const io = src.route || dst.route ? bridge.fromDirectory?.(src.route, dst.route) : bridge;
+    if (!io) throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
+    io.link(path, base === '/' ? `/${name}` : `${base}/${name}`);
   } catch (err) {
     const refused = toErrno(Fs, err) as Error & { errno: number };
     if (refused.errno !== wasiErrno('EPERM') || linkable(bridge, path)) throw refused;
@@ -1887,6 +1919,7 @@ type LookupOpts = {
   parent?: boolean;
   noent_okay?: boolean;
   follow_mount?: boolean;
+  search?: boolean;
 };
 
 type LookupNode = NonNullable<LiveFsApi['lookupNode']>;
@@ -1896,6 +1929,7 @@ export interface LiveDotsFs extends LiveFsApi {
   sliccOperandSize?(path: string): void;
   cwd?(): string;
   sliccCwdGone?(): boolean;
+  sliccCwdParent?(): { root: string; id: string };
   rmdir?(path: string): void;
   unlink?(path: string): void;
   rename?(from: string, to: string): void;
@@ -1914,11 +1948,8 @@ function stripped(path: string): string {
 }
 
 function walkParts(Fs: LiveDotsFs, path: string, parent?: boolean): string[] {
-  let base = path.startsWith('/') ? '' : (Fs.cwd?.() ?? '/');
-  if (base && path.split('/')[0] === '..' && Fs.sliccCwdGone?.()) {
-    base = base.slice(0, base.lastIndexOf('/'));
-    path = path.slice(2);
-  }
+  path = parentOperand(Fs, path).path;
+  const base = path.startsWith('/') ? '' : (Fs.cwd?.() ?? '/');
   const parts = (base + '/' + path).split('/').filter(Boolean).reverse();
   if (parent) parts.shift();
   return parts;
@@ -1982,13 +2013,8 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
       throw toErrno(Fs, err);
     }
   };
-  const resolved = (
-    node: LiveFsNode,
-    path: string,
-    parent: boolean | undefined,
-    slash: boolean
-  ) => {
-    if (parent && FINAL_DOT.test(path)) searched(node);
+  const resolved = (node: LiveFsNode, path: string, opts: LookupOpts, slash: boolean) => {
+    if (opts.parent && (opts.search || FINAL_DOT.test(path))) searched(node);
     if (slash && !Fs.isDir(node.mode)) fail('ENOTDIR');
     return node;
   };
@@ -2002,10 +2028,9 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
     }
   }
   const child = (parent: LiveFsNode, name: string, opts: LookupOpts, last: boolean) => {
-    if (overName(name)) {
-      searched(parent);
-      fail('ENAMETOOLONG');
-    }
+    const long = overName(name);
+    if (long || opts.search) searched(parent);
+    if (long) fail('ENAMETOOLONG');
     return childIn(lookupNode, parent, name, opts, last);
   };
   function looked(
@@ -2035,7 +2060,7 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
         at.target(node.node_ops.readlink(node), parts);
       } else at.child(name, node);
     }
-    return { path: at.path(), node: resolved(at.node(), path, opts.parent, slash) };
+    return { path: at.path(), node: resolved(at.node(), path, opts, slash) };
   }
   const dot = (path: string): string | undefined => {
     const found = FINAL_DOT.exec(path);
@@ -2066,6 +2091,15 @@ export function finalDots(Fs: LiveDotsFs): void {
     (parent, name) => (Fs.lookupNode as LookupNode)(parent, name)
   );
   Fs.lookupPath = looked;
+  Fs.sliccSearchedPath = (path, opts) => {
+    const previous = Fs.sliccSearch;
+    Fs.sliccSearch = 'eaccess';
+    try {
+      return looked(path, { ...opts, search: true }).node;
+    } finally {
+      Fs.sliccSearch = previous;
+    }
+  };
   const { rmdir, unlink, rename, symlink, mknod, open } = Fs;
   if (rmdir) {
     Fs.rmdir = (path) => {

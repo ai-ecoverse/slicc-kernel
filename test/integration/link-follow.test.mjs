@@ -112,13 +112,13 @@ for (const [label, from, to, extra, status, output] of [
   });
 }
 
-test('a legacy link can resolve both operands starting with .. from a deleted cwd', {
-  timeout: 60000,
-}, async (t) => {
+async function afterRemoval(t, change, user, source = 'original') {
   const k = await withMount(t, 'enforce', 'legacylink');
   const cwd = '/mnt/t';
-  await k.writeFile(cwd + '/original', 'ok');
-  assert.equal((await k.run(['mkdir', 'gone'], { cwd })).status, 0);
+  const parent = cwd + '/parent';
+  await k.writeFile(parent + '/original', 'ok');
+  assert.equal((await k.run(['mkdir', parent + '/gone'], { cwd })).status, 0);
+  if (user) await k.users.add({ name: user });
   const paused = Promise.withResolvers(),
     resume = Promise.withResolvers();
   let pid;
@@ -129,8 +129,9 @@ test('a legacy link can resolve both operands starting with .. from a deleted cw
     }
   });
   t.after(() => setTestSyscallHook(undefined));
-  const child = k.run(['legacylink', '../original', '../other', 'wait'], {
-    cwd: cwd + '/gone',
+  const child = k.run(['legacylink', '../' + source, '../other', 'wait'], {
+    cwd: parent + '/gone',
+    ...(user && { user }),
     onStarted: (p) => {
       pid = p;
     },
@@ -140,14 +141,75 @@ test('a legacy link can resolve both operands starting with .. from a deleted cw
       await Promise.race([paused.promise.then(() => true), child.then(() => false)]),
       true
     );
-    const rm = await k.run(['rmdir', 'gone'], { cwd });
-    assert.equal(rm.status, 0, rm.stderr);
+    await change(k, parent);
   } finally {
     resume.resolve();
   }
-  const r = await child;
+  return { r: await child, k, parent };
+}
+
+async function removeCwd(k, parent) {
+  const r = await k.run(['rmdir', 'gone'], { cwd: parent });
+  assert.equal(r.status, 0, r.stderr);
+}
+
+test('a legacy link can resolve both operands starting with .. from a deleted cwd', {
+  timeout: 60000,
+}, async (t) => {
+  const { r, k, parent } = await afterRemoval(t, removeCwd);
   assert.deepEqual([r.status, r.stdout], [0, 'link: ok\n'], r.stderr);
-  assert.equal(new TextDecoder().decode(await k.readFile(cwd + '/other')), 'ok');
+  assert.equal(new TextDecoder().decode(await k.readFile(parent + '/other')), 'ok');
+});
+
+test('dotdot after cwd removal follows the held parent across a rename', {
+  timeout: 60000,
+}, async (t) => {
+  const { r, k, parent } = await afterRemoval(t, async (k, dir) => {
+    await removeCwd(k, dir);
+    const mv = await k.run(['mv', dir, dir + '-moved'], { cwd: '/' });
+    assert.equal(mv.status, 0, mv.stderr);
+  });
+  assert.deepEqual([r.status, r.stdout], [0, 'link: ok\n'], r.stderr);
+  assert.equal(new TextDecoder().decode(await k.readFile(parent + '-moved/other')), 'ok');
+});
+
+test('searching out of a deleted cwd checks its saved directory mode', {
+  timeout: 60000,
+}, async (t) => {
+  const { r } = await afterRemoval(
+    t,
+    async (k, dir) => {
+      await k.chmod(dir + '/gone', 0);
+      await removeCwd(k, dir);
+    },
+    'cone',
+    'absent'
+  );
+  assert.deepEqual([r.status, r.stdout], [1, 'Permission denied\n'], r.stderr);
+});
+
+test('a missing link source is reported before a closed destination descriptor', async (t) => {
+  const k = await withMount(t, 'enforce', 'legacylink');
+  const r = await k.run(['legacylink', 'missing', 'new', 'closed'], { cwd: '/mnt/t' });
+  assert.deepEqual([r.status, r.stdout], [1, 'No such file or directory\n'], r.stderr);
+});
+
+test('a missing link target on a read-only mount gives EROFS before EXDEV', async (t) => {
+  const k = await withMount(t, 'enforce', 'legacylink');
+  assert.equal((await k.run(['mkdir', '/mnt/readonly'], { cwd: '/' })).status, 0);
+  assert.equal(
+    (
+      await k.mount({
+        type: 'tmpfs',
+        source: 'tmpfs',
+        target: '/mnt/readonly',
+        options: { ro: '' },
+      })
+    ).state,
+    'ok'
+  );
+  const r = await k.run(['legacylink', '/dev/null', 'new'], { cwd: '/mnt/readonly' });
+  assert.deepEqual([r.status, r.stdout], [1, 'Read-only file system\n'], r.stderr);
 });
 
 test('ln -L through a symlink on tmpfs links the target', async (t) => {

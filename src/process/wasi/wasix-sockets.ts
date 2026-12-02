@@ -215,13 +215,13 @@ export function wasixSocketImports(
       call({ op: 'sock-listen', fd, backlog });
     },
     sock_connect: (fd: number, addr: number) => {
-      const e = socket(fd);
+      socket(fd);
       const to = absolute(host.workingDir(), readAddr(mem.view(), addr));
-      call({ op: 'sock-connect', fd, addr: to, nonblock: e.nonblock });
+      call({ op: 'sock-connect', fd, addr: to, nonblock: false });
     },
     sock_accept_v2: (fd: number, flags: number, outFd: number, outAddr: number) => {
-      const e = socket(fd);
-      const r = call({ op: 'sock-accept', fd, nonblock: e.nonblock }) as {
+      socket(fd);
+      const r = call({ op: 'sock-accept', fd, nonblock: false }) as {
         fd: number;
         peer?: SockAddr;
       };
@@ -248,8 +248,7 @@ export function wasixSocketImports(
       outAddr: number
     ) => {
       if (datagrams(fd)) {
-        const e = socket(fd);
-        return dgram.recvFrom(fd, e.nonblock, iovs, n, riflags, outLen, outFlags, outAddr);
+        return dgram.recvFrom(fd, false, iovs, n, riflags, outLen, outFlags, outAddr);
       }
       const r = preview1.sock_recv(
         fd as never,
@@ -271,7 +270,7 @@ export function wasixSocketImports(
       addr: number,
       out: number
     ) => {
-      if (datagrams(fd)) return dgram.sendTo(fd, socket(fd).nonblock, iovs, n, addr, out);
+      if (datagrams(fd)) return dgram.sendTo(fd, false, iovs, n, addr, out);
       return preview1.sock_send(
         fd as never,
         iovs as never,

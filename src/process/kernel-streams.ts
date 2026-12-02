@@ -226,6 +226,8 @@ export interface ProcessSys {
   heldMeta?(fd: number): HeldMeta | undefined;
 
   access?(fd: number): 'read' | 'write' | 'path' | undefined;
+  statusFlags?(fd: number): number;
+  setStatusFlags?(fd: number, flags: number): void;
 
   size?(fd: number): number;
   fdStat?(fd: number): object | undefined;
@@ -353,10 +355,6 @@ export interface TtyOwner {
   uid: number;
   gid: number;
   mode?: number;
-}
-
-function nonblocking(stream: ProcessStream): { nonblock: true } | undefined {
-  return (stream.flags & O_NONBLOCK) !== 0 ? { nonblock: true } : undefined;
 }
 
 function datesOf(real: object | undefined): Record<string, Date> {
@@ -506,6 +504,11 @@ export class KernelStreams {
     }
   }
 
+  private attachOpened(stream: ProcessStream, kfd: number, terminal?: boolean): void {
+    if (stream.flags & O_NONBLOCK) this.sys.setStatusFlags?.(kfd, stream.flags);
+    this.attach(stream, kfd, terminal);
+  }
+
   private openNode(
     stream: ProcessStream,
     path: string,
@@ -519,7 +522,7 @@ export class KernelStreams {
       this.Fs.closeStream(stream.fd);
       throw e;
     }
-    this.attach(stream, kfd, terminal);
+    this.attachOpened(stream, kfd, terminal);
     this.nameStream(stream, path);
     if (path === CLIPBOARD_PATH) this.reportClose(kfd);
     if (path === EMBEDDER_PATH) this.reportClose(kfd);
@@ -1065,7 +1068,7 @@ export class KernelStreams {
       throw e;
     }
 
-    this.attach(stream, kfd, terminal);
+    this.attachOpened(stream, kfd, terminal);
 
     this.nameStream(stream, at.path);
     return stream;
@@ -1218,16 +1221,16 @@ export class KernelStreams {
         this.call(() => {
           throw new SyscallError('ESPIPE');
         }),
-      read: (s, buffer, offset, length) =>
+      read: (_s, buffer, offset, length) =>
         this.call(() => {
-          const bytes = this.restarting(() => this.sys.read(kfd, length, nonblocking(s)));
+          const bytes = this.restarting(() => this.sys.read(kfd, length));
           buffer.set(bytes, offset);
           return bytes.length;
         }),
-      write: (s, buffer, offset, length) => {
+      write: (_s, buffer, offset, length) => {
         try {
           const bytes = new Uint8Array(buffer.buffer, buffer.byteOffset + offset, length).slice();
-          return this.restarting(() => this.sys.write(kfd, bytes, nonblocking(s)));
+          return this.restarting(() => this.sys.write(kfd, bytes));
         } catch (e) {
           if (e instanceof SyscallError && e.code === 'EPIPE' && !this.options.sigpipe?.()) {
             throw new ProcessExit(KILLED_BY_SIGPIPE);

@@ -184,8 +184,7 @@ function inheritedSlot(fd: number, stream: ProcessStream): InheritedSlot | undef
     const device = deviceOfStream(stream);
     return device ? { fd, ...device } : undefined;
   }
-  const flags = stream.sliccKernelSocket ? { flags: stream.flags } : {};
-  return { fd, kernel: stream.sliccKernelFd, ...flags };
+  return { fd, kernel: stream.sliccKernelFd };
 }
 
 function place(Fs: ProcessFs, stream: ProcessStream, fd: number): ProcessStream {
