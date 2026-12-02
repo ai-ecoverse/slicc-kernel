@@ -336,11 +336,37 @@ test('sudo -v asks a person and starts the window without running anything, and 
 
 test('sudo -v can establish a timestamp from a removed cwd without reporting a verified directory', async (t) => {
   const { cone, asked, kernel } = await boot(t);
-  const result = await cone(
-    'mkdir vanished && cd vanished && rmdir ../vanished && sudo -v && cd /home/cone && sudo -n true && echo stamped'
+  const cwd = '/home/cone/vanished';
+  assert.equal((await cone('mkdir vanished')).status, 0);
+  await kernel.writeFile(
+    '/node_modules/check-cwd/package.json',
+    JSON.stringify({ slicc: { commands: { 'check-cwd': { abi: 'js', module: 'main.mjs' } } } })
   );
+  await kernel.writeFile(
+    '/node_modules/check-cwd/main.mjs',
+    `export default async function main(ctx) {
+    await ctx.fs.rm(ctx.cwd);
+    const exists = await ctx.fs.exists(ctx.cwd);
+    const before = await ctx.sudo(['-nv']);
+    const validated = await ctx.sudo(['-v']);
+    const after = await ctx.sudo(['-nv']);
+    const command = await ctx.sudo(['-n', 'true']);
+    await ctx.write(1, JSON.stringify({ cwd: ctx.cwd, exists, before, validated, after, command }));
+  }`
+  );
+  const result = await kernel.run(['check-cwd'], { cwd, user: 'cone' });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'stamped\n');
+  assert.deepEqual(JSON.parse(result.stdout), {
+    cwd,
+    exists: false,
+    before: { errno: 'EPERM', error: 'sudo: a password is required' },
+    validated: { done: true },
+    after: { done: true },
+    command: {
+      errno: 'EACCES',
+      error: `sudo: cannot run in ${cwd}: it isn't a directory you can enter`,
+    },
+  });
   assert.equal(asked.length, 1);
   const [req] = asked;
   assert.equal(req.validate, true);
