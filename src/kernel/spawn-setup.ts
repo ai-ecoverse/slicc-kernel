@@ -131,6 +131,14 @@ export class SpawnLane {
           signal
         );
       }
+      case 'fd-reopen':
+      case 'fd-open-tty':
+      case 'fd-open-dev':
+      case 'fd-open-sealed':
+      case 'fd-open-clipboard':
+      case 'fd-open-embedder':
+      case 'pty-open':
+      case 'pty-slave-open':
       case 'fd-renumber':
       case 'fd-info':
       case 'fd-list':

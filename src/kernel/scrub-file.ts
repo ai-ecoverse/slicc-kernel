@@ -1,5 +1,12 @@
 import { compile, MIN_VALUE, type Scrubber } from '@ai-ecoverse/slicc-scrub';
-import { type FdTable, KernelError, type KernelFile, OpenFile, pollFile } from './fd-table.ts';
+import {
+  type FdTable,
+  KernelError,
+  type KernelFile,
+  OpenFile,
+  pollFile,
+  type ReopenFile,
+} from './fd-table.ts';
 
 export const SCRUB_IDLE_MS = 50;
 
@@ -34,7 +41,6 @@ function interrupted(err: unknown): boolean {
 }
 
 export function scrubbed(inner: OpenFile, scrubber: Scrubber, idleMs = SCRUB_IDLE_MS): OpenFile {
-  const file = inner.file;
   const stream = scrubber.stream();
   let tail: Promise<void> = Promise.resolve();
   let pending = 0;
@@ -52,11 +58,13 @@ export function scrubbed(inner: OpenFile, scrubber: Scrubber, idleMs = SCRUB_IDL
     failed = undefined;
     throw err;
   };
-  const later = (bytes: Uint8Array): void => {
+  const later = (inner: OpenFile, bytes: Uint8Array): void => {
     if (bytes.length === 0) return;
+    inner.retain();
     pending += 1;
     tail = tail
-      .then(() => writeAll(file, bytes))
+      .then(() => writeAll(inner.file, bytes))
+      .finally(() => inner.release())
       .catch((err: unknown) => {
         if (failed === undefined) failed = err;
       })
@@ -83,99 +91,117 @@ export function scrubbed(inner: OpenFile, scrubber: Scrubber, idleMs = SCRUB_IDL
   const settled = async (): Promise<void> => {
     while (!quiet()) await settling();
   };
-  const changed = async (signal?: AbortSignal): Promise<void> => {
-    const round = new AbortController();
-    const stop = signal ? AbortSignal.any([signal, round.signal]) : round.signal;
-    try {
-      const own = settling(stop);
-      await Promise.race(file.changed ? [own, file.changed(stop)] : [own]);
-    } catch (err) {
-      throw signal?.aborted ? new KernelError('EINTR') : err;
-    } finally {
-      round.abort();
-    }
-  };
-  const turn = async (signal?: AbortSignal): Promise<void> => {
-    for (let waited = false; ; waited = true) {
-      if (quiet() && (pollFile(file).writable || !file.changed)) {
-        busy = true;
-        return;
-      }
-      if (signal?.aborted) throw new KernelError(waited ? 'EINTR' : 'EAGAIN');
-      await changed(signal);
-    }
-  };
-  const send = async (out: Uint8Array, signal?: AbortSignal): Promise<void> => {
-    const write = file.write as NonNullable<KernelFile['write']>;
-    for (let at = 0; at < out.length; ) {
-      try {
-        at += await write.call(file, out.subarray(at), signal);
-      } catch (err) {
-        if (!signal?.aborted || !interrupted(err)) throw err;
-      }
-      if (at < out.length && signal?.aborted) return later(out.subarray(at));
-    }
-  };
-  const release = () => {
+  const outputs = new Set<OpenFile>();
+  const idle = () => {
     timer = undefined;
-    later(stream.idle());
+    const writer = outputs.values().next().value;
+    if (writer) later(writer, stream.idle());
   };
-  return new OpenFile({
-    ...bound(file, 'read'),
-    ...bound(file, 'peek'),
-    ...bound(file, 'stat'),
-    poll: () => {
-      const state = pollFile(file);
-      return quiet() ? state : { ...state, writable: false };
-    },
-    changed,
-    ...(file.tty ? { tty: file.tty } : {}),
-    identity: file.identity ?? file,
-    ...(file.clipboard ? { clipboard: file.clipboard } : {}),
-    ...(file.embedder ? { embedder: file.embedder } : {}),
-    ...(file.device ? { device: file.device } : {}),
-    ...(file.write
-      ? {
-          write: async (bytes: Uint8Array, signal?: AbortSignal) => {
-            await turn(signal);
-            const taken =
-              signal?.aborted && bytes.length > SCRUB_NONBLOCK_MAX
-                ? bytes.subarray(0, SCRUB_NONBLOCK_MAX)
-                : bytes;
-            try {
-              raise();
-              if (timer !== undefined) clearTimeout(timer);
-              timer = undefined;
-              await send(stream.push(taken), signal);
-            } finally {
-              busy = false;
-              if (quiet()) wake();
-            }
-            timer = setTimeout(release, idleMs);
-            return taken.length;
-          },
-        }
-      : {}),
-    flush: async () => {
-      await settled();
-      raise();
-      await file.flush?.();
-    },
-    close: async () => {
-      if (timer !== undefined) clearTimeout(timer);
-      let failure: { err: unknown } | undefined;
+  const wrap = (inner: OpenFile): OpenFile => {
+    const file = inner.file;
+    if (file.write) outputs.add(inner);
+    const changed = async (signal?: AbortSignal): Promise<void> => {
+      const round = new AbortController();
+      const stop = signal ? AbortSignal.any([signal, round.signal]) : round.signal;
       try {
-        await settled();
-        later(stream.end());
+        const own = settling(stop);
+        await Promise.race(file.changed ? [own, file.changed(stop)] : [own]);
+      } catch (err) {
+        throw signal?.aborted ? new KernelError('EINTR') : err;
+      } finally {
+        round.abort();
+      }
+    };
+    const turn = async (signal?: AbortSignal): Promise<void> => {
+      for (let waited = false; ; waited = true) {
+        if (quiet() && (pollFile(file).writable || !file.changed)) {
+          busy = true;
+          return;
+        }
+        if (signal?.aborted) throw new KernelError(waited ? 'EINTR' : 'EAGAIN');
+        await changed(signal);
+      }
+    };
+    const send = async (out: Uint8Array, signal?: AbortSignal): Promise<void> => {
+      const write = file.write as NonNullable<KernelFile['write']>;
+      for (let at = 0; at < out.length; ) {
+        try {
+          at += await write.call(file, out.subarray(at), signal);
+        } catch (err) {
+          if (!signal?.aborted || !interrupted(err)) throw err;
+        }
+        if (at < out.length && signal?.aborted) return later(inner, out.subarray(at));
+      }
+    };
+    return new OpenFile({
+      ...(!file.tty && {
+        reopen: async (_: number, open: ReopenFile) => {
+          const fresh = await open(inner);
+          return fresh && wrap(fresh);
+        },
+      }),
+      ...bound(file, 'read'),
+      ...bound(file, 'peek'),
+      ...bound(file, 'stat'),
+      poll: () => {
+        const state = pollFile(file);
+        return quiet() ? state : { ...state, writable: false };
+      },
+      changed,
+      ...(file.tty ? { tty: file.tty } : {}),
+      identity: file.identity ?? file,
+      clock: file.clock,
+      clockOwner: file.clockOwner,
+      ...(file.clipboard ? { clipboard: file.clipboard } : {}),
+      ...(file.embedder ? { embedder: file.embedder } : {}),
+      ...(file.device ? { device: file.device } : {}),
+      ...(file.write
+        ? {
+            write: async (bytes: Uint8Array, signal?: AbortSignal) => {
+              await turn(signal);
+              const taken =
+                signal?.aborted && bytes.length > SCRUB_NONBLOCK_MAX
+                  ? bytes.subarray(0, SCRUB_NONBLOCK_MAX)
+                  : bytes;
+              try {
+                raise();
+                if (timer !== undefined) clearTimeout(timer);
+                timer = undefined;
+                await send(stream.push(taken), signal);
+              } finally {
+                busy = false;
+                if (quiet()) wake();
+              }
+              timer = setTimeout(idle, idleMs);
+              return taken.length;
+            },
+          }
+        : {}),
+      flush: async () => {
         await settled();
         raise();
-      } catch (err) {
-        failure = { err };
-      }
-      await inner.release();
-      if (failure) throw failure.err;
-    },
-  });
+        await file.flush?.();
+      },
+      close: async () => {
+        let failure: { err: unknown } | undefined;
+        try {
+          await settled();
+          if (outputs.delete(inner) && outputs.size === 0) {
+            if (timer !== undefined) clearTimeout(timer);
+            timer = undefined;
+            later(inner, stream.end());
+            await settled();
+          }
+          raise();
+        } catch (err) {
+          failure = { err };
+        }
+        await inner.release();
+        if (failure) throw failure.err;
+      },
+    });
+  };
+  return wrap(inner);
 }
 
 export function scrubbedAll(file: OpenFile, scrubbers: readonly Scrubber[]): OpenFile {

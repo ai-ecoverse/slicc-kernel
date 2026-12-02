@@ -1211,7 +1211,12 @@ export class WasiFds {
     const alias = stdioAlias(path);
     if (alias === undefined) return undefined;
     if (this.nofollow) throw new WasiError('ELOOP');
-    return this.reopen(alias, (rights & RIGHTS.FD_WRITE) !== 0n || (oflags & OFLAGS.TRUNC) !== 0);
+    const { readable, writable } = openAccess(undefined, oflags, rights);
+    const flags =
+      fileFlags(readable, writable, !!(fdflags & FDFLAGS.APPEND)) |
+      (fdflags & FDFLAGS.NONBLOCK ? O_NONBLOCK : 0) |
+      (oflags & OFLAGS.TRUNC ? 0o1000 : 0);
+    return this.reopen(alias, flags);
   }
 
   private escaped(path: string, oflags: number, rights: bigint): string | undefined {
@@ -1526,11 +1531,17 @@ export class WasiFds {
     }
   }
 
-  private reopen(fd: number, write: boolean): number {
+  private reopen(fd: number, flags: number): number {
     const e = this.get(fd);
     if (e.type === 'kernel') {
-      const at = this.kernel.call({ op: 'fd-reopen', fd, write }) as number;
-      this.table.set(at, { ...e });
+      const at = this.restarting(() => this.kernel.call({ op: 'fd-reopen', fd, flags })) as number;
+      const status = (this.kernel.call({ op: 'fd-info', fd: at }) as FdInfo).flags;
+      this.table.set(
+        at,
+        status === undefined
+          ? { ...e }
+          : { ...e, nonblock: !!(status & O_NONBLOCK), append: !!(status & O_APPEND) }
+      );
       this.bump(at);
       return at;
     }
