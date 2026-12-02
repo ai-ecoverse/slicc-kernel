@@ -2614,7 +2614,6 @@ export class OpfsFs implements KernelFs {
       for (const at of paths) checked.push(...(await this.peerSettled(at, listing, removing)));
       if (!checked.some((at) => this.peerAt(at, listing, removing))) break;
     }
-    if (this.pendingSources.size) await this.reservedOp(name, args);
     const busy: Inflight = { paths: checked, removing, release: () => undefined };
     const done = () => {
       this.inflight.delete(busy);
@@ -2622,6 +2621,14 @@ export class OpfsFs implements KernelFs {
     };
     busy.release = done;
     this.inflight.add(busy);
+    if (this.pendingSources.size) {
+      try {
+        await this.reservedOp(name, args);
+      } catch (err) {
+        done();
+        throw err;
+      }
+    }
     if (name === 'rename') this.renameCall = busy;
     if (name !== 'writeSession') return await inner.apply(this, args).finally(done);
     const session = (await inner.apply(this, args).catch((err: unknown) => {
@@ -2882,8 +2889,10 @@ export class OpfsFs implements KernelFs {
       this.syncSourceReservation(intent);
     };
     this.syncSourceReservation(intent, from);
-    if (this.locks) await this.locks.request(this.lockPrefix + intent, remove);
-    else await remove();
+    if (!this.locks) return remove();
+    const key = this.lockPrefix + intent;
+    if (signal) await this.locks.request(key, { signal }, remove);
+    else await this.locks.request(key, remove);
   }
 
   private async duplicate(
@@ -2905,21 +2914,32 @@ export class OpfsFs implements KernelFs {
   private readonly pendingSources = new Map<string, string>();
   private readonly retryAfter = new Map<string, number>();
 
-  private async retrySource(intent: string, from: string, id: number): Promise<void> {
+  private async retrySource(intent: string, from: string): Promise<void> {
     const now = performance.now();
-    if (now < (this.retryAfter.get(intent) ?? -Infinity)) return;
-    this.retryAfter.set(intent, Infinity);
+    const after = this.retryAfter.get(intent) ?? -Infinity;
+    if (after === Infinity) return;
+    const eligible = now >= after;
+    if (eligible) this.retryAfter.set(intent, Infinity);
     const controller = new AbortController();
     const { promise, resolve } = Promise.withResolvers<void>();
     const timer = setTimeout(() => {
       controller.abort();
       resolve();
     }, SOURCE_RETRY_MS);
-    const attempt = this.cleanSource(intent, from, id, controller.signal).finally(() => {
-      clearTimeout(timer);
-      if (this.pendingSources.has(intent))
-        this.retryAfter.set(intent, performance.now() + SOURCE_BACKOFF_MS);
-    });
+    const retry = async () => {
+      const [entry] = await this.meta.under(intent);
+      controller.signal.throwIfAborted();
+      const id = entry?.rename?.sourceCleanup;
+      if (id === undefined) this.syncSourceReservation(intent);
+      else if (eligible) await this.cleanSource(intent, from, id, controller.signal);
+    };
+    const attempt = retry()
+      .catch(nothing)
+      .finally(() => {
+        clearTimeout(timer);
+        if (eligible && this.pendingSources.has(intent))
+          this.retryAfter.set(intent, performance.now() + SOURCE_BACKOFF_MS);
+      });
     await Promise.race([promise, attempt]);
   }
 
@@ -2936,18 +2956,19 @@ export class OpfsFs implements KernelFs {
     const touched = name === 'symlink' ? args.slice(1, 2) : args.slice(0, PAIRED.has(name) ? 2 : 1);
     let attempted = false;
     for (const [intent, source] of this.pendingSources) {
-      const [entry] = await this.meta.under(intent);
-      if (entry?.rename?.sourceCleanup === undefined) this.syncSourceReservation(intent);
-      else if (
+      if (
         !READS.includes(name as (typeof READS)[number]) &&
         touched.some((p) => {
           const at = normalizePath(p as string);
           return within(at, source) || (REMOVALS.has(name) && (at === '/' || within(source, at)));
         })
       ) {
-        if (!attempted) await this.retrySource(intent, source, entry.rename.sourceCleanup);
+        if (!attempted) await this.retrySource(intent, source);
         attempted = true;
         if (this.pendingSources.has(intent)) throw fsError('EBUSY', source);
+      } else {
+        const [entry] = await this.meta.under(intent);
+        if (entry?.rename?.sourceCleanup === undefined) this.syncSourceReservation(intent);
       }
     }
   }

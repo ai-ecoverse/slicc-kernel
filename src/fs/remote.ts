@@ -63,6 +63,11 @@ export interface KeepHandlers {
 
 export interface LockManagerLike {
   request(name: string, callback: () => Promise<void>): Promise<unknown>;
+  request(
+    name: string,
+    options: { signal: AbortSignal },
+    callback: () => Promise<void>
+  ): Promise<unknown>;
   query(): Promise<{ held?: Array<{ name?: string }>; pending?: Array<{ name?: string }> }>;
 }
 
