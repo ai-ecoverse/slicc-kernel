@@ -13,6 +13,9 @@ static void result(const char *label, int rc) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 4 && strcmp(argv[1], "rename-entry") == 0) {
+    return rename(argv[2],argv[3]) ? errno : 0;
+  }
   if (argc == 2 && strcmp(argv[1], "drop-mount") == 0) {
     if (rename("/work/first", "/work/second")) return 1;
     if (unlink("/work/second") || rmdir("/work")) return 2;

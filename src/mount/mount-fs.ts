@@ -1574,11 +1574,7 @@ class MountFs implements KernelFs {
     }
   }
 
-  private async checkAttaching(
-    path: string,
-    options: { recursive?: boolean; file?: boolean }
-  ): Promise<void> {
-    const entry = await this.named(path);
+  private checkAttaching(entry: string, options: { recursive?: boolean; file?: boolean }): void {
     for (const target of this.table.attaching) {
       if (target === entry || (options.recursive && within(target, entry)))
         throw errnoError(options.file ? 'EISDIR' : 'EBUSY', target);
@@ -1590,10 +1586,11 @@ class MountFs implements KernelFs {
     options: { recursive?: boolean; force?: boolean; file?: boolean } = {},
     redirects = 0
   ): Promise<void> {
-    if (this.table.attaching.size) await this.checkAttaching(path, options);
+    if (options.recursive || this.table.attaching.size) path = await this.named(path);
+    this.checkAttaching(path, options);
     const found = this.at(path);
-    if (!found && options.recursive && this.table.under(normalizePath(path)))
-      return this.rmAround(normalizePath(path), options);
+    if (options.recursive && this.table.under(path) && found?.rel !== '/')
+      return this.rmAround(path, options);
     if (!found) {
       return this.based(
         [path],
@@ -1646,7 +1643,7 @@ class MountFs implements KernelFs {
     options: { recursive?: boolean; force?: boolean }
   ): Promise<void> {
     let first: unknown;
-    for (const name of await this.base.readdir(path)) {
+    for (const name of await this.readdir(path)) {
       await this.rm(joinName(path, name), options).catch((err: unknown) => {
         first ??= err;
       });
@@ -1660,8 +1657,15 @@ class MountFs implements KernelFs {
   }
 
   async rename(from: string, to: string, redirects = 0): Promise<void> {
-    const source = (path: string) =>
-      from.endsWith('/') && !path.endsWith('/') ? `${path}/` : path;
+    const operand = (path: string, original: string) =>
+      original.endsWith('/') && !path.endsWith('/') ? path + '/' : path;
+    const source = (path: string) => operand(path, from);
+    if (this.table.attaching.size) {
+      from = operand(await this.named(from), from);
+      to = operand(await this.named(to), to);
+      this.checkAttaching(normalizePath(from), { recursive: true });
+      this.checkAttaching(normalizePath(to), { recursive: true });
+    }
     const a = this.at(from);
     const b = this.at(to);
     if (!a && !b) {

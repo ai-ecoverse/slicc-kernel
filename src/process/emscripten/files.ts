@@ -877,10 +877,20 @@ const FIXED_LEAVES = new Set([
   ...EMSCRIPTEN_FIXED_DIRS.map((p) => p.slice(p.lastIndexOf('/') + 1)),
 ]);
 
+function physicalEntry(
+  fs: Pick<EmContext['host']['o']['fs'], 'lstat' | 'readlink'>,
+  path: string
+): string {
+  const parent = parentOf(path);
+  return parent === '/'
+    ? path
+    : joinName(physicalPath(fs, parent), path.slice(path.lastIndexOf('/') + 1));
+}
+
 function removeDir(ctx: EmContext, state: FilesState, path: string): void {
   const fs = ctx.host.o.fs;
   const name = path.slice(path.lastIndexOf('/') + 1);
-  const entry = FIXED_LEAVES.has(name) ? joinName(physicalPath(fs, parentOf(path)), name) : path;
+  const entry = FIXED_LEAVES.has(name) ? physicalEntry(fs, path) : path;
   devRemove(ctx, entry);
   if (entry === '/' || OWN_MOUNTS.has(entry.slice(1)) || EMSCRIPTEN_FIXED_DIRS.includes(entry)) {
     if (!fs.lstat(entry).isDirectory) throw new EmError(EM.NOTDIR);
@@ -900,6 +910,8 @@ function renamePath(
   const fs = ctx.host.o.fs;
   const { fds } = ctx.host;
   const points = mountPoints(ctx, state);
+  from = physicalEntry(fs, from);
+  to = physicalEntry(fs, to);
   if (points.has(from)) {
     fs.lstat(from);
     throw new EmError(EM.XDEV);
