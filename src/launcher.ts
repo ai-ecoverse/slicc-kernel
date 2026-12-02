@@ -12,6 +12,7 @@ import {
   binfmtInputs,
   type Command,
   type CommandVariant,
+  type PackageDefault,
   pnpmGlobalRoots,
   scanBinfmts,
   scanCommands,
@@ -458,7 +459,7 @@ interface Target {
   argv0: string;
   fixed?: true;
   prefix?: string[];
-  env?: Record<string, string>;
+  env?: Record<string, string | PackageDefault>;
   unset?: string[];
   imports?: string;
   preopenRoot?: boolean;
@@ -945,18 +946,23 @@ function interpreter(head: Uint8Array): string {
 }
 
 export function expandDefaults(
-  defaults: Readonly<Record<string, string>> | undefined,
+  defaults: Readonly<Record<string, string | PackageDefault>> | undefined,
   env: Readonly<Record<string, string>>
 ): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(defaults ?? {})) {
+  for (const [key, entry] of Object.entries(defaults ?? {})) {
     let missing = false;
+    const value = typeof entry === 'string' ? entry : entry.value;
     const expanded = value.replace(ENV_REFERENCE, (_, name: string) => {
       const set = Object.hasOwn(env, name) ? env[name] : undefined;
       if (set === undefined) missing = true;
       return set ?? '';
     });
-    if (!missing) out[key] = expanded;
+    if (missing) continue;
+    out[key] =
+      typeof entry !== 'string' && !expanded.startsWith('/')
+        ? `${entry.pkg}/${expanded.replace(/^\.\//, '')}`
+        : expanded;
   }
   return out;
 }
@@ -971,7 +977,7 @@ function targetOf(command: Command, reads?: SudoReads): Target {
     argv0: command.argv0,
     ...(command.argv0Fixed ? { fixed: true as const } : {}),
     ...(command.args ? { prefix: command.args } : {}),
-    ...(command.env ? { env: command.env } : {}),
+    ...(command.env ? { env: { ...command.env, ...command.missingEnv } } : {}),
     ...(command.unset ? { unset: command.unset } : {}),
     ...(command.imports ? { imports: command.imports } : {}),
     ...(command.preopenRoot ? { preopenRoot: true } : {}),
@@ -1002,7 +1008,7 @@ function withScriptEnv(target: Target, command: Command | undefined): Target {
   if (!command) return target;
   return {
     ...target,
-    env: { ...target.env, ...command.env },
+    env: { ...target.env, ...command.env, ...command.missingEnv },
     unset: [
       ...(target.unset ?? []).filter((key) => !Object.hasOwn(command.env ?? {}, key)),
       ...(command.unset ?? []),

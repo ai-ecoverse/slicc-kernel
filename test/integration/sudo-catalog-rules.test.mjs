@@ -117,13 +117,58 @@ test('an unrelated edit preserves an existing admin digest rule, but a changed p
   assert.deepEqual(asked.at(-1).changedManifests, [file]);
 });
 
+test('a missing package-relative default stays inside the package under sudo, not relative to the caller', async (t) => {
+  const { kernel, asked, run } = await boot(t, () => ({ answer: 'once', timestamp: true }));
+  const dir = '/node_modules/env-default';
+  await kernel.writeFile(`${dir}/package.json`, manifest('data/input'));
+  await kernel.writeFile(`${dir}/show.mjs`, emit);
+  await kernel.writeFile(`${cwd}/data/input`, 'caller data');
+  await kernel.writeFile('/etc/sudoers.d/time', 'Defaults timestamp_type=global\n', {
+    mode: 0o440,
+  });
+  const expected = { status: 0, stdout: `${dir}/data/input\n`, stderr: '' };
+  assert.deepEqual(await kernel.run(['pick'], as), { ...expected, stdout: 'data/input\n' });
+  assert.equal((await run('-v')).status, 0);
+  assert.deepEqual(await run('-n', 'pick'), expected);
+  assert.equal((await run('-K')).status, 0);
+  await kernel.writeFile('/etc/sudoers.d/self', 'NOPASSWD cone (cone) Cmnd /usr/bin/pick\n', {
+    mode: 0o440,
+  });
+  assert.deepEqual(await run('-n', 'pick'), expected);
+  await kernel.writeFile(`${dir}/package.json`, manifest('${HOME}/.cache/example'));
+  assert.deepEqual(await run('-n', 'pick'), { ...expected, stdout: '/home/cone/.cache/example\n' });
+  assert.equal(asked.length, 1);
+});
+
+test('a catalog script passes its own missing package path to its interpreter', async (t) => {
+  const { kernel, run } = await boot(t, () => 'once');
+  const dir = '/node_modules/script';
+  await kernel.writeFile(
+    '/node_modules/reader/package.json',
+    JSON.stringify({
+      slicc: {
+        commands: { reader: { abi: 'js', module: 'show.mjs', env: { LABEL: 'from/reader' } } },
+      },
+    })
+  );
+  await kernel.writeFile('/node_modules/reader/show.mjs', emit);
+  await kernel.writeFile(
+    `${dir}/package.json`,
+    JSON.stringify({
+      slicc: { commands: { pick: { script: 'note', env: { LABEL: './from/script' } } } },
+    })
+  );
+  await kernel.writeFile(`${dir}/note`, '#!/usr/bin/reader\n', { mode: 0o755 });
+  assert.deepEqual(await run('pick'), { status: 0, stdout: `${dir}/from/script\n`, stderr: '' });
+});
+
 test('an always rule also checks a catalog environment path whose existence changes without changing the manifest bytes', async (t) => {
   const { kernel, run } = await boot(t, () => 'always');
   const dir = '/node_modules/envpath';
   await kernel.writeFile(`${dir}/package.json`, manifest('opt/input'), { mode: 0o666 });
   await kernel.writeFile(`${dir}/show.mjs`, emit);
-  assert.equal((await run('pick')).stdout, 'opt/input\n');
-  assert.equal((await run('-n', 'pick')).stdout, 'opt/input\n');
+  assert.equal((await run('pick')).stdout, `${dir}/opt/input\n`);
+  assert.equal((await run('-n', 'pick')).stdout, `${dir}/opt/input\n`);
   await kernel.writeFile(`${dir}/opt/input`, 'data');
   assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
 });
@@ -136,13 +181,17 @@ test('compatibility: an empty file binding pins environment expansion through a 
   await kernel.writeFile(`${dir}/show.mjs`, emit);
   await kernel.writeFile(`${dir}/opt/keep`, '');
   await kernel.chmod(`${dir}/opt`, 0o777);
-  assert.deepEqual(await run('pick'), { status: 0, stdout: 'opt/input\n', stderr: '' });
+  assert.deepEqual(await run('pick'), { status: 0, stdout: `${dir}/opt/input\n`, stderr: '' });
   assert.equal(asked[0].userWritable, undefined);
   assert.match(
     new TextDecoder().decode(await kernel.readFile('/etc/sudoers.d/cone')),
     /ChainSha256 [a-f0-9]{64} Sha256 none Cmnd/
   );
-  assert.deepEqual(await run('-n', 'pick'), { status: 0, stdout: 'opt/input\n', stderr: '' });
+  assert.deepEqual(await run('-n', 'pick'), {
+    status: 0,
+    stdout: `${dir}/opt/input\n`,
+    stderr: '',
+  });
   const touched = await kernel.run(['touch', `${dir}/opt/input`], as);
   assert.equal(touched.status, 0, touched.stderr);
   assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
@@ -156,9 +205,13 @@ test('a root-held env path does not pin an upgrade but an old empty rule stops m
   await kernel.writeFile(file, manifest('opt/input'));
   await kernel.writeFile(`${dir}/show.mjs`, emit);
   await kernel.writeFile(`${dir}/opt/keep`, '');
-  assert.deepEqual(await run('pick'), { status: 0, stdout: 'opt/input\n', stderr: '' });
+  assert.deepEqual(await run('pick'), { status: 0, stdout: `${dir}/opt/input\n`, stderr: '' });
   await kernel.writeFile(file, manifest('opt/other'));
-  assert.deepEqual(await run('-n', 'pick'), { status: 0, stdout: 'opt/other\n', stderr: '' });
+  assert.deepEqual(await run('-n', 'pick'), {
+    status: 0,
+    stdout: `${dir}/opt/other\n`,
+    stderr: '',
+  });
   await kernel.chmod(`${dir}/opt`, 0o777);
   assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
   await kernel.writeFile(file, manifest('opt/input'));
@@ -167,7 +220,7 @@ test('a root-held env path does not pin an upgrade but an old empty rule stops m
   assert.equal(asked.length, 1);
 });
 
-test('compatibility: an admin manifest digest pins its bytes but only a chain digest pins how a catalog environment path expands', async (t) => {
+test('compatibility: an admin manifest digest pins its bytes but only a chain digest pins whether a catalog environment path exists', async (t) => {
   const { kernel, asked, run } = await boot(t, () => 'deny');
   const dir = '/node_modules/envpath';
   const file = `${dir}/package.json`;
@@ -186,7 +239,7 @@ test('compatibility: an admin manifest digest pins its bytes but only a chain di
     { mode: 0o440 }
   );
   for (const arg of ['by-digest', 'by-chain'])
-    assert.equal((await run('-n', 'pick', arg)).stdout, 'opt/input\n');
+    assert.equal((await run('-n', 'pick', arg)).stdout, `${dir}/opt/input\n`);
   await kernel.writeFile(`${dir}/opt/input`, 'data');
   assert.deepEqual(await run('-n', 'pick', 'by-digest'), {
     status: 0,
@@ -206,7 +259,11 @@ test('a root-held package link preserves empty bindings across upgrades, but not
   await kernel.writeFile(`${store}/opt/present`, 'data');
   const linked = await kernel.run(['ln', '-s', store, pkg], { cwd: '/' });
   assert.equal(linked.status, 0, linked.stderr);
-  assert.deepEqual(await run('pick'), { status: 0, stdout: 'opt/missing/input\n', stderr: '' });
+  assert.deepEqual(await run('pick'), {
+    status: 0,
+    stdout: `${pkg}/opt/missing/input\n`,
+    stderr: '',
+  });
   const line = new TextDecoder().decode(await kernel.readFile('/etc/sudoers.d/cone'));
   assert.equal(
     line,
@@ -244,7 +301,7 @@ test('sudo -l marks commands whose catalog env path is writable even when no com
   assert.match(await list(), /\/usr\/bin\/pick$/m);
 });
 
-test('sudo -v does not cover a writable env path; a personal approval covers only the same expansion', async (t) => {
+test('sudo -v does not cover a writable env path; creating the missing path invalidates a personal approval', async (t) => {
   const { kernel, asked, run } = await boot(t, () => ({ answer: 'once', timestamp: true }));
   const dir = '/node_modules/time-env';
   await kernel.writeFile('/etc/sudoers.d/time', 'Defaults timestamp_type=global\n', {
@@ -258,10 +315,10 @@ test('sudo -v does not cover a writable env path; a personal approval covers onl
   assert.equal(asked[0].validate, true);
   assert.equal((await run('-n', 'true')).status, 0);
   assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
-  assert.equal((await run('pick')).stdout, 'opt/input\n');
+  assert.equal((await run('pick')).stdout, `${dir}/opt/input\n`);
   assert.equal(asked[1].userWritable, undefined);
   assert.match(asked[1].chainSha256, /^[a-f0-9]{64}$/);
-  assert.equal((await run('-n', 'pick')).stdout, 'opt/input\n');
+  assert.equal((await run('-n', 'pick')).stdout, `${dir}/opt/input\n`);
   await kernel.writeFile(`${dir}/opt/input`, 'data');
   assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
   assert.equal(asked.length, 2);
