@@ -2,7 +2,7 @@ import { longParent, PATH_MAX } from '../../fs/limits.ts';
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
 import type { FdInfo } from '../../kernel/process.ts';
 import type { SpawnAttributes, SpawnDirectory } from '../../kernel/spawn-setup.ts';
-import { OFLAGS } from './wasi-abi.ts';
+import { FDFLAGS, OFLAGS, RIGHTS } from './wasi-abi.ts';
 import { normalize, WasiError } from './wasi-files.ts';
 import { WasiExit, type WasiHost } from './wasi-host.ts';
 import type { AsyncifyDriver, WasiForkState } from './wasix-fork.ts';
@@ -14,8 +14,8 @@ export interface SpawnFdOp {
   path: string;
   pathLength: number;
   oflags: number;
-  rightsWrite: boolean;
-  append: boolean;
+  rights: bigint;
+  fdflags: number;
 }
 
 export interface ChildRequest {
@@ -52,6 +52,7 @@ function checkActionPath(op: SpawnFdOp): void {
 const O_WRONLY = 0o1;
 const O_RDWR = 0o2;
 const O_APPEND = 0o2000;
+const O_NONBLOCK = 0o4000;
 const JOIN_NON_BLOCKING = 1;
 const JOIN_WAKE_STOPPED = 2;
 const JOIN_STOPPED = 3;
@@ -147,10 +148,18 @@ export class WasixProcess {
     const exclusive = create && (op.oflags & OFLAGS.EXCL) !== 0;
     const directory = (op.oflags & OFLAGS.DIRECTORY) !== 0;
     const truncate = (op.oflags & OFLAGS.TRUNC) !== 0;
-    const path = this.host.spawnOpenPath(from(cwd, op.path), op.oflags, op.rightsWrite);
-    const flags = (op.rightsWrite ? O_RDWR : 0) | (op.append ? O_APPEND : 0);
-
-    return this.host.o.kernel.sys.openVfs(path, op.rightsWrite ? flags || O_WRONLY : 0, 0, {
+    const write = (op.rights & RIGHTS.FD_WRITE) !== 0n;
+    const read = (op.rights & RIGHTS.FD_READ) !== 0n || !write;
+    const append = (op.fdflags & FDFLAGS.APPEND) !== 0;
+    const nonblock = (op.fdflags & FDFLAGS.NONBLOCK) !== 0;
+    const { path, device } = this.host.spawnOpenPath(from(cwd, op.path), op.oflags, write);
+    if (device !== undefined)
+      return this.host.spawnDevice(device, { read, write, append, nonblock, truncate });
+    const flags =
+      (write ? (read ? O_RDWR : O_WRONLY) : 0) |
+      (append ? O_APPEND : 0) |
+      (nonblock ? O_NONBLOCK : 0);
+    return this.host.o.kernel.sys.openVfs(path, flags, 0, {
       ...(create ? { create } : {}),
       ...(exclusive ? { exclusive } : {}),
       ...(directory ? { directory } : {}),

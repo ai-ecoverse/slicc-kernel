@@ -49,6 +49,19 @@ test('a package driver in its own worker mounts a mock S3; what programs wrote i
   assert.deepEqual(page.errors, []);
 });
 
+test('a shell holding a local-folder writer can finish a copy-based directory rename', {
+  timeout: 30000,
+}, async (t) => {
+  const { page, bash } = await booted(chrome, t);
+  await bash('mkdir -p /mnt/f');
+  await page.evaluate(() => window.kernel.mount({ type: 'fsa', source: 'none', target: '/mnt/f' }));
+  await page.evaluate(() => window.insertPending(0));
+  const run = await bash(
+    'set -e; cd /mnt/f; mkdir d other a target; exec 3>d/log; echo x >&3; mv d e; exec 3>&-; cat e/log; exec 3>other/log; echo y >&3; mv -T a target; echo z >&3; exec 3>&-; cat other/log'
+  );
+  assert.deepEqual(run, { status: 0, stdout: 'x\ny\nz\n', stderr: '' });
+});
+
 test('fsa: a drive with no medium fails with ENOMEDIUM and asks for a folder; once inserted, programs and git work on the folder, and a remount of the same drive needs no new folder', async (t) => {
   const { page, bash } = await booted(chrome, t);
   await installPackage(page, 'wasm-git');

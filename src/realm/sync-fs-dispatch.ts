@@ -320,7 +320,12 @@ async function run(
     case 'copy':
       return copyOp(entry, path, req);
     case 'mkfifo': {
-      const owner = ownerFor(entry, req.mode ?? 0o666) ?? { uid: 0, gid: 0 };
+      const mode = (req.mode ?? 0o666) & 0o7777;
+      const owner = ownerFor(entry, mode) ?? {
+        uid: 0,
+        gid: 0,
+        mode: mode & ~(entry.umask?.() ?? 0o022),
+      };
       await createExclusive(fs, path, { ...owner, fifo: true });
       entry.fresh?.(path);
       return done;

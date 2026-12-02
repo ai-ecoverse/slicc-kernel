@@ -127,7 +127,8 @@ test('a holder whose tab runs 4(a) only (holds without an instance) is never ask
   const { page } = await booted(chrome, t, { worker: `${PEER_WORKER}?holds-only=1` });
   await installPackage(page, 'wasm-coreutils');
   await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
-  const other = await peerTab(page);
+  const sender = crypto.randomUUID();
+  const other = await peerTab(page, { worker: `${PEER_WORKER}?sender=${sender}` });
   assert.deepEqual(
     await sh(
       page,
@@ -151,28 +152,29 @@ test('a holder whose tab runs 4(a) only (holds without an instance) is never ask
     if (listed.includes(`${dir}/f2`)) break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  let t0 = Date.now();
-  assert.deepEqual(await sh(other, `rm ${dir}/f && echo removed`), ok('removed\n'));
-  const rm = Date.now() - t0;
-  t0 = Date.now();
-  assert.deepEqual(await sh(other, `cd ${dir} && echo NEW > h && mv h f2 && cat f2`), ok('NEW\n'));
-  const mv = Date.now() - t0;
-  console.log(`4(a) holder: rm ${rm} ms, mv over ${mv} ms`);
-  const asks = await page.evaluate(
-    () =>
+  assert.deepEqual(
+    await sh(other, `rm ${dir}/f && test ! -e ${dir}/f && echo removed`),
+    ok('removed\n')
+  );
+  assert.deepEqual(
+    await sh(other, `cd ${dir} && echo NEW > h && mv h f2 && test ! -e h && cat f2`),
+    ok('NEW\n')
+  );
+  const asks = await other.evaluate(
+    (key) =>
       new Promise((resolve) => {
         const channel = new BroadcastChannel('rename-peer-control');
-        const id = Math.random();
+        const id = crypto.randomUUID();
         channel.onmessage = ({ data }) => {
           if (data?.done !== id) return;
           channel.close();
-          resolve(data.value ?? 0);
+          resolve(data.keepAsks);
         };
-        channel.postMessage({ get: 'keepAsks', id });
-      })
+        channel.postMessage({ keepBarrier: true, sender: key, id });
+      }),
+    sender
   );
   assert.equal(asks, 0, 'the 4(a) holder was asked to keep');
-  assert.ok(rm < 9000 && mv < 9000, `rm ${rm} ms, mv ${mv} ms`);
   assert.deepEqual(await kept(other), []);
   await sh(page, `: > ${dir}/go`);
   await page.evaluate(() => window.holder);

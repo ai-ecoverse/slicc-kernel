@@ -70,12 +70,12 @@ function recordable(cwd: string, argv: readonly string[]): boolean {
   return !hasControl(cwd) && !argv.some(hasControl);
 }
 
-export function changedText(file: string): string {
-  return `sudo: ${file} changed since it was approved`;
+export function changedText(word: string): string {
+  return `sudo: ${quoteWord(word)} changed since it was approved`;
 }
 
-export function requestedText(file: string): string {
-  return `sudo: ${file} changed since it was requested`;
+export function requestedText(word: string): string {
+  return `sudo: ${quoteWord(word)} changed since it was requested`;
 }
 
 export function changedFile(
@@ -888,12 +888,12 @@ export class Sudo {
     return (await fs.realpath?.(file, true).catch(() => file)) ?? file;
   }
 
-  async moved({ routes }: SudoFiles, loading = false): Promise<string | undefined> {
+  async moved({ routes }: SudoFiles): Promise<boolean> {
     for (const [asked, approved] of Object.entries(routes)) {
       const real = await this.real(asked).catch(() => undefined);
-      if (real !== approved) return loading ? (real ?? asked) : approved;
+      if (real !== approved) return true;
     }
-    return undefined;
+    return false;
   }
 
   async missingBacking(
@@ -945,7 +945,7 @@ export class Sudo {
     return !(await this.trusted(path, true));
   }
 
-  async searched(fs: KernelFs, cred: Readonly<Cred>, path: string): Promise<string> {
+  private async searched(fs: KernelFs, cred: Readonly<Cred>, path: string): Promise<string> {
     const lstat = async (at: string) => {
       const st = await fs.lstat(at);
       if (st.isDirectory && !permits(cred, permOf(st), X_OK)) throw fsError('EACCES', at);
@@ -953,6 +953,16 @@ export class Sudo {
     };
     await lstat('/');
     return physicalPathAsync({ lstat, readlink: (at) => fs.readlink(at) }, path, true);
+  }
+
+  async executablePath(
+    fs: KernelFs,
+    cred: Readonly<Cred>,
+    asked: string
+  ): Promise<string | undefined> {
+    const path = await this.searched(fs, cred, asked);
+    const st = await fs.stat(path);
+    return st.isFile && (st.mode & 0o111) !== 0 ? path : undefined;
   }
 
   private async locate(
@@ -969,9 +979,8 @@ export class Sudo {
     let denial: Failure | undefined;
     for (const asked of candidates) {
       try {
-        const path = await this.searched(fs, cred, asked);
-        const st = await fs.stat(path);
-        if (st.isFile && (st.mode & 0o111) !== 0) return { path, asked };
+        const path = await this.executablePath(fs, cred, asked);
+        if (path !== undefined) return { path, asked };
       } catch (err) {
         const code = (err as { code?: string }).code;
         if (code === 'EACCES') denial = failed(code, `sudo: ${word}: Permission denied`);
@@ -1047,7 +1056,7 @@ export class Sudo {
     const [word = '', ...args] = r.argv;
     const argv = [r.path, ...args];
     if (!(await this.mayAsk(self, target, r, argv))) {
-      const quoted = argv.map(quoteWord).join(' ');
+      const quoted = r.argv.map(quoteWord).join(' ');
       return failed(
         'EACCES',
         `sudo: ${self.name} may no longer ask to run ${quoted} as ${target.name}`
@@ -1068,15 +1077,24 @@ export class Sudo {
     if (!located) {
       const gone = await this.missingBacking(r.bound, r.path);
       return gone
-        ? failed('EPERM', requestedText(gone))
+        ? failed('EPERM', requestedText(word))
         : failed('ENOENT', `sudo: ${word}: command not found`);
     }
     const { path, asked } = located;
-    if (path !== r.path) return failed('EPERM', `sudo: ${word} now runs ${path}, not ${r.path}`);
+    if (path !== r.path) return failed('EPERM', requestedText(word));
     const bound = await this.bound(path, r.cwd, asked, undefined, reads);
-    if (!bound) return failed('EPERM', requestedText((await this.missingBacking(r.bound)) ?? path));
+    if (!bound) return failed('EPERM', requestedText(word));
     const changed = changedDecision(r.bound, r, bound, path);
-    if (changed !== undefined) return failed('EPERM', requestedText(changed));
+    if (changed !== undefined) {
+      const missing = (['chainSha256', 'routeSha256'] as const).filter(
+        (key) => bound[key] !== undefined && r[key] === undefined
+      );
+      const hint =
+        missing.length && changedFile(r.bound, bound.hashes) === undefined
+          ? `; the saved request lacks ${missing.join(' and ')}; pass back the whole request from approve unchanged`
+          : '';
+      return failed('EPERM', requestedText(word) + hint);
+    }
     const now = await this.rootOnly(r.cwd, args);
     const flipped = Object.keys(r.rootOnly).find((at) => r.rootOnly[at] && now[at] !== true);
     if (flipped !== undefined) return failed('EPERM', `sudo: ${flipped} is no longer root-only`);
@@ -1128,6 +1146,12 @@ export class Sudo {
     const { caller, self, target, parsed } = s;
     const { cred } = caller;
     const [word = '', ...args] = parsed.command;
+    const notAllowed = () =>
+      failed(
+        'EPERM',
+        `sudo: ${self.name} is not allowed to run ${parsed.command.map(quoteWord).join(' ')} as ${target.name}`
+      );
+    if (!root && mine.length === 0) return notAllowed();
     const cwd = await this.canonical(call.cwd, cred);
     if (cwd === undefined || !(await this.reachable(cred, cwd))) {
       return failed(
@@ -1154,13 +1178,7 @@ export class Sudo {
     const grant = () =>
       this.grant(self, target, cred, parsed.command, path, cwd, call.term, bound, s.kept, asked);
     if (root || matching.some((rule) => rule.nopasswd)) return grant();
-    const quoted = argv.map(quoteWord).join(' ');
-    if (matching.length === 0) {
-      return failed(
-        'EPERM',
-        `sudo: ${self.name} is not allowed to run ${quoted} as ${target.name}`
-      );
-    }
+    if (matching.length === 0) return notAllowed();
     if (!parsed.reset && this.timestamps.current(s.owner, s.policy, stampOf(bound))) {
       this.timestamps.stamp(s.owner, s.policy, stampOf(bound));
       this.logged(s, cwd, argv);
@@ -1184,14 +1202,11 @@ export class Sudo {
       if ((await this.canonical(call.cwd, cred)) !== cwd || !(await this.reachable(cred, cwd))) {
         return failed('EACCES', `sudo: ${call.cwd} changed while the request waited`);
       }
-      const moved = await this.moved(bound);
-      if (moved !== undefined) return failed('EPERM', changedText(moved));
+      if (await this.moved(bound)) return failed('EPERM', changedText(word));
       if (answer.answer === 'once' && !answer.person) return grant();
       const now = await this.bound(path, cwd, asked, caller.pid);
-      if (!now)
-        return failed('EPERM', changedText((await this.missingBacking(bound.hashes)) ?? path));
-      const changed = changedDecision(bound.hashes, bound, now, path);
-      if (changed !== undefined) return failed('EPERM', changedText(changed));
+      if (!now || changedDecision(bound.hashes, bound, now, path) !== undefined)
+        return failed('EPERM', changedText(word));
       const shown = recordable(cwd, [...parsed.command, ...Object.keys(bound.hashes)]);
       const result =
         answer.answer === 'once'
