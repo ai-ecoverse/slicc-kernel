@@ -27,6 +27,10 @@ export class PrivatePaths {
     return false;
   }
 
+  get openSession(): boolean {
+    return this.bound;
+  }
+
   bind(path: string): void {
     if (this.shifted) return;
     this.names.clear();
@@ -114,7 +118,16 @@ export class PrivateRename {
     for (const op of this.active) op.moved(from, to);
   }
 
-  async exclusive<T>(op: PrivatePaths, run: () => Promise<T>): Promise<T> {
+  async drain(op: PrivatePaths, native: boolean): Promise<void> {
+    const draining = this.barriers.get(op) as Set<PrivatePaths>;
+    await this.wait(
+      () =>
+        ![...draining].some((active) => this.active.has(active) && !(native && active.openSession)),
+      DRAIN_MS
+    );
+  }
+
+  async exclusive<T>(op: PrivatePaths, run: () => Promise<T>, native = false): Promise<T> {
     const draining = new Set<PrivatePaths>();
     await this.wait(() => {
       if (this.blocked(op)) return false;
@@ -123,7 +136,7 @@ export class PrivateRename {
       return true;
     }, ADMISSION_MS);
     try {
-      await this.wait(() => ![...draining].some((active) => this.active.has(active)), DRAIN_MS);
+      await this.drain(op, native);
       return await run();
     } finally {
       this.barriers.delete(op);
