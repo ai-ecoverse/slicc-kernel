@@ -246,7 +246,7 @@ export function unsupportedImport(
   return undefined;
 }
 
-function linkImports(
+export function linkImports(
   module: WebAssembly.Module,
   preview1: Record<string, WasiFunction>,
   wasix: Record<string, WasiFunction> | undefined,
@@ -262,17 +262,20 @@ function linkImports(
     if (RESERVED.has(ns) || ns === SLICC || ns === SLICC_FS || ns === SLICC_TTY)
       throw new Error(`the imports module may not define ${ns}`);
   }
-  const imports: Record<string, Record<string, WebAssembly.ImportValue>> = {
-    ...program,
-    [SLICC]: { ...slicc },
-    [SLICC_FS]: { ...sliccFs },
-    [SLICC_TTY]: { ...sliccTty },
-    [PREVIEW1]: preview1,
-    ...(wasix ? { [WASIX]: { ...wasix } } : {}),
-    ...(threads ? { wasi: { 'thread-spawn': (arg: number) => threads.spawn(arg) } } : {}),
-  };
+  const imports: Record<string, Record<string, WebAssembly.ImportValue>> = Object.assign(
+    Object.create(null),
+    program,
+    {
+      [SLICC]: { ...slicc },
+      [SLICC_FS]: { ...sliccFs },
+      [SLICC_TTY]: { ...sliccTty },
+      [PREVIEW1]: preview1,
+      ...(wasix ? { [WASIX]: { ...wasix } } : {}),
+      ...(threads ? { wasi: { 'thread-spawn': (arg: number) => threads.spawn(arg) } } : {}),
+    }
+  );
   for (const imp of WebAssembly.Module.imports(module)) {
-    const ns = (imports[imp.module] ??= {});
+    const ns = (imports[imp.module] ??= Object.create(null));
     if (imp.name in ns) continue;
     if (imp.kind === 'memory' && memory) ns[imp.name] = memory;
     else if (imp.module === 'wasi' && imp.name === 'thread-spawn') ns[imp.name] = () => -1;

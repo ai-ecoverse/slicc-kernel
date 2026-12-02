@@ -3,7 +3,18 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { DYLINK_COUNT, IMPORT_COUNT, LIMIT_MS, MESSAGE, REFUSED } from './hostile-counts.mjs';
+import {
+  DYLINK_COUNT,
+  ENOSYS,
+  IMPORT_COUNT,
+  INHERITED_NAME,
+  LIMIT_MS,
+  MESSAGE,
+  PROTOTYPE_NAMES,
+  REC_GROUP,
+  REFUSED,
+  UNPOLLUTED,
+} from './hostile-counts.mjs';
 
 const CHILD = fileURLToPath(new URL('./hostile-counts-child.mjs', import.meta.url));
 const DEADLINE_MS = 30_000;
@@ -38,4 +49,36 @@ test('on Node a program whose dylink.0 claims 2^32-1 needed libraries ignores it
     JSON.stringify(outcome)
   );
   assert.ok(outcome.ms < LIMIT_MS, `the program took ${Math.round(outcome.ms)} ms`);
+});
+
+const shown = (outcome) => ({
+  status: outcome.status,
+  stdout: outcome.stdout,
+  stderr: outcome.stderr,
+  polluted: outcome.polluted,
+});
+
+test('on Node a program importing from __proto__ and constructor runs without writing onto Object.prototype or Object (#2198)', async () => {
+  assert.deepEqual(shown(await launched(PROTOTYPE_NAMES)), {
+    status: 0,
+    stdout: UNPOLLUTED,
+    stderr: '',
+    polluted: [],
+  });
+});
+
+test('on Node a foreign import whose type sits in a GC recursion group is refused for its two results, as outside one (#2198)', async () => {
+  const outcome = await launched(REC_GROUP);
+  assert.equal(outcome.status, 126, JSON.stringify(outcome));
+  assert.match(outcome.stderr, /x\.pair/);
+  assert.equal(outcome.stdout, '');
+});
+
+test('on Node a foreign import named toString gets the ENOSYS stub, not Object.prototype.toString (#2198)', async () => {
+  const outcome = await launched(INHERITED_NAME);
+  assert.deepEqual(
+    { status: outcome.status, stderr: outcome.stderr },
+    { status: ENOSYS, stderr: '' },
+    JSON.stringify(outcome)
+  );
 });

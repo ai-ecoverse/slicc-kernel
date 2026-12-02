@@ -1,4 +1,10 @@
-import { importsOf, sectionsOf, wellFormed } from '../process/wasi/wasm-section.ts';
+import {
+  firstSections,
+  IMPORTS,
+  MEMORIES,
+  memoryImport,
+  wellFormed,
+} from '../process/wasi/wasm-section.ts';
 
 export interface ImageHandle {
   readonly image: string;
@@ -16,10 +22,11 @@ const PAGE = 65536;
 
 export function initialMemory(bytes: Uint8Array): number {
   return wellFormed(0, () => {
-    const sections = sectionsOf(bytes);
-    const imported = importsOf(sections).find((entry) => entry.kind === 2)?.limits;
-    const defined = sections.find((section) => section.id === 5);
-    const limits = imported ?? (defined && defined.count() > 0 ? defined.limits() : undefined);
+    const picked = firstSections(bytes, [IMPORTS, MEMORIES]);
+    const defined = picked.get(MEMORIES);
+    const limits =
+      memoryImport(picked.get(IMPORTS))?.limits ??
+      (defined && defined.count() > 0 ? defined.limits() : undefined);
     return (limits?.initial ?? 0) * PAGE;
   });
 }

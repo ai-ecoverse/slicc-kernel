@@ -1,6 +1,11 @@
 const MALFORMED = new Error('malformed wasm module');
 const decoder = new TextDecoder();
 
+export const CUSTOM = 0;
+export const TYPES = 1;
+export const IMPORTS = 2;
+export const MEMORIES = 5;
+
 export interface WasmLimits {
   initial: number;
   maximum?: number;
@@ -33,20 +38,34 @@ export class Section {
     return this.bytes[this.at++] ?? 0;
   }
 
-  leb(): number {
+  private unsigned(bits: number): number {
     let result = 0;
     let scale = 1;
-    for (let n = 10; n > 0; n--) {
+    for (let shift = 0; ; shift += 7) {
       const byte = this.byte();
+      if (bits - shift <= 7 && byte >> (bits - shift) !== 0) throw MALFORMED;
       result += (byte & 0x7f) * scale;
       if ((byte & 0x80) === 0) return result;
       scale *= 128;
     }
-    throw MALFORMED;
+  }
+
+  u32(): number {
+    return this.unsigned(32);
+  }
+
+  u64(): number {
+    return this.unsigned(64);
+  }
+
+  s33(): void {
+    for (let shift = 0; shift < 28; shift += 7) if ((this.byte() & 0x80) === 0) return;
+    const last = this.byte() & 0xf0;
+    if (last !== 0 && last !== 0x70) throw MALFORMED;
   }
 
   count(): number {
-    const count = this.leb();
+    const count = this.u32();
     if (count > this.end - this.at) throw MALFORMED;
     return count;
   }
@@ -57,7 +76,7 @@ export class Section {
   }
 
   name(): string {
-    const length = this.leb();
+    const length = this.u32();
     const start = this.at;
     this.skip(length);
     return decoder.decode(this.bytes.subarray(start, this.at));
@@ -69,33 +88,40 @@ export class Section {
 
   valtype(): number {
     const code = this.byte();
-    if (code === 0x63 || code === 0x64) this.leb();
+    if (code === 0x63 || code === 0x64) this.s33();
     return code;
   }
 
   limits(): WasmLimits {
     const flags = this.byte();
-    const initial = this.leb();
-    const maximum = flags & 1 ? this.leb() : undefined;
+    const wide = (flags & 4) !== 0;
+    const initial = wide ? this.u64() : this.u32();
+    const maximum = flags & 1 ? (wide ? this.u64() : this.u32()) : undefined;
     return { initial, maximum, shared: (flags & 2) !== 0 };
   }
 }
 
-export function sectionsOf(bytes: Uint8Array, start = 8): Section[] {
+export function* sectionsOf(bytes: Uint8Array, start = 8): Generator<Section> {
   const file = new Section(-1, bytes, start, bytes.length);
-  const found: Section[] = [];
   while (file.at < file.end) {
     const id = file.byte();
-    const size = file.leb();
-    const start = file.at;
+    const size = file.u32();
+    const begin = file.at;
     file.skip(size);
-    found.push(new Section(id, bytes, start, file.at));
+    yield new Section(id, bytes, begin, file.at);
+  }
+}
+
+export function firstSections(bytes: Uint8Array, ids: readonly number[]): Map<number, Section> {
+  const found = new Map<number, Section>();
+  for (const section of sectionsOf(bytes)) {
+    if (ids.includes(section.id) && !found.has(section.id)) found.set(section.id, section);
   }
   return found;
 }
 
 function descriptor(at: Section, kind: number): Pick<WasmImport, 'type' | 'limits'> {
-  if (kind === 0) return { type: at.leb() };
+  if (kind === 0) return { type: at.u32() };
   if (kind === 2) return { limits: at.limits() };
   if (kind === 1) {
     at.valtype();
@@ -104,23 +130,25 @@ function descriptor(at: Section, kind: number): Pick<WasmImport, 'type' | 'limit
     at.valtype();
     at.byte();
   } else if (kind === 4) {
-    at.byte();
-    at.leb();
+    at.u32();
+    at.u32();
   } else throw MALFORMED;
   return {};
 }
 
-export function importsOf(sections: readonly Section[]): WasmImport[] {
-  const at = sections.find((section) => section.id === 2);
-  if (!at) return [];
-  const found: WasmImport[] = [];
+export function* importsOf(at: Section | undefined): Generator<WasmImport> {
+  if (!at) return;
   for (let n = at.count(); n > 0; n--) {
     const module = at.name();
     const name = at.name();
     const kind = at.byte();
-    found.push({ module, name, kind, ...descriptor(at, kind) });
+    yield { module, name, kind, ...descriptor(at, kind) };
   }
-  return found;
+}
+
+export function memoryImport(at: Section | undefined): WasmImport | undefined {
+  for (const entry of importsOf(at)) if (entry.kind === 2) return entry;
+  return undefined;
 }
 
 export function wellFormed<T>(fallback: T, parse: () => T): T {

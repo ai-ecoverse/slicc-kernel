@@ -2678,7 +2678,7 @@ export class Launcher {
       const pathImports: boolean[] = [];
       const foreign = foreignImports(bytes, pathImports);
       const libc = libcVersionOf(bytes);
-      const named = customSectionsOf(bytes, 'name').length > 0;
+      const named = customSectionsOf(bytes, 'name', 1).length > 0;
       const compiled = this.compile
         ? await this.compile(bytes, key, this.sourceOf(path))
         : await WebAssembly.compile(bytes as BufferSource);

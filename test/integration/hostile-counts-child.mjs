@@ -9,6 +9,8 @@ const outcome = await kernel.run([command]).then(
   (r) => ({ status: r.status, stdout: r.stdout, stderr: r.stderr }),
   (err) => ({ error: String(err) })
 );
-console.log(JSON.stringify({ ...outcome, ms: performance.now() - started }));
+const ms = performance.now() - started;
+const polluted = [...Object.keys(Object.prototype), ...Object.keys(Object)];
+console.log(JSON.stringify({ ...outcome, ms, polluted }));
 await kernel.terminate();
 process.exit(0);

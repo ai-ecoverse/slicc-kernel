@@ -31,10 +31,10 @@ export function dylinkInfo(module: WebAssembly.Module): DylinkInfo | undefined {
     };
     for (const at of sectionsOf(new Uint8Array(section), 0)) {
       if (at.id === MEM_INFO) {
-        info.memorySize = at.leb();
-        info.memoryAlign = at.leb();
-        info.tableSize = at.leb();
-        info.tableAlign = at.leb();
+        info.memorySize = at.u32();
+        info.memoryAlign = at.u32();
+        info.tableSize = at.u32();
+        info.tableAlign = at.u32();
       } else if (at.id === NEEDED) {
         for (let n = at.count(); n > 0; n--) info.needed.push(at.name());
       } else if (at.id === RUNTIME_PATH) {
