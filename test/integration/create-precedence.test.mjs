@@ -285,15 +285,15 @@ test('Emscripten create commands distinguish occupied and missing names in a sea
     assert.equal(await sh('bob', p), shRows([p], '/tmp/src-bob', 1, code, 'EACCES'));
 });
 
-test('protected paths remain read-only for callers who can search their parent (#2230)', async (t) => {
-  const { js } = await setup(t, { protect: { paths: ['/home/pub/dir/reserved'] } });
-  const ops = ['mkdir', 'sync-mkdir', 'symlink', 'sync-symlink'];
-  const p = '/home/pub/dir/reserved';
-  assert.equal(await js('bob', ops, p), rows(ops, [p], 'EROFS'));
-  assert.equal(
-    await js('bob', ops, '/home/alice/x/other'),
-    rows(ops, ['/home/alice/x/other'], 'EACCES')
-  );
+test('create errors under an unsearchable ancestor do not depend on path protection (#2230)', async (t) => {
+  const visible = '/home/pub/dir/reserved';
+  const hidden = ['/home/alice/x/reserved', '/home/alice/x/other'];
+  const { js, py } = await setup(t, { protect: { paths: [visible, hidden[0]] } });
+  const visibleOps = ['mkdir', 'sync-mkdir', 'symlink', 'sync-symlink'];
+  assert.equal(await js('bob', visibleOps, visible), rows(visibleOps, [visible], 'EROFS'));
+  const jsOps = [...visibleOps, 'link', 'sync-link', 'excl', 'sync-excl'];
+  assert.equal(await js('bob', jsOps, ...hidden), rows(jsOps, hidden, 'EACCES'));
+  assert.equal(await py('bob', NO_RENAME_PY, ...hidden), rows(NO_RENAME_PY, hidden, 'EACCES'));
 });
 
 test('rename into a non-directory parent returns ENOTDIR for root and an ordinary user (#1699)', {
