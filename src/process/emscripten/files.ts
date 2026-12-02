@@ -910,30 +910,30 @@ function renamePath(
   const fs = ctx.host.o.fs;
   const { fds } = ctx.host;
   const points = mountPoints(ctx, state);
-  from = physicalEntry(fs, from);
-  to = physicalEntry(fs, to);
-  if (points.has(from)) {
-    fs.lstat(from);
+  const source = physicalEntry(fs, from);
+  const target = physicalEntry(fs, to);
+  if (points.has(source)) {
+    fs.lstat(source);
     throw new EmError(EM.XDEV);
   }
-  if (points.has(to)) {
-    fs.lstat(from);
+  if (points.has(target)) {
+    fs.lstat(source);
     throw new EmError(EM.BUSY);
   }
-  if (mountOf(parentOf(from)) !== mountOf(parentOf(to))) {
-    fs.lstat(from);
+  if (mountOf(parentOf(source)) !== mountOf(parentOf(target))) {
+    fs.lstat(source);
     throw new EmError(EM.XDEV);
   }
   fds.flushPath(from);
   let replaced: SyncFsBridgeStat | undefined;
   if (fds.holdsUnder(to)) {
     try {
-      const st = fs.lstat(to);
+      const st = fs.lstat(target);
       replaced = (st.nlink ?? 1) > 1 ? st : undefined;
     } catch {}
   }
   if (replaced === undefined) fds.replacing(to);
-  const seq = fs.rename(directory ? `${from}/` : from, to);
+  const seq = fs.rename(directory ? `${source}/` : source, target);
   fds.renamed(from, to, replaced);
   fds.ownRename(typeof seq === 'number' ? seq : undefined);
 }

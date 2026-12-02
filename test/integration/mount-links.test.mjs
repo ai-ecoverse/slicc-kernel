@@ -116,6 +116,31 @@ test('a mount target cannot be removed while its driver is attaching', {
   assert.equal((await k.run(['rmdir', '/tree/disk'])).status, 0);
 });
 
+test('recursive JS removal through a linked parent removes ordinary siblings but preserves the mount', async (t) => {
+  const k = await createNodeKernel();
+  t.after(() => k.terminate());
+  await install(k, 'wasm-coreutils');
+  await k.writeFile('/tree/branch/disk/underlying', 'kept');
+  await k.writeFile('/tree/branch/sibling/data', 'remove me');
+  assert.equal((await k.run(['ln', '-s', '/tree', '/link'])).status, 0);
+  await k.mount({ type: 'tmpfs', source: 'none', target: '/tree/branch/disk' });
+  await k.writeFile(
+    '/node_modules/rmtree/package.json',
+    JSON.stringify({ slicc: { commands: { rmtree: { abi: 'js', module: 'main.mjs' } } } })
+  );
+  await k.writeFile(
+    '/node_modules/rmtree/main.mjs',
+    `export default async ctx=>{try{await ctx.fs.rm('/link/branch');await ctx.write(1,'removed')}catch(e){await ctx.write(1,e.code)}}`
+  );
+  const r = await k.run(['rmtree']);
+  assert.deepEqual(r, { status: 0, stdout: 'EBUSY', stderr: '' });
+  assert.equal((await k.run(['test', '!', '-e', '/tree/branch/sibling'])).status, 0);
+  await k.writeFile('/tree/branch/disk/still-mounted', 'visible');
+  await k.umount('/tree/branch/disk');
+  assert.equal(new TextDecoder().decode(await k.readFile('/tree/branch/disk/underlying')), 'kept');
+  assert.equal((await k.run(['test', '!', '-e', '/tree/branch/disk/still-mounted'])).status, 0);
+});
+
 const WRITER = `export default async function main(ctx) {
   try {
     await ctx.fs.writeFile(ctx.argv[1], ctx.argv[2]);
