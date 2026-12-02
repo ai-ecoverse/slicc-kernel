@@ -2965,6 +2965,7 @@ const READS = [
   'readVersioned',
 ] as const;
 const WRITES = [
+  'append',
   'copyFile',
   'writeFile',
   'pwrite',
