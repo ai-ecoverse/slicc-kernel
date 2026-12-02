@@ -228,6 +228,7 @@ interface Positional {
 }
 
 interface Filestat {
+  dev?: number;
   filetype: number;
   id?: string;
   size: bigint;
@@ -264,6 +265,7 @@ function filetypeOf(s: SyncFsBridgeStat | null | undefined): number {
 
 function filestatOf(path: string, s: SyncFsBridgeStat): Filestat {
   return {
+    dev: s.dev,
     filetype: filetypeOf(s),
     ...(s.isDirectory && s.ino !== undefined ? { id: `${s.dev ?? 0}:${s.ino}` } : {}),
     size: BigInt(s.size),
@@ -2041,7 +2043,7 @@ export class WasiHost {
 
   private writeFilestat(ptr: number, f: Filestat): void {
     const v = this.mem.view();
-    v.setBigUint64(ptr, 1n, true);
+    v.setBigUint64(ptr, BigInt(f.dev ?? 1), true);
     v.setBigUint64(ptr + 8, f.ino, true);
     v.setUint8(ptr + 16, f.filetype);
     v.setBigUint64(ptr + 24, f.nlink ?? 1n, true);

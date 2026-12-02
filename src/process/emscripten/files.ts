@@ -323,7 +323,7 @@ function accessFlags(ctx: EmContext, fd: number, e: WasiEntry): number {
 function rightsOf(flags: number): bigint {
   const acc = flags & O_ACCMODE;
   if (acc === O_WRONLY) return RIGHTS.ALL & ~RIGHTS.FD_READ;
-  if (acc === O_RDWR) return RIGHTS.ALL;
+  if (acc !== 0) return RIGHTS.ALL;
   return RIGHTS.ALL & ~RIGHTS.FD_WRITE;
 }
 

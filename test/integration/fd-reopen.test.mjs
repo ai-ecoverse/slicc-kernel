@@ -4,6 +4,31 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { FdTable, openPipe } from '../../src/kernel/fd-table.ts';
+import { WasmProcess } from '../../src/kernel/process.ts';
+import { scrubbed, scrubberOf } from '../../src/kernel/scrub-file.ts';
+
+test('a scrubbed stdout and its reopened writer redact a token split across them', async () => {
+  const { read, write } = openPipe();
+  const fds = new FdTable();
+  fds.installAt(
+    1,
+    scrubbed(write, scrubberOf([{ name: 'A', value: 'fixture-token', placeholder: 'MASK' }]), 60000)
+  );
+  const p = new WasmProcess(1, fds, { fs: {} });
+  const { json: fd } = await p.syscall({ op: 'fd-reopen', fd: 1, flags: 1 });
+  const push = (n, str) =>
+    p.syscall({ op: 'fd-write', fd: n, body: new TextEncoder().encode(str) });
+  try {
+    assert.equal((await push(1, 'fixture-')).ok, true);
+    await fds.close(1);
+    assert.equal((await push(fd, 'token')).ok, true);
+  } finally {
+    await fds.closeAll();
+  }
+  assert.equal(new TextDecoder().decode(await read.file.read(64)), 'MASK');
+  await read.release();
+});
 
 async function install(kernel, name) {
   const base = fileURLToPath(new URL(`../../node_modules/@ai-ecoverse/${name}/`, import.meta.url));
@@ -32,6 +57,7 @@ except OSError as e: assert e.errno == errno.EBADF
 else: raise AssertionError('read on writer')
 os.close(w)
 os.close(0)
+assert os.fstat(v).st_dev == os.fstat(r).st_dev != os.stat('/tmp').st_dev
 assert os.write(v, b'x') == 1 and os.read(r, 1) == b'x'
 os.close(v)
 assert os.read(r, 1) == b''
@@ -108,7 +134,7 @@ for (const emscripten of ['kernel', 'glue']) {
   test(`Emscripten ${emscripten} reopens pipes and terminals but not sockets`, {
     timeout: 60000,
   }, async (t) => {
-    const kernel = await createNodeKernel({ ...(emscripten === 'kernel' && { emscripten }) });
+    const kernel = await createNodeKernel({ users: 'enforce', emscripten });
     t.after(() => kernel.terminate());
     await kernel.writeFile(
       '/node_modules/fdreopen/package.json',
@@ -122,7 +148,15 @@ for (const emscripten of ['kernel', 'glue']) {
         await readFile(new URL(`fixtures/fdreopen/bin/${file}`, import.meta.url))
       );
     }
-    for (const args of [[], ['socket']]) {
+    await kernel.users.add({ name: 'cone' });
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    const cross = await kernel.run([
+      'bash',
+      '-ec',
+      'mkfifo -m 622 /tmp/writable; mkfifo -m 644 /tmp/readable; exec 81<>/tmp/writable; sudo -u cone fdreopen access',
+    ]);
+    assert.equal(cross.status, 0, cross.stderr);
+    for (const args of [[], ['socket'], ['path']]) {
       const got = await kernel.run(['fdreopen', ...args]);
       assert.equal(got.status, 0, got.stderr);
     }
@@ -134,6 +168,30 @@ for (const emscripten of ['kernel', 'glue']) {
     assert.equal(await term.exited, 0, output);
   });
 }
+
+test('a different user cannot reopen an owner-only terminal descriptor', {
+  timeout: 60000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await kernel.users.add({ name: 'cone' });
+  await install(kernel, 'wasix-python');
+  const code = `import os, errno, pwd
+assert os.isatty(0)
+user = pwd.getpwnam('cone')
+os.setgroups([])
+os.setgid(user.pw_gid)
+os.setuid(user.pw_uid)
+try: os.open('/proc/self/fd/0', os.O_RDWR)
+except OSError as e: assert e.errno == errno.EACCES
+else: raise AssertionError('opened protected terminal')`;
+  const term = await kernel.openTerminal(['python3', '-c', code]);
+  let out = '';
+  term.onData = (b) => {
+    out += new TextDecoder().decode(b);
+  };
+  assert.equal(await term.exited, 0, out);
+});
 
 test('glue bash honours read -t on a reopened process-substitution pipe', {
   timeout: 60000,

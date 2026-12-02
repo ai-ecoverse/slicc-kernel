@@ -1,5 +1,5 @@
 import type { DeviceMetaChange, DeviceNodeInfo } from '../kernel/devices.ts';
-import type { HeldMeta, PollState } from '../kernel/fd-table.ts';
+import { type HeldMeta, PATH_ONLY, type PollState } from '../kernel/fd-table.ts';
 import type { BinfmtLine, MountLine, ProcessListing } from '../kernel/proc-info.ts';
 import type { Termios } from '../kernel/tty.ts';
 import type { EmscriptenFsForHook } from '../realm/emscripten-vfs-hook.ts';
@@ -859,15 +859,15 @@ export class KernelStreams {
 
   reopenFile(stream: ProcessStream, flags: number | string): ProcessStream | undefined {
     const kfd = stream.sliccKernelFd;
-    if ((stream.node.mode & 0o170000) === 0o140000)
-      throw new this.Fs.ErrnoError(wasiErrno('ENXIO'));
-    if (kfd === undefined) return undefined;
     const mode =
       typeof flags === 'number'
         ? flags
         : (flags.includes('+') ? 2 : flags === 'r' ? 0 : 1) |
           (flags.startsWith('a') ? 0o2000 : 0) |
           (flags.startsWith('w') ? O_TRUNC : 0);
+    if ((stream.node.mode & 0o170000) === 0o140000 && !(mode & PATH_ONLY))
+      throw new this.Fs.ErrnoError(wasiErrno('ENXIO'));
+    if (kfd === undefined) return undefined;
     const name = stream.sliccKernelFile ? this.call(() => this.sys.fileName?.(kfd)) : undefined;
     if (name?.orphan && mode & O_DIRECTORY) throw new this.Fs.ErrnoError(wasiErrno('ENOTDIR'));
     const fresh = this.call(() =>
@@ -894,14 +894,15 @@ export class KernelStreams {
       const copy = fs.createStream({
         node: stream.node,
         path: stream.path,
-        flags: mode & 0o6003,
+        flags: mode & (PATH_ONLY | 0o6003),
         seekable: false,
         position: 0,
         stream_ops: { getattr: stream.stream_ops.getattr },
       });
       this.attach(copy, fresh, !!stream.tty);
       if (copy.tty) this.nameTerminal(copy);
-      if (stream.sliccKernelFifo) this.fifoAttrs(copy, fresh, stream.sliccKernelFifo);
+      if (mode & PATH_ONLY) this.fstatFromKernel(copy, fresh);
+      else if (stream.sliccKernelFifo) this.fifoAttrs(copy, fresh, stream.sliccKernelFifo);
       return copy;
     } catch (err) {
       this.sys.close(fresh);

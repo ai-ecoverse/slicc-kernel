@@ -617,6 +617,8 @@ function identityKey(st: { ino?: number; dev?: number }, path: string): string {
   return st.ino === undefined ? path : `${st.dev ?? 0}:${st.ino}`;
 }
 
+const PIPEFS_DEV = 14;
+
 const objectIds = new WeakMap<object, number>();
 
 let nextObjectId = 1;
@@ -2050,6 +2052,40 @@ export class WasmProcess {
     );
   }
 
+  private async reopenFd(
+    req: Extract<FdSyscall, { op: 'fd-reopen' }>,
+    cancelled: AbortSignal
+  ): Promise<number | null> {
+    if (!(req.flags & O_PATH))
+      return this.fds.reopen(
+        req.fd,
+        req.flags,
+        (source) => this.reopenFile(source, req.flags, cancelled),
+        req.ifAvailable
+      );
+    const file = this.fds.get(req.fd).file;
+    if (req.flags & 0o200000 && !file.stat) throw new KernelError('ENOTDIR');
+    if (file.stat) {
+      const metadata = await file.stat();
+      return this.fds.install(
+        new OpenFile({ pathOnly: true, stat: async () => metadata, close: () => {} }),
+        3
+      );
+    }
+    const info = this.fdInfo(req.fd);
+    const path = file.fifo ?? info.name ?? `/proc/self/fd/${req.fd}`;
+    const mode =
+      info.kind === 'socket' ? 0o140777 : info.kind === 'stream' && !file.pty ? 0o010600 : 0o020666;
+    const stat = info.fifoStat ?? {
+      isFile: false,
+      isDirectory: false,
+      size: 0,
+      ino: objectId(file),
+      mode,
+    };
+    return this.fds.install(pathReference(path, stat), 3);
+  }
+
   private async reopenFile(
     source: OpenFile,
     flags: number,
@@ -2175,16 +2211,7 @@ export class WasmProcess {
         else this.fds.clearCloseOnExec(req.fd);
         return { ok: true, kind: 'void' };
       case 'fd-reopen':
-        return {
-          ok: true,
-          kind: 'json',
-          json: await this.fds.reopen(
-            req.fd,
-            req.flags,
-            (source) => this.reopenFile(source, req.flags, cancelled),
-            req.ifAvailable
-          ),
-        };
+        return { ok: true, kind: 'json', json: await this.reopenFd(req, cancelled) };
       case 'fd-dup':
         return { ok: true, kind: 'json', json: this.fds.dup(req.fd, req.min ?? 3) };
       case 'fd-reserve':
@@ -2708,6 +2735,7 @@ export class WasmProcess {
             isDirectory: false,
             isSymbolicLink: false,
             size: 0,
+            dev: PIPEFS_DEV,
             ino: objectId(file),
           },
         }),
@@ -3279,10 +3307,8 @@ function pathOpen(
 
 function openWants(flags: number, truncate?: boolean): number {
   if (flags & O_PATH) return 0;
-  const access = flags & WRITE_ACCESS;
-  return (
-    (access === 1 ? 0 : HOLD_READ) | (access === 1 || access === 2 || truncate ? HOLD_WRITE : 0)
-  );
+  const access = openAccess(flags);
+  return (access === 'write' ? 0 : HOLD_READ) | (access !== 'read' || truncate ? HOLD_WRITE : 0);
 }
 
 function accessBits(want: number): number {
