@@ -1,21 +1,26 @@
 import { storedSize } from './limits.ts';
 import type { MetaEntry, MetaStore, MetaUpdate } from './meta.ts';
-import type { CleanupEntry } from './rename-cleanup.ts';
+import { type CleanupEntry, MANIFEST_BATCH } from './rename-cleanup.ts';
 
 const INLINE_BYTES = 256 * 1024;
-const BATCH = 64;
 
 export function manifestRoot(intent: string): string {
   return 'rename-manifest:' + intent;
 }
 
-export async function storedStamp(
+export async function storedStamps(
   meta: MetaStore,
   intent: string,
-  path: string
-): Promise<CleanupEntry | undefined> {
-  const [row] = await meta.get([manifestRoot(intent) + path]);
-  return row?.copyStamp && { path, ...row.copyStamp };
+  paths: readonly string[]
+): Promise<Map<string, CleanupEntry>> {
+  const prefix = manifestRoot(intent);
+  const rows = await meta.get(paths.map((path) => prefix + path));
+  const found = new Map<string, CleanupEntry>();
+  for (const [i, path] of paths.entries()) {
+    const stamp = rows[i]?.copyStamp;
+    if (stamp) found.set(path, { ...stamp, path });
+  }
+  return found;
 }
 
 export class RenameManifest {
@@ -43,7 +48,7 @@ export class RenameManifest {
     const { path: relative, ...copyStamp } = entry;
     const path = manifestRoot(this.intent) + relative;
     this.pending.push({ path, change: () => ({ path, copyStamp }) });
-    if (this.pending.length === BATCH) await this.flush();
+    if (this.pending.length === MANIFEST_BATCH) await this.flush();
   }
 
   async flush(): Promise<void> {

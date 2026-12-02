@@ -23,7 +23,7 @@ import {
   RemoteWatch,
 } from './remote.ts';
 import { cleanupId, copiedEntry, removeCopied } from './rename-cleanup.ts';
-import { manifestRoot, RenameManifest, storedStamp } from './rename-manifest.ts';
+import { manifestRoot, RenameManifest, storedStamps } from './rename-manifest.ts';
 import {
   type CopyOptions,
   type DirectoryMatch,
@@ -2891,8 +2891,12 @@ export class OpfsFs implements KernelFs {
     signal?: AbortSignal
   ) {
     if (rename.unverifiedSource) {
-      await this.sourceId(from);
-      throw fsError('EBUSY', from);
+      const [dir, name] = await this.parent(from);
+      return this.inDir(dir, async (parent) => {
+        await parent.getDirectoryHandle(name);
+        signal?.throwIfAborted();
+        await parent.removeEntry(name);
+      });
     }
     const commit = reservation.copyCommit?.intent === intent ? reservation.copyCommit : undefined;
     const entries = commit?.entries ?? rename.copiedEntries;
@@ -2907,7 +2911,7 @@ export class OpfsFs implements KernelFs {
               name,
               entries,
               signal,
-              commit?.indexed ? (path) => storedStamp(this.meta, intent, path) : undefined
+              commit?.indexed ? (paths) => storedStamps(this.meta, intent, paths) : undefined
             )
           : parent.removeEntry(name);
       });
