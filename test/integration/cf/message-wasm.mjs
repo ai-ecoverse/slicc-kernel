@@ -1,6 +1,6 @@
 const encoder = new TextEncoder();
 
-function leb(n) {
+export function leb(n) {
   const out = [];
   do {
     let byte = n % 128;
@@ -11,12 +11,12 @@ function leb(n) {
   return out;
 }
 
-const named = (text) => {
+export const named = (text) => {
   const bytes = [...encoder.encode(text)];
   return [...leb(bytes.length), ...bytes];
 };
 
-const section = (id, body) => [id, ...leb(body.length), ...body];
+export const section = (id, body) => [id, ...leb(body.length), ...body];
 
 export function messageWasm(message, { fill = 0, tag = message } = {}) {
   const text = [...encoder.encode(message)];

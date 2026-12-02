@@ -1,4 +1,5 @@
 import type { Cred } from '../kernel/cred.ts';
+import type { OpenAccess } from '../kernel/fd-table.ts';
 import {
   type AccessOptions,
   access,
@@ -160,8 +161,13 @@ async function fence(g: Guard, op: string, path: string): Promise<void> {
 
 export const TTY_MODE = 0o620;
 
-export function ttyOpenable(g: Guard | undefined, tty: { name?: string; owner?: Perm }): void {
-  if (!g || !tty.owner || permits(g.cred, tty.owner, R_OK | W_OK, false)) return;
+export function ttyOpenable(
+  g: Guard | undefined,
+  tty: { name?: string; owner?: Perm },
+  access: OpenAccess = 'both'
+): void {
+  const want = access === 'read' ? R_OK : access === 'write' ? W_OK : R_OK | W_OK;
+  if (!g || !tty.owner || permits(g.cred, tty.owner, want, false)) return;
   deny(g, 'open', tty.name ?? '/dev/tty');
 }
 
