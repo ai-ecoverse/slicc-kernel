@@ -36,6 +36,30 @@ test('exec refuses a new root mounted after resolving the proc link but before o
   assert.equal(switched, true);
 });
 
+test('loss and re-grant of the same FSA folder preserve device and directory identity', async (t) => {
+  const { l } = setup(t);
+  const { source } = await l.mount({ type: 'fsa', source: 'drive', target: '/' });
+  const folder = memoryRoot();
+  let granted = true;
+  folder.queryPermission = async () => (granted ? 'granted' : 'denied');
+  const read = folder.getFileHandle.bind(folder);
+  t.mock.method(folder, 'getFileHandle', (...args) => {
+    if (!granted) throw new DOMException('permission lost', 'NotAllowedError');
+    return read(...args);
+  });
+  await l.insert('/', folder, source);
+  const first = await l.heldRoot();
+  granted = false;
+  await assert.rejects(l.fs.stat('/missing'), { code: 'ENOMEDIUM' });
+  granted = true;
+  await l.insert('/', folder, source);
+  assert.equal(await l.heldRoot(), first);
+  const alias = new Proxy(folder, {});
+  folder.isSameEntry = async (other) => other === alias;
+  await l.insert('/', alias, source);
+  assert.equal(await l.heldRoot(), first);
+});
+
 test('inserting different FSA media at the same root invalidates its old process-root identity', async (t) => {
   const { l } = setup(t);
   const { source } = await l.mount({ type: 'fsa', source: 'test', target: '/' });

@@ -504,8 +504,13 @@ function walkStat(fs: Pick<SyncFsPosixBridge, 'lstat'>, at: string, last: LastLo
   }
 }
 
+type WalkFs = Pick<
+  SyncFsPosixBridge,
+  'lstat' | 'readlink' | 'followLink' | 'access' | 'links' | 'owners'
+>;
+
 export function physical(
-  fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'access' | 'links' | 'owners'>,
+  fs: WalkFs,
   path: string,
   every = false,
   kind: SearchKind = 'eaccess',
@@ -529,8 +534,12 @@ function checkedPart(
   return part;
 }
 
+function followLink(fs: Pick<WalkFs, 'readlink' | 'followLink'>, path: string) {
+  return fs.followLink?.(path) ?? fs.readlink(path);
+}
+
 export function physicalFrom(
-  fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'access' | 'links' | 'owners'>,
+  fs: WalkFs,
   done: string[],
   path: string,
   every = false,
@@ -558,7 +567,7 @@ export function physicalFrom(
     if (st?.isSymbolicLink) {
       if (++budget.hops > MAX_LINKS) throw new WasiError('ELOOP');
       if (fs.links) fs.access?.(at, 0, 'follow', true);
-      const target = fs.readlink(at);
+      const target = followLink(fs, at);
       if (target.startsWith('/')) done = [];
       todo = [...target.split('/').filter((p) => p !== '' && p !== '.'), ...todo];
     } else if (todo.length > 0 && !st?.isDirectory) {
@@ -570,16 +579,16 @@ export function physicalFrom(
   return `/${done.join('/')}`;
 }
 
-export function realFile(
-  fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'access' | 'links' | 'owners' | 'stat'>,
-  path: string
-): string {
+export function realFile(fs: WalkFs & Pick<SyncFsPosixBridge, 'stat'>, path: string): string {
   const real = physical(fs, path, true);
   if (slashed(path) && !fs.stat(real).isDirectory) throw new WasiError('ENOTDIR');
   return real;
 }
 
-export function realOf(fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink'>, path: string): string {
+export function realOf(
+  fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'followLink'>,
+  path: string
+): string {
   let done: string[] = [];
   let todo = path.split('/').filter((part) => part !== '' && part !== '.');
   let hops = 0;
@@ -595,7 +604,7 @@ export function realOf(fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink'>, path: 
       continue;
     }
     if (++hops > MAX_LINKS) throw new WasiError('ELOOP');
-    const target = fs.readlink(at);
+    const target = followLink(fs, at);
     if (target.startsWith('/')) done = [];
     todo = [...target.split('/').filter((p) => p !== '' && p !== '.'), ...todo];
   }

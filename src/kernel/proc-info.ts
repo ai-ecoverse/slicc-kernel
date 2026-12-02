@@ -9,7 +9,7 @@ export interface ProcessInfo {
   sid: number;
   argv: string[];
   exe?: string;
-  root?: { id: string } | { denied: true };
+  root?: { id: string; version?: number } | { denied: true };
   cwd?: { denied: true } | { path: string; id?: string; dead?: true; stat?: SyncFsBridgeStat };
   exeId?: string;
   tty: string | null;

@@ -387,6 +387,13 @@ export function signalNumber(signal: JsSignal): number {
 export function resolvePath(cwd: string, path: string): string {
   const parts: string[] = [];
   for (const part of (path.startsWith('/') ? path : `${cwd}/${path}`).split('/')) {
+    if (
+      parts.length === 3 &&
+      parts[0] === 'proc' &&
+      parts[2] === 'root' &&
+      /^(?:self|[1-9]\d*)$/.test(parts[1] as string)
+    )
+      throw new JsCallError('ENOENT', path);
     if (part === '' || part === '.') continue;
     if (part === '..') parts.pop();
     else parts.push(part);

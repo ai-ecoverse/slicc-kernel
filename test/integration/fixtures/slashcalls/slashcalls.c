@@ -13,6 +13,21 @@ static void result(const char *label, int rc) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 2 && strcmp(argv[1], "proc-root") == 0) {
+    struct stat st;
+    if (stat("/proc/self/root", &st) || !S_ISDIR(st.st_mode)) return 1;
+    alarm(0);
+    int fd = open("/proc/self/root/walk-marker", O_RDONLY);
+    if (fd < 0) {
+      if (errno != ENOENT) return 2;
+      puts("gone");
+    } else {
+      char c;
+      if (read(fd, &c, 1) != 1 || close(fd)) return 3;
+      puts(c == 'a' ? "original" : "wrong file");
+    }
+    return 0;
+  }
   if (argc == 2 && strcmp(argv[1], "drop-mount") == 0) {
     if (rename("/work/first", "/work/second")) return 1;
     if (unlink("/work/second") || rmdir("/work")) return 2;

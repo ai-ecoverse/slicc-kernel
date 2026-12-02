@@ -22,10 +22,12 @@ import {
 } from '../../realm/sync-sab-bridge.ts';
 import { loadBlocked, publishMemory, SAB_HEADER_I32 } from '../../realm/sync-sab-wire.ts';
 import { SyscallError } from '../kernel-streams.ts';
+import { ProcRootWalk } from '../proc-root-walk.ts';
 import { identify, kernelSys } from '../process-runtime.ts';
 import { SignalGate, type SignalHooks } from '../process-signals.ts';
 import { rawStack } from '../raw-stack.ts';
 import { dylinkInfo } from './dylink.ts';
+import { E } from './wasi-abi.ts';
 import { cachingBridge, physical, realFile } from './wasi-files.ts';
 import type { Futexes } from './wasi-futex.ts';
 import { WasiExit, type WasiFunction, WasiHost, type WasiHostOptions } from './wasi-host.ts';
@@ -127,7 +129,10 @@ function deliverAll(
 ): void {
   for (const ns of DELIVERED) {
     const table = imports[ns];
-    if (table) imports[ns] = delivering(ns, table, host, driver, before);
+    if (table) {
+      const delivered = delivering(ns, table, host, driver, before);
+      imports[ns] = host.o.rootWalk?.imports(delivered, E.NOENT) ?? delivered;
+    }
   }
 }
 
@@ -354,12 +359,13 @@ function kernelOf(
 ) {
   const raw = transports(init.sab, port, memory);
   const gate = new SignalGate(raw, new Int32Array(init.sab, 0, SAB_HEADER_I32), hooks);
-  const transport = gate.transport();
+  const rootWalk = new ProcRootWalk(gate.transport());
+  const transport = rootWalk.transport;
   const sys = kernelSys(transport);
   const call = (req: WasmSyscall) => kernelResult(transport, req);
   const say = (text: string) => sys.write(2, new TextEncoder().encode(`${init.argv0}: ${text}\n`));
   const published = raw.publish && (() => raw.publish?.());
-  return { transport, sys, call, say, gate, published };
+  return { transport, sys, call, say, gate, published, rootWalk };
 }
 
 function kernelResult(transport: SyncSabTransport, req: WasmSyscall | SpawnSetupCall): unknown {
@@ -373,6 +379,7 @@ function processFs(
   init: Parameters<typeof ownersOf>[0],
   call: (req: WasmSyscall) => unknown,
   pid: number,
+  rootWalk: ProcRootWalk | undefined,
   ids?: Int32Array,
   stats?: WasiStats
 ) {
@@ -383,7 +390,7 @@ function processFs(
   );
   return ptsBridge(
     sysfsBridge(
-      procfsBridge(cachingBridge(fs, undefined, ids), procTree(call, pid)),
+      procfsBridge(cachingBridge(fs, undefined, ids), procTree(call, pid), undefined, rootWalk),
       devNodes(call)
     ),
     call
@@ -408,7 +415,7 @@ function wireSpawnSetup(
       cwd,
       pid,
       kernel: { sys: kernelSys(scoped), call },
-      fs: processFs(scoped, init, call, pid),
+      fs: processFs(scoped, init, call, pid, host.o.rootWalk),
     });
     kernelResult(transport, { op: 'spawn-enter', attrs, cwd });
     return {
@@ -866,6 +873,7 @@ export async function runWasiProcess(
     say,
     gate,
     published,
+    rootWalk,
   } = kernelOf(init, port, signals, sizeOf(main), given.transport);
   const id = identify(transport, init);
 
@@ -894,7 +902,8 @@ export async function runWasiProcess(
     ppid: id.ppid,
     parent: () => identify(transport, init).ppid,
     kernel: { sys: traced(stats, 'kernel', sys), call },
-    fs: processFs(transport, init, call, id.pid, threads?.ids, stats),
+    rootWalk,
+    fs: processFs(transport, init, call, id.pid, rootWalk, threads?.ids, stats),
     ...descriptors(init, fork, threads),
     ...heldOf(init, call),
     ...(threads ? { credGen: threads.ids } : {}),
@@ -1035,7 +1044,7 @@ export async function runWasiThread(
   captureBacktraces(init.env);
   const { thread } = init;
   const kernelFor = (hooks: SignalHooks) => kernelOf(init, port, hooks, undefined, given.transport);
-  const { transport, sys, call, say, gate, published } = kernelFor({
+  const { transport, sys, call, say, gate, published, rootWalk } = kernelFor({
     masks: () => null,
     raise: (sig) => signals.raise(sig),
   });
@@ -1053,7 +1062,8 @@ export async function runWasiThread(
     ppid: id.ppid,
     parent: () => identify(transport, init).ppid,
     kernel: { sys, call },
-    fs: processFs(transport, init, call, id.pid, threads.ids),
+    rootWalk,
+    fs: processFs(transport, init, call, id.pid, rootWalk, threads.ids),
     shared: threads.ids,
     ...heldOf(init, call),
   }).attach();

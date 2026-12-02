@@ -315,6 +315,7 @@ export type WasmSyscall =
   | { op: 'proc-kill'; pid: number; sig: number }
   | { op: 'thread-kill'; tid: number; sig: number }
   | { op: 'proc-list' }
+  | { op: 'root-check' }
   | { op: 'mount-list' }
   | { op: 'binfmt-list' }
   | ({ op: 'mount' } & MountCall)
@@ -539,6 +540,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'proc-kill',
   'thread-kill',
   'proc-list',
+  'root-check',
   'mount-list',
   'binfmt-list',
   'mount',
@@ -2968,6 +2970,8 @@ export class WasmProcess {
         if (!(await this.options.kill?.(req.pid === 0 ? -this.pgid() : req.pid, req.sig))) {
           throw new KernelError('ESRCH');
         }
+        return { ok: true, kind: 'void' };
+      case 'root-check':
         return { ok: true, kind: 'void' };
       case 'proc-list':
         return {

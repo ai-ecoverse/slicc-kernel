@@ -340,6 +340,7 @@ export function memorySource(scope: object = globalThis): MemorySource {
 }
 
 interface ProcNode {
+  sliccFollowLink?(): string;
   name: string;
   mode: number;
   id?: number;
@@ -406,22 +407,26 @@ function pidLinks(
   info: (target: number, own: boolean) => ProcessInfo | undefined,
   error: (errno?: number) => Error,
   self: number,
-  fs: ProcFs
+  fs: ProcFs,
+  walk?: import('./proc-root-walk.ts').ProcRootWalk
 ) {
   return {
     rootLink: (parent: ProcNode, target: number, own = false): ProcNode => {
       if (!info(target, own)?.root) throw error();
       const link = fresh(parent, 'root', LINK_MODE);
-      link.node_ops.readlink = () => {
+      const read = (follow: boolean) => {
         const of = info(target, own);
         const viewer = info(self, true);
         if (!of?.root) throw error();
         if ('denied' in of.root || !viewer || !mayTrace(viewer, of)) throw error(EACCES);
+        if (follow && of.root.version !== undefined && !walk?.bind(of.root.version)) throw error();
         const root = fs.root;
         if (!root?.live || directoryIdentity(root.mount.opts.bridge.stat('/')) !== of.root.id)
           throw error();
         return '/';
       };
+      link.node_ops.readlink = () => read(false);
+      link.sliccFollowLink = () => read(true);
       return link;
     },
     exeLink: (parent: ProcNode, target: number, own = false): ProcNode => {
@@ -442,7 +447,13 @@ function pidLinks(
   };
 }
 
-export function useProcfs(Fs: ProcFs, sys: ProcSys, pid: number, memory = memorySource()): void {
+export function useProcfs(
+  Fs: ProcFs,
+  sys: ProcSys,
+  pid: number,
+  memory = memorySource(),
+  walk?: import('./proc-root-walk.ts').ProcRootWalk
+): void {
   Fs.sliccPid = pid;
   const { lookupPath, createNode, hashRemoveNode } = Fs;
   const procList = sys.procList?.bind(sys);
@@ -499,8 +510,8 @@ export function useProcfs(Fs: ProcFs, sys: ProcSys, pid: number, memory = memory
   const find = (processes: ProcessInfo[], target: number, own: boolean) =>
     (own ? processes.find((p) => p.tid === target) : undefined) ??
     processes.find((p) => p.pid === target || p.tid === target);
-  const infoOf = (target: number): ProcessInfo | undefined =>
-    find(procList().processes, target, false);
+  const infoOf = (target: number, own = false): ProcessInfo | undefined =>
+    find(procList().processes, target, own);
   const pidContent =
     (target: number, name: PidFile, own = false) =>
     () => {
@@ -521,7 +532,7 @@ export function useProcfs(Fs: ProcFs, sys: ProcSys, pid: number, memory = memory
     dir.node_ops.readdir = () => ['.', '..', ...sysNames(tree, sys)];
     return dir;
   };
-  const links = pidLinks(fresh, (at, own) => find(procList().processes, at, own), error, pid, Fs);
+  const links = pidLinks(fresh, infoOf, error, pid, Fs, walk);
   const pidNames = (names: string[]) => withPidFiles(names, links.names(pid, true));
   const pidDir = (name: string, target: number): ProcNode => {
     const dir = fresh(proc, name, DIR_MODE);

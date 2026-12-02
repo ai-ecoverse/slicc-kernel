@@ -1,5 +1,10 @@
 import type { DeviceNodeInfo } from '../../kernel/devices.ts';
-import type { BinfmtLine, MountLine, ProcessListing } from '../../kernel/proc-info.ts';
+import {
+  type BinfmtLine,
+  directoryIdentity,
+  type MountLine,
+  type ProcessListing,
+} from '../../kernel/proc-info.ts';
 import { inSys, SysTree } from '../../kernel/sysfs.ts';
 import type { SyncSabRequestBody } from '../../realm/sync-sab-wire.ts';
 import { descriptorPath } from '../fd-path.ts';
@@ -37,20 +42,40 @@ export function* sysStep<T>(abs: string, run: (tree: ReadTree) => T): DevStep<T>
   }
 }
 
-export function* procStep<T>(abs: string, pid: number, run: (tree: ProcTree) => T): DevStep<T> {
+function* processTree(abs: string, pid: number): DevStep<ProcTree> {
   const listing = (yield { op: 'proc-list' }) as ProcessListing;
   const mounts = abs === '/proc/mounts' ? ((yield { op: 'mount-list' }) as MountLine[]) : [];
   const binfmts = inBinfmtMisc(abs) ? ((yield { op: 'binfmt-list' }) as BinfmtLine[]) : [];
-  const tree = new ProcTree(
+  return new ProcTree(
     { procList: () => listing, mountList: () => mounts, binfmtList: () => binfmts },
     pid,
     memorySource()
   );
+}
+
+export function* procStep<T>(abs: string, pid: number, run: (tree: ProcTree) => T): DevStep<T> {
+  const tree = yield* processTree(abs, pid);
   try {
     return run(tree);
   } catch (err) {
     throw callError(err, abs);
   }
+}
+
+function* shownRoot(abs: string, pid: number): DevStep<string> {
+  const tree = yield* processTree(abs, pid);
+  const shown = tree.readlink(abs);
+  const root = tree.escapeTo(abs);
+  if (root?.version === undefined) return shown;
+  try {
+    const st = (yield { op: 'stat', path: '/', rootVersion: root.version }) as Parameters<
+      typeof directoryIdentity
+    >[0];
+    if (directoryIdentity(st) === root.id) return shown;
+  } catch (err) {
+    if ((err as { code?: string }).code !== 'ENOENT') throw err;
+  }
+  return '/ (deleted)';
 }
 
 export function readOnly(path: string): never {
@@ -158,7 +183,10 @@ export function withProc<F extends Record<string, unknown>>(
   for (const [name, read] of Object.entries(reads)) {
     out[name] = (path: string, ...rest: unknown[]) => {
       const abs = at(path);
-      return abs ? step(abs, (tree) => read(tree, abs)) : pass[name]?.(path, ...rest);
+      if (!abs) return pass[name]?.(path, ...rest);
+      if (name === 'readlink' && /^\/proc\/(?:self|[1-9]\d*)\/root$/.test(abs))
+        return run(shownRoot(abs, paths.pid));
+      return step(abs, (tree) => read(tree, abs));
     };
   }
   const readdir = out.readdir as (path: string) => unknown;

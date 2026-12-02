@@ -43,6 +43,7 @@ function follow(walk: Walk, target: string): boolean {
 export interface LinkReader {
   lstat(path: string): { isSymbolicLink?: boolean };
   readlink(path: string): string;
+  followLink?(path: string): string;
 }
 
 export function physicalPath(fs: LinkReader, path: string): string {
@@ -51,7 +52,7 @@ export function physicalPath(fs: LinkReader, path: string): string {
     const at = `/${[...walk.done, part].join('/')}`;
     let target: string | undefined;
     try {
-      target = fs.lstat(at).isSymbolicLink ? fs.readlink(at) : undefined;
+      target = fs.lstat(at).isSymbolicLink ? (fs.followLink?.(at) ?? fs.readlink(at)) : undefined;
     } catch {
       return rest(walk, part);
     }
@@ -69,7 +70,7 @@ export function physicalLeaf(fs: LinkReader, path: string): string | undefined {
     const at = `/${[...walk.done, part].join('/')}`;
     let target: string | undefined;
     try {
-      target = fs.lstat(at).isSymbolicLink ? fs.readlink(at) : undefined;
+      target = fs.lstat(at).isSymbolicLink ? (fs.followLink?.(at) ?? fs.readlink(at)) : undefined;
     } catch {
       const tail = walk.todo;
       return tail.some((p) => p === '.' || p === '..') ? undefined : [at, ...tail].join('/');

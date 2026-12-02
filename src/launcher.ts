@@ -398,6 +398,7 @@ export interface PendingMedium {
 
 interface Removable {
   id: string;
+  handle?: MediumHandle;
   medium: Medium;
   served: ServedFilesystem;
 }
@@ -2763,7 +2764,10 @@ export class Launcher {
   }
 
   private remounted(target: string): void {
-    if (target === '/') this.rootIdentity = undefined;
+    if (target === '/') {
+      this.rootIdentity = undefined;
+      this.changes.flush();
+    }
     this.textBusy?.removed(target);
     this.watchers.reshaped();
   }
@@ -3438,6 +3442,7 @@ export class Launcher {
       ...(this.dac ? { dac: this.dac } : {}),
       program: req.program,
       changes: this.changes.sab,
+      atRoot: (version, run) => this.mounts.atRoot(version, run),
       hostname: this.hostname,
       ...this.heldFor(pid, cwdSlot),
       argv0: req.argv0,
@@ -4005,7 +4010,11 @@ export class Launcher {
   ): Pick<ProcessInfo, 'root'> {
     const id = this.processRoots.get(pid);
     if (!id) return {};
-    return { root: traceCredentials(viewer, cred) ? { id } : { denied: true } };
+    return {
+      root: traceCredentials(viewer, cred)
+        ? { id, version: this.mounts.rootVersion }
+        : { denied: true },
+    };
   }
 
   private procCwd(
@@ -4357,21 +4366,24 @@ export class Launcher {
       this.onMountPending?.({ target, source, ...(handle ? { handle } : {}) });
     const { port1, port2 } = this.ports();
     const medium = removableMedium((handle) => {
-      this.mounts.replaceMedium(target);
+      if (this.removable.get(target)?.medium !== medium) return;
+      this.mounts.replaceMedium(target, false);
       served.invalidate(true);
       ask(handle);
     });
     const served = serveFilesystem(port2, medium.handlers, FSA_CAPABILITIES);
     const id = source.slice('fsa:'.length);
-    this.removable.set(target, { id, medium, served });
+    const slot: Removable = { id, medium, served };
+    this.removable.set(target, slot);
     const stored = this.inserted.get(id) ?? (await this.media.get(id));
+    if (stored) slot.handle = stored;
     if (stored && (await granted(stored))) medium.insert(stored);
     else ask(stored);
     return {
       port: port1,
       present: () => medium.present(),
       dispose: () => {
-        this.removable.delete(target);
+        if (this.removable.get(target) === slot) this.removable.delete(target);
         port1.close();
         port2.close();
       },
@@ -4579,12 +4591,20 @@ export class Launcher {
       throw fsError('EINVAL', `${at} is no longer the drive ${source}`);
     }
     if (!(await granted(handle))) throw fsError('EACCES', `${at}: no permission for this folder`);
-    this.inserted.set(slot.id, handle);
-    await this.media.put(slot.id, handle);
-    slot.medium.insert(handle);
-    this.mounts.replaceMedium(at);
+    for (;;) {
+      const previous = slot.handle;
+      const same = previous === handle || (previous && (await previous.isSameEntry?.(handle)));
+      if (this.removable.get(at) !== slot) throw fsError('EINVAL', at);
+      if (previous !== slot.handle) continue;
+      this.mounts.replaceMedium(at, !same);
+      slot.handle = handle;
+      slot.medium.insert(handle);
+      this.inserted.set(slot.id, handle);
+      break;
+    }
     slot.served.invalidate(true);
     void this.unlinked.sweep(at);
+    await this.media.put(slot.id, handle);
   }
 
   umount(target: string, detach = false): void {

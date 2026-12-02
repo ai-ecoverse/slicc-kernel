@@ -76,6 +76,7 @@ interface LiveNodeState {
 }
 
 export interface LiveFsNode {
+  sliccFollowLink?(): string;
   id: number;
   name: string;
   mode: number;
@@ -2078,7 +2079,7 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
       if (!node) return { path: at.path().replace(/\/$/, '') + '/' + name };
       if (Fs.isLink(node.mode) && (!last || options.follow)) {
         if (++links > 40) return fail('ELOOP');
-        at.target(node.node_ops.readlink(node), parts);
+        at.target(node.sliccFollowLink?.() ?? node.node_ops.readlink(node), parts);
       } else at.child(name, node);
     }
     return { path: at.path(), node: resolved(at.node(), path, opts, slash) };

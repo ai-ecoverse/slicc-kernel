@@ -579,20 +579,43 @@ export class MountTable {
   private readonly committing = new Map<string, { mount: Mount; done: Promise<void> }>();
   private devices = 0;
   private rootGeneration = 0;
+  private rootUsers = 0;
+
+  async atRoot<T>(version: number, run: () => Promise<T>): Promise<T> {
+    if (version !== this.rootGeneration) throw errnoError('ENOENT', '/proc root changed');
+    this.rootUsers++;
+    try {
+      const result = await run();
+      if (version !== this.rootGeneration) throw errnoError('ENOENT', '/proc root changed');
+      return result;
+    } finally {
+      this.rootUsers--;
+    }
+  }
+
+  private canReplace(target: string): void {
+    if (target === '/' && this.rootUsers) throw errnoError('EBUSY', target);
+  }
 
   get rootVersion(): number {
     return this.rootGeneration;
   }
 
   private reshaped(target: string): void {
-    if (target === '/') this.rootGeneration++;
+    if (target === '/') {
+      this.rootGeneration++;
+      this.deps.changed?.('/');
+    }
     this.deps.reshaped?.(target);
   }
 
-  replaceMedium(target: string): void {
+  replaceMedium(target: string, changeDevice = true): void {
     const mount = this.mounts.get(target);
     if (!mount) return;
-    mount.dev = 256 + ++this.devices;
+    if (changeDevice) {
+      this.canReplace(target);
+      mount.dev = 256 + ++this.devices;
+    }
     this.forget(mount, target);
     this.reshaped(target);
   }
@@ -721,6 +744,13 @@ export class MountTable {
       opened.dispose();
       throw err;
     }
+    try {
+      this.canReplace(target);
+    } catch (err) {
+      conn.close();
+      opened.dispose();
+      throw err;
+    }
     const caps = conn.capabilities;
     const mount: Mount = {
       type: spec.type,
@@ -756,6 +786,7 @@ export class MountTable {
     if (!mount && this.notes.delete(at)) return;
     if (!mount) throw errnoError('EINVAL', `${at} is not mounted`);
     if (!detach && this.deps.busy(at)) throw errnoError('EBUSY', `${at} has open files`);
+    this.canReplace(at);
     this.system.delete(at);
     this.notes.delete(at);
     this.mounts.delete(at);
