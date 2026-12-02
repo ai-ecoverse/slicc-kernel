@@ -12,9 +12,14 @@ async function launched(t, { command, dir, manifest, wasm }) {
   const { page } = await booted(chrome, t);
   return page.evaluate(
     async ({ command, dir, manifest, wasm, deadline }) => {
-      await window.kernel.mkdir(dir);
-      await window.kernel.writeFile(`${dir}/package.json`, manifest);
-      await window.kernel.writeFile(`${dir}/count.wasm`, new Uint8Array(wasm));
+      const client = await window.attachKernel(await window.kernel.connect());
+      try {
+        await client.fs.mkdir(dir);
+        await client.fs.writeFile(`${dir}/package.json`, manifest);
+        await client.fs.writeFile(`${dir}/count.wasm`, new Uint8Array(wasm));
+      } finally {
+        await client.close();
+      }
       const started = performance.now();
       const late = new Promise((resolve) => setTimeout(resolve, deadline, { late: true }));
       const ran = window.kernel.run([command]).then(
