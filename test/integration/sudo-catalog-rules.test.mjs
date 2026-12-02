@@ -67,6 +67,37 @@ test('unrelated writable manifests do not change an always rule or its recordabi
   assert.equal((await run('-n', 'pick')).stdout, 'original\n');
 });
 
+test('a recorded empty binding survives a root-held package upgrade; an in-flight approval and its replay still bind the original chain', async (t) => {
+  let answer = () => 'always';
+  const { kernel, asked, run } = await boot(t, () => answer());
+  const dir = '/node_modules/provider';
+  const update = (label) => kernel.writeFile(`${dir}/package.json`, manifest(label));
+  await update('first');
+  await kernel.writeFile(`${dir}/show.mjs`, emit);
+  assert.deepEqual(await run('pick'), { status: 0, stdout: 'first\n', stderr: '' });
+  assert.equal(asked[0].userWritable, undefined);
+  assert.match(asked[0].chainSha256, /^[a-f0-9]{64}$/);
+  await update('second');
+  assert.deepEqual(await run('-n', 'pick'), { status: 0, stdout: 'second\n', stderr: '' });
+  assert.equal(asked.length, 1);
+  await assert.rejects(kernel.sudoRun(asked[0]), {
+    code: 'EPERM',
+    message: 'sudo: pick changed since it was requested',
+  });
+  answer = async () => {
+    await update('third');
+    return 'once';
+  };
+  assert.deepEqual(await run('pick', 'other'), {
+    status: 1,
+    stdout: '',
+    stderr: 'sudo: pick changed since it was approved\n',
+  });
+  assert.deepEqual(await run('-n', 'pick'), { status: 0, stdout: 'third\n', stderr: '' });
+  await kernel.chmod(`${dir}/package.json`, 0o666);
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+});
+
 test('an unrelated edit preserves an existing admin digest rule, but a changed provider is identified on the next request', async (t) => {
   const { kernel, asked, run } = await boot(t, () => 'deny');
   const file = '/node_modules/provider/package.json';
@@ -95,6 +126,75 @@ test('an always rule also checks a catalog environment path whose existence chan
   assert.equal((await run('-n', 'pick')).stdout, 'opt/input\n');
   await kernel.writeFile(`${dir}/opt/input`, 'data');
   assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+});
+
+test('an empty file binding pins environment expansion through a writable package directory', async (t) => {
+  const { kernel, asked, run } = await boot(t, () => 'always');
+  const dir = '/node_modules/envpath';
+  const file = `${dir}/package.json`;
+  await kernel.writeFile(file, manifest('opt/input'));
+  await kernel.writeFile(`${dir}/show.mjs`, emit);
+  await kernel.writeFile(`${dir}/opt/keep`, '');
+  await kernel.chmod(`${dir}/opt`, 0o777);
+  assert.deepEqual(await run('pick'), { status: 0, stdout: 'opt/input\n', stderr: '' });
+  assert.equal(asked[0].userWritable, undefined);
+  assert.match(
+    new TextDecoder().decode(await kernel.readFile('/etc/sudoers.d/cone')),
+    /ChainSha256 [a-f0-9]{64} Sha256 none Cmnd/
+  );
+  assert.deepEqual(await run('-n', 'pick'), { status: 0, stdout: 'opt/input\n', stderr: '' });
+  const touched = await kernel.run(['touch', `${dir}/opt/input`], as);
+  assert.equal(touched.status, 0, touched.stderr);
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  assert.equal(asked.length, 1);
+});
+
+test('a root-held env path does not pin an upgrade but an old empty rule stops matching once its path is writable', async (t) => {
+  const { kernel, asked, run } = await boot(t, () => 'always');
+  const dir = '/node_modules/envpath';
+  const file = `${dir}/package.json`;
+  await kernel.writeFile(file, manifest('opt/input'));
+  await kernel.writeFile(`${dir}/show.mjs`, emit);
+  await kernel.writeFile(`${dir}/opt/keep`, '');
+  assert.deepEqual(await run('pick'), { status: 0, stdout: 'opt/input\n', stderr: '' });
+  await kernel.writeFile(file, manifest('opt/other'));
+  assert.deepEqual(await run('-n', 'pick'), { status: 0, stdout: 'opt/other\n', stderr: '' });
+  await kernel.chmod(`${dir}/opt`, 0o777);
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  await kernel.writeFile(file, manifest('opt/input'));
+  await kernel.writeFile('/etc/sudoers.d/self', '');
+  await assert.rejects(kernel.sudoRun(asked[0]), { code: 'EACCES' });
+  assert.equal(asked.length, 1);
+});
+
+test('an admin manifest digest pins its bytes but only a chain digest pins how a catalog environment path expands', async (t) => {
+  const { kernel, asked, run } = await boot(t, () => 'deny');
+  const dir = '/node_modules/envpath';
+  const file = `${dir}/package.json`;
+  await kernel.writeFile(file, manifest('opt/input'), { mode: 0o666 });
+  await kernel.writeFile(`${dir}/show.mjs`, emit);
+  assert.equal((await run('pick')).stderr, 'sudo: approval denied\n');
+  const { chainSha256, userWritable } = asked[0];
+  assert.deepEqual(
+    userWritable.map((f) => f.path),
+    [file]
+  );
+  const pin = `Sha256 ${file}=${userWritable[0].sha256} Cmnd /usr/bin/pick`;
+  await kernel.writeFile(
+    '/etc/sudoers.d/admin',
+    `NOPASSWD cone (cone) ${pin} by-digest\nNOPASSWD cone (cone) ChainSha256 ${chainSha256} ${pin} by-chain\n`,
+    { mode: 0o440 }
+  );
+  for (const arg of ['by-digest', 'by-chain'])
+    assert.equal((await run('-n', 'pick', arg)).stdout, 'opt/input\n');
+  await kernel.writeFile(`${dir}/opt/input`, 'data');
+  assert.deepEqual(await run('-n', 'pick', 'by-digest'), {
+    status: 0,
+    stdout: `${dir}/opt/input\n`,
+    stderr: '',
+  });
+  assert.equal((await run('-n', 'pick', 'by-chain')).stderr, 'sudo: a password is required\n');
+  assert.equal(asked.length, 1);
 });
 
 test('sudo -l shares a catalog scan across rules but reports writability independently for each command', async (t) => {

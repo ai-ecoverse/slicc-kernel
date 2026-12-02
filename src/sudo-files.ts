@@ -10,6 +10,7 @@ export interface SudoFiles {
   routeSha256?: string;
   chainSha256?: string;
   scripts?: string[];
+  writableEnvPath?: true;
 }
 
 interface Read {
@@ -29,6 +30,7 @@ interface TextRead {
 interface FileAccess {
   real(path: string): Promise<string>;
   trusted(path: string): Promise<boolean>;
+  trustedEnvPath(path: string): Promise<boolean>;
   read(path: string): Promise<Uint8Array>;
 }
 
@@ -39,6 +41,7 @@ export class SudoReads {
   private readonly documents = new Map<string, Promise<string>>();
   private readonly texts = new Map<string, Promise<TextRead>>();
   private readonly relevant = new Set<string>();
+  private readonly envPaths = new Set<string>();
   private readonly verified = new Set<string>();
   readonly interpreters: string[][] = [];
   chainSha256?: string;
@@ -62,12 +65,14 @@ export class SudoReads {
 
   resetSelection(): void {
     this.relevant.clear();
+    this.envPaths.clear();
     this.interpreters.length = 0;
     delete this.chainSha256;
     this.operandsFromEnd.clear();
   }
 
-  include(paths: readonly string[] | undefined): void {
+  include(paths: readonly string[] | undefined, envPaths?: readonly string[]): void {
+    for (const path of envPaths ?? []) this.envPaths.add(path);
     for (const path of paths ?? []) if (this.verified.has(path)) this.relevant.add(path);
   }
 
@@ -172,12 +177,18 @@ export class SudoReads {
     const scripts = [...new Set(this.operandsFromEnd.values())].filter((path) =>
       Object.hasOwn(routes, path)
     );
-    const binding = {
+    const binding: SudoFiles = {
       hashes,
       routes,
       ...(scripts.length ? { scripts } : {}),
       ...(this.chainSha256 ? { chainSha256: this.chainSha256 } : {}),
     };
+    for (const path of this.envPaths) {
+      if (!(await this.access.trustedEnvPath(path))) {
+        binding.writableEnvPath = true;
+        break;
+      }
+    }
     if (!Object.keys(routes).some((path) => path !== routes[path])) return binding;
     const pairs = Object.keys(routes)
       .sort()

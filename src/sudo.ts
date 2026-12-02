@@ -89,13 +89,14 @@ export function changedFile(
 function pinned(
   rule: Rule,
   hashes: Readonly<Record<string, string>>,
-  proof: Pick<SudoFiles, 'routeSha256' | 'chainSha256'>
+  proof: Pick<SudoFiles, 'routeSha256' | 'chainSha256' | 'writableEnvPath'>
 ): boolean {
+  if (!rule.sha256) return true;
+  if (proof.writableEnvPath && !rule.chainSha256 && !Object.keys(rule.sha256).length) return false;
   return (
-    rule.sha256 === undefined ||
-    (rule.routeSha256 === proof.routeSha256 &&
-      (rule.chainSha256 === undefined || rule.chainSha256 === proof.chainSha256) &&
-      changedFile(rule.sha256, hashes) === undefined)
+    rule.routeSha256 === proof.routeSha256 &&
+    (rule.chainSha256 === undefined || rule.chainSha256 === proof.chainSha256) &&
+    changedFile(rule.sha256, hashes) === undefined
   );
 }
 
@@ -131,8 +132,12 @@ function changedDecision(
   );
 }
 
+function durableProof(files: SudoFiles) {
+  return files.writableEnvPath || Object.keys(files.hashes).length ? proofOf(files) : {};
+}
+
 function stampOf(files: SudoFiles): Record<string, string> {
-  return Object.keys(files.hashes).length ? { ...files.hashes, ...proofOf(files) } : files.hashes;
+  return { ...files.hashes, ...durableProof(files) };
 }
 
 export interface SudoRequest {
@@ -912,6 +917,7 @@ export class Sudo {
       {
         real: (at) => this.real(at),
         trusted: (at) => this.trustedThrough(at, undefined, fs),
+        trustedEnvPath: (at) => this.trusted(at, true),
         read: (at) => fs.readFileBuffer(at),
       },
       snapshots
@@ -1055,13 +1061,13 @@ export class Sudo {
     const cred = credOf(self);
     const [word = '', ...args] = r.argv;
     const argv = [r.path, ...args];
-    if (!(await this.mayAsk(self, target, r, argv))) {
-      const quoted = r.argv.map(quoteWord).join(' ');
-      return failed(
+    const rules = await this.replayRules(self, target, r, argv);
+    const denied = () =>
+      failed(
         'EACCES',
-        `sudo: ${self.name} may no longer ask to run ${quoted} as ${target.name}`
+        `sudo: ${self.name} may no longer ask to run ${r.argv.map(quoteWord).join(' ')} as ${target.name}`
       );
-    }
+    if (rules?.length === 0) return denied();
     if ((await this.canonical(r.cwd)) !== r.cwd) {
       return failed('EACCES', `sudo: ${r.cwd} changed since it was requested`);
     }
@@ -1095,6 +1101,8 @@ export class Sudo {
           : '';
       return failed('EPERM', requestedText(word) + hint);
     }
+    if (bound.writableEnvPath && rules && !rules.some((rule) => pinned(rule, bound.hashes, bound)))
+      return denied();
     const now = await this.rootOnly(r.cwd, args);
     const flipped = Object.keys(r.rootOnly).find((at) => r.rootOnly[at] && now[at] !== true);
     if (flipped !== undefined) return failed('EPERM', `sudo: ${flipped} is no longer root-only`);
@@ -1116,17 +1124,17 @@ export class Sudo {
     return { grant, caller: self, target, tags: r.tags };
   }
 
-  private async mayAsk(
+  private async replayRules(
     self: Account,
     target: Account,
     r: Replay,
     argv: readonly string[]
-  ): Promise<boolean> {
-    if (self.uid === 0) return true;
+  ): Promise<Rule[] | undefined> {
+    if (self.uid === 0) return undefined;
     const cred = credOf(self);
     const { rules } = await this.policyRules({ cred, pid: 0, stdin: r.stdin });
     const applies = await this.applies(self, cred);
-    return rules.some(
+    return rules.filter(
       (rule) =>
         applies(rule.who) &&
         (rule.target === 'ALL' || rule.target === target.name) &&
@@ -1214,7 +1222,7 @@ export class Sudo {
           : await this.always(
               self,
               target,
-              { cwd, argv, bound: bound.hashes, ...proof },
+              { cwd, argv, bound: bound.hashes, ...durableProof(now) },
               shown,
               grant
             );

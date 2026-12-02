@@ -959,7 +959,7 @@ export function expandDefaults(
 }
 
 function targetOf(command: Command, reads?: SudoReads): Target {
-  reads?.include(command.manifests);
+  reads?.include(command.manifests, command.envPaths);
   return {
     abi: command.abi,
     command: command.name,
@@ -1942,7 +1942,7 @@ export class Launcher {
       : await this.followCommand(this.fs.resolvePath(cwd, file), reads, parentHops);
     const command = await this.commandAt(at, scope, reads);
     if (!command?.script) return undefined;
-    reads?.include(command.manifests);
+    reads?.include(command.manifests, command.envPaths);
     return command;
   }
 
