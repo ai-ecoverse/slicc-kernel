@@ -426,6 +426,7 @@ export interface KernelImports {
   sleepMs?: unknown;
   flock?: unknown;
   getcwd?: unknown;
+  newfstatat?: unknown;
 }
 
 export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
@@ -454,6 +455,7 @@ export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
   sleepMs: 'slicc_sleep_ms',
   flock: '__syscall_flock',
   getcwd: '__syscall_getcwd',
+  newfstatat: '__syscall_newfstatat',
 };
 
 const originals = new WeakMap<Syscall, Syscall>();

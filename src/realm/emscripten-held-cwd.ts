@@ -1,16 +1,28 @@
 import { fsError } from '../fs/types.ts';
 import type { HeldCwd, HeldCwdReply } from '../kernel/held-cwd.ts';
 
-const relativeHere = (path: string): boolean =>
-  !path.startsWith('/') && path.split('/')[0] !== '..';
+export function departedPath(path: string, parent: () => string | undefined): string | undefined {
+  const head = /^(?:\.\/+)*\.\.(?=\/|$)/.exec(path);
+  if (!head) return undefined;
+  const root = parent();
+  return root === undefined
+    ? undefined
+    : root.replace(/\/$/, '') + path.slice(head[0].length) || '/';
+}
 
-export function cwdFor(cwd: string, held: HeldCwd | undefined, path: string): string {
-  if (!held || path.startsWith('/')) return cwd;
-  if (!held.alive()) {
-    if (relativeHere(path)) throw fsError('ENOENT', path);
-    return cwd;
+export function cwdOperand(
+  cwd: string,
+  held: HeldCwd | undefined,
+  path: string,
+  parent: () => string
+): string {
+  if (path.startsWith('/')) return path;
+  if (held && !held.alive()) {
+    const name = departedPath(path, parent);
+    if (name === undefined) throw fsError('ENOENT', path);
+    return name;
   }
-  return held.path ?? cwd;
+  return (held?.path ?? cwd).replace(/\/$/, '') + '/' + path;
 }
 
 export interface HeldCwdFs {
@@ -41,10 +53,9 @@ export function holdingCwd(
   Fs.sliccCwdGone = () => !held.alive();
   Fs.sliccCwdOperand = (path) => {
     if (path.startsWith('/') || held.alive()) return path;
-    if (relativeHere(path)) throw new Fs.ErrnoError(44);
-    const parent = Fs.sliccCwdParent?.();
-    if (!parent) throw new Fs.ErrnoError(44);
-    return parent.root.replace(/\/$/, '') + path.slice(2) || '/';
+    const name = departedPath(path, () => Fs.sliccCwdParent?.().root);
+    if (name === undefined) throw new Fs.ErrnoError(44);
+    return name;
   };
   Fs.cwd = () => {
     if (!held.alive()) throw new Fs.ErrnoError(44);

@@ -1064,8 +1064,13 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
     ),
     __syscall_newfstatat: negated((dirfd: number, p: number, buf: number, flags: number) => {
       const raw = str(p);
-      if (raw === '' && flags & AT_EMPTY_PATH && dirfd !== AT_FDCWD) {
-        return writeStat(mem, buf, fdStat(ctx, dirfd));
+      if (raw === '' && flags & AT_EMPTY_PATH) {
+        if (dirfd !== AT_FDCWD) return writeStat(mem, buf, fdStat(ctx, dirfd));
+        if (ctx.cwd.gone()) {
+          const { stat } = ctx.call({ op: 'cwd-check' }) as { stat?: SyncFsBridgeStat };
+          if (!stat) throw new EmError(EM.NOENT);
+          return writeStat(mem, buf, emStat(ctx, '.', stat));
+        }
       }
       const path = lookup(
         ctx,

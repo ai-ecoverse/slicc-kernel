@@ -83,7 +83,8 @@ function errno(e: unknown): number {
 }
 function resolved(Fs: ProcessFs, addr: SockAddr): SockAddr {
   if (addr.family !== 'unix' || !addr.path || addr.path.startsWith('\0')) return addr;
-  const path = addr.path.startsWith('/') ? addr.path : `${Fs.cwd()}/${addr.path}`;
+  const name = Fs.sliccCwdOperand?.(addr.path) ?? addr.path;
+  const path = name.startsWith('/') ? name : `${Fs.cwd()}/${name}`;
   return { family: 'unix', path: normalizePath(path) };
 }
 

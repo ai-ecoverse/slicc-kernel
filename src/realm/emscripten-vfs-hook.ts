@@ -4,6 +4,7 @@ import {
   flushLiveVfs,
   invalidateLiveVfs,
   type LiveCred,
+  type LiveFsNode,
   type LiveMountFsApi,
   liveRoot,
   mountLiveVfsDirs,
@@ -81,6 +82,22 @@ interface MayDeleteFs {
   nodePermissions?(node: object, perms: string): number;
 }
 
+function storeSymlinks(
+  Fs: EmscriptenFsForHook & { mayCreate?(parent: LiveFsNode, name: string): number }
+): void {
+  const { mayCreate } = Fs;
+  if (!Fs.symlink || !mayCreate || !Fs.lookupPath) return;
+  Fs.symlink = (target, path) => {
+    if (!target || !path) throw new Fs.ErrnoError(wasiErrno('ENOENT'));
+    const parent = Fs.lookupPath!(path, { parent: true }).node as LiveFsNode;
+    const name = path.slice(path.lastIndexOf('/') + 1);
+    const refused = mayCreate.call(Fs, parent, name);
+    if (refused) throw new Fs.ErrnoError(refused);
+    if (!parent.node_ops.symlink) throw new Fs.ErrnoError(wasiErrno('EPERM'));
+    return parent.node_ops.symlink(parent, name, target);
+  };
+}
+
 function linuxRmdir(Fs: EmscriptenFsForHook): void {
   const raw = Fs as unknown as MayDeleteFs;
   const { mayDelete, lookupNode } = raw;
@@ -111,6 +128,7 @@ export function mountVfsIntoEmscripten(
 ): EmscriptenVfsHandle {
   const { bridge, warn } = deps;
   const dirs = topLevelDirs(bridge, warn);
+  storeSymlinks(Fs);
   const { plugin, mounted } = mountLiveVfsDirs(
     Fs,
     bridge,

@@ -495,6 +495,7 @@ const GLUE_TRAILER = [
   '  SYSCALLS.getStr = (ptr, ...args) => { const path = names.has(ptr) ? names.get(ptr) : get(ptr, ...args); FS.sliccOperandSize?.(path); return path; };',
   '}',
   "if (typeof FS !== 'undefined' && typeof SYSCALLS !== 'undefined' && typeof SYSCALLS.calculateAt === 'function') {",
+  "  if (typeof SYSCALLS.writeStat === 'function') FS.sliccWriteStat = (buf, stat) => SYSCALLS.writeStat(buf, stat);",
   '  const at = SYSCALLS.calculateAt.bind(SYSCALLS);',
   '  SYSCALLS.calculateAt = (fd, path, ...rest) => at(fd, fd === -100 && FS.sliccCwdOperand ? FS.sliccCwdOperand(path) : path, ...rest);',
   '}',
@@ -518,6 +519,7 @@ const GLUE_TRAILER = [
   "  setitimer: typeof __setitimer_js === 'function' ? __setitimer_js : undefined,",
   '};',
   'Module.sliccKernelImports ??= {',
+  "  newfstatat: typeof ___syscall_newfstatat === 'function' ? ___syscall_newfstatat : undefined,",
   "  openat: typeof ___syscall_openat === 'function' ? ___syscall_openat : undefined,",
   "  open: typeof ___syscall_open === 'function' ? ___syscall_open : undefined,",
   "  mkdir: typeof ___syscall_mkdir === 'function' ? ___syscall_mkdir : undefined,",
@@ -729,6 +731,7 @@ function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: Wrap
   noFollowUtimes(imports, fsOf, kernelGlue?.utimensat ?? utimensatOf(module), memory);
   kernelAccess(imports, fsOf, memory, kernelGlue, deps.stack);
   goneCwdGetcwd(imports, fsOf, kernelGlue);
+  removedCwdStat(imports, module, deps);
   kernelLink(imports, fsOf, memory, kernelGlue, deps.stack);
   kernelTruncate(imports, fsOf, memory, kernelGlue);
   devCreations(imports, fsOf, memory, kernelGlue, deps.stack);
@@ -746,6 +749,40 @@ function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: Wrap
   const grown = () => publishMemory(init.sab, memory()?.buffer.byteLength ?? 0);
   reportGrowth(imports, grown, kernelGlue);
   holdWhileStopped(imports, new Int32Array(init.sab, 0, SAB_HEADER_I32), kernelGlue, deps.poll);
+}
+
+function removedCwdStat(imports: WebAssembly.Imports, module: object, deps: WrapperDeps): void {
+  wrapImport(
+    imports,
+    'newfstatat',
+    deps.kernelGlue,
+    (own) => (fd, path, buf, flags) => {
+      if (fd !== -100 || !(flags & 0x1000)) return own(fd, path, buf, flags);
+      const fs = ownValue<ProcessFs & { sliccWriteStat?(buf: number, st: object): number }>(
+        module,
+        'FS'
+      );
+      const memory = deps.memory();
+      if (!memory || new Uint8Array(memory.buffer)[path] !== 0 || !fs?.sliccCwdGone?.())
+        return own(fd, path, buf, flags);
+      const reply = deps.transport.call({ op: 'cwd-check' }, Infinity, 'cwd-check');
+      if (!reply.ok) return -wasiErrno(reply.errno);
+      const st = reply.kind === 'json' && (reply.json as CwdAnswer).stat;
+      if (!st || !fs.sliccWriteStat) return -wasiErrno('ENOENT');
+      return fs.sliccWriteStat(buf, {
+        ...st,
+        dev: st.dev ?? 1,
+        mode: 0o40000 | (st.mode ?? 0o755),
+        size: 4096,
+        blocks: 8,
+        rdev: 0,
+        atime: new Date(st.atimeMs ?? 0),
+        mtime: new Date(st.mtimeMs ?? 0),
+        ctime: new Date(st.ctimeMs ?? 0),
+      });
+    },
+    true
+  );
 }
 
 function heldIn(fs: unknown, init: WasmProcessInitMsg, transport: SyncSabTransport): void {

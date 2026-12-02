@@ -1,8 +1,8 @@
-import { normalizePath } from '../../fs/types.ts';
 import { SIG } from '../../kernel/signals.ts';
 import type { SockAddr } from '../../kernel/socket.ts';
 import { WasiExit } from '../wasi/wasi-host.ts';
 import type { EmContext } from './context.ts';
+import { AT_FDCWD } from './cwd.ts';
 import { EM, EmError, errnoOf } from './errno.ts';
 
 const KILLED_BY_SIGPIPE = 128 + SIG.PIPE;
@@ -27,8 +27,7 @@ function socketFd(ctx: EmContext, fd: number): void {
 
 function resolved(ctx: EmContext, addr: SockAddr): SockAddr {
   if (addr.family !== 'unix' || !addr.path || addr.path.startsWith('\0')) return addr;
-  const path = addr.path.startsWith('/') ? addr.path : `${ctx.cwd.path}/${addr.path}`;
-  return { family: 'unix', path: normalizePath(path) };
+  return { family: 'unix', path: ctx.cwd.resolve(AT_FDCWD, addr.path) };
 }
 
 function install(ctx: EmContext, fd: number, nonblock: boolean, cloexec: boolean): number {

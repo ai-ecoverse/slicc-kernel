@@ -173,7 +173,15 @@ for (const [where, options] of [
         true
       );
       assert.equal((await kernel.run(['rmdir', cwd], { cwd: '/tmp' })).status, 0);
-      await kernel.writeFile(cwd + ' (deleted)/marker', '');
+      assert.equal((await kernel.run(['mkdir', '-p', cwd + '/tool'], { cwd: '/tmp' })).status, 0);
+      const as = { user: 'cone', cwd: '/tmp' };
+      for (const argv of [
+        ['mkdir', cwd + ' (deleted)'],
+        ['touch', cwd + ' (deleted)/marker'],
+      ]) {
+        const made = await kernel.run(argv, as);
+        assert.equal(made.status, 0, made.stderr);
+      }
     } finally {
       resume.resolve();
     }
@@ -182,12 +190,65 @@ for (const [where, options] of [
       [r.status, r.stdout],
       [
         0,
-        'create: No such file or directory\nstat: No such file or directory\nabsolute: ok\ndirfd: ok\n',
+        [
+          'create: No such file or directory',
+          'stat: No such file or directory',
+          'absolute: ok',
+          'dirfd: ok',
+          'parent: ok',
+          'cwd stat: ok',
+          'held: 1',
+          'symlink: ok',
+          'symlinkat: ok',
+          'socket: ok',
+          'execv: No such file or directory',
+          '',
+        ].join('\n'),
       ],
       r.stderr
     );
+    for (const [name, target] of [
+      ['/tmp/abs', 'x'],
+      ['/tmp/rel', './x'],
+    ]) {
+      const link = await kernel.run(['readlink', name], { cwd: '/tmp' });
+      assert.deepEqual([link.status, link.stdout.trimEnd()], [0, target], link.stderr);
+    }
     const entries = await kernel.run(['ls', '-A', cwd + ' (deleted)'], { cwd: '/tmp' });
     assert.deepEqual([entries.status, entries.stdout], [0, 'marker\n'], entries.stderr);
+  });
+  test(`env does not resolve a relative executable against the former cwd name ${where}`, {
+    timeout: 60000,
+    skip: options.blocking && !JSPI,
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce', ...options });
+    t.after(() => kernel.terminate());
+    await kernel.users.add({ name: 'cone' });
+    await install(kernel, 'wasm-coreutils');
+    await kernel.users.add({ name: 'reed' });
+    const as = { cwd: '/tmp', user: 'cone' };
+    const cwd = '/tmp/env-dir';
+    assert.equal((await kernel.run(['mkdir', cwd], as)).status, 0);
+    let pid;
+    let changed = false;
+    setTestSyscallHook(async (c) => {
+      if (c.pid !== pid || c.op !== 'proc-spawn' || changed) return;
+      changed = true;
+      assert.equal((await kernel.run(['rmdir', cwd], as)).status, 0);
+      const made = await kernel.run(['mkdir', '-p', cwd + '/tool'], { ...as, user: 'reed' });
+      assert.equal(made.status, 0, made.stderr);
+    });
+    t.after(() => setTestSyscallHook(undefined));
+    const r = await kernel.run(['env', './tool'], {
+      ...as,
+      cwd,
+      onStarted: (p) => {
+        pid = p;
+      },
+    });
+    assert.equal(changed, true);
+    assert.equal(r.status, 127, r.stderr);
+    assert.match(r.stderr, /No such file or directory/);
   });
   test(`directory-only operations retain their path requirements ${where} (#1974 read)`, {
     timeout: 180_000,

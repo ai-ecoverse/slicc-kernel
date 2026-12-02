@@ -311,6 +311,34 @@ test(
   }
 );
 
+test(
+  'JS parent operands follow the verified parent after its rename and cwd removal',
+  TIMEOUT,
+  async (t) => {
+    const { kernel } = await booted(t);
+    await kernel.writeFile(
+      '/node_modules/jsparent/package.json',
+      JSON.stringify({
+        name: 'jsparent',
+        slicc: { commands: { jsparent: { abi: 'js', module: 'main.mjs' } } },
+      })
+    );
+    await kernel.writeFile(
+      '/node_modules/jsparent/main.mjs',
+      `export default async function main(ctx) {
+    await ctx.fs.rename('/tmp/start','/tmp/moved');
+    await ctx.fs.rm('/tmp/moved/cwd');
+    await ctx.write(1, String((await ctx.fs.stat('./../marker')).size) + ':' + ctx.sync.fs.stat('../marker').size);
+    return 0;
+  }`
+    );
+    await kernel.writeFile('/tmp/start/marker', 'abc');
+    assert.equal((await kernel.run(['mkdir', '/tmp/start/cwd'], { cwd: '/' })).status, 0);
+    const r = await kernel.run(['jsparent'], { cwd: '/tmp/start/cwd' });
+    assert.deepEqual([r.status, r.stdout], [0, '3:3'], r.stderr);
+  }
+);
+
 const JSPROG = `export default async function main(ctx) {
   const dec = new TextDecoder();
   const tried = async (f) => {

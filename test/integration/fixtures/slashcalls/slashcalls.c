@@ -2,7 +2,9 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 __attribute__((import_module("env"), import_name("__syscall_linkat")))
@@ -17,11 +19,24 @@ int main(int argc, char **argv) {
     struct stat st;
     int fd = open("/tmp", O_RDONLY | O_DIRECTORY);
     if (fd < 0) return 1;
+    struct stat before;
+    if (stat(".", &before)) return 2;
     alarm(0);
     result("create", mkdir("child", 0700));
     result("stat", stat("marker", &st));
     result("absolute", stat("/tmp", &st));
     result("dirfd", fstatat(fd, ".", &st, 0));
+    result("parent", stat("./..", &st));
+    result("cwd stat", fstatat(AT_FDCWD, "", &st, AT_EMPTY_PATH));
+    printf("held: %d\n", st.st_ino == before.st_ino && st.st_dev == before.st_dev && st.st_nlink == 0);
+    result("symlink", symlink("x", "/tmp/abs"));
+    result("symlinkat", symlinkat("./x", fd, "rel"));
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_path = "../sock"};
+    result("socket", bind(s, (struct sockaddr *)&addr, sizeof addr));
+    if (s >= 0) close(s);
+    char *args[] = {"tool", NULL};
+    result("execv", execv("./tool", args));
     return close(fd);
   }
   if (argc == 3) {
