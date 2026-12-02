@@ -2022,6 +2022,7 @@ export class OpfsFs implements KernelFs {
     this.refuse(source.path, true);
     this.forget(source.path);
     const parent = await this.locate(parentOf(to), true);
+    if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', to);
     const destination = resolvePath(parent.path, baseOf(to));
     this.refuse(destination, true);
     if (directory) {

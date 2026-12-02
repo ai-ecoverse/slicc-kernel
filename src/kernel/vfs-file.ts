@@ -7,6 +7,7 @@ import {
   type NewOwner,
   type OwnerChange,
   type PwriteOptions,
+  type RenameCheck,
   rangedOps,
 } from '../fs/types.ts';
 import type { KeptFile, UnlinkHolder } from '../fs/unlinked.ts';
@@ -1080,6 +1081,17 @@ export function keepingOpen(
   nodes: VfsNodes,
   changed: (path: string) => void = () => {}
 ): KernelFs {
+  const rename = async (from: string, to: string, check?: RenameCheck) => {
+    const a = await nodes.entryKey(fs.resolvePath('/', from));
+    const b = await nodes.entryKey(fs.resolvePath('/', to));
+    return nodes.onEntry(b, async () => {
+      await nodes.unlinking(b);
+      if (check) await check(fs);
+      await fs.rename(from, to);
+      nodes.renamed(a, b);
+      nodes.movedAway?.(a, b);
+    });
+  };
   return {
     ...fs,
     ...heldIo(fs, nodes, changed),
@@ -1100,16 +1112,8 @@ export function keepingOpen(
       await fs.rm(path, options);
       nodes.unlinked(at);
     },
-    async rename(from, to) {
-      const a = await nodes.entryKey(fs.resolvePath('/', from));
-      const b = await nodes.entryKey(fs.resolvePath('/', to));
-      return nodes.onEntry(b, async () => {
-        await nodes.unlinking(b);
-        await fs.rename(from, to);
-        nodes.renamed(a, b);
-        nodes.movedAway?.(a, b);
-      });
-    },
+    rename,
+    checkedRename: rename,
     writeFile: async (path, content, owner) => {
       const at = fs.resolvePath('/', path);
       const held = await heldAt(fs, nodes, at);
