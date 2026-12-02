@@ -31,6 +31,7 @@ function treeBindings(path: string): Uint8Array[] {
 }
 
 const CACHED = 8192;
+const READ_BATCH = 64;
 
 function within(path: string, root: string): boolean {
   return root === '/' || path === root || path.startsWith(`${root}/`);
@@ -108,7 +109,24 @@ class SqliteMeta implements MetaStore, Overlay {
   }
 
   async get(paths: readonly string[]): Promise<Array<MetaEntry | undefined>> {
-    return paths.map((path) => this.read(path));
+    if (paths.length < 2) return paths.map((path) => this.read(path));
+    const found = new Map<string, MetaEntry | undefined>(),
+      missing: string[] = [];
+    for (const path of new Set(paths)) {
+      if (this.dirty.has(path) || this.cache.has(path)) found.set(path, this.read(path));
+      else missing.push(path);
+    }
+    for (let at = 0; at < missing.length; at += READ_BATCH) {
+      const keys = missing.slice(at, at + READ_BATCH);
+      const bind = keys.map(() => '?').join(',');
+      for (const row of this.store.rows(
+        'SELECT path, entry FROM slicc_meta WHERE path IN (' + bind + ')',
+        ...keys.map(encodeText)
+      ))
+        found.set(decodeText(row.path), entryOf(row));
+      for (const key of keys) this.remember(key, found.get(key) ?? null);
+    }
+    return paths.map((path) => found.get(path));
   }
 
   async fresh(paths: readonly string[]): Promise<Array<MetaEntry | undefined>> {

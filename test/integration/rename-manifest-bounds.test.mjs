@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import 'fake-indexeddb/auto';
+import { IDBFactory } from 'fake-indexeddb';
 import { sqliteMeta } from '../../src/cloudflare/sqlite-meta.ts';
-import { MemoryMeta } from '../../src/fs/meta.ts';
+import { MemoryMeta, openMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 import { sqlStorage } from './cf/sqlite-root-adapter.mjs';
@@ -26,14 +28,21 @@ for (const [kind, channel] of [
   ['private', undefined],
   ['coordinated', crypto.randomUUID()],
   ['SQLite', undefined],
+  ['IndexedDB', undefined],
 ]) {
   test(
     'a large ' + kind + ' copy stores each entry once and replays indexed cleanup',
     async (t) => {
       const sql = kind === 'SQLite' ? sqlStorage() : undefined;
       if (sql) t.after(() => sql.close());
+      const factory = kind === 'IndexedDB' ? new IDBFactory() : undefined;
+      const open = async () => {
+        const db = await openMeta('manifest-read-batch', factory);
+        t.after(() => db.close());
+        return db;
+      };
       const root = memoryRoot(),
-        meta = sql ? sqliteMeta(sql) : new MemoryMeta(),
+        meta = sql ? sqliteMeta(sql) : factory ? await open() : new MemoryMeta(),
         fs = new OpfsFs(root, meta, channel);
       const { dir, deep, src } = await largeTree(root, fs);
       t.mock.method(fs, 'cleanSource', async () => {});
@@ -56,8 +65,27 @@ for (const [kind, channel] of [
       await dir.removeEntry(indexed);
       const replacement = await dir.getDirectoryHandle(indexed, { create: true });
       await dir.getDirectoryHandle('late', { create: true });
-      const again = new OpfsFs(root, meta);
+      const reader = sql ? sqliteMeta({ ...sql }) : factory ? await open() : meta;
+      const reads = [],
+        trips = [],
+        get = reader.get.bind(reader);
+      const count = () => sql?.counted.statements ?? reader.transactions?.().reads ?? 0;
+      const observed = t.mock.method(reader, 'get', async (keys) => {
+        if (!keys[0]?.startsWith(prefix + '/')) return get(keys);
+        reads.push([...keys]);
+        const before = count(),
+          result = await get(keys);
+        trips.push(count() - before);
+        return result;
+      });
+      const again = new OpfsFs(root, reader);
       await again.reconcile();
+      observed.mock.restore();
+      assert.equal(reads.flat().length, rows.length + 1);
+      assert.equal(new Set(reads.flat()).size, rows.length + 1);
+      assert.ok(reads.every((batch) => batch.length <= 64));
+      if (sql || factory) assert.deepEqual(trips, Array(reads.length).fill(1));
+      assert.ok(reads.length <= Math.ceil((rows.length + 1) / 64) + 1);
       assert.equal(await dir.getDirectoryHandle(indexed), replacement);
       assert.deepEqual((await Array.fromAsync(dir.keys())).sort(), [indexed, 'late'].sort());
       assert.equal(await again.readFile('/new/file'), 'kept');
@@ -132,14 +160,20 @@ for (const protocol of ['private', 'coordinated']) {
     assert.equal((await again.stat('/new')).ino, 77);
     assert.equal((await again.stat('/new')).mode & 0o777, 0o751);
     const old = await root.getDirectoryHandle('old');
-    assert.equal(await (await (await old.getFileHandle('keep')).getFile()).text(), 'old data');
     await assert.rejects(again.mkdir('/old'), { code: 'EBUSY' });
+    await assert.rejects(again.rm('/old', { recursive: true }), { code: 'EBUSY' });
+    const saved = await (await (await old.getFileHandle('keep')).getFile()).text();
+    assert.equal(saved, 'old data');
     await old.removeEntry('keep');
-    await again.reconcile();
-    assert.equal(await root.getDirectoryHandle('old'), old);
-    await root.removeEntry('old');
-    await again.reconcile();
+    const restarted = new OpfsFs(root, meta);
+    await restarted.reconcile();
+    await assert.rejects(root.getDirectoryHandle('old'), { name: 'NotFoundError' });
     assert.deepEqual(await meta.under(path), []);
+    await restarted.mkdir('/old');
+    await restarted.writeFile('/old/keep', 'new source');
+    await restarted.reconcile();
+    assert.equal(await restarted.readFile('/old/keep'), 'new source');
+    assert.equal(await restarted.readFile('/new/keep'), 'new data');
   });
 }
 
@@ -170,6 +204,31 @@ for (const channel of [undefined, crypto.randomUUID()])
       assert.equal(await again.exists('/old'), false);
     }
   );
+
+test('unverified cleanup preserves a replacement file and releases a source the host explicitly removed', async () => {
+  const root = memoryRoot(),
+    meta = new MemoryMeta(),
+    fs = new OpfsFs(root, meta);
+  await fs.writeFile('/old', 'keep this file');
+  await fs.writeFile('/new', 'committed');
+  const path = '/.slicc-renames/unverified';
+  await meta.update('/old', () => ({ path: '/old', vacated: true, ino: 42 }));
+  await meta.update(path, () => ({
+    path,
+    rename: { from: '/old', to: '/new', at: 1, sourceCleanup: 42, unverifiedSource: true },
+  }));
+  await fs.reconcile();
+  await assert.rejects(fs.rm('/old', { recursive: true }), { code: 'EBUSY' });
+  assert.equal(await (await (await root.getFileHandle('old')).getFile()).text(), 'keep this file');
+  assert.equal((await meta.under(path)).length, 1);
+  await root.removeEntry('old');
+  const after = new OpfsFs(root, meta);
+  await after.reconcile();
+  assert.deepEqual(await meta.under(path), []);
+  assert.equal(await after.readFile('/new'), 'committed');
+  await after.writeFile('/old', 'new generation');
+  assert.equal(await after.readFile('/old'), 'new generation');
+});
 
 test('an older cleanup-only intent retains its original embedded manifest', async () => {
   const root = memoryRoot(),
