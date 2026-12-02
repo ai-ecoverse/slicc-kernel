@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { createNodeKernel } from '../../dist/node.js';
+import { OpfsFs } from '../../src/fs/opfs.ts';
+import { memoryRoot } from '../../src/node/memory-root.ts';
+import { Sudo } from '../../src/sudo.ts';
 
 const cwd = '/home/cone';
 const as = { user: 'cone', cwd };
@@ -299,6 +302,60 @@ test('sudo -l marks commands whose catalog env path is writable even when no com
   assert.match(writable, /\/usr\/bin\/true$/m);
   await kernel.chmod(`${dir}/opt`, 0o755);
   assert.match(await list(), /\/usr\/bin\/pick$/m);
+});
+
+test('sudo binds command files and catalog env paths using the same planning view', async () => {
+  const view = async (fileMode, envMode) => {
+    const fs = new OpfsFs(memoryRoot());
+    fs.trackOwners();
+    await fs.writeFile('/cmd', '', { uid: 0, gid: 0, mode: fileMode });
+    await fs.writeFile('/data', '', { uid: 0, gid: 0, mode: envMode });
+    return fs;
+  };
+  const fs = await view(0o777, 0o644);
+  const plan = await view(0o755, 0o666);
+  const reads = new Sudo({ fs, planFs: () => plan }).reads();
+  reads.include(undefined, ['/data']);
+  assert.deepEqual(await reads.bind(['/cmd']), { hashes: {}, routes: {}, writableEnvPath: true });
+});
+
+test('sudo -l checks env path links and their directories, not the contents of a named directory', async (t) => {
+  const { kernel, run } = await boot(t, () => 'deny');
+  const dir = '/node_modules/env-links';
+  await kernel.writeFile(`${dir}/show.mjs`, emit);
+  await kernel.writeFile(`${dir}/held/data/child`, 'data', { mode: 0o666 });
+  for (const sub of ['links', 'loose']) {
+    await kernel.writeFile(`${dir}/${sub}/keep`, '');
+    await kernel.chmod(`${dir}/${sub}`, 0o777);
+  }
+  const link = async (name, target, options = { cwd: '/' }) => {
+    const result = await kernel.run(['ln', '-s', target, `${dir}/${name}`], options);
+    assert.equal(result.status, 0, result.stderr);
+  };
+  await link('links/user-owned', '../held/data', as);
+  await link('links/root-owned', '../held/data');
+  await link('links/missing', '../held/absent');
+  await link('links/missing-parent', '../held/absent/../data');
+  await kernel.chmod(`${dir}/links`, 0o755);
+  await link('loose/root-owned', '../held/data');
+  await kernel.writeFile('/etc/sudoers.d/self', 'cone (cone) Cmnd /usr/bin/pick\n', {
+    mode: 0o440,
+  });
+  for (const [value, writable] of [
+    ['links/user-owned', true],
+    ['loose/root-owned', true],
+    ['links/root-owned', false],
+    ['links/missing-parent', true],
+    ['links/missing', false],
+    ['held/data', false],
+    ['held/data/child', true],
+  ]) {
+    await kernel.writeFile(`${dir}/package.json`, manifest(value));
+    const list = await run('-l');
+    assert.equal(list.status, 0, list.stderr);
+    const line = `    (cone) /usr/bin/pick${writable ? '  # user-writable command' : ''}`;
+    assert.ok(list.stdout.split('\n').includes(line), `${value}: ${list.stdout}`);
+  }
 });
 
 test('sudo -v does not cover a writable env path; creating the missing path invalidates a personal approval', async (t) => {

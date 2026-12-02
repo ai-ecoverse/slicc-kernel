@@ -880,10 +880,20 @@ const FIXED_LEAVES = new Set([
   ...EMSCRIPTEN_FIXED_DIRS.map((p) => p.slice(p.lastIndexOf('/') + 1)),
 ]);
 
+function physicalEntry(
+  fs: Pick<EmContext['host']['o']['fs'], 'lstat' | 'readlink'>,
+  path: string
+): string {
+  const parent = parentOf(path);
+  return parent === '/'
+    ? path
+    : joinName(physicalPath(fs, parent), path.slice(path.lastIndexOf('/') + 1));
+}
+
 function removeDir(ctx: EmContext, state: FilesState, path: string): void {
   const fs = ctx.host.o.fs;
   const name = path.slice(path.lastIndexOf('/') + 1);
-  const entry = FIXED_LEAVES.has(name) ? joinName(physicalPath(fs, parentOf(path)), name) : path;
+  const entry = FIXED_LEAVES.has(name) ? physicalEntry(fs, path) : path;
   devRemove(ctx, entry);
   if (entry === '/' || OWN_MOUNTS.has(entry.slice(1)) || EMSCRIPTEN_FIXED_DIRS.includes(entry)) {
     if (!fs.lstat(entry).isDirectory) throw new EmError(EM.NOTDIR);
@@ -903,28 +913,26 @@ function renamePath(
   const fs = ctx.host.o.fs;
   const { fds } = ctx.host;
   const points = mountPoints(ctx, state);
-  if (points.has(from)) {
-    fs.lstat(from);
-    throw new EmError(EM.XDEV);
-  }
-  if (points.has(to)) {
-    fs.lstat(from);
+  const source = physicalEntry(fs, from);
+  const target = physicalEntry(fs, to);
+  if (points.has(source) || points.has(target)) {
+    fs.lstat(source);
     throw new EmError(EM.BUSY);
   }
-  if (mountOf(parentOf(from)) !== mountOf(parentOf(to))) {
-    fs.lstat(from);
+  if (mountOf(parentOf(source)) !== mountOf(parentOf(target))) {
+    fs.lstat(source);
     throw new EmError(EM.XDEV);
   }
   fds.flushPath(from);
   let replaced: SyncFsBridgeStat | undefined;
   if (fds.holdsUnder(to)) {
     try {
-      const st = fs.lstat(to);
+      const st = fs.lstat(target);
       replaced = (st.nlink ?? 1) > 1 ? st : undefined;
     } catch {}
   }
   if (replaced === undefined) fds.replacing(to);
-  const seq = fs.rename(directory ? `${from}/` : from, to);
+  const seq = fs.rename(directory ? `${source}/` : source, target);
   fds.renamed(from, to, replaced);
   fds.ownRename(typeof seq === 'number' ? seq : undefined);
 }
