@@ -178,6 +178,7 @@ export interface LiveFsApi {
   sliccReading?: LiveFsNode | undefined;
   sliccCred?: LiveCred;
   sliccSearch?: 'access' | 'eaccess' | undefined;
+  sliccSearchedPath?(path: string, opts: { parent?: boolean; follow?: boolean }): LiveFsNode;
   sliccRenameDirectory?: boolean | undefined;
   sliccOpenFifo?(stream: LiveFsStream, path: string): void;
 
@@ -1877,6 +1878,7 @@ type LookupOpts = {
   parent?: boolean;
   noent_okay?: boolean;
   follow_mount?: boolean;
+  search?: boolean;
 };
 
 type LookupNode = NonNullable<LiveFsApi['lookupNode']>;
@@ -1972,13 +1974,8 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
       throw toErrno(Fs, err);
     }
   };
-  const resolved = (
-    node: LiveFsNode,
-    path: string,
-    parent: boolean | undefined,
-    slash: boolean
-  ) => {
-    if (parent && FINAL_DOT.test(path)) searched(node);
+  const resolved = (node: LiveFsNode, path: string, opts: LookupOpts, slash: boolean) => {
+    if (opts.parent && (opts.search || FINAL_DOT.test(path))) searched(node);
     if (slash && !Fs.isDir(node.mode)) fail('ENOTDIR');
     return node;
   };
@@ -1992,10 +1989,9 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
     }
   }
   const child = (parent: LiveFsNode, name: string, opts: LookupOpts, last: boolean) => {
-    if (overName(name)) {
-      searched(parent);
-      fail('ENAMETOOLONG');
-    }
+    const long = overName(name);
+    if (long || opts.search) searched(parent);
+    if (long) fail('ENAMETOOLONG');
     return childIn(lookupNode, parent, name, opts, last);
   };
   function looked(
@@ -2025,7 +2021,7 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
         at.target(node.node_ops.readlink(node), parts);
       } else at.child(name, node);
     }
-    return { path: at.path(), node: resolved(at.node(), path, opts.parent, slash) };
+    return { path: at.path(), node: resolved(at.node(), path, opts, slash) };
   }
   const dot = (path: string): string | undefined => {
     const found = FINAL_DOT.exec(path);
@@ -2056,6 +2052,15 @@ export function finalDots(Fs: LiveDotsFs): void {
     (parent, name) => (Fs.lookupNode as LookupNode)(parent, name)
   );
   Fs.lookupPath = looked;
+  Fs.sliccSearchedPath = (path, opts) => {
+    const previous = Fs.sliccSearch;
+    Fs.sliccSearch = 'eaccess';
+    try {
+      return looked(path, { ...opts, search: true }).node;
+    } finally {
+      Fs.sliccSearch = previous;
+    }
+  };
   const { rmdir, unlink, rename, symlink, mknod, open } = Fs;
   if (rmdir) {
     Fs.rmdir = (path) => {

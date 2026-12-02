@@ -1334,21 +1334,53 @@ interface PathPair {
 
 type PairLookup = 'parent' | boolean;
 
-function pairNode(fs: ProcessFs & CreationFs, name: string, dirfd: number, lookup: PairLookup) {
-  let path = name;
-  if (!path.startsWith('/')) {
-    const stream = dirfd === AT_FDCWD ? undefined : fs.getStream(dirfd);
-    const base =
-      dirfd === AT_FDCWD ? fs.cwd() : stream && fs.isDir(stream.node.mode) && stream.path;
-    if (!base || !name) return undefined;
-    path = `${base}/${name}`;
+function pairPath(fs: ProcessFs, name: string, fd: number): string | undefined {
+  if (!name || name.startsWith('/') || fd === AT_FDCWD) return name;
+  try {
+    const stream = fs.getStream(fd);
+    return stream?.path && fs.isDir(stream.node.mode) ? `${stream.path}/${name}` : undefined;
+  } catch {
+    return undefined;
   }
-  if (lookup === 'parent') {
-    const entry = path.replace(/\/+$/, '');
-    path = entry.slice(0, entry.lastIndexOf('/')) || '/';
+}
+
+function devicePairError(
+  fs: ProcessFs,
+  from: string | undefined,
+  to: string | undefined,
+  lookup: PairLookup,
+  refused: number
+): number {
+  if (!from || !to || !fs.sliccSearchedPath) return refused;
+  let sourceFound = false;
+  try {
+    const source = fs.sliccSearchedPath(
+      from,
+      lookup === 'parent' ? { parent: true } : { follow: lookup }
+    );
+    sourceFound = true;
+    const destination = fs.sliccSearchedPath(to, { parent: true });
+    if (lookup !== 'parent' && to.endsWith('/')) {
+      fs.sliccSearchedPath(to, { follow: true });
+      return -wasiErrno('EEXIST');
+    }
+    if (
+      destination.mount &&
+      !destination.live &&
+      source.mount &&
+      (source.live || source.mount !== destination.mount)
+    )
+      return -wasiErrno('EXDEV');
+  } catch (err) {
+    const n = (err as { errno?: number } | null)?.errno;
+    if (
+      n === wasiErrno('EACCES') ||
+      n === wasiErrno('ENAMETOOLONG') ||
+      (sourceFound && (n === wasiErrno('ENOENT') || n === wasiErrno('ENOTDIR')))
+    )
+      return -n;
   }
-  const node = fs.lookupPath?.(path, { follow: lookup !== false })?.node as LiveFsNode | undefined;
-  return node && (lookup !== 'parent' || fs.isDir(node.mode)) ? node : undefined;
+  return refused;
 }
 
 function checkedPair(
@@ -1371,17 +1403,13 @@ function checkedPair(
     to &&
     (refused === -wasiErrno('EPERM') || refused === -wasiErrno('EACCES'))
   ) {
-    try {
-      const destination = pairNode(fs, to.name, dirfd, 'parent');
-      const source = pairNode(fs, from.name, sourceFd, lookup);
-      if (
-        destination?.mount &&
-        !destination.live &&
-        source?.mount &&
-        (source.live || source.mount !== destination.mount)
-      )
-        return -wasiErrno('EXDEV');
-    } catch {}
+    return devicePairError(
+      fs,
+      pairPath(fs, from.name, sourceFd),
+      pairPath(fs, to.name, dirfd),
+      lookup,
+      refused
+    );
   }
   return refused || { from, to };
 }
