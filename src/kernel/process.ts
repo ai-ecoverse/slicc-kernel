@@ -18,10 +18,11 @@ import { storedSize } from '../fs/limits.ts';
 import { chownAs } from '../fs/owners.ts';
 import type { FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
+import type { AtRoot } from '../mount/mount-fs.ts';
 import type { MountCall } from '../mount/syscall.ts';
 import { inBinfmtMisc, inProc, ProcTree, procAlias } from '../process/wasi/wasi-procfs.ts';
 import type { LinkRecord } from '../process/wasi/wasix-linker.ts';
-import { statJson } from '../realm/sync-fs-dispatch.ts';
+import { statJson, toErrno } from '../realm/sync-fs-dispatch.ts';
 import type { SourceCheck } from '../realm/sync-fs-token-registry.ts';
 import {
   DEPARTED_PARENT,
@@ -154,7 +155,7 @@ export interface DetachedGroup {
   descriptions: { flags: number; position: number; slots?: number[] }[];
 }
 
-export type WasmSyscall =
+export type WasmSyscall = { rootVersion?: number } & (
   | DetachedGroup
   | {
       op: 'fd-read';
@@ -327,6 +328,7 @@ export type WasmSyscall =
   | { op: 'proc-kill'; pid: number; sig: number }
   | { op: 'thread-kill'; tid: number; sig: number }
   | { op: 'proc-list' }
+  | { op: 'root-check' }
   | { op: 'mount-list' }
   | { op: 'binfmt-list' }
   | ({ op: 'mount' } & MountCall)
@@ -351,7 +353,8 @@ export type WasmSyscall =
   | HttpSyscall
   | PtySyscall
   | HostSyscall
-  | WatchSyscall;
+  | WatchSyscall
+);
 
 type FdSyscall = Extract<WasmSyscall, { op: `fd-${string}` }>;
 
@@ -553,6 +556,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'proc-kill',
   'thread-kill',
   'proc-list',
+  'root-check',
   'mount-list',
   'binfmt-list',
   'mount',
@@ -688,6 +692,7 @@ const DYING: SyncFsResult = { ok: false, errno: 'EINTR', message: 'the process i
 const HOSTS_ONLY = new Resolver({ routes: new Routes() });
 
 export interface WasmProcessOptions {
+  atRoot?: AtRoot | undefined;
   perCallNonblock?: boolean;
   ignored?: number;
 
@@ -1041,6 +1046,7 @@ export class WasmProcess {
       file,
       argv,
       ...named,
+      ...(req.rootVersion !== undefined && { rootVersion: req.rootVersion }),
       env,
       cwd,
       ...moved,
@@ -1242,7 +1248,7 @@ export class WasmProcess {
       if (cancelled?.aborted) scope.abort();
       cancelled?.addEventListener('abort', forward, { once: true });
       if (block) this.blocks.set(scope.signal, block);
-      const result = await this.dispatch(current, scope.signal, preparedSpawn).finally(() => {
+      const result = await this.dispatchBound(current, scope.signal, preparedSpawn).finally(() => {
         cancelled?.removeEventListener('abort', forward);
         this.waiting.delete(scope.signal);
       });
@@ -1270,6 +1276,25 @@ export class WasmProcess {
     this.dying = true;
     this.interrupt.abort();
     this.wake?.();
+  }
+
+  private dispatchBound(
+    req: WasmSyscall,
+    cancelled: AbortSignal,
+    preparedSpawn?: () => Promise<number>
+  ): Promise<SyncFsResult> {
+    if (req.rootVersion === undefined) return this.dispatch(req, cancelled, preparedSpawn);
+    const atRoot = this.options.atRoot;
+    if (!atRoot) return Promise.resolve({ ok: false, errno: 'ENOENT', message: 'no proc root' });
+    return atRoot(req.rootVersion, (release) => {
+      const block = this.blocks.get(cancelled);
+      this.blocks.set(cancelled, () => {
+        release();
+        block?.();
+      });
+      if (req.op === 'proc-spawn') release();
+      return this.dispatch(req, cancelled, preparedSpawn);
+    }).catch(toErrno);
   }
 
   private async dispatch(
@@ -3061,6 +3086,8 @@ export class WasmProcess {
         if (!(await this.options.kill?.(req.pid === 0 ? -this.pgid() : req.pid, req.sig))) {
           throw new KernelError('ESRCH');
         }
+        return { ok: true, kind: 'void' };
+      case 'root-check':
         return { ok: true, kind: 'void' };
       case 'proc-list':
         return {

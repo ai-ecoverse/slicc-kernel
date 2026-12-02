@@ -18,6 +18,7 @@ import {
   retimable,
   writable,
 } from '../fs/dac.ts';
+import { detachedError } from '../fs/detached-inode.ts';
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { chownAs, ownerOf } from '../fs/owners.ts';
 import { checkPathAccess } from '../fs/path-access.ts';
@@ -172,6 +173,17 @@ function ownerFor(entry: SyncFsTokenEntry, mode?: number): NewOwner | undefined 
   const cred = entry.cred?.();
   if (!cred) return undefined;
   return ownerOf(cred, mode === undefined ? undefined : mode & ~(entry.umask?.() ?? 0o022));
+}
+
+function createOwner(entry: SyncFsTokenEntry, req: SyncFsRequest): NewOwner {
+  const mode = (req.mode ?? 0o666) & 0o7777;
+  const owner = ownerFor(entry, mode) ?? {
+    uid: 0,
+    gid: 0,
+    mode: mode & ~(entry.umask?.() ?? 0o022),
+  };
+  if (req.op === 'mkfifo') return { ...owner, fifo: true };
+  return req.exclusive === false ? { ...owner, plainCreate: true } : owner;
 }
 
 function writeOwner(entry: SyncFsTokenEntry, req: SyncFsRequest): NewOwner | undefined {
@@ -331,13 +343,7 @@ async function run(
       return copyOp(entry, path, req);
     case 'mkfifo':
     case 'create': {
-      const mode = (req.mode ?? 0o666) & 0o7777;
-      const owner = ownerFor(entry, mode) ?? {
-        uid: 0,
-        gid: 0,
-        mode: mode & ~(entry.umask?.() ?? 0o022),
-      };
-      await createExclusive(fs, path, req.op === 'mkfifo' ? { ...owner, fifo: true } : owner);
+      await createExclusive(fs, path, createOwner(entry, req));
       if (req.op === 'create' && req.opening) entry.created?.add(path);
       entry.fresh?.(path);
       return done;
@@ -630,8 +636,33 @@ async function resizeAccess(entry: SyncFsTokenEntry, path: string, handle: numbe
   return done;
 }
 
+function unsigned(value: unknown, max: number): boolean {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max;
+}
+
+function validDetached(req: SyncFsRequest): boolean {
+  const held = req.detached;
+  return (
+    req.op === 'access' &&
+    (held?.op === 'open' || held?.op === 'fchmod') &&
+    unsigned(held.inode?.uid, 0xfffffffe) &&
+    unsigned(held.inode?.gid, 0xfffffffe) &&
+    unsigned(held.inode?.mode, 0o177777) &&
+    typeof held.inode?.readonly === 'boolean' &&
+    unsigned(req.mode, 0xffffffff) &&
+    (held.op !== 'fchmod' || req.mode === 0)
+  );
+}
+
 async function accessOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
   const g = guardOf(entry);
+  if (req.detached) {
+    const { inode, op } = req.detached;
+    const error = detachedError(inode, req.mode ?? 0, op, g?.cred);
+    if (error === 'EROFS') throw syncError(error, path);
+    if (error && g) deny(g, op, path, error);
+    return done;
+  }
   if (req.accessPath !== undefined) {
     return json(
       g
@@ -979,6 +1010,8 @@ export async function dispatchSyncFs(
   const entry =
     original && viewer && original.cred ? { ...original, cred: () => viewer } : original;
   if (!entry) return { ok: false, errno: 'EACCES', message: 'sync-fs: unknown or revoked token' };
+  if (req.detached !== undefined && !validDetached(req))
+    return { ok: false, errno: 'EINVAL', message: 'invalid detached access request' };
   if (!validHandle(entry, req)) return { ok: false, errno: 'EBADF', message: req.path };
   if (req.handle !== undefined && req.op !== 'access') {
     const path = entry.heldAt?.(req.handle);

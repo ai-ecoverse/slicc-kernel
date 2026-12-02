@@ -569,7 +569,7 @@ function readOnlyCreate(
   if (exists && flags & O_EXCL) throw new EmError(EM.EXIST);
   if (!exists) {
     try {
-      if (fs.create) fs.create(path, mode, false);
+      if (fs.create) fs.create(path, mode, false, (flags & O_EXCL) !== 0);
       else fs.writeFile(path, new Uint8Array(0));
     } catch (err) {
       if ((err as { code?: unknown }).code !== 'EEXIST' || flags & O_EXCL) throw err;

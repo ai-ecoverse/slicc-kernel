@@ -20,6 +20,10 @@ export function jspiAvailable(): boolean {
 
 const AsyncFunction = (async () => {}).constructor;
 
+export function maySuspend(value: unknown): boolean {
+  return value instanceof AsyncFunction;
+}
+
 const waiters = new WeakMap<ArrayBufferLike, AsyncWaiter>();
 
 interface Sleeper {
@@ -102,12 +106,11 @@ export function suspendingImports(imports: WebAssembly.Imports): WebAssembly.Imp
   for (const [ns, table] of Object.entries(imports)) {
     const wrapped: WebAssembly.ModuleImports = {};
     for (const [name, value] of Object.entries(table)) {
-      wrapped[name] =
-        value instanceof AsyncFunction
-          ? (new Suspending(value as (...args: never[]) => unknown) as WebAssembly.ImportValue)
-          : typeof value === 'function'
-            ? (checked(`${ns}.${name}`, value as (...args: unknown[]) => unknown) as Function)
-            : value;
+      wrapped[name] = maySuspend(value)
+        ? (new Suspending(value as (...args: never[]) => unknown) as WebAssembly.ImportValue)
+        : typeof value === 'function'
+          ? (checked(`${ns}.${name}`, value as (...args: unknown[]) => unknown) as Function)
+          : value;
     }
     out[ns] = wrapped;
   }

@@ -1,6 +1,7 @@
 export const DRIVER_PROTOCOL: readonly [number, number] = [1, 4];
 
 export interface DriverCapabilities {
+  deferredCreate?: boolean;
   readonly?: boolean;
   symlinks?: boolean;
   links?: boolean;
@@ -68,6 +69,7 @@ export type DriverCall =
       create: boolean;
       truncate: boolean;
       exclusive: boolean;
+      newEntry?: true;
       ifMatch?: string;
     } & DriverOwner)
   | { op: 'read'; fh: number; offset: number; size: number }

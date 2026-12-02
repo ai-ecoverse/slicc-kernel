@@ -1,6 +1,7 @@
 import { renameWait } from '../../fs/changes.ts';
-import { detachedInode, reopenError } from '../../fs/detached-inode.ts';
+import { detachedInode } from '../../fs/detached-inode.ts';
 import { heldDirectoryPath } from '../../fs/dev-removal.ts';
+import { MAX_LINKS } from '../../fs/limits.ts';
 import { linkedWatch } from '../../fs/ranged.ts';
 import { parentOf } from '../../fs/walk.ts';
 import type { Cred } from '../../kernel/cred.ts';
@@ -15,6 +16,7 @@ import {
 import type { HeldCwd, HeldCwdReply } from '../../kernel/held-cwd.ts';
 import type { FdInfo, WasmSyscall } from '../../kernel/process.ts';
 import {
+  checkDetachedAccess,
   HOLD_CREATED,
   HOLD_READ,
   HOLD_WRITE,
@@ -1050,29 +1052,36 @@ export class WasiFds {
   ) => string | undefined;
   magic?: (path: string) => boolean;
 
-  private joined(joined: string, kind: SearchKind | undefined, follow: boolean): string {
-    const cwd = joined.includes('/cwd/')
-      ? /^(.*?\/proc\/(?:self|[1-9]\d*)\/cwd)\/(.+)$/s.exec(joined)
-      : null;
-    if (cwd?.[1] && cwd[2]?.split('/').some((part) => part !== '' && part !== '.')) {
-      const parent = cwd[1].split('/').includes('..')
-        ? physical(this.fs, cwd[1], false, kind)
-        : normalize(cwd[1]);
-      const target = this.routedCwd?.(parent) ?? this.fs.escape?.(parent);
-      if (target) {
-        if (cwd[2].split('/').includes('..'))
-          return physicalFrom(
-            this.fs,
-            target.split('/').filter(Boolean),
-            cwd[2],
-            true,
-            kind,
-            this.magic,
-            follow ? 'create' : 'entry'
-          );
-        joined = `${target}/${cwd[2]}`;
-      }
-    }
+  private procSuffix(joined: string, kind: SearchKind | undefined, follow: boolean): string {
+    if (!joined.includes('/cwd/') && !joined.includes('/root/')) return joined;
+    const dir = /^(.*?\/proc\/(?:self|[1-9]\d*)\/(?:cwd|root))\/(.+)$/s.exec(joined);
+    const prefix = dir?.[1],
+      suffix = dir?.[2];
+    if (!prefix || !suffix?.split('/').some((p) => p && p !== '.')) return joined;
+    const budget = { hops: 0 };
+    const parent = prefix.split('/').includes('..')
+      ? physical(this.fs, prefix, false, kind, undefined, 'entry', budget)
+      : normalize(prefix);
+    const target = this.routedCwd?.(parent) ?? this.fs.escape?.(parent);
+    if (!target) return joined;
+    if (parent.endsWith('/root')) {
+      budget.hops += parent === '/proc/self/root' ? 2 : 1;
+      if (budget.hops > MAX_LINKS) throw new WasiError('ELOOP');
+    } else if (!suffix.split('/').includes('..')) return target + '/' + suffix;
+    return physicalFrom(
+      this.fs,
+      target.split('/').filter(Boolean),
+      suffix,
+      true,
+      kind,
+      this.magic,
+      follow ? 'create' : 'entry',
+      budget
+    );
+  }
+
+  private joined(path: string, kind: SearchKind | undefined, follow: boolean): string {
+    const joined = this.procSuffix(path, kind, follow);
     const child = this.aliasChild(joined, kind);
     if (child && this.descendAlias) {
       const resolved = this.descendAlias(child.path, child.suffix, kind, follow);
@@ -1314,9 +1323,14 @@ export class WasiFds {
   }
 
   detachedFile(source: LocalFile, flags: number): number {
-    const cred = this.fs.owners ? (this.kernel.call({ op: 'proc-cred' }) as Cred) : undefined;
-    const error = reopenError(detachedInode(source.buffer.bound), flags, cred);
-    if (error) throw new WasiError(error);
+    checkDetachedAccess(
+      this.fs,
+      source.path,
+      detachedInode(source.buffer.bound),
+      'open',
+      flags,
+      () => this.kernel.call({ op: 'proc-cred' }) as Cred
+    );
     if (flags & 0o1000) source.buffer.truncate(0);
     const access = flags & 3;
     const file = new LocalFile(
@@ -1533,8 +1547,8 @@ export class WasiFds {
 
   private made: { st: SyncFsBridgeStat; seen: number | undefined } | undefined;
 
-  private creating(path: string, mode?: number): void {
-    const st = this.fs.create?.(path, mode, true);
+  private creating(path: string, mode?: number, exclusive = true): void {
+    const st = this.fs.create?.(path, mode, true, exclusive);
     this.made = st ? { st, seen: st.seen } : undefined;
     this.created = true;
   }
@@ -1557,7 +1571,7 @@ export class WasiFds {
       return true;
     }
     try {
-      this.creating(path, mode);
+      this.creating(path, mode, (oflags & OFLAGS.EXCL) !== 0);
       return true;
     } catch (err) {
       if (oflags & OFLAGS.EXCL || (err as { code?: string }).code !== 'EEXIST') throw err;

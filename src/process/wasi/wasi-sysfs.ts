@@ -47,7 +47,7 @@ export function sysfsBridge<T extends SyncFsPosixBridge>(
     readFile: (p: string) => (inSys(p) ? tree().read(p) : fs.readFile(p)),
     stat: (p: string) => (inSys(p) ? tree().stat(p) : fs.stat(p)),
     lstat: (p: string) => (inSys(p) ? tree().stat(p, false) : fs.lstat(p)),
-    readlink: (p: string) => (inSys(p) ? tree().readlink(p) : fs.readlink(p)),
+    readlink: (p: string, follow) => (inSys(p) ? tree().readlink(p) : fs.readlink(p, follow)),
     exists: (p: string) => (inSys(p) ? tree().exists(p) : fs.exists(p)),
     readdir: (p: string) => {
       if (inSys(p)) return tree().readdir(p);

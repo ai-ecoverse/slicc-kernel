@@ -11,6 +11,7 @@ import {
 } from '../../realm/sync-sab-bridge.ts';
 import { publishMemory, SAB_HEADER_I32 } from '../../realm/sync-sab-wire.ts';
 import { SyscallError } from '../kernel-streams.ts';
+import { ProcRootWalk } from '../proc-root-walk.ts';
 import { identify, kernelSys, signalMasks } from '../process-runtime.ts';
 import { SignalGate } from '../process-signals.ts';
 import type { WasiForkFd } from '../wasi/wasi-fds.ts';
@@ -344,7 +345,8 @@ export async function runEmscriptenProcess(
       timer: (which) => rt.timer(which),
     }
   );
-  const transport = gate.transport();
+  const rootWalk = new ProcRootWalk(gate.transport());
+  const transport = rootWalk.transport;
   const sys = kernelSys(transport);
   const call = (req: WasmSyscall): unknown => {
     const r: SyncFsResult = transport.call(req, Number.POSITIVE_INFINITY, req.op);
@@ -366,7 +368,7 @@ export async function runEmscriptenProcess(
     kernel: { sys, call },
     fs: ptsBridge(
       sysfsBridge(
-        procfsBridge(cachingBridge(raw), procTree(call, id.pid)),
+        procfsBridge(cachingBridge(raw), procTree(call, id.pid), undefined, rootWalk),
         () => call({ op: 'fd-dev-nodes' }) as DeviceNodeInfo[]
       ),
       call
@@ -403,6 +405,8 @@ export async function runEmscriptenProcess(
   rt.ctx = ctx;
   const { module } = init.program;
   const imports = buildImports(ctx, rt, module);
+  imports.env = rootWalk.imports(imports.env!);
+  imports.wasi_snapshot_preview1 = rootWalk.imports(imports.wasi_snapshot_preview1!);
   const spec = init.program.memory;
   const imported = createImportedMemory(spec);
   if (spec && imported) (imports[spec.module] ??= {})[spec.name] = imported;

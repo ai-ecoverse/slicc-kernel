@@ -1,5 +1,6 @@
 import {
   type BinfmtLine,
+  directoryIdentity,
   fileIdentity,
   type MountLine,
   mayTrace,
@@ -42,6 +43,7 @@ type Node =
       kind: 'link';
       target: string;
       denied?: boolean;
+      version?: number;
       id?: string;
       dead?: true;
       stat?: SyncFsBridgeStat;
@@ -125,6 +127,7 @@ export class ProcTree {
       return { kind: 'dir', names: () => this.pidNames(Number(top), Boolean(ownFds)) };
     if (leaf === 'exe') return this.exe(Number(top));
     if (leaf === 'cwd') return this.cwd(Number(top));
+    if (leaf === 'root') return this.root(Number(top));
     if (!PID_NAMES.includes(leaf)) return undefined;
     return {
       kind: 'file',
@@ -143,9 +146,19 @@ export class ProcTree {
       ...PID_NAMES,
       ...(info?.exe === undefined ? [] : ['exe']),
       ...(info?.cwd ? ['cwd'] : []),
+      ...(info?.root ? ['root'] : []),
       ...(fd ? ['fd'] : []),
       'task',
     ];
+  }
+
+  private root(pid: number): Node | undefined {
+    const info = this.info(pid);
+    if (!info?.root) return undefined;
+    const viewer = this.ownInfo();
+    return 'denied' in info.root || !viewer || !mayTrace(viewer, info)
+      ? { kind: 'link', target: '/', denied: true }
+      : { kind: 'link', target: '/', ...info.root };
   }
 
   private cwd(pid: number): Node | undefined {
@@ -268,12 +281,18 @@ export class ProcTree {
     return this.escapeTo(path)?.target;
   }
 
-  escapeTo(path: string): { target: string; id?: string } | undefined {
+  escapeTo(path: string): { target: string; id?: string; version?: number } | undefined {
     const node = this.node(this.parts(path, true));
     if (node?.kind !== 'link' || !node.target.startsWith('/')) return undefined;
     if (node.denied) throw syncError('EACCES', path);
     if (node.dead) throw syncError('ENOENT', path);
-    return node.id === undefined ? { target: node.target } : { target: node.target, id: node.id };
+    return node.id === undefined
+      ? { target: node.target }
+      : {
+          target: node.target,
+          id: node.id,
+          ...(node.version !== undefined && { version: node.version }),
+        };
   }
 
   linkTo(path: string): { target: string; id: string } | undefined {
@@ -462,15 +481,23 @@ function same(fs: SyncFsPosixBridge, path: string, id: string): boolean {
     if (GONE.has((err as { code?: string } | null)?.code ?? '')) return false;
     throw err;
   }
-  if (id.startsWith('dir:')) return st.isDirectory && id === `dir:${st.dev ?? 0}:${st.ino}`;
+  if (id.startsWith('dir:')) return id === directoryIdentity(st);
   if (id.startsWith('fid:')) return st.fid !== undefined && id.startsWith(`fid:${st.fid}:`);
   const now = fileIdentity(st.ino, st.mtimeMs);
   return now === undefined || now === id;
 }
 
-function current(fs: SyncFsPosixBridge, tree: ProcTree, q: string): string | undefined {
+type RootWalk = import('../proc-root-walk.ts').ProcRootWalk;
+
+function current(
+  fs: SyncFsPosixBridge,
+  tree: ProcTree,
+  q: string,
+  walk?: RootWalk
+): string | undefined {
   const to = tree.escapeTo(q);
   if (!to || to.id === undefined) return to?.target;
+  if (to.version !== undefined && !walk?.bind(to.version)) throw syncError('ENOENT', q);
   if (!same(fs, to.target, to.id)) throw syncError('ENOENT', q);
   return to.target;
 }
@@ -503,7 +530,8 @@ function routing(
   fs: SyncFsPosixBridge,
   tree: ProcTree,
   toProc: (path: string, follow: boolean) => string | undefined,
-  shadowing: () => boolean
+  shadowing: () => boolean,
+  walk?: RootWalk
 ) {
   return <R>(
     p: string,
@@ -518,7 +546,7 @@ function routing(
         const st = tree.retired(q);
         if (st) return retired(st);
       }
-      const target = outside ? current(fs, tree, q) : undefined;
+      const target = outside ? current(fs, tree, q, walk) : undefined;
       return target === undefined ? inner(q) : (outside as (t: string) => R)(target);
     };
     if (inProc(p)) return proc(p);
@@ -537,14 +565,34 @@ function routing(
   };
 }
 
+function linkReaders(
+  fs: SyncFsPosixBridge,
+  tree: ProcTree,
+  via: ReturnType<typeof routing>,
+  walk?: RootWalk
+) {
+  const readlink = (p: string, follow = false) =>
+    via(
+      p,
+      (q) =>
+        follow && q.endsWith('/root')
+          ? (current(fs, tree, q, walk) ?? tree.readlink(q))
+          : shownLink(fs, tree, q),
+      () => fs.readlink(p, follow),
+      false
+    );
+  return { readlink };
+}
+
 export function procfsBridge<T extends SyncFsPosixBridge>(
   fs: T,
   tree: ProcTree,
-  state = { snapshots: new Map<number, Uint8Array>(), last: 0, shadowing: physicalProc(fs) }
+  state = { snapshots: new Map<number, Uint8Array>(), last: 0, shadowing: physicalProc(fs) },
+  walk?: RootWalk
 ): T {
   const toProc = (path: string, follow: boolean) => procPath(fs, path, follow);
   const { shadowing } = state;
-  const via = routing(fs, tree, toProc, shadowing);
+  const via = routing(fs, tree, toProc, shadowing, walk);
   const readOnly = guard(toProc, shadowing);
   const { snapshots } = state;
   const snapshot = (q: string): number => {
@@ -558,9 +606,10 @@ export function procfsBridge<T extends SyncFsPosixBridge>(
   };
   const over: Partial<SyncFsPosixBridge> = {
     ...(fs.fromDirectory && {
-      fromDirectory: (route, target) => procfsBridge(fs.fromDirectory!(route, target), tree, state),
+      fromDirectory: (route, target) =>
+        procfsBridge(fs.fromDirectory!(route, target), tree, state, walk),
     }),
-    ...(fs.unscoped && { unscoped: () => procfsBridge(fs.unscoped!(), tree, state) }),
+    ...(fs.unscoped && { unscoped: () => procfsBridge(fs.unscoped!(), tree, state, walk) }),
     readFile: (p: string) =>
       via(
         p,
@@ -618,13 +667,7 @@ export function procfsBridge<T extends SyncFsPosixBridge>(
       const late = probe();
       return typeof late === 'string' && tree.exists(late);
     },
-    readlink: (p: string) =>
-      via(
-        p,
-        (q) => shownLink(fs, tree, q),
-        () => fs.readlink(p),
-        false
-      ),
+    ...linkReaders(fs, tree, via, walk),
     readdirStat: (p: string) =>
       via(
         p,
@@ -679,7 +722,7 @@ export function procfsBridge<T extends SyncFsPosixBridge>(
       return via(p, snapshot, () => fs.hold?.(p, held, open, undefined, want, seen) ?? late(p));
     },
     kept: (handle: number) => snapshots.has(handle) || fs.kept?.(handle) === true,
-    escape: (p: string) => (inProc(p) ? current(fs, tree, p) : undefined),
+    escape: (p: string) => (inProc(p) ? current(fs, tree, p, walk) : undefined),
     pinned: (handle: number) => {
       const bytes = snapshots.get(handle);
       return bytes ? frozen(bytes) : (fs.pinned?.(handle) ?? fs);
