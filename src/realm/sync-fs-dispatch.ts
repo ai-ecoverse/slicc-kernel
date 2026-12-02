@@ -623,6 +623,24 @@ async function resizeAccess(entry: SyncFsTokenEntry, path: string, handle: numbe
   return done;
 }
 
+function unsigned(value: unknown, max: number): boolean {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max;
+}
+
+function validDetached(req: SyncFsRequest): boolean {
+  const held = req.detached;
+  return (
+    req.op === 'access' &&
+    (held?.op === 'open' || held?.op === 'fchmod') &&
+    unsigned(held.inode?.uid, 0xfffffffe) &&
+    unsigned(held.inode?.gid, 0xfffffffe) &&
+    unsigned(held.inode?.mode, 0o177777) &&
+    typeof held.inode?.readonly === 'boolean' &&
+    unsigned(req.mode, 0xffffffff) &&
+    (held.op !== 'fchmod' || req.mode === 0)
+  );
+}
+
 async function accessOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
   const g = guardOf(entry);
   if (req.detached) {
@@ -979,6 +997,8 @@ export async function dispatchSyncFs(
   const entry =
     original && viewer && original.cred ? { ...original, cred: () => viewer } : original;
   if (!entry) return { ok: false, errno: 'EACCES', message: 'sync-fs: unknown or revoked token' };
+  if (req.detached !== undefined && !validDetached(req))
+    return { ok: false, errno: 'EINVAL', message: 'invalid detached access request' };
   if (!validHandle(entry, req)) return { ok: false, errno: 'EBADF', message: req.path };
   if (req.handle !== undefined && req.op !== 'access') {
     const path = entry.heldAt?.(req.handle);
