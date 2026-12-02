@@ -1,4 +1,5 @@
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
+import { STATUS_FLAGS } from '../kernel/fd-table.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
 import type { MountLine } from '../kernel/proc-info.ts';
 import { type LiveFsNode, type LiveLinkFs, linkLive, liveNodePath } from '../realm/live-vfs-fs.ts';
@@ -6,7 +7,12 @@ import { withWriteHold } from '../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../version.ts';
 import { signed64 } from './emscripten/i64.ts';
 import { descriptorPath } from './fd-path.ts';
-import type { ProcessFs, ProcessStream, ProcessSys } from './kernel-streams.ts';
+import {
+  O_NONBLOCK,
+  type ProcessFs,
+  type ProcessStream,
+  type ProcessSys,
+} from './kernel-streams.ts';
 import { type LockDeps, recordLock } from './process-locks.ts';
 import { type PtyKernel, ptyIoctl } from './process-pty.ts';
 import { wasiErrno } from './wasi-errno.ts';
@@ -18,6 +24,7 @@ const F_DUPFD = 0;
 const F_GETFD = 1;
 const F_SETFD = 2;
 const F_GETFL = 3;
+const F_SETFL = 4;
 const F_DUPFD_CLOEXEC = 1030;
 
 type CloexecStream = Pick<ProcessStream, 'sliccCloexec'>;
@@ -65,6 +72,11 @@ export interface GlueSyscalls {
   accept4?: GlueSyscall;
 
   ioctl?: GlueSyscall;
+  fdatasync?: GlueSyscall;
+  getdents?: GlueSyscall;
+  poll?: GlueSyscall;
+  blockingPoll?: GlueSyscall;
+  finishPoll?: GlueSyscall;
 
   setitimer?: GlueSyscall;
 }
@@ -74,7 +86,9 @@ export interface CloexecDeps {
 
   heap(): Int32Array | undefined;
 
+  status?: Pick<ProcessSys, 'statusFlags' | 'setStatusFlags'>;
   pty?: PtyKernel;
+  finishPoll?: GlueSyscall;
 
   timer?: { arm(ms: number): void };
 
@@ -109,6 +123,35 @@ function pathFcntl(fcntl: GlueSyscall, deps: CloexecDeps): GlueSyscall {
     !PATH_FCNTL.has(cmd) && pathOnly(deps, fd) ? -EBADF : fcntl(fd, cmd, ...rest);
 }
 
+function statusFcntl(
+  fcntl: GlueSyscall,
+  deps: CloexecDeps,
+  fd: number,
+  cmd: number,
+  varargs: number
+): number {
+  const stream = deps.fs()?.getStream(fd);
+  const kfd = stream?.sliccKernelFd;
+  try {
+    if (cmd === F_SETFL) {
+      const arg = deps.heap()?.[varargs >> 2];
+      if (!stream) return -EBADF;
+      if (arg === undefined) return -wasiErrno('EINVAL');
+      if (kfd !== undefined) deps.status?.setStatusFlags?.(kfd, arg & STATUS_FLAGS);
+      stream.flags = (stream.flags & ~STATUS_FLAGS) | (arg & STATUS_FLAGS);
+      return 0;
+    }
+    if (stream && kfd !== undefined && deps.status?.statusFlags)
+      return (
+        (stream.flags & ~(STATUS_FLAGS | O_CLOEXEC)) | (deps.status.statusFlags(kfd) & STATUS_FLAGS)
+      );
+    const result = fcntl(fd, cmd, varargs);
+    return cmd === F_GETFL && result >= 0 ? result & ~O_CLOEXEC : result;
+  } catch (e) {
+    return -errnoOf(e);
+  }
+}
+
 function cloexecFcntl(fcntl: GlueSyscall, deps: CloexecDeps): GlueSyscall {
   const mark = marker(deps);
   return (fd, cmd, varargs) => {
@@ -117,10 +160,7 @@ function cloexecFcntl(fcntl: GlueSyscall, deps: CloexecDeps): GlueSyscall {
       if (copy >= 0) mark(copy, true);
       return copy;
     }
-    if (cmd === F_GETFL) {
-      const flags = fcntl(fd, cmd, varargs);
-      return flags < 0 ? flags : flags & ~O_CLOEXEC;
-    }
+    if (cmd === F_GETFL || cmd === F_SETFL) return statusFcntl(fcntl, deps, fd, cmd, varargs);
     if (cmd !== F_GETFD && cmd !== F_SETFD) return fcntl(fd, cmd, varargs);
     const stream = deps.fs()?.getStream(fd);
     if (!stream) return -wasiErrno('EBADF');
@@ -137,9 +177,14 @@ function cloexecPipe2(pipe2: GlueSyscall, deps: CloexecDeps): GlueSyscall {
   return (fdPtr, flags) => {
     const r = pipe2(fdPtr, flags & ~O_CLOEXEC);
     const heap = deps.heap();
-    if (r === 0 && flags & O_CLOEXEC && heap) {
-      mark(heap[fdPtr >> 2] as number, true);
-      mark(heap[(fdPtr >> 2) + 1] as number, true);
+    if (r === 0 && heap) {
+      for (const fd of [heap[fdPtr >> 2], heap[(fdPtr >> 2) + 1]]) {
+        if (flags & O_CLOEXEC) mark(fd, true);
+        if (flags & O_NONBLOCK) {
+          const kfd = deps.fs()?.getStream(fd)?.sliccKernelFd;
+          if (kfd !== undefined) deps.status?.setStatusFlags?.(kfd, O_NONBLOCK);
+        }
+      }
     }
     return r;
   };
@@ -169,7 +214,7 @@ function cloexecByFlag(syscall: GlueSyscall, flagArg: number, deps: CloexecDeps)
   };
 }
 
-type SyscallName = keyof GlueSyscalls;
+type SyscallName = Exclude<keyof GlueSyscalls, 'finishPoll'>;
 
 const IMPORT_NAMES: Readonly<Record<SyscallName, string>> = {
   fcntl: '__syscall_fcntl64',
@@ -178,6 +223,10 @@ const IMPORT_NAMES: Readonly<Record<SyscallName, string>> = {
   socket: '__syscall_socket',
   accept4: '__syscall_accept4',
   ioctl: '__syscall_ioctl',
+  fdatasync: '__syscall_fdatasync',
+  getdents: '__syscall_getdents64',
+  poll: '_poll_js',
+  blockingPoll: 'slicc_poll_js',
   setitimer: '_setitimer_js',
 };
 
@@ -197,8 +246,45 @@ function wrapperFactories(
     dup3: (f) => cloexecByFlag(quietTarget(f, deps), 2, deps),
     socket: (f) => cloexecByFlag(f, 1, deps),
     accept4: (f) => cloexecByFlag(f, 3, deps),
+    fdatasync: (f) => pathless(f, deps),
+    getdents: (f) => pathless(f, deps),
+    poll: (f) => checkedPoll(f, deps),
+    blockingPoll: (f) => checkedPoll(f, deps),
     ioctl: (f) =>
       pathless(pty ? ptyIoctl(f, { fs: deps.fs, heap: deps.heap, kernel: pty }) : f, deps),
+  };
+}
+
+function checkedPoll(original: GlueSyscall, deps: CloexecDeps): GlueSyscall {
+  return (ptr, n, timeout, ...rest) => {
+    const heap = deps.heap();
+    const fs = deps.fs();
+    if (!fs || !heap || (rest[0] && !deps.finishPoll)) return original(ptr, n, timeout, ...rest);
+    const view = new DataView(heap.buffer);
+    const invalid: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const at = ptr + 8 * i;
+      const fd = view.getInt32(at, true);
+      if (fd < 0) continue;
+      const stream = fs.getStream(fd);
+      if (!stream || stream.flags & O_PATH) invalid.push(i);
+    }
+    if (!invalid.length) return original(ptr, n, timeout, ...rest);
+    const saved = invalid.map((i) => view.getInt32(ptr + i * 8, true));
+    for (const i of invalid) view.setInt32(ptr + i * 8, -1, true);
+    try {
+      const ready = original(ptr, n, 0, 0, 0);
+      if (ready < 0) return ready;
+      for (const i of invalid) view.setInt16(ptr + i * 8 + 6, 0x20, true);
+      const count = ready + invalid.length;
+      if (!rest[0]) return count;
+      deps.finishPoll!(rest[0], rest[1], count);
+      return 0;
+    } finally {
+      invalid.forEach((i, k) => {
+        view.setInt32(ptr + i * 8, saved[k] as number, true);
+      });
+    }
   };
 }
 
@@ -226,7 +312,9 @@ export function wrapCloexecSyscalls(
   deps: CloexecDeps
 ): void {
   if (!glue) return;
-  const factories = wrapperFactories(deps);
+  const factories = wrapperFactories(
+    glue.finishPoll ? { ...deps, finishPoll: glue.finishPoll } : deps
+  );
   const seen = new Set<object>();
   for (const namespace of Object.values(imports)) {
     if (!namespace || typeof namespace !== 'object' || seen.has(namespace)) continue;
@@ -506,7 +594,9 @@ export function noFollowUtimes(
     'utimensat',
     { utimensat: glue },
     (utimensat) => (dirfd, path, times, flags) => {
-      const Fs = fs() as (UtimeFs & TouchFs) | undefined;
+      const api = fs();
+      if (!path && (api?.getStream(dirfd)?.flags ?? 0) & O_PATH) return -EBADF;
+      const Fs = api as (UtimeFs & TouchFs) | undefined;
       const on = touching(times, memory());
       const { utime, lookupPath, ErrnoError } = Fs ?? {};
       if (!Fs || !(flags & AT_SYMLINK_NOFOLLOW) || !utime || !lookupPath || !ErrnoError) {
@@ -948,6 +1038,45 @@ function linkStdio(Fs: ProcessFs): void {
   }
 }
 
+function reopenDetached(fs: ProcessFs, original: ProcessStream, flags: number): ProcessStream {
+  if (flags & 0o200000) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
+  if (
+    (flags & (O_ACCMODE | O_PATH | O_TRUNC)) !== 0 ||
+    (original.flags & O_ACCMODE) === O_WRONLY ||
+    original.flags & O_PATH
+  )
+    throw new fs.ErrnoError(wasiErrno('EACCES'));
+  const copy = fs.dupStream(original, -1);
+  copy.shared = { ...original.shared };
+  copy.flags = flags & ~(O_CREAT | O_CLOEXEC);
+  copy.position = 0;
+  copy.ungotten = [];
+  copy.error = false;
+  setCloseOnExec(copy, !!(flags & O_CLOEXEC));
+  return copy;
+}
+
+function reopenLive(
+  Fs: ProcessFs,
+  stream: ProcessStream,
+  path: string,
+  flags: number,
+  mode: number | undefined,
+  open: ProcessFs['open']
+): ProcessStream | undefined {
+  const node = stream.node as unknown as LiveFsNode;
+  if (stream.sliccKernelFile || !node.live || !Fs.isFile(node.mode)) return undefined;
+  if (flags & O_CREAT && flags & O_EXCL) throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+  if (flags & 0o400000) {
+    if (flags & O_PATH) return open(path, flags, mode);
+    throw new Fs.ErrnoError(wasiErrno('ELOOP'));
+  }
+  if (node.live.orphan) return reopenDetached(Fs, stream, flags);
+  if (Fs.lookupPath?.(liveNodePath(node), { follow: true }).node !== node)
+    throw new Fs.ErrnoError(wasiErrno('ESTALE'));
+  return open(liveNodePath(node), flags & ~O_CREAT, mode);
+}
+
 export function useDevFd(
   Fs: ProcessFs,
   reopen?: (stream: ProcessStream, flags: number) => ProcessStream | undefined
@@ -976,6 +1105,17 @@ export function useDevFd(
     const fd = fdOf(path);
     if (fd === undefined) return open(path, flags, mode);
     const stream = target(fd);
+    if (typeof flags === 'number') {
+      const fresh = reopenLive(Fs, stream, path, flags, mode, open);
+      if (fresh) return fresh;
+    }
+    if (stream.sliccKernelFile && typeof flags === 'number') {
+      if (flags & O_CREAT && flags & O_EXCL) throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+      if (flags & 0o400000) {
+        if (flags & O_PATH) return open(path, flags, mode);
+        throw new Fs.ErrnoError(wasiErrno('ELOOP'));
+      }
+    }
     const copy = reopen?.(stream, flags) ?? Fs.dupStream(stream, -1);
     setCloseOnExec(copy, typeof flags === 'number' && (flags & O_CLOEXEC) !== 0);
     return copy;
@@ -1332,18 +1472,85 @@ interface PathPair {
   to: Snapshot | null;
 }
 
+type PairLookup = 'parent' | boolean;
+
+function pairPath(fs: ProcessFs, name: string, fd: number): string | undefined {
+  if (!name || name.startsWith('/') || fd === AT_FDCWD) return name;
+  try {
+    const stream = fs.getStream(fd);
+    return stream?.path && fs.isDir(stream.node.mode) ? `${stream.path}/${name}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function devicePairError(
+  fs: ProcessFs,
+  from: string | undefined,
+  to: string | undefined,
+  lookup: PairLookup,
+  refused: number
+): number {
+  if (!from || !to || !fs.sliccSearchedPath) return refused;
+  let sourceFound = false;
+  try {
+    const source = fs.sliccSearchedPath(
+      from,
+      lookup === 'parent' ? { parent: true } : { follow: lookup }
+    );
+    sourceFound = true;
+    const destination = fs.sliccSearchedPath(to, { parent: true });
+    if (lookup !== 'parent' && to.endsWith('/')) {
+      fs.sliccSearchedPath(to, { follow: true });
+      return -wasiErrno('EEXIST');
+    }
+    if (
+      destination.mount &&
+      !destination.live &&
+      source.mount &&
+      (source.live || source.mount !== destination.mount)
+    )
+      return -wasiErrno('EXDEV');
+  } catch (err) {
+    const n = (err as { errno?: number } | null)?.errno;
+    if (
+      n === wasiErrno('EACCES') ||
+      n === wasiErrno('ENAMETOOLONG') ||
+      (sourceFound && (n === wasiErrno('ENOENT') || n === wasiErrno('ENOTDIR')))
+    )
+      return -n;
+  }
+  return refused;
+}
+
 function checkedPair(
   fs: ProcessFs & CreationFs,
   heap: WebAssembly.Memory,
+  sourceFd: number,
   src: number,
+  dirfd: number,
   dst: number,
-  dirfd: number
+  lookup: PairLookup
 ): PathPair | number {
   const from = capturePath(fs, heap, src);
   if (typeof from === 'number') return from;
   const to = capturePath(fs, heap, dst);
   if (typeof to === 'number') return to;
   const refused = to ? refusedCreation(fs, dirfd, to.name, 'entry') : 0;
+  if (
+    refused &&
+    from &&
+    to &&
+    (refused === -wasiErrno('EPERM') || refused === -wasiErrno('EACCES'))
+  ) {
+    return devicePairError(
+      fs,
+      pairPath(fs, from.name, sourceFd),
+      pairPath(fs, to.name, dirfd),
+      lookup,
+      refused
+    );
+  }
   return refused || { from, to };
 }
 
@@ -1361,14 +1568,14 @@ export function kernelLink(
       const heap = memory();
       if (!Fs) return own(olddirfd, oldpath, newdirfd, newpath, flags);
       if (!heap || (!Fs.lookupPath && !legacy)) return -wasiErrno('ENOTSUP');
-      const pair = checkedPair(Fs, heap, oldpath, newpath, newdirfd);
+      const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
+      const pair = checkedPair(Fs, heap, olddirfd, oldpath, newdirfd, newpath, follow);
       if (typeof pair === 'number') return pair;
       const { from: a, to: b } = pair;
       if (!a && !b) return own(olddirfd, 0, newdirfd, 0, flags);
       const at = (dirfd: number, name: string) =>
         name.startsWith('/') ? name : `${baseOf(Fs, dirfd)}/${name}`;
       try {
-        const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
         if (
           a &&
           b &&
@@ -1487,7 +1694,16 @@ function renameCreations(
       if (!Fs) return own(...args);
       if (!heap) return -wasiErrno('ENOTSUP');
       const fd = dest === 1 ? AT_FDCWD : (args[dest - 1] as number);
-      const pair = checkedPair(Fs, heap, args[source] as number, args[dest] as number, fd);
+      const sourceFd = source === 0 ? AT_FDCWD : (args[source - 1] as number);
+      const pair = checkedPair(
+        Fs,
+        heap,
+        sourceFd,
+        args[source] as number,
+        fd,
+        args[dest] as number,
+        'parent'
+      );
       if (typeof pair === 'number') return pair;
       return once(Fs, stack, heap, [pair.from, pair.to], (copies) => {
         const sent: PathArg[] = [...args];

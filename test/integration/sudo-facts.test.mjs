@@ -209,13 +209,27 @@ test('a rule without Stdin matches whatever the input, and sudo -l shows Stdin n
   assert.equal((await cone('sudo -n true')).status, 0);
   assert.equal((await cone('sudo -n true x')).status, 1);
   const listed = (await cone('sudo -l')).stdout;
-  assert.match(listed, /^ {4}\(root\) CWD=\/home\/cone NOPASSWD: \/usr\/bin\/printf %s any$/m);
   assert.match(
     listed,
-    /^ {4}\(root\) CWD=\/home\/cone STDIN=none NOPASSWD: \/usr\/bin\/printf %s quiet$/m
+    /^ {4}\(root\) CWD=\/home\/cone SHA256=none NOPASSWD: \/usr\/bin\/printf %s any$/m
+  );
+  assert.match(
+    listed,
+    /^ {4}\(root\) CWD=\/home\/cone STDIN=none SHA256=none NOPASSWD: \/usr\/bin\/printf %s quiet$/m
   );
   assert.match(listed, /^ {4}\(root\) STDIN=none NOPASSWD: \/usr\/bin\/seq$/m);
   assert.match(listed, /^ {4}\(root\) STDIN=none NOPASSWD: \/usr\/bin\/true ""$/m);
   assert.doesNotMatch(listed, /echo/);
   assert.equal(asked.length, 0);
+});
+
+test('root-only facts check the directories before .. even when the displayed key is root-owned', async (t) => {
+  const { cone, last } = await boot(t);
+  await cone('sudo true /home/cone/../../etc/passwd /etc/absent/../group /etc/../etc/hosts');
+  assert.deepEqual(last().rootOnly, {
+    '/home/cone': false,
+    '/etc/passwd': false,
+    '/etc/group': false,
+    '/etc/hosts': true,
+  });
 });

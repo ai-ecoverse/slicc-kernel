@@ -1,14 +1,20 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 int __syscall_fchmod(int fd, int mode);
+int __syscall_getdents64(int fd, void *buffer, size_t count);
+int __syscall_fdatasync(int fd);
 
 static int failures;
 
@@ -91,9 +97,141 @@ static void guarded(const char *path, mode_t mode) {
   row(name, !close(fd));
 }
 
+static int inherited(void) {
+  char bytes[8];
+  row("exec flags", fcntl(40, F_GETFL) == O_PATH);
+  row("child bytes", pread(41, bytes, sizeof bytes, 0) == sizeof bytes && !memcmp(bytes, "buffered", sizeof bytes));
+  int again = open("/proc/self/fd/40", O_RDONLY);
+  row("child reopen", again >= 0 && read(again, bytes, sizeof bytes) == sizeof bytes && !memcmp(bytes, "buffered", sizeof bytes) && !close(again));
+  return failures;
+}
+
+static void contracts(void) {
+  int rw = open("contract", O_CREAT | O_EXCL | O_RDWR, 0600);
+  if (rw < 0 || write(rw, "buffered", 8) != 8 || close(rw)) { row("setup", 0); return; }
+  int reader = open("contract", O_RDONLY);
+  int writer = open("contract", O_WRONLY);
+  char bytes[512];
+  row("read-only", refused(write(reader, "x", 1)) && refused(pwrite(reader, "x", 1, 0)));
+  row("write-only", refused(read(writer, bytes, 1)) && refused(pread(writer, bytes, 1, 0)));
+  row("setfl access", !fcntl(reader, F_SETFL, O_RDWR | O_NONBLOCK) &&
+      (fcntl(reader, F_GETFL) & (O_ACCMODE | O_NONBLOCK)) == O_NONBLOCK);
+  row("clear setfl", !fcntl(reader, F_SETFL, 0) && !(fcntl(reader, F_GETFL) & O_NONBLOCK));
+  close(reader);
+  close(writer);
+  int path = open("contract", O_PATH);
+  int dir = open(".", O_PATH | O_DIRECTORY);
+  row("getdents", __syscall_getdents64(dir, bytes, sizeof bytes) == -EBADF);
+  row("fdatasync", __syscall_fdatasync(path) == -EBADF);
+  row("futimens", refused(futimens(path, NULL)));
+  struct pollfd p = {.fd = path, .events = POLLIN | POLLOUT};
+  row("poll", poll(&p, 1, 0) == 1 && p.revents == POLLNVAL);
+  struct pollfd mixed[] = {{dir, 0, 0}, {-1, POLLIN, 0}, {rw = open("contract", O_RDONLY), POLLIN, 0}};
+  row("mixed poll", rw >= 0 && poll(mixed, 3, -1) == 2 && mixed[0].revents == POLLNVAL && !mixed[1].revents && (mixed[2].revents & POLLIN));
+  close(rw);
+  char alias[64];
+  snprintf(alias, sizeof alias, "/proc/self/fd/%d", path);
+  int first = open(alias, O_RDONLY), second = open(alias, O_RDONLY);
+  row("reopen", first >= 0 && second >= 0 && read(first, bytes, 1) == 1 && bytes[0] == 'b' &&
+      read(second, bytes, 1) == 1 && bytes[0] == 'b');
+  if (first >= 0) close(first);
+  if (second >= 0) close(second);
+  close(path);
+  close(dir);
+}
+
+static int independent(int source, const char *alias);
+
+static int inherited_deleted(void) {
+  int held = fcntl(0, F_GETFL) >= 0 && lseek(0, 4, SEEK_SET) == 4;
+  row("child stdin", held && independent(0, "/dev/stdin"));
+  return failures;
+}
+
+static void spawning(void) {
+  int fd = open("parent", O_CREAT | O_RDWR | O_EXCL, 0600);
+  int path = open("parent", O_PATH);
+  if (path < 0 || dup2(path, 40) != 40 || dup2(fd, 41) != 41 || write(fd, "buffered", 8) != 8) { row("setup", 0); return; }
+  char *args[] = {"pathfd", "inherited", NULL};
+  int status;
+  pid_t child;
+  row("spawn", !posix_spawn(&child, "/usr/bin/pathfd", NULL, NULL, args, environ) && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+  close(40); close(41); close(path); close(fd);
+}
+
+static int independent(int source, const char *alias) {
+  char bytes[8];
+  int a = open(alias, O_RDONLY), b = open(alias, O_RDONLY);
+  int ok = a >= 0 && b >= 0 && read(a, bytes, 2) == 2 && !memcmp(bytes, "or", 2) &&
+      read(b, bytes, 3) == 3 && !memcmp(bytes, "ori", 3) &&
+      read(a, bytes, 2) == 2 && !memcmp(bytes, "ig", 2) && lseek(source, 0, SEEK_CUR) == 4;
+  if (a >= 0) close(a);
+  if (b >= 0) close(b);
+  return ok;
+}
+
+static void deleted(void) {
+  int made = open("deleted", O_CREAT | O_EXCL | O_RDWR, 0600);
+  if (made < 0 || write(made, "original", 8) != 8 || close(made)) { row("setup", 0); return; }
+  int source = open("deleted", O_RDONLY);
+  if (source < 0 || lseek(source, 4, SEEK_SET) != 4 || unlink("deleted")) { row("unlink", 0); return; }
+  made = open("deleted", O_CREAT | O_EXCL | O_WRONLY, 0600);
+  if (made < 0 || write(made, "replaced", 8) != 8 || close(made)) { row("replacement", 0); return; }
+  char alias[64];
+  snprintf(alias, sizeof alias, "/dev/fd/%d", source);
+  row("dev fd", independent(source, alias));
+  snprintf(alias, sizeof alias, "/proc/self/fd/%d", source);
+  row("proc fd", independent(source, alias));
+  row("stdin", dup2(source, STDIN_FILENO) == STDIN_FILENO && independent(source, "/dev/stdin"));
+  int keeper = open(alias, O_RDONLY);
+  char *args[] = {"pathfd", "inherited-deleted", NULL};
+  int status;
+  pid_t child;
+  row("spawn deleted", !posix_spawn(&child, "/usr/bin/pathfd", NULL, NULL, args, environ) && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+  close(source);
+  close(STDIN_FILENO);
+  char bytes[8];
+  row("last hold", keeper >= 0 && read(keeper, bytes, sizeof bytes) == sizeof bytes && !memcmp(bytes, "original", sizeof bytes) && !close(keeper));
+}
+
+static long count_calls(void) {
+  char digits[64] = {0};
+  int fd = open("/proc/sys/kernel/slicc_fs_calls", O_RDONLY);
+  if (fd < 0 || read(fd, digits, sizeof digits - 1) < 1 || close(fd)) return -1;
+  return strtol(digits, NULL, 10);
+}
+
+static void trips(const char *what, int count) {
+  int opens = !strcmp(what, "open"), writes = !strcmp(what, "write");
+  int first = open("trips", writes ? O_WRONLY : O_RDONLY);
+  int second = !strcmp(what, "two") ? open("trips", O_RDONLY) : first;
+  if (first < 0 || second < 0) { row("setup", 0); return; }
+  long start = count_calls();
+  for (int i = 0; i < count; i++) {
+    char byte = 'a';
+    if (opens) {
+      int fd = open("trips", O_RDONLY);
+      if (fd < 0 || close(fd)) { row("open", 0); return; }
+    } else if (writes ? pwrite(first, &byte, 1, 1+i) != 1 : pread(i % 2 ? first : second, &byte, 1, 1+i) != 1) {
+      row("io", 0); return;
+    }
+  }
+  if (first != second) close(second);
+  close(first);
+  long end = count_calls();
+  if (start < 0 || end < start) row("counter", 0);
+  else printf("%ld\n", end-start);
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) return 2;
-  if (!strcmp(argv[1], "calls")) calls();
+  if (!strcmp(argv[1], "inherited")) return inherited();
+  if (!strcmp(argv[1], "inherited-deleted")) return inherited_deleted();
+  if (argc == 4 && !strcmp(argv[1], "trips")) trips(argv[2], atoi(argv[3]));
+  else if (!strcmp(argv[1], "spawn")) spawning();
+  else if (!strcmp(argv[1], "contracts")) contracts();
+  else if (!strcmp(argv[1], "deleted")) deleted();
+  else if (!strcmp(argv[1], "calls")) calls();
   else if (!strcmp(argv[1], "guarded")) {
     guarded("/srv/open", 0644);
     guarded("/srv/private", 0600);

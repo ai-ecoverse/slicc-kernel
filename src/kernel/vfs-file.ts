@@ -1200,6 +1200,16 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
         ? nodes.adopt(opts.path, opts.contents, opts.dirty === true, writable, opts.id)
         : nodes.open(opts.path, opts.pin, writable, opts.id, opts.ino);
 
+  return description(node, opts.orphan ? undefined : nodes, opts, readable, writable);
+}
+
+function description(
+  node: VfsNode,
+  nodes: VfsNodes | undefined,
+  opts: VfsFileOptions,
+  readable: boolean,
+  writable: boolean
+): OpenFile {
   let openError: { err: unknown } | undefined;
   const atOpen = (op: () => Promise<void>): void => {
     void node.serial(op).catch((err: unknown) => {
@@ -1222,8 +1232,14 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
       return op();
     });
 
-  return new OpenFile({
+  const open: OpenFile = new OpenFile({
     ...(opts.flags & PATH_ONLY ? { pathOnly: true } : {}),
+    reopen(write) {
+      if (!node.orphaned) return undefined;
+      if (write || !readable) throw new KernelError('EACCES');
+      if (nodes) node.opens++;
+      return description(node, nodes, { path: node.path, flags: 0, position: 0 }, true, false);
+    },
     read: readable
       ? (max) =>
           serial(async () => {
@@ -1235,7 +1251,7 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
     write: writable
       ? (bytes) =>
           serial(async () => {
-            if (opts.flags & O_APPEND) offset = await node.append(bytes);
+            if ((open.statusFlags ?? 0) & O_APPEND) offset = await node.append(bytes);
             else offset += await node.pwrite(bytes, offset);
             return bytes.length;
           })
@@ -1287,4 +1303,6 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
         }
       }),
   });
+  open.statusFlags = opts.flags;
+  return open;
 }

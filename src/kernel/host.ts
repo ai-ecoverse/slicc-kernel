@@ -38,7 +38,7 @@ import { type CpuTimes, ProcessClocks } from './cpu-clock.ts';
 import { type Cred, copyCred } from './cred.ts';
 import type { DeviceNodes } from './devices.ts';
 import type { EmbedderBroker } from './embedder.ts';
-import { type FdTable, kernelFdKind, type OpenFile } from './fd-table.ts';
+import { type FdTable, kernelFdKind, type OpenFile, PATH_ONLY, STATUS_FLAGS } from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
 import {
   type ChangeDirectory,
@@ -232,7 +232,14 @@ export function inheritedFds(fds: FdTable): InheritedFd[] {
     })
     .map((fd): InheritedFd => {
       const open = fds.get(fd);
-      const flags = fds.statusFlags(fd);
+      const access = open.file.pathOnly
+        ? PATH_ONLY
+        : !open.file.write
+          ? 0
+          : !open.file.read
+            ? 1
+            : 2;
+      const flags = access | ((fds.statusFlags(fd) ?? 0) & STATUS_FLAGS);
       const kind =
         open.file instanceof KernelSocket || isDatagram(open.file)
           ? 'socket'
@@ -243,7 +250,7 @@ export function inheritedFds(fds: FdTable): InheritedFd[] {
         kind,
         ...(meta && 'dir' in meta ? { dir: meta.dir } : {}),
         ...(kind === 'device' && meta && 'device' in meta ? { device: meta } : {}),
-        ...(flags !== undefined ? { flags } : {}),
+        flags,
         ...(fds.closesOnExec(fd) ? { cloexec: true } : {}),
         ...(kind === 'stream' ? { desc: descId(open) } : {}),
         ...(open.file.fifo ? { fifo: open.file.fifo } : {}),
@@ -575,6 +582,7 @@ function processOptions(
 ): WasmProcessOptions {
   return {
     ...inherited(opts),
+    perCallNonblock: opts.program.abi === 'js',
     ...(opts.owners ? { owners: true } : {}),
     ...(opts.sealed ? { sealed: opts.sealed } : {}),
     dlAllowed: opts.dlAllowed,

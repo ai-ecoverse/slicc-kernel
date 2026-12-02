@@ -1,9 +1,9 @@
-import { access, X_OK } from './fs/access.ts';
-import { storedSize } from './fs/limits.ts';
+import { access, permits, permOf, X_OK } from './fs/access.ts';
+import { MAX_LINKS, storedSize } from './fs/limits.ts';
 import { physicalPathAsync } from './fs/physical-path.ts';
 import type { FsStat, KernelFs, UsersMode } from './fs/types.ts';
-import { normalizePath } from './fs/types.ts';
-import { askedPath } from './fs/walk.ts';
+import { fsError, normalizePath } from './fs/types.ts';
+import { askedPath, joinName, parentOf } from './fs/walk.ts';
 import type { Cred } from './kernel/cred.ts';
 import { TICKET_ENV } from './kernel/exec-ticket.ts';
 import { tagFields } from './kernel/sealed.ts';
@@ -52,7 +52,6 @@ const RAN_ONCE = "sudo: ran once; this command line can't be recorded as always"
 const ROOT_ONLY_MAX = 64;
 const OPERANDS_MAX = 256;
 const PATH_MAX = 4096;
-const LINKS_MAX = 40;
 
 function heldBy(st: FsStat | undefined, uid: number): boolean {
   return !!st && (st.uid === 0 || st.uid === uid) && (st.isSymbolicLink || (st.mode & 0o022) === 0);
@@ -661,14 +660,28 @@ export class Sudo {
     }
   }
 
-  async trusted(path: string): Promise<boolean> {
-    const parts = normalizePath(path).split('/').filter(Boolean);
-    for (let n = 0; n <= parts.length; n++) {
-      const at = `/${parts.slice(0, n).join('/')}`;
-      const st = await this.o.fs.lstat(at).catch(() => undefined);
-      if (!st || st.isSymbolicLink || st.uid !== 0 || (st.mode & 0o022) !== 0) return false;
+  async trusted(path: string, allowMissing = false): Promise<boolean> {
+    const parts = path.split('/').filter(Boolean);
+    let at = '/';
+    for (let i = 0; ; i++) {
+      let st: FsStat;
+      try {
+        st = await this.o.fs.lstat(at);
+      } catch (err) {
+        return (
+          allowMissing &&
+          i > 0 &&
+          (err as { code?: string }).code === 'ENOENT' &&
+          !parts.slice(i).includes('..')
+        );
+      }
+      if (st.isSymbolicLink || st.uid !== 0 || (st.mode & 0o022) !== 0) return false;
+      const part = parts[i];
+      if (part === undefined) return true;
+      if (!st.isDirectory) return false;
+      if (part === '..') at = parentOf(at);
+      else if (part !== '.') at = joinName(at, part);
     }
-    return true;
   }
 
   async trustedThrough(
@@ -693,7 +706,7 @@ export class Sudo {
         done.push(part);
         continue;
       }
-      if (++hops > LINKS_MAX) return false;
+      if (++hops > MAX_LINKS) return false;
       const target = await fs.readlink(at);
       if (target.startsWith('/')) done.length = 0;
       queue.unshift(...target.split('/').filter(Boolean));
@@ -710,7 +723,7 @@ export class Sudo {
       for (const word of value === undefined ? [arg] : [arg, value]) {
         if (word === '' || word.length > PATH_MAX) continue;
         const raw = word.startsWith('/') ? word : `${cwd}/${word}`;
-        if (word.startsWith('/') || (await fs.lstat(normalizePath(raw)).catch(() => undefined))) {
+        if (word.startsWith('/') || (await this.operandExists(fs, raw))) {
           paths.push(raw);
         }
       }
@@ -720,33 +733,23 @@ export class Sudo {
       const known = Object.hasOwn(found, key);
       if (!known && Object.keys(found).length >= ROOT_ONLY_MAX) break;
       if (known && !found[key]) continue;
-      found[key] = !(await this.crossesLink(raw)) && (await this.trusted(await this.existing(key)));
+      found[key] = await this.trusted(raw, true);
     }
     return found;
   }
 
-  private async crossesLink(path: string): Promise<boolean> {
-    const parts: string[] = [];
-    for (const part of path.split('/')) {
-      if (part === '' || part === '.') continue;
-      if (part !== '..') {
-        parts.push(part);
-        continue;
-      }
-      const at = `/${parts.join('/')}`;
-      const st = parts.length > 0 ? await this.o.fs.lstat(at).catch(() => undefined) : undefined;
-      if (st?.isSymbolicLink) return true;
-      parts.pop();
+  private async operandExists(fs: KernelFs, raw: string): Promise<boolean> {
+    try {
+      const leaf = raw.slice(raw.lastIndexOf('/') + 1);
+      const path =
+        leaf === '..' || leaf === '.'
+          ? await physicalPathAsync(fs, raw, true)
+          : joinName(await physicalPathAsync(fs, parentOf(raw), true), leaf);
+      await fs.lstat(path);
+      return true;
+    } catch {
+      return false;
     }
-    return false;
-  }
-
-  private async existing(path: string): Promise<string> {
-    let at = normalizePath(path);
-    while (at !== '/' && !(await this.o.fs.lstat(at).catch(() => undefined))) {
-      at = at.slice(0, at.lastIndexOf('/')) || '/';
-    }
-    return at;
   }
 
   private async policyFile(path: string): Promise<PolicyFile> {
@@ -861,10 +864,16 @@ export class Sudo {
     return this.o.users.lookup(key);
   }
 
-  private async canonical(cwd: string): Promise<string | undefined> {
+  private async canonical(cwd: string, cred?: Readonly<Cred>): Promise<string | undefined> {
     const { fs } = this.o;
-    const path = normalizePath(cwd);
-    return fs.realpath ? fs.realpath(path, true).catch(() => undefined) : path;
+    try {
+      const path = cred
+        ? await this.searched(fs, cred, cwd)
+        : await physicalPathAsync(fs, cwd, true);
+      return (await fs.stat(path)).isDirectory ? path : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   async reachable(cred: Cred, cwd: string): Promise<boolean> {
@@ -933,28 +942,44 @@ export class Sudo {
     reads.resetSelection();
     const bound = await this.bound(path, '/', path, pid, reads);
     if (bound) return Object.keys(bound.hashes).length > 0;
-    return !(await this.trusted(await this.existing(path)));
+    return !(await this.trusted(path, true));
+  }
+
+  async searched(fs: KernelFs, cred: Readonly<Cred>, path: string): Promise<string> {
+    const lstat = async (at: string) => {
+      const st = await fs.lstat(at);
+      if (st.isDirectory && !permits(cred, permOf(st), X_OK)) throw fsError('EACCES', at);
+      return st;
+    };
+    await lstat('/');
+    return physicalPathAsync({ lstat, readlink: (at) => fs.readlink(at) }, path, true);
   }
 
   private async locate(
     word: string,
     cwd: string,
-    reads: SudoReads
-  ): Promise<{ path: string; asked: string } | undefined> {
+    reads: SudoReads,
+    target: Account
+  ): Promise<{ path: string; asked: string } | Failure | undefined> {
     const fs = this.o.planFs?.(reads) ?? this.o.fs;
     const candidates = word.includes('/')
       ? [askedPath(cwd, word)]
       : SECURE_PATH.split(':').map((dir) => `${dir}/${word}`);
+    const cred = credOf(target);
+    let denial: Failure | undefined;
     for (const asked of candidates) {
-      const path = asked.split('/').includes('..')
-        ? await physicalPathAsync(fs, asked, true).catch(() => undefined)
-        : asked;
-      if (path === undefined) continue;
-      const st = await fs.stat(path).catch(() => undefined);
-      if (!st?.isFile || (st.mode & 0o111) === 0) continue;
-      return { path: await this.real(path), asked };
+      try {
+        const path = await this.searched(fs, cred, asked);
+        const st = await fs.stat(path);
+        if (st.isFile && (st.mode & 0o111) !== 0) return { path, asked };
+      } catch (err) {
+        const code = (err as { code?: string }).code;
+        if (code === 'EACCES') denial = failed(code, `sudo: ${word}: Permission denied`);
+        else if (code === 'ELOOP')
+          return failed(code, `sudo: ${word}: Too many levels of symbolic links`);
+      }
     }
-    return undefined;
+    return denial;
   }
 
   async request(caller: SudoCaller, call: SudoCall, signal: AbortSignal): Promise<SudoResult> {
@@ -1038,7 +1063,8 @@ export class Sudo {
       );
     }
     const reads = this.reads();
-    const located = await this.locate(word, r.cwd, reads);
+    const located = await this.locate(word, r.cwd, reads, target);
+    if (located && 'error' in located) return located;
     if (!located) {
       const gone = await this.missingBacking(r.bound, r.path);
       return gone
@@ -1102,7 +1128,7 @@ export class Sudo {
     const { caller, self, target, parsed } = s;
     const { cred } = caller;
     const [word = '', ...args] = parsed.command;
-    const cwd = await this.canonical(call.cwd);
+    const cwd = await this.canonical(call.cwd, cred);
     if (cwd === undefined || !(await this.reachable(cred, cwd))) {
       return failed(
         'EACCES',
@@ -1110,7 +1136,8 @@ export class Sudo {
       );
     }
     const reads = this.reads();
-    const located = await this.locate(word, cwd, reads);
+    const located = await this.locate(word, cwd, reads, target);
+    if (located && 'error' in located) return located;
     const bound =
       located && (await this.bound(located.path, cwd, located.asked, caller.pid, reads));
     if (!located || !bound) return failed('ENOENT', `sudo: ${word}: command not found`);
@@ -1154,7 +1181,7 @@ export class Sudo {
         ...proof,
       });
       if ('error' in answer) return answer;
-      if ((await this.canonical(call.cwd)) !== cwd || !(await this.reachable(cred, cwd))) {
+      if ((await this.canonical(call.cwd, cred)) !== cwd || !(await this.reachable(cred, cwd))) {
         return failed('EACCES', `sudo: ${call.cwd} changed while the request waited`);
       }
       const moved = await this.moved(bound);
@@ -1198,7 +1225,9 @@ export class Sudo {
       return DONE;
     }
     if (parsed.nonInteractive) return failed('EPERM', 'sudo: a password is required');
-    const cwd = (await this.canonical(dir)) ?? normalizePath(dir);
+    const cwd = await this.canonical(dir, s.caller.cred);
+    if (cwd === undefined)
+      return failed('EACCES', `sudo: cannot run in ${dir}: it isn't a directory you can enter`);
     return this.pendingFor(s.caller.cred.ruid, async () => {
       const answer = await this.ask(s, { argv: [], path: '', cwd, bound: {}, validate: true });
       if ('error' in answer) return answer;
