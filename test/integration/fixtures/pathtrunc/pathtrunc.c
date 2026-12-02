@@ -23,12 +23,42 @@ static int rights(const char *path) {
   return 0;
 }
 
+static int record_lock(const char *mode, const char *path) {
+  int fd = open(path, O_RDWR);
+  if (fd < 0) return 1;
+  struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+  if (!strcmp(mode, "query-lock")) {
+    if (fcntl(fd, F_GETLK, &lock)) return 1;
+    if (lock.l_type == F_UNLCK) puts("unlocked");
+    else printf("%s lock pid=%d\n", lock.l_type == F_WRLCK ? "write" : "read", (int)lock.l_pid);
+    return 0;
+  }
+  if (fcntl(fd, F_SETLK, &lock)) return 1;
+  if (!strcmp(mode, "truncate-full")) {
+    while (dup(fd) >= 0) {}
+    if (errno != EMFILE) return 1;
+  }
+  if (truncate(path, 0)) {
+    perror("truncate");
+    return 1;
+  }
+  puts("truncated");
+  struct stat st;
+  while (stat("/tmp/release", &st)) {
+    if (errno != ENOENT) return 1;
+    usleep(20000);
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
   if (argc < 3) {
     fprintf(stderr, "usage: pathtrunc LENGTH PATH...\n");
     return 2;
   }
+  if (!strcmp(argv[1], "query-lock") || !strcmp(argv[1], "truncate-locked") || !strcmp(argv[1], "truncate-full"))
+    return record_lock(argv[1], argv[2]);
   if (!strcmp(argv[1], "rights")) return rights(argv[2]);
   if (!strcmp(argv[1], "readonly")) {
     int fd = open(argv[2], O_CREAT | O_EXCL | O_RDWR, 0600);
