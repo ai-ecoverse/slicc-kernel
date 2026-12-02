@@ -38,6 +38,25 @@ for (const users of ['off', 'enforce']) {
   });
 }
 
+test('kernel Emscripten rename protects the source and destination mount roots behind a linked parent', async (t) => {
+  const k = await createNodeKernel({ emscripten: 'kernel', users: 'enforce' });
+  t.after(() => k.terminate());
+  for (const pkg of ['wasm-coreutils', 'wasm-bash']) await install(k, pkg);
+  for (const file of ['package.json', 'bin/slashcalls', 'bin/slashcalls.wasm'])
+    await k.writeFile(
+      '/node_modules/slashcalls/' + file,
+      await readFile(new URL('fixtures/slashcalls/' + file, import.meta.url))
+    );
+  assert.equal((await k.run(['bash', '-ec', 'mkdir /tmp/empty && ln -s / /r'])).status, 0);
+  const rename = (a, b) => k.run(['slashcalls', 'rename-entry', a, b]);
+  assert.equal((await rename('/r/tmp', '/x')).status, 10);
+  assert.equal((await rename('/tmp/empty', '/r/tmp')).status, 10);
+  assert.equal(
+    (await k.run(['bash', '-ec', 'test -d /tmp && test -d /tmp/empty && test ! -e /x'])).status,
+    0
+  );
+});
+
 test('a mount target cannot be removed while its driver is attaching', {
   timeout: 60000,
 }, async (t) => {
@@ -50,10 +69,11 @@ test('a mount target cannot be removed while its driver is attaching', {
   );
   await k.writeFile(
     '/node_modules/remove/main.mjs',
-    `export default async ctx=>{try {await ctx.fs.rm(ctx.argv[1]);await ctx.write(1,'removed')} catch(e){await ctx.write(1,e.code)}}`
+    `export default async ctx=>{try {if(ctx.argv[2])await ctx.fs.rename(ctx.argv[1],ctx.argv[2]);else await ctx.fs.rm(ctx.argv[1]);await ctx.write(1,'changed')} catch(e){await ctx.write(1,e.code)}}`
   );
   assert.equal((await k.run(['mkdir', '-p', '/tree/disk'])).status, 0);
   assert.equal((await k.run(['ln', '-s', '/tree', '/tree-link'])).status, 0);
+  assert.equal((await k.run(['mkdir', '/empty'])).status, 0);
   const entered = Promise.withResolvers(),
     resume = Promise.withResolvers();
   const handlers = {
@@ -65,7 +85,7 @@ test('a mount target cannot be removed while its driver is attaching', {
     readdir: async () => [],
   };
   const mounting = k.mount(
-    inProcessMount({ type: 'delayed', source: 'none', target: '/tree/disk' }, { handlers })
+    inProcessMount({ type: 'delayed', source: 'none', target: '/tree-link/disk' }, { handlers })
   );
   try {
     await entered.promise;
@@ -78,12 +98,58 @@ test('a mount target cannot be removed while its driver is attaching', {
       const r = await k.run(['remove', path]);
       assert.deepEqual(r, { status: 0, stdout: 'EBUSY', stderr: '' }, path);
     }
+    for (const [from, to] of [
+      ['/tree-link/disk', '/moved-disk'],
+      ['/tree', '/moved-tree'],
+      ['/empty', '/tree-link/disk'],
+    ]) {
+      const r = await k.run(['remove', from, to]);
+      assert.deepEqual(r, { status: 0, stdout: 'EBUSY', stderr: '' }, from + ' -> ' + to);
+    }
   } finally {
     resume.resolve();
     await mounting;
   }
-  await k.umount('/tree/disk');
+  assert.equal((await k.run(['ln', '-s', '/', '/r'])).status, 0);
+  assert.deepEqual(await k.run(['remove', '/r/tree']), { status: 0, stdout: 'EBUSY', stderr: '' });
+  for (const [from, to] of [
+    ['/tree', '/moved-tree'],
+    ['/tree-link/disk', '/moved-disk'],
+    ['/empty', '/r/tree'],
+  ]) {
+    assert.deepEqual(await k.run(['remove', from, to]), { status: 0, stdout: 'EBUSY', stderr: '' });
+  }
+  assert.ok((await k.mounts()).some((entry) => entry.target === '/tree/disk'));
+  await k.umount('/tree-link/disk');
   assert.equal((await k.run(['rmdir', '/tree/disk'])).status, 0);
+});
+
+test('recursive JS removal through a linked parent removes ordinary siblings but preserves the mount', async (t) => {
+  const k = await createNodeKernel();
+  t.after(() => k.terminate());
+  await install(k, 'wasm-coreutils');
+  await k.writeFile('/tree/branch/disk/underlying', 'kept');
+  await k.writeFile('/tree/branch/sibling/data', 'remove me');
+  await k.writeFile('/other/marker', 'kept');
+  assert.equal((await k.run(['ln', '-s', '/other', '/tree/branch/other'])).status, 0);
+  assert.equal((await k.run(['ln', '-s', '/tree', '/link'])).status, 0);
+  await k.mount({ type: 'tmpfs', source: 'none', target: '/tree/branch/disk' });
+  await k.writeFile(
+    '/node_modules/rmtree/package.json',
+    JSON.stringify({ slicc: { commands: { rmtree: { abi: 'js', module: 'main.mjs' } } } })
+  );
+  await k.writeFile(
+    '/node_modules/rmtree/main.mjs',
+    `export default async ctx=>{try{await ctx.fs.rm('/link/branch');await ctx.write(1,'removed')}catch(e){await ctx.write(1,e.code)}}`
+  );
+  const r = await k.run(['rmtree']);
+  assert.deepEqual(r, { status: 0, stdout: 'EBUSY', stderr: '' });
+  assert.equal((await k.run(['test', '!', '-e', '/tree/branch/sibling'])).status, 0);
+  assert.equal(new TextDecoder().decode(await k.readFile('/other/marker')), 'kept');
+  await k.writeFile('/tree/branch/disk/still-mounted', 'visible');
+  await k.umount('/tree/branch/disk');
+  assert.equal(new TextDecoder().decode(await k.readFile('/tree/branch/disk/underlying')), 'kept');
+  assert.equal((await k.run(['test', '!', '-e', '/tree/branch/disk/still-mounted'])).status, 0);
 });
 
 const WRITER = `export default async function main(ctx) {
