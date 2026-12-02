@@ -96,6 +96,8 @@ const PRIVATE_COPY = Symbol('private-copy');
 const PRIVATE_NATIVE = Symbol('private-native');
 const ACK_SAMPLES = 4096;
 const INTENT_POLL_MS = 5;
+const SOURCE_RETRY_MS = 250;
+const SOURCE_BACKOFF_MS = 1000;
 
 interface Inflight {
   paths: readonly string[];
@@ -218,7 +220,7 @@ function directoryTime(
 ): MetaEntry | undefined {
   return (entry?.timesAt ?? -1) >= ms
     ? entry
-    : { ...entry, path, mtimeMs: ms, mtimeFor: 0, ctimeMs: ms };
+    : { ...entry, path, mtimeMs: ms, mtimeFor: 0, ctimeMs: ms, timesAt: ms };
 }
 
 function vacatedAt(
@@ -1364,7 +1366,10 @@ export class OpfsFs implements KernelFs {
     const modified = file?.lastModified ?? 0;
     const kept =
       meta?.mtimeMs !== undefined && meta.mtimeFor === modified ? meta.mtimeMs : modified;
-    const mtime = touched ?? kept;
+    const superseded =
+      directory && touched !== undefined && meta?.timesAt !== undefined && meta.timesAt >= touched;
+    const pending = superseded ? undefined : touched;
+    const mtime = pending ?? kept;
     const socket = !directory && meta?.socket === true;
     const fifo = !directory && meta?.fifo === true;
     return {
@@ -1377,7 +1382,7 @@ export class OpfsFs implements KernelFs {
       mode: this.mode(path, directory, meta),
       mtime: new Date(mtime),
       atime: new Date(meta?.atimeMs ?? mtime),
-      ctime: new Date(Math.max(touched ?? meta?.ctimeMs ?? mtime, modified)),
+      ctime: new Date(Math.max(pending ?? meta?.ctimeMs ?? mtime, modified)),
       ino: meta?.ino ?? inodeOf(path),
       ...(meta?.fid !== undefined ? { fid: meta.fid } : {}),
       ...(this.ranged && !directory ? { ranged: true } : {}),
@@ -1910,6 +1915,7 @@ export class OpfsFs implements KernelFs {
   ) {
     const ino = await this.prepareDirectory(path, exclusive);
     const handle = await this.io(dir.getDirectoryHandle(name, { create: true }));
+    if (!exclusive) this.remember(path, handle, true);
     const fields = await this.newFields(path, owner, true);
     if (ino !== undefined && fields) {
       const parent = parentOf(path);
@@ -1930,7 +1936,6 @@ export class OpfsFs implements KernelFs {
         await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
       this.touch(Date.now(), parentOf(path), path);
     }
-    return handle;
   }
 
   async mkdir(
@@ -1962,8 +1967,7 @@ export class OpfsFs implements KernelFs {
     const made = resolvePath(parent.path, baseOf(path));
     this.forget(made);
     this.refuse(made);
-    const handle = await this.createDirectory(parent.handle, baseOf(path), made, owner);
-    this.remember(made, handle, true);
+    await this.createDirectory(parent.handle, baseOf(path), made, owner);
   }
 
   private async mkdirExcl(path: string, owner?: NewOwner): Promise<void> {
@@ -2861,8 +2865,9 @@ export class OpfsFs implements KernelFs {
     await this.cleanSource(intent, from, id);
   }
 
-  private async cleanSource(intent: string, from: string, id: number) {
+  private async cleanSource(intent: string, from: string, id: number, signal?: AbortSignal) {
     const remove = async () => {
+      if (signal?.aborted) return;
       const [current] = await this.meta.under(intent);
       if (current?.rename?.sourceCleanup === id) {
         const [reservation] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [from]);
@@ -2871,11 +2876,12 @@ export class OpfsFs implements KernelFs {
             const expected = current.rename.physicalSource;
             if (expected === undefined || (await this.sourceId(from)) === expected) {
               const [dir, name] = await this.parent(from);
-              await this.inDir(dir, (parent) =>
-                current.rename?.copiedEntries
-                  ? removeCopied(parent, name, current.rename.copiedEntries)
-                  : parent.removeEntry(name)
-              );
+              await this.inDir(dir, (parent) => {
+                signal?.throwIfAborted();
+                return current.rename?.copiedEntries
+                  ? removeCopied(parent, name, current.rename.copiedEntries, signal)
+                  : parent.removeEntry(name);
+              });
             }
           } catch (err) {
             if (!missing(err) && (err as { name?: string }).name !== 'NotFoundError') return;
@@ -2910,16 +2916,38 @@ export class OpfsFs implements KernelFs {
 
   private readonly hiddenBackups = new Set<string>();
   private readonly pendingSources = new Map<string, string>();
+  private readonly retryAfter = new Map<string, number>();
+
+  private async retrySource(intent: string, from: string, id: number): Promise<void> {
+    const now = performance.now();
+    if (now < (this.retryAfter.get(intent) ?? -Infinity)) return;
+    this.retryAfter.set(intent, Infinity);
+    const controller = new AbortController();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const timer = setTimeout(() => {
+      controller.abort();
+      resolve();
+    }, SOURCE_RETRY_MS);
+    const attempt = this.cleanSource(intent, from, id, controller.signal).finally(() => {
+      clearTimeout(timer);
+      if (this.pendingSources.has(intent))
+        this.retryAfter.set(intent, performance.now() + SOURCE_BACKOFF_MS);
+    });
+    await Promise.race([promise, attempt]);
+  }
 
   private syncSourceReservation(intent: string, from?: string): void {
     const path = from ?? this.pendingSources.get(intent);
-    if (from === undefined) this.pendingSources.delete(intent);
-    else this.pendingSources.set(intent, from);
+    if (from === undefined) {
+      this.pendingSources.delete(intent);
+      this.retryAfter.delete(intent);
+    } else this.pendingSources.set(intent, from);
     if (path) this.forget(path);
   }
 
   private async reservedOp(name: string, args: unknown[]): Promise<void> {
     const touched = name === 'symlink' ? args.slice(1, 2) : args.slice(0, PAIRED.has(name) ? 2 : 1);
+    let attempted = false;
     for (const [intent, source] of this.pendingSources) {
       const [entry] = await this.meta.under(intent);
       if (entry?.rename?.sourceCleanup === undefined) this.syncSourceReservation(intent);
@@ -2929,8 +2957,11 @@ export class OpfsFs implements KernelFs {
           const at = normalizePath(p as string);
           return within(at, source) || (REMOVALS.has(name) && (at === '/' || within(source, at)));
         })
-      )
-        throw fsError('EBUSY', source);
+      ) {
+        if (!attempted) await this.retrySource(intent, source, entry.rename.sourceCleanup);
+        attempted = true;
+        if (this.pendingSources.has(intent)) throw fsError('EBUSY', source);
+      }
     }
   }
 

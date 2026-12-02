@@ -48,6 +48,27 @@ test('a descriptor keeps writing to its file after a rename over its name fails 
 
 const fixture = new URL('./fixtures/ebindtest/', import.meta.url);
 
+test('kernel Emscripten preserves a held file when renaming through a linked directory', async (t) => {
+  const k = await createNodeKernel({ emscripten: 'kernel' });
+  t.after(() => k.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(k, name);
+  for (const file of ['package.json', 'bin/ebindtest', 'bin/ebindtest.wasm'])
+    await k.writeFile('/node_modules/ebindtest/' + file, await readFile(new URL(file, fixture)));
+  const setup = await k.run(['bash', '-ec', 'mkdir /real && ln -s /real /link']);
+  assert.equal(setup.status, 0, setup.stderr);
+  for (const source of ['/link', '/real']) {
+    const script =
+      'cd /real && printf old >held && printf NEW-BYTES >other && ebindtest /link/held ' +
+      source +
+      '/other ' +
+      source +
+      '/twin && cat /real/held';
+    const r = await k.run(['bash', '-ec', script]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, 'old old+w same\nNEW-BYTES');
+  }
+});
+
 test("an Emscripten program's open file stays bound to it when the program renames another file over its name, also on tmpfs and between two links of one file (#1394, #1410 review)", {
   timeout: 120_000,
 }, async (t) => {

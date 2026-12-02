@@ -213,6 +213,9 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     poll(fd) {
       return json(call({ op: 'fd-poll', fd }, `fd-poll ${fd}`)) as PollState;
     },
+    promoteDetached(req) {
+      return json(call(req, 'fd-detached-group')) as number[];
+    },
     openVfs(path, flags, position, opts) {
       return json(
         call(
@@ -274,8 +277,8 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     fdStat(fd) {
       return heldAttrs(json(call({ op: 'fd-vfs-stat', fd, full: true }, `fd-vfs-stat ${fd}`)));
     },
-    fdChmod(fd, mode) {
-      call({ op: 'fd-chmod', fd, mode }, `fd-chmod ${fd}`);
+    fdChmod(fd, mode, viaAlias) {
+      call({ op: 'fd-chmod', fd, mode, ...(viaAlias && { viaAlias }) }, `fd-chmod ${fd}`);
     },
     fdChown(fd, uid, gid) {
       const ids = { ...(uid !== undefined ? { uid } : {}), ...(gid !== undefined ? { gid } : {}) };

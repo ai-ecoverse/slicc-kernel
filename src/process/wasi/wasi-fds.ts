@@ -558,27 +558,51 @@ export class WasiFds {
   }
 
   promoteFiles(only?: FileBuffer): void {
-    const promoted = new Map<LocalFile, number>();
-
-    for (const [fd, e] of [...this.table]) {
-      if (e.type !== 'file' || (only && e.file.buffer !== only)) continue;
-      const first = promoted.get(e.file);
-      if (first !== undefined) {
-        this.kernel.call({ op: 'fd-promote', fd, share: first });
-      } else {
-        this.kernel.call(promoteRequest(fd, e.file));
-        promoted.set(e.file, fd);
-      }
-      this.table.set(fd, {
-        type: 'kernel',
-        kind: 'file',
-        nonblock: e.file.nonblock,
-        append: e.file.append,
-        path: e.file.path,
-        ino: this.inoOf(e.file.path),
-      });
+    const buffers = new Map<FileBuffer, Map<LocalFile, number[]>>();
+    for (const [fd, e] of this.table) {
+      if (e.type !== 'file' || (only && only !== e.file.buffer)) continue;
+      const group = buffers.get(e.file.buffer) ?? new Map<LocalFile, number[]>();
+      const slots = group.get(e.file) ?? [];
+      slots.push(fd);
+      group.set(e.file, slots);
+      buffers.set(e.file.buffer, group);
     }
-    for (const file of promoted.keys()) this.drop(file);
+    for (const [buffer, group] of buffers) this.promoteBuffer(buffer, group);
+  }
+
+  private promoteBuffer(buffer: FileBuffer, group: Map<LocalFile, number[]>): void {
+    const files = [...group];
+    const orphan = buffer.isOrphan() || files.some(([f]) => (f.readHold ?? buffer.handle ?? 0) < 0);
+    if (orphan)
+      this.kernel.call({
+        op: 'fd-detached-group',
+        path: files[0]![0].path,
+        orphan: detachedInode(buffer.bound),
+        contents: buffer.contents(),
+        descriptions: files.map(([f, slots]) => ({
+          flags: localFlags(f),
+          position: f.offset,
+          slots,
+        })),
+      });
+    for (const [f, slots] of files) {
+      const first = slots[0]!;
+      for (const fd of slots) {
+        if (!orphan)
+          this.kernel.call(
+            fd === first ? promoteRequest(fd, f) : { op: 'fd-promote', fd, share: first }
+          );
+        this.table.set(fd, {
+          type: 'kernel',
+          kind: 'file',
+          nonblock: f.nonblock,
+          append: f.append,
+          path: f.path,
+          ino: orphan ? f.ino : this.inoOf(f.path),
+        });
+      }
+      this.drop(f);
+    }
   }
 
   snapshot(): WasiForkFd[] {
@@ -842,6 +866,13 @@ export class WasiFds {
     if (st.ino !== undefined && b.bound?.ino !== undefined)
       return st.ino === b.bound.ino && st.dev === b.bound.dev;
     return (b.real ?? b.path) === real;
+  }
+
+  flushBuffered(path: string, st: SyncFsBridgeStat): boolean {
+    const buffer = this.buffers.get(path);
+    if (!buffer || !this.sameTarget(buffer, st, path)) return false;
+    buffer.flush();
+    return true;
   }
 
   flushPath(path: string): void {
@@ -1671,22 +1702,25 @@ function fileFlags(readable: boolean, writable: boolean, append: boolean): numbe
   return (writable ? (readable ? O_RDWR : O_WRONLY) : 0) | (append ? O_APPEND : 0);
 }
 
+function localFlags(f: LocalFile): number {
+  return fileFlags(f.readable, f.writable, f.append) | (f.nonblock ? O_NONBLOCK : 0);
+}
+
 function promoteRequest(fd: number, f: LocalFile): Extract<WasmSyscall, { op: 'fd-promote' }> {
+  const flags = localFlags(f);
   const handle = f.readHold ?? f.buffer.handle;
-  const orphan = f.buffer.isOrphan() || (handle ?? 0) < 0;
-  if (!orphan) f.buffer.flush();
+  f.buffer.flush();
   return {
     op: 'fd-promote',
     fd,
     path: f.path,
-    flags: fileFlags(f.readable, f.writable, f.append) | (f.nonblock ? O_NONBLOCK : 0),
+    flags,
     position: f.offset,
-    ...(orphan ? { orphan: detachedInode(f.buffer.bound), contents: f.buffer.contents() } : {}),
-    ...(!orphan && f.buffer.pin !== undefined
+    ...(f.buffer.pin !== undefined
       ? { pin: { version: f.buffer.pin, size: f.buffer.size() } }
       : {}),
 
-    ...(!orphan && handle !== undefined ? { handle } : {}),
+    ...(handle !== undefined ? { handle } : {}),
     ...(handle !== undefined && f.ino !== undefined ? { ino: f.ino } : {}),
   };
 }

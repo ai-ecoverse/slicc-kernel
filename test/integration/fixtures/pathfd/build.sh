@@ -11,9 +11,12 @@ if ! command -v emcc >/dev/null; then
 fi
 : "${HOMESCOOP_ROOT:?a homescoop checkout for the POSIX spawn shim}"
 name=pathfd
-emcc -O2 -c "$HOMESCOOP_ROOT/shims/slicc/slicc_spawn.c" -o "$work/spawn.o"
-emcc -O2 -Wall -Wextra -Werror "$here/$name.c" "$work/spawn.o" -o "$work/$name.js" \
+for shim in spawn fork exec; do
+  emcc -O2 -c "$HOMESCOOP_ROOT/shims/slicc/slicc_$shim.c" -o "$work/$shim.o"
+done
+emcc -O2 -Wall -Wextra -Werror "$here/$name.c" "$work/spawn.o" "$work/fork.o" "$work/exec.o" \
+    --js-library "$HOMESCOOP_ROOT/shims/slicc/slicc-fork.js" -sASYNCIFY -sASYNCIFY_STACK_SIZE=1048576 -o "$work/$name.js" \
     -sALLOW_MEMORY_GROWTH=1 -sFORCE_FILESYSTEM=1 -sINVOKE_RUN=0 -sEXIT_RUNTIME=1 \
-    -sEXPORTED_RUNTIME_METHODS=FS,callMain -sENVIRONMENT=web,worker,node
+    -sEXPORTED_RUNTIME_METHODS=FS,callMain,sliccRunMain,sliccForkChild -sENVIRONMENT=web,worker,node
 cp "$work/$name.js" "$here/bin/$name"
 cp "$work/$name.wasm" "$here/bin/$name.wasm"

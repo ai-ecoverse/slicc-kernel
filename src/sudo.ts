@@ -935,7 +935,7 @@ export class Sudo {
       {
         real: (at) => this.real(at),
         trusted: (at) => this.trustedThrough(at, undefined, fs),
-        trustedEnvPath: (at) => this.heldRoute(at, this.o.fs, { allowMissing: true }),
+        trustedEnvPath: (at) => this.heldRoute(at, fs, { allowMissing: true }),
         read: (at) => fs.readFileBuffer(at),
       },
       snapshots
