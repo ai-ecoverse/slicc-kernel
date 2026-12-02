@@ -723,6 +723,7 @@ export class OpfsFs implements KernelFs {
   ): Promise<Partial<MetaEntry> | undefined> {
     if (!owner) return undefined;
     if (!this.owners) {
+      if (directory) return undefined;
       const mode = owner.mode === undefined ? undefined : owner.mode & PERM_MASK;
       return mode !== undefined && mode !== (this.mode(path, directory, undefined) & PERM_MASK)
         ? { mode }
