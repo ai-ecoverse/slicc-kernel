@@ -1,13 +1,14 @@
 import { ROOT } from '../kernel/cred.ts';
 import {
   type BinfmtLine,
+  directoryIdentity,
   type MountLine,
   mayTrace,
   type ProcessInfo,
   type ProcessListing,
 } from '../kernel/proc-info.ts';
 import { libcSignalWord } from '../kernel/signals.ts';
-import { createParentRefreshCount } from '../realm/live-vfs-fs.ts';
+import { createParentRefreshCount, type LiveFsNode } from '../realm/live-vfs-fs.ts';
 import { OS_RELEASE, procVersion } from '../version.ts';
 import { mountTable } from './process-fds.ts';
 
@@ -368,6 +369,7 @@ interface DirStreamOps {
 }
 
 export interface ProcFs {
+  root?: Pick<LiveFsNode, 'live' | 'mount'>;
   sliccPid?: number;
   lookupPath?(path: string, opts?: { follow?: boolean }): { node: object };
   createNode?(parent: object, name: string, mode: number, rdev: number): object;
@@ -399,13 +401,29 @@ function withPidFiles(names: string[], extra: string[]): string[] {
   return [...new Set([...names, ...PID_FILES, ...extra])];
 }
 
-function exeNodes(
+function pidLinks(
   fresh: (parent: ProcNode, name: string, mode: number) => ProcNode,
   info: (target: number, own: boolean) => ProcessInfo | undefined,
   error: (errno?: number) => Error,
-  self: number
+  self: number,
+  fs: ProcFs
 ) {
   return {
+    rootLink: (parent: ProcNode, target: number, own = false): ProcNode => {
+      if (!info(target, own)?.root) throw error();
+      const link = fresh(parent, 'root', LINK_MODE);
+      link.node_ops.readlink = () => {
+        const of = info(target, own);
+        const viewer = info(self, true);
+        if (!of?.root) throw error();
+        if ('denied' in of.root || !viewer || !mayTrace(viewer, of)) throw error(EACCES);
+        const root = fs.root;
+        if (!root?.live || directoryIdentity(root.mount.opts.bridge.stat('/')) !== of.root.id)
+          throw error();
+        return '/';
+      };
+      return link;
+    },
     exeLink: (parent: ProcNode, target: number, own = false): ProcNode => {
       const of = info(target, own);
       const exe = of?.exe;
@@ -417,8 +435,10 @@ function exeNodes(
       };
       return link;
     },
-    hasExe: (target: number, own = false): string[] =>
-      info(target, own)?.exe === undefined ? [] : ['exe'],
+    names: (target: number, own = false): string[] => {
+      const of = info(target, own);
+      return [...(of?.exe === undefined ? [] : ['exe']), ...(of?.root ? ['root'] : [])];
+    },
   };
 }
 
@@ -501,16 +521,17 @@ export function useProcfs(Fs: ProcFs, sys: ProcSys, pid: number, memory = memory
     dir.node_ops.readdir = () => ['.', '..', ...sysNames(tree, sys)];
     return dir;
   };
-  const exe = exeNodes(fresh, (at, own) => find(procList().processes, at, own), error, pid);
-  const pidNames = (names: string[]) => withPidFiles(names, exe.hasExe(pid, true));
+  const links = pidLinks(fresh, (at, own) => find(procList().processes, at, own), error, pid, Fs);
+  const pidNames = (names: string[]) => withPidFiles(names, links.names(pid, true));
   const pidDir = (name: string, target: number): ProcNode => {
     const dir = fresh(proc, name, DIR_MODE);
     dir.node_ops.lookup = (parent, child) => {
-      if (child === 'exe') return exe.exeLink(parent, target);
+      if (child === 'exe') return links.exeLink(parent, target);
+      if (child === 'root') return links.rootLink(parent, target);
       if (!(PID_FILES as readonly string[]).includes(child)) throw error();
       return file(parent, child, pidContent(target, child as PidFile));
     };
-    dir.node_ops.readdir = () => ['.', '..', ...PID_FILES, ...exe.hasExe(target)];
+    dir.node_ops.readdir = () => ['.', '..', ...PID_FILES, ...links.names(target)];
     return dir;
   };
   const scans = new Map<ProcStream, Set<number>>();
@@ -594,7 +615,8 @@ export function useProcfs(Fs: ProcFs, sys: ProcSys, pid: number, memory = memory
   self.node_ops = {
     ...selfOps,
     lookup: (parent, name) => {
-      if (name === 'exe') return exe.exeLink(parent, pid, true);
+      if (name === 'exe') return links.exeLink(parent, pid, true);
+      if (name === 'root') return links.rootLink(parent, pid, true);
       if ((PID_FILES as readonly string[]).includes(name)) {
         return file(parent, name, pidContent(pid, name as PidFile, true));
       }

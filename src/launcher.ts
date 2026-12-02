@@ -159,6 +159,7 @@ import type { NetworkUplink } from './kernel/net/uplink.ts';
 import { PackageSwaps } from './kernel/package-swaps.ts';
 import {
   type BinfmtLine,
+  directoryIdentity,
   fileIdentity,
   type ProcessInfo,
   traceCredentials,
@@ -552,6 +553,32 @@ function exeIdOf(exeId: string | undefined): { exeId?: string } {
   return exeId === undefined ? {} : { exeId };
 }
 
+type InitialProcess = () => ProcessInfo;
+
+function initialInfo(pid: number, cred: Cred, rootId: string | undefined): ProcessInfo {
+  return {
+    pid,
+    tid: pid,
+    ppid: INIT_PID,
+    pgid: pid,
+    sid: pid,
+    cred,
+    ...(rootId && { root: { id: rootId } }),
+    argv: [],
+    tty: null,
+    started: 0,
+    state: 'S',
+    memory: 0,
+  };
+}
+
+function execNeedsWalk(path: string): boolean {
+  return (
+    path.split('/').includes('..') ||
+    /(?:^|\/)proc\/+(?:\.\/+)*(?:self|[1-9]\d*)\/+(?:\.\/+)*root\//.test(path)
+  );
+}
+
 function describe(req: StartRequest, tty: string | null) {
   const exe = {
     ...(req.exe === undefined ? {} : { exe: req.exe }),
@@ -660,6 +687,7 @@ interface StartRequest {
   cwdFrom?: number | undefined;
   directory?: ChildSpawnRequest['directory'];
   exactCwd?: true;
+  rootId?: string | undefined;
   cwdSlot?: number | undefined;
 }
 
@@ -1106,6 +1134,15 @@ export class Launcher {
   private readonly creds = new Map<number, () => Cred>();
   private readonly programs = new Map<number, string>();
   private readonly cwdPaths = new Map<number, string>();
+  private readonly processRoots = new Map<number, string>();
+  private rootIdentity: Promise<string | undefined> | undefined;
+
+  private heldRoot(): Promise<string | undefined> {
+    return (this.rootIdentity ??= this.base
+      .stat('/')
+      .then(directoryIdentity)
+      .catch(() => undefined));
+  }
   private readonly tags = new Map<number, readonly string[]>();
   private readonly sessions = new Map<number, EmbedderSession>();
   private readonly tagBases = new Map<number, number>();
@@ -2005,11 +2042,12 @@ export class Launcher {
     interp: string,
     cwd: string,
     reader?: Readonly<Cred>,
-    pid?: number
+    pid?: number,
+    initial?: InitialProcess
   ): Promise<ExecFile | undefined> {
     const guard = reader && this.execGuard(reader, pid ?? 0);
     try {
-      return await this.execFile(interp, cwd, guard, pid);
+      return await this.execFile(interp, cwd, guard, pid, initial);
     } catch (err) {
       const code = codeOf(err);
       if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
@@ -2027,6 +2065,7 @@ export class Launcher {
       argv0?: string | undefined;
       reads?: SudoReads | undefined;
       pid?: number | undefined;
+      initial?: InitialProcess | undefined;
     },
     command: Command | undefined,
     depth = 0
@@ -2044,7 +2083,7 @@ export class Launcher {
     if (!interp) return undefined;
     who.reads?.operandsFromEnd.set(passed.length - args.length, script);
     who.reads?.interpreters.push([script, ...words.words, String(words.kept.length)]);
-    const entry = await this.interpreterFile(interp, cwd, reader, who.pid);
+    const entry = await this.interpreterFile(interp, cwd, reader, who.pid, who.initial);
     if (!entry) return undefined;
     const { file: walked, parentHops } = entry;
     const found = await this.resolve(walked, interp, cwd, scope, who.reads, parentHops);
@@ -2058,7 +2097,7 @@ export class Launcher {
         walked,
         [interp, ...passed],
         cwd,
-        { scope, reader, reads: who.reads, pid: who.pid },
+        { scope, reader, reads: who.reads, pid: who.pid, initial: who.initial },
         next,
         depth + 1
       );
@@ -2104,8 +2143,10 @@ export class Launcher {
       reads,
       pid,
       parentHops,
+      initial,
     }: {
       parentHops?: number;
+      initial?: InitialProcess | undefined;
       argv0?: unknown;
       pid?: number | undefined;
       catalogOnly?: boolean;
@@ -2138,7 +2179,7 @@ export class Launcher {
     if (catalogOnly && !command) return {};
     const examined = command || file === '' ? {} : { examined: this.fs.resolvePath(cwd, file) };
     const given = typeof argv0 === 'string' ? { argv0 } : {};
-    const who = { scope, reader, reads, pid, ...given };
+    const who = { scope, reader, reads, pid, initial, ...given };
     const script = await this.interpreted(file, argv, cwd, who, command);
     if (reads && script) await this.stampChain(reads, script);
     return { planned: script && { ...script, script: true }, ...examined };
@@ -2277,12 +2318,18 @@ export class Launcher {
     return dac && { fs: this.fs, cred, pid, dac, tag, links: this.links.get(pid) };
   }
 
-  private async execFile(file: string, cwd: string, g?: Guard, pid?: number): Promise<ExecFile> {
-    if (!file.split('/').includes('..')) return { file, parentHops: 0 };
+  private async execFile(
+    file: string,
+    cwd: string,
+    g?: Guard,
+    pid?: number,
+    initial?: InitialProcess
+  ): Promise<ExecFile> {
+    if (!execNeedsWalk(file)) return { file, parentHops: 0 };
     const budget = { hops: 0 };
     const path = file.startsWith('/') ? file : `${cwd}/${file}`;
     const slash = path.lastIndexOf('/');
-    const dir = await this.execDirectory(path.slice(0, slash), g, pid, budget);
+    const dir = await this.execDirectory(path.slice(0, slash), g, pid, budget, initial);
     return { file: joinName(dir, path.slice(slash + 1)), parentHops: budget.hops };
   }
 
@@ -2290,7 +2337,8 @@ export class Launcher {
     dir: string,
     g: Guard | undefined,
     pid?: number,
-    budget?: { hops: number }
+    budget?: { hops: number },
+    initial?: InitialProcess
   ): Promise<string> {
     const shown = pid === undefined ? undefined : this.jobs.shown(pid);
     let sys: SysTree | undefined;
@@ -2306,22 +2354,28 @@ export class Launcher {
           () => this.ptys.numbers()
         );
       if (!inProc(part)) return execDirLink(this.fs, part, g);
-      if (shown && (part === `/proc/${shown}` || part === `/proc/${shown}/fd`)) return undefined;
-      const viewer = g?.cred ?? this.credOf(pid ?? 0);
+      const planning = initial?.();
+      const self = planning?.pid ?? shown;
+      if (self && part === `/proc/${self}/fd`) return undefined;
+      const viewer = planning?.cred ?? g?.cred ?? this.credOf(pid ?? 0);
       if (part.startsWith('/proc/sys/fs/binfmt_misc/')) binfmts = await this.binfmtLines(viewer);
       proc ??= new ProcTree(
         {
-          procList: () => ({ boot: this.boot, processes: this.list(viewer) }),
+          procList: () => {
+            const processes = this.list(viewer);
+            if (planning) processes.push(planning);
+            return { boot: this.boot, processes };
+          },
           mountList: this.mounts.list.bind(this.mounts),
           binfmtList: () => binfmts,
         },
-        shown ?? 0
+        self ?? 0
       );
       const link = proc.directoryLink(part);
       if (link?.startsWith('/')) {
         const id = proc.linkTo(part)?.id;
         const st = await this.fs.stat(link);
-        if (!st.isDirectory || id !== `dir:${st.dev ?? 0}:${st.ino}`) throw fsError('ENOENT', part);
+        if (!id || id !== directoryIdentity(st)) throw fsError('ENOENT', part);
       }
       return link;
     };
@@ -2667,6 +2721,7 @@ export class Launcher {
   }
 
   private remounted(target: string): void {
+    if (target === '/') this.rootIdentity = undefined;
     this.textBusy?.removed(target);
     this.watchers.reshaped();
   }
@@ -3013,6 +3068,9 @@ export class Launcher {
         (req.directory
           ? this.cwds.holdKnown(req.directory.meta.dir, req.directory.id)
           : await this.cwds.hold(cwd));
+      const rootId =
+        req.rootId ??
+        (req.ppid === undefined ? await this.heldRoot() : this.processRoots.get(req.ppid));
       const handle = await this.admitted(
         program,
         req.fds,
@@ -3033,6 +3091,7 @@ export class Launcher {
             args,
             env,
             cwdSlot,
+            rootId,
           });
         },
         req.ppid
@@ -3282,6 +3341,13 @@ export class Launcher {
       throw new SpawnError('ESRCH');
   }
 
+  private releaseLocations(pid: number): void {
+    this.cwds.release(this.cwdSlots.get(pid));
+    this.cwdSlots.delete(pid);
+    this.cwdPaths.delete(pid);
+    this.processRoots.delete(pid);
+  }
+
   private start(req: StartRequest): WasmProcessHandle {
     this.mayStart(req);
     this.sampling();
@@ -3413,6 +3479,7 @@ export class Launcher {
     if (req.pgid !== undefined) this.jobs.join(pid, req.pgid);
     if (req.group === 'lead') this.jobs.lead(pid);
     if (req.group === 'session') this.jobs.setsid(pid);
+    if (req.rootId) this.processRoots.set(pid, req.rootId);
     this.described.set(pid, describe(req, terminal?.name ?? null));
     this.traceStarted(pid, req);
     handle.onState((state) =>
@@ -3420,9 +3487,7 @@ export class Launcher {
     );
     void handle.exited.then(this.imageHeld(pid, req)).then((status) => {
       this.traceEnded(pid, handle, status);
-      this.cwds.release(this.cwdSlots.get(pid));
-      this.cwdSlots.delete(pid);
-      this.cwdPaths.delete(pid);
+      this.releaseLocations(pid);
       this.freshModules.forget(pid);
       const spent = handle.times?.();
       if (spent) this.spent.set(pid, spent);
@@ -3680,6 +3745,7 @@ export class Launcher {
         sid: member.sid,
         ...described,
         ...this.procCwd(member.pid, viewer, cred),
+        ...this.procRoot(member.pid, viewer, cred),
         started: (this.described.get(root.pid) ?? described).started,
         state: this.stateOf(member.pid),
         ...this.threadsOf(member.pid),
@@ -3885,6 +3951,16 @@ export class Launcher {
     setTimeout(() => {
       for (const resolve of waiting) resolve(true);
     }, 0);
+  }
+
+  private procRoot(
+    pid: number,
+    viewer: Readonly<Cred>,
+    cred: Readonly<Cred>
+  ): Pick<ProcessInfo, 'root'> {
+    const id = this.processRoots.get(pid);
+    if (!id) return {};
+    return { root: traceCredentials(viewer, cred) ? { id } : { denied: true } };
   }
 
   private procCwd(
@@ -4990,7 +5066,11 @@ export class Launcher {
       await this.stackFor(tags, base).fs.mkdir(cwd, { recursive: true });
     }
     const asked = argv[0] ?? '';
-    const reserved = asked.split('/').includes('..') ? { pid: this.nextPid++ } : {};
+    const rootId = await this.heldRoot();
+    const reserved: { pid?: number; rootId?: string | undefined } = { rootId };
+    let planning: ProcessInfo | undefined;
+    const initial = () =>
+      (planning ??= initialInfo((reserved.pid ??= this.nextPid++), credOf(account), rootId));
     let entry: ExecFile;
     try {
       await checkSpelling(asked, {
@@ -4998,10 +5078,12 @@ export class Launcher {
           this.execDirectory(
             parent.startsWith('/') ? parent : `${cwd}/${parent}`,
             guard,
-            reserved.pid
+            reserved.pid,
+            undefined,
+            initial
           ),
       });
-      entry = await this.execFile(asked, cwd, guard, reserved.pid);
+      entry = await this.execFile(asked, cwd, guard, reserved.pid, initial);
     } catch (err) {
       const code = codeOf(err);
       if (code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'ENAMETOOLONG') throw err;
@@ -5020,6 +5102,7 @@ export class Launcher {
         reader: credOf(account),
         pid: reserved.pid,
         parentHops,
+        initial,
       });
       await this.mayExec(credOf(account), { file, cwd, pid: 0, tag }, found);
       return found.planned;

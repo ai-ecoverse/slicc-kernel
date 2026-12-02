@@ -50,11 +50,13 @@ test('/proc/self/exe links to the file a program was run from, a copy run by pat
     }
   );
   assert.deepEqual(
-    await bash('readlink /proc/self/exe; readlink /proc/$$/exe; ls /proc/self | tr "\\n" " "'),
+    await bash(
+      'readlink /proc/self/exe; readlink /proc/$$/exe; ls /proc/self | tr "\\n" " "; echo; readlink /proc/self/root; test -d /proc/self/root/tmp'
+    ),
     {
       status: 0,
       stdout:
-        '/node_modules/@ai-ecoverse/wasm-coreutils/bin/coreutils\n/node_modules/@ai-ecoverse/wasm-bash/bin/bash\ncmdline comm exe fd stat statm status ',
+        '/node_modules/@ai-ecoverse/wasm-coreutils/bin/coreutils\n/node_modules/@ai-ecoverse/wasm-bash/bin/bash\ncmdline comm exe fd root stat statm status \n/\n',
       stderr: '',
     }
   );
@@ -99,6 +101,13 @@ test("a process cone can see but not trace (root with cone as its real uid) has 
     stdout: `${python}\n`,
     stderr: '',
   });
+  const target = new TextDecoder().decode(await kernel.readFile('/tmp/mixed')).trim();
+  const root = '/proc/' + target + '/root';
+  const denied = await sh('readlink -v ' + root, 'cone');
+  assert.notEqual(denied.status, 0);
+  assert.match(denied.stderr, /Permission denied/);
+  await assert.rejects(kernel.run([root + '/bin/true'], { user: 'cone' }), { code: 'EACCES' });
+  assert.equal((await kernel.run([root + '/bin/true'])).status, 0);
   await kernel.writeFile('/tmp/done', '');
   await held;
 });
@@ -120,11 +129,13 @@ test('a WASI program can stat, open and read /proc/self/exe as the program file,
     '    try: os.open(p, mode); print("opened")',
     '    except OSError as e: print(e.strerror)',
     `print(os.stat('${python}').st_size == os.stat(p).st_size)`,
+    "root = '/proc/self/root'",
+    "print(os.readlink(root), os.path.samestat(os.stat(root), os.stat('/')), os.path.samestat(os.stat(root + '/tmp'), os.stat('/tmp')))",
   ].join('\n');
   const r = await kernel.run(['python3', '-c', script], { cwd: '/' });
   assert.deepEqual(r, {
     status: 0,
-    stdout: `True ${python}\nTrue True\nb'\\x00asm'\n${'Read-only file system\n'.repeat(3)}True\n`,
+    stdout: `True ${python}\nTrue True\nb'\\x00asm'\n${'Read-only file system\n'.repeat(3)}True\n/ True True\n`,
     stderr: '',
   });
 });

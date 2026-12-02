@@ -1004,26 +1004,27 @@ export class WasiFds {
   magic?: (path: string) => boolean;
 
   private joined(joined: string, kind: SearchKind | undefined, follow: boolean): string {
-    const cwd = joined.includes('/cwd/')
-      ? /^(.*?\/proc\/(?:self|[1-9]\d*)\/cwd)\/(.+)$/s.exec(joined)
-      : null;
-    if (cwd?.[1] && cwd[2]?.split('/').some((part) => part !== '' && part !== '.')) {
-      const parent = cwd[1].split('/').includes('..')
-        ? physical(this.fs, cwd[1], false, kind)
-        : normalize(cwd[1]);
+    const dir =
+      joined.includes('/cwd/') || joined.includes('/root/')
+        ? /^(.*?\/proc\/(?:self|[1-9]\d*)\/(?:cwd|root))\/(.+)$/s.exec(joined)
+        : null;
+    if (dir?.[1] && dir[2]?.split('/').some((part) => part !== '' && part !== '.')) {
+      const parent = dir[1].split('/').includes('..')
+        ? physical(this.fs, dir[1], false, kind)
+        : normalize(dir[1]);
       const target = this.routedCwd?.(parent) ?? this.fs.escape?.(parent);
       if (target) {
-        if (cwd[2].split('/').includes('..'))
+        if (dir[2].split('/').includes('..'))
           return physicalFrom(
             this.fs,
             target.split('/').filter(Boolean),
-            cwd[2],
+            dir[2],
             true,
             kind,
             this.magic,
             follow ? 'create' : 'entry'
           );
-        joined = `${target}/${cwd[2]}`;
+        joined = `${target}/${dir[2]}`;
       }
     }
     const child = this.aliasChild(joined, kind);

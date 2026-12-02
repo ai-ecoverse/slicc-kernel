@@ -1,5 +1,6 @@
 import {
   type BinfmtLine,
+  directoryIdentity,
   fileIdentity,
   type MountLine,
   mayTrace,
@@ -125,6 +126,7 @@ export class ProcTree {
       return { kind: 'dir', names: () => this.pidNames(Number(top), Boolean(ownFds)) };
     if (leaf === 'exe') return this.exe(Number(top));
     if (leaf === 'cwd') return this.cwd(Number(top));
+    if (leaf === 'root') return this.root(Number(top));
     if (!PID_NAMES.includes(leaf)) return undefined;
     return {
       kind: 'file',
@@ -143,9 +145,19 @@ export class ProcTree {
       ...PID_NAMES,
       ...(info?.exe === undefined ? [] : ['exe']),
       ...(info?.cwd ? ['cwd'] : []),
+      ...(info?.root ? ['root'] : []),
       ...(fd ? ['fd'] : []),
       'task',
     ];
+  }
+
+  private root(pid: number): Node | undefined {
+    const info = this.info(pid);
+    if (!info?.root) return undefined;
+    const viewer = this.ownInfo();
+    return 'denied' in info.root || !viewer || !mayTrace(viewer, info)
+      ? { kind: 'link', target: '/', denied: true }
+      : { kind: 'link', target: '/', id: info.root.id };
   }
 
   private cwd(pid: number): Node | undefined {
@@ -462,7 +474,7 @@ function same(fs: SyncFsPosixBridge, path: string, id: string): boolean {
     if (GONE.has((err as { code?: string } | null)?.code ?? '')) return false;
     throw err;
   }
-  if (id.startsWith('dir:')) return st.isDirectory && id === `dir:${st.dev ?? 0}:${st.ino}`;
+  if (id.startsWith('dir:')) return id === directoryIdentity(st);
   if (id.startsWith('fid:')) return st.fid !== undefined && id.startsWith(`fid:${st.fid}:`);
   const now = fileIdentity(st.ino, st.mtimeMs);
   return now === undefined || now === id;

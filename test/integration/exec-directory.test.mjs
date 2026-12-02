@@ -32,6 +32,30 @@ const SPAWNER = `export default async function main(ctx) {
 `;
 
 for (const users of ['off', 'enforce']) {
+  test(`a direct launch walks its proc root and initial task directories (users: ${users})`, async (t) => {
+    const kernel = await createNodeKernel({ users });
+    t.after(() => kernel.terminate());
+    await install(kernel, 'wasm-coreutils');
+    if (users === 'enforce') await kernel.users.add({ name: 'cone' });
+    const opts = { cwd: '/tmp', ...(users === 'enforce' ? { user: 'cone' } : {}) };
+    const out = [];
+    for (const dir of [
+      '/proc/self/root',
+      '/proc/self/root/..',
+      '/proc//./self//./root',
+      '/proc/self/task/../../..',
+      '/proc/self/task/1/../../../..',
+    ]) {
+      const r = await kernel.run([`${dir}/bin/echo`, 'ok'], opts);
+      out.push([r.status, r.stdout, r.stderr]);
+    }
+    assert.deepEqual(out, Array(5).fill([0, 'ok\n', '']));
+    await kernel.writeFile('/tmp/interpreted', '#!/proc/self/root/bin/true\n', { mode: 0o755 });
+    assert.equal((await kernel.run(['/tmp/interpreted'], opts)).status, 0);
+    const absent = await kernel.run(['/proc/self/task/999/../../../../bin/true'], opts);
+    assert.equal(absent.status, 127, absent.stderr);
+  });
+
   test(`running a directory fails as on Linux: EACCES, "Is a directory", 126 (users: ${users})`, async (t) => {
     const kernel = await createNodeKernel({
       users,
@@ -90,5 +114,12 @@ for (const users of ['off', 'enforce']) {
       '/proc/meminfo/../../bin/true',
     ]);
     assert.equal(paths.stdout, 'spawned 0\nspawned 0\nENOENT\nENOTDIR\n', paths.stderr);
+    const proc = await kernel.run([
+      'spawner',
+      '/proc/self/root/bin/true',
+      '/proc/self/task/1/../../../../bin/true',
+      '/proc/self/exe/../bin/true',
+    ]);
+    assert.equal(proc.stdout, 'spawned 0\nspawned 0\nENOTDIR\n', proc.stderr);
   });
 }
