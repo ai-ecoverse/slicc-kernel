@@ -210,7 +210,12 @@ export interface SyncFsPosixBridge {
   detachedAccess?(path: string, inode: DetachedInode, op: 'open' | 'fchmod', flags: number): void;
   resizeAccess?(path: string, handle: number): void;
   access?(path: string, mode: number, kind?: AccessKind, nofollow?: boolean): void;
-  create?(path: string, mode?: number, opening?: boolean): SyncFsCreated | undefined | void;
+  create?(
+    path: string,
+    mode?: number,
+    opening?: boolean,
+    exclusive?: boolean
+  ): SyncFsCreated | undefined | void;
   mkfifo?(path: string, mode: number): void;
   copy?(from: string, to: string, mode: number, exclusive: boolean): void;
   chown?(path: string, ...rest: ChownArgs): void;

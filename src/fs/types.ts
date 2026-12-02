@@ -57,6 +57,7 @@ export interface NewOwner extends Owner {
   socket?: boolean;
   fifo?: boolean;
   existing?: true;
+  plainCreate?: true;
 }
 
 export interface CopyOptions {

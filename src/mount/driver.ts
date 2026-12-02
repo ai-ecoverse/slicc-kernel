@@ -28,6 +28,7 @@ export interface OpenFlags {
   create: boolean;
   truncate: boolean;
   exclusive: boolean;
+  newEntry?: true;
   ifMatch?: string;
   owner?: DriverOwner;
 }
@@ -128,6 +129,7 @@ async function dispatch(h: FilesystemHandlers, req: DriverRequest): Promise<unkn
             create: req.create,
             truncate: req.truncate,
             exclusive: req.exclusive,
+            ...(req.newEntry ? { newEntry: true as const } : {}),
             ...(req.ifMatch !== undefined ? { ifMatch: req.ifMatch } : {}),
           },
           ownerOf(req)
