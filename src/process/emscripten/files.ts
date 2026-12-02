@@ -4,7 +4,7 @@ import { physicalPath } from '../../fs/physical-path.ts';
 import { inodeOf } from '../../fs/types.ts';
 import type { Cred } from '../../kernel/cred.ts';
 import { hostnameOf, hostsFile, initHostname } from '../../kernel/net/loopback-names.ts';
-import { emscriptenMountDirs } from '../../realm/emscripten-mounts.ts';
+import { EMSCRIPTEN_FIXED_DIRS } from '../../realm/emscripten-mounts.ts';
 import type { SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../../version.ts';
 import { descriptorPath } from '../fd-path.ts';
@@ -842,18 +842,32 @@ function mountOf(ctx: EmContext, state: FilesState, dir: string): string {
   return mountPoints(ctx, state).has(top) ? top : '/';
 }
 
+const OWN_MOUNTS: ReadonlySet<string> = new Set(['dev', 'proc', 'sys']);
+
 function mountPoints(ctx: EmContext, state: FilesState): Set<string> {
-  return (state.mounts ??= new Set([
-    '/dev',
-    '/proc',
-    '/sys',
-    ...emscriptenMountDirs(ctx.host.o.fs),
-  ]));
+  if (state.mounts) return state.mounts;
+  const fs = ctx.host.o.fs;
+  const out = new Set<string>(['/dev', '/proc', '/sys']);
+  let names: string[] = [];
+  try {
+    names = fs.readdir('/');
+  } catch {}
+  for (const name of [...names, 'usr', 'bin']) {
+    if (!name || name.includes('/') || OWN_MOUNTS.has(name)) continue;
+    try {
+      if (fs.stat(`/${name}`).isDirectory) out.add(`/${name}`);
+    } catch {}
+  }
+  try {
+    if (fs.stat('/dev/shm').isDirectory) out.add('/dev/shm');
+  } catch {}
+  state.mounts = out;
+  return out;
 }
 
-function removeDir(ctx: EmContext, state: FilesState, path: string): void {
+function removeDir(ctx: EmContext, path: string): void {
   devRemove(ctx, path);
-  if (path === '/' || mountPoints(ctx, state).has(path)) {
+  if (path === '/' || OWN_MOUNTS.has(path.slice(1)) || EMSCRIPTEN_FIXED_DIRS.includes(path)) {
     ctx.host.o.fs.lstat(path);
     throw new EmError(EM.BUSY);
   }
@@ -1249,7 +1263,7 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
       throw new EmError(EM.BUSY);
     }),
     __syscall_rmdir: negated((p: number) =>
-      removeDir(ctx, state, named(ctx, AT_FDCWD, str(p), EM.INVAL, EM.NOTEMPTY))
+      removeDir(ctx, named(ctx, AT_FDCWD, str(p), EM.INVAL, EM.NOTEMPTY))
     ),
     __syscall_symlinkat: negated((target: number, dirfd: number, p: number) => {
       const [to, raw] = [str(target), str(p)];
@@ -1280,7 +1294,7 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
         throw new EmError(st.isDirectory ? EM.ISDIR : EM.NOTDIR);
       }
       if (flags === 0) return void unlinkPath(ctx, named(ctx, dirfd, raw, EM.ISDIR));
-      removeDir(ctx, state, named(ctx, dirfd, raw, EM.INVAL, EM.NOTEMPTY));
+      removeDir(ctx, named(ctx, dirfd, raw, EM.INVAL, EM.NOTEMPTY));
     }),
     __syscall_utimensat: negated((dirfd: number, p: number, ptr: number, flags: number) => {
       const [atime, mtime] = times(ctx, ptr);
