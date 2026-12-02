@@ -10,7 +10,7 @@ import {
 import { noticeOf } from './notice.ts';
 import { chain, inherit, ownOf, ROOT_OWNER, sameOwner } from './owners.ts';
 import { PathMap } from './path-map.ts';
-import { PrivateRename } from './private-rename.ts';
+import { PrivatePaths, PrivateRename } from './private-rename.ts';
 import { holdsProtected, isProtected } from './protect.ts';
 import {
   type KeepHandlers,
@@ -388,7 +388,8 @@ export class OpfsFs implements KernelFs {
   private readonly root: FileSystemDirectoryHandle;
   readonly privateRename: PrivateRename | undefined;
   private insidePrivateOp = false;
-  private readonly privateViews = new WeakMap<OpfsFs, OpfsFs>();
+  private privateRedirect?: (from: string, to: string) => Promise<void>;
+  private privateSession?: PrivatePaths;
   private readonly meta: MetaStore;
   private readonly dirs = new PathMap<FileSystemDirectoryHandle>();
   private readonly files = new PathMap<FileSystemFileHandle>();
@@ -1103,6 +1104,7 @@ export class OpfsFs implements KernelFs {
         if (this.rejectLinks) throw fsError('ELOOP', path);
         const stored = link.link as string;
         if (overPath(stored)) throw fsError('ENAMETOOLONG', link.path);
+        const previous = current;
         const target = stored + current.slice(link.path.length);
         if (target.split('/').includes('..') || longParent(stored) !== undefined) {
           const resolved = await this.physical(parentOf(link.path), target, hops + 1, path);
@@ -1112,6 +1114,7 @@ export class OpfsFs implements KernelFs {
           current = resolvePath(parentOf(link.path), target);
         }
         this.crossing(path, current);
+        await this.privateRedirect?.(previous, current);
       }
     }
     throw fsError('ELOOP', path);
@@ -1695,6 +1698,7 @@ export class OpfsFs implements KernelFs {
 
   async writeSession(path: string, truncate: boolean): Promise<WriteSession> {
     const [handle, , target] = await this.fileFor(path);
+    this.privateSession?.bind(target);
     const writable = await this.retrying(
       path,
       () => this.io(handle.createWritable({ keepExistingData: !truncate })),
@@ -2087,6 +2091,7 @@ export class OpfsFs implements KernelFs {
     if (directory && source.handle?.kind !== 'directory') throw fsError('ENOTDIR', from);
     if (source.path === destination) return;
     await this.entering(destination, () => this.moveTo(source, parent, destination, to, call));
+    this.privateRename?.moved(source.path, destination);
   }
 
   private async moveTo(
@@ -2519,12 +2524,17 @@ export class OpfsFs implements KernelFs {
   ): Promise<unknown> {
     const gate = this.privateRename;
     if (!gate || this.insidePrivateOp) return inner.apply(this, args);
-    let inside = this.privateViews.get(this);
-    if (!inside) {
-      inside = view(this, { insidePrivateOp: true });
-      this.privateViews.set(this, inside);
-    }
-    const leave = await gate.enter();
+    const paths = (
+      name === 'symlink' ? args.slice(1, 2) : args.slice(0, PAIRED.has(name) ? 2 : 1)
+    ) as string[];
+    const op = new PrivatePaths(paths, LISTINGS.has(name), REMOVALS.has(name));
+    const inside = view(this, {
+      insidePrivateOp: true,
+      privateSession: name === 'writeSession' ? op : undefined,
+      privateRedirect: (from: string, to: string) => gate.redirect(op, from, to),
+    });
+    await gate.enter(op);
+    const leave = () => gate.leave(op);
     let sessionOwnsAdmission = false;
     try {
       if (name === 'writeSession') {
@@ -2543,7 +2553,7 @@ export class OpfsFs implements KernelFs {
       if (!sessionOwnsAdmission) leave();
     }
     const exclusive = view(inside, { privateCopyReady: true });
-    return gate.exclusive(() => inner.apply(exclusive, args));
+    return gate.exclusive(op, () => inner.apply(exclusive, args));
   }
 
   private privateCopyReady = false;

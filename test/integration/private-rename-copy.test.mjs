@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { OpfsFs } from '../../src/fs/opfs.ts';
+import { kernelFsHandlers } from '../../src/mount/fsa.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 
 async function fixture(kind, failure, channel) {
@@ -111,6 +112,66 @@ for (const kind of ['file', 'directory'])
       assert.deepEqual(await fs.readdir('/'), existing ? ['from', 'to'] : ['from']);
     });
   }
+
+test('a local-folder writer can attempt its own directory rename without waiting on its handle', {
+  timeout: 5000,
+}, async () => {
+  const { fs } = await fixture('directory', 'missing');
+  const drive = kernelFsHandlers(fs);
+  const fh = await drive.open('/from/f', { write: true });
+  try {
+    await drive.write(fh, 1, Uint8Array.of(98));
+    await assert.rejects(drive.rename('/from', '/to'), { code: 'EBUSY' });
+    await fs.writeFile('/other', 'alive');
+    assert.equal(await fs.readFile('/other'), 'alive');
+    assert.equal(await fs.exists('/to'), false);
+    await drive.write(fh, 2, Uint8Array.of(99));
+  } finally {
+    await drive.release(fh);
+  }
+  await drive.rename('/from', '/to');
+  assert.equal(await fs.readFile('/to/f'), 'abc');
+});
+
+test('an unrelated open folder handle and unrelated I/O do not wait for a private copy', {
+  timeout: 5000,
+}, async (t) => {
+  const { fs, file } = await fixture('directory', 'missing');
+  await fs.mkdir('/to');
+  await fs.writeFile('/outside', 'o');
+  await fs.symlink('/to', '/alias');
+  const drive = kernelFsHandlers(fs);
+  const fh = await drive.open('/outside', { write: true });
+  const resume = Promise.withResolvers();
+  const copying = Promise.withResolvers();
+  const get = file.getFile.bind(file);
+  t.mock.method(file, 'getFile', async () => {
+    const snap = await get();
+    copying.resolve();
+    await resume.promise;
+    return snap;
+  });
+  try {
+    await drive.write(fh, 1, Uint8Array.of(112));
+    const move = fs.rename('/from', '/to');
+    await Promise.race([copying.promise, move.then(() => assert.fail('no copy'))]);
+    let wrote = false;
+    const later = fs.append('/alias/f', Uint8Array.of(98), { alone: true }).then(() => {
+      wrote = true;
+    });
+    await fs.writeFile('/beside', 'live');
+    assert.equal(await fs.readFile('/beside'), 'live');
+    assert.equal(wrote, false);
+    resume.resolve();
+    await Promise.all([move, later]);
+    assert.equal(await fs.readFile('/to/f'), 'ab');
+    await drive.write(fh, 2, Uint8Array.of(113));
+  } finally {
+    resume.resolve();
+    await drive.release(fh);
+  }
+  assert.equal(await fs.readFile('/outside'), 'opq');
+});
 
 test('a root configured for peers does not use private admission even with no other tab currently present', async () => {
   const { fs, from } = await fixture('file', 'missing', crypto.randomUUID());
