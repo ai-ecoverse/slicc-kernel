@@ -2107,7 +2107,8 @@ export class OpfsFs implements KernelFs {
 
   async link(from: string, to: string, follow?: boolean): Promise<void> {
     await (follow ? this.stat(from) : this.lstat(from));
-    if (!(await this.stat(parentOf(to))).isDirectory) throw fsError('ENOTDIR', to);
+    if (!(await this.exactly(() => this.stat(parentOf(to)))).isDirectory)
+      throw fsError('ENOTDIR', to);
     const taken = await this.exactly(() => this.lstat(to)).then(
       () => true,
       (err) => {
@@ -2165,7 +2166,7 @@ export class OpfsFs implements KernelFs {
     const source = await this.locate(from, false);
     this.refuse(source.path, true);
     this.forget(source.path);
-    const parent = await this.locate(parentOf(to), true);
+    const parent = await this.exactly(() => this.locate(parentOf(to), true));
     if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', to);
     const destination = resolvePath(parent.path, baseOf(to));
     this.refuse(destination, true);
