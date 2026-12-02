@@ -186,6 +186,29 @@ for (const [name, options] of MODES) {
     assert.equal(decoder.decode(await kernel.readFile('/home/cone/deleted')), 'replaced');
   });
 
+  test(`deleted regular files reopen according to their inode permissions in ${name} mode`, {
+    skip,
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    const run = await asCone(kernel, ['pathfd', 'deleted-modes']);
+    assert.deepEqual(
+      lines(run),
+      [
+        'read via writer',
+        'read-write append',
+        'separate offsets',
+        'same inode',
+        'read-only truncate',
+        'denied write',
+        'denied truncate',
+        'denial unchanged',
+      ].map((row) => row + ' ok'),
+      run.stderr
+    );
+    assert.equal(run.status, 0);
+    assert.equal(decoder.decode(await kernel.readFile('/home/cone/detached')), 'new');
+  });
+
   test(`a spawned child in ${name} mode inherits O_PATH and sees the parent's unflushed bytes`, {
     skip,
   }, async (t) => {

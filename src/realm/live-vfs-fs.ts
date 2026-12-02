@@ -135,6 +135,7 @@ interface LiveSetAttr {
 export interface LiveNodeOps {
   getattr(node: LiveFsNode): LiveAttr;
   setattr(node: LiveFsNode, attr: LiveSetAttr): void;
+  truncateDetached(node: LiveFsNode): void;
   lookup(parent: LiveFsNode, name: string): LiveFsNode;
   mknod(parent: LiveFsNode, name: string, mode: number, dev: number): LiveFsNode;
   rename(oldNode: LiveFsNode, newDir: LiveFsNode, newName: string): void;
@@ -786,7 +787,7 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
           );
     followingOnce(write, () => renames.follow(node, true));
     s.dirty = false;
-    s.stat = undefined;
+    if (!s.orphan) s.stat = undefined;
   }
 
   function truncate(node: LiveFsNode, size: number, stream?: LiveFsStream | null): void {
@@ -868,11 +869,21 @@ function orphaned(h: LiveHelpers, node: LiveFsNode, st: SyncFsBridgeStat): void 
     return;
   }
   s.orphan = true;
+  s.stat = { ...st, nlink: nlink - 1 };
   if (!kept) return;
   s.kept = true;
-  s.stat = { ...st, nlink: nlink - 1 };
   const id = h.linked.idOf(st);
   if (id !== undefined) h.linked.know(s, id);
+}
+
+function setattrDetached(h: LiveHelpers, node: LiveFsNode, attr: LiveSetAttr): void {
+  if (attr.mode != null) {
+    const cred = h.Fs.sliccCred;
+    if (cred && cred.euid !== 0 && cred.euid !== node.live.stat?.uid)
+      throw new h.Fs.ErrnoError(wasiErrno('EPERM'));
+    node.mode = (node.mode & ~PERM_MASK) | (attr.mode & PERM_MASK);
+  }
+  if (attr.size != null) h.truncate(node, attr.size);
 }
 
 function createNodeOps(h: LiveHelpers): LiveNodeOps {
@@ -923,14 +934,11 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
         blocks: Math.ceil(size / 4096) * 8,
       };
     },
+    truncateDetached(node) {
+      truncate(node, 0, { node, flags: 1, position: 0 });
+    },
     setattr(node, attr) {
-      if (node.live.orphan) {
-        if (attr.mode !== undefined && attr.mode !== null) {
-          node.mode = (node.mode & ~PERM_MASK) | (attr.mode & PERM_MASK);
-        }
-        if (attr.size !== undefined && attr.size !== null) truncate(node, attr.size);
-        return;
-      }
+      if (node.live.orphan) return setattrDetached(h, node, attr);
       const path = liveNodePath(node);
       if (attr.mode !== undefined && attr.mode !== null) {
         if (Fs.isLink(node.mode)) throw new Fs.ErrnoError(wasiErrno('EOPNOTSUPP'));
@@ -1071,7 +1079,7 @@ function appendThrough(h: LiveHelpers, stream: LiveFsStream, bytes: () => Uint8A
     s.loaded = false;
     s.len = 0;
   }
-  s.stat = undefined;
+  if (!s.orphan) s.stat = undefined;
   stream.position = after - body.length;
   return true;
 }
@@ -1245,11 +1253,11 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
       const end = position + length;
       if (s.maxFile !== undefined && end > s.maxFile) throw new Fs.ErrnoError(wasiErrno('EFBIG'));
       const bytes = () => new Uint8Array(buffer.buffer, buffer.byteOffset + offset, length).slice();
-      if (stream.flags & O_APPEND && appendThrough(h, stream, bytes)) return length;
+      if (!stale(s) && stream.flags & O_APPEND && appendThrough(h, stream, bytes)) return length;
       const ranged = rangedOf(node);
       if (ranged) {
         const bytes = new Uint8Array(buffer.buffer, buffer.byteOffset + offset, length);
-        h.call(() => ranged.write(position, bytes, reads(stream.flags)));
+        h.call(() => ranged.write(position, bytes, stale(s) || reads(stream.flags)));
         h.markDirty(node);
         return length;
       }
@@ -1309,7 +1317,7 @@ export function createLiveVfsPlugin(Fs: LiveFsApi): LiveVfsPlugin {
         return doTruncate(stream, node, size);
       if (size < 0) throw new Fs.ErrnoError(wasiErrno('EINVAL'));
       h.truncate(node, size, stream);
-      node.live.stat = undefined;
+      if (!node.live.orphan) node.live.stat = undefined;
     };
   }
   const nodeOps = createNodeOps(h);
@@ -1342,7 +1350,7 @@ export function flushLiveVfs(Fs: LiveFsApi, plugin: LiveVfsPlugin): void {
   for (const head of Fs.nameTable ?? []) {
     for (let node = head; node; node = (node as { name_next?: LiveFsNode }).name_next ?? null) {
       const s = node.live;
-      if (!ownedBy(plugin, node) || !s.dirty || !(s.data || s.ranged)) continue;
+      if (!ownedBy(plugin, node) || stale(s) || !s.dirty || !(s.data || s.ranged)) continue;
       try {
         if (s.ranged) s.ranged.flush();
         else {

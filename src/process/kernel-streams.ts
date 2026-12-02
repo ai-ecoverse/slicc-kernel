@@ -194,7 +194,7 @@ export interface ProcessSys {
     position: number,
     opts?: {
       contents?: Uint8Array;
-      orphan?: boolean;
+      orphan?: boolean | import('../fs/detached-inode.ts').DetachedInode;
       truncate?: boolean;
       create?: boolean;
       exclusive?: boolean;
@@ -210,7 +210,7 @@ export interface ProcessSys {
   ): number;
 
   reopen?(fd: number, flags: number): number | null;
-  fileName?(fd: number): { path: string; orphan?: true };
+  fileName?(fd: number): { path: string; orphan?: true; kept?: true };
   seek(fd: number, offset: number, whence: number): number;
 
   flush(fd: number): void;
@@ -869,9 +869,10 @@ export class KernelStreams {
       throw new this.Fs.ErrnoError(wasiErrno('ENXIO'));
     if (kfd === undefined) return undefined;
     const name = stream.sliccKernelFile ? this.call(() => this.sys.fileName?.(kfd)) : undefined;
-    if (name?.orphan && mode & O_DIRECTORY) throw new this.Fs.ErrnoError(wasiErrno('ENOTDIR'));
+    const detached = name?.orphan || name?.kept;
+    if (detached && mode & O_DIRECTORY) throw new this.Fs.ErrnoError(wasiErrno('ENOTDIR'));
     const fresh = this.call(() =>
-      name && !name.orphan && !name.path.startsWith('/dev/')
+      name && !detached && !name.path.startsWith('/dev/')
         ? this.sys.openVfs(name.path, mode & ~O_CREAT, 0, {
             existing: true,
             truncate: !!(mode & O_TRUNC),
@@ -880,7 +881,7 @@ export class KernelStreams {
         : this.restarting(() => this.sys.reopen?.(kfd, mode))
     );
     if (fresh == null) {
-      if (name?.orphan) throw new this.Fs.ErrnoError(wasiErrno('ENOENT'));
+      if (detached) throw new this.Fs.ErrnoError(wasiErrno('ENOENT'));
       return undefined;
     }
     try {

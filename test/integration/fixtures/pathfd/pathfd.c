@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <emscripten.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
@@ -15,6 +16,10 @@
 int __syscall_fchmod(int fd, int mode);
 int __syscall_getdents64(int fd, void *buffer, size_t count);
 int __syscall_fdatasync(int fd);
+
+EM_JS(int, slicc_setcred_js, (int ruid, int euid, int suid, int rgid, int egid, int sgid), {
+  return -63;
+});
 
 static int failures;
 
@@ -194,6 +199,48 @@ static void deleted(void) {
   row("last hold", keeper >= 0 && read(keeper, bytes, sizeof bytes) == sizeof bytes && !memcmp(bytes, "original", sizeof bytes) && !close(keeper));
 }
 
+static void deleted_modes(void) {
+  char alias[64], data[8] = {0};
+  int seed = open("detached", O_CREAT | O_EXCL | O_RDWR, 0600);
+  if (seed < 0 || write(seed, "seed", 4) != 4 || close(seed)) {row("setup",0);return;}
+  int fd = open("detached", O_WRONLY);
+  if (fd < 0) { perror("open detached writer"); row("open writer", 0); return; }
+  if (unlink("detached")) { perror("unlink detached"); row("unlink", 0); return; }
+  int replacement = open("detached", O_CREAT | O_EXCL | O_RDWR, 0600);
+  if (replacement < 0 || write(replacement, "new", 3) != 3 || close(replacement)) {row("replacement",0);return;}
+  snprintf(alias, sizeof alias, "/proc/self/fd/%d", fd);
+  int reader = open(alias, O_RDONLY), writer = open(alias, O_RDWR | O_APPEND);
+  row("read via writer", reader >= 0 && read(reader, data, 4) == 4 && !memcmp(data,"seed",4));
+  row("read-write append", writer >= 0 && (fcntl(writer,F_GETFL) & (O_ACCMODE|O_APPEND)) == (O_RDWR|O_APPEND) && write(writer,"!",1) == 1 && pread(writer,data,5,0) == 5 && !memcmp(data,"seed!",5));
+  row("separate offsets", lseek(fd,0,SEEK_CUR)==0 && reader>=0 && lseek(reader,0,SEEK_CUR)==4);
+  row("same inode", reader>=0 && pread(reader,data,5,0)==5 && !memcmp(data,"seed!",5));
+  int trunc = open(alias, O_RDONLY | O_TRUNC);
+  row("read-only truncate", trunc >= 0 && read(trunc, data, 1) == 0 && writer >= 0 && pread(writer, data, 1, 0) == 0);
+  if (trunc >= 0) close(trunc);
+  if (reader >= 0) close(reader);
+  if (writer >= 0) close(writer);
+  close(fd);
+  seed=open("protected",O_CREAT|O_RDWR|O_EXCL,0600);
+  if(seed<0 || write(seed,"data",4)!=4 || chmod("protected",0400) || unlink("protected")){row("denied setup",0);return;}
+  snprintf(alias,sizeof alias,"/dev/fd/%d",seed);
+  errno=0;int refused=open(alias,O_WRONLY);row("denied write",refused<0 && errno==EACCES);
+  if(refused>=0)close(refused);
+  errno = 0;
+  int denied = open(alias, O_RDONLY | O_TRUNC);
+  row("denied truncate", denied < 0 && errno == EACCES);
+  if (denied >= 0) close(denied);
+  row("denial unchanged",pread(seed,data,4,0)==4 && !memcmp(data,"data",4)); close(seed);
+}
+
+static void inherited_private(void) {
+  char c;
+  row("inherited read", read(STDIN_FILENO, &c, 1) == 1 && c == 'x');
+  errno = 0;
+  int fd = open("/dev/stdin", O_RDONLY);
+  row("refused reopen", fd < 0 && errno == EACCES);
+  if (fd >= 0) close(fd);
+}
+
 static long count_calls(void) {
   char digits[64] = {0};
   int fd = open("/proc/sys/kernel/slicc_fs_calls", O_RDONLY);
@@ -231,6 +278,14 @@ int main(int argc, char **argv) {
   else if (!strcmp(argv[1], "spawn")) spawning();
   else if (!strcmp(argv[1], "contracts")) contracts();
   else if (!strcmp(argv[1], "deleted")) deleted();
+  else if (!strcmp(argv[1], "deleted-modes")) deleted_modes();
+  else if (!strcmp(argv[1], "inherited-private")) inherited_private();
+  else if (!strcmp(argv[1], "dropped-private") && argc == 3) {
+    uid_t uid = (uid_t)atoi(argv[2]);
+    int fd = open("/tmp/private-inode", O_RDONLY);
+    if (fd < 0 || dup2(fd, STDIN_FILENO) < 0 || unlink("/tmp/private-inode") || slicc_setcred_js(uid, uid, uid, -1, -1, -1)) row("prepare inherited fd", 0);
+    else inherited_private();
+  }
   else if (!strcmp(argv[1], "calls")) calls();
   else if (!strcmp(argv[1], "guarded")) {
     guarded("/srv/open", 0644);

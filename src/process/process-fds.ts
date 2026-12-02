@@ -1,3 +1,4 @@
+import { detachedInode, reopenError } from '../fs/detached-inode.ts';
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { STATUS_FLAGS } from '../kernel/fd-table.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
@@ -1040,15 +1041,15 @@ function linkStdio(Fs: ProcessFs): void {
 
 function reopenDetached(fs: ProcessFs, original: ProcessStream, flags: number): ProcessStream {
   if (flags & 0o200000) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
-  if (
-    (flags & (O_ACCMODE | O_PATH | O_TRUNC)) !== 0 ||
-    (original.flags & O_ACCMODE) === O_WRONLY ||
-    original.flags & O_PATH
-  )
-    throw new fs.ErrnoError(wasiErrno('EACCES'));
+  if (flags & O_PATH) throw new fs.ErrnoError(wasiErrno('EACCES'));
+  const node = original.node as unknown as LiveFsNode;
+  const inode = detachedInode({ ...node.live.stat, mode: node.mode });
+  const error = reopenError(inode, flags, fs.sliccCred);
+  if (error) throw new fs.ErrnoError(wasiErrno(error));
+  if (flags & O_TRUNC) node.node_ops.truncateDetached(node);
   const copy = fs.dupStream(original, -1);
   copy.shared = { ...original.shared };
-  copy.flags = flags & ~(O_CREAT | O_CLOEXEC);
+  copy.flags = flags & (O_ACCMODE | STATUS_FLAGS);
   copy.position = 0;
   copy.ungotten = [];
   copy.error = false;

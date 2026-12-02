@@ -392,23 +392,16 @@ function* aliasOf(
 ): DevStep<Omit<DevOpened, 'read' | 'write'>> {
   const info = yield* fdInfo(fd, abs);
   const file = info.kind === 'file';
-  const wantWrite = o.write === true || o.append === true || o.truncate === true;
   if (file) {
-    const at = (yield { op: 'fd-vfs-stat', fd }) as { path: string; size: number; orphan?: true };
-    if (!at.orphan)
+    const at = (yield { op: 'fd-vfs-stat', fd }) as { path: string; orphan?: true; kept?: true };
+    if (!at.orphan && !at.kept)
       return { fd: (yield openRequest(at.path, { ...o, create: false })) as number, file };
-    if (wantWrite && info.access === 'read') throw new JsCallError('EACCES', abs);
-    if (!wantWrite && info.access === 'write') throw new JsCallError('EBADF', abs);
   }
-  const copy = (yield { op: 'fd-reopen', fd, flags: flagsOf(o) }) as number;
-  if (file && o.truncate) {
-    try {
-      yield { op: 'fd-resize', fd: copy, size: 0 };
-    } catch (err) {
-      yield { op: 'fd-close', fd: copy };
-      throw err;
-    }
-  }
+  const copy = (yield {
+    op: 'fd-reopen',
+    fd,
+    flags: flagsOf(o) | (file && o.truncate ? 0o1000 : 0),
+  }) as number;
   return { fd: copy, file };
 }
 

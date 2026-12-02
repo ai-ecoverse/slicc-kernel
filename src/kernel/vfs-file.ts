@@ -1,4 +1,5 @@
 import { copyByBytes } from '../fs/copy.ts';
+import { type DetachedInode, detachedInode, reopenError } from '../fs/detached-inode.ts';
 import { AsyncRangedFile, type AsyncRangedIo } from '../fs/ranged.ts';
 import {
   fsError,
@@ -12,7 +13,7 @@ import {
 } from '../fs/types.ts';
 import type { KeptFile, UnlinkHolder } from '../fs/unlinked.ts';
 import { joinName, parentOf, realDir, realTarget } from '../fs/walk.ts';
-import { KernelError, OpenFile, PATH_ONLY } from './fd-table.ts';
+import { KernelError, OpenFile, PATH_ONLY, STATUS_FLAGS } from './fd-table.ts';
 import { InodeTimes } from './inode-times.ts';
 
 export interface VfsFileFs extends Partial<AsyncRangedIo> {
@@ -67,7 +68,7 @@ export interface VfsFileOptions {
 
   contents?: Uint8Array;
 
-  orphan?: boolean;
+  orphan?: boolean | DetachedInode;
 
   dirty?: boolean;
 
@@ -135,7 +136,7 @@ export class VfsNode {
 
   orphaned: boolean;
   readonly clock = new InodeTimes();
-  readonly owner = { uid: 0, gid: 0, mode: 0o600 };
+  readonly owner = detachedInode();
 
   id: string | undefined;
 
@@ -231,9 +232,7 @@ export class VfsNode {
   async retainMetadata(): Promise<void> {
     const st = await this.fs.stat?.(this.path).catch(() => undefined);
     if (!st) return;
-    this.owner.uid = st.uid ?? 0;
-    this.owner.gid = st.gid ?? 0;
-    this.owner.mode = st.mode ?? 0o600;
+    Object.assign(this.owner, detachedInode(st));
     if (st.atime) this.clock.atimeMs = st.atime.getTime();
     if (st.mtime) this.clock.mtimeMs = st.mtime.getTime();
     if (st.ctime) this.clock.ctimeMs = st.ctime.getTime();
@@ -853,6 +852,16 @@ export class VfsNodes implements UnlinkHolder {
     return false;
   }
 
+  keptNode(node: VfsNode): boolean {
+    return this.kept.has(node);
+  }
+
+  async keptInode(node: VfsNode): Promise<DetachedInode> {
+    const st = await this.fs.stat?.(node.path);
+    if (!st) throw new KernelError('ESTALE');
+    return detachedInode(st);
+  }
+
   owns(): boolean {
     return false;
   }
@@ -1196,11 +1205,12 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
 
   const node =
     !nodes || opts.orphan
-      ? new VfsNode(fs, opts.path, opts.contents, opts.orphan === true, opts.dirty === true)
+      ? new VfsNode(fs, opts.path, opts.contents, !!opts.orphan, opts.dirty === true)
       : opts.contents !== undefined
         ? nodes.adopt(opts.path, opts.contents, opts.dirty === true, writable, opts.id)
         : nodes.open(opts.path, opts.pin, writable, opts.id, opts.ino);
 
+  if (typeof opts.orphan === 'object') Object.assign(node.owner, detachedInode(opts.orphan));
   return description(node, opts.orphan ? undefined : nodes, opts, readable, writable);
 }
 
@@ -1235,11 +1245,29 @@ function description(
 
   const open: OpenFile = new OpenFile({
     ...(opts.flags & PATH_ONLY ? { pathOnly: true } : {}),
-    reopen(flags) {
-      if (!node.orphaned) return undefined;
-      if ((flags & (O_ACCMODE | O_TRUNC)) !== 0 || !readable) throw new KernelError('EACCES');
-      if (nodes) node.opens++;
-      return description(node, nodes, { path: node.path, flags: 0, position: 0 }, true, false);
+    async reopen(flags, _, authorize) {
+      const owner = node.orphaned
+        ? node.owner
+        : nodes?.keptNode(node)
+          ? await nodes.keptInode(node)
+          : undefined;
+      if (!owner) return undefined;
+      const error = reopenError(owner, flags);
+      if (error) throw new KernelError(error);
+      authorize(owner, node.path);
+      if (flags & O_TRUNC) await serial(() => node.truncate(0));
+      const access = flags & O_ACCMODE;
+      if (nodes) {
+        node.opens++;
+        if (access !== 0) node.writers++;
+      }
+      return description(
+        node,
+        nodes,
+        { path: node.path, flags: flags & (O_ACCMODE | STATUS_FLAGS), position: 0 },
+        access !== O_WRONLY,
+        access !== 0
+      );
     },
     read: readable
       ? (max) =>
@@ -1287,6 +1315,7 @@ function description(
         path: node.path,
         size: await node.statSize(),
         ...(node.orphaned ? { orphan: true as const, times: node.clock } : {}),
+        ...(nodes?.keptNode(node) && { kept: true as const }),
       })),
     clock: node.clock,
     clockOwner: node.owner,

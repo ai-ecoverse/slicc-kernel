@@ -104,6 +104,131 @@ test('a pipe inherited across sudo remains readable but cannot be reopened by an
   assert.equal(got.status, 0, got.stderr);
 });
 
+const privateStdin =
+  'umask 077; printf xyz >/tmp/held; exec 0</tmp/held; rm /tmp/held; printf replacement >/tmp/held; chmod 666 /tmp/held; exec sudo -u cone "$@"';
+
+for (const [name, options] of [
+  ['glue', {}],
+  ['kernel', { emscripten: 'kernel' }],
+  ['JSPI', { emscripten: 'kernel', blocking: 'async' }],
+]) {
+  test(`a deleted regular file cannot be reopened after a change of user in ${name} mode`, {
+    timeout: 60000,
+    skip: name === 'JSPI' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce', ...options });
+    t.after(() => kernel.terminate());
+    const { uid } = await kernel.users.add({ name: 'cone' });
+    if (!options.blocking)
+      for (const pkg of ['wasm-bash', 'wasm-coreutils']) await install(kernel, pkg);
+    for (const f of ['package.json', 'bin/pathfd', 'bin/pathfd.wasm']) {
+      await kernel.writeFile(
+        '/node_modules/pathfd/' + f,
+        await readFile(new URL('fixtures/pathfd/' + f, import.meta.url))
+      );
+    }
+    await kernel.writeFile('/tmp/private-inode', 'xyz', { mode: 0o600 });
+    const got = options.blocking
+      ? await kernel.run(['pathfd', 'dropped-private', String(uid)])
+      : await kernel.run(['bash', '-ec', privateStdin, 'bash', 'pathfd', 'inherited-private']);
+    assert.deepEqual(got, {
+      status: 0,
+      stdout: 'inherited read ok\nrefused reopen ok\n',
+      stderr: '',
+    });
+  });
+}
+
+const wasiDetached = `import os
+p = "detached"
+f = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+os.write(f, b"seed")
+os.unlink(p)
+with open(p, "wb") as replacement: replacement.write(b"replacement")
+a = "/dev/fd/%d" % f
+r = os.open(a, os.O_RDONLY)
+w = os.open(a, os.O_RDWR | os.O_APPEND)
+seen = os.read(r, 4)
+assert seen == b"seed", (seen, os.fstat(f).st_size, os.fstat(r).st_size, os.lseek(r, 0, 1))
+assert os.write(w, b"!") == 1
+assert os.read(r, 1) == b"!"
+assert os.lseek(f, 0, 1) == 4
+t = os.open(a, os.O_WRONLY | os.O_TRUNC)
+assert os.pread(r, 1, 0) == b""
+for fd in (t,w,r,f): os.close(fd)
+with open(p, "rb") as replacement: assert replacement.read() == b"replacement"`;
+
+test('WASI reopens deleted files with new access and checks inherited stdin after sudo', {
+  timeout: 90000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  for (const pkg of ['wasm-bash', 'wasm-coreutils', 'wasix-python']) await install(kernel, pkg);
+  await kernel.users.add({ name: 'cone' });
+  const own = await kernel.run(['python3', '-c', wasiDetached], {
+    user: 'cone',
+    cwd: '/home/cone',
+  });
+  assert.equal(own.status, 0, own.stderr);
+  const crossed = await kernel.run([
+    'bash',
+    '-ec',
+    privateStdin,
+    'bash',
+    'python3',
+    '-c',
+    wasiPrivate,
+  ]);
+  assert.equal(crossed.status, 0, crossed.stderr);
+});
+
+const wasiPrivate = `import errno, os
+assert os.read(0, 1) == b"x"
+try: os.open("/dev/stdin", os.O_RDONLY)
+except OSError as e: assert e.errno == errno.EACCES
+else: raise AssertionError("unexpected reopen")`;
+
+test('JS reopens deleted files with new access and checks inherited stdin after sudo', {
+  timeout: 60000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  for (const pkg of ['wasm-bash', 'wasm-coreutils']) await install(kernel, pkg);
+  await kernel.users.add({ name: 'cone' });
+  await kernel.writeFile(
+    '/node_modules/jsheld/package.json',
+    JSON.stringify({ slicc: { commands: { jsheld: { abi: 'js', module: 'probe.mjs' } } } })
+  );
+  await kernel.writeFile('/node_modules/jsheld/probe.mjs', jsHeld);
+  const own = await kernel.run(['jsheld'], { user: 'cone', cwd: '/home/cone' });
+  assert.deepEqual(own, { status: 0, stdout: 'seed! replacement', stderr: '' });
+  const crossed = await kernel.run(['bash', '-ec', privateStdin, 'bash', 'jsheld', 'cross']);
+  assert.deepEqual(crossed, { status: 0, stdout: 'x EACCES', stderr: '' });
+});
+
+const jsHeld = `export default async function main(ctx) {
+  const text = x => new TextDecoder().decode(x);
+  if (ctx.argv.includes("cross")) {
+    const c = text(await ctx.read(0, 1));
+    try { await ctx.open("/dev/stdin", {read:true}); }
+    catch (e) { await ctx.write(1,c+" "+e.code); return; }
+    throw Error("unexpected reopen");
+  }
+  const f = await ctx.open("detached", {write:true,create:true,mode:0o600});
+  await ctx.write(f.fd,"seed");
+  await ctx.fs.rm("detached");
+  await ctx.fs.writeFile("detached","replacement");
+  const alias = "/proc/self/fd/" + f.fd;
+  const r = await ctx.open(alias, {read:true});
+  const w = await ctx.open(alias, {read:true,write:true,append:true});
+  await ctx.write(w.fd,"!");
+  await ctx.write(1, text(await ctx.read(r.fd,5)));
+  const t = await ctx.open(alias, {write:true,truncate:true});
+  if (await r.size() !== 0) throw Error("truncate missed held inode");
+  for (const file of [t,w,r,f]) await file.close();
+  await ctx.write(1, " " + text(await ctx.fs.readFile("detached")));
+}`;
+
 test('a reopened FIFO follows the held inode across rename, unlink and replacement', {
   timeout: 60000,
 }, async (t) => {

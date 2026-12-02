@@ -12,6 +12,7 @@ import {
   TTY_MODE,
   ttyOpenable,
 } from '../fs/dac.ts';
+import { type DetachedInode, reopenAccess } from '../fs/detached-inode.ts';
 import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import { chownAs } from '../fs/owners.ts';
 import type { FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
@@ -165,7 +166,7 @@ export type WasmSyscall =
 
       contents?: Uint8Array;
 
-      orphan?: boolean;
+      orphan?: boolean | DetachedInode;
 
       truncate?: boolean;
 
@@ -247,7 +248,7 @@ export type WasmSyscall =
       flags?: number;
       position?: number;
       contents?: Uint8Array;
-      orphan?: boolean;
+      orphan?: boolean | DetachedInode;
 
       dirty?: boolean;
 
@@ -1696,12 +1697,11 @@ export class WasmProcess {
     const req = pathOpen(asked);
     if (req.handle !== undefined)
       req.path = this.heldTarget(req.handle, openWants(req.flags, req.truncate));
+    if (req.orphan) return this.fds.install(this.openVfsFile(req), 3);
     if (kernelTree(req.path)) return this.openProc(req, req.path);
-    const device = req.orphan ? undefined : deviceAt(req.path);
+    const device = deviceAt(req.path);
     if (device) return this.openDevice(req, device);
-    const alias = req.orphan
-      ? undefined
-      : await procAlias(this.options.fs, req.path, !req.exclusive);
+    const alias = await procAlias(this.options.fs, req.path, !req.exclusive);
     if (typeof alias === 'object')
       throw Object.assign(new Error(alias.refused), { code: alias.refused });
     if (alias !== undefined) return this.openProc(req, alias);
@@ -2046,7 +2046,7 @@ export class WasmProcess {
         flags: req.flags,
         position: req.position,
         ...(req.contents !== undefined ? { contents: req.contents } : {}),
-        ...(req.orphan ? { orphan: true } : {}),
+        ...(req.orphan ? { orphan: req.orphan } : {}),
         ...(req.truncate ? { truncate: true } : {}),
         ...(req.create ? { create: true } : {}),
         ...(req.pin ? { pin: req.pin } : {}),
@@ -2098,7 +2098,7 @@ export class WasmProcess {
   ): Promise<OpenFile | undefined> {
     const { file } = source;
     if (file instanceof KernelSocket || isDatagram(file)) throw new KernelError('ENXIO');
-    const want = accessBits(openWants(flags));
+    const want = reopenAccess(flags);
     const guard = this.guarded();
     const check = (owner: Perm, path: string) => {
       if (guard && !permits(guard.cred, owner, want, false)) deny(guard, 'open', path);
@@ -2111,7 +2111,8 @@ export class WasmProcess {
       return this.fifoEnd(path, st, flags, cancelled);
     }
     if (!file.stat && file.clockOwner) check(file.clockOwner, 'pipe');
-    if (file.reopen) return file.reopen(flags, (inner) => this.reopenFile(inner, flags, cancelled));
+    if (file.reopen)
+      return file.reopen(flags, (inner) => this.reopenFile(inner, flags, cancelled), check);
     if (!file.tty && !file.pty) return undefined;
     if (file.tty?.owner) check(file.tty.owner, file.tty.name ?? '/dev/tty');
     const access = openAccess(flags);
@@ -2441,7 +2442,7 @@ export class WasmProcess {
           flags,
           position: req.position ?? 0,
           ...(req.contents !== undefined ? { contents: req.contents } : {}),
-          ...(req.orphan ? { orphan: true } : {}),
+          ...(req.orphan ? { orphan: req.orphan } : {}),
           ...(req.dirty ? { dirty: true } : {}),
           ...(req.pin ? { pin: req.pin } : {}),
           ...(id !== undefined ? { id } : {}),

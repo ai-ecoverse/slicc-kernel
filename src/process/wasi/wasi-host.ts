@@ -1697,7 +1697,7 @@ export class WasiHost {
         if (st.isDirectory) throw new WasiError('EISDIR');
         if (dir) throw new WasiError('ENOTDIR');
         const linked = linkedOf(st);
-        fds.unlinking(path, linked);
+        fds.unlinking(path, st);
         o.fs.unlink(path);
         fds.unlinked(path, linked);
       },

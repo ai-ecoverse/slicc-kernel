@@ -129,7 +129,7 @@ export class FileBuffer {
 
   load(): Uint8Array {
     const view = this.watch?.view;
-    if (this.data && view && this.watch && !this.dirty) {
+    if (!this.orphaned && this.data && view && this.watch && !this.dirty) {
       const { now, changed } = watchedChange(this.watch, this.seen, this.path);
       this.seen = now;
       if (changed) this.data = undefined;
@@ -162,6 +162,7 @@ export class FileBuffer {
   }
 
   private crowded(): boolean {
+    if (this.orphaned) return false;
     if (this.held()) this.peered = true;
     return this.peered;
   }
@@ -234,7 +235,7 @@ export class FileBuffer {
     }
     this.dirty = true;
     if (this.ranged) {
-      this.ranged.write(at, bytes, readable);
+      this.ranged.write(at, bytes, this.orphaned || readable);
       return bytes.length;
     }
     this.load();

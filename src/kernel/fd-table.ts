@@ -1,4 +1,4 @@
-import type { FsStat } from '../fs/types.ts';
+import type { FsStat, Perm } from '../fs/types.ts';
 import type { ClipboardChannel } from './clipboard.ts';
 import type { DeviceChannel } from './devices.ts';
 import type { EmbedderChannel } from './embedder.ts';
@@ -93,7 +93,11 @@ export const STATUS_FLAGS = 0o2000 | 0o4000;
 
 export interface KernelFile {
   pathOnly?: true;
-  reopen?(flags: number, open: ReopenFile): OpenFile | undefined | Promise<OpenFile | undefined>;
+  reopen?(
+    flags: number,
+    open: ReopenFile,
+    authorize: (owner: Perm, path: string) => void
+  ): OpenFile | undefined | Promise<OpenFile | undefined>;
 
   read?(max: number, signal?: AbortSignal): Promise<Uint8Array>;
 

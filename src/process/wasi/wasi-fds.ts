@@ -1,7 +1,9 @@
 import { renameWait } from '../../fs/changes.ts';
+import { detachedInode, reopenError } from '../../fs/detached-inode.ts';
 import { heldDirectoryPath } from '../../fs/dev-removal.ts';
 import { linkedWatch } from '../../fs/ranged.ts';
 import { parentOf } from '../../fs/walk.ts';
+import type { Cred } from '../../kernel/cred.ts';
 import { BY_ID } from '../../kernel/devices.ts';
 import {
   type DeviceAccess,
@@ -103,6 +105,7 @@ export class WasiFds {
 
   private readonly reported = new WeakSet<FileBuffer>();
   private readonly readers = new WeakSet<FileBuffer>();
+  private readonly writeOnly = new WeakSet<FileBuffer>();
 
   private readonly byId = new Map<string, FileBuffer>();
 
@@ -854,7 +857,12 @@ export class WasiFds {
   replacing(path: string): void {
     for (const [p, buffer] of this.buffers) {
       if (!within(p, path)) continue;
+      if (this.writeOnly.has(buffer)) {
+        this.promoteFiles(buffer);
+        continue;
+      }
       try {
+        this.retainInode(buffer, this.fs.stat(p));
         buffer.prefetch();
       } catch {
         buffer.spoil();
@@ -862,9 +870,16 @@ export class WasiFds {
     }
   }
 
-  unlinking(path: string, linked?: SyncFsBridgeStat): void {
+  private retainInode(buffer: FileBuffer, stat: SyncFsBridgeStat): void {
+    if (!this.otherFile(buffer, stat)) buffer.bound = stat;
+  }
+
+  unlinking(path: string, stat?: SyncFsBridgeStat): void {
     const buffer = this.buffers.get(path);
+    if (buffer && stat) this.retainInode(buffer, stat);
+    const linked = (stat?.nlink ?? 1) > 1 ? stat : undefined;
     if (buffer && this.survives(buffer, linked)) buffer.flush();
+    else if (buffer && this.writeOnly.has(buffer)) this.promoteFiles(buffer);
     else buffer?.keep();
     if (this.shared) this.kernel.call({ op: 'fd-path-unlinking', path });
   }
@@ -1263,11 +1278,20 @@ export class WasiFds {
     });
   }
 
-  detachedReader(source: LocalFile, nonblock: boolean, append: boolean): number {
-    if (!source.readable || !source.buffer.isOrphan()) throw new WasiError('EACCES');
-    const file = new LocalFile(source.buffer, true, false, append);
+  detachedFile(source: LocalFile, flags: number): number {
+    const cred = this.fs.owners ? (this.kernel.call({ op: 'proc-cred' }) as Cred) : undefined;
+    const error = reopenError(detachedInode(source.buffer.bound), flags, cred);
+    if (error) throw new WasiError(error);
+    if (flags & 0o1000) source.buffer.truncate(0);
+    const access = flags & 3;
+    const file = new LocalFile(
+      source.buffer,
+      access !== O_WRONLY,
+      access !== 0,
+      !!(flags & O_APPEND)
+    );
     file.ino = source.ino;
-    file.nonblock = nonblock;
+    file.nonblock = !!(flags & O_NONBLOCK);
     const fd = this.install({ type: 'file', file });
     source.buffer.opens++;
     return fd;
@@ -1343,6 +1367,7 @@ export class WasiFds {
     const buffer = this.freshBuffer(path, existing, oflags, wantOf(oflags, rights), mode, created);
     buffer.opens++;
     if (!writable) this.readers.add(buffer);
+    if (!readable) this.writeOnly.add(buffer);
     const file = new LocalFile(buffer, readable, writable, (fdflags & FDFLAGS.APPEND) !== 0);
     file.nonblock = (fdflags & FDFLAGS.NONBLOCK) !== 0;
     file.ino = existing?.ino;
@@ -1545,7 +1570,10 @@ export class WasiFds {
       this.bump(at);
       return at;
     }
-    if (e.type === 'file') e.file.refs++;
+    if (e.type === 'file') {
+      if (e.file.buffer.isOrphan()) return this.detachedFile(e.file, flags);
+      e.file.refs++;
+    }
     return this.install(e.type === 'file' ? e : { ...e });
   }
 }
@@ -1649,7 +1677,7 @@ function promoteRequest(fd: number, f: LocalFile): Extract<WasmSyscall, { op: 'f
     path: f.path,
     flags: fileFlags(f.readable, f.writable, f.append) | (f.nonblock ? O_NONBLOCK : 0),
     position: f.offset,
-    ...(orphan ? { orphan: true, contents: f.buffer.contents() } : {}),
+    ...(orphan ? { orphan: detachedInode(f.buffer.bound), contents: f.buffer.contents() } : {}),
     ...(!orphan && f.buffer.pin !== undefined
       ? { pin: { version: f.buffer.pin, size: f.buffer.size() } }
       : {}),
