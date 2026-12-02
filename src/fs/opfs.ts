@@ -733,7 +733,14 @@ export class OpfsFs implements KernelFs {
     owner: NewOwner | undefined,
     directory: boolean
   ): Promise<Partial<MetaEntry> | undefined> {
-    if (!this.owners || !owner) return undefined;
+    if (!owner) return undefined;
+    if (!this.owners) {
+      if (directory) return undefined;
+      const mode = owner.mode === undefined ? undefined : owner.mode & PERM_MASK;
+      return mode !== undefined && mode !== (this.mode(path, directory, undefined) & PERM_MASK)
+        ? { mode }
+        : undefined;
+    }
     const entries = await this.meta.get(chain(path));
     const self = entries.pop();
     const parent = entries.at(-1);
@@ -762,9 +769,7 @@ export class OpfsFs implements KernelFs {
           ? 'fifo'
           : undefined;
     const unique = kind === 'fifo' ? { ino: inodeOf(`${path}\0${crypto.randomUUID()}`) } : {};
-    const fifoMode =
-      owner?.fifo && owner.mode !== undefined ? { mode: owner.mode & PERM_MASK } : {};
-    const fields = kind ? { ...owned, ...fifoMode, ...unique, [kind]: true as const } : owned;
+    const fields = kind ? { ...owned, ...unique, [kind]: true as const } : owned;
     if (fields) await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
   }
 

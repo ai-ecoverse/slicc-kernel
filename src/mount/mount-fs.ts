@@ -1069,7 +1069,9 @@ class MountFs implements KernelFs {
     directory: boolean
   ): Promise<DriverOwner | undefined> {
     const { mount, rel } = found;
-    if (!owner || !mount.owners || !mount.caps.owners) return undefined;
+    if (!owner) return undefined;
+    if (!mount.owners || !mount.caps.owners)
+      return directory || owner.mode === undefined ? undefined : { mode: owner.mode };
     const dir = parentOf(real);
     const above = statOf(await this.table.getattr(mount, dir, parentOf(rel)), dir, mount);
     const setgid = (above.mode & S_ISGID) !== 0;
@@ -1176,7 +1178,7 @@ class MountFs implements KernelFs {
   private async mkfifo(found: Located, real: string, owner: NewOwner): Promise<void> {
     const { mount, rel } = found;
     if (!mount.caps.fifos) throw errnoError('EPERM', `${real}: this mount has no FIFOs`);
-    const made = (await this.driverOwner(found, real, owner, false)) ?? { mode: owner.mode };
+    const made = await this.driverOwner(found, real, owner, false);
     await this.table.commit(real);
     this.table.forget(mount, real);
     try {
