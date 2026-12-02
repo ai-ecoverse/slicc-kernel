@@ -16,15 +16,10 @@ export const RIGHTS_IN_FLIGHT = 1024;
 const RECEIVE_MAX = 1024 * 1024;
 const CTRUNC = 1;
 
-interface Passed {
-  file: OpenFile;
-  status: number | undefined;
-}
-
 export class RightsMark implements PipeMark {
   readonly at: number;
-  readonly passed: Passed[];
-  constructor(at: number, passed: Passed[]) {
+  readonly passed: OpenFile[];
+  constructor(at: number, passed: OpenFile[]) {
     this.at = at;
     this.passed = passed;
   }
@@ -32,7 +27,7 @@ export class RightsMark implements PipeMark {
     return this.passed.length;
   }
   drop(): void {
-    for (const { file } of this.passed) void Promise.resolve(file.release()).catch(() => undefined);
+    for (const file of this.passed) void Promise.resolve(file.release()).catch(() => undefined);
   }
 }
 
@@ -71,12 +66,12 @@ export async function sendRights(
   if (req.nonblock) signal = AbortSignal.abort();
   if (req.fds.length === 0) return carrier.write(req.body, signal);
   if (req.fds.length > RIGHTS_MAX || req.body.length === 0) throw new KernelError('EINVAL');
-  const passed = req.fds.map((fd) => ({ file: fds.get(fd), status: fds.statusFlags(fd) }));
-  for (const { file } of passed) {
+  const passed = req.fds.map((fd) => fds.get(fd));
+  for (const file of passed) {
     const errno = refusal(file.file);
     if (errno) throw new KernelError(errno, 'this descriptor cannot be passed');
   }
-  for (const { file } of passed) file.retain();
+  for (const file of passed) file.retain();
   let handed = false;
   const mark = (at: number, inFlight: number): RightsMark => {
     if (inFlight + passed.length > RIGHTS_IN_FLIGHT) {
@@ -100,14 +95,13 @@ export interface ReceiveRights {
   nonblock: boolean;
 }
 
-function installed(fds: FdTable, passed: Passed, cloexec: boolean): number | undefined {
+function installed(fds: FdTable, passed: OpenFile, cloexec: boolean): number | undefined {
   let fd: number;
   try {
-    fd = fds.install(passed.file);
+    fd = fds.install(passed);
   } catch {
     return undefined;
   }
-  if (passed.status !== undefined) fds.setStatusFlags(fd, passed.status);
   if (cloexec) fds.setCloseOnExec(fd);
   return fd;
 }

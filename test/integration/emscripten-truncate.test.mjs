@@ -20,6 +20,21 @@ async function install(kernel, name) {
   }
 }
 
+async function installProbe(kernel) {
+  for (const file of [
+    'package.json',
+    'bin/pathtrunc',
+    'bin/pathtrunc.wasm',
+    'bin/pathtrunc32',
+    'bin/pathtrunc32.wasm',
+  ]) {
+    await kernel.writeFile(
+      `/node_modules/pathtrunc/${file}`,
+      await readFile(new URL(file, fixture))
+    );
+  }
+}
+
 const SCRIPT = [
   'pathtrunc 4 f',
   'pathtrunc32 2 l',
@@ -70,6 +85,50 @@ function expected(users, glue) {
 const JSPI =
   typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function';
 
+for (const blocking of ['sync', 'async']) {
+  for (const mode of ['truncate-locked', 'truncate-full']) {
+    test(`pathname truncate keeps a process's record lock on the ${blocking} Emscripten kernel host${mode === 'truncate-full' ? ' at EMFILE' : ''} (#2044)`, {
+      timeout: 60_000,
+      skip: blocking === 'async' && !JSPI,
+    }, async (t) => {
+      const kernel = await createNodeKernel({ emscripten: 'kernel', blocking, users: 'enforce' });
+      t.after(() => kernel.terminate());
+      await installProbe(kernel);
+      await kernel.writeFile('/tmp/f', 'contents');
+      const ready = Promise.withResolvers();
+      let pid;
+      let output = '';
+      const holder = kernel.run(['pathtrunc', mode, '/tmp/f'], {
+        cwd: '/tmp',
+        onStarted: (p) => {
+          pid = p;
+        },
+        onStdout: (text) => {
+          output += text;
+          if (output.includes('truncated\n')) ready.resolve();
+        },
+      });
+      const query = () => kernel.run(['pathtrunc', 'query-lock', '/tmp/f'], { cwd: '/tmp' });
+      try {
+        await Promise.race([
+          ready.promise,
+          holder.then((r) => assert.fail('holder exited before truncating: ' + JSON.stringify(r))),
+        ]);
+        assert.deepEqual(await query(), {
+          status: 0,
+          stdout: `write lock pid=${pid}\n`,
+          stderr: '',
+        });
+        assert.equal((await kernel.readFile('/tmp/f')).length, 0);
+      } finally {
+        await kernel.writeFile('/tmp/release', 'go');
+      }
+      assert.deepEqual(await holder, { status: 0, stdout: 'truncated\n', stderr: '' });
+      assert.deepEqual(await query(), { status: 0, stdout: 'unlocked\n', stderr: '' });
+    });
+  }
+}
+
 for (const [where, options] of [
   ['in its glue', {}],
   ['the kernel runs itself', { emscripten: 'kernel' }],
@@ -83,18 +142,7 @@ for (const [where, options] of [
       const kernel = await createNodeKernel({ users, ...options });
       t.after(() => kernel.terminate());
       for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
-      for (const file of [
-        'package.json',
-        'bin/pathtrunc',
-        'bin/pathtrunc.wasm',
-        'bin/pathtrunc32',
-        'bin/pathtrunc32.wasm',
-      ]) {
-        await kernel.writeFile(
-          `/node_modules/pathtrunc/${file}`,
-          await readFile(new URL(file, fixture))
-        );
-      }
+      await installProbe(kernel);
       const as = users === 'enforce' ? { user: 'cone' } : {};
       if (users === 'enforce') await kernel.users.add({ name: 'cone' });
       else await kernel.run(['mkdir', '-p', '/home/cone'], { cwd: '/' });

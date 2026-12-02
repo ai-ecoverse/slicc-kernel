@@ -245,40 +245,65 @@ test('a tab that joins while another tab is slow writing back its appends keeps 
   assert.deepEqual(counted, ok('200 200 50 250\n'));
 });
 
+async function duringPhase(operation, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(label)), 60000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 test('a tab whose flushing peer dies before answering still appends, once that peer is gone (#1556, #1557)', {
   timeout: 600_000,
 }, async (t) => {
-  const { page } = await booted(chrome, t, { worker: '/slow-flush-worker.js?ms=600000' });
-  await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
+  const events = 'flush-death-' + crypto.randomUUID();
+  const worker = '/slow-flush-worker.js?events=' + events;
+  const { page, bash } = await booted(chrome, t, { worker: worker + '&name=log&ms=600000' });
   await installPackage(page, 'wasm-coreutils');
   assert.deepEqual(
-    await sh(
-      page,
-      'rm -rf /root/ap && mkdir -p /root/ap && : > /root/ap/go && echo a > /root/ap/log && echo made'
-    ),
-    ok('made\n')
+    await bash('rm -rf /root/ap && mkdir -p /root/ap && : > /root/ap/go', { cwd: '/' }),
+    ok()
   );
-  const held = [
-    'import os, time',
-    "fd = os.open('/root/ap/log', os.O_WRONLY | os.O_APPEND)",
-    "os.write(fd, b'x\\n')",
-    'time.sleep(600)',
-  ].join('\n');
-  await page.evaluate((s) => {
-    void window.kernel.run(['python3', '-c', s], { cwd: '/' });
-  }, held);
-  await sleep(2000);
-  const other = await peerTab(page, { wait: false });
-  assert.deepEqual(await sh(other, JSAPP), ok('installed\n'));
-  await other.evaluate(() => {
-    window.appending = window.kernel.run(['jsapp', 'y', '3'], { cwd: '/' });
-  });
-  await sleep(3000);
-  await page.evaluate(() => window.kernel.terminate());
-  const y = await Promise.race([
-    other.evaluate(() => window.appending),
-    sleep(60_000).then(() => 'stuck'),
-  ]);
-  assert.notEqual(y, 'stuck', 'the append never ran after its flushing peer died');
-  assert.equal(y.stdout, '3\n', JSON.stringify(y));
+  assert.deepEqual(await sh(page, JSAPP), ok('installed\n'));
+  await duringPhase(
+    page.evaluate(async (key) => {
+      await window.opfs.write('root/ap/log', 'a\n');
+      const bus = new BroadcastChannel(key);
+      const stalled = Promise.withResolvers();
+      const killed = Promise.withResolvers();
+      window.flushingPeerDeath = killed.promise;
+      bus.onmessage = ({ data }) => {
+        if (data.start) stalled.resolve();
+        if (data.flushing) {
+          bus.close();
+          killed.resolve(window.kernel.terminate());
+        }
+      };
+      const writing = window.kernel.run(['jsapp', 'x', '1'], { cwd: '/' }).then((result) => {
+        throw new Error('holder exited before its write stalled: ' + JSON.stringify(result));
+      });
+      await Promise.race([stalled.promise, writing]);
+    }, events),
+    'the holder never entered the stalled OPFS write'
+  );
+  const other = await duringPhase(
+    peerTab(page, { worker: worker + '&observe', wait: false }),
+    'the joiner did not boot after the holder was stalled'
+  );
+  await duringPhase(
+    page.evaluate(() => window.flushingPeerDeath),
+    'the joiner did not observe the pending flush'
+  );
+  const y = await duringPhase(
+    other.evaluate(() => window.kernel.run(['jsapp', 'y', '3'], { cwd: '/' })),
+    'the append never ran after its flushing peer died'
+  );
+  assert.deepEqual(y, ok('3\n'));
+  assert.equal(await other.evaluate(() => window.opfs.read('root/ap/log')), 'a\ny0\ny1\ny2\n');
 });

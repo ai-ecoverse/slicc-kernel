@@ -1,4 +1,5 @@
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
+import { STATUS_FLAGS } from '../kernel/fd-table.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
 import type { MountLine } from '../kernel/proc-info.ts';
 import { liveBridge } from '../realm/live-directory.ts';
@@ -7,7 +8,12 @@ import { withWriteHold } from '../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../version.ts';
 import { signed64 } from './emscripten/i64.ts';
 import { descriptorPath } from './fd-path.ts';
-import type { ProcessFs, ProcessStream, ProcessSys } from './kernel-streams.ts';
+import {
+  O_NONBLOCK,
+  type ProcessFs,
+  type ProcessStream,
+  type ProcessSys,
+} from './kernel-streams.ts';
 import { type LockDeps, recordLock } from './process-locks.ts';
 import { type PtyKernel, ptyIoctl } from './process-pty.ts';
 import { wasiErrno } from './wasi-errno.ts';
@@ -19,6 +25,7 @@ const F_DUPFD = 0;
 const F_GETFD = 1;
 const F_SETFD = 2;
 const F_GETFL = 3;
+const F_SETFL = 4;
 const F_DUPFD_CLOEXEC = 1030;
 
 type CloexecStream = Pick<ProcessStream, 'sliccCloexec'>;
@@ -75,6 +82,7 @@ export interface CloexecDeps {
 
   heap(): Int32Array | undefined;
 
+  status?: Pick<ProcessSys, 'statusFlags' | 'setStatusFlags'>;
   pty?: PtyKernel;
 
   timer?: { arm(ms: number): void };
@@ -110,6 +118,35 @@ function pathFcntl(fcntl: GlueSyscall, deps: CloexecDeps): GlueSyscall {
     !PATH_FCNTL.has(cmd) && pathOnly(deps, fd) ? -EBADF : fcntl(fd, cmd, ...rest);
 }
 
+function statusFcntl(
+  fcntl: GlueSyscall,
+  deps: CloexecDeps,
+  fd: number,
+  cmd: number,
+  varargs: number
+): number {
+  const stream = deps.fs()?.getStream(fd);
+  const kfd = stream?.sliccKernelFd;
+  try {
+    if (stream && kfd !== undefined && deps.status?.statusFlags && deps.status.setStatusFlags) {
+      if (cmd === F_GETFL)
+        return (
+          (stream.flags & ~(STATUS_FLAGS | O_CLOEXEC)) |
+          (deps.status.statusFlags(kfd) & STATUS_FLAGS)
+        );
+      const arg = deps.heap()?.[varargs >> 2];
+      if (arg === undefined) return -wasiErrno('EINVAL');
+      deps.status.setStatusFlags(kfd, arg & STATUS_FLAGS);
+      stream.flags = (stream.flags & ~STATUS_FLAGS) | (arg & STATUS_FLAGS);
+      return 0;
+    }
+    const result = fcntl(fd, cmd, varargs);
+    return cmd === F_GETFL && result >= 0 ? result & ~O_CLOEXEC : result;
+  } catch (e) {
+    return -errnoOf(e);
+  }
+}
+
 function cloexecFcntl(fcntl: GlueSyscall, deps: CloexecDeps): GlueSyscall {
   const mark = marker(deps);
   return (fd, cmd, varargs) => {
@@ -118,10 +155,7 @@ function cloexecFcntl(fcntl: GlueSyscall, deps: CloexecDeps): GlueSyscall {
       if (copy >= 0) mark(copy, true);
       return copy;
     }
-    if (cmd === F_GETFL) {
-      const flags = fcntl(fd, cmd, varargs);
-      return flags < 0 ? flags : flags & ~O_CLOEXEC;
-    }
+    if (cmd === F_GETFL || cmd === F_SETFL) return statusFcntl(fcntl, deps, fd, cmd, varargs);
     if (cmd !== F_GETFD && cmd !== F_SETFD) return fcntl(fd, cmd, varargs);
     const stream = deps.fs()?.getStream(fd);
     if (!stream) return -wasiErrno('EBADF');
@@ -138,9 +172,14 @@ function cloexecPipe2(pipe2: GlueSyscall, deps: CloexecDeps): GlueSyscall {
   return (fdPtr, flags) => {
     const r = pipe2(fdPtr, flags & ~O_CLOEXEC);
     const heap = deps.heap();
-    if (r === 0 && flags & O_CLOEXEC && heap) {
-      mark(heap[fdPtr >> 2] as number, true);
-      mark(heap[(fdPtr >> 2) + 1] as number, true);
+    if (r === 0 && heap) {
+      for (const fd of [heap[fdPtr >> 2], heap[(fdPtr >> 2) + 1]]) {
+        if (flags & O_CLOEXEC) mark(fd, true);
+        if (flags & O_NONBLOCK) {
+          const kfd = deps.fs()?.getStream(fd)?.sliccKernelFd;
+          if (kfd !== undefined) deps.status?.setStatusFlags?.(kfd, O_NONBLOCK);
+        }
+      }
     }
     return r;
   };
@@ -1097,6 +1136,7 @@ const AT_EACCESS = 0x200;
 interface AccessFs {
   sliccPathText?(bytes: Uint8Array): string;
   sliccPathArg?(name: string): object;
+  sliccOperandSize?(path: string): void;
   sliccSearch?: 'access' | 'eaccess' | undefined;
   lookupPath?(path: string, opts: { follow: boolean }): { node: LiveFsNode };
   cwd?(): string;
@@ -1108,6 +1148,22 @@ const PATH_MAX = 4096;
 interface Snapshot {
   bytes: Uint8Array;
   name: string;
+  original?: string;
+}
+
+function atOperand(fs: ProcessFs, fd: number, snap: Snapshot | null): Snapshot | null {
+  if (
+    !snap?.name ||
+    snap.name.startsWith('/') ||
+    fd === AT_FDCWD ||
+    !fs.getStream?.(fd)?.sliccDirectory
+  )
+    return snap;
+  const root = '/proc/self/fd/' + fd + '/';
+  const bytes = new Uint8Array(root.length + snap.bytes.length);
+  bytes.set(new TextEncoder().encode(root));
+  bytes.set(snap.bytes, root.length);
+  return { name: root + snap.name, bytes, original: snap.name };
 }
 
 type PathArg = number | object;
@@ -1203,6 +1259,22 @@ export function onStack(
     return run(ptrs);
   } finally {
     restore(sp);
+  }
+}
+
+function withOperandLengths(
+  fs: AccessFs,
+  names: readonly (Snapshot | null)[],
+  run: () => number
+): number {
+  const size = fs.sliccOperandSize;
+  if (!size || !names.some((n) => n?.original !== undefined)) return run();
+  fs.sliccOperandSize = (p) =>
+    size.call(fs, names.find((n) => n?.name === p && n.original !== undefined)?.original ?? p);
+  try {
+    return run();
+  } finally {
+    fs.sliccOperandSize = size;
   }
 }
 
@@ -1338,19 +1410,91 @@ interface PathPair {
   to: Snapshot | null;
 }
 
+type PairLookup = 'parent' | boolean;
+
+function pairPath(fs: ProcessFs, name: string, fd: number): string | undefined {
+  if (!name || name.startsWith('/') || fd === AT_FDCWD) return name;
+  try {
+    const stream = fs.getStream(fd);
+    return stream?.path && fs.isDir(stream.node.mode) ? `${stream.path}/${name}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function devicePairError(
+  fs: ProcessFs,
+  from: string | undefined,
+  to: string | undefined,
+  lookup: PairLookup,
+  refused: number
+): number {
+  if (!from || !to || !fs.sliccSearchedPath) return refused;
+  let sourceFound = false;
+  try {
+    const source = fs.sliccSearchedPath(
+      from,
+      lookup === 'parent' ? { parent: true } : { follow: lookup }
+    );
+    sourceFound = true;
+    const destination = fs.sliccSearchedPath(to, { parent: true });
+    if (lookup !== 'parent' && to.endsWith('/')) {
+      fs.sliccSearchedPath(to, { follow: true });
+      return -wasiErrno('EEXIST');
+    }
+    if (
+      destination.mount &&
+      !destination.live &&
+      source.mount &&
+      (source.live || source.mount !== destination.mount)
+    )
+      return -wasiErrno('EXDEV');
+  } catch (err) {
+    const n = (err as { errno?: number } | null)?.errno;
+    if (
+      n === wasiErrno('EACCES') ||
+      n === wasiErrno('ENAMETOOLONG') ||
+      (sourceFound && (n === wasiErrno('ENOENT') || n === wasiErrno('ENOTDIR')))
+    )
+      return -n;
+  }
+  return refused;
+}
+
 function checkedPair(
   fs: ProcessFs & CreationFs,
   heap: WebAssembly.Memory,
+  sourceFd: number,
   src: number,
+  dirfd: number,
   dst: number,
-  dirfd: number
-): PathPair | number {
-  const from = capturePath(fs, heap, src);
-  if (typeof from === 'number') return from;
-  const to = capturePath(fs, heap, dst);
-  if (typeof to === 'number') return to;
-  const refused = to ? refusedCreation(fs, dirfd, to.name, 'entry') : 0;
-  return refused || { from, to };
+  lookup: PairLookup,
+  run: (pair: PathPair) => number
+): number {
+  const a = capturePath(fs, heap, src);
+  if (typeof a === 'number') return a;
+  const b = capturePath(fs, heap, dst);
+  if (typeof b === 'number') return b;
+  const from = atOperand(fs, sourceFd, a),
+    to = atOperand(fs, dirfd, b);
+  return withOperandLengths(fs, [from, to], () => {
+    const refused = to ? refusedCreation(fs, dirfd, to.name, 'entry') : 0;
+    if (
+      refused &&
+      from &&
+      to &&
+      (refused === -wasiErrno('EPERM') || refused === -wasiErrno('EACCES'))
+    ) {
+      return devicePairError(
+        fs,
+        pairPath(fs, from.name, sourceFd),
+        pairPath(fs, to.name, dirfd),
+        lookup,
+        refused
+      );
+    }
+    return refused || run({ from, to });
+  });
 }
 
 export function kernelLink(
@@ -1367,26 +1511,34 @@ export function kernelLink(
       const heap = memory();
       if (!Fs) return own(olddirfd, oldpath, newdirfd, newpath, flags);
       if (!heap || (!Fs.lookupPath && !legacy)) return -wasiErrno('ENOTSUP');
-      const pair = checkedPair(Fs, heap, oldpath, newpath, newdirfd);
-      if (typeof pair === 'number') return pair;
-      const { from: a, to: b } = pair;
-      if (!a && !b) return own(olddirfd, 0, newdirfd, 0, flags);
-      const at = (dirfd: number, name: string) =>
-        name.startsWith('/') ? name : `${baseOf(Fs, dirfd)}/${name}`;
-      try {
-        const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
-        if (
-          a &&
-          b &&
-          Fs.lookupPath &&
-          linkLive(Fs as LiveLinkFs, at(olddirfd, a.name), at(newdirfd, b.name), follow)
-        )
-          return 0;
-      } catch (err) {
-        return -errnoOf(err);
-      }
-      return once(Fs, stack, heap, [a, b], ([x, y]) =>
-        forward(own, olddirfd, x as PathArg, newdirfd, y as PathArg, flags)
+      const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
+      return checkedPair(
+        Fs,
+        heap,
+        olddirfd,
+        oldpath,
+        newdirfd,
+        newpath,
+        follow,
+        ({ from: a, to: b }) => {
+          if (!a && !b) return own(olddirfd, 0, newdirfd, 0, flags);
+          const at = (dirfd: number, name: string) =>
+            name.startsWith('/') ? name : `${baseOf(Fs, dirfd)}/${name}`;
+          try {
+            if (
+              a &&
+              b &&
+              Fs.lookupPath &&
+              linkLive(Fs as LiveLinkFs, at(olddirfd, a.name), at(newdirfd, b.name), follow)
+            )
+              return 0;
+          } catch (err) {
+            return -errnoOf(err);
+          }
+          return once(Fs, stack, heap, [a, b], ([x, y]) =>
+            forward(own, olddirfd, x as PathArg, newdirfd, y as PathArg, flags)
+          );
+        }
       );
     };
   wrapImport(imports, 'linkat', glue, (own) => linkAt(own));
@@ -1499,14 +1651,23 @@ function renameCreations(
       if (!Fs) return own(...args);
       if (!heap) return -wasiErrno('ENOTSUP');
       const fd = dest === 1 ? AT_FDCWD : (args[dest - 1] as number);
-      const pair = checkedPair(Fs, heap, args[source] as number, args[dest] as number, fd);
-      if (typeof pair === 'number') return pair;
-      return once(Fs, stack, heap, [pair.from, pair.to], (copies) => {
-        const sent: PathArg[] = [...args];
-        sent[source] = copies[0] as PathArg;
-        sent[dest] = copies[1] as PathArg;
-        return forward(own, ...sent);
-      });
+      const sourceFd = source === 0 ? AT_FDCWD : (args[source - 1] as number);
+      return checkedPair(
+        Fs,
+        heap,
+        sourceFd,
+        args[source] as number,
+        fd,
+        args[dest] as number,
+        'parent',
+        (pair) =>
+          once(Fs, stack, heap, [pair.from, pair.to], (copies) => {
+            const sent: PathArg[] = [...args];
+            sent[source] = copies[0] as PathArg;
+            sent[dest] = copies[1] as PathArg;
+            return forward(own, ...sent);
+          })
+      );
     });
   };
   install('renameat', 1, 3);
@@ -1525,7 +1686,8 @@ export function devCreations(
     dirfd: number,
     ptr: number,
     made: (ptr: PathArg) => number,
-    create: 'entry' | 'open' | undefined
+    create: 'entry' | 'open' | undefined,
+    directoryOperand = false
   ): number => {
     const Fs = fs() as (ProcessFs & CreationFs) | undefined;
     const heap = memory();
@@ -1534,9 +1696,12 @@ export function devCreations(
     const snapshot = capturePath(Fs, heap, ptr);
     if (snapshot === null) return made(0);
     if (typeof snapshot === 'number') return snapshot;
-    const refused = refusedCreation(Fs, dirfd, snapshot.name, create);
-    if (refused !== 0) return refused;
-    return once(Fs, stack, heap, [snapshot], ([copy]) => made(copy as PathArg));
+    const target = directoryOperand ? atOperand(Fs, dirfd, snapshot)! : snapshot;
+    return withOperandLengths(Fs, [target], () => {
+      const refused = refusedCreation(Fs, dirfd, target.name, create);
+      if (refused !== 0) return refused;
+      return once(Fs, stack, heap, [target], ([copy]) => made(copy as PathArg));
+    });
   };
   renameCreations(imports, fs, memory, glue, stack);
   wrapImport(
@@ -1601,7 +1766,7 @@ export function devCreations(
     'symlinkat',
     glue,
     (own) => (target, dirfd, path) =>
-      creating(dirfd, path, (p) => forward(own, target, dirfd, p), 'entry')
+      creating(dirfd, path, (p) => forward(own, target, dirfd, p), 'entry', true)
   );
 }
 

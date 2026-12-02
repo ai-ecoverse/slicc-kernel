@@ -120,11 +120,9 @@ function streamed(ctx: EmContext, fd: number): boolean {
 
 function streamWrite(ctx: EmContext): WasiFunction {
   return positive((fd: number, iov: number, n: number, out: number) => {
-    const e = ctx.host.fds.get(fd);
-    const nonblock = e.type === 'kernel' && e.nonblock;
     let written: number;
     try {
-      written = ctx.sys.write(fd, ctx.mem.gather(iov, n), { nonblock });
+      written = ctx.sys.write(fd, ctx.mem.gather(iov, n));
     } catch (err) {
       if ((err as { code?: unknown }).code === 'EPIPE' && !sigpipeSpared(ctx)) {
         throw new WasiExit(KILLED_BY_SIGPIPE);

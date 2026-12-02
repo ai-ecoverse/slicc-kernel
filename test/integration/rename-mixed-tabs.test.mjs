@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { launch as start } from '@ai-ecoverse/slicc-shared-web/harness';
 import { booted, installPackage, ok } from './kernel.mjs';
+import { releasedKernel } from './released-kernel.mjs';
 import { joined, sh, tree, whole, wholeAs } from './rename-tabs.mjs';
 
 const FILES = 120;
@@ -15,14 +16,17 @@ let prev;
 let chrome;
 
 async function released() {
-  const meta = await (
-    await fetch('https://registry.npmjs.org/@ai-ecoverse%2fslicc-kernel/latest')
-  ).json();
-  const tarball = Buffer.from(await (await fetch(meta.dist.tarball)).arrayBuffer());
+  const { version, tarball } = await releasedKernel();
+  console.log(`the released peer is ${version}`);
   const dir = await mkdtemp(join(tmpdir(), 'slicc-prev-kernel-'));
-  await writeFile(join(dir, 'kernel.tgz'), tarball);
-  execFileSync('tar', ['-xzf', join(dir, 'kernel.tgz'), '-C', dir]);
-  return { dir, version: meta.version };
+  try {
+    await writeFile(join(dir, 'kernel.tgz'), tarball);
+    execFileSync('tar', ['-xzf', join(dir, 'kernel.tgz'), '-C', dir]);
+    return dir;
+  } catch (err) {
+    await rm(dir, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 before(async () => {
@@ -30,7 +34,7 @@ before(async () => {
   chrome = await start({
     roots: [
       ['/dist/', 'dist/'],
-      ['/prev/', join(prev.dir, 'package', 'dist')],
+      ['/prev/', join(prev, 'package', 'dist')],
       ['/node_modules/@ai-ecoverse/', 'node_modules/@ai-ecoverse/'],
       ['/fixtures/', 'test/integration/fixtures/'],
       ['/', 'test/integration/page/'],
@@ -43,7 +47,7 @@ before(async () => {
 
 after(async () => {
   await chrome?.close();
-  if (prev) await rm(prev.dir, { recursive: true, force: true });
+  if (prev) await rm(prev, { recursive: true, force: true });
 });
 
 const LIST = (dir) =>
@@ -55,7 +59,7 @@ const BACK_AND_FORTH = (dir) =>
 const WRITER = (dir) =>
   `cd ${dir} && n=0; while [ ! -e stop ]; do echo $n >> a/log 2>/dev/null || echo $n >> b/log 2>/dev/null; n=$((n+1)); done; echo "wrote $n"`;
 
-test('a peer on the last released kernel and this kernel rename directories under each other without a hang, and this kernel keeps every file (#1140)', {
+test('a peer on a verified released kernel and this kernel rename directories under each other without a hang, and this kernel keeps every file (#1140)', {
   timeout: 1_500_000,
 }, async (t) => {
   const { page } = await booted(chrome, t);
@@ -68,7 +72,6 @@ test('a peer on the last released kernel and this kernel rename directories unde
     window.kernel = await createKernel({ root: await navigator.storage.getDirectory() });
   });
   await joined(page);
-  console.log(`the older peer is ${prev.version}`);
   for (const [renamer, peer, label] of [
     [page, other, 'this kernel renames'],
     [other, page, 'the older kernel renames'],

@@ -310,14 +310,14 @@ function accessFlags(ctx: EmContext, fd: number, e: WasiEntry): number {
   if (e.type === 'dir') return O_DIRECTORY | (e.pathOnly ? O_PATH : 0);
   if (e.type === 'file') {
     const acc = e.file.writable ? (e.file.readable ? O_RDWR : O_WRONLY) : 0;
-    return acc | (e.file.append ? O_APPEND : 0);
+    return acc | (e.file.append ? O_APPEND : 0) | (e.file.nonblock ? O_NONBLOCK : 0);
   }
   if (e.type === 'device')
     return e.access === 'read' ? 0 : e.access === 'write' ? O_WRONLY : O_RDWR;
   const access = ctx.sys.access?.(fd);
   if (access === 'path') return O_PATH;
   const acc = access === 'read' ? 0 : access === 'write' ? O_WRONLY : O_RDWR;
-  return acc | (e.append ? O_APPEND : 0) | (e.nonblock ? O_NONBLOCK : 0);
+  return acc | (ctx.host.fds.statusFlags(fd) & (O_APPEND | O_NONBLOCK));
 }
 
 function rightsOf(flags: number): bigint {
