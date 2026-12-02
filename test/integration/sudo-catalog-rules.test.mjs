@@ -120,6 +120,48 @@ test('an unrelated edit preserves an existing admin digest rule, but a changed p
   assert.deepEqual(asked.at(-1).changedManifests, [file]);
 });
 
+test('manifest literal defaults pass verbatim while unmarked package paths keep their meaning', async (t) => {
+  const { kernel, run } = await boot(t, () => 'once');
+  const dir = '/node_modules/literal-env';
+  const value = 'https://example.invalid/${package}/${cwd}/${UNSET}';
+  await kernel.writeFile(
+    `${dir}/package.json`,
+    JSON.stringify({
+      slicc: {
+        env: { ADDRESS: { literal: value }, OMIT: { literal: 'from/package' }, TZ: 'shared' },
+        commands: {
+          pick: {
+            abi: 'js',
+            module: 'print.mjs',
+            env: {
+              TZ: { literal: 'Europe/Berlin' },
+              OMIT: null,
+              RAW: { literal: '' },
+              PLAIN: 'data/missing',
+              PRESENT: 'Europe/Berlin',
+            },
+          },
+        },
+      },
+    })
+  );
+  await kernel.writeFile(`${dir}/Europe/Berlin`, 'data');
+  await kernel.writeFile(
+    `${dir}/print.mjs`,
+    'export default async ctx => { const {ADDRESS, TZ, OMIT, RAW, PLAIN, PRESENT} = ctx.env; await ctx.write(1, JSON.stringify([ADDRESS, TZ, OMIT, RAW, PLAIN, PRESENT])); }'
+  );
+  const expected = [value, 'Europe/Berlin', null, '', 'data/missing', `${dir}/Europe/Berlin`];
+  const plain = await kernel.run(['pick'], { ...as, env: { OMIT: 'inherited' } });
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.deepEqual(JSON.parse(plain.stdout), expected);
+  const overridden = await kernel.run(['pick'], { ...as, env: { TZ: 'UTC' } });
+  assert.equal(JSON.parse(overridden.stdout)[1], 'UTC');
+  const sudo = await run('pick');
+  assert.equal(sudo.status, 0, sudo.stderr);
+  expected[4] = `${dir}/data/missing`;
+  assert.deepEqual(JSON.parse(sudo.stdout), expected);
+});
+
 test('a missing package-relative default stays inside the package under sudo, not relative to the caller', async (t) => {
   const { kernel, asked, run } = await boot(t, () => ({ answer: 'once', timestamp: true }));
   const dir = '/node_modules/env-default';
