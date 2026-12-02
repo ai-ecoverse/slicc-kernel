@@ -18,7 +18,13 @@ const HELD_SLOTS = 1024;
 
 const MOVES = HELD + HELD_SLOTS;
 const MOVE_COUNT = 64;
-export const CHANGES_BYTES = (MOVES + MOVE_COUNT * 2) * 4;
+const MOVES_END = MOVES + MOVE_COUNT * 2;
+const REFRESH_OFFSET = Math.ceil(MOVES_END / 2) * 8;
+export const CHANGES_BYTES = REFRESH_OFFSET + BigUint64Array.BYTES_PER_ELEMENT;
+
+function refreshCounter(sab: SharedArrayBuffer): BigUint64Array | undefined {
+  return sab.byteLength >= CHANGES_BYTES ? new BigUint64Array(sab, REFRESH_OFFSET, 1) : undefined;
+}
 
 function heldSlot(path: string): number {
   return HELD + (changeHash(normal(path)) & (HELD_SLOTS - 1));
@@ -47,9 +53,16 @@ export class FileChanges {
   readonly sab: SharedArrayBuffer;
   private readonly view: Int32Array;
 
+  private readonly refreshes: BigUint64Array | undefined;
+
   constructor(sab: SharedArrayBuffer = new SharedArrayBuffer(CHANGES_BYTES)) {
     this.sab = sab;
     this.view = new Int32Array(sab);
+    this.refreshes = refreshCounter(sab);
+  }
+
+  get createParentRefreshes(): number {
+    return this.refreshes ? Number(Atomics.load(this.refreshes, 0)) : 0;
   }
 
   dirtied(delta: number): void {
@@ -78,7 +91,7 @@ export class FileChanges {
 
   renamed(from?: string): number {
     const seq = (Atomics.add(this.view, RENAMES, 1) + 1) | 0;
-    if (this.view.length >= CHANGES_BYTES / 4) {
+    if (this.view.length >= MOVES_END) {
       const at = MOVES + (seq & (MOVE_COUNT - 1)) * 2;
       Atomics.store(this.view, at, 0);
       Atomics.store(this.view, at + 1, from === undefined ? 0 : changeHash(from));
@@ -102,8 +115,15 @@ export class FileChanges {
 export class ChangeView {
   private readonly view: Int32Array;
 
+  private readonly refreshes: BigUint64Array | undefined;
+
   constructor(sab: SharedArrayBuffer) {
     this.view = new Int32Array(sab);
+    this.refreshes = refreshCounter(sab);
+  }
+
+  recordCreateParentRefresh(): void {
+    if (this.refreshes) Atomics.add(this.refreshes, 0, 1n);
   }
 
   now(): number {
@@ -128,7 +148,7 @@ export class ChangeView {
 
   movedSince(seen: number, now: number, path: string): boolean {
     const count = (now - seen) >>> 0;
-    if (count > MOVE_COUNT || this.view.length < CHANGES_BYTES / 4) return true;
+    if (count > MOVE_COUNT || this.view.length < MOVES_END) return true;
     const names = new Set<number>();
     for (let prefix = path; ; prefix = prefix.slice(0, prefix.lastIndexOf('/')) || '/') {
       names.add(changeHash(prefix));

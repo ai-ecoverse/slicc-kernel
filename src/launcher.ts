@@ -3508,6 +3508,7 @@ export class Launcher {
         wasm: this.memories.count(),
         peers: Number(this.locks.shared?.() === true),
         fsCalls: servedFsCalls(),
+        createParentRefreshes: this.changes.createParentRefreshes,
         opfsCalls: this.rootFs.opfsCalls?.() ?? 0,
         opfsOps: this.rootFs.opfsOps?.() ?? 0,
         meta: this.rootFs.metaTransactions?.(),

@@ -32,6 +32,22 @@ async function booted(t) {
 const py = (lines) =>
   `python3 -c "$(echo ${Buffer.from(['import os', ...lines].join('\n')).toString('base64')} | base64 -d)"`;
 
+test('all workers of one kernel see its create-parent refresh count (#1787)', async (t) => {
+  const k = await createNodeKernel();
+  t.after(() => k.terminate());
+  await install(k, 'wasm-bash');
+  const run = async (script) => {
+    const r = await k.run(['bash', '-c', script]);
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const read = 'read -r n < /proc/sys/kernel/slicc_create_parent_refresh; echo "$n"';
+  const before = Number(await run(read));
+  const after = Number(await run('if : > /tmp/no-parent-1787/child; then exit 1; fi; ' + read));
+  assert.ok(after > before, `writer's count: ${before} -> ${after}`);
+  assert.equal(Number(await run(read)), after);
+});
+
 const N = 60;
 
 const per = async (sh, n, body) => {
