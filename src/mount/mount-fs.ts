@@ -1434,13 +1434,16 @@ class MountFs implements KernelFs {
       );
     }
     if (a?.mount !== b?.mount) throw errnoError('EXDEV', `${from} -> ${to}`);
-    if (a) this.writable(a.mount, normalizePath(to));
+    if (a && !options.exclusive) this.writable(a.mount, normalizePath(to));
     return copyByBytes(this, source, to, options);
   }
 
   async createExclusive(path: string, owner?: NewOwner, redirects = 0): Promise<void> {
+    const real = normalizePath(path);
+    const found = this.at(real);
+    if (found) return this.createMounted(found, real, owner);
     const exclusive = this.base.createExclusive?.bind(this.base);
-    if (!this.at(path) && exclusive) {
+    if (exclusive) {
       return this.based(
         [path],
         redirects,
@@ -1454,6 +1457,40 @@ class MountFs implements KernelFs {
     );
     if (there) throw errnoError('EEXIST', path);
     await this.writeFile(path, new Uint8Array(0), owner);
+  }
+
+  private async createMounted(found: Located, real: string, owner?: NewOwner): Promise<void> {
+    const { mount, rel } = found;
+    if (rel === '/') throw errnoError('EEXIST', real);
+    await mount.conn.call({ op: 'getattr', path: rel }).then(
+      () => {
+        throw errnoError('EEXIST', real);
+      },
+      (err: unknown) => {
+        if ((err as { code?: string })?.code !== 'ENOENT') throw err;
+      }
+    );
+    this.writable(mount, real);
+    if (owner?.fifo) return this.mkfifo(found, real, owner);
+    const made = await this.driverOwner(found, real, owner, false);
+    await this.table.commit(real);
+    this.table.forget(mount, real);
+    try {
+      const fh = await mount.conn.call({
+        op: 'open',
+        path: rel,
+        write: true,
+        create: true,
+        exclusive: true,
+        truncate: false,
+        ...made,
+      });
+      if (typeof fh !== 'number' || !Number.isSafeInteger(fh) || fh < 0)
+        throw errnoError('EIO', real);
+      await mount.conn.call({ op: 'release', fh });
+    } finally {
+      this.table.forget(mount, real);
+    }
   }
 
   async lstat(path: string, redirects = 0): Promise<FsStat> {

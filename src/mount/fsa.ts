@@ -65,11 +65,16 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
         return [{ name, kind: attr.kind, attr }];
       }),
     async open(path: string, flags: OpenFlags) {
-      const st = await existing(path);
-      if (st && flags.exclusive) throw fsError('EEXIST', path);
-      if (st?.isDirectory && flags.write) throw fsError('EISDIR', path);
-      if (!st && !flags.create) throw fsError('ENOENT', path);
-      if (!st || flags.truncate) await fs.writeFile(path, new Uint8Array(0));
+      if (flags.create && flags.exclusive) {
+        if (!fs.createExclusive) throw fsError('ENOTSUP', path);
+        await fs.createExclusive(path);
+      } else {
+        const st = await existing(path);
+        if (st && flags.exclusive) throw fsError('EEXIST', path);
+        if (st?.isDirectory && flags.write) throw fsError('EISDIR', path);
+        if (!st && !flags.create) throw fsError('ENOENT', path);
+        if (!st || flags.truncate) await fs.writeFile(path, new Uint8Array(0));
+      }
       handles.set(++nextFh, { path });
       return nextFh;
     },
