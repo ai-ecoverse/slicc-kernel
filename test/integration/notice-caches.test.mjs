@@ -3,6 +3,7 @@ import { after, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { launch } from './chrome.mjs';
 import { booted, installPackage, ok } from './kernel.mjs';
+import { parentMissOperation } from './notice-parent-probe.mjs';
 
 const chrome = await launch();
 after(() => chrome.close());
@@ -223,6 +224,39 @@ test('symlink whose parent this kernel cached as missing succeeds once the paren
   assert.deepEqual(await mine('ln -s target /tmp/e1780s/ap/l && echo ok'), ok('ok\n'));
   assert.deepEqual(await other('readlink /tmp/e1780s/ap/l'), ok('target\n'));
 });
+
+for (const op of ['link', 'rename']) {
+  test(`os.${op} rechecks only the missed destination parent after a peer creates it (#1786)`, async (t) => {
+    const { page, bash } = await booted(chrome, t);
+    await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
+    const root = '/tmp/parent-miss-' + op;
+    assert.deepEqual(await bash(`mkdir -p ${root} && echo kept > ${root}/src`, { cwd: '/' }), ok());
+    const { other } = await pair(page);
+    await freeze(page);
+    const go = await waiting(page, [
+      'import errno',
+      'src = ' + JSON.stringify(root + '/src'),
+      'parent = ' + JSON.stringify(root + '/parent'),
+      'os.stat(src)',
+      'try: os.lstat(parent)',
+      'except FileNotFoundError: pass',
+      "else: raise AssertionError('parent exists')",
+      "print('primed',flush=True)",
+      'sys.stdin.readline()',
+      ...parentMissOperation(op),
+    ]);
+    assert.deepEqual(await other(`mkdir ${root}/parent`), ok());
+    const result = await go();
+    assert.equal(result.status, 0, result.out);
+    assert.match(
+      result.out,
+      op === 'rename' ? /result ENOENT ok\r?\n/ : /result ENOENT EPERM\r?\n/
+    );
+    const verify =
+      op === 'rename' ? 'test ! -e src && cat parent/leaf' : 'test ! -e parent/leaf && cat src';
+    assert.deepEqual(await other(`cd ${root} && ${verify}`), ok('kept\n'));
+  });
+}
 
 test('mkdir with a cwd-relative path whose parent was a cached miss succeeds (#1780)', async (t) => {
   const { page, bash } = await booted(chrome, t);

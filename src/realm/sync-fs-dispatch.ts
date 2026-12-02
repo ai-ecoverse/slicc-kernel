@@ -268,6 +268,16 @@ function renameSource(path: string, raw: string): string {
   return raw.endsWith('/') ? `${path}/` : path;
 }
 
+async function runLink(
+  entry: SyncFsTokenEntry,
+  path: string,
+  req: SyncFsRequest
+): Promise<SyncFsResult> {
+  const dest = entry.fs.resolvePath(entry.cwd, req.arg2 ?? '');
+  await entry.fs.link(path, dest, !entry.linkSource && req.mode === 1, entry.linkSource);
+  return done;
+}
+
 async function run(
   entry: SyncFsTokenEntry,
   path: string,
@@ -308,13 +318,7 @@ async function run(
     case 'rename':
       return runRename(entry, path, fs.resolvePath(cwd, req.arg2 ?? ''), req.path);
     case 'link':
-      await fs.link(
-        path,
-        fs.resolvePath(cwd, req.arg2 ?? ''),
-        entry.linkSource ? false : req.mode === 1,
-        entry.linkSource
-      );
-      return done;
+      return runLink(entry, path, req);
     case 'unlink':
       await fs.rm(path, { file: true });
       return done;
@@ -325,22 +329,19 @@ async function run(
       return done;
     case 'copy':
       return copyOp(entry, path, req);
-    case 'mkfifo': {
+    case 'mkfifo':
+    case 'create': {
       const mode = (req.mode ?? 0o666) & 0o7777;
       const owner = ownerFor(entry, mode) ?? {
         uid: 0,
         gid: 0,
         mode: mode & ~(entry.umask?.() ?? 0o022),
       };
-      await createExclusive(fs, path, { ...owner, fifo: true });
+      await createExclusive(fs, path, req.op === 'mkfifo' ? { ...owner, fifo: true } : owner);
+      if (req.op === 'create' && req.opening) entry.created?.add(path);
       entry.fresh?.(path);
       return done;
     }
-    case 'create':
-      await createExclusive(fs, path, ownerFor(entry, req.mode ?? 0o666));
-      if (req.opening) entry.created?.add(path);
-      entry.fresh?.(path);
-      return done;
     case 'readlink':
       return json(await fs.readlink(path));
     case 'chmod': {

@@ -14,7 +14,7 @@ import {
   type Walked,
   X_OK,
 } from './access.ts';
-import { clearedSetId, inGroup } from './owners.ts';
+import { inGroup } from './owners.ts';
 import { type FsStat, fsError, type KernelFs, normalizePath, type Perm } from './types.ts';
 import { joinName, parentOf } from './walk.ts';
 
@@ -34,7 +34,9 @@ export type DenialHook = (denial: Denial) => void;
 
 export const MAX_DENIAL_KEYS = 10_000;
 
+const S_ISUID = 0o4000;
 const S_ISGID = 0o2000;
+const S_IXGRP = 0o010;
 const DIR = { directory: true } as const;
 
 export class Dac {
@@ -314,11 +316,8 @@ export async function linkable(
   if (exists) throw fsError('EEXIST', to);
   const perm = permOf(st);
   if (g.cred.euid !== 0 && perm.uid !== g.cred.euid) {
-    if (
-      !st.isFile ||
-      clearedSetId(st.mode) !== (st.mode & 0o7777) ||
-      !permits(g.cred, perm, R_OK | W_OK, false)
-    )
+    const privileged = st.mode & S_ISUID || (st.mode & S_ISGID && st.mode & S_IXGRP);
+    if (!st.isFile || privileged || !permits(g.cred, perm, R_OK | W_OK, false))
       deny(g, 'link', from, 'EPERM');
   }
   return { path: source.path, arg2: dest, expected: st };
