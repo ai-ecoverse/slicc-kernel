@@ -496,11 +496,13 @@ interface Planned {
   bins?: string[];
   binfmts?: string[];
   asked?: Record<string, string>;
+  cwdBinding?: ReturnType<CwdTable['binding']>;
   replan?: Replan;
   recheck?: ((planned: Planned) => Promise<void>) | undefined;
 }
 
 interface PlanContext {
+  cwdBinding?: ReturnType<CwdTable['binding']> | undefined;
   ppid: number;
   cred: Readonly<Cred>;
   scope: string;
@@ -2060,9 +2062,11 @@ export class Launcher {
     cwd: string,
     reader?: Readonly<Cred>,
     pid?: number,
-    rootWalk?: ExecRootWalk
+    rootWalk?: ExecRootWalk,
+    relative?: () => void
   ): Promise<ExecFile | undefined> {
     const guard = reader && this.execGuard(reader, pid ?? 0);
+    if (interp.includes('/') && !interp.startsWith('/')) relative?.();
     try {
       return await this.execFile(interp, cwd, guard, pid, rootWalk);
     } catch (err) {
@@ -2083,6 +2087,7 @@ export class Launcher {
       reads?: SudoReads | undefined;
       pid?: number | undefined;
       rootWalk?: ExecRootWalk | undefined;
+      relative?: (() => void) | undefined;
     },
     command: Command | undefined,
     depth = 0
@@ -2100,7 +2105,14 @@ export class Launcher {
     if (!interp) return undefined;
     who.reads?.operandsFromEnd.set(passed.length - args.length, script);
     who.reads?.interpreters.push([script, ...words.words, String(words.kept.length)]);
-    const entry = await this.interpreterFile(interp, cwd, reader, who.pid, who.rootWalk);
+    const entry = await this.interpreterFile(
+      interp,
+      cwd,
+      reader,
+      who.pid,
+      who.rootWalk,
+      who.relative
+    );
     if (!entry) return undefined;
     const { file: walked, parentHops } = entry;
     const found = await this.resolve(walked, interp, cwd, scope, who.reads, parentHops);
@@ -2156,6 +2168,7 @@ export class Launcher {
     {
       argv0,
       catalogOnly,
+      relative,
       reader,
       reads,
       pid,
@@ -2167,6 +2180,7 @@ export class Launcher {
       argv0?: unknown;
       pid?: number | undefined;
       catalogOnly?: boolean;
+      relative?: (() => void) | undefined;
       reader?: Readonly<Cred>;
       reads?: SudoReads | undefined;
     }
@@ -2196,7 +2210,8 @@ export class Launcher {
     if (catalogOnly && !command) return {};
     const examined = command || file === '' ? {} : { examined: this.fs.resolvePath(cwd, file) };
     const given = typeof argv0 === 'string' ? { argv0 } : {};
-    const who = { scope, reader, reads, pid, rootWalk, ...given };
+    if (!command && !file.startsWith('/')) relative?.();
+    const who = { scope, reader, reads, pid, rootWalk, relative, ...given };
     const script = await this.interpreted(file, argv, cwd, who, command);
     if (reads && script) await this.stampChain(reads, script);
     return { planned: script && { ...script, script: true }, ...examined };
@@ -2259,18 +2274,20 @@ export class Launcher {
     return planOrSearch(req, {
       listed: (file) => this.commandAt(file, ctx.scope, reads),
       plan: (candidate, catalogOnly) => this.planOne(candidate, ctx, catalogOnly, reads),
-      searchable: (dir) =>
-        this.execDirectory(
+      searchable: (dir) => {
+        if (!dir.startsWith('/')) ctx.cwdBinding?.check();
+        return this.execDirectory(
           dir.startsWith('/') ? dir : `${req.cwd}/${dir}`,
           this.execGuard(ctx.cred, ctx.ppid),
           ctx.ppid
-        ),
+        );
+      },
     });
   }
 
   private async planOne(
     req: ChildSpawnRequest,
-    { ppid, cred, scope, grant }: PlanContext,
+    { ppid, cred, scope, grant, cwdBinding }: PlanContext,
     catalogOnly = false,
     prepared?: SudoReads
   ): Promise<Planned> {
@@ -2278,6 +2295,12 @@ export class Launcher {
       throw codeOf(err) === 'EACCES' ? new SpawnError('EACCES') : err;
     };
     const rootWalk = new ExecRootWalk();
+    let bound = false;
+    const relative = () => {
+      cwdBinding?.check();
+      bound = true;
+    };
+    if (req.file.includes('/') && !req.file.startsWith('/')) relative();
     const lost = (err: unknown): never => {
       if (LOST_ROUTE.has(codeOf(err))) throw new ChangedError();
       throw err;
@@ -2301,12 +2324,19 @@ export class Launcher {
       rootWalk,
       parentHops,
       catalogOnly,
+      relative,
       reader: cred,
       reads,
       pid: ppid,
     });
     await this.mayExec(cred, { ...req, file, pid: ppid }, plan, reads).catch(refused);
-    if (plan.planned) return { ...plan.planned, ...(reads && { reads }), rootWalk };
+    if (plan.planned)
+      return {
+        ...plan.planned,
+        rootWalk,
+        ...(reads && { reads }),
+        ...(bound && cwdBinding ? { cwdBinding } : {}),
+      };
     if (grant?.files) await this.checkFailedPlan(file, req, scope, grant);
     if (catalogOnly) throw new SpawnError('ENOENT');
     throw new SpawnError(await this.unrunnable(file, req.cwd, scope, cred));
@@ -3074,22 +3104,9 @@ export class Launcher {
     asked: Planned,
     req: Omit<StartRequest, 'program' | 'argv0' | 'args'>
   ): Promise<WasmProcessHandle> {
-    if (req.cwdFrom === undefined) return this.launchHeld(asked, req);
-    const inherited = this.cwds.share(req.cwdFrom);
-    try {
-      return await this.launchHeld(asked, req, inherited);
-    } finally {
-      this.cwds.release(inherited);
-    }
-  }
-
-  private async launchHeld(
-    asked: Planned,
-    req: Omit<StartRequest, 'program' | 'argv0' | 'args'>,
-    inherited?: number
-  ): Promise<WasmProcessHandle> {
+    const inherited = req.cwdFrom;
     const cwd =
-      this.cwds.pathOf(inherited) ??
+      this.cwds.location(inherited)?.path ??
       req.directory?.meta.dir ??
       (await physicalPathAsync(this.base, req.cwd));
     if (req.exactCwd && cwd !== req.cwd) {
@@ -3123,6 +3140,10 @@ export class Launcher {
         req.fds,
         async (fds, quietOom) => {
           if (req.directory) await req.directory.current();
+          if (planned.cwdBinding) {
+            await planned.cwdBinding.verify();
+            planned.cwdBinding.check();
+          }
           asked.rootWalk?.check(this.mounts.rootVersion);
           planned.rootWalk?.check(this.mounts.rootVersion);
           return this.start({
@@ -3870,10 +3891,14 @@ export class Launcher {
   }
 
   private spawner(ppid: number, report: (message: string) => void): ChildSpawner {
-    return async (req, fds, grant, prepared) => {
+    const spawn = async (
+      cwdFrom: number | undefined,
+      ...[req, fds, grant, prepared]: Parameters<ChildSpawner>
+    ) => {
       const booked = this.takeTicket(req);
       await this.swaps.settled();
-      req = { ...req, cwd: req.directory?.meta.dir ?? req.cwd };
+      const cwdBinding = cwdFrom === undefined ? undefined : this.cwds.binding(cwdFrom);
+      req = { ...req, cwd: req.directory?.meta.dir ?? cwdBinding?.path ?? req.cwd };
       if (grant && !(await this.grantedCwd(grant.caller, req.cwd))) {
         await fds.closeAll();
         throw new SpawnError('EACCES');
@@ -3889,7 +3914,7 @@ export class Launcher {
       }
       const scope = grant ? '' : await this.scopeOf(cred.euid);
       const file = booked === undefined ? req.file : await this.ticketFile(req, fds);
-      const ctx = { ppid, cred, scope, grant };
+      const ctx = { ppid, cred, scope, grant, cwdBinding };
       const planned = await this.checkedPlan({ ...req, file }, ctx, fds);
       const pin = await this.unchanged(planned, file, req.cwd, grant);
       const { recheck, ...redeemed } = await this.redeemed(
@@ -3904,10 +3929,10 @@ export class Launcher {
       const approved = this.approvedChain(planned, file, req.cwd, grant);
       const again = { ...planned, replan, recheck: both(recheck, approved) };
       const handle = await this.launch(again, {
+        cwdFrom,
         ...pin,
         ...(deciding ? { decided: deciding.promise } : {}),
         cwd: req.cwd,
-        cwdFrom: inheritedCwd(req.chdir, this.cwdSlots.get(ppid)),
         directory: req.directory,
         ...redeemed,
         fds,
@@ -3925,6 +3950,11 @@ export class Launcher {
       deciding?.attach();
       if (grant) this.granted.set(handle.pid, ppid);
       return childHandle(handle);
+    };
+    return (...args) => {
+      const slot = inheritedCwd(args[0].chdir, this.cwdSlots.get(ppid));
+      const held = slot === undefined ? undefined : this.cwds.share(slot);
+      return spawn(held, ...args).finally(() => this.cwds.release(held));
     };
   }
 
@@ -4051,7 +4081,9 @@ export class Launcher {
       },
       cwdCheck: async () => {
         const current = this.cwdSlots.get(pid) as number;
-        return { ...(await this.cwds.check(current)), slot: current };
+        const answer = await this.cwds.check(current);
+        const st = !answer.alive && this.cwds.location(current)?.stat;
+        return { ...answer, slot: current, ...(st && { stat: { ...statJson(st), nlink: 0 } }) };
       },
       cwdChdir: (path, directory) => this.chdirHeld(pid, path, directory),
     };
