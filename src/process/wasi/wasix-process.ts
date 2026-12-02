@@ -132,7 +132,6 @@ export class WasixProcess {
 
   private openAt(op: SpawnFdOp, cwd: string): void {
     const { fds } = this.host;
-    if (fds.find(op.fd)) fds.close(op.fd);
     this.componentLimit(op.path, cwd);
     const fd = this.openFor(op, cwd);
     const { kind } = this.call({ op: 'fd-info', fd }) as FdInfo;
@@ -153,12 +152,11 @@ export class WasixProcess {
     const append = (op.fdflags & FDFLAGS.APPEND) !== 0;
     const nonblock = (op.fdflags & FDFLAGS.NONBLOCK) !== 0;
     const { path, device } = this.host.spawnOpenPath(from(cwd, op.path), op.oflags, write);
-    if (device !== undefined)
-      return this.host.spawnDevice(device, { read, write, append, nonblock, truncate });
     const flags =
       (write ? (read ? O_RDWR : O_WRONLY) : 0) |
       (append ? O_APPEND : 0) |
       (nonblock ? O_NONBLOCK : 0);
+    if (device !== undefined) return this.host.spawnDevice(device, flags, truncate);
     return this.host.o.kernel.sys.openVfs(path, flags, 0, {
       ...(create ? { create } : {}),
       ...(exclusive ? { exclusive } : {}),

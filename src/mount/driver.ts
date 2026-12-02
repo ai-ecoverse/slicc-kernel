@@ -3,6 +3,7 @@ import {
   type DriverAttr,
   type DriverCapabilities,
   type DriverEntry,
+  type DriverLinkSource,
   type DriverOwner,
   type DriverRequest,
   type DriverStatfs,
@@ -45,7 +46,7 @@ export interface FilesystemHandlers {
   rmdir(path: string): Promise<void>;
   unlink(path: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
-  link?(from: string, to: string): Promise<void>;
+  link?(from: string, to: string, expected?: DriverLinkSource): Promise<void>;
   symlink?(target: string, path: string, owner?: DriverOwner): Promise<void>;
   mkfifo?(path: string, owner?: DriverOwner): Promise<void>;
   readlink?(path: string): Promise<string>;
@@ -97,6 +98,21 @@ function setAttrOf(req: DriverSetAttr): DriverSetAttr {
   return attr;
 }
 
+export function checkLinkSource(
+  current: DriverLinkSource,
+  expected: DriverLinkSource,
+  path: string
+): void {
+  if (
+    current.ino !== expected.ino ||
+    current.kind !== expected.kind ||
+    current.mode !== expected.mode ||
+    current.uid !== expected.uid ||
+    current.gid !== expected.gid
+  )
+    throw fsError('ESTALE', path);
+}
+
 async function dispatch(h: FilesystemHandlers, req: DriverRequest): Promise<unknown> {
   switch (req.op) {
     case 'getattr':
@@ -133,6 +149,10 @@ async function dispatch(h: FilesystemHandlers, req: DriverRequest): Promise<unkn
       return h.rename(req.from, req.to);
     case 'link':
       if (!h.link) throw fsError('EPERM', 'this file system has no hard links');
+      if (req.expected) {
+        checkLinkSource(await h.getattr(req.from), req.expected, req.from);
+        return h.link(req.from, req.to, req.expected);
+      }
       return h.link(req.from, req.to);
     case 'mkfifo':
       if (!h.mkfifo) throw fsError('EPERM', 'this file system has no FIFOs');

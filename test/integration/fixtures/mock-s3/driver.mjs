@@ -6,11 +6,11 @@ export default function mockS3({ fetch }) {
   const key = (path) => path.replace(/^\/+/, '');
   const url = (k, query = '') =>
     `${endpoint}/${encodeURIComponent(k).replaceAll('%2F', '/')}${query}`;
-  async function call(method, k, { body, query } = {}) {
+  async function call(method, k, { body, query, headers = [] } = {}) {
     const response = await fetch({
       url: url(k, query),
       method,
-      headers: [],
+      headers,
       ...(body ? { body } : {}),
     });
     const chunks = [];
@@ -21,6 +21,7 @@ export default function mockS3({ fetch }) {
       bytes.set(c, at);
       at += c.length;
     }
+    if (response.status === 412) throw errno('EEXIST', k);
     if (response.status === 404) throw errno('ENOENT', `${method} ${k}`);
     if (response.status >= 400) throw errno('EIO', `${method} ${k}: ${response.status}`);
     return bytes;
@@ -64,7 +65,9 @@ export default function mockS3({ fetch }) {
       async open(path, flags) {
         const k = key(path);
         let data = new Uint8Array(0);
-        if (!flags.truncate) {
+        if (flags.create && flags.exclusive) {
+          await call('PUT', k, { body: data, headers: [['If-None-Match', '*']] });
+        } else if (!flags.truncate) {
           try {
             data = await call('GET', k);
           } catch (err) {

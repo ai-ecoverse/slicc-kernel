@@ -85,6 +85,43 @@ test('sealed ask prints the placeholder or the value, and its exit status names 
   assert.equal(ask.caller.user, 'cone');
 });
 
+test('sealed ask explains rejected prompt characters without echoing the prompt', async (t) => {
+  const seen = [];
+  const kernel = await createNodeKernel({
+    sealed: async ({ prompt }) => {
+      seen.push(prompt);
+      return { state: 'cancelled' };
+    },
+  });
+  t.after(() => kernel.terminate());
+  const ask = (...args) => kernel.run(['sealed', 'ask', 'A', ...args], { cwd: '/' });
+  for (const args of [
+    ['--prompt', 'first\nsecond'],
+    ['--prompt=left\tright'],
+    ['--prompt', 'a\u202eb'],
+    ['--prompt=a\u200bb'],
+  ]) {
+    assert.deepEqual(await ask(...args), {
+      status: 2,
+      stdout: '',
+      stderr: 'sealed: the prompt contains a control or other disallowed character\n',
+    });
+  }
+  assert.deepEqual(await ask('--prompt', '🙂'.repeat(201)), {
+    status: 2,
+    stdout: '',
+    stderr: 'sealed: the prompt is longer than 200 characters\n',
+  });
+  assert.deepEqual(seen, []);
+  const valid = '👩‍💻' + '🙂'.repeat(197);
+  assert.deepEqual(await ask('--prompt', valid), {
+    status: 1,
+    stdout: '',
+    stderr: 'sealed: A: cancelled\n',
+  });
+  assert.deepEqual(seen, [valid]);
+});
+
 test('sealed placeholder and list ask no dialog, and the kernel stamps requester on an ask from any program', async (t) => {
   const { seen, as } = await boot(t);
   const listed = await as('sealed placeholder A; echo; sealed list; sealed list --json');

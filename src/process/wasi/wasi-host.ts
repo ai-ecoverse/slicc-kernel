@@ -16,8 +16,7 @@ import type {
   SyncFsBridgeStat,
   SyncFsPosixBridge,
 } from '../../realm/sync-fs-wire.ts';
-import { devFdStat, devMeta, devOpen, devStat, devSync, inDev } from '../js/js-dev.ts';
-import type { JsOpenOptions } from '../js/js-io.ts';
+import { devFdStat, devMeta, devOpenFlags, devStat, devSync, inDev } from '../js/js-dev.ts';
 import type { LockHeld } from '../process-locks.ts';
 import { type LockedFile, type LockHost, lockImports } from './slicc-lock.ts';
 import { semImports } from './slicc-sem.ts';
@@ -362,7 +361,7 @@ export class WasiHost {
   constructor(o: WasiHostOptions) {
     const { kernel } = o;
     const call: WasiKernel['call'] = (req) => {
-      if (req.op !== 'fd-promote') this.fds.flushEarly();
+      if (req.op !== 'fd-promote' && req.op !== 'fd-detached-group') this.fds.flushEarly();
       return kernel.call(req);
     };
     const sys = new Proxy(kernel.sys, {
@@ -800,13 +799,13 @@ export class WasiHost {
     return { path };
   }
 
-  spawnDevice(target: string, options: JsOpenOptions): number {
+  spawnDevice(target: string, flags: number, truncate: boolean): number {
     const json = (req: Parameters<typeof this.o.kernel.call>[0]) => this.o.kernel.call(req);
-    if (target === '/dev/ptmx') return json({ op: 'pty-open' }) as number;
+    if (target === '/dev/ptmx') return json({ op: 'pty-open', flags }) as number;
     const alias = this.fdAlias(target);
     const entry = alias && this.fds.get(alias.fd);
     if (entry && entry.type === 'device') target = '/dev/' + entry.device;
-    return devSync({ json }, devOpen(target, options)).fd;
+    return devSync({ json }, devOpenFlags(target, flags, truncate)).fd;
   }
 
   private searchDirectory(path: string): SpawnDirectory {
@@ -1014,7 +1013,7 @@ export class WasiHost {
       if (kind === 'sealed' || kind === 'clipboard') return SEALED_MODE;
       if (kind !== undefined && kind !== 'file')
         return devSync(dev, devFdStat(fd)).mode ?? DEVICE_MODE;
-      return modeOf(this.o.fs.stat(this.refPath(ref)));
+      return modeOf(this.fileMetadata(ref) ?? {});
     };
     const pathOwned = (
       path: string | FdRef,
@@ -1096,6 +1095,12 @@ export class WasiHost {
         const node = at(dirfd, p, l, !(flags & AT_SYMLINK_NOFOLLOW));
         if (typeof node !== 'string') return void this.fdChmod(node, mode);
         const path = target(node, flags);
+        const alias = !(flags & AT_SYMLINK_NOFOLLOW) && this.fdAlias(path);
+        if (alias) {
+          const ref = this.ref(alias.fd);
+          if (ref.entry.type === 'file' || ref.kind === 'file')
+            return void this.fdChmod(ref, mode, true);
+        }
         const bits = mode & 0o7777;
         this.devChange(path, true, { mode: bits }, () => this.o.fs.chmod(path, bits));
       },
@@ -1141,6 +1146,18 @@ export class WasiHost {
     );
   }
 
+  private fileMetadata(ref: FdRef): SyncFsBridgeStat | undefined {
+    if (ref.kind === 'file')
+      return (
+        this.o.kernel.call({ op: 'fd-vfs-stat', fd: ref.fd, full: true }) as {
+          stat?: SyncFsBridgeStat;
+        }
+      ).stat;
+    if (ref.entry.type === 'file' && ref.entry.file.buffer.isOrphan())
+      return ref.entry.file.buffer.bound;
+    return this.o.fs.stat(this.refPath(ref));
+  }
+
   private fdOwner(ref: FdRef): { uid?: number; gid?: number } | undefined {
     const { entry, fd } = ref;
     if (entry.type === 'dir' && entry.detached) return entry.detached;
@@ -1151,7 +1168,7 @@ export class WasiHost {
     if (kind === 'tty') return devSync({ json }, devFdStat(fd));
     if (kind !== 'file') return undefined;
     try {
-      return this.o.fs.stat(this.refPath(ref));
+      return this.fileMetadata(ref);
     } catch (err) {
       if (!GONE.has((err as { code?: unknown })?.code as string)) throw err;
       return undefined;
@@ -1170,10 +1187,14 @@ export class WasiHost {
     this.chownPath(this.refPath(ref), uid, gid, true, handle);
   }
 
-  private fdChmod(ref: FdRef, mode: number): void {
+  private fdChmod(ref: FdRef, mode: number, viaAlias?: true): void {
+    if (ref.entry.type === 'file') {
+      this.fds.promote(ref.fd, true);
+      ref = this.ref(ref.fd);
+    }
     if (this.kernelMetaFd(ref)) {
       if (!this.o.kernel.sys.fdChmod) throw new WasiError('ENOSYS');
-      return void this.o.kernel.sys.fdChmod(ref.fd, mode & 0o7777);
+      return void this.o.kernel.sys.fdChmod(ref.fd, mode & 0o7777, viaAlias);
     }
     this.o.fs.chmod(this.refPath(ref), mode & 0o7777);
   }
@@ -2035,6 +2056,8 @@ export class WasiHost {
       const kind = this.fds.kind(fd, e);
       if (kind === 'device') this.interrupted?.();
       ({ filetype, seeks } = kernelFiletype(this.fds.datagram(fd, e) ? 'dgram' : kind));
+    }
+    if (e.type === 'kernel' || e.type === 'device') {
       const status = this.fds.statusFlags(fd);
       if (status & O_NONBLOCK) flags |= FDFLAGS.NONBLOCK;
       if (status & O_APPEND) flags |= FDFLAGS.APPEND;
@@ -2048,11 +2071,14 @@ export class WasiHost {
     v.setUint16(out + 2, flags, true);
 
     let rights = seeks ? RIGHTS.ALL : RIGHTS.ALL & ~(RIGHTS.FD_SEEK | RIGHTS.FD_TELL);
-    if (e.type === 'kernel') {
-      const access = this.o.kernel.sys.access?.(fd);
-      if (access === 'read') rights &= ~RIGHTS.FD_WRITE;
-      else if (access === 'write') rights &= ~RIGHTS.FD_READ;
-    }
+    const access =
+      e.type === 'device'
+        ? e.access
+        : e.type === 'kernel'
+          ? this.o.kernel.sys.access?.(fd)
+          : undefined;
+    if (access === 'read') rights &= ~RIGHTS.FD_WRITE;
+    else if (access === 'write') rights &= ~RIGHTS.FD_READ;
     v.setBigUint64(out + 8, rights, true);
     v.setBigUint64(out + 16, RIGHTS.ALL, true);
   }

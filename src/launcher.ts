@@ -225,6 +225,8 @@ import {
   mountCall,
   type ProcessMountPolicy,
   type ProcessMountRequest,
+  refusedTarget,
+  UMOUNT_NOFOLLOW,
   umountCall,
 } from './mount/syscall.ts';
 import { tmpfs } from './mount/tmpfs.ts';
@@ -651,6 +653,7 @@ interface StartRequest {
   exec?: boolean;
   pgid?: number;
   group?: 'lead' | 'session';
+  terminalClaim?: ChildSpawnRequest['terminalClaim'];
   ignored?: number;
   blocked?: BlockedMask;
   umask?: number;
@@ -3427,9 +3430,7 @@ export class Launcher {
     if (req.ppid !== undefined && this.controlsJobs(req.ppid)) this.settling.started(pid, req.ppid);
     this.jobs.add(pid, req.ppid, (sig, info) => handle.signal(sig, info), terminal);
     if (req.exec && req.ppid !== undefined) this.jobs.exec(req.ppid, pid, true);
-    if (req.pgid !== undefined) this.jobs.join(pid, req.pgid);
-    if (req.group === 'lead') this.jobs.lead(pid);
-    if (req.group === 'session') this.jobs.setsid(pid);
+    this.startGroup(pid, req);
     this.described.set(pid, describe(req, terminal?.name ?? null));
     this.traceStarted(pid, req);
     handle.onState((state) =>
@@ -3825,6 +3826,7 @@ export class Launcher {
         tagBase: this.tagBases.get(ppid),
         links: grant ? grant.cred.euid : this.links.get(ppid),
         ...group,
+        terminalClaim: req.terminalClaim,
         ...exec,
       });
       deciding?.attach();
@@ -3836,6 +3838,15 @@ export class Launcher {
       const held = slot === undefined ? undefined : this.cwds.share(slot);
       return spawn(held, ...args).finally(() => this.cwds.release(held));
     };
+  }
+
+  private startGroup(pid: number, req: StartRequest): void {
+    if (req.pgid !== undefined) this.jobs.join(pid, req.pgid);
+    if (req.group === 'lead') this.jobs.lead(pid);
+    if (req.group === 'session') {
+      this.jobs.setsid(pid);
+      req.terminalClaim?.attach(pid);
+    }
   }
 
   private async spawnGroup(ppid: number, req: ChildSpawnRequest, fds: FdTable, prepared?: Cred) {
@@ -3981,7 +3992,15 @@ export class Launcher {
   }
 
   private forker(ppid: number, parent: StartRequest): ChildForker {
-    const { exec: _exec, pgid: _pgid, group: _group, pid: _pid, scrub: _scrub, ...image } = parent;
+    const {
+      exec: _exec,
+      pgid: _pgid,
+      group: _group,
+      terminalClaim: _claim,
+      pid: _pid,
+      scrub: _scrub,
+      ...image
+    } = parent;
     return async (state, given) => {
       const slot = this.cwds.share(this.cwdSlots.get(ppid));
       const fresh = (fds: FdTable, quietOom?: boolean) => {
@@ -4352,9 +4371,21 @@ export class Launcher {
   }
 
   async mount(spec: MountSpec): Promise<MountEntry> {
+    return this.attachMount({ ...spec, target: await this.physicalMount(spec.target) });
+  }
+
+  private async physicalMount(target: string, follow = true): Promise<string> {
+    this.guardMount(target);
+    const at = follow
+      ? await realDir(this.fs, target)
+      : joinName(await realDir(this.fs, parentOf(target)), baseName(target));
+    this.guardMount(at);
+    return at;
+  }
+
+  private async attachMount(spec: MountSpec): Promise<MountEntry> {
     if (this.cdp.leaseOnly)
       throw fsError('EACCES', 'a lease-only kernel cannot mount host services');
-    this.guardMount(spec.target);
     const fsa = spec.type === 'fsa' && !spec.source.startsWith('fsa:');
     const entry = await this.mounts.mount(
       fsa ? { ...spec, source: `fsa:${crypto.randomUUID()}` } : spec,
@@ -4492,8 +4523,11 @@ export class Launcher {
     void this.unlinked.sweep(at);
   }
 
-  umount(target: string, detach = false): void {
-    const at = normalizePath(target);
+  async umount(target: string, detach = false): Promise<void> {
+    this.unmountAt(await realDir(this.fs, target), detach);
+  }
+
+  private unmountAt(at: string, detach = false): void {
     this.mounts.umount(at, detach);
     this.pnpmStale();
     if (!detach) return;
@@ -4512,7 +4546,7 @@ export class Launcher {
     this.cron.stop();
     this.booting.abort();
     const targets = this.mounts.list().map((m) => m.target);
-    for (const target of targets.sort((a, b) => b.length - a.length)) this.umount(target, true);
+    for (const target of targets.sort((a, b) => b.length - a.length)) this.unmountAt(target, true);
   }
 
   private async permit(req: ProcessMountRequest): Promise<void> {
@@ -4523,28 +4557,28 @@ export class Launcher {
 
   private async processMount(pid: number, call: MountCall, signal: AbortSignal): Promise<void> {
     const spec = mountCall(call);
-    this.guardMount(spec.target);
+    spec.target = await this.physicalMount(spec.target);
+    refusedTarget(spec.target);
     await this.permit({ op: 'mount', pid, ...spec, options: { ...spec.options } });
     await this.mountsOwn(
       this.credOf(pid),
       spec.target,
       async () => (await this.fs.stat(spec.target)).uid
     );
-    const entry = await this.mount(this.mountedBy(spec, this.credOf(pid)));
-    if (signal.aborted) this.umount(entry.target, true);
+    const entry = await this.attachMount(this.mountedBy(spec, this.credOf(pid)));
+    if (signal.aborted) this.unmountAt(entry.target, true);
   }
 
   async mountAs(cred: Cred, spec: MountSpec): Promise<MountEntry> {
-    const target = normalizePath(spec.target);
+    const target = await this.physicalMount(spec.target);
     await this.mountsOwn(cred, target, async () => (await this.fs.stat(target)).uid);
-    return this.mount(this.mountedBy(spec, cred));
+    return this.attachMount(this.mountedBy({ ...spec, target }, cred));
   }
 
   async umountAs(cred: Cred, target: string): Promise<void> {
-    const at = normalizePath(target);
-    this.guardMount(at);
+    const at = await this.physicalMount(target);
     await this.mountsOwn(cred, at, async () => Number(this.mounts.mounted(at)?.options.uid));
-    this.umount(at);
+    this.unmountAt(at);
   }
 
   private async mountsOwn(cred: Cred, target: string, owner: () => Promise<unknown>) {
@@ -4558,7 +4592,8 @@ export class Launcher {
   private async processUmount(pid: number, target: string, flags: number): Promise<void> {
     const call = umountCall(target, flags);
     let mounted: MountEntry | undefined;
-    this.guardMount(call.target);
+    call.target = await this.physicalMount(call.target, !(flags & UMOUNT_NOFOLLOW));
+    refusedTarget(call.target);
     for (;;) {
       mounted = this.mounts.mounted(call.target);
       await this.permit({
@@ -4570,7 +4605,7 @@ export class Launcher {
       if (this.mounts.mounted(call.target) === mounted) break;
     }
     await this.mountsOwn(this.credOf(pid), call.target, async () => Number(mounted?.options.uid));
-    this.umount(call.target, call.detach);
+    this.unmountAt(call.target, call.detach);
   }
 
   async prepare(): Promise<void> {
@@ -4602,7 +4637,7 @@ export class Launcher {
         }),
       this.booting.signal,
       this.fstabRetries,
-      (entry) => this.umount(entry.target, true),
+      (entry) => this.unmountAt(entry.target, true),
       ({ spec }, result) => {
         if (!result.code || result.code === 'ECANCELED' || this.booting.signal.aborted) {
           this.mounts.unnote(spec.target);

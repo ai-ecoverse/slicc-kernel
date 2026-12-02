@@ -14,6 +14,7 @@ import {
 } from '../fs/dac.ts';
 import { type DetachedInode, reopenAccess } from '../fs/detached-inode.ts';
 import { heldDirectoryPath } from '../fs/dev-removal.ts';
+import { storedSize } from '../fs/limits.ts';
 import { chownAs } from '../fs/owners.ts';
 import type { FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
@@ -59,7 +60,7 @@ import {
   type DeviceAccess,
   deviceAt,
   deviceFile,
-  type FdTable,
+  FdTable,
   type HeldMeta,
   heldFile,
   KernelError,
@@ -82,7 +83,7 @@ import {
   type TrackDirectory,
 } from './held-cwd.ts';
 import { AsyncOps, HOST_OPS, type HostSyscall, hostSyscall, type LockTarget } from './host-ops.ts';
-import type { JobTable } from './jobs.ts';
+import type { JobTable, TerminalClaim } from './jobs.ts';
 import type { KernelLocks } from './lock-service.ts';
 import type { LockKind } from './locks.ts';
 import { HTTP_OPS, type HttpHandles, type HttpSyscall } from './net/http-syscalls.ts';
@@ -123,6 +124,7 @@ import { repeating } from './timer.ts';
 import type { KernelTty, Termios } from './tty.ts';
 import { isDatagram } from './unix-dgram.ts';
 import {
+  detachedDescriptions,
   present,
   refuseReadonly,
   type VersionPin,
@@ -144,7 +146,16 @@ function aborted(signal: AbortSignal): Promise<never> {
   });
 }
 
+export interface DetachedGroup {
+  op: 'fd-detached-group';
+  path: string;
+  orphan: DetachedInode;
+  contents: Uint8Array;
+  descriptions: { flags: number; position: number; slots?: number[] }[];
+}
+
 export type WasmSyscall =
+  | DetachedGroup
   | {
       op: 'fd-read';
       fd: number;
@@ -194,7 +205,7 @@ export type WasmSyscall =
   | { op: 'fd-pwrite'; fd: number; offset: number; body: Uint8Array }
   | { op: 'fd-resize'; fd: number; size: number; posix?: true }
   | { op: 'fd-vfs-stat'; fd: number; identity?: boolean; full?: boolean }
-  | { op: 'fd-chmod'; fd: number; mode: number }
+  | { op: 'fd-chmod'; fd: number; mode: number; viaAlias?: true }
   | { op: 'fd-chown'; fd: number; uid?: number; gid?: number }
   | { op: 'fd-utimes'; fd: number; atimeMs: number | null; mtimeMs: number | null; now?: boolean }
   | { op: 'fd-path-flush'; path: string; durable?: true }
@@ -259,7 +270,7 @@ export type WasmSyscall =
 
       ino?: number;
     }
-  | { op: 'fd-open-tty'; name?: string }
+  | { op: 'fd-open-tty'; name?: string; flags?: number }
   | { op: 'fd-tty-names' }
   | { op: 'fd-tty-owner'; name: string }
   | { op: 'fd-dev-times'; path: string }
@@ -417,6 +428,7 @@ function isVfsSyscall(req: FdSyscall): req is VfsSyscall {
 }
 
 const PATH_FD_OPS: ReadonlySet<string> = new Set([
+  'fd-reopen',
   'fd-info',
   'fd-vfs-stat',
   'fd-close',
@@ -511,6 +523,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'dl-unlock',
   'fd-renumber',
   'fd-promote',
+  'fd-detached-group',
   'fd-open-tty',
   'fd-tty-names',
   'fd-tty-owner',
@@ -585,20 +598,45 @@ const STUCK_ESCAPES: ReadonlySet<number> = new Set([SIG.INT, SIG.TERM, SIG.QUIT,
 
 export const DEFAULT_UMASK = 0o022;
 
-function words(value: unknown): string[] {
-  if (!Array.isArray(value) || !value.every((w) => typeof w === 'string')) {
-    throw new KernelError('EINVAL');
+const SUDO_VECTOR_MAX = 4096;
+const SUDO_INPUT_BYTES = 1024 * 1024;
+
+function budgetAfterArgs(args: unknown): number {
+  if (!Array.isArray(args)) throw new KernelError('EINVAL');
+  if (args.length > SUDO_VECTOR_MAX) return -1;
+  let remaining = SUDO_INPUT_BYTES;
+  for (const word of args) {
+    if (typeof word !== 'string') throw new KernelError('EINVAL');
+    if (word.length + 1 > remaining) return -1;
+    remaining -= storedSize(word) + 1;
+    if (remaining < 0) return -1;
   }
-  return [...value];
+  return remaining;
 }
 
-function variables(value: unknown): Record<string, string> {
-  if (typeof value !== 'object' || value === null) return {};
-  return Object.fromEntries(
-    Object.entries(value).filter(
-      ([name, v]) => typeof v === 'string' && /^[^=\0]+$/.test(name) && !v.includes('\0')
-    )
-  );
+function sudoVariables(
+  value: unknown,
+  term: string | undefined,
+  budget: number
+): Record<string, string> | undefined {
+  const input =
+    typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
+  const env: Record<string, string> = Object.create(null);
+  let count = 0;
+  const fits = (name: string, text: string) => {
+    if (++count > SUDO_VECTOR_MAX || name.length + text.length + 2 > budget) return false;
+    budget -= storedSize(name) + storedSize(text) + 2;
+    return budget >= 0;
+  };
+  for (const name in input) {
+    if (!Object.hasOwn(input, name)) continue;
+    const entry = input[name];
+    if (!fits(name, typeof entry === 'string' ? entry : '')) return undefined;
+    if (typeof entry === 'string' && /^[^=\0]+$/.test(name) && !entry.includes('\0'))
+      env[name] = entry;
+  }
+  if (term !== undefined && env.TERM !== term && !fits('TERM', term)) return undefined;
+  return env;
 }
 
 const ESCAPES: Readonly<Record<string, string>> = { '\t': '\\t', '\n': '\\n', '\r': '\\r' };
@@ -1007,6 +1045,7 @@ export class WasmProcess {
       cwd,
       ...moved,
       ...group,
+      ...(prepared?.setupTerminal?.claim && { terminalClaim: prepared.setupTerminal.claim }),
       ...(exec ? { exec } : {}),
       search: req.search,
       ...(blocked ? { blocked } : {}),
@@ -1040,7 +1079,7 @@ export class WasmProcess {
       nodes: this.nodes,
     });
     child.replacements = this.replacements;
-    if (attrs.session) child.detachedTty = true;
+    child.setupTerminal = { detached: attrs.session === true };
     let held: OpenFile | undefined;
     let tracked: OpenDirectory | undefined;
     let moved = false;
@@ -1071,6 +1110,7 @@ export class WasmProcess {
           )
         ),
       close: async () => {
+        child.setupTerminal?.claim?.release();
         await held?.release();
         await child.fds.closeAll();
       },
@@ -1242,6 +1282,7 @@ export class WasmProcess {
         'fd' in req &&
         typeof req.fd === 'number' &&
         !PATH_FD_OPS.has(req.op) &&
+        !(req.op === 'fd-chmod' && req.viaAlias) &&
         this.fds.has(req.fd) &&
         this.fds.get(req.fd).file.pathOnly
       )
@@ -1281,9 +1322,11 @@ export class WasmProcess {
         const sizesRead = this.sizesRead;
         const ctx = {
           pid: this.pid,
+          euid: this.cred.euid,
           fds: this.fds,
           ptys,
           jobs,
+          acquireTerminal: (tty: KernelTty) => this.acquireTerminal(tty),
           guard,
           owner,
           outputFilter,
@@ -1589,7 +1632,7 @@ export class WasmProcess {
       ...(guard ? { guard } : {}),
       signal: this.blockingSignal(cancelled),
     });
-    return this.fds.install(this.options.outputFilter?.(file) ?? file, 3);
+    return this.fds.installOpened(this.options.outputFilter?.(file) ?? file, flags);
   }
 
   private devTimes(path: string, change?: DeviceMetaChange): SyncFsResult {
@@ -1637,7 +1680,7 @@ export class WasmProcess {
     const broker = this.options.embedder;
     if (!broker) throw new KernelError('ENOENT');
     const file = broker.channel(openAccess(flags), await this.embedderCaller());
-    return this.fds.install(this.options.outputFilter?.(file) ?? file, 3);
+    return this.fds.installOpened(this.options.outputFilter?.(file) ?? file, flags);
   }
 
   async complain(line: string): Promise<boolean> {
@@ -1908,26 +1951,26 @@ export class WasmProcess {
     return path;
   }
 
-  private openTty(name: string | undefined): number {
+  private openTty(name: string | undefined, flags = 2): number {
     const tty =
       name === undefined ? this.controllingTerminal() : this.options.jobs?.terminalNamed(name);
     if (!tty) throw new KernelError('ENXIO');
-    if (name !== undefined) ttyOpenable(this.guarded(), tty);
+    if (name !== undefined) ttyOpenable(this.guarded(), tty, openAccess(flags));
     const file = tty.file();
-    return this.fds.install(this.options.outputFilter?.(file) ?? file, 3);
+    return this.fds.installOpened(this.options.outputFilter?.(file) ?? file, flags);
   }
 
   private openSealed(flags: number): number {
     const broker = this.options.sealed;
     if (!broker) throw new KernelError('ENOENT');
-    return this.fds.install(broker.open(openAccess(flags)), 3);
+    return this.fds.installOpened(broker.open(openAccess(flags)), flags);
   }
 
   private async openClipboard(flags: number): Promise<number> {
     const broker = this.options.clipboard;
     if (!broker) throw new KernelError('ENOENT');
     const file = broker.open(openAccess(flags), await this.clipboardStamp());
-    return this.fds.install(this.options.outputFilter?.(file) ?? file, 3);
+    return this.fds.installOpened(this.options.outputFilter?.(file) ?? file, flags);
   }
 
   private async clipboardStamp(): Promise<ClipboardStamp> {
@@ -2063,14 +2106,17 @@ export class WasmProcess {
     req: Extract<FdSyscall, { op: 'fd-reopen' }>,
     cancelled: AbortSignal
   ): Promise<number | null> {
-    if (!(req.flags & O_PATH))
-      return this.fds.reopen(
+    const file = this.fds.get(req.fd).file;
+    if (!(req.flags & O_PATH)) {
+      const opened = await this.fds.reopen(
         req.fd,
         req.flags,
         (source) => this.reopenFile(source, req.flags, cancelled),
-        req.ifAvailable
+        req.ifAvailable || file.pathOnly
       );
-    const file = this.fds.get(req.fd).file;
+      if (opened === null && !req.ifAvailable) throw new KernelError('EBADF');
+      return opened;
+    }
     if (req.flags & 0o200000 && !file.stat) throw new KernelError('ENOTDIR');
     if (file.metadataRef) return this.fds.install(file.metadataRef(), 3);
     if (file.stat)
@@ -2116,25 +2162,7 @@ export class WasmProcess {
       return file.reopen(flags, (inner) => this.reopenFile(inner, flags, cancelled), check);
     if (!file.tty && !file.pty) return undefined;
     if (file.tty?.owner) check(file.tty.owner, file.tty.name ?? '/dev/tty');
-    const access = openAccess(flags);
-    if ((access !== 'write' && !file.read) || (access !== 'read' && !file.write))
-      throw new KernelError('EACCES');
-    source.retain();
-    return new OpenFile({
-      ...file,
-      read: access === 'write' ? undefined : file.read,
-      write: access === 'read' ? undefined : file.write,
-      poll: () => {
-        const state = pollFile(file);
-        return {
-          ...state,
-          readable: access !== 'write' && state.readable,
-          writable: access !== 'read' && state.writable,
-        };
-      },
-      reopen: (_, open) => open(source),
-      close: () => source.release(),
-    });
+    return source.retain().withAccess(openAccess(flags));
   }
 
   private nonblocking(fd: number, requested?: boolean): boolean {
@@ -2241,6 +2269,8 @@ export class WasmProcess {
         return { ok: true, kind: 'json', json: await this.searchDir(req.fd, req.hold) };
       case 'fd-hold-dir':
         return { ok: true, kind: 'json', json: await this.holdDirectory(req.path, req.id) };
+      case 'fd-detached-group':
+        return { ok: true, kind: 'json', json: this.promoteDetached(req) };
       case 'fd-promote':
         await this.promote(req);
         return { ok: true, kind: 'void' };
@@ -2251,7 +2281,7 @@ export class WasmProcess {
         }
         return { ok: true, kind: 'void' };
       case 'fd-open-tty':
-        return { ok: true, kind: 'json', json: this.openTty(req.name) };
+        return { ok: true, kind: 'json', json: this.openTty(req.name, req.flags) };
       case 'fd-tty-names':
         return { ok: true, kind: 'json', json: this.options.jobs?.terminalNames() ?? [] };
       case 'fd-open-sealed':
@@ -2342,7 +2372,7 @@ export class WasmProcess {
         return this.heldMetadata(file.stat.bind(file), req, file);
       case 'fd-chmod':
       case 'fd-chown':
-        return this.heldMetadata(file.stat.bind(file), req);
+        return this.heldMetadata(file.stat.bind(file), req, file);
     }
   }
 
@@ -2359,6 +2389,22 @@ export class WasmProcess {
       };
     const vfs = await file.stat();
     if (!req.full || 'stat' in vfs) return { ok: true, kind: 'json', json: vfs };
+    if (vfs.orphan && file.clockOwner)
+      return {
+        ok: true,
+        kind: 'json',
+        json: {
+          ...vfs,
+          stat: {
+            ...file.clockOwner,
+            isFile: true,
+            isDirectory: false,
+            size: vfs.size,
+            mode: 0o100000 | (file.clockOwner.mode & 0o7777),
+            nlink: 0,
+          },
+        },
+      };
     const st = vfs.orphan ? undefined : await this.heldStat(vfs).catch(() => undefined);
     return { ok: true, kind: 'json', json: { ...vfs, ...(st ? { stat: statJson(st) } : {}) } };
   }
@@ -2411,6 +2457,38 @@ export class WasmProcess {
     if (handle !== undefined) return this.keptHandle?.(handle) ?? path;
     const kept = this.keptPath?.(path);
     return kept !== undefined && !(await present(this.options.fs, path, true)) ? kept : path;
+  }
+
+  private promoteDetached(req: DetachedGroup): number[] {
+    const used = new Set(this.fds.numbers());
+    const reserved = new Set<number>();
+    let next = 3;
+    const targets = req.descriptions.map(({ flags, position, slots }) => {
+      if (!Number.isSafeInteger(position) || position < 0 || (flags & 3) === 3)
+        throw new KernelError('EINVAL');
+      if (!slots) {
+        while (used.has(next)) next++;
+        if (next >= FdTable.MAX_FDS) throw new KernelError('EMFILE');
+        return [next++];
+      }
+      if (!slots.length) throw new KernelError('EINVAL');
+      for (const fd of slots) {
+        if (!this.fds.get(fd).file.held || reserved.has(fd)) throw new KernelError('EBADF');
+        reserved.add(fd);
+      }
+      return slots;
+    });
+    const describe = detachedDescriptions(this.options.fs, req.path, req.orphan, req.contents);
+    return req.descriptions.map(({ flags, position }, i) => {
+      const open = describe(flags, position);
+      const slots = targets[i]!;
+      for (const [index, fd] of slots.entries()) {
+        const cloexec = this.fds.closesOnExec(fd);
+        this.fds.installAt(fd, index ? open.retain() : open);
+        if (cloexec) this.fds.setCloseOnExec(fd);
+      }
+      return slots[0]!;
+    });
   }
 
   private async promote(req: Extract<WasmSyscall, { op: 'fd-promote' }>): Promise<void> {
@@ -2676,6 +2754,14 @@ export class WasmProcess {
     const keeper = this.replacements;
     for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
       const vfs = await stat();
+      if (req.op === 'fd-chmod' && vfs.orphan && file?.metadataRef && file.clockOwner) {
+        const inode = file.clockOwner,
+          g = this.guarded();
+        if (inode.readonly) throw new KernelError('EROFS');
+        inode.mode = (g ? heldChmodMode(g, vfs.path, inode, req.mode) : req.mode) & 0o7777;
+        if (file.clock) file.clock.ctimeMs = Date.now();
+        return { ok: true, kind: 'void' };
+      }
       if (req.op === 'fd-utimes' && vfs.times && file?.clockOwner) {
         vfs.times.update(req, file.clockOwner, vfs.path, this.guarded());
         return { ok: true, kind: 'void' };
@@ -2820,10 +2906,16 @@ export class WasmProcess {
     return this.options.jobs?.getsid(this.pid, 0) ?? this.pid;
   }
 
-  private detachedTty = false;
+  private setupTerminal?: { detached: boolean; claim?: TerminalClaim };
+
+  private acquireTerminal(tty: KernelTty): void {
+    const setup = this.setupTerminal;
+    if (!setup) this.options.jobs?.acquireTerminal(this.pid, tty);
+    else if (setup.detached && !setup.claim) setup.claim = this.options.jobs?.reserveTerminal(tty);
+  }
 
   private controllingTerminal(): KernelTty | undefined {
-    if (this.detachedTty) return undefined;
+    if (this.setupTerminal?.detached) return this.setupTerminal.claim?.tty;
     const session = this.options.jobs?.controllingTerminal(this.pid);
     return session === undefined ? this.fds.stdioTerminal() : (session ?? undefined);
   }
@@ -3101,12 +3193,18 @@ export class WasmProcess {
   private async sudo(req: SudoCall, cancelled: AbortSignal): Promise<unknown> {
     const { sudo } = this.options;
     if (!sudo) throw new KernelError('ENOSYS');
+    const budget = budgetAfterArgs(req.args);
+    if (budget < 0) return { errno: 'E2BIG', error: 'sudo: the submitted arguments are too large' };
+    const term = typeof req.term === 'string' ? req.term : undefined;
+    const submitted = sudoVariables(req.env, term, budget);
+    if (submitted === undefined)
+      return { errno: 'E2BIG', error: 'sudo: the submitted environment is too large' };
     const call: SudoCall = {
       op: 'proc-sudo',
-      args: words(req.args),
+      args: [...req.args],
       cwd: typeof req.cwd === 'string' && req.cwd.startsWith('/') ? req.cwd : '/',
-      ...(typeof req.term === 'string' ? { term: req.term } : {}),
-      env: variables(req.env),
+      ...(term !== undefined ? { term } : {}),
+      env: submitted,
     };
     const answer = await sudo(call, this.blockingSignal(cancelled), this.stdinKind(), (line) =>
       this.complainLine(line)

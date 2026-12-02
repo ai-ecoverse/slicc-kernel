@@ -8,6 +8,7 @@ import {
   type FsStat,
   inodeOf,
   type KernelFs,
+  type LinkSource,
   lutimesOf,
   mayLink,
   type NewOwner,
@@ -25,6 +26,7 @@ import type {
   DriverAttr,
   DriverCapabilities,
   DriverEntry,
+  DriverLinkSource,
   DriverOwner,
   DriverStatfs,
 } from './protocol.ts';
@@ -1432,13 +1434,16 @@ class MountFs implements KernelFs {
       );
     }
     if (a?.mount !== b?.mount) throw errnoError('EXDEV', `${from} -> ${to}`);
-    if (a) this.writable(a.mount, normalizePath(to));
+    if (a && !options.exclusive) this.writable(a.mount, normalizePath(to));
     return copyByBytes(this, source, to, options);
   }
 
   async createExclusive(path: string, owner?: NewOwner, redirects = 0): Promise<void> {
+    const real = normalizePath(path);
+    const found = this.at(real);
+    if (found) return this.createMounted(found, real, owner);
     const exclusive = this.base.createExclusive?.bind(this.base);
-    if (!this.at(path) && exclusive) {
+    if (exclusive) {
       return this.based(
         [path],
         redirects,
@@ -1452,6 +1457,40 @@ class MountFs implements KernelFs {
     );
     if (there) throw errnoError('EEXIST', path);
     await this.writeFile(path, new Uint8Array(0), owner);
+  }
+
+  private async createMounted(found: Located, real: string, owner?: NewOwner): Promise<void> {
+    const { mount, rel } = found;
+    if (rel === '/') throw errnoError('EEXIST', real);
+    await mount.conn.call({ op: 'getattr', path: rel }).then(
+      () => {
+        throw errnoError('EEXIST', real);
+      },
+      (err: unknown) => {
+        if ((err as { code?: string })?.code !== 'ENOENT') throw err;
+      }
+    );
+    this.writable(mount, real);
+    if (owner?.fifo) return this.mkfifo(found, real, owner);
+    const made = await this.driverOwner(found, real, owner, false);
+    await this.table.commit(real);
+    this.table.forget(mount, real);
+    try {
+      const fh = await mount.conn.call({
+        op: 'open',
+        path: rel,
+        write: true,
+        create: true,
+        exclusive: true,
+        truncate: false,
+        ...made,
+      });
+      if (typeof fh !== 'number' || !Number.isSafeInteger(fh) || fh < 0)
+        throw errnoError('EIO', real);
+      await mount.conn.call({ op: 'release', fh });
+    } finally {
+      this.table.forget(mount, real);
+    }
   }
 
   async lstat(path: string, redirects = 0): Promise<FsStat> {
@@ -1574,11 +1613,7 @@ class MountFs implements KernelFs {
     }
   }
 
-  private async checkAttaching(
-    path: string,
-    options: { recursive?: boolean; file?: boolean }
-  ): Promise<void> {
-    const entry = await this.named(path);
+  private checkAttaching(entry: string, options: { recursive?: boolean; file?: boolean }): void {
     for (const target of this.table.attaching) {
       if (target === entry || (options.recursive && within(target, entry)))
         throw errnoError(options.file ? 'EISDIR' : 'EBUSY', target);
@@ -1590,10 +1625,19 @@ class MountFs implements KernelFs {
     options: { recursive?: boolean; force?: boolean; file?: boolean } = {},
     redirects = 0
   ): Promise<void> {
-    if (this.table.attaching.size) await this.checkAttaching(path, options);
+    const at = options.recursive || this.table.attaching.size ? await this.named(path) : path;
+    return this.removeEntry(at, options, redirects);
+  }
+
+  private async removeEntry(
+    path: string,
+    options: { recursive?: boolean; force?: boolean; file?: boolean },
+    redirects = 0
+  ): Promise<void> {
+    this.checkAttaching(path, options);
     const found = this.at(path);
-    if (!found && options.recursive && this.table.under(normalizePath(path)))
-      return this.rmAround(normalizePath(path), options);
+    if (options.recursive && this.table.under(path) && found?.rel !== '/')
+      return this.rmAround(path, options);
     if (!found) {
       return this.based(
         [path],
@@ -1634,7 +1678,7 @@ class MountFs implements KernelFs {
   ): Promise<void> {
     let first: unknown;
     for (const entry of await this.table.readdir(mount, real, rel)) {
-      await this.rm(joinName(real, entry.name), options).catch((err: unknown) => {
+      await this.removeEntry(joinName(real, entry.name), options).catch((err: unknown) => {
         first ??= err;
       });
     }
@@ -1645,9 +1689,11 @@ class MountFs implements KernelFs {
     path: string,
     options: { recursive?: boolean; force?: boolean }
   ): Promise<void> {
+    const st = await this.lstat(path);
+    if (!st.isDirectory || st.isSymbolicLink) throw errnoError('EBUSY', path);
     let first: unknown;
-    for (const name of await this.base.readdir(path)) {
-      await this.rm(joinName(path, name), options).catch((err: unknown) => {
+    for (const name of await this.readdir(path)) {
+      await this.removeEntry(joinName(path, name), options).catch((err: unknown) => {
         first ??= err;
       });
     }
@@ -1660,8 +1706,16 @@ class MountFs implements KernelFs {
   }
 
   async rename(from: string, to: string, redirects = 0): Promise<void> {
-    const source = (path: string) =>
-      from.endsWith('/') && !path.endsWith('/') ? `${path}/` : path;
+    const operand = (path: string, original: string) =>
+      original.endsWith('/') && !path.endsWith('/') ? path + '/' : path;
+    const source = (path: string) => operand(path, from);
+    from = operand(await this.named(from), from);
+    to = operand(await this.named(to), to);
+    for (const path of [from, to]) {
+      const entry = normalizePath(path);
+      this.checkAttaching(entry, { recursive: true });
+      if (this.table.under(entry)) throw errnoError('EBUSY', entry);
+    }
     const a = this.at(from);
     const b = this.at(to);
     if (!a && !b) {
@@ -1690,6 +1744,11 @@ class MountFs implements KernelFs {
     }
   }
 
+  async linkEntryStat(path: string, follow: boolean): Promise<FsStat> {
+    if (!this.at(path) && this.base.linkEntryStat) return this.base.linkEntryStat(path, follow);
+    return follow ? this.stat(path) : this.lstat(path);
+  }
+
   links(path: string): boolean {
     const found = this.at(path);
     return found ? found.mount.caps.links === true : mayLink(this.base, path);
@@ -1697,15 +1756,44 @@ class MountFs implements KernelFs {
 
   private async named(path: string): Promise<string> {
     const at = normalizePath(path);
-    return joinName(await realDir(this, parentOf(at)), at.slice(at.lastIndexOf('/') + 1));
+    const entry = joinName(await realDir(this, parentOf(at)), at.slice(at.lastIndexOf('/') + 1));
+    if (this.rejectLinks && entry !== at) throw errnoError('ELOOP', path);
+    return entry;
   }
 
-  async link(source: string, target: string, follow = false): Promise<void> {
+  private async checkedSource(
+    mount: Mount,
+    path: string,
+    rel: string,
+    expected: LinkSource
+  ): Promise<DriverLinkSource> {
+    const attr = (await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr;
+    const st = statOf(attr, path, mount);
+    if (attr.ino === undefined) throw errnoError('EPERM', path);
+    if (
+      st.dev !== expected.dev ||
+      st.ino !== expected.ino ||
+      st.mode !== expected.mode ||
+      st.uid !== expected.uid ||
+      st.gid !== expected.gid
+    )
+      throw errnoError('ESTALE', path);
+    const { kind, ino, mode, uid, gid } = attr;
+    return {
+      kind,
+      ino,
+      ...(mode !== undefined && { mode }),
+      ...(uid !== undefined && { uid }),
+      ...(gid !== undefined && { gid }),
+    };
+  }
+
+  async link(source: string, target: string, follow = false, expected?: LinkSource): Promise<void> {
     const from = follow ? await realTarget(this, normalizePath(source)) : await this.named(source);
     const to = await this.named(target);
     const a = this.at(from);
     const b = this.at(to);
-    if (!a && !b) return this.base.link(from, to);
+    if (!a && !b) return this.base.link(from, to, false, expected);
     if (!a || !b || a.mount !== b.mount) throw errnoError('EXDEV', `${from} -> ${to}`);
     this.writable(a.mount, normalizePath(to));
     if (a.mount.caps.links) await this.lstat(from);
@@ -1717,7 +1805,13 @@ class MountFs implements KernelFs {
     }
     await this.table.commitUnder(from);
     try {
-      await a.mount.conn.call({ op: 'link', from: a.rel, to: b.rel });
+      const checked = expected && (await this.checkedSource(a.mount, from, a.rel, expected));
+      await a.mount.conn.call({
+        op: 'link',
+        from: a.rel,
+        to: b.rel,
+        ...(checked && { expected: checked }),
+      });
     } finally {
       this.table.forget(a.mount, normalizePath(from));
       this.table.forget(a.mount, normalizePath(to));

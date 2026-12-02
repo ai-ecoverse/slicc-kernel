@@ -1,0 +1,274 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { MemoryMeta } from '../../src/fs/meta.ts';
+import { OpfsFs } from '../../src/fs/opfs.ts';
+import { memoryRoot } from '../../src/node/memory-root.ts';
+
+async function setup(t, channel, existing, options) {
+  const root = memoryRoot(),
+    meta = new MemoryMeta();
+  const fs = new OpfsFs(root, meta, channel, options);
+  await fs.mkdir('/old');
+  await fs.writeFile('/old/log', 'first');
+  await fs.writeFile('/old/keep', 'second');
+  if (existing) await fs.mkdir('/new');
+  const old = await root.getDirectoryHandle('old');
+  Object.defineProperty(old, 'move', { value: undefined });
+  for (const name of ['log', 'keep'])
+    Object.defineProperty(await old.getFileHandle(name), 'move', { value: undefined });
+  const remove = root.removeEntry.bind(root);
+  let denied = true,
+    calls = 0;
+  t.mock.method(root, 'removeEntry', async (name, options) => {
+    if (denied && name === 'old') {
+      calls++;
+      if (options?.recursive && calls === 1) await old.removeEntry('log');
+      throw new DOMException('cleanup paused', 'NotAllowedError');
+    }
+    return remove(name, options);
+  });
+  return {
+    fs,
+    root,
+    meta,
+    attempts: () => calls,
+    allow: () => {
+      denied = false;
+    },
+  };
+}
+
+for (const [kind, channel, existing] of [
+  ['private', undefined, false],
+  ['coordinated', crypto.randomUUID(), false],
+  ['coordinated replacement', crypto.randomUUID(), true],
+]) {
+  test(
+    'a ' + kind + ' rename with partial source removal commits once and reserves its former name',
+    async (t) => {
+      const { fs, root, meta, attempts, allow } = await setup(t, channel, existing);
+      await fs.rename('/old', '/new');
+      assert.ok(attempts() > 0);
+      const [pending] = await meta.under('/.slicc-renames');
+      assert.equal(typeof pending.rename.sourceCleanup, 'number');
+      assert.deepEqual(await fs.readdir('/'), ['new']);
+      assert.equal(await fs.exists('/old/keep'), false);
+      await assert.rejects(fs.mkdir('/old'), { code: 'EBUSY' });
+      await assert.rejects(fs.writeFile('/old/late', 'no'), { code: 'EBUSY' });
+      assert.equal(await fs.readFile('/new/log'), 'first');
+      assert.equal(await fs.readFile('/new/keep'), 'second');
+      await fs.writeFile('/new/keep', 'edited');
+      await fs.rm('/new/log');
+      await fs.rename('/new', '/moved');
+      await fs.mkdir('/new');
+      await fs.writeFile('/new/user', 'replacement');
+      const restarted = new OpfsFs(root, meta);
+      await restarted.reconcile();
+      await assert.rejects(restarted.createExclusive('/old'), { code: 'EBUSY' });
+      assert.deepEqual(await restarted.readdir('/'), ['moved', 'new']);
+      assert.equal(await restarted.readFile('/moved/keep'), 'edited');
+      assert.equal(await restarted.exists('/moved/log'), false);
+      assert.deepEqual(await restarted.readdir('/new'), ['user']);
+      allow();
+      await restarted.reconcile();
+      await restarted.mkdir('/old');
+      await restarted.writeFile('/old/reused', 'mine');
+      await restarted.reconcile();
+      assert.equal(await restarted.readFile('/old/reused'), 'mine');
+      assert.equal(await restarted.readFile('/moved/keep'), 'edited');
+      assert.deepEqual(await meta.under('/.slicc-renames'), []);
+    }
+  );
+}
+
+test('source creation retries transient rename cleanup without restarting', async (t) => {
+  const { fs, allow, meta } = await setup(t);
+  await fs.rename('/old', '/new');
+  await fs.writeFile('/new/keep', 'edited');
+  allow();
+  await fs.mkdir('/old');
+  await fs.writeFile('/old/fresh', 'fresh');
+  assert.equal(await fs.readFile('/new/keep'), 'edited');
+  assert.equal(await fs.readFile('/old/fresh'), 'fresh');
+  assert.deepEqual(await meta.under('/.slicc-renames'), []);
+});
+
+test('an ancestor rename retries cleanup once and backs off while removal keeps failing', async (t) => {
+  let clock = 1000;
+  t.mock.method(performance, 'now', () => clock);
+  const root = memoryRoot(),
+    fs = new OpfsFs(root);
+  await fs.mkdir('/parent/old', { recursive: true });
+  await fs.writeFile('/parent/old/data', 'a');
+  const parent = await root.getDirectoryHandle('parent'),
+    old = await parent.getDirectoryHandle('old');
+  old.move = undefined;
+  let deny = true,
+    count = 0;
+  const remove = parent.removeEntry.bind(parent);
+  t.mock.method(parent, 'removeEntry', async (...args) => {
+    if (args[0] === 'old') {
+      count++;
+      if (deny) throw new DOMException('wait', 'NotAllowedError');
+    }
+    return remove(...args);
+  });
+  await fs.rename('/parent/old', '/new');
+  await assert.rejects(fs.rename('/parent', '/renamed'), { code: 'EBUSY' });
+  const attempted = count;
+  assert.equal(attempted, 2);
+  await assert.rejects(fs.rename('/parent', '/renamed'), { code: 'EBUSY' });
+  assert.equal(count, attempted);
+  await fs.writeFile('/new/data', 'updated');
+  assert.equal(count, attempted);
+  deny = false;
+  clock += 1001;
+  await fs.rename('/parent', '/renamed');
+  assert.deepEqual(await fs.readdir('/renamed'), []);
+  assert.equal(await fs.readFile('/new/data'), 'updated');
+});
+
+test('a held cleanup lock bounds the conflicting call and does not queue duplicate cleanup work', {
+  timeout: 5000,
+}, async (t) => {
+  const entered = Promise.withResolvers(),
+    release = Promise.withResolvers(),
+    finished = Promise.withResolvers();
+  let hold = false,
+    attempts = 0;
+  const locks = {
+    request: async (key, run) => {
+      if (hold && key.includes('/.slicc-renames/')) {
+        attempts++;
+        entered.resolve();
+        await release.promise;
+        await run();
+        finished.resolve();
+      } else await run();
+    },
+    query: async () => ({}),
+  };
+  const { fs, allow, root, meta } = await setup(t, undefined, false, { locks });
+  await fs.rename('/old', '/new');
+  hold = true;
+  allow();
+  const pending = fs.mkdir('/old');
+  try {
+    await Promise.race([entered.promise, pending]);
+    await assert.rejects(fs.mkdir('/old'), { code: 'EBUSY' });
+    assert.equal(attempts, 1);
+    await assert.rejects(pending, { code: 'EBUSY' });
+    await fs.writeFile('/new/keep', 'after timeout');
+  } finally {
+    release.resolve();
+  }
+  await finished.promise;
+  assert.equal((await root.getDirectoryHandle('old')).kind, 'directory');
+  assert.equal((await meta.under('/.slicc-renames')).length, 1);
+  assert.equal(await fs.readFile('/new/keep'), 'after timeout');
+});
+
+test('an admitted peer cannot reuse the source while the coordinated copy is waiting for cleanup', async (t) => {
+  const channel = crypto.randomUUID();
+  const { fs, root, meta, allow } = await setup(t, channel);
+  const peer = new OpfsFs(root, meta, channel);
+  assert.equal(await peer.peers().joined(), true);
+  assert.equal(await fs.peers().joined(), true);
+  await fs.rename('/old', '/new');
+  await assert.rejects(peer.createExclusive('/old/log'), { code: 'EBUSY' });
+  await peer.writeFile('/new/keep', 'after');
+  allow();
+  await fs.reconcile();
+  await peer.mkdir('/old');
+  await peer.writeFile('/old/log', 'reused');
+  assert.equal(await peer.readFile('/old/log'), 'reused');
+  assert.equal(await fs.readFile('/new/keep'), 'after');
+});
+
+test('restart never removes a different physical entry at the reserved name', async (t) => {
+  const { root, fs, meta, allow } = await setup(t);
+  await fs.rename('/old', '/new');
+  allow();
+  await root.removeEntry('old', { recursive: true });
+  const replacement = await root.getDirectoryHandle('old', { create: true });
+  await replacement.getFileHandle('fresh', { create: true });
+  const again = new OpfsFs(root, meta);
+  await again.reconcile();
+  assert.equal(await root.getDirectoryHandle('old'), replacement);
+  assert.deepEqual(await again.readdir('/old'), ['fresh']);
+  assert.equal(await again.readFile('/new/keep'), 'second');
+});
+
+test('the cleanup-only record reserves the source before destination restamping can fail', async (t) => {
+  const { fs, meta, root, allow } = await setup(t);
+  t.mock.method(fs, 'restamp', async () => {
+    throw new DOMException('revoked', 'NotAllowedError');
+  });
+  await assert.rejects(fs.rename('/old', '/new'));
+  assert.equal(typeof (await meta.under('/.slicc-renames'))[0].rename.sourceCleanup, 'number');
+  await assert.rejects(fs.writeFile('/old/x', 'new user data'), { code: 'EBUSY' });
+  await fs.writeFile('/new/keep', 'edited');
+  allow();
+  const restarted = new OpfsFs(root, meta);
+  await restarted.reconcile();
+  assert.equal(await restarted.readFile('/new/keep'), 'edited');
+});
+
+test('cleanup does not remove a late peer file absent from the copied tree', async (t) => {
+  const channel = crypto.randomUUID();
+  const { root, fs, meta, allow } = await setup(t, channel);
+  let late;
+  const move = meta.move.bind(meta);
+  t.mock.method(meta, 'move', async (...args) => {
+    await move(...args);
+    if (!late) {
+      late = new OpfsFs(root, meta, channel);
+      assert.equal(await late.peers().joined(), true);
+      await late.reconcile();
+    }
+  });
+  await fs.rename('/old', '/new');
+  await late.writeFile('/old/late', 'created after commit');
+  allow();
+  const restarted = new OpfsFs(root, meta);
+  await restarted.reconcile();
+  assert.equal(await late.readFile('/old/late'), 'created after commit');
+  await assert.rejects(restarted.mkdir('/old'), { code: 'EBUSY' });
+  assert.deepEqual(await restarted.readdir('/'), ['new']);
+  const dir = await root.getDirectoryHandle('old');
+  await dir.removeEntry('late');
+  await restarted.reconcile();
+  await restarted.mkdir('/old');
+});
+
+test('a peer releases a resolved source reservation without a direct access to the old path', async (t) => {
+  const { root, fs, meta, allow } = await setup(t);
+  await fs.symlink('/old', '/alias');
+  await fs.rename('/old', '/new');
+  await assert.rejects(fs.rm('/', { recursive: true }), { code: 'EBUSY' });
+  await assert.rejects(fs.rename('/old', '/moved'), { code: 'EBUSY' });
+  const restarted = new OpfsFs(root, meta);
+  allow();
+  await restarted.reconcile();
+  await restarted.mkdir('/old');
+  await restarted.writeFile('/old/file', 'new owner');
+  assert.equal(await fs.readFile('/alias/file'), 'new owner');
+  await fs.writeFile('/alias/file', 'edited');
+  assert.equal(await restarted.readFile('/old/file'), 'edited');
+});
+
+test('a stale cleanup record cannot remove a recreated source with a new inode generation', async (t) => {
+  const { fs, root, meta, allow } = await setup(t);
+  await fs.rename('/old', '/new');
+  const [record] = await meta.under('/.slicc-renames');
+  allow();
+  await fs.reconcile();
+  await fs.mkdir('/old');
+  await fs.writeFile('/old/keep', 'new source');
+  await meta.update(record.path, () => record);
+  const restarted = new OpfsFs(root, meta);
+  await restarted.reconcile();
+  assert.equal(await restarted.readFile('/old/keep'), 'new source');
+  assert.equal(await restarted.readFile('/new/keep'), 'second');
+  assert.deepEqual(await meta.under('/.slicc-renames'), []);
+});

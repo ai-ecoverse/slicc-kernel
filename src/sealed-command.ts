@@ -1,4 +1,5 @@
 import type { Command } from './commands.ts';
+import { SEALED_PROMPT_CONTROL, SEALED_PROMPT_MAX } from './kernel/sealed.ts';
 
 export const SEALED_BIN = '/usr/bin/sealed';
 
@@ -47,7 +48,10 @@ export const SEALED_SOURCE = `export default async function sealed(ctx) {
   if (action === "ask" || action === "placeholder") {
     if (name === undefined) return usage("a NAME is needed");
     if (name.length > 128 || !NAME.test(name)) return fail(2, JSON.stringify(name) + " is not a valid name");
-    if (prompt !== undefined && [...prompt].length > 200) return fail(2, "the prompt is longer than 200 characters");
+    if (prompt !== undefined) {
+      if ([...prompt].length > ${SEALED_PROMPT_MAX}) return fail(2, "the prompt is longer than ${SEALED_PROMPT_MAX} characters");
+      if (${SEALED_PROMPT_CONTROL}.test(prompt)) return fail(2, "the prompt contains a control or other disallowed character");
+    }
     request = action === "ask"
       ? { v: 1, op: "ask", name, ...(prompt !== undefined ? { prompt } : {}), reveal, replace }
       : { v: 1, op: "placeholder", name };

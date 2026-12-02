@@ -276,11 +276,14 @@ export function hostfsHandlers(
   async function writable(client: HostfsTransport, path: string, flags: OpenFlags) {
     const { ifMatch: _, ...asked } = flags;
     const opening = () =>
-      client.call<{ fh: number; attr?: DriverAttr }>('open', { path: rel(path), ...asked });
+      client.call<{ fh: number; attr?: DriverAttr; created?: boolean }>('open', {
+        path: rel(path),
+        ...asked,
+      });
     try {
       return { opened: await opening(), restore: undefined };
     } catch (err) {
-      if (!flags.write || codeOf(err) !== 'EACCES') throw err;
+      if (!flags.write || flags.exclusive || codeOf(err) !== 'EACCES') throw err;
       const was = await client.call<DriverAttr>('stat', { path: rel(path) });
       const mode = was.mode ?? 0;
       if (mode & 0o200) throw err;
@@ -308,6 +311,14 @@ export function hostfsHandlers(
       const client = current();
       const token = client.token;
       const { opened, restore } = await writable(client, path, flags);
+      if (
+        flags.exclusive &&
+        (opened.created === false ||
+          (opened.attr && (opened.attr.kind !== 'file' || opened.attr.size !== 0)))
+      ) {
+        await client.call('release', { fh: opened.fh }, true);
+        throw fsError('EEXIST', path);
+      }
       if (flags.ifMatch !== undefined && opened.attr?.etag !== flags.ifMatch) {
         await client.call('release', { fh: opened.fh }, true);
         throw fsError('ESTALE', `${path} changed on the host while it was being read`);

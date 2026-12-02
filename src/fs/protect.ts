@@ -167,10 +167,11 @@ export class ProtectedFs {
         await check(to, false, true);
         return move();
       }),
-      async link(from: string, to: string, follow?: boolean) {
+      async link(...args: Parameters<KernelFs['link']>) {
+        const [from, to, follow] = args;
         await check(from, follow === true);
         await check(to, false);
-        return fs.link(from, to, follow);
+        return fs.link(...args);
       },
       async symlink(...args: Parameters<KernelFs['symlink']>) {
         await check(args[1], false);

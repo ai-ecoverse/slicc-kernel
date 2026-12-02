@@ -148,6 +148,7 @@ export interface LiveNodeOps {
 }
 
 export interface LiveStreamOps {
+  getattr(stream: LiveFsStream): LiveAttr;
   open(stream: LiveFsStream): void;
 
   dup(stream: LiveFsStream): void;
@@ -1163,6 +1164,11 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
     }
   };
   return {
+    getattr(stream) {
+      const node = stream.node;
+      if (stream.flags & O_PATH && !node.live.orphan && Fs.isFile(node.mode)) flushNode(node);
+      return node.node_ops.getattr(node);
+    },
     open(stream) {
       if (!Fs.isFile(stream.node.mode)) return directory(stream);
       const s = stream.node.live;

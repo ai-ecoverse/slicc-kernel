@@ -22,6 +22,7 @@ import {
   type RemoteListener,
   RemoteWatch,
 } from './remote.ts';
+import { type CleanupEntry, cleanupId, copiedEntry, removeCopied } from './rename-cleanup.ts';
 import {
   type CopyOptions,
   type DirectoryMatch,
@@ -95,6 +96,8 @@ const PRIVATE_COPY = Symbol('private-copy');
 const PRIVATE_NATIVE = Symbol('private-native');
 const ACK_SAMPLES = 4096;
 const INTENT_POLL_MS = 5;
+const SOURCE_RETRY_MS = 250;
+const SOURCE_BACKOFF_MS = 1000;
 
 interface Inflight {
   paths: readonly string[];
@@ -109,7 +112,9 @@ interface PeerMove {
   done?: true;
 }
 
-type Copies = Map<string, { before: number; made: FileSystemFileHandle }>;
+class Copies extends Map<string, { before: number; made: FileSystemFileHandle }> {
+  remaining: CleanupEntry[] = [];
+}
 type RenameRoot = NonNullable<NonNullable<MetaEntry['rename']>['root']>;
 
 function needsCopy(handle: Handle, swap: boolean): boolean {
@@ -211,10 +216,10 @@ function directoryTime(
 ): MetaEntry | undefined {
   return (entry?.timesAt ?? -1) >= ms
     ? entry
-    : { ...entry, path, mtimeMs: ms, mtimeFor: 0, ctimeMs: ms };
+    : { ...entry, path, mtimeMs: ms, mtimeFor: 0, ctimeMs: ms, timesAt: ms };
 }
 
-function vacatedAt(path: string): MetaEntry {
+function vacatedAt(path: string): MetaEntry & { ino: number } {
   return { path, ino: inodeOf(`${path}\0${crypto.randomUUID()}`), vacated: true };
 }
 
@@ -790,6 +795,7 @@ export class OpfsFs implements KernelFs {
   }
 
   private refuse(path: string, holding = false): void {
+    this.reserveWrite(path, holding);
     if (isProtected(this.guarded, path) || (holding && holdsProtected(this.guarded, path))) {
       throw fsError('EROFS', path);
     }
@@ -1039,6 +1045,7 @@ export class OpfsFs implements KernelFs {
   }
 
   private async handle(path: string): Promise<Handle> {
+    if (this.sourceReservation(path)) throw fsError('ENOENT', path);
     this.lookups++;
     if (split(path).length === 0) return this.root;
     const cached = this.files.get(path);
@@ -1347,7 +1354,10 @@ export class OpfsFs implements KernelFs {
     const modified = file?.lastModified ?? 0;
     const kept =
       meta?.mtimeMs !== undefined && meta.mtimeFor === modified ? meta.mtimeMs : modified;
-    const mtime = touched ?? kept;
+    const superseded =
+      directory && touched !== undefined && meta?.timesAt !== undefined && meta.timesAt >= touched;
+    const pending = superseded ? undefined : touched;
+    const mtime = pending ?? kept;
     const socket = !directory && meta?.socket === true;
     const fifo = !directory && meta?.fifo === true;
     return {
@@ -1360,7 +1370,7 @@ export class OpfsFs implements KernelFs {
       mode: this.mode(path, directory, meta),
       mtime: new Date(mtime),
       atime: new Date(meta?.atimeMs ?? mtime),
-      ctime: new Date(Math.max(touched ?? meta?.ctimeMs ?? mtime, modified)),
+      ctime: new Date(Math.max(pending ?? meta?.ctimeMs ?? mtime, modified)),
       ino: meta?.ino ?? inodeOf(path),
       ...(meta?.fid !== undefined ? { fid: meta.fid } : {}),
       ...(this.ranged && !directory ? { ranged: true } : {}),
@@ -1836,6 +1846,9 @@ export class OpfsFs implements KernelFs {
       const name = baseOf(link.path);
       if (!children.has(name)) children.set(name, link);
     }
+    for (const source of this.pendingSources.values()) {
+      if (parentOf(source) === found.path) children.delete(baseOf(source));
+    }
     for (const backup of this.hiddenBackups) {
       if (parentOf(backup) === found.path) children.delete(baseOf(backup));
     }
@@ -1890,6 +1903,7 @@ export class OpfsFs implements KernelFs {
   ) {
     const ino = await this.prepareDirectory(path, exclusive);
     const handle = await this.io(dir.getDirectoryHandle(name, { create: true }));
+    if (!exclusive) this.remember(path, handle, true);
     const fields = await this.newFields(path, owner, true);
     if (ino !== undefined && fields) {
       const parent = parentOf(path);
@@ -1910,7 +1924,6 @@ export class OpfsFs implements KernelFs {
         await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
       this.touch(Date.now(), parentOf(path), path);
     }
-    return handle;
   }
 
   async mkdir(
@@ -1942,8 +1955,7 @@ export class OpfsFs implements KernelFs {
     const made = resolvePath(parent.path, baseOf(path));
     this.forget(made);
     this.refuse(made);
-    const handle = await this.createDirectory(parent.handle, baseOf(path), made, owner);
-    this.remember(made, handle, true);
+    await this.createDirectory(parent.handle, baseOf(path), made, owner);
   }
 
   private async mkdirExcl(path: string, owner?: NewOwner): Promise<void> {
@@ -2046,7 +2058,7 @@ export class OpfsFs implements KernelFs {
   }
 
   private async removalParentId(path: string): Promise<string | undefined> {
-    const parent = await this.lstat(parentOf(path));
+    const parent = await PLAIN.lstat.call(this, parentOf(path));
     return parent.isDirectory ? `${parent.dev ?? 0}:${parent.ino}` : undefined;
   }
 
@@ -2107,6 +2119,10 @@ export class OpfsFs implements KernelFs {
 
   links(): boolean {
     return false;
+  }
+
+  linkEntryStat(path: string, follow: boolean): Promise<FsStat> {
+    return this.exactly(() => (follow ? this.stat(path) : this.lstat(path)));
   }
 
   async link(from: string, to: string, follow?: boolean): Promise<void> {
@@ -2230,7 +2246,7 @@ export class OpfsFs implements KernelFs {
       return this.privateCopy(source, parent, destination, target?.handle, moving);
     const place = async () => {
       this.forget(destination);
-      const copies: Copies = new Map();
+      const copies = new Copies();
       const root = { ino: inodeOf(source.path), ...moving };
       const owned = lock ? { lock } : {};
       hooks.notify?.();
@@ -2253,18 +2269,23 @@ export class OpfsFs implements KernelFs {
         if (first) await this.rollBack(staged, source.path, [first, second]);
         throw err;
       });
-      if (swap) await this.rm(destination);
+      if (swap) await PLAIN.rm.call(this, destination);
       if (second) await this.intend({ from: staged, to: destination, root, ...owned }, second);
       await this.meta.move(source.path, destination, carry, left);
       this.movePending(source.path, destination);
-      if (!moved) await this.removePhysical(source.path, true);
-      if (first) await this.meta.update(first, () => undefined);
+      if (!moved && first)
+        await this.releaseSource(first, source.path, destination, left.ino, lock, copies.remaining);
+      else if (first) await this.meta.update(first, () => undefined);
       if (swap) {
         const hidden = await dir.getDirectoryHandle(staging);
+        copies.remaining = [];
         const placed = await this.place(hidden, dir, name, copies, copying);
-        if (!placed) await dir.removeEntry(staging, { recursive: true });
+        if (!placed && second) {
+          const mark = vacatedAt(staged);
+          await this.meta.update(staged, () => mark);
+          await this.releaseSource(second, staged, destination, mark.ino, lock, copies.remaining);
+        } else if (second) await this.meta.update(second, () => undefined);
       }
-      if (second) await this.meta.update(second, () => undefined);
       await this.restamp(destination, copies);
       this.changed(source.path, destination);
       this.touch(Date.now(), parentOf(source.path), parent.path);
@@ -2510,6 +2531,10 @@ export class OpfsFs implements KernelFs {
             .sort(byIntent);
           for (const entry of left) await this.finishRename(entry);
         });
+      for (const entry of await this.meta.under(RENAMES)) {
+        if (entry.rename?.lock === move.lock && entry.rename.sourceCleanup !== undefined)
+          this.syncSourceReservation(entry.path, entry.rename.from);
+      }
       this.peerMoves.delete(move.lock);
       for (const [from, to] of move.trees) {
         this.forget(from);
@@ -2541,11 +2566,13 @@ export class OpfsFs implements KernelFs {
   private aloneDrain: { promise: Promise<void>; resolve: () => void } | undefined;
 
   async alonePlain(
+    name: string,
     inner: (...args: unknown[]) => Promise<unknown>,
     args: unknown[]
   ): Promise<unknown> {
     this.aloneCalls++;
     try {
+      if (this.pendingSources.size) await this.reservedOp(name, args);
       return await inner.apply(this, args);
     } finally {
       this.aloneCalls--;
@@ -2587,6 +2614,7 @@ export class OpfsFs implements KernelFs {
       for (const at of paths) checked.push(...(await this.peerSettled(at, listing, removing)));
       if (!checked.some((at) => this.peerAt(at, listing, removing))) break;
     }
+    if (this.pendingSources.size) await this.reservedOp(name, args);
     const busy: Inflight = { paths: checked, removing, release: () => undefined };
     const done = () => {
       this.inflight.delete(busy);
@@ -2624,6 +2652,7 @@ export class OpfsFs implements KernelFs {
     let sessionOwnsAdmission = false;
     let native = false;
     try {
+      if (this.pendingSources.size) await this.reservedOp(name, args);
       if (name === 'writeSession') {
         const session = (await inner.apply(inside, args)) as WriteSession;
         sessionOwnsAdmission = true;
@@ -2700,7 +2729,7 @@ export class OpfsFs implements KernelFs {
     const handle = source.handle as Handle;
     const dir = parent.handle as FileSystemDirectoryHandle;
     const name = baseOf(to);
-    const copies: Copies = new Map();
+    const copies = new Copies();
     const [entry] = await this.meta.get([source.path]);
     const root = { ino: occupied(entry).ino ?? inodeOf(source.path), ...owner };
     if (target?.kind === 'directory' && movable(target) && movable(handle)) {
@@ -2764,16 +2793,19 @@ export class OpfsFs implements KernelFs {
   ) {
     const { ino, ...owner } = root;
     const entries = await this.meta.get([from, to]);
-    if (!entries[0]?.vacated || entries[1]?.ino !== ino) {
+    let mark = entries[0];
+    if (!mark?.vacated || entries[1]?.ino !== ino) {
+      mark = vacatedAt(from);
       await this.meta.move(
         from,
         to,
         (entry) => ({ ...occupied(entry), ...owner, ino, path: to, ctimeMs: Date.now() }),
-        vacatedAt(from)
+        mark
       );
     }
+    if (!emptyBackup)
+      await this.releaseSource(intent, from, to, mark.ino as number, undefined, copies.remaining);
     this.movePending(from, to);
-    if (!emptyBackup) await this.removePhysical(from, true);
     await this.restamp(to, copies);
     this.changed(from, to);
     this.touch(Date.now(), parentOf(from), parentOf(to));
@@ -2781,7 +2813,77 @@ export class OpfsFs implements KernelFs {
       await this.intend({ from, to, root, emptyBackup, cleanupOnly: true }, intent);
       return this.cleanSwapIntent(intent, emptyBackup);
     }
-    await this.meta.update(intent, () => undefined);
+  }
+
+  private async sourceId(path: string): Promise<string | undefined> {
+    const [dir, name] = await this.parent(path);
+    const parent = await this.dir(dir);
+    let handle: Handle;
+    try {
+      handle = await this.child(parent, name, 'directory');
+    } catch (err) {
+      if ((err as { name?: string }).name !== 'TypeMismatchError') throw err;
+      handle = await this.child(parent, name, 'file');
+    }
+    return cleanupId(handle);
+  }
+
+  private async releaseSource(
+    intent: string,
+    from: string,
+    to: string,
+    id: number,
+    lock?: string,
+    copiedEntries?: CleanupEntry[]
+  ) {
+    this.syncSourceReservation(intent, from);
+    const physicalSource = copiedEntries?.find((entry) => entry.path === '')?.id;
+    await this.intend(
+      {
+        from,
+        to,
+        sourceCleanup: id,
+        ...(lock && { lock }),
+        ...(physicalSource && { physicalSource }),
+        ...(copiedEntries && { copiedEntries }),
+      },
+      intent
+    );
+    await this.cleanSource(intent, from, id);
+  }
+
+  private async cleanSource(intent: string, from: string, id: number, signal?: AbortSignal) {
+    const remove = async () => {
+      if (signal?.aborted) return;
+      const [current] = await this.meta.under(intent);
+      if (current?.rename?.sourceCleanup === id) {
+        const [reservation] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [from]);
+        if (reservation?.vacated && reservation.ino === id) {
+          try {
+            const expected = current.rename.physicalSource;
+            if (expected === undefined || (await this.sourceId(from)) === expected) {
+              const [dir, name] = await this.parent(from);
+              await this.inDir(dir, (parent) => {
+                signal?.throwIfAborted();
+                return current.rename?.copiedEntries
+                  ? removeCopied(parent, name, current.rename.copiedEntries, signal)
+                  : parent.removeEntry(name);
+              });
+            }
+          } catch (err) {
+            if (!missing(err) && (err as { name?: string }).name !== 'NotFoundError') return;
+          }
+          await this.meta.update(from, (current) =>
+            current?.vacated && current.ino === reservation.ino ? vacatedAt(from) : current
+          );
+        }
+        await this.meta.update(intent, () => undefined);
+      }
+      this.syncSourceReservation(intent);
+    };
+    this.syncSourceReservation(intent, from);
+    if (this.locks) await this.locks.request(this.lockPrefix + intent, remove);
+    else await remove();
   }
 
   private async duplicate(
@@ -2792,6 +2894,7 @@ export class OpfsFs implements KernelFs {
     rest: string
   ): Promise<void> {
     if (handle.kind === 'file') return this.copyBytes(handle, parent, name, { copies }, rest);
+    copies.remaining.push(await copiedEntry(handle, rest));
     const dir = await this.io(parent.getDirectoryHandle(name, { create: true }));
     this.others++;
     for await (const child of handle.values())
@@ -2799,6 +2902,65 @@ export class OpfsFs implements KernelFs {
   }
 
   private readonly hiddenBackups = new Set<string>();
+  private readonly pendingSources = new Map<string, string>();
+  private readonly retryAfter = new Map<string, number>();
+
+  private async retrySource(intent: string, from: string, id: number): Promise<void> {
+    const now = performance.now();
+    if (now < (this.retryAfter.get(intent) ?? -Infinity)) return;
+    this.retryAfter.set(intent, Infinity);
+    const controller = new AbortController();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const timer = setTimeout(() => {
+      controller.abort();
+      resolve();
+    }, SOURCE_RETRY_MS);
+    const attempt = this.cleanSource(intent, from, id, controller.signal).finally(() => {
+      clearTimeout(timer);
+      if (this.pendingSources.has(intent))
+        this.retryAfter.set(intent, performance.now() + SOURCE_BACKOFF_MS);
+    });
+    await Promise.race([promise, attempt]);
+  }
+
+  private syncSourceReservation(intent: string, from?: string): void {
+    const path = from ?? this.pendingSources.get(intent);
+    if (from === undefined) {
+      this.pendingSources.delete(intent);
+      this.retryAfter.delete(intent);
+    } else this.pendingSources.set(intent, from);
+    if (path) this.forget(path);
+  }
+
+  private async reservedOp(name: string, args: unknown[]): Promise<void> {
+    const touched = name === 'symlink' ? args.slice(1, 2) : args.slice(0, PAIRED.has(name) ? 2 : 1);
+    let attempted = false;
+    for (const [intent, source] of this.pendingSources) {
+      const [entry] = await this.meta.under(intent);
+      if (entry?.rename?.sourceCleanup === undefined) this.syncSourceReservation(intent);
+      else if (
+        !READS.includes(name as (typeof READS)[number]) &&
+        touched.some((p) => {
+          const at = normalizePath(p as string);
+          return within(at, source) || (REMOVALS.has(name) && (at === '/' || within(source, at)));
+        })
+      ) {
+        if (!attempted) await this.retrySource(intent, source, entry.rename.sourceCleanup);
+        attempted = true;
+        if (this.pendingSources.has(intent)) throw fsError('EBUSY', source);
+      }
+    }
+  }
+
+  private sourceReservation(path: string, ancestor = false): string | undefined {
+    for (const source of this.pendingSources.values())
+      if (within(path, source) || (ancestor && within(source, path))) return source;
+    return undefined;
+  }
+
+  private reserveWrite(path: string, ancestor = false): void {
+    if (this.sourceReservation(path, ancestor)) throw fsError('EBUSY', path);
+  }
 
   private readonly renamingDirs = new Set<{ from: string; to: string; done: Promise<void> }>();
 
@@ -2885,7 +3047,7 @@ export class OpfsFs implements KernelFs {
     }
     if (!left) {
       if ((await this.swapEntry(to))?.kind !== 'directory') throw fsError('EIO', to);
-      return this.commitPrivateCopy(from, to, root, intent, new Map(), backup);
+      return this.commitPrivateCopy(from, to, root, intent, new Copies(), backup);
     }
     const staged = await this.swapEntry(backup);
     if (staged) {
@@ -2899,10 +3061,81 @@ export class OpfsFs implements KernelFs {
     await this.dropSwapIntent(intent, backup);
   }
 
+  private async resumeCopiedTree(
+    intent: string,
+    rename: NonNullable<MetaEntry['rename']>
+  ): Promise<void> {
+    const { from, to, root } = rename;
+    const left = await this.real(from);
+    if (left && root) {
+      const [mark, placed] = await this.meta.get([from, to]);
+      if (mark?.vacated && mark.ino !== undefined && placed?.ino === root.ino)
+        return this.releaseSource(intent, from, to, mark.ino, rename.lock);
+    }
+    if (rename.privateCopy) {
+      if (left) {
+        const src = await this.locate(from, false);
+        const dir = await this.locate(parentOf(to), true);
+        const copies = new Copies();
+        await this.duplicate(
+          src.handle as Handle,
+          dir.handle as FileSystemDirectoryHandle,
+          baseOf(to),
+          copies,
+          ''
+        );
+        await this.commitPrivateCopy(from, to, root ?? { ino: inodeOf(from) }, intent, copies);
+      } else await this.meta.update(intent, () => undefined);
+      return;
+    }
+    await this.resumeCoordinatedCopy(intent, rename, left);
+  }
+
+  private async resumeCoordinatedCopy(
+    intent: string,
+    rename: NonNullable<MetaEntry['rename']>,
+    left: boolean
+  ): Promise<void> {
+    const { from, to, replace, root } = rename;
+    const copies = new Copies();
+    if (left && replace && (await this.real(to)))
+      await PLAIN.rm.call(this, to, { recursive: true });
+    if (left) {
+      const source = await this.locate(from, false);
+      const target = await this.locate(parentOf(to), true);
+      await this.copy(
+        source.handle as Handle,
+        target.handle as FileSystemDirectoryHandle,
+        baseOf(to),
+        { copies }
+      );
+      this.forget(from);
+      this.forget(to);
+    }
+    const mark = left ? vacatedAt(from) : undefined;
+    if ((await this.meta.under(from)).some((entry) => !entry.vacated)) {
+      await this.meta.move(
+        from,
+        to,
+        (moved) => ({
+          ...occupied(moved),
+          ...root,
+          ino: occupied(moved).ino ?? root?.ino ?? inodeOf(from),
+          path: to,
+        }),
+        mark
+      );
+    } else if (mark) await this.meta.update(from, () => mark);
+    if (mark) await this.releaseSource(intent, from, to, mark.ino, rename.lock, copies.remaining);
+    else await this.meta.update(intent, () => undefined);
+    this.remote?.emit({ paths: [], trees: [], moved: { from, to } });
+  }
+
   private async finishRename(entry: MetaEntry): Promise<void> {
     const [current] = await this.meta.under(entry.path);
     if (current?.rename === undefined) return;
-    const { from, to, replace, root, emptyBackup, cleanupOnly } = current.rename;
+    const { from, to, root, emptyBackup, cleanupOnly, sourceCleanup } = current.rename;
+    if (sourceCleanup !== undefined) return this.cleanSource(entry.path, from, sourceCleanup);
     if (emptyBackup) this.hiddenBackups.add(emptyBackup);
     if (emptyBackup && cleanupOnly) return this.cleanSwapIntent(entry.path, emptyBackup);
     const { promise, resolve } = Promise.withResolvers<void>();
@@ -2922,59 +3155,7 @@ export class OpfsFs implements KernelFs {
         );
         return;
       }
-      const left = await this.real(from);
-      if (current.rename.privateCopy) {
-        if (left) {
-          const src = await this.locate(from, false);
-          const dir = await this.locate(parentOf(to), true);
-          const copies: Copies = new Map();
-          await this.duplicate(
-            src.handle as Handle,
-            dir.handle as FileSystemDirectoryHandle,
-            baseOf(to),
-            copies,
-            ''
-          );
-          await this.commitPrivateCopy(
-            from,
-            to,
-            root ?? { ino: inodeOf(from) },
-            entry.path,
-            copies
-          );
-        } else await this.meta.update(entry.path, () => undefined);
-        return;
-      }
-      if (left && replace && (await this.real(to)))
-        await PLAIN.rm.call(this, to, { recursive: true });
-      if (left) {
-        const source = await this.locate(from, false);
-        const target = await this.locate(parentOf(to), true);
-        await this.copy(
-          source.handle as Handle,
-          target.handle as FileSystemDirectoryHandle,
-          baseOf(to)
-        );
-        const [dir, name] = await this.parent(from);
-        await this.inDir(dir, (parent) => parent.removeEntry(name, { recursive: true }));
-        this.forget(from);
-        this.forget(to);
-      }
-      if ((await this.meta.under(from)).some((entry) => !entry.vacated)) {
-        await this.meta.move(
-          from,
-          to,
-          (moved) => ({
-            ...occupied(moved),
-            ...root,
-            ino: occupied(moved).ino ?? root?.ino ?? inodeOf(from),
-            path: to,
-          }),
-          undefined
-        );
-      }
-      await this.meta.update(entry.path, () => undefined);
-      this.remote?.emit({ paths: [], trees: [], moved: { from, to } });
+      await this.resumeCopiedTree(entry.path, current.rename);
     } finally {
       this.renamingDirs.delete(barrier);
       resolve();
@@ -3193,6 +3374,7 @@ export class OpfsFs implements KernelFs {
       if (await this.moveChild(handle, dir, name)) return;
       return this.copyBytes(handle, dir, name, options, rest);
     }
+    if (options.copies) options.copies.remaining.push(await copiedEntry(handle, rest));
     const target = await this.io(dir.getDirectoryHandle(name, { create: true }));
     this.others++;
     for await (const child of handle.values()) {
@@ -3217,6 +3399,7 @@ export class OpfsFs implements KernelFs {
       await writable.abort().catch(nothing);
       throw err;
     }
+    if (options.copies) options.copies.remaining.push(await copiedEntry(handle, rest, file));
     options.copies?.set(rest, {
       before: options.copies.get(rest)?.before ?? file.lastModified,
       made,
@@ -3438,6 +3621,7 @@ function byIntent(a: MetaEntry, b: MetaEntry): number {
 }
 
 const PLAIN = {
+  lstat: OpfsFs.prototype.lstat,
   rm: OpfsFs.prototype.rm,
   realpath: OpfsFs.prototype.realpath,
 };
@@ -3483,7 +3667,7 @@ const WRITES = [
   proto.createExclusive = function (this: OpfsFs, ...args: unknown[]) {
     if (this.privateRename) return this.privateOp('createExclusive', args, inner);
     if (this.amongPeers()) return this.peerOp('createExclusive', args, inner);
-    return this.alonePlain(inner, args);
+    return this.alonePlain('createExclusive', inner, args);
   };
 }
 
@@ -3503,7 +3687,7 @@ for (const [names, op] of [
         if (op === 'read') await this.settledRename(args[0]);
         if (this.amongPeers() || name === 'writeSession')
           return await this.peerOp(name, args, inner);
-        return await this.alonePlain(inner, args);
+        return await this.alonePlain(name, inner, args);
       } catch (err) {
         throw translate(err, String(args[0]), op, false);
       }
