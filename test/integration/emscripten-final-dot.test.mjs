@@ -285,6 +285,14 @@ test('glue checks missing and already-open names relative to a moved directory w
   assert.equal(calls.filter((op) => op === 'proc-list').length, 0);
 });
 
+test('glue removes a nested directory through its parent fd before detaching its top-level mount', async (t) => {
+  const kernel = await fdtailKernel(t);
+  await kernel.writeFile('/work/dir/inner/file', 'ok');
+  const r = await kernel.run(['fdtail', 'remove-tree']);
+  assert.deepEqual(r, { status: 0, stdout: '', stderr: '' });
+  assert.deepEqual(await kernel.readFile('/work'), new TextEncoder().encode('replaced'));
+});
+
 test('an Emscripten file opened under a directory alias locks the held inode after its containing directory moves', async (t) => {
   const kernel = await fdtailKernel(t);
   for (const file of ['package.json', 'bin/locktest', 'bin/locktest.wasm'])

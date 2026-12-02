@@ -182,7 +182,18 @@ static int rows(const char *row) {
   return close(a) || close(d);
 }
 
+static int remove_tree(void) {
+  int dir = open("/work", O_RDONLY | O_DIRECTORY);
+  if (dir < 0 || unlinkat(dir, "dir/inner/file", 0)) return 40;
+  if (unlinkat(dir, "dir/inner", AT_REMOVEDIR) || unlinkat(dir, "dir", AT_REMOVEDIR)) return 41;
+  if (close(dir) || rmdir("/work")) return 42;
+  int file = open("/work", O_CREAT | O_EXCL | O_WRONLY, 0600);
+  if (file < 0 || write(file, "replaced", 8) != 8) return 43;
+  return close(file);
+}
+
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "remove-tree")) return remove_tree();
   if (argc == 2 && !strcmp(argv[1], "stale")) {
     struct stat old, st, by_name;
     if (stat("d", &old)) return 34;

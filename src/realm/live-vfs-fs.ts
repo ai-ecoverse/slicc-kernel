@@ -1565,10 +1565,10 @@ export function mountLiveVfsDirs(
 }
 
 function removableMounts(Fs: LiveMountFsApi, plugin: LiveVfsPlugin, root: MemfsRoot): void {
-  const { rmdir, unmount, destroyNode, lookupPath } = Fs;
-  if (!rmdir || !unmount || !destroyNode || !lookupPath) return;
+  const { rmdir, unmount, destroyNode } = Fs;
+  if (!rmdir || !unmount || !destroyNode || !Fs.lookupPath) return;
   Fs.rmdir = (path) => {
-    const node = lookupPath.call(Fs, path, { follow_mount: false }).node as LiveFsNode;
+    const node = Fs.lookupPath!(path, { follow_mount: false }).node as LiveFsNode;
     const mounted = node.mounted as LiveFsMount | undefined;
     if (
       node.parent !== root ||
