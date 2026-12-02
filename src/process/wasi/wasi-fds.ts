@@ -13,6 +13,9 @@ import {
 import type { HeldCwd, HeldCwdReply } from '../../kernel/held-cwd.ts';
 import type { FdInfo, WasmSyscall } from '../../kernel/process.ts';
 import {
+  type DirectoryBasis,
+  type DirectoryRoute,
+  directoryBasis,
   HOLD_CREATED,
   HOLD_READ,
   HOLD_WRITE,
@@ -102,13 +105,17 @@ export class WasiFds {
   private readonly kernel: WasiKernel;
   private fs: SyncFsPosixBridge;
 
-  withDirectory<T>(fs: SyncFsPosixBridge, run: () => T): T {
+  private route: DirectoryRoute | undefined;
+  withDirectory<T>(fs: SyncFsPosixBridge, run: () => T, route?: DirectoryRoute): T {
     const saved = this.fs;
+    const was = this.route;
+    this.route = route;
     this.fs = fs;
     try {
       return run();
     } finally {
       this.fs = saved;
+      this.route = was;
     }
   }
   private renamesSeen: number;
@@ -464,11 +471,12 @@ export class WasiFds {
     return e;
   }
 
-  private install(e: WasiEntry, min = 3, directoryId?: string): number {
+  private install(e: WasiEntry, min = 3, directoryId?: string, parent?: DirectoryBasis): number {
     const meta = metaOf(e);
     const fd = this.kernel.call({
       op: 'fd-reserve',
       ...(directoryId !== undefined ? { directoryId } : {}),
+      ...(parent && { parent }),
       ...(min > 3 ? { min } : {}),
       ...(meta ? { meta } : {}),
     }) as number;
@@ -1153,7 +1161,8 @@ export class WasiFds {
 
   openDirectory(path: string, st: SyncFsBridgeStat, pathOnly = false): number {
     const real = st.plainDir ? path : physical(this.fs, path, true);
-    const id = !this.fs.owners && heldDirectoryPath(real) ? directoryId(st) : undefined;
+    const parent = directoryBasis(this.route, real);
+    const id = (!this.fs.owners || parent) && heldDirectoryPath(real) ? directoryId(st) : undefined;
     const e: Extract<WasiEntry, { type: 'dir' }> = {
       type: 'dir',
       path: real,
@@ -1161,7 +1170,7 @@ export class WasiFds {
       ...(id !== undefined && { held: true as const, heldId: id }),
     };
     const seen = this.fs.changes?.renames();
-    const fd = this.install(e, 3, id);
+    const fd = this.install(e, 3, id, id !== undefined ? parent : undefined);
     if (id !== undefined && seen !== undefined) this.dirEpoch.set(e, seen);
     return fd;
   }

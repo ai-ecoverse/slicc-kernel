@@ -1,6 +1,7 @@
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
 import type { MountLine } from '../kernel/proc-info.ts';
+import { liveBridge } from '../realm/live-directory.ts';
 import { type LiveFsNode, type LiveLinkFs, linkLive, liveNodePath } from '../realm/live-vfs-fs.ts';
 import { withWriteHold } from '../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../version.ts';
@@ -778,6 +779,7 @@ export function fdOfPath(
   }
   const stream = Fs.getStream(alias.fd);
   if (!stream) throw new Fs.ErrnoError(wasiErrno('ENOENT'));
+  if (stream.sliccDirectory) return undefined;
   const mode = (Fs.fstat?.(alias.fd) as { mode?: number } | undefined)?.mode ?? stream.node.mode;
   if (!Fs.isDir(mode)) throw new Fs.ErrnoError(wasiErrno('ENOTDIR'));
   return /^(?:\/|\/\.)+$/.test(alias.tail) ? alias.fd : undefined;
@@ -928,7 +930,11 @@ export function useDevRemoval(Fs: ProcessFs): void {
     if (typeof remove !== 'function') continue;
     fs[name] = (path: string) => {
       fdOfPath(Fs, path);
-      const refused = devRemoval(absoluteOf(path, Fs.cwd()), fs.sliccCred);
+      const dir = Fs.sliccDirectoryAlias?.(path, Fs.cwd());
+      const refused = devRemoval(
+        absoluteOf(dir ? dir.current + dir.suffix : path, Fs.cwd()),
+        fs.sliccCred
+      );
       if (refused) throw new Fs.ErrnoError(wasiErrno(refused));
       remove.call(Fs, path);
     };
@@ -985,7 +991,7 @@ export function useDevFd(
   Fs.stat = (path, dontFollow) => {
     const fd = fdOf(path);
     if (fd === undefined || dontFollow) return stat.call(Fs, path, dontFollow);
-    target(fd);
+    if (target(fd).sliccDirectory) return stat.call(Fs, path, false);
     return fstat.call(Fs, fd);
   };
 }
@@ -1242,7 +1248,7 @@ function readonlyRefusal(Fs: AccessFs, call: AccessCall): number {
     const { node } = (Fs.lookupPath as NonNullable<AccessFs['lookupPath']>).call(Fs, abs, {
       follow,
     });
-    const bridge = node.live ? node.mount.opts.bridge : undefined;
+    const bridge = node.live ? liveBridge(node) : undefined;
     type Stat = (path: string) => { readonly?: boolean };
     const stats = bridge as { stat?: Stat; lstat?: Stat } | undefined;
     const stat = follow ? stats?.stat : stats?.lstat;
@@ -1257,7 +1263,7 @@ function kernelChecks(Fs: AccessFs, call: AccessCall): number {
   const abs = name.startsWith('/') ? name : `${baseOf(Fs, call.dirfd)}/${name}`;
   const lookupPath = Fs.lookupPath as NonNullable<AccessFs['lookupPath']>;
   const { node } = lookupPath.call(Fs, abs, { follow: (call.flags & AT_SYMLINK_NOFOLLOW) === 0 });
-  const bridge = node.live ? node.mount.opts.bridge : undefined;
+  const bridge = node.live ? liveBridge(node) : undefined;
   if (!bridge?.owners || !bridge.access) return 0;
   const kind = call.flags & AT_EACCESS ? 'eaccess' : 'access';
   bridge.access(liveNodePath(node), call.amode, kind, (call.flags & AT_SYMLINK_NOFOLLOW) !== 0);
@@ -1410,7 +1416,7 @@ function tooLarge(Fs: TruncateFs, heap: WebAssembly.Memory, path: number): numbe
     });
     if (Fs.isDir(node.mode)) return -wasiErrno('EISDIR');
     if (!Fs.isFile(node.mode)) return -wasiErrno('EINVAL');
-    const bridge = node.live ? node.mount.opts.bridge : undefined;
+    const bridge = node.live ? liveBridge(node) : undefined;
     if (!bridge) return -wasiErrno('EFBIG');
     const real = liveNodePath(node);
     return withWriteHold(bridge, real, bridge.stat(real), () => -wasiErrno('EFBIG'));
@@ -1461,7 +1467,13 @@ function refusedCreation(
   } catch (err) {
     return -errnoOf(err);
   }
-  const path = absoluteOf(name, cwd);
+  let path = absoluteOf(name, cwd);
+  try {
+    const dir = Fs.sliccDirectoryAlias?.(name, cwd);
+    if (dir) path = absoluteOf(dir.current + dir.suffix, '/');
+  } catch (err) {
+    return -errnoOf(err);
+  }
   const refused = devCreation(path, Fs.sliccCred);
   if (!refused) return 0;
   if (!Fs.lookupPath) return -wasiErrno(refused);
@@ -1658,9 +1670,9 @@ function kernelChdir(Fs: ChdirFs): void {
   if (!chdir || !lookupPath || !ErrnoError) return;
   Fs.sliccChdirAt = chdir;
   Fs.chdir = (path: string) => {
-    const { node } = lookupPath.call(Fs, path, { follow: true });
+    const { node } = Fs.lookupPath!(path, { follow: true });
     const directory = Fs.isDir?.(node.mode) === true;
-    const bridge = node.live && directory ? node.mount.opts.bridge : undefined;
+    const bridge = node.live && directory ? liveBridge(node) : undefined;
     try {
       bridge?.access?.(liveNodePath(node), X_ACCESS, 'eaccess', false);
     } catch (err) {

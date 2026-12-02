@@ -49,6 +49,26 @@ export interface DirectoryRoute {
   path: string;
 }
 
+export interface DirectoryBasis {
+  fd: number;
+  id: string;
+  suffix: string;
+}
+
+export function directoryBasis(
+  route: DirectoryRoute | undefined,
+  path: string
+): DirectoryBasis | undefined {
+  if (!route || route.fd < 0) return undefined;
+  const prefix = route.root === '/' ? '/' : route.root + '/';
+  if (path !== route.root && !path.startsWith(prefix)) return undefined;
+  return {
+    fd: route.fd,
+    id: route.id,
+    suffix: path === route.root ? '' : path.slice(prefix.length),
+  };
+}
+
 export interface SyncFsRequest {
   token: string;
   directory?: DirectoryRoute;

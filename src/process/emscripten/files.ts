@@ -942,11 +942,12 @@ function readlink(ctx: EmContext, path: string): string {
 
 export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleImports {
   const { mem } = ctx;
-  const str = (ptr: number) => mem.cString(ptr);
+  let names: Map<number, string> | undefined;
+  const str = (ptr: number) => names?.get(ptr) ?? mem.cString(ptr);
   const at = (dirfd: number, ptr: number, empty = false, follow = true) =>
     lookup(ctx, dirfd, str(ptr), empty, undefined, follow);
   const fds = () => ctx.host.fds;
-  return {
+  const table: WebAssembly.ModuleImports = {
     __syscall_chdir: negated((p: number) => ctx.cwd.chdir(at(AT_FDCWD, p))),
     __syscall_fchdir: negated((fd: number) => ctx.cwd.chdir(dirOf(ctx, fd).path)),
     __syscall_getcwd: negated((buf: number, size: number) => {
@@ -1068,8 +1069,88 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
       if (size < 0) return -EM.INVAL;
       truncateFd(ctx, fd, size);
     }),
-    ...moreFileImports(ctx, state),
+    ...moreFileImports(ctx, state, str),
   };
+  return routedFiles(ctx, table, (saved, fn) => {
+    const old = names;
+    names = saved;
+    try {
+      return fn();
+    } finally {
+      names = old;
+    }
+  });
+}
+
+function aliasOperand(ctx: EmContext, dirfd: number, raw: string): string | undefined {
+  if (!raw || overPath(raw)) return undefined;
+  const entry = !raw.startsWith('/') && dirfd !== AT_FDCWD ? ctx.host.fds.find(dirfd) : undefined;
+  const cwd = raw.startsWith('/')
+    ? '/'
+    : dirfd === AT_FDCWD
+      ? ctx.cwd.path
+      : entry?.type === 'dir'
+        ? entry.path
+        : undefined;
+  if (cwd === undefined) return undefined;
+  const parsed = descriptorPath(raw, cwd, ctx.pid);
+  if (!parsed?.tail) return undefined;
+  return raw.startsWith('/') ? raw : cwd + '/' + raw;
+}
+
+const ALIAS_PATHS: Record<string, readonly (readonly [number, number])[]> = {
+  chdir: [[-1, 0]],
+  chmod: [[-1, 0]],
+  fchmodat2: [[0, 1]],
+  fchownat: [[0, 1]],
+  faccessat: [[0, 1]],
+  stat64: [[-1, 0]],
+  lstat64: [[-1, 0]],
+  newfstatat: [[0, 1]],
+  statfs64: [[-1, 0]],
+  truncate64: [[-1, 0]],
+  mkdirat: [[0, 1]],
+  mknodat: [[0, 1]],
+  openat: [[0, 1]],
+  readlinkat: [[0, 1]],
+  renameat: [
+    [0, 1],
+    [2, 3],
+  ],
+  rmdir: [[-1, 0]],
+  symlinkat: [[1, 2]],
+  linkat: [
+    [0, 1],
+    [2, 3],
+  ],
+  unlinkat: [[0, 1]],
+};
+
+function routedFiles(
+  ctx: EmContext,
+  table: WebAssembly.ModuleImports,
+  captured: (names: Map<number, string>, run: () => number) => number
+) {
+  for (const [name, pair] of Object.entries(ALIAS_PATHS)) {
+    const key = '__syscall_' + name,
+      fn = table[key] as (...args: number[]) => number;
+    table[key] = negated((...args: number[]) => {
+      const names = new Map<number, string>();
+      for (const [, ptr] of pair) names.set(args[ptr]!, ctx.mem.cString(args[ptr]!));
+      if (name === 'symlinkat') names.set(args[0]!, ctx.mem.cString(args[0]!));
+      const paths = [];
+      for (const [fd, ptr] of pair)
+        paths.push(aliasOperand(ctx, fd === -1 ? AT_FDCWD : args[fd]!, names.get(args[ptr]!)!));
+      const run = () => captured(names, () => fn(...args));
+      return paths.some(Boolean)
+        ? ctx.host.withDirectoryAliases(
+            paths.map((path) => path ?? '/'),
+            run
+          )
+        : run();
+    });
+  }
+  return table;
 }
 
 const DEV_FD = '/dev/fd';
@@ -1136,9 +1217,12 @@ function parentsOf(ctx: EmContext, dirfd: number, raw: string): void {
   if (dotted(raw) === undefined) lookup(ctx, dirfd, `${within(raw)}.`);
 }
 
-function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleImports {
+function moreFileImports(
+  ctx: EmContext,
+  state: FilesState,
+  str: (ptr: number) => string
+): WebAssembly.ModuleImports {
   const { mem } = ctx;
-  const str = (ptr: number) => mem.cString(ptr);
   const at = (dirfd: number, ptr: number, empty = false, follow = true) =>
     lookup(ctx, dirfd, str(ptr), empty, undefined, follow);
   return {
@@ -1278,8 +1362,19 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
           return;
         }
       }
-      const path = at(dirfd, p, true, !(flags & AT_SYMLINK_NOFOLLOW));
-      setTimes(ctx, path, atime, mtime, (flags & AT_SYMLINK_NOFOLLOW) === 0, touching(ctx, ptr));
+      const raw = str(p);
+      const run = () =>
+        setTimes(
+          ctx,
+          lookup(ctx, dirfd, raw, true, undefined, !(flags & AT_SYMLINK_NOFOLLOW)),
+          atime,
+          mtime,
+          (flags & AT_SYMLINK_NOFOLLOW) === 0,
+          touching(ctx, ptr)
+        );
+      const path = aliasOperand(ctx, dirfd, raw);
+      if (path) ctx.host.withDirectoryAliases([path], run);
+      else run();
     }),
     __syscall_umask: (mask: number) => ctx.host.umask(mask & 0o777),
     __syscall_uname: negated((buf: number) => {

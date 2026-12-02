@@ -191,11 +191,80 @@ const JSPI =
 const ASYNC = { emscripten: 'kernel', blocking: 'async' };
 const NO_JSPI = JSPI ? false : 'this Node has no WebAssembly.Suspending (JSPI)';
 
+function childResults(moved) {
+  return {
+    status: 0,
+    stderr: '',
+    stdout: [
+      ...(moved ? ['ready'] : []),
+      'read child ok',
+      'create child ok',
+      'mkdir child ok',
+      'open subdirectory ok',
+      'nested create ok',
+      'lstat slash directory',
+      'readlink slash Invalid argument',
+      'bare readlink ok',
+      ...(moved ? ['readonly child Permission denied', 'outside parent Permission denied'] : []),
+      'retained child ok',
+      'retired child No such file or directory',
+      '',
+    ].join('\n'),
+  };
+}
+
 for (const [name, options, skip] of [
   ['glue', {}, false],
   ['kernel', { emscripten: 'kernel' }, false],
   ['JSPI', ASYNC, NO_JSPI],
 ]) {
+  test(`Emscripten ${name} resolves children and a trailing slash on directory descriptor aliases`, {
+    skip,
+  }, async (t) => {
+    const kernel = await createNodeKernel(options);
+    t.after(() => kernel.terminate());
+    for (const path of ['package.json', 'bin/fdtail', 'bin/fdtail.wasm'])
+      await kernel.writeFile(
+        '/node_modules/fdtail/' + path,
+        await readFile(new URL('fixtures/fdtail/' + path, import.meta.url))
+      );
+    const r = await kernel.run(['fdtail', 'children'], { cwd: '/tmp' });
+    assert.deepEqual(r, childResults(false));
+    assert.deepEqual([...(await kernel.readFile('/tmp/parent/dir/new'))], []);
+    for (const pkg of ['wasm-bash', 'wasm-coreutils']) await install(kernel, pkg);
+    await kernel.users.add({ name: 'cone' });
+    const as = { user: 'cone', cwd: '/home/cone' };
+    const ready = Promise.withResolvers();
+    let output = '';
+    const holder = kernel.run(['fdtail', 'moved'], {
+      ...as,
+      onStdout: (s) => {
+        output += s;
+        if (output.includes('ready\n')) ready.resolve();
+      },
+    });
+    await Promise.race([
+      ready.promise,
+      holder.then((r) => {
+        throw Error('did not hold directory: ' + JSON.stringify(r));
+      }),
+    ]);
+    const renamed = await kernel.run(
+      [
+        'bash',
+        '-c',
+        'mv parent/dir parent/moved && mkdir parent/dir && printf replacement > parent/dir/original && chmod 555 parent/moved/locked && chmod 600 parent && touch go',
+      ],
+      as
+    );
+    assert.equal(renamed.status, 0, renamed.stderr);
+    const moved = await holder;
+    assert.deepEqual(moved, childResults(true));
+    await assert.rejects(kernel.readFile('/home/cone/gone/new'), { code: 'ENOENT' });
+    assert.deepEqual([...(await kernel.readFile('/home/cone/parent/moved/new'))], []);
+    await assert.rejects(kernel.readFile('/home/cone/parent/dir/new'), { code: 'ENOENT' });
+  });
+
   test(`Emscripten ${name} distinguishes a slashed fd creation from a traversal past the fd`, {
     skip,
   }, async (t) => {

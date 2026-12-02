@@ -16,12 +16,14 @@ import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import { chownAs } from '../fs/owners.ts';
 import type { FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
+import { joinName } from '../fs/walk.ts';
 import type { MountCall } from '../mount/syscall.ts';
 import { inBinfmtMisc, inProc, ProcTree, procAlias } from '../process/wasi/wasi-procfs.ts';
 import type { LinkRecord } from '../process/wasi/wasix-linker.ts';
 import { statJson } from '../realm/sync-fs-dispatch.ts';
 import type { SourceCheck } from '../realm/sync-fs-token-registry.ts';
 import {
+  type DirectoryBasis,
   HOLD_READ,
   HOLD_WRITE,
   type SyncFsBridgeStat,
@@ -203,7 +205,14 @@ export type WasmSyscall =
   | { op: 'fd-info'; fd: number }
   | { op: 'fd-dup'; fd: number; min?: number }
   | { op: 'fd-reopen'; fd: number; write: boolean; ifAvailable?: boolean }
-  | { op: 'fd-reserve'; fd?: number; min?: number; meta?: HeldMeta; directoryId?: string }
+  | {
+      op: 'fd-reserve';
+      fd?: number;
+      min?: number;
+      meta?: HeldMeta;
+      directoryId?: string;
+      parent?: DirectoryBasis;
+    }
   | { op: 'fd-search-dir'; fd: number; hold?: true }
   | { op: 'fd-directory-route'; fd: number }
   | { op: 'fd-directory-state'; fd: number }
@@ -2107,7 +2116,7 @@ export class WasmProcess {
         return {
           ok: true,
           kind: 'json',
-          json: await this.reserve(req.fd, req.min, req.meta, req.directoryId),
+          json: await this.reserve(req.fd, req.min, req.meta, req.directoryId, req.parent),
         };
       case 'fd-directory-state':
         return { ok: true, kind: 'json', json: await this.directoryState(req.fd) };
@@ -2400,11 +2409,11 @@ export class WasmProcess {
     return hold ? { path: held.meta.dir, fd: this.fds.install(file.retain(), 3) } : held.meta.dir;
   }
 
-  private async directoryStat(path: string): Promise<FsStat | undefined> {
+  private async directoryStat(path: string, start?: string): Promise<FsStat | undefined> {
     try {
       const g = this.guarded();
       if (g) {
-        const walked = await walk(g.fs, g.cred, path, true, g.links);
+        const walked = await walk(g.fs, g.cred, path, true, g.links, start);
         if (walked.denied || !walked.perm || walked.path !== path) return undefined;
       }
       const st = await this.heldStat({ path });
@@ -2431,8 +2440,14 @@ export class WasmProcess {
     fd: number | undefined,
     min = 3,
     meta?: HeldMeta,
-    directoryId?: string
+    directoryId?: string,
+    parent?: DirectoryBasis
   ): Promise<number> | number {
+    if (parent) {
+      if (!meta || !('dir' in meta) || meta.preopen !== undefined || !directoryId)
+        throw new KernelError('EINVAL');
+      return this.reserveChild(fd, min, directoryId, meta.pathOnly, parent);
+    }
     if (!meta || !('dir' in meta) || meta.preopen !== undefined || !heldDirectoryPath(meta.dir))
       return this.reserveFile(fd, min, heldFile(meta));
     if (!this.options.guard && directoryId !== undefined)
@@ -2444,6 +2459,42 @@ export class WasmProcess {
         if (directoryId !== undefined && (!st || identityKey(st, meta.dir) !== directoryId))
           throw new KernelError('ENOENT');
         return this.reserveDirectory(fd, min, meta, st);
+      }
+    );
+  }
+
+  private reserveChild(
+    fd: number | undefined,
+    min: number,
+    id: string,
+    pathOnly: true | undefined,
+    parent: DirectoryBasis
+  ) {
+    const { suffix } = parent;
+    if (
+      !Number.isSafeInteger(parent.fd) ||
+      parent.fd < 0 ||
+      typeof suffix !== 'string' ||
+      (suffix !== '' &&
+        suffix.split('/').some((s) => !s || s === '.' || s === '..' || s.includes('\0')))
+    )
+      throw new KernelError('EINVAL');
+    let root: string;
+    return this.unmissed(
+      async () => {
+        root = await this.directoryPath(parent.fd, parent.id);
+        return suffix ? joinName(root, suffix) : root;
+      },
+      async (at) => {
+        const st = await this.directoryStat(at, root);
+        if ((await this.directoryPath(parent.fd, parent.id)) !== root)
+          throw new KernelError('EAGAIN');
+        return st;
+      },
+      (st, at) => {
+        if (!heldDirectoryPath(at) || !st || identityKey(st, at) !== id)
+          throw new KernelError('ENOENT');
+        return this.reserveDirectory(fd, min, { dir: at, ...(pathOnly && { pathOnly }) }, st);
       }
     );
   }

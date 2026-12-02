@@ -273,6 +273,7 @@ export interface StreamOps {
 }
 
 export interface ProcessStream {
+  sliccDirectory?: import('../realm/live-directory.ts').DirectoryLease;
   sliccHold?: { handle: number };
   fd: number;
   stream_ops: StreamOps;

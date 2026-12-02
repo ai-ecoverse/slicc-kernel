@@ -14,6 +14,7 @@ import { SIG } from '../kernel/signals.ts';
 import type { Termios } from '../kernel/tty.ts';
 import { type HeldCwdFs, holdingCwd } from '../realm/emscripten-held-cwd.ts';
 import { mountVfsIntoEmscripten } from '../realm/emscripten-vfs-hook.ts';
+import { directoryAliases } from '../realm/live-directory.ts';
 import { type LiveFsNode, liveNodePath } from '../realm/live-vfs-fs.ts';
 import { SYNC_FS_OPS, type SyncFsResult } from '../realm/sync-fs-wire.ts';
 import {
@@ -776,7 +777,14 @@ function sigpipeSpared(transport: SyncSabTransport): boolean {
   return r.ok && !(r.kind === 'json' && r.json === 'terminate');
 }
 
-function ownDirs(Fs: ProcessFs, owners: boolean, sys: ProcessSys): void {
+function ownDirs(
+  Fs: ProcessFs,
+  owners: boolean,
+  sys: ProcessSys,
+  transport: SyncSabTransport,
+  pid: number
+): void {
+  directoryAliases(Fs, transport, pid);
   linuxDevices(Fs, owners);
   useSysfs(Fs as unknown as SysFs, sys);
 }
@@ -881,7 +889,7 @@ export async function runWasmProcess(
   await initialized;
   const running = module as unknown as RunningModule;
   if (!hasStreams(running)) return runStdioOnly(running, init);
-  ownDirs(running.FS, init.owners === true, sys);
+  ownDirs(running.FS, init.owners === true, sys, transport, id.pid);
   const vfs = mountVfsIntoEmscripten(running.FS, {
     bridge: createSyncFsSabBridge(transport, bridgeFlags(init)),
     cwd: init.cwd,

@@ -568,9 +568,17 @@ export class WasiHost {
     return { fd, id: e.heldId, root: e.path, path: normalize(e.path + '/' + raw) };
   }
 
-  private withRoutes<T>(operands: readonly RouteOperand[], run: () => T): T {
+  withDirectoryAliases<T>(paths: readonly string[], run: () => T): T {
+    return this.withRoutes(
+      paths.map((raw) => ({ dir: AT_FDCWD, raw })),
+      run,
+      true
+    );
+  }
+
+  private withRoutes<T>(operands: readonly RouteOperand[], run: () => T, aliases = false): T {
     const fs = this.o.fs;
-    if (!fs.fromDirectory || !fs.owners) return run();
+    if (!fs.fromDirectory || (!fs.owners && !aliases)) return run();
     const entries = new Map<number, WasiEntry>();
     const routes: Array<DirectoryRoute | undefined> = [];
     for (const op of operands) routes.push(this.operandRoute(op, entries));
@@ -583,7 +591,7 @@ export class WasiHost {
       if (!from && !to) return run();
       const relative = fs.fromDirectory(from, to);
       this.o.fs = relative;
-      return this.fds.withDirectory(relative, run);
+      return this.fds.withDirectory(relative, run, from);
     } finally {
       this.o.fs = fs;
       this.routedEntries = saved;
