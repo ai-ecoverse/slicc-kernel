@@ -292,8 +292,8 @@ export function sha256Text(
   routeSha256?: string,
   chainSha256?: string
 ): string {
+  if (!Object.keys(files).length) return 'Sha256 none ';
   const chain = chainSha256 ? `ChainSha256 ${chainSha256} ` : '';
-  if (!Object.keys(files).length) return `${chain}Sha256 none `;
   const route = routeSha256 ? `RouteSha256 ${routeSha256} ` : '';
   return (
     chain +
