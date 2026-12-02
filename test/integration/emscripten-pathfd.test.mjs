@@ -172,13 +172,35 @@ for (const [name, options] of MODES) {
     assert.equal(run.status, 0);
   });
 
+  for (const transition of ['spawn', 'fork', 'exec'])
+    test(`${transition} preserves shared detached bytes and offsets in ${name} mode`, {
+      skip,
+    }, async (t) => {
+      const k = await boot(t, options);
+      const r = await asCone(k, ['pathfd', 'transition', transition]);
+      assert.equal(r.status, 0, r.stderr);
+    });
+  for (const mode of ['restricted-fork', 'special-chmod'])
+    test(`${mode} preserves held metadata in ${name} mode`, { skip }, async (t) => {
+      const k = await boot(t, options);
+      const r = await asCone(k, ['pathfd', mode]);
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+    });
+  test(`unpromoted chmod and a close-on-exec writer stay on the held inode in ${name} mode`, {
+    skip,
+  }, async (t) => {
+    const k = await boot(t, options);
+    const r = await asCone(k, ['pathfd', 'prepromotion']);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.deepEqual(lines(r), ['before promotion ok', 'chmod alias ok', 'cloexec writer ok']);
+  });
   test(`fstat on a linked O_PATH fd sees the pending file size in ${name} mode`, {
     skip,
   }, async (t) => {
     const k = await boot(t, options);
     const r = await asCone(k, ['pathfd', 'named-metadata']);
     assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.deepEqual(lines(r), ['pending size ok']);
+    assert.deepEqual(lines(r), ['pending size ok', 'pending times ok']);
   });
 
   test(`promoting a deleted file in ${name} mode preserves its bytes and distinct offsets`, {
@@ -208,9 +230,9 @@ for (const [name, options] of MODES) {
       'reference ok',
       'write after source close ok',
       'times ok',
-      'last reference ok',
       'not replacement ok',
       'spawn ok',
+      'last reference ok',
     ]);
   });
 

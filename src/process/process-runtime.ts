@@ -213,6 +213,9 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     poll(fd) {
       return json(call({ op: 'fd-poll', fd }, `fd-poll ${fd}`)) as PollState;
     },
+    promoteDetached(req) {
+      return json(call(req, 'fd-detached-group')) as number[];
+    },
     openVfs(path, flags, position, opts) {
       return json(
         call(

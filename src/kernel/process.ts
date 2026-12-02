@@ -59,7 +59,7 @@ import {
   type DeviceAccess,
   deviceAt,
   deviceFile,
-  type FdTable,
+  FdTable,
   type HeldMeta,
   heldFile,
   KernelError,
@@ -123,6 +123,7 @@ import { repeating } from './timer.ts';
 import type { KernelTty, Termios } from './tty.ts';
 import { isDatagram } from './unix-dgram.ts';
 import {
+  detachedDescriptions,
   present,
   refuseReadonly,
   type VersionPin,
@@ -144,7 +145,16 @@ function aborted(signal: AbortSignal): Promise<never> {
   });
 }
 
+export interface DetachedGroup {
+  op: 'fd-detached-group';
+  path: string;
+  orphan: DetachedInode;
+  contents: Uint8Array;
+  descriptions: { flags: number; position: number; slots?: number[] }[];
+}
+
 export type WasmSyscall =
+  | DetachedGroup
   | {
       op: 'fd-read';
       fd: number;
@@ -160,7 +170,6 @@ export type WasmSyscall =
   | { op: 'fd-poll'; fd: number }
   | {
       op: 'fd-open-vfs';
-      sameInode?: number;
       path: string;
       flags: number;
       position: number;
@@ -245,7 +254,6 @@ export type WasmSyscall =
   | {
       op: 'fd-promote';
       fd: number;
-      sameInode?: number;
       share?: number;
       path?: string;
       flags?: number;
@@ -514,6 +522,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'dl-unlock',
   'fd-renumber',
   'fd-promote',
+  'fd-detached-group',
   'fd-open-tty',
   'fd-tty-names',
   'fd-tty-owner',
@@ -1701,8 +1710,6 @@ export class WasmProcess {
     cancelled: AbortSignal
   ): Promise<number> {
     const req = pathOpen(asked);
-    if (req.sameInode !== undefined)
-      return this.fds.install(this.promotedPeer(req.sameInode, req.flags, req.position), 3);
     if (req.handle !== undefined)
       req.path = this.heldTarget(req.handle, openWants(req.flags, req.truncate));
     if (req.orphan) return this.fds.install(this.openVfsFile(req), 3);
@@ -2250,6 +2257,8 @@ export class WasmProcess {
         return { ok: true, kind: 'json', json: await this.searchDir(req.fd, req.hold) };
       case 'fd-hold-dir':
         return { ok: true, kind: 'json', json: await this.holdDirectory(req.path, req.id) };
+      case 'fd-detached-group':
+        return { ok: true, kind: 'json', json: this.promoteDetached(req) };
       case 'fd-promote':
         await this.promote(req);
         return { ok: true, kind: 'void' };
@@ -2438,14 +2447,35 @@ export class WasmProcess {
     return kept !== undefined && !(await present(this.options.fs, path, true)) ? kept : path;
   }
 
-  private promotedPeer(fd: number, flags: number, position: number): OpenFile {
-    const file = this.fds.get(fd).file;
-    if (!file.promotedPeer || !Number.isSafeInteger(position) || position < 0)
-      throw new KernelError('EBADF');
-    const guard = this.guarded();
-    return file.promotedPeer(flags, position, (owner, path) => {
-      if (guard && !permits(guard.cred, owner, reopenAccess(flags), false))
-        deny(guard, 'open', path);
+  private promoteDetached(req: DetachedGroup): number[] {
+    const used = new Set(this.fds.numbers());
+    const reserved = new Set<number>();
+    let next = 3;
+    const targets = req.descriptions.map(({ flags, position, slots }) => {
+      if (!Number.isSafeInteger(position) || position < 0 || (flags & 3) === 3)
+        throw new KernelError('EINVAL');
+      if (!slots) {
+        while (used.has(next)) next++;
+        if (next >= FdTable.MAX_FDS) throw new KernelError('EMFILE');
+        return [next++];
+      }
+      if (!slots.length) throw new KernelError('EINVAL');
+      for (const fd of slots) {
+        if (!this.fds.get(fd).file.held || reserved.has(fd)) throw new KernelError('EBADF');
+        reserved.add(fd);
+      }
+      return slots;
+    });
+    const describe = detachedDescriptions(this.options.fs, req.path, req.orphan, req.contents);
+    return req.descriptions.map(({ flags, position }, i) => {
+      const open = describe(flags, position);
+      const slots = targets[i]!;
+      for (const [index, fd] of slots.entries()) {
+        const cloexec = this.fds.closesOnExec(fd);
+        this.fds.installAt(fd, index ? open.retain() : open);
+        if (cloexec) this.fds.setCloseOnExec(fd);
+      }
+      return slots[0]!;
     });
   }
 
@@ -2456,10 +2486,6 @@ export class WasmProcess {
       return;
     }
     const flags = req.flags ?? 0;
-    if (req.sameInode !== undefined) {
-      this.fds.installAt(req.fd, this.promotedPeer(req.sameInode, flags, req.position ?? 0));
-      return;
-    }
     const want = openWants(flags);
     if (!req.orphan && (req.dirty || req.contents !== undefined)) {
       if (req.handle === undefined || !(want & HOLD_WRITE)) throw new KernelError('EBADF');

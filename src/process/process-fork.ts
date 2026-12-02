@@ -59,46 +59,54 @@ function heldOf(
   };
 }
 
-function promotionOptions(
-  stream: ProcessStream,
-  state: LiveNodeBag['live'],
-  peer: number | undefined
-) {
-  if (peer !== undefined) return { sameInode: peer };
-  const contents = orphanContents(stream);
-  if (contents !== undefined)
-    return { contents, orphan: detachedInode({ ...state?.stat, mode: stream.node.mode }) };
-  const held = heldOf(state, stream.sliccHold?.handle);
-  return Object.keys(held).length ? held : undefined;
-}
-
 export function vfsPromoter(
   Fs: ProcessFs,
   sys: ProcessSys,
   streams: KernelStreams,
   livePath: (stream: ProcessStream) => string
 ): (stream: ProcessStream) => void {
-  const promoted = new Map<object, number>();
-  const detached = new Map<object, number>();
+  const groups = new Map<object, ProcessStream[]>();
+  for (const s of Fs.streams) {
+    if (!s || s.sliccKernelFd !== undefined || !isVfsFile(Fs, s)) continue;
+    const state = (s.node as LiveNodeBag).live;
+    const key = state?.orphan ? state : s.shared;
+    const group = groups.get(key) ?? [];
+    group.push(s);
+    groups.set(key, group);
+  }
   return (stream) => {
-    if (stream.sliccKernelFd !== undefined || !isVfsFile(Fs, stream)) return;
-    const live = stream.stream_ops;
-    let kfd = promoted.get(stream.shared);
-    if (kfd === undefined) {
-      if ((stream.flags & O_PATH) === 0) live.fsync?.(stream);
-      const state = (stream.node as LiveNodeBag).live;
-      const peer = state?.orphan ? detached.get(state) : undefined;
-      kfd = sys.openVfs(
-        livePath(stream),
-        stream.flags,
-        stream.position,
-        promotionOptions(stream, state, peer)
-      );
-      promoted.set(stream.shared, kfd);
-      if (state?.orphan) detached.set(state, kfd);
+    if (stream.sliccKernelFd !== undefined) return;
+    const state = (stream.node as LiveNodeBag).live;
+    const members = groups.get(state?.orphan ? state : stream.shared);
+    if (!members) return;
+    const byDescription = new Map<object, ProcessStream[]>();
+    for (const s of members) {
+      const aliases = byDescription.get(s.shared) ?? [];
+      aliases.push(s);
+      byDescription.set(s.shared, aliases);
     }
-    streams.attachFile(stream, kfd);
-    streams.fstatFromKernel(stream, kfd);
+    const aliases = [...byDescription.values()];
+    const first = aliases.map((group) => group[0]!);
+    const path = livePath(stream);
+    const contents = orphanContents(stream);
+    const opened =
+      contents !== undefined
+        ? sys.promoteDetached({
+            op: 'fd-detached-group',
+            path,
+            contents,
+            orphan: detachedInode({ ...state?.stat, mode: stream.node.mode }),
+            descriptions: first.map((s) => ({ flags: s.flags, position: s.position })),
+          })
+        : first.map((s) => {
+            if (!(s.flags & O_PATH)) s.stream_ops.fsync?.(s);
+            return sys.openVfs(path, s.flags, s.position, heldOf(state, s.sliccHold?.handle));
+          });
+    for (const [i, group] of aliases.entries())
+      for (const s of group) {
+        streams.attachFile(s, opened[i]!);
+        streams.fstatFromKernel(s, opened[i]!);
+      }
   };
 }
 

@@ -188,13 +188,13 @@ export interface ProcessSys {
   pipe(): [number, number];
   poll(fd: number): PollState;
 
+  promoteDetached(req: import('../kernel/process.ts').DetachedGroup): number[];
   openVfs(
     path: string,
     flags: number,
     position: number,
     opts?: {
       contents?: Uint8Array;
-      sameInode?: number;
       orphan?: boolean | import('../fs/detached-inode.ts').DetachedInode;
       truncate?: boolean;
       create?: boolean;

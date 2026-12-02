@@ -94,11 +94,6 @@ export const STATUS_FLAGS = 0o2000 | 0o4000;
 export interface KernelFile {
   pathOnly?: true;
   metadataRef?(): OpenFile;
-  promotedPeer?(
-    flags: number,
-    position: number,
-    authorize: (owner: Perm, path: string) => void
-  ): OpenFile;
   reopen?(
     flags: number,
     open: ReopenFile,

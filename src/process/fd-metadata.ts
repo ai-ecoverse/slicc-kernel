@@ -69,6 +69,7 @@ export function useKernelFdMetadata(Fs: ProcessFs, sys: ProcessSys, call: Call):
           return call(() => fdChmod.call(sys, stream.sliccKernelFd!, mode & 0o7777, true));
         const node = stream?.node as LiveFsNode | undefined;
         if (node?.live?.orphan) return node.node_ops.setattr(node, { mode });
+        if (node?.live) return chmod(node, mode);
       }
       const kfd = ofPath(path, !dontFollow);
       if (kfd === undefined) return chmod(path, mode, dontFollow);
