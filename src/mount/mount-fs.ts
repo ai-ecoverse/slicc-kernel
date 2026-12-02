@@ -1676,6 +1676,11 @@ class MountFs implements KernelFs {
     }
   }
 
+  async linkEntryStat(path: string, follow: boolean): Promise<FsStat> {
+    if (!this.at(path) && this.base.linkEntryStat) return this.base.linkEntryStat(path, follow);
+    return follow ? this.stat(path) : this.lstat(path);
+  }
+
   links(path: string): boolean {
     const found = this.at(path);
     return found ? found.mount.caps.links === true : mayLink(this.base, path);
@@ -1694,8 +1699,8 @@ class MountFs implements KernelFs {
   ): Promise<DriverLinkSource> {
     const attr = (await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr;
     const st = statOf(attr, path, mount);
+    if (attr.ino === undefined) throw errnoError('EPERM', path);
     if (
-      attr.ino === undefined ||
       st.dev !== expected.dev ||
       st.ino !== expected.ino ||
       st.mode !== expected.mode ||

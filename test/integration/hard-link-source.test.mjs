@@ -4,9 +4,12 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { OpfsFs } from '../../src/fs/opfs.ts';
 import { DriverConnection } from '../../src/mount/connection.ts';
 import { serveFilesystem } from '../../src/mount/driver.ts';
+import { MountTable } from '../../src/mount/mount-fs.ts';
 import { tmpfs } from '../../src/mount/tmpfs.ts';
+import { memoryRoot } from '../../src/node/memory-root.ts';
 
 async function install(kernel, name) {
   const base = fileURLToPath(
@@ -22,8 +25,8 @@ async function install(kernel, name) {
   }
 }
 
-async function setup(t) {
-  const kernel = await createNodeKernel({ users: 'enforce' });
+async function setup(t, users = 'enforce', more = {}) {
+  const kernel = await createNodeKernel({ users, ...more });
   t.after(() => kernel.terminate());
   await install(kernel, 'wasm-coreutils');
   await kernel.users.add({ name: 'bob' });
@@ -52,16 +55,28 @@ async function setup(t) {
 }
 
 test('link destination lookup and mount errors precede protected_hardlinks', async (t) => {
-  const { ok, link } = await setup(t);
+  const { kernel, ok, link } = await setup(t);
   await ok(['mkdir', '/mnt/t/private']);
   await ok(['chmod', '0700', '/mnt/t/private']);
   await ok(['touch', '/mnt/t/taken']);
+  await ok(['mkdir', '/mnt/t/ro', '/mnt/read-only']);
+  await ok(['chmod', '0755', '/mnt/t/ro']);
+  await ok(['touch', '/tmp/taken']);
+  await kernel.mount({
+    type: 'tmpfs',
+    source: 'readonly',
+    target: '/mnt/read-only',
+    options: { ro: '' },
+  });
   for (const [dest, errno] of [
     ['/mnt/t/missing/link', 'ENOENT'],
     ['/mnt/t/taken', 'EEXIST'],
     ['/mnt/t/taken/link', 'ENOTDIR'],
     ['/mnt/t/private/link', 'EACCES'],
     ['/tmp/cross', 'EXDEV'],
+    ['/tmp/taken', 'EEXIST'],
+    ['/mnt/t/ro/x', 'EPERM'],
+    ['/mnt/read-only/x', 'EROFS'],
     ['/mnt/t/not-created', 'EPERM'],
   ])
     await link('/mnt/t/unsafe', dest, errno);
@@ -71,11 +86,17 @@ test('protected_hardlinks distinguishes a followed source from linking the symli
   const { kernel, ok, cmd, link } = await setup(t);
   await ok(['ln', '-s', '/mnt/t/unsafe', '/mnt/t/bob-link'], 'bob');
   await ok(['ln', '-s', '/mnt/t/unsafe', '/mnt/t/root-link']);
+  await ok(['ln', '-s', 'loop2', '/mnt/t/loop1'], 'bob');
+  await ok(['ln', '-s', 'loop1', '/mnt/t/loop2'], 'bob');
   for (const f of ['package.json', 'bin/linktest.wasm'])
     await kernel.writeFile(
       '/node_modules/linktest/' + f,
       await readFile(new URL('fixtures/linktest/' + f, import.meta.url))
     );
+  const loop = await cmd(['linktest', '/mnt/t/loop1', '/mnt/t/notlinked'], 'bob');
+  assert.equal(loop.status, 1);
+  assert.match(loop.stdout, /Symbolic link loop/i);
+  assert.notEqual((await cmd(['stat', '/mnt/t/notlinked'])).status, 0);
   const followed = await cmd(['linktest', '/mnt/t/bob-link', '/mnt/t/followed'], 'bob');
   assert.equal(followed.status, 1);
   assert.match(followed.stdout, /Operation not permitted/i);
@@ -87,6 +108,62 @@ test('protected_hardlinks distinguishes a followed source from linking the symli
   await ok(['touch', '/mnt/t/mine2'], 'bob');
   await ok(['chmod', '4666', '/mnt/t/mine2'], 'bob');
   await link('/mnt/t/mine2', '/mnt/t/myfile', 'ok');
+});
+
+test('report mode follows source links through a denied directory instead of linking its symlink', async (t) => {
+  const denied = [];
+  const { kernel, ok, cmd } = await setup(t, 'report', { onDenial: (d) => denied.push(d) });
+  await ok(['mkdir', '/mnt/t/private']);
+  await ok(['chmod', '0700', '/mnt/t/private']);
+  await kernel.writeFile('/mnt/t/regular', 'ok', { mode: 0o666 });
+  await ok(['ln', '-s', '/mnt/t/regular', '/mnt/t/private/link']);
+  for (const f of ['package.json', 'bin/linktest.wasm'])
+    await kernel.writeFile(
+      '/node_modules/linktest/' + f,
+      await readFile(new URL('fixtures/linktest/' + f, import.meta.url))
+    );
+  const result = await cmd(['linktest', '/mnt/t/private/link', '/mnt/t/output'], 'bob');
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /file same=1/);
+  assert.ok(denied.some((d) => d.op === 'link' && d.errno === 'EACCES'));
+});
+
+test('a hard-link driver that loses its inode number returns EPERM, not ESTALE', async (t) => {
+  const disk = new OpfsFs(memoryRoot());
+  await disk.mkdir('/mnt');
+  const drv = tmpfs();
+  let noIno = false;
+  const { port1, port2 } = new MessageChannel();
+  t.after(() => {
+    port1.close();
+    port2.close();
+  });
+  serveFilesystem(
+    port2,
+    {
+      ...drv,
+      async getattr(path) {
+        const a = await drv.getattr(path);
+        if (!noIno) return a;
+        const { ino: _, ...rest } = a;
+        return rest;
+      },
+    },
+    { owners: true, links: true, attrTtl: 60000 }
+  );
+  const table = new MountTable({
+    open: async () => ({ port: port1, dispose() {} }),
+    busy: () => false,
+    owners: true,
+  });
+  await table.mount({ type: 'custom', source: 'x', target: '/mnt' }, disk);
+  const fs = table.wrap(disk);
+  await drv.release(await drv.open('/a', { create: true, write: true }));
+  const st = await fs.lstat('/mnt/a');
+  noIno = true;
+  await assert.rejects(fs.link('/mnt/a', '/mnt/b', false, st), { code: 'EPERM' });
+  assert.equal(fs.links('/mnt/a'), false);
+  await assert.rejects(drv.getattr('/b'), { code: 'ENOENT' });
 });
 
 test('replacement between checked driver dispatch and insertion does not publish a hard link', async (t) => {

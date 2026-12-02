@@ -2105,6 +2105,10 @@ export class OpfsFs implements KernelFs {
     return false;
   }
 
+  linkEntryStat(path: string, follow: boolean): Promise<FsStat> {
+    return this.exactly(() => (follow ? this.stat(path) : this.lstat(path)));
+  }
+
   async link(from: string, to: string, follow?: boolean): Promise<void> {
     await (follow ? this.stat(from) : this.lstat(from));
     if (!(await this.exactly(() => this.stat(parentOf(to)))).isDirectory)

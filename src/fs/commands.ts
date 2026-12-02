@@ -212,6 +212,7 @@ export function withCommandDirs(
       fs.writeFile(path, content, await madeFor(owner, () => entryTarget(path))),
     link: (...args) => fs.link(...args),
     links: (path) => mayLink(fs, path),
+    ...(fs.linkEntryStat && { linkEntryStat: fs.linkEntryStat.bind(fs) }),
     exists: (path) => exists(fs, path, linked),
     stat: (path) => stat(path, (p) => fs.stat(p)),
     lstat: (path) => stat(path, (p) => fs.lstat(p)),
