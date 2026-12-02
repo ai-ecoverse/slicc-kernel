@@ -740,7 +740,9 @@ export class OpfsFs implements KernelFs {
           ? 'fifo'
           : undefined;
     const unique = kind === 'fifo' ? { ino: inodeOf(`${path}\0${crypto.randomUUID()}`) } : {};
-    const fields = kind ? { ...owned, ...unique, [kind]: true as const } : owned;
+    const fifoMode =
+      owner?.fifo && owner.mode !== undefined ? { mode: owner.mode & PERM_MASK } : {};
+    const fields = kind ? { ...owned, ...fifoMode, ...unique, [kind]: true as const } : owned;
     if (fields) await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
   }
 
