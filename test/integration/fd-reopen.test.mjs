@@ -120,6 +120,66 @@ test('a pipe inherited across sudo remains readable but cannot be reopened by an
   assert.equal(got.status, 0, got.stderr);
 });
 
+const handoff = `import os, sys
+p = "/tmp/unlinked-stdin"
+f = os.open(p, os.O_RDONLY)
+os.unlink(p)
+with open(p, "wb") as new: new.write(b"replacement")
+os.chmod(p, 0o666)
+os.dup2(f, 0)
+os.close(f)
+os.execv("/usr/bin/sudo", ["sudo", "-u", "cone", "heldstdin", *sys.argv[1:]])`;
+const childOpen = `export default async function main(ctx) {
+  const [uid, access] = ctx.argv.slice(1);
+  if (ctx.sync.cred().euid !== Number(uid)) throw Error("sudo did not change user");
+  const alias = "/proc/self/fd/0";
+  const held = await ctx.fs.readlink("/dev/fd/0");
+  const links = (await ctx.fs.stat("/dev/fd/0")).nlink;
+  if (held !== "/tmp/unlinked-stdin" || links !== 0) throw Error("unexpected backing: " + held + " nlink=" + links);
+  const text = bytes => new TextDecoder().decode(bytes);
+  if (text(await ctx.read(0, 1)) !== "o") throw Error("bad inherited input");
+  if (access === "read") {
+    let fresh;
+    try { fresh = await ctx.open(alias, {read:true}); }
+    catch (err) { await ctx.write(1,err.code); return; }
+    await ctx.write(1,text(await ctx.read(fresh.fd,3)));
+    await fresh.close();
+    return;
+  }
+  const fresh = await ctx.open(alias, {write:true});
+  await ctx.write(fresh.fd,"Z");
+  await fresh.close();
+  const reader = await ctx.open(alias,{read:true});
+  await ctx.write(1,text(await ctx.read(reader.fd,3)));
+  await reader.close();
+}`;
+
+for (const [mode, write, expected] of [
+  [0o600, false, 'EACCES'],
+  [0o606, true, 'Zld'],
+]) {
+  test(`sudo child ${write ? 'writes through a read-only source' : 'is refused a fresh read'} on a promoted orphan`, {
+    timeout: 60000,
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce' });
+    t.after(() => kernel.terminate());
+    await install(kernel, 'wasix-python');
+    const { uid } = await kernel.users.add({ name: 'cone' });
+    await kernel.writeFile('/tmp/unlinked-stdin', 'old', { mode });
+    await kernel.writeFile(
+      '/node_modules/heldstdin/package.json',
+      JSON.stringify({ slicc: { commands: { heldstdin: { abi: 'js', module: 'probe.mjs' } } } })
+    );
+    await kernel.writeFile('/node_modules/heldstdin/probe.mjs', childOpen);
+    const run = await kernel.run(['python3', '-c', handoff, String(uid), write ? 'write' : 'read']);
+    assert.deepEqual(run, { status: 0, stdout: expected, stderr: '' });
+    assert.equal(
+      new TextDecoder().decode(await kernel.readFile('/tmp/unlinked-stdin')),
+      'replacement'
+    );
+  });
+}
+
 const privateStdin =
   'umask 077; printf xyz >/tmp/held; exec 0</tmp/held; rm /tmp/held; printf replacement >/tmp/held; chmod 666 /tmp/held; exec sudo -u cone "$@"';
 
