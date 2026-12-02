@@ -446,7 +446,7 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
   if (target === path && !deviceOf(path) && !inDev(path)) refusedLookup(ctx, path);
   const opened = readOnlyCreate(ctx, target, flags, created);
   const fd = fds.open(
-    target,
+    alias === undefined ? target : `/dev/fd/${alias}`,
     oflagsOf(opened),
     rightsOf(flags),
     fdflagsOf(flags),

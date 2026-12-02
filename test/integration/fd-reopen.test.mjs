@@ -1,0 +1,160 @@
+import assert from 'node:assert/strict';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createNodeKernel } from '../../dist/node.js';
+
+async function install(kernel, name) {
+  const base = fileURLToPath(new URL(`../../node_modules/@ai-ecoverse/${name}/`, import.meta.url));
+  for (const e of await readdir(base, { recursive: true, withFileTypes: true })) {
+    if (!e.isFile()) continue;
+    const p = join(e.parentPath, e.name);
+    await kernel.writeFile(
+      `/node_modules/@ai-ecoverse/${name}/${relative(base, p)}`,
+      await readFile(p)
+    );
+  }
+}
+
+const python = `import errno, fcntl, os, signal, socket
+r, w = os.pipe()
+os.dup2(r, 0)
+os.close(r)
+r = os.open('/dev/stdin', os.O_RDONLY | os.O_NONBLOCK)
+assert fcntl.fcntl(r, fcntl.F_GETFL) & os.O_NONBLOCK
+fcntl.fcntl(r, fcntl.F_SETFL, 0)
+fcntl.fcntl(r, fcntl.F_SETFL, os.O_NONBLOCK)
+assert not fcntl.fcntl(0, fcntl.F_GETFL) & os.O_NONBLOCK
+v = os.open('/dev/fd/0', os.O_WRONLY)
+try: os.read(v, 1)
+except OSError as e: assert e.errno == errno.EBADF
+else: raise AssertionError('read on writer')
+os.close(w)
+os.close(0)
+assert os.write(v, b'x') == 1 and os.read(r, 1) == b'x'
+os.close(v)
+assert os.read(r, 1) == b''
+v = os.open('/proc/self/fd/%d' % r, os.O_WRONLY)
+os.close(r)
+signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+try: os.write(v, b'x')
+except OSError as e: assert e.errno == errno.EPIPE
+else: raise AssertionError('write without readers')
+s = socket.socket()
+try: os.open('/proc/self/fd/%d' % s.fileno(), os.O_RDWR)
+except OSError as e: assert e.errno == errno.ENXIO
+else: raise AssertionError('opened a socket')`;
+
+const cross = `import errno, os, stat
+st = os.fstat(0)
+assert stat.S_ISFIFO(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600
+assert os.read(0, 1) == b'x'
+for mode in (os.O_RDONLY, os.O_WRONLY, os.O_RDWR):
+    try: os.open('/dev/stdin', mode)
+    except OSError as e: assert e.errno == errno.EACCES
+    else: raise AssertionError('reopened inherited pipe')
+assert st.st_uid == 0 and os.geteuid() != st.st_uid`;
+
+test('WASI reopens a pipe by its inode and rejects a socket', { timeout: 60000 }, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasix-python');
+  await kernel.users.add({ name: 'cone' });
+  const got = await kernel.run(['python3', '-c', python], { user: 'cone' });
+  assert.equal(got.status, 0, got.stderr);
+});
+
+test('a pipe inherited across sudo remains readable but cannot be reopened by another user', {
+  timeout: 60000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await kernel.users.add({ name: 'cone' });
+  await install(kernel, 'wasm-bash');
+  await install(kernel, 'wasix-python');
+  await kernel.writeFile('/tmp/reopen.py', new TextEncoder().encode(cross));
+  const got = await kernel.run(['bash', '-c', 'printf x | sudo -u cone python3 /tmp/reopen.py']);
+  assert.equal(got.status, 0, got.stderr);
+});
+
+test('a reopened FIFO follows the held inode across rename, unlink and replacement', {
+  timeout: 60000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasm-bash');
+  await install(kernel, 'wasm-coreutils');
+  await install(kernel, 'wasix-python');
+  const probe = `import errno, os
+w = os.open('/proc/self/fd/80', os.O_WRONLY | os.O_NONBLOCK)
+os.write(w, b'x')
+try: os.read(w, 1)
+except OSError as e: assert e.errno == errno.EBADF
+else: raise AssertionError('read on FIFO writer')
+os.close(w)
+assert os.read(80, 1) == b'x'`;
+  const got = await kernel.run([
+    'bash',
+    '-ec',
+    'mkfifo /tmp/a; exec 80<>/tmp/a; mv /tmp/a /tmp/b; python3 -c "$1"; rm /tmp/b; mkfifo /tmp/b; python3 -c "$1"',
+    'bash',
+    probe,
+  ]);
+  assert.equal(got.status, 0, got.stderr);
+});
+
+for (const emscripten of ['kernel', 'glue']) {
+  test(`Emscripten ${emscripten} reopens pipes and terminals but not sockets`, {
+    timeout: 60000,
+  }, async (t) => {
+    const kernel = await createNodeKernel({ ...(emscripten === 'kernel' && { emscripten }) });
+    t.after(() => kernel.terminate());
+    await kernel.writeFile(
+      '/node_modules/fdreopen/package.json',
+      JSON.stringify({
+        slicc: { commands: { fdreopen: { glue: 'bin/fdreopen', wasm: 'bin/fdreopen.wasm' } } },
+      })
+    );
+    for (const file of ['fdreopen', 'fdreopen.wasm']) {
+      await kernel.writeFile(
+        `/node_modules/fdreopen/bin/${file}`,
+        await readFile(new URL(`fixtures/fdreopen/bin/${file}`, import.meta.url))
+      );
+    }
+    for (const args of [[], ['socket']]) {
+      const got = await kernel.run(['fdreopen', ...args]);
+      assert.equal(got.status, 0, got.stderr);
+    }
+    const term = await kernel.openTerminal(['fdreopen', 'tty']);
+    let output = '';
+    term.onData = (bytes) => {
+      output += new TextDecoder().decode(bytes);
+    };
+    assert.equal(await term.exited, 0, output);
+  });
+}
+
+test('JS reopens its pipe stdin read/write', { timeout: 60000 }, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasm-bash');
+  await kernel.writeFile(
+    '/node_modules/jsreopen/package.json',
+    JSON.stringify({ slicc: { commands: { jsreopen: { abi: 'js', module: 'probe.mjs' } } } })
+  );
+  await kernel.writeFile(
+    '/node_modules/jsreopen/probe.mjs',
+    `export default async function main(ctx) {
+    const rw = await ctx.open('/proc/self/fd/0', {read: true, write: true});
+    await rw.write(0, Uint8Array.of(97));
+    await ctx.write(1, await rw.read(0, 1));
+    await rw.close();
+  }`
+  );
+  assert.deepEqual(await kernel.run(['bash', '-c', ': | jsreopen']), {
+    status: 0,
+    stdout: 'a',
+    stderr: '',
+  });
+});

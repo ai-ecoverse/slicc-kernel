@@ -1309,6 +1309,7 @@ export class Launcher {
     options.fs.directoryHolds?.((dir) =>
       this.cwds.heldPaths(dir).filter((p) => this.mounts.locate(p) === undefined)
     );
+    this.held.add(this.fifos.holds);
     const holders = [this.held, this.openFiles];
     options.fs.heldBy?.((dir) =>
       [

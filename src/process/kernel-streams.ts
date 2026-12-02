@@ -208,7 +208,7 @@ export interface ProcessSys {
     }
   ): number;
 
-  reopen?(fd: number, write: boolean): number | null;
+  reopen?(fd: number, flags: number): number | null;
   seek(fd: number, offset: number, whence: number): number;
 
   flush(fd: number): void;
@@ -850,14 +850,36 @@ export class KernelStreams {
 
   reopenFile(stream: ProcessStream, flags: number | string): ProcessStream | undefined {
     const kfd = stream.sliccKernelFd;
-    if (!stream.sliccKernelFile || kfd === undefined) return undefined;
-    const write = typeof flags === 'number' ? (flags & (3 | O_TRUNC)) !== 0 : flags !== 'r';
-    const fresh = this.call(() => this.sys.reopen?.(kfd, write));
+    if ((stream.node.mode & 0o170000) === 0o140000)
+      throw new this.Fs.ErrnoError(wasiErrno('ENXIO'));
+    if (kfd === undefined) return undefined;
+    const mode =
+      typeof flags === 'number'
+        ? flags
+        : (flags.includes('+') ? 2 : flags === 'r' ? 0 : 1) |
+          (flags.startsWith('a') ? 0o2000 : 0) |
+          (flags.startsWith('w') ? O_TRUNC : 0);
+    const fresh = this.call(() => this.restarting(() => this.sys.reopen?.(kfd, mode)));
     if (fresh == null) return undefined;
     try {
-      const copy = this.fileStream(fresh, 0);
-      this.attachFile(copy, fresh);
-      this.fstatFromKernel(copy, fresh);
+      if (stream.sliccKernelFile) {
+        const copy = this.fileStream(fresh, mode & 0o6003);
+        this.attachFile(copy, fresh);
+        this.fstatFromKernel(copy, fresh);
+        return copy;
+      }
+      const fs = this.Fs as unknown as SocketNodeFs;
+      const copy = fs.createStream({
+        node: stream.node,
+        path: stream.path,
+        flags: mode & 0o6003,
+        seekable: false,
+        position: 0,
+        stream_ops: {},
+      });
+      this.attach(copy, fresh, !!stream.tty);
+      if (copy.tty) this.nameTerminal(copy);
+      if (stream.sliccKernelFifo) this.fifoAttrs(copy, fresh, stream.sliccKernelFifo);
       return copy;
     } catch (err) {
       this.sys.close(fresh);

@@ -202,7 +202,7 @@ export type WasmSyscall =
   | { op: 'fd-open-ref'; path: string; stat: SyncFsBridgeStat }
   | { op: 'fd-info'; fd: number }
   | { op: 'fd-dup'; fd: number; min?: number }
-  | { op: 'fd-reopen'; fd: number; write: boolean; ifAvailable?: boolean }
+  | { op: 'fd-reopen'; fd: number; flags: number; ifAvailable?: boolean }
   | { op: 'fd-reserve'; fd?: number; min?: number; meta?: HeldMeta; directoryId?: string }
   | { op: 'fd-search-dir'; fd: number; hold?: true }
   | { op: 'fd-directory-route'; fd: number }
@@ -621,14 +621,18 @@ const objectIds = new WeakMap<object, number>();
 
 let nextObjectId = 1;
 
-function objectKey(file: KernelFile): string {
+function objectId(file: KernelFile): number {
   const at = file.tty ?? file.identity ?? file.pty ?? file;
   let id = objectIds.get(at);
   if (id === undefined) {
     id = nextObjectId++;
     objectIds.set(at, id);
   }
-  return `object:${id}`;
+  return id;
+}
+
+function objectKey(file: KernelFile): string {
+  return `object:${objectId(file)}`;
 }
 
 const flockHooked = new WeakSet<OpenFile>();
@@ -1747,17 +1751,25 @@ export class WasmProcess {
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     cancelled: AbortSignal
   ): Promise<number | undefined> {
-    const fifos = this.options.fifos;
     const path = await this.nodes.targetKey(req.path);
     const st = await (this.heldFs() as KernelFs).stat(path);
     if (!st.isFifo) return undefined;
+    return this.fds.install(await this.fifoEnd(path, st, req.flags, cancelled), 3);
+  }
+
+  private fifoEnd(
+    path: string,
+    st: FsStat,
+    flags: number,
+    cancelled: AbortSignal
+  ): Promise<OpenFile> {
+    const fifos = this.options.fifos;
     if (!fifos) throw new KernelError('ENXIO');
-    const access = openAccess(req.flags);
-    const nonblock = (req.flags & O_NONBLOCK) !== 0;
+    const access = openAccess(flags);
+    const nonblock = (flags & O_NONBLOCK) !== 0;
     const blocks = !nonblock && access !== 'both';
     const signal = blocks ? this.blockingSignal(cancelled) : cancelled;
-    const end = await fifos.open(path, st, access, nonblock, signal);
-    return this.fds.install(end, 3);
+    return fifos.open(path, st, access, nonblock, signal);
   }
 
   private openDevice(
@@ -2037,6 +2049,50 @@ export class WasmProcess {
     );
   }
 
+  private async reopenFile(
+    source: OpenFile,
+    flags: number,
+    cancelled: AbortSignal
+  ): Promise<OpenFile | undefined> {
+    const { file } = source;
+    if (file instanceof KernelSocket || isDatagram(file)) throw new KernelError('ENXIO');
+    const want = accessBits(openWants(flags));
+    const guard = this.guarded();
+    const check = (owner: Perm, path: string) => {
+      if (guard && !permits(guard.cred, owner, want, false)) deny(guard, 'open', path);
+    };
+    if (file.fifo && file.fifoId) {
+      const path = file.fifo;
+      const st = await this.heldStat({ path: this.options.fifos?.backing(file.fifoId) });
+      if (identityKey(st, path) !== file.fifoId) throw new KernelError('ESTALE');
+      check(permOf(st), path);
+      return this.fifoEnd(path, st, flags, cancelled);
+    }
+    if (!file.stat && file.clockOwner) check(file.clockOwner, 'pipe');
+    if (file.reopen) return file.reopen(flags, (inner) => this.reopenFile(inner, flags, cancelled));
+    if (!file.tty && !file.pty) return undefined;
+    if (file.tty?.owner) check(file.tty.owner, file.tty.name ?? '/dev/tty');
+    const access = openAccess(flags);
+    if ((access !== 'write' && !file.read) || (access !== 'read' && !file.write))
+      throw new KernelError('EACCES');
+    source.retain();
+    return new OpenFile({
+      ...file,
+      read: access === 'write' ? undefined : file.read,
+      write: access === 'read' ? undefined : file.write,
+      poll: () => {
+        const state = pollFile(file);
+        return {
+          ...state,
+          readable: access !== 'write' && state.readable,
+          writable: access !== 'read' && state.writable,
+        };
+      },
+      reopen: (_, open) => open(source),
+      close: () => source.release(),
+    });
+  }
+
   private async fdSyscall(req: FdSyscall, cancelled: AbortSignal): Promise<SyncFsResult> {
     if (isVfsSyscall(req)) return this.vfsSyscall(req);
     switch (req.op) {
@@ -2099,7 +2155,12 @@ export class WasmProcess {
         return {
           ok: true,
           kind: 'json',
-          json: this.fds.reopen(req.fd, req.write, req.ifAvailable),
+          json: await this.fds.reopen(
+            req.fd,
+            req.flags,
+            (source) => this.reopenFile(source, req.flags, cancelled),
+            req.ifAvailable
+          ),
         };
       case 'fd-dup':
         return { ok: true, kind: 'json', json: this.fds.dup(req.fd, req.min ?? 3) };
@@ -2612,6 +2673,21 @@ export class WasmProcess {
       ...(terminal ? { terminal } : {}),
       ...(file.fifo !== undefined ? { fifo: file.fifo } : {}),
       ...(file.fifoStat && { fifoStat: statJson(file.fifoStat) }),
+      ...(!file.stat &&
+        file.clock &&
+        file.clockOwner && {
+          fifoStat: {
+            ...file.clock,
+            ...file.clockOwner,
+            mode: 0o010000 | file.clockOwner.mode,
+            isFifo: true,
+            isFile: false,
+            isDirectory: false,
+            isSymbolicLink: false,
+            size: 0,
+            ino: objectId(file),
+          },
+        }),
       ...(!file.stat && file.clock && { times: file.clock }),
     };
   }

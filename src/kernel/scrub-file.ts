@@ -1,5 +1,12 @@
 import { compile, MIN_VALUE, type Scrubber } from '@ai-ecoverse/slicc-scrub';
-import { type FdTable, KernelError, type KernelFile, OpenFile, pollFile } from './fd-table.ts';
+import {
+  type FdTable,
+  KernelError,
+  type KernelFile,
+  OpenFile,
+  pollFile,
+  type ReopenFile,
+} from './fd-table.ts';
 
 export const SCRUB_IDLE_MS = 50;
 
@@ -121,6 +128,12 @@ export function scrubbed(inner: OpenFile, scrubber: Scrubber, idleMs = SCRUB_IDL
     later(stream.idle());
   };
   return new OpenFile({
+    ...(!file.tty && {
+      reopen: async (_: number, open: ReopenFile) => {
+        const fresh = await open(inner);
+        return fresh && scrubbed(fresh, scrubber, idleMs);
+      },
+    }),
     ...bound(file, 'read'),
     ...bound(file, 'peek'),
     ...bound(file, 'stat'),
@@ -131,6 +144,8 @@ export function scrubbed(inner: OpenFile, scrubber: Scrubber, idleMs = SCRUB_IDL
     changed,
     ...(file.tty ? { tty: file.tty } : {}),
     identity: file.identity ?? file,
+    clock: file.clock,
+    clockOwner: file.clockOwner,
     ...(file.clipboard ? { clipboard: file.clipboard } : {}),
     ...(file.embedder ? { embedder: file.embedder } : {}),
     ...(file.device ? { device: file.device } : {}),
