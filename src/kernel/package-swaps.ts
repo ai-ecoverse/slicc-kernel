@@ -1,4 +1,4 @@
-import type { KernelFs } from '../fs/types.ts';
+import { type KernelFs, wrapRename } from '../fs/types.ts';
 import { parentOf } from '../fs/walk.ts';
 
 export const SWAP_GAP_MS = 2000;
@@ -62,26 +62,31 @@ export class PackageSwaps {
   }
 
   wrap(fs: KernelFs): KernelFs {
-    return { ...fs, rename: (from, to) => this.rename(fs, from, to) };
+    return { ...fs, ...wrapRename(fs, (from, to, move) => this.rename(fs, from, to, move)) };
   }
 
-  private async rename(fs: KernelFs, from: string, to: string): Promise<void> {
+  private async rename(
+    fs: KernelFs,
+    from: string,
+    to: string,
+    move: () => Promise<void>
+  ): Promise<void> {
     const source = fs.resolvePath('/', from);
     const target = fs.resolvePath('/', to);
     const gap = this.gaps.get(target);
-    if (gap) return this.land(gap, target, () => fs.rename(from, to));
+    if (gap) return this.land(gap, target, move);
     if (
       source === target ||
       this.gaps.has(source) ||
       staged(source, target) ||
       !this.isRoot(source)
     ) {
-      return fs.rename(from, to);
+      return move();
     }
     const release = await this.hold(source);
     let kept = false;
     try {
-      await fs.rename(from, to);
+      await move();
       kept = await fs.stat(`${target}/package.json`).then(
         (st) => st.isFile,
         () => false

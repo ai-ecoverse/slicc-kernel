@@ -1393,30 +1393,39 @@ export function kernelLink(
   glue?: KernelImports,
   stack: Stack = () => undefined
 ): void {
-  wrapImport(imports, 'linkat', glue, (own) => (olddirfd, oldpath, newdirfd, newpath, flags) => {
-    const Fs = fs() as (ProcessFs & CreationFs & Partial<LiveLinkFs>) | undefined;
-    const heap = memory();
-    if (!Fs) return own(olddirfd, oldpath, newdirfd, newpath, flags);
-    if (!Fs.lookupPath || !heap) return -wasiErrno('ENOTSUP');
-    const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
-    const pair = checkedPair(Fs, heap, olddirfd, oldpath, newdirfd, newpath, follow);
-    if (typeof pair === 'number') return pair;
-    const { from: a, to: b } = pair;
-    if (!a && !b) return own(olddirfd, 0, newdirfd, 0, flags);
-    const at = (dirfd: number, name: string) =>
-      name.startsWith('/') ? name : `${baseOf(Fs, dirfd)}/${name}`;
-    try {
-      if (a && b) {
-        const from = at(olddirfd, a.name);
-        const to = at(newdirfd, b.name);
-        if (linkLive(Fs as LiveLinkFs, from, to, follow)) return 0;
+  const linkAt =
+    (own: Syscall, legacy = false) =>
+    (olddirfd: number, oldpath: number, newdirfd: number, newpath: number, flags: number) => {
+      const Fs = fs() as (ProcessFs & CreationFs & Partial<LiveLinkFs>) | undefined;
+      const heap = memory();
+      if (!Fs) return own(olddirfd, oldpath, newdirfd, newpath, flags);
+      if (!heap || (!Fs.lookupPath && !legacy)) return -wasiErrno('ENOTSUP');
+      const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
+      const pair = checkedPair(Fs, heap, olddirfd, oldpath, newdirfd, newpath, follow);
+      if (typeof pair === 'number') return pair;
+      const { from: a, to: b } = pair;
+      if (!a && !b) return own(olddirfd, 0, newdirfd, 0, flags);
+      const at = (dirfd: number, name: string) =>
+        name.startsWith('/') ? name : `${baseOf(Fs, dirfd)}/${name}`;
+      try {
+        if (
+          a &&
+          b &&
+          Fs.lookupPath &&
+          linkLive(Fs as LiveLinkFs, at(olddirfd, a.name), at(newdirfd, b.name), follow)
+        )
+          return 0;
+      } catch (err) {
+        return -errnoOf(err);
       }
-    } catch (err) {
-      return -errnoOf(err);
-    }
-    return once(Fs, stack, heap, [a, b], ([x, y]) =>
-      forward(own, olddirfd, x as PathArg, newdirfd, y as PathArg, flags)
-    );
+      return once(Fs, stack, heap, [a, b], ([x, y]) =>
+        forward(own, olddirfd, x as PathArg, newdirfd, y as PathArg, flags)
+      );
+    };
+  wrapImport(imports, 'linkat', glue, (own) => linkAt(own));
+  wrapImport(imports, 'link', glue, (own) => {
+    const link = linkAt((_oldfd, from, _newfd, to) => own(from, to), true);
+    return (from, to) => link(AT_FDCWD, from, AT_FDCWD, to, 0);
   });
 }
 
@@ -1510,11 +1519,7 @@ function renameCreations(
   glue: KernelImports | undefined,
   stack: Stack
 ): void {
-  const install = (
-    name: 'rename' | 'link' | 'renameat' | 'renameat2',
-    source: number,
-    dest: number
-  ) => {
+  const install = (name: 'rename' | 'renameat' | 'renameat2', source: number, dest: number) => {
     wrapImport(imports, name, glue, (own) => (...args) => {
       const Fs = fs() as (ProcessFs & CreationFs) | undefined;
       const heap = memory();
@@ -1529,7 +1534,7 @@ function renameCreations(
         args[source] as number,
         fd,
         args[dest] as number,
-        name === 'link' ? false : 'parent'
+        'parent'
       );
       if (typeof pair === 'number') return pair;
       return once(Fs, stack, heap, [pair.from, pair.to], (copies) => {
@@ -1543,7 +1548,6 @@ function renameCreations(
   install('renameat', 1, 3);
   install('renameat2', 1, 3);
   install('rename', 0, 1);
-  install('link', 0, 1);
 }
 
 export function devCreations(

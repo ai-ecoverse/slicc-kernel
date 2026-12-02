@@ -73,6 +73,9 @@ export interface Peers {
   fresh?(): void;
 }
 
+export type DirectoryMatch = (path: string, id: string) => boolean;
+export type RenameCheck = (view: KernelFs) => Promise<void>;
+
 export interface KernelFs {
   resolvePath(base: string, path: string): string;
   exclusive?<T>(path: string, run: (held: HeldEntry) => Promise<T>, follow?: boolean): Promise<T>;
@@ -90,6 +93,8 @@ export interface KernelFs {
     options?: { recursive?: boolean; force?: boolean; file?: boolean }
   ): Promise<void>;
   rename(from: string, to: string): Promise<void>;
+  checkedRename?(from: string, to: string, check: RenameCheck): Promise<void>;
+  mayMatchDirectory?(paths: readonly string[], matches: DirectoryMatch): Promise<boolean>;
   link(from: string, to: string, follow?: boolean): Promise<void>;
   links?(path: string): boolean;
   symlink(target: string, path: string, owner?: NewOwner): Promise<void>;
@@ -236,6 +241,25 @@ export function modeOption(mode: unknown): number {
 
 export function fsError(code: string, path: string): Error & { code: string } {
   return Object.assign(new Error(`${code}: ${path}`), { code });
+}
+
+export function wrapRename(
+  fs: KernelFs,
+  around: (
+    from: string,
+    to: string,
+    move: () => Promise<void>,
+    check?: RenameCheck
+  ) => Promise<void>
+): Pick<KernelFs, 'rename' | 'checkedRename'> {
+  const checked = fs.checkedRename;
+  return {
+    rename: (from, to) => around(from, to, () => fs.rename(from, to)),
+    ...(checked && {
+      checkedRename: (from, to, check) =>
+        around(from, to, () => checked.call(fs, from, to, check), check),
+    }),
+  };
 }
 
 export function normalizePath(path: string): string {

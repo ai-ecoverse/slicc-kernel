@@ -23,6 +23,7 @@ import {
 } from './remote.ts';
 import {
   type CopyOptions,
+  type DirectoryMatch,
   type FsStat,
   fsError,
   inodeOf,
@@ -1984,6 +1985,26 @@ export class OpfsFs implements KernelFs {
     throw fsError('EPERM', `${from}: this file system has no hard links`);
   }
 
+  async mayMatchDirectory(paths: readonly string[], matches: DirectoryMatch): Promise<boolean> {
+    if (paths.some((p) => matches(p, `0:${inodeOf(p)}`))) return true;
+    if (this.amongPeers()) await this.lookForRenames();
+    const read = this.shared() ? this.meta.fresh : this.meta.get;
+    if (!read || this.peerMoves.size || this.renamesInFlight()) return true;
+    const before = this.changes;
+    const names = [...new Set(paths.flatMap(chain))];
+    const entries = await read.call(this.meta, names).catch(() => undefined);
+    return (
+      !entries ||
+      before !== this.changes ||
+      this.peerMoves.size > 0 ||
+      entries.some(
+        (e) =>
+          e?.link !== undefined ||
+          (e?.ino !== undefined && paths.includes(e.path) && matches(e.path, `0:${e.ino}`))
+      )
+    );
+  }
+
   async rename(from: string, to: string): Promise<void> {
     const call = this.renameCall;
     this.renameCall = undefined;
@@ -2011,6 +2032,7 @@ export class OpfsFs implements KernelFs {
     this.refuse(source.path, true);
     this.forget(source.path);
     const parent = await this.locate(parentOf(to), true);
+    if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', to);
     const destination = resolvePath(parent.path, baseOf(to));
     this.refuse(destination, true);
     if (directory) {
