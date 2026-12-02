@@ -53,10 +53,12 @@ export class KernelPipe {
 
   openRead(): void {
     this.readers += 1;
+    this.wake();
   }
 
   openWrite(): void {
     this.writers += 1;
+    this.wake();
   }
 
   closeRead(): void {

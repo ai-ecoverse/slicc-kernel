@@ -229,8 +229,8 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
         )
       ) as number;
     },
-    reopen(fd, write) {
-      return json(call({ op: 'fd-reopen', fd, write, ifAvailable: true }, 'fd-reopen')) as
+    reopen(fd, flags) {
+      return json(call({ op: 'fd-reopen', fd, flags, ifAvailable: true }, 'fd-reopen')) as
         | number
         | null;
     },

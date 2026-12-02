@@ -93,7 +93,7 @@ export const STATUS_FLAGS = 0o2000 | 0o4000;
 
 export interface KernelFile {
   pathOnly?: true;
-  reopen?(write: boolean): OpenFile | undefined;
+  reopen?(flags: number, open: ReopenFile): OpenFile | undefined | Promise<OpenFile | undefined>;
 
   read?(max: number, signal?: AbortSignal): Promise<Uint8Array>;
 
@@ -170,6 +170,8 @@ export function pollFile(file: KernelFile): PollState {
   return file.poll?.() ?? { readable: !!file.read, writable: !!file.write, hangup: false };
 }
 
+export type ReopenFile = (source: OpenFile) => Promise<OpenFile | undefined>;
+
 export class OpenFile {
   statusFlags?: number;
   private refs = 1;
@@ -209,41 +211,34 @@ export function openPipe(
 ): { read: OpenFile; write: OpenFile } {
   const pipe = new KernelPipe(capacity);
   const shared = { identity: pipe, clock: new InodeTimes(), clockOwner };
-  pipe.openRead();
-  pipe.openWrite();
-  return {
-    read: new OpenFile({
-      read: async (max, signal) => {
-        try {
-          return await pipe.read(max, signal);
-        } catch (e) {
-          throw new KernelError((e as PipeError).code);
-        }
+  const fail = (err: PipeError): never => {
+    throw new KernelError(err.code);
+  };
+  const end = (flags: number): OpenFile => {
+    const access = openAccess(flags);
+    const reads = access !== 'write';
+    const writes = access !== 'read';
+    if (reads) pipe.openRead();
+    if (writes) pipe.openWrite();
+    return new OpenFile({
+      ...shared,
+      reopen: end,
+      read: reads ? (max, signal) => pipe.read(max, signal).catch(fail) : undefined,
+      write: writes ? (bytes, signal) => pipe.write(bytes, signal).catch(fail) : undefined,
+      close: () => {
+        if (reads) pipe.closeRead();
+        if (writes) pipe.closeWrite();
       },
-      close: () => pipe.closeRead(),
       poll: () => ({
-        readable: pipe.readReady,
-        writable: false,
-        hangup: pipe.writersGone,
-        nread: pipe.buffered,
+        readable: reads && pipe.readReady,
+        writable: writes && pipe.writeReady,
+        hangup: (reads && pipe.writersGone) || (writes && pipe.readersGone),
+        ...(reads && { nread: pipe.buffered }),
       }),
       changed: (signal) => pipe.changed(signal),
-      ...shared,
-    }),
-    write: new OpenFile({
-      write: async (bytes, signal) => {
-        try {
-          return await pipe.write(bytes, signal);
-        } catch (e) {
-          throw new KernelError((e as PipeError).code);
-        }
-      },
-      close: () => pipe.closeWrite(),
-      poll: () => ({ readable: false, writable: pipe.writeReady, hangup: pipe.readersGone }),
-      changed: (signal) => pipe.changed(signal),
-      ...shared,
-    }),
+    });
   };
+  return { read: end(0), write: end(1) };
 }
 
 export function bytesSource(data: Uint8Array): OpenFile {
@@ -269,8 +264,8 @@ export function memoryFile(
   return new OpenFile({
     ...(orphan
       ? {
-          reopen(write: boolean) {
-            if (write) throw new KernelError('EACCES');
+          reopen(flags: number) {
+            if (openAccess(flags) !== 'read' || flags & 0o1000) throw new KernelError('EACCES');
             return memoryFile(data, path, 0, true, clock);
           },
         }
@@ -489,10 +484,22 @@ export class FdTable {
     await Promise.resolve(previous?.release()).catch(() => undefined);
   }
 
-  reopen(fd: number, write: boolean, ifAvailable = false): number | null {
-    const source = this.get(fd);
-    const fresh = source.file.reopen?.(write);
-    return fresh ? this.install(fresh, 3) : ifAvailable ? null : this.dup(fd, 3);
+  async reopen(
+    fd: number,
+    flags: number,
+    open: ReopenFile,
+    ifAvailable = false
+  ): Promise<number | null> {
+    const source = this.get(fd).retain();
+    try {
+      const fresh = await open(source);
+      if (!fresh) return ifAvailable ? null : this.install(source.retain(), 3);
+      const at = this.install(fresh, 3);
+      this.setStatusFlags(at, flags & STATUS_FLAGS);
+      return at;
+    } finally {
+      await source.release();
+    }
   }
 
   dup(fd: number, min = 0): number {

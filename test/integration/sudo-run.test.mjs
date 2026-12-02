@@ -240,6 +240,47 @@ test('a command that now resolves elsewhere or changed, a directory that moved o
   await refused(client.sudoRun(reading), 'EPERM', 'sudo: /srv/data/f is no longer root-only');
 });
 
+test('a replay that omits a required digest is refused and names the missing fields', async (t) => {
+  const { kernel, ask, client } = await boot(t);
+  const path = '/home/cone/probe';
+  await kernel.writeFile(path, '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+  const linked = await kernel.run(['ln', '-s', 'probe', 'alias'], {
+    cwd: '/home/cone',
+    user: 'cone',
+  });
+  assert.equal(linked.status, 0, linked.stderr);
+  const req = await ask('sudo ./alias');
+  assert.match(req.chainSha256, /^[0-9a-f]{64}$/);
+  assert.match(req.routeSha256, /^[0-9a-f]{64}$/);
+  const changed = `sudo: ${path} changed since it was requested`;
+  for (const fields of [['chainSha256'], ['routeSha256'], ['chainSha256', 'routeSha256']]) {
+    const saved = { ...req };
+    for (const field of fields) delete saved[field];
+    await refused(
+      client.sudoRun(saved),
+      'EPERM',
+      `${changed}; the saved request lacks ${fields.join(' and ')}; pass back the whole request from approve unchanged`
+    );
+  }
+  await refused(client.sudoRun({ ...req, chainSha256: '0'.repeat(64) }), 'EPERM', changed);
+  await refused(client.sudoRun({ ...req, routeSha256: '0'.repeat(64) }), 'EPERM', changed);
+  assert.deepEqual(await (await client.sudoRun(req)).ended, { status: 0 });
+});
+
+test('a complete replay reports a changed executable, not a missing digest, when it gains a shebang', async (t) => {
+  const { kernel, ask, client } = await boot(t);
+  const path = '/home/cone/probe';
+  const wasm = await readFile(new URL('fixtures/exetest/bin/exetest.wasm', import.meta.url));
+  await kernel.writeFile(path, wasm, { mode: 0o755 });
+  const saved = await ask(`sudo ${path}`);
+  assert.equal(Object.hasOwn(saved, 'chainSha256'), false);
+  assert.deepEqual(saved.userWritable, [{ path, sha256: sha(wasm) }]);
+  await kernel.writeFile(path, '#!/bin/bash\nexit 0\n');
+  const current = await ask(`sudo ${path}`);
+  assert.match(current.chainSha256, /^[0-9a-f]{64}$/);
+  await refused(client.sudoRun(saved), 'EPERM', `sudo: ${path} changed since it was requested`);
+});
+
 test('output goes only where the caller may write, and the same file for both is opened once', async (t) => {
   const { root, ask, client } = await boot(t);
   const req = await ask("sudo bash -c 'echo out; echo err >&2'");

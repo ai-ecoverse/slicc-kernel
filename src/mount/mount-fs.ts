@@ -1176,7 +1176,7 @@ class MountFs implements KernelFs {
   private async mkfifo(found: Located, real: string, owner: NewOwner): Promise<void> {
     const { mount, rel } = found;
     if (!mount.caps.fifos) throw errnoError('EPERM', `${real}: this mount has no FIFOs`);
-    const made = await this.driverOwner(found, real, owner, false);
+    const made = (await this.driverOwner(found, real, owner, false)) ?? { mode: owner.mode };
     await this.table.commit(real);
     this.table.forget(mount, real);
     try {

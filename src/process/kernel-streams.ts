@@ -1,5 +1,5 @@
 import type { DeviceMetaChange, DeviceNodeInfo } from '../kernel/devices.ts';
-import type { HeldMeta, PollState } from '../kernel/fd-table.ts';
+import { type HeldMeta, PATH_ONLY, type PollState } from '../kernel/fd-table.ts';
 import type { BinfmtLine, MountLine, ProcessListing } from '../kernel/proc-info.ts';
 import type { Termios } from '../kernel/tty.ts';
 import type { EmscriptenFsForHook } from '../realm/emscripten-vfs-hook.ts';
@@ -209,7 +209,7 @@ export interface ProcessSys {
     }
   ): number;
 
-  reopen?(fd: number, write: boolean): number | null;
+  reopen?(fd: number, flags: number): number | null;
   fileName?(fd: number): { path: string; orphan?: true };
   seek(fd: number, offset: number, whence: number): number;
 
@@ -860,28 +860,50 @@ export class KernelStreams {
 
   reopenFile(stream: ProcessStream, flags: number | string): ProcessStream | undefined {
     const kfd = stream.sliccKernelFd;
-    if (!stream.sliccKernelFile || kfd === undefined) return undefined;
-    const write = typeof flags === 'number' ? (flags & (3 | O_TRUNC)) !== 0 : flags !== 'r';
-    const name = this.call(() => this.sys.fileName?.(kfd));
-    const numeric = typeof flags === 'number' ? flags : write ? 1 : 0;
-    if (name?.orphan && numeric & O_DIRECTORY) throw new this.Fs.ErrnoError(wasiErrno('ENOTDIR'));
+    const mode =
+      typeof flags === 'number'
+        ? flags
+        : (flags.includes('+') ? 2 : flags === 'r' ? 0 : 1) |
+          (flags.startsWith('a') ? 0o2000 : 0) |
+          (flags.startsWith('w') ? O_TRUNC : 0);
+    if ((stream.node.mode & 0o170000) === 0o140000 && !(mode & PATH_ONLY))
+      throw new this.Fs.ErrnoError(wasiErrno('ENXIO'));
+    if (kfd === undefined) return undefined;
+    const name = stream.sliccKernelFile ? this.call(() => this.sys.fileName?.(kfd)) : undefined;
+    if (name?.orphan && mode & O_DIRECTORY) throw new this.Fs.ErrnoError(wasiErrno('ENOTDIR'));
     const fresh = this.call(() =>
       name && !name.orphan && !name.path.startsWith('/dev/')
-        ? this.sys.openVfs(name.path, numeric & ~O_CREAT, 0, {
+        ? this.sys.openVfs(name.path, mode & ~O_CREAT, 0, {
             existing: true,
-            truncate: !!(numeric & O_TRUNC),
-            directory: !!(numeric & O_DIRECTORY),
+            truncate: !!(mode & O_TRUNC),
+            directory: !!(mode & O_DIRECTORY),
           })
-        : this.sys.reopen?.(kfd, write)
+        : this.restarting(() => this.sys.reopen?.(kfd, mode))
     );
     if (fresh == null) {
       if (name?.orphan) throw new this.Fs.ErrnoError(wasiErrno('ENOENT'));
       return undefined;
     }
     try {
-      const copy = this.fileStream(fresh, numeric & ~(O_CREAT | O_EXCL | O_TRUNC));
-      this.attachFile(copy, fresh);
-      this.fstatFromKernel(copy, fresh);
+      if (stream.sliccKernelFile) {
+        const copy = this.fileStream(fresh, mode & ~(O_CREAT | O_EXCL | O_TRUNC));
+        this.attachFile(copy, fresh);
+        this.fstatFromKernel(copy, fresh);
+        return copy;
+      }
+      const fs = this.Fs as unknown as SocketNodeFs;
+      const copy = fs.createStream({
+        node: stream.node,
+        path: stream.path,
+        flags: mode & (PATH_ONLY | 0o6003),
+        seekable: false,
+        position: 0,
+        stream_ops: { getattr: stream.stream_ops.getattr },
+      });
+      this.attach(copy, fresh, !!stream.tty);
+      if (copy.tty) this.nameTerminal(copy);
+      if (mode & PATH_ONLY) this.fstatFromKernel(copy, fresh);
+      else if (stream.sliccKernelFifo) this.fifoAttrs(copy, fresh, stream.sliccKernelFifo);
       return copy;
     } catch (err) {
       this.sys.close(fresh);
