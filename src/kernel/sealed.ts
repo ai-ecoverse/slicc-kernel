@@ -31,7 +31,7 @@ export const SEALED_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const SEALED_NAME_MAX = 128;
 export const SEALED_PROMPT_MAX = 200;
 const ASK_LIMIT = 4;
-const PROMPT_CONTROL =
+export const SEALED_PROMPT_CONTROL =
   /[\p{Cc}\p{Cs}\u2028\u2029\u115f\u1160\u3164\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]|(?![\u200c\u200d])\p{Cf}/u;
 export const SEALED_OPS: ReadonlySet<string> = new Set([
   'ask',
@@ -134,7 +134,7 @@ function askable(req: Record<string, unknown>): boolean {
   if (
     prompt !== undefined &&
     (typeof prompt !== 'string' ||
-      PROMPT_CONTROL.test(prompt) ||
+      SEALED_PROMPT_CONTROL.test(prompt) ||
       [...prompt].length > SEALED_PROMPT_MAX)
   )
     return false;
