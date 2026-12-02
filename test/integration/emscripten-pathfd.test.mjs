@@ -172,6 +172,15 @@ for (const [name, options] of MODES) {
     assert.equal(run.status, 0);
   });
 
+  test(`fstat on a linked O_PATH fd sees the pending file size in ${name} mode`, {
+    skip,
+  }, async (t) => {
+    const k = await boot(t, options);
+    const r = await asCone(k, ['pathfd', 'named-metadata']);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.deepEqual(lines(r), ['pending size ok']);
+  });
+
   test(`promoting a deleted file in ${name} mode preserves its bytes and distinct offsets`, {
     skip,
   }, async (t) => {

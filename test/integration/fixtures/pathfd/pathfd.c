@@ -241,6 +241,16 @@ static void inherited_private(void) {
   if (fd >= 0) close(fd);
 }
 
+static int named_metadata(void) {
+  int fd = open("pending", O_CREAT | O_RDWR | O_TRUNC, 0600);
+  int ref = open("pending", O_PATH);
+  struct stat st;
+  if (fd < 0 || ref < 0 || write(fd,"hello",5) != 5) return 1;
+  row("pending size", !fstat(ref,&st) && st.st_size==5);
+  if(close(ref) || close(fd))return 2;
+  return failures;
+}
+
 static int shared_metadata(void) {
   int w = open("common", O_CREAT | O_RDWR | O_EXCL, 0600);
   if (w < 0 || write(w, "old", 3) != 3 || unlink("common")) return 1;
@@ -334,6 +344,7 @@ int main(int argc, char **argv) {
   if (argc < 2) return 2;
   if (!strcmp(argv[1], "inherited")) return inherited();
   if (!strcmp(argv[1], "inherited-deleted")) return inherited_deleted();
+  if (!strcmp(argv[1], "named-metadata")) return named_metadata();
   if (!strcmp(argv[1], "shared-metadata")) return shared_metadata();
   if (!strcmp(argv[1], "metadata-child")) return metadata_child();
   if (!strcmp(argv[1], "metadata")) { metadata(); return failures; }

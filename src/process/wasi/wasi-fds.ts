@@ -846,6 +846,17 @@ export class WasiFds {
     return (b.real ?? b.path) === real;
   }
 
+  bufferedSize(path: string, st: SyncFsBridgeStat): number | undefined {
+    const buffer = this.buffers.get(path);
+    if (
+      !buffer ||
+      (st.ino === undefined && st.fid === undefined) ||
+      !this.sameTarget(buffer, st, path)
+    )
+      return undefined;
+    return buffer.size();
+  }
+
   flushPath(path: string): void {
     for (const [p, buffer] of this.buffers) if (within(p, path)) buffer.flush();
 

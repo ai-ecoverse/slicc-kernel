@@ -237,7 +237,7 @@ export function pathStat(ctx: EmContext, path: string, follow: boolean): EmStat 
   return emStat(ctx, path, bridgeStat(ctx, path, follow));
 }
 
-function kernelFdStat(ctx: EmContext, fd: number, kind: string): EmStat {
+function kernelFdStat(ctx: EmContext, fd: number, kind: string, pathOnly = false): EmStat {
   if (kind === 'file') {
     const st = ctx.call({ op: 'fd-vfs-stat', fd, full: true }) as {
       path: string;
@@ -245,7 +245,10 @@ function kernelFdStat(ctx: EmContext, fd: number, kind: string): EmStat {
       stat?: SyncFsBridgeStat;
       times?: Pick<SyncFsBridgeStat, 'atimeMs' | 'mtimeMs' | 'ctimeMs'>;
       orphan?: true;
+      kept?: true;
     };
+    if (pathOnly && !st.orphan && !st.kept && st.stat?.isFile)
+      st.size = ctx.host.fds.bufferedSize(st.path, st.stat) ?? st.size;
     const base = st.stat ?? { isDirectory: false, isFile: true, size: st.size };
     return emStat(ctx, st.path, { ...base, ...st.times, ...(st.orphan && { nlink: 0 }) }, st.size);
   }
@@ -294,7 +297,7 @@ export function fdStat(ctx: EmContext, fd: number): EmStat {
     const orphan = file.buffer.isOrphan();
     return emStat(ctx, file.path, orphan ? { ...base, nlink: 0 } : base, file.size());
   }
-  return kernelFdStat(ctx, fd, fds.kind(fd, e));
+  return kernelFdStat(ctx, fd, fds.kind(fd, e), e.pathOnly);
 }
 
 export function pathOnly(ctx: EmContext, fd: number): boolean {
