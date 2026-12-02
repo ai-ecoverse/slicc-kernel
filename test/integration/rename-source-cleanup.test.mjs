@@ -338,6 +338,68 @@ test('restart never removes a different physical entry at the reserved name', as
   assert.equal(await again.readFile('/new/keep'), 'second');
 });
 
+for (const [kind, channel] of [
+  ['private', undefined],
+  ['coordinated', crypto.randomUUID()],
+]) {
+  test(
+    'a ' +
+      kind +
+      ' copy interrupted at metadata commit replays its original manifest, not the current tree',
+    async (t) => {
+      const { root, meta, fs, allow } = await setup(t, channel);
+      allow();
+      const move = meta.move.bind(meta);
+      t.mock.method(meta, 'move', async (...args) => {
+        await move(...args);
+        if (args[0] === '/old')
+          throw Object.assign(new Error('interrupted after commit'), { code: 'EIO' });
+      });
+      await assert.rejects(fs.rename('/old', '/new'), { code: 'EIO' });
+      const peer = new OpfsFs(root, meta);
+      await peer.writeFile('/new/keep', 'edited destination');
+      await peer.rm('/new/log');
+      await peer.rename('/new', '/moved');
+      await peer.mkdir('/new');
+      await peer.writeFile('/new/reused', 'replacement');
+      const after = new OpfsFs(root, meta);
+      await after.reconcile();
+      assert.equal(await after.exists('/old'), false);
+      assert.deepEqual(await meta.under('/.slicc-renames'), []);
+      assert.equal(await after.readFile('/moved/keep'), 'edited destination');
+      assert.equal(await after.exists('/moved/log'), false);
+      assert.deepEqual(await after.readdir('/new'), ['reused']);
+      await after.mkdir('/old');
+      await after.writeFile('/old/new', 'fresh');
+      await after.reconcile();
+      assert.equal(await after.readFile('/old/new'), 'fresh');
+    }
+  );
+}
+
+test('the manifest committed with metadata does not include later arrivals or replacement files', async (t) => {
+  const { root, meta, fs, allow } = await setup(t);
+  allow();
+  t.mock.method(fs, 'releaseSource', async () => {
+    throw new Error('process stopped');
+  });
+  await assert.rejects(fs.rename('/old', '/new'));
+  const old = await root.getDirectoryHandle('old');
+  await old.removeEntry('keep');
+  const late = new OpfsFs(root, meta);
+  await late.writeFile('/old/keep', 'different inode');
+  await late.writeFile('/old/new', 'late');
+  const again = new OpfsFs(root, meta);
+  await again.reconcile();
+  assert.equal(await late.readFile('/old/keep'), 'different inode');
+  assert.equal(await late.readFile('/old/new'), 'late');
+  await assert.rejects(old.getFileHandle('log'), { name: 'NotFoundError' });
+  const [pending] = await meta.under('/.slicc-renames');
+  assert.equal(typeof pending.rename.sourceCleanup, 'number');
+  assert.deepEqual(pending.rename.copiedEntries.map((e) => e.path).sort(), ['', '/keep', '/log']);
+  assert.equal(await again.readFile('/new/keep'), 'second');
+});
+
 test('the cleanup-only record reserves the source before destination restamping can fail', async (t) => {
   const { fs, meta, root, allow } = await setup(t);
   t.mock.method(fs, 'restamp', async () => {
