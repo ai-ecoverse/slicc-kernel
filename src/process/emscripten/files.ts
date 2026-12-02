@@ -915,11 +915,7 @@ function renamePath(
   const points = mountPoints(ctx, state);
   const source = physicalEntry(fs, from);
   const target = physicalEntry(fs, to);
-  if (points.has(source)) {
-    fs.lstat(source);
-    throw new EmError(EM.XDEV);
-  }
-  if (points.has(target)) {
+  if (points.has(source) || points.has(target)) {
     fs.lstat(source);
     throw new EmError(EM.BUSY);
   }

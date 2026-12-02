@@ -1586,7 +1586,15 @@ class MountFs implements KernelFs {
     options: { recursive?: boolean; force?: boolean; file?: boolean } = {},
     redirects = 0
   ): Promise<void> {
-    if (options.recursive || this.table.attaching.size) path = await this.named(path);
+    const at = options.recursive || this.table.attaching.size ? await this.named(path) : path;
+    return this.removeEntry(at, options, redirects);
+  }
+
+  private async removeEntry(
+    path: string,
+    options: { recursive?: boolean; force?: boolean; file?: boolean },
+    redirects = 0
+  ): Promise<void> {
     this.checkAttaching(path, options);
     const found = this.at(path);
     if (options.recursive && this.table.under(path) && found?.rel !== '/')
@@ -1631,7 +1639,7 @@ class MountFs implements KernelFs {
   ): Promise<void> {
     let first: unknown;
     for (const entry of await this.table.readdir(mount, real, rel)) {
-      await this.rm(joinName(real, entry.name), options).catch((err: unknown) => {
+      await this.removeEntry(joinName(real, entry.name), options).catch((err: unknown) => {
         first ??= err;
       });
     }
@@ -1642,9 +1650,11 @@ class MountFs implements KernelFs {
     path: string,
     options: { recursive?: boolean; force?: boolean }
   ): Promise<void> {
+    const st = await this.lstat(path);
+    if (!st.isDirectory || st.isSymbolicLink) throw errnoError('EBUSY', path);
     let first: unknown;
     for (const name of await this.readdir(path)) {
-      await this.rm(joinName(path, name), options).catch((err: unknown) => {
+      await this.removeEntry(joinName(path, name), options).catch((err: unknown) => {
         first ??= err;
       });
     }
@@ -1660,11 +1670,12 @@ class MountFs implements KernelFs {
     const operand = (path: string, original: string) =>
       original.endsWith('/') && !path.endsWith('/') ? path + '/' : path;
     const source = (path: string) => operand(path, from);
-    if (this.table.attaching.size) {
-      from = operand(await this.named(from), from);
-      to = operand(await this.named(to), to);
-      this.checkAttaching(normalizePath(from), { recursive: true });
-      this.checkAttaching(normalizePath(to), { recursive: true });
+    from = operand(await this.named(from), from);
+    to = operand(await this.named(to), to);
+    for (const path of [from, to]) {
+      const entry = normalizePath(path);
+      this.checkAttaching(entry, { recursive: true });
+      if (this.table.under(entry)) throw errnoError('EBUSY', entry);
     }
     const a = this.at(from);
     const b = this.at(to);
@@ -1701,7 +1712,9 @@ class MountFs implements KernelFs {
 
   private async named(path: string): Promise<string> {
     const at = normalizePath(path);
-    return joinName(await realDir(this, parentOf(at)), at.slice(at.lastIndexOf('/') + 1));
+    const entry = joinName(await realDir(this, parentOf(at)), at.slice(at.lastIndexOf('/') + 1));
+    if (this.rejectLinks && entry !== at) throw errnoError('ELOOP', path);
+    return entry;
   }
 
   async link(source: string, target: string, follow = false): Promise<void> {

@@ -49,7 +49,7 @@ test('kernel Emscripten rename protects the source and destination mount roots b
     );
   assert.equal((await k.run(['bash', '-ec', 'mkdir /tmp/empty && ln -s / /r'])).status, 0);
   const rename = (a, b) => k.run(['slashcalls', 'rename-entry', a, b]);
-  assert.equal((await rename('/r/tmp', '/x')).status, 75);
+  assert.equal((await rename('/r/tmp', '/x')).status, 10);
   assert.equal((await rename('/tmp/empty', '/r/tmp')).status, 10);
   assert.equal(
     (await k.run(['bash', '-ec', 'test -d /tmp && test -d /tmp/empty && test ! -e /x'])).status,
@@ -85,7 +85,7 @@ test('a mount target cannot be removed while its driver is attaching', {
     readdir: async () => [],
   };
   const mounting = k.mount(
-    inProcessMount({ type: 'delayed', source: 'none', target: '/tree/disk' }, { handlers })
+    inProcessMount({ type: 'delayed', source: 'none', target: '/tree-link/disk' }, { handlers })
   );
   try {
     await entered.promise;
@@ -112,7 +112,15 @@ test('a mount target cannot be removed while its driver is attaching', {
   }
   assert.equal((await k.run(['ln', '-s', '/', '/r'])).status, 0);
   assert.deepEqual(await k.run(['remove', '/r/tree']), { status: 0, stdout: 'EBUSY', stderr: '' });
-  await k.umount('/tree/disk');
+  for (const [from, to] of [
+    ['/tree', '/moved-tree'],
+    ['/tree-link/disk', '/moved-disk'],
+    ['/empty', '/r/tree'],
+  ]) {
+    assert.deepEqual(await k.run(['remove', from, to]), { status: 0, stdout: 'EBUSY', stderr: '' });
+  }
+  assert.ok((await k.mounts()).some((entry) => entry.target === '/tree/disk'));
+  await k.umount('/tree-link/disk');
   assert.equal((await k.run(['rmdir', '/tree/disk'])).status, 0);
 });
 
@@ -122,6 +130,8 @@ test('recursive JS removal through a linked parent removes ordinary siblings but
   await install(k, 'wasm-coreutils');
   await k.writeFile('/tree/branch/disk/underlying', 'kept');
   await k.writeFile('/tree/branch/sibling/data', 'remove me');
+  await k.writeFile('/other/marker', 'kept');
+  assert.equal((await k.run(['ln', '-s', '/other', '/tree/branch/other'])).status, 0);
   assert.equal((await k.run(['ln', '-s', '/tree', '/link'])).status, 0);
   await k.mount({ type: 'tmpfs', source: 'none', target: '/tree/branch/disk' });
   await k.writeFile(
@@ -135,6 +145,7 @@ test('recursive JS removal through a linked parent removes ordinary siblings but
   const r = await k.run(['rmtree']);
   assert.deepEqual(r, { status: 0, stdout: 'EBUSY', stderr: '' });
   assert.equal((await k.run(['test', '!', '-e', '/tree/branch/sibling'])).status, 0);
+  assert.equal(new TextDecoder().decode(await k.readFile('/other/marker')), 'kept');
   await k.writeFile('/tree/branch/disk/still-mounted', 'visible');
   await k.umount('/tree/branch/disk');
   assert.equal(new TextDecoder().decode(await k.readFile('/tree/branch/disk/underlying')), 'kept');
