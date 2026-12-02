@@ -1085,6 +1085,7 @@ export function cachingBridge(
     ...(bridge.heldReal ? { heldReal: bridge.heldReal.bind(bridge) } : {}),
     ...(bridge.access ? { access: bridge.access.bind(bridge) } : {}),
     ...(bridge.checkPath ? { checkPath: bridge.checkPath.bind(bridge) } : {}),
+    ...(bridge.detachedAccess ? { detachedAccess: bridge.detachedAccess.bind(bridge) } : {}),
     ...(bridge.kept ? { kept: bridge.kept.bind(bridge) } : {}),
     ...(bridge.keptStat ? { keptStat: bridge.keptStat.bind(bridge) } : {}),
     ...(bridge.pinned ? { pinned: (handle: number) => pinnedIo(bridge, handle, rewriting) } : {}),

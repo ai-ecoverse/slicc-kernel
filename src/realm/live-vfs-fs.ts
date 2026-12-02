@@ -1,5 +1,6 @@
 import { permits, X_OK } from '../fs/access.ts';
 import { type ChangeView, renameWait, SHARED_TTL_MS } from '../fs/changes.ts';
+import { detachedInode } from '../fs/detached-inode.ts';
 import { longParent, overName, overPath } from '../fs/limits.ts';
 import {
   linkedWatch,
@@ -14,6 +15,7 @@ import { wasiErrno } from '../process/wasi-errno.ts';
 import { departedPath } from './emscripten-held-cwd.ts';
 import { EMSCRIPTEN_FIXED_DIRS } from './emscripten-mounts.ts';
 import {
+  checkDetachedAccess,
   DEPARTED_PARENT,
   type DirectoryRoute,
   HOLD_CREATED,
@@ -877,11 +879,29 @@ function orphaned(h: LiveHelpers, node: LiveFsNode, st: SyncFsBridgeStat): void 
   if (id !== undefined) h.linked.know(s, id);
 }
 
+export function checkLiveInode(
+  fs: LiveFsApi,
+  node: LiveFsNode,
+  op: 'open' | 'fchmod',
+  flags = 0
+): void {
+  try {
+    checkDetachedAccess(
+      node.mount.opts.bridge,
+      liveNodePath(node),
+      detachedInode({ ...node.live.stat, mode: node.mode }),
+      op,
+      flags,
+      () => fs.sliccCred
+    );
+  } catch (err) {
+    throw toErrno(fs, err);
+  }
+}
+
 function setattrDetached(h: LiveHelpers, node: LiveFsNode, attr: LiveSetAttr): void {
   if (attr.mode != null) {
-    const cred = h.Fs.sliccCred;
-    if (cred && cred.euid !== 0 && cred.euid !== node.live.stat?.uid)
-      throw new h.Fs.ErrnoError(wasiErrno('EPERM'));
+    checkLiveInode(h.Fs, node, 'fchmod');
     node.mode = (node.mode & ~PERM_MASK) | (attr.mode & PERM_MASK);
   }
   if (attr.size != null) h.truncate(node, attr.size);
