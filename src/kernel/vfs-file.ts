@@ -104,7 +104,7 @@ export class VfsNode {
   fid: string | undefined;
   private data: Uint8Array | undefined;
   private ranged: AsyncRangedFile | undefined;
-  private readonly pin: VersionPin | undefined;
+  private pin: VersionPin | undefined;
   private length = 0;
   private dirty = false;
   private queue: Promise<unknown> = Promise.resolve();
@@ -278,6 +278,11 @@ export class VfsNode {
 
   holds(): boolean {
     return this.dirty;
+  }
+
+  reopened(): void {
+    this.pin = undefined;
+    this.reread();
   }
 
   reread(): void {
@@ -761,6 +766,7 @@ export class VfsNodes implements UnlinkHolder {
     const node =
       (same ? found : undefined) ??
       this.create(path, id, new VfsNode(this.fs, path, undefined, false, false, pin));
+    if (same && found && !pin) node.reopened();
     node.ino ??= ino;
     node.opens++;
     if (writable) node.writers++;
@@ -1177,8 +1183,11 @@ export function keepingOpen(
 
 export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): OpenFile {
   const access = opts.flags & O_ACCMODE;
-  const readable = access !== O_WRONLY;
-  const writable = access === O_WRONLY || access === O_RDWR;
+  const named = (opts.flags & PATH_ONLY) !== 0;
+  const readable = !named && access !== O_WRONLY;
+  const writable = !named && (access === O_WRONLY || access === O_RDWR);
+  if (!opts.orphan && !writable && (opts.dirty || opts.contents !== undefined))
+    throw new KernelError('EBADF');
 
   const node =
     !nodes || opts.orphan

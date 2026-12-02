@@ -1,6 +1,7 @@
 export interface TestSyscall {
   pid: number;
   op: string;
+  onBlock(notify: () => void): void;
 }
 
 export type TestSyscallHook = (call: TestSyscall) => Promise<void> | void;

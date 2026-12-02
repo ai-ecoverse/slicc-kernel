@@ -1,0 +1,20 @@
+{
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "plain": {
+        "glue": "bin/plain",
+        "wasm": "bin/plain.wasm"
+      },
+      "small": {
+        "glue": "bin/small",
+        "wasm": "bin/small.wasm"
+      },
+      "custom": {
+        "glue": "bin/custom",
+        "wasm": "bin/custom.wasm"
+      }
+    }
+  }
+}

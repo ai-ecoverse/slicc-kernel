@@ -1,5 +1,6 @@
 import type { EmContext } from './context.ts';
 import { EM, EmError, negated } from './errno.ts';
+import { refusePathOnly } from './files.ts';
 
 const PROT_WRITE = 2;
 const MAP_PRIVATE = 2;
@@ -37,6 +38,7 @@ export function mmapImport(ctx: EmContext): WebAssembly.ModuleImports {
         const position = Number(offset);
         if (!Number.isSafeInteger(position)) return -EM.OVERFLOW;
         const e = ctx.host.fds.get(fd);
+        refusePathOnly(ctx, fd);
         const kernelFile = e.type === 'kernel' && ctx.host.fds.kind(fd, e) === 'file';
         if (e.type !== 'file' && !kernelFile) throw new EmError(43);
         const shared = (flags & MAP_TYPE) !== MAP_PRIVATE && (prot & PROT_WRITE) !== 0;

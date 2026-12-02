@@ -9,7 +9,7 @@ import { DEVICE_NAME, type DeviceMetaChange } from '../../kernel/devices.ts';
 import type { DeviceMeta, KernelFdKind } from '../../kernel/fd-table.ts';
 import type { HeldCwd } from '../../kernel/held-cwd.ts';
 import type { FdInfo } from '../../kernel/process.ts';
-import { KERNEL_SIGINFO, SIG, type SigInfo } from '../../kernel/signals.ts';
+import { KERNEL_SIGINFO, kernelSignalWord, SIG, type SigInfo } from '../../kernel/signals.ts';
 import type { SpawnAttributes, SpawnDirectory } from '../../kernel/spawn-setup.ts';
 import type {
   DirectoryRoute,
@@ -1269,7 +1269,8 @@ export class WasiHost {
       sigmask_set: (how: number, lo: number, hi: number, old: number) => {
         if (!this.sigmask) return E.NOSYS;
         if (how === SIG_UNBLOCK || how === SIG_SETMASK) {
-          this.signals?.unblocking(how === SIG_UNBLOCK ? lo << 1 : ~(lo << 1));
+          const bits = kernelSignalWord(lo);
+          this.signals?.unblocking(how === SIG_UNBLOCK ? bits : ~bits);
         }
         return this.sigmask.set(how, lo, hi, (oldLo, oldHi) => {
           if (old === 0) return;

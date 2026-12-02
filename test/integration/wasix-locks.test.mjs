@@ -4,6 +4,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { setTestSyscallHook } from '../../dist/testing.js';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 
@@ -15,7 +16,7 @@ async function installDir(kernel, dir, at) {
   }
 }
 
-async function booted(t) {
+async function lockKernel(t) {
   const kernel = await createNodeKernel({ users: 'enforce' });
   t.after(() => kernel.terminate());
   for (const name of ['wasm-bash', 'wasm-coreutils', 'wasm-sqlite3']) {
@@ -30,6 +31,11 @@ async function booted(t) {
     fileURLToPath(new URL('fixtures/wlocktest/', import.meta.url)),
     '/node_modules/wlocktest'
   );
+  return kernel;
+}
+
+async function booted(t) {
+  const kernel = await lockKernel(t);
   return async (script) => {
     const r = await kernel.run(['bash', '-c', script], { cwd: '/tmp' });
     assert.equal(r.stderr.replace(/^.*database is locked.*\n/m, ''), '', script);
@@ -90,16 +96,55 @@ test('a WASIX write lock keeps an Emscripten sqlite3 writer out, and an Emscript
   );
 });
 
-test('F_SETLKW waits for the holder to exit, and a signal with a handler ends the wait with EINTR (#722)', async (t) => {
-  const sh = await booted(t);
-  const waited = await sh(
-    'touch f; wlocktest open 0 rw f set 0 w 0 0 0 touch r await g & wlocktest await r open 0 rw f setw 0 w 0 0 0 & sleep 0.3; echo released; touch g; wait'
-  );
-  assert.equal(waited.stdout, 'set ok\nreleased\nsetw ok\n');
-  const interrupted = await sh(
-    'rm -f r g; wlocktest open 0 rw f set 0 w 0 0 0 touch r await g & wlocktest await r trap open 0 rw f setw 0 w 0 0 0 & b=$!; sleep 0.3; kill -USR1 $b; wait $b; touch g; wait'
-  );
-  assert.equal(interrupted.stdout, 'set ok\nsetw EINTR\n');
+async function contended(t, trap = false) {
+  const kernel = await lockKernel(t);
+  const blocked = Promise.withResolvers();
+  setTestSyscallHook(({ pid, op, onBlock }) => {
+    if (op === 'lk-set') onBlock(() => blocked.resolve(pid));
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  const run = (steps) => kernel.run(['wlocktest', ...steps.split(' ')], { cwd: '/tmp' });
+  const holder = run('open 0 rw f set 0 w 0 0 0 touch held await release');
+  const waiter = run(`await held ${trap ? 'trap ' : ''}open 0 rw f setw 0 w 0 0 0`);
+  const early = (name, result) =>
+    assert.fail(name + ' exited before lock contention: ' + JSON.stringify(result));
+  const pid = await Promise.race([
+    blocked.promise,
+    holder.then((r) => early('holder', r)),
+    waiter.then((r) => early('waiter', r)),
+  ]);
+  return {
+    kernel,
+    holder,
+    waiter,
+    pid,
+    release: () => kernel.writeFile('/tmp/release', ''),
+  };
+}
+
+const ok = (stdout) => ({ status: 0, stdout, stderr: '' });
+
+test('F_SETLKW acquires the lock after its holder exits (#722)', { timeout: 60_000 }, async (t) => {
+  const { holder, waiter, release } = await contended(t);
+  await release();
+  assert.deepEqual(await holder, ok('set ok\n'));
+  assert.deepEqual(await waiter, ok('setw ok\n'));
+});
+
+test('a handled SIGUSR1 interrupts a contended F_SETLKW with EINTR (#722, #2082)', {
+  timeout: 60_000,
+}, async (t) => {
+  const { kernel, pid, holder, waiter, release } = await contended(t, true);
+  try {
+    assert.deepEqual(
+      await kernel.run(['bash', '-c', 'kill -USR1 "$1"', 'sh', String(pid)]),
+      ok('')
+    );
+    assert.deepEqual(await waiter, ok('setw EINTR\n'));
+  } finally {
+    await release();
+  }
+  assert.deepEqual(await holder, ok('set ok\n'));
 });
 
 test('F_SETLKW that would close a cycle is EDEADLK, and the other waiter gets the lock once that process exits (#722)', async (t) => {

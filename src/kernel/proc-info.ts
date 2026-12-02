@@ -26,6 +26,7 @@ export interface ProcessInfo {
   sigIgn?: number;
   sigCgt?: number;
   sigBlk?: number;
+  sigBlkHi?: number;
   tag?: string;
   tags?: string[];
 }

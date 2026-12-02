@@ -220,7 +220,7 @@ export class FileBuffer {
     if (this.maxFile !== undefined && end > this.maxFile) throw new WasiError('EFBIG');
   }
 
-  pwrite(bytes: Uint8Array, at: number): number {
+  pwrite(bytes: Uint8Array, at: number, readable = true): number {
     this.live();
     if (bytes.length === 0) return 0;
     const end = at + bytes.length;
@@ -234,7 +234,7 @@ export class FileBuffer {
     }
     this.dirty = true;
     if (this.ranged) {
-      this.ranged.write(at, bytes);
+      this.ranged.write(at, bytes, readable);
       return bytes.length;
     }
     this.load();
@@ -300,10 +300,6 @@ export class FileBuffer {
     return this.orphaned;
   }
 
-  isDirty(): boolean {
-    return this.dirty;
-  }
-
   contents(): Uint8Array {
     this.live();
     if (this.ranged) return this.ranged.read(0, this.ranged.size());
@@ -331,7 +327,6 @@ export class FileBuffer {
 }
 
 export class LocalFile {
-  pathOnly = false;
   offset = 0;
   refs = 1;
   ino: number | undefined;
@@ -366,7 +361,7 @@ export class LocalFile {
   }
 
   pwrite(bytes: Uint8Array, at: number): number {
-    return this.buffer.pwrite(bytes, at);
+    return this.buffer.pwrite(bytes, at, this.readable);
   }
 
   write(bytes: Uint8Array): number {
@@ -379,7 +374,7 @@ export class LocalFile {
       }
     }
     if (this.append) this.offset = this.buffer.size();
-    const n = this.buffer.pwrite(bytes, this.offset);
+    const n = this.buffer.pwrite(bytes, this.offset, this.readable);
     this.offset += n;
     return n;
   }
@@ -408,6 +403,7 @@ export type WasiEntry =
       append: boolean;
       path?: string;
       ino?: number;
+      pathOnly?: true;
     }
   | { type: 'file'; file: LocalFile }
   | {
@@ -416,6 +412,7 @@ export type WasiEntry =
       held?: true;
       heldId?: string;
       detached?: SyncFsBridgeStat;
+      pathOnly?: true;
 
       preopen?: string;
       rootId?: string;

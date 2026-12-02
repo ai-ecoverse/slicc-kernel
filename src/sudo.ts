@@ -40,6 +40,8 @@ const USAGE = [
   '       sudo -l [-kn]',
   '       sudo [-kn] [-u user] [--] command [args...]',
 ].join('\n');
+const SCRIPT_HELP =
+  'A user-writable interpreted script runs from /dev/fd/N under sudo. Its $0 is /dev/fd/N, so dirname "$0" does not locate the script directory. A bash script cannot run exec "$0" directly; use bash "$0" to read the snapshot again. Root-only scripts keep their paths.';
 const DONE = { done: true } as const;
 const NOT_STAMPED =
   "sudo: approved, but the approver didn't say a person decided, so no timestamp was recorded";
@@ -928,11 +930,7 @@ export class Sudo {
 
   async request(caller: SudoCaller, call: SudoCall, signal: AbortSignal): Promise<SudoResult> {
     if (call.args.length === 1 && (call.args[0] === '--help' || call.args[0] === '-h'))
-      return {
-        list:
-          USAGE +
-          '\n\nA user-writable interpreted script runs from /dev/fd/N under sudo. Its $0 is /dev/fd/N, so dirname "$0" does not locate the script directory. Root-only scripts keep their paths.\n',
-      };
+      return { list: this.o.mode === 'enforce' ? `${USAGE}\n\n${SCRIPT_HELP}\n` : `${USAGE}\n` };
     const parsed = parseArgs(call.args);
     if (typeof parsed === 'string') return failed('EINVAL', parsed);
     if (this.o.mode !== 'enforce') {
