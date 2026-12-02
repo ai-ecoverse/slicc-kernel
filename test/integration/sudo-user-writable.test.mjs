@@ -5,6 +5,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { MemoryMeta } from '../../src/fs/meta.ts';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 const SCRIPT = '#!/bin/bash\nid -u\n';
@@ -24,10 +25,11 @@ async function install(kernel, name) {
   }
 }
 
-async function boot(t, approve = () => 'deny') {
+async function boot(t, approve = () => 'deny', options = {}) {
   const asked = [];
   const box = { approve };
   const kernel = await createNodeKernel({
+    ...options,
     users: 'enforce',
     approve: (req) => {
       asked.push(req);
@@ -77,7 +79,7 @@ test('a user-owned script replaced between the approval and the start is refused
     const r = await cone('sudo ./t.sh');
     assert.deepEqual(
       [r.status, r.stdout, r.stderr],
-      [1, '', 'sudo: /home/cone/t.sh changed since it was approved\n'],
+      [1, '', 'sudo: ./t.sh changed since it was approved\n'],
       answer
     );
   }
@@ -380,7 +382,7 @@ test('a sudo approval keeps the script and interpreter routes distinct even when
   assert.deepEqual(refused, {
     status: 1,
     stdout: '',
-    stderr: `sudo: ${base}/source changed since it was approved\n`,
+    stderr: 'sudo: ./run changed since it was approved\n',
   });
 });
 
@@ -414,7 +416,7 @@ test('sudoRun and a recorded approval reject exchanged backing paths even when b
   const late = await cone(`sudo -u cone ${path}`);
   assert.equal(hold.reached(), true);
   assert.deepEqual([late.status, late.stdout], [1, '']);
-  assert.match(late.stderr, /^sudo: \/opt\/store\/[ab]\.json changed since it was approved\n$/);
+  assert.equal(late.stderr, `sudo: ${path} changed since it was approved\n`);
   await links(files);
   box.approve = () => 'always';
   const run = () => cone(`sudo -u cone -n ${path}`);
@@ -465,7 +467,7 @@ test('sudo plans and hashes the physical interpreter when a linked directory com
     assert.deepEqual(refused, {
       status: 1,
       stdout: '',
-      stderr: `sudo: ${physical} changed since it was approved\n`,
+      stderr: `sudo: ${input} changed since it was approved\n`,
     });
     await kernel.writeFile(physical, bytes);
   }
@@ -512,7 +514,7 @@ test('sudo does not offer a digest for a route that becomes unwalkable before bi
   assert.deepEqual(changed, {
     status: 1,
     stdout: '',
-    stderr: 'sudo: /opt/probe changed since it was approved\n',
+    stderr: `sudo: ${script} changed since it was approved\n`,
   });
 });
 
@@ -563,10 +565,7 @@ test('a directory link on the approved interpreter path, repointed at another ro
   await link('/opt/a');
   assert.deepEqual(await cone('sudo ./t.sh'), { status: 0, stdout: '0\n', stderr: '' });
   const hold = onRead(await fileHandle(kernel, '/opt/a/echo.wasm'), () => link('/opt/b'));
-  for (const [nth, named] of [
-    [1, '/opt/a/echo'],
-    [2, '/opt/b/echo'],
-  ]) {
+  for (const nth of [1, 2]) {
     await link('/opt/a');
     box.approve = () => {
       hold.arm(nth);
@@ -575,11 +574,55 @@ test('a directory link on the approved interpreter path, repointed at another ro
     const r = await cone('sudo ./t.sh');
     assert.equal(hold.reached(), true, `read ${nth}`);
     assert.deepEqual([r.status, r.stdout], [1, ''], `read ${nth}`);
-    assert.match(
-      r.stderr,
-      new RegExp(`^sudo: ${named}(\\.wasm)? changed since it was approved\n$`)
-    );
+    assert.equal(r.stderr, 'sudo: ./t.sh changed since it was approved\n');
   }
+});
+
+test('a lost command alias and a lost physical file both report the supplied name at start', async (t) => {
+  const { kernel, root, cone, policy, box, asked } = await boot(t);
+  await policy('cone (cone) Cmnd *');
+  const physical = '/opt/probe';
+  for (const removed of ['alias', physical]) {
+    await kernel.writeFile(physical, '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+    assert.equal((await cone('ln -sfn /opt/probe alias')).status, 0);
+    box.approve = async () => {
+      assert.equal(
+        (await root(`rm ${removed === 'alias' ? '/home/cone/alias' : physical}`)).status,
+        0
+      );
+      return 'once';
+    };
+    const result = await cone('sudo -u cone ./alias');
+    assert.equal(asked.at(-1).path, physical);
+    assert.deepEqual(result, {
+      status: 1,
+      stdout: '',
+      stderr: 'sudo: ./alias changed since it was approved\n',
+    });
+  }
+});
+
+test('an I/O error while searching an approved command route is not a changed approval', async (t) => {
+  const meta = new MemoryMeta();
+  const { kernel, root, cone, policy, box } = await boot(t, undefined, { meta });
+  await policy('cone (cone) Cmnd *');
+  await kernel.writeFile('/opt/check/probe', '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+  assert.equal((await root('mkdir /opt/check/step')).status, 0);
+  const get = meta.get.bind(meta);
+  let failed = false;
+  box.approve = () => {
+    meta.get = async (paths) => {
+      if (paths.includes('/opt/check/step')) {
+        failed = true;
+        throw Object.assign(new Error('metadata unavailable'), { code: 'EIO' });
+      }
+      return get(paths);
+    };
+    return 'once';
+  };
+  const result = await cone('sudo -u cone /opt/check/step/../probe');
+  assert.equal(failed, true);
+  assert.deepEqual(result, { status: 1, stdout: '', stderr: 'sudo: EIO\n' });
 });
 
 test('sudo checks directory search permission as the target before asking about a named command', async (t) => {

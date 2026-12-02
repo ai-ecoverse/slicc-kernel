@@ -139,6 +139,20 @@ test('policy matches the resolved command but a refusal names only the supplied 
   assert.equal(asked.length, 0);
 });
 
+test('a caller with no sudoers rules receives the same refusal before command lookup', async (t) => {
+  const { kernel, asked } = await boot(t);
+  await kernel.users.add({ name: 'guest' });
+  for (const word of ['true', 'no-such-command']) {
+    const result = await kernel.run(['sudo', word], { cwd: '/home/guest', user: 'guest' });
+    assert.deepEqual(result, {
+      status: 1,
+      stdout: '',
+      stderr: `sudo: guest is not allowed to run ${word} as root\n`,
+    });
+  }
+  assert.deepEqual(asked, []);
+});
+
 test('the path is matched exactly, as resolved, and not as a pattern', async (t) => {
   const { policy, sudo } = await boot(t);
   await policy('NOPASSWD cone Cmnd /usr/bin/printf');

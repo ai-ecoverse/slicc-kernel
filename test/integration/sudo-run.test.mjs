@@ -211,11 +211,7 @@ test('a command that now resolves elsewhere or changed, a directory that moved o
     { path: '/home/cone/a.sh', sha256: sha('#!/bin/bash\necho a\n') },
   ]);
   await write('/home/cone/a.sh', '#!/bin/bash\necho swapped\n');
-  await refused(
-    client.sudoRun(script),
-    'EPERM',
-    'sudo: /home/cone/a.sh changed since it was requested'
-  );
+  await refused(client.sudoRun(script), 'EPERM', 'sudo: ./a.sh changed since it was requested');
   const inWork = await ask('sudo true', { cwd: '/home/cone/work' });
   await cone('chmod 0 work');
   await refused(
