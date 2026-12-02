@@ -210,7 +210,8 @@ function fcntl(ctx: EmContext, fd: number, cmd: number, varargs: number): number
 
 function pollMask(ctx: EmContext, fd: number): number {
   const e = ctx.host.fds.find(fd);
-  if (!e) return POLLNVAL;
+  if (fd < 0) return 0;
+  if (!e || pathOnly(ctx, fd)) return POLLNVAL;
   if (e.type !== 'kernel') return POLLIN | POLLOUT;
   const state = ctx.sys.poll(fd);
   let mask = 0;
@@ -285,21 +286,26 @@ function blockingPoll(ctx: EmContext, ptr: number, n: number, timeoutMs: number)
   const IN = POLLIN | POLLRDNORM;
   const OUT = POLLOUT | POLLWRNORM;
   const v = () => ctx.mem.view();
+  const invalid = new Set<number>();
   const read: number[] = [];
   const write: number[] = [];
   for (let i = 0; i < n; i++) {
     const fd = v().getInt32(ptr + i * 8, true);
     const events = v().getInt16(ptr + i * 8 + 4, true);
     if (fd < 0) continue;
+    if (!ctx.host.fds.find(fd) || pathOnly(ctx, fd)) {
+      invalid.add(fd);
+      continue;
+    }
     if (events & IN) read.push(fd);
     if (events & OUT) write.push(fd);
   }
-  const ready = select(ctx, read, write, timeoutMs);
+  const ready = select(ctx, read, write, invalid.size ? 0 : timeoutMs);
   let count = 0;
   for (let i = 0; i < n; i++) {
     const fd = v().getInt32(ptr + i * 8, true);
     const events = v().getInt16(ptr + i * 8 + 4, true);
-    let revents = 0;
+    let revents = invalid.has(fd) ? POLLNVAL : 0;
     if (fd >= 0 && ready.read.includes(fd)) revents |= events & IN;
     if (fd >= 0 && ready.write.includes(fd)) revents |= events & OUT;
     v().setInt16(ptr + i * 8 + 6, revents, true);
@@ -350,7 +356,7 @@ export function fdImports(ctx: EmContext): WebAssembly.ModuleImports {
         const at = ptr + 8 * i;
         const fd = v().getInt32(at, true);
         const events = v().getInt16(at + 4, true);
-        const flags = pollMask(ctx, fd) & (events | POLLERR | POLLHUP);
+        const flags = pollMask(ctx, fd) & (events | POLLERR | POLLHUP | POLLNVAL);
         if (flags) count++;
         v().setInt16(at + 6, flags, true);
       }

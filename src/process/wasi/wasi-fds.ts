@@ -53,7 +53,15 @@ export const O_APPEND = 0o2000;
 
 export type WasiForkFd =
   | { fd: number; type: 'kernel'; nonblock: boolean; append: boolean; pathOnly?: true }
-  | { fd: number; type: 'dir'; path: string; preopen?: string; rootId?: string; twin?: number }
+  | {
+      fd: number;
+      type: 'dir';
+      path: string;
+      preopen?: string;
+      rootId?: string;
+      twin?: number;
+      pathOnly?: true;
+    }
   | { fd: number; type: 'device'; device: Device; access?: DeviceAccess };
 
 function stdioAlias(path: string): number | undefined {
@@ -94,6 +102,7 @@ export class WasiFds {
   private readonly buffers = new Map<string, FileBuffer>();
 
   private readonly reported = new WeakSet<FileBuffer>();
+  private readonly readers = new WeakSet<FileBuffer>();
 
   private readonly byId = new Map<string, FileBuffer>();
 
@@ -172,7 +181,11 @@ export class WasiFds {
         this.kernel.sys.close(fd);
       }
       if (dir !== undefined) {
-        this.table.set(at, { type: 'dir', path: dir });
+        this.table.set(at, {
+          type: 'dir',
+          path: dir,
+          ...(((flags ?? 0) & 0o10000000) !== 0 && { pathOnly: true as const }),
+        });
         continue;
       }
       if (device) {
@@ -561,12 +574,7 @@ export class WasiFds {
         ino: this.inoOf(e.file.path),
       });
     }
-    for (const file of promoted.keys()) {
-      if (--file.buffer.opens <= 0) {
-        this.forget(file.buffer);
-        this.letGo(file.buffer);
-      }
-    }
+    for (const file of promoted.keys()) this.drop(file);
   }
 
   snapshot(): WasiForkFd[] {
@@ -685,13 +693,15 @@ export class WasiFds {
       this.reported.delete(buffer);
     } catch (err) {
       this.reported.add(buffer);
-      this.drop(buffer);
+      this.drop(e.file);
       throw err;
     }
-    this.drop(buffer);
+    this.drop(e.file);
   }
 
-  private drop(buffer: FileBuffer): void {
+  private drop(file: LocalFile): void {
+    const { buffer, readHold } = file;
+    if (readHold !== undefined) this.fs.hold?.(buffer.path, false, true, readHold);
     if (--buffer.opens > 0) return;
     this.forget(buffer);
     this.letGo(buffer);
@@ -1224,8 +1234,14 @@ export class WasiFds {
     if (s?.isSocket) throw new WasiError('ENXIO');
     this.followRenames();
     const buffer = !created && (this.buffers.get(path) ?? this.sharing(path, s));
-    if (buffer && !this.otherFile(buffer, s)) this.promoteFiles(buffer);
     const access = openAccess(s, oflags, rights);
+    if (buffer && !this.otherFile(buffer, s)) {
+      if (!this.shared && !access.writable && oflags === 0 && this.readers.has(buffer)) {
+        const reader = this.anotherReader(path, buffer, s, fdflags);
+        if (reader !== undefined) return reader;
+      }
+      this.promoteFiles(buffer);
+    }
     const openingWrite = (oflags & (OFLAGS.TRUNC | OFLAGS.CREAT)) !== 0;
     const empty = !s || created || (oflags & OFLAGS.TRUNC) !== 0;
     if (
@@ -1240,6 +1256,47 @@ export class WasiFds {
       type: 'file',
       file: this.file(path, s, oflags, rights, fdflags, mode, created),
     });
+  }
+
+  detachedReader(source: LocalFile, nonblock: boolean, append: boolean): number {
+    if (!source.readable || !source.buffer.isOrphan()) throw new WasiError('EACCES');
+    const file = new LocalFile(source.buffer, true, false, append);
+    file.ino = source.ino;
+    file.nonblock = nonblock;
+    const fd = this.install({ type: 'file', file });
+    source.buffer.opens++;
+    return fd;
+  }
+
+  private anotherReader(
+    path: string,
+    buffer: FileBuffer,
+    st: SyncFsBridgeStat | undefined,
+    fdflags: number
+  ): number | undefined {
+    if (!st || buffer.handle === undefined || buffer.handle < 0) return undefined;
+    const hold = this.fs.hold?.(path, true, true, undefined, HOLD_READ, {
+      gen: st.gen,
+      ...(this.nofollow && { nofollow: true }),
+      ...(st.ino !== undefined && { ino: st.ino }),
+    });
+    if (hold === undefined) return undefined;
+    if (this.fs.kept?.(buffer.handle)) {
+      this.fs.hold?.(path, false, true, hold);
+      return undefined;
+    }
+    const file = new LocalFile(buffer, true, false, (fdflags & FDFLAGS.APPEND) !== 0);
+    file.nonblock = (fdflags & FDFLAGS.NONBLOCK) !== 0;
+    file.readHold = hold;
+    file.ino = st.ino;
+    try {
+      const fd = this.install({ type: 'file', file });
+      buffer.opens++;
+      return fd;
+    } catch (err) {
+      this.fs.hold?.(path, false, true, hold);
+      throw err;
+    }
   }
 
   private kernelHolds(path: string, st: SyncFsBridgeStat | undefined): boolean {
@@ -1280,6 +1337,7 @@ export class WasiFds {
     const { readable, writable } = openAccess(existing, oflags, rights);
     const buffer = this.freshBuffer(path, existing, oflags, wantOf(oflags, rights), mode, created);
     buffer.opens++;
+    if (!writable) this.readers.add(buffer);
     const file = new LocalFile(buffer, readable, writable, (fdflags & FDFLAGS.APPEND) !== 0);
     file.nonblock = (fdflags & FDFLAGS.NONBLOCK) !== 0;
     file.ino = existing?.ino;
@@ -1571,7 +1629,8 @@ function fileFlags(readable: boolean, writable: boolean, append: boolean): numbe
 }
 
 function promoteRequest(fd: number, f: LocalFile): Extract<WasmSyscall, { op: 'fd-promote' }> {
-  const orphan = f.buffer.isOrphan() || (f.buffer.handle ?? 0) < 0;
+  const handle = f.readHold ?? f.buffer.handle;
+  const orphan = f.buffer.isOrphan() || (handle ?? 0) < 0;
   if (!orphan) f.buffer.flush();
   return {
     op: 'fd-promote',
@@ -1584,7 +1643,7 @@ function promoteRequest(fd: number, f: LocalFile): Extract<WasmSyscall, { op: 'f
       ? { pin: { version: f.buffer.pin, size: f.buffer.size() } }
       : {}),
 
-    ...(!orphan && f.buffer.handle !== undefined ? { handle: f.buffer.handle } : {}),
-    ...(f.buffer.handle !== undefined && f.ino !== undefined ? { ino: f.ino } : {}),
+    ...(!orphan && handle !== undefined ? { handle } : {}),
+    ...(handle !== undefined && f.ino !== undefined ? { ino: f.ino } : {}),
   };
 }
