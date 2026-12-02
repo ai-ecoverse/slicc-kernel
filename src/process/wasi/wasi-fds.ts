@@ -1,5 +1,5 @@
 import { renameWait } from '../../fs/changes.ts';
-import { detachedInode, reopenError } from '../../fs/detached-inode.ts';
+import { detachedInode } from '../../fs/detached-inode.ts';
 import { heldDirectoryPath } from '../../fs/dev-removal.ts';
 import { linkedWatch } from '../../fs/ranged.ts';
 import { parentOf } from '../../fs/walk.ts';
@@ -15,6 +15,7 @@ import {
 import type { HeldCwd, HeldCwdReply } from '../../kernel/held-cwd.ts';
 import type { FdInfo, WasmSyscall } from '../../kernel/process.ts';
 import {
+  checkDetachedAccess,
   HOLD_CREATED,
   HOLD_READ,
   HOLD_WRITE,
@@ -1279,9 +1280,14 @@ export class WasiFds {
   }
 
   detachedFile(source: LocalFile, flags: number): number {
-    const cred = this.fs.owners ? (this.kernel.call({ op: 'proc-cred' }) as Cred) : undefined;
-    const error = reopenError(detachedInode(source.buffer.bound), flags, cred);
-    if (error) throw new WasiError(error);
+    checkDetachedAccess(
+      this.fs,
+      source.path,
+      detachedInode(source.buffer.bound),
+      'open',
+      flags,
+      () => this.kernel.call({ op: 'proc-cred' }) as Cred
+    );
     if (flags & 0o1000) source.buffer.truncate(0);
     const access = flags & 3;
     const file = new LocalFile(

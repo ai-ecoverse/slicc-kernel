@@ -120,6 +120,78 @@ test('a pipe inherited across sudo remains readable but cannot be reopened by an
   assert.equal(got.status, 0, got.stderr);
 });
 
+const reportPath = '/tmp/report-inode';
+const localPython = `import errno, os, sys
+p = "/tmp/report-inode"
+f = os.open(p, os.O_RDONLY)
+os.unlink(p)
+with open(p,"wb") as new: new.write(b"new")
+os.chmod(p,0o666)
+os.setuid(int(sys.argv[1]))
+try: r = os.open("/proc/self/fd/%d" % f, os.O_RDONLY)
+except OSError as e:
+    assert e.errno == errno.EACCES
+    print("denied")
+else:
+    assert os.read(r,3) == b"old"
+    print("old contents ok")
+    os.close(r)
+os.close(f)`;
+
+for (const [name, options] of [
+  ['glue', {}],
+  ['kernel', { emscripten: 'kernel' }],
+  ['JSPI', { emscripten: 'kernel', blocking: 'async' }],
+  ['WASI', {}],
+]) {
+  for (const users of ['report', 'enforce']) {
+    test(`local detached inode DAC in ${name} honors ${users}`, {
+      timeout: 60000,
+      skip: !!options.blocking && typeof WebAssembly.Suspending !== 'function',
+    }, async (t) => {
+      const denials = [];
+      const kernel = await createNodeKernel({
+        users,
+        ...options,
+        onDenial: (d) => denials.push(d),
+      });
+      t.after(() => kernel.terminate());
+      const { uid } = await kernel.users.add({ name: 'cone' });
+      await kernel.writeFile(reportPath, 'old', { mode: 0o600 });
+      const glue = name === 'glue';
+      if (name === 'WASI') await install(kernel, 'wasix-python');
+      else
+        for (const f of ['package.json', 'bin/pathfd', 'bin/pathfd.wasm'])
+          await kernel.writeFile(
+            '/node_modules/pathfd/' + f,
+            await readFile(new URL('fixtures/pathfd/' + f, import.meta.url))
+          );
+      let pid;
+      const argv =
+        name === 'WASI'
+          ? ['python3', '-c', localPython, String(uid)]
+          : ['pathfd', 'report-reopen', String(uid), glue ? '1' : '0'];
+      const result = await kernel.run(argv, {
+        onStarted: (n) => {
+          pid = n;
+        },
+      });
+      const report = users === 'report';
+      const rows = [
+        report ? 'old contents ok' : 'denied',
+        ...(glue ? [report ? 'chmod allowed' : 'chmod denied'] : []),
+      ];
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+      assert.deepEqual(result.stdout.trim().split('\n'), rows, result.stderr);
+      assert.deepEqual(
+        denials.filter((d) => d.path === reportPath).map((d) => [d.pid, d.uid, d.op, d.errno]),
+        [[pid, uid, 'open', 'EACCES'], ...(glue ? [[pid, uid, 'fchmod', 'EPERM']] : [])]
+      );
+      assert.equal(new TextDecoder().decode(await kernel.readFile(reportPath)), 'new');
+    });
+  }
+}
+
 const handoff = `import os, sys
 p = "/tmp/unlinked-stdin"
 f = os.open(p, os.O_RDONLY)
@@ -128,10 +200,13 @@ with open(p, "wb") as new: new.write(b"replacement")
 os.chmod(p, 0o666)
 os.dup2(f, 0)
 os.close(f)
+if sys.argv[-1] == "drop":
+    os.setuid(int(sys.argv[1]))
+    os.execv("/usr/bin/heldstdin", ["heldstdin", *sys.argv[1:3]])
 os.execv("/usr/bin/sudo", ["sudo", "-u", "cone", "heldstdin", *sys.argv[1:]])`;
 const childOpen = `export default async function main(ctx) {
   const [uid, access] = ctx.argv.slice(1);
-  if (ctx.sync.cred().euid !== Number(uid)) throw Error("sudo did not change user");
+  if (ctx.sync.cred().euid !== Number(uid)) throw Error("unexpected effective user");
   const alias = "/proc/self/fd/0";
   const held = await ctx.fs.readlink("/dev/fd/0");
   const links = (await ctx.fs.stat("/dev/fd/0")).nlink;
@@ -179,6 +254,28 @@ for (const [mode, write, expected] of [
     );
   });
 }
+
+test('a promoted orphan in report mode allows a denied read and reports only the held inode', {
+  timeout: 60000,
+}, async (t) => {
+  const denials = [];
+  const kernel = await createNodeKernel({ users: 'report', onDenial: (d) => denials.push(d) });
+  t.after(() => kernel.terminate());
+  await kernel.writeFile('/tmp/unlinked-stdin', 'old', { mode: 0o600 });
+  const { uid } = await kernel.users.add({ name: 'cone' });
+  await install(kernel, 'wasix-python');
+  await kernel.writeFile(
+    '/node_modules/heldstdin/package.json',
+    JSON.stringify({ slicc: { commands: { heldstdin: { abi: 'js', module: 'probe.mjs' } } } })
+  );
+  await kernel.writeFile('/node_modules/heldstdin/probe.mjs', childOpen);
+  const run = await kernel.run(['python3', '-c', handoff, String(uid), 'read', 'drop']);
+  assert.deepEqual(run, { status: 0, stdout: 'old', stderr: '' });
+  assert.deepEqual(
+    denials.filter((d) => d.path === '/tmp/unlinked-stdin').map((d) => [d.uid, d.op, d.errno]),
+    [[uid, 'open', 'EACCES']]
+  );
+});
 
 const privateStdin =
   'umask 077; printf xyz >/tmp/held; exec 0</tmp/held; rm /tmp/held; printf replacement >/tmp/held; chmod 666 /tmp/held; exec sudo -u cone "$@"';

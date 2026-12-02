@@ -18,6 +18,7 @@ import {
   retimable,
   writable,
 } from '../fs/dac.ts';
+import { detachedError } from '../fs/detached-inode.ts';
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { chownAs, ownerOf } from '../fs/owners.ts';
 import { checkPathAccess } from '../fs/path-access.ts';
@@ -624,6 +625,13 @@ async function resizeAccess(entry: SyncFsTokenEntry, path: string, handle: numbe
 
 async function accessOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
   const g = guardOf(entry);
+  if (req.detached) {
+    const { inode, op } = req.detached;
+    const error = detachedError(inode, req.mode ?? 0, op, g?.cred);
+    if (error === 'EROFS') throw syncError(error, path);
+    if (error && g) deny(g, op, path, error);
+    return done;
+  }
   if (req.accessPath !== undefined) {
     return json(
       g

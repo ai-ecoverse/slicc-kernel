@@ -269,7 +269,7 @@ interface BridgeOptions {
 }
 
 function routed(req: FsRequest, opts: BridgeOptions): FsRequest {
-  if (req.handle !== undefined) return req;
+  if (req.handle !== undefined || req.detached) return req;
   return {
     ...req,
     ...(opts.directory && { directory: opts.directory }),
@@ -297,8 +297,11 @@ function directoryViews(
 function accessMethods(
   run: (req: FsRequest, label: string) => unknown,
   json: (req: FsRequest, label: string) => unknown
-): Pick<SyncFsPosixBridge, 'checkPath' | 'access'> {
+): Pick<SyncFsPosixBridge, 'checkPath' | 'access' | 'detachedAccess'> {
   return {
+    detachedAccess: (path, inode, op, flags) => {
+      run({ op: 'access', path, detached: { inode, op }, mode: flags }, path);
+    },
     checkPath: (raw, dir, mode, effective, nofollow) => {
       const reply = json(
         { op: 'access', path: dir, accessPath: raw, mode, effective, nofollow },

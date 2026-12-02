@@ -18,7 +18,11 @@ int __syscall_getdents64(int fd, void *buffer, size_t count);
 int __syscall_fdatasync(int fd);
 
 EM_JS(int, slicc_setcred_js, (int ruid, int euid, int suid, int rgid, int egid, int sgid), {
-  return -63;
+  const ids = {ruid,euid,suid,rgid,egid,sgid};
+  const change = {};
+  for (const key in ids) if (ids[key] !== -1) change[key] = ids[key] >>> 0;
+  const result = Module.sliccKernel.setcred(change);
+  return typeof result === "number" ? result : 0;
 });
 
 static int failures;
@@ -232,6 +236,28 @@ static void deleted_modes(void) {
   row("denial unchanged",pread(seed,data,4,0)==4 && !memcmp(data,"data",4)); close(seed);
 }
 
+static void report_reopen(int uid, int change_mode) {
+  const char *path = "/tmp/report-inode";
+  int held = open(path, O_RDONLY);
+  if (held < 0 || unlink(path)) { row("unlink", 0); return; }
+  int replacement = open(path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+  if (replacement < 0 || write(replacement, "new", 3) != 3 || close(replacement) || chmod(path, 0666)) { row("replace", 0); return; }
+  if (slicc_setcred_js(uid, uid, uid, -1, -1, -1)) { row("credentials", 0); return; }
+  char alias[48], bytes[4] = {0};
+  snprintf(alias, sizeof alias, "/proc/self/fd/%d", held);
+  int fd = open(alias, O_RDONLY);
+  if (fd < 0) puts(errno == EACCES ? "denied" : "unexpected errno");
+  else {
+    row("old contents", read(fd, bytes, 3) == 3 && !memcmp(bytes,"old",3));
+    close(fd);
+  }
+  if (change_mode) {
+    int r = fchmod(held, 0644);
+    puts(!r ? "chmod allowed" : errno == EPERM ? "chmod denied" : "unexpected chmod errno");
+  }
+  close(held);
+}
+
 static void inherited_private(void) {
   char c;
   row("inherited read", read(STDIN_FILENO, &c, 1) == 1 && c == 'x');
@@ -312,6 +338,7 @@ int main(int argc, char **argv) {
   else if (!strcmp(argv[1], "deleted")) deleted();
   else if (!strcmp(argv[1], "deleted-modes")) deleted_modes();
   else if (!strcmp(argv[1], "inherited-private")) inherited_private();
+  else if (!strcmp(argv[1], "report-reopen") && argc == 4) report_reopen(atoi(argv[2]), atoi(argv[3]));
   else if (!strcmp(argv[1], "dropped-private") && argc == 3) {
     uid_t uid = (uid_t)atoi(argv[2]);
     int fd = open("/tmp/private-inode", O_RDONLY);
