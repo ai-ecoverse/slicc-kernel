@@ -13,6 +13,17 @@ static void result(const char *label, int rc) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "removed-cwd")) {
+    struct stat st;
+    int fd = open("/tmp", O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return 1;
+    alarm(0);
+    result("create", mkdir("child", 0700));
+    result("stat", stat("marker", &st));
+    result("absolute", stat("/tmp", &st));
+    result("dirfd", fstatat(fd, ".", &st, 0));
+    return close(fd);
+  }
   if (argc == 3) {
     int dir = open(argv[1], O_RDONLY | O_DIRECTORY);
     if (dir < 0) return 1;

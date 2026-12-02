@@ -4,6 +4,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { setTestSyscallHook } from '../../dist/testing.js';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 
@@ -106,16 +107,20 @@ async function run(t, options, user) {
 
 const fixture = new URL('fixtures/slashcalls/', import.meta.url);
 
-async function slashcalls(t, options) {
-  const kernel = await createNodeKernel(options);
-  t.after(() => kernel.terminate());
-  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+async function installProbe(kernel) {
   for (const file of ['package.json', 'bin/slashcalls', 'bin/slashcalls.wasm']) {
     await kernel.writeFile(
       `/node_modules/slashcalls/${file}`,
       await readFile(new URL(file, fixture))
     );
   }
+}
+
+async function slashcalls(t, options) {
+  const kernel = await createNodeKernel(options);
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  await installProbe(kernel);
   const setup = await kernel.run(
     ['bash', '-c', 'mkdir dir && echo x > file && ln -s file/../dir badwalk'],
     { cwd: '/tmp' }
@@ -134,6 +139,56 @@ for (const [where, options] of [
   ['the kernel runs itself', { emscripten: 'kernel' }],
   ['on the async (JSPI) host', { emscripten: 'kernel', blocking: 'async' }],
 ]) {
+  test(`a removed cwd refuses relative entry operations ${where}, including for a second user`, {
+    timeout: 60000,
+    skip: options.blocking && !JSPI,
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce', ...options });
+    t.after(() => kernel.terminate());
+    await kernel.users.add({ name: 'cone' });
+    await install(kernel, 'wasm-coreutils');
+    await installProbe(kernel);
+    const cwd = '/tmp/held';
+    assert.equal((await kernel.run(['mkdir', cwd], { cwd: '/tmp' })).status, 0);
+    const paused = Promise.withResolvers(),
+      resume = Promise.withResolvers();
+    let pid;
+    setTestSyscallHook(async (c) => {
+      if (c.op === 'proc-alarm' && c.pid === pid) {
+        paused.resolve();
+        await resume.promise;
+      }
+    });
+    t.after(() => setTestSyscallHook(undefined));
+    const child = kernel.run(['slashcalls', 'removed-cwd'], {
+      cwd,
+      user: 'cone',
+      onStarted: (p) => {
+        pid = p;
+      },
+    });
+    try {
+      assert.equal(
+        await Promise.race([paused.promise.then(() => true), child.then(() => false)]),
+        true
+      );
+      assert.equal((await kernel.run(['rmdir', cwd], { cwd: '/tmp' })).status, 0);
+      await kernel.writeFile(cwd + ' (deleted)/marker', '');
+    } finally {
+      resume.resolve();
+    }
+    const r = await child;
+    assert.deepEqual(
+      [r.status, r.stdout],
+      [
+        0,
+        'create: No such file or directory\nstat: No such file or directory\nabsolute: ok\ndirfd: ok\n',
+      ],
+      r.stderr
+    );
+    const entries = await kernel.run(['ls', '-A', cwd + ' (deleted)'], { cwd: '/tmp' });
+    assert.deepEqual([entries.status, entries.stdout], [0, 'marker\n'], entries.stderr);
+  });
   test(`directory-only operations retain their path requirements ${where} (#1974 read)`, {
     timeout: 180_000,
     skip: options.blocking && !JSPI ? 'JSPI unavailable' : false,

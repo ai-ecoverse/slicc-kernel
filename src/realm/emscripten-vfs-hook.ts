@@ -1,3 +1,4 @@
+import { wasiErrno } from '../process/wasi-errno.ts';
 import {
   finalDots,
   flushLiveVfs,
@@ -20,6 +21,7 @@ export interface EmscriptenFsForHook extends LiveMountFsApi {
   sliccChdirAt?(path: string): void;
   sliccHeldCwd?(): string;
   sliccCwdGone?(): boolean;
+  sliccCwdOperand?(path: string): string;
   chown?(path: string | object, uid: number, gid: number, dontFollow?: boolean): void;
 }
 
@@ -75,7 +77,8 @@ function topLevelDirs(
 
 interface MayDeleteFs {
   mayDelete?(dir: object, name: string, isdir: boolean): number;
-  lookupNode?(parent: object, name: string): { parent?: object };
+  lookupNode?(parent: object, name: string): { parent?: object; mode: number };
+  nodePermissions?(node: object, perms: string): number;
 }
 
 function linuxRmdir(Fs: EmscriptenFsForHook): void {
@@ -83,6 +86,13 @@ function linuxRmdir(Fs: EmscriptenFsForHook): void {
   const { mayDelete, lookupNode } = raw;
   if (!mayDelete || !lookupNode) return;
   raw.mayDelete = (dir: object, name: string, isdir: boolean): number => {
+    if (isdir && raw.nodePermissions && Fs.sliccCwdGone?.()) {
+      const node = lookupNode.call(raw, dir, name);
+      const code = raw.nodePermissions(dir, 'wx');
+      if (code) return code;
+      if (!Fs.isDir(node.mode)) return wasiErrno('ENOTDIR');
+      return node === node.parent ? wasiErrno('EBUSY') : 0;
+    }
     const code = mayDelete.call(raw, dir, name, isdir);
     if (code !== 10 || !isdir) return code;
     try {

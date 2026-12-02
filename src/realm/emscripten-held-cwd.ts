@@ -1,17 +1,21 @@
+import { fsError } from '../fs/types.ts';
 import type { HeldCwd, HeldCwdReply } from '../kernel/held-cwd.ts';
 
-export const DELETED = ' (deleted)';
-
-export const relativeHere = (path: string): boolean =>
+const relativeHere = (path: string): boolean =>
   !path.startsWith('/') && path.split('/')[0] !== '..';
 
 export function cwdFor(cwd: string, held: HeldCwd | undefined, path: string): string {
   if (!held || path.startsWith('/')) return cwd;
-  if (!held.alive()) return relativeHere(path) ? `${cwd}${DELETED}` : cwd;
+  if (!held.alive()) {
+    if (relativeHere(path)) throw fsError('ENOENT', path);
+    return cwd;
+  }
   return held.path ?? cwd;
 }
 
 export interface HeldCwdFs {
+  ErrnoError: new (errno: number) => Error;
+  sliccCwdOperand?(path: string): string;
   chdir?(path: string): void;
   cwd?(): string;
   sliccHeldCwd?(): string;
@@ -35,7 +39,17 @@ export function holdingCwd(
   };
   Fs.sliccHeldCwd = () => (held.alive() ? current() : cwd.call(Fs));
   Fs.sliccCwdGone = () => !held.alive();
-  Fs.cwd = () => (held.alive() ? current() : `${cwd.call(Fs)}${DELETED}`);
+  Fs.sliccCwdOperand = (path) => {
+    if (path.startsWith('/') || held.alive()) return path;
+    if (relativeHere(path)) throw new Fs.ErrnoError(44);
+    const parent = Fs.sliccCwdParent?.();
+    if (!parent) throw new Fs.ErrnoError(44);
+    return parent.root.replace(/\/$/, '') + path.slice(2) || '/';
+  };
+  Fs.cwd = () => {
+    if (!held.alive()) throw new Fs.ErrnoError(44);
+    return current();
+  };
   Fs.chdir = (path: string) => {
     chdir.call(Fs, path);
     held.moved(chdirred(cwd.call(Fs)));
