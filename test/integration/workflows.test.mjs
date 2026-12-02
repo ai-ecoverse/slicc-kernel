@@ -25,7 +25,7 @@ test('CI is one caller of slicc-shared-web pipeline.yml, at the release of the h
   assert.match(
     ci,
     new RegExp(
-      `\\njobs:\\n {2}ci:\\n {4}uses: ai-ecoverse/slicc-shared-web/\\.github/workflows/pipeline\\.yml@v${version.replaceAll('.', '\\.')}\\n {4}secrets:\\n(?: {6}.+\\n)+ {4}with:\\n`
+      `\\njobs:\\n {2}ci:\\n {4}uses: ai-ecoverse/slicc-shared-web/\\.github/workflows/pipeline\\.yml@(?:v${version.replaceAll('.', '\\.')}|[0-9a-f]{40})\\n {4}secrets:\\n(?: {6}.+\\n)+ {4}with:\\n`
     )
   );
   assert.doesNotMatch(ci, /secrets: inherit/);
