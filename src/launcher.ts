@@ -676,6 +676,7 @@ interface HeldTrace {
 }
 
 interface StartRequest {
+  dumpable?: boolean;
   trusted?: boolean;
   pinned?: SudoFiles | undefined;
   quietOom?: boolean | undefined;
@@ -711,6 +712,14 @@ interface StartRequest {
   exactCwd?: true;
   rootId?: string | undefined;
   cwdSlot?: number | undefined;
+}
+
+function processAttributes(req: StartRequest) {
+  return {
+    cred: req.cred,
+    ...(req.umask !== undefined && { umask: req.umask }),
+    ...(req.dumpable === false && { dumpable: false }),
+  };
 }
 
 function linksOf(req: StartRequest): { links?: number } {
@@ -1158,7 +1167,7 @@ export class Launcher {
     number,
     Pick<ProcessInfo, 'argv' | 'tty' | 'started' | 'exe' | 'exeId'>
   >();
-  private readonly creds = new Map<number, () => Cred>();
+  private readonly creds = new Map<number, { cred(): Cred; dumpable(): boolean }>();
   private readonly programs = new Map<number, string>();
   private readonly cwdPaths = new Map<number, string>();
   private readonly processRoots = new Map<number, string>();
@@ -2429,7 +2438,7 @@ export class Launcher {
       proc ??= new ProcTree(
         {
           procList: () => {
-            const processes = this.list(viewer);
+            const processes = this.list(viewer, pid);
             if (planning) processes.push(planning);
             return { boot: this.boot, processes };
           },
@@ -3113,6 +3122,26 @@ export class Launcher {
     };
   }
 
+  private async imageDumpable(planned: Planned, cred: Cred): Promise<boolean> {
+    if (cred.ruid !== cred.euid || cred.rgid !== cred.egid) return false;
+    if (!this.dac) return true;
+    const { target } = planned;
+    const paths = [
+      target.glue,
+      target.wasm,
+      target.copy,
+      target.imports,
+      target.shim,
+      ...(planned.sources ?? []),
+    ];
+    for (const path of new Set(paths)) {
+      if (!path || IN_TREE.has(path) || path === REFUSED_PATH) continue;
+      const checked = await access(this.fs, cred, path, R_OK).catch(() => undefined);
+      if (!checked?.perm || checked.denied !== undefined) return false;
+    }
+    return true;
+  }
+
   private async launch(
     asked: Planned,
     req: Omit<StartRequest, 'program' | 'argv0' | 'args'>
@@ -3152,6 +3181,7 @@ export class Launcher {
         program,
         req.fds,
         async (fds, quietOom) => {
+          const dumpable = await this.imageDumpable(planned, req.cred);
           if (req.directory) await req.directory.current();
           if (planned.cwdBinding) {
             await planned.cwdBinding.verify();
@@ -3168,6 +3198,7 @@ export class Launcher {
             argv0: target.argv0,
             exe: target.copy ?? target.glue,
             ...exeId,
+            dumpable,
             ...(target.command !== undefined && target.copy === undefined
               ? { command: target.command }
               : {}),
@@ -3460,8 +3491,7 @@ export class Launcher {
       durable: this.durable,
       ...(req.ignored ? { ignored: req.ignored } : {}),
       ...(anyBlocked(req.blocked) ? { blocked: req.blocked } : {}),
-      ...(req.umask !== undefined ? { umask: req.umask } : {}),
-      cred: req.cred,
+      ...processAttributes(req),
       ...(this.owners && req.program.abi === 'wasi'
         ? { fresh: (path: string, umask: number) => this.freshModules.add(path, umask, pid) }
         : {}),
@@ -3502,7 +3532,7 @@ export class Launcher {
       writesBack: (target) => this.processes.get(target)?.writesBack() === true,
       processes: (viewer) => ({
         boot: this.boot,
-        processes: this.list(viewer),
+        processes: this.list(viewer, pid),
         load: this.loadAverage(),
         cpu: this.cpuTotal(),
         wasm: this.memories.count(),
@@ -3554,8 +3584,7 @@ export class Launcher {
     this.processes.set(pid, handle);
     if (scrubs) this.scrubs.set(pid, scrubs);
     if (req.ppid !== undefined) this.sealed.sessions.inherit(req.ppid, pid);
-    const { cred } = req;
-    this.creds.set(pid, () => handle.cred?.() ?? copyCred(cred));
+    this.creds.set(pid, { cred: handle.cred, dumpable: handle.dumpable });
     this.marks(pid, req);
     if (req.ppid !== undefined && this.controlsJobs(req.ppid)) this.settling.started(pid, req.ppid);
     this.jobs.add(pid, req.ppid, (sig, info) => handle.signal(sig, info), terminal);
@@ -3602,6 +3631,8 @@ export class Launcher {
     const described = this.described.get(pid);
     if (image !== undefined && described && this.described.has(image)) {
       this.described.set(image, described);
+      const identity = this.creds.get(pid);
+      if (identity) this.creds.set(image, identity);
     }
     this.jobs.remove(pid);
     this.described.delete(pid);
@@ -3796,7 +3827,7 @@ export class Launcher {
     return timed ? { utime, stime } : {};
   }
 
-  list(viewer: Readonly<Cred> = ROOT): ProcessInfo[] {
+  list(viewer: Readonly<Cred> = ROOT, caller?: number): ProcessInfo[] {
     const members = new Map(this.jobs.list().map((member) => [member.pid, member]));
     const rootOf = (member: JobMember): JobMember => {
       let root = member;
@@ -3805,6 +3836,7 @@ export class Launcher {
       }
       return root;
     };
+    const self = caller === undefined ? undefined : this.jobs.shown(caller);
     const shown = (pid: number | undefined): number => {
       const member = pid === undefined ? undefined : members.get(pid);
       const root = member && rootOf(member).pid;
@@ -3825,9 +3857,7 @@ export class Launcher {
         ppid: shown(root.ppid),
         pgid: member.pgid,
         sid: member.sid,
-        ...described,
-        ...this.procCwd(member.pid, viewer, cred),
-        ...this.procRoot(member.pid, viewer, cred),
+        ...this.procLinks(member.pid, described, viewer, cred, self === root.pid),
         started: (this.described.get(root.pid) ?? described).started,
         state: this.stateOf(member.pid),
         ...this.threadsOf(member.pid),
@@ -4054,28 +4084,37 @@ export class Launcher {
     }, 0);
   }
 
-  private procRoot(
-    pid: number,
-    viewer: Readonly<Cred>,
-    cred: Readonly<Cred>
-  ): Pick<ProcessInfo, 'root'> {
+  private procRoot(pid: number, allowed: boolean): Pick<ProcessInfo, 'root'> {
     const id = this.processRoots.get(pid);
     if (!id) return {};
     return {
-      root: traceCredentials(viewer, cred)
-        ? { id, version: this.mounts.rootVersion }
-        : { denied: true },
+      root: allowed ? { id, version: this.mounts.rootVersion } : { denied: true },
     };
   }
 
-  private procCwd(
+  private procLinks(
     pid: number,
+    described: ReturnType<typeof describe>,
     viewer: Readonly<Cred>,
-    cred: Readonly<Cred>
-  ): Pick<ProcessInfo, 'cwd'> {
+    cred: Readonly<Cred>,
+    own: boolean
+  ) {
+    const dumpable = this.creds.get(pid)?.dumpable() ?? false;
+    const allowed = own || traceCredentials(viewer, cred, dumpable);
+    const { exe, exeId, ...rest } = described;
+    const image = !allowed && exe !== undefined ? { ...rest, exeDenied: true as const } : described;
+    return {
+      ...image,
+      ...(!dumpable && { dumpable: false as const }),
+      ...this.procCwd(pid, allowed),
+      ...this.procRoot(pid, allowed),
+    };
+  }
+
+  private procCwd(pid: number, allowed: boolean): Pick<ProcessInfo, 'cwd'> {
     const held = this.cwds.location(this.cwdSlots.get(pid));
     if (!held || typeof held.ino !== 'string') return {};
-    if (!traceCredentials(viewer, cred)) return { cwd: { denied: true } };
+    if (!allowed) return { cwd: { denied: true } };
     const stat = held.dead && held.stat ? { ...statJson(held.stat), nlink: 0 } : undefined;
     return {
       cwd: {
@@ -4146,6 +4185,8 @@ export class Launcher {
       ...image
     } = parent;
     return async (state, given) => {
+      const dumpable = this.creds.get(ppid)?.dumpable() ?? false;
+      const cred = this.credOf(ppid);
       const slot = this.cwds.share(this.cwdSlots.get(ppid));
       const fresh = (fds: FdTable, quietOom?: boolean) => {
         const cwd = this.cwds.pathOf(slot) ?? state.cwd ?? parent.cwd;
@@ -4160,7 +4201,8 @@ export class Launcher {
           ignored: this.ignoredBy(ppid, true),
           blocked: this.blockedBy(ppid),
           umask: this.umaskOf(ppid),
-          cred: this.credOf(ppid),
+          cred,
+          dumpable,
           tags: this.tagsOf(ppid),
           tagBase: this.tagBases.get(ppid),
           links: this.links.get(ppid),
@@ -4210,7 +4252,7 @@ export class Launcher {
   }
 
   credOf(pid: number): Cred {
-    return this.creds.get(pid)?.() ?? copyCred(ROOT);
+    return this.creds.get(pid)?.cred() ?? copyCred(ROOT);
   }
 
   private wireSealed(): void {
