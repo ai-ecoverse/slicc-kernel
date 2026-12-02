@@ -44,20 +44,26 @@ test('sem_trywait and sem_getvalue (#717)', async (t) => {
   );
 });
 
-test('a timed wait times out by either clock, never early, and an expired one is ETIMEDOUT, not EAGAIN (#717)', async (t) => {
-  const kernel = await booted(t);
-  assert.deepEqual(
-    await run(kernel, 'timed'),
-    ok(
-      'realtime: Operation timed out, not early',
-      'monotonic: Operation timed out, not early',
-      'past deadline, empty: Operation timed out',
-      'past deadline, value 1: ok',
-      'negative deadline: Invalid argument',
-      'short waits early 0 of 100'
-    )
-  );
-});
+const jspi =
+  typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function';
+for (const blocking of ['sync', 'async']) {
+  test(`a timed wait on the ${blocking} host never ends before its realtime or monotonic deadline (#717, #2094)`, {
+    skip: blocking === 'async' && !jspi ? 'this Node has no WebAssembly.Suspending (JSPI)' : false,
+  }, async (t) => {
+    const kernel = await booted(t, { blocking });
+    assert.deepEqual(
+      await run(kernel, 'timed'),
+      ok(
+        'realtime: Operation timed out, not early',
+        'monotonic: Operation timed out, not early',
+        'past deadline, empty: Operation timed out',
+        'past deadline, value 1: ok',
+        'negative deadline: Invalid argument',
+        'short waits early 0 of 100'
+      )
+    );
+  });
+}
 
 test('a timed wait stopped and continued by job control still ends at its deadline, not a full timeout later (#719)', async (t) => {
   const kernel = await booted(t);

@@ -133,10 +133,9 @@ static int timed(void) {
   sopen("/timed", CREAT, 0600, 0, &h);
   for (int c = 0; c < 2; c++) {
     clockid_t id = c ? CLOCK_MONOTONIC : CLOCK_REALTIME;
-    long long start = now_ns(CLOCK_MONOTONIC);
-    int e = k_wait(h, TIMED, c, now_ns(id) + 50000000LL);
-    long long took = now_ns(CLOCK_MONOTONIC) - start;
-    printf("%s: %s, %s\n", c ? "monotonic" : "realtime", err(e), took >= 50000000LL ? "not early" : "early");
+    long long deadline = now_ns(id) + 50000000LL;
+    int e = k_wait(h, TIMED, c, deadline);
+    printf("%s: %s, %s\n", c ? "monotonic" : "realtime", err(e), now_ns(id) >= deadline ? "not early" : "early");
   }
   printf("past deadline, empty: %s\n", err(k_wait(h, TIMED, 0, now_ns(CLOCK_REALTIME) - 1000000LL)));
   k_post(h);

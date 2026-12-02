@@ -29,7 +29,7 @@ const cases = {
     'rdhup',
     'timeout',
   ].map((m) => ['epolltest', m]),
-  semtest: ['handoff', 'inherit', 'spawn', 'try', 'timed', 'eintr', 'errors', 'unlink'].map((m) => [
+  semtest: ['handoff', 'inherit', 'spawn', 'try', 'eintr', 'errors', 'unlink'].map((m) => [
     'semtest',
     m,
   ]),

@@ -1,0 +1,12 @@
+{
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "legacylink": {
+        "glue": "bin/legacylink",
+        "wasm": "bin/legacylink.wasm"
+      }
+    }
+  }
+}

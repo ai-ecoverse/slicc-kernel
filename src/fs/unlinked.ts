@@ -5,6 +5,7 @@ import {
   mayLink,
   type NewOwner,
   type PeerKeeps,
+  wrapRename,
 } from './types.ts';
 
 export const UNLINKED_DIR = '.slicc-unlinked';
@@ -438,23 +439,27 @@ export class UnlinkedKeeper {
           );
         });
       },
-      async rename(from, to) {
+      ...wrapRename(fs, async (from, to, move, check) => {
         const [source, target] = await Promise.all(
           [from, to].map((p) => entryKey(fs.resolvePath('/', p)))
         );
-        if (target === source) return fs.rename(from, to);
+        if (target === source) return move();
+        const beforeKeep = check && (() => check(fs));
         await keeper.marks.namingOperation([source, target], async () => {
-          const kept = await keeper.peerKeep(target, true, () => keeper.renamable(source, target));
+          const kept = await keeper.peerKeep(target, true, async () => {
+            if (beforeKeep) await beforeKeep();
+            return keeper.renamable(source, target);
+          });
           await kept.undoing(() =>
             keeper.marks.around([source], () =>
               replace(target, async (gated, sealed) => {
-                const pinned = await keeper.pin(target, gated, sealed);
-                await keeper.settle(pinned, () => fs.rename(from, to));
+                const pinned = await keeper.pin(target, gated, sealed, beforeKeep);
+                await keeper.settle(pinned, move);
               })
             )
           );
         });
-      },
+      }),
       symlink: (target, path, owner) =>
         keeper.marks.around([fs.resolvePath('/', path)], () => fs.symlink(target, path, owner)),
       readdir: async (path) => visible(await fs.readdir(path)),
@@ -525,7 +530,8 @@ export class UnlinkedKeeper {
   async pin(
     target: string,
     gated: () => void = () => undefined,
-    sealed: () => void = () => undefined
+    sealed: () => void = () => undefined,
+    beforeKeep?: () => Promise<void>
   ): Promise<Pinned> {
     const paths: string[] = [];
     const releases: Array<() => void> = [];
@@ -556,6 +562,7 @@ export class UnlinkedKeeper {
         const now = this.heldWithin(target);
         const next = paths.filter((path) => now.has(path) && !held.has(path));
         if (next.length === 0) break;
+        if (beforeKeep) await beforeKeep();
         for (const path of next) {
           const holders = now.get(path) as UnlinkHolder[];
           held.set(path, holders);
