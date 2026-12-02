@@ -200,7 +200,6 @@ test("an 'always' answer records its command line safely, and runs a command lin
     ['printf', 'a\nb'],
     ['printf', 'a\rb'],
     ['printf', 'a\r\nb'],
-    ['printf', 'a\0b'],
     ['printf', "a'\nb"],
   ];
   for (const argv of bad) {
@@ -211,6 +210,11 @@ test("an 'always' answer records its command line safely, and runs a command lin
     assert.equal(r.stderr, "sudo: ran once; this command line can't be recorded as always\n");
     assert.equal((await root('cat /etc/sudoers.d/cone')).stdout, before, argv.join(' '));
   }
+  const prompts = asked.length;
+  const nul = await kernel.run(['sudo', 'printf', 'a\0b'], { cwd: '/home/cone', user: 'cone' });
+  assert.deepEqual(nul, { status: 1, stdout: '', stderr: 'sudo: EINVAL\n' });
+  assert.equal(asked.length, prompts);
+  assert.equal((await root('cat /etc/sudoers.d/cone')).stdout, before);
   assert.equal((await cone('sudo -n printf %s other')).stderr, 'sudo: a password is required\n');
   const ok = await cone(`sudo printf '%s|' '*' 'a b' '' 'x*'`);
   assert.equal(ok.status, 0, ok.stderr);

@@ -122,6 +122,37 @@ test('every request from this kernel says it takes the timestamp answer, and sud
   assert.equal(asked.at(-1).validate, true);
 });
 
+test('timestamp and replay logs and denial messages bound only the rendered command', async (t) => {
+  const { kernel, asked, runs, logged, policy } = await boot(t, {
+    lines: ['Defaults timestamp_type=global', 'cone (cone) Cmnd /usr/bin/printf'],
+  });
+  const word = "'é".repeat(1400) + 'end-of-input';
+  const run = (user) =>
+    kernel.run(['sudo', '-u', user, 'printf', '%s', word], { user, cwd: '/home/' + user });
+  const bounded = (text) => {
+    assert.ok(Buffer.byteLength(text) <= 4096, 'quoted display exceeds its byte cap');
+    assert.match(text, /…/);
+    assert.ok(!text.includes('end-of-input'));
+  };
+  const authorized = { status: 0, stdout: word, stderr: '' };
+  assert.deepEqual(await run('cone'), authorized);
+  assert.equal(asked[0].argv.at(-1), word);
+  assert.deepEqual(await run('cone'), authorized);
+  bounded(runs().at(-1));
+  const replay = await kernel.sudoRun(asked[0]);
+  assert.equal((await replay.ended).status, 0);
+  bounded(logged.find((line) => line.includes('REPLAY=' + asked[0].id)));
+  const denied = await run('scoop');
+  assert.equal(denied.status, 1);
+  bounded(denied.stderr.trimEnd());
+  await policy();
+  await assert.rejects(kernel.sudoRun(asked[0]), (err) => {
+    assert.equal(err.code, 'EACCES');
+    bounded(err.message);
+    return true;
+  });
+});
+
 test("a person's approval covers the rest of that shell: a loop asks once, logs each run it allowed, and the next shell asks again", async (t) => {
   const { cone, asked, runs } = await boot(t);
   const loop = await cone('for i in 1 2 3; do sudo id -un; done');

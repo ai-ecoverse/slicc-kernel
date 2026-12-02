@@ -18,6 +18,8 @@ const PLAIN = /^[A-Za-z0-9_@%+=:,./-]+$/;
 const CONTROL = /[\p{Cc}\u2028\u2029]/u;
 const CONTROLS = /[\p{Cc}\u2028\u2029]/gu;
 const SHOWN_MAX = 60;
+const DISPLAY_BYTES = 4096;
+const encoder = new TextEncoder();
 
 export const KERNEL_SYNTAX =
   '[NOPASSWD] <user|%group|ALL> [(<target>)] [Cwd <dir>] [Stdin none] [ChainSha256 <sha256>] [RouteSha256 <sha256>] [Sha256 none|<file>=<sha256>…] Cmnd <command…|*>';
@@ -126,6 +128,26 @@ function shellQuote(word: string): string {
 
 export function quoteWord(word: string): string {
   return shellQuote(hasControl(word) ? withoutControl(word) : word);
+}
+
+function clipped(text: string, bytes: number): string {
+  const { read } = encoder.encodeInto(text, new Uint8Array(bytes - 3));
+  return `${text.slice(0, read)}…`;
+}
+
+export function commandDisplay(prefix: string, argv: readonly string[], suffix = ''): string {
+  const limit = DISPLAY_BYTES - encoder.encode(suffix.slice(0, DISPLAY_BYTES + 1)).length;
+  if (limit < 3) return clipped(prefix + suffix, DISPLAY_BYTES);
+  let room = limit - encoder.encode(prefix.slice(0, DISPLAY_BYTES + 1)).length;
+  if (room < 0) return clipped(prefix, limit) + suffix;
+  let text = prefix;
+  for (const [i, arg] of argv.entries()) {
+    const part = (i ? ' ' : '') + quoteWord(arg.slice(0, room + 1));
+    room -= encoder.encode(part).length;
+    if (room < 0) return clipped(text + part, limit) + suffix;
+    text += part;
+  }
+  return text + suffix;
 }
 
 function addPart(word: Pattern, part: string | null): void {

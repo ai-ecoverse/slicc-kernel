@@ -106,6 +106,15 @@ test('a request that went unanswered runs later as root, detached, with its outp
   assert.ok(events.some((e) => e.type === 'exit' && e.pid === run.pid && e.status === 0));
 });
 
+test('replay validates the UTF-8 argument boundary before account lookup', async (t) => {
+  const { kernel, ask } = await boot(t);
+  const req = await ask('sudo true');
+  const replay = (last) => kernel.sudoRun({ ...req, user: 'no-such-user', argv: ['true', last] });
+  const exact = 'é'.repeat((1024 * 1024 - 6) / 2);
+  await assert.rejects(replay(exact), { code: 'ENOENT' });
+  await assert.rejects(replay(exact + 'x'), { code: 'EINVAL' });
+});
+
 test('the run carries the request’s tags and the caller’s, leads a session of its own, and outlives the client that started it', async (t) => {
   const { kernel, ask, client } = await boot(t);
   await refused(

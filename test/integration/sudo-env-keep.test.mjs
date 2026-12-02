@@ -303,6 +303,28 @@ test('proc-sudo bounds arguments and environment together before approval, inclu
   }
 });
 
+test('malformed proc-sudo arguments are rejected before approval and size errors', async (t) => {
+  let calls = 0;
+  const proc = new WasmProcess(7, new FdTable(), {
+    sudo: async () => {
+      calls++;
+      return { done: true };
+    },
+  });
+  t.after(() => proc.exit());
+  for (const [name, args] of [
+    ['NUL', ['printf', 'a\0b']],
+    ['non-string after 4096 words', [...Array(4096).fill(''), false]],
+    ['non-string after an oversized word', ['x'.repeat(1024 * 1024), null]],
+  ])
+    await t.test(name, async () => {
+      const before = calls;
+      const reply = await proc.syscall({ op: 'proc-sudo', args, cwd: '/', env: {} });
+      assert.equal(reply.errno, 'EINVAL');
+      assert.equal(calls, before);
+    });
+});
+
 test('raw proc-sudo counts UTF-8 argument bytes and terminators, separate TERM, and discarded entries', async (t) => {
   let calls = 0;
   const proc = new WasmProcess(7, new FdTable(), {

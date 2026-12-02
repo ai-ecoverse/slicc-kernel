@@ -7,9 +7,11 @@ import { askedPath, joinName, parentOf } from './fs/walk.ts';
 import type { Cred } from './kernel/cred.ts';
 import { TICKET_ENV } from './kernel/exec-ticket.ts';
 import { tagFields } from './kernel/sealed.ts';
+import { budgetAfterArgs, SUDO_VECTOR_MAX } from './sudo-argv.ts';
 import { type FileMap, type SudoFiles, SudoReads } from './sudo-files.ts';
 import { type TimestampOwner, type TimestampPolicy, Timestamps } from './sudo-timestamp.ts';
 import {
+  commandDisplay,
   commandMatches,
   commandText,
   type DefaultsEntry,
@@ -199,7 +201,6 @@ export interface SudoReplayed {
 
 const REPLAY_ID = /^[!-~]{1,256}$/;
 const REPLAY_TAGS_MAX = 64;
-const REPLAY_ARGV_MAX = 4096;
 const REPLAY_BYTES_MAX = 1024 * 1024;
 const NOT_A_REQUEST = "sudo: that isn't a sudo request this kernel can run";
 
@@ -208,9 +209,12 @@ function strings(value: unknown, max: number): value is string[] {
 }
 
 function words(value: unknown): value is string[] {
-  if (!strings(value, REPLAY_ARGV_MAX) || value.length === 0) return false;
-  const bytes = value.reduce((n, s) => n + s.length + 1, 0);
-  return bytes <= REPLAY_BYTES_MAX && !value.some((s) => s.includes('\0'));
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.length <= SUDO_VECTOR_MAX &&
+    (budgetAfterArgs(value) ?? -1) >= 0
+  );
 }
 
 const FACT_OVERHEAD = 66;
@@ -1083,7 +1087,7 @@ export class Sudo {
     const denied = () =>
       failed(
         'EACCES',
-        `sudo: ${self.name} may no longer ask to run ${r.argv.map(quoteWord).join(' ')} as ${target.name}`
+        commandDisplay(`sudo: ${self.name} may no longer ask to run `, r.argv, ` as ${target.name}`)
       );
     if (rules?.length === 0) return denied();
     if ((await this.canonical(r.cwd)) !== r.cwd) {
@@ -1137,7 +1141,10 @@ export class Sudo {
       asked
     );
     (this.o.warn ?? console.warn)(
-      `sudo: ${self.name} : TTY=unknown ; PWD=${quoteWord(r.cwd)} ; USER=${target.name} ; REPLAY=${r.id} ; COMMAND=${argv.map(quoteWord).join(' ')}`
+      commandDisplay(
+        `sudo: ${self.name} : TTY=unknown ; PWD=${quoteWord(r.cwd)} ; USER=${target.name} ; REPLAY=${r.id} ; COMMAND=`,
+        argv
+      )
     );
     return { grant, caller: self, target, tags: r.tags };
   }
@@ -1175,7 +1182,11 @@ export class Sudo {
     const notAllowed = () =>
       failed(
         'EPERM',
-        `sudo: ${self.name} is not allowed to run ${parsed.command.map(quoteWord).join(' ')} as ${target.name}`
+        commandDisplay(
+          `sudo: ${self.name} is not allowed to run `,
+          parsed.command,
+          ` as ${target.name}`
+        )
       );
     if (!root && mine.length === 0) return notAllowed();
     const cwd = await this.canonical(call.cwd, cred);
@@ -1294,9 +1305,11 @@ export class Sudo {
     const { caller, self, target, owner, policy } = s;
     const type = policy.type === 'tty' && !owner.terminal ? 'ppid' : policy.type;
     const tty = owner.terminal?.tty ?? caller.tty ?? 'unknown';
-    const command = argv.map(quoteWord).join(' ');
     (this.o.warn ?? console.warn)(
-      `sudo: ${self.name} : TTY=${tty} ; PWD=${quoteWord(cwd)} ; USER=${target.name} ; TIMESTAMP=${type} ; COMMAND=${command}`
+      commandDisplay(
+        `sudo: ${self.name} : TTY=${tty} ; PWD=${quoteWord(cwd)} ; USER=${target.name} ; TIMESTAMP=${type} ; COMMAND=`,
+        argv
+      )
     );
   }
 
