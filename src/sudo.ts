@@ -1080,9 +1080,10 @@ export class Sudo {
       const missing = (['chainSha256', 'routeSha256'] as const).filter(
         (key) => bound[key] !== undefined && r[key] === undefined
       );
-      const hint = missing.length
-        ? `; the saved request lacks ${missing.join(' and ')}; pass back the whole request from approve unchanged`
-        : '';
+      const hint =
+        missing.length && changedFile(r.bound, bound.hashes) === undefined
+          ? `; the saved request lacks ${missing.join(' and ')}; pass back the whole request from approve unchanged`
+          : '';
       return failed('EPERM', requestedText(changed) + hint);
     }
     const now = await this.rootOnly(r.cwd, args);
