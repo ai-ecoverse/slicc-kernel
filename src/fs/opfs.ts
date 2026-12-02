@@ -2960,24 +2960,32 @@ export class OpfsFs implements KernelFs {
   private readonly pendingSources = new Map<string, string>();
   private readonly retryAfter = new Map<string, number>();
 
-  private async retrySource(intent: string, from: string): Promise<void> {
+  private async retrySource(
+    intent: string,
+    from: string,
+    mayClean: boolean,
+    deadline: number
+  ): Promise<boolean> {
     const now = performance.now();
-    const after = this.retryAfter.get(intent) ?? -Infinity;
-    if (after === Infinity) return;
-    const eligible = now >= after;
+    if (now >= deadline) return false;
+    const eligible = mayClean && now >= (this.retryAfter.get(intent) ?? -Infinity);
+    let attempted = false;
     if (eligible) this.retryAfter.set(intent, Infinity);
     const controller = new AbortController();
     const { promise, resolve } = Promise.withResolvers<void>();
     const timer = setTimeout(() => {
       controller.abort();
       resolve();
-    }, SOURCE_RETRY_MS);
+    }, deadline - now);
     const retry = async () => {
       const [entry] = await this.meta.under(intent);
       controller.signal.throwIfAborted();
       const id = entry?.rename?.sourceCleanup;
       if (id === undefined) this.syncSourceReservation(intent);
-      else if (eligible) await this.cleanSource(intent, from, id, controller.signal);
+      else if (eligible) {
+        attempted = true;
+        await this.cleanSource(intent, from, id, controller.signal);
+      }
     };
     const attempt = retry()
       .catch(nothing)
@@ -2987,6 +2995,7 @@ export class OpfsFs implements KernelFs {
           this.retryAfter.set(intent, performance.now() + SOURCE_BACKOFF_MS);
       });
     await Promise.race([promise, attempt]);
+    return attempted;
   }
 
   private syncSourceReservation(intent: string, from?: string): void {
@@ -3001,6 +3010,7 @@ export class OpfsFs implements KernelFs {
   private async reservedOp(name: string, args: unknown[]): Promise<void> {
     const touched = name === 'symlink' ? args.slice(1, 2) : args.slice(0, PAIRED.has(name) ? 2 : 1);
     let attempted = false;
+    let deadline: number | undefined;
     for (const [intent, source] of this.pendingSources) {
       if (
         !READS.includes(name as (typeof READS)[number]) &&
@@ -3009,8 +3019,8 @@ export class OpfsFs implements KernelFs {
           return within(at, source) || (REMOVALS.has(name) && (at === '/' || within(source, at)));
         })
       ) {
-        if (!attempted) await this.retrySource(intent, source);
-        attempted = true;
+        deadline ??= performance.now() + SOURCE_RETRY_MS;
+        if (await this.retrySource(intent, source, !attempted, deadline)) attempted = true;
         if (this.pendingSources.has(intent)) throw fsError('EBUSY', source);
       } else {
         const [entry] = await this.meta.under(intent);
