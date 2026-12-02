@@ -1636,7 +1636,6 @@ export class OpfsFs implements KernelFs {
     if (!crowded && options?.alone !== true) {
       throw fsError('ENOTSUP', `${path}: appended by position while no other tab shares the root`);
     }
-    if (crowded) await this.remote?.peered();
     const at = normalizePath(path);
     if (this.renamesInFlight()) await this.writeWaits(at);
     const ended = this.writeStarted(at);
@@ -2125,7 +2124,7 @@ export class OpfsFs implements KernelFs {
     let lock: string | undefined;
     const hooks: { notify?: () => void; started?: () => Promise<void> } = {};
     const staging = swap ? `.${name}.${crypto.randomUUID()}` : name;
-    const copying = sourceStat.isDirectory && !movable(source.handle as Handle);
+    const copying = swap || (sourceStat.isDirectory && !movable(source.handle as Handle));
     const staged = resolvePath(parent.path, staging);
     const place = async () => {
       this.forget(destination);
@@ -2147,7 +2146,7 @@ export class OpfsFs implements KernelFs {
         throw err;
       });
       const moved = await this.replacingTarget(targetStat !== null, () =>
-        this.place(source.handle as Handle, dir, staging, copies)
+        this.place(source.handle as Handle, dir, staging, copies, copying)
       ).catch(async (err) => {
         if (first) await this.rollBack(staged, source.path, [first, second]);
         throw err;
@@ -2160,7 +2159,7 @@ export class OpfsFs implements KernelFs {
       if (first) await this.meta.update(first, () => undefined);
       if (swap) {
         const hidden = await dir.getDirectoryHandle(staging);
-        const placed = await this.place(hidden, dir, name, copies);
+        const placed = await this.place(hidden, dir, name, copies, copying);
         if (!placed) await dir.removeEntry(staging, { recursive: true });
       }
       if (second) await this.meta.update(second, () => undefined);
@@ -2169,6 +2168,7 @@ export class OpfsFs implements KernelFs {
       this.touch(Date.now(), parentOf(source.path), parent.path);
     };
     if (!copying) return sourceStat.isDirectory ? place() : this.movingFile(source.path, place);
+    if (this.remote && !this.locks) throw fsError('EBUSY', source.path);
     const { promise, resolve } = Promise.withResolvers<void>();
     const entry = { from: source.path, to: destination, done: promise };
     this.renamingDirs.add(entry);
@@ -2471,6 +2471,7 @@ export class OpfsFs implements KernelFs {
     args: unknown[],
     inner: (...args: unknown[]) => Promise<unknown>
   ): Promise<unknown> {
+    if (name === 'append') await this.remote?.peered();
     const paths = (
       name === 'symlink' ? args.slice(1, 2) : PAIRED.has(name) ? args.slice(0, 2) : args.slice(0, 1)
     )
@@ -2747,9 +2748,11 @@ export class OpfsFs implements KernelFs {
     handle: Handle,
     dir: FileSystemDirectoryHandle,
     name: string,
-    copies?: Copies
+    copies: Copies,
+    admitted: boolean
   ) {
     if (await this.moved(handle, dir, name)) return true;
+    if (!admitted) throw fsError('EBUSY', name);
     const before = this.fileMoves;
     try {
       await this.copy(handle, dir, name, copies);
