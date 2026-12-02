@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <emscripten.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -5,6 +6,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+__attribute__((import_module("env"), import_name("__syscall_newfstatat")))
+extern int raw_statat(int fd, const char *path, struct stat *st, int flags);
+__attribute__((import_module("env"), import_name("__syscall_utimensat")))
+extern int raw_utimensat(int fd, const char *path, const struct timespec *ts, int flags);
 
 EM_JS(int, slicc_getpid_js, (void), { return Module.sliccPid; });
 
@@ -182,6 +188,54 @@ static int rows(const char *row) {
   return close(a) || close(d);
 }
 
+static int held_meta(const char *op) {
+  struct stat orig, check;
+  if (mkdir("d", 0755) || mkdir("replacement", 0755)) return 49;
+  int f = open("d/item", O_CREAT | O_WRONLY, 0644);
+  if (f < 0 || close(f)) return 50;
+  int d = open("d", O_RDONLY | O_DIRECTORY);
+  if (d < 0 || fstat(d, &orig) || rename("d", "held") || symlink("replacement", "d")) return 51;
+  f = open("replacement/sentinel", O_CREAT | O_WRONLY, 0600);
+  if (f < 0 || close(f)) return 52;
+  if (!strcmp(op, "list")) {
+    DIR *dir = fdopendir(d);
+    if (!dir) return 53;
+    int found = 0;
+    struct dirent *entry;
+    errno = 0;
+    while ((entry = readdir(dir))) {
+      if (!strcmp(entry->d_name, "item")) found++;
+      if (!strcmp(entry->d_name, "sentinel")) return 54;
+    }
+    if (errno || found != 1) return 55;
+    return closedir(dir);
+  }
+  f = open("replacement/item", O_CREAT | O_WRONLY, 0644);
+  if (f < 0 || close(f)) return 56;
+  if (!strcmp(op, "chmod")) {
+    if (fchmodat(d, "item", 0601, 0)) return 57;
+    if (stat("replacement/item", &check) || (check.st_mode & 0777) != 0644) return 58;
+    if (stat("held/item", &check) || (check.st_mode & 0777) != 0601) return 59;
+  } else if (!strcmp(op, "chown")) {
+    if (fchownat(d, "item", 77, 88, 0)) return 60;
+    if (stat("replacement/item", &check) || check.st_uid == 77 || check.st_gid == 88) return 61;
+    if (stat("held/item", &check) || check.st_uid != 77 || check.st_gid != 88) return 62;
+  } else {
+    if (unlink("held/item") || rmdir("held")) return 63;
+    if (!strcmp(op, "empty")) {
+      if (raw_statat(d, "", &check, AT_EMPTY_PATH) || check.st_ino != orig.st_ino || check.st_nlink) return 64;
+    } else {
+      struct timespec ts[2] = {{0,UTIME_OMIT},{111,0}};
+      if (fstat(d, &orig)) return 65;
+      if (raw_utimensat(d, NULL, ts, 0)) return 67;
+      if (fstat(d, &check) || check.st_mtime != 111) return 68;
+      if (check.st_atime != orig.st_atime) return 69;
+      if (stat("replacement", &check) || check.st_mtime == 111) return 66;
+    }
+  }
+  return close(d);
+}
+
 static int wait_file(const char *path) {
   double end = emscripten_get_now() + 30000;
   while (access(path, F_OK)) if (emscripten_get_now() > end) return -1;
@@ -244,6 +298,7 @@ static int created_modes(void) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "held-meta")) return held_meta(argv[2]);
   if (argc == 3 && !strcmp(argv[1], "moved-file")) return moved_file(argv[2]);
   if (argc == 2 && !strcmp(argv[1], "umask")) return created_modes();
   if (argc == 2 && !strcmp(argv[1], "remove-tree")) return remove_tree();

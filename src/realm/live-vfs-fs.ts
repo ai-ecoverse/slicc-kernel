@@ -202,7 +202,8 @@ export interface LiveFsApi {
     path: string,
     st: SyncFsBridgeStat,
     bridge: SyncFsPosixBridge,
-    from?: DirectoryRoute
+    from?: DirectoryRoute,
+    pathOnly?: boolean
   ): DirectoryLease | undefined;
   sliccDirectoryAlias?(path: string, cwd: string, followBare?: boolean): DirectoryAlias | undefined;
   sliccOpenFifo?(stream: LiveFsStream, path: string): void;
@@ -1406,7 +1407,8 @@ function directoryStreams(h: LiveHelpers, raw: LiveStreamOps): LiveStreamOps {
               path,
               s.node.live.stat ?? h.statOf(s.node),
               h.bridgeOf(s.node),
-              routeOf(s.node)
+              routeOf(s.node),
+              !!(s.flags & O_PATH)
             )
           );
           if (lease) s.sliccDirectory = lease;

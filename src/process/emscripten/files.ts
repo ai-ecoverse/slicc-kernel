@@ -1414,9 +1414,8 @@ function moreFileImports(
         if (!p) refusePathOnly(ctx, dirfd);
         const entry = ctx.host.fds.get(dirfd);
         if (
-          entry.type === 'kernel' &&
-          ctx.host.fds.kind(dirfd, entry) === 'file' &&
-          !entry.pathOnly
+          (entry.type === 'dir' && entry.held && !entry.pathOnly) ||
+          (entry.type === 'kernel' && ctx.host.fds.kind(dirfd, entry) === 'file' && !entry.pathOnly)
         ) {
           ctx.call({
             op: 'fd-utimes',

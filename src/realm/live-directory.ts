@@ -16,6 +16,7 @@ export interface DirectoryLease {
   readonly fd: number;
   current(): string;
   stat(): SyncFsBridgeStat;
+  retime(atimeMs: number | null, mtimeMs: number | null, now: boolean): void;
   name(): string;
   retain(): void;
   release(): void;
@@ -110,7 +111,7 @@ export function directoryAliases(
   };
   const getPath = fs.getPath?.bind(fs);
   if (getPath) fs.getPath = (node) => (anchor(node) ? liveNodePath(node) : getPath(node));
-  fs.sliccDirectoryHold = (path, st, bridge, from) => {
+  fs.sliccDirectoryHold = (path, st, bridge, from, pathOnly = true) => {
     const base = bridge.unscoped?.() ?? bridge;
     const scope = base.fromDirectory;
     if (!scope || st.ino === undefined || !heldDirectoryPath(path)) return undefined;
@@ -120,7 +121,7 @@ export function directoryAliases(
       op: 'fd-reserve',
       directoryLease: true,
       ...(parent && { parent }),
-      meta: { dir: path, pathOnly: true },
+      meta: { dir: path, ...(pathOnly && { pathOnly: true }) },
       directoryId: id,
     }) as number;
     let refs = 1,
@@ -137,6 +138,9 @@ export function directoryAliases(
       stat() {
         return (call({ op: 'fd-directory-state', fd, full: true }) as { stat: SyncFsBridgeStat })
           .stat;
+      },
+      retime(atimeMs, mtimeMs, now) {
+        call({ op: 'fd-utimes', fd, atimeMs, mtimeMs, now });
       },
       current() {
         const route = call({ op: 'fd-directory-route', fd, directoryLease: true }) as {

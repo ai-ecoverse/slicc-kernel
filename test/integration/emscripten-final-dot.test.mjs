@@ -266,6 +266,14 @@ async function fdtailKernel(t, options = {}) {
   return kernel;
 }
 
+for (const op of ['chmod', 'chown', 'list', 'empty', 'times']) {
+  test(`glue ${op} on a held directory does not follow its former name to a symlink replacement`, async (t) => {
+    const kernel = await fdtailKernel(t, { users: 'enforce' });
+    const r = await kernel.run(['fdtail', 'held-meta', op], { cwd: '/tmp', user: 0 });
+    assert.deepEqual(r, { status: 0, stdout: '', stderr: '' });
+  });
+}
+
 for (const [check, ranged] of [
   ['flush', false],
   ['flush', true],

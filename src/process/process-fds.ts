@@ -249,7 +249,27 @@ function wrapperFactories(
     socket: (f) => cloexecByFlag(f, 1, deps),
     accept4: (f) => cloexecByFlag(f, 3, deps),
     fdatasync: (f) => pathless(f, deps),
-    getdents: (f) => pathless(f, deps),
+    getdents: (f) =>
+      pathless((fd, ...args) => {
+        const stream = deps.fs()?.getStream(fd);
+        const lease = stream?.sliccDirectory;
+        if (!stream || !lease) return f(fd, ...args);
+        const { path, node } = stream;
+        try {
+          stream.node = lease.view(
+            node as unknown as LiveFsNode,
+            lease.current()
+          ) as unknown as ProcessStream['node'];
+          stream.path = '/proc/self/fd/' + fd + '/.';
+          return f(fd, ...args);
+        } catch (err) {
+          return -errnoOf(err);
+        } finally {
+          stream.node = node;
+          if (path === undefined) delete stream.path;
+          else stream.path = path;
+        }
+      }, deps),
     poll: (f) => checkedPoll(f, deps),
     blockingPoll: (f) => checkedPoll(f, deps),
     ioctl: (f) =>
@@ -416,6 +436,9 @@ export interface KernelImports {
   mknodat?: unknown;
   umask?: unknown;
   fchdir?: unknown;
+  fchmodat?: unknown;
+  fchmodat2?: unknown;
+  fchownat?: unknown;
   unlinkat?: unknown;
   newfstatat?: unknown;
   readlinkat?: unknown;
@@ -448,6 +471,9 @@ export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
   mknodat: '__syscall_mknodat',
   umask: '__syscall_umask',
   fchdir: '__syscall_fchdir',
+  fchmodat: '__syscall_fchmodat',
+  fchmodat2: '__syscall_fchmodat2',
+  fchownat: '__syscall_fchownat',
   unlinkat: '__syscall_unlinkat',
   newfstatat: '__syscall_newfstatat',
   readlinkat: '__syscall_readlinkat',
@@ -1828,6 +1854,56 @@ function renameCreations(
   install('rename', 0, 1);
 }
 
+function heldSelf(
+  Fs: ProcessFs,
+  name: keyof KernelImports,
+  fd: number,
+  ptr: number,
+  snap: Snapshot | null,
+  rest: number[],
+  heap: WebAssembly.Memory,
+  lease: import('../realm/live-directory.ts').DirectoryLease
+): number | undefined {
+  const empty = snap?.name === '' && ((rest[1] ?? 0) & AT_EMPTY_PATH) !== 0;
+  if (name === 'utimensat' && (!ptr || empty)) {
+    if (!ptr && Fs.getStream(fd)!.flags & O_PATH) return -EBADF;
+    return heldTimes(heap, rest[0]!, lease);
+  }
+  if (name !== 'newfstatat' || !empty || !Fs.sliccWriteStat || !Fs.fstat) return undefined;
+  try {
+    return Fs.sliccWriteStat(rest[0]!, Fs.fstat(fd));
+  } catch (err) {
+    return -errnoOf(err);
+  }
+}
+
+function heldTimes(
+  memory: WebAssembly.Memory,
+  ptr: number,
+  dir: import('../realm/live-directory.ts').DirectoryLease
+): number {
+  const date = Date.now();
+  const view = new DataView(memory.buffer);
+  const stamp = (p: number) => {
+    if (!ptr) return date;
+    const ns = view.getInt32(p + 8, true);
+    if (ns === UTIME_OMIT) return null;
+    if (ns === UTIME_NOW) return date;
+    if (ns < 0 || ns >= 1e9)
+      throw Object.assign(new Error('invalid nanoseconds'), { code: 'EINVAL' });
+    return Number(view.getBigInt64(p, true)) * 1000 + ns / 1e6;
+  };
+  try {
+    if (ptr && (ptr >>> 0) + 32 > view.byteLength) return -wasiErrno('EFAULT');
+    const a = stamp(ptr >>> 0),
+      m = stamp((ptr >>> 0) + 16);
+    if (a !== null || m !== null) dir.retime(a, m, touching(ptr, memory));
+    return 0;
+  } catch (err) {
+    return -errnoOf(err);
+  }
+}
+
 export function devCreations(
   imports: WebAssembly.Imports,
   fs: () => ProcessFs | undefined,
@@ -1856,7 +1932,15 @@ export function devCreations(
       return once(Fs, stack, heap, [target], ([copy]) => made(copy as PathArg));
     });
   };
-  for (const name of ['unlinkat', 'readlinkat', 'newfstatat', 'utimensat'] as const)
+  for (const name of [
+    'unlinkat',
+    'readlinkat',
+    'newfstatat',
+    'utimensat',
+    'fchmodat',
+    'fchmodat2',
+    'fchownat',
+  ] as const)
     wrapImport(
       imports,
       name,
@@ -1864,11 +1948,15 @@ export function devCreations(
       (own) =>
         (fd, path, ...rest) => {
           const Fs = fs() as (ProcessFs & AccessFs) | undefined;
-          if (!Fs?.getStream?.(fd)?.sliccDirectory || !path) return own(fd, path, ...rest);
+          const lease = Fs?.getStream?.(fd)?.sliccDirectory;
+          if (!Fs || !lease) return own(fd, path, ...rest);
+          if (!path && name !== 'utimensat') return own(fd, path, ...rest);
           const heap = memory();
           if (!heap) return -wasiErrno('ENOTSUP');
           const snap = capturePath(Fs, heap, path);
           if (typeof snap === 'number') return snap;
+          const result = heldSelf(Fs, name, fd, path, snap, rest, heap, lease);
+          if (result !== undefined) return result;
           const target = atOperand(Fs, fd, snap);
           return withOperandLengths(Fs, [target], () =>
             once(Fs, stack, heap, [target], ([p]) => forward(own, fd, p as PathArg, ...rest))
