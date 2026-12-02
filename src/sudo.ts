@@ -1240,9 +1240,7 @@ export class Sudo {
       return DONE;
     }
     if (parsed.nonInteractive) return failed('EPERM', 'sudo: a password is required');
-    const cwd = await this.canonical(dir, s.caller.cred);
-    if (cwd === undefined)
-      return failed('EACCES', `sudo: cannot run in ${dir}: it isn't a directory you can enter`);
+    const cwd = (await this.canonical(dir, s.caller.cred)) ?? '';
     return this.pendingFor(s.caller.cred.ruid, async () => {
       const answer = await this.ask(s, { argv: [], path: '', cwd, bound: {}, validate: true });
       if ('error' in answer) return answer;

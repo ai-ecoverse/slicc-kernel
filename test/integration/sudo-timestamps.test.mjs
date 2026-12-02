@@ -334,6 +334,24 @@ test('sudo -v asks a person and starts the window without running anything, and 
   assert.equal(asked.length, 1);
 });
 
+test('sudo -v can establish a timestamp from a removed cwd without reporting a verified directory', async (t) => {
+  const { cone, asked, kernel } = await boot(t);
+  const result = await cone(
+    'mkdir vanished && cd vanished && rmdir ../vanished && sudo -v && cd /home/cone && sudo -n true && echo stamped'
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'stamped\n');
+  assert.equal(asked.length, 1);
+  const [req] = asked;
+  assert.equal(req.validate, true);
+  assert.equal(req.cwd, '');
+  assert.deepEqual(req.rootOnly, {});
+  await assert.rejects(kernel.sudoRun(req), {
+    code: 'EINVAL',
+    message: 'sudo: a sudo -v request runs no command',
+  });
+});
+
 test('a denied sudo -v starts nothing', async (t) => {
   const { cone, asked } = await boot(t, { approve: () => 'deny' });
   const r = await cone('sudo -v; echo "rc $?"; sudo -n true || echo none; :');
