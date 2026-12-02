@@ -21,6 +21,33 @@ async function install(kernel, name, skip) {
   }
 }
 
+for (const users of ['off', 'enforce']) {
+  for (const emscripten of ['glue', 'kernel']) {
+    test(`wasm-coreutils removes ordinary top-level directories, ${emscripten}, users ${users}`, {
+      timeout: 60000,
+    }, async (t) => {
+      const kernel = await createNodeKernel({ users, emscripten });
+      t.after(() => kernel.terminate());
+      for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+      const run = (script, cwd = '/') => kernel.run(['bash', '-c', script], { cwd });
+      assert.equal((await run('mkdir /foo /bar /baz; echo data > /bar/f')).status, 0);
+      const removed = await run('rmdir foo && rm -r /bar && rmdir /baz');
+      assert.equal(removed.status, 0, removed.stderr);
+      assert.equal(
+        (await run('test ! -e /foo && test ! -e /bar && test ! -e /baz', '/tmp')).status,
+        0
+      );
+      const again = await run('mkdir /foo && rmdir /foo && test ! -e /foo', '/tmp');
+      assert.equal(again.status, 0, again.stderr);
+      assert.equal((await run('mkdir /scratch-mount')).status, 0);
+      await kernel.mount({ type: 'tmpfs', source: 'none', target: '/scratch-mount' });
+      const busy = await kernel.run(['rmdir', '/scratch-mount']);
+      assert.notEqual(busy.status, 0);
+      assert.match(busy.stderr, /Resource busy/);
+    });
+  }
+}
+
 const ROWS = [
   ['stat d/.', 'stat -c %F d/.'],
   ['stat absolute d/.', 'stat -c %F "$PWD/d/."'],

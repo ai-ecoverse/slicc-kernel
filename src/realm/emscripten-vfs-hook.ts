@@ -1,3 +1,4 @@
+import { emscriptenMountDirs } from './emscripten-mounts.ts';
 import {
   finalDots,
   flushLiveVfs,
@@ -10,10 +11,6 @@ import {
   useLiveChown,
 } from './live-vfs-fs.ts';
 import type { SyncFsPosixBridge } from './sync-fs-wire.ts';
-
-const MODULE_OWNED_DIRS = new Set(['dev', 'proc', 'sys']);
-
-const SYNTHETIC_DIRS = ['/usr', '/bin'];
 
 export interface EmscriptenFsForHook extends LiveMountFsApi {
   chdir(path: string): void;
@@ -35,42 +32,6 @@ export interface EmscriptenVfsHookDeps {
   cwd: string;
   warn: (message: string) => void;
   cred?: LiveCred;
-}
-
-const KERNEL_DEV_DIRS = ['/dev/shm'];
-
-function kernelDevDirs(bridge: SyncFsPosixBridge): string[] {
-  return KERNEL_DEV_DIRS.filter((dir) => {
-    try {
-      return bridge.stat(dir).isDirectory;
-    } catch {
-      return false;
-    }
-  });
-}
-
-function topLevelDirs(
-  bridge: SyncFsPosixBridge,
-  warn: (message: string) => void
-): string[] | undefined {
-  let names: string[];
-  try {
-    names = bridge.readdir('/');
-  } catch (err) {
-    warn(`cannot list the VFS root, nothing mounted: ${String(err)}`);
-    return undefined;
-  }
-  const candidates = names
-    .filter((name) => name && !name.includes('/') && !MODULE_OWNED_DIRS.has(name))
-    .map((name) => `/${name}`);
-  for (const dir of SYNTHETIC_DIRS) if (!candidates.includes(dir)) candidates.push(dir);
-  const dirs: string[] = [];
-  for (const dir of candidates) {
-    try {
-      if (bridge.stat(dir).isDirectory) dirs.push(dir);
-    } catch {}
-  }
-  return dirs;
 }
 
 interface MayDeleteFs {
@@ -100,14 +61,8 @@ export function mountVfsIntoEmscripten(
   deps: EmscriptenVfsHookDeps
 ): EmscriptenVfsHandle {
   const { bridge, warn } = deps;
-  const dirs = topLevelDirs(bridge, warn);
-  const { plugin, mounted } = mountLiveVfsDirs(
-    Fs,
-    bridge,
-    [...(dirs ?? []), ...kernelDevDirs(bridge)],
-    warn
-  );
-  if (dirs) liveRoot(Fs, bridge);
+  const { plugin, mounted } = mountLiveVfsDirs(Fs, bridge, emscriptenMountDirs(bridge), warn);
+  liveRoot(Fs, bridge);
   if (bridge.owners && Fs.lookupPath) useLiveChown(Fs as Parameters<typeof useLiveChown>[0]);
   if (bridge.links && Fs.lookupPath) readingLinks(Fs as Parameters<typeof readingLinks>[0]);
   linuxRmdir(Fs);
