@@ -4,30 +4,46 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
-import { FdTable, openPipe } from '../../src/kernel/fd-table.ts';
-import { WasmProcess } from '../../src/kernel/process.ts';
-import { scrubbed, scrubberOf } from '../../src/kernel/scrub-file.ts';
 
-test('a scrubbed stdout and its reopened writer redact a token split across them', async () => {
-  const { read, write } = openPipe();
-  const fds = new FdTable();
-  fds.installAt(
-    1,
-    scrubbed(write, scrubberOf([{ name: 'A', value: 'fixture-token', placeholder: 'MASK' }]), 60000)
-  );
-  const p = new WasmProcess(1, fds, { fs: {} });
-  const { json: fd } = await p.syscall({ op: 'fd-reopen', fd: 1, flags: 1 });
-  const push = (n, str) =>
-    p.syscall({ op: 'fd-write', fd: n, body: new TextEncoder().encode(str) });
-  try {
-    assert.equal((await push(1, 'fixture-')).ok, true);
-    await fds.close(1);
-    assert.equal((await push(fd, 'token')).ok, true);
-  } finally {
-    await fds.closeAll();
-  }
-  assert.equal(new TextDecoder().decode(await read.file.read(64)), 'MASK');
-  await read.release();
+test('a sealed guest writing a token across stdout and its reopened pipe emits only the placeholder', async (t) => {
+  let redeemed = false;
+  const sealed = async (req) => {
+    if (req.op === 'materialize') return { v: 1, ticket: '1'.repeat(32) };
+    if (req.op === 'materializeConsume' && req.trusted) {
+      redeemed = true;
+      return { values: { TOKEN: 'fixture-token' }, placeholders: { TOKEN: 'MASK' } };
+    }
+    return { v: 1, error: { code: 'EACCES' } };
+  };
+  const kernel = await createNodeKernel({ users: 'enforce', sealed });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  const path = '/usr/bin/bash';
+  const code =
+    'test "${#TOKEN}" = 13 || exit 7; exec 7>/dev/stdout; printf %s "${TOKEN:0:8}"; printf %s "${TOKEN:8}" >&7';
+  const request = JSON.stringify({
+    v: 1,
+    op: 'materialize',
+    argv: [path, '-c', code],
+    path,
+    cwd: '/',
+    names: ['TOKEN'],
+  });
+  const script = [
+    'exec 3<>/dev/sealed',
+    'printf %s "$REQ" >&3',
+    'read -r reply <&3',
+    `t=\${reply#*'"ticket":"'}`,
+    `t=\${t%%'"'*}`,
+    'exec 3>&-',
+    'TOKEN=MASK SLICC_SEALED_TICKET=$t /usr/bin/bash -c "$CODE"',
+  ].join('\n');
+  const result = await kernel.run(['bash', '-o', 'pipefail', '-c', 'bash -c "$BOOK" | cat'], {
+    cwd: '/',
+    env: { REQ: request, CODE: code, BOOK: script },
+  });
+  assert.ok(redeemed, result.stderr);
+  assert.deepEqual(result, { status: 0, stdout: 'MASK', stderr: '' });
 });
 
 async function install(kernel, name) {
