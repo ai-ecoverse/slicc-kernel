@@ -69,6 +69,11 @@ test('a mount target cannot be removed while its driver is attaching', {
   );
   try {
     await entered.promise;
+    assert.deepEqual(await k.run(['rm', '-rf', '/no/such/x']), {
+      status: 0,
+      stdout: '',
+      stderr: '',
+    });
     for (const path of ['/tree/disk', '/tree-link/disk', '/tree']) {
       const r = await k.run(['remove', path]);
       assert.deepEqual(r, { status: 0, stdout: 'EBUSY', stderr: '' }, path);
