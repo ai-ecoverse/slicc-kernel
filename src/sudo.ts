@@ -945,7 +945,7 @@ export class Sudo {
     return !(await this.trusted(path, true));
   }
 
-  async searched(fs: KernelFs, cred: Readonly<Cred>, path: string): Promise<string> {
+  private async searched(fs: KernelFs, cred: Readonly<Cred>, path: string): Promise<string> {
     const lstat = async (at: string) => {
       const st = await fs.lstat(at);
       if (st.isDirectory && !permits(cred, permOf(st), X_OK)) throw fsError('EACCES', at);
@@ -953,6 +953,16 @@ export class Sudo {
     };
     await lstat('/');
     return physicalPathAsync({ lstat, readlink: (at) => fs.readlink(at) }, path, true);
+  }
+
+  async executablePath(
+    fs: KernelFs,
+    cred: Readonly<Cred>,
+    asked: string
+  ): Promise<string | undefined> {
+    const path = await this.searched(fs, cred, asked);
+    const st = await fs.stat(path);
+    return st.isFile && (st.mode & 0o111) !== 0 ? path : undefined;
   }
 
   private async locate(
@@ -969,9 +979,8 @@ export class Sudo {
     let denial: Failure | undefined;
     for (const asked of candidates) {
       try {
-        const path = await this.searched(fs, cred, asked);
-        const st = await fs.stat(path);
-        if (st.isFile && (st.mode & 0o111) !== 0) return { path, asked };
+        const path = await this.executablePath(fs, cred, asked);
+        if (path !== undefined) return { path, asked };
       } catch (err) {
         const code = (err as { code?: string }).code;
         if (code === 'EACCES') denial = failed(code, `sudo: ${word}: Permission denied`);
@@ -1047,7 +1056,7 @@ export class Sudo {
     const [word = '', ...args] = r.argv;
     const argv = [r.path, ...args];
     if (!(await this.mayAsk(self, target, r, argv))) {
-      const quoted = argv.map(quoteWord).join(' ');
+      const quoted = r.argv.map(quoteWord).join(' ');
       return failed(
         'EACCES',
         `sudo: ${self.name} may no longer ask to run ${quoted} as ${target.name}`
@@ -1072,7 +1081,7 @@ export class Sudo {
         : failed('ENOENT', `sudo: ${word}: command not found`);
     }
     const { path, asked } = located;
-    if (path !== r.path) return failed('EPERM', `sudo: ${word} now runs ${path}, not ${r.path}`);
+    if (path !== r.path) return failed('EPERM', requestedText(quoteWord(word)));
     const bound = await this.bound(path, r.cwd, asked, undefined, reads);
     if (!bound) return failed('EPERM', requestedText((await this.missingBacking(r.bound)) ?? path));
     const changed = changedDecision(r.bound, r, bound, path);
@@ -1154,8 +1163,8 @@ export class Sudo {
     const grant = () =>
       this.grant(self, target, cred, parsed.command, path, cwd, call.term, bound, s.kept, asked);
     if (root || matching.some((rule) => rule.nopasswd)) return grant();
-    const quoted = argv.map(quoteWord).join(' ');
     if (matching.length === 0) {
+      const quoted = parsed.command.map(quoteWord).join(' ');
       return failed(
         'EPERM',
         `sudo: ${self.name} is not allowed to run ${quoted} as ${target.name}`

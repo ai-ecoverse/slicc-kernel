@@ -266,6 +266,7 @@ import {
   VISUDO_SOURCE,
 } from './sudo-command.ts';
 import { HEADER_BYTES as SHEBANG_MAX, type SudoFiles, type SudoReads } from './sudo-files.ts';
+import { quoteWord } from './sudoers.ts';
 import {
   type Account,
   credOf,
@@ -2228,9 +2229,12 @@ export class Launcher {
     const reads = prepared ?? (grant?.files && (await this.scriptReads(grant.files, cred, ppid)));
     if (grant?.asked && reads) {
       const destination = await this.sudoer
-        .searched(this.sudoFs(reads), cred, grant.asked)
-        .catch(refused);
-      if (destination !== file) throw new ChangedError(changedText(file), file);
+        .executablePath(this.sudoFs(reads), cred, grant.asked)
+        .catch(() => undefined);
+      if (destination !== file) {
+        const word = quoteWord(req.argv[0] ?? grant.asked);
+        throw new ChangedError(changedText(word), word);
+      }
     }
     const plan = await this.plan(file, req.argv, req.cwd, scope, {
       argv0: req.argv0,
@@ -5165,9 +5169,9 @@ export class Launcher {
     const planned = await this.planOne(req, ctx).catch((err: unknown) => {
       if (err instanceof ChangedError) requested(err);
       const code = sudoCause(err);
-      const word = grant.argv[0] ?? grant.file;
+      const word = quoteWord(grant.argv[0] ?? grant.asked);
       if (code === 'ENOENT') throw sudoFailure(code, `sudo: ${word}: command not found`);
-      throw sudoFailure(code, `sudo: ${grant.file}: ${ERRNO_TEXT[code] ?? code}`);
+      throw sudoFailure(code, `sudo: ${word}: ${ERRNO_TEXT[code] ?? code}`);
     });
     const pin = await this.unchanged(planned, grant.file, grant.cwd, grant).catch(requested);
     const fds = await this.sudoOutputs(options, caller, this.stackFor(tags, tagged.tagBase));

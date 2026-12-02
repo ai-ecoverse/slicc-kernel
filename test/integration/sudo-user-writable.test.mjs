@@ -595,8 +595,11 @@ test('sudo checks directory search permission as the target before asking about 
     return 'once';
   };
   const waited = await cone(`sudo -u cone ${route}`);
-  assert.equal(waited.status, 1);
-  assert.match(waited.stderr, /EACCES|Permission denied/);
+  assert.deepEqual(waited, {
+    status: 1,
+    stdout: '',
+    stderr: `sudo: ${route} changed since it was approved\n`,
+  });
   await assert.rejects(kernel.sudoRun(asked[0]), { code: 'EACCES' });
   const refused = await cone(`sudo -u cone ${route}`);
   assert.deepEqual(refused, {
@@ -605,4 +608,37 @@ test('sudo checks directory search permission as the target before asking about 
     stderr: `sudo: ${route}: Permission denied\n`,
   });
   assert.equal(asked.length, 2);
+});
+
+test('a named route that loses a directory before start is a changed approval', async (t) => {
+  const { kernel, root, policy, box } = await boot(t);
+  await policy('cone (cone) Cmnd *');
+  await kernel.writeFile('/opt/show/probe', '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+  await kernel.writeFile(
+    '/node_modules/approval-result/package.json',
+    JSON.stringify({
+      slicc: { commands: { 'approval-result': { abi: 'js', module: 'main.mjs' } } },
+    })
+  );
+  await kernel.writeFile(
+    '/node_modules/approval-result/main.mjs',
+    'export default async function main(ctx) { const result = await ctx.sudo(ctx.argv.slice(1)); await ctx.write(1, JSON.stringify(result)); }'
+  );
+  const route = 'step/../probe';
+  for (const replace of ['rmdir step', 'rmdir step && touch step']) {
+    assert.equal((await root('cd /opt/show && mkdir step')).status, 0);
+    box.approve = async () => {
+      assert.equal((await root(`cd /opt/show && ${replace}`)).status, 0);
+      return 'once';
+    };
+    const result = await kernel.run(['approval-result', '-u', 'cone', route], {
+      cwd: '/opt/show',
+      user: 'cone',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), {
+      errno: 'EPERM',
+      error: 'sudo: step/../probe changed since it was approved',
+    });
+  }
 });
