@@ -4,6 +4,7 @@ import { copyByBytes } from '../fs/copy.ts';
 import { chain } from '../fs/owners.ts';
 import {
   type CopyOptions,
+  type DirectoryMatch,
   type FsStat,
   inodeOf,
   type KernelFs,
@@ -1633,6 +1634,11 @@ class MountFs implements KernelFs {
       });
     }
     throw first ?? errnoError('EBUSY', `${path} holds a mount point`);
+  }
+
+  async mayMatchDirectory(paths: readonly string[], matches: DirectoryMatch): Promise<boolean> {
+    if (paths.some((p) => this.at(p))) return true;
+    return this.base.mayMatchDirectory?.(paths, matches) ?? true;
   }
 
   async rename(from: string, to: string, redirects = 0): Promise<void> {

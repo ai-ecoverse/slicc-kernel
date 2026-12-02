@@ -720,14 +720,29 @@ async function copyOp(
   return done;
 }
 
+const SAME_PREOPEN = Symbol('same preopen');
+
 async function runRename(
   entry: SyncFsTokenEntry,
   from: string,
   to: string,
   raw: string
 ): Promise<SyncFsResult> {
-  if (entry.preopened && (await samePreopen(entry.fs, entry.preopened, from, to))) return done;
-  await entry.fs.rename(renameSource(from, raw), to);
+  const { fs, preopened } = entry;
+  const source = renameSource(from, raw);
+  if (preopened && fs.checkedRename) {
+    try {
+      await fs.checkedRename(source, to, async (view) => {
+        if (await samePreopen(view, preopened, from, to)) throw SAME_PREOPEN;
+      });
+    } catch (err) {
+      if (err === SAME_PREOPEN) return done;
+      throw err;
+    }
+  } else {
+    if (preopened && (await samePreopen(fs, preopened, from, to))) return done;
+    await fs.rename(source, to);
+  }
   entry.renamed?.(from, to);
   const seq = entry.renameSeq?.(from, to);
   return seq === undefined ? done : json({ seq });
@@ -739,6 +754,8 @@ async function samePreopen(
   from: string,
   to: string
 ): Promise<boolean> {
+  if (from !== to && fs.mayMatchDirectory && !(await fs.mayMatchDirectory([from, to], preopened)))
+    return false;
   const source = await fs.lstat(from);
   if (!source.isDirectory) return false;
   const dest = await fs.lstat(to).catch((err: unknown) => {

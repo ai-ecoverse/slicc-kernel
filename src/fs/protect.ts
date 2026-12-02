@@ -6,6 +6,7 @@ import {
   type KernelFs,
   normalizePath,
   type PwriteOptions,
+  wrapRename,
 } from './types.ts';
 
 export interface Protection {
@@ -161,11 +162,11 @@ export class ProtectedFs {
         await check(args[0], false, true);
         return fs.rm(...args);
       },
-      async rename(from: string, to: string) {
+      ...wrapRename(fs, async (from, to, move) => {
         await check(from, false, true);
         await check(to, false, true);
-        return fs.rename(from, to);
-      },
+        return move();
+      }),
       async link(from: string, to: string, follow?: boolean) {
         await check(from, follow === true);
         await check(to, false);
