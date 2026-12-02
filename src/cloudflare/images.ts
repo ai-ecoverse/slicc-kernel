@@ -11,70 +11,105 @@ export async function digest(data: string | Uint8Array): Promise<string> {
 }
 
 const PAGE = 65536;
+const MALFORMED = new Error('malformed wasm module');
 
-function leb(bytes: Uint8Array, at: { i: number }): number {
-  let result = 0;
-  let scale = 1;
-  for (;;) {
-    const byte = bytes[at.i++] ?? 0;
-    result += (byte & 0x7f) * scale;
-    if ((byte & 0x80) === 0) return result;
-    scale *= 128;
+class Section {
+  readonly bytes: Uint8Array;
+  readonly end: number;
+  i: number;
+
+  constructor(bytes: Uint8Array, start: number, end: number) {
+    this.bytes = bytes;
+    this.i = start;
+    this.end = end;
+  }
+
+  byte(): number {
+    if (this.i >= this.end) throw MALFORMED;
+    return this.bytes[this.i++] ?? 0;
+  }
+
+  leb(): number {
+    let result = 0;
+    let scale = 1;
+    for (let n = 10; n > 0; n--) {
+      const byte = this.byte();
+      result += (byte & 0x7f) * scale;
+      if ((byte & 0x80) === 0) return result;
+      scale *= 128;
+    }
+    throw MALFORMED;
+  }
+
+  skip(length: number): void {
+    if (length > this.end - this.i) throw MALFORMED;
+    this.i += length;
+  }
+
+  name(): void {
+    this.skip(this.leb());
+  }
+
+  valtype(): void {
+    const code = this.byte();
+    if (code === 0x63 || code === 0x64) this.leb();
+  }
+
+  limits(): number {
+    const flags = this.byte();
+    const initial = this.leb();
+    if (flags & 1) this.leb();
+    return initial;
   }
 }
 
-function limits(bytes: Uint8Array, at: { i: number }): number {
-  const flags = bytes[at.i++] ?? 0;
-  const initial = leb(bytes, at);
-  if (flags & 1) leb(bytes, at);
-  return initial;
-}
-
-function skipImport(bytes: Uint8Array, at: { i: number }, kind: number): number | undefined {
-  if (kind === 0) leb(bytes, at);
+function skipImport(at: Section, kind: number): void {
+  if (kind === 0) at.leb();
   else if (kind === 1) {
-    at.i++;
-    limits(bytes, at);
-  } else if (kind === 2) return limits(bytes, at);
-  else if (kind === 3) at.i += 2;
-  else if (kind === 4) {
-    at.i++;
-    leb(bytes, at);
+    at.valtype();
+    at.limits();
+  } else if (kind === 3) {
+    at.valtype();
+    at.byte();
+  } else if (kind === 4) {
+    at.byte();
+    at.leb();
+  } else throw MALFORMED;
+}
+
+function importedPages(at: Section): number | undefined {
+  const count = at.leb();
+  if (count > at.end - at.i) throw MALFORMED;
+  for (let n = count; n > 0; n--) {
+    at.name();
+    at.name();
+    const kind = at.byte();
+    if (kind === 2) return at.limits();
+    skipImport(at, kind);
   }
   return undefined;
 }
 
-function skipName(bytes: Uint8Array, at: { i: number }): void {
-  const length = leb(bytes, at);
-  at.i += length;
-}
-
-function importedPages(bytes: Uint8Array, at: { i: number }): number | undefined {
-  for (let n = leb(bytes, at); n > 0; n--) {
-    skipName(bytes, at);
-    skipName(bytes, at);
-    const pages = skipImport(bytes, at, bytes[at.i++] ?? 0);
-    if (pages !== undefined) return pages;
+function pagesOf(bytes: Uint8Array): number {
+  const file = new Section(bytes, 8, bytes.length);
+  let pages: number | undefined;
+  while (file.i < file.end) {
+    const id = file.byte();
+    const size = file.leb();
+    const at = new Section(bytes, file.i, file.i + size);
+    file.skip(size);
+    pages ??= id === 2 ? importedPages(at) : id === 5 && at.leb() > 0 ? at.limits() : undefined;
   }
-  return undefined;
+  return pages ?? 0;
 }
 
 export function initialMemory(bytes: Uint8Array): number {
-  const at = { i: 8 };
-  while (at.i < bytes.length) {
-    const id = bytes[at.i++];
-    const size = leb(bytes, at);
-    const end = at.i + size;
-    const pages =
-      id === 2
-        ? importedPages(bytes, at)
-        : id === 5 && leb(bytes, at) > 0
-          ? limits(bytes, at)
-          : undefined;
-    if (pages !== undefined) return pages * PAGE;
-    at.i = end;
+  try {
+    return pagesOf(bytes) * PAGE;
+  } catch (err) {
+    if (err === MALFORMED) return 0;
+    throw err;
   }
-  return 0;
 }
 
 export interface ImageSource {
