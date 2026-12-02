@@ -31,6 +31,7 @@ import {
 } from '../realm/sync-fs-wire.ts';
 import type { BlockedMask } from '../realm/sync-sab-wire.ts';
 import {
+  changedText,
   type SudoCall,
   type SudoResult,
   type SudoStdin,
@@ -1039,6 +1040,7 @@ export class WasmProcess {
       nodes: this.nodes,
     });
     child.replacements = this.replacements;
+    if (attrs.session) child.detachedTty = true;
     let held: OpenFile | undefined;
     let tracked: OpenDirectory | undefined;
     let moved = false;
@@ -2070,13 +2072,12 @@ export class WasmProcess {
       );
     const file = this.fds.get(req.fd).file;
     if (req.flags & 0o200000 && !file.stat) throw new KernelError('ENOTDIR');
-    if (file.stat) {
-      const metadata = await file.stat();
+    if (file.metadataRef) return this.fds.install(file.metadataRef(), 3);
+    if (file.stat)
       return this.fds.install(
-        new OpenFile({ pathOnly: true, stat: async () => metadata, close: () => {} }),
+        new OpenFile({ pathOnly: true, stat: file.stat.bind(file), close: () => {} }),
         3
       );
-    }
     const info = this.fdInfo(req.fd);
     const path = file.fifo ?? info.name ?? `/proc/self/fd/${req.fd}`;
     const mode =
@@ -2819,7 +2820,10 @@ export class WasmProcess {
     return this.options.jobs?.getsid(this.pid, 0) ?? this.pid;
   }
 
+  private detachedTty = false;
+
   private controllingTerminal(): KernelTty | undefined {
+    if (this.detachedTty) return undefined;
     const session = this.options.jobs?.controllingTerminal(this.pid);
     return session === undefined ? this.fds.stdioTerminal() : (session ?? undefined);
   }
@@ -3122,7 +3126,8 @@ export class WasmProcess {
         }),
       };
     } catch (err) {
-      if (err instanceof ChangedError) return { error: err.notice, errno: err.code };
+      if (err instanceof ChangedError)
+        return { error: changedText(argv[0] ?? asked), errno: err.code };
       throw err;
     }
   }

@@ -505,6 +505,7 @@ export class VfsNode {
   }
 
   private markDirty(): void {
+    if (this.orphaned) this.clock.mtimeMs = this.clock.ctimeMs = Date.now();
     this.dirty = true;
     this.recount();
     if (!this.orphaned) this.onDirty?.();
@@ -1245,6 +1246,16 @@ function description(
 
   const open: OpenFile = new OpenFile({
     ...(opts.flags & PATH_ONLY ? { pathOnly: true } : {}),
+    metadataRef() {
+      if (nodes) node.opens++;
+      return description(
+        node,
+        nodes,
+        { path: node.path, flags: PATH_ONLY, position: 0 },
+        false,
+        false
+      );
+    },
     async reopen(flags, _, authorize) {
       const owner = node.orphaned
         ? node.owner

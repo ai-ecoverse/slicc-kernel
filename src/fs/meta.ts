@@ -26,6 +26,7 @@ export interface MetaEntry {
     to: string;
     at: number;
     replace?: true;
+    privateCopy?: true;
     lock?: string;
     root?: { ino: number; uid?: number; gid?: number; mode?: number };
   };

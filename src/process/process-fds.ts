@@ -1041,15 +1041,16 @@ function linkStdio(Fs: ProcessFs): void {
 
 function reopenDetached(fs: ProcessFs, original: ProcessStream, flags: number): ProcessStream {
   if (flags & 0o200000) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
-  if (flags & O_PATH) throw new fs.ErrnoError(wasiErrno('EACCES'));
-  const node = original.node as unknown as LiveFsNode;
-  const inode = detachedInode({ ...node.live.stat, mode: node.mode });
-  const error = reopenError(inode, flags, fs.sliccCred);
-  if (error) throw new fs.ErrnoError(wasiErrno(error));
-  if (flags & O_TRUNC) node.node_ops.truncateDetached(node);
+  if (!(flags & O_PATH)) {
+    const node = original.node as unknown as LiveFsNode;
+    const inode = detachedInode({ ...node.live.stat, mode: node.mode });
+    const error = reopenError(inode, flags, fs.sliccCred);
+    if (error) throw new fs.ErrnoError(wasiErrno(error));
+    if (flags & O_TRUNC) node.node_ops.truncateDetached(node);
+  }
   const copy = fs.dupStream(original, -1);
   copy.shared = { ...original.shared };
-  copy.flags = flags & (O_ACCMODE | STATUS_FLAGS);
+  copy.flags = flags & O_PATH ? O_PATH : flags & (O_ACCMODE | STATUS_FLAGS);
   copy.position = 0;
   copy.ungotten = [];
   copy.error = false;

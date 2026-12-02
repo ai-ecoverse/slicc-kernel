@@ -93,6 +93,7 @@ export const STATUS_FLAGS = 0o2000 | 0o4000;
 
 export interface KernelFile {
   pathOnly?: true;
+  metadataRef?(): OpenFile;
   reopen?(
     flags: number,
     open: ReopenFile,

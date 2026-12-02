@@ -172,6 +172,22 @@ for (const [name, options] of MODES) {
     assert.equal(run.status, 0);
   });
 
+  test(`a metadata-only reopen in ${name} mode tracks the held inode, not its replacement`, {
+    skip,
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    const run = await asCone(kernel, ['pathfd', 'metadata']);
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.deepEqual(lines(run), [
+      'reference ok',
+      'write after source close ok',
+      'times ok',
+      'last reference ok',
+      'not replacement ok',
+      'spawn ok',
+    ]);
+  });
+
   test(`reopening an unlinked file in ${name} mode holds the same file with an independent offset`, {
     skip,
   }, async (t) => {

@@ -36,6 +36,18 @@ async function kernelWith(t, users = 'enforce', extra = []) {
 const ok = (stdout) => ({ status: 0, stdout, stderr: '' });
 
 for (const users of ['off', 'enforce']) {
+  test(`coreutils mkfifo honours the inherited umask at creation, users ${users}`, {
+    timeout: 60000,
+  }, async (t) => {
+    const bash = await kernelWith(t, users);
+    assert.deepEqual(
+      await bash(
+        'set -e; umask 077; mkfifo /tmp/private /dev/shm/private; umask 027; mkfifo /tmp/group; umask 000; mkfifo /tmp/all; stat -c %a /tmp/private /dev/shm/private /tmp/group /tmp/all'
+      ),
+      ok('600\n600\n640\n666\n')
+    );
+  });
+
   test(`mkfifo makes a FIFO that a writer and a reader in two processes meet in, users ${users} (#896)`, {
     timeout: 60_000,
   }, async (t) => {

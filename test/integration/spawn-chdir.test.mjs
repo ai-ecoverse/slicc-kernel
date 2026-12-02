@@ -20,6 +20,63 @@ async function install(kernel, name, skip) {
   }
 }
 
+const OPEN_DEV = `import errno, os, sys
+which = sys.argv[1]
+def spawn(path, flags, cmd, extra=()):
+    args = ['sh', '-c', cmd]
+    pid = os.posix_spawn('/bin/sh', args, os.environ, file_actions=[*extra, (os.POSIX_SPAWN_OPEN, 80, path, flags, 0o600)])
+    assert os.waitpid(pid, 0)[1] == 0, path
+if which == 'tty':
+    spawn('/dev/tty', os.O_RDWR, 'test -t 80 && echo terminal >&80')
+elif which == 'detached':
+    try: spawn('/dev/tty', os.O_RDWR, 'exit 0')
+    except OSError as e: assert e.errno == errno.ENXIO, e
+    else: raise AssertionError('opened a nonexistent controlling terminal')
+else:
+    spawn('/dev/zero', os.O_RDONLY, 'dd bs=1 count=1 <&80 2>/dev/null | od -An -tu1')
+    spawn('/dev/urandom', os.O_RDONLY, 'dd bs=1 count=8 <&80 2>/dev/null | wc -c')
+    for path in ('/dev/stdout', '/dev/fd/1', '/proc/self/fd/1'):
+        spawn(path, os.O_WRONLY, 'echo alias >&80')
+    spawn('/dev/stderr', os.O_WRONLY, 'echo err >&80')
+    os.symlink('/dev/zero', '/tmp/zero-link')
+    spawn('/tmp/zero-link', os.O_RDONLY, 'dd bs=1 count=1 <&80 2>/dev/null | od -An -tu1')
+    local = os.open('/dev/zero', os.O_RDONLY)
+    spawn('/proc/self/fd/%d' % local, os.O_RDONLY, 'dd bs=1 count=1 <&80 2>/dev/null | od -An -tu1')
+    spawn('/dev/fd/81', os.O_RDONLY, 'dd bs=1 count=1 <&80 2>/dev/null | od -An -tu1', [(os.POSIX_SPAWN_OPEN, 81, '/dev/zero', os.O_RDONLY, 0)])`;
+
+for (const users of ['off', 'enforce']) {
+  test(`WASIX spawn opens devices and fd aliases in the child's action table, users ${users}`, {
+    timeout: 90000,
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users });
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils', 'wasix-python']) await install(kernel, name);
+    const program = ['python3', '-c', OPEN_DEV];
+    const result = await kernel.run([...program, 'devices']);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.stdout.trim().split(/\s+/), [
+      '0',
+      '8',
+      'alias',
+      'alias',
+      'alias',
+      '0',
+      '0',
+      '0',
+    ]);
+    assert.equal(result.stderr, 'err\n');
+    const detached = await kernel.run([...program, 'detached']);
+    assert.equal(detached.status, 0, detached.stderr);
+    const term = await kernel.openTerminal([...program, 'tty']);
+    let out = '';
+    term.onData = (b) => {
+      out += new TextDecoder().decode(b);
+    };
+    assert.equal(await term.exited, 0, out);
+    assert.match(out, /terminal/);
+  });
+}
+
 const SPAWN = [
   'import ctypes, errno, os',
   'libc = ctypes.CDLL(None)',

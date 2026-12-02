@@ -243,6 +243,16 @@ test('an attribute spawn searches its supplied PATH from the action cwd, even fo
   assert.deepEqual(await run(0, 'bin', 'path-only'), { status: 44, stdout: '', stderr: '' });
 });
 
+test('a spawn /dev/tty open succeeds on the parent terminal but fails after SETSID', async () => {
+  const term = await kernel.openTerminal(['/tmp/spawnattrs.wasm', 'tty-session']);
+  let output = '';
+  term.onData = (bytes) => {
+    output += new TextDecoder().decode(bytes);
+  };
+  assert.equal(await term.exited, 0, output);
+  assert.equal(output.trim(), '0 60');
+});
+
 test('proc_spawn3 and posix_spawn1 report the same open-action results', async () => {
   const setup = await kernel.run(['bash', '-c', 'ln -s /tmp/attr-loop /tmp/attr-loop']);
   assert.equal(setup.status, 0, setup.stderr);
