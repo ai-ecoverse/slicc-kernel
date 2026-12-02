@@ -52,6 +52,21 @@ for (const users of ['off', 'enforce']) {
   }
 }
 
+test('a kernel-personality rename forgets a removed projection within the same process', async (t) => {
+  const kernel = await createNodeKernel({ emscripten: 'kernel' });
+  t.after(() => kernel.terminate());
+  for (const file of ['package.json', 'bin/slashcalls', 'bin/slashcalls.wasm'])
+    await kernel.writeFile(
+      '/node_modules/slashcalls/' + file,
+      await readFile(new URL('fixtures/slashcalls/' + file, import.meta.url))
+    );
+  await kernel.writeFile('/work/first', 'old');
+  await kernel.writeFile('/tmp/new', 'replacement');
+  const r = await kernel.run(['slashcalls', 'drop-mount']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(new TextDecoder().decode(await kernel.readFile('/work')), 'replacement');
+});
+
 const ROWS = [
   ['stat d/.', 'stat -c %F d/.'],
   ['stat absolute d/.', 'stat -c %F "$PWD/d/."'],

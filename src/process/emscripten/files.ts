@@ -835,11 +835,11 @@ function parentOf(path: string): string {
   return slash <= 0 ? '/' : path.slice(0, slash);
 }
 
-function mountOf(ctx: EmContext, state: FilesState, dir: string): string {
+function mountOf(dir: string): string {
   if (dir === '/dev/shm' || dir.startsWith('/dev/shm/')) return '/dev/shm';
   if (dir === '/') return '/';
   const top = `/${dir.split('/')[1]}`;
-  return mountPoints(ctx, state).has(top) ? top : '/';
+  return OWN_MOUNTS.has(top.slice(1)) ? top : '/';
 }
 
 const OWN_MOUNTS: ReadonlySet<string> = new Set(['dev', 'proc', 'sys']);
@@ -865,13 +865,14 @@ function mountPoints(ctx: EmContext, state: FilesState): Set<string> {
   return out;
 }
 
-function removeDir(ctx: EmContext, path: string): void {
+function removeDir(ctx: EmContext, state: FilesState, path: string): void {
   devRemove(ctx, path);
   if (path === '/' || OWN_MOUNTS.has(path.slice(1)) || EMSCRIPTEN_FIXED_DIRS.includes(path)) {
     ctx.host.o.fs.lstat(path);
     throw new EmError(EM.BUSY);
   }
   ctx.host.o.fs.rmdir(path);
+  state.mounts?.delete(path);
 }
 
 function renamePath(
@@ -892,7 +893,7 @@ function renamePath(
     fs.lstat(from);
     throw new EmError(EM.BUSY);
   }
-  if (mountOf(ctx, state, parentOf(from)) !== mountOf(ctx, state, parentOf(to))) {
+  if (mountOf(parentOf(from)) !== mountOf(parentOf(to))) {
     fs.lstat(from);
     throw new EmError(EM.XDEV);
   }
@@ -1263,7 +1264,7 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
       throw new EmError(EM.BUSY);
     }),
     __syscall_rmdir: negated((p: number) =>
-      removeDir(ctx, named(ctx, AT_FDCWD, str(p), EM.INVAL, EM.NOTEMPTY))
+      removeDir(ctx, state, named(ctx, AT_FDCWD, str(p), EM.INVAL, EM.NOTEMPTY))
     ),
     __syscall_symlinkat: negated((target: number, dirfd: number, p: number) => {
       const [to, raw] = [str(target), str(p)];
@@ -1294,7 +1295,7 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
         throw new EmError(st.isDirectory ? EM.ISDIR : EM.NOTDIR);
       }
       if (flags === 0) return void unlinkPath(ctx, named(ctx, dirfd, raw, EM.ISDIR));
-      removeDir(ctx, named(ctx, dirfd, raw, EM.INVAL, EM.NOTEMPTY));
+      removeDir(ctx, state, named(ctx, dirfd, raw, EM.INVAL, EM.NOTEMPTY));
     }),
     __syscall_utimensat: negated((dirfd: number, p: number, ptr: number, flags: number) => {
       const [atime, mtime] = times(ctx, ptr);
