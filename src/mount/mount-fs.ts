@@ -1433,8 +1433,11 @@ class MountFs implements KernelFs {
   }
 
   async createExclusive(path: string, owner?: NewOwner, redirects = 0): Promise<void> {
+    const real = normalizePath(path);
+    const found = this.at(real);
+    if (found) return this.createMounted(found, real, owner);
     const exclusive = this.base.createExclusive?.bind(this.base);
-    if (!this.at(path) && exclusive) {
+    if (exclusive) {
       return this.based(
         [path],
         redirects,
@@ -1448,6 +1451,30 @@ class MountFs implements KernelFs {
     );
     if (there) throw errnoError('EEXIST', path);
     await this.writeFile(path, new Uint8Array(0), owner);
+  }
+
+  private async createMounted(found: Located, real: string, owner?: NewOwner): Promise<void> {
+    const { mount, rel } = found;
+    if (rel === '/') throw errnoError('EEXIST', real);
+    this.writable(mount, real);
+    if (owner?.fifo) return this.mkfifo(found, real, owner);
+    const made = await this.driverOwner(found, real, owner, false);
+    await this.table.commit(real);
+    this.table.forget(mount, real);
+    try {
+      const fh = (await mount.conn.call({
+        op: 'open',
+        path: rel,
+        write: true,
+        create: true,
+        exclusive: true,
+        truncate: false,
+        ...made,
+      })) as number;
+      await mount.conn.call({ op: 'release', fh });
+    } finally {
+      this.table.forget(mount, real);
+    }
   }
 
   async lstat(path: string, redirects = 0): Promise<FsStat> {

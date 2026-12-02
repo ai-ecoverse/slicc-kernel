@@ -1157,6 +1157,7 @@ On a private root (no peer transport), an absent or explicitly unsupported nativ
   - Its default export receives `{ fetch }`, the kernel's network transport. It returns `{ handlers, capabilities }`.
   - Its worker gets a JS program's lockdown before the module loads: its own `fetch`, `WebSocket`, storage and workers are `undefined`, and a worker where one cannot be removed does not start the driver.
   - The handlers are path-based: `getattr`, `readdir`, `open`/`read`/`write`/`release` on handles, `mkdir`, `rmdir`, `unlink`, `rename`, and optionally `symlink`, `readlink`, `setattr` (`mode`, `mtime`, `atime`, `size` to truncate, and `uid`/`gid`) and `statfs`. An attribute may carry `atime`; a driver that leaves it out reports its `mtime` as the access time, and ignores the `atime` of a `setattr` (hostfs and fsa do). tmpfs keeps both: `touch -a` and `utimensat` set its access time, and reading a file leaves it, as with `noatime`.
+  - For `open(path, { create: true, exclusive: true, ... })`, the driver must create a new entry atomically or return `EEXIST` without touching the entry that won the race. A driver without an atomic primitive must reject the request with `ENOTSUP`, not emulate it with a lookup and a write.
   - An optional `mount({ source, options })` handler validates the source.
   - Errors carry a POSIX `code`.
   - `@ai-ecoverse/slicc-kernel/driver` exports the types and `fsError`.

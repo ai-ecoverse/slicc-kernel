@@ -280,7 +280,7 @@ export function hostfsHandlers(
     try {
       return { opened: await opening(), restore: undefined };
     } catch (err) {
-      if (!flags.write || codeOf(err) !== 'EACCES') throw err;
+      if (!flags.write || flags.exclusive || codeOf(err) !== 'EACCES') throw err;
       const was = await client.call<DriverAttr>('stat', { path: rel(path) });
       const mode = was.mode ?? 0;
       if (mode & 0o200) throw err;
