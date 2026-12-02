@@ -30,6 +30,7 @@ import {
 } from '../realm/sync-fs-wire.ts';
 import type { BlockedMask } from '../realm/sync-sab-wire.ts';
 import {
+  changedText,
   type SudoCall,
   type SudoResult,
   type SudoStdin,
@@ -3125,7 +3126,8 @@ export class WasmProcess {
         }),
       };
     } catch (err) {
-      if (err instanceof ChangedError) return { error: err.notice, errno: err.code };
+      if (err instanceof ChangedError)
+        return { error: changedText(argv[0] ?? asked), errno: err.code };
       throw err;
     }
   }

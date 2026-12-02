@@ -247,7 +247,6 @@ import { SEALED_BIN, SEALED_COMMAND, SEALED_SOURCE } from './sealed-command.ts';
 import {
   type ApproveHook,
   changedFile,
-  changedText,
   requestedText,
   Sudo,
   type SudoCall,
@@ -266,6 +265,7 @@ import {
   VISUDO_SOURCE,
 } from './sudo-command.ts';
 import { HEADER_BYTES as SHEBANG_MAX, type SudoFiles, type SudoReads } from './sudo-files.ts';
+import { quoteWord } from './sudoers.ts';
 import {
   type Account,
   credOf,
@@ -566,8 +566,7 @@ function refuseChanged(
   approved: Readonly<Record<string, string>>,
   now: Readonly<Record<string, string>>
 ): void {
-  const changed = changedFile(approved, now);
-  if (changed !== undefined) throw new ChangedError(changedText(changed), changed);
+  if (changedFile(approved, now) !== undefined) throw new ChangedError();
 }
 
 const O_WRONLY = 0o1;
@@ -590,10 +589,14 @@ function sudoCause(err: unknown): string {
   return code;
 }
 
-function requested(err: unknown): never {
-  if (err instanceof ChangedError) throw sudoFailure(err.code, requestedText(err.file));
-  throw err;
-}
+const LOST_ROUTE: ReadonlySet<unknown> = new Set([
+  'ENOENT',
+  'ENOTDIR',
+  'EACCES',
+  'ELOOP',
+  'ESTALE',
+  'ENAMETOOLONG',
+]);
 
 export interface SudoRunRequest {
   stdout?: unknown;
@@ -2220,18 +2223,22 @@ export class Launcher {
     const refused = (err: unknown): never => {
       throw codeOf(err) === 'EACCES' ? new SpawnError('EACCES') : err;
     };
+    const lost = (err: unknown): never => {
+      if (LOST_ROUTE.has(codeOf(err))) throw new ChangedError();
+      throw err;
+    };
     const { file, parentHops } = await this.execFile(
       req.file,
       req.cwd,
       this.execGuard(cred, ppid),
       ppid
-    ).catch(refused);
+    ).catch(grant?.files ? lost : refused);
     const reads = prepared ?? (grant?.files && (await this.scriptReads(grant.files, cred, ppid)));
     if (grant?.asked && reads) {
       const destination = await this.sudoer
-        .searched(this.sudoFs(reads), cred, grant.asked)
-        .catch(refused);
-      if (destination !== file) throw new ChangedError(changedText(file), file);
+        .executablePath(this.sudoFs(reads), cred, grant.asked)
+        .catch(lost);
+      if (destination !== file) throw new ChangedError();
     }
     const plan = await this.plan(file, req.argv, req.cwd, scope, {
       argv0: req.argv0,
@@ -2256,10 +2263,7 @@ export class Launcher {
   ): Promise<void> {
     const reads = this.sudoer.reads();
     const { planned } = await this.plan(file, req.argv, req.cwd, scope, { reads });
-    if (!planned) {
-      const gone = (await this.sudoer.missingBacking((grant.files as SudoFiles).hashes)) ?? file;
-      throw new ChangedError(changedText(gone), gone);
-    }
+    if (!planned) throw new ChangedError();
     await this.unchanged({ ...planned, reads }, file, req.cwd, grant);
   }
 
@@ -2456,7 +2460,7 @@ export class Launcher {
     const now = await (planned.reads as SudoReads).bind([file, grant.asked ?? file, ...files]);
     refuseChanged(approved.hashes, now.hashes);
     refuseChanged(approved.routes, now.routes);
-    if (now.chainSha256 !== approved.chainSha256) throw new ChangedError(changedText(file), file);
+    if (now.chainSha256 !== approved.chainSha256) throw new ChangedError();
     return { pinned: approved };
   }
 
@@ -2469,7 +2473,7 @@ export class Launcher {
     if (!grant) return undefined;
     return async (next) => {
       const chain = (p: Planned) => [...(p.via ?? []), ...(p.binfmts ?? [])];
-      if (!sameList(chain(next), chain(planned))) throw new ChangedError(changedText(file), file);
+      if (!sameList(chain(next), chain(planned))) throw new ChangedError();
       await this.unchanged(next, file, cwd, grant);
     };
   }
@@ -2479,14 +2483,14 @@ export class Launcher {
     cred: Readonly<Cred>,
     pid: number
   ): Promise<SudoReads> {
-    await this.checkRoutes(files, false);
+    await this.checkRoutes(files);
     const snapshots = new Map<string, Uint8Array>();
     const reads = this.sudoer.reads(snapshots);
     const guard = { fs: this.sudoFs(reads), dac: this.dac as Dac, cred, pid, links: cred.euid };
     for (const path of files.scripts ?? []) {
       const real = files.routes[path] as string;
       const walked = await need(guard, 'open', path, R_OK, { directory: false });
-      if (walked.missing || walked.path !== real) throw new ChangedError(changedText(path), path);
+      if (walked.missing || walked.path !== real) throw new ChangedError();
       if (!snapshots.has(real))
         snapshots.set(real, new Uint8Array(await this.noLinksFs.readFileBuffer(real)));
     }
@@ -2500,15 +2504,14 @@ export class Launcher {
       const real = files.routes[path];
       if (real === undefined) continue;
       const bytes = reads.snapshots.get(real);
-      if (!bytes) throw new ChangedError(changedText(path), path);
+      if (!bytes) throw new ChangedError();
       args[args.length - fromEnd] = scriptFd(fds, bytes);
     }
     return { ...planned, args };
   }
 
-  private async checkRoutes(files: SudoFiles, loading: boolean): Promise<void> {
-    const file = await this.sudoer.moved(files, loading);
-    if (file !== undefined) throw new ChangedError(changedText(file), file);
+  private async checkRoutes(files: SudoFiles): Promise<void> {
+    if (await this.sudoer.moved(files)) throw new ChangedError();
   }
 
   private async pinOf(path: string, caller: LoadCaller): Promise<Record<string, string>> {
@@ -2517,7 +2520,7 @@ export class Launcher {
     const real = await this.sudoer.real(path);
     const approved = pinned.routes[path];
     if (approved !== real && (approved !== undefined || !(await this.sudoer.trustedThrough(path))))
-      throw new ChangedError(changedText(real), real);
+      throw new ChangedError();
     const hex = pinned.hashes[real];
     return hex === undefined ? {} : { [real]: hex };
   }
@@ -3059,7 +3062,7 @@ export class Launcher {
     const own = env.HOSTNAME;
     if (asked.target.abi === 'wasi') env.HOSTNAME = this.hostname;
     const planned = chosen(asked, env);
-    if (req.pinned) await this.checkRoutes(req.pinned, true);
+    if (req.pinned) await this.checkRoutes(req.pinned);
     const caller = {
       pid: req.ppid ?? 0,
       uid: req.cred.euid,
@@ -5164,12 +5167,16 @@ export class Launcher {
     this.resetCatalogs();
     const req = { file: grant.file, argv: grant.argv, env: grant.env, cwd: grant.cwd };
     const ctx = { ppid: 0, cred: grant.cred, scope: '', grant };
+    const word = grant.argv[0] ?? grant.asked;
+    const requested = (err: unknown): never => {
+      if (err instanceof ChangedError) throw sudoFailure(err.code, requestedText(word));
+      throw err;
+    };
     const planned = await this.planOne(req, ctx).catch((err: unknown) => {
       if (err instanceof ChangedError) requested(err);
       const code = sudoCause(err);
-      const word = grant.argv[0] ?? grant.file;
-      if (code === 'ENOENT') throw sudoFailure(code, `sudo: ${word}: command not found`);
-      throw sudoFailure(code, `sudo: ${grant.file}: ${ERRNO_TEXT[code] ?? code}`);
+      if (code === 'ENOENT') throw sudoFailure(code, `sudo: ${quoteWord(word)}: command not found`);
+      throw sudoFailure(code, `sudo: ${quoteWord(word)}: ${ERRNO_TEXT[code] ?? code}`);
     });
     const pin = await this.unchanged(planned, grant.file, grant.cwd, grant).catch(requested);
     const fds = await this.sudoOutputs(options, caller, this.stackFor(tags, tagged.tagBase));
