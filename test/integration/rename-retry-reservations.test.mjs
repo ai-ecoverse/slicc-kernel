@@ -72,9 +72,14 @@ test('another conflicting caller sees a peer release while the first reservation
     }
     return under(p);
   });
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const first = fs.mkdir('/a/x', { recursive: true });
   try {
     await waiting.promise;
+    now += 249;
+    t.mock.timers.tick(249);
     allowed.add('x');
     await new OpfsFs(root, meta).reconcile();
     const done = calls.length;
