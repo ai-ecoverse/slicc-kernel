@@ -291,10 +291,8 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     ttyOwner(name) {
       return json(call({ op: 'fd-tty-owner', name }, `fd-tty-owner ${name}`)) as TtyOwner | null;
     },
-    openTty(name) {
-      const req =
-        name === undefined ? { op: 'fd-open-tty' as const } : { op: 'fd-open-tty' as const, name };
-      return json(call(req, `fd-open-tty ${name ?? ''}`)) as number;
+    openTty(name, flags = 2) {
+      return json(call({ op: 'fd-open-tty', name, flags }, `fd-open-tty ${name ?? ''}`)) as number;
     },
     tcgets(fd) {
       return json(call({ op: 'tty-get', fd }, `tty-get ${fd}`)) as Termios;
@@ -306,11 +304,13 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     winsize(fd) {
       return json(call({ op: 'tty-winsz', fd }, `tty-winsz ${fd}`)) as [number, number];
     },
-    openPty() {
-      return json(call({ op: 'pty-open' }, 'pty-open')) as number;
+    openPty(flags = 2) {
+      return json(call({ op: 'pty-open', flags }, 'pty-open')) as number;
     },
-    openPts(n, noctty) {
-      return json(call({ op: 'pty-slave-open', n, noctty }, `pty-slave-open ${n}`)) as number;
+    openPts(n, noctty, flags = 2) {
+      return json(
+        call({ op: 'pty-slave-open', n, noctty, flags }, `pty-slave-open ${n}`)
+      ) as number;
     },
     openSealed(flags) {
       return json(call({ op: 'fd-open-sealed', flags }, 'fd-open-sealed')) as number;

@@ -239,6 +239,61 @@ test('env_keep matches as sudo does: * wildcards, NAME=value patterns, no bash f
   assert.deepEqual([user.USER, user.LOGNAME, user.HOME], ['cone', 'cone', '/root']);
 });
 
+test('env_keep preserves distinct USER and LOGNAME values when either name matches', async (t) => {
+  const { coneEnv, policy } = await boot(t);
+  for (const name of ['USER', 'LOGNAME']) {
+    await policy(`Defaults env_keep += "${name}"`);
+    const env = await coneEnv('USER=short LOGNAME=login');
+    assert.deepEqual([env.USER, env.LOGNAME], ['short', 'login']);
+  }
+});
+
+test('proc-sudo bounds the submitted environment before approval, including entries env_keep would discard', async (t) => {
+  const { kernel, asked } = await boot(t, { approve: () => 'deny' });
+  const pkg = '/node_modules/env-budget';
+  await kernel.writeFile(
+    `${pkg}/package.json`,
+    JSON.stringify({ slicc: { commands: { 'env-budget': { abi: 'js', module: 'main.mjs' } } } })
+  );
+  await kernel.writeFile(
+    `${pkg}/main.mjs`,
+    `export default async function main(ctx) {
+    for (const name of Object.keys(ctx.env)) delete ctx.env[name];
+    const mode = ctx.argv[1];
+    if (mode.startsWith('count')) {
+      const count = mode === 'count' ? 4096 : 4097;
+      for (let i = 0; i < count; i++) ctx.env['V' + i] = '';
+    } else {
+      ctx.env.V = 'é'.repeat(524286) + 'x' + (mode === 'bytes' ? '' : 'x');
+    }
+    const answer = await ctx.sudo(['true']);
+    await ctx.write(1, JSON.stringify(answer));
+  }`
+  );
+  for (const [mode, expected] of [
+    ['count', 'EACCES'],
+    ['count-over', 'E2BIG'],
+    ['bytes', 'EACCES'],
+    ['bytes-over', 'E2BIG'],
+  ]) {
+    const before = asked.length;
+    const r = await kernel.run(['env-budget', mode], { user: 'cone', cwd: '/home/cone' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(
+      JSON.parse(r.stdout),
+      {
+        errno: expected,
+        error:
+          expected === 'E2BIG'
+            ? 'sudo: the submitted environment is too large'
+            : 'sudo: approval denied',
+      },
+      mode
+    );
+    assert.equal(asked.length - before, expected === 'E2BIG' ? 0 : 1, mode);
+  }
+});
+
 test('sudo -l shows the env_keep entries that match the caller as sudo does, and visudo -c accepts and lists them', async (t) => {
   const { root, cone, lars, scoop, write } = await boot(t, {
     lines: [

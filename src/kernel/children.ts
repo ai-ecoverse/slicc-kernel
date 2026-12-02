@@ -13,6 +13,7 @@ import {
   sinkFile,
 } from './fd-table.ts';
 import type { HeldDirectory } from './held-cwd.ts';
+import type { TerminalClaim } from './jobs.ts';
 import type { ForkState } from './protocol.ts';
 
 export type ChildStdio =
@@ -46,6 +47,7 @@ export interface ChildSpawnRequest {
   pgid?: number;
 
   session?: true;
+  terminalClaim?: TerminalClaim;
 
   exec?: boolean;
 

@@ -689,30 +689,48 @@ export class Sudo {
     }
   }
 
-  async trustedThrough(
+  trustedThrough(path: string, destination?: string, fs = this.o.fs, uid = 0): Promise<boolean> {
+    return this.heldRoute(path, fs, { uid, destination });
+  }
+
+  private async heldRoute(
     path: string,
-    destination?: string,
-    fs = this.o.fs,
-    uid = 0
+    fs: KernelFs,
+    {
+      uid = 0,
+      destination,
+      allowMissing = false,
+    }: { uid?: number; destination?: string | undefined; allowMissing?: boolean }
   ): Promise<boolean> {
-    if (!heldBy(await fs.lstat('/').catch(() => undefined), uid)) return false;
+    const root = await fs.lstat('/').catch(() => undefined);
+    if (!root?.isDirectory || !heldBy(root, uid)) return false;
     const queue = path.split('/').filter(Boolean);
     const done: string[] = [];
     for (let hops = 0; queue.length > 0; ) {
       const part = queue.shift() as string;
-      if (part === '.' || part === '..') {
-        if (part === '..') done.pop();
+      if (part === '.') continue;
+      if (part === '..') {
+        done.pop();
         continue;
       }
       const at = `/${[...done, part].join('/')}`;
-      const st = await fs.lstat(at).catch(() => undefined);
+      let st: FsStat;
+      try {
+        st = await fs.lstat(at);
+      } catch (err) {
+        return (
+          allowMissing && (err as { code?: string })?.code === 'ENOENT' && !queue.includes('..')
+        );
+      }
       if (!heldBy(st, uid)) return false;
-      if (!st?.isSymbolicLink) {
+      if (!st.isSymbolicLink) {
+        if (queue.length && !st.isDirectory) return false;
         done.push(part);
         continue;
       }
       if (++hops > MAX_LINKS) return false;
-      const target = await fs.readlink(at);
+      const target = await fs.readlink(at).catch(() => undefined);
+      if (!target) return false;
       if (target.startsWith('/')) done.length = 0;
       queue.unshift(...target.split('/').filter(Boolean));
     }
@@ -917,7 +935,7 @@ export class Sudo {
       {
         real: (at) => this.real(at),
         trusted: (at) => this.trustedThrough(at, undefined, fs),
-        trustedEnvPath: (at) => this.trusted(at, true),
+        trustedEnvPath: (at) => this.heldRoute(at, this.o.fs, { allowMissing: true }),
         read: (at) => fs.readFileBuffer(at),
       },
       snapshots
@@ -947,7 +965,7 @@ export class Sudo {
     const { path } = rule.cmnd;
     reads.resetSelection();
     const bound = await this.bound(path, '/', path, pid, reads);
-    if (bound) return Object.keys(bound.hashes).length > 0;
+    if (bound) return bound.writableEnvPath === true || Object.keys(bound.hashes).length > 0;
     return !(await this.trusted(path, true));
   }
 
@@ -1248,9 +1266,7 @@ export class Sudo {
       return DONE;
     }
     if (parsed.nonInteractive) return failed('EPERM', 'sudo: a password is required');
-    const cwd = await this.canonical(dir, s.caller.cred);
-    if (cwd === undefined)
-      return failed('EACCES', `sudo: cannot run in ${dir}: it isn't a directory you can enter`);
+    const cwd = (await this.canonical(dir, s.caller.cred)) ?? '';
     return this.pendingFor(s.caller.cred.ruid, async () => {
       const answer = await this.ask(s, { argv: [], path: '', cwd, bound: {}, validate: true });
       if ('error' in answer) return answer;

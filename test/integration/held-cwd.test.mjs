@@ -276,6 +276,30 @@ test(
   }
 );
 
+for (const blocking of ['sync', 'async']) {
+  test(`Emscripten children and a forked shell use the removed cwd's parent (${blocking}, #2157)`, {
+    ...TIMEOUT,
+    skip: blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const kernel = await createNodeKernel({ emscripten: 'kernel', blocking });
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    const script = [
+      'set -e',
+      'mkdir -p /tmp/p/d && echo hi > /tmp/p/f',
+      'cd /tmp/p/d && rmdir /tmp/p/d',
+      'cat ../f; ls -A ..',
+      'mkdir ../m; ln -s f ../l',
+      '(cat ../l; echo forked > ../m/by-child; cd ..; /bin/pwd)',
+      'cat /tmp/p/m/by-child; readlink /tmp/p/l',
+      'rm ../m/by-child; rmdir ../m; ls -A /tmp/p',
+      'test ! -e /m && test ! -L /l',
+    ].join('\n');
+    const r = await kernel.run(['bash', '-c', script], { cwd: '/' });
+    assert.deepEqual(r, { status: 0, stdout: 'hi\nf\nhi\n/tmp/p\nforked\nf\nf\nl\n', stderr: '' });
+  });
+}
+
 const SHELL = (replace) =>
   [
     'rm -rf /t; mkdir -p /t/d && cd /t/d',

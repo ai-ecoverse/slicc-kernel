@@ -95,7 +95,21 @@ class Chunks {
   }
 }
 
+const identities = new WeakMap<object, string>();
+
+function entryId(handle: object): string {
+  let id = identities.get(handle);
+  if (!id) {
+    id = crypto.randomUUID();
+    identities.set(handle, id);
+  }
+  return id;
+}
+
 class MemoryFile {
+  async getUniqueId(): Promise<string> {
+    return entryId(this);
+  }
   readonly kind = 'file';
   name: string;
   parent: MemoryDirectory;
@@ -187,6 +201,9 @@ class MemoryFile {
 }
 
 class MemoryDirectory {
+  async getUniqueId(): Promise<string> {
+    return entryId(this);
+  }
   readonly kind = 'directory';
   name: string;
   parent: MemoryDirectory | null;

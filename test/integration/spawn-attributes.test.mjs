@@ -3,6 +3,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import wabtInit from 'wabt';
 import { createNodeKernel } from '../../dist/node.js';
 import { setTestSyscallHook } from '../../dist/testing.js';
 
@@ -241,6 +242,78 @@ test('an attribute spawn searches its supplied PATH from the action cwd, even fo
   assert.deepEqual(await run(1, '', 'true'), { status: 0, stdout: 'cwd\n', stderr: '' });
   assert.deepEqual(await run(1, 'bin', 'path-only'), { status: 0, stdout: 'found\n', stderr: '' });
   assert.deepEqual(await run(0, 'bin', 'path-only'), { status: 44, stdout: '', stderr: '' });
+});
+
+test('device open actions keep access separate from append, truncate and nonblock', async () => {
+  const r = await kernel.run(['/tmp/spawnattrs.wasm', 'device-flags']);
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('a truncating open action uses the writable detached inode, not its replacement', async () => {
+  const r = await kernel.run(['/tmp/spawnattrs.wasm', 'truncated'], { cwd: '/tmp' });
+  assert.equal(r.status, 0, r.stderr);
+});
+
+async function installPtyProbe(name, body) {
+  const wabt = await wabtInit();
+  const mod = wabt.parseWat(
+    'stage.wat',
+    `(module (import "test" "run" (func $run (result i32))) (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) (memory (export "memory") 1) (func (export "_start") (call $exit (call $run))))`
+  );
+  const dir = '/node_modules/' + name;
+  await kernel.writeFile(dir + '/main.wasm', mod.toBinary({}).buffer);
+  mod.destroy();
+  await kernel.writeFile(
+    dir + '/package.json',
+    JSON.stringify({
+      slicc: { abi: 'wasi', commands: { [name]: { wasm: 'main.wasm', imports: 'host.mjs' } } },
+    })
+  );
+  await kernel.writeFile(
+    dir + '/host.mjs',
+    `export function createImports(ctx){return {test:{run(){const call=r=>ctx.syscall(r);const drop=()=>call({op:'proc-setcred',change:{euid:${uid},ruid:${uid},suid:${uid}}});const denied=(code,fn)=>{try{fn();return false;}catch(e){return e.code===code;}};${body}}}};}`
+  );
+}
+
+const withUnownedPty = (body) =>
+  `const master=call({op:'pty-open'});const n=call({op:'pty-number',fd:master});call({op:'pty-lock',fd:master,lock:false});${body}`;
+
+for (const [name, mode, change] of [
+  ['pty-stage', 'session-slave', ''],
+  ['pty-write', 'session-write', 'drop();'],
+]) {
+  test(`SETSID controlling-terminal acquisition through a ${mode} action`, async () => {
+    await installPtyProbe(
+      name,
+      withUnownedPty(
+        `${change}const child=ctx.spawn({argv:['/tmp/spawnattrs.wasm','${mode}','/dev/pts/'+n]});return ctx.wait(child.pid).status;`
+      )
+    );
+    const r = await kernel.run([name]);
+    assert.equal(r.status, 0, r.stderr);
+  });
+}
+
+test('a group-write-only pty descriptor cannot become a non-root controlling terminal by ioctl', async () => {
+  await installPtyProbe(
+    'pty-write-ioctl',
+    withUnownedPty(
+      `drop();const fd=call({op:'pty-slave-open',n,flags:1,noctty:true});try{return denied('EPERM',()=>call({op:'pty-ctty',fd})) && denied('ENXIO',()=>call({op:'fd-open-tty',flags:1})) ? 0 : 1;}finally{call({op:'fd-close',fd});}`
+    )
+  );
+  const r = await kernel.run(['pty-write-ioctl']);
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('opening an acquired /dev/tty after a credential change is distinct from opening its slave by name', async () => {
+  await installPtyProbe(
+    'pty-ctty-mode',
+    withUnownedPty(
+      `const fd=call({op:'pty-slave-open',n,flags:1,noctty:true});try{call({op:'pty-ctty',fd});drop();for(const flags of [0,1,2]){const tty=call({op:'fd-open-tty',flags});call({op:'fd-close',fd:tty});}return denied('EACCES',()=>call({op:'pty-slave-open',n,flags:2,noctty:true})) ? 0 : 1;}finally{call({op:'fd-close',fd});}`
+    )
+  );
+  const r = await kernel.run(['pty-ctty-mode']);
+  assert.equal(r.status, 0, r.stderr);
 });
 
 test('a spawn /dev/tty open succeeds on the parent terminal but fails after SETSID', async () => {

@@ -12,7 +12,9 @@ import {
   TTY_MODE,
   ttyOpenable,
 } from '../fs/dac.ts';
+import { type DetachedInode, reopenAccess } from '../fs/detached-inode.ts';
 import { heldDirectoryPath } from '../fs/dev-removal.ts';
+import { storedSize } from '../fs/limits.ts';
 import { chownAs } from '../fs/owners.ts';
 import type { FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
@@ -82,7 +84,7 @@ import {
   type TrackDirectory,
 } from './held-cwd.ts';
 import { AsyncOps, HOST_OPS, type HostSyscall, hostSyscall, type LockTarget } from './host-ops.ts';
-import type { JobTable } from './jobs.ts';
+import type { JobTable, TerminalClaim } from './jobs.ts';
 import type { KernelLocks } from './lock-service.ts';
 import type { LockKind } from './locks.ts';
 import { HTTP_OPS, type HttpHandles, type HttpSyscall } from './net/http-syscalls.ts';
@@ -167,7 +169,7 @@ export type WasmSyscall = { rootVersion?: number } & (
 
       contents?: Uint8Array;
 
-      orphan?: boolean;
+      orphan?: boolean | DetachedInode;
 
       truncate?: boolean;
 
@@ -249,7 +251,7 @@ export type WasmSyscall = { rootVersion?: number } & (
       flags?: number;
       position?: number;
       contents?: Uint8Array;
-      orphan?: boolean;
+      orphan?: boolean | DetachedInode;
 
       dirty?: boolean;
 
@@ -259,7 +261,7 @@ export type WasmSyscall = { rootVersion?: number } & (
 
       ino?: number;
     }
-  | { op: 'fd-open-tty'; name?: string }
+  | { op: 'fd-open-tty'; name?: string; flags?: number }
   | { op: 'fd-tty-names' }
   | { op: 'fd-tty-owner'; name: string }
   | { op: 'fd-dev-times'; path: string }
@@ -595,13 +597,32 @@ function words(value: unknown): string[] {
   return [...value];
 }
 
-function variables(value: unknown): Record<string, string> {
-  if (typeof value !== 'object' || value === null) return {};
-  return Object.fromEntries(
-    Object.entries(value).filter(
-      ([name, v]) => typeof v === 'string' && /^[^=\0]+$/.test(name) && !v.includes('\0')
-    )
-  );
+const SUDO_ENV_MAX = 4096;
+const SUDO_ENV_BYTES = 1024 * 1024;
+
+function sudoVariables(
+  value: unknown,
+  term: string | undefined
+): Record<string, string> | undefined {
+  const input =
+    typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
+  const env: Record<string, string> = Object.create(null);
+  let count = 0;
+  let budget = SUDO_ENV_BYTES;
+  const fits = (name: string, text: string) => {
+    if (++count > SUDO_ENV_MAX || name.length + text.length + 2 > budget) return false;
+    budget -= storedSize(name) + storedSize(text) + 2;
+    return budget >= 0;
+  };
+  for (const name in input) {
+    if (!Object.hasOwn(input, name)) continue;
+    const entry = input[name];
+    if (!fits(name, typeof entry === 'string' ? entry : '')) return undefined;
+    if (typeof entry === 'string' && /^[^=\0]+$/.test(name) && !entry.includes('\0'))
+      env[name] = entry;
+  }
+  if (term !== undefined && env.TERM !== term && !fits('TERM', term)) return undefined;
+  return env;
 }
 
 const ESCAPES: Readonly<Record<string, string>> = { '\t': '\\t', '\n': '\\n', '\r': '\\r' };
@@ -1012,6 +1033,7 @@ export class WasmProcess {
       cwd,
       ...moved,
       ...group,
+      ...(prepared?.setupTerminal?.claim && { terminalClaim: prepared.setupTerminal.claim }),
       ...(exec ? { exec } : {}),
       search: req.search,
       ...(blocked ? { blocked } : {}),
@@ -1045,7 +1067,7 @@ export class WasmProcess {
       nodes: this.nodes,
     });
     child.replacements = this.replacements;
-    if (attrs.session) child.detachedTty = true;
+    child.setupTerminal = { detached: attrs.session === true };
     let held: OpenFile | undefined;
     let tracked: OpenDirectory | undefined;
     let moved = false;
@@ -1076,6 +1098,7 @@ export class WasmProcess {
           )
         ),
       close: async () => {
+        child.setupTerminal?.claim?.release();
         await held?.release();
         await child.fds.closeAll();
       },
@@ -1305,9 +1328,11 @@ export class WasmProcess {
         const sizesRead = this.sizesRead;
         const ctx = {
           pid: this.pid,
+          euid: this.cred.euid,
           fds: this.fds,
           ptys,
           jobs,
+          acquireTerminal: (tty: KernelTty) => this.acquireTerminal(tty),
           guard,
           owner,
           outputFilter,
@@ -1613,7 +1638,7 @@ export class WasmProcess {
       ...(guard ? { guard } : {}),
       signal: this.blockingSignal(cancelled),
     });
-    return this.fds.install(this.options.outputFilter?.(file) ?? file, 3);
+    return this.fds.installOpened(this.options.outputFilter?.(file) ?? file, flags);
   }
 
   private devTimes(path: string, change?: DeviceMetaChange): SyncFsResult {
@@ -1661,7 +1686,7 @@ export class WasmProcess {
     const broker = this.options.embedder;
     if (!broker) throw new KernelError('ENOENT');
     const file = broker.channel(openAccess(flags), await this.embedderCaller());
-    return this.fds.install(this.options.outputFilter?.(file) ?? file, 3);
+    return this.fds.installOpened(this.options.outputFilter?.(file) ?? file, flags);
   }
 
   async complain(line: string): Promise<boolean> {
@@ -1723,12 +1748,11 @@ export class WasmProcess {
     const req = pathOpen(asked);
     if (req.handle !== undefined)
       req.path = this.heldTarget(req.handle, openWants(req.flags, req.truncate));
+    if (req.orphan) return this.fds.install(this.openVfsFile(req), 3);
     if (kernelTree(req.path)) return this.openProc(req, req.path);
-    const device = req.orphan ? undefined : deviceAt(req.path);
+    const device = deviceAt(req.path);
     if (device) return this.openDevice(req, device);
-    const alias = req.orphan
-      ? undefined
-      : await procAlias(this.options.fs, req.path, !req.exclusive);
+    const alias = await procAlias(this.options.fs, req.path, !req.exclusive);
     if (typeof alias === 'object')
       throw Object.assign(new Error(alias.refused), { code: alias.refused });
     if (alias !== undefined) return this.openProc(req, alias);
@@ -1933,26 +1957,26 @@ export class WasmProcess {
     return path;
   }
 
-  private openTty(name: string | undefined): number {
+  private openTty(name: string | undefined, flags = 2): number {
     const tty =
       name === undefined ? this.controllingTerminal() : this.options.jobs?.terminalNamed(name);
     if (!tty) throw new KernelError('ENXIO');
-    if (name !== undefined) ttyOpenable(this.guarded(), tty);
+    if (name !== undefined) ttyOpenable(this.guarded(), tty, openAccess(flags));
     const file = tty.file();
-    return this.fds.install(this.options.outputFilter?.(file) ?? file, 3);
+    return this.fds.installOpened(this.options.outputFilter?.(file) ?? file, flags);
   }
 
   private openSealed(flags: number): number {
     const broker = this.options.sealed;
     if (!broker) throw new KernelError('ENOENT');
-    return this.fds.install(broker.open(openAccess(flags)), 3);
+    return this.fds.installOpened(broker.open(openAccess(flags)), flags);
   }
 
   private async openClipboard(flags: number): Promise<number> {
     const broker = this.options.clipboard;
     if (!broker) throw new KernelError('ENOENT');
     const file = broker.open(openAccess(flags), await this.clipboardStamp());
-    return this.fds.install(this.options.outputFilter?.(file) ?? file, 3);
+    return this.fds.installOpened(this.options.outputFilter?.(file) ?? file, flags);
   }
 
   private async clipboardStamp(): Promise<ClipboardStamp> {
@@ -2073,7 +2097,7 @@ export class WasmProcess {
         flags: req.flags,
         position: req.position,
         ...(req.contents !== undefined ? { contents: req.contents } : {}),
-        ...(req.orphan ? { orphan: true } : {}),
+        ...(req.orphan ? { orphan: req.orphan } : {}),
         ...(req.truncate ? { truncate: true } : {}),
         ...(req.create ? { create: true } : {}),
         ...(req.pin ? { pin: req.pin } : {}),
@@ -2124,7 +2148,7 @@ export class WasmProcess {
   ): Promise<OpenFile | undefined> {
     const { file } = source;
     if (file instanceof KernelSocket || isDatagram(file)) throw new KernelError('ENXIO');
-    const want = accessBits(openWants(flags));
+    const want = reopenAccess(flags);
     const guard = this.guarded();
     const check = (owner: Perm, path: string) => {
       if (guard && !permits(guard.cred, owner, want, false)) deny(guard, 'open', path);
@@ -2137,28 +2161,11 @@ export class WasmProcess {
       return this.fifoEnd(path, st, flags, cancelled);
     }
     if (!file.stat && file.clockOwner) check(file.clockOwner, 'pipe');
-    if (file.reopen) return file.reopen(flags, (inner) => this.reopenFile(inner, flags, cancelled));
+    if (file.reopen)
+      return file.reopen(flags, (inner) => this.reopenFile(inner, flags, cancelled), check);
     if (!file.tty && !file.pty) return undefined;
     if (file.tty?.owner) check(file.tty.owner, file.tty.name ?? '/dev/tty');
-    const access = openAccess(flags);
-    if ((access !== 'write' && !file.read) || (access !== 'read' && !file.write))
-      throw new KernelError('EACCES');
-    source.retain();
-    return new OpenFile({
-      ...file,
-      read: access === 'write' ? undefined : file.read,
-      write: access === 'read' ? undefined : file.write,
-      poll: () => {
-        const state = pollFile(file);
-        return {
-          ...state,
-          readable: access !== 'write' && state.readable,
-          writable: access !== 'read' && state.writable,
-        };
-      },
-      reopen: (_, open) => open(source),
-      close: () => source.release(),
-    });
+    return source.retain().withAccess(openAccess(flags));
   }
 
   private nonblocking(fd: number, requested?: boolean): boolean {
@@ -2275,7 +2282,7 @@ export class WasmProcess {
         }
         return { ok: true, kind: 'void' };
       case 'fd-open-tty':
-        return { ok: true, kind: 'json', json: this.openTty(req.name) };
+        return { ok: true, kind: 'json', json: this.openTty(req.name, req.flags) };
       case 'fd-tty-names':
         return { ok: true, kind: 'json', json: this.options.jobs?.terminalNames() ?? [] };
       case 'fd-open-sealed':
@@ -2467,7 +2474,7 @@ export class WasmProcess {
           flags,
           position: req.position ?? 0,
           ...(req.contents !== undefined ? { contents: req.contents } : {}),
-          ...(req.orphan ? { orphan: true } : {}),
+          ...(req.orphan ? { orphan: req.orphan } : {}),
           ...(req.dirty ? { dirty: true } : {}),
           ...(req.pin ? { pin: req.pin } : {}),
           ...(id !== undefined ? { id } : {}),
@@ -2844,10 +2851,16 @@ export class WasmProcess {
     return this.options.jobs?.getsid(this.pid, 0) ?? this.pid;
   }
 
-  private detachedTty = false;
+  private setupTerminal?: { detached: boolean; claim?: TerminalClaim };
+
+  private acquireTerminal(tty: KernelTty): void {
+    const setup = this.setupTerminal;
+    if (!setup) this.options.jobs?.acquireTerminal(this.pid, tty);
+    else if (setup.detached && !setup.claim) setup.claim = this.options.jobs?.reserveTerminal(tty);
+  }
 
   private controllingTerminal(): KernelTty | undefined {
-    if (this.detachedTty) return undefined;
+    if (this.setupTerminal?.detached) return this.setupTerminal.claim?.tty;
     const session = this.options.jobs?.controllingTerminal(this.pid);
     return session === undefined ? this.fds.stdioTerminal() : (session ?? undefined);
   }
@@ -3127,12 +3140,17 @@ export class WasmProcess {
   private async sudo(req: SudoCall, cancelled: AbortSignal): Promise<unknown> {
     const { sudo } = this.options;
     if (!sudo) throw new KernelError('ENOSYS');
+    const args = words(req.args);
+    const term = typeof req.term === 'string' ? req.term : undefined;
+    const submitted = sudoVariables(req.env, term);
+    if (submitted === undefined)
+      return { errno: 'E2BIG', error: 'sudo: the submitted environment is too large' };
     const call: SudoCall = {
       op: 'proc-sudo',
-      args: words(req.args),
+      args,
       cwd: typeof req.cwd === 'string' && req.cwd.startsWith('/') ? req.cwd : '/',
-      ...(typeof req.term === 'string' ? { term: req.term } : {}),
-      env: variables(req.env),
+      ...(term !== undefined ? { term } : {}),
+      env: submitted,
     };
     const answer = await sudo(call, this.blockingSignal(cancelled), this.stdinKind(), (line) =>
       this.complainLine(line)

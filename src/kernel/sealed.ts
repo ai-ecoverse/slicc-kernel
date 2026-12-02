@@ -30,6 +30,9 @@ export const SEALED_ASK_TIMEOUT_MS = 305_000;
 export const SEALED_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const SEALED_NAME_MAX = 128;
 export const SEALED_PROMPT_MAX = 200;
+const ASK_LIMIT = 4;
+export const SEALED_PROMPT_CONTROL =
+  /[\p{Cc}\p{Cs}\u2028\u2029\u115f\u1160\u3164\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]|(?![\u200c\u200d])\p{Cf}/u;
 export const SEALED_OPS: ReadonlySet<string> = new Set([
   'ask',
   'seal',
@@ -130,7 +133,9 @@ function askable(req: Record<string, unknown>): boolean {
     return false;
   if (
     prompt !== undefined &&
-    (typeof prompt !== 'string' || [...prompt].length > SEALED_PROMPT_MAX)
+    (typeof prompt !== 'string' ||
+      SEALED_PROMPT_CONTROL.test(prompt) ||
+      [...prompt].length > SEALED_PROMPT_MAX)
   )
     return false;
   return [reveal, replace].every((flag) => flag === undefined || typeof flag === 'boolean');
@@ -224,17 +229,21 @@ class SealedChannel {
           : this.broker.timeoutMs
     );
     const req = { ...fields, v: 1, op: fields.op as string, caller } as SealedRequest;
-    const asked = ask ? this.asking(fields, caller, requester, control.signal) : undefined;
+    const work = ask
+      ? this.asking(fields, caller, requester, control.signal)
+      : this.invoke(req, control.signal);
     const flight: Inflight = { control, done: Promise.resolve() };
-    flight.done = (asked ?? this.answer(req, control.signal)).then(async (reply) => {
-      clearTimeout(timer);
-      gone.removeEventListener('abort', withdraw);
-      if (reply && req.op === 'materialize')
-        await this.broker.tickets.record(req, reply, caller.pid);
-      if (this.inflight !== flight) return;
-      this.inflight = undefined;
-      if (reply) this.reply = encoder.encode(serialized(reply));
-    });
+    flight.done = this.untilReply(work, control.signal, sealedOAuthOperation(req.op)).then(
+      async (reply) => {
+        clearTimeout(timer);
+        gone.removeEventListener('abort', withdraw);
+        if (reply && req.op === 'materialize')
+          await this.broker.tickets.record(req, reply, caller.pid);
+        if (this.inflight !== flight) return;
+        this.inflight = undefined;
+        if (reply) this.reply = encoder.encode(serialized(reply));
+      }
+    );
     this.inflight = flight;
     return length;
   }
@@ -245,10 +254,20 @@ class SealedChannel {
     requester: SealedRequesterOf,
     signal: AbortSignal
   ): Promise<object | undefined> {
-    const facts = await requester().catch(() => undefined);
     if (signal.aborted) return this.stopped(signal);
-    if (!facts) return errorReply('EIO', 'the kernel has no record of this process');
-    return this.answer(askRequest(fields, caller, facts), signal);
+    const release = this.broker.reserveAsk(caller.pid);
+    if (!release) return errorReply('EAGAIN', 'too many pending asks from this process');
+    signal.addEventListener('abort', release, { once: true });
+    try {
+      const facts = await requester().catch(() => undefined);
+      if (signal.aborted) return this.stopped(signal);
+      if (!facts) return errorReply('EIO', 'the kernel has no record of this process');
+      signal.removeEventListener('abort', release);
+      return await this.invoke(askRequest(fields, caller, facts), signal);
+    } finally {
+      signal.removeEventListener('abort', release);
+      release();
+    }
   }
 
   private stopped(signal: AbortSignal, oauth = false): object | undefined {
@@ -259,28 +278,40 @@ class SealedChannel {
     return signal.reason === 'expired' ? { v: 1, state: 'expired' } : undefined;
   }
 
-  private async answer(req: SealedRequest, signal: AbortSignal): Promise<object | undefined> {
+  private async invoke(req: SealedRequest, signal: AbortSignal): Promise<object | undefined> {
     const hook = this.broker.hook;
     const oauth = sealedOAuthOperation(req.op);
     if (!hook)
       return oauth ? sealedOAuthError('ENOTCONN') : errorReply('ENOTCONN', 'no vault is connected');
-    const stopped = new Promise<undefined>((resolve) => {
-      signal.addEventListener('abort', () => resolve(undefined), { once: true });
-    });
+    await Promise.resolve();
     if (signal.aborted) return undefined;
-    const asked = Promise.resolve()
-      .then(() => hook(req, { signal }))
-      .then(
-        (reply) =>
-          oauth
-            ? sealedOAuthReply(req.op, reply)
-            : isRecord(reply)
-              ? reply
-              : errorReply('EIO', 'the vault gave no reply'),
-        (err: unknown) => (oauth ? sealedOAuthError() : errorReply('EIO', lineOf(err)))
-      );
-    const reply = await Promise.race([asked, stopped]);
-    return signal.aborted ? this.stopped(signal, oauth) : reply;
+    try {
+      const reply = await hook(req, { signal });
+      return oauth
+        ? sealedOAuthReply(req.op, reply)
+        : isRecord(reply)
+          ? reply
+          : errorReply('EIO', 'the vault gave no reply');
+    } catch (err) {
+      return oauth ? sealedOAuthError() : errorReply('EIO', lineOf(err));
+    }
+  }
+
+  private async untilReply(
+    work: Promise<object | undefined>,
+    signal: AbortSignal,
+    oauth: boolean
+  ): Promise<object | undefined> {
+    if (signal.aborted) return this.stopped(signal, oauth);
+    const stopped = Promise.withResolvers<undefined>();
+    const stop = () => stopped.resolve(undefined);
+    signal.addEventListener('abort', stop, { once: true });
+    try {
+      const reply = await Promise.race([work, stopped.promise]);
+      return signal.aborted ? this.stopped(signal, oauth) : reply;
+    } finally {
+      signal.removeEventListener('abort', stop);
+    }
   }
 
   private drop(): void {
@@ -365,6 +396,7 @@ export class SealedBroker {
   readonly tagOf: (pid: number) => readonly string[] | undefined;
   readonly tickets = new TicketBook();
   readonly sessions = new SessionScrubs();
+  private readonly pendingAsks = new Map<number, Set<symbol>>();
   askTimeoutMs = SEALED_ASK_TIMEOUT_MS;
   oauthTimeoutMs = SEALED_OAUTH_TIMEOUT_MS;
   userOf: (uid: number) => Promise<string | undefined> = async () => undefined;
@@ -380,6 +412,21 @@ export class SealedBroker {
     this.users = users;
     this.timeoutMs = timeoutMs;
     this.tagOf = tagOf;
+  }
+
+  reserveAsk(pid: number): (() => void) | undefined {
+    const pending = this.pendingAsks.get(pid) ?? new Set<symbol>();
+    if (pending.size >= ASK_LIMIT) return undefined;
+    const slot = Symbol();
+    pending.add(slot);
+    this.pendingAsks.set(pid, pending);
+    const release = () => {
+      clearTimeout(deadline);
+      if (pending.delete(slot) && pending.size === 0) this.pendingAsks.delete(pid);
+    };
+    const deadline = setTimeout(release, this.askTimeoutMs);
+    (deadline as { unref?: () => void }).unref?.();
+    return release;
   }
 
   async stamp(

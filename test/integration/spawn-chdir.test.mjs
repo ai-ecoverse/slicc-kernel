@@ -38,6 +38,8 @@ else:
     for path in ('/dev/stdout', '/dev/fd/1', '/proc/self/fd/1'):
         spawn(path, os.O_WRONLY, 'echo alias >&80')
     spawn('/dev/stderr', os.O_WRONLY, 'echo err >&80')
+    pid = os.posix_spawn('/bin/sh',['sh','-c','echo self'],os.environ,file_actions=[(os.POSIX_SPAWN_OPEN,1,'/dev/stdout',os.O_WRONLY,0)])
+    assert os.waitpid(pid,0)[1] == 0
     os.symlink('/dev/zero', '/tmp/zero-link')
     spawn('/tmp/zero-link', os.O_RDONLY, 'dd bs=1 count=1 <&80 2>/dev/null | od -An -tu1')
     local = os.open('/dev/zero', os.O_RDONLY)
@@ -50,7 +52,8 @@ for (const users of ['off', 'enforce']) {
   }, async (t) => {
     const kernel = await createNodeKernel({ users });
     t.after(() => kernel.terminate());
-    for (const name of ['wasm-bash', 'wasm-coreutils', 'wasix-python']) await install(kernel, name);
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
     const program = ['python3', '-c', OPEN_DEV];
     const result = await kernel.run([...program, 'devices']);
     assert.equal(result.status, 0, result.stderr);
@@ -60,6 +63,7 @@ for (const users of ['off', 'enforce']) {
       'alias',
       'alias',
       'alias',
+      'self',
       '0',
       '0',
       '0',

@@ -33,6 +33,8 @@ export interface DriverAttr {
   readonly?: boolean;
 }
 
+export type DriverLinkSource = Pick<DriverAttr, 'ino' | 'mode' | 'uid' | 'gid' | 'kind'>;
+
 export interface DriverOwner {
   uid?: number;
   gid?: number;
@@ -75,7 +77,7 @@ export type DriverCall =
   | { op: 'rmdir'; path: string }
   | { op: 'unlink'; path: string }
   | { op: 'rename'; from: string; to: string }
-  | { op: 'link'; from: string; to: string }
+  | { op: 'link'; from: string; to: string; expected?: DriverLinkSource }
   | ({ op: 'symlink'; target: string; path: string } & DriverOwner)
   | ({ op: 'mkfifo'; path: string } & DriverOwner)
   | { op: 'readlink'; path: string }

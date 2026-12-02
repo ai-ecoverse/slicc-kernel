@@ -1,11 +1,17 @@
 import {
+  checkLinkSource,
   type DriverSetAttr,
   type FilesystemHandlers,
   fsError,
   type OpenFlags,
   type ServedFilesystem,
 } from '../mount/driver.ts';
-import type { DriverAttr, DriverCapabilities, DriverEntry } from '../mount/protocol.ts';
+import type {
+  DriverAttr,
+  DriverCapabilities,
+  DriverEntry,
+  DriverLinkSource,
+} from '../mount/protocol.ts';
 
 export interface WorkspaceStatLike {
   inode?: number;
@@ -690,11 +696,12 @@ class DriverState {
     await this.fs.rename(a, b);
   }
 
-  async link(from: string, to: string): Promise<void> {
+  async link(from: string, to: string, expected?: DriverLinkSource): Promise<void> {
     const a = this.full(from);
     await this.refuseBelow(this.full(to), to);
     await this.finish(a);
     if (!this.fs.link) throw fsError('EPERM', 'this file system has no hard links');
+    if (expected) checkLinkSource(attrOf(await this.fs.lstat(a)), expected, from);
     await this.fs.link(a, this.full(to));
   }
 
@@ -796,7 +803,12 @@ export function workspaceDriver(
     rmdir: (path) => changing(() => state.rmdir(path)),
     unlink: (path) => changing(() => state.unlink(path)),
     rename: (from, to) => changing(() => state.rename(from, to)),
-    ...(fs.link ? { link: (from: string, to: string) => serial(() => state.link(from, to)) } : {}),
+    ...(fs.link
+      ? {
+          link: (from: string, to: string, expected?: DriverLinkSource) =>
+            serial(() => state.link(from, to, expected)),
+        }
+      : {}),
     symlink: (target, path) => changing(() => state.symlink(target, path)),
     readlink: (path) =>
       serial(async () => {

@@ -128,7 +128,7 @@ test('an always rule also checks a catalog environment path whose existence chan
   assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
 });
 
-test('an empty file binding pins environment expansion through a writable package directory', async (t) => {
+test('compatibility: an empty file binding pins environment expansion through a writable package directory', async (t) => {
   const { kernel, asked, run } = await boot(t, () => 'always');
   const dir = '/node_modules/envpath';
   const file = `${dir}/package.json`;
@@ -167,7 +167,7 @@ test('a root-held env path does not pin an upgrade but an old empty rule stops m
   assert.equal(asked.length, 1);
 });
 
-test('an admin manifest digest pins its bytes but only a chain digest pins how a catalog environment path expands', async (t) => {
+test('compatibility: an admin manifest digest pins its bytes but only a chain digest pins how a catalog environment path expands', async (t) => {
   const { kernel, asked, run } = await boot(t, () => 'deny');
   const dir = '/node_modules/envpath';
   const file = `${dir}/package.json`;
@@ -195,6 +195,76 @@ test('an admin manifest digest pins its bytes but only a chain digest pins how a
   });
   assert.equal((await run('-n', 'pick', 'by-chain')).stderr, 'sudo: a password is required\n');
   assert.equal(asked.length, 1);
+});
+
+test('a root-held package link preserves empty bindings across upgrades, but not after its physical env directory becomes writable', async (t) => {
+  const { kernel, asked, run } = await boot(t, () => 'always');
+  const pkg = '/node_modules/linked';
+  const store = '/opt/store/linked';
+  await kernel.writeFile(`${store}/package.json`, manifest('opt/missing/input'));
+  await kernel.writeFile(`${store}/show.mjs`, emit);
+  await kernel.writeFile(`${store}/opt/present`, 'data');
+  const linked = await kernel.run(['ln', '-s', store, pkg], { cwd: '/' });
+  assert.equal(linked.status, 0, linked.stderr);
+  assert.deepEqual(await run('pick'), { status: 0, stdout: 'opt/missing/input\n', stderr: '' });
+  const line = new TextDecoder().decode(await kernel.readFile('/etc/sudoers.d/cone'));
+  assert.equal(
+    line,
+    'NOPASSWD cone (cone) Cwd /home/cone Stdin none Sha256 none Cmnd /usr/bin/pick ""\n'
+  );
+  await kernel.writeFile(`${store}/package.json`, manifest('opt/present'));
+  assert.deepEqual(await run('-n', 'pick'), {
+    status: 0,
+    stdout: `${pkg}/opt/present\n`,
+    stderr: '',
+  });
+  await kernel.chmod(`${store}/opt`, 0o777);
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  assert.equal(asked.length, 1);
+});
+
+test('sudo -l marks commands whose catalog env path is writable even when no command file is writable', async (t) => {
+  const { kernel, run } = await boot(t, () => 'deny');
+  const dir = '/node_modules/list-env';
+  await kernel.writeFile(`${dir}/package.json`, manifest('opt/input'));
+  await kernel.writeFile(`${dir}/show.mjs`, emit);
+  await kernel.writeFile(`${dir}/opt/keep`, '');
+  await kernel.writeFile(
+    '/etc/sudoers.d/self',
+    'cone (cone) Cmnd /usr/bin/pick\ncone (cone) Cmnd /usr/bin/true\n',
+    { mode: 0o440 }
+  );
+  const list = async () => (await run('-l')).stdout;
+  assert.match(await list(), /\/usr\/bin\/pick$/m);
+  await kernel.chmod(`${dir}/opt`, 0o777);
+  const writable = await list();
+  assert.match(writable, /\/usr\/bin\/pick {2}# user-writable command$/m);
+  assert.match(writable, /\/usr\/bin\/true$/m);
+  await kernel.chmod(`${dir}/opt`, 0o755);
+  assert.match(await list(), /\/usr\/bin\/pick$/m);
+});
+
+test('sudo -v does not cover a writable env path; a personal approval covers only the same expansion', async (t) => {
+  const { kernel, asked, run } = await boot(t, () => ({ answer: 'once', timestamp: true }));
+  const dir = '/node_modules/time-env';
+  await kernel.writeFile('/etc/sudoers.d/time', 'Defaults timestamp_type=global\n', {
+    mode: 0o440,
+  });
+  await kernel.writeFile(`${dir}/package.json`, manifest('opt/input'));
+  await kernel.writeFile(`${dir}/show.mjs`, emit);
+  await kernel.writeFile(`${dir}/opt/keep`, '');
+  await kernel.chmod(`${dir}/opt`, 0o777);
+  assert.equal((await run('-v')).status, 0);
+  assert.equal(asked[0].validate, true);
+  assert.equal((await run('-n', 'true')).status, 0);
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  assert.equal((await run('pick')).stdout, 'opt/input\n');
+  assert.equal(asked[1].userWritable, undefined);
+  assert.match(asked[1].chainSha256, /^[a-f0-9]{64}$/);
+  assert.equal((await run('-n', 'pick')).stdout, 'opt/input\n');
+  await kernel.writeFile(`${dir}/opt/input`, 'data');
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  assert.equal(asked.length, 2);
 });
 
 test('sudo -l shares a catalog scan across rules but reports writability independently for each command', async (t) => {

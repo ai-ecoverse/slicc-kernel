@@ -1,4 +1,4 @@
-import type { FsStat } from '../fs/types.ts';
+import type { FsStat, Perm } from '../fs/types.ts';
 import type { ClipboardChannel } from './clipboard.ts';
 import type { DeviceChannel } from './devices.ts';
 import type { EmbedderChannel } from './embedder.ts';
@@ -94,7 +94,11 @@ export const STATUS_FLAGS = 0o2000 | 0o4000;
 export interface KernelFile {
   pathOnly?: true;
   metadataRef?(): OpenFile;
-  reopen?(flags: number, open: ReopenFile): OpenFile | undefined | Promise<OpenFile | undefined>;
+  reopen?(
+    flags: number,
+    open: ReopenFile,
+    authorize: (owner: Perm, path: string) => void
+  ): OpenFile | undefined | Promise<OpenFile | undefined>;
 
   read?(max: number, signal?: AbortSignal): Promise<Uint8Array>;
 
@@ -183,6 +187,29 @@ export class OpenFile {
 
   constructor(file: KernelFile) {
     this.file = file;
+  }
+
+  withAccess(access: OpenAccess): OpenFile {
+    const { file } = this;
+    if ((access !== 'write' && !file.read) || (access !== 'read' && !file.write)) {
+      void this.release();
+      throw new KernelError('EACCES');
+    }
+    return new OpenFile({
+      ...file,
+      read: access === 'write' ? undefined : file.read,
+      write: access === 'read' ? undefined : file.write,
+      poll: () => {
+        const state = pollFile(file);
+        return {
+          ...state,
+          readable: access !== 'write' && state.readable,
+          writable: access !== 'read' && state.writable,
+        };
+      },
+      reopen: (_, open) => open(this),
+      close: () => this.release(),
+    });
   }
 
   retain(): this {
@@ -450,6 +477,14 @@ export class FdTable {
 
   statusFlags(fd: number): number | undefined {
     return this.get(fd).statusFlags;
+  }
+
+  installOpened(file: OpenFile, flags: number): number {
+    const terminal = (file.file.tty || file.file.pty) && !file.file.device;
+    const access = openAccess(flags);
+    const fd = this.install(terminal && access !== 'both' ? file.withAccess(access) : file, 3);
+    this.setStatusFlags(fd, flags);
+    return fd;
   }
 
   install(file: OpenFile, min = 0): number {
