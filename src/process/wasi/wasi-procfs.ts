@@ -571,17 +571,17 @@ function linkReaders(
   via: ReturnType<typeof routing>,
   walk?: RootWalk
 ) {
-  const read = (p: string, follow: boolean) =>
+  const readlink = (p: string, follow = false) =>
     via(
       p,
       (q) =>
         follow && q.endsWith('/root')
           ? (current(fs, tree, q, walk) ?? tree.readlink(q))
           : shownLink(fs, tree, q),
-      () => fs.readlink(p),
+      () => fs.readlink(p, follow),
       false
     );
-  return { readlink: (p: string) => read(p, false), followLink: (p: string) => read(p, true) };
+  return { readlink };
 }
 
 export function procfsBridge<T extends SyncFsPosixBridge>(

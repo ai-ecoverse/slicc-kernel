@@ -264,6 +264,18 @@ test(
   }
 );
 
+test('a WASI walk from proc root follows links in sysfs and devfs', TIMEOUT, async (t) => {
+  const { kernel, bash } = await booted(t);
+  await kernel.devices.add(FTDI);
+  const result = await bash(
+    [
+      'ttyprobe access /proc/self/root/sys/class/tty/ttyUSB0/device/../../product',
+      'ttyprobe access /proc/self/root/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0',
+    ].join('; ')
+  );
+  assert.deepEqual([result.status, result.stdout], [0, 'access 0\naccess 0\n'], result.stderr);
+});
+
 test(
   "pyserial's list_ports walk finds each port's subsystem, ids and strings from a WASIX python, and a WASI program lists and stats the tree",
   TIMEOUT,

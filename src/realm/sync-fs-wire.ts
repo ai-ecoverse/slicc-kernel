@@ -183,9 +183,8 @@ export interface SyncFsPosixBridge {
   unlink(path: string): void;
   rmdir(path: string): void;
   symlink(target: string, linkPath: string): void;
-  readlink(path: string): string;
+  readlink(path: string, follow?: boolean): string;
   escape?(path: string): string | undefined;
-  followLink?(path: string): string;
   chmod(path: string, mode: number): void;
   utimes(path: string, atimeMs: number, mtimeMs: number, now?: boolean): void;
   lutimes(path: string, atimeMs: number, mtimeMs: number, now?: boolean): void;

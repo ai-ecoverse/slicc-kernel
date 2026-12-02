@@ -504,10 +504,7 @@ function walkStat(fs: Pick<SyncFsPosixBridge, 'lstat'>, at: string, last: LastLo
   }
 }
 
-type WalkFs = Pick<
-  SyncFsPosixBridge,
-  'lstat' | 'readlink' | 'followLink' | 'access' | 'links' | 'owners'
->;
+type WalkFs = Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'access' | 'links' | 'owners'>;
 
 export function physical(
   fs: WalkFs,
@@ -532,10 +529,6 @@ function checkedPart(
     throw new WasiError('ENAMETOOLONG');
   }
   return part;
-}
-
-function followLink(fs: Pick<WalkFs, 'readlink' | 'followLink'>, path: string) {
-  return fs.followLink?.(path) ?? fs.readlink(path);
 }
 
 export function physicalFrom(
@@ -567,7 +560,7 @@ export function physicalFrom(
     if (st?.isSymbolicLink) {
       if (++budget.hops > MAX_LINKS) throw new WasiError('ELOOP');
       if (fs.links) fs.access?.(at, 0, 'follow', true);
-      const target = followLink(fs, at);
+      const target = fs.readlink(at, true);
       if (target.startsWith('/')) done = [];
       todo = [...target.split('/').filter((p) => p !== '' && p !== '.'), ...todo];
     } else if (todo.length > 0 && !st?.isDirectory) {
@@ -585,10 +578,7 @@ export function realFile(fs: WalkFs & Pick<SyncFsPosixBridge, 'stat'>, path: str
   return real;
 }
 
-export function realOf(
-  fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'followLink'>,
-  path: string
-): string {
+export function realOf(fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink'>, path: string): string {
   let done: string[] = [];
   let todo = path.split('/').filter((part) => part !== '' && part !== '.');
   let hops = 0;
@@ -604,7 +594,7 @@ export function realOf(
       continue;
     }
     if (++hops > MAX_LINKS) throw new WasiError('ELOOP');
-    const target = followLink(fs, at);
+    const target = fs.readlink(at, true);
     if (target.startsWith('/')) done = [];
     todo = [...target.split('/').filter((p) => p !== '' && p !== '.'), ...todo];
   }
@@ -1058,7 +1048,7 @@ export function cachingBridge(
       if (!blind) listed({ cache, seen, filled }, p, list, gen, asked);
       return list;
     },
-    readlink: (p) => {
+    readlink: (p, follow) => {
       if (!blind) cache.fresh();
       const known = blind ? undefined : lstats.get(p);
       const gen = seen.lstat(p);
@@ -1066,7 +1056,7 @@ export function cachingBridge(
       if (known && current && !('until' in known) && young(known) && !known.isSymbolicLink) {
         throw syncError('EINVAL', `'${p}' is not a symbolic link`);
       }
-      return bridge.readlink(p);
+      return bridge.readlink(p, follow);
     },
     stat: (p) => cached(stats, p, () => bridge.stat(p)),
     lstat: (p) => cached(lstats, p, () => bridge.lstat(p)),

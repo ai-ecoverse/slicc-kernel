@@ -1,4 +1,5 @@
 import type { SyncSabTransport } from '../realm/sync-sab-bridge.ts';
+import { maySuspend } from './wasi/wasm-reentry.ts';
 
 export class ProcRootWalk {
   private frame: { version?: number } | undefined;
@@ -31,7 +32,7 @@ export class ProcRootWalk {
   imports(table: WebAssembly.ModuleImports, errno: number): WebAssembly.ModuleImports {
     const out: WebAssembly.ModuleImports = {};
     for (const [name, value] of Object.entries(table)) {
-      if (typeof value !== 'function') {
+      if (typeof value !== 'function' || !maySuspend(value)) {
         out[name] = value;
         continue;
       }
