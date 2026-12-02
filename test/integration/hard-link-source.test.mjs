@@ -59,6 +59,7 @@ test('link destination lookup and mount errors precede protected_hardlinks', asy
   for (const [dest, errno] of [
     ['/mnt/t/missing/link', 'ENOENT'],
     ['/mnt/t/taken', 'EEXIST'],
+    ['/mnt/t/taken/link', 'ENOTDIR'],
     ['/mnt/t/private/link', 'EACCES'],
     ['/tmp/cross', 'EXDEV'],
     ['/mnt/t/not-created', 'EPERM'],

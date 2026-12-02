@@ -301,7 +301,7 @@ export async function linkable(
   const source = await need(g, 'link', from, 0, { follow });
   const st = await g.fs.lstat(source.path);
   await inParent(target, 'link', to);
-  const dir = await need(target, 'link', parentOf(to), X_OK, DIR);
+  const dir = await need(target, 'link', parentOf(to), 0, DIR);
   const dest = joinName(dir.path, to.slice(to.lastIndexOf('/') + 1));
   const checked = { path: source.path, arg2: dest, expected: st };
   if (!mayLink(g.fs, source.path)) return checked;
