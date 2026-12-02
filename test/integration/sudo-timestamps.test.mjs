@@ -334,49 +334,54 @@ test('sudo -v asks a person and starts the window without running anything, and 
   assert.equal(asked.length, 1);
 });
 
-test('sudo -v can establish a timestamp from a removed cwd without reporting a verified directory', async (t) => {
-  const { cone, asked, kernel } = await boot(t);
-  const cwd = '/home/cone/vanished';
-  assert.equal((await cone('mkdir vanished')).status, 0);
-  await kernel.writeFile(
-    '/node_modules/check-cwd/package.json',
-    JSON.stringify({ slicc: { commands: { 'check-cwd': { abi: 'js', module: 'main.mjs' } } } })
-  );
-  await kernel.writeFile(
-    '/node_modules/check-cwd/main.mjs',
-    `export default async function main(ctx) {
-    await ctx.fs.rm(ctx.cwd);
-    const exists = await ctx.fs.exists(ctx.cwd);
-    const before = await ctx.sudo(['-nv']);
-    const validated = await ctx.sudo(['-v']);
-    const after = await ctx.sudo(['-nv']);
-    const command = await ctx.sudo(['-n', 'true']);
-    await ctx.write(1, JSON.stringify({ cwd: ctx.cwd, exists, before, validated, after, command }));
-  }`
-  );
-  const result = await kernel.run(['check-cwd'], { cwd, user: 'cone' });
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout), {
-    cwd,
-    exists: false,
-    before: { errno: 'EPERM', error: 'sudo: a password is required' },
-    validated: { done: true },
-    after: { done: true },
-    command: {
-      errno: 'EACCES',
-      error: `sudo: cannot run in ${cwd}: it isn't a directory you can enter`,
-    },
+const CHECK_CWD = `export default async function main(ctx) {
+  if (ctx.argv[1] === 'removed') await ctx.fs.rm(ctx.cwd);
+  else await ctx.fs.chmod(ctx.cwd, 0o600);
+  const exists = await ctx.fs.exists(ctx.cwd);
+  const before = await ctx.sudo(['-nv']);
+  const validated = await ctx.sudo(['-v']);
+  const after = await ctx.sudo(['-nv']);
+  const command = await ctx.sudo(['-n', 'true']);
+  await ctx.write(1, JSON.stringify({ cwd: ctx.cwd, exists, before, validated, after, command }) + '\\n');
+}`;
+
+for (const state of ['removed', 'unsearchable']) {
+  test(`sudo -v when cwd is ${state} establishes a timestamp the shell can use after changing directory`, async (t) => {
+    const { cone, asked, kernel } = await boot(t);
+    const cwd = '/home/cone/work';
+    await kernel.writeFile(
+      '/node_modules/check-cwd/package.json',
+      JSON.stringify({ slicc: { commands: { 'check-cwd': { abi: 'js', module: 'main.mjs' } } } })
+    );
+    await kernel.writeFile('/node_modules/check-cwd/main.mjs', CHECK_CWD);
+    const result = await cone(
+      `mkdir work && cd work && check-cwd ${state} && cd /home/cone && sudo -n pwd && :`
+    );
+    const [details, ...rest] = result.stdout.split('\n');
+    assert.deepEqual(JSON.parse(details), {
+      cwd,
+      exists: state === 'unsearchable',
+      before: { errno: 'EPERM', error: 'sudo: a password is required' },
+      validated: { done: true },
+      after: { done: true },
+      command: {
+        errno: 'EACCES',
+        error: `sudo: cannot run in ${cwd}: it isn't a directory you can enter`,
+      },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(rest, ['/home/cone', '']);
+    assert.equal(asked.length, 1);
+    const [req] = asked;
+    assert.equal(req.validate, true);
+    assert.equal(req.cwd, '');
+    assert.deepEqual(req.rootOnly, {});
+    await assert.rejects(kernel.sudoRun(req), {
+      code: 'EINVAL',
+      message: 'sudo: a sudo -v request runs no command',
+    });
   });
-  assert.equal(asked.length, 1);
-  const [req] = asked;
-  assert.equal(req.validate, true);
-  assert.equal(req.cwd, '');
-  assert.deepEqual(req.rootOnly, {});
-  await assert.rejects(kernel.sudoRun(req), {
-    code: 'EINVAL',
-    message: 'sudo: a sudo -v request runs no command',
-  });
-});
+}
 
 test('a denied sudo -v starts nothing', async (t) => {
   const { cone, asked } = await boot(t, { approve: () => 'deny' });
