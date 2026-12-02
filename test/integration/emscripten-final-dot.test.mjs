@@ -266,6 +266,77 @@ async function fdtailKernel(t, options = {}) {
   return kernel;
 }
 
+for (const [check, ranged] of [
+  ['flush', false],
+  ['flush', true],
+  ['release', true],
+  ['resize', true],
+  ['rename', true],
+]) {
+  test(`a glue dirfd-opened file keeps its independent handle after its parent is removed: ${check}, ranged ${ranged}`, {
+    timeout: 60000,
+  }, async (t) => {
+    const kernel = await fdtailKernel(t, { ranged });
+    for (const pkg of ['wasm-coreutils', 'wasm-bash']) await install(kernel, pkg);
+    const closed = Promise.withResolvers();
+    let output = '';
+    const opts = { cwd: '/tmp' };
+    const prog = kernel.run(['fdtail', 'moved-file', check], {
+      ...opts,
+      onStdout: (s) => {
+        output += s;
+        if (output.includes('closed\n')) closed.resolve();
+      },
+    });
+    const shell = (s) => kernel.run(['bash', '-c', s], opts);
+    try {
+      const moved = await Promise.race([
+        shell(
+          'until [ -d pending ]; do sleep 0.02; done; mv t/out out && rmdir t && mkdir t && echo replacement > t/out && touch other/a'
+        ),
+        prog.then((r) => {
+          throw Error(JSON.stringify(r));
+        }),
+      ]);
+      assert.equal(moved.status, 0, moved.stderr);
+      assert.equal(
+        (await kernel.readFile('/tmp/out')).length,
+        0,
+        'write is still buffered in the holder'
+      );
+      await kernel.writeFile('/tmp/go', '');
+      await Promise.race([
+        closed.promise,
+        prog.then((r) => {
+          throw Error(JSON.stringify(r));
+        }),
+      ]);
+      if (check === 'release') {
+        const removed = await shell('rm out');
+        assert.equal(removed.status, 0, removed.stderr);
+        const kept = await kernel.root.getDirectoryHandle('.slicc-unlinked').catch(() => undefined);
+        assert.deepEqual(kept ? await Array.fromAsync(kept.keys()) : [], []);
+      } else {
+        if (check === 'rename') {
+          assert.deepEqual(await kernel.readFile('/tmp/other/b'), new Uint8Array());
+          assert.match(output, /rename ok\n/);
+        }
+        if (check === 'resize') assert.match(output, /fstat ok\ntruncate ok\n/);
+        assert.equal(
+          new TextDecoder().decode(await kernel.readFile('/tmp/out')),
+          check === 'resize' ? 'da' : 'data'
+        );
+      }
+      assert.match(output, /close file ok\n/);
+      assert.equal(new TextDecoder().decode(await kernel.readFile('/tmp/t/out')), 'replacement\n');
+    } finally {
+      await kernel.writeFile('/tmp/go', '');
+      await kernel.writeFile('/tmp/finish', '');
+    }
+    assert.equal((await prog).status, 0);
+  });
+}
+
 test('glue checks missing and already-open names relative to a moved directory without enumerating processes', async (t) => {
   const kernel = await fdtailKernel(t);
   let output = '';

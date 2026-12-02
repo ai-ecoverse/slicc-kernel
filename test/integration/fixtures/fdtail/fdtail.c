@@ -182,6 +182,32 @@ static int rows(const char *row) {
   return close(a) || close(d);
 }
 
+static int wait_file(const char *path) {
+  double end = emscripten_get_now() + 30000;
+  while (access(path, F_OK)) if (emscripten_get_now() > end) return -1;
+  return 0;
+}
+
+static int moved_file(const char *check) {
+  if (mkdir("t", 0755) || mkdir("other", 0755)) return 44;
+  int d = open("t", O_RDONLY | O_DIRECTORY), other = open("other", O_RDONLY | O_DIRECTORY);
+  if (d < 0 || other < 0) return 45;
+  int f = openat(d, "out", O_CREAT | O_WRONLY, 0600);
+  if (f < 0 || write(f, "data", 4) != 4) return 46;
+  if (mkdir("pending", 0700) || wait_file("go")) return 47;
+  if (!strcmp(check, "rename")) result("rename", renameat(other, "a", other, "b"));
+  if (!strcmp(check, "resize")) {
+    struct stat st;
+    result("fstat", fstat(f, &st));
+    result("truncate", ftruncate(f, 2));
+  }
+  result("close file", close(f));
+  puts("closed");
+  fflush(stdout);
+  if (wait_file("finish")) return 48;
+  return close(other) || close(d);
+}
+
 static int remove_tree(void) {
   int dir = open("/work", O_RDONLY | O_DIRECTORY);
   if (dir < 0 || unlinkat(dir, "dir/inner/file", 0)) return 40;
@@ -218,6 +244,7 @@ static int created_modes(void) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "moved-file")) return moved_file(argv[2]);
   if (argc == 2 && !strcmp(argv[1], "umask")) return created_modes();
   if (argc == 2 && !strcmp(argv[1], "remove-tree")) return remove_tree();
   if (argc == 2 && !strcmp(argv[1], "stale")) {

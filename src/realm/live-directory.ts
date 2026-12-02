@@ -27,22 +27,16 @@ interface Anchor {
   bridge: SyncFsPosixBridge;
   lease: DirectoryLease;
   nodes: Set<LiveFsNode>;
-  epoch?: number | undefined;
 }
 
 const anchors = new WeakMap<LiveFsNode, Anchor>();
 const active = new WeakMap<object, number>();
 export function directoryRoot(node: LiveFsNode): string | undefined {
-  const a = anchors.get(node);
-  if (!a) return undefined;
-  const epoch = a.bridge.changes?.renames();
-  if (epoch !== a.epoch) a.lease.current();
-  return a.route.root;
+  return anchors.get(node)?.route.root;
 }
 
-function moveView(a: Anchor, path: string, epoch: number | undefined): void {
+function moveView(a: Anchor, path: string): void {
   const before = a.route.root;
-  a.epoch = epoch;
   if (before === path) return;
   a.route.root = a.route.path = path;
   for (const n of a.nodes) {
@@ -145,13 +139,12 @@ export function directoryAliases(
           .stat;
       },
       current() {
-        const epoch = base.changes?.renames();
         const route = call({ op: 'fd-directory-route', fd, directoryLease: true }) as {
           root: string;
           id: string;
         } | null;
         if (route?.id !== id) throw new fs.ErrnoError(wasiErrno('ENOENT'));
-        if (root) moveView(anchors.get(root)!, route.root, epoch);
+        if (root) moveView(anchors.get(root)!, route.root);
         return route.root;
       },
       retain() {
@@ -186,7 +179,6 @@ export function directoryAliases(
           bridge: scope.call(base, route),
           lease,
           nodes: new Set(),
-          epoch: undefined,
         });
         active.set(node.mount, (active.get(node.mount) ?? 0) + 1);
         root = node;

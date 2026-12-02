@@ -69,6 +69,12 @@ test('each kernel hold admits only its own open mode before dispatch to storage'
     'EBADF'
   );
   assert.equal((await ask({ handle: writer, op: 'pread', length: 0 })).errno, 'EBADF');
+  assert.equal((await ask({ handle: reader, op: 'hold', mode: 1 })).errno, 'EBADF');
+  assert.equal((await ask({ handle: writer, op: 'hold', mode: 1 })).ok, true);
+  holds.renamed(path, '/moved');
+  assert.equal(holds.get('/moved'), 1);
+  assert.equal((await ask({ handle: writer, op: 'hold', mode: 0 })).ok, true);
+  assert.equal(holds.has('/moved'), false);
   for (const handle of [writer, reader])
     assert.equal((await ask({ handle, op: 'hold', mode: 2 })).ok, true);
 });

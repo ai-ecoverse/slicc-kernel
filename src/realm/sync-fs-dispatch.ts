@@ -415,7 +415,8 @@ function validHandle(entry: SyncFsTokenEntry, req: SyncFsRequest): boolean {
   if (access === undefined) return false;
   if (req.op === 'stat' || req.op === 'kept' || (req.op === 'access' && req.arg2 === 'resize'))
     return true;
-  if (req.op === 'hold') return req.mode === 2;
+  if (req.op === 'hold')
+    return req.mode === 2 || ((req.mode === 0 || req.mode === 1) && (access & HOLD_WRITE) !== 0);
   if (CHOWN_OPS.has(req.op)) return access !== 0;
   const need = CONTENT_NEEDS.get(req.op);
   return need !== undefined && (access & need) === need;
@@ -920,7 +921,12 @@ async function bound(entry: SyncFsTokenEntry, path: string, handle: number): Pro
 }
 
 async function keptStat(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<SyncFsResult> {
-  const hidden = entry.keptFor?.(req.handle ?? -1)?.hidden;
+  const handle = req.handle!;
+  if (req.identity) {
+    const path = await keptOr(entry, req.path, handle);
+    return json(statJson(await entry.fs.stat(path)));
+  }
+  const hidden = entry.keptFor?.(handle)?.hidden;
   if (hidden === undefined)
     return { ok: false, errno: 'ENOENT', message: 'the handle keeps no file' };
   return json(statJson(await entry.fs.stat(hidden)));

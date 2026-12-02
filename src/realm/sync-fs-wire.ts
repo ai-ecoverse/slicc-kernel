@@ -189,7 +189,7 @@ export interface SyncFsPosixBridge {
   changes?: ChangeView;
   pinned?(handle: number): SyncFsFileIo;
   kept?(handle: number): boolean;
-  keptStat?(handle: number): SyncFsBridgeStat;
+  keptStat?(handle: number, identity?: true): SyncFsBridgeStat;
   readFile(path: string): Uint8Array;
   writeFile(path: string, bytes: Uint8Array, open?: boolean): void;
   stat(path: string): SyncFsBridgeStat;
