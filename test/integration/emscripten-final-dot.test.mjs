@@ -203,6 +203,25 @@ async function fdtailKernel(t, options = {}) {
   return kernel;
 }
 
+test('glue checks missing and already-open names relative to a moved directory without enumerating processes', async (t) => {
+  const kernel = await fdtailKernel(t);
+  let output = '';
+  const calls = [];
+  setTestSyscallHook(({ op }) => {
+    if (output === 'checking\n') calls.push(op);
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  const r = await kernel.run(['fdtail', 'row', 'retry'], {
+    cwd: '/tmp',
+    onStdout: (s) => {
+      output += s;
+    },
+  });
+  assert.deepEqual(r, { status: 0, stdout: 'checking\nchecked\n', stderr: '' });
+  assert.ok(calls.includes('fd-directory-route'));
+  assert.equal(calls.filter((op) => op === 'proc-list').length, 0);
+});
+
 test('an Emscripten file opened under a directory alias locks the held inode after its containing directory moves', async (t) => {
   const kernel = await fdtailKernel(t);
   for (const file of ['package.json', 'bin/locktest', 'bin/locktest.wasm'])

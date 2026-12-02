@@ -1644,13 +1644,12 @@ function guardKeptNodes(Fs: LiveMountFsApi, handled: Set<LiveFsNode> | undefined
   const forget = Fs.hashRemoveNode?.bind(Fs);
   if (!open || !forget || !Fs.lookupPath || !handled || Fs.sliccKept) return;
   Fs.sliccKept = true;
-  const lookupPath = Fs.lookupPath.bind(Fs);
   Fs.open = (path, flags, mode) => {
     const name = path.slice(path.lastIndexOf('/') + 1);
     if (![...handled].some((held) => held.name === name)) return open(path, flags, mode);
     let node: LiveFsNode | undefined;
     try {
-      node = lookupPath(path, { follow: true }).node as LiveFsNode;
+      node = Fs.lookupPath!(path, { follow: true }).node as LiveFsNode;
     } catch {}
     const handle = node?.live?.openCount ? node.live.handle : undefined;
     if (node && handle !== undefined && liveBridge(node).kept?.(handle)) forget(node);
@@ -1713,11 +1712,10 @@ function guardVanished(Fs: LiveMountFsApi): void {
   if (!forget || !Fs.lookupPath || Fs.sliccVanished) return;
   Fs.sliccVanished = true;
   const drop: (node: LiveFsNode) => void = forget;
-  const lookupPath = Fs.lookupPath.bind(Fs);
   const ops = Fs as unknown as Record<string, ((...args: unknown[]) => unknown) | undefined>;
   const cached = (path: string, follow: boolean): LiveFsNode | undefined => {
     try {
-      const node = lookupPath(path, { follow }).node as LiveFsNode;
+      const node = Fs.lookupPath!(path, { follow }).node as LiveFsNode;
       return node.live && node.live.openCount === 0 && !node.live.dirty ? node : undefined;
     } catch {
       return undefined;

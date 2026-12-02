@@ -107,6 +107,19 @@ static int rows(const char *row) {
   }
   int a = open("d/a", O_CREAT | O_RDWR, 0644);
   if (a < 0 || write(a, "old", 3) != 3 || fsync(a) || fstat(a, &before)) return 8;
+  if (!strcmp(row, "retry")) {
+    if (rename("d", "e") || mkdir("d", 0755)) return 36;
+    int other = open("d/missing", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (other < 0 || close(other)) return 37;
+    puts("checking");
+    fflush(stdout);
+    if (fstatat(d, "missing", &st, AT_SYMLINK_NOFOLLOW) != -1 || errno != ENOENT) return 38;
+    int same = openat(d, "a", O_RDONLY);
+    if (same < 0 || fstat(same, &st) || st.st_ino != before.st_ino) return 39;
+    puts("checked");
+    fflush(stdout);
+    return close(same) || close(a) || close(d);
+  }
   if (!strcmp(row, "cache")) {
     if (stat("d/a", &st) || renameat(d, "a", d, "b")) return 9;
     if (!stat("d/a", &st) || errno != ENOENT) return 10;
