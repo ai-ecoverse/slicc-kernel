@@ -81,8 +81,8 @@ export class Section {
   }
 }
 
-export function sectionsOf(bytes: Uint8Array): Section[] {
-  const file = new Section(-1, bytes, 8, bytes.length);
+export function sectionsOf(bytes: Uint8Array, start = 8): Section[] {
+  const file = new Section(-1, bytes, start, bytes.length);
   const found: Section[] = [];
   while (file.at < file.end) {
     const id = file.byte();
