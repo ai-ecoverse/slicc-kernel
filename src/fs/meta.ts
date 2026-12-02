@@ -23,6 +23,7 @@ export interface MetaEntry {
   writes?: number;
   epoch?: number;
   vacated?: true;
+  copyCommit?: { intent: string; to: string; entries: CleanupEntry[] };
   rename?: {
     from: string;
     to: string;
