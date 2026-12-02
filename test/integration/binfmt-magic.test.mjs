@@ -365,7 +365,7 @@ test('sudo uses the current linked catalog entry for both a named command and a 
   assert.deepEqual(ran, { status: 0, stdout: 'one one\ntwo two\ntwo two\ntwo two\n', stderr: '' });
 });
 
-test('sudo binds an earlier writable manifest even when it supplied no winning rule', async (t) => {
+test('sudo binds a newly relevant writable manifest that hides a matching rule', async (t) => {
   const early = '/node_modules/aaa/package.json';
   const path = '/opt/sample';
   let asked;
@@ -393,10 +393,7 @@ test('sudo binds an earlier writable manifest even when it supplied no winning r
     stdout: '',
     stderr: `sudo: ${early} changed since it was approved\n`,
   });
-  assert.deepEqual(
-    asked.userWritable.map((f) => f.path),
-    [early]
-  );
+  assert.equal(asked.userWritable, undefined);
 });
 
 test('sudo compares the interpreter chain from approval at start and on replay even when no files needed hashing', async (t) => {
@@ -435,6 +432,48 @@ test('sudo compares the interpreter chain from approval at start and on replay e
     code: 'EPERM',
     message: `sudo: ${path} changed since it was requested`,
   });
+});
+
+test('an always rule binds a writable nonmatching declaration that hides a matching rule', async (t) => {
+  let saved;
+  const { kernel, sh } = await boot(t, {
+    users: 'enforce',
+    approve: (req) => {
+      saved = req;
+      return 'always';
+    },
+  });
+  await kernel.users.add({ name: 'cone', groups: ['sudo'] });
+  await kernel.writeFile('/etc/sudoers.d/self', 'cone (cone) Cmnd *\n', { mode: 0o440 });
+  const early = '/node_modules/aaa/package.json';
+  await kernel.writeFile(
+    early,
+    JSON.stringify({ slicc: { binfmt: { primary: { magic: '1234', command: 'echoer' } } } }),
+    { mode: 0o666 }
+  );
+  await pkg(kernel, '/node_modules/rt', {
+    binfmt: { primary: elf('echoer'), secondary: elf('other') },
+  });
+  const unrelated = '/node_modules/zzz/package.json';
+  await kernel.writeFile(
+    unrelated,
+    JSON.stringify({ slicc: { binfmt: { unrelated: { magic: 'abba', command: 'echoer' } } } }),
+    { mode: 0o666 }
+  );
+  const path = '/opt/elf';
+  await put(kernel, path, aarch64());
+  const as = { cwd: '/', user: 'cone' };
+  assert.equal((await sh(`sudo -u cone ${path}`, as)).stdout, `other|${path}\n`);
+  assert.deepEqual(
+    saved.userWritable.map((f) => f.path),
+    [early]
+  );
+  await kernel.writeFile(unrelated, '{}');
+  assert.equal((await sh(`sudo -u cone -n ${path}`, as)).stdout, `other|${path}\n`);
+  await kernel.writeFile(early, '{}');
+  assert.equal((await sh(`sudo -u cone -n ${path}`, as)).stderr, 'sudo: a password is required\n');
+  assert.equal((await sh(`sudo -u cone ${path}`, as)).stdout, `echoer|${path}\n`);
+  assert.deepEqual(saved.changedManifests, [early]);
 });
 
 test('a vanished rule manifest reports the changed file rather than an unknown interpreter', async (t) => {

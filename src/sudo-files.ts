@@ -21,7 +21,7 @@ async function fingerprint(bytes: Uint8Array): Promise<Read> {
   return { head: new Uint8Array(bytes.subarray(0, HEADER_BYTES)), hash: await sha256(bytes) };
 }
 
-interface ManifestRead {
+interface TextRead {
   text: string;
   read: Read;
 }
@@ -37,8 +37,9 @@ export class SudoReads {
   private readonly reads = new Map<string, Promise<Read | undefined>>();
   private readonly names = new Map<string, string>();
   private readonly documents = new Map<string, Promise<string>>();
-  private readonly manifestFiles = new Map<string, Promise<ManifestRead>>();
-  private readonly observed = new Set<string>();
+  private readonly texts = new Map<string, Promise<TextRead>>();
+  private readonly relevant = new Set<string>();
+  private readonly verified = new Set<string>();
   readonly interpreters: string[][] = [];
   chainSha256?: string;
 
@@ -57,6 +58,30 @@ export class SudoReads {
       this.reads.set(real, read);
     }
     return read;
+  }
+
+  resetSelection(): void {
+    this.relevant.clear();
+    this.interpreters.length = 0;
+    delete this.chainSha256;
+    this.operandsFromEnd.clear();
+  }
+
+  include(paths: readonly string[] | undefined): void {
+    for (const path of paths ?? []) if (this.verified.has(path)) this.relevant.add(path);
+  }
+
+  async digest(path: string): Promise<string | undefined> {
+    const real = await this.access.real(path);
+    this.saw(path, real);
+    return (await this.bytes(real))?.hash;
+  }
+
+  async text(path: string): Promise<string | undefined> {
+    const real = await this.access.real(path);
+    this.saw(path, real);
+    const result = await this.document(real, (at) => this.raw(at)).catch(() => undefined);
+    return result?.text;
   }
 
   private raw(real: string): Promise<Uint8Array> {
@@ -85,23 +110,20 @@ export class SudoReads {
     const real = await this.access.real(path);
     this.saw(path, real);
     const { text, read } = await this.document(real, raw);
-    this.observed.add(path);
     await verify(real, read.hash);
+    this.verified.add(path);
     return text;
   }
 
-  private document(
-    real: string,
-    raw: (real: string) => Promise<Uint8Array>
-  ): Promise<ManifestRead> {
-    let found = this.manifestFiles.get(real);
+  private document(real: string, raw: (real: string) => Promise<Uint8Array>): Promise<TextRead> {
+    let found = this.texts.get(real);
     if (!found) {
       const saved = this.snapshots.get(real);
       found = (saved ? Promise.resolve(saved) : raw(real)).then(async (data) => {
         const bytes = new Uint8Array(data);
         return { text: new TextDecoder().decode(bytes), read: await fingerprint(bytes) };
       });
-      this.manifestFiles.set(real, found);
+      this.texts.set(real, found);
       const earlier = this.reads.get(real);
       this.reads.set(
         real,
@@ -132,7 +154,7 @@ export class SudoReads {
   private *inputs(paths: readonly string[]): Iterable<string> {
     const primary = new Set(paths);
     yield* primary;
-    for (const path of this.observed) if (!primary.has(path)) yield path;
+    for (const path of this.relevant) if (!primary.has(path)) yield path;
   }
 
   async bind(paths: readonly string[]): Promise<SudoFiles> {

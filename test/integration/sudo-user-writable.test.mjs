@@ -88,7 +88,9 @@ test("an 'always' answer records the user-writable file's sha256, so the rule ru
   const { cone, script, rules, asked, box } = await boot(t, () => 'always');
   await script(SCRIPT);
   assert.equal((await cone('sudo ./t.sh')).stdout, '0\n');
-  const line = `NOPASSWD cone (root) Cwd /home/cone Stdin none Sha256 /home/cone/t.sh=${sha(SCRIPT)} Cmnd /home/cone/t.sh ""\n`;
+  const chain = asked[0].chainSha256;
+  assert.match(chain, /^[0-9a-f]{64}$/);
+  const line = `NOPASSWD cone (root) Cwd /home/cone Stdin none ChainSha256 ${chain} Sha256 /home/cone/t.sh=${sha(SCRIPT)} Cmnd /home/cone/t.sh ""\n`;
   assert.equal(await rules(), line);
   box.approve = () => 'deny';
   const n = asked.length;
@@ -98,7 +100,7 @@ test("an 'always' answer records the user-writable file's sha256, so the rule ru
   assert.match(
     listed,
     new RegExp(
-      `^ {4}\\(root\\) CWD=/home/cone STDIN=none SHA256=/home/cone/t\\.sh:${sha(SCRIPT)} NOPASSWD: /home/cone/t\\.sh "" {2}# user-writable command$`,
+      `^ {4}\\(root\\) CWD=/home/cone STDIN=none CHAIN_SHA256=${chain} SHA256=/home/cone/t\\.sh:${sha(SCRIPT)} NOPASSWD: /home/cone/t\\.sh "" {2}# user-writable command$`,
       'm'
     )
   );
@@ -112,7 +114,7 @@ test("an 'always' answer records the user-writable file's sha256, so the rule ru
   assert.equal(asked.length, n + 2);
   assert.equal(
     await rules(),
-    `${line}NOPASSWD cone (root) Cwd /home/cone Stdin none Sha256 /home/cone/t.sh=${sha('#!/bin/bash\necho v2\n')} Cmnd /home/cone/t.sh ""\n`
+    `${line}NOPASSWD cone (root) Cwd /home/cone Stdin none ChainSha256 ${chain} Sha256 /home/cone/t.sh=${sha('#!/bin/bash\necho v2\n')} Cmnd /home/cone/t.sh ""\n`
   );
 });
 
@@ -229,7 +231,7 @@ test('a kernel-form Sha256 clause that does not match the file grants nothing, a
   assert.equal(asked.length, 0);
 });
 
-test('root-owned commands and scripts behave as before: no user-writable files in the request, and no Sha256 in the recorded rule', async (t) => {
+test('root-owned commands and scripts have no user-writable files; the recorded rule requires the set to stay empty', async (t) => {
   const { root, cone, rules, script, last, asked } = await boot(t, () => 'always');
   await script(SCRIPT);
   assert.equal(
@@ -246,8 +248,8 @@ test('root-owned commands and scripts behave as before: no user-writable files i
   assert.equal(Object.hasOwn(last(), 'userWritable'), false);
   assert.equal(
     await rules(),
-    'NOPASSWD cone (root) Cwd /home/cone Stdin none Cmnd /usr/local/bin/rs ""\n' +
-      'NOPASSWD cone (root) Cwd /home/cone Stdin none Cmnd /usr/bin/printf %s x\n'
+    `NOPASSWD cone (root) Cwd /home/cone Stdin none ChainSha256 ${asked[0].chainSha256} Sha256 none Cmnd /usr/local/bin/rs ""\n` +
+      `NOPASSWD cone (root) Cwd /home/cone Stdin none ChainSha256 ${asked[1].chainSha256} Sha256 none Cmnd /usr/bin/printf %s x\n`
   );
   const n = asked.length;
   assert.equal((await cone('sudo -n rs')).stdout, '0\n');
@@ -288,7 +290,7 @@ test("sudo's request, timestamp and recorded rule treat root's links to a root-o
   }
   assert.equal(
     await rules(),
-    'Defaults timestamp_type=global\nNOPASSWD cone (root) Cwd /home/cone Stdin none Cmnd /opt/hi.sh ""\n'
+    `Defaults timestamp_type=global\nNOPASSWD cone (root) Cwd /home/cone Stdin none ChainSha256 ${asked.at(-1).chainSha256} Sha256 none Cmnd /opt/hi.sh ""\n`
   );
 });
 

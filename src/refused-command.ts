@@ -19,6 +19,7 @@ export function refusing(command: Command): Command {
     argv0: command.name,
     args: [`${command.name}: ${command.refused}`],
     refused: command.refused,
+    ...(command.manifests ? { manifests: command.manifests } : {}),
     shows: command.script ?? command.wasm,
     origin: {
       abi: command.abi,

@@ -9,6 +9,7 @@ import {
   type BinfmtRule,
   binfmtFor,
   binfmtHex,
+  binfmtInputs,
   type Command,
   type CommandVariant,
   pnpmGlobalRoots,
@@ -946,7 +947,8 @@ export function expandDefaults(
   return out;
 }
 
-function targetOf(command: Command): Target {
+function targetOf(command: Command, reads?: SudoReads): Target {
+  reads?.include(command.manifests);
   return {
     abi: command.abi,
     command: command.name,
@@ -1040,6 +1042,7 @@ class CatalogCache {
   readonly commands = new Map<string, Promise<Map<string, Command>>>();
   readonly own = new Map<string, Promise<ReadonlySet<string>>>();
   readonly rules = new Map<string, Promise<BinfmtRule[]>>();
+  readonly declarations = new Map<string, BinfmtRule[]>();
   fs?: KernelFs;
 }
 
@@ -1483,7 +1486,8 @@ export class Launcher {
             tiers.length - appended.length,
             undefined,
             refused,
-            await this.globalRoots(scope)
+            await this.globalRoots(scope),
+            reads !== undefined
           );
           this.refusedOf.set(commands, refused.map(refusing));
           return commands;
@@ -1559,11 +1563,18 @@ export class Launcher {
   }
 
   private async scanInterpreters(scope: string, reads?: SudoReads): Promise<BinfmtRule[]> {
-    return scanBinfmts(this.scanFs(reads), await this.roots(scope), (message) => {
-      if (this.warned.has(message)) return;
-      this.warned.add(message);
-      console.warn(message);
-    });
+    const declarations: BinfmtRule[] | undefined = reads && [];
+    if (declarations) this.catalogOf(reads).declarations.set(scope, declarations);
+    return scanBinfmts(
+      this.scanFs(reads),
+      await this.roots(scope),
+      (message) => {
+        if (this.warned.has(message)) return;
+        this.warned.add(message);
+        console.warn(message);
+      },
+      declarations
+    );
   }
 
   private async tiers(scope = '', appended?: readonly string[]): Promise<string[][]> {
@@ -1693,7 +1704,7 @@ export class Launcher {
   ): Promise<Target | undefined> {
     if (!file.includes('/') || COMMAND.test(file)) {
       const command = await this.commandAt(file, scope, reads);
-      return command && !command.script ? targetOf(command) : undefined;
+      return command && !command.script ? targetOf(command, reads) : undefined;
     }
     const path = this.fs.resolvePath(cwd, file);
     const glue = await this.followCommand(path, reads);
@@ -1707,12 +1718,12 @@ export class Launcher {
       return target && byPath ? { ...target, argv0: path } : target;
     }
     const own = await this.ownOrRefused(glue, baseName(file), scope, reads);
-    if (own) return own.script ? undefined : { ...targetOf(own), ...asked };
+    if (own) return own.script ? undefined : { ...targetOf(own, reads), ...asked };
     const head = await this.head(glue, reads);
     if (!head) return undefined;
     if (isWasm(head)) {
       const owner = await this.wasmOwner(glue, baseName(file).replace(/\.wasm$/, ''), scope, reads);
-      if (owner) return { ...targetOf(owner), ...asked };
+      if (owner) return { ...targetOf(owner, reads), ...asked };
       return {
         abi: 'wasi',
         glue,
@@ -1730,9 +1741,9 @@ export class Launcher {
     const owner = await this.glueOwner(glue, baseName(file), scope, reads);
     if (!owner) {
       const shim = await this.shimOwner(glue, baseName(file), scope, reads);
-      return shim && { ...targetOf(shim), ...asked, shim: glue };
+      return shim && { ...targetOf(shim, reads), ...asked, shim: glue };
     }
-    return { ...targetOf(owner), ...asked, ...(owner.glue === glue ? {} : { copy: glue }) };
+    return { ...targetOf(owner, reads), ...asked, ...(owner.glue === glue ? {} : { copy: glue }) };
   }
 
   private async ownOrRefused(path: string, name: string, scope: string, reads?: SudoReads) {
@@ -1765,16 +1776,17 @@ export class Launcher {
     }
     const stem = name.replace(/\.wasm$/, '');
     const named = owners.find((c) => c.name === name) ?? owners.find((c) => c.name === stem);
-    return named ?? owners[0] ?? (await this.refusedCopy(real, name, refused));
+    return named ?? owners[0] ?? (await this.refusedCopy(real, name, refused, reads));
   }
 
-  private async refusedCopy(real: string, name: string, refused: Command[]) {
+  private async refusedCopy(real: string, name: string, refused: Command[], reads?: SudoReads) {
     const dir = real.slice(0, real.lastIndexOf('/'));
     for (const c of refused) {
       const origin = c.origin as NonNullable<Command['origin']>;
       if (origin.abi !== 'emscripten' || origin.script || c.name !== name) continue;
       const own = await physicalPathAsync(this.base, origin.glue).catch(() => origin.glue);
-      if (own.slice(0, own.lastIndexOf('/')) === dir && (await this.sameFile(real, own))) return c;
+      if (own.slice(0, own.lastIndexOf('/')) === dir && (await this.sameFile(real, own, reads)))
+        return c;
     }
     return undefined;
   }
@@ -1782,7 +1794,7 @@ export class Launcher {
   private async shimOwner(script: string, name: string, scope: string, reads?: SudoReads) {
     const command = (await this.commands(scope, reads)).get(name);
     if (!command || command.script || command.origin?.script) return undefined;
-    const target = await this.shimTarget(script);
+    const target = await this.shimTarget(script, reads);
     if (target === undefined) return undefined;
     const pkg = await this.installedPackage(await physicalPathAsync(this.base, target), scope);
     if (!pkg) return undefined;
@@ -1791,10 +1803,12 @@ export class Launcher {
     return own?.startsWith(`${pkg}/`) ? command : undefined;
   }
 
-  private async shimTarget(script: string): Promise<string | undefined> {
+  private async shimTarget(script: string, reads?: SudoReads): Promise<string | undefined> {
     const st = await this.base.stat(script).catch(() => undefined);
     if (!st?.isFile || st.size > SHIM_MAX) return undefined;
-    const text = await this.base.readFile(script).catch(() => '');
+    const text = reads
+      ? ((await reads.text(script)) ?? '')
+      : await this.base.readFile(script).catch(() => '');
     const marker = [...text.matchAll(SHIM_MARKER)].at(-1)?.[1];
     if (marker === undefined) return undefined;
     let target: unknown;
@@ -1834,14 +1848,18 @@ export class Launcher {
       if (c.abi !== 'emscripten' || c.script || c.name !== leaf) continue;
       const own = await physicalPathAsync(this.base, c.glue).catch(() => c.glue);
       if (own.slice(0, own.lastIndexOf('/')) !== dir) continue;
-      if (await this.sameFile(glue, own)) return c;
+      if (await this.sameFile(glue, own, reads)) return c;
     }
     return undefined;
   }
 
   private readonly sameFiles = new Map<string, { stamp: string; same: boolean }>();
 
-  private async sameFile(a: string, b: string): Promise<boolean> {
+  private async sameFile(a: string, b: string, reads?: SudoReads): Promise<boolean> {
+    if (reads) {
+      const [left, right] = await Promise.all([reads.digest(a), reads.digest(b)]);
+      return left !== undefined && left === right;
+    }
     const [x, y] = await Promise.all([this.base.stat(a), this.base.stat(b)]).catch(() => []);
     if (!x?.isFile || !y?.isFile || x.size !== y.size) return false;
     const stamp = [x, y].map((st) => `${st.size}:${st.mtime.getTime()}:${st.ino}`).join('|');
@@ -1889,7 +1907,9 @@ export class Launcher {
     const direct = !file.includes('/') || COMMAND.test(file);
     const at = direct ? file : await this.followCommand(this.fs.resolvePath(cwd, file), reads);
     const command = await this.commandAt(at, scope, reads);
-    return command?.script ? command : undefined;
+    if (!command?.script) return undefined;
+    reads?.include(command.manifests);
+    return command;
   }
 
   private async mayRead(
@@ -1911,7 +1931,10 @@ export class Launcher {
     reads?: SudoReads
   ): Promise<BinfmtRule | undefined> {
     const shown = (await this.mayRead(reader, path, reads)) ? head : undefined;
-    return binfmtFor(await this.interpreters(scope, reads), path, shown);
+    const rules = await this.interpreters(scope, reads);
+    if (reads)
+      reads.include(binfmtInputs(this.catalogOf(reads).declarations.get(scope) ?? [], path, shown));
+    return binfmtFor(rules, path, shown);
   }
 
   private async interpreterWords(
@@ -2074,7 +2097,9 @@ export class Launcher {
         ? { sources: [direct.shim], asked: direct.asked ? { [direct.shim]: direct.asked } : {} }
         : {};
       const args = [...(direct.prefix ?? []), ...argv.slice(1)];
-      return { planned: { target: direct, args, ...shim } };
+      const planned = { target: direct, args, ...shim };
+      await this.stampDirect(reads, planned);
+      return { planned };
     }
     const command = await this.scriptCommand(file, cwd, scope, reads);
     if (catalogOnly && !command) return {};
@@ -2082,13 +2107,18 @@ export class Launcher {
     const given = typeof argv0 === 'string' ? { argv0 } : {};
     const who = { scope, reader, reads, pid, ...given };
     const script = await this.interpreted(file, argv, cwd, who, command);
-    if (reads && script)
-      reads.chainSha256 = await sha256(
-        new TextEncoder().encode(
-          JSON.stringify([reads.interpreters, script.binfmts, script.target])
-        )
-      );
+    if (reads && script) await this.stampChain(reads, script);
     return { planned: script && { ...script, script: true }, ...examined };
+  }
+
+  private async stampDirect(reads: SudoReads | undefined, plan: Planned): Promise<void> {
+    if (reads && plan.target.command) await this.stampChain(reads, plan);
+  }
+
+  private async stampChain(reads: SudoReads, plan: Planned): Promise<void> {
+    reads.chainSha256 = await sha256(
+      new TextEncoder().encode(JSON.stringify([reads.interpreters, plan.binfmts, plan.target]))
+    );
   }
 
   private async mayExec(
@@ -2169,12 +2199,24 @@ export class Launcher {
     });
     await this.mayExec(cred, { ...req, file, pid: ppid }, plan, reads).catch(refused);
     if (plan.planned) return reads ? { ...plan.planned, reads } : plan.planned;
-    if (grant?.files) {
-      const gone = (await this.sudoer.missingBacking(grant.files.hashes)) ?? file;
-      throw new ChangedError(changedText(gone), gone);
-    }
+    if (grant?.files) await this.checkFailedPlan(file, req, scope, grant);
     if (catalogOnly) throw new SpawnError('ENOENT');
     throw new SpawnError(await this.unrunnable(file, req.cwd, scope, cred));
+  }
+
+  private async checkFailedPlan(
+    file: string,
+    req: ChildSpawnRequest,
+    scope: string,
+    grant: SpawnGrant
+  ): Promise<void> {
+    const reads = this.sudoer.reads();
+    const { planned } = await this.plan(file, req.argv, req.cwd, scope, { reads });
+    if (!planned) {
+      const gone = (await this.sudoer.missingBacking((grant.files as SudoFiles).hashes)) ?? file;
+      throw new ChangedError(changedText(gone), gone);
+    }
+    await this.unchanged({ ...planned, reads }, file, req.cwd, grant);
   }
 
   private async enterable(g: Guard | undefined, cwd: string): Promise<void> {
@@ -4805,6 +4847,7 @@ export class Launcher {
     const name = system ?? path.slice(slash + 1);
     const command = scope === undefined ? undefined : (await this.commands(scope, reads)).get(name);
     const owner = scope ? scopes.owners?.get(scope) : undefined;
+    reads?.include(command?.manifests);
     const target = command && (command.shows ?? command.script ?? command.wasm);
     return target === undefined ? undefined : { path: target, ...(owner ? { owner } : {}) };
   }
