@@ -34,6 +34,8 @@ jobs:
       node-version: '>=26.13.0 <27'
       test-glob: test/integration/{,cf/}*.test.mjs
       shards: 4
+      shard-target-minutes: 8
+      max-shards: 8
       timeout-minutes: 30
       review-timeout-minutes: 90
       deploy: sh tools/cf-staging.sh >> "$GITHUB_STEP_SUMMARY"
