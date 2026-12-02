@@ -157,6 +157,16 @@ function heldAttrs(value: unknown): object | undefined {
   return { ...r.stat, ...r.times, size: r.size, ...(r.orphan && { nlink: 0 }) };
 }
 
+function statusSys(
+  call: (req: SyncSabRequestBody, label: string) => SyncFsResult
+): Pick<ProcessSys, 'statusFlags' | 'setStatusFlags'> {
+  return {
+    statusFlags: (fd) =>
+      (json(call({ op: 'fd-info', fd }, 'fd-info')) as { flags?: number }).flags ?? 0,
+    setStatusFlags: (fd, flags) => void call({ op: 'fd-setfl', fd, flags }, 'fd-setfl'),
+  };
+}
+
 export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel & LockKernel {
   const call = (
     req: SyncSabRequestBody,
@@ -257,6 +267,7 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     heldMeta(fd) {
       return (json(call({ op: 'fd-info', fd }, `fd-info ${fd}`)) as { meta?: HeldMeta }).meta;
     },
+    ...statusSys(call),
     access(fd) {
       const info = json(call({ op: 'fd-info', fd }, `fd-info ${fd}`)) as FdAccess;
       return info.pathOnly ? 'path' : info.access;
@@ -835,6 +846,7 @@ export async function runWasmProcess(
             fs: () => ownValue<ProcessFs>(module, 'FS'),
             heap: () => (memory ? new Int32Array(memory.buffer) : undefined),
             pty: sys,
+            status: sys,
             locks: { kernel: sys, memory: () => memory?.buffer, flush: () => early() },
             timer: alarmTimer(transport),
           });

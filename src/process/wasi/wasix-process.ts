@@ -159,10 +159,14 @@ export class WasixProcess {
   }
 
   spawn(req: ChildRequest, exec = false): number {
-    if (!req.attrs && !req.ops?.length) return this.runSpawn(req, exec);
+    const blocked = this.inThread() ? this.host.sigmask?.inherited() : undefined;
+    if (!req.attrs && !req.ops?.length) return this.runSpawn(req, exec, undefined, blocked);
     if (!this.host.spawnSetup) throw new WasiError('ENOSYS');
     this.host.fds.promoteFiles();
-    const setup = this.host.spawnSetup(req.attrs ?? {}, this.host.workingDir());
+    const setup = this.host.spawnSetup(
+      { ...(blocked ? { blocked } : {}), ...req.attrs },
+      this.host.workingDir()
+    );
     try {
       setup.host.fds.copyForSpawn(this.host.fds);
       const child = new WasixProcess(setup.host, this.driver, this.inThread);
@@ -184,7 +188,8 @@ export class WasixProcess {
   private runSpawn(
     req: ChildRequest,
     exec: boolean,
-    directory?: (next?: SpawnDirectory) => string
+    directory?: (next?: SpawnDirectory) => string,
+    blocked?: SpawnAttributes['blocked']
   ): number {
     const { fds } = this.host;
     fds.promoteFiles();
@@ -207,6 +212,7 @@ export class WasixProcess {
         cwd,
         stdio,
         inherit,
+        ...(blocked ? { blocked } : {}),
         ...(req.dispositions ? { dispositions: req.dispositions } : {}),
         ...(exec ? { exec } : {}),
         ...this.restart(),

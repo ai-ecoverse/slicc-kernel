@@ -42,6 +42,8 @@ import {
   CLIPBOARD_PATH,
   deviceOf,
   EMBEDDER_PATH,
+  O_APPEND,
+  O_NONBLOCK,
   SEALED_PATH,
   WasiFds,
   type WasiForkFd,
@@ -1769,8 +1771,8 @@ export class WasiHost {
     const { mem, fds, o } = this;
     return {
       sock_accept: (fd: number, flags: number, out: number) => {
-        const listener = this.socket(fd);
-        const r = o.kernel.call({ op: 'sock-accept', fd, nonblock: listener.nonblock }) as {
+        this.socket(fd);
+        const r = o.kernel.call({ op: 'sock-accept', fd, nonblock: false }) as {
           fd: number;
         };
         fds.adopt(r.fd, 'socket', (flags & FDFLAGS.NONBLOCK) !== 0);
@@ -1786,30 +1788,21 @@ export class WasiHost {
       ) => {
         const e = this.socket(fd);
         if (this.fds.datagram(fd, e)) {
-          return datagramCalls(this).recvFrom(
-            fd,
-            e.nonblock,
-            iovs,
-            n,
-            riflags,
-            outLen,
-            outFlags,
-            0
-          );
+          return datagramCalls(this).recvFrom(fd, false, iovs, n, riflags, outLen, outFlags, 0);
         }
         const peek = (riflags & RIFLAGS.PEEK) !== 0;
         const want = mem.capacity(iovs, n);
         const data =
           (riflags & RIFLAGS.WAITALL) !== 0 && !peek
-            ? this.recvAll(fd, want, e.nonblock)
-            : o.kernel.sys.read(fd, Math.min(want, MAX_READ), { nonblock: e.nonblock, peek });
+            ? this.recvAll(fd, want)
+            : o.kernel.sys.read(fd, Math.min(want, MAX_READ), { peek });
         mem.view().setUint32(outLen, mem.scatter(iovs, n, data), true);
         mem.view().setUint16(outFlags, 0, true);
       },
 
       sock_send: (fd: number, iovs: number, n: number, _flags: number, out: number) => {
-        const e = this.socket(fd);
-        const sent = o.kernel.sys.write(fd, mem.gather(iovs, n), { nonblock: e.nonblock });
+        this.socket(fd);
+        const sent = o.kernel.sys.write(fd, mem.gather(iovs, n));
         mem.view().setUint32(out, sent, true);
       },
       sock_shutdown: (fd: number, how: number) => {
@@ -1826,13 +1819,13 @@ export class WasiHost {
     };
   }
 
-  private recvAll(fd: number, want: number, nonblock: boolean): Uint8Array {
+  private recvAll(fd: number, want: number): Uint8Array {
     const chunks: Uint8Array[] = [];
     let got = 0;
     while (got < want) {
       let chunk: Uint8Array;
       try {
-        chunk = this.o.kernel.sys.read(fd, Math.min(want - got, MAX_READ), { nonblock });
+        chunk = this.o.kernel.sys.read(fd, Math.min(want - got, MAX_READ));
       } catch (err) {
         if (got === 0) throw err;
         break;
@@ -1935,7 +1928,7 @@ export class WasiHost {
     const e = this.fds.get(fd);
     if (e.type === 'kernel') {
       try {
-        const n = this.o.kernel.sys.write(fd, data, { nonblock: e.nonblock });
+        const n = this.o.kernel.sys.write(fd, data);
         return this.fds.kind(fd, e) === 'file' ? this.changed(fd, e, n) : n;
       } catch (err) {
         const broken = (err as { code?: string }).code === 'EPIPE';
@@ -1967,7 +1960,7 @@ export class WasiHost {
   private read(fd: number, max: number): Uint8Array {
     const e = this.fds.get(fd);
     if (e.type === 'kernel') {
-      return this.o.kernel.sys.read(fd, Math.min(max, MAX_READ), { nonblock: e.nonblock });
+      return this.o.kernel.sys.read(fd, Math.min(max, MAX_READ));
     }
     if (e.type === 'device') {
       this.interrupted?.();
@@ -2021,10 +2014,12 @@ export class WasiHost {
       const kind = this.fds.kind(fd, e);
       if (kind === 'device') this.interrupted?.();
       ({ filetype, seeks } = kernelFiletype(this.fds.datagram(fd, e) ? 'dgram' : kind));
-      if (e.nonblock) flags |= FDFLAGS.NONBLOCK;
-      if (e.append) flags |= FDFLAGS.APPEND;
+      const status = this.fds.statusFlags(fd);
+      if (status & O_NONBLOCK) flags |= FDFLAGS.NONBLOCK;
+      if (status & O_APPEND) flags |= FDFLAGS.APPEND;
     } else if (e.type === 'file') {
       filetype = FILETYPE.REGULAR_FILE;
+      if (e.file.nonblock) flags |= FDFLAGS.NONBLOCK;
       if (e.file.append) flags |= FDFLAGS.APPEND;
     } else if (e.type === 'dir') filetype = FILETYPE.DIRECTORY;
     const v = this.mem.view();
