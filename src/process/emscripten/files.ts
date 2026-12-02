@@ -5,6 +5,7 @@ import { inodeOf } from '../../fs/types.ts';
 import { joinName } from '../../fs/walk.ts';
 import type { Cred } from '../../kernel/cred.ts';
 import { hostnameOf, hostsFile, initHostname } from '../../kernel/net/loopback-names.ts';
+import { EMSCRIPTEN_FIXED_DIRS } from '../../realm/emscripten-mounts.ts';
 import type { SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../../version.ts';
 import { descriptorPath } from '../fd-path.ts';
@@ -833,11 +834,11 @@ function parentOf(path: string): string {
   return slash <= 0 ? '/' : path.slice(0, slash);
 }
 
-function mountOf(ctx: EmContext, state: FilesState, dir: string): string {
+function mountOf(dir: string): string {
   if (dir === '/dev/shm' || dir.startsWith('/dev/shm/')) return '/dev/shm';
   if (dir === '/') return '/';
   const top = `/${dir.split('/')[1]}`;
-  return mountPoints(ctx, state).has(top) ? top : '/';
+  return OWN_MOUNTS.has(top.slice(1)) ? top : '/';
 }
 
 const OWN_MOUNTS: ReadonlySet<string> = new Set(['dev', 'proc', 'sys']);
@@ -867,11 +868,12 @@ function removeDir(ctx: EmContext, state: FilesState, path: string): void {
   const fs = ctx.host.o.fs;
   const entry = joinName(physicalPath(fs, parentOf(path)), path.slice(path.lastIndexOf('/') + 1));
   devRemove(ctx, entry);
-  if (entry === '/' || mountPoints(ctx, state).has(entry)) {
+  if (entry === '/' || OWN_MOUNTS.has(entry.slice(1)) || EMSCRIPTEN_FIXED_DIRS.includes(entry)) {
     if (!fs.lstat(path).isDirectory) throw new EmError(EM.NOTDIR);
     throw new EmError(EM.BUSY);
   }
   fs.rmdir(path);
+  state.mounts?.delete(entry);
 }
 
 function renamePath(
@@ -892,7 +894,7 @@ function renamePath(
     fs.lstat(from);
     throw new EmError(EM.BUSY);
   }
-  if (mountOf(ctx, state, parentOf(from)) !== mountOf(ctx, state, parentOf(to))) {
+  if (mountOf(parentOf(from)) !== mountOf(parentOf(to))) {
     fs.lstat(from);
     throw new EmError(EM.XDEV);
   }

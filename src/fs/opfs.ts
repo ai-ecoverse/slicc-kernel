@@ -10,6 +10,7 @@ import {
 import { noticeOf } from './notice.ts';
 import { chain, inherit, ownOf, ROOT_OWNER, sameOwner } from './owners.ts';
 import { PathMap } from './path-map.ts';
+import { PrivatePaths, PrivateRename } from './private-rename.ts';
 import { holdsProtected, isProtected } from './protect.ts';
 import {
   type KeepHandlers,
@@ -90,6 +91,7 @@ const PAIRED = new Set(['rename', 'link', 'copyFile']);
 const LISTINGS = new Set(['readdir', 'readdirStat']);
 const REMOVALS = new Set(['rm', 'rename']);
 const RETRY = Symbol('retry');
+const PRIVATE_COPY = Symbol('private-copy');
 const ACK_SAMPLES = 4096;
 const INTENT_POLL_MS = 5;
 
@@ -107,6 +109,11 @@ interface PeerMove {
 }
 
 type Copies = Map<string, { before: number; made: FileSystemFileHandle }>;
+type RenameRoot = NonNullable<NonNullable<MetaEntry['rename']>['root']>;
+
+function needsCopy(handle: Handle, swap: boolean): boolean {
+  return swap || (handle.kind === 'directory' && !movable(handle));
+}
 
 function movable(handle: Handle): boolean {
   return typeof (handle as Handle & MovableHandle).move === 'function';
@@ -389,6 +396,10 @@ export const FILE_TIMES_MS = 100;
 
 export class OpfsFs implements KernelFs {
   private readonly root: FileSystemDirectoryHandle;
+  readonly privateRename: PrivateRename | undefined;
+  private insidePrivateOp = false;
+  private privateRedirect?: (from: string, to: string) => Promise<void>;
+  private privateSession?: PrivatePaths;
   private readonly meta: MetaStore;
   private readonly dirs = new PathMap<FileSystemDirectoryHandle>();
   private readonly files = new PathMap<FileSystemFileHandle>();
@@ -423,6 +434,7 @@ export class OpfsFs implements KernelFs {
     options: { ranged?: boolean; locks?: LockManagerLike | null } = {}
   ) {
     this.root = root;
+    this.privateRename = channel === undefined ? new PrivateRename() : undefined;
     this.meta = sidecar(meta);
     this.ranged = options.ranged === true;
     this.locks = options.locks === undefined ? lockManager() : (options.locks ?? undefined);
@@ -1110,6 +1122,7 @@ export class OpfsFs implements KernelFs {
         if (this.rejectLinks) throw fsError('ELOOP', path);
         const stored = link.link as string;
         if (overPath(stored)) throw fsError('ENAMETOOLONG', link.path);
+        const previous = current;
         const target = stored + current.slice(link.path.length);
         if (target.split('/').includes('..') || longParent(stored) !== undefined) {
           const resolved = await this.physical(parentOf(link.path), target, hops + 1, path);
@@ -1119,6 +1132,7 @@ export class OpfsFs implements KernelFs {
           current = resolvePath(parentOf(link.path), target);
         }
         this.crossing(path, current);
+        await this.privateRedirect?.(previous, current);
       }
     }
     throw fsError('ELOOP', path);
@@ -1703,6 +1717,7 @@ export class OpfsFs implements KernelFs {
 
   async writeSession(path: string, truncate: boolean): Promise<WriteSession> {
     const [handle, , target] = await this.fileFor(path);
+    this.privateSession?.bind(target);
     const writable = await this.retrying(
       path,
       () => this.io(handle.createWritable({ keepExistingData: !truncate })),
@@ -2149,11 +2164,10 @@ export class OpfsFs implements KernelFs {
     if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', to);
     const destination = resolvePath(parent.path, baseOf(to));
     this.refuse(destination, true);
-    if (directory) {
-      if (source.handle?.kind !== 'directory') throw fsError('ENOTDIR', from);
-      if (source.path === destination) return;
-    }
+    if (directory && source.handle?.kind !== 'directory') throw fsError('ENOTDIR', from);
+    if (source.path === destination) return;
     await this.entering(destination, () => this.moveTo(source, parent, destination, to, call));
+    this.privateRename?.moved(source.path, destination);
   }
 
   private async moveTo(
@@ -2200,8 +2214,10 @@ export class OpfsFs implements KernelFs {
     let lock: string | undefined;
     const hooks: { notify?: () => void; started?: () => Promise<void> } = {};
     const staging = swap ? `.${name}.${crypto.randomUUID()}` : name;
-    const copying = swap || (sourceStat.isDirectory && !movable(source.handle as Handle));
+    const copying = needsCopy(source.handle as Handle, swap);
     const staged = resolvePath(parent.path, staging);
+    if (this.usePrivateCopy(source.handle as Handle, copying))
+      return this.privateCopy(source, parent, destination, target?.handle, moving);
     const place = async () => {
       this.forget(destination);
       const copies: Copies = new Map();
@@ -2577,6 +2593,125 @@ export class OpfsFs implements KernelFs {
     return { ...session, close: () => session.close().finally(done) };
   }
 
+  async privateOp(
+    name: string,
+    args: unknown[],
+    inner: (...args: unknown[]) => Promise<unknown>
+  ): Promise<unknown> {
+    const gate = this.privateRename;
+    if (!gate || this.insidePrivateOp) return inner.apply(this, args);
+    const paths = (
+      name === 'symlink' ? args.slice(1, 2) : args.slice(0, PAIRED.has(name) ? 2 : 1)
+    ) as string[];
+    const op = new PrivatePaths(paths, LISTINGS.has(name), REMOVALS.has(name));
+    const inside = view(this, {
+      insidePrivateOp: true,
+      privateSession: name === 'writeSession' ? op : undefined,
+      privateRedirect: (from: string, to: string) => gate.redirect(op, from, to),
+    });
+    await gate.enter(op);
+    const leave = () => gate.leave(op);
+    let sessionOwnsAdmission = false;
+    try {
+      if (name === 'writeSession') {
+        const session = (await inner.apply(inside, args)) as WriteSession;
+        sessionOwnsAdmission = true;
+        let closed: Promise<void> | undefined;
+        return { ...session, close: () => (closed ??= session.close().finally(leave)) };
+      }
+      if (name !== 'rename') return await inner.apply(inside, args);
+      try {
+        return await inner.apply(inside, args);
+      } catch (err) {
+        if (err !== PRIVATE_COPY) throw err;
+      }
+    } finally {
+      if (!sessionOwnsAdmission) leave();
+    }
+    const exclusive = view(inside, { privateCopyReady: true });
+    return gate.exclusive(op, () => inner.apply(exclusive, args));
+  }
+
+  private privateCopyReady = false;
+
+  private usePrivateCopy(handle: Handle, staging: boolean): boolean {
+    if (!this.privateRename) return false;
+    if (this.privateCopyReady) return true;
+    if (staging || !movable(handle)) throw PRIVATE_COPY;
+    return false;
+  }
+
+  private async privateCopy(
+    source: Located,
+    parent: Located,
+    to: string,
+    target: Handle | undefined,
+    owner: Owner | undefined
+  ): Promise<void> {
+    const handle = source.handle as Handle;
+    const dir = parent.handle as FileSystemDirectoryHandle;
+    const name = baseOf(to);
+    const copies: Copies = new Map();
+    const [entry] = await this.meta.get([source.path]);
+    const root = { ino: occupied(entry).ino ?? inodeOf(source.path), ...owner };
+    const intent = await this.intend({ from: source.path, to, root, privateCopy: true });
+    try {
+      await this.duplicate(handle, dir, name, copies, '');
+    } catch (err) {
+      if (!target)
+        await dir.removeEntry(name, { recursive: true }).catch((e) => {
+          if ((e as { name: string }).name !== 'NotFoundError') throw e;
+        });
+      else if (target.kind === 'directory') {
+        for await (const child of target.keys())
+          await target.removeEntry(child, { recursive: true });
+      }
+      this.forget(to);
+      await this.meta.update(intent, () => undefined);
+      throw translate(err, to, 'write');
+    }
+    await this.commitPrivateCopy(source.path, to, root, intent, copies);
+  }
+
+  private async commitPrivateCopy(
+    from: string,
+    to: string,
+    root: RenameRoot,
+    intent: string,
+    copies: Copies
+  ) {
+    const { ino, ...owner } = root;
+    const entries = await this.meta.get([from, to]);
+    if (!entries[0]?.vacated || entries[1]?.ino !== ino) {
+      await this.meta.move(
+        from,
+        to,
+        (entry) => ({ ...occupied(entry), ...owner, ino, path: to, ctimeMs: Date.now() }),
+        vacatedAt(from)
+      );
+    }
+    this.movePending(from, to);
+    await this.removePhysical(from, true);
+    await this.meta.update(intent, () => undefined);
+    await this.restamp(to, copies);
+    this.changed(from, to);
+    this.touch(Date.now(), parentOf(from), parentOf(to));
+  }
+
+  private async duplicate(
+    handle: Handle,
+    parent: FileSystemDirectoryHandle,
+    name: string,
+    copies: Copies,
+    rest: string
+  ): Promise<void> {
+    if (handle.kind === 'file') return this.copyBytes(handle, parent, name, { copies }, rest);
+    const dir = await this.io(parent.getDirectoryHandle(name, { create: true }));
+    this.others++;
+    for await (const child of handle.values())
+      await this.duplicate(child, dir, child.name, copies, rest + '/' + child.name);
+  }
+
   private readonly renamingDirs = new Set<{ from: string; to: string; done: Promise<void> }>();
 
   private intents = 0;
@@ -2657,6 +2792,28 @@ export class OpfsFs implements KernelFs {
     this.forget(to);
     try {
       const left = await this.real(from);
+      if (current.rename.privateCopy) {
+        if (left) {
+          const src = await this.locate(from, false);
+          const dir = await this.locate(parentOf(to), true);
+          const copies: Copies = new Map();
+          await this.duplicate(
+            src.handle as Handle,
+            dir.handle as FileSystemDirectoryHandle,
+            baseOf(to),
+            copies,
+            ''
+          );
+          await this.commitPrivateCopy(
+            from,
+            to,
+            root ?? { ino: inodeOf(from) },
+            entry.path,
+            copies
+          );
+        } else await this.meta.update(entry.path, () => undefined);
+        return;
+      }
       if (left && replace && (await this.real(to)))
         await PLAIN.rm.call(this, to, { recursive: true });
       if (left) {
@@ -2829,7 +2986,10 @@ export class OpfsFs implements KernelFs {
     admitted: boolean
   ) {
     if (await this.moved(handle, dir, name, admitted)) return true;
-    if (!admitted) throw fsError('EBUSY', name);
+    if (!admitted) {
+      if (this.privateRename) throw PRIVATE_COPY;
+      throw fsError('EBUSY', name);
+    }
     const before = this.fileMoves;
     try {
       await this.copy(handle, dir, name, { copies });
@@ -2900,27 +3060,36 @@ export class OpfsFs implements KernelFs {
     if (handle.kind === 'file') {
       if (options.restoring && (await this.handleExists(dir, name))) return;
       if (await this.moveChild(handle, dir, name)) return;
-      const file = await this.io(handle.getFile());
-      const made = await this.io(dir.getFileHandle(name, { create: true }));
-      const writable = await this.io(made.createWritable());
-      try {
-        await writable.write(file);
-        await writable.close();
-      } catch (err) {
-        await writable.abort().catch(nothing);
-        throw err;
-      }
-      options.copies?.set(rest, {
-        before: options.copies.get(rest)?.before ?? file.lastModified,
-        made,
-      });
-      return;
+      return this.copyBytes(handle, dir, name, options, rest);
     }
     const target = await this.io(dir.getDirectoryHandle(name, { create: true }));
     this.others++;
     for await (const child of handle.values()) {
       await this.copy(child, target, child.name, options, `${rest}/${child.name}`);
     }
+  }
+
+  private async copyBytes(
+    handle: FileSystemFileHandle,
+    dir: FileSystemDirectoryHandle,
+    name: string,
+    options: { copies?: Copies },
+    rest: string
+  ): Promise<void> {
+    const file = await this.io(handle.getFile());
+    const made = await this.io(dir.getFileHandle(name, { create: true }));
+    const writable = await this.io(made.createWritable());
+    try {
+      await writable.write(file);
+      await writable.close();
+    } catch (err) {
+      await writable.abort().catch(nothing);
+      throw err;
+    }
+    options.copies?.set(rest, {
+      before: options.copies.get(rest)?.before ?? file.lastModified,
+      made,
+    });
   }
 
   async symlink(target: string, path: string, owner?: NewOwner): Promise<void> {
@@ -3179,6 +3348,7 @@ const WRITES = [
   >;
   const inner = proto.createExclusive as (...args: unknown[]) => Promise<unknown>;
   proto.createExclusive = function (this: OpfsFs, ...args: unknown[]) {
+    if (this.privateRename) return this.privateOp('createExclusive', args, inner);
     if (this.amongPeers()) return this.peerOp('createExclusive', args, inner);
     return this.alonePlain(inner, args);
   };
@@ -3196,6 +3366,7 @@ for (const [names, op] of [
     const inner = proto[name] as (...args: unknown[]) => Promise<unknown>;
     proto[name] = async function (this: OpfsFs, ...args: unknown[]) {
       try {
+        if (this.privateRename) return await this.privateOp(name, args, inner);
         if (op === 'read') await this.settledRename(args[0]);
         if (this.amongPeers() || name === 'writeSession')
           return await this.peerOp(name, args, inner);

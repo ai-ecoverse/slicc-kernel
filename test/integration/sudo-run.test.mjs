@@ -184,7 +184,7 @@ test('a user that is gone or has another uid, or may no longer ask, is refused',
   await refused(
     client.sudoRun(req),
     'EACCES',
-    'sudo: cone may no longer ask to run /usr/bin/id -un as root'
+    'sudo: cone may no longer ask to run id -un as root'
   );
   await kernel.groups.addMember('sudo', 'cone');
   const run = await client.sudoRun(req, { stdout: `${OUT}/id.out` });
@@ -203,11 +203,7 @@ test('a command that now resolves elsewhere or changed, a directory that moved o
   const linked = await ask('sudo ./t.sh');
   assert.equal(linked.path, '/home/cone/a.sh');
   await cone('ln -sf b.sh t.sh');
-  await refused(
-    client.sudoRun(linked),
-    'EPERM',
-    'sudo: ./t.sh now runs /home/cone/b.sh, not /home/cone/a.sh'
-  );
+  await refused(client.sudoRun(linked), 'EPERM', 'sudo: ./t.sh changed since it was requested');
   await cone('rm t.sh');
   await refused(client.sudoRun(linked), 'ENOENT', 'sudo: ./t.sh: command not found');
   const script = await ask('sudo ./a.sh');
@@ -215,11 +211,7 @@ test('a command that now resolves elsewhere or changed, a directory that moved o
     { path: '/home/cone/a.sh', sha256: sha('#!/bin/bash\necho a\n') },
   ]);
   await write('/home/cone/a.sh', '#!/bin/bash\necho swapped\n');
-  await refused(
-    client.sudoRun(script),
-    'EPERM',
-    'sudo: /home/cone/a.sh changed since it was requested'
-  );
+  await refused(client.sudoRun(script), 'EPERM', 'sudo: ./a.sh changed since it was requested');
   const inWork = await ask('sudo true', { cwd: '/home/cone/work' });
   await cone('chmod 0 work');
   await refused(
@@ -252,7 +244,7 @@ test('a replay that omits a required digest is refused and names the missing fie
   const req = await ask('sudo ./alias');
   assert.match(req.chainSha256, /^[0-9a-f]{64}$/);
   assert.match(req.routeSha256, /^[0-9a-f]{64}$/);
-  const changed = `sudo: ${path} changed since it was requested`;
+  const changed = 'sudo: ./alias changed since it was requested';
   for (const fields of [['chainSha256'], ['routeSha256'], ['chainSha256', 'routeSha256']]) {
     const saved = { ...req };
     for (const field of fields) delete saved[field];

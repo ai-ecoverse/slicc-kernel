@@ -3,9 +3,9 @@ import { test } from 'node:test';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 
-async function source(kind) {
+async function source(kind, channel) {
   const root = memoryRoot();
-  const fs = new OpfsFs(root);
+  const fs = new OpfsFs(root, undefined, channel);
   const path = kind === 'file' ? '/src' : '/src/entry';
   if (kind === 'directory') await fs.mkdir('/src');
   await fs.writeFile(path, 'original');
@@ -49,7 +49,7 @@ for (const kind of ['file', 'directory']) {
 }
 
 test('a coordinated directory rename copies a child whose native move rejects', async (t) => {
-  const { fs, handle: dir } = await source('directory');
+  const { fs, handle: dir } = await source('directory', crypto.randomUUID());
   dir.move = undefined;
   await fs.mkdir('/src/nested');
   const content = Uint8Array.of(0, 1, 254, 255, 10);
@@ -67,7 +67,7 @@ test('a coordinated directory rename copies a child whose native move rejects', 
 });
 
 test('a failed byte copy restores moved children and leaves the uncopied source bytes alone', async (t) => {
-  const { root, fs, handle: dir } = await source('directory');
+  const { root, fs, handle: dir } = await source('directory', crypto.randomUUID());
   dir.move = undefined;
   const first = await dir.getFileHandle('entry');
   const native = first.move.bind(first);

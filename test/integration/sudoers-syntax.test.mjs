@@ -100,7 +100,7 @@ test('the standard sudoers line from the field matches, as one rule per target u
     const before = asked.length;
     const r = await cone(script);
     assert.equal(r.status, 1, script);
-    assert.match(r.stderr, /^sudo: cone is not allowed to run \/usr\/local\/bin\/agent /, script);
+    assert.match(r.stderr, /^sudo: cone is not allowed to run agent /, script);
     assert.equal(asked.length, before, script);
   };
   await refused('sudo -u cone-37 agent send cone --lick=cron --file /tmp/msg-x.md');
@@ -171,10 +171,7 @@ test('a line sudo cannot use grants nothing; root sees its file, line and what w
   assert.deepEqual([ok.status, ok.stderr], [0, notice(3)]);
   const denied = await cone('sudo -n printf x');
   assert.equal(denied.status, 1);
-  assert.equal(
-    denied.stderr,
-    `${notice(3)}sudo: cone is not allowed to run /usr/bin/printf x as root\n`
-  );
+  assert.equal(denied.stderr, `${notice(3)}sudo: cone is not allowed to run printf x as root\n`);
   const listed = await cone('sudo -l');
   assert.equal(listed.stderr, notice(3));
   assert.match(listed.stdout, /^ {4}\(root\) NOPASSWD: \/usr\/bin\/true$/m);

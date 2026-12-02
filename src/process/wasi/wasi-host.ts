@@ -16,7 +16,8 @@ import type {
   SyncFsBridgeStat,
   SyncFsPosixBridge,
 } from '../../realm/sync-fs-wire.ts';
-import { devFdStat, devMeta, devStat, devSync, inDev } from '../js/js-dev.ts';
+import { devFdStat, devMeta, devOpen, devStat, devSync, inDev } from '../js/js-dev.ts';
+import type { JsOpenOptions } from '../js/js-io.ts';
 import type { LockHeld } from '../process-locks.ts';
 import { type LockedFile, type LockHost, lockImports } from './slicc-lock.ts';
 import { semImports } from './slicc-sem.ts';
@@ -769,7 +770,7 @@ export class WasiHost {
     );
   }
 
-  spawnOpenPath(raw: string, oflags: number, write: boolean): string {
+  spawnOpenPath(raw: string, oflags: number, write: boolean): { path: string; device?: string } {
     const create = (oflags & OFLAGS.CREAT) !== 0;
     const exclusive = create && (oflags & OFLAGS.EXCL) !== 0;
     const directory = (oflags & OFLAGS.DIRECTORY) !== 0;
@@ -784,13 +785,28 @@ export class WasiHost {
       kind = this.pathFilestat(path, exclusive ? 0 : LOOKUP_SYMLINK_FOLLOW).filetype;
     } catch (e) {
       if (!create || (e as { code?: string }).code !== 'ENOENT') throw e;
-      return path;
+      return { path };
     }
     if (exclusive) throw new WasiError('EEXIST');
     if (directory && kind !== FILETYPE.DIRECTORY) throw new WasiError('ENOTDIR');
     if (kind === FILETYPE.DIRECTORY && (create || write || oflags & OFLAGS.TRUNC))
       throw new WasiError('EISDIR');
-    return path;
+    const alias = this.fdAlias(path);
+    if (alias) return { path, device: '/dev/fd/' + alias.fd };
+    if (kind === FILETYPE.CHARACTER_DEVICE) {
+      const device = inDev(path) ? path : this.linkedDev(path, true);
+      if (device !== undefined) return { path, device };
+    }
+    return { path };
+  }
+
+  spawnDevice(target: string, options: JsOpenOptions): number {
+    const json = (req: Parameters<typeof this.o.kernel.call>[0]) => this.o.kernel.call(req);
+    if (target === '/dev/ptmx') return json({ op: 'pty-open' }) as number;
+    const alias = this.fdAlias(target);
+    const entry = alias && this.fds.get(alias.fd);
+    if (entry && entry.type === 'device') target = '/dev/' + entry.device;
+    return devSync({ json }, devOpen(target, options)).fd;
   }
 
   private searchDirectory(path: string): SpawnDirectory {

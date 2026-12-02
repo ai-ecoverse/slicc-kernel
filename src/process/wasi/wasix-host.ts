@@ -1,6 +1,6 @@
 import { sigbit } from '../../kernel/signals.ts';
 import type { SpawnAttributes } from '../../kernel/spawn-setup.ts';
-import { E, FDFLAGS, wasiErrnoOf, wasixSignal } from './wasi-abi.ts';
+import { E, wasiErrnoOf, wasixSignal } from './wasi-abi.ts';
 import { WasiError } from './wasi-files.ts';
 import { WasiExit, type WasiFunction, type WasiHost, wrap } from './wasi-host.ts';
 import { libcVersion } from './wasi-module.ts';
@@ -27,7 +27,6 @@ const SCHEDULING = 16 | 32;
 const USEVFORK = 64;
 const SETSID = 128;
 const SPAWN_FLAGS = RESETIDS | SETPGROUP | SETSIGDEF | SETSIGMASK | SCHEDULING | USEVFORK | SETSID;
-const RIGHTS_FD_WRITE = 1n << 6n;
 
 const ICANON = 0o2;
 const ECHO = 0o10;
@@ -152,8 +151,8 @@ export class WasixHost {
         srcFd: v.getUint32(p + 8, true),
         ...pathArg,
         oflags: v.getUint16(p + 24, true),
-        rightsWrite: (v.getBigUint64(p + 32, true) & RIGHTS_FD_WRITE) !== 0n,
-        append: (v.getUint16(p + 48, true) & FDFLAGS.APPEND) !== 0,
+        rights: v.getBigUint64(p + 32, true),
+        fdflags: v.getUint16(p + 48, true),
       };
     });
   }

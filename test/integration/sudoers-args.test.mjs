@@ -65,7 +65,7 @@ test('a Cmnd with no arguments allows the program with any arguments, and "" all
   assert.equal((await sudo('printf')).err, MISSING);
   const refused = await sudo('printf %s list');
   assert.equal(refused.rc, 1);
-  assert.equal(refused.err, 'sudo: cone is not allowed to run /usr/bin/printf %s list as root\n');
+  assert.equal(refused.err, 'sudo: cone is not allowed to run printf %s list as root\n');
   assert.equal((await sudo("printf ''")).rc, 1);
   assert.match((await cone('sudo -l')).stdout, /^ {4}\(root\) NOPASSWD: \/usr\/bin\/printf ""$/m);
 });
@@ -121,6 +121,36 @@ test('a quoted or escaped * is a literal *', async (t) => {
     (await cone('sudo -l')).stdout,
     /^ {4}\(root\) NOPASSWD: \/usr\/bin\/printf a\\\*\*$/m
   );
+});
+
+test('policy matches the resolved command but a refusal names only the supplied command and arguments', async (t) => {
+  const { kernel, root, policy, asked } = await boot(t);
+  await kernel.writeFile('/opt/probe', '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+  assert.equal((await root('ln -s /opt/probe /home/cone/alias')).status, 0);
+  await policy('cone ALL=(cone) NOPASSWD: /opt/probe allow');
+  const run = (arg) =>
+    kernel.run(['sudo', '-n', '-u', 'cone', './alias', arg], { user: 'cone', cwd: '/home/cone' });
+  assert.deepEqual(await run('allow'), { status: 0, stdout: '', stderr: '' });
+  assert.deepEqual(await run('other argument'), {
+    status: 1,
+    stdout: '',
+    stderr: "sudo: cone is not allowed to run ./alias 'other argument' as cone\n",
+  });
+  assert.equal(asked.length, 0);
+});
+
+test('a caller with no sudoers rules receives the same refusal before command lookup', async (t) => {
+  const { kernel, asked } = await boot(t);
+  await kernel.users.add({ name: 'guest' });
+  for (const word of ['true', 'no-such-command']) {
+    const result = await kernel.run(['sudo', word], { cwd: '/home/guest', user: 'guest' });
+    assert.deepEqual(result, {
+      status: 1,
+      stdout: '',
+      stderr: `sudo: guest is not allowed to run ${word} as root\n`,
+    });
+  }
+  assert.deepEqual(asked, []);
 });
 
 test('the path is matched exactly, as resolved, and not as a pattern', async (t) => {
