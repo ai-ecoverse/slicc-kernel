@@ -510,9 +510,10 @@ export function physical(
   every = false,
   kind: SearchKind = 'eaccess',
   magic?: (remaining: string) => boolean,
-  last: LastLookup = 'follow'
+  last: LastLookup = 'follow',
+  budget = { hops: 0 }
 ): string {
-  return physicalFrom(fs, [], path, every, kind, magic, last);
+  return physicalFrom(fs, [], path, every, kind, magic, last, budget);
 }
 
 function checkedPart(
@@ -535,11 +536,11 @@ export function physicalFrom(
   every = false,
   kind: SearchKind = 'eaccess',
   magic?: (remaining: string) => boolean,
-  last: LastLookup = 'follow'
+  last: LastLookup = 'follow',
+  budget = { hops: 0 }
 ): string {
   const depth = done.length;
   let todo = path.split('/').filter((part) => part !== '' && part !== '.');
-  let hops = 0;
   while (todo.length > 0) {
     const remaining = magicTail(done, todo, magic);
     if (remaining !== undefined) return remaining;
@@ -555,7 +556,7 @@ export function physicalFrom(
     const at = `/${[...done, part].join('/')}`;
     const st = walkStat(fs, at, todo.length === 0 ? last : 'follow');
     if (st?.isSymbolicLink) {
-      if (++hops > MAX_LINKS) throw new WasiError('ELOOP');
+      if (++budget.hops > MAX_LINKS) throw new WasiError('ELOOP');
       if (fs.links) fs.access?.(at, 0, 'follow', true);
       const target = fs.readlink(at);
       if (target.startsWith('/')) done = [];

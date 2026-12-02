@@ -66,6 +66,34 @@ for (const users of ['enforce', 'off']) {
   });
 }
 
+test('WASI counts the proc root in the same link budget as its suffix', async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasix-python'])
+    await installDir(
+      kernel,
+      fileURLToPath(new URL(name + '/', modules)),
+      '/node_modules/@ai-ecoverse/' + name
+    );
+  await installDir(kernel, fixture('readtest'), '/node_modules/readtest');
+  await kernel.writeFile('/w/end', 'ok');
+  const made = await kernel.run(['linkall', ...chain('/w', 40, '/w/end').flat()]);
+  assert.equal(made.status, 0, made.stderr);
+  const r = await kernel.run([
+    'python3',
+    '-c',
+    [
+      'import os, errno',
+      'for prefix,skip in [(str(os.getpid()),0),("self",1)]:',
+      ' for start in [skip+1,skip]:',
+      '  p=f"/proc/{prefix}/root/w/l{start}"',
+      '  try: print(open(p).read())',
+      '  except OSError as e: print(errno.errorcode[e.errno])',
+    ].join('\n'),
+  ]);
+  assert.deepEqual([r.status, r.stdout], [0, 'ok\nELOOP\nok\nELOOP\n'], r.stderr);
+});
+
 test('an executable or shebang has one 40-link budget across the directory before .. and the final name', async (t) => {
   const kernel = await createNodeKernel({ users: 'off' });
   t.after(() => kernel.terminate());

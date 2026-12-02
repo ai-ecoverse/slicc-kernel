@@ -51,7 +51,7 @@ test('/proc/self/exe links to the file a program was run from, a copy run by pat
   );
   assert.deepEqual(
     await bash(
-      'readlink /proc/self/exe; readlink /proc/$$/exe; ls /proc/self | tr "\\n" " "; echo; readlink /proc/self/root; test -d /proc/self/root/tmp'
+      'readlink /proc/self/exe; readlink /proc/$$/exe; ls /proc/self | tr "\\n" " " && echo && readlink /proc/self/root && test -d /proc/self/root/tmp'
     ),
     {
       status: 0,

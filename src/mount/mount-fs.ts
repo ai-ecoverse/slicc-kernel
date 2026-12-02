@@ -578,6 +578,24 @@ export class MountTable {
   private readonly sessions = new Map<string, WriteSession>();
   private readonly committing = new Map<string, { mount: Mount; done: Promise<void> }>();
   private devices = 0;
+  private rootGeneration = 0;
+
+  get rootVersion(): number {
+    return this.rootGeneration;
+  }
+
+  private reshaped(target: string): void {
+    if (target === '/') this.rootGeneration++;
+    this.deps.reshaped?.(target);
+  }
+
+  replaceMedium(target: string): void {
+    const mount = this.mounts.get(target);
+    if (!mount) return;
+    mount.dev = 256 + ++this.devices;
+    this.forget(mount, target);
+    this.reshaped(target);
+  }
   private readonly pending = new Set<string>();
   private readonly notes = new Map<string, MountEntry>();
   private readonly system = new Set<string>();
@@ -723,7 +741,7 @@ export class MountTable {
     };
     mounted = mount;
     this.mounts.set(target, mount);
-    this.deps.reshaped?.(target);
+    this.reshaped(target);
     this.notes.delete(target);
     return this.list().find((m) => m.target === target) as MountEntry;
   }
@@ -741,7 +759,7 @@ export class MountTable {
     this.system.delete(at);
     this.notes.delete(at);
     this.mounts.delete(at);
-    this.deps.reshaped?.(at);
+    this.reshaped(at);
     const waits = [...this.sessions]
       .filter(([, s]) => s.mount === mount)
       .map(([real]) => this.commit(real));

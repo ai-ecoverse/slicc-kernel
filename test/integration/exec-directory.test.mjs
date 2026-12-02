@@ -52,6 +52,12 @@ for (const users of ['off', 'enforce']) {
     assert.deepEqual(out, Array(5).fill([0, 'ok\n', '']));
     await kernel.writeFile('/tmp/interpreted', '#!/proc/self/root/bin/true\n', { mode: 0o755 });
     assert.equal((await kernel.run(['/tmp/interpreted'], opts)).status, 0);
+    assert.equal(
+      (await kernel.run(['ln', '-s', '/proc/self/root', '/tmp/root-link'], opts)).status,
+      0
+    );
+    const alias = await kernel.run(['/tmp/root-link/bin/echo', 'ok'], opts);
+    assert.deepEqual([alias.status, alias.stdout], [0, 'ok\n'], alias.stderr);
     const absent = await kernel.run(['/proc/self/task/999/../../../../bin/true'], opts);
     assert.equal(absent.status, 127, absent.stderr);
   });
