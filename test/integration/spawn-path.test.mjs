@@ -424,6 +424,27 @@ test('the exec directory walk observes search permission on each directory it tr
   );
 });
 
+test('a dangling PATH entry cannot reach a cwd Wasm through a missing directory followed by ..', async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-coreutils', 'wasix-python'])
+    await install(kernel, name, /^lib\/libpython[^/]*\.a$/);
+  await kernel.writeFile(
+    '/work/prog',
+    await readFile(new URL('./fixtures/exetest/bin/exetest.wasm', import.meta.url)),
+    { mode: 0o755 }
+  );
+  await kernel.run(['mkdir', 'bin'], { cwd: '/work' });
+  const made = await kernel.run(['ln', '-s', '../missing/../prog', 'bin/prog'], { cwd: '/work' });
+  assert.equal(made.status, 0, made.stderr);
+  const code =
+    'import os\nos.environ["PATH"] = "bin"\ntry:\n p = os.posix_spawnp("prog", ["prog"], {})\nexcept FileNotFoundError:\n print("ENOENT")\nelse:\n print("ran", os.waitpid(p, 0)[1])';
+  const run = () => kernel.run(['python3', '-c', code], { cwd: '/work' });
+  assert.deepEqual(await run(), { status: 0, stdout: 'ENOENT\n', stderr: '' });
+  assert.equal((await kernel.run(['mkdir', 'missing'], { cwd: '/work' })).status, 0);
+  assert.match((await run()).stdout, /ran 0\n$/);
+});
+
 const ORDERED = [
   'import ctypes, errno, os',
   'libc = ctypes.CDLL(None)',

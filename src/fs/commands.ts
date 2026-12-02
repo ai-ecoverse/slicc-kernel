@@ -15,7 +15,6 @@ import {
 const S_IFDIR = 0o040000;
 const S_IFREG = 0o100000;
 const COMMAND = /^\/(?:usr\/)?bin\/([^/]+)$/;
-const MAX_LINKS = 40;
 const BIN_ENTRY = /\/bin\/[^/]+$/;
 
 function missing(err: unknown): boolean {
@@ -38,15 +37,8 @@ function synthetic(directory: boolean, path: string): FsStat {
 }
 
 export async function followLinks(fs: KernelFs, path: string): Promise<string> {
-  let current = path;
-  for (let hops = 0; hops < MAX_LINKS; hops++) {
-    const st = await fs.lstat(current).catch(() => undefined);
-    if (!st?.isSymbolicLink) return current;
-    const parent = current.slice(0, current.lastIndexOf('/')) || '/';
-    const target = await fs.readlink(current);
-    current = await physicalPathAsync(fs, target.startsWith('/') ? target : `${parent}/${target}`);
-  }
-  return current;
+  const st = await fs.lstat(path).catch(() => undefined);
+  return st?.isSymbolicLink ? physicalPathAsync(fs, path, true) : path;
 }
 
 export type UserCommandDir = (dir: string) => Promise<ReadonlySet<string> | undefined>;
@@ -64,6 +56,18 @@ const EMPTY = new Uint8Array(0);
 
 function quiet<T>(promise: Promise<T>): Promise<T | undefined> {
   return promise.catch(() => undefined);
+}
+
+async function exists(
+  fs: KernelFs,
+  path: string,
+  linked: (at: string) => Promise<FsStat | undefined>
+): Promise<boolean> {
+  try {
+    return (await fs.exists(path)) || (await linked(path)) !== undefined;
+  } catch {
+    return false;
+  }
 }
 
 async function readsAs(fs: KernelFs, cred: Readonly<Cred>, target: string): Promise<boolean> {
@@ -208,9 +212,7 @@ export function withCommandDirs(
       fs.writeFile(path, content, await madeFor(owner, () => entryTarget(path))),
     link: (from, to, follow) => fs.link(from, to, follow),
     links: (path) => mayLink(fs, path),
-    async exists(path) {
-      return (await fs.exists(path)) || (await linked(path)) !== undefined;
-    },
+    exists: (path) => exists(fs, path, linked),
     stat: (path) => stat(path, (p) => fs.stat(p)),
     lstat: (path) => stat(path, (p) => fs.lstat(p)),
     async readdir(path) {

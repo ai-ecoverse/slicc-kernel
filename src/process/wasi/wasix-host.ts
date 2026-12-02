@@ -10,7 +10,7 @@ import { MAIN_TID, ThreadExit, type WasiThreads } from './wasi-threads.ts';
 import { wasixEpollImports } from './wasix-epoll.ts';
 import { callDynamic } from './wasix-ffi.ts';
 import type { AsyncifyDriver } from './wasix-fork.ts';
-import { DlError, type WasixLinker } from './wasix-linker.ts';
+import { DlError, libraryPath, type WasixLinker } from './wasix-linker.ts';
 import { type SpawnFdOp, WasixProcess } from './wasix-process.ts';
 import { wasixSocketImports } from './wasix-sockets.ts';
 import { valueTypes } from './wasix-trampoline.ts';
@@ -483,7 +483,7 @@ export class WasixHost {
             l.open(
               this.str(p, pl),
               host.workingDir(),
-              lp === 0 || ll === 0 ? [] : this.str(lp, ll).split(':')
+              libraryPath(lp === 0 || ll === 0 ? undefined : this.str(lp, ll))
             ),
           (h) => void mem.view().setUint32(out, h === 0 ? MAIN_HANDLE : h, true)
         );

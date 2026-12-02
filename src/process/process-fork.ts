@@ -9,6 +9,7 @@ const O_ACCMODE = 0o3;
 const O_CREAT = 0o100;
 const O_EXCL = 0o200;
 const O_TRUNC = 0o1000;
+const O_PATH = 0o10000000;
 
 interface LiveNodeBag {
   live?: {
@@ -38,7 +39,10 @@ function orphanContents(stream: ProcessStream): Uint8Array | undefined {
   return live.data?.slice(0, live.len ?? live.data.length) ?? new Uint8Array(0);
 }
 
-function heldOf(live: LiveNodeBag['live']): {
+function heldOf(
+  live: LiveNodeBag['live'],
+  handle: number | undefined
+): {
   pin?: { version: string; size: number };
   handle?: number;
   ino?: number;
@@ -46,7 +50,6 @@ function heldOf(live: LiveNodeBag['live']): {
   const ranged = live?.ranged;
   const version = ranged?.pinnedVersion;
   const pin = ranged && version !== undefined ? { version, size: ranged.size() } : undefined;
-  const handle = live?.handle;
   const ino = live?.stat?.ino;
   return {
     ...(pin ? { pin } : {}),
@@ -67,9 +70,9 @@ export function vfsPromoter(
     const live = stream.stream_ops;
     let kfd = promoted.get(stream.shared);
     if (kfd === undefined) {
-      live.fsync?.(stream);
+      if ((stream.flags & O_PATH) === 0) live.fsync?.(stream);
       const contents = orphanContents(stream);
-      const held = heldOf((stream.node as LiveNodeBag).live);
+      const held = heldOf((stream.node as LiveNodeBag).live, stream.sliccHold?.handle);
       kfd = sys.openVfs(
         livePath(stream),
         stream.flags,
@@ -123,7 +126,7 @@ function kernelEntry(stream: ProcessStream, kernel: number): ForkStream {
   }
   const device = stream.path === undefined ? undefined : NAMED_DEVICES[stream.path];
   const kind = stream.sliccKernelFile ? 'file' : stream.tty ? 'tty' : (device ?? 'stream');
-  const access = kind === 'tty' ? O_RDWR : (stream.flags ?? O_RDWR) & O_ACCMODE;
+  const access = kind === 'tty' ? O_RDWR : (stream.flags ?? O_RDWR) & (O_ACCMODE | O_PATH);
   const fifo = stream.sliccKernelFifo ? { fifo: stream.sliccKernelFifo } : {};
   return { fd: stream.fd, kernel, kind, flags: access, ...cloexec, ...fifo };
 }
@@ -135,7 +138,7 @@ const DEVICES: Readonly<Record<string, KernelDevice>> = {
   '/dev/zero': 'zero',
   '/dev/full': 'full',
   '/dev/urandom': 'urandom',
-  '/dev/random': 'urandom',
+  '/dev/random': 'random',
 };
 
 export function describeInherited(
@@ -240,8 +243,8 @@ export function placeKernelStream(
     streams.nameDevice(stream, entry.kind as 'sealed' | 'clipboard' | 'embedder');
   if (entry.kind === 'tty') streams.nameTerminal(stream);
   if (entry.kind === 'stream') {
-    asFifo(stream, streams, entry.desc !== undefined ? `d${entry.desc}` : `k${entry.kernel}`);
-    if (entry.fifo) stream.path = entry.fifo;
+    if (entry.fifo) streams.fifoAttrs(stream, entry.kernel, entry.fifo);
+    else asFifo(stream, streams, entry.desc !== undefined ? `d${entry.desc}` : `k${entry.kernel}`);
   }
   setCloseOnExec(stream, entry.cloexec === true);
   return stream;

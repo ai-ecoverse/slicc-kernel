@@ -226,7 +226,10 @@ function descId(file: OpenFile): number {
 export function inheritedFds(fds: FdTable): InheritedFd[] {
   return fds
     .numbers()
-    .filter((fd) => fd > 2 && !fds.get(fd).file.held)
+    .filter((fd) => {
+      const { held, heldMeta } = fds.get(fd).file;
+      return fd > 2 && (!held || (heldMeta && 'dir' in heldMeta));
+    })
     .map((fd): InheritedFd => {
       const open = fds.get(fd);
       const flags = fds.statusFlags(fd);
@@ -238,6 +241,7 @@ export function inheritedFds(fds: FdTable): InheritedFd[] {
       return {
         fd,
         kind,
+        ...(meta && 'dir' in meta ? { dir: meta.dir } : {}),
         ...(kind === 'device' && meta && 'device' in meta ? { device: meta } : {}),
         ...(flags !== undefined ? { flags } : {}),
         ...(fds.closesOnExec(fd) ? { cloexec: true } : {}),
@@ -371,7 +375,7 @@ function workerCalls(
   const setup =
     abi === 'wasi'
       ? new SpawnLane(
-          (attrs) => process.spawnFrame(attrs),
+          (attrs, cwd) => process.spawnFrame(attrs, cwd),
           (req, cred) => dispatchSyncFs({ ...req, token }, cred)
         )
       : undefined;
@@ -490,8 +494,9 @@ function inherited(opts: SpawnWasmOptions): { ignored?: number; umask?: number; 
 
 function heldBy(process: WasmProcess, holds: HeldPaths, replacements?: Replacements): void {
   process.keptPath = (path) => holds.keptAt(path)?.hidden;
-  process.keptHandle = (handle) => holds.keptFor(handle)?.hidden;
+  process.keptHandle = (handle) => holds.keptFor(handle)?.hidden ?? holds.pathOf(handle);
   process.holdsHandle = (handle) => holds.holdsHandle(handle);
+  process.handleAccess = (handle) => holds.accessOf(handle);
   if (replacements) process.replacements = replacements;
 }
 
@@ -524,8 +529,9 @@ function holdingToken(
     ...(opts.announceHold ? { announceHold: opts.announceHold } : {}),
     ...(opts.renameSeq ? { renameSeq: opts.renameSeq } : {}),
     ...(opts.program.abi === 'wasi' && { preopened: opts.fds.preopened.bind(opts.fds) }),
-    hold: (path, on, open, real, handle, ino, fid) =>
-      holds.hold(path, on, open, real, handle, ino, fid),
+    hold: (path, on, open, real, handle, ino, fid, access) =>
+      holds.hold(path, on, open, real, handle, ino, fid, access),
+    accessOf: (handle) => holds.accessOf(handle),
     boundIno: holds.boundIno.bind(holds),
     heldIdentity: holds.heldIdentity.bind(holds),
     trust: holds.trust.bind(holds),

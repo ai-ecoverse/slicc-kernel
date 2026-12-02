@@ -79,7 +79,7 @@ import {
   type UnlinkOwner,
   webLocks,
 } from './fs/unlinked.ts';
-import { joinName, parentOf, realDir, walkDir } from './fs/walk.ts';
+import { askedPath, joinName, parentOf, realDir, walkDir } from './fs/walk.ts';
 import { FsWatchers } from './fs/watch.ts';
 import {
   ChangedError,
@@ -471,6 +471,7 @@ interface Compiled {
   module: WebAssembly.Module;
   memory?: ImportedMemory;
   foreign?: ForeignResults | undefined;
+  pathImports: boolean[];
   named: boolean;
 }
 
@@ -486,6 +487,7 @@ interface Planned {
   args: string[];
   script?: true;
   via?: string[];
+  walkedVia?: string[];
   sources?: string[];
   bins?: string[];
   binfmts?: string[];
@@ -1962,6 +1964,22 @@ export class Launcher {
     }));
   }
 
+  private async interpreterFile(
+    interp: string,
+    cwd: string,
+    reader?: Readonly<Cred>,
+    pid?: number
+  ): Promise<string | undefined> {
+    const guard = reader && this.execGuard(reader, pid ?? 0);
+    try {
+      return await this.execFile(interp, cwd, guard, pid);
+    } catch (err) {
+      const code = codeOf(err);
+      if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+      throw err;
+    }
+  }
+
   private async interpreted(
     file: string,
     argv: string[],
@@ -1971,10 +1989,11 @@ export class Launcher {
       reader?: Readonly<Cred> | undefined;
       argv0?: string | undefined;
       reads?: SudoReads | undefined;
+      pid?: number | undefined;
     },
     command: Command | undefined,
     depth = 0
-  ): Promise<Planned | undefined> {
+  ): Promise<(Planned & { walkedVia: string[] }) | undefined> {
     const { scope, reader } = who;
     const script = command?.script ?? this.fs.resolvePath(cwd, file);
     const byPath = command && file.includes('/') && !COMMAND.test(file);
@@ -1988,18 +2007,20 @@ export class Launcher {
     if (!interp) return undefined;
     who.reads?.operandsFromEnd.set(passed.length - args.length, script);
     who.reads?.interpreters.push([script, ...words.words, String(words.kept.length)]);
-    const found = await this.resolve(interp, interp, cwd, scope, who.reads);
+    const walked = await this.interpreterFile(interp, cwd, reader, who.pid);
+    if (walked === undefined) return undefined;
+    const found = await this.resolve(walked, interp, cwd, scope, who.reads);
     if (!found) {
       const next =
         depth < MAX_INTERPRETERS
-          ? await this.scriptCommand(interp, cwd, scope, who.reads)
+          ? await this.scriptCommand(walked, cwd, scope, who.reads)
           : undefined;
       if (!next) return undefined;
       const inner = await this.interpreted(
-        interp,
+        walked,
         [interp, ...passed],
         cwd,
-        { scope, reader, reads: who.reads },
+        { scope, reader, reads: who.reads, pid: who.pid },
         next,
         depth + 1
       );
@@ -2012,6 +2033,7 @@ export class Launcher {
           ...inner,
           target: withScriptEnv(inner.target, command),
           via,
+          walkedVia: [walked, ...inner.walkedVia],
           sources,
           ...(bins.length > 0 ? { bins } : {}),
           binfmts: chain,
@@ -2024,6 +2046,7 @@ export class Launcher {
       target,
       args: [...(target.prefix ?? []), ...passed],
       via: [interp],
+      walkedVia: [walked],
       sources: [script],
       ...(command?.bin ? { bins: [script] } : {}),
       ...(words.binfmts.length > 0 ? { binfmts: words.binfmts } : {}),
@@ -2041,8 +2064,10 @@ export class Launcher {
       catalogOnly,
       reader,
       reads,
+      pid,
     }: {
       argv0?: unknown;
+      pid?: number | undefined;
       catalogOnly?: boolean;
       reader?: Readonly<Cred>;
       reads?: SudoReads | undefined;
@@ -2071,7 +2096,7 @@ export class Launcher {
     if (catalogOnly && !command) return {};
     const examined = command || file === '' ? {} : { examined: this.fs.resolvePath(cwd, file) };
     const given = typeof argv0 === 'string' ? { argv0 } : {};
-    const who = { scope, reader, reads, ...given };
+    const who = { scope, reader, reads, pid, ...given };
     const script = await this.interpreted(file, argv, cwd, who, command);
     if (reads && script)
       reads.chainSha256 = await sha256(
@@ -2101,7 +2126,7 @@ export class Launcher {
     const byPath = (file: string) => file.includes('/') && !COMMAND.test(file);
     const path = byPath(req.file) ? this.fs.resolvePath(req.cwd, req.file) : examined;
     if (path !== undefined) await need(g, 'exec', path, planned?.script ? R_OK | X_OK : X_OK);
-    const via = planned?.via ?? [];
+    const via = planned?.walkedVia ?? [];
     for (const [i, file] of via.entries()) {
       if (!byPath(file)) continue;
       const want = i < via.length - 1 ? R_OK | X_OK : X_OK;
@@ -2156,6 +2181,7 @@ export class Launcher {
       catalogOnly,
       reader: cred,
       reads,
+      pid: ppid,
     });
     await this.mayExec(cred, { ...req, file, pid: ppid }, plan, reads).catch(refused);
     if (plan.planned) return reads ? { ...plan.planned, reads } : plan.planned;
@@ -2309,7 +2335,7 @@ export class Launcher {
 
   private async interpreterChain(planned: Planned, cwd: string, scope: string): Promise<string[]> {
     const out: string[] = [];
-    for (const entry of planned.via ?? []) {
+    for (const entry of planned.walkedVia ?? []) {
       if (entry.includes('/')) {
         out.push(await physicalPathAsync(this.base, this.fs.resolvePath(cwd, entry)));
         continue;
@@ -2334,7 +2360,8 @@ export class Launcher {
     files.push(...(planned.target.variants ?? []).map((variant) => variant.wasm));
     for (const at of files) {
       if (!(await this.sudoer.trustedThrough(at))) return false;
-      if (!(await this.base.stat(at).catch(() => undefined))?.isFile) return false;
+      const path = at.split('/').includes('..') ? await physicalPathAsync(this.base, at, true) : at;
+      if (!(await this.base.stat(path).catch(() => undefined))?.isFile) return false;
     }
     return true;
   }
@@ -2435,7 +2462,7 @@ export class Launcher {
     pid?: number
   ): Promise<string[] | undefined> {
     const file = await this.execFile(asked, cwd, undefined, pid);
-    const { planned } = await this.plan(file, [file], cwd, '', { reads });
+    const { planned } = await this.plan(file, [file], cwd, '', { reads, pid });
     return planned && this.backingOf(planned, file, cwd);
   }
 
@@ -2444,7 +2471,7 @@ export class Launcher {
     const files = [glue, wasm, ...(imports ? [imports] : [])];
     const sources = planned.sources ?? [];
     for (const [i, name] of [file, ...(planned.via ?? [])].entries()) {
-      if (name.includes('/') && !COMMAND.test(name)) files.push(this.fs.resolvePath(cwd, name));
+      if (name.includes('/') && !COMMAND.test(name)) files.push(askedPath(cwd, name));
       const source = sources[i];
       if (source !== undefined) files.push(source);
     }
@@ -2544,7 +2571,8 @@ export class Launcher {
         : await this.keyed(path, caller, asked, destination);
       const bytes = sum === undefined ? read : await this.pinnedBytes(pin, read);
       const memory = importedMemory(bytes);
-      const foreign = foreignImports(bytes);
+      const pathImports: boolean[] = [];
+      const foreign = foreignImports(bytes, pathImports);
       const libc = libcVersionOf(bytes);
       const named = customSectionsOf(bytes, 'name').length > 0;
       const compiled = this.compile
@@ -2552,7 +2580,7 @@ export class Launcher {
         : await WebAssembly.compile(bytes as BufferSource);
       if (libc !== undefined) this.libcs.set(compiled, libc);
       return {
-        value: { module: compiled, ...(memory ? { memory } : {}), foreign, named },
+        value: { module: compiled, ...(memory ? { memory } : {}), foreign, pathImports, named },
         key: sum === undefined ? readKey : key,
       };
     });
@@ -2841,11 +2869,11 @@ export class Launcher {
       return this.kernelProgram(target, caller);
     }
     if (target.abi !== 'wasi') {
-      const [glue, { module }] = await Promise.all([
+      const [glue, { module, pathImports }] = await Promise.all([
         this.text(target.glue, caller, asked),
         this.module(target.wasm, caller, asked && modulePath(asked)),
       ]);
-      return { glue, module, path: target.glue };
+      return { glue, module, path: target.glue, pathImports };
     }
     const { module, memory, foreign, named } = await this.module(target.wasm, caller, asked);
     const names =
@@ -2964,9 +2992,13 @@ export class Launcher {
     const [program, exeId] = await this.loaded(planned.target, env, caller);
     const libc = program.abi === 'js' ? undefined : this.libcs.get(program.module);
     if (readsEtcHostname(program, libc)) setOrDrop(env, 'HOSTNAME', own);
+    const secure =
+      req.pinned !== undefined ||
+      req.cred.ruid !== req.cred.euid ||
+      req.cred.rgid !== req.cred.egid;
     const image =
-      req.trusted && program.abi === 'wasi'
-        ? { ...program, checkedLibraries: true as const }
+      program.abi === 'wasi' && (secure || req.trusted)
+        ? { ...program, checkedLibraries: secure ? ('secure' as const) : (true as const) }
         : program;
     const ready =
       req.pinned && planned.script ? this.scriptArgs(planned, req.pinned, req.fds) : planned;
@@ -3065,10 +3097,20 @@ export class Launcher {
     };
   }
 
-  private sealedOptions(trusted: boolean | undefined) {
+  private sealedOptions(req: StartRequest) {
+    const secure = req.program.abi === 'wasi' && req.program.checkedLibraries === 'secure';
+    const trusted = req.trusted || secure;
     return {
       sealed: this.sealed,
-      dlAllowed: trusted ? this.sudoer.trustedThrough.bind(this.sudoer) : undefined,
+      dlAllowed: trusted
+        ? (asked: string, real: string, effective: number, rootOnly: boolean) =>
+            this.sudoer.trustedThrough(
+              asked,
+              real,
+              undefined,
+              secure && !req.trusted && !rootOnly ? effective : 0
+            )
+        : undefined,
     };
   }
 
@@ -3200,7 +3242,7 @@ export class Launcher {
       ...(this.owners ? { owners: true } : {}),
       ...this.sourceCheck(pid, stack.writer),
       ...linksOf(req),
-      ...this.sealedOptions(req.trusted),
+      ...this.sealedOptions(req),
       ...(scrubs ? { outputFilter: (file: OpenFile) => scrubbedAll(file, scrubs) } : {}),
       clipboard: this.clipboard,
       embedder: { broker: this.embedder, session: () => this.sessionOf(pid) },
@@ -3959,11 +4001,16 @@ export class Launcher {
     if (!open) void this.mounts.commit(at).catch(() => undefined);
   }
 
-  private signalMasksOf(pid: number): { sigIgn?: number; sigCgt?: number; sigBlk?: number } {
+  private signalMasksOf(
+    pid: number
+  ): Pick<ProcessInfo, 'sigIgn' | 'sigCgt' | 'sigBlk' | 'sigBlkHi'> {
     const masks = this.processes.get(pid)?.signalMasks?.();
-    const [blocked] = this.blockedBy(pid);
-    const sigBlk = blocked ? { sigBlk: blocked } : {};
-    return masks ? { sigIgn: masks.ignored, sigCgt: masks.caught, ...sigBlk } : sigBlk;
+    const [low, high] = this.blockedBy(pid);
+    return {
+      ...(masks ? { sigIgn: masks.ignored, sigCgt: masks.caught } : {}),
+      ...(low ? { sigBlk: low } : {}),
+      ...(high ? { sigBlkHi: high } : {}),
+    };
   }
 
   private controlsJobs(pid: number): boolean {
@@ -4838,7 +4885,7 @@ export class Launcher {
 
   private processView(fs: KernelFs, nodes: VfsNodes, unlinked: UnlinkedKeeper): KernelFs {
     const kept = keepingOpen(fs, nodes, (path) => this.changes.publish(path));
-    return this.textBusy.view(this.swaps.wrap(unlinked.wrap(kept)));
+    return this.textBusy.view(this.swaps.wrap(unlinked.wrap(kept, (p) => nodes.entryKey(p))));
   }
 
   private async starting(
@@ -4890,7 +4937,10 @@ export class Launcher {
       };
     }
     const plan = async () => {
-      const found = await this.plan(file, argv, cwd, scope, { reader: credOf(account) });
+      const found = await this.plan(file, argv, cwd, scope, {
+        reader: credOf(account),
+        pid: reserved.pid,
+      });
       await this.mayExec(credOf(account), { file, cwd, pid: 0, tag }, found);
       return found.planned;
     };

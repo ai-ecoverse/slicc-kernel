@@ -1,7 +1,9 @@
 import { access, X_OK } from './fs/access.ts';
 import { storedSize } from './fs/limits.ts';
+import { physicalPathAsync } from './fs/physical-path.ts';
 import type { FsStat, KernelFs, UsersMode } from './fs/types.ts';
 import { normalizePath } from './fs/types.ts';
+import { askedPath } from './fs/walk.ts';
 import type { Cred } from './kernel/cred.ts';
 import { TICKET_ENV } from './kernel/exec-ticket.ts';
 import { tagFields } from './kernel/sealed.ts';
@@ -38,6 +40,8 @@ const USAGE = [
   '       sudo -l [-kn]',
   '       sudo [-kn] [-u user] [--] command [args...]',
 ].join('\n');
+const SCRIPT_HELP =
+  'A user-writable interpreted script runs from /dev/fd/N under sudo. Its $0 is /dev/fd/N, so dirname "$0" does not locate the script directory. A bash script cannot run exec "$0" directly; use bash "$0" to read the snapshot again. Root-only scripts keep their paths.';
 const DONE = { done: true } as const;
 const NOT_STAMPED =
   "sudo: approved, but the approver didn't say a person decided, so no timestamp was recorded";
@@ -50,8 +54,8 @@ const OPERANDS_MAX = 256;
 const PATH_MAX = 4096;
 const LINKS_MAX = 40;
 
-function heldByRoot(st: FsStat | undefined): boolean {
-  return st?.uid === 0 && (st.isSymbolicLink || (st.mode & 0o022) === 0);
+function heldBy(st: FsStat | undefined, uid: number): boolean {
+  return !!st && (st.uid === 0 || st.uid === uid) && (st.isSymbolicLink || (st.mode & 0o022) === 0);
 }
 
 function userWritable(bound: Record<string, string>): { userWritable?: SudoFile[] } {
@@ -639,8 +643,13 @@ export class Sudo {
     return true;
   }
 
-  async trustedThrough(path: string, destination?: string, fs = this.o.fs): Promise<boolean> {
-    if (!heldByRoot(await fs.lstat('/').catch(() => undefined))) return false;
+  async trustedThrough(
+    path: string,
+    destination?: string,
+    fs = this.o.fs,
+    uid = 0
+  ): Promise<boolean> {
+    if (!heldBy(await fs.lstat('/').catch(() => undefined), uid)) return false;
     const queue = path.split('/').filter(Boolean);
     const done: string[] = [];
     for (let hops = 0; queue.length > 0; ) {
@@ -651,7 +660,7 @@ export class Sudo {
       }
       const at = `/${[...done, part].join('/')}`;
       const st = await fs.lstat(at).catch(() => undefined);
-      if (!heldByRoot(st)) return false;
+      if (!heldBy(st, uid)) return false;
       if (!st?.isSymbolicLink) {
         done.push(part);
         continue;
@@ -838,13 +847,14 @@ export class Sudo {
 
   async real(file: string): Promise<string> {
     const { fs } = this.o;
+    if (file.split('/').includes('..')) return physicalPathAsync(fs, file, true);
     return (await fs.realpath?.(file, true).catch(() => file)) ?? file;
   }
 
   async moved({ routes }: SudoFiles, loading = false): Promise<string | undefined> {
     for (const [asked, approved] of Object.entries(routes)) {
-      const real = await this.real(asked);
-      if (real !== approved) return loading ? real : approved;
+      const real = await this.real(asked).catch(() => undefined);
+      if (real !== approved) return loading ? (real ?? asked) : approved;
     }
     return undefined;
   }
@@ -904,23 +914,23 @@ export class Sudo {
   ): Promise<{ path: string; asked: string } | undefined> {
     const fs = this.o.planFs?.(reads) ?? this.o.fs;
     const candidates = word.includes('/')
-      ? [fs.resolvePath(cwd, word)]
+      ? [askedPath(cwd, word)]
       : SECURE_PATH.split(':').map((dir) => `${dir}/${word}`);
-    for (const path of candidates) {
+    for (const asked of candidates) {
+      const path = asked.split('/').includes('..')
+        ? await physicalPathAsync(fs, asked, true).catch(() => undefined)
+        : asked;
+      if (path === undefined) continue;
       const st = await fs.stat(path).catch(() => undefined);
       if (!st?.isFile || (st.mode & 0o111) === 0) continue;
-      return { path: await this.real(path), asked: path };
+      return { path: await this.real(path), asked };
     }
     return undefined;
   }
 
   async request(caller: SudoCaller, call: SudoCall, signal: AbortSignal): Promise<SudoResult> {
     if (call.args.length === 1 && (call.args[0] === '--help' || call.args[0] === '-h'))
-      return {
-        list:
-          USAGE +
-          '\n\nA user-writable interpreted script runs from /dev/fd/N under sudo. Its $0 is /dev/fd/N, so dirname "$0" does not locate the script directory. Root-only scripts keep their paths.\n',
-      };
+      return { list: this.o.mode === 'enforce' ? `${USAGE}\n\n${SCRIPT_HELP}\n` : `${USAGE}\n` };
     const parsed = parseArgs(call.args);
     if (typeof parsed === 'string') return failed('EINVAL', parsed);
     if (this.o.mode !== 'enforce') {

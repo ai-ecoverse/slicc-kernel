@@ -140,7 +140,8 @@ export class SudoReads {
     const routes: FileMap = {};
     for (const path of this.inputs(paths)) {
       if (await this.access.trusted(path)) continue;
-      const real = await this.access.real(path);
+      const real = await this.access.real(path).catch(() => undefined);
+      if (real === undefined) return { hashes: { ...hashes, [path]: '' }, routes };
       routes[path] = real;
       const seen = this.names.get(path);
       if (seen !== undefined && seen !== real) return { hashes: { ...hashes, [real]: '' }, routes };

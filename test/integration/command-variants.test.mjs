@@ -260,10 +260,42 @@ test('sealed exec checks the route named by the exec even when ticket matching r
   const alias = '/home/cone/pick';
   const link = await kernel.run(['ln', '-s', '/usr/bin/pick', alias], { user: 'cone' });
   assert.equal(link.status, 0, link.stderr);
-  const refused = await ticketed('', alias);
-  assert.deepEqual(consumed, [false]);
-  assert.equal(refused.status, 126, refused.stderr);
-  assert.equal(refused.stdout, '');
+  const setup = await kernel.run(
+    ['bash', '-c', 'mkdir -p a/b/c usr/bin && ln -s a/b/c x && ln -s /usr/bin/pick usr/bin/pick'],
+    { cwd: '/home/cone', user: 'cone' }
+  );
+  assert.equal(setup.status, 0, setup.stderr);
+  for (const asked of [alias, '/home/cone/x/../../../usr/bin/pick']) {
+    const refused = await ticketed('', asked);
+    assert.equal(refused.status, 126, refused.stderr);
+    assert.equal(refused.stdout, '');
+  }
+  assert.deepEqual(consumed, [false, false]);
+});
+
+test('a sealed script trusts its root-held physical interpreter even when there is no file at the lexical path', async (t) => {
+  const { kernel, ticketed, consumed } = await sealedKernel(t);
+  const dir = '/opt/rooted';
+  const made = await kernel.run(['mkdir', '-p', dir], { cwd: '/' });
+  assert.equal(made.status, 0, made.stderr);
+  await kernel.mount({ type: 'tmpfs', source: 'tmpfs', target: dir });
+  const script = `${dir}/script`;
+  await kernel.writeFile(script, `#!${dir}/link/../x\n`, { mode: 0o755 });
+  const setup = await kernel.run(
+    [
+      'bash',
+      '-c',
+      `cd ${dir} && mkdir -p a/b && ln -s a/b link && cp /node_modules/pick/bin/plain.wasm a/x && chmod 755 a/x`,
+    ],
+    { cwd: '/' }
+  );
+  assert.equal(setup.status, 0, setup.stderr);
+  const trusted = await ticketed('', script);
+  assert.deepEqual(trusted, { status: 0, stdout: 'plain\n', stderr: '' });
+  await kernel.chmod(`${dir}/a/b`, 0o777);
+  const untrusted = await ticketed('', script);
+  assert.equal(untrusted.status, 126, untrusted.stderr);
+  assert.deepEqual(consumed, [true, false]);
 });
 
 async function sudoKernel(t, variants, answer) {

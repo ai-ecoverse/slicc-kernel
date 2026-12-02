@@ -94,14 +94,18 @@ test('a JS interpreter gets separate cursors from async and sync opens of its ap
     const a = await ctx.open(path);
     const b = ctx.sync.open(path);
     const read = async (fd, n) => new TextDecoder().decode(await ctx.read(fd, n));
-    try { await ctx.write(1, [path, await read(a.fd, 1), await read(b.fd, 2), await read(a.fd, 1)].join('|')); }
+    const denied = async (options) => {
+      try { const f = await ctx.open(path, options); await f.close(); return 'opened'; }
+      catch (e) { return e.code; }
+    };
+    try { await ctx.write(1, [path, await read(a.fd, 1), await read(b.fd, 2), await read(a.fd, 1), await denied({write:true}), await denied({append:true})].join('|')); }
     finally { await a.close(); b.close(); }
   }`
   );
   await kernel.writeFile(path, '#!/usr/bin/reread\n', { mode: 0o755 });
   const ran = await kernel.run(['sudo', '-u', 'cone', path], asCone);
   assert.equal(ran.status, 0, ran.stderr);
-  assert.match(ran.stdout, /^\/dev\/fd\/\d+\|#\|#!\|!$/);
+  assert.match(ran.stdout, /^\/dev\/fd\/\d+\|#\|#!\|!\|EACCES\|EACCES$/);
 });
 
 test('sudo changes only writable script operands: a root-only script keeps its path, and a nested catalog interpreter gets a separate fd', async (t) => {
@@ -166,6 +170,10 @@ test('sudoRun passes wasix-python a read-only script fd that can be duplicated a
     'fd = int(sys.argv[0].rsplit("/", 1)[1])',
     'with open(sys.argv[0], "rb", buffering=0) as a, open(sys.argv[0], "rb", buffering=0) as b:',
     '    assert a.read(1) == b"#" and b.read(2) == b"#!" and a.read(1) == b"!"',
+    'for alias in (sys.argv[0], f"/proc/self/fd/{fd}"):',
+    '    try: os.open(alias, os.O_WRONLY)',
+    '    except OSError as e: assert e.errno == errno.EACCES, e',
+    '    else: raise AssertionError("writable reopen")',
     'os.lseek(fd, 0, os.SEEK_SET)',
     'kept = os.dup(fd)',
     'assert os.read(fd, 1) == b"#" and os.read(kept, 1) == b"!"',
@@ -198,4 +206,25 @@ test('sudo help explains the descriptor path and the effect on dirname "$0"', as
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /\$0 is \/dev\/fd\/N/);
   assert.match(result.stdout, /dirname "\$0" does not locate the script directory/);
+  assert.match(result.stdout, /exec "\$0"/);
+  assert.match(result.stdout, /bash "\$0"/);
+  const script =
+    '#!/bin/bash\nif [[ $1 == child ]]; then echo reopened; else bash "$0" child; fi\n';
+  await kernel.writeFile(path, script, { mode: 0o755 });
+  assert.deepEqual(await kernel.run(['sudo', '-u', 'cone', path], asCone), {
+    status: 0,
+    stdout: 'reopened\n',
+    stderr: '',
+  });
 });
+
+for (const users of ['off', 'report']) {
+  test(`sudo help omits the script descriptor warning when users are ${users}`, async (t) => {
+    const kernel = await createNodeKernel({ users });
+    t.after(() => kernel.terminate());
+    const help = await kernel.run(['sudo', '-h'], { cwd: '/' });
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, /^usage: sudo /);
+    assert.doesNotMatch(help.stdout, /\/dev\/fd\/|\$0/);
+  });
+}

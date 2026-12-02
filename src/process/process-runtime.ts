@@ -32,6 +32,7 @@ import {
   SAB_I_TIMERS,
   type SyncSabRequestBody,
 } from '../realm/sync-sab-wire.ts';
+import { identifyPathImports } from './emscripten/import-names.ts';
 import {
   KernelStreams,
   type ProcessFs,
@@ -56,6 +57,7 @@ import {
   linuxDevices,
   type Memalign,
   noFollowUtimes,
+  O_PATH,
   pathOpensLinks,
   positionalIo,
   type Stack,
@@ -109,8 +111,13 @@ const json = (r: SyncFsResult): unknown => (r.ok && r.kind === 'json' ? r.json :
 
 function deviceSys(
   call: (req: SyncSabRequestBody, label: string) => SyncFsResult
-): Pick<ProcessSys, 'devNodes' | 'openDev' | 'devIoctl' | 'devMeta'> {
+): Pick<ProcessSys, 'devNodes' | 'openDev' | 'devIoctl' | 'devMeta' | 'fifoStat'> {
   return {
+    fifoStat(fd) {
+      return (
+        json(call({ op: 'fd-info', fd }, `fd-info ${fd}`)) as import('../kernel/process.ts').FdInfo
+      ).fifoStat;
+    },
     devNodes() {
       return json(call({ op: 'fd-dev-nodes' }, 'fd-dev-nodes')) as DeviceNodeInfo[];
     },
@@ -130,6 +137,24 @@ function deviceSys(
       call({ op: 'fd-dev-meta', path, ...change }, `fd-dev-meta ${path}`);
     },
   };
+}
+
+interface FdAccess {
+  access?: 'read' | 'write';
+  pathOnly?: true;
+}
+
+function heldAttrs(value: unknown): object | undefined {
+  const r = value as
+    | {
+        stat?: object;
+        times?: { atimeMs: number; mtimeMs: number; ctimeMs: number };
+        size: number;
+        orphan?: true;
+      }
+    | undefined;
+  if (!r?.times) return r?.stat;
+  return { ...r.stat, ...r.times, size: r.size, ...(r.orphan && { nlink: 0 }) };
 }
 
 export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel & LockKernel {
@@ -233,17 +258,14 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
       return (json(call({ op: 'fd-info', fd }, `fd-info ${fd}`)) as { meta?: HeldMeta }).meta;
     },
     access(fd) {
-      return (json(call({ op: 'fd-info', fd }, `fd-info ${fd}`)) as { access?: 'read' | 'write' })
-        .access;
+      const info = json(call({ op: 'fd-info', fd }, `fd-info ${fd}`)) as FdAccess;
+      return info.pathOnly ? 'path' : info.access;
     },
     size(fd) {
       return (json(call({ op: 'fd-vfs-stat', fd }, `fd-vfs-stat ${fd}`)) as { size: number }).size;
     },
     fdStat(fd) {
-      const r = json(call({ op: 'fd-vfs-stat', fd, full: true }, `fd-vfs-stat ${fd}`)) as
-        | { stat?: object }
-        | undefined;
-      return r?.stat;
+      return heldAttrs(json(call({ op: 'fd-vfs-stat', fd, full: true }, `fd-vfs-stat ${fd}`)));
     },
     fdChmod(fd, mode) {
       call({ op: 'fd-chmod', fd, mode }, `fd-chmod ${fd}`);
@@ -338,6 +360,7 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
 }
 
 export function wireKernelFd(Fs: ProcessFs, streams: KernelStreams, entry: InheritedFd): void {
+  if (entry.dir !== undefined && openHeld(Fs, entry.fd, { dir: entry.dir })) return;
   if (entry.device && openDevice(Fs, entry.fd, entry.device)) return;
 
   placeKernelStream(Fs, streams, {
@@ -354,8 +377,14 @@ const O_ACCMODE = 3;
 
 const O_DIRECTORY = 0o200000;
 
-const accessMode = (access: 'read' | 'write' | undefined): number =>
-  access === 'read' ? O_RDONLY : access === 'write' ? O_WRONLY : O_RDWR;
+const accessMode = (access: ReturnType<NonNullable<ProcessSys['access']>>): number =>
+  access === 'path'
+    ? O_PATH
+    : access === 'read'
+      ? O_RDONLY
+      : access === 'write'
+        ? O_WRONLY
+        : O_RDWR;
 
 function openDevice(Fs: ProcessFs, fd: number, meta: DeviceMeta): boolean {
   return openAt(Fs, fd, `/dev/${meta.device}`, accessMode(meta.access));
@@ -363,7 +392,7 @@ function openDevice(Fs: ProcessFs, fd: number, meta: DeviceMeta): boolean {
 
 function openHeld(Fs: ProcessFs, fd: number, meta: HeldMeta): boolean {
   return 'dir' in meta
-    ? openAt(Fs, fd, meta.dir, O_RDONLY | O_DIRECTORY)
+    ? openAt(Fs, fd, meta.dir, (meta.pathOnly ? O_PATH : O_RDONLY) | O_DIRECTORY)
     : openDevice(Fs, fd, meta);
 }
 
@@ -470,6 +499,14 @@ const GLUE_TRAILER = [
   '};',
   'Module.sliccKernelImports ??= {',
   "  openat: typeof ___syscall_openat === 'function' ? ___syscall_openat : undefined,",
+  "  open: typeof ___syscall_open === 'function' ? ___syscall_open : undefined,",
+  "  mkdir: typeof ___syscall_mkdir === 'function' ? ___syscall_mkdir : undefined,",
+  "  mknod: typeof ___syscall_mknod === 'function' ? ___syscall_mknod : undefined,",
+  "  symlink: typeof ___syscall_symlink === 'function' ? ___syscall_symlink : undefined,",
+  "  link: typeof ___syscall_link === 'function' ? ___syscall_link : undefined,",
+  "  rename: typeof ___syscall_rename === 'function' ? ___syscall_rename : undefined,",
+  "  renameat: typeof ___syscall_renameat === 'function' ? ___syscall_renameat : undefined,",
+  "  renameat2: typeof ___syscall_renameat2 === 'function' ? ___syscall_renameat2 : undefined,",
   "  mkdirat: typeof ___syscall_mkdirat === 'function' ? ___syscall_mkdirat : undefined,",
   "  mknodat: typeof ___syscall_mknodat === 'function' ? ___syscall_mknodat : undefined,",
   "  umask: typeof ___syscall_umask === 'function' ? ___syscall_umask : undefined,",
@@ -623,7 +660,31 @@ function utimensatOf(module: object): unknown {
   return ownValue<{ utimensat?: unknown }>(module, 'sliccSyscalls')?.utimensat;
 }
 
+function checkedHandlers(
+  module: object,
+  program: WasmProcessInitMsg['program'],
+  imports: WebAssembly.Imports
+): KernelImports | undefined {
+  const glue = ownValue<KernelImports>(module, 'sliccKernelImports');
+  return ownValue(module, 'FS')
+    ? identifyPathImports(program.module, imports, glue, program.pathImports)
+    : glue;
+}
+
+function alarmTimer(transport: SyncSabTransport) {
+  return {
+    arm: (ms: number) => {
+      transport.call(
+        { op: 'proc-alarm', sig: SIG.ALRM, ms, repeat: false, timer: 0 },
+        Number.POSITIVE_INFINITY,
+        'alarm'
+      );
+    },
+  };
+}
+
 interface WrapperDeps {
+  kernelGlue?: KernelImports | undefined;
   init: WasmProcessInitMsg;
   transport: SyncSabTransport;
   sys: ProcessSys & LockKernel;
@@ -635,7 +696,7 @@ interface WrapperDeps {
 
 function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: WrapperDeps): void {
   const { init, transport, sys, memory } = deps;
-  const kernelGlue = ownValue<KernelImports>(module, 'sliccKernelImports');
+  const kernelGlue = deps.kernelGlue;
   liveParent(imports, deps.ppid, kernelGlue);
   kernelUmask(imports, {
     glue: kernelGlue,
@@ -769,22 +830,16 @@ export async function runWasmProcess(
     ): object {
       Promise.resolve()
         .then(() => {
+          const kernelGlue = checkedHandlers(module, init.program, imports);
           wrapCloexecSyscalls(imports, ownValue<GlueSyscalls>(module, 'sliccSyscalls'), {
             fs: () => ownValue<ProcessFs>(module, 'FS'),
             heap: () => (memory ? new Int32Array(memory.buffer) : undefined),
             pty: sys,
             locks: { kernel: sys, memory: () => memory?.buffer, flush: () => early() },
-            timer: {
-              arm: (ms) => {
-                transport.call(
-                  { op: 'proc-alarm', sig: SIG.ALRM, ms, repeat: false, timer: 0 },
-                  Number.POSITIVE_INFINITY,
-                  'alarm'
-                );
-              },
-            },
+            timer: alarmTimer(transport),
           });
           kernelWrappers(imports, module, {
+            kernelGlue,
             init,
             transport,
             sys,
@@ -851,7 +906,7 @@ export async function runWasmProcess(
   atExit = () => streams.exiting();
   useMounts(running.FS, { ...init.env, HOSTNAME: initHostname(init) }, true);
   useZeroDevices(running.FS);
-  useProcfs(running.FS as unknown as ProcFs, sys, init.pid);
+  useProcfs(running.FS as unknown as ProcFs, sys, id.pid);
   if (init.fork) restoreForkedStreams(running.FS, streams, init.fork.streams ?? []);
   else {
     wireKernelStdio(running.FS, streams, sys);

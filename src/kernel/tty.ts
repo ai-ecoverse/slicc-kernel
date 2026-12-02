@@ -1,5 +1,6 @@
 import type { Perm } from '../fs/types.ts';
 import { KernelError, OpenFile, type PollState } from './fd-table.ts';
+import { InodeTimes } from './inode-times.ts';
 import { SIG } from './signals.ts';
 
 export interface Termios {
@@ -54,6 +55,7 @@ function isContinuation(byte: number): boolean {
 }
 
 export class KernelTty {
+  readonly times = new InodeTimes();
   private termios = defaultTermios();
   private cols = 80;
   private rows = 24;

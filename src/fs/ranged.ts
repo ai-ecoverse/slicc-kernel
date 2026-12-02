@@ -80,6 +80,7 @@ export class RangedFile {
   private readonly pages: Pages;
   private readonly io: RangedIo;
   private pinned = false;
+  private pending: { at: number; bytes: Uint8Array } | undefined;
   private version: string | undefined;
   private readonly watch: RangedWatch | undefined;
   private seen = 0;
@@ -104,7 +105,7 @@ export class RangedFile {
 
   reread(): void {
     const watch = this.watch;
-    if (!watch || this.pinned || this.pages.changed) return;
+    if (!watch || this.pinned || this.changed) return;
     let st: ReturnType<RangedWatch['stat']>;
     try {
       st = watch.stat(this.path);
@@ -117,7 +118,7 @@ export class RangedFile {
   }
 
   get changed(): boolean {
-    return this.pages.changed;
+    return !!this.pending || this.pages.changed;
   }
 
   wrote(at: number, length: number): void {
@@ -136,7 +137,8 @@ export class RangedFile {
 
   size(): number {
     this.fresh();
-    return this.pages.length;
+    const p = this.pending;
+    return p ? Math.max(this.pages.length, p.at + p.bytes.length) : this.pages.length;
   }
 
   private fetch(runs: Array<[number, number]>): void {
@@ -146,29 +148,49 @@ export class RangedFile {
   }
 
   read(at: number, length: number): Uint8Array {
+    this.flushPending();
     this.fresh();
     this.fetch(this.pages.missing(at, length));
     return this.pages.read(at, length);
   }
 
   readInto(at: number, out: Uint8Array): number {
+    this.flushPending();
     this.fresh();
     this.fetch(this.pages.missing(at, out.length));
     return this.pages.readInto(at, out);
   }
 
-  write(at: number, bytes: Uint8Array): void {
+  write(at: number, bytes: Uint8Array, readable = true): void {
+    this.flushPending();
     this.fresh();
-    this.fetch(this.pages.partial(at, bytes.length));
+    const partial = this.pages.partial(at, bytes.length);
+    if (!readable && partial.length > 0) {
+      this.flush();
+      this.pending = { at, bytes: bytes.slice() };
+      return;
+    }
+    this.fetch(partial);
     this.pages.write(at, bytes);
     if (!this.pinned && this.pages.dirtyBytes >= WRITEBACK) this.flush();
   }
 
+  private flushPending(): void {
+    const p = this.pending;
+    if (!p) return;
+    this.io.pwrite(this.path, p.at, p.bytes, false);
+    this.pages.landed(p.at, p.bytes.length);
+    this.version = undefined;
+    this.pending = undefined;
+  }
+
   truncate(size: number): void {
+    this.flushPending();
     this.pages.truncate(size);
   }
 
   flush(): void {
+    this.flushPending();
     if (this.pinned || !this.pages.changed) return;
     const plan = this.pages.plan();
     if (plan.shrink !== undefined) this.io.truncate(this.path, plan.shrink);
@@ -179,6 +201,7 @@ export class RangedFile {
   }
 
   pin(): void {
+    this.flushPending();
     this.pinned = true;
     this.pages.pin();
     this.prefetch();

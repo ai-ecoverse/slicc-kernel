@@ -6,6 +6,7 @@ import {
   type ProcessInfo,
   type ProcessListing,
 } from '../kernel/proc-info.ts';
+import { libcSignalWord } from '../kernel/signals.ts';
 import { createParentRefreshCount } from '../realm/live-vfs-fs.ts';
 import { OS_RELEASE, procVersion } from '../version.ts';
 import { mountTable } from './process-fds.ts';
@@ -198,7 +199,8 @@ export function pidStat(info: ProcessInfo, boot: number, state: string = info.st
   return `${fields.join(' ')}\n`;
 }
 
-const sigMask = (mask = 0): string => (mask >>> 1).toString(16).padStart(16, '0');
+const hexWord = (word: number): string => (word >>> 0).toString(16).padStart(8, '0');
+const sigMask = (mask = 0, high = 0): string => hexWord(high) + hexWord(libcSignalWord(mask));
 
 const STATES = {
   S: 'S (sleeping)',
@@ -245,7 +247,7 @@ export function pidStatus(info: ProcessInfo): string {
     'SigQ:\t0/0',
     'SigPnd:\t0000000000000000',
     'ShdPnd:\t0000000000000000',
-    `SigBlk:\t${sigMask(info.sigBlk)}`,
+    `SigBlk:\t${sigMask(info.sigBlk, info.sigBlkHi)}`,
     `SigIgn:\t${sigMask(info.sigIgn)}`,
     `SigCgt:\t${sigMask(info.sigCgt)}`,
     '',
@@ -366,6 +368,7 @@ interface DirStreamOps {
 }
 
 export interface ProcFs {
+  sliccPid?: number;
   lookupPath?(path: string, opts?: { follow?: boolean }): { node: object };
   createNode?(parent: object, name: string, mode: number, rdev: number): object;
   hashRemoveNode?(node: object): void;
@@ -420,6 +423,7 @@ function exeNodes(
 }
 
 export function useProcfs(Fs: ProcFs, sys: ProcSys, pid: number, memory = memorySource()): void {
+  Fs.sliccPid = pid;
   const { lookupPath, createNode, hashRemoveNode } = Fs;
   const procList = sys.procList?.bind(sys);
   if (!lookupPath || !createNode || !hashRemoveNode || !procList) return;

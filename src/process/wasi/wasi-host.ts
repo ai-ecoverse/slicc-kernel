@@ -9,8 +9,8 @@ import { DEVICE_NAME, type DeviceMetaChange } from '../../kernel/devices.ts';
 import type { DeviceMeta, KernelFdKind } from '../../kernel/fd-table.ts';
 import type { HeldCwd } from '../../kernel/held-cwd.ts';
 import type { FdInfo } from '../../kernel/process.ts';
-import { KERNEL_SIGINFO, SIG, type SigInfo } from '../../kernel/signals.ts';
-import type { SpawnAttributes } from '../../kernel/spawn-setup.ts';
+import { KERNEL_SIGINFO, kernelSignalWord, SIG, type SigInfo } from '../../kernel/signals.ts';
+import type { SpawnAttributes, SpawnDirectory } from '../../kernel/spawn-setup.ts';
 import type {
   DirectoryRoute,
   SyncFsBridgeStat,
@@ -83,7 +83,7 @@ export class WasiExit extends Error {
 }
 
 export interface WasiHostOptions {
-  checkedLibraries?: boolean | undefined;
+  checkedLibraries?: boolean | 'secure' | undefined;
   args: readonly string[];
   env: Readonly<Record<string, string>>;
   cwd: string;
@@ -98,6 +98,7 @@ export interface WasiHostOptions {
   inherited?: ReadonlyArray<{
     fd: number;
     kind?: KernelFdKind;
+    dir?: string;
     flags?: number;
     device?: DeviceMeta;
   }>;
@@ -199,7 +200,14 @@ interface FdRef {
   fd: number;
   entry: WasiEntry;
   kind?: KernelFdKind | undefined;
-  vfs?: { path?: string; size: number; orphan?: true } | undefined;
+  vfs?:
+    | {
+        path?: string;
+        size: number;
+        orphan?: true;
+        times?: Pick<SyncFsBridgeStat, 'atimeMs' | 'mtimeMs' | 'ctimeMs'>;
+      }
+    | undefined;
 }
 
 interface FdAlias {
@@ -217,18 +225,15 @@ interface Positional {
   truncate(size: number): void;
 }
 
-export interface SpawnDirectory {
-  path: string;
-  fd?: number;
-}
-
 interface Filestat {
   filetype: number;
   id?: string;
   size: bigint;
   ino: bigint;
   nlink?: bigint;
+  atimeNs?: bigint;
   mtimeNs: bigint;
+  ctimeNs?: bigint;
 }
 
 function linkedOf(st: SyncFsBridgeStat): SyncFsBridgeStat | undefined {
@@ -262,7 +267,9 @@ function filestatOf(path: string, s: SyncFsBridgeStat): Filestat {
     size: BigInt(s.size),
     ino: s.ino !== undefined ? BigInt(s.ino) : pathInode(path),
     ...(s.nlink !== undefined ? { nlink: BigInt(s.nlink) } : {}),
+    atimeNs: BigInt(Math.round(s.atimeMs ?? s.mtimeMs ?? 0)) * NS_PER_MS,
     mtimeNs: BigInt(Math.round(s.mtimeMs ?? 0)) * NS_PER_MS,
+    ctimeNs: BigInt(Math.round(s.ctimeMs ?? s.mtimeMs ?? 0)) * NS_PER_MS,
   };
 }
 
@@ -325,7 +332,10 @@ export class WasiHost {
 
   tid = 1;
 
-  spawnSetup?: (attrs: SpawnAttributes, cwd: string) => { host: WasiHost; close(): void };
+  spawnSetup?: (
+    attrs: SpawnAttributes,
+    cwd: string
+  ) => { host: WasiHost; directory(next?: SpawnDirectory): string; close(): void };
 
   linkedTls: (() => Array<[number, number]>) | undefined;
 
@@ -972,26 +982,15 @@ export class WasiHost {
     const dev = {
       json: (req: Parameters<WasiHost['o']['kernel']['call']>[0]) => this.o.kernel.call(req),
     };
-    const fdOwned = (ref: FdRef): { uid?: number; gid?: number } | undefined => {
-      const { entry, fd } = ref;
-      if (entry.type === 'device') return ROOT_IDS;
-      if (entry.type === 'dir' && entry.detached) return entry.detached;
-      const kind = ref.kind ?? 'file';
-      if (kind === 'sealed' || kind === 'clipboard') return ROOT_IDS;
-      if (kind === 'tty') return devSync(dev, devFdStat(fd));
-      if (kind !== 'file') return undefined;
-      try {
-        return this.o.fs.stat(this.refPath(ref));
-      } catch (err) {
-        if (!GONE.has((err as { code?: unknown })?.code as string)) throw err;
-        return undefined;
-      }
-    };
+    const fdOwned = (ref: FdRef) => this.fdOwner(ref);
     const fdMode = (ref: FdRef): number => {
       const { fd, kind } = ref;
       if (ref.entry.type === 'device') return DEVICE_MODE;
       if (ref.entry.type === 'dir' && ref.entry.detached) return modeOf(ref.entry.detached);
-      if (kind === 'stream') return S_IFIFO | 0o600;
+      if (kind === 'stream')
+        return (
+          S_IFIFO | ((this.o.kernel.call({ op: 'fd-info', fd }) as FdInfo).fifoStat?.mode ?? 0o600)
+        );
       if (kind === 'sealed' || kind === 'clipboard') return SEALED_MODE;
       if (kind !== undefined && kind !== 'file')
         return devSync(dev, devFdStat(fd)).mode ?? DEVICE_MODE;
@@ -1114,16 +1113,45 @@ export class WasiHost {
     return wrap(this.routedImports(table, METADATA_PATHS));
   }
 
+  private kernelMetaFd(ref: FdRef): boolean {
+    return (
+      (ref.entry.type === 'dir' && ref.entry.held === true) ||
+      ref.kind === 'file' ||
+      this.serialFd(ref)
+    );
+  }
+
+  private fdOwner(ref: FdRef): { uid?: number; gid?: number } | undefined {
+    const { entry, fd } = ref;
+    if (entry.type === 'dir' && entry.detached) return entry.detached;
+    const kind = ref.kind ?? 'file';
+    if (entry.type === 'device' || kind === 'sealed' || kind === 'clipboard') return ROOT_IDS;
+    const json = (req: Parameters<WasiHost['o']['kernel']['call']>[0]) => this.o.kernel.call(req);
+    if (kind === 'stream') return (json({ op: 'fd-info', fd }) as FdInfo).fifoStat;
+    if (kind === 'tty') return devSync({ json }, devFdStat(fd));
+    if (kind !== 'file') return undefined;
+    try {
+      return this.o.fs.stat(this.refPath(ref));
+    } catch (err) {
+      if (!GONE.has((err as { code?: unknown })?.code as string)) throw err;
+      return undefined;
+    }
+  }
+
   private fdChown(ref: FdRef, uid: number, gid: number): void {
-    if ((ref.entry.type === 'dir' && ref.entry.held) || this.serialFd(ref))
-      return void this.o.kernel.sys.fdChown?.(ref.fd, idOf(uid), idOf(gid));
+    if (this.kernelMetaFd(ref)) {
+      if (!this.o.kernel.sys.fdChown) throw new WasiError('ENOSYS');
+      return void this.o.kernel.sys.fdChown(ref.fd, idOf(uid), idOf(gid));
+    }
     const handle = ref.entry.type === 'file' ? ref.entry.file.buffer.handle : undefined;
     this.chownPath(this.refPath(ref), uid, gid, true, handle);
   }
 
   private fdChmod(ref: FdRef, mode: number): void {
-    if ((ref.entry.type === 'dir' && ref.entry.held) || this.serialFd(ref))
-      return void this.o.kernel.sys.fdChmod?.(ref.fd, mode & 0o7777);
+    if (this.kernelMetaFd(ref)) {
+      if (!this.o.kernel.sys.fdChmod) throw new WasiError('ENOSYS');
+      return void this.o.kernel.sys.fdChmod(ref.fd, mode & 0o7777);
+    }
     this.o.fs.chmod(this.refPath(ref), mode & 0o7777);
   }
 
@@ -1241,7 +1269,8 @@ export class WasiHost {
       sigmask_set: (how: number, lo: number, hi: number, old: number) => {
         if (!this.sigmask) return E.NOSYS;
         if (how === SIG_UNBLOCK || how === SIG_SETMASK) {
-          this.signals?.unblocking(how === SIG_UNBLOCK ? lo << 1 : ~(lo << 1));
+          const bits = kernelSignalWord(lo);
+          this.signals?.unblocking(how === SIG_UNBLOCK ? bits : ~bits);
         }
         return this.sigmask.set(how, lo, hi, (oldLo, oldHi) => {
           if (old === 0) return;
@@ -1528,8 +1557,9 @@ export class WasiHost {
         void this.writeFilestat(out, this.fdFilestat(fd)),
       fd_filestat_set_size: (fd: number, size: bigint) =>
         void this.positional(fd, 'write').truncate(Number(size)),
-      fd_filestat_set_times: (fd: number, atim: bigint, mtim: bigint, flags: number) =>
-        void this.fdTimes(this.ref(fd), atim, mtim, flags),
+      fd_filestat_set_times: (fd: number, atim: bigint, mtim: bigint, flags: number) => {
+        if (flags & TIMES) this.fdTimes(this.ref(fd), atim, mtim, flags);
+      },
       fd_prestat_get: (fd: number, out: number) => {
         const name = new TextEncoder().encode(fds.preopen(fd).preopen);
         mem.view().setUint8(out, PREOPENTYPE_DIR);
@@ -1630,7 +1660,7 @@ export class WasiHost {
         mtim: bigint,
         flags: number
       ) => {
-        if (o.fs.owners && (flags & TIMES) === 0) return;
+        if ((flags & TIMES) === 0) return;
         const path = this.nodeAt(
           dirfd,
           this.readPath(dirfd, p, l),
@@ -1896,12 +1926,8 @@ export class WasiHost {
     };
   }
 
-  private kernelStat(fd: number): { path?: string; size: number; orphan?: true } {
-    return this.o.kernel.call({ op: 'fd-vfs-stat', fd }) as {
-      path?: string;
-      size: number;
-      orphan?: true;
-    };
+  private kernelStat(fd: number): NonNullable<FdRef['vfs']> {
+    return this.o.kernel.call({ op: 'fd-vfs-stat', fd }) as NonNullable<FdRef['vfs']>;
   }
 
   private write(fd: number, data: Uint8Array): number {
@@ -1948,7 +1974,7 @@ export class WasiHost {
       if (e.access === 'write') throw new WasiError('EBADF');
       if (e.device === 'null') return new Uint8Array(0);
       const out = new Uint8Array(Math.min(max, 65536));
-      return e.device === 'urandom' ? crypto.getRandomValues(out) : out;
+      return e.device === 'urandom' || e.device === 'random' ? crypto.getRandomValues(out) : out;
     }
     return this.file(fd, 'read').read(max);
   }
@@ -2022,9 +2048,9 @@ export class WasiHost {
     v.setUint8(ptr + 16, f.filetype);
     v.setBigUint64(ptr + 24, f.nlink ?? 1n, true);
     v.setBigUint64(ptr + 32, f.size, true);
-    v.setBigUint64(ptr + 40, f.mtimeNs, true);
+    v.setBigUint64(ptr + 40, f.atimeNs ?? f.mtimeNs, true);
     v.setBigUint64(ptr + 48, f.mtimeNs, true);
-    v.setBigUint64(ptr + 56, f.mtimeNs, true);
+    v.setBigUint64(ptr + 56, f.ctimeNs ?? f.mtimeNs, true);
   }
 
   private fdFilestat(fd: number): Filestat {
@@ -2036,7 +2062,42 @@ export class WasiHost {
     const vfs = this.refVfs(ref);
     if (e.type === 'dir') return filestatOf(e.path, e.detached ?? this.o.fs.stat(e.path));
     if (e.type === 'file') return this.localFilestat(e.file);
+    if (vfs?.times)
+      return filestatOf(vfs.path ?? '', {
+        ...vfs.times,
+        isDirectory: false,
+        isFile: true,
+        size: vfs.size,
+        ...(vfs.orphan && { nlink: 0 }),
+      });
     if (vfs?.path) return this.statOrphanable(vfs.path, vfs.size, vfs.orphan, vfs.orphan);
+    if (kind === 'stream') {
+      const { fifoStat, name, terminal, times } = this.o.kernel.call({
+        op: 'fd-info',
+        fd,
+      }) as FdInfo;
+      if (fifoStat) return filestatOf('fifo', fifoStat);
+      if (times)
+        return filestatOf('pipe', {
+          ...times,
+          isFile: false,
+          isDirectory: false,
+          size: 0,
+          ino: fd + 1,
+        });
+      if (terminal || name === '/dev/ptmx') {
+        const target = name ?? terminal!;
+        const json = (req: Parameters<WasiHost['o']['kernel']['call']>[0]) =>
+          this.o.kernel.call(req);
+        return filestatOf(target, devSync({ json }, devStat(target, true)));
+      }
+    }
+    if (e.type === 'device' || kind === 'device' || kind === 'tty') {
+      const dev = {
+        json: (req: Parameters<WasiHost['o']['kernel']['call']>[0]) => this.o.kernel.call(req),
+      };
+      return filestatOf(`/proc/self/fd/${fd}`, devSync(dev, devFdStat(fd)));
+    }
     const filetype = kind ? kernelFiletype(kind).filetype : FILETYPE.CHARACTER_DEVICE;
     return this.local({ filetype, size: 0n, ino: BigInt(fd + 1), mtimeNs: 0n });
   }
@@ -2253,6 +2314,10 @@ export class WasiHost {
     if (typeof path !== 'string') return this.refStat(path);
     const alias = this.fdAlias(path);
     if (alias) return this.aliasFilestat(path, alias, lookup);
+    if (deviceOf(path) || path === '/dev/ptmx') {
+      const json = (req: Parameters<WasiHost['o']['kernel']['call']>[0]) => this.o.kernel.call(req);
+      return filestatOf(path, devSync({ json }, devStat(path, true)));
+    }
     if (this.synthetic(path)) {
       return this.local({
         filetype: FILETYPE.CHARACTER_DEVICE,
@@ -2294,8 +2359,14 @@ export class WasiHost {
     if (e.type === 'file') e.file.flush();
     if (e.type === 'file' || (e.type === 'dir' && !e.held))
       this.setTimes(this.refPath(ref), atim, mtim, flags);
-    else if (e.type === 'dir' || ref.kind === 'file' || this.serialFd(ref)) {
-      if ((flags & TIMES) === 0) return;
+    else if (
+      e.type === 'dir' ||
+      e.type === 'device' ||
+      ref.kind === 'file' ||
+      ref.kind === 'tty' ||
+      ref.kind === 'device' ||
+      ref.kind === 'stream'
+    ) {
       const { sys } = this.o.kernel;
       if (!sys.fdUtimes) throw new WasiError('ENOSYS');
       const { atimeMs, mtimeMs, now } = timesChange(atim, mtim, flags);
@@ -2304,7 +2375,6 @@ export class WasiHost {
   }
 
   private setTimes(path: string, atim: bigint, mtim: bigint, flags: number, follow = true): void {
-    if (this.o.fs.owners && (flags & TIMES) === 0) return;
     this.devChange(path, follow, timesChange(atim, mtim, flags), () =>
       this.fileTimes(path, atim, mtim, flags, follow)
     );
