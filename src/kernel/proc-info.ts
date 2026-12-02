@@ -57,6 +57,7 @@ export interface ProcessListing {
   wasm?: { live: number; ceiling: number; source?: string };
   peers?: number;
   fsCalls?: number;
+  createParentRefreshes?: number;
   opfsCalls?: number;
   opfsOps?: number;
   meta?: { reads: number; writes: number } | undefined;

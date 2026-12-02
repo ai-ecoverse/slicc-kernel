@@ -1693,12 +1693,6 @@ function guardRenames(Fs: LiveMountFsApi): void {
 
 const O_CREAT = 0o100;
 
-let createParentRefresh = 0;
-
-export function createParentRefreshCount(): number {
-  return createParentRefresh;
-}
-
 function aboveOf(path: string): string {
   const norm = path.replace(/\/+$/, '') || '/';
   if (norm === '/') return '/';
@@ -1720,7 +1714,7 @@ function absoluteCreatePath(Fs: LiveMountFsApi, path: string): string | undefine
 function refreshCreateParent(Fs: LiveMountFsApi, bridge: SyncFsPosixBridge, path: string): void {
   const abs = absoluteCreatePath(Fs, path);
   if (abs === undefined) return;
-  createParentRefresh++;
+  bridge.changes?.recordCreateParentRefresh();
   try {
     bridge.readdir(aboveOf(abs));
   } catch {}
