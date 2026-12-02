@@ -184,7 +184,7 @@ test('a user that is gone or has another uid, or may no longer ask, is refused',
   await refused(
     client.sudoRun(req),
     'EACCES',
-    'sudo: cone may no longer ask to run /usr/bin/id -un as root'
+    'sudo: cone may no longer ask to run id -un as root'
   );
   await kernel.groups.addMember('sudo', 'cone');
   const run = await client.sudoRun(req, { stdout: `${OUT}/id.out` });
@@ -203,11 +203,7 @@ test('a command that now resolves elsewhere or changed, a directory that moved o
   const linked = await ask('sudo ./t.sh');
   assert.equal(linked.path, '/home/cone/a.sh');
   await cone('ln -sf b.sh t.sh');
-  await refused(
-    client.sudoRun(linked),
-    'EPERM',
-    'sudo: ./t.sh now runs /home/cone/b.sh, not /home/cone/a.sh'
-  );
+  await refused(client.sudoRun(linked), 'EPERM', 'sudo: ./t.sh changed since it was requested');
   await cone('rm t.sh');
   await refused(client.sudoRun(linked), 'ENOENT', 'sudo: ./t.sh: command not found');
   const script = await ask('sudo ./a.sh');
@@ -215,11 +211,7 @@ test('a command that now resolves elsewhere or changed, a directory that moved o
     { path: '/home/cone/a.sh', sha256: sha('#!/bin/bash\necho a\n') },
   ]);
   await write('/home/cone/a.sh', '#!/bin/bash\necho swapped\n');
-  await refused(
-    client.sudoRun(script),
-    'EPERM',
-    'sudo: /home/cone/a.sh changed since it was requested'
-  );
+  await refused(client.sudoRun(script), 'EPERM', 'sudo: ./a.sh changed since it was requested');
   const inWork = await ask('sudo true', { cwd: '/home/cone/work' });
   await cone('chmod 0 work');
   await refused(
@@ -238,6 +230,47 @@ test('a command that now resolves elsewhere or changed, a directory that moved o
   assert.equal(reading.rootOnly['/srv/data/f'], true);
   await root('chown cone /srv/data');
   await refused(client.sudoRun(reading), 'EPERM', 'sudo: /srv/data/f is no longer root-only');
+});
+
+test('a replay that omits a required digest is refused and names the missing fields', async (t) => {
+  const { kernel, ask, client } = await boot(t);
+  const path = '/home/cone/probe';
+  await kernel.writeFile(path, '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+  const linked = await kernel.run(['ln', '-s', 'probe', 'alias'], {
+    cwd: '/home/cone',
+    user: 'cone',
+  });
+  assert.equal(linked.status, 0, linked.stderr);
+  const req = await ask('sudo ./alias');
+  assert.match(req.chainSha256, /^[0-9a-f]{64}$/);
+  assert.match(req.routeSha256, /^[0-9a-f]{64}$/);
+  const changed = 'sudo: ./alias changed since it was requested';
+  for (const fields of [['chainSha256'], ['routeSha256'], ['chainSha256', 'routeSha256']]) {
+    const saved = { ...req };
+    for (const field of fields) delete saved[field];
+    await refused(
+      client.sudoRun(saved),
+      'EPERM',
+      `${changed}; the saved request lacks ${fields.join(' and ')}; pass back the whole request from approve unchanged`
+    );
+  }
+  await refused(client.sudoRun({ ...req, chainSha256: '0'.repeat(64) }), 'EPERM', changed);
+  await refused(client.sudoRun({ ...req, routeSha256: '0'.repeat(64) }), 'EPERM', changed);
+  assert.deepEqual(await (await client.sudoRun(req)).ended, { status: 0 });
+});
+
+test('a complete replay reports a changed executable, not a missing digest, when it gains a shebang', async (t) => {
+  const { kernel, ask, client } = await boot(t);
+  const path = '/home/cone/probe';
+  const wasm = await readFile(new URL('fixtures/exetest/bin/exetest.wasm', import.meta.url));
+  await kernel.writeFile(path, wasm, { mode: 0o755 });
+  const saved = await ask(`sudo ${path}`);
+  assert.equal(Object.hasOwn(saved, 'chainSha256'), false);
+  assert.deepEqual(saved.userWritable, [{ path, sha256: sha(wasm) }]);
+  await kernel.writeFile(path, '#!/bin/bash\nexit 0\n');
+  const current = await ask(`sudo ${path}`);
+  assert.match(current.chainSha256, /^[0-9a-f]{64}$/);
+  await refused(client.sudoRun(saved), 'EPERM', `sudo: ${path} changed since it was requested`);
 });
 
 test('output goes only where the caller may write, and the same file for both is opened once', async (t) => {

@@ -39,6 +39,12 @@ int main(int argc, char **argv) {
     result("execv", execv("./tool", args));
     return close(fd);
   }
+  if (argc == 2 && strcmp(argv[1], "drop-mount") == 0) {
+    if (rename("/work/first", "/work/second")) return 1;
+    if (unlink("/work/second") || rmdir("/work")) return 2;
+    if (rename("/tmp/new", "/work")) return errno;
+    return 0;
+  }
   if (argc == 3) {
     int dir = open(argv[1], O_RDONLY | O_DIRECTORY);
     if (dir < 0) return 1;

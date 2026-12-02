@@ -50,6 +50,7 @@ export interface VfsFileFs extends Partial<AsyncRangedIo> {
 const O_ACCMODE = 0o3;
 const O_WRONLY = 0o1;
 const O_RDWR = 0o2;
+const O_TRUNC = 0o1000;
 const O_APPEND = 0o2000;
 const POSITIONAL_MS = 100;
 
@@ -505,6 +506,7 @@ export class VfsNode {
   }
 
   private markDirty(): void {
+    if (this.orphaned) this.clock.mtimeMs = this.clock.ctimeMs = Date.now();
     this.dirty = true;
     this.recount();
     if (!this.orphaned) this.onDirty?.();
@@ -1234,9 +1236,19 @@ function description(
 
   const open: OpenFile = new OpenFile({
     ...(opts.flags & PATH_ONLY ? { pathOnly: true } : {}),
-    reopen(write) {
+    metadataRef() {
+      if (nodes) node.opens++;
+      return description(
+        node,
+        nodes,
+        { path: node.path, flags: PATH_ONLY, position: 0 },
+        false,
+        false
+      );
+    },
+    reopen(flags) {
       if (!node.orphaned) return undefined;
-      if (write || !readable) throw new KernelError('EACCES');
+      if ((flags & (O_ACCMODE | O_TRUNC)) !== 0 || !readable) throw new KernelError('EACCES');
       if (nodes) node.opens++;
       return description(node, nodes, { path: node.path, flags: 0, position: 0 }, true, false);
     },

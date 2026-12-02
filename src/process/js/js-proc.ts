@@ -2,6 +2,7 @@ import type { DeviceNodeInfo } from '../../kernel/devices.ts';
 import type { BinfmtLine, MountLine, ProcessListing } from '../../kernel/proc-info.ts';
 import { inSys, SysTree } from '../../kernel/sysfs.ts';
 import type { SyncSabRequestBody } from '../../realm/sync-sab-wire.ts';
+import { descriptorPath } from '../fd-path.ts';
 import { memorySource } from '../procfs.ts';
 import { inBinfmtMisc, inProc, ProcTree } from '../wasi/wasi-procfs.ts';
 import { type DevStep, devAsync, devSync } from './js-dev.ts';
@@ -201,6 +202,8 @@ export function procOpen<O, R>(
   return (path, options) => {
     const abs = at(path);
     if (!abs) return open(path, options);
+    const alias = descriptorPath(abs, '/', paths.pid);
+    if (alias && !alias.tail) return open('/dev/fd/' + alias.fd, options);
     if (procWrites(options as ProcOpenOptions | undefined)) return run(refuse(abs)) as R;
     return step(abs, (tree) => {
       const file = snapshotFile(abs, tree.read(abs));

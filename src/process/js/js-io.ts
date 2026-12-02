@@ -173,7 +173,7 @@ export function checkOpen(abs: string, o: JsOpenOptions, existing?: SyncFsBridge
   if (existing?.isDirectory) throw new JsCallError('EISDIR', abs);
 }
 
-function flagsOf(o: JsOpenOptions): number {
+export function flagsOf(o: JsOpenOptions): number {
   const write = o.write || o.append || o.truncate;
   const access = write ? (o.read ? O_RDWR : O_WRONLY) : 0;
   return access | (o.append ? O_APPEND : 0) | (o.nonblock ? O_NONBLOCK_OPEN : 0);

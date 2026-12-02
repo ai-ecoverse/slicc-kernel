@@ -799,13 +799,18 @@ test('unrelated writes do not add a directory-state syscall to each fstat', TIME
   assert.equal(checks, 0, `${checks} directory-state calls for 24 unrelated writes`);
 });
 
-for (const subtree of [false, true])
+for (const [users, subtree] of [
+  ['off', false],
+  ['enforce', false],
+  ['off', true],
+  ['enforce', true],
+])
   test(
-    `fd and cwd operations after direct removal of the held directory's ${subtree ? 'ancestor' : 'name'} report ENOENT on every call`,
+    `fd and cwd operations after direct removal of the held directory's ${subtree ? 'ancestor' : 'name'} report ENOENT on every call, users ${users}`,
     TIMEOUT,
     async (t) => {
       const root = memoryRoot();
-      const kernel = await createNodeKernel({ root, users: subtree ? 'enforce' : 'off' });
+      const kernel = await createNodeKernel({ root, users });
       t.after(() => kernel.terminate());
       await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
       let pid,

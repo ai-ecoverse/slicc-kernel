@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+emcc -O2 -Wall -Wextra -Werror probe.c -o "$work/fdreopen.js" \
+  -sALLOW_MEMORY_GROWTH=1 -sFORCE_FILESYSTEM=1 -sINVOKE_RUN=0 -sEXIT_RUNTIME=1 \
+  -sEXPORTED_RUNTIME_METHODS=FS,callMain -sENVIRONMENT=web,worker,node
+mkdir -p bin
+cp "$work/fdreopen.js" bin/fdreopen
+cp "$work/fdreopen.wasm" bin/fdreopen.wasm

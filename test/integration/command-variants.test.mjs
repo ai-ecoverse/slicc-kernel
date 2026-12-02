@@ -353,13 +353,13 @@ test('a swap of the default and variant links after the approval runs neither, a
   swap.now = true;
   const swapped = await cone('sudo pick');
   assert.equal(swapped.stdout, '');
-  assert.match(swapped.stderr, /^sudo: \/opt\/x\/\w+\.wasm changed since it was approved\n$/);
+  assert.equal(swapped.stderr, 'sudo: pick changed since it was approved\n');
   swap.now = false;
   assert.equal((await cone(links('plain', 'fork'))).status, 0);
   assert.deepEqual(await cone('PYTHON_FORK=true sudo pick'), {
     status: 1,
     stdout: '',
-    stderr: 'sudo: /opt/x/fork.wasm changed since it was approved\n',
+    stderr: 'sudo: pick changed since it was approved\n',
   });
 });
 
@@ -375,7 +375,7 @@ test("an 'always' rule recorded while a command had no user-writable files doesn
   assert.deepEqual(await cone('PYTHON_FORK=true sudo -n pick'), {
     status: 1,
     stdout: '',
-    stderr: 'sudo: /node_modules/pick/opt/fork.wasm changed since it was approved\n',
+    stderr: 'sudo: pick changed since it was approved\n',
   });
   assert.equal(asked.length, n);
 });

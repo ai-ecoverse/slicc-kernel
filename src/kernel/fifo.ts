@@ -1,8 +1,10 @@
 import type { FsStat } from '../fs/types.ts';
+import { HeldPaths } from '../mount/mount-fs.ts';
 import { KernelError, type OpenAccess, OpenFile } from './fd-table.ts';
 import { KernelPipe, type PipeError } from './pipe.ts';
 
 interface Fifo {
+  handle: number;
   stat: FsStat;
   pipe: KernelPipe;
   readers: number;
@@ -17,7 +19,13 @@ function errno(e: unknown): KernelError {
 }
 
 export class FifoTable {
+  readonly holds = new HeldPaths();
   private readonly fifos = new Map<string, Fifo>();
+
+  backing(key: string): string | undefined {
+    const fifo = this.fifos.get(key);
+    return fifo && (this.holds.keptFor(fifo.handle)?.hidden ?? this.holds.pathOf(fifo.handle));
+  }
 
   size(): number {
     return this.fifos.size;
@@ -31,7 +39,7 @@ export class FifoTable {
     signal: AbortSignal
   ): Promise<OpenFile> {
     const key = `${st.dev ?? 0}:${st.ino}`;
-    const fifo = this.entry(key, st);
+    const fifo = this.entry(key, path, st);
     if (access === 'write' && nonblock && fifo.readers === 0) {
       this.drop(key, fifo);
       throw new KernelError('ENXIO');
@@ -60,10 +68,11 @@ export class FifoTable {
     return this.end(key, path, fifo, reads, writes);
   }
 
-  private entry(key: string, st: FsStat): Fifo {
+  private entry(key: string, path: string, st: FsStat): Fifo {
     let fifo = this.fifos.get(key);
     if (!fifo) {
       fifo = {
+        handle: this.holds.hold(path, true, true, path, undefined, st.ino, st.fid)!,
         stat: { ...st },
         pipe: new KernelPipe(),
         readers: 0,
@@ -121,7 +130,10 @@ export class FifoTable {
 
   private drop(key: string, fifo: Fifo): void {
     const idle = fifo.readers === 0 && fifo.writers === 0 && fifo.waiters.length === 0;
-    if (idle && this.fifos.get(key) === fifo) this.fifos.delete(key);
+    if (idle && this.fifos.get(key) === fifo) {
+      this.fifos.delete(key);
+      this.holds.hold(this.holds.pathOf(fifo.handle)!, false, true, undefined, fifo.handle);
+    }
   }
 
   private end(key: string, path: string, fifo: Fifo, reads: boolean, writes: boolean): OpenFile {

@@ -331,7 +331,7 @@ test('sudo reads a linked binfmt manifest for each decision instead of using a r
   assert.deepEqual(await sh(sudo, cone), {
     status: 1,
     stdout: '',
-    stderr: `sudo: ${manifest} changed since it was approved\n`,
+    stderr: `sudo: ${path} changed since it was approved\n`,
   });
 });
 
@@ -391,7 +391,7 @@ test('sudo binds a newly relevant writable manifest that hides a matching rule',
   assert.deepEqual(ran, {
     status: 1,
     stdout: '',
-    stderr: `sudo: ${early} changed since it was approved\n`,
+    stderr: `sudo: ${path} changed since it was approved\n`,
   });
   assert.equal(asked.userWritable, undefined);
 });
@@ -476,7 +476,7 @@ test('an always rule binds a writable nonmatching declaration that hides a match
   assert.deepEqual(saved.changedManifests, [early]);
 });
 
-test('a vanished rule manifest reports the changed file rather than an unknown interpreter', async (t) => {
+test('a vanished rule manifest reports the supplied command as changed rather than an unknown interpreter', async (t) => {
   const manifest = '/node_modules/vanishing/package.json';
   const path = '/opt/input';
   const { kernel, sh } = await boot(t, {
@@ -496,7 +496,7 @@ test('a vanished rule manifest reports the changed file rather than an unknown i
   assert.deepEqual(await sh(`sudo -u cone ${path}`, { user: 'cone', cwd: '/' }), {
     status: 1,
     stdout: '',
-    stderr: `sudo: ${manifest} changed since it was approved\n`,
+    stderr: `sudo: ${path} changed since it was approved\n`,
   });
 });
 

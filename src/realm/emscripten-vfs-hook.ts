@@ -19,6 +19,7 @@ const SYNTHETIC_DIRS = ['/usr', '/bin'];
 
 export interface EmscriptenFsForHook extends LiveMountFsApi {
   chdir(path: string): void;
+  ignorePermissions?: boolean;
   sliccChdirAt?(path: string): void;
   sliccHeldCwd?(): string;
   sliccCwdGone?(): boolean;
@@ -141,10 +142,14 @@ export function mountVfsIntoEmscripten(
   linuxRmdir(Fs);
   finalDots(Fs);
   if (deps.cred) Fs.sliccCred = deps.cred;
+  const previous = Fs.ignorePermissions;
   try {
+    if (!bridge.owners) Fs.ignorePermissions = true;
     (Fs.sliccChdirAt ?? Fs.chdir).call(Fs, deps.cwd);
   } catch (err) {
     warn(`cannot chdir to ${deps.cwd}: errno ${(err as { errno?: unknown }).errno}`);
+  } finally {
+    Fs.ignorePermissions = previous;
   }
   return {
     mounted,
