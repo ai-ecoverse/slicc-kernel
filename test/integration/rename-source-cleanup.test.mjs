@@ -4,10 +4,10 @@ import { MemoryMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 
-async function setup(t, channel, existing) {
+async function setup(t, channel, existing, options) {
   const root = memoryRoot(),
     meta = new MemoryMeta();
-  const fs = new OpfsFs(root, meta, channel);
+  const fs = new OpfsFs(root, meta, channel, options);
   await fs.mkdir('/old');
   await fs.writeFile('/old/log', 'first');
   await fs.writeFile('/old/keep', 'second');
@@ -80,6 +80,93 @@ for (const [kind, channel, existing] of [
     }
   );
 }
+
+test('source creation retries transient rename cleanup without restarting', async (t) => {
+  const { fs, allow, meta } = await setup(t);
+  await fs.rename('/old', '/new');
+  await fs.writeFile('/new/keep', 'edited');
+  allow();
+  await fs.mkdir('/old');
+  await fs.writeFile('/old/fresh', 'fresh');
+  assert.equal(await fs.readFile('/new/keep'), 'edited');
+  assert.equal(await fs.readFile('/old/fresh'), 'fresh');
+  assert.deepEqual(await meta.under('/.slicc-renames'), []);
+});
+
+test('an ancestor rename retries cleanup once and backs off while removal keeps failing', async (t) => {
+  let clock = 1000;
+  t.mock.method(performance, 'now', () => clock);
+  const root = memoryRoot(),
+    fs = new OpfsFs(root);
+  await fs.mkdir('/parent/old', { recursive: true });
+  await fs.writeFile('/parent/old/data', 'a');
+  const parent = await root.getDirectoryHandle('parent'),
+    old = await parent.getDirectoryHandle('old');
+  old.move = undefined;
+  let deny = true,
+    count = 0;
+  const remove = parent.removeEntry.bind(parent);
+  t.mock.method(parent, 'removeEntry', async (...args) => {
+    if (args[0] === 'old') {
+      count++;
+      if (deny) throw new DOMException('wait', 'NotAllowedError');
+    }
+    return remove(...args);
+  });
+  await fs.rename('/parent/old', '/new');
+  await assert.rejects(fs.rename('/parent', '/renamed'), { code: 'EBUSY' });
+  const attempted = count;
+  assert.equal(attempted, 2);
+  await assert.rejects(fs.rename('/parent', '/renamed'), { code: 'EBUSY' });
+  assert.equal(count, attempted);
+  await fs.writeFile('/new/data', 'updated');
+  assert.equal(count, attempted);
+  deny = false;
+  clock += 1001;
+  await fs.rename('/parent', '/renamed');
+  assert.deepEqual(await fs.readdir('/renamed'), []);
+  assert.equal(await fs.readFile('/new/data'), 'updated');
+});
+
+test('a held cleanup lock bounds the conflicting call and does not queue duplicate cleanup work', {
+  timeout: 5000,
+}, async (t) => {
+  const entered = Promise.withResolvers(),
+    release = Promise.withResolvers(),
+    finished = Promise.withResolvers();
+  let hold = false,
+    attempts = 0;
+  const locks = {
+    request: async (key, run) => {
+      if (hold && key.includes('/.slicc-renames/')) {
+        attempts++;
+        entered.resolve();
+        await release.promise;
+        await run();
+        finished.resolve();
+      } else await run();
+    },
+    query: async () => ({}),
+  };
+  const { fs, allow, root, meta } = await setup(t, undefined, false, { locks });
+  await fs.rename('/old', '/new');
+  hold = true;
+  allow();
+  const pending = fs.mkdir('/old');
+  try {
+    await Promise.race([entered.promise, pending]);
+    await assert.rejects(fs.mkdir('/old'), { code: 'EBUSY' });
+    assert.equal(attempts, 1);
+    await assert.rejects(pending, { code: 'EBUSY' });
+    await fs.writeFile('/new/keep', 'after timeout');
+  } finally {
+    release.resolve();
+  }
+  await finished.promise;
+  assert.equal((await root.getDirectoryHandle('old')).kind, 'directory');
+  assert.equal((await meta.under('/.slicc-renames')).length, 1);
+  assert.equal(await fs.readFile('/new/keep'), 'after timeout');
+});
 
 test('an admitted peer cannot reuse the source while the coordinated copy is waiting for cleanup', async (t) => {
   const channel = crypto.randomUUID();
