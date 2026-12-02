@@ -885,10 +885,6 @@ export async function runWasmProcess(
 
         trackCloseOnExec(fs);
         pathOpensLinks(fs);
-        try {
-          fs.mkdirTree(init.cwd);
-          fs.chdir(init.cwd);
-        } catch {}
       },
     ],
     onRuntimeInitialized: () => ready(),

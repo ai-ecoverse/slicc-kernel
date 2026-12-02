@@ -39,6 +39,10 @@ for (const users of ['off', 'enforce']) {
       );
       const again = await run('mkdir /foo && rmdir /foo && test ! -e /foo', '/tmp');
       assert.equal(again.status, 0, again.stderr);
+      const recreated = await run(
+        'mkdir /e && cd /e && rmdir /e && test ! -d /e && mkdir /e && test -d /e'
+      );
+      assert.equal(recreated.status, 0, recreated.stderr);
       assert.equal((await run('mkdir /scratch-mount')).status, 0);
       await kernel.mount({ type: 'tmpfs', source: 'none', target: '/scratch-mount' });
       const busy = await kernel.run(['rmdir', '/scratch-mount']);
