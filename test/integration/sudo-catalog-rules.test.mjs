@@ -195,6 +195,35 @@ test('sudo anchors each search-list entry, including bare and empty entries, and
   assert.equal(asked.length, 2);
 });
 
+test('non-search defaults preserve proxy references and literal colons under sudo and in its children', async (t) => {
+  const { kernel, dir } = await envProbe(t, {
+    PNPM_SLICC_HTTP_PROXY: '${http_proxy}',
+    PNPM_SLICC_NO_PROXY: '${no_proxy}',
+    LABEL: 'a:b',
+    RESOURCE: 'data/a:b',
+  });
+  await kernel.writeFile(
+    `${dir}/print.mjs`,
+    `export default async ctx => {
+    const { PNPM_SLICC_HTTP_PROXY, PNPM_SLICC_NO_PROXY, LABEL, RESOURCE } = ctx.env;
+    await ctx.write(1, JSON.stringify([PNPM_SLICC_HTTP_PROXY, PNPM_SLICC_NO_PROXY, LABEL, RESOURCE]));
+  }`
+  );
+  await kernel.writeFile('/etc/sudoers.d/proxies', 'Defaults env_keep += "http_proxy no_proxy"\n', {
+    mode: 0o440,
+  });
+  const env = { http_proxy: 'http://proxy.example:3128', no_proxy: '::1,example.invalid' };
+  for (const name of ['pick', 'parent']) {
+    const result = await kernel.run(['sudo', '-u', 'cone', name], { ...as, env });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(
+      JSON.parse(result.stdout),
+      [env.http_proxy, env.no_proxy, 'a:b', `${dir}/data/a:b`],
+      name
+    );
+  }
+});
+
 test('sudo checks the actual interpolated catalog path before approval', async (t) => {
   const { kernel, dir, asked } = await envProbe(t, { PYTHONPATH: '${TERM}/data' });
   await kernel.writeFile(`${dir}/mutable/keep`, '');

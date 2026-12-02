@@ -18,9 +18,7 @@ const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 const SEARCH_PATH = /(?:PATH|_DIRS)$|^(?:PERL5LIB|PERLLIB|RUBYLIB)$/;
 
 export function pathDefault(key: string, value: string): boolean {
-  return (
-    SEARCH_PATH.test(key) || value.includes(':') || value.includes('/') || value.includes('${')
-  );
+  return SEARCH_PATH.test(key) || value.includes('/');
 }
 
 function expanded(value: string, seen: Env): string | undefined {
@@ -34,10 +32,10 @@ function expanded(value: string, seen: Env): string | undefined {
 }
 
 function partsOf(key: string, value: string, pkg: string): string[] {
-  if (value.split(/[:/]/).includes('..') || value.includes('\0')) throw new CatalogPathError();
-  const list = SEARCH_PATH.test(key) || value.includes(':');
-  if (!list && !value.includes('/')) return [];
+  const list = SEARCH_PATH.test(key);
   const parts = list ? value.split(':') : [value];
+  if (value.includes('\0') || parts.some((part) => part.split('/').includes('..')))
+    throw new CatalogPathError();
   return parts.map((part) => {
     if (part.startsWith('/')) return part;
     if (list && pkg.includes(':')) throw new CatalogPathError();
@@ -53,8 +51,7 @@ export function expandDefaults(
   for (const [key, entry] of Object.entries(defaults ?? {})) {
     const value = expanded(typeof entry === 'string' ? entry : entry.value, seen);
     if (value !== undefined)
-      env[key] =
-        typeof entry === 'string' ? value : partsOf(key, value, entry.pkg).join(':') || value;
+      env[key] = typeof entry === 'string' ? value : partsOf(key, value, entry.pkg).join(':');
   }
   return env;
 }
@@ -97,7 +94,7 @@ export async function planDefaults(
     const value = expanded(entry.value, seen);
     if (value === undefined) continue;
     const paths = partsOf(key, value, entry.pkg);
-    env[key] = paths.length ? paths.join(':') : value;
+    env[key] = paths.join(':');
     for (const path of paths) if (!present.has(path)) present.set(path, await exists(path));
     proof[key] = pathProof(entry, value, paths, present);
   }
