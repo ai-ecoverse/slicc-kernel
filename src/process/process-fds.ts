@@ -1903,11 +1903,11 @@ interface ChdirFs extends AccessFs {
 }
 
 function kernelChdir(Fs: ChdirFs): void {
-  const { chdir, lookupPath, ErrnoError } = Fs;
-  if (!chdir || !lookupPath || !ErrnoError) return;
+  const { chdir, ErrnoError } = Fs;
+  if (!chdir || !Fs.lookupPath || !ErrnoError) return;
   Fs.sliccChdirAt = chdir;
   Fs.chdir = (path: string) => {
-    const { node } = lookupPath.call(Fs, path, { follow: true });
+    const { node } = Fs.lookupPath!(path, { follow: true });
     const directory = Fs.isDir?.(node.mode) === true;
     const bridge = node.live && directory ? node.mount.opts.bridge : undefined;
     try {

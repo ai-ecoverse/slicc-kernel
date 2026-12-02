@@ -300,6 +300,30 @@ for (const blocking of ['sync', 'async']) {
   });
 }
 
+test(
+  'a forked glue shell can physically cd to the parent of its removed cwd (#2196)',
+  TIMEOUT,
+  async (t) => {
+    const kernel = await createNodeKernel({ emscripten: 'glue' });
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    const script = [
+      'set -e',
+      'mkdir -p /tmp/p/d && cd /tmp/p/d',
+      'rmdir /tmp/p/d',
+      '(cd -P .. && pwd -P && /bin/pwd)',
+      'mv /tmp/p /tmp/moved && mkdir -p /tmp/p/d',
+      '(cd -P .. && test . -ef /tmp/moved && /bin/pwd -P)',
+    ].join('\n');
+    const r = await kernel.run(['bash', '-c', script], { cwd: '/' });
+    assert.deepEqual(r, {
+      status: 0,
+      stdout: '/tmp/p\n/tmp/p\n/tmp/moved\n',
+      stderr: '',
+    });
+  }
+);
+
 const SHELL = (replace) =>
   [
     'rm -rf /t; mkdir -p /t/d && cd /t/d',
