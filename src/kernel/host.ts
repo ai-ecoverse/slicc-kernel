@@ -116,6 +116,7 @@ export interface SpawnWasmOptions {
   blocked?: BlockedMask;
   umask?: number;
   cred?: Cred;
+  dumpable?: boolean;
   owners?: boolean;
   links?: number;
   fresh?: (path: string, umask: number) => void;
@@ -203,7 +204,8 @@ export interface WasmProcessHandle {
   blockedSignals?(): BlockedMask;
   signalMasks?(): { ignored: number; caught: number };
   umask?(): number;
-  cred?(): Cred;
+  cred(): Cred;
+  dumpable(): boolean;
   writesBack(): boolean;
   times?(): CpuTimes | undefined;
   running?(): number;
@@ -507,11 +509,14 @@ function processInit(
   };
 }
 
-function inherited(opts: SpawnWasmOptions): { ignored?: number; umask?: number; cred?: Cred } {
+function inherited(
+  opts: SpawnWasmOptions
+): Pick<WasmProcessOptions, 'ignored' | 'umask' | 'cred' | 'dumpable'> {
   return {
     ...(opts.ignored ? { ignored: opts.ignored } : {}),
     ...(opts.umask !== undefined ? { umask: opts.umask } : {}),
     ...(opts.cred ? { cred: opts.cred } : {}),
+    ...(opts.dumpable === false && { dumpable: false }),
   };
 }
 
@@ -949,13 +954,17 @@ function processViews(
   process: WasmProcess,
   opts: SpawnWasmOptions,
   header: Int32Array
-): Pick<WasmProcessHandle, 'ignoredSignals' | 'blockedSignals' | 'signalMasks' | 'umask' | 'cred'> {
+): Pick<
+  WasmProcessHandle,
+  'ignoredSignals' | 'blockedSignals' | 'signalMasks' | 'umask' | 'cred' | 'dumpable'
+> {
   return {
     ignoredSignals: (fork) => process.inheritable(fork),
     blockedSignals: () => (opts.program.abi === 'wasi' ? loadBlocked(header) : [0, 0]),
     signalMasks: () => process.signalMasks(),
     umask: () => process.umask,
     cred: () => copyCred(process.cred),
+    dumpable: () => process.dumpable,
   };
 }
 

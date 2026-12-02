@@ -68,7 +68,7 @@ test('inserting different FSA media at the same root invalidates its old process
   assert.ok(first);
   await l.insert('/', memoryRoot(), source);
   l.processRoots.set(81, first);
-  t.mock.method(l, 'list', (viewer) => [{ pid: 81, tid: 81, ...l.procRoot(81, viewer, viewer) }]);
+  t.mock.method(l, 'list', () => [{ pid: 81, tid: 81, ...l.procRoot(81, true) }]);
   await assert.rejects(l.execFile('/proc/81/root/tool.wasm', '/', undefined, 81), {
     code: 'ENOENT',
   });

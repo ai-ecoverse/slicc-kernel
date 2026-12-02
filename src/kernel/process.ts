@@ -693,6 +693,7 @@ const HOSTS_ONLY = new Resolver({ routes: new Routes() });
 
 export interface WasmProcessOptions {
   atRoot?: AtRoot | undefined;
+  dumpable?: boolean;
   perCallNonblock?: boolean;
   ignored?: number;
 
@@ -861,6 +862,7 @@ export class WasmProcess {
   umask = DEFAULT_UMASK;
 
   cred: Cred;
+  dumpable: boolean;
 
   private execChild: number | undefined;
 
@@ -907,6 +909,7 @@ export class WasmProcess {
     this.inherited = options.ignored ?? 0;
     this.umask = options.umask ?? DEFAULT_UMASK;
     this.cred = copyCred(options.cred ?? ROOT);
+    this.dumpable = options.dumpable ?? true;
     this.children = new ChildTable(fds, options.spawner, options.forker);
     this.nodes = options.nodes ?? new VfsNodes(options.fs);
     if (!options.nodes) options.openFiles?.add(this.nodes);
@@ -3030,6 +3033,13 @@ export class WasmProcess {
     return { ok: true, kind: 'json', json: await (prepared ? prepared() : this.spawn(req)) };
   }
 
+  private setCred(change: CredChange): Cred {
+    const next = changeCred(this.cred, change);
+    if (next.euid !== this.cred.euid || next.egid !== this.cred.egid) this.dumpable = false;
+    this.cred = next;
+    return copyCred(next);
+  }
+
   private async procSyscall(
     req: Exclude<
       WasmSyscall,
@@ -3122,8 +3132,7 @@ export class WasmProcess {
       case 'proc-cred':
         return { ok: true, kind: 'json', json: copyCred(this.cred) };
       case 'proc-setcred':
-        this.cred = changeCred(this.cred, req.change);
-        return { ok: true, kind: 'json', json: copyCred(this.cred) };
+        return { ok: true, kind: 'json', json: this.setCred(req.change) };
       case 'dl-allowed':
         return {
           ok: true,
