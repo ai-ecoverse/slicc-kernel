@@ -1,4 +1,6 @@
-import { fsError } from '../fs/types.ts';
+import { type FsStat, fsError } from '../fs/types.ts';
+import { HeldIndex } from './held-index.ts';
+import type { DirectoryLocation } from './open-directory.ts';
 import type { HeldCwdInit } from './protocol.ts';
 
 export const CWD_SLOTS = 1024;
@@ -7,6 +9,7 @@ export const DIRECTORY_RETRIES = 40;
 export const UNTRACKED = CWD_SLOTS - 1;
 
 export interface HeldCwdReply {
+  path?: string;
   slot?: number;
   seen?: number;
   dead?: boolean;
@@ -25,6 +28,7 @@ interface Held {
   refs: number;
   dead: boolean;
   verified: number;
+  stat?: FsStat;
 }
 
 export type InodeOf = (path: string) => Promise<string | number | undefined>;
@@ -33,15 +37,27 @@ const under = (path: string, changed: string): boolean =>
   changed === '/' || path === changed || path.startsWith(`${changed}/`);
 
 export interface HeldDirectory {
-  meta: { dir: string };
+  meta: DirectoryLocation;
   id: string;
   current(): Promise<string>;
+  readonly snapshot?: FsStat | undefined;
 }
 
-export type TrackDirectory = (meta: { dir: string }) => () => void;
+export type ChangeDirectory = (path: string, directory?: HeldDirectory) => Promise<HeldCwdReply>;
+
+export type TrackDirectory = (
+  meta: DirectoryLocation,
+  remember?: (st: FsStat) => void,
+  id?: string
+) => () => void;
 
 function relocated(path: string, from: string, to: string): string {
   return under(path, from) ? to + path.slice(from.length) : path;
+}
+
+async function unchanged(before: FsStat, stat: (p: string) => Promise<FsStat>, path: string) {
+  const after = await stat(path).catch(() => undefined);
+  return after && before.ino === after.ino && before.dev === after.dev;
 }
 
 export class CwdTable {
@@ -49,13 +65,18 @@ export class CwdTable {
   private readonly view = new Int32Array(this.sab);
   private readonly held = new Map<number, Held>();
   private readonly free: number[] = [];
-  private readonly directories = new Set<{ dir: string }>();
+  private readonly directories = new HeldIndex<DirectoryLocation>();
+  private readonly slots = new HeldIndex<number>();
+  private readonly identities = new WeakMap<DirectoryLocation, string>();
+  private readonly snapshots = new WeakMap<DirectoryLocation, (st: FsStat) => void>();
+  private readonly changed: (path: string) => void;
   private next = 0;
   checks = 0;
   private readonly inodeOf: InodeOf;
 
-  constructor(inodeOf: InodeOf) {
+  constructor(inodeOf: InodeOf, changed: (path: string) => void = () => {}) {
     this.inodeOf = inodeOf;
+    this.changed = changed;
   }
 
   async hold(path: string): Promise<number> {
@@ -63,15 +84,17 @@ export class CwdTable {
     return this.holdKnown(path, ino);
   }
 
-  holdKnown(path: string, ino: Held['ino']): number {
+  holdKnown(path: string, ino: Held['ino'], dead = false, stat?: FsStat): number {
     const slot = this.free.pop() ?? (this.next < UNTRACKED ? this.next++ : UNTRACKED);
     if (slot === UNTRACKED) return slot;
+    if (!dead) this.slots.add(path, slot);
     this.held.set(slot, {
       path,
       ino,
       refs: 1,
-      dead: false,
+      dead,
       verified: Atomics.load(this.view, slot),
+      ...(stat && { stat }),
     });
     return slot;
   }
@@ -87,6 +110,7 @@ export class CwdTable {
     const held = slot === undefined ? undefined : this.held.get(slot);
     if (!held || --held.refs > 0) return;
     this.held.delete(slot as number);
+    this.slots.delete(held.path, slot as number);
     Atomics.add(this.view, slot as number, 1);
     this.free.push(slot as number);
   }
@@ -96,38 +120,103 @@ export class CwdTable {
     return held && !held.dead ? held.path : undefined;
   }
 
+  location(slot: number | undefined) {
+    return slot === undefined ? undefined : this.held.get(slot);
+  }
+
   stateOf(slot: number): { seen: number; dead: boolean } {
     const held = this.held.get(slot);
     return { seen: held?.verified ?? Atomics.load(this.view, slot), dead: held?.dead === true };
   }
 
   touched(paths: readonly string[], trees: readonly string[] = []): void {
-    if (this.held.size === 0) return;
-    for (const [slot, held] of this.held) {
-      if (held.dead) continue;
-      if (paths.some((p) => under(held.path, p)) || trees.some((t) => under(held.path, t))) {
-        Atomics.add(this.view, slot, 1);
-      }
-    }
+    const slots = new Set([...paths, ...trees].flatMap((p) => this.slots.under(p)));
+    for (const slot of slots) Atomics.add(this.view, slot, 1);
   }
 
   directoryPaths(): string[] {
-    return [...this.directories].map((meta) => meta.dir);
+    return this.directories.paths();
   }
 
-  trackDirectory(meta: { dir: string }): () => void {
-    this.directories.add(meta);
-    return () => void this.directories.delete(meta);
+  trackDirectory(
+    meta: DirectoryLocation,
+    remember?: (st: FsStat) => void,
+    id?: string
+  ): () => void {
+    this.directories.add(meta.dir, meta);
+    if (id !== undefined) this.identities.set(meta, id);
+    if (remember) this.snapshots.set(meta, remember);
+    return () => this.directories.delete(meta.dir, meta);
   }
 
   renamed(from: string, to: string): void {
-    for (const meta of this.directories) meta.dir = relocated(meta.dir, from, to);
-    for (const [slot, held] of this.held) {
-      const moved = relocated(held.path, from, to);
-      if (held.dead || moved === held.path) continue;
-      held.path = moved;
+    if (from === to) return;
+    for (const meta of this.directories.under(from)) {
+      this.directories.delete(meta.dir, meta);
+      meta.dir = relocated(meta.dir, from, to);
+      this.directories.add(meta.dir, meta);
+    }
+    for (const slot of this.slots.under(from)) {
+      const held = this.held.get(slot)!;
+      this.slots.delete(held.path, slot);
+      held.path = relocated(held.path, from, to);
+      this.slots.add(held.path, slot);
       Atomics.add(this.view, slot, 1);
     }
+  }
+
+  removed(path: string, st: FsStat): void {
+    const id = `${st.dev ?? 0}:${st.ino}`;
+    const saved = { ...st, nlink: 0 };
+    for (const m of this.directories.under(path)) {
+      if (m.dir !== path || this.identities.get(m) !== id) continue;
+      this.snapshots.get(m)?.(saved);
+      m.detached = true;
+      this.directories.delete(path, m);
+    }
+    for (const slot of this.slots.under(path)) {
+      const h = this.held.get(slot)!;
+      if (h.path !== path || h.ino !== id) continue;
+      h.stat = saved;
+      h.dead = true;
+      this.slots.delete(path, slot);
+      Atomics.add(this.view, slot, 1);
+    }
+    this.changed(path);
+  }
+
+  async retiring(path: string, stat: (p: string) => Promise<FsStat>, replacing = false) {
+    const dirs = this.directories.under(path);
+    const cwds = this.slots.under(path).map((slot) => [slot, this.held.get(slot)!] as const);
+    if (!dirs.length && !cwds.length) return undefined;
+    const before = replacing ? await stat(path).catch(() => undefined) : undefined;
+    const snapshots = new Map<string, FsStat>();
+    const paths = new Set([...dirs.map((m) => m.dir), ...cwds.map(([, h]) => h.path)]);
+    await Promise.all(
+      [...paths].map(async (p) => {
+        const st = await stat(p).catch(() => undefined);
+        if (st) snapshots.set(p, { ...st });
+      })
+    );
+    return async () => {
+      if (before?.ino !== undefined && (await unchanged(before, stat, path))) return;
+      for (const m of dirs) {
+        if (!under(m.dir, path)) continue;
+        const st = snapshots.get(m.dir);
+        if (st) this.snapshots.get(m)?.(st);
+        this.directories.delete(m.dir, m);
+        m.detached = true;
+      }
+      if (dirs.length) this.changed(path);
+      for (const [slot, h] of cwds) {
+        if (this.held.get(slot) !== h || !under(h.path, path)) continue;
+        const st = snapshots.get(h.path);
+        if (st) h.stat = st;
+        h.dead = true;
+        this.slots.delete(h.path, slot);
+        Atomics.add(this.view, slot, 1);
+      }
+    };
   }
 
   async check(slot: number): Promise<CwdAnswer> {
@@ -140,9 +229,10 @@ export class CwdTable {
       const ino = await this.inodeOf(held.path).catch(() => null);
       if (this.held.get(slot) !== held) throw fsError('EAGAIN', 'working directory changed');
       if (gen !== Atomics.load(this.view, slot)) continue;
-      held.dead = ino === null || (held.ino !== undefined && ino !== held.ino);
+      if (ino === null || (held.ino !== undefined && ino !== held.ino))
+        throw fsError('EAGAIN', 'working directory changed');
       held.verified = gen;
-      return held.dead ? { gen, alive: false } : { gen, alive: true, path: held.path };
+      return { gen, alive: true, path: held.path };
     }
     throw fsError('EAGAIN', 'working directory changed');
   }
@@ -213,7 +303,8 @@ export interface HeldOptions {
   cwdSlot?: number;
   cwdState?: { seen: number; dead: boolean };
   cwdCheck?: () => Promise<CwdAnswer>;
-  cwdChdir?: (path: string) => Promise<HeldCwdReply>;
+  cwdRoute?: () => { root: string; id: string } | null;
+  cwdChdir?: ChangeDirectory;
 }
 
 export function heldInit(o: HeldOptions): { held?: HeldCwdInit } {
@@ -224,11 +315,12 @@ export function heldInit(o: HeldOptions): { held?: HeldCwdInit } {
 
 export function heldHooks(
   o: HeldOptions
-): Pick<HeldOptions, 'cwdCheck' | 'cwdChdir' | 'trackDirectory'> {
+): Pick<HeldOptions, 'cwdCheck' | 'cwdChdir' | 'trackDirectory' | 'cwdRoute'> {
   if (!o.cwdCheck || !o.cwdChdir) return {};
   return {
     cwdCheck: o.cwdCheck,
     cwdChdir: o.cwdChdir,
+    ...(o.cwdRoute && { cwdRoute: o.cwdRoute }),
     ...(o.trackDirectory && { trackDirectory: o.trackDirectory }),
   };
 }

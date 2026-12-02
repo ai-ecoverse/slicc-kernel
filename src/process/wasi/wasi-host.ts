@@ -373,6 +373,12 @@ export class WasiHost {
     this.o = { ...o, kernel: { sys, call } };
     this.startCwd = o.cwd;
     this.fds = new WasiFds(this.o.kernel, o.fs);
+    this.fds.routedCwd = (p) => {
+      const e = this.routedEntries?.get(AT_FDCWD);
+      return e?.type === 'dir' && (p === '/proc/self/cwd' || p === `/proc/${this.o.pid}/cwd`)
+        ? e.path
+        : undefined;
+    };
     this.fds.descendAlias = (path, suffix, kind, follow) =>
       this.descendAlias(path, suffix, kind, follow);
     this.fds.magic = (rest) => this.magicPath(rest);
@@ -467,6 +473,10 @@ export class WasiHost {
 
   private nodeAt(dirfd: number, raw: string, follow: boolean): string | FdRef {
     const written = this.fds.written(dirfd, raw);
+    if (written === '.' && dirfd !== AT_FDCWD) {
+      const dir = this.fds.dir(dirfd);
+      if (dir.detached) return this.ref(dirfd, dir);
+    }
     return this.lookupNode(
       this.fds.resolve(dirfd, written, undefined, follow || slashed(raw)),
       written
@@ -479,7 +489,11 @@ export class WasiHost {
     const alias = this.fdAlias(path);
     if (alias) {
       const ref = this.aliasDir(alias.fd);
-      if (dot && this.o.fs.owners) this.o.fs.access?.(this.refPath(ref), X_OK, kind ?? 'eaccess');
+      if (dot && this.o.fs.owners) {
+        if (ref.entry.type === 'dir' && ref.entry.held)
+          this.o.kernel.call({ op: 'fd-search-dir', fd: ref.fd });
+        else this.o.fs.access?.(this.refPath(ref), X_OK, kind ?? 'eaccess');
+      }
       return ref;
     }
     if (this.pathFilestat(path, LOOKUP_SYMLINK_FOLLOW).filetype !== FILETYPE.DIRECTORY) {
@@ -505,7 +519,7 @@ export class WasiHost {
       : `${dir === AT_FDCWD ? this.workingDir() : this.fds.dir(dir).path}/${raw}`;
     const child = this.fds.aliasChild(at);
     const alias = this.fdAlias(child?.path ?? normalize(at));
-    if (!alias) return undefined;
+    if (!alias) return this.directRoute(dir, raw, at, entries);
     let e = entries.get(alias.fd);
     if (!e) {
       try {
@@ -516,10 +530,16 @@ export class WasiHost {
       entries.set(alias.fd, e);
     }
     if (e.type !== 'dir' || e.preopen !== undefined) return undefined;
-    const held = this.o.kernel.call({ op: 'fd-directory-route', fd: alias.fd }) as {
-      id: string;
-      root: string;
-    } | null;
+    if (e.detached) {
+      if (child) throw new WasiError('ENOENT');
+      return undefined;
+    }
+    const held = e.heldId
+      ? { id: e.heldId, root: e.path }
+      : (this.o.kernel.call({ op: 'fd-directory-route', fd: alias.fd }) as {
+          id: string;
+          root: string;
+        } | null);
     if (!held) return undefined;
     entries.set(alias.fd, { ...e, path: held.root });
     return {
@@ -527,6 +547,25 @@ export class WasiHost {
       ...held,
       path: child ? normalize(held.root + '/' + child.suffix) : held.root,
     };
+  }
+
+  private directRoute(
+    fd: number,
+    raw: string,
+    at: string,
+    entries: Map<number, WasiEntry>
+  ): DirectoryRoute | undefined {
+    const cwd = /^\/proc\/(self|[1-9]\d*)\/cwd(?:\/(.*))?$/.exec(at.replace(/\/{2,}/g, '/'));
+    if (cwd && (cwd[1] === 'self' || Number(cwd[1]) === this.o.pid)) {
+      const held = this.o.kernel.call({ op: 'cwd-route' }) as { root: string; id: string } | null;
+      if (!held) return undefined;
+      entries.set(AT_FDCWD, { type: 'dir', path: held.root });
+      return { fd: AT_FDCWD, ...held, path: normalize(held.root + '/' + (cwd[2] ?? '')) };
+    }
+    if (raw.startsWith('/') || fd === AT_FDCWD) return undefined;
+    const e = this.fds.dir(fd);
+    if (!e.heldId || e.detached) return undefined;
+    return { fd, id: e.heldId, root: e.path, path: normalize(e.path + '/' + raw) };
   }
 
   private withRoutes<T>(operands: readonly RouteOperand[], run: () => T): T {
@@ -626,7 +665,10 @@ export class WasiHost {
   }
 
   private refPath(ref: FdRef): string {
-    if (ref.entry.type === 'dir') return ref.entry.path;
+    if (ref.entry.type === 'dir') {
+      if (ref.entry.detached) throw new WasiError('ENOENT');
+      return ref.entry.path;
+    }
     if (ref.entry.type === 'file') return ref.entry.file.path;
     const path = this.refVfs(ref)?.path;
     if (path === undefined) throw new WasiError('EBADF');
@@ -656,7 +698,7 @@ export class WasiHost {
       if (alias) {
         const dir = this.enterAlias(alias.fd);
         try {
-          this.fds.chdir(dir.path);
+          this.fds.chdir(dir.path, dir.fd);
         } finally {
           if (dir.fd !== undefined) this.o.kernel.sys.close(dir.fd);
         }
@@ -944,6 +986,7 @@ export class WasiHost {
     const fdMode = (ref: FdRef): number => {
       const { fd, kind } = ref;
       if (ref.entry.type === 'device') return DEVICE_MODE;
+      if (ref.entry.type === 'dir' && ref.entry.detached) return modeOf(ref.entry.detached);
       if (kind === 'stream')
         return (
           S_IFIFO | ((this.o.kernel.call({ op: 'fd-info', fd }) as FdInfo).fifoStat?.mode ?? 0o600)
@@ -1070,8 +1113,17 @@ export class WasiHost {
     return wrap(this.routedImports(table, METADATA_PATHS));
   }
 
+  private kernelMetaFd(ref: FdRef): boolean {
+    return (
+      (ref.entry.type === 'dir' && ref.entry.held === true) ||
+      ref.kind === 'file' ||
+      this.serialFd(ref)
+    );
+  }
+
   private fdOwner(ref: FdRef): { uid?: number; gid?: number } | undefined {
     const { entry, fd } = ref;
+    if (entry.type === 'dir' && entry.detached) return entry.detached;
     const kind = ref.kind ?? 'file';
     if (entry.type === 'device' || kind === 'sealed' || kind === 'clipboard') return ROOT_IDS;
     const json = (req: Parameters<WasiHost['o']['kernel']['call']>[0]) => this.o.kernel.call(req);
@@ -1087,7 +1139,7 @@ export class WasiHost {
   }
 
   private fdChown(ref: FdRef, uid: number, gid: number): void {
-    if (ref.kind === 'file' || this.serialFd(ref)) {
+    if (this.kernelMetaFd(ref)) {
       if (!this.o.kernel.sys.fdChown) throw new WasiError('ENOSYS');
       return void this.o.kernel.sys.fdChown(ref.fd, idOf(uid), idOf(gid));
     }
@@ -1096,7 +1148,7 @@ export class WasiHost {
   }
 
   private fdChmod(ref: FdRef, mode: number): void {
-    if (ref.kind === 'file' || this.serialFd(ref)) {
+    if (this.kernelMetaFd(ref)) {
       if (!this.o.kernel.sys.fdChmod) throw new WasiError('ENOSYS');
       return void this.o.kernel.sys.fdChmod(ref.fd, mode & 0o7777);
     }
@@ -2008,7 +2060,7 @@ export class WasiHost {
   private refStat(ref: FdRef): Filestat {
     const { entry: e, fd, kind } = ref;
     const vfs = this.refVfs(ref);
-    if (e.type === 'dir') return filestatOf(e.path, this.o.fs.stat(e.path));
+    if (e.type === 'dir') return filestatOf(e.path, e.detached ?? this.o.fs.stat(e.path));
     if (e.type === 'file') return this.localFilestat(e.file);
     if (vfs?.times)
       return filestatOf(vfs.path ?? '', {
@@ -2225,7 +2277,7 @@ export class WasiHost {
     this.openFd(alias.fd);
     const e = this.fds.get(alias.fd);
     if (e.type === 'file') return e.file.path;
-    if (e.type === 'dir') return e.path;
+    if (e.type === 'dir') return e.detached ? `${e.path} (deleted)` : e.path;
     if (e.type === 'device') return `/dev/${e.device}`;
     const kind = e.type === 'kernel' ? this.fds.kind(alias.fd, e) : undefined;
     if (kind === 'file') {
@@ -2305,8 +2357,10 @@ export class WasiHost {
   private fdTimes(ref: FdRef, atim: bigint, mtim: bigint, flags: number): void {
     const e = ref.entry;
     if (e.type === 'file') e.file.flush();
-    if (e.type === 'file' || e.type === 'dir') this.setTimes(this.refPath(ref), atim, mtim, flags);
+    if (e.type === 'file' || (e.type === 'dir' && !e.held))
+      this.setTimes(this.refPath(ref), atim, mtim, flags);
     else if (
+      e.type === 'dir' ||
       e.type === 'device' ||
       ref.kind === 'file' ||
       ref.kind === 'tty' ||
@@ -2357,6 +2411,7 @@ export class WasiHost {
 
   private readdir(fd: number, buf: number, len: number, cookie: number, usedPtr: number): void {
     const dir = this.fds.dir(fd);
+    if (dir.detached) throw new WasiError('ENOENT');
     if (cookie === 0 || !dir.listing) {
       dir.listing = this.fds.goneCwd(dir) ? { names: [], stats: new Map() } : this.list(dir.path);
     }

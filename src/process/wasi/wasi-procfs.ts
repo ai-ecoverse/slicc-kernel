@@ -38,7 +38,14 @@ export interface ProcSource {
 
 type Node =
   | { kind: 'dir'; names: () => string[] }
-  | { kind: 'link'; target: string; denied?: boolean; id?: string }
+  | {
+      kind: 'link';
+      target: string;
+      denied?: boolean;
+      id?: string;
+      dead?: true;
+      stat?: SyncFsBridgeStat;
+    }
   | { kind: 'file'; content: () => string };
 
 const DIR_MODE = 0o40555;
@@ -114,14 +121,10 @@ export class ProcTree {
     if (rest.length > 0) return undefined;
     const ownFds = Number(top) === this.pid && this.source.fdList;
     if (leaf === 'fd' && ownFds) return { kind: 'dir', names: () => ownFds().map(String) };
-    if (leaf === undefined) {
-      const exe = () => (this.info(Number(top))?.exe === undefined ? [] : ['exe']);
-      return {
-        kind: 'dir',
-        names: () => [...PID_NAMES, ...exe(), ...(ownFds ? ['fd'] : []), 'task'],
-      };
-    }
+    if (leaf === undefined)
+      return { kind: 'dir', names: () => this.pidNames(Number(top), Boolean(ownFds)) };
     if (leaf === 'exe') return this.exe(Number(top));
+    if (leaf === 'cwd') return this.cwd(Number(top));
     if (!PID_NAMES.includes(leaf)) return undefined;
     return {
       kind: 'file',
@@ -132,6 +135,38 @@ export class ProcTree {
         return pidFile(leaf as (typeof PID_FILES)[number], info, listing.boot);
       },
     };
+  }
+
+  private pidNames(pid: number, fd: boolean): string[] {
+    const info = this.info(pid);
+    return [
+      ...PID_NAMES,
+      ...(info?.exe === undefined ? [] : ['exe']),
+      ...(info?.cwd ? ['cwd'] : []),
+      ...(fd ? ['fd'] : []),
+      'task',
+    ];
+  }
+
+  private cwd(pid: number): Node | undefined {
+    const info = this.info(pid);
+    const cwd = info?.cwd;
+    if (!cwd) return undefined;
+    if ('denied' in cwd || !mayTrace(this.ownInfo(), info))
+      return { kind: 'link', target: '/', denied: true };
+    return {
+      kind: 'link',
+      target: cwd.path,
+      ...(cwd.id && { id: cwd.id }),
+      ...(cwd.dead && { dead: true }),
+      ...(cwd.stat && { stat: cwd.stat }),
+    };
+  }
+
+  retired(path: string): SyncFsBridgeStat | undefined {
+    if (!path.endsWith('/cwd')) return undefined;
+    const node = this.node(this.parts(path, true));
+    return node?.kind === 'link' && node.dead ? node.stat : undefined;
   }
 
   private exe(pid: number): Node | undefined {
@@ -191,7 +226,8 @@ export class ProcTree {
     if (node.kind === 'dir') return undefined;
     if (node.kind === 'link') {
       if (node.denied) throw syncError('EACCES', path);
-      if (!node.target.startsWith('/')) return node.target;
+      if (node.dead) throw syncError('ENOENT', path);
+      if (node.id?.startsWith('dir:') || !node.target.startsWith('/')) return node.target;
     }
     throw syncError('ENOTDIR', path);
   }
@@ -236,12 +272,14 @@ export class ProcTree {
     const node = this.node(this.parts(path, true));
     if (node?.kind !== 'link' || !node.target.startsWith('/')) return undefined;
     if (node.denied) throw syncError('EACCES', path);
+    if (node.dead) throw syncError('ENOENT', path);
     return node.id === undefined ? { target: node.target } : { target: node.target, id: node.id };
   }
 
   linkTo(path: string): { target: string; id: string } | undefined {
     const node = this.node(this.parts(path, false));
-    if (node?.kind !== 'link' || node.id === undefined || node.denied) return undefined;
+    if (node?.kind !== 'link' || node.id === undefined || node.denied || node.dead)
+      return undefined;
     return { target: node.target, id: node.id };
   }
 
@@ -249,7 +287,7 @@ export class ProcTree {
     const node = this.find(path, false);
     if (node.kind !== 'link') throw syncError('EINVAL', path);
     if (node.denied) throw syncError('EACCES', path);
-    return node.target;
+    return node.dead ? `${node.target} (deleted)` : node.target;
   }
 
   exists(path: string): boolean {
@@ -424,6 +462,7 @@ function same(fs: SyncFsPosixBridge, path: string, id: string): boolean {
     if (GONE.has((err as { code?: string } | null)?.code ?? '')) return false;
     throw err;
   }
+  if (id.startsWith('dir:')) return st.isDirectory && id === `dir:${st.dev ?? 0}:${st.ino}`;
   if (id.startsWith('fid:')) return st.fid !== undefined && id.startsWith(`fid:${st.fid}:`);
   const now = fileIdentity(st.ino, st.mtimeMs);
   return now === undefined || now === id;
@@ -471,9 +510,14 @@ function routing(
     inner: (q: string) => R,
     own: () => R,
     follow = true,
-    outside?: (target: string) => R
+    outside?: (target: string) => R,
+    retired?: (st: SyncFsBridgeStat) => R
   ): R => {
     const proc = (q: string): R => {
+      if (retired) {
+        const st = tree.retired(q);
+        if (st) return retired(st);
+      }
       const target = outside ? current(fs, tree, q) : undefined;
       return target === undefined ? inner(q) : (outside as (t: string) => R)(target);
     };
@@ -531,7 +575,8 @@ export function procfsBridge<T extends SyncFsPosixBridge>(
         (q) => tree.stat(q),
         () => fs.stat(p),
         true,
-        (t) => ({ ...fs.stat(t), escape: t })
+        (t) => ({ ...fs.stat(t), escape: t }),
+        (st) => st
       ),
     lstat: (p: string) =>
       via(
@@ -547,7 +592,10 @@ export function procfsBridge<T extends SyncFsPosixBridge>(
         () => {
           const names = fs.readdir(p);
           return p === '/' && !names.includes('proc') ? [...names, 'proc'] : names;
-        }
+        },
+        true,
+        (t) => fs.readdir(t),
+        () => []
       ),
     exists: (p: string) => {
       if (inProc(p)) return tree.exists(p);
@@ -595,7 +643,10 @@ export function procfsBridge<T extends SyncFsPosixBridge>(
           const listed = fs.readdirStat(p);
           if (p !== '/' || listed.some(([name]) => name === 'proc')) return listed;
           return [...listed, ['proc', tree.stat('/proc')] as [string, SyncFsBridgeStat]];
-        }
+        },
+        true,
+        (t) => fs.readdirStat(t),
+        () => []
       ),
     rename: (from: string, to: string) =>
       readOnly(

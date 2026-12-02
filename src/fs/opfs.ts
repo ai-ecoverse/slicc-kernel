@@ -459,6 +459,13 @@ export class OpfsFs implements KernelFs {
         for (const path of [...c.paths, ...c.trees]) this.forget(path);
       });
       this.channel.onmessage = ({ data }) => {
+        const removed = removedDirectory(data);
+        if (removed) {
+          const path = removed.directoryPath!;
+          this.forget(path);
+          remote?.emit({ paths: [], trees: [path], removed });
+          return;
+        }
         const { paths, trees, outside } = noticeOf(data);
         for (const path of [...paths, ...trees]) this.forget(normalizePath(path));
         if (!outside) remote?.emit({ paths, trees });
@@ -1923,6 +1930,8 @@ export class OpfsFs implements KernelFs {
     }
     if (options.file && found.handle?.kind === 'directory') throw fsError('EISDIR', path);
     this.refuse(found.path, true);
+    const removed =
+      this.channel && found.handle?.kind === 'directory' ? await this.describe(found) : undefined;
     if (found.handle) {
       const [dir, name] = await this.parent(found.path);
       try {
@@ -1953,6 +1962,7 @@ export class OpfsFs implements KernelFs {
       [found.path],
       found.handle?.kind === 'directory' ? vacatedAt(found.path) : undefined
     );
+    if (removed) this.channel?.postMessage({ removed });
     this.touch(Date.now(), parentOf(found.path));
   }
 
@@ -2083,6 +2093,7 @@ export class OpfsFs implements KernelFs {
       });
       if (swap) await this.rm(destination, { recursive: true });
       if (second) await this.intend({ from: staged, to: destination, root, ...owned }, second);
+      if (targetStat?.isDirectory) this.channel?.postMessage({ removed: targetStat });
       await this.meta.move(source.path, destination, carry, left);
       this.movePending(source.path, destination);
       if (!moved) {
@@ -2910,6 +2921,20 @@ export class OpfsFs implements KernelFs {
     }
     return removed;
   }
+}
+
+function removedDirectory(data: unknown): FsStat | undefined {
+  const st = (data as { removed?: FsStat } | null)?.removed;
+  if (
+    st?.isDirectory === true &&
+    typeof st.directoryPath === 'string' &&
+    Number.isSafeInteger(st.ino) &&
+    st.mtime instanceof Date &&
+    st.atime instanceof Date &&
+    st.ctime instanceof Date
+  )
+    return st;
+  return undefined;
 }
 
 function movedOf(moved: unknown): { from: string; to: string } | undefined {

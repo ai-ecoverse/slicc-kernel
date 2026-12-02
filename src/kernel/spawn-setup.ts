@@ -135,6 +135,7 @@ export class SpawnLane {
       case 'fd-info':
       case 'fd-list':
       case 'fd-vfs-stat':
+      case 'fd-directory-state':
       case 'fd-search-dir':
       case 'fd-hold-dir':
       case 'fd-dev-nodes':

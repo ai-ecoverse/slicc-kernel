@@ -301,7 +301,13 @@ export class FsWatchers {
     watcher.notify(paths.length > WATCH_BATCH_LIMIT ? { overflow: true } : { paths });
   }
 
-  wrap(fs: KernelFs): KernelFs {
+  wrap(
+    fs: KernelFs,
+    retiring?: (
+      path: string,
+      replacing?: boolean
+    ) => Promise<(() => void | Promise<void>) | undefined>
+  ): KernelFs {
     const after =
       <A extends unknown[]>(
         run: (...args: A) => Promise<void>,
@@ -416,12 +422,17 @@ export class FsWatchers {
             () => false,
             () => true
           ));
-        return absent ? fs.rm(path, options) : removing(path, options);
+        if (absent) return fs.rm(path, options);
+        const retire = await retiring?.(path);
+        await removing(path, options);
+        await retire?.();
       }),
       rename: reshaping(async (from: string, to: string) => {
+        const retire = from === to ? undefined : await retiring?.(to, true);
         let done = false;
         try {
           await fs.rename(from, to);
+          await retire?.();
           done = true;
         } finally {
           this.report([from, to], done);

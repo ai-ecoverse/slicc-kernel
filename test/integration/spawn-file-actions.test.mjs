@@ -38,6 +38,11 @@ d = os.open('sub', os.O_RDONLY | os.O_DIRECTORY)
 f = os.open('parent.txt', os.O_RDONLY)
 hole = os.dup(f)
 os.close(hole)
+os.mkdir('removed')
+gone = os.open('removed', os.O_RDONLY | os.O_DIRECTORY)
+os.rmdir('removed')
+print('close removed dir:', spawn(b'/bin/true', (C,gone)), os.fstat(gone).st_nlink)
+os.close(gone)
 null_input = b"import os, stat; assert stat.S_ISCHR(os.fstat(0).st_mode) and os.read(0,1) == b''"
 print('null stdin:', spawn(b'/usr/bin/python3', (O,0,b'/dev/null',os.O_RDONLY,0), args=(b'-c', null_input)))
 print('parent stdin:', os.read(0,4).decode())
@@ -65,6 +70,7 @@ test('each WASIX spawn action sees the previous descriptor and cwd changes; a re
   assert.deepEqual(
     r.stdout.trim().split('\n'),
     [
+      'close removed dir: 0 0',
       'null stdin: 0',
       'parent stdin: kept',
       'closed dir: EBADF',
