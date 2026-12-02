@@ -1,28 +1,84 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import wabtInit from 'wabt';
 import { createNodeKernel } from '../../dist/node.js';
+import { OpfsFs } from '../../src/fs/opfs.ts';
+import { kernelFsHandlers } from '../../src/mount/fsa.ts';
 import { inProcessMount } from '../../src/mount/in-process.ts';
-import mockS3 from './fixtures/mock-s3/driver.mjs';
+import { memoryRoot } from '../../src/node/memory-root.ts';
 
-test('the mock S3 driver publishes empty exclusive creates and rejects a conflicting PUT', async () => {
-  let present = false;
-  const verbs = [];
-  const { handlers } = mockS3({
-    fetch: async (req) => {
-      verbs.push(req.method);
-      assert.deepEqual(req.headers, [['If-None-Match', '*']]);
-      const status = present ? 412 : 200;
-      present = true;
-      return { status, body: [] };
+async function probe(t, run, body) {
+  const kernel = await createNodeKernel();
+  t.after(() => kernel.terminate());
+  const wabt = await wabtInit();
+  const mod = wabt.parseWat(
+    'probe.wat',
+    '(module (import "probe" "run" (func $run)) (memory (export "memory") 1) (func (export "_start") (call $run)))'
+  );
+  await kernel.writeFile('/node_modules/probe/main.wasm', mod.toBinary({}).buffer);
+  mod.destroy();
+  await kernel.writeFile(
+    '/node_modules/probe/package.json',
+    JSON.stringify({
+      slicc: { abi: 'wasi', commands: { probe: { wasm: 'main.wasm', imports: 'host.mjs' } } },
+    })
+  );
+  await kernel.writeFile(
+    '/node_modules/probe/host.mjs',
+    `export function createImports(ctx){return {probe:{run(){const check=(want,op)=>{let got='ok';try{op();}catch(e){got=e.code;}if(got!==want)throw Error('expected '+want+', got '+got);};const create=p=>ctx.fs.create(p,0o600,true);const fifo=p=>ctx.fs.mkfifo(p,0o600);const copy=(s,d)=>ctx.fs.copy(s,d,0o600,true); ${body} }}}}`
+  );
+  const mount = async (name, handlers, options = {}) => {
+    await kernel.root.getDirectoryHandle(name, { create: true });
+    return kernel.mount(
+      inProcessMount({ type: 'test', source: 'none', target: '/' + name, options }, { handlers })
+    );
+  };
+  await run(mount, kernel);
+  const r = await kernel.run(['probe']);
+  assert.equal(r.status, 0, r.stderr);
+}
+
+test('existing names precede readonly and missing capabilities, even on drivers ignoring exclusive', async (t) => {
+  const opened = [];
+  const handlers = {
+    getattr: async (p) => {
+      if (p === '/') return { kind: 'directory', size: 0, mtime: 0 };
+      if (p === '/file') return { kind: 'file', size: 1, mtime: 0, mode: 0o640 };
+      throw Object.assign(Error('missing'), { code: 'ENOENT' });
     },
-  });
-  handlers.mount({ source: 'https://mock-s3.test/bucket' });
-  const flags = { create: true, write: true, exclusive: true, truncate: false };
-  const fh = await handlers.open('/leaf', flags);
-  assert.equal(present, true);
-  await handlers.release(fh);
-  await assert.rejects(handlers.open('/leaf', flags), { code: 'EEXIST' });
-  assert.deepEqual(verbs, ['PUT', 'PUT']);
+    readdir: async () => [],
+    open: async (p, f) => {
+      if (f.write) opened.push(p);
+      return 1;
+    },
+    read: async () => Uint8Array.of(1),
+    release: async () => {},
+  };
+  await probe(
+    t,
+    async (mount) => {
+      await mount('legacy', handlers);
+      await mount('ro', handlers, { ro: '' });
+    },
+    `check('EEXIST',()=>create('/legacy/file'));check('EEXIST',()=>fifo('/legacy/file'));check('EPERM',()=>fifo('/legacy/new'));check('EEXIST',()=>create('/ro/file'));check('EEXIST',()=>copy('/ro/file','/ro/file'));check('EROFS',()=>create('/ro/new'));`
+  );
+  assert.deepEqual(opened, []);
+});
+
+test('the FSA adapter creates exclusively or returns ENOTSUP without writing', async (t) => {
+  const fs = new OpfsFs(memoryRoot());
+  const unsupported = Object.create(fs);
+  unsupported.createExclusive = undefined;
+  await probe(
+    t,
+    async (mount) => {
+      await mount('fsa', kernelFsHandlers(fs));
+      await mount('unsupported', kernelFsHandlers(unsupported));
+    },
+    `check('ok',()=>create('/fsa/file'));check('EEXIST',()=>create('/fsa/file'));check('ENOTSUP',()=>create('/unsupported/new'));`
+  );
+  assert.equal(await fs.exists('/file'), true);
+  assert.equal(await fs.exists('/new'), false);
 });
 
 test('an exclusive create loses to a competing mount entry without changing it', {
