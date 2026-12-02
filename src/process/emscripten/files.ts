@@ -310,7 +310,7 @@ function accessFlags(ctx: EmContext, fd: number, e: WasiEntry): number {
   if (e.type === 'dir') return O_DIRECTORY | (e.pathOnly ? O_PATH : 0);
   if (e.type === 'file') {
     const acc = e.file.writable ? (e.file.readable ? O_RDWR : O_WRONLY) : 0;
-    return acc | (e.file.append ? O_APPEND : 0);
+    return acc | (e.file.append ? O_APPEND : 0) | (e.file.nonblock ? O_NONBLOCK : 0);
   }
   if (e.type === 'device')
     return e.access === 'read' ? 0 : e.access === 'write' ? O_WRONLY : O_RDWR;
@@ -431,7 +431,8 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
   if (flags & O_CREAT) refusedCreation(ctx, path);
   const alias = fdAlias(ctx, path);
   const target = alias !== undefined && alias > 2 ? `/dev/fd/${alias}` : path;
-  if (alias !== undefined && alias > 2) fds.get(alias);
+  const reopened = alias === undefined ? undefined : reopenAlias(ctx, alias, flags, mode);
+  if (reopened !== undefined) return reopened;
   if (procFdDir(ctx, path) || path === '/dev/fd') {
     if ((flags & O_ACCMODE) !== 0 || flags & (O_CREAT | O_TRUNC)) throw new EmError(EM.ISDIR);
     const fd = fds.preopenAt(path, '', (flags & O_PATH) !== 0);
@@ -456,6 +457,30 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
   dirAccess(ctx, fd, flags);
   if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
   return fd;
+}
+
+function reopenAlias(
+  ctx: EmContext,
+  alias: number,
+  flags: number,
+  mode: number
+): number | undefined {
+  const { fds } = ctx.host;
+  const src = fds.get(alias);
+  const linked =
+    src.type === 'file'
+      ? { path: src.file.path, orphan: src.file.buffer.isOrphan() }
+      : src.type === 'kernel' && fds.kind(alias, src) === 'file'
+        ? (ctx.call({ op: 'fd-vfs-stat', fd: alias }) as { path: string; orphan?: true })
+        : undefined;
+  if (!linked || inDev(linked.path) || fdAlias(ctx, linked.path) !== undefined) return undefined;
+  if (flags & O_EXCL && flags & O_CREAT) throw new EmError(EM.EXIST);
+  if (flags & O_NOFOLLOW) {
+    if (flags & O_PATH) return undefined;
+    throw new EmError(EM.LOOP);
+  }
+  if (linked.orphan) throw new EmError(EM.NOENT);
+  return openPath(ctx, linked.path, flags & ~O_CREAT, mode);
 }
 
 function openPathOnly(ctx: EmContext, path: string, flags: number): number {

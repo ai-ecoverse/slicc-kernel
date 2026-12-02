@@ -198,6 +198,7 @@ export interface ProcessSys {
       truncate?: boolean;
       create?: boolean;
       exclusive?: boolean;
+      existing?: boolean;
       directory?: boolean;
       created?: boolean;
       pin?: { version: string; size: number };
@@ -209,6 +210,7 @@ export interface ProcessSys {
   ): number;
 
   reopen?(fd: number, write: boolean): number | null;
+  fileName?(fd: number): { path: string; orphan?: true };
   seek(fd: number, offset: number, whence: number): number;
 
   flush(fd: number): void;
@@ -845,17 +847,32 @@ export class KernelStreams {
   fileStream(id: number, flags: number): ProcessStream {
     const dir = '/dev/slicc-fd';
     this.Fs.mkdirTree(dir);
-    return this.Fs.open(`${dir}/${id}`, flags | O_CREAT);
+    const stream = this.Fs.open(`${dir}/${id}`, O_CREAT);
+    stream.flags = flags;
+    return stream;
   }
 
   reopenFile(stream: ProcessStream, flags: number | string): ProcessStream | undefined {
     const kfd = stream.sliccKernelFd;
     if (!stream.sliccKernelFile || kfd === undefined) return undefined;
     const write = typeof flags === 'number' ? (flags & (3 | O_TRUNC)) !== 0 : flags !== 'r';
-    const fresh = this.call(() => this.sys.reopen?.(kfd, write));
-    if (fresh == null) return undefined;
+    const name = this.call(() => this.sys.fileName?.(kfd));
+    const numeric = typeof flags === 'number' ? flags : write ? 1 : 0;
+    const fresh = this.call(() =>
+      name && !name.orphan && !name.path.startsWith('/dev/')
+        ? this.sys.openVfs(name.path, numeric & ~O_CREAT, 0, {
+            existing: true,
+            truncate: !!(numeric & O_TRUNC),
+            directory: !!(numeric & O_DIRECTORY),
+          })
+        : this.sys.reopen?.(kfd, write)
+    );
+    if (fresh == null) {
+      if (name?.orphan) throw new this.Fs.ErrnoError(wasiErrno('ENOENT'));
+      return undefined;
+    }
     try {
-      const copy = this.fileStream(fresh, 0);
+      const copy = this.fileStream(fresh, numeric & ~(O_CREAT | O_EXCL | O_TRUNC));
       this.attachFile(copy, fresh);
       this.fstatFromKernel(copy, fresh);
       return copy;

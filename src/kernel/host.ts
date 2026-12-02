@@ -38,7 +38,7 @@ import { type CpuTimes, ProcessClocks } from './cpu-clock.ts';
 import { type Cred, copyCred } from './cred.ts';
 import type { DeviceNodes } from './devices.ts';
 import type { EmbedderBroker } from './embedder.ts';
-import { type FdTable, kernelFdKind, type OpenFile } from './fd-table.ts';
+import { type FdTable, kernelFdKind, type OpenFile, PATH_ONLY } from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
 import {
   type ChangeDirectory,
@@ -232,7 +232,7 @@ export function inheritedFds(fds: FdTable): InheritedFd[] {
     })
     .map((fd): InheritedFd => {
       const open = fds.get(fd);
-      const flags = fds.statusFlags(fd);
+      const flags = open.file.pathOnly ? PATH_ONLY : fds.statusFlags(fd);
       const kind =
         open.file instanceof KernelSocket || isDatagram(open.file)
           ? 'socket'

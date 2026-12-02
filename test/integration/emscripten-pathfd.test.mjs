@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { createNodeKernel } from '../../dist/node.js';
+import { setTestSyscallHook } from '../../dist/testing.js';
 import { HeldPaths } from '../../src/mount/mount-fs.ts';
 import { dispatchSyncFs } from '../../src/realm/sync-fs-dispatch.ts';
 import { mintSyncFsToken, revokeSyncFsToken } from '../../src/realm/sync-fs-token-registry.ts';
@@ -116,6 +117,72 @@ for (const [name, options] of MODES) {
     );
     assert.equal(run.status, 0, run.stderr);
     assert.equal(decoder.decode(await kernel.readFile('/home/cone/sample')), 'sample\n');
+  });
+
+  test(`descriptor round trips in ${name} mode`, { skip }, async (t) => {
+    const kernel = await boot(t, { ...options, ranged: true });
+    await kernel.writeFile('/home/cone/trips', new Uint8Array(4096), { mode: 0o666 });
+    const measure = async (kind, n) => {
+      let preads = 0;
+      setTestSyscallHook(({ op }) => {
+        if (op === 'fd-pread') preads++;
+      });
+      try {
+        const run = await asCone(kernel, ['pathfd', 'trips', kind, String(n)]);
+        assert.equal(run.status, 0, run.stderr + run.stdout);
+        assert.match(run.stdout, /^\d+\n$/);
+        return [Number(run.stdout), preads];
+      } finally {
+        setTestSyscallHook(undefined);
+      }
+    };
+    for (const kind of ['one', 'two', 'write', 'open']) {
+      const [base, zero] = await measure(kind, 0),
+        [fs, reads] = await measure(kind, 32);
+      console.log('trips:', name, kind, 'sync-fs', fs - base, 'fd-pread', reads - zero);
+      if (kind === 'open') assert.ok(fs - base <= 5 * 32, 'each open still owns its hold');
+      else {
+        assert.ok(fs - base <= 4, 'file I/O should be buffered');
+        assert.equal(reads - zero, 0);
+      }
+    }
+  });
+
+  test(`independent opens in ${name} mode retain their own rights and Linux status flags`, {
+    skip,
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    const run = await asCone(kernel, ['pathfd', 'contracts']);
+    assert.deepEqual(
+      lines(run),
+      [
+        'read-only',
+        'write-only',
+        'setfl access',
+        'clear setfl',
+        'getdents',
+        'fdatasync',
+        'futimens',
+        'poll',
+        'mixed poll',
+        'reopen',
+      ].map((row) => row + ' ok'),
+      run.stderr
+    );
+    assert.equal(run.status, 0);
+  });
+
+  test(`a spawned child in ${name} mode inherits O_PATH and sees the parent's unflushed bytes`, {
+    skip,
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    const run = await asCone(kernel, ['pathfd', 'spawn']);
+    assert.deepEqual(
+      lines(run),
+      ['exec flags ok', 'child bytes ok', 'child reopen ok', 'spawn ok'],
+      run.stderr
+    );
+    assert.equal(run.status, 0);
   });
 
   test(`a non-root Emscripten program in ${name} mode can open root's 0644 and 0600 files with O_PATH, gets EBADF reading and writing them, and leaves them unchanged`, {

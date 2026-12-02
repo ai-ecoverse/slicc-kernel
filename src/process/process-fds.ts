@@ -18,6 +18,8 @@ const F_DUPFD = 0;
 const F_GETFD = 1;
 const F_SETFD = 2;
 const F_GETFL = 3;
+const F_SETFL = 4;
+const MUTABLE_STATUS = 0o2000 | 0o4000;
 const F_DUPFD_CLOEXEC = 1030;
 
 type CloexecStream = Pick<ProcessStream, 'sliccCloexec'>;
@@ -65,6 +67,11 @@ export interface GlueSyscalls {
   accept4?: GlueSyscall;
 
   ioctl?: GlueSyscall;
+  fdatasync?: GlueSyscall;
+  getdents?: GlueSyscall;
+  poll?: GlueSyscall;
+  blockingPoll?: GlueSyscall;
+  finishPoll?: GlueSyscall;
 
   setitimer?: GlueSyscall;
 }
@@ -75,6 +82,7 @@ export interface CloexecDeps {
   heap(): Int32Array | undefined;
 
   pty?: PtyKernel;
+  finishPoll?: GlueSyscall;
 
   timer?: { arm(ms: number): void };
 
@@ -109,6 +117,15 @@ function pathFcntl(fcntl: GlueSyscall, deps: CloexecDeps): GlueSyscall {
     !PATH_FCNTL.has(cmd) && pathOnly(deps, fd) ? -EBADF : fcntl(fd, cmd, ...rest);
 }
 
+function setStatusFlags(deps: CloexecDeps, fd: number, varargs: number): number {
+  const stream = deps.fs()?.getStream(fd);
+  const arg = deps.heap()?.[varargs >> 2];
+  if (!stream) return -EBADF;
+  if (arg === undefined) return -wasiErrno('EINVAL');
+  stream.flags = (stream.flags & ~MUTABLE_STATUS) | (arg & MUTABLE_STATUS);
+  return 0;
+}
+
 function cloexecFcntl(fcntl: GlueSyscall, deps: CloexecDeps): GlueSyscall {
   const mark = marker(deps);
   return (fd, cmd, varargs) => {
@@ -121,6 +138,7 @@ function cloexecFcntl(fcntl: GlueSyscall, deps: CloexecDeps): GlueSyscall {
       const flags = fcntl(fd, cmd, varargs);
       return flags < 0 ? flags : flags & ~O_CLOEXEC;
     }
+    if (cmd === F_SETFL) return setStatusFlags(deps, fd, varargs);
     if (cmd !== F_GETFD && cmd !== F_SETFD) return fcntl(fd, cmd, varargs);
     const stream = deps.fs()?.getStream(fd);
     if (!stream) return -wasiErrno('EBADF');
@@ -169,7 +187,7 @@ function cloexecByFlag(syscall: GlueSyscall, flagArg: number, deps: CloexecDeps)
   };
 }
 
-type SyscallName = keyof GlueSyscalls;
+type SyscallName = Exclude<keyof GlueSyscalls, 'finishPoll'>;
 
 const IMPORT_NAMES: Readonly<Record<SyscallName, string>> = {
   fcntl: '__syscall_fcntl64',
@@ -178,6 +196,10 @@ const IMPORT_NAMES: Readonly<Record<SyscallName, string>> = {
   socket: '__syscall_socket',
   accept4: '__syscall_accept4',
   ioctl: '__syscall_ioctl',
+  fdatasync: '__syscall_fdatasync',
+  getdents: '__syscall_getdents64',
+  poll: '_poll_js',
+  blockingPoll: 'slicc_poll_js',
   setitimer: '_setitimer_js',
 };
 
@@ -197,8 +219,45 @@ function wrapperFactories(
     dup3: (f) => cloexecByFlag(quietTarget(f, deps), 2, deps),
     socket: (f) => cloexecByFlag(f, 1, deps),
     accept4: (f) => cloexecByFlag(f, 3, deps),
+    fdatasync: (f) => pathless(f, deps),
+    getdents: (f) => pathless(f, deps),
+    poll: (f) => checkedPoll(f, deps),
+    blockingPoll: (f) => checkedPoll(f, deps),
     ioctl: (f) =>
       pathless(pty ? ptyIoctl(f, { fs: deps.fs, heap: deps.heap, kernel: pty }) : f, deps),
+  };
+}
+
+function checkedPoll(original: GlueSyscall, deps: CloexecDeps): GlueSyscall {
+  return (ptr, n, timeout, ...rest) => {
+    const heap = deps.heap();
+    const fs = deps.fs();
+    if (!fs || !heap || (rest[0] && !deps.finishPoll)) return original(ptr, n, timeout, ...rest);
+    const view = new DataView(heap.buffer);
+    const invalid: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const at = ptr + 8 * i;
+      const fd = view.getInt32(at, true);
+      if (fd < 0) continue;
+      const stream = fs.getStream(fd);
+      if (!stream || stream.flags & O_PATH) invalid.push(i);
+    }
+    if (!invalid.length) return original(ptr, n, timeout, ...rest);
+    const saved = invalid.map((i) => view.getInt32(ptr + i * 8, true));
+    for (const i of invalid) view.setInt32(ptr + i * 8, -1, true);
+    try {
+      const ready = original(ptr, n, 0, 0, 0);
+      if (ready < 0) return ready;
+      for (const i of invalid) view.setInt16(ptr + i * 8 + 6, 0x20, true);
+      const count = ready + invalid.length;
+      if (!rest[0]) return count;
+      deps.finishPoll!(rest[0], rest[1], count);
+      return 0;
+    } finally {
+      invalid.forEach((i, k) => {
+        view.setInt32(ptr + i * 8, saved[k] as number, true);
+      });
+    }
   };
 }
 
@@ -226,7 +285,9 @@ export function wrapCloexecSyscalls(
   deps: CloexecDeps
 ): void {
   if (!glue) return;
-  const factories = wrapperFactories(deps);
+  const factories = wrapperFactories(
+    glue.finishPoll ? { ...deps, finishPoll: glue.finishPoll } : deps
+  );
   const seen = new Set<object>();
   for (const namespace of Object.values(imports)) {
     if (!namespace || typeof namespace !== 'object' || seen.has(namespace)) continue;
@@ -506,7 +567,9 @@ export function noFollowUtimes(
     'utimensat',
     { utimensat: glue },
     (utimensat) => (dirfd, path, times, flags) => {
-      const Fs = fs() as (UtimeFs & TouchFs) | undefined;
+      const api = fs();
+      if (!path && (api?.getStream(dirfd)?.flags ?? 0) & O_PATH) return -EBADF;
+      const Fs = api as (UtimeFs & TouchFs) | undefined;
       const on = touching(times, memory());
       const { utime, lookupPath, ErrnoError } = Fs ?? {};
       if (!Fs || !(flags & AT_SYMLINK_NOFOLLOW) || !utime || !lookupPath || !ErrnoError) {
@@ -948,6 +1011,26 @@ function linkStdio(Fs: ProcessFs): void {
   }
 }
 
+function reopenLive(
+  Fs: ProcessFs,
+  stream: ProcessStream,
+  path: string,
+  flags: number,
+  mode: number | undefined,
+  open: ProcessFs['open']
+): ProcessStream | undefined {
+  const node = stream.node as unknown as LiveFsNode;
+  if (stream.sliccKernelFile || !node.live || !Fs.isFile(node.mode)) return undefined;
+  if (flags & O_CREAT && flags & O_EXCL) throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+  if (flags & 0o400000) {
+    if (flags & O_PATH) return open(path, flags, mode);
+    throw new Fs.ErrnoError(wasiErrno('ELOOP'));
+  }
+  if (node.live.orphan || Fs.lookupPath?.(liveNodePath(node), { follow: true }).node !== node)
+    throw new Fs.ErrnoError(wasiErrno('ESTALE'));
+  return open(liveNodePath(node), flags & ~O_CREAT, mode);
+}
+
 export function useDevFd(
   Fs: ProcessFs,
   reopen?: (stream: ProcessStream, flags: number) => ProcessStream | undefined
@@ -976,6 +1059,17 @@ export function useDevFd(
     const fd = fdOf(path);
     if (fd === undefined) return open(path, flags, mode);
     const stream = target(fd);
+    if (typeof flags === 'number') {
+      const fresh = reopenLive(Fs, stream, path, flags, mode, open);
+      if (fresh) return fresh;
+    }
+    if (stream.sliccKernelFile && typeof flags === 'number') {
+      if (flags & O_CREAT && flags & O_EXCL) throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+      if (flags & 0o400000) {
+        if (flags & O_PATH) return open(path, flags, mode);
+        throw new Fs.ErrnoError(wasiErrno('ELOOP'));
+      }
+    }
     const copy = reopen?.(stream, flags) ?? Fs.dupStream(stream, -1);
     setCloseOnExec(copy, typeof flags === 'number' && (flags & O_CLOEXEC) !== 0);
     return copy;
