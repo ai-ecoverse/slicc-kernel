@@ -6,7 +6,7 @@ import {
   sealedReplyValid,
 } from './kernel/net/sealed-fetch.ts';
 import type { HeaderList, RealmTransportResponse as Response } from './kernel/net/transport.ts';
-import type { SealedHook, SealedRequest } from './kernel/sealed.ts';
+import { SEALED_ASK_TIMEOUT_MS, type SealedHook, type SealedRequest } from './kernel/sealed.ts';
 
 export interface SealedPort {
   postMessage(message: unknown, transfer?: Transferable[]): void;
@@ -295,14 +295,21 @@ export function sealedAsker(port: SealedPort): {
     const id = ++next;
     const waiting = Promise.withResolvers<object>();
     asks.set(id, waiting);
+    const forget = () => {
+      if (asks.delete(id)) waiting.reject(new Error('ask expired'));
+    };
+    const deadline = req.op === 'ask' ? setTimeout(forget, SEALED_ASK_TIMEOUT_MS) : undefined;
+    (deadline as { unref?: () => void } | undefined)?.unref?.();
     const abort = () => {
-      if (!asks.delete(id)) return;
       port.postMessage({ sealedAbort: { id, reason: signal.reason } });
-      waiting.reject(new Error(String(signal.reason)));
+      if (req.op !== 'ask' && asks.delete(id)) waiting.reject(new Error(String(signal.reason)));
     };
     signal.addEventListener('abort', abort, { once: true });
     port.postMessage({ sealedAsk: { id, req } });
-    return waiting.promise.finally(() => signal.removeEventListener('abort', abort));
+    return waiting.promise.finally(() => {
+      clearTimeout(deadline);
+      signal.removeEventListener('abort', abort);
+    });
   };
   const answer = ({ id, reply, error }: SealedReply) => {
     const waiting = asks.get(id);
@@ -332,9 +339,11 @@ export function sealedAnswerer(
     try {
       if (!hook) throw new Error('no vault is connected');
       const reply = await hook(req, { signal: control.signal });
-      port.postMessage({ sealedReply: { id, reply } });
+      if (req.op === 'ask' && control.signal.aborted)
+        port.postMessage({ sealedReply: { id, error: 'withdrawn' } });
+      else port.postMessage({ sealedReply: { id, reply } });
     } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
+      const error = req.op === 'ask' && control.signal.aborted ? 'withdrawn' : textOf(err);
       port.postMessage({ sealedReply: { id, error } });
     } finally {
       asked.delete(id);
