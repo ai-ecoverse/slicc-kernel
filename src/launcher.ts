@@ -160,6 +160,7 @@ import type { NetworkUplink } from './kernel/net/uplink.ts';
 import { PackageSwaps } from './kernel/package-swaps.ts';
 import {
   type BinfmtLine,
+  directoryIdentity,
   fileIdentity,
   type ProcessInfo,
   traceCredentials,
@@ -400,6 +401,7 @@ export interface PendingMedium {
 
 interface Removable {
   id: string;
+  handle?: MediumHandle;
   medium: Medium;
   served: ServedFilesystem;
 }
@@ -486,6 +488,7 @@ interface UserScopes {
 }
 
 interface Planned {
+  rootWalk?: ExecRootWalk | undefined;
   reads?: SudoReads;
   target: Target;
   args: string[];
@@ -555,6 +558,43 @@ interface WriterStack {
 
 function exeIdOf(exeId: string | undefined): { exeId?: string } {
   return exeId === undefined ? {} : { exeId };
+}
+
+type InitialProcess = () => ProcessInfo;
+
+function initialInfo(pid: number, cred: Cred, rootId: string | undefined): ProcessInfo {
+  return {
+    pid,
+    tid: pid,
+    ppid: INIT_PID,
+    pgid: pid,
+    sid: pid,
+    cred,
+    ...(rootId && { root: { id: rootId } }),
+    argv: [],
+    tty: null,
+    started: 0,
+    state: 'S',
+    memory: 0,
+  };
+}
+
+class ExecRootWalk {
+  private version: number | undefined;
+
+  readonly initial: InitialProcess | undefined;
+
+  constructor(initial?: InitialProcess) {
+    this.initial = initial;
+  }
+  hold(version: number): void {
+    this.check(version);
+    this.version = version;
+  }
+  check(version: number): void {
+    if (this.version !== undefined && this.version !== version)
+      throw fsError('ENOENT', '/proc root changed');
+  }
 }
 
 function describe(req: StartRequest, tty: string | null) {
@@ -669,6 +709,7 @@ interface StartRequest {
   cwdFrom?: number | undefined;
   directory?: ChildSpawnRequest['directory'];
   exactCwd?: true;
+  rootId?: string | undefined;
   cwdSlot?: number | undefined;
 }
 
@@ -1120,6 +1161,15 @@ export class Launcher {
   private readonly creds = new Map<number, () => Cred>();
   private readonly programs = new Map<number, string>();
   private readonly cwdPaths = new Map<number, string>();
+  private readonly processRoots = new Map<number, string>();
+  private rootIdentity: Promise<string | undefined> | undefined;
+
+  private heldRoot(): Promise<string | undefined> {
+    return (this.rootIdentity ??= this.base
+      .stat('/')
+      .then(directoryIdentity)
+      .catch(() => undefined));
+  }
   private readonly tags = new Map<number, readonly string[]>();
   private readonly sessions = new Map<number, EmbedderSession>();
   private readonly tagBases = new Map<number, number>();
@@ -2021,12 +2071,13 @@ export class Launcher {
     cwd: string,
     reader?: Readonly<Cred>,
     pid?: number,
+    rootWalk?: ExecRootWalk,
     relative?: () => void
   ): Promise<ExecFile | undefined> {
     const guard = reader && this.execGuard(reader, pid ?? 0);
     if (interp.includes('/') && !interp.startsWith('/')) relative?.();
     try {
-      return await this.execFile(interp, cwd, guard, pid);
+      return await this.execFile(interp, cwd, guard, pid, rootWalk);
     } catch (err) {
       const code = codeOf(err);
       if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
@@ -2044,6 +2095,7 @@ export class Launcher {
       argv0?: string | undefined;
       reads?: SudoReads | undefined;
       pid?: number | undefined;
+      rootWalk?: ExecRootWalk | undefined;
       relative?: (() => void) | undefined;
     },
     command: Command | undefined,
@@ -2062,7 +2114,14 @@ export class Launcher {
     if (!interp) return undefined;
     who.reads?.operandsFromEnd.set(passed.length - args.length, script);
     who.reads?.interpreters.push([script, ...words.words, String(words.kept.length)]);
-    const entry = await this.interpreterFile(interp, cwd, reader, who.pid, who.relative);
+    const entry = await this.interpreterFile(
+      interp,
+      cwd,
+      reader,
+      who.pid,
+      who.rootWalk,
+      who.relative
+    );
     if (!entry) return undefined;
     const { file: walked, parentHops } = entry;
     const found = await this.resolve(walked, interp, cwd, scope, who.reads, parentHops);
@@ -2076,7 +2135,7 @@ export class Launcher {
         walked,
         [interp, ...passed],
         cwd,
-        { scope, reader, reads: who.reads, pid: who.pid, relative: who.relative },
+        { ...who, argv0: undefined },
         next,
         depth + 1
       );
@@ -2123,7 +2182,9 @@ export class Launcher {
       reads,
       pid,
       parentHops,
+      rootWalk,
     }: {
+      rootWalk?: ExecRootWalk | undefined;
       parentHops?: number;
       argv0?: unknown;
       pid?: number | undefined;
@@ -2159,7 +2220,7 @@ export class Launcher {
     const examined = command || file === '' ? {} : { examined: this.fs.resolvePath(cwd, file) };
     const given = typeof argv0 === 'string' ? { argv0 } : {};
     if (!command && !file.startsWith('/')) relative?.();
-    const who = { scope, reader, reads, pid, relative, ...given };
+    const who = { scope, reader, reads, pid, rootWalk, relative, ...given };
     const script = await this.interpreted(file, argv, cwd, who, command);
     if (reads && script) await this.stampChain(reads, script);
     return { planned: script && { ...script, script: true }, ...examined };
@@ -2242,6 +2303,11 @@ export class Launcher {
     const refused = (err: unknown): never => {
       throw codeOf(err) === 'EACCES' ? new SpawnError('EACCES') : err;
     };
+    const rootWalk = new ExecRootWalk();
+    if (req.rootVersion !== undefined) {
+      rootWalk.hold(req.rootVersion);
+      rootWalk.check(this.mounts.rootVersion);
+    }
     let bound = false;
     const relative = () => {
       cwdBinding?.check();
@@ -2256,7 +2322,8 @@ export class Launcher {
       req.file,
       req.cwd,
       this.execGuard(cred, ppid),
-      ppid
+      ppid,
+      rootWalk
     ).catch(grant?.files ? lost : refused);
     const reads = prepared ?? (grant?.files && (await this.scriptReads(grant.files, cred, ppid)));
     if (grant?.asked && reads) {
@@ -2267,6 +2334,7 @@ export class Launcher {
     }
     const plan = await this.plan(file, req.argv, req.cwd, scope, {
       argv0: req.argv0,
+      rootWalk,
       parentHops,
       catalogOnly,
       relative,
@@ -2278,6 +2346,7 @@ export class Launcher {
     if (plan.planned)
       return {
         ...plan.planned,
+        rootWalk,
         ...(reads && { reads }),
         ...(bound && cwdBinding ? { cwdBinding } : {}),
       };
@@ -2313,20 +2382,28 @@ export class Launcher {
     return dac && { fs: this.fs, cred, pid, dac, tag, links: this.links.get(pid) };
   }
 
-  private async execFile(file: string, cwd: string, g?: Guard, pid?: number): Promise<ExecFile> {
-    if (!file.split('/').includes('..')) return { file, parentHops: 0 };
-    const budget = { hops: 0 };
+  private async execFile(
+    file: string,
+    cwd: string,
+    g?: Guard,
+    pid?: number,
+    rootWalk?: ExecRootWalk
+  ): Promise<ExecFile> {
+    if (!file.includes('/') || COMMAND.test(file)) return { file, parentHops: 0 };
     const path = file.startsWith('/') ? file : `${cwd}/${file}`;
     const slash = path.lastIndexOf('/');
-    const dir = await this.execDirectory(path.slice(0, slash), g, pid, budget);
-    return { file: joinName(dir, path.slice(slash + 1)), parentHops: budget.hops };
+    const walked = { hops: 0, proc: false };
+    const dir = await this.execDirectory(path.slice(0, slash), g, pid, walked, rootWalk);
+    if (!walked.proc && !file.split('/').includes('..')) return { file, parentHops: 0 };
+    return { file: joinName(dir, path.slice(slash + 1)), parentHops: walked.hops };
   }
 
   private async execDirectory(
     dir: string,
     g: Guard | undefined,
     pid?: number,
-    budget?: { hops: number }
+    budget?: { hops: number; proc?: boolean },
+    rootWalk?: ExecRootWalk
   ): Promise<string> {
     const shown = pid === undefined ? undefined : this.jobs.shown(pid);
     let sys: SysTree | undefined;
@@ -2334,6 +2411,7 @@ export class Launcher {
     let binfmts: BinfmtLine[] = [];
     await execDirLink(this.fs, '/', g);
     const visit = async (part: string) => {
+      rootWalk?.check(this.mounts.rootVersion);
       if (inSys(part)) return (sys ??= new SysTree(() => this.devices.list())).directoryLink(part);
       if (/^\/dev\/(?:fd$|(?:pts|serial)(?:\/|$)|tty(?:USB|ACM)\d+$)/.test(part))
         return execDevDirectory(
@@ -2342,26 +2420,45 @@ export class Launcher {
           () => this.ptys.numbers()
         );
       if (!inProc(part)) return execDirLink(this.fs, part, g);
-      if (shown && (part === `/proc/${shown}` || part === `/proc/${shown}/fd`)) return undefined;
-      const viewer = g?.cred ?? this.credOf(pid ?? 0);
+      if (budget) budget.proc = true;
+      const planning = rootWalk?.initial?.();
+      const self = planning?.pid ?? shown;
+      if (self && part === `/proc/${self}/fd`) return undefined;
+      const viewer = planning?.cred ?? g?.cred ?? this.credOf(pid ?? 0);
       if (part.startsWith('/proc/sys/fs/binfmt_misc/')) binfmts = await this.binfmtLines(viewer);
       proc ??= new ProcTree(
         {
-          procList: () => ({ boot: this.boot, processes: this.list(viewer) }),
+          procList: () => {
+            const processes = this.list(viewer);
+            if (planning) processes.push(planning);
+            return { boot: this.boot, processes };
+          },
           mountList: this.mounts.list.bind(this.mounts),
           binfmtList: () => binfmts,
         },
-        shown ?? 0
+        self ?? 0
       );
       const link = proc.directoryLink(part);
-      if (link?.startsWith('/')) {
-        const id = proc.linkTo(part)?.id;
-        const st = await this.fs.stat(link);
-        if (!st.isDirectory || id !== `dir:${st.dev ?? 0}:${st.ino}`) throw fsError('ENOENT', part);
-      }
+      if (link?.startsWith('/')) await this.holdProcDirectory(part, link, proc, rootWalk);
       return link;
     };
-    return walkDir(dir, visit, budget);
+    const result = await walkDir(dir, visit, budget);
+    rootWalk?.check(this.mounts.rootVersion);
+    return result;
+  }
+
+  private async holdProcDirectory(
+    part: string,
+    link: string,
+    proc: ProcTree,
+    rootWalk?: ExecRootWalk
+  ): Promise<void> {
+    const id = proc.linkTo(part)?.id;
+    const version = this.mounts.rootVersion;
+    const st = await this.fs.stat(link);
+    if (!id || id !== directoryIdentity(st) || version !== this.mounts.rootVersion)
+      throw fsError('ENOENT', part);
+    if (part.endsWith('/root')) rootWalk?.hold(version);
   }
 
   private async ticketFile(req: ChildSpawnRequest, fds: FdTable): Promise<string> {
@@ -2573,9 +2670,17 @@ export class Launcher {
     reads: SudoReads,
     pid?: number
   ): Promise<string[] | undefined> {
-    const { file, parentHops } = await this.execFile(asked, cwd, undefined, pid);
-    const { planned } = await this.plan(file, [file], cwd, '', { reads, pid, parentHops });
-    return planned && this.backingOf(planned, file, cwd);
+    const rootWalk = new ExecRootWalk();
+    const { file, parentHops } = await this.execFile(asked, cwd, undefined, pid, rootWalk);
+    const { planned } = await this.plan(file, [file], cwd, '', {
+      reads,
+      pid,
+      parentHops,
+      rootWalk,
+    });
+    const files = planned && (await this.backingOf(planned, file, cwd));
+    rootWalk.check(this.mounts.rootVersion);
+    return files;
   }
 
   private async backingOf(planned: Planned, file: string, cwd: string): Promise<string[]> {
@@ -2629,7 +2734,7 @@ export class Launcher {
     const verified = await this.integrity?.key(path, asked);
     if (verified !== undefined) return verified;
     const st = await this.base.stat(path);
-    return `${path}:${st.size}:${st.mtime.getTime()}`;
+    return `${path}:${st.dev ?? 0}:${st.size}:${st.mtime.getTime()}`;
   }
 
   private verified(path: string, caller: IntegrityCaller, fs = this.base): Promise<Uint8Array> {
@@ -2702,6 +2807,10 @@ export class Launcher {
   }
 
   private remounted(target: string): void {
+    if (target === '/') {
+      this.rootIdentity = undefined;
+      this.changes.flush();
+    }
     this.textBusy?.removed(target);
     this.watchers.reshaped();
   }
@@ -3021,6 +3130,7 @@ export class Launcher {
     await this.pnpmReady();
     let loaded: LoadedProgram;
     try {
+      asked.rootWalk?.check(this.mounts.rootVersion);
       loaded = await this.loadedUnder(asked, (planned) => this.loadPlanned(planned, req, seen));
     } catch (err) {
       await req.fds.closeAll();
@@ -3035,6 +3145,9 @@ export class Launcher {
         (req.directory
           ? this.cwds.holdKnown(req.directory.meta.dir, req.directory.id)
           : await this.cwds.hold(cwd));
+      const rootId =
+        req.rootId ??
+        (req.ppid === undefined ? await this.heldRoot() : this.processRoots.get(req.ppid));
       const handle = await this.admitted(
         program,
         req.fds,
@@ -3044,6 +3157,8 @@ export class Launcher {
             await planned.cwdBinding.verify();
             planned.cwdBinding.check();
           }
+          asked.rootWalk?.check(this.mounts.rootVersion);
+          planned.rootWalk?.check(this.mounts.rootVersion);
           return this.start({
             ...req,
             fds,
@@ -3059,6 +3174,7 @@ export class Launcher {
             args,
             env,
             cwdSlot,
+            rootId,
           });
         },
         req.ppid
@@ -3308,6 +3424,13 @@ export class Launcher {
       throw new SpawnError('ESRCH');
   }
 
+  private releaseLocations(pid: number): void {
+    this.cwds.release(this.cwdSlots.get(pid));
+    this.cwdSlots.delete(pid);
+    this.cwdPaths.delete(pid);
+    this.processRoots.delete(pid);
+  }
+
   private start(req: StartRequest): WasmProcessHandle {
     this.mayStart(req);
     this.sampling();
@@ -3353,6 +3476,7 @@ export class Launcher {
       ...(this.dac ? { dac: this.dac } : {}),
       program: req.program,
       changes: this.changes.sab,
+      atRoot: (version, run) => this.mounts.atRoot(version, run),
       hostname: this.hostname,
       ...this.heldFor(pid, cwdSlot),
       argv0: req.argv0,
@@ -3437,6 +3561,7 @@ export class Launcher {
     this.jobs.add(pid, req.ppid, (sig, info) => handle.signal(sig, info), terminal);
     if (req.exec && req.ppid !== undefined) this.jobs.exec(req.ppid, pid, true);
     this.startGroup(pid, req);
+    if (req.rootId) this.processRoots.set(pid, req.rootId);
     this.described.set(pid, describe(req, terminal?.name ?? null));
     this.traceStarted(pid, req);
     handle.onState((state) =>
@@ -3444,9 +3569,7 @@ export class Launcher {
     );
     void handle.exited.then(this.imageHeld(pid, req)).then((status) => {
       this.traceEnded(pid, handle, status);
-      this.cwds.release(this.cwdSlots.get(pid));
-      this.cwdSlots.delete(pid);
-      this.cwdPaths.delete(pid);
+      this.releaseLocations(pid);
       this.freshModules.forget(pid);
       const spent = handle.times?.();
       if (spent) this.spent.set(pid, spent);
@@ -3704,6 +3827,7 @@ export class Launcher {
         sid: member.sid,
         ...described,
         ...this.procCwd(member.pid, viewer, cred),
+        ...this.procRoot(member.pid, viewer, cred),
         started: (this.described.get(root.pid) ?? described).started,
         state: this.stateOf(member.pid),
         ...this.threadsOf(member.pid),
@@ -3928,6 +4052,20 @@ export class Launcher {
     setTimeout(() => {
       for (const resolve of waiting) resolve(true);
     }, 0);
+  }
+
+  private procRoot(
+    pid: number,
+    viewer: Readonly<Cred>,
+    cred: Readonly<Cred>
+  ): Pick<ProcessInfo, 'root'> {
+    const id = this.processRoots.get(pid);
+    if (!id) return {};
+    return {
+      root: traceCredentials(viewer, cred)
+        ? { id, version: this.mounts.rootVersion }
+        : { denied: true },
+    };
   }
 
   private procCwd(
@@ -4289,20 +4427,24 @@ export class Launcher {
       this.onMountPending?.({ target, source, ...(handle ? { handle } : {}) });
     const { port1, port2 } = this.ports();
     const medium = removableMedium((handle) => {
+      if (this.removable.get(target)?.medium !== medium) return;
+      this.mounts.replaceMedium(target, false);
       served.invalidate(true);
       ask(handle);
     });
     const served = serveFilesystem(port2, medium.handlers, FSA_CAPABILITIES);
     const id = source.slice('fsa:'.length);
-    this.removable.set(target, { id, medium, served });
+    const slot: Removable = { id, medium, served };
+    this.removable.set(target, slot);
     const stored = this.inserted.get(id) ?? (await this.media.get(id));
+    if (stored) slot.handle = stored;
     if (stored && (await granted(stored))) medium.insert(stored);
     else ask(stored);
     return {
       port: port1,
       present: () => medium.present(),
       dispose: () => {
-        this.removable.delete(target);
+        if (this.removable.get(target) === slot) this.removable.delete(target);
         port1.close();
         port2.close();
       },
@@ -4522,11 +4664,20 @@ export class Launcher {
       throw fsError('EINVAL', `${at} is no longer the drive ${source}`);
     }
     if (!(await granted(handle))) throw fsError('EACCES', `${at}: no permission for this folder`);
-    this.inserted.set(slot.id, handle);
-    await this.media.put(slot.id, handle);
-    slot.medium.insert(handle);
+    for (;;) {
+      const previous = slot.handle;
+      const same = previous === handle || (previous && (await previous.isSameEntry?.(handle)));
+      if (this.removable.get(at) !== slot) throw fsError('EINVAL', at);
+      if (previous !== slot.handle) continue;
+      this.mounts.replaceMedium(at, !same);
+      slot.handle = handle;
+      slot.medium.insert(handle);
+      this.inserted.set(slot.id, handle);
+      break;
+    }
     slot.served.invalidate(true);
     void this.unlinked.sweep(at);
+    await this.media.put(slot.id, handle);
   }
 
   async umount(target: string, detach = false): Promise<void> {
@@ -5048,8 +5199,7 @@ export class Launcher {
     await this.swaps.settled();
     this.resetCatalogs();
     const scope = account.uid === 0 ? '' : pnpmHomeOf(account, this.pnpmHome);
-    const start = dir ?? '/';
-    const cwd = await physicalPathAsync(this.base, start.startsWith('/') ? start : `/${start}`);
+    const cwd = await physicalPathAsync(this.base, '/' + (dir ?? ''));
     const guard = this.execGuard(credOf(account), 0, tag);
     await this.enterable(guard, cwd);
     if (!(await this.base.exists(cwd))) {
@@ -5060,7 +5210,12 @@ export class Launcher {
       await this.stackFor(tags, base).fs.mkdir(cwd, { recursive: true });
     }
     const asked = argv[0] ?? '';
-    const reserved = asked.split('/').includes('..') ? { pid: this.nextPid++ } : {};
+    const rootId = await this.heldRoot();
+    const reserved: { pid?: number; rootId?: string | undefined } = { rootId };
+    let planning: ProcessInfo | undefined;
+    const rootWalk = new ExecRootWalk(
+      () => (planning ??= initialInfo((reserved.pid ??= this.nextPid++), credOf(account), rootId))
+    );
     let entry: ExecFile;
     try {
       await checkSpelling(asked, {
@@ -5068,10 +5223,12 @@ export class Launcher {
           this.execDirectory(
             parent.startsWith('/') ? parent : `${cwd}/${parent}`,
             guard,
-            reserved.pid
+            reserved.pid,
+            undefined,
+            rootWalk
           ),
       });
-      entry = await this.execFile(asked, cwd, guard, reserved.pid);
+      entry = await this.execFile(asked, cwd, guard, reserved.pid, rootWalk);
     } catch (err) {
       const code = codeOf(err);
       if (code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'ENAMETOOLONG') throw err;
@@ -5090,9 +5247,11 @@ export class Launcher {
         reader: credOf(account),
         pid: reserved.pid,
         parentHops,
+        rootWalk,
       });
       await this.mayExec(credOf(account), { file, cwd, pid: 0, tag }, found);
-      return found.planned;
+      rootWalk.check(this.mounts.rootVersion);
+      return found.planned && { ...found.planned, rootWalk };
     };
     const planned = await plan();
     return { cwd, file, planned: planned && { ...planned, replan: plan }, reserved };

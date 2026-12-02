@@ -42,6 +42,7 @@ import {
   SyscallError,
   type TtyOwner,
 } from './kernel-streams.ts';
+import { ProcRootWalk } from './proc-root-walk.ts';
 import { createProcessKernel, inheritedSignals, type ProcessKernel } from './process-children.ts';
 import {
   devCreations,
@@ -868,7 +869,8 @@ export async function runWasmProcess(
   );
   const gated = signals.transport();
   let early = (): void => {};
-  const transport = credSyncTransport(gated, () => early(), init.cred);
+  const rootWalk = new ProcRootWalk(credSyncTransport(gated, () => early(), init.cred));
+  const transport = rootWalk.transport;
   const sys = kernelSys(transport);
   const encoder = new TextEncoder();
   const say = (fd: number) => (text: string) => sys.write(fd, encoder.encode(`${text}\n`));
@@ -915,7 +917,7 @@ export async function runWasmProcess(
             ppid: () => identify(transport, init).ppid,
             poll: () => void signals.interrupt(),
           });
-          return WebAssembly.instantiate(init.program.module, watchOutside(imports));
+          return WebAssembly.instantiate(init.program.module, watchedImports(imports, rootWalk));
         })
         .then((instance) => {
           memory = wasmMemory(instance, imports);
@@ -970,7 +972,7 @@ export async function runWasmProcess(
   atExit = () => streams.exiting();
   useMounts(running.FS, { ...init.env, HOSTNAME: initHostname(init) }, true);
   useZeroDevices(running.FS);
-  useProcfs(running.FS as unknown as ProcFs, sys, id.pid);
+  useProcfs(running.FS as unknown as ProcFs, sys, id.pid, undefined, rootWalk);
   if (init.fork) restoreForkedStreams(running.FS, streams, init.fork.streams ?? []);
   else {
     wireKernelStdio(running.FS, streams, sys);
@@ -1109,8 +1111,8 @@ const OUTSIDE: ReadonlySet<string> = new Set([
   'getentropy',
 ]);
 
-function watchOutside(imports: WebAssembly.Imports): WebAssembly.Imports {
-  for (const space of Object.values(imports)) {
+function watchedImports(imports: WebAssembly.Imports, rootWalk: ProcRootWalk): WebAssembly.Imports {
+  for (const [ns, space] of Object.entries(imports)) {
     for (const [name, value] of Object.entries(space)) {
       if (!OUTSIDE.has(name) || typeof value !== 'function') continue;
       const look = value as (...args: unknown[]) => unknown;
@@ -1119,6 +1121,7 @@ function watchOutside(imports: WebAssembly.Imports): WebAssembly.Imports {
         return look(...args);
       };
     }
+    imports[ns] = rootWalk.imports(space);
   }
   return imports;
 }

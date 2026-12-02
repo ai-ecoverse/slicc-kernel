@@ -57,8 +57,8 @@ export function ptsBridge<T extends SyncFsPosixBridge>(
     }),
     stat: (p: string) => statOf(p, () => fs.stat(p)),
     lstat: (p: string) => statOf(p, () => fs.lstat(p), false),
-    readlink: (p: string) =>
-      SERIAL_AREA.test(p) ? devSync(kernel, devReadlink(p)) : fs.readlink(p),
+    readlink: (p: string, follow) =>
+      SERIAL_AREA.test(p) ? devSync(kernel, devReadlink(p)) : fs.readlink(p, follow),
     exists: (p: string) => {
       if (p === PTS) return true;
       if (SERIAL_AREA.test(p)) {

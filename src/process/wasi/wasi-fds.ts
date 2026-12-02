@@ -1,6 +1,7 @@
 import { renameWait } from '../../fs/changes.ts';
 import { detachedInode, reopenError } from '../../fs/detached-inode.ts';
 import { heldDirectoryPath } from '../../fs/dev-removal.ts';
+import { MAX_LINKS } from '../../fs/limits.ts';
 import { linkedWatch } from '../../fs/ranged.ts';
 import { parentOf } from '../../fs/walk.ts';
 import type { Cred } from '../../kernel/cred.ts';
@@ -1050,29 +1051,36 @@ export class WasiFds {
   ) => string | undefined;
   magic?: (path: string) => boolean;
 
-  private joined(joined: string, kind: SearchKind | undefined, follow: boolean): string {
-    const cwd = joined.includes('/cwd/')
-      ? /^(.*?\/proc\/(?:self|[1-9]\d*)\/cwd)\/(.+)$/s.exec(joined)
-      : null;
-    if (cwd?.[1] && cwd[2]?.split('/').some((part) => part !== '' && part !== '.')) {
-      const parent = cwd[1].split('/').includes('..')
-        ? physical(this.fs, cwd[1], false, kind)
-        : normalize(cwd[1]);
-      const target = this.routedCwd?.(parent) ?? this.fs.escape?.(parent);
-      if (target) {
-        if (cwd[2].split('/').includes('..'))
-          return physicalFrom(
-            this.fs,
-            target.split('/').filter(Boolean),
-            cwd[2],
-            true,
-            kind,
-            this.magic,
-            follow ? 'create' : 'entry'
-          );
-        joined = `${target}/${cwd[2]}`;
-      }
-    }
+  private procSuffix(joined: string, kind: SearchKind | undefined, follow: boolean): string {
+    if (!joined.includes('/cwd/') && !joined.includes('/root/')) return joined;
+    const dir = /^(.*?\/proc\/(?:self|[1-9]\d*)\/(?:cwd|root))\/(.+)$/s.exec(joined);
+    const prefix = dir?.[1],
+      suffix = dir?.[2];
+    if (!prefix || !suffix?.split('/').some((p) => p && p !== '.')) return joined;
+    const budget = { hops: 0 };
+    const parent = prefix.split('/').includes('..')
+      ? physical(this.fs, prefix, false, kind, undefined, 'entry', budget)
+      : normalize(prefix);
+    const target = this.routedCwd?.(parent) ?? this.fs.escape?.(parent);
+    if (!target) return joined;
+    if (parent.endsWith('/root')) {
+      budget.hops += parent === '/proc/self/root' ? 2 : 1;
+      if (budget.hops > MAX_LINKS) throw new WasiError('ELOOP');
+    } else if (!suffix.split('/').includes('..')) return target + '/' + suffix;
+    return physicalFrom(
+      this.fs,
+      target.split('/').filter(Boolean),
+      suffix,
+      true,
+      kind,
+      this.magic,
+      follow ? 'create' : 'entry',
+      budget
+    );
+  }
+
+  private joined(path: string, kind: SearchKind | undefined, follow: boolean): string {
+    const joined = this.procSuffix(path, kind, follow);
     const child = this.aliasChild(joined, kind);
     if (child && this.descendAlias) {
       const resolved = this.descendAlias(child.path, child.suffix, kind, follow);

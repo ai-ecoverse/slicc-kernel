@@ -85,6 +85,7 @@ export class WasiExit extends Error {
 }
 
 export interface WasiHostOptions {
+  rootWalk?: import('../proc-root-walk.ts').ProcRootWalk | undefined;
   checkedLibraries?: boolean | 'secure' | undefined;
   args: readonly string[];
   env: Readonly<Record<string, string>>;

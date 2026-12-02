@@ -123,6 +123,7 @@ export class SpawnLane {
             path,
             flags,
             position,
+            ...(req.rootVersion !== undefined && { rootVersion: req.rootVersion }),
             ...(create ? { create } : {}),
             ...(exclusive ? { exclusive } : {}),
             ...(directory ? { directory } : {}),
@@ -159,6 +160,7 @@ export class SpawnLane {
       case 'fd-tty-owner':
       case 'pty-list':
       case 'proc-cred':
+      case 'root-check':
       case 'proc-list':
       case 'mount-list':
       case 'binfmt-list':

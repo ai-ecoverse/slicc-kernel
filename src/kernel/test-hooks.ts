@@ -1,6 +1,7 @@
 export interface TestSyscall {
   pid: number;
   op: string;
+  path?: string;
   onBlock(notify: () => void): void;
 }
 

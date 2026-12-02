@@ -575,11 +575,57 @@ interface WriteSession {
   truncated: boolean;
 }
 
+export type AtRoot = <T>(version: number, run: (release: () => void) => Promise<T>) => Promise<T>;
+
 export class MountTable {
   private readonly mounts = new Map<string, Mount>();
   private readonly sessions = new Map<string, WriteSession>();
   private readonly committing = new Map<string, { mount: Mount; done: Promise<void> }>();
   private devices = 0;
+  private rootGeneration = 0;
+  private rootUsers = 0;
+
+  async atRoot<T>(version: number, run: (release: () => void) => Promise<T>): Promise<T> {
+    if (version !== this.rootGeneration) throw errnoError('ENOENT', '/proc root changed');
+    this.rootUsers++;
+    let held = true;
+    const release = () => {
+      if (held) this.rootUsers--;
+      held = false;
+    };
+    try {
+      return await run(release);
+    } finally {
+      release();
+    }
+  }
+
+  private canReplace(target: string): void {
+    if (target === '/' && this.rootUsers) throw errnoError('EBUSY', target);
+  }
+
+  get rootVersion(): number {
+    return this.rootGeneration;
+  }
+
+  private reshaped(target: string): void {
+    if (target === '/') {
+      this.rootGeneration++;
+      this.deps.changed?.('/');
+    }
+    this.deps.reshaped?.(target);
+  }
+
+  replaceMedium(target: string, changeDevice = true): void {
+    const mount = this.mounts.get(target);
+    if (!mount) return;
+    if (changeDevice) {
+      this.canReplace(target);
+      mount.dev = 256 + ++this.devices;
+    }
+    this.forget(mount, target);
+    this.reshaped(target);
+  }
   private readonly pending = new Set<string>();
   private readonly notes = new Map<string, MountEntry>();
   private readonly system = new Set<string>();
@@ -709,6 +755,13 @@ export class MountTable {
       opened.dispose();
       throw err;
     }
+    try {
+      this.canReplace(target);
+    } catch (err) {
+      conn.close();
+      opened.dispose();
+      throw err;
+    }
     const caps = conn.capabilities;
     const mount: Mount = {
       type: spec.type,
@@ -729,7 +782,7 @@ export class MountTable {
     };
     mounted = mount;
     this.mounts.set(target, mount);
-    this.deps.reshaped?.(target);
+    this.reshaped(target);
     this.notes.delete(target);
     return this.list().find((m) => m.target === target) as MountEntry;
   }
@@ -744,10 +797,11 @@ export class MountTable {
     if (!mount && this.notes.delete(at)) return;
     if (!mount) throw errnoError('EINVAL', `${at} is not mounted`);
     if (!detach && this.deps.busy(at)) throw errnoError('EBUSY', `${at} has open files`);
+    this.canReplace(at);
     this.system.delete(at);
     this.notes.delete(at);
     this.mounts.delete(at);
-    this.deps.reshaped?.(at);
+    this.reshaped(at);
     const waits = [...this.sessions]
       .filter(([, s]) => s.mount === mount)
       .map(([real]) => this.commit(real));
