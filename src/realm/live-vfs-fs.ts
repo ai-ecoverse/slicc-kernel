@@ -1,5 +1,6 @@
 import { permits, X_OK } from '../fs/access.ts';
 import { type ChangeView, renameWait, SHARED_TTL_MS } from '../fs/changes.ts';
+import { detachedInode } from '../fs/detached-inode.ts';
 import { longParent, overName, overPath } from '../fs/limits.ts';
 import {
   linkedWatch,
@@ -27,6 +28,7 @@ import {
   scopedChild,
 } from './live-directory.ts';
 import {
+  checkDetachedAccess,
   DEPARTED_PARENT,
   type DirectoryRoute,
   HOLD_CREATED,
@@ -90,6 +92,7 @@ interface LiveNodeState {
 }
 
 export interface LiveFsNode {
+  sliccFollowLink?(): string;
   id: number;
   name: string;
   mode: number;
@@ -162,7 +165,7 @@ export interface LiveNodeOps {
 }
 
 export interface LiveStreamOps {
-  getattr?(stream: LiveFsStream): LiveAttr;
+  getattr(stream: LiveFsStream): LiveAttr;
   open(stream: LiveFsStream): void;
 
   dup(stream: LiveFsStream): void;
@@ -1018,11 +1021,29 @@ function attributes(
   };
 }
 
+export function checkLiveInode(
+  fs: LiveFsApi,
+  node: LiveFsNode,
+  op: 'open' | 'fchmod',
+  flags = 0
+): void {
+  try {
+    checkDetachedAccess(
+      node.mount.opts.bridge,
+      liveNodePath(node),
+      detachedInode({ ...node.live.stat, mode: node.mode }),
+      op,
+      flags,
+      () => fs.sliccCred
+    );
+  } catch (err) {
+    throw toErrno(fs, err);
+  }
+}
+
 function setattrDetached(h: LiveHelpers, node: LiveFsNode, attr: LiveSetAttr): void {
   if (attr.mode != null) {
-    const cred = h.Fs.sliccCred;
-    if (cred && cred.euid !== 0 && cred.euid !== node.live.stat?.uid)
-      throw new h.Fs.ErrnoError(wasiErrno('EPERM'));
+    checkLiveInode(h.Fs, node, 'fchmod');
     node.mode = (node.mode & ~PERM_MASK) | (attr.mode & PERM_MASK);
   }
   if (attr.size != null) h.truncate(node, attr.size);
@@ -1103,9 +1124,10 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       if (Fs.isDir(mode)) {
         call(() => bridge.mkdir(path, perm));
       } else if (Fs.isFile(mode)) {
+        const exclusive = opening.get(h.Fs);
         call(() =>
           bridge.create
-            ? bridge.create(path, perm, (opening.get(h.Fs) as number) > 0)
+            ? bridge.create(path, perm, exclusive !== undefined, exclusive)
             : bridge.writeFile(path, new Uint8Array(0))
         );
       } else if ((mode & S_IFMT) === S_IFIFO && bridge.mkfifo) {
@@ -1286,6 +1308,11 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
     }
   };
   return {
+    getattr(stream) {
+      const node = stream.node;
+      if (stream.flags & O_PATH && !node.live.orphan && Fs.isFile(node.mode)) flushNode(node);
+      return node.node_ops.getattr(node);
+    },
     open(stream) {
       if (!Fs.isFile(stream.node.mode)) return directory(stream);
       const s = stream.node.live;
@@ -1425,18 +1452,20 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
   };
 }
 
-const opening = new WeakMap<LiveFsApi, number>();
+const opening = new WeakMap<LiveFsApi, boolean | undefined>();
+const O_EXCL = 0o200;
 
-function countOpens(Fs: LiveFsApi): void {
+function trackOpenFlags(Fs: LiveFsApi): void {
   const { open } = Fs;
   if (typeof open !== 'function' || opening.has(Fs)) return;
-  opening.set(Fs, 0);
+  opening.set(Fs, undefined);
   Fs.open = function (this: unknown, ...args: unknown[]) {
-    opening.set(Fs, (opening.get(Fs) ?? 0) + 1);
+    const previous = opening.get(Fs);
+    opening.set(Fs, (Number(args[1]) & O_EXCL) !== 0);
     try {
       return open.apply(this, args);
     } finally {
-      opening.set(Fs, (opening.get(Fs) ?? 1) - 1);
+      opening.set(Fs, previous);
     }
   };
 }
@@ -1508,7 +1537,7 @@ export function createLiveVfsPlugin(Fs: LiveFsApi): LiveVfsPlugin {
   const mounts = new Set<LiveFsMount>();
   const ops: LiveOpsTables = {};
   const h = createHelpers(Fs, ops);
-  countOpens(Fs);
+  trackOpenFlags(Fs);
   const doTruncate = Fs.doTruncate?.bind(Fs);
   if (doTruncate) {
     Fs.doTruncate = (stream, node, size) => {
@@ -1880,12 +1909,6 @@ function guardRenames(Fs: LiveMountFsApi): void {
 
 const O_CREAT = 0o100;
 
-let createParentRefresh = 0;
-
-export function createParentRefreshCount(): number {
-  return createParentRefresh;
-}
-
 function aboveOf(path: string): string {
   const norm = path.replace(/\/+$/, '') || '/';
   if (norm === '/') return '/';
@@ -1907,7 +1930,7 @@ function absoluteCreatePath(Fs: LiveMountFsApi, path: string): string | undefine
 function refreshCreateParent(Fs: LiveMountFsApi, bridge: SyncFsPosixBridge, path: string): void {
   const abs = absoluteCreatePath(Fs, path);
   if (abs === undefined) return;
-  createParentRefresh++;
+  bridge.changes?.recordCreateParentRefresh();
   try {
     bridge.readdir(aboveOf(abs));
   } catch {}
@@ -2305,7 +2328,7 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
       if (!node) return { path: at.path().replace(/\/$/, '') + '/' + name };
       if (Fs.isLink(node.mode) && (!last || options.follow)) {
         if (++links > 40) return fail('ELOOP');
-        at.target(node.node_ops.readlink(node), parts);
+        at.target(node.sliccFollowLink?.() ?? node.node_ops.readlink(node), parts);
       } else at.child(name, node);
     }
     return { path: at.path(true), node: resolved(at.node(), path, opts, slash) };

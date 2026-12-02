@@ -188,6 +188,7 @@ export interface ProcessSys {
   pipe(): [number, number];
   poll(fd: number): PollState;
 
+  promoteDetached(req: import('../kernel/process.ts').DetachedGroup): number[];
   openVfs(
     path: string,
     flags: number,
@@ -234,11 +235,11 @@ export interface ProcessSys {
   size?(fd: number): number;
   fdStat?(fd: number): object | undefined;
   fifoStat?(fd: number): SyncFsBridgeStat | undefined;
-  fdChmod?(fd: number, mode: number): void;
+  fdChmod?(fd: number, mode: number, viaAlias?: true): void;
   fdChown?(fd: number, uid: number | undefined, gid: number | undefined): void;
   fdUtimes?(fd: number, atimeMs: number | null, mtimeMs: number | null, now: boolean): void;
 
-  openTty?(name?: string): number;
+  openTty?(name?: string, flags?: number): number;
   ttyNames?(): string[];
   ttyOwner?(name: string): TtyOwner | null;
 
@@ -250,8 +251,8 @@ export interface ProcessSys {
   devMeta?(path: string, change: DeviceMetaChange): void;
   winsize?(fd: number): [number, number];
 
-  openPty?(): number;
-  openPts?(n: number, noctty: boolean): number;
+  openPty?(flags?: number): number;
+  openPts?(n: number, noctty: boolean, flags?: number): number;
 
   ptyNumbers?(): number[];
 
@@ -814,8 +815,8 @@ export class KernelStreams {
         const { openPty, openPts } = this.sys as Required<Pick<ProcessSys, 'openPty' | 'openPts'>>;
         const opener = () =>
           n === undefined
-            ? openPty.call(this.sys)
-            : openPts.call(this.sys, Number(n), (stream.flags & O_NOCTTY) !== 0);
+            ? openPty.call(this.sys, stream.flags)
+            : openPts.call(this.sys, Number(n), (stream.flags & O_NOCTTY) !== 0, stream.flags);
         this.openNode(stream, path, opener, true);
       },
     });
@@ -998,7 +999,7 @@ export class KernelStreams {
       if (stream.path === '/dev/tty' && this.sys.openTty) {
         let kfd: number;
         try {
-          kfd = this.call(() => this.sys.openTty?.() as number);
+          kfd = this.call(() => this.sys.openTty?.(undefined, stream.flags) as number);
         } catch (e) {
           this.Fs.closeStream(stream.fd);
           throw e;
@@ -1009,7 +1010,7 @@ export class KernelStreams {
 
       let named: number | undefined;
       try {
-        named = stream.path ? this.openNamedTerminal(stream.path) : undefined;
+        named = stream.path ? this.openNamedTerminal(stream.path, stream.flags) : undefined;
       } catch (e) {
         this.Fs.closeStream(stream.fd);
         throw e;
@@ -1060,7 +1061,7 @@ export class KernelStreams {
     const { openPty, openPts } = this.sys;
     if (!openPty || !openPts) return undefined;
     const kfd = this.call(() =>
-      pts ? openPts(Number(pts[1]), (flags & O_NOCTTY) !== 0) : openPty()
+      pts ? openPts(Number(pts[1]), (flags & O_NOCTTY) !== 0, flags) : openPty(flags)
     ) as number;
     return this.vessel(open, kfd, { path, flags, mode }, true);
   }
@@ -1194,11 +1195,11 @@ export class KernelStreams {
     return analyzePath?.call(this.Fs, path).exists ?? true;
   }
 
-  private openNamedTerminal(path: string): number | undefined {
+  private openNamedTerminal(path: string, flags: number): number | undefined {
     const { openTty } = this.sys;
     if (!openTty) return undefined;
     try {
-      return openTty.call(this.sys, path);
+      return openTty.call(this.sys, path, flags);
     } catch (e) {
       if (e instanceof SyscallError && e.code === 'ENXIO') return undefined;
       return this.call(() => {

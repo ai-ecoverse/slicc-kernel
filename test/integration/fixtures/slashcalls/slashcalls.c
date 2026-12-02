@@ -43,6 +43,24 @@ static int directory_pairs(void) {
 
 int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "directory-pairs")) return directory_pairs();
+  if (argc == 2 && strcmp(argv[1], "proc-root") == 0) {
+    struct stat st;
+    if (stat("/proc/self/root", &st) || !S_ISDIR(st.st_mode)) return 1;
+    alarm(0);
+    int fd = open("/proc/self/root/walk-marker", O_RDONLY);
+    if (fd < 0) {
+      if (errno != ENOENT) return 2;
+      puts("gone");
+    } else {
+      char c;
+      if (read(fd, &c, 1) != 1 || close(fd)) return 3;
+      puts(c == 'a' ? "original" : "wrong file");
+    }
+    return 0;
+  }
+  if (argc == 4 && strcmp(argv[1], "rename-entry") == 0) {
+    return rename(argv[2], argv[3]) ? errno : 0;
+  }
   if (argc == 2 && !strcmp(argv[1], "removed-cwd")) {
     struct stat st;
     int fd = open("/tmp", O_RDONLY | O_DIRECTORY);

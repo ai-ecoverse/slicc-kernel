@@ -263,6 +263,39 @@ test('the Emscripten filesystem requests write access for a pathname resize even
   assert.deepEqual([...contents], [1]);
 });
 
+test('fchmod on a detached read-only inode still gives EROFS when users are off', async () => {
+  const fs = await glueFs();
+  let gone = false;
+  const stat = (path) => ({
+    isDirectory: path === '/work',
+    isFile: path !== '/work',
+    size: 3,
+    ino: 8,
+    mode: 0o644,
+    readonly: true,
+  });
+  const bridge = {
+    owners: false,
+    stat,
+    lstat: stat,
+    readFile: () => Uint8Array.of(1, 2, 3),
+    unlink: () => {
+      gone = true;
+    },
+    chmod: assert.fail,
+  };
+  fs.mkdir('/work');
+  fs.mount(createLiveVfsPlugin(fs), { root: '/work', bridge }, '/work');
+  const stream = fs.open('/work/value', 'r');
+  fs.unlink('/work/value');
+  assert.equal(gone, true);
+  assert.equal(stream.node.live.orphan, true);
+  const before = stream.node.mode;
+  assert.throws(() => fs.fchmod(stream.fd, 0o600), { errno: 69 });
+  assert.equal(stream.node.mode, before);
+  fs.close(stream);
+});
+
 for (const op of ['truncate', 'open with O_TRUNC']) {
   test(`a cached file is not resized after the backend replaces the name: ${op}`, async () => {
     const fs = await glueFs();

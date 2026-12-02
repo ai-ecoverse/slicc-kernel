@@ -4,6 +4,8 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { FdTable } from '../../src/kernel/fd-table.ts';
+import { WasmProcess } from '../../src/kernel/process.ts';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 const SECURE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
@@ -237,6 +239,100 @@ test('env_keep matches as sudo does: * wildcards, NAME=value patterns, no bash f
   await policy('Defaults env_keep += "LOGNAME"');
   const user = await coneEnv('');
   assert.deepEqual([user.USER, user.LOGNAME, user.HOME], ['cone', 'cone', '/root']);
+});
+
+test('env_keep preserves distinct USER and LOGNAME values when either name matches', async (t) => {
+  const { coneEnv, policy } = await boot(t);
+  for (const name of ['USER', 'LOGNAME']) {
+    await policy(`Defaults env_keep += "${name}"`);
+    const env = await coneEnv('USER=short LOGNAME=login');
+    assert.deepEqual([env.USER, env.LOGNAME], ['short', 'login']);
+  }
+});
+
+test('proc-sudo bounds arguments and environment together before approval, including entries env_keep would discard', async (t) => {
+  const { kernel, asked } = await boot(t, { approve: () => 'deny' });
+  const pkg = '/node_modules/env-budget';
+  await kernel.writeFile(
+    `${pkg}/package.json`,
+    JSON.stringify({ slicc: { commands: { 'env-budget': { abi: 'js', module: 'main.mjs' } } } })
+  );
+  await kernel.writeFile(
+    `${pkg}/main.mjs`,
+    `export default async function main(ctx) {
+    for (const name of Object.keys(ctx.env)) delete ctx.env[name];
+    const mode = ctx.argv[1];
+    const args = ['true'];
+    if (mode.startsWith('argc')) {
+      args.push(...Array(mode === 'argc' ? 4095 : 4096).fill(''));
+    } else if (mode.startsWith('count')) {
+      const count = mode === 'count' ? 4096 : 4097;
+      for (let i = 0; i < count; i++) ctx.env['V' + i] = '';
+    } else {
+      ctx.env.V = 'é'.repeat((1048576 - 8) / 2) + (mode === 'bytes' ? '' : 'x');
+    }
+    const answer = await ctx.sudo(args);
+    await ctx.write(1, JSON.stringify(answer));
+  }`
+  );
+  for (const [mode, expected] of [
+    ['count', 'EACCES'],
+    ['count-over', 'E2BIG'],
+    ['bytes', 'EACCES'],
+    ['bytes-over', 'E2BIG'],
+    ['argc', 'EACCES'],
+    ['argc-over', 'E2BIG'],
+  ]) {
+    const before = asked.length;
+    const r = await kernel.run(['env-budget', mode], { user: 'cone', cwd: '/home/cone' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(
+      JSON.parse(r.stdout),
+      {
+        errno: expected,
+        error:
+          expected === 'EACCES'
+            ? 'sudo: approval denied'
+            : mode === 'argc-over'
+              ? 'sudo: the submitted arguments are too large'
+              : 'sudo: the submitted environment is too large',
+      },
+      mode
+    );
+    assert.equal(asked.length - before, expected === 'E2BIG' ? 0 : 1, mode);
+  }
+});
+
+test('raw proc-sudo counts UTF-8 argument bytes and terminators, separate TERM, and discarded entries', async (t) => {
+  let calls = 0;
+  const proc = new WasmProcess(7, new FdTable(), {
+    sudo: async () => {
+      calls++;
+      return { done: true };
+    },
+  });
+  t.after(() => proc.exit());
+  const check = async (label, ok, args, env, term) => {
+    const before = calls;
+    const reply = await proc.syscall({ op: 'proc-sudo', cwd: '/', args, env, term });
+    assert.equal(reply.ok, true, label);
+    assert.equal(ok ? reply.json.done : reply.json.errno, ok ? true : 'E2BIG', label);
+    assert.equal(calls - before, ok ? 1 : 0, label);
+  };
+  const bytes = 1024 * 1024;
+  const word = 'é'.repeat(bytes / 2 - 1);
+  await check('two terminators exactly fit', true, [word, ''], {});
+  await check('one more terminator', false, [word, '', ''], {});
+  const almost = { V: 'x'.repeat(bytes - 3 - 7) };
+  await check('separate TERM fits', true, [], almost, 'v');
+  await check('separate TERM over', false, [], almost, 'vt');
+  await check('identical TERM counts once', true, [], { ...almost, TERM: 'v' }, 'v');
+  await check('different TERM counts again', false, [], { ...almost, TERM: 'v' }, 'x');
+  const many = Object.fromEntries(Array.from({ length: 4095 }, (_, i) => [`V${i}`, '']));
+  await check('non-string value counts', true, [], { ...many, invalid: false });
+  await check('non-string value over count', false, [], { ...many, ok: '', invalid: false });
+  await check('invalid name fits', true, [], { 'A=B': 'x'.repeat(bytes - 5) });
+  await check('invalid name over bytes', false, [], { 'A=B': 'x'.repeat(bytes - 4) });
 });
 
 test('sudo -l shows the env_keep entries that match the caller as sudo does, and visudo -c accepts and lists them', async (t) => {

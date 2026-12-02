@@ -1,4 +1,6 @@
 import type { ChangeView } from '../fs/changes.ts';
+import { type DetachedInode, detachedError } from '../fs/detached-inode.ts';
+import type { Cred } from '../kernel/cred.ts';
 export const SYNC_FS_OPS = [
   'read',
   'write',
@@ -78,6 +80,7 @@ export interface SyncFsRequest {
   op: SyncFsOp;
   path: string;
   accessPath?: string;
+  detached?: { inode: DetachedInode; op: 'open' | 'fchmod' };
   effective?: boolean;
   body?: Uint8Array;
   arg2?: string;
@@ -203,7 +206,7 @@ export interface SyncFsPosixBridge {
   unlink(path: string): void;
   rmdir(path: string): void;
   symlink(target: string, linkPath: string): void;
-  readlink(path: string): string;
+  readlink(path: string, follow?: boolean): string;
   escape?(path: string): string | undefined;
   chmod(path: string, mode: number): void;
   utimes(path: string, atimeMs: number, mtimeMs: number, now?: boolean): void;
@@ -224,9 +227,15 @@ export interface SyncFsPosixBridge {
     effective: boolean,
     nofollow: boolean
   ): boolean | string;
+  detachedAccess?(path: string, inode: DetachedInode, op: 'open' | 'fchmod', flags: number): void;
   resizeAccess?(path: string, handle: number): void;
   access?(path: string, mode: number, kind?: AccessKind, nofollow?: boolean): void;
-  create?(path: string, mode?: number, opening?: boolean): SyncFsCreated | undefined | void;
+  create?(
+    path: string,
+    mode?: number,
+    opening?: boolean,
+    exclusive?: boolean
+  ): SyncFsCreated | undefined | void;
   mkfifo?(path: string, mode: number): void;
   copy?(from: string, to: string, mode: number, exclusive: boolean): void;
   chown?(path: string, ...rest: ChownArgs): void;
@@ -268,6 +277,22 @@ export function withWriteHold<T>(
   } finally {
     fs.hold(path, false, true, handle);
   }
+}
+
+export function checkDetachedAccess(
+  fs: SyncFsPosixBridge,
+  path: string,
+  inode: DetachedInode,
+  op: 'open' | 'fchmod',
+  flags: number,
+  cred: () => Readonly<Cred> | undefined
+): void {
+  if (fs.owners && fs.detachedAccess) {
+    fs.detachedAccess(path, inode, op, flags);
+    return;
+  }
+  const error = detachedError(inode, flags, op, fs.owners ? cred() : undefined);
+  if (error) throw syncError(error, path);
 }
 
 export function syncError(code: string, label: string): Error & { code: string } {

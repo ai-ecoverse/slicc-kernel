@@ -57,6 +57,7 @@ export interface NewOwner extends Owner {
   socket?: boolean;
   fifo?: boolean;
   existing?: true;
+  plainCreate?: true;
 }
 
 export interface CopyOptions {
@@ -86,6 +87,7 @@ export interface Peers {
 
 export type DirectoryMatch = (path: string, id: string) => boolean;
 export type RenameCheck = (view: KernelFs) => Promise<void>;
+export type LinkSource = Pick<FsStat, 'ino' | 'dev' | 'uid' | 'gid' | 'mode'>;
 
 export interface KernelFs {
   resolvePath(base: string, path: string): string;
@@ -95,6 +97,7 @@ export interface KernelFs {
   writeFile(path: string, content: Uint8Array | string, owner?: NewOwner): Promise<void>;
   exists(path: string): Promise<boolean>;
   stat(path: string): Promise<FsStat>;
+  linkEntryStat?(path: string, follow: boolean): Promise<FsStat>;
   lstat(path: string): Promise<FsStat>;
   readdir(path: string): Promise<string[]>;
   readdirStat(path: string): Promise<Array<[string, FsStat | null]>>;
@@ -106,7 +109,7 @@ export interface KernelFs {
   rename(from: string, to: string): Promise<void>;
   checkedRename?(from: string, to: string, check: RenameCheck): Promise<void>;
   mayMatchDirectory?(paths: readonly string[], matches: DirectoryMatch): Promise<boolean>;
-  link(from: string, to: string, follow?: boolean): Promise<void>;
+  link(from: string, to: string, follow?: boolean, expected?: LinkSource): Promise<void>;
   links?(path: string): boolean;
   symlink(target: string, path: string, owner?: NewOwner): Promise<void>;
   readlink(path: string): Promise<string>;

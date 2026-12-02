@@ -1,6 +1,7 @@
 export const DRIVER_PROTOCOL: readonly [number, number] = [1, 4];
 
 export interface DriverCapabilities {
+  deferredCreate?: boolean;
   readonly?: boolean;
   symlinks?: boolean;
   links?: boolean;
@@ -32,6 +33,8 @@ export interface DriverAttr {
   gid?: number;
   readonly?: boolean;
 }
+
+export type DriverLinkSource = Pick<DriverAttr, 'ino' | 'mode' | 'uid' | 'gid' | 'kind'>;
 
 export interface DriverOwner {
   uid?: number;
@@ -66,6 +69,7 @@ export type DriverCall =
       create: boolean;
       truncate: boolean;
       exclusive: boolean;
+      newEntry?: true;
       ifMatch?: string;
     } & DriverOwner)
   | { op: 'read'; fh: number; offset: number; size: number }
@@ -75,7 +79,7 @@ export type DriverCall =
   | { op: 'rmdir'; path: string }
   | { op: 'unlink'; path: string }
   | { op: 'rename'; from: string; to: string }
-  | { op: 'link'; from: string; to: string }
+  | { op: 'link'; from: string; to: string; expected?: DriverLinkSource }
   | ({ op: 'symlink'; target: string; path: string } & DriverOwner)
   | ({ op: 'mkfifo'; path: string } & DriverOwner)
   | { op: 'readlink'; path: string }

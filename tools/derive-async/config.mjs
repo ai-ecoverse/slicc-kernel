@@ -30,6 +30,7 @@ export const config = {
     { lib: 'WebAssembly.Instance', argument: 1, with: 'suspendingImports' },
   ],
   overrides: {
-    'src/process/wasi/wasm-reentry.ts': "export { reentered } from '../../async/jspi.ts';\n",
+    'src/process/wasi/wasm-reentry.ts':
+      "export { maySuspend, reentered } from '../../async/jspi.ts';\n",
   },
 };

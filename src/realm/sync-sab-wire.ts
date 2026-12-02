@@ -98,7 +98,9 @@ export const SYNC_SAB_REQ_MSG = 'sync-sab-req';
 
 export const SYNC_SAB_NEXT_MSG = 'sync-sab-next';
 
-export type SyncSabRequestBody = Omit<SyncFsRequest, 'token'> | WasmSyscall | SpawnSetupCall;
+export type SyncSabRequestBody = (Omit<SyncFsRequest, 'token'> | WasmSyscall | SpawnSetupCall) & {
+  rootVersion?: number;
+};
 
 export const CALL_ABORT: unique symbol = Symbol('slicc-call-abort');
 

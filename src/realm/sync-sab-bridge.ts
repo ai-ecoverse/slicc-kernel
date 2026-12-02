@@ -282,7 +282,7 @@ interface BridgeOptions {
 }
 
 function routed(req: FsRequest, opts: BridgeOptions): FsRequest {
-  if (req.handle !== undefined) return req;
+  if (req.handle !== undefined || req.detached) return req;
   return {
     ...req,
     ...(opts.directory && { directory: opts.directory }),
@@ -310,8 +310,11 @@ function directoryViews(
 function accessMethods(
   run: (req: FsRequest, label: string) => unknown,
   json: (req: FsRequest, label: string) => unknown
-): Pick<SyncFsPosixBridge, 'checkPath' | 'access'> {
+): Pick<SyncFsPosixBridge, 'checkPath' | 'access' | 'detachedAccess'> {
   return {
+    detachedAccess: (path, inode, op, flags) => {
+      run({ op: 'access', path, detached: { inode, op }, mode: flags }, path);
+    },
     checkPath: (raw, dir, mode, effective, nofollow) => {
       const reply = json(
         { op: 'access', path: dir, accessPath: raw, mode, effective, nofollow },
@@ -471,9 +474,9 @@ export function createSyncFsSabBridge(
     copy: (from, to, mode, exclusive) => {
       run({ op: 'copy', path: from, arg2: to, mode, ...(exclusive ? { exclusive } : {}) }, to);
     },
-    create: (path, mode, opening) => {
+    create: (path, mode, opening, exclusive = true) => {
       const flags = { ...(mode !== undefined ? { mode } : {}), ...(opening ? { opening } : {}) };
-      const r = run({ op: 'create', path, ...flags, identity: true }, path);
+      const r = run({ op: 'create', path, ...flags, exclusive, identity: true }, path);
       if (!r.ok || r.kind !== 'json') return undefined;
       const st = parseSyncFsStat(r.json);
       if (!st) return undefined;

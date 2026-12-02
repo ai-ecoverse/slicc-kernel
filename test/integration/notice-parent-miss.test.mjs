@@ -8,8 +8,12 @@ import { setTestSyscallHook } from '../../dist/testing.js';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { parentMissOperation } from './notice-parent-probe.mjs';
 
-for (const op of ['link', 'rename']) {
-  test(`the OPFS destination parent of os.${op} is rechecked while its negative cache entry is still fresh (#1786)`, async (t) => {
+for (const [op, cross] of [
+  ['link', false],
+  ['rename', false],
+  ['link', true],
+]) {
+  test(`the OPFS destination parent of os.${op} is rechecked while its negative cache entry is still fresh (#1786)${cross ? ' across mounts' : ''}`, async (t) => {
     const root = memoryRoot(),
       peer = new OpfsFs(root);
     const kernel = await createNodeKernel({ root, users: 'enforce' });
@@ -26,6 +30,11 @@ for (const op of ['link', 'rename']) {
       );
     }
     await kernel.writeFile('/work/src', 'kept\n');
+    if (cross) {
+      await peer.mkdir('/mnt/source', { recursive: true });
+      await kernel.mount({ type: 'tmpfs', source: 'tmpfs', target: '/mnt/source' });
+      await kernel.writeFile('/mnt/source/file', 'kept\n');
+    }
     let pid,
       made = false;
     t.mock.method(performance, 'now', () => 1234);
@@ -37,7 +46,7 @@ for (const op of ['link', 'rename']) {
     t.after(() => setTestSyscallHook(undefined));
     const lines = [
       'import os,errno',
-      "src='src'",
+      cross ? "src='/mnt/source/file'" : "src='src'",
       "parent='parent'",
       "fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY)",
       'os.stat(src)',
@@ -56,7 +65,12 @@ for (const op of ['link', 'rename']) {
     assert.equal(made, true);
     assert.deepEqual(result, {
       status: 0,
-      stdout: op === 'rename' ? 'result ENOENT ok\n' : 'result ENOENT EPERM\n',
+      stdout:
+        op === 'rename'
+          ? 'result ENOENT ok\n'
+          : cross
+            ? 'result ENOENT EXDEV\n'
+            : 'result ENOENT EPERM\n',
       stderr: '',
     });
     const renamed = op === 'rename';

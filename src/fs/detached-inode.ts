@@ -22,6 +22,17 @@ export function reopenAccess(flags: number): number {
   return (access === 1 ? 0 : R_OK) | (access !== 0 || flags & 0o1000 ? W_OK : 0);
 }
 
+export function detachedError(
+  inode: DetachedInode,
+  flags: number,
+  op: 'open' | 'fchmod',
+  cred?: Readonly<Cred>
+) {
+  if (op === 'open') return reopenError(inode, flags, cred);
+  if (inode.readonly) return 'EROFS';
+  if (cred && cred.euid !== 0 && cred.euid !== inode.uid) return 'EPERM';
+}
+
 export function reopenError(inode: DetachedInode, flags: number, cred?: Readonly<Cred>) {
   const want = reopenAccess(flags);
   if (want & W_OK && inode.readonly) return 'EROFS';

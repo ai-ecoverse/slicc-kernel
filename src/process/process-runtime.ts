@@ -44,6 +44,7 @@ import {
   SyscallError,
   type TtyOwner,
 } from './kernel-streams.ts';
+import { ProcRootWalk } from './proc-root-walk.ts';
 import { createProcessKernel, inheritedSignals, type ProcessKernel } from './process-children.ts';
 import {
   devCreations,
@@ -215,6 +216,9 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     poll(fd) {
       return json(call({ op: 'fd-poll', fd }, `fd-poll ${fd}`)) as PollState;
     },
+    promoteDetached(req) {
+      return json(call(req, 'fd-detached-group')) as number[];
+    },
     openVfs(path, flags, position, opts) {
       return json(
         call(
@@ -276,8 +280,8 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     fdStat(fd) {
       return heldAttrs(json(call({ op: 'fd-vfs-stat', fd, full: true }, `fd-vfs-stat ${fd}`)));
     },
-    fdChmod(fd, mode) {
-      call({ op: 'fd-chmod', fd, mode }, `fd-chmod ${fd}`);
+    fdChmod(fd, mode, viaAlias) {
+      call({ op: 'fd-chmod', fd, mode, ...(viaAlias && { viaAlias }) }, `fd-chmod ${fd}`);
     },
     fdChown(fd, uid, gid) {
       const ids = { ...(uid !== undefined ? { uid } : {}), ...(gid !== undefined ? { gid } : {}) };
@@ -292,10 +296,8 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     ttyOwner(name) {
       return json(call({ op: 'fd-tty-owner', name }, `fd-tty-owner ${name}`)) as TtyOwner | null;
     },
-    openTty(name) {
-      const req =
-        name === undefined ? { op: 'fd-open-tty' as const } : { op: 'fd-open-tty' as const, name };
-      return json(call(req, `fd-open-tty ${name ?? ''}`)) as number;
+    openTty(name, flags = 2) {
+      return json(call({ op: 'fd-open-tty', name, flags }, `fd-open-tty ${name ?? ''}`)) as number;
     },
     tcgets(fd) {
       return json(call({ op: 'tty-get', fd }, `tty-get ${fd}`)) as Termios;
@@ -307,11 +309,13 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     winsize(fd) {
       return json(call({ op: 'tty-winsz', fd }, `tty-winsz ${fd}`)) as [number, number];
     },
-    openPty() {
-      return json(call({ op: 'pty-open' }, 'pty-open')) as number;
+    openPty(flags = 2) {
+      return json(call({ op: 'pty-open', flags }, 'pty-open')) as number;
     },
-    openPts(n, noctty) {
-      return json(call({ op: 'pty-slave-open', n, noctty }, `pty-slave-open ${n}`)) as number;
+    openPts(n, noctty, flags = 2) {
+      return json(
+        call({ op: 'pty-slave-open', n, noctty, flags }, `pty-slave-open ${n}`)
+      ) as number;
     },
     openSealed(flags) {
       return json(call({ op: 'fd-open-sealed', flags }, 'fd-open-sealed')) as number;
@@ -881,7 +885,8 @@ export async function runWasmProcess(
   );
   const gated = signals.transport();
   let early = (): void => {};
-  const transport = credSyncTransport(gated, () => early(), init.cred);
+  const rootWalk = new ProcRootWalk(credSyncTransport(gated, () => early(), init.cred));
+  const transport = rootWalk.transport;
   const sys = kernelSys(transport);
   const encoder = new TextEncoder();
   const say = (fd: number) => (text: string) => sys.write(fd, encoder.encode(`${text}\n`));
@@ -928,7 +933,7 @@ export async function runWasmProcess(
             ppid: () => identify(transport, init).ppid,
             poll: () => void signals.interrupt(),
           });
-          return WebAssembly.instantiate(init.program.module, watchOutside(imports));
+          return WebAssembly.instantiate(init.program.module, watchedImports(imports, rootWalk));
         })
         .then((instance) => {
           memory = wasmMemory(instance, imports);
@@ -983,7 +988,7 @@ export async function runWasmProcess(
   atExit = () => streams.exiting();
   useMounts(running.FS, { ...init.env, HOSTNAME: initHostname(init) }, true);
   useZeroDevices(running.FS);
-  useProcfs(running.FS as unknown as ProcFs, sys, id.pid);
+  useProcfs(running.FS as unknown as ProcFs, sys, id.pid, undefined, rootWalk);
   if (init.fork) restoreForkedStreams(running.FS, streams, init.fork.streams ?? []);
   else {
     wireKernelStdio(running.FS, streams, sys);
@@ -1122,8 +1127,8 @@ const OUTSIDE: ReadonlySet<string> = new Set([
   'getentropy',
 ]);
 
-function watchOutside(imports: WebAssembly.Imports): WebAssembly.Imports {
-  for (const space of Object.values(imports)) {
+function watchedImports(imports: WebAssembly.Imports, rootWalk: ProcRootWalk): WebAssembly.Imports {
+  for (const [ns, space] of Object.entries(imports)) {
     for (const [name, value] of Object.entries(space)) {
       if (!OUTSIDE.has(name) || typeof value !== 'function') continue;
       const look = value as (...args: unknown[]) => unknown;
@@ -1132,6 +1137,7 @@ function watchOutside(imports: WebAssembly.Imports): WebAssembly.Imports {
         return look(...args);
       };
     }
+    imports[ns] = rootWalk.imports(space);
   }
   return imports;
 }

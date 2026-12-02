@@ -2,8 +2,8 @@ import { headerNotified } from '../async/header-hook.ts';
 import { ChangeView } from '../fs/changes.ts';
 import { Created, type Dac } from '../fs/dac.ts';
 import { type PathGate, type Replacements, UNLINKED_DIR } from '../fs/unlinked.ts';
-import { HeldPaths } from '../mount/mount-fs.ts';
-import { dispatchSyncFs } from '../realm/sync-fs-dispatch.ts';
+import { type AtRoot, HeldPaths } from '../mount/mount-fs.ts';
+import { dispatchSyncFs, toErrno } from '../realm/sync-fs-dispatch.ts';
 import {
   mintSyncFsToken,
   revokeSyncFsToken,
@@ -87,6 +87,7 @@ import type { SemTable } from './sem.ts';
 import { SIG, type SigInfo, sigbit } from './signals.ts';
 import { KernelSocket, type LoopbackNet } from './socket.ts';
 import { SpawnLane } from './spawn-setup.ts';
+import { testSyscallHook } from './test-hooks.ts';
 import { isDatagram } from './unix-dgram.ts';
 import type { VfsNodes } from './vfs-file.ts';
 
@@ -101,6 +102,7 @@ export interface SpawnWasmOptions {
   pid: number;
   hostname?: string | undefined;
   admission: Admission;
+  atRoot?: AtRoot;
   changes?: SharedArrayBuffer;
   cwds?: SharedArrayBuffer;
   trackDirectory?: TrackDirectory;
@@ -366,6 +368,9 @@ function processCall(
 ): Promise<SyncFsResult> {
   const abort = callAbort(req);
   const signal = abort && cancelled ? AbortSignal.any([cancelled, abort]) : (abort ?? cancelled);
+  if (req.op === 'spawn-step' && req.rootVersion !== undefined && isWasmSyscall(req.step)) {
+    req = { ...req, step: { ...req.step, rootVersion: req.rootVersion } };
+  }
   if (req.op === 'spawn-enter' || req.op === 'spawn-step' || req.op === 'spawn-leave') {
     return setup
       ? setup.serve(req, signal)
@@ -379,6 +384,7 @@ function workerCalls(
   token: string,
   dying: Dying,
   abi: Program['abi'],
+  atRoot: SpawnWasmOptions['atRoot'],
   thread?: ThreadSignals
 ) {
   const setup =
@@ -390,9 +396,17 @@ function workerCalls(
       : undefined;
   return {
     dispatch: (req: SyncSabDispatchRequest, block?: () => void) =>
-      dying.serve(req, () =>
-        processCall(process, req, setup, thread && threadCancel(thread), block)
-      ),
+      dying.serve(req, async () => {
+        const hook = 'path' in req && testSyscallHook();
+        if (hook)
+          await hook({ pid: process.pid, op: 'path-request', path: req.path, onBlock: () => {} });
+        const run = () => processCall(process, req, setup, thread && threadCancel(thread), block);
+        if (req.rootVersion === undefined) return run();
+        const step = req.op === 'spawn-step' ? req.step : req;
+        if (isWasmSyscall(step)) return run();
+        if (!atRoot) return { ok: false as const, errno: 'ENOENT', message: 'no proc root' };
+        return atRoot(req.rootVersion, run).catch(toErrno);
+      }),
     close: () => void setup?.close(),
   };
 }
@@ -586,6 +600,7 @@ function processOptions(
   return {
     ...inherited(opts),
     perCallNonblock: opts.program.abi === 'js',
+    atRoot: opts.atRoot,
     ...(opts.owners ? { owners: true } : {}),
     ...(opts.sealed ? { sealed: opts.sealed } : {}),
     dlAllowed: opts.dlAllowed,
@@ -771,7 +786,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   heldBy(process, holds, opts.replacements);
   const worker = opts.createWorker();
   const dying = new Dying();
-  const { dispatch, close } = workerCalls(process, token, dying, opts.program.abi);
+  const { dispatch, close } = workerCalls(process, token, dying, opts.program.abi, opts.atRoot);
   const clocks = new ProcessClocks(sab, opts.program.abi !== 'js', process);
   const responder = attachSyncSabResponder(worker, sab, token, {
     dispatch: clocks.timed(undefined, dispatch),
@@ -853,7 +868,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     const tsignals = threadSignalsOf(tsab);
     if (thread.blocked) storeBlocked(tsignals.header, thread.blocked);
     threadSignals.set(thread.tid, tsignals);
-    const calls = workerCalls(process, token, dying, program.abi, tsignals);
+    const calls = workerCalls(process, token, dying, program.abi, opts.atRoot, tsignals);
     const tresponder = attachSyncSabResponder(tw, tsab, token, {
       dispatch: clocks.timed(clocks.thread(thread.tid, tsab), calls.dispatch),
     });

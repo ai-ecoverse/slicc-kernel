@@ -1169,13 +1169,13 @@ export function keepingOpen(
     symlink: (target, path, owner) =>
       nodes.onEntry(fs.resolvePath('/', path), () => fs.symlink(target, path, owner)),
     links: (path) => mayLink(fs, path),
-    link: async (from, to, follow) => {
+    link: async (from, to, follow, expected) => {
       const source = fs.resolvePath('/', from);
       const at = await (follow ? nodes.targetKey(source) : nodes.entryKey(source));
       await nodes.flush(at);
       await nodes.flushLinked(at);
       const key = await nodes.entryKey(fs.resolvePath('/', to));
-      await nodes.onEntry(key, () => fs.link(from, to, follow));
+      await nodes.onEntry(key, () => fs.link(from, to, follow, expected));
       await nodes.linked(at, key);
     },
     mkdir: (path, options) =>
@@ -1193,6 +1193,27 @@ export function keepingOpen(
           },
         }
       : {}),
+  };
+}
+
+export function detachedDescriptions(
+  fs: VfsFileFs,
+  path: string,
+  inode: DetachedInode,
+  contents: Uint8Array
+) {
+  const node = new VfsNode(fs, path, contents, true);
+  Object.assign(node.owner, detachedInode(inode));
+  return (flags: number, position: number) => {
+    const access = flags & O_ACCMODE;
+    const data = !(flags & PATH_ONLY);
+    return description(
+      node,
+      undefined,
+      { path, flags, position },
+      data && access !== O_WRONLY,
+      data && access !== 0
+    );
   };
 }
 

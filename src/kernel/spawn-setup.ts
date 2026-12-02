@@ -123,6 +123,7 @@ export class SpawnLane {
             path,
             flags,
             position,
+            ...(req.rootVersion !== undefined && { rootVersion: req.rootVersion }),
             ...(create ? { create } : {}),
             ...(exclusive ? { exclusive } : {}),
             ...(directory ? { directory } : {}),
@@ -131,7 +132,14 @@ export class SpawnLane {
           signal
         );
       }
-      case 'fd-reopen':
+      case 'fd-reopen': {
+        if (req.flags & 0o1000) {
+          const file = child.fds.get(req.fd).file;
+          if (!file.stat || !file.write || ((req.flags & 3) !== 1 && !file.read))
+            throw new KernelError('EACCES');
+        }
+        return child.syscall(req, signal);
+      }
       case 'fd-open-tty':
       case 'fd-open-dev':
       case 'fd-open-sealed':
@@ -152,6 +160,7 @@ export class SpawnLane {
       case 'fd-tty-owner':
       case 'pty-list':
       case 'proc-cred':
+      case 'root-check':
       case 'proc-list':
       case 'mount-list':
       case 'binfmt-list':

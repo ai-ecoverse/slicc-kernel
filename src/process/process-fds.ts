@@ -1,10 +1,15 @@
-import { detachedInode, reopenError } from '../fs/detached-inode.ts';
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { STATUS_FLAGS } from '../kernel/fd-table.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
 import type { MountLine } from '../kernel/proc-info.ts';
 import { directoryView, leaseOf, liveBridge } from '../realm/live-directory.ts';
-import { type LiveFsNode, type LiveLinkFs, linkLive, liveNodePath } from '../realm/live-vfs-fs.ts';
+import {
+  checkLiveInode,
+  type LiveFsNode,
+  type LiveLinkFs,
+  linkLive,
+  liveNodePath,
+} from '../realm/live-vfs-fs.ts';
 import { withWriteHold } from '../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../version.ts';
 import { signed64 } from './emscripten/i64.ts';
@@ -1095,9 +1100,7 @@ function reopenDetached(fs: ProcessFs, original: ProcessStream, flags: number): 
   if (flags & 0o200000) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
   if (!(flags & O_PATH)) {
     const node = original.node as unknown as LiveFsNode;
-    const inode = detachedInode({ ...node.live.stat, mode: node.mode });
-    const error = reopenError(inode, flags, fs.sliccCred);
-    if (error) throw new fs.ErrnoError(wasiErrno(error));
+    checkLiveInode(fs, node, 'open', flags);
     if (flags & O_TRUNC) node.node_ops.truncateDetached(node);
   }
   const copy = fs.dupStream(original, -1);
