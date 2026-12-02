@@ -1246,6 +1246,21 @@ function description(
 
   const open: OpenFile = new OpenFile({
     ...(opts.flags & PATH_ONLY ? { pathOnly: true } : {}),
+    promotedPeer(flags, position, authorize) {
+      if (!node.orphaned || nodes) throw new KernelError('EBADF');
+      const error = reopenError(node.owner, flags);
+      if (error) throw new KernelError(error);
+      authorize(node.owner, node.path);
+      const access = flags & O_ACCMODE;
+      const data = !(flags & PATH_ONLY);
+      return description(
+        node,
+        undefined,
+        { path: node.path, flags, position },
+        data && access !== O_WRONLY,
+        data && access !== 0
+      );
+    },
     metadataRef() {
       if (nodes) node.opens++;
       return description(

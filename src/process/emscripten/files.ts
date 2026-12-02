@@ -271,7 +271,6 @@ export function fdStat(ctx: EmContext, fd: number): EmStat {
   if (e.type === 'device') {
     return emStat(ctx, `/dev/${e.device}`, bridgeStat(ctx, `/dev/${e.device}`, true));
   }
-  if (e.type === 'kernel' && e.pathOnly && e.path !== undefined) fds.flushPath(e.path);
   if (e.type === 'file') {
     const file = e.file;
     let st: SyncFsBridgeStat | undefined;
@@ -780,7 +779,10 @@ function chmodPath(ctx: EmContext, path: string, mode: number, follow: boolean):
   const fs = ctx.host.o.fs;
   const alias = fdAlias(ctx, path);
   if (alias !== undefined && follow) {
-    if (pathOnly(ctx, alias)) chmodPath(ctx, fdTarget(ctx, alias), mode, true);
+    const entry = ctx.host.fds.get(alias);
+    if (entry.type === 'kernel' && entry.pathOnly)
+      ctx.call({ op: 'fd-chmod', fd: alias, mode: mode & 0o7777, viaAlias: true });
+    else if (entry.type === 'dir' && entry.pathOnly) chmodPath(ctx, entry.path, mode, true);
     else chmodFd(ctx, alias, mode);
     return;
   }

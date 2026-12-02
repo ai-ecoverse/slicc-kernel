@@ -59,6 +59,19 @@ function heldOf(
   };
 }
 
+function promotionOptions(
+  stream: ProcessStream,
+  state: LiveNodeBag['live'],
+  peer: number | undefined
+) {
+  if (peer !== undefined) return { sameInode: peer };
+  const contents = orphanContents(stream);
+  if (contents !== undefined)
+    return { contents, orphan: detachedInode({ ...state?.stat, mode: stream.node.mode }) };
+  const held = heldOf(state, stream.sliccHold?.handle);
+  return Object.keys(held).length ? held : undefined;
+}
+
 export function vfsPromoter(
   Fs: ProcessFs,
   sys: ProcessSys,
@@ -66,31 +79,23 @@ export function vfsPromoter(
   livePath: (stream: ProcessStream) => string
 ): (stream: ProcessStream) => void {
   const promoted = new Map<object, number>();
+  const detached = new Map<object, number>();
   return (stream) => {
     if (stream.sliccKernelFd !== undefined || !isVfsFile(Fs, stream)) return;
     const live = stream.stream_ops;
     let kfd = promoted.get(stream.shared);
     if (kfd === undefined) {
       if ((stream.flags & O_PATH) === 0) live.fsync?.(stream);
-      const contents = orphanContents(stream);
-      const held = heldOf((stream.node as LiveNodeBag).live, stream.sliccHold?.handle);
+      const state = (stream.node as LiveNodeBag).live;
+      const peer = state?.orphan ? detached.get(state) : undefined;
       kfd = sys.openVfs(
         livePath(stream),
         stream.flags,
         stream.position,
-        contents !== undefined
-          ? {
-              contents,
-              orphan: detachedInode({
-                ...(stream.node as LiveNodeBag).live?.stat,
-                mode: stream.node.mode,
-              }),
-            }
-          : Object.keys(held).length > 0
-            ? held
-            : undefined
+        promotionOptions(stream, state, peer)
       );
       promoted.set(stream.shared, kfd);
+      if (state?.orphan) detached.set(state, kfd);
     }
     streams.attachFile(stream, kfd);
     streams.fstatFromKernel(stream, kfd);

@@ -558,6 +558,7 @@ export class WasiFds {
 
   promoteFiles(only?: FileBuffer): void {
     const promoted = new Map<LocalFile, number>();
+    const detached = new Map<FileBuffer, number>();
 
     for (const [fd, e] of [...this.table]) {
       if (e.type !== 'file' || (only && e.file.buffer !== only)) continue;
@@ -565,7 +566,9 @@ export class WasiFds {
       if (first !== undefined) {
         this.kernel.call({ op: 'fd-promote', fd, share: first });
       } else {
-        this.kernel.call(promoteRequest(fd, e.file));
+        const req = promoteRequest(fd, e.file, detached.get(e.file.buffer));
+        this.kernel.call(req);
+        if (req.orphan) detached.set(e.file.buffer, fd);
         promoted.set(e.file, fd);
       }
       this.table.set(fd, {
@@ -1667,7 +1670,14 @@ function fileFlags(readable: boolean, writable: boolean, append: boolean): numbe
   return (writable ? (readable ? O_RDWR : O_WRONLY) : 0) | (append ? O_APPEND : 0);
 }
 
-function promoteRequest(fd: number, f: LocalFile): Extract<WasmSyscall, { op: 'fd-promote' }> {
+function promoteRequest(
+  fd: number,
+  f: LocalFile,
+  sameInode?: number
+): Extract<WasmSyscall, { op: 'fd-promote' }> {
+  const flags = fileFlags(f.readable, f.writable, f.append) | (f.nonblock ? O_NONBLOCK : 0);
+  if (sameInode !== undefined)
+    return { op: 'fd-promote', fd, sameInode, flags, position: f.offset };
   const handle = f.readHold ?? f.buffer.handle;
   const orphan = f.buffer.isOrphan() || (handle ?? 0) < 0;
   if (!orphan) f.buffer.flush();
@@ -1675,7 +1685,7 @@ function promoteRequest(fd: number, f: LocalFile): Extract<WasmSyscall, { op: 'f
     op: 'fd-promote',
     fd,
     path: f.path,
-    flags: fileFlags(f.readable, f.writable, f.append) | (f.nonblock ? O_NONBLOCK : 0),
+    flags,
     position: f.offset,
     ...(orphan ? { orphan: detachedInode(f.buffer.bound), contents: f.buffer.contents() } : {}),
     ...(!orphan && f.buffer.pin !== undefined

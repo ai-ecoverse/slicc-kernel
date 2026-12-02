@@ -194,6 +194,7 @@ export interface ProcessSys {
     position: number,
     opts?: {
       contents?: Uint8Array;
+      sameInode?: number;
       orphan?: boolean | import('../fs/detached-inode.ts').DetachedInode;
       truncate?: boolean;
       create?: boolean;
@@ -234,7 +235,7 @@ export interface ProcessSys {
   size?(fd: number): number;
   fdStat?(fd: number): object | undefined;
   fifoStat?(fd: number): SyncFsBridgeStat | undefined;
-  fdChmod?(fd: number, mode: number): void;
+  fdChmod?(fd: number, mode: number, viaAlias?: true): void;
   fdChown?(fd: number, uid: number | undefined, gid: number | undefined): void;
   fdUtimes?(fd: number, atimeMs: number | null, mtimeMs: number | null, now: boolean): void;
 

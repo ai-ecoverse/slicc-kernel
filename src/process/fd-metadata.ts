@@ -1,3 +1,4 @@
+import type { LiveFsNode } from '../realm/live-vfs-fs.ts';
 import type { ProcessFs, ProcessStream, ProcessSys } from './kernel-streams.ts';
 import { fdOfPath } from './process-fds.ts';
 
@@ -61,6 +62,14 @@ export function useKernelFdMetadata(Fs: ProcessFs, sys: ProcessSys, call: Call):
   if (fdChmod && meta.chmod) {
     const chmod = meta.chmod.bind(Fs);
     meta.chmod = (path, mode, dontFollow) => {
+      const alias = typeof path === 'string' && !dontFollow ? fdOfPath(Fs, path) : undefined;
+      if (alias !== undefined) {
+        const stream = Fs.getStream(alias);
+        if (stream?.sliccKernelFile && stream.sliccKernelFd !== undefined)
+          return call(() => fdChmod.call(sys, stream.sliccKernelFd!, mode & 0o7777, true));
+        const node = stream?.node as LiveFsNode | undefined;
+        if (node?.live?.orphan) return node.node_ops.setattr(node, { mode });
+      }
       const kfd = ofPath(path, !dontFollow);
       if (kfd === undefined) return chmod(path, mode, dontFollow);
       call(() => fdChmod.call(sys, kfd, mode & 0o7777));

@@ -172,6 +172,23 @@ for (const [name, options] of MODES) {
     assert.equal(run.status, 0);
   });
 
+  test(`promoting a deleted file in ${name} mode preserves its bytes and distinct offsets`, {
+    skip,
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    const run = await asCone(kernel, ['pathfd', 'shared-metadata']);
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.deepEqual(lines(run), [
+      'shared size ok',
+      'shared bytes ok',
+      'dup offset ok',
+      'held chmod ok',
+      'fchmod still denied ok',
+      'reopen reference ok',
+      'only reference ok',
+    ]);
+  });
+
   test(`a metadata-only reopen in ${name} mode tracks the held inode, not its replacement`, {
     skip,
   }, async (t) => {
