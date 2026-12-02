@@ -651,6 +651,7 @@ interface StartRequest {
   exec?: boolean;
   pgid?: number;
   group?: 'lead' | 'session';
+  terminalClaim?: ChildSpawnRequest['terminalClaim'];
   ignored?: number;
   blocked?: BlockedMask;
   umask?: number;
@@ -3427,9 +3428,7 @@ export class Launcher {
     if (req.ppid !== undefined && this.controlsJobs(req.ppid)) this.settling.started(pid, req.ppid);
     this.jobs.add(pid, req.ppid, (sig, info) => handle.signal(sig, info), terminal);
     if (req.exec && req.ppid !== undefined) this.jobs.exec(req.ppid, pid, true);
-    if (req.pgid !== undefined) this.jobs.join(pid, req.pgid);
-    if (req.group === 'lead') this.jobs.lead(pid);
-    if (req.group === 'session') this.jobs.setsid(pid);
+    this.startGroup(pid, req);
     this.described.set(pid, describe(req, terminal?.name ?? null));
     this.traceStarted(pid, req);
     handle.onState((state) =>
@@ -3825,6 +3824,7 @@ export class Launcher {
         tagBase: this.tagBases.get(ppid),
         links: grant ? grant.cred.euid : this.links.get(ppid),
         ...group,
+        terminalClaim: req.terminalClaim,
         ...exec,
       });
       deciding?.attach();
@@ -3836,6 +3836,15 @@ export class Launcher {
       const held = slot === undefined ? undefined : this.cwds.share(slot);
       return spawn(held, ...args).finally(() => this.cwds.release(held));
     };
+  }
+
+  private startGroup(pid: number, req: StartRequest): void {
+    if (req.pgid !== undefined) this.jobs.join(pid, req.pgid);
+    if (req.group === 'lead') this.jobs.lead(pid);
+    if (req.group === 'session') {
+      this.jobs.setsid(pid);
+      req.terminalClaim?.attach(pid);
+    }
   }
 
   private async spawnGroup(ppid: number, req: ChildSpawnRequest, fds: FdTable, prepared?: Cred) {
@@ -3981,7 +3990,15 @@ export class Launcher {
   }
 
   private forker(ppid: number, parent: StartRequest): ChildForker {
-    const { exec: _exec, pgid: _pgid, group: _group, pid: _pid, scrub: _scrub, ...image } = parent;
+    const {
+      exec: _exec,
+      pgid: _pgid,
+      group: _group,
+      terminalClaim: _claim,
+      pid: _pid,
+      scrub: _scrub,
+      ...image
+    } = parent;
     return async (state, given) => {
       const slot = this.cwds.share(this.cwdSlots.get(ppid));
       const fresh = (fds: FdTable, quietOom?: boolean) => {

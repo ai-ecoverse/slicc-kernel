@@ -409,8 +409,8 @@ function openPty(ctx: EmContext, path: string, flags: number): number | undefine
   if (!master || !openPts) return undefined;
   const fd =
     pts === undefined
-      ? master.call(ctx.sys)
-      : openPts.call(ctx.sys, Number(pts), (flags & O_NOCTTY) !== 0);
+      ? master.call(ctx.sys, flags)
+      : openPts.call(ctx.sys, Number(pts), (flags & O_NOCTTY) !== 0, flags);
   ctx.host.fds.adopt(fd, 'tty', (flags & O_NONBLOCK) !== 0);
   if (flags & O_CLOEXEC) ctx.host.fds.setCloexec(fd, true);
   return fd;

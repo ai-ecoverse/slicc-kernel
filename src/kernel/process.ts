@@ -83,7 +83,7 @@ import {
   type TrackDirectory,
 } from './held-cwd.ts';
 import { AsyncOps, HOST_OPS, type HostSyscall, hostSyscall, type LockTarget } from './host-ops.ts';
-import type { JobTable } from './jobs.ts';
+import type { JobTable, TerminalClaim } from './jobs.ts';
 import type { KernelLocks } from './lock-service.ts';
 import type { LockKind } from './locks.ts';
 import { HTTP_OPS, type HttpHandles, type HttpSyscall } from './net/http-syscalls.ts';
@@ -260,7 +260,7 @@ export type WasmSyscall =
 
       ino?: number;
     }
-  | { op: 'fd-open-tty'; name?: string }
+  | { op: 'fd-open-tty'; name?: string; flags?: number }
   | { op: 'fd-tty-names' }
   | { op: 'fd-tty-owner'; name: string }
   | { op: 'fd-dev-times'; path: string }
@@ -1027,6 +1027,7 @@ export class WasmProcess {
       cwd,
       ...moved,
       ...group,
+      ...(prepared?.setupTerminal?.claim && { terminalClaim: prepared.setupTerminal.claim }),
       ...(exec ? { exec } : {}),
       search: req.search,
       ...(blocked ? { blocked } : {}),
@@ -1060,7 +1061,7 @@ export class WasmProcess {
       nodes: this.nodes,
     });
     child.replacements = this.replacements;
-    if (attrs.session) child.detachedTty = true;
+    child.setupTerminal = { detached: attrs.session === true };
     let held: OpenFile | undefined;
     let tracked: OpenDirectory | undefined;
     let moved = false;
@@ -1091,6 +1092,7 @@ export class WasmProcess {
           )
         ),
       close: async () => {
+        child.setupTerminal?.claim?.release();
         await held?.release();
         await child.fds.closeAll();
       },
@@ -1301,9 +1303,11 @@ export class WasmProcess {
         const sizesRead = this.sizesRead;
         const ctx = {
           pid: this.pid,
+          euid: this.cred.euid,
           fds: this.fds,
           ptys,
           jobs,
+          acquireTerminal: (tty: KernelTty) => this.acquireTerminal(tty),
           guard,
           owner,
           outputFilter,
@@ -1609,7 +1613,7 @@ export class WasmProcess {
       ...(guard ? { guard } : {}),
       signal: this.blockingSignal(cancelled),
     });
-    return this.fds.install(this.options.outputFilter?.(file) ?? file, 3);
+    return this.fds.installOpened(this.options.outputFilter?.(file) ?? file, flags);
   }
 
   private devTimes(path: string, change?: DeviceMetaChange): SyncFsResult {
@@ -1657,7 +1661,7 @@ export class WasmProcess {
     const broker = this.options.embedder;
     if (!broker) throw new KernelError('ENOENT');
     const file = broker.channel(openAccess(flags), await this.embedderCaller());
-    return this.fds.install(this.options.outputFilter?.(file) ?? file, 3);
+    return this.fds.installOpened(this.options.outputFilter?.(file) ?? file, flags);
   }
 
   async complain(line: string): Promise<boolean> {
@@ -1928,26 +1932,26 @@ export class WasmProcess {
     return path;
   }
 
-  private openTty(name: string | undefined): number {
+  private openTty(name: string | undefined, flags = 2): number {
     const tty =
       name === undefined ? this.controllingTerminal() : this.options.jobs?.terminalNamed(name);
     if (!tty) throw new KernelError('ENXIO');
-    if (name !== undefined) ttyOpenable(this.guarded(), tty);
+    if (name !== undefined) ttyOpenable(this.guarded(), tty, openAccess(flags));
     const file = tty.file();
-    return this.fds.install(this.options.outputFilter?.(file) ?? file, 3);
+    return this.fds.installOpened(this.options.outputFilter?.(file) ?? file, flags);
   }
 
   private openSealed(flags: number): number {
     const broker = this.options.sealed;
     if (!broker) throw new KernelError('ENOENT');
-    return this.fds.install(broker.open(openAccess(flags)), 3);
+    return this.fds.installOpened(broker.open(openAccess(flags)), flags);
   }
 
   private async openClipboard(flags: number): Promise<number> {
     const broker = this.options.clipboard;
     if (!broker) throw new KernelError('ENOENT');
     const file = broker.open(openAccess(flags), await this.clipboardStamp());
-    return this.fds.install(this.options.outputFilter?.(file) ?? file, 3);
+    return this.fds.installOpened(this.options.outputFilter?.(file) ?? file, flags);
   }
 
   private async clipboardStamp(): Promise<ClipboardStamp> {
@@ -2136,25 +2140,7 @@ export class WasmProcess {
       return file.reopen(flags, (inner) => this.reopenFile(inner, flags, cancelled), check);
     if (!file.tty && !file.pty) return undefined;
     if (file.tty?.owner) check(file.tty.owner, file.tty.name ?? '/dev/tty');
-    const access = openAccess(flags);
-    if ((access !== 'write' && !file.read) || (access !== 'read' && !file.write))
-      throw new KernelError('EACCES');
-    source.retain();
-    return new OpenFile({
-      ...file,
-      read: access === 'write' ? undefined : file.read,
-      write: access === 'read' ? undefined : file.write,
-      poll: () => {
-        const state = pollFile(file);
-        return {
-          ...state,
-          readable: access !== 'write' && state.readable,
-          writable: access !== 'read' && state.writable,
-        };
-      },
-      reopen: (_, open) => open(source),
-      close: () => source.release(),
-    });
+    return source.retain().withAccess(openAccess(flags));
   }
 
   private nonblocking(fd: number, requested?: boolean): boolean {
@@ -2271,7 +2257,7 @@ export class WasmProcess {
         }
         return { ok: true, kind: 'void' };
       case 'fd-open-tty':
-        return { ok: true, kind: 'json', json: this.openTty(req.name) };
+        return { ok: true, kind: 'json', json: this.openTty(req.name, req.flags) };
       case 'fd-tty-names':
         return { ok: true, kind: 'json', json: this.options.jobs?.terminalNames() ?? [] };
       case 'fd-open-sealed':
@@ -2840,10 +2826,16 @@ export class WasmProcess {
     return this.options.jobs?.getsid(this.pid, 0) ?? this.pid;
   }
 
-  private detachedTty = false;
+  private setupTerminal?: { detached: boolean; claim?: TerminalClaim };
+
+  private acquireTerminal(tty: KernelTty): void {
+    const setup = this.setupTerminal;
+    if (!setup) this.options.jobs?.acquireTerminal(this.pid, tty);
+    else if (setup.detached && !setup.claim) setup.claim = this.options.jobs?.reserveTerminal(tty);
+  }
 
   private controllingTerminal(): KernelTty | undefined {
-    if (this.detachedTty) return undefined;
+    if (this.setupTerminal?.detached) return this.setupTerminal.claim?.tty;
     const session = this.options.jobs?.controllingTerminal(this.pid);
     return session === undefined ? this.fds.stdioTerminal() : (session ?? undefined);
   }

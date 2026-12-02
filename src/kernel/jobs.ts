@@ -18,7 +18,14 @@ export interface JobMember {
   shownAs?: number;
 }
 
+export interface TerminalClaim {
+  tty: KernelTty;
+  attach(pid: number): void;
+  release(): void;
+}
+
 export class JobTable {
+  private readonly reserved = new Map<KernelTty, TerminalClaim>();
   private readonly members = new Map<number, JobMember>();
 
   private readonly handoffs = new Map<number, { by: number; reclaimed: boolean }>();
@@ -188,11 +195,29 @@ export class JobTable {
     return member && (this.terminals.get(member.sid) ?? null);
   }
 
+  reserveTerminal(tty: KernelTty): TerminalClaim | undefined {
+    if (this.reserved.has(tty) || [...this.terminals.values()].includes(tty)) return undefined;
+    const release = () => {
+      if (this.reserved.get(tty) === claim) this.reserved.delete(tty);
+    };
+    const claim: TerminalClaim = {
+      tty,
+      release,
+      attach: (pid) => {
+        if (this.reserved.get(tty) !== claim) return;
+        release();
+        this.acquireTerminal(pid, tty);
+      },
+    };
+    this.reserved.set(tty, claim);
+    return claim;
+  }
+
   acquireTerminal(pid: number, tty: KernelTty): boolean {
     const member = this.members.get(pid);
     const id = this.idOf(pid);
     if (!member || member.sid !== id || this.terminals.has(id)) return false;
-    if ([...this.terminals.values()].includes(tty)) return false;
+    if (this.reserved.has(tty) || [...this.terminals.values()].includes(tty)) return false;
     this.terminals.set(id, tty);
     this.foreground.set(tty, member.pgid);
     return true;
