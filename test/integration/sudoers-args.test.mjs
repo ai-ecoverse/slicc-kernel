@@ -200,7 +200,10 @@ test('a kernel-format bare line with a trailing space or carriage return allows 
     await policy(`NOPASSWD cone (root) Cmnd /usr/bin/printf${suffix}`);
     assert.equal((await sudo('printf')).err, MISSING);
     assert.equal((await sudo('printf %s list')).refused, true);
-    assert.match((await cone('sudo -l')).stdout, /^ {4}\(root\) NOPASSWD: \/usr\/bin\/printf ""$/m);
+    assert.match(
+      (await cone('sudo -l')).stdout,
+      /^ {4}\(root\) SHA256=none NOPASSWD: \/usr\/bin\/printf ""$/m
+    );
   }
   assert.equal((await root('cat /etc/sudoers.d/cone')).stdout.endsWith(' \r\n'), true);
 });
@@ -244,7 +247,7 @@ test('a line in the format an always answer wrote for a bare call allows only th
     assert.equal(await rc('yes x | head -1'), 0);
     assert.match(
       (await sh('sudo -l', 'cone')).stdout,
-      /\(root\) NOPASSWD: \/usr\/bin\/printf ""\n.*CWD=\/home\/cone NOPASSWD: \/usr\/bin\/echo ""\n.*NOPASSWD: \/usr\/bin\/seq\n.*NOPASSWD: \/usr\/bin\/true \\\*\n.*NOPASSWD: \/usr\/bin\/yes\n/s
+      /\(root\) SHA256=none NOPASSWD: \/usr\/bin\/printf ""\n.*CWD=\/home\/cone SHA256=none NOPASSWD: \/usr\/bin\/echo ""\n.*\(root\) NOPASSWD: \/usr\/bin\/seq\n.*CWD=\/home\/cone SHA256=none NOPASSWD: \/usr\/bin\/true \\\*\n.*\(root\) NOPASSWD: \/usr\/bin\/yes\n/s
     );
   };
   await check(first);
@@ -252,4 +255,29 @@ test('a line in the format an always answer wrote for a bare call allows only th
   const second = await start();
   await check(second);
   assert.equal((await second.sh('cat /etc/sudoers.d/cone')).stdout, recorded);
+});
+
+test('an old recorded approval without hashes matches an empty binding, not a command that has become user-writable', async (t) => {
+  const { kernel, root, policy, cone, asked } = await boot(t);
+  const file = '/opt/probe';
+  await kernel.writeFile(file, '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+  const line = 'NOPASSWD cone (cone) Cwd /home/cone Stdin none Cmnd /opt/probe sample';
+  await policy('cone (cone) Cmnd *', line);
+  const run = () => cone('sudo -u cone /opt/probe sample');
+  assert.equal((await run()).status, 0);
+  assert.equal(asked.length, 0);
+  assert.equal((await root('chmod 775 /opt/probe')).status, 0);
+  assert.equal((await run()).stderr, 'sudo: approval denied\n');
+  assert.equal(asked.length, 1);
+  assert.deepEqual(
+    asked[0].userWritable.map((f) => f.path),
+    [file]
+  );
+  assert.match(
+    (await cone('sudo -l')).stdout,
+    /STDIN=none SHA256=none NOPASSWD: \/opt\/probe sample {2}# user-writable command$/m
+  );
+  await kernel.writeFile('/etc/sudoers.d/admin', line + '\n', { mode: 0o440 });
+  assert.equal((await run()).status, 0);
+  assert.equal(asked.length, 1);
 });

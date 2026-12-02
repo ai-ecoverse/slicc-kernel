@@ -459,28 +459,32 @@ function directiveError(text: string): string | null | undefined {
   return undefined;
 }
 
-function recordedBare(line: string, file: string | undefined, rule: Rule): boolean {
-  if (rule.cmnd === '*' || rule.cmnd.args !== undefined || !rule.nopasswd) return false;
+function legacyApproval(line: string, file: string | undefined, rule: Rule): Rule {
+  const { cmnd } = rule;
+  if (cmnd === '*' || !rule.nopasswd || rule.sha256 !== undefined) return rule;
   if (file !== `${SUDOERS_D}/${rule.who}` || !NAME.test(rule.who) || !NAME.test(rule.target)) {
-    return false;
+    return rule;
   }
-  const head = `NOPASSWD ${rule.who} (${rule.target}) `;
-  const cmnd = `Cmnd ${quoteWord(rule.cmnd.path)}`;
   const cwd = rule.cwd === undefined ? '' : `Cwd ${quoteWord(rule.cwd)} `;
   const stdin = rule.stdin === undefined ? '' : 'Stdin none ';
-  return line.trimEnd() === `${head}${cwd}${stdin}${cmnd}`;
+  const prefix = `NOPASSWD ${rule.who} (${rule.target}) ${cwd}${stdin}Cmnd `;
+  if (!line.startsWith(prefix)) return rule;
+  const words = line.slice(prefix.length).trimEnd();
+  if (cmnd.args === undefined) {
+    if (words !== quoteWord(cmnd.path)) return rule;
+    return { ...rule, cmnd: { ...cmnd, args: [] }, ...(stdin ? {} : { sha256: {} }) };
+  }
+  if (cmnd.args.some((arg) => arg.includes(null))) return rule;
+  const current = rule.cwd !== undefined && words === commandText(cmnd);
+  const earliest =
+    !stdin && words === [cmnd.path, ...cmnd.args.map(literal)].map(quoteWord).join(' ');
+  return current || earliest ? { ...rule, sha256: {} } : rule;
 }
 
 function kernelLine(m: RegExpExecArray, line: string, file: string | undefined): PolicyLine {
   const rules = kernelRules(m);
   if (typeof rules === 'string') return { error: rules };
-  return {
-    rules: rules.map((rule) =>
-      recordedBare(line, file, rule) && rule.cmnd !== '*'
-        ? { ...rule, cmnd: { path: rule.cmnd.path, args: [] } }
-        : rule
-    ),
-  };
+  return { rules: rules.map((rule) => legacyApproval(line, file, rule)) };
 }
 
 const DEFAULTS = /^Defaults(?=[:@>!\s]|$)/;
