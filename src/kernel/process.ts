@@ -14,6 +14,7 @@ import {
 } from '../fs/dac.ts';
 import { type DetachedInode, reopenAccess } from '../fs/detached-inode.ts';
 import { heldDirectoryPath } from '../fs/dev-removal.ts';
+import { storedSize } from '../fs/limits.ts';
 import { chownAs } from '../fs/owners.ts';
 import type { FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
@@ -592,13 +593,32 @@ function words(value: unknown): string[] {
   return [...value];
 }
 
-function variables(value: unknown): Record<string, string> {
-  if (typeof value !== 'object' || value === null) return {};
-  return Object.fromEntries(
-    Object.entries(value).filter(
-      ([name, v]) => typeof v === 'string' && /^[^=\0]+$/.test(name) && !v.includes('\0')
-    )
-  );
+const SUDO_ENV_MAX = 4096;
+const SUDO_ENV_BYTES = 1024 * 1024;
+
+function sudoVariables(
+  value: unknown,
+  term: string | undefined
+): Record<string, string> | undefined {
+  const input =
+    typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
+  const env: Record<string, string> = Object.create(null);
+  let count = 0;
+  let budget = SUDO_ENV_BYTES;
+  const fits = (name: string, text: string) => {
+    if (++count > SUDO_ENV_MAX || name.length + text.length + 2 > budget) return false;
+    budget -= storedSize(name) + storedSize(text) + 2;
+    return budget >= 0;
+  };
+  for (const name in input) {
+    if (!Object.hasOwn(input, name)) continue;
+    const entry = input[name];
+    if (!fits(name, typeof entry === 'string' ? entry : '')) return undefined;
+    if (typeof entry === 'string' && /^[^=\0]+$/.test(name) && !entry.includes('\0'))
+      env[name] = entry;
+  }
+  if (term !== undefined && env.TERM !== term && !fits('TERM', term)) return undefined;
+  return env;
 }
 
 const ESCAPES: Readonly<Record<string, string>> = { '\t': '\\t', '\n': '\\n', '\r': '\\r' };
@@ -3101,12 +3121,17 @@ export class WasmProcess {
   private async sudo(req: SudoCall, cancelled: AbortSignal): Promise<unknown> {
     const { sudo } = this.options;
     if (!sudo) throw new KernelError('ENOSYS');
+    const args = words(req.args);
+    const term = typeof req.term === 'string' ? req.term : undefined;
+    const submitted = sudoVariables(req.env, term);
+    if (submitted === undefined)
+      return { errno: 'E2BIG', error: 'sudo: the submitted environment is too large' };
     const call: SudoCall = {
       op: 'proc-sudo',
-      args: words(req.args),
+      args,
       cwd: typeof req.cwd === 'string' && req.cwd.startsWith('/') ? req.cwd : '/',
-      ...(typeof req.term === 'string' ? { term: req.term } : {}),
-      env: variables(req.env),
+      ...(term !== undefined ? { term } : {}),
+      env: submitted,
     };
     const answer = await sudo(call, this.blockingSignal(cancelled), this.stdinKind(), (line) =>
       this.complainLine(line)
