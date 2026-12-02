@@ -140,6 +140,14 @@ static void contracts(void) {
   close(dir);
 }
 
+static int independent(int source, const char *alias);
+
+static int inherited_deleted(void) {
+  int held = fcntl(0, F_GETFL) >= 0 && lseek(0, 4, SEEK_SET) == 4;
+  row("child stdin", held && independent(0, "/dev/stdin"));
+  return failures;
+}
+
 static void spawning(void) {
   int fd = open("parent", O_CREAT | O_RDWR | O_EXCL, 0600);
   int path = open("parent", O_PATH);
@@ -149,6 +157,41 @@ static void spawning(void) {
   pid_t child;
   row("spawn", !posix_spawn(&child, "/usr/bin/pathfd", NULL, NULL, args, environ) && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
   close(40); close(41); close(path); close(fd);
+}
+
+static int independent(int source, const char *alias) {
+  char bytes[8];
+  int a = open(alias, O_RDONLY), b = open(alias, O_RDONLY);
+  int ok = a >= 0 && b >= 0 && read(a, bytes, 2) == 2 && !memcmp(bytes, "or", 2) &&
+      read(b, bytes, 3) == 3 && !memcmp(bytes, "ori", 3) &&
+      read(a, bytes, 2) == 2 && !memcmp(bytes, "ig", 2) && lseek(source, 0, SEEK_CUR) == 4;
+  if (a >= 0) close(a);
+  if (b >= 0) close(b);
+  return ok;
+}
+
+static void deleted(void) {
+  int made = open("deleted", O_CREAT | O_EXCL | O_RDWR, 0600);
+  if (made < 0 || write(made, "original", 8) != 8 || close(made)) { row("setup", 0); return; }
+  int source = open("deleted", O_RDONLY);
+  if (source < 0 || lseek(source, 4, SEEK_SET) != 4 || unlink("deleted")) { row("unlink", 0); return; }
+  made = open("deleted", O_CREAT | O_EXCL | O_WRONLY, 0600);
+  if (made < 0 || write(made, "replaced", 8) != 8 || close(made)) { row("replacement", 0); return; }
+  char alias[64];
+  snprintf(alias, sizeof alias, "/dev/fd/%d", source);
+  row("dev fd", independent(source, alias));
+  snprintf(alias, sizeof alias, "/proc/self/fd/%d", source);
+  row("proc fd", independent(source, alias));
+  row("stdin", dup2(source, STDIN_FILENO) == STDIN_FILENO && independent(source, "/dev/stdin"));
+  int keeper = open(alias, O_RDONLY);
+  char *args[] = {"pathfd", "inherited-deleted", NULL};
+  int status;
+  pid_t child;
+  row("spawn deleted", !posix_spawn(&child, "/usr/bin/pathfd", NULL, NULL, args, environ) && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+  close(source);
+  close(STDIN_FILENO);
+  char bytes[8];
+  row("last hold", keeper >= 0 && read(keeper, bytes, sizeof bytes) == sizeof bytes && !memcmp(bytes, "original", sizeof bytes) && !close(keeper));
 }
 
 static long count_calls(void) {
@@ -183,9 +226,11 @@ static void trips(const char *what, int count) {
 int main(int argc, char **argv) {
   if (argc < 2) return 2;
   if (!strcmp(argv[1], "inherited")) return inherited();
+  if (!strcmp(argv[1], "inherited-deleted")) return inherited_deleted();
   if (argc == 4 && !strcmp(argv[1], "trips")) trips(argv[2], atoi(argv[3]));
   else if (!strcmp(argv[1], "spawn")) spawning();
   else if (!strcmp(argv[1], "contracts")) contracts();
+  else if (!strcmp(argv[1], "deleted")) deleted();
   else if (!strcmp(argv[1], "calls")) calls();
   else if (!strcmp(argv[1], "guarded")) {
     guarded("/srv/open", 0644);

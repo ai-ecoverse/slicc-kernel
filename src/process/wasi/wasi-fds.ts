@@ -1258,14 +1258,23 @@ export class WasiFds {
     });
   }
 
+  detachedReader(source: LocalFile, nonblock: boolean, append: boolean): number {
+    if (!source.readable || !source.buffer.isOrphan()) throw new WasiError('EACCES');
+    const file = new LocalFile(source.buffer, true, false, append);
+    file.ino = source.ino;
+    file.nonblock = nonblock;
+    const fd = this.install({ type: 'file', file });
+    source.buffer.opens++;
+    return fd;
+  }
+
   private anotherReader(
     path: string,
     buffer: FileBuffer,
     st: SyncFsBridgeStat | undefined,
     fdflags: number
   ): number | undefined {
-    if (!st || buffer.handle === undefined || buffer.handle < 0 || this.fs.kept?.(buffer.handle))
-      return undefined;
+    if (!st || buffer.handle === undefined || buffer.handle < 0) return undefined;
     const hold = this.fs.hold?.(path, true, true, undefined, HOLD_READ, {
       gen: st.gen,
       ...(this.nofollow && { nofollow: true }),

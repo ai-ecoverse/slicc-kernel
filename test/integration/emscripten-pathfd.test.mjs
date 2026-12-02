@@ -172,6 +172,20 @@ for (const [name, options] of MODES) {
     assert.equal(run.status, 0);
   });
 
+  test(`reopening an unlinked file in ${name} mode holds the same file with an independent offset`, {
+    skip,
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    const run = await asCone(kernel, ['pathfd', 'deleted']);
+    assert.deepEqual(
+      lines(run),
+      ['dev fd ok', 'proc fd ok', 'stdin ok', 'child stdin ok', 'spawn deleted ok', 'last hold ok'],
+      run.stderr
+    );
+    assert.equal(run.status, 0);
+    assert.equal(decoder.decode(await kernel.readFile('/home/cone/deleted')), 'replaced');
+  });
+
   test(`a spawned child in ${name} mode inherits O_PATH and sees the parent's unflushed bytes`, {
     skip,
   }, async (t) => {

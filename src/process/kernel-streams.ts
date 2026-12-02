@@ -281,6 +281,8 @@ export interface ProcessStream {
   sliccKernelFd?: number;
 
   sliccKernelFile?: boolean;
+  ungotten?: number[];
+  error?: boolean;
 
   sliccCloexec?: boolean;
 
@@ -858,6 +860,7 @@ export class KernelStreams {
     const write = typeof flags === 'number' ? (flags & (3 | O_TRUNC)) !== 0 : flags !== 'r';
     const name = this.call(() => this.sys.fileName?.(kfd));
     const numeric = typeof flags === 'number' ? flags : write ? 1 : 0;
+    if (name?.orphan && numeric & O_DIRECTORY) throw new this.Fs.ErrnoError(wasiErrno('ENOTDIR'));
     const fresh = this.call(() =>
       name && !name.orphan && !name.path.startsWith('/dev/')
         ? this.sys.openVfs(name.path, numeric & ~O_CREAT, 0, {

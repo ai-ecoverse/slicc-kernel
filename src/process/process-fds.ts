@@ -1011,6 +1011,24 @@ function linkStdio(Fs: ProcessFs): void {
   }
 }
 
+function reopenDetached(fs: ProcessFs, original: ProcessStream, flags: number): ProcessStream {
+  if (flags & 0o200000) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
+  if (
+    (flags & (O_ACCMODE | O_PATH | O_TRUNC)) !== 0 ||
+    (original.flags & O_ACCMODE) === O_WRONLY ||
+    original.flags & O_PATH
+  )
+    throw new fs.ErrnoError(wasiErrno('EACCES'));
+  const copy = fs.dupStream(original, -1);
+  copy.shared = { ...original.shared };
+  copy.flags = flags & ~(O_CREAT | O_CLOEXEC);
+  copy.position = 0;
+  copy.ungotten = [];
+  copy.error = false;
+  setCloseOnExec(copy, !!(flags & O_CLOEXEC));
+  return copy;
+}
+
 function reopenLive(
   Fs: ProcessFs,
   stream: ProcessStream,
@@ -1026,7 +1044,8 @@ function reopenLive(
     if (flags & O_PATH) return open(path, flags, mode);
     throw new Fs.ErrnoError(wasiErrno('ELOOP'));
   }
-  if (node.live.orphan || Fs.lookupPath?.(liveNodePath(node), { follow: true }).node !== node)
+  if (node.live.orphan) return reopenDetached(Fs, stream, flags);
+  if (Fs.lookupPath?.(liveNodePath(node), { follow: true }).node !== node)
     throw new Fs.ErrnoError(wasiErrno('ESTALE'));
   return open(liveNodePath(node), flags & ~O_CREAT, mode);
 }
