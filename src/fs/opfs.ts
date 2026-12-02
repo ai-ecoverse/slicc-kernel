@@ -1642,7 +1642,6 @@ export class OpfsFs implements KernelFs {
     if (!crowded && options?.alone !== true) {
       throw fsError('ENOTSUP', `${path}: appended by position while no other tab shares the root`);
     }
-    if (crowded) await this.remote?.peered();
     const at = normalizePath(path);
     if (this.renamesInFlight()) await this.writeWaits(at);
     const ended = this.writeStarted(at);
@@ -2137,7 +2136,7 @@ export class OpfsFs implements KernelFs {
     let lock: string | undefined;
     const hooks: { notify?: () => void; started?: () => Promise<void> } = {};
     const staging = swap ? `.${name}.${crypto.randomUUID()}` : name;
-    const copying = sourceStat.isDirectory && !movable(source.handle as Handle);
+    const copying = swap || (sourceStat.isDirectory && !movable(source.handle as Handle));
     const staged = resolvePath(parent.path, staging);
     const place = async () => {
       this.forget(destination);
@@ -2159,7 +2158,7 @@ export class OpfsFs implements KernelFs {
         throw err;
       });
       const moved = await this.replacingTarget(targetStat !== null, () =>
-        this.place(source.handle as Handle, dir, staging, copies)
+        this.place(source.handle as Handle, dir, staging, copies, copying)
       ).catch(async (err) => {
         if (first) await this.rollBack(staged, source.path, [first, second]);
         throw err;
@@ -2172,7 +2171,7 @@ export class OpfsFs implements KernelFs {
       if (first) await this.meta.update(first, () => undefined);
       if (swap) {
         const hidden = await dir.getDirectoryHandle(staging);
-        const placed = await this.place(hidden, dir, name, copies);
+        const placed = await this.place(hidden, dir, name, copies, copying);
         if (!placed) await dir.removeEntry(staging, { recursive: true });
       }
       if (second) await this.meta.update(second, () => undefined);
@@ -2181,6 +2180,7 @@ export class OpfsFs implements KernelFs {
       this.touch(Date.now(), parentOf(source.path), parent.path);
     };
     if (!copying) return sourceStat.isDirectory ? place() : this.movingFile(source.path, place);
+    if (this.remote && !this.locks) throw fsError('EBUSY', source.path);
     const { promise, resolve } = Promise.withResolvers<void>();
     const entry = { from: source.path, to: destination, done: promise };
     this.renamingDirs.add(entry);
@@ -2483,6 +2483,7 @@ export class OpfsFs implements KernelFs {
     args: unknown[],
     inner: (...args: unknown[]) => Promise<unknown>
   ): Promise<unknown> {
+    if (name === 'append') await this.remote?.peered();
     const paths = (
       name === 'symlink' ? args.slice(1, 2) : PAIRED.has(name) ? args.slice(0, 2) : args.slice(0, 1)
     )
@@ -2533,7 +2534,8 @@ export class OpfsFs implements KernelFs {
         await this.copy(
           moved.handle as Handle,
           back.handle as FileSystemDirectoryHandle,
-          baseOf(to)
+          baseOf(to),
+          { restoring: true }
         );
         const [dir, name] = await this.parent(from);
         await this.inDir(dir, (parent) => parent.removeEntry(name, { recursive: true }));
@@ -2759,12 +2761,14 @@ export class OpfsFs implements KernelFs {
     handle: Handle,
     dir: FileSystemDirectoryHandle,
     name: string,
-    copies?: Copies
+    copies: Copies,
+    admitted: boolean
   ) {
-    if (await this.moved(handle, dir, name)) return true;
+    if (await this.moved(handle, dir, name, admitted)) return true;
+    if (!admitted) throw fsError('EBUSY', name);
     const before = this.fileMoves;
     try {
-      await this.copy(handle, dir, name, copies);
+      await this.copy(handle, dir, name, { copies });
     } catch (err) {
       if (handle.kind === 'directory' && this.fileMoves === before) {
         await this.io(dir.removeEntry(name, { recursive: true }));
@@ -2776,55 +2780,82 @@ export class OpfsFs implements KernelFs {
 
   private fileMoves = 0;
 
-  private async moved(handle: Handle, dir: FileSystemDirectoryHandle, name: string) {
+  private async moved(
+    handle: Handle,
+    dir: FileSystemDirectoryHandle,
+    name: string,
+    canCopyLocked: boolean
+  ) {
     const move = (handle as Handle & MovableHandle).move;
     if (!move) return false;
     for (let attempt = 0; ; attempt++) {
       this.others++;
-      const failed = await move.call(handle, dir, name).then(
-        () => undefined,
-        (err: unknown) => ({ err })
-      );
-      if (!failed) return true;
-      const error = (failed.err as { name?: unknown } | null)?.name;
-      if (handle.kind !== 'file' || !LOCKED.has(error as string)) return false;
-      const delay = SYNC_BACKOFF_MS[attempt];
-      if (delay === undefined) throw fsError('EBUSY', name);
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      try {
+        await move.call(handle, dir, name);
+        return true;
+      } catch (err) {
+        const error = err as { name?: string; code?: unknown } | null;
+        if (
+          error?.name === 'NotSupportedError' ||
+          error?.code === 'ENOTSUP' ||
+          error?.code === 'EOPNOTSUPP'
+        )
+          return false;
+        if (!LOCKED.has(error?.name ?? '')) throw translate(err, name, 'write');
+        if (canCopyLocked) return false;
+        const delay = SYNC_BACKOFF_MS[attempt];
+        if (handle.kind !== 'file' || delay === undefined) throw fsError('EBUSY', name);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
     }
+  }
+
+  private async moveChild(
+    file: FileSystemFileHandle & MovableHandle,
+    dir: FileSystemDirectoryHandle,
+    name: string
+  ): Promise<boolean> {
+    if (!file.move) return false;
+    this.others++;
+    try {
+      await file.move(dir, name);
+    } catch {
+      return false;
+    }
+    this.fileMoves++;
+    return true;
   }
 
   private async copy(
     handle: Handle,
     dir: FileSystemDirectoryHandle,
     name: string,
-    copies?: Copies,
+    options: { copies?: Copies; restoring?: true } = {},
     rest = ''
   ): Promise<void> {
-    if (handle.kind === 'file' && movable(handle)) {
-      this.others++;
-      const moved = await (handle as Handle & MovableHandle).move?.(dir, name).then(
-        () => true,
-        () => false
-      );
-      if (moved) {
-        this.fileMoves++;
-        return;
-      }
-    }
     if (handle.kind === 'file') {
+      if (options.restoring && (await this.handleExists(dir, name))) return;
+      if (await this.moveChild(handle, dir, name)) return;
+      const file = await this.io(handle.getFile());
       const made = await this.io(dir.getFileHandle(name, { create: true }));
       const writable = await this.io(made.createWritable());
-      const file = await this.io(handle.getFile());
-      await writable.write(file);
-      await writable.close();
-      copies?.set(rest, { before: copies.get(rest)?.before ?? file.lastModified, made });
+      try {
+        await writable.write(file);
+        await writable.close();
+      } catch (err) {
+        await writable.abort().catch(nothing);
+        throw err;
+      }
+      options.copies?.set(rest, {
+        before: options.copies.get(rest)?.before ?? file.lastModified,
+        made,
+      });
       return;
     }
     const target = await this.io(dir.getDirectoryHandle(name, { create: true }));
     this.others++;
     for await (const child of handle.values()) {
-      await this.copy(child, target, child.name, copies, `${rest}/${child.name}`);
+      await this.copy(child, target, child.name, options, `${rest}/${child.name}`);
     }
   }
 
