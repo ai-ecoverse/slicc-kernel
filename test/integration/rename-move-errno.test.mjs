@@ -47,3 +47,61 @@ for (const kind of ['file', 'directory']) {
     });
   }
 }
+
+test('a coordinated directory rename copies a child whose native move rejects', async (t) => {
+  const { fs, handle: dir } = await source('directory');
+  dir.move = undefined;
+  await fs.mkdir('/src/nested');
+  const content = Uint8Array.of(0, 1, 254, 255, 10);
+  await fs.writeFile('/src/nested/data', content);
+  const nested = await dir.getDirectoryHandle('nested');
+  const file = await nested.getFileHandle('data');
+  const native = t.mock.method(file, 'move', async () => {
+    throw new DOMException('child move rejected', 'AbortError');
+  });
+  await fs.rename('/src', '/dst');
+  assert.equal(native.mock.callCount(), 1);
+  assert.equal(await fs.exists('/src'), false);
+  assert.equal(await fs.readFile('/dst/entry'), 'original');
+  assert.deepEqual(await fs.readFileBuffer('/dst/nested/data'), content);
+});
+
+test('a failed byte copy restores moved children and leaves the uncopied source bytes alone', async (t) => {
+  const { root, fs, handle: dir } = await source('directory');
+  dir.move = undefined;
+  const first = await dir.getFileHandle('entry');
+  const native = first.move.bind(first);
+  let moved = false;
+  t.mock.method(first, 'move', (...args) => {
+    if (moved) throw new TypeError('native rollback unavailable');
+    moved = true;
+    return native(...args);
+  });
+  await fs.writeFile('/src/next', 'still in source');
+  const next = await dir.getFileHandle('next');
+  next.move = undefined;
+  const getDir = root.getDirectoryHandle.bind(root);
+  t.mock.method(root, 'getDirectoryHandle', async (name, opts) => {
+    const d = await getDir(name, opts);
+    if (name === 'dst' && opts?.create) {
+      const get = d.getFileHandle.bind(d);
+      t.mock.method(d, 'getFileHandle', async (child, options) => {
+        const f = await get(child, options);
+        if (child === 'next' && options?.create) {
+          const stream = await f.createWritable();
+          t.mock.method(stream, 'write', async () => {
+            throw new DOMException('copy failed', 'QuotaExceededError');
+          });
+          t.mock.method(f, 'createWritable', async () => stream);
+        }
+        return f;
+      });
+    }
+    return d;
+  });
+  await assert.rejects(fs.rename('/src', '/dst'), { code: 'ENOSPC' });
+  assert.equal(moved, true);
+  assert.equal(await fs.readFile('/src/entry'), 'original');
+  assert.equal(await fs.readFile('/src/next'), 'still in source');
+  assert.equal(await fs.exists('/dst'), false);
+});

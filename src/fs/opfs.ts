@@ -2522,7 +2522,8 @@ export class OpfsFs implements KernelFs {
         await this.copy(
           moved.handle as Handle,
           back.handle as FileSystemDirectoryHandle,
-          baseOf(to)
+          baseOf(to),
+          { restoring: true }
         );
         const [dir, name] = await this.parent(from);
         await this.inDir(dir, (parent) => parent.removeEntry(name, { recursive: true }));
@@ -2755,7 +2756,7 @@ export class OpfsFs implements KernelFs {
     if (!admitted) throw fsError('EBUSY', name);
     const before = this.fileMoves;
     try {
-      await this.copy(handle, dir, name, copies);
+      await this.copy(handle, dir, name, { copies });
     } catch (err) {
       if (handle.kind === 'directory' && this.fileMoves === before) {
         await this.io(dir.removeEntry(name, { recursive: true }));
@@ -2797,30 +2798,52 @@ export class OpfsFs implements KernelFs {
     }
   }
 
+  private async moveChild(
+    file: FileSystemFileHandle & MovableHandle,
+    dir: FileSystemDirectoryHandle,
+    name: string
+  ): Promise<boolean> {
+    if (!file.move) return false;
+    this.others++;
+    try {
+      await file.move(dir, name);
+    } catch {
+      return false;
+    }
+    this.fileMoves++;
+    return true;
+  }
+
   private async copy(
     handle: Handle,
     dir: FileSystemDirectoryHandle,
     name: string,
-    copies?: Copies,
+    options: { copies?: Copies; restoring?: true } = {},
     rest = ''
   ): Promise<void> {
-    if (handle.kind === 'file' && (await this.moved(handle, dir, name, true))) {
-      this.fileMoves++;
-      return;
-    }
     if (handle.kind === 'file') {
+      if (options.restoring && (await this.handleExists(dir, name))) return;
+      if (await this.moveChild(handle, dir, name)) return;
+      const file = await this.io(handle.getFile());
       const made = await this.io(dir.getFileHandle(name, { create: true }));
       const writable = await this.io(made.createWritable());
-      const file = await this.io(handle.getFile());
-      await writable.write(file);
-      await writable.close();
-      copies?.set(rest, { before: copies.get(rest)?.before ?? file.lastModified, made });
+      try {
+        await writable.write(file);
+        await writable.close();
+      } catch (err) {
+        await writable.abort().catch(nothing);
+        throw err;
+      }
+      options.copies?.set(rest, {
+        before: options.copies.get(rest)?.before ?? file.lastModified,
+        made,
+      });
       return;
     }
     const target = await this.io(dir.getDirectoryHandle(name, { create: true }));
     this.others++;
     for await (const child of handle.values()) {
-      await this.copy(child, target, child.name, copies, `${rest}/${child.name}`);
+      await this.copy(child, target, child.name, options, `${rest}/${child.name}`);
     }
   }
 
