@@ -214,7 +214,7 @@ function directoryTime(
 ): MetaEntry | undefined {
   return (entry?.timesAt ?? -1) >= ms
     ? entry
-    : { ...entry, path, mtimeMs: ms, mtimeFor: 0, ctimeMs: ms };
+    : { ...entry, path, mtimeMs: ms, mtimeFor: 0, ctimeMs: ms, timesAt: ms };
 }
 
 function vacatedAt(path: string): MetaEntry & { ino: number } {
@@ -1352,7 +1352,10 @@ export class OpfsFs implements KernelFs {
     const modified = file?.lastModified ?? 0;
     const kept =
       meta?.mtimeMs !== undefined && meta.mtimeFor === modified ? meta.mtimeMs : modified;
-    const mtime = touched ?? kept;
+    const superseded =
+      directory && touched !== undefined && meta?.timesAt !== undefined && meta.timesAt >= touched;
+    const pending = superseded ? undefined : touched;
+    const mtime = pending ?? kept;
     const socket = !directory && meta?.socket === true;
     const fifo = !directory && meta?.fifo === true;
     return {
@@ -1365,7 +1368,7 @@ export class OpfsFs implements KernelFs {
       mode: this.mode(path, directory, meta),
       mtime: new Date(mtime),
       atime: new Date(meta?.atimeMs ?? mtime),
-      ctime: new Date(Math.max(touched ?? meta?.ctimeMs ?? mtime, modified)),
+      ctime: new Date(Math.max(pending ?? meta?.ctimeMs ?? mtime, modified)),
       ino: meta?.ino ?? inodeOf(path),
       ...(meta?.fid !== undefined ? { fid: meta.fid } : {}),
       ...(this.ranged && !directory ? { ranged: true } : {}),
@@ -1898,6 +1901,7 @@ export class OpfsFs implements KernelFs {
   ) {
     const ino = await this.prepareDirectory(path, exclusive);
     const handle = await this.io(dir.getDirectoryHandle(name, { create: true }));
+    if (!exclusive) this.remember(path, handle, true);
     const fields = await this.newFields(path, owner, true);
     if (ino !== undefined && fields) {
       const parent = parentOf(path);
@@ -1918,7 +1922,6 @@ export class OpfsFs implements KernelFs {
         await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
       this.touch(Date.now(), parentOf(path), path);
     }
-    return handle;
   }
 
   async mkdir(
@@ -1950,8 +1953,7 @@ export class OpfsFs implements KernelFs {
     const made = resolvePath(parent.path, baseOf(path));
     this.forget(made);
     this.refuse(made);
-    const handle = await this.createDirectory(parent.handle, baseOf(path), made, owner);
-    this.remember(made, handle, true);
+    await this.createDirectory(parent.handle, baseOf(path), made, owner);
   }
 
   private async mkdirExcl(path: string, owner?: NewOwner): Promise<void> {

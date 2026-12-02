@@ -11,7 +11,7 @@ const IGNORED_FLAGS =
 
 export const MNT_FORCE = 1;
 export const MNT_DETACH = 2;
-const UMOUNT_NOFOLLOW = 8;
+export const UMOUNT_NOFOLLOW = 8;
 
 const GENERIC = new Set([
   'defaults',

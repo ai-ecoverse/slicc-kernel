@@ -41,9 +41,7 @@ for (const owners of [false, true]) {
   });
 }
 
-test('recursive removal takes one fresh metadata snapshot and publishes one removal notice for multiple held descendants', {
-  timeout: 10000,
-}, async (t) => {
+async function removalSnapshot(t, owners) {
   const root = memoryRoot(),
     factory = new IDBFactory(),
     name = crypto.randomUUID();
@@ -69,8 +67,10 @@ test('recursive removal takes one fresh metadata snapshot and publishes one remo
         });
   });
   await ready.promise;
-  fs.trackOwners();
-  peer.trackOwners();
+  if (owners) {
+    fs.trackOwners();
+    peer.trackOwners();
+  }
   const held = ['/tree/d/a', '/tree/d/b', '/tree/other/c'];
   const owner = { uid: 99, gid: 4, mode: 0o711 };
   await fs.mkdir('/tree', { owner });
@@ -97,14 +97,14 @@ test('recursive removal takes one fresh metadata snapshot and publishes one remo
   assert.equal(batches.length, 1, JSON.stringify({ fresh: batches, get: reads }));
   assert.deepEqual(
     [...batches[0]].sort(),
-    ['/', '/tree', '/tree/d', ...held.slice(0, 2), '/tree/other', held[2]].sort()
+    [...(owners ? ['/', '/tree/d', '/tree/other'] : []), '/tree', ...held].sort()
   );
   assert.ok(!reads.some((paths) => held.some((p) => paths.includes(p))), JSON.stringify(reads));
   await fs.rm('/barrier');
   await done.promise;
   assert.equal(notices.length, 1);
   const [{ removed, descendants }] = notices;
-  assert.equal(removed.uid, 99);
+  assert.equal(removed.uid, owners ? 99 : undefined);
   assert.deepEqual(descendants.map((s) => s.directoryPath).sort(), held);
   for (const s of descendants) {
     const st = expected.get(s.directoryPath);
@@ -113,4 +113,14 @@ test('recursive removal takes one fresh metadata snapshot and publishes one remo
       [st.ino, st.uid, st.gid, st.mode, +st.mtime]
     );
   }
-});
+}
+
+for (const owners of [false, true]) {
+  test(
+    `recursive removal takes one fresh metadata snapshot and publishes one removal notice for multiple held descendants (owners ${owners ? 'on' : 'off'})`,
+    {
+      timeout: 10000,
+    },
+    (t) => removalSnapshot(t, owners)
+  );
+}
