@@ -598,27 +598,33 @@ const STUCK_ESCAPES: ReadonlySet<number> = new Set([SIG.INT, SIG.TERM, SIG.QUIT,
 
 export const DEFAULT_UMASK = 0o022;
 
-function words(value: unknown): string[] {
-  if (!Array.isArray(value) || !value.every((w) => typeof w === 'string')) {
-    throw new KernelError('EINVAL');
-  }
-  return [...value];
-}
+const SUDO_VECTOR_MAX = 4096;
+const SUDO_INPUT_BYTES = 1024 * 1024;
 
-const SUDO_ENV_MAX = 4096;
-const SUDO_ENV_BYTES = 1024 * 1024;
+function budgetAfterArgs(args: unknown): number {
+  if (!Array.isArray(args)) throw new KernelError('EINVAL');
+  if (args.length > SUDO_VECTOR_MAX) return -1;
+  let remaining = SUDO_INPUT_BYTES;
+  for (const word of args) {
+    if (typeof word !== 'string') throw new KernelError('EINVAL');
+    if (word.length + 1 > remaining) return -1;
+    remaining -= storedSize(word) + 1;
+    if (remaining < 0) return -1;
+  }
+  return remaining;
+}
 
 function sudoVariables(
   value: unknown,
-  term: string | undefined
+  term: string | undefined,
+  budget: number
 ): Record<string, string> | undefined {
   const input =
     typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
   const env: Record<string, string> = Object.create(null);
   let count = 0;
-  let budget = SUDO_ENV_BYTES;
   const fits = (name: string, text: string) => {
-    if (++count > SUDO_ENV_MAX || name.length + text.length + 2 > budget) return false;
+    if (++count > SUDO_VECTOR_MAX || name.length + text.length + 2 > budget) return false;
     budget -= storedSize(name) + storedSize(text) + 2;
     return budget >= 0;
   };
@@ -3187,14 +3193,15 @@ export class WasmProcess {
   private async sudo(req: SudoCall, cancelled: AbortSignal): Promise<unknown> {
     const { sudo } = this.options;
     if (!sudo) throw new KernelError('ENOSYS');
-    const args = words(req.args);
+    const budget = budgetAfterArgs(req.args);
+    if (budget < 0) return { errno: 'E2BIG', error: 'sudo: the submitted arguments are too large' };
     const term = typeof req.term === 'string' ? req.term : undefined;
-    const submitted = sudoVariables(req.env, term);
+    const submitted = sudoVariables(req.env, term, budget);
     if (submitted === undefined)
       return { errno: 'E2BIG', error: 'sudo: the submitted environment is too large' };
     const call: SudoCall = {
       op: 'proc-sudo',
-      args,
+      args: [...req.args],
       cwd: typeof req.cwd === 'string' && req.cwd.startsWith('/') ? req.cwd : '/',
       ...(term !== undefined ? { term } : {}),
       env: submitted,
