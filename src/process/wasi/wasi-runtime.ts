@@ -27,7 +27,6 @@ import { identify, kernelSys } from '../process-runtime.ts';
 import { SignalGate, type SignalHooks } from '../process-signals.ts';
 import { rawStack } from '../raw-stack.ts';
 import { dylinkInfo } from './dylink.ts';
-import { E } from './wasi-abi.ts';
 import { cachingBridge, physical, realFile } from './wasi-files.ts';
 import type { Futexes } from './wasi-futex.ts';
 import { WasiExit, type WasiFunction, WasiHost, type WasiHostOptions } from './wasi-host.ts';
@@ -131,7 +130,7 @@ function deliverAll(
     const table = imports[ns];
     if (table) {
       const delivered = delivering(ns, table, host, driver, before);
-      imports[ns] = host.o.rootWalk?.imports(delivered, E.NOENT) ?? delivered;
+      imports[ns] = host.o.rootWalk?.imports(delivered) ?? delivered;
     }
   }
 }

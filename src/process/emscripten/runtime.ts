@@ -405,8 +405,8 @@ export async function runEmscriptenProcess(
   rt.ctx = ctx;
   const { module } = init.program;
   const imports = buildImports(ctx, rt, module);
-  imports.env = rootWalk.imports(imports.env!, -EM.NOENT);
-  imports.wasi_snapshot_preview1 = rootWalk.imports(imports.wasi_snapshot_preview1!, EM.NOENT);
+  imports.env = rootWalk.imports(imports.env!);
+  imports.wasi_snapshot_preview1 = rootWalk.imports(imports.wasi_snapshot_preview1!);
   const spec = init.program.memory;
   const imported = createImportedMemory(spec);
   if (spec && imported) (imports[spec.module] ??= {})[spec.name] = imported;

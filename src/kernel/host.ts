@@ -2,7 +2,7 @@ import { headerNotified } from '../async/header-hook.ts';
 import { ChangeView } from '../fs/changes.ts';
 import { Created, type Dac } from '../fs/dac.ts';
 import { type PathGate, type Replacements, UNLINKED_DIR } from '../fs/unlinked.ts';
-import { HeldPaths } from '../mount/mount-fs.ts';
+import { type AtRoot, HeldPaths } from '../mount/mount-fs.ts';
 import { dispatchSyncFs, toErrno } from '../realm/sync-fs-dispatch.ts';
 import {
   mintSyncFsToken,
@@ -102,7 +102,7 @@ export interface SpawnWasmOptions {
   pid: number;
   hostname?: string | undefined;
   admission: Admission;
-  atRoot?: <T>(version: number, run: () => Promise<T>) => Promise<T>;
+  atRoot?: AtRoot;
   changes?: SharedArrayBuffer;
   cwds?: SharedArrayBuffer;
   trackDirectory?: TrackDirectory;
@@ -368,6 +368,9 @@ function processCall(
 ): Promise<SyncFsResult> {
   const abort = callAbort(req);
   const signal = abort && cancelled ? AbortSignal.any([cancelled, abort]) : (abort ?? cancelled);
+  if (req.op === 'spawn-step' && req.rootVersion !== undefined && isWasmSyscall(req.step)) {
+    req = { ...req, step: { ...req.step, rootVersion: req.rootVersion } };
+  }
   if (req.op === 'spawn-enter' || req.op === 'spawn-step' || req.op === 'spawn-leave') {
     return setup
       ? setup.serve(req, signal)
@@ -399,6 +402,8 @@ function workerCalls(
           await hook({ pid: process.pid, op: 'path-request', path: req.path, onBlock: () => {} });
         const run = () => processCall(process, req, setup, thread && threadCancel(thread), block);
         if (req.rootVersion === undefined) return run();
+        const step = req.op === 'spawn-step' ? req.step : req;
+        if (isWasmSyscall(step)) return run();
         if (!atRoot) return { ok: false as const, errno: 'ENOENT', message: 'no proc root' };
         return atRoot(req.rootVersion, run).catch(toErrno);
       }),
@@ -594,6 +599,7 @@ function processOptions(
   return {
     ...inherited(opts),
     perCallNonblock: opts.program.abi === 'js',
+    atRoot: opts.atRoot,
     ...(opts.owners ? { owners: true } : {}),
     ...(opts.sealed ? { sealed: opts.sealed } : {}),
     dlAllowed: opts.dlAllowed,

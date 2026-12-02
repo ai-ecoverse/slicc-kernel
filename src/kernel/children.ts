@@ -33,6 +33,7 @@ export interface CaptureControl {
 export type InheritedSlot = { fd: number; kernel: number } | ({ fd: number } & DeviceMeta);
 
 export interface ChildSpawnRequest {
+  rootVersion?: number;
   file: string;
 
   argv: string[];

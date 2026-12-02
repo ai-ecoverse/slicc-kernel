@@ -2295,6 +2295,10 @@ export class Launcher {
       throw codeOf(err) === 'EACCES' ? new SpawnError('EACCES') : err;
     };
     const rootWalk = new ExecRootWalk();
+    if (req.rootVersion !== undefined) {
+      rootWalk.hold(req.rootVersion);
+      rootWalk.check(this.mounts.rootVersion);
+    }
     let bound = false;
     const relative = () => {
       cwdBinding?.check();

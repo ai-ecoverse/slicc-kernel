@@ -84,6 +84,170 @@ for (const [mode, options] of [
   });
 }
 
+async function exitProbe(t) {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  await install(
+    kernel,
+    new URL('../../node_modules/@ai-ecoverse/wasix-python/', import.meta.url),
+    '@ai-ecoverse/wasix-python'
+  );
+  await kernel.writeFile(
+    '/node_modules/exitprobe/package.json',
+    JSON.stringify({ slicc: { commands: { exitprobe: { abi: 'js', module: 'main.mjs' } } } })
+  );
+  await kernel.writeFile(
+    '/node_modules/exitprobe/main.mjs',
+    'export default async function(ctx){ctx.sync.cred();return 23;}'
+  );
+  return kernel;
+}
+
+for (const before of [false, true]) {
+  test(`proc-root exec ${before ? 'refuses a generation change before spawn admission' : 'does not pin the root or lose the admitted child status while waiting'}`, {
+    timeout: 60000,
+  }, async (t) => {
+    const kernel = await exitProbe(t);
+    const waiting = Promise.withResolvers(),
+      child = Promise.withResolvers(),
+      release = Promise.withResolvers();
+    let pid,
+      changed = false;
+    const remount = () => kernel.mount({ type: 'tmpfs', source: 'tmpfs', target: '/' });
+    setTestSyscallHook(async (c) => {
+      if (c.pid === pid && c.op === 'proc-spawn' && before && !changed) {
+        changed = true;
+        await remount();
+      }
+      if (c.pid === pid && c.op === 'proc-exec') c.onBlock(waiting.resolve);
+      if (!before && c.pid !== pid && c.op === 'proc-cred') {
+        child.resolve();
+        await release.promise;
+      }
+    });
+    t.after(() => setTestSyscallHook(undefined));
+    const run = kernel.run(
+      [
+        'python3',
+        '-c',
+        "import os,errno\ntry: os.execv('/proc/self/root/bin/exitprobe',['exitprobe'])\nexcept OSError as e: os._exit(41 if e.errno==errno.ENOENT else 42)",
+      ],
+      {
+        cwd: '/',
+        onStarted: (p) => {
+          pid = p;
+        },
+      }
+    );
+    try {
+      if (!before) {
+        assert.equal(
+          await Promise.race([
+            Promise.all([waiting.promise, child.promise]).then(() => true),
+            run.then(() => false),
+          ]),
+          true
+        );
+        await remount();
+        changed = true;
+      }
+    } finally {
+      release.resolve();
+    }
+    const r = await run;
+    assert.equal(changed, true);
+    assert.equal(r.status, before ? 41 : 23, r.stderr);
+  });
+}
+
+test('a generation change after path_open admits a directory does not hide its descriptor', {
+  timeout: 60000,
+}, async (t) => {
+  const kernel = await exitProbe(t);
+  await kernel.writeFile('/open-dir/marker', 'a');
+  let pid,
+    armed = false,
+    allocated = false,
+    changed = false;
+  setTestSyscallHook(async (c) => {
+    if (c.pid !== pid) return;
+    if (armed && allocated && !changed && (c.op === 'root-check' || c.op === 'proc-alarm')) {
+      changed = true;
+      await kernel.mount({ type: 'tmpfs', source: 'tmpfs', target: '/' });
+    }
+    if (c.op === 'proc-alarm') armed = !armed;
+    if (armed && c.op === 'fd-reserve') allocated = true;
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  const r = await kernel.run(
+    [
+      'python3',
+      '-c',
+      "import os,signal\nsignal.alarm(0)\nfd=os.open('/proc/self/root/open-dir',os.O_RDONLY|os.O_DIRECTORY)\nsignal.alarm(0)\nos.close(fd)",
+    ],
+    {
+      cwd: '/',
+      onStarted: (p) => {
+        pid = p;
+      },
+    }
+  );
+  assert.equal(changed, true, r.stderr);
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('a bound FIFO open releases the root before waiting for its writer', {
+  timeout: 60000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  await install(
+    kernel,
+    new URL('../../node_modules/@ai-ecoverse/wasix-python/', import.meta.url),
+    '@ai-ecoverse/wasix-python'
+  );
+  const made = await kernel.run(['python3', '-c', "import os; os.mkfifo('/tmp/root-fifo')"], {
+    cwd: '/',
+  });
+  assert.equal(made.status, 0, made.stderr);
+  const waiting = Promise.withResolvers();
+  let pid;
+  setTestSyscallHook((c) => {
+    if (c.pid === pid && c.op === 'fd-open-vfs') c.onBlock(waiting.resolve);
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  const run = kernel.run(
+    [
+      'python3',
+      '-c',
+      "import os; fd=os.open('/proc/self/root/tmp/root-fifo',os.O_RDONLY); print(os.read(fd,1).decode()); os.close(fd)",
+    ],
+    {
+      cwd: '/',
+      onStarted: (p) => {
+        pid = p;
+      },
+    }
+  );
+  assert.equal(await Promise.race([waiting.promise.then(() => true), run.then(() => false)]), true);
+  try {
+    await kernel.mount({ type: 'tmpfs', source: 'tmpfs', target: '/' });
+    await kernel.umount('/');
+  } finally {
+    const writer = await kernel.run(
+      [
+        'python3',
+        '-c',
+        "import os; fd=os.open('/tmp/root-fifo',os.O_WRONLY|os.O_NONBLOCK); os.write(fd,b'x'); os.close(fd)",
+      ],
+      { cwd: '/' }
+    );
+    assert.equal(writer.status, 0, writer.stderr);
+  }
+  const result = await run;
+  assert.deepEqual([result.status, result.stdout], [0, 'x\n'], result.stderr);
+});
+
 test('JS readlink marks a replaced proc root deleted in the sync and async APIs', async (t) => {
   const kernel = await createNodeKernel({ users: 'off' });
   t.after(() => kernel.terminate());

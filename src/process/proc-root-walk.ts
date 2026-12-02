@@ -1,5 +1,20 @@
 import type { SyncSabTransport } from '../realm/sync-sab-bridge.ts';
+import type { SyncSabRequestBody } from '../realm/sync-sab-wire.ts';
 import { maySuspend } from './wasi/wasm-reentry.ts';
+
+function usesRoot(req: SyncSabRequestBody): boolean {
+  const op = req.op === 'spawn-step' ? req.step : req;
+  if (op.op === 'fd-reserve') return op.meta !== undefined && 'dir' in op.meta;
+  if (op.op === 'hold' && !((op.mode ?? 0) & 1)) return false;
+  if ('handle' in op && op.handle !== undefined) return false;
+  return (
+    'path' in op ||
+    op.op === 'proc-spawn' ||
+    op.op === 'spawn-directory' ||
+    op.op === 'sock-bind' ||
+    op.op === 'sock-connect'
+  );
+}
 
 export class ProcRootWalk {
   private frame: { version?: number } | undefined;
@@ -12,7 +27,7 @@ export class ProcRootWalk {
       call: (req, ms, label, transfer, sink) => {
         const rootVersion = this.frame?.version;
         return raw.call(
-          rootVersion === undefined ? req : { ...req, rootVersion },
+          rootVersion !== undefined && usesRoot(req) ? { ...req, rootVersion } : req,
           ms,
           label,
           transfer,
@@ -26,10 +41,10 @@ export class ProcRootWalk {
     const frame = this.frame;
     if (!frame || (frame.version !== undefined && frame.version !== version)) return false;
     frame.version = version;
-    return true;
+    return this.raw.call({ op: 'root-check', rootVersion: version }, Infinity, 'proc root').ok;
   }
 
-  imports(table: WebAssembly.ModuleImports, errno: number): WebAssembly.ModuleImports {
+  imports(table: WebAssembly.ModuleImports): WebAssembly.ModuleImports {
     const out: WebAssembly.ModuleImports = {};
     for (const [name, value] of Object.entries(table)) {
       if (typeof value !== 'function' || !maySuspend(value)) {
@@ -42,14 +57,7 @@ export class ProcRootWalk {
         const frame: { version?: number } = {};
         this.frame = frame;
         try {
-          const result = fn(...args);
-          if (
-            frame.version !== undefined &&
-            !this.raw.call({ op: 'root-check', rootVersion: frame.version }, Infinity, 'proc root')
-              .ok
-          )
-            return errno;
-          return result;
+          return fn(...args);
         } finally {
           this.frame = previous;
         }

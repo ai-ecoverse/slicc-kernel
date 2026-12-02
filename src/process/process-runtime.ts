@@ -1118,10 +1118,7 @@ function watchedImports(imports: WebAssembly.Imports, rootWalk: ProcRootWalk): W
         return look(...args);
       };
     }
-    imports[ns] = rootWalk.imports(
-      space,
-      (ns === 'wasi_snapshot_preview1' ? 1 : -1) * wasiErrno('ENOENT')
-    );
+    imports[ns] = rootWalk.imports(space);
   }
   return imports;
 }

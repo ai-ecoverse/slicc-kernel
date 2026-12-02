@@ -573,6 +573,8 @@ interface WriteSession {
   truncated: boolean;
 }
 
+export type AtRoot = <T>(version: number, run: (release: () => void) => Promise<T>) => Promise<T>;
+
 export class MountTable {
   private readonly mounts = new Map<string, Mount>();
   private readonly sessions = new Map<string, WriteSession>();
@@ -581,15 +583,18 @@ export class MountTable {
   private rootGeneration = 0;
   private rootUsers = 0;
 
-  async atRoot<T>(version: number, run: () => Promise<T>): Promise<T> {
+  async atRoot<T>(version: number, run: (release: () => void) => Promise<T>): Promise<T> {
     if (version !== this.rootGeneration) throw errnoError('ENOENT', '/proc root changed');
     this.rootUsers++;
+    let held = true;
+    const release = () => {
+      if (held) this.rootUsers--;
+      held = false;
+    };
     try {
-      const result = await run();
-      if (version !== this.rootGeneration) throw errnoError('ENOENT', '/proc root changed');
-      return result;
+      return await run(release);
     } finally {
-      this.rootUsers--;
+      release();
     }
   }
 
