@@ -186,7 +186,8 @@ describe('closed files committed behind the run', () => {
         if (key !== 'writeFile' && key !== 'rm') return value.bind(target);
         return async (path, ...rest) => {
           const done = await value.call(target, path, ...rest);
-          writes.push(`${key} ${path}`);
+          const op = key === 'writeFile' && rest[1]?.exclusive ? 'claim' : key;
+          writes.push(`${op} ${path}`);
           return done;
         };
       },
@@ -200,7 +201,7 @@ describe('closed files committed behind the run', () => {
   });
   after(() => computer.close());
 
-  it('lands every file before the result, and a removed temporary file never', async () => {
+  it('lands every file before the result without committing a removed temporary file’s buffered contents', async () => {
     writes.length = 0;
     const result = await run(
       ws,
@@ -212,8 +213,77 @@ describe('closed files committed behind the run', () => {
       assert.equal(await ws.fs.readFile(`${MOUNT}/wb/f${i}`, 'utf8'), `${i}\n`);
     await assert.rejects(ws.fs.lstat(`${MOUNT}/wb/tmp`), { code: 'ENOENT' });
     await assert.rejects(ws.fs.lstat(`${MOUNT}/wb/d`), { code: 'ENOENT' });
-    assert.ok(!writes.some((entry) => entry.endsWith('/wb/tmp')), writes.join('\n'));
+    const tmp = `${MOUNT}/wb/tmp`;
+    const changes = writes.filter((entry) => entry.endsWith(` ${tmp}`));
+    if (changes.length) assert.deepEqual(changes, [`claim ${tmp}`, `rm ${tmp}`]);
   });
+
+  for (const competing of [false, true]) {
+    it(`waits for the Workspace to ${competing ? 'refuse' : 'commit'} an exclusive create`, async () => {
+      const fs = ws.fs;
+      const file = `/exclusive-${competing ? 'taken' : 'free'}`;
+      const submitted = Promise.withResolvers();
+      const proceed = Promise.withResolvers();
+      let settled = false;
+      const driver = workspaceDriver(
+        {
+          lstat: (path) => fs.lstat(path),
+          stat: (path) => fs.stat(path),
+          async writeFile(path, content, options) {
+            const data = new Uint8Array(await new Response(content).arrayBuffer());
+            submitted.resolve();
+            await proceed.promise;
+            try {
+              return await fs.writeFile(path, data, options);
+            } finally {
+              settled = true;
+            }
+          },
+        },
+        { writeBehind: { idleMs: 60_000, maxMs: 60_000 } }
+      );
+      const creation = driver
+        .open(file, {
+          write: true,
+          create: true,
+          exclusive: true,
+          truncate: false,
+          owner: { mode: 0o600 },
+        })
+        .then((fh) => driver.release(fh))
+        .then(
+          () => ({ result: 'created', settled }),
+          (err) => ({ result: err.code, settled })
+        );
+      try {
+        await Promise.race([submitted.promise, creation]);
+        if (competing) await fs.writeFile(file, 'existing', { mode: 0o640 });
+      } finally {
+        proceed.resolve();
+      }
+      const outcome = await creation;
+      const pending = driver.pending();
+      const flushError = await driver.flush().catch((err) => err.code);
+      assert.deepEqual(outcome, { result: competing ? 'EEXIST' : 'created', settled: true });
+      assert.equal(pending, false);
+      assert.equal(flushError, undefined);
+      assert.equal(await fs.readFile(file, 'utf8'), competing ? 'existing' : '');
+      assert.equal((await fs.stat(file)).mode & 0o777, competing ? 0o640 : 0o600);
+      if (!competing) {
+        const writer = await driver.open(file, {
+          write: true,
+          create: false,
+          exclusive: false,
+          truncate: false,
+        });
+        await driver.write(writer, 0, new TextEncoder().encode('later'));
+        await driver.release(writer);
+        assert.equal(await fs.readFile(file, 'utf8'), '');
+        await driver.flush();
+        assert.equal(await fs.readFile(file, 'utf8'), 'later');
+      }
+    });
+  }
 
   it('commits a file rewritten many times in one run about once', async () => {
     await ws.fs.mkdir(`${MOUNT}/wb`, { recursive: true });
@@ -240,9 +310,10 @@ describe('closed files committed behind the run', () => {
       assert.equal(result.exitCode, 0);
       const deadline = Date.now() + 5000;
       let text;
-      while (Date.now() < deadline && text === undefined) {
+      while (Date.now() < deadline && (text === undefined || text === '')) {
         text = await fs.readFile(`${MOUNT}/wb/late.txt`, 'utf8').catch(() => undefined);
-        if (text === undefined) await new Promise((resolve) => setTimeout(resolve, 50));
+        if (text === undefined || text === '')
+          await new Promise((resolve) => setTimeout(resolve, 50));
       }
       assert.equal(text, 'late\n');
     } finally {
@@ -260,6 +331,13 @@ describe('a close that reaches the mount after the run has ended', () => {
       await driver.mount();
       const bytes = (text) => new TextEncoder().encode(text);
       const flags = { write: true, create: true, truncate: false, exclusive: false };
+      const temporary = await driver.open('/temp', flags);
+      await driver.write(temporary, 0, bytes('buffered'));
+      await driver.release(temporary);
+      await assert.rejects(fs.lstat('/late/temp'), { code: 'ENOENT' });
+      await driver.unlink('/temp');
+      await driver.flush();
+      await assert.rejects(fs.lstat('/late/temp'), { code: 'ENOENT' });
       const first = await driver.open('/f', flags);
       await driver.write(first, 0, bytes('one\n'));
       await driver.release(first);

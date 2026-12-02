@@ -232,10 +232,10 @@ class Draft {
     path: string,
     st: WorkspaceStatLike,
     buffer: number,
-    created?: { exclusive: boolean }
+    created = false
   ) {
     this.fs = fs;
-    this.created = created !== undefined;
+    this.created = created;
     this.path = path;
     this.mode = st.mode & 0o7777;
     this.size = st.size;
@@ -249,10 +249,7 @@ class Draft {
       },
       { highWaterMark: buffer, size: (chunk) => chunk.byteLength }
     );
-    this.committed = fs.writeFile(path, stream, {
-      mode: this.mode,
-      ...(created?.exclusive ? { exclusive: true } : {}),
-    });
+    this.committed = fs.writeFile(path, stream, { mode: this.mode });
     this.committed.catch((err: unknown) => {
       this.failure = err;
       this.poke();
@@ -517,7 +514,7 @@ class DriverState {
         isSymbolicLink: false,
       };
       const fresh = draft.created
-        ? new Draft(this.fs, path, st, this.buffer, { exclusive: false })
+        ? new Draft(this.fs, path, st, this.buffer, true)
         : new Draft(
             this.fs,
             path,
@@ -581,7 +578,12 @@ class DriverState {
     if (!(await this.fs.stat(parent)).isDirectory) throw fsError('ENOTDIR', path);
   }
 
-  private created(at: string, mode: number, exclusive: boolean): void {
+  private async createFile(at: string, flags: OpenFlags): Promise<boolean> {
+    const mode = (flags.owner?.mode ?? 0o644) & 0o7777;
+    if (flags.exclusive) {
+      await this.fs.writeFile(at, new Uint8Array(0), { mode, exclusive: true });
+      return false;
+    }
     const st = {
       mode,
       mtime: Date.now(),
@@ -590,7 +592,8 @@ class DriverState {
       isDirectory: false,
       isSymbolicLink: false,
     };
-    this.drafts.set(at, new Draft(this.fs, at, st, this.buffer, { exclusive }));
+    this.drafts.set(at, new Draft(this.fs, at, st, this.buffer, true));
+    return true;
   }
 
   private async truncatedLater(at: string, st: WorkspaceStatLike): Promise<boolean> {
@@ -623,8 +626,7 @@ class DriverState {
     } else if (!st) {
       if (!flags.create) throw fsError('ENOENT', path);
       await this.parentMustBeDir(at, path);
-      this.created(at, (flags.owner?.mode ?? 0o644) & 0o7777, flags.exclusive);
-      drafting = true;
+      drafting = await this.createFile(at, flags);
     } else if (flags.truncate && flags.write && st.isFile) {
       if (await this.truncatedLater(at, st)) drafting = true;
       else await this.truncateTo(at, 0);
