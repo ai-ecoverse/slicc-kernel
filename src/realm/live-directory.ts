@@ -84,6 +84,7 @@ export function directoryAliases(
     const parent = directoryBasis(from, path);
     const fd = call({
       op: 'fd-reserve',
+      directoryLease: true,
       ...(parent && { parent }),
       meta: { dir: path, pathOnly: true },
       directoryId: id,
@@ -92,7 +93,10 @@ export function directoryAliases(
       root: LiveFsNode | undefined;
     const lease: DirectoryLease = {
       current() {
-        const route = call({ op: 'fd-directory-route', fd }) as { root: string; id: string } | null;
+        const route = call({ op: 'fd-directory-route', fd, directoryLease: true }) as {
+          root: string;
+          id: string;
+        } | null;
         if (route?.id !== id) throw new fs.ErrnoError(wasiErrno('ENOENT'));
         return route.root;
       },
@@ -102,7 +106,7 @@ export function directoryAliases(
       release() {
         if (--refs) return;
         try {
-          call({ op: 'fd-close', fd });
+          call({ op: 'fd-close', fd, directoryLease: true });
         } finally {
           if (root) {
             const a = anchors.get(root)!;

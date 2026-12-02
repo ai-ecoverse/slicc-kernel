@@ -20,6 +20,7 @@ import { SYNC_FS_OPS, type SyncFsResult } from '../realm/sync-fs-wire.ts';
 import {
   createSyncFsSabBridge,
   createSyncSabTransport,
+  directoryBookkeeping,
   lookedOutside,
   type SabPostLike,
   type SyncSabTransport,
@@ -773,7 +774,7 @@ function credSyncTransport(
 ): SyncSabTransport {
   return {
     call: (req, timeoutMs, label) => {
-      if (!FS_OPS.has(req.op)) early();
+      if (!FS_OPS.has(req.op) && !directoryBookkeeping(req)) early();
       const r = gated.call(req, timeoutMs, label);
       if (cred && req.op === 'proc-setcred' && r.ok && r.kind === 'json')
         Object.assign(cred, r.json);

@@ -69,6 +69,13 @@ export type AtomicsWaitLike = (
 
 const UNCOUNTED_OPS: ReadonlySet<string> = new Set([...SYNC_FS_OPS, 'cwd-check', 'cwd-chdir']);
 
+export function directoryBookkeeping(req: SyncSabRequestBody): boolean {
+  return (
+    (req.op === 'fd-directory-route' || req.op === 'fd-close' || req.op === 'fd-reserve') &&
+    req.directoryLease === true
+  );
+}
+
 let calls = 0;
 
 export function exactBody<T extends object>(
@@ -161,7 +168,7 @@ export function createSyncSabTransport(
       if (deps.memory) publishMemory(sab, deps.memory());
       const { req, transfer } = exactBody(asked, given);
       const id = ++seq;
-      calls += Number(!UNCOUNTED_OPS.has(req.op));
+      calls += Number(!UNCOUNTED_OPS.has(req.op) && !directoryBookkeeping(req));
       let out: Uint8Array | null = null;
       let status = 0;
       let offset = 0;

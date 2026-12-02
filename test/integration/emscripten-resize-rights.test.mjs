@@ -1,16 +1,85 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import { compileFunction } from 'node:vm';
 import { createNodeKernel } from '../../dist/node.js';
+import { directoryAliases } from '../../src/realm/live-directory.ts';
 import { createLiveVfsPlugin } from '../../src/realm/live-vfs-fs.ts';
+import { createSyncSabTransport } from '../../src/realm/sync-sab-bridge.ts';
+import {
+  encodeSabResult,
+  SAB_I_CHUNK,
+  SAB_I_SEQ,
+  SAB_I_STATE,
+  SAB_I_STATUS,
+  SAB_I_TOTAL,
+  SAB_STATE_READY,
+  sabViews,
+} from '../../src/realm/sync-sab-wire.ts';
 
 async function glueFs() {
   const glue = await readFile(new URL('fixtures/dotaccess/bin/dotaccess', import.meta.url), 'utf8');
   const load = compileFunction(`${glue}\nreturn FS;`, ['Module', 'require', '__dirname']);
   return load({ instantiateWasm: () => ({}) }, createRequire(import.meta.url), '.');
 }
+
+test('opening, checking and closing a glue directory lease does not refetch unrelated directory metadata with an idle peer', async (t) => {
+  const fs = await glueFs();
+  t.mock.method(performance, 'now', () => 1000);
+  const counts = new Map();
+  const bridge = {
+    changes: {
+      foreign: () => true,
+      now: () => 0,
+      renames: () => 0,
+      changedSince: () => ({ now: 0, changed: false }),
+    },
+    fromDirectory: () => bridge,
+    stat: () => ({ isDirectory: true, isFile: false, size: 0, mode: 0o755, ino: 1 }),
+    lstat(path) {
+      counts.set(path, (counts.get(path) ?? 0) + 1);
+      return { ...this.stat(), ino: path === '/w/other' ? 2 : 3 };
+    },
+  };
+  const sab = new SharedArrayBuffer(65536);
+  const { header, window } = sabViews(sab);
+  const ops = [];
+  const transport = createSyncSabTransport(sab, {
+    postMessage({ id, req }) {
+      ops.push(req.op);
+      const value =
+        req.op === 'fd-reserve'
+          ? 9
+          : req.op === 'fd-directory-route'
+            ? { root: '/w/held', id: '0:3' }
+            : null;
+      const { status, payload } = encodeSabResult({ ok: true, kind: 'json', json: value });
+      window.set(payload);
+      header[SAB_I_CHUNK] = header[SAB_I_TOTAL] = payload.length;
+      header[SAB_I_STATUS] = status;
+      header[SAB_I_SEQ] = id;
+      header[SAB_I_STATE] = SAB_STATE_READY;
+    },
+  });
+  fs.mkdir('/w');
+  fs.mount(createLiveVfsPlugin(fs), { root: '/w', bridge }, '/w');
+  directoryAliases(fs, transport, 1);
+  fs.stat('/w/other');
+  const before = counts.get('/w/other');
+  const dir = fs.open('/w/held', 'r');
+  fs.stat('/w/other');
+  dir.sliccDirectory.current();
+  fs.stat('/w/other');
+  fs.close(dir);
+  fs.stat('/w/other');
+  assert.deepEqual(ops, ['fd-reserve', 'fd-directory-route', 'fd-close']);
+  assert.equal(counts.get('/w/other'), before);
+  transport.call({ op: 'fd-close', fd: 6 }, 1000, 'close ordinary file');
+  fs.stat('/w/other');
+  assert.equal(counts.get('/w/other'), before + 1);
+});
 
 test('the Emscripten filesystem requests write access for a pathname resize even when the file is already open', async () => {
   const fs = await glueFs();

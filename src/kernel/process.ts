@@ -153,7 +153,7 @@ export type WasmSyscall =
       peek?: boolean;
     }
   | { op: 'fd-write'; fd: number; body: Uint8Array; nonblock?: boolean }
-  | { op: 'fd-close'; fd: number }
+  | { op: 'fd-close'; fd: number; directoryLease?: true }
   | { op: 'fd-pipe' }
   | { op: 'fd-poll'; fd: number }
   | {
@@ -211,10 +211,11 @@ export type WasmSyscall =
       min?: number;
       meta?: HeldMeta;
       directoryId?: string;
+      directoryLease?: true;
       parent?: DirectoryBasis;
     }
   | { op: 'fd-search-dir'; fd: number; hold?: true }
-  | { op: 'fd-directory-route'; fd: number }
+  | { op: 'fd-directory-route'; fd: number; directoryLease?: true }
   | { op: 'fd-directory-state'; fd: number }
   | { op: 'fd-hold-dir'; path: string; id: string }
   | { op: 'fd-meta'; fd: number; meta: HeldMeta }

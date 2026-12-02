@@ -1336,7 +1336,12 @@ function directoryStreams(h: LiveHelpers, raw: LiveStreamOps): LiveStreamOps {
         } else if (h.Fs.isDir(s.node.mode) && h.Fs.sliccDirectoryHold) {
           const path = liveNodePath(s.node);
           const lease = h.call(() =>
-            h.Fs.sliccDirectoryHold!(path, h.statOf(s.node), h.bridgeOf(s.node), routeOf(s.node))
+            h.Fs.sliccDirectoryHold!(
+              path,
+              s.node.live.stat ?? h.statOf(s.node),
+              h.bridgeOf(s.node),
+              routeOf(s.node)
+            )
           );
           if (lease) s.sliccDirectory = lease;
         }
