@@ -1,3 +1,4 @@
+import { type DetachedInode, detachedInode } from '../fs/detached-inode.ts';
 import type { InheritedSlot } from '../kernel/children.ts';
 import type { DeviceAccess, DeviceMeta, KernelDevice } from '../kernel/fd-table.ts';
 import type { ForkStream, KernelStreamEntry } from '../kernel/protocol.ts';
@@ -17,7 +18,7 @@ interface LiveNodeBag {
     data?: Uint8Array;
     len?: number;
     handle?: number;
-    stat?: { ino?: number };
+    stat?: Partial<DetachedInode> & { ino?: number };
     ranged?: {
       pinnedVersion?: string;
       size(): number;
@@ -78,7 +79,13 @@ export function vfsPromoter(
         stream.flags,
         stream.position,
         contents !== undefined
-          ? { contents, orphan: true }
+          ? {
+              contents,
+              orphan: detachedInode({
+                ...(stream.node as LiveNodeBag).live?.stat,
+                mode: stream.node.mode,
+              }),
+            }
           : Object.keys(held).length > 0
             ? held
             : undefined

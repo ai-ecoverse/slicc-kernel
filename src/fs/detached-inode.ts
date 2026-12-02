@@ -1,0 +1,29 @@
+import type { Cred } from '../kernel/cred.ts';
+import { permits, R_OK, W_OK } from './access.ts';
+
+export interface DetachedInode {
+  uid: number;
+  gid: number;
+  mode: number;
+  readonly: boolean;
+}
+
+export function detachedInode(st?: Partial<DetachedInode>): DetachedInode {
+  return {
+    uid: st?.uid ?? 0,
+    gid: st?.gid ?? 0,
+    mode: st?.mode ?? 0o600,
+    readonly: !!st?.readonly,
+  };
+}
+
+export function reopenAccess(flags: number): number {
+  const access = flags & 3;
+  return (access === 1 ? 0 : R_OK) | (access !== 0 || flags & 0o1000 ? W_OK : 0);
+}
+
+export function reopenError(inode: DetachedInode, flags: number, cred?: Readonly<Cred>) {
+  const want = reopenAccess(flags);
+  if (want & W_OK && inode.readonly) return 'EROFS';
+  if (cred && !permits(cred, inode, want, false)) return 'EACCES';
+}
