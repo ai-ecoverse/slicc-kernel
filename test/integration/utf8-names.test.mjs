@@ -67,6 +67,16 @@ const JS = `export default async function main(ctx) {
 }
 `;
 
+test('Bash creates a short Latin-1 pathname that coreutils can read back', async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  const r = await kernel.run(['bash', '-c', String.raw`echo hi > $'caf\xe9' && cat $'caf\xe9'`], {
+    cwd: '/tmp',
+  });
+  assert.deepEqual([r.status, r.stdout, r.stderr], [0, 'hi\n', '']);
+});
+
 const bytes = (n) => Buffer.byteLength(n);
 const sorted = (list) => [...list].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
 
