@@ -16,6 +16,7 @@ import {
   removable,
   renamable,
   retimable,
+  searchable,
   writable,
 } from '../fs/dac.ts';
 import { detachedError } from '../fs/detached-inode.ts';
@@ -444,7 +445,7 @@ async function guard(
   req: SyncFsRequest,
   cwd: string,
   target: Guard
-): Promise<GuardPaths | undefined> {
+): Promise<GuardPaths | 'existing-directory' | undefined> {
   const { op } = req;
   if (FOLLOWING.has(op) || NOT_FOLLOWING.has(op)) {
     const walked = await need(g, op, path, 0, { follow: FOLLOWING.has(op) });
@@ -459,7 +460,7 @@ async function guard(
       return { path: w };
     }
     case 'mkdir': {
-      await makeIn(g, op, path, !req.exclusive);
+      if (await makeIn(g, op, path, !req.exclusive)) return 'existing-directory';
       return { path: await walkSafe(g, path, false) };
     }
     case 'create':
@@ -494,7 +495,9 @@ async function guard(
           () => true,
           () => false
         ));
-      await (there ? writable(target, op, to) : inParent(target, op, to));
+      await (there
+        ? writable(target, op, to)
+        : inParent(target, op, to, req.exclusive ? 'exclusive' : false));
       return { path: await walkSafe(g, path, true), arg2: await walkSafe(target, to, false) };
     }
     case 'link': {
@@ -708,20 +711,30 @@ const CONTENT = new Set<SyncFsOp>(['write', 'pwrite', 'append', 'truncate']);
 
 const REMOVING = new Set<SyncFsOp>(['unlink', 'rmdir', 'rm', 'rename']);
 
-async function mayChange(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
+async function mayChange(
+  entry: SyncFsTokenEntry,
+  path: string,
+  req: SyncFsRequest,
+  g: Guard,
+  target: Guard
+) {
   const { mayChange } = entry.fs;
   if (!mayChange) return;
   const { op } = req;
+  const check = async (guard: Guard, at: string, follow: boolean, whole = false) => {
+    await searchable(guard, op, at, follow);
+    await mayChange.call(entry.fs, at, follow, whole);
+  };
   if (op === 'copy') {
-    return mayChange.call(entry.fs, entry.fs.resolvePath(entry.cwd, req.arg2 ?? ''), false);
+    return check(target, entry.fs.resolvePath(entry.cwd, req.arg2 ?? ''), false);
   }
-  if (CONTENT.has(op) && req.handle === undefined) return mayChange.call(entry.fs, path, true);
+  if (CONTENT.has(op) && req.handle === undefined) return check(g, path, true);
   if (!CHANGING.has(op)) return;
   const follow = op === 'utimes' || op === 'chmod' || op === 'chown';
-  await mayChange.call(entry.fs, path, follow, REMOVING.has(op));
+  await check(g, path, follow, REMOVING.has(op));
   if (op === 'rename' || op === 'link') {
     const to = entry.fs.resolvePath(entry.cwd, req.arg2 ?? '');
-    await mayChange.call(entry.fs, to, false, op === 'rename');
+    await check(target, to, false, op === 'rename');
   }
 }
 
@@ -729,19 +742,19 @@ async function guarded(
   entry: SyncFsTokenEntry,
   path: string,
   req: SyncFsRequest
-): Promise<{ refused: SyncFsResult } | { paths?: GuardPaths }> {
+): Promise<{ result: SyncFsResult } | { paths?: GuardPaths }> {
   const g = guardOf(entry);
   if (!g) return {};
   if (LOOKS.has(req.op) && (await entry.holdsKept?.(path))) return {};
   try {
-    await mayChange(entry, path, req);
     const target = entry.targetStart === g.start ? g : { ...g, start: entry.targetStart };
+    await mayChange(entry, path, req, g, target);
     const paths = await guard(g, path, req, entry.cwd, target);
-    return { paths };
+    return paths === 'existing-directory' ? { result: done } : { paths };
   } catch (err) {
     const refusal = (err as { code?: unknown }).code === 'EACCES';
     const refused = req.op === 'exists' && refusal ? json(false) : toErrno(err);
-    return { refused };
+    return { result: refused };
   }
 }
 
@@ -1145,7 +1158,7 @@ async function rmPermitted(
   const st = await entry.fs.lstat(path).catch(() => undefined);
   if (!st?.isDirectory) return refused;
   const unlisted = await guarded(entry, path, { ...req, op: 'readdir' });
-  if ('refused' in unlisted) return unlisted.refused;
+  if ('result' in unlisted) return unlisted.result;
   const names = await entry.fs.readdir(path).catch(() => undefined);
   if (!names) return refused;
   let first: SyncFsResult | undefined;
@@ -1191,7 +1204,7 @@ async function guardAndResolve(
   req: SyncFsRequest
 ): Promise<SyncFsResult | Resolved> {
   const result = await guarded(entry, path, req);
-  if ('refused' in result) return result.refused;
+  if ('result' in result) return result.result;
   const { noLinks } = entry;
   const { paths } = result;
   if (paths?.expected)

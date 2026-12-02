@@ -9,6 +9,7 @@ import {
   heldRetimable,
   inParent,
   openable,
+  searchable,
   TTY_MODE,
   ttyOpenable,
 } from '../fs/dac.ts';
@@ -1775,8 +1776,8 @@ export class WasmProcess {
     if (typeof alias === 'object')
       throw Object.assign(new Error(alias.refused), { code: alias.refused });
     if (alias !== undefined) return this.openProc(req, alias);
+    await this.protectOpen(req);
     await refuseReadonly(this.options.fs, req.path, req.flags, req);
-    if (this.writesAt(req)) await this.options.fs.mayChange?.(req.path, !req.exclusive);
     await this.mayOpen(req);
     if (req.fifo && !req.exclusive && !(req.flags & O_PATH)) {
       const opened = await this.openFifo(req, cancelled);
@@ -1891,6 +1892,16 @@ export class WasmProcess {
   ): Promise<void> {
     if (this.writesAt(req) && this.options.readonlyAt?.(path)) throw new KernelError('EROFS');
     if (writesData(req)) await this.options.fs.mayWrite?.(path);
+  }
+
+  private async protectOpen(req: Extract<FdSyscall, { op: 'fd-open-vfs' }>): Promise<void> {
+    const { fs } = this.options;
+    if (!fs.mayChange || !this.writesAt(req)) return;
+    const guard = req.handle === undefined ? this.guarded() : undefined;
+    if (guard) await searchable(guard, 'open', req.path, !req.exclusive);
+    await fs.mayChange(req.path, !req.exclusive);
+    if (guard && req.exclusive && (await present(fs, req.path, false)))
+      throw new KernelError('EEXIST');
   }
 
   private writesAt(req: Extract<FdSyscall, { op: 'fd-open-vfs' }>): boolean {
