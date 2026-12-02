@@ -34,9 +34,6 @@ const S_IFIFO = 0o010000;
 const S_IFMT = 0o170000;
 const PERM_MASK = 0o7777;
 
-const DEFAULT_DIR_PERM = 0o755;
-
-const UMASK = 0o022;
 const SEEK_CUR = 1;
 const SEEK_END = 2;
 
@@ -958,14 +955,9 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       parent.live.listed = undefined;
       const path = childPath(parent, name);
       const bridge = bridgeOf(parent);
-      const perm = bridge.owners ? mode & PERM_MASK : undefined;
-      if (Fs.isDir(mode) && perm !== undefined) {
+      const perm = mode & PERM_MASK;
+      if (Fs.isDir(mode)) {
         call(() => bridge.mkdir(path, perm));
-      } else if (Fs.isDir(mode)) {
-        call(() => bridge.mkdir(path));
-
-        const masked = mode & PERM_MASK & ~UMASK;
-        if (masked !== DEFAULT_DIR_PERM) metadataCall(() => bridge.chmod(path, masked));
       } else if (Fs.isFile(mode)) {
         call(() =>
           bridge.create

@@ -319,22 +319,19 @@ async function run(
       return done;
     case 'copy':
       return copyOp(entry, path, req);
-    case 'mkfifo': {
+    case 'mkfifo':
+    case 'create': {
       const mode = (req.mode ?? 0o666) & 0o7777;
       const owner = ownerFor(entry, mode) ?? {
         uid: 0,
         gid: 0,
         mode: mode & ~(entry.umask?.() ?? 0o022),
       };
-      await createExclusive(fs, path, { ...owner, fifo: true });
+      await createExclusive(fs, path, req.op === 'mkfifo' ? { ...owner, fifo: true } : owner);
+      if (req.op === 'create' && req.opening) entry.created?.add(path);
       entry.fresh?.(path);
       return done;
     }
-    case 'create':
-      await createExclusive(fs, path, ownerFor(entry, req.mode ?? 0o666));
-      if (req.opening) entry.created?.add(path);
-      entry.fresh?.(path);
-      return done;
     case 'readlink':
       return json(await fs.readlink(path));
     case 'chmod': {
