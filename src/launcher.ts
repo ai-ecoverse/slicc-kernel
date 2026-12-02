@@ -460,6 +460,7 @@ interface Compiled {
   module: WebAssembly.Module;
   memory?: ImportedMemory;
   foreign?: ForeignResults | undefined;
+  pathImports: boolean[];
   named: boolean;
 }
 
@@ -2548,7 +2549,8 @@ export class Launcher {
         : await this.keyed(path, caller, asked, destination);
       const bytes = sum === undefined ? read : await this.pinnedBytes(pin, read);
       const memory = importedMemory(bytes);
-      const foreign = foreignImports(bytes);
+      const pathImports: boolean[] = [];
+      const foreign = foreignImports(bytes, pathImports);
       const libc = libcVersionOf(bytes);
       const named = customSectionsOf(bytes, 'name').length > 0;
       const compiled = this.compile
@@ -2556,7 +2558,7 @@ export class Launcher {
         : await WebAssembly.compile(bytes as BufferSource);
       if (libc !== undefined) this.libcs.set(compiled, libc);
       return {
-        value: { module: compiled, ...(memory ? { memory } : {}), foreign, named },
+        value: { module: compiled, ...(memory ? { memory } : {}), foreign, pathImports, named },
         key: sum === undefined ? readKey : key,
       };
     });
@@ -2845,11 +2847,11 @@ export class Launcher {
       return this.kernelProgram(target, caller);
     }
     if (target.abi !== 'wasi') {
-      const [glue, { module }] = await Promise.all([
+      const [glue, { module, pathImports }] = await Promise.all([
         this.text(target.glue, caller, asked),
         this.module(target.wasm, caller, asked && modulePath(asked)),
       ]);
-      return { glue, module, path: target.glue };
+      return { glue, module, path: target.glue, pathImports };
     }
     const { module, memory, foreign, named } = await this.module(target.wasm, caller, asked);
     const names =
@@ -3948,11 +3950,16 @@ export class Launcher {
     if (!open) void this.mounts.commit(at).catch(() => undefined);
   }
 
-  private signalMasksOf(pid: number): { sigIgn?: number; sigCgt?: number; sigBlk?: number } {
+  private signalMasksOf(
+    pid: number
+  ): Pick<ProcessInfo, 'sigIgn' | 'sigCgt' | 'sigBlk' | 'sigBlkHi'> {
     const masks = this.processes.get(pid)?.signalMasks?.();
-    const [blocked] = this.blockedBy(pid);
-    const sigBlk = blocked ? { sigBlk: blocked } : {};
-    return masks ? { sigIgn: masks.ignored, sigCgt: masks.caught, ...sigBlk } : sigBlk;
+    const [low, high] = this.blockedBy(pid);
+    return {
+      ...(masks ? { sigIgn: masks.ignored, sigCgt: masks.caught } : {}),
+      ...(low ? { sigBlk: low } : {}),
+      ...(high ? { sigBlkHi: high } : {}),
+    };
   }
 
   private controlsJobs(pid: number): boolean {
@@ -4825,7 +4832,7 @@ export class Launcher {
 
   private processView(fs: KernelFs, nodes: VfsNodes, unlinked: UnlinkedKeeper): KernelFs {
     const kept = keepingOpen(fs, nodes, (path) => this.changes.publish(path));
-    return this.textBusy.view(this.swaps.wrap(unlinked.wrap(kept)));
+    return this.textBusy.view(this.swaps.wrap(unlinked.wrap(kept, (p) => nodes.entryKey(p))));
   }
 
   private async starting(

@@ -9,7 +9,7 @@ import {
 import { WasiExit, type WasiFunction } from '../wasi/wasi-host.ts';
 import type { EmContext } from './context.ts';
 import { EM, errnoOf, positive } from './errno.ts';
-import { type FilesState, seekDir } from './files.ts';
+import { type FilesState, pathOnly, refusePathOnly, seekDir } from './files.ts';
 import { sigpipeSpared } from './net.ts';
 
 const EINTR = 27;
@@ -141,6 +141,7 @@ export function wasiImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
   const call = (name: string): WasiFunction => emscriptenErrnos(host[name] as WasiFunction);
   return {
     fd_write: (fd: number, iov: number, n: number, out: number) => {
+      if (pathOnly(ctx, fd)) return EM.BADF;
       holdStopped(ctx);
       const r = streamed(ctx, fd)
         ? restarting(ctx, streamWrite(ctx), [fd, iov, n, out])
@@ -149,16 +150,19 @@ export function wasiImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
       return r;
     },
     fd_read: (fd: number, iov: number, n: number, out: number) => {
+      if (pathOnly(ctx, fd)) return EM.BADF;
       holdStopped(ctx);
       const r = restarting(ctx, call('fd_read'), [fd, iov, n, out]);
       afterStopped(ctx);
       return r;
     },
     fd_pread: (fd: number, iov: number, n: number, at: bigint, out: number) => {
+      if (pathOnly(ctx, fd)) return EM.BADF;
       if (at < 0n || at > BigInt(Number.MAX_SAFE_INTEGER)) return EM.OVERFLOW;
       return call('fd_pread')(...([fd, iov, n, at, out] as never[])) ?? 0;
     },
     fd_pwrite: (fd: number, iov: number, n: number, at: bigint, out: number) => {
+      if (pathOnly(ctx, fd)) return EM.BADF;
       if (at < 0n || at > BigInt(Number.MAX_SAFE_INTEGER)) return EM.OVERFLOW;
       return call('fd_pwrite')(...([fd, iov, n, at, out] as never[])) ?? 0;
     },
@@ -170,6 +174,7 @@ export function wasiImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
     },
     fd_seek: positive((fd: number, offset: bigint, whence: number, out: number) => {
       const e = ctx.host.fds.get(fd);
+      refusePathOnly(ctx, fd);
       if (e.type === 'dir') {
         const pos = seekDir(state, e, Number(offset), whence);
         mem.view().setBigInt64(out, BigInt(pos), true);
@@ -179,6 +184,7 @@ export function wasiImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
     }),
     fd_sync: positive((fd: number) => {
       const e = ctx.host.fds.get(fd);
+      refusePathOnly(ctx, fd);
       if (e.type === 'file') ctx.host.fds.synced(e.file);
       else if (e.type === 'kernel' && ctx.host.fds.kind(fd, e) === 'file') ctx.sys.flush(fd);
     }),

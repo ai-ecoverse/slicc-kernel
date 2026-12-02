@@ -4,6 +4,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { MemoryMeta } from '../../src/fs/meta.ts';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 const fixture = new URL('./fixtures/fdalias/', import.meta.url);
@@ -369,6 +370,193 @@ test('stat and timestamp operations through a slashed alias of a kernel-backed d
   assert.deepEqual(times, { status: 0, stdout: '3 4\n', stderr: '' });
 });
 
+test('futimens stays on the held inode when its parent is renamed during the timestamp update', async (t) => {
+  const meta = new MemoryMeta();
+  const kernel = await createNodeKernel({ meta, users: 'off' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  const py = (code, ...args) => kernel.run(['python3', '-c', code, ...args], { cwd: '/tmp' });
+  const setup = await py(
+    "import os;os.makedirs('tree/d');os.symlink('tree','alias');open('tree/d/f','w').close()"
+  );
+  assert.equal(setup.status, 0, setup.stderr);
+  const entered = Promise.withResolvers(),
+    resume = Promise.withResolvers();
+  const update = meta.update.bind(meta);
+  let armed = true;
+  meta.update = async (path, change) => {
+    if (path === '/tmp/tree/d/f' && armed) {
+      const [before] = await meta.get([path]);
+      if (change(before)?.mtimeMs === 3000) {
+        armed = false;
+        entered.resolve();
+        await resume.promise;
+      }
+    }
+    return update(path, change);
+  };
+  const child = 'import os;os.utime(47,ns=(2000000000,3000000000))';
+  const writer = py(
+    "import os,sys; a=(os.POSIX_SPAWN_OPEN,47,'tree/d/f',os.O_RDONLY,0); p=os.posix_spawnp('python3',['python3','-c',sys.argv[1]],os.environ,file_actions=[a]);sys.exit(os.waitstatus_to_exitcode(os.waitpid(p,0)[1]))",
+    child
+  );
+  let renamer;
+  try {
+    assert.equal(
+      await Promise.race([entered.promise.then(() => true), writer.then(() => false)]),
+      true
+    );
+    renamer = py(
+      "import os;os.rename('alias/d','moved');os.mkdir('tree/d');open('tree/d/f','w').close()"
+    );
+    await Promise.race([
+      renamer,
+      new Promise((r) => {
+        const timer = setTimeout(r, 750);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    resume.resolve();
+  }
+  for (const task of [writer, renamer]) {
+    const r = await task;
+    assert.equal(r.status, 0, r.stderr);
+  }
+  const read = await py(
+    "import os;print(os.stat('moved/f').st_mtime_ns,os.stat('tree/d/f').st_mtime_ns != 3000000000)"
+  );
+  assert.deepEqual(read, { status: 0, stdout: '3000000000 True\n', stderr: '' });
+});
+
+for (const users of ['off', 'enforce']) {
+  test(`two omitted times do not resolve a bad fd or touch file or directory ctime, users ${users}`, async (t) => {
+    const { kernel, bash } = await kernelWith(t, users);
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    const setup = await bash('mkdir -p /tmp/keep-dir && touch /tmp/keep-file');
+    assert.equal(setup.status, 0, setup.stderr);
+    const ctimes = async () => (await bash("stat -c '%z' /tmp/keep-dir /tmp/keep-file")).stdout;
+    const before = await ctimes();
+    const run = await kernel.run([
+      'python3',
+      '-c',
+      [
+        'import os, ctypes',
+        'change=ctypes.CDLL(None).__wasi_fd_filestat_set_times',
+        'change.argtypes=[ctypes.c_int,ctypes.c_uint64,ctypes.c_uint64,ctypes.c_int]',
+        "for fd in [9999,os.open('/tmp/keep-file',os.O_RDONLY),os.open('/tmp/keep-dir',os.O_RDONLY | os.O_DIRECTORY)]:",
+        '    print(change(fd,0,0,0))',
+      ].join('\n'),
+    ]);
+    assert.deepEqual(
+      [run.status, run.stdout, await ctimes()],
+      [0, '0\n0\n0\n', before],
+      run.stderr
+    );
+  });
+}
+
+test('fstat describes the held FIFO after unlink, replacement, and loss of parent search permission', async (t) => {
+  const { kernel } = await kernelWith(t, 'enforce');
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  await kernel.users.add({ name: 'cone' });
+  const probe = [
+    'import os,stat,errno',
+    'def test(tag):',
+    "    path=tag+'/p'",
+    '    os.mkdir(tag); os.mkfifo(path,0o640)',
+    '    fd=os.open(path,os.O_RDWR); dup=os.dup(fd)',
+    '    os.utime(dup,ns=(3000000000,4000000000)); original=os.stat(path)',
+    "    if tag=='unlinked': os.unlink(path)",
+    "    if tag=='replaced': os.rename(path,tag+'/q');open(path,'w').write('replacement')",
+    "    if tag=='denied':",
+    '        os.chmod(tag,0)',
+    '        try: os.open(path,os.O_RDONLY|os.O_NONBLOCK)',
+    "        except PermissionError: print('parent search denied',flush=True)",
+    '    try:',
+    '        st=os.fstat(fd)',
+    '        print(tag,stat.S_ISFIFO(st.st_mode),st.st_ino==original.st_ino,st.st_size,',
+    '              stat.S_IMODE(st.st_mode)==stat.S_IMODE(original.st_mode),st.st_uid==os.geteuid(),',
+    '              st.st_atime_ns,st.st_mtime_ns,flush=True)',
+    '    except OSError as e: print(tag,errno.errorcode.get(e.errno,e.errno),flush=True)',
+    '    finally: os.close(fd);os.close(dup)',
+    "for case in ('unlinked','replaced','denied'): test(case)",
+  ].join('\n');
+  const r = await kernel.run(['python3', '-c', probe], { cwd: '/home/cone', user: 'cone' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.stdout.trimEnd().split('\n'), [
+    'unlinked True True 0 True True 3000000000 4000000000',
+    'replaced True True 0 True True 3000000000 4000000000',
+    'parent search denied',
+    'denied True True 0 True True 3000000000 4000000000',
+  ]);
+});
+
+test('JS and Emscripten stat of an inherited FIFO use its held identity after its name is replaced', async (t) => {
+  for (const emscripten of ['glue', 'kernel']) {
+    const kernel = await createNodeKernel({ users: 'enforce', emscripten });
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    await kernel.writeFile(
+      '/node_modules/fifo-stat/package.json',
+      JSON.stringify({
+        name: 'fifo-stat',
+        slicc: { commands: { 'fifo-stat': { abi: 'js', module: 'main.mjs' } } },
+      })
+    );
+    await kernel.writeFile(
+      '/node_modules/fifo-stat/main.mjs',
+      "export default async function main(ctx) { const st = await ctx.fs.stat('/dev/fd/53'); await ctx.write(1, [st.mode & 0o170000,st.ino,st.atimeMs,st.mtimeMs].join(' ') + '\\n'); }"
+    );
+    const probe = [
+      'import os',
+      "os.mkfifo('p',0o640)",
+      "fd=os.open('p',os.O_RDWR)",
+      'os.utime(fd,ns=(2000000000,3000000000))',
+      "print(os.stat('p').st_ino,flush=True)",
+      "os.rename('p','q');open('p','w').write('new')",
+      "for argv in [['fifo-stat'], ['stat','-L','-c','%F %i %X %Y','/dev/fd/53']]:",
+      '    p=os.posix_spawnp(argv[0],argv,os.environ,file_actions=[(os.POSIX_SPAWN_DUP2,fd,53)])',
+      '    assert os.waitstatus_to_exitcode(os.waitpid(p,0)[1])==0',
+    ].join('\n');
+    const r = await kernel.run(['python3', '-c', probe], { cwd: '/tmp' });
+    const [ino, js, em] = r.stdout.trimEnd().split('\n');
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(js, [0o10000, ino, 2000, 3000].join(' '));
+    assert.equal(em, ['fifo', ino, 2, 3].join(' '));
+  }
+});
+
+test('futimens updates the inode read through a FIFO, device and terminal fd and their names', async (t) => {
+  const { kernel } = await kernelWith(t, 'enforce');
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  const body = [
+    'import os',
+    "os.mkfifo('pipe')",
+    "for name,fd in [('pipe', os.open('pipe',os.O_RDWR)),('/dev/null',os.open('/dev/null',os.O_RDONLY)),('/dev/ptmx',47)]:",
+    '    os.utime(fd,ns=(3000000000,4000000000))',
+    '    def times(st): return (st.st_atime_ns,st.st_mtime_ns)',
+    '    print(name,times(os.fstat(fd)),times(os.stat(name)),flush=True)',
+    "print('slave unchanged',os.stat('/dev/pts/0').st_mtime_ns!=4000000000)",
+    "ur=os.open('/dev/urandom',os.O_RDONLY);rd=os.open('/dev/random',os.O_RDONLY)",
+    'os.utime(ur,ns=(5000000000,6000000000));os.utime(rd,ns=(7000000000,8000000000))',
+    "print('distinct',os.fstat(ur).st_mtime_ns,os.stat('/dev/random').st_mtime_ns,len(os.read(rd,3)))",
+  ].join('\n');
+  const r = await kernel.run(
+    ['bash', '-c', 'exec 47</dev/ptmx; exec python3 -c "$1"', 'test', body],
+    { cwd: '/tmp' }
+  );
+  assert.deepEqual(r, {
+    status: 0,
+    stdout:
+      ['pipe', '/dev/null', '/dev/ptmx']
+        .map((n) => n + ' (3000000000, 4000000000) (3000000000, 4000000000)\n')
+        .join('') + 'slave unchanged True\ndistinct 6000000000 8000000000 3\n',
+    stderr: '',
+  });
+});
+
 test('futimens on inherited kernel fds keeps buffered writes and uses the two-NOW permission rule', async (t) => {
   const { kernel } = await kernelWith(t, 'enforce');
   await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
@@ -392,7 +580,7 @@ test('futimens on inherited kernel fds keeps buffered writes and uses the two-NO
     "print(os.stat('written').st_mtime_ns, open('written').read(), flush=True)",
     "os.unlink('orphan')",
     'for fd in [45, 46]:',
-    '    try: os.utime(fd, ns=(1000000000, 1000000000)); print(fd, 0)',
+    '    try: os.utime(fd, ns=(1000000000, 1000000000)); print(fd, os.fstat(fd).st_mtime_ns)',
     '    except OSError as e: print(fd, errno.errorcode.get(e.errno, e.errno))',
   ].join('\n');
   const parent = [
@@ -408,7 +596,7 @@ test('futimens on inherited kernel fds keeps buffered writes and uses the two-NO
   });
   assert.deepEqual(result, {
     status: 0,
-    stdout: 'EPERM\n0\nEACCES\n3000000000 data\n45 0\n46 0\n',
+    stdout: 'EPERM\n0\nEACCES\n3000000000 data\n45 1000000000\n46 EPERM\n',
     stderr: '',
   });
 });

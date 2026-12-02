@@ -215,6 +215,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   private lastHandle = 0;
   private owning: string | undefined;
   private readonly bound = new Map<number, { ino: number; fid?: string }>();
+  private readonly modes = new Map<number, number>();
   private readonly doubted = new Map<number, number>();
   private doubts = 0;
 
@@ -299,6 +300,10 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     return this.handles.has(handle);
   }
 
+  accessOf(handle: number): number | undefined {
+    return this.modes.get(handle);
+  }
+
   keeps(hidden: string): boolean {
     for (const file of this.uses.keys()) if (file.hidden === hidden) return true;
     for (const file of this.unlinked.values()) if (file.hidden === hidden) return true;
@@ -353,7 +358,8 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     real?: string,
     handle?: number,
     ino?: number,
-    fid?: string
+    fid?: string,
+    access = 0
   ): number | undefined {
     if (open) {
       const made = this.holdOpen(path, on, real, handle);
@@ -363,6 +369,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
       }
       if (made !== undefined && ino !== undefined)
         this.bound.set(made, fid === undefined ? { ino } : { ino, fid });
+      if (made !== undefined) this.modes.set(made, access);
       return made;
     }
     this.holdWrite(path, on);
@@ -376,6 +383,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     if (handle !== undefined) {
       const kept = this.keptHandles.get(handle);
       this.handles.delete(handle);
+      this.modes.delete(handle);
       this.keptHandles.delete(handle);
       if (kept) this.letGo(kept);
     }
@@ -383,7 +391,10 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     if (count > 0) this.opens.set(key, count);
     else {
       this.opens.delete(key);
-      for (const id of this.handlesAt(key)) this.handles.delete(id);
+      for (const id of this.handlesAt(key)) {
+        this.handles.delete(id);
+        this.modes.delete(id);
+      }
       const kept = this.unlinked.get(key);
       if (kept) this.letGo(kept, true);
       for (const [alias, target] of this.aliases) if (target === key) this.aliases.delete(alias);

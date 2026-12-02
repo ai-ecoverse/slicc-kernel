@@ -51,6 +51,14 @@ export function sigbit(sig: number): number {
   return 1 << sig;
 }
 
+export function kernelSignalWord(libc: number): number {
+  return (libc << 1) | (libc >>> 31);
+}
+
+export function libcSignalWord(kernel: number): number {
+  return (kernel >>> 1) | (kernel << 31);
+}
+
 export function signalsIn(mask: number): number[] {
   const out: number[] = [];
   for (let sig = 1; sig <= 31; sig++) if (mask & sigbit(sig)) out.push(sig);

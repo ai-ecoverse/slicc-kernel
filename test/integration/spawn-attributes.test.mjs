@@ -62,6 +62,34 @@ test('a WASIX spawn from a pthread supplies standard input when starting bash', 
   });
 });
 
+test('a pthread passes an open device stdin to its child through both spawn imports', async () => {
+  const got = await kernel.run(['bash', '-c', '/tmp/spawnattrs.wasm thread-stdin </dev/zero']);
+  assert.deepEqual(got, { status: 0, stdout: 'byte 00\nbyte 00\n', stderr: '' });
+});
+
+for (const caller of ['main', 'thread']) {
+  test(`a WASIX parent can open and dup device stdio and spawn a WASIX child through either import from ${caller}`, async () => {
+    const got = await kernel.run(['/tmp/spawnattrs.wasm', 'open-stdio', caller]);
+    assert.deepEqual(got, {
+      status: 0,
+      stdout: '',
+      stderr: 'read=1 byte=0 written=10\n'.repeat(2),
+    });
+  });
+}
+
+test('SETSIGMASK and an inherited mask preserve signals 1–64 except KILL and STOP, in sigmask_set and SigBlk', async () => {
+  for (const [lo, hi, want] of [
+    ['ffffffff', 'ffffffff', 'fffffffffffbfeff'],
+    ['80000000', '0', '0000000080000000'],
+    ['0', '80000001', '8000000100000000'],
+  ]) {
+    const got = await kernel.run(['/tmp/spawnattrs.wasm', 'mask-children', lo, hi]);
+    const line = `mask ${want}\nSigBlk:\t${want}\n`;
+    assert.deepEqual(got, { status: 0, stdout: line + line, stderr: '' });
+  }
+});
+
 test('a WASIX spawn with a close action on stdin starts Python with an empty input device', async () => {
   assert.deepEqual(await kernel.run(['/tmp/spawnattrs.wasm', 'close'], { stdin: 'parent input' }), {
     status: 0,
@@ -104,10 +132,11 @@ test('an attribute spawn searches its supplied PATH from the action cwd, even fo
   assert.deepEqual(await run(0, 'bin', 'path-only'), { status: 44, stdout: '', stderr: '' });
 });
 
-test('proc_spawn3 and posix_spawn1 report the same open-action errors', async () => {
+test('proc_spawn3 and posix_spawn1 report the same open-action results', async () => {
   const setup = await kernel.run(['bash', '-c', 'ln -s /tmp/attr-loop /tmp/attr-loop']);
   assert.equal(setup.status, 0, setup.stderr);
   for (const [path, oflags, errno] of [
+    ['/dev/null', 0, 0],
     ['/tmp/report.py', 0, 0],
     ['/tmp/report.py', 2, 54],
     ['/tmp', 8, 31],

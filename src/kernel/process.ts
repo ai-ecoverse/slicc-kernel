@@ -19,8 +19,14 @@ import type { Replacements } from '../fs/unlinked.ts';
 import type { MountCall } from '../mount/syscall.ts';
 import { inBinfmtMisc, inProc, ProcTree, procAlias } from '../process/wasi/wasi-procfs.ts';
 import type { LinkRecord } from '../process/wasi/wasix-linker.ts';
+import { statJson } from '../realm/sync-fs-dispatch.ts';
 import type { SourceCheck } from '../realm/sync-fs-token-registry.ts';
-import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
+import {
+  HOLD_READ,
+  HOLD_WRITE,
+  type SyncFsBridgeStat,
+  type SyncFsResult,
+} from '../realm/sync-fs-wire.ts';
 import type { BlockedMask } from '../realm/sync-sab-wire.ts';
 import {
   type SudoCall,
@@ -58,7 +64,8 @@ import {
   type KernelFile,
   kernelFdKind,
   memoryFile,
-  type OpenFile,
+  PATH_ONLY as O_PATH,
+  OpenFile,
   openAccess,
   openPipe,
   pollFile,
@@ -192,6 +199,7 @@ export type WasmSyscall =
   | { op: 'fd-path-renamed'; from: string; to: string }
   | { op: 'fd-seek'; fd: number; offset: number; whence: number }
   | { op: 'fd-select'; read: number[]; write: number[]; timeoutMs: number }
+  | { op: 'fd-open-ref'; path: string; stat: SyncFsBridgeStat }
   | { op: 'fd-info'; fd: number }
   | { op: 'fd-dup'; fd: number; min?: number }
   | { op: 'fd-reopen'; fd: number; write: boolean; ifAvailable?: boolean }
@@ -247,6 +255,7 @@ export type WasmSyscall =
   | { op: 'fd-open-tty'; name?: string }
   | { op: 'fd-tty-names' }
   | { op: 'fd-tty-owner'; name: string }
+  | { op: 'fd-dev-times'; path: string }
   | { op: 'fd-open-sealed'; flags: number }
   | { op: 'fd-open-clipboard'; flags: number }
   | { op: 'fd-clipboard-abort'; fd: number }
@@ -400,9 +409,18 @@ function isVfsSyscall(req: FdSyscall): req is VfsSyscall {
   );
 }
 
+const PATH_FD_OPS: ReadonlySet<string> = new Set([
+  'fd-info',
+  'fd-vfs-stat',
+  'fd-close',
+  'fd-dup',
+  'fd-cloexec',
+  'fd-search-dir',
+  'fd-directory-route',
+]);
+
 function resizeRights(file: KernelFile, posix?: boolean): void {
   if (!posix) return;
-  if (file.pathOnly) throw new KernelError('EBADF');
   if (!file.write) throw new KernelError('EINVAL');
 }
 
@@ -424,9 +442,13 @@ export interface FdInfo {
 
   access?: DeviceAccess;
 
+  pathOnly?: true;
+
   name?: string;
   terminal?: string;
   fifo?: string;
+  fifoStat?: ReturnType<typeof statJson>;
+  times?: Pick<import('./inode-times.ts').InodeTimes, 'atimeMs' | 'mtimeMs' | 'ctimeMs'>;
 }
 
 const SYSCALL_OPS: ReadonlySet<string> = new Set([
@@ -435,6 +457,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'fd-close',
   'fd-pipe',
   'fd-poll',
+  'fd-open-ref',
   'fd-open-vfs',
   'fd-seek',
   'fd-pread',
@@ -479,6 +502,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'fd-open-tty',
   'fd-tty-names',
   'fd-tty-owner',
+  'fd-dev-times',
   'fd-open-sealed',
   'fd-open-clipboard',
   'fd-clipboard-abort',
@@ -542,6 +566,7 @@ const MAX_READ = 1024 * 1024;
 const MAX_PREAD = 16 * 1024 * 1024;
 const O_NONBLOCK = 0o4000;
 const WRITE_ACCESS = 0o3;
+const PATH_FLAGS = O_PATH | 0o200000 | 0o400000;
 const KEYBOARD: ReadonlySet<number> = new Set([SIG.INT, SIG.QUIT, SIG.TSTP]);
 
 const STUCK_ESCAPES: ReadonlySet<number> = new Set([SIG.INT, SIG.TERM, SIG.QUIT, SIG.HUP]);
@@ -1128,7 +1153,19 @@ export class WasmProcess {
     preparedSpawn?: () => Promise<number>
   ): Promise<SyncFsResult> {
     const hook = testSyscallHook();
-    if (hook) await hook({ pid: this.pid, op: req.op });
+    if (hook) {
+      const clockBlock = block;
+      await hook({
+        pid: this.pid,
+        op: req.op,
+        onBlock: (notify) => {
+          block = () => {
+            clockBlock?.();
+            notify();
+          };
+        },
+      });
+    }
     this.options.onSyscall?.(req);
     this.calls += 1;
     const started = performance.now();
@@ -1179,6 +1216,14 @@ export class WasmProcess {
     preparedSpawn?: () => Promise<number>
   ): Promise<SyncFsResult> {
     try {
+      if (
+        'fd' in req &&
+        typeof req.fd === 'number' &&
+        !PATH_FD_OPS.has(req.op) &&
+        this.fds.has(req.fd) &&
+        this.fds.get(req.fd).file.pathOnly
+      )
+        throw new KernelError('EBADF');
       if (isFdSyscall(req)) return await this.fdSyscall(req, cancelled);
       if (isTtySyscall(req)) return await this.ttySyscall(req, cancelled);
       if (isJobSyscall(req)) return this.jobSyscall(req);
@@ -1525,7 +1570,24 @@ export class WasmProcess {
     return this.fds.install(this.options.outputFilter?.(file) ?? file, 3);
   }
 
+  private devTimes(path: string, change?: DeviceMetaChange): SyncFsResult {
+    if (deviceAt(path) || path === '/dev/ptmx') {
+      const devices = this.options.devices;
+      if (!devices) throw new KernelError('ENOSYS');
+      return { ok: true, kind: 'json', json: devices.builtinTimes(path, change, this.guarded()) };
+    }
+    const tty = this.terminalByName(path);
+    if (change)
+      tty.times.update(change, tty.owner ?? { uid: 0, gid: 0, mode: 0o666 }, path, this.guarded());
+    return { ok: true, kind: 'json', json: tty.times };
+  }
+
   private devMeta(path: string, change: DeviceMetaChange): SyncFsResult {
+    if (
+      (deviceAt(path) || path === '/dev/ptmx' || ptsNumber(path) !== undefined) &&
+      'mtimeMs' in change
+    )
+      return this.devTimes(path, change);
     const devices = this.options.devices;
     if (!devices) throw new KernelError('ENOENT');
     devices.meta(path, change, this.guarded());
@@ -1609,9 +1671,12 @@ export class WasmProcess {
   }
 
   private async openVfs(
-    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    asked: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     cancelled: AbortSignal
   ): Promise<number> {
+    const req = pathOpen(asked);
+    if (req.handle !== undefined)
+      req.path = this.heldTarget(req.handle, openWants(req.flags, req.truncate));
     if (kernelTree(req.path)) return this.openProc(req, req.path);
     const device = req.orphan ? undefined : deviceAt(req.path);
     if (device) return this.openDevice(req, device);
@@ -1624,7 +1689,7 @@ export class WasmProcess {
     await refuseReadonly(this.options.fs, req.path, req.flags, req);
     if (this.writesAt(req)) await this.options.fs.mayChange?.(req.path, !req.exclusive);
     await this.mayOpen(req);
-    if (req.fifo && !req.exclusive) {
+    if (req.fifo && !req.exclusive && !(req.flags & O_PATH)) {
       const opened = await this.openFifo(req, cancelled);
       if (opened !== undefined) return opened;
     }
@@ -1684,7 +1749,7 @@ export class WasmProcess {
     const nonblock = (req.flags & O_NONBLOCK) !== 0;
     const blocks = !nonblock && access !== 'both';
     const signal = blocks ? this.blockingSignal(cancelled) : cancelled;
-    const end = await fifos.open(`${st.dev ?? 0}:${st.ino}`, path, access, nonblock, signal);
+    const end = await fifos.open(path, st, access, nonblock, signal);
     return this.fds.install(end, 3);
   }
 
@@ -1693,6 +1758,11 @@ export class WasmProcess {
     device: NonNullable<ReturnType<typeof deviceAt>>
   ): number {
     if (req.exclusive) throw Object.assign(new Error(req.path), { code: 'EEXIST' });
+    if (req.flags & O_PATH)
+      return this.fds.install(
+        pathReference(req.path, { isFile: false, isDirectory: false, size: 0, mode: 0o20666 }),
+        3
+      );
     const access = req.flags & WRITE_ACCESS;
     return this.fds.install(
       deviceFile(device, access === 0 ? 'read' : access === 1 ? 'write' : undefined),
@@ -1737,7 +1807,8 @@ export class WasmProcess {
 
   private async sourceOpen(req: Extract<FdSyscall, { op: 'fd-open-vfs' }>): Promise<void> {
     const { source } = this.options;
-    const inherited = req.orphan || req.contents !== undefined || req.handle !== undefined;
+    const inherited =
+      req.orphan || req.contents !== undefined || req.handle !== undefined || req.flags & O_PATH;
     if (!source || inherited || req.pin !== undefined || req.exclusive) return;
     await source.open(req.path);
   }
@@ -1792,14 +1863,20 @@ export class WasmProcess {
 
   private async mayOpen(req: Extract<FdSyscall, { op: 'fd-open-vfs' }>): Promise<void> {
     const { guard } = this.options;
-    const inherited = req.orphan || req.contents !== undefined || req.handle !== undefined;
-    if (!guard || inherited || req.pin !== undefined) return;
+    if (!guard || req.orphan || req.handle !== undefined) return;
     const g = { fs: guard.fs, dac: guard.dac, cred: this.cred, pid: this.pid, links: guard.links };
     if (req.exclusive) return inParent(g, 'open', req.path);
     if (req.created && guard.created?.take(req.path)) return;
-    const access = req.flags & WRITE_ACCESS;
-    const want = (access === 1 ? 0 : R_OK) | (access !== 0 || req.truncate ? W_OK : 0);
-    await openable(g, 'open', req.path, want, req.create === true);
+    const want = openWants(req.flags, req.truncate);
+    await openable(g, 'open', req.path, accessBits(want), req.create === true);
+  }
+
+  private heldTarget(handle: number, want: number): string {
+    const access = this.handleAccess?.(handle);
+    const path = this.keptHandle?.(handle);
+    if (path === undefined || access === undefined || (access & want) !== want)
+      throw new KernelError('EBADF');
+    return path;
   }
 
   private openTty(name: string | undefined): number {
@@ -1910,9 +1987,13 @@ export class WasmProcess {
     if (req.flags & WRITE_ACCESS || req.create || req.truncate || req.exclusive) {
       throw new KernelError('EROFS');
     }
+    const snapshot = (tree: SysTree | ProcTree) =>
+      req.flags & O_PATH
+        ? pathReference(path, tree.stat(path, !req.nofollow))
+        : memoryFile(tree.read(path), path, req.position);
     if (inSys(path)) {
       const sys = new SysTree(() => this.options.devices?.list() ?? []);
-      return memoryFile(sys.read(path), path, req.position);
+      return snapshot(sys);
     }
     const binfmts = inBinfmtMisc(path) ? await this.binfmtList() : [];
     const tree = new ProcTree(
@@ -1923,7 +2004,7 @@ export class WasmProcess {
       },
       (await this.options.identity?.())?.pid ?? this.pid
     );
-    return memoryFile(tree.read(path), path, req.position);
+    return snapshot(tree);
   }
 
   private openVfsFile(
@@ -1964,7 +2045,7 @@ export class WasmProcess {
         await this.closeFd(req.fd);
         return { ok: true, kind: 'void' };
       case 'fd-pipe': {
-        const pipe = openPipe();
+        const pipe = openPipe(undefined, { uid: this.cred.euid, gid: this.cred.egid, mode: 0o600 });
         const read = this.fds.install(pipe.read, 3);
         let write: number;
         try {
@@ -1977,6 +2058,12 @@ export class WasmProcess {
       }
       case 'fd-poll':
         return { ok: true, kind: 'json', json: pollFile(this.fds.get(req.fd).file) };
+      case 'fd-open-ref':
+        return {
+          ok: true,
+          kind: 'json',
+          json: this.fds.install(pathReference(req.path, req.stat), 3),
+        };
       case 'fd-open-vfs':
         return { ok: true, kind: 'json', json: await this.openVfs(req, cancelled) };
       case 'fd-info':
@@ -2061,6 +2148,8 @@ export class WasmProcess {
         file.file.clipboard?.abort();
         return { ok: true, kind: 'void' };
       }
+      case 'fd-dev-times':
+        return this.devTimes(req.path);
       case 'fd-tty-owner':
         return { ok: true, kind: 'json', json: this.terminalByName(req.name).owner ?? null };
       case 'fd-select': {
@@ -2103,11 +2192,9 @@ export class WasmProcess {
       return { ok: true, kind: 'void' };
     }
     const file = this.fds.get(req.fd).file;
-    const device = file.device;
-    if (device && (req.op === 'fd-chmod' || req.op === 'fd-chown' || req.op === 'fd-utimes')) {
-      const { op: _, fd: __, ...change } = req;
-      return this.devMeta(device.path, change);
-    }
+    if (req.op === 'fd-vfs-stat') return this.vfsStat(file, req);
+    const result = this.specialFileMetadata(file, req);
+    if (result !== undefined) return result;
     if (!file.pread || !file.pwrite || !file.resize || !file.stat) throw new KernelError('ESPIPE');
     switch (req.op) {
       case 'fd-pread':
@@ -2122,26 +2209,30 @@ export class WasmProcess {
         resizeRights(file, req.posix);
         await file.resize(req.size);
         return { ok: true, kind: 'void' };
-      case 'fd-vfs-stat': {
-        if (req.identity) {
-          return {
-            ok: true,
-            kind: 'json',
-            json: await this.identified(file.stat.bind(file), file.known?.bind(file)),
-          };
-        }
-        const vfs = await file.stat();
-        if (!req.full) return { ok: true, kind: 'json', json: vfs };
-        const st = await this.heldStat(vfs).catch(() => undefined);
-        return { ok: true, kind: 'json', json: { ...vfs, ...(st ? { stat: st } : {}) } };
-      }
       case 'fd-utimes':
         await file.flush?.();
-        return this.fdMetadata(await file.stat(), req);
+        return this.heldMetadata(file.stat.bind(file), req, file);
       case 'fd-chmod':
       case 'fd-chown':
-        return this.fdMetadata(await file.stat(), req);
+        return this.heldMetadata(file.stat.bind(file), req);
     }
+  }
+
+  private async vfsStat(
+    file: KernelFile,
+    req: Extract<VfsSyscall, { op: 'fd-vfs-stat' }>
+  ): Promise<SyncFsResult> {
+    if (!file.stat) throw new KernelError('ESPIPE');
+    if (req.identity)
+      return {
+        ok: true,
+        kind: 'json',
+        json: await this.identified(file.stat.bind(file), file.known?.bind(file)),
+      };
+    const vfs = await file.stat();
+    if (!req.full || 'stat' in vfs) return { ok: true, kind: 'json', json: vfs };
+    const st = vfs.orphan ? undefined : await this.heldStat(vfs).catch(() => undefined);
+    return { ok: true, kind: 'json', json: { ...vfs, ...(st ? { stat: statJson(st) } : {}) } };
   }
 
   keptPath?: (path: string) => string | undefined;
@@ -2157,6 +2248,8 @@ export class WasmProcess {
   keptHandle?: (handle: number) => string | undefined;
 
   holdsHandle?: (handle: number) => boolean;
+
+  handleAccess?: (handle: number) => number | undefined;
 
   replacements?: Replacements;
 
@@ -2198,15 +2291,28 @@ export class WasmProcess {
       await this.fds.dup2Clipboard(req.share, req.fd);
       return;
     }
-    const asked = req.path;
+    const flags = req.flags ?? 0;
+    const want = openWants(flags);
+    if (!req.orphan && (req.dirty || req.contents !== undefined)) {
+      if (req.handle === undefined || !(want & HOLD_WRITE)) throw new KernelError('EBADF');
+    }
+    const asked = req.handle === undefined ? req.path : this.heldTarget(req.handle, want);
     if (asked === undefined) throw new KernelError('EINVAL');
+    await this.mayOpen({
+      op: 'fd-open-vfs',
+      path: asked,
+      flags,
+      position: 0,
+      ...(req.orphan ? { orphan: true } : {}),
+      ...(req.handle !== undefined ? { handle: req.handle } : {}),
+    });
     const install = ([path, id]: readonly [string, string | undefined]) => {
       if (!this.fds.get(req.fd).file.held) throw new KernelError('EBADF');
       const file = vfsFile(
         this.options.fs,
         {
           path,
-          flags: req.flags ?? 0,
+          flags,
           position: req.position ?? 0,
           ...(req.contents !== undefined ? { contents: req.contents } : {}),
           ...(req.orphan ? { orphan: true } : {}),
@@ -2354,6 +2460,70 @@ export class WasmProcess {
     return stat.call(this.heldFs(), this.heldPath(vfs));
   }
 
+  private specialFileMetadata(file: KernelFile, req: VfsSyscall) {
+    if (req.op !== 'fd-chmod' && req.op !== 'fd-chown' && req.op !== 'fd-utimes') return undefined;
+    if (file.device) {
+      const { op: _, fd: __, ...change } = req;
+      return this.devMeta(file.device.path, change);
+    }
+    if (file.fifo && file.fifoId) {
+      const path = file.fifo;
+      const id = file.fifoId;
+      const apply = async () => {
+        if (identityKey(await this.heldStat({ path }), path) !== id)
+          throw new KernelError('ESTALE');
+        const changed = await this.fdMetadata({ path }, req);
+        const after = await this.heldStat({ path });
+        if (file.fifoStat && identityKey(after, path) === id) Object.assign(file.fifoStat, after);
+        return changed;
+      };
+      return this.replacements?.metadata ? this.replacements.metadata(path, apply) : apply();
+    }
+    if (req.op !== 'fd-utimes') return undefined;
+    if (!file.stat && file.clock && file.clockOwner) {
+      file.clock.update(req, file.clockOwner, 'pipe', this.guarded());
+      return { ok: true, kind: 'void' } as const;
+    }
+    const meta = file.heldMeta;
+    if (meta && 'device' in meta) return this.devTimes('/dev/' + meta.device, req);
+    if (file.pty) return this.devTimes('/dev/ptmx', req);
+    const tty = file.tty;
+    if (tty) {
+      tty.times.update(
+        req,
+        tty.owner ?? { uid: 0, gid: 0, mode: 0o666 },
+        tty.name ?? '/dev/tty',
+        this.guarded()
+      );
+      return { ok: true, kind: 'void' } as const;
+    }
+    return file.stat ? undefined : ({ ok: true, kind: 'void' } as const);
+  }
+
+  private async heldMetadata(
+    stat: NonNullable<KernelFile['stat']>,
+    req: Extract<VfsSyscall, { op: 'fd-chmod' | 'fd-chown' | 'fd-utimes' }>,
+    file?: KernelFile
+  ): Promise<SyncFsResult> {
+    const keeper = this.replacements;
+    for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
+      const vfs = await stat();
+      if (req.op === 'fd-utimes' && vfs.times && file?.clockOwner) {
+        vfs.times.update(req, file.clockOwner, vfs.path, this.guarded());
+        return { ok: true, kind: 'void' };
+      }
+      if (!keeper?.metadata || !vfs.path || vfs.orphan || kernelTree(vfs.path))
+        return this.fdMetadata(vfs, req);
+      const result = await keeper.metadata(vfs.path, async () => {
+        const live = await stat();
+        if (live.path !== vfs.path || live.orphan) return undefined;
+        return this.fdMetadata(live, req);
+      });
+      if (result) return result;
+    }
+    throw new KernelError('EAGAIN');
+  }
+
   private async fdMetadata(
     vfs: { path?: string; orphan?: boolean },
     req: Extract<VfsSyscall, { op: 'fd-chmod' | 'fd-chown' | 'fd-utimes' }>
@@ -2401,9 +2571,12 @@ export class WasmProcess {
       ...(this.fds.closesOnExec(fd) ? { cloexec: true } : {}),
       ...(file.read && !file.write ? { access: 'read' as const } : {}),
       ...(file.write && !file.read ? { access: 'write' as const } : {}),
+      ...(file.pathOnly ? { pathOnly: true as const } : {}),
       ...(file.tty?.name ? { name: file.tty.name } : file.pty ? { name: '/dev/ptmx' } : {}),
       ...(terminal ? { terminal } : {}),
       ...(file.fifo !== undefined ? { fifo: file.fifo } : {}),
+      ...(file.fifoStat && { fifoStat: statJson(file.fifoStat) }),
+      ...(!file.stat && file.clock && { times: file.clock }),
     };
   }
 
@@ -2942,6 +3115,40 @@ export class WasmProcess {
     if (!this.options.nodes) this.options.openFiles?.delete(this.nodes);
     await this.options.http?.closeAll();
   }
+}
+
+function pathReference(path: string, stat: SyncFsBridgeStat): OpenFile {
+  return new OpenFile({
+    pathOnly: true,
+    stat: async () => ({ path, size: stat.size, stat }),
+    close: () => {},
+  });
+}
+
+function pathOpen(
+  req: Extract<FdSyscall, { op: 'fd-open-vfs' }>
+): Extract<FdSyscall, { op: 'fd-open-vfs' }> {
+  if (!req.orphan && req.contents !== undefined) throw new KernelError('EBADF');
+  if (!(req.flags & O_PATH)) return { ...req };
+  return {
+    ...req,
+    flags: req.flags & PATH_FLAGS,
+    create: false,
+    truncate: false,
+    exclusive: false,
+  };
+}
+
+function openWants(flags: number, truncate?: boolean): number {
+  if (flags & O_PATH) return 0;
+  const access = flags & WRITE_ACCESS;
+  return (
+    (access === 1 ? 0 : HOLD_READ) | (access === 1 || access === 2 || truncate ? HOLD_WRITE : 0)
+  );
+}
+
+function accessBits(want: number): number {
+  return (want & HOLD_READ ? R_OK : 0) | (want & HOLD_WRITE ? W_OK : 0);
 }
 
 function writesData(req: Extract<FdSyscall, { op: 'fd-open-vfs' }>): boolean {

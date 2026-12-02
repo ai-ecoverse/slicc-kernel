@@ -2,7 +2,15 @@ import { permits, R_OK, W_OK } from '../fs/access.ts';
 import { deny, type Guard } from '../fs/dac.ts';
 import type { UsersMode } from '../fs/types.ts';
 import { embedderFailure, interruptible, lineOf } from './embedder.ts';
-import { KernelError, type OpenAccess, OpenFile, type PollState } from './fd-table.ts';
+import {
+  deviceAt,
+  type KernelDevice,
+  KernelError,
+  type OpenAccess,
+  OpenFile,
+  type PollState,
+} from './fd-table.ts';
+import { InodeTimes, type TimesUpdate } from './inode-times.ts';
 import {
   IOCTL,
   SERIAL_CFLAG,
@@ -246,6 +254,17 @@ function checkMeta(
 }
 
 export class DeviceNodes {
+  private readonly builtinClocks = new Map<KernelDevice | 'ptmx', InodeTimes>();
+  private readonly createdAt = Date.now();
+
+  builtinTimes(path: string, change?: TimesUpdate, guard?: Guard): InodeTimes {
+    const name = path === '/dev/ptmx' ? 'ptmx' : deviceAt(path);
+    if (!name) throw new KernelError('ENOENT');
+    const times = this.builtinClocks.get(name) ?? new InodeTimes(this.createdAt);
+    this.builtinClocks.set(name, times);
+    if (change) times.update(change, { uid: 0, gid: 0, mode: 0o666 }, path, guard);
+    return times;
+  }
   private readonly hooks = new Map<number, DeviceHook>();
   private readonly nodes = new Map<string, DeviceNode>();
   private readonly links = new Map<string, DeviceNode>();

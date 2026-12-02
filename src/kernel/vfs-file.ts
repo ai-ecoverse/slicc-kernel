@@ -13,6 +13,7 @@ import {
 import type { KeptFile, UnlinkHolder } from '../fs/unlinked.ts';
 import { joinName, parentOf, realDir, realTarget } from '../fs/walk.ts';
 import { KernelError, OpenFile, PATH_ONLY } from './fd-table.ts';
+import { InodeTimes } from './inode-times.ts';
 
 export interface VfsFileFs extends Partial<AsyncRangedIo> {
   readFileBuffer(path: string): Promise<Uint8Array>;
@@ -29,6 +30,12 @@ export interface VfsFileFs extends Partial<AsyncRangedIo> {
     ino?: number;
     dev?: number;
     nlink?: number;
+    uid?: number;
+    gid?: number;
+    mode?: number;
+    atime?: Date;
+    mtime?: Date;
+    ctime?: Date;
   }>;
   readlink?(path: string): Promise<string>;
   append?(path: string, bytes: Uint8Array): Promise<number>;
@@ -98,7 +105,7 @@ export class VfsNode {
   fid: string | undefined;
   private data: Uint8Array | undefined;
   private ranged: AsyncRangedFile | undefined;
-  private readonly pin: VersionPin | undefined;
+  private pin: VersionPin | undefined;
   private length = 0;
   private dirty = false;
   private queue: Promise<unknown> = Promise.resolve();
@@ -126,6 +133,8 @@ export class VfsNode {
   path: string;
 
   orphaned: boolean;
+  readonly clock = new InodeTimes();
+  readonly owner = { uid: 0, gid: 0, mode: 0o600 };
 
   id: string | undefined;
 
@@ -218,6 +227,17 @@ export class VfsNode {
     return undefined;
   }
 
+  async retainMetadata(): Promise<void> {
+    const st = await this.fs.stat?.(this.path).catch(() => undefined);
+    if (!st) return;
+    this.owner.uid = st.uid ?? 0;
+    this.owner.gid = st.gid ?? 0;
+    this.owner.mode = st.mode ?? 0o600;
+    if (st.atime) this.clock.atimeMs = st.atime.getTime();
+    if (st.mtime) this.clock.mtimeMs = st.mtime.getTime();
+    if (st.ctime) this.clock.ctimeMs = st.ctime.getTime();
+  }
+
   async keep(): Promise<void> {
     const ranged = await this.prepare(false);
     if (ranged) await this.followed(() => ranged.pin(), false);
@@ -259,6 +279,11 @@ export class VfsNode {
 
   holds(): boolean {
     return this.dirty;
+  }
+
+  reopened(): void {
+    this.pin = undefined;
+    this.reread();
   }
 
   reread(): void {
@@ -742,6 +767,7 @@ export class VfsNodes implements UnlinkHolder {
     const node =
       (same ? found : undefined) ??
       this.create(path, id, new VfsNode(this.fs, path, undefined, false, false, pin));
+    if (same && found && !pin) node.reopened();
     node.ino ??= ino;
     node.opens++;
     if (writable) node.writers++;
@@ -886,7 +912,7 @@ export class VfsNodes implements UnlinkHolder {
     for (const [held, node] of [...this.byPath]) {
       if (!within(held, path)) continue;
       await node.serial(async () => {
-        await Promise.all([this.keepsOnDisk || node.keep(), node.limit()]);
+        await Promise.all([this.keepsOnDisk || node.keep(), node.limit(), node.retainMetadata()]);
       });
     }
   }
@@ -1161,8 +1187,11 @@ export function keepingOpen(
 
 export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): OpenFile {
   const access = opts.flags & O_ACCMODE;
-  const readable = access !== O_WRONLY;
-  const writable = access === O_WRONLY || access === O_RDWR;
+  const named = (opts.flags & PATH_ONLY) !== 0;
+  const readable = !named && access !== O_WRONLY;
+  const writable = !named && (access === O_WRONLY || access === O_RDWR);
+  if (!opts.orphan && !writable && (opts.dirty || opts.contents !== undefined))
+    throw new KernelError('EBADF');
 
   const node =
     !nodes || opts.orphan
@@ -1240,8 +1269,10 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
       serial(async () => ({
         path: node.path,
         size: await node.statSize(),
-        ...(node.orphaned ? { orphan: true as const } : {}),
+        ...(node.orphaned ? { orphan: true as const, times: node.clock } : {}),
       })),
+    clock: node.clock,
+    clockOwner: node.owner,
     known: () => node.known(),
     flush: () => serial(() => node.flush()),
     reread: () => serial(async () => node.reread()),

@@ -52,6 +52,8 @@ export const O_NOFOLLOW = 0o400000;
 export const O_CLOEXEC = 0o2000000;
 export const O_PATH = 0o10000000;
 
+const PATH_FLAGS = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+
 const AT_SYMLINK_NOFOLLOW = 0x100;
 const AT_REMOVEDIR = 0x200;
 const AT_SYMLINK_FOLLOW = 0x400;
@@ -160,21 +162,9 @@ function devKernel(ctx: EmContext) {
 
 const PTMX = '/dev/ptmx';
 
-function ptmxStat(): SyncFsBridgeStat {
-  return {
-    isFile: false,
-    isDirectory: false,
-    size: 0,
-    mode: S_IFCHR | 0o666,
-    mtimeMs: Date.now(),
-    uid: 0,
-    gid: 0,
-  };
-}
-
 function bridgeStat(ctx: EmContext, path: string, follow: boolean, flush = true): SyncFsBridgeStat {
   const fs = ctx.host.o.fs;
-  if (path === PTMX && ctx.sys.openPty) return ptmxStat();
+  if (path === PTMX && ctx.sys.openPty) return devSync(devKernel(ctx), devStat(PTMX, true));
   if (inDev(path)) {
     try {
       return devSync(devKernel(ctx), devStat(path, follow));
@@ -249,24 +239,24 @@ export function pathStat(ctx: EmContext, path: string, follow: boolean): EmStat 
 function kernelFdStat(ctx: EmContext, fd: number, kind: string): EmStat {
   if (kind === 'file') {
     const st = ctx.call({ op: 'fd-vfs-stat', fd, full: true }) as {
-      path?: string;
+      path: string;
       size: number;
       stat?: SyncFsBridgeStat;
+      times?: Pick<SyncFsBridgeStat, 'atimeMs' | 'mtimeMs' | 'ctimeMs'>;
+      orphan?: true;
     };
-    const path = st.path ?? `/proc/self/fd/${fd}`;
-    const base = st.stat ?? { isFile: true, isDirectory: false, size: st.size };
-    return emStat(ctx, path, base, st.size);
+    const base = st.stat ?? { isDirectory: false, isFile: true, size: st.size };
+    return emStat(ctx, st.path, { ...base, ...st.times, ...(st.orphan && { nlink: 0 }) }, st.size);
   }
-  if (kind === 'tty' || kind === 'device') {
+  if (kind === 'tty' || kind === 'device' || kind === 'stream') {
     return emStat(ctx, fdTarget(ctx, fd), devSync(devKernel(ctx), devFdStat(fd)));
   }
-  const type = kind === 'socket' ? S_IFSOCK : kind === 'stream' ? S_IFIFO : S_IFCHR;
+  const type = kind === 'socket' ? S_IFSOCK : S_IFCHR;
   const now = Date.now();
   return emStat(ctx, `pipe:${fd}`, {
     isFile: false,
     isDirectory: false,
     ...(type === S_IFSOCK ? { isSocket: true } : {}),
-    ...(type === S_IFIFO ? { isFifo: true } : {}),
     size: 0,
     mode: type | 0o600,
     mtimeMs: now,
@@ -280,6 +270,7 @@ export function fdStat(ctx: EmContext, fd: number): EmStat {
   if (e.type === 'device') {
     return emStat(ctx, `/dev/${e.device}`, bridgeStat(ctx, `/dev/${e.device}`, true));
   }
+  if (e.type === 'kernel' && e.pathOnly && e.path !== undefined) fds.flushPath(e.path);
   if (e.type === 'file') {
     const file = e.file;
     let st: SyncFsBridgeStat | undefined;
@@ -306,8 +297,17 @@ export function fdStat(ctx: EmContext, fd: number): EmStat {
   return kernelFdStat(ctx, fd, fds.kind(fd, e));
 }
 
+export function pathOnly(ctx: EmContext, fd: number): boolean {
+  const e = ctx.host.fds.find(fd);
+  return (e?.type === 'dir' || e?.type === 'kernel') && e.pathOnly === true;
+}
+
+export function refusePathOnly(ctx: EmContext, fd: number): void {
+  if (pathOnly(ctx, fd)) throw new EmError(EM.BADF);
+}
+
 function accessFlags(ctx: EmContext, fd: number, e: WasiEntry): number {
-  if (e.type === 'dir') return O_DIRECTORY;
+  if (e.type === 'dir') return O_DIRECTORY | (e.pathOnly ? O_PATH : 0);
   if (e.type === 'file') {
     const acc = e.file.writable ? (e.file.readable ? O_RDWR : O_WRONLY) : 0;
     return acc | (e.file.append ? O_APPEND : 0);
@@ -315,6 +315,7 @@ function accessFlags(ctx: EmContext, fd: number, e: WasiEntry): number {
   if (e.type === 'device')
     return e.access === 'read' ? 0 : e.access === 'write' ? O_WRONLY : O_RDWR;
   const access = ctx.sys.access?.(fd);
+  if (access === 'path') return O_PATH;
   const acc = access === 'read' ? 0 : access === 'write' ? O_WRONLY : O_RDWR;
   return acc | (e.append ? O_APPEND : 0) | (e.nonblock ? O_NONBLOCK : 0);
 }
@@ -375,7 +376,8 @@ function missing(err: unknown): boolean {
   return (err as { code?: unknown }).code === 'ENOENT';
 }
 
-export function openPath(ctx: EmContext, path: string, flags: number, mode: number): number {
+export function openPath(ctx: EmContext, path: string, asked: number, mode: number): number {
+  const flags = asked & O_PATH ? asked & PATH_FLAGS : asked;
   const writes = (flags & (O_ACCMODE | O_CREAT)) !== 0;
   const text = path.startsWith('/etc/') ? etcDefaults(ctx)[path] : undefined;
   if (text !== undefined && writes) seed(ctx, path, text);
@@ -385,8 +387,12 @@ export function openPath(ctx: EmContext, path: string, flags: number, mode: numb
   } catch (err) {
     if (!missing(err)) throw err;
     if (text === undefined) return openAt(ctx, '/proc/mounts', flags, mode);
-    const fd = ctx.sys.openVfs(path, 0, 0, { contents: encoder.encode(text), orphan: true });
-    ctx.host.fds.adopt(fd, 'file', false);
+    const fd = ctx.sys.openVfs(path, flags & O_PATH, 0, {
+      contents: encoder.encode(text),
+      orphan: true,
+    });
+    if (flags & O_PATH) ctx.host.fds.adoptPathOnly(fd, path);
+    else ctx.host.fds.adopt(fd, 'file', false);
     if (flags & O_CLOEXEC) ctx.host.fds.setCloexec(fd, true);
     return fd;
   }
@@ -409,7 +415,7 @@ function openPty(ctx: EmContext, path: string, flags: number): number | undefine
 }
 
 function openAt(ctx: EmContext, path: string, flags: number, mode: number): number {
-  const pty = openPty(ctx, path, flags);
+  const pty = flags & O_PATH ? undefined : openPty(ctx, path, flags);
   if (pty !== undefined) return pty;
   try {
     return openFile(ctx, path, flags, mode);
@@ -428,10 +434,11 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
   if (alias !== undefined && alias > 2) fds.get(alias);
   if (procFdDir(ctx, path) || path === '/dev/fd') {
     if ((flags & O_ACCMODE) !== 0 || flags & (O_CREAT | O_TRUNC)) throw new EmError(EM.ISDIR);
-    const fd = fds.preopenAt(path, '');
+    const fd = fds.preopenAt(path, '', (flags & O_PATH) !== 0);
     if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
     return fd;
   }
+  if (flags & O_PATH) return openPathOnly(ctx, target, flags);
   const umask = ctx.host.umask();
   const created = flags & O_CREAT ? mode & 0o7777 & ~umask : undefined;
   const nofollow = (flags & O_NOFOLLOW) !== 0;
@@ -444,10 +451,27 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
     rightsOf(flags),
     fdflagsOf(flags),
     created,
-    nofollow,
-    (flags & O_PATH) !== 0
+    nofollow
   );
   dirAccess(ctx, fd, flags);
+  if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
+  return fd;
+}
+
+function openPathOnly(ctx: EmContext, path: string, flags: number): number {
+  const nofollow = (flags & O_NOFOLLOW) !== 0;
+  const st = bridgeStat(ctx, path, !nofollow);
+  const { fds } = ctx.host;
+  let fd: number;
+  if (st.isDirectory) fd = fds.openDirectory(path, st, true);
+  else {
+    if (flags & O_DIRECTORY) throw new EmError(EM.NOTDIR);
+    fd =
+      st.isFile && !inDev(path)
+        ? ctx.sys.openVfs(path, O_PATH, 0, nofollow ? { nofollow: true } : undefined)
+        : (ctx.call({ op: 'fd-open-ref', path, stat: st }) as number);
+    fds.adoptPathOnly(fd, path);
+  }
   if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
   return fd;
 }
@@ -635,6 +659,7 @@ export function dirOf(ctx: EmContext, fd: number): Extract<WasiEntry, { type: 'd
 }
 
 function getdents(ctx: EmContext, state: FilesState, fd: number, dirp: number, count: number) {
+  refusePathOnly(ctx, fd);
   const dir = dirOf(ctx, fd);
   let held = state.listings.get(dir);
   if (!held) {
@@ -707,7 +732,8 @@ function chmodPath(ctx: EmContext, path: string, mode: number, follow: boolean):
   const fs = ctx.host.o.fs;
   const alias = fdAlias(ctx, path);
   if (alias !== undefined && follow) {
-    chmodFd(ctx, alias, mode);
+    if (pathOnly(ctx, alias)) chmodPath(ctx, fdTarget(ctx, alias), mode, true);
+    else chmodFd(ctx, alias, mode);
     return;
   }
   if (!follow && fs.lstat(path).isSymbolicLink) throw new EmError(EM.NOTSUP);
@@ -715,6 +741,7 @@ function chmodPath(ctx: EmContext, path: string, mode: number, follow: boolean):
 }
 
 function chmodFd(ctx: EmContext, fd: number, mode: number): void {
+  refusePathOnly(ctx, fd);
   const e = ctx.host.fds.get(fd);
   if (e.type === 'kernel' && ctx.host.fds.kind(fd, e) === 'file') {
     ctx.sys.fdChmod?.(fd, mode & 0o7777);
@@ -870,9 +897,9 @@ function linkable(ctx: EmContext, path: string): boolean {
 }
 
 function truncateFd(ctx: EmContext, fd: number, size: number): void {
+  refusePathOnly(ctx, fd);
   const e = ctx.host.fds.get(fd);
   if (e.type === 'file') {
-    if (e.file.pathOnly) throw new EmError(EM.BADF);
     if (!e.file.writable) throw new EmError(EM.INVAL);
     e.file.buffer.truncate(size);
     return;
@@ -898,6 +925,7 @@ function truncatePath(ctx: EmContext, raw: string, size: number): void {
 }
 
 function syncFd(ctx: EmContext, fd: number): void {
+  refusePathOnly(ctx, fd);
   const e = ctx.host.fds.get(fd);
   if (e.type === 'file') ctx.host.fds.synced(e.file);
   else if (e.type === 'kernel' && ctx.host.fds.kind(fd, e) === 'file') ctx.sys.flush(fd);
@@ -943,6 +971,7 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
       )
     ),
     __syscall_fchown32: negated((fd: number, uid: number, gid: number) => {
+      refusePathOnly(ctx, fd);
       const e = fds().get(fd);
       if (e.type === 'kernel' && fds().kind(fd, e) === 'file') {
         const id = (v: number) => (v >>> 0 === 0xffffffff ? undefined : v >>> 0);
@@ -1231,6 +1260,24 @@ function moreFileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleI
     __syscall_utimensat: negated((dirfd: number, p: number, ptr: number, flags: number) => {
       const [atime, mtime] = times(ctx, ptr);
       if ((mtime ?? atime) === null) return;
+      if (dirfd !== AT_FDCWD && (!p || (flags & AT_EMPTY_PATH && !str(p)))) {
+        if (!p) refusePathOnly(ctx, dirfd);
+        const entry = ctx.host.fds.get(dirfd);
+        if (
+          entry.type === 'kernel' &&
+          ctx.host.fds.kind(dirfd, entry) === 'file' &&
+          !entry.pathOnly
+        ) {
+          ctx.call({
+            op: 'fd-utimes',
+            fd: dirfd,
+            atimeMs: atime,
+            mtimeMs: mtime,
+            now: touching(ctx, ptr),
+          });
+          return;
+        }
+      }
       const path = at(dirfd, p, true, !(flags & AT_SYMLINK_NOFOLLOW));
       setTimes(ctx, path, atime, mtime, (flags & AT_SYMLINK_NOFOLLOW) === 0, touching(ctx, ptr));
     }),

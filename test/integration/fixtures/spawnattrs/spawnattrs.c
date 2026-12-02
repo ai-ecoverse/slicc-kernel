@@ -1,11 +1,14 @@
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #include <wasi/api.h>
 
 __attribute__((import_module("slicc"), import_name("posix_spawn1")))
@@ -16,6 +19,57 @@ extern int spawn1(const char *, size_t, const char **, size_t, const char **, si
 
 __attribute__((import_module("slicc"), import_name("cred_set")))
 extern int cred_set(int, int, int, int, int, int);
+
+__attribute__((import_module("slicc"), import_name("sigmask_set")))
+extern int kernel_mask(int, uint32_t, uint32_t, uint32_t *);
+
+static int probe_child(const char *mode, int stock, uint32_t lo, uint32_t hi) {
+    const char *args[] = {"/tmp/spawnattrs.wasm", mode};
+    __wasi_pid_t pid;
+    int err = stock ? __wasi_proc_spawn3(args[0], (const uint8_t **)args, 2, NULL, 0,
+                                        NULL, 0, NULL, 0, 0, "", &pid)
+                    : spawn1(args[0], strlen(args[0]), args, 2, NULL, 0, NULL, 0,
+                             NULL, 0, 0, "", 0, POSIX_SPAWN_SETSIGMASK, 0, lo, hi, &pid);
+    if (err) return err;
+    int status;
+    return waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+static void *thread_stdin(void *out) {
+    int status = probe_child("read-stdin", 1, 0, 0);
+    *(int *)out = status ? status : probe_child("read-stdin", 0, 0, 0);
+    return NULL;
+}
+
+static void *opened_stdio(void *out) {
+    int stock = probe_child("use-stdio", 1, 0, 0);
+    int extended = probe_child("use-stdio", 0, 0, 0);
+    *(int *)out = stock ? stock : extended;
+    return NULL;
+}
+
+static int redirect_device(const char *path, int mode, int target) {
+    int fd = open(path, mode);
+    if (fd < 0) return -1;
+    if (fd == target) return 0;
+    int result = dup2(fd, target);
+    close(fd);
+    return result;
+}
+
+static int report_mask(void) {
+    uint32_t words[2];
+    int err = kernel_mask(SIG_BLOCK, 0, 0, words);
+    if (err) return err;
+    printf("mask %08x%08x\n", words[1], words[0]);
+    FILE *status = fopen("/proc/self/status", "r");
+    if (!status) return 1;
+    char line[256];
+    while (fgets(line, sizeof(line), status)) {
+        if (strncmp(line, "SigBlk:", 7) == 0) fputs(line, stdout);
+    }
+    return fclose(status);
+}
 
 static int stdio_spawn(int close_stdin) {
     const char *bash[] = {"/usr/bin/bash", "-c", "read -r value || echo thread-eof"};
@@ -51,6 +105,22 @@ static int action_errno(const char *path, int oflags, int extended) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "open-stdio") == 0) {
+        int status = 1;
+        if (redirect_device("/dev/zero", O_RDONLY, 0) < 0 || redirect_device("/dev/null", O_WRONLY, 1) < 0) return 1;
+        if (strcmp(argv[2], "thread") == 0) {
+            pthread_t thread;
+            if (pthread_create(&thread, NULL, opened_stdio, &status) || pthread_join(thread, NULL)) return 1;
+        } else opened_stdio(&status);
+        return status;
+    }
+    if (argc == 2 && strcmp(argv[1], "use-stdio") == 0) {
+        unsigned char byte = 1;
+        int n = read(0, &byte, 1);
+        int written = write(1, "discarded\n", 10);
+        fprintf(stderr, "read=%d byte=%u written=%d\n", n, byte, written);
+        return n != 1 || byte != 0 || written != 10 || write(0, &byte, 1) != -1 || read(1, &byte, 1) != -1;
+    }
     if (argc == 4 && strcmp(argv[1], "open") == 0) {
         printf("%d %d\n", action_errno(argv[2], atoi(argv[3]), 0),
                action_errno(argv[2], atoi(argv[3]), POSIX_SPAWN_RESETIDS));
@@ -68,11 +138,26 @@ int main(int argc, char **argv) {
         int status;
         return waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
     }
+    if (argc == 4 && strcmp(argv[1], "mask-children") == 0) {
+        uint32_t lo = strtoul(argv[2], NULL, 16), hi = strtoul(argv[3], NULL, 16);
+        int status = probe_child("report-mask", 0, lo, hi);
+        if (status) return status;
+        status = kernel_mask(SIG_SETMASK, lo, hi, NULL);
+        return status ? status : probe_child("report-mask", 1, 0, 0);
+    }
+    if (argc == 2 && strcmp(argv[1], "report-mask") == 0) return report_mask();
+    if (argc == 2 && strcmp(argv[1], "read-stdin") == 0) {
+        unsigned char byte;
+        int n = read(0, &byte, 1);
+        if (n == 1) printf("byte %02x\n", byte);
+        else if (n == 0) puts("EOF");
+        return n < 0;
+    }
     if (argc == 2 && strcmp(argv[1], "close") == 0) return stdio_spawn(1);
-    if (argc == 2 && strcmp(argv[1], "thread") == 0) {
+    if (argc == 2 && (strcmp(argv[1], "thread") == 0 || strcmp(argv[1], "thread-stdin") == 0)) {
         int status = 1;
         pthread_t t;
-        if (pthread_create(&t, NULL, thread_spawn, &status) || pthread_join(t, NULL)) return 1;
+        if (pthread_create(&t, NULL, strcmp(argv[1], "thread") == 0 ? thread_spawn : thread_stdin, &status) || pthread_join(t, NULL)) return 1;
         return status;
     }
     if (argc != 5) return 2;
