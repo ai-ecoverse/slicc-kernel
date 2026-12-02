@@ -43,16 +43,17 @@ export function pairBridge(
   from: LiveFsNode,
   to: LiveFsNode,
   a: string,
-  b: string
+  b: string,
+  fromRoute?: DirectoryRoute,
+  toRoute?: DirectoryRoute
 ): SyncFsPosixBridge {
-  const left = anchor(from),
-    right = anchor(to);
+  const left = fromRoute ?? routeOf(from),
+    right = toRoute ?? routeOf(to);
   const base = from.mount.opts.bridge;
-  if ((!left && !right) || !base.fromDirectory) return base;
-  return base.fromDirectory(
-    left && { ...left.route, path: a },
-    right && { ...right.route, path: b }
-  );
+  if (!left && !right) return base;
+  if (!base.fromDirectory)
+    throw Object.assign(new Error('directory route unavailable'), { code: 'ENOTSUP' });
+  return base.fromDirectory(left && { ...left, path: a }, right && { ...right, path: b });
 }
 
 export interface DirectoryAlias {

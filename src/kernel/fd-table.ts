@@ -93,7 +93,7 @@ export const STATUS_FLAGS = 0o2000 | 0o4000;
 
 export interface KernelFile {
   pathOnly?: true;
-  reopen?(write: boolean): OpenFile;
+  reopen?(write: boolean): OpenFile | undefined;
 
   read?(max: number, signal?: AbortSignal): Promise<Uint8Array>;
 
@@ -491,8 +491,8 @@ export class FdTable {
 
   reopen(fd: number, write: boolean, ifAvailable = false): number | null {
     const source = this.get(fd);
-    if (!source.file.reopen) return ifAvailable ? null : this.dup(fd, 3);
-    return this.install(source.file.reopen(write), 3);
+    const fresh = source.file.reopen?.(write);
+    return fresh ? this.install(fresh, 3) : ifAvailable ? null : this.dup(fd, 3);
   }
 
   dup(fd: number, min = 0): number {

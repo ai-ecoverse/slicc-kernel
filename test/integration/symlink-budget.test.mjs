@@ -65,3 +65,30 @@ for (const users of ['enforce', 'off']) {
     }
   });
 }
+
+test('an executable or shebang has one 40-link budget across the directory before .. and the final name', async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  await installDir(kernel, fixture('readtest'), '/node_modules/readtest');
+  await kernel.writeFile('/work/a/b/marker', '');
+  await kernel.writeFile(
+    '/work/a/probe',
+    await readFile(join(fixture('exetest'), 'bin/exetest.wasm')),
+    { mode: 0o755 }
+  );
+  const links = [...chain('/work', 20, '/work/a/b'), ...chain('/work/a', 21, '/work/a/probe')];
+  const made = await kernel.run(['linkall', ...links.flat()], { cwd: '/' });
+  assert.equal(made.status, 0, made.stderr);
+  for (const [leaf, hops] of [
+    ['l1', 40],
+    ['l0', 41],
+  ]) {
+    const path = `/work/l0/../${leaf}`;
+    await kernel.writeFile('/work/input', `#!${path}\n`, { mode: 0o755 });
+    for (const file of [path, '/work/input']) {
+      const run = kernel.run([file], { cwd: '/' });
+      if (hops === 40) assert.equal((await run).status, 0, file);
+      else await assert.rejects(run, { code: 'ELOOP' }, file);
+    }
+  }
+});

@@ -23,6 +23,7 @@ import type { LinkRecord } from '../process/wasi/wasix-linker.ts';
 import { statJson } from '../realm/sync-fs-dispatch.ts';
 import type { SourceCheck } from '../realm/sync-fs-token-registry.ts';
 import {
+  DEPARTED_PARENT,
   type DirectoryBasis,
   HOLD_READ,
   HOLD_WRITE,
@@ -77,6 +78,7 @@ import {
   type ChangeDirectory,
   type CwdAnswer,
   DIRECTORY_RETRIES,
+  type HeldOptions,
   type TrackDirectory,
 } from './held-cwd.ts';
 import { AsyncOps, HOST_OPS, type HostSyscall, hostSyscall, type LockTarget } from './host-ops.ts';
@@ -243,6 +245,7 @@ export type WasmSyscall =
   | { op: 'proc-umask'; mask?: number }
   | { op: 'cwd-check' }
   | { op: 'cwd-route' }
+  | { op: 'cwd-parent' }
   | { op: 'cwd-chdir'; path: string; fd?: number }
   | { op: 'proc-cred' }
   | { op: 'proc-setcred'; change: CredChange }
@@ -493,6 +496,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'fd-search-dir',
   'fd-directory-route',
   'cwd-route',
+  'cwd-parent',
   'fd-directory-state',
   'fd-hold-dir',
   'fd-meta',
@@ -652,6 +656,7 @@ export interface WasmProcessOptions {
   ignored?: number;
 
   cwdCheck?: () => Promise<CwdAnswer>;
+  cwdParent?: HeldOptions['cwdParent'];
   cwdRoute?: () => { root: string; id: string } | null;
   trackDirectory?: TrackDirectory;
 
@@ -2380,7 +2385,21 @@ export class WasmProcess {
     );
   }
 
+  private async departedParent() {
+    const g = this.guarded();
+    const parent = await this.options.cwdParent?.((stat) => {
+      if (g && !permits(g.cred, permOf(stat), X_OK)) deny(g, 'search', '..');
+    });
+    if (!parent) throw new KernelError('ENOENT');
+    return parent;
+  }
+
   async directoryPath(fd: number, id: string): Promise<string> {
+    if (fd === DEPARTED_PARENT) {
+      const parent = await this.departedParent();
+      if (parent.id !== id) throw new KernelError('ENOENT');
+      return parent.root;
+    }
     if (fd === -2) {
       const cwd = this.options.cwdRoute?.();
       if (!cwd || cwd.id !== id) throw new KernelError('ENOENT');
@@ -2918,6 +2937,8 @@ export class WasmProcess {
           kind: 'json',
           json: (await this.options.cwdCheck?.()) ?? { gen: 0, alive: true },
         };
+      case 'cwd-parent':
+        return { ok: true, kind: 'json', json: await this.departedParent() };
       case 'cwd-route':
         return { ok: true, kind: 'json', json: this.options.cwdRoute?.() ?? null };
       case 'cwd-chdir':

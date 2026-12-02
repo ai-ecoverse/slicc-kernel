@@ -73,6 +73,11 @@ export interface GlueSyscalls {
   accept4?: GlueSyscall;
 
   ioctl?: GlueSyscall;
+  fdatasync?: GlueSyscall;
+  getdents?: GlueSyscall;
+  poll?: GlueSyscall;
+  blockingPoll?: GlueSyscall;
+  finishPoll?: GlueSyscall;
 
   setitimer?: GlueSyscall;
 }
@@ -84,6 +89,7 @@ export interface CloexecDeps {
 
   status?: Pick<ProcessSys, 'statusFlags' | 'setStatusFlags'>;
   pty?: PtyKernel;
+  finishPoll?: GlueSyscall;
 
   timer?: { arm(ms: number): void };
 
@@ -128,18 +134,18 @@ function statusFcntl(
   const stream = deps.fs()?.getStream(fd);
   const kfd = stream?.sliccKernelFd;
   try {
-    if (stream && kfd !== undefined && deps.status?.statusFlags && deps.status.setStatusFlags) {
-      if (cmd === F_GETFL)
-        return (
-          (stream.flags & ~(STATUS_FLAGS | O_CLOEXEC)) |
-          (deps.status.statusFlags(kfd) & STATUS_FLAGS)
-        );
+    if (cmd === F_SETFL) {
       const arg = deps.heap()?.[varargs >> 2];
+      if (!stream) return -EBADF;
       if (arg === undefined) return -wasiErrno('EINVAL');
-      deps.status.setStatusFlags(kfd, arg & STATUS_FLAGS);
+      if (kfd !== undefined) deps.status?.setStatusFlags?.(kfd, arg & STATUS_FLAGS);
       stream.flags = (stream.flags & ~STATUS_FLAGS) | (arg & STATUS_FLAGS);
       return 0;
     }
+    if (stream && kfd !== undefined && deps.status?.statusFlags)
+      return (
+        (stream.flags & ~(STATUS_FLAGS | O_CLOEXEC)) | (deps.status.statusFlags(kfd) & STATUS_FLAGS)
+      );
     const result = fcntl(fd, cmd, varargs);
     return cmd === F_GETFL && result >= 0 ? result & ~O_CLOEXEC : result;
   } catch (e) {
@@ -209,7 +215,7 @@ function cloexecByFlag(syscall: GlueSyscall, flagArg: number, deps: CloexecDeps)
   };
 }
 
-type SyscallName = keyof GlueSyscalls;
+type SyscallName = Exclude<keyof GlueSyscalls, 'finishPoll'>;
 
 const IMPORT_NAMES: Readonly<Record<SyscallName, string>> = {
   fcntl: '__syscall_fcntl64',
@@ -218,6 +224,10 @@ const IMPORT_NAMES: Readonly<Record<SyscallName, string>> = {
   socket: '__syscall_socket',
   accept4: '__syscall_accept4',
   ioctl: '__syscall_ioctl',
+  fdatasync: '__syscall_fdatasync',
+  getdents: '__syscall_getdents64',
+  poll: '_poll_js',
+  blockingPoll: 'slicc_poll_js',
   setitimer: '_setitimer_js',
 };
 
@@ -237,8 +247,45 @@ function wrapperFactories(
     dup3: (f) => cloexecByFlag(quietTarget(f, deps), 2, deps),
     socket: (f) => cloexecByFlag(f, 1, deps),
     accept4: (f) => cloexecByFlag(f, 3, deps),
+    fdatasync: (f) => pathless(f, deps),
+    getdents: (f) => pathless(f, deps),
+    poll: (f) => checkedPoll(f, deps),
+    blockingPoll: (f) => checkedPoll(f, deps),
     ioctl: (f) =>
       pathless(pty ? ptyIoctl(f, { fs: deps.fs, heap: deps.heap, kernel: pty }) : f, deps),
+  };
+}
+
+function checkedPoll(original: GlueSyscall, deps: CloexecDeps): GlueSyscall {
+  return (ptr, n, timeout, ...rest) => {
+    const heap = deps.heap();
+    const fs = deps.fs();
+    if (!fs || !heap || (rest[0] && !deps.finishPoll)) return original(ptr, n, timeout, ...rest);
+    const view = new DataView(heap.buffer);
+    const invalid: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const at = ptr + 8 * i;
+      const fd = view.getInt32(at, true);
+      if (fd < 0) continue;
+      const stream = fs.getStream(fd);
+      if (!stream || stream.flags & O_PATH) invalid.push(i);
+    }
+    if (!invalid.length) return original(ptr, n, timeout, ...rest);
+    const saved = invalid.map((i) => view.getInt32(ptr + i * 8, true));
+    for (const i of invalid) view.setInt32(ptr + i * 8, -1, true);
+    try {
+      const ready = original(ptr, n, 0, 0, 0);
+      if (ready < 0) return ready;
+      for (const i of invalid) view.setInt16(ptr + i * 8 + 6, 0x20, true);
+      const count = ready + invalid.length;
+      if (!rest[0]) return count;
+      deps.finishPoll!(rest[0], rest[1], count);
+      return 0;
+    } finally {
+      invalid.forEach((i, k) => {
+        view.setInt32(ptr + i * 8, saved[k] as number, true);
+      });
+    }
   };
 }
 
@@ -266,7 +313,9 @@ export function wrapCloexecSyscalls(
   deps: CloexecDeps
 ): void {
   if (!glue) return;
-  const factories = wrapperFactories(deps);
+  const factories = wrapperFactories(
+    glue.finishPoll ? { ...deps, finishPoll: glue.finishPoll } : deps
+  );
   const seen = new Set<object>();
   for (const namespace of Object.values(imports)) {
     if (!namespace || typeof namespace !== 'object' || seen.has(namespace)) continue;
@@ -546,7 +595,9 @@ export function noFollowUtimes(
     'utimensat',
     { utimensat: glue },
     (utimensat) => (dirfd, path, times, flags) => {
-      const Fs = fs() as (UtimeFs & TouchFs) | undefined;
+      const api = fs();
+      if (!path && (api?.getStream(dirfd)?.flags ?? 0) & O_PATH) return -EBADF;
+      const Fs = api as (UtimeFs & TouchFs) | undefined;
       const on = touching(times, memory());
       const { utime, lookupPath, ErrnoError } = Fs ?? {};
       if (!Fs || !(flags & AT_SYMLINK_NOFOLLOW) || !utime || !lookupPath || !ErrnoError) {
@@ -993,6 +1044,45 @@ function linkStdio(Fs: ProcessFs): void {
   }
 }
 
+function reopenDetached(fs: ProcessFs, original: ProcessStream, flags: number): ProcessStream {
+  if (flags & 0o200000) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
+  if (
+    (flags & (O_ACCMODE | O_PATH | O_TRUNC)) !== 0 ||
+    (original.flags & O_ACCMODE) === O_WRONLY ||
+    original.flags & O_PATH
+  )
+    throw new fs.ErrnoError(wasiErrno('EACCES'));
+  const copy = fs.dupStream(original, -1);
+  copy.shared = { ...original.shared };
+  copy.flags = flags & ~(O_CREAT | O_CLOEXEC);
+  copy.position = 0;
+  copy.ungotten = [];
+  copy.error = false;
+  setCloseOnExec(copy, !!(flags & O_CLOEXEC));
+  return copy;
+}
+
+function reopenLive(
+  Fs: ProcessFs,
+  stream: ProcessStream,
+  path: string,
+  flags: number,
+  mode: number | undefined,
+  open: ProcessFs['open']
+): ProcessStream | undefined {
+  const node = stream.node as unknown as LiveFsNode;
+  if (stream.sliccKernelFile || !node.live || !Fs.isFile(node.mode)) return undefined;
+  if (flags & O_CREAT && flags & O_EXCL) throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+  if (flags & 0o400000) {
+    if (flags & O_PATH) return open(path, flags, mode);
+    throw new Fs.ErrnoError(wasiErrno('ELOOP'));
+  }
+  if (node.live.orphan) return reopenDetached(Fs, stream, flags);
+  if (Fs.lookupPath?.(liveNodePath(node), { follow: true }).node !== node)
+    throw new Fs.ErrnoError(wasiErrno('ESTALE'));
+  return open(liveNodePath(node), flags & ~O_CREAT, mode);
+}
+
 export function useDevFd(
   Fs: ProcessFs,
   reopen?: (stream: ProcessStream, flags: number) => ProcessStream | undefined
@@ -1021,6 +1111,17 @@ export function useDevFd(
     const fd = fdOf(path);
     if (fd === undefined) return open(path, flags, mode);
     const stream = target(fd);
+    if (typeof flags === 'number') {
+      const fresh = reopenLive(Fs, stream, path, flags, mode, open);
+      if (fresh) return fresh;
+    }
+    if (stream.sliccKernelFile && typeof flags === 'number') {
+      if (flags & O_CREAT && flags & O_EXCL) throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+      if (flags & 0o400000) {
+        if (flags & O_PATH) return open(path, flags, mode);
+        throw new Fs.ErrnoError(wasiErrno('ELOOP'));
+      }
+    }
     const copy = reopen?.(stream, flags) ?? Fs.dupStream(stream, -1);
     setCloseOnExec(copy, typeof flags === 'number' && (flags & O_CLOEXEC) !== 0);
     return copy;
@@ -1404,6 +1505,16 @@ export function kernelAccess(
 }
 
 const AT_SYMLINK_FOLLOW = 0x400;
+const AT_EMPTY_PATH = 0x1000;
+
+function linkOperand(Fs: ProcessFs, fd: number, name: string): string {
+  if (fd === AT_FDCWD || name.startsWith('/')) return name;
+  const stream = Fs.getStream(fd);
+  if (!stream) throw new Fs.ErrnoError(wasiErrno('EBADF'));
+  if (!Fs.isDir(stream.node.mode)) throw new Fs.ErrnoError(wasiErrno('ENOTDIR'));
+  if (!stream.path) throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
+  return `${stream.path}/${name}`;
+}
 
 interface PathPair {
   from: Snapshot | null;
@@ -1454,7 +1565,8 @@ function devicePairError(
     if (
       n === wasiErrno('EACCES') ||
       n === wasiErrno('ENAMETOOLONG') ||
-      (sourceFound && (n === wasiErrno('ENOENT') || n === wasiErrno('ENOTDIR')))
+      ((sourceFound || lookup !== 'parent') &&
+        (n === wasiErrno('ENOENT') || n === wasiErrno('ENOTDIR')))
     )
       return -n;
   }
@@ -1469,10 +1581,13 @@ function checkedPair(
   dirfd: number,
   dst: number,
   lookup: PairLookup,
-  run: (pair: PathPair) => number
+  run: (pair: PathPair) => number,
+  flags = 0
 ): number {
   const a = capturePath(fs, heap, src);
   if (typeof a === 'number') return a;
+  if (lookup !== 'parent' && a?.name === '')
+    return -wasiErrno(flags & AT_EMPTY_PATH ? 'ENOTSUP' : 'ENOENT');
   const b = capturePath(fs, heap, dst);
   if (typeof b === 'number') return b;
   const from = atOperand(fs, sourceFd, a),
@@ -1510,6 +1625,7 @@ export function kernelLink(
       const Fs = fs() as (ProcessFs & CreationFs & Partial<LiveLinkFs>) | undefined;
       const heap = memory();
       if (!Fs) return own(olddirfd, oldpath, newdirfd, newpath, flags);
+      if (flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) return -wasiErrno('EINVAL');
       if (!heap || (!Fs.lookupPath && !legacy)) return -wasiErrno('ENOTSUP');
       const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
       return checkedPair(
@@ -1522,14 +1638,17 @@ export function kernelLink(
         follow,
         ({ from: a, to: b }) => {
           if (!a && !b) return own(olddirfd, 0, newdirfd, 0, flags);
-          const at = (dirfd: number, name: string) =>
-            name.startsWith('/') ? name : `${baseOf(Fs, dirfd)}/${name}`;
           try {
             if (
               a &&
               b &&
               Fs.lookupPath &&
-              linkLive(Fs as LiveLinkFs, at(olddirfd, a.name), at(newdirfd, b.name), follow)
+              linkLive(
+                Fs as LiveLinkFs,
+                linkOperand(Fs, olddirfd, a.name),
+                () => linkOperand(Fs, newdirfd, b.name),
+                follow
+              )
             )
               return 0;
           } catch (err) {
@@ -1538,7 +1657,8 @@ export function kernelLink(
           return once(Fs, stack, heap, [a, b], ([x, y]) =>
             forward(own, olddirfd, x as PathArg, newdirfd, y as PathArg, flags)
           );
-        }
+        },
+        flags
       );
     };
   wrapImport(imports, 'linkat', glue, (own) => linkAt(own));

@@ -1153,7 +1153,10 @@ export class WasiHost {
       if (!this.o.kernel.sys.fdChown) throw new WasiError('ENOSYS');
       return void this.o.kernel.sys.fdChown(ref.fd, idOf(uid), idOf(gid));
     }
-    const handle = ref.entry.type === 'file' ? ref.entry.file.buffer.handle : undefined;
+    const handle =
+      ref.entry.type === 'file'
+        ? (ref.entry.file.readHold ?? ref.entry.file.buffer.handle)
+        : undefined;
     this.chownPath(this.refPath(ref), uid, gid, true, handle);
   }
 

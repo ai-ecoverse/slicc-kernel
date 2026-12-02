@@ -23,6 +23,7 @@ import {
   scopedChild,
 } from './live-directory.ts';
 import {
+  DEPARTED_PARENT,
   type DirectoryRoute,
   HOLD_CREATED,
   HOLD_READ,
@@ -1867,7 +1868,9 @@ export function useLiveChown(Fs: LiveChownFs): void {
 }
 
 export interface LiveLinkFs extends LiveFsApi {
-  lookupPath(path: string, opts?: { follow?: boolean }): { node: object };
+  sliccCwdGone?(): boolean;
+  sliccCwdParent?(): { root: string; id: string };
+  lookupPath(path: string, opts?: { follow?: boolean; parent?: boolean }): { node: object };
 }
 
 function flushOne(Fs: LiveFsApi, node: LiveFsNode): void {
@@ -1894,11 +1897,42 @@ function linkable(bridge: SyncFsPosixBridge, path: string): boolean {
   }
 }
 
-export function linkLive(Fs: LiveLinkFs, from: string, to: string, follow: boolean): boolean {
+function parentOperand(
+  Fs: Pick<LiveLinkFs, 'sliccCwdGone' | 'sliccCwdParent' | 'ErrnoError'>,
+  path: string
+): { path: string; route?: DirectoryRoute } {
+  if ((path !== '..' && !path.startsWith('../')) || !Fs.sliccCwdGone?.()) return { path };
+  const parent = Fs.sliccCwdParent?.();
+  if (!parent) throw new Fs.ErrnoError(wasiErrno('ENOENT'));
+  const name = parent.root.replace(/\/$/, '') + path.slice(2);
+  return { path: name || '/', route: { ...parent, fd: DEPARTED_PARENT, path: name || '/' } };
+}
+
+function crossMountLink(Fs: LiveLinkFs, parent: LiveFsNode, to: string): never {
+  try {
+    Fs.lookupPath(to, { follow: false });
+  } catch (err) {
+    if ((err as { errno?: number }).errno !== wasiErrno('ENOENT')) throw err;
+    if (parent.live && liveBridge(parent).stat(liveNodePath(parent)).readonly)
+      throw new Fs.ErrnoError(wasiErrno('EROFS'));
+    throw new Fs.ErrnoError(wasiErrno('EXDEV'));
+  }
+  throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+}
+
+export function linkLive(
+  Fs: LiveLinkFs,
+  from: string,
+  targetOf: string | (() => string),
+  follow: boolean
+): boolean {
+  const src = parentOperand(Fs, from);
+  const source = Fs.lookupPath(src.path, { follow }).node as LiveFsNode;
+  const dst = parentOperand(Fs, typeof targetOf === 'function' ? targetOf() : targetOf);
+  const to = dst.path;
   const target = to.replace(/\/+$/, '');
   const slash = target.lastIndexOf('/');
   const name = target.slice(slash + 1);
-  const source = Fs.lookupPath(from, { follow }).node as LiveFsNode;
   if (name === '.' || name === '..') {
     Fs.lookupPath(to, { follow: true });
     throw new Fs.ErrnoError(wasiErrno('EEXIST'));
@@ -1907,14 +1941,20 @@ export function linkLive(Fs: LiveLinkFs, from: string, to: string, follow: boole
     Fs.lookupPath(target, { follow: false });
     throw new Fs.ErrnoError(wasiErrno('EEXIST'));
   }
-  const parent = Fs.lookupPath(target.slice(0, slash) || '/', { follow: true }).node as LiveFsNode;
-  if (!source.live || !parent.live) return false;
+  const parent = Fs.lookupPath(to, { parent: true }).node as LiveFsNode;
+  if (overName(name)) throw new Fs.ErrnoError(wasiErrno('ENAMETOOLONG'));
+  if (!source.live || !parent.live) {
+    if (!source.live && !parent.live) return false;
+    return crossMountLink(Fs, parent, to);
+  }
   flushOne(Fs, source);
   const base = liveNodePath(parent);
   const path = liveNodePath(source);
-  const bridge = pairBridge(source, parent, path, base === '/' ? '/' + name : base + '/' + name);
+  const destination = base === '/' ? '/' + name : base + '/' + name;
+  let bridge = liveBridge(source);
   try {
-    bridge.link(path, base === '/' ? `/${name}` : `${base}/${name}`);
+    bridge = pairBridge(source, parent, path, destination, src.route, dst.route);
+    bridge.link(path, destination);
   } catch (err) {
     const refused = toErrno(Fs, err) as Error & { errno: number };
     if (refused.errno !== wasiErrno('EPERM') || linkable(bridge, path)) throw refused;
@@ -1964,6 +2004,7 @@ export interface LiveDotsFs extends LiveFsApi {
   sliccOperandSize?(path: string): void;
   cwd?(): string;
   sliccCwdGone?(): boolean;
+  sliccCwdParent?(): { root: string; id: string };
   rmdir?(path: string): void;
   unlink?(path: string): void;
   rename?(from: string, to: string): void;
@@ -1982,11 +2023,8 @@ function stripped(path: string): string {
 }
 
 function walkParts(Fs: LiveDotsFs, path: string, parent?: boolean): string[] {
-  let base = path.startsWith('/') ? '' : (Fs.cwd?.() ?? '/');
-  if (base && path.split('/')[0] === '..' && Fs.sliccCwdGone?.()) {
-    base = base.slice(0, base.lastIndexOf('/'));
-    path = path.slice(2);
-  }
+  path = parentOperand(Fs, path).path;
+  const base = path.startsWith('/') ? '' : (Fs.cwd?.() ?? '/');
   const parts = (base + '/' + path).split('/').filter(Boolean).reverse();
   if (parent) parts.shift();
   return parts;
