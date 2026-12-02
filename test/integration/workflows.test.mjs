@@ -56,7 +56,7 @@ test('the pipeline picks its runners and reviews no Renovate pull request, and n
     assert.equal(input(name), undefined, name);
   }
   assert.doesNotMatch(ci, /vars\./);
-  assert.equal(input('shards'), '4');
+  assert.equal(input('shards'), '8');
   assert.equal(input('timeout-minutes'), '30');
   assert.match(input('review-prompt'), /^\|$/);
 });
