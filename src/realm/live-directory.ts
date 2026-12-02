@@ -1,3 +1,4 @@
+import { type ChangeView, SHARED_TTL_MS } from '../fs/changes.ts';
 import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import { normalizePath } from '../fs/types.ts';
 import { joinName } from '../fs/walk.ts';
@@ -10,11 +11,12 @@ import {
   type SyncFsBridgeStat,
   type SyncFsPosixBridge,
 } from './sync-fs-wire.ts';
-import type { SyncSabTransport } from './sync-sab-bridge.ts';
+import { type SyncSabTransport, syncEpoch } from './sync-sab-bridge.ts';
 
 export interface DirectoryLease {
   readonly fd: number;
   current(): string;
+  spelling(): string;
   stat(): SyncFsBridgeStat;
   retime(atimeMs: number | null, mtimeMs: number | null, now: boolean): void;
   name(): string;
@@ -28,10 +30,16 @@ interface Anchor {
   bridge: SyncFsPosixBridge;
   lease: DirectoryLease;
   nodes: Set<LiveFsNode>;
+  source: LiveFsNode;
 }
 
 const anchors = new WeakMap<LiveFsNode, Anchor>();
 const active = new WeakMap<object, number>();
+let outside = new WeakSet<LiveFsNode>();
+
+export function directoryReparented(): void {
+  outside = new WeakSet();
+}
 export function directoryRoot(node: LiveFsNode): string | undefined {
   return anchors.get(node)?.route.root;
 }
@@ -48,6 +56,13 @@ function moveView(a: Anchor, path: string): void {
   }
 }
 
+export function namedSource(node: LiveFsNode): LiveFsNode | undefined {
+  const a = anchors.get(node);
+  if (!a || anchor(a.source) || liveNodePath(a.source) !== a.route.root) return undefined;
+  const st = a.source.live.stat;
+  return st && a.route.id === `${st.dev ?? 0}:${st.ino}` ? a.source : undefined;
+}
+
 export function directoryView(node: LiveFsNode): DirectoryAlias | undefined {
   const a = anchor(node);
   if (!a) return undefined;
@@ -58,11 +73,14 @@ export function directoryView(node: LiveFsNode): DirectoryAlias | undefined {
 }
 
 function anchor(node: LiveFsNode): Anchor | undefined {
-  if (!active.has(node.mount)) return undefined;
+  if (!active.has(node.mount) || outside.has(node)) return undefined;
   for (let at = node; ; at = at.parent) {
     const bound = anchors.get(at);
-    if (bound || at === at.mount.root || at === at.parent) return bound;
+    if (bound) return bound;
+    if (at === at.mount.root || at === at.parent || outside.has(at)) break;
   }
+  outside.add(node);
+  return undefined;
 }
 
 export const liveBridge = (node: LiveFsNode) => anchor(node)?.bridge ?? node.mount.opts.bridge;
@@ -93,6 +111,34 @@ export interface DirectoryAlias {
   spelling: string;
   current: string;
   suffix: string;
+}
+
+function stableRead<T>(
+  changes: ChangeView | undefined,
+  read: () => T,
+  cacheable: (value: T) => boolean = () => true
+) {
+  let saved: { value: T; gen: number; moves: number; epoch: number; until: number } | undefined;
+  return () => {
+    if (!changes) return read();
+    const gen = changes.now(),
+      moves = changes.renames(),
+      epoch = syncEpoch(),
+      now = performance.now();
+    if (
+      saved &&
+      saved.gen === gen &&
+      saved.moves === moves &&
+      saved.epoch === epoch &&
+      now < saved.until
+    )
+      return saved.value;
+    saved = undefined;
+    const value = read();
+    if (cacheable(value) && changes.now() === gen && changes.renames() === moves)
+      saved = { value, gen, moves, epoch: syncEpoch(), until: now + SHARED_TTL_MS };
+    return value;
+  };
 }
 
 interface Stream {
@@ -126,6 +172,11 @@ export function directoryAliases(
     }) as number;
     let refs = 1,
       root: LiveFsNode | undefined;
+    const readStat = stableRead(
+      base.changes,
+      () => (call({ op: 'fd-directory-state', fd, full: true }) as { stat: SyncFsBridgeStat }).stat,
+      (value) => value.nlink !== 0
+    );
     const lease: DirectoryLease = {
       fd,
       name() {
@@ -135,10 +186,8 @@ export function directoryAliases(
         };
         return state.path + (state.detached ? ' (deleted)' : '');
       },
-      stat() {
-        return (call({ op: 'fd-directory-state', fd, full: true }) as { stat: SyncFsBridgeStat })
-          .stat;
-      },
+      stat: readStat,
+      spelling: stableRead(base.changes, () => lease.current()),
       retime(atimeMs, mtimeMs, now) {
         call({ op: 'fd-utimes', fd, atimeMs, mtimeMs, now });
       },
@@ -182,6 +231,7 @@ export function directoryAliases(
           route,
           bridge: scope.call(base, route),
           lease,
+          source,
           nodes: new Set(),
         });
         active.set(node.mount, (active.get(node.mount) ?? 0) + 1);
@@ -196,7 +246,7 @@ export function directoryAliases(
     if (!alias || (!alias.tail && !followBare)) return undefined;
     const held = fs.getStream(alias.fd);
     if (!held?.sliccDirectory) return undefined;
-    const real = held.sliccDirectory.current();
+    const real = held.sliccDirectory.spelling();
     const full = (path.startsWith('/') ? path : joinName(cwd, path)).replace(/\/{2,}/g, '/');
     const spelling = normalizePath(full.slice(0, full.length - alias.tail.length));
     return {

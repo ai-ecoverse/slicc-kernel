@@ -17,9 +17,11 @@ import { EMSCRIPTEN_FIXED_DIRS } from './emscripten-mounts.ts';
 import {
   type DirectoryAlias,
   type DirectoryLease,
+  directoryReparented,
   directoryRoot,
   leaseOf,
   liveBridge,
+  namedSource,
   pairBridge,
   routeOf,
   scopedChild,
@@ -372,10 +374,13 @@ function searchParents(
   if (!cred || directoryRoot(node) !== undefined) return;
   let cur = node.parent;
   while (cur) {
-    const st = cur.live.stat;
+    const st =
+      bridge.changes && directoryRoot(cur) !== undefined
+        ? call(() => leaseOf(cur)!.stat())
+        : cur.live.stat;
     if (st && st.uid !== undefined && st.mode !== undefined) {
       const perm = { uid: st.uid, gid: st.gid ?? 0, mode: st.mode & 0o7777 };
-      if (!permits(cred, perm, X_OK, true)) {
+      if (st.nlink === 0 || !permits(cred, perm, X_OK, true)) {
         call(() => bridge.access?.(liveNodePath(cur), X_OK, 'eaccess'));
         cur.live.stat = undefined;
         return;
@@ -470,6 +475,44 @@ function freshState(stat?: SyncFsBridgeStat): LiveNodeState {
     : base;
 }
 
+function namedChildStat(
+  fs: LiveFsApi,
+  parent: LiveFsNode,
+  name: string
+): LiveNodeState | undefined {
+  const source = namedSource(parent);
+  if (!source || !fs.nameTable || !fs.hashName) return undefined;
+  const changes = liveBridge(parent).changes;
+  if (!changes) return undefined;
+  const gen = changes.now();
+  let node: LiveFsNode | null | undefined = fs.nameTable[fs.hashName(source.id, name)];
+  while (node && (node.parent !== source || node.name !== name))
+    node = (node as LiveFsNode & { name_next?: LiveFsNode }).name_next;
+  const s = node?.live;
+  if (
+    !s?.stat?.isFile ||
+    s.dirty ||
+    s.openCount ||
+    s.statGen !== gen ||
+    s.seenAt !== syncEpoch() ||
+    !young(s)
+  )
+    return undefined;
+  if (source.mount.opts.bridge.owners) {
+    const dir = leaseOf(parent)!.stat();
+    if (
+      !fs.sliccCred ||
+      dir.nlink === 0 ||
+      dir.uid === undefined ||
+      dir.gid === undefined ||
+      dir.mode === undefined ||
+      !permits(fs.sliccCred, { uid: dir.uid, gid: dir.gid, mode: dir.mode }, X_OK)
+    )
+      return undefined;
+  }
+  return changes.now() === gen ? s : undefined;
+}
+
 function inCache(Fs: LiveFsApi, node: LiveFsNode): boolean {
   const table = Fs.nameTable;
   const parent = node.parent as LiveFsNode & { id?: number };
@@ -511,6 +554,7 @@ function relinked(Fs: LiveFsApi, moving: LiveFsNode, to: string): void {
   Fs.hashRemoveNode?.(moving);
   moving.name = name;
   moving.parent = dir;
+  directoryReparented();
   Fs.hashAddNode?.(moving);
   moving.live.stat = undefined;
 }
@@ -1041,8 +1085,14 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
     lookup(parent, name) {
       const listed = parent.live.listed?.get(name);
       parent.live.listed?.delete(name);
-      const asked = listed ? listing(parent.live) : asking(bridgeOf(parent));
-      const st = listed ?? call(() => bridgeOf(parent).lstat(childPath(parent, name)));
+      const cached = listed ? undefined : namedChildStat(Fs, parent, name);
+      const asked = cached
+        ? { filledAt: cached.filledAt!, statGen: cached.statGen }
+        : listed
+          ? listing(parent.live)
+          : asking(bridgeOf(parent));
+      const st =
+        listed ?? cached?.stat ?? call(() => bridgeOf(parent).lstat(childPath(parent, name)));
       return answeredAt(makeNode(parent, name, st), asked);
     },
     mknod(parent, name, mode) {
@@ -1086,6 +1136,7 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       renamedOver(h, newDir, newName, oldNode, () => renameThrough(h, oldNode, newDir, from, to));
       oldNode.name = newName;
       oldNode.parent = newDir;
+      directoryReparented();
       scopedChild(newDir, oldNode);
       oldNode.live.stat = undefined;
     },
@@ -2161,7 +2212,7 @@ function position(root: LiveFsNode, start?: DirectoryAlias) {
     up(name: string, parts: string[]) {
       if (name !== '..') return;
       if (!names.length) {
-        if (base && start) this.target(parentOf(start.current), parts);
+        if (base && start) this.target(parentOf(leaseOf(start.node)!.current()), parts);
       } else {
         names.pop();
         nodes.pop();

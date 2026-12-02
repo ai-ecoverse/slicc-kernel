@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { compileFunction } from 'node:vm';
 import { createNodeKernel } from '../../dist/node.js';
 import { directoryAliases } from '../../src/realm/live-directory.ts';
-import { createLiveVfsPlugin } from '../../src/realm/live-vfs-fs.ts';
+import { createLiveVfsPlugin, finalDots } from '../../src/realm/live-vfs-fs.ts';
 import { createSyncSabTransport } from '../../src/realm/sync-sab-bridge.ts';
 import {
   encodeSabResult,
@@ -79,6 +79,127 @@ test('opening, checking and closing a glue directory lease does not refetch unre
   transport.call({ op: 'fd-close', fd: 6 }, 1000, 'close ordinary file');
   fs.stat('/w/other');
   assert.equal(counts.get('/w/other'), before + 1);
+});
+
+test('a glue directory lease reuses verified metadata and spelling only within an unchanged cache window', async (t) => {
+  const fs = await glueFs();
+  let now = 100,
+    generation = 0,
+    moves = 0,
+    root = '/w/d',
+    mode = 0o755;
+  t.mock.method(performance, 'now', () => now);
+  const st = () => ({ isDirectory: true, isFile: false, size: 0, mode, ino: 17 });
+  const bridge = {
+    fromDirectory: () => bridge,
+    changes: { now: () => generation, renames: () => moves },
+    stat: st,
+    lstat: st,
+  };
+  const seen = [];
+  directoryAliases(
+    fs,
+    {
+      call(req) {
+        seen.push(req.op);
+        if (req.op === 'fd-directory-route' && !root) return { ok: false, errno: 'ENOENT' };
+        const json =
+          req.op === 'fd-reserve'
+            ? 5
+            : req.op === 'fd-directory-route'
+              ? { id: '0:17', root }
+              : { stat: st() };
+        return { ok: true, kind: 'json', json };
+      },
+    },
+    9
+  );
+  const dir = fs.sliccDirectoryHold(root, st(), bridge);
+  for (let i = 0; i < 12; i++) {
+    assert.equal(dir.spelling(), '/w/d');
+    assert.equal(dir.stat().mode, 0o755);
+  }
+  assert.deepEqual(seen, ['fd-reserve', 'fd-directory-route', 'fd-directory-state']);
+  root = '/w/moved';
+  moves++;
+  mode = 0o700;
+  generation++;
+  assert.equal(dir.spelling(), root);
+  assert.equal(dir.stat().mode, 0o700);
+  now += 101;
+  assert.equal(dir.stat().mode, 0o700);
+  root = '';
+  assert.throws(() => dir.spelling(), { errno: 44 });
+  assert.throws(() => dir.spelling(), { errno: 44 });
+  dir.release();
+});
+
+test('the dirfd walker can use a named child stat but still sends mutations through the held directory', async (t) => {
+  const fs = await glueFs();
+  t.mock.method(performance, 'now', () => 100);
+  const raw = { uid: 1, gid: 2, size: 0, isFile: false, isDirectory: true, mode: 0o755, ino: 7 };
+  let gen = 0,
+    childIno = 11;
+  const reads = [],
+    mutations = [];
+  const changes = {
+    now: () => gen,
+    foreign: () => false,
+    renames: () => 0,
+    changedSince: () => ({ now: gen, changed: false }),
+  };
+  const file = () => ({ ...raw, ino: childIno, mode: 0o640, isFile: true, isDirectory: false });
+  const bridge = {
+    owners: true,
+    changes,
+    stat: () => raw,
+    lstat: (p) => (p.endsWith('/leaf') ? file() : raw),
+    fromDirectory: (route) => ({
+      ...bridge,
+      lstat(p) {
+        reads.push(p);
+        return file();
+      },
+      chmod(p, mode) {
+        mutations.push([route.fd, p, mode]);
+      },
+    }),
+  };
+  fs.mkdir('/w');
+  fs.mount(createLiveVfsPlugin(fs), { root: '/w', bridge }, '/w');
+  directoryAliases(
+    fs,
+    {
+      call: (r) => ({
+        ok: true,
+        kind: 'json',
+        json:
+          r.op === 'fd-reserve'
+            ? 9
+            : r.op === 'fd-directory-route'
+              ? { root: '/w/d', id: '0:7' }
+              : { stat: raw },
+      }),
+    },
+    1
+  );
+  finalDots(fs);
+  fs.sliccCred = { ruid: 1, euid: 1, rgid: 2, egid: 2, groups: [2] };
+  const dir = fs.open('/w/d', 'r'),
+    name = '/dev/fd/' + dir.fd + '/leaf';
+  const plain = fs.lookupPath('/w/d/leaf').node;
+  assert.equal(fs.stat(name).ino, 11);
+  assert.deepEqual(reads, []);
+  fs.chmod(name, 0o600);
+  assert.deepEqual(mutations, [[9, '/w/d/leaf', 0o600]]);
+  const scoped = fs.lookupPath(name).node;
+  assert.notEqual(scoped, plain);
+  fs.hashRemoveNode(scoped);
+  childIno = 12;
+  gen++;
+  assert.equal(fs.stat(name).ino, 12);
+  assert.deepEqual(reads, ['/w/d/leaf']);
+  fs.close(dir);
 });
 
 test('the Emscripten filesystem requests write access for a pathname resize even when the file is already open', async () => {
