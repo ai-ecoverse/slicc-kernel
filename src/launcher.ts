@@ -504,6 +504,11 @@ interface PlanContext {
   grant?: SpawnGrant | undefined;
 }
 
+interface ExecFile {
+  file: string;
+  parentHops: number;
+}
+
 interface Plan {
   planned?: Planned | undefined;
   examined?: string;
@@ -1716,14 +1721,15 @@ export class Launcher {
     argv0: string,
     cwd: string,
     scope = '',
-    reads?: SudoReads
+    reads?: SudoReads,
+    parentHops = 0
   ): Promise<Target | undefined> {
     if (!file.includes('/') || COMMAND.test(file)) {
       const command = await this.commandAt(file, scope, reads);
       return command && !command.script ? targetOf(command, reads) : undefined;
     }
     const path = this.fs.resolvePath(cwd, file);
-    const glue = await this.followCommand(path, reads);
+    const glue = await this.followCommand(path, reads, parentHops);
     const asked = glue === path ? {} : { asked: path };
     const linked = COMMAND.exec(glue)?.[1];
     if (linked !== undefined) {
@@ -1913,15 +1919,23 @@ export class Launcher {
     }
   }
 
-  private async followCommand(path: string, reads?: SudoReads): Promise<string> {
-    const at = await followLinks(this.base, path);
+  private async followCommand(path: string, reads?: SudoReads, parentHops = 0): Promise<string> {
+    const at = await followLinks(this.base, path, parentHops);
     if (at !== path) await reads?.through(path, at);
     return at;
   }
 
-  private async scriptCommand(file: string, cwd: string, scope: string, reads?: SudoReads) {
+  private async scriptCommand(
+    file: string,
+    cwd: string,
+    scope: string,
+    reads?: SudoReads,
+    parentHops = 0
+  ) {
     const direct = !file.includes('/') || COMMAND.test(file);
-    const at = direct ? file : await this.followCommand(this.fs.resolvePath(cwd, file), reads);
+    const at = direct
+      ? file
+      : await this.followCommand(this.fs.resolvePath(cwd, file), reads, parentHops);
     const command = await this.commandAt(at, scope, reads);
     if (!command?.script) return undefined;
     reads?.include(command.manifests);
@@ -1992,7 +2006,7 @@ export class Launcher {
     cwd: string,
     reader?: Readonly<Cred>,
     pid?: number
-  ): Promise<string | undefined> {
+  ): Promise<ExecFile | undefined> {
     const guard = reader && this.execGuard(reader, pid ?? 0);
     try {
       return await this.execFile(interp, cwd, guard, pid);
@@ -2030,13 +2044,14 @@ export class Launcher {
     if (!interp) return undefined;
     who.reads?.operandsFromEnd.set(passed.length - args.length, script);
     who.reads?.interpreters.push([script, ...words.words, String(words.kept.length)]);
-    const walked = await this.interpreterFile(interp, cwd, reader, who.pid);
-    if (walked === undefined) return undefined;
-    const found = await this.resolve(walked, interp, cwd, scope, who.reads);
+    const entry = await this.interpreterFile(interp, cwd, reader, who.pid);
+    if (!entry) return undefined;
+    const { file: walked, parentHops } = entry;
+    const found = await this.resolve(walked, interp, cwd, scope, who.reads, parentHops);
     if (!found) {
       const next =
         depth < MAX_INTERPRETERS
-          ? await this.scriptCommand(walked, cwd, scope, who.reads)
+          ? await this.scriptCommand(walked, cwd, scope, who.reads, parentHops)
           : undefined;
       if (!next) return undefined;
       const inner = await this.interpreted(
@@ -2088,7 +2103,9 @@ export class Launcher {
       reader,
       reads,
       pid,
+      parentHops,
     }: {
+      parentHops?: number;
       argv0?: unknown;
       pid?: number | undefined;
       catalogOnly?: boolean;
@@ -2103,7 +2120,7 @@ export class Launcher {
       file !== CLI_FILE
     )
       throw fsError('EACCES', 'only the installed lease CLI can execute');
-    const found = await this.resolve(file, argv[0] ?? file, cwd, scope, reads);
+    const found = await this.resolve(file, argv[0] ?? file, cwd, scope, reads, parentHops);
     const named = typeof argv0 === 'string' && found && !found.fixed;
     const direct = named ? { ...found, argv0 } : found;
     if (this.leaseImage && (!direct || direct.wasm !== CLI_FILE || direct.shim || direct.copy))
@@ -2117,7 +2134,7 @@ export class Launcher {
       await this.stampDirect(reads, planned);
       return { planned };
     }
-    const command = await this.scriptCommand(file, cwd, scope, reads);
+    const command = await this.scriptCommand(file, cwd, scope, reads, parentHops);
     if (catalogOnly && !command) return {};
     const examined = command || file === '' ? {} : { examined: this.fs.resolvePath(cwd, file) };
     const given = typeof argv0 === 'string' ? { argv0 } : {};
@@ -2202,12 +2219,22 @@ export class Launcher {
     const refused = (err: unknown): never => {
       throw codeOf(err) === 'EACCES' ? new SpawnError('EACCES') : err;
     };
-    const file = await this.execFile(req.file, req.cwd, this.execGuard(cred, ppid), ppid).catch(
-      refused
-    );
+    const { file, parentHops } = await this.execFile(
+      req.file,
+      req.cwd,
+      this.execGuard(cred, ppid),
+      ppid
+    ).catch(refused);
     const reads = prepared ?? (grant?.files && (await this.scriptReads(grant.files, cred, ppid)));
+    if (grant?.asked && reads) {
+      const destination = await this.sudoer
+        .searched(this.sudoFs(reads), cred, grant.asked)
+        .catch(refused);
+      if (destination !== file) throw new ChangedError(changedText(file), file);
+    }
     const plan = await this.plan(file, req.argv, req.cwd, scope, {
       argv0: req.argv0,
+      parentHops,
       catalogOnly,
       reader: cred,
       reads,
@@ -2250,20 +2277,27 @@ export class Launcher {
     return dac && { fs: this.fs, cred, pid, dac, tag, links: this.links.get(pid) };
   }
 
-  private async execFile(file: string, cwd: string, g?: Guard, pid?: number): Promise<string> {
-    if (!file.split('/').includes('..')) return file;
+  private async execFile(file: string, cwd: string, g?: Guard, pid?: number): Promise<ExecFile> {
+    if (!file.split('/').includes('..')) return { file, parentHops: 0 };
+    const budget = { hops: 0 };
     const path = file.startsWith('/') ? file : `${cwd}/${file}`;
     const slash = path.lastIndexOf('/');
-    return joinName(await this.execDirectory(path.slice(0, slash), g, pid), path.slice(slash + 1));
+    const dir = await this.execDirectory(path.slice(0, slash), g, pid, budget);
+    return { file: joinName(dir, path.slice(slash + 1)), parentHops: budget.hops };
   }
 
-  private async execDirectory(dir: string, g: Guard | undefined, pid?: number): Promise<string> {
+  private async execDirectory(
+    dir: string,
+    g: Guard | undefined,
+    pid?: number,
+    budget?: { hops: number }
+  ): Promise<string> {
     const shown = pid === undefined ? undefined : this.jobs.shown(pid);
     let sys: SysTree | undefined;
     let proc: ProcTree | undefined;
     let binfmts: BinfmtLine[] = [];
     await execDirLink(this.fs, '/', g);
-    return walkDir(dir, async (part) => {
+    const visit = async (part: string) => {
       if (inSys(part)) return (sys ??= new SysTree(() => this.devices.list())).directoryLink(part);
       if (/^\/dev\/(?:fd$|(?:pts|serial)(?:\/|$)|tty(?:USB|ACM)\d+$)/.test(part))
         return execDevDirectory(
@@ -2290,7 +2324,8 @@ export class Launcher {
         if (!st.isDirectory || id !== `dir:${st.dev ?? 0}:${st.ino}`) throw fsError('ENOENT', part);
       }
       return link;
-    });
+    };
+    return walkDir(dir, visit, budget);
   }
 
   private async ticketFile(req: ChildSpawnRequest, fds: FdTable): Promise<string> {
@@ -2503,8 +2538,8 @@ export class Launcher {
     reads: SudoReads,
     pid?: number
   ): Promise<string[] | undefined> {
-    const file = await this.execFile(asked, cwd, undefined, pid);
-    const { planned } = await this.plan(file, [file], cwd, '', { reads, pid });
+    const { file, parentHops } = await this.execFile(asked, cwd, undefined, pid);
+    const { planned } = await this.plan(file, [file], cwd, '', { reads, pid, parentHops });
     return planned && this.backingOf(planned, file, cwd);
   }
 
@@ -4956,7 +4991,7 @@ export class Launcher {
     }
     const asked = argv[0] ?? '';
     const reserved = asked.split('/').includes('..') ? { pid: this.nextPid++ } : {};
-    let file: string;
+    let entry: ExecFile;
     try {
       await checkSpelling(asked, {
         searchable: (parent) =>
@@ -4966,7 +5001,7 @@ export class Launcher {
             reserved.pid
           ),
       });
-      file = await this.execFile(asked, cwd, guard, reserved.pid);
+      entry = await this.execFile(asked, cwd, guard, reserved.pid);
     } catch (err) {
       const code = codeOf(err);
       if (code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'ENAMETOOLONG') throw err;
@@ -4979,10 +5014,12 @@ export class Launcher {
         reserved,
       };
     }
+    const { file, parentHops } = entry;
     const plan = async () => {
       const found = await this.plan(file, argv, cwd, scope, {
         reader: credOf(account),
         pid: reserved.pid,
+        parentHops,
       });
       await this.mayExec(credOf(account), { file, cwd, pid: 0, tag }, found);
       return found.planned;

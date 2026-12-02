@@ -1,11 +1,10 @@
+import { MAX_LINKS } from './limits.ts';
 import { fsError } from './types.ts';
 
 export interface LinkReader {
   readlink?(path: string): Promise<string>;
   lstat?(path: string): Promise<unknown>;
 }
-
-const MAX_LINKS = 40;
 
 export function parentOf(path: string): string {
   return path.slice(0, path.lastIndexOf('/')) || '/';

@@ -219,3 +219,14 @@ test('a rule without Stdin matches whatever the input, and sudo -l shows Stdin n
   assert.doesNotMatch(listed, /echo/);
   assert.equal(asked.length, 0);
 });
+
+test('root-only facts check the directories before .. even when the displayed key is root-owned', async (t) => {
+  const { cone, last } = await boot(t);
+  await cone('sudo true /home/cone/../../etc/passwd /etc/absent/../group /etc/../etc/hosts');
+  assert.deepEqual(last().rootOnly, {
+    '/home/cone': false,
+    '/etc/passwd': false,
+    '/etc/group': false,
+    '/etc/hosts': true,
+  });
+});

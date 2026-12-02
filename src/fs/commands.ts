@@ -36,9 +36,9 @@ function synthetic(directory: boolean, path: string): FsStat {
   };
 }
 
-export async function followLinks(fs: KernelFs, path: string): Promise<string> {
+export async function followLinks(fs: KernelFs, path: string, parentHops = 0): Promise<string> {
   const st = await fs.lstat(path).catch(() => undefined);
-  return st?.isSymbolicLink ? physicalPathAsync(fs, path, true) : path;
+  return st?.isSymbolicLink ? physicalPathAsync(fs, path, true, parentHops) : path;
 }
 
 export type UserCommandDir = (dir: string) => Promise<ReadonlySet<string> | undefined>;
