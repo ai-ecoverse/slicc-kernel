@@ -34,8 +34,10 @@ async function removeOne(
   parent: FileSystemDirectoryHandle,
   name: string,
   rest: string,
-  entries: Map<string, CleanupEntry>
+  entries: Map<string, CleanupEntry>,
+  signal?: AbortSignal
 ): Promise<void> {
+  signal?.throwIfAborted();
   const entry = entries.get(rest);
   if (!entry) return;
   try {
@@ -49,8 +51,9 @@ async function removeOne(
       if (file.lastModified !== entry.mtime || file.size !== entry.size) return;
     } else {
       for await (const child of handle.keys())
-        await removeOne(handle, child, rest + '/' + child, entries);
+        await removeOne(handle, child, rest + '/' + child, entries, signal);
     }
+    signal?.throwIfAborted();
     await parent.removeEntry(name);
   } catch (err) {
     if (!absent(err) && (err as { name?: string }).name !== 'TypeMismatchError') throw err;
@@ -60,7 +63,8 @@ async function removeOne(
 export function removeCopied(
   parent: FileSystemDirectoryHandle,
   name: string,
-  manifest: CleanupEntry[]
+  manifest: CleanupEntry[],
+  signal?: AbortSignal
 ): Promise<void> {
-  return removeOne(parent, name, '', new Map(manifest.map((entry) => [entry.path, entry])));
+  return removeOne(parent, name, '', new Map(manifest.map((entry) => [entry.path, entry])), signal);
 }
