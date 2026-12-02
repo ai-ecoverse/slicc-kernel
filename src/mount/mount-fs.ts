@@ -627,6 +627,10 @@ export class MountTable {
     });
   }
 
+  get attaching(): ReadonlySet<string> {
+    return this.pending;
+  }
+
   under(path: string): boolean {
     for (const mount of this.mounts.values()) if (within(mount.target, path)) return true;
     return false;
@@ -1568,11 +1572,23 @@ class MountFs implements KernelFs {
     }
   }
 
+  private async checkAttaching(
+    path: string,
+    options: { recursive?: boolean; file?: boolean }
+  ): Promise<void> {
+    const entry = await this.named(path);
+    for (const target of this.table.attaching) {
+      if (target === entry || (options.recursive && within(target, entry)))
+        throw errnoError(options.file ? 'EISDIR' : 'EBUSY', target);
+    }
+  }
+
   async rm(
     path: string,
     options: { recursive?: boolean; force?: boolean; file?: boolean } = {},
     redirects = 0
   ): Promise<void> {
+    if (this.table.attaching.size) await this.checkAttaching(path, options);
     const found = this.at(path);
     if (!found && options.recursive && this.table.under(normalizePath(path)))
       return this.rmAround(normalizePath(path), options);

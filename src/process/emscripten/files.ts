@@ -2,6 +2,7 @@ import { devCreation, devRemoval } from '../../fs/dev-removal.ts';
 import { longParent, overPath } from '../../fs/limits.ts';
 import { physicalPath } from '../../fs/physical-path.ts';
 import { inodeOf } from '../../fs/types.ts';
+import { joinName } from '../../fs/walk.ts';
 import type { Cred } from '../../kernel/cred.ts';
 import { hostnameOf, hostsFile, initHostname } from '../../kernel/net/loopback-names.ts';
 import type { SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
@@ -863,12 +864,14 @@ function mountPoints(ctx: EmContext, state: FilesState): Set<string> {
 }
 
 function removeDir(ctx: EmContext, state: FilesState, path: string): void {
-  devRemove(ctx, path);
-  if (path === '/' || mountPoints(ctx, state).has(path)) {
-    ctx.host.o.fs.lstat(path);
+  const fs = ctx.host.o.fs;
+  const entry = joinName(physicalPath(fs, parentOf(path)), path.slice(path.lastIndexOf('/') + 1));
+  devRemove(ctx, entry);
+  if (entry === '/' || mountPoints(ctx, state).has(entry)) {
+    if (!fs.lstat(path).isDirectory) throw new EmError(EM.NOTDIR);
     throw new EmError(EM.BUSY);
   }
-  ctx.host.o.fs.rmdir(path);
+  fs.rmdir(path);
 }
 
 function renamePath(

@@ -4,6 +4,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { inProcessMount } from '../../src/mount/in-process.ts';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 
@@ -18,6 +19,67 @@ async function install(kernel, name) {
     );
   }
 }
+
+for (const users of ['off', 'enforce']) {
+  test(`kernel Emscripten rmdir protects fixed roots through linked parents, users ${users}`, async (t) => {
+    const k = await createNodeKernel({ users, emscripten: 'kernel' });
+    t.after(() => k.terminate());
+    for (const pkg of ['wasm-coreutils', 'wasm-bash']) await install(k, pkg);
+    const cmd = async (script) => k.run(['bash', '-c', script], { cwd: '/' });
+    const ready = await cmd('ln -s / /r && ln -s /r/tmp /tmp-link');
+    assert.equal(ready.status, 0, ready.stderr);
+    const removed = await k.run(['rmdir', '/r/tmp']);
+    assert.equal(removed.status, 1);
+    assert.match(removed.stderr, /Resource busy/);
+    const leaf = await k.run(['rmdir', '/tmp-link']);
+    assert.equal(leaf.status, 1);
+    assert.match(leaf.stderr, /Not a directory/);
+    assert.equal((await cmd('test -d /tmp && test -L /tmp-link')).status, 0);
+  });
+}
+
+test('a mount target cannot be removed while its driver is attaching', {
+  timeout: 60000,
+}, async (t) => {
+  const k = await createNodeKernel({ users: 'off' });
+  t.after(() => k.terminate());
+  await install(k, 'wasm-coreutils');
+  await k.writeFile(
+    '/node_modules/remove/package.json',
+    JSON.stringify({ slicc: { commands: { remove: { abi: 'js', module: 'main.mjs' } } } })
+  );
+  await k.writeFile(
+    '/node_modules/remove/main.mjs',
+    `export default async ctx=>{try {await ctx.fs.rm(ctx.argv[1]);await ctx.write(1,'removed')} catch(e){await ctx.write(1,e.code)}}`
+  );
+  assert.equal((await k.run(['mkdir', '-p', '/tree/disk'])).status, 0);
+  assert.equal((await k.run(['ln', '-s', '/tree', '/tree-link'])).status, 0);
+  const entered = Promise.withResolvers(),
+    resume = Promise.withResolvers();
+  const handlers = {
+    mount: async () => {
+      entered.resolve();
+      await resume.promise;
+    },
+    getattr: async () => ({ kind: 'directory', size: 0, mtime: 0 }),
+    readdir: async () => [],
+  };
+  const mounting = k.mount(
+    inProcessMount({ type: 'delayed', source: 'none', target: '/tree/disk' }, { handlers })
+  );
+  try {
+    await entered.promise;
+    for (const path of ['/tree/disk', '/tree-link/disk', '/tree']) {
+      const r = await k.run(['remove', path]);
+      assert.deepEqual(r, { status: 0, stdout: 'EBUSY', stderr: '' }, path);
+    }
+  } finally {
+    resume.resolve();
+    await mounting;
+  }
+  await k.umount('/tree/disk');
+  assert.equal((await k.run(['rmdir', '/tree/disk'])).status, 0);
+});
 
 const WRITER = `export default async function main(ctx) {
   try {
