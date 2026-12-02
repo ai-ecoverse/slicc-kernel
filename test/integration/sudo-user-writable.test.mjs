@@ -581,3 +581,28 @@ test('a directory link on the approved interpreter path, repointed at another ro
     );
   }
 });
+
+test('sudo checks directory search permission as the target before asking about a named command', async (t) => {
+  const { kernel, root, asked, cone, policy, box } = await boot(t);
+  await policy('cone (cone) Cmnd *');
+  const route = '/opt/public/step/../probe';
+  await kernel.writeFile('/opt/public/probe', '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+  assert.equal((await root('mkdir /opt/public/step')).status, 0);
+  assert.equal((await cone(`sudo -u cone ${route}`)).stderr, 'sudo: approval denied\n');
+  assert.equal(asked.length, 1);
+  box.approve = async () => {
+    assert.equal((await root('chmod 700 /opt/public/step')).status, 0);
+    return 'once';
+  };
+  const waited = await cone(`sudo -u cone ${route}`);
+  assert.equal(waited.status, 1);
+  assert.match(waited.stderr, /EACCES|Permission denied/);
+  await assert.rejects(kernel.sudoRun(asked[0]), { code: 'EACCES' });
+  const refused = await cone(`sudo -u cone ${route}`);
+  assert.deepEqual(refused, {
+    status: 1,
+    stdout: '',
+    stderr: `sudo: ${route}: Permission denied\n`,
+  });
+  assert.equal(asked.length, 2);
+});
