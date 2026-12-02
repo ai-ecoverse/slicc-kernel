@@ -1085,7 +1085,16 @@ export class Sudo {
     const bound = await this.bound(path, r.cwd, asked, undefined, reads);
     if (!bound) return failed('EPERM', requestedText(word));
     const changed = changedDecision(r.bound, r, bound, path);
-    if (changed !== undefined) return failed('EPERM', requestedText(word));
+    if (changed !== undefined) {
+      const missing = (['chainSha256', 'routeSha256'] as const).filter(
+        (key) => bound[key] !== undefined && r[key] === undefined
+      );
+      const hint =
+        missing.length && changedFile(r.bound, bound.hashes) === undefined
+          ? `; the saved request lacks ${missing.join(' and ')}; pass back the whole request from approve unchanged`
+          : '';
+      return failed('EPERM', requestedText(word) + hint);
+    }
     const now = await this.rootOnly(r.cwd, args);
     const flipped = Object.keys(r.rootOnly).find((at) => r.rootOnly[at] && now[at] !== true);
     if (flipped !== undefined) return failed('EPERM', `sudo: ${flipped} is no longer root-only`);

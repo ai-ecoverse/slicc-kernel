@@ -1317,6 +1317,7 @@ export class Launcher {
     options.fs.directoryHolds?.((dir) =>
       this.cwds.heldPaths(dir).filter((p) => this.mounts.locate(p) === undefined)
     );
+    this.held.add(this.fifos.holds);
     const holders = [this.held, this.openFiles];
     options.fs.heldBy?.((dir) =>
       [
@@ -1635,7 +1636,7 @@ export class Launcher {
   private remoteChanged(change: HeardChange): void {
     this.held.doubt(change.paths, change.moved?.to);
     if (change.removed?.directoryPath) {
-      this.cwds.removed(change.removed.directoryPath, change.removed);
+      this.cwds.removed(change.removed.directoryPath, change.removed, change.parentId);
       for (const st of change.descendants ?? []) this.cwds.removed(st.directoryPath!, st);
     }
     if (change.moved) this.moved(change.moved.from, change.moved.to);
@@ -3915,6 +3916,7 @@ export class Launcher {
       trackDirectory: (meta, refresh, id) => this.cwds.trackDirectory(meta, refresh, id),
       cwdSlot: slot,
       cwdState: this.cwds.stateOf(slot),
+      cwdParent: (search) => this.cwds.departedParent(this.cwdSlots.get(pid), search),
       cwdRoute: () => {
         const loc = this.cwds.location(this.cwdSlots.get(pid));
         return loc && !loc.dead && typeof loc.ino === 'string'

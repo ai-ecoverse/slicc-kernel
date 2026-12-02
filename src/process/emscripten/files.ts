@@ -323,7 +323,7 @@ function accessFlags(ctx: EmContext, fd: number, e: WasiEntry): number {
 function rightsOf(flags: number): bigint {
   const acc = flags & O_ACCMODE;
   if (acc === O_WRONLY) return RIGHTS.ALL & ~RIGHTS.FD_READ;
-  if (acc === O_RDWR) return RIGHTS.ALL;
+  if (acc !== 0) return RIGHTS.ALL;
   return RIGHTS.ALL & ~RIGHTS.FD_WRITE;
 }
 
@@ -431,7 +431,8 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
   if (flags & O_CREAT) refusedCreation(ctx, path);
   const alias = fdAlias(ctx, path);
   const target = alias !== undefined && alias > 2 ? `/dev/fd/${alias}` : path;
-  if (alias !== undefined && alias > 2) fds.get(alias);
+  const reopened = alias === undefined ? undefined : reopenAlias(ctx, alias, flags, mode);
+  if (reopened !== undefined) return reopened;
   if (procFdDir(ctx, path) || path === '/dev/fd') {
     if ((flags & O_ACCMODE) !== 0 || flags & (O_CREAT | O_TRUNC)) throw new EmError(EM.ISDIR);
     const fd = fds.preopenAt(path, '', (flags & O_PATH) !== 0);
@@ -446,7 +447,7 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
   if (target === path && !deviceOf(path) && !inDev(path)) refusedLookup(ctx, path);
   const opened = readOnlyCreate(ctx, target, flags, created);
   const fd = fds.open(
-    target,
+    alias === undefined ? target : `/dev/fd/${alias}`,
     oflagsOf(opened),
     rightsOf(flags),
     fdflagsOf(flags),
@@ -456,6 +457,41 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
   dirAccess(ctx, fd, flags);
   if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
   return fd;
+}
+
+function reopenAlias(
+  ctx: EmContext,
+  alias: number,
+  flags: number,
+  mode: number
+): number | undefined {
+  const { fds } = ctx.host;
+  const src = fds.get(alias);
+  const linked =
+    src.type === 'file'
+      ? { path: src.file.path, orphan: src.file.buffer.isOrphan() }
+      : src.type === 'kernel' && fds.kind(alias, src) === 'file'
+        ? (ctx.call({ op: 'fd-vfs-stat', fd: alias }) as { path: string; orphan?: true })
+        : undefined;
+  if (!linked || inDev(linked.path) || fdAlias(ctx, linked.path) !== undefined) return undefined;
+  if (flags & O_EXCL && flags & O_CREAT) throw new EmError(EM.EXIST);
+  if (flags & O_NOFOLLOW) {
+    if (flags & O_PATH) return undefined;
+    throw new EmError(EM.LOOP);
+  }
+  if (linked.orphan) {
+    if (flags & O_DIRECTORY) throw new EmError(EM.NOTDIR);
+    if (flags & (O_PATH | O_ACCMODE | O_TRUNC)) throw new EmError(wasiErrno('EACCES'));
+    const fd =
+      src.type === 'file'
+        ? fds.detachedReader(src.file, !!(flags & O_NONBLOCK), !!(flags & O_APPEND))
+        : (ctx.call({ op: 'fd-reopen', fd: alias, flags, ifAvailable: true }) as number | null);
+    if (fd === null) throw new EmError(EM.BADF);
+    if (src.type === 'kernel') fds.adopt(fd, 'file', !!(flags & O_NONBLOCK));
+    if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
+    return fd;
+  }
+  return openPath(ctx, linked.path, flags & ~O_CREAT, mode);
 }
 
 function openPathOnly(ctx: EmContext, path: string, flags: number): number {

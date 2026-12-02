@@ -1,5 +1,5 @@
 import type { ChangeView } from './changes.ts';
-import { Pages, WRITEBACK } from './pages.ts';
+import { Pages, RUN, WRITEBACK } from './pages.ts';
 
 type WatchStat = {
   size: number;
@@ -80,7 +80,7 @@ export class RangedFile {
   private readonly pages: Pages;
   private readonly io: RangedIo;
   private pinned = false;
-  private pending: { at: number; bytes: Uint8Array } | undefined;
+  private pending: { at: number; bytes: Uint8Array; length: number } | undefined;
   private version: string | undefined;
   private readonly watch: RangedWatch | undefined;
   private seen = 0;
@@ -138,7 +138,7 @@ export class RangedFile {
   size(): number {
     this.fresh();
     const p = this.pending;
-    return p ? Math.max(this.pages.length, p.at + p.bytes.length) : this.pages.length;
+    return p ? Math.max(this.pages.length, p.at + p.length) : this.pages.length;
   }
 
   private fetch(runs: Array<[number, number]>): void {
@@ -162,12 +162,25 @@ export class RangedFile {
   }
 
   write(at: number, bytes: Uint8Array, readable = true): void {
+    const p = this.pending;
+    if (!readable && p && at === p.at + p.length && p.length + bytes.length <= RUN) {
+      if (p.length + bytes.length > p.bytes.length) {
+        const grown = new Uint8Array(
+          Math.min(RUN, Math.max(p.bytes.length * 2, p.length + bytes.length))
+        );
+        grown.set(p.bytes);
+        p.bytes = grown;
+      }
+      p.bytes.set(bytes, p.length);
+      p.length += bytes.length;
+      return;
+    }
     this.flushPending();
     this.fresh();
     const partial = this.pages.partial(at, bytes.length);
     if (!readable && partial.length > 0) {
       this.flush();
-      this.pending = { at, bytes: bytes.slice() };
+      this.pending = { at, bytes: bytes.slice(), length: bytes.length };
       return;
     }
     this.fetch(partial);
@@ -178,8 +191,8 @@ export class RangedFile {
   private flushPending(): void {
     const p = this.pending;
     if (!p) return;
-    this.io.pwrite(this.path, p.at, p.bytes, false);
-    this.pages.landed(p.at, p.bytes.length);
+    this.io.pwrite(this.path, p.at, p.bytes.subarray(0, p.length), false);
+    this.pages.landed(p.at, p.length);
     this.version = undefined;
     this.pending = undefined;
   }

@@ -88,6 +88,7 @@ import { createSocketKernel } from './process-sockets.ts';
 import { type ProcFs, useProcfs } from './procfs.ts';
 import { credAbi, type Owner, ownByCaller } from './realm-user.ts';
 import { type SysFs, useSysfs } from './sysfs.ts';
+import { wasiErrno } from './wasi-errno.ts';
 
 function ownBytes(bytes: Uint8Array): Uint8Array {
   if (bytes.constructor === Uint8Array) return bytes;
@@ -108,6 +109,11 @@ export {
 const FS_OPS: ReadonlySet<string> = new Set(SYNC_FS_OPS);
 
 const json = (r: SyncFsResult): unknown => (r.ok && r.kind === 'json' ? r.json : undefined);
+
+interface FileName {
+  path: string;
+  orphan?: true;
+}
 
 function deviceSys(
   call: (req: SyncSabRequestBody, label: string) => SyncFsResult
@@ -215,25 +221,14 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
             path,
             flags,
             position,
-            ...(opts?.contents !== undefined ? { contents: opts.contents } : {}),
-            ...(opts?.orphan ? { orphan: true } : {}),
-            ...(opts?.truncate ? { truncate: true } : {}),
-            ...(opts?.create ? { create: true } : {}),
-            ...(opts?.exclusive ? { exclusive: true } : {}),
-            ...(opts?.directory ? { directory: true } : {}),
-            ...(opts?.created ? { created: true } : {}),
-            ...(opts?.pin ? { pin: opts.pin } : {}),
-            ...(opts?.handle !== undefined ? { handle: opts.handle } : {}),
-            ...(opts?.ino !== undefined ? { ino: opts.ino } : {}),
-            ...(opts?.nofollow ? { nofollow: true } : {}),
-            ...(opts?.fifo ? { fifo: true } : {}),
+            ...opts,
           },
           `fd-open-vfs ${path}`
         )
       ) as number;
     },
-    reopen(fd, write) {
-      return json(call({ op: 'fd-reopen', fd, write, ifAvailable: true }, 'fd-reopen')) as
+    reopen(fd, flags) {
+      return json(call({ op: 'fd-reopen', fd, flags, ifAvailable: true }, 'fd-reopen')) as
         | number
         | null;
     },
@@ -272,6 +267,7 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
       const info = json(call({ op: 'fd-info', fd }, `fd-info ${fd}`)) as FdAccess;
       return info.pathOnly ? 'path' : info.access;
     },
+    fileName: (fd) => json(call({ op: 'fd-vfs-stat', fd }, 'reopen file')) as FileName,
     size(fd) {
       return (json(call({ op: 'fd-vfs-stat', fd }, `fd-vfs-stat ${fd}`)) as { size: number }).size;
     },
@@ -371,7 +367,11 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
 }
 
 export function wireKernelFd(Fs: ProcessFs, streams: KernelStreams, entry: InheritedFd): void {
-  if (entry.dir !== undefined && openHeld(Fs, entry.fd, { dir: entry.dir })) return;
+  if (
+    entry.dir !== undefined &&
+    openAt(Fs, entry.fd, entry.dir, O_DIRECTORY | ((entry.flags ?? 0) & O_PATH))
+  )
+    return;
   if (entry.device && openDevice(Fs, entry.fd, entry.device)) return;
 
   placeKernelStream(Fs, streams, {
@@ -506,6 +506,11 @@ const GLUE_TRAILER = [
   "  socket: typeof ___syscall_socket === 'function' ? ___syscall_socket : undefined,",
   "  accept4: typeof ___syscall_accept4 === 'function' ? ___syscall_accept4 : undefined,",
   "  ioctl: typeof ___syscall_ioctl === 'function' ? ___syscall_ioctl : undefined,",
+  "  fdatasync: typeof ___syscall_fdatasync === 'function' ? ___syscall_fdatasync : undefined,",
+  "  getdents: typeof ___syscall_getdents64 === 'function' ? ___syscall_getdents64 : undefined,",
+  "  poll: typeof __poll_js === 'function' ? __poll_js : undefined,",
+  "  finishPoll: typeof __emscripten_proxy_poll_finish === 'function' ? __emscripten_proxy_poll_finish : undefined,",
+  "  blockingPoll: typeof slicc_poll_js === 'function' ? slicc_poll_js : undefined,",
   "  setitimer: typeof __setitimer_js === 'function' ? __setitimer_js : undefined,",
   '};',
   'Module.sliccKernelImports ??= {',
@@ -746,8 +751,15 @@ function heldIn(fs: unknown, init: WasmProcessInitMsg, transport: SyncSabTranspo
     return r.ok && r.kind === 'json' ? r.json : {};
   };
   const check = () => ask({ op: 'cwd-check' }) as CwdAnswer;
+  const Fs = fs as ProcessFs & HeldCwdFs;
+  Fs.sliccCwdParent = () => {
+    const reply = transport.call({ op: 'cwd-parent' }, Number.POSITIVE_INFINITY, 'cwd-parent');
+    if (!reply.ok || reply.kind !== 'json' || !reply.json)
+      throw new Fs.ErrnoError(wasiErrno(reply.ok ? 'ENOENT' : reply.errno));
+    return reply.json as { root: string; id: string };
+  };
   holdingCwd(
-    fs as HeldCwdFs,
+    Fs,
     new HeldCwd(init.held.sab, init.held.slot, check, init.held),
     (path) => ask({ op: 'cwd-chdir', path }) as HeldCwdReply
   );

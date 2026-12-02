@@ -4,6 +4,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { setTestSyscallHook } from '../../dist/testing.js';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 
@@ -22,7 +23,7 @@ const install = (kernel, name) =>
     `/node_modules/@ai-ecoverse/${name}`
   );
 
-async function booted(t, users = 'enforce', probe = 'linktest') {
+async function withMount(t, users, probe) {
   const kernel = await createNodeKernel({ users });
   t.after(() => kernel.terminate());
   for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
@@ -33,6 +34,11 @@ async function booted(t, users = 'enforce', probe = 'linktest') {
   );
   await kernel.run(['mkdir', '-p', '/mnt/t'], { cwd: '/' });
   await kernel.mount({ type: 'tmpfs', source: 'tmpfs', target: '/mnt/t' });
+  return kernel;
+}
+
+async function booted(t, users = 'enforce', probe = 'linktest') {
+  const kernel = await withMount(t, users, probe);
   return (script) => kernel.run(['bash', '-c', script], { cwd: '/' });
 }
 
@@ -59,6 +65,151 @@ test('a legacy Emscripten link uses the live inode and does not follow a final s
   assert.match(first, /^\d+ 2$/);
   assert.equal(sym, alias);
   assert.match(sym, /^symbolic link \d+ 2$/);
+});
+
+test('the calling legacy glue sees both link names and the updated link count immediately', async (t) => {
+  const bash = await booted(t, 'enforce', 'legacylink');
+  const r = await bash('cd /mnt/t && printf hi > orig && legacylink orig second view');
+  assert.deepEqual([r.status, r.stdout], [0, 'link: ok\nsame=1 nlink=2,2 prior=1\n'], r.stderr);
+});
+
+for (const [label, from, to, extra, status, output] of [
+  ['255-byte basename', 'original', 'a'.repeat(253) + 'é', [], 0, 'link: ok'],
+  ['256-byte basename', 'original', 'a'.repeat(254) + 'é', [], 1, 'Filename too long'],
+  ['empty source', '', 'other', [], 1, 'No such file or directory'],
+  ['glue device to tmpfs', '/dev/null', 'other', [], 1, 'Cross-device link'],
+  [
+    'missing source before device policy',
+    'missing',
+    '/dev/new',
+    [],
+    1,
+    'No such file or directory',
+  ],
+  [
+    'non-directory source parent before device policy',
+    'original/child',
+    '/dev/new',
+    [],
+    1,
+    'Not a directory',
+  ],
+  ['unknown linkat flag', 'original', 'other', ['0x200'], 1, 'Invalid argument'],
+  ['known linkat flag with named source', 'original', 'other', ['0x1000'], 0, 'link: ok'],
+]) {
+  test(`Emscripten hard link: ${label}`, async (t) => {
+    const kernel = await withMount(t, 'enforce', 'legacylink');
+    const cwd = '/mnt/t';
+    await kernel.writeFile(cwd + '/original', 'ok');
+    const r = await kernel.run(['legacylink', from, to, ...extra], { cwd });
+    assert.deepEqual([r.status, r.stdout], [status, output + '\n'], r.stderr);
+    const ls = await kernel.run(['ls', '-1'], { cwd });
+    assert.equal(ls.status, 0, ls.stderr);
+    assert.deepEqual(
+      ls.stdout.trimEnd().split('\n').sort(),
+      (status ? ['original'] : ['original', to]).sort()
+    );
+  });
+}
+
+async function afterRemoval(t, change, user, source = 'original') {
+  const k = await withMount(t, 'enforce', 'legacylink');
+  const cwd = '/mnt/t';
+  const parent = cwd + '/parent';
+  await k.writeFile(parent + '/original', 'ok');
+  assert.equal((await k.run(['mkdir', parent + '/gone'], { cwd })).status, 0);
+  if (user) await k.users.add({ name: user });
+  const paused = Promise.withResolvers(),
+    resume = Promise.withResolvers();
+  let pid;
+  setTestSyscallHook(async (c) => {
+    if (c.pid === pid && c.op === 'proc-alarm') {
+      paused.resolve();
+      await resume.promise;
+    }
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  const child = k.run(['legacylink', '../' + source, '../other', 'wait'], {
+    cwd: parent + '/gone',
+    ...(user && { user }),
+    onStarted: (p) => {
+      pid = p;
+    },
+  });
+  try {
+    assert.equal(
+      await Promise.race([paused.promise.then(() => true), child.then(() => false)]),
+      true
+    );
+    await change(k, parent);
+  } finally {
+    resume.resolve();
+  }
+  return { r: await child, k, parent };
+}
+
+async function removeCwd(k, parent) {
+  const r = await k.run(['rmdir', 'gone'], { cwd: parent });
+  assert.equal(r.status, 0, r.stderr);
+}
+
+test('a legacy link can resolve both operands starting with .. from a deleted cwd', {
+  timeout: 60000,
+}, async (t) => {
+  const { r, k, parent } = await afterRemoval(t, removeCwd);
+  assert.deepEqual([r.status, r.stdout], [0, 'link: ok\n'], r.stderr);
+  assert.equal(new TextDecoder().decode(await k.readFile(parent + '/other')), 'ok');
+});
+
+test('dotdot after cwd removal follows the held parent across a rename', {
+  timeout: 60000,
+}, async (t) => {
+  const { r, k, parent } = await afterRemoval(t, async (k, dir) => {
+    await removeCwd(k, dir);
+    const mv = await k.run(['mv', dir, dir + '-moved'], { cwd: '/' });
+    assert.equal(mv.status, 0, mv.stderr);
+  });
+  assert.deepEqual([r.status, r.stdout], [0, 'link: ok\n'], r.stderr);
+  assert.equal(new TextDecoder().decode(await k.readFile(parent + '-moved/other')), 'ok');
+});
+
+test('searching out of a deleted cwd checks its saved directory mode', {
+  timeout: 60000,
+}, async (t) => {
+  const { r } = await afterRemoval(
+    t,
+    async (k, dir) => {
+      await k.chmod(dir + '/gone', 0);
+      await removeCwd(k, dir);
+    },
+    'cone',
+    'absent'
+  );
+  assert.deepEqual([r.status, r.stdout], [1, 'Permission denied\n'], r.stderr);
+});
+
+test('a missing link source is reported before a closed destination descriptor', async (t) => {
+  const k = await withMount(t, 'enforce', 'legacylink');
+  const r = await k.run(['legacylink', 'missing', 'new', 'closed'], { cwd: '/mnt/t' });
+  assert.deepEqual([r.status, r.stdout], [1, 'No such file or directory\n'], r.stderr);
+});
+
+test('a missing link target on a read-only mount gives EROFS before EXDEV', async (t) => {
+  const k = await withMount(t, 'enforce', 'legacylink');
+  assert.equal((await k.run(['mkdir', '/mnt/readonly'], { cwd: '/' })).status, 0);
+  assert.equal(
+    (
+      await k.mount({
+        type: 'tmpfs',
+        source: 'tmpfs',
+        target: '/mnt/readonly',
+        options: { ro: '' },
+      })
+    ).state,
+    'ok'
+  );
+  const r = await k.run(['legacylink', '/dev/null', 'new'], { cwd: '/mnt/readonly' });
+  assert.deepEqual([r.status, r.stdout], [1, 'Read-only file system\n'], r.stderr);
 });
 
 test('ln -L through a symlink on tmpfs links the target', async (t) => {

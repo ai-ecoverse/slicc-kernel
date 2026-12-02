@@ -50,6 +50,7 @@ export interface VfsFileFs extends Partial<AsyncRangedIo> {
 const O_ACCMODE = 0o3;
 const O_WRONLY = 0o1;
 const O_RDWR = 0o2;
+const O_TRUNC = 0o1000;
 const O_APPEND = 0o2000;
 const POSITIONAL_MS = 100;
 
@@ -1200,6 +1201,16 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
         ? nodes.adopt(opts.path, opts.contents, opts.dirty === true, writable, opts.id)
         : nodes.open(opts.path, opts.pin, writable, opts.id, opts.ino);
 
+  return description(node, opts.orphan ? undefined : nodes, opts, readable, writable);
+}
+
+function description(
+  node: VfsNode,
+  nodes: VfsNodes | undefined,
+  opts: VfsFileOptions,
+  readable: boolean,
+  writable: boolean
+): OpenFile {
   let openError: { err: unknown } | undefined;
   const atOpen = (op: () => Promise<void>): void => {
     void node.serial(op).catch((err: unknown) => {
@@ -1224,6 +1235,12 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
 
   const open: OpenFile = new OpenFile({
     ...(opts.flags & PATH_ONLY ? { pathOnly: true } : {}),
+    reopen(flags) {
+      if (!node.orphaned) return undefined;
+      if ((flags & (O_ACCMODE | O_TRUNC)) !== 0 || !readable) throw new KernelError('EACCES');
+      if (nodes) node.opens++;
+      return description(node, nodes, { path: node.path, flags: 0, position: 0 }, true, false);
+    },
     read: readable
       ? (max) =>
           serial(async () => {
