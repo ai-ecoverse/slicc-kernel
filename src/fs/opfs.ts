@@ -2084,10 +2084,8 @@ export class OpfsFs implements KernelFs {
     if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', to);
     const destination = resolvePath(parent.path, baseOf(to));
     this.refuse(destination, true);
-    if (directory) {
-      if (source.handle?.kind !== 'directory') throw fsError('ENOTDIR', from);
-      if (source.path === destination) return;
-    }
+    if (directory && source.handle?.kind !== 'directory') throw fsError('ENOTDIR', from);
+    if (source.path === destination) return;
     await this.entering(destination, () => this.moveTo(source, parent, destination, to, call));
   }
 

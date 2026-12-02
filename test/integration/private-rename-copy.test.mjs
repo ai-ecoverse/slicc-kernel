@@ -118,3 +118,10 @@ test('a root configured for peers does not use private admission even with no ot
   await assert.rejects(fs.rename('/from', '/to'), { code: 'EBUSY' });
   assert.equal(await fs.readFile(from), 'a');
 });
+
+test('a private file renamed to itself through another directory name remains in place', async () => {
+  const { fs } = await fixture('file', 'missing');
+  await fs.symlink('/', '/alias');
+  await fs.rename('/from', '/alias/from');
+  assert.equal(await fs.readFile('/from'), 'a');
+});
