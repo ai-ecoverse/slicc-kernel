@@ -1,4 +1,4 @@
-const MAX_HOPS = 40;
+import { MAX_LINKS } from './limits.ts';
 
 interface Walk {
   done: string[];
@@ -34,7 +34,7 @@ function rest(walk: Walk, part: string): string {
 }
 
 function follow(walk: Walk, target: string): boolean {
-  if (++walk.hops > MAX_HOPS) return false;
+  if (++walk.hops > MAX_LINKS) return false;
   if (target.startsWith('/')) walk.done.length = 0;
   walk.todo = [...target.split('/').filter((p) => p !== ''), ...walk.todo];
   return true;
@@ -88,9 +88,11 @@ export interface AsyncLinkReader {
 export async function physicalPathAsync(
   fs: AsyncLinkReader,
   path: string,
-  strict = false
+  strict = false,
+  parentHops = 0
 ): Promise<string> {
   const walk = start(path);
+  walk.hops = parentHops;
   for (let part = next(walk); part !== undefined; part = next(walk)) {
     const at = `/${[...walk.done, part].join('/')}`;
     let target: string | undefined;

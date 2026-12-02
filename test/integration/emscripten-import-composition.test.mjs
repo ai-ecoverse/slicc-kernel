@@ -5,6 +5,17 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import wabtInit from 'wabt';
 import { createNodeKernel } from '../../dist/node.js';
+import { setTestSyscallHook } from '../../dist/testing.js';
+
+async function install(kernel, pkg) {
+  const dir = `node_modules/@ai-ecoverse/${pkg}`;
+  const base = fileURLToPath(new URL(`../../${dir}/`, import.meta.url));
+  for (const entry of await readdir(base, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const path = join(entry.parentPath, entry.name);
+    await kernel.writeFile(`/${dir}/${relative(base, path)}`, await readFile(path));
+  }
+}
 
 for (const [pkg, args, version] of [
   ['wasm-imagemagick', ['magick', '-version'], /ImageMagick 7\./],
@@ -14,13 +25,7 @@ for (const [pkg, args, version] of [
   test(`published ${pkg} starts with its shipped glue and imports`, async (t) => {
     const kernel = await createNodeKernel({ users: 'off' });
     t.after(() => kernel.terminate());
-    const dir = `node_modules/@ai-ecoverse/${pkg}`;
-    const base = fileURLToPath(new URL(`../../${dir}/`, import.meta.url));
-    for (const entry of await readdir(base, { recursive: true, withFileTypes: true })) {
-      if (!entry.isFile()) continue;
-      const path = join(entry.parentPath, entry.name);
-      await kernel.writeFile(`/${dir}/${relative(base, path)}`, await readFile(path));
-    }
+    await install(kernel, pkg);
     const result = await kernel.run(args, { cwd: '/tmp' });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, version);
@@ -67,7 +72,7 @@ const wat = `(module
   (func (export "__main_argc_argv") (param i32 i32) (result i32)
     (call $mkdir (i32.const -100) (i32.const 1024) (i32.const 511))))`;
 
-async function run(t, source, bindings, user) {
+async function run(t, source, bindings, user, launch) {
   const kernel = await createNodeKernel({ users: user ? 'enforce' : 'off' });
   t.after(() => kernel.terminate());
   const wabt = await wabtInit();
@@ -86,7 +91,9 @@ async function run(t, source, bindings, user) {
     })
   );
   if (user && user !== 'root') await kernel.users.add({ name: user });
-  return kernel.run(['compose'], { cwd: '/tmp', ...(user && user !== 'root' ? { user } : {}) });
+  const command = (opts) =>
+    kernel.run(['compose'], { cwd: '/tmp', ...(user && user !== 'root' ? { user } : {}), ...opts });
+  return launch ? launch(kernel, command) : command();
 }
 
 function probe(t, missing) {
@@ -225,17 +232,77 @@ test('a descriptive Wasm renameat import is checked even if the JS handler has a
   assert.equal(r.status, 0, r.stderr);
 });
 
-for (const [op, target, user, errno] of [
+const liveFile = '/node_modules/compose/package.json';
+
+async function lockedDirectory(kernel, command) {
+  await kernel.writeFile('/tmp/locked/file', 'x');
+  await kernel.chmod('/tmp/locked', 0);
+  return command();
+}
+
+async function deletedDirectory(kernel, command) {
+  const cwd = '/tmp/gone';
+  await install(kernel, 'wasm-coreutils');
+  await kernel.writeFile('/tmp/file', 'x');
+  assert.equal((await kernel.run(['mkdir', cwd], { cwd: '/tmp' })).status, 0);
+  const paused = Promise.withResolvers(),
+    resume = Promise.withResolvers();
+  let pid;
+  setTestSyscallHook(async (c) => {
+    if (c.pid === pid && c.op === 'proc-alarm') {
+      paused.resolve();
+      await resume.promise;
+    }
+  });
+  const child = command({
+    cwd,
+    onStarted: (p) => {
+      pid = p;
+    },
+  });
+  try {
+    assert.equal(
+      await Promise.race([paused.promise, child]),
+      undefined,
+      'the probe exited before its syscall barrier'
+    );
+    const rm = await kernel.run(['rmdir', cwd], { cwd: '/tmp' });
+    assert.equal(rm.status, 0, rm.stderr);
+  } finally {
+    setTestSyscallHook(undefined);
+    resume.resolve();
+  }
+  return child;
+}
+
+for (const [op, target, user, errno, from = '/dev/null', launch] of [
   ['renameat', '/dev/x', 'root', 63],
   ['renameat', '/dev/x', 'cone', 2],
   ['linkat', '/dev/x', 'root', 63],
   ['linkat', '/dev/x', 'cone', 2],
   ['linkat', '/proc/x', 'root', 69],
   ['linkat', '/proc/x', 'cone', 69],
+  ['renameat', '/dev/x', 'root', 75, liveFile],
+  ['renameat', '/dev/x', 'cone', 75, liveFile],
+  ['linkat', '/dev/x', 'root', 75, liveFile],
+  ['linkat', '/dev/x', 'cone', 75, liveFile],
+  ['renameat', '/dev/x', 'cone', 2, '/tmp/locked/file', lockedDirectory],
+  ['linkat', '/dev/new/', 'root', 44, liveFile],
+  ['linkat', '/dev/' + 'a'.repeat(256), 'root', 37, liveFile],
+  ['linkat', '/dev/x', 'root', 75, '../file', deletedDirectory],
 ]) {
-  test(`the glue refuses ${op} into ${target} for ${user} before calling its handler`, async (t) => {
+  test(`the glue refuses ${op} from ${from} into ${target} for ${user} before calling its handler`, async (t) => {
     const link = op === 'linkat';
-    const source = wat
+    const deleted = launch === deletedDirectory;
+    const probe = deleted
+      ? wat
+          .replace(
+            '(memory (export',
+            '(import "env" "_setitimer_js" (func $pause (param i32 i32) (result i32))) (memory (export'
+          )
+          .replace('(call $mkdir', '(drop (call $pause (i32.const 0) (i32.const 0))) (call $mkdir')
+      : wat;
+    const source = probe
       .replace(
         '"m" (func $mkdir (param i32 i32 i32)',
         `"q" (func $mkdir (param i32 i32 i32 i32${link ? ' i32' : ''})`
@@ -243,18 +310,19 @@ for (const [op, target, user, errno] of [
       .replace('example', target)
       .replace(
         '(func (export "__wasm_call_ctors"))',
-        '(data (i32.const 1200) "/dev/null") (func (export "__wasm_call_ctors"))'
+        `(data (i32.const 2048) "${from}") (func (export "__wasm_call_ctors"))`
       )
       .replace(
         '(call $mkdir (i32.const -100) (i32.const 1024) (i32.const 511))',
-        `(i32.ne (call $mkdir (i32.const -100) (i32.const 1200) (i32.const -100) (i32.const 1024)${link ? ' (i32.const 0)' : ''}) (i32.const -${errno}))`
+        `(i32.ne (call $mkdir (i32.const -100) (i32.const 2048) (i32.const -100) (i32.const 1024)${link ? ' (i32.const 0)' : ''}) (i32.const -${errno}))`
       );
     const r = await run(
       t,
       source,
       (marker) =>
-        `function ___syscall_${op}(){throw new Error("unexpected glue invocation")}${marker}q:___syscall_${op},`,
-      user
+        `${deleted ? 'function __setitimer_js(){return 0}' : ''}function ___syscall_${op}(){throw new Error("unexpected glue invocation")}${marker}${deleted ? '_setitimer_js:__setitimer_js,' : ''}q:___syscall_${op},`,
+      user,
+      launch
     );
     assert.equal(r.status, 0, r.stderr);
   });

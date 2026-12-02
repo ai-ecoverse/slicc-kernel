@@ -93,7 +93,7 @@ export const STATUS_FLAGS = 0o2000 | 0o4000;
 
 export interface KernelFile {
   pathOnly?: true;
-  reopen?(flags: number, open: ReopenFile): OpenFile | Promise<OpenFile | undefined>;
+  reopen?(flags: number, open: ReopenFile): OpenFile | undefined | Promise<OpenFile | undefined>;
 
   read?(max: number, signal?: AbortSignal): Promise<Uint8Array>;
 
@@ -495,7 +495,7 @@ export class FdTable {
       const fresh = await open(source);
       if (!fresh) return ifAvailable ? null : this.install(source.retain(), 3);
       const at = this.install(fresh, 3);
-      this.setStatusFlags(at, flags & 0o6000);
+      this.setStatusFlags(at, flags & STATUS_FLAGS);
       return at;
     } finally {
       await source.release();

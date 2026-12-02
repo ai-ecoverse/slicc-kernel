@@ -1,4 +1,5 @@
 export const PATH_MAX = 4096;
+export const MAX_LINKS = 40;
 export const NAME_MAX = 255;
 const encoder = new TextEncoder();
 

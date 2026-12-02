@@ -198,6 +198,7 @@ export interface ProcessSys {
       truncate?: boolean;
       create?: boolean;
       exclusive?: boolean;
+      existing?: boolean;
       directory?: boolean;
       created?: boolean;
       pin?: { version: string; size: number };
@@ -209,6 +210,7 @@ export interface ProcessSys {
   ): number;
 
   reopen?(fd: number, flags: number): number | null;
+  fileName?(fd: number): { path: string; orphan?: true };
   seek(fd: number, offset: number, whence: number): number;
 
   flush(fd: number): void;
@@ -281,6 +283,8 @@ export interface ProcessStream {
   sliccKernelFd?: number;
 
   sliccKernelFile?: boolean;
+  ungotten?: number[];
+  error?: boolean;
 
   sliccCloexec?: boolean;
 
@@ -848,7 +852,9 @@ export class KernelStreams {
   fileStream(id: number, flags: number): ProcessStream {
     const dir = '/dev/slicc-fd';
     this.Fs.mkdirTree(dir);
-    return this.Fs.open(`${dir}/${id}`, flags | O_CREAT);
+    const stream = this.Fs.open(`${dir}/${id}`, O_CREAT);
+    stream.flags = flags;
+    return stream;
   }
 
   reopenFile(stream: ProcessStream, flags: number | string): ProcessStream | undefined {
@@ -862,11 +868,24 @@ export class KernelStreams {
         : (flags.includes('+') ? 2 : flags === 'r' ? 0 : 1) |
           (flags.startsWith('a') ? 0o2000 : 0) |
           (flags.startsWith('w') ? O_TRUNC : 0);
-    const fresh = this.call(() => this.restarting(() => this.sys.reopen?.(kfd, mode)));
-    if (fresh == null) return undefined;
+    const name = stream.sliccKernelFile ? this.call(() => this.sys.fileName?.(kfd)) : undefined;
+    if (name?.orphan && mode & O_DIRECTORY) throw new this.Fs.ErrnoError(wasiErrno('ENOTDIR'));
+    const fresh = this.call(() =>
+      name && !name.orphan && !name.path.startsWith('/dev/')
+        ? this.sys.openVfs(name.path, mode & ~O_CREAT, 0, {
+            existing: true,
+            truncate: !!(mode & O_TRUNC),
+            directory: !!(mode & O_DIRECTORY),
+          })
+        : this.restarting(() => this.sys.reopen?.(kfd, mode))
+    );
+    if (fresh == null) {
+      if (name?.orphan) throw new this.Fs.ErrnoError(wasiErrno('ENOENT'));
+      return undefined;
+    }
     try {
       if (stream.sliccKernelFile) {
-        const copy = this.fileStream(fresh, mode & 0o6003);
+        const copy = this.fileStream(fresh, mode & ~(O_CREAT | O_EXCL | O_TRUNC));
         this.attachFile(copy, fresh);
         this.fstatFromKernel(copy, fresh);
         return copy;

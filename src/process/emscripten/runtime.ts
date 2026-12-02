@@ -61,27 +61,30 @@ function ownersOf(init: WasmProcessInitMsg) {
 
 const O_NONBLOCK = 0o4000;
 const O_APPEND = 0o2000;
+const O_PATH = 0o10000000;
 
-function stdioEntries(
+export function stdioEntries(
   init: WasmProcessInitMsg,
   call: (req: WasmSyscall) => unknown
 ): { fds: WasiForkFd[]; cloexec: number[] } {
   const fds: WasiForkFd[] = [];
   const cloexec: number[] = [];
   for (let fd = 0; fd < 3; fd++) {
-    let info: { meta?: { dir?: string } } | undefined;
+    let info: { meta?: { dir?: string }; pathOnly?: true } | undefined;
     try {
-      info = call({ op: 'fd-info', fd }) as { meta?: { dir?: string } } | undefined;
+      info = call({ op: 'fd-info', fd }) as typeof info;
     } catch {
       info = undefined;
     }
     const dir = info?.meta?.dir;
-    if (dir !== undefined) fds.push({ fd, type: 'dir', path: dir });
-    else fds.push({ fd, type: 'kernel', nonblock: false, append: false });
+    const only = info?.pathOnly ? { pathOnly: true as const } : {};
+    if (dir !== undefined) fds.push({ fd, type: 'dir', path: dir, ...only });
+    else fds.push({ fd, type: 'kernel', nonblock: false, append: false, ...only });
   }
   for (const entry of init.fds ?? []) {
     if (entry.fd <= 2) continue;
-    if (entry.dir !== undefined) fds.push({ fd: entry.fd, type: 'dir', path: entry.dir });
+    const only = (entry.flags ?? 0) & O_PATH ? { pathOnly: true as const } : {};
+    if (entry.dir !== undefined) fds.push({ fd: entry.fd, type: 'dir', path: entry.dir, ...only });
     else if (entry.device) {
       const access = entry.device.access ? { access: entry.device.access } : {};
       fds.push({ fd: entry.fd, type: 'device', device: entry.device.device, ...access });
@@ -90,6 +93,7 @@ function stdioEntries(
       fds.push({
         fd: entry.fd,
         type: 'kernel',
+        ...only,
         nonblock: (flags & O_NONBLOCK) !== 0,
         append: (flags & O_APPEND) !== 0,
       });
