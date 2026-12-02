@@ -114,6 +114,125 @@ test('sealed placeholder and list ask no dialog, and the kernel stamps requester
   assert.equal(bad.stdout, 'rc=1\n');
 });
 
+test('ask refuses control and bidi characters at the device but accepts ordinary Unicode', async (t) => {
+  const seen = [];
+  const kernel = await createNodeKernel({
+    sealed: async ({ prompt }) => {
+      seen.push(prompt);
+      return { state: 'cancelled' };
+    },
+  });
+  t.after(() => kernel.terminate());
+  await kernel.writeFile(
+    '/node_modules/ask-prompt/package.json',
+    JSON.stringify({ slicc: { commands: { 'ask-prompt': { abi: 'js', module: 'main.mjs' } } } })
+  );
+  await kernel.writeFile(
+    '/node_modules/ask-prompt/main.mjs',
+    `export default async function main(ctx) {
+    const prompts = [0, 9, 10, 27, 127, 133, 0x061c, 0x200e, 0x202e, 0x2069, 0x2028, 0x2029].map(n => 'a' + String.fromCodePoint(n) + 'b');
+    prompts.push('確認 👩‍💻');
+    const file = await ctx.open('/dev/sealed', { read: true, write: true });
+    for (const prompt of prompts) {
+      try {
+        await ctx.write(file.fd, JSON.stringify({ v: 1, op: 'ask', name: 'A', prompt }));
+        const reply = JSON.parse(new TextDecoder().decode(await ctx.read(file.fd, 4096)));
+        await ctx.write(1, reply.state + '\\n');
+      } catch (err) { await ctx.write(1, err.code + '\\n'); }
+    }
+    await file.close();
+  }`
+  );
+  const r = await kernel.run(['ask-prompt'], { cwd: '/' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(seen, ['確認 👩‍💻']);
+  assert.equal(r.stdout, 'EINVAL\n'.repeat(12) + 'cancelled\n');
+});
+
+test('concurrent asks are bounded per writing process; other processes, non-ask ops and same-channel replacement keep working', {
+  timeout: 20000,
+}, async (t) => {
+  const seen = [],
+    stopped = [];
+  const kernel = await createNodeKernel({
+    sealed: async (req, { signal }) => {
+      seen.push([req.caller.pid, req.op, req.name]);
+      if (req.name?.startsWith('HOLD'))
+        return new Promise((resolve) => {
+          signal.addEventListener(
+            'abort',
+            () => {
+              stopped.push(signal.reason);
+              resolve({ state: 'cancelled' });
+            },
+            { once: true }
+          );
+        });
+      return req.op === 'ask' ? { state: 'cancelled' } : { secrets: [] };
+    },
+  });
+  t.after(() => kernel.terminate());
+  await kernel.writeFile(
+    '/node_modules/ask-limit/package.json',
+    JSON.stringify({ slicc: { commands: { 'ask-limit': { abi: 'js', module: 'main.mjs' } } } })
+  );
+  await kernel.writeFile(
+    '/node_modules/ask-limit/main.mjs',
+    `export default async function main(ctx) {
+    const open = () => ctx.open('/dev/sealed', {read:true, write:true});
+    const send = (f, name) => ctx.write(f.fd, JSON.stringify(name ? {v:1,op:'ask',name} : {v:1,op:'list'}));
+    const read = async f => JSON.parse(new TextDecoder().decode(await ctx.read(f.fd,4096)));
+    const held = [];
+    for (let i = 0; i < 4; i++) { const f = await open(); held.push(f); await send(f, 'HOLD' + i); }
+    const extra = await open(); await send(extra, 'EXTRA');
+    await ctx.write(1, ((await read(extra)).error?.code ?? 'unexpected') + '\\n');
+    await send(extra); await ctx.write(1, JSON.stringify((await read(extra)).secrets) + '\\n');
+    const child = await ctx.spawn({ argv: ['sealed','ask','OTHER'] });
+    await ctx.write(1, (await ctx.wait(child.pid)).status + '\\n');
+    await send(held[0], 'REWRITE'); await ctx.write(1, (await read(held[0])).state + '\\n');
+    await held[1].close(); await send(extra, 'AGAIN'); await ctx.write(1, (await read(extra)).state + '\\n');
+    for (const f of [held[0], ...held.slice(2), extra]) await f.close();
+  }`
+  );
+  const r = await kernel.run(['ask-limit'], { cwd: '/' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, 'EAGAIN\n[]\n1\ncancelled\ncancelled\n');
+  assert.deepEqual(
+    seen.filter(([, op]) => op === 'ask').map(([, , name]) => name),
+    ['HOLD0', 'HOLD1', 'HOLD2', 'HOLD3', 'OTHER', 'REWRITE', 'AGAIN']
+  );
+  assert.notEqual(seen.find(([, , name]) => name === 'OTHER')[0], seen[0][0]);
+  assert.deepEqual(stopped.sort(), ['replaced', 'withdrawn', 'withdrawn', 'withdrawn']);
+});
+
+test('a replacement request is only a request: the vault can decline it before opening a dialog', async (t) => {
+  const calls = [];
+  const kernel = await createNodeKernel({
+    users: 'enforce',
+    sealed: async ({ op, replace, reveal, caller }) => {
+      calls.push({ op, replace, reveal, user: caller.user });
+      return replace
+        ? { error: { code: 'EACCES', message: 'replacement not allowed' } }
+        : { state: 'cancelled' };
+    },
+  });
+  t.after(() => kernel.terminate());
+  await kernel.users.add({ name: 'cone' });
+  const opts = { user: 'cone', cwd: '/home/cone' };
+  const replaced = await kernel.run(['sealed', 'ask', 'A', '--replace'], opts);
+  assert.deepEqual(replaced, {
+    status: 3,
+    stdout: '',
+    stderr: 'sealed: A: replacement not allowed\n',
+  });
+  const plain = await kernel.run(['sealed', 'ask', 'A'], opts);
+  assert.equal(plain.status, 1);
+  assert.deepEqual(calls, [
+    { op: 'ask', replace: true, reveal: false, user: 'cone' },
+    { op: 'ask', replace: false, reveal: false, user: 'cone' },
+  ]);
+});
+
 test('sealed is a kernel command in /usr/bin that a package cannot replace', async (t) => {
   const { kernel, as } = await boot(t);
   await kernel.writeFile(

@@ -30,6 +30,8 @@ export const SEALED_ASK_TIMEOUT_MS = 305_000;
 export const SEALED_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const SEALED_NAME_MAX = 128;
 export const SEALED_PROMPT_MAX = 200;
+const ASK_LIMIT = 4;
+const PROMPT_CONTROL = /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u;
 export const SEALED_OPS: ReadonlySet<string> = new Set([
   'ask',
   'seal',
@@ -130,7 +132,9 @@ function askable(req: Record<string, unknown>): boolean {
     return false;
   if (
     prompt !== undefined &&
-    (typeof prompt !== 'string' || [...prompt].length > SEALED_PROMPT_MAX)
+    (typeof prompt !== 'string' ||
+      PROMPT_CONTROL.test(prompt) ||
+      [...prompt].length > SEALED_PROMPT_MAX)
   )
     return false;
   return [reveal, replace].every((flag) => flag === undefined || typeof flag === 'boolean');
@@ -245,10 +249,19 @@ class SealedChannel {
     requester: SealedRequesterOf,
     signal: AbortSignal
   ): Promise<object | undefined> {
-    const facts = await requester().catch(() => undefined);
     if (signal.aborted) return this.stopped(signal);
-    if (!facts) return errorReply('EIO', 'the kernel has no record of this process');
-    return this.answer(askRequest(fields, caller, facts), signal);
+    const release = this.broker.reserveAsk(caller.pid);
+    if (!release) return errorReply('EAGAIN', 'too many pending asks from this process');
+    signal.addEventListener('abort', release, { once: true });
+    try {
+      const facts = await requester().catch(() => undefined);
+      if (signal.aborted) return this.stopped(signal);
+      if (!facts) return errorReply('EIO', 'the kernel has no record of this process');
+      return await this.answer(askRequest(fields, caller, facts), signal);
+    } finally {
+      signal.removeEventListener('abort', release);
+      release();
+    }
   }
 
   private stopped(signal: AbortSignal, oauth = false): object | undefined {
@@ -365,6 +378,7 @@ export class SealedBroker {
   readonly tagOf: (pid: number) => readonly string[] | undefined;
   readonly tickets = new TicketBook();
   readonly sessions = new SessionScrubs();
+  private readonly pendingAsks = new Map<number, Set<symbol>>();
   askTimeoutMs = SEALED_ASK_TIMEOUT_MS;
   oauthTimeoutMs = SEALED_OAUTH_TIMEOUT_MS;
   userOf: (uid: number) => Promise<string | undefined> = async () => undefined;
@@ -380,6 +394,17 @@ export class SealedBroker {
     this.users = users;
     this.timeoutMs = timeoutMs;
     this.tagOf = tagOf;
+  }
+
+  reserveAsk(pid: number): (() => void) | undefined {
+    const pending = this.pendingAsks.get(pid) ?? new Set<symbol>();
+    if (pending.size >= ASK_LIMIT) return undefined;
+    const slot = Symbol();
+    pending.add(slot);
+    this.pendingAsks.set(pid, pending);
+    return () => {
+      if (pending.delete(slot) && pending.size === 0) this.pendingAsks.delete(pid);
+    };
   }
 
   async stamp(
