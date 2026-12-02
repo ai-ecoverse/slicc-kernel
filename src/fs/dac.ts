@@ -15,8 +15,8 @@ import {
   X_OK,
 } from './access.ts';
 import { inGroup } from './owners.ts';
-import { type FsStat, type KernelFs, normalizePath, type Perm } from './types.ts';
-import { joinName, parentOf } from './walk.ts';
+import { type FsStat, fsError, type KernelFs, normalizePath, type Perm } from './types.ts';
+import { joinName, parentOf, realDir, realTarget } from './walk.ts';
 
 export interface Denial {
   pid: number;
@@ -290,6 +290,38 @@ export async function renamable(
   if (st?.isDirectory && !permits(g.cred, permOf(st), W_OK)) deny(g, 'rename', from);
 }
 
+async function linkPath(g: Guard, path: string, follow: boolean): Promise<string> {
+  const walked = await need(g, 'link', path, 0, { follow });
+  if (!walked.denied && walked.perm) return walked.path;
+  if (follow) return realTarget(g.fs, path);
+  return joinName(await realDir(g.fs, parentOf(path)), path.slice(path.lastIndexOf('/') + 1));
+}
+
+function linkStat(fs: KernelFs, path: string, follow: boolean): Promise<FsStat> {
+  if (fs.linkEntryStat) return fs.linkEntryStat(path, follow);
+  return follow ? fs.stat(path) : fs.lstat(path);
+}
+
+async function linkDestination(g: Guard, to: string) {
+  await fence(g, 'link', to);
+  const dir = await linkPath(g, parentOf(to), true);
+  const parent = await linkStat(g.fs, dir, true);
+  if (!parent.isDirectory) throw fsError('ENOTDIR', to);
+  const perm = permOf(parent);
+  if (!permits(g.cred, perm, X_OK)) deny(g, 'link', to);
+  const dest = joinName(dir, to.slice(to.lastIndexOf('/') + 1));
+  const exists = await linkStat(g.fs, dest, false).then(
+    () => true,
+    (err: unknown) => {
+      if ((err as { code?: string }).code !== 'ENOENT') throw err;
+      return false;
+    }
+  );
+  if (exists) throw fsError('EEXIST', to);
+  if (parent.readonly) throw fsError('EROFS', to);
+  return { dest, parent, perm };
+}
+
 export async function linkable(
   g: Guard,
   from: string,
@@ -298,15 +330,18 @@ export async function linkable(
   target: Guard = g
 ) {
   await fence(g, 'link', from);
-  const source = await need(g, 'link', from, 0, { follow });
-  const perm = source.perm;
-  if (perm && g.cred.euid !== 0 && perm.uid !== g.cred.euid) {
-    const st = await g.fs.lstat(source.path);
+  const path = await linkPath(g, from, follow);
+  const st = await g.fs.lstat(path);
+  const { dest, parent, perm: dir } = await linkDestination(target, to);
+  if ((parent.dev ?? 0) !== (st.dev ?? 0)) throw fsError('EXDEV', to);
+  const perm = permOf(st);
+  if (g.cred.euid !== 0 && perm.uid !== g.cred.euid) {
     const privileged = st.mode & S_ISUID || (st.mode & S_ISGID && st.mode & S_IXGRP);
-    if (!st.isFile || privileged || !permits(g.cred, permOf(st), R_OK | W_OK, false))
+    if (!st.isFile || privileged || !permits(g.cred, perm, R_OK | W_OK, false))
       deny(g, 'link', from, 'EPERM');
   }
-  await inParent(target, 'link', to);
+  if (!permits(target.cred, dir, W_OK)) deny(target, 'link', to);
+  return { path, arg2: dest, expected: st };
 }
 
 export async function chmodMode(g: Guard, path: string, mode: number): Promise<number> {

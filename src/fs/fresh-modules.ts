@@ -97,8 +97,9 @@ export class FreshModules {
         await fs.rename(from, to);
         this.moved(from, to);
       },
-      link: async (from: string, to: string, follow?: boolean) => {
-        await fs.link(from, to, follow);
+      link: async (...args: Parameters<KernelFs['link']>) => {
+        const [from, to, follow] = args;
+        await fs.link(...args);
         const source =
           follow && fs.realpath ? await fs.realpath(from, true).catch(() => from) : from;
         const fresh = this.fresh.get(normalizePath(source));

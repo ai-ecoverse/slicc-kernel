@@ -8,6 +8,7 @@ import {
   type FsStat,
   inodeOf,
   type KernelFs,
+  type LinkSource,
   lutimesOf,
   mayLink,
   type NewOwner,
@@ -25,6 +26,7 @@ import type {
   DriverAttr,
   DriverCapabilities,
   DriverEntry,
+  DriverLinkSource,
   DriverOwner,
   DriverStatfs,
 } from './protocol.ts';
@@ -1690,6 +1692,11 @@ class MountFs implements KernelFs {
     }
   }
 
+  async linkEntryStat(path: string, follow: boolean): Promise<FsStat> {
+    if (!this.at(path) && this.base.linkEntryStat) return this.base.linkEntryStat(path, follow);
+    return follow ? this.stat(path) : this.lstat(path);
+  }
+
   links(path: string): boolean {
     const found = this.at(path);
     return found ? found.mount.caps.links === true : mayLink(this.base, path);
@@ -1700,12 +1707,39 @@ class MountFs implements KernelFs {
     return joinName(await realDir(this, parentOf(at)), at.slice(at.lastIndexOf('/') + 1));
   }
 
-  async link(source: string, target: string, follow = false): Promise<void> {
+  private async checkedSource(
+    mount: Mount,
+    path: string,
+    rel: string,
+    expected: LinkSource
+  ): Promise<DriverLinkSource> {
+    const attr = (await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr;
+    const st = statOf(attr, path, mount);
+    if (attr.ino === undefined) throw errnoError('EPERM', path);
+    if (
+      st.dev !== expected.dev ||
+      st.ino !== expected.ino ||
+      st.mode !== expected.mode ||
+      st.uid !== expected.uid ||
+      st.gid !== expected.gid
+    )
+      throw errnoError('ESTALE', path);
+    const { kind, ino, mode, uid, gid } = attr;
+    return {
+      kind,
+      ino,
+      ...(mode !== undefined && { mode }),
+      ...(uid !== undefined && { uid }),
+      ...(gid !== undefined && { gid }),
+    };
+  }
+
+  async link(source: string, target: string, follow = false, expected?: LinkSource): Promise<void> {
     const from = follow ? await realTarget(this, normalizePath(source)) : await this.named(source);
     const to = await this.named(target);
     const a = this.at(from);
     const b = this.at(to);
-    if (!a && !b) return this.base.link(from, to);
+    if (!a && !b) return this.base.link(from, to, false, expected);
     if (!a || !b || a.mount !== b.mount) throw errnoError('EXDEV', `${from} -> ${to}`);
     this.writable(a.mount, normalizePath(to));
     if (a.mount.caps.links) await this.lstat(from);
@@ -1717,7 +1751,13 @@ class MountFs implements KernelFs {
     }
     await this.table.commitUnder(from);
     try {
-      await a.mount.conn.call({ op: 'link', from: a.rel, to: b.rel });
+      const checked = expected && (await this.checkedSource(a.mount, from, a.rel, expected));
+      await a.mount.conn.call({
+        op: 'link',
+        from: a.rel,
+        to: b.rel,
+        ...(checked && { expected: checked }),
+      });
     } finally {
       this.table.forget(a.mount, normalizePath(from));
       this.table.forget(a.mount, normalizePath(to));
