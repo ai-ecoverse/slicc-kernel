@@ -6,7 +6,7 @@ export const SUDOERS_D = '/etc/sudoers.d';
 export const NAME = /^[a-z_][a-z0-9_.-]*$/;
 const WORD = String.raw`(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]|[^\s'"\\])+`;
 const KERNEL_FORM = new RegExp(
-  String.raw`^(NOPASSWD\s+)?(\S+)\s+(?:\(([^()]*)\)\s+)?(?:Cwd\s+(${WORD})\s+)?(?:Stdin\s+(\S+)\s+)?(?:RouteSha256\s+([a-f0-9]{64})\s+)?((?:Sha256\s+${WORD}\s+)*)Cmnd(?:\s+(.*))?$`
+  String.raw`^(NOPASSWD\s+)?(\S+)\s+(?:\(([^()]*)\)\s+)?(?:Cwd\s+(${WORD})\s+)?(?:Stdin\s+(\S+)\s+)?(?:ChainSha256\s+([a-f0-9]{64})\s+)?(?:RouteSha256\s+([a-f0-9]{64})\s+)?((?:Sha256\s+${WORD}\s+)*)Cmnd(?:\s+(.*))?$`
 );
 const SHA256_CLAUSE = new RegExp(String.raw`Sha256\s+(${WORD})`, 'g');
 const HEX = /^[0-9a-f]{64}$/;
@@ -20,7 +20,7 @@ const CONTROLS = /[\p{Cc}\u2028\u2029]/gu;
 const SHOWN_MAX = 60;
 
 export const KERNEL_SYNTAX =
-  '[NOPASSWD] <user|%group|ALL> [(<target>)] [Cwd <dir>] [Stdin none] [RouteSha256 <sha256>] [Sha256 <file>=<sha256>…] Cmnd <command…|*>';
+  '[NOPASSWD] <user|%group|ALL> [(<target>)] [Cwd <dir>] [Stdin none] [ChainSha256 <sha256>] [RouteSha256 <sha256>] [Sha256 none|<file>=<sha256>…] Cmnd <command…|*>';
 export const SUDOERS_SYNTAX =
   '<user|%group|ALL> ALL=[(<target>[,<target>…])] [NOPASSWD:] <command…|ALL>';
 const EXPECTED = `expected '${KERNEL_SYNTAX}' or '${SUDOERS_SYNTAX}'`;
@@ -40,6 +40,7 @@ export interface Rule {
   stdin?: 'none';
   sha256?: Record<string, string>;
   routeSha256?: string;
+  chainSha256?: string;
   cmnd: Command | '*';
 }
 
@@ -264,6 +265,7 @@ function commandOf(text: string, after: string): Command | string {
 }
 
 function sha256Of(clauses: string): Record<string, string> | string {
+  if (/^Sha256\s+none\s*$/.test(clauses)) return {};
   const files: Record<string, string> = {};
   for (const [, word = ''] of clauses.matchAll(SHA256_CLAUSE)) {
     const [text = ''] = splitWords(word) ?? [];
@@ -278,9 +280,16 @@ function sha256Of(clauses: string): Record<string, string> | string {
   return files;
 }
 
-export function sha256Text(files: Readonly<Record<string, string>>, routeSha256?: string): string {
+export function sha256Text(
+  files: Readonly<Record<string, string>>,
+  routeSha256?: string,
+  chainSha256?: string
+): string {
+  const chain = chainSha256 ? `ChainSha256 ${chainSha256} ` : '';
+  if (!Object.keys(files).length) return `${chain}Sha256 none `;
   const route = routeSha256 ? `RouteSha256 ${routeSha256} ` : '';
   return (
+    chain +
     route +
     Object.entries(files)
       .map(([path, hex]) => `Sha256 ${quoteWord(`${path}=${hex}`)} `)
@@ -296,16 +305,28 @@ function targetError(list: string): string {
 }
 
 function kernelRules(m: RegExpExecArray): Rule[] | string {
-  const [, nopasswd, who = '', target = 'root', dir, stdin, routeSha256, sums = '', rest = ''] = m;
+  const [
+    ,
+    nopasswd,
+    who = '',
+    target = 'root',
+    dir,
+    stdin,
+    chainSha256,
+    routeSha256,
+    sums = '',
+    rest = '',
+  ] = m;
   const bad = whoError(who);
   if (bad !== undefined) return bad;
   if (target !== 'ALL' && !NAME.test(target)) return targetError(target);
   const cwd = dir === undefined ? undefined : cwdOf(dir);
   if (cwd === '') return `Cwd expects one absolute directory, not ${shown(dir as string)}`;
   if (stdin !== undefined && stdin !== 'none') return `Stdin takes none, not ${shown(stdin)}`;
-  if (routeSha256 && !sums) return 'RouteSha256 requires Sha256';
   const sha256 = sha256Of(sums);
   if (typeof sha256 === 'string') return sha256;
+  if (routeSha256 && !Object.keys(sha256).length) return 'RouteSha256 requires Sha256';
+  if (chainSha256 && !sums) return 'ChainSha256 requires Sha256';
   const rule = {
     nopasswd: !!nopasswd,
     who,
@@ -314,6 +335,7 @@ function kernelRules(m: RegExpExecArray): Rule[] | string {
     ...(stdin === 'none' ? { stdin: 'none' as const } : {}),
     ...(sums === '' ? {} : { sha256 }),
     ...(routeSha256 ? { routeSha256 } : {}),
+    ...(chainSha256 ? { chainSha256 } : {}),
   };
   const text = rest.trim();
   if (text === '*') return [{ ...rule, cmnd: '*' }];

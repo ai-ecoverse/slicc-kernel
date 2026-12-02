@@ -5,6 +5,7 @@ import { KERNEL_VERSION } from './version.ts';
 export type Abi = 'emscripten' | 'wasi' | 'js';
 
 export interface Command {
+  manifests?: readonly string[];
   name: string;
   abi: Abi;
   glue: string;
@@ -449,15 +450,33 @@ function winners(tier: Provided[]): Map<string, { pkg: string; command: Command 
   return out;
 }
 
+function providerInputs(
+  inputs: Map<string, Set<string>>,
+  tier: Provided[],
+  global: ReadonlySet<string>
+): void {
+  for (const { pkg, name, commands } of tier) {
+    const root = pkg.slice(0, -(name.length + 1));
+    for (const command of commands) {
+      const paths = inputs.get(command.name) ?? new Set<string>();
+      paths.add(`${pkg}/package.json`);
+      if (global.has(root)) paths.add(`${root.slice(0, root.lastIndexOf('/'))}/package.json`);
+      inputs.set(command.name, paths);
+    }
+  }
+}
+
 export async function scanCommands(
   fs: KernelFs,
   modules: string | (string | string[])[],
   binsFrom = Number.POSITIVE_INFINITY,
   kernel = KERNEL_VERSION,
   refused?: Command[],
-  global: ReadonlySet<string> = new Set()
+  global: ReadonlySet<string> = new Set(),
+  provenance = false
 ): Promise<Map<string, Command>> {
   const found = new Map<string, Command>();
+  const inputs = new Map<string, Set<string>>();
   const physical = physicalResolver(fs);
   const tiers = (typeof modules === 'string' ? [modules] : modules).map((tier) =>
     typeof tier === 'string' ? [tier] : tier
@@ -470,11 +489,20 @@ export async function scanCommands(
   const dependencies: Provided[][] = [];
   for (const [index, roots] of tiers.entries()) {
     const tier = await tierPackages(fs, physical, roots, index >= binsFrom, kernel, global);
+    if (provenance) providerInputs(inputs, tier, global);
     if (refused) refused.push(...tier.flatMap((entry) => entry.commands.filter((c) => c.refused)));
     await take(tier.filter((entry) => !entry.dependency));
     dependencies.push(tier.filter((entry) => entry.dependency));
   }
   for (const tier of dependencies) await take(tier);
+  if (provenance) {
+    const shared = new Map<string, string[]>();
+    for (const command of [...found.values(), ...(refused ?? [])]) {
+      const paths = shared.get(command.name) ?? [...(inputs.get(command.name) as Set<string>)];
+      shared.set(command.name, paths);
+      command.manifests = paths;
+    }
+  }
   if (!found.has('sh') && found.has('bash')) {
     found.set('sh', { ...(found.get('bash') as Command), name: 'sh', argv0: 'sh' });
   }
@@ -562,7 +590,8 @@ function binfmtEntry(pkg: string, key: string, value: unknown): BinfmtRule | und
 export async function scanBinfmts(
   fs: KernelFs,
   modules: string | string[],
-  warn: (message: string) => void = () => {}
+  warn: (message: string) => void = () => {},
+  declarations?: BinfmtRule[]
 ): Promise<BinfmtRule[]> {
   const found = new Map<string, BinfmtRule>();
   for (const pkg of await packagesIn(fs, modules)) {
@@ -577,6 +606,7 @@ export async function scanBinfmts(
     for (const [key, value] of Object.entries(declared)) {
       const rule = binfmtEntry(pkg, key, value);
       if (!rule) continue;
+      declarations?.push(rule);
       const had = found.get(key);
       if (had === undefined) found.set(key, rule);
       else if (had.command !== rule.command)
@@ -586,6 +616,28 @@ export async function scanBinfmts(
     }
   }
   return [...found.values()];
+}
+
+export function binfmtInputs(
+  declarations: readonly BinfmtRule[],
+  path: string,
+  head?: Uint8Array
+): string[] {
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  const keys = new Set(
+    declarations
+      .filter((rule) =>
+        rule.magic
+          ? head && magicMatches(rule, head)
+          : name.length > rule.name.length && name.endsWith(rule.name)
+      )
+      .map((rule) => rule.name)
+  );
+  return [
+    ...new Set(
+      declarations.filter((rule) => keys.has(rule.name)).map((rule) => `${rule.pkg}/package.json`)
+    ),
+  ];
 }
 
 export function binfmtFor(

@@ -151,8 +151,8 @@ test("an 'always' answer records its argv, and the line it writes matches that a
   assert.equal(
     text,
     'cone Cmnd *\n' +
-      'NOPASSWD cone (root) Cwd /home/cone Stdin none Cmnd /usr/bin/printf ""\n' +
-      "NOPASSWD cone (root) Cwd /home/cone Stdin none Cmnd /usr/bin/printf '%s|' \\* 'a b' '' x\\*\n"
+      `NOPASSWD cone (root) Cwd /home/cone Stdin none ChainSha256 ${asked[0].chainSha256} Sha256 none Cmnd /usr/bin/printf ""\n` +
+      `NOPASSWD cone (root) Cwd /home/cone Stdin none ChainSha256 ${asked[1].chainSha256} Sha256 none Cmnd /usr/bin/printf '%s|' \\* 'a b' '' x\\*\n`
   );
   assert.equal((await run('printf')).asked, 0);
   assert.equal((await run("printf '%s|' '*' 'a b' '' 'x*'")).asked, 0);
@@ -188,7 +188,7 @@ test("an 'always' answer records its command line safely, and runs a command lin
   assert.equal(
     (await root('cat /etc/sudoers.d/cone')).stdout,
     before +
-      "NOPASSWD cone (root) Cwd /home/cone Stdin none Cmnd /usr/bin/printf '%s|' \\* 'a b' '' x\\*\n"
+      `NOPASSWD cone (root) Cwd /home/cone Stdin none ChainSha256 ${asked.at(-1).chainSha256} Sha256 none Cmnd /usr/bin/printf '%s|' \\* 'a b' '' x\\*\n`
   );
   assert.equal((await cone(`sudo -n printf '%s|' '*' 'a b' '' 'x*'`)).stdout, '*|a b||x*|');
   assert.equal((await cone('sudo -n printf %s other')).stderr, 'sudo: a password is required\n');

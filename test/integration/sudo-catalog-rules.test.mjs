@@ -1,0 +1,144 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { test } from 'node:test';
+import { createNodeKernel } from '../../dist/node.js';
+
+const cwd = '/home/cone';
+const as = { user: 'cone', cwd };
+const emit =
+  'export default async function main(ctx) { await ctx.write(1, ctx.env.LABEL + "\\n"); }';
+const manifest = (label, replaces = []) =>
+  JSON.stringify({
+    name: label,
+    slicc: {
+      replaces,
+      commands: { pick: { abi: 'js', module: 'show.mjs', env: { LABEL: label } } },
+    },
+  });
+
+async function boot(t, reply) {
+  const asked = [];
+  const kernel = await createNodeKernel({
+    users: 'enforce',
+    approve(req) {
+      asked.push(req);
+      return reply(req);
+    },
+  });
+  t.after(() => kernel.terminate());
+  const base = 'node_modules/@ai-ecoverse/wasm-coreutils';
+  for (const f of ['package.json', 'bin/coreutils', 'bin/coreutils.wasm'])
+    await kernel.writeFile(
+      `/${base}/${f}`,
+      await readFile(new URL(`../../${base}/${f}`, import.meta.url))
+    );
+  await kernel.users.add({ name: 'cone', groups: ['sudo'] });
+  await kernel.writeFile('/etc/sudoers.d/self', 'cone (cone) Cmnd *\n', { mode: 0o440 });
+  const run = (...args) => kernel.run(['sudo', '-u', 'cone', ...args], as);
+  return { kernel, asked, run };
+}
+
+test('unrelated writable manifests do not change an always rule or its recordability; a new replacing provider is reported and refused noninteractively', async (t) => {
+  let answer = 'always';
+  const { kernel, asked, run } = await boot(t, () => answer);
+  const source = '/node_modules/original/package.json';
+  const neighbor = '/node_modules/z-neighbor/package.json';
+  const odd = '/node_modules/a\nb/package.json';
+  await kernel.writeFile(source, manifest('original'));
+  await kernel.writeFile('/node_modules/original/show.mjs', emit);
+  await kernel.writeFile(neighbor, '{}', { mode: 0o666 });
+  await kernel.writeFile(odd, '{}', { mode: 0o666 });
+  assert.deepEqual(await run('pick'), { status: 0, stdout: 'original\n', stderr: '' });
+  assert.equal(asked.at(-1).always, true);
+  assert.equal(asked.at(-1).userWritable, undefined);
+  await kernel.writeFile(neighbor, JSON.stringify({ name: 'unrelated', version: '2' }));
+  assert.deepEqual(await run('-n', 'pick'), { status: 0, stdout: 'original\n', stderr: '' });
+  await kernel.writeFile('/node_modules/z-neighbor/show.mjs', emit);
+  await kernel.writeFile(neighbor, manifest('replacement', ['original']));
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  answer = 'deny';
+  assert.equal((await run('pick')).status, 1);
+  assert.deepEqual(asked.at(-1).changedManifests, [neighbor]);
+  assert.deepEqual(
+    asked.at(-1).userWritable.map((f) => f.path),
+    [neighbor]
+  );
+  await kernel.writeFile(neighbor, '{}');
+  assert.equal((await run('-n', 'pick')).stdout, 'original\n');
+});
+
+test('an unrelated edit preserves an existing admin digest rule, but a changed provider is identified on the next request', async (t) => {
+  const { kernel, asked, run } = await boot(t, () => 'deny');
+  const file = '/node_modules/provider/package.json';
+  const contents = manifest('provider');
+  await kernel.writeFile(file, contents, { mode: 0o666 });
+  await kernel.writeFile('/node_modules/provider/show.mjs', emit);
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(contents));
+  await kernel.writeFile(
+    '/etc/sudoers.d/narrow',
+    `NOPASSWD cone (cone) Sha256 ${file}=${Buffer.from(digest).toString('hex')} Cmnd /usr/bin/pick\n`,
+    { mode: 0o440 }
+  );
+  await kernel.writeFile('/node_modules/neighbor/package.json', '{}', { mode: 0o666 });
+  assert.deepEqual(await run('-n', 'pick'), { status: 0, stdout: 'provider\n', stderr: '' });
+  await kernel.writeFile(file, manifest('updated'));
+  assert.equal((await run('pick')).status, 1);
+  assert.deepEqual(asked.at(-1).changedManifests, [file]);
+});
+
+test('an always rule also checks a catalog environment path whose existence changes without changing the manifest bytes', async (t) => {
+  const { kernel, run } = await boot(t, () => 'always');
+  const dir = '/node_modules/envpath';
+  await kernel.writeFile(`${dir}/package.json`, manifest('opt/input'), { mode: 0o666 });
+  await kernel.writeFile(`${dir}/show.mjs`, emit);
+  assert.equal((await run('pick')).stdout, 'opt/input\n');
+  assert.equal((await run('-n', 'pick')).stdout, 'opt/input\n');
+  await kernel.writeFile(`${dir}/opt/input`, 'data');
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+});
+
+test('sudo -l shares a catalog scan across rules but reports writability independently for each command', async (t) => {
+  const { kernel } = await boot(t, () => 'deny');
+  const root = '/node_modules/provider';
+  await kernel.writeFile(`${root}/package.json`, manifest('pick'), { mode: 0o666 });
+  await kernel.writeFile(`${root}/show.mjs`, emit);
+  await kernel.writeFile(
+    '/etc/sudoers.d/self',
+    'cone (cone) Cmnd /usr/bin/pick\ncone (cone) Cmnd /usr/bin/true\ncone (cone) Cmnd /usr/bin/pick x\n',
+    { mode: 0o440 }
+  );
+  const dir = await (await kernel.root.getDirectoryHandle('node_modules')).getDirectoryHandle(
+    'provider'
+  );
+  const handle = await dir.getFileHandle('package.json');
+  const original = handle.getFile.bind(handle);
+  let reads = 0;
+  handle.getFile = async () => {
+    const file = await original();
+    const array = file.arrayBuffer.bind(file);
+    file.arrayBuffer = async () => {
+      reads++;
+      return array();
+    };
+    return file;
+  };
+  const list = await kernel.run(['sudo', '-l'], as);
+  assert.equal(list.status, 0, list.stderr);
+  assert.match(list.stdout, /\/usr\/bin\/pick {2}# user-writable command/);
+  assert.match(list.stdout, /\/usr\/bin\/true\n/);
+  assert.match(list.stdout, /\/usr\/bin\/pick x {2}# user-writable command/);
+  assert.ok(reads <= 2, `expected at most the ordinary scan plus one listing scan, saw ${reads}`);
+});
+
+test('an unchanged magic input unreadable by the target reports a real exec error, not a changed approval', async (t) => {
+  const { kernel, run } = await boot(t, () => 'once');
+  await kernel.writeFile(
+    '/node_modules/rt/package.json',
+    JSON.stringify({ slicc: { binfmt: { sample: { magic: '0102', command: 'true' } } } })
+  );
+  await kernel.writeFile('/opt/sample', Uint8Array.of(1, 2), { mode: 0o711 });
+  const result = await run('/opt/sample');
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, 'sudo: ENOEXEC\n');
+});
