@@ -120,9 +120,12 @@ export function splitWords(text: string): string[] | undefined {
   return words;
 }
 
+function shellQuote(word: string): string {
+  return PLAIN.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`;
+}
+
 export function quoteWord(word: string): string {
-  const text = hasControl(word) ? withoutControl(word) : word;
-  return PLAIN.test(text) ? text : `'${text.replaceAll("'", `'\\''`)}'`;
+  return shellQuote(hasControl(word) ? withoutControl(word) : word);
 }
 
 function addPart(word: Pattern, part: string | null): void {
@@ -165,15 +168,15 @@ const literal = (pattern: Pattern): string => pattern.map((p) => p ?? '*').join(
 const isAny = (pattern: Pattern | undefined): boolean =>
   pattern?.length === 1 && pattern[0] === null;
 
-function literalWord(word: string): string {
-  if (!word.includes('*')) return quoteWord(word);
+function literalWord(word: string, quote: typeof quoteWord): string {
+  if (!word.includes('*')) return quote(word);
   const bare = word.replaceAll('*', '');
-  return bare === '' || PLAIN.test(bare) ? word.replaceAll('*', '\\*') : quoteWord(word);
+  return bare === '' || PLAIN.test(bare) ? word.replaceAll('*', '\\*') : quote(word);
 }
 
-function patternWord(pattern: Pattern): string {
-  if (pattern.length === 1 && typeof pattern[0] === 'string') return literalWord(pattern[0]);
-  return pattern.map((p) => (p === null ? '*' : literalWord(p))).join('');
+function patternWord(pattern: Pattern, quote: typeof quoteWord): string {
+  if (pattern.length === 1 && typeof pattern[0] === 'string') return literalWord(pattern[0], quote);
+  return pattern.map((p) => (p === null ? '*' : literalWord(p, quote))).join('');
 }
 
 function globMatch(
@@ -228,11 +231,15 @@ export function commandMatches(cmnd: Command | '*', argv: readonly string[]): bo
   );
 }
 
-export function commandText(cmnd: Command): string {
-  const path = quoteWord(cmnd.path);
+function formatCommand(cmnd: Command, quote: typeof quoteWord): string {
+  const path = quote(cmnd.path);
   if (cmnd.args === undefined) return path;
   if (cmnd.args.length === 0) return `${path} ""`;
-  return [path, ...cmnd.args.map(patternWord)].join(' ');
+  return [path, ...cmnd.args.map((arg) => patternWord(arg, quote))].join(' ');
+}
+
+export function commandText(cmnd: Command): string {
+  return formatCommand(cmnd, quoteWord);
 }
 
 function validWho(who: string): boolean {
@@ -465,19 +472,19 @@ function legacyApproval(line: string, file: string | undefined, rule: Rule): Rul
   if (file !== `${SUDOERS_D}/${rule.who}` || !NAME.test(rule.who) || !NAME.test(rule.target)) {
     return rule;
   }
-  const cwd = rule.cwd === undefined ? '' : `Cwd ${quoteWord(rule.cwd)} `;
+  const quote = rule.stdin === undefined ? shellQuote : quoteWord;
+  const cwd = rule.cwd === undefined ? '' : `Cwd ${quote(rule.cwd)} `;
   const stdin = rule.stdin === undefined ? '' : 'Stdin none ';
   const prefix = `NOPASSWD ${rule.who} (${rule.target}) ${cwd}${stdin}Cmnd `;
   if (!line.startsWith(prefix)) return rule;
   const words = line.slice(prefix.length).trimEnd();
   if (cmnd.args === undefined) {
-    if (words !== quoteWord(cmnd.path)) return rule;
+    if (words !== quote(cmnd.path)) return rule;
     return { ...rule, cmnd: { ...cmnd, args: [] }, ...(stdin ? {} : { sha256: {} }) };
   }
   if (cmnd.args.some((arg) => arg.includes(null))) return rule;
-  const current = rule.cwd !== undefined && words === commandText(cmnd);
-  const earliest =
-    !stdin && words === [cmnd.path, ...cmnd.args.map(literal)].map(quoteWord).join(' ');
+  const current = rule.cwd !== undefined && words === formatCommand(cmnd, quote);
+  const earliest = !stdin && words === [cmnd.path, ...cmnd.args.map(literal)].map(quote).join(' ');
   return current || earliest ? { ...rule, sha256: {} } : rule;
 }
 

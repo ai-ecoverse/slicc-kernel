@@ -281,3 +281,30 @@ test('an old recorded approval without hashes matches an empty binding, not a co
   assert.equal((await run()).status, 0);
   assert.equal(asked.length, 1);
 });
+
+test('pre-Stdin approvals for literal arguments and bare calls require the binding to stay empty', async (t) => {
+  const { kernel, root, policy, cone, asked } = await boot(t);
+  const file = '/opt/probe';
+  await kernel.writeFile(file, '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+  const rows = [
+    ["Cwd /home/cone Cmnd /opt/probe 'a\tb'", ['a\tb']],
+    ['Cmnd /opt/probe sample', ['sample']],
+    ["Cwd /home/cone Cmnd /opt/probe '*'", ['*']],
+    ['Cwd /home/cone Cmnd /opt/probe', []],
+  ];
+  for (const [record, args] of rows) {
+    await policy('cone (cone) Cmnd *', `NOPASSWD cone (cone) ${record}`);
+    const run = () =>
+      kernel.run(['sudo', '-n', '-u', 'cone', file, ...args], { cwd: '/home/cone', user: 'cone' });
+    assert.equal((await root('chmod 755 /opt/probe')).status, 0);
+    assert.match((await cone('sudo -l')).stdout, /SHA256=none NOPASSWD: \/opt\/probe/, record);
+    assert.deepEqual(await run(), { status: 0, stdout: '', stderr: '' }, record);
+    assert.equal((await root('chmod 775 /opt/probe')).status, 0);
+    assert.deepEqual(
+      await run(),
+      { status: 1, stdout: '', stderr: 'sudo: a password is required\n' },
+      record
+    );
+  }
+  assert.equal(asked.length, 0);
+});
