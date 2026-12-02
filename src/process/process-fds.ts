@@ -1,3 +1,4 @@
+import { detachedInode, reopenError } from '../fs/detached-inode.ts';
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { STATUS_FLAGS } from '../kernel/fd-table.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
@@ -426,6 +427,7 @@ export interface KernelImports {
   sleepMs?: unknown;
   flock?: unknown;
   getcwd?: unknown;
+  newfstatat?: unknown;
 }
 
 export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
@@ -454,6 +456,7 @@ export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
   sleepMs: 'slicc_sleep_ms',
   flock: '__syscall_flock',
   getcwd: '__syscall_getcwd',
+  newfstatat: '__syscall_newfstatat',
 };
 
 const originals = new WeakMap<Syscall, Syscall>();
@@ -856,10 +859,11 @@ function absoluteOf(path: string, cwd: string): string {
 export function fdOfPath(
   Fs: ProcessFs,
   path: string,
-  cwd = path.startsWith('/') ? '/' : Fs.cwd(),
+  cwd?: string,
   create?: 'entry' | 'open'
 ): number | undefined {
-  const alias = descriptorPath(path, cwd, Fs.sliccPid);
+  if (cwd === undefined) path = Fs.sliccCwdOperand?.(path) ?? path;
+  const alias = descriptorPath(path, cwd ?? (path.startsWith('/') ? '/' : Fs.cwd()), Fs.sliccPid);
   if (!alias?.tail) return alias?.fd;
   if (create && /^\/+$/.test(alias.tail)) {
     if (create === 'open') throw new Fs.ErrnoError(wasiErrno('EISDIR'));
@@ -1017,8 +1021,10 @@ export function useDevRemoval(Fs: ProcessFs): void {
     const remove = fs[name];
     if (typeof remove !== 'function') continue;
     fs[name] = (path: string) => {
-      fdOfPath(Fs, path);
-      const refused = devRemoval(absoluteOf(path, Fs.cwd()), fs.sliccCred);
+      path = Fs.sliccCwdOperand?.(path) ?? path;
+      const cwd = path.startsWith('/') ? '/' : Fs.cwd();
+      fdOfPath(Fs, path, cwd);
+      const refused = devRemoval(absoluteOf(path, cwd), fs.sliccCred);
       if (refused) throw new Fs.ErrnoError(wasiErrno(refused));
       remove.call(Fs, path);
     };
@@ -1040,16 +1046,16 @@ function linkStdio(Fs: ProcessFs): void {
 
 function reopenDetached(fs: ProcessFs, original: ProcessStream, flags: number): ProcessStream {
   if (flags & 0o200000) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
-  if (
-    !(flags & O_PATH) &&
-    ((flags & (O_ACCMODE | O_TRUNC)) !== 0 ||
-      (original.flags & O_ACCMODE) === O_WRONLY ||
-      original.flags & O_PATH)
-  )
-    throw new fs.ErrnoError(wasiErrno('EACCES'));
+  if (!(flags & O_PATH)) {
+    const node = original.node as unknown as LiveFsNode;
+    const inode = detachedInode({ ...node.live.stat, mode: node.mode });
+    const error = reopenError(inode, flags, fs.sliccCred);
+    if (error) throw new fs.ErrnoError(wasiErrno(error));
+    if (flags & O_TRUNC) node.node_ops.truncateDetached(node);
+  }
   const copy = fs.dupStream(original, -1);
   copy.shared = { ...original.shared };
-  copy.flags = flags & ~(O_CREAT | O_CLOEXEC);
+  copy.flags = flags & O_PATH ? O_PATH : flags & (O_ACCMODE | STATUS_FLAGS);
   copy.position = 0;
   copy.ungotten = [];
   copy.error = false;
@@ -1232,6 +1238,7 @@ const AT_EACCESS = 0x200;
 interface AccessFs {
   sliccPathText?(bytes: Uint8Array): string;
   sliccPathArg?(name: string): object;
+  sliccCwdOperand?(path: string): string;
   sliccSearch?: 'access' | 'eaccess' | undefined;
   lookupPath?(path: string, opts: { follow: boolean }): { node: LiveFsNode };
   cwd?(): string;
@@ -1377,8 +1384,7 @@ interface AccessCall {
 function readonlyRefusal(Fs: AccessFs, call: AccessCall): number {
   if (!(call.amode & W_ACCESS)) return 0;
   try {
-    const name = call.name;
-    const abs = name.startsWith('/') ? name : `${baseOf(Fs, call.dirfd)}/${name}`;
+    const abs = operandPath(Fs, call.dirfd, call.name);
     const follow = (call.flags & AT_SYMLINK_NOFOLLOW) === 0;
     const { node } = (Fs.lookupPath as NonNullable<AccessFs['lookupPath']>).call(Fs, abs, {
       follow,
@@ -1393,9 +1399,13 @@ function readonlyRefusal(Fs: AccessFs, call: AccessCall): number {
   }
 }
 
+function operandPath(Fs: AccessFs, dirfd: number, path: string): string {
+  const name = dirfd === AT_FDCWD ? (Fs.sliccCwdOperand?.(path) ?? path) : path;
+  return name.startsWith('/') ? name : `${baseOf(Fs, dirfd)}/${name}`;
+}
+
 function kernelChecks(Fs: AccessFs, call: AccessCall): number {
-  const name = call.name;
-  const abs = name.startsWith('/') ? name : `${baseOf(Fs, call.dirfd)}/${name}`;
+  const abs = operandPath(Fs, call.dirfd, call.name);
   const lookupPath = Fs.lookupPath as NonNullable<AccessFs['lookupPath']>;
   const { node } = lookupPath.call(Fs, abs, { follow: (call.flags & AT_SYMLINK_NOFOLLOW) === 0 });
   const bridge = node.live ? node.mount.opts.bridge : undefined;
@@ -1630,7 +1640,7 @@ function tooLarge(Fs: TruncateFs, heap: WebAssembly.Memory, path: number): numbe
     if (typeof captured === 'number') return captured;
     const { name } = captured;
     if (!name) return -wasiErrno('ENOENT');
-    const abs = name.startsWith('/') ? name : `${baseOf(Fs, AT_FDCWD)}/${name}`;
+    const abs = operandPath(Fs, AT_FDCWD, name);
     const { node } = (Fs.lookupPath as NonNullable<AccessFs['lookupPath']>).call(Fs, abs, {
       follow: true,
     });
@@ -1681,13 +1691,14 @@ function refusedCreation(
 ) {
   if (!name) return -wasiErrno('ENOENT');
   if (!create) return 0;
-  const cwd = name.startsWith('/') ? '/' : baseOf(Fs, dirfd);
+  let path: string;
   try {
-    fdOfPath(Fs, name, cwd, create);
+    const operand = operandPath(Fs, dirfd, name);
+    fdOfPath(Fs, operand, '/', create);
+    path = absoluteOf(operand, '/');
   } catch (err) {
     return -errnoOf(err);
   }
-  const path = absoluteOf(name, cwd);
   const refused = devCreation(path, Fs.sliccCred);
   if (!refused) return 0;
   if (!Fs.lookupPath) return -wasiErrno(refused);

@@ -391,7 +391,7 @@ export function openPath(ctx: EmContext, path: string, asked: number, mode: numb
     if (text === undefined) return openAt(ctx, '/proc/mounts', flags, mode);
     const fd = ctx.sys.openVfs(path, flags & O_PATH, 0, {
       contents: encoder.encode(text),
-      orphan: true,
+      orphan: { uid: 0, gid: 0, mode: 0o444, readonly: true },
     });
     if (flags & O_PATH) ctx.host.fds.adoptPathOnly(fd, path);
     else ctx.host.fds.adopt(fd, 'file', false);
@@ -469,11 +469,15 @@ function reopenAlias(
 ): number | undefined {
   const { fds } = ctx.host;
   const src = fds.get(alias);
-  const linked =
+  const linked: { path: string; orphan?: boolean; kept?: true } | undefined =
     src.type === 'file'
       ? { path: src.file.path, orphan: src.file.buffer.isOrphan() }
       : src.type === 'kernel' && fds.kind(alias, src) === 'file'
-        ? (ctx.call({ op: 'fd-vfs-stat', fd: alias }) as { path: string; orphan?: true })
+        ? (ctx.call({ op: 'fd-vfs-stat', fd: alias }) as {
+            path: string;
+            orphan?: true;
+            kept?: true;
+          })
         : undefined;
   if (!linked || inDev(linked.path) || fdAlias(ctx, linked.path) !== undefined) return undefined;
   if (flags & O_EXCL && flags & O_CREAT) throw new EmError(EM.EXIST);
@@ -481,13 +485,12 @@ function reopenAlias(
     if (flags & O_PATH) return undefined;
     throw new EmError(EM.LOOP);
   }
-  if (!linked.orphan) return openPath(ctx, linked.path, flags & ~O_CREAT, mode);
+  if (!linked.orphan && !linked.kept) return openPath(ctx, linked.path, flags & ~O_CREAT, mode);
   if (flags & O_DIRECTORY) throw new EmError(EM.NOTDIR);
   if (flags & O_PATH) return reopenPathOnly(ctx, alias, flags, linked.path);
-  if (flags & (O_ACCMODE | O_TRUNC)) throw new EmError(wasiErrno('EACCES'));
   const fd =
     src.type === 'file'
-      ? fds.detachedReader(src.file, !!(flags & O_NONBLOCK), !!(flags & O_APPEND))
+      ? fds.detachedFile(src.file, flags)
       : (ctx.call({ op: 'fd-reopen', fd: alias, flags, ifAvailable: true }) as number | null);
   if (fd === null) throw new EmError(EM.BADF);
   if (src.type === 'kernel') fds.adopt(fd, 'file', !!(flags & O_NONBLOCK));
@@ -832,7 +835,7 @@ function unlinkPath(ctx: EmContext, path: string): void {
   const st = fs.lstat(path);
   if (st.isDirectory) throw new EmError(EM.ISDIR);
   const linked = (st.nlink ?? 1) > 1 ? st : undefined;
-  fds.unlinking(path, linked);
+  fds.unlinking(path, st);
   fs.unlink(path);
   fds.unlinked(path, linked);
 }
@@ -1093,8 +1096,13 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
     ),
     __syscall_newfstatat: negated((dirfd: number, p: number, buf: number, flags: number) => {
       const raw = str(p);
-      if (raw === '' && flags & AT_EMPTY_PATH && dirfd !== AT_FDCWD) {
-        return writeStat(mem, buf, fdStat(ctx, dirfd));
+      if (raw === '' && flags & AT_EMPTY_PATH) {
+        if (dirfd !== AT_FDCWD) return writeStat(mem, buf, fdStat(ctx, dirfd));
+        if (ctx.cwd.gone()) {
+          const { stat } = ctx.call({ op: 'cwd-check' }) as { stat?: SyncFsBridgeStat };
+          if (!stat) throw new EmError(EM.NOENT);
+          return writeStat(mem, buf, emStat(ctx, '.', stat));
+        }
       }
       const path = lookup(
         ctx,
