@@ -396,7 +396,10 @@ test('the manifest committed with metadata does not include later arrivals or re
   await assert.rejects(old.getFileHandle('log'), { name: 'NotFoundError' });
   const [pending] = await meta.under('/.slicc-renames');
   assert.equal(typeof pending.rename.sourceCleanup, 'number');
-  assert.deepEqual(pending.rename.copiedEntries.map((e) => e.path).sort(), ['', '/keep', '/log']);
+  assert.equal(pending.rename.copiedEntries, undefined);
+  const [oldMark] = await meta.get(['/old']);
+  assert.equal(oldMark.copyCommit.intent, pending.path);
+  assert.deepEqual(oldMark.copyCommit.entries.map((e) => e.path).sort(), ['', '/keep', '/log']);
   assert.equal(await again.readFile('/new/keep'), 'second');
 });
 

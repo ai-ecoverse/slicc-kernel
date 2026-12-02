@@ -23,13 +23,15 @@ export interface MetaEntry {
   writes?: number;
   epoch?: number;
   vacated?: true;
-  copyCommit?: { intent: string; to: string; entries: CleanupEntry[] };
+  copyStamp?: Omit<CleanupEntry, 'path'>;
+  copyCommit?: { intent: string; to: string; entries: CleanupEntry[]; indexed?: true };
   rename?: {
     from: string;
     to: string;
     at: number;
     replace?: true;
     privateCopy?: true;
+    unverifiedSource?: true;
     sourceCleanup?: number;
     physicalSource?: string;
     copiedEntries?: CleanupEntry[];
