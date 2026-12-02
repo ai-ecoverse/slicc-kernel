@@ -2072,13 +2072,12 @@ export class WasmProcess {
       );
     const file = this.fds.get(req.fd).file;
     if (req.flags & 0o200000 && !file.stat) throw new KernelError('ENOTDIR');
-    if (file.stat) {
-      const metadata = await file.stat();
+    if (file.metadataRef) return this.fds.install(file.metadataRef(), 3);
+    if (file.stat)
       return this.fds.install(
-        new OpenFile({ pathOnly: true, stat: async () => metadata, close: () => {} }),
+        new OpenFile({ pathOnly: true, stat: file.stat.bind(file), close: () => {} }),
         3
       );
-    }
     const info = this.fdInfo(req.fd);
     const path = file.fifo ?? info.name ?? `/proc/self/fd/${req.fd}`;
     const mode =

@@ -4,6 +4,7 @@ import { physicalPath } from '../../fs/physical-path.ts';
 import { inodeOf } from '../../fs/types.ts';
 import type { Cred } from '../../kernel/cred.ts';
 import { hostnameOf, hostsFile, initHostname } from '../../kernel/net/loopback-names.ts';
+import { EMSCRIPTEN_FIXED_DIRS } from '../../realm/emscripten-mounts.ts';
 import type { SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../../version.ts';
 import { descriptorPath } from '../fd-path.ts';
@@ -479,19 +480,27 @@ function reopenAlias(
     if (flags & O_PATH) return undefined;
     throw new EmError(EM.LOOP);
   }
-  if (linked.orphan) {
-    if (flags & O_DIRECTORY) throw new EmError(EM.NOTDIR);
-    if (flags & (O_PATH | O_ACCMODE | O_TRUNC)) throw new EmError(wasiErrno('EACCES'));
-    const fd =
-      src.type === 'file'
-        ? fds.detachedReader(src.file, !!(flags & O_NONBLOCK), !!(flags & O_APPEND))
-        : (ctx.call({ op: 'fd-reopen', fd: alias, flags, ifAvailable: true }) as number | null);
-    if (fd === null) throw new EmError(EM.BADF);
-    if (src.type === 'kernel') fds.adopt(fd, 'file', !!(flags & O_NONBLOCK));
-    if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
-    return fd;
-  }
-  return openPath(ctx, linked.path, flags & ~O_CREAT, mode);
+  if (!linked.orphan) return openPath(ctx, linked.path, flags & ~O_CREAT, mode);
+  if (flags & O_DIRECTORY) throw new EmError(EM.NOTDIR);
+  if (flags & O_PATH) return reopenPathOnly(ctx, alias, flags, linked.path);
+  if (flags & (O_ACCMODE | O_TRUNC)) throw new EmError(wasiErrno('EACCES'));
+  const fd =
+    src.type === 'file'
+      ? fds.detachedReader(src.file, !!(flags & O_NONBLOCK), !!(flags & O_APPEND))
+      : (ctx.call({ op: 'fd-reopen', fd: alias, flags, ifAvailable: true }) as number | null);
+  if (fd === null) throw new EmError(EM.BADF);
+  if (src.type === 'kernel') fds.adopt(fd, 'file', !!(flags & O_NONBLOCK));
+  if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
+  return fd;
+}
+
+function reopenPathOnly(ctx: EmContext, alias: number, flags: number, path: string): number {
+  const { fds } = ctx.host;
+  fds.promote(alias);
+  const fd = ctx.call({ op: 'fd-reopen', fd: alias, flags }) as number;
+  fds.adoptPathOnly(fd, path);
+  if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
+  return fd;
 }
 
 function openPathOnly(ctx: EmContext, path: string, flags: number): number {
@@ -832,11 +841,11 @@ function parentOf(path: string): string {
   return slash <= 0 ? '/' : path.slice(0, slash);
 }
 
-function mountOf(ctx: EmContext, state: FilesState, dir: string): string {
+function mountOf(dir: string): string {
   if (dir === '/dev/shm' || dir.startsWith('/dev/shm/')) return '/dev/shm';
   if (dir === '/') return '/';
   const top = `/${dir.split('/')[1]}`;
-  return mountPoints(ctx, state).has(top) ? top : '/';
+  return OWN_MOUNTS.has(top.slice(1)) ? top : '/';
 }
 
 const OWN_MOUNTS: ReadonlySet<string> = new Set(['dev', 'proc', 'sys']);
@@ -864,11 +873,12 @@ function mountPoints(ctx: EmContext, state: FilesState): Set<string> {
 
 function removeDir(ctx: EmContext, state: FilesState, path: string): void {
   devRemove(ctx, path);
-  if (path === '/' || mountPoints(ctx, state).has(path)) {
+  if (path === '/' || OWN_MOUNTS.has(path.slice(1)) || EMSCRIPTEN_FIXED_DIRS.includes(path)) {
     ctx.host.o.fs.lstat(path);
     throw new EmError(EM.BUSY);
   }
   ctx.host.o.fs.rmdir(path);
+  state.mounts?.delete(path);
 }
 
 function renamePath(
@@ -889,7 +899,7 @@ function renamePath(
     fs.lstat(from);
     throw new EmError(EM.BUSY);
   }
-  if (mountOf(ctx, state, parentOf(from)) !== mountOf(ctx, state, parentOf(to))) {
+  if (mountOf(parentOf(from)) !== mountOf(parentOf(to))) {
     fs.lstat(from);
     throw new EmError(EM.XDEV);
   }

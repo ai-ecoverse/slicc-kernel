@@ -194,6 +194,36 @@ static void deleted(void) {
   row("last hold", keeper >= 0 && read(keeper, bytes, sizeof bytes) == sizeof bytes && !memcmp(bytes, "original", sizeof bytes) && !close(keeper));
 }
 
+static int metadata_child(void) {
+  int writer = dup(0);
+  int ref = open("/proc/self/fd/0", O_PATH);
+  struct stat st;
+  char byte;
+  row("reference", ref >= 0 && (fcntl(ref, F_GETFL) & O_PATH) && refused(read(ref, &byte, 1)));
+  if (ref < 0 || writer < 0 || close(0)) return 1;
+  struct stat before, after;
+  if (fstat(ref, &before)) return 1;
+  usleep(20000);
+  row("write after source close", pwrite(writer, "longer", 6, 0) == 6 && !fstat(ref, &after) && after.st_size == 6);
+  row("times", after.st_mtim.tv_sec > before.st_mtim.tv_sec ||
+      (after.st_mtim.tv_sec == before.st_mtim.tv_sec && after.st_mtim.tv_nsec > before.st_mtim.tv_nsec));
+  row("last reference", !close(writer) && !fstat(ref,&st) && st.st_size == 6 &&
+      st.st_mtim.tv_sec == after.st_mtim.tv_sec && st.st_mtim.tv_nsec == after.st_mtim.tv_nsec);
+  row("not replacement", !stat("live-meta", &st) && st.st_size == 1);
+  close(ref);
+  return failures;
+}
+
+static void metadata(void) {
+  int fd = open("live-meta", O_CREAT | O_EXCL | O_RDWR, 0600);
+  if (fd < 0 || write(fd,"old",3) != 3 || dup2(fd,0) != 0 || close(fd) || unlink("live-meta")) {row("setup",0);return;}
+  int other = open("live-meta", O_CREAT | O_EXCL | O_WRONLY, 0600);
+  if (other < 0 || write(other,"x",1) != 1 || close(other)) {row("replace",0);return;}
+  pid_t child; int status;
+  char *args[] = {"pathfd", "metadata-child", NULL};
+  row("spawn", !posix_spawn(&child, "/usr/bin/pathfd", NULL, NULL, args, environ) && waitpid(child,&status,0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
 static long count_calls(void) {
   char digits[64] = {0};
   int fd = open("/proc/sys/kernel/slicc_fs_calls", O_RDONLY);
@@ -227,6 +257,8 @@ int main(int argc, char **argv) {
   if (argc < 2) return 2;
   if (!strcmp(argv[1], "inherited")) return inherited();
   if (!strcmp(argv[1], "inherited-deleted")) return inherited_deleted();
+  if (!strcmp(argv[1], "metadata-child")) return metadata_child();
+  if (!strcmp(argv[1], "metadata")) { metadata(); return failures; }
   if (argc == 4 && !strcmp(argv[1], "trips")) trips(argv[2], atoi(argv[3]));
   else if (!strcmp(argv[1], "spawn")) spawning();
   else if (!strcmp(argv[1], "contracts")) contracts();
