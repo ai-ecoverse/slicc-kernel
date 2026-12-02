@@ -42,6 +42,8 @@ export const HOLD_CREATED = 16;
 
 export type SyncFsOp = (typeof SYNC_FS_OPS)[number];
 
+export const DEPARTED_PARENT = -3;
+
 export interface DirectoryRoute {
   fd: number;
   root: string;

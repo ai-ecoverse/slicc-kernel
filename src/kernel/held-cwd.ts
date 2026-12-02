@@ -1,4 +1,5 @@
 import { type FsStat, fsError } from '../fs/types.ts';
+import { parentOf } from '../fs/walk.ts';
 import { HeldIndex } from './held-index.ts';
 import type { DirectoryLocation } from './open-directory.ts';
 import type { HeldCwdInit } from './protocol.ts';
@@ -29,6 +30,7 @@ interface Held {
   dead: boolean;
   verified: number;
   stat?: FsStat;
+  parent?: { meta: DirectoryLocation; id: string; release(): void };
 }
 
 export type InodeOf = (path: string) => Promise<string | number | undefined>;
@@ -109,6 +111,7 @@ export class CwdTable {
   release(slot: number | undefined): void {
     const held = slot === undefined ? undefined : this.held.get(slot);
     if (!held || --held.refs > 0) return;
+    held.parent?.release();
     this.held.delete(slot as number);
     this.slots.delete(held.path, slot as number);
     Atomics.add(this.view, slot as number, 1);
@@ -165,7 +168,34 @@ export class CwdTable {
     }
   }
 
-  removed(path: string, st: FsStat): void {
+  private detach(h: Held, stat?: FsStat, parentId?: string): void {
+    if (h.dead) return;
+    h.dead = true;
+    if (stat) h.stat = stat;
+    if (!parentId || !stat?.isDirectory || h.ino !== `${stat.dev ?? 0}:${stat.ino}`) return;
+    const meta = { dir: parentOf(h.path) };
+    h.parent = { meta, id: parentId, release: this.trackDirectory(meta, undefined, parentId) };
+  }
+
+  async departedParent(slot: number | undefined, search: (stat: FsStat) => void) {
+    const h = this.location(slot);
+    if (!h?.dead || !h.stat) throw fsError('ENOENT', '..');
+    search(h.stat);
+    const parent = h.parent;
+    if (!parent) throw fsError('ENOENT', '..');
+    for (let i = 0; i < DIRECTORY_RETRIES; i++) {
+      const path = parent.meta.dir;
+      if (parent.meta.detached || this.location(slot) !== h) throw fsError('ENOENT', '..');
+      const id = await this.inodeOf(path).catch(() => undefined);
+      if (path !== parent.meta.dir) continue;
+      if (parent.meta.detached || id !== parent.id || this.location(slot) !== h)
+        throw fsError('ENOENT', '..');
+      return { root: path, id: parent.id };
+    }
+    throw fsError('EAGAIN', '..');
+  }
+
+  removed(path: string, st: FsStat, parentId?: string): void {
     const id = `${st.dev ?? 0}:${st.ino}`;
     const saved = { ...st, nlink: 0 };
     for (const m of this.directories.at(path)) {
@@ -177,8 +207,7 @@ export class CwdTable {
     for (const slot of this.slots.at(path)) {
       const h = this.held.get(slot)!;
       if (h.ino !== id) continue;
-      h.stat = saved;
-      h.dead = true;
+      this.detach(h, saved, parentId);
       this.slots.delete(path, slot);
       Atomics.add(this.view, slot, 1);
     }
@@ -198,6 +227,10 @@ export class CwdTable {
         if (st) snapshots.set(p, { ...st });
       })
     );
+    const parent = cwds.some(([, h]) => h.path === path)
+      ? await stat(parentOf(path)).catch(() => undefined)
+      : undefined;
+    const parentId = parent?.isDirectory ? `${parent.dev ?? 0}:${parent.ino}` : undefined;
     return async () => {
       if (before?.ino !== undefined && (await unchanged(before, stat, path))) return;
       for (const m of dirs) {
@@ -211,8 +244,7 @@ export class CwdTable {
       for (const [slot, h] of cwds) {
         if (this.held.get(slot) !== h || !under(h.path, path)) continue;
         const st = snapshots.get(h.path);
-        if (st) h.stat = st;
-        h.dead = true;
+        this.detach(h, st, h.path === path ? parentId : undefined);
         this.slots.delete(h.path, slot);
         Atomics.add(this.view, slot, 1);
       }
@@ -304,6 +336,7 @@ export interface HeldOptions {
   cwdState?: { seen: number; dead: boolean };
   cwdCheck?: () => Promise<CwdAnswer>;
   cwdRoute?: () => { root: string; id: string } | null;
+  cwdParent?: (search: (stat: FsStat) => void) => Promise<{ root: string; id: string }>;
   cwdChdir?: ChangeDirectory;
 }
 
@@ -315,12 +348,13 @@ export function heldInit(o: HeldOptions): { held?: HeldCwdInit } {
 
 export function heldHooks(
   o: HeldOptions
-): Pick<HeldOptions, 'cwdCheck' | 'cwdChdir' | 'trackDirectory' | 'cwdRoute'> {
+): Pick<HeldOptions, 'cwdCheck' | 'cwdChdir' | 'trackDirectory' | 'cwdRoute' | 'cwdParent'> {
   if (!o.cwdCheck || !o.cwdChdir) return {};
   return {
     cwdCheck: o.cwdCheck,
     cwdChdir: o.cwdChdir,
     ...(o.cwdRoute && { cwdRoute: o.cwdRoute }),
+    ...(o.cwdParent && { cwdParent: o.cwdParent }),
     ...(o.trackDirectory && { trackDirectory: o.trackDirectory }),
   };
 }

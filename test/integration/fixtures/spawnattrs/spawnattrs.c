@@ -166,6 +166,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "read=%d byte=%u written=%d\n", n, byte, written);
         return n != 1 || byte != 0 || written != 10 || write(0, &byte, 1) != -1 || read(1, &byte, 1) != -1;
     }
+    if (argc == 2 && strcmp(argv[1], "tty-session") == 0) {
+        printf("%d %d\n", action_errno("/dev/tty", 0, 0),
+               action_errno("/dev/tty", 0, POSIX_SPAWN_SETSID));
+        return 0;
+    }
     if (argc == 4 && strcmp(argv[1], "open") == 0) {
         printf("%d %d\n", action_errno(argv[2], atoi(argv[3]), 0),
                action_errno(argv[2], atoi(argv[3]), POSIX_SPAWN_RESETIDS));

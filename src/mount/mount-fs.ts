@@ -1087,7 +1087,9 @@ class MountFs implements KernelFs {
     directory: boolean
   ): Promise<DriverOwner | undefined> {
     const { mount, rel } = found;
-    if (!owner || !mount.owners || !mount.caps.owners) return undefined;
+    if (!owner) return undefined;
+    if (!mount.owners || !mount.caps.owners)
+      return directory || owner.mode === undefined ? undefined : { mode: owner.mode };
     const dir = parentOf(real);
     const above = statOf(await this.table.getattr(mount, dir, parentOf(rel)), dir, mount);
     const setgid = (above.mode & S_ISGID) !== 0;

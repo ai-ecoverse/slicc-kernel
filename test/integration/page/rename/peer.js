@@ -6,7 +6,12 @@ const state = {
   holdsOnly: params.has('holds-only'),
 };
 const control = new BroadcastChannel('rename-peer-control');
+let watch;
 control.onmessage = ({ data }) => {
+  if (data?.keepBarrier && data.sender === params.get('sender')) {
+    post.call(watch, { keepBarrier: data.id });
+    return;
+  }
   if (data?.get !== undefined) {
     control.postMessage({ done: data.id, value: state[data.get] });
     return;
@@ -19,7 +24,10 @@ const watching = (channel) => channel.name.endsWith(':watch');
 const post = BroadcastChannel.prototype.postMessage;
 let me;
 BroadcastChannel.prototype.postMessage = function (data) {
-  if (watching(this) && data?.hello !== undefined) me = data.hello;
+  if (watching(this) && data?.hello !== undefined) {
+    me = data.hello;
+    watch = this;
+  }
   if (watching(this) && state.holdsOnly && data?.holds?.instance !== undefined) {
     const { instance: _, ...holds } = data.holds;
     return post.call(this, { ...data, holds });
@@ -41,6 +49,10 @@ Object.defineProperty(BroadcastChannel.prototype, 'onmessage', {
         (event.data?.holds || event.data?.keeping || event.data?.kept)
       )
         return undefined;
+      if (state.holdsOnly && watching(this) && event.data?.keepBarrier !== undefined) {
+        control.postMessage({ done: event.data.keepBarrier, keepAsks: state.keepAsks ?? 0 });
+        return undefined;
+      }
       if (state.holdsOnly && watching(this) && (event.data?.keeping || event.data?.kept)) {
         state.keepAsks = (state.keepAsks ?? 0) + 1;
         return undefined;

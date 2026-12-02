@@ -11,7 +11,10 @@ import {
 import { inodeOf, normalizePath, resolvePath } from '../fs/types.ts';
 import type { Cred } from '../kernel/cred.ts';
 import { wasiErrno } from '../process/wasi-errno.ts';
+import { EMSCRIPTEN_FIXED_DIRS } from './emscripten-mounts.ts';
 import {
+  DEPARTED_PARENT,
+  type DirectoryRoute,
   HOLD_CREATED,
   HOLD_READ,
   HOLD_WRITE,
@@ -32,9 +35,6 @@ const S_IFIFO = 0o010000;
 const S_IFMT = 0o170000;
 const PERM_MASK = 0o7777;
 
-const DEFAULT_DIR_PERM = 0o755;
-
-const UMASK = 0o022;
 const SEEK_CUR = 1;
 const SEEK_END = 2;
 
@@ -956,14 +956,9 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       parent.live.listed = undefined;
       const path = childPath(parent, name);
       const bridge = bridgeOf(parent);
-      const perm = bridge.owners ? mode & PERM_MASK : undefined;
-      if (Fs.isDir(mode) && perm !== undefined) {
+      const perm = mode & PERM_MASK;
+      if (Fs.isDir(mode)) {
         call(() => bridge.mkdir(path, perm));
-      } else if (Fs.isDir(mode)) {
-        call(() => bridge.mkdir(path));
-
-        const masked = mode & PERM_MASK & ~UMASK;
-        if (masked !== DEFAULT_DIR_PERM) metadataCall(() => bridge.chmod(path, masked));
       } else if (Fs.isFile(mode)) {
         call(() =>
           bridge.create
@@ -1390,9 +1385,15 @@ export function invalidateLiveVfs(Fs: LiveFsApi, plugin: LiveVfsPlugin): void {
 }
 
 export interface LiveMountFsApi extends LiveFsApi {
+  rmdir?(path: string): void;
+  unmount?(path: string): void;
+  destroyNode?(node: LiveFsNode): void;
   root?: MemfsRoot;
   rename?(from: string, to: string): void;
-  lookupPath?(path: string, opts?: { follow?: boolean; parent?: boolean }): { node: object };
+  lookupPath?(
+    path: string,
+    opts?: { follow?: boolean; parent?: boolean; follow_mount?: boolean }
+  ): { node: object };
   cwd?(): string;
   sliccRename?: true;
   sliccCreateParent?: true;
@@ -1450,6 +1451,27 @@ export function mountLiveVfsDirs(
   return { plugin, mounted };
 }
 
+function removableMounts(Fs: LiveMountFsApi, plugin: LiveVfsPlugin, root: MemfsRoot): void {
+  const { rmdir, unmount, destroyNode, lookupPath } = Fs;
+  if (!rmdir || !unmount || !destroyNode || !lookupPath) return;
+  Fs.rmdir = (path) => {
+    const node = lookupPath.call(Fs, path, { follow_mount: false }).node as LiveFsNode;
+    const mounted = node.mounted as LiveFsMount | undefined;
+    if (
+      node.parent !== root ||
+      !mounted ||
+      !plugin.mounts.has(mounted) ||
+      EMSCRIPTEN_FIXED_DIRS.includes(mounted.mountpoint)
+    )
+      return rmdir.call(Fs, path);
+    plugin.node_ops.rmdir(root, node.name);
+    unmount.call(Fs, mounted.mountpoint);
+    plugin.mounts.delete(mounted);
+    delete root.contents?.[node.name];
+    destroyNode.call(Fs, node);
+  };
+}
+
 type MemfsRoot = LiveFsNode & { contents?: Record<string, unknown>; memfs?: LiveNodeOps };
 
 export function liveRoot(Fs: LiveMountFsApi, bridge: SyncFsPosixBridge): void {
@@ -1469,6 +1491,7 @@ export function liveRoot(Fs: LiveMountFsApi, bridge: SyncFsPosixBridge): void {
   const memfs = root.memfs ?? root.node_ops;
   const live = plugin.node_ops;
   root.memfs = memfs;
+  removableMounts(Fs, plugin, root);
   const own = (name: string) => Object.hasOwn(root.contents ?? {}, name);
   root.node_ops = {
     ...memfs,
@@ -1791,7 +1814,9 @@ export function useLiveChown(Fs: LiveChownFs): void {
 }
 
 export interface LiveLinkFs extends LiveFsApi {
-  lookupPath(path: string, opts?: { follow?: boolean }): { node: object };
+  sliccCwdGone?(): boolean;
+  sliccCwdParent?(): { root: string; id: string };
+  lookupPath(path: string, opts?: { follow?: boolean; parent?: boolean }): { node: object };
 }
 
 function flushOne(Fs: LiveFsApi, node: LiveFsNode): void {
@@ -1818,11 +1843,42 @@ function linkable(bridge: SyncFsPosixBridge, path: string): boolean {
   }
 }
 
-export function linkLive(Fs: LiveLinkFs, from: string, to: string, follow: boolean): boolean {
+function parentOperand(
+  Fs: Pick<LiveLinkFs, 'sliccCwdGone' | 'sliccCwdParent' | 'ErrnoError'>,
+  path: string
+): { path: string; route?: DirectoryRoute } {
+  if ((path !== '..' && !path.startsWith('../')) || !Fs.sliccCwdGone?.()) return { path };
+  const parent = Fs.sliccCwdParent?.();
+  if (!parent) throw new Fs.ErrnoError(wasiErrno('ENOENT'));
+  const name = parent.root.replace(/\/$/, '') + path.slice(2);
+  return { path: name || '/', route: { ...parent, fd: DEPARTED_PARENT, path: name || '/' } };
+}
+
+function crossMountLink(Fs: LiveLinkFs, parent: LiveFsNode, to: string): never {
+  try {
+    Fs.lookupPath(to, { follow: false });
+  } catch (err) {
+    if ((err as { errno?: number }).errno !== wasiErrno('ENOENT')) throw err;
+    if (parent.live && parent.mount.opts.bridge.stat(liveNodePath(parent)).readonly)
+      throw new Fs.ErrnoError(wasiErrno('EROFS'));
+    throw new Fs.ErrnoError(wasiErrno('EXDEV'));
+  }
+  throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+}
+
+export function linkLive(
+  Fs: LiveLinkFs,
+  from: string,
+  targetOf: string | (() => string),
+  follow: boolean
+): boolean {
+  const src = parentOperand(Fs, from);
+  const source = Fs.lookupPath(src.path, { follow }).node as LiveFsNode;
+  const dst = parentOperand(Fs, typeof targetOf === 'function' ? targetOf() : targetOf);
+  const to = dst.path;
   const target = to.replace(/\/+$/, '');
   const slash = target.lastIndexOf('/');
   const name = target.slice(slash + 1);
-  const source = Fs.lookupPath(from, { follow }).node as LiveFsNode;
   if (name === '.' || name === '..') {
     Fs.lookupPath(to, { follow: true });
     throw new Fs.ErrnoError(wasiErrno('EEXIST'));
@@ -1831,14 +1887,20 @@ export function linkLive(Fs: LiveLinkFs, from: string, to: string, follow: boole
     Fs.lookupPath(target, { follow: false });
     throw new Fs.ErrnoError(wasiErrno('EEXIST'));
   }
-  const parent = Fs.lookupPath(target.slice(0, slash) || '/', { follow: true }).node as LiveFsNode;
-  if (!source.live || !parent.live) return false;
+  const parent = Fs.lookupPath(to, { parent: true }).node as LiveFsNode;
+  if (overName(name)) throw new Fs.ErrnoError(wasiErrno('ENAMETOOLONG'));
+  if (!source.live || !parent.live) {
+    if (!source.live && !parent.live) return false;
+    return crossMountLink(Fs, parent, to);
+  }
   flushOne(Fs, source);
   const base = liveNodePath(parent);
   const bridge = source.mount.opts.bridge;
   const path = liveNodePath(source);
   try {
-    bridge.link(path, base === '/' ? `/${name}` : `${base}/${name}`);
+    const io = src.route || dst.route ? bridge.fromDirectory?.(src.route, dst.route) : bridge;
+    if (!io) throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
+    io.link(path, base === '/' ? `/${name}` : `${base}/${name}`);
   } catch (err) {
     const refused = toErrno(Fs, err) as Error & { errno: number };
     if (refused.errno !== wasiErrno('EPERM') || linkable(bridge, path)) throw refused;
@@ -1888,6 +1950,7 @@ export interface LiveDotsFs extends LiveFsApi {
   sliccOperandSize?(path: string): void;
   cwd?(): string;
   sliccCwdGone?(): boolean;
+  sliccCwdParent?(): { root: string; id: string };
   rmdir?(path: string): void;
   unlink?(path: string): void;
   rename?(from: string, to: string): void;
@@ -1906,11 +1969,8 @@ function stripped(path: string): string {
 }
 
 function walkParts(Fs: LiveDotsFs, path: string, parent?: boolean): string[] {
-  let base = path.startsWith('/') ? '' : (Fs.cwd?.() ?? '/');
-  if (base && path.split('/')[0] === '..' && Fs.sliccCwdGone?.()) {
-    base = base.slice(0, base.lastIndexOf('/'));
-    path = path.slice(2);
-  }
+  path = parentOperand(Fs, path).path;
+  const base = path.startsWith('/') ? '' : (Fs.cwd?.() ?? '/');
   const parts = (base + '/' + path).split('/').filter(Boolean).reverse();
   if (parent) parts.shift();
   return parts;

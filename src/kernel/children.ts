@@ -93,13 +93,8 @@ export class SpawnError extends Error {
 }
 
 export class ChangedError extends SpawnError {
-  readonly notice: string;
-  readonly file: string;
-
-  constructor(notice: string, file: string) {
+  constructor() {
     super('EPERM');
-    this.notice = notice;
-    this.file = file;
   }
 }
 

@@ -43,6 +43,7 @@ import type { FifoTable } from './fifo.ts';
 import {
   type ChangeDirectory,
   type CwdAnswer,
+  type HeldOptions,
   heldHooks,
   heldInit,
   type TrackDirectory,
@@ -106,6 +107,7 @@ export interface SpawnWasmOptions {
   cwdSlot?: number;
   cwdState?: { seen: number; dead: boolean };
   cwdCheck?: () => Promise<CwdAnswer>;
+  cwdParent?: HeldOptions['cwdParent'];
   cwdRoute?: () => { root: string; id: string } | null;
   cwdChdir?: ChangeDirectory;
   ignored?: number;

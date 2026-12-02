@@ -5,13 +5,13 @@ import { OpfsFs } from '../../src/fs/opfs.ts';
 import { Launcher } from '../../src/launcher.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 
-async function peers(t) {
+async function peers(t, options = { locks: null }) {
   const name = crypto.randomUUID();
   const channel = new BroadcastChannel(name);
   t.after(() => channel.close());
   const root = memoryRoot();
   const meta = new MemoryMeta();
-  const open = () => new OpfsFs(root, meta, name, { locks: null });
+  const open = () => new OpfsFs(root, meta, name, options);
   const fs = open(),
     other = open();
   const ready = Promise.withResolvers();
@@ -123,7 +123,7 @@ test('racing mkdir -p calls cannot restamp the directory seen by the first holde
 test('copying a directory during rename never publishes a removal for the source or its children', {
   timeout: 10000,
 }, async (t) => {
-  const { fs, other, root } = await peers(t);
+  const { fs, other, root } = await peers(t, {});
   await fs.mkdir('/from/sub', { recursive: true });
   const before = await fs.stat('/from/sub');
   fs.heldBy(() => ['/from/sub']);

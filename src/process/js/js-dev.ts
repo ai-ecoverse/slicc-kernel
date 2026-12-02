@@ -12,6 +12,7 @@ import type { SyncSabRequestBody } from '../../realm/sync-sab-wire.ts';
 import type { JsFile } from './js-context.ts';
 import {
   type FdInfo,
+  flagsOf,
   index,
   isExclusive,
   type JsOpenOptions,
@@ -399,7 +400,7 @@ function* aliasOf(
     if (wantWrite && info.access === 'read') throw new JsCallError('EACCES', abs);
     if (!wantWrite && info.access === 'write') throw new JsCallError('EBADF', abs);
   }
-  const copy = (yield { op: 'fd-reopen', fd, write: wantWrite }) as number;
+  const copy = (yield { op: 'fd-reopen', fd, flags: flagsOf(o) }) as number;
   if (file && o.truncate) {
     try {
       yield { op: 'fd-resize', fd: copy, size: 0 };

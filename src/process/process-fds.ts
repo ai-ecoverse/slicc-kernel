@@ -1041,9 +1041,10 @@ function linkStdio(Fs: ProcessFs): void {
 function reopenDetached(fs: ProcessFs, original: ProcessStream, flags: number): ProcessStream {
   if (flags & 0o200000) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
   if (
-    (flags & (O_ACCMODE | O_PATH | O_TRUNC)) !== 0 ||
-    (original.flags & O_ACCMODE) === O_WRONLY ||
-    original.flags & O_PATH
+    !(flags & O_PATH) &&
+    ((flags & (O_ACCMODE | O_TRUNC)) !== 0 ||
+      (original.flags & O_ACCMODE) === O_WRONLY ||
+      original.flags & O_PATH)
   )
     throw new fs.ErrnoError(wasiErrno('EACCES'));
   const copy = fs.dupStream(original, -1);
@@ -1466,6 +1467,16 @@ export function kernelAccess(
 }
 
 const AT_SYMLINK_FOLLOW = 0x400;
+const AT_EMPTY_PATH = 0x1000;
+
+function linkOperand(Fs: ProcessFs, fd: number, name: string): string {
+  if (fd === AT_FDCWD || name.startsWith('/')) return name;
+  const stream = Fs.getStream(fd);
+  if (!stream) throw new Fs.ErrnoError(wasiErrno('EBADF'));
+  if (!Fs.isDir(stream.node.mode)) throw new Fs.ErrnoError(wasiErrno('ENOTDIR'));
+  if (!stream.path) throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
+  return `${stream.path}/${name}`;
+}
 
 interface PathPair {
   from: Snapshot | null;
@@ -1516,7 +1527,8 @@ function devicePairError(
     if (
       n === wasiErrno('EACCES') ||
       n === wasiErrno('ENAMETOOLONG') ||
-      (sourceFound && (n === wasiErrno('ENOENT') || n === wasiErrno('ENOTDIR')))
+      ((sourceFound || lookup !== 'parent') &&
+        (n === wasiErrno('ENOENT') || n === wasiErrno('ENOTDIR')))
     )
       return -n;
   }
@@ -1530,10 +1542,13 @@ function checkedPair(
   src: number,
   dirfd: number,
   dst: number,
-  lookup: PairLookup
+  lookup: PairLookup,
+  flags = 0
 ): PathPair | number {
   const from = capturePath(fs, heap, src);
   if (typeof from === 'number') return from;
+  if (lookup !== 'parent' && from?.name === '')
+    return -wasiErrno(flags & AT_EMPTY_PATH ? 'ENOTSUP' : 'ENOENT');
   const to = capturePath(fs, heap, dst);
   if (typeof to === 'number') return to;
   const refused = to ? refusedCreation(fs, dirfd, to.name, 'entry') : 0;
@@ -1567,20 +1582,24 @@ export function kernelLink(
       const Fs = fs() as (ProcessFs & CreationFs & Partial<LiveLinkFs>) | undefined;
       const heap = memory();
       if (!Fs) return own(olddirfd, oldpath, newdirfd, newpath, flags);
+      if (flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) return -wasiErrno('EINVAL');
       if (!heap || (!Fs.lookupPath && !legacy)) return -wasiErrno('ENOTSUP');
       const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
-      const pair = checkedPair(Fs, heap, olddirfd, oldpath, newdirfd, newpath, follow);
+      const pair = checkedPair(Fs, heap, olddirfd, oldpath, newdirfd, newpath, follow, flags);
       if (typeof pair === 'number') return pair;
       const { from: a, to: b } = pair;
       if (!a && !b) return own(olddirfd, 0, newdirfd, 0, flags);
-      const at = (dirfd: number, name: string) =>
-        name.startsWith('/') ? name : `${baseOf(Fs, dirfd)}/${name}`;
       try {
         if (
           a &&
           b &&
           Fs.lookupPath &&
-          linkLive(Fs as LiveLinkFs, at(olddirfd, a.name), at(newdirfd, b.name), follow)
+          linkLive(
+            Fs as LiveLinkFs,
+            linkOperand(Fs, olddirfd, a.name),
+            () => linkOperand(Fs, newdirfd, b.name),
+            follow
+          )
         )
           return 0;
       } catch (err) {

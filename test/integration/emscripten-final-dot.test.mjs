@@ -21,6 +21,69 @@ async function install(kernel, name, skip) {
   }
 }
 
+for (const users of ['off', 'enforce']) {
+  for (const emscripten of ['glue', 'kernel']) {
+    test(`wasm-coreutils removes ordinary top-level directories, ${emscripten}, users ${users}`, {
+      timeout: 60000,
+    }, async (t) => {
+      const kernel = await createNodeKernel({ users, emscripten });
+      t.after(() => kernel.terminate());
+      for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+      const run = (script, cwd = '/') => kernel.run(['bash', '-c', script], { cwd });
+      assert.equal((await run('mkdir /foo /bar /baz; echo data > /bar/f')).status, 0);
+      const removed = await run('rmdir foo && rm -r /bar && rmdir /baz');
+      assert.equal(removed.status, 0, removed.stderr);
+      assert.equal(
+        (await run('test ! -e /foo && test ! -e /bar && test ! -e /baz', '/tmp')).status,
+        0
+      );
+      const again = await run('mkdir /foo && rmdir /foo && test ! -e /foo', '/tmp');
+      assert.equal(again.status, 0, again.stderr);
+      const recreated = await run(
+        'mkdir /e && cd /e && rmdir /e && test ! -d /e && mkdir /e && test -d /e'
+      );
+      assert.equal(recreated.status, 0, recreated.stderr);
+      assert.equal((await run('mkdir /scratch-mount')).status, 0);
+      await kernel.mount({ type: 'tmpfs', source: 'none', target: '/scratch-mount' });
+      const busy = await kernel.run(['rmdir', '/scratch-mount']);
+      assert.notEqual(busy.status, 0);
+      assert.match(busy.stderr, /Resource busy/);
+    });
+  }
+}
+
+test('a kernel-personality rename forgets a removed projection within the same process', async (t) => {
+  const kernel = await createNodeKernel({ emscripten: 'kernel' });
+  t.after(() => kernel.terminate());
+  for (const file of ['package.json', 'bin/slashcalls', 'bin/slashcalls.wasm'])
+    await kernel.writeFile(
+      '/node_modules/slashcalls/' + file,
+      await readFile(new URL('fixtures/slashcalls/' + file, import.meta.url))
+    );
+  await kernel.writeFile('/work/first', 'old');
+  await kernel.writeFile('/tmp/new', 'replacement');
+  const r = await kernel.run(['slashcalls', 'drop-mount']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(new TextDecoder().decode(await kernel.readFile('/work')), 'replacement');
+});
+
+for (const emscripten of ['glue', 'kernel']) {
+  test(`rmdir keeps the fixed runtime roots even with empty backing directories, ${emscripten}`, async (t) => {
+    const k = await createNodeKernel({ emscripten, users: 'off' });
+    t.after(() => k.terminate());
+    await install(k, 'wasm-coreutils');
+    for (const name of ['tmp', 'home', 'usr', 'bin']) {
+      const dir = await k.root.getDirectoryHandle(name, { create: true });
+      for await (const child of dir.keys()) await dir.removeEntry(child, { recursive: true });
+      assert.equal((await dir.keys().next()).done, true, name);
+      const result = await k.run(['rmdir', '/' + name], { cwd: '/' });
+      assert.equal(result.status, 1, name);
+      assert.match(result.stderr, /Resource busy/, name);
+      assert.ok(await k.root.getDirectoryHandle(name));
+    }
+  });
+}
+
 const ROWS = [
   ['stat d/.', 'stat -c %F d/.'],
   ['stat absolute d/.', 'stat -c %F "$PWD/d/."'],

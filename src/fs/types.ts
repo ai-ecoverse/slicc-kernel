@@ -1,5 +1,6 @@
 export interface HeardChange {
   removed?: FsStat;
+  parentId?: string;
   descendants?: readonly FsStat[];
   paths: readonly string[];
   trees?: readonly string[];

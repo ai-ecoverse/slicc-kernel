@@ -16,6 +16,7 @@ export interface HeldCwdFs {
   cwd?(): string;
   sliccHeldCwd?(): string;
   sliccCwdGone?(): boolean;
+  sliccCwdParent?(): { root: string; id: string };
 }
 
 export function holdingCwd(

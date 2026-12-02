@@ -65,7 +65,7 @@ test('a Cmnd with no arguments allows the program with any arguments, and "" all
   assert.equal((await sudo('printf')).err, MISSING);
   const refused = await sudo('printf %s list');
   assert.equal(refused.rc, 1);
-  assert.equal(refused.err, 'sudo: cone is not allowed to run /usr/bin/printf %s list as root\n');
+  assert.equal(refused.err, 'sudo: cone is not allowed to run printf %s list as root\n');
   assert.equal((await sudo("printf ''")).rc, 1);
   assert.match((await cone('sudo -l')).stdout, /^ {4}\(root\) NOPASSWD: \/usr\/bin\/printf ""$/m);
 });
@@ -123,6 +123,36 @@ test('a quoted or escaped * is a literal *', async (t) => {
   );
 });
 
+test('policy matches the resolved command but a refusal names only the supplied command and arguments', async (t) => {
+  const { kernel, root, policy, asked } = await boot(t);
+  await kernel.writeFile('/opt/probe', '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+  assert.equal((await root('ln -s /opt/probe /home/cone/alias')).status, 0);
+  await policy('cone ALL=(cone) NOPASSWD: /opt/probe allow');
+  const run = (arg) =>
+    kernel.run(['sudo', '-n', '-u', 'cone', './alias', arg], { user: 'cone', cwd: '/home/cone' });
+  assert.deepEqual(await run('allow'), { status: 0, stdout: '', stderr: '' });
+  assert.deepEqual(await run('other argument'), {
+    status: 1,
+    stdout: '',
+    stderr: "sudo: cone is not allowed to run ./alias 'other argument' as cone\n",
+  });
+  assert.equal(asked.length, 0);
+});
+
+test('a caller with no sudoers rules receives the same refusal before command lookup', async (t) => {
+  const { kernel, asked } = await boot(t);
+  await kernel.users.add({ name: 'guest' });
+  for (const word of ['true', 'no-such-command']) {
+    const result = await kernel.run(['sudo', word], { cwd: '/home/guest', user: 'guest' });
+    assert.deepEqual(result, {
+      status: 1,
+      stdout: '',
+      stderr: `sudo: guest is not allowed to run ${word} as root\n`,
+    });
+  }
+  assert.deepEqual(asked, []);
+});
+
 test('the path is matched exactly, as resolved, and not as a pattern', async (t) => {
   const { policy, sudo } = await boot(t);
   await policy('NOPASSWD cone Cmnd /usr/bin/printf');
@@ -151,8 +181,8 @@ test("an 'always' answer records its argv, and the line it writes matches that a
   assert.equal(
     text,
     'cone Cmnd *\n' +
-      `NOPASSWD cone (root) Cwd /home/cone Stdin none ChainSha256 ${asked[0].chainSha256} Sha256 none Cmnd /usr/bin/printf ""\n` +
-      `NOPASSWD cone (root) Cwd /home/cone Stdin none ChainSha256 ${asked[1].chainSha256} Sha256 none Cmnd /usr/bin/printf '%s|' \\* 'a b' '' x\\*\n`
+      'NOPASSWD cone (root) Cwd /home/cone Stdin none Sha256 none Cmnd /usr/bin/printf ""\n' +
+      `NOPASSWD cone (root) Cwd /home/cone Stdin none Sha256 none Cmnd /usr/bin/printf '%s|' \\* 'a b' '' x\\*\n`
   );
   assert.equal((await run('printf')).asked, 0);
   assert.equal((await run("printf '%s|' '*' 'a b' '' 'x*'")).asked, 0);
@@ -188,7 +218,7 @@ test("an 'always' answer records its command line safely, and runs a command lin
   assert.equal(
     (await root('cat /etc/sudoers.d/cone')).stdout,
     before +
-      `NOPASSWD cone (root) Cwd /home/cone Stdin none ChainSha256 ${asked.at(-1).chainSha256} Sha256 none Cmnd /usr/bin/printf '%s|' \\* 'a b' '' x\\*\n`
+      `NOPASSWD cone (root) Cwd /home/cone Stdin none Sha256 none Cmnd /usr/bin/printf '%s|' \\* 'a b' '' x\\*\n`
   );
   assert.equal((await cone(`sudo -n printf '%s|' '*' 'a b' '' 'x*'`)).stdout, '*|a b||x*|');
   assert.equal((await cone('sudo -n printf %s other')).stderr, 'sudo: a password is required\n');
