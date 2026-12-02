@@ -9,7 +9,15 @@ import { EMSCRIPTEN_FIXED_DIRS } from '../../realm/emscripten-mounts.ts';
 import type { SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../../version.ts';
 import { descriptorPath } from '../fd-path.ts';
-import { devFdStat, devReaddir, devResolveTarget, devStat, devSync, inDev } from '../js/js-dev.ts';
+import {
+  devFdStat,
+  devMeta,
+  devReaddir,
+  devResolveTarget,
+  devStat,
+  devSync,
+  inDev,
+} from '../js/js-dev.ts';
 import { accounts } from '../process-fds.ts';
 import { FDFLAGS, OFLAGS, RIGHTS } from '../wasi/wasi-abi.ts';
 import { deviceOf } from '../wasi/wasi-fds.ts';
@@ -238,7 +246,7 @@ export function pathStat(ctx: EmContext, path: string, follow: boolean): EmStat 
   return emStat(ctx, path, bridgeStat(ctx, path, follow));
 }
 
-function kernelFdStat(ctx: EmContext, fd: number, kind: string): EmStat {
+function kernelFdStat(ctx: EmContext, fd: number, kind: string, pathOnly = false): EmStat {
   if (kind === 'file') {
     const st = ctx.call({ op: 'fd-vfs-stat', fd, full: true }) as {
       path: string;
@@ -246,7 +254,16 @@ function kernelFdStat(ctx: EmContext, fd: number, kind: string): EmStat {
       stat?: SyncFsBridgeStat;
       times?: Pick<SyncFsBridgeStat, 'atimeMs' | 'mtimeMs' | 'ctimeMs'>;
       orphan?: true;
+      kept?: true;
     };
+    if (
+      pathOnly &&
+      !st.orphan &&
+      !st.kept &&
+      st.stat?.isFile &&
+      ctx.host.fds.flushBuffered(st.path, st.stat)
+    )
+      return kernelFdStat(ctx, fd, kind);
     const base = st.stat ?? { isDirectory: false, isFile: true, size: st.size };
     return emStat(ctx, st.path, { ...base, ...st.times, ...(st.orphan && { nlink: 0 }) }, st.size);
   }
@@ -272,7 +289,6 @@ export function fdStat(ctx: EmContext, fd: number): EmStat {
   if (e.type === 'device') {
     return emStat(ctx, `/dev/${e.device}`, bridgeStat(ctx, `/dev/${e.device}`, true));
   }
-  if (e.type === 'kernel' && e.pathOnly && e.path !== undefined) fds.flushPath(e.path);
   if (e.type === 'file') {
     const file = e.file;
     let st: SyncFsBridgeStat | undefined;
@@ -296,7 +312,7 @@ export function fdStat(ctx: EmContext, fd: number): EmStat {
     const orphan = file.buffer.isOrphan();
     return emStat(ctx, file.path, orphan ? { ...base, nlink: 0 } : base, file.size());
   }
-  return kernelFdStat(ctx, fd, fds.kind(fd, e));
+  return kernelFdStat(ctx, fd, fds.kind(fd, e), e.pathOnly);
 }
 
 export function pathOnly(ctx: EmContext, fd: number): boolean {
@@ -777,11 +793,32 @@ function chown(ctx: EmContext, path: string, uid: number, gid: number, follow: b
   fs.chown.call(fs, path, id(uid), id(gid), follow);
 }
 
+function chmodReference(ctx: EmContext, fd: number, mode: number): void {
+  const held = ctx.call({ op: 'fd-vfs-stat', fd }) as {
+    path: string;
+    stat?: SyncFsBridgeStat;
+  };
+  if (held.stat && [S_IFIFO, S_IFSOCK, S_IFCHR].includes(typeOf(held.stat))) {
+    const current = bridgeStat(ctx, held.path, true, false);
+    if (
+      typeOf(current) !== typeOf(held.stat) ||
+      (held.stat.ino !== undefined &&
+        (held.stat.ino !== current.ino || held.stat.dev !== current.dev)) ||
+      (held.stat.fid !== undefined && held.stat.fid !== current.fid)
+    )
+      throw new EmError(EM.NOENT);
+    if (!devSync(devKernel(ctx), devMeta(held.path, true, { mode: mode & 0o7777 })))
+      ctx.host.o.fs.chmod(held.path, mode & 0o7777);
+  } else ctx.call({ op: 'fd-chmod', fd, mode: mode & 0o7777, viaAlias: true });
+}
+
 function chmodPath(ctx: EmContext, path: string, mode: number, follow: boolean): void {
   const fs = ctx.host.o.fs;
   const alias = fdAlias(ctx, path);
   if (alias !== undefined && follow) {
-    if (pathOnly(ctx, alias)) chmodPath(ctx, fdTarget(ctx, alias), mode, true);
+    const entry = ctx.host.fds.get(alias);
+    if (entry.type === 'kernel' && entry.pathOnly) chmodReference(ctx, alias, mode);
+    else if (entry.type === 'dir' && entry.pathOnly) chmodPath(ctx, entry.path, mode, true);
     else chmodFd(ctx, alias, mode);
     return;
   }
@@ -791,6 +828,7 @@ function chmodPath(ctx: EmContext, path: string, mode: number, follow: boolean):
 
 function chmodFd(ctx: EmContext, fd: number, mode: number): void {
   refusePathOnly(ctx, fd);
+  ctx.host.fds.promote(fd, true);
   const e = ctx.host.fds.get(fd);
   if (e.type === 'kernel' && ctx.host.fds.kind(fd, e) === 'file') {
     ctx.sys.fdChmod?.(fd, mode & 0o7777);

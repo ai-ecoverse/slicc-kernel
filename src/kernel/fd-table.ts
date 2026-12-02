@@ -148,7 +148,7 @@ export interface KernelFile {
   fifoId?: string;
   fifoStat?: FsStat;
   clock?: import('./inode-times.ts').InodeTimes;
-  clockOwner?: { uid: number; gid: number; mode: number };
+  clockOwner?: { uid: number; gid: number; mode: number; readonly?: boolean };
 }
 
 export type HeldMeta =

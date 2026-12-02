@@ -241,6 +241,103 @@ static void inherited_private(void) {
   if (fd >= 0) close(fd);
 }
 
+static int named_metadata(void) {
+  int fd = open("pending", O_CREAT | O_RDWR | O_TRUNC, 0600);
+  int ref = open("pending", O_PATH);
+  struct stat st;
+  struct stat before;
+  if (fd < 0 || ref < 0 || fstat(ref,&before)) return 1;
+  usleep(20000);
+  if(write(fd,"hello",5) != 5) return 1;
+  row("pending size", !fstat(ref,&st) && st.st_size==5);
+  row("pending times", (st.st_mtim.tv_sec>before.st_mtim.tv_sec || (st.st_mtim.tv_sec==before.st_mtim.tv_sec && st.st_mtim.tv_nsec>before.st_mtim.tv_nsec)) && (st.st_ctim.tv_sec>before.st_ctim.tv_sec || (st.st_ctim.tv_sec==before.st_ctim.tv_sec && st.st_ctim.tv_nsec>before.st_ctim.tv_nsec)));
+  if(close(ref) || close(fd))return 2;
+  return failures;
+}
+
+static int shared_metadata(void) {
+  int w = open("common", O_CREAT | O_RDWR | O_EXCL, 0600);
+  if (w < 0 || write(w, "old", 3) != 3 || unlink("common")) return 1;
+  char name[64], bytes[8] = {0};
+  snprintf(name, sizeof name, "/proc/self/fd/%d", w);
+  int r = open(name, O_RDONLY);
+  if (r < 0) return 2;
+  int dup_r = dup(r);
+  snprintf(name, sizeof name, "/proc/self/fd/%d", r);
+  int ref = open(name, O_PATH);
+  struct stat st;
+  if (ref < 0 || dup_r < 0 || pwrite(w,"longer",6,0) != 6) return 3;
+  row("shared size", !fstat(ref,&st) && st.st_size == 6);
+  row("shared bytes", read(r,bytes,3) == 3 && !memcmp(bytes,"lon",3));
+  row("dup offset", read(dup_r,bytes,3) == 3 && !memcmp(bytes,"ger",3));
+  int replacement = open("common", O_CREAT | O_EXCL | O_RDWR, 0644);
+  if (replacement < 0 || write(replacement,"x",1)!=1) return 4;
+  snprintf(name,sizeof name,"/proc/self/fd/%d",ref);
+  row("held chmod", !chmod(name,0400) && !fstat(ref,&st) && (st.st_mode & 0777)==0400 && !stat("common",&st) && (st.st_mode & 0777)==0644);
+  row("fchmod still denied", __syscall_fchmod(ref,0600) == -EBADF);
+  int fresh=open(name,O_RDONLY); row("reopen reference", fresh>=0 && read(fresh,bytes,6)==6 && !memcmp(bytes,"longer",6));
+  if(fresh>=0)close(fresh);
+  close(replacement);close(w); close(r); close(dup_r);
+  row("only reference", !fstat(ref,&st) && st.st_size == 6);
+  close(ref);
+  return failures;
+}
+
+static int use_shared(void) {
+  char data[4]={0};
+  if (pwrite(80,"new",3,0)!=3 || pread(0,data,3,0)!=3 || memcmp(data,"new",3)) return 11;
+  return lseek(80,1,SEEK_SET)!=1 || lseek(0,0,SEEK_CUR)!=1;
+}
+
+static int transition(const char *how) {
+  int w=open("transition",O_CREAT|O_EXCL|O_RDWR,0600);
+  if (w<0 || write(w,"old",3)!=3 || unlink("transition") || dup2(w,0)!=0 || dup2(w,80)!=80) return 3;
+  char *args[]={"pathfd","shared-child",NULL};
+  if (!strcmp(how,"exec")) {execve("/usr/bin/pathfd",args,environ); return 5;}
+  pid_t child; int status=0;
+  if (!strcmp(how,"fork")) {child=fork();if(!child)_exit(use_shared());}
+  else if (posix_spawn(&child,"/usr/bin/pathfd",NULL,NULL,args,environ)) return 6;
+  if(child<0 || waitpid(child,&status,0)!=child || !WIFEXITED(status) || WEXITSTATUS(status)) return 7;
+  char data[4]={0}; return pread(w,data,3,0)!=3 || memcmp(data,"new",3) || lseek(w,0,SEEK_CUR)!=1;
+}
+
+static int restricted_fork(void) {
+  int low = open("reserve", O_CREAT | O_RDONLY,0600);
+  int w = open("restricted",O_CREAT|O_EXCL|O_RDWR,0400);
+  if(low<0 || w<0 || close(low) || write(w,"old",3)!=3 || unlink("restricted"))return 1;
+  char path[64];snprintf(path,sizeof path,"/proc/self/fd/%d",w);
+  int r=open(path,O_RDONLY);
+  if(r<0 || dup2(r,0)!=0)return 2;
+  int status;pid_t child=fork();
+  if(!child){char data[4]={0};_exit(pwrite(w,"new",3,0)!=3 || pread(0,data,3,0)!=3 || memcmp(data,"new",3));}
+  return child<0 || waitpid(child,&status,0)!=child || !WIFEXITED(status) || WEXITSTATUS(status);
+}
+
+static int special_chmod(void) {
+  if(mkfifo("fifo",0600)){perror("mkfifo");return 1;}
+  int ref=open("fifo",O_PATH);char path[64];struct stat st;
+  snprintf(path,sizeof path,"/proc/self/fd/%d",ref);
+  if(ref<0 || chmod(path,0644) || stat("fifo",&st)){perror("FIFO reference");return 2;}
+  return !S_ISFIFO(st.st_mode) || (st.st_mode&0777)!=0644;
+}
+
+static int prepromotion(void) {
+  int w=open("pre",O_CREAT|O_EXCL|O_RDWR,0600);
+  if(w<0 || write(w,"old",3)!=3 || unlink("pre"))return 1;
+  int other=open("pre",O_CREAT|O_EXCL|O_RDWR,0644);
+  if(other<0 || write(other,"x",1)!=1 || close(other))return 2;
+  struct stat st; char alias[64];snprintf(alias,sizeof alias,"/proc/self/fd/%d",w);
+  row("before promotion",!__syscall_fchmod(w,0400) && !stat("pre",&st) && (st.st_mode&0777)==0644 && !fstat(w,&st) && (st.st_mode&0777)==0400);
+  row("chmod alias",!chmod(alias,0440) && !stat("pre",&st) && (st.st_mode&0777)==0644 && !fstat(w,&st) && (st.st_mode&0777)==0440);
+  int r=open(alias,O_RDONLY);
+  if(r<0 || fcntl(w,F_SETFD,FD_CLOEXEC) || dup2(r,80)!=80)return 3;
+  char closed[24];snprintf(closed,sizeof closed,"%d",w);
+  char *args[]={"pathfd","no-writer",closed,NULL};pid_t child;int status;
+  if(posix_spawn(&child,"/usr/bin/pathfd",NULL,NULL,args,environ) || waitpid(child,&status,0)!=child || status) return 4;
+  char data[8]={0}; row("cloexec writer",pwrite(w,"longer",6,0)==6 && pread(r,data,6,0)==6 && !memcmp(data,"longer",6));
+  return failures;
+}
+
 static int metadata_child(void) {
   int writer = dup(0);
   int ref = open("/proc/self/fd/0", O_PATH);
@@ -254,8 +351,7 @@ static int metadata_child(void) {
   row("write after source close", pwrite(writer, "longer", 6, 0) == 6 && !fstat(ref, &after) && after.st_size == 6);
   row("times", after.st_mtim.tv_sec > before.st_mtim.tv_sec ||
       (after.st_mtim.tv_sec == before.st_mtim.tv_sec && after.st_mtim.tv_nsec > before.st_mtim.tv_nsec));
-  row("last reference", !close(writer) && !fstat(ref,&st) && st.st_size == 6 &&
-      st.st_mtim.tv_sec == after.st_mtim.tv_sec && st.st_mtim.tv_nsec == after.st_mtim.tv_nsec);
+  if (close(writer)) return 1;
   row("not replacement", !stat("live-meta", &st) && st.st_size == 1);
   close(ref);
   return failures;
@@ -268,7 +364,12 @@ static void metadata(void) {
   if (other < 0 || write(other,"x",1) != 1 || close(other)) {row("replace",0);return;}
   pid_t child; int status;
   char *args[] = {"pathfd", "metadata-child", NULL};
-  row("spawn", !posix_spawn(&child, "/usr/bin/pathfd", NULL, NULL, args, environ) && waitpid(child,&status,0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+  if (posix_spawn(&child, "/usr/bin/pathfd", NULL,NULL,args,environ)) {row("spawn",0);return;}
+  row("spawn", waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+  int ref=open("/proc/self/fd/0",O_PATH);
+  struct stat before,after;
+  row("last reference",ref>=0 && !fstat(0,&before) && !close(0) && !fstat(ref,&after) && after.st_size==6 && before.st_mtim.tv_sec==after.st_mtim.tv_sec && before.st_mtim.tv_nsec==after.st_mtim.tv_nsec);
+  if(ref>=0)close(ref);
 }
 
 static long count_calls(void) {
@@ -304,6 +405,14 @@ int main(int argc, char **argv) {
   if (argc < 2) return 2;
   if (!strcmp(argv[1], "inherited")) return inherited();
   if (!strcmp(argv[1], "inherited-deleted")) return inherited_deleted();
+  if (!strcmp(argv[1], "named-metadata")) return named_metadata();
+  if (!strcmp(argv[1], "shared-child")) return use_shared();
+  if (argc==3 && !strcmp(argv[1], "no-writer")) return fcntl(atoi(argv[2]),F_GETFD)!=-1 || errno!=EBADF || fcntl(80,F_GETFD)<0;
+  if (!strcmp(argv[1], "prepromotion")) return prepromotion();
+  if (!strcmp(argv[1], "restricted-fork")) return restricted_fork();
+  if (!strcmp(argv[1], "special-chmod")) return special_chmod();
+  if (argc==3 && !strcmp(argv[1],"transition")) return transition(argv[2]);
+  if (!strcmp(argv[1], "shared-metadata")) return shared_metadata();
   if (!strcmp(argv[1], "metadata-child")) return metadata_child();
   if (!strcmp(argv[1], "metadata")) { metadata(); return failures; }
   if (argc == 4 && !strcmp(argv[1], "trips")) trips(argv[2], atoi(argv[3]));
