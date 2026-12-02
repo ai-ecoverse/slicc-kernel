@@ -2030,16 +2030,32 @@ export class WasmProcess {
     );
   }
 
+  private nonblocking(fd: number, requested?: boolean): boolean {
+    return ((this.fds.statusFlags(fd) ?? 0) & O_NONBLOCK) !== 0 || requested === true;
+  }
+
   private async fdSyscall(req: FdSyscall, cancelled: AbortSignal): Promise<SyncFsResult> {
     if (isVfsSyscall(req)) return this.vfsSyscall(req);
     switch (req.op) {
       case 'fd-read':
-        return { ok: true, kind: 'bytes', bytes: await this.read(req, cancelled) };
+        return {
+          ok: true,
+          kind: 'bytes',
+          bytes: await this.read(
+            { ...req, nonblock: this.nonblocking(req.fd, req.nonblock) },
+            cancelled
+          ),
+        };
       case 'fd-write':
         return {
           ok: true,
           kind: 'json',
-          json: await this.write(req.fd, req.body, req.nonblock, cancelled),
+          json: await this.write(
+            req.fd,
+            req.body,
+            this.nonblocking(req.fd, req.nonblock),
+            cancelled
+          ),
         };
       case 'fd-close':
         await this.closeFd(req.fd);
@@ -2686,6 +2702,7 @@ export class WasmProcess {
   private socketSyscall(req: SocketSyscall, cancelled: AbortSignal): Promise<SyncFsResult> {
     this.net ??= this.options.net ?? new LoopbackNet();
     const resolver = this.options.resolver ?? HOSTS_ONLY;
+    if ('nonblock' in req && this.nonblocking(req.fd)) req = { ...req, nonblock: true };
     return socketSyscall(req, {
       fds: this.fds,
       net: this.net,

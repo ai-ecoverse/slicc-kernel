@@ -78,6 +78,27 @@ for (const caller of ['main', 'thread']) {
   });
 }
 
+test('a spawned child inherits O_NONBLOCK through a duplicated pipe, and clearing it changes the parent alias', async () => {
+  assert.deepEqual(await kernel.run(['/tmp/spawnattrs.wasm', 'nonblock']), {
+    status: 0,
+    stdout: 'nonblock shared\n'.repeat(2),
+    stderr: '',
+  });
+});
+
+for (const mode of ['spawn', 'exec']) {
+  test(`a WASIX ${mode} from a pthread inherits that thread's signal mask, not the main thread's`, async () => {
+    const mask = 'mask 0000000100000800\nSigBlk:\t0000000100000800\n';
+    const cleared = 'mask 0000000000000000\nSigBlk:\t0000000000000000\n';
+    const got = await kernel.run(['/tmp/spawnattrs.wasm', 'thread-mask', mode]);
+    assert.deepEqual(got, {
+      status: 0,
+      stdout: mode === 'exec' ? mask : mask + cleared,
+      stderr: '',
+    });
+  });
+}
+
 test('SETSIGMASK and an inherited mask preserve signals 1–64 except KILL and STOP, in sigmask_set and SigBlk', async () => {
   for (const [lo, hi, want] of [
     ['ffffffff', 'ffffffff', 'fffffffffffbfeff'],

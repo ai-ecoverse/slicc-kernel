@@ -20,10 +20,9 @@ function guard(ctx: EmContext, op: () => number): number {
   }
 }
 
-function socketFd(ctx: EmContext, fd: number): { nonblock: boolean } {
+function socketFd(ctx: EmContext, fd: number): void {
   const e = ctx.host.fds.get(fd);
   if (e.type !== 'kernel' || ctx.host.fds.kind(fd, e) !== 'socket') throw new EmError(EM.NOTSOCK);
-  return e;
 }
 
 function resolved(ctx: EmContext, addr: SockAddr): SockAddr {
@@ -34,7 +33,6 @@ function resolved(ctx: EmContext, addr: SockAddr): SockAddr {
 
 function install(ctx: EmContext, fd: number, nonblock: boolean, cloexec: boolean): number {
   ctx.host.fds.adopt(fd, 'socket', nonblock);
-  if (nonblock) ctx.host.fds.setFlags(fd, true, false);
   if (cloexec) ctx.host.fds.setCloexec(fd, true);
   return fd;
 }
@@ -81,9 +79,9 @@ export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
           family === 1
             ? { family: 'unix', path: mem.cString(path) }
             : { family: 'inet', host, port };
-        const e = socketFd(ctx, fd);
+        socketFd(ctx, fd);
         const addr = resolved(ctx, given);
-        if (connect) json({ op: 'sock-connect', fd, addr, nonblock: e.nonblock });
+        if (connect) json({ op: 'sock-connect', fd, addr, nonblock: false });
         else json({ op: 'sock-bind', fd, addr });
         return 0;
       }),
@@ -104,9 +102,9 @@ export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
       }),
     slicc_addr_call_js: (op: number, fd: number, arg: number, out: number) =>
       guard(ctx, () => {
-        const e = socketFd(ctx, fd);
+        socketFd(ctx, fd);
         if (op === 0) {
-          const got = json({ op: 'sock-accept', fd, nonblock: e.nonblock }) as {
+          const got = json({ op: 'sock-accept', fd, nonblock: false }) as {
             fd: number;
             peer: SockAddr;
           };
@@ -138,10 +136,10 @@ export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
       }),
     slicc_send_js: (fd: number, buf: number, len: number, dontwait: number, nosignal: number) =>
       guard(ctx, () => {
-        const e = socketFd(ctx, fd);
+        socketFd(ctx, fd);
         const bytes = mem.bytes(buf, len).slice();
         try {
-          return ctx.sys.write(fd, bytes, { nonblock: !!dontwait || e.nonblock });
+          return ctx.sys.write(fd, bytes, { nonblock: !!dontwait });
         } catch (err) {
           const broken = (err as { code?: unknown }).code === 'EPIPE';
           if (broken && !nosignal && !sigpipeSpared(ctx)) throw new WasiExit(KILLED_BY_SIGPIPE);
@@ -150,8 +148,8 @@ export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
       }),
     slicc_recv_js: (fd: number, buf: number, len: number, dontwait: number, peek: number) =>
       guard(ctx, () => {
-        const e = socketFd(ctx, fd);
-        const got = ctx.sys.read(fd, len, { nonblock: !!dontwait || e.nonblock, peek: !!peek });
+        socketFd(ctx, fd);
+        const got = ctx.sys.read(fd, len, { nonblock: !!dontwait, peek: !!peek });
         mem.bytes(buf, got.length).set(got);
         return got.length;
       }),

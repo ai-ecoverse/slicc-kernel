@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -33,6 +34,33 @@ static int probe_child(const char *mode, int stock, uint32_t lo, uint32_t hi) {
     if (err) return err;
     int status;
     return waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+struct mask_call { int exec; int status; };
+
+static void *thread_mask(void *data) {
+    struct mask_call *call = data;
+    int err = kernel_mask(SIG_SETMASK, 1u << (SIGUSR2 - 1), 1, NULL);
+    if (!err && call->exec) {
+        const char *args[] = {"/tmp/spawnattrs.wasm", "report-mask"};
+        err = __wasi_proc_exec4(args[0], (const uint8_t **)args, 2, NULL, 0, 0, "");
+    } else if (!err) {
+        err = probe_child("report-mask", 1, 0, 0);
+        if (!err) err = probe_child("report-mask", 0, 0, 0);
+    }
+    call->status = err;
+    return NULL;
+}
+
+static int nonblocking(void) {
+    int p[2];
+    if (pipe(p) || dup2(p[0], 0) < 0 || fcntl(p[0], F_SETFL, O_NONBLOCK) < 0) return 1;
+    int status = probe_child("clear-nonblock", 1, 0, 0);
+    if (status) return status;
+    int flags = fcntl(p[0], F_GETFL);
+    if (flags < 0 || flags & O_NONBLOCK) return 2;
+    if (fcntl(0, F_SETFL, O_NONBLOCK) < 0) return 3;
+    return probe_child("clear-nonblock", 0, 0, 0);
 }
 
 static void *thread_stdin(void *out) {
@@ -105,6 +133,23 @@ static int action_errno(const char *path, int oflags, int extended) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "thread-mask") == 0) {
+        struct mask_call call = {strcmp(argv[2], "exec") == 0, 1};
+        pthread_t thread;
+        if (kernel_mask(SIG_SETMASK, 1u << (SIGUSR1 - 1), 0, NULL) ||
+            pthread_create(&thread, NULL, thread_mask, &call) || pthread_join(thread, NULL)) return 1;
+        return call.status;
+    }
+    if (argc == 2 && strcmp(argv[1], "nonblock") == 0) return nonblocking();
+    if (argc == 2 && strcmp(argv[1], "clear-nonblock") == 0) {
+        int flags = fcntl(0, F_GETFL);
+        if (flags < 0 || !(flags & O_NONBLOCK)) return 4;
+        char byte;
+        if (read(0, &byte, 1) != -1 || errno != EAGAIN) return 5;
+        if (fcntl(0, F_SETFL, flags & ~O_NONBLOCK) < 0) return 6;
+        puts("nonblock shared");
+        return 0;
+    }
     if (argc == 3 && strcmp(argv[1], "open-stdio") == 0) {
         int status = 1;
         if (redirect_device("/dev/zero", O_RDONLY, 0) < 0 || redirect_device("/dev/null", O_WRONLY, 1) < 0) return 1;
