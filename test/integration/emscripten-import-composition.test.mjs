@@ -152,7 +152,9 @@ const rows = [
 
 for (const [name, params, args, jsArgs, check] of rows) {
   test(`a minified ${name} import receives a checked pathname and its original ABI arguments`, async (t) => {
+    const dest = name === 'linkat' ? '../dev/zero' : 'example';
     const source = wat
+      .replace('example', dest)
       .replace('"m" (func $mkdir (param i32 i32 i32)', `"q" (func $mkdir (param ${params})`)
       .replace(
         '(func (export "__wasm_call_ctors"))',
@@ -167,7 +169,7 @@ for (const [name, params, args, jsArgs, check] of rows) {
       );
     const r = await run(t, source, (marker) =>
       [
-        'const path=p=>typeof p==="object"&&SYSCALLS.getStr(p)==="example";',
+        `const path=p=>typeof p==="object"&&SYSCALLS.getStr(p)===${JSON.stringify(dest)};`,
         'const source=p=>typeof p==="object"&&SYSCALLS.getStr(p)==="/dev/null";',
         `function ___syscall_${name}(${jsArgs}){return ${check}?0:4}`,
         `${marker}q:___syscall_${name},`,

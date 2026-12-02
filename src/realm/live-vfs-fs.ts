@@ -1790,7 +1790,7 @@ export function useLiveChown(Fs: LiveChownFs): void {
 }
 
 export interface LiveLinkFs extends LiveFsApi {
-  lookupPath(path: string, opts?: { follow?: boolean }): { node: object };
+  lookupPath(path: string, opts?: { follow?: boolean; parent?: boolean }): { node: object };
 }
 
 function flushOne(Fs: LiveFsApi, node: LiveFsNode): void {
@@ -1830,8 +1830,18 @@ export function linkLive(Fs: LiveLinkFs, from: string, to: string, follow: boole
     Fs.lookupPath(target, { follow: false });
     throw new Fs.ErrnoError(wasiErrno('EEXIST'));
   }
-  const parent = Fs.lookupPath(target.slice(0, slash) || '/', { follow: true }).node as LiveFsNode;
-  if (!source.live || !parent.live) return false;
+  const parent = Fs.lookupPath(to, { parent: true }).node as LiveFsNode;
+  if (overName(name)) throw new Fs.ErrnoError(wasiErrno('ENAMETOOLONG'));
+  if (!source.live || !parent.live) {
+    if (!source.live && !parent.live) return false;
+    try {
+      Fs.lookupPath(to, { follow: false });
+    } catch (err) {
+      if ((err as { errno?: number }).errno !== wasiErrno('ENOENT')) throw err;
+      throw new Fs.ErrnoError(wasiErrno('EXDEV'));
+    }
+    throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+  }
   flushOne(Fs, source);
   const base = liveNodePath(parent);
   const bridge = source.mount.opts.bridge;

@@ -1326,6 +1326,16 @@ export function kernelAccess(
 }
 
 const AT_SYMLINK_FOLLOW = 0x400;
+const AT_EMPTY_PATH = 0x1000;
+
+function linkOperand(Fs: ProcessFs, fd: number, name: string): string {
+  if (fd === AT_FDCWD || name.startsWith('/')) return name;
+  const stream = Fs.getStream(fd);
+  if (!stream) throw new Fs.ErrnoError(wasiErrno('EBADF'));
+  if (!Fs.isDir(stream.node.mode)) throw new Fs.ErrnoError(wasiErrno('ENOTDIR'));
+  if (!stream.path) throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
+  return `${stream.path}/${name}`;
+}
 
 interface PathPair {
   from: Snapshot | null;
@@ -1337,13 +1347,31 @@ function checkedPair(
   heap: WebAssembly.Memory,
   src: number,
   dst: number,
-  dirfd: number
+  dirfd: number,
+  link?: { fd: number; flags: number }
 ): PathPair | number {
   const from = capturePath(fs, heap, src);
   if (typeof from === 'number') return from;
+  if (link && from?.name === '')
+    return -wasiErrno(link.flags & AT_EMPTY_PATH ? 'ENOTSUP' : 'ENOENT');
   const to = capturePath(fs, heap, dst);
   if (typeof to === 'number') return to;
   const refused = to ? refusedCreation(fs, dirfd, to.name, 'entry') : 0;
+  if (
+    refused &&
+    link &&
+    from &&
+    (refused === -wasiErrno('EPERM') || refused === -wasiErrno('EACCES'))
+  ) {
+    try {
+      fs.lookupPath?.(linkOperand(fs, link.fd, from.name), {
+        follow: (link.flags & AT_SYMLINK_FOLLOW) !== 0,
+      });
+    } catch (err) {
+      const n = (err as { errno?: number } | null)?.errno;
+      if (n === wasiErrno('ENOENT') || n === wasiErrno('ENOTDIR')) return -n;
+    }
+  }
   return refused || { from, to };
 }
 
@@ -1360,20 +1388,24 @@ export function kernelLink(
       const Fs = fs() as (ProcessFs & CreationFs & Partial<LiveLinkFs>) | undefined;
       const heap = memory();
       if (!Fs) return own(olddirfd, oldpath, newdirfd, newpath, flags);
+      if (flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) return -wasiErrno('EINVAL');
       if (!heap || (!Fs.lookupPath && !legacy)) return -wasiErrno('ENOTSUP');
-      const pair = checkedPair(Fs, heap, oldpath, newpath, newdirfd);
+      const pair = checkedPair(Fs, heap, oldpath, newpath, newdirfd, { fd: olddirfd, flags });
       if (typeof pair === 'number') return pair;
       const { from: a, to: b } = pair;
       if (!a && !b) return own(olddirfd, 0, newdirfd, 0, flags);
-      const at = (dirfd: number, name: string) =>
-        name.startsWith('/') ? name : `${baseOf(Fs, dirfd)}/${name}`;
       try {
         const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
         if (
           a &&
           b &&
           Fs.lookupPath &&
-          linkLive(Fs as LiveLinkFs, at(olddirfd, a.name), at(newdirfd, b.name), follow)
+          linkLive(
+            Fs as LiveLinkFs,
+            linkOperand(Fs, olddirfd, a.name),
+            linkOperand(Fs, newdirfd, b.name),
+            follow
+          )
         )
           return 0;
       } catch (err) {
