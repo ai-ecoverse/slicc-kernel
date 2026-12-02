@@ -479,19 +479,27 @@ function reopenAlias(
     if (flags & O_PATH) return undefined;
     throw new EmError(EM.LOOP);
   }
-  if (linked.orphan) {
-    if (flags & O_DIRECTORY) throw new EmError(EM.NOTDIR);
-    if (flags & (O_PATH | O_ACCMODE | O_TRUNC)) throw new EmError(wasiErrno('EACCES'));
-    const fd =
-      src.type === 'file'
-        ? fds.detachedReader(src.file, !!(flags & O_NONBLOCK), !!(flags & O_APPEND))
-        : (ctx.call({ op: 'fd-reopen', fd: alias, flags, ifAvailable: true }) as number | null);
-    if (fd === null) throw new EmError(EM.BADF);
-    if (src.type === 'kernel') fds.adopt(fd, 'file', !!(flags & O_NONBLOCK));
-    if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
-    return fd;
-  }
-  return openPath(ctx, linked.path, flags & ~O_CREAT, mode);
+  if (!linked.orphan) return openPath(ctx, linked.path, flags & ~O_CREAT, mode);
+  if (flags & O_DIRECTORY) throw new EmError(EM.NOTDIR);
+  if (flags & O_PATH) return reopenPathOnly(ctx, alias, flags, linked.path);
+  if (flags & (O_ACCMODE | O_TRUNC)) throw new EmError(wasiErrno('EACCES'));
+  const fd =
+    src.type === 'file'
+      ? fds.detachedReader(src.file, !!(flags & O_NONBLOCK), !!(flags & O_APPEND))
+      : (ctx.call({ op: 'fd-reopen', fd: alias, flags, ifAvailable: true }) as number | null);
+  if (fd === null) throw new EmError(EM.BADF);
+  if (src.type === 'kernel') fds.adopt(fd, 'file', !!(flags & O_NONBLOCK));
+  if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
+  return fd;
+}
+
+function reopenPathOnly(ctx: EmContext, alias: number, flags: number, path: string): number {
+  const { fds } = ctx.host;
+  fds.promote(alias);
+  const fd = ctx.call({ op: 'fd-reopen', fd: alias, flags }) as number;
+  fds.adoptPathOnly(fd, path);
+  if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
+  return fd;
 }
 
 function openPathOnly(ctx: EmContext, path: string, flags: number): number {
