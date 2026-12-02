@@ -103,7 +103,7 @@ async function setup(t) {
     [
       'bash',
       '-c',
-      'mkdir -p /home/alice/x /home/pub && echo > /home/alice/f && echo > /home/pub/f && chown -R alice:alice /home/alice /home/pub && chmod 700 /home/alice && chmod 755 /home/pub && for u in alice bob root; do echo s > /tmp/src-$u && chown $u /tmp/src-$u; done',
+      'mkdir -p /home/alice/x /home/pub && echo > /home/alice/f && echo > /home/pub/f && ln -s missing /home/pub/dangling && ln -s /home/pub /home/via && chown -R alice:alice /home/alice /home/pub && chmod 700 /home/alice && chmod 755 /home/pub && for u in alice bob root; do echo s > /tmp/src-$u && chown $u /tmp/src-$u; done',
     ],
     { cwd: '/' }
   );
@@ -204,6 +204,35 @@ test('the owner and root still get EEXIST creating an existing name in a 0700 di
   for (const user of ['alice', 'root']) {
     assert.equal(await py(user, NO_RENAME_PY, ...EXISTING), rows(NO_RENAME_PY, EXISTING, 'EEXIST'));
     assert.equal(await js(user, jsOps, ...EXISTING), rows(jsOps, EXISTING, 'EEXIST'));
+  }
+});
+
+for (const [runtime, ops] of [
+  ['py', NO_RENAME_PY],
+  ['js', NO_RENAME_JS.filter((op) => op !== 'mkdir-p')],
+]) {
+  test(`exclusive creates in a searchable, unwritable parent distinguish existing and missing names in ${runtime} (#1699)`, {
+    timeout: 300_000,
+  }, async (t) => {
+    const run = (await setup(t))[runtime];
+    const existing = ['/home/pub/f', '/home/via/dangling'];
+    assert.equal(await run('bob', ops, ...existing), rows(ops, existing, 'EEXIST'));
+    const missing = ['/home/pub/new'];
+    assert.equal(await run('bob', ops, ...missing), rows(ops, missing, 'EACCES'));
+  });
+}
+
+test('rename into a non-directory parent returns ENOTDIR for root and an ordinary user (#1699)', {
+  timeout: 300_000,
+}, async (t) => {
+  const { py, js } = await setup(t);
+  const file = ['/home/pub/f/y'];
+  for (const user of ['root', 'bob']) {
+    assert.equal(await py(user, ['rename'], ...file), rows(['rename'], file, 'ENOTDIR'));
+    assert.equal(
+      await js(user, ['rename', 'sync-rename'], ...file),
+      rows(['rename', 'sync-rename'], file, 'ENOTDIR')
+    );
   }
 });
 

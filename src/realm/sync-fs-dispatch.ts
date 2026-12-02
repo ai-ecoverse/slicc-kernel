@@ -459,7 +459,7 @@ async function guard(
     case 'create':
     case 'mkfifo':
     case 'symlink':
-      await inParent(g, op, path);
+      await inParent(g, op, path, 'exclusive');
       return { path: await walkSafe(g, path, op !== 'symlink') };
     case 'unlink':
     case 'rmdir': {

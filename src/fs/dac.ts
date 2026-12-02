@@ -231,17 +231,23 @@ async function unwritable(g: Guard, op: string, path: string, dir: Walked): Prom
   return false;
 }
 
+async function refuseExisting(g: Guard, path: string, dir: Walked): Promise<void> {
+  if (await present(g.fs, entryIn(dir, path), false)) throw fsError('EEXIST', path);
+}
+
 export async function inParent(
   g: Guard,
   op: string,
   path: string,
-  old: boolean | 'replaced' = false
+  old: boolean | 'replaced' | 'exclusive' = false
 ): Promise<void> {
   await fence(g, op, path);
   const dir = await access(g.fs, g.cred, parentOf(path), W_OK | X_OK, linked(g, DIR));
   if (old !== true) {
-    if (await unwritable(g, op, path, dir)) deny(g, op, path);
-    else if (old === 'replaced' && dir.denied === undefined) await stickyEntry(g, op, path, dir);
+    if (await unwritable(g, op, path, dir)) {
+      if (old === 'exclusive') await refuseExisting(g, path, dir);
+      deny(g, op, path);
+    } else if (old === 'replaced' && dir.denied === undefined) await stickyEntry(g, op, path, dir);
     return;
   }
   if (dir.denied === undefined) return stickyEntry(g, op, path, dir);
@@ -254,8 +260,9 @@ export async function makeIn(g: Guard, op: string, path: string, parents = true)
   for (let dir = parentOf(path); ; dir = parentOf(dir)) {
     const walked = await access(g.fs, g.cred, dir, W_OK | X_OK, linked(g, DIR));
     if (await unwritable(g, op, path, walked)) {
-      if (!(await present(g.fs, path, true))) deny(g, op, path);
-      return;
+      if (parents && (await present(g.fs, path, true))) return;
+      if (!parents) await refuseExisting(g, path, walked);
+      return deny(g, op, path);
     }
     if (!parents || !walked.missing || dir === '/') return;
   }

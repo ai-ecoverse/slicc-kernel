@@ -105,7 +105,7 @@ const CLIENT_CHECKS: Readonly<Record<string, ClientCheck>> = {
   rm: (g, at) => removable(g, 'rm', at(0)),
   rename: (g, at) => renamable(g, at(0), at(1)),
   realpath: (g, at) => searchable(g, 'realpath', at(0), true),
-  symlink: (g, at) => inParent(g, 'symlink', at(1)),
+  symlink: (g, at) => inParent(g, 'symlink', at(1), 'exclusive'),
   readlink: (g, at) => searchable(g, 'readlink', at(0), false),
   exists: (g, at) => searchable(g, 'exists', at(0), true),
 };

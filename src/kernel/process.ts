@@ -1937,7 +1937,7 @@ export class WasmProcess {
     const { guard } = this.options;
     if (!guard || req.orphan || req.handle !== undefined) return;
     const g = { fs: guard.fs, dac: guard.dac, cred: this.cred, pid: this.pid, links: guard.links };
-    if (req.exclusive) return inParent(g, 'open', req.path);
+    if (req.exclusive) return inParent(g, 'open', req.path, 'exclusive');
     if (req.created && guard.created?.take(req.path)) return;
     const want = openWants(req.flags, req.truncate);
     await openable(g, 'open', req.path, accessBits(want), req.create === true);
