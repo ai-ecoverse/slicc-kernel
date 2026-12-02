@@ -44,10 +44,15 @@ function skipImport(bytes: Uint8Array, at: { i: number }, kind: number): number 
   return undefined;
 }
 
+function skipName(bytes: Uint8Array, at: { i: number }): void {
+  const length = leb(bytes, at);
+  at.i += length;
+}
+
 function importedPages(bytes: Uint8Array, at: { i: number }): number | undefined {
   for (let n = leb(bytes, at); n > 0; n--) {
-    at.i += leb(bytes, at);
-    at.i += leb(bytes, at);
+    skipName(bytes, at);
+    skipName(bytes, at);
     const pages = skipImport(bytes, at, bytes[at.i++] ?? 0);
     if (pages !== undefined) return pages;
   }
