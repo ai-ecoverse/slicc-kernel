@@ -67,6 +67,23 @@ test('a kernel-personality rename forgets a removed projection within the same p
   assert.equal(new TextDecoder().decode(await kernel.readFile('/work')), 'replacement');
 });
 
+for (const emscripten of ['glue', 'kernel']) {
+  test(`rmdir keeps the fixed runtime roots even with empty backing directories, ${emscripten}`, async (t) => {
+    const k = await createNodeKernel({ emscripten, users: 'off' });
+    t.after(() => k.terminate());
+    await install(k, 'wasm-coreutils');
+    for (const name of ['tmp', 'home', 'usr', 'bin']) {
+      const dir = await k.root.getDirectoryHandle(name, { create: true });
+      for await (const child of dir.keys()) await dir.removeEntry(child, { recursive: true });
+      assert.equal((await dir.keys().next()).done, true, name);
+      const result = await k.run(['rmdir', '/' + name], { cwd: '/' });
+      assert.equal(result.status, 1, name);
+      assert.match(result.stderr, /Resource busy/, name);
+      assert.ok(await k.root.getDirectoryHandle(name));
+    }
+  });
+}
+
 const ROWS = [
   ['stat d/.', 'stat -c %F d/.'],
   ['stat absolute d/.', 'stat -c %F "$PWD/d/."'],
