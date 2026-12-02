@@ -45,6 +45,8 @@ export class SudoReads {
   private readonly verified = new Set<string>();
   readonly interpreters: string[][] = [];
   chainSha256?: string;
+  env: Readonly<Record<string, string>> | undefined;
+  uncertainEnv = false;
 
   readonly operandsFromEnd = new Map<number, string>();
   readonly snapshots: ReadonlyMap<string, Uint8Array>;
@@ -66,6 +68,7 @@ export class SudoReads {
   resetSelection(): void {
     this.relevant.clear();
     this.envPaths.clear();
+    this.uncertainEnv = false;
     this.interpreters.length = 0;
     delete this.chainSha256;
     this.operandsFromEnd.clear();
@@ -178,6 +181,7 @@ export class SudoReads {
       Object.hasOwn(routes, path)
     );
     const binding: SudoFiles = {
+      ...(this.uncertainEnv ? { writableEnvPath: true } : {}),
       hashes,
       routes,
       ...(scripts.length ? { scripts } : {}),

@@ -143,6 +143,97 @@ test('a missing package-relative default stays inside the package under sudo, no
   assert.equal(asked.length, 1);
 });
 
+async function envProbe(t, env) {
+  const box = await boot(t, () => ({ answer: 'once', timestamp: true }));
+  const { kernel } = box;
+  const dir = '/node_modules/env-probe';
+  await kernel.writeFile(
+    `${dir}/package.json`,
+    JSON.stringify({
+      slicc: {
+        commands: {
+          pick: { abi: 'js', module: 'print.mjs', env },
+          parent: { abi: 'js', module: 'parent.mjs' },
+        },
+      },
+    })
+  );
+  await kernel.writeFile(
+    `${dir}/print.mjs`,
+    'export default async ctx => { await ctx.write(1, ctx.env.PYTHONPATH); }'
+  );
+  await kernel.writeFile(
+    `${dir}/parent.mjs`,
+    `export default async ctx => {
+    const child = await ctx.spawn({argv: ['pick'], stdout: 'inherit', stderr: 'inherit'});
+    return (await ctx.wait(child.pid)).status;
+  }`
+  );
+  await kernel.writeFile('/etc/sudoers.d/time', 'Defaults timestamp_type=global\n', {
+    mode: 0o440,
+  });
+  return { ...box, dir };
+}
+
+test('sudo anchors each search-list entry, including bare and empty entries, and checks each directory', async (t) => {
+  const { kernel, run, dir, asked } = await envProbe(t, {
+    PYTHONPATH: 'lib:vendor/data::/opt/shared',
+  });
+  await kernel.writeFile(`${dir}/vendor/keep`, '');
+  await kernel.chmod(`${dir}/vendor`, 0o777);
+  assert.equal((await run('-v')).status, 0);
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  const expected = {
+    status: 0,
+    stdout: `${dir}/lib:${dir}/vendor/data:${dir}:/opt/shared`,
+    stderr: '',
+  };
+  assert.deepEqual(await run('pick'), expected);
+  assert.deepEqual(await run('-n', 'pick'), expected);
+  await kernel.writeFile(`${dir}/vendor/data`, 'data');
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  assert.equal(asked.length, 2);
+});
+
+test('sudo checks the actual interpolated catalog path before approval', async (t) => {
+  const { kernel, dir, asked } = await envProbe(t, { PYTHONPATH: '${TERM}/data' });
+  await kernel.writeFile(`${dir}/mutable/keep`, '');
+  await kernel.chmod(`${dir}/mutable`, 0o777);
+  const run = (TERM, ...args) =>
+    kernel.run(['sudo', '-u', 'cone', ...args], { ...as, env: { TERM } });
+  assert.equal((await run('stable', '-v')).status, 0);
+  assert.equal((await run('mutable', '-n', 'pick')).stderr, 'sudo: a password is required\n');
+  assert.deepEqual(await run('mutable', 'pick'), {
+    status: 0,
+    stdout: `${dir}/mutable/data`,
+    stderr: '',
+  });
+  assert.deepEqual(await run('stable', '-n', 'pick'), {
+    status: 0,
+    stdout: `${dir}/stable/data`,
+    stderr: '',
+  });
+  await assert.rejects(kernel.sudoRun(asked[1]), { code: 'EPERM' });
+  await kernel.writeFile('/etc/sudoers.d/self', 'cone (cone) Cmnd /usr/bin/pick\n', {
+    mode: 0o440,
+  });
+  assert.match((await run('stable', '-l')).stdout, /\/usr\/bin\/pick {2}# user-writable command$/m);
+  assert.equal(asked.length, 2);
+});
+
+test('sudo refuses a parent component in an interpolated path before asking for approval', async (t) => {
+  const { kernel, asked } = await envProbe(t, { PYTHONPATH: '${TERM}/data' });
+  const result = await kernel.run(['sudo', '-u', 'cone', 'pick'], { ...as, env: { TERM: '..' } });
+  assert.deepEqual(result, { status: 1, stdout: '', stderr: 'sudo: EACCES\n' });
+  assert.deepEqual(asked, []);
+});
+
+test('a catalog child inherits sudo path handling, not the parent command’s defaults', async (t) => {
+  const { kernel, dir, run } = await envProbe(t, { PYTHONPATH: 'modules' });
+  assert.deepEqual(await kernel.run(['parent'], as), { status: 0, stdout: 'modules', stderr: '' });
+  assert.deepEqual(await run('parent'), { status: 0, stdout: `${dir}/modules`, stderr: '' });
+});
+
 test('a catalog script passes its own missing package path to its interpreter', async (t) => {
   const { kernel, run } = await boot(t, () => 'once');
   const dir = '/node_modules/script';

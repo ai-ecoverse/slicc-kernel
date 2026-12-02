@@ -1,4 +1,5 @@
 import type { Scrubber } from '@ai-ecoverse/slicc-scrub';
+import { type CatalogEnv, expandDefaults, planDefaults } from './catalog-env.ts';
 import { enableCdp } from './cdp/facade.ts';
 import { CdpHosts } from './cdp/hosts.ts';
 import { CLI_FILE, CLI_MAX, type LeaseCliImage } from './cdp/lease-cli.ts';
@@ -12,7 +13,6 @@ import {
   binfmtInputs,
   type Command,
   type CommandVariant,
-  type PackageDefault,
   pnpmGlobalRoots,
   scanBinfmts,
   scanCommands,
@@ -463,7 +463,7 @@ interface Target {
   argv0: string;
   fixed?: true;
   prefix?: string[];
-  env?: Record<string, string | PackageDefault>;
+  env?: CatalogEnv;
   unset?: string[];
   imports?: string;
   preopenRoot?: boolean;
@@ -500,6 +500,7 @@ interface Planned {
   binfmts?: string[];
   asked?: Record<string, string>;
   cwdBinding?: ReturnType<CwdTable['binding']>;
+  defaults?: Record<string, string>;
   replan?: Replan;
   recheck?: ((planned: Planned) => Promise<void>) | undefined;
 }
@@ -722,7 +723,6 @@ const SHIM_MARKER = /^\/\/ pnpm-wasm-shim=(\{.*\})$/gm;
 const SHIM_MAX = 64 * 1024;
 const PACKAGE_ROOT = /^(.*\/node_modules\/(?:@[^/]+\/)?[^/]+)\//;
 const NODE_MODULES = /\/node_modules(?:\/|$)/;
-const ENV_REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d];
 const MAX_INTERPRETERS = 4;
 const NOT_FOUND = 127;
@@ -988,30 +988,10 @@ function interpreter(head: Uint8Array): string {
   return baseName(words[0] ?? '');
 }
 
-export function expandDefaults(
-  defaults: Readonly<Record<string, string | PackageDefault>> | undefined,
-  env: Readonly<Record<string, string>>
-): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [key, entry] of Object.entries(defaults ?? {})) {
-    let missing = false;
-    const value = typeof entry === 'string' ? entry : entry.value;
-    const expanded = value.replace(ENV_REFERENCE, (_, name: string) => {
-      const set = Object.hasOwn(env, name) ? env[name] : undefined;
-      if (set === undefined) missing = true;
-      return set ?? '';
-    });
-    if (missing) continue;
-    out[key] =
-      typeof entry !== 'string' && !expanded.startsWith('/')
-        ? `${entry.pkg}/${expanded.replace(/^\.\//, '')}`
-        : expanded;
-  }
-  return out;
-}
+export { expandDefaults };
 
 function targetOf(command: Command, reads?: SudoReads): Target {
-  reads?.include(command.manifests, command.envPaths);
+  reads?.include(command.manifests);
   return {
     abi: command.abi,
     command: command.name,
@@ -1020,7 +1000,7 @@ function targetOf(command: Command, reads?: SudoReads): Target {
     argv0: command.argv0,
     ...(command.argv0Fixed ? { fixed: true as const } : {}),
     ...(command.args ? { prefix: command.args } : {}),
-    ...(command.env ? { env: { ...command.env, ...command.missingEnv } } : {}),
+    ...(command.env ? { env: { ...command.env, ...command.packageEnv } } : {}),
     ...(command.unset ? { unset: command.unset } : {}),
     ...(command.imports ? { imports: command.imports } : {}),
     ...(command.preopenRoot ? { preopenRoot: true } : {}),
@@ -1051,7 +1031,7 @@ function withScriptEnv(target: Target, command: Command | undefined): Target {
   if (!command) return target;
   return {
     ...target,
-    env: { ...target.env, ...command.env, ...command.missingEnv },
+    env: { ...target.env, ...command.env, ...command.packageEnv },
     unset: [
       ...(target.unset ?? []).filter((key) => !Object.hasOwn(command.env ?? {}, key)),
       ...(command.unset ?? []),
@@ -2003,7 +1983,7 @@ export class Launcher {
       : await this.followCommand(this.fs.resolvePath(cwd, file), reads, parentHops);
     const command = await this.commandAt(at, scope, reads);
     if (!command?.script) return undefined;
-    reads?.include(command.manifests, command.envPaths);
+    reads?.include(command.manifests);
     return command;
   }
 
@@ -2212,7 +2192,7 @@ export class Launcher {
         : {};
       const args = [...(direct.prefix ?? []), ...argv.slice(1)];
       const planned = { target: direct, args, ...shim };
-      await this.stampDirect(reads, planned);
+      await this.stampDirect(reads, planned, cwd);
       return { planned };
     }
     const command = await this.scriptCommand(file, cwd, scope, reads, parentHops);
@@ -2222,17 +2202,36 @@ export class Launcher {
     if (!command && !file.startsWith('/')) relative?.();
     const who = { scope, reader, reads, pid, rootWalk, relative, ...given };
     const script = await this.interpreted(file, argv, cwd, who, command);
-    if (reads && script) await this.stampChain(reads, script);
+    if (reads && script) await this.stampChain(reads, script, cwd);
     return { planned: script && { ...script, script: true }, ...examined };
   }
 
-  private async stampDirect(reads: SudoReads | undefined, plan: Planned): Promise<void> {
-    if (reads && plan.target.command) await this.stampChain(reads, plan);
+  private async stampDirect(
+    reads: SudoReads | undefined,
+    plan: Planned,
+    cwd: string
+  ): Promise<void> {
+    if (reads && plan.target.command) await this.stampChain(reads, plan, cwd);
   }
 
-  private async stampChain(reads: SudoReads, plan: Planned): Promise<void> {
+  private async stampChain(reads: SudoReads, plan: Planned, cwd: string): Promise<void> {
+    let target: unknown = plan.target;
+    if (plan.target.env) {
+      const fs = this.sudoFs(reads);
+      const defaults = await planDefaults(
+        plan.target.env,
+        { ...reads.env, HOSTNAME: this.hostname, cwd },
+        reads.env,
+        (path) => fs.exists(path),
+        plan.target.unset
+      );
+      reads.include(undefined, defaults.paths);
+      reads.uncertainEnv ||= defaults.uncertain;
+      plan.defaults = defaults.env;
+      target = { ...plan.target, env: defaults.proof };
+    }
     reads.chainSha256 = await sha256(
-      new TextEncoder().encode(JSON.stringify([reads.interpreters, plan.binfmts, plan.target]))
+      new TextEncoder().encode(JSON.stringify([reads.interpreters, plan.binfmts, target]))
     );
   }
 
@@ -2279,7 +2278,7 @@ export class Launcher {
   }
 
   private async planOrSearch(req: ChildSpawnRequest, ctx: PlanContext): Promise<Planned> {
-    const reads = ctx.grant?.files && (await this.scriptReads(ctx.grant.files, ctx.cred, ctx.ppid));
+    const reads = await this.spawnReads(ctx, req.env);
     return planOrSearch(req, {
       listed: (file) => this.commandAt(file, ctx.scope, reads),
       plan: (candidate, catalogOnly) => this.planOne(candidate, ctx, catalogOnly, reads),
@@ -2325,7 +2324,7 @@ export class Launcher {
       ppid,
       rootWalk
     ).catch(grant?.files ? lost : refused);
-    const reads = prepared ?? (grant?.files && (await this.scriptReads(grant.files, cred, ppid)));
+    const reads = prepared ?? (await this.spawnReads({ grant, cred, ppid, scope }, req.env));
     if (grant?.asked && reads) {
       const destination = await this.sudoer
         .executablePath(this.sudoFs(reads), cred, grant.asked)
@@ -2362,6 +2361,7 @@ export class Launcher {
     grant: SpawnGrant
   ): Promise<void> {
     const reads = this.sudoer.reads();
+    reads.env = req.env;
     const { planned } = await this.plan(file, req.argv, req.cwd, scope, { reads });
     if (!planned) throw new ChangedError();
     await this.unchanged({ ...planned, reads }, file, req.cwd, grant);
@@ -2604,6 +2604,16 @@ export class Launcher {
       if (!sameList(chain(next), chain(planned))) throw new ChangedError();
       await this.unchanged(next, file, cwd, grant);
     };
+  }
+
+  private async spawnReads({ grant, cred, ppid }: PlanContext, env: Record<string, string>) {
+    const reads = grant?.files
+      ? await this.scriptReads(grant.files, cred, ppid)
+      : this.links.has(ppid)
+        ? this.sudoer.reads()
+        : undefined;
+    if (reads) reads.env = env;
+    return reads;
   }
 
   private async scriptReads(
@@ -3194,7 +3204,7 @@ export class Launcher {
     req: Omit<StartRequest, 'program' | 'argv0' | 'args'>,
     seen: Record<string, string>
   ): Promise<LoadedProgram> {
-    const env = { ...expandDefaults(asked.target.env, seen), ...req.env };
+    const env = { ...(asked.defaults ?? expandDefaults(asked.target.env, seen)), ...req.env };
     for (const key of asked.target.unset ?? []) delete env[key];
     delete env[TICKET_ENV];
     const own = env.HOSTNAME;

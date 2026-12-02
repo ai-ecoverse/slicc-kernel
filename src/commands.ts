@@ -1,18 +1,13 @@
+import { type PackageDefault, pathDefault } from './catalog-env.ts';
 import { parseVersion, satisfies } from './fs/engines.ts';
 import { type KernelFs, resolvePath } from './fs/types.ts';
 import { KERNEL_VERSION } from './version.ts';
 
 export type Abi = 'emscripten' | 'wasi' | 'js';
 
-export interface PackageDefault {
-  pkg: string;
-  value: string;
-}
-
 export interface Command {
   manifests?: readonly string[];
-  missingEnv?: Record<string, PackageDefault>;
-  envPaths?: readonly string[];
+  packageEnv?: Record<string, PackageDefault>;
   name: string;
   abi: Abi;
   glue: string;
@@ -238,23 +233,19 @@ async function withPackagePaths(
 ): Promise<Command> {
   if (!command.env) return command;
   const env: Record<string, string> = {};
-  const envPaths = new Set<string>();
-  const missingEnv: Record<string, PackageDefault> = {};
+  if (provenance) {
+    const packageEnv = Object.fromEntries(
+      Object.entries(command.env)
+        .filter(([key, value]) => pathDefault(key, value))
+        .map(([key, value]) => [key, { pkg, value }])
+    );
+    return { ...command, packageEnv };
+  }
   for (const [key, value] of Object.entries(command.env)) {
     const path = !value.startsWith('/') && value.includes('/') && inside(pkg, value);
-    const present = path && (await fs.exists(path));
-    if (path && provenance) {
-      envPaths.add(path);
-      if (!present) missingEnv[key] = { pkg, value };
-    }
-    env[key] = present ? path : value;
+    env[key] = path && (await fs.exists(path)) ? path : value;
   }
-  return {
-    ...command,
-    env,
-    ...(envPaths.size ? { envPaths: [...envPaths] } : {}),
-    ...(Object.keys(missingEnv).length ? { missingEnv } : {}),
-  };
+  return { ...command, env };
 }
 
 async function packages(fs: KernelFs, modules: string): Promise<string[]> {

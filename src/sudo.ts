@@ -1,3 +1,4 @@
+import { CatalogPathError } from './catalog-env.ts';
 import { access, permits, permOf, X_OK } from './fs/access.ts';
 import { MAX_LINKS, storedSize } from './fs/limits.ts';
 import { physicalPathAsync } from './fs/physical-path.ts';
@@ -964,9 +965,14 @@ export class Sudo {
     if (rule.cmnd === '*') return false;
     const { path } = rule.cmnd;
     reads.resetSelection();
-    const bound = await this.bound(path, '/', path, pid, reads);
-    if (bound) return bound.writableEnvPath === true || Object.keys(bound.hashes).length > 0;
-    return !(await this.trusted(path, true));
+    try {
+      const bound = await this.bound(path, '/', path, pid, reads);
+      if (bound) return bound.writableEnvPath === true || Object.keys(bound.hashes).length > 0;
+      return !(await this.trusted(path, true));
+    } catch (err) {
+      if (err instanceof CatalogPathError) return true;
+      throw err;
+    }
   }
 
   private async searched(fs: KernelFs, cred: Readonly<Cred>, path: string): Promise<string> {
@@ -1106,6 +1112,8 @@ export class Sudo {
     }
     const { path, asked } = located;
     if (path !== r.path) return failed('EPERM', requestedText(word));
+    const env = this.grantEnv(self, target, cred, r.argv, path, r.cwd, undefined, {});
+    reads.env = env;
     const bound = await this.bound(path, r.cwd, asked, undefined, reads);
     if (!bound) return failed('EPERM', requestedText(word));
     const changed = changedDecision(r.bound, r, bound, path);
@@ -1124,18 +1132,16 @@ export class Sudo {
     const now = await this.rootOnly(r.cwd, args);
     const flipped = Object.keys(r.rootOnly).find((at) => r.rootOnly[at] && now[at] !== true);
     if (flipped !== undefined) return failed('EPERM', `sudo: ${flipped} is no longer root-only`);
-    const { grant } = this.grant(
-      self,
-      target,
-      cred,
-      r.argv,
-      path,
-      r.cwd,
-      undefined,
-      bound,
-      {},
-      asked
-    );
+    const grant = {
+      file: path,
+      asked,
+      argv: [...r.argv],
+      env,
+      cwd: r.cwd,
+      cred: credOf(target),
+      caller: cred,
+      files: bound,
+    };
     (this.o.warn ?? console.warn)(
       `sudo: ${self.name} : TTY=unknown ; PWD=${quoteWord(r.cwd)} ; USER=${target.name} ; REPLAY=${r.id} ; COMMAND=${argv.map(quoteWord).join(' ')}`
     );
@@ -1188,9 +1194,20 @@ export class Sudo {
     const reads = this.reads();
     const located = await this.locate(word, cwd, reads, target);
     if (located && 'error' in located) return located;
-    const bound =
-      located && (await this.bound(located.path, cwd, located.asked, caller.pid, reads));
-    if (!located || !bound) return failed('ENOENT', `sudo: ${word}: command not found`);
+    if (!located) return failed('ENOENT', `sudo: ${word}: command not found`);
+    const env = this.grantEnv(
+      self,
+      target,
+      cred,
+      parsed.command,
+      located.path,
+      cwd,
+      call.term,
+      s.kept
+    );
+    reads.env = env;
+    const bound = await this.bound(located.path, cwd, located.asked, caller.pid, reads);
+    if (!bound) return failed('ENOENT', `sudo: ${word}: command not found`);
     const { path, asked } = located;
     const argv = [path, ...args];
     const applicable = mine.filter(
@@ -1201,8 +1218,18 @@ export class Sudo {
         commandMatches(rule.cmnd, argv)
     );
     const matching = applicable.filter((rule) => pinned(rule, bound.hashes, bound));
-    const grant = () =>
-      this.grant(self, target, cred, parsed.command, path, cwd, call.term, bound, s.kept, asked);
+    const grant = () => ({
+      grant: {
+        file: path,
+        asked,
+        argv: [...parsed.command],
+        env,
+        cwd,
+        cred: credOf(target),
+        caller: cred,
+        files: bound,
+      },
+    });
     if (root || matching.some((rule) => rule.nopasswd)) return grant();
     if (matching.length === 0) return notAllowed();
     if (!parsed.reset && this.timestamps.current(s.owner, s.policy, stampOf(bound))) {
@@ -1230,7 +1257,9 @@ export class Sudo {
       }
       if (await this.moved(bound)) return failed('EPERM', changedText(word));
       if (answer.answer === 'once' && !answer.person) return grant();
-      const now = await this.bound(path, cwd, asked, caller.pid);
+      const fresh = this.reads();
+      fresh.env = env;
+      const now = await this.bound(path, cwd, asked, caller.pid, fresh);
       if (!now || changedDecision(bound.hashes, bound, now, path) !== undefined)
         return failed('EPERM', changedText(word));
       const shown = recordable(cwd, [...parsed.command, ...Object.keys(bound.hashes)]);
@@ -1423,7 +1452,7 @@ export class Sudo {
     }
   }
 
-  private grant(
+  private grantEnv(
     self: Account,
     target: Account,
     cred: Cred,
@@ -1431,12 +1460,10 @@ export class Sudo {
     file: string,
     cwd: string,
     term: string | undefined,
-    files: SudoFiles,
-    kept: Readonly<Record<string, string>>,
-    asked: string
-  ): { grant: SudoGrant } {
+    kept: Readonly<Record<string, string>>
+  ): Record<string, string> {
     const { TERM: _term, [TICKET_ENV]: _ticket, ...caller } = kept;
-    const env = {
+    return {
       ...this.o.env(),
       ...userEnv(target, this.o.pnpmHome),
       SHELL: target.shell,
@@ -1448,9 +1475,6 @@ export class Sudo {
       SUDO_UID: String(cred.ruid),
       SUDO_GID: String(cred.rgid),
       SUDO_COMMAND: [file, ...argv.slice(1)].join(' '),
-    };
-    return {
-      grant: { file, asked, argv: [...argv], env, cwd, cred: credOf(target), caller: cred, files },
     };
   }
 }
