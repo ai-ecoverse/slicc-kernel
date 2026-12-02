@@ -109,8 +109,10 @@ async function sized(bytes) {
   return images.sizeOf(image);
 }
 
-async function sizedWithin(ms, bytes) {
-  const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(SIZER)}`));
+async function sizedWithin(ms, bytes, resourceLimits = {}) {
+  const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(SIZER)}`), {
+    resourceLimits,
+  });
   let timer;
   try {
     await once(worker, 'message');
@@ -123,6 +125,16 @@ async function sizedWithin(ms, bytes) {
     clearTimeout(timer);
     await worker.terminate();
   }
+}
+
+const EMPTY_CUSTOM = [0, 1, 0];
+
+function withEmptyCustomSections(bytes, count) {
+  const out = new Uint8Array(bytes.length + EMPTY_CUSTOM.length * count);
+  out.set(bytes.subarray(0, 8));
+  for (let i = 0; i < count; i++) out.set(EMPTY_CUSTOM, 8 + EMPTY_CUSTOM.length * i);
+  out.set(bytes.subarray(8), 8 + EMPTY_CUSTOM.length * count);
+  return out;
 }
 
 describe('Images reads a program image initial memory from its wasm sections', () => {
@@ -200,6 +212,49 @@ describe('Images reads a program image initial memory from its wasm sections', (
       [0, 17]
     );
     const bytes = whole.slice(0, -1);
+    assert.equal(WebAssembly.validate(bytes), false);
+    assert.deepEqual(await sized(bytes), { initial: 0, module: bytes.byteLength });
+  });
+
+  test('a module with a million empty custom sections counts its memory within a 24 MB heap', async () => {
+    const bytes = withEmptyCustomSections(
+      wasm([
+        [WASI, 'fd_write', func(0)],
+        ['env', 'memory', memory(0, 17)],
+      ]),
+      1_000_000
+    );
+    assert.ok(WebAssembly.validate(bytes));
+    assert.deepEqual(await sizedWithin(30_000, bytes, { maxOldGenerationSizeMb: 24 }), {
+      initial: 17 * PAGE,
+      module: bytes.byteLength,
+    });
+  });
+
+  test('a tag imported with a padded attribute before the memory keeps the parser in place', async () => {
+    const bytes = wasm([
+      [WASI, 'fd_write', func(0)],
+      ['env', 'failure', [4, 0x80, 0x00, NOTHING]],
+      ['env', 'memory', memory(0, 17)],
+    ]);
+    assert.deepEqual(await sized(bytes), { initial: 17 * PAGE, module: bytes.byteLength });
+  });
+
+  test('an import of unknown kind after the memory leaves the memory counted', async () => {
+    const bytes = sections([
+      [WASI, 'fd_write', func(0)],
+      ['env', 'memory', memory(0, 17)],
+      ['env', 'odd', [7, 0]],
+    ]);
+    assert.equal(WebAssembly.validate(bytes), false);
+    assert.deepEqual(await sized(bytes), { initial: 17 * PAGE, module: bytes.byteLength });
+  });
+
+  test('a memory whose initial pages LEB sets bits past 32 gets no initial memory', async () => {
+    const bytes = sections([
+      [WASI, 'fd_write', func(0)],
+      ['env', 'memory', [2, 0, 0x91, 0x80, 0x80, 0x80, 0x10]],
+    ]);
     assert.equal(WebAssembly.validate(bytes), false);
     assert.deepEqual(await sized(bytes), { initial: 0, module: bytes.byteLength });
   });
