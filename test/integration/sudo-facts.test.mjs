@@ -209,10 +209,13 @@ test('a rule without Stdin matches whatever the input, and sudo -l shows Stdin n
   assert.equal((await cone('sudo -n true')).status, 0);
   assert.equal((await cone('sudo -n true x')).status, 1);
   const listed = (await cone('sudo -l')).stdout;
-  assert.match(listed, /^ {4}\(root\) CWD=\/home\/cone NOPASSWD: \/usr\/bin\/printf %s any$/m);
   assert.match(
     listed,
-    /^ {4}\(root\) CWD=\/home\/cone STDIN=none NOPASSWD: \/usr\/bin\/printf %s quiet$/m
+    /^ {4}\(root\) CWD=\/home\/cone SHA256=none NOPASSWD: \/usr\/bin\/printf %s any$/m
+  );
+  assert.match(
+    listed,
+    /^ {4}\(root\) CWD=\/home\/cone STDIN=none SHA256=none NOPASSWD: \/usr\/bin\/printf %s quiet$/m
   );
   assert.match(listed, /^ {4}\(root\) STDIN=none NOPASSWD: \/usr\/bin\/seq$/m);
   assert.match(listed, /^ {4}\(root\) STDIN=none NOPASSWD: \/usr\/bin\/true ""$/m);
