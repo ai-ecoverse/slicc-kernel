@@ -2,6 +2,28 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNodeKernel } from '../../dist/node.js';
 import { inProcessMount } from '../../src/mount/in-process.ts';
+import mockS3 from './fixtures/mock-s3/driver.mjs';
+
+test('the mock S3 driver publishes empty exclusive creates and rejects a conflicting PUT', async () => {
+  let present = false;
+  const verbs = [];
+  const { handlers } = mockS3({
+    fetch: async (req) => {
+      verbs.push(req.method);
+      assert.deepEqual(req.headers, [['If-None-Match', '*']]);
+      const status = present ? 412 : 200;
+      present = true;
+      return { status, body: [] };
+    },
+  });
+  handlers.mount({ source: 'https://mock-s3.test/bucket' });
+  const flags = { create: true, write: true, exclusive: true, truncate: false };
+  const fh = await handlers.open('/leaf', flags);
+  assert.equal(present, true);
+  await handlers.release(fh);
+  await assert.rejects(handlers.open('/leaf', flags), { code: 'EEXIST' });
+  assert.deepEqual(verbs, ['PUT', 'PUT']);
+});
 
 test('an exclusive create loses to a competing mount entry without changing it', {
   timeout: 60000,

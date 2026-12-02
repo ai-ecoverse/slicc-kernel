@@ -260,6 +260,13 @@ function storeTransport(inner) {
       }
       if (req.method === 'PUT') {
         if (window.refusePuts) return reply(503);
+        if (
+          objects.has(key) &&
+          req.headers.some(
+            ([name, value]) => name.toLowerCase() === 'if-none-match' && value === '*'
+          )
+        )
+          return reply(412);
         objects.set(key, { body: req.body ?? new Uint8Array(0), mtime: Date.now() });
         return reply(200);
       }
