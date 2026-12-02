@@ -90,7 +90,7 @@ for (const engine of ['glue', 'kernel']) {
   });
 }
 
-test('JS cannot reopen an unlinked read-only file for write through its fd', async (t) => {
+test('JS cannot reopen an unlinked mode-0400 inode for write through its fd', async (t) => {
   const kernel = await boot(t);
   const pkg = '/node_modules/unlinked';
   await kernel.writeFile(
@@ -100,7 +100,7 @@ test('JS cannot reopen an unlinked read-only file for write through its fd', asy
   await kernel.writeFile(
     `${pkg}/probe.mjs`,
     `export default async function main(ctx) {
-    await ctx.fs.writeFile('sample', 'data');
+    await ctx.fs.writeFile('sample', 'data', {mode:0o400});
     const held = await ctx.open('sample', {read:true});
     try {
       await ctx.fs.unlink('sample');
