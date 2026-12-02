@@ -1027,6 +1027,7 @@ export class WasmProcess {
       nodes: this.nodes,
     });
     child.replacements = this.replacements;
+    if (attrs.session) child.detachedTty = true;
     let held: OpenFile | undefined;
     let tracked: OpenDirectory | undefined;
     let moved = false;
@@ -2695,7 +2696,10 @@ export class WasmProcess {
     return this.options.jobs?.getsid(this.pid, 0) ?? this.pid;
   }
 
+  private detachedTty = false;
+
   private controllingTerminal(): KernelTty | undefined {
+    if (this.detachedTty) return undefined;
     const session = this.options.jobs?.controllingTerminal(this.pid);
     return session === undefined ? this.fds.stdioTerminal() : (session ?? undefined);
   }
