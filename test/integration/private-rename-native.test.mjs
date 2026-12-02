@@ -142,6 +142,86 @@ test('a failed post-commit backup cleanup replays without touching a reused sour
   assert.deepEqual(await again.readdir('/'), ['from', 'moved', 'to']);
 });
 
+test('replay keeps a new destination after native restoration failed', async (t) => {
+  const { root, meta, fs, source, target } = await setup();
+  const move = target.move.bind(target);
+  let backup;
+  t.mock.method(target, 'move', async (parent, name) => {
+    if (name === 'to') throw error('NotSupportedError');
+    backup = name;
+    return move(parent, name);
+  });
+  t.mock.method(source, 'move', async () => {
+    throw error('NotAllowedError');
+  });
+  await assert.rejects(fs.rename('/from', '/to'), { code: 'EIO' });
+  await fs.mkdir('/to');
+  const replacement = await root.getDirectoryHandle('to');
+  await fs.writeFile('/to/new', 'new');
+  const again = new OpfsFs(root, meta);
+  await again.reconcile();
+  assert.equal(await root.getDirectoryHandle('to'), replacement);
+  assert.equal(await again.readFile('/to/new'), 'new');
+  assert.equal(await again.readFile('/from/log'), 'a');
+  await assert.rejects(root.getDirectoryHandle(backup), { name: 'NotFoundError' });
+  assert.deepEqual(await meta.under('/.slicc-renames'), []);
+});
+
+test('an occupied private backup stays hidden and does not block later recovery records', async (t) => {
+  const { root, meta, fs } = await setup();
+  await fs.mkdir('/.slicc-empty-user');
+  const remove = root.removeEntry.bind(root);
+  let backup;
+  t.mock.method(root, 'removeEntry', async (name, opts) => {
+    if (!backup && name.startsWith('.slicc-empty-')) {
+      backup = name;
+      throw error('NotAllowedError');
+    }
+    return remove(name, opts);
+  });
+  await fs.rename('/from', '/to');
+  const occupied = await root.getDirectoryHandle(backup);
+  await occupied.getFileHandle('user-data', { create: true });
+  assert.deepEqual(await fs.readdir('/'), ['.slicc-empty-user', 'to']);
+  await fs.mkdir('/another');
+  await fs.writeFile('/another/f', 'second');
+  await fs.mkdir('/dest');
+  const source = await root.getDirectoryHandle('another'),
+    target = await root.getDirectoryHandle('dest');
+  const [first] = await meta.under('/.slicc-renames');
+  const intent = '/.slicc-renames/next';
+  const ino = (await fs.stat('/another')).ino;
+  await meta.update(intent, () => ({
+    path: intent,
+    rename: {
+      from: '/another',
+      to: '/dest',
+      emptyBackup: '/second-backup',
+      root: { ino },
+      at: first.rename.at + 1,
+    },
+  }));
+  await target.move(root, 'second-backup');
+  await source.move(root, 'dest');
+  const again = new OpfsFs(root, meta);
+  await again.reconcile();
+  await again.reconcile();
+  assert.equal(await again.readFile('/dest/f'), 'second');
+  assert.equal(await again.readFile('/to/log'), 'a');
+  assert.deepEqual(
+    (await again.readdirStat('/')).map(([name]) => name),
+    ['.slicc-empty-user', 'dest', 'to']
+  );
+  assert.deepEqual(
+    (await meta.under('/.slicc-renames')).map((e) => e.path),
+    [first.path]
+  );
+  assert.equal((await occupied.getFileHandle('user-data')).kind, 'file');
+  await occupied.removeEntry('user-data');
+  await again.reconcile();
+  assert.deepEqual(await meta.under('/.slicc-renames'), []);
+});
+
 for (const phase of ['prepared', 'staged', 'placed', 'cleaned']) {
   test(
     'private swap replay after ' + phase + ' preserves complete trees and metadata',
