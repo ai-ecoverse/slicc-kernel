@@ -210,7 +210,7 @@ export function withCommandDirs(
     commandTarget: async (path) => (await entryTarget(path))?.path,
     writeFile: async (path, content, owner) =>
       fs.writeFile(path, content, await madeFor(owner, () => entryTarget(path))),
-    link: (from, to, follow) => fs.link(from, to, follow),
+    link: (...args) => fs.link(...args),
     links: (path) => mayLink(fs, path),
     exists: (path) => exists(fs, path, linked),
     stat: (path) => stat(path, (p) => fs.stat(p)),

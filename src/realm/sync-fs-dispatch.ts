@@ -26,6 +26,7 @@ import {
   type FsStat,
   type HeldEntry,
   type KernelFs,
+  type LinkSource,
   lutimesOf,
   mayLink,
   type NewOwner,
@@ -307,7 +308,12 @@ async function run(
     case 'rename':
       return runRename(entry, path, fs.resolvePath(cwd, req.arg2 ?? ''), req.path);
     case 'link':
-      await fs.link(path, fs.resolvePath(cwd, req.arg2 ?? ''), req.mode === 1);
+      await fs.link(
+        path,
+        fs.resolvePath(cwd, req.arg2 ?? ''),
+        entry.linkSource ? false : req.mode === 1,
+        entry.linkSource
+      );
       return done;
     case 'unlink':
       await fs.rm(path, { file: true });
@@ -399,6 +405,7 @@ async function walkSafe(g: Guard, path: string, follow: boolean): Promise<string
 }
 
 interface GuardPaths {
+  expected?: LinkSource;
   path: string;
   arg2?: string;
 }
@@ -486,10 +493,7 @@ async function guard(
     case 'link': {
       const to = other();
       const follow = req.mode === 1;
-      await linkable(g, path, to, follow, target);
-      const fromWalked = await walkSafe(g, path, follow);
-      const toWalked = await walkSafe(target, to, false);
-      return { path: fromWalked, arg2: toWalked };
+      return linkable(g, path, to, follow, target);
     }
     case 'utimes':
     case 'lutimes': {
@@ -1156,6 +1160,15 @@ async function guardAndResolve(
   if ('refused' in result) return result.refused;
   const { noLinks } = entry;
   const { paths } = result;
+  if (paths?.expected)
+    return {
+      ...paths,
+      entry: {
+        ...entry,
+        fs: entry.links !== undefined && noLinks ? noLinks : entry.fs,
+        linkSource: paths.expected,
+      },
+    };
   if (entry.links === undefined || !noLinks || !paths) return { path, entry };
   return {
     path: paths.path,

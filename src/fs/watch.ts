@@ -441,7 +441,7 @@ export class FsWatchers {
       }),
       link: reshaping(
         after(
-          (from: string, to: string, follow?: boolean) => fs.link(from, to, follow),
+          (...args: Parameters<KernelFs['link']>) => fs.link(...args),
           (_from, to) => [to],
           'rename'
         )

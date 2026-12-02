@@ -14,8 +14,8 @@ import {
   type Walked,
   X_OK,
 } from './access.ts';
-import { inGroup } from './owners.ts';
-import { type FsStat, type KernelFs, normalizePath, type Perm } from './types.ts';
+import { clearedSetId, inGroup } from './owners.ts';
+import { type FsStat, fsError, type KernelFs, normalizePath, type Perm } from './types.ts';
 import { joinName, parentOf } from './walk.ts';
 
 export interface Denial {
@@ -297,12 +297,31 @@ export async function linkable(
 ) {
   await fence(g, 'link', from);
   const source = await need(g, 'link', from, 0, { follow });
-  const perm = source.perm;
-  if (perm && g.cred.euid !== 0 && perm.uid !== g.cred.euid) {
-    const safe = permits(g.cred, perm, R_OK | W_OK, false);
-    if (!safe && (await present(g.fs, source.path, false))) deny(g, 'link', from, 'EPERM');
-  }
+  const st = await g.fs.lstat(source.path);
   await inParent(target, 'link', to);
+  const dir = await need(target, 'link', parentOf(to), X_OK, DIR);
+  const parent = await target.fs.stat(dir.path);
+  if (!parent.isDirectory) throw fsError('ENOTDIR', to);
+  if ((parent.dev ?? 0) !== (st.dev ?? 0)) throw fsError('EXDEV', to);
+  const dest = joinName(dir.path, to.slice(to.lastIndexOf('/') + 1));
+  const exists = await target.fs.lstat(dest).then(
+    () => true,
+    (err: unknown) => {
+      if ((err as { code?: string }).code !== 'ENOENT') throw err;
+      return false;
+    }
+  );
+  if (exists) throw fsError('EEXIST', to);
+  const perm = permOf(st);
+  if (g.cred.euid !== 0 && perm.uid !== g.cred.euid) {
+    if (
+      !st.isFile ||
+      clearedSetId(st.mode) !== (st.mode & 0o7777) ||
+      !permits(g.cred, perm, R_OK | W_OK, false)
+    )
+      deny(g, 'link', from, 'EPERM');
+  }
+  return { path: source.path, arg2: dest, expected: st };
 }
 
 export async function chmodMode(g: Guard, path: string, mode: number): Promise<number> {

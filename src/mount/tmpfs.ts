@@ -1,5 +1,5 @@
 import { ChunkedBytes } from './chunked.ts';
-import { type FilesystemHandlers, fsError, type OpenFlags } from './driver.ts';
+import { checkLinkSource, type FilesystemHandlers, fsError, type OpenFlags } from './driver.ts';
 import type { DriverAttr, DriverEntry, DriverOwner } from './protocol.ts';
 
 interface Node {
@@ -212,8 +212,9 @@ export function tmpfs(): FilesystemHandlers {
       source.dir.mtime = Date.now();
       target.dir.mtime = source.dir.mtime;
     },
-    async link(from, to) {
+    async link(from, to, expected) {
       const node = find(from);
+      if (expected) checkLinkSource(attr(node), expected, from);
       if (node.kind === 'directory') throw fsError('EPERM', `${from} is a directory`);
       const { dir, name } = parent(to);
       if (dir.children.has(name)) throw fsError('EEXIST', to);
