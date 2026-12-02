@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { MemoryMeta } from '../../src/fs/meta.ts';
+import { OpfsFs } from '../../src/fs/opfs.ts';
+import { Launcher } from '../../src/launcher.ts';
+import { memoryRoot } from '../../src/node/memory-root.ts';
+
+async function peers(t) {
+  const name = crypto.randomUUID();
+  const channel = new BroadcastChannel(name);
+  t.after(() => channel.close());
+  const root = memoryRoot();
+  const meta = new MemoryMeta();
+  const open = () => new OpfsFs(root, meta, name, { locks: null });
+  const fs = open(),
+    other = open();
+  const ready = Promise.withResolvers();
+  fs.peers().watch((crowded) => {
+    if (crowded)
+      void fs
+        .peers()
+        .joined()
+        .then((joined) => {
+          if (joined) ready.resolve();
+        });
+  });
+  await ready.promise;
+  return { root, meta, fs, other };
+}
+
+function nextChange(fs, match) {
+  const gate = Promise.withResolvers();
+  const off = fs.remoteChanges((change) => {
+    if (match(change)) {
+      off();
+      gate.resolve(change);
+    }
+  });
+  return gate.promise;
+}
+
+test('one recursive remove snapshots only directories held by a peer, without listing the tree', {
+  timeout: 10000,
+}, async (t) => {
+  const { fs, other, root } = await peers(t);
+  const peer = new Launcher({ fs: other, users: 'off', createWorker: assert.fail });
+  const deep = '/tree/held/deep';
+  await fs.mkdir(deep, { recursive: true });
+  await fs.mkdir('/tree/unheld/sub', { recursive: true });
+  const before = await other.stat(deep);
+  const slot = peer.cwds.holdKnown(deep, '0:' + before.ino);
+  const meta = { dir: deep };
+  let saved;
+  peer.cwds.trackDirectory(
+    meta,
+    (st) => {
+      saved = st;
+    },
+    '0:' + before.ino
+  );
+  const tree = await root.getDirectoryHandle('tree');
+  tree.values = () => assert.fail('recursive rm must not enumerate children');
+  const received = nextChange(other, (c) => c.removed?.directoryPath === '/tree');
+  await fs.rm('/tree', { recursive: true });
+  const notice = await received;
+  assert.deepEqual(
+    notice.descendants.map((st) => st.directoryPath),
+    [deep]
+  );
+  assert.equal(peer.cwds.stateOf(slot).dead, true);
+  assert.equal(meta.detached, true);
+  assert.equal(saved.ino, before.ino);
+  assert.equal(saved.nlink, 0);
+  await fs.mkdir(deep, { recursive: true });
+  assert.notEqual((await fs.stat(deep)).ino, before.ino);
+  const second = nextChange(other, (c) => c.removed?.directoryPath === '/tree');
+  await fs.rm('/tree', { recursive: true });
+  assert.deepEqual((await second).descendants, []);
+});
+
+test('racing mkdir -p calls cannot restamp the directory seen by the first holder', {
+  timeout: 10000,
+}, async (t) => {
+  const { fs, other, meta, root } = await peers(t);
+  await fs.mkdir('/w');
+  let old;
+  for (const recreated of [false, true]) {
+    if (recreated) {
+      await fs.rm('/w', { recursive: true });
+      await fs.mkdir('/w');
+      other.refresh(['/w']);
+    }
+    const dir = await root.getDirectoryHandle('w');
+    const get = dir.getDirectoryHandle.bind(dir);
+    const entered = Promise.withResolvers(),
+      release = Promise.withResolvers();
+    let pause = true;
+    dir.getDirectoryHandle = async (name, options) => {
+      if (name === 'n' && options?.create && pause) {
+        pause = false;
+        entered.resolve();
+        await release.promise;
+      }
+      return get(name, options);
+    };
+    const late = other.mkdir('/w/n', { recursive: true });
+    await entered.promise;
+    await fs.mkdir('/w/n', { recursive: true });
+    const first = (await fs.stat('/w/n')).ino;
+    release.resolve();
+    await late;
+    assert.equal((await other.stat('/w/n')).ino, first);
+    if (recreated) assert.notEqual(first, old);
+    else
+      assert.deepEqual(
+        (await meta.get(['/w', '/w/n'])).map((entry) => entry?.ino),
+        [undefined, undefined]
+      );
+    old = first;
+  }
+});
+
+test('copying a directory during rename never publishes a removal for the source or its children', {
+  timeout: 10000,
+}, async (t) => {
+  const { fs, other, root } = await peers(t);
+  await fs.mkdir('/from/sub', { recursive: true });
+  const before = await fs.stat('/from/sub');
+  fs.heldBy(() => ['/from/sub']);
+  const src = await root.getDirectoryHandle('from');
+  src.move = undefined;
+  const removed = [];
+  const off = other.remoteChanges((c) => {
+    if (c.removed) removed.push(c.removed.directoryPath);
+  });
+  const done = nextChange(other, (c) => c.paths.includes('/from') && c.paths.includes('/to'));
+  try {
+    await fs.rename('/from', '/to');
+    await done;
+  } finally {
+    off();
+  }
+  assert.deepEqual(removed, []);
+  assert.equal((await fs.stat('/to/sub')).ino, before.ino);
+});

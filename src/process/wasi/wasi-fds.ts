@@ -1,4 +1,5 @@
 import { renameWait } from '../../fs/changes.ts';
+import { heldDirectoryPath } from '../../fs/dev-removal.ts';
 import { linkedWatch } from '../../fs/ranged.ts';
 import { parentOf } from '../../fs/walk.ts';
 import { BY_ID } from '../../kernel/devices.ts';
@@ -1152,7 +1153,7 @@ export class WasiFds {
 
   openDirectory(path: string, st: SyncFsBridgeStat, pathOnly = false): number {
     const real = st.plainDir ? path : physical(this.fs, path, true);
-    const id = !this.fs.owners && st.ino !== undefined ? `${st.dev ?? 0}:${st.ino}` : undefined;
+    const id = !this.fs.owners && heldDirectoryPath(real) ? directoryId(st) : undefined;
     const e: Extract<WasiEntry, { type: 'dir' }> = {
       type: 'dir',
       path: real,

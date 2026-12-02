@@ -13,6 +13,10 @@ export function inSys(path: string): boolean {
   return path === '/sys' || path.startsWith('/sys/');
 }
 
+export function heldDirectoryPath(path: string): boolean {
+  return !inDevTree(path) && !inSys(path) && path !== '/proc' && !path.startsWith('/proc/');
+}
+
 export function devRemoval(
   path: string,
   cred: Readonly<{ euid: number }> | undefined

@@ -12,7 +12,7 @@ import {
   TTY_MODE,
   ttyOpenable,
 } from '../fs/dac.ts';
-import { inDevTree } from '../fs/dev-removal.ts';
+import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import { chownAs } from '../fs/owners.ts';
 import type { FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
@@ -2416,7 +2416,7 @@ export class WasmProcess {
   }
 
   private holdDirectory(path: string, expected: string): Promise<number | null> | null {
-    if (kernelTree(path) || inDevTree(path)) return null;
+    if (!heldDirectoryPath(path)) return null;
     return this.unmissed(
       async () => path,
       (at) => this.directoryStat(at),
@@ -2433,13 +2433,7 @@ export class WasmProcess {
     meta?: HeldMeta,
     directoryId?: string
   ): Promise<number> | number {
-    if (
-      !meta ||
-      !('dir' in meta) ||
-      meta.preopen !== undefined ||
-      kernelTree(meta.dir) ||
-      inDevTree(meta.dir)
-    )
+    if (!meta || !('dir' in meta) || meta.preopen !== undefined || !heldDirectoryPath(meta.dir))
       return this.reserveFile(fd, min, heldFile(meta));
     if (!this.options.guard && directoryId !== undefined)
       return this.reserveDirectory(fd, min, meta, directoryId);

@@ -8,6 +8,7 @@ import {
   kernelIn,
   PEER_WORKER,
   peerTab,
+  RMTREE,
   sh,
   steer,
   tree,
@@ -447,13 +448,6 @@ test('a shared root whose metadata name holds an unpaired surrogate still rename
   );
   assert.deepEqual(await sh(other, 'cat /s/b/lib/f', 'z'), ok('x\n'));
 });
-
-const RMTREE = [
-  'mkdir -p /node_modules/rmtree',
-  `echo '{"name":"rmtree","slicc":{"commands":{"rmtree":{"abi":"js","module":"main.mjs"}}}}' > /node_modules/rmtree/package.json`,
-  `echo 'export default async function main(ctx) { await ctx.fs.rm(ctx.argv[1], { recursive: true }); return 0; }' > /node_modules/rmtree/main.mjs`,
-  'echo installed',
-].join('\n');
 
 test("a peer's removal or rename of the parent of a tree being renamed waits for the rename, so nothing is left half moved (#1338)", {
   timeout: 1_500_000,

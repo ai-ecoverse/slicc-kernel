@@ -14,11 +14,15 @@ export class HeldIndex<T> {
     if (set?.delete(value) && !set.size) this.byPath.delete(path);
   }
 
+  at(path: string): T[] {
+    return [...(this.byPath.get(path) ?? [])];
+  }
+
   under(path: string): T[] {
     return this.byPath.subtree(path).flatMap((p) => [...this.byPath.get(p)!]);
   }
 
-  paths(): string[] {
-    return [...this.byPath.keys()];
+  paths(root: string): string[] {
+    return this.byPath.subtree(root);
   }
 }
