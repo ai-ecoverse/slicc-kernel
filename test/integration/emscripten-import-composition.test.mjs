@@ -225,15 +225,21 @@ test('a descriptive Wasm renameat import is checked even if the JS handler has a
   assert.equal(r.status, 0, r.stderr);
 });
 
-for (const [op, target, user, errno] of [
+const liveFile = '/node_modules/compose/package.json';
+
+for (const [op, target, user, errno, from = '/dev/null'] of [
   ['renameat', '/dev/x', 'root', 63],
   ['renameat', '/dev/x', 'cone', 2],
   ['linkat', '/dev/x', 'root', 63],
   ['linkat', '/dev/x', 'cone', 2],
   ['linkat', '/proc/x', 'root', 69],
   ['linkat', '/proc/x', 'cone', 69],
+  ['renameat', '/dev/x', 'root', 75, liveFile],
+  ['renameat', '/dev/x', 'cone', 75, liveFile],
+  ['linkat', '/dev/x', 'root', 75, liveFile],
+  ['linkat', '/dev/x', 'cone', 75, liveFile],
 ]) {
-  test(`the glue refuses ${op} into ${target} for ${user} before calling its handler`, async (t) => {
+  test(`the glue refuses ${op} from ${from} into ${target} for ${user} before calling its handler`, async (t) => {
     const link = op === 'linkat';
     const source = wat
       .replace(
@@ -243,7 +249,7 @@ for (const [op, target, user, errno] of [
       .replace('example', target)
       .replace(
         '(func (export "__wasm_call_ctors"))',
-        '(data (i32.const 1200) "/dev/null") (func (export "__wasm_call_ctors"))'
+        `(data (i32.const 1200) "${from}") (func (export "__wasm_call_ctors"))`
       )
       .replace(
         '(call $mkdir (i32.const -100) (i32.const 1024) (i32.const 511))',

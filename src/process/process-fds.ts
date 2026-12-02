@@ -1332,18 +1332,57 @@ interface PathPair {
   to: Snapshot | null;
 }
 
+type PairLookup = 'parent' | boolean;
+
+function pairNode(fs: ProcessFs & CreationFs, name: string, dirfd: number, lookup: PairLookup) {
+  let path = name;
+  if (!path.startsWith('/')) {
+    const stream = dirfd === AT_FDCWD ? undefined : fs.getStream(dirfd);
+    const base =
+      dirfd === AT_FDCWD ? fs.cwd() : stream && fs.isDir(stream.node.mode) && stream.path;
+    if (!base || !name) return undefined;
+    path = `${base}/${name}`;
+  }
+  if (lookup === 'parent') {
+    const entry = path.replace(/\/+$/, '');
+    path = entry.slice(0, entry.lastIndexOf('/')) || '/';
+  }
+  const node = fs.lookupPath?.(path, { follow: lookup !== false })?.node as LiveFsNode | undefined;
+  return node && (lookup !== 'parent' || fs.isDir(node.mode)) ? node : undefined;
+}
+
 function checkedPair(
   fs: ProcessFs & CreationFs,
   heap: WebAssembly.Memory,
+  sourceFd: number,
   src: number,
+  dirfd: number,
   dst: number,
-  dirfd: number
+  lookup: PairLookup
 ): PathPair | number {
   const from = capturePath(fs, heap, src);
   if (typeof from === 'number') return from;
   const to = capturePath(fs, heap, dst);
   if (typeof to === 'number') return to;
   const refused = to ? refusedCreation(fs, dirfd, to.name, 'entry') : 0;
+  if (
+    refused &&
+    from &&
+    to &&
+    (refused === -wasiErrno('EPERM') || refused === -wasiErrno('EACCES'))
+  ) {
+    try {
+      const destination = pairNode(fs, to.name, dirfd, 'parent');
+      const source = pairNode(fs, from.name, sourceFd, lookup);
+      if (
+        destination?.mount &&
+        !destination.live &&
+        source?.mount &&
+        (source.live || source.mount !== destination.mount)
+      )
+        return -wasiErrno('EXDEV');
+    } catch {}
+  }
   return refused || { from, to };
 }
 
@@ -1359,7 +1398,8 @@ export function kernelLink(
     const heap = memory();
     if (!Fs) return own(olddirfd, oldpath, newdirfd, newpath, flags);
     if (!Fs.lookupPath || !heap) return -wasiErrno('ENOTSUP');
-    const pair = checkedPair(Fs, heap, oldpath, newpath, newdirfd);
+    const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
+    const pair = checkedPair(Fs, heap, olddirfd, oldpath, newdirfd, newpath, follow);
     if (typeof pair === 'number') return pair;
     const { from: a, to: b } = pair;
     if (!a && !b) return own(olddirfd, 0, newdirfd, 0, flags);
@@ -1369,7 +1409,6 @@ export function kernelLink(
       if (a && b) {
         const from = at(olddirfd, a.name);
         const to = at(newdirfd, b.name);
-        const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
         if (linkLive(Fs as LiveLinkFs, from, to, follow)) return 0;
       }
     } catch (err) {
@@ -1482,7 +1521,16 @@ function renameCreations(
       if (!Fs) return own(...args);
       if (!heap) return -wasiErrno('ENOTSUP');
       const fd = dest === 1 ? AT_FDCWD : (args[dest - 1] as number);
-      const pair = checkedPair(Fs, heap, args[source] as number, args[dest] as number, fd);
+      const sourceFd = source === 0 ? AT_FDCWD : (args[source - 1] as number);
+      const pair = checkedPair(
+        Fs,
+        heap,
+        sourceFd,
+        args[source] as number,
+        fd,
+        args[dest] as number,
+        name === 'link' ? false : 'parent'
+      );
       if (typeof pair === 'number') return pair;
       return once(Fs, stack, heap, [pair.from, pair.to], (copies) => {
         const sent: PathArg[] = [...args];
