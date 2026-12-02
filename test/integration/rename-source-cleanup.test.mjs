@@ -20,8 +20,9 @@ async function setup(t, channel, existing) {
   let denied = true,
     calls = 0;
   t.mock.method(root, 'removeEntry', async (name, options) => {
-    if (denied && name === 'old' && options?.recursive) {
-      if (!calls++) await old.removeEntry('log');
+    if (denied && name === 'old') {
+      calls++;
+      if (options?.recursive && calls === 1) await old.removeEntry('log');
       throw new DOMException('cleanup paused', 'NotAllowedError');
     }
     return remove(name, options);
@@ -109,6 +110,64 @@ test('restart never removes a different physical entry at the reserved name', as
   assert.equal(await root.getDirectoryHandle('old'), replacement);
   assert.deepEqual(await again.readdir('/old'), ['fresh']);
   assert.equal(await again.readFile('/new/keep'), 'second');
+});
+
+test('the cleanup-only record reserves the source before destination restamping can fail', async (t) => {
+  const { fs, meta, root, allow } = await setup(t);
+  t.mock.method(fs, 'restamp', async () => {
+    throw new DOMException('revoked', 'NotAllowedError');
+  });
+  await assert.rejects(fs.rename('/old', '/new'));
+  assert.equal(typeof (await meta.under('/.slicc-renames'))[0].rename.sourceCleanup, 'number');
+  await assert.rejects(fs.writeFile('/old/x', 'new user data'), { code: 'EBUSY' });
+  await fs.writeFile('/new/keep', 'edited');
+  allow();
+  const restarted = new OpfsFs(root, meta);
+  await restarted.reconcile();
+  assert.equal(await restarted.readFile('/new/keep'), 'edited');
+});
+
+test('cleanup does not remove a late peer file absent from the copied tree', async (t) => {
+  const channel = crypto.randomUUID();
+  const { root, fs, meta, allow } = await setup(t, channel);
+  let late;
+  const move = meta.move.bind(meta);
+  t.mock.method(meta, 'move', async (...args) => {
+    await move(...args);
+    if (!late) {
+      late = new OpfsFs(root, meta, channel);
+      assert.equal(await late.peers().joined(), true);
+      await late.reconcile();
+    }
+  });
+  await fs.rename('/old', '/new');
+  await late.writeFile('/old/late', 'created after commit');
+  allow();
+  const restarted = new OpfsFs(root, meta);
+  await restarted.reconcile();
+  assert.equal(await late.readFile('/old/late'), 'created after commit');
+  await assert.rejects(restarted.mkdir('/old'), { code: 'EBUSY' });
+  assert.deepEqual(await restarted.readdir('/'), ['new']);
+  const dir = await root.getDirectoryHandle('old');
+  await dir.removeEntry('late');
+  await restarted.reconcile();
+  await restarted.mkdir('/old');
+});
+
+test('a peer releases a resolved source reservation without a direct access to the old path', async (t) => {
+  const { root, fs, meta, allow } = await setup(t);
+  await fs.symlink('/old', '/alias');
+  await fs.rename('/old', '/new');
+  await assert.rejects(fs.rm('/', { recursive: true }), { code: 'EBUSY' });
+  await assert.rejects(fs.rename('/old', '/moved'), { code: 'EBUSY' });
+  const restarted = new OpfsFs(root, meta);
+  allow();
+  await restarted.reconcile();
+  await restarted.mkdir('/old');
+  await restarted.writeFile('/old/file', 'new owner');
+  assert.equal(await fs.readFile('/alias/file'), 'new owner');
+  await fs.writeFile('/alias/file', 'edited');
+  assert.equal(await restarted.readFile('/old/file'), 'edited');
 });
 
 test('a stale cleanup record cannot remove a recreated source with a new inode generation', async (t) => {
