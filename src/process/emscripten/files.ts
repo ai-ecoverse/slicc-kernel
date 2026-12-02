@@ -2,6 +2,7 @@ import { devCreation, devRemoval } from '../../fs/dev-removal.ts';
 import { longParent, overPath } from '../../fs/limits.ts';
 import { physicalPath } from '../../fs/physical-path.ts';
 import { inodeOf } from '../../fs/types.ts';
+import { joinName } from '../../fs/walk.ts';
 import type { Cred } from '../../kernel/cred.ts';
 import { hostnameOf, hostsFile, initHostname } from '../../kernel/net/loopback-names.ts';
 import { EMSCRIPTEN_FIXED_DIRS } from '../../realm/emscripten-mounts.ts';
@@ -871,14 +872,22 @@ function mountPoints(ctx: EmContext, state: FilesState): Set<string> {
   return out;
 }
 
+const FIXED_LEAVES = new Set([
+  ...OWN_MOUNTS,
+  ...EMSCRIPTEN_FIXED_DIRS.map((p) => p.slice(p.lastIndexOf('/') + 1)),
+]);
+
 function removeDir(ctx: EmContext, state: FilesState, path: string): void {
-  devRemove(ctx, path);
-  if (path === '/' || OWN_MOUNTS.has(path.slice(1)) || EMSCRIPTEN_FIXED_DIRS.includes(path)) {
-    ctx.host.o.fs.lstat(path);
+  const fs = ctx.host.o.fs;
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  const entry = FIXED_LEAVES.has(name) ? joinName(physicalPath(fs, parentOf(path)), name) : path;
+  devRemove(ctx, entry);
+  if (entry === '/' || OWN_MOUNTS.has(entry.slice(1)) || EMSCRIPTEN_FIXED_DIRS.includes(entry)) {
+    if (!fs.lstat(entry).isDirectory) throw new EmError(EM.NOTDIR);
     throw new EmError(EM.BUSY);
   }
-  ctx.host.o.fs.rmdir(path);
-  state.mounts?.delete(path);
+  fs.rmdir(entry);
+  state.mounts?.delete(entry);
 }
 
 function renamePath(
