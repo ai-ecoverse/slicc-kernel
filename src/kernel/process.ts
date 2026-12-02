@@ -12,7 +12,7 @@ import {
   TTY_MODE,
   ttyOpenable,
 } from '../fs/dac.ts';
-import { inDevTree } from '../fs/dev-removal.ts';
+import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import { chownAs } from '../fs/owners.ts';
 import type { FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
@@ -638,6 +638,7 @@ const DYING: SyncFsResult = { ok: false, errno: 'EINTR', message: 'the process i
 const HOSTS_ONLY = new Resolver({ routes: new Routes() });
 
 export interface WasmProcessOptions {
+  perCallNonblock?: boolean;
   ignored?: number;
 
   cwdCheck?: () => Promise<CwdAnswer>;
@@ -2037,16 +2038,35 @@ export class WasmProcess {
     );
   }
 
+  private nonblocking(fd: number, requested?: boolean): boolean {
+    return (
+      requested === true ||
+      (!this.options.perCallNonblock && ((this.fds.statusFlags(fd) ?? 0) & O_NONBLOCK) !== 0)
+    );
+  }
+
   private async fdSyscall(req: FdSyscall, cancelled: AbortSignal): Promise<SyncFsResult> {
     if (isVfsSyscall(req)) return this.vfsSyscall(req);
     switch (req.op) {
       case 'fd-read':
-        return { ok: true, kind: 'bytes', bytes: await this.read(req, cancelled) };
+        return {
+          ok: true,
+          kind: 'bytes',
+          bytes: await this.read(
+            { ...req, nonblock: this.nonblocking(req.fd, req.nonblock) },
+            cancelled
+          ),
+        };
       case 'fd-write':
         return {
           ok: true,
           kind: 'json',
-          json: await this.write(req.fd, req.body, req.nonblock, cancelled),
+          json: await this.write(
+            req.fd,
+            req.body,
+            this.nonblocking(req.fd, req.nonblock),
+            cancelled
+          ),
         };
       case 'fd-close':
         await this.closeFd(req.fd);
@@ -2071,8 +2091,11 @@ export class WasmProcess {
           kind: 'json',
           json: this.fds.install(pathReference(req.path, req.stat), 3),
         };
-      case 'fd-open-vfs':
-        return { ok: true, kind: 'json', json: await this.openVfs(req, cancelled) };
+      case 'fd-open-vfs': {
+        const fd = await this.openVfs(req, cancelled);
+        this.fds.setStatusFlags(fd, req.flags);
+        return { ok: true, kind: 'json', json: fd };
+      }
       case 'fd-info':
         return { ok: true, kind: 'json', json: this.fdInfo(req.fd) };
       case 'fd-list':
@@ -2416,7 +2439,7 @@ export class WasmProcess {
   }
 
   private holdDirectory(path: string, expected: string): Promise<number | null> | null {
-    if (kernelTree(path) || inDevTree(path)) return null;
+    if (!heldDirectoryPath(path)) return null;
     return this.unmissed(
       async () => path,
       (at) => this.directoryStat(at),
@@ -2433,13 +2456,7 @@ export class WasmProcess {
     meta?: HeldMeta,
     directoryId?: string
   ): Promise<number> | number {
-    if (
-      !meta ||
-      !('dir' in meta) ||
-      meta.preopen !== undefined ||
-      kernelTree(meta.dir) ||
-      inDevTree(meta.dir)
-    )
+    if (!meta || !('dir' in meta) || meta.preopen !== undefined || !heldDirectoryPath(meta.dir))
       return this.reserveFile(fd, min, heldFile(meta));
     if (!this.options.guard && directoryId !== undefined)
       return this.reserveDirectory(fd, min, meta, directoryId);
@@ -2728,6 +2745,7 @@ export class WasmProcess {
   private socketSyscall(req: SocketSyscall, cancelled: AbortSignal): Promise<SyncFsResult> {
     this.net ??= this.options.net ?? new LoopbackNet();
     const resolver = this.options.resolver ?? HOSTS_ONLY;
+    if ('nonblock' in req && this.nonblocking(req.fd)) req = { ...req, nonblock: true };
     return socketSyscall(req, {
       fds: this.fds,
       net: this.net,

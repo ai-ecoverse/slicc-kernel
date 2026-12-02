@@ -1,12 +1,7 @@
-import type { FsStat } from './types.ts';
+import type { HeardChange } from './types.ts';
 
-export interface RemoteChange {
-  removed?: FsStat;
-  paths: readonly string[];
+export interface RemoteChange extends HeardChange {
   trees: readonly string[];
-  moved?: { from: string; to: string };
-  content?: true;
-  outside?: true;
 }
 
 export interface PeerRename {
@@ -36,6 +31,8 @@ interface WatchMessage {
   changed?: string[];
   renames?: true;
   keeps?: true;
+  under?: string;
+  heldDirs?: string[];
   renaming?: PeerRename;
   renamed?: string;
   flushing?: string;
@@ -86,6 +83,8 @@ export class RemoteWatch {
   private holdsSent = 0;
   private readonly silent = new Set<string>();
   private readonly holders = new Set<string>();
+  private readonly queries = new Map<number, Set<string>>();
+  directoriesUnder: ((path: string) => string[]) | undefined;
   private readonly instances = new Map<string, string>();
   instance: string | undefined;
   keeps: KeepHandlers | undefined;
@@ -227,6 +226,7 @@ export class RemoteWatch {
     this.holdsHeard(data);
     if (data.ack !== undefined && data.to === this.tab && data.from !== undefined) {
       if (data.instance !== undefined) this.instances.set(data.from, data.instance);
+      this.heardDirectories(data.ack, data.heldDirs);
       this.acked(data.ack, data.from);
     }
     if (data.changed !== undefined) this.emit({ paths: data.changed, trees: [], content: true });
@@ -272,7 +272,12 @@ export class RemoteWatch {
   private greeted(peer: string): void {
     this.arrived(peer);
     const answer = () => {
-      this.channel.postMessage({ here: this.tab, to: peer, renames: true, keeps: true });
+      this.channel.postMessage({
+        here: this.tab,
+        to: peer,
+        renames: true,
+        keeps: true,
+      });
       if (this.mine.length > 0) void this.announce(this.mine);
       if (this.myHolds.size > 0) this.sendHolds([...this.myHolds], []);
     };
@@ -291,8 +296,17 @@ export class RemoteWatch {
     else ack();
   }
 
-  private announced({ tab, paths, seq }: WatchMessage): void {
+  private announced({ tab, paths, seq, under }: WatchMessage): void {
     const from = tab as string;
+    if (typeof under === 'string') {
+      this.channel.postMessage({
+        ack: seq,
+        from: this.tab,
+        to: from,
+        heldDirs: this.directoriesUnder?.(under) ?? [],
+      });
+      return;
+    }
     this.arrived(from);
     if ((paths as string[]).length > 0) this.others.set(from, paths as string[]);
     else this.others.delete(from);
@@ -390,6 +404,26 @@ export class RemoteWatch {
       seq,
     });
     return seq;
+  }
+
+  private heardDirectories(seq: number, paths: unknown): void {
+    const query = this.queries.get(seq);
+    if (query && Array.isArray(paths))
+      for (const p of paths) if (typeof p === 'string') query.add(p);
+  }
+
+  async heldDirectories(path: string): Promise<string[]> {
+    if (!this.peers.size) return [];
+    const seq = ++this.seq;
+    const paths = new Set<string>();
+    this.queries.set(seq, paths);
+    try {
+      this.channel.postMessage({ tab: this.tab, seq, under: path, paths: this.mine });
+      await this.acks(seq, this.peers);
+      return [...paths];
+    } finally {
+      this.queries.delete(seq);
+    }
   }
 
   heldWithin(target: string): PeerHolder[] {

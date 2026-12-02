@@ -317,7 +317,7 @@ function accessFlags(ctx: EmContext, fd: number, e: WasiEntry): number {
   const access = ctx.sys.access?.(fd);
   if (access === 'path') return O_PATH;
   const acc = access === 'read' ? 0 : access === 'write' ? O_WRONLY : O_RDWR;
-  return acc | (e.append ? O_APPEND : 0) | (e.nonblock ? O_NONBLOCK : 0);
+  return acc | (ctx.host.fds.statusFlags(fd) & (O_APPEND | O_NONBLOCK));
 }
 
 function rightsOf(flags: number): bigint {

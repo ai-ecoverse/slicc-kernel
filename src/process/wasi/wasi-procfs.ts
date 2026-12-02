@@ -540,10 +540,10 @@ function routing(
 export function procfsBridge<T extends SyncFsPosixBridge>(
   fs: T,
   tree: ProcTree,
-  state = { snapshots: new Map<number, Uint8Array>(), last: 0 }
+  state = { snapshots: new Map<number, Uint8Array>(), last: 0, shadowing: physicalProc(fs) }
 ): T {
   const toProc = (path: string, follow: boolean) => procPath(fs, path, follow);
-  const shadowing = physicalProc(fs);
+  const { shadowing } = state;
   const via = routing(fs, tree, toProc, shadowing);
   const readOnly = guard(toProc, shadowing);
   const { snapshots } = state;

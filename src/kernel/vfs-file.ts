@@ -1232,7 +1232,7 @@ function description(
       return op();
     });
 
-  return new OpenFile({
+  const open: OpenFile = new OpenFile({
     ...(opts.flags & PATH_ONLY ? { pathOnly: true } : {}),
     reopen(write) {
       if (!node.orphaned) return undefined;
@@ -1251,7 +1251,7 @@ function description(
     write: writable
       ? (bytes) =>
           serial(async () => {
-            if (opts.flags & O_APPEND) offset = await node.append(bytes);
+            if ((open.statusFlags ?? 0) & O_APPEND) offset = await node.append(bytes);
             else offset += await node.pwrite(bytes, offset);
             return bytes.length;
           })
@@ -1303,4 +1303,6 @@ function description(
         }
       }),
   });
+  open.statusFlags = opts.flags;
+  return open;
 }

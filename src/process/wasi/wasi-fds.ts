@@ -1,4 +1,5 @@
 import { renameWait } from '../../fs/changes.ts';
+import { heldDirectoryPath } from '../../fs/dev-removal.ts';
 import { linkedWatch } from '../../fs/ranged.ts';
 import { parentOf } from '../../fs/walk.ts';
 import { BY_ID } from '../../kernel/devices.ts';
@@ -45,10 +46,10 @@ export interface WasiKernel {
 
 type Device = DeviceMeta['device'];
 
-const O_NONBLOCK = 0o4000;
+export const O_NONBLOCK = 0o4000;
 const O_WRONLY = 0o1;
 const O_RDWR = 0o2;
-const O_APPEND = 0o2000;
+export const O_APPEND = 0o2000;
 
 export type WasiForkFd =
   | { fd: number; type: 'kernel'; nonblock: boolean; append: boolean; pathOnly?: true }
@@ -272,9 +273,6 @@ export class WasiFds {
     if (!fresh) {
       this.promoteFiles();
       for (const fd of this.cloexec) this.kernel.call({ op: 'fd-cloexec', fd, on: true });
-      for (const [fd, e] of this.table) {
-        if (e.type === 'kernel' && (e.nonblock || e.append)) this.publishFlags(fd, e);
-      }
     } else {
       this.table.clear();
       this.cloexec.clear();
@@ -362,6 +360,10 @@ export class WasiFds {
     return out;
   }
 
+  statusFlags(fd: number): number {
+    return (this.kernel.call({ op: 'fd-info', fd }) as FdInfo).flags ?? 0;
+  }
+
   private publishFlags(fd: number, e: { nonblock: boolean; append: boolean }): void {
     const flags = (e.nonblock ? O_NONBLOCK : 0) | (e.append ? O_APPEND : 0);
     this.kernel.call({ op: 'fd-setfl', fd, flags });
@@ -372,10 +374,8 @@ export class WasiFds {
     if (e.type === 'kernel') {
       e.nonblock = nonblock;
       e.append = append;
-      if (this.shared) {
-        this.publishFlags(fd, e);
-        this.bump(fd);
-      }
+      this.publishFlags(fd, e);
+      this.bump(fd);
     } else if (e.type === 'file') {
       e.file.append = append;
       e.file.nonblock = nonblock;
@@ -431,7 +431,7 @@ export class WasiFds {
 
   adopt(fd: number, kind: KernelFdKind, nonblock: boolean, dgram = false): void {
     this.table.set(fd, { type: 'kernel', kind, dgram, nonblock, append: false });
-    if (this.shared && nonblock) this.publishFlags(fd, { nonblock, append: false });
+    if (nonblock) this.publishFlags(fd, { nonblock, append: false });
     this.bump(fd);
   }
 
@@ -1165,7 +1165,7 @@ export class WasiFds {
 
   openDirectory(path: string, st: SyncFsBridgeStat, pathOnly = false): number {
     const real = st.plainDir ? path : physical(this.fs, path, true);
-    const id = !this.fs.owners && st.ino !== undefined ? `${st.dev ?? 0}:${st.ino}` : undefined;
+    const id = !this.fs.owners && heldDirectoryPath(real) ? directoryId(st) : undefined;
     const e: Extract<WasiEntry, { type: 'dir' }> = {
       type: 'dir',
       path: real,
@@ -1412,7 +1412,8 @@ export class WasiFds {
   ): number {
     const { readable, writable } = openAccess(existing, oflags, rights);
     const append = (fdflags & FDFLAGS.APPEND) !== 0;
-    const flags = fileFlags(readable, writable, append);
+    const nonblock = (fdflags & FDFLAGS.NONBLOCK) !== 0;
+    const flags = fileFlags(readable, writable, append) | (nonblock ? O_NONBLOCK : 0);
 
     const made = created || (!existing && this.createNew(path, oflags, mode));
 
@@ -1426,8 +1427,8 @@ export class WasiFds {
     if (truncate || made) {
       (this.fs as { touched?(path?: string, ino?: number): void }).touched?.(path, ino);
     }
-    this.table.set(fd, { type: 'kernel', kind: 'file', nonblock: false, append, path, ino });
-    if (append) this.publishFlags(fd, { nonblock: false, append });
+    this.table.set(fd, { type: 'kernel', kind: 'file', nonblock, append, path, ino });
+    if (nonblock || append) this.publishFlags(fd, { nonblock, append });
     this.bump(fd);
     return fd;
   }
@@ -1635,7 +1636,7 @@ function promoteRequest(fd: number, f: LocalFile): Extract<WasmSyscall, { op: 'f
     op: 'fd-promote',
     fd,
     path: f.path,
-    flags: fileFlags(f.readable, f.writable, f.append),
+    flags: fileFlags(f.readable, f.writable, f.append) | (f.nonblock ? O_NONBLOCK : 0),
     position: f.offset,
     ...(orphan ? { orphan: true, contents: f.buffer.contents() } : {}),
     ...(!orphan && f.buffer.pin !== undefined

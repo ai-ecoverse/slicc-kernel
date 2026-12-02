@@ -148,7 +148,7 @@ test("an 'always' answer records Stdin none: the rule runs the command with no i
   assert.deepEqual(await run('sudo printf %s recorded'), { asked: 1, status: 0, out: 'recorded' });
   assert.equal(
     await rules(),
-    'NOPASSWD cone (root) Cwd /home/cone Stdin none Cmnd /usr/bin/printf %s recorded\n'
+    `NOPASSWD cone (root) Cwd /home/cone Stdin none ChainSha256 ${asked[0].chainSha256} Sha256 none Cmnd /usr/bin/printf %s recorded\n`
   );
   answer = 'deny';
   assert.deepEqual(await run('sudo printf %s recorded'), { asked: 0, status: 0, out: 'recorded' });
@@ -177,7 +177,7 @@ test("an 'always' answer records Stdin none: the rule runs the command with no i
   assert.equal(asked.length, n + 1);
   assert.match(
     await rules(),
-    /^NOPASSWD cone \(root\) Cwd \/home\/cone Stdin none Cmnd \/usr\/bin\/printf %s at-tty$/m
+    /^NOPASSWD cone \(root\) Cwd \/home\/cone Stdin none ChainSha256 [0-9a-f]{64} Sha256 none Cmnd \/usr\/bin\/printf %s at-tty$/m
   );
   answer = 'deny';
   assert.equal((await run('sudo printf %s at-tty')).asked, 0);

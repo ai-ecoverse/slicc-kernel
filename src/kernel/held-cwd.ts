@@ -134,8 +134,8 @@ export class CwdTable {
     for (const slot of slots) Atomics.add(this.view, slot, 1);
   }
 
-  directoryPaths(): string[] {
-    return this.directories.paths();
+  heldPaths(root: string): string[] {
+    return [...new Set([...this.directories.paths(root), ...this.slots.paths(root)])];
   }
 
   trackDirectory(
@@ -168,15 +168,15 @@ export class CwdTable {
   removed(path: string, st: FsStat): void {
     const id = `${st.dev ?? 0}:${st.ino}`;
     const saved = { ...st, nlink: 0 };
-    for (const m of this.directories.under(path)) {
-      if (m.dir !== path || this.identities.get(m) !== id) continue;
+    for (const m of this.directories.at(path)) {
+      if (this.identities.get(m) !== id) continue;
       this.snapshots.get(m)?.(saved);
       m.detached = true;
       this.directories.delete(path, m);
     }
-    for (const slot of this.slots.under(path)) {
+    for (const slot of this.slots.at(path)) {
       const h = this.held.get(slot)!;
-      if (h.path !== path || h.ino !== id) continue;
+      if (h.ino !== id) continue;
       h.stat = saved;
       h.dead = true;
       this.slots.delete(path, slot);
@@ -230,7 +230,7 @@ export class CwdTable {
       if (this.held.get(slot) !== held) throw fsError('EAGAIN', 'working directory changed');
       if (gen !== Atomics.load(this.view, slot)) continue;
       if (ino === null || (held.ino !== undefined && ino !== held.ino))
-        throw fsError('EAGAIN', 'working directory changed');
+        throw fsError('ENOENT', held.path);
       held.verified = gen;
       return { gen, alive: true, path: held.path };
     }

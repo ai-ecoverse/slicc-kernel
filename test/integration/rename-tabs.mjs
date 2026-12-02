@@ -2,6 +2,13 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 export const PEER_WORKER = '/rename/peer-worker.js';
 
+export const RMTREE = [
+  'mkdir -p /node_modules/rmtree',
+  `echo '{"name":"rmtree","slicc":{"commands":{"rmtree":{"abi":"js","module":"main.mjs"}}}}' > /node_modules/rmtree/package.json`,
+  `echo 'export default async function main(ctx) { await ctx.fs.rm(ctx.argv[1], { recursive: true }); return 0; }' > /node_modules/rmtree/main.mjs`,
+  'echo installed',
+].join('\n');
+
 export const sh = (tab, script, name = 'kernel') =>
   tab.evaluate((s, n) => window[n].run(['bash', '-c', s], { cwd: '/' }), script, name);
 

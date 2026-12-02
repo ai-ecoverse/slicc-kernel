@@ -77,6 +77,46 @@ for (const engine of ['glue', 'kernel']) {
   });
 }
 
+for (const engine of ['glue', 'kernel']) {
+  test(`an Emscripten write-open of the sudo script fd reports permission denied (${engine})`, async (t) => {
+    const kernel = await boot(t, undefined, {}, engine);
+    await kernel.writeFile(path, '#!/bin/bash\nif : > "$0"; then exit 2; fi\necho unchanged\n', {
+      mode: 0o755,
+    });
+    const ran = await kernel.run(['sudo', '-u', 'cone', path], asCone);
+    assert.equal(ran.status, 0, ran.stderr);
+    assert.equal(ran.stdout, 'unchanged\n');
+    assert.match(ran.stderr, /\/dev\/fd\/\d+: Permission denied/);
+  });
+}
+
+test('JS cannot reopen an unlinked read-only file for write through its fd', async (t) => {
+  const kernel = await boot(t);
+  const pkg = '/node_modules/unlinked';
+  await kernel.writeFile(
+    `${pkg}/package.json`,
+    JSON.stringify({ slicc: { commands: { unlinked: { abi: 'js', module: 'probe.mjs' } } } })
+  );
+  await kernel.writeFile(
+    `${pkg}/probe.mjs`,
+    `export default async function main(ctx) {
+    await ctx.fs.writeFile('sample', 'data');
+    const held = await ctx.open('sample', {read:true});
+    try {
+      await ctx.fs.unlink('sample');
+      try { const f = await ctx.open('/dev/fd/' + held.fd, {write:true}); await f.close(); }
+      catch (err) { await ctx.write(1, err.code + ' '); }
+      await ctx.write(1, new TextDecoder().decode(await held.read(0,4)));
+    } finally { await held.close(); }
+  }`
+  );
+  assert.deepEqual(await kernel.run(['unlinked'], asCone), {
+    status: 0,
+    stdout: 'EACCES data',
+    stderr: '',
+  });
+});
+
 test('a JS interpreter gets separate cursors from async and sync opens of its approved input', async (t) => {
   const kernel = await boot(t);
   const pkg = '/node_modules/reread';
