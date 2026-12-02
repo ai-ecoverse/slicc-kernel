@@ -1916,7 +1916,7 @@ export class WasmProcess {
     const tty =
       name === undefined ? this.controllingTerminal() : this.options.jobs?.terminalNamed(name);
     if (!tty) throw new KernelError('ENXIO');
-    ttyOpenable(this.guarded(), tty, openAccess(flags));
+    if (name !== undefined) ttyOpenable(this.guarded(), tty, openAccess(flags));
     const file = tty.file();
     return this.fds.installOpened(this.options.outputFilter?.(file) ?? file, flags);
   }

@@ -305,11 +305,11 @@ test('a group-write-only pty descriptor cannot become a non-root controlling ter
   assert.equal(r.status, 0, r.stderr);
 });
 
-test('opening /dev/tty checks the controlling inode with the current credentials', async () => {
+test('opening an acquired /dev/tty after a credential change is distinct from opening its slave by name', async () => {
   await installPtyProbe(
     'pty-ctty-mode',
     withUnownedPty(
-      `const fd=call({op:'pty-slave-open',n,flags:1,noctty:true});try{call({op:'pty-ctty',fd});drop();const w=call({op:'fd-open-tty',flags:1});call({op:'fd-close',fd:w});return denied('EACCES',()=>call({op:'fd-open-tty',flags:2})) ? 0 : 1;}finally{call({op:'fd-close',fd});}`
+      `const fd=call({op:'pty-slave-open',n,flags:1,noctty:true});try{call({op:'pty-ctty',fd});drop();for(const flags of [0,1,2]){const tty=call({op:'fd-open-tty',flags});call({op:'fd-close',fd:tty});}return denied('EACCES',()=>call({op:'pty-slave-open',n,flags:2,noctty:true})) ? 0 : 1;}finally{call({op:'fd-close',fd});}`
     )
   );
   const r = await kernel.run(['pty-ctty-mode']);
