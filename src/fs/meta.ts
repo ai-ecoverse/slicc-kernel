@@ -27,6 +27,8 @@ export interface MetaEntry {
     at: number;
     replace?: true;
     privateCopy?: true;
+    sourceCleanup?: number;
+    physicalSource?: string;
     emptyBackup?: string;
     cleanupOnly?: true;
     lock?: string;
