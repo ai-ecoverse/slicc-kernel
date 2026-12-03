@@ -1938,6 +1938,18 @@ Broken configuration is the code without one fix:
 
 A new leader can also serve one ask twice, as posted and as re-sent by `reassert`, when the first copy reaches it after `lead()`. That is no bug: both copies wait for one lock for one owner, and a drop wakes every `FlockTable.wait` on the file in the microtasks after it, before the leader reads another message, so both answer alike. The model has the wake run before the leader's next step; without that it finds a false trace, in which a copy still waits after the other was granted.
 
+#### RenameJournal
+
+A copy-fallback rename of one file on a private root (no peer transport), with the kernel stopping at any step and `reconcile()` replaying the journal at the next boot. It covers `privateCopy`, `commitPrivateCopy`, `releaseSource` and `cleanSource` in `src/fs/opfs.ts`, the checks of `src/fs/rename-cleanup.ts` and the admission of `src/fs/private-rename.ts`, with I/O failures at each step, a write session on the file, and programs that write or remove either name. `RenameJournal.cfg` checks `Agree`: once nothing is in flight, each name holds what the calls that returned say. It also checks `NoLiveRemoval`: cleanup removes only the copy's source. Identity is taken to be by path everywhere, as Chrome's `getUniqueId()` and `remove()` are. Every kernel on the root is assumed to run this protocol. Directories, the coordinated copy with peers, the staged swap and legacy records are not modelled. Each Broken configuration is the code without one fix:
+
+| configuration | breaks | the trace |
+| --- | --- | --- |
+| `BrokenDrain` | `NoLiveRemoval` | A write session on the source is open when the copy starts. Without the drain (#2125), it closes after cleanup checked the source against the manifest, and cleanup removes the source together with the write. |
+| `BrokenCleanupPhase` | `Agree` | The source's removal after the commit fails, and the rename reports the error with its copy intent still live (before #2153). A program writes the old name. The next boot copies the old name over the destination again. |
+| `BrokenStamp` | `NoLiveRemoval` | With `Leftover`: the cleanup-only write fails after the commit, and a call drops the reservation. A program writes the old name. At the next boot, cleanup removes whatever is at the name, the write included (before the manifest stamps). |
+| `BrokenSerialize` | `NoLiveRemoval` | A deferred replay is nudged, and its cleanup overlaps a conflicting call's retry (before #2253). Both pass every check. The first removes the source and drops the reservation, a program creates the old name, and the second removes that new file. |
+| `BrokenLeftover` | `Agree` | Main, with failures that leave a copy record without a cleanup phase live in a running kernel: the undo's retire, the commit or the release write fails, or a replay's copy is deferred. Nothing reserves the destination, so a write to it returns. The next replay copies the source over the destination and undoes that write, or rolls the failed rename forward over the target. This is open; recovery of uncommitted copies is being redone in #2322. `RenameJournalLeftover.cfg` shows that even then cleanup removes nothing live. |
+
 ### CI and releases
 
 `.github/workflows/ci.yml` is the whole CI and release: one caller of [slicc-shared-web's pipeline](https://github.com/ai-ecoverse/slicc-shared-web#pipeline), pinned to the release of the `@ai-ecoverse/slicc-shared-web` devDependency, so the workflow and the harness the tests use move together. `test/integration/workflows.test.mjs` holds it to that.
