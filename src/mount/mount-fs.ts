@@ -1731,8 +1731,11 @@ class MountFs implements KernelFs {
     const parent = parentOf(rel);
     const last = this.checkedPrefixes.get(caller);
     const next =
-      last?.mount === mount && last.dev === mount.dev && last.path === parentOf(parent)
-        ? [parent]
+      last?.mount === mount &&
+      last.dev === mount.dev &&
+      last.path !== parent &&
+      last.path === parentOf(parent)
+        ? [last.path, parent]
         : chain(parent);
     for (const at of next) {
       const attr = (await mount.conn.call({ op: 'getattr', path: at })) as DriverAttr;
@@ -1746,10 +1749,11 @@ class MountFs implements KernelFs {
       if (st.readonly && at === parent) throw errnoError('EROFS', path);
       const perm = permOf(st);
       if (
-        (perm.uid !== 0 && perm.uid !== caller.cred.euid) ||
-        st.mode & 0o002 ||
-        (st.mode & 0o020 && !(await caller.privateGroup(perm.gid))) ||
-        !permits(caller.cred, perm, at === parent ? W_OK | X_OK : X_OK)
+        !permits(caller.cred, perm, at === parent ? W_OK | X_OK : X_OK) ||
+        (at !== parent &&
+          ((perm.uid !== 0 && perm.uid !== caller.cred.euid) ||
+            st.mode & 0o002 ||
+            (st.mode & 0o020 && !(await caller.privateGroup(perm.gid)))))
       )
         throw errnoError('EACCES', path);
     }

@@ -591,6 +591,9 @@ test('legacy driver mkdir is allowed in private directory trees but not across a
     ['/shared', 0o777],
     ['/shared/private', 0o700],
     ['/foreign', 0o755],
+    ['/foreign/sub', 0o755],
+    ['/primary/sub', 0o755],
+    ['/supplementary/sub', 0o755],
   ]);
   const calls = [];
   const target = '/home/pub/dir';
@@ -601,7 +604,7 @@ test('legacy driver mkdir is allowed in private directory trees but not across a
         kind: 'directory',
         size: 0,
         mtime: 0,
-        uid: p === '/foreign' ? uid + 1 : uid,
+        uid: p === '/' ? 0 : p === '/foreign' ? uid + 1 : uid,
         gid: p === '/primary' ? alice : p === '/supplementary' ? shared : uid,
         mode: nodes.get(p),
       };
@@ -620,17 +623,27 @@ test('legacy driver mkdir is allowed in private directory trees but not across a
   );
   for (const [user, rel, want] of [
     ['bob', '/private/a/b', 'ok'],
-    ['root', '/foreign/new', 'EACCES'],
+    ['root', '/foreign/new', 'ok'],
+    ['root', '/foreign/sub/new', 'EACCES'],
     ['bob', '/group/new', 'ok'],
-    ['bob', '/primary/new', 'EACCES'],
-    ['bob', '/supplementary/new', 'EACCES'],
+    ['bob', '/primary/new', 'ok'],
+    ['bob', '/primary/sub/new', 'EACCES'],
+    ['bob', '/supplementary/new', 'ok'],
+    ['bob', '/supplementary/sub/new', 'EACCES'],
     ['bob', '/shared/private/new', 'EACCES'],
     ['bob', '/shared/private', 'ok'],
   ]) {
     const path = target + rel;
     assert.equal(await js(user, ['mkdir-p'], path), rows(['mkdir-p'], [path], want));
   }
-  assert.deepEqual(calls, ['/private/a', '/private/a/b', '/group/new']);
+  assert.deepEqual(calls, [
+    '/private/a',
+    '/private/a/b',
+    '/foreign/new',
+    '/group/new',
+    '/primary/new',
+    '/supplementary/new',
+  ]);
 });
 
 test('report-mode path checks emit one denial per guest operation (#2286)', async (t) => {
