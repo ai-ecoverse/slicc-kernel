@@ -9,6 +9,8 @@ export interface MetaEntry {
   mtimeMs?: number;
   mtimeFor?: number;
   timesAt?: number;
+  directoryClock?: number;
+  clockBasis?: [number, number];
   ctimeAt?: number;
   mtimeAt?: number;
   timesBy?: string;
@@ -73,7 +75,22 @@ export type GuardedMove = (
   guard: MetaMoveGuard
 ) => Promise<boolean>;
 
+export function directoryOrder(entry: MetaEntry | undefined, field: 'mtimeAt' | 'ctimeAt'): number {
+  const recorded = entry?.[field];
+  const wall = entry?.timesAt ?? -1;
+  const basis = entry?.clockBasis;
+  const legacy =
+    wall * 1000 + (basis && basis[1] === entry?.ctimeAt ? basis[1] - basis[0] * 1000 : 0);
+  if (entry?.ctimeAt !== undefined && legacy <= entry.ctimeAt) return recorded ?? -1;
+  return Math.max(recorded ?? -1, legacy);
+}
+
 export interface MetaStore {
+  withDirectoryOrder?<T>(
+    ms: number,
+    paths: readonly string[],
+    apply: (order: number) => T | Promise<T>
+  ): Promise<T>;
   get(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
   fresh?(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
   recoveryRead?(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
@@ -235,9 +252,12 @@ function checkAncestor(
 
 function settle<T>(transaction: IDBTransaction, value: () => T): Promise<T> {
   return new Promise((resolve, reject) => {
-    transaction.oncomplete = () => resolve(value());
-    transaction.onabort = () =>
-      reject(transaction.error ?? new Error('metadata transaction aborted'));
+    transaction.addEventListener('complete', () => resolve(value()), { once: true });
+    transaction.addEventListener(
+      'abort',
+      () => reject(transaction.error ?? new Error('metadata transaction aborted')),
+      { once: true }
+    );
   });
 }
 
@@ -333,7 +353,44 @@ export class IndexedDbMeta implements MetaStore {
     return { ...this.counted };
   }
 
+  private directoryWrite?: [IDBTransaction, IDBObjectStore];
+
+  async withDirectoryOrder<T>(
+    ms: number,
+    paths: readonly string[],
+    apply: (order: number) => T | Promise<T>
+  ): Promise<T> {
+    this.settleRemoves();
+    const write = this.transaction('readwrite');
+    const [transaction, store] = write;
+    const root = store.get('/');
+    const prior = [...new Set(paths)].filter((p) => p !== '/').map((p) => store.get(p));
+    const applied = Promise.withResolvers<T>();
+    (prior.at(-1) ?? root).onsuccess = () => {
+      let order = Math.max(ms * 1000, (root.result?.directoryClock ?? -1) + 1);
+      for (const request of [root, ...prior])
+        order = Math.max(
+          order,
+          directoryOrder(request.result, 'mtimeAt') + 1,
+          directoryOrder(request.result, 'ctimeAt') + 1
+        );
+      store.put({ ...root.result, path: '/', directoryClock: order });
+      this.directoryWrite = write;
+      try {
+        applied.resolve(apply(order));
+      } catch (error) {
+        applied.reject(error);
+        transaction.abort();
+      } finally {
+        this.directoryWrite = undefined;
+      }
+    };
+    const [, value] = await Promise.all([settle(transaction, () => undefined), applied.promise]);
+    return value;
+  }
+
   private transaction(mode: IDBTransactionMode): [IDBTransaction, IDBObjectStore] {
+    if (mode === 'readwrite' && this.directoryWrite) return this.directoryWrite;
     if (mode === 'readonly') this.counted.reads++;
     else this.counted.writes++;
     const transaction = this.db.transaction(META_STORE, mode);
