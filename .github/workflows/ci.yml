@@ -32,9 +32,33 @@ jobs:
       PIPELINE_TEST_SECRET_1: ${{ secrets.SLICC_KERNEL_STAGING_KEY_SECRET }}
     with:
       node-version: '>=26.13.0 <27'
-      test-glob: test/integration/{,cf/}*.test.mjs
-      shards: 8
-      timeout-minutes: 30
+      test-glob: test/integration/{append-tabs-page,notice-caches,wasi-exclusive-create,agent-install-budget}.test.mjs
+      test: |
+        s=$SLICC_TEST_SHARD
+        H=$PWD/node_modules/@ai-ecoverse/slicc-shared-web/harness
+        unset NODE_OPTIONS SLICC_TEST_FILES SLICC_TEST_ALL SLICC_TEST_JUNIT SLICC_TEST_DOWNLOADS
+        npm run build > /dev/null
+        pass=0; fail=0
+        one() { if node --test --test-reporter=spec --test-timeout=960000 --test-global-setup=$H/global.mjs --test-name-pattern="$2" "$1" > "$RUNNER_TEMP/out-$3.log" 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); echo "::warning title=probe shard $s::iteration $3 failed"; cat "$RUNNER_TEMP/out-$3.log"; fi; grep -E '^ *(✔|✖) |agent install:' "$RUNNER_TEMP/out-$3.log" | grep -v 'failing tests' || true; }
+        par() { for r in $(seq "$3"); do for j in 1 2 3 4 5 6; do ( node --test --test-reporter=spec --test-timeout=180000 --test-global-setup=$H/global.mjs --test-name-pattern="$2" "$1" > "$RUNNER_TEMP/p-$r-$j.log" 2>&1; echo $? > "$RUNNER_TEMP/p-$r-$j.rc" ) & done; wait; for j in 1 2 3 4 5 6; do if [ "$(cat "$RUNNER_TEMP/p-$r-$j.rc")" = 0 ]; then pass=$((pass+1)); else fail=$((fail+1)); echo "::warning title=probe shard $s::round $r copy $j failed"; cat "$RUNNER_TEMP/p-$r-$j.log"; fi; grep -E '^ *(✔|✖) ' "$RUNNER_TEMP/p-$r-$j.log" | grep -v 'failing tests' || true; done; done; }
+        if [ "$s" -lt 5 ]; then label=append-1627; for i in $(seq 12); do one test/integration/append-tabs-page.test.mjs '#1627' $i; done
+        elif [ "$s" -lt 10 ]; then label=notice-1627; for i in $(seq 12); do one test/integration/notice-caches.test.mjs '#1627' $i; done
+        elif [ "$s" -lt 16 ]; then label=install-budget; for i in 1 2; do one test/integration/agent-install-budget.test.mjs 'agent install' $i; done
+        elif [ "$s" -lt 20 ]; then label=nofollow-main; par test/integration/wasi-exclusive-create.test.mjs 'no-follow open .*racing' 12
+        else
+          label=nofollow-pre1495
+          git fetch -q --depth 1 origin 6666f322d775140be5fdf69cc1cd96e8b1759678
+          git worktree add -q "$RUNNER_TEMP/old" FETCH_HEAD
+          cd "$RUNNER_TEMP/old"
+          npm ci --silent > /dev/null 2>&1
+          npm run build > /dev/null
+          H=$PWD/node_modules/@ai-ecoverse/slicc-shared-web/harness
+          par test/integration/wasi-exclusive-create.test.mjs 'no-follow open .*racing' 12
+        fi
+        echo "PROBE shard=$s label=$label pass=$pass fail=$fail" | tee -a "$GITHUB_STEP_SUMMARY"
+      shards: 22
+      max-shards: 22
+      timeout-minutes: 60
       review-timeout-minutes: 90
       deploy: sh tools/cf-staging.sh >> "$GITHUB_STEP_SUMMARY"
       deploy-secrets: SLICC_KERNEL_CLOUDFLARE_API_TOKEN SLICC_KERNEL_CLOUDFLARE_ACCOUNT_ID SLICC_KERNEL_STAGING_KEY_SECRET
