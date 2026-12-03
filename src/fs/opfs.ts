@@ -2405,7 +2405,16 @@ export class OpfsFs implements KernelFs {
       const owned = lock ? { lock } : {};
       hooks.notify?.();
       const first = copying
-        ? await this.intend({ from: source.path, to: staged, root, ...owned })
+        ? await this.intend({
+            from: source.path,
+            to: staged,
+            root,
+            ...(swap &&
+              movable(source.handle as Handle) && {
+                nativeSource: await cleanupId(source.handle as Handle),
+              }),
+            ...owned,
+          })
         : undefined;
       const second =
         copying && swap
@@ -3763,7 +3772,14 @@ export class OpfsFs implements KernelFs {
 
   private async precommitCopy(intent: string, rename: RenameRecord) {
     const { from, to, root } = rename;
-    const left = await this.real(from);
+    const physical = await this.swapEntry(from),
+      left = physical !== undefined;
+    if (
+      physical &&
+      rename.nativeSource !== undefined &&
+      (await cleanupId(physical)) !== rename.nativeSource
+    )
+      throw fsError('EBUSY', from);
     await this.meta.remove([manifestRoot(intent)]);
     const copies = new Copies(this.meta, intent);
     if (left) {
@@ -3904,6 +3920,56 @@ export class OpfsFs implements KernelFs {
     return replaceId;
   }
 
+  private async commitNativeStage(intent: string, rename: RenameRecord): Promise<void> {
+    const { from, to, nativeSource, root } = rename;
+    const dir = await directoryAt(this.root, to);
+    if (
+      !root ||
+      !dir ||
+      nativeSource === undefined ||
+      (await cleanupId(dir)) !== nativeSource ||
+      (await this.swapEntry(from))
+    )
+      throw fsError('EBUSY', from);
+    const lookup = (
+      this.root as FileSystemDirectoryHandle & { directoryIdAt?(path: string): string | undefined }
+    ).directoryIdAt;
+    const approved = ([entry, mark]: readonly (MetaEntry | undefined)[]) =>
+      entry?.rename?.at === rename.at &&
+      entry.rename.from === from &&
+      entry.rename.to === to &&
+      entry.rename.nativeSource === nativeSource &&
+      entry.rename.sourceCleanup === undefined &&
+      !mark?.copyCommit &&
+      (mark?.ino ?? inodeOf(from)) === root.ino;
+    const carry: MetaMoveRoot = (m) => ({ ...occupied(m), ...root, path: to });
+    const between = [intent, from],
+      left = vacatedAt(from);
+    if (lookup && this.meta.moveIfVacant) {
+      const moved = await this.meta.moveIfVacant(from, to, carry, left, {
+        paths: between,
+        accepts: (rows) =>
+          approved(rows) &&
+          lookup.call(this.root, to) === nativeSource &&
+          lookup.call(this.root, from) === undefined,
+      });
+      if (!moved) throw fsError('EBUSY', from);
+    } else {
+      const rows = await (this.meta.fresh ?? this.meta.get).call(this.meta, between);
+      if (
+        !approved(rows) ||
+        (await this.meta.under(to)).length ||
+        !(await stillAt(this.root, to, nativeSource)) ||
+        (await this.swapEntry(from))
+      )
+        throw fsError('EBUSY', from);
+      await this.meta.move(from, to, carry, left);
+    }
+    this.movePending(from, to);
+    await this.retireIntent(intent);
+    this.changed(from, to);
+  }
+
   private async commitCoordinatedReplay(
     intent: string,
     rename: RenameRecord,
@@ -3911,8 +3977,10 @@ export class OpfsFs implements KernelFs {
     copies: Copies
   ) {
     const { from, to, root } = rename;
-    if (!left && (await this.meta.under(from)).some((e) => !e.vacated))
-      throw fsError('EBUSY', from);
+    if (!left) {
+      if (rename.nativeSource !== undefined) return this.commitNativeStage(intent, rename);
+      if ((await this.meta.under(from)).some((e) => !e.vacated)) throw fsError('EBUSY', from);
+    }
     const mark = left ? vacatedAt(from, await copies.manifest?.marker(to)) : undefined;
     if ((await this.meta.under(from)).some((entry) => !entry.vacated)) {
       await this.meta.move(
