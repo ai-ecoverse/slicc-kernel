@@ -26,6 +26,15 @@ export async function storedStamps(
   return found;
 }
 
+function sidecarStamp(row: MetaEntry) {
+  return JSON.stringify(
+    Object.keys(row)
+      .filter((k) => k !== 'replayOwner' && row[k as keyof MetaEntry] !== undefined)
+      .sort()
+      .map((k) => [k, row[k as keyof MetaEntry]])
+  );
+}
+
 export class RenameManifest {
   private readonly meta: MetaStore;
   private readonly intent: string;
@@ -63,6 +72,83 @@ export class RenameManifest {
     if (!found || receipt.replayPath !== path || !row || !this.ownsDirectory(row))
       throw fsError('EBUSY', path);
     return true;
+  }
+
+  async bindRollRoot(to: string, original: boolean, group: string) {
+    const key = targetDirectoryRoot(this.intent);
+    let owns = false,
+      accepted = false,
+      marked = false;
+    let originalSidecar: string | undefined;
+    const edits: MetaUpdate[] = [
+      {
+        path: this.intent,
+        change: (owner) => {
+          owns =
+            owner?.rename?.rollForward === group &&
+            owner.rename.to === to &&
+            owner.rename.sourceCleanup === undefined &&
+            !owner.rename.targetBound;
+          return owner;
+        },
+      },
+      {
+        path: to,
+        change: (old) => {
+          if (
+            !owns ||
+            (old &&
+              (old.link !== undefined ||
+                old.socket ||
+                old.fifo ||
+                old.copyCommit ||
+                old.replayOwner ||
+                (!original && !old.vacated)))
+          )
+            return old;
+          accepted = true;
+          if (original && old) originalSidecar = sidecarStamp(old);
+          return { ...old, path: to, replayOwner: key };
+        },
+      },
+      {
+        path: key,
+        change: (old) =>
+          accepted
+            ? { path: key, replayPath: to, ...(originalSidecar && { originalSidecar }) }
+            : old,
+      },
+      {
+        path: this.intent,
+        change: (owner) => {
+          if (
+            !accepted ||
+            owner?.rename?.rollForward !== group ||
+            owner.rename.to !== to ||
+            owner.rename.sourceCleanup !== undefined
+          )
+            return owner;
+          marked = true;
+          return { ...owner, rename: { ...owner.rename, targetBound: true } };
+        },
+      },
+    ];
+    if (this.meta.updateMany) await this.meta.updateMany(edits);
+    else
+      for (const { path, change } of edits)
+        await (this.meta.updateDurably ?? this.meta.update).call(this.meta, path, change);
+    if (!marked) throw fsError('EBUSY', to);
+  }
+
+  async allowsDirectory(row: MetaEntry) {
+    if (!this.ownsDirectory(row) || row.link !== undefined || row.copyCommit) return false;
+    if (row.vacated || Object.keys(row).every((k) => k === 'path' || k === 'replayOwner'))
+      return true;
+    if (row.path !== this.sharedTarget) return false;
+    const [receipt] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
+      targetDirectoryRoot(this.intent),
+    ]);
+    return receipt?.originalSidecar === sidecarStamp(row);
   }
 
   async clearMarks(): Promise<void> {

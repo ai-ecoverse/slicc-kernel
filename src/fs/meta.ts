@@ -29,6 +29,7 @@ export interface MetaEntry {
   replayDirectory?: string;
   replayOwner?: string;
   replayPath?: string;
+  originalSidecar?: string;
   copyCommit?: { intent: string; to: string; entries: CleanupEntry[]; indexed?: true };
   rename?: {
     from: string;
@@ -37,6 +38,7 @@ export interface MetaEntry {
     replace?: true;
     privateCopy?: true;
     retainedCopy?: true;
+    rollForward?: string;
     replaceId?: string;
     targetBound?: true;
     nativeSource?: string;

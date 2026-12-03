@@ -37,7 +37,9 @@ test('a cold portable replay finishes a tree captured before a writable closed',
   await fs.mkdir('/src');
   await fs.writeFile('/src/f', 'data');
   await fs.chmod('/src/f', 0o640);
-  (await root.getDirectoryHandle('src')).move = undefined;
+  const src = await root.getDirectoryHandle('src');
+  src.move = undefined;
+  (await src.getFileHandle('f')).move = undefined;
   const cold = memoryRoot(),
     records = new MemoryMeta(),
     write = fs.writeCopy;
@@ -81,7 +83,9 @@ test('a joining peer cannot remove the empty scratch directory before the first 
   await mover.mkdir('/src');
   await mover.writeFile('/src/f', 'original');
   await mover.chmod('/src/f', 0o640);
-  (await root.getDirectoryHandle('src')).move = undefined;
+  const src = await root.getDirectoryHandle('src');
+  src.move = undefined;
+  (await src.getFileHandle('f')).move = undefined;
   const exists = mover.handleExists;
   let swept = false;
   let retained = false;
@@ -132,6 +136,7 @@ for (const mode of ['copy', 'replay'])
     await w.write('source');
     await w.close();
     src.move = undefined;
+    f.move = undefined;
     portable(t, root);
     if (mode === 'replay') {
       const path = '/.slicc-renames/' + crypto.randomUUID(),

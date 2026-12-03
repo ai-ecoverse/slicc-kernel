@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { MemoryMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
+import { RenameManifest } from '../../src/fs/rename-manifest.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 
 for (const state of [
@@ -14,7 +15,7 @@ for (const state of [
   'deleted nested',
   'unexpected child',
 ])
-  test('coordinated id-less replay: ' + state, async (t) => {
+  test('previous retained-copy id-less replay: ' + state, async (t) => {
     const root = memoryRoot(),
       meta = new MemoryMeta(),
       channel = crypto.randomUUID(),
@@ -26,14 +27,27 @@ for (const state of [
     await fs.writeFile('/src/n/f', 'all bytes');
     await fs.chmod('/src/n/f', 0o640);
     const src = await root.getDirectoryHandle('src');
-    src.move = undefined;
-    const move = meta.move;
-    const cut = t.mock.method(meta, 'move', async function (from, ...args) {
-      if (from === '/src') throw Object.assign(Error('before metadata move'), { code: 'EIO' });
-      return move.call(this, from, ...args);
-    });
-    await assert.rejects(fs.rename('/src', '/dst'), { code: 'EIO' });
-    cut.mock.restore();
+    const path = '/.slicc-renames/' + crypto.randomUUID();
+    const log = new RenameManifest(meta, path, '/dst'),
+      ino = (await fs.stat('/src')).ino;
+    await meta.update(path, () => ({
+      path,
+      rename: {
+        from: '/src',
+        to: '/dst',
+        root: { ino },
+        retainedCopy: true,
+        at: 1,
+        lock: fs.renameLocks() + crypto.randomUUID(),
+      },
+    }));
+    const originalTarget = await root.getDirectoryHandle('dst', { create: true });
+    await log.bindDirectory('', originalTarget, true);
+    const sub = await originalTarget.getDirectoryHandle('n', { create: true });
+    await log.bindDirectory('/n', sub, true);
+    const writer = await (await sub.getFileHandle('f', { create: true })).createWritable();
+    await writer.write('all bytes');
+    await writer.close();
     const [intent] = await meta.under('/.slicc-renames');
     assert.ok(intent.rename);
     assert.equal(
@@ -63,6 +77,7 @@ for (const state of [
     if (state === 'owned') {
       assert.deepEqual(await meta.under(intent.path), []);
       assert.equal(await again.readFile('/dst/n/f'), 'all bytes');
+      assert.equal((await again.stat('/dst')).ino, ino);
       assert.equal((await again.stat('/dst/n/f')).mode & 0o777, 0o640);
       assert.equal(await again.exists('/src'), false);
       assert.ok((await meta.under('/dst')).every((r) => r.replayOwner === undefined));
