@@ -18,6 +18,11 @@ export interface MkdirGuard {
   privateGroup(gid: number): Promise<boolean>;
 }
 
+export interface CreateTarget {
+  path: string;
+  createIn: Required<CheckedParent>;
+}
+
 export interface CheckedParent {
   parent: object;
   checkedAs?: MkdirGuard | 'report';

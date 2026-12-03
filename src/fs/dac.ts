@@ -17,6 +17,7 @@ import {
 } from './access.ts';
 import { chain, inGroup } from './owners.ts';
 import {
+  type CreateTarget,
   directoryRef,
   type FsStat,
   fsError,
@@ -372,36 +373,40 @@ function mkdirGuard({ dac, cred }: Guard): MkdirGuard | 'report' {
   };
 }
 
-async function mkdirTarget(
+async function creationTarget(
   g: Guard,
   fs: KernelFs,
   path: string,
   dir: Walked,
   checkedAs: MkdirGuard | 'report',
-  exclusive = false
-) {
+  exclusiveOp?: 'mkdir' | 'open' | 'create' | 'mkfifo'
+): Promise<CreateTarget> {
   const parent = await g.fs.stat(dir.path);
   if (!parent.isDirectory) throw fsError('ENOTDIR', dir.path);
   const perm = permOf(parent);
   const writable = permits(g.cred, perm, W_OK | X_OK);
-  if (exclusive) {
-    if (!permits(g.cred, perm, X_OK)) deny(g, 'mkdir', path);
+  if (exclusiveOp !== undefined) {
+    if (!permits(g.cred, perm, X_OK)) deny(g, exclusiveOp, path);
     if (await lookupEntry(g.fs, entryIn(dir, path), writable && !parent.readonly))
       throw fsError('EEXIST', path);
   }
   if (parent.readonly) throw fsError('EROFS', path);
   await fs.mayChange?.(path, false);
-  if (!writable) deny(g, 'mkdir', path);
+  if (!writable) deny(g, exclusiveOp ?? 'mkdir', path);
   const ref = parent[directoryRef];
   if (!ref) throw fsError(ref === null ? 'ENOENT' : 'ENOTSUP', path);
-  return { path: entryIn(dir, path), mkdirIn: { parent: ref, checkedAs } };
+  return { path: entryIn(dir, path), createIn: { parent: ref, checkedAs } };
 }
 
-export async function exclusiveMkdirTarget(g: Guard, path: string) {
-  await fence(g, 'mkdir', path);
+export async function exclusiveEntryTarget(
+  g: Guard,
+  op: 'mkdir' | 'open' | 'create' | 'mkfifo',
+  path: string
+): Promise<CreateTarget> {
+  await fence(g, op, path);
   const dir = await parentAccess(g, parentOf(path), false, 0);
-  if (dir.denied !== undefined) deny(g, 'mkdir', dir.link ? dir.denied : path);
-  return mkdirTarget(g, g.fs, path, dir, mkdirGuard(g), true);
+  if (dir.denied !== undefined) deny(g, op, dir.link ? dir.denied : path);
+  return creationTarget(g, g.fs, path, dir, mkdirGuard(g), op);
 }
 
 async function makeDirectory(
@@ -414,9 +419,9 @@ async function makeDirectory(
 ): Promise<void> {
   const dir = await need(g, 'mkdir', parentOf(path), X_OK, DIR);
   await fence(g, 'mkdir', path);
-  const target = await mkdirTarget(g, fs, path, dir, checkedAs);
+  const target = await creationTarget(g, fs, path, dir, checkedAs);
   const mode = owner && !leaf ? { ...owner, mode: owner.parents } : owner;
-  await fs.mkdir(target.path, { ...target.mkdirIn, ...(mode && { owner: mode }) });
+  await fs.mkdir(target.path, { ...target.createIn, ...(mode && { owner: mode }) });
 }
 
 export async function mkdirParents(

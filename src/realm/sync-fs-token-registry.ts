@@ -1,12 +1,12 @@
 import type { Created, Dac } from '../fs/dac.ts';
-import type { KernelFs, LinkSource, MkdirOptions } from '../fs/types.ts';
+import type { CreateTarget, KernelFs, LinkSource } from '../fs/types.ts';
 import type { KeptFile, Replacements } from '../fs/unlinked.ts';
 import type { Cred } from '../kernel/cred.ts';
 
 export interface SyncFsTokenEntry {
   fs: KernelFs;
   linkSource?: LinkSource;
-  mkdirIn?: Required<Pick<MkdirOptions, 'parent' | 'checkedAs'>>;
+  createIn?: CreateTarget['createIn'];
   noLinks?: KernelFs;
   cwd: string;
   directoryPath?(fd: number, id: string): Promise<string>;

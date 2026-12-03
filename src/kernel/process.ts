@@ -4,10 +4,10 @@ import {
   type Created,
   type Dac,
   deny,
+  exclusiveEntryTarget,
   type Guard,
   heldChmodMode,
   heldRetimable,
-  inParent,
   openable,
   operationGuard,
   searchable,
@@ -18,7 +18,7 @@ import { type DetachedInode, reopenAccess } from '../fs/detached-inode.ts';
 import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import { storedSize } from '../fs/limits.ts';
 import { chownAs } from '../fs/owners.ts';
-import type { FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
+import type { CreateTarget, FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
 import { joinName } from '../fs/walk.ts';
 import type { AtRoot } from '../mount/mount-fs.ts';
@@ -1841,19 +1841,19 @@ export class WasmProcess {
     const alias = await this.openAlias(req, guard);
     if (alias !== undefined) return alias;
     await this.protectOpen(req);
-    await this.mayOpen(req, guard);
+    const checked = await this.mayOpen(req, guard);
     if (req.fifo && !req.exclusive && !(req.flags & O_PATH)) {
       const opened = await this.openFifo(req, cancelled);
       if (opened !== undefined) return opened;
     }
-    const marked = await this.markedPath(req);
+    const marked = await this.markedPath(req, checked?.path);
     await this.sourceOpen(marked === undefined ? req : { ...req, path: marked });
     const fs = marked === undefined ? this.options.fs : (this.options.noLinks as KernelFs);
     const fd = this.fds.install(heldFile(), 3);
     try {
       const nodes = this.nodes;
       const gen = this.replacements?.generation() ?? 0;
-      const path = await this.openPath(req, marked);
+      const path = checked?.path ?? (await this.openPath(req, marked));
       if (inProc(path)) {
         this.fds.installAt(fd, await this.procFile(req, path));
         return fd;
@@ -1862,9 +1862,12 @@ export class WasmProcess {
       const open = { ...req, path };
       const plain = this.plainMode(req.mode);
       if (req.exclusive) {
-        await nodes.createExclusive(path, this.newOwner(req.mode));
+        await nodes.createExclusive(path, this.newOwner(req.mode), checked?.createIn);
         if (plain !== undefined) await fs.chmod?.(path, plain);
-        this.fds.installAt(fd, this.openVfsFile(open, undefined, fs));
+        this.fds.installAt(
+          fd,
+          this.openVfsFile({ ...open, create: false, truncate: false }, undefined, fs)
+        );
       } else if (req.create) {
         await nodes.onEntry(path, async () => {
           const marks = this.options.owners || plain !== undefined;
@@ -1984,14 +1987,15 @@ export class WasmProcess {
   }
 
   private async markedPath(
-    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    checked?: string
   ): Promise<string | undefined> {
     const { guard, noLinks } = this.options;
     const inherited = req.orphan || req.contents !== undefined || req.handle !== undefined;
     if (guard?.links === undefined || !noLinks || inherited || req.pin !== undefined)
       return undefined;
     const follow = !req.exclusive && req.nofollow !== true;
-    return (await walk(guard.fs, this.cred, req.path, follow, guard.links)).path;
+    return checked ?? (await walk(guard.fs, this.cred, req.path, follow, guard.links)).path;
   }
 
   private async openExisting(
@@ -2034,10 +2038,10 @@ export class WasmProcess {
   private async mayOpen(
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     g = this.guarded()
-  ): Promise<void> {
+  ): Promise<CreateTarget | undefined> {
     const { guard } = this.options;
     if (!g || req.orphan || req.handle !== undefined) return;
-    if (req.exclusive) return inParent(g, 'open', req.path, 'exclusive');
+    if (req.exclusive) return exclusiveEntryTarget(g, 'open', req.path);
     if (req.created && guard?.created?.take(req.path)) return;
     const want = openWants(req.flags, req.truncate);
     await openable(g, 'open', req.path, accessBits(want), req.create === true);
