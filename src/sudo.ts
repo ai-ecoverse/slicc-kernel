@@ -144,6 +144,18 @@ function pinned(
   );
 }
 
+function missingEnvPin(rules: Rule[], bound: SudoFiles): string | undefined {
+  const { chainSha256 } = bound;
+  if (!bound.needsEnvChain || !chainSha256 || bound.onceOnlyEnv) return undefined;
+  const otherwiseMatches = rules.some(
+    (rule) =>
+      rule.nopasswd && !rule.chainSha256 && pinned({ ...rule, chainSha256 }, bound.hashes, bound)
+  );
+  return otherwiseMatches
+    ? 'NOPASSWD rule requires ChainSha256 for a writable environment file or missing path'
+    : undefined;
+}
+
 function changedManifests(rules: Rule[], bound: SudoFiles): { changedManifests?: string[] } {
   const changed = new Set<string>();
   for (const { sha256: hashes } of rules) {
@@ -1326,8 +1338,8 @@ export class Sudo {
     const { caller, self, target, parsed } = s;
     const { cred } = caller;
     const args = parsed.command.slice(1);
-    const notAllowed = async () => {
-      decision.reason = 'policy does not permit this command';
+    const notAllowed = async (reason = 'policy does not permit this command') => {
+      decision.reason = reason;
       return failed(
         'EPERM',
         await commandDisplay(
@@ -1392,7 +1404,7 @@ export class Sudo {
       decision.allowed = 'ALLOWED=NOPASSWD';
       return grant();
     }
-    if (matching.length === 0) return notAllowed();
+    if (matching.length === 0) return notAllowed(missingEnvPin(applicable, bound));
     if (
       !bound.writableEnvFacts &&
       !parsed.reset &&
@@ -1403,7 +1415,7 @@ export class Sudo {
       return grant();
     }
     if (parsed.nonInteractive) {
-      decision.reason = 'authentication required';
+      decision.reason = missingEnvPin(applicable, bound) ?? 'authentication required';
       return failed('EPERM', 'sudo: a password is required');
     }
     return this.pendingFor(cred.ruid, async () => {
