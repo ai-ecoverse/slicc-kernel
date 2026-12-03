@@ -232,7 +232,7 @@ export class RangedFile {
 
 export class AsyncRangedFile {
   private readonly pages: Pages;
-  private readonly io: AsyncRangedIo;
+  private io: AsyncRangedIo | undefined;
   private pinned = false;
   private version: string | undefined;
   path: string;
@@ -248,9 +248,17 @@ export class AsyncRangedFile {
     return this.pages.length;
   }
 
+  detach(): void {
+    this.io = undefined;
+    this.pinned = true;
+    this.pages.pin();
+  }
+
   private async fetch(runs: Array<[number, number]>): Promise<void> {
     for (const [start, n] of runs) {
-      this.pages.fill(start, await this.io.pread(this.path, start, n, this.version));
+      if (!this.io) return;
+      const bytes = await this.io.pread(this.path, start, n, this.version);
+      if (this.io) this.pages.fill(start, bytes);
     }
   }
 
@@ -277,9 +285,12 @@ export class AsyncRangedFile {
   async flush(): Promise<void> {
     if (this.pinned || !this.pages.changed) return;
     const plan = this.pages.plan();
-    if (plan.shrink !== undefined) await this.io.truncate(this.path, plan.shrink);
-    for (const run of plan.runs) await this.io.pwrite(this.path, run.offset, run.bytes, true);
-    if (plan.extend !== undefined) await this.io.truncate(this.path, plan.extend);
+    if (plan.shrink !== undefined) await this.io?.truncate(this.path, plan.shrink);
+    for (const run of plan.runs) {
+      if (!this.io) return;
+      await this.io.pwrite(this.path, run.offset, run.bytes, true);
+    }
+    if (plan.extend !== undefined) await this.io?.truncate(this.path, plan.extend);
     this.version = undefined;
     this.pages.flushed();
   }
