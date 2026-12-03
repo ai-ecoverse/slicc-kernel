@@ -383,7 +383,7 @@ async function makeDirectory(
   await fs.mayChange?.(path, false);
   if (!permits(g.cred, permOf(parent), W_OK | X_OK)) deny(g, 'mkdir', path);
   const ref = parent[directoryRef];
-  if (!ref) throw fsError('ENOTSUP', path);
+  if (!ref) throw fsError(ref === null ? 'ENOENT' : 'ENOTSUP', path);
   const mode = owner && !leaf ? { ...owner, mode: owner.parents } : owner;
   await fs.mkdir(entryIn(dir, path), {
     parent: ref,

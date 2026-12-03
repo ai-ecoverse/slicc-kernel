@@ -80,6 +80,15 @@ test('a deep legacy mkdir checks each prefix once, and a separate request checks
   assert.ok(roots > first);
 });
 
+test('mkdir -p recognizes a synthetic command directory but cannot create beneath its missing backing directory', async (t) => {
+  const { kernel, make } = await guest(t);
+  const usr = await kernel.root.getDirectoryHandle('usr', { create: true });
+  await assert.rejects(usr.getDirectoryHandle('bin'), { name: 'NotFoundError' });
+  await make('/usr/bin', 'ok');
+  await make('/usr/bin/not-a-command/leaf', 'ENOENT');
+  await assert.rejects(usr.getDirectoryHandle('bin'), { name: 'NotFoundError' });
+});
+
 test('tmpfs uses checked mkdir even when the containing directory is shared', async (t) => {
   const { kernel, make } = await guest(t);
   await kernel.mount({ type: 'tmpfs', source: 'none', target: '/mnt/v' });

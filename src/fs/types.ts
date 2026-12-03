@@ -26,7 +26,7 @@ export interface MkdirOptions {
 }
 
 export interface FsStat {
-  [directoryRef]?: object;
+  [directoryRef]?: object | null;
   directoryPath?: string;
   isFile: boolean;
   isDirectory: boolean;
