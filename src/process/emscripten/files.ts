@@ -668,7 +668,8 @@ function procListing(
 ): Listing {
   const stats = new Map<string, SyncFsBridgeStat | null>();
   for (const [name, st] of listed) if (name !== 'task') stats.set(name, st);
-  stats.set('fd', { isFile: false, isDirectory: true, size: 0, mode: PROC_FD_DIR_MODE });
+  if (procFdDir(ctx, childPath(path, 'fd')))
+    stats.set('fd', { isFile: false, isDirectory: true, size: 0, mode: PROC_FD_DIR_MODE });
   const sorted = [...stats.keys()].sort();
   return { names: ['.', '..', ...sorted], stats, path };
 }

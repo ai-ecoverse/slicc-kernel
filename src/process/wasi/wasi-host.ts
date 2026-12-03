@@ -1047,7 +1047,7 @@ export class WasiHost {
       const alias = this.fdAlias(path);
       if (alias && !follow) {
         this.fdTarget(alias);
-        return S_IFLNK | 0o777;
+        return S_IFLNK | (alias.stdio ? 0o777 : 0o700);
       }
       if (alias) {
         this.openFd(alias.fd);

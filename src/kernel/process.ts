@@ -255,7 +255,7 @@ export type WasmSyscall = { rootVersion?: number } & (
     }
   | { op: 'fd-renumber'; from: number; to: number; keep?: boolean }
   | { op: 'proc-umask'; mask?: number }
-  | { op: 'proc-prctl'; option: number; arg: number }
+  | { op: 'proc-prctl'; option: number; arg?: number }
   | { op: 'proc-fd-owner' }
   | { op: 'cwd-check' }
   | { op: 'cwd-route' }
@@ -3042,7 +3042,7 @@ export class WasmProcess {
     return { ok: true, kind: 'json', json: await (prepared ? prepared() : this.spawn(req)) };
   }
 
-  private prctl(option: number, arg: number): number {
+  private prctl(option: number, arg?: number): number {
     if (option === PR_GET_DUMPABLE) return Number(this.dumpable);
     if (option !== PR_SET_DUMPABLE || (arg !== 0 && arg !== 1)) throw new KernelError('EINVAL');
     this.dumpable = arg === 1;

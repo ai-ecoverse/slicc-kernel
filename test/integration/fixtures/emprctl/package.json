@@ -1,0 +1,12 @@
+{
+  "name": "emprctl",
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "emprctl": {
+        "glue": "bin/emprctl",
+        "wasm": "bin/emprctl.wasm"
+      }
+    }
+  }
+}

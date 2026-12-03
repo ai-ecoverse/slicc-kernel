@@ -85,6 +85,8 @@ export interface ProcessKernel {
 
   cred(): Cred | number;
 
+  prctl(option: number, arg: number): number;
+
   setcred(change: CredChange): Cred | number;
 
   tcgetpgrp(fd: number): number;
@@ -271,6 +273,24 @@ function anySelect(
 
 const heldCwdOf = (Fs: ProcessFs): string => (Fs.sliccHeldCwd ?? Fs.cwd).call(Fs);
 
+function credOps(
+  call: (req: WasmSyscall, label: string) => SyncFsResult,
+  owner: ProcessKernelDeps['owner']
+): Pick<ProcessKernel, 'cred' | 'prctl' | 'setcred'> {
+  return {
+    cred: () => credOf(call({ op: 'proc-cred' }, 'cred')),
+    prctl: (option, arg) => number(call({ op: 'proc-prctl', option, arg }, 'prctl')),
+    setcred(change) {
+      const cred = credOf(call({ op: 'proc-setcred', change }, 'setcred'));
+      if (typeof cred === 'object' && owner) {
+        owner.uid = cred.euid;
+        owner.gid = cred.egid;
+      }
+      return cred;
+    },
+  };
+}
+
 export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
   const { transport, Fs } = deps;
   if (deps.stdioPromoter) lockPromoters.set(Fs, deps.stdioPromoter);
@@ -419,15 +439,7 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
     setsid: () => number(call({ op: 'proc-setsid' }, 'setsid')),
     getpgid: (pid) => number(call({ op: 'proc-getpgid', pid }, 'getpgid')),
     getsid: (pid) => number(call({ op: 'proc-getsid', pid }, 'getsid')),
-    cred: () => credOf(call({ op: 'proc-cred' }, 'cred')),
-    setcred(change) {
-      const cred = credOf(call({ op: 'proc-setcred', change }, 'setcred'));
-      if (typeof cred === 'object' && deps.owner) {
-        deps.owner.uid = cred.euid;
-        deps.owner.gid = cred.egid;
-      }
-      return cred;
-    },
+    ...credOps(call, deps.owner),
     tcgetpgrp(fd) {
       const kfd = Fs.getStream(fd)?.sliccKernelFd;
       if (kfd === undefined) return -wasiErrno('ENOTTY');
