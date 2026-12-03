@@ -1480,7 +1480,7 @@ function trackOpenFlags(Fs: LiveFsApi): void {
     const plain =
       flags === 'r' ||
       flags === 'r+' ||
-      (typeof flags === 'number' && !(flags & (O_CREAT | O_EXCL | 0o1000)));
+      (typeof flags === 'number' && !(flags & (O_CREAT_FLAG | O_EXCL | 0o1000)));
     const relookup = typeof path === 'string' && plain && !!Fs.hashRemoveNode;
     opening.set(Fs, { exclusive: (Number(flags) & O_EXCL) !== 0, relookup });
     try {
