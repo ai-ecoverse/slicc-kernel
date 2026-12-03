@@ -30,6 +30,38 @@ const createClaim = (fs, kind) =>
 
 for (const backend of ['memory', 'SQLite'])
   for (const kind of ['file', 'directory']) {
+    test(`${backend} attempts rollback on ESTALE after a ${kind} claim without discarding its replacement`, async (t) => {
+      const { fs, root, meta } = setup(t, backend);
+      fs.trackOwners();
+      await fs.mkdir('/p');
+      await fs.flushing.dir;
+      const parent = await root.getDirectoryHandle('p'),
+        proto = Object.getPrototypeOf(parent);
+      const claim = proto.createExclusiveChild,
+        discard = t.mock.method(proto, 'discardEmptyClaim');
+      let original, replacement;
+      t.mock.method(proto, 'createExclusiveChild', async function (name, type) {
+        const child = await claim.call(this, name, type);
+        if (name === 'k') {
+          original = child;
+          await this.move(root, 'moved');
+          await this.removeEntry(name);
+          replacement =
+            kind === 'file'
+              ? await this.getFileHandle(name, { create: true })
+              : await this.getDirectoryHandle(name, { create: true });
+        }
+        return child;
+      });
+      await assert.rejects(createClaim(fs, kind), { code: 'ESTALE' });
+      assert.equal(discard.mock.callCount(), 1);
+      assert.deepEqual(discard.mock.calls[0].arguments, ['k', original]);
+      const moved = await root.getDirectoryHandle('moved');
+      const kept =
+        kind === 'file' ? await moved.getFileHandle('k') : await moved.getDirectoryHandle('k');
+      assert.equal(await kept.getUniqueId(), await replacement.getUniqueId());
+      assert.deepEqual(await meta.get(['/p/k', '/moved/k']), [undefined, undefined]);
+    });
     for (const step of ['identity', 'owner'])
       test(`${backend} releases the exclusive ${kind} name when its ${step} update runs out of space`, async (t) => {
         const { fs, meta, root } = setup(t, backend);
