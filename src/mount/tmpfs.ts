@@ -166,8 +166,9 @@ export function tmpfs(): FilesystemHandlers {
       if (dir.children.has(name)) throw fsError('EEXIST', path);
       place(dir, name, make('fifo', 0o10644, dir, owner));
     },
-    async mkdir(path, owner) {
+    async mkdir(path, owner, parentId) {
       const { dir, name } = parent(path);
+      if (parentId !== undefined && parentId !== dir.ino) throw fsError('ESTALE', path);
       if (dir.children.has(name)) throw fsError('EEXIST', path);
       place(dir, name, make('directory', 0o40755, dir, owner));
     },

@@ -399,12 +399,7 @@ test('a new process finds PNPM_HOME on a hostfs /usr whose host came up after th
   const kernel = await createNodeKernel({
     hostfs: async (source, { readonly }) => {
       if (!up) throw Object.assign(new Error('link down'), { code: 'ENOTCONN' });
-      const response = await fetch(`${proxy.url}/api/hostfs/grant`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Bridge-Token': proxy.key },
-        body: JSON.stringify({ mount: source, readonly }),
-      });
-      return { url: proxy.url, ...(await response.json()) };
+      return proxy.grant(source, readonly);
     },
   });
   t.after(async () => {

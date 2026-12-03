@@ -782,8 +782,11 @@ async function guarded(
       await mkdirParents(g, path, fs, owner);
       return { result: done };
     }
-    await mayChange(entry, path, req, g, target);
-    return { paths: await guard(g, path, req, entry.cwd, target) };
+    const removing = REMOVING.has(req.op);
+    if (!removing) await mayChange(entry, path, req, g, target);
+    const paths = await guard(g, path, req, entry.cwd, target);
+    if (removing) await mayChange(entry, path, req, g, target);
+    return { paths };
   } catch (err) {
     const refusal = (err as { code?: unknown }).code === 'EACCES';
     const refused = req.op === 'exists' && refusal ? json(false) : toErrno(err);
@@ -1194,7 +1197,7 @@ async function rmPermitted(
   refused: SyncFsResult
 ): Promise<SyncFsResult> {
   const st = await entry.fs.lstat(path).catch(() => undefined);
-  if (!st?.isDirectory) return refused;
+  if (!st?.isDirectory || st.readonly) return refused;
   const unlisted = await guarded(entry, path, { ...req, op: 'readdir' });
   if ('result' in unlisted) return unlisted.result;
   const names = await entry.fs.readdir(path).catch(() => undefined);

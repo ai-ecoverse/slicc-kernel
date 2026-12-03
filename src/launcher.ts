@@ -205,7 +205,6 @@ import {
   parseFstab,
 } from './mount/fstab.ts';
 import {
-  type FetchLike,
   grantConnect,
   type HostfsGrantHook,
   type HostfsTiming,
@@ -295,7 +294,6 @@ export interface LauncherOptions {
   media?: MediaStore;
   onMountPending?: (pending: PendingMedium) => void;
   hostfs?: HostfsGrantHook;
-  hostfsFetch?: FetchLike;
   hostfsTiming?: HostfsTiming;
   processMounts?: ProcessMountPolicy;
   fstabRetries?: readonly number[];
@@ -1230,10 +1228,7 @@ export class Launcher {
   private readonly media: MediaStore;
   private readonly onMountPending: ((pending: PendingMedium) => void) | undefined;
   private readonly removable = new Map<string, Removable>();
-  private readonly hostfs: Pick<
-    LauncherOptions,
-    'hostfs' | 'hostfsFetch' | 'hostfsTiming' | 'ports'
-  >;
+  private readonly hostfs: Pick<LauncherOptions, 'hostfs' | 'hostfsTiming' | 'ports'>;
 
   get ports(): MakePortPair {
     return this.hostfs.ports ?? messageChannel;
@@ -1588,9 +1583,14 @@ export class Launcher {
     for (const [name, command] of commands) {
       if (!command.refused) continue;
       commands.set(name, refusing(command));
-      if (this.warned.has(command.refused)) continue;
-      this.warned.add(command.refused);
-      console.warn(`slicc-kernel: refusing the commands of ${command.refused}`);
+      const key = command.refusedManifest ?? command.refused;
+      if (this.warned.has(key)) continue;
+      this.warned.add(key);
+      console.warn(
+        command.refusedManifest
+          ? `slicc-kernel: refusing ${name}: ${command.refused}`
+          : `slicc-kernel: refusing the commands of ${command.refused}`
+      );
     }
     return commands;
   }
@@ -2723,8 +2723,9 @@ export class Launcher {
   }
 
   private async backingOf(planned: Planned, file: string, cwd: string): Promise<string[]> {
-    const { glue, wasm, imports, copy } = planned.target;
-    const files = [glue, wasm, ...(imports ? [imports] : [])];
+    const { abi, glue, wasm, imports, copy } = planned.target;
+    const files = abi === 'js' && wasm === REFUSED_PATH ? [] : [glue, wasm];
+    if (imports) files.push(imports);
     const sources = planned.sources ?? [];
     for (const [i, name] of [file, ...(planned.via ?? [])].entries()) {
       if (name.includes('/') && !COMMAND.test(name)) files.push(askedPath(cwd, name));
@@ -4350,6 +4351,15 @@ export class Launcher {
   private wireDac(dac: Dac): void {
     dac.tagOf = (pid) => this.tagOf(pid);
     dac.fenced = (pid, path) => this.tags.has(pid) && cronPath(path);
+    dac.otherGroups = async (uid) => {
+      const others = await this.users.otherGroups(uid);
+      for (const process of this.creds.values()) {
+        const c = process.cred();
+        if ([c.ruid, c.euid, c.suid].every((id) => id === 0 || id === uid)) continue;
+        for (const gid of [c.rgid, c.egid, c.sgid, ...c.groups]) others.add(gid);
+      }
+      return others;
+    };
   }
 
   private released(path: string): void {
@@ -4444,15 +4454,10 @@ export class Launcher {
     if (inProcess) return inProcess;
     if (type === 'fsa') return this.fsaDriver(spec);
     if (type === 'hostfs') {
-      const { hostfs, hostfsFetch, hostfsTiming } = this.hostfs;
+      const { hostfs, hostfsTiming } = this.hostfs;
       if (!hostfs)
         throw fsError('ENODEV', 'this kernel has no hostfs hook (createKernel({ hostfs }))');
-      return openHostfs(
-        spec,
-        grantConnect(hostfs, hostfsFetch ?? ((url, init) => fetch(url, init)), hostfsTiming),
-        hostfsTiming,
-        this.ports
-      );
+      return openHostfs(spec, grantConnect(hostfs, hostfsTiming), hostfsTiming, this.ports);
     }
     if (type === 'tmpfs') {
       const { port1, port2 } = this.ports();
@@ -4460,6 +4465,7 @@ export class Launcher {
         port2,
         tmpfs(),
         {
+          checkedMkdir: true,
           symlinks: true,
           links: true,
           fifos: true,

@@ -331,6 +331,7 @@ describe('closed files committed behind the run', () => {
     const fs = ws.fs;
     const path = '/confirmed-claim';
     const oldReply = Promise.withResolvers();
+    const oldBody = Promise.withResolvers();
     let claims = 0;
     let stale = true;
     const driver = workspaceDriver(
@@ -340,8 +341,14 @@ describe('closed files committed behind the run', () => {
         async writeFile(p, data, flags) {
           if (flags.exclusive) claims++;
           else if (stale) {
-            await new Response(data).arrayBuffer().catch(() => undefined);
-            return oldReply.promise;
+            try {
+              await fs.writeFile(p, data, flags);
+              oldBody.resolve('committed');
+            } catch (err) {
+              oldBody.resolve(err.code);
+            }
+            await oldReply.promise;
+            return;
           }
           return fs.writeFile(p, data, flags);
         },
@@ -358,6 +365,7 @@ describe('closed files committed behind the run', () => {
       stale = false;
       const claim = await driver.open(path, { ...flags, exclusive: true, truncate: false });
       assert.equal(driver.pending(), false);
+      assert.equal(await oldBody.promise, 'ECANCELED');
       assert.equal(await fs.readFile(path, 'utf8'), '');
       await driver.write(claim, 0, new TextEncoder().encode('fresh'));
       await driver.release(claim);
@@ -366,6 +374,35 @@ describe('closed files committed behind the run', () => {
       assert.equal(claims, 1);
     } finally {
       oldReply.resolve();
+    }
+  });
+
+  it('old open handles cannot change the replacement after an exclusive claim, even with no pending draft', async () => {
+    const fs = ws.fs;
+    const driver = workspaceDriver(fs, { writeBehind: { idleMs: 60_000, maxMs: 60_000 } });
+    const flags = { write: true, create: false, exclusive: false, truncate: false };
+    const claim = { ...flags, create: true, exclusive: true };
+    const bytes = (value) => new TextEncoder().encode(value);
+    for (const pending of [true, false]) {
+      const path = `/retired-${pending}`;
+      await fs.writeFile(path, 'old');
+      const old = await driver.open(path, flags);
+      const idle = await driver.open(path, flags);
+      const reader = await driver.open(path, { ...flags, write: false });
+      await assert.rejects(driver.open(path, claim), { code: 'EEXIST' });
+      await driver.write(old, 0, bytes('old draft'));
+      if (!pending) await driver.flush(true);
+      await fs.rm(path);
+      const fresh = await driver.open(path, claim);
+      await driver.write(fresh, 0, bytes('fresh'));
+      await assert.rejects(driver.write(old, 0, bytes('stale')), { code: 'ESTALE' });
+      await assert.rejects(driver.write(idle, 0, bytes('stale')), { code: 'ESTALE' });
+      await assert.rejects(driver.read(reader, 0, 5), { code: 'ESTALE' });
+      for (const fh of [old, idle, reader]) await driver.release(fh);
+      assert.equal(await fs.readFile(path, 'utf8'), '');
+      await driver.release(fresh);
+      await driver.flush();
+      assert.equal(await fs.readFile(path, 'utf8'), 'fresh');
     }
   });
 
@@ -435,7 +472,6 @@ describe('closed files committed behind the run', () => {
       exclusive: false,
     });
     await driver.write(old, 0, new TextEncoder().encode('obsolete'));
-    await driver.release(old);
     await fs.rm(path);
     const flags = {
       create: true,
@@ -448,6 +484,8 @@ describe('closed files committed behind the run', () => {
     try {
       await committed.promise;
       await assert.rejects(opening, { code: 'ETIMEDOUT' });
+      await assert.rejects(driver.write(old, 0, Uint8Array.of(1)), { code: 'ESTALE' });
+      await driver.release(old);
       assert.equal(driver.pending(), false);
       await assert.rejects(driver.open(path, flags), { code: 'EEXIST' });
       assert.equal(claims, 1);

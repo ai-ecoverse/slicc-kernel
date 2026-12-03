@@ -21,7 +21,7 @@ async function install(kernel, name) {
   }
 }
 
-test('hostfs from Node against an HTTP host: a writer whose proxy goes away mid-write fails instead of 0, its later writes fail, and a fresh write after the loss fails too (#1062)', {
+test('hostfs from Node over a port to a host that goes away mid-write: the writer fails instead of 0, its later writes fail, and a fresh write after the loss fails too (#1062)', {
   timeout: 900_000,
 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'slicc-loss-'));

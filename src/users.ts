@@ -340,6 +340,20 @@ export class UserDb {
     return row && { account: this.account(row, groups), tty };
   }
 
+  async otherGroups(uid: number): Promise<Set<number>> {
+    const { passwd, group } = await this.tables();
+    const accounts = parsed(passwd),
+      others = new Set<number>(),
+      trusted = new Set<string>();
+    for (const row of accounts) {
+      if (row.uid === 0 || row.uid === uid) trusted.add(row.name);
+      else others.add(row.gid);
+    }
+    for (const row of parsed(group))
+      if (row.members.some((name) => !trusted.has(name))) others.add(row.gid);
+    return others;
+  }
+
   async list(): Promise<Account[]> {
     const { passwd, group } = await this.tables();
     const groups = parsed(group);

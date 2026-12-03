@@ -44,10 +44,12 @@ import { manifestRoot, RenameManifest, storedStamps } from './rename-manifest.ts
 import {
   type CopyOptions,
   type DirectoryMatch,
+  directoryRef,
   type FsStat,
   fsError,
   inodeOf,
   type KernelFs,
+  type MkdirOptions,
   type NewOwner,
   normalizePath,
   type Owner,
@@ -1502,8 +1504,25 @@ export class OpfsFs implements KernelFs {
     };
   }
 
+  private readonly directoryRefs = new WeakMap<
+    object,
+    { path: string; handle: FileSystemDirectoryHandle }
+  >();
+  private readonly refForDirectory = new WeakMap<FileSystemDirectoryHandle, object>();
+
   private async describe(found: Located): Promise<FsStat> {
-    return this.markStat(found.path, await this.described(found));
+    const st = this.markStat(found.path, await this.described(found));
+    if (found.handle?.kind === 'directory') {
+      const ref = this.refForDirectory.get(found.handle);
+      if (ref && this.directoryRefs.get(ref)?.path === found.path) st[directoryRef] = ref;
+      else {
+        const token = {};
+        this.directoryRefs.set(token, { path: found.path, handle: found.handle });
+        this.refForDirectory.set(found.handle, token);
+        st[directoryRef] = token;
+      }
+    }
+    return st;
   }
 
   private markStat(path: string, stat: FsStat): FsStat {
@@ -2052,11 +2071,8 @@ export class OpfsFs implements KernelFs {
     }
   }
 
-  async mkdir(
-    path: string,
-    options: { recursive?: boolean; owner?: NewOwner } = {}
-  ): Promise<void> {
-    if (!options.recursive) return this.mkdirExcl(path, options.owner);
+  async mkdir(path: string, options: MkdirOptions = {}): Promise<void> {
+    if (!options.recursive || options.parent) return this.mkdirExcl(path, options);
     let found: Located | undefined;
     try {
       found = await this.exactly(() => this.locate(path, true));
@@ -2084,9 +2100,13 @@ export class OpfsFs implements KernelFs {
     await this.createDirectory(parent.handle, baseOf(path), made, owner);
   }
 
-  private async mkdirExcl(path: string, owner?: NewOwner): Promise<void> {
+  private async mkdirExcl(path: string, { owner, parent: ref }: MkdirOptions): Promise<void> {
     if (normalizePath(path) === '/') throw fsError('EEXIST', path);
-    const parent = await this.exactly(() => this.locate(parentOf(path), true));
+    const at = parentOf(path);
+    const parent = ref
+      ? this.directoryRefs.get(ref)
+      : await this.exactly(() => this.locate(at, true));
+    if (!parent || (ref && parent.path !== at)) throw fsError('ESTALE', path);
     if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', path);
     const dir = parent.handle;
     const name = baseOf(path);
@@ -2094,6 +2114,10 @@ export class OpfsFs implements KernelFs {
     await this.locked(
       physical,
       async () => {
+        if (ref) {
+          const where = await this.io(this.root.resolve(dir)).catch(() => null);
+          if (!where || `/${where.join('/')}` !== parent.path) throw fsError('ESTALE', path);
+        }
         if (await this.handleExists(dir, name)) throw this.taken(physical, path);
         this.forget(physical);
         this.refuse(physical);
@@ -3019,18 +3043,22 @@ export class OpfsFs implements KernelFs {
     const commit = reservation.copyCommit?.intent === intent ? reservation.copyCommit : undefined;
     const entries = commit?.entries ?? rename.copiedEntries;
     const [dir, name] = await this.parent(from);
+    const owns = async () => {
+      const [mark, record] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
+        from,
+        intent,
+      ]);
+      return (
+        mark?.vacated === true &&
+        mark.ino === reservation.ino &&
+        record?.rename !== undefined &&
+        record.rename.sourceCleanup === reservation.ino &&
+        record.rename.from === from &&
+        record.rename.at === rename.at &&
+        mark.copyCommit?.intent === reservation.copyCommit?.intent
+      );
+    };
     if (rename.unverifiedSource || !entries) {
-      const owns = async () => {
-        const [mark, record] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
-          from,
-          intent,
-        ]);
-        return (
-          mark?.vacated === true &&
-          mark.ino === reservation.ino &&
-          record?.rename?.sourceCleanup === reservation.ino
-        );
-      };
       return this.inDir(dir, (parent) =>
         removeLegacyEntry(
           parent,
@@ -3048,6 +3076,7 @@ export class OpfsFs implements KernelFs {
           parent,
           name,
           entries,
+          owns,
           signal,
           commit?.indexed ? (paths) => storedStamps(this.meta, intent, paths) : undefined
         )
