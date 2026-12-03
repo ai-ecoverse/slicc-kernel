@@ -369,6 +369,8 @@ export default async function main(ctx) {
     'own.test': await own(o.servers.own, { ca: o.caB }),
     'open.test': await own(o.servers.open, { requestCert: false }),
     'loose.test': await own(o.servers.loose, { ca: o.caB, requestCert: true, rejectUnauthorized: false }),
+    'lax.test': await own(o.servers.lax, { rejectUnauthorized: false }),
+    'roots.test': await own(o.servers.roots, { requestCert: true }),
   };
   const served = [];
   const l = await ctx.net.listen({
@@ -394,6 +396,8 @@ export default async function main(ctx) {
     ['own-b', 'own.test', o.clientB],
     ['open-none', 'open.test', undefined],
     ['loose-a', 'loose.test', o.clientA],
+    ['lax-a', 'lax.test', o.clientA],
+    ['roots-a', 'roots.test', o.clientA],
   ]) {
     out[name] = await dial(ctx, l.port, servername, o.servers[servername.split('.')[0]], client);
   }
@@ -771,7 +775,7 @@ test(
   }
 );
 
-test("a context that select chooses checks client certificates against its own ca, requestCert and rejectUnauthorized, and one without them keeps the listener's (#1537)", {
+test("a context that select chooses checks client certificates against its own ca, requestCert and rejectUnauthorized, each falling back to the listener's on its own and the ca to the bundled roots, and one without them keeps the listener's (#1537)", {
   timeout: 120_000,
 }, async (t) => {
   const kernel = await createNodeKernel({ users: 'off' });
@@ -782,7 +786,10 @@ test("a context that select chooses checks client certificates against its own c
   const caA = makeCa('listener CA');
   const caB = makeCa('context CA');
   const servers = Object.fromEntries(
-    ['inherit', 'own', 'open', 'loose'].map((name) => [name, selfSigned(`${name}.test`)])
+    ['inherit', 'own', 'open', 'loose', 'lax', 'roots'].map((name) => [
+      name,
+      selfSigned(`${name}.test`),
+    ])
   );
   const r = await kernel.run(
     [
@@ -805,6 +812,8 @@ test("a context that select chooses checks client certificates against its own c
   assert.deepEqual(out['own-b'], { text: 'hi from own.test' }, JSON.stringify(out));
   assert.deepEqual(out['open-none'], { text: 'hi from open.test' }, JSON.stringify(out));
   assert.deepEqual(out['loose-a'], { text: 'hi from loose.test' }, JSON.stringify(out));
+  assert.deepEqual(out['lax-a'], { text: 'hi from lax.test' }, JSON.stringify(out));
+  assert.ok(out['roots-a'].error, JSON.stringify(out));
   assert.deepEqual(
     out.served.map(({ servername, authorized }) => [servername, authorized]),
     [
@@ -812,7 +821,8 @@ test("a context that select chooses checks client certificates against its own c
       ['own.test', true],
       ['open.test', false],
       ['loose.test', false],
+      ['lax.test', false],
     ]
   );
-  assert.ok(out.served.at(-1).error, JSON.stringify(out.served));
+  assert.ok(out.served.at(-2).error && out.served.at(-1).error, JSON.stringify(out.served));
 });

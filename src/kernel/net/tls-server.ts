@@ -295,7 +295,8 @@ const REFUSALS: ReadonlySet<number> = new Set([112, 120, 40, 49, 80]);
 
 interface ContextAuth {
   store: TlsStore | undefined;
-  flags: number | undefined;
+  request: boolean | undefined;
+  reject: boolean | undefined;
   release(): void;
 }
 
@@ -318,20 +319,18 @@ async function authOf(
   req: ContextRequest
 ): Promise<ContextAuth | undefined> {
   const ca = req.ca && req.ca.length > 0 ? req.ca : undefined;
-  if (!ca && req.requestCert === undefined) return undefined;
+  const { requestCert: request, rejectUnauthorized: reject } = req;
+  if (!ca && request === undefined && reject === undefined) return undefined;
   if (!engine.serverSelectCa)
     throw new KernelError(
       'ENOTSUP',
       "the installed tls engine can't check client certificates per context"
     );
+  const roots = () =>
+    request === false ? undefined : defaultStore(engine, supportOf(proc.net).roots);
   const mine = ca ? storeOf(engine, ca) : undefined;
-  const flags = req.requestCert === undefined ? undefined : certFlags(req);
-  const store =
-    mine ??
-    (flags && flags & CERT_FLAGS
-      ? await defaultStore(engine, supportOf(proc.net).roots)
-      : undefined);
-  return { store, flags, release: () => mine?.release() };
+  const store = mine ?? (await roots());
+  return { store, request, reject, release: () => mine?.release() };
 }
 
 export const TLS_CONTEXTS_MAX = 64;
@@ -369,8 +368,11 @@ export async function contextSecure(
 
 function authChoice(auth: ContextAuth | undefined, server: Server) {
   if (!auth) return {};
-  const flags = auth.flags ?? server.flags & CERT_FLAGS;
-  return { clientCa: flags ? (auth.store ?? server.store) : undefined, certFlags: flags };
+  const listener = server.flags & CERT_FLAGS;
+  const request = auth.request ?? listener !== 0;
+  const reject = auth.reject ?? listener !== TLS_SERVER_REQUEST_CERT;
+  const flags = request ? (reject ? TLS_SERVER_REQUIRE_CERT : TLS_SERVER_REQUEST_CERT) : 0;
+  return { clientCa: flags ? auth.store : undefined, certFlags: flags };
 }
 
 function contextAt(fds: FdTable, fd: number, server: Server): ServerChoice {

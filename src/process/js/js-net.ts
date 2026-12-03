@@ -602,7 +602,9 @@ async function contextOf(
         cert: own,
         ...(options.ca !== undefined ? { ca: caList(options.ca) } : {}),
         ...(options.requestCert !== undefined ? { requestCert: options.requestCert === true } : {}),
-        ...(options.rejectUnauthorized === false ? { rejectUnauthorized: false } : {}),
+        ...(options.rejectUnauthorized !== undefined
+          ? { rejectUnauthorized: options.rejectUnauthorized !== false }
+          : {}),
       }),
     'tlsContext'
   )) as number;
