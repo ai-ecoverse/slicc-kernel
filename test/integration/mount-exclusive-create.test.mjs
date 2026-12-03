@@ -219,6 +219,38 @@ test('checked file and FIFO creation use one vacancy probe on a standard OPFS di
   assert.deepEqual(probes, ['file', 'pipe']);
 });
 
+test('exclusive creation collides with system and user commands in physically stored bin directories', async (t) => {
+  const home = '/home/cone/.local/share/pnpm';
+  let root;
+  await probe(
+    t,
+    async (_mount, kernel) => {
+      await kernel.users.add({ name: 'cone' });
+      root = kernel.root;
+      const pkg = home + '/global/5/g/node_modules/local-tool';
+      await kernel.writeFile(
+        pkg + '/package.json',
+        JSON.stringify({
+          name: 'local-tool',
+          slicc: { commands: { 'local-tool': { abi: 'js', module: 'tool.mjs' } } },
+        })
+      );
+      await kernel.writeFile(pkg + '/tool.mjs', 'export default async()=>0;');
+      for (const dir of ['/usr/bin', home + '/bin']) await kernel.writeFile(dir + '/.keep', '');
+    },
+    `check('EEXIST',()=>create('/usr/bin/probe'));check('EEXIST',()=>create('${home}/bin/local-tool'));check('ok',()=>create('/usr/bin/unlisted'));check('ok',()=>create('${home}/bin/unlisted'));`
+  );
+  for (const [path, name] of [
+    ['/usr/bin', 'probe'],
+    [home + '/bin', 'local-tool'],
+  ]) {
+    let dir = root;
+    for (const part of path.split('/').filter(Boolean)) dir = await dir.getDirectoryHandle(part);
+    await assert.rejects(dir.getFileHandle(name), { name: 'NotFoundError' });
+    assert.equal((await dir.getFileHandle('unlisted')).kind, 'file');
+  }
+});
+
 test('a detached OPFS parent refuses a checked file or FIFO without creating a child', async (t) => {
   let parent;
   await probe(

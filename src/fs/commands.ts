@@ -91,6 +91,21 @@ async function madeFor(
   return made;
 }
 
+function exclusiveEntries(
+  fs: KernelFs,
+  virtual: (p: string) => Promise<FsStat | undefined>
+): Pick<KernelFs, 'createExclusive'> {
+  const create = fs.createExclusive?.bind(fs);
+  if (!create) return {};
+  return {
+    async createExclusive(path, owner, into) {
+      if (!owner?.plainCreate && BIN_ENTRY.test(path) && (await virtual(path))?.isFile)
+        throw fsError('EEXIST', path);
+      return create(path, owner, into);
+    },
+  };
+}
+
 function permissionLookups(fs: KernelFs) {
   return {
     ...(fs.linkEntryStat && { linkEntryStat: fs.linkEntryStat.bind(fs) }),
@@ -263,7 +278,7 @@ export function withCommandDirs(
     readlink: (path) => fs.readlink(path),
     ...(fs.realpath ? { realpath: fs.realpath.bind(fs) } : {}),
     ...(fs.chown ? { chown: fs.chown.bind(fs) } : {}),
-    ...(fs.createExclusive ? { createExclusive: fs.createExclusive.bind(fs) } : {}),
+    ...exclusiveEntries(fs, virtual),
     ...(fs.copyFile ? { copyFile: fs.copyFile.bind(fs) } : {}),
     ...(fs.append ? { append: fs.append.bind(fs) } : {}),
     ...(fs.hasOwner ? { hasOwner: fs.hasOwner.bind(fs) } : {}),
