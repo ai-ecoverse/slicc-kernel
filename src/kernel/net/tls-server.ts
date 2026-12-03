@@ -318,9 +318,8 @@ async function authOf(
   engine: TlsEngine,
   req: ContextRequest
 ): Promise<ContextAuth | undefined> {
-  const ca = req.ca && req.ca.length > 0 ? req.ca : undefined;
-  const { requestCert: request, rejectUnauthorized: reject } = req;
-  if (!ca && request === undefined && reject === undefined) return undefined;
+  const { ca, requestCert: request, rejectUnauthorized: reject } = req;
+  if (ca === undefined && request === undefined && reject === undefined) return undefined;
   if (!engine.serverSelectCa)
     throw new KernelError(
       'ENOTSUP',

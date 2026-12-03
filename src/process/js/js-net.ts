@@ -600,7 +600,7 @@ async function contextOf(
       kernel.json({
         op: 'sock-tls-context',
         cert: own,
-        ...(options.ca !== undefined ? { ca: caList(options.ca) } : {}),
+        ...(options.ca ? { ca: caList(options.ca) } : {}),
         ...(options.requestCert !== undefined ? { requestCert: options.requestCert === true } : {}),
         ...(options.rejectUnauthorized !== undefined
           ? { rejectUnauthorized: options.rejectUnauthorized !== false }
