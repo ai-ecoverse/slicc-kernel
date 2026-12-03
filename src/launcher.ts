@@ -12,6 +12,7 @@ import {
   binfmtInputs,
   type Command,
   type CommandVariant,
+  type EnvDefault,
   type PackageDefault,
   pnpmGlobalRoots,
   scanBinfmts,
@@ -463,7 +464,7 @@ interface Target {
   argv0: string;
   fixed?: true;
   prefix?: string[];
-  env?: Record<string, string | PackageDefault>;
+  env?: Record<string, EnvDefault | PackageDefault>;
   unset?: string[];
   imports?: string;
   preopenRoot?: boolean;
@@ -998,11 +999,15 @@ function interpreter(head: Uint8Array): string {
 }
 
 export function expandDefaults(
-  defaults: Readonly<Record<string, string | PackageDefault>> | undefined,
+  defaults: Readonly<Record<string, EnvDefault | PackageDefault>> | undefined,
   env: Readonly<Record<string, string>>
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, entry] of Object.entries(defaults ?? {})) {
+    if (typeof entry !== 'string' && 'literal' in entry) {
+      out[key] = entry.literal;
+      continue;
+    }
     let missing = false;
     const value = typeof entry === 'string' ? entry : entry.value;
     const expanded = value.replace(ENV_REFERENCE, (_, name: string) => {
