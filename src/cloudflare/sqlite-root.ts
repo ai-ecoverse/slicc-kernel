@@ -146,13 +146,18 @@ class Files implements Overlay {
 
   children(parent: number): NodeRow[] {
     const stored = this.store
-      .rows(`SELECT ${NODE_COLUMNS} FROM slicc_nodes WHERE parent = ? ORDER BY id`, parent)
+      .rows(
+        `SELECT ${NODE_COLUMNS} FROM slicc_nodes WHERE parent = ? ORDER BY (id < 0), abs(id)`,
+        parent
+      )
       .map(nodeOf)
       .filter((row) => !this.nodes.has(row.id));
     const dirty = this.under.get(parent);
     if (!dirty || dirty.size === 0) return stored;
     for (const id of dirty) stored.push(this.nodes.get(id) as NodeRow);
-    return stored.sort((a, b) => a.id - b.id);
+    return stored.sort(
+      (a, b) => Number(a.id < 0) - Number(b.id < 0) || Math.abs(a.id) - Math.abs(b.id)
+    );
   }
 
   hasChildren(id: number): boolean {
