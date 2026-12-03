@@ -4,7 +4,7 @@ import { MemoryMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 
-for (const kind of ['file', 'directory'])
+for (const kind of ['file', 'directory', 'symlink'])
   test('a joining exclusive ' +
     kind +
     ' creator does not hold up the rename acknowledgement needed by its peer flush', {
@@ -14,6 +14,7 @@ for (const kind of ['file', 'directory'])
       meta = new MemoryMeta(),
       name = crypto.randomUUID(),
       src = await root.getDirectoryHandle('source', { create: true });
+    if (kind === 'symlink') root.directoryIdAt = undefined;
     src.move = undefined;
     await src.getFileHandle('log', { create: true });
     const mover = new OpfsFs(root, meta, name);
@@ -55,7 +56,11 @@ for (const kind of ['file', 'directory'])
       return hear.apply(this, args);
     });
     const create = (
-      kind === 'file' ? creator.createExclusive('/source/new') : creator.mkdir('/source/new')
+      kind === 'file'
+        ? creator.createExclusive('/source/new')
+        : kind === 'symlink'
+          ? creator.symlink('target', '/source/new')
+          : creator.mkdir('/source/new')
     ).then(
       () => 'created',
       (e) => e.code

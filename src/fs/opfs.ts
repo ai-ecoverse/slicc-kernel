@@ -2288,7 +2288,10 @@ export class OpfsFs implements KernelFs {
   }
 
   private hasDirectoryIds() {
-    return typeof (this.root as { directoryIdAt?: unknown }).directoryIdAt === 'function';
+    return (
+      canClaimChild(this.root) &&
+      typeof (this.root as { directoryIdAt?: unknown }).directoryIdAt === 'function'
+    );
   }
 
   private async linkScope<T>(
@@ -3018,11 +3021,7 @@ export class OpfsFs implements KernelFs {
   ): Promise<unknown> {
     if (this.privateRename) return this.privateOp(name, args, inner);
     let inside: OpfsFs = this;
-    if (
-      this.remote &&
-      !this.creationJoined &&
-      (this.locks || name === 'symlink' || name === 'rm' || name === 'rename')
-    ) {
+    if (this.remote && !this.creationJoined && (this.locks || name === 'symlink')) {
       await this.remote.peered();
       inside = view(this, { creationJoined: true });
     }
@@ -4628,8 +4627,7 @@ for (const [names, op] of [
     const inner = proto[name] as (...args: unknown[]) => Promise<unknown>;
     proto[name] = async function (this: OpfsFs, ...args: unknown[]) {
       try {
-        if (name === 'symlink' || name === 'rm' || name === 'rename')
-          return await this.creationOp(name, args, inner);
+        if (name === 'symlink') return await this.creationOp(name, args, inner);
         if (name === 'mkdir') {
           const options = args[1] as MkdirOptions | undefined;
           if (!options?.recursive || options.parent)
