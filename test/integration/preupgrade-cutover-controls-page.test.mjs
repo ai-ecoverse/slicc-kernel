@@ -1,52 +1,30 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { after, before, test } from 'node:test';
-import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { launch } from '@ai-ecoverse/slicc-shared-web/harness';
+import lockfile from '../../package-lock.json' with { type: 'json' };
 
-const run = promisify(execFile),
-  integrity =
-    '+XqObTLlyopHx4bqxoJh+LavVydCj2E1H+sxs2DCwChX5KYA/pzkEyTl6HMEl4DVa2pfoQsMzCRB7UYRuLVcmw==';
-let temp, chrome;
+let chrome;
 before(async () => {
-  temp = await mkdtemp(join(tmpdir(), 'preupgrade-writer-'));
-  await run(
-    'npm',
-    [
-      'pack',
-      '@ai-ecoverse/slicc-kernel@1.199.7',
-      '--ignore-scripts',
-      '--silent',
-      '--pack-destination',
-      temp,
-    ],
-    { timeout: 60000 }
-  );
-  const tar = join(temp, 'ai-ecoverse-slicc-kernel-1.199.7.tgz');
+  const dist = new URL('.', import.meta.resolve('slicc-kernel-preupgrade')),
+    pkg = JSON.parse(await readFile(new URL('../package.json', dist), 'utf8'));
+  assert.equal(pkg.name, '@ai-ecoverse/slicc-kernel');
+  assert.equal(pkg.version, '1.199.7');
   assert.equal(
-    createHash('sha512')
-      .update(await readFile(tar))
-      .digest('base64'),
-    integrity
+    lockfile.packages['node_modules/slicc-kernel-preupgrade'].integrity,
+    'sha512-+XqObTLlyopHx4bqxoJh+LavVydCj2E1H+sxs2DCwChX5KYA/pzkEyTl6HMEl4DVa2pfoQsMzCRB7UYRuLVcmw=='
   );
-  await run('tar', ['-xzf', tar, '-C', temp, 'package/dist']);
   chrome = await launch({
     roots: [
-      ['/release/', join(temp, 'package/dist')],
+      ['/release/', fileURLToPath(dist)],
       ['/control/', 'test/integration/fixtures/preupgrade-control/'],
     ],
     isolated: true,
     timeout: 45000,
   });
 });
-after(async () => {
-  await chrome?.close();
-  if (temp) await rm(temp, { recursive: true, force: true });
-});
+after(() => chrome?.close());
 
 async function start(tab, scope, mode) {
   return tab.evaluate(
