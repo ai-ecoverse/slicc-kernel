@@ -5,6 +5,12 @@
   "platformAutomerge": true,
   "packageRules": [
     {
+      "description": "Keep the historical pre-upgrade test client at its published artifact and digest.",
+      "matchManagers": ["npm"],
+      "matchDepNames": ["slicc-kernel-preupgrade"],
+      "enabled": false
+    },
+    {
       "description": "Majors open as drafts with no automerge, so they wait for the Kernel Coordinator, who marks them ready.",
       "matchUpdateTypes": ["major"],
       "draftPR": true,
