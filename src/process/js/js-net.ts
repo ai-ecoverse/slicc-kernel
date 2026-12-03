@@ -619,6 +619,12 @@ async function contextOf(
   });
 }
 
+function listenRequest(fd: number, backlog = 128, tls?: ReturnType<typeof serveRequest>) {
+  return tls
+    ? { op: 'sock-tls-listen' as const, fd, backlog, ...tls }
+    : { op: 'sock-listen' as const, fd, backlog };
+}
+
 function capOf(options: JsListenOptions, tls: object | undefined): number {
   return tls ? Math.max(1, Math.min(options.backlog ?? 128, HANDSHAKES_MAX)) : 0;
 }
@@ -801,8 +807,7 @@ export function netOps(
     const fd = lane.json({ op: 'sock-open', domain: 'inet' }) as number;
     try {
       lane.call({ op: 'sock-bind', fd, addr });
-      lane.call({ op: 'sock-listen', fd, backlog: options.backlog ?? 128 });
-      if (tls) lane.call({ op: 'sock-tls-listen', fd, ...tls });
+      lane.call(listenRequest(fd, options.backlog, tls));
       const at = addressOf(lane.json({ op: 'sock-name', fd, peer: false }));
       return listener(fd, at, capOf(options, tls), options.tls);
     } catch (err) {
@@ -820,9 +825,9 @@ export function netOps(
       return opened(async (fd) => {
         const addr = inetAt(options);
         await kernel.call({ op: 'sock-bind', fd, addr });
-        await kernel.call({ op: 'sock-listen', fd, backlog: options.backlog ?? 128 });
-        if (tls)
-          await secureCall(() => kernel.call({ op: 'sock-tls-listen', fd, ...tls }), 'listen');
+        const req = listenRequest(fd, options.backlog, tls);
+        if (tls) await secureCall(() => kernel.call(req), 'listen');
+        else await kernel.call(req);
         return listener(fd, await name(fd, false), capOf(options, tls), options.tls);
       });
     },

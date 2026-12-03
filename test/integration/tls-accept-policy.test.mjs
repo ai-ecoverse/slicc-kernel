@@ -19,12 +19,28 @@ function pending(t, domain) {
 test('a listener keeps its first TLS policy until close (#2331)', async (t) => {
   const net = new LoopbackNet();
   net.tlsClient = { engine: async () => ({ serverSessions: true, serverSelect: true }) };
-  const listener = net.listen({ family: 'inet', host: '127.0.0.1', port: 0 });
+  const listener = net.socket('inet');
   t.after(() => listener.close());
-  await listenSecure({ net }, listener, { select: true });
+  await listenSecure({ net }, listener, { select: true }, 2);
   const first = listener.serving;
-  await assert.rejects(listenSecure({ net }, listener, { select: true }), { code: 'EINVAL' });
+  await assert.rejects(listenSecure({ net }, listener, { select: true }, 2), { code: 'EINVAL' });
   assert.equal(listener.serving, first);
+});
+
+test('a bound TLS socket becomes a listener only after its policy is ready (#2331)', async (t) => {
+  const net = new LoopbackNet();
+  const ready = Promise.withResolvers();
+  net.tlsClient = { engine: () => ready.promise };
+  const listener = net.socket('inet');
+  listener.bind({ family: 'inet', host: '127.0.0.1', port: 0 });
+  t.after(() => listener.close());
+  const opening = listenSecure({ net }, listener, { select: true }, 2);
+  assert.equal(listener.listening, false);
+  assert.throws(() => listener.listen(2), { code: 'EINVAL' });
+  ready.resolve({ serverSessions: true, serverSelect: true });
+  await opening;
+  assert.equal(listener.listening, true);
+  assert.ok(listener.serving);
 });
 
 test('a pending server connection rejects client TLS before creating an engine session (#2331)', async (t) => {

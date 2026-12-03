@@ -122,7 +122,8 @@ const EMPTY = new Uint8Array(0);
 export class KernelSocket implements KernelFile {
   private readonly net: LoopbackNet;
   readonly domain: SocketDomain;
-  private state: 'open' | 'connecting' | 'listening' | 'connected' | 'closed' = 'open';
+  private state: 'open' | 'connecting' | 'preparing' | 'listening' | 'connected' | 'closed' =
+    'open';
   private dialing: AbortController | undefined;
   private failed: string | undefined;
   private reset: KernelError | undefined;
@@ -227,7 +228,14 @@ export class KernelSocket implements KernelFile {
     return got;
   }
   get secured(): boolean {
-    return !!(this.tlsFrom || this.served || this.tlsDial || this.serving || this.switch?.upgraded);
+    return !!(
+      this.state === 'preparing' ||
+      this.tlsFrom ||
+      this.served ||
+      this.tlsDial ||
+      this.serving ||
+      this.switch?.upgraded
+    );
   }
   async write(bytes: Uint8Array, signal?: AbortSignal): Promise<number> {
     const { tx } = this.plain();
@@ -270,6 +278,26 @@ export class KernelSocket implements KernelFile {
     this.bindable(addr);
     this.local = this.net.bind(this, addr, kernel, name);
     this.boundAt = this.local;
+  }
+  async listenTls(
+    backlog: number,
+    cred: PeerCred | undefined,
+    make: () => Promise<NonNullable<KernelSocket['serving']>>
+  ): Promise<void> {
+    if (this.state !== 'open') throw new KernelError('EINVAL', 'TLS requires a new listener');
+    this.state = 'preparing';
+    let policy: KernelSocket['serving'];
+    try {
+      policy = await make();
+      if (this.state !== 'preparing') throw new KernelError('EBADF');
+      this.state = 'open';
+      this.listen(backlog, cred);
+      this.serving = policy;
+    } catch (err) {
+      if (this.state === 'preparing') this.state = 'open';
+      policy?.release();
+      throw err;
+    }
   }
   listen(backlog: number, cred?: PeerCred): void {
     if (this.state === 'connected') throw new KernelError('EISCONN');

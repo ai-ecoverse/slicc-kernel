@@ -124,6 +124,7 @@ export type SocketSyscall =
   | {
       op: 'sock-tls-serve' | 'sock-tls-listen';
       fd: number;
+      backlog?: number;
       from?: number;
       cert?: ClientCertRequest;
       ca?: string[];
@@ -293,7 +294,7 @@ export async function socketSyscall(
       return ok(await selectSecure(fds, socketAt(fds, fd), choice));
     }
     case 'sock-tls-listen':
-      await listenSecure(proc, socketAt(fds, req.fd), req);
+      await listenSecure(proc, socketAt(fds, req.fd), req, req.backlog ?? 128, proc.cred?.());
       return ok({});
     default:
       return datagram(req, proc);

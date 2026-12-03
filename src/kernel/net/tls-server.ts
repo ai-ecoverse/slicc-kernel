@@ -1,5 +1,5 @@
 import { type FdTable, KernelError, type KernelFile, OpenFile } from '../fd-table.ts';
-import type { KernelSocket } from '../socket.ts';
+import type { KernelSocket, PeerCred } from '../socket.ts';
 import type { TlsCipher } from './tls-ciphers.ts';
 import {
   type ServerChoice,
@@ -199,25 +199,14 @@ export async function serverOf(proc: SecureProcess, req: ServeRequest): Promise<
   }
 }
 
-function policyTarget(socket: KernelSocket): void {
-  if (!socket.listening || socket.serving)
-    throw new KernelError('EINVAL', 'TLS policy can only be installed once on a listener');
-}
-
-export async function listenSecure(
+export function listenSecure(
   proc: SecureProcess,
   socket: KernelSocket,
-  req: ServeRequest
+  req: ServeRequest,
+  backlog: number,
+  cred?: PeerCred
 ): Promise<void> {
-  policyTarget(socket);
-  const server = await serverOf(proc, req);
-  try {
-    policyTarget(socket);
-    socket.serving = server;
-  } catch (err) {
-    server.release();
-    throw err;
-  }
+  return socket.listenTls(backlog, cred, () => serverOf(proc, req));
 }
 
 function servedOf(info: TlsServerInfo): ServedSession {
