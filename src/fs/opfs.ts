@@ -3351,6 +3351,7 @@ export class OpfsFs implements KernelFs {
   ) {
     const intent = RENAMES + '/' + crypto.randomUUID(),
       record = { ...plan, at: this.intentTime() };
+    let committed = false;
     try {
       await this.intend(plan, intent, record.at);
       const copies = new Copies(this.meta, intent);
@@ -3372,9 +3373,23 @@ export class OpfsFs implements KernelFs {
         undefined,
         undefined,
         undefined,
-        true
+        () => {
+          committed = true;
+        }
       );
     } catch (err) {
+      if (committed) {
+        this.forget(record.from);
+        this.forget(record.to);
+        console.warn(
+          'slicc-kernel: private file rename committed; postcommit bookkeeping failed for ' +
+            record.from +
+            ' -> ' +
+            record.to,
+          err
+        );
+        return;
+      }
       return this.failedPrivateFile(intent, record, err);
     }
   }
@@ -3435,7 +3450,7 @@ export class OpfsFs implements KernelFs {
     emptyBackup?: string,
     lock?: string,
     guard?: MetaMoveGuard,
-    liveFile = false
+    onFileCommit?: () => void
   ): Promise<boolean> {
     const { ino, ...owner } = root;
     const entries = guard ? [] : await this.meta.get([from, to]);
@@ -3451,7 +3466,7 @@ export class OpfsFs implements KernelFs {
       });
       if (guard) {
         if (!(await this.meta.moveIfVacant?.(from, to, carry, mark, guard))) return false;
-      } else if (liveFile) {
+      } else if (onFileCommit) {
         try {
           await this.meta.move(from, to, carry, mark);
         } catch (err) {
@@ -3467,10 +3482,11 @@ export class OpfsFs implements KernelFs {
         }
       } else await this.meta.move(from, to, carry, mark);
     }
+    onFileCommit?.();
     this.movePending(from, to);
     if (!emptyBackup) {
       const cleanup = this.releaseSource(intent, from, to, mark.ino as number, lock);
-      if (liveFile) await cleanup.catch(nothing);
+      if (onFileCommit) await cleanup.catch(nothing);
       else await cleanup;
     }
     await this.restamp(to, copies);

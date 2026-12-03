@@ -204,6 +204,58 @@ for (const backend of ['memory', 'SQLite']) {
       assert.deepEqual(await next.meta.under(intents), []);
     }
   );
+  for (const cleanup of ['complete', 'pending'])
+    test(
+      backend +
+        ' does not reopen the outcome when restamping fails after commit and cleanup is ' +
+        cleanup,
+      async (t) => {
+        const { live, open } = await fixture(t, backend, false),
+          meta = live.meta,
+          move = meta.move.bind(meta),
+          get = meta.get.bind(meta),
+          update = meta.update.bind(meta);
+        let committed = false,
+          stamps = 0,
+          cleanupRefusals = 0;
+        t.mock.method(meta, 'move', async (...args) => {
+          await move(...args);
+          committed = true;
+        });
+        const block = t.mock.method(meta, 'update', async (path, change) =>
+          update(path, (entry) => {
+            const next = change(entry);
+            if (cleanup === 'pending' && next?.rename?.sourceCleanup !== undefined) {
+              cleanupRefusals++;
+              throw Error('cleanup checkpoint refused');
+            }
+            return next;
+          })
+        );
+        t.mock.method(meta, 'get', async (paths) => {
+          if (committed && !stamps && paths.length === 1 && paths[0] === '/b/new') {
+            stamps++;
+            throw Error('restamp read failed');
+          }
+          return get(paths);
+        });
+        await live.fs.rename('/a/old', '/b/new');
+        assert.equal(stamps, 1);
+        assert.equal(cleanupRefusals, cleanup === 'pending' ? 1 : 0);
+        const records = await meta.under(intents);
+        assert.equal(records.length, cleanup === 'pending' ? 1 : 0);
+        if (records.length) assert.equal(records[0].rename.retry, undefined);
+        assert.equal(await live.fs.exists('/a/old'), false);
+        assert.equal(await live.fs.readFile('/b/new'), 'A');
+        await live.fs.writeFile('/b/new', 'W');
+        block.mock.restore();
+        const cold = open();
+        await cold.fs.reconcile();
+        assert.equal(await cold.fs.readFile('/b/new'), 'W');
+        assert.equal(await cold.fs.exists('/a/old'), false);
+        assert.deepEqual(await cold.meta.under(intents), []);
+      }
+    );
   for (const failure of ['lost commit reply', 'cleanup checkpoint'])
     test(backend + ' releases only the destination after ' + failure, async (t) => {
       const { live, open } = await fixture(t, backend, false);
