@@ -1216,7 +1216,8 @@ export class Launcher {
       const { dev, ino } = await this.base.stat(path);
       return `${dev ?? 0}:${ino}`;
     },
-    (path) => this.changes.renamed(path)
+    (path) => this.changes.renamed(path),
+    () => this.rootFs.peers?.()?.crowded() === true
   );
   private readonly cwdSlots = new Map<number, number>();
   private readonly pnpmHome: string;
@@ -4262,9 +4263,7 @@ export class Launcher {
   }
 
   private async chdirHeld(pid: number, path: string, dir?: HeldDirectory): Promise<HeldCwdReply> {
-    const slot = dir
-      ? this.cwds.holdKnown(dir.meta.dir, dir.id, dir.meta.detached === true, dir.snapshot)
-      : await this.cwds.hold(path);
+    const slot = dir ? this.cwds.holdDirectory(dir) : await this.cwds.hold(path);
     return this.installCwd(pid, slot, dir?.meta.dir ?? path);
   }
 
