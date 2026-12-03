@@ -7,6 +7,7 @@ export {
   serveFilesystem,
 } from './mount/driver.ts';
 export type { DriverEnv, DriverFactory } from './mount/host.ts';
+export { type InProcessDriver, inProcessMount } from './mount/in-process.ts';
 export type {
   DriverAttr,
   DriverCapabilities,

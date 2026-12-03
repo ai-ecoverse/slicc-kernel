@@ -2,6 +2,7 @@ import type { Cred } from '../kernel/cred.ts';
 import { access, R_OK } from './access.ts';
 import { physicalPathAsync } from './physical-path.ts';
 import {
+  directoryRef,
   type FsStat,
   fsError,
   inodeOf,
@@ -24,6 +25,7 @@ function missing(err: unknown): boolean {
 function synthetic(directory: boolean, path: string): FsStat {
   const epoch = new Date(0);
   return {
+    ...(directory && { [directoryRef]: null }),
     isFile: !directory,
     isDirectory: directory,
     isSymbolicLink: false,

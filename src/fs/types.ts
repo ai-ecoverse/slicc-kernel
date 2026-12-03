@@ -1,3 +1,5 @@
+import type { Cred } from '../kernel/cred.ts';
+
 export interface HeardChange {
   removed?: FsStat;
   parentId?: string;
@@ -9,7 +11,22 @@ export interface HeardChange {
   outside?: true;
 }
 
+export const directoryRef = Symbol('directoryRef');
+
+export interface MkdirGuard {
+  cred: Readonly<Cred>;
+  privateGroup(gid: number): Promise<boolean>;
+}
+
+export interface MkdirOptions {
+  recursive?: boolean;
+  owner?: NewOwner;
+  parent?: object;
+  checkedAs?: MkdirGuard | 'report';
+}
+
 export interface FsStat {
+  [directoryRef]?: object | null;
   directoryPath?: string;
   isFile: boolean;
   isDirectory: boolean;
@@ -102,7 +119,7 @@ export interface KernelFs {
   lstat(path: string): Promise<FsStat>;
   readdir(path: string): Promise<string[]>;
   readdirStat(path: string): Promise<Array<[string, FsStat | null]>>;
-  mkdir(path: string, options?: { recursive?: boolean; owner?: NewOwner }): Promise<void>;
+  mkdir(path: string, options?: MkdirOptions): Promise<void>;
   rm(
     path: string,
     options?: { recursive?: boolean; force?: boolean; file?: boolean }

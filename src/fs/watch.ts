@@ -2,7 +2,7 @@ import {
   type CopyOptions,
   type KernelFs,
   lutimesOf,
-  type NewOwner,
+  type MkdirOptions,
   normalizePath,
   type PwriteOptions,
   rangedOps,
@@ -396,7 +396,7 @@ export class FsWatchers {
               )(to),
           }
         : {}),
-      mkdir: async (path: string, options?: { recursive?: boolean; owner?: NewOwner }) => {
+      mkdir: async (path: string, options?: MkdirOptions) => {
         const created: string[] = [];
         if (options?.recursive) {
           const parts = normalizePath(path).split('/').filter(Boolean);

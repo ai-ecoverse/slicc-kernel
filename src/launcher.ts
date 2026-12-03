@@ -4351,6 +4351,15 @@ export class Launcher {
   private wireDac(dac: Dac): void {
     dac.tagOf = (pid) => this.tagOf(pid);
     dac.fenced = (pid, path) => this.tags.has(pid) && cronPath(path);
+    dac.otherGroups = async (uid) => {
+      const others = await this.users.otherGroups(uid);
+      for (const process of this.creds.values()) {
+        const c = process.cred();
+        if ([c.ruid, c.euid, c.suid].every((id) => id === 0 || id === uid)) continue;
+        for (const gid of [c.rgid, c.egid, c.sgid, ...c.groups]) others.add(gid);
+      }
+      return others;
+    };
   }
 
   private released(path: string): void {
@@ -4456,6 +4465,7 @@ export class Launcher {
         port2,
         tmpfs(),
         {
+          checkedMkdir: true,
           symlinks: true,
           links: true,
           fifos: true,
