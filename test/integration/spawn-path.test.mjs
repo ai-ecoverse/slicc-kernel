@@ -153,6 +153,30 @@ test('a searched bare program name is limited by bytes before checking the cwd (
   assert.deepEqual([js, wasix], [expected, expected]);
 });
 
+test('WASIX posix_spawn and execv check cwd search permission before NAME_MAX for an unsearched bare name (#2281)', {
+  timeout: 120000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await kernel.users.add({ name: 'cone' });
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  const probe = [
+    'import errno,os',
+    'name = "x" * 256',
+    'for mode in (0o600, 0o700):',
+    ' os.chmod("/home/cone", mode)',
+    ' for fn in (lambda: os.posix_spawn(name,[name],{}), lambda: os.execv(name,[name])):',
+    '  try: fn()',
+    '  except OSError as e: print(errno.errorcode[e.errno])',
+  ].join('\n');
+  const r = await kernel.run(['python3', '-c', probe], { cwd: '/home/cone', user: 'cone' });
+  assert.deepEqual(r, {
+    status: 0,
+    stdout: 'EACCES\nEACCES\nENAMETOOLONG\nENAMETOOLONG\n',
+    stderr: '',
+  });
+});
+
 const SETUP = [
   'mkdir -p /tmp/pbin /tmp/later',
   "printf '#!/bin/sh\\necho script ran\\n' > /tmp/pbin/myscript",

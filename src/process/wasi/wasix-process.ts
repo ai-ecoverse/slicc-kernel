@@ -94,7 +94,8 @@ export class WasixProcess {
     if (req.pathLength >= PATH_MAX) throw new WasiError('ENAMETOOLONG');
     if (req.name === '') throw new WasiError('ENOENT');
     if (!req.name.includes('/')) {
-      if (overName(req.name)) throw new WasiError('ENAMETOOLONG');
+      if (req.search === false) this.componentLimit(req.name, cwd);
+      else if (overName(req.name)) throw new WasiError('ENAMETOOLONG');
       return { file: req.name, search: req.search };
     }
     this.componentLimit(req.name, cwd);
