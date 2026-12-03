@@ -120,22 +120,35 @@ export function cutoverWorker(send: (m: { cutoverAsk: Question }) => void) {
       waiting = { attempt, seq: ++seq, resolve };
       send({ cutoverAsk: { attempt, seq, ask: question } });
     });
-  async function run(attempt: number, scope: CutoverScope): Promise<never> {
+  async function run(
+    attempt: number,
+    scope: CutoverScope,
+    recheck?: () => Promise<'busy' | 'unavailable'>
+  ): Promise<never> {
     const notice = (reason: CutoverReason, retryable = false) =>
       ask(attempt, { op: 'notice', value: { scope, reason, retryable } });
+    const attemptVeto = async () => {
+      const managed = await ask(attempt, { op: 'acquire', value: scope });
+      if (managed !== 'held') return managed;
+      let verdict: 'busy' | 'unavailable' = 'unavailable';
+      if (recheck)
+        try {
+          verdict = await recheck();
+        } catch {}
+      if ((await ask(attempt, { op: 'release' })) !== 'released')
+        throw denied('Managed writer release failed');
+      return verdict;
+    };
     const choice = await notice('cutover-required');
     if (choice === 'cancel') throw abort();
     if (choice !== 'confirm') throw denied('Confirmation required');
     for (;;) {
-      const result = await ask(attempt, { op: 'acquire', value: scope });
-      if (result === 'busy') {
+      if ((await attemptVeto()) === 'busy') {
         const again = await notice('close-other-tabs', true);
         if (again === 'retry') continue;
         if (again === 'cancel') throw abort();
         throw denied('Unexpected retry choice');
       }
-      if (result === 'held' && (await ask(attempt, { op: 'release' })) !== 'released')
-        throw denied('Managed writer release failed');
       await notice('cutover-unavailable');
       throw denied(
         'This candidate cannot establish a kernel writer fence; no cutover was committed'

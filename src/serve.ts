@@ -5,6 +5,7 @@ import { type LockManagerLike, locksOf } from './client/protocol.ts';
 import { type ServedClient, serveClient } from './client/serve-client.ts';
 import { type ClipboardReply, clipboardAsker } from './clipboard-relay.ts';
 import { CUTOVER_PROTOCOL, type CutoverRequest, cutoverWorker } from './cutover.ts';
+import { fixtureWriterVeto } from './cutover-veto.ts';
 import { devicesAsker, devicesReplyOf } from './devices-relay.ts';
 import { embedderAsker, embedderReplyOf } from './embedder-relay.ts';
 import { portFacadeHook } from './facade/port.ts';
@@ -803,10 +804,20 @@ function cutoverStartup(port: KernelPort, deps: ServeDeps, initialized: () => bo
     )
       throw fsError('ECUTOVERUNAVAILABLE', 'Unknown or non-fixture root; no storage opened');
     try {
-      return await cutover.run(req.id, {
-        key: JSON.stringify([req.metadata, path]),
-        label: req.metadata,
-      });
+      const metadata = req.metadata;
+      return await cutover.run(
+        req.id,
+        { key: JSON.stringify([metadata, path]), label: metadata },
+        () =>
+          fixtureWriterVeto(
+            metadata,
+            async () => {
+              const now = await top.resolve(physical);
+              return now?.length === 1 && now[0] === metadata;
+            },
+            globalThis.navigator?.locks
+          )
+      );
     } catch (err) {
       if ((err as Error)?.name === 'AbortError')
         throw fsError('ECUTOVERABORTED', 'Cancelled before commit');
