@@ -11,10 +11,13 @@ async function legacy(protocol, to = '/new') {
     fs = new OpfsFs(root, meta);
   await fs.mkdir('/old');
   await fs.rename('/old', '/prior');
+  const [vacated] = await meta.get(['/old']);
   await fs.mkdir('/old');
   await fs.mkdir('/old/sub');
   await fs.writeFile('/old/sub/keep', 'original bytes');
   await fs.chmod('/old/sub/keep', 0o640);
+  await fs.flushing.dir;
+  await meta.update('/old', () => vacated);
   const [tomb] = await meta.get(['/old']);
   assert.ok(tomb.vacated);
   assert.notEqual(tomb.ino, inodeOf('/old'));

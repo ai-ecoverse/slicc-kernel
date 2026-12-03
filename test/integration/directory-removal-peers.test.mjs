@@ -50,6 +50,28 @@ function nextChange(fs, match) {
   return gate.promise;
 }
 
+test('peer directory watches receive the created names, not just their timestamp changes', {
+  timeout: 10000,
+}, async (t) => {
+  const { fs, other } = await peers(t);
+  await fs.mkdir('/watched');
+  const names = [];
+  const off = other.remoteChanges((c) => {
+    if (!c.content) names.push(...c.paths.filter((p) => p.startsWith('/watched/')));
+  });
+  const end = nextChange(other, (c) => c.removed?.directoryPath === '/end');
+  try {
+    await fs.createExclusive('/watched/file');
+    await fs.mkdir('/watched/dir');
+    await fs.mkdir('/end');
+    await fs.rm('/end');
+    await end;
+  } finally {
+    off();
+  }
+  assert.deepEqual(names, ['/watched/file', '/watched/dir']);
+});
+
 test('one recursive remove snapshots only directories held by a peer, without listing the tree', {
   timeout: 10000,
 }, async (t) => {
