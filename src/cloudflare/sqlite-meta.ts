@@ -6,6 +6,7 @@ import type {
   MetaStore,
   MetaUpdate,
 } from '../fs/meta.ts';
+import { abortedPreparation } from '../fs/meta.ts';
 import { PathMap } from '../fs/path-map.ts';
 import {
   decodeText,
@@ -179,6 +180,27 @@ class SqliteMeta implements MetaStore, Overlay {
     this.store.batch(() => {
       this.dropTree(to);
       this.carry(from, to, root, left);
+    });
+  }
+
+  async abortPreparation(path: string, at: number, second?: string) {
+    const store = this.store;
+    if (!store.transaction) return false;
+    store.flush();
+    if (store.dirty) return false;
+    this.cache.clear();
+    return store.atomically(() => {
+      const cancelled = abortedPreparation(
+        this.read(path),
+        at,
+        second,
+        second ? this.read(second) : undefined
+      );
+      if (!cancelled) return false;
+      persist(store, path, cancelled);
+      if (second) store.run('DELETE FROM slicc_meta WHERE path = ?', encodeText(second));
+      this.cache.clear();
+      return true;
     });
   }
 

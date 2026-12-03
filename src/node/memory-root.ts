@@ -287,10 +287,11 @@ class MemoryDirectory {
     }
   }
 
-  async discardEmptyClaim(name: string, claim: Handle): Promise<void> {
+  async discardEmptyClaim(name: string, claim: Handle, located?: () => boolean): Promise<void> {
     this.present();
     valid(name);
     if (
+      (located && !located()) ||
       this.children.get(name) !== claim ||
       (claim.kind === 'directory' ? claim.children.size : claim.data.size) !== 0
     )

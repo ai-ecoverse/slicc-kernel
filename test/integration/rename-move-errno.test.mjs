@@ -80,10 +80,10 @@ test('a failed byte copy restores moved children and leaves the uncopied source 
   await fs.writeFile('/src/next', 'still in source');
   const next = await dir.getFileHandle('next');
   next.move = undefined;
-  const claim = root.createExclusiveChild.bind(root);
-  t.mock.method(root, 'createExclusiveChild', async (name, kind) => {
-    const d = await claim(name, kind);
-    if (name === 'dst' && kind === 'directory') {
+  const prepare = root.prepareExclusiveDirectory.bind(root);
+  t.mock.method(root, 'prepareExclusiveDirectory', async (name, ...rest) => {
+    const d = await prepare(name, ...rest);
+    if (name === 'dst' && d) {
       const get = d.getFileHandle.bind(d);
       t.mock.method(d, 'getFileHandle', async (child, options) => {
         const f = await get(child, options);

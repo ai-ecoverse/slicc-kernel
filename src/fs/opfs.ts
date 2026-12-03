@@ -1,5 +1,12 @@
 import { SHARED_TTL_MS } from './changes.ts';
-import { bindDirectory, canClaimChild, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
+import {
+  bindDirectory,
+  canClaimChild,
+  canPrepareDirectory,
+  claimChild,
+  directoryAt,
+  stillAt,
+} from './legacy-copy.ts';
 import {
   bytesMatch,
   fillMissing,
@@ -12,6 +19,7 @@ import {
 import { longParent, overName, overPath } from './limits.ts';
 import {
   MemoryMeta,
+  type MetaChange,
   type MetaEntry,
   type MetaMoveGuard,
   type MetaMoveRoot,
@@ -22,6 +30,12 @@ import {
 import { noticeOf } from './notice.ts';
 import { chain, inherit, ownOf, ROOT_OWNER, sameOwner } from './owners.ts';
 import { PathMap } from './path-map.ts';
+import {
+  DirectoryPreparationError,
+  discardPreparedDirectories,
+  pendingPreparation,
+  preparedDirectory,
+} from './prepared-directory.ts';
 import { PrivatePaths, PrivateRename } from './private-rename.ts';
 import { holdsProtected, isProtected } from './protect.ts';
 import {
@@ -157,9 +171,12 @@ interface PeerMove {
 class Copies extends Map<string, { before: number; made: FileSystemFileHandle }> {
   manifest?: RenameManifest;
   rollForward = false;
+  preparedTarget?: string;
+  fileStarted = false;
 
-  constructor(meta: MetaStore, intent?: string, sharedTarget?: string) {
+  constructor(meta: MetaStore, intent?: string, sharedTarget?: string, preparedTarget?: string) {
     super();
+    this.preparedTarget = preparedTarget;
     if (intent) this.manifest = new RenameManifest(meta, intent, sharedTarget);
   }
 }
@@ -217,6 +234,7 @@ type MetaOp =
   | (typeof META_OPS)[number]
   | 'fresh'
   | 'recoveryRead'
+  | 'abortPreparation'
   | 'moveIfVacant'
   | 'updateDurably';
 
@@ -236,6 +254,7 @@ function sidecar(meta: MetaStore): MetaStore {
   const names: MetaOp[] = [...META_OPS];
   if (meta.fresh) names.push('fresh');
   if (meta.recoveryRead) names.push('recoveryRead');
+  if (meta.abortPreparation) names.push('abortPreparation');
   if (meta.moveIfVacant) names.push('moveIfVacant');
   if (meta.updateDurably) names.push('updateDurably');
   const ops = Object.fromEntries(names.map((op) => [op, guarded(op)])) as unknown as MetaStore;
@@ -2607,7 +2626,12 @@ export class OpfsFs implements KernelFs {
       const [first, second] = copying
         ? await this.copyIntents(source, staged, destination, target?.handle, root, owned)
         : [];
-      const copies = new Copies(this.meta, first, this.markableTarget(staged));
+      const copies = new Copies(
+        this.meta,
+        first,
+        this.markableTarget(staged),
+        first ? this.stableTarget(staged) : undefined
+      );
       await hooks.started?.().catch(async (err: unknown) => {
         for (const intent of [first, second]) {
           if (intent) await this.meta.update(intent, () => undefined);
@@ -2618,6 +2642,8 @@ export class OpfsFs implements KernelFs {
       const moved = await this.replacingTarget(targetStat !== null, () =>
         this.place(source.handle as Handle, dir, staging, copies, copying)
       ).catch(async (err) => {
+        if (first && err instanceof DirectoryPreparationError)
+          throw await this.holdPreparedFailure(first, err, !copies.fileStarted, second);
         if (first) {
           if ((err as { code?: string }).code === 'EEXIST') {
             if (this.fileMoves === movesBefore) {
@@ -2628,24 +2654,29 @@ export class OpfsFs implements KernelFs {
         }
         throw err;
       });
+      const boundStage = await this.boundCopyStage(second, moved, copies, staged);
+      const firstTarget = boundStage ? staged : destination;
       if (swap) await PLAIN.rm.call(this, destination);
-      if (second) await this.intend({ from: staged, to: destination, root, ...owned }, second);
-      left.copyCommit = await copies.manifest?.marker(destination);
-      await this.meta.move(source.path, destination, carry, left);
-      this.movePending(source.path, destination);
+      if (second)
+        await this.intend(
+          {
+            from: staged,
+            to: destination,
+            root,
+            ...(boundStage && { nativeSource: boundStage }),
+            ...this.stableFormat(),
+            ...owned,
+          },
+          second
+        );
+      left.copyCommit = await copies.manifest?.marker(firstTarget);
+      await this.meta.move(source.path, firstTarget, carry, left);
+      this.movePending(source.path, firstTarget);
       if (!moved && first)
-        await this.releaseSource(first, source.path, destination, left.ino, lock);
+        await this.releaseSource(first, source.path, firstTarget, left.ino, lock);
       else if (first) await this.retireIntent(first);
-      if (swap && second) {
-        const hidden = await dir.getDirectoryHandle(staging);
-        copies.manifest = new RenameManifest(this.meta, second, this.markableTarget(destination));
-        const placed = await this.place(hidden, dir, name, copies, copying);
-        if (!placed) {
-          const mark = vacatedAt(staged, await copies.manifest.marker(destination));
-          await this.meta.update(staged, () => mark);
-          await this.releaseSource(second, staged, destination, mark.ino, lock);
-        } else await this.retireIntent(second);
-      }
+      if (second)
+        await this.publishStage(second, dir, staged, destination, copies, boundStage, carry, lock);
       await this.restamp(destination, copies);
       this.changed(source.path, destination);
       this.touch(directoryStamp(), parentOf(source.path), parent.path);
@@ -2676,6 +2707,48 @@ export class OpfsFs implements KernelFs {
     }
   }
 
+  private async boundCopyStage(
+    second: string | undefined,
+    moved: boolean,
+    copies: Copies,
+    staged: string
+  ) {
+    if (!second || moved || !copies.preparedTarget) return undefined;
+    const id = await copies.manifest!.directoryId('');
+    if (!id || this.stableTargetId(staged) !== id) throw fsError('ESTALE', staged);
+    return id;
+  }
+
+  private async publishStage(
+    second: string,
+    dir: FileSystemDirectoryHandle,
+    staged: string,
+    destination: string,
+    copies: Copies,
+    boundStage: string | undefined,
+    carry: MetaMoveRoot,
+    lock?: string
+  ) {
+    const hidden = await dir.getDirectoryHandle(baseOf(staged));
+    if (boundStage && (await cleanupId(hidden)) !== boundStage) throw fsError('ESTALE', staged);
+    copies.manifest = new RenameManifest(this.meta, second, this.markableTarget(destination));
+    copies.preparedTarget = this.stableTarget(destination);
+    const placed = await this.place(hidden, dir, baseOf(destination), copies, true).catch(
+      async (err) => {
+        if (err instanceof DirectoryPreparationError)
+          throw await this.holdPreparedFailure(second, err, false);
+        throw err;
+      }
+    );
+    const mark = vacatedAt(staged, placed ? undefined : await copies.manifest.marker(destination));
+    if (boundStage) {
+      await this.meta.move(staged, destination, carry, mark);
+      this.movePending(staged, destination);
+    } else if (!placed) await this.meta.update(staged, () => mark);
+    if (!placed) await this.releaseSource(second, staged, destination, mark.ino, lock);
+    else await this.retireIntent(second);
+  }
+
   private async copyIntents(
     source: Located,
     staged: string,
@@ -2690,6 +2763,7 @@ export class OpfsFs implements KernelFs {
       from: source.path,
       to: staged,
       root,
+      ...this.stableFormat(),
       ...(swap && movable(handle) && { nativeSource: await cleanupId(handle) }),
       ...owned,
     });
@@ -2700,6 +2774,7 @@ export class OpfsFs implements KernelFs {
           root,
           replace: true,
           replaceId: await cleanupId(target!),
+          ...this.stableFormat(),
           ...owned,
         })
       : undefined;
@@ -2766,6 +2841,43 @@ export class OpfsFs implements KernelFs {
     await this.restamp(to, copies);
     this.changed(from, to);
     this.touch(directoryStamp(), parentOf(from), parentOf(to));
+  }
+
+  private async holdPreparedFailure(
+    intent: string,
+    err: DirectoryPreparationError,
+    reversible: boolean,
+    second?: string
+  ) {
+    const [entry] = await this.recoveryRead([intent]).catch(() => []);
+    const r = entry?.rename;
+    if (!entry || !r?.preparedDirectories)
+      return err.code === 'ENOSPC' ? pendingPreparation(err, intent) : err;
+    if (err.code === 'ENOSPC') {
+      let aborted = false;
+      try {
+        aborted = reversible && !!(await this.meta.abortPreparation?.(intent, r.at, second));
+        if (aborted) {
+          await this.cleanAbortedPreparation(intent, r);
+          return err;
+        }
+      } catch {}
+      await this.deferReplay(entry, err);
+      return pendingPreparation(err, r.from + ' -> ' + r.to, aborted);
+    }
+    if (err.code === 'EEXIST' && !(await this.meta.under(targetDirectoryRoot(intent))).length) {
+      if (second) await this.retireIntent(second);
+      await this.retireIntent(intent);
+      return err;
+    }
+    await this.deferReplay(entry, err);
+    return err;
+  }
+
+  private async cleanAbortedPreparation(intent: string, r: RenameRecord) {
+    await discardPreparedDirectories(this.root, this.meta, intent, r.to, r.replaceId);
+    await this.retireIntent(intent);
+    this.forget(r.to);
   }
 
   private async deferUnfinishedRoll(group: string, err: unknown) {
@@ -3308,19 +3420,13 @@ export class OpfsFs implements KernelFs {
       }
     }
     await this.beforePrivateCopy?.();
-    const intent = await this.intend({ from: source.path, to, root, privateCopy: true });
-    const copies = new Copies(this.meta, intent);
+    const { intent, copies, original } = await this.privateCopyIntent(source, to, target, root);
     try {
-      await this.duplicate(
-        handle,
-        dir,
-        name,
-        copies,
-        '',
-        target?.kind === 'directory' ? target : undefined
-      );
+      await this.duplicate(handle, dir, name, copies, '', original);
       await copies.manifest?.flush();
     } catch (err) {
+      if (err instanceof DirectoryPreparationError)
+        throw await this.holdPreparedFailure(intent, err, !copies.fileStarted);
       if ((err as { code?: string }).code === 'EEXIST') {
         await this.retireIntent(intent);
         throw err;
@@ -3338,6 +3444,31 @@ export class OpfsFs implements KernelFs {
       throw translate(err, to, 'write');
     }
     await this.commitPrivateCopy(source.path, to, root, intent, copies);
+  }
+
+  private async privateCopyIntent(
+    source: Located,
+    to: string,
+    target: Handle | undefined,
+    root: RenameRoot
+  ) {
+    const stable = source.handle?.kind === 'directory' ? this.stableTarget(to) : undefined,
+      original = target?.kind === 'directory' ? target : undefined;
+    const replaceId = stable && original ? await cleanupId(original) : undefined;
+    if (stable && original && !replaceId) throw fsError('ESTALE', to);
+    const intent = await this.intend({
+      from: source.path,
+      to,
+      root,
+      privateCopy: true,
+      ...(stable && { preparedDirectories: true }),
+      ...(replaceId && { replace: true, replaceId }),
+    });
+    if (replaceId && this.stableTargetId(to) !== replaceId) {
+      await this.retireIntent(intent);
+      throw fsError('ESTALE', to);
+    }
+    return { intent, original, copies: new Copies(this.meta, intent, undefined, stable) };
   }
 
   private async dropSwapIntent(intent: string, backup: string) {
@@ -3530,10 +3661,13 @@ export class OpfsFs implements KernelFs {
     rest: string,
     original?: FileSystemDirectoryHandle
   ): Promise<void> {
-    if (handle.kind === 'file') return this.copyBytes(handle, parent, name, { copies }, rest);
+    if (handle.kind === 'file') {
+      copies.fileStarted = true;
+      return this.copyBytes(handle, parent, name, { copies }, rest);
+    }
     await copies.manifest?.record(await copiedEntry(handle, rest));
-    const dir = original ?? (await this.copyDirectory(parent, name));
-    await copies.manifest?.bindDirectory(rest, dir);
+    const dir = original ?? (await this.newCopyDirectory(parent, name, copies, rest));
+    if (!copies.preparedTarget) await copies.manifest?.bindDirectory(rest, dir);
     this.others++;
     for await (const child of handle.values())
       await this.duplicate(child, dir, child.name, copies, rest + '/' + child.name);
@@ -3551,15 +3685,16 @@ export class OpfsFs implements KernelFs {
   }
 
   private observeRoll(intent: string, r: RenameRecord | undefined) {
-    if (r?.rollForward && r.sourceCleanup === undefined) {
-      this.rollTargets.set(intent, { to: r.to, group: r.rollForward });
+    const prepared = r?.preparedDirectories && (r.retry || this.stalled.get(intent)?.at === r.at);
+    if (r && (r.rollForward || prepared) && r.sourceCleanup === undefined) {
+      this.rollTargets.set(intent, { to: r.to, group: r.rollForward ?? intent });
       this.pendingSources.set(intent, r.from);
     } else this.rollTargets.delete(intent);
   }
 
   private async observeRollPhase(intent: string, r: RenameRecord | undefined) {
     this.observeRoll(intent, r);
-    if (!r?.rollForward || r.sourceCleanup !== undefined) return false;
+    if (!r || !this.rollTargets.has(intent)) return false;
     const [source] = await this.recoveryRead([r.from]);
     if (!source?.vacated || source.copyCommit?.intent !== intent || source.copyCommit.to !== r.to)
       return false;
@@ -3610,14 +3745,14 @@ export class OpfsFs implements KernelFs {
   }
 
   private holdReplay(intent: string, r: RenameRecord, wait: ReplayWait) {
-    this.observeRoll(intent, r);
     this.stalled.set(intent, {
       at: r.at,
       from: r.from,
       to: r.to,
       wait,
-      readable: r.retainedCopy || !!r.rollForward,
+      readable: r.retainedCopy || !!r.rollForward || r.preparedDirectories,
     });
+    this.observeRoll(intent, r);
     this.syncSourceReservation(intent, r.from);
   }
 
@@ -3633,6 +3768,7 @@ export class OpfsFs implements KernelFs {
     let live = true,
       reported = !!previous;
     try {
+      if (r.preparedDirectories) await this.recoveryRead([entry.path]);
       await (this.meta.updateDurably ?? this.meta.update).call(this.meta, entry.path, (current) => {
         const active = current?.rename;
         if (!active || active.at !== r.at || active.from !== r.from || active.to !== r.to) {
@@ -3788,7 +3924,10 @@ export class OpfsFs implements KernelFs {
     at = `${RENAMES}/${crypto.randomUUID()}`
   ): Promise<string> {
     const record = { ...rename, at: Date.now() * 1000 + (this.intents++ % 1000) };
-    await this.meta.update(at, () => ({ path: at, rename: record }));
+    await (rename.preparedDirectories
+      ? (this.meta.updateDurably ?? this.meta.update)
+      : this.meta.update
+    ).call(this.meta, at, () => ({ path: at, rename: record }));
     this.observeRoll(at, record);
     if (rename.emptyBackup) this.hiddenBackups.add(rename.emptyBackup);
     return at;
@@ -4184,10 +4323,18 @@ export class OpfsFs implements KernelFs {
     return this.admitReplay(intent, rename);
   }
 
+  private async updateReplayLock(intent: string, rename: RenameRecord, change: MetaChange) {
+    if (!rename.preparedDirectories) return this.meta.update(intent, change);
+    await this.recoveryRead([intent]);
+    return (this.meta.updateDurably ?? this.meta.update).call(this.meta, intent, change);
+  }
+
   private async admitReplay(intent: string, rename: RenameRecord): Promise<void> {
     const { from, to } = rename;
     const run = async (inside: OpfsFs, activeLock?: string) => {
-      const [live] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [intent]);
+      const [live] = rename.preparedDirectories
+        ? await this.recoveryRead([intent])
+        : await (this.meta.fresh ?? this.meta.get).call(this.meta, [intent]);
       const record = live?.rename;
       if (
         !record ||
@@ -4222,7 +4369,7 @@ export class OpfsFs implements KernelFs {
         async () => {
           let published = false;
           try {
-            await this.meta.update(intent, (current) => {
+            await this.updateReplayLock(intent, rename, (current) => {
               if (current?.rename?.at !== rename.at || current.rename.sourceCleanup !== undefined)
                 return current;
               published = true;
@@ -4233,7 +4380,7 @@ export class OpfsFs implements KernelFs {
             if (published) await run(view(this, { insideLocalReplay: true }), lock);
           } finally {
             if (published)
-              await this.meta.update(intent, (current) =>
+              await this.updateReplayLock(intent, rename, (current) =>
                 current?.rename?.lock === lock
                   ? { ...current, path: intent, rename: { ...current.rename, lock: rename.lock } }
                   : current
@@ -4257,6 +4404,7 @@ export class OpfsFs implements KernelFs {
   }
 
   private async precommitCopy(intent: string, rename: RenameRecord) {
+    if (rename.preparationAborted) return this.cleanAbortedPreparation(intent, rename);
     if (rename.rollForward && !rename.targetBound) return this.retireIntent(intent);
     const { from, to, root } = rename;
     const physical = await this.swapEntry(from),
@@ -4268,7 +4416,12 @@ export class OpfsFs implements KernelFs {
     )
       throw fsError('EBUSY', from);
     await this.meta.remove([manifestRoot(intent)]);
-    const copies = new Copies(this.meta, intent, this.markableTarget(to));
+    const copies = new Copies(
+      this.meta,
+      intent,
+      this.markableTarget(to),
+      rename.preparedDirectories ? to : undefined
+    );
     copies.rollForward = !!rename.rollForward;
     if (
       copies.rollForward &&
@@ -4276,7 +4429,10 @@ export class OpfsFs implements KernelFs {
     )
       throw fsError('EBUSY', to);
     if (left) {
-      const replaceId = await this.replayReplacement(intent, rename);
+      const replaceId =
+        rename.preparedDirectories && rename.privateCopy && rename.replace
+          ? rename.replaceId
+          : await this.replayReplacement(intent, rename);
       await this.placeReplay(rename, copies, replaceId);
     }
     if (!rename.privateCopy) return this.commitCoordinatedReplay(intent, rename, left, copies);
@@ -4297,7 +4453,11 @@ export class OpfsFs implements KernelFs {
       source = (await this.locate(from, false)).handle as Handle,
       parent = (await this.locate(parentOf(to), true)).handle as FileSystemDirectoryHandle;
     await this.checkReplaySidecar(to, replaceId, copies.manifest);
-    if (rename.retainedCopy && source.kind === 'directory') {
+    if (
+      (rename.retainedCopy ||
+        (rename.preparedDirectories && rename.privateCopy && rename.replace)) &&
+      source.kind === 'directory'
+    ) {
       const existing = await directoryAt(parent, baseOf(to));
       if (existing && (await matchingChildren(source, existing, false)) === undefined)
         throw fsError('EBUSY', to);
@@ -4398,6 +4558,8 @@ export class OpfsFs implements KernelFs {
     const target = await this.locked(
       at,
       async () => {
+        if (copies.preparedTarget && guardedTarget === undefined)
+          return this.preparedDirectory(parent, name, copies, rest, true);
         const recorded = await copies.manifest?.directoryId(rest),
           expected = guardedTarget ?? recorded;
         const found = await directoryAt(parent, name);
@@ -4586,6 +4748,7 @@ export class OpfsFs implements KernelFs {
 
   private async replayRecord(entry: MetaEntry, rename: RenameRecord): Promise<void> {
     const { from, to, root, emptyBackup, cleanupOnly, sourceCleanup } = rename;
+    if (rename.preparationAborted) return this.admitReplay(entry.path, rename);
     if (sourceCleanup !== undefined) return this.cleanSource(entry.path, from, sourceCleanup);
     if (emptyBackup) this.hiddenBackups.add(emptyBackup);
     if (emptyBackup && cleanupOnly) return this.cleanSwapIntent(entry.path, emptyBackup);
@@ -4763,6 +4926,7 @@ export class OpfsFs implements KernelFs {
       await copies.manifest?.flush();
     } catch (err) {
       if (
+        !(err instanceof DirectoryPreparationError) &&
         (err as { code?: string }).code !== 'EEXIST' &&
         handle.kind === 'directory' &&
         this.fileMoves === before
@@ -4843,6 +5007,48 @@ export class OpfsFs implements KernelFs {
     return true;
   }
 
+  private stableTargetId(path: string) {
+    return (
+      this.root as FileSystemDirectoryHandle & { directoryIdAt?(p: string): string | undefined }
+    ).directoryIdAt?.(path);
+  }
+
+  private stableTarget(to: string) {
+    return canPrepareDirectory(this.root) ? to : undefined;
+  }
+  private stableFormat(): Pick<RenameRecord, 'preparedDirectories'> {
+    return canPrepareDirectory(this.root) ? { preparedDirectories: true } : {};
+  }
+
+  private newCopyDirectory(
+    parent: FileSystemDirectoryHandle,
+    name: string,
+    copies: Copies | undefined,
+    rest: string
+  ) {
+    return copies?.preparedTarget
+      ? this.preparedDirectory(parent, name, copies, rest, false)
+      : this.copyDirectory(parent, name);
+  }
+
+  private preparedDirectory(
+    parent: FileSystemDirectoryHandle,
+    name: string,
+    copies: Copies,
+    rest: string,
+    replay: boolean
+  ) {
+    return preparedDirectory(
+      this.root,
+      parent,
+      name,
+      copies.preparedTarget! + rest,
+      copies.manifest!,
+      rest,
+      replay
+    );
+  }
+
   private async copyDirectory(parent: FileSystemDirectoryHandle, name: string) {
     if (canClaimChild(parent)) {
       const claimed = await claimChild(parent, name, 'directory');
@@ -4862,6 +5068,7 @@ export class OpfsFs implements KernelFs {
   ): Promise<void> {
     if (handle.kind === 'file') {
       if (options.restoring && (await this.handleExists(dir, name))) return;
+      if (options.copies) options.copies.fileStarted = true;
       if (options.copies?.rollForward) {
         if (await this.moveBoundChild(handle, dir, name)) return;
       } else if (!options.keepSource && (await this.moveChild(handle, dir, name))) return;
@@ -4870,8 +5077,10 @@ export class OpfsFs implements KernelFs {
     await options.copies?.manifest?.record(await copiedEntry(handle, rest));
     const target = options.restoring
       ? await this.io(dir.getDirectoryHandle(name, { create: true }))
-      : await this.copyDirectory(dir, name);
-    const keep = await options.copies?.manifest?.bindDirectory(rest, target);
+      : await this.newCopyDirectory(dir, name, options.copies, rest);
+    const keep =
+      !options.copies?.preparedTarget &&
+      (await options.copies?.manifest?.bindDirectory(rest, target));
     const nested =
       keep && !options.copies?.rollForward && !options.keepSource
         ? { ...options, keepSource: true }

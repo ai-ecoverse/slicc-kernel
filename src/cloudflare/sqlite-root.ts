@@ -866,13 +866,14 @@ class SqliteDirectoryHandle extends SqliteHandle {
     return id === undefined ? undefined : new SqliteFileHandle(this.files, id, name);
   }
 
-  async discardEmptyClaim(name: string, claim: Handle): Promise<void> {
+  async discardEmptyClaim(name: string, claim: Handle, located?: () => boolean): Promise<void> {
     this.present();
     valid(name);
     const files = this.files;
     files.store.batch(() => {
       const found = files.child(this.id, name);
       if (
+        (located && !located()) ||
         !found ||
         claim.files !== files ||
         claim.id !== found.id ||

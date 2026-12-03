@@ -169,6 +169,43 @@ export class RenameManifest {
     }
   }
 
+  async directoryReceipt(rest: string) {
+    const [entry] = await (this.meta.recoveryRead ?? this.meta.fresh ?? this.meta.get).call(
+      this.meta,
+      [targetDirectoryRoot(this.intent) + rest]
+    );
+    return entry;
+  }
+
+  async transitionDirectory(
+    rest: string,
+    old: Pick<MetaEntry, 'replayDirectory' | 'directoryPreparing'> | undefined,
+    id: string,
+    preparing: boolean,
+    located: () => boolean,
+    parentId: string
+  ) {
+    const path = targetDirectoryRoot(this.intent) + rest;
+    let saved = false;
+    await (this.meta.updateDurably ?? this.meta.update).call(this.meta, path, (entry) => {
+      if (
+        entry?.replayDirectory !== old?.replayDirectory ||
+        entry?.directoryPreparing !== old?.directoryPreparing ||
+        (entry?.replayParent !== undefined && entry.replayParent !== parentId) ||
+        !located()
+      )
+        return entry;
+      saved = true;
+      return {
+        path,
+        replayDirectory: id,
+        replayParent: parentId,
+        ...(preparing && { directoryPreparing: true }),
+      };
+    });
+    return saved;
+  }
+
   async directoryId(rest: string): Promise<string | undefined> {
     const [entry] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
       targetDirectoryRoot(this.intent) + rest,
