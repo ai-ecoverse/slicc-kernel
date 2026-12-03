@@ -990,7 +990,11 @@ export class OpfsFs implements KernelFs {
     return this.createGate.run(childKey ?? key, async () => {
       const locks = this.locks;
       if (!locks) return op();
-      if (this.remote && !this.insideLocalReplay && !(await this.remote.peered()))
+      if (
+        this.remote &&
+        !this.insideLocalReplay &&
+        !(this.creationJoined ? this.shared() : await this.remote.peered())
+      )
         return this.alone(op);
       let result!: T;
       const run = async () => {
@@ -3018,6 +3022,24 @@ export class OpfsFs implements KernelFs {
     return [...new Set([named, target])].filter((form) => form !== at);
   }
 
+  private creationJoined = false;
+
+  async creationOp(
+    name: string,
+    args: unknown[],
+    inner: (...args: unknown[]) => Promise<unknown>
+  ): Promise<unknown> {
+    if (this.privateRename) return this.privateOp(name, args, inner);
+    let inside: OpfsFs = this;
+    if (this.remote && this.locks && !this.creationJoined) {
+      await this.remote.peered();
+      inside = view(this, { creationJoined: true });
+    }
+    return inside.amongPeers()
+      ? inside.peerOp(name, args, inner)
+      : inside.alonePlain(name, inner, args);
+  }
+
   amongPeers(): boolean {
     return this.remote !== undefined && this.locks !== undefined && this.shared();
   }
@@ -4988,9 +5010,7 @@ const WRITES = [
   >;
   const inner = proto.createExclusive as (...args: unknown[]) => Promise<unknown>;
   proto.createExclusive = function (this: OpfsFs, ...args: unknown[]) {
-    if (this.privateRename) return this.privateOp('createExclusive', args, inner);
-    if (this.amongPeers()) return this.peerOp('createExclusive', args, inner);
-    return this.alonePlain('createExclusive', inner, args);
+    return this.creationOp('createExclusive', args, inner);
   };
 }
 
@@ -5006,6 +5026,11 @@ for (const [names, op] of [
     const inner = proto[name] as (...args: unknown[]) => Promise<unknown>;
     proto[name] = async function (this: OpfsFs, ...args: unknown[]) {
       try {
+        if (name === 'mkdir') {
+          const options = args[1] as MkdirOptions | undefined;
+          if (!options?.recursive || options.parent)
+            return await this.creationOp(name, args, inner);
+        }
         if (this.privateRename) return await this.privateOp(name, args, inner);
         if (op === 'read') await this.settledRename(args[0]);
         if (this.amongPeers() || name === 'writeSession')
