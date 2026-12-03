@@ -60,7 +60,8 @@ test('a tab that joins the root in the middle of a directory rename never sees t
     await kernelIn(late);
     const joiner = await sh(late, whole(dir));
     assert.ok(wholeAs(BIG)(joiner.stdout), `joiner, round ${round}: ${joiner.stdout}`);
-    assert.equal((await page.evaluate(() => window.mv)).status, 0);
+    const moved = await page.evaluate(() => window.mv);
+    assert.equal(moved.status, 0, moved.stderr);
     await late.evaluate(() => window.kernel.terminate());
     await late.close();
   }

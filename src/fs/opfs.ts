@@ -67,7 +67,14 @@ import {
   redirected,
   resolvePath,
 } from './types.ts';
-import { keptLock, PathGate, SHARED_PREFIX, UNLINKED_DIR } from './unlinked.ts';
+import {
+  keptLock,
+  PathGate,
+  SHARED_PREFIX,
+  type SharedLocks,
+  UNLINKED_DIR,
+  whenLast,
+} from './unlinked.ts';
 import { view } from './view.ts';
 
 const S_IFDIR = 0o040000;
@@ -2380,9 +2387,19 @@ export class OpfsFs implements KernelFs {
 
   private async removePhysical(path: string, recursive: boolean): Promise<void> {
     const [dir, name] = await this.parent(path);
-    await this.inDir(dir, (parent) =>
-      unlocked(name, () => this.io(parent.removeEntry(name, { recursive })))
-    ).catch((err: unknown) => {
+    await this.inDir(dir, async (parent) => {
+      const remove = () => unlocked(name, () => this.io(parent.removeEntry(name, { recursive })));
+      if (!recursive && path === '/' + UNLINKED_DIR && this.usesPathMarks()) {
+        if (
+          !(await whenLast(
+            this.locks as unknown as SharedLocks,
+            this.scratchDirectoryLock(),
+            remove
+          ))
+        )
+          throw fsError('EBUSY', path);
+      } else await remove();
+    }).catch((err: unknown) => {
       throw translate(err, path);
     });
   }
@@ -4639,6 +4656,20 @@ export class OpfsFs implements KernelFs {
     });
   }
 
+  private scratchDirectoryLock() {
+    return this.lockPrefix + 'scratch-directory';
+  }
+
+  private async claimScratch(lock: LockManagerLike, stage: string) {
+    let claim!: { scratch: FileSystemDirectoryHandle; tmp: FileSystemFileHandle };
+    await lock.request(this.scratchDirectoryLock(), async () => {
+      const scratch = await this.root.getDirectoryHandle(UNLINKED_DIR, { create: true });
+      if (await this.handleExists(scratch, stage)) throw fsError('EEXIST', stage);
+      claim = { scratch, tmp: await scratch.getFileHandle(stage, { create: true }) };
+    });
+    return claim;
+  }
+
   private async publishPortable(
     dir: FileSystemDirectoryHandle,
     name: string,
@@ -4655,9 +4686,7 @@ export class OpfsFs implements KernelFs {
     const stage = SHARED_PREFIX + crypto.randomUUID().replaceAll('-', '');
     let made!: FileSystemFileHandle;
     await lock.request(keptLock('/' + UNLINKED_DIR + '/' + stage), async () => {
-      const scratch = await this.root.getDirectoryHandle(UNLINKED_DIR, { create: true });
-      if (await this.handleExists(scratch, stage)) throw fsError('EEXIST', stage);
-      const tmp = await scratch.getFileHandle(stage, { create: true });
+      const { scratch, tmp } = await this.claimScratch(lock, stage);
       let placed = false;
       try {
         const move = (tmp as FileSystemFileHandle & MovableHandle).move;

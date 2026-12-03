@@ -70,6 +70,49 @@ test('a cold portable replay finishes a tree captured before a writable closed',
   assert.equal(await again.exists('/src'), false);
 });
 
+test('a joining peer cannot remove the empty scratch directory before the first portable claim', {
+  timeout: 10000,
+}, async (t) => {
+  const root = memoryRoot(),
+    meta = new MemoryMeta(),
+    channel = crypto.randomUUID(),
+    mover = new OpfsFs(root, meta, channel);
+  portable(t, root);
+  await mover.mkdir('/src');
+  await mover.writeFile('/src/f', 'original');
+  await mover.chmod('/src/f', 0o640);
+  (await root.getDirectoryHandle('src')).move = undefined;
+  const exists = mover.handleExists;
+  let swept = false;
+  let retained = false;
+  let peer;
+  let keeper;
+  t.mock.method(mover, 'handleExists', async function (dir, name) {
+    const found = await exists.call(this, dir, name);
+    if (!swept && dir.name === UNLINKED_DIR && name.startsWith('shared.') && !found) {
+      peer = new OpfsFs(root, meta, channel);
+      assert.ok(await peer.peers().joined());
+      keeper = new UnlinkedKeeper(peer, [], () => '/', { locks: navigator.locks });
+      await keeper.sweep('/');
+      retained = await root.getDirectoryHandle(UNLINKED_DIR).then(
+        (d) => d === dir,
+        () => false
+      );
+      swept = true;
+    }
+    return found;
+  });
+  await mover.rename('/src', '/dst');
+  assert.ok(swept);
+  assert.ok(retained);
+  await keeper.sweep('/');
+  await assert.rejects(root.getDirectoryHandle(UNLINKED_DIR), { name: 'NotFoundError' });
+  assert.equal(await peer.readFile('/dst/f'), 'original');
+  assert.equal((await peer.stat('/dst/f')).mode & 0o777, 0o640);
+  assert.equal(await mover.exists('/src'), false);
+  assert.deepEqual(await meta.under('/.slicc-renames'), []);
+});
+
 for (const mode of ['copy', 'replay'])
   test('portable ' +
     mode +
