@@ -1527,17 +1527,47 @@ export class OpfsFs implements KernelFs {
     for (const dir of dirs) this.absent.deleteTree(dir);
   }
 
-  private touch(stamp: DirectoryStamp, ...dirs: string[]): void {
-    this.notifyDirectories(dirs);
-    for (const dir of dirs) this.queueDirTime(dir, stamp);
+  private touch(stamp: DirectoryStamp, ...dirs: string[]): void | Promise<void> {
+    return this.recordDirTimes(dirs.map((path) => [path, stamp]));
+  }
+
+  private touchCreated(
+    stamp: DirectoryStamp,
+    parent: string,
+    path: string,
+    ino?: number
+  ): void | Promise<void> {
+    return this.recordDirTimes([
+      [parent, stamp],
+      [path, ino === undefined ? stamp : { ...stamp, ino }],
+    ]);
+  }
+
+  private recordDirTimes(entries: Array<[string, DirectoryStamp]>): void | Promise<void> {
+    this.notifyDirectories(entries.map(([path]) => path));
+    if (this.channel && this.meta.withDirectoryOrder)
+      return this.batched(
+        entries.map(([path, stamp]) => ({
+          path,
+          onVacatedAncestor: nothing,
+          change: (entry) => this.dirTimeAt(path, entry, stamp),
+        }))
+      );
+    for (const [path, stamp] of entries) this.queueDirTime(path, stamp);
     this.saveDirectoryTimes();
   }
 
-  private touchCreated(stamp: DirectoryStamp, parent: string, path: string, ino?: number): void {
-    this.notifyDirectories([parent, path]);
-    this.queueDirTime(parent, stamp);
-    this.queueDirTime(path, ino === undefined ? stamp : { ...stamp, ino });
-    this.saveDirectoryTimes();
+  private dirTimeAt(
+    path: string,
+    entry: MetaEntry | undefined,
+    stamp: DirectoryStamp,
+    retired?: Set<string>
+  ): MetaEntry | undefined {
+    if (!entry?.vacated) return directoryTime(path, entry, stamp);
+    if (stamp.ino !== undefined && stamp.ino === entry.ino)
+      return directoryTime(path, { ...occupied(entry), path }, stamp);
+    retired?.add(path);
+    return entry;
   }
 
   private saveDirectoryTimes(): void {
@@ -1573,11 +1603,7 @@ export class OpfsFs implements KernelFs {
           }),
           change: (entry) => {
             if (this.dirTimes.get(path) !== stamp) return entry;
-            if (!entry?.vacated) return directoryTime(path, entry, stamp);
-            if (stamp.ino !== undefined && stamp.ino === entry.ino)
-              return directoryTime(path, { ...occupied(entry), path }, stamp);
-            retired.add(path);
-            return entry;
+            return this.dirTimeAt(path, entry, stamp, retired);
           },
         }))
       );
@@ -2248,7 +2274,7 @@ export class OpfsFs implements KernelFs {
       } else {
         if (fields)
           await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
-        this.touchCreated(stamp, parentOf(path), path, ino);
+        return this.touchCreated(stamp, parentOf(path), path, ino);
       }
     });
   }
@@ -2330,7 +2356,7 @@ export class OpfsFs implements KernelFs {
         void this.remember(made, handle, true);
         await this.ordered([parentOf(made), made], async (stamp) => {
           if (owner) await this.stampNew(made, owner, false);
-          this.touchCreated(stamp, parentOf(made), made, ino);
+          return this.touchCreated(stamp, parentOf(made), made, ino);
         });
       },
       dir
@@ -2448,7 +2474,7 @@ export class OpfsFs implements KernelFs {
         );
       if (removed)
         this.channel?.postMessage({ removed, descendants, parentId, order: stamp.order });
-      this.touch(stamp, parent);
+      return this.touch(stamp, parent);
     });
   }
 
