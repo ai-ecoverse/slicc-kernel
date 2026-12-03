@@ -3,9 +3,47 @@ import { test } from 'node:test';
 import { inProcessMount } from '../../dist/driver.js';
 import { createNodeKernel, memoryRoot } from '../../dist/node.js';
 import { OpfsFs } from '../../src/fs/opfs.ts';
+import { PAGE, READAHEAD } from '../../src/fs/pages.ts';
+import { VfsNodes } from '../../src/kernel/vfs-file.ts';
 import { kernelFsHandlers } from '../../src/mount/fsa.ts';
 import { tmpfs } from '../../src/mount/tmpfs.ts';
 import { install } from './cf/sqlite-root-helpers.mjs';
+
+for (const ranged of [false, true]) {
+  test(`a detached ${ranged ? 'ranged' : 'whole-file'} description never fabricates unread contents`, async () => {
+    const path = '/log';
+    let ino = 1,
+      reads = 0;
+    const size = READAHEAD + PAGE;
+    const nodes = new VfsNodes({
+      stat: async () => ({ ino, dev: 4, size, ranged }),
+      readFileBuffer: async () => assert.fail('late named read'),
+      pread: async (_, offset, n) => {
+        assert.equal(ino, 1);
+        reads++;
+        return new Uint8Array(n).fill(65);
+      },
+      pwrite: async () => assert.fail('named write'),
+      truncate: async () => assert.fail('named truncate'),
+    });
+    const original = nodes.open(path, undefined, true, undefined, ino, 4);
+    if (ranged) assert.deepEqual(await original.pread(1, 0), Uint8Array.of(65));
+    nodes.open(path, undefined, false, undefined, ++ino, 4);
+    await assert.rejects(original.pread(1, READAHEAD), { code: 'ESTALE' });
+    if (ranged) {
+      assert.deepEqual(await original.pread(1, 0), Uint8Array.of(65));
+      await assert.rejects(original.pwrite(Uint8Array.of(42), READAHEAD + 3), { code: 'ESTALE' });
+      await original.pwrite(new Uint8Array(PAGE).fill(42), READAHEAD);
+      assert.deepEqual(await original.pread(1, READAHEAD + 3), Uint8Array.of(42));
+      assert.equal((await original.pread(1, size)).length, 0);
+    }
+    await original.truncate(0);
+    await original.pwrite(Uint8Array.of(66), 3);
+    assert.deepEqual(await original.pread(4, 0), Uint8Array.of(0, 0, 0, 66));
+    await original.flush();
+    assert.equal(reads, ranged ? 1 : 0);
+  });
+}
 
 for (const medium of ['no driver inode', 'local-folder']) {
   test(`a mounted ${medium} log remains readable and writable through its original descriptor after rotation`, async (t) => {

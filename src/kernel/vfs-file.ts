@@ -210,7 +210,6 @@ export class VfsNode {
   detach(): void {
     this.orphaned = true;
     this.ranged?.detach();
-    if (!this.ranged && !this.data) this.data = new Uint8Array(0);
     this.doubt = false;
     clearTimeout(this.writeBack);
     this.writeBack = undefined;
@@ -237,7 +236,10 @@ export class VfsNode {
     const at = this.path;
     const st = io && !this.orphaned ? await this.fs.stat?.(at).catch(() => undefined) : undefined;
     this.note(at, st);
-    if (this.orphaned) return this.ranged;
+    if (this.orphaned) {
+      if (!this.ranged && !this.data) throw new KernelError('ESTALE');
+      return this.ranged;
+    }
     if (io && st?.ranged) {
       this.ranged = new AsyncRangedFile(io, this.path, st.size ?? 0, st.version);
       return this.ranged;
@@ -278,6 +280,7 @@ export class VfsNode {
   async load(onFd = this.named === 0): Promise<Uint8Array> {
     if (this.revoked) throw new KernelError('EIO');
     while (!this.data) {
+      if (this.orphaned) throw new KernelError('ESTALE');
       const at = this.path;
       try {
         this.data = await this.fs.readFileBuffer(at);
@@ -504,6 +507,7 @@ export class VfsNode {
   async truncate(size: number): Promise<void> {
     await this.settled();
     await this.fits(size);
+    if (this.orphaned && size === 0 && !this.ranged) this.data = new Uint8Array(0);
     const ranged = await this.prepare();
     if (ranged) {
       ranged.truncate(size);

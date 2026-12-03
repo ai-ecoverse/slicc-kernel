@@ -1,5 +1,6 @@
 import type { ChangeView } from './changes.ts';
 import { Pages, RUN, WRITEBACK } from './pages.ts';
+import { fsError } from './types.ts';
 
 type WatchStat = {
   size: number;
@@ -256,7 +257,7 @@ export class AsyncRangedFile {
 
   private async fetch(runs: Array<[number, number]>): Promise<void> {
     for (const [start, n] of runs) {
-      if (!this.io) return;
+      if (!this.io) throw fsError('ESTALE', this.path);
       this.pages.fill(start, await this.io.pread(this.path, start, n, this.version));
     }
   }

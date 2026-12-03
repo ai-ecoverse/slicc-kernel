@@ -710,7 +710,9 @@ describe('orphaned kernel file descriptions', () => {
     calls.length = 0;
     assert.deepEqual(await old.pread(1, 0), Uint8Array.of(97));
     await old.pwrite(new Uint8Array(9 * 1024 * 1024), 0);
-    assert.deepEqual(await old.pread(1, 9 * 1024 * 1024 + 1), Uint8Array.of(0));
+    assert.deepEqual(await old.pread(1, 9 * 1024 * 1024 - 1), Uint8Array.of(0));
+    await assert.rejects(old.pread(1, 9 * 1024 * 1024 + 1), { code: 'ESTALE' });
+    assert.equal((await old.pread(1, 10 * 1024 * 1024)).length, 0);
     await old.flush();
     assert.deepEqual(calls, []);
   });
