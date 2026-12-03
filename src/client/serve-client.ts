@@ -131,14 +131,13 @@ async function fsCall(
 ): Promise<Answer> {
   const path = (i: number) => fs.resolvePath('/', String(args[i]));
   if (g) {
-    const denied = await Promise.resolve((CLIENT_CHECKS[method] as ClientCheck)(g, path)).then(
-      () => false,
-      (err: unknown) => {
-        if (method === 'exists') return true;
-        throw err;
-      }
-    );
-    if (denied) return { result: false };
+    try {
+      const checked = await (CLIENT_CHECKS[method] as ClientCheck)(g, path);
+      if (checked === 'existing-directory') return { result: true };
+    } catch (err) {
+      if (method === 'exists') return { result: false };
+      throw err;
+    }
   }
   switch (method) {
     case 'readFile': {

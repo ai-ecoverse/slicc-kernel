@@ -85,8 +85,8 @@ src=$1; shift; for p in "$@"; do
   err=$( (set -C; : > "$p") 2>&1); rc=$?; echo "set -C $p rc=$rc $(said "$err")"
 done`;
 
-async function setup(t) {
-  const kernel = await createNodeKernel({ users: 'enforce' });
+async function setup(t, options = {}) {
+  const kernel = await createNodeKernel({ users: 'enforce', ...options });
   t.after(() => kernel.terminate());
   for (const name of ['wasm-bash', 'wasm-coreutils', 'wasix-python']) await install(kernel, name);
   await kernel.users.add({ name: 'alice' });
@@ -103,7 +103,7 @@ async function setup(t) {
     [
       'bash',
       '-c',
-      'mkdir -p /home/alice/x /home/pub && echo > /home/alice/f && echo > /home/pub/f && ln -s missing /home/pub/dangling && ln -s /home/pub /home/via && chown -R alice:alice /home/alice /home/pub && chmod 700 /home/alice && chmod 755 /home/pub && for u in alice bob root; do echo s > /tmp/src-$u && chown $u /tmp/src-$u; done',
+      'mkdir -p /home/alice/x /home/pub && echo > /home/alice/f && echo > /home/alice/x/f && chmod 755 /home/alice/x && mkdir /home/pub/dir && ln -s dir /home/pub/to-dir && echo > /home/pub/f && ln -s missing /home/pub/dangling && ln -s /home/pub /home/via && chown -R alice:alice /home/alice /home/pub && chmod 700 /home/alice && chmod 755 /home/pub && for u in alice bob root; do echo s > /tmp/src-$u && chown $u /tmp/src-$u; done',
     ],
     { cwd: '/' }
   );
@@ -114,6 +114,8 @@ async function setup(t) {
     return r.stdout;
   };
   return {
+    kernel,
+    as,
     py: (user, ops, ...paths) =>
       as(user, ['python3', '-c', PY, `/tmp/src-${user}`, ops.join(','), ...paths]),
     js: (user, ops, ...paths) => as(user, ['jsapp', `/tmp/src-${user}`, ops.join(','), ...paths]),
@@ -144,7 +146,7 @@ const rows = (ops, paths, code) =>
     )
     .join('');
 
-const shRows = (paths, src, rc, msg) =>
+const shRows = (paths, src, rc, msg, moveMsg = msg) =>
   paths
     .map((p) =>
       [
@@ -154,7 +156,7 @@ const shRows = (paths, src, rc, msg) =>
         `mknod ${p} p rc=${rc} ${msg}`,
         `ln -s /tmp ${p} rc=${rc} ${msg}`,
         `ln -T ${src} ${p} rc=${rc} ${msg}`,
-        `mv -T ${src} ${p} rc=${rc} ${msg}`,
+        `mv -T ${src} ${p} rc=${rc} ${moveMsg}`,
         `set -C ${p} rc=${rc} ${msg}`,
       ]
         .map((line) => `${line}\n`)
@@ -166,6 +168,7 @@ const HIDDEN = [
   '/home/alice/x',
   '/home/alice/f',
   '/home/alice/nx',
+  '/home/alice/x/f',
   '/home/alice/x/y',
   '/home/alice/nx/y',
 ];
@@ -221,6 +224,77 @@ for (const [runtime, ops] of [
     assert.equal(await run('bob', ops, ...missing), rows(ops, missing, 'EACCES'));
   });
 }
+
+test('recursive mkdir distinguishes files from directories without write permission (#2230)', async (t) => {
+  const { js } = await setup(t);
+  const ops = ['mkdir-p'];
+  for (const [p, code] of [
+    ['/home/pub/f', 'EEXIST'],
+    ['/home/pub/dir', 'ok'],
+    ['/home/pub/to-dir', 'ok'],
+    ['/home/pub/dangling', 'EEXIST'],
+    ['/home/pub/new', 'EACCES'],
+  ]) {
+    assert.equal(await js('bob', ops, p), rows(ops, [p], code));
+  }
+});
+
+test('exclusive copy and Unix socket bind report a name collision before parent write permission (#2230)', async (t) => {
+  const { kernel, as } = await setup(t);
+  await kernel.writeFile(
+    '/tmp/copy.wasm',
+    await readFile(new URL('fixtures/copytest/bin/copytest.wasm', import.meta.url)),
+    { mode: 0o755 }
+  );
+  const bind =
+    'import errno,socket,sys\nwith socket.socket(socket.AF_UNIX) as s:\n try: s.bind(sys.argv[1]); print("bound")\n except OSError as e: print(errno.errorcode[e.errno])';
+  for (const [p, copy, socket] of [
+    ['/home/pub/f', 'File exists', 'EADDRINUSE'],
+    ['/home/pub/new', 'Permission denied', 'EACCES'],
+  ]) {
+    const got = [
+      await as('bob', ['/tmp/copy.wasm', 'copy', '/tmp/src-bob', p, '640', '1']),
+      await as('bob', ['python3', '-c', bind, p]),
+    ];
+    assert.deepEqual(got, [`copy ${p}: ${copy}\n`, socket + '\n']);
+  }
+});
+
+test('a missing create in a searchable unwritable directory on a read-only mount gives EROFS (#2230)', async (t) => {
+  const { kernel, js, py } = await setup(t);
+  await kernel.mount({
+    type: 'tmpfs',
+    source: 'none',
+    target: '/home/pub/dir',
+    options: { ro: '', mode: '0555' },
+  });
+  const p = '/home/pub/dir/new';
+  for (const [run, ops] of [
+    [js, ['mkdir', 'sync-mkdir', 'mkdir-p', 'symlink', 'sync-symlink']],
+    [py, ['mkdir', 'mkfifo', 'symlink', 'link', 'excl']],
+  ])
+    assert.equal(await run('bob', ops, p), rows(ops, [p], 'EROFS'));
+});
+
+test('Emscripten create commands distinguish occupied and missing names in a searchable unwritable directory (#2230)', async (t) => {
+  const { sh } = await setup(t);
+  for (const [p, code] of [
+    ['/home/pub/f', 'EEXIST'],
+    ['/home/pub/new', 'EACCES'],
+  ])
+    assert.equal(await sh('bob', p), shRows([p], '/tmp/src-bob', 1, code, 'EACCES'));
+});
+
+test('create errors under an unsearchable ancestor do not depend on path protection (#2230)', async (t) => {
+  const visible = '/home/pub/dir/reserved';
+  const hidden = ['/home/alice/x/reserved', '/home/alice/x/other'];
+  const { js, py } = await setup(t, { protect: { paths: [visible, hidden[0]] } });
+  const visibleOps = ['mkdir', 'sync-mkdir', 'symlink', 'sync-symlink'];
+  assert.equal(await js('bob', visibleOps, visible), rows(visibleOps, [visible], 'EROFS'));
+  const jsOps = [...visibleOps, 'link', 'sync-link', 'excl', 'sync-excl'];
+  assert.equal(await js('bob', jsOps, ...hidden), rows(jsOps, hidden, 'EACCES'));
+  assert.equal(await py('bob', NO_RENAME_PY, ...hidden), rows(NO_RENAME_PY, hidden, 'EACCES'));
+});
 
 test('rename into a non-directory parent returns ENOTDIR for root and an ordinary user (#1699)', {
   timeout: 300_000,
