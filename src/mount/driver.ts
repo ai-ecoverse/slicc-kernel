@@ -43,6 +43,12 @@ export interface FilesystemHandlers {
   read(fh: number, offset: number, size: number): Promise<Uint8Array>;
   write(fh: number, offset: number, bytes: Uint8Array): Promise<void>;
   release(fh: number): Promise<void>;
+  createChecked?(
+    path: string,
+    parentId: number | string,
+    kind: 'file' | 'fifo',
+    owner?: DriverOwner
+  ): Promise<void>;
   mkdir(path: string, owner?: DriverOwner, parentId?: number | string): Promise<void>;
   rmdir(path: string): Promise<void>;
   unlink(path: string): Promise<void>;
@@ -127,10 +133,25 @@ function mkdir(
   return owner ? h.mkdir(req.path, owner) : h.mkdir(req.path);
 }
 
+function checkedCreate(
+  h: FilesystemHandlers,
+  req: Extract<DriverRequest, { op: 'create-checked' }>,
+  caps: DriverCapabilities
+) {
+  if (!caps.checkedCreate || !h.createChecked) throw fsError('ENOTSUP', req.path);
+  if (
+    (typeof req.parentId !== 'string' && !Number.isSafeInteger(req.parentId)) ||
+    (req.kind !== 'file' && req.kind !== 'fifo')
+  )
+    throw fsError('EINVAL', req.path);
+  if (req.kind === 'fifo' && !caps.fifos) throw fsError('EPERM', req.path);
+  return h.createChecked(req.path, req.parentId, req.kind, ownerOf(req));
+}
+
 async function dispatch(
   h: FilesystemHandlers,
   req: DriverRequest,
-  checkedMkdir: boolean
+  caps: DriverCapabilities
 ): Promise<unknown> {
   switch (req.op) {
     case 'getattr':
@@ -158,8 +179,10 @@ async function dispatch(
       return h.write(req.fh, req.offset, req.bytes);
     case 'release':
       return h.release(req.fh);
+    case 'create-checked':
+      return checkedCreate(h, req, caps);
     case 'mkdir':
-      return mkdir(h, req, checkedMkdir);
+      return mkdir(h, req, caps.checkedMkdir === true);
     case 'rmdir':
       return h.rmdir(req.path);
     case 'unlink':
@@ -200,7 +223,7 @@ export function serveFilesystem(
   options: { owned?: boolean } = {}
 ): ServedFilesystem {
   let open = false;
-  let checkedMkdir = false;
+  let caps: DriverCapabilities = {};
   const reply = (message: object, transfer: Transferable[] = []) =>
     port.postMessage(message, transfer);
   async function hello(message: KernelDriverHello): Promise<void> {
@@ -212,8 +235,7 @@ export function serveFilesystem(
     try {
       const refined = await handlers.mount?.(message.mount);
       open = true;
-      const caps = { ...capabilities, ...refined };
-      checkedMkdir = caps.checkedMkdir === true;
+      caps = { ...capabilities, ...refined };
       reply({
         hello: { protocol: DRIVER_PROTOCOL, capabilities: caps },
       });
@@ -235,7 +257,7 @@ export function serveFilesystem(
       return;
     }
     if (!open) return;
-    dispatch(handlers, data, checkedMkdir).then(
+    dispatch(handlers, data, caps).then(
       (result) => {
         if (result instanceof Uint8Array) {
           const whole = result.byteOffset === 0 && result.byteLength === result.buffer.byteLength;

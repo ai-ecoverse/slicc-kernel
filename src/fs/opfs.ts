@@ -42,6 +42,7 @@ import {
 } from './rename-cleanup.ts';
 import { manifestRoot, RenameManifest, storedStamps } from './rename-manifest.ts';
 import {
+  type CheckedParent,
   type CopyOptions,
   type DirectoryMatch,
   directoryRef,
@@ -995,12 +996,15 @@ export class OpfsFs implements KernelFs {
     dir: FileSystemDirectoryHandle,
     name: string,
     kind: K,
-    path: string
+    path: string,
+    checked = false
   ) {
     if (!canClaimChild(dir)) return undefined;
-    const parts = await this.root.resolve(dir);
+    const where = this.root.resolve(dir);
+    const parts = checked ? await this.io(where).catch(() => null) : await where;
     if (!parts) throw fsError('ESTALE', path);
     const at = resolvePath('/' + parts.join('/'), name);
+    if (checked && at !== path) throw fsError('ESTALE', path);
     const read = this.meta.fresh ?? this.meta.get;
     if ((await read.call(this.meta, [at]))[0]?.link !== undefined) throw this.taken(at, path);
     const child = await this.io(claimChild(dir, name, kind));
@@ -2190,9 +2194,12 @@ export class OpfsFs implements KernelFs {
     name: string,
     path: string,
     owner: NewOwner | undefined,
-    exclusive = false
+    exclusive = false,
+    checked = false
   ) {
-    const claimed = exclusive ? await this.claimNew(dir, name, 'directory', path) : undefined;
+    const claimed = exclusive
+      ? await this.claimNew(dir, name, 'directory', path, checked)
+      : undefined;
     const prepared = claimed
       ? await this.prepareClaimed(dir, name, path, claimed)
       : { at: path, ino: await this.prepareCreation(path, exclusive) };
@@ -2251,7 +2258,16 @@ export class OpfsFs implements KernelFs {
     await this.createDirectory(parent.handle, baseOf(path), made, owner);
   }
 
-  private async mkdirExcl(path: string, { owner, parent: ref }: MkdirOptions): Promise<void> {
+  private async createInParent(
+    path: string,
+    ref: object | undefined,
+    create: (
+      dir: FileSystemDirectoryHandle,
+      name: string,
+      physical: string,
+      checked: boolean
+    ) => Promise<void>
+  ): Promise<void> {
     if (normalizePath(path) === '/') throw fsError('EEXIST', path);
     const at = parentOf(path);
     const parent = ref
@@ -2265,44 +2281,53 @@ export class OpfsFs implements KernelFs {
     await this.locked(
       physical,
       async () => {
-        if (ref) {
+        const checkedClaim = ref !== undefined && canClaimChild(dir);
+        if (ref && !checkedClaim) {
           const where = await this.io(this.root.resolve(dir)).catch(() => null);
           if (!where || `/${where.join('/')}` !== parent.path) throw fsError('ESTALE', path);
         }
-        if (await this.handleExists(dir, name)) throw this.taken(physical, path);
+        await this.checkCreation(dir, name, physical, path, checkedClaim);
         this.forget(physical);
-        this.refuse(physical);
-        await this.createDirectory(dir, name, physical, owner, true);
+        await create(dir, name, physical, checkedClaim);
       },
       dir
     );
   }
 
-  async createExclusive(path: string, owner?: NewOwner): Promise<void> {
-    if (normalizePath(path) === '/') throw fsError('EEXIST', path);
-    const parent = await this.exactly(() => this.locate(parentOf(path), true));
-    if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', path);
-    const dir = parent.handle;
-    const name = baseOf(path);
-    const physical = resolvePath(parent.path, name);
-    await this.locked(
-      physical,
-      async () => {
-        if (await this.handleExists(dir, name)) throw this.taken(physical, path);
-        this.forget(physical);
-        this.refuse(physical);
-        const claimed = await this.claimNew(dir, name, 'file', physical);
-        const { at: made, ino } = claimed
-          ? await this.prepareClaimed(dir, name, physical, claimed)
-          : { at: physical, ino: await this.prepareCreation(physical, true) };
-        const handle = claimed ?? (await this.io(dir.getFileHandle(name, { create: true })));
-        const stamp = directoryStamp();
-        void this.remember(made, handle, true);
-        await this.stampNew(made, owner, false);
-        this.touchCreated(stamp, parentOf(made), made, ino);
-      },
-      dir
+  private async checkCreation(
+    dir: FileSystemDirectoryHandle,
+    name: string,
+    physical: string,
+    path: string,
+    atomic: boolean
+  ) {
+    if (!atomic && (await this.handleExists(dir, name))) throw this.taken(physical, path);
+    try {
+      this.refuse(physical);
+    } catch (err) {
+      if (atomic && (await this.handleExists(dir, name))) throw this.taken(physical, path);
+      throw err;
+    }
+  }
+
+  private mkdirExcl(path: string, { owner, parent }: MkdirOptions): Promise<void> {
+    return this.createInParent(path, parent, (dir, name, physical, checked) =>
+      this.createDirectory(dir, name, physical, owner, true, checked)
     );
+  }
+
+  createExclusive(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
+    return this.createInParent(path, into?.parent, async (dir, name, physical, checked) => {
+      const claimed = await this.claimNew(dir, name, 'file', physical, checked);
+      const { at: made, ino } = claimed
+        ? await this.prepareClaimed(dir, name, physical, claimed)
+        : { at: physical, ino: await this.prepareCreation(physical, true) };
+      const handle = claimed ?? (await this.io(dir.getFileHandle(name, { create: true })));
+      const stamp = directoryStamp();
+      void this.remember(made, handle, true);
+      await this.stampNew(made, owner, false);
+      this.touchCreated(stamp, parentOf(made), made, ino);
+    });
   }
 
   private taken(physical: string, path: string): Error {
