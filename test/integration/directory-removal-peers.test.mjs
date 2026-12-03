@@ -134,6 +134,54 @@ test('peer removals can overlap while a held-directory open waits for both (#235
   }
 });
 
+test('a peer can change the namespace during a held spawn FIFO wait and cancellation drops the end (#2423)', {
+  timeout: 12000,
+}, async (t) => {
+  const { fs, other } = await peers(t, {}, true);
+  await fs.mkdir('/held');
+  await fs.createExclusive('/held/f', { uid: 0, gid: 0, mode: 0o600, fifo: true });
+  await other.mkdir('/unrelated');
+  const host = new Launcher({ fs, users: 'off', createWorker: assert.fail });
+  t.after(() => host.unmountAll());
+  const slot = await host.cwds.hold('/');
+  t.after(() => host.cwds.release(slot));
+  const parent = new WasmProcess(8, new FdTable(), {
+    fs,
+    fifos: host.fifos,
+    reservePid: () => 9,
+    ...host.heldFor(8, slot),
+  });
+  t.after(() => parent.fds.closeAll());
+  const dir = parent.reserveDirectory(undefined, 3, { dir: '/held' }, await fs.stat('/held'));
+  const frame = parent.spawnFrame({}, '/');
+  t.after(() => frame.close());
+  await frame.directory({ path: '/held', fd: dir });
+  await frame.operand('f', 'open');
+  const before = frame.child.fds.numbers();
+  const waiting = Promise.withResolvers();
+  const cancel = new AbortController();
+  const deadline = AbortSignal.timeout(5000);
+  const req = { op: 'fd-open-vfs', fifo: true, path: '/held/f', flags: 0, position: 0 };
+  const result = frame.child.syscall(
+    { ...req, spawnOperand: 'f' },
+    AbortSignal.any([deadline, cancel.signal]),
+    waiting.resolve
+  );
+  try {
+    assert.equal(await Promise.race([waiting.promise.then(() => 'waiting'), result]), 'waiting');
+    await other.rename('/unrelated', '/moved');
+    await other.rm('/moved');
+    assert.equal(deadline.aborted, false, 'namespace changes must not need cancellation');
+    assert.equal(host.fifos.size(), 1);
+  } finally {
+    cancel.abort();
+  }
+  assert.equal((await result).errno, 'EINTR');
+  assert.deepEqual(frame.child.fds.numbers(), before);
+  assert.equal(host.fifos.size(), 0);
+  assert.equal((await parent.syscall({ ...req, flags: 0o4001 })).errno, 'ENXIO');
+});
+
 function nextChange(fs, match) {
   const gate = Promise.withResolvers();
   const off = fs.remoteChanges((change) => {
