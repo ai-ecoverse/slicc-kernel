@@ -108,7 +108,7 @@ export type AsyncProgram = Omit<WasmProgram, 'module'> & { image: string };
 
 export type AsyncProcessInit = Omit<
   WasmProcessInitMsg,
-  'sab' | 'changes' | 'held' | 'program' | 'fork'
+  'sab' | 'changes' | 'directorySlots' | 'held' | 'program' | 'fork'
 > & {
   program: AsyncProgram;
   held?: Omit<HeldCwdInit, 'sab'>;
