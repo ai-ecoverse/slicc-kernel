@@ -49,20 +49,20 @@
 
    The fixes, each a constant. RemoteWatch.cfg and the other configurations without Broken in
    their name have them all; RemoteWatchBroken<Fix>.cfg is the model without that one, and must
-   break. Four are on main:
+   break. Five are on main:
      FixAliveFirst    join() queries only once the alive lock is granted (#912)
      FixFlushMourn    flushingAt() mourns the peer, and a mourn that finds no lock ends the
                       peer's flush (flushedAt), so a peer that closes between `flushing` and
                       `here` does not hold peered() for ever (#1556, #1557)
      FixPruneWaits    prune() ends the waits on a tab it drops (#1668)
+     FixPruneKnown    prune() drops only tabs it knew before its query; found with this model
      FixAskGone       a tab declared gone is remembered (`departed`): ask() to it ends at once,
                       and holds from it are ignored; found with this model
-   and two are proposed, found with this model, and not on main yet (the Code: block below is
-   main's, so their Broken configurations are main):
+   and one is proposed, found with this model, and not on main yet (the Code: block below is
+   main's, so its Broken configuration is main):
      FixJoinAll       join() waits until every tab whose alive lock its query saw has said hello,
                       flushing or here, or has closed (it mourns each, and the mourn ends the
                       wait), up to JOIN_WAIT_MS, and not for the first answer only
-     FixPruneKnown    prune() drops only tabs it knew before its query
    And assumptions, of which two have their Broken configuration:
      Timing           a tab has read what a peer posted before closing by the time it is granted
                       that peer's alive lock (LockService's)
@@ -117,7 +117,7 @@
      src/fs/remote.ts RemoteWatch.heldWithin 38de1e6f
      src/fs/remote.ts RemoteWatch.ask 4bceb2e4
      src/fs/remote.ts RemoteWatch.acked a8f861c9
-     src/fs/remote.ts RemoteWatch.prune 08bb82c3
+     src/fs/remote.ts RemoteWatch.prune e3d794fc
      src/fs/remote.ts RemoteWatch.wrote 26dce0e0
      src/fs/remote.ts RemoteWatch.acks 6d4e9f43
      src/fs/unlinked.ts UnlinkedKeeper.peerKeep 94eaa962

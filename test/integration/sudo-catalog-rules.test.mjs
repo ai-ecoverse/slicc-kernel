@@ -706,6 +706,54 @@ test('sudo identifies writable env files, pins their contents and does not offer
   assert.notEqual(asked.at(-1).chainSha256, first.chainSha256);
 });
 
+test('only the kernel owner sees when a NOPASSWD rule lacks the environment chain pin', async (t) => {
+  const { kernel, run, asked } = await boot(t, () => 'once');
+  const dir = '/node_modules/env-pin';
+  const input = `${cwd}/preferences`;
+  await kernel.writeFile(`${dir}/package.json`, manifest('${cwd}/preferences'));
+  await kernel.writeFile(`${dir}/show.mjs`, emit);
+  const cmnd = 'Cmnd /usr/bin/pick';
+  const policy = (...lines) =>
+    kernel.writeFile('/etc/sudoers.d/self', lines.join('\n') + '\n', { mode: 0o440 });
+  const denied = {
+    status: 1,
+    stdout: '',
+    stderr: 'sudo: cone is not allowed to run pick as cone\n',
+  };
+  const hint =
+    /DENIED='NOPASSWD rule requires ChainSha256 for a writable environment file or missing path'/;
+  const last = async () => (await kernel.sudoAudit()).at(-1);
+  await policy(`NOPASSWD cone (cone) ${cmnd}`);
+  assert.deepEqual(await run('-n', 'pick'), denied);
+  assert.match(await last(), hint);
+  await kernel.writeFile(input, 'private contents');
+  assert.deepEqual(await run('-n', 'pick'), denied);
+  assert.match(await last(), hint);
+  assert.doesNotMatch(await last(), /preferences|private contents/);
+  await policy(`NOPASSWD cone (cone) Sha256 none ${cmnd}`, `cone (cone) ${cmnd}`);
+  assert.deepEqual(await run('-n', 'pick'), {
+    ...denied,
+    stderr: 'sudo: a password is required\n',
+  });
+  assert.match(await last(), hint);
+  assert.equal(asked.length, 0);
+  assert.equal((await run('pick')).stdout, input + '\n');
+  const pin = asked[0].chainSha256;
+  await policy(`NOPASSWD cone (cone) ChainSha256 ${pin} Sha256 none ${cmnd}`);
+  assert.equal((await run('-n', 'pick')).stdout, input + '\n');
+  assert.match(await last(), /ALLOWED=NOPASSWD/);
+  await kernel.writeFile(input, 'changed');
+  for (const line of [
+    `NOPASSWD cone (cone) ChainSha256 ${pin} Sha256 none ${cmnd}`,
+    `NOPASSWD cone (cone) Sha256 /other=${'a'.repeat(64)} ${cmnd}`,
+    `NOPASSWD cone (cone) ${cmnd} other-arg`,
+  ]) {
+    await policy(line);
+    assert.deepEqual(await run('-n', 'pick'), denied);
+    assert.match(await last(), /DENIED='policy does not permit this command'/);
+  }
+});
+
 test('a changed writable env file invalidates a pending approval even in a root-held package', async (t) => {
   const pending = Promise.withResolvers();
   const reply = Promise.withResolvers();
@@ -1255,9 +1303,12 @@ test('an unbindable special env path requires a new once decision even with a ch
   const at = '/mutable/input';
   await fs.writeFile(at, 'fixture');
   special.add(at);
-  setPaths([at]);
   await policy('NOPASSWD ');
-  assert.equal((await request('-n', '/probe')).errno, 'EPERM');
+  for (const paths of [[at, '/mutable/missing'], [at]]) {
+    setPaths(paths);
+    assert.equal((await request('-n', '/probe')).errno, 'EPERM');
+    assert.match(sudo.audit.snapshot().at(-1), /DENIED='policy does not permit this command'/);
+  }
   await policy('');
   assert.equal((await request('-v')).done, true);
   assert.equal((await request('-n', '/probe')).errno, 'EPERM');

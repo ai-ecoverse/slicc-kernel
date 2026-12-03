@@ -18,6 +18,26 @@ function permissions(st) {
   return `${type}${rwx}`;
 }
 
+async function landing(fs, path, want) {
+  const seen = [];
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const text = await fs.readFile(path, 'utf8').catch((err) => {
+      if (err.code !== 'ENOENT') throw err;
+      return undefined;
+    });
+    if (text === want) return seen;
+    const shown = text === undefined ? 'ENOENT' : JSON.stringify(text);
+    if (seen.at(-1) !== shown) seen.push(shown);
+    const states = seen.join(' then ');
+    if (text !== undefined && text !== '')
+      assert.fail(`${path} showed ${shown} instead of ${JSON.stringify(want)}: ${states}`);
+    if (Date.now() >= deadline)
+      assert.fail(`${path} never showed ${JSON.stringify(want)} within 5 s: ${states}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
 describe('the Workspace mounted in the kernel', () => {
   let computer;
   let ws;
@@ -767,24 +787,32 @@ describe('closed files committed behind the run', () => {
       const result = await run(prompt.workspace, script);
       assert.equal(result.exitCode, 0, result.stderr);
       await assert.rejects(fs.lstat(path), { code: 'ENOENT' });
-      const firstVisible = async () => {
-        const deadline = Date.now() + 5000;
-        while (Date.now() < deadline) {
-          try {
-            return await fs.readFile(path, 'utf8');
-          } catch (err) {
-            if (err.code !== 'ENOENT') throw err;
-          }
-          await new Promise((resolve) => setTimeout(resolve, 50));
-        }
-        assert.fail('the background write did not reach the Workspace');
-      };
-      const [text, signal] = await Promise.all([
-        firstVisible(),
+      const [, signal] = await Promise.all([
+        landing(fs, path, 'late\n'),
         prompt.kernel.run(['bash', '-c', 'echo go > /tmp/go']),
       ]);
       assert.equal(signal.status, 0, signal.stderr);
-      assert.equal(text, 'late\n');
+    } finally {
+      await prompt.close();
+    }
+  });
+
+  it('shows a file a background process holds open as empty', { timeout: 20_000 }, async () => {
+    const prompt = await computerWith();
+    try {
+      const fs = prompt.workspace.fs;
+      const path = `${MOUNT}/wb/held.txt`;
+      const script =
+        'mkdir -p wb && mkfifo /tmp/open /tmp/write || exit 1; (read -r go < /tmp/open && exec 3> wb/held.txt && read -r go < /tmp/write && echo late >&3) > /dev/null 2>&1 &';
+      const result = await run(prompt.workspace, script);
+      assert.equal(result.exitCode, 0, result.stderr);
+      const signal = (fifo) => prompt.kernel.run(['bash', '-c', `echo go > ${fifo}`]);
+      const [, opened] = await Promise.all([landing(fs, path, ''), signal('/tmp/open')]);
+      assert.equal(opened.status, 0, opened.stderr);
+      assert.equal(await fs.readFile(path, 'utf8'), '');
+      const [seen, wrote] = await Promise.all([landing(fs, path, 'late\n'), signal('/tmp/write')]);
+      assert.equal(wrote.status, 0, wrote.stderr);
+      assert.deepEqual(seen, ['""']);
     } finally {
       await prompt.close();
     }

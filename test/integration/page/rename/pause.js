@@ -1,6 +1,14 @@
 const id = new URL(self.location.href).searchParams.get('id') ?? '';
 const control = new BroadcastChannel('pause-control');
-const state = { pause: undefined, watch: undefined, held: [], freeze: false, frozen: [] };
+const state = {
+  pause: undefined,
+  watch: undefined,
+  held: [],
+  freeze: false,
+  frozen: [],
+  holdQueries: undefined,
+  queries: [],
+};
 control.onmessage = ({ data }) => {
   if (data?.id !== id) return;
   if (data.set) Object.assign(state, data.set);
@@ -9,7 +17,18 @@ control.onmessage = ({ data }) => {
     state.freeze = false;
     for (const go of state.frozen.splice(0)) go();
   }
+  if (data.queries) {
+    state.holdQueries = undefined;
+    for (const go of state.queries.splice(0)) go();
+  }
   control.postMessage({ id, done: data.seq });
+};
+const query = LockManager.prototype.query;
+LockManager.prototype.query = function () {
+  const result = query.call(this);
+  if (!state.holdQueries || !new Error().stack?.includes(state.holdQueries)) return result;
+  control.postMessage({ id, queried: state.queries.length + 1 });
+  return new Promise((resolve, reject) => state.queries.push(() => result.then(resolve, reject)));
 };
 const get = IDBObjectStore.prototype.get;
 const asked = new WeakMap();

@@ -495,9 +495,10 @@ export class RemoteWatch {
 
   async prune(): Promise<void> {
     if (!this.locks) return;
+    const known = new Set([...this.others.keys(), ...this.peers, ...this.peerHolds.keys()]);
     const held = new Set(((await this.locks.query()).held ?? []).map((lock) => lock.name));
     let left = false;
-    for (const tab of new Set([...this.others.keys(), ...this.peers, ...this.peerHolds.keys()])) {
+    for (const tab of known) {
       if (!held.has(this.lockOf(tab))) {
         this.departed.add(tab);
         if (this.peers.delete(tab)) left = true;
