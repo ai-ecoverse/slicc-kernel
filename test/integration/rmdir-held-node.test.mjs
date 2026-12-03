@@ -8,7 +8,7 @@ import { OpfsFs } from '../../src/fs/opfs.ts';
 import { UnlinkedKeeper } from '../../src/fs/unlinked.ts';
 import { FdTable } from '../../src/kernel/fd-table.ts';
 import { WasmProcess } from '../../src/kernel/process.ts';
-import { VfsNodes } from '../../src/kernel/vfs-file.ts';
+import { keepingOpen, VfsNodes } from '../../src/kernel/vfs-file.ts';
 import { HeldPaths } from '../../src/mount/mount-fs.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 import { dispatchSyncFs } from '../../src/realm/sync-fs-dispatch.ts';
@@ -155,6 +155,47 @@ for (const lookup of ['lstat', 'readdir-stat', 'stat through a symlink']) {
     const read = await proc.syscall({ op: 'fd-read', fd, max: 64 });
     assert.deepEqual(read.bytes, bytes);
     assert.equal(delayed.errno, 'ENOENT');
+  });
+}
+
+for (const op of ['unlink', 'rename']) {
+  test(`a late fd-path notification after a managed ${op} leaves the current reader intact`, async (t) => {
+    const fs = new OpfsFs(memoryRoot());
+    const nodes = new VfsNodes(fs);
+    nodes.keepsOnDisk = true;
+    const keeper = new UnlinkedKeeper(fs, [nodes], () => '/');
+    const managed = keeper.wrap({
+      ...keepingOpen(fs, nodes),
+      resolvePath: fs.resolvePath.bind(fs),
+    });
+    const proc = new WasmProcess(7, new FdTable(), { fs, nodes });
+    t.after(() => proc.exit());
+    const path = '/file';
+    const from = '/next';
+    const bytes = new TextEncoder().encode('current\n');
+    const open = async (path) => {
+      const r = await proc.syscall({ op: 'fd-open-vfs', path, flags: 0, position: 0 });
+      assert.equal(r.ok, true, r.message);
+      return r.json;
+    };
+    await fs.writeFile(path, 'old\n');
+    const old = await open(path);
+    let current;
+    if (op === 'unlink') {
+      assert.equal((await proc.syscall({ op: 'fd-path-unlinking', path })).ok, true);
+      await managed.rm(path);
+      await fs.writeFile(path, bytes);
+      current = await open(path);
+      assert.equal((await proc.syscall({ op: 'fd-path-unlinked', path })).ok, true);
+    } else {
+      await fs.writeFile(from, bytes);
+      current = await open(from);
+      await managed.rename(from, path);
+      assert.equal((await proc.syscall({ op: 'fd-path-renamed', from, to: path })).ok, true);
+    }
+    const read = async (fd) => (await proc.syscall({ op: 'fd-read', fd, max: 64 })).bytes;
+    assert.equal(new TextDecoder().decode(await read(old)), 'old\n');
+    assert.deepEqual(await read(current), bytes);
   });
 }
 

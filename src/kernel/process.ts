@@ -2444,9 +2444,10 @@ export class WasmProcess {
         if (req.durable) await this.options.durable?.();
       } else if (req.op === 'fd-path-unlinking')
         await nodes.unlinking(await nodes.entryKey(req.path));
-      else if (req.op === 'fd-path-unlinked') nodes.unlinked(await nodes.entryKey(req.path));
-      else if (req.op === 'fd-path-renamed') {
-        nodes.renamed(await nodes.entryKey(req.from), await nodes.entryKey(req.to));
+      else if (!nodes.keepsOnDisk) {
+        if (req.op === 'fd-path-unlinked') nodes.unlinked(await nodes.entryKey(req.path));
+        else if (req.op === 'fd-path-renamed')
+          nodes.renamed(await nodes.entryKey(req.from), await nodes.entryKey(req.to));
       }
       return { ok: true, kind: 'void' };
     }
