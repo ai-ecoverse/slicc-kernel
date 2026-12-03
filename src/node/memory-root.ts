@@ -248,11 +248,19 @@ class MemoryDirectory {
     return file;
   }
 
-  async removeEntry(name: string, { recursive = false } = {}): Promise<void> {
+  async removeEntry(
+    name: string,
+    {
+      recursive = false,
+      sliccExpectedHandle,
+    }: { recursive?: boolean; sliccExpectedHandle?: Handle } = {}
+  ): Promise<void> {
     this.present();
     valid(name);
     const found = this.children.get(name);
     if (!found) return fail('NotFoundError');
+    if (sliccExpectedHandle && sliccExpectedHandle !== found)
+      return fail('InvalidModificationError');
     if (found.kind === 'directory' && found.children.size > 0 && !recursive) {
       fail('InvalidModificationError');
     }

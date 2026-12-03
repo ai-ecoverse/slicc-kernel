@@ -22,7 +22,13 @@ import {
   type RemoteListener,
   RemoteWatch,
 } from './remote.ts';
-import { cleanupId, copiedEntry, removeCopied } from './rename-cleanup.ts';
+import {
+  cleanupId,
+  copiedEntry,
+  localCleanup,
+  removeCopied,
+  removeLegacyEntry,
+} from './rename-cleanup.ts';
 import { manifestRoot, RenameManifest, storedStamps } from './rename-manifest.ts';
 import {
   type CopyOptions,
@@ -2891,31 +2897,42 @@ export class OpfsFs implements KernelFs {
     rename: NonNullable<MetaEntry['rename']>,
     signal?: AbortSignal
   ) {
-    if (rename.unverifiedSource) {
-      const [dir, name] = await this.parent(from);
-      return this.inDir(dir, async (parent) => {
-        await parent.getDirectoryHandle(name);
-        signal?.throwIfAborted();
-        await parent.removeEntry(name);
-      });
-    }
     const commit = reservation.copyCommit?.intent === intent ? reservation.copyCommit : undefined;
     const entries = commit?.entries ?? rename.copiedEntries;
-    const expected = entries?.find((entry) => entry.path === '')?.id ?? rename.physicalSource;
+    const [dir, name] = await this.parent(from);
+    if (rename.unverifiedSource || !entries) {
+      const owns = async () => {
+        const [mark, record] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
+          from,
+          intent,
+        ]);
+        return (
+          mark?.vacated === true &&
+          mark.ino === reservation.ino &&
+          record?.rename?.sourceCleanup === reservation.ino
+        );
+      };
+      return this.inDir(dir, (parent) =>
+        removeLegacyEntry(
+          parent,
+          name,
+          rename.unverifiedSource ? undefined : rename.physicalSource,
+          owns,
+          signal
+        )
+      );
+    }
+    const expected = entries.find((entry) => entry.path === '')?.id ?? rename.physicalSource;
     if (expected === undefined || (await this.sourceId(from)) === expected) {
-      const [dir, name] = await this.parent(from);
-      await this.inDir(dir, (parent) => {
-        signal?.throwIfAborted();
-        return entries
-          ? removeCopied(
-              parent,
-              name,
-              entries,
-              signal,
-              commit?.indexed ? (paths) => storedStamps(this.meta, intent, paths) : undefined
-            )
-          : parent.removeEntry(name);
-      });
+      await this.inDir(dir, (parent) =>
+        removeCopied(
+          parent,
+          name,
+          entries,
+          signal,
+          commit?.indexed ? (paths) => storedStamps(this.meta, intent, paths) : undefined
+        )
+      );
     }
   }
 
@@ -2940,10 +2957,12 @@ export class OpfsFs implements KernelFs {
       this.syncSourceReservation(intent);
     };
     this.syncSourceReservation(intent, from);
-    if (!this.locks) return remove();
-    const key = this.lockPrefix + intent;
-    if (signal) await this.locks.request(key, { signal }, remove);
-    else await this.locks.request(key, remove);
+    await localCleanup(intent, signal, async () => {
+      if (!this.locks) return remove();
+      const key = this.lockPrefix + intent;
+      if (signal) await this.locks.request(key, { signal }, remove);
+      else await this.locks.request(key, remove);
+    });
   }
 
   private async duplicate(
