@@ -45,14 +45,19 @@ export class DirectoryTickets {
     return ticket;
   }
 
-  take(slot: number, ticket: number, fds: FdTable): number {
+  get(slot: number, ticket: number): OpenFile {
     const hold = this.holds.get(slot);
     if (!hold || hold.ticket !== ticket || Atomics.load(this.slots, slot) !== ticket)
       throw new KernelError('EBADF');
-    const fd = fds.install(hold.file.retain(), 3);
+    return hold.file;
+  }
+
+  take(slot: number, ticket: number, fds: FdTable): number {
+    const file = this.get(slot, ticket);
+    const fd = fds.install(file.retain(), 3);
     this.holds.delete(slot);
     this.clear(slot);
-    void hold.file.release();
+    void file.release();
     return fd;
   }
 

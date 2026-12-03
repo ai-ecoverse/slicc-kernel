@@ -360,7 +360,8 @@ test('glue checks missing and already-open names relative to a moved directory w
     },
   });
   assert.deepEqual(r, { status: 0, stdout: 'checking\nchecked\n', stderr: '' });
-  assert.ok(calls.includes('fd-directory-route'));
+  assert.ok(calls.includes('fd-directory-promote-route'));
+  assert.ok(!calls.includes('fd-directory-promote'));
   assert.equal(calls.filter((op) => op === 'proc-list').length, 0);
 });
 
@@ -441,7 +442,14 @@ test('unused glue directory opens stay outside the kernel fd table and first use
     const phase = output.trimEnd().split('\n').at(-1);
     if (
       ops[phase] &&
-      ['fd-reserve', 'fd-close', 'fd-directory-track', 'fd-directory-promote'].includes(op)
+      [
+        'fd-reserve',
+        'fd-close',
+        'fd-directory-track',
+        'fd-directory-inspect',
+        'fd-directory-promote',
+        'fd-directory-promote-route',
+      ].includes(op)
     )
       ops[phase].push(op);
   });
@@ -452,10 +460,10 @@ test('unused glue directory opens stay outside the kernel fd table and first use
       output += s;
     },
   });
-  assert.deepEqual(r, { status: 0, stdout: 'open\nreplace\nuse\ndone\n', stderr: '' });
+  assert.deepEqual(r, { status: 0, stdout: 'open\nreplace\nuse\nchild\ndone\n', stderr: '' });
   assert.deepEqual(ops.open, Array(32).fill('fd-directory-track'));
-  assert.ok(!ops.replace.includes('fd-directory-promote'));
-  assert.deepEqual(ops.use, ['fd-directory-promote', 'fd-close']);
+  assert.ok(!ops.replace.some((op) => op.startsWith('fd-directory-promote')));
+  assert.deepEqual(ops.use, ['fd-directory-inspect']);
 });
 
 function childResults(moved) {

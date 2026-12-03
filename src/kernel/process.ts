@@ -248,7 +248,9 @@ export type WasmSyscall = { rootVersion?: number } & (
       pathOnly?: true;
       parent?: DirectoryBasis;
     }
+  | { op: 'fd-directory-inspect'; slot: number; ticket: number; full?: true }
   | { op: 'fd-directory-promote'; slot: number; ticket: number }
+  | { op: 'fd-directory-promote-route'; slot: number; ticket: number }
   | { op: 'fd-search-dir'; fd: number; hold?: true }
   | { op: 'fd-directory-route'; fd: number; directoryLease?: true }
   | { op: 'fd-directory-state'; fd: number; full?: true; directoryLease?: true }
@@ -532,7 +534,9 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'fd-reopen',
   'fd-reserve',
   'fd-directory-track',
+  'fd-directory-inspect',
   'fd-directory-promote',
+  'fd-directory-promote-route',
   'fd-search-dir',
   'fd-directory-route',
   'cwd-route',
@@ -2374,10 +2378,16 @@ export class WasmProcess {
           json: await this.reserve(req.fd, req.min, req.meta, req.directoryId, req.parent),
         };
       case 'fd-directory-track':
+      case 'fd-directory-inspect':
       case 'fd-directory-promote':
+      case 'fd-directory-promote-route':
         return { ok: true, kind: 'json', json: await this.directoryTicket(req) };
       case 'fd-directory-state':
-        return { ok: true, kind: 'json', json: await this.directoryState(req.fd, req.full) };
+        return {
+          ok: true,
+          kind: 'json',
+          json: await this.directoryState(this.fds.get(req.fd), req.full),
+        };
       case 'fd-directory-route': {
         const held = directories.get(this.fds.get(req.fd));
         return {
@@ -2714,12 +2724,28 @@ export class WasmProcess {
     throw new KernelError('EAGAIN');
   }
 
-  private directoryTicket(
-    req: Extract<FdSyscall, { op: 'fd-directory-track' | 'fd-directory-promote' }>
+  private async directoryTicket(
+    req: Extract<
+      FdSyscall,
+      {
+        op:
+          | 'fd-directory-track'
+          | 'fd-directory-inspect'
+          | 'fd-directory-promote'
+          | 'fd-directory-promote-route';
+      }
+    >
   ) {
     const tickets = this.options.directoryTickets;
     if (!tickets) throw new KernelError('EBADF');
+    if (req.op === 'fd-directory-inspect')
+      return this.directoryState(tickets.get(req.slot, req.ticket), req.full);
     if (req.op === 'fd-directory-promote') return tickets.take(req.slot, req.ticket, this.fds);
+    if (req.op === 'fd-directory-promote-route') {
+      const dir = directories.get(tickets.get(req.slot, req.ticket))!;
+      const root = await dir.current();
+      return { root, id: dir.id, fd: tickets.take(req.slot, req.ticket, this.fds) };
+    }
     if (!req.id || !Number.isInteger(req.slot) || !heldDirectoryPath(req.path))
       throw new KernelError('EINVAL');
     return this.reserve(
@@ -2732,8 +2758,8 @@ export class WasmProcess {
     );
   }
 
-  private async directoryState(fd: number, full?: true) {
-    const held = directories.get(this.fds.get(fd));
+  private async directoryState(file: OpenFile, full?: true) {
+    const held = directories.get(file);
     if (!held) return null;
     const st = await held.stat();
     return {

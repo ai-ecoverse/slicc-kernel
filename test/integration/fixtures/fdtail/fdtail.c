@@ -262,6 +262,8 @@ static int unused_dirs(void) {
   puts("use");
   fflush(stdout);
   if (fstat(fd[0], &after) || after.st_ino != before.st_ino || after.st_nlink != 0) return 5;
+  puts("child");
+  fflush(stdout);
   if (openat(fd[0], "child", O_CREAT | O_WRONLY, 0600) != -1 || errno != ENOENT) return 6;
   if (close(fd[0])) return 7;
   puts("done");
