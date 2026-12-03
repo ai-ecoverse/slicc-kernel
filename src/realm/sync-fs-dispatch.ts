@@ -3,6 +3,7 @@ import { callerStat } from '../fs/command-stat.ts';
 import { copyByBytes } from '../fs/copy.ts';
 import {
   chmodMode,
+  creatable,
   deny,
   fileWritable,
   type Guard,
@@ -317,7 +318,11 @@ async function run(
     }
     case 'lstat': {
       const gen = entry.replacements?.generation();
-      const st = statJson(await shownAs(entry, path, await fs.lstat(path)));
+      const found =
+        req.freshParent && fs.linkEntryStat
+          ? await fs.linkEntryStat(path, false)
+          : await fs.lstat(path);
+      const st = statJson(await shownAs(entry, path, found));
       return json(gen === undefined ? st : { ...st, gen });
     }
     case 'readdir':
@@ -443,13 +448,14 @@ function validHandle(entry: SyncFsTokenEntry, req: SyncFsRequest): boolean {
 
 async function copyDestination(target: Guard, to: string, exclusive: boolean): Promise<void> {
   if (exclusive) return inParent(target, 'copy', to, 'exclusive');
+  const refreshed = target.fs.refreshParentMiss?.(parentOf(to)) === true;
   const walked = await need(target, 'copy', to, 0, { follow: true });
   const st = await target.fs.stat(walked.path).catch((err: { code?: string }) => {
     if (err.code !== 'ENOENT') throw err;
   });
   if (st?.readonly) throw syncError('EROFS', to);
   if (st) await writable(target, 'copy', to);
-  else await inParent(target, 'copy', to);
+  else await creatable(target, 'copy', to, refreshed);
 }
 
 async function guard(

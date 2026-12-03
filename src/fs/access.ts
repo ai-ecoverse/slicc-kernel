@@ -2,9 +2,11 @@ import type { Cred } from '../kernel/cred.ts';
 import { chain, inGroup } from './owners.ts';
 import { type FsStat, fsError, type KernelFs, type Perm } from './types.ts';
 
+import { joinName, parentOf } from './walk.ts';
+
 export type { Perm };
 
-import { joinName, parentOf } from './walk.ts';
+type AccessFs = Pick<KernelFs, 'ancestry' | 'lstat' | 'stat' | 'readlink'>;
 
 export const R_OK = 4;
 export const W_OK = 2;
@@ -42,7 +44,7 @@ export function sticky(cred: Readonly<Cred>, dir: Perm, entry: Perm | undefined)
   return cred.euid === dir.uid || cred.euid === (entry ?? dir).uid;
 }
 
-export async function ancestryOf(fs: KernelFs, path: string): Promise<Array<Perm | undefined>> {
+export async function ancestryOf(fs: AccessFs, path: string): Promise<Array<Perm | undefined>> {
   if (fs.ancestry) return fs.ancestry(path);
   const out: Array<Perm | undefined> = [];
   for (const at of chain(path)) {
@@ -55,9 +57,9 @@ export async function ancestryOf(fs: KernelFs, path: string): Promise<Array<Perm
 
 class Perms {
   private readonly known = new Map<string, Perm | undefined>();
-  private readonly fs: KernelFs;
+  private readonly fs: AccessFs;
 
-  constructor(fs: KernelFs) {
+  constructor(fs: AccessFs) {
     this.fs = fs;
   }
 
@@ -91,7 +93,7 @@ function walkStart(path: string, held?: string): string {
 }
 
 export async function walk(
-  fs: KernelFs,
+  fs: AccessFs,
   cred: Readonly<Cred>,
   path: string,
   follow: boolean,
@@ -127,7 +129,7 @@ export async function walk(
   return { path: at, perm: await perms.at(at) };
 }
 
-export async function present(fs: KernelFs, path: string, directory: boolean): Promise<boolean> {
+export async function present(fs: AccessFs, path: string, directory: boolean): Promise<boolean> {
   const st = await fs.lstat(path).catch(() => undefined);
   return st !== undefined && (!directory || st.isDirectory);
 }
@@ -140,7 +142,7 @@ export interface AccessOptions {
 }
 
 async function finalOf(
-  fs: KernelFs,
+  fs: AccessFs,
   walked: Walked,
   want: number,
   options: AccessOptions
@@ -158,7 +160,7 @@ async function finalOf(
 }
 
 export async function access(
-  fs: KernelFs,
+  fs: AccessFs,
   cred: Readonly<Cred>,
   path: string,
   want: number,
