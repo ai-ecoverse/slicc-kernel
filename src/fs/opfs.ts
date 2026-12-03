@@ -1611,6 +1611,7 @@ export class OpfsFs implements KernelFs {
       mode: this.mode(path, directory, meta),
       ...statTimes(meta, touched, file?.lastModified),
       ino: meta?.ino ?? inodeOf(path),
+      ...(meta?.ino === undefined && { pathIno: true as const }),
       ...(meta?.fid !== undefined ? { fid: meta.fid } : {}),
       ...(this.ranged && !directory ? { ranged: true } : {}),
     };

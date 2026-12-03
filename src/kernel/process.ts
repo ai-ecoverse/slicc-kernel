@@ -21,7 +21,7 @@ import { chownAs } from '../fs/owners.ts';
 import type { CreateTarget, FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
 import { joinName } from '../fs/walk.ts';
-import type { AtRoot } from '../mount/mount-fs.ts';
+import type { AtRoot, MountedFileExtent } from '../mount/mount-fs.ts';
 import type { MountCall } from '../mount/syscall.ts';
 import { inBinfmtMisc, inProc, ProcTree, procAlias } from '../process/wasi/wasi-procfs.ts';
 import type { LinkRecord } from '../process/wasi/wasix-linker.ts';
@@ -2243,7 +2243,7 @@ export class WasmProcess {
         ...(req.create ? { create: true } : {}),
         ...(req.pin ? { pin: req.pin } : {}),
         ...(id !== undefined && !req.orphan ? { id } : {}),
-        ...(req.ino !== undefined && !req.orphan ? { ino: req.ino } : {}),
+        ...(!req.orphan && this.mountedIdentity(req.handle)),
       },
       this.nodes
     );
@@ -2500,9 +2500,10 @@ export class WasmProcess {
         if (req.durable) await this.options.durable?.();
       } else if (req.op === 'fd-path-unlinking')
         await nodes.unlinking(await nodes.entryKey(req.path));
-      else if (req.op === 'fd-path-unlinked') nodes.unlinked(await nodes.entryKey(req.path));
-      else if (req.op === 'fd-path-renamed') {
-        nodes.renamed(await nodes.entryKey(req.from), await nodes.entryKey(req.to));
+      else if (!nodes.keepsOnDisk) {
+        if (req.op === 'fd-path-unlinked') nodes.unlinked(await nodes.entryKey(req.path));
+        else if (req.op === 'fd-path-renamed')
+          nodes.renamed(await nodes.entryKey(req.from), await nodes.entryKey(req.to));
       }
       return { ok: true, kind: 'void' };
     }
@@ -2582,7 +2583,16 @@ export class WasmProcess {
   holdsHandle?: (handle: number) => boolean;
 
   handleAccess?: (handle: number) => number | undefined;
-  handleIdentity?: (handle: number) => { ino: number } | undefined;
+  handleIdentity?: (handle: number) => { ino: number; mounted?: MountedFileExtent } | undefined;
+
+  private mountedIdentity(
+    handle?: number
+  ): { ino: number; dev: number; heldSize: number } | undefined {
+    const bound = handle === undefined ? undefined : this.handleIdentity?.(handle);
+    return (
+      bound?.mounted && { ino: bound.ino, dev: bound.mounted.dev, heldSize: bound.mounted.size }
+    );
+  }
 
   replacements?: Replacements;
 
@@ -2684,7 +2694,7 @@ export class WasmProcess {
           ...(req.dirty ? { dirty: true } : {}),
           ...(req.pin ? { pin: req.pin } : {}),
           ...(id !== undefined ? { id } : {}),
-          ...(req.ino !== undefined && path === asked ? { ino: req.ino } : {}),
+          ...(!req.orphan && this.mountedIdentity(req.handle)),
         },
         this.nodes
       );

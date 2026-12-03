@@ -41,6 +41,24 @@ export type AccessKind = 'open' | 'access' | 'eaccess' | 'follow';
 export const HOLD_READ = 4;
 export const HOLD_WRITE = 8;
 export const HOLD_CREATED = 16;
+export const HOLD_RELOOKUP = 32;
+
+export const HOLD_CURRENT = 64;
+
+export class ReplacedLookup extends Error {}
+
+const MAX_OPEN_RELOOKUPS = 16;
+
+export function retryOpenLookup<T>(open: (current: boolean) => T, refresh?: () => void): T {
+  for (let retries = 0; ; retries++) {
+    try {
+      return open(retries >= MAX_OPEN_RELOOKUPS);
+    } catch (err) {
+      if (!(err instanceof ReplacedLookup)) throw err;
+      refresh?.();
+    }
+  }
+}
 
 export type SyncFsOp = (typeof SYNC_FS_OPS)[number];
 
@@ -221,6 +239,7 @@ export interface SyncFsPosixBridge {
     seen?: { gen?: number; nofollow?: boolean; ino?: number }
   ): number | undefined;
   heldReal?(handle: number): string | undefined;
+  openedStat?(handle: number): SyncFsBridgeStat | undefined;
   checkPath?(
     raw: string,
     dir: string,

@@ -213,6 +213,11 @@ export function heldUnder(held: Iterable<Map<string, number>>, target: string): 
   return false;
 }
 
+export interface MountedFileExtent {
+  dev: number;
+  size: number;
+}
+
 export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   private readonly revoked = new Set<string>();
   readonly opens = new Map<string, number>();
@@ -223,7 +228,10 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   private readonly uses = new Map<KeptFile, number>();
   private lastHandle = 0;
   private owning: string | undefined;
-  private readonly bound = new Map<number, { ino: number; fid?: string }>();
+  private readonly bound = new Map<
+    number,
+    { ino: number; fid?: string; mounted?: MountedFileExtent }
+  >();
   private readonly modes = new Map<number, number>();
   private readonly doubted = new Map<number, number>();
   private doubts = 0;
@@ -264,7 +272,9 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     }
   }
 
-  heldIdentity(handle: number): { ino: number; fid?: string } | undefined {
+  heldIdentity(
+    handle: number
+  ): { ino: number; fid?: string; mounted?: MountedFileExtent } | undefined {
     return this.bound.get(handle);
   }
 
@@ -368,7 +378,8 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     handle?: number,
     ino?: number,
     fid?: string,
-    access = 0
+    access = 0,
+    mounted?: MountedFileExtent
   ): number | undefined {
     if (open) {
       const made = this.holdOpen(path, on, real, handle);
@@ -377,7 +388,11 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
         this.doubted.delete(handle);
       }
       if (made !== undefined && ino !== undefined)
-        this.bound.set(made, fid === undefined ? { ino } : { ino, fid });
+        this.bound.set(made, {
+          ino,
+          ...(fid !== undefined && { fid }),
+          ...(mounted && { mounted }),
+        });
       if (made !== undefined) this.modes.set(made, access);
       return made;
     }
@@ -503,6 +518,7 @@ function statOf(attr: DriverAttr, path: string, mount: Mount): FsStat {
     atime: attr.atime === undefined ? mtime : new Date(attr.atime),
     ctime: mtime,
     ino: attr.ino ?? inodeOf(path),
+    ...((attr.ino === undefined || attr.pathIno) && { pathIno: true as const }),
     ...(!inodeless(mount, attr) && attr.nlink !== undefined ? { nlink: attr.nlink } : {}),
     dev: mount.dev,
     ...(readonly(mount) || attr.readonly === true ? { readonly: true } : {}),
@@ -951,6 +967,20 @@ export class MountTable {
       if (ttl > 0) mount.attrs.set(path, { value: attr, expires: Date.now() + ttl });
       return attr;
     }
+  }
+
+  mountedExtent(path: string, ino: number): Promise<MountedFileExtent | undefined> | undefined {
+    const found = this.locate(path);
+    if (!found) return undefined;
+    const { mount, rel } = found;
+    const dev = mount.dev;
+    return this.getattr(mount, path, rel, true).then(
+      (attr) =>
+        !attr.pathIno && attr.ino === ino && this.locate(path)?.mount === mount && mount.dev === dev
+          ? { dev, size: attr.size }
+          : undefined,
+      () => undefined
+    );
   }
 
   async mkdirAttr(

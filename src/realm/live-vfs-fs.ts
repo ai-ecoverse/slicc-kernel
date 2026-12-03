@@ -32,8 +32,12 @@ import {
   DEPARTED_PARENT,
   type DirectoryRoute,
   HOLD_CREATED,
+  HOLD_CURRENT,
   HOLD_READ,
+  HOLD_RELOOKUP,
   HOLD_WRITE,
+  ReplacedLookup,
+  retryOpenLookup,
   type SyncFsBridgeStat,
   type SyncFsFileIo,
   type SyncFsPosixBridge,
@@ -1128,7 +1132,7 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       if (Fs.isDir(mode)) {
         call(() => bridge.mkdir(path, perm));
       } else if (Fs.isFile(mode)) {
-        const exclusive = opening.get(h.Fs);
+        const exclusive = opening.get(h.Fs)?.exclusive;
         call(() =>
           bridge.create
             ? bridge.create(path, perm, exclusive !== undefined, exclusive)
@@ -1254,13 +1258,70 @@ function takeHold(h: LiveHelpers, stream: LiveFsStream, created: boolean): void 
   const want = wantOf(stream.flags);
   const bridge = h.bridgeOf(node);
   const mode = want | (created && bridge.owners ? HOLD_CREATED : 0);
-  const seen = s.stat && { gen: s.stat.gen, ...(s.stat.ino !== undefined && { ino: s.stat.ino }) };
-  const handle = h.call(() => bridge.hold?.(liveNodePath(node), true, true, undefined, mode, seen));
+  const observed = s.openCount > 0 ? (s.bound ?? s.stat) : s.stat;
+  const seen = observed && {
+    gen: observed.gen,
+    ...(observed.ino !== undefined && { ino: observed.ino }),
+  };
+  const attempt = opening.get(h.Fs);
+  const lookup =
+    !created && attempt?.relookup ? HOLD_RELOOKUP | (attempt.current ? HOLD_CURRENT : 0) : 0;
+  let handle;
+  try {
+    handle = bridge.hold?.(
+      liveNodePath(node),
+      true,
+      true,
+      undefined,
+      mode | lookup,
+      attempt?.nofollow ? { ...seen, nofollow: true } : seen
+    );
+  } catch (err) {
+    if (!(err instanceof ReplacedLookup)) throw toErrno(h.Fs, err);
+    node.parent.live.listed?.delete(node.name);
+    if (inCache(h.Fs, node)) h.Fs.hashRemoveNode?.(node);
+    throw err;
+  }
   if (handle === undefined) return;
+  const stat = attempt?.current ? bridge.openedStat?.(handle) : undefined;
+  if (stat) attachCurrent(h, stream, bridge, handle, stat, attempt?.truncate === true);
   stream.sliccHold = { handle, refs: 1 };
-  (s.handles ??= new Map()).set(handle, want);
-  s.handle ??= handle;
-  h.handled.add(node);
+  const live = stream.node.live;
+  (live.handles ??= new Map()).set(handle, want);
+  live.handle ??= handle;
+  h.handled.add(stream.node);
+}
+
+function attachCurrent(
+  h: LiveHelpers,
+  stream: LiveFsStream,
+  bridge: SyncFsPosixBridge,
+  handle: number,
+  stat: SyncFsBridgeStat,
+  truncate: boolean
+): void {
+  const { node } = stream;
+  try {
+    const pinned = bridge.pinned!(handle);
+    if (truncate) pinned.truncate!('/', 0);
+    if (inCache(h.Fs, node)) h.Fs.hashRemoveNode?.(node);
+    const fresh = h.makeNode(node.parent, node.name, truncate ? { ...stat, size: 0 } : stat);
+    fresh.live.maxFile = stat.maxFile;
+    if (stat.ranged && pinned.pread && pinned.pwrite && pinned.truncate) {
+      fresh.live.ranges = true;
+      const path = () => liveNodePath(fresh);
+      fresh.live.ranged = rangedFileOf(
+        bridge,
+        () => bridge.keptStat!(handle, true),
+        path,
+        heldRangedIo(fresh, path)
+      );
+    }
+    stream.node = fresh;
+  } catch (err) {
+    bridge.hold?.('/', false, true, handle);
+    throw toErrno(h.Fs, err);
+  }
 }
 
 function releaseHold(h: LiveHelpers, stream: LiveFsStream): void {
@@ -1344,10 +1405,9 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
           throw err;
         }
       }
-      const live = stream.node.live;
       try {
         takeHold(h, stream, created);
-        if (++live.openCount === 1) {
+        if (++stream.node.live.openCount === 1) {
           h.track(stream.node, true);
           h.linked.opening(stream.node, true);
         }
@@ -1456,7 +1516,17 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
   };
 }
 
-const opening = new WeakMap<LiveFsApi, boolean | undefined>();
+const opening = new WeakMap<
+  LiveFsApi,
+  | {
+      exclusive: boolean;
+      relookup: boolean;
+      current: boolean;
+      truncate: boolean;
+      nofollow: boolean;
+    }
+  | undefined
+>();
 const O_EXCL = 0o200;
 
 function trackOpenFlags(Fs: LiveFsApi): void {
@@ -1465,9 +1535,17 @@ function trackOpenFlags(Fs: LiveFsApi): void {
   opening.set(Fs, undefined);
   Fs.open = function (this: unknown, ...args: unknown[]) {
     const previous = opening.get(Fs);
-    opening.set(Fs, (Number(args[1]) & O_EXCL) !== 0);
+    const [path, flags] = args;
+    const exclusive =
+      typeof flags === 'string' ? flags.includes('x') : (Number(flags) & O_EXCL) !== 0;
+    const relookup = typeof path === 'string' && !exclusive && !!Fs.hashRemoveNode;
+    const truncate = typeof flags === 'string' ? flags.startsWith('w') : !!(Number(flags) & 0o1000);
+    const nofollow = !!(Number(flags) & O_NOFOLLOW);
     try {
-      return open.apply(this, args);
+      return retryOpenLookup((current) => {
+        opening.set(Fs, { exclusive, relookup, current, truncate, nofollow });
+        return open.apply(this, args);
+      });
     } finally {
       opening.set(Fs, previous);
     }
@@ -1572,6 +1650,25 @@ export function createLiveVfsPlugin(Fs: LiveFsApi): LiveVfsPlugin {
   if (doTruncate) {
     Fs.doTruncate = (stream, node, size) => {
       if (stream && stream.flags & O_PATH) throw new Fs.ErrnoError(wasiErrno('EBADF'));
+      if (
+        !stream &&
+        size === 0 &&
+        node.live?.openCount &&
+        !node.live.orphan &&
+        opening.get(Fs)?.truncate
+      ) {
+        const bridge = h.bridgeOf(node);
+        if (bridge.truncate) {
+          checkResize(Fs, node, size, null, h.statOf);
+          h.flushNode(node);
+          h.call(() => bridge.truncate!(liveNodePath(node), size));
+          node.live.ranged?.reset(size);
+          node.live.stat = node.live.data = undefined;
+          node.live.loaded = false;
+          node.live.len = 0;
+          return;
+        }
+      }
       if (!node.live || !Fs.isFile(node.mode) || !h.bridgeOf(node).owners)
         return doTruncate(stream, node, size);
       if (size < 0) throw new Fs.ErrnoError(wasiErrno('EINVAL'));
