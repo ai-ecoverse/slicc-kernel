@@ -1870,6 +1870,23 @@ npm run models -- --list          # what there is
 cd docs/models && npx everystate -config LockServiceBrokenMirror.cfg LockService.tla   # a trace
 ```
 
+#### When a model is required
+
+A change to steps that can interleave across tabs, workers, or a crash and the recovery at the
+next boot comes with a model, or with a change to the model that already covers those steps: a
+BroadcastChannel or Web Lock protocol, a journal and its replay, a leader hand-over, anything
+where two kernels on one root each act on what they last heard from the other. A fix for such a
+race also switches its guard on and off as a `Fix*` constant, so its Broken configuration shows
+the bug. The CI review checks for this (`review-prompt` in `.github/workflows/ci.yml`).
+
+A new model first finds two or three bugs that were already fixed: switch each fix off with a
+constant and the model must break. That shows it describes the code before it is trusted to say
+the code has no more such bugs.
+
+Every configuration stays within what a CI shard has: under 2 GB and about a minute on one core.
+A liveness property grows fastest; bound a Broken configuration by the fewest steps that break
+it, and use a `SYMMETRY` only where nothing in the model tells its members apart.
+
 #### What a model has
 
 - **`Foo.tla`**, the model, its header saying what each action stands for in the code (one action
