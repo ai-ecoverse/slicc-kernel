@@ -719,7 +719,7 @@ describe('orphaned kernel file descriptions', () => {
 
   it('a shell fd held across an outside rm and exclusive recreate cannot overwrite the new file', {
     timeout: 30_000,
-  }, async () => {
+  }, async (t) => {
     const box = await computerWith({ backend: { writeBehind: false } });
     try {
       const { kernel, workspace } = box;
@@ -749,12 +749,14 @@ describe('orphaned kernel file descriptions', () => {
       );
       assert.equal(signal.exitCode, 0, signal.stderr);
       const result = await shell;
-      const size = (await workspace.fs.stat(path)).size;
-      const contents = await workspace.fs.readFile(path, 'utf8');
-      assert.deepEqual(
-        { status: result.status, stderr: result.stderr, size, contents },
-        { status: 0, stderr: '', size: 6, contents: 'fresh\n' }
-      );
+      await t.test('the replacement still contains exactly the six bytes fresh\\n', async () => {
+        assert.equal((await workspace.fs.stat(path)).size, 6);
+        assert.equal(await workspace.fs.readFile(path, 'utf8'), 'fresh\n');
+      });
+      await t.test('the write through the old fd and its close succeed', () => {
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stderr, '');
+      });
     } finally {
       await box.close();
     }
