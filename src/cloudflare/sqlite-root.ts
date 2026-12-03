@@ -51,7 +51,7 @@ interface Writer {
   visible: number;
   staged: Map<number, Uint8Array>;
   spilled: Set<number>;
-  ended?: 'close' | 'abort';
+  ended?: 'close' | 'abort' | 'error';
 }
 
 function nodeOf(row: Record<string, unknown>): NodeRow {
@@ -472,6 +472,7 @@ class Files implements Overlay {
     if (writer?.ended !== 'close') {
       writer = this.writer(id);
       const node = this.node(writer.node);
+      writer.ended = 'error';
       if (node && !node.dir) this.land(writer, node);
       writer.ended = 'close';
     }
