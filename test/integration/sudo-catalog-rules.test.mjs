@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
-import { createNodeKernel } from '../../dist/node.js';
+import { attachKernel, createNodeKernel } from '../../dist/node.js';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 import { Sudo } from '../../src/sudo.ts';
@@ -403,6 +403,48 @@ test('ambiguous runtime lists need a declaration before sudo approval; unknown s
   const malformed = await kernel.run(['pick'], as);
   assert.equal(malformed.status, 126);
   assert.match(malformed.stderr, /malformed catalog path list for RESOURCE/);
+});
+
+test('a direct run reports an invalid expanded catalog list as exit 126, without starting the command', async (t) => {
+  for (const users of ['off', 'enforce']) {
+    const kernel = await createNodeKernel({ users });
+    t.after(() => kernel.terminate());
+    const dir = '/node_modules/list-run';
+    await kernel.writeFile(
+      `${dir}/package.json`,
+      JSON.stringify({
+        slicc: {
+          commands: {
+            pick: {
+              abi: 'js',
+              module: 'show.mjs',
+              env: { A: { list: 'lib;${ITEM}', separator: ';' } },
+            },
+          },
+        },
+      })
+    );
+    await kernel.writeFile(
+      `${dir}/show.mjs`,
+      'export default async ctx => { await ctx.write(1, ctx.env.A); }'
+    );
+    assert.equal(
+      (await kernel.run(['pick'], { env: { ITEM: 'ok' } })).stdout,
+      `${dir}/lib;${dir}/ok`
+    );
+    const result = await kernel.run(['pick'], { env: { ITEM: '..' } });
+    assert.deepEqual(result, {
+      status: 126,
+      stdout: '',
+      stderr: 'pick: invalid catalog environment path\n',
+    });
+    const client = await attachKernel(await kernel.connect());
+    try {
+      await assert.rejects(client.spawn(['pick'], { env: { ITEM: '..' } }), { code: 'EACCES' });
+    } finally {
+      await client.close();
+    }
+  }
 });
 
 test('slashless dot defaults use the package and a slashless parent is refused after expansion', async (t) => {
