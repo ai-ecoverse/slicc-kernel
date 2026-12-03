@@ -874,9 +874,10 @@ function ownDirs(
   owners: boolean,
   sys: ProcessSys,
   transport: SyncSabTransport,
-  pid: number
+  pid: number,
+  directorySlots?: SharedArrayBuffer
 ): void {
-  directoryAliases(Fs, transport, pid);
+  directoryAliases(Fs, transport, pid, directorySlots);
   linuxDevices(Fs, owners);
   useSysfs(Fs as unknown as SysFs, sys);
 }
@@ -979,7 +980,7 @@ export async function runWasmProcess(
   await initialized;
   const running = module as unknown as RunningModule;
   if (!hasStreams(running)) return runStdioOnly(running, init);
-  ownDirs(running.FS, init.owners === true, sys, transport, id.pid);
+  ownDirs(running.FS, init.owners === true, sys, transport, id.pid, init.directorySlots);
   const vfs = mountProcessVfs(running.FS, init, transport, deps.warn ?? say(2));
   early = () => signals.quiet(() => vfs.flushDirty());
   closeDropsLocks(running.FS, sys);
@@ -999,7 +1000,7 @@ export async function runWasmProcess(
   useMounts(running.FS, { ...init.env, HOSTNAME: initHostname(init) }, true);
   useZeroDevices(running.FS);
   useProcfs(running.FS as unknown as ProcFs, sys, id.pid, undefined, rootWalk);
-  if (init.fork) restoreForkedStreams(running.FS, streams, init.fork.streams ?? []);
+  if (init.fork) restoreForkedStreams(running.FS, streams, init.fork.streams ?? [], transport);
   else {
     wireKernelStdio(running.FS, streams, sys);
     for (const entry of init.fds ?? []) wireKernelFd(running.FS, streams, entry);

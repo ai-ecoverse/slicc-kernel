@@ -41,6 +41,24 @@ export type AccessKind = 'open' | 'access' | 'eaccess' | 'follow';
 export const HOLD_READ = 4;
 export const HOLD_WRITE = 8;
 export const HOLD_CREATED = 16;
+export const HOLD_RELOOKUP = 32;
+
+export const HOLD_CURRENT = 64;
+
+export class ReplacedLookup extends Error {}
+
+const MAX_OPEN_RELOOKUPS = 16;
+
+export function retryOpenLookup<T>(open: (current: boolean) => T, refresh?: () => void): T {
+  for (let retries = 0; ; retries++) {
+    try {
+      return open(retries >= MAX_OPEN_RELOOKUPS);
+    } catch (err) {
+      if (!(err instanceof ReplacedLookup)) throw err;
+      refresh?.();
+    }
+  }
+}
 
 export type SyncFsOp = (typeof SYNC_FS_OPS)[number];
 
@@ -101,6 +119,7 @@ export interface SyncFsRequest {
   nofollow?: boolean;
   direct?: boolean;
   freshParent?: true;
+  forOpen?: true;
   opening?: boolean;
   devs?: true;
 }
@@ -136,6 +155,7 @@ export const SYNC_FS_READ_ONLY: ReadonlySet<string> = new Set([
 ]);
 
 export interface SyncFsBridgeStat {
+  pendingIdentity?: true;
   plainDir?: true;
   isFile: boolean;
   isDirectory: boolean;
@@ -198,6 +218,7 @@ export interface SyncFsPosixBridge {
   writeFile(path: string, bytes: Uint8Array, open?: boolean): void;
   stat(path: string): SyncFsBridgeStat;
   lstat(path: string, freshParent?: true): SyncFsBridgeStat;
+  openStat?(path: string, follow: boolean, want: number): SyncFsBridgeStat;
   readdir(path: string): string[];
   exists(path: string): boolean;
   mkdir(path: string, mode?: number): void;
@@ -221,6 +242,7 @@ export interface SyncFsPosixBridge {
     seen?: { gen?: number; nofollow?: boolean; ino?: number }
   ): number | undefined;
   heldReal?(handle: number): string | undefined;
+  openedStat?(handle: number): SyncFsBridgeStat | undefined;
   checkPath?(
     raw: string,
     dir: string,
@@ -257,6 +279,17 @@ export interface SyncFsPosixBridge {
 export interface SyncFsRenames {
   now: number;
   renames: Array<[string, string]>;
+}
+
+export function backedOpenStat(
+  fs: SyncFsPosixBridge,
+  path: string,
+  follow: boolean,
+  want: number
+): SyncFsBridgeStat {
+  const st = fs.openStat?.(path, follow, want);
+  if (!st || st.pendingIdentity) throw syncError('ESTALE', path);
+  return st;
 }
 
 export function withWriteHold<T>(
@@ -314,6 +347,7 @@ export function parseSyncFsStat(json: unknown): SyncFsBridgeStat | null {
     isFile: s.isFile,
     isDirectory: s.isDirectory,
     ...(s.plainDir === true && s.isDirectory ? { plainDir: true } : {}),
+    ...(s.pendingIdentity === true ? { pendingIdentity: true } : {}),
     isSymbolicLink: s.isSymbolicLink,
     ...(s.isSocket === true ? { isSocket: true } : {}),
     ...(s.isFifo === true ? { isFifo: true } : {}),

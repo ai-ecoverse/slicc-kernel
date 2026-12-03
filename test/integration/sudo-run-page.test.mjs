@@ -34,13 +34,15 @@ test('on the page, kernel.sudoRun runs a request the approver denied, as root, w
       () => undefined,
       (err) => [err.code, err.message]
     );
+    const audit = (await kernel.sudoAudit()).map((line) => line.match(/ ; (DENIED|REPLAY)=/)[1]);
     kernel.terminate();
-    return { same: run.pgid === run.pid, ended, out: shown.stdout, refused };
+    return { same: run.pgid === run.pid, ended, out: shown.stdout, refused, audit };
   });
   assert.deepEqual(result, {
     same: true,
     ended: { status: 0 },
     out: '0\ncone 600\n',
     refused: ['EPERM', 'sudo: cone is no longer uid 7'],
+    audit: ['DENIED', 'REPLAY', 'DENIED'],
   });
 });

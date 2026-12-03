@@ -10,6 +10,7 @@ import type { Cred } from './kernel/cred.ts';
 import { TICKET_ENV } from './kernel/exec-ticket.ts';
 import { tagFields } from './kernel/sealed.ts';
 import { budgetAfterArgs, SUDO_VECTOR_MAX } from './sudo-argv.ts';
+import { SudoAudit, type SudoDecision } from './sudo-audit.ts';
 import {
   EnvFileBudgetError,
   type FileMap,
@@ -109,10 +110,6 @@ export function changedText(argv: readonly string[]): Promise<string> {
 
 export function requestedText(argv: readonly string[], hint = ''): Promise<string> {
   return wordDisplay(argv, ' changed since it was requested' + hint);
-}
-
-function auditPrefix(user: string, tty: string, cwd: string, target: string, kind: string): string {
-  return `sudo: ${auditField(user)} : TTY=${auditField(tty)} ; PWD=${auditField(cwd, 768)} ; USER=${auditField(target)} ; ${kind} ; COMMAND=`;
 }
 
 export function changedFile(
@@ -708,6 +705,7 @@ function described(rule: Rule, writable: boolean): string {
 }
 
 export class Sudo {
+  readonly audit = new SudoAudit();
   private readonly o: SudoOptions;
   private readonly warned = new Set<string>();
   private readonly pending = new Set<number>();
@@ -1118,10 +1116,49 @@ export class Sudo {
       if (parsed.list) return { list: `sudo: users are '${mode}': commands run as the caller\n` };
       return parsed.command.length > 0 ? { run: parsed.command } : DONE;
     }
+    const decision: SudoDecision = {
+      user: String(caller.cred.ruid),
+      target: parsed.user,
+      tty: caller.terminal?.tty ?? caller.tty ?? 'unknown',
+      cwd: call.cwd,
+      argv: parsed.command,
+      allowed: 'ALLOWED=root',
+    };
+    const result = this.authorize(caller, call, signal, parsed, decision);
+    return parsed.command.length ? this.audited(decision, result) : result;
+  }
+
+  private async audited<T extends SudoResult | SudoReplayed>(
+    decision: SudoDecision,
+    work: Promise<T>
+  ): Promise<T> {
+    let result: T;
+    try {
+      result = await work;
+    } catch (err) {
+      await this.audit.record(decision, decision.reason ?? 'authorization check failed');
+      throw err;
+    }
+    if ('error' in result) await this.audit.record(decision, decision.reason ?? result.errno);
+    else if ('grant' in result) await this.audit.record(decision);
+    return result;
+  }
+
+  private async authorize(
+    caller: SudoCaller,
+    call: SudoCall,
+    signal: AbortSignal,
+    parsed: Parsed,
+    decision: SudoDecision
+  ): Promise<SudoResult> {
     const { cred } = caller;
     const policy = await this.policyRules(caller);
     const self = await this.o.users.lookup(cred.ruid);
-    if (!self) return failed('EPERM', `sudo: uid ${cred.ruid} is not in the passwd database`);
+    if (!self) {
+      decision.reason = 'unknown caller';
+      return failed('EPERM', `sudo: uid ${cred.ruid} is not in the passwd database`);
+    }
+    decision.user = self.name;
     const owner: TimestampOwner = {
       uid: cred.ruid,
       terminal: caller.terminal,
@@ -1138,7 +1175,11 @@ export class Sudo {
       return DONE;
     }
     const target = await this.lookup(parsed.user);
-    if (!target) return failed('ENOENT', `sudo: unknown user ${parsed.user}`);
+    if (!target) {
+      decision.reason = 'unknown target';
+      return failed('ENOENT', `sudo: unknown user ${parsed.user}`);
+    }
+    decision.target = target.name;
     const root = cred.euid === 0;
     const rules = root ? [] : policy.rules;
     const mine = rules.filter((rule) => applies(rule.who));
@@ -1155,7 +1196,7 @@ export class Sudo {
       signal,
     };
     if (parsed.validate) return this.validate(session, root, mine, call.cwd);
-    return this.command(session, root, mine, call).catch((err: unknown) => {
+    return this.command(session, root, mine, call, decision).catch((err: unknown) => {
       if (err instanceof EnvFileBudgetError) return failed(err.code, err.message);
       throw err;
     });
@@ -1167,6 +1208,19 @@ export class Sudo {
     if (this.o.mode !== 'enforce') {
       return failed('EINVAL', `sudo: users are '${this.o.mode}', so no request needed approval`);
     }
+    const decision: SudoDecision = {
+      user: r.user,
+      target: r.target,
+      tty: 'unknown',
+      cwd: r.cwd,
+      argv: [r.path, ...r.argv.slice(1)],
+      allowed: `REPLAY=${auditField(r.id)}`,
+      reason: 'saved request no longer authorized',
+    };
+    return this.audited(decision, this.replayCommand(r));
+  }
+
+  private async replayCommand(r: Replay): Promise<SudoReplayed | Failure> {
     const self = await this.o.users.lookup(r.user);
     if (!self) return failed('ENOENT', `sudo: unknown user ${r.user}`);
     if (self.uid !== r.uid) return failed('EPERM', `sudo: ${self.name} is no longer uid ${r.uid}`);
@@ -1238,12 +1292,6 @@ export class Sudo {
       caller: cred,
       files: bound,
     };
-    (this.o.warn ?? console.warn)(
-      await commandDisplay(
-        auditPrefix(self.name, 'unknown', r.cwd, target.name, `REPLAY=${auditField(r.id)}`),
-        argv
-      )
-    );
     return { grant, caller: self, target, tags: r.tags };
   }
 
@@ -1272,13 +1320,15 @@ export class Sudo {
     s: Session,
     root: boolean,
     mine: Rule[],
-    call: SudoCall
+    call: SudoCall,
+    decision: SudoDecision
   ): Promise<SudoResult> {
     const { caller, self, target, parsed } = s;
     const { cred } = caller;
     const args = parsed.command.slice(1);
-    const notAllowed = async () =>
-      failed(
+    const notAllowed = async () => {
+      decision.reason = 'policy does not permit this command';
+      return failed(
         'EPERM',
         await commandDisplay(
           `sudo: ${self.name} is not allowed to run `,
@@ -1286,9 +1336,11 @@ export class Sudo {
           ` as ${target.name}`
         )
       );
+    };
     if (!root && mine.length === 0) return notAllowed();
     const cwd = await this.canonical(call.cwd, cred);
     if (cwd === undefined || !(await this.reachable(cred, cwd))) {
+      decision.reason = 'working directory inaccessible';
       return failed(
         'EACCES',
         `sudo: cannot run in ${call.cwd}: it isn't a directory you can enter`
@@ -1313,6 +1365,8 @@ export class Sudo {
     if (!bound) return failed('ENOENT', await wordDisplay(parsed.command, ': command not found'));
     const { path, asked } = located;
     const argv = [path, ...args];
+    decision.argv = argv;
+    decision.cwd = cwd;
     const applicable = mine.filter(
       (rule) =>
         (rule.target === 'ALL' || rule.target === target.name) &&
@@ -1333,7 +1387,11 @@ export class Sudo {
         files: bound,
       },
     });
-    if (root || matching.some((rule) => rule.nopasswd)) return grant();
+    if (root) return grant();
+    if (matching.some((rule) => rule.nopasswd)) {
+      decision.allowed = 'ALLOWED=NOPASSWD';
+      return grant();
+    }
     if (matching.length === 0) return notAllowed();
     if (
       !bound.writableEnvFacts &&
@@ -1341,10 +1399,13 @@ export class Sudo {
       this.timestamps.current(s.owner, s.policy, stampOf(bound))
     ) {
       this.timestamps.stamp(s.owner, s.policy, stampOf(bound));
-      await this.logged(s, cwd, argv);
+      decision.allowed = `TIMESTAMP=${s.policy.type === 'tty' && !s.owner.terminal ? 'ppid' : s.policy.type}`;
       return grant();
     }
-    if (parsed.nonInteractive) return failed('EPERM', 'sudo: a password is required');
+    if (parsed.nonInteractive) {
+      decision.reason = 'authentication required';
+      return failed('EPERM', 'sudo: a password is required');
+    }
     return this.pendingFor(cred.ruid, async () => {
       const proof = proofOf(bound);
       const answer = await this.ask(s, {
@@ -1360,10 +1421,15 @@ export class Sudo {
         ),
         ...proof,
       });
-      if ('error' in answer) return answer;
+      if ('error' in answer) {
+        decision.reason = answer.errno === 'EACCES' ? 'approval denied' : answer.errno;
+        return answer;
+      }
+      decision.allowed = `ALLOWED=${answer.answer}`;
       if ((await this.canonical(call.cwd, cred)) !== cwd || !(await this.reachable(cred, cwd))) {
         return failed('EACCES', `sudo: ${call.cwd} changed while the request waited`);
       }
+      decision.reason = 'command changed after approval';
       if (await this.moved(bound)) return failed('EPERM', await changedText(parsed.command));
       if (answer.answer === 'once' && !answer.person) return grant();
       const fresh = this.reads();
@@ -1373,6 +1439,7 @@ export class Sudo {
         return failed('EPERM', await changedText(parsed.command));
       const shown =
         !now.onceOnlyEnv && recordable(cwd, [...parsed.command, ...Object.keys(bound.hashes)]);
+      decision.reason = 'could not record rule';
       const result =
         answer.answer === 'once'
           ? grant()
@@ -1427,15 +1494,6 @@ export class Sudo {
 
   private stamped(s: Session, answer: Approved, bound: Record<string, string> = {}): void {
     if (answer.person && !s.parsed.reset) this.timestamps.stamp(s.owner, s.policy, bound);
-  }
-
-  private async logged(s: Session, cwd: string, argv: readonly string[]): Promise<void> {
-    const { caller, self, target, owner, policy } = s;
-    const type = policy.type === 'tty' && !owner.terminal ? 'ppid' : policy.type;
-    const tty = owner.terminal?.tty ?? caller.tty ?? 'unknown';
-    (this.o.warn ?? console.warn)(
-      await commandDisplay(auditPrefix(self.name, tty, cwd, target.name, `TIMESTAMP=${type}`), argv)
-    );
   }
 
   private async always(

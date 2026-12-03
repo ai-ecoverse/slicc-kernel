@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { after, before, describe, it } from 'node:test';
+import { VfsNodes } from '../../../src/kernel/vfs-file.ts';
 import { computerWith, run, workspaceDriver } from './computer-harness.mjs';
 
 const MOUNT = '/workspace';
@@ -570,6 +571,48 @@ describe('closed files committed behind the run', () => {
     assert.equal((await driver.getattr(path)).size, 10);
   });
 
+  it('a plain recreate aborts the superseded draft and detaches its handles', {
+    timeout: 2000,
+  }, async () => {
+    const fs = ws.fs;
+    const at = '/plain-recreate';
+    const ended = Promise.withResolvers();
+    let streams = 0;
+    const driver = workspaceDriver(
+      {
+        stat: (p) => fs.stat(p),
+        lstat: (p) => fs.lstat(p),
+        readFile: (p, opts) => fs.readFile(p, opts),
+        writeFile: async (p, data, options) => {
+          if (++streams !== 1) return fs.writeFile(p, data, options);
+          try {
+            await fs.writeFile(p, data, options);
+            ended.resolve('committed');
+          } catch (err) {
+            ended.resolve(err.code);
+            throw err;
+          }
+        },
+      },
+      { writeBehind: { idleMs: 60_000, maxMs: 60_000 } }
+    );
+    const flags = { write: true, create: true, exclusive: false, truncate: true };
+    const bytes = (s) => new TextEncoder().encode(s);
+    await fs.writeFile(at, 'before');
+    const old = await driver.open(at, flags);
+    await driver.write(old, 0, bytes('obsolete'));
+    await fs.rm(at);
+    const replacement = await driver.open(at, flags);
+    await driver.write(replacement, 0, bytes('new'));
+    await assert.rejects(driver.write(old, 1, bytes('x')), { code: 'ESTALE' });
+    await driver.release(old);
+    assert.equal(await ended.promise, 'ECANCELED');
+    await assert.rejects(fs.lstat(at), { code: 'ENOENT' });
+    await driver.release(replacement);
+    await driver.flush();
+    assert.equal(await fs.readFile(at, 'utf8'), 'new');
+  });
+
   it('discards a closed draft only after an exclusive create replaces the deleted file', async () => {
     const fs = ws.fs;
     const driver = workspaceDriver(fs, { writeBehind: { idleMs: 60_000, maxMs: 60_000 } });
@@ -592,6 +635,111 @@ describe('closed files committed behind the run', () => {
     await driver.flush(true);
     assert.equal(await fs.readFile(path, 'utf8'), '');
   });
+
+  it('a plain create, write and close uses just the existence check, parent check and one Workspace write', async () => {
+    const path = '/plain-cost';
+    const calls = [];
+    const backend = new Proxy(ws.fs, {
+      get(fs, key) {
+        const fn = Reflect.get(fs, key, fs);
+        if (typeof fn !== 'function') return fn;
+        return (...args) => {
+          calls.push([key, args[0]]);
+          return Reflect.apply(fn, fs, args);
+        };
+      },
+    });
+    const driver = workspaceDriver(backend, { writeBehind: { idleMs: 60_000, maxMs: 60_000 } });
+    const handle = await driver.open(path, {
+      write: true,
+      create: true,
+      newEntry: true,
+      exclusive: false,
+      truncate: false,
+    });
+    await driver.write(handle, 0, new TextEncoder().encode('payload'));
+    await driver.release(handle);
+    await assert.rejects(ws.fs.lstat(path), { code: 'ENOENT' });
+    await driver.flush();
+    assert.deepEqual(calls, [
+      ['lstat', path],
+      ['stat', '/'],
+      ['writeFile', path],
+    ]);
+    assert.equal(await ws.fs.readFile(path, 'utf8'), 'payload');
+  });
+
+  it('an independent lookup takes the backing inode observed only after the created draft finishes', async () => {
+    const path = '/wait-for-backing';
+    const landed = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const fs = ws.fs;
+    const driver = workspaceDriver(
+      {
+        stat: (p) => fs.stat(p),
+        lstat: (p) => fs.lstat(p),
+        async writeFile(p, data, opts) {
+          await fs.writeFile(p, data, opts);
+          landed.resolve();
+          await reply.promise;
+        },
+      },
+      { writeBehind: { idleMs: 60_000, maxMs: 60_000 } }
+    );
+    const handle = await driver.open(path, {
+      write: true,
+      create: true,
+      newEntry: true,
+      exclusive: false,
+      truncate: false,
+    });
+    await driver.write(handle, 0, Uint8Array.of(65));
+    await driver.release(handle);
+    const pending = await driver.getattr(path);
+    assert.equal(pending.ino, undefined);
+    assert.equal(pending.pendingIdentity, true);
+    let answered = false;
+    const opening = driver.getattr(path, true).then((st) => {
+      answered = true;
+      return st;
+    });
+    try {
+      await landed.promise;
+      assert.equal(answered, false);
+      const original = (await fs.stat(path)).inode;
+      await fs.rm(path);
+      await fs.writeFile(path, 'replacement');
+      const replacement = (await fs.stat(path)).inode;
+      assert.notEqual(original, replacement);
+      reply.resolve();
+      const opened = await opening;
+      assert.equal(opened.ino, replacement);
+      assert.equal(opened.pendingIdentity, undefined);
+      assert.equal(await fs.readFile(path, 'utf8'), 'replacement');
+    } finally {
+      reply.resolve();
+    }
+  });
+
+  for (const emscripten of ['glue', 'kernel'])
+    it(`a truncating reopen preserves the held description and offset with or without write-behind (${emscripten})`, {
+      timeout: 20_000,
+    }, async () => {
+      const script =
+        'set -e; printf abcdefgh > held; exec 3<>held; printf 12 >&3; printf 34 >&3; printf 0123456789 > held; printf ZZ >&3; exec 3>&-; cat held';
+      for (const writeBehind of [false, true]) {
+        const box = await computerWith({ backend: { writeBehind }, kernelOptions: { emscripten } });
+        try {
+          const result = await run(box.workspace, script);
+          assert.equal(result.exitCode, 0, result.stderr);
+          assert.equal(result.stderr, '');
+          assert.equal(result.stdout, '0123ZZ6789');
+          assert.equal(await box.workspace.fs.readFile(`${MOUNT}/held`, 'utf8'), '0123ZZ6789');
+        } finally {
+          await box.close();
+        }
+      }
+    });
 
   it('commits a file rewritten many times in one run about once', async () => {
     await ws.fs.mkdir(`${MOUNT}/wb`, { recursive: true });
@@ -639,6 +787,83 @@ describe('closed files committed behind the run', () => {
       assert.equal(text, 'late\n');
     } finally {
       await prompt.close();
+    }
+  });
+});
+
+describe('orphaned kernel file descriptions', () => {
+  it('does not fetch or write back ranged pages through the replacement pathname', async () => {
+    const path = '/swap';
+    const calls = [];
+    const nodes = new VfsNodes({
+      stat: async () => ({ ranged: true, dev: 4, ino: 1, size: 10 * 1024 * 1024 }),
+      pread: async (_, at, n) => {
+        calls.push(['read', at]);
+        return new Uint8Array(n).fill(97);
+      },
+      pwrite: async (_, at) => {
+        calls.push(['write', at]);
+      },
+      truncate: async () => {
+        calls.push(['truncate']);
+      },
+    });
+    const old = nodes.open(path, undefined, true, undefined, 1, 4);
+    assert.deepEqual(await old.pread(1, 0), Uint8Array.of(97));
+    const replacement = nodes.open(path, undefined, true, undefined, 2, 4);
+    assert.equal(nodes.holding(path), replacement);
+    calls.length = 0;
+    assert.deepEqual(await old.pread(1, 0), Uint8Array.of(97));
+    await old.pwrite(new Uint8Array(9 * 1024 * 1024), 0);
+    assert.deepEqual(await old.pread(1, 9 * 1024 * 1024 - 1), Uint8Array.of(0));
+    await assert.rejects(old.pread(1, 9 * 1024 * 1024 + 1), { code: 'ESTALE' });
+    assert.equal((await old.pread(1, 10 * 1024 * 1024)).length, 0);
+    await old.flush();
+    assert.deepEqual(calls, []);
+  });
+
+  it('a shell fd held across an outside rm and exclusive recreate cannot overwrite the new file', {
+    timeout: 30_000,
+  }, async (t) => {
+    const box = await computerWith({ backend: { writeBehind: false } });
+    try {
+      const { kernel, workspace } = box;
+      const path = MOUNT + '/held';
+      const warm = await run(workspace, 'true');
+      assert.equal(warm.exitCode, 0, warm.stderr);
+      await workspace.fs.mkdir(MOUNT, { recursive: true });
+      await workspace.fs.writeFile(path, 'old');
+      await kernel.writeFile('/tmp/payload', new Uint8Array(9 * 1024 * 1024));
+      const ready = Promise.withResolvers();
+      const script =
+        'set -e; mkfifo /tmp/resume; exec 3<>held; read -r -n1 letter <&3; echo ready; cat /tmp/resume >/dev/null; cat /tmp/payload >&3; exec 3>&-';
+      const shell = kernel.run(['bash', '-c', script], {
+        cwd: MOUNT,
+        onStdout: (text) => {
+          if (text.includes('ready')) ready.resolve();
+        },
+      });
+      await Promise.race([
+        ready.promise,
+        shell.then((r) => assert.fail('shell ended before ready: ' + r.stderr)),
+      ]);
+      await workspace.fs.rm(path);
+      const signal = await run(
+        workspace,
+        'set -C; echo fresh >held; rc=$?; echo go >/tmp/resume; exit "$rc"'
+      );
+      assert.equal(signal.exitCode, 0, signal.stderr);
+      const result = await shell;
+      await t.test('the replacement still contains exactly the six bytes fresh\\n', async () => {
+        assert.equal((await workspace.fs.stat(path)).size, 6);
+        assert.equal(await workspace.fs.readFile(path, 'utf8'), 'fresh\n');
+      });
+      await t.test('the write through the old fd and its close succeed', () => {
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stderr, '');
+      });
+    } finally {
+      await box.close();
     }
   });
 });

@@ -7,6 +7,7 @@ import type { DriverAttr, DriverCapabilities, DriverEntry } from './protocol.ts'
 
 export const FSA_CAPABILITIES: DriverCapabilities = {
   checkedMkdir: true,
+  checkedCreate: true,
   listingStats: true,
   ranges: true,
   sessions: true,
@@ -39,6 +40,7 @@ function attrOf(st: FsStat): DriverAttr {
     mtime: st.mtime.getTime(),
     mode: st.mode,
     ino: st.ino,
+    ...(st.pathIno && { pathIno: true as const }),
   };
 }
 
@@ -118,6 +120,11 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
       const h = handle(fh);
       handles.delete(fh);
       if (h.session !== undefined) await (await h.session).close();
+    },
+    async createChecked(path, parentId, kind) {
+      if (kind !== 'file') throw fsError('EPERM', path);
+      if (!fs.createExclusive) throw fsError('ENOTSUP', path);
+      await fs.createExclusive(path, undefined, { parent: await checkedParent(path, parentId) });
     },
     async mkdir(path, _owner, parentId) {
       if (parentId === undefined) return fs.mkdir(path);

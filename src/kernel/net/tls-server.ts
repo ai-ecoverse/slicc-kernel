@@ -1,5 +1,12 @@
-import { type FdTable, KernelError, type KernelFile, OpenFile } from '../fd-table.ts';
-import type { KernelSocket } from '../socket.ts';
+import {
+  type FdTable,
+  type FileRef,
+  fileRef,
+  KernelError,
+  type KernelFile,
+  OpenFile,
+} from '../fd-table.ts';
+import type { KernelSocket, PeerCred } from '../socket.ts';
 import type { TlsCipher } from './tls-ciphers.ts';
 import {
   type ServerChoice,
@@ -7,6 +14,7 @@ import {
   type TlsServerInfo,
   tlsServer,
 } from './tls-client.ts';
+import { TlsDeadline, timedOut } from './tls-deadline.ts';
 import {
   TLS_KEYLOG,
   TLS_SERVER_REQUEST_CERT,
@@ -52,6 +60,7 @@ export interface ContextRequest {
 
 export interface SelectRequest {
   context?: number;
+  contextId?: number;
   alpn?: string;
   refuse?: number;
 }
@@ -154,14 +163,13 @@ function timeoutOf(req: ServeRequest): number {
   return ms;
 }
 
-const timedOut = new KernelError('EPROTO', 'ERR_TLS_HANDSHAKE_TIMEOUT: TLS handshake timeout');
-
-function handshakeSignal(proc: SecureProcess, ms: number) {
-  const timer = new AbortController();
-  const id = setTimeout(() => timer.abort(timedOut), ms);
+function handshakeSignal(proc: SecureProcess, ms: number, accepted?: TlsDeadline) {
+  const deadline = accepted ?? new TlsDeadline(ms);
   return {
-    signal: AbortSignal.any([handshakeAbort(proc), timer.signal]),
-    done: () => clearTimeout(id),
+    signal: AbortSignal.any([handshakeAbort(proc), deadline.signal]),
+    done: () => {
+      if (!accepted) deadline.finish();
+    },
   };
 }
 
@@ -199,15 +207,14 @@ export async function serverOf(proc: SecureProcess, req: ServeRequest): Promise<
   }
 }
 
-export async function listenSecure(
+export function listenSecure(
   proc: SecureProcess,
   socket: KernelSocket,
-  req: ServeRequest
+  req: ServeRequest,
+  backlog: number,
+  cred?: PeerCred
 ): Promise<void> {
-  if (!socket.listening) throw new KernelError('EINVAL', 'not a listening socket');
-  const server = await serverOf(proc, req);
-  socket.serving?.release();
-  socket.serving = server;
+  return socket.listenTls(backlog, cred, () => serverOf(proc, req));
 }
 
 function servedOf(info: TlsServerInfo): ServedSession {
@@ -259,9 +266,14 @@ export async function serveSecure(
 ): Promise<ServedSession | { select: ServerOffer }> {
   const shared = req.listener?.serving as Server | undefined;
   if (req.listener && !shared) throw new KernelError('EINVAL', 'the listener has no tls');
+  if (socket.tlsFrom && socket.tlsFrom !== shared)
+    throw new KernelError(
+      'EINVAL',
+      "a tls listener's connection is secured only with that listener's tls"
+    );
   const server = shared ?? (await serverOf(proc, req));
   const { engine, leaf, alpn, store, flags } = server;
-  const limit = handshakeSignal(proc, server.timeoutMs);
+  const limit = handshakeSignal(proc, server.timeoutMs, socket.tlsDeadline);
   const { pausedAt, select } = pausing(limit.signal);
   const certs = (flags & CERT_FLAGS) !== 0;
   const run = socket
@@ -275,7 +287,8 @@ export async function serveSecure(
           (flags & TLS_KEYLOG) !== 0
         ),
       limit.signal,
-      (reason) => !shared && reason === timedOut
+      (reason) => !shared && reason === timedOut,
+      shared
     )
     .finally(() => {
       limit.done();
@@ -337,7 +350,7 @@ export const TLS_CONTEXTS_MAX = 64;
 export async function contextSecure(
   proc: SecureProcess & { fds: FdTable },
   req: ContextRequest
-): Promise<number> {
+): Promise<FileRef> {
   const cert = req.cert;
   if (!cert) throw new KernelError('EINVAL', 'ERR_INVALID_ARG_VALUE: a context needs cert and key');
   const held = proc.fds.numbers().filter((fd) => proc.fds.get(fd).file instanceof TlsContext);
@@ -354,15 +367,9 @@ export async function contextSecure(
     throw err;
   }
   const file = new OpenFile(new TlsContext(leaf, auth));
-  try {
-    const fd = proc.fds.install(file, 3);
-    proc.fds.setCloseOnExec(fd);
-    return fd;
-  } catch (err) {
-    leaf.release();
-    auth?.release();
-    throw err;
-  }
+  const fd = proc.fds.install(file, 3);
+  proc.fds.setCloseOnExec(fd);
+  return fileRef(fd, file.file);
 }
 
 function authChoice(auth: ContextAuth | undefined, server: Server) {
@@ -374,8 +381,8 @@ function authChoice(auth: ContextAuth | undefined, server: Server) {
   return { clientCa: flags ? auth.store : undefined, certFlags: flags };
 }
 
-function contextAt(fds: FdTable, fd: number, server: Server): ServerChoice {
-  const open = fds.get(fd);
+function contextAt(fds: FdTable, fd: number, server: Server, contextId?: number): ServerChoice {
+  const open = fds.get(fd, contextId);
   const file = open.file;
   if (!(file instanceof TlsContext)) throw new KernelError('EBADF', 'not a tls context');
   const held = open.retain();
@@ -400,7 +407,7 @@ function choiceOf(fds: FdTable, selecting: Selecting, req: SelectRequest): Serve
   if (req.alpn !== undefined && !pause.offer.protocols.includes(req.alpn))
     throw new KernelError('EINVAL', 'ERR_TLS_ALPN_CALLBACK_INVALID_RESULT: not offered');
   return {
-    ...(req.context === undefined ? {} : contextAt(fds, req.context, server)),
+    ...(req.context === undefined ? {} : contextAt(fds, req.context, server, req.contextId)),
     ...(req.alpn === undefined ? {} : { alpn: req.alpn }),
   };
 }

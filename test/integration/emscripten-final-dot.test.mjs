@@ -360,7 +360,8 @@ test('glue checks missing and already-open names relative to a moved directory w
     },
   });
   assert.deepEqual(r, { status: 0, stdout: 'checking\nchecked\n', stderr: '' });
-  assert.ok(calls.includes('fd-directory-route'));
+  assert.ok(calls.includes('fd-directory-promote-route'));
+  assert.ok(!calls.includes('fd-directory-promote'));
   assert.equal(calls.filter((op) => op === 'proc-list').length, 0);
 });
 
@@ -419,7 +420,7 @@ test('a glue directory open retries a cached inode that changes before the lease
   let attempts = 0;
   t.after(() => setTestSyscallHook(undefined));
   setTestSyscallHook(async ({ op }) => {
-    if (!primed || op !== 'fd-reserve' || ++attempts !== 1) return;
+    if (!primed || op !== 'fd-directory-track' || ++attempts !== 1) return;
     const r = await kernel.run(['bash', '-c', 'rmdir /tmp/d && mkdir /tmp/d']);
     assert.equal(r.status, 0, r.stderr);
   });
@@ -432,6 +433,86 @@ test('a glue directory open retries a cached inode that changes before the lease
   assert.ok(attempts >= 2);
   assert.deepEqual(r, { status: 0, stdout: 'cached\n', stderr: '' });
 });
+
+test('unused glue directory opens stay outside the kernel fd table and first use keeps the removed inode', async (t) => {
+  const kernel = await fdtailKernel(t, { users: 'enforce' });
+  const ops = { open: [], replace: [], use: [] };
+  let output = '';
+  setTestSyscallHook(({ op }) => {
+    const phase = output.trimEnd().split('\n').at(-1);
+    if (
+      ops[phase] &&
+      [
+        'fd-reserve',
+        'fd-close',
+        'fd-directory-track',
+        'fd-directory-inspect',
+        'fd-directory-promote',
+        'fd-directory-promote-route',
+      ].includes(op)
+    )
+      ops[phase].push(op);
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  const r = await kernel.run(['fdtail', 'unused-dirs'], {
+    cwd: '/tmp',
+    onStdout: (s) => {
+      output += s;
+    },
+  });
+  assert.deepEqual(r, { status: 0, stdout: 'open\nreplace\nuse\nchild\ndone\n', stderr: '' });
+  assert.deepEqual(ops.open, Array(32).fill('fd-directory-track'));
+  assert.ok(!ops.replace.some((op) => op.startsWith('fd-directory-promote')));
+  assert.deepEqual(ops.use, ['fd-directory-inspect']);
+});
+
+for (const [probe, description, expected] of [
+  ['ticket-full', 'reports EMFILE at directory open', 'directory open: EMFILE'],
+  ['ticket-promote', 'keeps capacity for promotion when a pipe needs it', 'pipe: EMFILE'],
+]) {
+  test(`a glue guest under fd pressure ${description}`, async (t) => {
+    const kernel = await fdtailKernel(t, { users: 'enforce' });
+    const r = await kernel.run(['fdtail', probe], { cwd: '/tmp' });
+    assert.equal(r.status, 0, `${probe}: exit ${r.status}; ${r.stdout}${r.stderr}`);
+    assert.equal(r.stdout, `${expected}\npromoted original\n`);
+  });
+}
+
+for (const wait of [true, false]) {
+  test(`glue keeps the original directory across eager fallback with ${wait ? '64 occupied tickets' : 'no Atomics.waitAsync'}`, async (t) => {
+    if (!wait) {
+      const original = Object.getOwnPropertyDescriptor(Atomics, 'waitAsync');
+      Object.defineProperty(Atomics, 'waitAsync', { ...original, value: undefined });
+      t.after(() => Object.defineProperty(Atomics, 'waitAsync', original));
+    }
+    const kernel = await fdtailKernel(t, { users: 'enforce' });
+    let output = '';
+    const ops = { open: [], reuse: [], inspect: [], close: [] };
+    setTestSyscallHook(({ op }) => {
+      const phase = output.trimEnd().split('\n').at(-1);
+      if (
+        ops[phase] &&
+        (op === 'fd-reserve' || op === 'fd-close' || op.startsWith('fd-directory-'))
+      )
+        ops[phase].push(op);
+    });
+    t.after(() => setTestSyscallHook(undefined));
+    const r = await kernel.run(['fdtail', 'ticket-fallback'], {
+      cwd: '/tmp',
+      onStdout: (s) => {
+        output += s;
+      },
+    });
+    assert.deepEqual(r, { status: 0, stdout: 'open\nreuse\ninspect\nclose\ndone\n', stderr: '' });
+    assert.deepEqual(
+      ops.open,
+      wait ? [...Array(64).fill('fd-directory-track'), 'fd-reserve'] : Array(65).fill('fd-reserve')
+    );
+    assert.deepEqual(ops.reuse, wait ? ['fd-directory-track'] : ['fd-close', 'fd-reserve']);
+    assert.deepEqual(ops.inspect, ['fd-directory-state']);
+    assert.deepEqual(ops.close, Array(wait ? 1 : 65).fill('fd-close'));
+  });
+}
 
 function childResults(moved) {
   return {
@@ -497,7 +578,7 @@ for (const [name, options, skip] of [
     assert.deepEqual(calls, ['fd-chmod', 'fd-chown', 'fd-chmod', 'fd-chmod', 'fd-chmod']);
   });
 
-  for (const row of ['single', 'cache', 'removed', 'view', 'names']) {
+  for (const row of ['single', 'cache', 'removed', 'removed-parent', 'view', 'names']) {
     test(`Emscripten ${name} keeps the held directory for ${row} operations`, {
       skip,
     }, async (t) => {

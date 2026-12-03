@@ -3,6 +3,7 @@ import { ancestryOf, permits, permOf, W_OK, X_OK } from '../fs/access.ts';
 import { copyByBytes } from '../fs/copy.ts';
 import { chain } from '../fs/owners.ts';
 import {
+  type CheckedParent,
   type CopyOptions,
   type DirectoryMatch,
   directoryRef,
@@ -19,6 +20,7 @@ import {
   type OwnerChange,
   type Perm,
   type PwriteOptions,
+  publishForOpen,
   redirectOf,
 } from '../fs/types.ts';
 import type { KeptFile, UnlinkHolder } from '../fs/unlinked.ts';
@@ -212,6 +214,11 @@ export function heldUnder(held: Iterable<Map<string, number>>, target: string): 
   return false;
 }
 
+export interface MountedFileExtent {
+  dev: number;
+  size: number;
+}
+
 export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   private readonly revoked = new Set<string>();
   readonly opens = new Map<string, number>();
@@ -222,7 +229,10 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   private readonly uses = new Map<KeptFile, number>();
   private lastHandle = 0;
   private owning: string | undefined;
-  private readonly bound = new Map<number, { ino: number; fid?: string }>();
+  private readonly bound = new Map<
+    number,
+    { ino: number; fid?: string; mounted?: MountedFileExtent }
+  >();
   private readonly modes = new Map<number, number>();
   private readonly doubted = new Map<number, number>();
   private doubts = 0;
@@ -263,7 +273,9 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     }
   }
 
-  heldIdentity(handle: number): { ino: number; fid?: string } | undefined {
+  heldIdentity(
+    handle: number
+  ): { ino: number; fid?: string; mounted?: MountedFileExtent } | undefined {
     return this.bound.get(handle);
   }
 
@@ -367,7 +379,8 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     handle?: number,
     ino?: number,
     fid?: string,
-    access = 0
+    access = 0,
+    mounted?: MountedFileExtent
   ): number | undefined {
     if (open) {
       const made = this.holdOpen(path, on, real, handle);
@@ -376,7 +389,11 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
         this.doubted.delete(handle);
       }
       if (made !== undefined && ino !== undefined)
-        this.bound.set(made, fid === undefined ? { ino } : { ino, fid });
+        this.bound.set(made, {
+          ino,
+          ...(fid !== undefined && { fid }),
+          ...(mounted && { mounted }),
+        });
       if (made !== undefined) this.modes.set(made, access);
       return made;
     }
@@ -502,6 +519,7 @@ function statOf(attr: DriverAttr, path: string, mount: Mount): FsStat {
     atime: attr.atime === undefined ? mtime : new Date(attr.atime),
     ctime: mtime,
     ino: attr.ino ?? inodeOf(path),
+    ...((attr.ino === undefined || attr.pathIno) && { pathIno: true as const }),
     ...(!inodeless(mount, attr) && attr.nlink !== undefined ? { nlink: attr.nlink } : {}),
     dev: mount.dev,
     ...(readonly(mount) || attr.readonly === true ? { readonly: true } : {}),
@@ -950,6 +968,20 @@ export class MountTable {
       if (ttl > 0) mount.attrs.set(path, { value: attr, expires: Date.now() + ttl });
       return attr;
     }
+  }
+
+  mountedExtent(path: string, ino: number): Promise<MountedFileExtent | undefined> | undefined {
+    const found = this.locate(path);
+    if (!found) return undefined;
+    const { mount, rel } = found;
+    const dev = mount.dev;
+    return this.getattr(mount, path, rel, true).then(
+      (attr) =>
+        !attr.pathIno && attr.ino === ino && this.locate(path)?.mount === mount && mount.dev === dev
+          ? { dev, size: attr.size }
+          : undefined,
+      () => undefined
+    );
   }
 
   async mkdirAttr(
@@ -1544,17 +1576,23 @@ class MountFs implements KernelFs {
     return copyByBytes(this, source, to, options);
   }
 
-  async createExclusive(path: string, owner?: NewOwner, redirects = 0): Promise<void> {
+  async createExclusive(
+    path: string,
+    owner?: NewOwner,
+    into?: CheckedParent,
+    redirects = 0
+  ): Promise<void> {
     const real = normalizePath(path);
     const found = this.at(real);
-    if (found) return this.createMounted(found, real, owner);
+    if (found) return this.createMounted(found, real, owner, into);
+    if (into) await this.entryParent(real, found, into.parent, into.checkedAs, 'checkedCreate');
     const exclusive = this.base.createExclusive?.bind(this.base);
     if (exclusive) {
       return this.based(
         [path],
         redirects,
-        () => exclusive(path, owner),
-        ([to], n) => this.createExclusive(to as string, owner, n)
+        () => exclusive(path, owner, into),
+        ([to], n) => this.createExclusive(to as string, owner, into, n)
       );
     }
     const there = await this.lstat(path).then(
@@ -1562,10 +1600,16 @@ class MountFs implements KernelFs {
       () => false
     );
     if (there) throw errnoError('EEXIST', path);
+    if (into) throw errnoError('ENOTSUP', path);
     await this.writeFile(path, new Uint8Array(0), owner);
   }
 
-  private async createMounted(found: Located, real: string, owner?: NewOwner): Promise<void> {
+  private async createMounted(
+    found: Located,
+    real: string,
+    owner?: NewOwner,
+    into?: CheckedParent
+  ): Promise<void> {
     const { mount, rel } = found;
     if (rel === '/') throw errnoError('EEXIST', real);
     await mount.conn.call({ op: 'getattr', path: rel }).then(
@@ -1577,6 +1621,10 @@ class MountFs implements KernelFs {
       }
     );
     this.writable(mount, real);
+    if (owner?.fifo && !mount.caps.fifos) throw errnoError('EPERM', real);
+    const parentId =
+      into && (await this.entryParent(real, found, into.parent, into.checkedAs, 'checkedCreate'));
+    if (parentId !== undefined) return this.checkedFile(found, real, parentId, owner);
     if (owner?.fifo) return this.mkfifo(found, real, owner);
     const made = await this.driverOwner(found, real, owner, false);
     const defer = owner?.plainCreate === true && mount.caps.deferredCreate === true;
@@ -1596,6 +1644,29 @@ class MountFs implements KernelFs {
       if (typeof fh !== 'number' || !Number.isSafeInteger(fh) || fh < 0)
         throw errnoError('EIO', real);
       await mount.conn.call({ op: 'release', fh });
+    } finally {
+      this.table.forget(mount, real);
+    }
+  }
+
+  private async checkedFile(
+    found: Located,
+    real: string,
+    parentId: number | string,
+    owner?: NewOwner
+  ): Promise<void> {
+    const { mount, rel } = found,
+      made = await this.driverOwner(found, real, owner, false);
+    await this.table.commit(real);
+    this.table.forget(mount, real);
+    try {
+      await mount.conn.call({
+        op: 'create-checked',
+        path: rel,
+        parentId,
+        kind: owner?.fifo ? 'fifo' : 'file',
+        ...made,
+      });
     } finally {
       this.table.forget(mount, real);
     }
@@ -1625,7 +1696,19 @@ class MountFs implements KernelFs {
 
   private statWriting(attr: DriverAttr, real: string, mount: Mount): FsStat {
     const ends = (this.table.writing(real)?.extents ?? []).map(([, end]) => end);
-    return statOf({ ...attr, size: Math.max(attr.size, ...ends) }, real, mount);
+    const st = statOf({ ...attr, size: Math.max(attr.size, ...ends) }, real, mount);
+    if (attr.pendingIdentity)
+      st[publishForOpen] = async () => {
+        const found = this.at(real);
+        if (found?.mount !== mount) throw errnoError('ESTALE', real);
+        await this.table.commit(real);
+        try {
+          await mount.conn.call({ op: 'getattr', path: found.rel, forOpen: true });
+        } finally {
+          this.table.forget(mount, real);
+        }
+      };
+    return st;
   }
 
   async stat(path: string, redirects = 0, exact = false): Promise<FsStat> {
@@ -1691,7 +1774,8 @@ class MountFs implements KernelFs {
   async mkdir(path: string, options: MkdirOptions = {}, redirects = 0): Promise<void> {
     const found = this.at(path);
     const parentId =
-      options.parent && (await this.mkdirParent(path, found, options.parent, options.checkedAs));
+      options.parent &&
+      (await this.entryParent(path, found, options.parent, options.checkedAs, 'checkedMkdir'));
     if (!found) {
       return this.based(
         [path],
@@ -1730,11 +1814,12 @@ class MountFs implements KernelFs {
     }
   }
 
-  private async mkdirParent(
+  private async entryParent(
     path: string,
     found: Located | undefined,
     ref: object,
-    caller: MkdirOptions['checkedAs']
+    caller: CheckedParent['checkedAs'],
+    capability: 'checkedCreate' | 'checkedMkdir'
   ): Promise<number | string | undefined> {
     const expected = directoryRefs.get(ref);
     if (!expected && !found) return;
@@ -1745,7 +1830,7 @@ class MountFs implements KernelFs {
       expected.path !== parentOf(path)
     )
       throw errnoError('ESTALE', path);
-    if (found.mount.caps.checkedMkdir) {
+    if (found.mount.caps[capability]) {
       if (expected.id === undefined) throw errnoError('ENOTSUP', path);
       return expected.id;
     }

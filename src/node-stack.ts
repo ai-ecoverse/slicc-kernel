@@ -195,7 +195,12 @@ export function noteSourceUrls(trace: readonly object[]): void {
     const site = trace[i] as object;
     if (apply(isEval, site, []) !== true || apply(hashOf, site, []) === ownHash) continue;
     const origin = apply(originOf, site, []) as string | undefined;
-    if (typeof origin !== 'string' || evalAt(origin)) continue;
+    if (typeof origin !== 'string') continue;
+    if (evalAt(origin)) {
+      const root = rootOrigin(origin);
+      if (apply(setHas, sourceNames, [root]) === true) noteName(root);
+      continue;
+    }
     const name = apply(nameOf, site, []) as unknown;
     if (typeof name !== 'string' || apply(setHas, ownNames, [name]) === true) continue;
     noteName(name);

@@ -12,21 +12,31 @@ export interface HeardChange {
 }
 
 export const directoryRef = Symbol('directoryRef');
+export const publishForOpen = Symbol('publishForOpen');
 
 export interface MkdirGuard {
   cred: Readonly<Cred>;
   privateGroup(gid: number): Promise<boolean>;
 }
 
-export interface MkdirOptions {
+export interface CreateTarget {
+  path: string;
+  createIn: Required<CheckedParent>;
+}
+
+export interface CheckedParent {
+  parent: object;
+  checkedAs?: MkdirGuard | 'report';
+}
+
+export interface MkdirOptions extends Partial<CheckedParent> {
   recursive?: boolean;
   owner?: NewOwner;
-  parent?: object;
-  checkedAs?: MkdirGuard | 'report';
 }
 
 export interface FsStat {
   [directoryRef]?: object | null;
+  [publishForOpen]?: () => Promise<void>;
   directoryPath?: string;
   isFile: boolean;
   isDirectory: boolean;
@@ -39,6 +49,7 @@ export interface FsStat {
   atime: Date;
   ctime: Date;
   ino: number;
+  pathIno?: true;
   fid?: string;
   nlink?: number;
   dev?: number;
@@ -132,7 +143,7 @@ export interface KernelFs {
   symlink(target: string, path: string, owner?: NewOwner): Promise<void>;
   readlink(path: string): Promise<string>;
   realpath?(path: string, follow: boolean): Promise<string>;
-  createExclusive?(path: string, owner?: NewOwner): Promise<void>;
+  createExclusive?(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void>;
   copyFile?(from: string, to: string, options: CopyOptions): Promise<void>;
   readonly rootName?: string;
   chown?(path: string, change: OwnerChange): Promise<void>;

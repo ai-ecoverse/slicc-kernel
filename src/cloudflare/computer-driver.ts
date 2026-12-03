@@ -581,8 +581,9 @@ class DriverState {
     await rewrite.finish();
   }
 
-  async getattr(path: string): Promise<DriverAttr> {
+  async getattr(path: string, forOpen?: true): Promise<DriverAttr> {
     const at = this.full(path);
+    if (forOpen && this.drafts.get(at)?.created) await this.finish(at);
     const draft = this.drafts.get(at);
     const st = await this.fs.lstat(at).catch((err: unknown) => {
       if (draft?.created && codeOf(err) === 'ENOENT') return undefined;
@@ -591,13 +592,22 @@ class DriverState {
     if (!st)
       return {
         kind: 'file',
+        pendingIdentity: true,
         size: draft?.size ?? 0,
         mtime: Date.now(),
         mode: 0o100000 | (draft?.mode ?? 0o644),
       };
     const attr = attrOf(st);
     const ro = (await this.readonlyAt(at)) ? { readonly: true } : {};
-    return draft ? { ...attr, size: draft.size, mtime: Date.now(), ...ro } : { ...attr, ...ro };
+    return draft
+      ? {
+          ...attr,
+          ...(draft.created && { pendingIdentity: true as const }),
+          size: draft.size,
+          mtime: Date.now(),
+          ...ro,
+        }
+      : { ...attr, ...ro };
   }
 
   async readdir(path: string): Promise<DriverEntry[]> {
@@ -634,6 +644,7 @@ class DriverState {
       });
       return false;
     }
+    await this.retire(at);
     const st = {
       mode,
       mtime: Date.now(),
@@ -868,7 +879,7 @@ export function workspaceDriver(
         if (root && !(await directory(fs, root))) await fs.mkdir(root, { recursive: true });
         return undefined;
       }),
-    getattr: (path) => serial(() => state.getattr(path)),
+    getattr: (path, forOpen) => serial(() => state.getattr(path, forOpen)),
     readdir: (path) => serial(() => state.readdir(path)),
     open: (path, flags) => serial(() => state.open(path, flags)),
     read: (fh, offset, size) => serial(() => state.read(fh, offset, size)),
