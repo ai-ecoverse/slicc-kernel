@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createNodeKernel, memoryRoot } from '../../dist/node.js';
 import * as testing from '../../dist/testing.js';
 import { scanCommands } from '../../src/commands.ts';
@@ -173,6 +175,49 @@ test('execs in an unrelated package use the warm catalog while a sibling rename 
     release();
     await swap;
   }
+});
+
+test('a process launched during a swap keeps timestamp updates and threaded writes working', async (t) => {
+  const kernel = await swapKernel(t);
+  const base = fileURLToPath(
+    new URL('../../node_modules/@ai-ecoverse/wasix-python/', import.meta.url)
+  );
+  for (const entry of await readdir(base, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || entry.name.endsWith('.a')) continue;
+    const file = join(entry.parentPath, entry.name);
+    await kernel.writeFile(
+      '/node_modules/@ai-ecoverse/wasix-python/' + relative(base, file),
+      await readFile(file)
+    );
+  }
+  const warm = await kernel.run(['python3', '-c', 'import threading']);
+  assert.equal(warm.status, 0, warm.stderr);
+  await kernel.writeFile('/tmp/stamp', 'stamp');
+  await kernel.writeFile('/tmp/thread-data', '');
+  const { paused, release } = pauseBetweenRenames();
+  const swap = kernel.run(['swapper', PAIR_ROOT, ASIDE, STAGE], { cwd: '/' });
+  await paused;
+  const started = Promise.withResolvers();
+  const program = [
+    'import os, threading',
+    "os.utime('/tmp/stamp',(123456,123456))",
+    'def write():',
+    "    with open('/tmp/thread-data','wb') as f: f.write(b'new')",
+    't=threading.Thread(target=write);t.start();t.join()',
+    "print(int(os.stat('/tmp/stamp').st_mtime),open('/tmp/thread-data','rb').read().decode())",
+  ].join('\n');
+  const child = kernel.run(['python3', '-c', program], {
+    cwd: '/tmp',
+    onStarted: () => started.resolve(),
+  });
+  try {
+    await Promise.race([started.promise, child]);
+    assert.deepEqual((await locksOn(LOCK)).held, ['exclusive']);
+  } finally {
+    release();
+  }
+  assert.equal((await swap).status, 0);
+  assert.deepEqual(await child, { status: 0, stdout: '123456 new\n', stderr: '' });
 });
 
 test('an exec by path or by name between the two renames of an in-kernel package swap waits for the rename in and runs the new pair, never ENOENT or the aside copy (#1705)', async (t) => {

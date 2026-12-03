@@ -123,7 +123,8 @@ export class PackageSwaps {
         const run = () => read.call(fs, path, ...args);
         return waiting === undefined ? run() : waiting.then(run);
       };
-    return Object.assign(Object.create(fs) as KernelFs, {
+    return {
+      ...fs,
       stat: wrap(fs.stat),
       lstat: wrap(fs.lstat),
       exists: wrap(fs.exists),
@@ -136,7 +137,7 @@ export class PackageSwaps {
       ...(fs.ancestry && { ancestry: wrap(fs.ancestry) }),
       ...(fs.pread && { pread: wrap(fs.pread) }),
       ...(fs.readVersioned && { readVersioned: wrap(fs.readVersioned) }),
-    });
+    };
   }
 
   wrap(fs: KernelFs): KernelFs {
