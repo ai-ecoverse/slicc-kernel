@@ -15,6 +15,7 @@ const SWAPPER = `export default async function main(ctx) {
   const [, dir, aside, stage, between] = ctx.argv;
   await ctx.fs.rename(dir, aside);
   await ctx.umask();
+  if (!stage) return;
   if (between) {
     const started = Date.now();
     let status;
@@ -88,6 +89,39 @@ const swaps = async (kernel) =>
     .trim()
     .split(' ')
     .map(Number);
+
+test('moving a package out of its parent leaves unrelated execs free of a swap wait (#1707)', async (t) => {
+  const kernel = await swapKernel(t);
+  const [beforeCount, , beforeWaits] = await swaps(kernel);
+  const move = await kernel.run(['swapper', PAIR_ROOT, '/tmp/pairtest'], { cwd: '/' });
+  assert.equal(move.status, 0, move.stderr);
+  const [count, , waits] = await swaps(kernel);
+  assert.equal(waits, beforeWaits, 'an unrelated bash exec waited for the permanent move');
+  assert.equal(count, beforeCount, 'the cross-directory move opened a swap gap');
+});
+
+test('execs in an unrelated package use the warm catalog while a sibling rename is open (#1707)', async (t) => {
+  const kernel = await swapKernel(t);
+  const shell = '/node_modules/@ai-ecoverse/wasm-bash/bin/bash';
+  assert.equal((await kernel.run(['bash', '-c', ':'])).status, 0);
+  const { paused, release } = pauseBetweenRenames();
+  const swap = kernel.run(['swapper', PAIR_ROOT, ASIDE, STAGE], { cwd: '/' });
+  await paused;
+  try {
+    for (const cmd of [shell, 'bash']) {
+      const r = await kernel.run([cmd, '-c', ':'], { cwd: '/' });
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual(
+        (await locksOn(LOCK)).held,
+        ['exclusive'],
+        'unrelated exec waited out the swap'
+      );
+    }
+  } finally {
+    release();
+    await swap;
+  }
+});
 
 test('an exec by path or by name between the two renames of an in-kernel package swap waits for the rename in and runs the new pair, never ENOENT or the aside copy (#1705)', async (t) => {
   const kernel = await swapKernel(t);

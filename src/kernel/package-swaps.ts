@@ -13,6 +13,7 @@ function staged(source: string, target: string): boolean {
 }
 
 interface Gap {
+  aside: string;
   release: () => void;
   done: () => void;
   settled: Promise<void>;
@@ -52,13 +53,38 @@ export class PackageSwaps {
     return { ...this.tally };
   }
 
-  settled(): Promise<void> {
-    if (this.gaps.size === 0) return Promise.resolve();
+  get active(): boolean {
+    return this.gaps.size !== 0;
+  }
+
+  containsChanges(paths: string[]): boolean {
+    const moves = new Set<string>();
+    for (const [root, gap] of this.gaps) {
+      moves.add(root);
+      moves.add(gap.aside);
+    }
+    return paths.every((path) => moves.has(path));
+  }
+
+  private wait(gaps: Gap[]): Promise<void> {
     const started = performance.now();
     this.tally.waits++;
-    return Promise.all([...this.gaps.values()].map((gap) => gap.settled)).then(() => {
+    return Promise.all(gaps.map((gap) => gap.settled)).then(() => {
       this.tally.waitedMs += performance.now() - started;
     });
+  }
+
+  settled(): Promise<void> {
+    return this.active ? this.wait([...this.gaps.values()]) : Promise.resolve();
+  }
+
+  waitFor(...paths: string[]): Promise<void> | undefined {
+    if (!this.active) return;
+    const gaps = [];
+    for (const [root, gap] of this.gaps) {
+      if (paths.some((path) => path === root || path.startsWith(root + '/'))) gaps.push(gap);
+    }
+    return gaps.length ? this.wait(gaps) : undefined;
   }
 
   wrap(fs: KernelFs): KernelFs {
@@ -87,19 +113,21 @@ export class PackageSwaps {
     let kept = false;
     try {
       await move();
+      if (parentOf(source) !== parentOf(target)) return;
       kept = await fs.stat(`${target}/package.json`).then(
         (st) => st.isFile,
         () => false
       );
-      if (kept) this.open(source, release);
+      if (kept) this.open(source, target, release);
     } finally {
       if (!kept) release();
     }
   }
 
-  private open(root: string, release: () => void): void {
+  private open(root: string, aside: string, release: () => void): void {
     const { promise, resolve } = Promise.withResolvers<void>();
     const gap: Gap = {
+      aside,
       release,
       done: () => resolve(),
       settled: promise,

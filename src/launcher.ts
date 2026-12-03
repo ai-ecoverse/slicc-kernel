@@ -1456,7 +1456,9 @@ export class Launcher {
     this.watchers.watch(
       [this.modulesDir, this.pnpmHome, ...this.appended],
       { recursive: true },
-      () => this.resetCatalogs()
+      (change) => {
+        if (!('paths' in change) || !this.swaps.containsChanges(change.paths)) this.resetCatalogs();
+      }
     );
     this.watchers.watch([PASSWD], { recursive: false }, () => {
       this.scopes = undefined;
@@ -1616,6 +1618,7 @@ export class Launcher {
   }
 
   private async ownCatalog(scope: string, reads?: SudoReads): Promise<ReadonlySet<string>> {
+    await this.swaps.settled();
     const roots = await pnpmGlobalRoots(this.base, scope);
     const own = await scanCommands(
       this.scanFs(reads),
@@ -1651,6 +1654,7 @@ export class Launcher {
   }
 
   private async scanInterpreters(scope: string, reads?: SudoReads): Promise<BinfmtRule[]> {
+    await this.swaps.settled();
     const declarations: BinfmtRule[] | undefined = reads && [];
     if (declarations) this.catalogOf(reads).declarations.set(scope, declarations);
     return scanBinfmts(
@@ -1774,20 +1778,46 @@ export class Launcher {
     return (await this.userScopes()).byUid.get(uid) ?? '';
   }
 
+  private async namedCommand(
+    scope: string,
+    name: string,
+    reads?: SudoReads
+  ): Promise<Command | undefined> {
+    const command = (await this.commands(scope, reads)).get(name);
+    if (this.swaps.active) {
+      if (!command) {
+        await this.swaps.settled();
+        return (await this.commands(scope, reads)).get(name);
+      }
+      const waiting = this.swaps.waitFor(
+        command.glue,
+        command.wasm,
+        ...(command.imports ? [command.imports] : []),
+        ...(command.script ? [command.script] : []),
+        ...(command.variants ?? []).map((v) => v.wasm)
+      );
+      if (waiting !== undefined) {
+        await waiting;
+        return (await this.commands(scope, reads)).get(name);
+      }
+    }
+    return command;
+  }
+
   private async commandAt(
     file: string,
     scope: string,
     reads?: SudoReads
   ): Promise<Command | undefined> {
     const system = COMMAND.exec(file)?.[1];
-    if (system !== undefined) return (await this.commands('', reads)).get(system);
-    if (!file.includes('/')) return (await this.commands(scope, reads)).get(file);
+    if (system !== undefined) return this.namedCommand('', system, reads);
+    if (!file.includes('/')) return this.namedCommand(scope, file, reads);
     const slash = file.lastIndexOf('/');
     const owner = (await this.userScopes()).byBin.get(file.slice(0, slash));
     if (owner === undefined || !(await this.ownCommands(owner, reads)).has(file.slice(slash + 1))) {
       return undefined;
     }
-    return (await this.commands(owner, reads)).get(file.slice(slash + 1));
+    return this.namedCommand(owner, file.slice(slash + 1), reads);
   }
 
   async resolve(
@@ -2400,6 +2430,7 @@ export class Launcher {
   ): Promise<ExecFile> {
     if (!file.includes('/') || COMMAND.test(file)) return { file, parentHops: 0 };
     const path = file.startsWith('/') ? file : `${cwd}/${file}`;
+    if (this.swaps.active) await this.swaps.waitFor(await physicalPathAsync(this.base, path));
     const slash = path.lastIndexOf('/');
     const walked = { hops: 0, proc: false };
     const dir = await this.execDirectory(path.slice(0, slash), g, pid, walked, rootWalk);
@@ -2490,7 +2521,7 @@ export class Launcher {
     if (who.booked === undefined) return { env: req.env };
     try {
       const redeemed = await this.redeem(req, who, planned);
-      if (redeemed.scrub) scrubStdio(fds, redeemed.scrub);
+      if (redeemed.scrub !== undefined) scrubStdio(fds, redeemed.scrub);
       return redeemed;
     } catch {
       await fds.closeAll();
@@ -3938,7 +3969,6 @@ export class Launcher {
       ...[req, fds, grant, prepared]: Parameters<ChildSpawner>
     ) => {
       const booked = this.takeTicket(req);
-      await this.swaps.settled();
       const cwdBinding = cwdFrom === undefined ? undefined : this.cwds.binding(cwdFrom);
       req = { ...req, cwd: req.directory?.meta.dir ?? cwdBinding?.path ?? req.cwd };
       if (grant && !(await this.grantedCwd(grant.caller, req.cwd))) {
@@ -5239,8 +5269,7 @@ export class Launcher {
     missing: CwdMissing = 'create'
   ) {
     const tag = tags?.[0];
-    await this.swaps.settled();
-    this.resetCatalogs();
+    if (!this.swaps.active) this.resetCatalogs();
     const scope = account.uid === 0 ? '' : pnpmHomeOf(account, this.pnpmHome);
     const cwd = await physicalPathAsync(this.base, '/' + (dir ?? ''));
     const guard = this.execGuard(credOf(account), 0, tag);
@@ -5430,8 +5459,7 @@ export class Launcher {
     let tags = withTag(undefined, options.base);
     for (const tag of [...replayed.tags, ...added]) tags = withTag(tags, tag);
     const tagged = { tags, tagBase: options.base === undefined ? 0 : 1 };
-    await this.swaps.settled();
-    this.resetCatalogs();
+    if (!this.swaps.active) this.resetCatalogs();
     const req = { file: grant.file, argv: grant.argv, env: grant.env, cwd: grant.cwd };
     const ctx = { ppid: 0, cred: grant.cred, scope: '', grant };
     const word = grant.argv[0] ?? grant.asked;
