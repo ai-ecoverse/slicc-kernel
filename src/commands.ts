@@ -86,7 +86,8 @@ function inside(pkg: string, rel: unknown): string | undefined {
   return `${pkg}/${clean}`;
 }
 
-type ManifestEnv = Record<string, EnvDefault | null>;
+const INVALID_ENV = Symbol('invalid catalog environment default');
+type ManifestEnv = Record<string, EnvDefault | null | typeof INVALID_ENV>;
 
 function isLiteral(value: unknown): value is LiteralDefault {
   return (
@@ -99,26 +100,28 @@ function isLiteral(value: unknown): value is LiteralDefault {
 }
 
 function envOf(pkg: string, raw: unknown): ManifestEnv {
-  const env: ManifestEnv = {};
+  const env: ManifestEnv = Object.create(null);
   if (!raw || typeof raw !== 'object') return env;
   for (const [key, value] of Object.entries(raw)) {
     if (!ENV_KEY.test(key)) continue;
     if (typeof value === 'string') env[key] = value.replace(PACKAGE, pkg);
     else if (value === null) env[key] = null;
     else if (isLiteral(value)) env[key] = { literal: value.literal };
+    else env[key] = INVALID_ENV;
   }
   return env;
 }
 
-function envFields(merged: ManifestEnv): Pick<Command, 'env' | 'unset'> {
-  const env: Record<string, EnvDefault> = {};
+function envFields(merged: ManifestEnv): Pick<Command, 'env' | 'unset'> | string {
+  const env: Record<string, EnvDefault> = Object.create(null);
   const unset: string[] = [];
   for (const [key, value] of Object.entries(merged)) {
+    if (value === INVALID_ENV) return key;
     if (value === null) unset.push(key);
     else env[key] = value;
   }
   return {
-    ...(Object.keys(env).length > 0 ? { env } : {}),
+    ...(Object.keys(env).length > 0 ? { env: { ...env } } : {}),
     ...(unset.length > 0 ? { unset } : {}),
   };
 }
@@ -177,9 +180,8 @@ function commandOf(
   name: string,
   raw: CommandEntry,
   packageAbi: Abi,
-  shared: ManifestEnv
+  withEnv: Pick<Command, 'env' | 'unset'>
 ): Command | undefined {
-  const withEnv = envFields({ ...shared, ...envOf(pkg, raw.env) });
   const script = inside(pkg, raw.script);
   if (script) {
     return { name, abi: packageAbi, glue: script, wasm: script, argv0: name, script, ...withEnv };
@@ -224,7 +226,7 @@ function commandOf(
   };
 }
 
-export function commandsOf(pkg: string, manifest: Manifest): Command[] {
+export function commandsOf(pkg: string, manifest: Manifest, omitted?: Set<string>): Command[] {
   const slicc = manifest.slicc;
   if (!slicc || typeof slicc !== 'object') return [];
   const packageAbi = abiOf(slicc.abi, 'emscripten');
@@ -236,7 +238,15 @@ export function commandsOf(pkg: string, manifest: Manifest): Command[] {
     if (!commandName(name) || !raw || typeof raw !== 'object') {
       continue;
     }
-    const command = commandOf(pkg, name, raw, packageAbi, shared);
+    const env = envFields({ ...shared, ...envOf(pkg, raw.env) });
+    if (typeof env === 'string') {
+      omitted?.add(name);
+      console.warn(
+        `slicc-kernel: ${pkg}: skipping ${name}: malformed environment default for ${env}`
+      );
+      continue;
+    }
+    const command = commandOf(pkg, name, raw, packageAbi, env);
     if (command) out.push(command);
   }
   return out;
@@ -444,8 +454,9 @@ async function tierPackages(
       } catch {
         continue;
       }
-      const own = commandsOf(pkg, manifest);
-      const named = new Set(own.map((command) => command.name));
+      const named = new Set<string>();
+      const own = commandsOf(pkg, manifest, named);
+      for (const command of own) named.add(command.name);
       const extra = bins ? await binCommandsOf(physical, pkg, manifest, named) : [];
       const refused = engineRefusal(manifest, kernel);
       const name = pkg.slice(root.length + 1);

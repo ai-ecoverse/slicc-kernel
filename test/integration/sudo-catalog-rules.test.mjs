@@ -172,6 +172,101 @@ test('manifest literal defaults pass verbatim while unmarked package paths keep 
   assert.deepEqual(JSON.parse(sudo.stdout), expected);
 });
 
+test('a malformed catalog env entry omits only the affected command and identifies the key', async (t) => {
+  const { kernel, run } = await boot(t, () => 'once');
+  const dir = '/node_modules/env-schema';
+  const warnings = [];
+  t.mock.method(console, 'warn', (...words) => warnings.push(words.join(' ')));
+  const cmd = (env) => ({ abi: 'js', module: 'print.mjs', env });
+  const install = (shared, local) =>
+    kernel.writeFile(
+      `${dir}/package.json`,
+      JSON.stringify({
+        bin: { broken: 'fallback' },
+        slicc: {
+          env: { SHARED: shared },
+          commands: {
+            broken: cmd(local),
+            sibling: cmd({ SHARED: { literal: 'sibling' } }),
+            removed: cmd({ SHARED: null }),
+          },
+        },
+      })
+    );
+  await kernel.writeFile(
+    `${dir}/print.mjs`,
+    'export default async ctx=>{await ctx.write(1,ctx.env.SHARED ?? "unset")}'
+  );
+  await kernel.writeFile(`${dir}/fallback`, '#!/usr/bin/true\n', { mode: 0o755 });
+  for (const bad of [
+    { literal: 1 },
+    { literal: null },
+    { literal: 'bad', unexpected: 'extra' },
+    9,
+    [],
+  ]) {
+    await install('package-value', { SHARED: bad });
+    warnings.length = 0;
+    assert.equal((await kernel.run(['broken'], as)).status, 127);
+    assert.ok(
+      warnings.some(
+        (message) =>
+          message.includes(dir) && message.includes('broken') && message.includes('SHARED')
+      ),
+      warnings.join('\n')
+    );
+    assert.equal((await run('broken')).stderr, 'sudo: broken: command not found\n');
+    assert.equal((await kernel.run(['sibling'], as)).stdout, 'sibling');
+  }
+  await install({ literal: null }, {});
+  assert.equal((await kernel.run(['broken'], as)).status, 127);
+  assert.equal((await kernel.run(['sibling'], as)).stdout, 'sibling');
+  assert.equal((await kernel.run(['removed'], as)).stdout, 'unset');
+});
+
+test('switching a catalog default between literal and path keeps the old timestamp and chain pin from authorizing the new form', async (t) => {
+  const { kernel, asked, run } = await boot(t, () => ({ answer: 'once', timestamp: true }));
+  const dir = '/node_modules/form-flip';
+  const file = `${dir}/package.json`;
+  const install = async (name, value, mode) =>
+    kernel.writeFile(
+      file,
+      JSON.stringify({
+        slicc: { commands: { [name]: { abi: 'js', module: 'show.mjs', env: { LABEL: value } } } },
+      }),
+      { mode }
+    );
+  const text = 'data/marker';
+  const literal = { literal: text };
+  await kernel.writeFile(`${dir}/show.mjs`, emit);
+  await kernel.writeFile('/etc/sudoers.d/time', 'Defaults timestamp_type=global\n', {
+    mode: 0o440,
+  });
+  await install('stamp', literal, 0o666);
+  assert.equal((await run('stamp')).stdout, `${text}\n`);
+  assert.equal((await run('-n', 'stamp')).stdout, `${text}\n`);
+  await install('stamp', text, 0o666);
+  assert.equal((await run('-n', 'stamp')).stderr, 'sudo: a password is required\n');
+  assert.equal((await run('stamp')).stdout, `${dir}/${text}\n`);
+  assert.notEqual(asked[0].userWritable[0].sha256, asked[1].userWritable[0].sha256);
+  assert.equal((await run('-K')).status, 0);
+  await install('pinned', text, 0o644);
+  await kernel.chmod(file, 0o644);
+  assert.equal((await run('pinned')).stdout, `${dir}/${text}\n`);
+  const grant = asked.at(-1);
+  assert.equal(grant.userWritable, undefined);
+  assert.match(grant.chainSha256, /^[a-f0-9]{64}$/);
+  await kernel.writeFile(
+    '/etc/sudoers.d/self',
+    `NOPASSWD cone (cone) ChainSha256 ${grant.chainSha256} Sha256 none Cmnd /usr/bin/pinned\n`,
+    { mode: 0o440 }
+  );
+  assert.equal((await run('-n', 'pinned')).stdout, `${dir}/${text}\n`);
+  await install('pinned', literal, 0o644);
+  assert.equal((await run('-n', 'pinned')).status, 1);
+  assert.equal(asked.length, 3);
+});
+
 test('a validation timestamp does not cover a root package’s literal PYTHONPATH', async (t) => {
   const { kernel, asked } = await boot(t, () => ({ answer: 'once', timestamp: true }));
   await kernel.users.add({ name: 'alice', groups: ['sudo'] });
