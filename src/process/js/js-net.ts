@@ -583,12 +583,22 @@ function listenerOf(
   const { kernel, io, handles, connection, serve } = ops;
   const { fd, fileId } = ref;
   const stop = new AbortController();
+  let closing = false;
   const secures = handshakes > 0 ? { tls: true } : {};
   const acceptPlain = async (signal: AbortSignal): Promise<JsConnection> => {
     for (;;) {
       signal.throwIfAborted();
       const r = await kernel.raw({ op: 'sock-accept', ...ref, nonblock: true, ...secures });
-      if (r.ok) return connection(wireRef(r.kind === 'json' ? r.json : {}));
+      if (r.ok) {
+        const accepted = wireRef(r.kind === 'json' ? r.json : {});
+        try {
+          return await connection(accepted);
+        } catch (err) {
+          await io.close(accepted).catch(() => undefined);
+          if ((err as JsCallError).code !== 'EBADF') throw err;
+          continue;
+        }
+      }
       if (r.errno !== 'EAGAIN') throw new JsCallError(r.errno, 'accept');
       await kernel.blocking(
         { op: 'fd-select', fileId, read: [fd], write: [], timeoutMs: -1 },
@@ -606,22 +616,32 @@ function listenerOf(
         )
       : acceptPlain;
   const accept = async (options: { signal?: AbortSignal } = {}): Promise<JsConnection> => {
-    const conn = await next(AbortSignal.any([options.signal ?? NEVER, stop.signal]));
-    if (handshakes > 0) {
+    const signal = AbortSignal.any([options.signal ?? NEVER, stop.signal]);
+    for (;;) {
+      signal.throwIfAborted();
+      const conn = await next(signal);
+      if (!handshakes) return conn;
       try {
-        await kernel.call({ op: 'sock-validate-accept', socket: handles.get(conn), listener: ref });
+        const live = await kernel.json({
+          op: 'sock-validate-accept',
+          socket: handles.get(conn),
+          listener: ref,
+        });
+        if (live === true) return conn;
       } catch (err) {
+        stop.abort(err);
         await discard(conn);
         throw err;
       }
+      await discard(conn);
     }
-    return conn;
   };
   return {
     fd,
     ...at,
     accept,
     async close() {
+      closing = true;
       stop.abort(new JsCallError('EBADF', 'listener closed'));
       await io.close(ref);
     },
@@ -630,7 +650,7 @@ function listenerOf(
         try {
           yield await accept();
         } catch (err) {
-          if (stop.signal.aborted) return;
+          if (closing) return;
           throw err;
         }
       }

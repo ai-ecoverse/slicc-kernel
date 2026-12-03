@@ -478,6 +478,11 @@ export class FdTable {
     return file;
   }
 
+  referenced({ fd, fileId }: FileRef): KernelFile | undefined {
+    const file = this.fds.get(fd)?.file;
+    return file && fileId !== undefined && fileIds.get(file) === fileId ? file : undefined;
+  }
+
   stdioTerminal(): KernelTty | undefined {
     for (const fd of [0, 1, 2]) {
       const file = this.fds.get(fd)?.file;

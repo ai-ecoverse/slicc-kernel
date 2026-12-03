@@ -297,9 +297,8 @@ export async function socketSyscall(
     case 'sock-recvmsg':
       return { ok: true, kind: 'bytes', bytes: await receiveRights(fds, req, proc.blocking()) };
     case 'sock-validate-accept':
-      socketAt(fds, req.listener);
-      socketAt(fds, req.socket);
-      return ok();
+      if (!(fds.referenced(req.listener) instanceof KernelSocket)) throw new KernelError('EBADF');
+      return ok(fds.referenced(req.socket) instanceof KernelSocket);
     case 'sock-describe': {
       const socket = anySocketAt(fds, req);
       const local =
