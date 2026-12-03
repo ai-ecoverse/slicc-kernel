@@ -574,6 +574,45 @@ test('sudo caps the combined bytes of writable environment files before approval
   assert.match((await run('-l')).stdout, /\/usr\/bin\/pick {2}# user-writable command/m);
 });
 
+test('only an already-root live caller skips the env-file content budget, not a caller targeting root', async (t) => {
+  const { kernel, asked } = await boot(t, () => 'deny');
+  const dir = '/node_modules/root-env-budget';
+  const file = `${dir}/config`;
+  await kernel.writeFile(file, new Uint8Array(16 * 1024 * 1024 + 1), { mode: 0o666 });
+  await kernel.writeFile(`${dir}/package.json`, manifest('./config'));
+  await kernel.writeFile(`${dir}/show.mjs`, emit);
+  const ok = { status: 0, stdout: `${file}\n`, stderr: '' };
+  for (const target of ['root', 'cone']) {
+    assert.deepEqual(
+      await kernel.run(['sudo', '-n', '-u', target, 'pick'], { user: 'root', cwd: '/' }),
+      ok
+    );
+  }
+  await kernel.writeFile('/etc/sudoers.d/self', 'NOPASSWD cone (root) Cmnd /usr/bin/pick\n', {
+    mode: 0o440,
+  });
+  assert.deepEqual(await kernel.run(['sudo', '-n', '-u', 'root', 'pick'], as), {
+    status: 1,
+    stdout: '',
+    stderr: 'sudo: writable environment files are too large to bind\n',
+  });
+  assert.equal(asked.length, 0);
+  await assert.rejects(
+    kernel.sudoRun({
+      id: 'sudo-replay-root',
+      user: 'root',
+      uid: 0,
+      target: 'root',
+      argv: ['pick'],
+      path: '/usr/bin/pick',
+      cwd: '/',
+      stdin: 'none',
+      rootOnly: {},
+    }),
+    { code: 'E2BIG' }
+  );
+});
+
 test('writable path facts escape control, bidi, and literal backslash characters without changing the launch', async (t) => {
   const { kernel, run, asked } = await boot(t, () => 'once');
   const dir = '/node_modules/display';

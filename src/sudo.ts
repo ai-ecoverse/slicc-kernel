@@ -1010,10 +1010,11 @@ export class Sudo {
     cwd: string,
     asked = path,
     pid?: number,
-    reads = this.reads()
+    reads = this.reads(),
+    rootEnvUnhashed = false
   ): Promise<SudoFiles | undefined> {
     const files = this.o.backing ? await this.o.backing(path, cwd, reads, pid) : [];
-    const bound = files && (await reads.bind([path, asked, ...files]));
+    const bound = files && (await reads.bind([path, asked, ...files], rootEnvUnhashed));
     return bound &&
       !Object.values(bound.hashes).includes('') &&
       (bound.routes[asked] ?? path) === path
@@ -1282,7 +1283,7 @@ export class Sudo {
       s.kept
     );
     reads.env = env;
-    const bound = await this.bound(located.path, cwd, located.asked, caller.pid, reads);
+    const bound = await this.bound(located.path, cwd, located.asked, caller.pid, reads, root);
     if (!bound) return failed('ENOENT', await wordDisplay(parsed.command, ': command not found'));
     const { path, asked } = located;
     const argv = [path, ...args];

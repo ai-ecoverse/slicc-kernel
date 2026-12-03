@@ -22,6 +22,7 @@ export interface SudoFiles {
   writableEnvPath?: true;
   writableSearchPaths?: string[];
   hasWritableEnvFile?: true;
+  rootEnvUnhashed?: true;
 }
 
 interface Read {
@@ -186,7 +187,7 @@ export class SudoReads {
     for (const path of this.relevant) if (!primary.has(path)) yield path;
   }
 
-  async bind(paths: readonly string[]): Promise<SudoFiles> {
+  async bind(paths: readonly string[], rootEnvUnhashed = false): Promise<SudoFiles> {
     const hashes: FileMap = {};
     const routes: FileMap = {};
     for (const path of this.inputs(paths)) {
@@ -208,6 +209,7 @@ export class SudoReads {
       ...(scripts.length ? { scripts } : {}),
       ...(this.chainSha256 ? { chainSha256: this.chainSha256 } : {}),
     };
+    if (rootEnvUnhashed) binding.rootEnvUnhashed = true;
     await this.bindEnv(binding);
     if (!Object.keys(routes).some((path) => path !== routes[path])) return binding;
     const pairs = Object.keys(routes)
@@ -227,7 +229,7 @@ export class SudoReads {
       const size = await this.access.envSize(path);
       if (size === 'unknown') throw new CatalogPathError();
       if (size !== 'missing' || this.searches.has(path)) paths.push(path);
-      if (typeof size === 'number') {
+      if (typeof size === 'number' && !binding.rootEnvUnhashed) {
         if (!Number.isSafeInteger(size) || size < 0 || size > budget)
           throw new EnvFileBudgetError();
         budget -= size;
