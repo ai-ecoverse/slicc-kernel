@@ -933,14 +933,16 @@ export class OpfsFs implements KernelFs {
     child: Handle,
     path: string
   ) {
-    const id = await cleanupId(child),
-      parts = await this.root.resolve(dir);
+    const parts = await this.root.resolve(dir);
     if (!parts) throw fsError('ESTALE', path);
     const at = resolvePath('/' + parts.join('/'), name);
     if (at !== path) {
       const found =
         child.kind === 'file' ? await dir.getFileHandle(name) : await dir.getDirectoryHandle(name);
-      if (id === undefined || (await cleanupId(found)) !== id) throw fsError('ESTALE', path);
+      if (found !== child) {
+        const id = await cleanupId(child);
+        if (id === undefined || (await cleanupId(found)) !== id) throw fsError('ESTALE', path);
+      }
       this.forget(path);
     }
     return at;
