@@ -205,7 +205,6 @@ import {
   parseFstab,
 } from './mount/fstab.ts';
 import {
-  type FetchLike,
   grantConnect,
   type HostfsGrantHook,
   type HostfsTiming,
@@ -295,7 +294,6 @@ export interface LauncherOptions {
   media?: MediaStore;
   onMountPending?: (pending: PendingMedium) => void;
   hostfs?: HostfsGrantHook;
-  hostfsFetch?: FetchLike;
   hostfsTiming?: HostfsTiming;
   processMounts?: ProcessMountPolicy;
   fstabRetries?: readonly number[];
@@ -1228,10 +1226,7 @@ export class Launcher {
   private readonly media: MediaStore;
   private readonly onMountPending: ((pending: PendingMedium) => void) | undefined;
   private readonly removable = new Map<string, Removable>();
-  private readonly hostfs: Pick<
-    LauncherOptions,
-    'hostfs' | 'hostfsFetch' | 'hostfsTiming' | 'ports'
-  >;
+  private readonly hostfs: Pick<LauncherOptions, 'hostfs' | 'hostfsTiming' | 'ports'>;
 
   get ports(): MakePortPair {
     return this.hostfs.ports ?? messageChannel;
@@ -4429,15 +4424,10 @@ export class Launcher {
     if (inProcess) return inProcess;
     if (type === 'fsa') return this.fsaDriver(spec);
     if (type === 'hostfs') {
-      const { hostfs, hostfsFetch, hostfsTiming } = this.hostfs;
+      const { hostfs, hostfsTiming } = this.hostfs;
       if (!hostfs)
         throw fsError('ENODEV', 'this kernel has no hostfs hook (createKernel({ hostfs }))');
-      return openHostfs(
-        spec,
-        grantConnect(hostfs, hostfsFetch ?? ((url, init) => fetch(url, init)), hostfsTiming),
-        hostfsTiming,
-        this.ports
-      );
+      return openHostfs(spec, grantConnect(hostfs, hostfsTiming), hostfsTiming, this.ports);
     }
     if (type === 'tmpfs') {
       const { port1, port2 } = this.ports();

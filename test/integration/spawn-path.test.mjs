@@ -750,17 +750,9 @@ test('a PATH search stops at a candidate whose read fails with an errno glibc do
   await writeFile(join(dir, 'prog'), '#!/bin/sh\nexit 5\n', { mode: 0o755 });
   const proxy = await hostfsProxy({ folders: { project: dir } });
   t.after(() => proxy.close());
-  let failing = false;
-  const hostfsFetch = (url, init) => {
-    const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
-    if (!failing || body?.op !== 'read') return fetch(url, init);
-    const headers = { 'X-Hostfs-Errno': 'EIO', 'Content-Type': 'application/json' };
-    return Promise.resolve(new Response('{"errno":"EIO"}', { status: 500, headers }));
-  };
   const kernel = await createNodeKernel({
     users: 'off',
     hostfs: async (source, { readonly }) => proxy.grant(source, readonly),
-    hostfsFetch,
   });
   t.after(() => kernel.terminate());
   for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
@@ -769,8 +761,8 @@ test('a PATH search stops at a candidate whose read fails with an errno glibc do
   await kernel.mount({ type: 'hostfs', source: 'project', target: '/mnt/h' });
   await kernel.writeFile('/tmp/b/prog', '#!/bin/sh\nexit 7\n', { mode: 0o755 });
   assert.equal((await kernel.run(['ls', '/mnt/h'], { cwd: '/' })).stdout, 'prog\n');
-  failing = true;
+  proxy.fault('read', 'EIO');
   const r = await kernel.run(['python3', '-c', FAILED_READ], { cwd: '/' });
-  failing = false;
+  proxy.fault('read');
   assert.equal(r.stdout, 'EIO\n', r.stderr);
 });

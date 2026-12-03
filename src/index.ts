@@ -143,7 +143,6 @@ export type {
 export type { ConnectorStamp } from './kernel/socket.ts';
 export type {
   HostfsEvent,
-  HostfsGrant,
   HostfsGrantHook,
   HostfsPortGrant,
   HostfsTransport,

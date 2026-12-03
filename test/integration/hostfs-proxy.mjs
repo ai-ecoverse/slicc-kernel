@@ -3,6 +3,8 @@ import { watch } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join, relative, resolve, sep } from 'node:path';
+import { serveHostfsPort } from '../../dist/node.js';
+import { overPort } from './page/hostfs-http.js';
 
 const STATUS = {
   ENOENT: 404,
@@ -75,7 +77,6 @@ export async function hostfsProxy({
   pingMs = 15000,
   maxIo = 16 * 1024 * 1024,
   capabilities = {},
-  origins,
 }) {
   const roots = new Map();
   for (const [name, path] of Object.entries(folders)) roots.set(name, await fsp.realpath(path));
@@ -84,6 +85,7 @@ export async function hostfsProxy({
   const sockets = new Set();
   const counts = { grants: 0, watches: 0 };
   let muted = false;
+  const faults = new Map();
   let nextFh = 0;
 
   function inside(root, rel) {
@@ -264,8 +266,6 @@ export async function hostfsProxy({
 
   async function handle(req, res) {
     cors(req, res);
-    if (origins && !origins.includes(req.headers.origin))
-      return refuse(res, 403, 'origin not allowed');
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         'Access-Control-Allow-Methods': 'POST, PUT, DELETE, OPTIONS',
@@ -293,11 +293,7 @@ export async function hostfsProxy({
       if (!root) return errno(res, fail('ENOENT', `no folder ${ask.mount}`));
       counts.grants++;
       const token = randomBytes(32).toString('base64url');
-      tokens.set(token, {
-        root,
-        readonly: ask.readonly === true,
-        origin: req.headers.origin,
-      });
+      tokens.set(token, { root, readonly: ask.readonly === true });
       return json(res, {
         token,
         mount: ask.mount,
@@ -306,14 +302,14 @@ export async function hostfsProxy({
       });
     }
     const grant = tokens.get(req.headers['x-hostfs-token']);
-    if (!grant || (origins && grant.origin !== req.headers.origin))
-      return refuse(res, 403, 'hostfs token missing or wrong');
+    if (!grant) return refuse(res, 403, 'hostfs token missing or wrong');
     try {
       if (path === '/api/hostfs/write' && req.method === 'PUT') return await put(req, res);
       if (path === '/api/hostfs/watch' && req.method === 'POST')
         return watchFolder(grant, req, res);
       if (path !== '/api/hostfs' || req.method !== 'POST') return refuse(res, 404, 'not found');
       const call = JSON.parse((await body(req)).toString());
+      if (faults.has(call.op)) throw fail(faults.get(call.op), `${call.op} fails on the host`);
       if (call.op === 'read') return await read(call, res);
       json(res, await op(grant, call));
     } catch (err) {
@@ -330,18 +326,18 @@ export async function hostfsProxy({
   const { port } = server.address();
   const url = `http://127.0.0.1:${port}`;
 
-  async function grantFor(name, readonly = false, origin) {
+  const served = new Set();
+
+  async function grantFor(name, readonly = false) {
     const response = await fetch(`${url}/api/hostfs/grant`, {
       method: 'POST',
-      headers: {
-        'X-Bridge-Token': key,
-        'Content-Type': 'application/json',
-        ...(origin ? { Origin: origin } : {}),
-      },
+      headers: { 'X-Bridge-Token': key, 'Content-Type': 'application/json' },
       body: JSON.stringify({ mount: name, readonly }),
     });
     const grant = await response.json();
-    return { url, ...grant };
+    const port = overPort({ url, ...grant }, serveHostfsPort);
+    served.add(port.stop);
+    return port.grant;
   }
 
   return {
@@ -350,6 +346,10 @@ export async function hostfsProxy({
     counts,
     grant: grantFor,
     revoke: () => tokens.clear(),
+    fault(op, code) {
+      if (code === undefined) faults.delete(op);
+      else faults.set(op, code);
+    },
     mute(on) {
       muted = on;
     },
@@ -361,6 +361,7 @@ export async function hostfsProxy({
       await new Promise((done) => server.listen(port, '127.0.0.1', done));
     },
     async close() {
+      for (const stop of served) stop();
       for (const socket of sockets) socket.destroy();
       if (server.listening) await new Promise((done) => server.close(done));
     },
