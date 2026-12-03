@@ -5,6 +5,7 @@ import { inodeOf } from '../../fs/types.ts';
 import { joinName } from '../../fs/walk.ts';
 import type { Cred } from '../../kernel/cred.ts';
 import { hostnameOf, hostsFile, initHostname } from '../../kernel/net/loopback-names.ts';
+import { PROC_FD_DIR_MODE } from '../../kernel/proc-info.ts';
 import { EMSCRIPTEN_FIXED_DIRS } from '../../realm/emscripten-mounts.ts';
 import type { SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../../version.ts';
@@ -232,14 +233,20 @@ export function pathStat(ctx: EmContext, path: string, follow: boolean): EmStat 
     if (follow) return fdStat(ctx, alias);
     const target = /^\/dev\/std/.test(path) ? '' : fdTarget(ctx, alias);
     if (/^\/dev\/std/.test(path)) return emStat(ctx, path, linkStat(`/proc/self/fd/${alias}`));
-    return emStat(ctx, path, { ...linkStat(target), size: 0, mode: S_IFLNK | 0o700 });
+    return emStat(ctx, path, {
+      ...linkStat(target),
+      ...ctx.host.procFdOwner(),
+      size: 0,
+      mode: S_IFLNK | 0o700,
+    });
   }
   if (procFdDir(ctx, path)) {
     return emStat(ctx, path, {
       isFile: false,
       isDirectory: true,
       size: 0,
-      mode: S_IFDIR | 0o555,
+      ...ctx.host.procFdOwner(),
+      mode: PROC_FD_DIR_MODE,
       mtimeMs: Date.now(),
     });
   }
@@ -662,7 +669,7 @@ function procListing(
 ): Listing {
   const stats = new Map<string, SyncFsBridgeStat | null>();
   for (const [name, st] of listed) if (name !== 'task') stats.set(name, st);
-  stats.set('fd', { isFile: false, isDirectory: true, size: 0, mode: S_IFDIR | 0o555 });
+  stats.set('fd', { isFile: false, isDirectory: true, size: 0, mode: PROC_FD_DIR_MODE });
   const sorted = [...stats.keys()].sort();
   return { names: ['.', '..', ...sorted], stats, path };
 }

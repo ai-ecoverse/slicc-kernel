@@ -222,6 +222,19 @@ class MemoryDirectory {
     if (this.removed) fail('NotFoundError');
   }
 
+  private make(name: string, kind: Handle['kind']): Handle {
+    this.budget?.entry(1);
+    const child = kind === 'file' ? new MemoryFile(name, this) : new MemoryDirectory(name, this);
+    this.children.set(name, child);
+    return child;
+  }
+
+  async createExclusiveChild(name: string, kind: Handle['kind']): Promise<Handle | undefined> {
+    this.present();
+    valid(name);
+    return this.children.has(name) ? undefined : this.make(name, kind);
+  }
+
   async getDirectoryHandle(name: string, { create = false } = {}): Promise<MemoryDirectory> {
     this.present();
     valid(name);
@@ -229,10 +242,7 @@ class MemoryDirectory {
     if (found?.kind === 'file') fail('TypeMismatchError');
     if (found) return found as MemoryDirectory;
     if (!create) fail('NotFoundError');
-    this.budget?.entry(1);
-    const dir = new MemoryDirectory(name, this);
-    this.children.set(name, dir);
-    return dir;
+    return this.make(name, 'directory') as MemoryDirectory;
   }
 
   async getFileHandle(name: string, { create = false } = {}): Promise<MemoryFile> {
@@ -242,17 +252,22 @@ class MemoryDirectory {
     if (found?.kind === 'directory') fail('TypeMismatchError');
     if (found) return found as MemoryFile;
     if (!create) fail('NotFoundError');
-    this.budget?.entry(1);
-    const file = new MemoryFile(name, this);
-    this.children.set(name, file);
-    return file;
+    return this.make(name, 'file') as MemoryFile;
   }
 
-  async removeEntry(name: string, { recursive = false } = {}): Promise<void> {
+  async removeEntry(
+    name: string,
+    {
+      recursive = false,
+      sliccExpectedHandle,
+    }: { recursive?: boolean; sliccExpectedHandle?: Handle } = {}
+  ): Promise<void> {
     this.present();
     valid(name);
     const found = this.children.get(name);
     if (!found) return fail('NotFoundError');
+    if (sliccExpectedHandle && sliccExpectedHandle !== found)
+      return fail('InvalidModificationError');
     if (found.kind === 'directory' && found.children.size > 0 && !recursive) {
       fail('InvalidModificationError');
     }

@@ -78,6 +78,17 @@ export interface ProcessListing {
   };
 }
 
+export const PROC_FD_DIR_MODE = 0o40500;
+export type ProcOwner = { uid: number; gid: number };
+
+export function procOwner(
+  info: { cred?: Cred; dumpable?: boolean } | undefined,
+  mode: number
+): ProcOwner | undefined {
+  if (info?.dumpable === false && mode !== 0o40555) return { uid: 0, gid: 0 };
+  return info?.cred && { uid: info.cred.euid, gid: info.cred.egid };
+}
+
 export function mayTrace(viewer: ProcessInfo | undefined, target: ProcessInfo): boolean {
   return viewer?.pid === target.pid || traceCredentials(viewer?.cred, target.cred, target.dumpable);
 }

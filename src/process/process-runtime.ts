@@ -3,7 +3,7 @@ import type { DeviceNodeInfo } from '../kernel/devices.ts';
 import type { DeviceMeta, HeldMeta, PollState } from '../kernel/fd-table.ts';
 import { type CwdAnswer, HeldCwd, type HeldCwdReply } from '../kernel/held-cwd.ts';
 import { initHostname } from '../kernel/net/loopback-names.ts';
-import type { BinfmtLine, MountLine, ProcessListing } from '../kernel/proc-info.ts';
+import type { BinfmtLine, MountLine, ProcessListing, ProcOwner } from '../kernel/proc-info.ts';
 import {
   type ForkState,
   type InheritedFd,
@@ -332,6 +332,7 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     ptyNumbers() {
       return json(call({ op: 'pty-list' }, 'pty-list')) as number[];
     },
+    procFdOwner: () => json(call({ op: 'proc-fd-owner' }, 'proc-fd-owner')) as ProcOwner,
     procList() {
       return json(call({ op: 'proc-list' }, 'proc-list')) as ProcessListing;
     },
@@ -1006,7 +1007,7 @@ export async function runWasmProcess(
   if (pipefs) streams.usePipes(pipefs);
   streams.useControllingTerminal();
   streams.useKernelFdMetadata();
-  useDevFd(running.FS, (stream, flags) => streams.reopenFile(stream, flags));
+  useDevFd(running.FS, (stream, flags) => streams.reopenFile(stream, flags), sys.procFdOwner);
   useDevRemoval(running.FS);
   useFifoOpens(running.FS, (stream, path) => streams.attachFifo(stream, path));
   useFileMmap(running.FS, {
