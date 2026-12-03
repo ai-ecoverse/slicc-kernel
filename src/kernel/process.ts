@@ -42,6 +42,7 @@ import {
   type VisudoResult,
   visudoCall,
 } from '../sudo.ts';
+import { budgetAfterArgs, SUDO_VECTOR_MAX } from '../sudo-argv.ts';
 import {
   ChangedError,
   type ChildEvent,
@@ -602,22 +603,6 @@ const KEYBOARD: ReadonlySet<number> = new Set([SIG.INT, SIG.QUIT, SIG.TSTP]);
 const STUCK_ESCAPES: ReadonlySet<number> = new Set([SIG.INT, SIG.TERM, SIG.QUIT, SIG.HUP]);
 
 export const DEFAULT_UMASK = 0o022;
-
-const SUDO_VECTOR_MAX = 4096;
-const SUDO_INPUT_BYTES = 1024 * 1024;
-
-function budgetAfterArgs(args: unknown): number {
-  if (!Array.isArray(args)) throw new KernelError('EINVAL');
-  if (args.length > SUDO_VECTOR_MAX) return -1;
-  let remaining = SUDO_INPUT_BYTES;
-  for (const word of args) {
-    if (typeof word !== 'string') throw new KernelError('EINVAL');
-    if (word.length + 1 > remaining) return -1;
-    remaining -= storedSize(word) + 1;
-    if (remaining < 0) return -1;
-  }
-  return remaining;
-}
 
 function sudoVariables(
   value: unknown,
@@ -3241,6 +3226,9 @@ export class WasmProcess {
     const { sudo } = this.options;
     if (!sudo) throw new KernelError('ENOSYS');
     const budget = budgetAfterArgs(req.args);
+    if (budget === 'nul')
+      return { errno: 'EINVAL', error: 'sudo: an argument contains a NUL character' };
+    if (budget === undefined) throw new KernelError('EINVAL');
     if (budget < 0) return { errno: 'E2BIG', error: 'sudo: the submitted arguments are too large' };
     const term = typeof req.term === 'string' ? req.term : undefined;
     const submitted = sudoVariables(req.env, term, budget);
@@ -3271,8 +3259,7 @@ export class WasmProcess {
         }),
       };
     } catch (err) {
-      if (err instanceof ChangedError)
-        return { error: changedText(argv[0] ?? asked), errno: err.code };
+      if (err instanceof ChangedError) return { error: await changedText(argv), errno: err.code };
       throw err;
     }
   }

@@ -269,7 +269,7 @@ import {
   VISUDO_SOURCE,
 } from './sudo-command.ts';
 import { HEADER_BYTES as SHEBANG_MAX, type SudoFiles, type SudoReads } from './sudo-files.ts';
-import { quoteWord } from './sudoers.ts';
+import { wordDisplay } from './sudoers.ts';
 import {
   type Account,
   credOf,
@@ -5434,16 +5434,15 @@ export class Launcher {
     this.resetCatalogs();
     const req = { file: grant.file, argv: grant.argv, env: grant.env, cwd: grant.cwd };
     const ctx = { ppid: 0, cred: grant.cred, scope: '', grant };
-    const word = grant.argv[0] ?? grant.asked;
-    const requested = (err: unknown): never => {
-      if (err instanceof ChangedError) throw sudoFailure(err.code, requestedText(word));
+    const requested = async (err: unknown): Promise<never> => {
+      if (err instanceof ChangedError) throw sudoFailure(err.code, await requestedText(grant.argv));
       throw err;
     };
-    const planned = await this.planOne(req, ctx).catch((err: unknown) => {
-      if (err instanceof ChangedError) requested(err);
+    const planned = await this.planOne(req, ctx).catch(async (err: unknown) => {
+      if (err instanceof ChangedError) return requested(err);
       const code = sudoCause(err);
-      if (code === 'ENOENT') throw sudoFailure(code, `sudo: ${quoteWord(word)}: command not found`);
-      throw sudoFailure(code, `sudo: ${quoteWord(word)}: ${ERRNO_TEXT[code] ?? code}`);
+      const reason = code === 'ENOENT' ? 'command not found' : (ERRNO_TEXT[code] ?? code);
+      throw sudoFailure(code, await wordDisplay(grant.argv, ': ' + reason));
     });
     const pin = await this.unchanged(planned, grant.file, grant.cwd, grant).catch(requested);
     const fds = await this.sudoOutputs(options, caller, this.stackFor(tags, tagged.tagBase));
