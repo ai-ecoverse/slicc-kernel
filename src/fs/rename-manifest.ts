@@ -34,9 +34,49 @@ export class RenameManifest {
   private bytes = 2;
   private indexed = false;
 
-  constructor(meta: MetaStore, intent: string) {
+  private readonly sharedTarget?: string;
+  constructor(meta: MetaStore, intent: string, sharedTarget?: string) {
     this.meta = meta;
     this.intent = intent;
+    this.sharedTarget = sharedTarget;
+  }
+
+  ownsDirectory(row: MetaEntry): boolean {
+    const to = this.sharedTarget;
+    return (
+      to !== undefined &&
+      (row.path === to || row.path.startsWith(to + '/')) &&
+      row.replayOwner === targetDirectoryRoot(this.intent) + row.path.slice(to.length)
+    );
+  }
+
+  async markedDirectory(rest: string, found: boolean): Promise<boolean> {
+    if (!this.sharedTarget) return false;
+    const path = this.sharedTarget + rest,
+      key = targetDirectoryRoot(this.intent) + rest;
+    const [receipt, row] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [key, path]);
+    if (!receipt?.replayPath) return false;
+    if (!found || receipt.replayPath !== path || !row || !this.ownsDirectory(row))
+      throw fsError('EBUSY', path);
+    return true;
+  }
+
+  async clearMarks(): Promise<void> {
+    const rows = (await this.meta.under(targetDirectoryRoot(this.intent))).filter(
+      (r) => r.replayPath
+    );
+    for (let i = 0; i < rows.length; i += MANIFEST_BATCH) {
+      const edits: MetaUpdate[] = rows.slice(i, i + MANIFEST_BATCH).map((row) => ({
+        path: row.replayPath!,
+        change: (entry) => {
+          if (entry?.replayOwner !== row.path) return entry;
+          const { replayOwner: _, ...other } = entry;
+          return Object.keys(other).length === 1 ? undefined : other;
+        },
+      }));
+      if (this.meta.updateMany) await this.meta.updateMany(edits);
+      else for (const { path, change } of edits) await this.meta.update(path, change);
+    }
   }
 
   async directoryId(rest: string): Promise<string | undefined> {
@@ -50,11 +90,38 @@ export class RenameManifest {
     rest: string,
     dir: FileSystemDirectoryHandle,
     required = false
-  ): Promise<void> {
-    const id = await cleanupId(dir);
+  ): Promise<boolean> {
+    const browser = typeof FileSystemHandle !== 'undefined' && dir instanceof FileSystemHandle;
+    const id = browser && this.sharedTarget ? undefined : await cleanupId(dir);
     if (id === undefined) {
-      if (required) throw fsError('EBUSY', rest);
-      return;
+      if (this.sharedTarget) {
+        const path = this.sharedTarget + rest,
+          owner = targetDirectoryRoot(this.intent) + rest;
+        let saved = false;
+        const edits: MetaUpdate[] = [
+          { path: owner, change: () => ({ path: owner, replayPath: path }) },
+          {
+            path,
+            change: (old) => {
+              if (
+                old &&
+                (old.link !== undefined ||
+                  old.copyCommit ||
+                  (old.replayOwner !== undefined ? old.replayOwner !== owner : !old.vacated))
+              )
+                return old;
+              saved = true;
+              return { ...old, path, replayOwner: owner };
+            },
+          },
+        ];
+        if (this.meta.updateMany) await this.meta.updateMany(edits);
+        else
+          for (const { path, change } of edits)
+            await (this.meta.updateDurably ?? this.meta.update).call(this.meta, path, change);
+        if (!saved) throw fsError('EBUSY', path);
+      } else if (required) throw fsError('EBUSY', rest);
+      return true;
     }
     const path = targetDirectoryRoot(this.intent) + rest;
     let saved = false;
@@ -64,6 +131,7 @@ export class RenameManifest {
       return { path, replayDirectory: id };
     });
     if (!saved) throw fsError('EBUSY', rest);
+    return false;
   }
 
   async record(entry: CleanupEntry): Promise<void> {
