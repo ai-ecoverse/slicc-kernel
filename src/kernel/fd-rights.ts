@@ -33,7 +33,7 @@ export class RightsMark implements PipeMark {
 
 export function refusal(file: KernelFile): KernelErrno | undefined {
   if (file instanceof KernelSocket) {
-    if (file.domain === 'unix') return 'EOPNOTSUPP';
+    if (file.domain === 'unix' && !file.tlsFrom) return 'EOPNOTSUPP';
     return file.secured ? 'EPERM' : undefined;
   }
   if (file instanceof UnixDgram) return 'EOPNOTSUPP';
@@ -46,6 +46,7 @@ function carrierAt(fds: FdTable, fd: number): KernelSocket {
   if (!(file instanceof KernelSocket)) {
     throw new KernelError(file instanceof UnixDgram ? 'EOPNOTSUPP' : 'ENOTSOCK');
   }
+  file.requireData();
   return file;
 }
 

@@ -81,6 +81,55 @@ for (const users of ['off', 'enforce']) {
   });
 }
 
+for (const blocking of ['sync', 'async']) {
+  test(`posix_spawn fchdir retains a removed directory after closing the fd (${blocking}, #2317)`, {
+    timeout: 90000,
+    skip: blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce', blocking });
+    t.after(() => kernel.terminate());
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    await kernel.users.add({ name: 'cone' });
+    for (const file of ['package.json', 'bin/cwdfd.wasm'])
+      await kernel.writeFile(
+        '/node_modules/cwdfd/' + file,
+        await readFile(new URL('fixtures/cwdfd/' + file, import.meta.url))
+      );
+    await kernel.writeFile('/tmp/input', 'go\n');
+    const src = [
+      'import ctypes, errno, os',
+      'libc=ctypes.CDLL(None)',
+      'os.makedirs("/tmp/p/d")',
+      'd=os.open("/tmp/p/d",os.O_RDONLY|os.O_DIRECTORY)',
+      'os.rmdir("/tmp/p/d")',
+      'os.rename("/tmp/p","/tmp/moved")',
+      'os.makedirs("/tmp/p/d")',
+      'argv=(ctypes.c_char_p*2)(b"/bin/cwdfd",None)',
+      'envp=(ctypes.c_char_p*1)(None)',
+      'acts=ctypes.create_string_buffer(256)',
+      'assert libc.posix_spawn_file_actions_init(acts)==0',
+      'assert libc.posix_spawn_file_actions_addfchdir_np(acts,d)==0',
+      'assert libc.posix_spawn_file_actions_addclose(acts,d)==0',
+      'assert libc.posix_spawn_file_actions_addopen(acts,0,b"/tmp/input",os.O_RDONLY,0)==0',
+      'pid=ctypes.c_int()',
+      'rc=libc.posix_spawn(ctypes.byref(pid),argv[0],acts,None,argv,envp)',
+      'assert rc==0,os.strerror(rc)',
+      'assert os.waitpid(pid.value,0)[1]==0',
+      'os.symlink("/bin/cwdfd","/tmp/p/d/local")',
+      'assert libc.posix_spawn(ctypes.byref(pid),b"./local",acts,None,argv,envp)==errno.ENOENT',
+      'assert libc.posix_spawn_file_actions_addopen(acts,1,b"marker",os.O_WRONLY|os.O_CREAT,0o644)==0',
+      'assert libc.posix_spawn(ctypes.byref(pid),argv[0],acts,None,argv,envp)==errno.ENOENT',
+      'assert not os.path.exists("/tmp/p/d/marker")',
+      'os.close(d)',
+      'print(os.getcwd())',
+    ].join('\n');
+    const r = await kernel.run(['python3', '-c', src], { cwd: '/tmp', user: 'cone' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /getcwd ENOENT\nchdir ok\nthen \/tmp\/moved\nparent \[\]\n\/tmp\n$/);
+    assert.equal(r.stderr, '');
+  });
+}
+
 const SPAWN = [
   'import ctypes, errno, os',
   'libc = ctypes.CDLL(None)',
