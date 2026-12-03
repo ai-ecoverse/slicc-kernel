@@ -24,6 +24,7 @@ export interface MetaEntry {
   epoch?: number;
   vacated?: true;
   copyStamp?: Omit<CleanupEntry, 'path'>;
+  replayDirectory?: string;
   copyCommit?: { intent: string; to: string; entries: CleanupEntry[]; indexed?: true };
   rename?: {
     from: string;

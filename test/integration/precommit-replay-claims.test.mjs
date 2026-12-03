@@ -29,6 +29,9 @@ async function seed(protocol, options = {}) {
   await meta.update('/src', () => ({ path: '/src', ino: 17, mode: 0o750 }));
   await meta.update('/src/f', () => ({ path: '/src/f', ino: 32, mode: 0o600 }));
   await meta.update(intent, () => ({ path: intent, rename: r }));
+  const targetKey = 'rename-target:' + intent,
+    id = await dst.getUniqueId();
+  await meta.update(targetKey, () => ({ path: targetKey, replayDirectory: id }));
   return {
     root,
     meta,

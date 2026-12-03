@@ -1,12 +1,15 @@
 import { storedSize } from './limits.ts';
 import type { MetaEntry, MetaStore, MetaUpdate } from './meta.ts';
-import { type CleanupEntry, MANIFEST_BATCH } from './rename-cleanup.ts';
+import { type CleanupEntry, cleanupId, MANIFEST_BATCH } from './rename-cleanup.ts';
+import { fsError } from './types.ts';
 
 const INLINE_BYTES = 256 * 1024;
 
 export function manifestRoot(intent: string): string {
   return 'rename-manifest:' + intent;
 }
+
+export const targetDirectoryRoot = (intent: string) => 'rename-target:' + intent;
 
 export async function storedStamps(
   meta: MetaStore,
@@ -34,6 +37,33 @@ export class RenameManifest {
   constructor(meta: MetaStore, intent: string) {
     this.meta = meta;
     this.intent = intent;
+  }
+
+  async directoryId(rest: string): Promise<string | undefined> {
+    const [entry] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
+      targetDirectoryRoot(this.intent) + rest,
+    ]);
+    return entry?.replayDirectory;
+  }
+
+  async bindDirectory(
+    rest: string,
+    dir: FileSystemDirectoryHandle,
+    required = false
+  ): Promise<void> {
+    const id = await cleanupId(dir);
+    if (id === undefined) {
+      if (required) throw fsError('EBUSY', rest);
+      return;
+    }
+    const path = targetDirectoryRoot(this.intent) + rest;
+    let saved = false;
+    await (this.meta.updateDurably ?? this.meta.update).call(this.meta, path, (old) => {
+      if (old?.replayDirectory !== undefined && old.replayDirectory !== id) return old;
+      saved = true;
+      return { path, replayDirectory: id };
+    });
+    if (!saved) throw fsError('EBUSY', rest);
   }
 
   async record(entry: CleanupEntry): Promise<void> {

@@ -41,7 +41,12 @@ import {
   removeCopied,
   removeLegacyEntry,
 } from './rename-cleanup.ts';
-import { manifestRoot, RenameManifest, storedStamps } from './rename-manifest.ts';
+import {
+  manifestRoot,
+  RenameManifest,
+  storedStamps,
+  targetDirectoryRoot,
+} from './rename-manifest.ts';
 import {
   type CopyOptions,
   type DirectoryMatch,
@@ -2434,10 +2439,18 @@ export class OpfsFs implements KernelFs {
         }
         throw err;
       });
+      const movesBefore = this.fileMoves;
       const moved = await this.replacingTarget(targetStat !== null, () =>
         this.place(source.handle as Handle, dir, staging, copies, copying)
       ).catch(async (err) => {
-        if (first) await this.rollBack(staged, source.path, [first, second]);
+        if (first) {
+          if ((err as { code?: string }).code === 'EEXIST') {
+            if (this.fileMoves === movesBefore) {
+              if (second) await this.retireIntent(second);
+              await this.retireIntent(first);
+            }
+          } else await this.rollBack(staged, source.path, [first, second]);
+        }
         throw err;
       });
       if (swap) await PLAIN.rm.call(this, destination);
@@ -2941,9 +2954,20 @@ export class OpfsFs implements KernelFs {
     const intent = await this.intend({ from: source.path, to, root, privateCopy: true });
     const copies = new Copies(this.meta, intent);
     try {
-      await this.duplicate(handle, dir, name, copies, '');
+      await this.duplicate(
+        handle,
+        dir,
+        name,
+        copies,
+        '',
+        target?.kind === 'directory' ? target : undefined
+      );
       await copies.manifest?.flush();
     } catch (err) {
+      if ((err as { code?: string }).code === 'EEXIST') {
+        await this.retireIntent(intent);
+        throw err;
+      }
       if (!target)
         await dir.removeEntry(name, { recursive: true }).catch((e) => {
           if ((e as { name: string }).name !== 'NotFoundError') throw e;
@@ -3031,7 +3055,7 @@ export class OpfsFs implements KernelFs {
   }
 
   private async retireIntent(intent: string) {
-    await this.meta.remove([intent, manifestRoot(intent)]);
+    await this.meta.remove([intent, manifestRoot(intent), targetDirectoryRoot(intent)]);
     if (this.stalled.has(intent)) this.syncSourceReservation(intent);
   }
 
@@ -3142,11 +3166,13 @@ export class OpfsFs implements KernelFs {
     parent: FileSystemDirectoryHandle,
     name: string,
     copies: Copies,
-    rest: string
+    rest: string,
+    original?: FileSystemDirectoryHandle
   ): Promise<void> {
     if (handle.kind === 'file') return this.copyBytes(handle, parent, name, { copies }, rest);
     await copies.manifest?.record(await copiedEntry(handle, rest));
-    const dir = await this.io(parent.getDirectoryHandle(name, { create: true }));
+    const dir = original ?? (await this.copyDirectory(parent, name));
+    await copies.manifest?.bindDirectory(rest, dir);
     this.others++;
     for await (const child of handle.values())
       await this.duplicate(child, dir, child.name, copies, rest + '/' + child.name);
@@ -3882,20 +3908,19 @@ export class OpfsFs implements KernelFs {
     const target = await this.locked(
       at,
       async () => {
-        const existing = await directoryAt(parent, name);
-        if (existing) {
-          if (guardedTarget !== undefined && (await cleanupId(existing)) !== guardedTarget)
+        const recorded = await copies.manifest?.directoryId(rest),
+          expected = guardedTarget ?? recorded;
+        const found = await directoryAt(parent, name);
+        if (found) {
+          if (expected === undefined || (await cleanupId(found)) !== expected)
             throw fsError('EBUSY', at);
-          return existing;
+          return found;
         }
-        if (guardedTarget !== undefined) throw fsError('EBUSY', at);
-        if (canClaimChild(parent)) {
-          const claim = await claimChild(parent, name, 'directory');
-          if (!claim) throw fsError('EEXIST', at);
-          return claim;
-        }
-        if (!this.locks || (await this.handleExists(parent, name))) throw fsError('EBUSY', at);
-        return parent.getDirectoryHandle(name, { create: true });
+        if (expected !== undefined || (!canClaimChild(parent) && !this.locks))
+          throw fsError('EBUSY', at);
+        const claimed = await this.copyDirectory(parent, name);
+        await copies.manifest?.bindDirectory(rest, claimed, true);
+        return claimed;
       },
       parent
     );
@@ -4235,7 +4260,11 @@ export class OpfsFs implements KernelFs {
       await this.copy(handle, dir, name, { copies });
       await copies.manifest?.flush();
     } catch (err) {
-      if (handle.kind === 'directory' && this.fileMoves === before) {
+      if (
+        (err as { code?: string }).code !== 'EEXIST' &&
+        handle.kind === 'directory' &&
+        this.fileMoves === before
+      ) {
         await this.io(dir.removeEntry(name, { recursive: true }));
       }
       throw translate(err, name);
@@ -4291,6 +4320,16 @@ export class OpfsFs implements KernelFs {
     return true;
   }
 
+  private async copyDirectory(parent: FileSystemDirectoryHandle, name: string) {
+    if (canClaimChild(parent)) {
+      const claimed = await claimChild(parent, name, 'directory');
+      if (!claimed) throw fsError('EEXIST', name);
+      return claimed;
+    }
+    if (await this.handleExists(parent, name)) throw fsError('EEXIST', name);
+    return this.io(parent.getDirectoryHandle(name, { create: true }));
+  }
+
   private async copy(
     handle: Handle,
     dir: FileSystemDirectoryHandle,
@@ -4304,7 +4343,10 @@ export class OpfsFs implements KernelFs {
       return this.copyBytes(handle, dir, name, options, rest);
     }
     await options.copies?.manifest?.record(await copiedEntry(handle, rest));
-    const target = await this.io(dir.getDirectoryHandle(name, { create: true }));
+    const target = options.restoring
+      ? await this.io(dir.getDirectoryHandle(name, { create: true }))
+      : await this.copyDirectory(dir, name);
+    await options.copies?.manifest?.bindDirectory(rest, target);
     this.others++;
     for await (const child of handle.values()) {
       await this.copy(child, target, child.name, options, `${rest}/${child.name}`);
@@ -4489,6 +4531,7 @@ export class OpfsFs implements KernelFs {
       (e) =>
         !e.rename &&
         !e.copyStamp &&
+        !e.replayDirectory &&
         !(e.vacated && carried.has(inodeOf(e.path))) &&
         !deferred.some((r) => within(e.path, r.from) || within(e.path, r.to))
     );
