@@ -402,8 +402,10 @@ export class KernelSocket implements KernelFile {
   async secureLink<T>(
     make: (raw: UplinkConn) => Promise<{ conn: UplinkConn; info: T }>,
     signal: AbortSignal = NEVER_ABORTED,
-    keeps: (reason: unknown) => boolean = () => false
+    keeps: (reason: unknown) => boolean = () => false,
+    policy?: KernelSocket['serving']
   ): Promise<T> {
+    if (this.tlsFrom !== policy) throw new KernelError('EINVAL', 'wrong TLS handshake for socket');
     const raw = this.connection();
     if (this.switch || this.served || this.writeShut || this.readShut)
       throw new KernelError('EINVAL');

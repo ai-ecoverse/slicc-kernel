@@ -280,7 +280,8 @@ export async function serveSecure(
           (flags & TLS_KEYLOG) !== 0
         ),
       limit.signal,
-      (reason) => !shared && reason === timedOut
+      (reason) => !shared && reason === timedOut,
+      shared
     )
     .finally(() => {
       limit.done();
