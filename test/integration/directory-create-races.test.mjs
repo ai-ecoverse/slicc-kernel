@@ -275,6 +275,103 @@ test('an observed peer rename carries the writer’s outstanding directory updat
   assert.equal((await visible.fresh(['/p']))[0]?.mtimeMs, undefined);
 });
 
+async function beforeMoveNotice(t, op) {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const root = memoryRoot(),
+    db = new IDBFactory(),
+    name = crypto.randomUUID();
+  const local = await openMeta(name, db),
+    other = await openMeta(name, db);
+  const listen = local.listen.bind(local),
+    received = Promise.withResolvers();
+  t.mock.method(local, 'listen', (fn) =>
+    listen((c) => {
+      if (c.moved) received.resolve(() => fn(c));
+      else fn(c);
+    })
+  );
+  const gate = gateBatch(t, local, (c) => c.some((i) => i.path === '/gate'));
+  const mine = new OpfsFs(root, local, name, { locks: null });
+  const peer = new OpfsFs(root, other, name, { locks: null });
+  try {
+    await mine.mkdir('/d');
+    await mine.mkdir('/d/sub');
+    await mine.flushing.dir;
+    await op({
+      mine,
+      peer,
+      gate,
+      other,
+      received: received.promise,
+      tick: (ms) => {
+        now = ms;
+      },
+    });
+  } finally {
+    await Promise.all([mine.flushing.dir, peer.flushing.dir]);
+    local.close();
+    other.close();
+  }
+}
+
+test('a flush before the peer move notice leaves the vacated tree untouched and eventually saves the source times at the destination', {
+  timeout: 10000,
+}, async (t) => {
+  await beforeMoveNotice(t, async ({ mine, peer, gate, other, received, tick }) => {
+    await mine.mkdir('/gate');
+    await gate.entered;
+    try {
+      tick(2000);
+      await mine.writeFile('/d/f', 'root');
+      tick(2100);
+      await mine.writeFile('/d/sub/f', 'sub');
+      tick(3000);
+      await peer.rename('/d', '/e');
+      const deliver = await received;
+      gate.resume();
+      await mine.flushing.dir;
+      const [left, child] = await other.fresh(['/d', '/d/sub']);
+      assert.equal(left.vacated, true);
+      assert.equal(left.mtimeMs, undefined);
+      assert.equal(child, undefined);
+      deliver();
+      await mine.flushing.dir;
+      other.forgetTrees(['/e']);
+      assert.deepEqual(times(await peer.stat('/e')), [2000, 3000]);
+      assert.deepEqual(times(await peer.stat('/e/sub')), [2100, 2100]);
+    } finally {
+      gate.resume();
+    }
+  });
+});
+
+test('a peer move notice preserves new destination writes queued after the move', {
+  timeout: 10000,
+}, async (t) => {
+  await beforeMoveNotice(t, async ({ mine, peer, gate, other, received, tick }) => {
+    await mine.mkdir('/gate');
+    await gate.entered;
+    try {
+      tick(2000);
+      await mine.writeFile('/d/f', 'source');
+      tick(3000);
+      await peer.rename('/d', '/e');
+      const deliver = await received;
+      tick(4000);
+      await mine.writeFile('/e/sub/later', 'later');
+      await mine.writeFile('/e/last', 'last');
+      deliver();
+    } finally {
+      gate.resume();
+    }
+    await mine.flushing.dir;
+    other.forgetTrees(['/e']);
+    assert.deepEqual(times(await peer.stat('/e')), [4000, 4000]);
+    assert.deepEqual(times(await peer.stat('/e/sub')), [4000, 4000]);
+  });
+});
+
 test('a private copy commits pending directory times before releasing its physical source', {
   timeout: 10000,
 }, async (t) => {

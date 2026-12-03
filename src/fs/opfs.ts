@@ -246,6 +246,7 @@ function occupied(entry: MetaEntry | undefined): Partial<MetaEntry> {
 interface DirectoryStamp {
   ms: number;
   order: number;
+  ino?: number | undefined;
 }
 
 let lastOrder = 0;
@@ -576,7 +577,10 @@ export class OpfsFs implements KernelFs {
       (meta as { listen?: (l: (c: Partial<RemoteChange>) => void) => void }).listen?.((c) => {
         for (const path of [...(c.paths ?? []), ...(c.trees ?? [])]) this.forget(path);
         const moved = movedOf(c.moved);
-        if (moved) this.moveDirectoryTimes(moved.from, moved.to);
+        if (moved) {
+          this.moveDirectoryTimes(moved.from, moved.to, moved.order);
+          this.saveDirectoryTimes();
+        }
         remote?.emit({
           paths: c.paths ?? [],
           trees: c.trees ?? [],
@@ -592,6 +596,8 @@ export class OpfsFs implements KernelFs {
         if (removed) {
           const path = removed.directoryPath!;
           this.forget(path);
+          if (Number.isSafeInteger(data.order))
+            this.moveDirectoryTimes(path, undefined, data.order);
           const descendants = Array.isArray(data.descendants)
             ? data.descendants
                 .map(removedDirectory)
@@ -1374,15 +1380,15 @@ export class OpfsFs implements KernelFs {
     return entry.timesAt >= ms;
   }
 
-  private moveDirectoryTimes(from: string, to?: string): void {
+  private moveDirectoryTimes(from: string, to?: string, order = Infinity): void {
     if (!this.dirTimes.size) return;
     if (to !== undefined) {
-      for (const path of this.dirTimes.keys()) {
-        if (within(path, to)) this.dropDirTime(path);
+      for (const [path, stamp] of this.dirTimes) {
+        if (within(path, to) && stamp.order < order) this.dropDirTime(path);
       }
     }
     for (const [path, stamp] of this.dirTimes) {
-      if (!within(path, from)) continue;
+      if (!within(path, from) || stamp.order > order) continue;
       this.dropDirTime(path);
       if (to !== undefined) this.queueDirTime(to + path.slice(from.length), stamp);
     }
@@ -1427,17 +1433,24 @@ export class OpfsFs implements KernelFs {
   private touch(stamp: DirectoryStamp, ...dirs: string[]): void {
     this.notifyDirectories(dirs);
     for (const dir of dirs) this.queueDirTime(dir, stamp);
+    this.saveDirectoryTimes();
+  }
+
+  private saveDirectoryTimes(): void {
+    if (!this.dirDirty.size) return;
     this.flushing.dir ??= Promise.resolve()
       .then(() => this.flushDirTimes())
       .catch(() => undefined)
       .finally(() => {
         this.flushing.dir = undefined;
+        this.saveDirectoryTimes();
       });
   }
 
   private async flushDirTimes(): Promise<void> {
     while (this.dirDirty.size > 0) {
       const pending: Array<[string, DirectoryStamp]> = [];
+      const retired = new Set<string>();
       for (const path of this.dirDirty) {
         const stamp = this.dirTimes.get(path);
         if (stamp) pending.push([path, stamp]);
@@ -1446,12 +1459,23 @@ export class OpfsFs implements KernelFs {
       await this.batched(
         pending.map(([path, stamp]) => ({
           path,
-          change: (entry) =>
-            this.dirTimes.get(path) === stamp ? directoryTime(path, entry, stamp) : entry,
+          ...(this.channel && {
+            onVacatedAncestor: () => {
+              retired.add(path);
+            },
+          }),
+          change: (entry) => {
+            if (this.dirTimes.get(path) !== stamp) return entry;
+            if (!entry?.vacated) return directoryTime(path, entry, stamp);
+            if (stamp.ino !== undefined && stamp.ino === entry.ino)
+              return directoryTime(path, { ...occupied(entry), path }, stamp);
+            retired.add(path);
+            return entry;
+          },
         }))
       );
       for (const [path, stamp] of pending)
-        if (this.dirTimes.get(path) === stamp) this.dirTimes.delete(path);
+        if (this.dirTimes.get(path) === stamp && !retired.has(path)) this.dirTimes.delete(path);
     }
   }
 
@@ -2070,7 +2094,8 @@ export class OpfsFs implements KernelFs {
     } else {
       if (fields)
         await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
-      this.touch(stamp, parentOf(path), path);
+      this.touch(stamp, parentOf(path));
+      this.queueDirTime(path, ino === undefined ? stamp : { ...stamp, ino });
     }
   }
 
@@ -2132,13 +2157,14 @@ export class OpfsFs implements KernelFs {
       if (await this.handleExists(dir, name)) throw this.taken(physical, path);
       this.forget(physical);
       this.refuse(physical);
-      await this.prepareCreation(physical, true);
+      const ino = await this.prepareCreation(physical, true);
       const handle = await this.io(dir.getFileHandle(name, { create: true }));
       const stamp = directoryStamp();
       const made = `${parent.path === '/' ? '' : parent.path}/${name}`;
       void this.remember(made, handle, true);
       await this.stampNew(made, owner, false);
-      this.touch(stamp, parent.path, made);
+      this.touch(stamp, parent.path);
+      this.queueDirTime(made, { ...stamp, ino });
     });
   }
 
@@ -2257,8 +2283,10 @@ export class OpfsFs implements KernelFs {
       [found.path],
       found.handle?.kind === 'directory' ? vacatedAt(found.path) : undefined
     );
-    if (removed) this.channel?.postMessage({ removed, descendants, parentId });
-    this.touch(stamp ?? directoryStamp(), parentOf(found.path));
+    const changed = stamp ?? directoryStamp();
+    if (removed)
+      this.channel?.postMessage({ removed, descendants, parentId, order: changed.order });
+    this.touch(changed, parentOf(found.path));
   }
 
   links(): boolean {
@@ -4179,10 +4207,14 @@ function removedDirectory(value: unknown): FsStat | undefined {
   return undefined;
 }
 
-function movedOf(moved: unknown): { from: string; to: string } | undefined {
-  const m = moved as { from?: unknown; to?: unknown } | undefined;
-  return typeof m?.from === 'string' && typeof m.to === 'string'
-    ? { from: m.from, to: m.to }
+function movedOf(moved: unknown): { from: string; to: string; order?: number } | undefined {
+  const m = moved as { from?: unknown; to?: unknown; order?: unknown } | undefined;
+  return typeof m?.from === 'string' && typeof m.to === 'string' && !within(m.to, m.from)
+    ? {
+        from: m.from,
+        to: m.to,
+        ...(typeof m.order === 'number' && Number.isSafeInteger(m.order) && { order: m.order }),
+      }
     : undefined;
 }
 
