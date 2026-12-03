@@ -3,7 +3,9 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { createNodeKernel } from '../../dist/node.js';
+import { SYNC_SAB_REQ_MSG } from '../../src/realm/sync-sab-wire.ts';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 
@@ -30,6 +32,55 @@ const SPAWNER = `export default async function main(ctx) {
   }
 }
 `;
+
+test('ordinary WASIX executable paths do not allocate a spawn frame (#2347)', {
+  timeout: 90000,
+}, async (t) => {
+  const k = await createNodeKernel({ users: 'enforce' });
+  t.after(() => k.terminate());
+  await install(k, 'wasix-python');
+  await k.users.add({ name: 'cone' });
+  await k.writeFile('/scratch/before', '');
+  await k.mount({ type: 'tmpfs', target: '/scratch', source: 'tmpfs' });
+  const wasm = await readFile(new URL('fixtures/exetest/bin/exetest.wasm', import.meta.url));
+  await k.writeFile('/scratch/prog', wasm, { mode: 0o755 });
+  const linked = await k.run(
+    ['python3', '-c', 'import os; os.symlink("/proc/self/root", "/scratch/root-link")'],
+    { cwd: '/' }
+  );
+  assert.equal(linked.status, 0, linked.stderr);
+  const emit = Worker.prototype.emit;
+  const calls = [];
+  t.mock.method(Worker.prototype, 'emit', function (event, msg, ...rest) {
+    if (
+      event === 'message' &&
+      msg?.type === SYNC_SAB_REQ_MSG &&
+      ['spawn-enter', 'spawn-step', 'spawn-leave', 'proc-spawn'].includes(msg.req?.op)
+    )
+      calls.push(msg.req.op === 'proc-spawn' ? msg.req.file : msg.req.op);
+    return emit.call(this, event, msg, ...rest);
+  });
+  const run = async (paths) => {
+    calls.length = 0;
+    const py = [
+      'import os',
+      'for path in ' + JSON.stringify(paths) + ':',
+      ' p=os.posix_spawn(path,[path],{})',
+      ' assert os.waitstatus_to_exitcode(os.waitpid(p,0)[1])==0',
+    ].join('\n');
+    const r = await k.run(['python3', '-c', py], { cwd: '/scratch', user: 'cone' });
+    assert.equal(r.status, 0, r.stderr);
+    return [...calls];
+  };
+  assert.deepEqual(await run(['./prog', '/scratch/./prog', './root-link/scratch/prog']), [
+    './prog',
+    '/scratch/prog',
+    './root-link/scratch/prog',
+  ]);
+  const framed = await run(['/proc/self/root/scratch/prog']);
+  assert.equal(framed[0], 'spawn-enter');
+  assert.equal(framed.at(-1), 'spawn-leave');
+});
 
 test('spawn planning distinguishes the parent cwd from the child cwd in direct and PATH launches (#2292)', async (t) => {
   const k = await createNodeKernel({ users: 'enforce' });

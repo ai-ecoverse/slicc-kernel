@@ -31,6 +31,15 @@ export function userCred(uid: number, gid: number, groups: number[] = [gid]): Cr
   return { ruid: uid, euid: uid, suid: uid, rgid: gid, egid: gid, sgid: gid, groups: [...groups] };
 }
 
+export function sameCred(a: Readonly<Cred>, b: Readonly<Cred>): boolean {
+  return (
+    UIDS.every((id) => a[id] === b[id]) &&
+    GIDS.every((id) => a[id] === b[id]) &&
+    a.groups.length === b.groups.length &&
+    a.groups.every((group, i) => group === b.groups[i])
+  );
+}
+
 export function copyCred(cred: Readonly<Cred>): Cred {
   return { ...cred, groups: [...cred.groups] };
 }

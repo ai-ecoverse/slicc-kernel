@@ -37,6 +37,7 @@ import type { ClipboardBroker } from './clipboard.ts';
 import { type CpuTimes, ProcessClocks } from './cpu-clock.ts';
 import { type Cred, copyCred } from './cred.ts';
 import type { DeviceNodes } from './devices.ts';
+import { DirectoryTickets } from './directory-tickets.ts';
 import type { EmbedderBroker } from './embedder.ts';
 import { type FdTable, kernelFdKind, type OpenFile, PATH_ONLY, STATUS_FLAGS } from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
@@ -515,6 +516,18 @@ export function processInit(
   };
 }
 
+function workerInit(
+  opts: SpawnWasmOptions,
+  sab: SharedArrayBuffer,
+  process: WasmProcess,
+  lane?: JsLane
+): ProcessInitMsg {
+  const init = processInit(opts, sab, process.umask, copyCred(process.cred), lane);
+  const slots = process.directorySlots;
+  if (slots) init.directorySlots = slots;
+  return init;
+}
+
 function inherited(
   opts: SpawnWasmOptions
 ): Pick<WasmProcessOptions, 'ignored' | 'umask' | 'cred' | 'dumpable' | 'boot'> {
@@ -611,6 +624,7 @@ export function processOptions(
 ): WasmProcessOptions {
   return {
     ...inherited(opts),
+    directoryTickets: DirectoryTickets.forGlue(opts.program),
     perCallNonblock: opts.program.abi === 'js',
     atRoot: opts.atRoot,
     ...(opts.owners ? { owners: true } : {}),
@@ -903,10 +917,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     });
     tw.postMessage(threadInit(opts, program, tsab, process.cred, thread, sab));
   };
-  worker.postMessage(
-    processInit(opts, sab, process.umask, copyCred(process.cred), lane?.lane),
-    transferOf(opts, lane?.lane)
-  );
+  worker.postMessage(workerInit(opts, sab, process, lane?.lane), transferOf(opts, lane?.lane));
   const terminate = (code: number, sig: number): void => {
     if (opts.program.abi !== 'wasi' || done) finish(code, sig);
     else dying.start(code, sig, header, process, () => finish(code, sig));
