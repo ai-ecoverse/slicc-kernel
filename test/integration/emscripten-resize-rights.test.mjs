@@ -29,10 +29,11 @@ test('opening, checking and closing a glue directory lease does not refetch unre
   const fs = await glueFs();
   t.mock.method(performance, 'now', () => 1000);
   const counts = new Map();
+  let generation = 0;
   const bridge = {
     changes: {
       foreign: () => true,
-      now: () => 0,
+      now: () => generation,
       renames: () => 0,
       changedSince: () => ({ now: 0, changed: false }),
     },
@@ -54,7 +55,9 @@ test('opening, checking and closing a glue directory lease does not refetch unre
           ? 9
           : req.op === 'fd-directory-route'
             ? { root: '/w/held', id: '0:3' }
-            : null;
+            : req.op === 'fd-directory-state'
+              ? { path: '/w/held', stat: { ...bridge.stat(), ino: 3, mtimeMs: generation } }
+              : null;
       const { status, payload } = encodeSabResult({ ok: true, kind: 'json', json: value });
       window.set(payload);
       header[SAB_I_CHUNK] = header[SAB_I_TOTAL] = payload.length;
@@ -71,14 +74,29 @@ test('opening, checking and closing a glue directory lease does not refetch unre
   const dir = fs.open('/w/held', 'r');
   fs.stat('/w/other');
   dir.sliccDirectory.current();
-  fs.stat('/w/other');
+  assert.equal(dir.sliccDirectory.name(), '/w/held');
+  for (generation = 1; generation <= 3; generation++) {
+    assert.equal(dir.sliccDirectory.stat().mtimeMs, generation);
+    fs.stat('/w/other');
+  }
   fs.close(dir);
   fs.stat('/w/other');
-  assert.deepEqual(ops, ['fd-reserve', 'fd-directory-route', 'fd-close']);
+  assert.deepEqual(ops, [
+    'fd-reserve',
+    'fd-directory-route',
+    'fd-directory-state',
+    'fd-directory-state',
+    'fd-directory-state',
+    'fd-directory-state',
+    'fd-close',
+  ]);
   assert.equal(counts.get('/w/other'), before);
-  transport.call({ op: 'fd-close', fd: 6 }, 1000, 'close ordinary file');
+  transport.call({ op: 'fd-directory-state', fd: 6 }, 1000, 'ordinary directory state');
   fs.stat('/w/other');
   assert.equal(counts.get('/w/other'), before + 1);
+  transport.call({ op: 'fd-close', fd: 6 }, 1000, 'close ordinary file');
+  fs.stat('/w/other');
+  assert.equal(counts.get('/w/other'), before + 2);
 });
 
 test('a glue directory lease reuses verified metadata and spelling only within an unchanged cache window', async (t) => {

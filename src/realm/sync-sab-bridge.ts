@@ -71,7 +71,10 @@ const UNCOUNTED_OPS: ReadonlySet<string> = new Set([...SYNC_FS_OPS, 'cwd-check',
 
 export function directoryBookkeeping(req: SyncSabRequestBody): boolean {
   return (
-    (req.op === 'fd-directory-route' || req.op === 'fd-close' || req.op === 'fd-reserve') &&
+    (req.op === 'fd-directory-route' ||
+      req.op === 'fd-directory-state' ||
+      req.op === 'fd-close' ||
+      req.op === 'fd-reserve') &&
     req.directoryLease === true
   );
 }

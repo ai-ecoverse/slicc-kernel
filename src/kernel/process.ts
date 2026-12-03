@@ -232,7 +232,7 @@ export type WasmSyscall = { rootVersion?: number } & (
     }
   | { op: 'fd-search-dir'; fd: number; hold?: true }
   | { op: 'fd-directory-route'; fd: number; directoryLease?: true }
-  | { op: 'fd-directory-state'; fd: number; full?: true }
+  | { op: 'fd-directory-state'; fd: number; full?: true; directoryLease?: true }
   | { op: 'fd-hold-dir'; path: string; id: string }
   | { op: 'fd-meta'; fd: number; meta: HeldMeta }
   | { op: 'fd-setfl'; fd: number; flags: number }

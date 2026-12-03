@@ -174,13 +174,18 @@ export function directoryAliases(
       root: LiveFsNode | undefined;
     const readStat = stableRead(
       base.changes,
-      () => (call({ op: 'fd-directory-state', fd, full: true }) as { stat: SyncFsBridgeStat }).stat,
+      () =>
+        (
+          call({ op: 'fd-directory-state', fd, full: true, directoryLease: true }) as {
+            stat: SyncFsBridgeStat;
+          }
+        ).stat,
       (value) => value.nlink !== 0
     );
     const lease: DirectoryLease = {
       fd,
       name() {
-        const state = call({ op: 'fd-directory-state', fd }) as {
+        const state = call({ op: 'fd-directory-state', fd, directoryLease: true }) as {
           path: string;
           detached?: SyncFsBridgeStat;
         };
