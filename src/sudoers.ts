@@ -1,4 +1,5 @@
 import { normalizePath } from './fs/types.ts';
+import { argvDigest } from './kernel/exec-ticket.ts';
 
 export const SUDOERS = '/etc/sudoers';
 export const SUDOERS_D = '/etc/sudoers.d';
@@ -130,24 +131,44 @@ export function quoteWord(word: string): string {
   return shellQuote(hasControl(word) ? withoutControl(word) : word);
 }
 
-function clipped(text: string, bytes: number): string {
-  const { read } = encoder.encodeInto(text, new Uint8Array(bytes - 3));
-  return `${text.slice(0, read)}…`;
+function clip(text: string, bytes: number, marker = '…'): string {
+  const { read } = encoder.encodeInto(text, new Uint8Array(bytes - encoder.encode(marker).length));
+  return text.slice(0, read) + marker;
 }
 
-export function commandDisplay(prefix: string, argv: readonly string[], suffix = ''): string {
-  const limit = DISPLAY_BYTES - encoder.encode(suffix.slice(0, DISPLAY_BYTES + 1)).length;
-  if (limit < 3) return clipped(prefix + suffix, DISPLAY_BYTES);
-  let room = limit - encoder.encode(prefix.slice(0, DISPLAY_BYTES + 1)).length;
-  if (room < 0) return clipped(prefix, limit) + suffix;
-  let text = prefix;
+function limitText(text: string, bytes: number): string {
+  return encoder.encode(text.slice(0, bytes + 1)).length > bytes ? clip(text, bytes) : text;
+}
+
+export function auditField(value: string, bytes = 256): string {
+  return limitText(quoteWord(value.slice(0, bytes + 1)), bytes);
+}
+
+export async function commandDisplay(
+  prefix: string,
+  argv: readonly string[],
+  suffix = '',
+  fullArgv = argv
+): Promise<string> {
+  const before = limitText(prefix, 2048);
+  const after = limitText(suffix, 512);
+  const limit = DISPLAY_BYTES - encoder.encode(before + after).length;
+  let room = limit;
+  let text = '';
   for (const [i, arg] of argv.entries()) {
     const part = (i ? ' ' : '') + quoteWord(arg.slice(0, room + 1));
     room -= encoder.encode(part).length;
-    if (room < 0) return clipped(text + part, limit) + suffix;
+    if (room < 0) {
+      const marker = `… [sha256=${await argvDigest(fullArgv)}]`;
+      return before + clip(text + part, limit, marker) + after;
+    }
     text += part;
   }
-  return text + suffix;
+  return before + text + after;
+}
+
+export function wordDisplay(argv: readonly string[], suffix: string): Promise<string> {
+  return commandDisplay('sudo: ', argv.slice(0, 1), suffix, argv);
 }
 
 function addPart(word: Pattern, part: string | null): void {

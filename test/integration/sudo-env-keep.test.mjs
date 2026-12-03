@@ -320,7 +320,12 @@ test('malformed proc-sudo arguments are rejected before approval and size errors
     await t.test(name, async () => {
       const before = calls;
       const reply = await proc.syscall({ op: 'proc-sudo', args, cwd: '/', env: {} });
-      assert.equal(reply.errno, 'EINVAL');
+      if (name === 'NUL')
+        assert.deepEqual(reply.json, {
+          errno: 'EINVAL',
+          error: 'sudo: an argument contains a NUL character',
+        });
+      else assert.equal(reply.errno, 'EINVAL');
       assert.equal(calls, before);
     });
 });

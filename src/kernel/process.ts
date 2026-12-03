@@ -3206,6 +3206,8 @@ export class WasmProcess {
     const { sudo } = this.options;
     if (!sudo) throw new KernelError('ENOSYS');
     const budget = budgetAfterArgs(req.args);
+    if (budget === 'nul')
+      return { errno: 'EINVAL', error: 'sudo: an argument contains a NUL character' };
     if (budget === undefined) throw new KernelError('EINVAL');
     if (budget < 0) return { errno: 'E2BIG', error: 'sudo: the submitted arguments are too large' };
     const term = typeof req.term === 'string' ? req.term : undefined;
@@ -3237,8 +3239,7 @@ export class WasmProcess {
         }),
       };
     } catch (err) {
-      if (err instanceof ChangedError)
-        return { error: changedText(argv[0] ?? asked), errno: err.code };
+      if (err instanceof ChangedError) return { error: await changedText(argv), errno: err.code };
       throw err;
     }
   }
