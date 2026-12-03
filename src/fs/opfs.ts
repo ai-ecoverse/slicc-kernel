@@ -1,6 +1,7 @@
 import { SHARED_TTL_MS } from './changes.ts';
 import { bindDirectory, canClaimChild, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
 import {
+  bytesMatch,
   fillMissing,
   type Migration,
   matchingChildren,
@@ -2408,7 +2409,14 @@ export class OpfsFs implements KernelFs {
         : undefined;
       const second =
         copying && swap
-          ? await this.intend({ from: staged, to: destination, replace: true, root, ...owned })
+          ? await this.intend({
+              from: staged,
+              to: destination,
+              replace: true,
+              replaceId: await cleanupId(target!.handle as Handle),
+              root,
+              ...owned,
+            })
           : undefined;
       const copies = new Copies(this.meta, first);
       await hooks.started?.().catch(async (err: unknown) => {
@@ -3682,48 +3690,219 @@ export class OpfsFs implements KernelFs {
       if (mark.copyCommit) return this.retireIntent(intent);
       return this.oldCopy(intent, from, to, rename.at, mark.ino);
     }
-    const left = await this.real(from);
-    await this.meta.remove([manifestRoot(intent)]);
-    if (rename.privateCopy) {
-      if (left) {
-        const src = await this.locate(from, false);
-        const dir = await this.locate(parentOf(to), true);
-        const copies = new Copies(this.meta, intent);
-        await this.duplicate(
-          src.handle as Handle,
-          dir.handle as FileSystemDirectoryHandle,
-          baseOf(to),
-          copies,
-          ''
-        );
-        await this.commitPrivateCopy(from, to, root ?? { ino: inodeOf(from) }, intent, copies);
-      } else await this.retireIntent(intent);
-      return;
-    }
-    await this.resumeCoordinatedCopy(intent, rename, left);
+    return this.admitReplay(intent, rename);
   }
 
-  private async resumeCoordinatedCopy(
-    intent: string,
-    rename: NonNullable<MetaEntry['rename']>,
-    left: boolean
-  ): Promise<void> {
-    const { from, to, replace, root } = rename;
-    const copies = new Copies(this.meta, intent);
-    if (left && replace && (await this.real(to)))
-      await PLAIN.rm.call(this, to, { recursive: true });
-    if (left) {
-      const source = await this.locate(from, false);
-      const target = await this.locate(parentOf(to), true);
-      await this.copy(
-        source.handle as Handle,
-        target.handle as FileSystemDirectoryHandle,
-        baseOf(to),
-        { copies }
-      );
-      this.forget(from);
-      this.forget(to);
+  private async admitReplay(intent: string, rename: RenameRecord): Promise<void> {
+    const { from, to } = rename;
+    const run = async (inside: OpfsFs) => {
+      const [live] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [intent]);
+      if (
+        live?.rename?.at !== rename.at ||
+        live.rename.from !== from ||
+        live.rename.to !== to ||
+        live.rename.sourceCleanup !== undefined
+      )
+        return;
+      await inside.precommitCopy(intent, rename);
+    };
+    if (this.privateRename) {
+      const op = new PrivatePaths([from, to], false, true);
+      return this.privateRename.exclusive(op, () => run(view(this, { insidePrivateOp: true })));
     }
+    const locks = this.locks,
+      peer = this.remote;
+    if (!peer || !locks || peer.legacy().length) throw fsError('EBUSY', from);
+    const lock = this.renameLocks() + crypto.randomUUID(),
+      hooks: { notify?: () => void; started?: () => Promise<void> } = {};
+    this.ownLocks.add(lock);
+    try {
+      await this.admitted(
+        locks,
+        lock,
+        from,
+        to,
+        async () => {
+          let published = false;
+          try {
+            await this.meta.update(intent, (current) => {
+              if (current?.rename?.at !== rename.at || current.rename.sourceCleanup !== undefined)
+                return current;
+              published = true;
+              return { ...current, path: intent, rename: { ...current.rename, lock } };
+            });
+            hooks.notify?.();
+            await hooks.started?.();
+            if (published) await run(this);
+          } finally {
+            if (published)
+              await this.meta.update(intent, (current) =>
+                current?.rename?.lock === lock
+                  ? { ...current, path: intent, rename: { ...current.rename, lock: rename.lock } }
+                  : current
+              );
+          }
+        },
+        hooks
+      );
+    } finally {
+      this.ownLocks.delete(lock);
+      peer.renamedTree(lock);
+    }
+  }
+
+  private async precommitCopy(intent: string, rename: RenameRecord) {
+    const { from, to, root } = rename;
+    const left = await this.real(from);
+    await this.meta.remove([manifestRoot(intent)]);
+    const copies = new Copies(this.meta, intent);
+    if (left) {
+      const replaceId = await this.replayReplacement(rename);
+      await this.placeReplay(rename, copies, replaceId);
+    }
+    if (!rename.privateCopy) return this.commitCoordinatedReplay(intent, rename, left, copies);
+    if (!left) return this.retireIntent(intent);
+    await this.commitPrivateCopy(
+      from,
+      to,
+      root ?? { ino: inodeOf(from) },
+      intent,
+      copies,
+      undefined,
+      rename.lock
+    );
+  }
+
+  private async placeReplay(rename: RenameRecord, copies: Copies, replaceId?: string) {
+    const { from, to } = rename,
+      source = (await this.locate(from, false)).handle as Handle,
+      parent = (await this.locate(parentOf(to), true)).handle as FileSystemDirectoryHandle;
+    await this.checkReplaySidecar(to, replaceId);
+    const made = await this.replayCopy(source, parent, baseOf(to), to, copies, '', replaceId);
+    await this.verifyReplayCopy(source, made, !rename.privateCopy);
+    await this.checkReplaySidecar(to, replaceId);
+    await this.replayLocated(source, from, made, to);
+    this.forget(from);
+    this.forget(to);
+  }
+
+  private async checkReplaySidecar(to: string, replaceId?: string) {
+    const rows = await this.meta.under(to);
+    if (
+      rows.some(
+        (r) => r.path !== to || (!r.vacated && !replaceId) || r.copyCommit || r.link !== undefined
+      )
+    )
+      throw fsError('EBUSY', to);
+  }
+
+  private async verifyReplayCopy(source: Handle, target: Handle, allowMoved: boolean) {
+    if (source.kind === 'file' && target.kind === 'file') {
+      if (!(await bytesMatch(await source.getFile(), await target.getFile())))
+        throw fsError('EBUSY', source.name);
+    } else if (source.kind === 'directory' && target.kind === 'directory') {
+      if (allowMoved) {
+        if ((await matchingChildren(target, source, false)) === undefined)
+          throw fsError('EBUSY', source.name);
+      } else if ((await matchingChildren(source, target, true)) === undefined)
+        throw fsError('EBUSY', source.name);
+    } else throw fsError('EBUSY', source.name);
+  }
+
+  private async replayLocated(source: Handle, from: string, target: Handle, to: string) {
+    if (
+      (await this.root.resolve(source))?.join('/') !== from.slice(1) ||
+      (await this.root.resolve(target))?.join('/') !== to.slice(1)
+    )
+      throw fsError('EBUSY', to);
+  }
+
+  private async replayCopy(
+    source: Handle,
+    parent: FileSystemDirectoryHandle,
+    name: string,
+    to: string,
+    copies: Copies,
+    rest: string,
+    guardedTarget?: string
+  ): Promise<Handle> {
+    const at = to + rest;
+    if (source.kind === 'file') {
+      const file = await this.io(source.getFile());
+      const made = await this.locked(
+        at,
+        async () => {
+          if (await this.handleExists(parent, name)) {
+            const current = await parent.getFileHandle(name);
+            if (!(await bytesMatch(file, await current.getFile()))) throw fsError('EBUSY', at);
+            return current;
+          }
+          if (canClaimChild(parent)) {
+            const claim = await publishFile(parent, name, file);
+            if (!claim) throw fsError('EEXIST', at);
+            return claim;
+          }
+          if (!this.locks) throw fsError('EBUSY', at);
+          const target = await parent.getFileHandle(name, { create: true });
+          await this.writeCopy(target, file);
+          return target;
+        },
+        parent
+      );
+      await copies.manifest?.record(await copiedEntry(source, rest, file));
+      copies.set(rest, { before: file.lastModified, made });
+      return made;
+    }
+    const target = await this.locked(
+      at,
+      async () => {
+        const existing = await directoryAt(parent, name);
+        if (existing) {
+          if (guardedTarget !== undefined && (await cleanupId(existing)) !== guardedTarget)
+            throw fsError('EBUSY', at);
+          return existing;
+        }
+        if (guardedTarget !== undefined) throw fsError('EBUSY', at);
+        if (canClaimChild(parent)) {
+          const claim = await claimChild(parent, name, 'directory');
+          if (!claim) throw fsError('EEXIST', at);
+          return claim;
+        }
+        if (!this.locks || (await this.handleExists(parent, name))) throw fsError('EBUSY', at);
+        return parent.getDirectoryHandle(name, { create: true });
+      },
+      parent
+    );
+    await copies.manifest?.record(await copiedEntry(source, rest));
+    for await (const child of source.values())
+      await this.replayCopy(child, target, child.name, to, copies, rest + '/' + child.name);
+    return target;
+  }
+
+  private async replayReplacement(rename: RenameRecord): Promise<string | undefined> {
+    if (!rename.replace) return undefined;
+    const { to, replaceId } = rename,
+      existing = await this.swapEntry(to);
+    if (!existing) return undefined;
+    if (
+      existing.kind !== 'directory' ||
+      replaceId === undefined ||
+      (await cleanupId(existing)) !== replaceId
+    )
+      throw fsError('EBUSY', to);
+    for await (const _ of existing.keys()) throw fsError('ENOTEMPTY', to);
+    return replaceId;
+  }
+
+  private async commitCoordinatedReplay(
+    intent: string,
+    rename: RenameRecord,
+    left: boolean,
+    copies: Copies
+  ) {
+    const { from, to, root } = rename;
+    if (!left && (await this.meta.under(from)).some((e) => !e.vacated))
+      throw fsError('EBUSY', from);
     const mark = left ? vacatedAt(from, await copies.manifest?.marker(to)) : undefined;
     if ((await this.meta.under(from)).some((entry) => !entry.vacated)) {
       await this.meta.move(
@@ -4036,6 +4215,14 @@ export class OpfsFs implements KernelFs {
     const file = await this.io(handle.getFile());
     await options.copies?.manifest?.record(await copiedEntry(handle, rest, file));
     const made = await this.io(dir.getFileHandle(name, { create: true }));
+    await this.writeCopy(made, file);
+    options.copies?.set(rest, {
+      before: options.copies.get(rest)?.before ?? file.lastModified,
+      made,
+    });
+  }
+
+  private async writeCopy(made: FileSystemFileHandle, file: File) {
     const writable = await this.io(made.createWritable());
     try {
       await writable.write(file);
@@ -4044,10 +4231,6 @@ export class OpfsFs implements KernelFs {
       await writable.abort().catch(nothing);
       throw err;
     }
-    options.copies?.set(rest, {
-      before: options.copies.get(rest)?.before ?? file.lastModified,
-      made,
-    });
   }
 
   async symlink(target: string, path: string, owner?: NewOwner): Promise<void> {
