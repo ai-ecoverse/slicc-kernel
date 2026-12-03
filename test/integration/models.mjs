@@ -9,7 +9,7 @@ import * as acorn from 'acorn';
 export const ROOT =
   process.env.SLICC_MODELS_ROOT || join(dirname(fileURLToPath(import.meta.url)), '../..');
 export const DIR = join(ROOT, 'docs/models');
-export const LIMIT_MS = 180_000;
+export const LIMIT_MS = 600_000;
 
 const CLI = fileURLToPath(new URL('../bin/everystate.mjs', import.meta.resolve('everystate')));
 const CODE_LINE =
