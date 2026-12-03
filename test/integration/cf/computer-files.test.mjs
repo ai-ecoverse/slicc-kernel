@@ -491,19 +491,33 @@ describe('closed files committed behind the run', () => {
     assert.ok(commits <= 6, writes.join('\n'));
   });
 
-  it('lands what a background process writes after the run ends', async () => {
+  it('lands what a background process writes after the run ends', { timeout: 20_000 }, async () => {
     const prompt = await computerWith();
     try {
       const fs = prompt.workspace.fs;
-      const script = 'mkdir -p wb; (sleep 0.3; echo late > wb/late.txt) > /dev/null 2>&1 &';
+      const path = `${MOUNT}/wb/late.txt`;
+      const script =
+        'mkdir -p wb && mkfifo /tmp/go || exit 1; (read -r go < /tmp/go && echo late > wb/late.txt) > /dev/null 2>&1 &';
       const result = await run(prompt.workspace, script);
-      assert.equal(result.exitCode, 0);
-      const deadline = Date.now() + 5000;
-      let text;
-      while (Date.now() < deadline && text === undefined) {
-        text = await fs.readFile(`${MOUNT}/wb/late.txt`, 'utf8').catch(() => undefined);
-        if (text === undefined) await new Promise((resolve) => setTimeout(resolve, 50));
-      }
+      assert.equal(result.exitCode, 0, result.stderr);
+      await assert.rejects(fs.lstat(path), { code: 'ENOENT' });
+      const firstVisible = async () => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          try {
+            return await fs.readFile(path, 'utf8');
+          } catch (err) {
+            if (err.code !== 'ENOENT') throw err;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        assert.fail('the background write did not reach the Workspace');
+      };
+      const [text, signal] = await Promise.all([
+        firstVisible(),
+        prompt.kernel.run(['bash', '-c', 'echo go > /tmp/go']),
+      ]);
+      assert.equal(signal.status, 0, signal.stderr);
       assert.equal(text, 'late\n');
     } finally {
       await prompt.close();
