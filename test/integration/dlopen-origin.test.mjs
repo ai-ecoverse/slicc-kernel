@@ -456,9 +456,11 @@ test('a side module with well-formed dylink.0 export info, import info, target a
       export: raw(3, [2, ...encoded('a'), 0x10, ...encoded('b'), 0x80, 0x01]),
       import: raw(4, [1, ...encoded('env'), ...encoded('f'), 0x01]),
       arch: raw(6, encoded('wasm32')),
+      arch64: raw(6, encoded('wasm64')),
       unknown: raw(9, [1, 2, 3]),
+      utf8: raw(5, [1, ...encoded('/opt/\u00e9t\u00e9')]),
     }),
-    { export: loaded, import: loaded, arch: loaded, unknown: loaded }
+    { export: loaded, import: loaded, arch: loaded, arch64: loaded, unknown: loaded, utf8: loaded }
   );
 });
 
@@ -481,4 +483,23 @@ test('a side module whose dylink.0 lists a million runtime paths still loads (#2
   assert.deepEqual(await dlopened(t, { runpaths: runpaths(1_000_000) }), {
     runpaths: [0, 'parent: add=47 count=42 inits=1'],
   });
+});
+
+test('a side module whose dylink.0 has a name that is not UTF-8, or a target arch other than wasm32 and wasm64, is not a side module (#2266)', async (t) => {
+  const bad = [0x6c, 0x69, 0x62, 0xc3, 0x28, 0x2e, 0x73, 0x6f];
+  const name = [bad.length, ...bad];
+  const cases = {
+    needed: raw(2, [1, ...name]),
+    'runtime-path': raw(5, [1, ...name]),
+    export: raw(3, [1, ...name, 0]),
+    'import-module': raw(4, [1, ...name, ...encoded('f'), 0]),
+    'import-field': raw(4, [1, ...encoded('env'), ...name, 0]),
+    arch: raw(6, encoded('riscv64')),
+    'arch-case': raw(6, encoded('WASM32')),
+  };
+  const refused = (name) => [1, `dlopen: /opt/info/${name}.so: not a side module (no dylink.0)`];
+  assert.deepEqual(
+    await dlopened(t, cases),
+    Object.fromEntries(Object.keys(cases).map((name) => [name, refused(name)]))
+  );
 });

@@ -324,6 +324,95 @@ test(
   }
 );
 
+for (const [emscripten, blocking] of [
+  ['glue', 'sync'],
+  ['kernel', 'sync'],
+  ['kernel', 'async'],
+]) {
+  const options = {
+    ...TIMEOUT,
+    skip: blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  };
+  test(
+    `spawn and exec inherit the removed cwd and ignore a symlink at its parent's old name (${emscripten}, ${blocking}, #2258)`,
+    options,
+    async (t) => {
+      const kernel = await createNodeKernel({ emscripten, blocking });
+      t.after(() => kernel.terminate());
+      for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+      const r = await kernel.run(
+        [
+          'bash',
+          '-c',
+          [
+            'set -e',
+            'mkdir -p /tmp/p/d /tmp/other && cd /tmp/p/d',
+            'rmdir /tmp/p/d && mv /tmp/p /tmp/moved && ln -s /tmp/other /tmp/p',
+            `bash -c 'cd -P .. && /bin/pwd -P'`,
+            `exec bash -c 'cd -P .. && /bin/pwd -P'`,
+          ].join('\n'),
+        ],
+        { cwd: '/' }
+      );
+      assert.deepEqual([r.status, r.stdout], [0, '/tmp/moved\n/tmp/moved\n'], r.stderr);
+      assert.doesNotMatch(r.stderr, /cannot chdir to/);
+    }
+  );
+
+  test(
+    `cd to a retained parent checks the two directories' search permission, not their ancestors (${emscripten}, ${blocking}, #2258)`,
+    options,
+    async (t) => {
+      const kernel = await createNodeKernel({ emscripten, blocking, users: 'enforce' });
+      t.after(() => kernel.terminate());
+      for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+      await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+      await kernel.users.add({ name: 'cone' });
+      const program = [
+        'import os',
+        'os.makedirs("/tmp/top/p/d"); os.chdir("/tmp/top/p/d")',
+        'fd=os.open(".",os.O_RDONLY|os.O_DIRECTORY)',
+        'os.rmdir("/tmp/top/p/d")',
+        'def up():',
+        ' pid=os.posix_spawn("/bin/bash",["bash","-c","cd -P .."],dict(os.environ))',
+        ' return os.waitstatus_to_exitcode(os.waitpid(pid,0)[1])',
+        'os.fchmod(fd,0o600); print(up(),flush=True)',
+        'os.fchmod(fd,0o700); os.chmod("/tmp/top/p",0o600); print(up(),flush=True)',
+        'os.chmod("/tmp/top/p",0o700); os.chmod("/tmp/top",0o600); print(up(),flush=True)',
+      ].join('\n');
+      const r = await kernel.run(['python3', '-c', program], { cwd: '/tmp', user: 'cone' });
+      assert.deepEqual([r.status, r.stdout], [0, '1\n1\n0\n'], r.stderr);
+      assert.equal((r.stderr.match(/cd: \.\.: Permission denied/g) ?? []).length, 2, r.stderr);
+    }
+  );
+
+  test(
+    `physical cd from a removed directory can enter its removed parent, then its live grandparent (${emscripten}, ${blocking}, #2258)`,
+    options,
+    async (t) => {
+      const kernel = await createNodeKernel({ emscripten, blocking, users: 'enforce' });
+      t.after(() => kernel.terminate());
+      for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+      await kernel.users.add({ name: 'cone' });
+      const r = await kernel.run(
+        [
+          'bash',
+          '-c',
+          [
+            'set -e',
+            'mkdir -p /tmp/g/p/d && cd /tmp/g/p/d',
+            'rmdir /tmp/g/p/d /tmp/g/p',
+            'cd -P .. && cd -P .. && /bin/pwd -P',
+          ].join('\n'),
+        ],
+        { cwd: '/tmp', user: 'cone' }
+      );
+      assert.deepEqual([r.status, r.stdout], [0, '/tmp/g\n'], r.stderr);
+      assert.doesNotMatch(r.stderr, /cannot chdir to/);
+    }
+  );
+}
+
 const SHELL = (replace) =>
   [
     'rm -rf /t; mkdir -p /t/d && cd /t/d',

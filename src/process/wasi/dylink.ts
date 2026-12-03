@@ -1,4 +1,4 @@
-import { type Section, sectionsOf, wellFormed } from './wasm-section.ts';
+import { malformed, type Section, sectionsOf, wellFormed } from './wasm-section.ts';
 
 const MEM_INFO = 1;
 const NEEDED = 2;
@@ -6,6 +6,7 @@ const EXPORT_INFO = 3;
 const IMPORT_INFO = 4;
 const RUNTIME_PATH = 5;
 const TARGET_ARCH = 6;
+const TARGETS: ReadonlySet<string> = new Set(['wasm32', 'wasm64']);
 
 export interface DylinkInfo {
   memorySize: number;
@@ -21,12 +22,12 @@ export interface DylinkInfo {
 }
 
 function names(at: Section, into: string[]): void {
-  for (let n = at.count(); n > 0; n--) into.push(at.name());
+  for (let n = at.count(); n > 0; n--) into.push(at.utf8());
 }
 
 function symbols(at: Section, each: number): void {
   for (let n = at.count(); n > 0; n--) {
-    for (let i = each; i > 0; i--) at.name();
+    for (let i = each; i > 0; i--) at.utf8();
     at.u32();
   }
 }
@@ -41,8 +42,9 @@ function subsection(at: Section, info: DylinkInfo): boolean {
   else if (at.id === EXPORT_INFO) symbols(at, 1);
   else if (at.id === IMPORT_INFO) symbols(at, 2);
   else if (at.id === RUNTIME_PATH) names(at, info.runtimePath);
-  else if (at.id === TARGET_ARCH) at.name();
-  else return false;
+  else if (at.id === TARGET_ARCH) {
+    if (!TARGETS.has(at.utf8())) malformed();
+  } else return false;
   return true;
 }
 

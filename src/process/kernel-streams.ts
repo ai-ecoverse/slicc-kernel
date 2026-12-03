@@ -279,6 +279,7 @@ export interface StreamOps {
 }
 
 export interface ProcessStream {
+  sliccDirectory?: import('../realm/live-directory.ts').DirectoryLease;
   sliccHold?: { handle: number };
   fd: number;
   stream_ops: StreamOps;
@@ -330,6 +331,7 @@ export interface ProcessFs extends EmscriptenFsForHook {
   stat?(path: string, dontFollow?: boolean): object;
   writeFile?(path: string, data: string | Uint8Array): void;
   fstat?(fd: number): object;
+  sliccWriteStat?(buf: number, stat: object): number;
   symlink?(target: string, path: string): void;
   lookupPath?(path: string, opts?: { follow?: boolean }): { node: object };
 }

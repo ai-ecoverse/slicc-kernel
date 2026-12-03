@@ -198,9 +198,13 @@ export class ProcTree {
 
   private traceable(target: ProcessInfo): boolean {
     const viewer = this.ownInfo();
-    if (viewer) return mayTrace(viewer, target);
     const cred = this.source.plannerCred;
-    return cred !== undefined && traceCredentials(cred, target.cred, target.dumpable);
+    if (!cred) return viewer !== undefined && mayTrace(viewer, target);
+    const sameCaller =
+      viewer?.pid === target.pid &&
+      viewer.cred?.euid === cred.euid &&
+      viewer.cred.egid === cred.egid;
+    return sameCaller || traceCredentials(cred, target.cred, target.dumpable);
   }
 
   private ownInfo(): ProcessInfo | undefined {

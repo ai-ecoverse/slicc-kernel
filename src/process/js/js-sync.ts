@@ -109,6 +109,7 @@ export interface JsSyncContext {
   exit(status?: number): never;
   kill(pid: number, signal?: number | `SIG${string}`): void;
   cred(): JsCred;
+  prctl(option: number, arg?: number): number;
   umask(mask?: number): number;
   setcred(change: Partial<JsCred>): JsCred;
   runScript(
@@ -279,6 +280,7 @@ export function syncOps(
   | 'kill'
   | 'cred'
   | 'setcred'
+  | 'prctl'
   | 'kernel'
   | 'umask'
   | 'fs'

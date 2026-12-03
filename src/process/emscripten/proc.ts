@@ -307,6 +307,8 @@ export function procImports(ctx: EmContext, state: ProcState): WebAssembly.Modul
       }
     },
     slicc_jobs_js: (op: number, a: number, b: number) => jobs(ctx, op, a, b),
+    slicc_prctl_js: (option: number, arg: number) =>
+      numberOf(ctx, { op: 'proc-prctl', option, arg }),
     slicc_cred_js: negated((out: number) => {
       const c = credOf(ctx);
       const v = mem.view();

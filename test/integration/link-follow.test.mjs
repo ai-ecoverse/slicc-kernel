@@ -67,6 +67,24 @@ test('a legacy Emscripten link uses the live inode and does not follow a final s
   assert.match(sym, /^symbolic link \d+ 2$/);
 });
 
+test('mounted glue uses both held dirfds for linkat and renameat and only the link name for symlinkat', async (t) => {
+  const bash = await booted(t, 'enforce', 'slashcalls');
+  const r = await bash('cd /mnt/t && slashcalls directory-pairs');
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.stdout.trimEnd().split('\n'), [
+    'linkat: ok',
+    'renameat: ok',
+    'symlinkat: ok',
+    'linkat: No such file or directory',
+    'renameat: No such file or directory',
+    'symlinkat: No such file or directory',
+  ]);
+  const check = await bash(
+    'cd /mnt/t && test -z "$(ls -A left)" && test "$(ls -A right)" = symbol && test -d right/symbol && test -d slot/occupied && test original-right/hard -ef original-right/renamed && cat original-right/hard && echo && readlink original-right/symbol'
+  );
+  assert.deepEqual(check, { status: 0, stdout: 'kept\n../original-right/hard\n', stderr: '' });
+});
+
 test('the calling legacy glue sees both link names and the updated link count immediately', async (t) => {
   const bash = await booted(t, 'enforce', 'legacylink');
   const r = await bash('cd /mnt/t && printf hi > orig && legacylink orig second view');
@@ -211,7 +229,6 @@ test('a missing link target on a read-only mount gives EROFS before EXDEV', asyn
   const r = await k.run(['legacylink', '/dev/null', 'new'], { cwd: '/mnt/readonly' });
   assert.deepEqual([r.status, r.stdout], [1, 'Read-only file system\n'], r.stderr);
 });
-
 test('ln -L through a symlink on tmpfs links the target', async (t) => {
   const bash = await booted(t);
   const r = await bash(

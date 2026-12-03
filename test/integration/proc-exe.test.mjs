@@ -120,8 +120,13 @@ test('a credential drop denies a same-UID peer proc links until a readable exec'
   t.after(() => kernel.terminate());
   const { uid, gid } = await kernel.users.add({ name: 'cone' });
   await install(kernel, 'wasix-python');
-  const own =
-    'assert "1" in os.listdir("/proc/self/fd"); print(os.readlink("/proc/self/cwd"), *(f"{s.st_uid}:{s.st_gid}" for s in (os.lstat("/proc/self/fd"), os.lstat("/proc/self/fd/1"))), flush=True)';
+  const own = [
+    'assert "1" in os.listdir("/proc/self/fd")',
+    'fd = os.lstat("/proc/self/fd/1")',
+    'assert fd.st_mode & 0o777 == 0o700',
+    'assert os.lstat("/dev/stdout").st_mode & 0o777 == 0o777',
+    'print(os.readlink("/proc/self/cwd"), *(f"{s.st_uid}:{s.st_gid}" for s in (os.lstat("/proc/self/fd"), fd)), flush=True)',
+  ].join('; ');
   const after = `import os, signal; ${own}; signal.alarm(0)`;
   const before = [
     'import os,signal',
@@ -275,6 +280,9 @@ async function checkImage(t, emscripten) {
         opts
       );
       assert.deepEqual([stat.status, stat.stdout], [0, owners + ids.repeat(2)], stat.stderr);
+      const listed = await kernel.run(['ls', '-1', base], opts);
+      assert.equal(listed.status, 0, listed.stderr);
+      assert(!listed.stdout.trim().split('\n').includes('fd'), listed.stdout);
       const link = await kernel.run(['readlink', '-v', base + '/exe'], opts);
       if (hidden) {
         assert.equal(link.status, 1);

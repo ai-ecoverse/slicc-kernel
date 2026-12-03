@@ -111,6 +111,7 @@ export interface SpawnWasmOptions {
   cwdState?: { seen: number; dead: boolean };
   cwdCheck?: () => Promise<CwdAnswer>;
   cwdParent?: HeldOptions['cwdParent'];
+  cwdUp?: HeldOptions['cwdUp'];
   cwdRoute?: () => { root: string; id: string } | null;
   cwdChdir?: ChangeDirectory;
   ignored?: number;
@@ -528,6 +529,7 @@ function heldBy(process: WasmProcess, holds: HeldPaths, replacements?: Replaceme
   process.keptHandle = (handle) => holds.keptFor(handle)?.hidden ?? holds.pathOf(handle);
   process.holdsHandle = (handle) => holds.holdsHandle(handle);
   process.handleAccess = (handle) => holds.accessOf(handle);
+  process.handleIdentity = (handle) => holds.heldIdentity(handle);
   if (replacements) process.replacements = replacements;
 }
 
