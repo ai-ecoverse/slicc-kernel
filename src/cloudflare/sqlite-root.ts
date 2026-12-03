@@ -51,6 +51,7 @@ interface Writer {
   visible: number;
   staged: Map<number, Uint8Array>;
   spilled: Set<number>;
+  parked?: boolean;
   ended?: 'close' | 'abort' | 'error';
 }
 
@@ -426,6 +427,7 @@ class Files implements Overlay {
         writer.spilled.add(idx);
       }
       writer.staged.clear();
+      writer.parked = true;
     }
   }
 
@@ -545,20 +547,24 @@ class Files implements Overlay {
     const spilled = [...writer.spilled];
     for (const idx of spilled) this.chunkState(node).data.delete(idx);
     this.store.changed(1, 0);
+    const current = JSON.stringify(spilled);
     this.store.flush(() => {
       this.store.run(
-        'DELETE FROM slicc_chunks WHERE node = ? AND idx IN (SELECT idx FROM slicc_staged WHERE writer = ? AND length(data) = 0)',
+        'DELETE FROM slicc_chunks WHERE node = ? AND idx IN (SELECT idx FROM slicc_staged WHERE writer = ? AND length(data) = 0 AND idx IN (SELECT value FROM json_each(?)))',
         node,
-        writer.id
+        writer.id,
+        current
       );
       this.store.run(
-        'INSERT OR REPLACE INTO slicc_chunks (node, idx, data) SELECT ?, idx, data FROM slicc_staged WHERE writer = ? AND length(data) > 0',
+        'INSERT OR REPLACE INTO slicc_chunks (node, idx, data) SELECT ?, idx, data FROM slicc_staged WHERE writer = ? AND length(data) > 0 AND idx IN (SELECT value FROM json_each(?))',
         node,
-        writer.id
+        writer.id,
+        current
       );
       this.store.run('DELETE FROM slicc_staged WHERE writer = ?', writer.id);
     });
     writer.spilled.clear();
+    writer.parked = false;
   }
 
   private preserve(other: Writer, touched: ReadonlySet<number>, cutIdx: number): void {
@@ -580,9 +586,10 @@ class Files implements Overlay {
     const writer = this.writers.get(id);
     if (!writer) return;
     for (const idx of [...writer.staged.keys()]) this.unstage(writer, idx);
-    if (writer.spilled.size > 0) {
+    if (writer.parked) {
       this.store.run('DELETE FROM slicc_staged WHERE writer = ?', id);
       writer.spilled.clear();
+      writer.parked = false;
     }
     this.writers.delete(id);
   }

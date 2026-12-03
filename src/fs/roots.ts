@@ -1,5 +1,5 @@
 import { META_DB, META_STORE, openMetaDb } from './meta.ts';
-import { type Portable, portable, samePath } from './portable.ts';
+import { pathOf, portable, samePath } from './portable.ts';
 
 const ROOTS_DB = 'slicc-kernel-roots';
 const ROOTS_STORE = 'roots';
@@ -33,13 +33,27 @@ async function same(a: FileSystemHandle, b: FileSystemHandle): Promise<boolean> 
 async function matches(
   record: RootRecord,
   root: FileSystemDirectoryHandle,
-  at: Portable<FileSystemDirectoryHandle>
+  path: () => Promise<string[] | null>
 ): Promise<boolean> {
   if (record.handle) return same(record.handle, root);
-  return 'path' in at && record.path !== undefined && samePath(record.path, at.path);
+  if (record.path === undefined) return false;
+  const at = await path();
+  return at !== null && samePath(record.path, at);
 }
 
 export const nameOf = (id: string): string => `${META_DB}:${id}`;
+
+function chosen(found: RootRecord[]): string | undefined {
+  const kept = found.find((record) => record.handle) ?? found[0];
+  if (!kept) return undefined;
+  const rest = found.filter((record) => record !== kept).map((record) => nameOf(record.id));
+  if (rest.length > 0) {
+    console.warn(
+      `slicc-kernel: ${found.length} saved roots match this folder; using the metadata database ${nameOf(kept.id)} and leaving ${rest.join(', ')} untouched (#1738)`
+    );
+  }
+  return kept.id;
+}
 
 function done(tx: IDBTransaction): Promise<void> {
   return new Promise<void>((resolve, reject) => {
@@ -84,12 +98,18 @@ export async function rootId(
 ): Promise<string> {
   const find = async () => {
     const at = await portable(root, top);
+    let resolved: Promise<string[] | null> | undefined;
+    const path = () =>
+      (resolved ??= 'path' in at ? Promise.resolve(at.path) : pathOf(root, top).catch(() => null));
     const db = await open(factory);
     try {
       const all = (await request(
         db.transaction(ROOTS_STORE, 'readonly').objectStore(ROOTS_STORE).getAll()
       )) as RootRecord[];
-      for (const record of all) if (await matches(record, root, at)) return record.id;
+      const found: RootRecord[] = [];
+      for (const record of all) if (await matches(record, root, path)) found.push(record);
+      const kept = chosen(found);
+      if (kept) return kept;
       const id = crypto.randomUUID();
       if (await used(root)) await seed(factory, nameOf(id));
       const tx = db.transaction(ROOTS_STORE, 'readwrite');

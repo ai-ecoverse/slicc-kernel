@@ -437,6 +437,44 @@ async function kernelWith(t, prepare) {
   };
 }
 
+test('a context wrapper names the original context across descriptor reuse', TIMEOUT, async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasm-tls-engine');
+  await kernel.writeFile('/node_modules/tlsd/package.json', PACKAGE);
+  await kernel.writeFile(
+    '/node_modules/tlsd/bin/tlsone.mjs',
+    `export default async function main(ctx) {
+    const own = JSON.parse(ctx.argv[1]);
+    const first = await ctx.net.tlsContext(own);
+    await ctx.close(first.fd);
+    const second = await ctx.net.tlsContext(own);
+    const run = async context => {
+      const [a, b] = await ctx.socketpair();
+      const [left, right] = await Promise.all([ctx.net.adopt(a), ctx.net.adopt(b)]);
+      try {
+        return await Promise.all([
+          ctx.net.secure(left, { server: true, select: () => ({ context }) }).then(() => 'ok', e => e.code),
+          ctx.net.secure(right, { ca: own.cert, servername: 'localhost' }).then(c => c.tls.authorized, () => false),
+        ]);
+      } finally {
+        await left.close();
+        await right.close();
+      }
+    };
+    const stale = await run(first);
+    const closed = await first.close().then(() => 'ok', e => e.code);
+    const valid = await run(second);
+    await second.close();
+    await ctx.write(1, JSON.stringify([first.fd === second.fd, stale, closed, valid]));
+  }`
+  );
+  const { cert, key } = selfSigned('localhost');
+  const r = await kernel.run(['tlsone', JSON.stringify({ cert, key })], { cwd: '/' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), [true, ['EBADF', false], 'EBADF', ['ok', true]]);
+});
+
 function encrypted(key, passphrase, cipher = 'aes-256-cbc') {
   return createPrivateKey(key).export({ type: 'pkcs8', format: 'pem', cipher, passphrase });
 }
