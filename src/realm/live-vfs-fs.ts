@@ -1257,7 +1257,11 @@ function takeHold(h: LiveHelpers, stream: LiveFsStream, created: boolean): void 
   const want = wantOf(stream.flags);
   const bridge = h.bridgeOf(node);
   const mode = want | (created && bridge.owners ? HOLD_CREATED : 0);
-  const seen = s.stat && { gen: s.stat.gen, ...(s.stat.ino !== undefined && { ino: s.stat.ino }) };
+  const observed = s.openCount > 0 ? (s.bound ?? s.stat) : s.stat;
+  const seen = observed && {
+    gen: observed.gen,
+    ...(observed.ino !== undefined && { ino: observed.ino }),
+  };
   const attempt = opening.get(h.Fs);
   const lookup =
     !created && attempt?.relookup ? HOLD_RELOOKUP | (attempt.current ? HOLD_CURRENT : 0) : 0;
@@ -1620,6 +1624,25 @@ export function createLiveVfsPlugin(Fs: LiveFsApi): LiveVfsPlugin {
   if (doTruncate) {
     Fs.doTruncate = (stream, node, size) => {
       if (stream && stream.flags & O_PATH) throw new Fs.ErrnoError(wasiErrno('EBADF'));
+      if (
+        !stream &&
+        size === 0 &&
+        node.live?.openCount &&
+        !node.live.orphan &&
+        opening.get(Fs)?.truncate
+      ) {
+        const bridge = h.bridgeOf(node);
+        if (bridge.truncate) {
+          checkResize(Fs, node, size, null, h.statOf);
+          h.flushNode(node);
+          h.call(() => bridge.truncate!(liveNodePath(node), size));
+          node.live.ranged?.reset(size);
+          node.live.stat = node.live.data = undefined;
+          node.live.loaded = false;
+          node.live.len = 0;
+          return;
+        }
+      }
       if (!node.live || !Fs.isFile(node.mode) || !h.bridgeOf(node).owners)
         return doTruncate(stream, node, size);
       if (size < 0) throw new Fs.ErrnoError(wasiErrno('EINVAL'));

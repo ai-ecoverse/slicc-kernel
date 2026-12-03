@@ -228,8 +228,9 @@ for (const reader of ['wasix-python', 'wasm-bash']) {
       let holds = 0,
         moved = 0,
         replacement = 'complete replacement';
-      setTestSyscallHook(async ({ path: asked, request }) => {
-        if (asked !== path || request !== 'hold' || ++holds === 1 || (!continual && moved)) return;
+      setTestSyscallHook(async ({ path: asked, holdMode }) => {
+        if (asked !== path || (holdMode & 3) !== 3 || ++holds === 1 || (!continual && moved))
+          return;
         if (continual) {
           assert.ok(moved < 20, 'open did not switch to a protected hold');
           replacement = 'replacement-' + moved + 'x'.repeat(moved);
@@ -280,19 +281,23 @@ for (const reader of ['wasix-python', 'wasm-bash']) {
     for (const append of [true, false]) {
       await kernel.writeFile(path, 'first');
       await kernel.writeFile('/tmp/incoming', 'second');
-      let moved = false;
-      setTestSyscallHook(async ({ path: asked, request }) => {
-        if (moved || request !== 'hold' || asked !== path) return;
-        moved = true;
+      let holds = 0;
+      const race = reader === 'wasix-python' ? 1 : 2;
+      setTestSyscallHook(async ({ path: asked, holdMode }) => {
+        if ((holdMode & 3) !== 3 || asked !== path || ++holds !== race) return;
         const swap = await kernel.run(['swap'], { cwd: '/' });
         assert.equal(swap.status, 0, swap.stderr);
       });
       const argv =
         reader === 'wasix-python'
           ? ['python3', '-c', `with open('/tmp/target','${append ? 'a' : 'w'}') as f: f.write('!')`]
-          : ['bash', '-c', `printf '!' ${append ? '>>' : '>'} /tmp/target`];
+          : [
+              'bash',
+              '-c',
+              `exec 3</tmp/target || exit; printf '!' ${append ? '>>' : '>'} /tmp/target`,
+            ];
       const result = await kernel.run(argv, { cwd: '/' });
-      assert.equal(moved, true, result.stderr);
+      assert.ok(holds >= race, result.stderr);
       assert.deepEqual([result.status, result.stderr], [0, '']);
       assert.equal(new TextDecoder().decode(await kernel.readFile(path)), append ? 'second!' : '!');
     }

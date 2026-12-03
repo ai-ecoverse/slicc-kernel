@@ -412,6 +412,7 @@ function workerCalls(
             op: 'path-request',
             path: req.path,
             request: req.op,
+            ...(req.op === 'hold' && req.mode !== undefined && { holdMode: req.mode }),
             onBlock: () => {},
           });
         const run = () => processCall(process, req, setup, thread && threadCancel(thread), block);

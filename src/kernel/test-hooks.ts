@@ -3,6 +3,7 @@ export interface TestSyscall {
   op: string;
   path?: string;
   request?: string;
+  holdMode?: number;
   onBlock(notify: () => void): void;
 }
 
