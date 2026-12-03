@@ -1909,6 +1909,8 @@ Broken configuration is the code without one fix:
 | `BrokenMirror` | `Agree` | A follower holding `LOCK_SH` fails a `LOCK_EX \| LOCK_NB`. The leader's `FlockTable.set` dropped the shared lock, as Linux does; `flockSet` updates the mirror only `if (ok)`. When the leader goes, `reassert` hands the phantom lock to the next leader, and the file stays locked for nobody. |
 | `BrokenTiming` | `Agree` | The assumption that a kernel has read what was posted before the leader's tab closed by the time the Web Lock passes to it. Without it the model finds races that need a channel message to be slower than the Web Lock's hand-over. |
 
+A new leader can also serve one ask twice, as posted and as re-sent by `reassert`, when the first copy reaches it after `lead()`. That is no bug: both copies wait for one lock for one owner, and a drop wakes every `FlockTable.wait` on the file in the microtasks after it, before the leader reads another message, so both answer alike. The model has the wake run before the leader's next step; without that it finds a false trace, in which a copy still waits after the other was granted.
+
 ### CI and releases
 
 `.github/workflows/ci.yml` is the whole CI and release: one caller of [slicc-shared-web's pipeline](https://github.com/ai-ecoverse/slicc-shared-web#pipeline), pinned to the release of the `@ai-ecoverse/slicc-shared-web` devDependency, so the workflow and the harness the tests use move together. `test/integration/workflows.test.mjs` holds it to that.
