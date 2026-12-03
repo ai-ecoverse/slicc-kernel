@@ -3,6 +3,7 @@ import type { Datagram, InetAddr, KernelDgram } from './dgram.ts';
 import { type KernelErrno, KernelError, type KernelFile, type PollState } from './fd-table.ts';
 import { type Destination, Routes } from './net/routes.ts';
 import { SwitchConn } from './net/switch-conn.ts';
+import { TlsDeadline } from './net/tls-deadline.ts';
 import type { TlsClientSupport } from './net/tls-uplink.ts';
 import type { NetworkUplink, UplinkConn } from './net/uplink.ts';
 import { hostPort, uplinkLink } from './net/uplink-socket.ts';
@@ -122,7 +123,8 @@ const EMPTY = new Uint8Array(0);
 export class KernelSocket implements KernelFile {
   private readonly net: LoopbackNet;
   readonly domain: SocketDomain;
-  private state: 'open' | 'connecting' | 'listening' | 'connected' | 'closed' = 'open';
+  private state: 'open' | 'connecting' | 'preparing' | 'listening' | 'connected' | 'closed' =
+    'open';
   private dialing: AbortController | undefined;
   private failed: string | undefined;
   private reset: KernelError | undefined;
@@ -162,8 +164,19 @@ export class KernelSocket implements KernelFile {
     if (!this.link || this.state !== 'connected') throw new KernelError('ENOTCONN');
     return this.link;
   }
+  requireData(): void {
+    if (this.tlsFrom)
+      throw new KernelError(
+        'EPROTO',
+        "a tls listener's connection carries data only after its handshake"
+      );
+  }
+  private plain(): Link {
+    this.requireData();
+    return this.connection();
+  }
   async read(max: number, signal?: AbortSignal): Promise<Uint8Array> {
-    const { rx } = this.connection();
+    const { rx } = this.plain();
     this.drained(rx);
     if (this.readShut || max <= 0) return new Uint8Array(0);
     const bytes = await pipeCall(() => rx.read(max, signal));
@@ -172,7 +185,7 @@ export class KernelSocket implements KernelFile {
     return bytes;
   }
   async peek(max: number, signal?: AbortSignal): Promise<Uint8Array> {
-    const { rx } = this.connection();
+    const { rx } = this.plain();
     this.drained(rx);
     if (this.readShut || max <= 0) return new Uint8Array(0);
     const bytes = await pipeCall(() => rx.peek(max, signal));
@@ -188,7 +201,7 @@ export class KernelSocket implements KernelFile {
     if (this.refused && rx.buffered === 0) throw this.refused;
   }
   private rightsLink(): Link {
-    const link = this.connection();
+    const link = this.plain();
     if (this.domain !== 'unix' || this.switch || this.served) throw new KernelError('EOPNOTSUPP');
     return link;
   }
@@ -216,16 +229,24 @@ export class KernelSocket implements KernelFile {
     return got;
   }
   get secured(): boolean {
-    return this.served || this.tlsDial || this.serving !== undefined || !!this.switch?.upgraded;
+    return !!(
+      this.state === 'preparing' ||
+      this.tlsFrom ||
+      this.served ||
+      this.tlsDial ||
+      this.serving ||
+      this.switch?.upgraded
+    );
   }
   async write(bytes: Uint8Array, signal?: AbortSignal): Promise<number> {
-    const { tx } = this.connection();
+    const { tx } = this.plain();
     if (this.refused) throw this.refused;
     if (this.writeShut) throw new KernelError('EPIPE');
     if (this.reset?.code === 'EPROTO') throw this.reset;
     return pipeCall(() => tx.write(bytes, signal));
   }
   poll(): PollState {
+    if (this.tlsFrom) return { readable: true, writable: true, hangup: false, error: true };
     if (this.state === 'listening') {
       return { readable: this.queue.length > 0, writable: false, hangup: false };
     }
@@ -259,6 +280,26 @@ export class KernelSocket implements KernelFile {
     this.local = this.net.bind(this, addr, kernel, name);
     this.boundAt = this.local;
   }
+  async listenTls(
+    backlog: number,
+    cred: PeerCred | undefined,
+    make: () => Promise<NonNullable<KernelSocket['serving']>>
+  ): Promise<void> {
+    if (this.state !== 'open') throw new KernelError('EINVAL', 'TLS requires a new listener');
+    this.state = 'preparing';
+    let policy: KernelSocket['serving'];
+    try {
+      policy = await make();
+      if (this.state !== 'preparing') throw new KernelError('EBADF');
+      this.state = 'open';
+      this.listen(backlog, cred);
+      this.serving = policy;
+    } catch (err) {
+      if (this.state === 'preparing') this.state = 'open';
+      policy?.release();
+      throw err;
+    }
+  }
   listen(backlog: number, cred?: PeerCred): void {
     if (this.state === 'connected') throw new KernelError('EISCONN');
     if (this.state !== 'open' && this.state !== 'listening') throw new KernelError('EINVAL');
@@ -270,11 +311,17 @@ export class KernelSocket implements KernelFile {
     this.state = 'listening';
     this.listenerCred ??= cred;
   }
-  async accept(signal?: AbortSignal, nonblock = false): Promise<KernelSocket> {
+  async accept(signal?: AbortSignal, nonblock = false, secures = false): Promise<KernelSocket> {
     for (;;) {
       if (this.state !== 'listening') throw new KernelError('EINVAL');
+      if (Boolean(this.serving) !== secures)
+        throw new KernelError('EOPNOTSUPP', 'accept must match the TLS mode of the listener');
       const next = this.queue.shift();
       if (next) {
+        if (this.serving) {
+          next.tlsFrom = this.serving;
+          next.tlsDeadline = new TlsDeadline(this.serving.timeoutMs, () => next.close());
+        }
         this.room.wake();
         return next;
       }
@@ -383,7 +430,9 @@ export class KernelSocket implements KernelFile {
     this.tlsDial = true;
     return this.dial(addr, route, secure);
   }
-  serving: { release(): void } | undefined;
+  serving: { timeoutMs: number; release(): void } | undefined;
+  tlsFrom: KernelSocket['serving'];
+  tlsDeadline: TlsDeadline | undefined;
   pending: (() => void) | undefined;
   private served = false;
   private tlsDial = false;
@@ -393,8 +442,10 @@ export class KernelSocket implements KernelFile {
   async secureLink<T>(
     make: (raw: UplinkConn) => Promise<{ conn: UplinkConn; info: T }>,
     signal: AbortSignal = NEVER_ABORTED,
-    keeps: (reason: unknown) => boolean = () => false
+    keeps: (reason: unknown) => boolean = () => false,
+    policy?: KernelSocket['serving']
   ): Promise<T> {
+    if (this.tlsFrom !== policy) throw new KernelError('EINVAL', 'wrong TLS handshake for socket');
     const raw = this.connection();
     if (this.switch || this.served || this.writeShut || this.readShut)
       throw new KernelError('EINVAL');
@@ -432,6 +483,10 @@ export class KernelSocket implements KernelFile {
     signal.addEventListener('abort', abandon, { once: true });
     try {
       made = await make(view);
+      if (signal.aborted || this.state === 'closed') {
+        made.conn.close();
+        throw signal.reason ?? new KernelError('ECONNRESET');
+      }
     } catch (err) {
       if (!(signal.aborted && keeps(signal.reason))) {
         view.close();
@@ -450,6 +505,9 @@ export class KernelSocket implements KernelFile {
       this.changes.wake();
     });
     this.link = { ...plain, ...(raw.peer ? { peer: raw.peer } : {}) };
+    this.tlsDeadline?.finish();
+    this.tlsDeadline = undefined;
+    this.tlsFrom = undefined;
     this.changes.wake();
     return made.info;
   }
@@ -542,7 +600,7 @@ export class KernelSocket implements KernelFile {
     this.state = 'open';
   }
   shutdown(how: number): void {
-    const { rx, tx } = this.connection();
+    const { rx, tx } = this.plain();
     if (how !== SHUT_RD && how !== SHUT_WR && how !== SHUT_RDWR) throw new KernelError('EINVAL');
     if (how !== SHUT_WR && !this.readShut) {
       this.readShut = true;
@@ -595,6 +653,8 @@ export class KernelSocket implements KernelFile {
     const was = this.state;
     if (this.abortive && was === 'connected') this.abort();
     this.state = 'closed';
+    this.tlsDeadline?.close();
+    this.tlsDeadline = undefined;
     this.dialing?.abort(new KernelError('ECONNABORTED'));
     this.dialing = undefined;
     if (was === 'listening') {
