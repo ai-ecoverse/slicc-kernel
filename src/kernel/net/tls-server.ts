@@ -42,6 +42,7 @@ export interface ServeRequest {
   select?: boolean;
   keylog?: boolean;
   listener?: KernelSocket;
+  selector?: string;
 }
 
 export interface ContextRequest {
@@ -52,6 +53,7 @@ export interface ContextRequest {
 }
 
 export interface SelectRequest {
+  selector?: string;
   context?: number;
   alpn?: string;
   refuse?: number;
@@ -199,14 +201,30 @@ export async function serverOf(proc: SecureProcess, req: ServeRequest): Promise<
   }
 }
 
-export function listenSecure(
-  proc: SecureProcess,
+const selectors = new WeakMap<Server, { owner: FdTable; key: string }>();
+
+function checkSelector(server: Server | undefined, owner: FdTable, key: string | undefined): void {
+  const permit = server && selectors.get(server);
+  if (permit && (permit.owner !== owner || permit.key !== key))
+    throw new KernelError('EINVAL', 'selection belongs to the creating TLS listener');
+}
+
+export async function listenSecure(
+  proc: SecureProcess & { fds: FdTable },
   socket: KernelSocket,
   req: ServeRequest,
   backlog: number,
   cred?: PeerCred
-): Promise<void> {
-  return socket.listenTls(backlog, cred, () => serverOf(proc, req));
+) {
+  const key = req.select ? crypto.randomUUID() : undefined;
+  await socket.listenTls(backlog, cred, async () => {
+    const server = await serverOf(proc, req);
+    if (key) selectors.set(server, { owner: proc.fds, key });
+    return server;
+  });
+  const listening = tlsListening(socket);
+  if (!listening.tls) throw new KernelError('EBADF');
+  return { ...listening, ...(key ? { selector: key } : {}) };
 }
 
 export type TlsListening =
@@ -268,7 +286,7 @@ function pausing(signal: AbortSignal) {
 }
 
 export async function serveSecure(
-  proc: SecureProcess,
+  proc: SecureProcess & { fds: FdTable },
   socket: KernelSocket,
   req: ServeRequest
 ): Promise<ServedSession | { select: ServerOffer }> {
@@ -279,6 +297,7 @@ export async function serveSecure(
       'EINVAL',
       "a tls listener's connection is secured only with that listener's tls"
     );
+  checkSelector(shared, proc.fds, req.selector);
   const server = shared ?? (await serverOf(proc, req));
   const { engine, leaf, alpn, store, flags } = server;
   const limit = handshakeSignal(proc, server.timeoutMs, socket.tlsDeadline);
@@ -433,6 +452,7 @@ export async function selectSecure(
 ): Promise<ServedSession> {
   const selecting = selections.get(socket);
   if (!selecting) throw new KernelError('EINVAL', 'no handshake waits for a selection');
+  checkSelector(selecting.server, fds, req.selector);
   selections.delete(socket);
   let choice: ServerChoice;
   try {

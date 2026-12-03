@@ -385,6 +385,24 @@ async function child(ctx, o) {
 export default async function main(ctx) {
   const o = JSON.parse(ctx.argv[1]);
   if (o.child) return child(ctx, o);
+  if (o.reuse) {
+    const calls = [];
+    const policy = (label) => label === 'plain' ? {} : { tls: {
+      cert: o.own.cert, key: o.own.key, ca: o.ca, requestCert: true,
+      select: () => { calls.push(label); return {}; },
+    } };
+    const old = await ctx.net.listen(policy(o.reuse[0]));
+    const alias = await ctx.net.adopt(old.fd);
+    await old.close();
+    const replacement = await ctx.net.listen(policy(o.reuse[1]));
+    const stale = await code(alias.accept({ signal: AbortSignal.timeout(1500) }));
+    const accept = serveOne(replacement);
+    const reply = await dial(ctx, replacement.port, o, o.reuse[1] === 'plain' ? 'plain' : 'cert');
+    const [peer] = await accept;
+    await replacement.close();
+    ctx.write(1, JSON.stringify({ reused: alias.fd === replacement.fd, stale, calls, peer, reply }));
+    return 0;
+  }
   const out = {};
   const pick = (offer) => {
     out.offered = offer.servername;
@@ -914,6 +932,42 @@ test('a TLS listener whose backlog is NaN or negative takes the default backlog,
       parent,
       { served: verified, dials: { plain: 'closed', cert: 'served' } },
       `${backlog}: ${JSON.stringify(parent)}`
+    );
+  }
+});
+
+test('an adopted listener checks the current socket before accepting after descriptor reuse (#2325)', {
+  timeout: 30000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasm-tls-engine');
+  await kernel.writeFile('/node_modules/tlsd/package.json', PACKAGE);
+  await kernel.writeFile('/node_modules/tlsd/bin/tlsadopt.mjs', ADOPT);
+  const own = selfSigned('localhost');
+  const ca = makeCa('test clients');
+  const { cert, key, der } = ca.rsaClient('client.test');
+  for (const [before, after, errno] of [
+    ['plain', 'new', 'EOPNOTSUPP'],
+    ['old', 'plain', 'EBADF'],
+    ['old', 'new', 'EBADF'],
+  ]) {
+    const r = await kernel.run([
+      'tlsadopt',
+      JSON.stringify({ own, ca: ca.pem, client: { cert, key }, reuse: [before, after] }),
+    ]);
+    assert.equal(r.status, 0, r.stderr);
+    const tls = after !== 'plain';
+    assert.deepEqual(
+      JSON.parse(r.stdout),
+      {
+        reused: true,
+        stale: errno,
+        calls: tls ? [after] : [],
+        peer: { tls, authorized: tls ? true : null, peer: tls ? der.toString('base64') : null },
+        reply: 'served',
+      },
+      before + ' to ' + after
     );
   }
 });

@@ -56,6 +56,7 @@ export type SocketSyscall =
       fd: number;
       nonblock: boolean;
       tls?: boolean;
+      listenerId?: number;
     }
   | {
       op: 'sock-connect';
@@ -132,6 +133,7 @@ export type SocketSyscall =
       fd: number;
       backlog?: number;
       from?: number;
+      selector?: string;
       cert?: ClientCertRequest;
       ca?: string[];
       requestCert?: boolean;
@@ -148,7 +150,14 @@ export type SocketSyscall =
       requestCert?: boolean;
       rejectUnauthorized?: boolean;
     }
-  | { op: 'sock-tls-select'; fd: number; context?: number; alpn?: string; refuse?: number }
+  | {
+      op: 'sock-tls-select';
+      fd: number;
+      selector?: string;
+      context?: number;
+      alpn?: string;
+      refuse?: number;
+    }
   | { op: 'sock-tls-listening'; fd: number }
   | {
       op: 'sock-recvfrom';
@@ -257,7 +266,7 @@ export async function socketSyscall(
       socketAt(fds, req.fd).listen(req.backlog, proc.cred?.());
       return ok();
     case 'sock-accept':
-      return ok(await accept(proc, req.fd, req.nonblock, req.tls === true));
+      return ok(await accept(proc, req));
     case 'sock-connect':
       return connect(req, proc);
     case 'sock-shutdown':
@@ -302,8 +311,9 @@ export async function socketSyscall(
       return ok(await selectSecure(fds, socketAt(fds, fd), choice));
     }
     case 'sock-tls-listen':
-      await listenSecure(proc, socketAt(fds, req.fd), req, req.backlog ?? 128, proc.cred?.());
-      return ok({});
+      return ok(
+        await listenSecure(proc, socketAt(fds, req.fd), req, req.backlog ?? 128, proc.cred?.())
+      );
     case 'sock-tls-listening':
       return ok(tlsListening(socketAt(fds, req.fd)));
     default:
@@ -421,14 +431,14 @@ function unnamed(domain: SocketDomain): SockAddr {
 }
 async function accept(
   proc: SocketProcess,
-  fd: number,
-  nonblock: boolean,
-  secures: boolean
+  { fd, nonblock, tls: secures = false, listenerId }: Extract<SocketSyscall, { op: 'sock-accept' }>
 ): Promise<{
   fd: number;
   peer: SockAddr | undefined;
 }> {
   const listener = socketAt(proc.fds, fd);
+  if (listenerId !== undefined && listener.id !== listenerId)
+    throw new KernelError('EBADF', 'the descriptor no longer refers to this listener');
   const waits = !nonblock && Boolean(listener.serving) === secures && !pollFile(listener).readable;
   const socket = await listener.accept(waits ? proc.blocking() : undefined, nonblock, secures);
   try {
