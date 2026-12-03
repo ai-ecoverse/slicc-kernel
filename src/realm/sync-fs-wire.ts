@@ -43,18 +43,18 @@ export const HOLD_WRITE = 8;
 export const HOLD_CREATED = 16;
 export const HOLD_RELOOKUP = 32;
 
-export class ReplacedLookup extends Error {
-  readonly code = 'EAGAIN';
-}
+export const HOLD_CURRENT = 64;
+
+export class ReplacedLookup extends Error {}
 
 const MAX_OPEN_RELOOKUPS = 16;
 
-export function retryOpenLookup<T>(open: () => T, refresh?: () => void): T {
+export function retryOpenLookup<T>(open: (current: boolean) => T, refresh?: () => void): T {
   for (let retries = 0; ; retries++) {
     try {
-      return open();
+      return open(retries >= MAX_OPEN_RELOOKUPS);
     } catch (err) {
-      if (!(err instanceof ReplacedLookup) || retries === MAX_OPEN_RELOOKUPS) throw err;
+      if (!(err instanceof ReplacedLookup)) throw err;
       refresh?.();
     }
   }
@@ -239,6 +239,7 @@ export interface SyncFsPosixBridge {
     seen?: { gen?: number; nofollow?: boolean; ino?: number }
   ): number | undefined;
   heldReal?(handle: number): string | undefined;
+  openedStat?(handle: number): SyncFsBridgeStat | undefined;
   checkPath?(
     raw: string,
     dir: string,

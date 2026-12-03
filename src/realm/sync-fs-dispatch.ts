@@ -45,6 +45,7 @@ import { resolveSyncFsToken, type SyncFsTokenEntry } from './sync-fs-token-regis
 import {
   type DirectoryRoute,
   HOLD_CREATED,
+  HOLD_CURRENT,
   HOLD_READ,
   HOLD_RELOOKUP,
   HOLD_WRITE,
@@ -587,6 +588,19 @@ async function holdOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest)
     entry.hold?.(path, on, open, undefined, req.handle);
     return done;
   }
+  const r = entry.replacements;
+  const current = !!(mode & HOLD_CURRENT && mode & HOLD_RELOOKUP && !(mode & HOLD_CREATED));
+  const openIt = () => registerHold(entry, path, req, mode, current);
+  return current && r?.metadata ? r.metadata(path, openIt) : openIt();
+}
+
+async function registerHold(
+  entry: SyncFsTokenEntry,
+  path: string,
+  req: SyncFsRequest,
+  mode: number,
+  current: boolean
+) {
   for (;;) {
     const r = entry.replacements;
     await r?.settled(path);
@@ -599,14 +613,28 @@ async function holdOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest)
     await writing(entry, real ?? path, mode);
     if (mode & ACCESS_BITS) await entry.source?.open(path, real);
     const at = real ?? path;
-    const state = await lookupState(entry, path, real, req);
+    const { stat, bound, state } = await observedHold(entry, path, real, req, current);
     if (req.nofollow && !(await ownEntry(entry, path, at))) continue;
-    const [fid, dev] = await holdIds(entry, at, req.ino);
+    const [fid, dev] = await holdIds(entry, at, bound.ino);
     const changed = (p: string) => r?.missed(p) || r?.changedSince(p, gen) || r?.inFlight?.(p);
     if (!changed(path) && (at === path || !changed(at)))
-      return json(await heldOpen(entry, path, real, req, fid, dev, state));
+      return json(await heldOpen(entry, path, real, bound, fid, dev, state, stat));
     if (at !== path) await r?.landed?.(at);
   }
+}
+
+async function observedHold(
+  entry: SyncFsTokenEntry,
+  path: string,
+  real: string | undefined,
+  req: SyncFsRequest,
+  current: boolean
+): Promise<{ stat?: FsStat; bound: SyncFsRequest; state: LookupState }> {
+  if (!current) return { bound: req, state: await lookupState(entry, path, real, req) };
+  const stat = await entry.fs.stat(real ?? path);
+  if (!stat.isFile) throw syncError(stat.isDirectory ? 'EISDIR' : 'ENXIO', path);
+  if (stat.readonly && (req.mode ?? 0) & HOLD_WRITE) throw syncError('EROFS', path);
+  return { stat, bound: { ...req, ino: stat.ino }, state: 'same' };
 }
 
 async function heldOpen(
@@ -616,8 +644,11 @@ async function heldOpen(
   req: SyncFsRequest,
   fid: string | undefined,
   dev: number | undefined,
-  state: LookupState
-): Promise<number | { handle: number; real: string } | { relookup: true } | null> {
+  state: LookupState,
+  stat?: FsStat
+): Promise<
+  number | { handle: number; real: string; stat?: SyncFsStatJson } | { relookup: true } | null
+> {
   const mode = req.mode ?? 0;
   if (state === 'replaced' && mode & HOLD_RELOOKUP) return { relookup: true };
   if (state !== 'same') throw syncError('ENOENT', path);
@@ -625,6 +656,7 @@ async function heldOpen(
   const handle = entry.hold?.(path, true, true, real, undefined, req.ino, fid, access, dev);
   if (handle === undefined) return null;
   await entry.announceHold?.(real ?? path, fid, ((req.mode ?? 0) & HOLD_CREATED) !== 0);
+  if (stat) return { handle, real: real ?? path, stat: statJson(stat) };
   return real !== undefined && real !== path ? { handle, real } : handle;
 }
 

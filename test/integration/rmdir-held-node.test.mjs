@@ -206,50 +206,60 @@ for (const op of ['unlink', 'rename']) {
 }
 
 for (const reader of ['wasix-python', 'wasm-bash']) {
-  test(`a plain ${reader} open across atomic rename-over reads the replacement without ENOENT`, async (t) => {
-    const kernel = await createNodeKernel({ users: 'enforce' });
-    t.after(() => kernel.terminate());
-    await install(kernel, reader);
-    const path = '/tmp/current';
-    await kernel.writeFile(path, 'old');
-    await kernel.writeFile('/tmp/new', 'complete replacement');
-    await kernel.writeFile(
-      '/node_modules/replacer/package.json',
-      JSON.stringify({
-        name: 'replacer',
-        slicc: { commands: { replacer: { abi: 'js', module: 'main.mjs' } } },
-      })
-    );
-    await kernel.writeFile(
-      '/node_modules/replacer/main.mjs',
-      "export default async function main(ctx) { await ctx.fs.rename('/tmp/new', '/tmp/current'); return 0; }"
-    );
-    let holds = 0;
-    setTestSyscallHook(async ({ path: asked, request }) => {
-      if (asked !== path || request !== 'hold' || ++holds !== 2) return;
-      const result = await kernel.run(['replacer'], { cwd: '/' });
-      assert.equal(result.status, 0, result.stderr);
+  for (const continual of [false, true])
+    test(`a plain ${reader} open across ${continual ? 'continual replacement' : 'atomic rename-over'} reads the replacement without ENOENT`, async (t) => {
+      const kernel = await createNodeKernel({ users: 'enforce' });
+      t.after(() => kernel.terminate());
+      await install(kernel, reader);
+      const path = '/tmp/current';
+      await kernel.writeFile(path, 'old');
+      await kernel.writeFile('/tmp/new', 'complete replacement');
+      await kernel.writeFile(
+        '/node_modules/replacer/package.json',
+        JSON.stringify({
+          name: 'replacer',
+          slicc: { commands: { replacer: { abi: 'js', module: 'main.mjs' } } },
+        })
+      );
+      await kernel.writeFile(
+        '/node_modules/replacer/main.mjs',
+        "export default async function main(ctx) { await ctx.fs.rename('/tmp/new', '/tmp/current'); return 0; }"
+      );
+      let holds = 0,
+        moved = 0,
+        replacement = 'complete replacement';
+      setTestSyscallHook(async ({ path: asked, request }) => {
+        if (asked !== path || request !== 'hold' || ++holds === 1 || (!continual && moved)) return;
+        if (continual) {
+          assert.ok(moved < 20, 'open did not switch to a protected hold');
+          replacement = 'replacement-' + moved + 'x'.repeat(moved);
+          await kernel.writeFile('/tmp/new', replacement);
+        }
+        const result = await kernel.run(['replacer'], { cwd: '/' });
+        moved++;
+        assert.equal(result.status, 0, result.stderr);
+      });
+      t.after(() => setTestSyscallHook(undefined));
+      const argv =
+        reader === 'wasix-python'
+          ? [
+              'python3',
+              '-c',
+              "with open('/tmp/current') as held, open('/tmp/current') as current: print(held.read(), current.read(), sep='|', end='')",
+            ]
+          : [
+              'bash',
+              '-c',
+              'exec 3</tmp/current || exit; exec 4</tmp/current || exit; IFS= read -r -u3 old; IFS= read -r -u4 new; printf "%s|%s" "$old" "$new"',
+            ];
+      const result = await kernel.run(argv, { cwd: '/' });
+      assert.ok(holds >= 2, result.stderr);
+      if (continual) assert.ok(moved >= 17, `expected persistent replacement, saw ${moved}`);
+      assert.deepEqual(
+        [result.status, result.stdout, result.stderr],
+        [0, `old|${replacement}`, '']
+      );
     });
-    t.after(() => setTestSyscallHook(undefined));
-    const argv =
-      reader === 'wasix-python'
-        ? [
-            'python3',
-            '-c',
-            "with open('/tmp/current') as held, open('/tmp/current') as current: print(held.read(), current.read(), sep='|', end='')",
-          ]
-        : [
-            'bash',
-            '-c',
-            'exec 3</tmp/current || exit; exec 4</tmp/current || exit; IFS= read -r -u3 old; IFS= read -r -u4 new; printf "%s|%s" "$old" "$new"',
-          ];
-    const result = await kernel.run(argv, { cwd: '/' });
-    assert.ok(holds >= 2, result.stderr);
-    assert.deepEqual(
-      [result.status, result.stdout, result.stderr],
-      [0, 'old|complete replacement', '']
-    );
-  });
 }
 
 for (const reader of ['wasix-python', 'wasm-bash']) {

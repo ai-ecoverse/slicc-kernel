@@ -32,6 +32,7 @@ import {
   DEPARTED_PARENT,
   type DirectoryRoute,
   HOLD_CREATED,
+  HOLD_CURRENT,
   HOLD_READ,
   HOLD_RELOOKUP,
   HOLD_WRITE,
@@ -1257,10 +1258,19 @@ function takeHold(h: LiveHelpers, stream: LiveFsStream, created: boolean): void 
   const bridge = h.bridgeOf(node);
   const mode = want | (created && bridge.owners ? HOLD_CREATED : 0);
   const seen = s.stat && { gen: s.stat.gen, ...(s.stat.ino !== undefined && { ino: s.stat.ino }) };
-  const lookup = !created && opening.get(h.Fs)?.relookup ? HOLD_RELOOKUP : 0;
+  const attempt = opening.get(h.Fs);
+  const lookup =
+    !created && attempt?.relookup ? HOLD_RELOOKUP | (attempt.current ? HOLD_CURRENT : 0) : 0;
   let handle;
   try {
-    handle = bridge.hold?.(liveNodePath(node), true, true, undefined, mode | lookup, seen);
+    handle = bridge.hold?.(
+      liveNodePath(node),
+      true,
+      true,
+      undefined,
+      mode | lookup,
+      attempt?.nofollow ? { ...seen, nofollow: true } : seen
+    );
   } catch (err) {
     if (!(err instanceof ReplacedLookup)) throw toErrno(h.Fs, err);
     node.parent.live.listed?.delete(node.name);
@@ -1268,10 +1278,45 @@ function takeHold(h: LiveHelpers, stream: LiveFsStream, created: boolean): void 
     throw err;
   }
   if (handle === undefined) return;
+  const stat = attempt?.current ? bridge.openedStat?.(handle) : undefined;
+  if (stat) attachCurrent(h, stream, bridge, handle, stat, attempt?.truncate === true);
   stream.sliccHold = { handle, refs: 1 };
-  (s.handles ??= new Map()).set(handle, want);
-  s.handle ??= handle;
-  h.handled.add(node);
+  const live = stream.node.live;
+  (live.handles ??= new Map()).set(handle, want);
+  live.handle ??= handle;
+  h.handled.add(stream.node);
+}
+
+function attachCurrent(
+  h: LiveHelpers,
+  stream: LiveFsStream,
+  bridge: SyncFsPosixBridge,
+  handle: number,
+  stat: SyncFsBridgeStat,
+  truncate: boolean
+): void {
+  const { node } = stream;
+  try {
+    const pinned = bridge.pinned!(handle);
+    if (truncate) pinned.truncate!('/', 0);
+    if (inCache(h.Fs, node)) h.Fs.hashRemoveNode?.(node);
+    const fresh = h.makeNode(node.parent, node.name, truncate ? { ...stat, size: 0 } : stat);
+    fresh.live.maxFile = stat.maxFile;
+    if (stat.ranged && pinned.pread && pinned.pwrite && pinned.truncate) {
+      fresh.live.ranges = true;
+      const path = () => liveNodePath(fresh);
+      fresh.live.ranged = rangedFileOf(
+        bridge,
+        () => bridge.keptStat!(handle, true),
+        path,
+        heldRangedIo(fresh, path)
+      );
+    }
+    stream.node = fresh;
+  } catch (err) {
+    bridge.hold?.('/', false, true, handle);
+    throw toErrno(h.Fs, err);
+  }
 }
 
 function releaseHold(h: LiveHelpers, stream: LiveFsStream): void {
@@ -1355,10 +1400,9 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
           throw err;
         }
       }
-      const live = stream.node.live;
       try {
         takeHold(h, stream, created);
-        if (++live.openCount === 1) {
+        if (++stream.node.live.openCount === 1) {
           h.track(stream.node, true);
           h.linked.opening(stream.node, true);
         }
@@ -1467,7 +1511,17 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
   };
 }
 
-const opening = new WeakMap<LiveFsApi, { exclusive: boolean; relookup: boolean } | undefined>();
+const opening = new WeakMap<
+  LiveFsApi,
+  | {
+      exclusive: boolean;
+      relookup: boolean;
+      current: boolean;
+      truncate: boolean;
+      nofollow: boolean;
+    }
+  | undefined
+>();
 const O_EXCL = 0o200;
 
 function trackOpenFlags(Fs: LiveFsApi): void {
@@ -1480,12 +1534,13 @@ function trackOpenFlags(Fs: LiveFsApi): void {
     const exclusive =
       typeof flags === 'string' ? flags.includes('x') : (Number(flags) & O_EXCL) !== 0;
     const relookup = typeof path === 'string' && !exclusive && !!Fs.hashRemoveNode;
-    opening.set(Fs, { exclusive, relookup });
+    const truncate = typeof flags === 'string' ? flags.startsWith('w') : !!(Number(flags) & 0o1000);
+    const nofollow = !!(Number(flags) & O_NOFOLLOW);
     try {
-      return retryOpenLookup(() => open.apply(this, args));
-    } catch (err) {
-      if (err instanceof ReplacedLookup) throw toErrno(Fs, err);
-      throw err;
+      return retryOpenLookup((current) => {
+        opening.set(Fs, { exclusive, relookup, current, truncate, nofollow });
+        return open.apply(this, args);
+      });
     } finally {
       opening.set(Fs, previous);
     }
