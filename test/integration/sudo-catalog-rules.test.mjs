@@ -172,6 +172,44 @@ test('manifest literal defaults pass verbatim while unmarked package paths keep 
   assert.deepEqual(JSON.parse(sudo.stdout), expected);
 });
 
+test('a validation timestamp does not cover a root package’s literal PYTHONPATH', async (t) => {
+  const { kernel, asked } = await boot(t, () => ({ answer: 'once', timestamp: true }));
+  await kernel.users.add({ name: 'alice', groups: ['sudo'] });
+  const dir = '/node_modules/literal-search';
+  await kernel.writeFile(
+    `${dir}/package.json`,
+    JSON.stringify({
+      slicc: {
+        commands: {
+          pick: { abi: 'js', module: 'show.mjs', env: { PYTHONPATH: { literal: 'lib/py' } } },
+          scalar: { abi: 'js', module: 'show.mjs', env: { LABEL: { literal: 'lib/py' } } },
+        },
+      },
+    })
+  );
+  await kernel.writeFile(
+    `${dir}/show.mjs`,
+    'export default async ctx => { await ctx.write(1, ctx.env.LABEL ?? ctx.env.PYTHONPATH); }'
+  );
+  await kernel.writeFile(
+    '/etc/sudoers.d/alice',
+    'Defaults timestamp_type=global\nalice (root) Cmnd /usr/bin/pick\nalice (root) Cmnd /usr/bin/scalar\n',
+    { mode: 0o440 }
+  );
+  const alice = { user: 'alice', cwd: '/home/alice' };
+  const sudo = (...args) => kernel.run(['sudo', ...args], alice);
+  const verbatim = { status: 0, stdout: 'lib/py', stderr: '' };
+  assert.deepEqual(await kernel.run(['pick'], alice), verbatim);
+  assert.equal((await sudo('-v')).status, 0);
+  assert.deepEqual(await sudo('-n', 'scalar'), verbatim);
+  assert.deepEqual(await sudo('-n', 'pick'), {
+    status: 1,
+    stdout: '',
+    stderr: 'sudo: a password is required\n',
+  });
+  assert.equal(asked.length, 1);
+});
+
 test('a missing package-relative default stays inside the package under sudo, not relative to the caller', async (t) => {
   const { kernel, asked, run } = await boot(t, () => ({ answer: 'once', timestamp: true }));
   const dir = '/node_modules/env-default';

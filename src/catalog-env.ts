@@ -19,6 +19,7 @@ type Env = Readonly<Record<string, string>>;
 const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 const TEMP_DIR = /(?:^|_)(?:TMPDIR|TMP|TEMP)$/;
 const SEARCH_PATH = /(?:PATH|_DIRS)$|^(?:PERL5LIB|PERLLIB|RUBYLIB)$/;
+const OTHER_LIST = /^(?:ERL_LIBS|R_LIBS|KUBECONFIG|SSL_CERT_DIR|GIT_ALTERNATE_OBJECT_DIRECTORIES)$/;
 
 export function pathDefault(key: string, value: string): boolean {
   return SEARCH_PATH.test(key) || value.includes('/');
@@ -92,6 +93,7 @@ export async function planDefaults(
     if (typeof entry !== 'string' && 'literal' in entry) {
       env[key] = entry.literal;
       proof[key] = entry;
+      uncertain ||= SEARCH_PATH.test(key) || OTHER_LIST.test(key);
       continue;
     }
     if (typeof entry === 'string') {
