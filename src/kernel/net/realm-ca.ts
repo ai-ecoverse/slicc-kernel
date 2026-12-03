@@ -1,3 +1,4 @@
+import { openOrdinaryDb } from '../../fs/ordinary-db.ts';
 import { certificate, type DistinguishedName, ipv6, pem, randomSerial } from './x509.ts';
 export interface CaRecord {
   key: CryptoKey;
@@ -38,11 +39,8 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
 export function indexedDbCaStore(dbName = 'slicc-realm-ca'): CaStore {
   let db: Promise<IDBDatabase> | undefined;
   const open = () => {
-    db ??= new Promise((resolve, reject) => {
-      const req = indexedDB.open(dbName, 1);
-      req.onupgradeneeded = () => req.result.createObjectStore('ca');
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
+    db ??= openOrdinaryDb(indexedDB, dbName, (db) => {
+      db.createObjectStore('ca');
     });
     db.catch(() => {
       db = undefined;

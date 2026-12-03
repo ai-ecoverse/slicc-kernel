@@ -12,6 +12,24 @@ import {
 } from './client/dial-stream.ts';
 import { type LoopbackFetchOptions, loopbackFetch } from './client/loopback-fetch.ts';
 import { clipboardAnswerer } from './clipboard-relay.ts';
+import {
+  CUTOVER_PROTOCOL,
+  type CutoverV0,
+  checkCutover,
+  cutoverError,
+  cutoverHost,
+} from './cutover.ts';
+
+export {
+  CUTOVER_PROTOCOL,
+  type CutoverChoice,
+  type CutoverNotice,
+  type CutoverReason,
+  type CutoverScope,
+  type CutoverV0,
+  type ManagedWriterLease,
+} from './cutover.ts';
+
 import { devicesAnswerer } from './devices-relay.ts';
 import { embedderAnswerer } from './embedder-relay.ts';
 import { type FacadeOpen, serveFacadePort } from './facade/port.ts';
@@ -230,6 +248,7 @@ export interface NetworkOptions {
 }
 
 export interface KernelOptions {
+  cutover?: CutoverV0;
   root?: FileSystemDirectoryHandle;
   modules?: string;
   commands?: { append?: readonly string[] };
@@ -729,6 +748,7 @@ function checkOptions(options: KernelOptions): CdpLeaseOptions | undefined {
   facadesInit(options.facades);
   sealedHooks(options.sealed);
   const lease = checkedLease(options, 'browser');
+  if (options.cutover !== undefined) checkCutover(options.cutover, !!lease);
   if (lease && (options.metadata !== false || options.media !== false || options.ca !== false)) {
     throw new TypeError(
       'a browser lease-only kernel requires metadata:false, media:false, ca:false'
@@ -891,6 +911,8 @@ async function bootWorker(
   worker: Worker,
   fail: (err: Error) => void
 ) {
+  if (options.cutover !== undefined)
+    return bootCutover(options, options.cutover, worker, call, fail);
   try {
     const init = await initCall(options, options.network?.transport);
     const initialized = await call({
@@ -903,6 +925,42 @@ async function bootWorker(
     fail(err instanceof Error ? err : new Error('kernel initialization failed'));
     worker.terminate();
     throw err;
+  }
+}
+
+async function bootCutover(
+  options: KernelOptions,
+  hooks: CutoverV0,
+  worker: Worker,
+  call: (req: KernelCall) => Promise<unknown>,
+  fail: (err: Error) => void
+): Promise<never> {
+  const host = cutoverHost(hooks, 1, (m) => worker.postMessage(m));
+  const listen = ({ data }: MessageEvent) => {
+    if (data?.cutoverAsk) void host.answer(data.cutoverAsk);
+  };
+  worker.addEventListener('message', listen);
+  const run = async () => {
+    const fields = options.root ? rootField(await portable(options.root)) : {};
+    if (hooks.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    await call({
+      op: 'cutover-init',
+      protocol: CUTOVER_PROTOCOL,
+      ...fields,
+      ...(options.metadata !== undefined && { metadata: options.metadata }),
+    });
+    throw new Error('Unexpected cutover initialization success');
+  };
+  try {
+    return await Promise.race([host.cancelled, run()]);
+  } catch (err) {
+    const e = cutoverError(err);
+    fail(e);
+    throw e;
+  } finally {
+    worker.removeEventListener('message', listen);
+    worker.terminate();
+    await host.close();
   }
 }
 

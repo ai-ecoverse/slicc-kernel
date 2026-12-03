@@ -4,6 +4,8 @@ import type { CdpHook } from './cdp/types.ts';
 import { type LockManagerLike, locksOf } from './client/protocol.ts';
 import { type ServedClient, serveClient } from './client/serve-client.ts';
 import { type ClipboardReply, clipboardAsker } from './clipboard-relay.ts';
+import { CUTOVER_PROTOCOL, type CutoverRequest, cutoverWorker } from './cutover.ts';
+import { fixtureWriterVeto } from './cutover-veto.ts';
 import { devicesAsker, devicesReplyOf } from './devices-relay.ts';
 import { embedderAsker, embedderReplyOf } from './embedder-relay.ts';
 import { portFacadeHook } from './facade/port.ts';
@@ -184,6 +186,7 @@ export type KernelRequest =
   | { id: number; op: 'sealed-placeholders'; list: readonly string[] }
   | AttestRequest
   | InitRequest
+  | CutoverRequest
   | RunRequest
   | OpenTerminalRequest
   | SudoRunKernelRequest
@@ -727,11 +730,11 @@ class LeaseWorker {
     return memoryLauncher(deps, port, req, this.memory.root);
   }
   async command(
-    req: KernelRequest,
+    req: Exclude<KernelRequest, CutoverRequest>,
     ready: () => Promise<Launcher>,
     clients: Set<ServedClient>,
     next: (
-      req: Exclude<KernelRequest, { op: 'lease-cli-install' | 'lease-memory-end' }>
+      req: Exclude<KernelRequest, CutoverRequest | { op: 'lease-cli-install' | 'lease-memory-end' }>
     ) => Promise<unknown>
   ) {
     if (this.disposed) throw fsError('EPERM', 'lease job ended');
@@ -781,6 +784,57 @@ export function grantAsker(port: KernelPort): {
   };
 }
 
+function cutoverStartup(port: KernelPort, deps: ServeDeps, initialized: () => boolean) {
+  const cutover = cutoverWorker((m) => port.postMessage(m));
+  let cutoverOnly = false;
+  async function cutoverInit(req: CutoverRequest) {
+    const reused = cutoverOnly || initialized();
+    cutoverOnly = true;
+    if (reused || req.protocol !== CUTOVER_PROTOCOL)
+      throw fsError('ECUTOVERUNAVAILABLE', 'Incompatible cutover startup');
+    const top = await deps.storage(),
+      physical = req.root ?? (req.rootPath ? await directoryAt(top, req.rootPath) : top),
+      path = await top.resolve(physical);
+    if (
+      !path ||
+      typeof req.metadata !== 'string' ||
+      !req.metadata.startsWith('cutover-fixture-') ||
+      path.length !== 1 ||
+      path[0] !== req.metadata
+    )
+      throw fsError('ECUTOVERUNAVAILABLE', 'Unknown or non-fixture root; no storage opened');
+    try {
+      const metadata = req.metadata;
+      return await cutover.run(
+        req.id,
+        { key: JSON.stringify([metadata, path]), label: metadata },
+        () =>
+          fixtureWriterVeto(
+            metadata,
+            async () => {
+              const now = await top.resolve(physical);
+              return now?.length === 1 && now[0] === metadata;
+            },
+            globalThis.navigator?.locks
+          )
+      );
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError')
+        throw fsError('ECUTOVERABORTED', 'Cancelled before commit');
+      throw err;
+    }
+  }
+  return {
+    reply: cutover.reply,
+    dispatch(req: KernelRequest): Promise<never> | undefined {
+      if (req.op === 'cutover-init') return cutoverInit(req);
+      if (cutoverOnly)
+        return Promise.reject(fsError('ECUTOVERUNAVAILABLE', 'Cutover worker cannot serve'));
+      return undefined;
+    },
+  };
+}
+
 export function serveKernel(port: KernelPort, deps: ServeDeps): void {
   let launcher: Promise<Launcher> | undefined;
   const leaseWorker = new LeaseWorker();
@@ -789,6 +843,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
   const reply = (id: number, body: object, transfer?: Transferable[]) =>
     port.postMessage({ id, ...body }, transfer);
   const clients = new Set<ServedClient>();
+  const cutover = cutoverStartup(port, deps, () => launcher !== undefined);
   const sealed = sealedAsker(port);
   const clipboard = clipboardAsker(port);
   const requests = embedderAsker(port);
@@ -871,7 +926,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
   const attestOp = attestOps(port);
 
   async function handle(
-    req: Exclude<KernelRequest, { op: 'lease-cli-install' | 'lease-memory-end' }>
+    req: Exclude<KernelRequest, CutoverRequest | { op: 'lease-cli-install' | 'lease-memory-end' }>
   ): Promise<unknown> {
     if (req.op === 'init') return init(req);
     if (isAttestRequest(req)) return attestOp(await ready(), req);
@@ -899,6 +954,10 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
   const { mountPolicy, allowed } = policyAsker(port);
 
   port.addEventListener('message', (event) => {
+    if (event.data?.cutoverReply) {
+      cutover.reply(event.data.cutoverReply);
+      return;
+    }
     const sealedReply = (event.data as { sealedReply?: SealedReply }).sealedReply;
     if (sealedReply) return sealed.answer(sealedReply);
     const clipboardReply = (event.data as { clipboardReply?: ClipboardReply }).clipboardReply;
@@ -911,7 +970,10 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
     if (allowed(event.data)) return;
     if (answered(event.data, remote, uplink, approvals)) return;
     const req = event.data as KernelRequest;
-    leaseWorker.command(req, ready, clients, handle).then(
+    (
+      cutover.dispatch(req) ??
+      leaseWorker.command(req as Exclude<KernelRequest, CutoverRequest>, ready, clients, handle)
+    ).then(
       (result) => reply(req.id, { result }, transferOf(req, result)),
       (err) => reply(req.id, failure(err))
     );

@@ -1,3 +1,4 @@
+import { openOrdinaryDb } from '../fs/ordinary-db.ts';
 import { directoryAt, portable } from '../fs/portable.ts';
 import type { MediumHandle } from './fsa.ts';
 
@@ -33,27 +34,25 @@ async function stored(kept: unknown, top: Top): Promise<MediumHandle | undefined
   return directoryAt(await top(), path).catch(() => undefined);
 }
 
-export function openMedia(
+export async function openMedia(
   name: string,
   factory: IDBFactory,
   top: Top = privateTop
 ): Promise<MediaStore> {
-  const request = factory.open(name, 1);
-  request.onupgradeneeded = () => request.result.createObjectStore(MEDIA_STORE);
-  return settle(request, () => {
-    const db = request.result;
-    const store = (mode: IDBTransactionMode) =>
-      db.transaction(MEDIA_STORE, mode).objectStore(MEDIA_STORE);
-    return {
-      get: async (id) => {
-        const got = store('readonly').get(id);
-        return stored(await settle(got, () => got.result), top);
-      },
-      put: async (id, handle) => {
-        const at = await portable(handle, top);
-        const kept = 'path' in at ? at : handle;
-        await settle(store('readwrite').put(kept, id), () => undefined);
-      },
-    } satisfies MediaStore;
+  const db = await openOrdinaryDb(factory, name, (db) => {
+    db.createObjectStore(MEDIA_STORE);
   });
+  const store = (mode: IDBTransactionMode) =>
+    db.transaction(MEDIA_STORE, mode).objectStore(MEDIA_STORE);
+  return {
+    get: async (id) => {
+      const got = store('readonly').get(id);
+      return stored(await settle(got, () => got.result), top);
+    },
+    put: async (id, handle) => {
+      const at = await portable(handle, top);
+      const kept = 'path' in at ? at : handle;
+      await settle(store('readwrite').put(kept, id), () => undefined);
+    },
+  } satisfies MediaStore;
 }
