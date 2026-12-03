@@ -1851,6 +1851,62 @@ After `npm run build`, `node --import fake-indexeddb/auto tools/big-file.mjs [by
 
 `node tools/on-base.mjs [--base <ref>] [--head <ref>] [--name <pattern>] <test file>...` runs Node test files on the base, as the review does for a fix. It unpacks the merge base with `origin/main` (or `--base`) into a temporary directory, adds every file under `test/` that the working tree (or `--head`) changed, builds it, runs the files there one at a time and lists which tests fail and which pass. It ends with `on-base: PASS` when at least one test fails on base, and with `on-base: FAIL` and exit 1 when none does. A file that can't load on base doesn't count, and a file that drives Chrome (it imports `./chrome.mjs` or `@ai-ecoverse/slicc-shared-web/harness`) is refused with exit 2: those rows run on CI. It reuses `node_modules` when the base has the same `package-lock.json`, and runs `npm ci` in the base otherwise.
 
+### Models
+
+TLA+ models of the kernel's concurrent protocols, checked with
+[everystate](https://github.com/mattzcarey/everystate) (a devDependency, no Java), in `docs/models/`. Tests check the
+orders of steps someone thought to write; a model checks every order of the steps of a small,
+bounded case, which is where leader hand-overs, signals and messages in flight between tabs go
+wrong. A pass covers the model at its bounds, not the code: what keeps the two together is below.
+
+```sh
+npm run models                    # every model; test/integration/models.test.mjs runs them too
+npm run models -- LockService     # one
+npm run models -- --list          # what there is
+cd docs/models && npx everystate -config LockServiceBrokenMirror.cfg LockService.tla   # a trace
+```
+
+#### What a model has
+
+- **`Foo.tla`**, the model, its header saying what each action stands for in the code (one action
+  per step that can interleave with others: a channel message, a Web Lock grant, a signal, an
+  `await`) and the promises it checks.
+- **A `Code:` block** in that header: each file and top-level function (or `Class.method`) the
+  model stands for, with a fingerprint of its tokens once its TypeScript types are stripped
+  (comments, types and layout do not count). The test fails when one of them changes: compare the
+  model with the code, change the model where they differ, then `npm run models -- --stamp Foo`.
+  Stamping without comparing defeats the check.
+- **`Foo.cfg`**, the configuration that must hold: the bounds and the properties. It is checked
+  on every pull request with `-workers auto`, and fails after `LIMIT_MS` (`test/integration/models.mjs`).
+  Bigger bounds are for `npx everystate -workers auto` by hand.
+- **`FooBroken*.cfg`**, at least one: the model with a guard of the code taken away (a constant
+  that switches it off), which must break a promise. A model that never failed proves nothing.
+
+#### How to write one
+
+Follow the skill that comes with everystate: `node_modules/everystate/skills/formal-verification/SKILL.md`.
+For the kernel:
+
+- Model what the code does, statement by statement, not what its comment says. Include the
+  failures a browser has: a tab that closes at any point (its Web Locks pass on, its messages in
+  flight are still delivered), a signal at any `await`, a BroadcastChannel message that arrives
+  after a later one from another tab.
+- Say what timing the model assumes, and model it where it matters (LockService's `Timing`).
+- A violation on the code as it is is a bug to fix, with a test of `test/integration` that drives
+  the trace against the real code and fails before the fix. Never weaken a property to get a pass.
+
+#### LockService
+
+`flock(2)` across kernels on one root: `LockService` in `src/kernel/lock-service.ts` over
+`FlockTable` in `src/kernel/locks.ts`. Each Broken configuration is the code without one fix:
+
+| configuration | breaks | the trace |
+| --- | --- | --- |
+| `BrokenCancel` | `Agree` | A signal reaches a follower blocked in `flock()` after the leader granted its `fwait` but before the reply arrives. `ask()` rejects with `EINTR` and posts `cancel`, which the leader, no longer waiting on that id, ignores. The leader keeps the lock for a process told it has none, until the file is closed. |
+| `BrokenLeadSignals` | `Interruptible` | A follower blocked in `flock()` becomes leader. `lead()` clears `pending` and serves the ask without its id, so `FlockTable.wait` gets a signal that never aborts, and `ask()`'s abort listener finds nothing to cancel. The `flock()` ignores the signal, waits for the lock and takes it. |
+| `BrokenMirror` | `Agree` | A follower holding `LOCK_SH` fails a `LOCK_EX \| LOCK_NB`. The leader's `FlockTable.set` dropped the shared lock, as Linux does; `flockSet` updates the mirror only `if (ok)`. When the leader goes, `reassert` hands the phantom lock to the next leader, and the file stays locked for nobody. |
+| `BrokenTiming` | `Agree` | The assumption that a kernel has read what was posted before the leader's tab closed by the time the Web Lock passes to it. Without it the model finds races that need a channel message to be slower than the Web Lock's hand-over. |
+
 ### CI and releases
 
 `.github/workflows/ci.yml` is the whole CI and release: one caller of [slicc-shared-web's pipeline](https://github.com/ai-ecoverse/slicc-shared-web#pipeline), pinned to the release of the `@ai-ecoverse/slicc-shared-web` devDependency, so the workflow and the harness the tests use move together. `test/integration/workflows.test.mjs` holds it to that.
