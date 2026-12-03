@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { ROOT, userCred } from '../../src/kernel/cred.ts';
+import { FdTable } from '../../src/kernel/fd-table.ts';
 import { Launcher } from '../../src/launcher.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 import { messageWasm } from './cf/message-wasm.mjs';
@@ -49,20 +50,38 @@ test('an exec planner without a caller pid checks a proc root against its actual
   await assert.rejects(l.execFile(path, '/', guard(cred)), { code: 'EACCES' });
 });
 
-test('exec planning uses the target credentials of a sudo grant, not the visible caller entry (#2276)', async (t) => {
-  const { l } = setup(t, 'enforce');
+test('a granted command is a separate proc viewer, whether its credentials match, raise or drop the caller’s effective IDs (#2276, #2292)', async (t) => {
+  const { l, fs } = setup(t, 'enforce');
+  await fs.writeFile('/tool.wasm', messageWasm('ran').head);
+  await fs.chmod('/tool.wasm', 0o755);
   const id = await l.heldRoot();
-  const caller = userCred(23, 24);
-  const target = { pid: 82, tid: 82, cred: ROOT, root: { id }, dumpable: false };
-  let processCred = caller;
-  t.mock.method(l, 'list', () => [{ ...target, pid: 81, tid: 81, cred: processCred }, target]);
-  const exec = (as, pid = 82) =>
-    l.execFile(`/proc/${pid}/root/tool.wasm`, '/', l.execGuard(as, 81), 81);
-  assert.equal((await exec(ROOT)).file, '/tool.wasm');
-  assert.equal((await exec(caller, 81)).file, '/tool.wasm');
-  processCred = ROOT;
-  await assert.rejects(exec(caller), { code: 'EACCES' });
-  await assert.rejects(exec(caller, 81), { code: 'EACCES' });
+  const alice = userCred(23, 24);
+  let caller = { ...alice, suid: 0 };
+  const other = { pid: 82, tid: 82, cred: ROOT, root: { id }, dumpable: false };
+  t.mock.method(l, 'list', () => [{ ...other, pid: 81, tid: 81, cred: caller }, other]);
+  l.processRoots.set(81, id);
+  const start = t.mock.method(l, 'start', (req) => ({
+    pid: req.pid,
+    exited: Promise.resolve(0),
+    onState() {},
+  }));
+  const spawn = (cred, pid) => {
+    const file = `/proc/${pid}/root/tool.wasm`;
+    return l.spawner(81, assert.fail)({ file, argv: [file], cwd: '/', env: {} }, new FdTable(), {
+      cred,
+      caller,
+    });
+  };
+  assert.equal(
+    (await l.execFile('/proc/81/root/tool.wasm', '/', l.execGuard(caller, 81), 81)).file,
+    '/tool.wasm'
+  );
+  await spawn(ROOT, 82);
+  await assert.rejects(spawn(alice, 81), { code: 'EACCES' });
+  caller = ROOT;
+  await assert.rejects(spawn(alice, 81), { code: 'EACCES' });
+  await assert.rejects(spawn(alice, 82), { code: 'EACCES' });
+  assert.equal(start.mock.callCount(), 1);
 });
 
 test('loss and re-grant of the same FSA folder preserve device and directory identity', async (t) => {

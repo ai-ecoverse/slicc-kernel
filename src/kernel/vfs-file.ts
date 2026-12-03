@@ -2,6 +2,7 @@ import { copyByBytes } from '../fs/copy.ts';
 import { type DetachedInode, detachedInode, reopenError } from '../fs/detached-inode.ts';
 import { AsyncRangedFile, type AsyncRangedIo } from '../fs/ranged.ts';
 import {
+  type CheckedParent,
   fsError,
   type KernelFs,
   mayLink,
@@ -639,14 +640,15 @@ export class VfsNodes implements UnlinkHolder {
     return walk();
   }
 
-  createExclusive(path: string, owner?: NewOwner): Promise<void> {
+  createExclusive(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
     return this.onEntry(path, async () => {
       const node = this.byPath.get(path);
       const held = node ? await node.serial(async () => node.holds()) : false;
       if (held) throw fsError('EEXIST', path);
       const exclusive = (this.fs as Partial<Pick<KernelFs, 'createExclusive'>>).createExclusive;
-      if (exclusive) return exclusive.call(this.fs, path, owner);
+      if (exclusive) return exclusive.call(this.fs, path, owner, into);
       if (await present(this.fs, path)) throw fsError('EEXIST', path);
+      if (into) throw fsError('ENOTSUP', path);
       await this.fs.writeFile(path, new Uint8Array(0), owner);
     });
   }
@@ -1177,8 +1179,10 @@ export function keepingOpen(
         if (held.path !== at) changed(held.path);
       });
     },
-    createExclusive: async (path, owner) =>
-      nodes.createExclusive(await nodes.entryKey(fs.resolvePath('/', path)), owner),
+    createExclusive: async (path, owner, into) => {
+      const at = fs.resolvePath('/', path);
+      return nodes.createExclusive(into ? at : await nodes.entryKey(at), owner, into);
+    },
     symlink: (target, path, owner) =>
       nodes.onEntry(fs.resolvePath('/', path), () => fs.symlink(target, path, owner)),
     links: (path) => mayLink(fs, path),

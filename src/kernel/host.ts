@@ -53,7 +53,7 @@ import { type Admission, JsThreads, jsThreadCap } from './js-threads.ts';
 import type { KernelLocks } from './lock-service.ts';
 import type { HttpHandles } from './net/http-syscalls.ts';
 import type { Resolver } from './net/resolver.ts';
-import type { BinfmtLine, MountLine, ProcessListing } from './proc-info.ts';
+import type { BinfmtLine, MountLine } from './proc-info.ts';
 import {
   isWasmSyscall,
   type StateListener,
@@ -155,7 +155,8 @@ export interface SpawnWasmOptions {
   shownPid?: number;
   kill?: (pid: number, sig: number, info?: SigInfo) => boolean | Promise<boolean>;
   writesBack?: (pid: number) => boolean;
-  processes?: (viewer: Cred) => ProcessListing;
+  processes?: WasmProcessOptions['processes'];
+  reservePid?: () => number;
   sudo?: WasmProcessOptions['sudo'];
   visudo?: WasmProcessOptions['visudo'];
   crontab?: WasmProcessOptions['crontab'];
@@ -380,7 +381,9 @@ function processCall(
       ? setup.serve(req, signal)
       : Promise.resolve({ ok: false, errno: 'ENOSYS', message: 'not a WASI worker' });
   }
-  return isWasmSyscall(req) ? process.syscall(req, signal, block) : dispatchSyncFs(req);
+  return isWasmSyscall(req)
+    ? process.syscall(req, signal, block)
+    : dispatchSyncFs(req, undefined, signal);
 }
 
 function workerCalls(
@@ -395,7 +398,7 @@ function workerCalls(
     abi === 'wasi'
       ? new SpawnLane(
           (attrs, cwd) => process.spawnFrame(attrs, cwd),
-          (req, cred) => dispatchSyncFs({ ...req, token }, cred)
+          (req, cred, signal) => dispatchSyncFs({ ...req, token }, cred, signal)
         )
       : undefined;
   return {
@@ -552,7 +555,7 @@ function holdingToken(
 ): string {
   return mintSyncFsToken({
     ...(opts.owners ? caller : { umask: caller.umask }),
-    directoryPath: (fd, id) => process.directoryPath(fd, id),
+    directoryPath: (fd, id, signal) => process.directoryPath(fd, id, signal),
     ...(opts.dac ? { dac: opts.dac, pid: opts.pid, created: caller.created } : {}),
     ...(opts.links !== undefined ? { links: opts.links } : {}),
     ...(opts.fresh ? { fresh: (path: string) => opts.fresh?.(path, caller.umask()) } : {}),
@@ -639,6 +642,7 @@ export function processOptions(
     kill: opts.kill,
     ...(opts.writesBack ? { writesBack: opts.writesBack } : {}),
     processes: opts.processes,
+    reservePid: opts.reservePid,
     ...(opts.sudo ? { sudo: opts.sudo } : {}),
     ...(opts.visudo ? { visudo: opts.visudo } : {}),
     ...(opts.crontab ? { crontab: opts.crontab } : {}),

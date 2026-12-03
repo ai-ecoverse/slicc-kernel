@@ -21,7 +21,7 @@ export type SpawnStep =
   | WasmSyscall
   | Omit<SyncFsRequest, 'token'>
   | SpawnSetupCall
-  | { op: 'spawn-directory'; next?: SpawnDirectory };
+  | { op: 'spawn-directory'; next?: SpawnDirectory; live?: true };
 export type SpawnSetupCall =
   | { op: 'spawn-enter'; attrs: SpawnAttributes; cwd: string }
   | { op: 'spawn-step'; step: SpawnStep }
@@ -44,8 +44,9 @@ export function childGroup(
 }
 
 export interface SpawnFrame {
+  pid: number;
   child: WasmProcess;
-  directory(next?: SpawnDirectory): Promise<string>;
+  directory(next?: SpawnDirectory, live?: boolean): Promise<string>;
   close(): Promise<void>;
   launch(
     req: Extract<WasmSyscall, { op: 'proc-spawn' }>,
@@ -53,7 +54,11 @@ export interface SpawnFrame {
   ): Promise<SyncFsResult>;
 }
 
-type Lookup = (req: Omit<SyncFsRequest, 'token'>, cred: Cred) => Promise<SyncFsResult>;
+type Lookup = (
+  req: Omit<SyncFsRequest, 'token'>,
+  cred: Cred,
+  cancelled?: AbortSignal
+) => Promise<SyncFsResult>;
 
 export class SpawnLane {
   private frame: SpawnFrame | undefined;
@@ -80,6 +85,7 @@ export class SpawnLane {
         if (this.frame || this.pending !== undefined) throw new KernelError('EBUSY');
         this.frame = this.enter(req.attrs, req.cwd);
         this.launched = false;
+        return { ok: true, kind: 'json', json: this.frame.pid };
       } else if (req.op === 'spawn-step') {
         if (!this.frame) throw new KernelError('EINVAL');
         if (this.pending !== undefined) throw new KernelError('EBUSY');
@@ -104,7 +110,7 @@ export class SpawnLane {
     const { child } = frame;
     switch (req.op) {
       case 'spawn-directory':
-        return { ok: true, kind: 'json', json: await frame.directory(req.next) };
+        return { ok: true, kind: 'json', json: await frame.directory(req.next, req.live) };
       case 'proc-spawn': {
         if (this.launched || req.exec || req.deathSignal !== undefined)
           throw new KernelError('EINVAL');
@@ -170,7 +176,7 @@ export class SpawnLane {
       case 'access':
       case 'readlink':
       case 'exists':
-        return this.lookup(req, child.cred);
+        return this.lookup(req, child.cred, signal);
       default:
         throw new KernelError('ENOTSUP');
     }

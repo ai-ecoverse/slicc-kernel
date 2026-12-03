@@ -2,9 +2,9 @@ import { type FilesystemHandlers, fsError } from './driver.ts';
 import type { DriverAttr, DriverStatfs } from './protocol.ts';
 
 export type MediumHandlers = Required<
-  Omit<FilesystemHandlers, 'mount' | 'statfs' | 'link' | 'mkfifo'>
+  Omit<FilesystemHandlers, 'mount' | 'statfs' | 'link' | 'mkfifo' | 'createChecked'>
 > &
-  Pick<FilesystemHandlers, 'statfs'>;
+  Pick<FilesystemHandlers, 'statfs' | 'createChecked'>;
 
 export interface MediumSlot<K> {
   readonly handlers: FilesystemHandlers;
@@ -43,6 +43,10 @@ export function mediumSlot<K>(
   const getattr = wrap((h) => h.getattr);
   const readdir = wrap((h) => h.readdir);
   const statfs = wrap((h) => async () => (await h.statfs?.()) ?? null);
+  const createChecked = wrap((h) => {
+    if (!h.createChecked) throw fsError('ENOTSUP');
+    return h.createChecked;
+  });
   return {
     handlers: {
       getattr: (path) => (current || path !== '/' ? getattr(path) : Promise.resolve(EMPTY_ROOT)),
@@ -51,6 +55,7 @@ export function mediumSlot<K>(
       read: wrap((h) => h.read),
       write: wrap((h) => h.write),
       release: wrap((h) => h.release),
+      createChecked,
       mkdir: wrap((h) => h.mkdir),
       rmdir: wrap((h) => h.rmdir),
       unlink: wrap((h) => h.unlink),

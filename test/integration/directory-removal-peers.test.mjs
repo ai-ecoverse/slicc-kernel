@@ -1,30 +1,44 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { MemoryMeta } from '../../src/fs/meta.ts';
+import 'fake-indexeddb/auto';
+import { IDBFactory } from 'fake-indexeddb';
+import { MemoryMeta, openMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
+import { FdTable } from '../../src/kernel/fd-table.ts';
+import { WasmProcess } from '../../src/kernel/process.ts';
 import { Launcher } from '../../src/launcher.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
+import { DEPARTED_PARENT } from '../../src/realm/sync-fs-wire.ts';
 
-async function peers(t, options = { locks: null }) {
+async function peers(t, options = { locks: null }, indexed = false) {
   const name = crypto.randomUUID();
   const channel = new BroadcastChannel(name);
   t.after(() => channel.close());
   const root = memoryRoot();
-  const meta = new MemoryMeta();
-  const open = () => new OpfsFs(root, meta, name, options);
-  const fs = open(),
-    other = open();
-  const ready = Promise.withResolvers();
-  fs.peers().watch((crowded) => {
-    if (crowded)
-      void fs
-        .peers()
-        .joined()
-        .then((joined) => {
-          if (joined) ready.resolve();
-        });
-  });
-  await ready.promise;
+  const factory = indexed && new IDBFactory();
+  const meta = factory ? await openMeta(name, factory) : new MemoryMeta();
+  const visible = factory ? await openMeta(name, factory) : meta;
+  const fs = new OpfsFs(root, meta, name, options);
+  const other = new OpfsFs(root, visible, name, options);
+  if (factory)
+    t.after(async () => {
+      await Promise.all([fs.flushing.dir, other.flushing.dir]);
+      meta.close();
+      visible.close();
+    });
+  await Promise.all(
+    [fs, other].map((side) => {
+      const ready = Promise.withResolvers();
+      const peers = side.peers();
+      peers.watch((crowded) => {
+        if (crowded)
+          void peers.joined().then((joined) => {
+            if (joined) ready.resolve();
+          });
+      });
+      return ready.promise;
+    })
+  );
   return { root, meta, fs, other };
 }
 
@@ -38,6 +52,28 @@ function nextChange(fs, match) {
   });
   return gate.promise;
 }
+
+test('peer directory watches receive the created names, not just their timestamp changes', {
+  timeout: 10000,
+}, async (t) => {
+  const { fs, other } = await peers(t);
+  await fs.mkdir('/watched');
+  const names = [];
+  const off = other.remoteChanges((c) => {
+    if (!c.content) names.push(...c.paths.filter((p) => p.startsWith('/watched/')));
+  });
+  const end = nextChange(other, (c) => c.removed?.directoryPath === '/end');
+  try {
+    await fs.createExclusive('/watched/file');
+    await fs.mkdir('/watched/dir');
+    await fs.mkdir('/end');
+    await fs.rm('/end');
+    await end;
+  } finally {
+    off();
+  }
+  assert.deepEqual(names, ['/watched/file', '/watched/dir']);
+});
 
 test('one recursive remove snapshots only directories held by a peer, without listing the tree', {
   timeout: 10000,
@@ -76,6 +112,107 @@ test('one recursive remove snapshots only directories held by a peer, without li
   const second = nextChange(other, (c) => c.removed?.directoryPath === '/tree');
   await fs.rm('/tree', { recursive: true });
   assert.deepEqual((await second).descendants, []);
+});
+
+async function delayedParent(t) {
+  const { fs, other } = await peers(t, { locks: null }, true);
+  const removed = nextChange(other, (c) => c.removed?.directoryPath === '/p/d');
+  const pending = Promise.withResolvers();
+  const subscribe = other.remoteChanges.bind(other);
+  t.mock.method(other, 'remoteChanges', (listener) =>
+    subscribe((change) => {
+      if (change.moved?.from === '/p') pending.resolve(() => listener(change));
+      else listener(change);
+    })
+  );
+  const peer = new Launcher({ fs: other, users: 'off', createWorker: assert.fail });
+  t.after(() => peer.unmountAll());
+  await fs.mkdir('/p/d', { recursive: true });
+  const table = peer.cwds,
+    slot = await table.hold('/p/d');
+  const original = await other.lstat('/p');
+  await fs.rm('/p/d');
+  const notice = await removed;
+  assert.equal(notice.parentId, '0:' + original.ino);
+  await fs.rename('/p', '/real');
+  const deliver = await pending.promise;
+  await fs.mkdir('/p');
+  other.refresh(['/p', '/real']);
+  const wrong = await other.lstat('/p');
+  assert.equal((await other.lstat('/real')).ino, original.ino);
+  assert.notEqual(wrong.ino, original.ino);
+  return { table, slot, other, deliver, wrong, peer };
+}
+
+for (const op of ['cwd-parent', 'cwd-chdir']) {
+  for (const cancel of [false, true]) {
+    test(`a ${op} peer rename wait ${cancel ? 'is interruptible' : 'times out without a notice'} (#2317)`, {
+      timeout: 10000,
+    }, async (t) => {
+      const { peer, other, table, slot, deliver } = await delayedParent(t);
+      const pid = 17;
+      peer.cwdSlots.set(pid, slot);
+      const proc = new WasmProcess(pid, new FdTable(), { fs: other, ...peer.heldFor(pid, slot) });
+      const abort = new AbortController();
+      const blocked = t.mock.fn(() => {
+        if (cancel) queueMicrotask(() => abort.abort());
+      });
+      const request = op === 'cwd-parent' ? { op } : { op, path: '..', fd: DEPARTED_PARENT };
+      try {
+        const reply = await proc.syscall(request, abort.signal, blocked);
+        assert.equal(reply.errno, cancel ? 'EINTR' : 'ENOENT');
+        assert.equal(blocked.mock.callCount(), 1);
+        assert.equal(table.stateOf(slot).dead, true);
+        assert.equal(peer.cwdSlots.get(pid), slot);
+        deliver();
+        const later = await proc.syscall({ op: 'cwd-parent' });
+        assert.equal(later.json.root, '/real');
+      } finally {
+        table.release(slot);
+      }
+    });
+  }
+}
+
+test('a held parent lookup waits for a delayed peer rename notice instead of entering the replacement (#2288)', {
+  timeout: 10000,
+}, async (t) => {
+  const { other, table, slot, deliver, wrong } = await delayedParent(t);
+  const checked = Promise.withResolvers();
+  const lookup = async (path) => {
+    const st = await other.lstat(path);
+    if (path === '/p') {
+      assert.equal(st.ino, wrong.ino);
+      checked.resolve();
+    }
+    return st;
+  };
+  const run = table.enterParent(
+    () => slot,
+    lookup,
+    () => {},
+    (next, path) => {
+      try {
+        return { path, ino: table.location(next).ino };
+      } finally {
+        table.release(next);
+      }
+    }
+  );
+  const outcome = run.then(
+    (value) => ({ value }),
+    (error) => ({ error: error.code })
+  );
+  try {
+    await Promise.race([checked.promise, outcome]);
+    await new Promise((resolve) => setImmediate(resolve));
+    deliver();
+    assert.deepEqual(await outcome, {
+      value: { path: '/real', ino: '0:' + (await other.lstat('/real')).ino },
+    });
+  } finally {
+    table.release(slot);
+  }
 });
 
 test('racing mkdir -p calls cannot restamp the directory seen by the first holder', {

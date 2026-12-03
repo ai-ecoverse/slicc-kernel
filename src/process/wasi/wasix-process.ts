@@ -2,6 +2,7 @@ import { longParent, overName, PATH_MAX } from '../../fs/limits.ts';
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
 import type { FdInfo } from '../../kernel/process.ts';
 import type { SpawnAttributes, SpawnDirectory } from '../../kernel/spawn-setup.ts';
+import { descriptorPath } from '../fd-path.ts';
 import { FDFLAGS, OFLAGS, RIGHTS } from './wasi-abi.ts';
 import { normalize, WasiError } from './wasi-files.ts';
 import { WasiExit, type WasiHost } from './wasi-host.ts';
@@ -100,6 +101,9 @@ export class WasixProcess {
     }
     this.componentLimit(req.name, cwd);
     const path = from(cwd, req.name);
+    const alias = scoped ? descriptorPath(path, '/', this.host.o.pid) : undefined;
+    if (alias?.tail)
+      return { file: this.host.execFromDescriptor(alias.fd, alias.tail), search: req.search };
     const file = this.host.lookup(3, path);
     const relative = scoped && !req.name.startsWith('/') && file === normalize(path);
     return { file: relative ? req.name : file, search: req.search };
@@ -108,7 +112,7 @@ export class WasixProcess {
   private fileActions(
     ops: readonly SpawnFdOp[],
     keep: Set<number>,
-    directory: (next?: SpawnDirectory) => string
+    directory: (next?: SpawnDirectory, live?: boolean) => string
   ): void {
     const { fds } = this.host;
     for (const op of ops) {
@@ -122,7 +126,7 @@ export class WasixProcess {
         directory(this.host.enterFd(op.fd));
       } else {
         checkActionPath(op);
-        const cwd = op.path.startsWith('/') ? '/' : directory();
+        const cwd = op.path.startsWith('/') ? '/' : directory(undefined, true);
         if (op.cmd === 'chdir') {
           this.componentLimit(op.path, cwd);
           directory(this.host.enterPath(cwd, op.path));
@@ -171,7 +175,8 @@ export class WasixProcess {
 
   spawn(req: ChildRequest, exec = false): number {
     const blocked = this.inThread() ? this.host.sigmask?.inherited() : undefined;
-    if (!req.attrs && !req.ops?.length) return this.runSpawn(req, exec, undefined, blocked);
+    if (!req.attrs && !req.ops?.length && (exec || !req.name.includes('/')))
+      return this.runSpawn(req, exec, undefined, blocked);
     if (!this.host.spawnSetup) throw new WasiError('ENOSYS');
     this.host.fds.promoteFiles();
     const setup = this.host.spawnSetup(
@@ -199,7 +204,7 @@ export class WasixProcess {
   private runSpawn(
     req: ChildRequest,
     exec: boolean,
-    directory?: (next?: SpawnDirectory) => string,
+    directory?: (next?: SpawnDirectory, live?: boolean) => string,
     blocked?: SpawnAttributes['blocked']
   ): number {
     const { fds } = this.host;
@@ -209,7 +214,9 @@ export class WasixProcess {
     try {
       const ops = req.ops ?? [];
       if (directory) this.fileActions(ops, keep, directory);
-      const cwd = directory ? directory() : this.host.workingDir();
+      const cwd = directory
+        ? directory(undefined, req.name.includes('/') && !req.name.startsWith('/'))
+        : this.host.workingDir();
       const stdio: ChildStdio[] = [];
       for (const fd of [0, 1, 2]) stdio.push(this.childStdio(fd, keep));
       const inherit: InheritedSlot[] = [...keep]

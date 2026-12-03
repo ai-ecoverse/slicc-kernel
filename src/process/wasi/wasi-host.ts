@@ -12,10 +12,12 @@ import type { ProcOwner } from '../../kernel/proc-info.ts';
 import type { FdInfo } from '../../kernel/process.ts';
 import { KERNEL_SIGINFO, kernelSignalWord, SIG, type SigInfo } from '../../kernel/signals.ts';
 import type { SpawnAttributes, SpawnDirectory } from '../../kernel/spawn-setup.ts';
-import type {
-  DirectoryRoute,
-  SyncFsBridgeStat,
-  SyncFsPosixBridge,
+import { parentStep } from '../../realm/emscripten-held-cwd.ts';
+import {
+  DEPARTED_PARENT,
+  type DirectoryRoute,
+  type SyncFsBridgeStat,
+  type SyncFsPosixBridge,
 } from '../../realm/sync-fs-wire.ts';
 import { devFdStat, devMeta, devOpenFlags, devStat, devSync, inDev } from '../js/js-dev.ts';
 import type { LockHeld } from '../process-locks.ts';
@@ -341,7 +343,7 @@ export class WasiHost {
   spawnSetup?: (
     attrs: SpawnAttributes,
     cwd: string
-  ) => { host: WasiHost; directory(next?: SpawnDirectory): string; close(): void };
+  ) => { host: WasiHost; directory(next?: SpawnDirectory, live?: boolean): string; close(): void };
 
   linkedTls: (() => Array<[number, number]>) | undefined;
 
@@ -631,6 +633,10 @@ export class WasiHost {
     return table;
   }
 
+  execFromDescriptor(fd: number, tail: string): string {
+    return this.refPath(this.aliasDir(fd)).replace(/\/$/, '') + tail;
+  }
+
   private descendAlias(
     path: string,
     suffix: string,
@@ -706,6 +712,10 @@ export class WasiHost {
   }
 
   chdir(raw: string): void {
+    if (parentStep(raw) && this.fds.removedCwd()) {
+      this.fds.chdir('..', DEPARTED_PARENT);
+      return;
+    }
     this.withRoutes([{ dir: 3, raw }], () => {
       const path = this.fds.resolve(3, this.checkedPath(3, raw), undefined, true);
       const alias = this.fdAlias(path);

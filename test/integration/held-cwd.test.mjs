@@ -413,6 +413,77 @@ for (const [emscripten, blocking] of [
   );
 }
 
+for (const blocking of ['sync', 'async']) {
+  test(`WASIX chdir to the parent after rename refreshes the cwd only once (${blocking}, #2317)`, {
+    ...TIMEOUT,
+    skip: blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const kernel = await createNodeKernel({ blocking, users: 'enforce' });
+    t.after(() => kernel.terminate());
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    await kernel.users.add({ name: 'cone' });
+    let armed = false,
+      checks = 0;
+    setTestSyscallHook(({ op }) => {
+      if (op === 'proc-alarm') armed = !armed;
+      else if (armed && op === 'cwd-check') checks++;
+    });
+    t.after(() => setTestSyscallHook(undefined));
+    const src = [
+      'import ctypes,os,signal',
+      'cd=ctypes.CDLL(None).__wasi_chdir',
+      'os.makedirs("/tmp/p/d")',
+      'assert cd(b"/tmp/p/d",8)==0',
+      'os.rename("/tmp/p","/tmp/moved")',
+      'signal.alarm(0)',
+      'assert cd(b"..",2)==0',
+      'signal.alarm(0)',
+      'print(os.getcwd())',
+    ].join('\n');
+    const r = await kernel.run(['python3', '-c', src], { cwd: '/tmp', user: 'cone' });
+    assert.deepEqual(r, { status: 0, stdout: '/tmp/moved\n', stderr: '' });
+    assert.equal(checks, 1);
+  });
+
+  for (const viaFd of [false, true]) {
+    test(`WASIX enters deleted parents by identity after ${viaFd ? 'fchdir' : 'chdir'} (${blocking}, #2288)`, {
+      ...TIMEOUT,
+      skip: blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+    }, async (t) => {
+      const kernel = await createNodeKernel({ blocking, users: 'enforce' });
+      t.after(() => kernel.terminate());
+      await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+      await kernel.users.add({ name: 'cone' });
+      const src = [
+        'import ctypes,os',
+        'libc=ctypes.CDLL(None)',
+        'chdir=libc.__wasi_chdir',
+        'chdir.argtypes=[ctypes.c_char_p,ctypes.c_size_t]',
+        'def cd(path):',
+        ' rc=chdir(path,len(path))',
+        ' assert rc==0, (path,rc)',
+        'os.makedirs("/tmp/g/p/d")',
+        ...(viaFd
+          ? ['fd=os.open("/tmp/g/p/d",os.O_RDONLY|os.O_DIRECTORY)']
+          : ['cd(b"/tmp/g/p/d")']),
+        'os.rmdir("/tmp/g/p/d")',
+        'os.rmdir("/tmp/g/p")',
+        'os.rename("/tmp/g","/tmp/real")',
+        'os.makedirs("/tmp/g/p/d")',
+        ...(viaFd ? ['cd(f"/proc/self/fd/{fd}".encode())', 'os.close(fd)'] : []),
+        'cd(b"./..//.")',
+        'try: os.getcwd()',
+        'except FileNotFoundError: pass',
+        'else: raise AssertionError("getcwd named a removed parent")',
+        'cd(b"..")',
+        'print(os.getcwd())',
+      ].join('\n');
+      const r = await kernel.run(['python3', '-c', src], { cwd: '/tmp', user: 'cone' });
+      assert.deepEqual(r, { status: 0, stdout: '/tmp/real\n', stderr: '' });
+    });
+  }
+}
+
 const SHELL = (replace) =>
   [
     'rm -rf /t; mkdir -p /t/d && cd /t/d',

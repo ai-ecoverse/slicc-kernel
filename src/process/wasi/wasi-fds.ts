@@ -1005,6 +1005,12 @@ export class WasiFds {
     return dir.preopen === '.' || dir.preopen === './';
   }
 
+  removedCwd(): boolean {
+    if (!this.held) return false;
+    const dot = this.find(3);
+    return dot?.type === 'dir' && this.cwdEntry(dot) ? this.goneCwd(dot) : !this.held.alive();
+  }
+
   goneCwd(dir: Extract<WasiEntry, { type: 'dir' }>): boolean {
     if (dir.detached) return true;
     if (this.held === undefined || !this.cwdEntry(dir)) return false;
