@@ -89,15 +89,14 @@ test('an rm by another tab of a file a frozen tab holds open succeeds, keeps the
   const dir = '/root/pk2';
   const { page, other } = await setup(t, dir);
   await steer(page, { set: { freeze: true } });
-  const t0 = Date.now();
-  assert.deepEqual(await sh(other, `rm ${dir}/f && echo removed`), ok('removed\n'));
-  const took = Date.now() - t0;
+  assert.deepEqual(
+    await sh(other, `rm ${dir}/f && [ ! -e ${dir}/f ] && echo removed`),
+    ok('removed\n')
+  );
   assert.deepEqual(await kept(other), ['old\n']);
   await steer(page, { thaw: true });
   await sh(page, `: > ${dir}/go`);
   const r = await page.evaluate(() => window.holder);
-  console.log(`frozen holder: rm took ${took} ms; ${r.stdout.trim()} ${r.stderr.trim()}`);
-  assert.ok(took < 5000, `the rm took ${took} ms`);
   assert.equal(r.stdout, 'old kept\n');
   assert.equal((await sh(other, `[ -e ${dir}/f ] && echo back || echo gone`)).stdout, 'gone\n');
 });

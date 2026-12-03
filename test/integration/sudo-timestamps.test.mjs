@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
@@ -120,6 +121,76 @@ test('every request from this kernel says it takes the timestamp answer, and sud
   assert.equal((await cone('sudo -v -u lars')).status, 0);
   assert.equal(asked.at(-1).target, 'lars');
   assert.equal(asked.at(-1).validate, true);
+});
+
+test('timestamp and replay logs and denial messages bound only the rendered command', async (t) => {
+  const { kernel, asked, runs, logged, policy } = await boot(t, {
+    lines: ['Defaults timestamp_type=global', 'cone (cone) Cmnd /usr/bin/printf'],
+  });
+  const word = "'é".repeat(1400) + 'end-of-input';
+  const run = (user) =>
+    kernel.run(['sudo', '-u', user, 'printf', '%s', word], { user, cwd: '/home/' + user });
+  const digest = (argv) => createHash('sha256').update(JSON.stringify(argv)).digest('hex');
+  const bounded = (text, argv) => {
+    assert.ok(Buffer.byteLength(text) <= 4096, 'quoted display exceeds its byte cap');
+    assert.ok(text.includes(`… [sha256=${digest(argv)}]`), 'missing digest of complete argv');
+    assert.ok(!text.includes('end-of-input'));
+  };
+  const authorized = { status: 0, stdout: word, stderr: '' };
+  assert.deepEqual(await run('cone'), authorized);
+  assert.equal(asked[0].argv.at(-1), word);
+  assert.deepEqual(await run('cone'), authorized);
+  const auditArgv = [asked[0].path, ...asked[0].argv.slice(1)];
+  bounded(runs().at(-1), auditArgv);
+  const different = word + '-two';
+  const other = await kernel.run(['sudo', '-u', 'cone', 'printf', '%s', different], {
+    user: 'cone',
+    cwd: '/home/cone',
+  });
+  assert.equal(other.stdout, different);
+  bounded(runs().at(-1), [asked[0].path, '%s', different]);
+  const replay = await kernel.sudoRun(asked[0]);
+  assert.equal((await replay.ended).status, 0);
+  bounded(
+    logged.find((line) => line.includes('REPLAY=' + asked[0].id)),
+    auditArgv
+  );
+  const denied = await run('scoop');
+  assert.equal(denied.status, 1);
+  bounded(denied.stderr.trimEnd(), asked[0].argv);
+  await policy();
+  await assert.rejects(kernel.sudoRun(asked[0]), (err) => {
+    assert.equal(err.code, 'EACCES');
+    bounded(err.message, asked[0].argv);
+    return true;
+  });
+});
+
+test('long quoted working directories preserve the target and command in sudo audit records', async (t) => {
+  const { kernel, asked, logged, runs } = await boot(t, {
+    lines: ['Defaults timestamp_type=global', 'cone (cone) Cmnd /usr/bin/true'],
+  });
+  const cwd = '/tmp/' + Array(6).fill("'".repeat(190)).join('/');
+  await kernel.writeFile(`${cwd}/keep`, '');
+  const run = () => kernel.run(['sudo', '-u', 'cone', 'true'], { user: 'cone', cwd });
+  assert.equal((await run()).status, 0);
+  assert.equal(asked[0].cwd, cwd);
+  assert.equal(asked[0].target, 'cone');
+  assert.deepEqual(asked[0].argv, ['true']);
+  assert.equal((await run()).status, 0);
+  assert.match(
+    runs().at(-1) ?? '',
+    /PWD=.*… ; USER=cone ; TIMESTAMP=global ; COMMAND=\/usr\/bin\/true$/
+  );
+  assert.ok(Buffer.byteLength(runs().at(-1)) <= 4096);
+  const replay = await kernel.sudoRun(asked[0]);
+  assert.equal((await replay.ended).status, 0);
+  const line = logged.find((l) => l.includes('REPLAY=' + asked[0].id));
+  assert.ok(line?.endsWith(`… ; USER=cone ; REPLAY=${asked[0].id} ; COMMAND=/usr/bin/true`));
+  assert.ok(Buffer.byteLength(line) <= 4096);
+  const denied = await kernel.run(['sudo', '-u', 'cone', 'true'], { user: 'scoop', cwd });
+  assert.equal(denied.status, 1);
+  assert.equal(denied.stderr, 'sudo: scoop is not allowed to run true as cone\n');
 });
 
 test("a person's approval covers the rest of that shell: a loop asks once, logs each run it allowed, and the next shell asks again", async (t) => {

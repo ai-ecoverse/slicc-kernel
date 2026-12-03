@@ -8,7 +8,7 @@ import {
   type ProcessListing,
 } from '../kernel/proc-info.ts';
 import { libcSignalWord } from '../kernel/signals.ts';
-import { createParentRefreshCount, type LiveFsNode } from '../realm/live-vfs-fs.ts';
+import type { LiveFsNode } from '../realm/live-vfs-fs.ts';
 import { OS_RELEASE, procVersion } from '../version.ts';
 import { mountTable } from './process-fds.ts';
 
@@ -67,7 +67,7 @@ export const SYS_TREE: ProcSysTree = {
     slicc_fs_calls: (listing) => `${listing.fsCalls ?? 0}\n`,
     slicc_opfs_calls: (listing) => `${listing.opfsCalls ?? 0}\n`,
     slicc_opfs_ops: (listing) => `${listing.opfsOps ?? 0}\n`,
-    slicc_create_parent_refresh: (_listing) => `${createParentRefreshCount()}\n`,
+    slicc_create_parent_refresh: (listing) => `${listing.createParentRefreshes ?? 0}\n`,
     slicc_meta_transactions: ({ meta }) => `${meta?.reads ?? 0} ${meta?.writes ?? 0}\n`,
     slicc_cwd_checks: (listing) => `${listing.cwdChecks ?? 0}\n`,
     slicc_package_swaps: ({ swaps }) =>
@@ -430,19 +430,24 @@ function pidLinks(
       return link;
     },
     exeLink: (parent: ProcNode, target: number, own = false): ProcNode => {
-      const of = info(target, own);
-      const exe = of?.exe;
-      if (!of || exe === undefined) throw error();
+      const found = info(target, own);
+      if (!found?.exeDenied && found?.exe === undefined) throw error();
       const link = fresh(parent, 'exe', LINK_MODE);
       link.node_ops.readlink = () => {
+        const of = info(target, own);
+        if (of?.exeDenied) throw error(EACCES);
+        if (of?.exe === undefined) throw error();
         if (!mayTrace(info(self, true), of)) throw error(EACCES);
-        return exe;
+        return of.exe;
       };
       return link;
     },
     names: (target: number, own = false): string[] => {
       const of = info(target, own);
-      return [...(of?.exe === undefined ? [] : ['exe']), ...(of?.root ? ['root'] : [])];
+      return [
+        ...(of?.exe === undefined && !of?.exeDenied ? [] : ['exe']),
+        ...(of?.root ? ['root'] : []),
+      ];
     },
   };
 }

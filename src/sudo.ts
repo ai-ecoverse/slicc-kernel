@@ -8,9 +8,12 @@ import { askedPath, joinName, parentOf } from './fs/walk.ts';
 import type { Cred } from './kernel/cred.ts';
 import { TICKET_ENV } from './kernel/exec-ticket.ts';
 import { tagFields } from './kernel/sealed.ts';
+import { budgetAfterArgs, SUDO_VECTOR_MAX } from './sudo-argv.ts';
 import { type FileMap, type SudoFiles, SudoReads } from './sudo-files.ts';
 import { type TimestampOwner, type TimestampPolicy, Timestamps } from './sudo-timestamp.ts';
 import {
+  auditField,
+  commandDisplay,
   commandMatches,
   commandText,
   type DefaultsEntry,
@@ -26,6 +29,7 @@ import {
   SUDOERS,
   SUDOERS_D,
   sha256Text,
+  wordDisplay,
 } from './sudoers.ts';
 import { type Account, credOf, type UserDb, userEnv } from './users.ts';
 
@@ -81,12 +85,16 @@ function recordable(cwd: string, argv: readonly string[]): boolean {
   return !hasControl(cwd) && !argv.some(hasControl);
 }
 
-export function changedText(word: string): string {
-  return `sudo: ${quoteWord(word)} changed since it was approved`;
+export function changedText(argv: readonly string[]): Promise<string> {
+  return wordDisplay(argv, ' changed since it was approved');
 }
 
-export function requestedText(word: string): string {
-  return `sudo: ${quoteWord(word)} changed since it was requested`;
+export function requestedText(argv: readonly string[], hint = ''): Promise<string> {
+  return wordDisplay(argv, ' changed since it was requested' + hint);
+}
+
+function auditPrefix(user: string, tty: string, cwd: string, target: string, kind: string): string {
+  return `sudo: ${auditField(user)} : TTY=${auditField(tty)} ; PWD=${auditField(cwd, 768)} ; USER=${auditField(target)} ; ${kind} ; COMMAND=`;
 }
 
 export function changedFile(
@@ -210,7 +218,6 @@ export interface SudoReplayed {
 
 const REPLAY_ID = /^[!-~]{1,256}$/;
 const REPLAY_TAGS_MAX = 64;
-const REPLAY_ARGV_MAX = 4096;
 const REPLAY_BYTES_MAX = 1024 * 1024;
 const NOT_A_REQUEST = "sudo: that isn't a sudo request this kernel can run";
 
@@ -219,9 +226,9 @@ function strings(value: unknown, max: number): value is string[] {
 }
 
 function words(value: unknown): value is string[] {
-  if (!strings(value, REPLAY_ARGV_MAX) || value.length === 0) return false;
-  const bytes = value.reduce((n, s) => n + s.length + 1, 0);
-  return bytes <= REPLAY_BYTES_MAX && !value.some((s) => s.includes('\0'));
+  if (!Array.isArray(value) || value.length === 0 || value.length > SUDO_VECTOR_MAX) return false;
+  const remaining = budgetAfterArgs(value);
+  return typeof remaining === 'number' && remaining >= 0;
 }
 
 const FACT_OVERHEAD = 66;
@@ -1007,12 +1014,13 @@ export class Sudo {
   }
 
   private async locate(
-    word: string,
+    argv: readonly string[],
     cwd: string,
     reads: SudoReads,
     target: Account
   ): Promise<{ path: string; asked: string } | Failure | undefined> {
     const fs = this.o.planFs?.(reads) ?? this.o.fs;
+    const [word = ''] = argv;
     const candidates = word.includes('/')
       ? [askedPath(cwd, word)]
       : SECURE_PATH.split(':').map((dir) => `${dir}/${word}`);
@@ -1024,9 +1032,10 @@ export class Sudo {
         if (path !== undefined) return { path, asked };
       } catch (err) {
         const code = (err as { code?: string }).code;
-        if (code === 'EACCES') denial = failed(code, `sudo: ${word}: Permission denied`);
+        if (code === 'EACCES')
+          denial = failed(code, await wordDisplay(argv, ': Permission denied'));
         else if (code === 'ELOOP')
-          return failed(code, `sudo: ${word}: Too many levels of symbolic links`);
+          return failed(code, await wordDisplay(argv, ': Too many levels of symbolic links'));
       }
     }
     return denial;
@@ -1094,13 +1103,17 @@ export class Sudo {
     const target = await this.lookup(r.target);
     if (!target) return failed('ENOENT', `sudo: unknown user ${r.target}`);
     const cred = credOf(self);
-    const [word = '', ...args] = r.argv;
+    const args = r.argv.slice(1);
     const argv = [r.path, ...args];
     const rules = await this.replayRules(self, target, r, argv);
-    const denied = () =>
+    const denied = async () =>
       failed(
         'EACCES',
-        `sudo: ${self.name} may no longer ask to run ${r.argv.map(quoteWord).join(' ')} as ${target.name}`
+        await commandDisplay(
+          `sudo: ${self.name} may no longer ask to run `,
+          r.argv,
+          ` as ${target.name}`
+        )
       );
     if (rules?.length === 0) return denied();
     if ((await this.canonical(r.cwd)) !== r.cwd) {
@@ -1113,20 +1126,20 @@ export class Sudo {
       );
     }
     const reads = this.reads();
-    const located = await this.locate(word, r.cwd, reads, target);
+    const located = await this.locate(r.argv, r.cwd, reads, target);
     if (located && 'error' in located) return located;
     if (!located) {
       const gone = await this.missingBacking(r.bound, r.path);
       return gone
-        ? failed('EPERM', requestedText(word))
-        : failed('ENOENT', `sudo: ${word}: command not found`);
+        ? failed('EPERM', await requestedText(r.argv))
+        : failed('ENOENT', await wordDisplay(r.argv, ': command not found'));
     }
     const { path, asked } = located;
-    if (path !== r.path) return failed('EPERM', requestedText(word));
+    if (path !== r.path) return failed('EPERM', await requestedText(r.argv));
     const env = this.grantEnv(self, target, cred, r.argv, path, r.cwd, undefined, {});
     reads.env = env;
     const bound = await this.bound(path, r.cwd, asked, undefined, reads);
-    if (!bound) return failed('EPERM', requestedText(word));
+    if (!bound) return failed('EPERM', await requestedText(r.argv));
     const changed = changedDecision(r.bound, r, bound, path);
     if (changed !== undefined) {
       const missing = (['chainSha256', 'routeSha256'] as const).filter(
@@ -1136,7 +1149,7 @@ export class Sudo {
         missing.length && changedFile(r.bound, bound.hashes) === undefined
           ? `; the saved request lacks ${missing.join(' and ')}; pass back the whole request from approve unchanged`
           : '';
-      return failed('EPERM', requestedText(word) + hint);
+      return failed('EPERM', await requestedText(r.argv, hint));
     }
     if (bound.writableEnvPath && rules && !rules.some((rule) => pinned(rule, bound.hashes, bound)))
       return denied();
@@ -1154,7 +1167,10 @@ export class Sudo {
       files: bound,
     };
     (this.o.warn ?? console.warn)(
-      `sudo: ${self.name} : TTY=unknown ; PWD=${quoteWord(r.cwd)} ; USER=${target.name} ; REPLAY=${r.id} ; COMMAND=${argv.map(quoteWord).join(' ')}`
+      await commandDisplay(
+        auditPrefix(self.name, 'unknown', r.cwd, target.name, `REPLAY=${auditField(r.id)}`),
+        argv
+      )
     );
     return { grant, caller: self, target, tags: r.tags };
   }
@@ -1188,11 +1204,15 @@ export class Sudo {
   ): Promise<SudoResult> {
     const { caller, self, target, parsed } = s;
     const { cred } = caller;
-    const [word = '', ...args] = parsed.command;
-    const notAllowed = () =>
+    const args = parsed.command.slice(1);
+    const notAllowed = async () =>
       failed(
         'EPERM',
-        `sudo: ${self.name} is not allowed to run ${parsed.command.map(quoteWord).join(' ')} as ${target.name}`
+        await commandDisplay(
+          `sudo: ${self.name} is not allowed to run `,
+          parsed.command,
+          ` as ${target.name}`
+        )
       );
     if (!root && mine.length === 0) return notAllowed();
     const cwd = await this.canonical(call.cwd, cred);
@@ -1203,9 +1223,9 @@ export class Sudo {
       );
     }
     const reads = this.reads();
-    const located = await this.locate(word, cwd, reads, target);
+    const located = await this.locate(parsed.command, cwd, reads, target);
     if (located && 'error' in located) return located;
-    if (!located) return failed('ENOENT', `sudo: ${word}: command not found`);
+    if (!located) return failed('ENOENT', await wordDisplay(parsed.command, ': command not found'));
     const env = this.grantEnv(
       self,
       target,
@@ -1218,7 +1238,7 @@ export class Sudo {
     );
     reads.env = env;
     const bound = await this.bound(located.path, cwd, located.asked, caller.pid, reads);
-    if (!bound) return failed('ENOENT', `sudo: ${word}: command not found`);
+    if (!bound) return failed('ENOENT', await wordDisplay(parsed.command, ': command not found'));
     const { path, asked } = located;
     const argv = [path, ...args];
     const applicable = mine.filter(
@@ -1245,7 +1265,7 @@ export class Sudo {
     if (matching.length === 0) return notAllowed();
     if (!parsed.reset && this.timestamps.current(s.owner, s.policy, stampOf(bound))) {
       this.timestamps.stamp(s.owner, s.policy, stampOf(bound));
-      this.logged(s, cwd, argv);
+      await this.logged(s, cwd, argv);
       return grant();
     }
     if (parsed.nonInteractive) return failed('EPERM', 'sudo: a password is required');
@@ -1266,13 +1286,13 @@ export class Sudo {
       if ((await this.canonical(call.cwd, cred)) !== cwd || !(await this.reachable(cred, cwd))) {
         return failed('EACCES', `sudo: ${call.cwd} changed while the request waited`);
       }
-      if (await this.moved(bound)) return failed('EPERM', changedText(word));
+      if (await this.moved(bound)) return failed('EPERM', await changedText(parsed.command));
       if (answer.answer === 'once' && !answer.person) return grant();
       const fresh = this.reads();
       fresh.env = env;
       const now = await this.bound(path, cwd, asked, caller.pid, fresh);
       if (!now || changedDecision(bound.hashes, bound, now, path) !== undefined)
-        return failed('EPERM', changedText(word));
+        return failed('EPERM', await changedText(parsed.command));
       const shown = recordable(cwd, [...parsed.command, ...Object.keys(bound.hashes)]);
       const result =
         answer.answer === 'once'
@@ -1330,13 +1350,12 @@ export class Sudo {
     if (answer.person && !s.parsed.reset) this.timestamps.stamp(s.owner, s.policy, bound);
   }
 
-  private logged(s: Session, cwd: string, argv: readonly string[]): void {
+  private async logged(s: Session, cwd: string, argv: readonly string[]): Promise<void> {
     const { caller, self, target, owner, policy } = s;
     const type = policy.type === 'tty' && !owner.terminal ? 'ppid' : policy.type;
     const tty = owner.terminal?.tty ?? caller.tty ?? 'unknown';
-    const command = argv.map(quoteWord).join(' ');
     (this.o.warn ?? console.warn)(
-      `sudo: ${self.name} : TTY=${tty} ; PWD=${quoteWord(cwd)} ; USER=${target.name} ; TIMESTAMP=${type} ; COMMAND=${command}`
+      await commandDisplay(auditPrefix(self.name, tty, cwd, target.name, `TIMESTAMP=${type}`), argv)
     );
   }
 

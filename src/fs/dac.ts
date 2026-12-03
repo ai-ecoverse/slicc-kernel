@@ -218,30 +218,58 @@ async function stickyEntry(g: Guard, op: string, path: string, dir: Walked): Pro
   if (await present(g.fs, entry, false)) deny(g, op, path, 'EPERM');
 }
 
-async function unwritable(g: Guard, op: string, path: string, dir: Walked): Promise<boolean> {
-  if (dir.denied === undefined) return false;
+async function lookupEntry(fs: KernelFs, path: string): Promise<FsStat | undefined> {
+  try {
+    return await fs.lstat(path);
+  } catch (err) {
+    if ((err as { code?: string }).code !== 'ENOENT') throw err;
+    return undefined;
+  }
+}
+
+async function unwritable(
+  g: Guard,
+  op: string,
+  path: string,
+  dir: Walked
+): Promise<FsStat | undefined> {
+  if (dir.denied === undefined) return;
   if (dir.link) {
     deny(g, op, dir.denied);
-    return false;
+    return;
   }
   const perm = dir.denied === dir.path ? dir.perm : undefined;
-  if (perm && !(await present(g.fs, dir.path, true))) return false;
-  if (perm && permits(g.cred, perm, X_OK)) return true;
+  if (perm) {
+    const st = await lookupEntry(g.fs, dir.path);
+    if (!st?.isDirectory) return;
+    if (permits(g.cred, perm, X_OK)) return st;
+  }
   deny(g, op, path);
-  return false;
+}
+
+function refuseWrite(g: Guard, op: string, path: string, parent: FsStat): void {
+  if (parent.readonly) throw fsError('EROFS', path);
+  deny(g, op, path);
+}
+
+async function refuseExisting(g: Guard, path: string, dir: Walked): Promise<void> {
+  if (await lookupEntry(g.fs, entryIn(dir, path))) throw fsError('EEXIST', path);
 }
 
 export async function inParent(
   g: Guard,
   op: string,
   path: string,
-  old: boolean | 'replaced' = false
+  old: boolean | 'replaced' | 'exclusive' = false
 ): Promise<void> {
   await fence(g, op, path);
   const dir = await access(g.fs, g.cred, parentOf(path), W_OK | X_OK, linked(g, DIR));
   if (old !== true) {
-    if (await unwritable(g, op, path, dir)) deny(g, op, path);
-    else if (old === 'replaced' && dir.denied === undefined) await stickyEntry(g, op, path, dir);
+    const denied = await unwritable(g, op, path, dir);
+    if (denied) {
+      if (old === 'exclusive') await refuseExisting(g, path, dir);
+      refuseWrite(g, op, path, denied);
+    } else if (old === 'replaced' && dir.denied === undefined) await stickyEntry(g, op, path, dir);
     return;
   }
   if (dir.denied === undefined) return stickyEntry(g, op, path, dir);
@@ -250,12 +278,38 @@ export async function inParent(
   if (!lookup || (await present(g.fs, entryIn(dir, path), false))) deny(g, op, path);
 }
 
-export async function makeIn(g: Guard, op: string, path: string, parents = true): Promise<void> {
-  for (let dir = parentOf(path); ; dir = parentOf(dir)) {
+async function existingDirectory(
+  g: Guard,
+  op: string,
+  path: string,
+  parents: boolean
+): Promise<boolean> {
+  const st = await lookupEntry(g.fs, path);
+  if (!st) return false;
+  if (parents) {
+    if (st.isDirectory) return true;
+    if (st.isSymbolicLink) {
+      const target = await need(g, op, path, 0, { follow: true });
+      if ((await lookupEntry(g.fs, target.path))?.isDirectory) return true;
+    }
+  }
+  throw fsError('EEXIST', path);
+}
+
+export async function makeIn(
+  g: Guard,
+  op: string,
+  path: string,
+  parents = true
+): Promise<'existing-directory' | void> {
+  const first = parentOf(path);
+  for (let dir = first; ; dir = parentOf(dir)) {
     const walked = await access(g.fs, g.cred, dir, W_OK | X_OK, linked(g, DIR));
-    if (await unwritable(g, op, path, walked)) {
-      if (!(await present(g.fs, path, true))) deny(g, op, path);
-      return;
+    const denied = await unwritable(g, op, path, walked);
+    if (denied) {
+      if (dir === first && (await existingDirectory(g, op, entryIn(walked, path), parents)))
+        return 'existing-directory';
+      return refuseWrite(g, op, path, denied);
     }
     if (!parents || !walked.missing || dir === '/') return;
   }

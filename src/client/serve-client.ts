@@ -105,7 +105,7 @@ const CLIENT_CHECKS: Readonly<Record<string, ClientCheck>> = {
   rm: (g, at) => removable(g, 'rm', at(0)),
   rename: (g, at) => renamable(g, at(0), at(1)),
   realpath: (g, at) => searchable(g, 'realpath', at(0), true),
-  symlink: (g, at) => inParent(g, 'symlink', at(1)),
+  symlink: (g, at) => inParent(g, 'symlink', at(1), 'exclusive'),
   readlink: (g, at) => searchable(g, 'readlink', at(0), false),
   exists: (g, at) => searchable(g, 'exists', at(0), true),
 };
@@ -131,14 +131,13 @@ async function fsCall(
 ): Promise<Answer> {
   const path = (i: number) => fs.resolvePath('/', String(args[i]));
   if (g) {
-    const denied = await Promise.resolve((CLIENT_CHECKS[method] as ClientCheck)(g, path)).then(
-      () => false,
-      (err: unknown) => {
-        if (method === 'exists') return true;
-        throw err;
-      }
-    );
-    if (denied) return { result: false };
+    try {
+      const checked = await (CLIENT_CHECKS[method] as ClientCheck)(g, path);
+      if (checked === 'existing-directory') return { result: true };
+    } catch (err) {
+      if (method === 'exists') return { result: false };
+      throw err;
+    }
   }
   switch (method) {
     case 'readFile': {

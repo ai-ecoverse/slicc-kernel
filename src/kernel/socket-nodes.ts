@@ -41,9 +41,9 @@ export function socketNames(deps: SocketNameDeps): SocketNames {
   return {
     async make(path) {
       const g = deps.guard();
-      if (g) await inParent(g, 'bind', path);
       const owner = deps.owner();
       try {
+        if (g) await inParent(g, 'bind', path, 'exclusive');
         await deps.create(path, owner);
       } catch (err) {
         if (codeOf(err) === 'EEXIST') throw new KernelError('EADDRINUSE');

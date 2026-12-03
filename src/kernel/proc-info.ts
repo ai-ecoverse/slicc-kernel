@@ -10,6 +10,8 @@ export interface ProcessInfo {
   argv: string[];
   exe?: string;
   root?: { id: string; version?: number } | { denied: true };
+  exeDenied?: true;
+  dumpable?: false;
   cwd?: { denied: true } | { path: string; id?: string; dead?: true; stat?: SyncFsBridgeStat };
   exeId?: string;
   tty: string | null;
@@ -58,6 +60,7 @@ export interface ProcessListing {
   wasm?: { live: number; ceiling: number; source?: string };
   peers?: number;
   fsCalls?: number;
+  createParentRefreshes?: number;
   opfsCalls?: number;
   opfsOps?: number;
   meta?: { reads: number; writes: number } | undefined;
@@ -76,14 +79,17 @@ export interface ProcessListing {
 }
 
 export function mayTrace(viewer: ProcessInfo | undefined, target: ProcessInfo): boolean {
-  return traceCredentials(viewer?.cred, target.cred);
+  return viewer?.pid === target.pid || traceCredentials(viewer?.cred, target.cred, target.dumpable);
 }
 
 export function traceCredentials(
   by: Readonly<Cred> | undefined,
-  of: Readonly<Cred> | undefined
+  of: Readonly<Cred> | undefined,
+  dumpable = true
 ): boolean {
-  if (!by || !of || by.euid === 0) return true;
+  if (by?.euid === 0) return true;
+  if (!dumpable) return false;
+  if (!by || !of) return true;
   const uid = of.ruid === by.euid && of.euid === by.euid && of.suid === by.euid;
   return uid && of.rgid === by.egid && of.egid === by.egid && of.sgid === by.egid;
 }

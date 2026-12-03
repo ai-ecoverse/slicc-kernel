@@ -9,6 +9,7 @@ import {
   heldRetimable,
   inParent,
   openable,
+  searchable,
   TTY_MODE,
   ttyOpenable,
 } from '../fs/dac.ts';
@@ -41,6 +42,7 @@ import {
   type VisudoResult,
   visudoCall,
 } from '../sudo.ts';
+import { budgetAfterArgs, SUDO_VECTOR_MAX } from '../sudo-argv.ts';
 import {
   ChangedError,
   type ChildEvent,
@@ -602,22 +604,6 @@ const STUCK_ESCAPES: ReadonlySet<number> = new Set([SIG.INT, SIG.TERM, SIG.QUIT,
 
 export const DEFAULT_UMASK = 0o022;
 
-const SUDO_VECTOR_MAX = 4096;
-const SUDO_INPUT_BYTES = 1024 * 1024;
-
-function budgetAfterArgs(args: unknown): number {
-  if (!Array.isArray(args)) throw new KernelError('EINVAL');
-  if (args.length > SUDO_VECTOR_MAX) return -1;
-  let remaining = SUDO_INPUT_BYTES;
-  for (const word of args) {
-    if (typeof word !== 'string') throw new KernelError('EINVAL');
-    if (word.length + 1 > remaining) return -1;
-    remaining -= storedSize(word) + 1;
-    if (remaining < 0) return -1;
-  }
-  return remaining;
-}
-
 function sudoVariables(
   value: unknown,
   term: string | undefined,
@@ -693,6 +679,7 @@ const HOSTS_ONLY = new Resolver({ routes: new Routes() });
 
 export interface WasmProcessOptions {
   atRoot?: AtRoot | undefined;
+  dumpable?: boolean;
   perCallNonblock?: boolean;
   ignored?: number;
 
@@ -861,6 +848,7 @@ export class WasmProcess {
   umask = DEFAULT_UMASK;
 
   cred: Cred;
+  dumpable: boolean;
 
   private execChild: number | undefined;
 
@@ -907,6 +895,7 @@ export class WasmProcess {
     this.inherited = options.ignored ?? 0;
     this.umask = options.umask ?? DEFAULT_UMASK;
     this.cred = copyCred(options.cred ?? ROOT);
+    this.dumpable = options.dumpable ?? true;
     this.children = new ChildTable(fds, options.spawner, options.forker);
     this.nodes = options.nodes ?? new VfsNodes(options.fs);
     if (!options.nodes) options.openFiles?.add(this.nodes);
@@ -1775,8 +1764,8 @@ export class WasmProcess {
     if (typeof alias === 'object')
       throw Object.assign(new Error(alias.refused), { code: alias.refused });
     if (alias !== undefined) return this.openProc(req, alias);
+    await this.protectOpen(req);
     await refuseReadonly(this.options.fs, req.path, req.flags, req);
-    if (this.writesAt(req)) await this.options.fs.mayChange?.(req.path, !req.exclusive);
     await this.mayOpen(req);
     if (req.fifo && !req.exclusive && !(req.flags & O_PATH)) {
       const opened = await this.openFifo(req, cancelled);
@@ -1893,6 +1882,16 @@ export class WasmProcess {
     if (writesData(req)) await this.options.fs.mayWrite?.(path);
   }
 
+  private async protectOpen(req: Extract<FdSyscall, { op: 'fd-open-vfs' }>): Promise<void> {
+    const { fs } = this.options;
+    if (!fs.mayChange || !this.writesAt(req)) return;
+    const guard = req.handle === undefined ? this.guarded() : undefined;
+    if (guard) await searchable(guard, 'open', req.path, !req.exclusive);
+    await fs.mayChange(req.path, !req.exclusive);
+    if (guard && req.exclusive && (await present(fs, req.path, false)))
+      throw new KernelError('EEXIST');
+  }
+
   private writesAt(req: Extract<FdSyscall, { op: 'fd-open-vfs' }>): boolean {
     return (
       (req.flags & WRITE_ACCESS) !== 0 ||
@@ -1962,7 +1961,7 @@ export class WasmProcess {
     const { guard } = this.options;
     if (!guard || req.orphan || req.handle !== undefined) return;
     const g = { fs: guard.fs, dac: guard.dac, cred: this.cred, pid: this.pid, links: guard.links };
-    if (req.exclusive) return inParent(g, 'open', req.path);
+    if (req.exclusive) return inParent(g, 'open', req.path, 'exclusive');
     if (req.created && guard.created?.take(req.path)) return;
     const want = openWants(req.flags, req.truncate);
     await openable(g, 'open', req.path, accessBits(want), req.create === true);
@@ -3030,6 +3029,13 @@ export class WasmProcess {
     return { ok: true, kind: 'json', json: await (prepared ? prepared() : this.spawn(req)) };
   }
 
+  private setCred(change: CredChange): Cred {
+    const next = changeCred(this.cred, change);
+    if (next.euid !== this.cred.euid || next.egid !== this.cred.egid) this.dumpable = false;
+    this.cred = next;
+    return copyCred(next);
+  }
+
   private async procSyscall(
     req: Exclude<
       WasmSyscall,
@@ -3122,8 +3128,7 @@ export class WasmProcess {
       case 'proc-cred':
         return { ok: true, kind: 'json', json: copyCred(this.cred) };
       case 'proc-setcred':
-        this.cred = changeCred(this.cred, req.change);
-        return { ok: true, kind: 'json', json: copyCred(this.cred) };
+        return { ok: true, kind: 'json', json: this.setCred(req.change) };
       case 'dl-allowed':
         return {
           ok: true,
@@ -3221,6 +3226,9 @@ export class WasmProcess {
     const { sudo } = this.options;
     if (!sudo) throw new KernelError('ENOSYS');
     const budget = budgetAfterArgs(req.args);
+    if (budget === 'nul')
+      return { errno: 'EINVAL', error: 'sudo: an argument contains a NUL character' };
+    if (budget === undefined) throw new KernelError('EINVAL');
     if (budget < 0) return { errno: 'E2BIG', error: 'sudo: the submitted arguments are too large' };
     const term = typeof req.term === 'string' ? req.term : undefined;
     const submitted = sudoVariables(req.env, term, budget);
@@ -3251,8 +3259,7 @@ export class WasmProcess {
         }),
       };
     } catch (err) {
-      if (err instanceof ChangedError)
-        return { error: changedText(argv[0] ?? asked), errno: err.code };
+      if (err instanceof ChangedError) return { error: await changedText(argv), errno: err.code };
       throw err;
     }
   }
