@@ -1,3 +1,13 @@
+import {
+  committedUpdates,
+  DirectoryBatch,
+  type DirectoryCapture,
+  DirectoryClock,
+  type MetaTransaction,
+} from './directory-batch.ts';
+
+export { directoryOrder } from './directory-batch.ts';
+
 import { BatchedReads, Invalidations, type ReadBatch, type ReadResult } from './meta-reads.ts';
 import { PathMap } from './path-map.ts';
 import type { CleanupEntry } from './rename-cleanup.ts';
@@ -60,6 +70,7 @@ export interface MetaUpdate {
   path: string;
   change: MetaChange;
   onVacatedAncestor?: () => void;
+  orderedBy?: Promise<void> | undefined;
 }
 
 export type MetaMoveRoot = (entry: MetaEntry | undefined) => MetaEntry;
@@ -75,17 +86,12 @@ export type GuardedMove = (
   guard: MetaMoveGuard
 ) => Promise<boolean>;
 
-export function directoryOrder(entry: MetaEntry | undefined, field: 'mtimeAt' | 'ctimeAt'): number {
-  const recorded = entry?.[field];
-  const wall = entry?.timesAt ?? -1;
-  const basis = entry?.clockBasis;
-  const legacy =
-    wall * 1000 + (basis && basis[1] === entry?.ctimeAt ? basis[1] - basis[0] * 1000 : 0);
-  if (entry?.ctimeAt !== undefined && legacy <= entry.ctimeAt) return recorded ?? -1;
-  return Math.max(recorded ?? -1, legacy);
-}
-
 export interface MetaStore {
+  captureDirectoryOrder?(
+    ms: number,
+    paths: readonly string[],
+    apply: DirectoryCapture
+  ): Promise<void>;
   withDirectoryOrder?<T>(
     ms: number,
     paths: readonly string[],
@@ -250,11 +256,6 @@ function checkAncestor(
   };
 }
 
-interface MetaTransaction {
-  store: IDBObjectStore;
-  done: Promise<void>;
-}
-
 function completion(transaction: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     transaction.oncomplete = () => resolve();
@@ -278,6 +279,9 @@ export class IndexedDbMeta implements MetaStore {
   private readonly cache = new PathMap<MetaEntry | null>();
   private readonly listings = new PathMap<readonly MetaEntry[]>();
   private readonly channel: BroadcastChannel;
+  private readonly clock = new DirectoryClock();
+  private batch?: DirectoryBatch;
+  readonly loaded: Promise<void>;
   private readonly invalidations = new Invalidations();
   private readonly reads = new BatchedReads(
     this.invalidations,
@@ -297,11 +301,22 @@ export class IndexedDbMeta implements MetaStore {
     this.db = db;
     db.onversionchange = () => db.close();
     this.channel = new BroadcastChannel(`slicc-kernel-meta:${db.name}`);
+    this.loaded = this.fresh(['/']).then(([root]) => this.clock.see(root));
     this.channel.onmessage = ({ data }) => {
+      if (data?.directoryHello === true) {
+        void this.loaded
+          .then(() => this.channel.postMessage({ directoryFloor: this.clock.floor }))
+          .catch(() => undefined);
+        return;
+      }
+      if (Number.isSafeInteger(data?.directoryFloor))
+        this.clock.floor = Math.max(this.clock.floor, data.directoryFloor);
+      if (!data.paths && !data.trees) return;
       this.drop(data as Invalidation);
       for (const listener of this.listeners) listener(data as Invalidation);
     };
     (this.channel as BroadcastChannel & { unref?: () => void }).unref?.();
+    this.channel.postMessage({ directoryHello: true });
   }
 
   forgetTrees(trees: readonly string[]): void {
@@ -347,7 +362,7 @@ export class IndexedDbMeta implements MetaStore {
 
   private changed(invalidation: Invalidation): void {
     this.drop(invalidation);
-    this.channel.postMessage(invalidation);
+    this.channel.postMessage({ ...invalidation, directoryFloor: this.clock.floor });
   }
 
   private readonly counted: MetaTransactions = { reads: 0, writes: 0 };
@@ -357,6 +372,25 @@ export class IndexedDbMeta implements MetaStore {
   }
 
   private directoryWrite?: MetaTransaction;
+
+  captureDirectoryOrder(
+    ms: number,
+    paths: readonly string[],
+    apply: DirectoryCapture
+  ): Promise<void> {
+    if (!this.batch?.accepts(paths)) {
+      const write = this.transaction('readwrite');
+      this.batch = new DirectoryBatch(write, this.clock, (save) => {
+        this.directoryWrite = write;
+        try {
+          save();
+        } finally {
+          this.directoryWrite = undefined;
+        }
+      });
+    }
+    return this.batch.capture(ms, paths, apply);
+  }
 
   async withDirectoryOrder<T>(
     ms: number,
@@ -370,13 +404,8 @@ export class IndexedDbMeta implements MetaStore {
     const prior = [...new Set(paths)].filter((p) => p !== '/').map((p) => store.get(p));
     const applied = Promise.withResolvers<T>();
     (prior.at(-1) ?? root).onsuccess = () => {
-      let order = Math.max(ms * 1000, (root.result?.directoryClock ?? -1) + 1);
-      for (const request of [root, ...prior])
-        order = Math.max(
-          order,
-          directoryOrder(request.result, 'mtimeAt') + 1,
-          directoryOrder(request.result, 'ctimeAt') + 1
-        );
+      for (const request of [root, ...prior]) this.clock.see(request.result);
+      const order = this.clock.next(ms);
       store.put({ ...root.result, path: '/', directoryClock: order }).onsuccess = () => {
         this.directoryWrite = write;
         try {
@@ -438,6 +467,11 @@ export class IndexedDbMeta implements MetaStore {
 
   async updateMany(changes: ReadonlyArray<MetaUpdate>): Promise<void> {
     if (changes.length === 0) return;
+    const waiting = committedUpdates(changes, this.directoryWrite?.done);
+    if (waiting !== undefined) {
+      changes = await waiting;
+      if (!changes.length) return;
+    }
     this.settleRemoves();
     const { done, store } = this.transaction('readwrite');
     const next = new Map<string, MetaEntry | null>();
@@ -625,5 +659,7 @@ export function openMetaDb(name: string, factory: IDBFactory): Promise<IDBDataba
 }
 
 export async function openMeta(name: string, factory: IDBFactory): Promise<IndexedDbMeta> {
-  return new IndexedDbMeta(await openMetaDb(name, factory));
+  const meta = new IndexedDbMeta(await openMetaDb(name, factory));
+  await meta.loaded;
+  return meta;
 }

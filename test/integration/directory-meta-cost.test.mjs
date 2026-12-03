@@ -62,6 +62,30 @@ test('ordering and an ordinary directory metadata write share one IndexedDB tran
   }
 });
 
+for (const workload of ['create', 'unlink']) {
+  test(`300 ${workload === 'create' ? 'parallel file creates' : 'sequential file removals'} take at most two IndexedDB write transactions`, async (t) => {
+    const db = await openMetaDb(crypto.randomUUID(), new IDBFactory());
+    const meta = new IndexedDbMeta(db),
+      fs = new OpfsFs(memoryRoot(), meta);
+    t.after(() => meta.close());
+    await fs.mkdir('/tree');
+    await fs.flushing.dir;
+    const paths = Array.from({ length: 300 }, (_, i) => `/tree/f${i}`);
+    const create = () => Promise.all(paths.map((path) => fs.writeFile(path, '')));
+    if (workload === 'unlink') {
+      await create();
+      await fs.flushing.dir;
+    }
+    const tx = t.mock.method(db, 'transaction');
+    if (workload === 'create') await create();
+    else for (const path of paths) await fs.rm(path, { file: true });
+    await fs.flushing.dir;
+    assert.equal((await fs.readdir('/tree')).length, workload === 'create' ? 300 : 0);
+    const writes = tx.mock.calls.filter((c) => c.arguments[1] === 'readwrite').length;
+    assert.ok(writes > 0 && writes <= 2, `${workload}: ${writes} readwrite transactions`);
+  });
+}
+
 async function removalSnapshot(t, owners) {
   const root = memoryRoot(),
     factory = new IDBFactory(),

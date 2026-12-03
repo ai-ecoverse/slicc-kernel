@@ -218,6 +218,92 @@ for (const operation of ['create', 'chmod']) {
   });
 }
 
+test('a writer that already joined after rollback keeps its later explicit time ahead of unseen peer writes', {
+  timeout: 10000,
+}, async (t) => {
+  let now = 12000;
+  t.mock.method(Date, 'now', () => now);
+  const factory = new IDBFactory(),
+    name = crypto.randomUUID(),
+    root = memoryRoot();
+  const a = await openMeta(name, factory);
+  const gate = gateBatch(t, a, (cs) => cs.length === 1 && cs[0].path === '/p');
+  const { OpfsFs: A } = await import('../../src/fs/opfs.ts?joined-a');
+  const old = new A(root, a, undefined, { locks: null });
+  await old.mkdir('/p');
+  await old.flushing.dir;
+  await old.utimes('/p', new Date(70), new Date(19));
+  now = 3000;
+  const b = await openMeta(name, factory);
+  const { OpfsFs: B } = await import('../../src/fs/opfs.ts?joined-b');
+  const later = new B(root, b, undefined, { locks: null });
+  try {
+    now = 3001;
+    await old.writeFile('/p/first', '1');
+    await gate.entered;
+    now = 3002;
+    await old.writeFile('/p/second', '2');
+    now = 3003;
+    await later.utimes('/p', new Date(71), new Date(23));
+    assert.deepEqual(times(await later.stat('/p')), [23, 3003]);
+    gate.resume();
+    await old.flushing.dir;
+    b.forgetTrees(['/p']);
+    const st = await later.stat('/p');
+    assert.deepEqual([+st.atime, ...times(st)], [71, 23, 3003]);
+  } finally {
+    gate.resume();
+    await old.flushing.dir;
+    a.close();
+    b.close();
+  }
+});
+
+test('an earlier queued batch does not take a newer order when its save resumes', {
+  timeout: 10000,
+}, async (t) => {
+  let now = 12000;
+  t.mock.method(Date, 'now', () => now);
+  const factory = new IDBFactory(),
+    name = crypto.randomUUID(),
+    root = memoryRoot();
+  const a = await openMeta(name, factory);
+  const gate = gateBatch(t, a, (c) => c.some((row) => row.path === '/gate'));
+  const { OpfsFs: Writer } = await import('../../src/fs/opfs.ts?batch-writer');
+  const first = new Writer(root, a, undefined, { locks: null });
+  await first.mkdir('/p');
+  await first.flushing.dir;
+  const blocked = first.mkdir('/gate');
+  await gate.entered;
+  let b;
+  try {
+    now = 13000;
+    await first.writeFile('/p/before', 'old');
+    now = 3000;
+    b = await openMeta(name, factory);
+    const { OpfsFs: Reloaded } = await import('../../src/fs/opfs.ts?batch-reloaded');
+    const second = new Reloaded(root, b, undefined, { locks: null });
+    await second.writeFile('/p/after', 'new');
+    await second.flushing.dir;
+    gate.resume();
+    await blocked;
+    await first.flushing.dir;
+    a.forgetTrees(['/p']);
+    assert.deepEqual(times(await first.stat('/p')), [3000, 3000]);
+    now = 2000;
+    await first.writeFile('/p/resumed', 'latest');
+    await first.flushing.dir;
+    b.forgetTrees(['/p']);
+    assert.deepEqual(times(await second.stat('/p')), [2000, 2000]);
+  } finally {
+    gate.resume();
+    await blocked;
+    await first.flushing.dir;
+    a.close();
+    b?.close();
+  }
+});
+
 for (const delayed of [false, true]) {
   test(`a peer’s drifting performance clock does not override later directory writes (delayed save: ${delayed})`, {
     timeout: 10000,

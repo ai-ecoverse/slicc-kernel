@@ -1,4 +1,5 @@
 import { SHARED_TTL_MS } from './changes.ts';
+import type { DirectoryStage } from './directory-batch.ts';
 import { bindDirectory, canClaimChild, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
 import {
   fillMissing,
@@ -207,7 +208,8 @@ type MetaOp =
   | 'recoveryRead'
   | 'moveIfVacant'
   | 'updateDurably'
-  | 'withDirectoryOrder';
+  | 'withDirectoryOrder'
+  | 'captureDirectoryOrder';
 
 const FILE_ID_TRIES = 3;
 
@@ -228,6 +230,7 @@ function sidecar(meta: MetaStore): MetaStore {
   if (meta.moveIfVacant) names.push('moveIfVacant');
   if (meta.updateDurably) names.push('updateDurably');
   if (meta.withDirectoryOrder) names.push('withDirectoryOrder');
+  if (meta.withDirectoryOrder && meta.captureDirectoryOrder) names.push('captureDirectoryOrder');
   const ops = Object.fromEntries(names.map((op) => [op, guarded(op)])) as unknown as MetaStore;
   const { updateMany } = meta;
   ops.updateMany = updateMany
@@ -257,6 +260,7 @@ function occupied(entry: MetaEntry | undefined): Partial<MetaEntry> {
 }
 
 interface DirectoryStamp {
+  stage?: DirectoryStage;
   ms: number;
   order: number;
   ino?: number | undefined;
@@ -1453,6 +1457,16 @@ export class OpfsFs implements KernelFs {
     return Promise.resolve(apply(directoryStamp(ms)));
   }
 
+  private readonly watchedOrders = new WeakSet<DirectoryStage>();
+
+  private watchOrder(stage: DirectoryStage): void {
+    if (this.watchedOrders.has(stage)) return;
+    this.watchedOrders.add(stage);
+    void stage.committed.catch(() => {
+      for (const [path, stamp] of this.dirTimes) if (stamp.stage === stage) this.dropDirTime(path);
+    });
+  }
+
   private async afterNamespaceChange<T>(
     paths: readonly string[],
     apply: (stamp?: DirectoryStamp) => T | Promise<T>
@@ -1469,8 +1483,27 @@ export class OpfsFs implements KernelFs {
     }
   }
 
+  private async captureChange(
+    paths: readonly string[],
+    apply: (stamp?: DirectoryStamp) => void | Promise<void>
+  ): Promise<void> {
+    if (!this.meta.captureDirectoryOrder) return this.afterNamespaceChange(paths, apply);
+    let started = false;
+    const ms = Date.now();
+    try {
+      await this.meta.captureDirectoryOrder(ms, paths, (order, stage) => {
+        started = true;
+        this.watchOrder(stage);
+        return apply({ ms, order, stage });
+      });
+    } catch (error) {
+      if (started) throw error;
+      await apply();
+    }
+  }
+
   private touchNow(...dirs: string[]): Promise<void> {
-    return this.afterNamespaceChange(dirs, (stamp) => this.touch(stamp, ...dirs));
+    return this.captureChange(dirs, (stamp) => this.touch(stamp, ...dirs));
   }
 
   private changeTimes(
@@ -1550,9 +1583,9 @@ export class OpfsFs implements KernelFs {
 
   private touch(stamp: DirectoryStamp | undefined, ...dirs: string[]): void {
     this.notifyDirectories(dirs);
-    if (!stamp) return;
+    if (!stamp || stamp.stage?.aborted) return;
     for (const dir of dirs) this.queueDirTime(dir, stamp);
-    this.saveDirectoryTimes();
+    this.saveDirectoryTimes(stamp.stage);
   }
 
   private touchCreated(
@@ -1562,18 +1595,20 @@ export class OpfsFs implements KernelFs {
     ino?: number
   ): void {
     this.notifyDirectories([parent, path]);
-    if (!stamp) return;
+    if (!stamp || stamp.stage?.aborted) return;
     this.queueDirTime(parent, stamp);
     this.queueDirTime(path, ino === undefined ? stamp : { ...stamp, ino });
-    this.saveDirectoryTimes();
+    this.saveDirectoryTimes(stamp.stage);
   }
 
-  private saveDirectoryTimes(): void {
+  private saveDirectoryTimes(stage?: DirectoryStage): void {
     if (!this.dirDirty.size) return;
     this.flushing.dir ??= (
-      this.meta.withDirectoryOrder
-        ? this.flushDirTimes()
-        : Promise.resolve().then(() => this.flushDirTimes())
+      stage
+        ? stage.flush(() => this.flushDirTimes())
+        : this.meta.withDirectoryOrder
+          ? this.flushDirTimes()
+          : Promise.resolve().then(() => this.flushDirTimes())
     )
       .catch(() => undefined)
       .finally(() => {
@@ -1594,6 +1629,7 @@ export class OpfsFs implements KernelFs {
       await this.batched(
         pending.map(([path, stamp]) => ({
           path,
+          orderedBy: stamp.stage?.committed,
           ...(this.channel && {
             onVacatedAncestor: () => {
               retired.add(path);
@@ -2277,7 +2313,7 @@ export class OpfsFs implements KernelFs {
           fields = await this.newFields(path, owner, true);
         if (!fields)
           return () =>
-            this.afterNamespaceChange([parent, path], (stamp) =>
+            this.captureChange([parent, path], (stamp) =>
               this.touchCreated(stamp, parent, path, ino)
             );
         return this.afterNamespaceChange([parent, path], async (stamp) => {
@@ -2399,7 +2435,7 @@ export class OpfsFs implements KernelFs {
         const parent = parentOf(made);
         if (!owner)
           return () =>
-            this.afterNamespaceChange([parent, made], (stamp) =>
+            this.captureChange([parent, made], (stamp) =>
               this.touchCreated(stamp, parent, made, ino)
             );
         return this.afterNamespaceChange([parent, made], async (stamp) => {
@@ -2511,14 +2547,18 @@ export class OpfsFs implements KernelFs {
       this.movePending(found.path);
     }
     const parent = parentOf(found.path);
+    if (file && this.meta.absent?.(found.path)) return this.touchNow(parent);
+    const removeFile = file && this.meta.removeFile;
+    if (removeFile)
+      return this.captureChange([parent], async (stamp) => {
+        await removeFile.call(this.meta, found.path);
+        this.touch(stamp, parent);
+      });
     await this.afterNamespaceChange([parent], async (stamp) => {
-      if (file && this.meta.absent?.(found.path)) return this.touch(stamp, parent);
-      if (file && this.meta.removeFile) await this.meta.removeFile(found.path);
-      else
-        await this.meta.remove(
-          [found.path],
-          found.handle?.kind === 'directory' ? vacatedAt(found.path) : undefined
-        );
+      await this.meta.remove(
+        [found.path],
+        found.handle?.kind === 'directory' ? vacatedAt(found.path) : undefined
+      );
       if (removed)
         this.channel?.postMessage({ removed, descendants, parentId, order: stamp?.order });
       this.touch(stamp, parent);
