@@ -1,4 +1,5 @@
 import { inShm } from '../../fs/dev-removal.ts';
+import { bootTime } from '../../kernel/boot-time.ts';
 import {
   BY_ID,
   DEVICE_NAME,
@@ -36,7 +37,6 @@ const S_IFMT = 0o170000;
 const DIR = 0o040000;
 const LINK = 0o120000;
 const CHAR = 0o020000;
-let born: number | undefined;
 const CHAR_KINDS: ReadonlySet<string | undefined> = new Set([
   'device',
   'tty',
@@ -73,7 +73,7 @@ function missing(path: string): never {
 }
 
 function nodeStat(mode: number, size = 0, owner?: { uid: number; gid: number }): SyncFsBridgeStat {
-  born ??= Date.now();
+  const born = bootTime();
   return {
     isFile: false,
     isDirectory: (mode & S_IFMT) === DIR,

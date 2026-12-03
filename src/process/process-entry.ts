@@ -1,3 +1,4 @@
+import { useBootTime } from '../kernel/boot-time.ts';
 import { useLocalClock } from '../kernel/cpu-clock.ts';
 import {
   JS_THREAD_EXIT,
@@ -88,6 +89,7 @@ export function processEntry(
   return (data) => {
     const type = (data as { type?: string } | undefined)?.type;
     if (type !== WASM_THREAD_INIT && type !== WASM_PROCESS_INIT && type !== JS_THREAD_INIT) return;
+    useBootTime((data as { boot?: unknown }).boot);
     const refusal = sealOnce();
     if (type === JS_THREAD_INIT) {
       if (refusal) return failed(refusal.error);

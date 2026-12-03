@@ -110,6 +110,7 @@ export interface WasmProcessInitMsg {
   changes?: SharedArrayBuffer;
   held?: HeldCwdInit;
   hostname?: string | undefined;
+  boot?: number;
   ppid?: number;
   umask?: number;
   cred?: Cred;

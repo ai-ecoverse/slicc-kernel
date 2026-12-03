@@ -3508,6 +3508,7 @@ export class Launcher {
       changes: this.changes.sab,
       atRoot: (version, run) => this.mounts.atRoot(version, run),
       hostname: this.hostname,
+      boot: this.boot,
       ...this.heldFor(pid, cwdSlot),
       argv0: req.argv0,
       args: req.args,
