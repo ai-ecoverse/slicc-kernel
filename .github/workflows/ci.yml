@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
   push:
     branches: [main]
@@ -21,7 +22,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: ai-ecoverse/slicc-shared-web/.github/workflows/pipeline.yml@v3.4.1
+    uses: ai-ecoverse/slicc-shared-web/.github/workflows/pipeline.yml@v3.5.0
     secrets:
       AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
       SLICC_ISSUES_TOKEN: ${{ secrets.SLICC_ISSUES_TOKEN }}
@@ -48,11 +49,12 @@ jobs:
 
         Look for real defects, in this order:
         1. Correctness against Linux and POSIX: errno values, signals and job control, fork, exec, spawn and waitpid, descriptors, pipes and terminals, file system semantics (rename, links, permissions, times), and what the README says. Races between processes, threads, workers and tabs sharing one OPFS root, and promises that resolve late or never.
-        2. Security: `users` (off, report, enforce) never grants more than it should, credentials and sudo, the lockdown of JS programs, the network policy (`hostLoopback`, DNS rebinding, the proxy and its CA), and secrets (TLS keys, passphrases, vault values) that must never reach a program, `/proc`, an error or the console.
-        3. Data loss or corruption: OPFS writes, metadata, interrupted renames and their recovery at boot.
-        4. Compatibility for consumers: the public entries (`.`, `./node`, `./cloudflare`, `./driver`, `./testing`, `./meta`) and their types change only additively, `files` ships everything the entries load, command resolution and `engines.slicc-kernel` keep every homescoop package (`wasm-*`, `wasi-*`, `wasix-*`, `py-*`) running.
-        5. Tests: every behaviour change has an integration test in `test/integration/` through the public API, and a fix's test fails without the fix. Confirm that for a fix: copy the changed test files into `$RUNNER_TEMP/base`, build it and run them there.
-        6. Repo rules: no comments anywhere (YAML too, except `# renovate:` annotations), no unit tests in git, and a conventional-commit title (`fix`, `feat` and `perf` release, the rest don't).
+        2. Every route a call takes: WASI and WASIX (from a pthread too), Emscripten with its glue and with `emscripten: 'kernel'`, JS programs and the async (JSPI) host, with `users` off, report and enforce. A route the change leaves behind is a finding. So is a check on a name, a descriptor or guest memory followed by a second lookup of it: the call must act on what it checked. A changed path walk keeps `/dev`, `/proc`, `/sys` and `/dev/fd/N` working, through symlinks too.
+        3. Security: `users` (off, report, enforce) never grants more than it should, credentials and sudo, the lockdown of JS programs, the network policy (`hostLoopback`, DNS rebinding, the proxy and its CA), and secrets (TLS keys, passphrases, vault values) that must never reach a program, `/proc`, an error or the console.
+        4. Data loss or corruption: OPFS writes, metadata, interrupted renames and their recovery at boot.
+        5. Compatibility for consumers: the public entries (`.`, `./node`, `./cloudflare`, `./driver`, `./testing`, `./meta`) and their types change only additively, `files` ships everything the entries load, command resolution and `engines.slicc-kernel` keep every homescoop package (`wasm-*`, `wasi-*`, `wasix-*`, `py-*`) running.
+        6. Tests: every behaviour change has an integration test in `test/integration/` through the public API, and a fix's test fails without the fix. Confirm that for a fix: copy the changed test files into `$RUNNER_TEMP/base`, build it and run them there.
+        7. Repo rules: no comments anywhere (YAML too, except `# renovate:` annotations), no unit tests in git, and a conventional-commit title (`fix`, `feat` and `perf` release, the rest don't).
 
         Neither tree is built: run `npm run build` in a tree before you read or run its `dist/`. Run one test file with `node --test --test-timeout=180000 --test-global-setup=node_modules/@ai-ecoverse/slicc-shared-web/harness/global.mjs test/integration/<file>.test.mjs`. Tests that import `dist/node.js` need no browser. The review browsers aren't used by this repository. Don't report style preferences, or anything you haven't confirmed in the code or by a run.
 

@@ -367,15 +367,9 @@ export async function contextSecure(
     throw err;
   }
   const file = new OpenFile(new TlsContext(leaf, auth));
-  try {
-    const fd = proc.fds.install(file, 3);
-    proc.fds.setCloseOnExec(fd);
-    return fileRef(fd, file.file);
-  } catch (err) {
-    leaf.release();
-    auth?.release();
-    throw err;
-  }
+  const fd = proc.fds.install(file, 3);
+  proc.fds.setCloseOnExec(fd);
+  return fileRef(fd, file.file);
 }
 
 function authChoice(auth: ContextAuth | undefined, server: Server) {

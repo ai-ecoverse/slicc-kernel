@@ -4052,7 +4052,7 @@ export class OpfsFs implements KernelFs {
   private async copyInto(file: File, destination: string, to: string, options: CopyOptions) {
     let created = false;
     if (options.exclusive) {
-      await this.createExclusive(destination, options.owner);
+      await PLAIN.createExclusive.call(this, destination, options.owner);
       created = true;
     }
     let target = destination;
@@ -4080,7 +4080,7 @@ export class OpfsFs implements KernelFs {
       await writable.close();
     } catch (err) {
       await writable?.abort().catch(() => undefined);
-      if (created) await this.rm(target, { file: true }).catch(() => undefined);
+      if (created) await PLAIN.rm.call(this, target, { file: true }).catch(() => undefined);
       throw translate(err, to, 'commit', false);
     } finally {
       if (handle) this.wrote(handle);
@@ -4479,6 +4479,7 @@ function byIntent(a: MetaEntry, b: MetaEntry): number {
 }
 
 const PLAIN = {
+  createExclusive: OpfsFs.prototype.createExclusive,
   lstat: OpfsFs.prototype.lstat,
   rm: OpfsFs.prototype.rm,
   realpath: OpfsFs.prototype.realpath,
@@ -4539,6 +4540,8 @@ for (const [names, op] of [
     const inner = proto[name] as (...args: unknown[]) => Promise<unknown>;
     proto[name] = async function (this: OpfsFs, ...args: unknown[]) {
       try {
+        if (name === 'copyFile' && (args[2] as CopyOptions).exclusive)
+          return await this.creationOp(name, args, inner);
         if (name === 'mkdir') {
           const options = args[1] as MkdirOptions | undefined;
           if (!options?.recursive || options.parent)

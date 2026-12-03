@@ -178,10 +178,10 @@ function forkRestarted(
   });
 }
 
-function flushed(beforeSpawn: () => void): number {
+function afterFlush(beforeSpawn: () => void, next: () => number = () => 0): number {
   try {
     beforeSpawn();
-    return 0;
+    return next();
   } catch (err) {
     const errno = (err as { errno?: unknown } | null)?.errno;
     if (typeof errno !== 'number') throw err;
@@ -306,6 +306,7 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
     if (!stream) return { none: true };
     promote?.(stream);
     if (stream.sliccKernelFd !== undefined) return { fd: stream.sliccKernelFd };
+    if (stream.sliccDirectory) return { fd: stream.sliccDirectory.fd };
 
     if (((stream.node?.mode ?? 0) & S_IFMT) === S_IFDIR && stream.path) return { dir: stream.path };
     const device = deviceOfStream(stream);
@@ -362,7 +363,7 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
     actions: ReadonlyArray<readonly [number, number]> | undefined,
     exec: boolean
   ): number => {
-    const unflushed = flushed(deps.beforeSpawn);
+    const unflushed = afterFlush(deps.beforeSpawn);
     if (unflushed < 0) return unflushed;
     const promote = deps.stdioPromoter?.();
     const stdio = [0, 1, 2].map((n) => slot(fds[n] ?? -1, n, promote));
@@ -403,11 +404,11 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
     },
     fork(state) {
       const snapshotAt = deps.deliveries?.();
-      const unflushed = flushed(deps.beforeSpawn);
-      if (unflushed < 0) return unflushed;
-      const r = forkRestarted(deps, state, snapshotAt);
-      if (!r.ok) return -wasiErrno(r.errno);
-      return r.kind === 'json' ? (r.json as number) : -wasiErrno('EIO');
+      return afterFlush(deps.beforeSpawn, () => {
+        const r = forkRestarted(deps, state, snapshotAt);
+        if (!r.ok) return -wasiErrno(r.errno);
+        return r.kind === 'json' ? (r.json as number) : -wasiErrno('EIO');
+      });
     },
     select: (read, write, timeoutMs) => anySelect(Fs, transport, read, write, timeoutMs),
     execWait: execWait,
