@@ -60,6 +60,21 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
       throw err;
     }
   }
+  async function checkedParent(path: string, key: string | number): Promise<object> {
+    const at = parentOf(path);
+    const kept = typeof key === 'string' && parents.get(key);
+    if (kept) {
+      if (kept.path !== at) throw fsError('ESTALE', path);
+      return kept.ref;
+    }
+    const st = await fs.lstat(at).catch((err: unknown) => {
+      if (codeOf(err) === 'ENOENT' || codeOf(err) === 'ENOTDIR') return undefined;
+      throw err;
+    });
+    const ref = st?.[directoryRef];
+    if (!ref || keys.get(ref) !== key) throw fsError('ESTALE', path);
+    return ref;
+  }
   return {
     async getattr(path) {
       const st = await fs.lstat(path);
@@ -106,9 +121,7 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
     },
     async mkdir(path, _owner, parentId) {
       if (parentId === undefined) return fs.mkdir(path);
-      const parent = typeof parentId === 'string' && parents.get(parentId);
-      if (!parent || parent.path !== parentOf(path)) throw fsError('ESTALE', path);
-      await fs.mkdir(path, { parent: parent.ref });
+      await fs.mkdir(path, { parent: await checkedParent(path, parentId) });
     },
     async rmdir(path) {
       if (!(await fs.lstat(path)).isDirectory) throw fsError('ENOTDIR', path);
