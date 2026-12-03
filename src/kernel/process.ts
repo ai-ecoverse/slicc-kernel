@@ -1375,7 +1375,7 @@ export class WasmProcess {
       return await this.procSyscall(req, cancelled, preparedSpawn);
     } catch (e) {
       if (e instanceof KernelError || e instanceof SpawnError) {
-        return { ok: false, errno: e.code, message: (e as KernelError).detail ?? e.code };
+        return { ok: false, errno: e.code, message: e.detail ?? e.code };
       }
       const code = (e as { code?: unknown } | null)?.code;
       if (typeof code === 'string' && /^E[A-Z]+$/.test(code)) {

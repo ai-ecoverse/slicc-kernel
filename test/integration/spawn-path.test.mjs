@@ -23,6 +23,8 @@ async function install(kernel, name, skip) {
   }
 }
 
+const TOO_LONG_ENTRY = '/tmp/' + 'é/'.repeat(1364);
+
 const PATH_ERRORS = [
   ['/tmp/no-such-dir/x', '/usr/bin', 'ENOENT'],
   ['no-such-cmd', '/nope:/usr/bin', 'ENOENT'],
@@ -33,6 +35,11 @@ const PATH_ERRORS = [
   ['/tmp/' + 'x'.repeat(256), '/usr/bin', 'ENAMETOOLONG'],
   ['localcmd', '/tmp/plain:/nope:/tmp/good', 0],
   ['absent', '/tmp/plain:/nope', 'ENOENT'],
+  ['absent', '/nope:/tmp/plain', 'ENOTDIR'],
+  ['localcmd', TOO_LONG_ENTRY + ':/tmp/good', 0],
+  ['absent', '/tmp/plain:' + TOO_LONG_ENTRY, 'ENOTDIR'],
+  ['absent', '/tmp/blocked:' + TOO_LONG_ENTRY, 'EACCES'],
+  ['absent', TOO_LONG_ENTRY, 'ENOENT'],
   ['absent', '/tmp/blocked:/tmp/plain:/nope', 'EACCES'],
   ['localcmd', '/tmp/blocked:/tmp/good', 0],
   ['localcmd', '/tmp/loop:/tmp/good', 'ELOOP'],
@@ -425,7 +432,7 @@ const ENTRIES = [
 ].join('\n');
 
 for (const users of ['off', 'enforce']) {
-  test(`a WASIX posix_spawnp tries each PATH entry as written, with users ${users}: an entry through a missing name or a file is ENOENT and the search goes on, never to the prog in the cwd, l/.. reaches a/prog through the link, and an empty entry is the cwd, and a .. after the catalog's /usr/bin or /bin still reaches the other (#1979)`, {
+  test(`a WASIX posix_spawnp tries each PATH entry as written, with users ${users}: an entry through a missing name or a file is skipped, the last attempted errno is retained, never to the prog in the cwd, l/.. reaches a/prog through the link, and an empty entry is the cwd, and a .. after the catalog's /usr/bin or /bin still reaches the other (#1979)`, {
     timeout: 180_000,
   }, async (t) => {
     const kernel = await createNodeKernel({ users });
@@ -448,7 +455,7 @@ for (const users of ['off', 'enforce']) {
       r.stdout.trim().split('\n'),
       [
         'missing/.. ENOENT',
-        'file/.. ENOENT',
+        'file/.. ENOTDIR',
         'missing/..:a ran 5',
         'l/.. ran 5',
         'missing/..: ran 9',
@@ -652,6 +659,7 @@ for size in (255, 256):
 for size in (4095, 4096):
     directory = '/' * (size - len(suffix)) + 'usr/bin'
     spawn('candidate' + str(size), 'true', directory)
+    spawn('later' + str(size), 'true', directory + ':/usr/bin')
 spawn('first', 'true', '/usr/bin:' + 'a' * 256)
 spawn('prefix missing', 'true', '/missing/' + 'a' * 256 + ':/usr/bin')
 os.mkdir('/tmp/roundtrip')
@@ -671,7 +679,7 @@ try:
 except OSError as e:
     print('exec', errno.errorcode[e.errno])`;
 
-test('spawn and exec count the program path and each PATH candidate in bytes before stripping slashes; an overlong candidate stops the search (#2035)', {
+test('spawn and exec count bytes before stripping slashes: PATH skips candidates at PATH_MAX but a reached component above NAME_MAX is an error (#2035, #2281)', {
   timeout: 180_000,
 }, async (t) => {
   const kernel = await createNodeKernel({ users: 'off' });
@@ -686,7 +694,9 @@ test('spawn and exec count the program path and each PATH candidate in bytes bef
     '255 0',
     '256 ENAMETOOLONG',
     'candidate4095 0',
-    'candidate4096 ENAMETOOLONG',
+    'later4095 0',
+    'candidate4096 ENOENT',
+    'later4096 0',
     'first 0',
     'prefix missing 0',
     'stored 255 True',
