@@ -2798,6 +2798,7 @@ export class WasmProcess {
     return {
       path: held.meta.dir,
       id: held.id,
+      ...(full && file.file.pathOnly && { pathOnly: true }),
       ...(full && { stat: statJson(st) }),
       ...(held.meta.detached && { detached: statJson(st) }),
     };
