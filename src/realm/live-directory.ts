@@ -6,6 +6,7 @@ import { descriptorPath } from '../process/fd-path.ts';
 import { wasiErrno } from '../process/wasi-errno.ts';
 import { type LiveFsApi, type LiveFsNode, liveNodePath } from './live-vfs-fs.ts';
 import {
+  type DirectoryBasis,
   type DirectoryRoute,
   directoryBasis,
   type SyncFsBridgeStat,
@@ -142,6 +143,66 @@ function stableRead<T>(
   };
 }
 
+function directoryDescriptor(
+  call: (req: Parameters<SyncSabTransport['call']>[0]) => unknown,
+  slots: Int32Array | undefined,
+  path: string,
+  id: string,
+  pathOnly: boolean,
+  parent?: DirectoryBasis
+) {
+  const basis = parent && { parent };
+  const slot = slots?.findIndex((_, i) => Atomics.load(slots, i) === 0) ?? -1;
+  const close = (fd: number) => call({ op: 'fd-close', fd, directoryLease: true });
+  const state = (fd: number, full?: true) =>
+    call({ op: 'fd-directory-state', fd, full, directoryLease: true });
+  const route = (fd: number) => call({ op: 'fd-directory-route', fd, directoryLease: true });
+  if (!slots || slot < 0) {
+    const fd = call({
+      op: 'fd-reserve',
+      directoryLease: true,
+      ...basis,
+      meta: { dir: path, ...(pathOnly && { pathOnly: true }) },
+      directoryId: id,
+    }) as number;
+    return {
+      fd: () => fd,
+      close: () => close(fd),
+      state: (full?: true) => state(fd, full),
+      route: () => route(fd),
+    };
+  }
+  const ticket = call({
+    op: 'fd-directory-track',
+    slot,
+    path,
+    id,
+    ...(pathOnly && { pathOnly: true }),
+    ...basis,
+  }) as number;
+  let fd: number | undefined;
+  return {
+    fd: () => (fd ??= call({ op: 'fd-directory-promote', slot, ticket }) as number),
+    state: (full?: true) =>
+      fd === undefined ? call({ op: 'fd-directory-inspect', slot, ticket, full }) : state(fd, full),
+    route() {
+      if (fd !== undefined) return route(fd);
+      const first = call({ op: 'fd-directory-promote-route', slot, ticket }) as {
+        fd: number;
+        root: string;
+        id: string;
+      };
+      fd = first.fd;
+      return first;
+    },
+    close() {
+      if (fd !== undefined) close(fd);
+      else if (Atomics.compareExchange(slots, slot, ticket, 0) === ticket)
+        Atomics.notify(slots, slot);
+    },
+  };
+}
+
 interface Stream {
   node: object;
   sliccDirectory?: DirectoryLease;
@@ -149,8 +210,10 @@ interface Stream {
 export function directoryAliases(
   fs: LiveFsApi & { getStream(fd: number): Stream | null },
   transport: SyncSabTransport,
-  pid: number
+  pid: number,
+  directorySlots?: SharedArrayBuffer
 ) {
+  const slots = directorySlots && new Int32Array(directorySlots);
   const call = (req: Parameters<SyncSabTransport['call']>[0]) => {
     const r = transport.call(req, Infinity, req.op);
     if (!r.ok) throw new fs.ErrnoError(wasiErrno(r.errno));
@@ -164,30 +227,21 @@ export function directoryAliases(
     if (!scope || st.ino === undefined || !heldDirectoryPath(path)) return undefined;
     const id = `${st.dev ?? 0}:${st.ino}`;
     const parent = directoryBasis(from, path);
-    const fd = call({
-      op: 'fd-reserve',
-      directoryLease: true,
-      ...(parent && { parent }),
-      meta: { dir: path, ...(pathOnly && { pathOnly: true }) },
-      directoryId: id,
-    }) as number;
+    const descriptor = directoryDescriptor(call, slots, path, id, pathOnly, parent);
     let refs = 1,
       root: LiveFsNode | undefined;
     const readStat = stableRead(
       base.changes,
-      () =>
-        (
-          call({ op: 'fd-directory-state', fd, full: true, directoryLease: true }) as {
-            stat: SyncFsBridgeStat;
-          }
-        ).stat,
+      () => (descriptor.state(true) as { stat: SyncFsBridgeStat }).stat,
       (value) => value.nlink !== 0
     );
     const lease: DirectoryLease = {
-      fd,
+      get fd() {
+        return descriptor.fd();
+      },
       pathOnly,
       name() {
-        const state = call({ op: 'fd-directory-state', fd, directoryLease: true }) as {
+        const state = descriptor.state() as {
           path: string;
           detached?: SyncFsBridgeStat;
         };
@@ -196,10 +250,10 @@ export function directoryAliases(
       stat: readStat,
       spelling: stableRead(base.changes, () => lease.current()),
       retime(atimeMs, mtimeMs, now) {
-        call({ op: 'fd-utimes', fd, atimeMs, mtimeMs, now });
+        call({ op: 'fd-utimes', fd: descriptor.fd(), atimeMs, mtimeMs, now });
       },
       current() {
-        const route = call({ op: 'fd-directory-route', fd, directoryLease: true }) as {
+        const route = descriptor.route() as {
           root: string;
           id: string;
         } | null;
@@ -213,7 +267,7 @@ export function directoryAliases(
       release() {
         if (--refs) return;
         try {
-          call({ op: 'fd-close', fd, directoryLease: true });
+          descriptor.close();
         } finally {
           if (root) {
             const a = anchors.get(root)!;
@@ -227,7 +281,7 @@ export function directoryAliases(
       },
       view(source, real) {
         if (root) return root;
-        const route = { fd, id, root: real, path: real };
+        const route = { fd: descriptor.fd(), id, root: real, path: real };
         const node = fs.createNode(null, source.name, source.mode, 0);
         fs.hashRemoveNode?.(node);
         node.mount = source.mount;
