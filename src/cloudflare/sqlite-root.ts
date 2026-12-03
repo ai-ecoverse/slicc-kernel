@@ -82,8 +82,7 @@ class Files implements Overlay {
   private readonly writers = new Map<number, Writer>();
   private nextWriter = 1;
   private nextNode: number;
-  private retired: number;
-  private savedRetired: number;
+  private retained: number;
   private readonly nodes = new Map<number, NodeRow | null>();
   private readonly named = new Map<string, number>();
   private readonly under = new Map<number, Set<number>>();
@@ -104,9 +103,21 @@ class Files implements Overlay {
     const ids = store.row(
       "SELECT max(id) AS top, (SELECT version FROM slicc_schema WHERE part='retired-node') AS retired FROM slicc_nodes"
     );
-    this.retired = this.savedRetired = Number(ids?.retired ?? 0);
-    this.nextNode = Math.max(Number(ids?.top ?? ROOT_ID), this.retired) + 1;
+    this.retained = Number(ids?.retired ?? 0);
+    this.nextNode = Math.max(Number(ids?.top ?? ROOT_ID), this.retained) + 1;
     store.register(this);
+  }
+
+  retainId(id: number): string {
+    if (id > this.retained) {
+      const high = Math.max(id, this.nextNode - 1);
+      this.store.run(
+        "INSERT INTO slicc_schema(part,version) VALUES ('retired-node',?) ON CONFLICT(part) DO UPDATE SET version=max(version,excluded.version)",
+        high
+      );
+      this.retained = high;
+    }
+    return String(id);
   }
 
   private stored(id: number): NodeRow | undefined {
@@ -188,7 +199,6 @@ class Files implements Overlay {
       for (const child of this.children(doomed[i] as number)) doomed.push(child.id);
     }
     for (const gone of doomed) {
-      this.retired = Math.max(this.retired, gone);
       this.put(null, gone);
       this.dropChunks(gone);
     }
@@ -516,11 +526,6 @@ class Files implements Overlay {
   }
 
   flushInto(store: SqlStore): void {
-    if (this.retired > this.savedRetired)
-      store.run(
-        "INSERT INTO slicc_schema(part,version) VALUES ('retired-node',?) ON CONFLICT(part) DO UPDATE SET version=max(version,excluded.version)",
-        this.retired
-      );
     for (const [id, state] of this.chunks) {
       const row = this.nodes.get(id);
       if (row === null || state.cut === 0) {
@@ -561,7 +566,6 @@ class Files implements Overlay {
   }
 
   flushed(): void {
-    this.savedRetired = this.retired;
     this.nodes.clear();
     this.named.clear();
     this.under.clear();
@@ -697,7 +701,7 @@ abstract class SqliteHandle {
   }
 
   async getUniqueId(): Promise<string> {
-    return String(this.id);
+    return this.files.retainId(this.id);
   }
 
   async isSameEntry(other: unknown): Promise<boolean> {
