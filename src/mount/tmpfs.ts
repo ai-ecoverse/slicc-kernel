@@ -112,7 +112,7 @@ export function tmpfs(): FilesystemHandlers {
   const { parts, place, find, parent } = tree(root);
   function createEntry(
     path: string,
-    kind: 'file' | 'fifo' | 'directory',
+    kind: Node['kind'],
     mode: number,
     owner?: DriverOwner,
     id?: number | string
@@ -120,7 +120,9 @@ export function tmpfs(): FilesystemHandlers {
     const { dir, name } = parent(path);
     if (id !== undefined && dir.ino !== id) throw fsError('ESTALE', path);
     if (dir.children.has(name)) throw fsError('EEXIST', path);
-    place(dir, name, make(kind, mode, dir, owner));
+    const node = make(kind, mode, dir, owner);
+    place(dir, name, node);
+    return node;
   }
 
   const handle = (fh: number): Handle => {
@@ -238,12 +240,15 @@ export function tmpfs(): FilesystemHandlers {
       place(dir, name, node);
       node.links++;
     },
-    async symlink(target, path, owner) {
-      const { dir, name } = parent(path);
-      if (dir.children.has(name)) throw fsError('EEXIST', path);
-      const node = make('symlink', 0o120777, dir, owner && { ...owner, mode: 0o777 });
+    async symlink(target, path, owner, parentId) {
+      const node = createEntry(
+        path,
+        'symlink',
+        0o120777,
+        owner && { ...owner, mode: 0o777 },
+        parentId
+      );
       node.target = target;
-      place(dir, name, node);
     },
     async readlink(path) {
       const node = find(path);

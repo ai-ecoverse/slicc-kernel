@@ -137,7 +137,7 @@ export interface KernelFs {
   mayMatchDirectory?(paths: readonly string[], matches: DirectoryMatch): Promise<boolean>;
   link(from: string, to: string, follow?: boolean, expected?: LinkSource): Promise<void>;
   links?(path: string): boolean;
-  symlink(target: string, path: string, owner?: NewOwner): Promise<void>;
+  symlink(target: string, path: string, owner?: NewOwner, into?: CheckedParent): Promise<void>;
   readlink(path: string): Promise<string>;
   realpath?(path: string, follow: boolean): Promise<string>;
   createExclusive?(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void>;
