@@ -78,7 +78,19 @@ export interface KernelStreamEntry {
   fifo?: string;
 }
 
-export type ForkStream = KernelStreamEntry | { fd: number; path: string; flags: number };
+export interface ForkDirectoryStream {
+  fd: number;
+  directory: number;
+  flags: number;
+  position: number;
+  description: number;
+  cloexec?: true;
+}
+
+export type ForkStream =
+  | KernelStreamEntry
+  | ForkDirectoryStream
+  | { fd: number; path: string; flags: number };
 
 export interface InheritedFd {
   fd: number;
