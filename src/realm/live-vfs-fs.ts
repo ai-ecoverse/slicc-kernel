@@ -9,7 +9,7 @@ import {
   type RangedWatch,
   watchedChange,
 } from '../fs/ranged.ts';
-import { inodeOf, normalizePath, resolvePath } from '../fs/types.ts';
+import { inodeOf } from '../fs/types.ts';
 import { parentOf } from '../fs/walk.ts';
 import type { Cred } from '../kernel/cred.ts';
 import { wasiErrno } from '../process/wasi-errno.ts';
@@ -1640,7 +1640,6 @@ export interface LiveMountFsApi extends LiveFsApi {
   ): { node: object };
   cwd?(): string;
   sliccRename?: true;
-  sliccCreateParent?: true;
   sliccKept?: true;
   sliccStale?: true;
   sliccVanished?: true;
@@ -1727,7 +1726,6 @@ export function liveRoot(Fs: LiveMountFsApi, bridge: SyncFsPosixBridge): void {
   plugin.mounts.add(root.mount);
   invalidateLiveVfs(Fs, plugin);
   guardRenames(Fs);
-  guardCreateParents(Fs, bridge);
   guardKeptNodes(Fs, plugin.handled);
   guardStaleNodes(Fs, plugin);
   guardVanished(Fs);
@@ -1909,56 +1907,12 @@ function guardRenames(Fs: LiveMountFsApi): void {
   };
 }
 
-const O_CREAT = 0o100;
-
-function aboveOf(path: string): string {
-  const norm = path.replace(/\/+$/, '') || '/';
-  if (norm === '/') return '/';
-  const slash = norm.lastIndexOf('/');
-  const parent = slash <= 0 ? '/' : norm.slice(0, slash);
-  if (parent === '/') return '/';
-  const above = parent.lastIndexOf('/');
-  return above <= 0 ? '/' : parent.slice(0, above);
-}
-
-function absoluteCreatePath(Fs: LiveMountFsApi, path: string): string | undefined {
-  if (typeof path !== 'string' || path.length === 0) return undefined;
-  if (path.startsWith('/')) return normalizePath(path);
-  const cwd = Fs.cwd?.();
-  if (typeof cwd !== 'string') return undefined;
-  return resolvePath(cwd, path);
-}
-
-function refreshCreateParent(Fs: LiveMountFsApi, bridge: SyncFsPosixBridge, path: string): void {
-  const abs = absoluteCreatePath(Fs, path);
-  if (abs === undefined) return;
-  bridge.changes?.recordCreateParentRefresh();
-  try {
-    bridge.readdir(aboveOf(abs));
-  } catch {}
-}
-
-function oncePastStaleParent<T>(
-  Fs: LiveMountFsApi,
-  bridge: SyncFsPosixBridge,
-  path: string,
-  op: () => T
-): T {
-  try {
-    return op();
-  } catch (err) {
-    if ((err as { errno?: number }).errno !== wasiErrno('ENOENT')) throw err;
-    refreshCreateParent(Fs, bridge, path);
-    return op();
-  }
-}
-
-function destinationParent(Fs: LiveFsApi, to: string): LiveFsNode {
-  const lookup = () => Fs.lookupPath!(to, { parent: true }).node as LiveFsNode;
+function retryMissingLookup<T>(Fs: LiveFsApi, lookup: () => T, onMiss?: () => void): T {
   try {
     return lookup();
   } catch (err) {
-    if ((err as { errno?: number }).errno !== wasiErrno('ENOENT')) throw err;
+    if ((err as { errno?: number }).errno !== wasiErrno('ENOENT') || Fs.sliccFreshParent) throw err;
+    onMiss?.();
     const was = Fs.sliccFreshParent;
     Fs.sliccFreshParent = true;
     try {
@@ -1969,25 +1923,8 @@ function destinationParent(Fs: LiveFsApi, to: string): LiveFsNode {
   }
 }
 
-function guardCreateParents(Fs: LiveMountFsApi, bridge: SyncFsPosixBridge): void {
-  if (Fs.sliccCreateParent) return;
-  Fs.sliccCreateParent = true;
-  const mkdir = Fs.mkdir?.bind(Fs);
-  if (mkdir) {
-    Fs.mkdir = (path, mode) => oncePastStaleParent(Fs, bridge, path, () => mkdir(path, mode));
-  }
-  const symlink = Fs.symlink?.bind(Fs);
-  if (symlink) {
-    Fs.symlink = (target, path) =>
-      oncePastStaleParent(Fs, bridge, path, () => symlink(target, path));
-  }
-  const open = Fs.open?.bind(Fs);
-  if (open) {
-    Fs.open = (path, flags, mode) => {
-      if ((flags & O_CREAT) === 0) return open(path, flags, mode);
-      return oncePastStaleParent(Fs, bridge, path, () => open(path, flags, mode));
-    };
-  }
+function destinationParent(Fs: LiveFsApi, to: string): LiveFsNode {
+  return retryMissingLookup(Fs, () => Fs.lookupPath!(to, { parent: true }).node as LiveFsNode);
 }
 
 export interface LiveChownFs extends LiveFsApi {
@@ -2323,11 +2260,28 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
     if (long) fail('ENAMETOOLONG');
     return childIn(lookupNode, parent, name, opts, last);
   };
+  const countRefresh = () => root().mount?.opts?.bridge?.changes?.recordCreateParentRefresh();
+  let creating: string | undefined;
+  function withCreatePath<T>(path: string, op: () => T): T {
+    const was = creating;
+    creating = path;
+    try {
+      return op();
+    } finally {
+      creating = was;
+    }
+  }
   function looked(
     path: string,
     opts?: LookupOpts & { noent_okay?: false }
   ): { node: LiveFsNode; path: string };
   function looked(path: string, opts: LookupOpts = {}): { node?: LiveFsNode; path: string } {
+    if (creating === path && (opts.parent || opts.noent_okay)) {
+      return retryMissingLookup(Fs, () => walk(path, opts), countRefresh);
+    }
+    return walk(path, opts);
+  }
+  function walk(path: string, opts: LookupOpts): { node?: LiveFsNode; path: string } {
     checkLength(path);
     const { parts, at } = startWalk(Fs, root, path, opts);
     const slash = !opts.parent && trailing(path);
@@ -2364,7 +2318,7 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
     looked(stripped(path), { follow: false });
     return fail('EEXIST');
   };
-  return { fail, dot, looked, parent, searched, taken, checkLength };
+  return { fail, dot, looked, parent, searched, taken, checkLength, withCreatePath };
 }
 
 export function finalDots(Fs: LiveDotsFs): void {
@@ -2374,7 +2328,7 @@ export function finalDots(Fs: LiveDotsFs): void {
   Fs.sliccOperandSize = (path) => {
     if (overPath(path)) throw new Fs.ErrnoError(wasiErrno('ENAMETOOLONG'));
   };
-  const { fail, dot, looked, parent, searched, taken, checkLength } = dotChecks(
+  const { fail, dot, looked, parent, searched, taken, checkLength, withCreatePath } = dotChecks(
     Fs,
     () => lookupPath('/').node as LiveFsNode,
     (parent, name) => (Fs.lookupNode as LookupNode)(parent, name)
@@ -2415,7 +2369,7 @@ export function finalDots(Fs: LiveDotsFs): void {
       }
       if (!trailing(from) && !trailing(to)) return rename.call(Fs, from, to);
       checkLength(from);
-      parent(to);
+      retryMissingLookup(Fs, () => parent(to));
       const node = looked(stripped(from), { follow: false }).node as LiveFsNode;
       if (!Fs.isDir(node.mode)) fail('ENOTDIR');
       const was = Fs.sliccRenameDirectory;
@@ -2431,7 +2385,8 @@ export function finalDots(Fs: LiveDotsFs): void {
     Fs.symlink = (target, path) => {
       if (overPath(target)) fail('ENAMETOOLONG');
       const dotted = FINAL_DOT.test(path);
-      if (!dotted && !trailing(path)) return symlink.call(Fs, target, path);
+      if (!dotted && !trailing(path))
+        return withCreatePath(path, () => symlink.call(Fs, target, path));
       if (target === '') fail('ENOENT');
       if (!dotted) return taken(path);
       dot(path);
@@ -2440,16 +2395,18 @@ export function finalDots(Fs: LiveDotsFs): void {
   }
   if (mknod) {
     Fs.mknod = (path, mode, dev) =>
-      trailing(path) && !Fs.isDir(mode) ? taken(path) : mknod.call(Fs, path, mode, dev);
+      trailing(path) && !Fs.isDir(mode)
+        ? taken(path)
+        : withCreatePath(path, () => mknod.call(Fs, path, mode, dev));
   }
   if (open) {
     Fs.open = (...args: unknown[]) => {
       const [path, flags] = args;
-      if (typeof path !== 'string' || !(Number(flags) & O_CREAT_FLAG) || !trailing(path)) {
-        return open.apply(Fs, args);
-      }
+      if (typeof path !== 'string' || !(Number(flags) & O_CREAT_FLAG)) return open.apply(Fs, args);
+      if (!trailing(path)) return withCreatePath(path, () => open.apply(Fs, args));
       checkLength(path);
-      searched(looked(stripped(path), { parent: true }).node as LiveFsNode);
+      const to = stripped(path);
+      withCreatePath(to, () => searched(looked(to, { parent: true }).node));
       return fail('EISDIR');
     };
   }
