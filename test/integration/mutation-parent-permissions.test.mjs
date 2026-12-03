@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Dac } from '../../src/fs/dac.ts';
+import { attachKernel, createNodeKernel } from '../../dist/node.js';
+import { Dac, inParent } from '../../src/fs/dac.ts';
 import { MemoryMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { userCred } from '../../src/kernel/cred.ts';
@@ -11,6 +12,56 @@ import { mintSyncFsToken, revokeSyncFsToken } from '../../src/realm/sync-fs-toke
 const parent = '/work/parent';
 const leaf = parent + '/leaf';
 const source = '/work/source';
+
+for (const mode of [0o733, 0o700]) {
+  test(`a parent appearing during the exact lookup is checked again with its actual ${mode.toString(8)} mode`, async (t) => {
+    const root = memoryRoot(),
+      meta = new MemoryMeta();
+    const fs = new OpfsFs(root, meta),
+      peer = new OpfsFs(root, meta);
+    fs.trackOwners();
+    peer.trackOwners();
+    await peer.mkdir('/work', { owner: { uid: 1001, gid: 1001, mode: 0o700 } });
+    await assert.rejects(fs.lstat(parent), { code: 'ENOENT' });
+    const stat = fs.linkEntryStat.bind(fs);
+    let installed = false,
+      checked = false;
+    t.mock.method(fs, 'linkEntryStat', async (path, follow) => {
+      if (!installed && path === parent && follow) {
+        await peer.mkdir(parent, { owner: { uid: 0, gid: 0, mode } });
+        installed = true;
+      } else if (installed && path === parent && !follow) checked = true;
+      return stat(path, follow);
+    });
+    const result = inParent(
+      { fs, pid: 2, cred: userCred(1001, 1001), dac: new Dac('enforce') },
+      'mkdir',
+      leaf
+    );
+    if (mode === 0o700) await assert.rejects(result, { code: 'EACCES' });
+    else await result;
+    assert.equal(checked, true);
+  });
+}
+
+test('a client write under a missing parent respects the protection of its filesystem view', async (t) => {
+  const root = memoryRoot();
+  await root.getDirectoryHandle('packages', { create: true });
+  const kernel = await createNodeKernel({
+    root,
+    users: 'enforce',
+    protect: { paths: ['/packages'] },
+  });
+  t.after(() => kernel.terminate());
+  await kernel.users.add({ name: 'worker' });
+  const client = await attachKernel(await kernel.connect({ user: 'worker' }));
+  t.after(() => client.close());
+  await assert.rejects(client.fs.writeFile('/packages/uninstalled/data', 'x'), { code: 'EROFS' });
+  await assert.rejects(client.fs.writeFile('/home/worker/uninstalled/data', 'x'), {
+    code: 'ENOENT',
+  });
+});
+
 const requests = [
   { op: 'copy', path: source, arg2: leaf, exclusive: true },
   { op: 'copy', path: source, arg2: leaf },

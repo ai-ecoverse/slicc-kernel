@@ -273,18 +273,19 @@ async function parentAccess(
     stat: (path: string) => linkStat(g.fs, path, true),
     readlink: (path: string) => g.fs.readlink(path),
   };
-  const walked = await access(exact, g.cred, parent, W_OK | X_OK, options);
-  if (walked.denied === undefined) {
-    try {
-      if (!(await exact.stat(parent)).isDirectory) throw fsError('ENOTDIR', parent);
-    } catch (err) {
-      if (recursive && walked.missing && (err as { code?: string }).code === 'ENOENT')
-        return walked;
-      throw err;
-    }
-    if (walked.missing) throw fsError('EAGAIN', parent);
+  const check = () => access(exact, g.cred, parent, W_OK | X_OK, options);
+  const walked = await check();
+  if (walked.denied !== undefined) return walked;
+  try {
+    if (!(await exact.stat(parent)).isDirectory) throw fsError('ENOTDIR', parent);
+  } catch (err) {
+    if (recursive && walked.missing && (err as { code?: string }).code === 'ENOENT') return walked;
+    throw err;
   }
-  return walked;
+  if (!walked.missing) return walked;
+  const current = await check();
+  if (current.missing) throw fsError('ENOENT', parent);
+  return current;
 }
 
 export async function inParent(
