@@ -1,0 +1,48 @@
+name: Isolated OPFS removal benchmark
+on:
+  push:
+    branches: [bb/bench-2364-chrome-rm-thr_88bjnp24gu]
+permissions:
+  contents: read
+concurrency:
+  group: isolated-opfs-2364
+  cancel-in-progress: true
+jobs:
+  paired-chrome:
+    runs-on: cloud-run-job
+    timeout-minutes: 50
+    env:
+      SLICC_HEADLESS: '0'
+      SLICC_NICE: '0'
+      SLICC_PROFILE: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '>=26.13.0 <27'
+      - run: npm ci
+      - name: Build three pinned kernels and check ordering
+        run: |
+          node tools/bench-2364-build.mjs
+          node --test --test-concurrency=1 test/integration/directory-create-races.test.mjs test/integration/directory-meta-cost.test.mjs test/integration/meta-transaction-completion.test.mjs
+      - name: Install CI browser
+        run: |
+          deps=()
+          if [ "$(id -u)" = 0 ] || sudo -n true 2>/dev/null; then deps=(--with-deps); fi
+          npx --no-install slicc-cdp install-browser "${deps[@]}"
+          if ! command -v Xvfb >/dev/null; then
+            if [ "$(id -u)" = 0 ]; then apt-get update -qq && apt-get install -y -qq xvfb; else sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; fi
+          fi
+      - name: Measure paired shell rm -rf
+        run: |
+          set -o pipefail
+          node --test --test-concurrency=1 test/integration/bench-2364-browser.mjs | tee "$RUNNER_TEMP/opfs-2364.log"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: paired-opfs-removal
+          path: ${{ runner.temp }}/opfs-2364.log
+          if-no-files-found: ignore
