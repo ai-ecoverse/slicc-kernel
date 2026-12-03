@@ -801,6 +801,16 @@ class SqliteDirectoryHandle extends SqliteHandle {
     return row;
   }
 
+  directoryIdAt(path: string): string | undefined {
+    let dir = this.files.node(this.id);
+    if (!dir?.dir) return undefined;
+    for (const name of path.split('/').filter(Boolean)) {
+      dir = this.files.child(dir.id, name);
+      if (!dir?.dir) return undefined;
+    }
+    return String(dir.id);
+  }
+
   async copyFileExclusive(name: string, file: File): Promise<SqliteFileHandle | undefined> {
     this.present();
     valid(name);

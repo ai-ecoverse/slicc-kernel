@@ -223,6 +223,17 @@ class MemoryDirectory {
     if (this.removed) fail('NotFoundError');
   }
 
+  directoryIdAt(path: string): string | undefined {
+    let dir: MemoryDirectory = this;
+    if (dir.removed) return undefined;
+    for (const name of path.split('/').filter(Boolean)) {
+      const child = dir.children.get(name);
+      if (child?.kind !== 'directory' || child.removed) return undefined;
+      dir = child;
+    }
+    return entryId(dir);
+  }
+
   private make(name: string, kind: Handle['kind']): Handle {
     this.budget?.entry(1);
     const child = kind === 'file' ? new MemoryFile(name, this) : new MemoryDirectory(name, this);

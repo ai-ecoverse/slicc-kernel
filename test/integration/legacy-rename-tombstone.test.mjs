@@ -156,8 +156,8 @@ test('a reused destination parent is not evidence of an uncommitted rename', asy
 
 test('an interrupted migration commits its manifest before a later replay sees a reused destination', async (t) => {
   const { root, meta, path } = await legacy('coordinated'),
-    move = meta.move.bind(meta);
-  const crash = t.mock.method(meta, 'move', async (...args) => {
+    move = meta.moveIfVacant.bind(meta);
+  const crash = t.mock.method(meta, 'moveIfVacant', async (...args) => {
     await move(...args);
     if (args[0] === '/old') throw Object.assign(Error('interrupted'), { code: 'EIO' });
   });

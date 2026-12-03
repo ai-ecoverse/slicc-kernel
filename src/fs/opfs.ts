@@ -11,6 +11,8 @@ import { longParent, overName, overPath } from './limits.ts';
 import {
   MemoryMeta,
   type MetaEntry,
+  type MetaMoveGuard,
+  type MetaMoveRoot,
   type MetaStore,
   type MetaTransactions,
   type MetaUpdate,
@@ -187,7 +189,7 @@ export function translate(err: unknown, path: string, op: OpfsOp = 'lookup', map
 
 const META_OPS = ['get', 'update', 'move', 'remove', 'links', 'under', 'all'] as const;
 
-type MetaOp = (typeof META_OPS)[number] | 'fresh';
+type MetaOp = (typeof META_OPS)[number] | 'fresh' | 'moveIfVacant';
 
 const FILE_ID_TRIES = 3;
 
@@ -202,7 +204,9 @@ function sidecar(meta: MetaStore): MetaStore {
         .catch((err: unknown) => {
           throw translate(err, pathOf(args), 'sidecar', false);
         });
-  const names = meta.fresh ? [...META_OPS, 'fresh' as const] : META_OPS;
+  const names: MetaOp[] = [...META_OPS];
+  if (meta.fresh) names.push('fresh');
+  if (meta.moveIfVacant) names.push('moveIfVacant');
   const ops = Object.fromEntries(names.map((op) => [op, guarded(op)])) as unknown as MetaStore;
   const { updateMany } = meta;
   ops.updateMany = updateMany
@@ -2836,19 +2840,24 @@ export class OpfsFs implements KernelFs {
     intent: string,
     copies: Copies,
     emptyBackup?: string,
-    lock?: string
-  ) {
+    lock?: string,
+    guard?: MetaMoveGuard
+  ): Promise<boolean> {
     const { ino, ...owner } = root;
-    const entries = await this.meta.get([from, to]);
+    const entries = guard ? [] : await this.meta.get([from, to]);
     let mark = entries[0];
     if (!mark?.vacated || entries[1]?.ino !== ino) {
       mark = vacatedAt(from, await copies.manifest?.marker(to));
-      await this.meta.move(
-        from,
-        to,
-        (entry) => ({ ...occupied(entry), ...owner, ino, path: to, ctimeMs: Date.now() }),
-        mark
-      );
+      const carry: MetaMoveRoot = (entry) => ({
+        ...occupied(entry),
+        ...owner,
+        ino,
+        path: to,
+        ctimeMs: Date.now(),
+      });
+      if (guard) {
+        if (!(await this.meta.moveIfVacant?.(from, to, carry, mark, guard))) return false;
+      } else await this.meta.move(from, to, carry, mark);
     }
     if (!emptyBackup) await this.releaseSource(intent, from, to, mark.ino as number, lock);
     this.movePending(from, to);
@@ -2857,8 +2866,9 @@ export class OpfsFs implements KernelFs {
     this.touch(Date.now(), parentOf(from), parentOf(to));
     if (emptyBackup) {
       await this.intend({ from, to, root, emptyBackup, cleanupOnly: true }, intent);
-      return this.cleanSwapIntent(intent, emptyBackup);
+      await this.cleanSwapIntent(intent, emptyBackup);
     }
+    return true;
   }
 
   private async sourceId(path: string): Promise<string | undefined> {
@@ -3158,7 +3168,8 @@ export class OpfsFs implements KernelFs {
     }
     if (!left) {
       if ((await this.swapEntry(to))?.kind !== 'directory') throw fsError('EIO', to);
-      return this.commitPrivateCopy(from, to, root, intent, new Copies(this.meta, intent), backup);
+      await this.commitPrivateCopy(from, to, root, intent, new Copies(this.meta, intent), backup);
+      return;
     }
     const staged = await this.swapEntry(backup);
     if (staged) {
@@ -3229,6 +3240,10 @@ export class OpfsFs implements KernelFs {
     const { from, to, root } = rename;
     const stage = /^\..+\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
     if (!root || rename.replace || stage.test(baseOf(from)) || stage.test(baseOf(to))) return false;
+    const lookup = (
+      this.root as FileSystemDirectoryHandle & { directoryIdAt?(path: string): string | undefined }
+    ).directoryIdAt;
+    if (!lookup || !this.meta.moveIfVacant) return false;
     const above = parentOf(to),
       source = await directoryAt(this.root, from),
       parent = await directoryAt(this.root, above);
@@ -3296,16 +3311,30 @@ export class OpfsFs implements KernelFs {
       !(await this.migrationLocated(from, to, proof))
     )
       return false;
-    await this.commitPrivateCopy(
+    return this.commitPrivateCopy(
       from,
       to,
       { ...root, ino: generation },
       intent,
       copies,
       undefined,
-      rename.lock
+      rename.lock,
+      {
+        paths: [intent, from, ...prefixes(above)],
+        accepts: ([current, mark, ...parents]) =>
+          !!current?.rename?.migration &&
+          current.rename.at === rename.at &&
+          current.rename.sourceCleanup === undefined &&
+          sameMigration(current.rename.migration, proof) &&
+          mark?.vacated === true &&
+          mark.ino === generation &&
+          !mark.copyCommit &&
+          !parents.some((p) => p?.vacated || p?.link !== undefined) &&
+          lookup.call(this.root, from) === sourceId &&
+          lookup.call(this.root, above) === parentId &&
+          lookup.call(this.root, to) === targetId,
+      }
     );
-    return true;
   }
 
   private async oldCopy(intent: string, from: string, to: string, at: number, generation: number) {
