@@ -59,6 +59,7 @@ import {
 import type { ClipboardBroker, ClipboardChannel, ClipboardStamp } from './clipboard.ts';
 import { type Cred, type CredChange, changeCred, copyCred, ROOT } from './cred.ts';
 import type { DeviceMetaChange, DeviceNodes, DeviceStamp } from './devices.ts';
+import type { DirectoryTickets } from './directory-tickets.ts';
 import { EMBEDDER_PATH, type EmbedderBroker, type EmbedderCaller } from './embedder.ts';
 import { EPOLL_OPS, type EpollSyscall, epollSyscall } from './epoll.ts';
 import { EventFd } from './eventfd.ts';
@@ -240,6 +241,17 @@ export type WasmSyscall = { rootVersion?: number } & (
       directoryLease?: true;
       parent?: DirectoryBasis;
     }
+  | {
+      op: 'fd-directory-track';
+      slot: number;
+      path: string;
+      id: string;
+      pathOnly?: true;
+      parent?: DirectoryBasis;
+    }
+  | { op: 'fd-directory-inspect'; slot: number; ticket: number; full?: true }
+  | { op: 'fd-directory-promote'; slot: number; ticket: number }
+  | { op: 'fd-directory-promote-route'; slot: number; ticket: number }
   | { op: 'fd-search-dir'; fd: number; hold?: true }
   | { op: 'fd-directory-route'; fd: number; directoryLease?: true }
   | { op: 'fd-directory-state'; fd: number; full?: true; directoryLease?: true }
@@ -522,6 +534,10 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'fd-dup',
   'fd-reopen',
   'fd-reserve',
+  'fd-directory-track',
+  'fd-directory-inspect',
+  'fd-directory-promote',
+  'fd-directory-promote-route',
   'fd-search-dir',
   'fd-directory-route',
   'cwd-route',
@@ -720,6 +736,7 @@ export interface WasmProcessOptions {
   cwdUp?: HeldOptions['cwdUp'];
   cwdRoute?: () => { root: string; id: string } | null;
   trackDirectory?: TrackDirectory;
+  directoryTickets?: DirectoryTickets;
 
   cwdChdir?: ChangeDirectory;
 
@@ -911,6 +928,9 @@ export class WasmProcess {
   readonly pid: number;
 
   readonly fds: FdTable;
+  get directorySlots(): SharedArrayBuffer | undefined {
+    return this.options.directoryTickets?.slots.buffer;
+  }
 
   private readonly options: WasmProcessOptions;
 
@@ -2384,8 +2404,17 @@ export class WasmProcess {
           kind: 'json',
           json: await this.reserve(req.fd, req.min, req.meta, req.directoryId, req.parent),
         };
+      case 'fd-directory-track':
+      case 'fd-directory-inspect':
+      case 'fd-directory-promote':
+      case 'fd-directory-promote-route':
+        return { ok: true, kind: 'json', json: await this.directoryTicket(req) };
       case 'fd-directory-state':
-        return { ok: true, kind: 'json', json: await this.directoryState(req.fd, req.full) };
+        return {
+          ok: true,
+          kind: 'json',
+          json: await this.directoryState(this.fds.get(req.fd), req.full),
+        };
       case 'fd-directory-route': {
         const held = directories.get(this.fds.get(req.fd));
         return {
@@ -2724,13 +2753,48 @@ export class WasmProcess {
     throw new KernelError('EAGAIN');
   }
 
-  private async directoryState(fd: number, full?: true) {
-    const held = directories.get(this.fds.get(fd));
+  private async directoryTicket(
+    req: Extract<
+      FdSyscall,
+      {
+        op:
+          | 'fd-directory-track'
+          | 'fd-directory-inspect'
+          | 'fd-directory-promote'
+          | 'fd-directory-promote-route';
+      }
+    >
+  ) {
+    const tickets = this.options.directoryTickets;
+    if (!tickets) throw new KernelError('EBADF');
+    if (req.op === 'fd-directory-inspect')
+      return this.directoryState(tickets.get(req.slot, req.ticket), req.full);
+    if (req.op === 'fd-directory-promote') return tickets.take(req.slot, req.ticket, this.fds);
+    if (req.op === 'fd-directory-promote-route') {
+      const dir = directories.get(tickets.get(req.slot, req.ticket))!;
+      const root = await dir.current();
+      return { root, id: dir.id, fd: tickets.take(req.slot, req.ticket, this.fds) };
+    }
+    if (!req.id || !Number.isInteger(req.slot) || !heldDirectoryPath(req.path))
+      throw new KernelError('EINVAL');
+    return this.reserve(
+      undefined,
+      3,
+      { dir: req.path, ...(req.pathOnly && { pathOnly: true }) },
+      req.id,
+      req.parent,
+      req.slot
+    );
+  }
+
+  private async directoryState(file: OpenFile, full?: true) {
+    const held = directories.get(file);
     if (!held) return null;
     const st = await held.stat();
     return {
       path: held.meta.dir,
       id: held.id,
+      ...(full && file.file.pathOnly && { pathOnly: true }),
       ...(full && { stat: statJson(st) }),
       ...(held.meta.detached && { detached: statJson(st) }),
     };
@@ -2797,24 +2861,25 @@ export class WasmProcess {
     min = 3,
     meta?: HeldMeta,
     directoryId?: string,
-    parent?: DirectoryBasis
+    parent?: DirectoryBasis,
+    ticket?: number
   ): Promise<number> | number {
     if (parent) {
       if (!meta || !('dir' in meta) || meta.preopen !== undefined || !directoryId)
         throw new KernelError('EINVAL');
-      return this.reserveChild(fd, min, directoryId, meta.pathOnly, parent);
+      return this.reserveChild(fd, min, directoryId, meta.pathOnly, parent, ticket);
     }
     if (!meta || !('dir' in meta) || meta.preopen !== undefined || !heldDirectoryPath(meta.dir))
       return this.reserveFile(fd, min, heldFile(meta));
     if (!this.options.guard && directoryId !== undefined)
-      return this.reserveDirectory(fd, min, meta, directoryId);
+      return this.reserveDirectory(fd, min, meta, directoryId, ticket);
     return this.unmissed(
       async () => meta.dir,
       (path) => this.directoryStat(path),
       (st) => {
         if (directoryId !== undefined && (!st || identityKey(st, meta.dir) !== directoryId))
           throw new KernelError('ENOENT');
-        return this.reserveDirectory(fd, min, meta, st);
+        return this.reserveDirectory(fd, min, meta, st, ticket);
       }
     );
   }
@@ -2824,7 +2889,8 @@ export class WasmProcess {
     min: number,
     id: string,
     pathOnly: true | undefined,
-    parent: DirectoryBasis
+    parent: DirectoryBasis,
+    ticket?: number
   ) {
     const { suffix } = parent;
     if (
@@ -2850,7 +2916,13 @@ export class WasmProcess {
       (st, at) => {
         if (!heldDirectoryPath(at) || !st || identityKey(st, at) !== id)
           throw new KernelError('ENOENT');
-        return this.reserveDirectory(fd, min, { dir: at, ...(pathOnly && { pathOnly }) }, st);
+        return this.reserveDirectory(
+          fd,
+          min,
+          { dir: at, ...(pathOnly && { pathOnly }) },
+          st,
+          ticket
+        );
       }
     );
   }
@@ -2859,10 +2931,10 @@ export class WasmProcess {
     fd: number | undefined,
     min: number,
     meta: { dir: string },
-    st?: FsStat | string
+    st?: FsStat | string,
+    ticket?: number
   ): number {
     const file = heldFile(meta);
-    const at = this.reserveFile(fd, min, file);
     if (st) {
       const held = new OpenDirectory(meta, st, async (path) => {
         await this.replacements?.landed?.(path);
@@ -2872,13 +2944,17 @@ export class WasmProcess {
       if (this.options.trackDirectory)
         file.onClose(this.options.trackDirectory(meta, (st) => held.remember(st), held.id));
     }
-    return at;
+    if (ticket !== undefined) return this.options.directoryTickets!.put(ticket, file);
+    return this.reserveFile(fd, min, file);
   }
 
   private reserveFile(fd: number | undefined, min: number, file: OpenFile): number {
     if (fd === undefined) fd = this.fds.install(file, Math.max(3, min));
     else {
-      if (this.fds.has(fd)) throw new KernelError('EBADF');
+      if (this.fds.has(fd)) {
+        void file.release();
+        throw new KernelError('EBADF');
+      }
       this.fds.installAt(fd, file);
     }
     return fd;
@@ -3256,6 +3332,7 @@ export class WasmProcess {
         this.adoptExec(req.pid);
         this.options.jobs?.exec(this.pid, req.pid);
 
+        this.options.directoryTickets?.close();
         await this.fds.closeAll();
         try {
           const waited = await this.children.wait(req.pid, false);
@@ -3619,6 +3696,7 @@ export class WasmProcess {
     this.gone.abort();
     this.die();
     this.clearAlarm();
+    this.options.directoryTickets?.close();
     this.interrupt.abort();
     this.options.locks?.release(this.pid);
     for (const owner of this.lockOwners) this.options.locks?.release(owner);

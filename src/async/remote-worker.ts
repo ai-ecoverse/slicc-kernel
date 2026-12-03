@@ -213,7 +213,15 @@ class KernelSide {
   }
 
   wire(init: WasmProcessInitMsg, image: string): AsyncProcessInit {
-    const { sab: _sab, changes: _changes, held, program, fork, ...rest } = init;
+    const {
+      sab: _sab,
+      changes: _changes,
+      directorySlots: _directorySlots,
+      held,
+      program,
+      fork,
+      ...rest
+    } = init;
     const memory = fork?.memory;
     let forkWire: AsyncProcessInit['fork'];
     if (fork && memory && memory.byteLength > this.max) {
