@@ -119,6 +119,7 @@ export interface SyncFsRequest {
   nofollow?: boolean;
   direct?: boolean;
   freshParent?: true;
+  forOpen?: true;
   opening?: boolean;
   devs?: true;
 }
@@ -154,6 +155,7 @@ export const SYNC_FS_READ_ONLY: ReadonlySet<string> = new Set([
 ]);
 
 export interface SyncFsBridgeStat {
+  pendingIdentity?: true;
   plainDir?: true;
   isFile: boolean;
   isDirectory: boolean;
@@ -216,6 +218,7 @@ export interface SyncFsPosixBridge {
   writeFile(path: string, bytes: Uint8Array, open?: boolean): void;
   stat(path: string): SyncFsBridgeStat;
   lstat(path: string, freshParent?: true): SyncFsBridgeStat;
+  openStat?(path: string, follow: boolean, want: number): SyncFsBridgeStat;
   readdir(path: string): string[];
   exists(path: string): boolean;
   mkdir(path: string, mode?: number): void;
@@ -278,6 +281,17 @@ export interface SyncFsRenames {
   renames: Array<[string, string]>;
 }
 
+export function backedOpenStat(
+  fs: SyncFsPosixBridge,
+  path: string,
+  follow: boolean,
+  want: number
+): SyncFsBridgeStat {
+  const st = fs.openStat?.(path, follow, want);
+  if (!st || st.pendingIdentity) throw syncError('ESTALE', path);
+  return st;
+}
+
 export function withWriteHold<T>(
   fs: SyncFsPosixBridge,
   path: string,
@@ -333,6 +347,7 @@ export function parseSyncFsStat(json: unknown): SyncFsBridgeStat | null {
     isFile: s.isFile,
     isDirectory: s.isDirectory,
     ...(s.plainDir === true && s.isDirectory ? { plainDir: true } : {}),
+    ...(s.pendingIdentity === true ? { pendingIdentity: true } : {}),
     isSymbolicLink: s.isSymbolicLink,
     ...(s.isSocket === true ? { isSocket: true } : {}),
     ...(s.isFifo === true ? { isFifo: true } : {}),

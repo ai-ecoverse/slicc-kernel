@@ -37,7 +37,7 @@ export interface FilesystemHandlers {
   mount?(
     info: MountRequestInfo
   ): Promise<DriverCapabilities | undefined> | DriverCapabilities | undefined;
-  getattr(path: string): Promise<DriverAttr>;
+  getattr(path: string, forOpen?: true): Promise<DriverAttr>;
   readdir(path: string): Promise<DriverEntry[]>;
   open(path: string, flags: OpenFlags): Promise<number>;
   read(fh: number, offset: number, size: number): Promise<Uint8Array>;
@@ -155,7 +155,7 @@ async function dispatch(
 ): Promise<unknown> {
   switch (req.op) {
     case 'getattr':
-      return h.getattr(req.path);
+      return h.getattr(req.path, req.forOpen);
     case 'readdir':
       return h.readdir(req.path);
     case 'open':

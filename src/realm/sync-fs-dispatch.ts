@@ -37,6 +37,7 @@ import {
   mayLink,
   type NewOwner,
   type PwriteOptions,
+  publishForOpen,
   rangedOps,
 } from '../fs/types.ts';
 import { joinName, parentOf, realTarget } from '../fs/walk.ts';
@@ -68,6 +69,7 @@ export function toErrno(err: unknown): SyncFsResult {
 
 export interface SyncFsStatJson {
   gen?: number;
+  pendingIdentity?: true;
   isDirectory: boolean;
   isFile: boolean;
   isSymbolicLink: boolean;
@@ -104,6 +106,7 @@ export function statJson(s: FsStat): SyncFsStatJson {
     atimeMs: s.atime.getTime(),
     ctimeMs: s.ctime.getTime(),
     ino: s.ino,
+    ...(s[publishForOpen] && { pendingIdentity: true as const }),
     ...(s.fid !== undefined ? { fid: s.fid } : {}),
     ...(s.nlink !== undefined ? { nlink: s.nlink } : {}),
     ...(s.dev !== undefined ? { dev: s.dev } : {}),
@@ -298,6 +301,36 @@ async function runLink(
   return done;
 }
 
+async function requestStat(
+  entry: SyncFsTokenEntry,
+  path: string,
+  req: SyncFsRequest
+): Promise<FsStat> {
+  if (req.forOpen) return statForOpen(entry, path, req);
+  if (req.op === 'stat') return entry.fs.stat(path);
+  if (req.freshParent && entry.fs.linkEntryStat) return entry.fs.linkEntryStat(path, false);
+  return entry.fs.lstat(path);
+}
+
+async function statForOpen(
+  entry: SyncFsTokenEntry,
+  path: string,
+  req: SyncFsRequest
+): Promise<FsStat> {
+  const look = () => (req.op === 'stat' ? entry.fs.stat(path) : entry.fs.lstat(path));
+  const st = await look();
+  const publish = st[publishForOpen];
+  if (!publish) return st;
+  const want = (req.mode ?? 0) & (HOLD_READ | HOLD_WRITE);
+  await opening(entry, path, want);
+  await writing(entry, path, want);
+  if (want) await entry.source?.open(path);
+  await publish();
+  const current = await look();
+  if (current[publishForOpen]) throw syncError('ESTALE', path);
+  return current;
+}
+
 async function run(
   entry: SyncFsTokenEntry,
   path: string,
@@ -314,7 +347,7 @@ async function run(
       return json(await fs.exists(path));
     case 'stat': {
       const gen = entry.replacements?.generation();
-      const found = await shownAs(entry, path, await fs.stat(path));
+      const found = await shownAs(entry, path, await requestStat(entry, path, req));
       const st = {
         ...statJson(found),
         ...(found.isDirectory && found.directoryPath === req.path ? { plainDir: true } : {}),
@@ -323,10 +356,7 @@ async function run(
     }
     case 'lstat': {
       const gen = entry.replacements?.generation();
-      const found =
-        req.freshParent && fs.linkEntryStat
-          ? await fs.linkEntryStat(path, false)
-          : await fs.lstat(path);
+      const found = await requestStat(entry, path, req);
       const st = statJson(await shownAs(entry, path, found));
       return json(gen === undefined ? st : { ...st, gen });
     }

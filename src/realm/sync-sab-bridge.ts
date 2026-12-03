@@ -414,6 +414,11 @@ export function createSyncFsSabBridge(
     keptStat: (handle, identity) =>
       statReply(json({ op: 'stat', path: '/', handle, ...(identity && { identity }) }, '/'), '/'),
     stat: (path) => statReply(json({ op: 'stat', path, ...direct }, path), path),
+    openStat: (path, follow, want) =>
+      statReply(
+        json({ op: follow ? 'stat' : 'lstat', path, forOpen: true, mode: want }, path),
+        path
+      ),
     lstat: (path, freshParent) =>
       statReply(
         json({ op: 'lstat', path, ...direct, ...(freshParent && { freshParent }) }, path),

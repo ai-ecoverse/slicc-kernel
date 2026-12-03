@@ -12,6 +12,7 @@ export interface HeardChange {
 }
 
 export const directoryRef = Symbol('directoryRef');
+export const publishForOpen = Symbol('publishForOpen');
 
 export interface MkdirGuard {
   cred: Readonly<Cred>;
@@ -35,6 +36,7 @@ export interface MkdirOptions extends Partial<CheckedParent> {
 
 export interface FsStat {
   [directoryRef]?: object | null;
+  [publishForOpen]?: () => Promise<void>;
   directoryPath?: string;
   isFile: boolean;
   isDirectory: boolean;

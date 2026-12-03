@@ -16,6 +16,7 @@ import {
 import type { HeldCwd, HeldCwdReply } from '../../kernel/held-cwd.ts';
 import type { FdInfo, WasmSyscall } from '../../kernel/process.ts';
 import {
+  backedOpenStat,
   checkDetachedAccess,
   type DirectoryBasis,
   type DirectoryRoute,
@@ -1236,7 +1237,9 @@ export class WasiFds {
     exclusive: boolean,
     current: boolean
   ): number {
-    const s = nofollow ? this.lstatOrMissing(path) : this.statOrMissing(path);
+    let s = nofollow ? this.lstatOrMissing(path) : this.statOrMissing(path);
+    if (!exclusive && s?.pendingIdentity && !s.escape)
+      s = backedOpenStat(this.fs, path, !nofollow, holdAccess(wantOf(oflags, rights)));
     if (s?.isSymbolicLink) throw new WasiError(exclusive ? 'EEXIST' : 'ELOOP');
     if (exclusive && s) throw new WasiError('EEXIST');
     if (s?.escape !== undefined) {
@@ -1742,9 +1745,13 @@ function entryOf(info: FdInfo): WasiEntry | undefined {
 }
 
 function holdMode(want: number, oflags: number, created: boolean, owners: boolean): number {
-  const access = (want & 4 ? HOLD_READ : 0) | (want & 2 ? HOLD_WRITE : 0);
+  const access = holdAccess(want);
   const lookup = created || oflags & OFLAGS.EXCL ? 0 : HOLD_RELOOKUP;
   return access | lookup | (created && owners ? HOLD_CREATED : 0);
+}
+
+function holdAccess(want: number): number {
+  return (want & 4 ? HOLD_READ : 0) | (want & 2 ? HOLD_WRITE : 0);
 }
 
 function wantOf(oflags: number, rights: bigint): number {

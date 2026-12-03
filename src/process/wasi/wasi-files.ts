@@ -948,6 +948,20 @@ function cachedRoutes(
   };
 }
 
+function openStats(
+  bridge: SyncFsPosixBridge,
+  invalidate: () => void
+): Pick<SyncFsPosixBridge, 'openStat'> {
+  const open = bridge.openStat;
+  if (!open) return {};
+  return {
+    openStat: (path, follow, want) => {
+      invalidate();
+      return open.call(bridge, path, follow, want);
+    },
+  };
+}
+
 export function cachingBridge(
   bridge: SyncFsPosixBridge,
   now: () => number = () => performance.now(),
@@ -1059,6 +1073,7 @@ export function cachingBridge(
       }
       return bridge.readlink(p, follow);
     },
+    ...openStats(bridge, invalidate),
     stat: (p) => cached(stats, p, () => bridge.stat(p)),
     lstat: (p) => cached(lstats, p, () => bridge.lstat(p)),
     exists: (p) => {

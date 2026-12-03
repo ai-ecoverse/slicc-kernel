@@ -30,6 +30,7 @@ export interface DriverAttr {
   mode?: number;
   ino?: number;
   pathIno?: true;
+  pendingIdentity?: true;
   nlink?: number;
   etag?: string;
   uid?: number;
@@ -64,7 +65,7 @@ export interface MountRequestInfo {
 }
 
 export type DriverCall =
-  | { op: 'getattr'; path: string }
+  | { op: 'getattr'; path: string; forOpen?: true }
   | { op: 'readdir'; path: string }
   | ({
       op: 'open';

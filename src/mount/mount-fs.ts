@@ -20,6 +20,7 @@ import {
   type OwnerChange,
   type Perm,
   type PwriteOptions,
+  publishForOpen,
   redirectOf,
 } from '../fs/types.ts';
 import type { KeptFile, UnlinkHolder } from '../fs/unlinked.ts';
@@ -1695,7 +1696,19 @@ class MountFs implements KernelFs {
 
   private statWriting(attr: DriverAttr, real: string, mount: Mount): FsStat {
     const ends = (this.table.writing(real)?.extents ?? []).map(([, end]) => end);
-    return statOf({ ...attr, size: Math.max(attr.size, ...ends) }, real, mount);
+    const st = statOf({ ...attr, size: Math.max(attr.size, ...ends) }, real, mount);
+    if (attr.pendingIdentity)
+      st[publishForOpen] = async () => {
+        const found = this.at(real);
+        if (found?.mount !== mount) throw errnoError('ESTALE', real);
+        await this.table.commit(real);
+        try {
+          await mount.conn.call({ op: 'getattr', path: found.rel, forOpen: true });
+        } finally {
+          this.table.forget(mount, real);
+        }
+      };
+    return st;
   }
 
   async stat(path: string, redirects = 0, exact = false): Promise<FsStat> {
