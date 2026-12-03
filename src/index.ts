@@ -337,6 +337,7 @@ export interface Kernel {
   openTerminal(argv: string[], options?: TerminalOptions): Promise<Terminal>;
   connect(options?: ConnectOptions): Promise<MessagePort>;
   sudoRun(request: SudoReplay, options?: SudoRunOptions): Promise<SudoRun>;
+  sudoAudit(): Promise<string[]>;
   readonly users: KernelUsers;
   readonly groups: KernelGroups;
   readonly devices: KernelDevices;
@@ -1090,6 +1091,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Kernel>
     },
     openTerminal,
     sudoRun: (replay, sudoOptions = {}) => sudoRunOn(request, replay, sudoOptions),
+    sudoAudit: async () => (await call({ op: 'sudo-audit' })) as string[],
     ...clientApi(call, bound),
     ...accounts(call, options.users === undefined ? DEFAULT_USERS : options.users),
     setRoutes: async (routes) => void (await call({ op: 'routes', routes })),

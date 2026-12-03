@@ -31,12 +31,6 @@ async function install(kernel, name) {
 
 async function boot(t, { approve = () => PERSON, lines = [] } = {}) {
   const asked = [];
-  const logged = [];
-  const warn = console.warn;
-  console.warn = (...args) => logged.push(args.join(' '));
-  t.after(() => {
-    console.warn = warn;
-  });
   const clock = fakeCronClock();
   const kernel = await createNodeKernel({
     users: 'enforce',
@@ -80,7 +74,8 @@ async function boot(t, { approve = () => PERSON, lines = [] } = {}) {
     clock.advance(ms);
     await kernel.writeFile(`/tmp/${name}.go`, '');
   };
-  const runs = () => logged.filter((line) => line.includes(' ; TIMESTAMP='));
+  const logged = () => kernel.sudoAudit();
+  const runs = async () => (await logged()).filter((line) => line.includes(' ; TIMESTAMP='));
   return {
     kernel,
     clock,
@@ -141,29 +136,103 @@ test('timestamp and replay logs and denial messages bound only the rendered comm
   assert.equal(asked[0].argv.at(-1), word);
   assert.deepEqual(await run('cone'), authorized);
   const auditArgv = [asked[0].path, ...asked[0].argv.slice(1)];
-  bounded(runs().at(-1), auditArgv);
+  bounded((await logged())[0], auditArgv);
+  bounded((await runs()).at(-1), auditArgv);
   const different = word + '-two';
   const other = await kernel.run(['sudo', '-u', 'cone', 'printf', '%s', different], {
     user: 'cone',
     cwd: '/home/cone',
   });
   assert.equal(other.stdout, different);
-  bounded(runs().at(-1), [asked[0].path, '%s', different]);
+  bounded((await runs()).at(-1), [asked[0].path, '%s', different]);
   const replay = await kernel.sudoRun(asked[0]);
   assert.equal((await replay.ended).status, 0);
   bounded(
-    logged.find((line) => line.includes('REPLAY=' + asked[0].id)),
+    (await logged()).find((line) => line.includes('REPLAY=' + asked[0].id)),
     auditArgv
   );
   const denied = await run('scoop');
   assert.equal(denied.status, 1);
   bounded(denied.stderr.trimEnd(), asked[0].argv);
+  const records = await logged();
+  assert.deepEqual(
+    records.map((line) => line.match(/ ; (ALLOWED|TIMESTAMP|REPLAY|DENIED)=/)[1]),
+    ['ALLOWED', 'TIMESTAMP', 'TIMESTAMP', 'REPLAY', 'DENIED']
+  );
+  bounded(records.at(-1), asked[0].argv);
   await policy();
   await assert.rejects(kernel.sudoRun(asked[0]), (err) => {
     assert.equal(err.code, 'EACCES');
     bounded(err.message, asked[0].argv);
     return true;
   });
+  const after = await logged();
+  assert.equal(after.length, records.length + 1);
+  assert.match(after.at(-1), / ; DENIED=/);
+  bounded(after.at(-1), auditArgv);
+});
+
+test('two kernels keep independent sudo decisions without sending them to the host console', async (t) => {
+  const host = [];
+  for (const method of ['warn', 'info', 'log', 'error'])
+    t.mock.method(console, method, (...args) => host.push(args.join(' ')));
+  const first = await boot(t, { approve: () => 'once' });
+  const second = await boot(t, {
+    approve: () => ({ answer: 'deny', message: 'sudo: private approver detail' }),
+  });
+  const run = (k, arg) =>
+    k.kernel.run(['sudo', 'printf', '%s', arg], {
+      user: 'cone',
+      cwd: '/home/cone',
+      env: { NOT_AUDITED: 'private-env-value' },
+    });
+  const [a, b] = await Promise.all([
+    run(first, 'kernel-A\nmarker'),
+    run(second, 'kernel-B-marker'),
+  ]);
+  assert.equal(a.stdout, 'kernel-A\nmarker');
+  assert.equal(b.status, 1, b.stderr);
+  assert.equal(first.asked.length, 1);
+  assert.equal(second.asked.length, 1);
+  const replay = await second.kernel.sudoRun(second.asked[0]);
+  assert.equal((await replay.ended).status, 0);
+  assert.doesNotMatch(host.join('\n'), /kernel-A|kernel-B-marker|COMMAND=/);
+  const left = await first.logged(),
+    right = await second.logged();
+  assert.equal(left.length, 1);
+  assert.equal(right.length, 2);
+  assert.match(right[1], / ; REPLAY=.* ; COMMAND=.*kernel-B-marker/);
+  assert.match(left[0], / ; ALLOWED=once ; COMMAND=.*kernel-A\\nmarker/);
+  assert.match(right[0], / ; DENIED='approval denied' ; COMMAND=.*kernel-B-marker/);
+  assert.doesNotMatch(left[0], /[\r\n]|kernel-B-marker|private-env-value/);
+  assert.doesNotMatch(right.join('\n'), /kernel-A|private approver detail|private-env-value/);
+  left.pop();
+  assert.equal((await first.logged()).length, 1);
+});
+
+test('direct always, its recorded grant, explicit NOPASSWD and a denied command each add one decision', async (t) => {
+  const { kernel, asked, logged, policy } = await boot(t, { approve: () => 'always' });
+  const run = (args, user = 'cone') => kernel.run(['sudo', ...args], { user, cwd: '/tmp' });
+  assert.equal((await run(['printf', 'remembered'])).stdout, 'remembered');
+  assert.equal((await run(['-n', 'printf', 'remembered'])).stdout, 'remembered');
+  assert.equal(asked.length, 1);
+  await policy('NOPASSWD nopw (root) Cmnd /usr/bin/false');
+  assert.notEqual((await run(['-n', 'false'], 'nopw')).status, 0);
+  assert.notEqual((await run(['id', '-u'], 'scoop')).status, 0);
+  assert.equal((await run(['true'], 'root')).status, 0);
+  const lines = await logged();
+  assert.deepEqual(
+    lines.map((l) => l.split(' ; ').at(-2)),
+    [
+      'ALLOWED=always',
+      'ALLOWED=NOPASSWD',
+      'ALLOWED=NOPASSWD',
+      "DENIED='policy does not permit this command'",
+      'ALLOWED=root',
+    ]
+  );
+  assert.match(lines[2], /COMMAND=\/usr\/bin\/false$/);
+  assert.match(lines[3], /COMMAND=id -u$/);
 });
 
 test('long quoted working directories preserve the target and command in sudo audit records', async (t) => {
@@ -179,13 +248,13 @@ test('long quoted working directories preserve the target and command in sudo au
   assert.deepEqual(asked[0].argv, ['true']);
   assert.equal((await run()).status, 0);
   assert.match(
-    runs().at(-1) ?? '',
+    (await runs()).at(-1) ?? '',
     /PWD=.*… ; USER=cone ; TIMESTAMP=global ; COMMAND=\/usr\/bin\/true$/
   );
-  assert.ok(Buffer.byteLength(runs().at(-1)) <= 4096);
+  assert.ok(Buffer.byteLength((await runs()).at(-1)) <= 4096);
   const replay = await kernel.sudoRun(asked[0]);
   assert.equal((await replay.ended).status, 0);
-  const line = logged.find((l) => l.includes('REPLAY=' + asked[0].id));
+  const line = (await logged()).find((l) => l.includes('REPLAY=' + asked[0].id));
   assert.ok(line?.endsWith(`… ; USER=cone ; REPLAY=${asked[0].id} ; COMMAND=/usr/bin/true`));
   assert.ok(Buffer.byteLength(line) <= 4096);
   const denied = await kernel.run(['sudo', '-u', 'cone', 'true'], { user: 'scoop', cwd });
@@ -198,8 +267,8 @@ test("a person's approval covers the rest of that shell: a loop asks once, logs 
   const loop = await cone('for i in 1 2 3; do sudo id -un; done');
   assert.deepEqual([loop.status, loop.stdout, loop.stderr], [0, 'root\nroot\nroot\n', '']);
   assert.equal(asked.length, 1);
-  assert.equal(runs().length, 2);
-  for (const line of runs()) {
+  assert.equal((await runs()).length, 2);
+  for (const line of await runs()) {
     assert.match(
       line,
       /^sudo: cone : TTY=unknown ; PWD=\/home\/cone ; USER=root ; TIMESTAMP=ppid ; COMMAND=\/\S+\/id -un$/
@@ -302,7 +371,7 @@ test('timestamp_type=global spans every shell of that user only, and sudo -K rem
   });
   assert.equal((await cone('sudo true')).status, 0);
   assert.equal((await cone('sudo -n id -un')).stdout, 'root\n');
-  assert.match(runs().at(-1), / ; TIMESTAMP=global ; /);
+  assert.match((await runs()).at(-1), / ; TIMESTAMP=global ; /);
   assert.equal((await lars('sudo -n true')).stderr, REQUIRED);
   assert.equal((await cone('sudo -K')).status, 0);
   assert.equal((await cone('sudo -n true')).stderr, REQUIRED);
@@ -338,10 +407,10 @@ test('timestamp_type=tty, the default, keys on the terminal and its session: eve
   assert.match(one.screen, /nested-ok/);
   assert.equal(asked.length, 1);
   assert.match(
-    runs().at(-1),
+    (await runs()).at(-1),
     /^sudo: cone : TTY=\S+ ; PWD=\/home\/cone ; USER=root ; TIMESTAMP=tty ; /
   );
-  assert.doesNotMatch(runs().at(-1), /TTY=unknown/);
+  assert.doesNotMatch((await runs()).at(-1), /TTY=unknown/);
   assert.equal((await cone('sudo -n true')).stderr, REQUIRED);
   const two = await open();
   await shows(two, '$ ');
@@ -394,7 +463,7 @@ test('sudo -v asks a person and starts the window without running anything, and 
   const v = await cone('sudo -v && sudo -n id -un && sudo -v && echo again; :');
   assert.deepEqual([v.status, v.stdout, v.stderr], [0, 'root\nagain\n', '']);
   assert.equal(asked.length, 1);
-  assert.equal(runs().length, 1);
+  assert.equal((await runs()).length, 1);
   const none = await scoop('sudo -v');
   assert.deepEqual(
     [none.status, none.stderr],

@@ -245,6 +245,7 @@ export interface NodeKernel {
   attest(path: string, options: { absent: 'allow' }): Promise<Attestation | AttestTombstone>;
   connect(options?: ConnectOptions): Promise<MessagePort>;
   sudoRun(request: SudoReplay, options?: SudoRunOptions): Promise<SudoRun>;
+  sudoAudit(): Promise<string[]>;
   readonly users: KernelUsers;
   readonly groups: KernelGroups;
   readonly devices: KernelDevices;
@@ -884,6 +885,7 @@ export async function createNodeKernel(options: NodeKernelOptions = {}): Promise
     updateTransportTraits: () => guard(async () => launcher.updateTransportTraits()),
     ...nodeAccounts(launcher, guard),
     sudoRun: (replay, sudoOptions = {}) => nodeSudoRun(launcher, guard, replay, sudoOptions),
+    sudoAudit: () => guard(async () => launcher.sudoAudit()),
     devices: nodeDevices(launcher, guard),
     async connect(connectOptions = {}) {
       if (terminated) throw new Error(TERMINATED);
