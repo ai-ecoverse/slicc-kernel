@@ -2487,10 +2487,7 @@ export class OpfsFs implements KernelFs {
     if (this.remote && !this.locks) throw fsError('EBUSY', source.path);
     const { promise, resolve } = Promise.withResolvers<void>();
     const entry = { from: source.path, to: destination, done: promise };
-    if (this.usesPathMarks()) {
-      call?.release();
-      await this.sealLocalReplay(entry);
-    }
+    await this.sealPortableMove(entry, call);
     this.renamingDirs.add(entry);
     try {
       await this.writesDrained(source.path);
@@ -2679,6 +2676,12 @@ export class OpfsFs implements KernelFs {
     await this.pinHeld(this.remote?.directoriesUnder?.(from) ?? []);
   }
 
+  private async sealPortableMove(entry: { from: string; to: string }, call?: Inflight) {
+    if (!this.usesPathMarks()) return;
+    call?.release();
+    await this.sealLocalReplay(entry);
+  }
+
   private async sealLocalReplay(barrier: { from: string; to: string }): Promise<void> {
     const { from, to } = barrier;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -2687,8 +2690,9 @@ export class OpfsFs implements KernelFs {
     });
     try {
       while (this.aloneCalls || this.inflight.size) {
-        const running = new Set(this.inflight);
-        await Promise.race([this.drainOverlaps(from, to, [...running]), expired]);
+        const snapshot = [...this.inflight],
+          running = new Set(snapshot);
+        await Promise.race([this.drainOverlaps(from, to, snapshot), expired]);
         if (!this.aloneCalls && [...this.inflight].every((op) => running.has(op))) break;
       }
       for (const move of [...this.renamingDirs, ...this.replayBarriers]) {
