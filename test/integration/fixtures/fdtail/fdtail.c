@@ -280,6 +280,51 @@ static int unused_dirs(void) {
   return 0;
 }
 
+static int ticket_pressure(int promote) {
+  int pipes[2048], pair[2], count = 0;
+  struct stat original, after;
+  if (mkdir("original", 0700) || stat("original", &original)) return 1;
+  while (count + 2 <= (int)(sizeof(pipes) / sizeof(pipes[0]))) {
+    if (pipe(pair)) break;
+    pipes[count++] = pair[0];
+    pipes[count++] = pair[1];
+  }
+  if (count < 4 || count == (int)(sizeof(pipes) / sizeof(pipes[0])) || errno != EMFILE) return 2;
+  int filler = open("original", O_DIRECTORY | O_RDONLY);
+  if (filler < 0 ? errno != EMFILE : fchmod(filler, 0700) != 0) return 3;
+  if (!promote) {
+    if (open("original", O_DIRECTORY | O_RDONLY) >= 0) {
+      puts("directory open succeeded with no kernel fd available");
+      return 4;
+    }
+    if (errno != EMFILE) return 5;
+    puts("directory open: EMFILE");
+  }
+  if (close(pipes[--count])) return 6;
+  int dir = open("original", O_DIRECTORY | O_RDONLY);
+  if (dir < 0) return 7;
+  if (promote) {
+    if (close(pipes[--count])) return 8;
+    if (pipe(pair) == 0) {
+      puts("pipe consumed directory capacity");
+      return 9;
+    }
+    if (errno != EMFILE) return 10;
+    puts("pipe: EMFILE");
+    if (rename("original", "moved") || mkdir("original", 0700)) return 11;
+  }
+  if (fchmod(dir, 0710) || fstat(dir, &after) || after.st_ino != original.st_ino ||
+      (after.st_mode & 0777) != 0710 || close(dir)) return 12;
+  if (promote) {
+    if (stat("original", &after) || after.st_ino == original.st_ino || (after.st_mode & 0777) != 0700) return 13;
+    if (pipe(pair) || close(pair[0]) || close(pair[1])) return 14;
+  }
+  if (filler >= 0 && close(filler)) return 15;
+  while (count > 0) if (close(pipes[--count])) return 16;
+  puts("promoted original");
+  return 0;
+}
+
 static int ticket_fallback(void) {
   int fd[65];
   struct stat before, after;
@@ -384,6 +429,8 @@ static int created_modes(void) {
 int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "unused-dirs")) return unused_dirs();
   if (argc == 2 && !strcmp(argv[1], "ticket-fallback")) return ticket_fallback();
+  if (argc == 2 && !strcmp(argv[1], "ticket-full")) return ticket_pressure(0);
+  if (argc == 2 && !strcmp(argv[1], "ticket-promote")) return ticket_pressure(1);
   if (argc == 2 && !strcmp(argv[1], "peer-dir-metadata")) return peer_dir_metadata();
   if (argc == 2 && !strcmp(argv[1], "move-dir")) return rename("before", "after") != 0;
   if (argc == 3 && !strcmp(argv[1], "held-meta")) return held_meta(argv[2]);

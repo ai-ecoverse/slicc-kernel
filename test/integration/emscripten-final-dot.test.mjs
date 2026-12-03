@@ -466,6 +466,18 @@ test('unused glue directory opens stay outside the kernel fd table and first use
   assert.deepEqual(ops.use, ['fd-directory-inspect']);
 });
 
+for (const [probe, description, expected] of [
+  ['ticket-full', 'reports EMFILE at directory open', 'directory open: EMFILE'],
+  ['ticket-promote', 'keeps capacity for promotion when a pipe needs it', 'pipe: EMFILE'],
+]) {
+  test(`a glue guest under fd pressure ${description}`, async (t) => {
+    const kernel = await fdtailKernel(t, { users: 'enforce' });
+    const r = await kernel.run(['fdtail', probe], { cwd: '/tmp' });
+    assert.equal(r.status, 0, `${probe}: exit ${r.status}; ${r.stdout}${r.stderr}`);
+    assert.equal(r.stdout, `${expected}\npromoted original\n`);
+  });
+}
+
 for (const wait of [true, false]) {
   test(`glue keeps the original directory across eager fallback with ${wait ? '64 occupied tickets' : 'no Atomics.waitAsync'}`, async (t) => {
     if (!wait) {
