@@ -43,6 +43,18 @@ async function matches(
 
 export const nameOf = (id: string): string => `${META_DB}:${id}`;
 
+function chosen(found: RootRecord[]): string | undefined {
+  const kept = found.find((record) => record.handle) ?? found[0];
+  if (!kept) return undefined;
+  const rest = found.filter((record) => record !== kept).map((record) => nameOf(record.id));
+  if (rest.length > 0) {
+    console.warn(
+      `slicc-kernel: ${found.length} saved roots match this folder; using the metadata database ${nameOf(kept.id)} and leaving ${rest.join(', ')} untouched (#1738)`
+    );
+  }
+  return kept.id;
+}
+
 function done(tx: IDBTransaction): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     tx.oncomplete = () => resolve();
@@ -94,7 +106,10 @@ export async function rootId(
       const all = (await request(
         db.transaction(ROOTS_STORE, 'readonly').objectStore(ROOTS_STORE).getAll()
       )) as RootRecord[];
-      for (const record of all) if (await matches(record, root, path)) return record.id;
+      const found: RootRecord[] = [];
+      for (const record of all) if (await matches(record, root, path)) found.push(record);
+      const kept = chosen(found);
+      if (kept) return kept;
       const id = crypto.randomUUID();
       if (await used(root)) await seed(factory, nameOf(id));
       const tx = db.transaction(ROOTS_STORE, 'readwrite');
