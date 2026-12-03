@@ -128,6 +128,41 @@ test('write-behind: continuous writes flush at maxMs, a large overlay flushes at
   );
 });
 
+test('a multi-path lookup merges pending, cached and cold SQLite metadata in request order', async (t) => {
+  const file = await scratch(t),
+    seed = sqlStorage(file);
+  const stored = sqliteMeta(seed);
+  const paths = ['/cached', '/pending', '/deleted', '/cold'];
+  await stored.updateMany(paths.map((path, i) => ({ path, change: () => ({ path, ino: i + 1 }) })));
+  seed.close();
+  const sql = sqlStorage(file);
+  t.after(() => closeSql(sql));
+  const meta = sqliteMeta(sql, { writeBehind: { idleMs: 60000, maxMs: 60000 } });
+  await meta.get(['/cached', '/pending', '/deleted', '/cached-miss', '/new']);
+  await meta.update('/pending', () => ({ path: '/pending', ino: 22 }));
+  await meta.update('/deleted', () => undefined);
+  await meta.update('/new', () => ({ path: '/new', ino: 44 }));
+  const wanted = [
+    '/cold',
+    '/deleted',
+    '/pending',
+    '/cached-miss',
+    '/new',
+    '/cached',
+    '/uncached-miss',
+    '/cold',
+  ];
+  const statements = sql.counted.statements;
+  const result = await meta.get(wanted);
+  assert.deepEqual(
+    result.map((e) => e?.ino),
+    [4, undefined, 22, undefined, 44, 1, undefined, 4]
+  );
+  assert.equal(sql.counted.statements - statements, 1);
+  assert.deepEqual(await meta.get(wanted), result);
+  assert.equal(sql.counted.statements - statements, 1);
+});
+
 test('write-behind: an unflushed window is lost whole on an unclean stop, the tree stays consistent', async (t) => {
   const path = await scratch(t);
   const first = sqlStorage(path);

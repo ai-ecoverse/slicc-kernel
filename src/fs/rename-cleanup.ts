@@ -1,3 +1,5 @@
+import { fsError } from './types.ts';
+
 export const MANIFEST_BATCH = 64;
 
 export interface CleanupEntry {
@@ -12,6 +14,70 @@ type Handle = FileSystemFileHandle | FileSystemDirectoryHandle;
 
 export function cleanupId(handle: Handle): Promise<string> | undefined {
   return (handle as Handle & { getUniqueId?(): Promise<string> }).getUniqueId?.();
+}
+
+const active = new Map<string, AbortController>();
+
+export async function localCleanup(
+  intent: string,
+  signal: AbortSignal | undefined,
+  remove: () => Promise<void>
+): Promise<void> {
+  for (;;) {
+    if (signal?.aborted) return;
+    const owner = active.get(intent);
+    if (!owner) break;
+    const released = signal ? AbortSignal.any([signal, owner.signal]) : owner.signal;
+    await new Promise<void>((resolve) =>
+      released.addEventListener('abort', () => resolve(), { once: true })
+    );
+  }
+  const owner = new AbortController();
+  active.set(intent, owner);
+  try {
+    await remove();
+  } finally {
+    active.delete(intent);
+    owner.abort();
+  }
+}
+
+async function sameEntry(checked: Handle, current: Handle): Promise<boolean> {
+  if (current === checked) return true;
+  if (checked.isSameEntry) return checked.isSameEntry(current);
+  const id = await cleanupId(checked);
+  return id !== undefined && id === (await cleanupId(current));
+}
+
+export async function removeLegacyEntry(
+  parent: FileSystemDirectoryHandle,
+  name: string,
+  expected: string | undefined,
+  owns: () => Promise<boolean>,
+  signal?: AbortSignal
+): Promise<void> {
+  let checked: Handle;
+  try {
+    checked = await parent.getDirectoryHandle(name);
+  } catch (err) {
+    if (expected === undefined || (err as { name?: string }).name !== 'TypeMismatchError')
+      throw err;
+    checked = await parent.getFileHandle(name);
+  }
+  if (expected !== undefined && (await cleanupId(checked)) !== expected) return;
+  if (!(await owns())) throw fsError('EBUSY', name);
+  const current =
+    checked.kind === 'file'
+      ? await parent.getFileHandle(name)
+      : await parent.getDirectoryHandle(name);
+  if (!(await sameEntry(checked, current))) throw fsError('EBUSY', name);
+  signal?.throwIfAborted();
+  const bound = (checked as Handle & { remove?(opts: { recursive: boolean }): Promise<void> })
+    .remove;
+  if (typeof FileSystemHandle !== 'undefined' && checked instanceof FileSystemHandle && bound)
+    return bound.call(checked, { recursive: false });
+  const options = { recursive: false, sliccExpectedHandle: checked };
+  await parent.removeEntry(name, options);
 }
 
 export async function copiedEntry(

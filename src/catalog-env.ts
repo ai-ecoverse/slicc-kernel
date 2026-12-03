@@ -1,3 +1,5 @@
+import type { EnvDefault } from './commands.ts';
+
 export class CatalogPathError extends Error {
   readonly code = 'EACCES';
   constructor() {
@@ -10,7 +12,7 @@ export interface PackageDefault {
   value: string;
 }
 
-export type CatalogEnv = Record<string, string | PackageDefault>;
+export type CatalogEnv = Record<string, EnvDefault | PackageDefault>;
 
 type Env = Readonly<Record<string, string>>;
 
@@ -50,6 +52,10 @@ export function expandDefaults(
 ): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, entry] of Object.entries(defaults ?? {})) {
+    if (typeof entry !== 'string' && 'literal' in entry) {
+      env[key] = entry.literal;
+      continue;
+    }
     const value = expanded(typeof entry === 'string' ? entry : entry.value, seen);
     if (value !== undefined)
       env[key] = typeof entry === 'string' ? value : partsOf(key, value, entry.pkg).join(':');
@@ -83,6 +89,11 @@ export async function planDefaults(
   let uncertain = false;
   for (const [key, entry] of Object.entries(defaults)) {
     if (unset.includes(key) || (inherited && Object.hasOwn(inherited, key))) continue;
+    if (typeof entry !== 'string' && 'literal' in entry) {
+      env[key] = entry.literal;
+      proof[key] = entry;
+      continue;
+    }
     if (typeof entry === 'string') {
       const value = expanded(entry, seen);
       if (value !== undefined) env[key] = value;

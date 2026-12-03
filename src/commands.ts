@@ -5,6 +5,12 @@ import { KERNEL_VERSION } from './version.ts';
 
 export type Abi = 'emscripten' | 'wasi' | 'js';
 
+export interface LiteralDefault {
+  literal: string;
+}
+
+export type EnvDefault = string | LiteralDefault;
+
 export interface Command {
   manifests?: readonly string[];
   packageEnv?: Record<string, PackageDefault>;
@@ -17,7 +23,7 @@ export interface Command {
   argv0Fixed?: true;
   preopenRoot?: boolean;
   args?: string[];
-  env?: Record<string, string>;
+  env?: Record<string, EnvDefault>;
   unset?: string[];
   script?: string;
   bin?: true;
@@ -80,7 +86,17 @@ function inside(pkg: string, rel: unknown): string | undefined {
   return `${pkg}/${clean}`;
 }
 
-type ManifestEnv = Record<string, string | null>;
+type ManifestEnv = Record<string, EnvDefault | null>;
+
+function isLiteral(value: unknown): value is LiteralDefault {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    Object.keys(value).length === 1 &&
+    Object.hasOwn(value, 'literal') &&
+    typeof (value as LiteralDefault).literal === 'string'
+  );
+}
 
 function envOf(pkg: string, raw: unknown): ManifestEnv {
   const env: ManifestEnv = {};
@@ -89,12 +105,13 @@ function envOf(pkg: string, raw: unknown): ManifestEnv {
     if (!ENV_KEY.test(key)) continue;
     if (typeof value === 'string') env[key] = value.replace(PACKAGE, pkg);
     else if (value === null) env[key] = null;
+    else if (isLiteral(value)) env[key] = { literal: value.literal };
   }
   return env;
 }
 
-function envFields(merged: ManifestEnv): { env?: Record<string, string>; unset?: string[] } {
-  const env: Record<string, string> = {};
+function envFields(merged: ManifestEnv): Pick<Command, 'env' | 'unset'> {
+  const env: Record<string, EnvDefault> = {};
   const unset: string[] = [];
   for (const [key, value] of Object.entries(merged)) {
     if (value === null) unset.push(key);
@@ -232,16 +249,18 @@ async function withPackagePaths(
   provenance: boolean
 ): Promise<Command> {
   if (!command.env) return command;
-  const env: Record<string, string> = {};
+  const env: Record<string, EnvDefault> = {};
   if (provenance) {
-    const packageEnv = Object.fromEntries(
-      Object.entries(command.env)
-        .filter(([key, value]) => pathDefault(key, value))
-        .map(([key, value]) => [key, { pkg, value }])
-    );
+    const packageEnv: Record<string, PackageDefault> = {};
+    for (const [key, value] of Object.entries(command.env))
+      if (typeof value === 'string' && pathDefault(key, value)) packageEnv[key] = { pkg, value };
     return { ...command, packageEnv };
   }
   for (const [key, value] of Object.entries(command.env)) {
+    if (typeof value !== 'string') {
+      env[key] = value;
+      continue;
+    }
     const path = !value.startsWith('/') && value.includes('/') && inside(pkg, value);
     env[key] = path && (await fs.exists(path)) ? path : value;
   }
