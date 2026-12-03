@@ -29,22 +29,25 @@ async function guest(t, options = {}) {
   };
 }
 
-test('default hostfs allows recursive create below an owner-only directory and refuses a shared parent', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'slicc-hostfs-mkdir-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const proxy = await hostfsProxy({ folders: { project: dir } });
-  t.after(() => proxy.close());
-  await mkdir(join(dir, 'shared'));
-  await chmod(join(dir, 'shared'), 0o777);
-  const { kernel, make } = await guest(t, {
-    hostfs: async (source, { readonly }) => proxy.grant(source, readonly),
+for (const users of ['enforce', 'report'])
+  test(`hostfs recursive create distinguishes report from enforced permissions (users: ${users})`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'slicc-hostfs-mkdir-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const proxy = await hostfsProxy({ folders: { project: dir } });
+    t.after(() => proxy.close());
+    await mkdir(join(dir, 'shared'));
+    await chmod(join(dir, 'shared'), 0o777);
+    const { kernel, make } = await guest(t, {
+      users,
+      hostfs: async (source, { readonly }) => proxy.grant(source, readonly),
+    });
+    await kernel.mount({ type: 'hostfs', source: 'project', target: '/mnt/v' });
+    await make('/mnt/v/a/b', 'ok');
+    assert.ok((await stat(join(dir, 'a', 'b'))).isDirectory());
+    await make('/mnt/v/shared/new', users === 'report' ? 'ok' : 'EACCES');
+    if (users === 'report') assert.ok((await stat(join(dir, 'shared', 'new'))).isDirectory());
+    else await assert.rejects(stat(join(dir, 'shared', 'new')), { code: 'ENOENT' });
   });
-  await kernel.mount({ type: 'hostfs', source: 'project', target: '/mnt/v' });
-  await make('/mnt/v/a/b', 'ok');
-  assert.ok((await stat(join(dir, 'a', 'b'))).isDirectory());
-  await make('/mnt/v/shared/new', 'EACCES');
-  await assert.rejects(stat(join(dir, 'shared', 'new')), { code: 'ENOENT' });
-});
 
 test('tmpfs uses checked mkdir even when the containing directory is shared', async (t) => {
   const { kernel, make } = await guest(t);
@@ -54,27 +57,29 @@ test('tmpfs uses checked mkdir even when the containing directory is shared', as
   await make('/mnt/v/shared/created', 'ok');
 });
 
-test('default Workspace allows recursive create below its owned parent and refuses a shared parent', async (t) => {
-  const { nodeStorage, Workspace, workspaceDriver } = await import('./cf/computer-harness.mjs');
-  const storage = nodeStorage(),
-    ws = new Workspace({ storage });
-  await ws.ready();
-  t.after(async () => {
-    await ws.close();
-    storage.close();
+for (const users of ['enforce', 'report'])
+  test(`Workspace recursive create distinguishes report from enforced permissions (users: ${users})`, async (t) => {
+    const { nodeStorage, Workspace, workspaceDriver } = await import('./cf/computer-harness.mjs');
+    const storage = nodeStorage(),
+      ws = new Workspace({ storage });
+    await ws.ready();
+    t.after(async () => {
+      await ws.close();
+      storage.close();
+    });
+    const driver = workspaceDriver(ws.fs, { root: '/workspace' });
+    const { kernel, make } = await guest(t, { users });
+    await kernel.mount(
+      inProcessMount(
+        { type: 'workspace', source: 'workspace:/workspace', target: '/mnt/v' },
+        { handlers: driver, capabilities: driver.capabilities }
+      )
+    );
+    await make('/mnt/v/a/b', 'ok');
+    assert.equal((await ws.fs.stat('/workspace/a/b')).isDirectory, true);
+    await ws.fs.mkdir('/workspace/shared');
+    await ws.fs.chmod('/workspace/shared', 0o777);
+    await make('/mnt/v/shared/new', users === 'report' ? 'ok' : 'EACCES');
+    if (users === 'report') assert.ok((await ws.fs.lstat('/workspace/shared/new')).isDirectory);
+    else await assert.rejects(ws.fs.lstat('/workspace/shared/new'), { code: 'ENOENT' });
   });
-  const driver = workspaceDriver(ws.fs, { root: '/workspace' });
-  const { kernel, make } = await guest(t);
-  await kernel.mount(
-    inProcessMount(
-      { type: 'workspace', source: 'workspace:/workspace', target: '/mnt/v' },
-      { handlers: driver, capabilities: driver.capabilities }
-    )
-  );
-  await make('/mnt/v/a/b', 'ok');
-  assert.equal((await ws.fs.stat('/workspace/a/b')).isDirectory, true);
-  await ws.fs.mkdir('/workspace/shared');
-  await ws.fs.chmod('/workspace/shared', 0o777);
-  await make('/mnt/v/shared/new', 'EACCES');
-  await assert.rejects(ws.fs.lstat('/workspace/shared/new'), { code: 'ENOENT' });
-});

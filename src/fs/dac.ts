@@ -371,7 +371,7 @@ async function makeDirectory(
   const mode = owner && !leaf ? { ...owner, mode: owner.parents } : owner;
   await fs.mkdir(entryIn(dir, path), {
     parent: ref,
-    ...(g.dac.enforcing && { checkedAs: g.cred }),
+    checkedAs: g.dac.enforcing ? g.cred : 'report',
     ...(mode && { owner: mode }),
   });
 }

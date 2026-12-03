@@ -17,7 +17,7 @@ export interface MkdirOptions {
   recursive?: boolean;
   owner?: NewOwner;
   parent?: object;
-  checkedAs?: Readonly<Cred>;
+  checkedAs?: Readonly<Cred> | 'report';
 }
 
 export interface FsStat {

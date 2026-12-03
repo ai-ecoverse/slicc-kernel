@@ -1712,6 +1712,7 @@ class MountFs implements KernelFs {
       if (expected.id === undefined) throw errnoError('ENOTSUP', path);
       return expected.id;
     }
+    if (caller === 'report') return;
     if (!caller) throw errnoError('EACCES', path);
     await this.privateMkdirParent(found, expected.id, caller);
   }
@@ -1719,7 +1720,7 @@ class MountFs implements KernelFs {
   private async privateMkdirParent(
     { mount, rel }: Located,
     id: DriverAttr['ino'] | string,
-    caller: NonNullable<MkdirOptions['checkedAs']>
+    caller: Exclude<MkdirOptions['checkedAs'], undefined | 'report'>
   ): Promise<void> {
     const parent = parentOf(rel);
     for (const at of chain(parent)) {
