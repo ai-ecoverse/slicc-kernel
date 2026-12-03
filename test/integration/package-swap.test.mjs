@@ -254,6 +254,34 @@ test('an exec by path or by name between the two renames of an in-kernel package
   assert.ok(waits >= 2, String(waits));
 });
 
+test('a by-path node script with no pnpm marker does not wait for an unrelated package', async (t) => {
+  const kernel = await swapKernel(t);
+  const script = '/tmp/tools/gen.js';
+  await kernel.writeFile(script, '#!/usr/bin/env node\n', { mode: 0o755 });
+  await kernel.writeFile(
+    '/node_modules/test-interpreter/package.json',
+    JSON.stringify({ slicc: { commands: { node: { abi: 'js', module: 'main.mjs' } } } })
+  );
+  await kernel.writeFile(
+    '/node_modules/test-interpreter/main.mjs',
+    "export default async ctx=>{await ctx.write(1,ctx.argv.slice(1).join(' '));}"
+  );
+  const run = () => kernel.run([script], { cwd: '/' });
+  const expected = { status: 0, stderr: '', stdout: script };
+  assert.deepEqual(await run(), expected);
+  const [, , before] = await swaps(kernel);
+  const { paused, release } = pauseBetweenRenames();
+  const swap = kernel.run(['swapper', PAIR_ROOT, ASIDE, STAGE], { cwd: '/' });
+  await paused;
+  try {
+    assert.deepEqual(await run(), expected);
+    assert.equal((await swaps(kernel))[2], before);
+  } finally {
+    release();
+    await swap;
+  }
+});
+
 test('a pnpm shim waits for its owner, and a program launched mid-swap can load a library from another package', async (t) => {
   const kernel = await swapKernel(t);
   const shim = '/tmp/bin/pairtest';

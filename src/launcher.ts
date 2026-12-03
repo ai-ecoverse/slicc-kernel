@@ -1929,8 +1929,6 @@ export class Launcher {
     scope: string,
     reads?: SudoReads
   ): Promise<Command | undefined> {
-    const command = await this.namedCommand(scope, name, reads);
-    if (!command || command.script || command.origin?.script) return undefined;
     const target = await this.shimTarget(script, reads);
     if (target === undefined) return undefined;
     const real = await physicalPathAsync(this.base, target);
@@ -1939,6 +1937,8 @@ export class Launcher {
       await waiting;
       return this.shimOwner(script, name, scope, reads);
     }
+    const command = await this.namedCommand(scope, name, reads);
+    if (!command || command.script || command.origin?.script) return undefined;
     const pkg = await this.installedPackage(real, scope);
     if (!pkg) return undefined;
     const glue = command.origin?.glue ?? command.glue;
