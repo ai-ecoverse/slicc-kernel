@@ -139,6 +139,8 @@ async function fsCall(
       await (CLIENT_CHECKS[method] as ClientCheck)(g, path);
     } catch (err) {
       if (method === 'exists') return { result: false };
+      if (method === 'writeFile' && (err as { code?: string }).code === 'ENOENT')
+        await fs.mayChange?.(path(0), true);
       throw err;
     }
   }

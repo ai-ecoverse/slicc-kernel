@@ -89,6 +89,14 @@ async function madeFor(
   return made;
 }
 
+function permissionLookups(fs: KernelFs) {
+  return {
+    ...(fs.linkEntryStat && { linkEntryStat: fs.linkEntryStat.bind(fs) }),
+    ...(fs.refreshParentMiss && { refreshParentMiss: fs.refreshParentMiss.bind(fs) }),
+    ...(fs.ancestry && { ancestry: fs.ancestry.bind(fs) }),
+  };
+}
+
 export function withCommandDirs(
   fs: KernelFs,
   names: () => Promise<ReadonlySet<string>>,
@@ -212,7 +220,7 @@ export function withCommandDirs(
       fs.writeFile(path, content, await madeFor(owner, () => entryTarget(path))),
     link: (...args) => fs.link(...args),
     links: (path) => mayLink(fs, path),
-    ...(fs.linkEntryStat && { linkEntryStat: fs.linkEntryStat.bind(fs) }),
+    ...permissionLookups(fs),
     exists: (path) => exists(fs, path, linked),
     stat: (path) => stat(path, (p) => fs.stat(p)),
     lstat: (path) => stat(path, (p) => fs.lstat(p)),
@@ -256,7 +264,6 @@ export function withCommandDirs(
     ...(fs.createExclusive ? { createExclusive: fs.createExclusive.bind(fs) } : {}),
     ...(fs.copyFile ? { copyFile: fs.copyFile.bind(fs) } : {}),
     ...(fs.append ? { append: fs.append.bind(fs) } : {}),
-    ...(fs.ancestry ? { ancestry: fs.ancestry.bind(fs) } : {}),
     ...(fs.hasOwner ? { hasOwner: fs.hasOwner.bind(fs) } : {}),
     chmod: (path, mode) => fs.chmod(path, mode),
     utimes: (path, atime, mtime) => fs.utimes(path, atime, mtime),

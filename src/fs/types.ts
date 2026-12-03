@@ -98,6 +98,7 @@ export interface KernelFs {
   exists(path: string): Promise<boolean>;
   stat(path: string): Promise<FsStat>;
   linkEntryStat?(path: string, follow: boolean): Promise<FsStat>;
+  refreshParentMiss?(parent: string): boolean;
   lstat(path: string): Promise<FsStat>;
   readdir(path: string): Promise<string[]>;
   readdirStat(path: string): Promise<Array<[string, FsStat | null]>>;
