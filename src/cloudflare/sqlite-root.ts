@@ -1,3 +1,4 @@
+import { snapshotPart } from '../fs/snapshot-part.ts';
 import {
   bytesOf,
   decodeText,
@@ -81,6 +82,8 @@ class Files implements Overlay {
   private readonly writers = new Map<number, Writer>();
   private nextWriter = 1;
   private nextNode: number;
+  private retired: number;
+  private savedRetired: number;
   private readonly nodes = new Map<number, NodeRow | null>();
   private readonly named = new Map<string, number>();
   private readonly under = new Map<number, Set<number>>();
@@ -98,7 +101,11 @@ class Files implements Overlay {
       );
     }
     if (store.row('SELECT writer FROM slicc_staged LIMIT 1')) store.run('DELETE FROM slicc_staged');
-    this.nextNode = Number(store.row('SELECT max(id) AS top FROM slicc_nodes')?.top ?? ROOT_ID) + 1;
+    const ids = store.row(
+      "SELECT max(id) AS top, (SELECT version FROM slicc_schema WHERE part='retired-node') AS retired FROM slicc_nodes"
+    );
+    this.retired = this.savedRetired = Number(ids?.retired ?? 0);
+    this.nextNode = Math.max(Number(ids?.top ?? ROOT_ID), this.retired) + 1;
     store.register(this);
   }
 
@@ -181,6 +188,7 @@ class Files implements Overlay {
       for (const child of this.children(doomed[i] as number)) doomed.push(child.id);
     }
     for (const gone of doomed) {
+      this.retired = Math.max(this.retired, gone);
       this.put(null, gone);
       this.dropChunks(gone);
     }
@@ -300,9 +308,42 @@ class Files implements Overlay {
     const found = this.node(node);
     if (!found || found.dir) return fail('NotFoundError');
     const size = keep ? found.size : 0;
+    return this.newWriter(node, size);
+  }
+
+  private newWriter(node: number, size: number): number {
     const id = this.nextWriter++;
     this.writers.set(id, { id, node, size, visible: size, staged: new Map(), spilled: new Set() });
     return id;
+  }
+
+  async copyNew(parent: number, name: string, file: File): Promise<number | undefined> {
+    if (this.child(parent, name)) return undefined;
+    const node = this.nextNode++,
+      writer = this.newWriter(node, 0);
+    let attached = false;
+    try {
+      for (let at = 0; at < file.size; at += CHUNK_BYTES) {
+        const bytes = await snapshotPart(file, at, CHUNK_BYTES);
+        this.write(writer, at, bytes);
+      }
+      return this.store.batch(() => {
+        if (!this.node(parent)?.dir) return fail('NotFoundError');
+        if (this.child(parent, name)) return undefined;
+        this.put(
+          { id: node, parent, name, dir: false, size: 0, modified: Date.now(), version: 0 },
+          node
+        );
+        attached = true;
+        this.commit(writer);
+        return node;
+      });
+    } catch (err) {
+      if (attached) this.removeTree(node);
+      throw err;
+    } finally {
+      this.discard(writer);
+    }
   }
 
   private stagedChunk(writer: Writer, idx: number): Uint8Array | undefined {
@@ -475,6 +516,11 @@ class Files implements Overlay {
   }
 
   flushInto(store: SqlStore): void {
+    if (this.retired > this.savedRetired)
+      store.run(
+        "INSERT INTO slicc_schema(part,version) VALUES ('retired-node',?) ON CONFLICT(part) DO UPDATE SET version=max(version,excluded.version)",
+        this.retired
+      );
     for (const [id, state] of this.chunks) {
       const row = this.nodes.get(id);
       if (row === null || state.cut === 0) {
@@ -515,6 +561,7 @@ class Files implements Overlay {
   }
 
   flushed(): void {
+    this.savedRetired = this.retired;
     this.nodes.clear();
     this.named.clear();
     this.under.clear();
@@ -752,6 +799,13 @@ class SqliteDirectoryHandle extends SqliteHandle {
     const row = this.files.node(this.id);
     if (!row?.dir) return fail('NotFoundError');
     return row;
+  }
+
+  async copyFileExclusive(name: string, file: File): Promise<SqliteFileHandle | undefined> {
+    this.present();
+    valid(name);
+    const id = await this.files.copyNew(this.id, name, file);
+    return id === undefined ? undefined : new SqliteFileHandle(this.files, id, name);
   }
 
   async createExclusiveChild(name: string, kind: Handle['kind']): Promise<Handle | undefined> {

@@ -1,5 +1,12 @@
 import { SHARED_TTL_MS } from './changes.ts';
 import { claimChild, directoryAt, stillAt } from './legacy-copy.ts';
+import {
+  fillMissing,
+  type Migration,
+  matchingChildren,
+  publishFile,
+  sameMigration,
+} from './legacy-partial.ts';
 import { longParent, overName, overPath } from './limits.ts';
 import {
   MemoryMeta,
@@ -49,6 +56,7 @@ import {
   redirected,
   resolvePath,
 } from './types.ts';
+import { PathGate } from './unlinked.ts';
 import { view } from './view.ts';
 
 const S_IFDIR = 0o040000;
@@ -90,6 +98,7 @@ interface MovableHandle {
 }
 
 const RENAMES = '/.slicc-renames';
+const legacyGate = new PathGate();
 const RENAME_LOCK = 'slicc-rename:';
 const RENAME_ADMIT = 'slicc-rename-admit:';
 const escapeRoot = (name: string): string =>
@@ -2971,35 +2980,14 @@ export class OpfsFs implements KernelFs {
     parent: FileSystemDirectoryHandle,
     name: string,
     copies: Copies,
-    rest: string,
-    recoveryTo?: string
+    rest: string
   ): Promise<void> {
-    if (handle.kind === 'file')
-      return this.copyBytes(
-        handle,
-        parent,
-        name,
-        { copies, ...(recoveryTo && { recoveryTo }) },
-        rest
-      );
-    const dir = recoveryTo
-      ? await this.locked(recoveryTo + rest, () => claimChild(parent, name, 'directory'))
-      : await this.io(parent.getDirectoryHandle(name, { create: true }));
-    if (!dir) throw fsError('EEXIST', name);
-    this.others++;
-    await this.duplicateContents(handle, dir, copies, rest, recoveryTo);
-  }
-
-  private async duplicateContents(
-    handle: FileSystemDirectoryHandle,
-    dir: FileSystemDirectoryHandle,
-    copies: Copies,
-    rest: string,
-    recoveryTo?: string
-  ) {
+    if (handle.kind === 'file') return this.copyBytes(handle, parent, name, { copies }, rest);
     await copies.manifest?.record(await copiedEntry(handle, rest));
+    const dir = await this.io(parent.getDirectoryHandle(name, { create: true }));
+    this.others++;
     for await (const child of handle.values())
-      await this.duplicate(child, dir, child.name, copies, rest + '/' + child.name, recoveryTo);
+      await this.duplicate(child, dir, child.name, copies, rest + '/' + child.name);
   }
 
   private readonly hiddenBackups = new Set<string>();
@@ -3202,7 +3190,38 @@ export class OpfsFs implements KernelFs {
     );
   }
 
-  private async resumeVacantLegacy(
+  private async markMigration(
+    intent: string,
+    rename: NonNullable<MetaEntry['rename']>,
+    migration: Migration
+  ): Promise<boolean> {
+    let saved = false;
+    await this.meta.update(intent, (entry) => {
+      const r = entry?.rename;
+      if (
+        !r ||
+        r.sourceCleanup !== undefined ||
+        r.at !== rename.at ||
+        r.from !== rename.from ||
+        r.to !== rename.to ||
+        (r.migration && !sameMigration(r.migration, migration))
+      )
+        return entry;
+      saved = true;
+      return { ...entry, path: intent, rename: { ...r, migration } };
+    });
+    return saved;
+  }
+
+  private async migrationLocated(from: string, to: string, proof: Migration): Promise<boolean> {
+    return (
+      (await stillAt(this.root, from, proof.source)) &&
+      (await stillAt(this.root, parentOf(to), proof.parent)) &&
+      (await stillAt(this.root, to, proof.target))
+    );
+  }
+
+  private async recoverLegacyTree(
     intent: string,
     rename: NonNullable<MetaEntry['rename']>,
     generation: number
@@ -3218,31 +3237,63 @@ export class OpfsFs implements KernelFs {
       parentId = await cleanupId(parent);
     if (!sourceId || !parentId) return false;
     const name = baseOf(to);
-    const target = await this.locked(to, async () => {
+    const dest = await this.locked(to, async () => {
       if (
         !(await this.vacantLegacyGeneration(from, to, generation)) ||
         !(await stillAt(this.root, above, parentId))
       )
         return undefined;
-      return claimChild(parent, name, 'directory');
+      const found = await directoryAt(parent, name);
+      if (found) return { target: found, existing: true };
+      if (rename.migration) return undefined;
+      const target = await claimChild(parent, name, 'directory');
+      return target && { target, existing: false };
     });
-    if (!target) return false;
-    const targetId = await cleanupId(target);
+    if (!dest) return false;
+    const { target, existing } = dest,
+      targetId = await cleanupId(target);
     if (!targetId) return false;
-    const copies = new Copies(this.meta, intent);
-    await this.meta.remove([manifestRoot(intent)]);
-    try {
-      await this.duplicateContents(source, target, copies, '', to);
-    } catch (err) {
-      if ((err as { code?: string }).code === 'EEXIST') return false;
-      throw err;
+    const proof = { generation, source: sourceId, parent: parentId, target: targetId };
+    if (rename.migration && !sameMigration(rename.migration, proof)) return false;
+    if (existing) {
+      const count = await matchingChildren(source, target, false);
+      if (count === undefined || (!count && !rename.migration)) return false;
     }
-    await copies.manifest?.flush();
     if (
+      !(await this.migrationLocated(from, to, proof)) ||
+      !(await this.markMigration(intent, rename, proof))
+    )
+      return false;
+    const copies = new Copies(this.meta, intent),
+      manifest = copies.manifest as RenameManifest;
+    await this.meta.remove([manifestRoot(intent)]);
+    if (
+      !(await fillMissing(
+        source,
+        target,
+        {
+          directory: (dir, n, rest) =>
+            this.locked(to + rest, () => claimChild(dir, n, 'directory')),
+          file: (dir, n, rest, file) =>
+            this.locked(to + rest, async () => publishFile(dir, n, file)),
+          record: (entry) => manifest.record(entry),
+          stamp: (path, before, made) => {
+            copies.set(path, { before, made });
+          },
+        },
+        existing
+      ))
+    )
+      return false;
+    await manifest.flush();
+    if ((await matchingChildren(source, target, true)) === undefined) return false;
+    const [owner] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [intent]);
+    if (
+      !owner?.rename?.migration ||
+      owner.rename.at !== rename.at ||
+      !sameMigration(owner.rename.migration, proof) ||
       !(await this.vacantLegacyGeneration(from, to, generation)) ||
-      !(await stillAt(this.root, from, sourceId)) ||
-      !(await stillAt(this.root, above, parentId)) ||
-      !(await stillAt(this.root, to, targetId))
+      !(await this.migrationLocated(from, to, proof))
     )
       return false;
     await this.commitPrivateCopy(
@@ -3257,27 +3308,63 @@ export class OpfsFs implements KernelFs {
     return true;
   }
 
+  private async oldCopy(intent: string, from: string, to: string, at: number, generation: number) {
+    const run = async () => {
+      const [entry, mark, placed] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
+        intent,
+        from,
+        to,
+      ]);
+      const r = entry?.rename;
+      if (!r || r.sourceCleanup !== undefined || r.from !== from || r.to !== to || r.at !== at)
+        return;
+      if (mark?.vacated && mark.copyCommit?.intent === intent && mark.ino !== undefined)
+        return this.releaseSource(intent, from, mark.copyCommit.to, mark.ino, r.lock);
+      if (!mark?.vacated || mark.ino !== generation || mark.copyCommit)
+        return this.retireIntent(intent);
+      if (!placed && (await this.recoverLegacyTree(intent, r, generation))) return;
+      const [owner, source, destination] = await (this.meta.fresh ?? this.meta.get).call(
+        this.meta,
+        [intent, from, to]
+      );
+      if (
+        owner?.rename?.at !== at ||
+        owner.rename.sourceCleanup !== undefined ||
+        !source?.vacated ||
+        source.ino !== generation ||
+        source.copyCommit
+      )
+        return;
+      await this.releaseSource(
+        intent,
+        from,
+        to,
+        generation,
+        r.lock,
+        !r.root || destination?.ino !== r.root.ino
+      );
+    };
+    await legacyGate.run(intent, async () => {
+      if (this.locks) await this.locks.request(this.lockPrefix + 'legacy-copy:' + intent, run);
+      else await run();
+    });
+  }
+
   private async resumeCopiedTree(
     intent: string,
     rename: NonNullable<MetaEntry['rename']>
   ): Promise<void> {
     const { from, to, root } = rename;
-    const [mark, placed] = await this.meta.get([from, to]);
+    const [mark] = await this.meta.get([from]);
     if (mark?.vacated && mark.ino !== undefined && mark.copyCommit?.intent === intent) {
       const commit = mark.copyCommit;
       return this.releaseSource(intent, from, commit.to, mark.ino, rename.lock);
     }
+    if (rename.migration)
+      return this.oldCopy(intent, from, to, rename.at, rename.migration.generation);
     if (mark?.vacated && mark.ino !== undefined && mark.ino !== root?.ino) {
       if (mark.copyCommit) return this.retireIntent(intent);
-      if (!placed && (await this.resumeVacantLegacy(intent, rename, mark.ino))) return;
-      return this.releaseSource(
-        intent,
-        from,
-        to,
-        mark.ino,
-        rename.lock,
-        !root || placed?.ino !== root.ino
-      );
+      return this.oldCopy(intent, from, to, rename.at, mark.ino);
     }
     const left = await this.real(from);
     await this.meta.remove([manifestRoot(intent)]);
@@ -3596,15 +3683,12 @@ export class OpfsFs implements KernelFs {
     handle: FileSystemFileHandle,
     dir: FileSystemDirectoryHandle,
     name: string,
-    options: { copies?: Copies; recoveryTo?: string },
+    options: { copies?: Copies },
     rest: string
   ): Promise<void> {
     const file = await this.io(handle.getFile());
     await options.copies?.manifest?.record(await copiedEntry(handle, rest, file));
-    const made = options.recoveryTo
-      ? await this.locked(options.recoveryTo + rest, () => claimChild(dir, name, 'file'))
-      : await this.io(dir.getFileHandle(name, { create: true }));
-    if (!made) throw fsError('EEXIST', name);
+    const made = await this.io(dir.getFileHandle(name, { create: true }));
     const writable = await this.io(made.createWritable());
     try {
       await writable.write(file);

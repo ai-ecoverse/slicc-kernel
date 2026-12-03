@@ -46,13 +46,11 @@ for (const backend of ['memory', 'SQLite'])
         if (opts?.create) await compete(this, name);
         return open.call(this, name, opts);
       });
-      if (proto.createExclusiveChild) {
-        const claim = proto.createExclusiveChild;
-        t.mock.method(proto, 'createExclusiveChild', async function (name, kind) {
-          if (kind === 'file') await compete(this, name);
-          return claim.call(this, name, kind);
-        });
-      }
+      const publish = proto.copyFileExclusive;
+      t.mock.method(proto, 'copyFileExclusive', async function (name, file) {
+        await compete(this, name);
+        return publish.call(this, name, file);
+      });
       await fs.reconcile();
       assert.ok(won);
       assert.equal(await (await won.getFile()).text(), 'peer bytes');

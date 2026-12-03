@@ -31,6 +31,7 @@ export interface MetaEntry {
     at: number;
     replace?: true;
     privateCopy?: true;
+    migration?: { generation: number; source: string; parent: string; target: string };
     unverifiedSource?: true;
     sourceCleanup?: number;
     physicalSource?: string;
