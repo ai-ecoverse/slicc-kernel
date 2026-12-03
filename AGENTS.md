@@ -1,6 +1,6 @@
 # slicc-kernel
 
-README.md is the contract, and it is over 600 KB: list its sections with `grep -n '^#' README.md` and read the ones you change.
+README.md is the contract (600+ KB): list its sections with `grep -n '^#' README.md` and read the ones you change.
 
 A program's call reaches the kernel by one route per runtime. A fix covers every route it reaches, with a test row for each:
 - WASI and WASIX, pthreads too: `src/process/wasi/`
@@ -9,8 +9,10 @@ A program's call reaches the kernel by one route per runtime. A fix covers every
 - JS programs: `src/process/js/`
 - the async host, `blocking: 'async'` (JSPI): `src/async/`
 
-A change to a path walk keeps `/dev`, `/proc`, `/sys` and `/dev/fd/N` working, through symlinks too: run `test/integration/{dev-*,sysfs,serial-devices,fd-alias*,proc-*}.test.mjs`.
+A path walk change keeps `/dev`, `/proc`, `/sys` and `/dev/fd/N` working, through symlinks too: run `test/integration/{dev-*,sysfs,serial-devices,fd-alias*,proc-*}.test.mjs`.
 
-`node tools/on-base.mjs <test files>` runs Node test files on the merge base, where a fix's new rows must fail.
+`node tools/on-base.mjs <tests>` runs tests on the merge base, where a fix's new rows must fail.
+
+Steps interleaving across tabs or a crash need a TLA+ model: README's Models.
 
 The reviewers' checklist is `review-prompt` in `.github/workflows/ci.yml`.
