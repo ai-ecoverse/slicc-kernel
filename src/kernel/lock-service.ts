@@ -69,6 +69,7 @@ export interface KernelLocks {
 
 interface Pending {
   ask: Ask;
+  cancelled?: true;
   resolve(value: unknown): void;
   reject(err: unknown): void;
 }
@@ -171,7 +172,9 @@ export class LockService implements KernelLocks {
     const pending = [...this.pending.entries()];
     this.pending.clear();
     await this.settled;
-    for (const [, p] of pending) void this.serve(p.ask, this.kernel).then(p.resolve, p.reject);
+    for (const [, p] of pending)
+      if (p.cancelled) p.reject(new KernelError('EINTR'));
+      else void this.serve(p.ask, this.kernel).then(p.resolve, p.reject);
   }
 
   private async receive(data: Message): Promise<void> {
@@ -186,7 +189,12 @@ export class LockService implements KernelLocks {
     }
     if (!this.leader || data.from === undefined) return;
     if (data.adopt) return this.adopt(data.from, data.adopt);
-    if (data.cancel !== undefined) return void this.waiting.get(data.cancel)?.abort();
+    if (data.cancel !== undefined) {
+      if (this.granted.has(data.cancel)) return;
+      const cancelled = this.waiting.get(data.cancel) ?? new AbortController();
+      this.waiting.set(data.cancel, cancelled);
+      return cancelled.abort();
+    }
     if (data.ask && data.id !== undefined) await this.request(data.from, data.id, data.ask);
   }
 
@@ -316,8 +324,10 @@ export class LockService implements KernelLocks {
       .entries()
       .map(([key, owner, kind]): [string, number, FlockKind] => [key, this.flockIdOf(owner), kind]);
     this.channel.postMessage({ adopt: { records, flocks }, from: this.kernel });
-    for (const [id, p] of this.pending)
+    for (const [id, p] of this.pending) {
       this.channel.postMessage({ id, from: this.kernel, ask: p.ask });
+      if (p.cancelled) this.channel.postMessage({ cancel: id, from: this.kernel });
+    }
   }
 
   private adopt(from: string, held: NonNullable<Message['adopt']>): void {
@@ -349,9 +359,10 @@ export class LockService implements KernelLocks {
       signal?.addEventListener(
         'abort',
         () => {
-          if (!this.pending.delete(id)) return;
+          const p = this.pending.get(id);
+          if (!p) return;
+          p.cancelled = true;
           this.channel.postMessage({ cancel: id, from: this.kernel });
-          reject(new KernelError('EINTR'));
         },
         { once: true }
       );

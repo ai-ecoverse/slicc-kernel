@@ -14,9 +14,11 @@
      Signal                 a signal for a process blocked in flock(): ask()'s abort listener
                             on a follower, the FlockTable.wait signal on the leader
      Receive                receive(): adopt, cancel, an ask (request(), which waits for settled)
-     ServeOwn / ServeDeferred / Wake
+     ServeOwn / ServeDeferred / Wake / LocalWake
                             lead()'s own pending asks, then the requests that waited for
-                            settled, then a FlockTable.wait woken by a drop
+                            settled, then a FlockTable.wait (of a remote ask or of the leader's
+                            own process) woken by a drop: in the microtasks after the drop, so
+                            before the leader reads another message or starts another call
      Crash / Lead / Settle  the leader's tab closes; the next kernel in the Web Lock's queue runs
                             lead() (reassert), and ANNOUNCE_WAIT_MS later its settled resolves,
                             by when (the timing assumed) every follower's adopt has arrived
@@ -30,32 +32,36 @@
    fixes are in, one pull request each, which sets its own constant's meaning to what it
    implemented and stamps the functions it changed. LockServiceBroken<Fix>.cfg is the code without
    that fix, and must break:
-     FixCancel        a cancelled ask waits for the leader's answer, which is EINTR or the grant
-                      the leader made first; the leader also cancels an ask not served yet
-     FixDedupe        request() also drops an ask whose id it is serving already (one that waits
-                      for settled or for the lock), not only one it answered: with FixCancel,
-                      since both are the leader's handling of an ask by its id
+     FixCancel        a cancelled ask stays pending and waits for the leader's answer, which is
+                      EINTR or the grant the leader made first: ask()'s abort listener only
+                      posts the cancel, reassert() posts it again after the ask, and lead()
+                      answers a cancelled ask of its own with EINTR. The leader aborts the wait
+                      of an ask it has not answered, also one it has not served yet (receive())
      FixLeadSignals   lead() serves its own pending asks with their abort signals
      FixMirror        a follower's mirror drops its lock when an fset of another kind fails, as
                       FlockTable.set on the leader did
+   The leader can serve one ask twice, as posted and as re-sent by reassert(), when the first copy
+   reaches it after lead(): both copies wait for one lock for one owner, a drop wakes both before
+   the leader reads anything else, and they answer alike, so request() needs no more than
+   `granted` to tell them apart.
    And an assumption, which LockServiceBrokenTiming.cfg drops:
      Timing           a kernel has read what was posted before the leader's tab closed by the
                       time the Web Lock passes to it
 
    Bounds: three kernels (two of them are needed for every bug, three for the hand-over ones), one
    crash, MaxOps flock() calls in all: 3 for LockService.cfg (seconds, as npm test runs it), 4 for
-   the Broken ones, which fail early. MaxOps = 4 holds too (298 M states, 6 min on 8 cores):
+   the Broken ones, which fail early. MaxOps = 4 holds too (307 M states, 6 to 10 min on 8 cores):
    run that by hand after changing the model.
 
    Code (compared with this model; `npm run models -- --stamp LockService` after comparing again):
-     src/kernel/lock-service.ts LockService.lead 10c14000
-     src/kernel/lock-service.ts LockService.receive 041c5e41
+     src/kernel/lock-service.ts LockService.lead 2a94fa42
+     src/kernel/lock-service.ts LockService.receive bb997cf8
      src/kernel/lock-service.ts LockService.answered 0ad7e356
      src/kernel/lock-service.ts LockService.request 85b3255f
      src/kernel/lock-service.ts LockService.serve 929debc1
-     src/kernel/lock-service.ts LockService.reassert 62a5bb33
+     src/kernel/lock-service.ts LockService.reassert 74203025
      src/kernel/lock-service.ts LockService.adopt 9f899399
-     src/kernel/lock-service.ts LockService.ask 475da0a8
+     src/kernel/lock-service.ts LockService.ask 14c17c39
      src/kernel/lock-service.ts LockService.flockSet 1eeaa6c3
      src/kernel/lock-service.ts LockService.flockWait 1bfac4db
      src/kernel/locks.ts FlockTable.set 89a32ff0
@@ -65,7 +71,7 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Kernels, First, MaxOps,  \* flock() calls in all
-          MaxCrashes, FixCancel, FixLeadSignals, FixMirror, FixDedupe, Timing
+          MaxCrashes, FixCancel, FixLeadSignals, FixMirror, Timing
 
 NoK == "nokernel"
 NoId == <<NoK, 0>>
@@ -127,7 +133,11 @@ Known(id) == \E g \in granted : g[1] = id
 KnownRes(id) == (CHOOSE g \in granted : g[1] = id)[2]
 
 \* A leader whose settled resolved runs lead()'s and request()'s continuations before any task.
-Draining(k) == leader = k /\ settled /\ (own[k] # NoAsk \/ deferred # <<>>)
+Serving(k) == leader = k /\ settled /\ (own[k] # NoAsk \/ deferred # <<>>)
+\* A drop wakes every FlockTable.wait on the file: one that can take the lock now runs next.
+Woken(k) == leader = k /\ (\/ \E w \in waits : FSet(table[k], w.from, w.kind)[1]
+                           \/ pc[k] = "lwait" /\ FSet(table[k], k, want[k])[1])
+Draining(k) == Serving(k) \/ Woken(k)
 Ready(k) == alive[k] /\ ~Draining(k)
 
 Init ==
@@ -314,11 +324,7 @@ Receive(k) ==
                                    ELSE cancelled
                    /\ UNCHANGED <<table, belief, pc, sig, pending, nid, msgs, waits, deferred, granted>>
      ELSE \* an ask: request()
-       IF FixDedupe /\ (\/ \E d \in 1..Len(deferred) : deferred[d].id = m.id
-                        \/ \E w \in waits : w.id = m.id)
-         THEN \* FixDedupe: an ask the leader is serving already is answered once
-              UNCHANGED <<table, belief, pc, sig, pending, nid, msgs, waits, deferred, granted, cancelled>>
-       ELSE IF Known(m.id)
+       IF Known(m.id)
          THEN /\ msgs' = Append(msgs, Reply(m.id, k, m.from, KnownRes(m.id)))
               /\ UNCHANGED <<table, belief, pc, sig, pending, nid, waits, deferred, granted, cancelled>>
        ELSE IF ~settled
@@ -369,7 +375,7 @@ ServeDeferred(l) ==
 
 \* FlockTable.wait of a remote ask, woken by a drop, finds the lock free
 Wake(l, w) ==
-  /\ Ready(l) /\ leader = l /\ w \in waits
+  /\ alive[l] /\ ~Serving(l) /\ leader = l /\ w \in waits
   /\ LET r == FSet(table[l], w.from, w.kind) IN
      /\ r[1]
      /\ table' = [table EXCEPT ![l] = r[2]]
@@ -381,7 +387,7 @@ Wake(l, w) ==
 
 \* the leader's own process, blocked in FlockTable.wait, finds the lock free
 LocalWake(l) ==
-  /\ Ready(l) /\ leader = l /\ pc[l] = "lwait"
+  /\ alive[l] /\ ~Serving(l) /\ leader = l /\ pc[l] = "lwait"
   /\ LET r == FSet(table[l], l, want[l]) IN
      /\ r[1]
      /\ table' = [table EXCEPT ![l] = r[2]]

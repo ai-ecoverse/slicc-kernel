@@ -1903,8 +1903,9 @@ For the kernel:
 | `BrokenCancel` | `Agree` | A signal reaches a follower blocked in `flock()` after the leader granted its `fwait` but before the reply arrives. `ask()` rejects with `EINTR` and posts `cancel`, which the leader, no longer waiting on that id, ignores. The leader keeps the lock for a process told it has none, until the file is closed. |
 | `BrokenLeadSignals` | `Interruptible` | A follower blocked in `flock()` becomes leader. `lead()` clears `pending` and serves the ask without its id, so `FlockTable.wait` gets a signal that never aborts, and `ask()`'s abort listener finds nothing to cancel. The `flock()` ignores the signal, waits for the lock and takes it. |
 | `BrokenMirror` | `Agree` | A follower holding `LOCK_SH` fails a `LOCK_EX \| LOCK_NB`. The leader's `FlockTable.set` dropped the shared lock, as Linux does; `flockSet` updates the mirror only `if (ok)`. When the leader goes, `reassert` hands the phantom lock to the next leader, and the file stays locked for nobody. |
-| `BrokenDedupe` | `Agree` | A new leader gets one ask twice, as posted and as re-sent by `reassert`. `request()` deduplicates only by `granted`, so both wait for `settled` and both are served. |
 | `BrokenTiming` | `Agree` | The assumption that a kernel has read what was posted before the leader's tab closed by the time the Web Lock passes to it. Without it the model finds races that need a channel message to be slower than the Web Lock's hand-over. |
+
+A new leader can also serve one ask twice, as posted and as re-sent by `reassert`, when the first copy reaches it after `lead()`. That is no bug: both copies wait for one lock for one owner, and a drop wakes every `FlockTable.wait` on the file in the microtasks after it, before the leader reads another message, so both answer alike. The model has the wake run before the leader's next step; without that it finds a false trace, in which a copy still waits after the other was granted.
 
 ### CI and releases
 
