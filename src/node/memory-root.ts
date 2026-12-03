@@ -287,6 +287,18 @@ class MemoryDirectory {
     }
   }
 
+  async discardEmptyClaim(name: string, claim: Handle): Promise<void> {
+    this.present();
+    valid(name);
+    if (
+      this.children.get(name) !== claim ||
+      (claim.kind === 'directory' ? claim.children.size : claim.data.size) !== 0
+    )
+      return;
+    this.children.delete(name);
+    if (claim.kind === 'directory' || this.budget) claim.remove();
+  }
+
   async createExclusiveChild(name: string, kind: Handle['kind']): Promise<Handle | undefined> {
     this.present();
     valid(name);
