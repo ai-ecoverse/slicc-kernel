@@ -490,6 +490,7 @@ class Files implements Overlay {
   }
 
   private land(writer: Writer, node: NodeRow): void {
+    const undo = writer.spilled.size > 0 ? this.landing(writer, node.id) : undefined;
     const cut = writer.visible < node.size ? writer.visible : undefined;
     const cutIdx = cut === undefined ? NO_CUT : Math.floor(cut / CHUNK_BYTES);
     const touched = new Set([...writer.staged.keys(), ...writer.spilled]);
@@ -508,7 +509,36 @@ class Files implements Overlay {
     this.stagedBytes -= [...writer.staged.values()].reduce((sum, data) => sum + data.length, 0);
     writer.staged.clear();
     this.update(node.id, { size: writer.size, modified: Date.now(), version: node.version + 1 });
-    if (writer.spilled.size > 0) this.landSpilled(writer, node.id);
+    if (!undo) return;
+    try {
+      this.landSpilled(writer, node.id);
+    } catch (err) {
+      undo();
+      throw err;
+    }
+  }
+
+  private landing(writer: Writer, id: number): () => void {
+    const row = this.nodes.get(id);
+    const state = this.chunks.get(id);
+    const chunks = state && { cut: state.cut, data: new Map(state.data) };
+    const staged = [...writer.staged];
+    return () => {
+      if (row !== undefined) this.put(row, id);
+      else this.forget(id);
+      if (chunks) this.chunks.set(id, chunks);
+      else this.chunks.delete(id);
+      for (const [idx, data] of staged) {
+        this.stagedBytes += data.length - (writer.staged.get(idx)?.length ?? 0);
+        writer.staged.set(idx, data);
+      }
+    };
+  }
+
+  private forget(id: number): void {
+    const old = this.nodes.get(id);
+    if (old) this.unlink(old);
+    this.nodes.delete(id);
   }
 
   private landSpilled(writer: Writer, node: number): void {
