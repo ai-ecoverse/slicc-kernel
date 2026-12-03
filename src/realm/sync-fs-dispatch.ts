@@ -5,7 +5,7 @@ import {
   chmodMode,
   creatable,
   deny,
-  exclusiveMkdirTarget,
+  exclusiveEntryTarget,
   fileWritable,
   type Guard,
   inParent,
@@ -28,6 +28,7 @@ import { chownAs, ownerOf } from '../fs/owners.ts';
 import { checkPathAccess } from '../fs/path-access.ts';
 import { physicalPathAsync } from '../fs/physical-path.ts';
 import {
+  type CheckedParent,
   type FsStat,
   type HeldEntry,
   type KernelFs,
@@ -233,7 +234,7 @@ function mkdirOptions(entry: SyncFsTokenEntry, mode = 0o777) {
 
 async function mkdirExclusive(entry: SyncFsTokenEntry, path: string, mode?: number) {
   const owner = ownerFor(entry, mode ?? 0o777);
-  await entry.fs.mkdir(path, { ...entry.mkdirIn, ...(owner && { owner }) });
+  await entry.fs.mkdir(path, { ...entry.createIn, ...(owner && { owner }) });
 }
 
 async function chown(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
@@ -351,7 +352,7 @@ async function run(
       return copyOp(entry, path, req);
     case 'mkfifo':
     case 'create': {
-      await createExclusive(fs, path, createOwner(entry, req));
+      await createExclusive(fs, path, createOwner(entry, req), entry.createIn);
       if (req.op === 'create' && req.opening) entry.created?.add(path);
       entry.fresh?.(path);
       return done;
@@ -421,7 +422,7 @@ async function walkSafe(g: Guard, path: string, follow: boolean): Promise<string
 
 interface GuardPaths {
   expected?: LinkSource;
-  mkdirIn?: NonNullable<SyncFsTokenEntry['mkdirIn']>;
+  createIn?: NonNullable<SyncFsTokenEntry['createIn']>;
   path: string;
   arg2?: string;
 }
@@ -481,12 +482,15 @@ async function guard(
       return { path: w };
     }
     case 'mkdir':
-      return exclusiveMkdirTarget(g, path);
-    case 'create':
     case 'mkfifo':
+      return exclusiveEntryTarget(g, op, path);
+    case 'create':
+      if (req.exclusive !== false) return exclusiveEntryTarget(g, op, path);
+      await inParent(g, op, path, 'exclusive');
+      return { path: await walkSafe(g, path, true) };
     case 'symlink':
       await inParent(g, op, path, 'exclusive');
-      return { path: await walkSafe(g, path, op === 'create' && req.exclusive === false) };
+      return { path: await walkSafe(g, path, false) };
     case 'unlink':
     case 'rmdir': {
       await inParent(g, op, path, true);
@@ -885,8 +889,13 @@ async function rmdir(fs: KernelFs, path: string): Promise<SyncFsResult> {
   return done;
 }
 
-async function createExclusive(fs: KernelFs, path: string, owner?: NewOwner): Promise<void> {
-  if (fs.createExclusive) return fs.createExclusive(path, owner);
+async function createExclusive(
+  fs: KernelFs,
+  path: string,
+  owner?: NewOwner,
+  into?: CheckedParent
+): Promise<void> {
+  if (fs.createExclusive) return fs.createExclusive(path, owner, into);
   if (
     await fs.lstat(path).then(
       () => true,
@@ -894,6 +903,7 @@ async function createExclusive(fs: KernelFs, path: string, owner?: NewOwner): Pr
     )
   )
     throw syncError('EEXIST', path);
+  if (into) throw syncError('ENOTSUP', path);
   await fs.writeFile(path, new Uint8Array(0), owner);
 }
 
@@ -1060,7 +1070,8 @@ export function staleFdCount(): number {
 
 export async function dispatchSyncFs(
   req: SyncFsRequest,
-  viewer?: Readonly<Cred>
+  viewer?: Readonly<Cred>,
+  cancelled?: AbortSignal
 ): Promise<SyncFsResult> {
   served++;
   const original = resolveSyncFsToken(req.token);
@@ -1076,28 +1087,39 @@ export async function dispatchSyncFs(
     return serveRequest(entry, { ...req, path });
   }
   if (!req.directory && !req.targetDirectory) return serveRequest(entry, req);
-  return routedRequest(entry, req);
+  return routedRequest(entry, req, cancelled);
 }
 
 function beneath(path: string, root: string): boolean {
   return root === '/' || path === root || path.startsWith(`${root}/`);
 }
 
-async function rebase(entry: SyncFsTokenEntry, route: DirectoryRoute | undefined, path: string) {
+async function rebase(
+  entry: SyncFsTokenEntry,
+  route: DirectoryRoute | undefined,
+  path: string,
+  cancelled?: AbortSignal
+) {
   if (!route || !beneath(path, route.root)) return { path };
-  const root = await entry.directoryPath?.(route.fd, route.id);
+  const root = await entry.directoryPath?.(route.fd, route.id, cancelled);
   if (root === undefined) throw syncError('EBADF', path);
   const tail = path.slice(route.root.length).replace(/^\/+/, '');
   return { path: tail ? joinName(root, tail) : root, start: root };
 }
 
-async function routedRequest(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<SyncFsResult> {
+async function routedRequest(
+  entry: SyncFsTokenEntry,
+  req: SyncFsRequest,
+  cancelled?: AbortSignal
+): Promise<SyncFsResult> {
   try {
     const pair = NAMING.has(req.op);
     const src =
       !pair && req.targetDirectory?.path === req.path ? req.targetDirectory : req.directory;
-    const from = await rebase(entry, src, req.path);
-    const to = pair ? await rebase(entry, req.targetDirectory, req.arg2 ?? '') : undefined;
+    const from = await rebase(entry, src, req.path, cancelled);
+    const to = pair
+      ? await rebase(entry, req.targetDirectory, req.arg2 ?? '', cancelled)
+      : undefined;
     return await serveRequest(
       {
         ...entry,
@@ -1251,14 +1273,14 @@ async function guardAndResolve(
   if ('result' in result) return result.result;
   const { noLinks } = entry;
   const { paths } = result;
-  if (paths?.expected || paths?.mkdirIn)
+  if (paths?.expected || paths?.createIn)
     return {
       ...paths,
       entry: {
         ...entry,
         fs: entry.links !== undefined && noLinks ? noLinks : entry.fs,
         ...(paths.expected && { linkSource: paths.expected }),
-        ...(paths.mkdirIn && { mkdirIn: paths.mkdirIn }),
+        ...(paths.createIn && { createIn: paths.createIn }),
       },
     };
   if (entry.links === undefined || !noLinks || !paths) return { path, entry };

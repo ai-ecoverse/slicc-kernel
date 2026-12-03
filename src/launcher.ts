@@ -25,7 +25,7 @@ import { type CrontabCall, type CrontabResult, Crontabs } from './cron/crontab.t
 import { type CronLocks, CronService } from './cron/service.ts';
 import { FacadeHosts } from './facade/hosts.ts';
 import type { FacadeSpecs } from './facade/types.ts';
-import { access, R_OK, walk, X_OK } from './fs/access.ts';
+import { access, permits, permOf, R_OK, walk, X_OK } from './fs/access.ts';
 import {
   type Attestation,
   type AttestOptions,
@@ -39,6 +39,7 @@ import { type EntryTarget, followLinks, withCommandDirs } from './fs/commands.ts
 import {
   Dac,
   type DenialHook,
+  deny,
   execDirLink,
   type Guard,
   need,
@@ -2437,7 +2438,12 @@ export class Launcher {
     await this.unchanged({ ...planned, reads }, file, req.cwd, grant);
   }
 
-  private async enterable(g: Guard | undefined, cwd: string): Promise<void> {
+  private async enterable(
+    g: Guard | undefined,
+    cwd: string,
+    directory?: HeldDirectory
+  ): Promise<void> {
+    if (directory) return this.searchHeldDirectory(directory, g);
     if (!g) return;
     const denied = new Error(`cannot change to ${cwd}: Permission denied`);
     await need(g, 'chdir', cwd, X_OK, { directory: true }).catch((err: unknown) => {
@@ -3231,6 +3237,11 @@ export class Launcher {
     return true;
   }
 
+  private async searchHeldDirectory(dir: HeldDirectory, guard: Guard | undefined): Promise<void> {
+    const st = await dir.stat();
+    if (guard && !permits(guard.cred, permOf(st), X_OK)) deny(guard, 'fchdir', dir.meta.dir);
+  }
+
   private async launch(
     asked: Planned,
     req: Omit<StartRequest, 'program' | 'argv0' | 'args'>,
@@ -3259,11 +3270,7 @@ export class Launcher {
     const { target, args } = planned;
     const done = this.heldUrl(program);
     try {
-      const cwdSlot =
-        inherited ??
-        (req.directory
-          ? this.cwds.holdKnown(req.directory.meta.dir, req.directory.id)
-          : await this.cwds.hold(cwd));
+      const cwdSlot = inherited ?? (await this.cwds.hold(cwd));
       const rootId =
         req.rootId ??
         (req.ppid === undefined ? await this.heldRoot() : this.processRoots.get(req.ppid));
@@ -3272,7 +3279,8 @@ export class Launcher {
         req.fds,
         async (fds, quietOom) => {
           const dumpable = await this.imageDumpable(planned, req.cred);
-          if (req.directory) await req.directory.current();
+          if (req.directory)
+            await this.searchHeldDirectory(req.directory, this.execGuard(req.cred, req.ppid ?? 0));
           if (planned.cwdBinding) {
             await planned.cwdBinding.verify();
             planned.cwdBinding.check();
@@ -4055,7 +4063,7 @@ export class Launcher {
       const cred = grant?.cred ?? prepared ?? this.credOf(ppid);
       if (req.chdir && !grant) {
         const g = this.execGuard(cred, ppid);
-        await this.enterable(g, req.cwd).catch(async (err: unknown) => {
+        await this.enterable(g, req.cwd, req.directory).catch(async (err: unknown) => {
           await fds.closeAll();
           throw err;
         });
@@ -4107,9 +4115,21 @@ export class Launcher {
       if (grant) this.granted.set(handle.pid, ppid);
       return childHandle(handle);
     };
-    return (...args) => {
-      const slot = inheritedCwd(args[0].chdir, this.cwdSlots.get(ppid));
-      const cwd = { slot: slot === undefined ? undefined : this.cwds.share(slot) };
+    return async (...args) => {
+      const { directory, chdir } = args[0];
+      const slot = inheritedCwd(chdir, this.cwdSlots.get(ppid));
+      let held: number | undefined;
+      try {
+        held = directory
+          ? this.cwds.holdDirectory(directory)
+          : slot === undefined
+            ? undefined
+            : this.cwds.share(slot);
+      } catch (err) {
+        await args[1].closeAll();
+        return spawnFailure(err);
+      }
+      const cwd = { slot: held };
       return spawn(cwd, ...args)
         .catch(spawnFailure)
         .finally(() => this.cwds.release(cwd.slot));
@@ -4305,13 +4325,15 @@ export class Launcher {
       trackDirectory: (meta, refresh, id) => this.cwds.trackDirectory(meta, refresh, id),
       cwdSlot: slot,
       cwdState: this.cwds.stateOf(slot),
-      cwdParent: (search) => this.cwds.departedParent(this.cwdSlots.get(pid), search),
-      cwdUp: (search) =>
+      cwdParent: (search, blocking) =>
+        this.cwds.departedParent(this.cwdSlots.get(pid), search, blocking),
+      cwdUp: (search, blocking) =>
         this.cwds.enterParent(
           () => this.cwdSlots.get(pid),
           (at) => this.base.lstat(at),
           search,
-          (next, at) => this.installCwd(pid, next, at)
+          (next, at) => this.installCwd(pid, next, at),
+          blocking
         ),
       cwdRoute: () => {
         const loc = this.cwds.location(this.cwdSlots.get(pid));
@@ -4594,6 +4616,7 @@ export class Launcher {
         tmpfs(),
         {
           checkedMkdir: true,
+          checkedCreate: true,
           symlinks: true,
           links: true,
           fifos: true,

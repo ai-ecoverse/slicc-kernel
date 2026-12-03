@@ -4,10 +4,10 @@ import {
   type Created,
   type Dac,
   deny,
+  exclusiveEntryTarget,
   type Guard,
   heldChmodMode,
   heldRetimable,
-  inParent,
   openable,
   operationGuard,
   searchable,
@@ -18,7 +18,7 @@ import { type DetachedInode, reopenAccess } from '../fs/detached-inode.ts';
 import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import { storedSize } from '../fs/limits.ts';
 import { chownAs } from '../fs/owners.ts';
-import type { FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
+import type { CreateTarget, FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
 import { joinName } from '../fs/walk.ts';
 import type { AtRoot } from '../mount/mount-fs.ts';
@@ -1126,7 +1126,7 @@ export class WasmProcess {
     child.setupTerminal = { detached: attrs.session === true };
     let held: OpenFile | undefined;
     const current = () => tracked?.meta.dir ?? cwd;
-    const directory = async (next?: SpawnDirectory) => {
+    const directory = async (next?: SpawnDirectory, live?: boolean) => {
       if (next) {
         const at = next.fd === undefined ? undefined : directories.get(child.fds.get(next.fd));
         if (next.fd !== undefined && !at) throw new KernelError('ENOTDIR');
@@ -1137,7 +1137,7 @@ export class WasmProcess {
         moved = true;
         await previous?.release();
       }
-      return current();
+      return live && tracked ? tracked.current() : current();
     };
     return {
       pid,
@@ -1864,19 +1864,19 @@ export class WasmProcess {
     const alias = await this.openAlias(req, guard);
     if (alias !== undefined) return alias;
     await this.protectOpen(req);
-    await this.mayOpen(req, guard);
+    const checked = await this.mayOpen(req, guard);
     if (req.fifo && !req.exclusive && !(req.flags & O_PATH)) {
       const opened = await this.openFifo(req, cancelled);
       if (opened !== undefined) return opened;
     }
-    const marked = await this.markedPath(req);
+    const marked = await this.markedPath(req, checked?.path);
     await this.sourceOpen(marked === undefined ? req : { ...req, path: marked });
     const fs = marked === undefined ? this.options.fs : (this.options.noLinks as KernelFs);
     const fd = this.fds.install(heldFile(), 3);
     try {
       const nodes = this.nodes;
       const gen = this.replacements?.generation() ?? 0;
-      const path = await this.openPath(req, marked);
+      const path = checked?.path ?? (await this.openPath(req, marked));
       if (inProc(path)) {
         this.fds.installAt(fd, await this.procFile(req, path));
         return fd;
@@ -1885,9 +1885,12 @@ export class WasmProcess {
       const open = { ...req, path };
       const plain = this.plainMode(req.mode);
       if (req.exclusive) {
-        await nodes.createExclusive(path, this.newOwner(req.mode));
+        await nodes.createExclusive(path, this.newOwner(req.mode), checked?.createIn);
         if (plain !== undefined) await fs.chmod?.(path, plain);
-        this.fds.installAt(fd, this.openVfsFile(open, undefined, fs));
+        this.fds.installAt(
+          fd,
+          this.openVfsFile({ ...open, create: false, truncate: false }, undefined, fs)
+        );
       } else if (req.create) {
         await nodes.onEntry(path, async () => {
           const marks = this.options.owners || plain !== undefined;
@@ -2007,14 +2010,15 @@ export class WasmProcess {
   }
 
   private async markedPath(
-    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    checked?: string
   ): Promise<string | undefined> {
     const { guard, noLinks } = this.options;
     const inherited = req.orphan || req.contents !== undefined || req.handle !== undefined;
     if (guard?.links === undefined || !noLinks || inherited || req.pin !== undefined)
       return undefined;
     const follow = !req.exclusive && req.nofollow !== true;
-    return (await walk(guard.fs, this.cred, req.path, follow, guard.links)).path;
+    return checked ?? (await walk(guard.fs, this.cred, req.path, follow, guard.links)).path;
   }
 
   private async openExisting(
@@ -2057,10 +2061,10 @@ export class WasmProcess {
   private async mayOpen(
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     g = this.guarded()
-  ): Promise<void> {
+  ): Promise<CreateTarget | undefined> {
     const { guard } = this.options;
     if (!g || req.orphan || req.handle !== undefined) return;
-    if (req.exclusive) return inParent(g, 'open', req.path, 'exclusive');
+    if (req.exclusive) return exclusiveEntryTarget(g, 'open', req.path);
     if (req.created && guard?.created?.take(req.path)) return;
     const want = openWants(req.flags, req.truncate);
     await openable(g, 'open', req.path, accessBits(want), req.create === true);
@@ -2674,15 +2678,17 @@ export class WasmProcess {
     if (g && !permits(g.cred, permOf(stat), X_OK)) deny(g, 'search', '..');
   }
 
-  private async departedParent() {
-    const parent = await this.options.cwdParent?.((st) => this.searchParent(st));
+  private async departedParent(blocking?: () => AbortSignal) {
+    const parent = await this.options.cwdParent?.((st) => this.searchParent(st), blocking);
     if (!parent) throw new KernelError('ENOENT');
     return parent;
   }
 
-  async directoryPath(fd: number, id: string): Promise<string> {
+  async directoryPath(fd: number, id: string, cancelled?: AbortSignal): Promise<string> {
     if (fd === DEPARTED_PARENT) {
-      const parent = await this.departedParent();
+      const parent = await this.departedParent(() =>
+        this.blockingSignal(cancelled ?? this.gone.signal, false)
+      );
       if (parent.id !== id) throw new KernelError('ENOENT');
       return parent.root;
     }
@@ -2730,10 +2736,13 @@ export class WasmProcess {
     };
   }
 
-  private async changeDirectory(path: string, fd?: number) {
+  private async changeDirectory(path: string, fd: number | undefined, cancelled: AbortSignal) {
     if (fd === DEPARTED_PARENT) {
       if (path !== '..' || !this.options.cwdUp) throw new KernelError('EINVAL');
-      return this.options.cwdUp((st) => this.searchParent(st));
+      return this.options.cwdUp(
+        (st) => this.searchParent(st),
+        () => this.blockingSignal(cancelled)
+      );
     }
     if (fd === undefined) return (await this.options.cwdChdir?.(path)) ?? {};
     const dir = directories.get(this.fds.get(fd));
@@ -3291,11 +3300,19 @@ export class WasmProcess {
           json: (await this.options.cwdCheck?.()) ?? { gen: 0, alive: true },
         };
       case 'cwd-parent':
-        return { ok: true, kind: 'json', json: await this.departedParent() };
+        return {
+          ok: true,
+          kind: 'json',
+          json: await this.departedParent(() => this.blockingSignal(cancelled)),
+        };
       case 'cwd-route':
         return { ok: true, kind: 'json', json: this.options.cwdRoute?.() ?? null };
       case 'cwd-chdir':
-        return { ok: true, kind: 'json', json: await this.changeDirectory(req.path, req.fd) };
+        return {
+          ok: true,
+          kind: 'json',
+          json: await this.changeDirectory(req.path, req.fd, cancelled),
+        };
       case 'proc-cred':
         return { ok: true, kind: 'json', json: copyCred(this.cred) };
       case 'proc-setcred':

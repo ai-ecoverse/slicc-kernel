@@ -343,7 +343,7 @@ export class WasiHost {
   spawnSetup?: (
     attrs: SpawnAttributes,
     cwd: string
-  ) => { host: WasiHost; directory(next?: SpawnDirectory): string; close(): void };
+  ) => { host: WasiHost; directory(next?: SpawnDirectory, live?: boolean): string; close(): void };
 
   linkedTls: (() => Array<[number, number]>) | undefined;
 
@@ -712,7 +712,7 @@ export class WasiHost {
   }
 
   chdir(raw: string): void {
-    if (parentStep(raw) && this.fds.held && !this.fds.held.alive()) {
+    if (parentStep(raw) && this.fds.removedCwd()) {
       this.fds.chdir('..', DEPARTED_PARENT);
       return;
     }
