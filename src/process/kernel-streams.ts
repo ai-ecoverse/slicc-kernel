@@ -1,6 +1,6 @@
 import type { DeviceMetaChange, DeviceNodeInfo } from '../kernel/devices.ts';
 import { type HeldMeta, PATH_ONLY, type PollState } from '../kernel/fd-table.ts';
-import type { BinfmtLine, MountLine, ProcessListing } from '../kernel/proc-info.ts';
+import type { BinfmtLine, MountLine, ProcessListing, ProcOwner } from '../kernel/proc-info.ts';
 import type { Termios } from '../kernel/tty.ts';
 import type { EmscriptenFsForHook } from '../realm/emscripten-vfs-hook.ts';
 import type { SyncFsBridgeStat } from '../realm/sync-fs-wire.ts';
@@ -261,6 +261,7 @@ export interface ProcessSys {
   clipboardAbort?(fd: number): void;
   openEmbedder?(flags: number): number;
   procList?(): ProcessListing;
+  procFdOwner?(): ProcOwner;
   mountList?(): MountLine[];
   binfmtList?(): BinfmtLine[];
 }

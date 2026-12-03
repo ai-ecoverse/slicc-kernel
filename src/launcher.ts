@@ -2437,6 +2437,7 @@ export class Launcher {
       if (part.startsWith('/proc/sys/fs/binfmt_misc/')) binfmts = await this.binfmtLines(viewer);
       proc ??= new ProcTree(
         {
+          plannerCred: viewer,
           procList: () => {
             const processes = this.list(viewer, pid);
             if (planning) processes.push(planning);
