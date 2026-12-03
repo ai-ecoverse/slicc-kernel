@@ -124,6 +124,7 @@ class MemoryFile {
 
   remove(): void {
     this.removed = true;
+    this.pending = undefined;
     for (const done of this.staging) done();
     this.parent.budget?.resize(this.data.size, 0);
     this.data = new Chunks();
@@ -152,23 +153,26 @@ class MemoryFile {
     let reserved = next.size;
     budget?.resize(0, reserved);
     let ended = false;
-    const abort = () => {
-      if (ended) return;
-      ended = true;
-      budget?.resize(reserved, 0);
-      this.staging.delete(abort);
-    };
-    if (budget) this.staging.add(abort);
-    this.writers++;
-    let open = true;
+    let aborted = false;
+    let counted = true;
     const release = (kept: boolean) => {
-      if (!open) return;
-      open = false;
+      if (!counted) return;
+      counted = false;
+      this.staging.delete(stop);
       if (--this.writers > 0 && !kept) return;
       const pending = this.pending;
       this.pending = undefined;
       if (!kept) pending?.();
     };
+    const stop = () => {
+      if (aborted) return;
+      aborted = true;
+      if (!ended) budget?.resize(reserved, 0);
+      ended = true;
+      release(false);
+    };
+    this.staging.add(stop);
+    this.writers++;
     const reserve = (size: number) => {
       if (budget && (ended || this.removed)) fail('NotFoundError');
       budget?.resize(reserved, size);
@@ -196,19 +200,15 @@ class MemoryFile {
       },
       truncate: async (size: number) => truncate(size),
       close: async () => {
-        if ((budget && ended) || this.removed) fail('NotFoundError');
+        if ((budget && ended) || aborted || this.removed) fail('NotFoundError');
         budget?.resize(this.data.size, 0);
         ended = true;
-        this.staging.delete(abort);
         this.data = next;
         this.version++;
         this.lastModified = Date.now();
         release(true);
       },
-      abort: async () => {
-        abort();
-        release(false);
-      },
+      abort: async () => stop(),
     };
   }
 
