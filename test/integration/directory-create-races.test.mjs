@@ -8,12 +8,19 @@ import { memoryRoot } from '../../src/node/memory-root.ts';
 
 const owner = { uid: 17, gid: 23, mode: 0o710 };
 
-async function setup(t, match, shared = false, LocalFs = OpfsFs) {
+async function setup(
+  t,
+  match,
+  shared = false,
+  LocalFs = OpfsFs,
+  { afterSubmit = false, legacy = false } = {}
+) {
   const name = crypto.randomUUID(),
     factory = new IDBFactory();
   const meta = await openMeta(name, factory),
     visible = await openMeta(name, factory);
-  const gate = gateBatch(t, meta, match);
+  if (legacy) meta.withDirectoryOrder = visible.withDirectoryOrder = undefined;
+  const gate = gateBatch(t, meta, match, afterSubmit);
   const root = memoryRoot();
   const open = (m) => new LocalFs(root, m, shared ? name : undefined, { locks: null });
   const fs = open(meta),
@@ -32,7 +39,7 @@ async function setup(t, match, shared = false, LocalFs = OpfsFs) {
   return { fs, peer, gate, meta, visible, root };
 }
 
-function gateBatch(t, meta, selected) {
+function gateBatch(t, meta, selected, afterSubmit = false) {
   const entered = Promise.withResolvers(),
     release = Promise.withResolvers();
   const update = meta.updateMany.bind(meta);
@@ -40,8 +47,10 @@ function gateBatch(t, meta, selected) {
   t.mock.method(meta, 'updateMany', async (changes) => {
     if (armed && selected(changes)) {
       armed = false;
+      const saving = afterSubmit ? update(changes) : undefined;
       entered.resolve();
       await release.promise;
+      if (saving) return saving;
     }
     return update(changes);
   });
@@ -343,37 +352,47 @@ for (const copy of [false, true]) {
   });
 }
 
-test('an observed peer rename carries the writer’s outstanding directory update', {
-  timeout: 10000,
-}, async (t) => {
-  let now = 1000;
-  t.mock.method(Date, 'now', () => now);
-  const { fs, peer, gate, visible } = await setup(
-    t,
-    (changes) => changes.length === 1 && changes[0].path === '/p',
-    true
-  );
-  const moved = Promise.withResolvers();
-  t.after(
-    fs.remoteChanges((change) => {
-      if (change.moved?.from === '/p' && change.moved.to === '/moved') moved.resolve();
-    })
-  );
-  now = 2000;
-  await fs.writeFile('/p/child', 'new');
-  await gate.entered;
-  try {
-    now = 3000;
-    await peer.rename('/p', '/moved');
-    await moved.promise;
-  } finally {
-    gate.resume();
-  }
-  await fs.flushing.dir;
-  visible.forgetTrees(['/moved']);
-  assert.deepEqual(times(await peer.stat('/moved')), [2000, 3000]);
-  assert.equal((await visible.fresh(['/p']))[0]?.mtimeMs, undefined);
-});
+for (const legacy of [false, true]) {
+  test(`a peer rename preserves the writer’s pending directory update (legacy sidecar: ${legacy})`, {
+    timeout: 10000,
+  }, async (t) => {
+    let now = 1000;
+    t.mock.method(Date, 'now', () => now);
+    const { fs, peer, gate, visible } = await setup(
+      t,
+      (changes) => changes.length === 1 && changes[0].path === '/p',
+      true,
+      OpfsFs,
+      { legacy, afterSubmit: !legacy }
+    );
+    const moved = Promise.withResolvers();
+    t.after(
+      fs.remoteChanges((change) => {
+        if (change.moved?.from === '/p' && change.moved.to === '/moved') moved.resolve();
+      })
+    );
+    now = 2000;
+    let returned = false;
+    const writing = fs.writeFile('/p/child', 'new').then(() => {
+      returned = true;
+    });
+    await gate.entered;
+    if (legacy) await writing;
+    try {
+      now = 3000;
+      await peer.rename('/p', '/moved');
+      await moved.promise;
+      assert.equal(returned, legacy);
+    } finally {
+      gate.resume();
+      await writing;
+    }
+    await fs.flushing.dir;
+    visible.forgetTrees(['/moved']);
+    assert.deepEqual(times(await peer.stat('/moved')), [2000, 3000]);
+    assert.equal((await visible.fresh(['/p']))[0]?.mtimeMs, undefined);
+  });
+}
 
 async function beforeMoveNotice(t, op) {
   let now = 1000;
@@ -419,7 +438,7 @@ test('a flush before the peer move notice leaves the vacated tree untouched and 
   timeout: 10000,
 }, async (t) => {
   await beforeMoveNotice(t, async ({ mine, peer, gate, other, received, tick }) => {
-    await mine.mkdir('/gate');
+    const blocked = mine.mkdir('/gate');
     await gate.entered;
     try {
       tick(2000);
@@ -443,6 +462,7 @@ test('a flush before the peer move notice leaves the vacated tree untouched and 
     } finally {
       gate.resume();
     }
+    await blocked;
   });
 });
 
@@ -450,7 +470,7 @@ test('a peer move notice preserves new destination writes queued after the move'
   timeout: 10000,
 }, async (t) => {
   await beforeMoveNotice(t, async ({ mine, peer, gate, other, received, tick }) => {
-    await mine.mkdir('/gate');
+    const blocked = mine.mkdir('/gate');
     await gate.entered;
     try {
       tick(2000);
@@ -465,12 +485,92 @@ test('a peer move notice preserves new destination writes queued after the move'
     } finally {
       gate.resume();
     }
+    await blocked;
     await mine.flushing.dir;
     other.forgetTrees(['/e']);
     assert.deepEqual(times(await peer.stat('/e')), [4000, 4000]);
     assert.deepEqual(times(await peer.stat('/e/sub')), [4000, 4000]);
   });
 });
+
+for (const [copy, reuse, newer] of [
+  [false, false, false],
+  [false, true, false],
+  [false, true, true],
+  [true, true, false],
+]) {
+  test(`a sender that closes without publishing its move does not strand directory times (copy: ${copy}, reuse: ${reuse}, new destination write: ${newer})`, {
+    timeout: 10000,
+  }, async (t) => {
+    const root = memoryRoot(),
+      factory = new IDBFactory(),
+      name = crypto.randomUUID();
+    const a = await openMeta(name, factory),
+      b = await openMeta(name, factory),
+      c = await openMeta(name, factory);
+    let now = 1000;
+    t.mock.method(Date, 'now', () => now);
+    const gate = gateBatch(t, a, (changes) => changes.some((x) => x.path === '/gate'));
+    const open = (m) => new OpfsFs(root, m, name, { locks: copy ? navigator.locks : null });
+    const writer = open(a),
+      mover = open(b),
+      next = open(c);
+    const send = b.channel.postMessage.bind(b.channel);
+    let lost = 0;
+    t.mock.method(b.channel, 'postMessage', (msg) => {
+      if (msg.moved) lost++;
+      else send(msg);
+    });
+    try {
+      await writer.mkdir('/d/sub', { recursive: true });
+      await writer.flushing.dir;
+      const blocked = writer.mkdir('/gate');
+      await gate.entered;
+      try {
+        now = 2000;
+        await writer.writeFile('/d/child', 'kept');
+        now = 2100;
+        await writer.writeFile('/d/sub/child', 'also kept');
+        if (copy)
+          Object.defineProperty(await root.getDirectoryHandle('d'), 'move', { value: undefined });
+        now = 3000;
+        await mover.rename('/d', '/e');
+        await mover.flushing.dir;
+        assert.equal(lost, 1);
+        b.close();
+        now = 4000;
+        if (reuse) {
+          await next.mkdir('/d/sub', { recursive: true });
+          await next.flushing.dir;
+        }
+        if (newer) {
+          now = 5000;
+          await next.writeFile('/e/sub/later', 'new');
+          await next.flushing.dir;
+        }
+      } finally {
+        gate.resume();
+        await blocked;
+        await writer.flushing.dir;
+      }
+      c.forgetTrees(['/d', '/e']);
+      assert.deepEqual(times(await next.stat('/e')), [2000, 3000]);
+      assert.deepEqual(times(await next.stat('/e/sub')), newer ? [5000, 5000] : [2100, 2100]);
+      for (const path of ['/d', '/d/sub']) {
+        if (reuse) assert.deepEqual(times(await next.stat(path)), [4000, 4000]);
+        else await assert.rejects(next.stat(path), { code: 'ENOENT' });
+      }
+      assert.equal(writer.dirTimes.size, 0);
+      assert.equal(await next.readFile('/e/sub/child'), 'also kept');
+    } finally {
+      gate.resume();
+      await Promise.all([writer.flushing.dir, next.flushing.dir]);
+      a.close();
+      b.close();
+      c.close();
+    }
+  });
+}
 
 test('a private copy commits pending directory times before releasing its physical source', {
   timeout: 10000,
@@ -555,13 +655,14 @@ test('a delayed flush in the writing tab cannot undo a newer peer mkdir batch', 
     true
   );
   now = 2000;
-  await fs.mkdir('/p/older');
+  const making = fs.mkdir('/p/older');
   await gate.entered;
   try {
     now = 3000;
     await peer.mkdir('/p/new', { recursive: true, owner });
   } finally {
     gate.resume();
+    await making;
   }
   await fs.flushing.dir;
   assert.deepEqual(times(await fs.stat('/p')), [3000, 3000]);
