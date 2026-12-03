@@ -376,28 +376,27 @@ async function attempt(ctx, port, o, how) {
 const code = (p) => p.then(() => 'ok', (e) => e.code);
 async function child(ctx, o) {
   const out = {};
-  const pick = (offer) => {
-    out.offered = offer.servername;
-    return {};
-  };
-  if (o.select) out.bare = await code(ctx.net.adopt(3));
-  else out.wrongSelect = await code(ctx.net.adopt(3, { tls: { select: pick } }));
-  const l = await ctx.net.adopt(3, o.select ? { tls: { select: pick } } : undefined);
-  out.served = await serveOne(l);
+  const adopted = await ctx.net.adopt(3).catch((e) => e.code);
+  if (typeof adopted === 'string') out.adopt = adopted;
+  else out.served = await serveOne(adopted);
   ctx.write(1, JSON.stringify({ child: out }) + '\\n');
   return 0;
 }
 export default async function main(ctx) {
   const o = JSON.parse(ctx.argv[1]);
   if (o.child) return child(ctx, o);
-  const tls = { cert: o.own.cert, key: o.own.key, ...(o.select ? { select: () => ({}) } : { ca: o.ca, requestCert: true }) };
-  const l = await ctx.net.listen({ tls });
   const out = {};
+  const pick = (offer) => {
+    out.offered = offer.servername;
+    return {};
+  };
+  const tls = { cert: o.own.cert, key: o.own.key, ...(o.select ? { select: pick } : { ca: o.ca, requestCert: true }) };
+  const backlog = o.backlog === 'NaN' ? Number.NaN : o.backlog;
+  const l = await ctx.net.listen({ tls, ...(backlog === undefined ? {} : { backlog }) });
   let done;
-  if (o.mode === 'alias') {
-    out.plainSelect = await code(ctx.net.adopt(l.fd, { tls: { select: () => ({}) } }));
-    const alias = await ctx.net.adopt(l.fd);
-    done = serveOne(alias).then((served) => {
+  if (o.mode === 'alias' || o.mode === 'own') {
+    const accepting = o.mode === 'own' ? l : await ctx.net.adopt(l.fd);
+    done = serveOne(accepting).then((served) => {
       out.served = served;
     });
   } else {
@@ -405,7 +404,7 @@ export default async function main(ctx) {
     done = kid.wait();
   }
   out.dials = {};
-  for (const how of o.select ? ['plain', 'cert'] : ['none', 'plain', 'cert']) out.dials[how] = await dial(ctx, l.port, o, how);
+  for (const how of o.dials) out.dials[how] = await dial(ctx, l.port, o, how);
   await done;
   await l.close();
   ctx.write(1, JSON.stringify({ parent: out }) + '\\n');
@@ -842,7 +841,7 @@ test(
   }
 );
 
-test("net.adopt of a TLS listener keeps its TLS, its ca and requestCert, whether a spawned child inherits it or the process adopts its own descriptor: a client with a verified certificate is served and no plaintext or certless client gets through; one that selects per connection needs adopt's tls.select (#2325)", {
+test('net.adopt of a TLS listener keeps its TLS, its ca and requestCert, whether a spawned child inherits it or the process adopts its own descriptor: a client with a verified certificate is served and no plaintext or certless client gets through; one that selects per connection is adopted only by the process that listened, with its own select (#2325)', {
   timeout: 120_000,
 }, async (t) => {
   const kernel = await createNodeKernel({ users: 'off' });
@@ -867,43 +866,55 @@ test("net.adopt of a TLS listener keeps its TLS, its ca and requestCert, whether
     );
   };
   const verified = [{ tls: true, authorized: true, peer: client.der.toString('base64') }];
-  const inherited = await run({ mode: 'inherit' });
-  assert.deepEqual(inherited.child.served, verified, JSON.stringify(inherited));
+  const dials = ['none', 'plain', 'cert'];
+  const gated = { none: 'refused', plain: 'closed', cert: 'served' };
+  const inherited = await run({ mode: 'inherit', dials });
+  assert.deepEqual(inherited.child, { served: verified }, JSON.stringify(inherited));
+  assert.deepEqual(inherited.parent.dials, gated, JSON.stringify(inherited));
+  const alias = await run({ mode: 'alias', dials });
+  assert.deepEqual(alias.parent, { served: verified, dials: gated }, JSON.stringify(alias));
+  const selecting = await run({ mode: 'inherit', select: true, dials: [] });
+  assert.deepEqual(selecting.child, { adopt: 'EINVAL' }, JSON.stringify(selecting));
+  const ownSelect = await run({ mode: 'alias', select: true, dials: ['plain', 'cert'] });
   assert.deepEqual(
-    inherited.child,
-    { wrongSelect: 'EINVAL', served: verified },
-    JSON.stringify(inherited)
-  );
-  assert.deepEqual(
-    inherited.parent.dials,
-    { none: 'refused', plain: 'closed', cert: 'served' },
-    JSON.stringify(inherited)
-  );
-  const alias = await run({ mode: 'alias' });
-  assert.deepEqual(
-    alias.parent,
+    ownSelect.parent,
     {
-      plainSelect: 'EINVAL',
-      served: verified,
-      dials: { none: 'refused', plain: 'closed', cert: 'served' },
-    },
-    JSON.stringify(alias)
-  );
-  const selecting = await run({ mode: 'inherit', select: true });
-  assert.deepEqual(
-    selecting.child,
-    {
-      bare: 'EINVAL',
       offered: 'localhost',
       served: [{ tls: true, authorized: false, peer: null }],
+      dials: { plain: 'closed', cert: 'served' },
     },
-    JSON.stringify(selecting)
+    JSON.stringify(ownSelect)
   );
-  assert.deepEqual(
-    selecting.parent.dials,
-    { plain: 'closed', cert: 'served' },
-    JSON.stringify(selecting)
-  );
+});
+
+test('a TLS listener whose backlog is NaN or negative takes the default backlog, as Node does, and still handshakes every connection (#2325)', {
+  timeout: 120_000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasm-tls-engine');
+  await kernel.writeFile('/node_modules/tlsd/package.json', PACKAGE);
+  await kernel.writeFile('/node_modules/tlsd/bin/tlsadopt.mjs', ADOPT);
+  const own = selfSigned('localhost');
+  const ca = makeCa('backlog CA');
+  const client = ca.rsaClient('client.test');
+  const verified = [{ tls: true, authorized: true, peer: client.der.toString('base64') }];
+  for (const backlog of ['NaN', -1]) {
+    const r = await kernel.run(
+      [
+        'tlsadopt',
+        JSON.stringify({ own, ca: ca.pem, client, mode: 'own', backlog, dials: ['plain', 'cert'] }),
+      ],
+      { cwd: '/' }
+    );
+    assert.equal(r.stderr, '');
+    const { parent } = JSON.parse(r.stdout);
+    assert.deepEqual(
+      parent,
+      { served: verified, dials: { plain: 'closed', cert: 'served' } },
+      `${backlog}: ${JSON.stringify(parent)}`
+    );
+  }
 });
 
 const UNTRUSTED = 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY';
