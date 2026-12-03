@@ -3,6 +3,7 @@ import { ancestryOf, permits, permOf, W_OK, X_OK } from '../fs/access.ts';
 import { copyByBytes } from '../fs/copy.ts';
 import { chain } from '../fs/owners.ts';
 import {
+  type CheckedParent,
   type CopyOptions,
   type DirectoryMatch,
   directoryRef,
@@ -78,7 +79,10 @@ interface Mount extends MountEntry {
   conn: DriverConnection;
   caps: DriverCapabilities;
   maxFile: number;
-  attrs: Map<string, Cached<DriverAttr>>;
+  attrs: Map<
+    string,
+    Cached<DriverAttr> & { directoryIdentity?: { dev: number; id: number | string } }
+  >;
   lists: Map<string, Cached<DriverEntry[]>>;
   epoch: number;
   owners: boolean;
@@ -906,6 +910,7 @@ export class MountTable {
     const mount = this.mounts.get(target);
     if (!mount) return;
     if (paths === true) {
+      mount.epoch++;
       mount.attrs.clear();
       mount.lists.clear();
       this.deps.doubted?.(target);
@@ -946,6 +951,38 @@ export class MountTable {
       if (ttl > 0) mount.attrs.set(path, { value: attr, expires: Date.now() + ttl });
       return attr;
     }
+  }
+
+  async mkdirAttr(
+    mount: Mount,
+    path: string,
+    rel: string,
+    expected: number | string | undefined | null
+  ) {
+    if (mount.conn.failure) throw mount.conn.failure;
+    const hit = mount.attrs.get(path),
+      checked = hit?.directoryIdentity;
+    if (
+      hit &&
+      checked &&
+      hit.expires > Date.now() &&
+      checked.dev === mount.dev &&
+      checked.id === (hit.value.directoryKey ?? hit.value.ino) &&
+      (expected === null || expected === checked.id)
+    )
+      return hit.value;
+    const epoch = mount.epoch;
+    const value = (await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr;
+    const id = value.directoryKey ?? value.ino,
+      ttl = mount.caps.attrTtl ?? 1000;
+    if (epoch === mount.epoch && value.kind === 'directory' && id !== undefined && ttl > 0) {
+      mount.attrs.set(path, {
+        value,
+        expires: Date.now() + ttl,
+        directoryIdentity: { dev: mount.dev, id },
+      });
+    }
+    return value;
   }
 
   async readdir(mount: Mount, path: string, rel: string): Promise<DriverEntry[]> {
@@ -1508,17 +1545,23 @@ class MountFs implements KernelFs {
     return copyByBytes(this, source, to, options);
   }
 
-  async createExclusive(path: string, owner?: NewOwner, redirects = 0): Promise<void> {
+  async createExclusive(
+    path: string,
+    owner?: NewOwner,
+    into?: CheckedParent,
+    redirects = 0
+  ): Promise<void> {
     const real = normalizePath(path);
     const found = this.at(real);
-    if (found) return this.createMounted(found, real, owner);
+    if (found) return this.createMounted(found, real, owner, into);
+    if (into) await this.entryParent(real, found, into.parent, into.checkedAs, 'checkedCreate');
     const exclusive = this.base.createExclusive?.bind(this.base);
     if (exclusive) {
       return this.based(
         [path],
         redirects,
-        () => exclusive(path, owner),
-        ([to], n) => this.createExclusive(to as string, owner, n)
+        () => exclusive(path, owner, into),
+        ([to], n) => this.createExclusive(to as string, owner, into, n)
       );
     }
     const there = await this.lstat(path).then(
@@ -1526,10 +1569,16 @@ class MountFs implements KernelFs {
       () => false
     );
     if (there) throw errnoError('EEXIST', path);
+    if (into) throw errnoError('ENOTSUP', path);
     await this.writeFile(path, new Uint8Array(0), owner);
   }
 
-  private async createMounted(found: Located, real: string, owner?: NewOwner): Promise<void> {
+  private async createMounted(
+    found: Located,
+    real: string,
+    owner?: NewOwner,
+    into?: CheckedParent
+  ): Promise<void> {
     const { mount, rel } = found;
     if (rel === '/') throw errnoError('EEXIST', real);
     await mount.conn.call({ op: 'getattr', path: rel }).then(
@@ -1541,6 +1590,10 @@ class MountFs implements KernelFs {
       }
     );
     this.writable(mount, real);
+    if (owner?.fifo && !mount.caps.fifos) throw errnoError('EPERM', real);
+    const parentId =
+      into && (await this.entryParent(real, found, into.parent, into.checkedAs, 'checkedCreate'));
+    if (parentId !== undefined) return this.checkedFile(found, real, parentId, owner);
     if (owner?.fifo) return this.mkfifo(found, real, owner);
     const made = await this.driverOwner(found, real, owner, false);
     const defer = owner?.plainCreate === true && mount.caps.deferredCreate === true;
@@ -1560,6 +1613,29 @@ class MountFs implements KernelFs {
       if (typeof fh !== 'number' || !Number.isSafeInteger(fh) || fh < 0)
         throw errnoError('EIO', real);
       await mount.conn.call({ op: 'release', fh });
+    } finally {
+      this.table.forget(mount, real);
+    }
+  }
+
+  private async checkedFile(
+    found: Located,
+    real: string,
+    parentId: number | string,
+    owner?: NewOwner
+  ): Promise<void> {
+    const { mount, rel } = found,
+      made = await this.driverOwner(found, real, owner, false);
+    await this.table.commit(real);
+    this.table.forget(mount, real);
+    try {
+      await mount.conn.call({
+        op: 'create-checked',
+        path: rel,
+        parentId,
+        kind: owner?.fifo ? 'fifo' : 'file',
+        ...made,
+      });
     } finally {
       this.table.forget(mount, real);
     }
@@ -1655,7 +1731,8 @@ class MountFs implements KernelFs {
   async mkdir(path: string, options: MkdirOptions = {}, redirects = 0): Promise<void> {
     const found = this.at(path);
     const parentId =
-      options.parent && (await this.mkdirParent(path, found, options.parent, options.checkedAs));
+      options.parent &&
+      (await this.entryParent(path, found, options.parent, options.checkedAs, 'checkedMkdir'));
     if (!found) {
       return this.based(
         [path],
@@ -1671,7 +1748,7 @@ class MountFs implements KernelFs {
     if (!options.recursive || options.parent) {
       if (rel === '/') throw errnoError('EEXIST', real);
       const made = await this.driverOwner(found, real, owner, true);
-      this.table.forget(mount, real);
+      this.forgetMkdir(mount, real, options.checkedAs);
       await mount.conn.call({
         op: 'mkdir',
         path: rel,
@@ -1694,11 +1771,12 @@ class MountFs implements KernelFs {
     }
   }
 
-  private async mkdirParent(
+  private async entryParent(
     path: string,
     found: Located | undefined,
     ref: object,
-    caller: MkdirOptions['checkedAs']
+    caller: CheckedParent['checkedAs'],
+    capability: 'checkedCreate' | 'checkedMkdir'
   ): Promise<number | string | undefined> {
     const expected = directoryRefs.get(ref);
     if (!expected && !found) return;
@@ -1709,7 +1787,7 @@ class MountFs implements KernelFs {
       expected.path !== parentOf(path)
     )
       throw errnoError('ESTALE', path);
-    if (found.mount.caps.checkedMkdir) {
+    if (found.mount.caps[capability]) {
       if (expected.id === undefined) throw errnoError('ENOTSUP', path);
       return expected.id;
     }
@@ -1720,8 +1798,15 @@ class MountFs implements KernelFs {
 
   private readonly checkedPrefixes = new WeakMap<
     MkdirGuard,
-    { mount: Mount; dev: number; path: string }
+    { mount: Mount; dev: number; path: string; epoch: number }
   >();
+
+  private forgetMkdir(mount: Mount, path: string, caller: MkdirOptions['checkedAs']) {
+    const prefix = typeof caller === 'object' ? this.checkedPrefixes.get(caller) : undefined;
+    const seen = mount.epoch;
+    this.table.forget(mount, path);
+    if (prefix?.mount === mount && prefix.epoch === seen) prefix.epoch = mount.epoch;
+  }
 
   private async privateMkdirParent(
     { mount, rel }: Located,
@@ -1729,14 +1814,19 @@ class MountFs implements KernelFs {
     caller: MkdirGuard
   ): Promise<void> {
     const parent = parentOf(rel);
-    const last = this.checkedPrefixes.get(caller);
+    const last = this.checkedPrefixes.get(caller),
+      epoch = mount.epoch;
     const next =
-      last?.mount === mount && last.dev === mount.dev && last.path === parentOf(parent)
-        ? [parent]
+      last?.mount === mount &&
+      last.epoch === epoch &&
+      last.dev === mount.dev &&
+      last.path !== parent &&
+      last.path === parentOf(parent)
+        ? [last.path, parent]
         : chain(parent);
     for (const at of next) {
-      const attr = (await mount.conn.call({ op: 'getattr', path: at })) as DriverAttr;
       const path = normalizePath(mount.target + '/' + at);
+      const attr = await this.table.mkdirAttr(mount, path, at, at === parent ? id : null);
       if (
         attr.kind !== 'directory' ||
         (at === parent && id !== undefined && id !== (attr.directoryKey ?? attr.ino))
@@ -1746,14 +1836,15 @@ class MountFs implements KernelFs {
       if (st.readonly && at === parent) throw errnoError('EROFS', path);
       const perm = permOf(st);
       if (
-        (perm.uid !== 0 && perm.uid !== caller.cred.euid) ||
-        st.mode & 0o002 ||
-        (st.mode & 0o020 && !(await caller.privateGroup(perm.gid))) ||
-        !permits(caller.cred, perm, at === parent ? W_OK | X_OK : X_OK)
+        !permits(caller.cred, perm, at === parent ? W_OK | X_OK : X_OK) ||
+        (at !== parent &&
+          ((perm.uid !== 0 && perm.uid !== caller.cred.euid) ||
+            st.mode & 0o002 ||
+            (st.mode & 0o020 && !(await caller.privateGroup(perm.gid)))))
       )
         throw errnoError('EACCES', path);
     }
-    this.checkedPrefixes.set(caller, { mount, dev: mount.dev, path: parent });
+    this.checkedPrefixes.set(caller, { mount, dev: mount.dev, path: parent, epoch });
   }
 
   private checkAttaching(entry: string, options: { recursive?: boolean; file?: boolean }): void {
@@ -2053,13 +2144,21 @@ class MountFs implements KernelFs {
     const { uid, gid, mode } = change;
     const fresh = change.kind === 'new' && ({ uid, gid, mode } as NewOwner);
     const set = (fresh ? await this.driverOwner(found, real, fresh, false) : change) as DriverOwner;
-    this.table.forget(mount, real);
     const attrs = Object.entries({ uid: set.uid, gid: set.gid, mode: set.mode });
-    await mount.conn.call({
-      op: 'setattr',
-      path: rel,
-      ...Object.fromEntries(attrs.filter(([, value]) => value !== undefined)),
-    });
+    await this.setPermissions(
+      { mount, rel },
+      real,
+      Object.fromEntries(attrs.filter(([, value]) => value !== undefined))
+    );
+  }
+
+  private async setPermissions({ mount, rel }: Located, real: string, change: DriverOwner) {
+    this.table.forget(mount, real);
+    try {
+      await mount.conn.call({ op: 'setattr', path: rel, ...change });
+    } finally {
+      this.table.forget(mount, real);
+    }
   }
 
   async chmod(path: string, mode: number, redirects = 0): Promise<void> {
@@ -2075,8 +2174,7 @@ class MountFs implements KernelFs {
     }
     this.writable(found.mount, real);
     if (!found.mount.caps.chmod) return;
-    this.table.forget(found.mount, real);
-    await found.mount.conn.call({ op: 'setattr', path: found.rel, mode });
+    await this.setPermissions(found, real, { mode });
   }
 
   async utimes(path: string, atime: Date, mtime: Date, redirects = 0): Promise<void> {

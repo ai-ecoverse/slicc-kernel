@@ -1,5 +1,5 @@
 import { type FdTable, KernelError, type KernelFile, OpenFile } from '../fd-table.ts';
-import type { KernelSocket } from '../socket.ts';
+import type { KernelSocket, PeerCred } from '../socket.ts';
 import type { TlsCipher } from './tls-ciphers.ts';
 import {
   type ServerChoice,
@@ -7,6 +7,7 @@ import {
   type TlsServerInfo,
   tlsServer,
 } from './tls-client.ts';
+import { TlsDeadline, timedOut } from './tls-deadline.ts';
 import {
   TLS_KEYLOG,
   TLS_SERVER_REQUEST_CERT,
@@ -154,14 +155,13 @@ function timeoutOf(req: ServeRequest): number {
   return ms;
 }
 
-const timedOut = new KernelError('EPROTO', 'ERR_TLS_HANDSHAKE_TIMEOUT: TLS handshake timeout');
-
-function handshakeSignal(proc: SecureProcess, ms: number) {
-  const timer = new AbortController();
-  const id = setTimeout(() => timer.abort(timedOut), ms);
+function handshakeSignal(proc: SecureProcess, ms: number, accepted?: TlsDeadline) {
+  const deadline = accepted ?? new TlsDeadline(ms);
   return {
-    signal: AbortSignal.any([handshakeAbort(proc), timer.signal]),
-    done: () => clearTimeout(id),
+    signal: AbortSignal.any([handshakeAbort(proc), deadline.signal]),
+    done: () => {
+      if (!accepted) deadline.finish();
+    },
   };
 }
 
@@ -175,7 +175,7 @@ export async function serverOf(proc: SecureProcess, req: ServeRequest): Promise<
     : { engine: await engineOf(proc, { ...req, select: true }), leaf: undefined };
   let mine: TlsStore | undefined;
   try {
-    mine = req.ca && req.ca.length > 0 ? storeOf(engine, req.ca) : undefined;
+    mine = req.ca !== undefined ? storeOf(engine, req.ca) : undefined;
     const flags = flagsOf(req);
     const store =
       mine ??
@@ -199,15 +199,14 @@ export async function serverOf(proc: SecureProcess, req: ServeRequest): Promise<
   }
 }
 
-export async function listenSecure(
+export function listenSecure(
   proc: SecureProcess,
   socket: KernelSocket,
-  req: ServeRequest
+  req: ServeRequest,
+  backlog: number,
+  cred?: PeerCred
 ): Promise<void> {
-  if (!socket.listening) throw new KernelError('EINVAL', 'not a listening socket');
-  const server = await serverOf(proc, req);
-  socket.serving?.release();
-  socket.serving = server;
+  return socket.listenTls(backlog, cred, () => serverOf(proc, req));
 }
 
 export type TlsListening =
@@ -275,9 +274,14 @@ export async function serveSecure(
 ): Promise<ServedSession | { select: ServerOffer }> {
   const shared = req.listener?.serving as Server | undefined;
   if (req.listener && !shared) throw new KernelError('EINVAL', 'the listener has no tls');
+  if (socket.tlsFrom && socket.tlsFrom !== shared)
+    throw new KernelError(
+      'EINVAL',
+      "a tls listener's connection is secured only with that listener's tls"
+    );
   const server = shared ?? (await serverOf(proc, req));
   const { engine, leaf, alpn, store, flags } = server;
-  const limit = handshakeSignal(proc, server.timeoutMs);
+  const limit = handshakeSignal(proc, server.timeoutMs, socket.tlsDeadline);
   const { pausedAt, select } = pausing(limit.signal);
   const certs = (flags & CERT_FLAGS) !== 0;
   const run = socket
@@ -291,7 +295,8 @@ export async function serveSecure(
           (flags & TLS_KEYLOG) !== 0
         ),
       limit.signal,
-      (reason) => !shared && reason === timedOut
+      (reason) => !shared && reason === timedOut,
+      shared
     )
     .finally(() => {
       limit.done();

@@ -204,7 +204,7 @@ function serveRequest(tls: JsTlsOptions) {
   return {
     ...(own ? { cert: own } : {}),
     ...(tls.select ? { select: true } : {}),
-    ...(tls.ca !== undefined ? { ca: caList(tls.ca) } : {}),
+    ...(tls.ca ? { ca: caList(tls.ca) } : {}),
     ...(tls.requestCert ? { requestCert: true } : {}),
     ...(tls.rejectUnauthorized === false ? { rejectUnauthorized: false } : {}),
     ...(tls.alpn ? { alpn: [...tls.alpn] } : {}),
@@ -562,10 +562,11 @@ interface ListenerTls {
 function listenerOf(ops: ListenerOps, fd: number, at: JsAddress, tls?: ListenerTls): JsListener {
   const { kernel, io, connection, serve } = ops;
   const stop = new AbortController();
+  const secures = tls ? { tls: true } : {};
   const acceptPlain = async (signal: AbortSignal): Promise<JsConnection> => {
     for (;;) {
       signal.throwIfAborted();
-      const r = await kernel.raw({ op: 'sock-accept', fd, nonblock: true });
+      const r = await kernel.raw({ op: 'sock-accept', fd, nonblock: true, ...secures });
       if (r.ok) return connection(((r.kind === 'json' ? r.json : {}) as { fd: number }).fd);
       if (r.errno !== 'EAGAIN') throw new JsCallError(r.errno, 'accept');
       await kernel.blocking({ op: 'fd-select', read: [fd], write: [], timeoutMs: -1 }, signal);
@@ -642,6 +643,12 @@ async function contextOf(
 function backlogOf(options: JsListenOptions): number {
   const backlog = options.backlog;
   return typeof backlog === 'number' && backlog >= 0 ? backlog : 128;
+}
+
+function listenRequest(fd: number, backlog = 128, tls?: ReturnType<typeof serveRequest>) {
+  return tls
+    ? { op: 'sock-tls-listen' as const, fd, backlog, ...tls }
+    : { op: 'sock-listen' as const, fd, backlog };
 }
 
 function resetOf(
@@ -863,8 +870,7 @@ export function netOps(
     const fd = lane.json({ op: 'sock-open', domain: 'inet' }) as number;
     try {
       lane.call({ op: 'sock-bind', fd, addr });
-      lane.call({ op: 'sock-listen', fd, backlog: backlogOf(options) });
-      if (tls) lane.call({ op: 'sock-tls-listen', fd, ...tls });
+      lane.call(listenRequest(fd, backlogOf(options), tls));
       const secured = tls ? (lane.json({ op: 'sock-tls-listening', fd }) as Secured) : undefined;
       const at = addressOf(lane.json({ op: 'sock-name', fd, peer: false }));
       return listener(fd, at, secured, options.tls?.select);
@@ -883,9 +889,9 @@ export function netOps(
       return opened(async (fd) => {
         const addr = inetAt(options);
         await kernel.call({ op: 'sock-bind', fd, addr });
-        await kernel.call({ op: 'sock-listen', fd, backlog: backlogOf(options) });
-        if (tls)
-          await secureCall(() => kernel.call({ op: 'sock-tls-listen', fd, ...tls }), 'listen');
+        const req = listenRequest(fd, backlogOf(options), tls);
+        if (tls) await secureCall(() => kernel.call(req), 'listen');
+        else await kernel.call(req);
         const secured = tls && ((await kernel.json({ op: 'sock-tls-listening', fd })) as Secured);
         return listener(fd, await name(fd, false), secured, options.tls?.select);
       });

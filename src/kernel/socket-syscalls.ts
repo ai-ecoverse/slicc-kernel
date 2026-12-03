@@ -55,6 +55,7 @@ export type SocketSyscall =
       op: 'sock-accept';
       fd: number;
       nonblock: boolean;
+      tls?: boolean;
     }
   | {
       op: 'sock-connect';
@@ -129,6 +130,7 @@ export type SocketSyscall =
   | {
       op: 'sock-tls-serve' | 'sock-tls-listen';
       fd: number;
+      backlog?: number;
       from?: number;
       cert?: ClientCertRequest;
       ca?: string[];
@@ -255,7 +257,7 @@ export async function socketSyscall(
       socketAt(fds, req.fd).listen(req.backlog, proc.cred?.());
       return ok();
     case 'sock-accept':
-      return ok(await accept(proc, req.fd, req.nonblock));
+      return ok(await accept(proc, req.fd, req.nonblock, req.tls === true));
     case 'sock-connect':
       return connect(req, proc);
     case 'sock-shutdown':
@@ -300,7 +302,7 @@ export async function socketSyscall(
       return ok(await selectSecure(fds, socketAt(fds, fd), choice));
     }
     case 'sock-tls-listen':
-      await listenSecure(proc, socketAt(fds, req.fd), req);
+      await listenSecure(proc, socketAt(fds, req.fd), req, req.backlog ?? 128, proc.cred?.());
       return ok({});
     case 'sock-tls-listening':
       return ok(tlsListening(socketAt(fds, req.fd)));
@@ -420,15 +422,21 @@ function unnamed(domain: SocketDomain): SockAddr {
 async function accept(
   proc: SocketProcess,
   fd: number,
-  nonblock: boolean
+  nonblock: boolean,
+  secures: boolean
 ): Promise<{
   fd: number;
   peer: SockAddr | undefined;
 }> {
   const listener = socketAt(proc.fds, fd);
-  const waits = !nonblock && !pollFile(listener).readable;
-  const socket = await listener.accept(waits ? proc.blocking() : undefined, nonblock);
-  return { fd: proc.fds.install(new OpenFile(socket), 3), peer: socket.peer };
+  const waits = !nonblock && Boolean(listener.serving) === secures && !pollFile(listener).readable;
+  const socket = await listener.accept(waits ? proc.blocking() : undefined, nonblock, secures);
+  try {
+    return { fd: proc.fds.install(new OpenFile(socket), 3), peer: socket.peer };
+  } catch (err) {
+    socket.close();
+    throw err;
+  }
 }
 
 const NOT_HTTP_PORTS = new Set([

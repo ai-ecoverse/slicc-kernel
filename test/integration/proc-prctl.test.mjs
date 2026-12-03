@@ -96,11 +96,19 @@ for (const [abi, blocking] of [
         const links = [
           ['exe', exe],
           ['root', '/'],
+          ['cwd', '/tmp'],
         ];
-        if (abi !== 'glue') links.push(['cwd', '/tmp']);
         for (const [leaf, value] of links) {
           const path = `/proc/${targetPid}/${leaf}`;
           const peer = await k.run(['readlink', '-v', path], opts);
+          if (abi === 'glue' && leaf === 'cwd') {
+            assert.deepEqual(peer, {
+              status: 1,
+              stdout: '',
+              stderr: `readlink: ${path}: No such file or directory\n`,
+            });
+            continue;
+          }
           assert.deepEqual(
             peer,
             gate.call === 3

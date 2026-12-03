@@ -97,14 +97,13 @@ export function withEtcFiles(fs: KernelFs, files: ReadonlyMap<string, () => stri
     ...(fs.createExclusive
       ? {
           createExclusive: async (
-            path: string,
-            owner?: Parameters<NonNullable<KernelFs['createExclusive']>>[1]
+            ...args: Parameters<NonNullable<KernelFs['createExclusive']>>
           ) => {
+            const [path] = args;
             if (files.has(path) && (await absent(path))) throw fsError('EEXIST', path);
             return (fs.createExclusive as NonNullable<KernelFs['createExclusive']>).call(
               fs,
-              path,
-              owner
+              ...args
             );
           },
         }

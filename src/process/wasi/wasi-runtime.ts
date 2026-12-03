@@ -399,7 +399,7 @@ function processFs(
   );
 }
 
-function wireSpawnSetup(
+export function wireSpawnSetup(
   host: WasiHost,
   transport: SyncSabTransport,
   init: Parameters<typeof ownersOf>[0]
@@ -410,25 +410,31 @@ function wireSpawnSetup(
         transport.call({ op: 'spawn-step', step }, timeout, label, transfer, sink),
     };
     const call = (req: WasmSyscall) => kernelResult(scoped, req);
-    const { args, env, pid } = host.o;
-    const view = new WasiHost({
-      args,
-      env,
-      cwd,
-      pid,
-      kernel: { sys: kernelSys(scoped), call },
-      fs: processFs(scoped, init, call, pid, host.o.rootWalk),
-    });
-    kernelResult(transport, { op: 'spawn-enter', attrs, cwd });
-    return {
-      host: view,
-      directory: (next) =>
-        kernelResult(transport, {
-          op: 'spawn-step',
-          step: { op: 'spawn-directory', ...(next ? { next } : {}) },
-        }) as string,
-      close: () => void kernelResult(transport, { op: 'spawn-leave' }),
-    };
+    const { args, env } = host.o;
+    const pid = kernelResult(transport, { op: 'spawn-enter', attrs, cwd }) as number;
+    const close = () => void kernelResult(transport, { op: 'spawn-leave' });
+    try {
+      const view = new WasiHost({
+        args,
+        env,
+        cwd,
+        pid,
+        kernel: { sys: kernelSys(scoped), call },
+        fs: processFs(scoped, init, call, pid, host.o.rootWalk),
+      });
+      return {
+        host: view,
+        directory: (next, live) =>
+          kernelResult(transport, {
+            op: 'spawn-step',
+            step: { op: 'spawn-directory', ...(next ? { next } : {}), ...(live && { live: true }) },
+          }) as string,
+        close,
+      };
+    } catch (err) {
+      close();
+      throw err;
+    }
   };
 }
 
