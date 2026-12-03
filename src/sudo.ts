@@ -1,5 +1,6 @@
 import { CatalogPathError } from './catalog-env.ts';
 import { access, permits, permOf, X_OK } from './fs/access.ts';
+import { sha256 } from './fs/integrity.ts';
 import { MAX_LINKS, storedSize } from './fs/limits.ts';
 import { physicalPathAsync } from './fs/physical-path.ts';
 import type { FsStat, KernelFs, UsersMode } from './fs/types.ts';
@@ -9,7 +10,7 @@ import type { Cred } from './kernel/cred.ts';
 import { TICKET_ENV } from './kernel/exec-ticket.ts';
 import { tagFields } from './kernel/sealed.ts';
 import { budgetAfterArgs, SUDO_VECTOR_MAX } from './sudo-argv.ts';
-import { type FileMap, type SudoFiles, SudoReads } from './sudo-files.ts';
+import { EnvFileBudgetError, type FileMap, type SudoFiles, SudoReads } from './sudo-files.ts';
 import { type TimestampOwner, type TimestampPolicy, Timestamps } from './sudo-timestamp.ts';
 import {
   auditField,
@@ -108,8 +109,14 @@ export function changedFile(
 function pinned(
   rule: Rule,
   hashes: Readonly<Record<string, string>>,
-  proof: Pick<SudoFiles, 'routeSha256' | 'chainSha256' | 'writableEnvPath'>
+  proof: Pick<SudoFiles, 'routeSha256' | 'chainSha256' | 'writableEnvPath' | 'hasWritableEnvFile'>
 ): boolean {
+  if (
+    proof.hasWritableEnvFile &&
+    rule.nopasswd &&
+    (!rule.chainSha256 || rule.chainSha256 !== proof.chainSha256)
+  )
+    return false;
   if (!rule.sha256) return true;
   if (proof.writableEnvPath && !rule.chainSha256 && !Object.keys(rule.sha256).length) return false;
   return (
@@ -234,12 +241,32 @@ function words(value: unknown): value is string[] {
 
 const FACT_OVERHEAD = 66;
 
-function factsFit(files: Record<string, string>, dirs: readonly string[] = []): boolean {
+function promptPath(path: string): string {
+  return path.replace(/[\\\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/gu, (ch) => {
+    if (ch === '\\') return '\\\\';
+    if (ch === '\n') return '\\n';
+    if (ch === '\r') return '\\r';
+    if (ch === '\t') return '\\t';
+    const n = ch.codePointAt(0) as number;
+    return n > 0xffff ? `\\u{${n.toString(16)}}` : `\\u${n.toString(16).padStart(4, '0')}`;
+  });
+}
+
+function promptPaths(
+  files: Record<string, string>,
+  paths: readonly string[] = []
+): string[] | undefined {
   let budget = REPLAY_BYTES_MAX;
-  for (const path of dirs) if ((budget -= storedSize(path) + 1) < 0) return false;
+  const out: string[] = [];
   for (const path of Object.keys(files))
-    if ((budget -= storedSize(path) + FACT_OVERHEAD) < 0) return false;
-  return true;
+    if ((budget -= storedSize(path) + FACT_OVERHEAD) < 0) return undefined;
+  for (const path of paths) {
+    if (path.length >= budget) return undefined;
+    const shown = promptPath(path);
+    if ((budget -= storedSize(shown) + 1) < 0) return undefined;
+    out.push(shown);
+  }
+  return out;
 }
 
 function filesOf(value: unknown): Record<string, string> | undefined {
@@ -958,11 +985,18 @@ export class Sudo {
         real: (at) => this.real(at),
         trusted: (at) => this.trustedThrough(at, undefined, fs),
         trustedEnvPath: (at, tempDir) => this.heldRoute(at, fs, { allowMissing: true, tempDir }),
-        directory: (at) =>
+        envSize: (at) =>
           fs.stat(at).then(
-            (st) => st.isDirectory,
-            (err: unknown) => !['ENOENT', 'ENOTDIR'].includes((err as { code: string }).code)
+            (st) => (st.isFile ? st.size : ('other' as const)),
+            (err: unknown) =>
+              ['ENOENT', 'ENOTDIR'].includes((err as { code: string }).code)
+                ? ('missing' as const)
+                : ('unknown' as const)
           ),
+        envDigest: (at, size) =>
+          (fs.pread ? fs.pread(at, 0, size + 1) : fs.readFileBuffer(at))
+            .then((bytes) => (bytes.byteLength === size ? sha256(bytes) : undefined))
+            .catch(() => undefined),
         read: (at) => fs.readFileBuffer(at),
       },
       snapshots
@@ -996,7 +1030,7 @@ export class Sudo {
       if (bound) return bound.writableEnvPath === true || Object.keys(bound.hashes).length > 0;
       return !(await this.trusted(path, true));
     } catch (err) {
-      if (err instanceof CatalogPathError) return true;
+      if (err instanceof CatalogPathError || err instanceof EnvFileBudgetError) return true;
       throw err;
     }
   }
@@ -1096,7 +1130,10 @@ export class Sudo {
       signal,
     };
     if (parsed.validate) return this.validate(session, root, mine, call.cwd);
-    return this.command(session, root, mine, call);
+    return this.command(session, root, mine, call).catch((err: unknown) => {
+      if (err instanceof EnvFileBudgetError) return failed(err.code, err.message);
+      throw err;
+    });
   }
 
   async replay(value: unknown): Promise<SudoReplayed | Failure> {
@@ -1419,7 +1456,8 @@ export class Sudo {
   private async ask(s: Session, asked: Asked): Promise<Approved | Failure> {
     const { caller, self, target, signal: requester } = s;
     const { argv, path, cwd } = asked;
-    if (!factsFit(asked.bound, asked.writableSearchPaths))
+    const shownPaths = promptPaths(asked.bound, asked.writableSearchPaths);
+    if (!shownPaths)
       return failed(
         'E2BIG',
         asked.writableSearchPaths?.length
@@ -1454,7 +1492,7 @@ export class Sudo {
       ...proofOf(asked),
       ...(asked.validate ? { validate: true as const } : {}),
       ...(asked.writableSearchPaths
-        ? { writableSearchPaths: [...asked.writableSearchPaths] }
+        ? { writableSearchPaths: shownPaths }
         : { timestamp: true as const }),
     };
     const control = new AbortController();

@@ -476,6 +476,199 @@ test('sudo prompts with all writable search directories and never stamps them', 
   assert.equal(asked.length, 2);
 });
 
+test('sudo identifies writable env files, pins their contents and does not offer or reuse a timestamp', async (t) => {
+  const { kernel, run, asked } = await boot(t, () => ({ answer: 'once', timestamp: true }));
+  const dir = '/node_modules/file-probe';
+  const file = '/home/cone/preferences';
+  await kernel.writeFile(file, 'one', { mode: 0o644 });
+  await kernel.writeFile(dir + '/package.json', manifest('${cwd}/preferences'));
+  await kernel.writeFile(dir + '/show.mjs', emit);
+  await kernel.writeFile('/etc/sudoers.d/time', 'Defaults timestamp_type=global\n', {
+    mode: 0o440,
+  });
+  assert.equal((await run('pick')).stdout, file + '\n');
+  const first = asked[0];
+  assert.deepEqual(first.writableSearchPaths, [file]);
+  assert.equal(first.timestamp, undefined);
+  assert.equal((await run('-n', 'true')).stderr, 'sudo: a password is required\n');
+  assert.equal((await run('-v')).status, 0);
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  const policy = '/etc/sudoers.d/self';
+  for (const line of [
+    'NOPASSWD cone (cone) Cmnd /usr/bin/pick',
+    'NOPASSWD cone (cone) Sha256 none Cmnd /usr/bin/pick',
+  ]) {
+    await kernel.writeFile(policy, line + '\n', { mode: 0o440 });
+    assert.equal((await run('-n', 'pick')).status, 1);
+  }
+  await kernel.writeFile(
+    policy,
+    `NOPASSWD cone (cone) ChainSha256 ${first.chainSha256} Sha256 none Cmnd /usr/bin/pick\n`,
+    { mode: 0o440 }
+  );
+  assert.equal((await run('-n', 'pick')).stdout, file + '\n');
+  await kernel.writeFile(file, 'two');
+  assert.equal((await run('-n', 'pick')).status, 1);
+  await kernel.writeFile(policy, 'cone (cone) Cmnd *\n', { mode: 0o440 });
+  await assert.rejects(kernel.sudoRun(first), { code: 'EPERM' });
+  assert.equal((await run('pick')).stdout, file + '\n');
+  assert.notEqual(asked.at(-1).chainSha256, first.chainSha256);
+});
+
+test('a changed writable env file invalidates a pending approval even in a root-held package', async (t) => {
+  const pending = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  const { kernel, run, asked } = await boot(t, (req) => {
+    pending.resolve(req);
+    return reply.promise;
+  });
+  const dir = '/node_modules/held-file';
+  const file = dir + '/settings';
+  await kernel.writeFile(file, 'one', { mode: 0o666 });
+  await kernel.writeFile(dir + '/show.mjs', emit);
+  await kernel.writeFile(dir + '/package.json', manifest('./settings'));
+  const running = run('pick');
+  const request = await pending.promise;
+  try {
+    assert.deepEqual(request.writableSearchPaths, [file]);
+    assert.equal(request.userWritable, undefined);
+    await kernel.writeFile(file, 'two');
+  } finally {
+    reply.resolve({ answer: 'once', timestamp: true });
+  }
+  assert.deepEqual(await running, {
+    status: 1,
+    stdout: '',
+    stderr: 'sudo: pick changed since it was approved\n',
+  });
+  assert.equal(asked.length, 1);
+});
+
+test('sudo caps the combined bytes of writable environment files before approval', async (t) => {
+  const { kernel, run, asked } = await boot(t, () => 'deny');
+  const dir = '/node_modules/env-budget';
+  const files = ['/home/cone/one', '/home/cone/two'];
+  const bytes = new Uint8Array(8 * 1024 * 1024);
+  await kernel.writeFile(files[0], bytes);
+  await kernel.writeFile(files[1], new Uint8Array(bytes.length + 1));
+  await kernel.writeFile(
+    dir + '/package.json',
+    JSON.stringify({
+      slicc: {
+        commands: {
+          pick: { abi: 'js', module: 'show.mjs', env: { FIRST: files[0], SECOND: files[1] } },
+        },
+      },
+    })
+  );
+  await kernel.writeFile(dir + '/show.mjs', emit);
+  assert.deepEqual(await run('pick'), {
+    status: 1,
+    stdout: '',
+    stderr: 'sudo: writable environment files are too large to bind\n',
+  });
+  assert.equal(asked.length, 0);
+  await kernel.writeFile('/etc/sudoers.d/self', 'cone (cone) Cmnd /usr/bin/pick\n', {
+    mode: 0o440,
+  });
+  assert.match((await run('-l')).stdout, /\/usr\/bin\/pick {2}# user-writable command/m);
+});
+
+test('writable path facts escape control, bidi, and literal backslash characters without changing the launch', async (t) => {
+  const { kernel, run, asked } = await boot(t, () => 'once');
+  const dir = '/node_modules/display';
+  const raw = '/home/cone/a\nb\u202ec\\d';
+  await kernel.writeFile(raw + '/marker', '');
+  await kernel.writeFile(dir + '/package.json', manifest(raw));
+  await kernel.writeFile(dir + '/show.mjs', emit);
+  assert.equal((await run('pick')).stdout, raw + '\n');
+  assert.deepEqual(asked[0].writableSearchPaths, ['/home/cone/a\\nb\\u202ec\\\\d']);
+});
+
+test('Lua C and versioned Lua and R search keys require their runtime separator', async (t) => {
+  const { kernel, run, dir, asked } = await envProbe(t, {});
+  await kernel.writeFile(
+    dir + '/print.mjs',
+    'export default async ctx=>{await ctx.write(1,JSON.stringify([ctx.env.LUA_CPATH,ctx.env.LUA_PATH_5_4,ctx.env.LUA_CPATH_5_4,ctx.env.R_LIBS_USER]))}'
+  );
+  const keys = ['LUA_CPATH', 'LUA_PATH_5_4', 'LUA_CPATH_5_4', 'R_LIBS_USER'];
+  const write = (env) =>
+    kernel.writeFile(
+      dir + '/package.json',
+      JSON.stringify({ slicc: { commands: { pick: { abi: 'js', module: 'print.mjs', env } } } })
+    );
+  for (const key of keys) {
+    await write({ [key]: key.startsWith('R_') ? 'a:b' : 'a;b' });
+    assert.deepEqual(await run('pick'), { status: 1, stdout: '', stderr: 'sudo: EACCES\n' });
+  }
+  assert.equal(asked.length, 0);
+  const env = Object.fromEntries(
+    keys.map((key) => {
+      const sep = key.startsWith('R_') ? ':' : ';';
+      return [key, { list: 'a' + sep + 'b', separator: sep }];
+    })
+  );
+  await write(env);
+  assert.deepEqual(
+    JSON.parse((await run('pick')).stdout),
+    keys.map((key) => dir + '/a' + (key.startsWith('R_') ? ':' : ';') + dir + '/b')
+  );
+});
+
+test('a sudo listing distinguishes a pnpm-style slashless scalar reference from an interpolated path', async (t) => {
+  const { kernel, run } = await boot(t, () => 'deny');
+  const dir = '/node_modules/listed';
+  await kernel.writeFile(dir + '/show.mjs', emit);
+  const cmd = (env) => ({ abi: 'js', module: 'show.mjs', env });
+  await kernel.writeFile(
+    dir + '/package.json',
+    JSON.stringify({
+      slicc: {
+        commands: {
+          scalar: cmd({ PROXY: '${http_proxy}' }),
+          pathref: cmd({ RESOURCE: '${HOME}/cache' }),
+        },
+      },
+    })
+  );
+  await kernel.writeFile(
+    '/etc/sudoers.d/self',
+    'cone (cone) Cmnd /usr/bin/scalar\ncone (cone) Cmnd /usr/bin/pathref\n',
+    { mode: 0o440 }
+  );
+  const list = await run('-l');
+  assert.match(list.stdout, /\/usr\/bin\/scalar$/m);
+  assert.match(list.stdout, /\/usr\/bin\/pathref {2}# user-writable command$/m);
+});
+
+test('malformed path list warnings identify each declaring package without repeating on rescans', async (t) => {
+  const { kernel } = await boot(t, () => 'deny');
+  const warnings = [];
+  t.mock.method(console, 'warn', (text) => warnings.push(text));
+  for (const name of ['one', 'two']) {
+    const dir = '/node_modules/' + name;
+    await kernel.writeFile(
+      dir + '/package.json',
+      JSON.stringify({
+        slicc: {
+          commands: {
+            [name]: { abi: 'js', module: 'main', env: { LABEL: { list: 'a:b', separator: '!' } } },
+          },
+        },
+      })
+    );
+    await kernel.writeFile(dir + '/main', 'export default ()=>0');
+  }
+  for (const name of ['one', 'two', 'one'])
+    assert.equal((await kernel.run([name], as)).status, 126);
+  for (const name of ['one', 'two'])
+    assert.equal(
+      warnings.filter((w) => w.includes('/node_modules/' + name) && w.includes('LABEL')).length,
+      1,
+      warnings.join('\n')
+    );
+});
+
 test('sudo anchors each search-list entry, including bare and empty entries, and checks each directory', async (t) => {
   const { kernel, run, dir, asked } = await envProbe(t, {
     PYTHONPATH: 'lib:vendor/data::/opt/shared',
@@ -491,9 +684,18 @@ test('sudo anchors each search-list entry, including bare and empty entries, and
   };
   assert.deepEqual(await run('pick'), expected);
   assert.deepEqual(asked[1].writableSearchPaths, [`${dir}/vendor/data`]);
-  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  await kernel.writeFile(
+    '/etc/sudoers.d/self',
+    `NOPASSWD cone (cone) ChainSha256 ${asked[1].chainSha256} Sha256 none Cmnd /usr/bin/pick\n`,
+    { mode: 0o440 }
+  );
+  assert.deepEqual(await run('-n', 'pick'), expected);
   await kernel.writeFile(`${dir}/vendor/data`, 'data');
-  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  assert.deepEqual(await run('-n', 'pick'), {
+    status: 1,
+    stdout: '',
+    stderr: 'sudo: cone is not allowed to run pick as cone\n',
+  });
   assert.equal(asked.length, 2);
 });
 
@@ -738,7 +940,12 @@ test('sudo binds command files and catalog env paths using the same planning vie
   const plan = await view(0o755, 0o666);
   const reads = new Sudo({ fs, planFs: () => plan }).reads();
   reads.include(undefined, new Map([['/data', false]]));
-  assert.deepEqual(await reads.bind(['/cmd']), { hashes: {}, routes: {}, writableEnvPath: true });
+  const bound = await reads.bind(['/cmd']);
+  assert.deepEqual(bound.hashes, {});
+  assert.deepEqual(bound.routes, {});
+  assert.equal(bound.writableEnvPath, true);
+  assert.deepEqual(bound.writableSearchPaths, ['/data']);
+  assert.equal(bound.hasWritableEnvFile, true);
 });
 
 test('sudo -l checks env path links and their directories, not the contents of a named directory', async (t) => {

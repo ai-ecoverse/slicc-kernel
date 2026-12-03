@@ -26,10 +26,12 @@ type Env = Readonly<Record<string, string>>;
 const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 const TEMP_DIR = /(?:^|_)(?:TMPDIR|TMP|TEMP)$/;
 const SEARCH_PATH = /(?:PATH|_DIRS)$|^(?:PERL5LIB|PERLLIB|RUBYLIB)$/;
-const OTHER_LIST = /^(?:ERL_LIBS|R_LIBS|KUBECONFIG|SSL_CERT_DIR|GIT_ALTERNATE_OBJECT_DIRECTORIES)$/;
+const LUA_LIST = /^LUA_C?PATH(?:_[0-9]+_[0-9]+)?$/;
+const OTHER_LIST =
+  /^(?:ERL_LIBS|R_LIBS(?:_USER|_SITE)?|KUBECONFIG|SSL_CERT_DIR|GIT_ALTERNATE_OBJECT_DIRECTORIES)$/;
 
 function explicitList(key: string): Separator | undefined {
-  if (key === 'LUA_PATH') return ';';
+  if (LUA_LIST.test(key)) return ';';
   if (key === 'TCLLIBPATH') return ' ';
   return OTHER_LIST.test(key) ? ':' : undefined;
 }
@@ -39,7 +41,9 @@ function dot(value: string): boolean {
 }
 
 export function pathDefault(key: string, value: string): boolean {
-  return SEARCH_PATH.test(key) || OTHER_LIST.test(key) || value.includes('/') || dot(value);
+  return (
+    SEARCH_PATH.test(key) || explicitList(key) !== undefined || value.includes('/') || dot(value)
+  );
 }
 
 function expanded(value: string, seen: Env): string | undefined {
@@ -133,7 +137,7 @@ class PathPlan {
       return;
     }
     if (listing && entry.value.includes('${')) {
-      this.uncertain = true;
+      this.uncertain ||= !entry.dotOnly;
       return;
     }
     const value = expanded(entry.value, seen);

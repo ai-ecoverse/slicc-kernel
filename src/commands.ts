@@ -128,11 +128,12 @@ function envOf(pkg: string, raw: unknown): ManifestEnv {
   return env;
 }
 
-function envFields(merged: ManifestEnv): Pick<Command, 'env' | 'unset' | 'refused'> {
+function envFields(pkg: string, merged: ManifestEnv): Pick<Command, 'env' | 'unset' | 'refused'> {
   const env: Record<string, EnvDefault> = {};
   const unset: string[] = [];
   for (const [key, value] of Object.entries(merged)) {
-    if (value === INVALID_LIST) return { refused: `malformed catalog path list for ${key}` };
+    if (value === INVALID_LIST)
+      return { refused: `${pkg}: malformed catalog path list for ${key}` };
     if (value === null) unset.push(key);
     else env[key] = value;
   }
@@ -198,7 +199,7 @@ function commandOf(
   packageAbi: Abi,
   shared: ManifestEnv
 ): Command | undefined {
-  const withEnv = envFields({ ...shared, ...envOf(pkg, raw.env) });
+  const withEnv = envFields(pkg, { ...shared, ...envOf(pkg, raw.env) });
   const script = inside(pkg, raw.script);
   if (script) {
     return { name, abi: packageAbi, glue: script, wasm: script, argv0: name, script, ...withEnv };

@@ -1,6 +1,15 @@
+import { CatalogPathError } from './catalog-env.ts';
 import { sha256 } from './fs/integrity.ts';
 
 export const HEADER_BYTES = 256;
+const ENV_FILE_BYTES = 16 * 1024 * 1024;
+
+export class EnvFileBudgetError extends Error {
+  readonly code = 'E2BIG';
+  constructor() {
+    super('sudo: writable environment files are too large to bind');
+  }
+}
 
 export type FileMap = Record<string, string>;
 
@@ -12,6 +21,7 @@ export interface SudoFiles {
   scripts?: string[];
   writableEnvPath?: true;
   writableSearchPaths?: string[];
+  hasWritableEnvFile?: true;
 }
 
 interface Read {
@@ -32,7 +42,8 @@ interface FileAccess {
   real(path: string): Promise<string>;
   trusted(path: string): Promise<boolean>;
   trustedEnvPath(path: string, tempDir: boolean): Promise<boolean>;
-  directory(path: string): Promise<boolean>;
+  envSize(path: string): Promise<number | 'missing' | 'other' | 'unknown'>;
+  envDigest(path: string, size: number): Promise<string | undefined>;
   read(path: string): Promise<Uint8Array>;
 }
 
@@ -207,17 +218,32 @@ export class SudoReads {
   }
 
   private async bindEnv(binding: SudoFiles): Promise<void> {
-    const dirs: string[] = [];
+    const paths: string[] = [];
+    const files = new Map<string, string>();
+    let budget = ENV_FILE_BYTES;
     for (const [path, tempDir] of this.envPaths) {
       if (await this.access.trustedEnvPath(path, tempDir)) continue;
       binding.writableEnvPath = true;
-      if (this.searches.has(path) || (await this.access.directory(path))) dirs.push(path);
+      const size = await this.access.envSize(path);
+      if (size === 'unknown') throw new CatalogPathError();
+      if (size !== 'missing' || this.searches.has(path)) paths.push(path);
+      if (typeof size === 'number') {
+        if (!Number.isSafeInteger(size) || size < 0 || size > budget)
+          throw new EnvFileBudgetError();
+        budget -= size;
+        const hash = await this.access.envDigest(path, size);
+        if (hash === undefined) throw new CatalogPathError();
+        files.set(path, hash);
+      }
     }
-    if (!dirs.length && !this.uncertainEnv) return;
-    binding.writableSearchPaths = dirs.sort();
-    if (binding.chainSha256 && dirs.length)
-      binding.chainSha256 = await sha256(
-        new TextEncoder().encode(JSON.stringify([binding.chainSha256, dirs]))
-      );
+    if (!paths.length && !this.uncertainEnv) return;
+    binding.writableSearchPaths = paths.sort();
+    if (files.size) binding.hasWritableEnvFile = true;
+    if (binding.chainSha256 && paths.length) {
+      const proof: unknown[] = [binding.chainSha256, paths];
+      if (files.size)
+        proof.push(paths.filter((path) => files.has(path)).map((path) => [path, files.get(path)]));
+      binding.chainSha256 = await sha256(new TextEncoder().encode(JSON.stringify(proof)));
+    }
   }
 }
