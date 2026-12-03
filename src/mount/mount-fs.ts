@@ -1800,6 +1800,10 @@ class MountFs implements KernelFs {
     }
   }
 
+  refreshParentMiss(path: string): boolean {
+    return !this.at(path) && (this.base.refreshParentMiss?.(path) ?? false);
+  }
+
   async linkEntryStat(path: string, follow: boolean): Promise<FsStat> {
     if (!this.at(path) && this.base.linkEntryStat) return this.base.linkEntryStat(path, follow);
     return follow ? this.stat(path) : this.lstat(path);

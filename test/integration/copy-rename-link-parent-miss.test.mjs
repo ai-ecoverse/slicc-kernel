@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import wabtInit from 'wabt';
 import { createNodeKernel, memoryRoot } from '../../dist/node.js';
 import { setTestSyscallHook } from '../../dist/testing.js';
+import { MemoryMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 
 async function installCopy(kernel) {
@@ -41,14 +42,15 @@ async function installCopy(kernel) {
 for (const op of ['copy', 'rename', 'link']) {
   test(`${op === 'copy' ? 'WASI copy' : 'glue ' + op} rechecks a destination parent which the process still sees as missing (#2169)`, async (t) => {
     const root = memoryRoot(),
-      peer = new OpfsFs(root);
-    const kernel = await createNodeKernel({ root, users: 'enforce' });
+      meta = new MemoryMeta(),
+      peer = new OpfsFs(root, meta);
+    peer.trackOwners();
+    const kernel = await createNodeKernel({ root, meta, users: 'enforce' });
     t.after(() => kernel.terminate());
-    let cwd = '/work';
+    const cwd = '/home/cone';
+    await kernel.users.add({ name: 'cone' });
     if (op === 'copy') await installCopy(kernel);
     else {
-      await kernel.users.add({ name: 'cone' });
-      cwd = '/home/cone';
       for (const f of ['package.json', 'bin/slashcalls', 'bin/slashcalls.wasm'])
         await kernel.writeFile(
           '/node_modules/slashcalls/' + f,
@@ -62,13 +64,13 @@ for (const op of ['copy', 'rename', 'link']) {
     t.mock.method(performance, 'now', () => 1234);
     setTestSyscallHook(async (c) => {
       if (c.pid !== pid || c.op !== 'proc-alarm' || made) return;
-      await peer.mkdir(`${cwd}/parent`);
+      await peer.mkdir(`${cwd}/parent`, { owner: { uid: 0, gid: 0, mode: 0o733 } });
       made = true;
     });
     t.after(() => setTestSyscallHook(undefined));
     const r = await kernel.run(op === 'copy' ? ['copymiss'] : ['slashcalls', 'parent-miss', op], {
       cwd,
-      ...(op !== 'copy' && { user: 'cone' }),
+      user: 'cone',
       onStarted: (p) => {
         pid = p;
       },

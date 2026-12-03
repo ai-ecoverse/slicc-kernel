@@ -920,7 +920,7 @@ export class OpfsFs implements KernelFs {
       const path = `/${parts.slice(0, at + 1).join('/')}`;
       this.dirs.set(path, dir);
       this.checked.set(dir, performance.now());
-      this.absent.delete(path);
+      this.foundParent(path);
     }
     return dir;
   }
@@ -1012,12 +1012,26 @@ export class OpfsFs implements KernelFs {
     this.absent.set(path, { at: performance.now(), op: this.lookups });
   }
 
+  refreshParentMiss(parent: string): boolean {
+    if (!this.absent.size) return false;
+    const miss = chain(parent).find((path) => this.absent.has(path));
+    if (miss === undefined) return false;
+    this.foundParent(miss);
+    return true;
+  }
+
+  private foundParent(path: string): void {
+    if (!this.absent.has(path)) return;
+    this.absent.deleteTree(path);
+    this.meta.forgetTrees?.([path]);
+  }
+
   private remember(path: string, handle: Handle, looked = false): Handle {
     if (handle.kind !== 'file') {
       if (looked) {
         this.dirs.set(path, handle as FileSystemDirectoryHandle);
         this.checked.set(handle as FileSystemDirectoryHandle, performance.now());
-        this.absent.delete(path);
+        this.foundParent(path);
       }
       return handle;
     }

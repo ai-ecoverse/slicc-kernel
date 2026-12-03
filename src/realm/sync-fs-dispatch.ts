@@ -493,15 +493,8 @@ async function guard(
     case 'copy': {
       const to = other();
       await readable(g, op, path);
-      const there =
-        !req.exclusive &&
-        (await g.fs.lstat(to).then(
-          () => true,
-          () => false
-        ));
-      await (there
-        ? writable(target, op, to)
-        : inParent(target, op, to, req.exclusive ? 'exclusive' : false));
+      if (req.exclusive) await inParent(target, op, to, 'exclusive');
+      else await writable(target, op, to);
       return { path: await walkSafe(g, path, true), arg2: await walkSafe(target, to, false) };
     }
     case 'link': {
