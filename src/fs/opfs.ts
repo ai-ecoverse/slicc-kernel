@@ -2662,8 +2662,38 @@ export class OpfsFs implements KernelFs {
     if (this.ownLocks.has(lock)) return;
     this.notePeer(lock, [from, to]);
     this.lookedAt = performance.now();
+    await this.drainOverlaps(from, to);
+    await this.pinHeld(this.remote?.directoriesUnder?.(from) ?? []);
+  }
+
+  private async sealLocalReplay(barrier: { from: string; to: string }): Promise<void> {
+    const { from, to } = barrier;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(fsError('EBUSY', from)), RENAME_ACK_MAX_MS);
+    });
+    try {
+      while (this.aloneCalls || this.inflight.size) {
+        const running = new Set(this.inflight);
+        await Promise.race([this.drainOverlaps(from, to, [...running]), expired]);
+        if (!this.aloneCalls && [...this.inflight].every((op) => running.has(op))) break;
+      }
+      for (const move of [...this.renamingDirs, ...this.replayBarriers]) {
+        if ([move.from, move.to].some((at) => touches(at, [[from, to]], false, true)))
+          throw fsError('EBUSY', from);
+      }
+      this.replayBarriers.add(barrier);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async drainOverlaps(
+    from: string,
+    to: string,
+    running = [...this.inflight]
+  ): Promise<void> {
     const trees: Array<[string, string]> = [[from, to]];
-    const running = [...this.inflight];
     const reached = await Promise.all(
       running.map(async (op) => {
         const near = (at: string) => touches(at, trees, true, op.removing === true);
@@ -2686,7 +2716,6 @@ export class OpfsFs implements KernelFs {
         return op.waiting.promise;
       })
     );
-    await this.pinHeld(this.remote?.directoriesUnder?.(from) ?? []);
   }
 
   private peerAt(at: string, listing: boolean, removing = false): PeerMove | undefined {
@@ -2756,6 +2785,16 @@ export class OpfsFs implements KernelFs {
     }
   }
 
+  private readonly replayBarriers = new Set<{ from: string; to: string }>();
+  private insideLocalReplay = false;
+
+  private admitLocal(paths: readonly string[], listing: boolean, removing: boolean) {
+    for (const { from, to } of this.replayBarriers) {
+      if (paths.some((p) => touches(p, [[from, to]], listing, removing)))
+        throw fsError('EBUSY', from);
+    }
+  }
+
   private aloneCalls = 0;
   private aloneDrain: { promise: Promise<void>; resolve: () => void } | undefined;
 
@@ -2764,6 +2803,7 @@ export class OpfsFs implements KernelFs {
     inner: (...args: unknown[]) => Promise<unknown>,
     args: unknown[]
   ): Promise<unknown> {
+    if (this.replayBarriers.size && !this.insideLocalReplay) return this.peerOp(name, args, inner);
     this.aloneCalls++;
     try {
       if (this.pendingSources.size) await this.reservedOp(name, args);
@@ -2803,10 +2843,16 @@ export class OpfsFs implements KernelFs {
     const listing = LISTINGS.has(name);
     const removing = REMOVALS.has(name);
     const checked = [...paths];
+    if (this.replayBarriers.size && !this.insideLocalReplay)
+      this.admitLocal(paths, listing, removing);
     while (this.amongPeers()) {
       checked.length = 0;
       for (const at of paths) checked.push(...(await this.peerSettled(at, listing, removing)));
       if (!checked.some((at) => this.peerAt(at, listing, removing))) break;
+    }
+    if (this.replayBarriers.size && !this.insideLocalReplay) {
+      for (const at of paths) checked.push(...(await this.resolvedForms(at)));
+      this.admitLocal(checked, listing, removing);
     }
     const busy: Inflight = { paths: checked, removing, release: () => undefined };
     const done = () => {
@@ -3726,14 +3772,22 @@ export class OpfsFs implements KernelFs {
     const { from, to, root } = rename;
     const [mark] = await this.meta.get([from]);
     if (mark?.vacated && mark.ino !== undefined && mark.copyCommit?.intent === intent) {
-      const commit = mark.copyCommit;
-      return this.releaseSource(intent, from, commit.to, mark.ino, rename.lock);
+      const commit = mark.copyCommit,
+        id = mark.ino;
+      return this.withReplayBarrier(from, to, () =>
+        this.releaseSource(intent, from, commit.to, id, rename.lock)
+      );
     }
-    if (rename.migration)
-      return this.oldCopy(intent, from, to, rename.at, rename.migration.generation);
+    if (rename.migration) {
+      const generation = rename.migration.generation;
+      return this.withReplayBarrier(from, to, () =>
+        this.oldCopy(intent, from, to, rename.at, generation)
+      );
+    }
     if (mark?.vacated && mark.ino !== undefined && mark.ino !== root?.ino) {
       if (mark.copyCommit) return this.retireIntent(intent);
-      return this.oldCopy(intent, from, to, rename.at, mark.ino);
+      const id = mark.ino;
+      return this.withReplayBarrier(from, to, () => this.oldCopy(intent, from, to, rename.at, id));
     }
     return this.admitReplay(intent, rename);
   }
@@ -3742,14 +3796,18 @@ export class OpfsFs implements KernelFs {
     const { from, to } = rename;
     const run = async (inside: OpfsFs, activeLock?: string) => {
       const [live] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [intent]);
+      const record = live?.rename;
       if (
-        live?.rename?.at !== rename.at ||
-        live.rename.from !== from ||
-        live.rename.to !== to ||
-        live.rename.sourceCleanup !== undefined
+        !record ||
+        record.at !== rename.at ||
+        record.from !== from ||
+        record.to !== to ||
+        record.sourceCleanup !== undefined
       )
         return;
-      await inside.precommitCopy(intent, activeLock ? { ...rename, lock: activeLock } : rename);
+      await inside.withReplayBarrier(from, to, () =>
+        inside.precommitCopy(intent, activeLock ? { ...record, lock: activeLock } : record)
+      );
     };
     if (this.privateRename) {
       const op = new PrivatePaths([from, to], false, true);
@@ -3759,7 +3817,9 @@ export class OpfsFs implements KernelFs {
       peer = this.remote;
     if (!peer || !locks || peer.legacy().length) throw fsError('EBUSY', from);
     const lock = this.renameLocks() + crypto.randomUUID(),
+      barrier = { from, to },
       hooks: { notify?: () => void; started?: () => Promise<void> } = {};
+    await this.sealLocalReplay(barrier);
     this.ownLocks.add(lock);
     try {
       await this.admitted(
@@ -3778,7 +3838,7 @@ export class OpfsFs implements KernelFs {
             });
             hooks.notify?.();
             await hooks.started?.();
-            if (published) await run(this, lock);
+            if (published) await run(view(this, { insideLocalReplay: true }), lock);
           } finally {
             if (published)
               await this.meta.update(intent, (current) =>
@@ -3791,6 +3851,7 @@ export class OpfsFs implements KernelFs {
         hooks
       );
     } finally {
+      this.replayBarriers.delete(barrier);
       this.ownLocks.delete(lock);
       peer.renamedTree(lock);
     }
@@ -4091,24 +4152,28 @@ export class OpfsFs implements KernelFs {
     if (sourceCleanup !== undefined) return this.cleanSource(entry.path, from, sourceCleanup);
     if (emptyBackup) this.hiddenBackups.add(emptyBackup);
     if (emptyBackup && cleanupOnly) return this.cleanSwapIntent(entry.path, emptyBackup);
-    const { promise, resolve } = Promise.withResolvers<void>();
-    const barrier = { from, to, done: promise };
-    this.renamingDirs.add(barrier);
     this.forget(from);
     this.forget(to);
-    try {
-      if (emptyBackup && root) {
-        await this.finishPrivateSwap(
+    if (emptyBackup && root)
+      return this.withReplayBarrier(from, to, async () =>
+        this.finishPrivateSwap(
           entry.path,
           from,
           to,
           root,
           emptyBackup,
           !!(await this.swapEntry(from))
-        );
-        return;
-      }
-      await this.resumeCopiedTree(entry.path, rename);
+        )
+      );
+    await this.resumeCopiedTree(entry.path, rename);
+  }
+
+  private async withReplayBarrier(from: string, to: string, run: () => Promise<void>) {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const barrier = { from, to, done: promise };
+    this.renamingDirs.add(barrier);
+    try {
+      await run();
     } finally {
       this.renamingDirs.delete(barrier);
       resolve();
