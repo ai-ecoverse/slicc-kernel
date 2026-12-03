@@ -3,7 +3,7 @@ import type { DeviceNodeInfo } from '../kernel/devices.ts';
 import type { DeviceMeta, HeldMeta, PollState } from '../kernel/fd-table.ts';
 import { type CwdAnswer, HeldCwd, type HeldCwdReply } from '../kernel/held-cwd.ts';
 import { initHostname } from '../kernel/net/loopback-names.ts';
-import type { BinfmtLine, MountLine, ProcessListing } from '../kernel/proc-info.ts';
+import type { BinfmtLine, MountLine, ProcessListing, ProcOwner } from '../kernel/proc-info.ts';
 import {
   type ForkState,
   type InheritedFd,
@@ -14,11 +14,13 @@ import { SIG } from '../kernel/signals.ts';
 import type { Termios } from '../kernel/tty.ts';
 import { holdingCwd } from '../realm/emscripten-held-cwd.ts';
 import { mountVfsIntoEmscripten } from '../realm/emscripten-vfs-hook.ts';
+import { directoryAliases } from '../realm/live-directory.ts';
 import { type LiveFsNode, liveNodePath } from '../realm/live-vfs-fs.ts';
 import { SYNC_FS_OPS, type SyncFsResult } from '../realm/sync-fs-wire.ts';
 import {
   createSyncFsSabBridge,
   createSyncSabTransport,
+  directoryBookkeeping,
   lookedOutside,
   type SabPostLike,
   type SyncSabTransport,
@@ -330,6 +332,7 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     ptyNumbers() {
       return json(call({ op: 'pty-list' }, 'pty-list')) as number[];
     },
+    procFdOwner: () => json(call({ op: 'proc-fd-owner' }, 'proc-fd-owner')) as ProcOwner,
     procList() {
       return json(call({ op: 'proc-list' }, 'proc-list')) as ProcessListing;
     },
@@ -523,7 +526,6 @@ const GLUE_TRAILER = [
   "  setitimer: typeof __setitimer_js === 'function' ? __setitimer_js : undefined,",
   '};',
   'Module.sliccKernelImports ??= {',
-  "  newfstatat: typeof ___syscall_newfstatat === 'function' ? ___syscall_newfstatat : undefined,",
   "  openat: typeof ___syscall_openat === 'function' ? ___syscall_openat : undefined,",
   "  open: typeof ___syscall_open === 'function' ? ___syscall_open : undefined,",
   "  mkdir: typeof ___syscall_mkdir === 'function' ? ___syscall_mkdir : undefined,",
@@ -536,6 +538,13 @@ const GLUE_TRAILER = [
   "  mkdirat: typeof ___syscall_mkdirat === 'function' ? ___syscall_mkdirat : undefined,",
   "  mknodat: typeof ___syscall_mknodat === 'function' ? ___syscall_mknodat : undefined,",
   "  umask: typeof ___syscall_umask === 'function' ? ___syscall_umask : undefined,",
+  "  fchmodat: typeof ___syscall_fchmodat === 'function' ? ___syscall_fchmodat : undefined,",
+  "  fchmodat2: typeof ___syscall_fchmodat2 === 'function' ? ___syscall_fchmodat2 : undefined,",
+  "  fchownat: typeof ___syscall_fchownat === 'function' ? ___syscall_fchownat : undefined,",
+  "  fchdir: typeof ___syscall_fchdir === 'function' ? ___syscall_fchdir : undefined,",
+  "  unlinkat: typeof ___syscall_unlinkat === 'function' ? ___syscall_unlinkat : undefined,",
+  "  newfstatat: typeof ___syscall_newfstatat === 'function' ? ___syscall_newfstatat : undefined,",
+  "  readlinkat: typeof ___syscall_readlinkat === 'function' ? ___syscall_readlinkat : undefined,",
   "  faccessat: typeof ___syscall_faccessat === 'function' ? ___syscall_faccessat : undefined,",
   "  linkat: typeof ___syscall_linkat === 'function' ? ___syscall_linkat : undefined,",
   "  truncate64: typeof ___syscall_truncate64 === 'function' ? ___syscall_truncate64 : undefined,",
@@ -816,7 +825,12 @@ function mountProcessVfs(
       throw new Fs.ErrnoError(wasiErrno(reply.ok ? 'ENOENT' : reply.errno));
     return reply.json as { root: string; id: string };
   };
-  holdingCwd(Fs, held, (path) => ask({ op: 'cwd-chdir', path }) as HeldCwdReply);
+  holdingCwd(Fs, held, (path, fd) => {
+    if (fd === undefined) return ask({ op: 'cwd-chdir', path }) as HeldCwdReply;
+    const reply = transport.call({ op: 'cwd-chdir', fd, path }, Infinity, 'fchdir');
+    if (!reply.ok) throw new Fs.ErrnoError(wasiErrno(reply.errno));
+    return reply.kind === 'json' ? (reply.json as HeldCwdReply) : {};
+  });
   return vfs;
 }
 
@@ -839,7 +853,7 @@ function credSyncTransport(
 ): SyncSabTransport {
   return {
     call: (req, timeoutMs, label) => {
-      if (!FS_OPS.has(req.op)) early();
+      if (!FS_OPS.has(req.op) && !directoryBookkeeping(req)) early();
       const r = gated.call(req, timeoutMs, label);
       if (cred && req.op === 'proc-setcred' && r.ok && r.kind === 'json')
         Object.assign(cred, r.json);
@@ -854,7 +868,14 @@ function sigpipeSpared(transport: SyncSabTransport): boolean {
   return r.ok && !(r.kind === 'json' && r.json === 'terminate');
 }
 
-function ownDirs(Fs: ProcessFs, owners: boolean, sys: ProcessSys): void {
+function ownDirs(
+  Fs: ProcessFs,
+  owners: boolean,
+  sys: ProcessSys,
+  transport: SyncSabTransport,
+  pid: number
+): void {
+  directoryAliases(Fs, transport, pid);
   linuxDevices(Fs, owners);
   useSysfs(Fs as unknown as SysFs, sys);
 }
@@ -957,7 +978,7 @@ export async function runWasmProcess(
   await initialized;
   const running = module as unknown as RunningModule;
   if (!hasStreams(running)) return runStdioOnly(running, init);
-  ownDirs(running.FS, init.owners === true, sys);
+  ownDirs(running.FS, init.owners === true, sys, transport, id.pid);
   const vfs = mountProcessVfs(running.FS, init, transport, deps.warn ?? say(2));
   early = () => signals.quiet(() => vfs.flushDirty());
   closeDropsLocks(running.FS, sys);
@@ -986,7 +1007,7 @@ export async function runWasmProcess(
   if (pipefs) streams.usePipes(pipefs);
   streams.useControllingTerminal();
   streams.useKernelFdMetadata();
-  useDevFd(running.FS, (stream, flags) => streams.reopenFile(stream, flags));
+  useDevFd(running.FS, (stream, flags) => streams.reopenFile(stream, flags), sys.procFdOwner);
   useDevRemoval(running.FS);
   useFifoOpens(running.FS, (stream, path) => streams.attachFifo(stream, path));
   useFileMmap(running.FS, {

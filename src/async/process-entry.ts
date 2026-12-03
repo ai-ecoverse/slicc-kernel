@@ -1,3 +1,4 @@
+import { useBootTime } from '../kernel/boot-time.ts';
 import {
   WASM_PROCESS_ERROR,
   WASM_PROCESS_EXIT,
@@ -371,6 +372,7 @@ export function asyncProcessEntry(link: KernelLink, deps: AsyncProcessEntryDeps)
     const failed = failure(transport);
     transport.init.then(
       (init) => {
+        useBootTime(init.boot);
         if (init.type !== WASM_THREAD_INIT) return failed(ASYNC_LOST_THREAD);
         threadStarted(init, transport, deps, threads).catch((err) => {
           if (!transport.closed) failed(err);
@@ -384,6 +386,7 @@ export function asyncProcessEntry(link: KernelLink, deps: AsyncProcessEntryDeps)
   const failed = failure(transport);
   transport.init.then(
     (init) => {
+      useBootTime(init.boot);
       const refused = refusal(init, deps);
       if (refused) return failed(refused, NOT_RUNNABLE);
       if (init.type === WASM_THREAD_INIT) return failed(ASYNC_LOST_THREAD);

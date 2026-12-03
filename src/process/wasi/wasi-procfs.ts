@@ -1,11 +1,15 @@
+import type { Cred } from '../../kernel/cred.ts';
 import {
   type BinfmtLine,
   directoryIdentity,
   fileIdentity,
   type MountLine,
   mayTrace,
+  PROC_FD_DIR_MODE,
   type ProcessInfo,
   type ProcessListing,
+  procOwner,
+  traceCredentials,
 } from '../../kernel/proc-info.ts';
 import {
   type ChownArgs,
@@ -31,6 +35,7 @@ import {
 import { normalize, SHARED_TTL_MS } from './wasi-files.ts';
 
 export interface ProcSource {
+  plannerCred?: Readonly<Cred>;
   fdList?(): number[];
   procList(): ProcessListing;
   mountList(): MountLine[];
@@ -38,7 +43,7 @@ export interface ProcSource {
 }
 
 type Node =
-  | { kind: 'dir'; names: () => string[] }
+  | { kind: 'dir'; mode?: number; names: () => string[] }
   | {
       kind: 'link';
       target: string;
@@ -122,7 +127,8 @@ export class ProcTree {
     if (leaf === 'task') return this.task(Number(top), rest);
     if (rest.length > 0) return undefined;
     const ownFds = Number(top) === this.pid && this.source.fdList;
-    if (leaf === 'fd' && ownFds) return { kind: 'dir', names: () => ownFds().map(String) };
+    if (leaf === 'fd' && ownFds)
+      return { kind: 'dir', mode: PROC_FD_DIR_MODE, names: () => ownFds().map(String) };
     if (leaf === undefined)
       return { kind: 'dir', names: () => this.pidNames(Number(top), Boolean(ownFds)) };
     if (leaf === 'exe') return this.exe(Number(top));
@@ -155,8 +161,7 @@ export class ProcTree {
   private root(pid: number): Node | undefined {
     const info = this.info(pid);
     if (!info?.root) return undefined;
-    const viewer = this.ownInfo();
-    return 'denied' in info.root || !viewer || !mayTrace(viewer, info)
+    return 'denied' in info.root || !this.traceable(info)
       ? { kind: 'link', target: '/', denied: true }
       : { kind: 'link', target: '/', ...info.root };
   }
@@ -165,7 +170,7 @@ export class ProcTree {
     const info = this.info(pid);
     const cwd = info?.cwd;
     if (!cwd) return undefined;
-    if ('denied' in cwd || !mayTrace(this.ownInfo(), info))
+    if ('denied' in cwd || !this.traceable(info))
       return { kind: 'link', target: '/', denied: true };
     return {
       kind: 'link',
@@ -186,9 +191,16 @@ export class ProcTree {
     const info = this.info(pid);
     if (info?.exeDenied) return { kind: 'link', target: '/', denied: true };
     if (info?.exe === undefined) return undefined;
-    const denied = !mayTrace(this.ownInfo(), info);
+    const denied = !this.traceable(info);
     const id = info.exeId === undefined ? {} : { id: info.exeId };
     return { kind: 'link', target: info.exe, ...(denied ? { denied } : {}), ...id };
+  }
+
+  private traceable(target: ProcessInfo): boolean {
+    const viewer = this.ownInfo();
+    if (viewer) return mayTrace(viewer, target);
+    const cred = this.source.plannerCred;
+    return cred !== undefined && traceCredentials(cred, target.cred, target.dumpable);
   }
 
   private ownInfo(): ProcessInfo | undefined {
@@ -249,18 +261,21 @@ export class ProcTree {
 
   stat(path: string, follow = true): SyncFsBridgeStat {
     const node = this.find(path, follow);
+    const pid = Number(this.parts(path, follow)[0]);
+    const mode =
+      node.kind === 'dir' ? (node.mode ?? DIR_MODE) : node.kind === 'link' ? LINK_MODE : FILE_MODE;
     const base = {
+      mode,
+      ...(pid > 0 && procOwner(this.info(pid), mode)),
       isFile: false,
       isDirectory: false,
       size: 0,
       mtimeMs: Date.now(),
       readonly: true,
     };
-    if (node.kind === 'dir') return { ...base, isDirectory: true, mode: DIR_MODE };
-    if (node.kind === 'link') {
-      return { ...base, isSymbolicLink: true, mode: LINK_MODE, size: node.target.length };
-    }
-    return { ...base, isFile: true, mode: FILE_MODE, size: this.bytes(node).length };
+    if (node.kind === 'dir') return { ...base, isDirectory: true };
+    if (node.kind === 'link') return { ...base, isSymbolicLink: true, size: node.target.length };
+    return { ...base, isFile: true, size: this.bytes(node).length };
   }
 
   private bytes(node: Node): Uint8Array {

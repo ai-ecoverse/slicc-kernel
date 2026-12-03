@@ -294,6 +294,7 @@ export class WasixHost {
           repeat: repeat !== 0 && ms > 0,
         });
       },
+      prctl: (option: number, arg: number, out: number) => void host.prctl(option, arg, out),
       proc_id: (out: number) => void mem.view().setUint32(out, host.o.pid, true),
       proc_parent: (pid: number, out: number) => {
         if (pid !== 0 && pid !== host.o.pid) throw new WasiError('ESRCH');

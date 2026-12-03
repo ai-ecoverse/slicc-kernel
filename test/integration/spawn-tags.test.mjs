@@ -40,7 +40,7 @@ test('a tag given per spawn adds to the connection tag, and every descendant kee
     'echo "self $(T $$)"',
     'sleep 5 & echo "bg $(T $!)"; kill $!',
     'env -i /bin/bash -c "$(declare -f T); echo \\"envi \\$(T \\$\\$)\\""',
-    '( ( exec bash -c "$(declare -f T); echo \\"daemon \\$(T \\$\\$) ppid \\$PPID\\" > /tmp/d" ) & ); sleep 0.5; cat /tmp/d',
+    '( ( exec bash -c "$(declare -f T); echo \\"daemon \\$(T \\$\\$) ppid \\$PPID\\" > /tmp/d" ) & ); for i in $(seq 300); do [ -s /tmp/d ] && break; sleep 0.1; done; cat /tmp/d',
     'echo x > /proc/self/status 2>/dev/null || echo "proc refused"',
   ].join('; ');
   const got = await client.run(['bash', '-c', script], { tag: 'guest', cwd: '/tmp' });

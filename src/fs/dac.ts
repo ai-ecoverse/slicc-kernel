@@ -15,8 +15,15 @@ import {
   type Walked,
   X_OK,
 } from './access.ts';
-import { inGroup } from './owners.ts';
-import { type FsStat, fsError, type KernelFs, normalizePath, type Perm } from './types.ts';
+import { chain, inGroup } from './owners.ts';
+import {
+  type FsStat,
+  fsError,
+  type KernelFs,
+  type NewOwner,
+  normalizePath,
+  type Perm,
+} from './types.ts';
 import { joinName, parentOf, realDir, realTarget } from './walk.ts';
 
 export interface Denial {
@@ -118,6 +125,11 @@ export interface Guard {
   start?: string | undefined;
   tag?: string | undefined;
   links?: number | undefined;
+  reported?: Set<string>;
+}
+
+export function operationGuard(g: Guard | undefined): Guard | undefined {
+  return g && !g.dac.enforcing ? { ...g, reported: new Set() } : g;
 }
 
 function linked(g: Guard, options: AccessOptions): AccessOptions {
@@ -127,6 +139,11 @@ function linked(g: Guard, options: AccessOptions): AccessOptions {
 }
 
 export function deny(g: Guard, op: string, path: string, errno = 'EACCES'): void {
+  if (g.reported) {
+    const key = JSON.stringify([op, path, errno]);
+    if (g.reported.has(key)) return;
+    g.reported.add(key);
+  }
   const tag = g.tag === undefined ? {} : { tag: g.tag };
   g.dac.denied({ pid: g.pid, uid: g.cred.euid, op, path, errno, ...tag });
 }
@@ -257,11 +274,7 @@ async function refuseExisting(g: Guard, path: string, dir: Walked): Promise<void
   if (await lookupEntry(g.fs, entryIn(dir, path))) throw fsError('EEXIST', path);
 }
 
-async function parentAccess(
-  g: Guard,
-  parent: string,
-  { recursive = false, refreshed = false } = {}
-): Promise<Walked> {
+async function parentAccess(g: Guard, parent: string, refreshed = false): Promise<Walked> {
   const options = linked(g, DIR);
   if (!refreshed && !g.fs.refreshParentMiss?.(parent)) {
     const walked = await access(g.fs, g.cred, parent, W_OK | X_OK, options);
@@ -276,12 +289,7 @@ async function parentAccess(
   const check = () => access(exact, g.cred, parent, W_OK | X_OK, options);
   const walked = await check();
   if (walked.denied !== undefined) return walked;
-  try {
-    if (!(await exact.stat(parent)).isDirectory) throw fsError('ENOTDIR', parent);
-  } catch (err) {
-    if (recursive && walked.missing && (err as { code?: string }).code === 'ENOENT') return walked;
-    throw err;
-  }
+  if (!(await exact.stat(parent)).isDirectory) throw fsError('ENOTDIR', parent);
   if (!walked.missing) return walked;
   const current = await check();
   if (current.missing) throw fsError('ENOENT', parent);
@@ -307,43 +315,64 @@ export async function inParent(
   if (dir.denied === undefined) return stickyEntry(g, op, path, dir);
   if (dir.link) return deny(g, op, dir.denied);
   const lookup = dir.denied === dir.path && dir.perm && permits(g.cred, dir.perm, X_OK);
-  if (!lookup || (await present(g.fs, entryIn(dir, path), false))) deny(g, op, path);
-}
-
-async function existingDirectory(
-  g: Guard,
-  op: string,
-  path: string,
-  parents: boolean
-): Promise<boolean> {
-  const st = await lookupEntry(g.fs, path);
-  if (!st) return false;
-  if (parents) {
-    if (st.isDirectory) return true;
-    if (st.isSymbolicLink) {
-      const target = await need(g, op, path, 0, { follow: true });
-      if ((await lookupEntry(g.fs, target.path))?.isDirectory) return true;
-    }
+  if (!lookup) return deny(g, op, path);
+  const entry = await lookupEntry(g.fs, entryIn(dir, path));
+  if (entry) {
+    if (entry.readonly) throw fsError('EROFS', path);
+    const parent = await g.fs.lstat(dir.path);
+    refuseWrite(g, op, path, parent);
   }
-  throw fsError('EEXIST', path);
 }
 
-export async function makeIn(
+async function directoryExists(g: Guard, path: string, leaf: boolean): Promise<boolean> {
+  const refreshed = g.fs.refreshParentMiss?.(path) === true;
+  const entry = await need(g, 'mkdir', path, 0, { follow: false });
+  let st = await lookupEntry(g.fs, entry.path, refreshed);
+  if (!st) return false;
+  if (st.isSymbolicLink) {
+    const target = await need(g, 'mkdir', path, 0, { follow: true });
+    st = await g.fs.stat(target.path);
+  }
+  if (!st.isDirectory) throw fsError(leaf ? 'EEXIST' : 'ENOTDIR', path);
+  return true;
+}
+
+async function makeDirectory(
   g: Guard,
-  op: string,
+  fs: KernelFs,
   path: string,
-  parents = true
-): Promise<'existing-directory' | void> {
-  const first = parentOf(path);
-  for (let dir = first; ; dir = parentOf(dir)) {
-    const walked = await parentAccess(g, dir, { recursive: parents });
-    const denied = await unwritable(g, op, path, walked);
-    if (denied) {
-      if (dir === first && (await existingDirectory(g, op, entryIn(walked, path), parents)))
-        return 'existing-directory';
-      return refuseWrite(g, op, path, denied);
+  leaf: boolean,
+  owner?: NewOwner
+): Promise<void> {
+  const dir = await need(g, 'mkdir', parentOf(path), X_OK, DIR);
+  await fence(g, 'mkdir', path);
+  const parent = await g.fs.stat(dir.path);
+  if (!parent.isDirectory) throw fsError('ENOTDIR', dir.path);
+  if (parent.readonly) throw fsError('EROFS', path);
+  await fs.mayChange?.(path, false);
+  if (!permits(g.cred, permOf(parent), W_OK | X_OK)) deny(g, 'mkdir', path);
+  const entry = g.links === undefined ? path : entryIn(dir, path);
+  const mode = owner && !leaf ? { ...owner, mode: owner.parents } : owner;
+  await fs.mkdir(entry, mode ? { owner: mode } : {});
+}
+
+export async function mkdirParents(
+  g: Guard,
+  path: string,
+  fs: KernelFs,
+  owner?: NewOwner
+): Promise<void> {
+  const start = g.start && (path === g.start || path.startsWith(g.start + '/')) ? g.start : '/';
+  for (const at of chain(path)) {
+    if (at === start || (start !== '/' && !at.startsWith(start + '/'))) continue;
+    const leaf = at === path;
+    if (await directoryExists(g, at, leaf)) continue;
+    try {
+      await makeDirectory(g, fs, at, leaf, owner);
+    } catch (err) {
+      if ((err as { code?: string }).code !== 'EEXIST') throw err;
+      if (!(await directoryExists(g, at, leaf))) throw fsError('ENOENT', at);
     }
-    if (!parents || !walked.missing || dir === '/') return;
   }
 }
 
@@ -520,7 +549,7 @@ export async function creatable(
   await fence(g, op, path);
   const target = await need(g, op, path, 0);
   if (target.denied !== undefined) return;
-  const parent = await parentAccess(g, parentOf(target.path), { refreshed });
+  const parent = await parentAccess(g, parentOf(target.path), refreshed);
   const denied = await unwritable(g, op, path, parent);
   if (denied) refuseWrite(g, op, path, denied);
 }

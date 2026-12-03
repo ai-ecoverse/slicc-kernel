@@ -5,6 +5,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { messageWasm } from './cf/message-wasm.mjs';
 import { hostfsProxy } from './hostfs-proxy.mjs';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
@@ -20,6 +21,85 @@ async function install(kernel, name, skip) {
       await readFile(file)
     );
   }
+}
+
+const PATH_ERRORS = [
+  ['/tmp/no-such-dir/x', '/usr/bin', 'ENOENT'],
+  ['no-such-cmd', '/nope:/usr/bin', 'ENOENT'],
+  ['/tmp/no-such-file', '/usr/bin', 'ENOENT'],
+  ['/tmp/plain/x', '/usr/bin', 'ENOTDIR'],
+  ['/tmp/blocked/x', '/usr/bin', 'EACCES'],
+  ['/tmp/loop/x', '/usr/bin', 'ELOOP'],
+  ['/tmp/' + 'x'.repeat(256), '/usr/bin', 'ENAMETOOLONG'],
+  ['localcmd', '/tmp/plain:/nope:/tmp/good', 0],
+  ['absent', '/tmp/plain:/nope', 'ENOENT'],
+  ['absent', '/tmp/blocked:/tmp/plain:/nope', 'EACCES'],
+  ['localcmd', '/tmp/blocked:/tmp/good', 0],
+  ['localcmd', '/tmp/loop:/tmp/good', 'ELOOP'],
+];
+
+for (const api of ['JS sync.run', 'WASIX posix_spawn']) {
+  test(`${api} reports exec directory errors and searches past unusable PATH entries (#2269)`, {
+    timeout: 120000,
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce' });
+    t.after(() => kernel.terminate());
+    await kernel.users.add({ name: 'cone' });
+    await install(kernel, 'wasm-coreutils');
+    await kernel.writeFile('/tmp/plain', 'file');
+    await kernel.writeFile('/tmp/blocked/x', 'inaccessible');
+    await kernel.chmod('/tmp/blocked', 0o700);
+    await kernel.writeFile('/tmp/good/localcmd', messageWasm('').head, { mode: 0o755 });
+    assert.equal((await kernel.run(['ln', '-s', 'loop', '/tmp/loop'])).status, 0);
+    const cases = JSON.stringify(PATH_ERRORS.map(([file, path]) => [file, path]));
+    let argv;
+    if (api === 'JS sync.run') {
+      await kernel.writeFile(
+        '/node_modules/spawnprobe/package.json',
+        JSON.stringify({ slicc: { commands: { spawnprobe: { abi: 'js', module: 'probe.mjs' } } } })
+      );
+      await kernel.writeFile(
+        '/node_modules/spawnprobe/probe.mjs',
+        `export default async function main(ctx) {
+        for (const [file, PATH] of JSON.parse(ctx.argv[1])) {
+          try {
+            const r = ctx.sync.run({argv:[file], env:{...ctx.env, PATH}});
+            await ctx.write(1, JSON.stringify([r.status, r.error?.code ?? null]) + '\\n');
+          } catch(e) { await ctx.write(1, JSON.stringify(['threw', e.code]) + '\\n'); }
+        }
+      }`
+      );
+      argv = ['spawnprobe', cases];
+    } else {
+      await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+      argv = [
+        'python3',
+        '-c',
+        [
+          'import errno,json,os,sys',
+          'for file,path in json.loads(sys.argv[1]):',
+          ' os.environ["PATH"]=path',
+          ' try:',
+          '  spawn=os.posix_spawn if "/" in file else os.posix_spawnp',
+          '  pid=spawn(file,[file],dict(os.environ))',
+          '  row=[os.waitstatus_to_exitcode(os.waitpid(pid,0)[1]),None]',
+          ' except OSError as e: row=[None,errno.errorcode[e.errno]]',
+          ' print(json.dumps(row),flush=True)',
+        ].join('\n'),
+        cases,
+      ];
+    }
+    const r = await kernel.run(argv, { cwd: '/tmp', user: 'cone' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(
+      r.stdout
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line)),
+      PATH_ERRORS.map(([, , want]) => (typeof want === 'number' ? [want, null] : [null, want])),
+      r.stderr
+    );
+  });
 }
 
 const SETUP = [

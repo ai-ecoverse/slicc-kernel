@@ -444,3 +444,22 @@ test(
     assert.ok((ops.get('fd-dev-nodes') ?? 0) > 0);
   }
 );
+
+test(
+  '/sys reads the kernel boot time in every process, however late each looks (#1854)',
+  TIMEOUT,
+  async (t) => {
+    const { bash } = await booted(t);
+    const look = () =>
+      bash(
+        'sleep 1.2; stat -c \'%Y\' /sys /sys/class /sys/bus; while read -r key value; do if [ "$key" = btime ]; then echo "$value"; fi; done < /proc/stat'
+      );
+    const first = await look();
+    const second = await look();
+    for (const r of [first, second]) assert.equal(r.status, 0, r.stderr);
+    const [a, b] = [first, second].map((r) => r.stdout.trim().split('\n'));
+    const btime = a.at(-1);
+    assert.deepEqual(a, [btime, btime, btime, btime]);
+    assert.deepEqual(b, a);
+  }
+);

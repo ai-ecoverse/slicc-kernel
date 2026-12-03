@@ -1,4 +1,5 @@
 import { inShm } from '../../fs/dev-removal.ts';
+import { bootTime } from '../../kernel/boot-time.ts';
 import {
   BY_ID,
   DEVICE_NAME,
@@ -6,6 +7,7 @@ import {
   type DeviceNodeInfo,
 } from '../../kernel/devices.ts';
 import type { DeviceMeta } from '../../kernel/fd-table.ts';
+import { PROC_FD_DIR_MODE, type ProcOwner } from '../../kernel/proc-info.ts';
 import { CBAUD, codeOf, IOCTL, type SerialTermios, TIOCM } from '../../kernel/serial-ioctl.ts';
 import { parseSyncFsStat, type SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
 import type { SyncSabRequestBody } from '../../realm/sync-sab-wire.ts';
@@ -36,7 +38,6 @@ const S_IFMT = 0o170000;
 const DIR = 0o040000;
 const LINK = 0o120000;
 const CHAR = 0o020000;
-const BORN = Date.now();
 const CHAR_KINDS: ReadonlySet<string | undefined> = new Set([
   'device',
   'tty',
@@ -73,15 +74,16 @@ function missing(path: string): never {
 }
 
 function nodeStat(mode: number, size = 0, owner?: { uid: number; gid: number }): SyncFsBridgeStat {
+  const born = bootTime();
   return {
     isFile: false,
     isDirectory: (mode & S_IFMT) === DIR,
     isSymbolicLink: (mode & S_IFMT) === LINK,
     size,
     mode,
-    mtimeMs: BORN,
-    atimeMs: BORN,
-    ctimeMs: BORN,
+    mtimeMs: born,
+    atimeMs: born,
+    ctimeMs: born,
     nlink: 1,
     uid: owner?.uid ?? 0,
     gid: owner?.gid ?? 0,
@@ -240,8 +242,8 @@ function serialStat(node: DeviceNodeInfo): SyncFsBridgeStat {
   };
 }
 
-function linkStat(target: string): SyncFsBridgeStat {
-  return nodeStat(LINK | 0o777, target.length);
+function linkStat(target: string, owner?: ProcOwner): SyncFsBridgeStat {
+  return nodeStat(LINK | 0o777, target.length, owner);
 }
 
 export function* devStat(abs: string, follow: boolean): DevStep<SyncFsBridgeStat> {
@@ -265,9 +267,13 @@ export function* devStat(abs: string, follow: boolean): DevStep<SyncFsBridgeStat
       return follow ? serialStat(node.node) : linkStat(node.target);
     case 'link':
       if (!follow) return linkStat(node.target);
-      return node.fd === undefined ? nodeStat(DIR | 0o555) : yield* fdStat(node.fd, abs);
+      return node.fd === undefined
+        ? nodeStat(PROC_FD_DIR_MODE, 0, (yield { op: 'proc-fd-owner' }) as ProcOwner)
+        : yield* fdStat(node.fd, abs);
     case 'fd':
-      return follow ? yield* fdStat(node.fd, abs) : linkStat(yield* fdTarget(node.fd, abs));
+      return follow
+        ? yield* fdStat(node.fd, abs)
+        : linkStat(yield* fdTarget(node.fd, abs), (yield { op: 'proc-fd-owner' }) as ProcOwner);
   }
 }
 

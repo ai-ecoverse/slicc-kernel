@@ -10,10 +10,23 @@ import {
   watchedChange,
 } from '../fs/ranged.ts';
 import { inodeOf, normalizePath, resolvePath } from '../fs/types.ts';
+import { parentOf } from '../fs/walk.ts';
 import type { Cred } from '../kernel/cred.ts';
 import { wasiErrno } from '../process/wasi-errno.ts';
 import { departedPath } from './emscripten-held-cwd.ts';
 import { EMSCRIPTEN_FIXED_DIRS } from './emscripten-mounts.ts';
+import {
+  type DirectoryAlias,
+  type DirectoryLease,
+  directoryReparented,
+  directoryRoot,
+  leaseOf,
+  liveBridge,
+  namedSource,
+  pairBridge,
+  routeOf,
+  scopedChild,
+} from './live-directory.ts';
 import {
   checkDetachedAccess,
   DEPARTED_PARENT,
@@ -94,9 +107,12 @@ export interface LiveFsNode {
 export interface LiveFsStream {
   node: LiveFsNode;
   position: number;
+  stream_ops?: LiveStreamOps;
   flags: number;
   fd?: number;
   sliccHold?: { handle: number; refs: number };
+  sliccDirectory?: DirectoryLease;
+  sliccEnclosing?: DirectoryLease;
 }
 
 export interface LiveFsMount {
@@ -174,6 +190,7 @@ export interface LiveStreamOps {
 
 export interface LiveFsApi {
   createNode(parent: LiveFsNode | null, name: string, mode: number, dev?: number): LiveFsNode;
+  getPath?(node: LiveFsNode): string;
   isDir(mode: number): boolean;
   isFile(mode: number): boolean;
   isLink(mode: number): boolean;
@@ -187,6 +204,14 @@ export interface LiveFsApi {
   sliccSearchedPath?(path: string, opts: { parent?: boolean; follow?: boolean }): LiveFsNode;
   sliccRenameDirectory?: boolean | undefined;
   sliccFreshParent?: true | undefined;
+  sliccDirectoryHold?(
+    path: string,
+    st: SyncFsBridgeStat,
+    bridge: SyncFsPosixBridge,
+    from?: DirectoryRoute,
+    pathOnly?: boolean
+  ): DirectoryLease | undefined;
+  sliccDirectoryAlias?(path: string, cwd: string, followBare?: boolean): DirectoryAlias | undefined;
   sliccOpenFifo?(stream: LiveFsStream, path: string): void;
 
   nameTable?: (LiveFsNode | null)[] | null;
@@ -220,11 +245,11 @@ function toErrno(Fs: LiveFsApi, err: unknown): Error {
 export function liveNodePath(node: LiveFsNode): string {
   const parts: string[] = [];
   let cur = node;
-  while (cur !== cur.mount.root) {
+  while (cur !== cur.mount.root && directoryRoot(cur) === undefined) {
     parts.push(cur.name);
     cur = cur.parent;
   }
-  const root = node.mount.opts.root.replace(/\/+$/, '');
+  const root = (directoryRoot(cur) ?? node.mount.opts.root).replace(/\/+$/, '');
   return parts.length === 0 ? root || '/' : `${root}/${parts.reverse().join('/')}`;
 }
 
@@ -276,22 +301,20 @@ function needsLoad(s: LiveNodeState, view: ChangeView | undefined, path: () => s
 
 function loadedWatch(
   bridge: SyncFsPosixBridge,
-  call: <T>(fn: () => T) => T,
-  path: () => string,
+  stat: () => SyncFsBridgeStat,
   st: SyncFsBridgeStat | { size: number }
 ): RangedWatch | undefined {
   const view = bridge.changes;
-  return view && linkedWatch({ view, stat: () => call(() => bridge.stat(path())) }, st);
+  return view && linkedWatch({ view, stat }, st);
 }
 
 function rangedFileOf(
   bridge: SyncFsPosixBridge,
-  call: <T>(fn: () => T) => T,
+  stat: () => SyncFsBridgeStat,
   path: () => string,
   io: RangedIo
 ): RangedFile {
   const seen = bridge.changes?.now();
-  const stat = () => call(() => bridge.stat(path()));
   const st = stat();
   const watch =
     bridge.changes && linkedWatch({ view: bridge.changes, ino: st.ino, seen, stat }, st);
@@ -352,13 +375,16 @@ function searchParents(
   call: <T>(fn: () => T) => T
 ): void {
   const cred = Fs.sliccCred;
-  if (!cred) return;
+  if (!cred || directoryRoot(node) !== undefined) return;
   let cur = node.parent;
   while (cur) {
-    const st = cur.live.stat;
+    const st =
+      bridge.changes && directoryRoot(cur) !== undefined
+        ? call(() => leaseOf(cur)!.stat())
+        : cur.live.stat;
     if (st && st.uid !== undefined && st.mode !== undefined) {
       const perm = { uid: st.uid, gid: st.gid ?? 0, mode: st.mode & 0o7777 };
-      if (!permits(cred, perm, X_OK, true)) {
+      if (st.nlink === 0 || !permits(cred, perm, X_OK, true)) {
         call(() => bridge.access?.(liveNodePath(cur), X_OK, 'eaccess'));
         cur.live.stat = undefined;
         return;
@@ -367,7 +393,7 @@ function searchParents(
       call(() => bridge.access?.(liveNodePath(cur), X_OK, 'eaccess'));
       return;
     }
-    if (cur === cur.parent) break;
+    if (cur === cur.parent || directoryRoot(cur) !== undefined) break;
     cur = cur.parent;
   }
 }
@@ -453,6 +479,44 @@ function freshState(stat?: SyncFsBridgeStat): LiveNodeState {
     : base;
 }
 
+function namedChildStat(
+  fs: LiveFsApi,
+  parent: LiveFsNode,
+  name: string
+): LiveNodeState | undefined {
+  const source = namedSource(parent);
+  if (!source || !fs.nameTable || !fs.hashName) return undefined;
+  const changes = liveBridge(parent).changes;
+  if (!changes) return undefined;
+  const gen = changes.now();
+  let node: LiveFsNode | null | undefined = fs.nameTable[fs.hashName(source.id, name)];
+  while (node && (node.parent !== source || node.name !== name))
+    node = (node as LiveFsNode & { name_next?: LiveFsNode }).name_next;
+  const s = node?.live;
+  if (
+    !s?.stat?.isFile ||
+    s.dirty ||
+    s.openCount ||
+    s.statGen !== gen ||
+    s.seenAt !== syncEpoch() ||
+    !young(s)
+  )
+    return undefined;
+  if (source.mount.opts.bridge.owners) {
+    const dir = leaseOf(parent)!.stat();
+    if (
+      !fs.sliccCred ||
+      dir.nlink === 0 ||
+      dir.uid === undefined ||
+      dir.gid === undefined ||
+      dir.mode === undefined ||
+      !permits(fs.sliccCred, { uid: dir.uid, gid: dir.gid, mode: dir.mode }, X_OK)
+    )
+      return undefined;
+  }
+  return changes.now() === gen ? s : undefined;
+}
+
 function inCache(Fs: LiveFsApi, node: LiveFsNode): boolean {
   const table = Fs.nameTable;
   const parent = node.parent as LiveFsNode & { id?: number };
@@ -469,6 +533,7 @@ function inCache(Fs: LiveFsApi, node: LiveFsNode): boolean {
 function heldUnder(held: LiveFsNode, from: string): LiveFsNode | undefined {
   let moving: LiveFsNode | undefined = held;
   while (moving && moving !== moving.mount.root && liveNodePath(moving) !== from) {
+    if (directoryRoot(moving) !== undefined) return undefined;
     moving = moving.parent;
   }
   return moving && moving !== moving.mount.root && liveNodePath(moving) === from
@@ -493,6 +558,7 @@ function relinked(Fs: LiveFsApi, moving: LiveFsNode, to: string): void {
   Fs.hashRemoveNode?.(moving);
   moving.name = name;
   moving.parent = dir;
+  directoryReparented();
   Fs.hashAddNode?.(moving);
   moving.live.stat = undefined;
 }
@@ -605,11 +671,23 @@ function renamedOver(
   } catch {}
 }
 
-function renameThrough(h: LiveHelpers, node: LiveFsNode, from: string, to: string): void {
+function renameThrough(
+  h: LiveHelpers,
+  node: LiveFsNode,
+  dir: LiveFsNode,
+  from: string,
+  to: string
+): void {
   const seq = h.call(() =>
-    h.bridgeOf(node).rename(h.Fs.sliccRenameDirectory ? `${from}/` : from, to)
+    pairBridge(node, dir, from, to).rename(h.Fs.sliccRenameDirectory ? `${from}/` : from, to)
   );
   h.ownRename(h.bridgeOf(node), typeof seq === 'number' ? seq : undefined);
+  if (from !== to && (routeOf(node) || routeOf(dir))) {
+    for (const other of h.open) {
+      const peer = heldUnder(other, from);
+      if (peer && peer !== node && inCache(h.Fs, peer)) relinked(h.Fs, peer, to);
+    }
+  }
 }
 
 function heldStream(h: LiveHelpers, stream: LiveFsStream, change: 1 | -1): void {
@@ -619,7 +697,13 @@ function heldStream(h: LiveHelpers, stream: LiveFsStream, change: 1 | -1): void 
   s.writers = Math.max(0, before + change);
   if ((before === 0) !== (s.writers === 0)) {
     try {
-      h.bridgeOf(stream.node).hold?.(liveNodePath(stream.node), s.writers > 0);
+      const handle = stream.sliccHold?.handle;
+      h.bridgeOf(stream.node).hold?.(
+        handle === undefined ? liveNodePath(stream.node) : '/',
+        s.writers > 0,
+        false,
+        handle
+      );
     } catch {}
   }
 }
@@ -636,8 +720,40 @@ function adopted(
   return true;
 }
 
-function fileIo(node: LiveFsNode, want: number): SyncFsFileIo {
-  return pinnedIo(node.mount.opts.bridge, node.live, want);
+function openStat(node: LiveFsNode, named: () => SyncFsBridgeStat): SyncFsBridgeStat {
+  const handle = node.live.handle;
+  const bridge = liveBridge(node);
+  return handle !== undefined && bridge.keptStat && leaseOf(node)
+    ? bridge.keptStat(handle, true)
+    : named();
+}
+
+function fileOperand<T>(
+  node: LiveFsNode,
+  want: number,
+  name: () => string,
+  run: (io: SyncFsFileIo, at: string) => T
+): T {
+  const bridge = liveBridge(node);
+  for (const [handle, access] of node.live.handles ?? []) {
+    if ((access & want) === want && bridge.pinned) return run(bridge.pinned(handle), '/');
+  }
+  return run(bridge, name());
+}
+
+function writeHeld(node: LiveFsNode, path: () => string, bytes: Uint8Array): void {
+  fileOperand(node, HOLD_WRITE, path, (io, p) => io.writeFile(p, bytes, true));
+}
+
+function heldRangedIo(node: LiveFsNode, path: () => string): RangedIo {
+  return {
+    pread: (_: string, at: number, n: number, version?: string) =>
+      fileOperand(node, HOLD_READ, path, (io, p) => io.pread!(p, at, n, version)),
+    pwrite: (_: string, at: number, bytes: Uint8Array, transfer?: boolean) =>
+      fileOperand(node, HOLD_WRITE, path, (io, p) => io.pwrite!(p, at, bytes, transfer)),
+    truncate: (_: string, size: number) =>
+      fileOperand(node, HOLD_WRITE, path, (io, p) => io.truncate!(p, size)),
+  };
 }
 
 function checkResize(
@@ -649,7 +765,7 @@ function checkResize(
 ): void {
   if (stream && stream.flags & O_PATH) throw new Fs.ErrnoError(wasiErrno('EBADF'));
   if (stream && (stream.flags & 3) === 0) throw new Fs.ErrnoError(wasiErrno('EINVAL'));
-  const bridge = node.mount.opts.bridge;
+  const bridge = liveBridge(node);
   if (node.live.orphan) {
     if (!stream && bridge.owners) throw new Fs.ErrnoError(wasiErrno('ENOENT'));
     return;
@@ -675,7 +791,7 @@ function checkResize(
 }
 
 function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
-  const bridgeOf = (node: LiveFsNode): SyncFsPosixBridge => node.mount.opts.bridge;
+  const bridgeOf = liveBridge;
   const dirty = new Set<LiveFsNode>();
   const handled = new Set<LiveFsNode>();
   const linked = linkedStates(bridgeOf);
@@ -721,6 +837,7 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
     node.node_ops = ops.node as LiveNodeOps;
     node.stream_ops = ops.stream as LiveStreamOps;
     node.live = freshState(st);
+    if (parent) scopedChild(parent, node);
     return node;
   }
 
@@ -732,7 +849,9 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
     const view = bridgeOf(node).changes;
     if (!cachedStat(node, Fs.isDir(node.mode), view)) {
       const asked = { statGen: view?.now(), filledAt: performance.now() };
-      const st = call(() => bridgeOf(node).lstat(liveNodePath(linked.holder(node))));
+      const st = call(() =>
+        openStat(node, () => bridgeOf(node).lstat(liveNodePath(linked.holder(node))))
+      );
       if (!adopted(node, st, asked)) return node.live.bound as SyncFsBridgeStat;
     }
     return node.live.stat as SyncFsBridgeStat;
@@ -747,9 +866,13 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
     const s = node.live;
     if (!needsLoad(s, bridgeOf(node).changes, () => liveNodePath(linked.holder(node)))) return;
     const path = () => liveNodePath(linked.holder(node));
-    const bytes = call(() => fileIo(node, HOLD_READ).readFile(path()));
+    const bytes = call(() => fileOperand(node, HOLD_READ, path, (io, at) => io.readFile(at)));
     Object.assign(s, { data: bytes, len: bytes.length, loaded: true });
-    s.watch = loadedWatch(bridgeOf(node), call, path, s.stat ?? { size: bytes.length });
+    s.watch = loadedWatch(
+      bridgeOf(node),
+      () => call(() => openStat(node, () => bridgeOf(node).stat(path()))),
+      s.stat ?? { size: bytes.length }
+    );
   }
 
   function rangedOf(node: LiveFsNode): RangedFile | undefined {
@@ -757,15 +880,12 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
     if (s.ranged || !s.ranges) return s.ranged;
     const bridge = bridgeOf(node);
     const path = () => liveNodePath(linked.holder(node));
-    const file = (want: number) => fileIo(node, want) as Required<SyncFsFileIo>;
-    const io = {
-      pread: (_: string, at: number, n: number, version?: string) =>
-        file(HOLD_READ).pread(path(), at, n, version),
-      pwrite: (_: string, at: number, bytes: Uint8Array, transfer?: boolean) =>
-        file(HOLD_WRITE).pwrite(path(), at, bytes, transfer),
-      truncate: (_: string, size: number) => file(HOLD_WRITE).truncate(path(), size),
-    };
-    s.ranged = rangedFileOf(bridge, call, path, io);
+    s.ranged = rangedFileOf(
+      bridge,
+      () => call(() => openStat(node, () => bridge.stat(path()))),
+      path,
+      heldRangedIo(node, path)
+    );
     return s.ranged;
   }
 
@@ -786,9 +906,7 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
     const write = () =>
       s.ranged
         ? call(() => s.ranged?.flush())
-        : call(() =>
-            fileIo(node, HOLD_WRITE).writeFile(liveNodePath(linked.holder(node)), whole(), true)
-          );
+        : call(() => writeHeld(node, () => liveNodePath(linked.holder(node)), whole()));
     followingOnce(write, () => renames.follow(node, true));
     s.dirty = false;
     if (!s.orphan) s.stat = undefined;
@@ -880,6 +998,30 @@ function orphaned(h: LiveHelpers, node: LiveFsNode, st: SyncFsBridgeStat): void 
   if (id !== undefined) h.linked.know(s, id);
 }
 
+function attributes(
+  node: LiveFsNode,
+  st: SyncFsBridgeStat,
+  owned: boolean,
+  size: number
+): LiveAttr {
+  const mtime = new Date(st.mtimeMs ?? 0);
+  return {
+    dev: st.dev ?? 1,
+    ino: st.ino ?? inodeOf(liveNodePath(node)),
+    mode: node.mode,
+    nlink: st.nlink ?? 1,
+    uid: owned ? (st.uid ?? 0) : 0,
+    gid: owned ? (st.gid ?? 0) : 0,
+    rdev: 0,
+    size,
+    atime: new Date(st.atimeMs ?? mtime.getTime()),
+    mtime,
+    ctime: new Date(st.ctimeMs ?? mtime.getTime()),
+    blksize: 4096,
+    blocks: Math.ceil(size / 4096) * 8,
+  };
+}
+
 export function checkLiveInode(
   fs: LiveFsApi,
   node: LiveFsNode,
@@ -939,22 +1081,7 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       if (cached) searchParents(Fs, node, bridgeOf(node), call);
       const s = node.live;
       const size = Fs.isDir(node.mode) ? 4096 : (s.ranged?.size() ?? (s.loaded ? s.len : st.size));
-      const mtime = new Date(st.mtimeMs ?? 0);
-      return {
-        dev: st.dev ?? 1,
-        ino: st.ino ?? inodeOf(liveNodePath(node)),
-        mode: node.mode,
-        nlink: st.nlink ?? 1,
-        uid: owned ? (st.uid ?? 0) : 0,
-        gid: owned ? (st.gid ?? 0) : 0,
-        rdev: 0,
-        size,
-        atime: new Date(st.atimeMs ?? mtime.getTime()),
-        mtime,
-        ctime: new Date(st.ctimeMs ?? mtime.getTime()),
-        blksize: 4096,
-        blocks: Math.ceil(size / 4096) * 8,
-      };
+      return attributes(node, st, owned, size);
     },
     truncateDetached(node) {
       truncate(node, 0, { node, flags: 1, position: 0 });
@@ -978,11 +1105,18 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       node.live.stat = undefined;
     },
     lookup(parent, name) {
-      const listed = parent.live.listed?.get(name);
+      const listed = Fs.sliccFreshParent ? undefined : parent.live.listed?.get(name);
       parent.live.listed?.delete(name);
-      const asked = listed ? listing(parent.live) : asking(bridgeOf(parent));
+      const cached = listed || Fs.sliccFreshParent ? undefined : namedChildStat(Fs, parent, name);
+      const asked = cached
+        ? { filledAt: cached.filledAt!, statGen: cached.statGen }
+        : listed
+          ? listing(parent.live)
+          : asking(bridgeOf(parent));
       const st =
-        listed ?? call(() => bridgeOf(parent).lstat(childPath(parent, name), Fs.sliccFreshParent));
+        listed ??
+        cached?.stat ??
+        call(() => bridgeOf(parent).lstat(childPath(parent, name), Fs.sliccFreshParent));
       return answeredAt(makeNode(parent, name, st), asked);
     },
     mknod(parent, name, mode) {
@@ -1024,9 +1158,11 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       const from = liveNodePath(oldNode);
       const to = childPath(newDir, newName);
       flushNode(oldNode);
-      renamedOver(h, newDir, newName, oldNode, () => renameThrough(h, oldNode, from, to));
+      renamedOver(h, newDir, newName, oldNode, () => renameThrough(h, oldNode, newDir, from, to));
       oldNode.name = newName;
       oldNode.parent = newDir;
+      directoryReparented();
+      scopedChild(newDir, oldNode);
       oldNode.live.stat = undefined;
     },
     unlink(parent, name) {
@@ -1084,14 +1220,21 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
 function appendThrough(h: LiveHelpers, stream: LiveFsStream, bytes: () => Uint8Array): boolean {
   const node = stream.node;
   const s = node.live;
-  const append = pinnedIo(h.bridgeOf(node), s, HOLD_WRITE).append;
-  if (!append) return false;
-  const body = bytes();
-  const at = liveNodePath(h.linked.holder(node));
-  const after = unlessIo(() => {
-    h.flushNode(node);
-    return h.call(() => append(at, body));
-  });
+  let length = 0;
+  const after = fileOperand(
+    node,
+    HOLD_WRITE,
+    () => liveNodePath(h.linked.holder(node)),
+    (io, at) => {
+      if (!io.append) return undefined;
+      const body = bytes();
+      length = body.length;
+      return unlessIo(() => {
+        h.flushNode(node);
+        return h.call(() => io.append!(at, body));
+      });
+    }
+  );
   if (after === undefined) return false;
   if (!s.ranged) {
     s.data = undefined;
@@ -1099,7 +1242,7 @@ function appendThrough(h: LiveHelpers, stream: LiveFsStream, bytes: () => Uint8A
     s.len = 0;
   }
   if (!s.orphan) s.stat = undefined;
-  stream.position = after - body.length;
+  stream.position = after - length;
   return true;
 }
 
@@ -1124,7 +1267,7 @@ function releaseHold(h: LiveHelpers, stream: LiveFsStream): void {
   if (!hold || --hold.refs !== 0) return;
   const { node } = stream;
   const s = node.live;
-  h.bridgeOf(node).hold?.(liveNodePath(node), false, true, hold.handle);
+  h.bridgeOf(node).hold?.('/', false, true, hold.handle);
   s.handles?.delete(hold.handle);
   s.handle = s.handles?.keys().next().value;
   if (s.handle === undefined) h.handled.delete(node);
@@ -1330,6 +1473,70 @@ function trackOpenFlags(Fs: LiveFsApi): void {
   };
 }
 
+function directoryStreams(h: LiveHelpers, raw: LiveStreamOps): LiveStreamOps {
+  return {
+    ...raw,
+    open(s) {
+      raw.open(s);
+      try {
+        const enclosing = leaseOf(s.node);
+        const pathOnly = !!(s.flags & O_PATH);
+        if (enclosing && enclosing.pathOnly === pathOnly && directoryRoot(s.node) !== undefined) {
+          enclosing.retain();
+          s.sliccDirectory = enclosing;
+        } else if (h.Fs.isDir(s.node.mode) && h.Fs.sliccDirectoryHold) {
+          const path = liveNodePath(s.node);
+          const lease = h.call(() =>
+            h.Fs.sliccDirectoryHold!(
+              path,
+              s.node.live.stat ?? h.statOf(s.node),
+              h.bridgeOf(s.node),
+              routeOf(s.node),
+              pathOnly
+            )
+          );
+          if (lease) s.sliccDirectory = lease;
+        }
+        if (s.sliccDirectory) {
+          const dir = s.sliccDirectory;
+          s.stream_ops = {
+            ...s.node.stream_ops,
+            getattr: () => {
+              const st = dir.stat();
+              const owned = h.bridgeOf(s.node).owners === true;
+              return { ...attributes(s.node, st, owned, 4096), mode: modeFromStat(st, owned) };
+            },
+          };
+        }
+        if (enclosing && enclosing !== s.sliccDirectory) {
+          enclosing.retain();
+          s.sliccEnclosing = enclosing;
+        }
+      } catch (err) {
+        raw.close(s);
+        if (s.fd !== undefined) h.Fs.closeStream?.(s.fd);
+        throw err;
+      }
+    },
+    dup(s) {
+      raw.dup(s);
+      s.sliccDirectory?.retain();
+      s.sliccEnclosing?.retain();
+    },
+    close(s) {
+      try {
+        raw.close(s);
+      } finally {
+        try {
+          s.sliccDirectory?.release();
+        } finally {
+          s.sliccEnclosing?.release();
+        }
+      }
+    },
+  };
+}
+
 export function createLiveVfsPlugin(Fs: LiveFsApi): LiveVfsPlugin {
   const mounts = new Set<LiveFsMount>();
   const ops: LiveOpsTables = {};
@@ -1347,7 +1554,7 @@ export function createLiveVfsPlugin(Fs: LiveFsApi): LiveVfsPlugin {
     };
   }
   const nodeOps = createNodeOps(h);
-  const streamOps = createStreamOps(h);
+  const streamOps = directoryStreams(h, createStreamOps(h));
   ops.node = nodeOps;
   ops.stream = streamOps;
   return {
@@ -1381,11 +1588,7 @@ export function flushLiveVfs(Fs: LiveFsApi, plugin: LiveVfsPlugin): void {
         if (s.ranged) s.ranged.flush();
         else {
           const bytes = (s.data as Uint8Array).slice(0, s.len);
-          pinnedIo(node.mount.opts.bridge, s, HOLD_WRITE).writeFile(
-            liveNodePath(node),
-            bytes,
-            true
-          );
+          writeHeld(node, () => liveNodePath(node), bytes);
         }
         s.dirty = false;
       } catch (err) {
@@ -1493,10 +1696,10 @@ export function mountLiveVfsDirs(
 }
 
 function removableMounts(Fs: LiveMountFsApi, plugin: LiveVfsPlugin, root: MemfsRoot): void {
-  const { rmdir, unmount, destroyNode, lookupPath } = Fs;
-  if (!rmdir || !unmount || !destroyNode || !lookupPath) return;
+  const { rmdir, unmount, destroyNode } = Fs;
+  if (!rmdir || !unmount || !destroyNode || !Fs.lookupPath) return;
   Fs.rmdir = (path) => {
-    const node = lookupPath.call(Fs, path, { follow_mount: false }).node as LiveFsNode;
+    const node = Fs.lookupPath!(path, { follow_mount: false }).node as LiveFsNode;
     const mounted = node.mounted as LiveFsMount | undefined;
     if (
       node.parent !== root ||
@@ -1587,28 +1790,20 @@ function guardStatfs(Fs: LiveMountFsApi): void {
   };
 }
 
-function pinnedIo(bridge: SyncFsPosixBridge, s: LiveNodeState, want: number): SyncFsFileIo {
-  for (const [handle, access] of s.handles ?? []) {
-    if (access & want) return bridge.pinned?.(handle) ?? bridge;
-  }
-  return bridge;
-}
-
 function guardKeptNodes(Fs: LiveMountFsApi, handled: Set<LiveFsNode> | undefined): void {
   const open = Fs.open?.bind(Fs);
   const forget = Fs.hashRemoveNode?.bind(Fs);
   if (!open || !forget || !Fs.lookupPath || !handled || Fs.sliccKept) return;
   Fs.sliccKept = true;
-  const lookupPath = Fs.lookupPath.bind(Fs);
   Fs.open = (path, flags, mode) => {
     const name = path.slice(path.lastIndexOf('/') + 1);
     if (![...handled].some((held) => held.name === name)) return open(path, flags, mode);
     let node: LiveFsNode | undefined;
     try {
-      node = lookupPath(path, { follow: true }).node as LiveFsNode;
+      node = Fs.lookupPath!(path, { follow: true }).node as LiveFsNode;
     } catch {}
     const handle = node?.live?.openCount ? node.live.handle : undefined;
-    if (node && handle !== undefined && node.mount.opts.bridge.kept?.(handle)) forget(node);
+    if (node && handle !== undefined && liveBridge(node).kept?.(handle)) forget(node);
     return open(path, flags, mode);
   };
 }
@@ -1640,7 +1835,7 @@ function guardStaleNodes(Fs: LiveMountFsApi, plugin: LiveVfsPlugin): void {
   if (!lookupNode || !forget || Fs.sliccStale) return;
   Fs.sliccStale = true;
   Fs.lookupNode = (parent, name) => {
-    const view = parent.live ? parent.mount.opts.bridge.changes : undefined;
+    const view = parent.live ? liveBridge(parent).changes : undefined;
     const before = view?.now() ?? 0;
     const node = lookupNode(parent, name);
     if (!view || !ownedBy(plugin, node) || !outdated(node, view, before)) return node;
@@ -1668,11 +1863,10 @@ function guardVanished(Fs: LiveMountFsApi): void {
   if (!forget || !Fs.lookupPath || Fs.sliccVanished) return;
   Fs.sliccVanished = true;
   const drop: (node: LiveFsNode) => void = forget;
-  const lookupPath = Fs.lookupPath.bind(Fs);
   const ops = Fs as unknown as Record<string, ((...args: unknown[]) => unknown) | undefined>;
   const cached = (path: string, follow: boolean): LiveFsNode | undefined => {
     try {
-      const node = lookupPath(path, { follow }).node as LiveFsNode;
+      const node = Fs.lookupPath!(path, { follow }).node as LiveFsNode;
       return node.live && node.live.openCount === 0 && !node.live.dirty ? node : undefined;
     } catch {
       return undefined;
@@ -1815,9 +2009,9 @@ function chownHeld(
   uid: number,
   gid: number
 ): void {
-  const bridge = node.mount.opts.bridge as SyncFsPosixBridge;
+  const bridge = liveBridge(node) as SyncFsPosixBridge;
   try {
-    bridge.chown?.(liveNodePath(node), idOf(uid), idOf(gid), false, handle);
+    bridge.chown?.('/', idOf(uid), idOf(gid), false, handle);
   } catch (err) {
     throw toErrno(Fs, err);
   }
@@ -1841,7 +2035,7 @@ export function useLiveChown(Fs: LiveChownFs): void {
     ) as LiveFsNode;
     if (!node.live || node.live.orphan) return chown(path, uid, gid, dontFollow);
     try {
-      node.mount.opts.bridge.chown?.(liveNodePath(node), idOf(uid), idOf(gid));
+      liveBridge(node).chown?.(liveNodePath(node), idOf(uid), idOf(gid));
     } catch (err) {
       throw toErrno(Fs, err);
     }
@@ -1875,7 +2069,7 @@ function flushOne(Fs: LiveFsApi, node: LiveFsNode): void {
     if (s.ranged) s.ranged.flush();
     else {
       const bytes = (s.data as Uint8Array).slice(0, s.len);
-      pinnedIo(node.mount.opts.bridge, s, HOLD_WRITE).writeFile(liveNodePath(node), bytes, true);
+      writeHeld(node, () => liveNodePath(node), bytes);
     }
   } catch (err) {
     throw toErrno(Fs, err);
@@ -1908,7 +2102,7 @@ function crossMountLink(Fs: LiveLinkFs, parent: LiveFsNode, to: string): never {
     Fs.lookupPath(to, { follow: false });
   } catch (err) {
     if ((err as { errno?: number }).errno !== wasiErrno('ENOENT')) throw err;
-    if (parent.live && parent.mount.opts.bridge.stat(liveNodePath(parent)).readonly)
+    if (parent.live && liveBridge(parent).stat(liveNodePath(parent)).readonly)
       throw new Fs.ErrnoError(wasiErrno('EROFS'));
     throw new Fs.ErrnoError(wasiErrno('EXDEV'));
   }
@@ -1944,12 +2138,12 @@ export function linkLive(
   }
   flushOne(Fs, source);
   const base = liveNodePath(parent);
-  const bridge = source.mount.opts.bridge;
   const path = liveNodePath(source);
+  const destination = base === '/' ? '/' + name : base + '/' + name;
+  let bridge = liveBridge(source);
   try {
-    const io = src.route || dst.route ? bridge.fromDirectory?.(src.route, dst.route) : bridge;
-    if (!io) throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
-    io.link(path, base === '/' ? `/${name}` : `${base}/${name}`);
+    bridge = pairBridge(source, parent, path, destination, src.route, dst.route);
+    bridge.link(path, destination);
   } catch (err) {
     const refused = toErrno(Fs, err) as Error & { errno: number };
     if (refused.errno !== wasiErrno('EPERM') || linkable(bridge, path)) throw refused;
@@ -2018,7 +2212,6 @@ function stripped(path: string): string {
 }
 
 function walkParts(Fs: LiveDotsFs, path: string, parent?: boolean): string[] {
-  path = parentOperand(Fs, path).path;
   const base = path.startsWith('/') ? '' : (Fs.cwd?.() ?? '/');
   const parts = (base + '/' + path).split('/').filter(Boolean).reverse();
   if (parent) parts.shift();
@@ -2044,28 +2237,55 @@ function childIn(
   }
 }
 
-function position(root: LiveFsNode) {
-  const nodes = [root];
+function position(root: LiveFsNode, start?: DirectoryAlias) {
+  const nodes = [start?.node ?? root];
   const names: string[] = [];
+  let base = start?.spelling ?? '';
   return {
     node: () => nodes[nodes.length - 1] as LiveFsNode,
-    path: () => '/' + names.join('/'),
+    path: (physical = false) =>
+      [physical && base && start ? start.current.replace(/\/$/, '') : base, ...names].join('/') ||
+      '/',
     child(name: string, node: LiveFsNode) {
       names.push(name);
       nodes.push(node);
     },
-    up(name: string) {
-      if (name !== '..' || names.length === 0) return;
-      names.pop();
-      nodes.pop();
+    up(name: string, parts: string[]) {
+      if (name !== '..') return;
+      if (!names.length) {
+        if (base && start) this.target(parentOf(leaseOf(start.node)!.current()), parts);
+      } else {
+        names.pop();
+        nodes.pop();
+      }
     },
     target(path: string, parts: string[]) {
       if (path.startsWith('/')) {
         names.length = 0;
         nodes.length = 1;
+        nodes[0] = root;
+        base = '';
       }
       parts.push(...path.split('/').filter(Boolean).reverse());
     },
+  };
+}
+
+function directoryStart(Fs: LiveDotsFs, path: string, opts: LookupOpts) {
+  const alias = Fs.sliccDirectoryAlias?.(
+    path,
+    path.startsWith('/') ? '/' : (Fs.cwd?.() ?? '/'),
+    opts.follow && !opts.parent
+  );
+  return alias && (!opts.parent || alias.suffix.split('/').some(Boolean)) ? alias : undefined;
+}
+
+function startWalk(Fs: LiveDotsFs, root: () => LiveFsNode, path: string, opts: LookupOpts) {
+  path = parentOperand(Fs, path).path;
+  const start = directoryStart(Fs, path, opts);
+  return {
+    parts: walkParts(Fs, start ? start.suffix || '/' : path, opts.parent),
+    at: position(root(), start),
   };
 }
 
@@ -2075,7 +2295,7 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
   };
   const searched = (node: LiveFsNode): void => {
     if (!Fs.isDir(node.mode)) fail('ENOTDIR');
-    const bridge = node.live ? node.mount.opts.bridge : undefined;
+    const bridge = node.live ? liveBridge(node) : undefined;
     if (!bridge?.owners) return;
     try {
       bridge.access?.(liveNodePath(node), X_OK, Fs.sliccSearch ?? 'eaccess');
@@ -2090,7 +2310,7 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
   };
   function checkLength(path: string): void {
     if (!path) fail('ENOENT');
-    if (!Fs.sliccOperandLengths && overPath(path)) fail('ENAMETOOLONG');
+    if (!Fs.sliccOperandLengths) Fs.sliccOperandSize!(path);
     const prefix = longParent(path);
     if (prefix !== undefined) {
       searched(looked(prefix || '.', { follow: true }).node);
@@ -2109,8 +2329,7 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
   ): { node: LiveFsNode; path: string };
   function looked(path: string, opts: LookupOpts = {}): { node?: LiveFsNode; path: string } {
     checkLength(path);
-    const parts = walkParts(Fs, path, opts.parent);
-    const at = position(root());
+    const { parts, at } = startWalk(Fs, root, path, opts);
     const slash = !opts.parent && trailing(path);
     const options = slash ? { ...opts, noent_okay: false, follow: true } : opts;
     let links = 0;
@@ -2119,7 +2338,7 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
       const parent = at.node();
       if (name === '.' || name === '..') {
         searched(parent);
-        at.up(name);
+        at.up(name, parts);
         continue;
       }
       const last = !parts.length && !opts.parent;
@@ -2130,7 +2349,7 @@ function dotChecks(Fs: LiveDotsFs, root: () => LiveFsNode, lookupNode: LookupNod
         at.target(node.sliccFollowLink?.() ?? node.node_ops.readlink(node), parts);
       } else at.child(name, node);
     }
-    return { path: at.path(), node: resolved(at.node(), path, opts, slash) };
+    return { path: at.path(true), node: resolved(at.node(), path, opts, slash) };
   }
   const dot = (path: string): string | undefined => {
     const found = FINAL_DOT.exec(path);

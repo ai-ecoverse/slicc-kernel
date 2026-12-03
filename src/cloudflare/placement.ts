@@ -159,8 +159,9 @@ export class Placement {
       },
       memory: (bytes) => {
         if (state.released || !(bytes > 0)) return;
-        const shrank = bytes < state.bytes;
-        state.bytes = bytes;
+        const next = Math.max(bytes, size.initial);
+        const shrank = next < state.bytes;
+        state.bytes = next;
         if (shrank) this.wake();
       },
       hold: (bytes) => {

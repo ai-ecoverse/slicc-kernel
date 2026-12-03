@@ -1,7 +1,8 @@
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { STATUS_FLAGS } from '../kernel/fd-table.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
-import type { MountLine } from '../kernel/proc-info.ts';
+import { type MountLine, PROC_FD_DIR_MODE, type ProcOwner } from '../kernel/proc-info.ts';
+import { directoryView, leaseOf, liveBridge } from '../realm/live-directory.ts';
 import {
   checkLiveInode,
   type LiveFsNode,
@@ -253,7 +254,27 @@ function wrapperFactories(
     socket: (f) => cloexecByFlag(f, 1, deps),
     accept4: (f) => cloexecByFlag(f, 3, deps),
     fdatasync: (f) => pathless(f, deps),
-    getdents: (f) => pathless(f, deps),
+    getdents: (f) =>
+      pathless((fd, ...args) => {
+        const stream = deps.fs()?.getStream(fd);
+        const lease = stream?.sliccDirectory;
+        if (!stream || !lease) return f(fd, ...args);
+        const { path, node } = stream;
+        try {
+          stream.node = lease.view(
+            node as unknown as LiveFsNode,
+            lease.current()
+          ) as unknown as ProcessStream['node'];
+          stream.path = '/proc/self/fd/' + fd + '/.';
+          return f(fd, ...args);
+        } catch (err) {
+          return -errnoOf(err);
+        } finally {
+          stream.node = node;
+          if (path === undefined) delete stream.path;
+          else stream.path = path;
+        }
+      }, deps),
     poll: (f) => checkedPoll(f, deps),
     blockingPoll: (f) => checkedPoll(f, deps),
     ioctl: (f) =>
@@ -419,6 +440,13 @@ export interface KernelImports {
   mkdirat?: unknown;
   mknodat?: unknown;
   umask?: unknown;
+  fchdir?: unknown;
+  fchmodat?: unknown;
+  fchmodat2?: unknown;
+  fchownat?: unknown;
+  unlinkat?: unknown;
+  newfstatat?: unknown;
+  readlinkat?: unknown;
   faccessat?: unknown;
   linkat?: unknown;
   truncate64?: unknown;
@@ -432,7 +460,6 @@ export interface KernelImports {
   sleepMs?: unknown;
   flock?: unknown;
   getcwd?: unknown;
-  newfstatat?: unknown;
 }
 
 export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
@@ -448,6 +475,13 @@ export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
   mkdirat: '__syscall_mkdirat',
   mknodat: '__syscall_mknodat',
   umask: '__syscall_umask',
+  fchdir: '__syscall_fchdir',
+  fchmodat: '__syscall_fchmodat',
+  fchmodat2: '__syscall_fchmodat2',
+  fchownat: '__syscall_fchownat',
+  unlinkat: '__syscall_unlinkat',
+  newfstatat: '__syscall_newfstatat',
+  readlinkat: '__syscall_readlinkat',
   faccessat: '__syscall_faccessat',
   linkat: '__syscall_linkat',
   truncate64: '__syscall_truncate64',
@@ -461,7 +495,6 @@ export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
   sleepMs: 'slicc_sleep_ms',
   flock: '__syscall_flock',
   getcwd: '__syscall_getcwd',
-  newfstatat: '__syscall_newfstatat',
 };
 
 const originals = new WeakMap<Syscall, Syscall>();
@@ -877,23 +910,23 @@ export function fdOfPath(
   }
   const stream = Fs.getStream(alias.fd);
   if (!stream) throw new Fs.ErrnoError(wasiErrno('ENOENT'));
+  if (stream.sliccDirectory) return undefined;
   const mode = (Fs.fstat?.(alias.fd) as { mode?: number } | undefined)?.mode ?? stream.node.mode;
   if (!Fs.isDir(mode)) throw new Fs.ErrnoError(wasiErrno('ENOTDIR'));
   return /^(?:\/|\/\.)+$/.test(alias.tail) ? alias.fd : undefined;
 }
 
-const DIR_MODE = 0o040555;
 const LINK_MODE = 0o120700;
 
-function syntheticAttr(mode: number, ino: number): object {
+function syntheticAttr(mode: number, ino: number, owner?: ProcOwner): object {
   const now = new Date();
   return {
     dev: 1,
     ino,
     mode,
     nlink: 1,
-    uid: 0,
-    gid: 0,
+    uid: owner?.uid ?? 0,
+    gid: owner?.gid ?? 0,
     rdev: 0,
     size: 0,
     atime: now,
@@ -908,11 +941,12 @@ interface FdDirNode {
   id?: number;
   node_ops?: {
     lookup?: (parent: FdDirNode, name: string) => FdDirNode;
+    readlink?: () => string;
     getattr?: (node: FdDirNode) => object;
   };
 }
 
-function describeFdDir(Fs: ProcessFs): void {
+function describeFdDir(Fs: ProcessFs, owner?: () => ProcOwner): void {
   let dir: FdDirNode | undefined;
   try {
     dir = Fs.lookupPath?.('/proc/self/fd', { follow: true })?.node as FdDirNode | undefined;
@@ -924,12 +958,20 @@ function describeFdDir(Fs: ProcessFs): void {
   if (!dir || !lookup || ops.getattr) return;
   dir.node_ops = {
     ...ops,
-    getattr: () => syntheticAttr(DIR_MODE, 1),
+    getattr: () => syntheticAttr(PROC_FD_DIR_MODE, 1, owner?.()),
     lookup: (parent, name) => {
       const entry = lookup(parent, name);
+      const stream = Fs.getStream(Number(name));
+      const lease = stream?.sliccDirectory;
+      const scoped = stream?.node as LiveFsNode | undefined;
       entry.node_ops = {
         ...entry.node_ops,
-        getattr: () => syntheticAttr(LINK_MODE, entry.id ?? 0),
+        ...(lease
+          ? { readlink: () => lease.name() }
+          : scoped?.live && leaseOf(scoped)
+            ? { readlink: () => liveNodePath(scoped) }
+            : {}),
+        getattr: () => syntheticAttr(LINK_MODE, entry.id ?? 0, owner?.()),
       };
       return entry;
     },
@@ -1029,7 +1071,11 @@ export function useDevRemoval(Fs: ProcessFs): void {
       path = Fs.sliccCwdOperand?.(path) ?? path;
       const cwd = path.startsWith('/') ? '/' : Fs.cwd();
       fdOfPath(Fs, path, cwd);
-      const refused = devRemoval(absoluteOf(path, cwd), fs.sliccCred);
+      const dir = Fs.sliccDirectoryAlias?.(path, cwd);
+      const refused = devRemoval(
+        absoluteOf(dir ? dir.current + dir.suffix : path, cwd),
+        fs.sliccCred
+      );
       if (refused) throw new Fs.ErrnoError(wasiErrno(refused));
       remove.call(Fs, path);
     };
@@ -1082,21 +1128,31 @@ function reopenLive(
     throw new Fs.ErrnoError(wasiErrno('ELOOP'));
   }
   if (node.live.orphan) return reopenDetached(Fs, stream, flags);
-  if (Fs.lookupPath?.(liveNodePath(node), { follow: true }).node !== node)
-    throw new Fs.ErrnoError(wasiErrno('ESTALE'));
-  return open(liveNodePath(node), flags & ~O_CREAT, mode);
+  const scoped = directoryView(node);
+  const at = liveNodePath(node);
+  const alias = Fs.sliccDirectoryAlias;
+  if (scoped && alias)
+    Fs.sliccDirectoryAlias = (p, ...args) => (p === at ? scoped : alias(p, ...args));
+  try {
+    if (Fs.lookupPath?.(at, { follow: true }).node !== node)
+      throw new Fs.ErrnoError(wasiErrno('ESTALE'));
+    return open(at, flags & ~O_CREAT, mode);
+  } finally {
+    if (scoped && alias) Fs.sliccDirectoryAlias = alias;
+  }
 }
 
 export function useDevFd(
   Fs: ProcessFs,
-  reopen?: (stream: ProcessStream, flags: number) => ProcessStream | undefined
+  reopen?: (stream: ProcessStream, flags: number) => ProcessStream | undefined,
+  owner?: () => ProcOwner
 ): void {
   if (typeof Fs.open !== 'function') return;
   try {
     Fs.symlink?.('/proc/self/fd', '/dev/fd');
   } catch {}
   linkStdio(Fs);
-  describeFdDir(Fs);
+  describeFdDir(Fs, owner);
   const fdOf = (path: unknown): number | undefined =>
     typeof path === 'string' ? fdOfPath(Fs, path) : undefined;
   const lookup = Fs.lookupPath?.bind(Fs);
@@ -1135,7 +1191,6 @@ export function useDevFd(
   Fs.stat = (path, dontFollow) => {
     const fd = fdOf(path);
     if (fd === undefined || dontFollow) return stat.call(Fs, path, dontFollow);
-    target(fd);
     return fstat.call(Fs, fd);
   };
 }
@@ -1241,6 +1296,7 @@ const AT_EACCESS = 0x200;
 interface AccessFs {
   sliccPathText?(bytes: Uint8Array): string;
   sliccPathArg?(name: string): object;
+  sliccOperandSize?(path: string): void;
   sliccCwdOperand?(path: string): string;
   sliccSearch?: 'access' | 'eaccess' | undefined;
   lookupPath?(path: string, opts: { follow: boolean }): { node: LiveFsNode };
@@ -1253,6 +1309,22 @@ const PATH_MAX = 4096;
 interface Snapshot {
   bytes: Uint8Array;
   name: string;
+  original?: string;
+}
+
+function atOperand(fs: ProcessFs, fd: number, snap: Snapshot | null): Snapshot | null {
+  if (
+    !snap?.name ||
+    snap.name.startsWith('/') ||
+    fd === AT_FDCWD ||
+    !fs.getStream?.(fd)?.sliccDirectory
+  )
+    return snap;
+  const root = '/proc/self/fd/' + fd + '/';
+  const bytes = new Uint8Array(root.length + snap.bytes.length);
+  bytes.set(new TextEncoder().encode(root));
+  bytes.set(snap.bytes, root.length);
+  return { name: root + snap.name, bytes, original: snap.name };
 }
 
 type PathArg = number | object;
@@ -1351,6 +1423,22 @@ export function onStack(
   }
 }
 
+function withOperandLengths(
+  fs: AccessFs,
+  names: readonly (Snapshot | null)[],
+  run: () => number
+): number {
+  const size = fs.sliccOperandSize;
+  if (!size || !names.some((n) => n?.original !== undefined)) return run();
+  fs.sliccOperandSize = (p) =>
+    size.call(fs, names.find((n) => n?.name === p && n.original !== undefined)?.original ?? p);
+  try {
+    return run();
+  } finally {
+    fs.sliccOperandSize = size;
+  }
+}
+
 function once(
   Fs: AccessFs,
   stack: Stack,
@@ -1392,7 +1480,7 @@ function readonlyRefusal(Fs: AccessFs, call: AccessCall): number {
     const { node } = (Fs.lookupPath as NonNullable<AccessFs['lookupPath']>).call(Fs, abs, {
       follow,
     });
-    const bridge = node.live ? node.mount.opts.bridge : undefined;
+    const bridge = node.live ? liveBridge(node) : undefined;
     type Stat = (path: string) => { readonly?: boolean };
     const stats = bridge as { stat?: Stat; lstat?: Stat } | undefined;
     const stat = follow ? stats?.stat : stats?.lstat;
@@ -1411,7 +1499,7 @@ function kernelChecks(Fs: AccessFs, call: AccessCall): number {
   const abs = operandPath(Fs, call.dirfd, call.name);
   const lookupPath = Fs.lookupPath as NonNullable<AccessFs['lookupPath']>;
   const { node } = lookupPath.call(Fs, abs, { follow: (call.flags & AT_SYMLINK_NOFOLLOW) === 0 });
-  const bridge = node.live ? node.mount.opts.bridge : undefined;
+  const bridge = node.live ? liveBridge(node) : undefined;
   if (!bridge?.owners || !bridge.access) return 0;
   const kind = call.flags & AT_EACCESS ? 'eaccess' : 'access';
   bridge.access(liveNodePath(node), call.amode, kind, (call.flags & AT_SYMLINK_NOFOLLOW) !== 0);
@@ -1445,18 +1533,21 @@ function checkedAccess(
   const snapshot = capturePath(Fs, heap, path);
   if (snapshot === null) return own(dirfd, 0, amode, flags);
   if (typeof snapshot === 'number') return snapshot;
-  const call = { dirfd, name: snapshot.name, amode: amode & 7, flags };
-  const refused = readonlyRefusal(Fs, call);
-  if (refused !== 0) return refused;
-  const rc = once(Fs, stack, heap, [snapshot], ([copy]) =>
-    forward(own, dirfd, copy as PathArg, amode, flags)
-  );
-  if (rc !== 0) return rc;
-  try {
-    return kernelChecks(Fs, call);
-  } catch (err) {
-    return -errnoOf(err);
-  }
+  const target = atOperand(Fs as ProcessFs, dirfd, snapshot)!;
+  return withOperandLengths(Fs, [target], () => {
+    const call = { dirfd, name: target.name, amode: amode & 7, flags };
+    const refused = readonlyRefusal(Fs, call);
+    if (refused !== 0) return refused;
+    const rc = once(Fs, stack, heap, [target], ([copy]) =>
+      forward(own, dirfd, copy as PathArg, amode, flags)
+    );
+    if (rc !== 0) return rc;
+    try {
+      return kernelChecks(Fs, call);
+    } catch (err) {
+      return -errnoOf(err);
+    }
+  });
 }
 
 export function kernelAccess(
@@ -1556,30 +1647,35 @@ function checkedPair(
   dirfd: number,
   dst: number,
   lookup: PairLookup,
+  run: (pair: PathPair) => number,
   flags = 0
-): PathPair | number {
-  const from = capturePath(fs, heap, src);
-  if (typeof from === 'number') return from;
-  if (lookup !== 'parent' && from?.name === '')
+): number {
+  const a = capturePath(fs, heap, src);
+  if (typeof a === 'number') return a;
+  if (lookup !== 'parent' && a?.name === '')
     return -wasiErrno(flags & AT_EMPTY_PATH ? 'ENOTSUP' : 'ENOENT');
-  const to = capturePath(fs, heap, dst);
-  if (typeof to === 'number') return to;
-  const refused = to ? refusedCreation(fs, dirfd, to.name, 'entry') : 0;
-  if (
-    refused &&
-    from &&
-    to &&
-    (refused === -wasiErrno('EPERM') || refused === -wasiErrno('EACCES'))
-  ) {
-    return devicePairError(
-      fs,
-      pairPath(fs, from.name, sourceFd),
-      pairPath(fs, to.name, dirfd),
-      lookup,
-      refused
-    );
-  }
-  return refused || { from, to };
+  const b = capturePath(fs, heap, dst);
+  if (typeof b === 'number') return b;
+  const from = atOperand(fs, sourceFd, a),
+    to = atOperand(fs, dirfd, b);
+  return withOperandLengths(fs, [from, to], () => {
+    const refused = to ? refusedCreation(fs, dirfd, to.name, 'entry') : 0;
+    if (
+      refused &&
+      from &&
+      to &&
+      (refused === -wasiErrno('EPERM') || refused === -wasiErrno('EACCES'))
+    ) {
+      return devicePairError(
+        fs,
+        pairPath(fs, from.name, sourceFd),
+        pairPath(fs, to.name, dirfd),
+        lookup,
+        refused
+      );
+    }
+    return refused || run({ from, to });
+  });
 }
 
 export function kernelLink(
@@ -1598,28 +1694,37 @@ export function kernelLink(
       if (flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) return -wasiErrno('EINVAL');
       if (!heap || (!Fs.lookupPath && !legacy)) return -wasiErrno('ENOTSUP');
       const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
-      const pair = checkedPair(Fs, heap, olddirfd, oldpath, newdirfd, newpath, follow, flags);
-      if (typeof pair === 'number') return pair;
-      const { from: a, to: b } = pair;
-      if (!a && !b) return own(olddirfd, 0, newdirfd, 0, flags);
-      try {
-        if (
-          a &&
-          b &&
-          Fs.lookupPath &&
-          linkLive(
-            Fs as LiveLinkFs,
-            linkOperand(Fs, olddirfd, a.name),
-            () => linkOperand(Fs, newdirfd, b.name),
-            follow
-          )
-        )
-          return 0;
-      } catch (err) {
-        return -errnoOf(err);
-      }
-      return once(Fs, stack, heap, [a, b], ([x, y]) =>
-        forward(own, olddirfd, x as PathArg, newdirfd, y as PathArg, flags)
+      return checkedPair(
+        Fs,
+        heap,
+        olddirfd,
+        oldpath,
+        newdirfd,
+        newpath,
+        follow,
+        ({ from: a, to: b }) => {
+          if (!a && !b) return own(olddirfd, 0, newdirfd, 0, flags);
+          try {
+            if (
+              a &&
+              b &&
+              Fs.lookupPath &&
+              linkLive(
+                Fs as LiveLinkFs,
+                linkOperand(Fs, olddirfd, a.name),
+                () => linkOperand(Fs, newdirfd, b.name),
+                follow
+              )
+            )
+              return 0;
+          } catch (err) {
+            return -errnoOf(err);
+          }
+          return once(Fs, stack, heap, [a, b], ([x, y]) =>
+            forward(own, olddirfd, x as PathArg, newdirfd, y as PathArg, flags)
+          );
+        },
+        flags
       );
     };
   wrapImport(imports, 'linkat', glue, (own) => linkAt(own));
@@ -1649,7 +1754,7 @@ function tooLarge(Fs: TruncateFs, heap: WebAssembly.Memory, path: number): numbe
     });
     if (Fs.isDir(node.mode)) return -wasiErrno('EISDIR');
     if (!Fs.isFile(node.mode)) return -wasiErrno('EINVAL');
-    const bridge = node.live ? node.mount.opts.bridge : undefined;
+    const bridge = node.live ? liveBridge(node) : undefined;
     if (!bridge) return -wasiErrno('EFBIG');
     const real = liveNodePath(node);
     return withWriteHold(bridge, real, bridge.stat(real), () => -wasiErrno('EFBIG'));
@@ -1698,7 +1803,8 @@ function refusedCreation(
   try {
     const operand = operandPath(Fs, dirfd, name);
     fdOfPath(Fs, operand, '/', create);
-    path = absoluteOf(operand, '/');
+    const dir = Fs.sliccDirectoryAlias?.(operand, '/');
+    path = absoluteOf(dir ? dir.current + dir.suffix : operand, '/');
   } catch (err) {
     return -errnoOf(err);
   }
@@ -1728,27 +1834,77 @@ function renameCreations(
       if (!heap) return -wasiErrno('ENOTSUP');
       const fd = dest === 1 ? AT_FDCWD : (args[dest - 1] as number);
       const sourceFd = source === 0 ? AT_FDCWD : (args[source - 1] as number);
-      const pair = checkedPair(
+      return checkedPair(
         Fs,
         heap,
         sourceFd,
         args[source] as number,
         fd,
         args[dest] as number,
-        'parent'
+        'parent',
+        (pair) =>
+          once(Fs, stack, heap, [pair.from, pair.to], (copies) => {
+            const sent: PathArg[] = [...args];
+            sent[source] = copies[0] as PathArg;
+            sent[dest] = copies[1] as PathArg;
+            return forward(own, ...sent);
+          })
       );
-      if (typeof pair === 'number') return pair;
-      return once(Fs, stack, heap, [pair.from, pair.to], (copies) => {
-        const sent: PathArg[] = [...args];
-        sent[source] = copies[0] as PathArg;
-        sent[dest] = copies[1] as PathArg;
-        return forward(own, ...sent);
-      });
     });
   };
   install('renameat', 1, 3);
   install('renameat2', 1, 3);
   install('rename', 0, 1);
+}
+
+function heldSelf(
+  Fs: ProcessFs,
+  name: keyof KernelImports,
+  fd: number,
+  ptr: number,
+  snap: Snapshot | null,
+  rest: number[],
+  heap: WebAssembly.Memory,
+  lease: import('../realm/live-directory.ts').DirectoryLease
+): number | undefined {
+  const empty = snap?.name === '' && ((rest[1] ?? 0) & AT_EMPTY_PATH) !== 0;
+  if (name === 'utimensat' && (!ptr || empty)) {
+    if (!ptr && Fs.getStream(fd)!.flags & O_PATH) return -EBADF;
+    return heldTimes(heap, rest[0]!, lease);
+  }
+  if (name !== 'newfstatat' || !empty || !Fs.sliccWriteStat || !Fs.fstat) return undefined;
+  try {
+    return Fs.sliccWriteStat(rest[0]!, Fs.fstat(fd));
+  } catch (err) {
+    return -errnoOf(err);
+  }
+}
+
+function heldTimes(
+  memory: WebAssembly.Memory,
+  ptr: number,
+  dir: import('../realm/live-directory.ts').DirectoryLease
+): number {
+  const date = Date.now();
+  const view = new DataView(memory.buffer);
+  const stamp = (p: number) => {
+    if (!ptr) return date;
+    const ns = view.getInt32(p + 8, true);
+    if (ns === UTIME_OMIT) return null;
+    if (ns === UTIME_NOW) return date;
+    if (ns < 0 || ns >= 1e9)
+      throw Object.assign(new Error('invalid nanoseconds'), { code: 'EINVAL' });
+    return Number(view.getBigInt64(p, true)) * 1000 + ns / 1e6;
+  };
+  try {
+    if (ptr && (ptr >>> 0) + 32 > view.byteLength) return -wasiErrno('EFAULT');
+    const a = stamp(ptr >>> 0),
+      m = stamp((ptr >>> 0) + 16);
+    if (a !== null || m !== null) dir.retime(a, m, touching(ptr, memory));
+    return 0;
+  } catch (err) {
+    return -errnoOf(err);
+  }
 }
 
 export function devCreations(
@@ -1762,7 +1918,8 @@ export function devCreations(
     dirfd: number,
     ptr: number,
     made: (ptr: PathArg) => number,
-    create: 'entry' | 'open' | undefined
+    create: 'entry' | 'open' | undefined,
+    directoryOperand = dirfd !== AT_FDCWD
   ): number => {
     const Fs = fs() as (ProcessFs & CreationFs) | undefined;
     const heap = memory();
@@ -1771,10 +1928,62 @@ export function devCreations(
     const snapshot = capturePath(Fs, heap, ptr);
     if (snapshot === null) return made(0);
     if (typeof snapshot === 'number') return snapshot;
-    const refused = refusedCreation(Fs, dirfd, snapshot.name, create);
-    if (refused !== 0) return refused;
-    return once(Fs, stack, heap, [snapshot], ([copy]) => made(copy as PathArg));
+    const target = directoryOperand ? atOperand(Fs, dirfd, snapshot)! : snapshot;
+    return withOperandLengths(Fs, [target], () => {
+      const refused = refusedCreation(Fs, dirfd, target.name, create);
+      if (refused !== 0) return refused;
+      return once(Fs, stack, heap, [target], ([copy]) => made(copy as PathArg));
+    });
   };
+  for (const name of [
+    'unlinkat',
+    'readlinkat',
+    'newfstatat',
+    'utimensat',
+    'fchmodat',
+    'fchmodat2',
+    'fchownat',
+  ] as const)
+    wrapImport(
+      imports,
+      name,
+      glue,
+      (own) =>
+        (fd, path, ...rest) => {
+          const Fs = fs() as (ProcessFs & AccessFs) | undefined;
+          const lease = Fs?.getStream?.(fd)?.sliccDirectory;
+          if (!Fs || !lease) return own(fd, path, ...rest);
+          if (!path && name !== 'utimensat') return own(fd, path, ...rest);
+          const heap = memory();
+          if (!heap) return -wasiErrno('ENOTSUP');
+          const snap = capturePath(Fs, heap, path);
+          if (typeof snap === 'number') return snap;
+          const result = heldSelf(Fs, name, fd, path, snap, rest, heap, lease);
+          if (result !== undefined) return result;
+          const target = atOperand(Fs, fd, snap);
+          return withOperandLengths(Fs, [target], () =>
+            once(Fs, stack, heap, [target], ([p]) => forward(own, fd, p as PathArg, ...rest))
+          );
+        },
+      true
+    );
+  wrapImport(
+    imports,
+    'fchdir',
+    glue,
+    (own) => (fd) => {
+      const Fs = fs();
+      const lease = Fs?.getStream(fd)?.sliccDirectory;
+      if (!lease || !Fs?.sliccFchdir) return own(fd);
+      try {
+        Fs.sliccFchdir(lease.fd);
+        return 0;
+      } catch (err) {
+        return -errnoOf(err);
+      }
+    },
+    true
+  );
   renameCreations(imports, fs, memory, glue, stack);
   wrapImport(
     imports,
@@ -1838,7 +2047,7 @@ export function devCreations(
     'symlinkat',
     glue,
     (own) => (target, dirfd, path) =>
-      creating(dirfd, path, (p) => forward(own, target, dirfd, p), 'entry')
+      creating(dirfd, path, (p) => forward(own, target, dirfd, p), 'entry', true)
   );
 }
 
@@ -1909,7 +2118,7 @@ function kernelChdir(Fs: ChdirFs): void {
   Fs.chdir = (path: string) => {
     const { node } = Fs.lookupPath!(path, { follow: true });
     const directory = Fs.isDir?.(node.mode) === true;
-    const bridge = node.live && directory ? node.mount.opts.bridge : undefined;
+    const bridge = node.live && directory ? liveBridge(node) : undefined;
     try {
       bridge?.access?.(liveNodePath(node), X_ACCESS, 'eaccess', false);
     } catch (err) {

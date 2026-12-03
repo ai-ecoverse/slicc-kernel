@@ -1,16 +1,18 @@
-import { permits, permOf, R_OK, trustedLink, W_OK, walk, X_OK } from '../fs/access.ts';
+import { permits, permOf, present, R_OK, trustedLink, W_OK, walk, X_OK } from '../fs/access.ts';
 import { callerStat } from '../fs/command-stat.ts';
 import { copyByBytes } from '../fs/copy.ts';
 import {
   chmodMode,
+  creatable,
   deny,
   fileWritable,
   type Guard,
   inParent,
   linkable,
   listable,
-  makeIn,
+  mkdirParents,
   need,
+  operationGuard,
   readable,
   realIds,
   removable,
@@ -437,10 +439,23 @@ function validHandle(entry: SyncFsTokenEntry, req: SyncFsRequest): boolean {
   if (access === undefined) return false;
   if (req.op === 'stat' || req.op === 'kept' || (req.op === 'access' && req.arg2 === 'resize'))
     return true;
-  if (req.op === 'hold') return req.mode === 2;
+  if (req.op === 'hold')
+    return req.mode === 2 || ((req.mode === 0 || req.mode === 1) && (access & HOLD_WRITE) !== 0);
   if (CHOWN_OPS.has(req.op)) return access !== 0;
   const need = CONTENT_NEEDS.get(req.op);
   return need !== undefined && (access & need) === need;
+}
+
+async function copyDestination(target: Guard, to: string, exclusive: boolean): Promise<void> {
+  if (exclusive) return inParent(target, 'copy', to, 'exclusive');
+  const refreshed = target.fs.refreshParentMiss?.(parentOf(to)) === true;
+  const walked = await need(target, 'copy', to, 0, { follow: true });
+  const st = await target.fs.stat(walked.path).catch((err: { code?: string }) => {
+    if (err.code !== 'ENOENT') throw err;
+  });
+  if (st?.readonly) throw syncError('EROFS', to);
+  if (st) await writable(target, 'copy', to);
+  else await creatable(target, 'copy', to, refreshed);
 }
 
 async function guard(
@@ -449,7 +464,7 @@ async function guard(
   req: SyncFsRequest,
   cwd: string,
   target: Guard
-): Promise<GuardPaths | 'existing-directory' | undefined> {
+): Promise<GuardPaths | undefined> {
   const { op } = req;
   if (FOLLOWING.has(op) || NOT_FOLLOWING.has(op)) {
     const walked = await need(g, op, path, 0, { follow: FOLLOWING.has(op) });
@@ -463,15 +478,12 @@ async function guard(
       const w = await walkSafe(g, path, true);
       return { path: w };
     }
-    case 'mkdir': {
-      if (await makeIn(g, op, path, !req.exclusive)) return 'existing-directory';
-      return { path: await walkSafe(g, path, false) };
-    }
+    case 'mkdir':
     case 'create':
     case 'mkfifo':
     case 'symlink':
       await inParent(g, op, path, 'exclusive');
-      return { path: await walkSafe(g, path, op !== 'symlink') };
+      return { path: await walkSafe(g, path, op === 'create' && req.exclusive === false) };
     case 'unlink':
     case 'rmdir': {
       await inParent(g, op, path, true);
@@ -493,8 +505,7 @@ async function guard(
     case 'copy': {
       const to = other();
       await readable(g, op, path);
-      if (req.exclusive) await inParent(target, op, to, 'exclusive');
-      else await writable(target, op, to);
+      await copyDestination(target, to, req.exclusive === true);
       return { path: await walkSafe(g, path, true), arg2: await walkSafe(target, to, false) };
     }
     case 'link': {
@@ -708,6 +719,17 @@ const CONTENT = new Set<SyncFsOp>(['write', 'pwrite', 'append', 'truncate']);
 
 const REMOVING = new Set<SyncFsOp>(['unlink', 'rmdir', 'rm', 'rename']);
 
+function exclusiveEntry(req: SyncFsRequest): boolean {
+  return (
+    req.op === 'mkdir' ||
+    req.op === 'mkfifo' ||
+    req.op === 'symlink' ||
+    req.op === 'link' ||
+    (req.op === 'copy' && req.exclusive === true) ||
+    (req.op === 'create' && req.exclusive !== false)
+  );
+}
+
 async function mayChange(
   entry: SyncFsTokenEntry,
   path: string,
@@ -718,17 +740,25 @@ async function mayChange(
   const { mayChange } = entry.fs;
   if (!mayChange) return;
   const { op } = req;
-  const check = async (guard: Guard, at: string, follow: boolean, whole = false) => {
+  const check = async (
+    guard: Guard,
+    at: string,
+    follow: boolean,
+    whole = false,
+    destination = true
+  ) => {
     await searchable(guard, op, at, follow);
+    if (destination && exclusiveEntry(req) && (await present(guard.fs, at, false)))
+      throw syncError('EEXIST', at);
     await mayChange.call(entry.fs, at, follow, whole);
   };
   if (op === 'copy') {
-    return check(target, entry.fs.resolvePath(entry.cwd, req.arg2 ?? ''), false);
+    return check(target, entry.fs.resolvePath(entry.cwd, req.arg2 ?? ''), !req.exclusive);
   }
   if (CONTENT.has(op) && req.handle === undefined) return check(g, path, true);
   if (!CHANGING.has(op)) return;
   const follow = op === 'utimes' || op === 'chmod' || op === 'chown';
-  await check(g, path, follow, REMOVING.has(op));
+  await check(g, path, follow, REMOVING.has(op), op !== 'link');
   if (op === 'rename' || op === 'link') {
     const to = entry.fs.resolvePath(entry.cwd, req.arg2 ?? '');
     await check(target, to, false, op === 'rename');
@@ -740,14 +770,20 @@ async function guarded(
   path: string,
   req: SyncFsRequest
 ): Promise<{ result: SyncFsResult } | { paths?: GuardPaths }> {
-  const g = guardOf(entry);
+  const g = operationGuard(guardOf(entry));
   if (!g) return {};
   if (LOOKS.has(req.op) && (await entry.holdsKept?.(path))) return {};
   try {
     const target = entry.targetStart === g.start ? g : { ...g, start: entry.targetStart };
+    if (req.op === 'mkdir' && !req.exclusive) {
+      const owner = mkdirOptions(entry, req.mode).owner;
+      if (entry.revoked?.(path)) throw syncError('EIO', path);
+      const fs = g.links !== undefined && entry.noLinks ? entry.noLinks : entry.fs;
+      await mkdirParents(g, path, fs, owner);
+      return { result: done };
+    }
     await mayChange(entry, path, req, g, target);
-    const paths = await guard(g, path, req, entry.cwd, target);
-    return paths === 'existing-directory' ? { result: done } : { paths };
+    return { paths: await guard(g, path, req, entry.cwd, target) };
   } catch (err) {
     const refusal = (err as { code?: unknown }).code === 'EACCES';
     const refused = req.op === 'exists' && refusal ? json(false) : toErrno(err);
@@ -969,7 +1005,12 @@ async function bound(entry: SyncFsTokenEntry, path: string, handle: number): Pro
 }
 
 async function keptStat(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<SyncFsResult> {
-  const hidden = entry.keptFor?.(req.handle ?? -1)?.hidden;
+  const handle = req.handle!;
+  if (req.identity) {
+    const path = await keptOr(entry, req.path, handle);
+    return json(statJson(await entry.fs.stat(path)));
+  }
+  const hidden = entry.keptFor?.(handle)?.hidden;
   if (hidden === undefined)
     return { ok: false, errno: 'ENOENT', message: 'the handle keeps no file' };
   return json(statJson(await entry.fs.stat(hidden)));

@@ -25,8 +25,36 @@ static int parent_miss(const char *op) {
   return rv == -EMLINK ? 0 : rv < 0 ? -rv : 4;
 }
 
+static void hard(int src, const char *from, int dst, const char *to) {
+  int rc = raw_linkat(src, from, dst, to, 0);
+  if (rc < 0) errno = -rc;
+  result("linkat", rc);
+}
+
+static int directory_pairs(void) {
+  if (mkdir("left", 0755) || mkdir("right", 0755)) return 1;
+  int file = open("left/source", O_CREAT | O_EXCL | O_WRONLY, 0644);
+  if (file < 0 || write(file, "kept", 4) != 4 || close(file)) return 2;
+  int left = open("left", O_RDONLY | O_DIRECTORY), right = open("right", O_RDONLY | O_DIRECTORY);
+  if (left < 0 || right < 0) return 3;
+  if (rename("left", "original-left") || rename("right", "original-right") ||
+      mkdir("left", 0755) || mkdir("right", 0755) || mkdir("right/symbol", 0755)) return 4;
+  hard(left, "source", right, "hard");
+  result("renameat", renameat(left, "source", right, "renamed"));
+  result("symlinkat", symlinkat("../original-right/hard", right, "symbol"));
+  if (close(left) || close(right)) return 5;
+  if (mkdir("slot", 0755)) return 6;
+  int retired = open("slot", O_RDONLY | O_DIRECTORY);
+  if (retired < 0 || rmdir("slot") || mkdir("slot", 0755) || mkdir("slot/occupied", 0755)) return 7;
+  hard(AT_FDCWD, "original-right/hard", retired, "occupied");
+  result("renameat", renameat(AT_FDCWD, "original-right/hard", retired, "occupied"));
+  result("symlinkat", symlinkat("unused", retired, "occupied"));
+  return close(retired);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "parent-miss")) return parent_miss(argv[2]);
+  if (argc == 2 && !strcmp(argv[1], "directory-pairs")) return directory_pairs();
   if (argc == 2 && strcmp(argv[1], "proc-root") == 0) {
     struct stat st;
     if (stat("/proc/self/root", &st) || !S_ISDIR(st.st_mode)) return 1;

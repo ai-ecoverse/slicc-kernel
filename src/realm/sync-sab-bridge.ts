@@ -69,6 +69,16 @@ export type AtomicsWaitLike = (
 
 const UNCOUNTED_OPS: ReadonlySet<string> = new Set([...SYNC_FS_OPS, 'cwd-check', 'cwd-chdir']);
 
+export function directoryBookkeeping(req: SyncSabRequestBody): boolean {
+  return (
+    (req.op === 'fd-directory-route' ||
+      req.op === 'fd-directory-state' ||
+      req.op === 'fd-close' ||
+      req.op === 'fd-reserve') &&
+    req.directoryLease === true
+  );
+}
+
 let calls = 0;
 
 export function exactBody<T extends object>(
@@ -161,7 +171,7 @@ export function createSyncSabTransport(
       if (deps.memory) publishMemory(sab, deps.memory());
       const { req, transfer } = exactBody(asked, given);
       const id = ++seq;
-      calls += Number(!UNCOUNTED_OPS.has(req.op));
+      calls += Number(!UNCOUNTED_OPS.has(req.op) && !directoryBookkeeping(req));
       let out: Uint8Array | null = null;
       let status = 0;
       let offset = 0;
@@ -252,7 +262,7 @@ function holds(
         reals.set(reply.handle, reply.real);
         return reply.handle;
       }
-      if (handle !== undefined) reals.delete(handle);
+      if (open && handle !== undefined) reals.delete(handle);
       run({ op: 'hold', path, mode, ...(handle !== undefined ? { handle } : {}) }, path);
       return undefined;
     },
@@ -385,7 +395,8 @@ export function createSyncFsSabBridge(
     ...directoryViews(transport, opts, () => bridge),
     pinned: (handle) => io({ handle }),
     kept: (handle) => json({ op: 'kept', path: '/', handle }, '/') === true,
-    keptStat: (handle) => statReply(json({ op: 'stat', path: '/', handle }, '/'), '/'),
+    keptStat: (handle, identity) =>
+      statReply(json({ op: 'stat', path: '/', handle, ...(identity && { identity }) }, '/'), '/'),
     stat: (path) => statReply(json({ op: 'stat', path, ...direct }, path), path),
     lstat: (path, freshParent) =>
       statReply(

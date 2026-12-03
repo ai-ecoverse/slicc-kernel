@@ -1,5 +1,6 @@
 const MALFORMED = new Error('malformed wasm module');
 const decoder = new TextDecoder();
+const strict = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export const CUSTOM = 0;
 export const TYPES = 1;
@@ -82,6 +83,21 @@ export class Section {
     return decoder.decode(this.bytes.subarray(start, this.at));
   }
 
+  utf8(): string {
+    const length = this.u32();
+    const start = this.at;
+    this.skip(length);
+    try {
+      return strict.decode(this.bytes.subarray(start, this.at));
+    } catch {
+      throw MALFORMED;
+    }
+  }
+
+  finish(): void {
+    if (this.at !== this.end) throw MALFORMED;
+  }
+
   rest(): Uint8Array {
     return this.bytes.subarray(this.at, this.end);
   }
@@ -149,6 +165,10 @@ export function* importsOf(at: Section | undefined): Generator<WasmImport> {
 export function memoryImport(at: Section | undefined): WasmImport | undefined {
   for (const entry of importsOf(at)) if (entry.kind === 2) return entry;
   return undefined;
+}
+
+export function malformed(): never {
+  throw MALFORMED;
 }
 
 export function wellFormed<T>(fallback: T, parse: () => T): T {
