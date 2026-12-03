@@ -2,6 +2,7 @@ import type { FileRef } from '../../kernel/fd-table.ts';
 import type { TlsListening } from '../../kernel/net/tls-server.ts';
 import { E } from '../wasi/wasi-abi.ts';
 import { JsCallError, type JsKernel } from './js-kernel.ts';
+import { type AcceptLane, ListenerAccepts } from './js-listener-accepts.ts';
 import type { JsSyncKernel } from './js-sync.ts';
 
 export interface JsAddress {
@@ -482,84 +483,8 @@ async function serveOn(
 
 export const HANDSHAKES_MAX = 64;
 
-function changeOf(waiters: Set<() => void>, signal: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve) => {
-    const done = () => {
-      waiters.delete(done);
-      signal.removeEventListener('abort', done);
-      resolve();
-    };
-    waiters.add(done);
-    signal.addEventListener('abort', done, { once: true });
-  });
-}
-
 function discard(conn: JsConnection): Promise<void> {
   return conn.close().catch(() => undefined);
-}
-
-export function securedAccepts(
-  plain: (signal: AbortSignal) => Promise<JsConnection>,
-  serve: (conn: JsConnection, signal: AbortSignal) => Promise<JsConnection>,
-  stop: AbortSignal,
-  cap: number
-): (signal: AbortSignal) => Promise<JsConnection> {
-  const ready: JsConnection[] = [];
-  const waiters = new Set<() => void>();
-  let failure: unknown;
-  let pumping = false;
-  let inFlight = 0;
-  const wake = () => {
-    for (const w of [...waiters]) w();
-  };
-  const handshake = (conn: JsConnection) => {
-    inFlight++;
-    serve(conn, stop)
-      .then(
-        (secured) => {
-          if (stop.aborted) void discard(secured);
-          else ready.push(secured);
-        },
-        () => discard(conn)
-      )
-      .finally(() => {
-        inFlight--;
-        wake();
-      });
-  };
-  const pump = async () => {
-    for (;;) {
-      try {
-        while (inFlight + ready.length >= cap) {
-          stop.throwIfAborted();
-          await changeOf(waiters, stop);
-        }
-        handshake(await plain(stop));
-      } catch (err) {
-        failure = err;
-        for (const left of ready.splice(0)) void discard(left);
-        wake();
-        return;
-      }
-    }
-  };
-  return async (signal) => {
-    if (!pumping) {
-      pumping = true;
-      void pump();
-    }
-    for (;;) {
-      if (stop.aborted) throw stop.reason;
-      const next = ready.shift();
-      if (next) {
-        wake();
-        return next;
-      }
-      if (failure !== undefined) throw failure;
-      signal.throwIfAborted();
-      await changeOf(waiters, signal);
-    }
-  };
 }
 
 interface ListenerOps {
@@ -581,14 +506,13 @@ function listenerOf(
   ops: ListenerOps,
   ref: FileRef,
   at: JsAddress,
-  mode?: TlsListening,
-  selection?: Selection
+  service?: ListenerService
 ): JsListener {
   const { kernel, io, handles, connection, serve } = ops;
   const { fd, fileId } = ref;
   const stop = new AbortController();
   let closing = false;
-  const secures = mode ? { tls: true } : {};
+  const secures = service ? { tls: true } : {};
   const acceptPlain = async (signal: AbortSignal): Promise<JsConnection> => {
     for (;;) {
       signal.throwIfAborted();
@@ -610,38 +534,42 @@ function listenerOf(
       );
     }
   };
-  const next = mode
-    ? securedAccepts(
-        acceptPlain,
-        (c, s) =>
-          serve(
-            c,
-            { from: fd, fromId: fileId },
-            s,
-            selection?.pick,
-            mode.timeoutMs,
-            selection?.key
-          ),
-        stop.signal,
-        Math.min(mode.backlog, HANDSHAKES_MAX)
-      )
-    : acceptPlain;
+  const lane: AcceptLane = {
+    take: acceptPlain,
+    serve: (conn, signal) =>
+      serve(
+        conn,
+        { from: fd, fromId: fileId },
+        signal,
+        service?.selection?.pick,
+        service?.mode.timeoutMs,
+        service?.selection?.key
+      ),
+    fail: (err) => {
+      if (!stop.signal.aborted) {
+        stop.abort(err);
+        service?.release(lane, err);
+      }
+    },
+  };
+  service?.pool.attach(lane);
   const accept = async (options: { signal?: AbortSignal } = {}): Promise<JsConnection> => {
     const signal = AbortSignal.any([options.signal ?? NEVER, stop.signal]);
     for (;;) {
       signal.throwIfAborted();
-      const conn = await next(signal);
-      if (!mode) return conn;
+      if (!service) return acceptPlain(signal);
+      const conn = await service.pool.next(signal);
       try {
         const live = await kernel.json({
           op: 'sock-validate-accept',
           socket: handles.get(conn),
           listener: ref,
         });
+        service.pool.finish(conn);
         if (live === true) return conn;
       } catch (err) {
-        stop.abort(err);
-        await discard(conn);
+        lane.fail(err);
+        service.pool.finish(conn, true);
         throw err;
       }
       await discard(conn);
@@ -653,7 +581,7 @@ function listenerOf(
     accept,
     async close() {
       closing = true;
-      stop.abort(new JsCallError('EBADF', 'listener closed'));
+      lane.fail(new JsCallError('EBADF', 'listener closed'));
       await io.close(ref);
     },
     async *[Symbol.asyncIterator]() {
@@ -728,19 +656,45 @@ interface Selection {
   pick: JsTlsSelect;
 }
 
+interface ListenerService {
+  pool: ListenerAccepts;
+  selection?: Selection;
+  mode: TlsListening;
+  release(lane: AcceptLane, reason: unknown): void;
+}
+
 function listeners(ops: ListenerOps) {
+  const pools = new Map<number, ListenerAccepts>();
   const selections = new Map<number, Selection>();
   return (
     ref: FileRef,
     at: JsAddress,
-    mode?: TlsListening & { selector?: string },
+    mode?: TlsListening & { selector?: string; liveSelectors?: number[] },
     pick?: JsTlsSelect
   ) => {
-    if (pick && mode?.selector) selections.set(ref.fileId, { key: mode.selector, pick });
+    if (pick && mode?.selector) {
+      const live = new Set(mode.liveSelectors);
+      for (const id of selections.keys()) if (!live.has(id)) selections.delete(id);
+      selections.set(ref.fileId, { key: mode.selector, pick });
+    }
     const selection = mode?.select ? selections.get(ref.fileId) : undefined;
     if (mode?.select && !selection)
       throw new JsCallError('EINVAL', 'adopt', 'selection belongs to the creating TLS listener');
-    return listenerOf(ops, ref, at, mode, selection);
+    if (!mode) return listenerOf(ops, ref, at);
+    let pool = pools.get(ref.fileId);
+    if (!pool) {
+      pool = new ListenerAccepts(Math.min(mode.backlog, HANDSHAKES_MAX));
+      pools.set(ref.fileId, pool);
+    }
+    const shared = pool;
+    return listenerOf(ops, ref, at, {
+      pool,
+      mode,
+      selection,
+      release(lane, reason) {
+        if (shared.detach(lane, reason)) pools.delete(ref.fileId);
+      },
+    });
   };
 }
 

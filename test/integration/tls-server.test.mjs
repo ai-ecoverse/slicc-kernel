@@ -990,6 +990,49 @@ test('a TLS listener whose backlog is NaN or negative takes the default backlog,
   }
 });
 
+test(
+  'TLS listener aliases deliver each completed handshake once, even when the first wrapper is idle',
+  TIMEOUT,
+  async (t) => {
+    const kernel = await createNodeKernel({ users: 'off' });
+    t.after(() => kernel.terminate());
+    await install(kernel, 'wasm-tls-engine');
+    await kernel.writeFile('/node_modules/tlsd/package.json', PACKAGE);
+    await kernel.writeFile(
+      '/node_modules/tlsd/bin/tlsadopt.mjs',
+      `export default async function main(ctx) {
+    const own = JSON.parse(ctx.argv[1]);
+    let calls = 0;
+    const original = await ctx.net.listen({backlog:1, tls:{...own, select:()=>{calls++; return {};}}});
+    const alias = await ctx.net.adopt(original.fd);
+    const dial = () => ctx.net.connect({port:original.port, host:'127.0.0.1', tls:{ca:own.cert, servername:'localhost'}});
+    const consume = async (from, client, n) => {
+      const accepted = await from.accept({signal:AbortSignal.timeout(5000)});
+      const writer=client.writable.getWriter();
+      await writer.write(Uint8Array.of(n));
+      const read=await accepted.readable.getReader().read();
+      await accepted.close();
+      await client.close();
+      return [accepted.tls.protocol, read.value[0]];
+    };
+    const first = await Promise.all([dial(), original.accept({signal:AbortSignal.timeout(5000)})]);
+    await first[1].close(); await first[0].close();
+    const queued=await dial();
+    const two=await consume(alias,queued,2);
+    await original.close();
+    await ctx.write(1, JSON.stringify([two,calls]));
+  }`
+    );
+    const { cert, key } = selfSigned('localhost');
+    const r = await kernel.run(['tlsadopt', JSON.stringify({ cert, key })], { cwd: '/' });
+    assert.equal(r.status, 0, r.stderr);
+    const [two, calls] = JSON.parse(r.stdout);
+    assert.match(two[0], /^TLSv1\.[23]$/);
+    assert.equal(two[1], 2);
+    assert.equal(calls, 2);
+  }
+);
+
 async function reuseFixture(t) {
   const kernel = await createNodeKernel({ users: 'off' });
   t.after(() => kernel.terminate());

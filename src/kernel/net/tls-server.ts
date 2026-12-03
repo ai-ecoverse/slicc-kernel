@@ -1,12 +1,13 @@
 import {
   type FdTable,
   type FileRef,
+  fileIdOf,
   fileRef,
   KernelError,
   type KernelFile,
   OpenFile,
 } from '../fd-table.ts';
-import type { KernelSocket, PeerCred } from '../socket.ts';
+import { KernelSocket, type PeerCred } from '../socket.ts';
 import type { TlsCipher } from './tls-ciphers.ts';
 import {
   type ServerChoice,
@@ -217,6 +218,16 @@ function checkSelector(server: Server | undefined, owner: FdTable, key: string |
     throw new KernelError('EINVAL', 'selection belongs to the creating TLS listener');
 }
 
+function liveSelectors(fds: FdTable): number[] {
+  const live = new Set<number>();
+  for (const fd of fds.numbers()) {
+    const file = fds.get(fd).file;
+    if (file instanceof KernelSocket && selectors.get(file.serving as Server)?.owner === fds)
+      live.add(fileIdOf(file));
+  }
+  return [...live];
+}
+
 export async function listenSecure(
   proc: SecureProcess & { fds: FdTable },
   socket: KernelSocket,
@@ -232,7 +243,10 @@ export async function listenSecure(
   });
   const listening = tlsListening(socket);
   if (!listening) throw new KernelError('EBADF');
-  return { ...listening, ...(key ? { selector: key } : {}) };
+  return {
+    ...listening,
+    ...(key ? { selector: key, liveSelectors: liveSelectors(proc.fds) } : {}),
+  };
 }
 
 export interface TlsListening {
