@@ -2725,12 +2725,14 @@ export class WasmProcess {
   }
 
   private async directoryState(fd: number, full?: true) {
-    const held = directories.get(this.fds.get(fd));
+    const open = this.fds.get(fd);
+    const held = directories.get(open);
     if (!held) return null;
     const st = await held.stat();
     return {
       path: held.meta.dir,
       id: held.id,
+      ...(full && open.file.pathOnly && { pathOnly: true }),
       ...(full && { stat: statJson(st) }),
       ...(held.meta.detached && { detached: statJson(st) }),
     };

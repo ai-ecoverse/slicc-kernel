@@ -1,9 +1,13 @@
 import { type DetachedInode, detachedInode } from '../fs/detached-inode.ts';
 import type { InheritedSlot } from '../kernel/children.ts';
 import type { DeviceAccess, DeviceMeta, KernelDevice } from '../kernel/fd-table.ts';
-import type { ForkStream, KernelStreamEntry } from '../kernel/protocol.ts';
+import type { ForkDirectoryStream, ForkStream, KernelStreamEntry } from '../kernel/protocol.ts';
+import { inheritedDirectory } from '../realm/live-vfs-fs.ts';
+import type { SyncFsBridgeStat } from '../realm/sync-fs-wire.ts';
+import type { SyncSabTransport } from '../realm/sync-sab-bridge.ts';
 import type { KernelStreams, ProcessFs, ProcessStream, ProcessSys } from './kernel-streams.ts';
 import { closesOnExec, O_CLOEXEC, setCloseOnExec } from './process-fds.ts';
+import { wasiErrno } from './wasi-errno.ts';
 
 const O_RDWR = 0o2;
 const O_ACCMODE = 0o3;
@@ -118,11 +122,27 @@ export function describeForFork(
 ): ForkStream[] {
   const promote = vfsPromoter(Fs, sys, streams, livePath);
   const out: ForkStream[] = [];
+  const descriptions = new Map<object, number>();
   for (const stream of Fs.streams) {
     if (!stream) continue;
+    if (stream.sliccDirectory) {
+      const description = descriptions.get(stream.shared) ?? stream.fd;
+      descriptions.set(stream.shared, description);
+      out.push({
+        fd: stream.fd,
+        directory: stream.sliccDirectory.fd,
+        description,
+        flags: stream.flags,
+        position: stream.position,
+        ...(closesOnExec(stream) && { cloexec: true }),
+      });
+      continue;
+    }
     promote(stream);
     if (stream.sliccKernelFd !== undefined) {
       out.push(kernelEntry(stream, stream.sliccKernelFd));
+    } else if (Fs.isDir(stream.node.mode)) {
+      throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
     } else if (stream.path) {
       const flags = stream.flags | (closesOnExec(stream) ? O_CLOEXEC : 0);
       out.push({ fd: stream.fd, path: stream.path, flags });
@@ -269,13 +289,73 @@ export function placeKernelStream(
   return stream;
 }
 
+function restoreDirectory(
+  Fs: ProcessFs,
+  transport: SyncSabTransport,
+  entry: ForkDirectoryStream
+): ProcessStream {
+  const result = transport.call(
+    { op: 'fd-directory-state', fd: entry.directory, full: true, directoryLease: true },
+    Infinity,
+    'inherit directory'
+  );
+  if (!result.ok || result.kind !== 'json' || !result.json)
+    throw new Fs.ErrnoError(wasiErrno(result.ok ? 'EBADF' : result.errno));
+  const state = result.json as { path: string; stat: SyncFsBridgeStat; pathOnly?: true };
+  if (Boolean(entry.flags & O_PATH) !== Boolean(state.pathOnly))
+    throw new Fs.ErrnoError(wasiErrno('EBADF'));
+  return Fs.createStream(
+    {
+      ...inheritedDirectory(Fs, entry.directory, state.path, state.stat, !!state.pathOnly),
+      seekable: true,
+      flags: entry.flags,
+      position: entry.position,
+      ungotten: [],
+      error: false,
+    },
+    entry.fd
+  );
+}
+
+function placeDirectory(
+  Fs: ProcessFs,
+  transport: SyncSabTransport,
+  entry: ForkDirectoryStream,
+  directories: Map<number, ProcessStream>
+): void {
+  const previous = directories.get(entry.directory);
+  const first = entry.description === entry.fd ? undefined : Fs.getStream(entry.description);
+  if (previous && Boolean(entry.flags & O_PATH) !== previous.sliccDirectory?.pathOnly)
+    throw new Fs.ErrnoError(wasiErrno('EBADF'));
+  if (
+    entry.description !== entry.fd &&
+    (!first || !previous || first.sliccDirectory !== previous.sliccDirectory)
+  )
+    throw new Fs.ErrnoError(wasiErrno('EBADF'));
+  const placed = previous
+    ? Fs.dupStream(previous, entry.fd)
+    : restoreDirectory(Fs, transport, entry);
+  if (previous) placed.shared = first?.shared ?? { ...placed.shared };
+  placed.path = `/proc/self/fd/${entry.fd}`;
+  placed.flags = entry.flags;
+  placed.position = entry.position;
+  directories.set(entry.directory, placed);
+  setCloseOnExec(placed, entry.cloexec === true);
+}
+
 export function restoreForkedStreams(
   Fs: ProcessFs,
   streams: KernelStreams,
-  table: readonly ForkStream[]
+  table: readonly ForkStream[],
+  transport: SyncSabTransport
 ): void {
   for (const stream of Fs.streams) if (stream) Fs.closeStream(stream.fd);
+  const directories = new Map<number, ProcessStream>();
   for (const entry of table) {
+    if ('directory' in entry) {
+      placeDirectory(Fs, transport, entry, directories);
+      continue;
+    }
     try {
       if ('kernel' in entry) {
         placeKernelStream(Fs, streams, entry);

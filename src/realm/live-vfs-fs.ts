@@ -209,7 +209,8 @@ export interface LiveFsApi {
     st: SyncFsBridgeStat,
     bridge: SyncFsPosixBridge,
     from?: DirectoryRoute,
-    pathOnly?: boolean
+    pathOnly?: boolean,
+    inherited?: number
   ): DirectoryLease | undefined;
   sliccDirectoryAlias?(path: string, cwd: string, followBare?: boolean): DirectoryAlias | undefined;
   sliccOpenFifo?(stream: LiveFsStream, path: string): void;
@@ -1473,6 +1474,33 @@ function trackOpenFlags(Fs: LiveFsApi): void {
   };
 }
 
+function heldDirectoryOps(node: LiveFsNode, dir: DirectoryLease): LiveStreamOps {
+  return {
+    ...node.stream_ops,
+    getattr: () => {
+      const st = dir.stat();
+      const owned = liveBridge(node).owners === true;
+      return { ...attributes(node, st, owned, 4096), mode: modeFromStat(st, owned) };
+    },
+  };
+}
+
+export function inheritedDirectory(
+  fs: LiveMountFsApi,
+  kernel: number,
+  path: string,
+  stat: SyncFsBridgeStat,
+  pathOnly: boolean
+) {
+  const mount = fs.filesystems.SLICC_LIVE_FS?.mounts.values().next().value;
+  if (!mount || !stat.isDirectory) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
+  const dir = fs.sliccDirectoryHold?.(path, stat, mount.opts.bridge, undefined, pathOnly, kernel);
+  if (!dir) throw new fs.ErrnoError(wasiErrno('EBADF'));
+  const node = dir.view(mount.root, path);
+  node.mode = modeFromStat(stat, mount.opts.bridge.owners === true);
+  return { node, stream_ops: heldDirectoryOps(node, dir), sliccDirectory: dir };
+}
+
 function directoryStreams(h: LiveHelpers, raw: LiveStreamOps): LiveStreamOps {
   return {
     ...raw,
@@ -1497,17 +1525,7 @@ function directoryStreams(h: LiveHelpers, raw: LiveStreamOps): LiveStreamOps {
           );
           if (lease) s.sliccDirectory = lease;
         }
-        if (s.sliccDirectory) {
-          const dir = s.sliccDirectory;
-          s.stream_ops = {
-            ...s.node.stream_ops,
-            getattr: () => {
-              const st = dir.stat();
-              const owned = h.bridgeOf(s.node).owners === true;
-              return { ...attributes(s.node, st, owned, 4096), mode: modeFromStat(st, owned) };
-            },
-          };
-        }
+        if (s.sliccDirectory) s.stream_ops = heldDirectoryOps(s.node, s.sliccDirectory);
         if (enclosing && enclosing !== s.sliccDirectory) {
           enclosing.retain();
           s.sliccEnclosing = enclosing;

@@ -31,7 +31,7 @@ interface Anchor {
   bridge: SyncFsPosixBridge;
   lease: DirectoryLease;
   nodes: Set<LiveFsNode>;
-  source: LiveFsNode;
+  source?: LiveFsNode;
 }
 
 const anchors = new WeakMap<LiveFsNode, Anchor>();
@@ -59,7 +59,7 @@ function moveView(a: Anchor, path: string): void {
 
 export function namedSource(node: LiveFsNode): LiveFsNode | undefined {
   const a = anchors.get(node);
-  if (!a || anchor(a.source) || liveNodePath(a.source) !== a.route.root) return undefined;
+  if (!a?.source || anchor(a.source) || liveNodePath(a.source) !== a.route.root) return undefined;
   const st = a.source.live.stat;
   return st && a.route.id === `${st.dev ?? 0}:${st.ino}` ? a.source : undefined;
 }
@@ -158,19 +158,22 @@ export function directoryAliases(
   };
   const getPath = fs.getPath?.bind(fs);
   if (getPath) fs.getPath = (node) => (anchor(node) ? liveNodePath(node) : getPath(node));
-  fs.sliccDirectoryHold = (path, st, bridge, from, pathOnly = true) => {
+  fs.sliccDirectoryHold = (path, st, bridge, from, pathOnly = true, inherited) => {
     const base = bridge.unscoped?.() ?? bridge;
     const scope = base.fromDirectory;
-    if (!scope || st.ino === undefined || !heldDirectoryPath(path)) return undefined;
+    if (!scope || st.ino === undefined || (inherited === undefined && !heldDirectoryPath(path)))
+      return undefined;
     const id = `${st.dev ?? 0}:${st.ino}`;
     const parent = directoryBasis(from, path);
-    const fd = call({
-      op: 'fd-reserve',
-      directoryLease: true,
-      ...(parent && { parent }),
-      meta: { dir: path, ...(pathOnly && { pathOnly: true }) },
-      directoryId: id,
-    }) as number;
+    const fd =
+      inherited ??
+      (call({
+        op: 'fd-reserve',
+        directoryLease: true,
+        ...(parent && { parent }),
+        meta: { dir: path, ...(pathOnly && { pathOnly: true }) },
+        directoryId: id,
+      }) as number);
     let refs = 1,
       root: LiveFsNode | undefined;
     const readStat = stableRead(
@@ -238,7 +241,7 @@ export function directoryAliases(
           route,
           bridge: scope.call(base, route),
           lease,
-          source,
+          ...(inherited === undefined && { source }),
           nodes: new Set(),
         });
         active.set(node.mount, (active.get(node.mount) ?? 0) + 1);

@@ -310,6 +310,7 @@ export interface ProcessStream {
 export interface ProcessFs extends EmscriptenFsForHook {
   sliccPid?: number;
   streams: (ProcessStream | null | undefined)[];
+  createStream(stream: object, fd?: number): ProcessStream;
   getStream(fd: number): ProcessStream | null;
   open(path: string, flags: number, mode?: number): ProcessStream;
   dupStream(stream: ProcessStream, fd: number): ProcessStream;

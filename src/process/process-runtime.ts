@@ -999,7 +999,7 @@ export async function runWasmProcess(
   useMounts(running.FS, { ...init.env, HOSTNAME: initHostname(init) }, true);
   useZeroDevices(running.FS);
   useProcfs(running.FS as unknown as ProcFs, sys, id.pid, undefined, rootWalk);
-  if (init.fork) restoreForkedStreams(running.FS, streams, init.fork.streams ?? []);
+  if (init.fork) restoreForkedStreams(running.FS, streams, init.fork.streams ?? [], transport);
   else {
     wireKernelStdio(running.FS, streams, sys);
     for (const entry of init.fds ?? []) wireKernelFd(running.FS, streams, entry);

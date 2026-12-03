@@ -300,6 +300,37 @@ for (const blocking of ['sync', 'async']) {
   });
 }
 
+for (const user of ['root', 'cone']) {
+  for (const removed of [false, true]) {
+    test(
+      `a forked glue shell inherits the open directory object after ${removed ? 'removal' : 'rename'} (${user}, #2360)`,
+      TIMEOUT,
+      async (t) => {
+        const kernel = await createNodeKernel({ emscripten: 'glue', users: 'enforce' });
+        t.after(() => kernel.terminate());
+        await kernel.users.add({ name: 'cone' });
+        for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+        const script = [
+          'set -e',
+          'mkdir original',
+          'exec 8<original 9<&8',
+          removed ? 'rmdir original' : 'mv original renamed',
+          removed
+            ? 'test -d /dev/fd/8 && test -d /dev/fd/9 || exit 31'
+            : 'test /dev/fd/8 -ef renamed && test /dev/fd/9 -ef renamed || exit 31',
+          'printf "parent\\n"',
+          removed
+            ? '(exec 8<&-; test -d /dev/fd/9; test ! -e /dev/fd/9/absent; printf "inherited\\n")'
+            : '(exec 8<&-; test /dev/fd/9 -ef renamed; printf "inherited\\n")',
+          'test -d /dev/fd/8',
+        ].join('\n');
+        const r = await kernel.run(['bash', '-c', script], { user, cwd: '/tmp' });
+        assert.deepEqual(r, { status: 0, stdout: 'parent\ninherited\n', stderr: '' });
+      }
+    );
+  }
+}
+
 test(
   'a forked glue shell can physically cd to the parent of its removed cwd (#2196)',
   TIMEOUT,
