@@ -94,7 +94,7 @@ asyncApi(FileSystemFileHandle.prototype, 'file', [
   'createWritable',
   'createSyncAccessHandle',
 ]);
-asyncApi(FileSystemHandle.prototype, 'handle', ['move', 'remove']);
+asyncApi(FileSystemHandle.prototype, 'handle', ['move', 'remove', 'getUniqueId']);
 
 const control = new Channel('second-tab-count');
 control.addEventListener('message', ({ data }) => {

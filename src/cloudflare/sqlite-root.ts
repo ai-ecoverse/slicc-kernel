@@ -857,6 +857,23 @@ class SqliteDirectoryHandle extends SqliteHandle {
     return id === undefined ? undefined : new SqliteFileHandle(this.files, id, name);
   }
 
+  async discardEmptyClaim(name: string, claim: Handle): Promise<void> {
+    this.present();
+    valid(name);
+    const files = this.files;
+    files.store.batch(() => {
+      const found = files.child(this.id, name);
+      if (
+        !found ||
+        claim.files !== files ||
+        claim.id !== found.id ||
+        (found.dir ? files.hasChildren(found.id) : found.size !== 0)
+      )
+        return;
+      files.removeTree(found.id);
+    });
+  }
+
   async createExclusiveChild(name: string, kind: Handle['kind']): Promise<Handle | undefined> {
     valid(name);
     return this.files.store.batch(() => {
