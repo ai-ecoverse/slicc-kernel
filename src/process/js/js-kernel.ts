@@ -50,6 +50,15 @@ const DETAILED: ReadonlySet<string> = new Set([
   'sock-tls-select',
 ]);
 
+export function prctlRequest(
+  option: number,
+  arg?: number
+): Extract<WasmSyscall, { op: 'proc-prctl' }> {
+  if (!Number.isInteger(option) || (arg !== undefined && !Number.isInteger(arg)))
+    throw new JsCallError('EINVAL', 'prctl');
+  return { op: 'proc-prctl', option, ...(arg !== undefined && { arg }) };
+}
+
 export function umaskRequest(mask: unknown): { op: 'proc-umask'; mask?: number } {
   if (mask === undefined) return { op: 'proc-umask' };
   if (!Number.isInteger(mask) || (mask as number) < 0 || (mask as number) > 0o777) {

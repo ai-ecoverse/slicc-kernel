@@ -49,6 +49,22 @@ test('an exec planner without a caller pid checks a proc root against its actual
   await assert.rejects(l.execFile(path, '/', guard(cred)), { code: 'EACCES' });
 });
 
+test('exec planning uses the target credentials of a sudo grant, not the visible caller entry (#2276)', async (t) => {
+  const { l } = setup(t, 'enforce');
+  const id = await l.heldRoot();
+  const caller = userCred(23, 24);
+  const target = { pid: 82, tid: 82, cred: ROOT, root: { id }, dumpable: false };
+  let processCred = caller;
+  t.mock.method(l, 'list', () => [{ ...target, pid: 81, tid: 81, cred: processCred }, target]);
+  const exec = (as, pid = 82) =>
+    l.execFile(`/proc/${pid}/root/tool.wasm`, '/', l.execGuard(as, 81), 81);
+  assert.equal((await exec(ROOT)).file, '/tool.wasm');
+  assert.equal((await exec(caller, 81)).file, '/tool.wasm');
+  processCred = ROOT;
+  await assert.rejects(exec(caller), { code: 'EACCES' });
+  await assert.rejects(exec(caller, 81), { code: 'EACCES' });
+});
+
 test('loss and re-grant of the same FSA folder preserve device and directory identity', async (t) => {
   const { l } = setup(t);
   const { source } = await l.mount({ type: 'fsa', source: 'drive', target: '/' });

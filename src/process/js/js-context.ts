@@ -61,6 +61,7 @@ import {
   JsCallError,
   type JsKernel,
   modeOf,
+  prctlRequest,
   timesOf,
   umaskRequest,
 } from './js-kernel.ts';
@@ -235,6 +236,7 @@ export interface JsProgramContext {
   visudo(call?: JsVisudoCall): Promise<JsVisudoAnswer>;
   crontab(call: JsCrontabCall): Promise<JsCrontabAnswer>;
   umask(mask?: number): Promise<number>;
+  prctl(option: number, arg?: number): Promise<number>;
   net: JsNet;
   websocket(url: string | URL, options?: JsWebSocketOptions): Promise<JsWebSocket>;
   tty: JsTty;
@@ -960,6 +962,7 @@ export function createContext(o: ContextOptions): CreatedContext {
     kill: killer({ self: o.pid, kernel, syncKernel, lane, writes, modes: terminal.modes }),
     cred: () => syncKernel.json({ op: 'proc-cred' }) as JsCred,
     umask: (mask) => syncKernel.json(umaskRequest(mask)) as number,
+    prctl: (option, arg) => syncKernel.json(prctlRequest(option, arg)) as number,
     setcred: setcredOn(syncKernel),
     ...realmOps(o),
   };
@@ -1008,6 +1011,7 @@ export function createContext(o: ContextOptions): CreatedContext {
     sync,
     fetch: fetchOp(kernel),
     umask: async (mask) => (await kernel.json(umaskRequest(mask))) as number,
+    prctl: async (option, arg) => (await kernel.json(prctlRequest(option, arg))) as number,
     ...policyOps(kernel, o),
     ...children,
     net,
