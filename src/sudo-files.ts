@@ -11,6 +11,7 @@ export interface SudoFiles {
   chainSha256?: string;
   scripts?: string[];
   writableEnvPath?: true;
+  writableSearchPaths?: string[];
 }
 
 interface Read {
@@ -31,6 +32,7 @@ interface FileAccess {
   real(path: string): Promise<string>;
   trusted(path: string): Promise<boolean>;
   trustedEnvPath(path: string, tempDir: boolean): Promise<boolean>;
+  directory(path: string): Promise<boolean>;
   read(path: string): Promise<Uint8Array>;
 }
 
@@ -42,6 +44,7 @@ export class SudoReads {
   private readonly texts = new Map<string, Promise<TextRead>>();
   private readonly relevant = new Set<string>();
   private readonly envPaths = new Map<string, boolean>();
+  private readonly searches = new Set<string>();
   private readonly verified = new Set<string>();
   readonly interpreters: string[][] = [];
   chainSha256?: string;
@@ -68,13 +71,19 @@ export class SudoReads {
   resetSelection(): void {
     this.relevant.clear();
     this.envPaths.clear();
+    this.searches.clear();
     this.uncertainEnv = false;
     this.interpreters.length = 0;
     delete this.chainSha256;
     this.operandsFromEnd.clear();
   }
 
-  include(paths: readonly string[] | undefined, envPaths?: ReadonlyMap<string, boolean>): void {
+  include(
+    paths: readonly string[] | undefined,
+    envPaths?: ReadonlyMap<string, boolean>,
+    search?: ReadonlySet<string>
+  ): void {
+    for (const path of search ?? []) this.searches.add(path);
     for (const [path, tempDir] of envPaths ?? [])
       this.envPaths.set(path, tempDir && this.envPaths.get(path) !== false);
     for (const path of paths ?? []) if (this.verified.has(path)) this.relevant.add(path);
@@ -188,17 +197,27 @@ export class SudoReads {
       ...(scripts.length ? { scripts } : {}),
       ...(this.chainSha256 ? { chainSha256: this.chainSha256 } : {}),
     };
-    for (const [path, tempDir] of this.envPaths) {
-      if (!(await this.access.trustedEnvPath(path, tempDir))) {
-        binding.writableEnvPath = true;
-        break;
-      }
-    }
+    await this.bindEnv(binding);
     if (!Object.keys(routes).some((path) => path !== routes[path])) return binding;
     const pairs = Object.keys(routes)
       .sort()
       .map((path) => [path, routes[path]]);
     const routeSha256 = await sha256(new TextEncoder().encode(JSON.stringify(pairs)));
     return { ...binding, routeSha256 };
+  }
+
+  private async bindEnv(binding: SudoFiles): Promise<void> {
+    const dirs: string[] = [];
+    for (const [path, tempDir] of this.envPaths) {
+      if (await this.access.trustedEnvPath(path, tempDir)) continue;
+      binding.writableEnvPath = true;
+      if (this.searches.has(path) || (await this.access.directory(path))) dirs.push(path);
+    }
+    if (!dirs.length && !this.uncertainEnv) return;
+    binding.writableSearchPaths = dirs.sort();
+    if (binding.chainSha256 && dirs.length)
+      binding.chainSha256 = await sha256(
+        new TextEncoder().encode(JSON.stringify([binding.chainSha256, dirs]))
+      );
   }
 }

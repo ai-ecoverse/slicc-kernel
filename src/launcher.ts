@@ -2243,7 +2243,7 @@ export class Launcher {
         (path) => fs.exists(path),
         plan.target.unset
       );
-      reads.include(undefined, defaults.paths);
+      reads.include(undefined, defaults.paths, defaults.search);
       reads.uncertainEnv ||= defaults.uncertain;
       plan.defaults = defaults.env;
       target = { ...plan.target, env: defaults.proof };
@@ -3253,7 +3253,10 @@ export class Launcher {
     req: Omit<StartRequest, 'program' | 'argv0' | 'args'>,
     seen: Record<string, string>
   ): Promise<LoadedProgram> {
-    const env = { ...(asked.defaults ?? expandDefaults(asked.target.env, seen)), ...req.env };
+    const env = {
+      ...(asked.defaults ?? expandDefaults(asked.target.env, seen, req.env, asked.target.unset)),
+      ...req.env,
+    };
     for (const key of asked.target.unset ?? []) delete env[key];
     delete env[TICKET_ENV];
     const own = env.HOSTNAME;
