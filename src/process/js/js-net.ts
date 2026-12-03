@@ -542,10 +542,11 @@ function listenerOf(
 ): JsListener {
   const { kernel, io, connection, serve } = ops;
   const stop = new AbortController();
+  const secures = handshakes > 0 ? { tls: true } : {};
   const acceptPlain = async (signal: AbortSignal): Promise<JsConnection> => {
     for (;;) {
       signal.throwIfAborted();
-      const r = await kernel.raw({ op: 'sock-accept', fd, nonblock: true });
+      const r = await kernel.raw({ op: 'sock-accept', fd, nonblock: true, ...secures });
       if (r.ok) return connection(((r.kind === 'json' ? r.json : {}) as { fd: number }).fd);
       if (r.errno !== 'EAGAIN') throw new JsCallError(r.errno, 'accept');
       await kernel.blocking({ op: 'fd-select', read: [fd], write: [], timeoutMs: -1 }, signal);

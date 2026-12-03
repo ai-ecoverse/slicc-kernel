@@ -162,8 +162,16 @@ export class KernelSocket implements KernelFile {
     if (!this.link || this.state !== 'connected') throw new KernelError('ENOTCONN');
     return this.link;
   }
+  private plain(): Link {
+    if (this.tlsFrom)
+      throw new KernelError(
+        'EPROTO',
+        "a tls listener's connection carries data only after its handshake"
+      );
+    return this.connection();
+  }
   async read(max: number, signal?: AbortSignal): Promise<Uint8Array> {
-    const { rx } = this.connection();
+    const { rx } = this.plain();
     this.drained(rx);
     if (this.readShut || max <= 0) return new Uint8Array(0);
     const bytes = await pipeCall(() => rx.read(max, signal));
@@ -172,7 +180,7 @@ export class KernelSocket implements KernelFile {
     return bytes;
   }
   async peek(max: number, signal?: AbortSignal): Promise<Uint8Array> {
-    const { rx } = this.connection();
+    const { rx } = this.plain();
     this.drained(rx);
     if (this.readShut || max <= 0) return new Uint8Array(0);
     const bytes = await pipeCall(() => rx.peek(max, signal));
@@ -219,7 +227,7 @@ export class KernelSocket implements KernelFile {
     return this.served || this.tlsDial || this.serving !== undefined || !!this.switch?.upgraded;
   }
   async write(bytes: Uint8Array, signal?: AbortSignal): Promise<number> {
-    const { tx } = this.connection();
+    const { tx } = this.plain();
     if (this.refused) throw this.refused;
     if (this.writeShut) throw new KernelError('EPIPE');
     if (this.reset?.code === 'EPROTO') throw this.reset;
@@ -384,6 +392,7 @@ export class KernelSocket implements KernelFile {
     return this.dial(addr, route, secure);
   }
   serving: { release(): void } | undefined;
+  tlsFrom: { release(): void } | undefined;
   pending: (() => void) | undefined;
   private served = false;
   private tlsDial = false;
@@ -450,6 +459,7 @@ export class KernelSocket implements KernelFile {
       this.changes.wake();
     });
     this.link = { ...plain, ...(raw.peer ? { peer: raw.peer } : {}) };
+    this.tlsFrom = undefined;
     this.changes.wake();
     return made.info;
   }

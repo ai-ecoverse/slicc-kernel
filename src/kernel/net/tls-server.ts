@@ -259,6 +259,11 @@ export async function serveSecure(
 ): Promise<ServedSession | { select: ServerOffer }> {
   const shared = req.listener?.serving as Server | undefined;
   if (req.listener && !shared) throw new KernelError('EINVAL', 'the listener has no tls');
+  if (socket.tlsFrom && socket.tlsFrom !== shared)
+    throw new KernelError(
+      'EINVAL',
+      "a tls listener's connection is secured only with that listener's tls"
+    );
   const server = shared ?? (await serverOf(proc, req));
   const { engine, leaf, alpn, store, flags } = server;
   const limit = handshakeSignal(proc, server.timeoutMs);

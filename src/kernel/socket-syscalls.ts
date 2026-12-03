@@ -49,6 +49,7 @@ export type SocketSyscall =
       op: 'sock-accept';
       fd: number;
       nonblock: boolean;
+      tls?: boolean;
     }
   | {
       op: 'sock-connect';
@@ -247,7 +248,7 @@ export async function socketSyscall(
       socketAt(fds, req.fd).listen(req.backlog, proc.cred?.());
       return ok();
     case 'sock-accept':
-      return ok(await accept(proc, req.fd, req.nonblock));
+      return ok(await accept(proc, req.fd, req.nonblock, req.tls === true));
     case 'sock-connect':
       return connect(req, proc);
     case 'sock-shutdown':
@@ -410,14 +411,21 @@ function unnamed(domain: SocketDomain): SockAddr {
 async function accept(
   proc: SocketProcess,
   fd: number,
-  nonblock: boolean
+  nonblock: boolean,
+  secures: boolean
 ): Promise<{
   fd: number;
   peer: SockAddr | undefined;
 }> {
   const listener = socketAt(proc.fds, fd);
+  if (listener.serving && !secures)
+    throw new KernelError(
+      'EOPNOTSUPP',
+      "accept: a tls listener's connections go only to an accept that secures them"
+    );
   const waits = !nonblock && !pollFile(listener).readable;
   const socket = await listener.accept(waits ? proc.blocking() : undefined, nonblock);
+  socket.tlsFrom = listener.serving;
   return { fd: proc.fds.install(new OpenFile(socket), 3), peer: socket.peer };
 }
 
