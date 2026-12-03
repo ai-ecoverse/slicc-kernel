@@ -141,6 +141,39 @@ for (const backend of ['memory', 'SQLite'])
     }
   );
 
+for (const backend of ['memory', 'SQLite'])
+  for (const kind of ['file', 'directory'])
+    test(backend + ' checks the moved parent before claiming a ' + kind, async (t) => {
+      const { root, meta, fs } = setup(t, backend);
+      await fs.mkdir('/a');
+      const parent = await root.getDirectoryHandle('a'),
+        where = '/moved/k';
+      await meta.update(where, () => ({
+        path: where,
+        dir: '/moved',
+        ino: 987,
+        link: '/elsewhere',
+      }));
+      const exists = fs.handleExists;
+      let moved = false;
+      t.mock.method(fs, 'handleExists', async function (dir, name) {
+        const taken = await exists.call(this, dir, name);
+        if (!taken && name === 'k') {
+          await dir.move(root, 'moved');
+          moved = true;
+        }
+        return taken;
+      });
+      const claim = t.mock.method(Object.getPrototypeOf(parent), 'createExclusiveChild');
+      await assert.rejects(kind === 'file' ? fs.createExclusive('/a/k') : fs.mkdir('/a/k'), {
+        code: 'EEXIST',
+      });
+      assert.ok(moved);
+      assert.equal(claim.mock.callCount(), 0);
+      assert.deepEqual(await Array.fromAsync(parent.keys()), []);
+      assert.equal((await meta.get([where]))[0].link, '/elsewhere');
+    });
+
 test('portable OPFS-like handles use only the path lock even if they offer a path-based ID', async (t) => {
   const root = memoryRoot();
   root.createExclusiveChild = undefined;
