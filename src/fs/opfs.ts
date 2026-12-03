@@ -2169,7 +2169,9 @@ export class OpfsFs implements KernelFs {
             discardEmptyClaim?(name: string, claim: Handle): Promise<void>;
           }
         ).discardEmptyClaim;
-        if (rollback) await rollback.call(dir, name, claimed);
+        try {
+          await rollback?.call(dir, name, claimed);
+        } catch {}
         this.forget(at);
       }
       throw err;

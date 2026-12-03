@@ -12,6 +12,13 @@ function db(t) {
   t.after(() => sql.close());
   const root = sqliteRoot(sql),
     meta = sqliteMeta(sql);
+  return { sql, root, meta, fs: new OpfsFs(root, meta, undefined, { locks: null }) };
+}
+
+function setup(t, backend) {
+  if (backend === 'SQLite') return db(t);
+  const root = memoryRoot(),
+    meta = new MemoryMeta();
   return { root, meta, fs: new OpfsFs(root, meta, undefined, { locks: null }) };
 }
 
@@ -54,14 +61,7 @@ for (const backend of ['memory', 'SQLite'])
         kind +
         ' if its moved parent contains a symlink',
       async (t) => {
-        const { root, meta, fs } =
-          backend === 'SQLite'
-            ? db(t)
-            : (() => {
-                const root = memoryRoot(),
-                  meta = new MemoryMeta();
-                return { root, meta, fs: new OpfsFs(root, meta, undefined, { locks: null }) };
-              })();
+        const { root, meta, fs } = setup(t, backend);
         await fs.mkdir('/a');
         const parent = await root.getDirectoryHandle('a');
         await meta.update('/moved/k', () => ({
@@ -92,6 +92,54 @@ for (const backend of ['memory', 'SQLite'])
         assert.equal(await new OpfsFs(root, meta).readlink('/moved/k'), '/elsewhere');
       }
     );
+
+for (const backend of ['memory', 'SQLite'])
+  test(
+    backend + ' preserves EEXIST and invalidates the path when discarding a claim fails',
+    async (t) => {
+      const { root, meta, fs, sql } = setup(t, backend);
+      await fs.mkdir('/a');
+      const parent = await root.getDirectoryHandle('a'),
+        proto = Object.getPrototypeOf(parent),
+        claim = proto.createExclusiveChild,
+        discard = proto.discardEmptyClaim,
+        where = '/moved/k';
+      await meta.update(where, () => ({
+        path: where,
+        dir: '/moved',
+        ino: 987,
+        link: '/elsewhere',
+      }));
+      t.mock.method(proto, 'createExclusiveChild', async function (name, kind) {
+        const child = await claim.call(this, name, kind);
+        if (name === 'k') await this.move(root, 'moved');
+        return child;
+      });
+      let failed = false;
+      t.mock.method(proto, 'discardEmptyClaim', async function (name, child) {
+        fs.remember(where, child, true);
+        if (!sql) await root.removeEntry('moved', { recursive: true });
+        else {
+          const exec = sql.exec.bind(sql);
+          t.mock.method(sql, 'exec', (query, ...args) => {
+            if (/DELETE FROM slicc_nodes/i.test(query))
+              throw new DOMException('storage full', 'QuotaExceededError');
+            return exec(query, ...args);
+          });
+        }
+        try {
+          await discard.call(this, name, child);
+        } catch (error) {
+          failed = error.name === (sql ? 'QuotaExceededError' : 'NotFoundError');
+          throw error;
+        }
+      });
+      await assert.rejects(fs.createExclusive('/a/k'), { code: 'EEXIST' });
+      assert.ok(failed);
+      assert.equal(fs.files.get(where), undefined);
+      assert.equal((await meta.get([where]))[0].link, '/elsewhere');
+    }
+  );
 
 test('portable OPFS-like handles use only the path lock even if they offer a path-based ID', async (t) => {
   const root = memoryRoot();
