@@ -754,6 +754,18 @@ class SqliteDirectoryHandle extends SqliteHandle {
     return row;
   }
 
+  async createExclusiveChild(name: string, kind: Handle['kind']): Promise<Handle | undefined> {
+    valid(name);
+    return this.files.store.batch(() => {
+      this.present();
+      if (this.files.child(this.id, name)) return undefined;
+      const id = this.files.create(this.id, name, kind === 'directory');
+      return kind === 'directory'
+        ? new SqliteDirectoryHandle(this.files, id, name)
+        : new SqliteFileHandle(this.files, id, name);
+    });
+  }
+
   async getDirectoryHandle(name: string, { create = false } = {}): Promise<SqliteDirectoryHandle> {
     this.present();
     valid(name);

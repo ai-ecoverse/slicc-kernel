@@ -1,4 +1,5 @@
 import { SHARED_TTL_MS } from './changes.ts';
+import { claimChild, directoryAt, stillAt } from './legacy-copy.ts';
 import { longParent, overName, overPath } from './limits.ts';
 import {
   MemoryMeta,
@@ -2952,14 +2953,22 @@ export class OpfsFs implements KernelFs {
     name: string,
     copies: Copies,
     rest: string,
-    vacantOnly = false
+    recoveryTo?: string
   ): Promise<void> {
     if (handle.kind === 'file')
-      return this.copyBytes(handle, parent, name, { copies, vacantOnly }, rest);
-    if (vacantOnly && (await this.handleExists(parent, name))) throw fsError('EEXIST', name);
-    const dir = await this.io(parent.getDirectoryHandle(name, { create: true }));
+      return this.copyBytes(
+        handle,
+        parent,
+        name,
+        { copies, ...(recoveryTo && { recoveryTo }) },
+        rest
+      );
+    const dir = recoveryTo
+      ? await this.locked(recoveryTo + rest, () => claimChild(parent, name, 'directory'))
+      : await this.io(parent.getDirectoryHandle(name, { create: true }));
+    if (!dir) throw fsError('EEXIST', name);
     this.others++;
-    await this.duplicateContents(handle, dir, copies, rest, vacantOnly);
+    await this.duplicateContents(handle, dir, copies, rest, recoveryTo);
   }
 
   private async duplicateContents(
@@ -2967,11 +2976,11 @@ export class OpfsFs implements KernelFs {
     dir: FileSystemDirectoryHandle,
     copies: Copies,
     rest: string,
-    vacantOnly = false
+    recoveryTo?: string
   ) {
     await copies.manifest?.record(await copiedEntry(handle, rest));
     for await (const child of handle.values())
-      await this.duplicate(child, dir, child.name, copies, rest + '/' + child.name, vacantOnly);
+      await this.duplicate(child, dir, child.name, copies, rest + '/' + child.name, recoveryTo);
   }
 
   private readonly hiddenBackups = new Set<string>();
@@ -3182,24 +3191,29 @@ export class OpfsFs implements KernelFs {
     const { from, to, root } = rename;
     const stage = /^\..+\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
     if (!root || rename.replace || stage.test(baseOf(from)) || stage.test(baseOf(to))) return false;
-    const source = await this.swapEntry(from),
-      parent = await this.swapEntry(parentOf(to));
-    if (source?.kind !== 'directory' || parent?.kind !== 'directory') return false;
+    const above = parentOf(to),
+      source = await directoryAt(this.root, from),
+      parent = await directoryAt(this.root, above);
+    if (!source || !parent) return false;
+    const sourceId = await cleanupId(source),
+      parentId = await cleanupId(parent);
+    if (!sourceId || !parentId) return false;
     const name = baseOf(to);
     const target = await this.locked(to, async () => {
       if (
         !(await this.vacantLegacyGeneration(from, to, generation)) ||
-        (await this.handleExists(parent, name))
+        !(await stillAt(this.root, above, parentId))
       )
         return undefined;
-      return parent.getDirectoryHandle(name, { create: true });
+      return claimChild(parent, name, 'directory');
     });
     if (!target) return false;
-    for await (const _ of target.keys()) return false;
+    const targetId = await cleanupId(target);
+    if (!targetId) return false;
     const copies = new Copies(this.meta, intent);
     await this.meta.remove([manifestRoot(intent)]);
     try {
-      await this.duplicateContents(source, target, copies, '', true);
+      await this.duplicateContents(source, target, copies, '', to);
     } catch (err) {
       if ((err as { code?: string }).code === 'EEXIST') return false;
       throw err;
@@ -3207,8 +3221,9 @@ export class OpfsFs implements KernelFs {
     await copies.manifest?.flush();
     if (
       !(await this.vacantLegacyGeneration(from, to, generation)) ||
-      (await this.root.resolve(source))?.join('/') !== from.slice(1) ||
-      (await this.root.resolve(target))?.join('/') !== to.slice(1)
+      !(await stillAt(this.root, from, sourceId)) ||
+      !(await stillAt(this.root, above, parentId)) ||
+      !(await stillAt(this.root, to, targetId))
     )
       return false;
     await this.commitPrivateCopy(
@@ -3562,13 +3577,15 @@ export class OpfsFs implements KernelFs {
     handle: FileSystemFileHandle,
     dir: FileSystemDirectoryHandle,
     name: string,
-    options: { copies?: Copies; vacantOnly?: boolean },
+    options: { copies?: Copies; recoveryTo?: string },
     rest: string
   ): Promise<void> {
     const file = await this.io(handle.getFile());
     await options.copies?.manifest?.record(await copiedEntry(handle, rest, file));
-    if (options.vacantOnly && (await this.handleExists(dir, name))) throw fsError('EEXIST', name);
-    const made = await this.io(dir.getFileHandle(name, { create: true }));
+    const made = options.recoveryTo
+      ? await this.locked(options.recoveryTo + rest, () => claimChild(dir, name, 'file'))
+      : await this.io(dir.getFileHandle(name, { create: true }));
+    if (!made) throw fsError('EEXIST', name);
     const writable = await this.io(made.createWritable());
     try {
       await writable.write(file);
