@@ -58,6 +58,16 @@ function heldBy(st: FsStat | undefined, uid: number): boolean {
   return !!st && (st.uid === 0 || st.uid === uid) && (st.isSymbolicLink || (st.mode & 0o022) === 0);
 }
 
+function stickyTempLeaf(st: FsStat, rest: readonly string[], tempDir: boolean): boolean {
+  return (
+    tempDir &&
+    st.uid === 0 &&
+    st.isDirectory &&
+    (st.mode & 0o1000) !== 0 &&
+    rest.every((part) => part === '.')
+  );
+}
+
 function userWritable(bound: Record<string, string>): { userWritable?: SudoFile[] } {
   const files = Object.entries(bound).map(([path, hex]) => ({ path, sha256: hex }));
   return files.length > 0 ? { userWritable: files } : {};
@@ -701,7 +711,8 @@ export class Sudo {
       uid = 0,
       destination,
       allowMissing = false,
-    }: { uid?: number; destination?: string | undefined; allowMissing?: boolean }
+      tempDir = false,
+    }: { uid?: number; destination?: string | undefined; allowMissing?: boolean; tempDir?: boolean }
   ): Promise<boolean> {
     const root = await fs.lstat('/').catch(() => undefined);
     if (!root?.isDirectory || !heldBy(root, uid)) return false;
@@ -723,7 +734,7 @@ export class Sudo {
           allowMissing && (err as { code?: string })?.code === 'ENOENT' && !queue.includes('..')
         );
       }
-      if (!heldBy(st, uid)) return false;
+      if (!heldBy(st, uid)) return stickyTempLeaf(st, queue, tempDir);
       if (!st.isSymbolicLink) {
         if (queue.length && !st.isDirectory) return false;
         done.push(part);
@@ -936,7 +947,7 @@ export class Sudo {
       {
         real: (at) => this.real(at),
         trusted: (at) => this.trustedThrough(at, undefined, fs),
-        trustedEnvPath: (at) => this.heldRoute(at, fs, { allowMissing: true }),
+        trustedEnvPath: (at, tempDir) => this.heldRoute(at, fs, { allowMissing: true, tempDir }),
         read: (at) => fs.readFileBuffer(at),
       },
       snapshots

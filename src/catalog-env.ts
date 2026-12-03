@@ -15,6 +15,7 @@ export type CatalogEnv = Record<string, string | PackageDefault>;
 type Env = Readonly<Record<string, string>>;
 
 const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+const TEMP_DIR = /(?:^|_)(?:TMPDIR|TMP|TEMP)$/;
 const SEARCH_PATH = /(?:PATH|_DIRS)$|^(?:PERL5LIB|PERLLIB|RUBYLIB)$/;
 
 export function pathDefault(key: string, value: string): boolean {
@@ -78,6 +79,7 @@ export async function planDefaults(
   const env: Record<string, string> = {};
   const proof: Record<string, unknown> = {};
   const present = new Map<string, boolean>();
+  const tempOnly = new Map<string, boolean>();
   let uncertain = false;
   for (const [key, entry] of Object.entries(defaults)) {
     if (unset.includes(key) || (inherited && Object.hasOwn(inherited, key))) continue;
@@ -95,8 +97,11 @@ export async function planDefaults(
     if (value === undefined) continue;
     const paths = partsOf(key, value, entry.pkg);
     env[key] = paths.join(':');
-    for (const path of paths) if (!present.has(path)) present.set(path, await exists(path));
+    for (const path of paths) {
+      if (!present.has(path)) present.set(path, await exists(path));
+      tempOnly.set(path, TEMP_DIR.test(key) && tempOnly.get(path) !== false);
+    }
     proof[key] = pathProof(entry, value, paths, present);
   }
-  return { env, proof, paths: [...present.keys()], uncertain };
+  return { env, proof, paths: tempOnly, uncertain };
 }

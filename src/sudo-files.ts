@@ -30,7 +30,7 @@ interface TextRead {
 interface FileAccess {
   real(path: string): Promise<string>;
   trusted(path: string): Promise<boolean>;
-  trustedEnvPath(path: string): Promise<boolean>;
+  trustedEnvPath(path: string, tempDir: boolean): Promise<boolean>;
   read(path: string): Promise<Uint8Array>;
 }
 
@@ -41,7 +41,7 @@ export class SudoReads {
   private readonly documents = new Map<string, Promise<string>>();
   private readonly texts = new Map<string, Promise<TextRead>>();
   private readonly relevant = new Set<string>();
-  private readonly envPaths = new Set<string>();
+  private readonly envPaths = new Map<string, boolean>();
   private readonly verified = new Set<string>();
   readonly interpreters: string[][] = [];
   chainSha256?: string;
@@ -74,8 +74,9 @@ export class SudoReads {
     this.operandsFromEnd.clear();
   }
 
-  include(paths: readonly string[] | undefined, envPaths?: readonly string[]): void {
-    for (const path of envPaths ?? []) this.envPaths.add(path);
+  include(paths: readonly string[] | undefined, envPaths?: ReadonlyMap<string, boolean>): void {
+    for (const [path, tempDir] of envPaths ?? [])
+      this.envPaths.set(path, tempDir && this.envPaths.get(path) !== false);
     for (const path of paths ?? []) if (this.verified.has(path)) this.relevant.add(path);
   }
 
@@ -187,8 +188,8 @@ export class SudoReads {
       ...(scripts.length ? { scripts } : {}),
       ...(this.chainSha256 ? { chainSha256: this.chainSha256 } : {}),
     };
-    for (const path of this.envPaths) {
-      if (!(await this.access.trustedEnvPath(path))) {
+    for (const [path, tempDir] of this.envPaths) {
+      if (!(await this.access.trustedEnvPath(path, tempDir))) {
         binding.writableEnvPath = true;
         break;
       }

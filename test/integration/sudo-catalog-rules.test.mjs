@@ -175,6 +175,74 @@ async function envProbe(t, env) {
   return { ...box, dir };
 }
 
+test('sudo pnpm can use a timestamp or an empty binding with a root-owned sticky temp directory, but search paths cannot', async (t) => {
+  const { kernel, run, asked } = await envProbe(t, {
+    PYTHONPATH: '/tmp',
+    PNPM_WASM_TMPDIR: '/tmp',
+  });
+  const pkg = 'node_modules/@ai-ecoverse/wasi-pnpm';
+  for (const file of ['package.json', 'bin/pnpm.wasm', 'host/pnpm-host.mjs'])
+    await kernel.writeFile(
+      `/${pkg}/${file}`,
+      await readFile(new URL(`../../${pkg}/${file}`, import.meta.url))
+    );
+  assert.equal((await run('-v')).status, 0);
+  const pnpm = await run('-n', 'pnpm', '--version');
+  assert.equal(pnpm.status, 0, pnpm.stderr);
+  assert.match(pnpm.stdout, /^\d+\.\d+\.\d+/);
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  await run('-K');
+  await kernel.writeFile(
+    '/etc/sudoers.d/self',
+    'NOPASSWD cone (cone) Sha256 none Cmnd /usr/bin/pnpm --version\n',
+    { mode: 0o440 }
+  );
+  assert.deepEqual(await run('-n', 'pnpm', '--version'), pnpm);
+  assert.equal(asked.length, 1);
+});
+
+test('sudo bash descendants share one catalog scan until the catalog changes', async (t) => {
+  const { kernel } = await boot(t, () => 'once');
+  const bash = 'node_modules/@ai-ecoverse/wasm-bash';
+  for (const file of ['package.json', 'bin/bash', 'bin/bash.wasm'])
+    await kernel.writeFile(
+      `/${bash}/${file}`,
+      await readFile(new URL(`../../${bash}/${file}`, import.meta.url))
+    );
+  const pkg = '/node_modules/probe';
+  await kernel.writeFile(`${pkg}/package.json`, manifest('before'));
+  await kernel.writeFile(`${pkg}/show.mjs`, emit);
+  const modules = await kernel.root.getDirectoryHandle('node_modules');
+  const handle = await (await modules.getDirectoryHandle('probe')).getFileHandle('package.json');
+  let scans = 0;
+  const get = handle.getFile.bind(handle);
+  handle.getFile = async () => {
+    const file = await get();
+    const read = file.arrayBuffer.bind(file);
+    file.arrayBuffer = async () => {
+      scans++;
+      return read();
+    };
+    return file;
+  };
+  const exec = async (n) => {
+    scans = 0;
+    const r = await kernel.run(
+      ['sudo', '-u', 'cone', 'bash', '-c', `for ((i=0; i<${n}; i++)); do pick; done`],
+      as
+    );
+    assert.deepEqual(r, { status: 0, stdout: 'before\n'.repeat(n), stderr: '' });
+    return scans;
+  };
+  const one = await exec(1);
+  const many = await exec(8);
+  assert.ok(one > 0 && many <= one, `one child: ${one} manifest reads; eight: ${many}`);
+  await kernel.chmod(`${pkg}/package.json`, 0o666);
+  const update = `pick; printf '%s' '${manifest('after')}' > ${pkg}/package.json; pick`;
+  const changed = await kernel.run(['sudo', '-u', 'cone', 'bash', '-c', update], as);
+  assert.deepEqual(changed, { status: 0, stdout: 'before\nafter\n', stderr: '' });
+});
+
 test('sudo anchors each search-list entry, including bare and empty entries, and checks each directory', async (t) => {
   const { kernel, run, dir, asked } = await envProbe(t, {
     PYTHONPATH: 'lib:vendor/data::/opt/shared',
@@ -435,7 +503,7 @@ test('sudo binds command files and catalog env paths using the same planning vie
   const fs = await view(0o777, 0o644);
   const plan = await view(0o755, 0o666);
   const reads = new Sudo({ fs, planFs: () => plan }).reads();
-  reads.include(undefined, ['/data']);
+  reads.include(undefined, new Map([['/data', false]]));
   assert.deepEqual(await reads.bind(['/cmd']), { hashes: {}, routes: {}, writableEnvPath: true });
 });
 

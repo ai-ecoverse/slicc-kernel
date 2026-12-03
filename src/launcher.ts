@@ -1086,7 +1086,6 @@ class CatalogCache {
   readonly own = new Map<string, Promise<ReadonlySet<string>>>();
   readonly rules = new Map<string, Promise<BinfmtRule[]>>();
   readonly declarations = new Map<string, BinfmtRule[]>();
-  fs?: KernelFs;
 }
 
 export class Launcher {
@@ -1117,6 +1116,9 @@ export class Launcher {
   private readonly env: Record<string, string>;
   private catalog = new CatalogCache();
   private readonly planCatalogs = new WeakMap<SudoReads, CatalogCache>();
+  private readonly planViews = new WeakMap<SudoReads, KernelFs>();
+  private readonly sudoTrees = new Map<number, object>();
+  private descendantCatalogs = new WeakMap<object, CatalogCache>();
   private scopes: Promise<UserScopes> | undefined;
   private unwatchScopes: () => void = () => undefined;
   private readonly warned = new Set<string>();
@@ -1521,12 +1523,12 @@ export class Launcher {
   }
 
   private sudoFs(reads: SudoReads): KernelFs {
-    const cache = this.catalogOf(reads);
-    return (cache.fs ??= this.processView(
-      this.commandFs(this.base, reads),
-      this.nodes,
-      this.unlinked
-    ));
+    let fs = this.planViews.get(reads);
+    if (!fs) {
+      fs = this.processView(this.commandFs(this.base, reads), this.nodes, this.unlinked);
+      this.planViews.set(reads, fs);
+    }
+    return fs;
   }
 
   commands(scope = '', reads?: SudoReads): Promise<Map<string, Command>> {
@@ -1711,6 +1713,7 @@ export class Launcher {
 
   private resetCatalogs(): void {
     this.catalog = new CatalogCache();
+    this.descendantCatalogs = new WeakMap();
   }
 
   private userScopes(): Promise<UserScopes> {
@@ -2609,10 +2612,21 @@ export class Launcher {
   private async spawnReads({ grant, cred, ppid }: PlanContext, env: Record<string, string>) {
     const reads = grant?.files
       ? await this.scriptReads(grant.files, cred, ppid)
-      : this.links.has(ppid)
-        ? this.sudoer.reads()
-        : undefined;
+      : this.descendantReads(ppid);
     if (reads) reads.env = env;
+    return reads;
+  }
+
+  private descendantReads(ppid: number): SudoReads | undefined {
+    const tree = this.sudoTrees.get(ppid);
+    if (!tree) return undefined;
+    const reads = this.sudoer.reads();
+    let cache = this.descendantCatalogs.get(tree);
+    if (!cache) {
+      cache = new CatalogCache();
+      this.descendantCatalogs.set(tree, cache);
+    }
+    this.planCatalogs.set(reads, cache);
     return reads;
   }
 
@@ -3353,7 +3367,11 @@ export class Launcher {
     const session = req.session ?? this.sessions.get(req.ppid ?? -1);
     if (session) this.sessions.set(pid, session);
     if (req.tags?.length) this.tagBases.set(pid, req.tagBase ?? req.tags.length);
-    if (req.links !== undefined) this.links.set(pid, req.links);
+    if (req.links !== undefined) {
+      this.links.set(pid, req.links);
+      const inherited = this.sudoTrees.get(req.ppid ?? -1);
+      this.sudoTrees.set(pid, (req.pinned && !req.fork) || !inherited ? {} : inherited);
+    }
     if (req.command !== undefined) this.programs.set(pid, req.command);
     this.cwdPaths.set(pid, req.cwd);
   }
@@ -3629,6 +3647,7 @@ export class Launcher {
     this.sessions.delete(pid);
     this.tagBases.delete(pid);
     this.links.delete(pid);
+    this.sudoTrees.delete(pid);
     this.granted.delete(pid);
   }
 
