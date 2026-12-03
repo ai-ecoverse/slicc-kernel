@@ -4,10 +4,15 @@ export async function setup(scope) {
   });
   const channel = new BroadcastChannel('cutover-control:' + scope),
     barrier = Promise.withResolvers();
+  const phases = ['actor-ready'];
   channel.onmessage = ({ data }) => {
-    if (data.held) barrier.resolve(data.held);
+    if (data.phase) phases.push(data.phase);
+    if (data.held) {
+      phases.push(data.held);
+      barrier.resolve(data.held);
+    }
   };
-  return { root, channel, barrier };
+  return { root, channel, barrier, phases };
 }
 export async function startOld(root, scope, mode) {
   const old = await import('/release/index.js'),

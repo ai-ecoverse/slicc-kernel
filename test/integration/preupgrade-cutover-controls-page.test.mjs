@@ -56,17 +56,36 @@ async function start(tab, scope, mode) {
       window.actor = actor;
       const starting = h.startOld(actor.root, scope, mode);
       window.oldReady = starting;
+      void starting.then(
+        () => actor.phases.push('v1-booted'),
+        (e) => actor.barrier.reject(e)
+      );
       if (mode === 'close') {
         const old = await starting;
         await h.put(actor.root, 'probe', 'before');
         const { attachKernel } = await import('/release/index.js');
         const client = await attachKernel(await old.connect());
+        actor.phases.push('client-attached');
         window.pendingWrite = client.fs.writeFile('/probe', 'after').then(
           () => true,
           () => false
         );
       }
-      return actor.barrier.promise;
+      const held =
+        mode === 'pre-lock'
+          ? Promise.race([
+              actor.barrier.promise,
+              starting.then(() => {
+                throw Error('v1 booted without reaching the pre-lock hook');
+              }),
+            ])
+          : Promise.race([
+              actor.barrier.promise,
+              window.pendingWrite.then((ok) => {
+                throw Error('unexpected write completion before hold: ' + ok);
+              }),
+            ]);
+      return await held;
     },
     scope,
     mode
@@ -104,7 +123,10 @@ for (const mode of ['close', 'pre-lock'])
       window.scope = s;
     }, scope);
     assert.equal(
-      await start(tab, scope, mode),
+      await start(tab, scope, mode).catch(async (err) => {
+        const phases = await tab.evaluate(() => window.actor?.phases ?? []).catch(() => []);
+        throw Error('v1 startup/hold ' + mode + ': ' + JSON.stringify(phases) + '; ' + err.message);
+      }),
       mode === 'close' ? 'write-issued-close-pending' : 'before-lifetime-lock'
     );
     const expected = mode === 'close' ? 'close-other-tabs' : 'cutover-unavailable';
@@ -132,6 +154,10 @@ for (const mode of ['close', 'pre-lock'])
       }, scope);
     }
     await release(tab);
+    t.diagnostic(
+      mode +
+        ': observed the held operation, verified v1 unchanged on blocked preflight, froze/thawed the tab and released the operation'
+    );
     if (mode === 'close')
       assert.equal(
         await tab.evaluate(async () => {
