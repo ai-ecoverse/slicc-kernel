@@ -5264,6 +5264,36 @@ export class Launcher {
     return this.textBusy.view(this.swaps.wrap(unlinked.wrap(kept, (p) => nodes.entryKey(p))));
   }
 
+  private async startingDirectory(
+    dir: string,
+    guard: Guard | undefined,
+    tags: readonly string[] | undefined,
+    base: number | undefined,
+    missing: CwdMissing
+  ): Promise<string> {
+    for (;;) {
+      const cwd = await physicalPathAsync(this.base, dir);
+      const waiting = this.swaps.waitFor(cwd);
+      if (waiting !== undefined) {
+        await waiting;
+        continue;
+      }
+      await this.enterable(guard, cwd);
+      if (await this.base.exists(cwd)) return cwd;
+      const moved = this.swaps.waitFor(cwd);
+      if (moved !== undefined) {
+        await moved;
+        continue;
+      }
+      if (missing === 'error')
+        throw Object.assign(new Error(`cannot change to ${cwd}: No such file or directory`), {
+          code: 'ENOENT',
+        });
+      await this.stackFor(tags, base).fs.mkdir(cwd, { recursive: true });
+      return cwd;
+    }
+  }
+
   private async starting(
     argv: string[],
     dir: string | undefined,
@@ -5275,16 +5305,8 @@ export class Launcher {
     const tag = tags?.[0];
     if (!this.swaps.active) this.resetCatalogs();
     const scope = account.uid === 0 ? '' : pnpmHomeOf(account, this.pnpmHome);
-    const cwd = await physicalPathAsync(this.base, '/' + (dir ?? ''));
     const guard = this.execGuard(credOf(account), 0, tag);
-    await this.enterable(guard, cwd);
-    if (!(await this.base.exists(cwd))) {
-      if (missing === 'error')
-        throw Object.assign(new Error(`cannot change to ${cwd}: No such file or directory`), {
-          code: 'ENOENT',
-        });
-      await this.stackFor(tags, base).fs.mkdir(cwd, { recursive: true });
-    }
+    const cwd = await this.startingDirectory('/' + (dir ?? ''), guard, tags, base, missing);
     const asked = argv[0] ?? '';
     const rootId = await this.heldRoot();
     const reserved: { pid?: number; rootId?: string | undefined } = { rootId };

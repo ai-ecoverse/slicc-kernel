@@ -209,6 +209,26 @@ test('an exec by path or by name between the two renames of an in-kernel package
   assert.ok(waits >= 2, String(waits));
 });
 
+test('run and openTerminal do not create a package cwd between the two renames', async (t) => {
+  const kernel = await swapKernel(t);
+  const { paused, release } = pauseBetweenRenames();
+  const swap = kernel.run(['swapper', PAIR_ROOT, ASIDE, STAGE], { cwd: '/' });
+  await paused;
+  const cwd = PAIR_ROOT + '/bin';
+  const run = kernel.run(['./pairtest.wasm'], { cwd });
+  const terminal = kernel.openTerminal(['./pairtest.wasm'], { cwd }).then((t) => t.exited);
+  try {
+    await settle(100);
+    const modules = await kernel.root.getDirectoryHandle('node_modules');
+    await assert.rejects(modules.getDirectoryHandle('pairtest'), { name: 'NotFoundError' });
+  } finally {
+    release();
+  }
+  assert.equal((await swap).status, 0);
+  assert.equal((await run).status, 2);
+  assert.equal(await terminal, 2);
+});
+
 test("a running shell's child that execs under a package mid-swap waits for the rename in and gets the new pair, as a pnpm lifecycle script would (#1705)", async (t) => {
   const kernel = await swapKernel(t);
   const shell = kernel.run(
