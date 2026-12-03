@@ -70,7 +70,6 @@ test('hostfs over a port the page drops: Chromium sends no close, the heartbeat 
   await page.evaluate(
     (p) => {
       window.hostfsProxy = p;
-      window.hostfsOverPort = true;
     },
     { url: proxy.url, key: proxy.key }
   );

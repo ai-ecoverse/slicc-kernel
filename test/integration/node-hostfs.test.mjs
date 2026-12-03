@@ -130,53 +130,38 @@ test('hostfs through the Node entry: a host edit mid-read is ESTALE on an inheri
   assert.equal(local.stdout, '1048577\nrc 0\n', local.stderr);
 });
 
-const ORIGIN = 'http://localhost:8787';
-
-async function originBound(t) {
-  const dir = await folder(t, 'slicc-origin-');
-  await writeFile(join(dir, 'hello'), 'from the host\n');
-  const proxy = await hostfsProxy({ folders: { project: dir }, origins: [ORIGIN] });
+test('a hook that answers the removed { url, token } form or a string leaves the mount nomedium and the kernel usable, and the mount comes up once the hook answers a port (#1711)', async (t) => {
+  const dir = await folder(t, 'slicc-hostfs-old-');
+  await writeFile(join(dir, 'here'), 'on the host');
+  const proxy = await hostfsProxy({ folders: { project: dir }, pingMs: 100 });
   t.after(() => proxy.close());
-  const hostfs = async (mount, { readonly }) => proxy.grant(mount, readonly, ORIGIN);
-  return { dir, hostfs };
-}
-
-test('hostfs from the Node entry against a host that binds tokens to an origin sends the origin the token was granted to, with no global fetch patched', async (t) => {
-  const { dir, hostfs } = await originBound(t);
-  const kernel = await mounted(t, { hostfs, hostfsOrigin: ORIGIN });
-  assert.deepEqual(
-    (await kernel.mounts()).map((m) => [m.type, m.state]),
-    [['hostfs', 'ok']]
-  );
-  const r = await kernel.run(['bash', '-c', 'cat hello; echo back > there; ls'], { cwd: '/mnt/h' });
-  assert.equal(r.stdout, 'from the host\nhello\nthere\n');
-  assert.equal(await readFile(join(dir, 'there'), 'utf8'), 'back\n');
-  const bare = await mounted(t, { hostfs });
-  assert.deepEqual(
-    (await bare.mounts()).map((m) => [m.type, m.state]),
-    [['hostfs', 'nomedium']]
-  );
-});
-
-test('hostfs from the Node entry against a host that binds tokens to an origin goes through hostfsFetch, with the origin added when both are given', async (t) => {
-  const { hostfs } = await originBound(t);
-  const seen = [];
-  const hostfsFetch = (url, init) => {
-    seen.push([new URL(url).pathname, new Headers(init.headers).get('Origin')]);
-    return fetch(url, init);
-  };
-  const own = await mounted(t, {
-    hostfs,
-    hostfsFetch: (url, init) =>
-      hostfsFetch(url, { ...init, headers: { ...init.headers, Origin: ORIGIN } }),
+  const answers = [];
+  let port = false;
+  const kernel = await mounted(t, {
+    hostfs: async (source, { readonly }) => {
+      if (port) return proxy.grant(source, readonly);
+      const old = answers.length % 2 ? proxy.url : await proxy.httpGrant(source, readonly);
+      answers.push(typeof old);
+      return old;
+    },
   });
-  assert.equal((await own.run(['cat', '/mnt/h/hello'])).stdout, 'from the host\n');
-  const both = await mounted(t, { hostfs, hostfsFetch, hostfsOrigin: ORIGIN });
-  assert.equal((await both.run(['cat', '/mnt/h/hello'])).stdout, 'from the host\n');
-  assert.ok(seen.length > 1);
-  assert.deepEqual(
-    seen.filter(([path]) => !path.startsWith('/api/hostfs')),
-    []
-  );
-  assert.ok(seen.some(([path, origin]) => path === '/api/hostfs/watch' && origin === ORIGIN));
+  const state = async () => (await kernel.mounts()).map((m) => [m.type, m.target, m.state]);
+  assert.deepEqual(await state(), [['hostfs', '/mnt/h', 'nomedium']]);
+  await assert.rejects(kernel.readFile('/mnt/h/here'), (err) => err.code === 'ENOMEDIUM');
+  const end = Date.now() + 60_000;
+  while (!answers.includes('string')) {
+    assert.ok(Date.now() < end, `the kernel asked the hook ${answers.length} times`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.deepEqual(await state(), [['hostfs', '/mnt/h', 'nomedium']]);
+  const shell = await kernel.run(['bash', '-c', 'echo still here > /tmp/x; cat /tmp/x'], {
+    cwd: '/',
+  });
+  assert.deepEqual([shell.status, shell.stdout], [0, 'still here\n'], shell.stderr);
+  port = true;
+  while ((await state())[0][2] !== 'ok') {
+    assert.ok(Date.now() < end, 'the mount never came up');
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.equal(new TextDecoder().decode(await kernel.readFile('/mnt/h/here')), 'on the host');
 });
