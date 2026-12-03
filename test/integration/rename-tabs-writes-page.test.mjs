@@ -15,6 +15,8 @@ import {
   wholeAs,
 } from './rename-tabs.mjs';
 
+import { survivorView } from './survivor-view.mjs';
+
 const chrome = await launch();
 after(() => chrome.close());
 
@@ -122,7 +124,12 @@ test('a kernel killed in the middle of a directory rename leaves every file exac
     await other.evaluate(() => window.k.terminate());
     const booting = kernelIn(third, { name: `k${round}` });
     const survivor = await sh(page, whole(dir));
-    assert.ok(wholeAs(BIG)(survivor.stdout), `survivor, round ${round}: ${survivor.stdout}`);
+    if (!wholeAs(BIG)(survivor.stdout)) {
+      const physical = await survivorView(page, dir, BIG).catch((e) => ({
+        inspectionError: e.message,
+      }));
+      assert.fail('survivor, round ' + round + ': ' + JSON.stringify({ survivor, physical }));
+    }
     await booting;
     const meanwhile = await sh(third, whole(dir), `k${round}`);
     assert.ok(wholeAs(BIG)(meanwhile.stdout), `third tab, round ${round}: ${meanwhile.stdout}`);
