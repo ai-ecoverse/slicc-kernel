@@ -28,6 +28,7 @@ import {
   scopedChild,
 } from './live-directory.ts';
 import {
+  backedOpenStat,
   checkDetachedAccess,
   DEPARTED_PARENT,
   type DirectoryRoute,
@@ -59,6 +60,7 @@ const SEEK_CUR = 1;
 const SEEK_END = 2;
 
 interface LiveNodeState {
+  pendingIdentity?: boolean;
   named?: number | undefined;
   watch?: RangedWatch | undefined;
   stat?: SyncFsBridgeStat;
@@ -456,7 +458,13 @@ function filled(
   stat: SyncFsBridgeStat,
   asked: { statGen: number | undefined; filledAt: number }
 ): void {
-  Object.assign(s, { stat, statAt: syncCallCount(), seenAt: syncEpoch(), ...asked });
+  Object.assign(s, {
+    stat,
+    pendingIdentity: stat.pendingIdentity === true,
+    statAt: syncCallCount(),
+    seenAt: syncEpoch(),
+    ...asked,
+  });
 }
 
 interface Asked {
@@ -480,7 +488,14 @@ function answeredAt(node: LiveFsNode, asked: Asked): LiveFsNode {
 function freshState(stat?: SyncFsBridgeStat): LiveNodeState {
   const base = { len: 0, loaded: false, dirty: false, openCount: 0 };
   return stat
-    ? { stat, statAt: syncCallCount(), filledAt: performance.now(), seenAt: syncEpoch(), ...base }
+    ? {
+        stat,
+        pendingIdentity: stat.pendingIdentity === true,
+        statAt: syncCallCount(),
+        filledAt: performance.now(),
+        seenAt: syncEpoch(),
+        ...base,
+      }
     : base;
 }
 
@@ -1122,7 +1137,12 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
         listed ??
         cached?.stat ??
         call(() => bridgeOf(parent).lstat(childPath(parent, name), Fs.sliccFreshParent));
-      return answeredAt(makeNode(parent, name, st), asked);
+      const open = opening.get(Fs);
+      const settled =
+        st.pendingIdentity && open && !open.exclusive
+          ? call(() => backedOpenStat(bridgeOf(parent), childPath(parent, name), false, open.want))
+          : undefined;
+      return answeredAt(makeNode(parent, name, settled ?? st), asked);
     },
     mknod(parent, name, mode) {
       parent.live.listed = undefined;
@@ -1520,6 +1540,7 @@ const opening = new WeakMap<
   LiveFsApi,
   | {
       exclusive: boolean;
+      want: number;
       relookup: boolean;
       current: boolean;
       truncate: boolean;
@@ -1541,9 +1562,13 @@ function trackOpenFlags(Fs: LiveFsApi): void {
     const relookup = typeof path === 'string' && !exclusive && !!Fs.hashRemoveNode;
     const truncate = typeof flags === 'string' ? flags.startsWith('w') : !!(Number(flags) & 0o1000);
     const nofollow = !!(Number(flags) & O_NOFOLLOW);
+    const want =
+      typeof flags === 'string'
+        ? wantOf(flags.includes('+') ? 2 : flags.startsWith('r') ? 0 : 1)
+        : wantOf(Number(flags));
     try {
       return retryOpenLookup((current) => {
-        opening.set(Fs, { exclusive, relookup, current, truncate, nofollow });
+        opening.set(Fs, { exclusive, relookup, current, truncate, nofollow, want });
         return open.apply(this, args);
       });
     } finally {
@@ -1959,7 +1984,10 @@ function guardStaleNodes(Fs: LiveMountFsApi, plugin: LiveVfsPlugin): void {
     const view = parent.live ? liveBridge(parent).changes : undefined;
     const before = view?.now() ?? 0;
     const node = lookupNode(parent, name);
-    if (!view || !ownedBy(plugin, node) || !outdated(node, view, before)) return node;
+    if (!ownedBy(plugin, node)) return node;
+    const pendingOpen =
+      node.live.pendingIdentity && !node.live.created && opening.get(Fs)?.exclusive === false;
+    if (!pendingOpen && (!view || !outdated(node, view, before))) return node;
     forget(node);
     const fresh = lookupNode(parent, name);
     if (fresh.live) fresh.live.named = before;

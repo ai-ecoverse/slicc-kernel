@@ -636,6 +636,111 @@ describe('closed files committed behind the run', () => {
     assert.equal(await fs.readFile(path, 'utf8'), '');
   });
 
+  it('a plain create, write and close uses just the existence check, parent check and one Workspace write', async () => {
+    const path = '/plain-cost';
+    const calls = [];
+    const backend = new Proxy(ws.fs, {
+      get(fs, key) {
+        const fn = Reflect.get(fs, key, fs);
+        if (typeof fn !== 'function') return fn;
+        return (...args) => {
+          calls.push([key, args[0]]);
+          return Reflect.apply(fn, fs, args);
+        };
+      },
+    });
+    const driver = workspaceDriver(backend, { writeBehind: { idleMs: 60_000, maxMs: 60_000 } });
+    const handle = await driver.open(path, {
+      write: true,
+      create: true,
+      newEntry: true,
+      exclusive: false,
+      truncate: false,
+    });
+    await driver.write(handle, 0, new TextEncoder().encode('payload'));
+    await driver.release(handle);
+    await assert.rejects(ws.fs.lstat(path), { code: 'ENOENT' });
+    await driver.flush();
+    assert.deepEqual(calls, [
+      ['lstat', path],
+      ['stat', '/'],
+      ['writeFile', path],
+    ]);
+    assert.equal(await ws.fs.readFile(path, 'utf8'), 'payload');
+  });
+
+  it('an independent lookup takes the backing inode observed only after the created draft finishes', async () => {
+    const path = '/wait-for-backing';
+    const landed = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const fs = ws.fs;
+    const driver = workspaceDriver(
+      {
+        stat: (p) => fs.stat(p),
+        lstat: (p) => fs.lstat(p),
+        async writeFile(p, data, opts) {
+          await fs.writeFile(p, data, opts);
+          landed.resolve();
+          await reply.promise;
+        },
+      },
+      { writeBehind: { idleMs: 60_000, maxMs: 60_000 } }
+    );
+    const handle = await driver.open(path, {
+      write: true,
+      create: true,
+      newEntry: true,
+      exclusive: false,
+      truncate: false,
+    });
+    await driver.write(handle, 0, Uint8Array.of(65));
+    await driver.release(handle);
+    const pending = await driver.getattr(path);
+    assert.equal(pending.ino, undefined);
+    assert.equal(pending.pendingIdentity, true);
+    let answered = false;
+    const opening = driver.getattr(path, true).then((st) => {
+      answered = true;
+      return st;
+    });
+    try {
+      await landed.promise;
+      assert.equal(answered, false);
+      const original = (await fs.stat(path)).inode;
+      await fs.rm(path);
+      await fs.writeFile(path, 'replacement');
+      const replacement = (await fs.stat(path)).inode;
+      assert.notEqual(original, replacement);
+      reply.resolve();
+      const opened = await opening;
+      assert.equal(opened.ino, replacement);
+      assert.equal(opened.pendingIdentity, undefined);
+      assert.equal(await fs.readFile(path, 'utf8'), 'replacement');
+    } finally {
+      reply.resolve();
+    }
+  });
+
+  for (const emscripten of ['glue', 'kernel'])
+    it(`a truncating reopen preserves the held description and offset with or without write-behind (${emscripten})`, {
+      timeout: 20_000,
+    }, async () => {
+      const script =
+        'set -e; printf abcdefgh > held; exec 3<>held; printf 12 >&3; printf 34 >&3; printf 0123456789 > held; printf ZZ >&3; exec 3>&-; cat held';
+      for (const writeBehind of [false, true]) {
+        const box = await computerWith({ backend: { writeBehind }, kernelOptions: { emscripten } });
+        try {
+          const result = await run(box.workspace, script);
+          assert.equal(result.exitCode, 0, result.stderr);
+          assert.equal(result.stderr, '');
+          assert.equal(result.stdout, '0123ZZ6789');
+          assert.equal(await box.workspace.fs.readFile(`${MOUNT}/held`, 'utf8'), '0123ZZ6789');
+        } finally {
+          await box.close();
+        }
+      }
+    });
+
   it('commits a file rewritten many times in one run about once', async () => {
     await ws.fs.mkdir(`${MOUNT}/wb`, { recursive: true });
     await ws.fs.writeFile(`${MOUNT}/wb/again.sh`, 'old', { mode: 0o750 });
