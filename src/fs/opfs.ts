@@ -1,5 +1,5 @@
 import { SHARED_TTL_MS } from './changes.ts';
-import { bindDirectory, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
+import { bindDirectory, canClaimChild, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
 import {
   fillMissing,
   type Migration,
@@ -104,6 +104,7 @@ interface MovableHandle {
 
 const RENAMES = '/.slicc-renames';
 const legacyGate = new PathGate();
+const createGate = new PathGate();
 const RENAME_LOCK = 'slicc-rename:';
 const RENAME_ADMIT = 'slicc-rename-admit:';
 const escapeRoot = (name: string): string =>
@@ -887,15 +888,67 @@ export class OpfsFs implements KernelFs {
     return new Promise<void>((resolve) => this.idle.push(resolve));
   }
 
-  private async locked<T>(physicalPath: string, op: () => Promise<T>): Promise<T> {
-    if (!this.locks) return op();
-    if (this.remote && !(await this.remote.peered())) return this.alone(op);
-    const key = `${this.lockPrefix}${physicalPath}`;
-    let result!: T;
-    await this.locks.request(key, async () => {
-      result = await op();
+  private async locked<T>(
+    physicalPath: string,
+    op: () => Promise<T>,
+    parent: FileSystemDirectoryHandle
+  ): Promise<T> {
+    const native = (
+      parent as FileSystemDirectoryHandle & { directoryIdAt?(path: string): string | undefined }
+    ).directoryIdAt;
+    const id = native ? native.call(parent, '/') : await cleanupId(parent);
+    const key = this.lockPrefix + physicalPath;
+    const childKey =
+      id !== undefined ? this.lockPrefix + JSON.stringify([id, baseOf(physicalPath)]) : undefined;
+    return createGate.run(childKey ?? key, async () => {
+      const locks = this.locks;
+      if (!locks) return op();
+      if (this.remote && !(await this.remote.peered())) return this.alone(op);
+      let result!: T;
+      const run = async () => {
+        result = await op();
+      };
+      await locks.request(key, async () => {
+        if (childKey) await locks.request(childKey, run);
+        else await run();
+      });
+      return result;
     });
-    return result;
+  }
+
+  private async claimNew<K extends 'file' | 'directory'>(
+    dir: FileSystemDirectoryHandle,
+    name: string,
+    kind: K,
+    path: string
+  ) {
+    if (!canClaimChild(dir)) return undefined;
+    const read = this.meta.fresh ?? this.meta.get;
+    if ((await read.call(this.meta, [path]))[0]?.link !== undefined) throw this.taken(path, path);
+    const child = await this.io(claimChild(dir, name, kind));
+    if (!child) throw this.taken(path, path);
+    return child;
+  }
+
+  private async claimedLocation(
+    dir: FileSystemDirectoryHandle,
+    name: string,
+    child: Handle,
+    path: string
+  ) {
+    const parts = await this.root.resolve(dir);
+    if (!parts) throw fsError('ESTALE', path);
+    const at = resolvePath('/' + parts.join('/'), name);
+    if (at !== path) {
+      const found =
+        child.kind === 'file' ? await dir.getFileHandle(name) : await dir.getDirectoryHandle(name);
+      if (found !== child) {
+        const id = await cleanupId(child);
+        if (id === undefined || (await cleanupId(found)) !== id) throw fsError('ESTALE', path);
+      }
+      this.forget(path);
+    }
+    return at;
   }
 
   async chown(path: string, change: OwnerChange): Promise<void> {
@@ -1991,8 +2044,10 @@ export class OpfsFs implements KernelFs {
     owner: NewOwner | undefined,
     exclusive = false
   ) {
+    const claimed = exclusive ? await this.claimNew(dir, name, 'directory', path) : undefined;
+    if (claimed) path = await this.claimedLocation(dir, name, claimed, path);
     const ino = await this.prepareCreation(path, exclusive);
-    const handle = await this.io(dir.getDirectoryHandle(name, { create: true }));
+    const handle = claimed ?? (await this.io(dir.getDirectoryHandle(name, { create: true })));
     if (!exclusive) this.remember(path, handle, true);
     const fields = await this.newFields(path, owner, true);
     if (ino !== undefined && fields) {
@@ -2056,16 +2111,20 @@ export class OpfsFs implements KernelFs {
     const dir = parent.handle;
     const name = baseOf(path);
     const physical = resolvePath(parent.path, name);
-    await this.locked(physical, async () => {
-      if (ref) {
-        const where = await this.io(this.root.resolve(dir)).catch(() => null);
-        if (!where || `/${where.join('/')}` !== parent.path) throw fsError('ESTALE', path);
-      }
-      if (await this.handleExists(dir, name)) throw this.taken(physical, path);
-      this.forget(physical);
-      this.refuse(physical);
-      await this.createDirectory(dir, name, physical, owner, true);
-    });
+    await this.locked(
+      physical,
+      async () => {
+        if (ref) {
+          const where = await this.io(this.root.resolve(dir)).catch(() => null);
+          if (!where || `/${where.join('/')}` !== parent.path) throw fsError('ESTALE', path);
+        }
+        if (await this.handleExists(dir, name)) throw this.taken(physical, path);
+        this.forget(physical);
+        this.refuse(physical);
+        await this.createDirectory(dir, name, physical, owner, true);
+      },
+      dir
+    );
   }
 
   async createExclusive(path: string, owner?: NewOwner): Promise<void> {
@@ -2075,18 +2134,23 @@ export class OpfsFs implements KernelFs {
     const dir = parent.handle;
     const name = baseOf(path);
     const physical = resolvePath(parent.path, name);
-    await this.locked(physical, async () => {
-      if (await this.handleExists(dir, name)) throw this.taken(physical, path);
-      this.forget(physical);
-      this.refuse(physical);
-      await this.prepareCreation(physical, true);
-      const handle = await this.io(dir.getFileHandle(name, { create: true }));
-      const now = Date.now();
-      const made = `${parent.path === '/' ? '' : parent.path}/${name}`;
-      void this.remember(made, handle, true);
-      await this.stampNew(made, owner, false);
-      this.touch(now, parent.path, made);
-    });
+    await this.locked(
+      physical,
+      async () => {
+        if (await this.handleExists(dir, name)) throw this.taken(physical, path);
+        this.forget(physical);
+        this.refuse(physical);
+        const claimed = await this.claimNew(dir, name, 'file', physical);
+        const made = claimed ? await this.claimedLocation(dir, name, claimed, physical) : physical;
+        await this.prepareCreation(made, true);
+        const handle = claimed ?? (await this.io(dir.getFileHandle(name, { create: true })));
+        const now = Date.now();
+        void this.remember(made, handle, true);
+        await this.stampNew(made, owner, false);
+        this.touch(now, parentOf(made), made);
+      },
+      dir
+    );
   }
 
   private taken(physical: string, path: string): Error {
@@ -3409,34 +3473,38 @@ export class OpfsFs implements KernelFs {
         expected.parent !== parentId)
     )
       return undefined;
-    return this.locked(to, async () => {
-      if (
-        !(await this.vacantLegacyGeneration(from, to, generation)) ||
-        !(await stillAt(this.root, above, parentId))
-      )
-        return undefined;
-      const found = await directoryAt(parent, name);
-      if (found) return { target: found, existing: true, expected };
-      if (expected && !expected.preparing) return undefined;
-      const target = await bindDirectory(
-        parent,
-        name,
-        async (id) => {
-          const prep: Migration = {
-            generation,
-            source: sourceId,
-            parent: parentId,
-            target: id,
-            preparing: true,
-          };
-          if (!(await this.markMigration(intent, rename, prep, expected))) return false;
-          expected = prep;
-          return true;
-        },
-        () => at(from) === sourceId && at(above) === parentId
-      );
-      return target && { target, existing: false, expected };
-    });
+    return this.locked(
+      to,
+      async () => {
+        if (
+          !(await this.vacantLegacyGeneration(from, to, generation)) ||
+          !(await stillAt(this.root, above, parentId))
+        )
+          return undefined;
+        const found = await directoryAt(parent, name);
+        if (found) return { target: found, existing: true, expected };
+        if (expected && !expected.preparing) return undefined;
+        const target = await bindDirectory(
+          parent,
+          name,
+          async (id) => {
+            const prep: Migration = {
+              generation,
+              source: sourceId,
+              parent: parentId,
+              target: id,
+              preparing: true,
+            };
+            if (!(await this.markMigration(intent, rename, prep, expected))) return false;
+            expected = prep;
+            return true;
+          },
+          () => at(from) === sourceId && at(above) === parentId
+        );
+        return target && { target, existing: false, expected };
+      },
+      parent
+    );
   }
 
   private async recoverLegacyTree(
@@ -3489,9 +3557,9 @@ export class OpfsFs implements KernelFs {
         target,
         {
           directory: (dir, n, rest) =>
-            this.locked(to + rest, () => claimChild(dir, n, 'directory')),
+            this.locked(to + rest, () => claimChild(dir, n, 'directory'), dir),
           file: (dir, n, rest, file) =>
-            this.locked(to + rest, async () => publishFile(dir, n, file)),
+            this.locked(to + rest, async () => publishFile(dir, n, file), dir),
           record: (entry) => manifest.record(entry),
           stamp: (path, before, made) => {
             copies.set(path, { before, made });
