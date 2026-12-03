@@ -807,7 +807,7 @@ The module's default export (or its `main` export) is called with a context and 
         - `context` is a certificate from `net.tlsContext({ cert, key, passphrase })` (or its `fd`); without it the listener's own `cert` serves, and with `select` that one is optional. `alpn` is one of `protocols`, or none; another is `EINVAL` and refuses the handshake. `select` and a fixed `alpn` list together are `EINVAL` (`ERR_TLS_ALPN_CALLBACK_WITH_PROTOCOLS`), as in Node.
         - **A context's own client certificates** ([#1537](https://github.com/ai-ecoverse/slicc-kernel/issues/1537)): `tlsContext` also takes `ca`, `requestCert` and `rejectUnauthorized`, and a handshake whose `select` chose that context checks the client's certificate against them, as Node checks it against the `ca` of the context `SNICallback` chose. Each falls back on its own: the context's `ca`, or the bundled roots when it has none (as a Node context made without `ca`; `ca: []` is an empty store that trusts nobody, as in Node); its `requestCert`, or the listener's; its `rejectUnauthorized`, or the listener's (true when the listener asks for no certificate, Node's default). A context with none of the three checks as the listener does. `requestCert: false` asks this handshake for no certificate even when the listener requires one. They need tls-engine 4.3.0-2's `tls_server_select2`, which applies them to that handshake only; on an engine without it (a Worker's own `tlsEngine`), `tlsContext` with any of them is `ENOTSUP`.
         - `refuse` sends a fatal alert and ends the handshake: `'unrecognized_name'` (112), `'no_application_protocol'` (120), `'handshake_failure'` (40), `'access_denied'` (49) or `'internal_error'` (80), or the number. A `select` that throws refuses with 40, and one that doesn't answer within `handshakeTimeout` times the handshake out. On a listener the connection is dropped and the listener keeps accepting; `secure()` rejects with the error.
-        - **A context is a descriptor of the process that made it**, in its fd table and counted against its limit: it's close-on-exec, a forked child shares it, and the engine frees it when the last descriptor on it closes (`close()`, or the process ends). `select` can only name a context its own process holds: any other number, another process's context or a descriptor that isn't a context, is `EBADF`, and the handshake is refused without touching that key. A process holds at most 64 contexts (`EMFILE` beyond). Its key is handled as `listen`'s.
+        - **A context is a descriptor of the process that made it**, in its fd table and counted against its limit: it's close-on-exec, a forked child shares it, and the engine frees it when the last descriptor on it closes (`close()`, or the process ends). `select` can only name a context its own process holds: any other number, another process's context or a descriptor that isn't a context, is `EBADF`, and the handshake is refused without touching that key. A process holds at most 64 contexts (`EMFILE` beyond). A context made on a full fd table is `EMFILE` too: the table is left as it was, and the engine frees that context's key and its own `ca` store once ([#2381](https://github.com/ai-ecoverse/slicc-kernel/issues/2381)). Its key is handled as `listen`'s.
       - **The key:** the kernel hands it to the engine once per listener (once per `secure()` call) and wipes its own copies; the engine keeps its copy until the listener is closed, and not in errors, logs, `ps`, `/proc` or the page. A forked child that inherits the listener shares that one copy, and it's freed when the last process closes it. **The program's own `key` string or `Buffer` stays in its realm**: JavaScript strings can't be wiped, so the kernel can't erase what the program holds.
     - **Sealed values in an A2 session** ([#1090](https://github.com/ai-ecoverse/slicc-kernel/issues/1090)) are substituted only at a credential position, only in a session the kernel verified itself (by its bundled roots, or by a vault anchor), and only as the vault allows. `substitutes` means the session **may** substitute: a placeholder at a recognized position will be offered to the vault, and whether a value comes back is the vault's and the anchor check's decision. It's true when all of these hold:
       - `verified` is true, or the engine can verify a chain on its own (wasm-tls-engine 4.2.0-5's `tls_chain_verify`) and the server name isn't an IP literal, so a vault anchor may verify the session (below);
@@ -1288,7 +1288,7 @@ Programs mount and unmount with `mount(2)` and `umount2(2)`, so a `mount`/`umoun
 
 A process's working directory is the directory it changed into, not just its path ([#1164](https://github.com/ai-ecoverse/slicc-kernel/issues/1164)). The kernel records the directory's inode when a process starts and at every `chdir`. A forked child shares its parent's, and so does a spawned child unless the spawn changes directory.
 - **When the directory is renamed** (`mv d x`, by the process itself, another process or another tab on the same root), the process follows it, as on Linux ([#1988](https://github.com/ai-ecoverse/slicc-kernel/issues/1988)). The kernel moves the name it holds for the directory, and the process's next relative lookup takes the new one, so relative names and `..` resolve from `x` even when `d` is then a new directory or a symlink elsewhere. `getcwd` and `/bin/pwd` say `x`, and a child it starts starts there. That holds for WASI and WASIX programs and for Emscripten programs with their glue or run by the kernel. bash's own `$PWD` and `cd ..` stay logical.
-- **Open directory descriptors and WASIX spawn file actions** also follow a rename. A relative lookup, `fstat`, `fchmod` or `futimens` on an open directory uses its new name. A spawn holds the physical directory checked by its `chdir` or `fchdir` action through child startup; if the old name is reused, it does not silently start in the replacement. An `fchdir` action can start the child in an already removed directory. Closing the fd does not lose the child's reference to the parent. Subsequent spawn actions can enter or open `.` and walk `..` through retained parents, including for an executable such as `../tool`. A relative open uses the held directory through descriptor installation. A shared OPFS root without a namespace lock returns `ENOTSUP` for that open rather than following an unchecked name.
+- **Open directory descriptors and WASIX spawn file actions** also follow a rename. A relative lookup, `fstat`, `fchmod` or `futimens` on an open directory uses its new name. A spawn holds the physical directory checked by its `chdir` or `fchdir` action through child startup; if the old name is reused, it does not silently start in the replacement. An `fchdir` action can start the child in an already removed directory. Closing the fd does not lose the child's reference to the parent. Subsequent spawn actions can enter or open `.` and walk `..` through retained parents, including for an executable such as `../tool`. A relative open uses the held directory through descriptor installation. A shared OPFS root without a namespace lock returns `ENOTSUP` for that open rather than following an unchecked name. On fork, Emscripten glue inherits each open VFS directory through its kernel descriptor, not by reopening its name. Duplicate descriptors remain usable independently after a rename or removal. The fixed in-memory roots `/`, `/dev`, `/proc`, and `/sys` can be reopened by name after the glue checks that the stream is the root itself. For other directories without an inheritable identity, including `/dev/shm`, kernel fork returns `ENOTSUP` instead of reopening a name.
 - **When the directory is replaced:** if it's removed, or something else takes its name (`rm -r d; mkdir d`, `rm -r d; mv n d`, from this kernel or from another tab on the same root), the process keeps the removed directory:
   - a wasip1 program's `.` (its `.` preopen) can't be opened or listed (`ENOENT`, an empty listing for its preopen descriptor);
   - its relative lookups and creates are `ENOENT`. Emscripten glue does not use a display name ending in ` (deleted)` as a lookup directory. Absolute paths and paths relative to another directory descriptor do not depend on the removed cwd;
@@ -1850,6 +1850,62 @@ The Biome, TypeScript, lefthook, Renovate and CI configuration comes from [slicc
 After `npm run build`, `node --import fake-indexeddb/auto tools/big-file.mjs [bytes]` runs a manual memory check with the public Node kernel. It writes a file of that size (64 MiB by default) on tmpfs, checks the byte count, and reports peak RSS and the increase over warm-up RSS divided by the file size. A 256 MiB file peaks at about 1.8 times its size. Before ranged I/O (#127), a 1.1 GiB file peaked at 18 GB of RSS. **Do not run it past 1 GiB on a workstation.** It refuses anything over 256 MiB unless `SLICC_BIG_FILE_I_HAVE_THE_RAM=1` is set. Measure a small file and extrapolate instead.
 
 `node tools/on-base.mjs [--base <ref>] [--head <ref>] [--name <pattern>] <test file>...` runs Node test files on the base, as the review does for a fix. It unpacks the merge base with `origin/main` (or `--base`) into a temporary directory, adds every file under `test/` that the working tree (or `--head`) changed, builds it, runs the files there one at a time and lists which tests fail and which pass. It ends with `on-base: PASS` when at least one test fails on base, and with `on-base: FAIL` and exit 1 when none does. A file that can't load on base doesn't count, and a file that drives Chrome (it imports `./chrome.mjs` or `@ai-ecoverse/slicc-shared-web/harness`) is refused with exit 2: those rows run on CI. It reuses `node_modules` when the base has the same `package-lock.json`, and runs `npm ci` in the base otherwise.
+
+### Models
+
+TLA+ models of the kernel's concurrent protocols, checked with
+[everystate](https://github.com/mattzcarey/everystate) (a devDependency, no Java), in `docs/models/`. Tests check the
+orders of steps someone thought to write; a model checks every order of the steps of a small,
+bounded case, which is where leader hand-overs, signals and messages in flight between tabs go
+wrong. A pass covers the model at its bounds, not the code: what keeps the two together is below.
+
+```sh
+npm run models                    # every model; test/integration/models.test.mjs runs them too
+npm run models -- LockService     # one
+npm run models -- --list          # what there is
+cd docs/models && npx everystate -config LockServiceBrokenMirror.cfg LockService.tla   # a trace
+```
+
+#### What a model has
+
+- **`Foo.tla`**, the model, its header saying what each action stands for in the code (one action
+  per step that can interleave with others: a channel message, a Web Lock grant, a signal, an
+  `await`) and the promises it checks.
+- **A `Code:` block** in that header: each file and top-level function (or `Class.method`) the
+  model stands for, with a fingerprint of its tokens once its TypeScript types are stripped
+  (comments, types and layout do not count). The test fails when one of them changes: compare the
+  model with the code, change the model where they differ, then `npm run models -- --stamp Foo`.
+  Stamping without comparing defeats the check.
+- **`Foo.cfg`**, the configuration that must hold: the bounds and the properties. It is checked
+  on every pull request with `-workers auto`, and fails after `LIMIT_MS` (`test/integration/models.mjs`).
+  Bigger bounds are for `npx everystate -workers auto` by hand.
+- **`FooBroken*.cfg`**, at least one: the model with a guard of the code taken away (a constant
+  that switches it off), which must break a promise. A model that never failed proves nothing.
+
+#### How to write one
+
+Follow the skill that comes with everystate: `node_modules/everystate/skills/formal-verification/SKILL.md`.
+For the kernel:
+
+- Model what the code does, statement by statement, not what its comment says. Include the
+  failures a browser has: a tab that closes at any point (its Web Locks pass on, its messages in
+  flight are still delivered), a signal at any `await`, a BroadcastChannel message that arrives
+  after a later one from another tab.
+- Say what timing the model assumes, and model it where it matters (LockService's `Timing`).
+- A violation on the code as it is is a bug to fix, with a test of `test/integration` that drives
+  the trace against the real code and fails before the fix. Never weaken a property to get a pass.
+
+#### LockService
+
+`flock(2)` across kernels on one root: `LockService` in `src/kernel/lock-service.ts` over
+`FlockTable` in `src/kernel/locks.ts`. Each Broken configuration is the code without one fix:
+
+| configuration | breaks | the trace |
+| --- | --- | --- |
+| `BrokenCancel` | `Agree` | A signal reaches a follower blocked in `flock()` after the leader granted its `fwait` but before the reply arrives. `ask()` rejects with `EINTR` and posts `cancel`, which the leader, no longer waiting on that id, ignores. The leader keeps the lock for a process told it has none, until the file is closed. |
+| `BrokenLeadSignals` | `Interruptible` | A follower blocked in `flock()` becomes leader. `lead()` clears `pending` and serves the ask without its id, so `FlockTable.wait` gets a signal that never aborts, and `ask()`'s abort listener finds nothing to cancel. The `flock()` ignores the signal, waits for the lock and takes it. |
+| `BrokenMirror` | `Agree` | A follower holding `LOCK_SH` fails a `LOCK_EX \| LOCK_NB`. The leader's `FlockTable.set` dropped the shared lock, as Linux does; `flockSet` updates the mirror only `if (ok)`. When the leader goes, `reassert` hands the phantom lock to the next leader, and the file stays locked for nobody. |
+| `BrokenTiming` | `Agree` | The assumption that a kernel has read what was posted before the leader's tab closed by the time the Web Lock passes to it. Without it the model finds races that need a channel message to be slower than the Web Lock's hand-over. |
 
 ### CI and releases
 
