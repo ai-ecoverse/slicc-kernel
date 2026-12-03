@@ -4,8 +4,11 @@ import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { MemoryMeta, openMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
+import { FdTable } from '../../src/kernel/fd-table.ts';
+import { WasmProcess } from '../../src/kernel/process.ts';
 import { Launcher } from '../../src/launcher.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
+import { DEPARTED_PARENT } from '../../src/realm/sync-fs-wire.ts';
 
 async function peers(t, options = { locks: null }, indexed = false) {
   const name = crypto.randomUUID();
@@ -111,9 +114,7 @@ test('one recursive remove snapshots only directories held by a peer, without li
   assert.deepEqual((await second).descendants, []);
 });
 
-test('a held parent lookup waits for a delayed peer rename notice instead of entering the replacement (#2288)', {
-  timeout: 10000,
-}, async (t) => {
+async function delayedParent(t) {
   const { fs, other } = await peers(t, { locks: null }, true);
   const removed = nextChange(other, (c) => c.removed?.directoryPath === '/p/d');
   const pending = Promise.withResolvers();
@@ -140,6 +141,43 @@ test('a held parent lookup waits for a delayed peer rename notice instead of ent
   const wrong = await other.lstat('/p');
   assert.equal((await other.lstat('/real')).ino, original.ino);
   assert.notEqual(wrong.ino, original.ino);
+  return { table, slot, other, deliver, wrong, peer };
+}
+
+for (const op of ['cwd-parent', 'cwd-chdir']) {
+  for (const cancel of [false, true]) {
+    test(`a ${op} peer rename wait ${cancel ? 'is interruptible' : 'times out without a notice'} (#2317)`, {
+      timeout: 10000,
+    }, async (t) => {
+      const { peer, other, table, slot, deliver } = await delayedParent(t);
+      const pid = 17;
+      peer.cwdSlots.set(pid, slot);
+      const proc = new WasmProcess(pid, new FdTable(), { fs: other, ...peer.heldFor(pid, slot) });
+      const abort = new AbortController();
+      const blocked = t.mock.fn(() => {
+        if (cancel) queueMicrotask(() => abort.abort());
+      });
+      const request = op === 'cwd-parent' ? { op } : { op, path: '..', fd: DEPARTED_PARENT };
+      try {
+        const reply = await proc.syscall(request, abort.signal, blocked);
+        assert.equal(reply.errno, cancel ? 'EINTR' : 'ENOENT');
+        assert.equal(blocked.mock.callCount(), 1);
+        assert.equal(table.stateOf(slot).dead, true);
+        assert.equal(peer.cwdSlots.get(pid), slot);
+        deliver();
+        const later = await proc.syscall({ op: 'cwd-parent' });
+        assert.equal(later.json.root, '/real');
+      } finally {
+        table.release(slot);
+      }
+    });
+  }
+}
+
+test('a held parent lookup waits for a delayed peer rename notice instead of entering the replacement (#2288)', {
+  timeout: 10000,
+}, async (t) => {
+  const { other, table, slot, deliver, wrong } = await delayedParent(t);
   const checked = Promise.withResolvers();
   const lookup = async (path) => {
     const st = await other.lstat(path);

@@ -101,6 +101,15 @@ static void fdname(char *out, int fd) {
 static int rows(const char *row) {
   char path[96], target[128];
   struct stat st, before;
+  if (!strcmp(row, "removed-parent")) {
+    if (mkdir("p", 0755) || mkdir("p/d", 0755)) return 1;
+    int fd = open("p/d", O_RDONLY | O_DIRECTORY);
+    if (fd < 0 || rmdir("p/d") || rmdir("p") || mkdir("p", 0755)) return 2;
+    if (fchdir(fd) || close(fd) || chdir("..")) return 3;
+    if (getcwd(target, sizeof(target)) || errno != ENOENT) return 4;
+    if (chdir("..")) return 5;
+    return !getcwd(target, sizeof(target)) || strcmp(target, "/tmp");
+  }
   if (mkdir("d", 0755)) return 1;
   int d = open("d", O_DIRECTORY | O_RDONLY);
   if (d < 0) return 2;

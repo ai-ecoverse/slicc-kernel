@@ -74,14 +74,7 @@ interface Handle {
   write: boolean;
 }
 
-export function tmpfs(): FilesystemHandlers {
-  let inodes = 0;
-  const make = (kind: Node['kind'], mode: number, from?: Node, owner?: DriverOwner): Node =>
-    created(++inodes, kind, mode, from, owner);
-  const root = make('directory', 0o40755);
-  const handles = new Map<number, Handle>();
-  let nextFh = 0;
-
+function tree(root: Node) {
   const parts = (path: string) => path.split('/').filter(Boolean);
   const place = (dir: Node, name: string, node: Node): void => {
     dir.children.set(name, node);
@@ -105,6 +98,31 @@ export function tmpfs(): FilesystemHandlers {
     if (dir.kind !== 'directory') throw fsError('ENOTDIR', path);
     return { dir, name };
   }
+  return { parts, place, find, parent };
+}
+
+export function tmpfs(): FilesystemHandlers {
+  let inodes = 0;
+  const make = (kind: Node['kind'], mode: number, from?: Node, owner?: DriverOwner): Node =>
+    created(++inodes, kind, mode, from, owner);
+  const root = make('directory', 0o40755);
+  const handles = new Map<number, Handle>();
+  let nextFh = 0;
+
+  const { parts, place, find, parent } = tree(root);
+  function createEntry(
+    path: string,
+    kind: 'file' | 'fifo' | 'directory',
+    mode: number,
+    owner?: DriverOwner,
+    id?: number | string
+  ) {
+    const { dir, name } = parent(path);
+    if (id !== undefined && dir.ino !== id) throw fsError('ESTALE', path);
+    if (dir.children.has(name)) throw fsError('EEXIST', path);
+    place(dir, name, make(kind, mode, dir, owner));
+  }
+
   const handle = (fh: number): Handle => {
     const found = handles.get(fh);
     if (!found) throw fsError('EBADF', `handle ${fh}`);
@@ -161,16 +179,14 @@ export function tmpfs(): FilesystemHandlers {
       handle(fh);
       handles.delete(fh);
     },
+    async createChecked(path, id, kind, owner) {
+      createEntry(path, kind, kind === 'fifo' ? 0o10644 : 0o100644, owner, id);
+    },
     async mkfifo(path, owner) {
-      const { dir, name } = parent(path);
-      if (dir.children.has(name)) throw fsError('EEXIST', path);
-      place(dir, name, make('fifo', 0o10644, dir, owner));
+      createEntry(path, 'fifo', 0o10644, owner);
     },
     async mkdir(path, owner, parentId) {
-      const { dir, name } = parent(path);
-      if (parentId !== undefined && parentId !== dir.ino) throw fsError('ESTALE', path);
-      if (dir.children.has(name)) throw fsError('EEXIST', path);
-      place(dir, name, make('directory', 0o40755, dir, owner));
+      createEntry(path, 'directory', 0o40755, owner, parentId);
     },
     async rmdir(path) {
       const { dir, name } = parent(path);
