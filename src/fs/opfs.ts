@@ -1436,6 +1436,13 @@ export class OpfsFs implements KernelFs {
     this.saveDirectoryTimes();
   }
 
+  private touchCreated(stamp: DirectoryStamp, parent: string, path: string, ino?: number): void {
+    this.notifyDirectories([parent, path]);
+    this.queueDirTime(parent, stamp);
+    this.queueDirTime(path, ino === undefined ? stamp : { ...stamp, ino });
+    this.saveDirectoryTimes();
+  }
+
   private saveDirectoryTimes(): void {
     if (!this.dirDirty.size) return;
     this.flushing.dir ??= Promise.resolve()
@@ -2094,8 +2101,7 @@ export class OpfsFs implements KernelFs {
     } else {
       if (fields)
         await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
-      this.touch(stamp, parentOf(path));
-      this.queueDirTime(path, ino === undefined ? stamp : { ...stamp, ino });
+      this.touchCreated(stamp, parentOf(path), path, ino);
     }
   }
 
@@ -2163,8 +2169,7 @@ export class OpfsFs implements KernelFs {
       const made = `${parent.path === '/' ? '' : parent.path}/${name}`;
       void this.remember(made, handle, true);
       await this.stampNew(made, owner, false);
-      this.touch(stamp, parent.path);
-      this.queueDirTime(made, { ...stamp, ino });
+      this.touchCreated(stamp, parent.path, made, ino);
     });
   }
 
