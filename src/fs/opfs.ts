@@ -1,11 +1,12 @@
 import { SHARED_TTL_MS } from './changes.ts';
-import { claimChild, directoryAt, stillAt } from './legacy-copy.ts';
+import { bindDirectory, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
 import {
   fillMissing,
   type Migration,
   matchingChildren,
   publishFile,
   sameMigration,
+  samePhase,
 } from './legacy-partial.ts';
 import { longParent, overName, overPath } from './limits.ts';
 import {
@@ -3317,10 +3318,11 @@ export class OpfsFs implements KernelFs {
   private async markMigration(
     intent: string,
     rename: NonNullable<MetaEntry['rename']>,
-    migration: Migration
+    migration: Migration,
+    expected: Migration | undefined
   ): Promise<boolean> {
     let saved = false;
-    await this.meta.update(intent, (entry) => {
+    await (this.meta.updateDurably ?? this.meta.update).call(this.meta, intent, (entry) => {
       const r = entry?.rename;
       if (
         !r ||
@@ -3328,7 +3330,7 @@ export class OpfsFs implements KernelFs {
         r.at !== rename.at ||
         r.from !== rename.from ||
         r.to !== rename.to ||
-        (r.migration && !sameMigration(r.migration, migration))
+        !samePhase(r.migration, expected)
       )
         return entry;
       saved = true;
@@ -3343,6 +3345,55 @@ export class OpfsFs implements KernelFs {
       (await stillAt(this.root, parentOf(to), proof.parent)) &&
       (await stillAt(this.root, to, proof.target))
     );
+  }
+
+  private async legacyTarget(
+    intent: string,
+    rename: NonNullable<MetaEntry['rename']>,
+    parent: FileSystemDirectoryHandle,
+    origin: Pick<Migration, 'generation' | 'source' | 'parent'>,
+    at: (path: string) => string | undefined
+  ) {
+    const { from, to } = rename,
+      above = parentOf(to);
+    const { generation, source: sourceId, parent: parentId } = origin;
+    const name = baseOf(to);
+    let expected = rename.migration;
+    if (
+      expected &&
+      (expected.generation !== generation ||
+        expected.source !== sourceId ||
+        expected.parent !== parentId)
+    )
+      return undefined;
+    return this.locked(to, async () => {
+      if (
+        !(await this.vacantLegacyGeneration(from, to, generation)) ||
+        !(await stillAt(this.root, above, parentId))
+      )
+        return undefined;
+      const found = await directoryAt(parent, name);
+      if (found) return { target: found, existing: true, expected };
+      if (expected && !expected.preparing) return undefined;
+      const target = await bindDirectory(
+        parent,
+        name,
+        async (id) => {
+          const prep: Migration = {
+            generation,
+            source: sourceId,
+            parent: parentId,
+            target: id,
+            preparing: true,
+          };
+          if (!(await this.markMigration(intent, rename, prep, expected))) return false;
+          expected = prep;
+          return true;
+        },
+        () => at(from) === sourceId && at(above) === parentId
+      );
+      return target && { target, existing: false, expected };
+    });
   }
 
   private async recoverLegacyTree(
@@ -3364,32 +3415,26 @@ export class OpfsFs implements KernelFs {
     const sourceId = await cleanupId(source),
       parentId = await cleanupId(parent);
     if (!sourceId || !parentId) return false;
-    const name = baseOf(to);
-    const dest = await this.locked(to, async () => {
-      if (
-        !(await this.vacantLegacyGeneration(from, to, generation)) ||
-        !(await stillAt(this.root, above, parentId))
-      )
-        return undefined;
-      const found = await directoryAt(parent, name);
-      if (found) return { target: found, existing: true };
-      if (rename.migration) return undefined;
-      const target = await claimChild(parent, name, 'directory');
-      return target && { target, existing: false };
-    });
+    const dest = await this.legacyTarget(
+      intent,
+      rename,
+      parent,
+      { generation, source: sourceId, parent: parentId },
+      lookup.bind(this.root)
+    );
     if (!dest) return false;
-    const { target, existing } = dest,
+    const { target, existing, expected } = dest,
       targetId = await cleanupId(target);
     if (!targetId) return false;
     const proof = { generation, source: sourceId, parent: parentId, target: targetId };
-    if (rename.migration && !sameMigration(rename.migration, proof)) return false;
+    if (expected && !sameMigration(expected, proof)) return false;
     if (existing) {
       const count = await matchingChildren(source, target, false);
-      if (count === undefined || (!count && !rename.migration)) return false;
+      if (count === undefined || (!count && !expected)) return false;
     }
     if (
       !(await this.migrationLocated(from, to, proof)) ||
-      !(await this.markMigration(intent, rename, proof))
+      !(await this.markMigration(intent, rename, proof, expected))
     )
       return false;
     const copies = new Copies(this.meta, intent),
@@ -3419,7 +3464,7 @@ export class OpfsFs implements KernelFs {
     if (
       !owner?.rename?.migration ||
       owner.rename.at !== rename.at ||
-      !sameMigration(owner.rename.migration, proof) ||
+      !samePhase(owner.rename.migration, proof) ||
       !(await this.vacantLegacyGeneration(from, to, generation)) ||
       !(await this.migrationLocated(from, to, proof))
     )
@@ -3438,7 +3483,7 @@ export class OpfsFs implements KernelFs {
           !!current?.rename?.migration &&
           current.rename.at === rename.at &&
           current.rename.sourceCleanup === undefined &&
-          sameMigration(current.rename.migration, proof) &&
+          samePhase(current.rename.migration, proof) &&
           mark?.vacated === true &&
           mark.ino === generation &&
           !mark.copyCommit &&

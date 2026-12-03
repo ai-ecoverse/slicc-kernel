@@ -186,8 +186,16 @@ class Files implements Overlay {
     if (row) this.put({ ...row, ...change }, id);
   }
 
-  create(parent: number, name: string, dir: boolean): number {
-    const id = this.nextNode++;
+  reserveDirectoryId(): number {
+    this.store.flush();
+    const row = this.store.row(
+      "INSERT INTO slicc_schema(part,version) VALUES ('prepared-directory',1) ON CONFLICT(part) DO UPDATE SET version=version+1 WHERE version<9007199254740990 RETURNING version"
+    );
+    if (!row) return fail('QuotaExceededError', 'directory identities exhausted');
+    return -Number(row.version) - 1;
+  }
+
+  create(parent: number, name: string, dir: boolean, id = this.nextNode++): number {
     this.put({ id, parent, name, dir, size: 0, modified: Date.now(), version: 0 }, id);
     this.store.settle();
     return id;
@@ -813,6 +821,28 @@ class SqliteDirectoryHandle extends SqliteHandle {
       if (!dir?.dir) return undefined;
     }
     return String(dir.id);
+  }
+
+  async prepareExclusiveDirectory(
+    name: string,
+    bind: (id: string) => Promise<boolean>,
+    stable: () => boolean
+  ): Promise<SqliteDirectoryHandle | undefined> {
+    this.present();
+    valid(name);
+    const files = this.files;
+    if (files.child(this.id, name)) return undefined;
+    const id = files.reserveDirectoryId();
+    if (!(await bind(String(id)))) return undefined;
+    const created = files.store.batch(() => {
+      this.present();
+      if (!stable() || files.node(id) || files.child(this.id, name)) return false;
+      files.create(this.id, name, true, id);
+      return true;
+    });
+    if (!created) return undefined;
+    files.store.flush();
+    return new SqliteDirectoryHandle(files, id, name);
   }
 
   async copyFileExclusive(name: string, file: File): Promise<SqliteFileHandle | undefined> {
