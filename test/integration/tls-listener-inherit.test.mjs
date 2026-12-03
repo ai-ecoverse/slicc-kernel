@@ -87,6 +87,64 @@ export default async function main(ctx) {
 }
 `;
 
+const RAW = `const dec = new TextDecoder();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const code = (p) => p.then((v) => (v instanceof Uint8Array ? dec.decode(v) : v), (e) => e.code);
+export default async function main(ctx) {
+  const o = JSON.parse(ctx.argv[1]);
+  const l = await ctx.net.listen({ tls: { cert: o.own.cert, key: o.own.key, ca: o.ca, requestCert: true } });
+  const accepting = l.accept().catch((e) => e.code);
+  const client = await ctx.net.connect({ host: 'localhost', port: l.port });
+  const out = {};
+  for (let i = 0; i < 100 && !out.fd; i++) {
+    for (let fd = 3; fd < 16; fd++) {
+      if (fd === l.fd || fd === client.fd) continue;
+      const wrote = await code(ctx.write(fd, 'leak'));
+      if (wrote === 'EBADF') continue;
+      out.fd = true;
+      out.write = wrote;
+      out.read = await Promise.race([code(ctx.read(fd, 16)), sleep(1000).then(() => 'blocked')]);
+      break;
+    }
+    if (!out.fd) await sleep(20);
+  }
+  const reader = client.readable.getReader();
+  out.client = await Promise.race([reader.read().then((r) => (r.value ? dec.decode(r.value) : 'end')), sleep(1000).then(() => 'nothing')]);
+  reader.releaseLock();
+  await client.close();
+  await l.close();
+  out.accept = await accepting;
+  ctx.write(1, JSON.stringify(out) + '\\n');
+  return 0;
+}
+`;
+
+test("a JavaScript program's own fd read or write on a TLS listener's accepted connection before its handshake is EPROTO, so nothing reaches the client in plaintext (#2331)", {
+  timeout: 120_000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasm-tls-engine');
+  await kernel.writeFile(
+    '/node_modules/tlsraw/package.json',
+    JSON.stringify({
+      name: 'tlsraw',
+      slicc: { commands: { tlsraw: { abi: 'js', module: 'bin/tlsraw.mjs' } } },
+    })
+  );
+  await kernel.writeFile('/node_modules/tlsraw/bin/tlsraw.mjs', RAW);
+  const own = selfSigned('localhost');
+  const ca = makeCa('raw CA');
+  const r = await kernel.run(['tlsraw', JSON.stringify({ own, ca: ca.pem })], { cwd: '/' });
+  assert.equal(r.stderr, '');
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(
+    out,
+    { fd: true, write: 'EPROTO', read: 'EPROTO', client: 'nothing', accept: 'EBADF' },
+    JSON.stringify(out)
+  );
+});
+
 test("a WASI program that inherits a TLS listener through spawn's fds can't accept a connection from it in plaintext, and the listener's own accept still serves it over TLS (#2331)", {
   timeout: 120_000,
 }, async (t) => {
