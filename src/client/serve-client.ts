@@ -8,7 +8,7 @@ import {
   type Guard,
   inParent,
   listable,
-  makeIn,
+  mkdirParents,
   readable,
   removable,
   renamable,
@@ -101,7 +101,6 @@ const CLIENT_CHECKS: Readonly<Record<string, ClientCheck>> = {
   stat: (g, at) => searchable(g, 'stat', at(0), true),
   lstat: (g, at) => searchable(g, 'lstat', at(0), false),
   readdir: (g, at) => listable(g, 'readdir', at(0)),
-  mkdir: (g, at) => makeIn(g, 'mkdir', at(0)),
   rm: (g, at) => removable(g, 'rm', at(0)),
   rename: (g, at) => renamable(g, at(0), at(1)),
   realpath: (g, at) => searchable(g, 'realpath', at(0), true),
@@ -130,10 +129,14 @@ async function fsCall(
   g?: Guard
 ): Promise<Answer> {
   const path = (i: number) => fs.resolvePath('/', String(args[i]));
+  if (g && method === 'mkdir') {
+    const own = owner && made(owner);
+    await mkdirParents({ ...g, fs }, path(0), fs, own);
+    return { result: true };
+  }
   if (g) {
     try {
-      const checked = await (CLIENT_CHECKS[method] as ClientCheck)(g, path);
-      if (checked === 'existing-directory') return { result: true };
+      await (CLIENT_CHECKS[method] as ClientCheck)(g, path);
     } catch (err) {
       if (method === 'exists') return { result: false };
       throw err;
