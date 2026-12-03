@@ -53,7 +53,7 @@ const under = (path: string, changed: string): boolean =>
 export interface HeldDirectory {
   meta: DirectoryLocation;
   id: string;
-  current(): Promise<string>;
+  stat(): Promise<FsStat>;
   readonly snapshot?: FsStat | undefined;
 }
 
@@ -248,19 +248,34 @@ export class CwdTable {
     if (hold?.waiters) for (const wake of hold.waiters) wake();
   }
 
-  private waitForNotice(hold: TrackedDirectory, deadline: number): Promise<boolean> | false {
+  private waitForNotice(
+    hold: TrackedDirectory,
+    deadline: number,
+    blocking?: () => AbortSignal
+  ): Promise<boolean> | false {
     const left = deadline - performance.now();
     if (!this.crowded() || left <= 0) return false;
-    return new Promise((resolve) => {
+    const signal = blocking?.();
+    if (signal?.aborted) throw fsError('EINTR', '..');
+    return new Promise((resolve, reject) => {
       const waiters = (hold.waiters ??= new Set());
-      const finish = (notified: boolean) => {
+      const clean = () => {
         clearTimeout(timer);
         waiters.delete(wake);
+        signal?.removeEventListener('abort', abort);
+      };
+      const finish = (notified: boolean) => {
+        clean();
         resolve(notified);
+      };
+      const abort = () => {
+        clean();
+        reject(fsError('EINTR', '..'));
       };
       const wake = () => finish(true);
       const timer = setTimeout(() => finish(false), left);
       waiters.add(wake);
+      signal?.addEventListener('abort', abort);
     });
   }
 
@@ -302,7 +317,8 @@ export class CwdTable {
     current: () => number | undefined,
     stat: (path: string) => Promise<FsStat>,
     search: (st: FsStat) => void,
-    enter: (slot: number, path: string) => HeldCwdReply
+    enter: (slot: number, path: string) => HeldCwdReply,
+    blocking?: () => AbortSignal
   ): Promise<HeldCwdReply> {
     const h = this.location(current());
     const p = this.searchedParent(h, search);
@@ -315,7 +331,7 @@ export class CwdTable {
       if (this.location(current()) !== h) throw fsError('ENOENT', '..');
       if (p.meta.dir !== path || dead !== (p.meta.detached === true)) continue;
       if (!st?.isDirectory || st.ino === undefined || p.id !== `${st.dev ?? 0}:${st.ino}`) {
-        if (!dead && (await this.waitForNotice(p, deadline))) continue;
+        if (!dead && (await this.waitForNotice(p, deadline, blocking))) continue;
         throw fsError('ENOENT', '..');
       }
       this.searchedParent(h, search);
@@ -327,7 +343,11 @@ export class CwdTable {
     throw fsError('EAGAIN', '..');
   }
 
-  async departedParent(slot: number | undefined, search: (stat: FsStat) => void) {
+  async departedParent(
+    slot: number | undefined,
+    search: (stat: FsStat) => void,
+    blocking?: () => AbortSignal
+  ) {
     const h = this.location(slot);
     const parent = this.searchedParent(h, search);
     const deadline = performance.now() + RENAME_WAIT_SHARED_MS;
@@ -338,7 +358,7 @@ export class CwdTable {
       if (path !== parent.meta.dir) continue;
       if (parent.meta.detached || this.location(slot) !== h) throw fsError('ENOENT', '..');
       if (id !== parent.id) {
-        if (await this.waitForNotice(parent, deadline)) continue;
+        if (await this.waitForNotice(parent, deadline, blocking)) continue;
         throw fsError('ENOENT', '..');
       }
       this.searchedParent(h, search);
@@ -488,8 +508,11 @@ export interface HeldOptions {
   cwdState?: { seen: number; dead: boolean };
   cwdCheck?: () => Promise<CwdAnswer>;
   cwdRoute?: () => { root: string; id: string } | null;
-  cwdParent?: (search: (stat: FsStat) => void) => Promise<{ root: string; id: string }>;
-  cwdUp?: (search: (stat: FsStat) => void) => Promise<HeldCwdReply>;
+  cwdParent?: (
+    search: (stat: FsStat) => void,
+    blocking?: () => AbortSignal
+  ) => Promise<{ root: string; id: string }>;
+  cwdUp?: (search: (stat: FsStat) => void, blocking?: () => AbortSignal) => Promise<HeldCwdReply>;
   cwdChdir?: ChangeDirectory;
 }
 

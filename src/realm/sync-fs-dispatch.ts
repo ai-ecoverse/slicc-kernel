@@ -1060,7 +1060,8 @@ export function staleFdCount(): number {
 
 export async function dispatchSyncFs(
   req: SyncFsRequest,
-  viewer?: Readonly<Cred>
+  viewer?: Readonly<Cred>,
+  cancelled?: AbortSignal
 ): Promise<SyncFsResult> {
   served++;
   const original = resolveSyncFsToken(req.token);
@@ -1076,28 +1077,39 @@ export async function dispatchSyncFs(
     return serveRequest(entry, { ...req, path });
   }
   if (!req.directory && !req.targetDirectory) return serveRequest(entry, req);
-  return routedRequest(entry, req);
+  return routedRequest(entry, req, cancelled);
 }
 
 function beneath(path: string, root: string): boolean {
   return root === '/' || path === root || path.startsWith(`${root}/`);
 }
 
-async function rebase(entry: SyncFsTokenEntry, route: DirectoryRoute | undefined, path: string) {
+async function rebase(
+  entry: SyncFsTokenEntry,
+  route: DirectoryRoute | undefined,
+  path: string,
+  cancelled?: AbortSignal
+) {
   if (!route || !beneath(path, route.root)) return { path };
-  const root = await entry.directoryPath?.(route.fd, route.id);
+  const root = await entry.directoryPath?.(route.fd, route.id, cancelled);
   if (root === undefined) throw syncError('EBADF', path);
   const tail = path.slice(route.root.length).replace(/^\/+/, '');
   return { path: tail ? joinName(root, tail) : root, start: root };
 }
 
-async function routedRequest(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<SyncFsResult> {
+async function routedRequest(
+  entry: SyncFsTokenEntry,
+  req: SyncFsRequest,
+  cancelled?: AbortSignal
+): Promise<SyncFsResult> {
   try {
     const pair = NAMING.has(req.op);
     const src =
       !pair && req.targetDirectory?.path === req.path ? req.targetDirectory : req.directory;
-    const from = await rebase(entry, src, req.path);
-    const to = pair ? await rebase(entry, req.targetDirectory, req.arg2 ?? '') : undefined;
+    const from = await rebase(entry, src, req.path, cancelled);
+    const to = pair
+      ? await rebase(entry, req.targetDirectory, req.arg2 ?? '', cancelled)
+      : undefined;
     return await serveRequest(
       {
         ...entry,

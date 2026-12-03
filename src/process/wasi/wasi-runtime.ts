@@ -422,10 +422,10 @@ function wireSpawnSetup(
     kernelResult(transport, { op: 'spawn-enter', attrs, cwd });
     return {
       host: view,
-      directory: (next) =>
+      directory: (next, live) =>
         kernelResult(transport, {
           op: 'spawn-step',
-          step: { op: 'spawn-directory', ...(next ? { next } : {}) },
+          step: { op: 'spawn-directory', ...(next ? { next } : {}), ...(live && { live: true }) },
         }) as string,
       close: () => void kernelResult(transport, { op: 'spawn-leave' }),
     };
