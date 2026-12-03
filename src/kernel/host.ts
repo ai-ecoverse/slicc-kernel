@@ -381,7 +381,9 @@ function processCall(
       ? setup.serve(req, signal)
       : Promise.resolve({ ok: false, errno: 'ENOSYS', message: 'not a WASI worker' });
   }
-  return isWasmSyscall(req) ? process.syscall(req, signal, block) : dispatchSyncFs(req);
+  return isWasmSyscall(req)
+    ? process.syscall(req, signal, block)
+    : dispatchSyncFs(req, undefined, signal);
 }
 
 function workerCalls(
@@ -396,7 +398,7 @@ function workerCalls(
     abi === 'wasi'
       ? new SpawnLane(
           (attrs, cwd) => process.spawnFrame(attrs, cwd),
-          (req, cred) => dispatchSyncFs({ ...req, token }, cred)
+          (req, cred, signal) => dispatchSyncFs({ ...req, token }, cred, signal)
         )
       : undefined;
   return {
@@ -547,7 +549,7 @@ function holdingToken(
 ): string {
   return mintSyncFsToken({
     ...(opts.owners ? caller : { umask: caller.umask }),
-    directoryPath: (fd, id) => process.directoryPath(fd, id),
+    directoryPath: (fd, id, signal) => process.directoryPath(fd, id, signal),
     ...(opts.dac ? { dac: opts.dac, pid: opts.pid, created: caller.created } : {}),
     ...(opts.links !== undefined ? { links: opts.links } : {}),
     ...(opts.fresh ? { fresh: (path: string) => opts.fresh?.(path, caller.umask()) } : {}),

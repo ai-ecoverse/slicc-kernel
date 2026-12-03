@@ -112,7 +112,7 @@ export class WasixProcess {
   private fileActions(
     ops: readonly SpawnFdOp[],
     keep: Set<number>,
-    directory: (next?: SpawnDirectory) => string
+    directory: (next?: SpawnDirectory, live?: boolean) => string
   ): void {
     const { fds } = this.host;
     for (const op of ops) {
@@ -126,7 +126,7 @@ export class WasixProcess {
         directory(this.host.enterFd(op.fd));
       } else {
         checkActionPath(op);
-        const cwd = op.path.startsWith('/') ? '/' : directory();
+        const cwd = op.path.startsWith('/') ? '/' : directory(undefined, true);
         if (op.cmd === 'chdir') {
           this.componentLimit(op.path, cwd);
           directory(this.host.enterPath(cwd, op.path));
@@ -204,7 +204,7 @@ export class WasixProcess {
   private runSpawn(
     req: ChildRequest,
     exec: boolean,
-    directory?: (next?: SpawnDirectory) => string,
+    directory?: (next?: SpawnDirectory, live?: boolean) => string,
     blocked?: SpawnAttributes['blocked']
   ): number {
     const { fds } = this.host;
@@ -214,7 +214,9 @@ export class WasixProcess {
     try {
       const ops = req.ops ?? [];
       if (directory) this.fileActions(ops, keep, directory);
-      const cwd = directory ? directory() : this.host.workingDir();
+      const cwd = directory
+        ? directory(undefined, req.name.includes('/') && !req.name.startsWith('/'))
+        : this.host.workingDir();
       const stdio: ChildStdio[] = [];
       for (const fd of [0, 1, 2]) stdio.push(this.childStdio(fd, keep));
       const inherit: InheritedSlot[] = [...keep]
