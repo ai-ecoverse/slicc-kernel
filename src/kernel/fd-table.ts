@@ -418,11 +418,33 @@ export interface ForkedHandles {
   clear(): void;
 }
 
+export interface FileRef {
+  readonly fd: number;
+  readonly fileId: number;
+}
+
+const fileIds = new WeakMap<object, number>();
+let nextFileId = 1;
+
+export function fileIdOf(file: object): number {
+  let id = fileIds.get(file);
+  if (id === undefined) {
+    id = nextFileId++;
+    fileIds.set(file, id);
+  }
+  return id;
+}
+
+export function fileRef(fd: number, file: KernelFile): FileRef {
+  return { fd, fileId: fileIdOf(file) };
+}
+
 export class FdTable {
   static readonly MAX_FDS = 1024;
 
   handles: ForkedHandles | undefined;
   private fds = new Map<number, OpenFile>();
+  private watching?: Map<number, Set<() => void>>;
   private readonly cloexec = new Set<number>();
 
   preopened(path: string, id: string): boolean {
@@ -434,10 +456,31 @@ export class FdTable {
     return false;
   }
 
-  get(fd: number): OpenFile {
+  onRemove(fd: number, wake: () => void): () => void {
+    this.watching ??= new Map();
+    const waits = this.watching.get(fd) ?? new Set();
+    this.watching.set(fd, waits.add(wake));
+    return () => {
+      waits.delete(wake);
+      if (!waits.size) this.watching?.delete(fd);
+    };
+  }
+
+  private removed(fd: number): void {
+    const waits = this.watching?.get(fd);
+    if (waits) for (const wake of waits) wake();
+  }
+
+  get(fd: number, fileId?: number): OpenFile {
     const file = this.fds.get(fd);
-    if (!file) throw new KernelError('EBADF');
+    if (!file || (fileId !== undefined && fileIds.get(file.file) !== fileId))
+      throw new KernelError('EBADF');
     return file;
+  }
+
+  referenced({ fd, fileId }: FileRef): KernelFile | undefined {
+    const file = this.fds.get(fd)?.file;
+    return file && fileId !== undefined && fileIds.get(file) === fileId ? file : undefined;
   }
 
   stdioTerminal(): KernelTty | undefined {
@@ -506,6 +549,7 @@ export class FdTable {
     const previous = this.fds.get(fd);
     this.fds.set(fd, file);
     this.cloexec.delete(fd);
+    if (previous && previous.file !== file.file) this.removed(fd);
     void Promise.resolve(previous?.release()).catch(() => undefined);
   }
 
@@ -517,6 +561,7 @@ export class FdTable {
     const previous = this.fds.get(fd);
     this.fds.set(fd, file);
     this.cloexec.delete(fd);
+    if (previous && previous.file !== file.file) this.removed(fd);
     await Promise.resolve(previous?.release()).catch(() => undefined);
   }
 
@@ -554,15 +599,16 @@ export class FdTable {
     return newFd;
   }
 
-  take(fd: number): OpenFile {
-    const file = this.get(fd);
+  take(fd: number, fileId?: number): OpenFile {
+    const file = this.get(fd, fileId);
+    this.removed(fd);
     this.fds.delete(fd);
     this.cloexec.delete(fd);
     return file;
   }
 
-  close(fd: number): void | Promise<void> {
-    return this.take(fd).release();
+  close(fd: number, fileId?: number): void | Promise<void> {
+    return this.take(fd, fileId).release();
   }
 
   copyFiles(): FdTable {
@@ -580,6 +626,7 @@ export class FdTable {
 
   async closeAll(): Promise<void> {
     const files = [...this.fds.values()];
+    if (this.watching) for (const fd of this.watching.keys()) this.removed(fd);
     this.fds.clear();
     this.cloexec.clear();
     this.handles?.clear();

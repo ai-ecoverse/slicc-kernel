@@ -1,3 +1,4 @@
+import type { FileRef } from '../../kernel/fd-table.ts';
 import { E } from '../wasi/wasi-abi.ts';
 import { JsCallError, type JsKernel } from './js-kernel.ts';
 import type { JsSyncKernel } from './js-sync.ts';
@@ -326,9 +327,31 @@ async function secureCall<T>(call: () => Promise<T>, what = 'connect'): Promise<
 }
 
 export interface NetIo {
-  read(fd: number, max: number | undefined, signal: AbortSignal): Promise<Uint8Array>;
-  send(fd: number, data: Uint8Array, signal: AbortSignal): Promise<void>;
-  close(fd: number): Promise<void>;
+  read(ref: FileRef, signal: AbortSignal): Promise<Uint8Array>;
+  send(ref: FileRef, data: Uint8Array, signal: AbortSignal): Promise<void>;
+  close(ref: FileRef): Promise<void>;
+}
+
+function wireRef(wire: unknown): FileRef {
+  if (!Number.isSafeInteger((wire as FileRef | undefined)?.fileId))
+    throw new JsCallError('EBADF', 'socket reference');
+  const { fd, fileId } = wire as FileRef;
+  return { fd, fileId };
+}
+
+class Handles {
+  private refs = new WeakMap<object, FileRef>();
+
+  bind<T extends object>(wrapper: T, ref: FileRef): T {
+    this.refs.set(wrapper, ref);
+    return wrapper;
+  }
+
+  get(wrapper: object): FileRef {
+    const ref = this.refs.get(wrapper);
+    if (!ref) throw new JsCallError('EBADF', 'socket reference');
+    return ref;
+  }
 }
 
 interface InetAddr {
@@ -344,7 +367,11 @@ const IPV4 = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/;
 const NEVER = new AbortController().signal;
 const SOL_SOCKET = 1;
 const SO_ERROR = 4;
-const SO_ACCEPTCONN = 30;
+interface Description extends FileRef {
+  local: InetAddr;
+  peer?: InetAddr;
+  listening: boolean;
+}
 
 function errnoName(errno: number): string {
   const found = Object.entries(E).find(([, n]) => n === errno);
@@ -373,13 +400,18 @@ const ALERTS: Record<string, number> = {
   internal_error: 80,
 };
 
-function choiceWire(choice: JsTlsChoice | undefined) {
+function contextWire(handles: Handles, context: JsTlsChoice['context']) {
+  if (context === undefined) return {};
+  if (typeof context === 'number') return { context };
+  const { fd, fileId } = handles.get(context);
+  return { context: fd, contextId: fileId };
+}
+
+function choiceWire(handles: Handles, choice: JsTlsChoice | undefined) {
   if (!choice) return {};
   const { context, alpn, refuse } = choice;
   return {
-    ...(context === undefined
-      ? {}
-      : { context: typeof context === 'number' ? context : context.fd }),
+    ...contextWire(handles, context),
     ...(alpn === undefined ? {} : { alpn: String(alpn) }),
     ...(refuse === undefined ? {} : { refuse: ALERTS[String(refuse)] ?? Number(refuse) }),
   };
@@ -403,6 +435,7 @@ function expiry(ms: number): { late: Promise<never>; clear(): void } {
 }
 
 async function selected(
+  handles: Handles,
   pick: JsTlsSelect | undefined,
   offer: JsTlsOffer,
   ms: number
@@ -411,7 +444,7 @@ async function selected(
   try {
     if (!pick) return { wire: {} };
     const choice = await Promise.race([pick(Object.freeze({ ...offer })), limit.late]);
-    return { wire: choiceWire(choice) };
+    return { wire: choiceWire(handles, choice) };
   } catch (thrown) {
     return { wire: { refuse: ALERTS.handshake_failure }, thrown };
   } finally {
@@ -421,6 +454,7 @@ async function selected(
 
 async function serveOn(
   kernel: JsKernel,
+  handles: Handles,
   conn: JsConnection,
   req: object,
   signal: AbortSignal = NEVER,
@@ -432,14 +466,15 @@ async function serveOn(
       const r = await kernel.blocking(body as Parameters<JsKernel['blocking']>[0], signal);
       return (r.ok && r.kind === 'json' ? r.json : {}) as ServedWire & { select?: JsTlsOffer };
     }, 'accept');
-  let wire = await call({ op: 'sock-tls-serve', fd: conn.fd, ...req });
+  const ref = handles.get(conn);
+  let wire = await call({ op: 'sock-tls-serve', ...ref, ...req });
   while (wire.select) {
-    const { wire: choice, thrown } = await selected(pick, wire.select, ms);
-    wire = await call({ op: 'sock-tls-select', fd: conn.fd, ...choice }).catch((err) => {
+    const { wire: choice, thrown } = await selected(handles, pick, wire.select, ms);
+    wire = await call({ op: 'sock-tls-select', ...ref, ...choice }).catch((err) => {
       throw thrown ?? err;
     });
   }
-  return Object.assign(Object.create(conn), { tls: servedOf(wire) });
+  return handles.bind(Object.assign(Object.create(conn), { tls: servedOf(wire) }), ref);
 }
 
 export const HANDSHAKES_MAX = 64;
@@ -454,6 +489,10 @@ function changeOf(waiters: Set<() => void>, signal: AbortSignal): Promise<void> 
     waiters.add(done);
     signal.addEventListener('abort', done, { once: true });
   });
+}
+
+function discard(conn: JsConnection): Promise<void> {
+  return conn.close().catch(() => undefined);
 }
 
 export function securedAccepts(
@@ -475,10 +514,10 @@ export function securedAccepts(
     serve(conn, stop)
       .then(
         (secured) => {
-          if (stop.aborted) void secured.close();
+          if (stop.aborted) void discard(secured);
           else ready.push(secured);
         },
-        () => conn.close()
+        () => discard(conn)
       )
       .finally(() => {
         inFlight--;
@@ -495,7 +534,7 @@ export function securedAccepts(
         handshake(await plain(stop));
       } catch (err) {
         failure = err;
-        for (const left of ready.splice(0)) void left.close();
+        for (const left of ready.splice(0)) void discard(left);
         wake();
         return;
       }
@@ -523,7 +562,8 @@ export function securedAccepts(
 interface ListenerOps {
   kernel: JsKernel;
   io: NetIo;
-  connection(fd: number): Promise<JsConnection>;
+  handles: Handles;
+  connection(ref: FileRef): Promise<JsConnection>;
   serve(
     conn: JsConnection,
     req: object,
@@ -535,48 +575,82 @@ interface ListenerOps {
 
 function listenerOf(
   ops: ListenerOps,
-  fd: number,
+  ref: FileRef,
   at: JsAddress,
   handshakes: number,
   tls?: JsTlsOptions
 ): JsListener {
-  const { kernel, io, connection, serve } = ops;
+  const { kernel, io, handles, connection, serve } = ops;
+  const { fd, fileId } = ref;
   const stop = new AbortController();
+  let closing = false;
   const secures = handshakes > 0 ? { tls: true } : {};
   const acceptPlain = async (signal: AbortSignal): Promise<JsConnection> => {
     for (;;) {
       signal.throwIfAborted();
-      const r = await kernel.raw({ op: 'sock-accept', fd, nonblock: true, ...secures });
-      if (r.ok) return connection(((r.kind === 'json' ? r.json : {}) as { fd: number }).fd);
+      const r = await kernel.raw({ op: 'sock-accept', ...ref, nonblock: true, ...secures });
+      if (r.ok) {
+        const accepted = wireRef(r.kind === 'json' ? r.json : {});
+        try {
+          return await connection(accepted);
+        } catch (err) {
+          await io.close(accepted).catch(() => undefined);
+          if ((err as JsCallError).code !== 'EBADF') throw err;
+          continue;
+        }
+      }
       if (r.errno !== 'EAGAIN') throw new JsCallError(r.errno, 'accept');
-      await kernel.blocking({ op: 'fd-select', read: [fd], write: [], timeoutMs: -1 }, signal);
+      await kernel.blocking(
+        { op: 'fd-select', fileId, read: [fd], write: [], timeoutMs: -1 },
+        signal
+      );
     }
   };
   const next =
     handshakes > 0
       ? securedAccepts(
           acceptPlain,
-          (c, s) => serve(c, { from: fd }, s, tls?.select, tls?.handshakeTimeout),
+          (c, s) => serve(c, { from: fd, fromId: fileId }, s, tls?.select, tls?.handshakeTimeout),
           stop.signal,
           handshakes
         )
       : acceptPlain;
-  const accept = (options: { signal?: AbortSignal } = {}): Promise<JsConnection> =>
-    next(AbortSignal.any([options.signal ?? NEVER, stop.signal]));
+  const accept = async (options: { signal?: AbortSignal } = {}): Promise<JsConnection> => {
+    const signal = AbortSignal.any([options.signal ?? NEVER, stop.signal]);
+    for (;;) {
+      signal.throwIfAborted();
+      const conn = await next(signal);
+      if (!handshakes) return conn;
+      try {
+        const live = await kernel.json({
+          op: 'sock-validate-accept',
+          socket: handles.get(conn),
+          listener: ref,
+        });
+        if (live === true) return conn;
+      } catch (err) {
+        stop.abort(err);
+        await discard(conn);
+        throw err;
+      }
+      await discard(conn);
+    }
+  };
   return {
     fd,
     ...at,
     accept,
     async close() {
+      closing = true;
       stop.abort(new JsCallError('EBADF', 'listener closed'));
-      await io.close(fd);
+      await io.close(ref);
     },
     async *[Symbol.asyncIterator]() {
       for (;;) {
         try {
           yield await accept();
         } catch (err) {
-          if (stop.signal.aborted) return;
+          if (closing) return;
           throw err;
         }
       }
@@ -587,6 +661,7 @@ function listenerOf(
 async function contextOf(
   kernel: JsKernel,
   io: NetIo,
+  handles: Handles,
   options: JsTlsContextOptions
 ): Promise<JsTlsContext> {
   const own = clientCert(options ?? {}, 'tlsContext').clientCert;
@@ -596,33 +671,40 @@ async function contextOf(
       'tlsContext',
       'ERR_INVALID_ARG_VALUE: a context needs cert and key'
     );
-  const fd = (await secureCall(
-    () =>
-      kernel.json({
-        op: 'sock-tls-context',
-        cert: own,
-        ...(options.ca ? { ca: caList(options.ca) } : {}),
-        ...(options.requestCert !== undefined ? { requestCert: options.requestCert === true } : {}),
-        ...(options.rejectUnauthorized !== undefined
-          ? { rejectUnauthorized: options.rejectUnauthorized !== false }
-          : {}),
-      }),
-    'tlsContext'
-  )) as number;
+  const ref = wireRef(
+    await secureCall(
+      () =>
+        kernel.json({
+          op: 'sock-tls-context',
+          cert: own,
+          ...(options.ca ? { ca: caList(options.ca) } : {}),
+          ...(options.requestCert !== undefined
+            ? { requestCert: options.requestCert === true }
+            : {}),
+          ...(options.rejectUnauthorized !== undefined
+            ? { rejectUnauthorized: options.rejectUnauthorized !== false }
+            : {}),
+        }),
+      'tlsContext'
+    )
+  );
   let closed: Promise<void> | undefined;
-  return Object.freeze({
-    fd,
-    close: () => {
-      closed ??= io.close(fd);
-      return closed;
-    },
-  });
+  return handles.bind(
+    Object.freeze({
+      fd: ref.fd,
+      close: () => {
+        closed ??= io.close(ref);
+        return closed;
+      },
+    }),
+    ref
+  );
 }
 
-function listenRequest(fd: number, backlog = 128, tls?: ReturnType<typeof serveRequest>) {
+function listenRequest(ref: FileRef, backlog = 128, tls?: ReturnType<typeof serveRequest>) {
   return tls
-    ? { op: 'sock-tls-listen' as const, fd, backlog, ...tls }
-    : { op: 'sock-listen' as const, fd, backlog };
+    ? { op: 'sock-tls-listen' as const, ...ref, backlog, ...tls }
+    : { op: 'sock-listen' as const, ...ref, backlog };
 }
 
 function capOf(options: JsListenOptions, tls: object | undefined): number {
@@ -631,12 +713,12 @@ function capOf(options: JsListenOptions, tls: object | undefined): number {
 
 function resetOf(
   kernel: JsKernel,
-  fd: number,
+  ref: FileRef,
   closed: () => boolean,
   close: () => Promise<void>
 ): () => Promise<void> {
   return async () => {
-    if (!closed()) await kernel.call({ op: 'sock-reset', fd });
+    if (!closed()) await kernel.call({ op: 'sock-reset', ...ref });
     await close();
   };
 }
@@ -647,17 +729,50 @@ const inetAt = (options: JsListenOptions): InetAddr => ({
   port: port(options.port ?? 0),
 });
 
-function adoptOf(
+function connectionOf(
   kernel: JsKernel,
-  connection: (fd: number) => Promise<JsConnection>,
-  listening: (fd: number, at: JsAddress) => JsListener,
-  name: (fd: number, peer: boolean) => Promise<JsAddress>
-): (fd: number) => Promise<JsConnection | JsListener> {
-  return async (fd) => {
-    const req = { op: 'sock-getopt' as const, fd, level: SOL_SOCKET, name: SO_ACCEPTCONN };
-    if ((await kernel.json(req)) !== 1) return connection(fd);
-    return listening(fd, await name(fd, false));
+  io: NetIo,
+  handles: Handles,
+  desc: Description
+): JsConnection {
+  const ref = wireRef(desc);
+  if (!desc.peer) throw new JsCallError('ENOTCONN', 'socket');
+  const local = addressOf(desc.local);
+  const remote = addressOf(desc.peer);
+  const stop = new AbortController();
+  let closed: Promise<void> | undefined;
+  const close = (): Promise<void> => {
+    stop.abort(new JsCallError('EBADF', 'socket closed'));
+    closed ??= io.close(ref);
+    return closed;
   };
+  const shut = async (how: number) => {
+    if (closed !== undefined) return closed;
+    const r = await kernel.raw({ op: 'sock-shutdown', ...ref, how });
+    if (!r.ok && r.errno === 'EBADF') throw new JsCallError(r.errno, 'shutdown');
+  };
+  const readable = new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        const chunk = await secureCall(() => io.read(ref, stop.signal), 'read');
+        if (chunk.length > 0) controller.enqueue(chunk);
+        else controller.close();
+      },
+      cancel: async () => void (await shut(SHUT_RD)),
+    },
+    { highWaterMark: 0 }
+  );
+  const writable = new WritableStream<Uint8Array>({
+    write: (chunk, controller) =>
+      secureCall(
+        () => io.send(ref, chunk, AbortSignal.any([controller.signal, stop.signal])),
+        'write'
+      ),
+    close: async () => void (await shut(SHUT_WR)),
+    abort: () => close(),
+  });
+  const reset = resetOf(kernel, ref, () => closed !== undefined, close);
+  return handles.bind({ fd: ref.fd, local, remote, readable, writable, close, reset }, ref);
 }
 
 export function netOps(
@@ -665,42 +780,11 @@ export function netOps(
   io: NetIo,
   sync?: JsSyncKernel
 ): JsNet & { sync: JsSyncNet } {
-  const name = async (fd: number, peer: boolean): Promise<JsAddress> =>
-    addressOf(await kernel.json({ op: 'sock-name', fd, peer }));
+  const handles = new Handles();
+  const describe = async (ref: { fd: number; fileId?: number }): Promise<Description> =>
+    (await kernel.json({ op: 'sock-describe', ...ref })) as Description;
 
-  const connection = async (fd: number): Promise<JsConnection> => {
-    const [local, remote] = [await name(fd, false), await name(fd, true)];
-    const stop = new AbortController();
-    let closed: Promise<void> | undefined;
-    const close = (): Promise<void> => {
-      stop.abort(new JsCallError('EBADF', 'socket closed'));
-      closed ??= io.close(fd);
-      return closed;
-    };
-    const shut = (how: number): Promise<unknown> => kernel.raw({ op: 'sock-shutdown', fd, how });
-    const readable = new ReadableStream<Uint8Array>(
-      {
-        async pull(controller) {
-          const chunk = await secureCall(() => io.read(fd, undefined, stop.signal), 'read');
-          if (chunk.length > 0) controller.enqueue(chunk);
-          else controller.close();
-        },
-        cancel: async () => void (await shut(SHUT_RD)),
-      },
-      { highWaterMark: 0 }
-    );
-    const writable = new WritableStream<Uint8Array>({
-      write: (chunk, controller) =>
-        secureCall(
-          () => io.send(fd, chunk, AbortSignal.any([controller.signal, stop.signal])),
-          'write'
-        ),
-      close: async () => void (await shut(SHUT_WR)),
-      abort: () => close(),
-    });
-    const reset = resetOf(kernel, fd, () => closed !== undefined, close);
-    return { fd, local, remote, readable, writable, close, reset };
-  };
+  const connection = async (ref: FileRef) => connectionOf(kernel, io, handles, await describe(ref));
 
   const resolve = async (host: string, signal: AbortSignal): Promise<string> => {
     if (IPV4.test(host)) return host;
@@ -708,21 +792,22 @@ export function netOps(
     return ((r.ok && r.kind === 'json' ? r.json : []) as string[])[0] as string;
   };
 
-  const opened = async <T>(use: (fd: number) => Promise<T>): Promise<T> => {
-    const fd = (await kernel.json({ op: 'sock-open', domain: 'inet' })) as number;
+  const open = { op: 'sock-open', domain: 'inet', withRef: true } as const;
+  const opened = async <T>(use: (ref: FileRef) => Promise<T>): Promise<T> => {
+    const ref = wireRef(await kernel.json(open));
     try {
-      return await use(fd);
+      return await use(ref);
     } catch (err) {
-      await io.close(fd);
+      await io.close(ref).catch(() => undefined);
       throw err;
     }
   };
 
-  const serve: ListenerOps['serve'] = (...args) => serveOn(kernel, ...args);
+  const serve: ListenerOps['serve'] = (...args) => serveOn(kernel, handles, ...args);
 
-  const ops: ListenerOps = { kernel, io, connection, serve };
-  const listener = (fd: number, at: JsAddress, handshakes = 0, tls?: JsTlsOptions): JsListener =>
-    listenerOf(ops, fd, at, handshakes, tls);
+  const ops: ListenerOps = { kernel, io, handles, connection, serve };
+  const listener = (ref: FileRef, at: JsAddress, handshakes = 0, tls?: JsTlsOptions): JsListener =>
+    listenerOf(ops, ref, at, handshakes, tls);
 
   const connect = async (options: JsConnectOptions): Promise<JsConnection> => {
     const signal = options.signal ?? NEVER;
@@ -733,18 +818,22 @@ export function netOps(
       host: await resolve(host, signal),
       port: port(options.port as number),
     };
-    return opened(async (fd) => {
-      const r = await kernel.raw({ op: 'sock-connect', fd, addr, nonblock: true });
+    return opened(async (ref) => {
+      const { fd, fileId } = ref;
+      const r = await kernel.raw({ op: 'sock-connect', ...ref, addr, nonblock: true });
       if (!r.ok && r.errno !== 'EINPROGRESS') throw new JsCallError(r.errno, 'connect');
-      await kernel.blocking({ op: 'fd-select', read: [], write: [fd], timeoutMs: -1 }, signal);
+      await kernel.blocking(
+        { op: 'fd-select', fileId, read: [], write: [fd], timeoutMs: -1 },
+        signal
+      );
       const failed = (await kernel.json({
         op: 'sock-getopt',
-        fd,
+        ...ref,
         level: SOL_SOCKET,
         name: SO_ERROR,
       })) as number;
       if (failed !== 0) throw new JsCallError(errnoName(failed), 'connect');
-      return connection(fd);
+      return connection(ref);
     });
   };
 
@@ -753,19 +842,20 @@ export function netOps(
     tls: JsTlsOptions
   ): Promise<JsConnection> => {
     const host = options.host ?? 'localhost';
-    if (!options.socket && LOOPBACK.test(host)) {
+    const { socket } = options;
+    if (!socket && LOOPBACK.test(host)) {
       const { tls: _, ...plain } = options;
       const socket = await connect({ ...plain, host });
       return tlsConnect({ ...plain, host, socket }, tls).catch(async (err: unknown) => {
-        await socket.close();
+        await discard(socket);
         throw err;
       });
     }
     const common = tlsRequest(
-      options.socket && !tls.servername && options.host ? { ...tls, servername: options.host } : tls
+      socket && !tls.servername && options.host ? { ...tls, servername: options.host } : tls
     );
     const r = (await secureCall(async () => {
-      if (!options.socket)
+      if (!socket)
         return kernel.json({
           op: 'sock-tls',
           host,
@@ -773,13 +863,17 @@ export function netOps(
           ...common,
           ...(tls.path ? { path: tls.path } : {}),
         });
-      const req = { op: 'sock-tls-upgrade' as const, fd: options.socket.fd, ...common };
+      const req = { op: 'sock-tls-upgrade' as const, ...handles.get(socket), ...common };
       const done = await kernel.blocking(req, options.signal ?? NEVER);
       return done.ok && done.kind === 'json' ? done.json : undefined;
-    })) as WireSession & { fd?: number };
+    })) as WireSession & Partial<FileRef>;
     const session = sessionOf(r);
-    if (options.socket) return Object.assign(Object.create(options.socket), { tls: session });
-    return Object.assign(await connection(r.fd as number), { tls: session });
+    if (socket)
+      return handles.bind(
+        Object.assign(Object.create(socket), { tls: session }),
+        handles.get(socket)
+      );
+    return Object.assign(await connection(wireRef(r)), { tls: session });
   };
 
   const lookup = async (name: string, options: JsResolveOptions = {}): Promise<string[]> => {
@@ -804,14 +898,14 @@ export function netOps(
     const lane = sync as JsSyncKernel;
     const addr = inetAt(options);
     const tls = options.tls ? serveRequest(options.tls) : undefined;
-    const fd = lane.json({ op: 'sock-open', domain: 'inet' }) as number;
+    const ref = wireRef(lane.json(open));
     try {
-      lane.call({ op: 'sock-bind', fd, addr });
-      lane.call(listenRequest(fd, options.backlog, tls));
-      const at = addressOf(lane.json({ op: 'sock-name', fd, peer: false }));
-      return listener(fd, at, capOf(options, tls), options.tls);
+      lane.call({ op: 'sock-bind', ...ref, addr });
+      lane.call(listenRequest(ref, options.backlog, tls));
+      const at = addressOf(lane.json({ op: 'sock-name', ...ref, peer: false }));
+      return listener(ref, at, capOf(options, tls), options.tls);
     } catch (err) {
-      lane.raw({ op: 'fd-close', fd });
+      lane.raw({ op: 'fd-close', ...ref });
       throw err;
     }
   };
@@ -819,23 +913,33 @@ export function netOps(
   return {
     sync: { listen: listenSync },
     resolve: lookup,
-    adopt: adoptOf(kernel, connection, listener, name),
+    adopt: async (fd) => {
+      const desc = await describe({ fd });
+      return desc.listening
+        ? listener(wireRef(desc), addressOf(desc.local))
+        : connectionOf(kernel, io, handles, desc);
+    },
     listen: async (options = {}) => {
       const tls = options.tls ? serveRequest(options.tls) : undefined;
-      return opened(async (fd) => {
+      return opened(async (ref) => {
         const addr = inetAt(options);
-        await kernel.call({ op: 'sock-bind', fd, addr });
-        const req = listenRequest(fd, options.backlog, tls);
+        await kernel.call({ op: 'sock-bind', ...ref, addr });
+        const req = listenRequest(ref, options.backlog, tls);
         if (tls) await secureCall(() => kernel.call(req), 'listen');
         else await kernel.call(req);
-        return listener(fd, await name(fd, false), capOf(options, tls), options.tls);
+        return listener(
+          ref,
+          addressOf((await describe(ref)).local),
+          capOf(options, tls),
+          options.tls
+        );
       });
     },
     secure: async (conn, tls) => {
       if (tls.server !== true) return tlsConnect({ socket: conn }, tls);
       return serve(conn, serveRequest(tls), undefined, tls.select, tls.handshakeTimeout);
     },
-    tlsContext: (options) => contextOf(kernel, io, options),
+    tlsContext: (options) => contextOf(kernel, io, handles, options),
     connect: (options) => {
       (options.signal ?? NEVER).throwIfAborted();
       return options.tls ? tlsConnect(options, options.tls) : connect(options);
