@@ -27,6 +27,8 @@ export interface MetaEntry {
   vacated?: true;
   copyStamp?: Omit<CleanupEntry, 'path'>;
   replayDirectory?: string;
+  directoryPreparing?: true;
+  replayParent?: string;
   replayOwner?: string;
   replayPath?: string;
   originalSidecar?: string;
@@ -38,6 +40,7 @@ export interface MetaEntry {
     replace?: true;
     privateCopy?: true;
     retainedCopy?: true;
+    preparedDirectories?: true;
     rollForward?: string;
     replaceId?: string;
     targetBound?: true;

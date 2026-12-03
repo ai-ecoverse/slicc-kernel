@@ -13,6 +13,12 @@ type Parent = FileSystemDirectoryHandle & {
   ) => Promise<Children[keyof Children] | undefined>;
 };
 
+export function canPrepareDirectory(parent: FileSystemDirectoryHandle): boolean {
+  return (
+    canClaimChild(parent) && typeof (parent as Parent).prepareExclusiveDirectory === 'function'
+  );
+}
+
 export function canClaimChild(parent: FileSystemDirectoryHandle): boolean {
   return typeof (parent as Parent).createExclusiveChild === 'function';
 }
