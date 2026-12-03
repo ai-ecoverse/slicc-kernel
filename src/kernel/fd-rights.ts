@@ -33,8 +33,8 @@ export class RightsMark implements PipeMark {
 
 export function refusal(file: KernelFile): KernelErrno | undefined {
   if (file instanceof KernelSocket) {
-    if (file.secured) return 'EPERM';
-    return file.domain === 'unix' ? 'EOPNOTSUPP' : undefined;
+    if (file.domain === 'unix' && !file.tlsFrom) return 'EOPNOTSUPP';
+    return file.secured ? 'EPERM' : undefined;
   }
   if (file instanceof UnixDgram) return 'EOPNOTSUPP';
   if (file instanceof EpollFile || file instanceof TlsContext) return 'EPERM';
