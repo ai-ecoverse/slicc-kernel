@@ -284,3 +284,38 @@ test('the sourceURL names behind eval frames are kept as an LRU of 4096: a name 
     unused: null,
   });
 });
+
+test('an eval V8 serves from its cache keeps the sourceURL name of the body that ran it first, and each frame of it refreshes that name, so another body running the same string still gets errorSource answers after 4096 newer names (#1671)', async (t) => {
+  const out = await run(
+    t,
+    `export default async function main(ctx) {
+  const grab = (f) => { try { f(); } catch (e) { return e; } };
+  const q = (e) => { void e.stack; return ctx.sync.errorSource(e)?.sourceLine ?? null; };
+  const body = (n, s) => new Function('globalThis["ev" + "al"](' + JSON.stringify(s) + ')\\n//# sourceURL=/os/' + n + '.js');
+  const origin = (f) => {
+    const saved = Error.prepareStackTrace;
+    Error.prepareStackTrace = (e, sites) => sites[0].getEvalOrigin();
+    try { return grab(f).stack; } finally { Error.prepareStackTrace = saved; }
+  };
+  const s = '\\tmissing_shared()';
+  const first = body('first', s);
+  const user = body('user', s);
+  const r = { first: q(grab(first)), user: q(grab(user)), origin: origin(user) };
+  for (let i = 0; i < 4100; i++) {
+    q(grab(body('n' + i, '\\tmissing_' + i + '()')));
+    if (i % 1000 === 0) q(grab(user));
+  }
+  r.after = q(grab(user));
+  r.fresh = q(grab(body('fresh', s)));
+  await ctx.write(1, JSON.stringify(r));
+  return 0;
+}`
+  );
+  assert.deepEqual(out, {
+    first: '\tmissing_shared()',
+    user: '\tmissing_shared()',
+    origin: 'eval at <anonymous> (/os/first.js)',
+    after: '\tmissing_shared()',
+    fresh: '\tmissing_shared()',
+  });
+});
