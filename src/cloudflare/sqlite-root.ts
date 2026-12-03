@@ -1,3 +1,4 @@
+import type { FileStamp } from '../fs/rename-cleanup.ts';
 import { snapshotPart } from '../fs/snapshot-part.ts';
 import {
   bytesOf,
@@ -669,6 +670,9 @@ class SqliteBlob {
 }
 
 class SqliteFile extends SqliteBlob {
+  get sliccVersion(): number {
+    return this.version;
+  }
   readonly name: string;
   readonly lastModified: number;
   readonly webkitRelativePath = '';
@@ -898,7 +902,7 @@ class SqliteDirectoryHandle extends SqliteHandle {
     }: {
       recursive?: boolean;
       sliccExpectedHandle?: SqliteHandle;
-      sliccExpectedFile?: Pick<File, 'size' | 'lastModified'>;
+      sliccExpectedFile?: FileStamp;
     } = {}
   ): Promise<void> {
     this.present();
@@ -916,7 +920,9 @@ class SqliteDirectoryHandle extends SqliteHandle {
         sliccExpectedFile &&
         (found.dir ||
           found.size !== sliccExpectedFile.size ||
-          found.modified !== sliccExpectedFile.lastModified)
+          found.modified !== sliccExpectedFile.lastModified ||
+          (sliccExpectedFile.sliccVersion !== undefined &&
+            found.version !== sliccExpectedFile.sliccVersion))
       )
         return fail('InvalidModificationError');
       if (found.dir && !recursive && files.hasChildren(found.id)) {

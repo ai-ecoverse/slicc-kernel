@@ -200,7 +200,12 @@ export function translate(err: unknown, path: string, op: OpfsOp = 'lookup', map
 
 const META_OPS = ['get', 'update', 'move', 'remove', 'links', 'under', 'all'] as const;
 
-type MetaOp = (typeof META_OPS)[number] | 'fresh' | 'moveIfVacant' | 'updateDurably';
+type MetaOp =
+  | (typeof META_OPS)[number]
+  | 'fresh'
+  | 'recoveryRead'
+  | 'moveIfVacant'
+  | 'updateDurably';
 
 const FILE_ID_TRIES = 3;
 
@@ -217,6 +222,7 @@ function sidecar(meta: MetaStore): MetaStore {
         });
   const names: MetaOp[] = [...META_OPS];
   if (meta.fresh) names.push('fresh');
+  if (meta.recoveryRead) names.push('recoveryRead');
   if (meta.moveIfVacant) names.push('moveIfVacant');
   if (meta.updateDurably) names.push('updateDurably');
   const ops = Object.fromEntries(names.map((op) => [op, guarded(op)])) as unknown as MetaStore;
@@ -2993,6 +2999,10 @@ export class OpfsFs implements KernelFs {
     return true;
   }
 
+  private recoveryRead(paths: readonly string[]) {
+    return (this.meta.recoveryRead ?? this.meta.fresh ?? this.meta.get).call(this.meta, paths);
+  }
+
   private async sourceId(path: string): Promise<string | undefined> {
     const [dir, name] = await this.parent(path);
     const parent = await this.dir(dir);
@@ -3044,10 +3054,7 @@ export class OpfsFs implements KernelFs {
     const entries = commit?.entries ?? rename.copiedEntries;
     const [dir, name] = await this.parent(from);
     const owns = async () => {
-      const [mark, record] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
-        from,
-        intent,
-      ]);
+      const [mark, record] = await this.recoveryRead([from, intent]);
       return (
         mark?.vacated === true &&
         mark.ino === reservation.ino &&
@@ -3089,7 +3096,7 @@ export class OpfsFs implements KernelFs {
       if (signal?.aborted) return;
       const [current] = await this.meta.under(intent);
       if (current?.rename?.sourceCleanup === id) {
-        const [reservation] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [from]);
+        const [reservation] = await this.recoveryRead([from]);
         if (reservation?.vacated && reservation.ino === id) {
           try {
             await this.removeReserved(intent, from, reservation, current.rename, signal);
@@ -3409,10 +3416,7 @@ export class OpfsFs implements KernelFs {
     to: string,
     generation: number
   ): Promise<boolean> {
-    const [mark, ...parents] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
-      from,
-      ...prefixes(parentOf(to)),
-    ]);
+    const [mark, ...parents] = await this.recoveryRead([from, ...prefixes(parentOf(to))]);
     return (
       mark?.vacated === true &&
       mark.ino === generation &&
@@ -3571,7 +3575,7 @@ export class OpfsFs implements KernelFs {
       return false;
     await manifest.flush();
     if ((await matchingChildren(source, target, true)) === undefined) return false;
-    const [owner] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [intent]);
+    const [owner] = await this.recoveryRead([intent]);
     if (
       !owner?.rename?.migration ||
       owner.rename.at !== rename.at ||
@@ -3626,11 +3630,7 @@ export class OpfsFs implements KernelFs {
 
   private async oldCopy(intent: string, from: string, to: string, at: number, generation: number) {
     const run = async () => {
-      const [entry, mark, placed] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
-        intent,
-        from,
-        to,
-      ]);
+      const [entry, mark, placed] = await this.recoveryRead([intent, from, to]);
       const r = entry?.rename;
       if (!r || r.sourceCleanup !== undefined || r.from !== from || r.to !== to || r.at !== at)
         return;
@@ -3639,10 +3639,7 @@ export class OpfsFs implements KernelFs {
       if (!mark?.vacated || mark.ino !== generation || mark.copyCommit)
         return this.retireIntent(intent);
       if (!placed && (await this.recoverOrDefer(entry, r, generation))) return;
-      const [owner, source, destination] = await (this.meta.fresh ?? this.meta.get).call(
-        this.meta,
-        [intent, from, to]
-      );
+      const [owner, source, destination] = await this.recoveryRead([intent, from, to]);
       if (
         owner?.rename?.at !== at ||
         owner.rename.sourceCleanup !== undefined ||
