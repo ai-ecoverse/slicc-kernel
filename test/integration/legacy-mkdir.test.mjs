@@ -123,6 +123,57 @@ test('a deep legacy mkdir checks each prefix once, and a separate request checks
   assert.ok(roots > first);
 });
 
+test('plain mkdir reuses stable ancestor attributes until a permission change or driver notice', async (t) => {
+  const { kernel, make } = await guest(t);
+  const nodes = new Map(
+    ['/', '/a', '/a/b', '/a/b/c'].map((p, i) => [
+      p,
+      { kind: 'directory', mode: 0o755, mtime: 0, size: 0, ino: i + 1 },
+    ])
+  );
+  let ino = 4;
+  const stats = new Map();
+  let driver;
+  const handlers = {
+    getattr: async (p) => {
+      stats.set(p, (stats.get(p) ?? 0) + 1);
+      if (!nodes.has(p)) throw Object.assign(Error(p), { code: 'ENOENT' });
+      return { ...nodes.get(p) };
+    },
+    mkdir: async (p) => {
+      nodes.set(p, { ...nodes.get('/'), ino: ++ino });
+    },
+    setattr: async (p, change) => {
+      Object.assign(nodes.get(p), change);
+    },
+  };
+  await kernel.mount(
+    inProcessMount(
+      { type: 'stable', source: 'none', target: '/mnt/v' },
+      {
+        handlers,
+        capabilities: { attrTtl: 60000, chmod: true },
+        served: (s) => {
+          driver = s;
+        },
+      }
+    )
+  );
+  const at = '/mnt/v/a/b/c/',
+    counts = () => ['/', '/a', '/a/b', '/a/b/c'].map((p) => stats.get(p));
+  await make(at + 'first', 'ok', false);
+  const initial = counts();
+  for (const n of ['second', 'third', 'fourth']) await make(at + n, 'ok', false);
+  assert.deepEqual(counts(), initial);
+  await kernel.chmod('/mnt/v/a', 0o777);
+  await make(at + 'denied', 'EACCES', false);
+  assert.ok(!nodes.has('/a/b/c/denied'));
+  nodes.set('/a', { ...nodes.get('/a'), ino: ++ino, mode: 0o755 });
+  driver.invalidate(['/a']);
+  await make(at + 'restored', 'ok', false);
+  assert.ok(stats.get('/a') > initial[1]);
+});
+
 test('mkdir -p recognizes a synthetic command directory but cannot create beneath its missing backing directory', async (t) => {
   const { kernel, make } = await guest(t);
   const usr = await kernel.root.getDirectoryHandle('usr', { create: true });
