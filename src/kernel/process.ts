@@ -9,6 +9,7 @@ import {
   heldRetimable,
   inParent,
   openable,
+  operationGuard,
   searchable,
   TTY_MODE,
   ttyOpenable,
@@ -1749,6 +1750,19 @@ export class WasmProcess {
     );
   }
 
+  private async openAlias(
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    guard: Guard | undefined
+  ): Promise<number | undefined> {
+    const follow = !req.exclusive && !req.nofollow;
+    if (guard) await searchable(guard, 'open', req.path, follow);
+    const alias = await procAlias(this.options.fs, req.path, follow);
+    if (typeof alias === 'object')
+      throw Object.assign(new Error(alias.refused), { code: alias.refused });
+    if (alias === undefined) return;
+    return this.openProc(req, alias);
+  }
+
   private async openVfs(
     asked: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     cancelled: AbortSignal
@@ -1760,13 +1774,11 @@ export class WasmProcess {
     if (kernelTree(req.path)) return this.openProc(req, req.path);
     const device = deviceAt(req.path);
     if (device) return this.openDevice(req, device);
-    const alias = await procAlias(this.options.fs, req.path, !req.exclusive);
-    if (typeof alias === 'object')
-      throw Object.assign(new Error(alias.refused), { code: alias.refused });
-    if (alias !== undefined) return this.openProc(req, alias);
+    const guard = operationGuard(req.handle === undefined ? this.guarded() : undefined);
+    const alias = await this.openAlias(req, guard);
+    if (alias !== undefined) return alias;
     await this.protectOpen(req);
-    await refuseReadonly(this.options.fs, req.path, req.flags, req);
-    await this.mayOpen(req);
+    await this.mayOpen(req, guard);
     if (req.fifo && !req.exclusive && !(req.flags & O_PATH)) {
       const opened = await this.openFifo(req, cancelled);
       if (opened !== undefined) return opened;
@@ -1884,12 +1896,11 @@ export class WasmProcess {
 
   private async protectOpen(req: Extract<FdSyscall, { op: 'fd-open-vfs' }>): Promise<void> {
     const { fs } = this.options;
-    if (!fs.mayChange || !this.writesAt(req)) return;
-    const guard = req.handle === undefined ? this.guarded() : undefined;
-    if (guard) await searchable(guard, 'open', req.path, !req.exclusive);
-    await fs.mayChange(req.path, !req.exclusive);
-    if (guard && req.exclusive && (await present(fs, req.path, false)))
-      throw new KernelError('EEXIST');
+    if (req.flags & O_PATH) return;
+    if (req.exclusive && (await present(fs, req.path, false))) throw new KernelError('EEXIST');
+    if (unfollowed(req)) await notLink(fs, req.path);
+    if (this.writesAt(req)) await fs.mayChange?.(req.path, !req.exclusive && !req.nofollow);
+    await refuseReadonly(fs, req.path, req.flags, req);
   }
 
   private writesAt(req: Extract<FdSyscall, { op: 'fd-open-vfs' }>): boolean {
@@ -1957,12 +1968,14 @@ export class WasmProcess {
     return this.keptOr(await nodes.targetKey(req.path), req.handle);
   }
 
-  private async mayOpen(req: Extract<FdSyscall, { op: 'fd-open-vfs' }>): Promise<void> {
+  private async mayOpen(
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    g = this.guarded()
+  ): Promise<void> {
     const { guard } = this.options;
-    if (!guard || req.orphan || req.handle !== undefined) return;
-    const g = { fs: guard.fs, dac: guard.dac, cred: this.cred, pid: this.pid, links: guard.links };
+    if (!g || req.orphan || req.handle !== undefined) return;
     if (req.exclusive) return inParent(g, 'open', req.path, 'exclusive');
-    if (req.created && guard.created?.take(req.path)) return;
+    if (req.created && guard?.created?.take(req.path)) return;
     const want = openWants(req.flags, req.truncate);
     await openable(g, 'open', req.path, accessBits(want), req.create === true);
   }
