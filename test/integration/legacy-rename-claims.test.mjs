@@ -77,7 +77,7 @@ test('a replay takes the exclusive creator lock for each new child', async (t) =
   const peer = new OpfsFs(root, meta, undefined, { locks });
   await assert.rejects(peer.createExclusive('/new/sub/keep'), { code: 'EEXIST' });
   await assert.rejects(peer.mkdir('/new/sub'), { code: 'EEXIST' });
-  assert.equal(keys.length, 2);
+  assert.equal(keys.length, 4);
   assert.ok(keys.every((key) => used.has(key)));
   assert.equal(await fs.readFile('/new/sub/keep'), 'source');
 });

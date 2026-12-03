@@ -8,6 +8,10 @@ type Parent = FileSystemDirectoryHandle & {
   ) => Promise<Children[keyof Children] | undefined>;
 };
 
+export function canClaimChild(parent: FileSystemDirectoryHandle): boolean {
+  return typeof (parent as Parent).createExclusiveChild === 'function';
+}
+
 export async function claimChild<K extends keyof Children>(
   parent: FileSystemDirectoryHandle,
   name: string,
