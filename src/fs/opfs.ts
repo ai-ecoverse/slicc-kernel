@@ -2159,66 +2159,78 @@ export class OpfsFs implements KernelFs {
     return ino;
   }
 
-  private async prepareClaimed(
+  private async creating(
     dir: FileSystemDirectoryHandle,
     name: string,
     path: string,
-    claimed: Handle
-  ) {
-    const at = await this.claimedLocation(dir, name, claimed, path);
+    kind: Handle['kind'],
+    exclusive: boolean,
+    finish: (at: string, handle: Handle, ino?: number) => Promise<void>
+  ): Promise<void> {
+    const claimed = exclusive ? await this.claimNew(dir, name, kind, path) : undefined;
+    let at = path;
     try {
-      return { at, ino: await this.prepareCreation(at, true) };
-    } catch (err) {
-      if ((err as { code?: string }).code === 'EEXIST') {
-        const rollback = (
-          dir as FileSystemDirectoryHandle & {
-            discardEmptyClaim?(name: string, claim: Handle): Promise<void>;
-          }
-        ).discardEmptyClaim;
+      if (claimed) at = await this.claimedLocation(dir, name, claimed, path);
+      const ino = await this.prepareCreation(at, exclusive);
+      const handle =
+        claimed ??
+        (await this.io<Handle>(
+          kind === 'file'
+            ? dir.getFileHandle(name, { create: true })
+            : dir.getDirectoryHandle(name, { create: true })
+        ));
+      await finish(at, handle, ino);
+    } catch (error) {
+      if (claimed) {
+        const parent = dir as FileSystemDirectoryHandle & {
+          discardEmptyClaim?(name: string, claim: Handle): Promise<void>;
+        };
         try {
-          await rollback?.call(dir, name, claimed);
+          await parent.discardEmptyClaim?.(name, claimed);
         } catch {}
         this.forget(at);
       }
-      throw err;
+      throw error;
     }
   }
 
-  private async createDirectory(
+  private createDirectory(
     dir: FileSystemDirectoryHandle,
     name: string,
-    path: string,
+    requested: string,
     owner: NewOwner | undefined,
     exclusive = false
   ) {
-    const claimed = exclusive ? await this.claimNew(dir, name, 'directory', path) : undefined;
-    const prepared = claimed
-      ? await this.prepareClaimed(dir, name, path, claimed)
-      : { at: path, ino: await this.prepareCreation(path, exclusive) };
-    path = prepared.at;
-    const { ino } = prepared;
-    const handle = claimed ?? (await this.io(dir.getDirectoryHandle(name, { create: true })));
-    if (!exclusive) this.remember(path, handle, true);
-    const stamp = directoryStamp();
-    const fields = await this.newFields(path, owner, true);
-    if (ino !== undefined && fields) {
-      const parent = parentOf(path);
-      await this.batched([
-        { path: parent, change: (entry) => directoryTime(parent, entry, stamp) },
-        {
-          path,
-          change: (entry) =>
-            entry?.ino === ino
-              ? directoryTime(path, { ...occupied(entry), path, ...fields }, stamp)
-              : entry,
-        },
-      ]);
-      this.notifyDirectories([parent, path]);
-    } else {
-      if (fields)
-        await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
-      this.touchCreated(stamp, parentOf(path), path, ino);
-    }
+    return this.creating(
+      dir,
+      name,
+      requested,
+      'directory',
+      exclusive,
+      async (path, handle, ino) => {
+        if (!exclusive) this.remember(path, handle, true);
+        const stamp = directoryStamp();
+        const fields = await this.newFields(path, owner, true);
+        if (ino !== undefined && fields) {
+          const parent = parentOf(path);
+          await this.batched([
+            { path: parent, change: (entry) => directoryTime(parent, entry, stamp) },
+            {
+              path,
+              change: (entry) =>
+                entry?.ino === ino
+                  ? directoryTime(path, { ...occupied(entry), path, ...fields }, stamp)
+                  : entry,
+            },
+          ]);
+          this.notifyDirectories([parent, path]);
+        } else {
+          if (fields)
+            await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
+          this.touchCreated(stamp, parentOf(path), path, ino);
+        }
+      }
+    );
   }
 
   async mkdir(path: string, options: MkdirOptions = {}): Promise<void> {
@@ -2290,15 +2302,12 @@ export class OpfsFs implements KernelFs {
         if (await this.handleExists(dir, name)) throw this.taken(physical, path);
         this.forget(physical);
         this.refuse(physical);
-        const claimed = await this.claimNew(dir, name, 'file', physical);
-        const { at: made, ino } = claimed
-          ? await this.prepareClaimed(dir, name, physical, claimed)
-          : { at: physical, ino: await this.prepareCreation(physical, true) };
-        const handle = claimed ?? (await this.io(dir.getFileHandle(name, { create: true })));
-        const stamp = directoryStamp();
-        void this.remember(made, handle, true);
-        await this.stampNew(made, owner, false);
-        this.touchCreated(stamp, parentOf(made), made, ino);
+        await this.creating(dir, name, physical, 'file', true, async (made, handle, ino) => {
+          const stamp = directoryStamp();
+          void this.remember(made, handle, true);
+          await this.stampNew(made, owner, false);
+          this.touchCreated(stamp, parentOf(made), made, ino);
+        });
       },
       dir
     );
