@@ -37,7 +37,10 @@
                       posts the cancel, reassert() posts it again after the ask, and lead()
                       answers a cancelled ask of its own with EINTR. The leader aborts the wait
                       of an ask it has not answered, also one it has not served yet (receive())
-     FixLeadSignals   lead() serves its own pending asks with their abort signals
+     FixLeadSignals   lead() serves its own pending asks, and ask() on a leader its ask, with the
+                      process's abort signal: a signal ends the wait with EINTR, and one that
+                      came before settled ends it when lead() serves the ask, unless the lock
+                      is free by then
      FixMirror        a follower's mirror drops its lock when an fset of another kind fails, as
                       FlockTable.set on the leader did: flockSet's `else drop(owner)`, which
                       flockWait's first try goes through too
@@ -55,18 +58,20 @@
    under 2 GB on a CI runner. LockService.cfg declares SYMMETRY Followers: the kernels other than
    First are interchangeable (nothing in the model orders them), which halves the states it
    stores, and is sound for its invariants; the Broken and liveness configurations do without it.
-   MaxOps = 4 holds too (307 M states without the symmetry, 6 to 10 min on 8 cores):
-   run that by hand after changing the model.
+   MaxOps = 4 holds too (295 M states without the symmetry, 6 to 10 min on 8 cores): run that by hand
+   after changing the model. LockService.cfg checks the invariants; LockServiceLive.cfg checks
+   Interruptible, a liveness property, with the fixes in the code and MaxOps = 2 (seconds; it
+   holds at 3 too, in 4 min).
 
    Code (compared with this model; `npm run models -- --stamp LockService` after comparing again):
-     src/kernel/lock-service.ts LockService.lead 2a94fa42
+     src/kernel/lock-service.ts LockService.lead d2677da6
      src/kernel/lock-service.ts LockService.receive bb997cf8
      src/kernel/lock-service.ts LockService.answered 0ad7e356
      src/kernel/lock-service.ts LockService.request 85b3255f
-     src/kernel/lock-service.ts LockService.serve 929debc1
+     src/kernel/lock-service.ts LockService.serve 27e5b3fc
      src/kernel/lock-service.ts LockService.reassert 74203025
      src/kernel/lock-service.ts LockService.adopt 9f899399
-     src/kernel/lock-service.ts LockService.ask 14c17c39
+     src/kernel/lock-service.ts LockService.ask 4630f20b
      src/kernel/lock-service.ts LockService.flockSet 7716281b
      src/kernel/lock-service.ts LockService.flockWait 1bfac4db
      src/kernel/locks.ts FlockTable.set 89a32ff0
@@ -237,13 +242,10 @@ Signal(k) ==
                  ELSE /\ pending' = [pending EXCEPT ![k] = NoAsk]
                       /\ Done(k, "none")
             /\ UNCHANGED own
-     ELSE IF FixLeadSignals /\ own[k] # NoAsk
-       THEN /\ own' = [own EXCEPT ![k] = NoAsk]
-            /\ Done(k, "none")
-            /\ UNCHANGED <<pending, msgs>>
-       ELSE \* lead() took the ask out of the map: the listener finds nothing to cancel
-            /\ sig' = [sig EXCEPT ![k] = TRUE]
-            /\ UNCHANGED <<pending, msgs, own, belief, pc>>
+     ELSE \* lead() took the ask out of the map: the listener finds nothing to cancel, and
+          \* the signal is aborted when lead() serves the ask (FixLeadSignals) or never seen
+          /\ sig' = [sig EXCEPT ![k] = TRUE]
+          /\ UNCHANGED <<pending, msgs, own, belief, pc>>
   /\ UNCHANGED <<alive, leader, settled, table, want, abortable, nid, cursor, waits, deferred,
                  granted, cancelled, ops, crashes, reassertAt, crashAt>>
 
@@ -344,7 +346,8 @@ Receive(k) ==
             /\ UNCHANGED <<belief, pc, sig, pending, nid, deferred, cancelled>>
   /\ UNCHANGED <<alive, leader, settled, want, abortable, own, ops, crashes, reassertAt, crashAt>>
 
-\* lead(), once settled: its own pending asks, served as `serve(p.ask, this.kernel)`
+\* lead(), once settled: its own pending asks, served as
+\* `serve(p.ask, this.kernel, undefined, p.signal)`
 ServeOwn(l) ==
   /\ alive[l] /\ leader = l /\ settled /\ own[l] # NoAsk
   /\ own' = [own EXCEPT ![l] = NoAsk]
@@ -357,9 +360,13 @@ ServeOwn(l) ==
      /\ table' = [table EXCEPT ![l] = r[2]]
      /\ CASE r[1] -> Done(l, Norm(a.kind))
           [] a.op = "fset" /\ pc[l] = "set" -> Done(l, "none")
+          [] FixLeadSignals /\ sig[l] ->
+               \* FlockTable.wait with the process's signal, aborted already: EINTR
+               Done(l, "none")
           [] OTHER ->
                \* a wait (or the fset of flockWait, which asks fwait next: ask() serves it here
-               \* too): FlockTable.wait with the signal of an ask without an id, never aborted
+               \* too): FlockTable.wait with the process's signal (FixLeadSignals), or with the
+               \* signal of an ask without an id, never aborted
                /\ pc' = [pc EXCEPT ![l] = "lwait"]
                /\ belief' = [belief EXCEPT ![l] = "none"]
                /\ UNCHANGED sig
