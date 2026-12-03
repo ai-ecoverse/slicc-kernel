@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict';
+import { chmod, mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { inProcessMount } from '../../dist/driver.js';
+import { createNodeKernel } from '../../dist/node.js';
+import { hostfsProxy } from './hostfs-proxy.mjs';
+
+async function guest(t, options = {}) {
+  const kernel = await createNodeKernel(options);
+  t.after(() => kernel.terminate());
+  await kernel.writeFile('/mnt/v/.keep', '');
+  await kernel.writeFile(
+    '/node_modules/mkdir-test/package.json',
+    JSON.stringify({ slicc: { commands: { 'mkdir-test': { abi: 'js', module: 'main.mjs' } } } })
+  );
+  await kernel.writeFile(
+    '/node_modules/mkdir-test/main.mjs',
+    "export default async ctx=>{try{await ctx.fs.mkdir(ctx.argv[1]);await ctx.write(1,'ok');}catch(e){await ctx.write(1,e.code);}}"
+  );
+  return {
+    kernel,
+    make: async (path, want) => {
+      const r = await kernel.run(['mkdir-test', path], { cwd: '/' });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout, want);
+    },
+  };
+}
+
+test('default hostfs allows recursive create below an owner-only directory and refuses a shared parent', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'slicc-hostfs-mkdir-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const proxy = await hostfsProxy({ folders: { project: dir } });
+  t.after(() => proxy.close());
+  await mkdir(join(dir, 'shared'));
+  await chmod(join(dir, 'shared'), 0o777);
+  const { kernel, make } = await guest(t, {
+    hostfs: async (source, { readonly }) => proxy.grant(source, readonly),
+  });
+  await kernel.mount({ type: 'hostfs', source: 'project', target: '/mnt/v' });
+  await make('/mnt/v/a/b', 'ok');
+  assert.ok((await stat(join(dir, 'a', 'b'))).isDirectory());
+  await make('/mnt/v/shared/new', 'EACCES');
+  await assert.rejects(stat(join(dir, 'shared', 'new')), { code: 'ENOENT' });
+});
+
+test('tmpfs uses checked mkdir even when the containing directory is shared', async (t) => {
+  const { kernel, make } = await guest(t);
+  await kernel.mount({ type: 'tmpfs', source: 'none', target: '/mnt/v' });
+  await kernel.chmod('/mnt/v', 0o777);
+  await make('/mnt/v/shared/created', 'ok');
+  await make('/mnt/v/shared/created', 'ok');
+});
+
+test('default Workspace allows recursive create below its owned parent and refuses a shared parent', async (t) => {
+  const { nodeStorage, Workspace, workspaceDriver } = await import('./cf/computer-harness.mjs');
+  const storage = nodeStorage(),
+    ws = new Workspace({ storage });
+  await ws.ready();
+  t.after(async () => {
+    await ws.close();
+    storage.close();
+  });
+  const driver = workspaceDriver(ws.fs, { root: '/workspace' });
+  const { kernel, make } = await guest(t);
+  await kernel.mount(
+    inProcessMount(
+      { type: 'workspace', source: 'workspace:/workspace', target: '/mnt/v' },
+      { handlers: driver, capabilities: driver.capabilities }
+    )
+  );
+  await make('/mnt/v/a/b', 'ok');
+  assert.equal((await ws.fs.stat('/workspace/a/b')).isDirectory, true);
+  await ws.fs.mkdir('/workspace/shared');
+  await ws.fs.chmod('/workspace/shared', 0o777);
+  await make('/mnt/v/shared/new', 'EACCES');
+  await assert.rejects(ws.fs.lstat('/workspace/shared/new'), { code: 'ENOENT' });
+});

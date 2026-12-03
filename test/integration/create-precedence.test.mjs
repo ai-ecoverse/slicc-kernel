@@ -3,17 +3,9 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createNodeKernel } from '../../dist/node.js';
-import { Dac } from '../../src/fs/dac.ts';
-import { OpfsFs } from '../../src/fs/opfs.ts';
-import { directoryRef } from '../../src/fs/types.ts';
-import { userCred } from '../../src/kernel/cred.ts';
-import { FdTable } from '../../src/kernel/fd-table.ts';
-import { WasmProcess } from '../../src/kernel/process.ts';
-import { inProcessMount } from '../../src/mount/in-process.ts';
-import { memoryRoot } from '../../src/node/memory-root.ts';
-import { dispatchSyncFs } from '../../src/realm/sync-fs-dispatch.ts';
-import { mintSyncFsToken, revokeSyncFsToken } from '../../src/realm/sync-fs-token-registry.ts';
+import wabtInit from 'wabt';
+import { inProcessMount } from '../../dist/driver.js';
+import { createNodeKernel, memoryRoot } from '../../dist/node.js';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 
@@ -464,75 +456,135 @@ test('a protected entry in a searchable unwritable parent gets the parent remova
   assert.equal(result, 'EACCES\n');
 });
 
-test('a held OPFS parent cannot silently become another directory (#2286)', async () => {
-  const fs = new OpfsFs(memoryRoot());
-  await fs.mkdir('/checked');
-  const first = await fs.stat('/checked');
-  await fs.mkdir('/checked/before', { parent: first[directoryRef] });
-  await fs.rename('/checked', '/original');
-  await fs.mkdir('/checked');
-  await assert.rejects(fs.mkdir('/checked/after', { parent: first[directoryRef] }), {
-    code: 'ESTALE',
+test('a guest mkdir reports a detached OPFS parent without making a child', async (t) => {
+  const root = memoryRoot();
+  const { js } = await setup(t, { root });
+  const dir = await (await root.getDirectoryHandle('tmp')).getDirectoryHandle('held2286', {
+    create: true,
   });
-  assert.equal(await fs.exists('/checked/after'), false);
-  assert.equal(await fs.exists('/original/before'), true);
+  const resolve = root.resolve.bind(root);
+  t.mock.method(root, 'resolve', (handle) =>
+    handle === dir ? Promise.resolve(null) : resolve(handle)
+  );
+  const path = '/tmp/held2286/child';
+  assert.equal(await js('root', ['mkdir-p'], path), rows(['mkdir-p'], [path], 'ESTALE'));
+  await assert.rejects(dir.getDirectoryHandle('child'), { name: 'NotFoundError' });
 });
 
-test('denied named opens stop before either alias or read-only resolution (#2286)', async () => {
-  const backing = new OpfsFs(memoryRoot());
-  backing.trackOwners();
-  await backing.mkdir('/private', { owner: { mode: 0o700, uid: 0, gid: 0 } });
-  await backing.mkdir('/proc');
-  await backing.writeFile('/private/child', 'protected');
-  backing.protect(['/private/child']);
-  assert.equal((await backing.stat('/private/child')).readonly, true);
-  const probes = [];
-  const fs = Object.create(backing);
-  fs.readlink = async (path) => {
-    probes.push(['readlink', path]);
-    return backing.readlink(path);
-  };
-  fs.stat = async (path) => {
-    probes.push(['stat', path]);
-    return backing.stat(path);
-  };
-  const proc = new WasmProcess(10, new FdTable(), {
-    fs,
-    cred: userCred(7, 7),
-    guard: { fs, dac: new Dac('enforce', undefined, () => {}) },
-  });
-  for (const flags of [0, 1]) {
-    const r = await proc.syscall({
-      op: 'fd-open-vfs',
-      path: '/private/child',
-      flags,
-      position: 0,
-      create: flags === 1,
-    });
-    assert.equal(r.errno, 'EACCES');
-  }
-  assert.deepEqual(probes, []);
+test('a guest must be able to search the parent before opening an alias or a protected file', async (t) => {
+  const visible = '/home/pub/readonly2286',
+    hidden = '/home/alice/x/readonly2286',
+    alias = '/home/alice/x/version2286';
+  const { kernel, as } = await setup(t, { protect: { paths: [visible, hidden] } });
+  const home = await kernel.root.getDirectoryHandle('home');
+  await (await home.getDirectoryHandle('pub')).getFileHandle('readonly2286', { create: true });
+  await (await (await home.getDirectoryHandle('alice')).getDirectoryHandle('x')).getFileHandle(
+    'readonly2286',
+    { create: true }
+  );
+  await kernel.root.getDirectoryHandle('proc', { create: true });
+  await as('alice', ['ln', '-s', '/proc/version', alias]);
+  const wabt = await wabtInit();
+  const mod = wabt.parseWat(
+    'named-open.wat',
+    '(module (import "probe" "open" (func $open)) (memory (export "memory") 1) (func (export "_start") (call $open)))'
+  );
+  const pkg = '/node_modules/named-open';
+  await kernel.writeFile(pkg + '/probe.wasm', mod.toBinary({}).buffer);
+  mod.destroy();
+  await kernel.writeFile(
+    pkg + '/package.json',
+    JSON.stringify({
+      slicc: {
+        abi: 'wasi',
+        commands: { 'named-open': { wasm: 'probe.wasm', imports: 'probe.mjs' } },
+      },
+    })
+  );
+  await kernel.writeFile(
+    pkg + '/probe.mjs',
+    `export function createImports(ctx){return {probe:{open(){let result='ok';try {const fd=ctx.syscall({op:'fd-open-vfs',path:ctx.argv[1],flags:Number(ctx.argv[2]),position:0});ctx.syscall({op:'fd-close',fd});}catch(e){result=e.code;}ctx.syscall({op:'fd-write',fd:1,body:new TextEncoder().encode(result)});}}};}`
+  );
+  for (const [user, path, flags, want] of [
+    ['bob', alias, '0', 'EACCES'],
+    ['alice', alias, '0', 'ok'],
+    ['bob', hidden, '1', 'EACCES'],
+    ['bob', visible, '1', 'EROFS'],
+  ])
+    assert.equal(await as(user, ['named-open', path, flags]), want, user + ' ' + path);
 });
 
-test('links-policy mkfifo and exclusive create operate on the dangling entry, not its referent (#2286)', async (t) => {
-  const fs = new OpfsFs(memoryRoot());
-  fs.trackOwners();
-  await fs.mkdir('/work');
-  await fs.symlink('/work/absent', '/work/link');
-  const token = mintSyncFsToken({
-    fs,
-    noLinks: fs.noLinks(),
-    cwd: '/',
-    links: 0,
-    cred: () => userCred(0, 0),
-    dac: new Dac('enforce', undefined, () => {}),
+test('under the sudo links policy FIFO and exclusive creates leave a dangling entry intact', async (t) => {
+  const { as, kernel } = await setup(t);
+  await kernel.writeFile('/etc/sudoers.d/bob', 'NOPASSWD bob Cmnd /usr/bin/python3\n', {
+    mode: 0o440,
   });
-  t.after(() => revokeSyncFsToken(token));
-  for (const op of ['mkfifo', 'create']) {
-    const r = await dispatchSyncFs({ token, path: '/work/link', op, exclusive: true, mode: 0o600 });
-    assert.equal(r.errno, 'EEXIST');
+  const path = '/home/pub/dangling';
+  const ops = ['mkfifo', 'excl'];
+  const out = await as('bob', [
+    'bash',
+    '-c',
+    'sudo python3 -c "$1" /tmp/src-bob mkfifo,excl "$2"',
+    'sh',
+    PY,
+    path,
+  ]);
+  assert.equal(out, rows(ops, [path], 'EEXIST'));
+  assert.equal(await as('root', ['readlink', path]), 'missing\n');
+  assert.equal(
+    await as('root', ['bash', '-c', 'test ! -e /home/pub/missing && echo absent']),
+    'absent\n'
+  );
+});
+
+test('legacy driver mkdir is allowed in private directory trees but not across another writer', async (t) => {
+  const { kernel, js, as } = await setup(t);
+  const uid = Number((await as('bob', ['id', '-u'])).trim());
+  const nodes = new Map([
+    ['/', 0o755],
+    ['/private', 0o755],
+    ['/group', 0o775],
+    ['/shared', 0o777],
+    ['/shared/private', 0o700],
+    ['/foreign', 0o755],
+  ]);
+  const calls = [];
+  const target = '/home/pub/dir';
+  const handlers = {
+    getattr: async (p) => {
+      if (!nodes.has(p)) throw Object.assign(Error(p), { code: 'ENOENT' });
+      return {
+        kind: 'directory',
+        size: 0,
+        mtime: 0,
+        uid: p === '/foreign' ? uid + 1 : uid,
+        gid: uid,
+        mode: nodes.get(p),
+      };
+    },
+    mkdir: async (p, owner, parentId) => {
+      assert.equal(parentId, undefined);
+      calls.push(p);
+      nodes.set(p, owner?.mode ?? 0o755);
+    },
+  };
+  await kernel.mount(
+    inProcessMount(
+      { type: 'legacy', source: 'none', target },
+      { handlers, capabilities: { owners: true, attrTtl: 0 } }
+    )
+  );
+  for (const [user, rel, want] of [
+    ['bob', '/private/a/b', 'ok'],
+    ['root', '/foreign/new', 'EACCES'],
+    ['bob', '/group/new', 'EACCES'],
+    ['bob', '/shared/private/new', 'EACCES'],
+    ['bob', '/shared/private', 'ok'],
+  ]) {
+    const path = target + rel;
+    assert.equal(await js(user, ['mkdir-p'], path), rows(['mkdir-p'], [path], want));
   }
-  assert.equal(await fs.exists('/work/absent'), false);
+  assert.deepEqual(calls, ['/private/a', '/private/a/b']);
 });
 
 test('report-mode path checks emit one denial per guest operation (#2286)', async (t) => {

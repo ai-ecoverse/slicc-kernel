@@ -1,3 +1,5 @@
+import type { Cred } from '../kernel/cred.ts';
+
 export interface HeardChange {
   removed?: FsStat;
   parentId?: string;
@@ -15,6 +17,7 @@ export interface MkdirOptions {
   recursive?: boolean;
   owner?: NewOwner;
   parent?: object;
+  checkedAs?: Readonly<Cred>;
 }
 
 export interface FsStat {

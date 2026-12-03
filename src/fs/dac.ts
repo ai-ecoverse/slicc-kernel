@@ -345,7 +345,11 @@ async function makeDirectory(
   const ref = parent[directoryRef];
   if (!ref) throw fsError('ENOTSUP', path);
   const mode = owner && !leaf ? { ...owner, mode: owner.parents } : owner;
-  await fs.mkdir(entryIn(dir, path), { parent: ref, ...(mode && { owner: mode }) });
+  await fs.mkdir(entryIn(dir, path), {
+    parent: ref,
+    ...(g.dac.enforcing && { checkedAs: g.cred }),
+    ...(mode && { owner: mode }),
+  });
 }
 
 export async function mkdirParents(

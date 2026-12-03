@@ -1,5 +1,5 @@
 import { fresh } from '../bytes.ts';
-import { ancestryOf, permOf } from '../fs/access.ts';
+import { ancestryOf, permits, permOf, W_OK, X_OK } from '../fs/access.ts';
 import { copyByBytes } from '../fs/copy.ts';
 import { chain } from '../fs/owners.ts';
 import {
@@ -474,13 +474,13 @@ function inodeless(mount: Mount, attr: DriverAttr): boolean {
 
 const directoryRefs = new WeakMap<
   object,
-  { mount: Mount; path: string; id: number | string | undefined }
+  { mount: Mount; dev: number; path: string; id: number | string | undefined }
 >();
 
 function mountedDirectory(attr: DriverAttr, path: string, mount: Mount) {
   if (attr.kind !== 'directory') return {};
   const ref = {};
-  directoryRefs.set(ref, { mount, path, id: attr.directoryKey ?? attr.ino });
+  directoryRefs.set(ref, { mount, dev: mount.dev, path, id: attr.directoryKey ?? attr.ino });
   return { [directoryRef]: ref };
 }
 
@@ -1647,7 +1647,8 @@ class MountFs implements KernelFs {
 
   async mkdir(path: string, options: MkdirOptions = {}, redirects = 0): Promise<void> {
     const found = this.at(path);
-    const parentId = this.mkdirParent(path, found, options.parent);
+    const parentId =
+      options.parent && (await this.mkdirParent(path, found, options.parent, options.checkedAs));
     if (!found) {
       return this.based(
         [path],
@@ -1686,19 +1687,53 @@ class MountFs implements KernelFs {
     }
   }
 
-  private mkdirParent(
+  private async mkdirParent(
     path: string,
     found: Located | undefined,
-    ref: object | undefined
-  ): number | string | undefined {
-    if (!ref) return;
+    ref: object,
+    caller: MkdirOptions['checkedAs']
+  ): Promise<number | string | undefined> {
     const expected = directoryRefs.get(ref);
     if (!expected && !found) return;
-    if (!expected || expected.mount !== found?.mount || expected.path !== parentOf(path))
+    if (
+      !expected ||
+      expected.mount !== found?.mount ||
+      expected.dev !== found.mount.dev ||
+      expected.path !== parentOf(path)
+    )
       throw errnoError('ESTALE', path);
-    if (!expected.mount.caps.checkedMkdir || expected.id === undefined)
-      throw errnoError('ENOTSUP', path);
-    return expected.id;
+    if (found.mount.caps.checkedMkdir) {
+      if (expected.id === undefined) throw errnoError('ENOTSUP', path);
+      return expected.id;
+    }
+    if (!caller) throw errnoError('EACCES', path);
+    await this.privateMkdirParent(found, expected.id, caller);
+  }
+
+  private async privateMkdirParent(
+    { mount, rel }: Located,
+    id: DriverAttr['ino'] | string,
+    caller: NonNullable<MkdirOptions['checkedAs']>
+  ): Promise<void> {
+    const parent = parentOf(rel);
+    for (const at of chain(parent)) {
+      const attr = (await mount.conn.call({ op: 'getattr', path: at })) as DriverAttr;
+      const path = normalizePath(mount.target + '/' + at);
+      if (
+        attr.kind !== 'directory' ||
+        (at === parent && id !== undefined && id !== (attr.directoryKey ?? attr.ino))
+      )
+        throw errnoError('ESTALE', path);
+      const st = statOf(attr, path, mount);
+      if (st.readonly && at === parent) throw errnoError('EROFS', path);
+      const perm = permOf(st);
+      if (
+        (perm.uid !== 0 && perm.uid !== caller.euid) ||
+        st.mode & 0o022 ||
+        !permits(caller, perm, at === parent ? W_OK | X_OK : X_OK)
+      )
+        throw errnoError('EACCES', path);
+    }
   }
 
   private checkAttaching(entry: string, options: { recursive?: boolean; file?: boolean }): void {
