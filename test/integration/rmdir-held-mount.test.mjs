@@ -48,6 +48,26 @@ for (const ranged of [false, true]) {
   });
 }
 
+test('a promoted, unread mounted fd keeps its verified size across an outside replacement', async () => {
+  let ino = 1;
+  const size = 3;
+  const nodes = new VfsNodes({
+    stat: async () => ({ ino, dev: 7, size: 6, ranged: true }),
+    pread: async () => assert.fail('read through replacement'),
+    pwrite: async () => assert.fail('write through replacement'),
+    truncate: async () => assert.fail('truncate replacement'),
+  });
+  const old = nodes.open('/held', undefined, true, undefined, ino, 7, size);
+  ino++;
+  assert.equal(await old.statSize(), size);
+  await assert.rejects(old.pread(1, 0), { code: 'ESTALE' });
+  assert.equal(await old.pwrite(Uint8Array.of(88), 5), 1);
+  assert.deepEqual(await old.pread(3, 3), Uint8Array.of(0, 0, 88));
+  assert.equal(await old.append(Uint8Array.of(90)), 7);
+  assert.equal(await old.statSize(), 7);
+  await old.flush();
+});
+
 test('an in-flight whole-file read can supply the untouched neighbors of later detached writes', async () => {
   const issued = Promise.withResolvers();
   const captured = Promise.withResolvers();

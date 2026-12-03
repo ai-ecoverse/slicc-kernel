@@ -2,7 +2,7 @@ import { headerNotified } from '../async/header-hook.ts';
 import { ChangeView } from '../fs/changes.ts';
 import { Created, type Dac } from '../fs/dac.ts';
 import { type PathGate, type Replacements, UNLINKED_DIR } from '../fs/unlinked.ts';
-import { type AtRoot, HeldPaths } from '../mount/mount-fs.ts';
+import { type AtRoot, HeldPaths, type MountedFileExtent } from '../mount/mount-fs.ts';
 import { dispatchSyncFs, toErrno } from '../realm/sync-fs-dispatch.ts';
 import {
   mintSyncFsToken,
@@ -168,7 +168,7 @@ export interface SpawnWasmOptions {
     held: readonly string[]
   ) => { now: number; renames: Array<[string, string]> };
   fileId?: (path: string) => Promise<string | undefined> | undefined;
-  inodeDevice?: (path: string, ino: number) => Promise<number | undefined> | undefined;
+  mountedExtent?: (path: string, ino: number) => Promise<MountedFileExtent | undefined> | undefined;
   announceHold?: (
     path: string,
     fid: string | undefined,
@@ -570,12 +570,12 @@ function holdingToken(
     ...(opts.statfs ? { statfs: opts.statfs } : {}),
     ...(opts.renames ? { renames: opts.renames } : {}),
     ...(opts.fileId ? { fileId: opts.fileId } : {}),
-    inodeDevice: opts.inodeDevice,
+    mountedExtent: opts.mountedExtent,
     ...(opts.announceHold ? { announceHold: opts.announceHold } : {}),
     ...(opts.renameSeq ? { renameSeq: opts.renameSeq } : {}),
     ...(opts.program.abi === 'wasi' && { preopened: opts.fds.preopened.bind(opts.fds) }),
-    hold: (path, on, open, real, handle, ino, fid, access, dev) =>
-      holds.hold(path, on, open, real, handle, ino, fid, access, dev),
+    hold: (path, on, open, real, handle, ino, fid, access, mounted) =>
+      holds.hold(path, on, open, real, handle, ino, fid, access, mounted),
     accessOf: (handle) => holds.accessOf(handle),
     boundIno: holds.boundIno.bind(holds),
     heldIdentity: holds.heldIdentity.bind(holds),

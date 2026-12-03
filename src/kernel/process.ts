@@ -21,7 +21,7 @@ import { chownAs } from '../fs/owners.ts';
 import type { CreateTarget, FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
 import { joinName } from '../fs/walk.ts';
-import type { AtRoot } from '../mount/mount-fs.ts';
+import type { AtRoot, MountedFileExtent } from '../mount/mount-fs.ts';
 import type { MountCall } from '../mount/syscall.ts';
 import { inBinfmtMisc, inProc, ProcTree, procAlias } from '../process/wasi/wasi-procfs.ts';
 import type { LinkRecord } from '../process/wasi/wasix-linker.ts';
@@ -2554,11 +2554,15 @@ export class WasmProcess {
   holdsHandle?: (handle: number) => boolean;
 
   handleAccess?: (handle: number) => number | undefined;
-  handleIdentity?: (handle: number) => { ino: number; dev?: number } | undefined;
+  handleIdentity?: (handle: number) => { ino: number; mounted?: MountedFileExtent } | undefined;
 
-  private mountedIdentity(handle?: number): { ino: number; dev: number } | undefined {
+  private mountedIdentity(
+    handle?: number
+  ): { ino: number; dev: number; heldSize: number } | undefined {
     const bound = handle === undefined ? undefined : this.handleIdentity?.(handle);
-    return bound?.dev === undefined ? undefined : { ino: bound.ino, dev: bound.dev };
+    return (
+      bound?.mounted && { ino: bound.ino, dev: bound.mounted.dev, heldSize: bound.mounted.size }
+    );
   }
 
   replacements?: Replacements;

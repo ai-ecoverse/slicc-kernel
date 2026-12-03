@@ -213,6 +213,11 @@ export function heldUnder(held: Iterable<Map<string, number>>, target: string): 
   return false;
 }
 
+export interface MountedFileExtent {
+  dev: number;
+  size: number;
+}
+
 export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   private readonly revoked = new Set<string>();
   readonly opens = new Map<string, number>();
@@ -223,7 +228,10 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   private readonly uses = new Map<KeptFile, number>();
   private lastHandle = 0;
   private owning: string | undefined;
-  private readonly bound = new Map<number, { ino: number; fid?: string; dev?: number }>();
+  private readonly bound = new Map<
+    number,
+    { ino: number; fid?: string; mounted?: MountedFileExtent }
+  >();
   private readonly modes = new Map<number, number>();
   private readonly doubted = new Map<number, number>();
   private doubts = 0;
@@ -264,7 +272,9 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     }
   }
 
-  heldIdentity(handle: number): { ino: number; fid?: string; dev?: number } | undefined {
+  heldIdentity(
+    handle: number
+  ): { ino: number; fid?: string; mounted?: MountedFileExtent } | undefined {
     return this.bound.get(handle);
   }
 
@@ -369,7 +379,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     ino?: number,
     fid?: string,
     access = 0,
-    dev?: number
+    mounted?: MountedFileExtent
   ): number | undefined {
     if (open) {
       const made = this.holdOpen(path, on, real, handle);
@@ -381,7 +391,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
         this.bound.set(made, {
           ino,
           ...(fid !== undefined && { fid }),
-          ...(dev !== undefined && { dev }),
+          ...(mounted && { mounted }),
         });
       if (made !== undefined) this.modes.set(made, access);
       return made;
@@ -959,7 +969,7 @@ export class MountTable {
     }
   }
 
-  inodeDevice(path: string, ino: number): Promise<number | undefined> | undefined {
+  mountedExtent(path: string, ino: number): Promise<MountedFileExtent | undefined> | undefined {
     const found = this.locate(path);
     if (!found) return undefined;
     const { mount, rel } = found;
@@ -967,7 +977,7 @@ export class MountTable {
     return this.getattr(mount, path, rel, true).then(
       (attr) =>
         !attr.pathIno && attr.ino === ino && this.locate(path)?.mount === mount && mount.dev === dev
-          ? dev
+          ? { dev, size: attr.size }
           : undefined,
       () => undefined
     );

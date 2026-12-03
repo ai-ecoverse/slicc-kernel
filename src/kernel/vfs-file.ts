@@ -85,6 +85,7 @@ export interface VfsFileOptions {
 
   ino?: number;
   dev?: number;
+  heldSize?: number;
 }
 
 export interface VersionPin {
@@ -147,6 +148,11 @@ export class VfsNode {
 
   ino: number | undefined;
   dev: number | undefined;
+  private heldSize: number | undefined;
+
+  rememberSize(size: number | undefined): void {
+    if (size !== undefined) this.heldSize = size;
+  }
 
   onDirty: (() => void) | undefined;
 
@@ -213,7 +219,10 @@ export class VfsNode {
     this.orphaned = true;
     this.ranged?.detach();
     if (!this.ranged && !this.data)
-      this.detached ??= new DetachedWrites(this.path, this.pin?.size ?? this.seen?.size);
+      this.detached ??= new DetachedWrites(
+        this.path,
+        this.pin?.size ?? this.seen?.size ?? this.heldSize
+      );
     this.doubt = false;
     clearTimeout(this.writeBack);
     this.writeBack = undefined;
@@ -802,7 +811,8 @@ export class VfsNodes implements UnlinkHolder {
     writable = false,
     id?: string,
     ino?: number,
-    dev?: number
+    dev?: number,
+    heldSize?: number
   ): VfsNode {
     const found = this.named(path, id);
     const same =
@@ -821,6 +831,7 @@ export class VfsNodes implements UnlinkHolder {
       node.ino = ino;
       node.dev = dev;
     }
+    if (dev !== undefined && node.dev === dev && node.ino === ino) node.rememberSize(heldSize);
     node.opens++;
     if (writable) node.writers++;
     if (node.opens === 1) this.opened?.(node);
@@ -1284,7 +1295,7 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
       ? new VfsNode(fs, opts.path, opts.contents, !!opts.orphan, opts.dirty === true)
       : opts.contents !== undefined
         ? nodes.adopt(opts.path, opts.contents, opts.dirty === true, writable, opts.id)
-        : nodes.open(opts.path, opts.pin, writable, opts.id, opts.ino, opts.dev);
+        : nodes.open(opts.path, opts.pin, writable, opts.id, opts.ino, opts.dev, opts.heldSize);
 
   if (typeof opts.orphan === 'object') Object.assign(node.owner, detachedInode(opts.orphan));
   return description(node, opts.orphan ? undefined : nodes, opts, readable, writable);

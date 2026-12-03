@@ -41,6 +41,7 @@ import {
 } from '../fs/types.ts';
 import { joinName, parentOf, realTarget } from '../fs/walk.ts';
 import type { Cred } from '../kernel/cred.ts';
+import type { MountedFileExtent } from '../mount/mount-fs.ts';
 import { resolveSyncFsToken, type SyncFsTokenEntry } from './sync-fs-token-registry.ts';
 import {
   type DirectoryRoute,
@@ -615,10 +616,10 @@ async function registerHold(
     const at = real ?? path;
     const { stat, bound, state } = await observedHold(entry, path, real, req, current);
     if (req.nofollow && !(await ownEntry(entry, path, at))) continue;
-    const [fid, dev] = await holdIds(entry, at, bound.ino);
+    const [fid, mounted] = await holdIds(entry, at, bound.ino);
     const changed = (p: string) => r?.missed(p) || r?.changedSince(p, gen) || r?.inFlight?.(p);
     if (!changed(path) && (at === path || !changed(at)))
-      return json(await heldOpen(entry, path, real, bound, fid, dev, state, stat));
+      return json(await heldOpen(entry, path, real, bound, fid, mounted, state, stat));
     if (at !== path) await r?.landed?.(at);
   }
 }
@@ -643,7 +644,7 @@ async function heldOpen(
   real: string | undefined,
   req: SyncFsRequest,
   fid: string | undefined,
-  dev: number | undefined,
+  mounted: MountedFileExtent | undefined,
   state: LookupState,
   stat?: FsStat
 ): Promise<
@@ -653,7 +654,7 @@ async function heldOpen(
   if (state === 'replaced' && mode & HOLD_RELOOKUP) return { relookup: true };
   if (state !== 'same') throw syncError('ENOENT', path);
   const access = mode & ACCESS_BITS;
-  const handle = entry.hold?.(path, true, true, real, undefined, req.ino, fid, access, dev);
+  const handle = entry.hold?.(path, true, true, real, undefined, req.ino, fid, access, mounted);
   if (handle === undefined) return null;
   await entry.announceHold?.(real ?? path, fid, ((req.mode ?? 0) & HOLD_CREATED) !== 0);
   if (stat) return { handle, real: real ?? path, stat: statJson(stat) };
@@ -664,9 +665,9 @@ async function holdIds(
   entry: SyncFsTokenEntry,
   path: string,
   ino?: number
-): Promise<readonly [string | undefined, number | undefined]> {
+): Promise<readonly [string | undefined, MountedFileExtent | undefined]> {
   if (ino === undefined) return [undefined, undefined];
-  return Promise.all([idOf(entry, path), entry.inodeDevice?.(path, ino)]);
+  return Promise.all([idOf(entry, path), entry.mountedExtent?.(path, ino)]);
 }
 
 async function idOf(entry: SyncFsTokenEntry, path: string): Promise<string | undefined> {
