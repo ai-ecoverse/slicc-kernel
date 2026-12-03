@@ -139,6 +139,31 @@ test('an empty source on a root with fresh unidentifiable handles is released on
   assert.deepEqual(await meta.under(intent), []);
 });
 
+for (const kind of ['memory', 'sqlite'])
+  for (const point of ['before snapshot', 'at unlink'])
+    test(kind + ' retains a same-length same-tick rewrite ' + point, async (t) => {
+      t.mock.method(Date, 'now', () => 1777777777000);
+      const { old, file, meta, intent, open, rm, dirProto } = await setup(t, kind);
+      const snap = await file.getFile();
+      if (point === 'before snapshot') await write(file, 'peer');
+      else {
+        let changed = false;
+        t.mock.method(dirProto, 'removeEntry', async function (name, options) {
+          if (!changed && name === 'f' && this.name === 'old') {
+            changed = true;
+            await write(file, 'peer');
+          }
+          return rm.call(this, name, options);
+        });
+      }
+      await open().reconcile();
+      const after = await (await old.getFileHandle('f')).getFile();
+      assert.equal(after.size, snap.size);
+      assert.equal(after.lastModified, snap.lastModified);
+      assert.equal(await after.text(), 'peer');
+      assert.equal((await meta.under(intent)).length, 1);
+    });
+
 test('a path-equivalent legacy handle does not trump a changed stable directory ID', async (t) => {
   const root = memoryRoot(),
     meta = new MemoryMeta(),

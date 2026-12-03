@@ -73,7 +73,12 @@ export function defaultStore(
   if (!store) {
     const made = roots().then((bundle) => {
       const s = engine.store();
-      s.addBundle(bundle);
+      try {
+        s.addBundle(bundle);
+      } catch (err) {
+        s.release();
+        throw err;
+      }
       return s;
     });
     store = made;

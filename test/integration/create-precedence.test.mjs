@@ -395,6 +395,44 @@ test('guest removals and copy into existing entries on a read-only mount report 
   );
 });
 
+test('single mkdir carries the checked parent to storage from JS, WASI and coreutils (#2310)', async (t) => {
+  const { kernel, js, py, as } = await setup(t);
+  const at = '/home/pub/dir';
+  const dirs = new Map([
+    ['/', { kind: 'directory', size: 0, mtime: 0, ino: 42, mode: 0o777, uid: 0, gid: 0 }],
+  ]);
+  const made = [];
+  const handlers = {
+    getattr: async (p) => {
+      if (!dirs.has(p)) throw Object.assign(Error(p), { code: 'ENOENT' });
+      return dirs.get(p);
+    },
+    mkdir: async (p, owner, id) => {
+      made.push([p, id]);
+      if (id !== 42) throw Object.assign(Error(p), { code: 'ESTALE' });
+      dirs.set(p, { ...dirs.get('/'), ...owner, ino: 42 + made.length });
+    },
+  };
+  await kernel.mount(
+    inProcessMount(
+      { type: 'checked-single', source: 'none', target: at },
+      { handlers, capabilities: { checkedMkdir: true, owners: true, attrTtl: 0 } }
+    )
+  );
+  for (const op of ['mkdir', 'sync-mkdir'])
+    assert.equal(await js('bob', [op], at + '/' + op), rows([op], [at + '/' + op], 'ok'));
+  assert.equal(await py('bob', ['mkdir'], at + '/wasi'), rows(['mkdir'], [at + '/wasi'], 'ok'));
+  await as('bob', ['mkdir', at + '/coreutils']);
+  assert.deepEqual(made, [
+    ['/mkdir', 42],
+    ['/sync-mkdir', 42],
+    ['/wasi', 42],
+    ['/coreutils', 42],
+  ]);
+  assert.equal(await js('bob', ['mkdir'], at + '/wasi'), rows(['mkdir'], [at + '/wasi'], 'EEXIST'));
+  assert.equal(made.length, 4);
+});
+
 for (const collision of ['EEXIST', 'success'])
   test(`recursive mkdir checks the created parent when the driver returns ${collision} (#2286)`, async (t) => {
     const { js, as, kernel } = await setup(t);
@@ -467,7 +505,8 @@ test('a guest mkdir reports a detached OPFS parent without making a child', asyn
     handle === dir ? Promise.resolve(null) : resolve(handle)
   );
   const path = '/tmp/held2286/child';
-  assert.equal(await js('root', ['mkdir-p'], path), rows(['mkdir-p'], [path], 'ESTALE'));
+  const ops = ['mkdir', 'sync-mkdir', 'mkdir-p'];
+  assert.equal(await js('root', ops, path), rows(ops, [path], 'ESTALE'));
   await assert.rejects(dir.getDirectoryHandle('child'), { name: 'NotFoundError' });
 });
 
@@ -553,6 +592,9 @@ test('legacy driver mkdir is allowed in private directory trees but not across a
     ['/shared', 0o777],
     ['/shared/private', 0o700],
     ['/foreign', 0o755],
+    ['/foreign/sub', 0o755],
+    ['/primary/sub', 0o755],
+    ['/supplementary/sub', 0o755],
   ]);
   const calls = [];
   const target = '/home/pub/dir';
@@ -563,7 +605,7 @@ test('legacy driver mkdir is allowed in private directory trees but not across a
         kind: 'directory',
         size: 0,
         mtime: 0,
-        uid: p === '/foreign' ? uid + 1 : uid,
+        uid: p === '/' ? 0 : p === '/foreign' ? uid + 1 : uid,
         gid: p === '/primary' ? alice : p === '/supplementary' ? shared : uid,
         mode: nodes.get(p),
       };
@@ -582,17 +624,27 @@ test('legacy driver mkdir is allowed in private directory trees but not across a
   );
   for (const [user, rel, want] of [
     ['bob', '/private/a/b', 'ok'],
-    ['root', '/foreign/new', 'EACCES'],
+    ['root', '/foreign/new', 'ok'],
+    ['root', '/foreign/sub/new', 'EACCES'],
     ['bob', '/group/new', 'ok'],
-    ['bob', '/primary/new', 'EACCES'],
-    ['bob', '/supplementary/new', 'EACCES'],
+    ['bob', '/primary/new', 'ok'],
+    ['bob', '/primary/sub/new', 'EACCES'],
+    ['bob', '/supplementary/new', 'ok'],
+    ['bob', '/supplementary/sub/new', 'EACCES'],
     ['bob', '/shared/private/new', 'EACCES'],
     ['bob', '/shared/private', 'ok'],
   ]) {
     const path = target + rel;
     assert.equal(await js(user, ['mkdir-p'], path), rows(['mkdir-p'], [path], want));
   }
-  assert.deepEqual(calls, ['/private/a', '/private/a/b', '/group/new']);
+  assert.deepEqual(calls, [
+    '/private/a',
+    '/private/a/b',
+    '/foreign/new',
+    '/group/new',
+    '/primary/new',
+    '/supplementary/new',
+  ]);
 });
 
 test('report-mode path checks emit one denial per guest operation (#2286)', async (t) => {

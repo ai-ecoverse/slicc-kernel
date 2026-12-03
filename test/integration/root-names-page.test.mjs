@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { launch } from './chrome.mjs';
 import { booted, ok } from './kernel.mjs';
+import { joined } from './rename-tabs.mjs';
 
 const chrome = await launch();
 after(() => chrome.close());
@@ -35,7 +36,7 @@ const elsewhere = (page, name, dir) =>
     dir
   );
 
-const locks = (page) =>
+const counts = (page) =>
   page.evaluate(
     () =>
       new Promise((resolve) => {
@@ -44,11 +45,33 @@ const locks = (page) =>
         control.onmessage = ({ data }) => {
           if (data.from !== 'writer' || data.id !== id) return;
           control.close();
-          resolve(data.counts['lock slicc-excl'] ?? 0);
+          resolve({
+            locks: data.counts['lock slicc-excl'] ?? 0,
+            ids: data.counts['opfs handle.getUniqueId'] ?? 0,
+          });
         };
         control.postMessage({ to: 'writer', id });
       })
   );
+
+const locks = async (page) => (await counts(page)).locks;
+
+test('exclusive creates on shared browser OPFS take one path lock and no parent-ID lookup each', async (t) => {
+  const { page, bash } = await booted(chrome, t, { worker: '/count/count-worker.js?k=writer' });
+  await page.evaluate(() => window.secondKernel({}));
+  await joined(page);
+  assert.deepEqual(await bash('mkdir -p /tmp/claim-budget && echo ready'), ok('ready\n'));
+  const before = await counts(page);
+  assert.deepEqual(
+    await bash(
+      'set -C; for ((i=0;i<16;i++)); do : > /tmp/claim-budget/f$i || exit 1; done; echo done'
+    ),
+    ok('done\n')
+  );
+  const after = await counts(page);
+  assert.equal(after.ids - before.ids, 0);
+  assert.equal(after.locks - before.locks, 16);
+});
 
 test('a kernel on another OPFS directory of the same origin is no peer: no shared root and no lock per exclusive create (#1120)', async (t) => {
   const { page, bash } = await booted(chrome, t, { worker: '/count/count-worker.js?k=writer' });

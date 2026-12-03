@@ -1,3 +1,4 @@
+import type { FileStamp } from '../fs/rename-cleanup.ts';
 import { snapshotPart } from '../fs/snapshot-part.ts';
 import {
   bytesOf,
@@ -669,6 +670,9 @@ class SqliteBlob {
 }
 
 class SqliteFile extends SqliteBlob {
+  get sliccVersion(): number {
+    return this.version;
+  }
   readonly name: string;
   readonly lastModified: number;
   readonly webkitRelativePath = '';
@@ -857,6 +861,23 @@ class SqliteDirectoryHandle extends SqliteHandle {
     return id === undefined ? undefined : new SqliteFileHandle(this.files, id, name);
   }
 
+  async discardEmptyClaim(name: string, claim: Handle): Promise<void> {
+    this.present();
+    valid(name);
+    const files = this.files;
+    files.store.batch(() => {
+      const found = files.child(this.id, name);
+      if (
+        !found ||
+        claim.files !== files ||
+        claim.id !== found.id ||
+        (found.dir ? files.hasChildren(found.id) : found.size !== 0)
+      )
+        return;
+      files.removeTree(found.id);
+    });
+  }
+
   async createExclusiveChild(name: string, kind: Handle['kind']): Promise<Handle | undefined> {
     valid(name);
     return this.files.store.batch(() => {
@@ -898,7 +919,7 @@ class SqliteDirectoryHandle extends SqliteHandle {
     }: {
       recursive?: boolean;
       sliccExpectedHandle?: SqliteHandle;
-      sliccExpectedFile?: Pick<File, 'size' | 'lastModified'>;
+      sliccExpectedFile?: FileStamp;
     } = {}
   ): Promise<void> {
     this.present();
@@ -916,7 +937,9 @@ class SqliteDirectoryHandle extends SqliteHandle {
         sliccExpectedFile &&
         (found.dir ||
           found.size !== sliccExpectedFile.size ||
-          found.modified !== sliccExpectedFile.lastModified)
+          found.modified !== sliccExpectedFile.lastModified ||
+          (sliccExpectedFile.sliccVersion !== undefined &&
+            found.version !== sliccExpectedFile.sliccVersion))
       )
         return fail('InvalidModificationError');
       if (found.dir && !recursive && files.hasChildren(found.id)) {

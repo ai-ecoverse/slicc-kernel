@@ -8,6 +8,7 @@ export interface CleanupEntry {
   id?: string;
   size?: number;
   mtime?: number;
+  version?: number;
 }
 
 type Handle = FileSystemFileHandle | FileSystemDirectoryHandle;
@@ -51,7 +52,15 @@ async function sameEntry(
   return current === checked || (!!checked.isSameEntry && (await checked.isSameEntry(current)));
 }
 
-type FileStamp = Pick<File, 'size' | 'lastModified'>;
+export type FileStamp = Pick<File, 'size' | 'lastModified'> & { sliccVersion?: number };
+
+function matchesSnapshot(file: FileStamp, stamp: FileStamp): boolean {
+  return (
+    file.size === stamp.size &&
+    file.lastModified === stamp.lastModified &&
+    (stamp.sliccVersion === undefined || file.sliccVersion === stamp.sliccVersion)
+  );
+}
 
 async function removeChecked(
   parent: FileSystemDirectoryHandle,
@@ -71,8 +80,7 @@ async function removeChecked(
   if (!(await sameEntry(checked, current, id))) throw fsError('EBUSY', name);
   if (stamp && current.kind === 'file') {
     const file = await current.getFile();
-    if (file.size !== stamp.size || file.lastModified !== stamp.lastModified)
-      throw fsError('EBUSY', name);
+    if (!matchesSnapshot(file, stamp)) throw fsError('EBUSY', name);
   }
   signal?.throwIfAborted();
   const bound = (checked as Handle & { remove?(opts: { recursive: boolean }): Promise<void> })
@@ -82,7 +90,13 @@ async function removeChecked(
   const options = {
     recursive: false,
     sliccExpectedHandle: checked,
-    ...(stamp && { sliccExpectedFile: { size: stamp.size, lastModified: stamp.lastModified } }),
+    ...(stamp && {
+      sliccExpectedFile: {
+        size: stamp.size,
+        lastModified: stamp.lastModified,
+        ...(stamp.sliccVersion !== undefined && { sliccVersion: stamp.sliccVersion }),
+      },
+    }),
   };
   await parent.removeEntry(name, options);
 }
@@ -112,10 +126,12 @@ export async function copiedEntry(
   path: string,
   file?: File
 ): Promise<CleanupEntry> {
-  const id = await cleanupId(handle);
+  const id = await cleanupId(handle),
+    version = (file as FileStamp | undefined)?.sliccVersion;
   return {
     path,
     kind: handle.kind,
+    ...(version !== undefined && { version }),
     ...(id !== undefined && { id }),
     ...(file && { size: file.size, mtime: file.lastModified }),
   };
@@ -145,7 +161,12 @@ async function removeOne(
     let stamp: FileStamp | undefined;
     if (handle.kind === 'file') {
       stamp = await handle.getFile();
-      if (stamp.lastModified !== entry.mtime || stamp.size !== entry.size) return;
+      if (
+        stamp.lastModified !== entry.mtime ||
+        stamp.size !== entry.size ||
+        (entry.version !== undefined && entry.version !== stamp.sliccVersion)
+      )
+        return;
     } else await children(handle, entry.path);
     await removeChecked(parent, name, handle, id, owns, signal, stamp);
   } catch (err) {
