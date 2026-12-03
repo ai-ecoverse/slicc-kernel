@@ -23,66 +23,30 @@ async function install(kernel, name) {
 
 const ACCEPT_WAT = `(module
   (import "wasi_snapshot_preview1" "sock_accept" (func $accept (param i32 i32 i32) (result i32)))
-  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
   (memory (export "memory") 1)
-  (data (i32.const 64) "plaintext from wasi\\n")
   (func (export "_start")
-    (local $fd i32)
-    (local $err i32)
-    (local.set $fd (i32.const 3))
-    (loop $next
-      (local.set $err (call $accept (local.get $fd) (i32.const 0) (i32.const 16)))
-      (if (i32.eqz (local.get $err))
-        (then
-          (i32.store (i32.const 0) (i32.const 64))
-          (i32.store (i32.const 4) (i32.const 20))
-          (drop (call $write (i32.load (i32.const 16)) (i32.const 0) (i32.const 1) (i32.const 8)))
-          (call $exit (i32.const 0))))
-      (if (i32.and (i32.ne (local.get $err) (i32.const 8)) (i32.ne (local.get $err) (i32.const 57)))
-        (then (call $exit (i32.add (i32.const 100) (local.get $err)))))
-      (local.set $fd (i32.add (local.get $fd) (i32.const 1)))
-      (br_if $next (i32.lt_u (local.get $fd) (i32.const 16))))
-    (call $exit (i32.const 99))))`;
+    (call $exit (call $accept (i32.const 32) (i32.const 0) (i32.const 0)))))`;
 
-const PARENT = `const dec = new TextDecoder();
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function attempt(ctx, port) {
-  try {
-    const c = await ctx.net.connect({ host: 'localhost', port });
-    let text = '';
-    for await (const chunk of c.readable) text += dec.decode(chunk);
-    await c.close().catch(() => undefined);
-    return text;
-  } catch {
-    return 'refused';
+const PARENT = `export default async function main(ctx) {
+  const { own, client, ca } = JSON.parse(ctx.argv[1]);
+  const listener = await ctx.net.listen({ tls: { cert: own.cert, key: own.key, ca, requestCert: true } });
+  const queued = await ctx.net.connect({ host: 'localhost', port: listener.port });
+  const kid = await ctx.spawn({ argv: ['plainaccept'], fds: { 32: listener.fd } });
+  const exited = await kid.wait();
+  const status = exited.status ?? exited;
+  let authorized = false;
+  if (status === 58) {
+    const [server, peer] = await Promise.all([
+      listener.accept(),
+      ctx.net.secure(queued, { servername: 'localhost', ca: own.cert, cert: client.cert, key: client.key }),
+    ]);
+    authorized = server.tls.authorized && peer.tls.authorized;
+    await server.close();
   }
-}
-export default async function main(ctx) {
-  const o = JSON.parse(ctx.argv[1]);
-  const l = await ctx.net.listen({ tls: { cert: o.own.cert, key: o.own.key, ca: o.ca, requestCert: true } });
-  const kid = await ctx.spawn({ argv: ['plainaccept'], fds: { 3: l.fd } });
-  const exited = kid.wait();
-  const status = await Promise.race([exited, sleep(5000).then(() => 'running')]);
-  const plain = await Promise.race([attempt(ctx, l.port), sleep(5000).then(() => 'silent')]);
-  const after = status === 'running' ? await exited : status;
-  const secured = await Promise.race([
-    (async () => {
-      const accepting = l.accept();
-      const c = await ctx.net.connect({
-        host: 'localhost',
-        port: l.port,
-        tls: { servername: 'localhost', ca: o.own.cert, cert: o.client.cert, key: o.client.key },
-      });
-      const served = await accepting;
-      await c.close();
-      await served.close();
-      return served.tls.authorized;
-    })(),
-    sleep(5000).then(() => 'silent'),
-  ]);
-  await l.close();
-  ctx.write(1, JSON.stringify({ status: after.status ?? after, plain, secured }) + '\\n');
+  await queued.close();
+  await listener.close();
+  ctx.write(1, JSON.stringify({ status, authorized }) + '\\n');
   return 0;
 }
 `;
@@ -145,7 +109,7 @@ test("a JavaScript program's own fd read or write on a TLS listener's accepted c
   );
 });
 
-test("a WASI program that inherits a TLS listener through spawn's fds can't accept a connection from it in plaintext, and the listener's own accept still serves it over TLS (#2331)", {
+test('a refused WASI accept leaves the same queued connection available to its TLS listener (#2331)', {
   timeout: 120_000,
 }, async (t) => {
   const kernel = await createNodeKernel({ users: 'off' });
@@ -179,5 +143,5 @@ test("a WASI program that inherits a TLS listener through spawn's fds can't acce
   });
   assert.equal(r.stderr, '');
   const out = JSON.parse(r.stdout);
-  assert.deepEqual(out, { status: 158, plain: 'silent', secured: true }, JSON.stringify(out));
+  assert.deepEqual(out, { status: 58, authorized: true });
 });

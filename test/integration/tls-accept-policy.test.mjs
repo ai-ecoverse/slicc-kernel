@@ -58,7 +58,8 @@ test('an unclaimed accepted TLS connection closes at its dequeue deadline (#2331
   t.mock.timers.tick(49);
   assert.equal(signal.aborted, false);
   t.mock.timers.tick(1);
-  assert.match(signal.reason.message, /ERR_TLS_HANDSHAKE_TIMEOUT/);
+  assert.equal(signal.reason.code, 'EPROTO');
+  assert.match(signal.reason.detail, /ERR_TLS_HANDSHAKE_TIMEOUT/);
   assert.equal((await peer.read(1)).length, 0);
 });
 
