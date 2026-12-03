@@ -44,8 +44,9 @@
                       time the Web Lock passes to it
 
    Bounds: three kernels (two of them are needed for every bug, three for the hand-over ones), one
-   crash, MaxOps flock() calls in all: 3 for LockService.cfg (seconds, as npm test runs it), 4 for
-   the Broken ones, which fail early. MaxOps = 4 holds too (298 M states, 6 min on 8 cores):
+   crash, MaxOps flock() calls in all: 3 for LockService.cfg (seconds, as npm test runs it), and for
+   each Broken one the fewest that break it (2, or 3 for Mirror), so every configuration stays
+   under 2 GB on a CI runner. MaxOps = 4 holds too (298 M states, 6 min on 8 cores):
    run that by hand after changing the model.
 
    Code (compared with this model; `npm run models -- --stamp LockService` after comparing again):
