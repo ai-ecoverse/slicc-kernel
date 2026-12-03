@@ -56,7 +56,7 @@ import {
   KERNEL_CALLER,
   sha256,
 } from './fs/integrity.ts';
-import { longParent, PATH_MAX, storedSize } from './fs/limits.ts';
+import { longParent, overPath } from './fs/limits.ts';
 import { META_DB } from './fs/meta.ts';
 import { chain } from './fs/owners.ts';
 import { physicalPathAsync } from './fs/physical-path.ts';
@@ -842,7 +842,8 @@ const PASSED: ReadonlySet<unknown> = new Set([
 
 function spawnFailure(err: unknown): never {
   const code = codeOf(err);
-  if (!(err instanceof SpawnError) && isErrno(code)) throw new SpawnError(code);
+  if (!(err instanceof SpawnError) && isErrno(code))
+    throw new SpawnError(code, err instanceof KernelError ? err.detail : undefined);
   throw err;
 }
 
@@ -850,40 +851,40 @@ async function planOrSearch(req: ChildSpawnRequest, s: Searcher): Promise<Planne
   if (req.search !== false) await checkSpelling(req.file, s);
   const bare = !req.file.includes('/') && !COMMAND.test(req.file);
   const searched = bare && req.search !== false;
-  if (searched && (typeof req.search === 'string' || !(await s.listed(req.file)))) {
-    const found = await onPath(req, s);
-    if (found) return found;
-    throw new SpawnError('ENOENT');
-  }
+  if (searched && (typeof req.search === 'string' || !(await s.listed(req.file))))
+    return onPath(req, s);
   return s.plan(req, searched);
 }
 
 async function checkSpelling(file: string, s: Pick<Searcher, 'searchable'>): Promise<void> {
-  if (storedSize(file) >= PATH_MAX) throw new SpawnError('ENAMETOOLONG');
+  if (overPath(file)) throw new SpawnError('ENAMETOOLONG');
   const prefix = longParent(file);
   if (prefix === undefined) return;
-  await s.searchable(prefix || '.');
+  if (file.includes('/')) await s.searchable(prefix || '.');
   throw new SpawnError('ENAMETOOLONG');
 }
 
-async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned | undefined> {
+async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned> {
   const path = typeof req.search === 'string' ? req.search : req.env.PATH;
-  if (typeof path !== 'string') return undefined;
-  let denied = false;
+  if (typeof path !== 'string') throw new SpawnError('ENOENT');
+  let denied: unknown;
+  let last: unknown;
   for (const dir of path.split(':')) {
+    if (overPath(dir)) continue;
+    const spelling = dir === '' ? req.file : `${dir}/${req.file}`;
     const file = dir === '' ? `./${req.file}` : `${dir.replace(/\/+$/, '')}/${req.file}`;
     try {
-      await checkSpelling(dir === '' ? req.file : `${dir}/${req.file}`, s);
+      await checkSpelling(spelling, s);
       await s.searchable(dir === '' ? '.' : dir);
       return await s.plan({ ...req, file });
     } catch (err) {
       const code = codeOf(err);
-      if (code === 'EACCES') denied = true;
-      else if (!PASSED.has(code)) throw err;
+      if (code === 'EACCES') denied = err;
+      else if (PASSED.has(code)) last = err;
+      else throw err;
     }
   }
-  if (denied) throw new SpawnError('EACCES');
-  return undefined;
+  throw denied ?? last ?? new SpawnError('ENOENT');
 }
 
 async function unrunnable(file: {
