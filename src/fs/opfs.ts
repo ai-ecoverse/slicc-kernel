@@ -67,7 +67,7 @@ import {
   redirected,
   resolvePath,
 } from './types.ts';
-import { PathGate } from './unlinked.ts';
+import { keptLock, PathGate, SHARED_PREFIX, UNLINKED_DIR } from './unlinked.ts';
 import { view } from './view.ts';
 
 const S_IFDIR = 0o040000;
@@ -909,7 +909,8 @@ export class OpfsFs implements KernelFs {
     return createGate.run(childKey ?? key, async () => {
       const locks = this.locks;
       if (!locks) return op();
-      if (this.remote && !(await this.remote.peered())) return this.alone(op);
+      if (this.remote && !this.insideLocalReplay && !(await this.remote.peered()))
+        return this.alone(op);
       let result!: T;
       const run = async () => {
         result = await op();
@@ -2356,7 +2357,8 @@ export class OpfsFs implements KernelFs {
     this.refuse(destination, true);
     if (directory && source.handle?.kind !== 'directory') throw fsError('ENOTDIR', from);
     if (source.path === destination) return;
-    await this.entering(destination, () => this.moveTo(source, parent, destination, to, call));
+    const inside = this.usesPathMarks() ? view(this, { insideLocalReplay: true }) : this;
+    await this.entering(destination, () => inside.moveTo(source, parent, destination, to, call));
     this.privateRename?.moved(source.path, destination);
   }
 
@@ -2485,6 +2487,10 @@ export class OpfsFs implements KernelFs {
     if (this.remote && !this.locks) throw fsError('EBUSY', source.path);
     const { promise, resolve } = Promise.withResolvers<void>();
     const entry = { from: source.path, to: destination, done: promise };
+    if (this.usesPathMarks()) {
+      call?.release();
+      await this.sealLocalReplay(entry);
+    }
     this.renamingDirs.add(entry);
     try {
       await this.writesDrained(source.path);
@@ -2497,6 +2503,7 @@ export class OpfsFs implements KernelFs {
       } else await place();
     } finally {
       if (lock) this.ownLocks.delete(lock);
+      this.replayBarriers.delete(entry);
       this.renamingDirs.delete(entry);
       resolve();
     }
@@ -2809,7 +2816,11 @@ export class OpfsFs implements KernelFs {
     inner: (...args: unknown[]) => Promise<unknown>,
     args: unknown[]
   ): Promise<unknown> {
-    if (this.replayBarriers.size && !this.insideLocalReplay) return this.peerOp(name, args, inner);
+    if (
+      (this.replayBarriers.size && !this.insideLocalReplay) ||
+      (name === 'rename' && this.usesPathMarks())
+    )
+      return this.peerOp(name, args, inner);
     this.aloneCalls++;
     try {
       if (this.pendingSources.size) await this.reservedOp(name, args);
@@ -3986,6 +3997,8 @@ export class OpfsFs implements KernelFs {
             return claim;
           }
           if (!this.locks) throw fsError('EBUSY', at);
+          if (copies.manifest?.portablePath(rest))
+            return this.publishPortable(parent, name, at, file);
           const target = await parent.getFileHandle(name, { create: true });
           await this.writeCopy(target, file);
           return target;
@@ -4463,12 +4476,52 @@ export class OpfsFs implements KernelFs {
   ): Promise<void> {
     const file = await this.io(handle.getFile());
     await options.copies?.manifest?.record(await copiedEntry(handle, rest, file));
-    const made = await this.io(dir.getFileHandle(name, { create: true }));
-    await this.writeCopy(made, file);
+    const at = options.copies?.manifest?.portablePath(rest);
+    let made: FileSystemFileHandle;
+    if (at) made = await this.locked(at, () => this.publishPortable(dir, name, at, file), dir);
+    else {
+      made = await this.io(dir.getFileHandle(name, { create: true }));
+      await this.writeCopy(made, file);
+    }
     options.copies?.set(rest, {
       before: options.copies.get(rest)?.before ?? file.lastModified,
       made,
     });
+  }
+
+  private async publishPortable(
+    dir: FileSystemDirectoryHandle,
+    name: string,
+    at: string,
+    file: File
+  ): Promise<FileSystemFileHandle> {
+    const lock = this.locks;
+    if (!lock) throw fsError('EBUSY', at);
+    if (canClaimChild(dir)) {
+      const made = await publishFile(dir, name, file);
+      if (!made) throw fsError('EEXIST', at);
+      return made;
+    }
+    const stage = SHARED_PREFIX + crypto.randomUUID().replaceAll('-', '');
+    let made!: FileSystemFileHandle;
+    await lock.request(keptLock('/' + UNLINKED_DIR + '/' + stage), async () => {
+      const scratch = await this.root.getDirectoryHandle(UNLINKED_DIR, { create: true });
+      if (await this.handleExists(scratch, stage)) throw fsError('EEXIST', stage);
+      const tmp = await scratch.getFileHandle(stage, { create: true });
+      let placed = false;
+      try {
+        const move = (tmp as FileSystemFileHandle & MovableHandle).move;
+        if (!move) throw fsError('EBUSY', at);
+        await this.writeCopy(tmp, file);
+        if (await this.handleExists(dir, name)) throw fsError('EEXIST', at);
+        await move.call(tmp, dir, name);
+        placed = true;
+        made = await dir.getFileHandle(name);
+      } finally {
+        if (!placed) await scratch.removeEntry(stage).catch(nothing);
+      }
+    });
+    return made;
   }
 
   private async writeCopy(made: FileSystemFileHandle, file: File) {

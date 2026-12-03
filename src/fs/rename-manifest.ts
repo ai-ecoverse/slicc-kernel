@@ -41,6 +41,10 @@ export class RenameManifest {
     this.sharedTarget = sharedTarget;
   }
 
+  portablePath(rest: string): string | undefined {
+    return this.sharedTarget === undefined ? undefined : this.sharedTarget + rest;
+  }
+
   ownsDirectory(row: MetaEntry): boolean {
     const to = this.sharedTarget;
     return (
