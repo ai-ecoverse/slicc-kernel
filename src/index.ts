@@ -201,6 +201,7 @@ export type {
   SudoAnswer,
   SudoApproval,
   SudoDenial,
+  SudoEnvPathFact,
   SudoFile,
   SudoReplay,
   SudoReply,

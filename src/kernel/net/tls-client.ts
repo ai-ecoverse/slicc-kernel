@@ -8,6 +8,8 @@ import {
   TLS_CLIENT_VERIFY_CHAIN_ONLY,
   TLS_HANDSHAKE_SELECT,
   TLS_KEYLOG,
+  TLS_SERVER_REQUEST_CERT,
+  TLS_SERVER_REQUIRE_CERT,
   type TlsEngine,
   TlsError,
   type TlsLeaf,
@@ -374,17 +376,34 @@ export interface ServerChoice {
   leaf?: TlsLeaf;
   alpn?: string;
   refuse?: number;
+  clientCa?: TlsStore | undefined;
+  certFlags?: number;
   done?: () => void;
 }
 
+interface ClientCerts {
+  asked: boolean;
+}
+
+const CERT_FLAGS = TLS_SERVER_REQUEST_CERT | TLS_SERVER_REQUIRE_CERT;
+
 export type ServerSelect = (offer: ServerOffer) => Promise<ServerChoice>;
 
-async function chosen(conn: UplinkConn, session: TlsSession, select: ServerSelect | undefined) {
+async function chosen(
+  conn: UplinkConn,
+  session: TlsSession,
+  select: ServerSelect | undefined,
+  certs: ClientCerts
+) {
   if (!select) throw new KernelError('EPROTO', 'ERR_SSL_HANDSHAKE_FAILURE: no selection');
   const choice = await select({ servername: session.sni, protocols: session.clientAlpn() });
   if (choice.refuse === undefined) {
     try {
-      session.select(choice.leaf, choice.alpn);
+      if (choice.certFlags === undefined) session.select(choice.leaf, choice.alpn);
+      else {
+        session.selectWith(choice.leaf, choice.alpn, choice.clientCa, choice.certFlags);
+        certs.asked = (choice.certFlags & CERT_FLAGS) !== 0;
+      }
     } finally {
       choice.done?.();
     }
@@ -402,7 +421,11 @@ async function serverHandshake(
   conn: UplinkConn,
   session: TlsSession,
   inbox: Ciphertext,
-  hooks: { first: () => Uint8Array | undefined; select: ServerSelect | undefined }
+  hooks: {
+    first: () => Uint8Array | undefined;
+    select: ServerSelect | undefined;
+    certs: ClientCerts;
+  }
 ) {
   for (;;) {
     let step: number;
@@ -413,7 +436,7 @@ async function serverHandshake(
       throw serverRefusal(err, session, hooks.first());
     }
     if (step === TLS_HANDSHAKE_SELECT) {
-      await chosen(conn, session, hooks.select);
+      await chosen(conn, session, hooks.select, hooks.certs);
       continue;
     }
     await send(conn, session);
@@ -444,18 +467,24 @@ export async function tlsServer(
     },
   };
   const inbox = new Ciphertext(watched, session);
+  const certs: ClientCerts = { asked: clientCerts };
   try {
-    await serverHandshake(conn, session, inbox, { first: () => first, select });
+    await serverHandshake(conn, session, inbox, { first: () => first, select, certs });
+    const asked = certs.asked;
     const chain = session.peerChain();
-    const code = clientCerts ? verifyCode(session.verifyResult) : undefined;
+    const code = !asked
+      ? undefined
+      : chain.length > 0
+        ? verifyCode(session.verifyResult)
+        : 'UNABLE_TO_GET_ISSUER_CERT';
     const protocol = session.version === 0x0304 ? 'TLSv1.3' : 'TLSv1.2';
     const info: TlsServerInfo = {
       protocol,
       cipher: cipherOf(session.ciphersuite, protocol),
       alpnProtocol: session.alpn ?? false,
       servername: session.sni,
-      authorized: clientCerts && chain.length > 0 && code === undefined,
-      ...(clientCerts && chain.length > 0 && code ? { authorizationError: code } : {}),
+      authorized: asked && code === undefined,
+      ...(code ? { authorizationError: code } : {}),
       peerCertificates: chain,
       ...(keylog ? { keylog: session.keylog() } : {}),
     };
