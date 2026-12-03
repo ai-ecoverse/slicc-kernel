@@ -306,6 +306,7 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
     if (!stream) return { none: true };
     promote?.(stream);
     if (stream.sliccKernelFd !== undefined) return { fd: stream.sliccKernelFd };
+    if (stream.sliccDirectory) return { fd: stream.sliccDirectory.fd };
 
     if (((stream.node?.mode ?? 0) & S_IFMT) === S_IFDIR && stream.path) return { dir: stream.path };
     const device = deviceOfStream(stream);

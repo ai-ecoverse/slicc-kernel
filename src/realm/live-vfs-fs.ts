@@ -1492,7 +1492,15 @@ export function inheritedDirectory(
   stat: SyncFsBridgeStat,
   pathOnly: boolean
 ) {
-  const mount = fs.filesystems.SLICC_LIVE_FS?.mounts.values().next().value;
+  let mount: LiveFsMount | undefined;
+  for (const candidate of fs.filesystems.SLICC_LIVE_FS?.mounts ?? []) {
+    const root = candidate.opts.root;
+    if (
+      (root === '/' || path === root || path.startsWith(root + '/')) &&
+      (!mount || root.length > mount.opts.root.length)
+    )
+      mount = candidate;
+  }
   if (!mount || !stat.isDirectory) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
   const dir = fs.sliccDirectoryHold?.(path, stat, mount.opts.bridge, undefined, pathOnly, kernel);
   if (!dir) throw new fs.ErrnoError(wasiErrno('EBADF'));

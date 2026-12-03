@@ -114,6 +114,18 @@ export function vfsPromoter(
   };
 }
 
+const fixedRoots = new Set(['/', '/dev', '/proc', '/sys']);
+
+function fixedDirectory(Fs: ProcessFs, stream: ProcessStream): boolean {
+  const path = stream.path;
+  return (
+    !!path &&
+    fixedRoots.has(path) &&
+    (path === '/' ? Object.is(Fs.root, stream.node) : !('live' in stream.node)) &&
+    Fs.lookupPath?.(path, { follow: false }).node === stream.node
+  );
+}
+
 export function describeForFork(
   Fs: ProcessFs,
   sys: ProcessSys,
@@ -141,7 +153,7 @@ export function describeForFork(
     promote(stream);
     if (stream.sliccKernelFd !== undefined) {
       out.push(kernelEntry(stream, stream.sliccKernelFd));
-    } else if (Fs.isDir(stream.node.mode)) {
+    } else if (Fs.isDir(stream.node.mode) && !fixedDirectory(Fs, stream)) {
       throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
     } else if (stream.path) {
       const flags = stream.flags | (closesOnExec(stream) ? O_CLOEXEC : 0);
