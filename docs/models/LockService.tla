@@ -46,7 +46,9 @@
    Bounds: three kernels (two of them are needed for every bug, three for the hand-over ones), one
    crash, MaxOps flock() calls in all: 3 for LockService.cfg (seconds, as npm test runs it), and for
    each Broken one the fewest that break it (2, or 3 for Mirror), so every configuration stays
-   under 2 GB on a CI runner. MaxOps = 4 holds too (298 M states, 6 min on 8 cores):
+   under 2 GB on a CI runner. LockService.cfg declares SYMMETRY Followers: the kernels other than
+   First are interchangeable (nothing in the model orders them), which halves the states it
+   stores, and is sound for its invariants; the Broken and liveness configurations do without it. MaxOps = 4 holds too (298 M states, 6 min on 8 cores):
    run that by hand after changing the model.
 
    Code (compared with this model; `npm run models -- --stamp LockService` after comparing again):
@@ -64,7 +66,7 @@
      src/kernel/locks.ts FlockTable.wait 2bef025f
      src/kernel/locks.ts FlockTable.drop 00807406
 *)
-EXTENDS Naturals, Sequences, FiniteSets
+EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS Kernels, First, MaxOps,  \* flock() calls in all
           MaxCrashes, FixCancel, FixLeadSignals, FixMirror, FixDedupe, Timing
@@ -440,6 +442,8 @@ Fairness ==
                         /\ WF_vars(LocalWake(k)) /\ WF_vars(Settle(k))
   /\ WF_vars(\E k \in Kernels : Lead(k))
   /\ WF_vars(\E k \in Kernels, w \in waits : Wake(k, w))
+
+Followers == Permutations(Kernels \ {First})
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
