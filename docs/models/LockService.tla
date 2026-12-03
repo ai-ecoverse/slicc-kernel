@@ -40,7 +40,8 @@
                       came before settled ends it when lead() serves the ask, unless the lock
                       is free by then
      FixMirror        a follower's mirror drops its lock when an fset of another kind fails, as
-                      FlockTable.set on the leader did
+                      FlockTable.set on the leader did: flockSet's `else drop(owner)`, which
+                      flockWait's first try goes through too
    And an assumption, which LockServiceBrokenTiming.cfg drops:
      Timing           a kernel has read what was posted before the leader's tab closed by the
                       time the Web Lock passes to it
@@ -65,7 +66,7 @@
      src/kernel/lock-service.ts LockService.reassert 62a5bb33
      src/kernel/lock-service.ts LockService.adopt 9f899399
      src/kernel/lock-service.ts LockService.ask b3e32668
-     src/kernel/lock-service.ts LockService.flockSet 1eeaa6c3
+     src/kernel/lock-service.ts LockService.flockSet 7716281b
      src/kernel/lock-service.ts LockService.flockWait 1bfac4db
      src/kernel/locks.ts FlockTable.set 89a32ff0
      src/kernel/locks.ts FlockTable.wait 2bef025f
@@ -238,7 +239,8 @@ Signal(k) ==
   /\ UNCHANGED <<alive, leader, settled, table, want, abortable, nid, cursor, waits, deferred,
                  granted, cancelled, ops, crashes, reassertAt, crashAt>>
 
-\* The mirror after a follower's fset was answered: `if (ok) this.table.flocks.set(...)`.
+\* The mirror after a follower's fset was answered: `if (ok) this.table.flocks.set(...)`, and with
+\* FixMirror `else this.table.flocks.drop(owner)`.
 Mirror(k, ok) ==
   IF ok THEN [table EXCEPT ![k] = FSet(table[k], k, want[k])[2]]
   ELSE IF FixMirror THEN [table EXCEPT ![k][k] = "none"]

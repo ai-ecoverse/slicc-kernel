@@ -429,6 +429,7 @@ export class LockService implements KernelLocks {
     if (this.leader) return this.table.flocks.set(key, owner, kind);
     const ok = (await this.ask({ op: 'fset', key, owner: this.flockIdOf(owner), kind })) === true;
     if (ok) this.table.flocks.set(key, owner, kind);
+    else this.table.flocks.drop(owner);
     return ok;
   }
 

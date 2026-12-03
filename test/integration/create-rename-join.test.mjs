@@ -4,7 +4,7 @@ import { MemoryMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 
-for (const kind of ['file', 'directory'])
+for (const kind of ['file', 'directory', 'copy'])
   test('a joining exclusive ' +
     kind +
     ' creator does not hold up the rename acknowledgement needed by its peer flush', {
@@ -18,6 +18,7 @@ for (const kind of ['file', 'directory'])
     await src.getFileHandle('log', { create: true });
     const mover = new OpfsFs(root, meta, name);
     await mover.peers().joined();
+    if (kind === 'copy') await mover.writeFile('/template', 'template bytes');
     const asked = Promise.withResolvers(),
       admitted = Promise.withResolvers(),
       joining = Promise.withResolvers(),
@@ -55,7 +56,11 @@ for (const kind of ['file', 'directory'])
       return hear.apply(this, args);
     });
     const create = (
-      kind === 'file' ? creator.createExclusive('/source/new') : creator.mkdir('/source/new')
+      kind === 'file'
+        ? creator.createExclusive('/source/new')
+        : kind === 'copy'
+          ? creator.copyFile('/template', '/source/new', { exclusive: true })
+          : creator.mkdir('/source/new')
     ).then(
       () => 'created',
       (e) => e.code
@@ -68,6 +73,7 @@ for (const kind of ['file', 'directory'])
       assert.equal(registered, false);
       assert.deepEqual(await mover.readFileBuffer('/renamed/log'), Uint8Array.of(17));
       assert.equal(await mover.exists('/renamed/new'), false);
+      if (kind === 'copy') assert.equal(await mover.readFile('/template'), 'template bytes');
     } finally {
       breaker.resolve();
       admitted.resolve();
