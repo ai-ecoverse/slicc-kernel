@@ -424,15 +424,14 @@ const HANDSHAKE_TIMEOUT_MS = 120_000;
 function expiry(ms: number): { late: Promise<never>; clear(): void } {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () =>
-        reject(new JsCallError('ERR_TLS_HANDSHAKE_TIMEOUT', 'accept', 'ERR_TLS_HANDSHAKE_TIMEOUT')),
-      ms
-    );
+    timer = setTimeout(() => reject(timeoutError()), ms);
   });
   late.catch(() => undefined);
   return { late, clear: () => clearTimeout(timer) };
 }
+
+const timeoutError = () =>
+  new JsCallError('ERR_TLS_HANDSHAKE_TIMEOUT', 'accept', 'ERR_TLS_HANDSHAKE_TIMEOUT');
 
 async function selected(
   handles: Handles,
@@ -440,6 +439,7 @@ async function selected(
   offer: JsTlsOffer,
   ms: number
 ): Promise<Selected> {
+  if (ms <= 0) return { wire: { refuse: ALERTS.handshake_failure }, thrown: timeoutError() };
   const limit = expiry(ms);
   try {
     if (!pick) return { wire: {} };
@@ -464,12 +464,19 @@ async function serveOn(
   const call = (body: object) =>
     secureCall(async () => {
       const r = await kernel.blocking(body as Parameters<JsKernel['blocking']>[0], signal);
-      return (r.ok && r.kind === 'json' ? r.json : {}) as ServedWire & { select?: JsTlsOffer };
+      return (r.ok && r.kind === 'json' ? r.json : {}) as ServedWire & {
+        select?: JsTlsOffer;
+        expiresAt?: number;
+      };
     }, 'accept');
   const ref = handles.get(conn);
   let wire = await call({ op: 'sock-tls-serve', ...ref, ...req });
   while (wire.select) {
-    const { wire: choice, thrown } = await selected(handles, pick, wire.select, ms);
+    const remaining =
+      wire.expiresAt === undefined
+        ? ms
+        : Math.ceil(wire.expiresAt - (performance.timeOrigin + performance.now()));
+    const { wire: choice, thrown } = await selected(handles, pick, wire.select, remaining);
     wire = await call({ op: 'sock-tls-select', ...ref, ...choice }).catch((err) => {
       throw thrown ?? err;
     });

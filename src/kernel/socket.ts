@@ -466,7 +466,7 @@ export class KernelSocket implements KernelFile {
         return bytes.length > 0 ? bytes : null;
       },
       write: (bytes) =>
-        raw.tx.write(bytes).catch((err: unknown) => {
+        raw.tx.write(bytes, handshaking ? signal : undefined).catch((err: unknown) => {
           if (!this.refused) throw err;
           throw new KernelError('ECONNRESET', heard ? 'read ECONNRESET' : this.connectReset());
         }),
