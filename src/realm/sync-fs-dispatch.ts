@@ -546,10 +546,14 @@ async function opening(entry: SyncFsTokenEntry, path: string, mode: number): Pro
   }
 }
 
-async function stillThere(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
-  if (req.gen === undefined || !entry.replacements?.changedSince(path, req.gen)) return;
-  const st = await entry.fs.stat(path).catch(() => undefined);
-  if (!st) throw syncError('ENOENT', path);
+async function stillThere(entry: SyncFsTokenEntry, path: string, real: string, req: SyncFsRequest) {
+  const r = entry.replacements;
+  if (!r) return;
+  const changed = (p: string) =>
+    req.gen === undefined ? req.ino !== undefined : r.changedSince(p, req.gen);
+  if (!changed(path) && (real === path || !changed(real))) return;
+  const st = await entry.fs.stat(real).catch(() => undefined);
+  if (!st || (req.ino !== undefined && st.ino !== req.ino)) throw syncError('ENOENT', path);
 }
 
 async function writing(entry: SyncFsTokenEntry, path: string, mode: number): Promise<void> {
@@ -576,11 +580,14 @@ async function holdOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest)
     const real = await entry.fs.realpath?.(path, true).catch(() => path);
     await writing(entry, real ?? path, mode);
     if (mode & ACCESS_BITS) await entry.source?.open(path, real);
-    await stillThere(entry, path, req);
-    if (req.nofollow && !(await ownEntry(entry, path, real ?? path))) continue;
-    const fid = req.ino === undefined ? undefined : await idOf(entry, real ?? path);
-    if (!r || (!r.missed(path) && !r.changedSince(path, gen) && !r.inFlight?.(path)))
+    const at = real ?? path;
+    await stillThere(entry, path, at, req);
+    if (req.nofollow && !(await ownEntry(entry, path, at))) continue;
+    const fid = req.ino === undefined ? undefined : await idOf(entry, at);
+    const changed = (p: string) => r?.missed(p) || r?.changedSince(p, gen) || r?.inFlight?.(p);
+    if (!changed(path) && (at === path || !changed(at)))
       return json(await heldOpen(entry, path, real, req, fid));
+    if (at !== path) await r?.landed?.(at);
   }
 }
 

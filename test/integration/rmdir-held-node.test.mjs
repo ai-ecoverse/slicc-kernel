@@ -4,7 +4,16 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { OpfsFs } from '../../src/fs/opfs.ts';
+import { UnlinkedKeeper } from '../../src/fs/unlinked.ts';
+import { FdTable } from '../../src/kernel/fd-table.ts';
+import { WasmProcess } from '../../src/kernel/process.ts';
 import { VfsNodes } from '../../src/kernel/vfs-file.ts';
+import { HeldPaths } from '../../src/mount/mount-fs.ts';
+import { memoryRoot } from '../../src/node/memory-root.ts';
+import { dispatchSyncFs } from '../../src/realm/sync-fs-dispatch.ts';
+import { mintSyncFsToken, revokeSyncFsToken } from '../../src/realm/sync-fs-token-registry.ts';
+import { HOLD_READ } from '../../src/realm/sync-fs-wire.ts';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 
@@ -83,6 +92,71 @@ test('a late-opened node keeps a complete version through a managed directory re
   assert.deepEqual(await held.pread(8, 0), old);
   assert.deepEqual(await nodes.open(path, undefined, false, undefined, 2).pread(8, 0), current);
 });
+
+for (const lookup of ['lstat', 'readdir-stat', 'stat through a symlink']) {
+  test(`a delayed hold from ${lookup} cannot detach another reader before its first read`, async (t) => {
+    const ranged = lookup === 'readdir-stat';
+    const fs = new OpfsFs(memoryRoot(), undefined, undefined, { ranged });
+    fs.trackOwners();
+    const nodes = new VfsNodes(fs);
+    const holds = new HeldPaths();
+    const keeper = new UnlinkedKeeper(fs, [holds, nodes], () => '/');
+    const changes = keeper.wrap();
+    const viaLink = lookup === 'stat through a symlink';
+    const path = viaLink ? '/view' : '/dir/b';
+    const bytes = new TextEncoder().encode('version two\n');
+    await fs.mkdir('/dir');
+    await fs.writeFile('/dir/b', 'one\n');
+    if (viaLink) await fs.symlink('/dir/b', path);
+    await fs.mkdir('/next');
+    await fs.writeFile('/payload', bytes);
+    await fs.rename('/payload', '/next/b');
+    const token = mintSyncFsToken({
+      fs,
+      cwd: '/',
+      replacements: keeper,
+      hold: holds.hold.bind(holds),
+    });
+    t.after(() => revokeSyncFsToken(token));
+    const proc = new WasmProcess(7, new FdTable(), { fs, nodes });
+    proc.replacements = keeper;
+    proc.keptHandle = (handle) => holds.keptFor(handle)?.hidden ?? holds.pathOf(handle);
+    proc.handleAccess = (handle) => holds.accessOf(handle);
+    proc.handleIdentity = (handle) => holds.heldIdentity(handle);
+    t.after(() => proc.exit());
+    const ask = (req) => dispatchSyncFs({ token, path, ...req });
+    const before = ranged
+      ? (await ask({ op: lookup, path: '/dir' })).json.find(([name]) => name === 'b')[1]
+      : (await ask({ op: viaLink ? 'stat' : lookup })).json;
+    await changes.rm('/dir', { recursive: true });
+    await changes.rename('/next', '/dir');
+    const after = (await ask({ op: 'stat' })).json;
+    assert.notEqual(before.ino, after.ino);
+    const hold = ({ ino, gen }) => ask({ op: 'hold', mode: 3 | HOLD_READ, ino, gen });
+    const promote = async (handle, ino) => {
+      const result = await proc.syscall({
+        op: 'fd-open-vfs',
+        path,
+        flags: 0,
+        position: 0,
+        handle: handle.handle ?? handle,
+        ino,
+      });
+      assert.equal(result.ok, true, result.message);
+      return result.json;
+    };
+    const current = await hold(after);
+    assert.equal(current.ok, true, current.message);
+    const fd = await promote(current.json, after.ino);
+    if (ranged)
+      assert.equal((await proc.syscall({ op: 'fd-vfs-stat', fd })).json.size, bytes.length);
+    const delayed = await hold(before);
+    if (delayed.ok) await promote(delayed.json, before.ino);
+    const read = await proc.syscall({ op: 'fd-read', fd, max: 64 });
+    assert.deepEqual(read.bytes, bytes);
+    assert.equal(delayed.errno, 'ENOENT');
+  });
+}
 
 const ROUNDS = 600;
 const READERS = 8;
