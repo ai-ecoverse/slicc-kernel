@@ -250,6 +250,19 @@ describe('the Computer example Worker', { concurrency: false }, () => {
     assert.equal(boot.held, 0, JSON.stringify(boot));
   });
 
+  test('/sys and /dev give their times from the first request, not from 1970 (#1854)', async (t) => {
+    if (skipped(t)) return;
+    const result = await exec("stat -c '%Y %n' /sys /sys/class /sys/bus /dev; date +%s");
+    assert.equal(result.stderr, '', JSON.stringify(result));
+    const lines = result.stdout.trim().split('\n');
+    const now = Number(lines.pop());
+    const times = Object.fromEntries(lines.map((line) => line.split(' ').reverse()));
+    assert.deepEqual(Object.keys(times), ['/sys', '/sys/class', '/sys/bus', '/dev']);
+    for (const [path, time] of Object.entries(times)) {
+      assert.ok(Math.abs(now - Number(time)) < 86_400, `${path} reads ${time}, ${now} now`);
+    }
+  });
+
   test('streams output before the run exits', async (t) => {
     if (skipped(t)) return;
     const events = await streamed('echo one; sleep 1; echo two >&2; sleep 1; echo three');

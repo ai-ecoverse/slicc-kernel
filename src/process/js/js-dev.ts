@@ -36,7 +36,7 @@ const S_IFMT = 0o170000;
 const DIR = 0o040000;
 const LINK = 0o120000;
 const CHAR = 0o020000;
-const BORN = Date.now();
+let born: number | undefined;
 const CHAR_KINDS: ReadonlySet<string | undefined> = new Set([
   'device',
   'tty',
@@ -73,15 +73,16 @@ function missing(path: string): never {
 }
 
 function nodeStat(mode: number, size = 0, owner?: { uid: number; gid: number }): SyncFsBridgeStat {
+  born ??= Date.now();
   return {
     isFile: false,
     isDirectory: (mode & S_IFMT) === DIR,
     isSymbolicLink: (mode & S_IFMT) === LINK,
     size,
     mode,
-    mtimeMs: BORN,
-    atimeMs: BORN,
-    ctimeMs: BORN,
+    mtimeMs: born,
+    atimeMs: born,
+    ctimeMs: born,
     nlink: 1,
     uid: owner?.uid ?? 0,
     gid: owner?.gid ?? 0,

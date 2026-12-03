@@ -125,7 +125,7 @@ const FIXED: ReadonlySet<string> = new Set([
   '/sys/bus/usb',
   '/sys/bus/usb-serial',
 ]);
-const BORN = Date.now();
+let born: number | undefined;
 
 function walk(entries: Map<string, Entry>, path: string, follow: boolean): string {
   const done: string[] = [];
@@ -200,15 +200,16 @@ export class SysTree {
         : entry.kind === 'link'
           ? entry.target.length
           : 0;
+    born ??= Date.now();
     return {
       isFile: entry.kind === 'file',
       isDirectory: entry.kind === 'dir',
       isSymbolicLink: entry.kind === 'link',
       size,
       mode: entry.kind === 'dir' ? DIR_MODE : entry.kind === 'file' ? FILE_MODE : LINK_MODE,
-      mtimeMs: BORN,
-      atimeMs: BORN,
-      ctimeMs: BORN,
+      mtimeMs: born,
+      atimeMs: born,
+      ctimeMs: born,
       ino: inodeOf(at),
       nlink: entry.kind === 'dir' ? 2 : 1,
       uid: 0,
