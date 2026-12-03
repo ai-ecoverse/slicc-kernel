@@ -2293,7 +2293,7 @@ export class Launcher {
         (path) => fs.exists(path),
         plan.target.unset
       );
-      reads.include(undefined, defaults.paths, defaults.search);
+      reads.include(undefined, defaults.paths);
       reads.uncertainEnv ||= defaults.uncertain;
       plan.defaults = defaults.env;
       target = { ...plan.target, env: defaults.proof };
@@ -2652,7 +2652,10 @@ export class Launcher {
     const approved = grant?.files;
     if (!approved) return {};
     const files = await this.backingOf(planned, file, cwd);
-    const now = await (planned.reads as SudoReads).bind([file, grant.asked ?? file, ...files]);
+    const now = await (planned.reads as SudoReads).bind(
+      [file, grant.asked ?? file, ...files],
+      approved.rootEnvUnhashed && grant.caller.euid === 0
+    );
     refuseChanged(approved.hashes, now.hashes);
     refuseChanged(approved.routes, now.routes);
     if (now.chainSha256 !== approved.chainSha256) throw new ChangedError();

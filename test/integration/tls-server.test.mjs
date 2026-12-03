@@ -19,6 +19,7 @@ const PACKAGE = JSON.stringify({
       tlsone: { abi: 'js', module: 'bin/tlsone.mjs' },
       tlsparity: { abi: 'js', module: 'bin/tlsparity.mjs' },
       tlsselect: { abi: 'js', module: 'bin/tlsselect.mjs' },
+      tlsctxca: { abi: 'js', module: 'bin/tlsctxca.mjs' },
     },
   },
 });
@@ -337,6 +338,69 @@ export default async function main(ctx) {
 }
 `;
 
+const CONTEXT_PROGRAM = `${SHARED}
+async function hello(c) {
+  const r = c.readable.getReader();
+  await r.read().catch(() => undefined);
+  r.releaseLock();
+  const w = c.writable.getWriter();
+  await w.write(enc.encode('hi from ' + c.tls.servername));
+  await w.close();
+}
+async function dial(ctx, port, servername, server, client) {
+  try {
+    const c = await ctx.net.connect({
+      host: 'localhost',
+      port,
+      tls: { servername, ca: server.cert, ...(client ? { cert: client.cert, key: client.key } : {}) },
+    });
+    const w = c.writable.getWriter();
+    await w.write(enc.encode('x'));
+    return { text: await drain(c.readable) };
+  } catch (err) {
+    return { error: failure(err).code };
+  }
+}
+export default async function main(ctx) {
+  const o = JSON.parse(ctx.argv[1]);
+  const contexts = {};
+  for (const [name, extra] of Object.entries(o.contexts)) {
+    const own = o.servers[name];
+    contexts[name + '.test'] = await ctx.net.tlsContext({ cert: own.cert, key: own.key, ...extra });
+  }
+  const served = [];
+  const l = await ctx.net.listen({
+    tls: { ...o.listener, select: ({ servername }) => ({ context: contexts[servername] }) },
+  });
+  const serving = (async () => {
+    for (;;) {
+      let c;
+      try {
+        c = await l.accept();
+      } catch {
+        return;
+      }
+      served.push({
+        authorized: c.tls.authorized,
+        error: c.tls.authorizationError ?? null,
+        peer: c.tls.peerCertificates.length > 0 ? b64(c.tls.peerCertificates[0]) : null,
+      });
+      void hello(c);
+    }
+  })();
+  const out = {};
+  for (const [name, client] of o.dials) {
+    const context = name.split('-')[0];
+    out[name] = await dial(ctx, l.port, context + '.test', o.servers[context], client && o.clients[client]);
+  }
+  await l.close();
+  await serving;
+  out.served = served;
+  ctx.write(1, JSON.stringify(out) + '\\n');
+  return 0;
+}
+`;
+
 async function install(kernel, name) {
   const base = new URL(`${name}/`, modules);
   const entries = await readdir(base, { recursive: true, withFileTypes: true });
@@ -349,10 +413,11 @@ async function install(kernel, name) {
   }
 }
 
-async function kernelWith(t) {
+async function kernelWith(t, prepare) {
   const kernel = await createNodeKernel({ users: 'off' });
   t.after(() => kernel.terminate());
   await install(kernel, 'wasm-tls-engine');
+  await prepare?.(kernel);
   await kernel.writeFile('/node_modules/tlsd/package.json', PACKAGE);
   await kernel.writeFile('/node_modules/tlsd/bin/tlsd.mjs', SERVER);
   await kernel.writeFile('/node_modules/tlsd/bin/tlsc.mjs', CLIENT);
@@ -700,5 +765,174 @@ test(
     assert.deepEqual([...mine.tls.keylog].sort(), [...logged].sort());
     assert.equal(clients.plain.tls.keylog, undefined);
     assert.equal(server.length, 2);
+  }
+);
+
+const UNTRUSTED = 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY';
+const LISTENER_CA = makeCa('listener CA');
+const CONTEXT_CA = makeCa('context CA');
+const CLIENTS = {
+  A: LISTENER_CA.rsaClient('a.client'),
+  B: CONTEXT_CA.rsaClient('b.client'),
+};
+
+async function contextsServe(t, listener, contexts, dials) {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasm-tls-engine');
+  await kernel.writeFile('/node_modules/tlsd/package.json', PACKAGE);
+  await kernel.writeFile('/node_modules/tlsd/bin/tlsctxca.mjs', CONTEXT_PROGRAM);
+  const servers = Object.fromEntries(
+    Object.keys(contexts).map((name) => [name, selfSigned(`${name}.test`)])
+  );
+  const clients = Object.fromEntries(
+    Object.entries(CLIENTS).map(([name, c]) => [name, { cert: c.cert, key: c.key }])
+  );
+  const r = await kernel.run(
+    ['tlsctxca', JSON.stringify({ listener, contexts, servers, clients, dials })],
+    { cwd: '/' }
+  );
+  assert.equal(r.stderr, '');
+  const out = JSON.parse(r.stdout);
+  const served = [...out.served];
+  const peerOf = (b64) =>
+    Object.keys(CLIENTS).find((name) => CLIENTS[name].der.toString('base64') === b64) ?? b64;
+  return Object.fromEntries(
+    dials.map(([name]) => {
+      const dialled = out[name];
+      if (dialled.error) return [name, 'refused'];
+      assert.equal(dialled.text, `hi from ${name.split('-')[0]}.test`, JSON.stringify(out));
+      const { authorized, error, peer } = served.shift();
+      return [name, { authorized, error, peer: peer && peerOf(peer) }];
+    })
+  );
+}
+
+test("a context that select chooses checks client certificates against its own ca, requestCert and rejectUnauthorized, each falling back to the listener's on its own and the ca to the bundled roots, an empty ca trusting nobody and a missing optional certificate reported as UNABLE_TO_GET_ISSUER_CERT as in Node, and one without them keeps the listener's (#1537)", {
+  timeout: 120_000,
+}, async (t) => {
+  const seen = await contextsServe(
+    t,
+    { ca: LISTENER_CA.pem, requestCert: true },
+    {
+      inherit: {},
+      own: { ca: CONTEXT_CA.pem },
+      open: { requestCert: false },
+      loose: { ca: CONTEXT_CA.pem, requestCert: true, rejectUnauthorized: false },
+      lax: { rejectUnauthorized: false },
+      roots: { requestCert: true },
+      empty: { ca: [] },
+    },
+    [
+      ['inherit-a', 'A'],
+      ['inherit-b', 'B'],
+      ['own-a', 'A'],
+      ['own-b', 'B'],
+      ['open-none', null],
+      ['loose-a', 'A'],
+      ['loose-none', null],
+      ['lax-a', 'A'],
+      ['roots-a', 'A'],
+      ['empty-a', 'A'],
+    ]
+  );
+  assert.deepEqual(
+    seen,
+    {
+      'inherit-a': { authorized: true, error: null, peer: 'A' },
+      'inherit-b': 'refused',
+      'own-a': 'refused',
+      'own-b': { authorized: true, error: null, peer: 'B' },
+      'open-none': { authorized: false, error: null, peer: null },
+      'loose-a': { authorized: false, error: UNTRUSTED, peer: 'A' },
+      'loose-none': { authorized: false, error: 'UNABLE_TO_GET_ISSUER_CERT', peer: null },
+      'lax-a': { authorized: false, error: UNTRUSTED, peer: 'A' },
+      'roots-a': 'refused',
+      'empty-a': 'refused',
+    },
+    JSON.stringify(seen)
+  );
+});
+
+test("on a listener that asks for an optional client certificate, a selected context's explicit rejectUnauthorized: true requires one, its ca: [] trusts nobody, its requestCert keeps the listener's rejectUnauthorized, and each served connection holds the client's own certificate (#1537)", {
+  timeout: 120_000,
+}, async (t) => {
+  const seen = await contextsServe(
+    t,
+    { ca: LISTENER_CA.pem, requestCert: true, rejectUnauthorized: false },
+    {
+      inherit: {},
+      strict: { ca: LISTENER_CA.pem, rejectUnauthorized: true },
+      empty: { ca: [] },
+      ask: { ca: CONTEXT_CA.pem, requestCert: true },
+      closed: { requestCert: false },
+    },
+    [
+      ['inherit-a', 'A'],
+      ['inherit-b', 'B'],
+      ['inherit-none', null],
+      ['strict-a', 'A'],
+      ['strict-b', 'B'],
+      ['strict-none', null],
+      ['empty-a', 'A'],
+      ['ask-a', 'A'],
+      ['ask-b', 'B'],
+      ['closed-a', 'A'],
+    ]
+  );
+  assert.deepEqual(
+    seen,
+    {
+      'inherit-a': { authorized: true, error: null, peer: 'A' },
+      'inherit-b': { authorized: false, error: UNTRUSTED, peer: 'B' },
+      'inherit-none': { authorized: false, error: 'UNABLE_TO_GET_ISSUER_CERT', peer: null },
+      'strict-a': { authorized: true, error: null, peer: 'A' },
+      'strict-b': 'refused',
+      'strict-none': 'refused',
+      'empty-a': { authorized: false, error: UNTRUSTED, peer: 'A' },
+      'ask-a': { authorized: false, error: UNTRUSTED, peer: 'A' },
+      'ask-b': { authorized: true, error: null, peer: 'B' },
+      'closed-a': { authorized: false, error: null, peer: null },
+    },
+    JSON.stringify(seen)
+  );
+});
+
+test(
+  "a listener's ca: [] trusts no client certificate, as in Node, where it fell back to the bundled roots: a strict listener or secure() refuses a client the roots trust and an optional one reports it unauthorized; a falsy ca still means the roots (#2320)",
+  TIMEOUT,
+  async (t) => {
+    const root = makeCa('a root the bundle trusts');
+    const run = await kernelWith(t, (kernel) =>
+      kernel.writeFile('/node_modules/@ai-ecoverse/wasm-tls-engine/dist/roots.der', root.der)
+    );
+    const own = selfSigned('localhost');
+    const client = root.rsaClient('client.test');
+    const serve = (tls, mode) =>
+      run({
+        mode,
+        tls: { cert: own.cert, key: own.key, ...tls },
+        clients: [{ name: 'c', tls: { ca: own.cert, cert: client.cert, key: client.key } }],
+      });
+    const verdict = ({ server, clients }) =>
+      server[0]?.tls
+        ? [
+            server[0].tls.authorized,
+            server[0].tls.authorizationError ?? null,
+            server[0].tls.peerCertificates[0] === client.der.toString('base64'),
+          ]
+        : ['refused', Boolean(clients.c.error), server.length];
+    assert.deepEqual(verdict(await serve({ requestCert: true })), [true, null, true]);
+    assert.deepEqual(verdict(await serve({ ca: [], requestCert: true })), ['refused', true, 0]);
+    const secured = await serve({ ca: [], requestCert: true }, 'secure');
+    assert.ok(secured.server[0]?.accept && secured.clients.c.error, JSON.stringify(secured));
+    assert.deepEqual(
+      verdict(await serve({ ca: [], requestCert: true, rejectUnauthorized: false })),
+      [false, 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', true]
+    );
+    assert.deepEqual(
+      verdict(await serve({ ca: '', requestCert: true, rejectUnauthorized: false })),
+      [true, null, true]
+    );
   }
 );

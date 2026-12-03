@@ -298,10 +298,15 @@ async function destinationIn(
   if (kind === 'replaced' && dir.denied === undefined) await stickyEntry(g, op, path, dir);
 }
 
-async function parentAccess(g: Guard, parent: string, refreshed = false): Promise<Walked> {
+async function parentAccess(
+  g: Guard,
+  parent: string,
+  refreshed = false,
+  want = W_OK | X_OK
+): Promise<Walked> {
   const options = linked(g, DIR);
   if (!refreshed && !g.fs.refreshParentMiss?.(parent)) {
-    const walked = await access(g.fs, g.cred, parent, W_OK | X_OK, options);
+    const walked = await access(g.fs, g.cred, parent, want, options);
     if (!walked.missing && (walked.path === parent || !g.fs.refreshParentMiss?.(walked.path)))
       return walked;
   }
@@ -310,7 +315,7 @@ async function parentAccess(g: Guard, parent: string, refreshed = false): Promis
     stat: (path: string) => linkStat(g.fs, path, true),
     readlink: (path: string) => g.fs.readlink(path),
   };
-  const check = () => access(exact, g.cred, parent, W_OK | X_OK, options);
+  const check = () => access(exact, g.cred, parent, want, options);
   const walked = await check();
   if (walked.denied !== undefined) return walked;
   if (!(await exact.stat(parent)).isDirectory) throw fsError('ENOTDIR', parent);
@@ -367,6 +372,38 @@ function mkdirGuard({ dac, cred }: Guard): MkdirGuard | 'report' {
   };
 }
 
+async function mkdirTarget(
+  g: Guard,
+  fs: KernelFs,
+  path: string,
+  dir: Walked,
+  checkedAs: MkdirGuard | 'report',
+  exclusive = false
+) {
+  const parent = await g.fs.stat(dir.path);
+  if (!parent.isDirectory) throw fsError('ENOTDIR', dir.path);
+  const perm = permOf(parent);
+  const writable = permits(g.cred, perm, W_OK | X_OK);
+  if (exclusive) {
+    if (!permits(g.cred, perm, X_OK)) deny(g, 'mkdir', path);
+    if (await lookupEntry(g.fs, entryIn(dir, path), writable && !parent.readonly))
+      throw fsError('EEXIST', path);
+  }
+  if (parent.readonly) throw fsError('EROFS', path);
+  await fs.mayChange?.(path, false);
+  if (!writable) deny(g, 'mkdir', path);
+  const ref = parent[directoryRef];
+  if (!ref) throw fsError(ref === null ? 'ENOENT' : 'ENOTSUP', path);
+  return { path: entryIn(dir, path), mkdirIn: { parent: ref, checkedAs } };
+}
+
+export async function exclusiveMkdirTarget(g: Guard, path: string) {
+  await fence(g, 'mkdir', path);
+  const dir = await parentAccess(g, parentOf(path), false, 0);
+  if (dir.denied !== undefined) deny(g, 'mkdir', dir.link ? dir.denied : path);
+  return mkdirTarget(g, g.fs, path, dir, mkdirGuard(g), true);
+}
+
 async function makeDirectory(
   g: Guard,
   fs: KernelFs,
@@ -377,19 +414,9 @@ async function makeDirectory(
 ): Promise<void> {
   const dir = await need(g, 'mkdir', parentOf(path), X_OK, DIR);
   await fence(g, 'mkdir', path);
-  const parent = await g.fs.stat(dir.path);
-  if (!parent.isDirectory) throw fsError('ENOTDIR', dir.path);
-  if (parent.readonly) throw fsError('EROFS', path);
-  await fs.mayChange?.(path, false);
-  if (!permits(g.cred, permOf(parent), W_OK | X_OK)) deny(g, 'mkdir', path);
-  const ref = parent[directoryRef];
-  if (!ref) throw fsError(ref === null ? 'ENOENT' : 'ENOTSUP', path);
+  const target = await mkdirTarget(g, fs, path, dir, checkedAs);
   const mode = owner && !leaf ? { ...owner, mode: owner.parents } : owner;
-  await fs.mkdir(entryIn(dir, path), {
-    parent: ref,
-    checkedAs,
-    ...(mode && { owner: mode }),
-  });
+  await fs.mkdir(target.path, { ...target.mkdirIn, ...(mode && { owner: mode }) });
 }
 
 export async function mkdirParents(
