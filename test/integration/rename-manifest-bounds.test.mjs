@@ -64,7 +64,11 @@ for (const [kind, channel] of [
       const indexed = rows.at(-1).path.slice(prefix.length).split('/').at(-1);
       await dir.removeEntry(indexed);
       const replacement = await dir.getDirectoryHandle(indexed, { create: true });
-      await dir.getDirectoryHandle('late', { create: true });
+      const late = Array.from({ length: 130 }, (_, i) => 'late' + i);
+      for (const [i, name] of late.entries())
+        await (i % 2
+          ? dir.getFileHandle(name, { create: true })
+          : dir.getDirectoryHandle(name, { create: true }));
       const reader = sql ? sqliteMeta({ ...sql }) : factory ? await open() : meta;
       const reads = [],
         trips = [],
@@ -119,24 +123,25 @@ for (const [kind, channel] of [
       assert.equal(owned, expectedUnlinks);
       if (sql || factory) assert.equal(ownershipTrips, owned);
       const [directories, files, dirIds, fileIds, filesRead] = measured;
-      assert.ok(directories <= 2 * paths.length + 2);
+      const directoryOpens = paths.length + expectedUnlinks - 1;
+      assert.equal(directories, directoryOpens);
       assert.equal(files, 2);
-      assert.ok(dirIds <= 2 * paths.length + 1);
+      assert.equal(dirIds, directoryOpens);
       assert.equal(fileIds, 2);
       assert.equal(filesRead, 2);
-      assert.equal(reads.flat().length, rows.length + 1);
-      assert.equal(new Set(reads.flat()).size, rows.length + 1);
+      assert.equal(reads.flat().length, rows.length + late.length);
+      assert.equal(new Set(reads.flat()).size, rows.length + late.length);
       assert.ok(reads.every((batch) => batch.length <= 64));
       if (sql || factory) assert.deepEqual(trips, Array(reads.length).fill(1));
-      assert.ok(reads.length <= Math.ceil((rows.length + 1) / 64) + 1);
+      assert.ok(reads.length <= Math.ceil((rows.length + late.length) / 64) + 1);
       assert.equal(await dir.getDirectoryHandle(indexed), replacement);
-      assert.deepEqual((await Array.fromAsync(dir.keys())).sort(), [indexed, 'late'].sort());
+      assert.deepEqual((await Array.fromAsync(dir.keys())).sort(), [indexed, ...late].sort());
       assert.equal(await again.readFile('/new/file'), 'kept');
       assert.equal((await again.readdir('/new/' + deep)).length, 550);
       assert.equal(await root.getDirectoryHandle('old'), src);
       await assert.rejects(again.mkdir('/old'), { code: 'EBUSY' });
       await dir.removeEntry(indexed);
-      await dir.removeEntry('late');
+      for (const name of late) await dir.removeEntry(name);
       await again.reconcile();
       assert.equal(await again.exists('/old'), false);
       assert.deepEqual(await meta.under(prefix), []);
