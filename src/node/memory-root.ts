@@ -312,13 +312,25 @@ class MemoryDirectory {
     {
       recursive = false,
       sliccExpectedHandle,
-    }: { recursive?: boolean; sliccExpectedHandle?: Handle } = {}
+      sliccExpectedFile,
+    }: {
+      recursive?: boolean;
+      sliccExpectedHandle?: Handle;
+      sliccExpectedFile?: Pick<File, 'size' | 'lastModified'>;
+    } = {}
   ): Promise<void> {
     this.present();
     valid(name);
     const found = this.children.get(name);
     if (!found) return fail('NotFoundError');
     if (sliccExpectedHandle && sliccExpectedHandle !== found)
+      return fail('InvalidModificationError');
+    if (
+      sliccExpectedFile &&
+      (found.kind !== 'file' ||
+        found.data.size !== sliccExpectedFile.size ||
+        found.lastModified !== sliccExpectedFile.lastModified)
+    )
       return fail('InvalidModificationError');
     if (found.kind === 'directory' && found.children.size > 0 && !recursive) {
       fail('InvalidModificationError');
