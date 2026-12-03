@@ -15,7 +15,9 @@ test('a solo browser OPFS directory mv of 400 files uses native child moves with
   const dir = await page.evaluate(async () => {
     const name = 'roll-tree-' + crypto.randomUUID(),
       root = await navigator.storage.getDirectory(),
-      src = await root.getDirectoryHandle(name, { create: true }),
+      home = await root.getDirectoryHandle('home'),
+      parent = await home.getDirectoryHandle(name, { create: true }),
+      src = await parent.getDirectoryHandle('old', { create: true }),
       lib = await src.getDirectoryHandle('lib', { create: true });
     for (let i = 0; i < 400; i++) {
       const f = await lib.getFileHandle('roll-budget-' + i, { create: true }),
@@ -42,21 +44,26 @@ test('a solo browser OPFS directory mv of 400 files uses native child moves with
     );
   await counts(true);
   const start = performance.now();
-  assert.deepEqual(await run(['mv', '/' + dir, '/' + dir + '-new'], { cwd: '/' }), ok());
+  assert.deepEqual(await run(['mv', '--no-copy', 'old', 'new'], { cwd: '/home/' + dir }), ok());
   const ms = Math.round(performance.now() - start),
     c = await counts(false);
-  assert.equal(c['tree move'], 400);
-  assert.equal(c['tree getFile'] ?? 0, 0);
-  assert.equal(c['tree createWritable'] ?? 0, 0);
-  assert.equal(c['lock slicc-kept'] ?? 0, 0);
-  t.diagnostic('400 native child moves, zero child reads/writables; ' + ms + ' ms');
+  const budget = {
+    moves: c['tree move'] ?? 0,
+    reads: c['tree getFile'] ?? 0,
+    writables: c['tree createWritable'] ?? 0,
+    syncHandles: c['tree createSyncAccessHandle'] ?? 0,
+    scratchLocks: c['lock slicc-kept'] ?? 0,
+  };
+  t.diagnostic(JSON.stringify({ ...budget, ms }));
+  assert.deepEqual(budget, { moves: 400, reads: 0, writables: 0, syncHandles: 0, scratchLocks: 0 });
   const result = await page.evaluate(async (name) => {
     const root = await navigator.storage.getDirectory(),
-      target = await (await root.getDirectoryHandle(name + '-new')).getDirectoryHandle('lib');
+      parent = await (await root.getDirectoryHandle('home')).getDirectoryHandle(name),
+      target = await (await parent.getDirectoryHandle('new')).getDirectoryHandle('lib');
     return {
       count: (await Array.fromAsync(target.keys())).length,
       last: await (await (await target.getFileHandle('roll-budget-399')).getFile()).text(),
-      left: await root.getDirectoryHandle(name).then(
+      left: await parent.getDirectoryHandle('old').then(
         () => true,
         () => false
       ),
