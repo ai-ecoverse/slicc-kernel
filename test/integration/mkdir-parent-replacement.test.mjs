@@ -12,6 +12,7 @@ const program = `export default async function main(ctx){
     if(op==='replace'){await ctx.fs.rename(path,path+'-old');await ctx.fs.mkdir(path);}
     else if(op==='list'){await ctx.write(1,JSON.stringify((await ctx.fs.readdir(path)).sort()));return;}
     else if(op==='scan'){for(const name of await ctx.fs.readdir(path))await ctx.fs.stat(path+'/'+name);}
+    else if(op==='single')await ctx.fs.mkdir(path,{recursive:false});
     else await ctx.fs.mkdir(path);
     await ctx.write(1,'ok');
   }catch(e){await ctx.write(1,e.code);}
@@ -71,6 +72,7 @@ for (const type of ['tmpfs', 'fsa'])
     assert.equal(await op('replace', 'p'), 'ok');
     useSnapshot(true);
     assert.equal(await op('mkdir', 'p/child'), 'ESTALE');
+    assert.equal(await op('single', 'p/plain'), 'ESTALE');
     useSnapshot(false);
     assert.equal(await op('list', 'p'), '[]');
     assert.equal(await op('list', 'p-old'), '["seed"]');

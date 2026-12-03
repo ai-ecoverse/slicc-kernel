@@ -395,6 +395,44 @@ test('guest removals and copy into existing entries on a read-only mount report 
   );
 });
 
+test('single mkdir carries the checked parent to storage from JS, WASI and coreutils (#2310)', async (t) => {
+  const { kernel, js, py, as } = await setup(t);
+  const at = '/home/pub/dir';
+  const dirs = new Map([
+    ['/', { kind: 'directory', size: 0, mtime: 0, ino: 42, mode: 0o777, uid: 0, gid: 0 }],
+  ]);
+  const made = [];
+  const handlers = {
+    getattr: async (p) => {
+      if (!dirs.has(p)) throw Object.assign(Error(p), { code: 'ENOENT' });
+      return dirs.get(p);
+    },
+    mkdir: async (p, owner, id) => {
+      made.push([p, id]);
+      if (id !== 42) throw Object.assign(Error(p), { code: 'ESTALE' });
+      dirs.set(p, { ...dirs.get('/'), ...owner, ino: 42 + made.length });
+    },
+  };
+  await kernel.mount(
+    inProcessMount(
+      { type: 'checked-single', source: 'none', target: at },
+      { handlers, capabilities: { checkedMkdir: true, owners: true, attrTtl: 0 } }
+    )
+  );
+  for (const op of ['mkdir', 'sync-mkdir'])
+    assert.equal(await js('bob', [op], at + '/' + op), rows([op], [at + '/' + op], 'ok'));
+  assert.equal(await py('bob', ['mkdir'], at + '/wasi'), rows(['mkdir'], [at + '/wasi'], 'ok'));
+  await as('bob', ['mkdir', at + '/coreutils']);
+  assert.deepEqual(made, [
+    ['/mkdir', 42],
+    ['/sync-mkdir', 42],
+    ['/wasi', 42],
+    ['/coreutils', 42],
+  ]);
+  assert.equal(await js('bob', ['mkdir'], at + '/wasi'), rows(['mkdir'], [at + '/wasi'], 'EEXIST'));
+  assert.equal(made.length, 4);
+});
+
 for (const collision of ['EEXIST', 'success'])
   test(`recursive mkdir checks the created parent when the driver returns ${collision} (#2286)`, async (t) => {
     const { js, as, kernel } = await setup(t);
