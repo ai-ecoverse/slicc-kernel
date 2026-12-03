@@ -37,6 +37,7 @@ before(async () => {
   chrome = await launch({
     roots: [
       ['/release/', join(temp, 'package/dist')],
+      ['/candidate/', 'dist/'],
       ['/control/', 'test/integration/fixtures/preupgrade-control/'],
     ],
     isolated: true,
@@ -46,6 +47,93 @@ before(async () => {
 after(async () => {
   await chrome?.close();
   if (temp) await rm(temp, { recursive: true, force: true });
+});
+
+test('opt-in BIOS v0 uses the fail-closed candidate or rejects a real pre-upgrade worker before ordinary init', async (t) => {
+  const page = await chrome.page(t);
+  await page.goto('/control/blank.html');
+  const result = await page.evaluate(async () => {
+    const current = await import('/candidate/index.js'),
+      old = await import('/release/index.js'),
+      scope = 'cutover-fixture-' + crypto.randomUUID(),
+      root = await (await navigator.storage.getDirectory()).getDirectoryHandle(scope, {
+        create: true,
+      });
+    const snapshots = async () => ({
+      files: await Array.fromAsync(root.keys()),
+      dbs: (await indexedDB.databases())
+        .filter((db) => db.name?.includes(scope))
+        .map((v) => [v.name, v.version]),
+    });
+    const before = await snapshots();
+    const outcomes = [];
+    for (const mode of ['old', 'cancel', 'held']) {
+      const notices = [];
+      let acquired = 0,
+        released = 0;
+      const cutover = {
+        protocol: current.CUTOVER_PROTOCOL,
+        onBlocked: async (n) => {
+          notices.push(n.reason);
+          return mode === 'cancel'
+            ? 'cancel'
+            : n.reason === 'cutover-required'
+              ? 'confirm'
+              : 'cancel';
+        },
+        acquireManagedWriters: async () => {
+          acquired++;
+          return {
+            status: 'held',
+            release: async () => {
+              released++;
+            },
+          };
+        },
+      };
+      let failed;
+      try {
+        await current.createKernel({
+          root,
+          metadata: scope,
+          ca: false,
+          media: false,
+          cutover,
+          worker: new URL(
+            (mode === 'old' ? '/release/' : '/candidate/') + 'kernel-worker.js',
+            location.href
+          ),
+        });
+      } catch (err) {
+        failed = [err.name, err.code];
+      }
+      outcomes.push({ mode, notices, acquired, released, failed, after: await snapshots() });
+    }
+    return {
+      protocol: current.CUTOVER_PROTOCOL,
+      oldSupports: old.CUTOVER_PROTOCOL !== undefined,
+      before,
+      outcomes,
+    };
+  });
+  assert.equal(result.protocol, 'slicc7-cutover-v0');
+  assert.equal(result.oldSupports, false);
+  assert.deepEqual(result.before, { files: [], dbs: [] });
+  for (const row of result.outcomes) {
+    assert.deepEqual(row.after, result.before);
+    if (row.mode === 'old') {
+      assert.deepEqual(row.notices, []);
+      assert.equal(row.failed[1], 'ECUTOVERUNAVAILABLE');
+    } else if (row.mode === 'cancel') {
+      assert.deepEqual(row.notices, ['cutover-required']);
+      assert.equal(row.failed[0], 'AbortError');
+    } else {
+      assert.deepEqual(row.notices, ['cutover-required', 'cutover-unavailable']);
+      assert.equal(row.failed[1], 'ECUTOVERUNAVAILABLE');
+    }
+    assert.equal(row.acquired, row.mode === 'held' ? 1 : 0);
+    assert.equal(row.released, row.acquired);
+  }
 });
 
 async function start(tab, scope, mode) {
