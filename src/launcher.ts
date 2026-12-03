@@ -1921,12 +1921,23 @@ export class Launcher {
     return undefined;
   }
 
-  private async shimOwner(script: string, name: string, scope: string, reads?: SudoReads) {
-    const command = (await this.commands(scope, reads)).get(name);
+  private async shimOwner(
+    script: string,
+    name: string,
+    scope: string,
+    reads?: SudoReads
+  ): Promise<Command | undefined> {
+    const command = await this.namedCommand(scope, name, reads);
     if (!command || command.script || command.origin?.script) return undefined;
     const target = await this.shimTarget(script, reads);
     if (target === undefined) return undefined;
-    const pkg = await this.installedPackage(await physicalPathAsync(this.base, target), scope);
+    const real = await physicalPathAsync(this.base, target);
+    const waiting = this.swaps.waitFor(real);
+    if (waiting !== undefined) {
+      await waiting;
+      return this.shimOwner(script, name, scope, reads);
+    }
+    const pkg = await this.installedPackage(real, scope);
     if (!pkg) return undefined;
     const glue = command.origin?.glue ?? command.glue;
     const own = await physicalPathAsync(this.base, glue).catch(() => undefined);
@@ -2525,7 +2536,7 @@ export class Launcher {
     if (who.booked === undefined) return { env: req.env };
     try {
       const redeemed = await this.redeem(req, who, planned);
-      if (redeemed.scrub !== undefined) scrubStdio(fds, redeemed.scrub);
+      if (redeemed.scrub) scrubStdio(fds, redeemed.scrub);
       return redeemed;
     } catch {
       await fds.closeAll();
@@ -2655,6 +2666,7 @@ export class Launcher {
     cred: Readonly<Cred>,
     pid: number
   ): Promise<SudoReads> {
+    await this.swaps.waitFor(...Object.keys(files.routes), ...Object.values(files.routes));
     await this.checkRoutes(files);
     const snapshots = new Map<string, Uint8Array>();
     const reads = this.sudoer.reads(snapshots);
@@ -3549,8 +3561,8 @@ export class Launcher {
       env: req.env,
       cwd: req.cwd,
       fds: req.fds,
-      fs: stack.fs,
-      noLinks: stack.noLinks,
+      fs: this.swaps.atLaunch(stack.fs),
+      noLinks: this.swaps.atLaunch(stack.noLinks),
       ...(this.prefixes.length > 0 && !stack.writer
         ? { readonlyAt: (path: string) => isProtected(this.prefixes, path) }
         : {}),

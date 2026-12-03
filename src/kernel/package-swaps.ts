@@ -98,12 +98,43 @@ export class PackageSwaps {
   }
 
   waitFor(...paths: string[]): Promise<void> | undefined {
-    if (!this.active) return;
+    return this.matching(this.gaps, paths);
+  }
+
+  private matching(pending: ReadonlyMap<string, Gap>, paths: string[]): Promise<void> | undefined {
+    if (!pending.size) return;
     const gaps = [];
-    for (const [root, gap] of this.gaps) {
+    for (const [root, gap] of pending) {
       if (paths.some((path) => inSwap(path, root, gap.aside))) gaps.push(gap);
     }
     return gaps.length ? this.wait(gaps) : undefined;
+  }
+
+  atLaunch(fs: KernelFs): KernelFs {
+    if (!this.active) return fs;
+    const pending = new Map(this.gaps);
+    for (const [root, gap] of pending) void gap.settled.then(() => pending.delete(root));
+    const wrap =
+      <A extends unknown[], T>(read: (path: string, ...args: A) => Promise<T>) =>
+      (path: string, ...args: A) => {
+        const waiting = this.matching(pending, [path]);
+        const run = () => read.call(fs, path, ...args);
+        return waiting === undefined ? run() : waiting.then(run);
+      };
+    return Object.assign(Object.create(fs) as KernelFs, {
+      stat: wrap(fs.stat),
+      lstat: wrap(fs.lstat),
+      exists: wrap(fs.exists),
+      readlink: wrap(fs.readlink),
+      readFile: wrap(fs.readFile),
+      readFileBuffer: wrap(fs.readFileBuffer),
+      readdir: wrap(fs.readdir),
+      readdirStat: wrap(fs.readdirStat),
+      ...(fs.realpath && { realpath: wrap(fs.realpath) }),
+      ...(fs.ancestry && { ancestry: wrap(fs.ancestry) }),
+      ...(fs.pread && { pread: wrap(fs.pread) }),
+      ...(fs.readVersioned && { readVersioned: wrap(fs.readVersioned) }),
+    });
   }
 
   wrap(fs: KernelFs): KernelFs {

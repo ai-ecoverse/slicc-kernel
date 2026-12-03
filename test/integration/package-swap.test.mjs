@@ -209,6 +209,44 @@ test('an exec by path or by name between the two renames of an in-kernel package
   assert.ok(waits >= 2, String(waits));
 });
 
+test('a pnpm shim waits for its owner, and a program launched mid-swap can load a library from another package', async (t) => {
+  const kernel = await swapKernel(t);
+  const shim = '/tmp/bin/pairtest';
+  await kernel.writeFile(
+    shim,
+    '#!/usr/bin/env node\n// pnpm-wasm-shim={"target":"../../node_modules/pairtest/bin/pairtest.wasm"}\n',
+    { mode: 0o755 }
+  );
+  const fixture = new URL('fixtures/dlfork/', import.meta.url);
+  for (const file of ['package.json', 'bin/dlfork.wasm'])
+    await kernel.writeFile('/node_modules/dlfork/' + file, await readFile(new URL(file, fixture)));
+  await kernel.writeFile(STAGE + '/lib.so', await readFile(new URL('lib/libdlside.so', fixture)));
+  assert.equal((await kernel.run([shim])).status, 1);
+  const { paused, release } = pauseBetweenRenames();
+  const swap = kernel.run(['swapper', PAIR_ROOT, ASIDE, STAGE], { cwd: '/' });
+  await paused;
+  const done = [];
+  const start = (argv) =>
+    kernel.run(argv, { cwd: '/' }).then((r) => {
+      done.push(argv[0]);
+      return r;
+    });
+  const viaShim = start([shim]),
+    dl = start(['dlfork', PAIR_ROOT + '/lib.so']);
+  try {
+    await settle(150);
+    assert.deepEqual(done, []);
+  } finally {
+    release();
+  }
+  assert.equal((await swap).status, 0);
+  const shimmed = await viaShim;
+  assert.equal(shimmed.status, 2, shimmed.stderr);
+  const loaded = await dl;
+  assert.equal(loaded.status, 0, loaded.stderr);
+  assert.match(loaded.stdout, /parent: add=47 count=42 inits=1/);
+});
+
 test('run and openTerminal do not create a package cwd between the two renames', async (t) => {
   const kernel = await swapKernel(t);
   const { paused, release } = pauseBetweenRenames();
