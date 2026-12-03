@@ -39,6 +39,7 @@ export interface SwapCounts {
 export class PackageSwaps {
   private readonly gaps = new Map<string, Gap>();
   private generation = 0;
+  private readonly finalScans = new Set<Promise<void>>();
   private readonly isRoot: (path: string) => boolean;
   private readonly hold: (root: string) => Promise<() => void>;
   private readonly closed: (root: string) => void;
@@ -87,8 +88,8 @@ export class PackageSwaps {
   }
 
   async scan<T>(read: () => Promise<T>): Promise<T> {
-    for (;;) {
-      while (this.active) await this.settled();
+    if (this.active) await this.settled();
+    if (!this.active) {
       const version = this.generation;
       try {
         const result = await read();
@@ -96,6 +97,15 @@ export class PackageSwaps {
       } catch (err) {
         if (version === this.generation) throw err;
       }
+    }
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.finalScans.add(promise);
+    try {
+      await this.settled();
+      return await read();
+    } finally {
+      this.finalScans.delete(promise);
+      resolve();
     }
   }
 
@@ -166,11 +176,25 @@ export class PackageSwaps {
     ) {
       return move();
     }
+    if (parentOf(source) === parentOf(target)) return this.startAside(fs, source, target, move);
     const release = await this.hold(source);
-    if (parentOf(source) === parentOf(target)) return this.aside(fs, source, target, release, move);
     try {
       await move();
     } finally {
+      release();
+    }
+  }
+
+  private async startAside(
+    fs: KernelFs,
+    root: string,
+    aside: string,
+    move: () => Promise<void>
+  ): Promise<void> {
+    for (;;) {
+      while (this.finalScans.size) await Promise.all(this.finalScans);
+      const release = await this.hold(root);
+      if (!this.finalScans.size) return this.aside(fs, root, aside, release, move);
       release();
     }
   }

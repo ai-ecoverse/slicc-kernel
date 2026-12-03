@@ -144,6 +144,56 @@ test('a command scan overlapping a swap discards its staged path; aside and stag
   assert.equal((await catalog).get('pairtest').wasm, WASM);
 });
 
+test('a cold catalog retries at most once under successive sibling package moves', async () => {
+  const fs = new OpfsFs(memoryRoot()),
+    source = (n) => '/node_modules/.pairtest-new' + n,
+    aside = (n) => '/node_modules/.aside' + n;
+  for (const p of [PAIR_ROOT, source(1), source(2)]) {
+    await fs.mkdir(p, { recursive: true });
+    await fs.writeFile(p + '/package.json', PAIR_MANIFEST);
+  }
+  const events = [];
+  const swaps = new PackageSwaps(
+    (p) => p === PAIR_ROOT,
+    async () => () => {},
+    () => {}
+  );
+  const writer = swaps.wrap({
+    resolvePath: fs.resolvePath.bind(fs),
+    stat: fs.stat.bind(fs),
+    rename: async (from, to) => {
+      if (to === aside(2)) events.push('move');
+      await fs.rename(from, to);
+    },
+  });
+  const replace = async (n) => {
+    await writer.rename(PAIR_ROOT, aside(n));
+    await writer.rename(source(n), PAIR_ROOT);
+  };
+  const retry = Promise.withResolvers(),
+    finish = Promise.withResolvers();
+  let reads = 0;
+  const scan = swaps.scan(async () => {
+    const pass = ++reads;
+    if (pass === 1) await replace(1);
+    if (pass === 2) {
+      retry.resolve();
+      await finish.promise;
+    }
+    const commands = await scanCommands(fs, '/node_modules');
+    if (pass === 2) events.push('scanned');
+    return commands;
+  });
+  await retry.promise;
+  const next = replace(2);
+  await new Promise((resolve) => setImmediate(resolve));
+  finish.resolve();
+  const [catalog] = await Promise.all([scan, next]);
+  assert.equal(catalog.get('pairtest').wasm, WASM);
+  assert.equal(reads, 2);
+  assert.deepEqual(events, ['scanned', 'move']);
+});
+
 test('moving a package out of its parent leaves unrelated execs free of a swap wait (#1707)', async (t) => {
   const kernel = await swapKernel(t);
   const [beforeCount, , beforeWaits] = await swaps(kernel);
