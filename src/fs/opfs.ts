@@ -3308,7 +3308,9 @@ export class OpfsFs implements KernelFs {
       }
     }
     await this.beforePrivateCopy?.();
-    const intent = await this.intend({ from: source.path, to, root, privateCopy: true });
+    const record = { from: source.path, to, root, privateCopy: true as const };
+    if (handle.kind === 'file') return this.privateFileCopy(handle, dir, name, record, !!target);
+    const intent = await this.intend(record);
     const copies = new Copies(this.meta, intent);
     try {
       await this.duplicate(
@@ -3340,6 +3342,70 @@ export class OpfsFs implements KernelFs {
     await this.commitPrivateCopy(source.path, to, root, intent, copies);
   }
 
+  private async privateFileCopy(
+    file: FileSystemFileHandle,
+    dir: FileSystemDirectoryHandle,
+    name: string,
+    plan: { from: string; to: string; root: RenameRoot; privateCopy: true },
+    existing: boolean
+  ) {
+    const intent = RENAMES + '/' + crypto.randomUUID(),
+      record = { ...plan, at: this.intentTime() };
+    try {
+      await this.intend(plan, intent, record.at);
+      const copies = new Copies(this.meta, intent);
+      await this.copyBytes(file, dir, name, { copies }, '').catch(async (err) => {
+        if (!existing)
+          await dir.removeEntry(name).catch((e) => {
+            if (e.name !== 'NotFoundError') throw e;
+          });
+        this.forget(plan.to);
+        await this.retireIntent(intent);
+        throw translate(err, plan.to, 'write');
+      });
+      await this.commitPrivateCopy(
+        plan.from,
+        plan.to,
+        plan.root,
+        intent,
+        copies,
+        undefined,
+        undefined,
+        undefined,
+        true
+      );
+    } catch (err) {
+      return this.failedPrivateFile(intent, record, err);
+    }
+  }
+
+  private async failedPrivateFile(
+    intent: string,
+    record: RenameRecord,
+    err: unknown
+  ): Promise<void> {
+    this.forget(record.from);
+    this.forget(record.to);
+    const rows = await this.recoveryRead([intent]).catch(() => undefined);
+    const current = rows?.[0];
+    if (rows && !current?.rename) {
+      this.syncSourceReservation(intent);
+      throw err;
+    }
+    const entry = current?.rename ? current : { path: intent, rename: record };
+    await this.deferReplay(entry, err);
+    throw Object.assign(
+      fsError(
+        'EINPROGRESS',
+        record.from +
+          ' -> ' +
+          record.to +
+          ' (file rename outcome pending; reconcile before retrying)'
+      ),
+      { cause: err }
+    );
+  }
+
   private async dropSwapIntent(intent: string, backup: string) {
     await this.meta.update(intent, () => undefined);
     this.hiddenBackups.delete(backup);
@@ -3368,7 +3434,8 @@ export class OpfsFs implements KernelFs {
     copies: Copies,
     emptyBackup?: string,
     lock?: string,
-    guard?: MetaMoveGuard
+    guard?: MetaMoveGuard,
+    liveFile = false
   ): Promise<boolean> {
     const { ino, ...owner } = root;
     const entries = guard ? [] : await this.meta.get([from, to]);
@@ -3384,10 +3451,28 @@ export class OpfsFs implements KernelFs {
       });
       if (guard) {
         if (!(await this.meta.moveIfVacant?.(from, to, carry, mark, guard))) return false;
+      } else if (liveFile) {
+        try {
+          await this.meta.move(from, to, carry, mark);
+        } catch (err) {
+          const [saved, dest] = await this.recoveryRead([from, to]);
+          if (
+            !saved?.vacated ||
+            saved.ino !== mark.ino ||
+            saved.copyCommit?.intent !== intent ||
+            saved.copyCommit.to !== to ||
+            dest?.ino !== ino
+          )
+            throw err;
+        }
       } else await this.meta.move(from, to, carry, mark);
     }
     this.movePending(from, to);
-    if (!emptyBackup) await this.releaseSource(intent, from, to, mark.ino as number, lock);
+    if (!emptyBackup) {
+      const cleanup = this.releaseSource(intent, from, to, mark.ino as number, lock);
+      if (liveFile) await cleanup.catch(nothing);
+      else await cleanup;
+    }
     await this.restamp(to, copies);
     this.changed(from, to);
     this.touch(directoryStamp(), parentOf(from), parentOf(to));
@@ -3559,7 +3644,7 @@ export class OpfsFs implements KernelFs {
 
   private async observeRollPhase(intent: string, r: RenameRecord | undefined) {
     this.observeRoll(intent, r);
-    if (!r?.rollForward || r.sourceCleanup !== undefined) return false;
+    if ((!r?.rollForward && !r?.privateCopy) || r.sourceCleanup !== undefined) return false;
     const [source] = await this.recoveryRead([r.from]);
     if (!source?.vacated || source.copyCommit?.intent !== intent || source.copyCommit.to !== r.to)
       return false;
@@ -3596,7 +3681,14 @@ export class OpfsFs implements KernelFs {
   private readonly retryAfter = new Map<string, number>();
   private readonly stalled = new Map<
     string,
-    { at: number; from: string; to: string; wait: ReplayWait; readable?: boolean }
+    {
+      at: number;
+      from: string;
+      to: string;
+      wait: ReplayWait;
+      readable?: boolean;
+      privateTarget?: string;
+    }
   >();
   private readonly nudged = new Set<string>();
   private recoveringIntent?: string;
@@ -3611,12 +3703,15 @@ export class OpfsFs implements KernelFs {
 
   private holdReplay(intent: string, r: RenameRecord, wait: ReplayWait) {
     this.observeRoll(intent, r);
+    const privateTarget =
+      r.privateCopy && !r.migration && r.sourceCleanup === undefined ? r.to : undefined;
     this.stalled.set(intent, {
       at: r.at,
       from: r.from,
       to: r.to,
       wait,
-      readable: r.retainedCopy || !!r.rollForward,
+      privateTarget,
+      readable: r.retainedCopy || !!r.rollForward || privateTarget !== undefined,
     });
     this.syncSourceReservation(intent, r.from);
   }
@@ -3633,6 +3728,7 @@ export class OpfsFs implements KernelFs {
     let live = true,
       reported = !!previous;
     try {
+      if (r.privateCopy) await this.recoveryRead([entry.path]);
       await (this.meta.updateDurably ?? this.meta.update).call(this.meta, entry.path, (current) => {
         const active = current?.rename;
         if (!active || active.at !== r.at || active.from !== r.from || active.to !== r.to) {
@@ -3691,7 +3787,9 @@ export class OpfsFs implements KernelFs {
       if (id === undefined) {
         const wait =
           this.replayWait(intent, entry?.rename) ??
-          (entry?.rename?.rollForward ? { until: 0, delay: 0 } : undefined);
+          (entry?.rename?.rollForward || (committed && entry?.rename?.privateCopy)
+            ? { until: 0, delay: 0 }
+            : undefined);
         if (wait && entry) {
           if (mayClean) attempted = this.nudgeReplay(entry, wait);
         } else if (!committed && !this.rollTargets.has(intent)) this.syncSourceReservation(intent);
@@ -3761,8 +3859,10 @@ export class OpfsFs implements KernelFs {
     const roll = this.rollTargets.get(intent);
     const near = (root: string) =>
       within(path, root) || (ancestor && (path === '/' || within(root, path)));
-    if (reading && (roll || this.stalled.get(intent)?.readable)) return false;
-    return near(source) || (!reading && !!roll && near(roll.to));
+    const stalled = this.stalled.get(intent),
+      target = roll?.to ?? stalled?.privateTarget;
+    if (reading && (roll || stalled?.readable)) return false;
+    return near(source) || (!reading && target !== undefined && near(target));
   }
 
   private sourceReservation(path: string, ancestor = false, reading = false): string | undefined {
@@ -3783,11 +3883,16 @@ export class OpfsFs implements KernelFs {
 
   private intents = 0;
 
+  private intentTime() {
+    return Date.now() * 1000 + (this.intents++ % 1000);
+  }
+
   private async intend(
     rename: Omit<NonNullable<MetaEntry['rename']>, 'at'>,
-    at = `${RENAMES}/${crypto.randomUUID()}`
+    at = `${RENAMES}/${crypto.randomUUID()}`,
+    time = this.intentTime()
   ): Promise<string> {
-    const record = { ...rename, at: Date.now() * 1000 + (this.intents++ % 1000) };
+    const record = { ...rename, at: time };
     await this.meta.update(at, () => ({ path: at, rename: record }));
     this.observeRoll(at, record);
     if (rename.emptyBackup) this.hiddenBackups.add(rename.emptyBackup);
@@ -4162,7 +4267,9 @@ export class OpfsFs implements KernelFs {
     rename: NonNullable<MetaEntry['rename']>
   ): Promise<void> {
     const { from, to, root } = rename;
-    const [mark] = await this.meta.get([from]);
+    const [mark] = rename.privateCopy
+      ? await this.recoveryRead([from])
+      : await this.meta.get([from]);
     if (mark?.vacated && mark.ino !== undefined && mark.copyCommit?.intent === intent) {
       const commit = mark.copyCommit,
         id = mark.ino;
@@ -4187,7 +4294,9 @@ export class OpfsFs implements KernelFs {
   private async admitReplay(intent: string, rename: RenameRecord): Promise<void> {
     const { from, to } = rename;
     const run = async (inside: OpfsFs, activeLock?: string) => {
-      const [live] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [intent]);
+      const [live] = rename.privateCopy
+        ? await this.recoveryRead([intent])
+        : await (this.meta.fresh ?? this.meta.get).call(this.meta, [intent]);
       const record = live?.rename;
       if (
         !record ||
