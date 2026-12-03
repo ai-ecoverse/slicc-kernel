@@ -162,12 +162,15 @@ export class KernelSocket implements KernelFile {
     if (!this.link || this.state !== 'connected') throw new KernelError('ENOTCONN');
     return this.link;
   }
-  private plain(): Link {
+  requireData(): void {
     if (this.tlsFrom)
       throw new KernelError(
         'EPROTO',
         "a tls listener's connection carries data only after its handshake"
       );
+  }
+  private plain(): Link {
+    this.requireData();
     return this.connection();
   }
   async read(max: number, signal?: AbortSignal): Promise<Uint8Array> {
@@ -196,7 +199,7 @@ export class KernelSocket implements KernelFile {
     if (this.refused && rx.buffered === 0) throw this.refused;
   }
   private rightsLink(): Link {
-    const link = this.connection();
+    const link = this.plain();
     if (this.domain !== 'unix' || this.switch || this.served) throw new KernelError('EOPNOTSUPP');
     return link;
   }
@@ -234,6 +237,7 @@ export class KernelSocket implements KernelFile {
     return pipeCall(() => tx.write(bytes, signal));
   }
   poll(): PollState {
+    if (this.tlsFrom) return { readable: true, writable: true, hangup: false, error: true };
     if (this.state === 'listening') {
       return { readable: this.queue.length > 0, writable: false, hangup: false };
     }
@@ -554,7 +558,7 @@ export class KernelSocket implements KernelFile {
     this.state = 'open';
   }
   shutdown(how: number): void {
-    const { rx, tx } = this.connection();
+    const { rx, tx } = this.plain();
     if (how !== SHUT_RD && how !== SHUT_WR && how !== SHUT_RDWR) throw new KernelError('EINVAL');
     if (how !== SHUT_WR && !this.readShut) {
       this.readShut = true;

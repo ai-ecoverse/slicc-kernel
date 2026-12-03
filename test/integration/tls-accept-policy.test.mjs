@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { receiveRights, sendRights } from '../../src/kernel/fd-rights.ts';
+import { FdTable, OpenFile } from '../../src/kernel/fd-table.ts';
 import { upgradeSecure } from '../../src/kernel/net/tls-uplink.ts';
 import { KernelSocket, LoopbackNet } from '../../src/kernel/socket.ts';
 
@@ -22,4 +24,18 @@ test('a pending server connection rejects client TLS before creating an engine s
     { code: 'EINVAL' }
   );
   assert.equal(socket.tlsFrom, policy);
+});
+
+test('pending Unix sockets reject message I/O before inspecting ancillary data or readiness (#2331)', async (t) => {
+  const socket = pending(t, 'unix');
+  const fds = new FdTable();
+  const fd = fds.install(new OpenFile(socket), 3);
+  for (const nonblock of [true, false]) {
+    await assert.rejects(sendRights(fds, { fd, nonblock, fds: [], body: new Uint8Array() }), {
+      code: 'EPROTO',
+    });
+    await assert.rejects(receiveRights(fds, { fd, nonblock, max: 0, cloexec: true }), {
+      code: 'EPROTO',
+    });
+  }
 });

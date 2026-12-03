@@ -46,6 +46,7 @@ function carrierAt(fds: FdTable, fd: number): KernelSocket {
   if (!(file instanceof KernelSocket)) {
     throw new KernelError(file instanceof UnixDgram ? 'EOPNOTSUPP' : 'ENOTSOCK');
   }
+  file.requireData();
   return file;
 }
 
