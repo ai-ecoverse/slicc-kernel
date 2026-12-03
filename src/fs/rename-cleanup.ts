@@ -1,3 +1,5 @@
+export const MANIFEST_BATCH = 64;
+
 export interface CleanupEntry {
   path: string;
   kind: 'file' | 'directory';
@@ -33,12 +35,11 @@ function absent(err: unknown): boolean {
 async function removeOne(
   parent: FileSystemDirectoryHandle,
   name: string,
-  rest: string,
-  entries: Map<string, CleanupEntry>,
+  entry: CleanupEntry | undefined,
+  children: (dir: FileSystemDirectoryHandle, path: string) => Promise<void>,
   signal?: AbortSignal
 ): Promise<void> {
   signal?.throwIfAborted();
-  const entry = entries.get(rest);
   if (!entry) return;
   try {
     const handle =
@@ -49,10 +50,7 @@ async function removeOne(
     if (handle.kind === 'file') {
       const file = await handle.getFile();
       if (file.lastModified !== entry.mtime || file.size !== entry.size) return;
-    } else {
-      for await (const child of handle.keys())
-        await removeOne(handle, child, rest + '/' + child, entries, signal);
-    }
+    } else await children(handle, entry.path);
     signal?.throwIfAborted();
     await parent.removeEntry(name);
   } catch (err) {
@@ -64,7 +62,38 @@ export function removeCopied(
   parent: FileSystemDirectoryHandle,
   name: string,
   manifest: CleanupEntry[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  overflow?: (paths: readonly string[]) => Promise<Map<string, CleanupEntry>>
 ): Promise<void> {
-  return removeOne(parent, name, '', new Map(manifest.map((entry) => [entry.path, entry])), signal);
+  const entries = new Map(manifest.map((entry) => [entry.path, entry]));
+  async function batch(dir: FileSystemDirectoryHandle, names: string[], parentPath?: string) {
+    signal?.throwIfAborted();
+    const paths = names.map((child) => (parentPath === undefined ? '' : parentPath + '/' + child));
+    let extra: Map<string, CleanupEntry> | undefined;
+    if (overflow) {
+      const missing = paths.filter((path) => !entries.has(path));
+      if (missing.length) extra = await overflow(missing);
+    }
+    for (const [i, path] of paths.entries())
+      await removeOne(
+        dir,
+        names[i] as string,
+        entries.get(path) ?? extra?.get(path),
+        children,
+        signal
+      );
+  }
+  async function children(dir: FileSystemDirectoryHandle, path: string) {
+    const names: string[] = [];
+    for await (const child of dir.keys()) {
+      signal?.throwIfAborted();
+      names.push(child);
+      if (names.length === MANIFEST_BATCH) {
+        await batch(dir, names, path);
+        names.length = 0;
+      }
+    }
+    if (names.length) await batch(dir, names, path);
+  }
+  return batch(parent, [name]);
 }

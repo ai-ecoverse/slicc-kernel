@@ -5,6 +5,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { setTestSyscallHook } from '../../dist/testing.js';
 import { hostfsProxy } from './hostfs-proxy.mjs';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
@@ -110,6 +111,143 @@ test("a process cone can see but not trace (root with cone as its real uid) has 
   assert.equal((await kernel.run([root + '/bin/true'])).status, 0);
   await kernel.writeFile('/tmp/done', '');
   await held;
+});
+
+test('a credential drop denies a same-UID peer proc links until a readable exec', {
+  timeout: 120000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  const { uid, gid } = await kernel.users.add({ name: 'cone' });
+  await install(kernel, 'wasix-python');
+  const after =
+    'import os, signal; print(os.readlink("/proc/self/cwd"),flush=True); signal.alarm(0)';
+  const before = [
+    'import os,signal',
+    `os.setresgid(${gid},${gid},${gid})`,
+    `os.setresuid(${uid},${uid},${uid})`,
+    'print(os.readlink("/proc/self/cwd"),flush=True)',
+    'signal.alarm(0)',
+    'child=os.fork()',
+    'if child==0:',
+    ' print(os.readlink("/proc/self/cwd"),flush=True); signal.alarm(0); os._exit(0)',
+    'assert os.waitpid(child,0)[1]==0',
+    `os.execvp('python3',['python3','-c',${JSON.stringify(after)}])`,
+  ].join('\n');
+  const gates = Array.from({ length: 3 }, () => Promise.withResolvers());
+  const resumes = gates.map(() => Promise.withResolvers());
+  let phase = 0,
+    pid;
+  setTestSyscallHook(async (c) => {
+    if (c.op !== 'proc-alarm' || phase >= gates.length) return;
+    const n = phase++;
+    gates[n].resolve(c.pid);
+    await resumes[n].promise;
+  });
+  const target = kernel.run(['python3', '-c', before], {
+    cwd: '/tmp',
+    env: { PYTHON_FORK: 'true' },
+    onStarted: (p) => {
+      pid = p;
+    },
+  });
+  const inspect = [
+    'import os,sys',
+    'for leaf in ("exe", "cwd", "root"):',
+    ' try: print(os.readlink(sys.argv[1]+"/"+leaf))',
+    ' except PermissionError: print("EACCES")',
+  ].join('\n');
+  const look = (user, targetPid) =>
+    kernel.run(['python3', '-c', inspect, `/proc/${targetPid}`], { cwd: '/tmp', user });
+  try {
+    for (const [n, gate] of gates.entries()) {
+      const paused = await Promise.race([
+        gate.promise,
+        target.then((r) => {
+          throw new Error(
+            'target exited before barrier ' + n + ': ' + r.status + ' ' + r.stderr + ' ' + r.stdout
+          );
+        }),
+      ]);
+      const targetPid = n === 1 ? paused : pid;
+      const peer = await look('cone', targetPid);
+      const admin = await look(undefined, targetPid);
+      assert.equal(admin.status, 0, admin.stderr);
+      assert.match(admin.stdout, /^\/node_modules\/.+\.wasm\n\/tmp\n\/\n$/);
+      assert.deepEqual(
+        [peer.status, peer.stdout],
+        [0, n < 2 ? 'EACCES\n'.repeat(3) : admin.stdout],
+        peer.stderr
+      );
+      resumes[n].resolve();
+    }
+    const r = await target;
+    assert.deepEqual([r.status, r.stdout], [0, '/tmp\n/tmp\n/tmp\n'], r.stderr);
+  } finally {
+    setTestSyscallHook(undefined);
+    for (const resume of resumes) resume.resolve();
+  }
+});
+
+test('an ordinary user can run an execute-only image without exposing its exe to a matching peer', {
+  timeout: 60000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await kernel.users.add({ name: 'cone' });
+  const path = '/node_modules/imagecheck/target.mjs';
+  const commands = {
+    target: { abi: 'js', module: 'target.mjs' },
+    peer: { abi: 'js', module: 'peer.mjs' },
+  };
+  await kernel.writeFile(
+    '/node_modules/imagecheck/package.json',
+    JSON.stringify({ slicc: { commands } })
+  );
+  await kernel.writeFile(
+    path,
+    `export default async function(ctx){const own=ctx.sync.fs.readlink('/proc/self/exe');ctx.sync.cred();await ctx.write(1,own);}`
+  );
+  await kernel.writeFile(
+    '/node_modules/imagecheck/peer.mjs',
+    `export default async function(ctx){try{await ctx.write(1,ctx.sync.fs.readlink(ctx.argv[1]));}catch(e){await ctx.write(1,e.code);}}`
+  );
+  for (const mode of [0o111, 0o555]) {
+    await kernel.chmod(path, mode);
+    let pid;
+    const entered = Promise.withResolvers(),
+      release = Promise.withResolvers();
+    setTestSyscallHook(async (c) => {
+      if (c.op === 'proc-cred' && c.pid === pid) {
+        entered.resolve();
+        await release.promise;
+      }
+    });
+    const target = kernel.run(['target'], {
+      cwd: '/tmp',
+      user: 'cone',
+      onStarted: (p) => {
+        pid = p;
+      },
+    });
+    try {
+      assert.equal(
+        await Promise.race([entered.promise.then(() => true), target.then(() => false)]),
+        true
+      );
+      const peer = await kernel.run(['peer', `/proc/${pid}/exe`], { cwd: '/tmp', user: 'cone' });
+      assert.deepEqual(
+        [peer.status, peer.stdout],
+        [0, mode === 0o111 ? 'EACCES' : path],
+        peer.stderr
+      );
+    } finally {
+      release.resolve();
+      setTestSyscallHook(undefined);
+    }
+    const r = await target;
+    assert.deepEqual([r.status, r.stdout], [0, path], r.stderr);
+  }
 });
 
 test('a WASI program can stat, open and read /proc/self/exe as the program file, while lstat and readlink show the link (#1273)', {

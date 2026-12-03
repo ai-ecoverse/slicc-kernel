@@ -1,3 +1,4 @@
+import type { HeldCwd } from '../kernel/held-cwd.ts';
 import { wasiErrno } from '../process/wasi-errno.ts';
 import {
   finalDots,
@@ -24,6 +25,7 @@ export interface EmscriptenFsForHook extends LiveMountFsApi {
   sliccFchdir?(fd: number): void;
   sliccHeldCwd?(): string;
   sliccCwdGone?(): boolean;
+  sliccCwdParent?(): { root: string; id: string };
   sliccCwdOperand?(path: string): string;
   chown?(path: string | object, uid: number, gid: number, dontFollow?: boolean): void;
 }
@@ -38,6 +40,7 @@ export interface EmscriptenVfsHandle {
 export interface EmscriptenVfsHookDeps {
   bridge: SyncFsPosixBridge;
   cwd: string;
+  held?: Pick<HeldCwd, 'alive' | 'path'> | undefined;
   warn: (message: string) => void;
   cred?: LiveCred;
 }
@@ -143,14 +146,17 @@ export function mountVfsIntoEmscripten(
   linuxRmdir(Fs);
   finalDots(Fs);
   if (deps.cred) Fs.sliccCred = deps.cred;
-  const previous = Fs.ignorePermissions;
-  try {
-    if (!bridge.owners) Fs.ignorePermissions = true;
-    (Fs.sliccChdirAt ?? Fs.chdir).call(Fs, deps.cwd);
-  } catch (err) {
-    warn(`cannot chdir to ${deps.cwd}: errno ${(err as { errno?: unknown }).errno}`);
-  } finally {
-    Fs.ignorePermissions = previous;
+  if (!deps.held || deps.held.alive()) {
+    const cwd = deps.held?.path ?? deps.cwd;
+    const previous = Fs.ignorePermissions;
+    try {
+      if (!bridge.owners) Fs.ignorePermissions = true;
+      (Fs.sliccChdirAt ?? Fs.chdir).call(Fs, cwd);
+    } catch (err) {
+      warn(`cannot chdir to ${cwd}: errno ${(err as { errno?: unknown }).errno}`);
+    } finally {
+      Fs.ignorePermissions = previous;
+    }
   }
   return {
     mounted,

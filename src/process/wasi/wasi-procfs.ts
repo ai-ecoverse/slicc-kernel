@@ -144,7 +144,7 @@ export class ProcTree {
     const info = this.info(pid);
     return [
       ...PID_NAMES,
-      ...(info?.exe === undefined ? [] : ['exe']),
+      ...(info?.exe === undefined && !info?.exeDenied ? [] : ['exe']),
       ...(info?.cwd ? ['cwd'] : []),
       ...(info?.root ? ['root'] : []),
       ...(fd ? ['fd'] : []),
@@ -184,6 +184,7 @@ export class ProcTree {
 
   private exe(pid: number): Node | undefined {
     const info = this.info(pid);
+    if (info?.exeDenied) return { kind: 'link', target: '/', denied: true };
     if (info?.exe === undefined) return undefined;
     const denied = !mayTrace(this.ownInfo(), info);
     const id = info.exeId === undefined ? {} : { id: info.exeId };
@@ -231,6 +232,7 @@ export class ProcTree {
   private find(path: string, follow: boolean): Node {
     const node = this.node(this.parts(path, follow));
     if (!node) throw syncError('ENOENT', path);
+    if (follow && node.kind === 'link' && node.denied) throw syncError('EACCES', path);
     return node;
   }
 

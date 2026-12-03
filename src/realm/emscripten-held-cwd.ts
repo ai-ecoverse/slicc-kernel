@@ -52,7 +52,7 @@ export function holdingCwd(
     else chdir.call(Fs, renamed);
     return cwd.call(Fs);
   };
-  Fs.sliccHeldCwd = () => (held.alive() ? current() : cwd.call(Fs));
+  Fs.sliccHeldCwd = () => (held.alive() ? current() : (held.path ?? cwd.call(Fs)));
   Fs.sliccCwdGone = () => !held.alive();
   Fs.sliccCwdOperand = (path) => {
     if (path.startsWith('/') || held.alive()) return path;

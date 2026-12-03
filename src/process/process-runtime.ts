@@ -12,7 +12,7 @@ import {
 } from '../kernel/protocol.ts';
 import { SIG } from '../kernel/signals.ts';
 import type { Termios } from '../kernel/tty.ts';
-import { type HeldCwdFs, holdingCwd } from '../realm/emscripten-held-cwd.ts';
+import { holdingCwd } from '../realm/emscripten-held-cwd.ts';
 import { mountVfsIntoEmscripten } from '../realm/emscripten-vfs-hook.ts';
 import { directoryAliases } from '../realm/live-directory.ts';
 import { type LiveFsNode, liveNodePath } from '../realm/live-vfs-fs.ts';
@@ -797,26 +797,40 @@ function removedCwdStat(imports: WebAssembly.Imports, module: object, deps: Wrap
   );
 }
 
-function heldIn(fs: unknown, init: WasmProcessInitMsg, transport: SyncSabTransport): void {
-  if (!init.held) return;
-  const ask = (req: { op: 'cwd-check' } | { op: 'cwd-chdir'; path: string; fd?: number }) => {
+function mountProcessVfs(
+  Fs: ProcessFs,
+  init: WasmProcessInitMsg,
+  transport: SyncSabTransport,
+  warn: (message: string) => void
+) {
+  const ask = (req: { op: 'cwd-check' } | { op: 'cwd-chdir'; path: string }) => {
     const r = transport.call(req, Number.POSITIVE_INFINITY, req.op);
     return r.ok && r.kind === 'json' ? r.json : {};
   };
   const check = () => ask({ op: 'cwd-check' }) as CwdAnswer;
-  const Fs = fs as ProcessFs & HeldCwdFs;
+  const state = init.held;
+  const held = state && new HeldCwd(state.sab, state.slot, check, { ...state, path: init.cwd });
+  const vfs = mountVfsIntoEmscripten(Fs, {
+    bridge: createSyncFsSabBridge(transport, bridgeFlags(init)),
+    cwd: init.cwd,
+    held,
+    warn,
+    cred: init.owners ? init.cred : undefined,
+  });
+  if (!held) return vfs;
   Fs.sliccCwdParent = () => {
     const reply = transport.call({ op: 'cwd-parent' }, Number.POSITIVE_INFINITY, 'cwd-parent');
     if (!reply.ok || reply.kind !== 'json' || !reply.json)
       throw new Fs.ErrnoError(wasiErrno(reply.ok ? 'ENOENT' : reply.errno));
     return reply.json as { root: string; id: string };
   };
-  holdingCwd(Fs, new HeldCwd(init.held.sab, init.held.slot, check, init.held), (path, fd) => {
+  holdingCwd(Fs, held, (path, fd) => {
     if (fd === undefined) return ask({ op: 'cwd-chdir', path }) as HeldCwdReply;
     const reply = transport.call({ op: 'cwd-chdir', fd, path }, Infinity, 'fchdir');
     if (!reply.ok) throw new Fs.ErrnoError(wasiErrno(reply.errno));
     return reply.kind === 'json' ? (reply.json as HeldCwdReply) : {};
   });
+  return vfs;
 }
 
 function bridgeFlags(init: WasmProcessInitMsg): {
@@ -964,13 +978,7 @@ export async function runWasmProcess(
   const running = module as unknown as RunningModule;
   if (!hasStreams(running)) return runStdioOnly(running, init);
   ownDirs(running.FS, init.owners === true, sys, transport, id.pid);
-  const vfs = mountVfsIntoEmscripten(running.FS, {
-    bridge: createSyncFsSabBridge(transport, bridgeFlags(init)),
-    cwd: init.cwd,
-    warn: deps.warn ?? say(2),
-    cred: init.owners ? init.cred : undefined,
-  });
-  heldIn(running.FS, init, transport);
+  const vfs = mountProcessVfs(running.FS, init, transport, deps.warn ?? say(2));
   early = () => signals.quiet(() => vfs.flushDirty());
   closeDropsLocks(running.FS, sys);
   const sigpipe = (): boolean => running.sliccSigpipe?.() === 1 || sigpipeSpared(gated);

@@ -2112,8 +2112,8 @@ interface ChdirFs extends AccessFs {
 }
 
 function kernelChdir(Fs: ChdirFs): void {
-  const { chdir, lookupPath, ErrnoError } = Fs;
-  if (!chdir || !lookupPath || !ErrnoError) return;
+  const { chdir, ErrnoError } = Fs;
+  if (!chdir || !Fs.lookupPath || !ErrnoError) return;
   Fs.sliccChdirAt = chdir;
   Fs.chdir = (path: string) => {
     const { node } = Fs.lookupPath!(path, { follow: true });

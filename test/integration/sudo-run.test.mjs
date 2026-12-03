@@ -23,7 +23,7 @@ async function install(kernel, name) {
   }
 }
 
-async function boot(t) {
+async function boot(t, reply = () => 'deny') {
   const asked = [];
   const logged = [];
   const warn = console.warn;
@@ -32,7 +32,7 @@ async function boot(t) {
     users: 'enforce',
     approve: (req) => {
       asked.push(req);
-      return 'deny';
+      return reply(req);
     },
   });
   t.after(() => {
@@ -59,7 +59,7 @@ async function boot(t) {
   t.after(() => client.close());
   const made = await cone(`mkdir -p ${OUT}`);
   assert.equal(made.status, 0, made.stderr);
-  return { kernel, root, cone, ask, client, logged };
+  return { kernel, root, cone, ask, asked, client, logged };
 }
 
 async function refused(run, code, message) {
@@ -104,6 +104,15 @@ test('a request that went unanswered runs later as root, detached, with its outp
   assert.deepEqual([first.argv, first.uid, first.ppid], [['bash', '-c', req.argv[2]], 0, 1]);
   assert.ok(events.some((e) => e.type === 'exec' && e.argv[0] === 'id' && e.uid === 0));
   assert.ok(events.some((e) => e.type === 'exit' && e.pid === run.pid && e.status === 0));
+});
+
+test('replay validates the UTF-8 argument boundary before account lookup', async (t) => {
+  const { kernel, ask } = await boot(t);
+  const req = await ask('sudo true');
+  const replay = (last) => kernel.sudoRun({ ...req, user: 'no-such-user', argv: ['true', last] });
+  const exact = 'é'.repeat((1024 * 1024 - 6) / 2);
+  await assert.rejects(replay(exact), { code: 'ENOENT' });
+  await assert.rejects(replay(exact + 'x'), { code: 'EINVAL' });
 });
 
 test('the run carries the request’s tags and the caller’s, leads a session of its own, and outlives the client that started it', async (t) => {
@@ -230,6 +239,45 @@ test('a command that now resolves elsewhere or changed, a directory that moved o
   assert.equal(reading.rootOnly['/srv/data/f'], true);
   await root('chown cone /srv/data');
   await refused(client.sudoRun(reading), 'EPERM', 'sudo: /srv/data/f is no longer root-only');
+});
+
+test('long command words have bounded changed, replay and not-found diagnostics', async (t) => {
+  let approve = () => 'deny';
+  const { kernel, client, asked } = await boot(t, () => approve());
+  const as = { cwd: '/home/cone', user: 'cone' };
+  const word = './' + Array(6).fill("'".repeat(185)).join('/') + '/cmd';
+  await kernel.writeFile('/etc/sudoers.d/self', 'cone (cone) Cmnd *\n', { mode: 0o440 });
+  const path = as.cwd + '/' + word.slice(2);
+  const pkg = '/node_modules/asklong';
+  await kernel.writeFile(
+    pkg + '/package.json',
+    JSON.stringify({ slicc: { commands: { asklong: { abi: 'js', module: 'go.mjs' } } } })
+  );
+  await kernel.writeFile(
+    pkg + '/go.mjs',
+    'export default async ctx => { const req=await ctx.sudo(["-u","cone",ctx.argv[1],"marker"]); await ctx.write(1,req.error); }'
+  );
+  const bounded = (text, reason) => {
+    assert.ok(Buffer.byteLength(text) <= 4096);
+    assert.ok(text.includes('… [sha256=' + sha(JSON.stringify([word, 'marker'])) + ']'));
+    assert.ok(text.endsWith(reason));
+  };
+  bounded((await kernel.run(['asklong', word], as)).stdout, ': command not found');
+  await kernel.writeFile(path, '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+  const saved = await kernel.run(['asklong', word], as);
+  assert.equal(saved.stdout, 'sudo: approval denied');
+  const req = asked.at(-1);
+  await kernel.writeFile(path, '#!/bin/bash\nexit 1\n');
+  await assert.rejects(client.sudoRun(req), (err) => {
+    assert.equal(err.code, 'EPERM');
+    bounded(err.message, ' changed since it was requested');
+    return true;
+  });
+  approve = async () => {
+    await kernel.writeFile(path, '#!/bin/bash\nexit 2\n');
+    return { answer: 'once', timestamp: true };
+  };
+  bounded((await kernel.run(['asklong', word], as)).stdout, ' changed since it was approved');
 });
 
 test('a replay that omits a required digest is refused and names the missing fields', async (t) => {

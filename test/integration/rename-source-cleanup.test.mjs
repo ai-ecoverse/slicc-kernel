@@ -27,8 +27,8 @@ async function setup(t, channel, existing, options, copyKept = false) {
   let denied = true,
     calls = 0;
   t.mock.method(root, 'removeEntry', async (name, options) => {
+    if (name === 'old') calls++;
     if (denied && name === 'old') {
-      calls++;
       if (options?.recursive && calls === 1) await old.removeEntry('log');
       throw new DOMException('cleanup paused', 'NotAllowedError');
     }
@@ -204,7 +204,7 @@ test('a held cleanup lock bounds the conflicting call and does not queue duplica
 test('metadata I/O failures during a conflicting retry leave the name busy and do not hide unrelated errors', async (t) => {
   let clock = 1000;
   t.mock.method(performance, 'now', () => clock);
-  const { fs, meta, allow } = await setup(t);
+  const { fs, meta, root, allow } = await setup(t);
   await fs.rename('/old', '/new');
   allow();
   const fail = () => {
@@ -224,6 +224,12 @@ test('metadata I/O failures during a conflicting retry leave the name busy and d
   assert.equal(count, 2);
   await assert.rejects(fs.readFile('/new/keep'), { code: 'EIO' });
   mock.mock.restore();
+  const dest = await root.getDirectoryHandle('new');
+  const file = await dest.getFileHandle('keep');
+  const io = t.mock.method(file, 'getFile', fail);
+  await assert.rejects(fs.readFile('/new/keep'), { code: 'EIO' });
+  assert.ok(io.mock.callCount() > 0);
+  io.mock.restore();
   clock += 1001;
   const stale = t.mock.method(meta, 'fresh', fail);
   await assert.rejects(fs.mkdir('/old'), { code: 'EBUSY' });
@@ -285,7 +291,7 @@ test('a peer rename waits for an overlapping operation paused in cleanup admissi
 for (const change of ['replaced', 'modified'])
   test('in-session cleanup on a shared root preserves a ' + change + ' source', async (t) => {
     const channel = crypto.randomUUID();
-    const { fs, meta, root, allow } = await setup(t, channel, false, undefined, true);
+    const { fs, meta, root, allow, attempts } = await setup(t, channel, false, undefined, true);
     const peer = new OpfsFs(root, meta, channel);
     assert.ok(await peer.peers().joined());
     assert.ok(await fs.peers().joined());
@@ -301,7 +307,15 @@ for (const change of ['replaced', 'modified'])
     await w.write(bytes);
     await w.close();
     if (change === 'replaced') file.lastModified = original.lastModified;
+    const clean = peer.cleanSource.bind(peer);
+    let retryRemovals = 0;
+    t.mock.method(peer, 'cleanSource', async (intent, source, id, signal) => {
+      const before = attempts();
+      await clean(intent, source, id, signal);
+      if (signal) retryRemovals += attempts() - before;
+    });
     await assert.rejects(peer.mkdir('/old'), { code: 'EBUSY' });
+    assert.ok(retryRemovals > 0);
     assert.equal(await (await file.getFile()).text(), bytes);
     assert.equal(await fs.readFile('/new/keep'), 'second');
     assert.equal((await meta.under('/.slicc-renames')).length, 1);
@@ -396,7 +410,10 @@ test('the manifest committed with metadata does not include later arrivals or re
   await assert.rejects(old.getFileHandle('log'), { name: 'NotFoundError' });
   const [pending] = await meta.under('/.slicc-renames');
   assert.equal(typeof pending.rename.sourceCleanup, 'number');
-  assert.deepEqual(pending.rename.copiedEntries.map((e) => e.path).sort(), ['', '/keep', '/log']);
+  assert.equal(pending.rename.copiedEntries, undefined);
+  const [oldMark] = await meta.get(['/old']);
+  assert.equal(oldMark.copyCommit.intent, pending.path);
+  assert.deepEqual(oldMark.copyCommit.entries.map((e) => e.path).sort(), ['', '/keep', '/log']);
   assert.equal(await again.readFile('/new/keep'), 'second');
 });
 
