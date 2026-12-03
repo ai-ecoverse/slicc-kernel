@@ -631,6 +631,10 @@ export class WasiHost {
     return table;
   }
 
+  execFromDescriptor(fd: number, tail: string): string {
+    return this.refPath(this.aliasDir(fd)).replace(/\/$/, '') + tail;
+  }
+
   private descendAlias(
     path: string,
     suffix: string,
