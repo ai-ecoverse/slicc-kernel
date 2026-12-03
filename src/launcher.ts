@@ -103,7 +103,7 @@ type EmbedderSession = { client: number; uid: number };
 const NO_SESSION: EmbedderSession = { client: -1, uid: -1 };
 
 import type { CpuTimes } from './kernel/cpu-clock.ts';
-import { type Cred, copyCred, maySee, maySignal, ROOT } from './kernel/cred.ts';
+import { type Cred, copyCred, maySee, maySignal, ROOT, sameCred } from './kernel/cred.ts';
 import { argvDigest, type Booked, TICKET_ENV } from './kernel/exec-ticket.ts';
 import {
   bytesSource,
@@ -2469,6 +2469,19 @@ export class Launcher {
     return { file: joinName(dir, path.slice(slash + 1)), parentHops: walked.hops };
   }
 
+  private procViewer(
+    pid: number | undefined,
+    guard: Readonly<Cred> | undefined,
+    initial: ProcessInfo | undefined
+  ): Readonly<Cred> {
+    if (initial?.cred) return initial.cred;
+    if (pid === undefined) return guard ?? ROOT;
+    const caller = this.creds.get(pid)?.cred();
+    if (!caller || (guard && !sameCred(caller, guard)))
+      throw fsError('EACCES', 'proc planner credentials');
+    return caller;
+  }
+
   private async execDirectory(
     dir: string,
     g: Guard | undefined,
@@ -2479,6 +2492,7 @@ export class Launcher {
     const shown = pid === undefined ? undefined : this.jobs.shown(pid);
     let sys: SysTree | undefined;
     let proc: ProcTree | undefined;
+    let pinned = g?.cred;
     let binfmts: BinfmtLine[] = [];
     await execDirLink(this.fs, '/', g);
     const visit = async (part: string) => {
@@ -2494,8 +2508,9 @@ export class Launcher {
       if (budget) budget.proc = true;
       const planning = rootWalk?.initial?.();
       const self = planning?.pid ?? shown;
+      const viewer = this.procViewer(pid, pinned, planning);
+      pinned = viewer;
       if (self && part === `/proc/${self}/fd`) return undefined;
-      const viewer = planning?.cred ?? g?.cred ?? this.credOf(pid ?? 0);
       if (part.startsWith('/proc/sys/fs/binfmt_misc/')) binfmts = await this.binfmtLines(viewer);
       proc ??= new ProcTree(
         {
