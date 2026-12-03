@@ -2171,10 +2171,11 @@ export class OpfsFs implements KernelFs {
     kind: Handle['kind'],
     exclusive: boolean,
     checked: boolean,
-    finish: (at: string, handle: Handle, ino?: number) => Promise<void>
+    commit: (at: string, handle: Handle, ino?: number) => Promise<() => void>
   ): Promise<void> {
     const claimed = exclusive ? await this.claimNew(dir, name, kind, path, checked) : undefined;
     let at = path;
+    let publish: () => void;
     try {
       if (claimed) at = await this.claimedLocation(dir, name, claimed, path);
       const ino = await this.prepareCreation(at, exclusive);
@@ -2185,7 +2186,7 @@ export class OpfsFs implements KernelFs {
             ? dir.getFileHandle(name, { create: true })
             : dir.getDirectoryHandle(name, { create: true })
         ));
-      await finish(at, handle, ino);
+      publish = await commit(at, handle, ino);
     } catch (error) {
       if (claimed) {
         const parent = dir as FileSystemDirectoryHandle & {
@@ -2198,6 +2199,7 @@ export class OpfsFs implements KernelFs {
       }
       throw error;
     }
+    return publish();
   }
 
   private createDirectory(
@@ -2231,12 +2233,11 @@ export class OpfsFs implements KernelFs {
                   : entry,
             },
           ]);
-          this.notifyDirectories([parent, path]);
-        } else {
-          if (fields)
-            await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
-          this.touchCreated(stamp, parentOf(path), path, ino);
+          return () => this.notifyDirectories([parent, path]);
         }
+        if (fields)
+          await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
+        return () => this.touchCreated(stamp, parentOf(path), path, ino);
       }
     );
   }
@@ -2334,7 +2335,7 @@ export class OpfsFs implements KernelFs {
         const stamp = directoryStamp();
         void this.remember(made, handle, true);
         await this.stampNew(made, owner, false);
-        this.touchCreated(stamp, parentOf(made), made, ino);
+        return () => this.touchCreated(stamp, parentOf(made), made, ino);
       })
     );
   }

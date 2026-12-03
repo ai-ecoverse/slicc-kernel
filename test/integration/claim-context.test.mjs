@@ -62,6 +62,27 @@ for (const backend of ['memory', 'SQLite'])
       assert.equal(await kept.getUniqueId(), await replacement.getUniqueId());
       assert.deepEqual(await meta.get(['/p/k', '/moved/k']), [undefined, undefined]);
     });
+    for (const batched of kind === 'directory' ? [false, true] : [false])
+      test(`${backend} keeps a committed ${kind} on a notification error (batched owner: ${batched})`, async (t) => {
+        const { fs, root, meta } = setup(t, backend);
+        fs.trackOwners();
+        await fs.mkdir('/p');
+        await fs.flushing.dir;
+        if (batched) await meta.update('/p', (e) => ({ ...e, path: '/p', ino: 728 }));
+        const parent = await root.getDirectoryHandle('p'),
+          discard = t.mock.method(Object.getPrototypeOf(parent), 'discardEmptyClaim');
+        const error = Object.assign(new Error('notification unavailable'), { code: 'EIO' });
+        const notify = t.mock.method(fs, batched ? 'notifyDirectories' : 'touchCreated', () => {
+          throw error;
+        });
+        await assert.rejects(createClaim(fs, kind), (e) => e === error);
+        assert.equal(notify.mock.callCount(), 1);
+        assert.equal(discard.mock.callCount(), 0);
+        assert.deepEqual(await Array.fromAsync(parent.keys()), ['k']);
+        const [saved] = await meta.get(['/p/k']);
+        assert.deepEqual([saved.uid, saved.gid, saved.mode], [17, 23, 0o700]);
+      });
+
     for (const step of ['identity', 'owner'])
       test(`${backend} releases the exclusive ${kind} name when its ${step} update runs out of space`, async (t) => {
         const { fs, meta, root } = setup(t, backend);
