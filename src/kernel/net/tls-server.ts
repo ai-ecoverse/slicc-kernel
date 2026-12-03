@@ -203,6 +203,21 @@ export async function listenSecure(
   socket.serving = server;
 }
 
+export type TlsListening =
+  | { tls: false }
+  | { tls: true; select: boolean; backlog: number; timeoutMs: number };
+
+export function tlsListening(socket: KernelSocket): TlsListening {
+  const server = socket.serving as Server | undefined;
+  if (!server) return { tls: false };
+  return {
+    tls: true,
+    select: (server.flags & TLS_SERVER_SELECT) !== 0,
+    backlog: socket.listenBacklog,
+    timeoutMs: server.timeoutMs,
+  };
+}
+
 function servedOf(info: TlsServerInfo): ServedSession {
   return {
     path: 'kernel',

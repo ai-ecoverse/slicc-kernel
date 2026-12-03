@@ -19,6 +19,7 @@ const PACKAGE = JSON.stringify({
       tlsone: { abi: 'js', module: 'bin/tlsone.mjs' },
       tlsparity: { abi: 'js', module: 'bin/tlsparity.mjs' },
       tlsselect: { abi: 'js', module: 'bin/tlsselect.mjs' },
+      tlsadopt: { abi: 'js', module: 'bin/tlsadopt.mjs' },
     },
   },
 });
@@ -333,6 +334,80 @@ export default async function main(ctx) {
   await ctx.fs.writeFile('/tmp/child-done', '');
   await kid.wait();
   ctx.write(1, JSON.stringify(out) + '\\n');
+  return 0;
+}
+`;
+
+const ADOPT = `${SHARED}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function record(c) {
+  const r = c.readable.getReader();
+  await Promise.race([r.read(), sleep(2000)]).catch(() => undefined);
+  r.releaseLock();
+  const w = c.writable.getWriter();
+  await w.write(enc.encode('served')).catch(() => undefined);
+  await w.close().catch(() => undefined);
+  const peer = c.tls?.peerCertificates?.[0];
+  return { tls: Boolean(c.tls), authorized: c.tls?.authorized ?? null, peer: peer ? b64(peer) : null };
+}
+async function serveOne(l) {
+  return [await record(await l.accept())];
+}
+function dial(ctx, port, o, how) {
+  return Promise.race([attempt(ctx, port, o, how), sleep(5000).then(() => 'silent')]);
+}
+async function attempt(ctx, port, o, how) {
+  const tls =
+    how === 'plain'
+      ? undefined
+      : { servername: 'localhost', ca: o.own.cert, ...(how === 'cert' ? { cert: o.client.cert, key: o.client.key } : {}) };
+  try {
+    const c = await ctx.net.connect({ host: 'localhost', port, ...(tls ? { tls } : {}) });
+    const w = c.writable.getWriter();
+    await w.write(enc.encode(how === 'plain' ? 'GET / HTTP/1.1\\r\\nhost: localhost\\r\\n\\r\\n' : 'x'));
+    const text = await drain(c.readable);
+    await c.close().catch(() => undefined);
+    return text === '' || text.charCodeAt(0) === 0x15 ? 'closed' : text;
+  } catch {
+    return 'refused';
+  }
+}
+const code = (p) => p.then(() => 'ok', (e) => e.code);
+async function child(ctx, o) {
+  const out = {};
+  const pick = (offer) => {
+    out.offered = offer.servername;
+    return {};
+  };
+  if (o.select) out.bare = await code(ctx.net.adopt(3));
+  else out.wrongSelect = await code(ctx.net.adopt(3, { tls: { select: pick } }));
+  const l = await ctx.net.adopt(3, o.select ? { tls: { select: pick } } : undefined);
+  out.served = await serveOne(l);
+  ctx.write(1, JSON.stringify({ child: out }) + '\\n');
+  return 0;
+}
+export default async function main(ctx) {
+  const o = JSON.parse(ctx.argv[1]);
+  if (o.child) return child(ctx, o);
+  const tls = { cert: o.own.cert, key: o.own.key, ...(o.select ? { select: () => ({}) } : { ca: o.ca, requestCert: true }) };
+  const l = await ctx.net.listen({ tls });
+  const out = {};
+  let done;
+  if (o.mode === 'alias') {
+    out.plainSelect = await code(ctx.net.adopt(l.fd, { tls: { select: () => ({}) } }));
+    const alias = await ctx.net.adopt(l.fd);
+    done = serveOne(alias).then((served) => {
+      out.served = served;
+    });
+  } else {
+    const kid = await ctx.spawn({ argv: ['tlsadopt', JSON.stringify({ ...o, child: true })], fds: { 3: l.fd } });
+    done = kid.wait();
+  }
+  out.dials = {};
+  for (const how of o.select ? ['plain', 'cert'] : ['none', 'plain', 'cert']) out.dials[how] = await dial(ctx, l.port, o, how);
+  await done;
+  await l.close();
+  ctx.write(1, JSON.stringify({ parent: out }) + '\\n');
   return 0;
 }
 `;
@@ -702,3 +777,67 @@ test(
     assert.equal(server.length, 2);
   }
 );
+
+test("net.adopt of a TLS listener keeps its TLS, its ca and requestCert, whether a spawned child inherits it or the process adopts its own descriptor: a client with a verified certificate is served and no plaintext or certless client gets through; one that selects per connection needs adopt's tls.select (#2325)", {
+  timeout: 120_000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasm-tls-engine');
+  await kernel.writeFile('/node_modules/tlsd/package.json', PACKAGE);
+  await kernel.writeFile('/node_modules/tlsd/bin/tlsadopt.mjs', ADOPT);
+  const own = selfSigned('localhost');
+  const ca = makeCa('adopt CA');
+  const client = ca.rsaClient('client.test');
+  const run = async (o) => {
+    const r = await kernel.run(['tlsadopt', JSON.stringify({ own, ca: ca.pem, client, ...o })], {
+      cwd: '/',
+    });
+    assert.equal(r.stderr, '');
+    return Object.assign(
+      {},
+      ...r.stdout
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line))
+    );
+  };
+  const verified = [{ tls: true, authorized: true, peer: client.der.toString('base64') }];
+  const inherited = await run({ mode: 'inherit' });
+  assert.deepEqual(inherited.child.served, verified, JSON.stringify(inherited));
+  assert.deepEqual(
+    inherited.child,
+    { wrongSelect: 'EINVAL', served: verified },
+    JSON.stringify(inherited)
+  );
+  assert.deepEqual(
+    inherited.parent.dials,
+    { none: 'refused', plain: 'closed', cert: 'served' },
+    JSON.stringify(inherited)
+  );
+  const alias = await run({ mode: 'alias' });
+  assert.deepEqual(
+    alias.parent,
+    {
+      plainSelect: 'EINVAL',
+      served: verified,
+      dials: { none: 'refused', plain: 'closed', cert: 'served' },
+    },
+    JSON.stringify(alias)
+  );
+  const selecting = await run({ mode: 'inherit', select: true });
+  assert.deepEqual(
+    selecting.child,
+    {
+      bare: 'EINVAL',
+      offered: 'localhost',
+      served: [{ tls: true, authorized: false, peer: null }],
+    },
+    JSON.stringify(selecting)
+  );
+  assert.deepEqual(
+    selecting.parent.dials,
+    { plain: 'closed', cert: 'served' },
+    JSON.stringify(selecting)
+  );
+});

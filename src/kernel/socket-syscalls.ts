@@ -4,7 +4,13 @@ import { receiveRights, sendRights } from './fd-rights.ts';
 import { type FdTable, KernelError, OpenFile, pollFile } from './fd-table.ts';
 import { encodeReceived } from './net/datagram-wire.ts';
 import { isLoopbackHost } from './net/proxy-service.ts';
-import { contextSecure, listenSecure, selectSecure, serveSecure } from './net/tls-server.ts';
+import {
+  contextSecure,
+  listenSecure,
+  selectSecure,
+  serveSecure,
+  tlsListening,
+} from './net/tls-server.ts';
 import {
   type ClientCertRequest,
   connectSecure,
@@ -135,6 +141,7 @@ export type SocketSyscall =
     }
   | { op: 'sock-tls-context'; cert?: ClientCertRequest }
   | { op: 'sock-tls-select'; fd: number; context?: number; alpn?: string; refuse?: number }
+  | { op: 'sock-tls-listening'; fd: number }
   | {
       op: 'sock-recvfrom';
       fd: number;
@@ -165,6 +172,7 @@ export const SOCKET_OPS: readonly SocketSyscall['op'][] = [
   'sock-tls-listen',
   'sock-tls-context',
   'sock-tls-select',
+  'sock-tls-listening',
 ];
 export interface SocketProcess {
   fds: FdTable;
@@ -288,6 +296,8 @@ export async function socketSyscall(
     case 'sock-tls-listen':
       await listenSecure(proc, socketAt(fds, req.fd), req);
       return ok({});
+    case 'sock-tls-listening':
+      return ok(tlsListening(socketAt(fds, req.fd)));
     default:
       return datagram(req, proc);
   }

@@ -135,7 +135,11 @@ export interface JsNet {
   secure(conn: JsConnection, tls: JsTlsOptions): Promise<JsConnection>;
   tlsContext(options: JsTlsContextOptions): Promise<JsTlsContext>;
   resolve(name: string, options?: JsResolveOptions): Promise<string[]>;
-  adopt(fd: number): Promise<JsConnection | JsListener>;
+  adopt(fd: number, options?: JsAdoptOptions): Promise<JsConnection | JsListener>;
+}
+
+export interface JsAdoptOptions {
+  tls?: { select?: JsTlsSelect };
 }
 
 interface WireSession {
@@ -628,16 +632,44 @@ const inetAt = (options: JsListenOptions): InetAddr => ({
   port: port(options.port ?? 0),
 });
 
+type TlsListening =
+  | { tls: false }
+  | { tls: true; select: boolean; backlog: number; timeoutMs: number };
+
+function adoptedTls(listening: TlsListening, options: JsAdoptOptions): JsTlsOptions | undefined {
+  const select = options.tls?.select;
+  if (!listening.tls || !listening.select) {
+    if (select)
+      throw new JsCallError(
+        'EINVAL',
+        'adopt',
+        "ERR_INVALID_ARG_VALUE: tls.select on a listener that doesn't choose per connection"
+      );
+    return listening.tls ? { handshakeTimeout: listening.timeoutMs } : undefined;
+  }
+  if (!select)
+    throw new JsCallError(
+      'EINVAL',
+      'adopt',
+      'ERR_INVALID_ARG_VALUE: this tls listener chooses per connection: adopt it with tls.select'
+    );
+  return { select, handshakeTimeout: listening.timeoutMs };
+}
+
 function adoptOf(
   kernel: JsKernel,
   connection: (fd: number) => Promise<JsConnection>,
-  listening: (fd: number, at: JsAddress) => JsListener,
+  listening: (fd: number, at: JsAddress, handshakes?: number, tls?: JsTlsOptions) => JsListener,
   name: (fd: number, peer: boolean) => Promise<JsAddress>
-): (fd: number) => Promise<JsConnection | JsListener> {
-  return async (fd) => {
+): (fd: number, options?: JsAdoptOptions) => Promise<JsConnection | JsListener> {
+  return async (fd, options = {}) => {
     const req = { op: 'sock-getopt' as const, fd, level: SOL_SOCKET, name: SO_ACCEPTCONN };
     if ((await kernel.json(req)) !== 1) return connection(fd);
-    return listening(fd, await name(fd, false));
+    const secured = (await kernel.json({ op: 'sock-tls-listening', fd })) as TlsListening;
+    const tls = adoptedTls(secured, options);
+    const at = await name(fd, false);
+    if (!tls || !secured.tls) return listening(fd, at);
+    return listening(fd, at, Math.max(1, Math.min(secured.backlog, HANDSHAKES_MAX)), tls);
   };
 }
 

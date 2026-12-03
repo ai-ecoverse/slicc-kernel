@@ -138,6 +138,9 @@ export class KernelSocket implements KernelFile {
   private writeShut = false;
   private readonly queue: KernelSocket[] = [];
   private backlog = 0;
+  get listenBacklog(): number {
+    return this.backlog;
+  }
   private boundAt: SockAddr | undefined;
   named: SocketName | undefined;
   private readonly changes = new Changes();
