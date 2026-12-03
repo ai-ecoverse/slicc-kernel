@@ -2972,8 +2972,8 @@ export class OpfsFs implements KernelFs {
         if (!(await this.meta.moveIfVacant?.(from, to, carry, mark, guard))) return false;
       } else await this.meta.move(from, to, carry, mark);
     }
-    if (!emptyBackup) await this.releaseSource(intent, from, to, mark.ino as number, lock);
     this.movePending(from, to);
+    if (!emptyBackup) await this.releaseSource(intent, from, to, mark.ino as number, lock);
     await this.restamp(to, copies);
     this.changed(from, to);
     this.touch(directoryStamp(), parentOf(from), parentOf(to));

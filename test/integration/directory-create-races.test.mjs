@@ -275,6 +275,45 @@ test('an observed peer rename carries the writer’s outstanding directory updat
   assert.equal((await visible.fresh(['/p']))[0]?.mtimeMs, undefined);
 });
 
+test('a private copy commits pending directory times before releasing its physical source', {
+  timeout: 10000,
+}, async (t) => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const { fs, root, meta, gate } = await setup(t, (c) => c.some((i) => i.path === '/gate'));
+  await fs.mkdir('/gate');
+  await gate.entered;
+  const entered = Promise.withResolvers(),
+    resume = Promise.withResolvers();
+  const release = fs.releaseSource.bind(fs);
+  t.mock.method(fs, 'releaseSource', async (...args) => {
+    entered.resolve();
+    await resume.promise;
+    return release(...args);
+  });
+  let moving;
+  try {
+    now = 2000;
+    await fs.writeFile('/p/f', 'new');
+    Object.defineProperty(await root.getDirectoryHandle('p'), 'move', { value: undefined });
+    now = 3000;
+    moving = fs.rename('/p', '/dest');
+    await Promise.race([
+      entered.promise,
+      moving.then(() => assert.fail('private source cleanup not observed')),
+    ]);
+    gate.resume();
+    await fs.flushing.dir;
+    const [left, placed] = await meta.fresh(['/p', '/dest']);
+    assert.equal(left.mtimeMs, undefined);
+    assert.deepEqual([placed.mtimeMs, placed.ctimeMs], [2000, 3000]);
+  } finally {
+    gate.resume();
+    resume.resolve();
+    await moving;
+  }
+});
+
 for (const target of ['parent', 'child']) {
   test(`a held-back directory-time flush cannot overwrite an owned mkdir's ${target} timestamp`, {
     timeout: 10000,
