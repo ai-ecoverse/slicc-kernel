@@ -172,6 +172,186 @@ test('manifest literal defaults pass verbatim while unmarked package paths keep 
   assert.deepEqual(JSON.parse(sudo.stdout), expected);
 });
 
+test('malformed env defaults keep their name and do not use a package or bin fallback', async (t) => {
+  const root = '/opt/catalog';
+  const { kernel, run } = await boot(t, () => 'once', { commands: { append: [root] } });
+  const dir = root + '/env-schema';
+  const cmd = (env) => ({ abi: 'js', module: 'print.mjs', env });
+  const install = (shared, local) =>
+    kernel.writeFile(
+      dir + '/package.json',
+      JSON.stringify({
+        bin: { broken: 'fallback', bincontrol: 'fallback' },
+        slicc: {
+          env: { SHARED: shared },
+          commands: {
+            broken: cmd(local),
+            sibling: cmd({ SHARED: { literal: 'sibling' } }),
+            removed: cmd({ SHARED: null }),
+          },
+        },
+      })
+    );
+  await kernel.writeFile(
+    dir + '/print.mjs',
+    'export default async ctx=>{await ctx.write(1,ctx.env.SHARED ?? "unset")}'
+  );
+  await kernel.writeFile(dir + '/fallback', '#!/usr/bin/true\n', { mode: 0o755 });
+  const reason = {
+    status: 126,
+    stdout: '',
+    stderr: 'broken: ' + dir + ': malformed environment default for SHARED\n',
+  };
+  for (const bad of [
+    { literal: 1 },
+    { literal: null },
+    { literal: 'bad', unexpected: 'extra' },
+    9,
+    [],
+  ]) {
+    await install('package-value', { SHARED: bad });
+    assert.equal((await kernel.run(['bincontrol'], as)).status, 0);
+    assert.deepEqual(await kernel.run(['broken'], as), reason);
+    assert.deepEqual(await run('broken'), reason);
+    assert.equal((await kernel.run(['sibling'], as)).stdout, 'sibling');
+  }
+  await install({ literal: null }, {});
+  assert.deepEqual(await kernel.run(['broken'], as), reason);
+  assert.equal((await kernel.run(['sibling'], as)).stdout, 'sibling');
+  assert.equal((await kernel.run(['removed'], as)).stdout, 'unset');
+});
+
+test('a replacing provider with malformed defaults still claims the command, and warns once per manifest', async (t) => {
+  const { kernel, run } = await boot(t, () => 'once');
+  const warnings = [];
+  t.mock.method(console, 'warn', (w) => warnings.push(w));
+  await kernel.writeFile('/node_modules/base/package.json', manifest('base'));
+  await kernel.writeFile('/node_modules/base/show.mjs', emit);
+  assert.equal((await kernel.run(['pick'], as)).stdout, 'base\n');
+  const dir = '/node_modules/variant';
+  await kernel.writeFile(
+    dir + '/package.json',
+    JSON.stringify({
+      slicc: {
+        replaces: ['base'],
+        commands: {
+          pick: { abi: 'js', module: 'pick', env: { BAD: { literal: 1 } } },
+          another: { abi: 'js', module: 'another', env: { OTHER: { literal: null } } },
+        },
+      },
+    })
+  );
+  for (const name of ['pick', 'another']) await kernel.writeFile(dir + '/' + name, emit);
+  for (const [name, key] of [
+    ['pick', 'BAD'],
+    ['another', 'OTHER'],
+  ]) {
+    const expected = {
+      status: 126,
+      stdout: '',
+      stderr: name + ': ' + dir + ': malformed environment default for ' + key + '\n',
+    };
+    assert.deepEqual(await kernel.run([name], as), expected);
+    assert.deepEqual(await run(name), expected);
+  }
+  assert.equal(warnings.filter((w) => w.includes(dir)).length, 1, warnings.join('\n'));
+});
+
+test('non-object catalog environments and invalid keys at either level refuse the command', async (t) => {
+  const { kernel } = await boot(t, () => 'once');
+  const dir = '/node_modules/bad-map';
+  await kernel.writeFile(
+    dir + '/print',
+    'export default async ctx=>{await ctx.write(1,ctx.env.OK ?? "ran")}'
+  );
+  for (const raw of ['x', [], 5, null, { 'BAD-KEY': 'unprinted-value' }]) {
+    for (const shared of [false, true]) {
+      await kernel.writeFile(
+        dir + '/package.json',
+        JSON.stringify({
+          slicc: {
+            env: shared ? raw : { OK: 'shared' },
+            commands: { pick: { abi: 'js', module: 'print', env: shared ? {} : raw } },
+          },
+        })
+      );
+      const result = await kernel.run(['pick'], as);
+      assert.equal(result.status, 126);
+      assert.equal(result.stdout, '');
+      assert.match(
+        result.stderr,
+        typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+          ? /invalid environment key.*BAD-KEY/
+          : /env must be an object/
+      );
+      assert.doesNotMatch(result.stderr, /unprinted-value/);
+    }
+  }
+});
+
+test('switching a catalog default between literal and path requires fresh timestamps and chain pins in either direction', async (t) => {
+  const { kernel, asked, run } = await boot(t, () => ({ answer: 'once', timestamp: true }));
+  const dir = '/node_modules/form-flip';
+  const file = dir + '/package.json';
+  const value = 'data/marker';
+  const install = (key, form) =>
+    kernel.writeFile(
+      file,
+      JSON.stringify({
+        slicc: { commands: { [key]: { abi: 'js', module: 'show.mjs', env: { LABEL: form } } } },
+      })
+    );
+  const literal = { literal: value };
+  const policy = '/etc/sudoers.d/self';
+  const grant = 'cone (cone) Cmnd *\n';
+  await kernel.writeFile(dir + '/show.mjs', emit);
+  await kernel.writeFile('/etc/sudoers.d/time', 'Defaults timestamp_type=global\n', {
+    mode: 0o440,
+  });
+  const output = (form) => (typeof form === 'string' ? dir + '/' : '') + value + '\n';
+  for (const [initial, next] of [
+    [literal, value],
+    [value, literal],
+  ]) {
+    await kernel.writeFile(policy, grant, { mode: 0o440 });
+    await run('-K');
+    await install('stamp', initial);
+    await kernel.chmod(file, 0o666);
+    assert.equal((await run('stamp')).stdout, output(initial));
+    const first = asked.at(-1);
+    assert.equal((await run('-n', 'stamp')).stdout, output(initial));
+    await install('stamp', next);
+    assert.deepEqual(await run('-n', 'stamp'), {
+      status: 1,
+      stdout: '',
+      stderr: 'sudo: a password is required\n',
+    });
+    assert.equal((await run('stamp')).stdout, output(next));
+    assert.notEqual(first.userWritable[0].sha256, asked.at(-1).userWritable[0].sha256);
+    await run('-K');
+    await install('pinned', initial);
+    await kernel.chmod(file, 0o644);
+    assert.equal((await run('pinned')).stdout, output(initial));
+    const pin = asked.at(-1);
+    assert.equal(pin.userWritable, undefined);
+    assert.match(pin.chainSha256, /^[a-f0-9]{64}$/);
+    await run('-K');
+    await kernel.writeFile(
+      policy,
+      'NOPASSWD cone (cone) ChainSha256 ' + pin.chainSha256 + ' Sha256 none Cmnd /usr/bin/pinned\n',
+      { mode: 0o440 }
+    );
+    assert.equal((await run('-n', 'pinned')).stdout, output(initial));
+    await install('pinned', next);
+    assert.deepEqual(await run('-n', 'pinned'), {
+      status: 1,
+      stdout: '',
+      stderr: 'sudo: cone is not allowed to run pinned as cone\n',
+    });
+  }
+  assert.equal(asked.length, 6);
+});
+
 test('a validation timestamp does not cover a root package’s literal PYTHONPATH', async (t) => {
   const { kernel, asked } = await boot(t, () => ({ answer: 'once', timestamp: true }));
   await kernel.users.add({ name: 'alice', groups: ['sudo'] });

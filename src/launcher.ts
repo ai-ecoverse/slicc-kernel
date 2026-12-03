@@ -1583,9 +1583,14 @@ export class Launcher {
     for (const [name, command] of commands) {
       if (!command.refused) continue;
       commands.set(name, refusing(command));
-      if (this.warned.has(command.refused)) continue;
-      this.warned.add(command.refused);
-      console.warn(`slicc-kernel: refusing the commands of ${command.refused}`);
+      const key = command.refusedManifest ?? command.refused;
+      if (this.warned.has(key)) continue;
+      this.warned.add(key);
+      console.warn(
+        command.refusedManifest
+          ? `slicc-kernel: refusing ${name}: ${command.refused}`
+          : `slicc-kernel: refusing the commands of ${command.refused}`
+      );
     }
     return commands;
   }
@@ -2718,8 +2723,9 @@ export class Launcher {
   }
 
   private async backingOf(planned: Planned, file: string, cwd: string): Promise<string[]> {
-    const { glue, wasm, imports, copy } = planned.target;
-    const files = [glue, wasm, ...(imports ? [imports] : [])];
+    const { abi, glue, wasm, imports, copy } = planned.target;
+    const files = abi === 'js' && wasm === REFUSED_PATH ? [] : [glue, wasm];
+    if (imports) files.push(imports);
     const sources = planned.sources ?? [];
     for (const [i, name] of [file, ...(planned.via ?? [])].entries()) {
       if (name.includes('/') && !COMMAND.test(name)) files.push(askedPath(cwd, name));
