@@ -325,6 +325,133 @@ describe('closed files committed behind the run', () => {
     assert.equal(await fs.readFile(path, 'utf8'), 'buffered');
   });
 
+  it('times out a lost exclusive-create reply without undoing or repeating the commit', {
+    timeout: 1500,
+  }, async () => {
+    const fs = ws.fs;
+    const path = '/ambiguous';
+    const committed = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    let claims = 0;
+    const driver = workspaceDriver(
+      {
+        stat: (p) => fs.stat(p),
+        lstat: (p) => fs.lstat(p),
+        async writeFile(p, data, flags) {
+          if (!flags.exclusive) return fs.writeFile(p, data, flags);
+          claims++;
+          await fs.writeFile(p, data, flags);
+          committed.resolve();
+          await reply.promise;
+        },
+      },
+      { backendTimeoutMs: 30, writeBehind: { idleMs: 60_000, maxMs: 60_000 } }
+    );
+    await fs.writeFile(path, 'old');
+    const old = await driver.open(path, {
+      create: false,
+      write: true,
+      truncate: true,
+      exclusive: false,
+    });
+    await driver.write(old, 0, new TextEncoder().encode('obsolete'));
+    await driver.release(old);
+    await fs.rm(path);
+    const flags = {
+      create: true,
+      exclusive: true,
+      truncate: false,
+      write: true,
+      owner: { mode: 0o600 },
+    };
+    const opening = driver.open(path, flags);
+    try {
+      await committed.promise;
+      await assert.rejects(opening, { code: 'ETIMEDOUT' });
+      assert.equal(driver.pending(), false);
+      await assert.rejects(driver.open(path, flags), { code: 'EEXIST' });
+      assert.equal(claims, 1);
+      await driver.flush(true);
+      assert.equal(await fs.readFile(path, 'utf8'), '');
+      assert.equal((await fs.stat(path)).mode & 0o777, 0o600);
+    } finally {
+      reply.resolve();
+    }
+    await driver.settled();
+  });
+
+  it('releases the driver queue after a stalled lookup or stream read', {
+    timeout: 1500,
+  }, async () => {
+    const fs = ws.fs;
+    const path = '/read-timeout';
+    await fs.writeFile(path, 'x');
+    const reply = Promise.withResolvers();
+    let stalled = true;
+    let cancelled = false;
+    const driver = workspaceDriver(
+      {
+        lstat: (p) => (stalled ? reply.promise : fs.lstat(p)),
+        readFile: async () =>
+          new ReadableStream({
+            cancel() {
+              cancelled = true;
+            },
+          }),
+      },
+      { backendTimeoutMs: 30 }
+    );
+    const lookup = driver.getattr(path);
+    try {
+      await assert.rejects(lookup, { code: 'ETIMEDOUT' });
+    } finally {
+      stalled = false;
+      reply.resolve(await fs.lstat(path));
+    }
+    const fh = await driver.open(path, {
+      write: false,
+      create: false,
+      exclusive: false,
+      truncate: false,
+    });
+    await assert.rejects(driver.read(fh, 0, 1), { code: 'ETIMEDOUT' });
+    assert.equal(cancelled, true);
+    await driver.release(fh);
+    assert.equal((await driver.getattr(path)).size, 1);
+  });
+
+  it('bounds streaming write waits without expiring a healthy idle file handle', {
+    timeout: 2000,
+  }, async () => {
+    const path = '/stream-timeout';
+    const fs = ws.fs;
+    let stalled = false;
+    const driver = workspaceDriver(
+      {
+        stat: (p) => fs.stat(p),
+        lstat: (p) => fs.lstat(p),
+        writeFile: (p, data, flags) =>
+          stalled ? new Promise(() => {}) : fs.writeFile(p, data, flags),
+      },
+      { backendTimeoutMs: 30, bufferBytes: 4 }
+    );
+    const flags = { write: true, create: true, truncate: true, exclusive: false };
+    const healthy = await driver.open(path, flags);
+    await new Promise((resolve) => setTimeout(resolve, 65));
+    await driver.write(healthy, 0, new TextEncoder().encode('still open'));
+    await driver.release(healthy);
+    assert.equal(await fs.readFile(path, 'utf8'), 'still open');
+    stalled = true;
+    const blocked = await driver.open(path, flags);
+    await assert.rejects(driver.write(blocked, 0, new Uint8Array(8)), { code: 'ETIMEDOUT' });
+    await assert.rejects(driver.release(blocked), { code: 'ETIMEDOUT' });
+    const noReply = await driver.open('/no-commit-reply', flags);
+    await driver.write(noReply, 0, Uint8Array.of(1));
+    await assert.rejects(driver.release(noReply), { code: 'ETIMEDOUT' });
+    assert.equal(driver.pending(), false);
+    assert.equal((await driver.getattr(path)).size, 10);
+  });
+
   it('discards a closed draft only after an exclusive create replaces the deleted file', async () => {
     const fs = ws.fs;
     const driver = workspaceDriver(fs, { writeBehind: { idleMs: 60_000, maxMs: 60_000 } });
@@ -364,19 +491,33 @@ describe('closed files committed behind the run', () => {
     assert.ok(commits <= 6, writes.join('\n'));
   });
 
-  it('lands what a background process writes after the run ends', async () => {
+  it('lands what a background process writes after the run ends', { timeout: 20_000 }, async () => {
     const prompt = await computerWith();
     try {
       const fs = prompt.workspace.fs;
-      const script = 'mkdir -p wb; (sleep 0.3; echo late > wb/late.txt) > /dev/null 2>&1 &';
+      const path = `${MOUNT}/wb/late.txt`;
+      const script =
+        'mkdir -p wb && mkfifo /tmp/go || exit 1; (read -r go < /tmp/go && echo late > wb/late.txt) > /dev/null 2>&1 &';
       const result = await run(prompt.workspace, script);
-      assert.equal(result.exitCode, 0);
-      const deadline = Date.now() + 5000;
-      let text;
-      while (Date.now() < deadline && text === undefined) {
-        text = await fs.readFile(`${MOUNT}/wb/late.txt`, 'utf8').catch(() => undefined);
-        if (text === undefined) await new Promise((resolve) => setTimeout(resolve, 50));
-      }
+      assert.equal(result.exitCode, 0, result.stderr);
+      await assert.rejects(fs.lstat(path), { code: 'ENOENT' });
+      const firstVisible = async () => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          try {
+            return await fs.readFile(path, 'utf8');
+          } catch (err) {
+            if (err.code !== 'ENOENT') throw err;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        assert.fail('the background write did not reach the Workspace');
+      };
+      const [text, signal] = await Promise.all([
+        firstVisible(),
+        prompt.kernel.run(['bash', '-c', 'echo go > /tmp/go']),
+      ]);
+      assert.equal(signal.status, 0, signal.stderr);
       assert.equal(text, 'late\n');
     } finally {
       await prompt.close();

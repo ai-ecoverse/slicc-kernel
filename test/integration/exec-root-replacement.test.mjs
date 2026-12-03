@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { OpfsFs } from '../../src/fs/opfs.ts';
+import { ROOT, userCred } from '../../src/kernel/cred.ts';
 import { Launcher } from '../../src/launcher.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 import { messageWasm } from './cf/message-wasm.mjs';
 
-function setup(t) {
+function setup(t, users = 'off') {
   const fs = new OpfsFs(memoryRoot());
   const l = new Launcher({
     fs,
-    users: 'off',
+    users,
     createWorker: () => assert.fail('the stale executable must not start'),
   });
   t.after(() => l.unmountAll());
@@ -34,6 +35,18 @@ test('exec refuses a new root mounted after resolving the proc link but before o
   });
   await assert.rejects(l.run(['/proc/self/root/tool.wasm']), { code: 'ENOENT' });
   assert.equal(switched, true);
+});
+
+test('an exec planner without a caller pid checks a proc root against its actual viewer', async (t) => {
+  const { l } = setup(t, 'enforce');
+  const cred = userCred(23, 24);
+  const id = await l.heldRoot();
+  assert.ok(id);
+  t.mock.method(l, 'list', () => [{ pid: 81, tid: 81, cred, root: { id }, dumpable: false }]);
+  const path = '/proc/81/root/tool.wasm';
+  const guard = (viewer) => l.execGuard(viewer, 0);
+  assert.equal((await l.execFile(path, '/', guard(ROOT))).file, '/tool.wasm');
+  await assert.rejects(l.execFile(path, '/', guard(cred)), { code: 'EACCES' });
 });
 
 test('loss and re-grant of the same FSA folder preserve device and directory identity', async (t) => {

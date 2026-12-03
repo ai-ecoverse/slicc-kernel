@@ -91,6 +91,7 @@ export interface SliccBackendOptions {
   retentionMs?: number;
   logBytes?: number;
   writeBehind?: WorkspaceDriverOptions['writeBehind'];
+  backendTimeoutMs?: number;
 }
 
 export interface SliccBackend {
@@ -389,6 +390,9 @@ export function sliccBackend(options: SliccBackendOptions): SliccBackend {
       const driver = workspaceDriver(host.fs, {
         root,
         writeBehind: options.writeBehind ?? true,
+        ...(options.backendTimeoutMs !== undefined && {
+          backendTimeoutMs: options.backendTimeoutMs,
+        }),
         ...(host.db ? { db: host.db } : {}),
       });
       const client = await attachKernel(

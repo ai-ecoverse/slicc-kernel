@@ -12,6 +12,7 @@ import type {
   DriverEntry,
   DriverLinkSource,
 } from '../mount/protocol.ts';
+import { backendTimeout, timedFilesystem, within } from './workspace-timeout.ts';
 
 export interface WorkspaceStatLike {
   inode?: number;
@@ -61,6 +62,7 @@ export interface WorkspaceDriverOptions {
   root?: string;
   maxIo?: number;
   bufferBytes?: number;
+  backendTimeoutMs?: number;
   attrTtl?: number;
   writeBehind?: boolean | Partial<WriteBehind>;
   readOnly?: readonly string[] | (() => readonly string[]);
@@ -178,20 +180,29 @@ function translated(err: unknown): unknown {
 
 async function collect(
   source: ReadableStream<Uint8Array> | string,
-  limit: number
+  limit: number,
+  ms: number
 ): Promise<Uint8Array> {
   if (typeof source === 'string') return new TextEncoder().encode(source).slice(0, limit);
   const parts: Uint8Array[] = [];
   let total = 0;
   const reader = source.getReader();
   try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      parts.push(value);
-      total += value.byteLength;
-    }
+    await within(
+      (async () => {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          parts.push(value);
+          total += value.byteLength;
+        }
+      })(),
+      ms
+    );
+  } catch (err) {
+    void reader.cancel(err).catch(() => undefined);
+    throw err;
   } finally {
     reader.releaseLock();
   }
@@ -222,6 +233,7 @@ class Draft {
   private readonly fs: WorkspaceFilesystemLike;
   private controller!: ReadableStreamDefaultController<Uint8Array>;
   private readonly committed: Promise<void>;
+  private readonly timeoutMs: number;
   private failure: unknown;
   private wake: (() => void) | undefined;
 
@@ -232,9 +244,11 @@ class Draft {
     path: string,
     st: WorkspaceStatLike,
     buffer: number,
+    timeoutMs: number,
     created = false
   ) {
     this.fs = fs;
+    this.timeoutMs = timeoutMs;
     this.created = created;
     this.path = path;
     this.mode = st.mode & 0o7777;
@@ -267,9 +281,19 @@ class Draft {
     this.controller.enqueue(bytes);
     this.written += bytes.byteLength;
     while ((this.controller.desiredSize ?? 1) <= 0 && !this.failure) {
-      await new Promise<void>((resolve) => {
-        this.wake = resolve;
-      });
+      try {
+        await within(
+          new Promise<void>((resolve) => {
+            this.wake = resolve;
+          }),
+          this.timeoutMs
+        );
+      } catch (err) {
+        this.failure = err;
+        this.controller.error(err);
+        this.poke();
+        throw err;
+      }
     }
     if (this.failure) throw this.failure;
   }
@@ -281,7 +305,8 @@ class Draft {
         const length = end - this.written;
         const read = await collect(
           await this.fs.readFile(this.path, { byteOffset: this.written, byteLength: length }),
-          length
+          length,
+          this.timeoutMs
         );
         if (read.byteLength < length) {
           this.limit = this.written + read.byteLength;
@@ -312,19 +337,22 @@ class Draft {
 
   async abandon(): Promise<void> {
     if (!this.failure) this.controller.error(fsError('ECANCELED', `${this.path} was removed`));
-    await this.committed.catch(() => undefined);
+    await within(
+      this.committed.catch(() => undefined),
+      this.timeoutMs
+    );
   }
 
   async finish(): Promise<void> {
+    if (this.failure) throw this.failure;
     try {
       await this.fill(this.size);
       this.controller.close();
     } catch (err) {
       if (!this.failure) this.controller.error(err);
-      await this.committed.catch(() => undefined);
       throw err;
     }
-    await this.committed;
+    await within(this.committed, this.timeoutMs);
     if (this.modeChanged) await this.fs.chmod(this.path, this.mode);
   }
 }
@@ -333,6 +361,7 @@ class DriverState {
   readonly fs: WorkspaceFilesystemLike;
   readonly root: string;
   readonly buffer: number;
+  readonly timeoutMs: number;
   readonly handles = new Map<number, Handle>();
   readonly drafts = new Map<string, Draft>();
   private readonly closed = new Set<string>();
@@ -348,12 +377,14 @@ class DriverState {
     fs: WorkspaceFilesystemLike,
     root: string,
     buffer: number,
+    timeoutMs: number,
     behind: WriteBehind | undefined,
     readOnly: () => readonly string[]
   ) {
     this.fs = fs;
     this.root = root;
     this.buffer = buffer;
+    this.timeoutMs = timeoutMs;
     this.behind = behind;
     this.readOnly = readOnly;
   }
@@ -389,7 +420,11 @@ class DriverState {
     if (hops > 0) return this.resolveDir(dir, hops);
     let real = this.dirs.get(dir);
     if (!real) {
-      real = this.resolveDir(dir, hops).catch(() => dir);
+      real = this.resolveDir(dir, hops).catch((err: unknown) => {
+        this.dirs.delete(dir);
+        if (codeOf(err) === 'ETIMEDOUT') throw err;
+        return dir;
+      });
       this.dirs.set(dir, real);
     }
     return real;
@@ -398,7 +433,10 @@ class DriverState {
   private async resolveDir(dir: string, hops: number): Promise<string> {
     const parent = await this.realDir(parentOf(dir), hops);
     const at = joinPath(parent, dir.slice(dir.lastIndexOf('/') + 1));
-    const st = await this.fs.lstat(at).catch(() => undefined);
+    const st = await this.fs.lstat(at).catch((err: unknown) => {
+      if (codeOf(err) === 'ETIMEDOUT') throw err;
+      return undefined;
+    });
     if (!st?.isSymbolicLink) return at;
     if (hops >= MAX_LINKS) throw fsError('ELOOP', dir);
     const target = await this.fs.readlink(at);
@@ -487,7 +525,7 @@ class DriverState {
     if (existing) return existing;
     const st = await this.fs.stat(path);
     if (st.isDirectory) throw fsError('EISDIR', path);
-    const draft = new Draft(this.fs, path, st, this.buffer);
+    const draft = new Draft(this.fs, path, st, this.buffer, this.timeoutMs);
     this.drafts.set(path, draft);
     return draft;
   }
@@ -514,12 +552,13 @@ class DriverState {
         isSymbolicLink: false,
       };
       const fresh = draft.created
-        ? new Draft(this.fs, path, st, this.buffer, true)
+        ? new Draft(this.fs, path, st, this.buffer, this.timeoutMs, true)
         : new Draft(
             this.fs,
             path,
             { ...(await this.fs.stat(path)), mode: draft.mode },
-            this.buffer
+            this.buffer,
+            this.timeoutMs
           );
       fresh.truncate(0);
       if (draft.modeChanged) fresh.modeChanged = true;
@@ -534,7 +573,7 @@ class DriverState {
       await this.fs.writeFile(path, new Uint8Array(0), { mode: st.mode & 0o7777 });
       return;
     }
-    const rewrite = new Draft(this.fs, path, st, this.buffer);
+    const rewrite = new Draft(this.fs, path, st, this.buffer, this.timeoutMs);
     rewrite.truncate(size);
     await rewrite.finish();
   }
@@ -581,13 +620,13 @@ class DriverState {
   private async createFile(at: string, flags: OpenFlags): Promise<boolean> {
     const mode = (flags.owner?.mode ?? 0o644) & 0o7777;
     if (flags.exclusive) {
-      await this.fs.writeFile(at, new Uint8Array(0), { mode, exclusive: true });
-      const stale = this.drafts.get(at);
-      if (stale) {
-        this.drafts.delete(at);
-        this.closed.delete(at);
-        await stale.abandon();
+      try {
+        await this.fs.writeFile(at, new Uint8Array(0), { mode, exclusive: true });
+      } catch (err) {
+        if (codeOf(err) === 'ETIMEDOUT') await this.retire(at);
+        throw err;
       }
+      await this.retire(at);
       return false;
     }
     const st = {
@@ -598,15 +637,23 @@ class DriverState {
       isDirectory: false,
       isSymbolicLink: false,
     };
-    this.drafts.set(at, new Draft(this.fs, at, st, this.buffer, true));
+    this.drafts.set(at, new Draft(this.fs, at, st, this.buffer, this.timeoutMs, true));
     return true;
+  }
+
+  private async retire(at: string): Promise<void> {
+    const stale = this.drafts.get(at);
+    if (!stale) return;
+    this.drafts.delete(at);
+    this.closed.delete(at);
+    await stale.abandon();
   }
 
   private async truncatedLater(at: string, st: WorkspaceStatLike): Promise<boolean> {
     const draft = this.drafts.get(at);
     if (draft) return draft.truncate(0);
     if (st.size === 0) return false;
-    const fresh = new Draft(this.fs, at, st, this.buffer);
+    const fresh = new Draft(this.fs, at, st, this.buffer, this.timeoutMs);
     fresh.truncate(0);
     this.drafts.set(at, fresh);
     return true;
@@ -645,7 +692,11 @@ class DriverState {
     const h = this.handle(fh);
     await this.finish(h.path);
     if (size === 0) return new Uint8Array(0);
-    return collect(await this.fs.readFile(h.path, { byteOffset: offset, byteLength: size }), size);
+    return collect(
+      await this.fs.readFile(h.path, { byteOffset: offset, byteLength: size }),
+      size,
+      this.timeoutMs
+    );
   }
 
   async write(fh: number, offset: number, bytes: Uint8Array): Promise<void> {
@@ -722,7 +773,9 @@ class DriverState {
         () => {
           throw fsError('EEXIST', path);
         },
-        () => undefined
+        (err: unknown) => {
+          if (codeOf(err) === 'ETIMEDOUT') throw err;
+        }
       );
     }
     await this.fs.mkdir(at);
@@ -760,14 +813,17 @@ async function directory(fs: WorkspaceFilesystemLike, path: string): Promise<boo
 }
 
 export function workspaceDriver(
-  fs: WorkspaceFilesystemLike,
+  backend: WorkspaceFilesystemLike,
   options: WorkspaceDriverOptions = {}
 ): WorkspaceDriver {
+  const timeoutMs = backendTimeout(options.backendTimeoutMs);
+  const fs = timedFilesystem(backend, timeoutMs);
   const root = (options.root ?? '/').replace(/\/+$/, '');
   const state = new DriverState(
     fs,
     root,
     options.bufferBytes ?? BUFFER_BYTES,
+    timeoutMs,
     writeBehindOf(options.writeBehind),
     readOnlyOf(fs, options)
   );

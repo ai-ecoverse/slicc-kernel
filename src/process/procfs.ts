@@ -6,6 +6,7 @@ import {
   mayTrace,
   type ProcessInfo,
   type ProcessListing,
+  procOwner,
 } from '../kernel/proc-info.ts';
 import { libcSignalWord } from '../kernel/signals.ts';
 import type { LiveFsNode } from '../realm/live-vfs-fs.ts';
@@ -340,6 +341,7 @@ export function memorySource(scope: object = globalThis): MemorySource {
 }
 
 interface ProcNode {
+  sliccProcInfo?(): ProcessInfo | undefined;
   sliccFollowLink?(): string;
   name: string;
   mode: number;
@@ -388,6 +390,7 @@ function attr(node: ProcNode): object {
     nlink: 1,
     uid: UID,
     gid: UID,
+    ...procOwner(node.sliccProcInfo?.(), node.mode),
     rdev: 0,
     size: 0,
     atime: now,
@@ -452,6 +455,22 @@ function pidLinks(
   };
 }
 
+function pidSource(procList: () => ProcessListing, error: () => Error) {
+  const find = (processes: ProcessInfo[], target: number, own: boolean) =>
+    (own ? processes.find((p) => p.tid === target) : undefined) ??
+    processes.find((p) => p.pid === target || p.tid === target);
+  const infoOf = (target: number, own = false) => find(procList().processes, target, own);
+  const pidContent =
+    (target: number, name: PidFile, own = false) =>
+    () => {
+      const listing = procList();
+      const info = find(listing.processes, target, own);
+      if (!info) throw error();
+      return pidFile(name, info, listing.boot);
+    };
+  return { infoOf, pidContent };
+}
+
 export function useProcfs(
   Fs: ProcFs,
   sys: ProcSys,
@@ -475,6 +494,7 @@ export function useProcfs(
   const fresh = (parent: ProcNode, name: string, mode: number): ProcNode => {
     const node = createNode.call(Fs, parent, name, mode, 0) as ProcNode;
     hashRemoveNode.call(Fs, node);
+    if (parent.sliccProcInfo) node.sliccProcInfo = parent.sliccProcInfo;
     node.node_ops = { getattr: attr, setattr: () => {} };
     node.stream_ops = {
       llseek: (stream: ProcStream, offset: number, whence: number) => {
@@ -512,19 +532,7 @@ export function useProcfs(
     };
     return node;
   };
-  const find = (processes: ProcessInfo[], target: number, own: boolean) =>
-    (own ? processes.find((p) => p.tid === target) : undefined) ??
-    processes.find((p) => p.pid === target || p.tid === target);
-  const infoOf = (target: number, own = false): ProcessInfo | undefined =>
-    find(procList().processes, target, own);
-  const pidContent =
-    (target: number, name: PidFile, own = false) =>
-    () => {
-      const listing = procList();
-      const info = find(listing.processes, target, own);
-      if (!info) throw error();
-      return pidFile(name, info, listing.boot);
-    };
+  const { infoOf, pidContent } = pidSource(procList, error);
   const sysDir = (parent: ProcNode, name: string, tree: ProcSysTree): ProcNode => {
     const dir = fresh(parent, name, DIR_MODE);
     dir.node_ops.lookup = (at, child) => {
@@ -541,6 +549,7 @@ export function useProcfs(
   const pidNames = (names: string[]) => withPidFiles(names, links.names(pid, true));
   const pidDir = (name: string, target: number): ProcNode => {
     const dir = fresh(proc, name, DIR_MODE);
+    dir.sliccProcInfo = () => infoOf(target);
     dir.node_ops.lookup = (parent, child) => {
       if (child === 'exe') return links.exeLink(parent, target);
       if (child === 'root') return links.rootLink(parent, target);
@@ -620,7 +629,7 @@ export function useProcfs(
   };
   hashRemoveNode.call(Fs, self);
   const link = fresh(proc, 'self', LINK_MODE);
-  const shownPid = () => String(find(procList().processes, pid, true)?.pid ?? pid);
+  const shownPid = () => String(infoOf(pid, true)?.pid ?? pid);
   link.node_ops.readlink = shownPid;
   const procLookup = proc.node_ops.lookup as NonNullable<ProcNode['node_ops']['lookup']>;
   proc.node_ops.lookup = (parent, name) =>
@@ -628,8 +637,14 @@ export function useProcfs(
   const selfOps = self.node_ops;
   const selfLookup = selfOps.lookup?.bind(selfOps);
   const selfReaddir = selfOps.readdir?.bind(selfOps);
+  self.sliccProcInfo = () => infoOf(pid, true);
   self.node_ops = {
     ...selfOps,
+    getattr: (node) => ({
+      ...selfOps.getattr?.(node),
+      mode: DIR_MODE,
+      ...procOwner(infoOf(pid, true), DIR_MODE),
+    }),
     lookup: (parent, name) => {
       if (name === 'exe') return links.exeLink(parent, pid, true);
       if (name === 'root') return links.rootLink(parent, pid, true);
