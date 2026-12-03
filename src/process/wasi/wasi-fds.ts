@@ -1471,7 +1471,7 @@ export class WasiFds {
     const seen = reply ? reply.seen : this.fs.changes?.now();
     const st = reply?.st ?? (existing?.ranged || !existing ? this.fs.stat(path) : existing);
     const ranged = st.ranged ? st.size : undefined;
-    const asking = holdMode(want, oflags, made && this.fs.owners === true);
+    const asking = holdMode(want, oflags, made, this.fs.owners === true);
     const handle = this.fs.hold?.(path, true, true, undefined, asking, {
       gen: st.gen,
       ...(this.nofollow ? { nofollow: true } : {}),
@@ -1725,10 +1725,10 @@ function entryOf(info: FdInfo): WasiEntry | undefined {
   };
 }
 
-function holdMode(want: number, oflags: number, created: boolean): number {
+function holdMode(want: number, oflags: number, created: boolean, owners: boolean): number {
   const access = (want & 4 ? HOLD_READ : 0) | (want & 2 ? HOLD_WRITE : 0);
-  const lookup = oflags & (OFLAGS.CREAT | OFLAGS.EXCL | OFLAGS.TRUNC) ? 0 : HOLD_RELOOKUP;
-  return access | lookup | (created ? HOLD_CREATED : 0);
+  const lookup = created || oflags & OFLAGS.EXCL ? 0 : HOLD_RELOOKUP;
+  return access | lookup | (created && owners ? HOLD_CREATED : 0);
 }
 
 function wantOf(oflags: number, rights: bigint): number {

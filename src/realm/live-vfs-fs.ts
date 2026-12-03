@@ -1477,12 +1477,10 @@ function trackOpenFlags(Fs: LiveFsApi): void {
   Fs.open = function (this: unknown, ...args: unknown[]) {
     const previous = opening.get(Fs);
     const [path, flags] = args;
-    const plain =
-      flags === 'r' ||
-      flags === 'r+' ||
-      (typeof flags === 'number' && !(flags & (O_CREAT_FLAG | O_EXCL | 0o1000)));
-    const relookup = typeof path === 'string' && plain && !!Fs.hashRemoveNode;
-    opening.set(Fs, { exclusive: (Number(flags) & O_EXCL) !== 0, relookup });
+    const exclusive =
+      typeof flags === 'string' ? flags.includes('x') : (Number(flags) & O_EXCL) !== 0;
+    const relookup = typeof path === 'string' && !exclusive && !!Fs.hashRemoveNode;
+    opening.set(Fs, { exclusive, relookup });
     try {
       return retryOpenLookup(() => open.apply(this, args));
     } catch (err) {

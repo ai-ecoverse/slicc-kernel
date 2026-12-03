@@ -252,6 +252,43 @@ for (const reader of ['wasix-python', 'wasm-bash']) {
   });
 }
 
+for (const reader of ['wasix-python', 'wasm-bash']) {
+  test(`a nonexclusive ${reader} append or truncating open racing rename-over writes the current file`, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce' });
+    t.after(() => kernel.terminate());
+    await install(kernel, reader);
+    const path = '/tmp/target';
+    await kernel.writeFile(
+      '/node_modules/swap/package.json',
+      JSON.stringify({ slicc: { commands: { swap: { abi: 'js', module: 'main.mjs' } } } })
+    );
+    await kernel.writeFile(
+      '/node_modules/swap/main.mjs',
+      "export default async ctx => {await ctx.fs.rename('/tmp/incoming','/tmp/target');return 0}"
+    );
+    t.after(() => setTestSyscallHook(undefined));
+    for (const append of [true, false]) {
+      await kernel.writeFile(path, 'first');
+      await kernel.writeFile('/tmp/incoming', 'second');
+      let moved = false;
+      setTestSyscallHook(async ({ path: asked, request }) => {
+        if (moved || request !== 'hold' || asked !== path) return;
+        moved = true;
+        const swap = await kernel.run(['swap'], { cwd: '/' });
+        assert.equal(swap.status, 0, swap.stderr);
+      });
+      const argv =
+        reader === 'wasix-python'
+          ? ['python3', '-c', `with open('/tmp/target','${append ? 'a' : 'w'}') as f: f.write('!')`]
+          : ['bash', '-c', `printf '!' ${append ? '>>' : '>'} /tmp/target`];
+      const result = await kernel.run(argv, { cwd: '/' });
+      assert.equal(moved, true, result.stderr);
+      assert.deepEqual([result.status, result.stderr], [0, '']);
+      assert.equal(new TextDecoder().decode(await kernel.readFile(path)), append ? 'second!' : '!');
+    }
+  });
+}
+
 const ROUNDS = 600;
 const READERS = 8;
 
