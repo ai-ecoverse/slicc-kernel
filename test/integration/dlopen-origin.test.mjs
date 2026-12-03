@@ -53,24 +53,29 @@ function readUleb(bytes, at) {
   }
 }
 
-function withDylink(bytes, needed, runpath) {
+function withSubsections(bytes, extra) {
   const [size, start] = readUleb(bytes, 9);
   const [length, at] = readUleb(bytes, start);
   assert.equal(bytes[8], 0);
   assert.equal(new TextDecoder().decode(bytes.subarray(at, at + length)), 'dylink.0');
-  const payload = [
-    ...bytes.subarray(start, start + size),
+  const added = Uint8Array.from(extra);
+  const head = Uint8Array.from([...bytes.subarray(0, 8), 0, ...uleb(size + added.length)]);
+  const rest = bytes.subarray(start + size);
+  const out = new Uint8Array(head.length + size + added.length + rest.length);
+  out.set(head);
+  out.set(bytes.subarray(start, start + size), head.length);
+  out.set(added, head.length + size);
+  out.set(rest, head.length + size + added.length);
+  return out;
+}
+
+const withDylink = (bytes, needed, runpath) =>
+  withSubsections(bytes, [
     ...subsection(2, needed),
     ...(runpath.length > 0 ? subsection(5, runpath) : []),
-  ];
-  return new Uint8Array([
-    ...bytes.subarray(0, 8),
-    0,
-    ...uleb(payload.length),
-    ...payload,
-    ...bytes.subarray(start + size),
   ]);
-}
+
+const raw = (kind, body) => [kind, ...uleb(body.length), ...body];
 
 const probePackage = (commands) => JSON.stringify({ slicc: { abi: 'wasi', commands } });
 
@@ -405,3 +410,75 @@ for (const users of ['off', 'enforce']) {
     );
   });
 }
+
+async function dlopened(t, cases) {
+  const k = await createNodeKernel({ users: 'off' });
+  t.after(() => k.terminate());
+  await k.writeFile(
+    '/node_modules/info/package.json',
+    probePackage({ info: { wasm: 'run.wasm' } })
+  );
+  await k.writeFile(
+    '/node_modules/info/run.wasm',
+    await readFile(new URL('bin/dlfork.wasm', fixture))
+  );
+  const side = await readFile(new URL('lib/libdlside.so', fixture));
+  const seen = {};
+  for (const [name, extra] of Object.entries(cases)) {
+    const path = `/opt/info/${name}.so`;
+    await k.writeFile(path, withSubsections(side, extra));
+    const r = await k.run(['info', path], { cwd: '/tmp' });
+    seen[name] = [r.status, r.stdout.split('\n')[0]];
+  }
+  return seen;
+}
+
+test('a side module whose dylink.0 export info, import info, memory info or target arch is malformed is not a side module (#2228)', async (t) => {
+  const cases = {
+    'export-overclaim': raw(3, [2, ...encoded('a'), 0x10]),
+    'export-cut': raw(3, [1, ...encoded('a')]),
+    'import-overclaim': raw(4, [3, ...encoded('env'), ...encoded('f'), 0x01]),
+    'import-trailing': raw(4, [1, ...encoded('env'), ...encoded('f'), 0x01, 0]),
+    'mem-trailing': raw(1, [4, 12, 2, 0, 0]),
+    'arch-cut': raw(6, [9, ...new TextEncoder().encode('wasm32')]),
+  };
+  const refused = (name) => [1, `dlopen: /opt/info/${name}.so: not a side module (no dylink.0)`];
+  assert.deepEqual(
+    await dlopened(t, cases),
+    Object.fromEntries(Object.keys(cases).map((name) => [name, refused(name)]))
+  );
+});
+
+test('a side module with well-formed dylink.0 export info, import info, target arch and an unknown subsection still loads (#2228)', async (t) => {
+  const loaded = [0, 'parent: add=47 count=42 inits=1'];
+  assert.deepEqual(
+    await dlopened(t, {
+      export: raw(3, [2, ...encoded('a'), 0x10, ...encoded('b'), 0x80, 0x01]),
+      import: raw(4, [1, ...encoded('env'), ...encoded('f'), 0x01]),
+      arch: raw(6, encoded('wasm32')),
+      unknown: raw(9, [1, 2, 3]),
+    }),
+    { export: loaded, import: loaded, arch: loaded, unknown: loaded }
+  );
+});
+
+function runpaths(count) {
+  const names = Array.from({ length: count }, (_, i) => encoded(`/${i}`));
+  const body = new Uint8Array(uleb(count).length + names.reduce((n, name) => n + name.length, 0));
+  body.set(uleb(count));
+  let at = uleb(count).length;
+  for (const name of names) {
+    body.set(name, at);
+    at += name.length;
+  }
+  const out = new Uint8Array(1 + uleb(body.length).length + body.length);
+  out.set([5, ...uleb(body.length)]);
+  out.set(body, out.length - body.length);
+  return out;
+}
+
+test('a side module whose dylink.0 lists a million runtime paths still loads (#2228)', async (t) => {
+  assert.deepEqual(await dlopened(t, { runpaths: runpaths(1_000_000) }), {
+    runpaths: [0, 'parent: add=47 count=42 inits=1'],
+  });
+});

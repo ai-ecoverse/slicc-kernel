@@ -7,7 +7,6 @@ import {
   deviceFile,
   FdTable,
   heldFile,
-  type KernelErrno,
   KernelError,
   OpenFile,
   sinkFile,
@@ -87,9 +86,9 @@ export interface WaitFlags {
 }
 
 export class SpawnError extends Error {
-  readonly code: KernelErrno;
+  readonly code: string;
 
-  constructor(code: KernelErrno) {
+  constructor(code: string) {
     super(code);
     this.code = code;
   }

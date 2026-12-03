@@ -73,12 +73,16 @@ function s33(n) {
   }
 }
 
-function sections(imports, { defined, types = TYPES, count = imports.length } = {}) {
+function sections(
+  imports,
+  { defined, memories = defined ? [defined] : [], types = TYPES, count = imports.length } = {}
+) {
   const funcs = imports.filter(([, , desc]) => desc[0] === 0).length;
   const entry = (module, field, desc) => [...named(module), ...named(field), ...desc];
-  const exports = defined
-    ? [2, ...named('memory'), 2, 0, ...named('_start'), 0, ...leb(funcs)]
-    : [1, ...named('_start'), 0, ...leb(funcs)];
+  const exports =
+    memories.length > 0
+      ? [2, ...named('memory'), 2, 0, ...named('_start'), 0, ...leb(funcs)]
+      : [1, ...named('_start'), 0, ...leb(funcs)];
   return new Uint8Array([
     0x00,
     0x61,
@@ -91,7 +95,7 @@ function sections(imports, { defined, types = TYPES, count = imports.length } = 
     ...section(1, [...leb(types.length), ...types.flat()]),
     ...section(2, [...leb(count), ...imports.flatMap((i) => entry(...i))]),
     ...section(3, [1, NOTHING]),
-    ...(defined ? section(5, [1, ...defined]) : []),
+    ...(memories.length > 0 ? section(5, [memories.length, ...memories.flat()]) : []),
     ...section(7, exports),
     ...section(10, [1, 2, 0, 0x0b]),
   ]);
@@ -257,5 +261,33 @@ describe('Images reads a program image initial memory from its wasm sections', (
     ]);
     assert.equal(WebAssembly.validate(bytes), false);
     assert.deepEqual(await sized(bytes), { initial: 0, module: bytes.byteLength });
+  });
+
+  test('a program with two imported and two defined memories counts all four (#2228)', async () => {
+    const bytes = sections(
+      [
+        [WASI, 'fd_write', func(0)],
+        ['env', 'memory', memory(0, 17)],
+        ['env', 'heap', memory(3, 8, 64)],
+      ],
+      {
+        memories: [
+          [0, 3],
+          [1, 5, 9],
+        ],
+      }
+    );
+    assert.ok(WebAssembly.validate(bytes));
+    assert.deepEqual(await sized(bytes), { initial: 33 * PAGE, module: bytes.byteLength });
+  });
+
+  test('an import of unknown kind after two memories leaves both counted (#2228)', async () => {
+    const bytes = sections([
+      ['env', 'memory', memory(0, 17)],
+      ['env', 'heap', memory(0, 8)],
+      ['env', 'odd', [7, 0]],
+    ]);
+    assert.equal(WebAssembly.validate(bytes), false);
+    assert.deepEqual(await sized(bytes), { initial: 25 * PAGE, module: bytes.byteLength });
   });
 });

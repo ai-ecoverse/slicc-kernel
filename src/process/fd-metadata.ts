@@ -40,7 +40,8 @@ export function useKernelFdMetadata(Fs: ProcessFs, sys: ProcessSys, call: Call):
     if (follow && fd !== undefined) return kernelFd(Fs.getStream(fd));
     return find((s) => s.path === path);
   };
-  const ofFd = (fd: number): number | undefined => kernelFd(Fs.getStream(fd));
+  const metadataFd = (stream: ProcessStream | null | undefined): number | undefined =>
+    stream?.sliccDirectory?.fd ?? kernelFd(stream);
   const chownBy = (kfd: number, uid: number, gid: number) =>
     call(() => fdChown?.call(sys, kfd, idOf(uid), idOf(gid)));
   if (fdChown && meta.chown) {
@@ -54,7 +55,7 @@ export function useKernelFdMetadata(Fs: ProcessFs, sys: ProcessSys, call: Call):
   if (fdChown && meta.fchown) {
     const fchown = meta.fchown.bind(Fs);
     meta.fchown = (fd, uid, gid) => {
-      const kfd = ofFd(fd);
+      const kfd = metadataFd(Fs.getStream(fd));
       if (kfd === undefined) return fchown(fd, uid, gid);
       chownBy(kfd, uid, gid);
     };
@@ -65,8 +66,8 @@ export function useKernelFdMetadata(Fs: ProcessFs, sys: ProcessSys, call: Call):
       const alias = typeof path === 'string' && !dontFollow ? fdOfPath(Fs, path) : undefined;
       if (alias !== undefined) {
         const stream = Fs.getStream(alias);
-        if (stream?.sliccKernelFile && stream.sliccKernelFd !== undefined)
-          return call(() => fdChmod.call(sys, stream.sliccKernelFd!, mode & 0o7777, true));
+        const kfd = metadataFd(stream);
+        if (kfd !== undefined) return call(() => fdChmod.call(sys, kfd, mode & 0o7777, true));
         const node = stream?.node as LiveFsNode | undefined;
         if (node?.live?.orphan) return node.node_ops.setattr(node, { mode });
         if (node?.live) return chmod(node, mode);
@@ -79,7 +80,7 @@ export function useKernelFdMetadata(Fs: ProcessFs, sys: ProcessSys, call: Call):
   if (fdChmod && meta.fchmod) {
     const fchmod = meta.fchmod.bind(Fs);
     meta.fchmod = (fd, mode) => {
-      const kfd = ofFd(fd);
+      const kfd = metadataFd(Fs.getStream(fd));
       if (kfd === undefined) return fchmod(fd, mode);
       call(() => fdChmod.call(sys, kfd, mode & 0o7777));
     };

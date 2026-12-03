@@ -37,6 +37,7 @@ export interface HeldCwdFs {
   chdir?(path: string): void;
   cwd?(): string;
   currentPath?: string;
+  sliccFchdir?(fd: number): void;
   sliccHeldCwd?(): string;
   sliccCwdGone?(): boolean;
   sliccCwdParent?(): { root: string; id: string };
@@ -54,11 +55,9 @@ export function holdingCwd(
     const path = cwd.call(Fs);
     const renamed = held.path;
     if (renamed === undefined || renamed === path) return path;
-    if (adopted) {
-      if (typeof Fs.currentPath === 'string') Fs.currentPath = renamed;
-      return renamed;
-    }
-    chdir.call(Fs, renamed);
+    if (Fs.currentPath !== undefined) Fs.currentPath = renamed;
+    else if (!adopted) chdir.call(Fs, renamed);
+    if (adopted) return renamed;
     return cwd.call(Fs);
   };
   Fs.sliccHeldCwd = () => (held.alive() ? current() : (held.path ?? cwd.call(Fs)));
@@ -72,6 +71,12 @@ export function holdingCwd(
   Fs.cwd = () => {
     if (!held.alive()) throw new Fs.ErrnoError(44);
     return current();
+  };
+  Fs.sliccFchdir = (fd) => {
+    const reply = chdirred('', fd);
+    if (reply.path === undefined) throw new Error('missing held cwd');
+    Fs.currentPath = reply.path;
+    adopted = held.moved(reply, reply.path);
   };
   Fs.chdir = (path: string) => {
     if (parentStep(path) && !held.alive()) {

@@ -1,5 +1,6 @@
 import { inSys } from '../fs/dev-removal.ts';
 import type { SyncFsBridgeStat } from '../realm/sync-fs-wire.ts';
+import { bootTime } from './boot-time.ts';
 import { DEVICE_NAME, type DeviceNodeInfo } from './devices.ts';
 
 export { inSys };
@@ -125,7 +126,6 @@ const FIXED: ReadonlySet<string> = new Set([
   '/sys/bus/usb',
   '/sys/bus/usb-serial',
 ]);
-const BORN = Date.now();
 
 function walk(entries: Map<string, Entry>, path: string, follow: boolean): string {
   const done: string[] = [];
@@ -161,10 +161,12 @@ function walked(path: string, follow: boolean): string | undefined {
 
 export class SysTree {
   private readonly source: () => readonly DeviceNodeInfo[];
+  private readonly born: number | undefined;
   private built: Map<string, Entry> | undefined;
 
-  constructor(source: () => readonly DeviceNodeInfo[]) {
+  constructor(source: () => readonly DeviceNodeInfo[], born?: number) {
     this.source = source;
+    this.born = born;
   }
 
   private layout(): Map<string, Entry> {
@@ -200,15 +202,16 @@ export class SysTree {
         : entry.kind === 'link'
           ? entry.target.length
           : 0;
+    const born = this.born ?? bootTime();
     return {
       isFile: entry.kind === 'file',
       isDirectory: entry.kind === 'dir',
       isSymbolicLink: entry.kind === 'link',
       size,
       mode: entry.kind === 'dir' ? DIR_MODE : entry.kind === 'file' ? FILE_MODE : LINK_MODE,
-      mtimeMs: BORN,
-      atimeMs: BORN,
-      ctimeMs: BORN,
+      mtimeMs: born,
+      atimeMs: born,
+      ctimeMs: born,
       ino: inodeOf(at),
       nlink: entry.kind === 'dir' ? 2 : 1,
       uid: 0,

@@ -172,6 +172,44 @@ test('manifest literal defaults pass verbatim while unmarked package paths keep 
   assert.deepEqual(JSON.parse(sudo.stdout), expected);
 });
 
+test('a validation timestamp does not cover a root package’s literal PYTHONPATH', async (t) => {
+  const { kernel, asked } = await boot(t, () => ({ answer: 'once', timestamp: true }));
+  await kernel.users.add({ name: 'alice', groups: ['sudo'] });
+  const dir = '/node_modules/literal-search';
+  await kernel.writeFile(
+    `${dir}/package.json`,
+    JSON.stringify({
+      slicc: {
+        commands: {
+          pick: { abi: 'js', module: 'show.mjs', env: { PYTHONPATH: { literal: 'lib/py' } } },
+          scalar: { abi: 'js', module: 'show.mjs', env: { LABEL: { literal: 'lib/py' } } },
+        },
+      },
+    })
+  );
+  await kernel.writeFile(
+    `${dir}/show.mjs`,
+    'export default async ctx => { await ctx.write(1, ctx.env.LABEL ?? ctx.env.PYTHONPATH); }'
+  );
+  await kernel.writeFile(
+    '/etc/sudoers.d/alice',
+    'Defaults timestamp_type=global\nalice (root) Cmnd /usr/bin/pick\nalice (root) Cmnd /usr/bin/scalar\n',
+    { mode: 0o440 }
+  );
+  const alice = { user: 'alice', cwd: '/home/alice' };
+  const sudo = (...args) => kernel.run(['sudo', ...args], alice);
+  const verbatim = { status: 0, stdout: 'lib/py', stderr: '' };
+  assert.deepEqual(await kernel.run(['pick'], alice), verbatim);
+  assert.equal((await sudo('-v')).status, 0);
+  assert.deepEqual(await sudo('-n', 'scalar'), verbatim);
+  assert.deepEqual(await sudo('-n', 'pick'), {
+    status: 1,
+    stdout: '',
+    stderr: 'sudo: a password is required\n',
+  });
+  assert.equal(asked.length, 1);
+});
+
 test('a missing package-relative default stays inside the package under sudo, not relative to the caller', async (t) => {
   const { kernel, asked, run } = await boot(t, () => ({ answer: 'once', timestamp: true }));
   const dir = '/node_modules/env-default';
@@ -193,6 +231,194 @@ test('a missing package-relative default stays inside the package under sudo, no
   await kernel.writeFile(`${dir}/package.json`, manifest('${HOME}/.cache/example'));
   assert.deepEqual(await run('-n', 'pick'), { ...expected, stdout: '/home/cone/.cache/example\n' });
   assert.equal(asked.length, 1);
+});
+
+async function envProbe(t, env) {
+  const box = await boot(t, () => ({ answer: 'once', timestamp: true }));
+  const { kernel } = box;
+  const dir = '/node_modules/env-probe';
+  await kernel.writeFile(
+    `${dir}/package.json`,
+    JSON.stringify({
+      slicc: {
+        commands: {
+          pick: { abi: 'js', module: 'print.mjs', env },
+          parent: { abi: 'js', module: 'parent.mjs' },
+        },
+      },
+    })
+  );
+  await kernel.writeFile(
+    `${dir}/print.mjs`,
+    'export default async ctx => { await ctx.write(1, ctx.env.PYTHONPATH); }'
+  );
+  await kernel.writeFile(
+    `${dir}/parent.mjs`,
+    `export default async ctx => {
+    const child = await ctx.spawn({argv: ['pick'], stdout: 'inherit', stderr: 'inherit'});
+    return (await ctx.wait(child.pid)).status;
+  }`
+  );
+  await kernel.writeFile('/etc/sudoers.d/time', 'Defaults timestamp_type=global\n', {
+    mode: 0o440,
+  });
+  return { ...box, dir };
+}
+
+test('sudo pnpm can use a timestamp or an empty binding with a root-owned sticky temp directory, but search paths cannot', async (t) => {
+  const { kernel, run, asked } = await envProbe(t, {
+    PYTHONPATH: '/tmp',
+    PNPM_WASM_TMPDIR: '/tmp',
+  });
+  const pkg = 'node_modules/@ai-ecoverse/wasi-pnpm';
+  for (const file of ['package.json', 'bin/pnpm.wasm', 'host/pnpm-host.mjs'])
+    await kernel.writeFile(
+      `/${pkg}/${file}`,
+      await readFile(new URL(`../../${pkg}/${file}`, import.meta.url))
+    );
+  assert.equal((await run('-v')).status, 0);
+  const pnpm = await run('-n', 'pnpm', '--version');
+  assert.equal(pnpm.status, 0, pnpm.stderr);
+  assert.match(pnpm.stdout, /^\d+\.\d+\.\d+/);
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  assert.equal((await run('-K')).status, 0);
+  assert.equal((await run('-n', 'pnpm', '--version')).stderr, 'sudo: a password is required\n');
+  await kernel.writeFile(
+    '/etc/sudoers.d/self',
+    'NOPASSWD cone (cone) Sha256 none Cmnd /usr/bin/pnpm --version\n',
+    { mode: 0o440 }
+  );
+  assert.deepEqual(await run('-n', 'pnpm', '--version'), pnpm);
+  assert.equal(asked.length, 1);
+});
+
+test('sudo bash descendants share one catalog scan until the catalog changes', async (t) => {
+  const { kernel } = await boot(t, () => 'once');
+  const bash = 'node_modules/@ai-ecoverse/wasm-bash';
+  for (const file of ['package.json', 'bin/bash', 'bin/bash.wasm'])
+    await kernel.writeFile(
+      `/${bash}/${file}`,
+      await readFile(new URL(`../../${bash}/${file}`, import.meta.url))
+    );
+  const pkg = '/node_modules/probe';
+  await kernel.writeFile(`${pkg}/package.json`, manifest('before'));
+  await kernel.writeFile(`${pkg}/show.mjs`, emit);
+  const modules = await kernel.root.getDirectoryHandle('node_modules');
+  const handle = await (await modules.getDirectoryHandle('probe')).getFileHandle('package.json');
+  let scans = 0;
+  const get = handle.getFile.bind(handle);
+  handle.getFile = async () => {
+    const file = await get();
+    const read = file.arrayBuffer.bind(file);
+    file.arrayBuffer = async () => {
+      scans++;
+      return read();
+    };
+    return file;
+  };
+  const exec = async (n) => {
+    scans = 0;
+    const r = await kernel.run(
+      ['sudo', '-u', 'cone', 'bash', '-c', `for ((i=0; i<${n}; i++)); do pick; done`],
+      as
+    );
+    assert.deepEqual(r, { status: 0, stdout: 'before\n'.repeat(n), stderr: '' });
+    return scans;
+  };
+  const setup = await exec(0);
+  assert.equal((await exec(8)) - setup, 1);
+  await kernel.chmod(`${pkg}/package.json`, 0o666);
+  const update = `pick; printf '%s' '${manifest('after')}' > ${pkg}/package.json; pick`;
+  const changed = await kernel.run(['sudo', '-u', 'cone', 'bash', '-c', update], as);
+  assert.deepEqual(changed, { status: 0, stdout: 'before\nafter\n', stderr: '' });
+});
+
+test('sudo anchors each search-list entry, including bare and empty entries, and checks each directory', async (t) => {
+  const { kernel, run, dir, asked } = await envProbe(t, {
+    PYTHONPATH: 'lib:vendor/data::/opt/shared',
+  });
+  await kernel.writeFile(`${dir}/vendor/keep`, '');
+  await kernel.chmod(`${dir}/vendor`, 0o777);
+  assert.equal((await run('-v')).status, 0);
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  const expected = {
+    status: 0,
+    stdout: `${dir}/lib:${dir}/vendor/data:${dir}:/opt/shared`,
+    stderr: '',
+  };
+  assert.deepEqual(await run('pick'), expected);
+  assert.deepEqual(await run('-n', 'pick'), expected);
+  await kernel.writeFile(`${dir}/vendor/data`, 'data');
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  assert.equal(asked.length, 2);
+});
+
+test('non-search defaults preserve proxy references and literal colons under sudo and in its children', async (t) => {
+  const { kernel, dir } = await envProbe(t, {
+    PNPM_SLICC_HTTP_PROXY: '${http_proxy}',
+    PNPM_SLICC_NO_PROXY: '${no_proxy}',
+    LABEL: 'a:b',
+    RESOURCE: 'data/a:b',
+  });
+  await kernel.writeFile(
+    `${dir}/print.mjs`,
+    `export default async ctx => {
+    const { PNPM_SLICC_HTTP_PROXY, PNPM_SLICC_NO_PROXY, LABEL, RESOURCE } = ctx.env;
+    await ctx.write(1, JSON.stringify([PNPM_SLICC_HTTP_PROXY, PNPM_SLICC_NO_PROXY, LABEL, RESOURCE]));
+  }`
+  );
+  await kernel.writeFile('/etc/sudoers.d/proxies', 'Defaults env_keep += "http_proxy no_proxy"\n', {
+    mode: 0o440,
+  });
+  const env = { http_proxy: 'http://proxy.example:3128', no_proxy: '::1,example.invalid' };
+  for (const name of ['pick', 'parent']) {
+    const result = await kernel.run(['sudo', '-u', 'cone', name], { ...as, env });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(
+      JSON.parse(result.stdout),
+      [env.http_proxy, env.no_proxy, 'a:b', `${dir}/data/a:b`],
+      name
+    );
+  }
+});
+
+test('sudo checks the actual interpolated catalog path before approval', async (t) => {
+  const { kernel, dir, asked } = await envProbe(t, { PYTHONPATH: '${TERM}/data' });
+  await kernel.writeFile(`${dir}/mutable/keep`, '');
+  await kernel.chmod(`${dir}/mutable`, 0o777);
+  const run = (TERM, ...args) =>
+    kernel.run(['sudo', '-u', 'cone', ...args], { ...as, env: { TERM } });
+  assert.equal((await run('stable', '-v')).status, 0);
+  assert.equal((await run('mutable', '-n', 'pick')).stderr, 'sudo: a password is required\n');
+  assert.deepEqual(await run('mutable', 'pick'), {
+    status: 0,
+    stdout: `${dir}/mutable/data`,
+    stderr: '',
+  });
+  assert.deepEqual(await run('stable', '-n', 'pick'), {
+    status: 0,
+    stdout: `${dir}/stable/data`,
+    stderr: '',
+  });
+  await assert.rejects(kernel.sudoRun(asked[1]), { code: 'EPERM' });
+  await kernel.writeFile('/etc/sudoers.d/self', 'cone (cone) Cmnd /usr/bin/pick\n', {
+    mode: 0o440,
+  });
+  assert.match((await run('stable', '-l')).stdout, /\/usr\/bin\/pick {2}# user-writable command$/m);
+  assert.equal(asked.length, 2);
+});
+
+test('sudo refuses a parent component in an interpolated path before asking for approval', async (t) => {
+  const { kernel, asked } = await envProbe(t, { PYTHONPATH: '${TERM}/data' });
+  const result = await kernel.run(['sudo', '-u', 'cone', 'pick'], { ...as, env: { TERM: '..' } });
+  assert.deepEqual(result, { status: 1, stdout: '', stderr: 'sudo: EACCES\n' });
+  assert.deepEqual(asked, []);
+});
+
+test('a catalog child inherits sudo path handling, not the parent command’s defaults', async (t) => {
+  const { kernel, dir, run } = await envProbe(t, { PYTHONPATH: 'modules' });
+  assert.deepEqual(await kernel.run(['parent'], as), { status: 0, stdout: 'modules', stderr: '' });
+  assert.deepEqual(await run('parent'), { status: 0, stdout: `${dir}/modules`, stderr: '' });
 });
 
 test('a catalog script passes its own missing package path to its interpreter', async (t) => {
@@ -367,7 +593,7 @@ test('sudo binds command files and catalog env paths using the same planning vie
   const fs = await view(0o777, 0o644);
   const plan = await view(0o755, 0o666);
   const reads = new Sudo({ fs, planFs: () => plan }).reads();
-  reads.include(undefined, ['/data']);
+  reads.include(undefined, new Map([['/data', false]]));
   assert.deepEqual(await reads.bind(['/cmd']), { hashes: {}, routes: {}, writableEnvPath: true });
 });
 

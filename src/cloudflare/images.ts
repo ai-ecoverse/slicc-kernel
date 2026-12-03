@@ -1,8 +1,10 @@
 import {
   firstSections,
   IMPORTS,
+  importsOf,
   MEMORIES,
-  memoryImport,
+  type Section,
+  type WasmLimits,
   wellFormed,
 } from '../process/wasi/wasm-section.ts';
 
@@ -20,14 +22,29 @@ export async function digest(data: string | Uint8Array): Promise<string> {
 
 const PAGE = 65536;
 
+function* importedLimits(at: Section | undefined): Generator<WasmLimits> {
+  for (const entry of importsOf(at)) if (entry.limits) yield entry.limits;
+}
+
+function* definedLimits(at: Section | undefined): Generator<WasmLimits> {
+  if (!at) return;
+  for (let n = at.count(); n > 0; n--) yield at.limits();
+}
+
+function pagesUntilMalformed(limits: Iterable<WasmLimits>): number {
+  let pages = 0;
+  wellFormed(undefined, () => {
+    for (const { initial } of limits) pages += initial;
+  });
+  return pages;
+}
+
 export function initialMemory(bytes: Uint8Array): number {
   return wellFormed(0, () => {
     const picked = firstSections(bytes, [IMPORTS, MEMORIES]);
-    const defined = picked.get(MEMORIES);
-    const limits =
-      memoryImport(picked.get(IMPORTS))?.limits ??
-      (defined && defined.count() > 0 ? defined.limits() : undefined);
-    return (limits?.initial ?? 0) * PAGE;
+    const imported = pagesUntilMalformed(importedLimits(picked.get(IMPORTS)));
+    const defined = pagesUntilMalformed(definedLimits(picked.get(MEMORIES)));
+    return (imported + defined) * PAGE;
   });
 }
 

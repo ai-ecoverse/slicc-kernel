@@ -8,6 +8,10 @@ const WASI_ERRNO: Readonly<Partial<Record<string, number>>> = {
   ENOMEDIUM: 148,
 };
 
+export function isErrno(code: unknown): code is string {
+  return typeof code === 'string' && Object.hasOwn(WASI_ERRNO, code);
+}
+
 export function wasiErrno(code: string): number {
   return WASI_ERRNO[code] ?? E.IO;
 }

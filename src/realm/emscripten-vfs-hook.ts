@@ -22,6 +22,7 @@ export interface EmscriptenFsForHook extends LiveMountFsApi {
   chdir(path: string): void;
   ignorePermissions?: boolean;
   sliccChdirAt?(path: string): void;
+  sliccFchdir?(fd: number): void;
   sliccHeldCwd?(): string;
   sliccCwdGone?(): boolean;
   sliccCwdParent?(): { root: string; id: string };
