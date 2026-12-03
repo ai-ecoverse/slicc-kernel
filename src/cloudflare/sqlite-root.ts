@@ -774,13 +774,24 @@ class SqliteDirectoryHandle extends SqliteHandle {
     return new SqliteFileHandle(this.files, this.files.create(this.id, name, false), name);
   }
 
-  async removeEntry(name: string, { recursive = false } = {}): Promise<void> {
+  async removeEntry(
+    name: string,
+    {
+      recursive = false,
+      sliccExpectedHandle,
+    }: { recursive?: boolean; sliccExpectedHandle?: SqliteHandle } = {}
+  ): Promise<void> {
     this.present();
     valid(name);
     const files = this.files;
     files.store.batch(() => {
       const found = files.child(this.id, name);
       if (!found) return fail('NotFoundError');
+      if (
+        sliccExpectedHandle &&
+        (sliccExpectedHandle.files !== files || sliccExpectedHandle.id !== found.id)
+      )
+        return fail('InvalidModificationError');
       if (found.dir && !recursive && files.hasChildren(found.id)) {
         return fail('InvalidModificationError');
       }
