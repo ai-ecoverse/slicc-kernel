@@ -9,6 +9,8 @@ export interface MetaEntry {
   mtimeMs?: number;
   mtimeFor?: number;
   timesAt?: number;
+  ctimeAt?: number;
+  mtimeAt?: number;
   timesBy?: string;
   ctimeMs?: number;
   ino?: number;
@@ -55,6 +57,7 @@ export type MetaChange = (entry: MetaEntry | undefined) => MetaEntry | undefined
 export interface MetaUpdate {
   path: string;
   change: MetaChange;
+  onVacatedAncestor?: () => void;
 }
 
 export type MetaMoveRoot = (entry: MetaEntry | undefined) => MetaEntry;
@@ -73,6 +76,7 @@ export type GuardedMove = (
 export interface MetaStore {
   get(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
   fresh?(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
+  recoveryRead?(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
   update(path: string, change: MetaChange): Promise<void>;
   updateDurably?(path: string, change: MetaChange): Promise<void>;
   updateMany?(changes: ReadonlyArray<MetaUpdate>): Promise<void>;
@@ -211,6 +215,24 @@ function guardedRead(store: IDBObjectStore, to: string, guard: MetaMoveGuard): (
     guard.accepts(rows.map((r) => r.result as MetaEntry | undefined));
 }
 
+function checkAncestor(
+  store: IDBObjectStore,
+  at: string,
+  ready: () => void,
+  retired: () => void
+): void {
+  if (at === '/') {
+    ready();
+    return;
+  }
+  const above = store.get(at);
+  above.onsuccess = () => {
+    if (above.result?.vacated) retired();
+    else if (above.result) ready();
+    else checkAncestor(store, parentOf(at), ready, retired);
+  };
+}
+
 function settle<T>(transaction: IDBTransaction, value: () => T): Promise<T> {
   return new Promise((resolve, reject) => {
     transaction.oncomplete = () => resolve(value());
@@ -222,7 +244,7 @@ function settle<T>(transaction: IDBTransaction, value: () => T): Promise<T> {
 interface Invalidation {
   paths?: readonly string[];
   trees?: readonly string[];
-  moved?: { from: string; to: string };
+  moved?: { from: string; to: string; order?: number };
 }
 
 const REMOVE_BATCH = 256;
@@ -357,17 +379,22 @@ export class IndexedDbMeta implements MetaStore {
     this.settleRemoves();
     const [transaction, store] = this.transaction('readwrite');
     const next = new Map<string, MetaEntry | null>();
-    for (const { path, change } of changes) {
+    for (const { path, change, onVacatedAncestor } of changes) {
       const request = store.get(path);
       request.onsuccess = () => {
-        const entry = change(request.result);
-        next.set(path, entry ?? null);
-        if (entry) store.put(entry);
-        else store.delete(path);
+        const write = () => {
+          const entry = change(request.result);
+          next.set(path, entry ?? null);
+          if (entry === request.result) return;
+          if (entry) store.put(entry);
+          else store.delete(path);
+        };
+        if (request.result || !onVacatedAncestor) return write();
+        checkAncestor(store, parentOf(path), write, onVacatedAncestor);
       };
     }
     await settle(transaction, () => undefined);
-    this.changed({ paths: changes.map(({ path }) => path) });
+    if (next.size) this.changed({ paths: [...next.keys()] });
     for (const [path, entry] of next) this.cache.set(path, entry);
   }
 
@@ -405,6 +432,7 @@ export class IndexedDbMeta implements MetaStore {
     const source = store.get(from);
     const below = store.getAll(descendants(from));
     let applied = false,
+      order: number | undefined,
       failure: unknown;
     below.onsuccess = () => {
       let placed: MetaEntry;
@@ -417,6 +445,7 @@ export class IndexedDbMeta implements MetaStore {
         return;
       }
       applied = true;
+      order = placed.ctimeAt;
       store.delete(from);
       store.delete(descendants(from));
       for (const entry of below.result as MetaEntry[]) {
@@ -428,7 +457,11 @@ export class IndexedDbMeta implements MetaStore {
     await settle(transaction, () => undefined).catch((err) => {
       throw failure ?? err;
     });
-    if (applied) this.changed({ trees: [from, to], moved: { from, to } });
+    if (applied)
+      this.changed({
+        trees: [from, to],
+        moved: { from, to, ...(order !== undefined && { order }) },
+      });
     return applied;
   }
 

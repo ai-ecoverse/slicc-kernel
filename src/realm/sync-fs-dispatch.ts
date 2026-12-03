@@ -5,6 +5,7 @@ import {
   chmodMode,
   creatable,
   deny,
+  exclusiveMkdirTarget,
   fileWritable,
   type Guard,
   inParent,
@@ -232,7 +233,7 @@ function mkdirOptions(entry: SyncFsTokenEntry, mode = 0o777) {
 
 async function mkdirExclusive(entry: SyncFsTokenEntry, path: string, mode?: number) {
   const owner = ownerFor(entry, mode ?? 0o777);
-  await entry.fs.mkdir(path, owner ? { owner } : {});
+  await entry.fs.mkdir(path, { ...entry.mkdirIn, ...(owner && { owner }) });
 }
 
 async function chown(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
@@ -420,6 +421,7 @@ async function walkSafe(g: Guard, path: string, follow: boolean): Promise<string
 
 interface GuardPaths {
   expected?: LinkSource;
+  mkdirIn?: NonNullable<SyncFsTokenEntry['mkdirIn']>;
   path: string;
   arg2?: string;
 }
@@ -479,6 +481,7 @@ async function guard(
       return { path: w };
     }
     case 'mkdir':
+      return exclusiveMkdirTarget(g, path);
     case 'create':
     case 'mkfifo':
     case 'symlink':
@@ -1248,13 +1251,14 @@ async function guardAndResolve(
   if ('result' in result) return result.result;
   const { noLinks } = entry;
   const { paths } = result;
-  if (paths?.expected)
+  if (paths?.expected || paths?.mkdirIn)
     return {
       ...paths,
       entry: {
         ...entry,
         fs: entry.links !== undefined && noLinks ? noLinks : entry.fs,
-        linkSource: paths.expected,
+        ...(paths.expected && { linkSource: paths.expected }),
+        ...(paths.mkdirIn && { mkdirIn: paths.mkdirIn }),
       },
     };
   if (entry.links === undefined || !noLinks || !paths) return { path, entry };

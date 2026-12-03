@@ -78,9 +78,52 @@ for (const [kind, channel] of [
         trips.push(count() - before);
         return result;
       });
-      const again = new OpfsFs(root, reader);
+      const durableKey = reader.recoveryRead ? 'recoveryRead' : 'fresh',
+        readOwnership = reader[durableKey].bind(reader);
+      let owned = 0,
+        ownershipTrips = 0;
+      const ownerReads = t.mock.method(reader, durableKey, async (paths) => {
+        if (paths.length !== 2 || paths[0] !== '/old' || paths[1] !== intent.path)
+          return readOwnership(paths);
+        owned++;
+        const before = count(),
+          result = await readOwnership(paths);
+        ownershipTrips += count() - before;
+        return result;
+      });
+      const watch = (handle, method) => t.mock.method(Object.getPrototypeOf(handle), method),
+        handles = [
+          watch(root, 'getDirectoryHandle'),
+          watch(root, 'getFileHandle'),
+          watch(root, 'getUniqueId'),
+        ];
+      const file = await src.getFileHandle('file');
+      const fileId = watch(file, 'getUniqueId'),
+        snap = watch(file, 'getFile');
+      const again = new OpfsFs(root, reader),
+        remove = again.removeReserved.bind(again);
+      let measured;
+      t.mock.method(again, 'removeReserved', async (...args) => {
+        const metrics = [...handles, fileId, snap],
+          before = metrics.map((m) => m.mock.callCount());
+        try {
+          return await remove(...args);
+        } finally {
+          measured = metrics.map((m, i) => m.mock.callCount() - before[i]);
+        }
+      });
       await again.reconcile();
-      observed.mock.restore();
+      for (const m of [...handles, fileId, snap, ownerReads, observed]) m.mock.restore();
+      const ancestors = deep.split('/').length,
+        expectedUnlinks = paths.length - ancestors - 1;
+      assert.equal(owned, expectedUnlinks);
+      if (sql || factory) assert.equal(ownershipTrips, owned);
+      const [directories, files, dirIds, fileIds, filesRead] = measured;
+      assert.ok(directories <= 2 * paths.length + 2);
+      assert.equal(files, 2);
+      assert.ok(dirIds <= 2 * paths.length + 1);
+      assert.equal(fileIds, 2);
+      assert.equal(filesRead, 2);
       assert.equal(reads.flat().length, rows.length + 1);
       assert.equal(new Set(reads.flat()).size, rows.length + 1);
       assert.ok(reads.every((batch) => batch.length <= 64));

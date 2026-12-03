@@ -413,10 +413,11 @@ async function install(kernel, name) {
   }
 }
 
-async function kernelWith(t) {
+async function kernelWith(t, prepare) {
   const kernel = await createNodeKernel({ users: 'off' });
   t.after(() => kernel.terminate());
   await install(kernel, 'wasm-tls-engine');
+  await prepare?.(kernel);
   await kernel.writeFile('/node_modules/tlsd/package.json', PACKAGE);
   await kernel.writeFile('/node_modules/tlsd/bin/tlsd.mjs', SERVER);
   await kernel.writeFile('/node_modules/tlsd/bin/tlsc.mjs', CLIENT);
@@ -896,3 +897,42 @@ test("on a listener that asks for an optional client certificate, a selected con
     JSON.stringify(seen)
   );
 });
+
+test(
+  "a listener's ca: [] trusts no client certificate, as in Node, where it fell back to the bundled roots: a strict listener or secure() refuses a client the roots trust and an optional one reports it unauthorized; a falsy ca still means the roots (#2320)",
+  TIMEOUT,
+  async (t) => {
+    const root = makeCa('a root the bundle trusts');
+    const run = await kernelWith(t, (kernel) =>
+      kernel.writeFile('/node_modules/@ai-ecoverse/wasm-tls-engine/dist/roots.der', root.der)
+    );
+    const own = selfSigned('localhost');
+    const client = root.rsaClient('client.test');
+    const serve = (tls, mode) =>
+      run({
+        mode,
+        tls: { cert: own.cert, key: own.key, ...tls },
+        clients: [{ name: 'c', tls: { ca: own.cert, cert: client.cert, key: client.key } }],
+      });
+    const verdict = ({ server, clients }) =>
+      server[0]?.tls
+        ? [
+            server[0].tls.authorized,
+            server[0].tls.authorizationError ?? null,
+            server[0].tls.peerCertificates[0] === client.der.toString('base64'),
+          ]
+        : ['refused', Boolean(clients.c.error), server.length];
+    assert.deepEqual(verdict(await serve({ requestCert: true })), [true, null, true]);
+    assert.deepEqual(verdict(await serve({ ca: [], requestCert: true })), ['refused', true, 0]);
+    const secured = await serve({ ca: [], requestCert: true }, 'secure');
+    assert.ok(secured.server[0]?.accept && secured.clients.c.error, JSON.stringify(secured));
+    assert.deepEqual(
+      verdict(await serve({ ca: [], requestCert: true, rejectUnauthorized: false })),
+      [false, 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', true]
+    );
+    assert.deepEqual(
+      verdict(await serve({ ca: '', requestCert: true, rejectUnauthorized: false })),
+      [true, null, true]
+    );
+  }
+);

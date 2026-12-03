@@ -175,7 +175,7 @@ export async function serverOf(proc: SecureProcess, req: ServeRequest): Promise<
     : { engine: await engineOf(proc, { ...req, select: true }), leaf: undefined };
   let mine: TlsStore | undefined;
   try {
-    mine = req.ca && req.ca.length > 0 ? storeOf(engine, req.ca) : undefined;
+    mine = req.ca !== undefined ? storeOf(engine, req.ca) : undefined;
     const flags = flagsOf(req);
     const store =
       mine ??
