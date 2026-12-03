@@ -39,8 +39,13 @@ async function installCopy(kernel) {
   }
 }
 
-for (const op of ['copy', 'rename', 'link']) {
-  test(`${op === 'copy' ? 'WASI copy' : 'glue ' + op} rechecks a destination parent which the process still sees as missing (#2169)`, async (t) => {
+const creates = ['mkdir', 'symlink', 'mknod', 'mkfifo', 'open', 'rename-slash'];
+const rows = [
+  ...['copy', 'rename', 'link', ...creates].map((op) => ({ op, allowed: true })),
+  ...creates.map((op) => ({ op, allowed: false })),
+];
+for (const { op, allowed } of rows) {
+  test(`${op === 'copy' ? 'WASI copy' : 'glue ' + op} ${allowed ? 'uses' : 'refuses'} a peer-created parent which the process still sees as missing`, async (t) => {
     const root = memoryRoot(),
       meta = new MemoryMeta(),
       peer = new OpfsFs(root, meta);
@@ -58,13 +63,19 @@ for (const op of ['copy', 'rename', 'link']) {
         );
     }
     await kernel.writeFile(`${cwd}/src`, 'kept\n', { mode: 0o666 });
+    if (op === 'rename-slash') {
+      await kernel.writeFile(`${cwd}/tree/marker`, 'moved');
+      await kernel.chmod(`${cwd}/tree`, 0o777);
+    }
     if (op !== 'copy') await kernel.chmod(cwd, 0o300);
     let pid,
       made = false;
     t.mock.method(performance, 'now', () => 1234);
     setTestSyscallHook(async (c) => {
       if (c.pid !== pid || c.op !== 'proc-alarm' || made) return;
-      await peer.mkdir(`${cwd}/parent`, { owner: { uid: 0, gid: 0, mode: 0o733 } });
+      await peer.mkdir(`${cwd}/parent`, {
+        owner: { uid: 0, gid: 0, mode: allowed ? 0o733 : 0o700 },
+      });
       made = true;
     });
     t.after(() => setTestSyscallHook(undefined));
@@ -76,9 +87,23 @@ for (const op of ['copy', 'rename', 'link']) {
       },
     });
     assert.equal(made, true, JSON.stringify(r));
-    assert.deepEqual(r, { status: 0, stdout: '', stderr: '' });
-    if (op !== 'link') assert.equal(await peer.readFile(`${cwd}/parent/leaf`), 'kept\n');
-    else assert.equal(await peer.exists(`${cwd}/parent/leaf`), false);
+    assert.deepEqual(r, { status: allowed ? 0 : 2, stdout: '', stderr: '' });
+    const leaf = `${cwd}/parent/leaf`;
+    if (!allowed) {
+      await assert.rejects(peer.lstat(leaf), { code: 'ENOENT' });
+      assert.equal(await peer.readFile(`${cwd}/src`), 'kept\n');
+      if (op === 'rename-slash') assert.equal(await peer.readFile(`${cwd}/tree/marker`), 'moved');
+      return;
+    }
+    if (op === 'link') assert.equal(await peer.exists(leaf), false);
+    else if (op === 'mkdir') assert.equal((await peer.stat(leaf)).isDirectory, true);
+    else if (op === 'symlink') assert.equal(await peer.readlink(leaf), '../src');
+    else if (op === 'mkfifo') assert.equal((await peer.lstat(leaf)).isFifo, true);
+    else if (op === 'mknod') assert.equal((await peer.lstat(leaf)).isFile, true);
+    else if (op === 'rename-slash') {
+      assert.equal(await peer.readFile(`${leaf}/marker`), 'moved');
+      assert.equal(await peer.exists(`${cwd}/tree`), false);
+    } else assert.equal(await peer.readFile(leaf), op === 'open' ? 'created' : 'kept\n');
     if (op !== 'rename') assert.equal(await peer.readFile(`${cwd}/src`), 'kept\n');
     else assert.equal(await peer.exists(`${cwd}/src`), false);
   });
