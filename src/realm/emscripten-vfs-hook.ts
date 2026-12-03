@@ -153,7 +153,9 @@ export function mountVfsIntoEmscripten(
       if (!bridge.owners) Fs.ignorePermissions = true;
       (Fs.sliccChdirAt ?? Fs.chdir).call(Fs, cwd);
     } catch (err) {
-      warn(`cannot chdir to ${cwd}: errno ${(err as { errno?: unknown }).errno}`);
+      const errno = (err as { errno?: unknown }).errno;
+      if (errno !== wasiErrno('ENOENT') || !deps.held || deps.held.alive())
+        warn(`cannot chdir to ${cwd}: errno ${errno}`);
     } finally {
       Fs.ignorePermissions = previous;
     }

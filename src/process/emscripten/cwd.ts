@@ -3,7 +3,8 @@ import { physicalPath } from '../../fs/physical-path.ts';
 import { type CwdAnswer, HeldCwd, type HeldCwdReply } from '../../kernel/held-cwd.ts';
 import type { WasmSyscall } from '../../kernel/process.ts';
 import type { HeldCwdInit } from '../../kernel/protocol.ts';
-import { departedPath } from '../../realm/emscripten-held-cwd.ts';
+import { departedPath, parentStep } from '../../realm/emscripten-held-cwd.ts';
+import { DEPARTED_PARENT } from '../../realm/sync-fs-wire.ts';
 import type { SearchKind } from '../wasi/wasi-files.ts';
 import type { WasiHost } from '../wasi/wasi-host.ts';
 import { EM, EmError } from './errno.ts';
@@ -83,6 +84,15 @@ export class EmCwd {
       : `${base === '/' ? '' : base}/${raw}`;
     if (from === undefined) throw new EmError(EM.NOENT);
     return this.host.fds.resolve(0, from, kind, follow);
+  }
+
+  up(raw: string): boolean {
+    if (!this.held || !parentStep(raw) || !this.gone()) return false;
+    const reply = this.call({ op: 'cwd-chdir', path: '..', fd: DEPARTED_PARENT }) as HeldCwdReply;
+    if (reply.path === undefined || !this.held.moved(reply, reply.path))
+      throw new EmError(EM.NOENT);
+    this.path = reply.path;
+    return true;
   }
 
   fchdir(fd: number): void {

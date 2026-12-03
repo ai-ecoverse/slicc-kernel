@@ -4170,6 +4170,13 @@ export class Launcher {
       cwdSlot: slot,
       cwdState: this.cwds.stateOf(slot),
       cwdParent: (search) => this.cwds.departedParent(this.cwdSlots.get(pid), search),
+      cwdUp: (search) =>
+        this.cwds.enterParent(
+          () => this.cwdSlots.get(pid),
+          (at) => this.base.lstat(at),
+          search,
+          (next, at) => this.installCwd(pid, next, at)
+        ),
       cwdRoute: () => {
         const loc = this.cwds.location(this.cwdSlots.get(pid));
         return loc && !loc.dead && typeof loc.ino === 'string'
@@ -4204,7 +4211,10 @@ export class Launcher {
     const slot = dir
       ? this.cwds.holdKnown(dir.meta.dir, dir.id, dir.meta.detached === true, dir.snapshot)
       : await this.cwds.hold(path);
-    const at = dir?.meta.dir ?? path;
+    return this.installCwd(pid, slot, dir?.meta.dir ?? path);
+  }
+
+  private installCwd(pid: number, slot: number, at: string): HeldCwdReply {
     this.cwdPaths.set(pid, at);
     this.cwds.release(this.cwdSlots.get(pid));
     this.cwdSlots.set(pid, slot);

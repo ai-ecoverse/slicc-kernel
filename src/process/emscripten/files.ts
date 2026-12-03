@@ -1067,7 +1067,10 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
     lookup(ctx, dirfd, str(ptr), empty, undefined, follow);
   const fds = () => ctx.host.fds;
   const table: WebAssembly.ModuleImports = {
-    __syscall_chdir: negated((p: number) => ctx.cwd.chdir(at(AT_FDCWD, p))),
+    __syscall_chdir: negated((p: number) => {
+      const raw = str(p);
+      if (!ctx.cwd.up(raw)) ctx.cwd.chdir(lookup(ctx, AT_FDCWD, raw));
+    }),
     __syscall_fchdir: negated((fd: number) => ctx.cwd.fchdir(fd)),
     __syscall_getcwd: negated((buf: number, size: number) => {
       if (size === 0) return -EM.INVAL;

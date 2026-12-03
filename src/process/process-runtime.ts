@@ -827,7 +827,8 @@ function mountProcessVfs(
   };
   holdingCwd(Fs, held, (path, fd) => {
     if (fd === undefined) return ask({ op: 'cwd-chdir', path }) as HeldCwdReply;
-    const reply = transport.call({ op: 'cwd-chdir', fd, path }, Infinity, 'fchdir');
+    const label = fd < 0 ? 'cwd-chdir' : 'fchdir';
+    const reply = transport.call({ op: 'cwd-chdir', fd, path }, Infinity, label);
     if (!reply.ok) throw new Fs.ErrnoError(wasiErrno(reply.errno));
     return reply.kind === 'json' ? (reply.json as HeldCwdReply) : {};
   });
