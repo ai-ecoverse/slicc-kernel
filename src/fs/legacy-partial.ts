@@ -8,6 +8,8 @@ export const sameMigration = (a: Migration, b: Migration): boolean =>
   a.source === b.source &&
   a.parent === b.parent &&
   a.target === b.target;
+export const samePhase = (a: Migration | undefined, b: Migration | undefined): boolean =>
+  a && b ? sameMigration(a, b) && a.preparing === b.preparing : a === b;
 const PART = 64 * 1024;
 type Handle = FileSystemDirectoryHandle | FileSystemFileHandle;
 

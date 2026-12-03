@@ -86,7 +86,7 @@ for (const missing of ['stable ID', 'exclusive create'])
   test('a root without ' + missing + ' cannot start a legacy migration', async (t) => {
     const { root, src, fs, meta, intent } = await fixture(t, 'memory');
     if (missing === 'stable ID') src.getUniqueId = undefined;
-    else root.createExclusiveChild = undefined;
+    else root.prepareExclusiveDirectory = undefined;
     await fs.reconcile();
     assert.equal((await meta.under(intent))[0].rename.unverifiedSource, true);
     await assert.rejects(root.getDirectoryHandle('new'), { name: 'NotFoundError' });
