@@ -70,8 +70,12 @@ export function run(model, config, { limit = LIMIT_MS } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, { cwd: DIR, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
+    let err = '';
     child.stdout.on('data', (d) => {
       out += d;
+    });
+    child.stderr.on('data', (d) => {
+      err = (err + d).slice(-2000);
     });
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
@@ -81,13 +85,13 @@ export function run(model, config, { limit = LIMIT_MS } = {}) {
       clearTimeout(timer);
       reject(e);
     });
-    child.once('close', (exit) => {
+    child.once('close', (exit, signal) => {
       clearTimeout(timer);
       const last = out.trim().split('\n').pop();
       try {
         resolve({ ...JSON.parse(last), exit });
       } catch {
-        resolve({ status: 'error', exit, output: out.slice(-2000) });
+        resolve({ status: 'error', exit, signal, output: out.slice(-2000), stderr: err });
       }
     });
   });
@@ -112,9 +116,19 @@ export function stamp(model) {
 }
 
 export function verdict(config, result) {
+  let died = '';
+  if (result.status === 'error') {
+    const how = result.signal ? `killed by ${result.signal}` : `exit ${result.exit}`;
+    const tail = (result.stderr || result.output || '').trim().split('\n').slice(-3).join(' | ');
+    died = `: ${how}${tail ? `, ${tail}` : ''}`;
+  }
   if (config.broken)
-    return result.exit === 12 || result.exit === 13 ? null : `did not break (${result.status})`;
-  return result.exit === 0 ? null : `${result.status}${result.name ? ` ${result.name}` : ''}`;
+    return result.exit === 12 || result.exit === 13
+      ? null
+      : `did not break (${result.status}${died})`;
+  return result.exit === 0
+    ? null
+    : `${result.status}${result.name ? ` ${result.name}` : ''}${died}`;
 }
 
 function stale(m) {
