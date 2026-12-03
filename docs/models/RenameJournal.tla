@@ -19,14 +19,15 @@
      RFailed       failedPrivateFile() (FixPending), still inside the exclusive admission: a durable
                    read that finds no record is a plain error and frees both names; a record, or a
                    read that fails, goes through deferReplay() and holdReplay(), which reserve both
-                   names, and the call is EINPROGRESS
+                   names (FixCommittedTarget: "new" not once copyCommitted() proves the move), and
+                   the call is EINPROGRESS. Only a failure before the move gets here
      RCommit       commitPrivateCopy(): meta.get of both rows, then meta.move, which leaves at "old"
                    a vacated mark with a new inode and the copy's manifest (copyCommit: the stamp of
                    the source as copyBytes read it). A move that throws may have landed: the rename
-                   (liveFile) rereads the rows, and goes on as committed if the mark proves it
+                   (onFileCommit) rereads the rows, and goes on as committed if the mark proves it
      RRelease      releaseSource(): the wait goes, "old" is reserved (syncSourceReservation), then
                    the intent becomes cleanup-only (sourceCleanup = the mark's inode). The rename
-                   (liveFile) ignores a failure here: it has committed, and returns
+                   (onFileCommit) ignores a failure here: it has committed, and returns
      Cl*           cleanSource(), slot c: the per-intent lock (ClLock: localCleanup, and a Web Lock
                    where there is one), the record and the mark (ClCheck), removeReserved() ->
                    removeOne() opens the source and compares it with the manifest (ClProbe),
@@ -34,9 +35,9 @@
                    again (ClRecheck) and removes (ClRemove); then the mark gets a new inode (ClMark),
                    the intent is retired and the reservation dropped (ClRetire). A failed or refused
                    removal keeps the record and the reservation
-     RCleaned      the rename returns once its cleanSource() has; what follows the cleanup
-                   (restamp, the notices) may throw, which reaches failedPrivateFile too, so a
-                   committed rename can be EINPROGRESS
+     RCleaned      the rename returns once its cleanSource() has. Once the move is done
+                   (onFileCommit), what follows it may throw (the cleanup, restamp, the notices):
+                   privateFileCopy logs it and returns, so a committed rename succeeds
      UStart/UEnd   writeFile or rm by name from a program: gate.enter, reservedOp(), the call, which
                    checks the reservations again (refuse()). For a reserved name reservedOp retries
                    (retrySource: cleanSource() for a cleanup record, one attempt in flight; for a copy
@@ -86,20 +87,20 @@
      FixSerialize    cleanups of one intent run one at a time: localCleanup in a realm, the Web Lock
                      across tabs (#2253, ce7e157b); without it a nudged replay's cleanup and a
                      conflicting call's retry of it overlap
-     FixPending      #2428 (45bf1f81, on #2322's replay): a private file rename whose outcome is
-                     not known (failedPrivateFile) is EINPROGRESS with both names reserved before its
+     FixPending      #2428 (on #2322's replay): a private file rename whose outcome is not known
+                     (failedPrivateFile) is EINPROGRESS with both names reserved before its
                      exclusive admission ends, a deferred replay of an uncommitted copy reserves both
-                     (holdReplay's privateTarget), a proved commit frees "new" (liveFile in
+                     (holdReplay's privateTarget), a proved commit frees "new" (onFileCommit in
                      commitPrivateCopy, observeRollPhase), and the replay compares instead of copying
                      over the destination (#2322's admitReplay and replayCopy). Without it (main), a
                      failed call leaves its copy record live with nothing reserving the names: a
                      write returns, and the next replay copies the source over the destination or
                      moves a file written later (#2424)
-     FixCommittedTarget  proposed, not in the code at 45bf1f81: holdReplay reserves "new" only while
-                     the copy's move is not durable. Without it a replay of a committed copy whose
+     FixCommittedTarget  #2428 (1d0e08cf): holdReplay reserves "new" only while copyCommitted() does
+                     not prove the move. Without it (45bf1f81) a replay of a committed copy whose
                      cleanup-only write fails reserves "new" again, and a write to "new" that races
-                     the nudged replay is EBUSY after the rename returned (the next call on "new"
-                     frees it, through observeRollPhase)
+                     the nudged replay, or the first one after a boot, is EBUSY after the rename
+                     returned
    With FixPending, the reservations alone keep "old" unwritten until its cleanup ends, so
    RenameJournalBrokenStamp.cfg takes the stamp out of main (FixPending FALSE), where a move that
    throws but lands leaves "old" writable; the stamp is still what guards against writers outside
@@ -115,36 +116,36 @@
    staged swap over an empty directory, legacy records (oldCopy, recoverLegacyTree, and cleanup
    records whose only evidence is physicalSource, #2340), the 250 ms and 500 ms waits (EBUSY, no
    effect), the replay's backoff (a nudge may come at any time), I/O errors in the rereads that
-   decide a reservation (observeRollPhase; the proposed check for FixCommittedTarget), which fail
-   closed, and edits of the same size within one clock tick (the stamp tells every write apart
+   decide a reservation (observeRollPhase, copyCommitted), which fail closed, and edits of the same size within one clock tick (the stamp tells every write apart
    here). Every kernel on the root runs this protocol: a pass says nothing about an older kernel,
    or any other writer, on the same root. A private root has one kernel at a time; the calls of a
    boot that stopped do not run on.
 
    Bounds: one rename, MaxOps calls by name, one write session, MaxCrashes stops, a file at "new"
-   or none. RenameJournal.cfg: MaxOps = 4, MaxCrashes = 3 (7.0 M states, 31 s and 650 MB on one
+   or none. RenameJournal.cfg: MaxOps = 4, MaxCrashes = 3 (5.7 M states, 23 s and 540 MB on one
    core). Each Broken configuration has the fewest that break it. MaxOps = 5 with MaxCrashes = 4
-   holds too (26 M states, 2.9 GB, half a minute on 4 cores): run that by hand after changing the
+   holds too (22 M states, 2.8 GB, half a minute on 4 cores): run that by hand after changing the
    model. No symmetry: the names and the cleanup slots play different parts.
 
-   Code (compared with this model at 45bf1f81, #2428; `npm run models -- --stamp RenameJournal`
+   Code (compared with this model at 1d0e08cf, #2428; `npm run models -- --stamp RenameJournal`
    after comparing again):
      src/fs/opfs.ts OpfsFs.privateOp 0eb6dca0
      src/fs/opfs.ts OpfsFs.usePrivateCopy 8736f574
      src/fs/opfs.ts OpfsFs.moveTo 01ae749d
      src/fs/opfs.ts OpfsFs.privateCopy d318d086
-     src/fs/opfs.ts OpfsFs.privateFileCopy 0ceca23b
+     src/fs/opfs.ts OpfsFs.privateFileCopy ae3fe333
      src/fs/opfs.ts OpfsFs.failedPrivateFile e93fad74
-     src/fs/opfs.ts OpfsFs.commitPrivateCopy ff8dfb5f
+     src/fs/opfs.ts OpfsFs.commitPrivateCopy 66a1b57c
      src/fs/opfs.ts OpfsFs.retireIntent bea3993f
      src/fs/opfs.ts OpfsFs.releaseSource 252d59fa
      src/fs/opfs.ts OpfsFs.removeReserved b4ba061e
      src/fs/opfs.ts OpfsFs.cleanSource 75821368
      src/fs/opfs.ts OpfsFs.copyBytes 835a2f79
      src/fs/opfs.ts OpfsFs.writeCopy 1fb2ef4d
-     src/fs/opfs.ts OpfsFs.observeRollPhase ab5ffb22
-     src/fs/opfs.ts OpfsFs.holdReplay 434f23ba
-     src/fs/opfs.ts OpfsFs.deferReplay afd28c87
+     src/fs/opfs.ts OpfsFs.copyCommitted 3645fd27
+     src/fs/opfs.ts OpfsFs.observeRollPhase 89d34148
+     src/fs/opfs.ts OpfsFs.holdReplay d3d0d4bd
+     src/fs/opfs.ts OpfsFs.deferReplay d7f268a5
      src/fs/opfs.ts OpfsFs.nudgeReplay 721d1f0e
      src/fs/opfs.ts OpfsFs.retrySource b2e1c3ae
      src/fs/opfs.ts OpfsFs.syncSourceReservation d7b54146
@@ -152,9 +153,9 @@
      src/fs/opfs.ts OpfsFs.refreshReservation 8a4d56aa
      src/fs/opfs.ts OpfsFs.reservationAt da3b9a8a
      src/fs/opfs.ts OpfsFs.intend 961fe0b5
-     src/fs/opfs.ts OpfsFs.finishRenames f5017ee0
+     src/fs/opfs.ts OpfsFs.finishRenames 8d60625b
      src/fs/opfs.ts OpfsFs.replayWithLock 38224df7
-     src/fs/opfs.ts OpfsFs.finishRename 2a12cfda
+     src/fs/opfs.ts OpfsFs.finishRename 93e9bd9a
      src/fs/opfs.ts OpfsFs.replayRecord 26840a16
      src/fs/opfs.ts OpfsFs.resumeCopiedTree fef08cd0
      src/fs/opfs.ts OpfsFs.admitReplay 428df71f
@@ -251,7 +252,7 @@ Unreserve == rsv' = FALSE /\ stalled' = FALSE /\ rsvNew' = FALSE
 MarkDone == mark.vac /\ mark.st # None
 
 \* holdReplay(): a local wait, "old" reserved, and "new" for a copy record (FixPending); with
-\* FixCommittedTarget not once the copy's commit is durable
+\* FixCommittedTarget not once copyCommitted() proves the move
 Hold(rc, done) ==
   /\ rsv' = TRUE /\ stalled' = TRUE
   /\ rsvNew' = (FixPending /\ rc.ph = "copy" /\ ~(FixCommittedTarget /\ done))
@@ -389,7 +390,7 @@ RFailed ==
                  specs, removedLive, refused>>
 
 \* commitPrivateCopy(): meta.get([from, to]), then meta.move unless that was done. A move that
-\* throws may have landed; the rename (liveFile, FixPending) then rereads and goes on if it did
+\* throws may have landed; the rename (onFileCommit, FixPending) then rereads and goes on if it did
 RCommit ==
   /\ alive /\ r.pc = "commit"
   /\ LET Next1 == IF FixCleanupPhase THEN "release" ELSE "premove"
@@ -431,8 +432,8 @@ Spawn(id, by) ==
   /\ rsv' = TRUE
 
 \* releaseSource(): the wait goes and "old" is reserved, the intent becomes cleanup-only (a write
-\* that fails may have landed), then cleanSource(). The rename (liveFile, FixPending) ignores
-\* the failure: it has committed, and returns
+\* that fails may have landed), then cleanSource(). The rename (onFileCommit, FixPending)
+\* ignores the failure: it has committed, and returns
 RRelease ==
   /\ alive /\ r.pc = "release" /\ HasFree
   /\ \/ /\ rec' = [ph |-> "clean", id |-> r.id, retry |-> FALSE]
@@ -443,8 +444,7 @@ RRelease ==
         /\ cl' = cl
         /\ IF Rename /\ FixPending
            THEN /\ rsv' = TRUE /\ stalled' = FALSE /\ rsvNew' = FALSE
-                /\ \/ Done
-                   \/ PostFail
+                /\ Done
            ELSE IF Rename
            THEN /\ r' = [r EXCEPT !.pc = "done"] /\ gate' = FALSE
                 /\ rsv' = TRUE /\ stalled' = FALSE /\ rsvNew' = FALSE
@@ -455,16 +455,10 @@ RRelease ==
   /\ UNCHANGED <<alive, crashes, phys, mark, newRow, lockH, u, wr, ops, renamed, nextO,
                  removedLive, refused>>
 
-\* what follows the cleanup in commitPrivateCopy (restamp, the notices) may throw; with
-\* FixPending that reaches failedPrivateFile too
-PostFail ==
-  /\ FixPending /\ r' = [r EXCEPT !.pc = "failed"]
-  /\ UNCHANGED <<gate, booting, specs>>
-
 \* the rename returns once its cleanSource() has (cleanSource catches what removal throws)
 RCleaned ==
   /\ alive /\ r.pc = "cleaning" /\ cl[r.slot].pc = "free"
-  /\ Done \/ (Rename /\ PostFail)
+  /\ Done
   /\ UNCHANGED <<alive, crashes, phys, mark, newRow, rec, rsv, stalled, rsvNew, cl, lockH, u, wr,
                  ops, renamed, nextO, removedLive, refused>>
 
