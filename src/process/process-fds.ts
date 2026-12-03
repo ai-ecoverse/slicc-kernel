@@ -1,7 +1,7 @@
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { STATUS_FLAGS } from '../kernel/fd-table.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
-import type { MountLine } from '../kernel/proc-info.ts';
+import { type MountLine, PROC_FD_DIR_MODE, type ProcOwner } from '../kernel/proc-info.ts';
 import {
   checkLiveInode,
   type LiveFsNode,
@@ -882,18 +882,17 @@ export function fdOfPath(
   return /^(?:\/|\/\.)+$/.test(alias.tail) ? alias.fd : undefined;
 }
 
-const DIR_MODE = 0o040555;
 const LINK_MODE = 0o120700;
 
-function syntheticAttr(mode: number, ino: number): object {
+function syntheticAttr(mode: number, ino: number, owner?: ProcOwner): object {
   const now = new Date();
   return {
     dev: 1,
     ino,
     mode,
     nlink: 1,
-    uid: 0,
-    gid: 0,
+    uid: owner?.uid ?? 0,
+    gid: owner?.gid ?? 0,
     rdev: 0,
     size: 0,
     atime: now,
@@ -912,7 +911,7 @@ interface FdDirNode {
   };
 }
 
-function describeFdDir(Fs: ProcessFs): void {
+function describeFdDir(Fs: ProcessFs, owner?: () => ProcOwner): void {
   let dir: FdDirNode | undefined;
   try {
     dir = Fs.lookupPath?.('/proc/self/fd', { follow: true })?.node as FdDirNode | undefined;
@@ -924,12 +923,12 @@ function describeFdDir(Fs: ProcessFs): void {
   if (!dir || !lookup || ops.getattr) return;
   dir.node_ops = {
     ...ops,
-    getattr: () => syntheticAttr(DIR_MODE, 1),
+    getattr: () => syntheticAttr(PROC_FD_DIR_MODE, 1, owner?.()),
     lookup: (parent, name) => {
       const entry = lookup(parent, name);
       entry.node_ops = {
         ...entry.node_ops,
-        getattr: () => syntheticAttr(LINK_MODE, entry.id ?? 0),
+        getattr: () => syntheticAttr(LINK_MODE, entry.id ?? 0, owner?.()),
       };
       return entry;
     },
@@ -1089,14 +1088,15 @@ function reopenLive(
 
 export function useDevFd(
   Fs: ProcessFs,
-  reopen?: (stream: ProcessStream, flags: number) => ProcessStream | undefined
+  reopen?: (stream: ProcessStream, flags: number) => ProcessStream | undefined,
+  owner?: () => ProcOwner
 ): void {
   if (typeof Fs.open !== 'function') return;
   try {
     Fs.symlink?.('/proc/self/fd', '/dev/fd');
   } catch {}
   linkStdio(Fs);
-  describeFdDir(Fs);
+  describeFdDir(Fs, owner);
   const fdOf = (path: unknown): number | undefined =>
     typeof path === 'string' ? fdOfPath(Fs, path) : undefined;
   const lookup = Fs.lookupPath?.bind(Fs);

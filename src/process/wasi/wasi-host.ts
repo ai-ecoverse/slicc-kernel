@@ -8,6 +8,7 @@ import { type Cred, type CredChange, MAX_GROUPS } from '../../kernel/cred.ts';
 import { DEVICE_NAME, type DeviceMetaChange } from '../../kernel/devices.ts';
 import type { DeviceMeta, KernelFdKind } from '../../kernel/fd-table.ts';
 import type { HeldCwd } from '../../kernel/held-cwd.ts';
+import type { ProcOwner } from '../../kernel/proc-info.ts';
 import type { FdInfo } from '../../kernel/process.ts';
 import { KERNEL_SIGINFO, kernelSignalWord, SIG, type SigInfo } from '../../kernel/signals.ts';
 import type { SpawnAttributes, SpawnDirectory } from '../../kernel/spawn-setup.ts';
@@ -898,6 +899,16 @@ export class WasiHost {
     return mask === undefined ? this.umasks.get() : this.umasks.set(mask);
   }
 
+  procFdOwner(): ProcOwner {
+    return this.o.kernel.call({ op: 'proc-fd-owner' }) as ProcOwner;
+  }
+
+  prctl(option: number, arg: number, out: number): void {
+    this.mem.bytes(out, 4);
+    const result = this.o.kernel.call({ op: 'proc-prctl', option, arg }) as number;
+    this.mem.view().setInt32(out, result, true);
+  }
+
   private copyImport(): WasiFunction {
     const { fds } = this;
     const place = (dirfd: number, raw: string, follow = true): string => {
@@ -1022,10 +1033,10 @@ export class WasiHost {
     ): { uid?: number; gid?: number } | undefined => {
       if (typeof path !== 'string') return fdOwned(path);
       const alias = this.fdAlias(path);
-      if (alias && !follow) return alias.stdio ? ROOT_IDS : undefined;
       if (alias) {
+        if (!follow && alias.stdio) return ROOT_IDS;
         this.openFd(alias.fd);
-        return fdOwned(this.ref(alias.fd));
+        return follow ? fdOwned(this.ref(alias.fd)) : this.procFdOwner();
       }
       if (this.synthetic(path)) return ROOT_IDS;
       if (kernelDev(path)) return devSync(dev, devStat(path, follow));
@@ -1272,6 +1283,7 @@ export class WasiHost {
         }),
       umount2: (tp: number, tl: number, flags: number) =>
         void this.o.kernel.call({ op: 'umount', target: path(tp, tl), flags }),
+      prctl: (option: number, arg: number, out: number) => void this.prctl(option, arg, out),
       cred_get: (out: number) => {
         const cred = this.creds.get();
         const view = mem.view();

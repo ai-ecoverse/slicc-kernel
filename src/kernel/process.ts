@@ -94,7 +94,13 @@ import { NO_TRANSPORT } from './net/network.ts';
 import { Resolver } from './net/resolver.ts';
 import { Routes } from './net/routes.ts';
 import { changesDirectory, type DirectoryChange, OpenDirectory } from './open-directory.ts';
-import type { BinfmtLine, MountLine, ProcessListing } from './proc-info.ts';
+import {
+  type BinfmtLine,
+  type MountLine,
+  PROC_FD_DIR_MODE,
+  type ProcessListing,
+  procOwner,
+} from './proc-info.ts';
 import type { DlState, ForkState } from './protocol.ts';
 import { PTY_OPS, type PtySyscall, type PtyTable, ptsNumber, ptySyscall, sizeKey } from './pty.ts';
 import { type RunRequest, runChild } from './run-child.ts';
@@ -249,6 +255,8 @@ export type WasmSyscall = { rootVersion?: number } & (
     }
   | { op: 'fd-renumber'; from: number; to: number; keep?: boolean }
   | { op: 'proc-umask'; mask?: number }
+  | { op: 'proc-prctl'; option: number; arg: number }
+  | { op: 'proc-fd-owner' }
   | { op: 'cwd-check' }
   | { op: 'cwd-route' }
   | { op: 'cwd-parent' }
@@ -514,6 +522,8 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'fd-list',
   'proc-alarm',
   'proc-umask',
+  'proc-prctl',
+  'proc-fd-owner',
   'cwd-check',
   'cwd-chdir',
   'proc-cred',
@@ -675,6 +685,8 @@ const flockHooked = new WeakSet<OpenFile>();
 
 const DYING: SyncFsResult = { ok: false, errno: 'EINTR', message: 'the process is being killed' };
 
+const PR_GET_DUMPABLE = 3;
+const PR_SET_DUMPABLE = 4;
 const HOSTS_ONLY = new Resolver({ routes: new Routes() });
 
 export interface WasmProcessOptions {
@@ -3029,6 +3041,13 @@ export class WasmProcess {
     return { ok: true, kind: 'json', json: await (prepared ? prepared() : this.spawn(req)) };
   }
 
+  private prctl(option: number, arg: number): number {
+    if (option === PR_GET_DUMPABLE) return Number(this.dumpable);
+    if (option !== PR_SET_DUMPABLE || (arg !== 0 && arg !== 1)) throw new KernelError('EINVAL');
+    this.dumpable = arg === 1;
+    return 0;
+  }
+
   private setCred(change: CredChange): Cred {
     const next = changeCred(this.cred, change);
     if (next.euid !== this.cred.euid || next.egid !== this.cred.egid) this.dumpable = false;
@@ -3129,6 +3148,10 @@ export class WasmProcess {
         return { ok: true, kind: 'json', json: copyCred(this.cred) };
       case 'proc-setcred':
         return { ok: true, kind: 'json', json: this.setCred(req.change) };
+      case 'proc-prctl':
+        return { ok: true, kind: 'json', json: this.prctl(req.option, req.arg) };
+      case 'proc-fd-owner':
+        return { ok: true, kind: 'json', json: procOwner(this, PROC_FD_DIR_MODE) };
       case 'dl-allowed':
         return {
           ok: true,

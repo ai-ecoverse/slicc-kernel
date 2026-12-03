@@ -120,17 +120,18 @@ test('a credential drop denies a same-UID peer proc links until a readable exec'
   t.after(() => kernel.terminate());
   const { uid, gid } = await kernel.users.add({ name: 'cone' });
   await install(kernel, 'wasix-python');
-  const after =
-    'import os, signal; print(os.readlink("/proc/self/cwd"),flush=True); signal.alarm(0)';
+  const own =
+    'assert "1" in os.listdir("/proc/self/fd"); print(os.readlink("/proc/self/cwd"), *(f"{s.st_uid}:{s.st_gid}" for s in (os.lstat("/proc/self/fd"), os.lstat("/proc/self/fd/1"))), flush=True)';
+  const after = `import os, signal; ${own}; signal.alarm(0)`;
   const before = [
     'import os,signal',
     `os.setresgid(${gid},${gid},${gid})`,
     `os.setresuid(${uid},${uid},${uid})`,
-    'print(os.readlink("/proc/self/cwd"),flush=True)',
+    own,
     'signal.alarm(0)',
     'child=os.fork()',
     'if child==0:',
-    ' print(os.readlink("/proc/self/cwd"),flush=True); signal.alarm(0); os._exit(0)',
+    ` ${own}; signal.alarm(0); os._exit(0)`,
     'assert os.waitpid(child,0)[1]==0',
     `os.execvp('python3',['python3','-c',${JSON.stringify(after)}])`,
   ].join('\n');
@@ -182,19 +183,24 @@ test('a credential drop denies a same-UID peer proc links until a readable exec'
       resumes[n].resolve();
     }
     const r = await target;
-    assert.deepEqual([r.status, r.stdout], [0, '/tmp\n/tmp\n/tmp\n'], r.stderr);
+    assert.deepEqual(
+      [r.status, r.stdout],
+      [0, `/tmp 0:0 0:0\n/tmp 0:0 0:0\n/tmp ${uid}:${gid} ${uid}:${gid}\n`],
+      r.stderr
+    );
   } finally {
     setTestSyscallHook(undefined);
     for (const resume of resumes) resume.resolve();
   }
 });
 
-test('an ordinary user can run an execute-only image without exposing its exe to a matching peer', {
-  timeout: 60000,
-}, async (t) => {
-  const kernel = await createNodeKernel({ users: 'enforce' });
+async function checkImage(t, emscripten) {
+  const kernel = await createNodeKernel({ users: 'enforce', emscripten });
   t.after(() => kernel.terminate());
-  await kernel.users.add({ name: 'cone' });
+  await install(kernel, 'wasm-coreutils');
+  await kernel.users.add({ name: 'first' });
+  const { uid, gid } = await kernel.users.add({ name: 'cone' });
+  await kernel.writeFile('/tmp/marker', 'visible');
   const path = '/node_modules/imagecheck/target.mjs';
   const commands = {
     target: { abi: 'js', module: 'target.mjs' },
@@ -210,7 +216,19 @@ test('an ordinary user can run an execute-only image without exposing its exe to
   );
   await kernel.writeFile(
     '/node_modules/imagecheck/peer.mjs',
-    `export default async function(ctx){try{await ctx.write(1,ctx.sync.fs.readlink(ctx.argv[1]));}catch(e){await ctx.write(1,e.code);}}`
+    `export default async function(ctx) {
+      const base = ctx.argv[1];
+      for (const name of ['exe', 'cwd', 'root']) {
+        let value;
+        try { value = ctx.sync.fs.readlink(base + '/' + name); }
+        catch (e) { value = e.code; }
+        await ctx.write(1, value + '\\n');
+      }
+      for (const name of ['', '/status', '/root']) {
+        const {uid, gid} = ctx.sync.fs.lstat(base + name);
+        await ctx.write(1, uid + ':' + gid + '\\n');
+      }
+    }`
   );
   for (const mode of [0o111, 0o555]) {
     await kernel.chmod(path, mode);
@@ -235,12 +253,43 @@ test('an ordinary user can run an execute-only image without exposing its exe to
         await Promise.race([entered.promise.then(() => true), target.then(() => false)]),
         true
       );
-      const peer = await kernel.run(['peer', `/proc/${pid}/exe`], { cwd: '/tmp', user: 'cone' });
-      assert.deepEqual(
-        [peer.status, peer.stdout],
-        [0, mode === 0o111 ? 'EACCES' : path],
-        peer.stderr
+      const base = `/proc/${pid}`;
+      const opts = { cwd: '/tmp', user: 'cone' };
+      const hidden = mode === 0o111;
+      const ids = `${uid}:${gid}\n`;
+      const owners = ids + (hidden ? '0:0\n' : ids).repeat(2);
+      const links = hidden ? 'EACCES\n'.repeat(3) : `${path}\n/tmp\n/\n`;
+      const peer = await kernel.run(['peer', base], opts);
+      assert.deepEqual([peer.status, peer.stdout], [0, links + owners], peer.stderr);
+      const stat = await kernel.run(
+        [
+          'stat',
+          '-c',
+          '%u:%g',
+          base,
+          base + '/status',
+          base + '/root',
+          '/proc/self/fd',
+          '/proc/self/fd/1',
+        ],
+        opts
       );
+      assert.deepEqual([stat.status, stat.stdout], [0, owners + ids.repeat(2)], stat.stderr);
+      const link = await kernel.run(['readlink', '-v', base + '/exe'], opts);
+      if (hidden) {
+        assert.equal(link.status, 1);
+        assert.match(link.stderr, /Permission denied/);
+      } else assert.deepEqual([link.status, link.stdout], [0, path + '\n'], link.stderr);
+      const through = await kernel.run(['cat', base + '/root/tmp/marker'], opts);
+      if (hidden) {
+        assert.notEqual(through.status, 0);
+        assert.match(through.stderr, /Permission denied/);
+      } else assert.deepEqual([through.status, through.stdout], [0, 'visible'], through.stderr);
+      for (const prefix of [base + '/cwd/..', base + '/root']) {
+        const via = () => kernel.run([prefix + '/bin/true'], opts);
+        if (hidden) await assert.rejects(via, { code: 'EACCES' });
+        else assert.equal((await via()).status, 0);
+      }
     } finally {
       release.resolve();
       setTestSyscallHook(undefined);
@@ -248,7 +297,15 @@ test('an ordinary user can run an execute-only image without exposing its exe to
     const r = await target;
     assert.deepEqual([r.status, r.stdout], [0, path], r.stderr);
   }
-});
+}
+
+for (const emscripten of ['glue', 'kernel']) {
+  test(
+    `an execute-only image hides proc links from JS and Emscripten peers (${emscripten})`,
+    { timeout: 60000 },
+    (t) => checkImage(t, emscripten)
+  );
+}
 
 test('a WASI program can stat, open and read /proc/self/exe as the program file, while lstat and readlink show the link (#1273)', {
   timeout: 120_000,

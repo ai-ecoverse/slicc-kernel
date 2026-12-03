@@ -6,6 +6,7 @@ import {
   type DeviceNodeInfo,
 } from '../../kernel/devices.ts';
 import type { DeviceMeta } from '../../kernel/fd-table.ts';
+import { PROC_FD_DIR_MODE, type ProcOwner } from '../../kernel/proc-info.ts';
 import { CBAUD, codeOf, IOCTL, type SerialTermios, TIOCM } from '../../kernel/serial-ioctl.ts';
 import { parseSyncFsStat, type SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
 import type { SyncSabRequestBody } from '../../realm/sync-sab-wire.ts';
@@ -240,8 +241,8 @@ function serialStat(node: DeviceNodeInfo): SyncFsBridgeStat {
   };
 }
 
-function linkStat(target: string): SyncFsBridgeStat {
-  return nodeStat(LINK | 0o777, target.length);
+function linkStat(target: string, owner?: ProcOwner): SyncFsBridgeStat {
+  return nodeStat(LINK | 0o777, target.length, owner);
 }
 
 export function* devStat(abs: string, follow: boolean): DevStep<SyncFsBridgeStat> {
@@ -265,9 +266,13 @@ export function* devStat(abs: string, follow: boolean): DevStep<SyncFsBridgeStat
       return follow ? serialStat(node.node) : linkStat(node.target);
     case 'link':
       if (!follow) return linkStat(node.target);
-      return node.fd === undefined ? nodeStat(DIR | 0o555) : yield* fdStat(node.fd, abs);
+      return node.fd === undefined
+        ? nodeStat(PROC_FD_DIR_MODE, 0, (yield { op: 'proc-fd-owner' }) as ProcOwner)
+        : yield* fdStat(node.fd, abs);
     case 'fd':
-      return follow ? yield* fdStat(node.fd, abs) : linkStat(yield* fdTarget(node.fd, abs));
+      return follow
+        ? yield* fdStat(node.fd, abs)
+        : linkStat(yield* fdTarget(node.fd, abs), (yield { op: 'proc-fd-owner' }) as ProcOwner);
   }
 }
 
