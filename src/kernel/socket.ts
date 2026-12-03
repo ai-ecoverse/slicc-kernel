@@ -227,7 +227,7 @@ export class KernelSocket implements KernelFile {
     return got;
   }
   get secured(): boolean {
-    return this.served || this.tlsDial || this.serving !== undefined || !!this.switch?.upgraded;
+    return !!(this.tlsFrom || this.served || this.tlsDial || this.serving || this.switch?.upgraded);
   }
   async write(bytes: Uint8Array, signal?: AbortSignal): Promise<number> {
     const { tx } = this.plain();

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { receiveRights, sendRights } from '../../src/kernel/fd-rights.ts';
+import { receiveRights, refusal, sendRights } from '../../src/kernel/fd-rights.ts';
 import { FdTable, OpenFile } from '../../src/kernel/fd-table.ts';
 import { upgradeSecure } from '../../src/kernel/net/tls-uplink.ts';
 import { KernelSocket, LoopbackNet } from '../../src/kernel/socket.ts';
@@ -24,6 +24,10 @@ test('a pending server connection rejects client TLS before creating an engine s
     { code: 'EINVAL' }
   );
   assert.equal(socket.tlsFrom, policy);
+});
+
+test('pending TLS descriptors are excluded from SCM_RIGHTS just like established sessions (#2331)', (t) => {
+  for (const domain of ['inet', 'unix']) assert.equal(refusal(pending(t, domain)), 'EPERM');
 });
 
 test('pending Unix sockets reject message I/O before inspecting ancillary data or readiness (#2331)', async (t) => {
