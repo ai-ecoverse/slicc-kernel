@@ -94,18 +94,23 @@ for (const backend of backends) {
     await assert.rejects(claim.createWritable(), { name: 'NotFoundError' });
   });
 
-  test(`${backend} keeps a claim when a direct writable closes after another aborts`, async (t) => {
-    const { dir, claim } = await claimed(t, backend);
-    const first = await claim.createWritable(),
-      second = await claim.createWritable();
-    await dir.discardEmptyClaim('k', claim);
-    await first.abort();
-    await second.write('second');
-    await second.close();
-    await dir.discardEmptyClaim('k', claim);
-    assert.deepEqual(await names(dir), ['k']);
-    assert.equal(await text(dir, 'k'), 'second');
-  });
+  for (const order of ['before', 'after'])
+    test(`${backend} keeps a claim when a direct writable closes ${order} another aborts`, async (t) => {
+      const { dir, claim } = await claimed(t, backend);
+      const closing = await claim.createWritable(),
+        aborting = await claim.createWritable();
+      await dir.discardEmptyClaim('k', claim);
+      if (order === 'after') await aborting.abort();
+      await closing.close();
+      if (order === 'before') await aborting.abort();
+      assert.deepEqual(await names(dir), ['k']);
+      assert.equal(await text(dir, 'k'), '');
+      const reopened = await claim.createWritable();
+      await reopened.write('second');
+      await reopened.close();
+      await dir.discardEmptyClaim('k', claim);
+      assert.equal(await text(dir, 'k'), 'second');
+    });
 
   test(`${backend} leaves a moved claim and its replacement when a deferred discard runs`, async (t) => {
     const { dir, claim } = await claimed(t, backend);
