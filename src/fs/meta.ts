@@ -1,4 +1,5 @@
 import { BatchedReads, Invalidations, type ReadBatch, type ReadResult } from './meta-reads.ts';
+import { openOrdinaryDb } from './ordinary-db.ts';
 import { PathMap } from './path-map.ts';
 import type { CleanupEntry } from './rename-cleanup.ts';
 
@@ -112,7 +113,7 @@ export interface MetaTransactions {
 }
 
 export const META_DB = 'slicc-kernel';
-export const META_VERSION = 1;
+export { ORDINARY_DB_VERSION as META_VERSION } from './ordinary-db.ts';
 export const META_STORE = 'entries';
 
 function parentOf(path: string): string {
@@ -559,15 +560,8 @@ export class IndexedDbMeta implements MetaStore {
 }
 
 export function openMetaDb(name: string, factory: IDBFactory): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = factory.open(name, META_VERSION);
-    request.onupgradeneeded = (event) => {
-      if (event.oldVersion < 1) {
-        request.result.createObjectStore(META_STORE, { keyPath: 'path' }).createIndex('dir', 'dir');
-      }
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+  return openOrdinaryDb(factory, name, (db) => {
+    db.createObjectStore(META_STORE, { keyPath: 'path' }).createIndex('dir', 'dir');
   });
 }
 

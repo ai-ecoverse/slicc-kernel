@@ -1,4 +1,5 @@
 import { META_DB, META_STORE, openMetaDb } from './meta.ts';
+import { openOrdinaryDb } from './ordinary-db.ts';
 import { type Portable, portable, samePath } from './portable.ts';
 
 const ROOTS_DB = 'slicc-kernel-roots';
@@ -17,9 +18,9 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
 }
 
 function open(factory: IDBFactory): Promise<IDBDatabase> {
-  const req = factory.open(ROOTS_DB, 1);
-  req.onupgradeneeded = () => req.result.createObjectStore(ROOTS_STORE, { keyPath: 'id' });
-  return request(req);
+  return openOrdinaryDb(factory, ROOTS_DB, (db) => {
+    db.createObjectStore(ROOTS_STORE, { keyPath: 'id' });
+  });
 }
 
 async function same(a: FileSystemHandle, b: FileSystemHandle): Promise<boolean> {
@@ -58,8 +59,9 @@ async function seed(factory: IDBFactory, name: string): Promise<void> {
   const known = await factory.databases?.().catch(() => undefined);
   if (known && !known.some((db) => db.name === META_DB)) return;
   const from = await openMetaDb(META_DB, factory);
-  const to = await openMetaDb(name, factory);
+  let to: IDBDatabase | undefined;
   try {
+    to = await openMetaDb(name, factory);
     const rows = await request(
       from.transaction(META_STORE, 'readonly').objectStore(META_STORE).getAll()
     );
@@ -72,7 +74,7 @@ async function seed(factory: IDBFactory, name: string): Promise<void> {
     );
   } finally {
     from.close();
-    to.close();
+    to?.close();
   }
 }
 

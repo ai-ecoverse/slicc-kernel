@@ -136,6 +136,117 @@ test('opt-in BIOS v0 uses the fail-closed candidate or rejects a real pre-upgrad
   }
 });
 
+for (const observe of ['replace', 'meta'])
+  test('an actual v1 installer SharedWorker with ' +
+    observe +
+    ' in flight is not fenced by an ordinary DB open', { timeout: 90000 }, async (t) => {
+    const page = await chrome.page(t);
+    await page.goto('/control/blank.html');
+    const out = await page.evaluate(async (observe) => {
+      const h = await import('/control/control.mjs'),
+        old = await import('/release/meta.js'),
+        current = await import('/candidate/meta.js');
+      const scope = 'cutover-fixture-' + crypto.randomUUID(),
+        root = await (await navigator.storage.getDirectory()).getDirectoryHandle(scope, {
+          create: true,
+        });
+      await h.put(root, 'probe', 'before');
+      await old.writeMetadata(root, [{ path: '/probe', mode: 0o600 }], { metadata: scope });
+      const worker = new SharedWorker('/control/meta-actor.mjs', { type: 'module', name: scope }),
+        held = Promise.withResolvers(),
+        versionChange = Promise.withResolvers(),
+        finished = Promise.withResolvers();
+      worker.onerror = (e) => {
+        held.reject(Error(e.message));
+        finished.reject(Error(e.message));
+      };
+      worker.port.onmessage = ({ data }) => {
+        if (data.versionChange) versionChange.resolve('prior-connection-notified');
+        if (data.held) held.resolve(data.held);
+        if (data.result) finished.resolve(data.result);
+        if (data.error) {
+          held.reject(Error(data.error));
+          finished.reject(Error(data.error));
+        }
+      };
+      worker.port.postMessage({ op: 'start', scope, observe });
+      const at = await held.promise;
+      const locks = await navigator.locks.query(),
+        rootPeers = locks.held.filter((l) =>
+          l.name.startsWith('slicc-kernel-dirs:' + scope + ':watch:')
+        ).length;
+      const before = await h.read(root, 'probe');
+      let phase;
+      const upgrade = indexedDB.open(scope, 2);
+      const upgraded = new Promise((resolve, reject) => {
+        upgrade.onerror = () => reject(upgrade.error);
+        upgrade.onsuccess = () => {
+          upgrade.result.close();
+          resolve('opened');
+        };
+      });
+      try {
+        phase =
+          observe === 'meta'
+            ? await Promise.race([versionChange.promise, upgraded])
+            : await upgraded;
+      } finally {
+        worker.port.postMessage({ op: 'resume' });
+      }
+      const result = await finished.promise;
+      await upgraded;
+      worker.port.close();
+      const names = async () =>
+          (await indexedDB.databases()).map((e) => [e.name, e.version]).sort(),
+        prior = await names();
+      const refusals = [];
+      for (const mod of [old, current]) {
+        try {
+          await mod.writeMetadata(root, [{ path: '/probe', mode: 0o700 }], { metadata: scope });
+          refusals.push('wrote');
+        } catch (e) {
+          refusals.push(e.name);
+        }
+      }
+      const read = await new Promise((resolve, reject) => {
+        const req = indexedDB.open(scope, 2);
+        req.onsuccess = () => {
+          const db = req.result,
+            tx = db.transaction('entries'),
+            entry = tx.objectStore('entries').get('/probe');
+          tx.oncomplete = () => {
+            db.close();
+            resolve(entry.result.mode);
+          };
+          tx.onabort = () => reject(tx.error);
+        };
+        req.onerror = () => reject(req.error);
+      });
+      return {
+        at,
+        rootPeers,
+        before,
+        phase,
+        result,
+        bytes: await h.read(root, 'probe'),
+        read,
+        refusals,
+        dbsUnchanged: JSON.stringify(prior) === JSON.stringify(await names()),
+      };
+    }, observe);
+    assert.deepEqual(out, {
+      at: observe === 'meta' ? 'issued-IDB-put' : 'issued-OPFS-write',
+      rootPeers: 0,
+      before: 'before',
+      phase: observe === 'meta' ? 'prior-connection-notified' : 'opened',
+      result: observe === 'meta' ? 'wrote' : 'VersionError',
+      bytes: observe === 'meta' ? 'before' : 'after',
+      read: observe === 'meta' ? 0o711 : 0o600,
+      refusals: ['VersionError', 'VersionError'],
+      dbsUnchanged: true,
+    });
+  });
+
 async function start(tab, scope, mode) {
   return tab.evaluate(
     async (scope, mode) => {
