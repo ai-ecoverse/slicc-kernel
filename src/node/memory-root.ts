@@ -241,6 +241,23 @@ class MemoryDirectory {
     return child;
   }
 
+  async prepareExclusiveDirectory(
+    name: string,
+    bind: (id: string) => Promise<boolean>,
+    stable: () => boolean
+  ): Promise<MemoryDirectory | undefined> {
+    this.present();
+    valid(name);
+    if (this.children.has(name)) return undefined;
+    const child = new MemoryDirectory(name, this);
+    if (!(await bind(entryId(child)))) return undefined;
+    this.present();
+    if (this.children.has(name) || !stable()) return undefined;
+    this.budget?.entry(1);
+    this.children.set(name, child);
+    return child;
+  }
+
   async copyFileExclusive(name: string, file: File): Promise<MemoryFile | undefined> {
     this.present();
     valid(name);
