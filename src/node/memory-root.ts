@@ -117,6 +117,8 @@ class MemoryFile {
   name: string;
   parent: MemoryDirectory;
   data = new Chunks();
+  writers = 0;
+  pending: (() => void) | undefined;
   private removed = false;
   private staging = new Set<() => void>();
 
@@ -143,6 +145,7 @@ class MemoryFile {
   }
 
   async createWritable({ keepExistingData = false } = {}) {
+    if (this.removed) fail('NotFoundError');
     const next = keepExistingData ? new Chunks([...this.data.blobs], this.data.size) : new Chunks();
     let position = 0;
     const budget = this.parent.budget;
@@ -156,6 +159,16 @@ class MemoryFile {
       this.staging.delete(abort);
     };
     if (budget) this.staging.add(abort);
+    this.writers++;
+    let open = true;
+    const release = (kept: boolean) => {
+      if (!open) return;
+      open = false;
+      if (--this.writers > 0 && !kept) return;
+      const pending = this.pending;
+      this.pending = undefined;
+      if (!kept) pending?.();
+    };
     const reserve = (size: number) => {
       if (budget && (ended || this.removed)) fail('NotFoundError');
       budget?.resize(reserved, size);
@@ -183,15 +196,19 @@ class MemoryFile {
       },
       truncate: async (size: number) => truncate(size),
       close: async () => {
-        if (budget && (ended || this.removed)) fail('NotFoundError');
+        if ((budget && ended) || this.removed) fail('NotFoundError');
         budget?.resize(this.data.size, 0);
         ended = true;
         this.staging.delete(abort);
         this.data = next;
         this.version++;
         this.lastModified = Date.now();
+        release(true);
       },
-      abort: async () => abort(),
+      abort: async () => {
+        abort();
+        release(false);
+      },
     };
   }
 
@@ -290,13 +307,22 @@ class MemoryDirectory {
   async discardEmptyClaim(name: string, claim: Handle): Promise<void> {
     this.present();
     valid(name);
+    this.unclaim(name, claim);
+  }
+
+  private unclaim(name: string, claim: Handle): void {
     if (
+      this.removed ||
       this.children.get(name) !== claim ||
       (claim.kind === 'directory' ? claim.children.size : claim.data.size) !== 0
     )
       return;
+    if (claim.kind === 'file' && claim.writers > 0) {
+      claim.pending = () => this.unclaim(name, claim);
+      return;
+    }
     this.children.delete(name);
-    if (claim.kind === 'directory' || this.budget) claim.remove();
+    claim.remove();
   }
 
   async createExclusiveChild(name: string, kind: Handle['kind']): Promise<Handle | undefined> {

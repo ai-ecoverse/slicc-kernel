@@ -81,6 +81,7 @@ function childKey(parent: number, name: string): string {
 class Files implements Overlay {
   readonly store: SqlStore;
   private readonly writers = new Map<number, Writer>();
+  private readonly claims = new Map<number, [number, string]>();
   private nextWriter = 1;
   private nextNode: number;
   private retained: number;
@@ -470,6 +471,7 @@ class Files implements Overlay {
     const node = this.node(writer.node);
     if (node && !node.dir) this.land(writer, node);
     this.discard(id);
+    this.claims.delete(writer.node);
     this.store.settle();
   }
 
@@ -536,6 +538,29 @@ class Files implements Overlay {
     for (const idx of [...writer.staged.keys()]) this.unstage(writer, idx);
     this.writers.delete(id);
     if (writer.spilled.size > 0) this.store.run('DELETE FROM slicc_staged WHERE writer = ?', id);
+  }
+
+  abandon(id: number): void {
+    const writer = this.writers.get(id);
+    this.discard(id);
+    const claim = writer && this.claims.get(writer.node);
+    if (writer && claim && !this.writing(writer.node)) this.unclaim(...claim, writer.node);
+  }
+
+  private writing(node: number): boolean {
+    for (const writer of this.writers.values()) if (writer.node === node) return true;
+    return false;
+  }
+
+  unclaim(parent: number, name: string, id: number): void {
+    this.claims.delete(id);
+    this.store.batch(() => {
+      const found = this.child(parent, name);
+      if (!found || found.id !== id || (found.dir ? this.hasChildren(id) : found.size !== 0))
+        return;
+      if (!found.dir && this.writing(id)) this.claims.set(id, [parent, name]);
+      else this.removeTree(id);
+    });
   }
 
   flushInto(store: SqlStore): void {
@@ -796,7 +821,7 @@ class SqliteFileHandle extends SqliteHandle {
       },
       truncate: async (size: number) => files.truncate(id, size),
       close: async () => files.commit(id),
-      abort: async () => files.discard(id),
+      abort: async () => files.abandon(id),
     };
   }
 
@@ -869,18 +894,7 @@ class SqliteDirectoryHandle extends SqliteHandle {
   async discardEmptyClaim(name: string, claim: Handle): Promise<void> {
     this.present();
     valid(name);
-    const files = this.files;
-    files.store.batch(() => {
-      const found = files.child(this.id, name);
-      if (
-        !found ||
-        claim.files !== files ||
-        claim.id !== found.id ||
-        (found.dir ? files.hasChildren(found.id) : found.size !== 0)
-      )
-        return;
-      files.removeTree(found.id);
-    });
+    if (claim.files === this.files) this.files.unclaim(this.id, name, claim.id);
   }
 
   async createExclusiveChild(name: string, kind: Handle['kind']): Promise<Handle | undefined> {
