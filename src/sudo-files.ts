@@ -1,8 +1,23 @@
+import { CatalogPathError } from './catalog-env.ts';
 import { sha256 } from './fs/integrity.ts';
 
 export const HEADER_BYTES = 256;
+const ENV_FILE_BYTES = 16 * 1024 * 1024;
+
+export class EnvFileBudgetError extends Error {
+  readonly code = 'E2BIG';
+  constructor() {
+    super('sudo: writable environment files are too large to bind');
+  }
+}
 
 export type FileMap = Record<string, string>;
+
+export interface SudoEnvPathFact {
+  path: string;
+  kind: 'file' | 'directory' | 'missing' | 'special';
+  sha256: string | null;
+}
 
 export interface SudoFiles {
   hashes: FileMap;
@@ -11,7 +26,10 @@ export interface SudoFiles {
   chainSha256?: string;
   scripts?: string[];
   writableEnvPath?: true;
-  writableSearchPaths?: string[];
+  writableEnvFacts?: SudoEnvPathFact[];
+  needsEnvChain?: true;
+  onceOnlyEnv?: true;
+  rootEnvUnhashed?: true;
 }
 
 interface Read {
@@ -32,7 +50,8 @@ interface FileAccess {
   real(path: string): Promise<string>;
   trusted(path: string): Promise<boolean>;
   trustedEnvPath(path: string, tempDir: boolean): Promise<boolean>;
-  directory(path: string): Promise<boolean>;
+  envSize(path: string): Promise<number | 'missing' | 'directory' | 'special' | 'unknown'>;
+  envDigest(path: string, size: number): Promise<string | undefined>;
   read(path: string): Promise<Uint8Array>;
 }
 
@@ -44,7 +63,6 @@ export class SudoReads {
   private readonly texts = new Map<string, Promise<TextRead>>();
   private readonly relevant = new Set<string>();
   private readonly envPaths = new Map<string, boolean>();
-  private readonly searches = new Set<string>();
   private readonly verified = new Set<string>();
   readonly interpreters: string[][] = [];
   chainSha256?: string;
@@ -71,19 +89,13 @@ export class SudoReads {
   resetSelection(): void {
     this.relevant.clear();
     this.envPaths.clear();
-    this.searches.clear();
     this.uncertainEnv = false;
     this.interpreters.length = 0;
     delete this.chainSha256;
     this.operandsFromEnd.clear();
   }
 
-  include(
-    paths: readonly string[] | undefined,
-    envPaths?: ReadonlyMap<string, boolean>,
-    search?: ReadonlySet<string>
-  ): void {
-    for (const path of search ?? []) this.searches.add(path);
+  include(paths: readonly string[] | undefined, envPaths?: ReadonlyMap<string, boolean>): void {
     for (const [path, tempDir] of envPaths ?? [])
       this.envPaths.set(path, tempDir && this.envPaths.get(path) !== false);
     for (const path of paths ?? []) if (this.verified.has(path)) this.relevant.add(path);
@@ -175,7 +187,7 @@ export class SudoReads {
     for (const path of this.relevant) if (!primary.has(path)) yield path;
   }
 
-  async bind(paths: readonly string[]): Promise<SudoFiles> {
+  async bind(paths: readonly string[], rootEnvUnhashed = false): Promise<SudoFiles> {
     const hashes: FileMap = {};
     const routes: FileMap = {};
     for (const path of this.inputs(paths)) {
@@ -197,6 +209,7 @@ export class SudoReads {
       ...(scripts.length ? { scripts } : {}),
       ...(this.chainSha256 ? { chainSha256: this.chainSha256 } : {}),
     };
+    if (rootEnvUnhashed) binding.rootEnvUnhashed = true;
     await this.bindEnv(binding);
     if (!Object.keys(routes).some((path) => path !== routes[path])) return binding;
     const pairs = Object.keys(routes)
@@ -207,17 +220,38 @@ export class SudoReads {
   }
 
   private async bindEnv(binding: SudoFiles): Promise<void> {
-    const dirs: string[] = [];
+    const facts: SudoEnvPathFact[] = [];
+    let budget = ENV_FILE_BYTES;
     for (const [path, tempDir] of this.envPaths) {
       if (await this.access.trustedEnvPath(path, tempDir)) continue;
       binding.writableEnvPath = true;
-      if (this.searches.has(path) || (await this.access.directory(path))) dirs.push(path);
+      const size = await this.access.envSize(path);
+      if (size === 'unknown') throw new CatalogPathError();
+      const kind = typeof size === 'number' ? 'file' : size;
+      let digest: string | null = null;
+      if (typeof size === 'number' && !binding.rootEnvUnhashed) {
+        if (!Number.isSafeInteger(size) || size < 0 || size > budget)
+          throw new EnvFileBudgetError();
+        budget -= size;
+        const hash = await this.access.envDigest(path, size);
+        if (hash === undefined) throw new CatalogPathError();
+        digest = hash;
+      }
+      facts.push({ path, kind, sha256: digest });
     }
-    if (!dirs.length && !this.uncertainEnv) return;
-    binding.writableSearchPaths = dirs.sort();
-    if (binding.chainSha256 && dirs.length)
-      binding.chainSha256 = await sha256(
-        new TextEncoder().encode(JSON.stringify([binding.chainSha256, dirs]))
-      );
+    if (!facts.length && !this.uncertainEnv) return;
+    facts.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    binding.writableEnvFacts = facts;
+    if (facts.some((f) => f.kind === 'file' || f.kind === 'missing')) binding.needsEnvChain = true;
+    if (facts.some((f) => f.kind === 'special')) binding.onceOnlyEnv = true;
+    if (!binding.chainSha256 || !facts.length) return;
+    const proof: unknown[] = [binding.chainSha256, facts.map((f) => f.path)];
+    const hashes = facts.filter((f) => f.sha256 !== null).map((f) => [f.path, f.sha256]);
+    if (hashes.length) proof.push(hashes);
+    const unbound = facts
+      .filter((f) => f.kind === 'special' || f.kind === 'missing')
+      .map((f) => [f.path, f.kind]);
+    if (unbound.length) proof.push({ unbound });
+    binding.chainSha256 = await sha256(new TextEncoder().encode(JSON.stringify(proof)));
   }
 }
