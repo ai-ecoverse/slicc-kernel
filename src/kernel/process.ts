@@ -68,6 +68,7 @@ import {
   deviceAt,
   deviceFile,
   FdTable,
+  fileIdOf,
   type HeldMeta,
   heldFile,
   KernelError,
@@ -173,14 +174,15 @@ export type WasmSyscall = { rootVersion?: number } & (
   | {
       op: 'fd-read';
       fd: number;
+      fileId?: number;
       max: number;
 
       nonblock?: boolean;
 
       peek?: boolean;
     }
-  | { op: 'fd-write'; fd: number; body: Uint8Array; nonblock?: boolean }
-  | { op: 'fd-close'; fd: number; directoryLease?: true }
+  | { op: 'fd-write'; fd: number; fileId?: number; body: Uint8Array; nonblock?: boolean }
+  | { op: 'fd-close'; fd: number; fileId?: number; directoryLease?: true }
   | { op: 'fd-pipe' }
   | { op: 'fd-poll'; fd: number }
   | {
@@ -227,7 +229,7 @@ export type WasmSyscall = { rootVersion?: number } & (
   | { op: 'fd-path-unlinked'; path: string }
   | { op: 'fd-path-renamed'; from: string; to: string }
   | { op: 'fd-seek'; fd: number; offset: number; whence: number }
-  | { op: 'fd-select'; read: number[]; write: number[]; timeoutMs: number }
+  | { op: 'fd-select'; read: number[]; write: number[]; timeoutMs: number; fileId?: number }
   | { op: 'fd-open-ref'; path: string; stat: SyncFsBridgeStat }
   | { op: 'fd-info'; fd: number }
   | { op: 'fd-dup'; fd: number; min?: number }
@@ -691,18 +693,8 @@ function identityKey(st: { ino?: number; dev?: number }, path: string): string {
 
 const PIPEFS_DEV = 14;
 
-const objectIds = new WeakMap<object, number>();
-
-let nextObjectId = 1;
-
 function objectId(file: KernelFile): number {
-  const at = file.tty ?? file.identity ?? file.pty ?? file;
-  let id = objectIds.get(at);
-  if (id === undefined) {
-    id = nextObjectId++;
-    objectIds.set(at, id);
-  }
-  return id;
+  return fileIdOf(file.tty ?? file.identity ?? file.pty ?? file);
 }
 
 function objectKey(file: KernelFile): string {
@@ -1613,7 +1605,7 @@ export class WasmProcess {
     req: Extract<WasmSyscall, { op: 'fd-read' }>,
     cancelled: AbortSignal
   ): Promise<Uint8Array> {
-    const file = this.fds.get(req.fd).file;
+    const file = this.fds.get(req.fd, req.fileId).file;
     const read = req.peek ? file.peek : file.read;
     if (!read) throw new KernelError(req.peek && file.read ? 'EOPNOTSUPP' : 'EBADF');
     if (file.tty && !file.device) this.checkForeground(file.tty);
@@ -1720,14 +1712,15 @@ export class WasmProcess {
     };
   }
 
-  private async closeFd(fd: number): Promise<void> {
+  private async closeFd(fd: number, fileId?: number): Promise<void> {
+    if (fileId !== undefined) this.fds.get(fd, fileId);
     this.options.locks?.closed(this.pid, fd);
     await this.dropRecordLocks(fd);
-    const closing = this.fds.get(fd).file;
+    const closing = this.fds.get(fd, fileId).file;
     const channel = closing.clipboard;
     if (channel) channel.stamp = await this.clipboardStamp();
     if (closing.embedder) closing.embedder.caller = await this.embedderCaller();
-    await Promise.resolve(this.fds.close(fd)).catch(async (err: unknown) => {
+    await Promise.resolve(this.fds.close(fd, fileId)).catch(async (err: unknown) => {
       if (channel) await this.clipboardComplaint(err);
       if (closing.embedder) await this.deviceComplaint(EMBEDDER_PATH, err);
       throw err;
@@ -1834,9 +1827,11 @@ export class WasmProcess {
     fd: number,
     body: Uint8Array,
     nonblock = false,
-    cancelled: AbortSignal
+    cancelled: AbortSignal,
+    fileId?: number
   ): Promise<number> {
-    const file = this.fds.get(fd).file;
+    const file = this.fds.get(fd, fileId).file;
+    if (fileId !== undefined && !body.length) return 0;
     if (file.sealed) {
       const caller = await this.sealedCaller();
       return file.sealed.send(body, caller, this.gone.signal, () => this.sealedRequester());
@@ -2341,11 +2336,12 @@ export class WasmProcess {
             req.fd,
             req.body,
             this.nonblocking(req.fd, req.nonblock),
-            cancelled
+            cancelled,
+            req.fileId
           ),
         };
       case 'fd-close':
-        await this.closeFd(req.fd);
+        await this.closeFd(req.fd, req.fileId);
         return { ok: true, kind: 'void' };
       case 'fd-pipe': {
         const pipe = openPipe(undefined, { uid: this.cred.euid, gid: this.cred.egid, mode: 0o600 });
@@ -2468,14 +2464,14 @@ export class WasmProcess {
       case 'fd-tty-owner':
         return { ok: true, kind: 'json', json: this.terminalByName(req.name).owner ?? null };
       case 'fd-select': {
-        const { read, write, timeoutMs } = req;
+        const { read, write, timeoutMs, fileId } = req;
         if (this.owed && timeoutMs !== 0) {
-          const ready = await selectFds(this.fds, read, write, 0, this.interrupt.signal);
+          const ready = await selectFds(this.fds, read, write, 0, this.interrupt.signal, fileId);
           if (ready.read.length + ready.write.length > 0)
             return { ok: true, kind: 'json', json: ready };
         }
         const signal = this.blockingSignal(cancelled, timeoutMs !== 0);
-        const selected = await selectFds(this.fds, read, write, timeoutMs, signal);
+        const selected = await selectFds(this.fds, read, write, timeoutMs, signal, fileId);
         return { ok: true, kind: 'json', json: selected };
       }
       case 'fd-seek': {
