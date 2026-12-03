@@ -204,6 +204,77 @@ for (const backend of ['memory', 'SQLite']) {
       assert.deepEqual(await next.meta.under(intents), []);
     }
   );
+  test(backend +
+    ' repeated cleanup checkpoint failures during boot and a nudged replay never re-reserve the committed target', {
+    timeout: 10000,
+  }, async (t) => {
+    const { live, open, advance } = await fixture(t, backend, false);
+    let failures = 0;
+    const refuse = (m) => {
+      const update = m.update.bind(m);
+      return t.mock.method(m, 'update', async (p, fn) =>
+        update(p, (e) => {
+          const next = fn(e);
+          if (next?.rename?.sourceCleanup !== undefined) {
+            failures++;
+            throw Error('cleanup unavailable');
+          }
+          return next;
+        })
+      );
+    };
+    const prior = refuse(live.meta);
+    await live.fs.rename('/a/old', '/b/new');
+    prior.mock.restore();
+    const boot = open(),
+      fault = refuse(boot.meta);
+    await boot.fs.reconcile();
+    assert.equal(failures, 2);
+    const again = open();
+    const againFault = again.meta === boot.meta ? null : refuse(again.meta);
+    await again.fs.reconcile();
+    assert.equal(failures, 2);
+    await advance(again.meta);
+    const rootProto = Object.getPrototypeOf(again.root),
+      get = rootProto.getFileHandle,
+      entered = Promise.withResolvers(),
+      allow = Promise.withResolvers();
+    let held = false;
+    t.after(allow.resolve);
+    const gate = t.mock.method(rootProto, 'getFileHandle', async function (n, ...rest) {
+      if (!held && this.name === 'b' && n === 'new') {
+        held = true;
+        entered.resolve();
+        await allow.promise;
+      }
+      return get.call(this, n, ...rest);
+    });
+    const writing = again.fs.writeFile('/b/new', 'W');
+    await Promise.race([
+      entered.promise,
+      writing.then(() => assert.fail('write completed before file lookup')),
+    ]);
+    try {
+      await again.fs.reconcile();
+      assert.ok(failures >= 3);
+    } finally {
+      allow.resolve();
+    }
+    await writing;
+    gate.mock.restore();
+    assert.deepEqual(await again.fs.readdir('/a'), []);
+    await assert.rejects(again.fs.writeFile('/a/old', 'forbidden'), { code: 'EBUSY' });
+    await again.fs.writeFile('/b/new', 'Z');
+    assert.equal(await again.fs.readFile('/b/new'), 'Z');
+    fault.mock.restore();
+    againFault?.mock.restore();
+    const final = open();
+    await advance(final.meta);
+    await final.fs.reconcile();
+    assert.equal(await final.fs.readFile('/b/new'), 'Z');
+    assert.equal(await final.fs.exists('/a/old'), false);
+    assert.deepEqual(await final.meta.under(intents), []);
+  });
   for (const cleanup of ['complete', 'pending'])
     test(
       backend +

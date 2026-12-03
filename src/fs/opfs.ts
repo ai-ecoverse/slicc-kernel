@@ -3045,7 +3045,8 @@ export class OpfsFs implements KernelFs {
         this.observeRoll(entry.path, entry.rename);
         if (entry.rename.sourceCleanup !== undefined)
           this.syncSourceReservation(entry.path, entry.rename.from);
-        else if (entry.rename.retry) this.holdReplay(entry.path, entry.rename, entry.rename.retry);
+        else if (entry.rename.retry)
+          await this.holdReplay(entry.path, entry.rename, entry.rename.retry);
       }
       this.peerMoves.delete(move.lock);
       for (const [from, to] of move.trees) {
@@ -3658,12 +3659,20 @@ export class OpfsFs implements KernelFs {
     } else this.rollTargets.delete(intent);
   }
 
+  private async copyCommitted(intent: string, r: RenameRecord) {
+    const [source] = await this.recoveryRead([r.from]);
+    return (
+      source?.vacated === true &&
+      source.ino !== undefined &&
+      source.copyCommit?.intent === intent &&
+      source.copyCommit.to === r.to
+    );
+  }
+
   private async observeRollPhase(intent: string, r: RenameRecord | undefined) {
     this.observeRoll(intent, r);
     if ((!r?.rollForward && !r?.privateCopy) || r.sourceCleanup !== undefined) return false;
-    const [source] = await this.recoveryRead([r.from]);
-    if (!source?.vacated || source.copyCommit?.intent !== intent || source.copyCommit.to !== r.to)
-      return false;
+    if (!(await this.copyCommitted(intent, r))) return false;
     this.rollTargets.delete(intent);
     this.stalled.delete(intent);
     return true;
@@ -3717,10 +3726,13 @@ export class OpfsFs implements KernelFs {
       : r.retry;
   }
 
-  private holdReplay(intent: string, r: RenameRecord, wait: ReplayWait) {
+  private async holdReplay(intent: string, r: RenameRecord, wait: ReplayWait) {
     this.observeRoll(intent, r);
+    const pendingPrivate = r.privateCopy && !r.migration && r.sourceCleanup === undefined;
     const privateTarget =
-      r.privateCopy && !r.migration && r.sourceCleanup === undefined ? r.to : undefined;
+      pendingPrivate && !(await this.copyCommitted(intent, r).catch(() => false))
+        ? r.to
+        : undefined;
     this.stalled.set(intent, {
       at: r.at,
       from: r.from,
@@ -3756,7 +3768,7 @@ export class OpfsFs implements KernelFs {
       });
     } catch {}
     if (!live) return;
-    this.holdReplay(entry.path, r, wait);
+    await this.holdReplay(entry.path, r, wait);
     if (!reported) {
       const cause = err as { code?: unknown; name?: unknown } | null;
       console.warn(
@@ -3961,7 +3973,7 @@ export class OpfsFs implements KernelFs {
       this.observeRoll(entry.path, r);
       if (orphaned && r?.rollForward && r.lock && held.has(r.lock) && !this.ownsRename(r.lock))
         this.notePeer(r.lock, [r.from, r.to]);
-      if (r && wait) this.holdReplay(entry.path, r, wait);
+      if (r && wait) await this.holdReplay(entry.path, r, wait);
       else if (this.stalled.delete(entry.path))
         this.syncSourceReservation(entry.path, r?.sourceCleanup !== undefined ? r.from : undefined);
     }
@@ -4232,7 +4244,7 @@ export class OpfsFs implements KernelFs {
   ): Promise<boolean> {
     const wait = this.replayWait(entry.path, r);
     if (wait && waitingToReplay(wait)) {
-      this.holdReplay(entry.path, r, wait);
+      await this.holdReplay(entry.path, r, wait);
       return true;
     }
     try {
@@ -4696,7 +4708,7 @@ export class OpfsFs implements KernelFs {
       if (this.earlierReplay(entry.path, current.rename)) return;
       const wait = this.replayWait(entry.path, current.rename);
       if (wait) {
-        this.holdReplay(entry.path, current.rename, wait);
+        await this.holdReplay(entry.path, current.rename, wait);
         if (waitingToReplay(wait)) return;
       }
       const fs =
