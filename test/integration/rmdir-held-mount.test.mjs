@@ -30,9 +30,12 @@ for (const ranged of [false, true]) {
     if (ranged) assert.deepEqual(await original.pread(1, 0), Uint8Array.of(65));
     nodes.open(path, undefined, false, undefined, ++ino, 4);
     await assert.rejects(original.pread(1, READAHEAD), { code: 'ESTALE' });
+    assert.equal(await original.pwrite(Uint8Array.of(42), READAHEAD + 3), 1);
+    assert.deepEqual(await original.pread(1, READAHEAD + 3), Uint8Array.of(42));
+    await assert.rejects(original.pread(2, READAHEAD + 2), { code: 'ESTALE' });
+    await assert.rejects(original.pread(2, READAHEAD + 3), { code: 'ESTALE' });
     if (ranged) {
       assert.deepEqual(await original.pread(1, 0), Uint8Array.of(65));
-      await assert.rejects(original.pwrite(Uint8Array.of(42), READAHEAD + 3), { code: 'ESTALE' });
       await original.pwrite(new Uint8Array(PAGE).fill(42), READAHEAD);
       assert.deepEqual(await original.pread(1, READAHEAD + 3), Uint8Array.of(42));
       assert.equal((await original.pread(1, size)).length, 0);
@@ -44,6 +47,27 @@ for (const ranged of [false, true]) {
     assert.equal(reads, ranged ? 1 : 0);
   });
 }
+
+test('an in-flight whole-file read can supply the untouched neighbors of later detached writes', async () => {
+  const issued = Promise.withResolvers();
+  const captured = Promise.withResolvers();
+  const nodes = new VfsNodes({
+    readFileBuffer: () => {
+      issued.resolve();
+      return captured.promise;
+    },
+  });
+  const held = nodes.open('/log', undefined, true, undefined, 1, 4);
+  const originalRead = held.pread(4, 0);
+  await issued.promise;
+  nodes.open('/log', undefined, false, undefined, 2, 4);
+  assert.equal(await held.pwrite(Uint8Array.of(90), 1), 1);
+  await assert.rejects(held.pread(1, 0), { code: 'ESTALE' });
+  captured.resolve(Uint8Array.of(65, 66, 67, 68));
+  await originalRead;
+  assert.deepEqual(await held.pread(4, 0), Uint8Array.of(65, 90, 67, 68));
+  assert.equal(await held.size(), 4);
+});
 
 for (const medium of ['no driver inode', 'local-folder']) {
   test(`a mounted ${medium} log remains readable and writable through its original descriptor after rotation`, async (t) => {

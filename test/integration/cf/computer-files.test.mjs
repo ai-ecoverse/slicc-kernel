@@ -749,9 +749,12 @@ describe('orphaned kernel file descriptions', () => {
       );
       assert.equal(signal.exitCode, 0, signal.stderr);
       const result = await shell;
-      assert.equal(result.status, 0, result.stderr);
-      assert.equal((await workspace.fs.stat(path)).size, 6);
-      assert.equal(await workspace.fs.readFile(path, 'utf8'), 'fresh\n');
+      const size = (await workspace.fs.stat(path)).size;
+      const contents = await workspace.fs.readFile(path, 'utf8');
+      assert.deepEqual(
+        { status: result.status, stderr: result.stderr, size, contents },
+        { status: 0, stderr: '', size: 6, contents: 'fresh\n' }
+      );
     } finally {
       await box.close();
     }
