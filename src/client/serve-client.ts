@@ -139,6 +139,8 @@ async function fsCall(
       await (CLIENT_CHECKS[method] as ClientCheck)(g, path);
     } catch (err) {
       if (method === 'exists') return { result: false };
+      if (method === 'writeFile' && (err as { code?: string }).code === 'ENOENT')
+        await fs.mayChange?.(path(0), true);
       throw err;
     }
   }
@@ -683,6 +685,7 @@ export function serveClient(port: MessagePortLike, host: ClientHost): ServedClie
         reply(req.id, { started: pid });
       },
     });
+    if (result.launchRefusal) throw fsError('EACCES', result.launchRefusal);
     if (leader === undefined) throw fsError('ENOENT', `${req.argv[0] ?? ''}: command not found`);
     if (!l.list().some((p) => p.pgid === leader)) groups.delete(leader);
     return { result: result.status, ...signalField(result.signal) };

@@ -31,8 +31,16 @@ export interface MetaEntry {
     at: number;
     replace?: true;
     privateCopy?: true;
+    migration?: {
+      generation: number;
+      source: string;
+      parent: string;
+      target: string;
+      preparing?: true;
+    };
     unverifiedSource?: true;
     sourceCleanup?: number;
+    retry?: { until: number; delay: number };
     physicalSource?: string;
     copiedEntries?: CleanupEntry[];
     emptyBackup?: string;
@@ -49,10 +57,24 @@ export interface MetaUpdate {
   change: MetaChange;
 }
 
+export type MetaMoveRoot = (entry: MetaEntry | undefined) => MetaEntry;
+export interface MetaMoveGuard {
+  paths: readonly string[];
+  accepts: (rows: readonly (MetaEntry | undefined)[]) => boolean;
+}
+export type GuardedMove = (
+  from: string,
+  to: string,
+  root: MetaMoveRoot,
+  left: MetaEntry,
+  guard: MetaMoveGuard
+) => Promise<boolean>;
+
 export interface MetaStore {
   get(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
   fresh?(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
   update(path: string, change: MetaChange): Promise<void>;
+  updateDurably?(path: string, change: MetaChange): Promise<void>;
   updateMany?(changes: ReadonlyArray<MetaUpdate>): Promise<void>;
   move(
     from: string,
@@ -64,6 +86,7 @@ export interface MetaStore {
   links(dir: string): Promise<MetaEntry[]>;
   under(path: string): Promise<MetaEntry[]>;
   all(): Promise<MetaEntry[]>;
+  moveIfVacant?: GuardedMove;
   absent?(path: string): boolean;
   removeFile?(path: string): Promise<void>;
   forgetTrees?(trees: readonly string[]): void;
@@ -124,13 +147,31 @@ export class MemoryMeta implements MetaStore {
     left?: MetaEntry
   ) {
     await this.remove([to]);
+    this.carry(from, to, root, left);
+  }
+
+  moveIfVacant: GuardedMove = async (from, to, root, left, guard) => {
+    if (
+      this.entries.subtree(to).length ||
+      !guard.accepts(guard.paths.map((p) => this.entries.get(p)))
+    )
+      return false;
+    const growth = 1 + Number(!this.entries.has(from));
+    if (this.entries.size + growth > this.limit)
+      throw Object.assign(new Error('metadata quota'), { code: 'ENOSPC' });
+    this.carry(from, to, root, left);
+    return true;
+  };
+
+  private carry(from: string, to: string, root: MetaMoveRoot, left?: MetaEntry) {
     const carried = this.entries.subtree(from).map((path) => this.entries.get(path) as MetaEntry);
+    const placed = moved(root(carried.find((entry) => entry.path === from)), to);
     for (const entry of carried) this.entries.delete(entry.path);
     for (const entry of carried) {
       const path = to + entry.path.slice(from.length);
       if (path !== to) this.set(path, moved(entry, path));
     }
-    this.set(to, moved(root(carried.find((entry) => entry.path === from)), to));
+    this.set(to, placed);
     if (left) this.set(from, left);
   }
 
@@ -158,6 +199,16 @@ export class MemoryMeta implements MetaStore {
 
 function descendants(path: string): IDBKeyRange {
   return IDBKeyRange.bound(`${path}/`, `${path}0`, false, true);
+}
+
+function guardedRead(store: IDBObjectStore, to: string, guard: MetaMoveGuard): () => boolean {
+  const at = store.count(to),
+    below = store.count(descendants(to)),
+    rows = guard.paths.map((path) => store.get(path));
+  return () =>
+    !at.result &&
+    !below.result &&
+    guard.accepts(rows.map((r) => r.result as MetaEntry | undefined));
 }
 
 function settle<T>(transaction: IDBTransaction, value: () => T): Promise<T> {
@@ -331,23 +382,54 @@ export class IndexedDbMeta implements MetaStore {
     root: (entry: MetaEntry | undefined) => MetaEntry,
     left?: MetaEntry
   ) {
+    await this.moveTree(from, to, root, left);
+  }
+
+  moveIfVacant: GuardedMove = (from, to, root, left, guard) =>
+    this.moveTree(from, to, root, left, guard);
+
+  private async moveTree(
+    from: string,
+    to: string,
+    root: MetaMoveRoot,
+    left?: MetaEntry,
+    guard?: MetaMoveGuard
+  ): Promise<boolean> {
     this.settleRemoves();
     const [transaction, store] = this.transaction('readwrite');
-    store.delete(to);
-    store.delete(descendants(to));
+    const accept = guard ? guardedRead(store, to, guard) : undefined;
+    if (!accept) {
+      store.delete(to);
+      store.delete(descendants(to));
+    }
     const source = store.get(from);
     const below = store.getAll(descendants(from));
+    let applied = false,
+      failure: unknown;
     below.onsuccess = () => {
+      let placed: MetaEntry;
+      try {
+        if (accept && !accept()) return;
+        placed = moved(root(source.result), to);
+      } catch (err) {
+        failure = err;
+        transaction.abort();
+        return;
+      }
+      applied = true;
       store.delete(from);
       store.delete(descendants(from));
       for (const entry of below.result as MetaEntry[]) {
         store.put(moved(entry, to + entry.path.slice(from.length)));
       }
-      store.put(moved(root(source.result), to));
+      store.put(placed);
       if (left) store.put(left);
     };
-    await settle(transaction, () => undefined);
-    this.changed({ trees: [from, to], moved: { from, to } });
+    await settle(transaction, () => undefined).catch((err) => {
+      throw failure ?? err;
+    });
+    if (applied) this.changed({ trees: [from, to], moved: { from, to } });
+    return applied;
   }
 
   absent(path: string): boolean {

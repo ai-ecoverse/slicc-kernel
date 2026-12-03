@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
-import { createNodeKernel } from '../../dist/node.js';
+import { attachKernel, createNodeKernel } from '../../dist/node.js';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 import { Sudo } from '../../src/sudo.ts';
@@ -388,6 +388,10 @@ test('a validation timestamp does not cover a root package’s literal PYTHONPAT
     stderr: 'sudo: a password is required\n',
   });
   assert.equal(asked.length, 1);
+  assert.deepEqual(await sudo('pick'), verbatim);
+  assert.deepEqual(asked[1].writableSearchPaths, []);
+  assert.equal(asked[1].timestamp, undefined);
+  assert.equal((await sudo('-n', 'pick')).stderr, 'sudo: a password is required\n');
 });
 
 test('a missing package-relative default stays inside the package under sudo, not relative to the caller', async (t) => {
@@ -513,6 +517,145 @@ test('sudo bash descendants share one catalog scan until the catalog changes', a
   assert.deepEqual(changed, { status: 0, stdout: 'before\nafter\n', stderr: '' });
 });
 
+test('catalog declarations anchor every entry using the declared separator, even in sudo descendants', async (t) => {
+  const { kernel, run, dir } = await envProbe(t, {
+    LUA_PATH: { list: 'lib;${TERM}/mods;;/opt/last', separator: ';' },
+    TCLLIBPATH: { list: 'one two', separator: ' ' },
+    OTHER: { list: 'a:b', separator: ':' },
+  });
+  await kernel.writeFile(
+    `${dir}/print.mjs`,
+    'export default async ctx => { await ctx.write(1, JSON.stringify([ctx.env.LUA_PATH, ctx.env.TCLLIBPATH, ctx.env.OTHER])); }'
+  );
+  const expected = JSON.stringify([
+    `${dir}/lib;${dir}/xterm/mods;${dir};/opt/last`,
+    `${dir}/one ${dir}/two`,
+    `${dir}/a:${dir}/b`,
+  ]);
+  assert.equal((await kernel.run(['pick'], { ...as, env: { TERM: 'xterm' } })).stdout, expected);
+  for (const name of ['pick', 'parent']) {
+    const result = await kernel.run(['sudo', '-u', 'cone', name], {
+      ...as,
+      env: { TERM: 'xterm' },
+    });
+    assert.deepEqual(result, { status: 0, stdout: expected, stderr: '' });
+  }
+  assert.equal((await run('-l')).status, 0);
+});
+
+test('ambiguous runtime lists need a declaration before sudo approval; unknown scalar paths stay single', async (t) => {
+  const { kernel, dir, asked, run } = await envProbe(t, {});
+  const defaults = (env) =>
+    kernel.writeFile(
+      `${dir}/package.json`,
+      JSON.stringify({ slicc: { commands: { pick: { abi: 'js', module: 'print.mjs', env } } } })
+    );
+  await kernel.writeFile(
+    `${dir}/print.mjs`,
+    'export default async ctx=>{await ctx.write(1,ctx.env.RESOURCE ?? "ok")}'
+  );
+  for (const [key, value] of Object.entries({
+    LUA_PATH: 'one;two',
+    TCLLIBPATH: 'one two',
+    ERL_LIBS: 'one:two',
+    R_LIBS: 'one:two',
+    KUBECONFIG: 'one:two',
+    SSL_CERT_DIR: 'one:two',
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: 'one:two',
+  })) {
+    await defaults({ [key]: value });
+    assert.deepEqual(await run('pick'), { status: 1, stdout: '', stderr: 'sudo: EACCES\n' }, key);
+  }
+  await kernel.writeFile('/etc/sudoers.d/lists', 'Defaults env_keep += "LIST_VALUE"\n', {
+    mode: 0o440,
+  });
+  await defaults({ ERL_LIBS: '${LIST_VALUE}' });
+  assert.deepEqual(
+    await kernel.run(['sudo', '-u', 'cone', 'pick'], { ...as, env: { LIST_VALUE: 'one:two' } }),
+    { status: 1, stdout: '', stderr: 'sudo: EACCES\n' }
+  );
+  await defaults({ LUA_PATH: { list: 'one;two', separator: ':' } });
+  assert.deepEqual(await run('pick'), { status: 1, stdout: '', stderr: 'sudo: EACCES\n' });
+  assert.equal(asked.length, 0);
+  await defaults({ RESOURCE: 'data/a:b' });
+  assert.equal((await run('pick')).stdout, `${dir}/data/a:b`);
+  await defaults({ RESOURCE: { list: 'lib', separator: '|' } });
+  const malformed = await kernel.run(['pick'], as);
+  assert.equal(malformed.status, 126);
+  assert.match(malformed.stderr, /malformed catalog path list for RESOURCE/);
+});
+
+test('a direct run reports an invalid expanded catalog list as exit 126, without starting the command', async (t) => {
+  for (const users of ['off', 'enforce']) {
+    const kernel = await createNodeKernel({ users });
+    t.after(() => kernel.terminate());
+    const dir = '/node_modules/list-run';
+    await kernel.writeFile(
+      `${dir}/package.json`,
+      JSON.stringify({
+        slicc: {
+          commands: {
+            pick: {
+              abi: 'js',
+              module: 'show.mjs',
+              env: { A: { list: 'lib;${ITEM}', separator: ';' } },
+            },
+          },
+        },
+      })
+    );
+    await kernel.writeFile(
+      `${dir}/show.mjs`,
+      'export default async ctx => { await ctx.write(1, ctx.env.A); }'
+    );
+    assert.equal(
+      (await kernel.run(['pick'], { env: { ITEM: 'ok' } })).stdout,
+      `${dir}/lib;${dir}/ok`
+    );
+    const result = await kernel.run(['pick'], { env: { ITEM: '..' } });
+    assert.deepEqual(result, {
+      status: 126,
+      stdout: '',
+      stderr: 'pick: invalid catalog environment path\n',
+    });
+    const client = await attachKernel(await kernel.connect());
+    try {
+      await assert.rejects(client.spawn(['pick'], { env: { ITEM: '..' } }), { code: 'EACCES' });
+    } finally {
+      await client.close();
+    }
+  }
+});
+
+test('slashless dot defaults use the package and a slashless parent is refused after expansion', async (t) => {
+  const { kernel, dir, asked } = await envProbe(t, { ROOT: '.', DYNAMIC: '${TERM}' });
+  await kernel.writeFile(
+    `${dir}/print.mjs`,
+    'export default async ctx => { await ctx.write(1, JSON.stringify([ctx.env.ROOT,ctx.env.DYNAMIC])); }'
+  );
+  const run = (TERM) => kernel.run(['sudo', '-u', 'cone', 'pick'], { ...as, env: { TERM } });
+  assert.deepEqual(await run('.'), { status: 0, stdout: JSON.stringify([dir, dir]), stderr: '' });
+  assert.deepEqual(await run('..'), { status: 1, stdout: '', stderr: 'sudo: EACCES\n' });
+  assert.equal(asked.length, 1);
+});
+
+test('sudo prompts with all writable search directories and never stamps them', async (t) => {
+  const { kernel, dir, asked, run } = await envProbe(t, {
+    PYTHONPATH: 'modules:/home/cone/data:modules:/opt/stable',
+  });
+  await kernel.writeFile(`${dir}/modules/keep`, '');
+  await kernel.chmod(`${dir}/modules`, 0o777);
+  await kernel.writeFile('/home/cone/data/keep', '');
+  assert.equal((await run('pick')).status, 0);
+  assert.deepEqual(asked[0].writableSearchPaths, ['/home/cone/data', `${dir}/modules`]);
+  assert.equal(asked[0].timestamp, undefined);
+  assert.equal((await run('-n', 'true')).stderr, 'sudo: a password is required\n');
+  await run('-v');
+  assert.equal((await run('-n', 'true')).status, 0);
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
+  assert.equal(asked.length, 2);
+});
+
 test('sudo anchors each search-list entry, including bare and empty entries, and checks each directory', async (t) => {
   const { kernel, run, dir, asked } = await envProbe(t, {
     PYTHONPATH: 'lib:vendor/data::/opt/shared',
@@ -527,7 +670,8 @@ test('sudo anchors each search-list entry, including bare and empty entries, and
     stderr: '',
   };
   assert.deepEqual(await run('pick'), expected);
-  assert.deepEqual(await run('-n', 'pick'), expected);
+  assert.deepEqual(asked[1].writableSearchPaths, [`${dir}/vendor/data`]);
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
   await kernel.writeFile(`${dir}/vendor/data`, 'data');
   assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
   assert.equal(asked.length, 2);

@@ -178,6 +178,7 @@ export interface SudoRequest {
   stdin?: SudoStdin;
   rootOnly?: Record<string, boolean>;
   userWritable?: SudoFile[];
+  writableSearchPaths?: string[];
   changedManifests?: string[];
   routeSha256?: string;
   chainSha256?: string;
@@ -233,8 +234,9 @@ function words(value: unknown): value is string[] {
 
 const FACT_OVERHEAD = 66;
 
-function factsFit(files: Record<string, string>): boolean {
+function factsFit(files: Record<string, string>, dirs: readonly string[] = []): boolean {
   let budget = REPLAY_BYTES_MAX;
+  for (const path of dirs) if ((budget -= storedSize(path) + 1) < 0) return false;
   for (const path of Object.keys(files))
     if ((budget -= storedSize(path) + FACT_OVERHEAD) < 0) return false;
   return true;
@@ -477,6 +479,7 @@ interface RecordedRule {
 
 interface Asked {
   changedManifests?: string[];
+  writableSearchPaths?: string[];
   argv: string[];
   path: string;
   cwd: string;
@@ -955,6 +958,11 @@ export class Sudo {
         real: (at) => this.real(at),
         trusted: (at) => this.trustedThrough(at, undefined, fs),
         trustedEnvPath: (at, tempDir) => this.heldRoute(at, fs, { allowMissing: true, tempDir }),
+        directory: (at) =>
+          fs.stat(at).then(
+            (st) => st.isDirectory,
+            (err: unknown) => !['ENOENT', 'ENOTDIR'].includes((err as { code: string }).code)
+          ),
         read: (at) => fs.readFileBuffer(at),
       },
       snapshots
@@ -1263,7 +1271,11 @@ export class Sudo {
     });
     if (root || matching.some((rule) => rule.nopasswd)) return grant();
     if (matching.length === 0) return notAllowed();
-    if (!parsed.reset && this.timestamps.current(s.owner, s.policy, stampOf(bound))) {
+    if (
+      !bound.writableSearchPaths &&
+      !parsed.reset &&
+      this.timestamps.current(s.owner, s.policy, stampOf(bound))
+    ) {
       this.timestamps.stamp(s.owner, s.policy, stampOf(bound));
       await this.logged(s, cwd, argv);
       return grant();
@@ -1276,6 +1288,7 @@ export class Sudo {
         path,
         cwd,
         bound: bound.hashes,
+        ...(bound.writableSearchPaths && { writableSearchPaths: bound.writableSearchPaths }),
         ...changedManifests(
           applicable.filter((rule) => !matching.includes(rule)),
           bound
@@ -1304,7 +1317,7 @@ export class Sudo {
               shown,
               grant
             );
-      if (!('error' in result)) this.stamped(s, answer, stampOf(bound));
+      if (!('error' in result) && !now.writableSearchPaths) this.stamped(s, answer, stampOf(bound));
       return result;
     });
   }
@@ -1406,8 +1419,13 @@ export class Sudo {
   private async ask(s: Session, asked: Asked): Promise<Approved | Failure> {
     const { caller, self, target, signal: requester } = s;
     const { argv, path, cwd } = asked;
-    if (!factsFit(asked.bound))
-      return failed('E2BIG', 'sudo: too many user-writable file facts for an approval request');
+    if (!factsFit(asked.bound, asked.writableSearchPaths))
+      return failed(
+        'E2BIG',
+        asked.writableSearchPaths?.length
+          ? 'sudo: too many user-writable path facts for an approval request'
+          : 'sudo: too many user-writable file facts for an approval request'
+      );
     const { approve } = this.o;
     if (!approve || requester.aborted) return failed('EACCES', DENIED);
     const createdAt = Date.now();
@@ -1435,7 +1453,9 @@ export class Sudo {
       ...(asked.changedManifests ? { changedManifests: asked.changedManifests } : {}),
       ...proofOf(asked),
       ...(asked.validate ? { validate: true as const } : {}),
-      timestamp: true,
+      ...(asked.writableSearchPaths
+        ? { writableSearchPaths: [...asked.writableSearchPaths] }
+        : { timestamp: true as const }),
     };
     const control = new AbortController();
     const timer = setTimeout(() => control.abort('expired'), timeout);

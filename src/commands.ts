@@ -1,15 +1,17 @@
-import { type PackageDefault, pathDefault } from './catalog-env.ts';
+import {
+  type EnvDefault,
+  type LiteralDefault,
+  type PackageDefault,
+  pathDefault,
+} from './catalog-env.ts';
+
+export type { EnvDefault, LiteralDefault } from './catalog-env.ts';
+
 import { parseVersion, satisfies } from './fs/engines.ts';
 import { type KernelFs, resolvePath } from './fs/types.ts';
 import { KERNEL_VERSION } from './version.ts';
 
 export type Abi = 'emscripten' | 'wasi' | 'js';
-
-export interface LiteralDefault {
-  literal: string;
-}
-
-export type EnvDefault = string | LiteralDefault;
 
 export interface Command {
   manifests?: readonly string[];
@@ -88,7 +90,21 @@ function inside(pkg: string, rel: unknown): string | undefined {
 }
 
 const INVALID_ENV = Symbol('invalid catalog environment default');
-type ManifestEnv = Record<string, EnvDefault | null | typeof INVALID_ENV>;
+const INVALID_LIST = Symbol('invalid list');
+type ManifestEnv = Record<string, EnvDefault | null | typeof INVALID_ENV | typeof INVALID_LIST>;
+
+function listDefault(pkg: string, value: object): PackageDefault | typeof INVALID_LIST {
+  const { list, separator } = value as { list?: unknown; separator?: unknown };
+  if (
+    Object.keys(value).length !== 2 ||
+    !Object.hasOwn(value, 'list') ||
+    !Object.hasOwn(value, 'separator') ||
+    typeof list !== 'string' ||
+    (separator !== ':' && separator !== ';' && separator !== ' ')
+  )
+    return INVALID_LIST;
+  return { pkg, value: list.replace(PACKAGE, pkg), separator };
+}
 
 function isLiteral(value: unknown): value is LiteralDefault {
   return (
@@ -120,6 +136,8 @@ function envOf(pkg: string, raw: unknown): ManifestEnv | string {
     if (typeof value === 'string') env[key] = value.replace(PACKAGE, pkg);
     else if (value === null) env[key] = null;
     else if (isLiteral(value)) env[key] = { literal: value.literal };
+    else if (typeof value === 'object' && ('list' in value || 'separator' in value))
+      env[key] = listDefault(pkg, value);
     else env[key] = INVALID_ENV;
   }
   return env;
@@ -139,6 +157,7 @@ function envFields(
   const unset: string[] = [];
   for (const [key, value] of Object.entries({ ...shared, ...local })) {
     if (value === INVALID_ENV) return refusal(`malformed environment default for ${keyLabel(key)}`);
+    if (value === INVALID_LIST) return refusal(`malformed catalog path list for ${keyLabel(key)}`);
     if (value === null) unset.push(key);
     else env[key] = value;
   }
@@ -277,8 +296,11 @@ async function withPackagePaths(
   const env: Record<string, EnvDefault> = {};
   if (provenance) {
     const packageEnv: Record<string, PackageDefault> = {};
-    for (const [key, value] of Object.entries(command.env))
-      if (typeof value === 'string' && pathDefault(key, value)) packageEnv[key] = { pkg, value };
+    for (const [key, value] of Object.entries(command.env)) {
+      if (typeof value !== 'string') continue;
+      if (pathDefault(key, value)) packageEnv[key] = { pkg, value };
+      else if (value.includes('${')) packageEnv[key] = { pkg, value, dotOnly: true };
+    }
     return { ...command, packageEnv };
   }
   for (const [key, value] of Object.entries(command.env)) {

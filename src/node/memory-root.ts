@@ -1,4 +1,5 @@
 import { MemoryBudget } from '../fs/memory-budget.ts';
+import { snapshotPart } from '../fs/snapshot-part.ts';
 
 type Handle = MemoryFile | MemoryDirectory;
 
@@ -222,11 +223,62 @@ class MemoryDirectory {
     if (this.removed) fail('NotFoundError');
   }
 
+  directoryIdAt(path: string): string | undefined {
+    let dir: MemoryDirectory = this;
+    if (dir.removed) return undefined;
+    for (const name of path.split('/').filter(Boolean)) {
+      const child = dir.children.get(name);
+      if (child?.kind !== 'directory' || child.removed) return undefined;
+      dir = child;
+    }
+    return entryId(dir);
+  }
+
   private make(name: string, kind: Handle['kind']): Handle {
     this.budget?.entry(1);
     const child = kind === 'file' ? new MemoryFile(name, this) : new MemoryDirectory(name, this);
     this.children.set(name, child);
     return child;
+  }
+
+  async prepareExclusiveDirectory(
+    name: string,
+    bind: (id: string) => Promise<boolean>,
+    stable: () => boolean
+  ): Promise<MemoryDirectory | undefined> {
+    this.present();
+    valid(name);
+    if (this.children.has(name)) return undefined;
+    const child = new MemoryDirectory(name, this);
+    if (!(await bind(entryId(child)))) return undefined;
+    this.present();
+    if (this.children.has(name) || !stable()) return undefined;
+    this.budget?.entry(1);
+    this.children.set(name, child);
+    return child;
+  }
+
+  async copyFileExclusive(name: string, file: File): Promise<MemoryFile | undefined> {
+    this.present();
+    valid(name);
+    if (this.children.has(name)) return undefined;
+    this.budget?.resize(0, file.size);
+    let published = false;
+    try {
+      const data = new Chunks();
+      for (let at = 0; at < file.size; at += CHUNK) {
+        const bytes = await snapshotPart(file, at, CHUNK);
+        await data.write(at, bytes);
+      }
+      this.present();
+      if (this.children.has(name)) return undefined;
+      const claimed = this.make(name, 'file') as MemoryFile;
+      claimed.data = data;
+      published = true;
+      return claimed;
+    } finally {
+      if (!published) this.budget?.resize(file.size, 0);
+    }
   }
 
   async createExclusiveChild(name: string, kind: Handle['kind']): Promise<Handle | undefined> {

@@ -626,7 +626,9 @@ class DriverState {
         if (codeOf(err) === 'ETIMEDOUT') await this.retire(at);
         throw err;
       }
-      await this.retire(at);
+      await this.retire(at).catch((err: unknown) => {
+        if (codeOf(err) !== 'ETIMEDOUT') throw err;
+      });
       return false;
     }
     const st = {
