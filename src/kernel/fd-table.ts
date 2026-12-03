@@ -424,6 +424,36 @@ export class FdTable {
   handles: ForkedHandles | undefined;
   private fds = new Map<number, OpenFile>();
   private readonly cloexec = new Set<number>();
+  private readonly directoryReservations = new Set<() => boolean>();
+
+  private directoryRoom(count = 1): boolean {
+    let available = FdTable.MAX_FDS - this.fds.size;
+    for (let fd = 0; fd < 3; fd++) if (!this.fds.has(fd)) available--;
+    if (available < this.directoryReservations.size + count) {
+      for (const live of this.directoryReservations)
+        if (!live()) this.directoryReservations.delete(live);
+    }
+    return available >= this.directoryReservations.size + count;
+  }
+
+  reserveDirectoryCapacity(live: () => boolean): () => void {
+    if (!this.directoryRoom()) throw new KernelError('EMFILE');
+    this.directoryReservations.add(live);
+    return () => {
+      this.directoryReservations.delete(live);
+    };
+  }
+
+  requireCapacity(count: number): void {
+    if (count > 0 && this.directoryReservations.size && !this.directoryRoom(count))
+      throw new KernelError('EMFILE');
+  }
+
+  private checkGrowth(fd: number, file: OpenFile): void {
+    if (fd < 3 || !this.directoryReservations.size || this.directoryRoom()) return;
+    void Promise.resolve(file.release()).catch(() => undefined);
+    throw new KernelError('EMFILE');
+  }
 
   preopened(path: string, id: string): boolean {
     for (const open of this.fds.values()) {
@@ -490,6 +520,7 @@ export class FdTable {
   install(file: OpenFile, min = 0): number {
     for (let fd = min; fd < FdTable.MAX_FDS; fd++) {
       if (!this.fds.has(fd)) {
+        this.checkGrowth(fd, file);
         this.fds.set(fd, file);
         return fd;
       }
@@ -504,6 +535,7 @@ export class FdTable {
       throw new KernelError('EBADF');
     }
     const previous = this.fds.get(fd);
+    if (!previous) this.checkGrowth(fd, file);
     this.fds.set(fd, file);
     this.cloexec.delete(fd);
     void Promise.resolve(previous?.release()).catch(() => undefined);
@@ -515,6 +547,7 @@ export class FdTable {
       throw new KernelError('EBADF');
     }
     const previous = this.fds.get(fd);
+    if (!previous) this.checkGrowth(fd, file);
     this.fds.set(fd, file);
     this.cloexec.delete(fd);
     await Promise.resolve(previous?.release()).catch(() => undefined);

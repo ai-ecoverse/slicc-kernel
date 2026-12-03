@@ -624,7 +624,7 @@ export function processOptions(
 ): WasmProcessOptions {
   return {
     ...inherited(opts),
-    directoryTickets: DirectoryTickets.forGlue(opts.program),
+    directoryTickets: DirectoryTickets.forGlue(opts.program, opts.fds),
     perCallNonblock: opts.program.abi === 'js',
     atRoot: opts.atRoot,
     ...(opts.owners ? { owners: true } : {}),

@@ -1131,6 +1131,7 @@ export class WasmProcess {
     const dumpable = this.dumpable && cred.euid === caller.euid && cred.egid === caller.egid;
     const child = new WasmProcess(this.pid, this.fds.copyFiles(), {
       ...this.options,
+      directoryTickets: undefined,
       cred,
       dumpable,
       processes: (viewer) =>
@@ -2621,6 +2622,7 @@ export class WasmProcess {
   private promoteDetached(req: DetachedGroup): number[] {
     const used = new Set(this.fds.numbers());
     const reserved = new Set<number>();
+    let needed = 0;
     let next = 3;
     const targets = req.descriptions.map(({ flags, position, slots }) => {
       if (!Number.isSafeInteger(position) || position < 0 || (flags & 3) === 3)
@@ -2628,6 +2630,7 @@ export class WasmProcess {
       if (!slots) {
         while (used.has(next)) next++;
         if (next >= FdTable.MAX_FDS) throw new KernelError('EMFILE');
+        needed++;
         return [next++];
       }
       if (!slots.length) throw new KernelError('EINVAL');
@@ -2637,6 +2640,7 @@ export class WasmProcess {
       }
       return slots;
     });
+    this.fds.requireCapacity(needed);
     const describe = detachedDescriptions(this.options.fs, req.path, req.orphan, req.contents);
     return req.descriptions.map(({ flags, position }, i) => {
       const open = describe(flags, position);
@@ -2769,11 +2773,11 @@ export class WasmProcess {
     if (!tickets) throw new KernelError('EBADF');
     if (req.op === 'fd-directory-inspect')
       return this.directoryState(tickets.get(req.slot, req.ticket), req.full);
-    if (req.op === 'fd-directory-promote') return tickets.take(req.slot, req.ticket, this.fds);
+    if (req.op === 'fd-directory-promote') return tickets.take(req.slot, req.ticket);
     if (req.op === 'fd-directory-promote-route') {
       const dir = directories.get(tickets.get(req.slot, req.ticket))!;
       const root = await dir.current();
-      return { root, id: dir.id, fd: tickets.take(req.slot, req.ticket, this.fds) };
+      return { root, id: dir.id, fd: tickets.take(req.slot, req.ticket) };
     }
     if (!req.id || !Number.isInteger(req.slot) || !heldDirectoryPath(req.path))
       throw new KernelError('EINVAL');

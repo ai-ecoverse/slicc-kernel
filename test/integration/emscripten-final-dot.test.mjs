@@ -466,6 +466,42 @@ test('unused glue directory opens stay outside the kernel fd table and first use
   assert.deepEqual(ops.use, ['fd-directory-inspect']);
 });
 
+for (const wait of [true, false]) {
+  test(`glue keeps the original directory across eager fallback with ${wait ? '64 occupied tickets' : 'no Atomics.waitAsync'}`, async (t) => {
+    if (!wait) {
+      const original = Object.getOwnPropertyDescriptor(Atomics, 'waitAsync');
+      Object.defineProperty(Atomics, 'waitAsync', { ...original, value: undefined });
+      t.after(() => Object.defineProperty(Atomics, 'waitAsync', original));
+    }
+    const kernel = await fdtailKernel(t, { users: 'enforce' });
+    let output = '';
+    const ops = { open: [], reuse: [], inspect: [], close: [] };
+    setTestSyscallHook(({ op }) => {
+      const phase = output.trimEnd().split('\n').at(-1);
+      if (
+        ops[phase] &&
+        (op === 'fd-reserve' || op === 'fd-close' || op.startsWith('fd-directory-'))
+      )
+        ops[phase].push(op);
+    });
+    t.after(() => setTestSyscallHook(undefined));
+    const r = await kernel.run(['fdtail', 'ticket-fallback'], {
+      cwd: '/tmp',
+      onStdout: (s) => {
+        output += s;
+      },
+    });
+    assert.deepEqual(r, { status: 0, stdout: 'open\nreuse\ninspect\nclose\ndone\n', stderr: '' });
+    assert.deepEqual(
+      ops.open,
+      wait ? [...Array(64).fill('fd-directory-track'), 'fd-reserve'] : Array(65).fill('fd-reserve')
+    );
+    assert.deepEqual(ops.reuse, wait ? ['fd-directory-track'] : ['fd-close', 'fd-reserve']);
+    assert.deepEqual(ops.inspect, ['fd-directory-state']);
+    assert.deepEqual(ops.close, Array(wait ? 1 : 65).fill('fd-close'));
+  });
+}
+
 function childResults(moved) {
   return {
     status: 0,

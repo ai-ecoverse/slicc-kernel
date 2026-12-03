@@ -280,6 +280,31 @@ static int unused_dirs(void) {
   return 0;
 }
 
+static int ticket_fallback(void) {
+  int fd[65];
+  struct stat before, after;
+  if (mkdir("original", 0700) || stat("original", &before)) return 1;
+  puts("open");
+  fflush(stdout);
+  for (int i = 0; i < 65; i++) {
+    fd[i] = open("original", O_DIRECTORY | O_RDONLY);
+    if (fd[i] < 0) return 2;
+  }
+  puts("reuse");
+  fflush(stdout);
+  if (close(fd[0]) || (fd[0] = open("original", O_DIRECTORY | O_RDONLY)) < 0) return 3;
+  if (rmdir("original") || mkdir("original", 0700)) return 4;
+  puts("inspect");
+  fflush(stdout);
+  if (fstat(fd[64], &after) || after.st_ino != before.st_ino || after.st_nlink) return 5;
+  puts("close");
+  fflush(stdout);
+  for (int i = 0; i < 65; i++) if (close(fd[i])) return 6;
+  puts("done");
+  fflush(stdout);
+  return 0;
+}
+
 static int peer_dir_metadata(void) {
   struct stat orig, st;
   char alias[96];
@@ -358,6 +383,7 @@ static int created_modes(void) {
 
 int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "unused-dirs")) return unused_dirs();
+  if (argc == 2 && !strcmp(argv[1], "ticket-fallback")) return ticket_fallback();
   if (argc == 2 && !strcmp(argv[1], "peer-dir-metadata")) return peer_dir_metadata();
   if (argc == 2 && !strcmp(argv[1], "move-dir")) return rename("before", "after") != 0;
   if (argc == 3 && !strcmp(argv[1], "held-meta")) return held_meta(argv[2]);
