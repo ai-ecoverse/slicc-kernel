@@ -68,21 +68,59 @@ test('a nested root is reopened by path, with metadata of its own that lasts', a
   assert.equal((await bash(page, 'again', 'stat -c %a /p')).stdout, '640\n');
   await page.evaluate(() => window.again.terminate());
   await nested(page, 'other', ['a', 'c']);
-  assert.notEqual((await bash(page, 'other', 'stat -c %a /p')).status, 0);
+  const sibling = await bash(
+    page,
+    'other',
+    'test ! -e /p && echo two > /p && chmod 600 /p && stat -c %a /p'
+  );
+  assert.deepEqual([sibling.status, sibling.stdout], [0, '600\n']);
   await page.evaluate(() => window.other.terminate());
+  await nested(page, 'back', ['a', 'b']);
+  const kept = await bash(page, 'back', 'cat /p && stat -c %a /p');
+  assert.deepEqual([kept.status, kept.stdout], [0, 'one\n640\n']);
+  await page.evaluate(() => window.back.terminate());
 });
 
-test('a folder inserted by path stays in the media store and returns on a remount', async (t) => {
+test('a nested root saved by path keeps its metadata in a tab that can clone handles', async (t) => {
   const page = await uncloneable(t);
-  await page.evaluate(async (f) => {
+  const copied = await bash(page, 'kernel', 'mkdir -p /a/d && cp -r /node_modules /a/d/');
+  assert.equal(copied.status, 0, copied.stderr);
+  await nested(page, 'first', ['a', 'd']);
+  const set = await bash(page, 'first', 'echo one > /p && chmod 640 /p && stat -c %a /p');
+  assert.deepEqual([set.status, set.stdout], [0, '640\n']);
+  await page.evaluate(() => window.first.terminate());
+  const later = await page.tab();
+  await later.goto('/');
+  await later.until(() => typeof window.secondKernel === 'function');
+  const clone = await later.evaluate(async (f) => {
     const pick = new Function(`return (${f})`)();
-    await window.kernel.run(['bash', '-c', 'mkdir -p /mnt/x']);
-    const mounted = await window.kernel.mount({ type: 'fsa', source: 'none', target: '/mnt/x' });
-    await window.kernel.insert('/mnt/x', await pick(['picked']));
-    await window.kernel.run(['bash', '-c', 'echo in > /mnt/x/f']);
-    await window.kernel.umount('/mnt/x');
-    window.remounted = await window.kernel.mount({ ...mounted, source: mounted.source });
+    const root = await pick(['a', 'd']);
+    new MessageChannel().port1.postMessage(root);
+    return window.secondKernel({ root }, 'later');
   }, folder.toString());
+  assert.equal(clone, true);
+  const kept = await bash(later, 'later', 'stat -c %a /p');
+  assert.deepEqual([kept.status, kept.stdout], [0, '640\n']);
+  await later.evaluate(() => window.later.terminate());
+});
+
+test('a folder inserted by path stays in the media store and returns on a remount after a restart', async (t) => {
+  const page = await uncloneable(t);
+  await page.evaluate(
+    async (f, worker) => {
+      const pick = new Function(`return (${f})`)();
+      await window.kernel.run(['bash', '-c', 'mkdir -p /mnt/x']);
+      const mounted = await window.kernel.mount({ type: 'fsa', source: 'none', target: '/mnt/x' });
+      await window.kernel.insert('/mnt/x', await pick(['picked']));
+      await window.kernel.run(['bash', '-c', 'echo in > /mnt/x/f']);
+      await window.kernel.umount('/mnt/x');
+      window.kernel.terminate();
+      await window.secondKernel({ worker }, 'kernel');
+      window.remounted = await window.kernel.mount({ ...mounted, source: mounted.source });
+    },
+    folder.toString(),
+    WORKER
+  );
   assert.equal(await page.evaluate(() => window.remounted.state), 'ok');
   assert.equal(await page.evaluate(() => window.opfs.read('picked/f')), 'in\n');
   assert.equal((await bash(page, 'kernel', 'cat /mnt/x/f')).stdout, 'in\n');
