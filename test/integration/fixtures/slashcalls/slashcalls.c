@@ -20,7 +20,18 @@ static int parent_miss(const char *op) {
   if (lstat("parent", &st) != -1 || errno != ENOENT) return 2;
   alarm(0);
   if (lstat("parent", &st) != -1 || errno != ENOENT) return 3;
-  if (!strcmp(op, "rename")) return rename("src", "parent/leaf") ? errno : 0;
+  const char *leaf = "parent/leaf";
+  if (!strcmp(op, "mkdir")) return mkdir(leaf, 0751) ? errno : 0;
+  if (!strcmp(op, "symlink")) return symlink("../src", leaf) ? errno : 0;
+  if (!strcmp(op, "mknod")) return mknod(leaf, S_IFREG | 0600, 0) ? errno : 0;
+  if (!strcmp(op, "mkfifo")) return mkfifo(leaf, 0640) ? errno : 0;
+  if (!strcmp(op, "open")) {
+    int fd = open(leaf, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return errno;
+    return write(fd, "created", 7) == 7 && !close(fd) ? 0 : 5;
+  }
+  if (!strcmp(op, "rename-slash")) return rename("tree", "parent/leaf/") ? errno : 0;
+  if (!strcmp(op, "rename")) return rename("src", leaf) ? errno : 0;
   int rv = raw_linkat(AT_FDCWD, "src", AT_FDCWD, "parent/leaf", 0);
   return rv == -EMLINK ? 0 : rv < 0 ? -rv : 4;
 }
