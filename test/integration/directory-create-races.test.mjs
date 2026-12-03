@@ -29,7 +29,7 @@ async function setup(t, match, shared = false) {
   await fs.mkdir('/p');
   await fs.flushing.dir;
   t.after(gate.resume);
-  return { fs, peer, gate };
+  return { fs, peer, gate, meta, visible, root };
 }
 
 function gateBatch(t, meta, selected) {
@@ -51,6 +51,128 @@ function gateBatch(t, meta, selected) {
 function times(st) {
   return [+st.mtime, +st.ctime];
 }
+
+test('a directory timestamp uses the new wall time after the clock moves backwards', async (t) => {
+  let now = 3000;
+  t.mock.method(Date, 'now', () => now);
+  const { fs, peer } = await setup(t, () => false);
+  await fs.utimes('/p', new Date(71), new Date(12));
+  now = 1000;
+  await fs.writeFile('/p/child', 'new');
+  await fs.flushing.dir;
+  const st = await peer.stat('/p');
+  assert.deepEqual([+st.atime, ...times(st)], [71, 1000, 1000]);
+});
+
+for (const op of ['chmod', 'chown']) {
+  test(`a delayed directory mtime survives a later ${op} without replacing its ctime`, async (t) => {
+    let now = 1000;
+    t.mock.method(Date, 'now', () => now);
+    const { fs, peer, gate, meta, visible } = await setup(t, (changes) =>
+      changes.some((c) => c.path === '/p' && changes.length === 1)
+    );
+    visible.forgetTrees(['/p']);
+    now = 2000;
+    await fs.writeFile('/p/child', 'new');
+    await gate.entered;
+    let during;
+    try {
+      now = 3000;
+      if (op === 'chmod') await peer.chmod('/p', 0o750);
+      else await peer.chown('/p', { uid: 44, gid: 55 });
+      meta.forgetTrees(['/p']);
+      during = times(await fs.stat('/p'));
+    } finally {
+      gate.resume();
+    }
+    await fs.flushing.dir;
+    visible.forgetTrees(['/p']);
+    const st = await peer.stat('/p');
+    assert.deepEqual(
+      [during, times(st)],
+      [
+        [2000, 3000],
+        [2000, 3000],
+      ]
+    );
+    if (op === 'chmod') assert.equal(st.mode & 0o7777, 0o750);
+    else assert.deepEqual([st.uid, st.gid], [44, 55]);
+  });
+}
+
+for (const copy of [false, true]) {
+  test(`pending directory times follow a ${copy ? 'copy' : 'native'} rename without touching the old name`, async (t) => {
+    let now = 1000;
+    t.mock.method(Date, 'now', () => now);
+    const { fs, peer, root, meta, gate } = await setup(t, (changes) =>
+      changes.some((c) => c.path === '/p/sub' && changes.length === 1)
+    );
+    await fs.mkdir('/p/sub');
+    await fs.flushing.dir;
+    if (copy)
+      Object.defineProperty(await root.getDirectoryHandle('p'), 'move', { value: undefined });
+    now = 2000;
+    await fs.writeFile('/p/sub/f', 'kept');
+    await gate.entered;
+    let during;
+    try {
+      now = 2200;
+      await fs.writeFile('/p/g', 'also kept');
+      now = 3000;
+      await fs.rename('/p', '/moved');
+      during = [times(await fs.stat('/moved')), times(await fs.stat('/moved/sub'))];
+    } finally {
+      gate.resume();
+    }
+    await fs.flushing.dir;
+    const expected = [
+      [2200, 3000],
+      [2000, 2000],
+    ];
+    assert.deepEqual(during, expected);
+    assert.deepEqual(
+      [times(await peer.stat('/moved')), times(await peer.stat('/moved/sub'))],
+      expected
+    );
+    const [old, sub] = await meta.fresh(['/p', '/p/sub']);
+    assert.equal(old?.vacated, true);
+    assert.equal(old.mtimeMs, undefined);
+    assert.equal(sub, undefined);
+    assert.equal(await peer.readFile('/moved/sub/f'), 'kept');
+  });
+}
+
+test('an observed peer rename carries the writer’s outstanding directory update', {
+  timeout: 10000,
+}, async (t) => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const { fs, peer, gate, visible } = await setup(
+    t,
+    (changes) => changes.length === 1 && changes[0].path === '/p',
+    true
+  );
+  const moved = Promise.withResolvers();
+  t.after(
+    fs.remoteChanges((change) => {
+      if (change.moved?.from === '/p' && change.moved.to === '/moved') moved.resolve();
+    })
+  );
+  now = 2000;
+  await fs.writeFile('/p/child', 'new');
+  await gate.entered;
+  try {
+    now = 3000;
+    await peer.rename('/p', '/moved');
+    await moved.promise;
+  } finally {
+    gate.resume();
+  }
+  await fs.flushing.dir;
+  visible.forgetTrees(['/moved']);
+  assert.deepEqual(times(await peer.stat('/moved')), [2000, 3000]);
+  assert.equal((await visible.fresh(['/p']))[0]?.mtimeMs, undefined);
+});
 
 for (const target of ['parent', 'child']) {
   test(`a held-back directory-time flush cannot overwrite an owned mkdir's ${target} timestamp`, {
