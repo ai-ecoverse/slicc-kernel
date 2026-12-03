@@ -139,7 +139,13 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
       await fs.rm(path);
     },
     rename: (from, to) => fs.rename(from, to),
-    symlink: (target, path) => fs.symlink(target, path),
+    symlink: async (target, path, _owner, parentId) =>
+      fs.symlink(
+        target,
+        path,
+        undefined,
+        parentId === undefined ? undefined : { parent: await checkedParent(path, parentId) }
+      ),
     readlink: (path) => fs.readlink(path),
     async setattr(path, change) {
       if (change.size !== undefined) {

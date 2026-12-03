@@ -460,8 +460,8 @@ export class UnlinkedKeeper {
           );
         });
       }),
-      symlink: (target, path, owner) =>
-        keeper.marks.around([fs.resolvePath('/', path)], () => fs.symlink(target, path, owner)),
+      symlink: (...args) =>
+        keeper.marks.around([fs.resolvePath('/', args[1])], () => fs.symlink(...args)),
       readdir: async (path) => visible(await fs.readdir(path)),
       readdirStat: async (path) =>
         (await fs.readdirStat(path))

@@ -1,9 +1,10 @@
-export const DRIVER_PROTOCOL: readonly [number, number] = [1, 6];
+export const DRIVER_PROTOCOL: readonly [number, number] = [1, 7];
 
 export interface DriverCapabilities {
   deferredCreate?: boolean;
   checkedMkdir?: boolean;
   checkedCreate?: boolean;
+  checkedSymlink?: boolean;
   readonly?: boolean;
   symlinks?: boolean;
   links?: boolean;
@@ -89,7 +90,7 @@ export type DriverCall =
   | { op: 'unlink'; path: string }
   | { op: 'rename'; from: string; to: string }
   | { op: 'link'; from: string; to: string; expected?: DriverLinkSource }
-  | ({ op: 'symlink'; target: string; path: string } & DriverOwner)
+  | ({ op: 'symlink'; target: string; path: string; parentId?: number | string } & DriverOwner)
   | ({ op: 'mkfifo'; path: string } & DriverOwner)
   | { op: 'readlink'; path: string }
   | {

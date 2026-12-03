@@ -1776,7 +1776,7 @@ class MountFs implements KernelFs {
     found: Located | undefined,
     ref: object,
     caller: CheckedParent['checkedAs'],
-    capability: 'checkedCreate' | 'checkedMkdir'
+    capability: 'checkedCreate' | 'checkedMkdir' | 'checkedSymlink'
   ): Promise<number | string | undefined> {
     const expected = directoryRefs.get(ref);
     if (!expected && !found) return;
@@ -2055,21 +2055,39 @@ class MountFs implements KernelFs {
     }
   }
 
-  async symlink(target: string, path: string, owner?: NewOwner, redirects = 0): Promise<void> {
+  async symlink(
+    target: string,
+    path: string,
+    owner?: NewOwner,
+    into?: CheckedParent,
+    redirects = 0
+  ): Promise<void> {
     const found = this.at(path);
     if (!found) {
-      const make = () => this.base.symlink(target, path, owner);
-      return this.based([path], redirects, make, ([to], n) =>
-        this.symlink(target, to as string, owner, n)
+      if (into) await this.entryParent(path, found, into.parent, into.checkedAs, 'checkedSymlink');
+      return this.based(
+        [path],
+        redirects,
+        () => this.base.symlink(target, path, owner, into),
+        ([to], n) => this.symlink(target, to as string, owner, into, n)
       );
     }
     this.writable(found.mount, normalizePath(path));
     if (!found.mount.caps.symlinks)
       throw errnoError('EPERM', `${path}: this file system has no symlinks`);
     const link = owner && { uid: owner.uid, gid: owner.gid };
-    const made = await this.driverOwner(found, normalizePath(path), link, false);
-    this.table.forget(found.mount, normalizePath(path));
-    await found.mount.conn.call({ op: 'symlink', target, path: found.rel, ...made });
+    const real = normalizePath(path);
+    const parentId =
+      into && (await this.entryParent(real, found, into.parent, into.checkedAs, 'checkedSymlink'));
+    const made = await this.driverOwner(found, real, link, false);
+    this.table.forget(found.mount, real);
+    await found.mount.conn.call({
+      op: 'symlink',
+      target,
+      path: found.rel,
+      ...(parentId !== undefined && { parentId }),
+      ...made,
+    });
   }
 
   async realpath(path: string, follow: boolean): Promise<string> {

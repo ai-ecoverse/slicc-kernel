@@ -379,7 +379,7 @@ async function creationTarget(
   path: string,
   dir: Walked,
   checkedAs: MkdirGuard | 'report',
-  exclusiveOp?: 'mkdir' | 'open' | 'create' | 'mkfifo'
+  exclusiveOp?: 'mkdir' | 'open' | 'create' | 'mkfifo' | 'symlink'
 ): Promise<CreateTarget> {
   const parent = await g.fs.stat(dir.path);
   if (!parent.isDirectory) throw fsError('ENOTDIR', dir.path);
@@ -406,7 +406,7 @@ async function creationTarget(
 
 export async function exclusiveEntryTarget(
   g: Guard,
-  op: 'mkdir' | 'open' | 'create' | 'mkfifo',
+  op: 'mkdir' | 'open' | 'create' | 'mkfifo' | 'symlink',
   path: string
 ): Promise<CreateTarget> {
   await fence(g, op, path);

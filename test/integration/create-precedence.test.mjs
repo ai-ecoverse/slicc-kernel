@@ -513,8 +513,9 @@ test('a protected entry in a searchable unwritable parent gets the parent remova
   assert.equal(result, 'EACCES\n');
 });
 
-test('a guest mkdir reports a detached OPFS parent without making a child', async (t) => {
+test('a guest mkdir or symlink reports a detached portable OPFS parent without making a child', async (t) => {
   const root = memoryRoot();
+  root.directoryIdAt = undefined;
   const { js } = await setup(t, { root });
   const dir = await (await root.getDirectoryHandle('tmp')).getDirectoryHandle('held2286', {
     create: true,
@@ -524,7 +525,7 @@ test('a guest mkdir reports a detached OPFS parent without making a child', asyn
     handle === dir ? Promise.resolve(null) : resolve(handle)
   );
   const path = '/tmp/held2286/child';
-  const ops = ['mkdir', 'sync-mkdir', 'mkdir-p'];
+  const ops = ['mkdir', 'sync-mkdir', 'mkdir-p', 'symlink', 'sync-symlink'];
   assert.equal(await js('root', ops, path), rows(ops, [path], 'ESTALE'));
   await assert.rejects(dir.getDirectoryHandle('child'), { name: 'NotFoundError' });
 });

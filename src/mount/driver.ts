@@ -54,7 +54,12 @@ export interface FilesystemHandlers {
   unlink(path: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   link?(from: string, to: string, expected?: DriverLinkSource): Promise<void>;
-  symlink?(target: string, path: string, owner?: DriverOwner): Promise<void>;
+  symlink?(
+    target: string,
+    path: string,
+    owner?: DriverOwner,
+    parentId?: number | string
+  ): Promise<void>;
   mkfifo?(path: string, owner?: DriverOwner): Promise<void>;
   readlink?(path: string): Promise<string>;
   setattr?(path: string, attr: DriverSetAttr): Promise<void>;
@@ -148,6 +153,20 @@ function checkedCreate(
   return h.createChecked(req.path, req.parentId, req.kind, ownerOf(req));
 }
 
+function symlink(
+  h: FilesystemHandlers,
+  req: Extract<DriverRequest, { op: 'symlink' }>,
+  caps: DriverCapabilities
+) {
+  if (!h.symlink) throw fsError('EPERM', 'this file system has no symlinks');
+  const owner = ownerOf(req);
+  if (req.parentId !== undefined) {
+    if (!caps.checkedSymlink) throw fsError('ENOTSUP', req.path);
+    return h.symlink(req.target, req.path, owner, req.parentId);
+  }
+  return owner ? h.symlink(req.target, req.path, owner) : h.symlink(req.target, req.path);
+}
+
 async function dispatch(
   h: FilesystemHandlers,
   req: DriverRequest,
@@ -200,10 +219,7 @@ async function dispatch(
       if (!h.mkfifo) throw fsError('EPERM', 'this file system has no FIFOs');
       return ownerOf(req) ? h.mkfifo(req.path, ownerOf(req)) : h.mkfifo(req.path);
     case 'symlink':
-      if (!h.symlink) throw fsError('EPERM', 'this file system has no symlinks');
-      return ownerOf(req)
-        ? h.symlink(req.target, req.path, ownerOf(req))
-        : h.symlink(req.target, req.path);
+      return symlink(h, req, caps);
     case 'readlink':
       if (!h.readlink) throw fsError('EINVAL', `${req.path} is not a symlink`);
       return h.readlink(req.path);

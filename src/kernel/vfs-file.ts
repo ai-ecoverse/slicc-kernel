@@ -1170,8 +1170,7 @@ export function keepingOpen(
       const at = fs.resolvePath('/', path);
       return nodes.createExclusive(into ? at : await nodes.entryKey(at), owner, into);
     },
-    symlink: (target, path, owner) =>
-      nodes.onEntry(fs.resolvePath('/', path), () => fs.symlink(target, path, owner)),
+    symlink: (...args) => nodes.onEntry(fs.resolvePath('/', args[1]), () => fs.symlink(...args)),
     links: (path) => mayLink(fs, path),
     link: async (from, to, follow, expected) => {
       const source = fs.resolvePath('/', from);

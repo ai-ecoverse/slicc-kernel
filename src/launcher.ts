@@ -4632,6 +4632,7 @@ export class Launcher {
         {
           checkedMkdir: true,
           checkedCreate: true,
+          checkedSymlink: true,
           symlinks: true,
           links: true,
           fifos: true,

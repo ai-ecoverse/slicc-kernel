@@ -5,8 +5,8 @@ import { embedderAsker, embedderReplyOf } from '../embedder-relay.ts';
 import { portFacadeHook } from '../facade/port.ts';
 import { access, R_OK, X_OK } from '../fs/access.ts';
 import {
+  exclusiveEntryTarget,
   type Guard,
-  inParent,
   listable,
   mkdirParents,
   readable,
@@ -104,7 +104,6 @@ const CLIENT_CHECKS: Readonly<Record<string, ClientCheck>> = {
   rm: (g, at) => removable(g, 'rm', at(0)),
   rename: (g, at) => renamable(g, at(0), at(1)),
   realpath: (g, at) => searchable(g, 'realpath', at(0), true),
-  symlink: (g, at) => inParent(g, 'symlink', at(1), 'exclusive'),
   readlink: (g, at) => searchable(g, 'readlink', at(0), false),
   exists: (g, at) => searchable(g, 'exists', at(0), true),
 };
@@ -129,6 +128,17 @@ async function fsCall(
   g?: Guard
 ): Promise<Answer> {
   const path = (i: number) => fs.resolvePath('/', String(args[i]));
+  if (method === 'symlink') {
+    const at = path(1),
+      dest = g && (await exclusiveEntryTarget({ ...g, fs }, 'symlink', at));
+    await fs.symlink(
+      String(args[0]),
+      dest?.path ?? at,
+      owner && { uid: owner.uid, gid: owner.gid },
+      dest?.createIn
+    );
+    return { result: true };
+  }
   if (g && method === 'mkdir') {
     const own = owner && made(owner);
     await mkdirParents({ ...g, fs }, path(0), fs, own);
@@ -172,9 +182,6 @@ async function fsCall(
       return { result: true };
     case 'realpath':
       return { result: await realpath(fs, String(args[0])) };
-    case 'symlink':
-      await fs.symlink(String(args[0]), path(1), owner && { uid: owner.uid, gid: owner.gid });
-      return { result: true };
     case 'readlink':
       return { result: await fs.readlink(path(0)) };
     default:

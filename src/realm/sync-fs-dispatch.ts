@@ -346,7 +346,7 @@ async function run(
     case 'rmdir':
       return rmdir(fs, path);
     case 'symlink':
-      await fs.symlink(req.arg2 ?? '', path, ownerFor(entry));
+      await fs.symlink(req.arg2 ?? '', path, ownerFor(entry), entry.createIn);
       return done;
     case 'copy':
       return copyOp(entry, path, req);
@@ -483,14 +483,12 @@ async function guard(
     }
     case 'mkdir':
     case 'mkfifo':
+    case 'symlink':
       return exclusiveEntryTarget(g, op, path);
     case 'create':
       if (req.exclusive !== false) return exclusiveEntryTarget(g, op, path);
       await inParent(g, op, path, 'exclusive');
       return { path: await walkSafe(g, path, true) };
-    case 'symlink':
-      await inParent(g, op, path, 'exclusive');
-      return { path: await walkSafe(g, path, false) };
     case 'unlink':
     case 'rmdir': {
       await inParent(g, op, path, true);
