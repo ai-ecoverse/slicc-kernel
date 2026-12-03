@@ -19,6 +19,7 @@ const PACKAGE = JSON.stringify({
       tlsone: { abi: 'js', module: 'bin/tlsone.mjs' },
       tlsparity: { abi: 'js', module: 'bin/tlsparity.mjs' },
       tlsselect: { abi: 'js', module: 'bin/tlsselect.mjs' },
+      tlsctxca: { abi: 'js', module: 'bin/tlsctxca.mjs' },
     },
   },
 });
@@ -332,6 +333,73 @@ export default async function main(ctx) {
   out.again = await ctx.net.tlsContext({ cert: o.a.cert, key: o.a.key }).then(() => 'ok', (e) => e.code);
   await ctx.fs.writeFile('/tmp/child-done', '');
   await kid.wait();
+  ctx.write(1, JSON.stringify(out) + '\\n');
+  return 0;
+}
+`;
+
+const CONTEXT_CA = `${SHARED}
+async function hello(c) {
+  const r = c.readable.getReader();
+  await r.read().catch(() => undefined);
+  r.releaseLock();
+  const w = c.writable.getWriter();
+  await w.write(enc.encode('hi from ' + c.tls.servername));
+  await w.close();
+}
+async function dial(ctx, port, servername, server, client) {
+  try {
+    const c = await ctx.net.connect({
+      host: 'localhost',
+      port,
+      tls: { servername, ca: server.cert, ...(client ? { cert: client.cert, key: client.key } : {}) },
+    });
+    const w = c.writable.getWriter();
+    await w.write(enc.encode('x'));
+    return { text: await drain(c.readable) };
+  } catch (err) {
+    return { error: failure(err).code };
+  }
+}
+export default async function main(ctx) {
+  const o = JSON.parse(ctx.argv[1]);
+  const own = (cert, extra = {}) => ctx.net.tlsContext({ cert: cert.cert, key: cert.key, ...extra });
+  const contexts = {
+    'inherit.test': await own(o.servers.inherit),
+    'own.test': await own(o.servers.own, { ca: o.caB }),
+    'open.test': await own(o.servers.open, { requestCert: false }),
+    'loose.test': await own(o.servers.loose, { ca: o.caB, requestCert: true, rejectUnauthorized: false }),
+  };
+  const served = [];
+  const l = await ctx.net.listen({
+    tls: { ca: o.caA, requestCert: true, select: ({ servername }) => ({ context: contexts[servername] }) },
+  });
+  const serving = (async () => {
+    for (;;) {
+      let c;
+      try {
+        c = await l.accept();
+      } catch {
+        return;
+      }
+      served.push({ servername: c.tls.servername, authorized: c.tls.authorized, error: c.tls.authorizationError ?? null });
+      void hello(c);
+    }
+  })();
+  const out = {};
+  for (const [name, servername, client] of [
+    ['inherit-a', 'inherit.test', o.clientA],
+    ['inherit-b', 'inherit.test', o.clientB],
+    ['own-a', 'own.test', o.clientA],
+    ['own-b', 'own.test', o.clientB],
+    ['open-none', 'open.test', undefined],
+    ['loose-a', 'loose.test', o.clientA],
+  ]) {
+    out[name] = await dial(ctx, l.port, servername, o.servers[servername.split('.')[0]], client);
+  }
+  await l.close();
+  await serving;
+  out.served = served;
   ctx.write(1, JSON.stringify(out) + '\\n');
   return 0;
 }
@@ -702,3 +770,49 @@ test(
     assert.equal(server.length, 2);
   }
 );
+
+test("a context that select chooses checks client certificates against its own ca, requestCert and rejectUnauthorized, and one without them keeps the listener's (#1537)", {
+  timeout: 120_000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'off' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasm-tls-engine');
+  await kernel.writeFile('/node_modules/tlsd/package.json', PACKAGE);
+  await kernel.writeFile('/node_modules/tlsd/bin/tlsctxca.mjs', CONTEXT_CA);
+  const caA = makeCa('listener CA');
+  const caB = makeCa('context CA');
+  const servers = Object.fromEntries(
+    ['inherit', 'own', 'open', 'loose'].map((name) => [name, selfSigned(`${name}.test`)])
+  );
+  const r = await kernel.run(
+    [
+      'tlsctxca',
+      JSON.stringify({
+        caA: caA.pem,
+        caB: caB.pem,
+        servers,
+        clientA: caA.rsaClient('a.client'),
+        clientB: caB.rsaClient('b.client'),
+      }),
+    ],
+    { cwd: '/' }
+  );
+  assert.equal(r.stderr, '');
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(out['inherit-a'], { text: 'hi from inherit.test' }, JSON.stringify(out));
+  assert.ok(out['inherit-b'].error, JSON.stringify(out));
+  assert.ok(out['own-a'].error, JSON.stringify(out));
+  assert.deepEqual(out['own-b'], { text: 'hi from own.test' }, JSON.stringify(out));
+  assert.deepEqual(out['open-none'], { text: 'hi from open.test' }, JSON.stringify(out));
+  assert.deepEqual(out['loose-a'], { text: 'hi from loose.test' }, JSON.stringify(out));
+  assert.deepEqual(
+    out.served.map(({ servername, authorized }) => [servername, authorized]),
+    [
+      ['inherit.test', true],
+      ['own.test', true],
+      ['open.test', false],
+      ['loose.test', false],
+    ]
+  );
+  assert.ok(out.served.at(-1).error, JSON.stringify(out.served));
+});

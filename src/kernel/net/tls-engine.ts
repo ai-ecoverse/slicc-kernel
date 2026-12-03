@@ -49,6 +49,7 @@ type TlsSessionExport =
   | 'tls_server_new'
   | 'tls_sni'
   | 'tls_server_select'
+  | 'tls_server_select2'
   | 'tls_server_refuse'
   | 'tls_client_alpn'
   | 'tls_keylog'
@@ -148,6 +149,9 @@ export class TlsEngine {
   }
   get serverSelect(): boolean {
     return typeof this.m._tls_server_select === 'function';
+  }
+  get serverSelectCa(): boolean {
+    return typeof this.m._tls_server_select2 === 'function';
   }
   serverSession(
     leaf: TlsLeaf | undefined,
@@ -389,6 +393,26 @@ export class TlsSession {
     const name = new TextEncoder().encode(alpn ?? '');
     const ret = this.engine.withBytes(name, (p) =>
       pick(this.ptr, leaf?.ptr ?? 0, name.length > 0 ? p : 0, name.length)
+    );
+    if (ret !== 0) throw this.engine.error(ret, 'tls select');
+  }
+  selectWith(
+    leaf: TlsLeaf | undefined,
+    alpn: string | undefined,
+    clientCa: TlsStore | undefined,
+    flags: number
+  ): void {
+    const pick = this.m._tls_server_select2 as (...a: number[]) => number;
+    const name = new TextEncoder().encode(alpn ?? '');
+    const ret = this.engine.withBytes(name, (p) =>
+      pick(
+        this.ptr,
+        leaf?.ptr ?? 0,
+        name.length > 0 ? p : 0,
+        name.length,
+        clientCa?.ptr ?? 0,
+        flags
+      )
     );
     if (ret !== 0) throw this.engine.error(ret, 'tls select');
   }

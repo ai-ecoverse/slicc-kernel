@@ -43,6 +43,13 @@ export interface ServeRequest {
   listener?: KernelSocket;
 }
 
+export interface ContextRequest {
+  cert?: ClientCertRequest;
+  ca?: string[];
+  requestCert?: boolean;
+  rejectUnauthorized?: boolean;
+}
+
 export interface SelectRequest {
   context?: number;
   alpn?: string;
@@ -226,6 +233,7 @@ interface Pause {
 interface Selecting {
   pause: Pause;
   run: Promise<TlsServerInfo>;
+  server: Server;
 }
 
 const selections = new WeakMap<KernelSocket, Selecting>();
@@ -278,48 +286,94 @@ export async function serveSecure(
   run.catch(() => undefined);
   const first = await Promise.race([run, pausedAt.then((pause) => ({ pause }))]);
   if (!('pause' in first)) return servedOf(first);
-  selections.set(socket, { pause: first.pause, run });
+  selections.set(socket, { pause: first.pause, run, server });
   socket.pending = () => first.pause.fail(new KernelError('ECONNRESET'));
   return { select: first.pause.offer };
 }
 
 const REFUSALS: ReadonlySet<number> = new Set([112, 120, 40, 49, 80]);
 
+interface ContextAuth {
+  store: TlsStore | undefined;
+  flags: number | undefined;
+  release(): void;
+}
+
 export class TlsContext implements KernelFile {
   readonly leaf: TlsLeaf;
-  constructor(leaf: TlsLeaf) {
+  readonly auth: ContextAuth | undefined;
+  constructor(leaf: TlsLeaf, auth?: ContextAuth) {
     this.leaf = leaf;
+    this.auth = auth;
   }
   close(): void {
     this.leaf.release();
+    this.auth?.release();
   }
+}
+
+async function authOf(
+  proc: SecureProcess,
+  engine: TlsEngine,
+  req: ContextRequest
+): Promise<ContextAuth | undefined> {
+  const ca = req.ca && req.ca.length > 0 ? req.ca : undefined;
+  if (!ca && req.requestCert === undefined) return undefined;
+  if (!engine.serverSelectCa)
+    throw new KernelError(
+      'ENOTSUP',
+      "the installed tls engine can't check client certificates per context"
+    );
+  const mine = ca ? storeOf(engine, ca) : undefined;
+  const flags = req.requestCert === undefined ? undefined : certFlags(req);
+  const store =
+    mine ??
+    (flags && flags & CERT_FLAGS
+      ? await defaultStore(engine, supportOf(proc.net).roots)
+      : undefined);
+  return { store, flags, release: () => mine?.release() };
 }
 
 export const TLS_CONTEXTS_MAX = 64;
 
 export async function contextSecure(
   proc: SecureProcess & { fds: FdTable },
-  cert: ClientCertRequest | undefined
+  req: ContextRequest
 ): Promise<number> {
+  const cert = req.cert;
   if (!cert) throw new KernelError('EINVAL', 'ERR_INVALID_ARG_VALUE: a context needs cert and key');
   const held = proc.fds.numbers().filter((fd) => proc.fds.get(fd).file instanceof TlsContext);
   if (held.length >= TLS_CONTEXTS_MAX) {
     wipe(certBytes(cert));
     throw new KernelError('EMFILE', `at most ${TLS_CONTEXTS_MAX} tls contexts per process`);
   }
-  const { leaf } = await importedLeaf(proc, cert);
-  const file = new OpenFile(new TlsContext(leaf));
+  const { engine, leaf } = await importedLeaf(proc, cert);
+  let auth: ContextAuth | undefined;
+  try {
+    auth = await authOf(proc, engine, req);
+  } catch (err) {
+    leaf.release();
+    throw err;
+  }
+  const file = new OpenFile(new TlsContext(leaf, auth));
   try {
     const fd = proc.fds.install(file, 3);
     proc.fds.setCloseOnExec(fd);
     return fd;
   } catch (err) {
     leaf.release();
+    auth?.release();
     throw err;
   }
 }
 
-function contextAt(fds: FdTable, fd: number): { leaf: TlsLeaf; done: () => void } {
+function authChoice(auth: ContextAuth | undefined, server: Server) {
+  if (!auth) return {};
+  const flags = auth.flags ?? server.flags & CERT_FLAGS;
+  return { clientCa: flags ? (auth.store ?? server.store) : undefined, certFlags: flags };
+}
+
+function contextAt(fds: FdTable, fd: number, server: Server): ServerChoice {
   const open = fds.get(fd);
   const file = open.file;
   if (!(file instanceof TlsContext)) throw new KernelError('EBADF', 'not a tls context');
@@ -327,6 +381,7 @@ function contextAt(fds: FdTable, fd: number): { leaf: TlsLeaf; done: () => void 
   let released = false;
   return {
     leaf: file.leaf,
+    ...authChoice(file.auth, server),
     done: () => {
       if (released) return;
       released = true;
@@ -335,7 +390,8 @@ function contextAt(fds: FdTable, fd: number): { leaf: TlsLeaf; done: () => void 
   };
 }
 
-function choiceOf(fds: FdTable, pause: Pause, req: SelectRequest): ServerChoice {
+function choiceOf(fds: FdTable, selecting: Selecting, req: SelectRequest): ServerChoice {
+  const { pause, server } = selecting;
   if (req.refuse !== undefined) {
     if (!REFUSALS.has(req.refuse)) throw new KernelError('EINVAL', 'not a refusal alert');
     return { refuse: req.refuse };
@@ -343,7 +399,7 @@ function choiceOf(fds: FdTable, pause: Pause, req: SelectRequest): ServerChoice 
   if (req.alpn !== undefined && !pause.offer.protocols.includes(req.alpn))
     throw new KernelError('EINVAL', 'ERR_TLS_ALPN_CALLBACK_INVALID_RESULT: not offered');
   return {
-    ...(req.context === undefined ? {} : contextAt(fds, req.context)),
+    ...(req.context === undefined ? {} : contextAt(fds, req.context, server)),
     ...(req.alpn === undefined ? {} : { alpn: req.alpn }),
   };
 }
@@ -358,7 +414,7 @@ export async function selectSecure(
   selections.delete(socket);
   let choice: ServerChoice;
   try {
-    choice = choiceOf(fds, selecting.pause, req);
+    choice = choiceOf(fds, selecting, req);
   } catch (err) {
     selecting.pause.choose({ refuse: 40 });
     throw err;
