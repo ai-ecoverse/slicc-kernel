@@ -19,9 +19,10 @@ const manifest = (label, replaces = []) =>
     },
   });
 
-async function boot(t, reply) {
+async function boot(t, reply, options = {}) {
   const asked = [];
   const kernel = await createNodeKernel({
+    ...options,
     users: 'enforce',
     approve(req) {
       asked.push(req);
@@ -121,20 +122,21 @@ test('an unrelated edit preserves an existing admin digest rule, but a changed p
 });
 
 test('manifest literal defaults pass verbatim while unmarked package paths keep their meaning', async (t) => {
-  const { kernel, run } = await boot(t, () => 'once');
+  const { kernel, run } = await boot(t, () => 'once', { timeZone: 'UTC' });
   const dir = '/node_modules/literal-env';
   const value = 'https://example.invalid/${package}/${cwd}/${UNSET}';
   await kernel.writeFile(
     `${dir}/package.json`,
     JSON.stringify({
       slicc: {
-        env: { ADDRESS: { literal: value }, OMIT: { literal: 'from/package' }, TZ: 'shared' },
+        env: { ADDRESS: { literal: value }, OMIT: { literal: 'from/package' }, APP_ZONE: 'shared' },
         commands: {
           pick: {
             abi: 'js',
             module: 'print.mjs',
             env: {
-              TZ: { literal: 'Europe/Berlin' },
+              APP_ZONE: { literal: 'Europe/Berlin' },
+              TZ: { literal: 'America/New_York' },
               OMIT: null,
               RAW: { literal: '' },
               PLAIN: 'data/missing',
@@ -148,13 +150,21 @@ test('manifest literal defaults pass verbatim while unmarked package paths keep 
   await kernel.writeFile(`${dir}/Europe/Berlin`, 'data');
   await kernel.writeFile(
     `${dir}/print.mjs`,
-    'export default async ctx => { const {ADDRESS, TZ, OMIT, RAW, PLAIN, PRESENT} = ctx.env; await ctx.write(1, JSON.stringify([ADDRESS, TZ, OMIT, RAW, PLAIN, PRESENT])); }'
+    'export default async ctx => { const {ADDRESS, APP_ZONE, OMIT, RAW, PLAIN, PRESENT, TZ} = ctx.env; await ctx.write(1, JSON.stringify([ADDRESS, APP_ZONE, OMIT, RAW, PLAIN, PRESENT, TZ])); }'
   );
-  const expected = [value, 'Europe/Berlin', null, '', 'data/missing', `${dir}/Europe/Berlin`];
+  const expected = [
+    value,
+    'Europe/Berlin',
+    null,
+    '',
+    'data/missing',
+    `${dir}/Europe/Berlin`,
+    'UTC',
+  ];
   const plain = await kernel.run(['pick'], { ...as, env: { OMIT: 'inherited' } });
   assert.equal(plain.status, 0, plain.stderr);
   assert.deepEqual(JSON.parse(plain.stdout), expected);
-  const overridden = await kernel.run(['pick'], { ...as, env: { TZ: 'UTC' } });
+  const overridden = await kernel.run(['pick'], { ...as, env: { APP_ZONE: 'UTC' } });
   assert.equal(JSON.parse(overridden.stdout)[1], 'UTC');
   const sudo = await run('pick');
   assert.equal(sudo.status, 0, sudo.stderr);
