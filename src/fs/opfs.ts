@@ -104,7 +104,6 @@ interface MovableHandle {
 
 const RENAMES = '/.slicc-renames';
 const legacyGate = new PathGate();
-const createGate = new PathGate();
 const RENAME_LOCK = 'slicc-rename:';
 const RENAME_ADMIT = 'slicc-rename-admit:';
 const escapeRoot = (name: string): string =>
@@ -513,6 +512,7 @@ export const FILE_TIMES_MS = 100;
 export class OpfsFs implements KernelFs {
   private readonly root: FileSystemDirectoryHandle;
   readonly privateRename: PrivateRename | undefined;
+  private readonly createGate = new PathGate();
   private insidePrivateOp = false;
   private privateRedirect?: (from: string, to: string) => Promise<void>;
   private privateSession?: PrivatePaths;
@@ -966,11 +966,15 @@ export class OpfsFs implements KernelFs {
     const native = (
       parent as FileSystemDirectoryHandle & { directoryIdAt?(path: string): string | undefined }
     ).directoryIdAt;
-    const id = native ? native.call(parent, '/') : await cleanupId(parent);
+    const id = canClaimChild(parent)
+      ? native
+        ? native.call(parent, '/')
+        : await cleanupId(parent)
+      : undefined;
     const key = this.lockPrefix + physicalPath;
     const childKey =
       id !== undefined ? this.lockPrefix + JSON.stringify([id, baseOf(physicalPath)]) : undefined;
-    return createGate.run(childKey ?? key, async () => {
+    return this.createGate.run(childKey ?? key, async () => {
       const locks = this.locks;
       if (!locks) return op();
       if (this.remote && !(await this.remote.peered())) return this.alone(op);
@@ -993,8 +997,11 @@ export class OpfsFs implements KernelFs {
     path: string
   ) {
     if (!canClaimChild(dir)) return undefined;
+    const parts = await this.root.resolve(dir);
+    if (!parts) throw fsError('ESTALE', path);
+    const at = resolvePath('/' + parts.join('/'), name);
     const read = this.meta.fresh ?? this.meta.get;
-    if ((await read.call(this.meta, [path]))[0]?.link !== undefined) throw this.taken(path, path);
+    if ((await read.call(this.meta, [at]))[0]?.link !== undefined) throw this.taken(at, path);
     const child = await this.io(claimChild(dir, name, kind));
     if (!child) throw this.taken(path, path);
     return child;
@@ -2152,6 +2159,31 @@ export class OpfsFs implements KernelFs {
     return ino;
   }
 
+  private async prepareClaimed(
+    dir: FileSystemDirectoryHandle,
+    name: string,
+    path: string,
+    claimed: Handle
+  ) {
+    const at = await this.claimedLocation(dir, name, claimed, path);
+    try {
+      return { at, ino: await this.prepareCreation(at, true) };
+    } catch (err) {
+      if ((err as { code?: string }).code === 'EEXIST') {
+        const rollback = (
+          dir as FileSystemDirectoryHandle & {
+            discardEmptyClaim?(name: string, claim: Handle): Promise<void>;
+          }
+        ).discardEmptyClaim;
+        try {
+          await rollback?.call(dir, name, claimed);
+        } catch {}
+        this.forget(at);
+      }
+      throw err;
+    }
+  }
+
   private async createDirectory(
     dir: FileSystemDirectoryHandle,
     name: string,
@@ -2160,8 +2192,11 @@ export class OpfsFs implements KernelFs {
     exclusive = false
   ) {
     const claimed = exclusive ? await this.claimNew(dir, name, 'directory', path) : undefined;
-    if (claimed) path = await this.claimedLocation(dir, name, claimed, path);
-    const ino = await this.prepareCreation(path, exclusive);
+    const prepared = claimed
+      ? await this.prepareClaimed(dir, name, path, claimed)
+      : { at: path, ino: await this.prepareCreation(path, exclusive) };
+    path = prepared.at;
+    const { ino } = prepared;
     const handle = claimed ?? (await this.io(dir.getDirectoryHandle(name, { create: true })));
     if (!exclusive) this.remember(path, handle, true);
     const stamp = directoryStamp();
@@ -2256,8 +2291,9 @@ export class OpfsFs implements KernelFs {
         this.forget(physical);
         this.refuse(physical);
         const claimed = await this.claimNew(dir, name, 'file', physical);
-        const made = claimed ? await this.claimedLocation(dir, name, claimed, physical) : physical;
-        const ino = await this.prepareCreation(made, true);
+        const { at: made, ino } = claimed
+          ? await this.prepareClaimed(dir, name, physical, claimed)
+          : { at: physical, ino: await this.prepareCreation(physical, true) };
         const handle = claimed ?? (await this.io(dir.getFileHandle(name, { create: true })));
         const stamp = directoryStamp();
         void this.remember(made, handle, true);
