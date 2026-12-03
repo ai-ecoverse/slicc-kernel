@@ -127,6 +127,7 @@ import {
 import { KernelSocket, LoopbackNet } from './socket.ts';
 import { socketNames } from './socket-nodes.ts';
 import { SOCKET_OPS, type SocketSyscall, socketSyscall } from './socket-syscalls.ts';
+import { SpawnCwd, type SpawnLookup } from './spawn-cwd.ts';
 import {
   childGroup,
   type SpawnAttributes,
@@ -187,6 +188,7 @@ export type WasmSyscall = { rootVersion?: number } & (
   | { op: 'fd-poll'; fd: number }
   | {
       op: 'fd-open-vfs';
+      spawnOperand?: string;
       path: string;
       flags: number;
       position: number;
@@ -726,6 +728,8 @@ export interface WasmProcessOptions {
   cwdCheck?: () => Promise<CwdAnswer>;
   cwdParent?: HeldOptions['cwdParent'];
   cwdUp?: HeldOptions['cwdUp'];
+  atDirectory?: HeldOptions['atDirectory'];
+  directoryParent?: HeldOptions['directoryParent'];
   cwdRoute?: () => { root: string; id: string } | null;
   trackDirectory?: TrackDirectory;
   directoryTickets?: DirectoryTickets;
@@ -872,6 +876,7 @@ function kernelTree(path: string): boolean {
 export class WasmProcess {
   private exited = false;
   private setupProcPid?: number;
+  private setupCwd?: SpawnCwd;
   private readonly watches: ProcessWatches;
   private readonly children: ChildTable;
 
@@ -1068,7 +1073,8 @@ export class WasmProcess {
     req: Extract<WasmSyscall, { op: 'proc-spawn' }>,
     prepared?: WasmProcess,
     attrs?: SpawnAttributes,
-    directory?: OpenDirectory
+    directory?: OpenDirectory,
+    execDirectory?: OpenDirectory
   ): Promise<number> {
     const { file, argv, argv0, env, cwd, chdir, stdio, inherit, exec, deathSignal } = req;
     const { pgid, session, blocked } = attrs ?? req;
@@ -1087,6 +1093,7 @@ export class WasmProcess {
       cwd,
       ...moved,
       ...group,
+      ...(execDirectory && { execDirectory }),
       ...(prepared?.setupProcPid !== undefined && { childPid: prepared.setupProcPid }),
       ...(prepared?.setupTerminal?.claim && { terminalClaim: prepared.setupTerminal.claim }),
       ...(exec ? { exec } : {}),
@@ -1117,17 +1124,15 @@ export class WasmProcess {
       : caller;
     if (!this.options.reservePid) throw new KernelError('ENOSYS');
     const pid = this.options.reservePid();
-    let tracked: OpenDirectory | undefined;
-    let moved = false;
     const listing = this.options.processes;
     const dumpable = this.dumpable && cred.euid === caller.euid && cred.egid === caller.egid;
-    const child = new WasmProcess(this.pid, this.fds.copyFiles(), {
+    const child: WasmProcess = new WasmProcess(this.pid, this.fds.copyFiles(), {
       ...this.options,
       directoryTickets: undefined,
       cred,
       dumpable,
       processes: (viewer) =>
-        listing?.(viewer, { pid, dumpable, moved, directory: tracked }) ?? {
+        listing?.(viewer, { pid, dumpable, moved: state.moved, directory: state.held?.dir }) ?? {
           boot: 0,
           processes: [],
         },
@@ -1137,40 +1142,58 @@ export class WasmProcess {
     child.setupProcPid = pid;
     child.replacements = this.replacements;
     child.setupTerminal = { detached: attrs.session === true };
-    let held: OpenFile | undefined;
-    const current = () => tracked?.meta.dir ?? cwd;
+    const state: SpawnCwd = new SpawnCwd(
+      cwd,
+      (dir, signal) => child.spawnParent(dir, signal),
+      async (dir) => child.searchParent(await dir.stat())
+    );
+    child.setupCwd = state;
     const directory = async (next?: SpawnDirectory, live?: boolean) => {
       if (next) {
-        const at = next.fd === undefined ? undefined : directories.get(child.fds.get(next.fd));
-        if (next.fd !== undefined && !at) throw new KernelError('ENOTDIR');
-        const previous = held;
-        held = next.fd === undefined ? undefined : child.fds.take(next.fd);
-        tracked = at;
-        cwd = next.path;
-        moved = true;
-        await previous?.release();
+        const dir = next.fd === undefined ? undefined : directories.get(child.fds.get(next.fd));
+        if (next.fd !== undefined && !dir) throw new KernelError('ENOTDIR');
+        await state.change(next.path, dir ? { dir, file: child.fds.take(next.fd!) } : undefined);
       }
-      return live && tracked ? tracked.current() : current();
+      return live && state.held ? state.held.dir.current() : state.path;
     };
     return {
       pid,
       child,
       directory,
+      operand: (raw, purpose, signal) => state.operand(raw, purpose, signal),
+      selectOperand: () => state.select(),
+      openOperand: (req, raw, signal) => child.syscall({ ...req, spawnOperand: raw }, signal),
       launch: (req, signal) =>
         this.syscall(req, signal, undefined, () =>
           this.spawn(
-            { ...req, cwd: current(), ...(moved ? { chdir: true } : {}) },
+            { ...req, cwd: state.path, ...(state.moved ? { chdir: true } : {}) },
             child,
             attrs,
-            tracked
+            state.held?.dir,
+            state.executable(req.file)
           )
         ),
       close: async () => {
         child.setupTerminal?.claim?.release();
-        await held?.release();
+        await state.close();
         await child.fds.closeAll();
       },
     };
+  }
+
+  private async spawnParent(dir: OpenDirectory, signal?: AbortSignal) {
+    const up = await this.options.directoryParent?.(
+      dir,
+      (st) => this.searchParent(st),
+      () => this.blockingSignal(signal ?? this.gone.signal, false)
+    );
+    if (!up) throw new KernelError('ENOENT');
+    const file = heldFile(up.meta);
+    const parent = new OpenDirectory(up.meta, up.stat, (path) => this.heldStat({ path }));
+    directories.set(file, parent);
+    up.bind((st) => parent.remember(st));
+    file.onClose(up.release);
+    return { file, dir: parent };
   }
 
   private onDeath(target: number, sig: number): void {
@@ -1869,6 +1892,16 @@ export class WasmProcess {
     asked: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     cancelled: AbortSignal
   ): Promise<number> {
+    if (asked.spawnOperand === undefined) return this.openNamed(asked, cancelled);
+    const { spawnOperand, ...rest } = asked;
+    if (!this.setupCwd) throw new KernelError('EINVAL');
+    return this.spawnOpen(this.setupCwd.lookup('open', spawnOperand), rest, cancelled);
+  }
+
+  private async openNamed(
+    asked: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    cancelled: AbortSignal
+  ) {
     const req = pathOpen(asked);
     if (req.handle !== undefined)
       req.path = this.heldTarget(req.handle, openWants(req.flags, req.truncate));
@@ -1929,6 +1962,50 @@ export class WasmProcess {
       throw err;
     }
     return fd;
+  }
+
+  private async spawnOpen(
+    lookup: SpawnLookup,
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    cancelled: AbortSignal
+  ): Promise<number> {
+    const { dir, tail, base } = lookup;
+    if (!tail) {
+      if (req.directory && req.create) throw new KernelError('EINVAL');
+      if (req.exclusive) throw new KernelError('EEXIST');
+      if (req.flags & WRITE_ACCESS || req.create || req.truncate) throw new KernelError('EISDIR');
+      const st = await dir.stat();
+      const guard = this.guarded();
+      if (guard && !permits(guard.cred, permOf(st), R_OK | X_OK)) deny(guard, 'open', base);
+      const open = heldFile({
+        get dir() {
+          return dir.meta.dir;
+        },
+      });
+      directories.set(open, dir);
+      const held = lookup.file.retain();
+      open.onClose(() => {
+        void held.release();
+      });
+      return this.fds.install(open, 3);
+    }
+    const prefix = base === '/' ? '/' : base + '/';
+    const below = req.path.startsWith(prefix);
+    for (let i = 0; i < DIRECTORY_RETRIES; i++) {
+      const root = await dir.current();
+      const path = below ? joinName(root, req.path.slice(prefix.length)) : req.path;
+      const run = async () => {
+        if ((await dir.current()) !== root || (!below && root !== base))
+          throw new KernelError('ENOENT');
+        this.searchParent(await dir.stat());
+        return this.openNamed({ ...req, path, existing: !req.create }, cancelled);
+      };
+      const locked = async () => (root !== dir.meta.dir ? undefined : run());
+      if (!this.options.atDirectory) throw new KernelError('ENOTSUP');
+      const fd = await this.options.atDirectory(root, path, locked);
+      if (fd !== undefined) return fd;
+    }
+    throw new KernelError('EAGAIN');
   }
 
   private async openFifo(

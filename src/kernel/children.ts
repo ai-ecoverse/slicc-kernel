@@ -43,6 +43,7 @@ export interface ChildSpawnRequest {
   cwd: string;
   chdir?: true;
   directory?: HeldDirectory;
+  execDirectory?: HeldDirectory;
 
   pgid?: number;
 

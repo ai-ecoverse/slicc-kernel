@@ -127,31 +127,43 @@ export class WasixProcess {
         directory(this.host.enterFd(op.fd));
       } else {
         checkActionPath(op);
-        const cwd = op.path.startsWith('/') ? '/' : directory(undefined, true);
-        if (op.cmd === 'chdir') {
-          this.componentLimit(op.path, cwd);
-          directory(this.host.enterPath(cwd, op.path));
-        } else {
-          this.openAt(op, cwd);
-          keep.add(op.fd);
-        }
+        this.pathAction(op, directory);
+        if (op.cmd === 'open') keep.add(op.fd);
       }
     }
   }
 
-  private openAt(op: SpawnFdOp, cwd: string): void {
+  private pathAction(op: SpawnFdOp, directory: (next?: SpawnDirectory, live?: boolean) => string) {
+    const relative = !op.path.startsWith('/');
+    const basis = relative
+      ? this.host.spawnOperand?.(op.path, op.cmd === 'chdir' ? 'chdir' : 'open')
+      : undefined;
+    const cwd = basis?.base ?? (relative ? directory(undefined, true) : '/');
+    const raw = basis?.tail ?? op.path;
+    if (op.cmd === 'chdir') {
+      if (basis?.held && !raw) {
+        this.host.spawnSelect!();
+        return;
+      }
+      this.componentLimit(raw, cwd);
+      directory(this.host.enterPath(cwd, raw));
+    } else this.openAt({ ...op, path: raw }, cwd, basis?.held ? op.path : undefined);
+  }
+
+  private openAt(op: SpawnFdOp, cwd: string, held?: string): void {
     const { fds } = this.host;
     this.componentLimit(op.path, cwd);
-    const fd = this.openFor(op, cwd);
-    const { kind } = this.call({ op: 'fd-info', fd }) as FdInfo;
-    fds.adopt(fd, kind, false);
+    const fd = this.openFor(op, cwd, held);
+    const { kind, meta } = this.call({ op: 'fd-info', fd }) as FdInfo;
+    if (kind === 'held' && meta && 'dir' in meta) fds.adoptDirectory(fd, meta.dir);
+    else fds.adopt(fd, kind, false);
     if (fd !== op.fd) {
       fds.renumber(fd, op.fd, true);
       fds.close(fd);
     }
   }
 
-  private openFor(op: SpawnFdOp, cwd: string): number {
+  private openFor(op: SpawnFdOp, cwd: string, held?: string): number {
     const create = (op.oflags & OFLAGS.CREAT) !== 0;
     const exclusive = create && (op.oflags & OFLAGS.EXCL) !== 0;
     const directory = (op.oflags & OFLAGS.DIRECTORY) !== 0;
@@ -160,13 +172,17 @@ export class WasixProcess {
     const read = (op.rights & RIGHTS.FD_READ) !== 0n || !write;
     const append = (op.fdflags & FDFLAGS.APPEND) !== 0;
     const nonblock = (op.fdflags & FDFLAGS.NONBLOCK) !== 0;
-    const { path, device } = this.host.spawnOpenPath(from(cwd, op.path), op.oflags, write);
+    const { path, device } =
+      held && !op.path
+        ? { path: cwd, device: undefined }
+        : this.host.spawnOpenPath(from(cwd, op.path), op.oflags, write);
     const flags =
       (write ? (read ? O_RDWR : O_WRONLY) : 0) |
       (append ? O_APPEND : 0) |
       (nonblock ? O_NONBLOCK : 0);
     if (device !== undefined) return this.host.spawnDevice(device, flags, truncate);
     return this.host.o.kernel.sys.openVfs(path, flags, 0, {
+      ...(held && { spawnOperand: held }),
       ...(create ? { create } : {}),
       ...(exclusive ? { exclusive } : {}),
       ...(directory ? { directory } : {}),
@@ -230,11 +246,14 @@ export class WasixProcess {
     try {
       const ops = req.ops ?? [];
       if (directory) this.fileActions(ops, keep, directory);
+      const relative = req.name.includes('/') && !req.name.startsWith('/');
+      const basis = directory && relative ? this.host.spawnOperand?.(req.name, 'exec') : undefined;
+      if (basis?.held && !basis.tail) throw new WasiError('EACCES');
       const cwd =
         direct?.cwd ??
-        (directory
-          ? directory(undefined, req.name.includes('/') && !req.name.startsWith('/'))
-          : this.host.workingDir());
+        basis?.base ??
+        (directory ? directory(undefined, relative) : this.host.workingDir());
+      const command = basis?.held ? { ...req, name: basis.tail } : req;
       const stdio: ChildStdio[] = [];
       for (const fd of [0, 1, 2]) stdio.push(this.childStdio(fd, keep));
       const inherit: InheritedSlot[] = [...keep]
@@ -244,7 +263,7 @@ export class WasixProcess {
         op: 'proc-spawn' as const,
         ...(direct
           ? { file: direct.file, search: req.search }
-          : this.located(req, cwd, directory !== undefined)),
+          : this.located(command, cwd, directory !== undefined)),
         argv: req.argv.length > 0 ? req.argv : [req.name],
         env,
         cwd,

@@ -65,7 +65,7 @@ export interface LockManagerLike {
   request(name: string, callback: () => Promise<void>): Promise<unknown>;
   request(
     name: string,
-    options: { signal: AbortSignal },
+    options: { signal?: AbortSignal; mode?: 'shared' | 'exclusive' },
     callback: () => Promise<void>
   ): Promise<unknown>;
   query(): Promise<{ held?: Array<{ name?: string }>; pending?: Array<{ name?: string }> }>;

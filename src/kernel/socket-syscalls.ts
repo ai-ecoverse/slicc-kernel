@@ -11,7 +11,13 @@ import {
 } from './fd-table.ts';
 import { encodeReceived } from './net/datagram-wire.ts';
 import { isLoopbackHost } from './net/proxy-service.ts';
-import { contextSecure, listenSecure, selectSecure, serveSecure } from './net/tls-server.ts';
+import {
+  contextSecure,
+  listenSecure,
+  selectSecure,
+  serveSecure,
+  tlsListening,
+} from './net/tls-server.ts';
 import {
   type ClientCertRequest,
   connectSecure,
@@ -138,6 +144,7 @@ type SocketRequest =
       backlog?: number;
       from?: number;
       fromId?: number;
+      selector?: string;
       cert?: ClientCertRequest;
       ca?: string[];
       requestCert?: boolean;
@@ -157,6 +164,7 @@ type SocketRequest =
   | {
       op: 'sock-tls-select';
       fd: number;
+      selector?: string;
       context?: number;
       contextId?: number;
       alpn?: string;
@@ -255,6 +263,19 @@ function openSocket(
   return ok(req.withRef ? fileRef(fd, file) : fd);
 }
 
+function describeSocket(fds: FdTable, req: SocketFd): SyncFsResult {
+  const socket = anySocketAt(fds, req);
+  const local =
+    socket.local ?? unnamed(socket instanceof KernelSocket ? socket.domain : domainOf(socket));
+  return ok({
+    ...fileRef(req.fd, socket),
+    local,
+    peer: socket.peer,
+    listening: socket instanceof KernelSocket && socket.listening,
+    ...(socket instanceof KernelSocket && socket.serving ? { tls: tlsListening(socket) } : {}),
+  });
+}
+
 export async function socketSyscall(
   req: SocketSyscall,
   proc: SocketProcess
@@ -299,17 +320,8 @@ export async function socketSyscall(
     case 'sock-validate-accept':
       if (!(fds.referenced(req.listener) instanceof KernelSocket)) throw new KernelError('EBADF');
       return ok(fds.referenced(req.socket) instanceof KernelSocket);
-    case 'sock-describe': {
-      const socket = anySocketAt(fds, req);
-      const local =
-        socket.local ?? unnamed(socket instanceof KernelSocket ? socket.domain : domainOf(socket));
-      return ok({
-        ...fileRef(req.fd, socket),
-        local,
-        peer: socket.peer,
-        listening: socket instanceof KernelSocket && socket.listening,
-      });
-    }
+    case 'sock-describe':
+      return describeSocket(fds, req);
     case 'sock-name': {
       const socket = anySocketAt(fds, req);
       const addr = req.peer ? socket.peer : socket.local;
@@ -342,8 +354,9 @@ export async function socketSyscall(
       return ok(await selectSecure(fds, socketAt(fds, req), req));
     }
     case 'sock-tls-listen':
-      await listenSecure(proc, socketAt(fds, req), req, req.backlog ?? 128, proc.cred?.());
-      return ok({});
+      return ok(
+        await listenSecure(proc, socketAt(fds, req), req, req.backlog ?? 128, proc.cred?.())
+      );
     default:
       return datagram(req, proc);
   }

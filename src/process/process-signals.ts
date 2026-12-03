@@ -1,5 +1,5 @@
 import { SIG, sigbit, signalsIn } from '../kernel/signals.ts';
-import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
+import { DEPARTED_PARENT, type SyncFsResult } from '../realm/sync-fs-wire.ts';
 import type { SyncSabTransport } from '../realm/sync-sab-bridge.ts';
 import {
   SAB_I_BLOCKED,
@@ -72,9 +72,23 @@ export class SignalGate {
         this.report();
         this.depth++;
         try {
-          const result = this.raw.call(req, timeoutMs, label);
-          this.deliver();
-          return result;
+          for (;;) {
+            const result = this.raw.call(req, timeoutMs, label);
+            this.deliver();
+            if (
+              result.ok ||
+              result.errno !== 'EINTR' ||
+              this.depth !== 1 ||
+              this.quieted ||
+              !(
+                req.op === 'cwd-parent' ||
+                (req.op === 'cwd-chdir' && req.fd === DEPARTED_PARENT)
+              ) ||
+              !this.restartable()
+            )
+              return result;
+            this.report();
+          }
         } finally {
           this.depth--;
         }

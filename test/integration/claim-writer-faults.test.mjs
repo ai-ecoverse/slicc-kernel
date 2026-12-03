@@ -184,22 +184,21 @@ for (const [step, fault] of [
   ['clearing', /^DELETE FROM slicc_chunks WHERE node = \? AND idx IN/],
   ['copying', /^INSERT OR REPLACE INTO slicc_chunks \(node, idx, data\) SELECT/],
 ])
-  test(`SQLite refuses to retry a close whose spilled chunks failed while ${step}`, async (t) => {
-    const { faults, sql, dir, claim, open } = await pending(t, 'SQLite');
+  test(`SQLite keeps a claim empty and its discard pending when its spilled chunks fail to land while ${step}`, async (t) => {
+    const { faults, sql, dir, open } = await pending(t, 'SQLite');
     await open[0].write(new Uint8Array(SPILLED).fill(7));
     assert.ok(staged(sql) > 0);
     await open[0].write('tail');
     faults.push(fault);
     await assert.rejects(open[0].close(), injected);
-    const failed = await snapshot(dir);
+    const empty = { size: 0, tail: '' };
+    assert.deepEqual(await snapshot(dir), empty);
     await assert.rejects(open[0].close(), { name: 'InvalidStateError' });
     await assert.rejects(open[0].write('late'), { name: 'InvalidStateError' });
-    assert.deepEqual(await snapshot(dir), failed);
+    assert.deepEqual(await snapshot(dir), empty);
     await open[0].abort();
     assert.equal(staged(sql), 0);
-    assert.deepEqual(await snapshot(dir), failed);
-    await dir.discardEmptyClaim('k', claim);
-    assert.deepEqual(await names(dir), failed.size === 0 ? [] : ['k']);
+    await retried(dir);
   });
 
 test('SQLite lands every chunk when a close is retried after only its settle failed', async (t) => {
