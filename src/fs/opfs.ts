@@ -253,13 +253,28 @@ let lastOrder = 0;
 function directoryStamp(ms = Date.now()): DirectoryStamp {
   lastOrder = Math.max(
     lastOrder + 1,
+    ms * 1000,
     Math.floor((performance.timeOrigin + performance.now()) * 1000)
   );
   return { ms, order: lastOrder };
 }
 
+function directoryOrder(entry: MetaEntry | undefined, field: 'mtimeAt' | 'ctimeAt'): number {
+  const recorded = entry?.[field];
+  const legacy = (entry?.timesAt ?? -1) * 1000;
+  if (entry?.ctimeAt !== undefined && legacy <= entry.ctimeAt) return recorded ?? -1;
+  return Math.max(recorded ?? -1, legacy);
+}
+
 function dirCtime(entry: MetaEntry | undefined, stamp: DirectoryStamp) {
-  return (entry?.timesAt ?? -1) >= stamp.order ? {} : { ctimeMs: stamp.ms, timesAt: stamp.order };
+  return directoryOrder(entry, 'ctimeAt') >= stamp.order
+    ? {}
+    : {
+        ctimeMs: stamp.ms,
+        timesAt: stamp.ms,
+        ctimeAt: stamp.order,
+        mtimeAt: directoryOrder(entry, 'mtimeAt'),
+      };
 }
 
 function directoryTime(
@@ -267,14 +282,14 @@ function directoryTime(
   entry: MetaEntry | undefined,
   stamp: DirectoryStamp
 ): MetaEntry | undefined {
-  if ((entry?.mtimeAt ?? -1) >= stamp.order) return entry;
+  if (directoryOrder(entry, 'mtimeAt') >= stamp.order) return entry;
   return {
     ...entry,
     path,
     mtimeMs: stamp.ms,
     mtimeFor: 0,
-    mtimeAt: stamp.order,
     ...dirCtime(entry, stamp),
+    mtimeAt: stamp.order,
   };
 }
 
@@ -287,8 +302,10 @@ function statTimes(
   const saved = meta?.mtimeFor === base ? (meta.mtimeMs ?? base) : base;
   const pending = typeof touched === 'number' ? touched : touched?.ms;
   const order = typeof touched === 'object' ? touched.order : undefined;
-  const mtime = order !== undefined && (meta?.mtimeAt ?? -1) >= order ? saved : (pending ?? saved);
-  const changed = order !== undefined && (meta?.timesAt ?? -1) >= order ? undefined : pending;
+  const mtime =
+    order !== undefined && directoryOrder(meta, 'mtimeAt') >= order ? saved : (pending ?? saved);
+  const changed =
+    order !== undefined && directoryOrder(meta, 'ctimeAt') >= order ? undefined : pending;
   const ctime = changed ?? meta?.ctimeMs ?? mtime;
   return {
     mtime: new Date(mtime),
@@ -1356,7 +1373,7 @@ export class OpfsFs implements KernelFs {
   }
 
   private explicitWins(entry: MetaEntry | undefined, ms: number): boolean {
-    if (entry?.timesAt === undefined || entry.mtimeAt !== undefined || entry.timesBy === this.id)
+    if (entry?.timesAt === undefined || entry.ctimeAt !== undefined || entry.timesBy === this.id)
       return false;
     return entry.timesAt >= ms;
   }
@@ -4063,14 +4080,14 @@ export class OpfsFs implements KernelFs {
       ...entry,
       path: found.path,
       atimeMs: atime.getTime(),
-      ...(stamp && (entry?.mtimeAt ?? -1) >= stamp.order
+      ...(stamp ? dirCtime(entry, stamp) : { ctimeMs, timesAt: ctimeMs, timesBy: this.id }),
+      ...(stamp && directoryOrder(entry, 'mtimeAt') >= stamp.order
         ? {}
         : {
             mtimeMs: mtime.getTime(),
             mtimeFor: file?.lastModified ?? 0,
             ...(stamp && { mtimeAt: stamp.order }),
           }),
-      ...(stamp ? dirCtime(entry, stamp) : { ctimeMs, timesAt: ctimeMs, timesBy: this.id }),
     }));
   }
 

@@ -64,6 +64,60 @@ test('a directory timestamp uses the new wall time after the clock moves backwar
   assert.deepEqual([+st.atime, ...times(st)], [71, 1000, 1000]);
 });
 
+test('a legacy tab can update a new directory stamp and its newer write survives an outstanding flush', {
+  timeout: 10000,
+}, async (t) => {
+  const elapsed = performance.now();
+  let now = Math.ceil(performance.timeOrigin + elapsed);
+  t.mock.method(performance, 'now', () => elapsed);
+  t.mock.method(Date, 'now', () => now);
+  const { fs, peer, gate, meta, visible } = await setup(
+    t,
+    (changes) => changes.length === 1 && changes[0].path === '/p'
+  );
+  now += 100;
+  await fs.utimes('/p', new Date(10), new Date(20));
+  assert.equal((await visible.fresh(['/p']))[0].timesAt, now);
+  now += 100;
+  await fs.writeFile('/p/new', 'data');
+  await gate.entered;
+  now += 100;
+  try {
+    await visible.update('/p', (entry) =>
+      (entry.timesAt ?? -1) >= now
+        ? entry
+        : { ...entry, mtimeMs: now, mtimeFor: 0, ctimeMs: now, timesAt: now }
+    );
+    meta.forgetTrees(['/p']);
+    assert.deepEqual(times(await fs.stat('/p')), [now, now]);
+  } finally {
+    gate.resume();
+  }
+  await fs.flushing.dir;
+  visible.forgetTrees(['/p']);
+  assert.deepEqual(times(await peer.stat('/p')), [now, now]);
+});
+
+test('a suspended tab can update a directory after a fresh tab even if its performance clock stopped', async (t) => {
+  const { OpfsFs: OtherTab } = await import('../../src/fs/opfs.ts?independent-clock');
+  let elapsed = 100,
+    now = Math.ceil(performance.timeOrigin) + elapsed;
+  t.mock.method(performance, 'now', () => elapsed);
+  t.mock.method(Date, 'now', () => now);
+  const { fs, root, visible, meta } = await setup(t, () => false);
+  const peer = new OtherTab(root, visible, undefined, { locks: null });
+  now += 3600000;
+  elapsed += 3600000;
+  await peer.writeFile('/p/first', 'first');
+  await peer.flushing.dir;
+  elapsed = 101;
+  now += 100;
+  meta.forgetTrees(['/p']);
+  await fs.writeFile('/p/second', 'second');
+  await fs.flushing.dir;
+  assert.deepEqual(times(await fs.stat('/p')), [now, now]);
+});
+
 for (const op of ['chmod', 'chown']) {
   test(`a delayed directory mtime survives a later ${op} without replacing its ctime`, async (t) => {
     let now = 1000;

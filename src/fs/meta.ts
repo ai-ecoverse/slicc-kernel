@@ -9,6 +9,7 @@ export interface MetaEntry {
   mtimeMs?: number;
   mtimeFor?: number;
   timesAt?: number;
+  ctimeAt?: number;
   mtimeAt?: number;
   timesBy?: string;
   ctimeMs?: number;
