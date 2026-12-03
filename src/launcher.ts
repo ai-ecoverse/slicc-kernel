@@ -1,5 +1,5 @@
 import type { Scrubber } from '@ai-ecoverse/slicc-scrub';
-import { type CatalogEnv, expandDefaults, planDefaults } from './catalog-env.ts';
+import { type CatalogEnv, CatalogPathError, expandDefaults, planDefaults } from './catalog-env.ts';
 import { enableCdp } from './cdp/facade.ts';
 import { CdpHosts } from './cdp/hosts.ts';
 import { CLI_FILE, CLI_MAX, type LeaseCliImage } from './cdp/lease-cli.ts';
@@ -450,6 +450,7 @@ export interface TerminalSession {
 
 export interface RunResult {
   status: number;
+  launchRefusal?: string;
   signal?: number;
   stdout: Uint8Array;
   stderr: Uint8Array;
@@ -2243,7 +2244,7 @@ export class Launcher {
         (path) => fs.exists(path),
         plan.target.unset
       );
-      reads.include(undefined, defaults.paths);
+      reads.include(undefined, defaults.paths, defaults.search);
       reads.uncertainEnv ||= defaults.uncertain;
       plan.defaults = defaults.env;
       target = { ...plan.target, env: defaults.proof };
@@ -3253,7 +3254,10 @@ export class Launcher {
     req: Omit<StartRequest, 'program' | 'argv0' | 'args'>,
     seen: Record<string, string>
   ): Promise<LoadedProgram> {
-    const env = { ...(asked.defaults ?? expandDefaults(asked.target.env, seen)), ...req.env };
+    const env = {
+      ...(asked.defaults ?? expandDefaults(asked.target.env, seen, req.env, asked.target.unset)),
+      ...req.env,
+    };
     for (const key of asked.target.unset ?? []) delete env[key];
     delete env[TICKET_ENV];
     const own = env.HOSTNAME;
@@ -5461,7 +5465,15 @@ export class Launcher {
       ...group,
       ...reserved,
       ...this.identity(account, tagged, options.session),
+    }).catch((cause: unknown) => {
+      if (cause instanceof CatalogPathError) return cause;
+      throw cause;
     });
+    if (handle instanceof CatalogPathError) {
+      const launchRefusal = `${argv[0]}: ${handle.message}`;
+      report(launchRefusal);
+      return { status: NOT_EXECUTABLE, launchRefusal, stdout: concat(out), stderr: concat(err) };
+    }
     options.onStarted?.(handle.pid);
     const status = await handle.exited;
     const signal = handle.termsig();

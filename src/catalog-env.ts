@@ -1,5 +1,3 @@
-import type { EnvDefault } from './commands.ts';
-
 export class CatalogPathError extends Error {
   readonly code = 'EACCES';
   constructor() {
@@ -7,12 +5,21 @@ export class CatalogPathError extends Error {
   }
 }
 
+export type Separator = ':' | ';' | ' ';
+
 export interface PackageDefault {
   pkg: string;
   value: string;
+  separator?: Separator;
+  dotOnly?: true;
 }
 
-export type CatalogEnv = Record<string, EnvDefault | PackageDefault>;
+export interface LiteralDefault {
+  literal: string;
+}
+
+export type EnvDefault = string | LiteralDefault | PackageDefault;
+export type CatalogEnv = Record<string, EnvDefault>;
 
 type Env = Readonly<Record<string, string>>;
 
@@ -21,8 +28,18 @@ const TEMP_DIR = /(?:^|_)(?:TMPDIR|TMP|TEMP)$/;
 const SEARCH_PATH = /(?:PATH|_DIRS)$|^(?:PERL5LIB|PERLLIB|RUBYLIB)$/;
 const OTHER_LIST = /^(?:ERL_LIBS|R_LIBS|KUBECONFIG|SSL_CERT_DIR|GIT_ALTERNATE_OBJECT_DIRECTORIES)$/;
 
+function explicitList(key: string): Separator | undefined {
+  if (key === 'LUA_PATH') return ';';
+  if (key === 'TCLLIBPATH') return ' ';
+  return OTHER_LIST.test(key) ? ':' : undefined;
+}
+
+function dot(value: string): boolean {
+  return value === '.' || value === '..';
+}
+
 export function pathDefault(key: string, value: string): boolean {
-  return SEARCH_PATH.test(key) || value.includes('/');
+  return SEARCH_PATH.test(key) || OTHER_LIST.test(key) || value.includes('/') || dot(value);
 }
 
 function expanded(value: string, seen: Env): string | undefined {
@@ -35,31 +52,47 @@ function expanded(value: string, seen: Env): string | undefined {
   return missing ? undefined : out;
 }
 
-function partsOf(key: string, value: string, pkg: string): string[] {
-  const list = SEARCH_PATH.test(key);
-  const parts = list ? value.split(':') : [value];
-  if (value.includes('\0') || parts.some((part) => part.split('/').includes('..')))
-    throw new CatalogPathError();
-  return parts.map((part) => {
+function separatorFor(key: string, value: string, declared?: Separator): Separator | undefined {
+  const explicit = explicitList(key);
+  const known = explicit ?? (SEARCH_PATH.test(key) ? ':' : undefined);
+  if (declared && known && declared !== known) throw new CatalogPathError();
+  if (!declared && explicit && value.includes(explicit)) throw new CatalogPathError();
+  return declared ?? known;
+}
+
+function partsOf(key: string, value: string, entry: PackageDefault) {
+  const { pkg } = entry;
+  const separator = separatorFor(key, value, entry.separator);
+  if (value.includes('\0') || (separator && pkg.includes(separator))) throw new CatalogPathError();
+  if (key === 'TCLLIBPATH' && /[^\S ]|[{}"\\]/.test(value + pkg)) throw new CatalogPathError();
+  const parts = separator ? value.split(separator) : [value];
+  const paths = parts.map((part) => {
+    if (part.split('/').includes('..')) throw new CatalogPathError();
     if (part.startsWith('/')) return part;
-    if (list && pkg.includes(':')) throw new CatalogPathError();
-    return part ? `${pkg}/${part.replace(/^\.\//, '')}` : pkg;
+    return !part || part === '.' ? pkg : `${pkg}/${part.replace(/^\.\//, '')}`;
   });
+  return { text: paths.join(separator ?? ''), paths, separator };
+}
+
+function display(key: string, entry: EnvDefault, seen: Env): string | undefined {
+  if (typeof entry === 'string') return expanded(entry, seen);
+  if ('literal' in entry) return entry.literal;
+  const value = expanded(entry.value, seen);
+  if (value === undefined || (entry.dotOnly && !dot(value))) return value;
+  return partsOf(key, value, entry).text;
 }
 
 export function expandDefaults(
   defaults: CatalogEnv | undefined,
-  seen: Env
+  seen: Env,
+  inherited?: Env,
+  unset: readonly string[] = []
 ): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, entry] of Object.entries(defaults ?? {})) {
-    if (typeof entry !== 'string' && 'literal' in entry) {
-      env[key] = entry.literal;
-      continue;
-    }
-    const value = expanded(typeof entry === 'string' ? entry : entry.value, seen);
-    if (value !== undefined)
-      env[key] = typeof entry === 'string' ? value : partsOf(key, value, entry.pkg).join(':');
+    if (unset.includes(key) || (inherited && Object.hasOwn(inherited, key))) continue;
+    const value = display(key, entry, seen);
+    if (value !== undefined) env[key] = value;
   }
   return env;
 }
@@ -71,9 +104,54 @@ function pathProof(
   present: Map<string, boolean>
 ) {
   const [first] = paths;
-  if (paths.length === 1 && first !== undefined && value === entry.value)
+  if (!entry.separator && paths.length === 1 && first !== undefined && value === entry.value)
     return present.get(first) ? first : entry;
-  return [value, paths.map((path) => [path, present.get(path)])];
+  const evidence = paths.map((path) => [path, present.get(path)]);
+  return entry.separator ? [entry.separator, value, evidence] : [value, evidence];
+}
+
+class PathPlan {
+  readonly env: Record<string, string> = {};
+  readonly proof: Record<string, unknown> = {};
+  readonly paths = new Map<string, boolean>();
+  readonly search = new Set<string>();
+  uncertain = false;
+  private readonly present = new Map<string, boolean>();
+
+  async add(
+    key: string,
+    entry: EnvDefault,
+    seen: Env,
+    listing: boolean,
+    exists: (path: string) => Promise<boolean>
+  ) {
+    if (typeof entry === 'string' || 'literal' in entry) {
+      const value = display(key, entry, seen);
+      if (value !== undefined) this.env[key] = value;
+      this.proof[key] = entry;
+      this.uncertain ||= typeof entry !== 'string' && pathDefault(key, '');
+      return;
+    }
+    if (listing && entry.value.includes('${')) {
+      this.uncertain = true;
+      return;
+    }
+    const value = expanded(entry.value, seen);
+    if (entry.dotOnly) this.proof[key] = entry.value;
+    if (value === undefined) return;
+    if (entry.dotOnly && !dot(value)) {
+      this.env[key] = value;
+      return;
+    }
+    const { text, paths, separator } = partsOf(key, value, entry);
+    this.env[key] = text;
+    for (const path of paths) {
+      if (!this.present.has(path)) this.present.set(path, await exists(path));
+      this.paths.set(path, !separator && TEMP_DIR.test(key) && this.paths.get(path) !== false);
+      if (separator) this.search.add(path);
+    }
+    this.proof[key] = pathProof(entry, value, paths, this.present);
+  }
 }
 
 export async function planDefaults(
@@ -83,38 +161,10 @@ export async function planDefaults(
   exists: (path: string) => Promise<boolean>,
   unset: readonly string[] = []
 ) {
-  const env: Record<string, string> = {};
-  const proof: Record<string, unknown> = {};
-  const present = new Map<string, boolean>();
-  const tempOnly = new Map<string, boolean>();
-  let uncertain = false;
+  const plan = new PathPlan();
   for (const [key, entry] of Object.entries(defaults)) {
     if (unset.includes(key) || (inherited && Object.hasOwn(inherited, key))) continue;
-    if (typeof entry !== 'string' && 'literal' in entry) {
-      env[key] = entry.literal;
-      proof[key] = entry;
-      uncertain ||= SEARCH_PATH.test(key) || OTHER_LIST.test(key);
-      continue;
-    }
-    if (typeof entry === 'string') {
-      const value = expanded(entry, seen);
-      if (value !== undefined) env[key] = value;
-      proof[key] = entry;
-      continue;
-    }
-    if (!inherited && entry.value.includes('${')) {
-      uncertain = true;
-      continue;
-    }
-    const value = expanded(entry.value, seen);
-    if (value === undefined) continue;
-    const paths = partsOf(key, value, entry.pkg);
-    env[key] = paths.join(':');
-    for (const path of paths) {
-      if (!present.has(path)) present.set(path, await exists(path));
-      tempOnly.set(path, TEMP_DIR.test(key) && tempOnly.get(path) !== false);
-    }
-    proof[key] = pathProof(entry, value, paths, present);
+    await plan.add(key, entry, seen, !inherited, exists);
   }
-  return { env, proof, paths: tempOnly, uncertain };
+  return plan;
 }
