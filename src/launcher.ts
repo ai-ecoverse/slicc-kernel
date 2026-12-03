@@ -857,13 +857,9 @@ async function planOrSearch(req: ChildSpawnRequest, s: Searcher): Promise<Planne
 
 async function checkSpelling(file: string, s: Pick<Searcher, 'searchable'>): Promise<void> {
   if (overPath(file)) throw new SpawnError('ENAMETOOLONG');
-  await checkComponents(file, s);
-}
-
-async function checkComponents(file: string, s: Pick<Searcher, 'searchable'>): Promise<void> {
   const prefix = longParent(file);
   if (prefix === undefined) return;
-  await s.searchable(prefix || '.');
+  if (file.includes('/')) await s.searchable(prefix || '.');
   throw new SpawnError('ENAMETOOLONG');
 }
 
@@ -873,11 +869,11 @@ async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned> {
   let denied: unknown;
   let last: unknown;
   for (const dir of path.split(':')) {
+    if (overPath(dir)) continue;
     const spelling = dir === '' ? req.file : `${dir}/${req.file}`;
-    if (overPath(spelling)) continue;
     const file = dir === '' ? `./${req.file}` : `${dir.replace(/\/+$/, '')}/${req.file}`;
     try {
-      await checkComponents(spelling, s);
+      await checkSpelling(spelling, s);
       await s.searchable(dir === '' ? '.' : dir);
       return await s.plan({ ...req, file });
     } catch (err) {

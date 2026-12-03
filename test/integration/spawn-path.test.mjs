@@ -37,6 +37,9 @@ const PATH_ERRORS = [
   ['absent', '/tmp/plain:/nope', 'ENOENT'],
   ['absent', '/nope:/tmp/plain', 'ENOTDIR'],
   ['localcmd', TOO_LONG_ENTRY + ':/tmp/good', 0],
+  ['localcmd', '/'.repeat(4096) + ':/tmp/good', 0],
+  ['localcmd', '/'.repeat(4095 - '/localcmd'.length) + ':/tmp/good', 0],
+  ['localcmd', '/'.repeat(4096 - '/localcmd'.length) + ':/tmp/good', 'ENAMETOOLONG'],
   ['absent', '/tmp/plain:' + TOO_LONG_ENTRY, 'ENOTDIR'],
   ['absent', '/tmp/blocked:' + TOO_LONG_ENTRY, 'EACCES'],
   ['absent', TOO_LONG_ENTRY, 'ENOENT'],
@@ -108,6 +111,47 @@ for (const api of ['JS sync.run', 'WASIX posix_spawn']) {
     );
   });
 }
+
+test('a searched bare program name is limited by bytes before checking the cwd (#2281)', {
+  timeout: 120000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await kernel.users.add({ name: 'cone' });
+  const opts = { cwd: '/home/cone', user: 'cone' };
+  await kernel.writeFile(
+    '/node_modules/name-limit/package.json',
+    JSON.stringify({ slicc: { commands: { namelimit: { abi: 'js', module: 'probe.mjs' } } } })
+  );
+  await kernel.writeFile(
+    '/node_modules/name-limit/probe.mjs',
+    `export default async function(ctx) {
+    ctx.sync.fs.chmod(ctx.cwd, 0o600);
+    try {
+      for (const name of ctx.argv.slice(1)) {
+        const r = ctx.sync.run({argv:[name], env:{PATH:'.'}});
+        await ctx.write(1,r.error.code+'\\n');
+      }
+    } finally { ctx.sync.fs.chmod(ctx.cwd,0o700); }
+  }`
+  );
+  const names = ['é'.repeat(127) + 'x', 'é'.repeat(128)];
+  const expected = { status: 0, stdout: 'EACCES\nENAMETOOLONG\n', stderr: '' };
+  const js = await kernel.run(['namelimit', ...names], opts);
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  const probe = [
+    'import errno,os,sys',
+    'os.chmod(".",0o600)',
+    'os.environ["PATH"]="."',
+    'try:',
+    ' for name in sys.argv[1:]:',
+    '  try: os.posix_spawnp(name,[name],dict(os.environ))',
+    '  except OSError as e: print(errno.errorcode[e.errno])',
+    'finally: os.chmod("/home/cone",0o700)',
+  ].join('\n');
+  const wasix = await kernel.run(['python3', '-c', probe, ...names], opts);
+  assert.deepEqual([js, wasix], [expected, expected]);
+});
 
 const SETUP = [
   'mkdir -p /tmp/pbin /tmp/later',
@@ -679,7 +723,7 @@ try:
 except OSError as e:
     print('exec', errno.errorcode[e.errno])`;
 
-test('spawn and exec count bytes before stripping slashes: PATH skips candidates at PATH_MAX but a reached component above NAME_MAX is an error (#2035, #2281)', {
+test('spawn and exec count bytes before stripping slashes: a short PATH entry that makes a candidate reach PATH_MAX ends the search (#2035, #2281)', {
   timeout: 180_000,
 }, async (t) => {
   const kernel = await createNodeKernel({ users: 'off' });
@@ -695,8 +739,8 @@ test('spawn and exec count bytes before stripping slashes: PATH skips candidates
     '256 ENAMETOOLONG',
     'candidate4095 0',
     'later4095 0',
-    'candidate4096 ENOENT',
-    'later4096 0',
+    'candidate4096 ENAMETOOLONG',
+    'later4096 ENAMETOOLONG',
     'first 0',
     'prefix missing 0',
     'stored 255 True',
