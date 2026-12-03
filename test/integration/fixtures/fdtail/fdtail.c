@@ -245,6 +245,30 @@ static int wait_file(const char *path) {
   return 0;
 }
 
+static int unused_dirs(void) {
+  int fd[32];
+  struct stat before, after;
+  if (mkdir("original", 0700) || stat("original", &before)) return 1;
+  puts("open");
+  fflush(stdout);
+  for (int i = 0; i < 32; i++) {
+    fd[i] = open("original", O_DIRECTORY | O_RDONLY);
+    if (fd[i] < 0) return 2;
+  }
+  for (int i = 1; i < 32; i++) if (close(fd[i])) return 3;
+  puts("replace");
+  fflush(stdout);
+  if (rmdir("original") || mkdir("original", 0700)) return 4;
+  puts("use");
+  fflush(stdout);
+  if (fstat(fd[0], &after) || after.st_ino != before.st_ino || after.st_nlink != 0) return 5;
+  if (openat(fd[0], "child", O_CREAT | O_WRONLY, 0600) != -1 || errno != ENOENT) return 6;
+  if (close(fd[0])) return 7;
+  puts("done");
+  fflush(stdout);
+  return 0;
+}
+
 static int peer_dir_metadata(void) {
   struct stat orig, st;
   char alias[96];
@@ -322,6 +346,7 @@ static int created_modes(void) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "unused-dirs")) return unused_dirs();
   if (argc == 2 && !strcmp(argv[1], "peer-dir-metadata")) return peer_dir_metadata();
   if (argc == 2 && !strcmp(argv[1], "move-dir")) return rename("before", "after") != 0;
   if (argc == 3 && !strcmp(argv[1], "held-meta")) return held_meta(argv[2]);

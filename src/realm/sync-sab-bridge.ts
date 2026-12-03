@@ -70,6 +70,7 @@ export type AtomicsWaitLike = (
 const UNCOUNTED_OPS: ReadonlySet<string> = new Set([...SYNC_FS_OPS, 'cwd-check', 'cwd-chdir']);
 
 export function directoryBookkeeping(req: SyncSabRequestBody): boolean {
+  if (req.op === 'fd-directory-track' || req.op === 'fd-directory-promote') return true;
   return (
     (req.op === 'fd-directory-route' ||
       req.op === 'fd-directory-state' ||

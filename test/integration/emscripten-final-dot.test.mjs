@@ -419,7 +419,7 @@ test('a glue directory open retries a cached inode that changes before the lease
   let attempts = 0;
   t.after(() => setTestSyscallHook(undefined));
   setTestSyscallHook(async ({ op }) => {
-    if (!primed || op !== 'fd-reserve' || ++attempts !== 1) return;
+    if (!primed || op !== 'fd-directory-track' || ++attempts !== 1) return;
     const r = await kernel.run(['bash', '-c', 'rmdir /tmp/d && mkdir /tmp/d']);
     assert.equal(r.status, 0, r.stderr);
   });
@@ -431,6 +431,31 @@ test('a glue directory open retries a cached inode that changes before the lease
   });
   assert.ok(attempts >= 2);
   assert.deepEqual(r, { status: 0, stdout: 'cached\n', stderr: '' });
+});
+
+test('unused glue directory opens stay outside the kernel fd table and first use keeps the removed inode', async (t) => {
+  const kernel = await fdtailKernel(t, { users: 'enforce' });
+  const ops = { open: [], replace: [], use: [] };
+  let output = '';
+  setTestSyscallHook(({ op }) => {
+    const phase = output.trimEnd().split('\n').at(-1);
+    if (
+      ops[phase] &&
+      ['fd-reserve', 'fd-close', 'fd-directory-track', 'fd-directory-promote'].includes(op)
+    )
+      ops[phase].push(op);
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  const r = await kernel.run(['fdtail', 'unused-dirs'], {
+    cwd: '/tmp',
+    onStdout: (s) => {
+      output += s;
+    },
+  });
+  assert.deepEqual(r, { status: 0, stdout: 'open\nreplace\nuse\ndone\n', stderr: '' });
+  assert.deepEqual(ops.open, Array(32).fill('fd-directory-track'));
+  assert.ok(!ops.replace.includes('fd-directory-promote'));
+  assert.deepEqual(ops.use, ['fd-directory-promote', 'fd-close']);
 });
 
 function childResults(moved) {
