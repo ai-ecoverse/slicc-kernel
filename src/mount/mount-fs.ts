@@ -1718,13 +1718,23 @@ class MountFs implements KernelFs {
     await this.privateMkdirParent(found, expected.id, caller);
   }
 
+  private readonly checkedPrefixes = new WeakMap<
+    MkdirGuard,
+    { mount: Mount; dev: number; path: string }
+  >();
+
   private async privateMkdirParent(
     { mount, rel }: Located,
     id: DriverAttr['ino'] | string,
     caller: MkdirGuard
   ): Promise<void> {
     const parent = parentOf(rel);
-    for (const at of chain(parent)) {
+    const last = this.checkedPrefixes.get(caller);
+    const next =
+      last?.mount === mount && last.dev === mount.dev && last.path === parentOf(parent)
+        ? [parent]
+        : chain(parent);
+    for (const at of next) {
       const attr = (await mount.conn.call({ op: 'getattr', path: at })) as DriverAttr;
       const path = normalizePath(mount.target + '/' + at);
       if (
@@ -1743,6 +1753,7 @@ class MountFs implements KernelFs {
       )
         throw errnoError('EACCES', path);
     }
+    this.checkedPrefixes.set(caller, { mount, dev: mount.dev, path: parent });
   }
 
   private checkAttaching(entry: string, options: { recursive?: boolean; file?: boolean }): void {

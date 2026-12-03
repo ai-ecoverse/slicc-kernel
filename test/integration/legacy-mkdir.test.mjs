@@ -50,6 +50,36 @@ for (const users of ['enforce', 'report'])
     else await assert.rejects(stat(join(dir, 'shared', 'new')), { code: 'ENOENT' });
   });
 
+test('a deep legacy mkdir checks each prefix once, and a separate request checks the root again', async (t) => {
+  const { kernel, make } = await guest(t);
+  const dirs = new Set(['/']);
+  let roots = 0;
+  const handlers = {
+    getattr: async (path) => {
+      if (path === '/') roots++;
+      if (!dirs.has(path)) throw Object.assign(Error(path), { code: 'ENOENT' });
+      return { kind: 'directory', mode: 0o755, size: 0, mtime: 0 };
+    },
+    mkdir: async (path) => {
+      dirs.add(path);
+    },
+  };
+  await kernel.mount(
+    inProcessMount(
+      { type: 'counted', source: 'none', target: '/mnt/v' },
+      { handlers, capabilities: { attrTtl: 60000 } }
+    )
+  );
+  const path = Array.from({ length: 12 }, (_, i) => 'd' + i).join('/');
+  const before = roots;
+  await make('/mnt/v/' + path, 'ok');
+  assert.ok(dirs.has('/' + path));
+  assert.ok(roots - before <= 3, 'mount root getattr count: ' + (roots - before));
+  const first = roots;
+  await make('/mnt/v/other', 'ok');
+  assert.ok(roots > first);
+});
+
 test('tmpfs uses checked mkdir even when the containing directory is shared', async (t) => {
   const { kernel, make } = await guest(t);
   await kernel.mount({ type: 'tmpfs', source: 'none', target: '/mnt/v' });
