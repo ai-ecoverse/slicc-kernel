@@ -5677,6 +5677,10 @@ export class Launcher {
     return { status, ...(signal ? { signal } : {}), stdout: concat(out), stderr: concat(err) };
   }
 
+  sudoAudit(): string[] {
+    return this.sudoer.audit.snapshot();
+  }
+
   async sudoRun(replay: unknown, options: SudoRunRequest = {}): Promise<SudoRunning> {
     const added = tagList(options.tag);
     const replayed = await this.sudoer.replay(replay);

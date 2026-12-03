@@ -178,6 +178,12 @@ export interface FileChanged {
   fileChanged: { watch: number; path: string };
 }
 
+type SudoKernelRequest = SudoRunKernelRequest | { id: number; op: 'sudo-audit' };
+
+function isSudoRequest(req: KernelRequest): req is SudoKernelRequest {
+  return req.op === 'sudo-run' || req.op === 'sudo-audit';
+}
+
 export type KernelRequest =
   | { id: number; op: 'lease-cli-install'; input: LeaseCliInput }
   | { id: number; op: 'lease-memory-end' }
@@ -186,7 +192,7 @@ export type KernelRequest =
   | InitRequest
   | RunRequest
   | OpenTerminalRequest
-  | SudoRunKernelRequest
+  | SudoKernelRequest
   | TerminalRequest
   | ConnectRequest
   | DevicesRequest
@@ -870,6 +876,10 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
 
   const attestOp = attestOps(port);
 
+  async function sudoOp(req: SudoKernelRequest) {
+    return req.op === 'sudo-audit' ? (await ready()).sudoAudit() : processes.sudoRun(req);
+  }
+
   async function handle(
     req: Exclude<KernelRequest, { op: 'lease-cli-install' | 'lease-memory-end' }>
   ): Promise<unknown> {
@@ -877,7 +887,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
     if (isAttestRequest(req)) return attestOp(await ready(), req);
     if (req.op === 'sealed-placeholders') return (await ready()).setPlaceholders(req.list);
     if (req.op === 'open-terminal') return processes.terminal(req);
-    if (req.op === 'sudo-run') return processes.sudoRun(req);
+    if (isSudoRequest(req)) return sudoOp(req);
     if (req.op === 'connect') return connect(req);
     if (isUsersRequest(req)) return usersOp(await ready(), req);
     if (req.op === 'routes' || req.op === 'transport-traits') {
