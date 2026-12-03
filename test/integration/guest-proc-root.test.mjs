@@ -103,6 +103,39 @@ async function exitProbe(t) {
   return kernel;
 }
 
+test('a WASIX spawn of /proc/self/root refuses a replacement root between child lookup and admission (#2292)', {
+  timeout: 60000,
+}, async (t) => {
+  const k = await exitProbe(t);
+  let parent,
+    changed = false;
+  setTestSyscallHook(async (c) => {
+    if (c.pid !== parent || c.op !== 'proc-spawn' || changed) return;
+    changed = true;
+    await k.mount({ type: 'tmpfs', source: 'tmpfs', target: '/' });
+    await k.writeFile(
+      '/node_modules/exitprobe/package.json',
+      JSON.stringify({ slicc: { commands: { exitprobe: { abi: 'js', module: 'main.mjs' } } } })
+    );
+    await k.writeFile('/node_modules/exitprobe/main.mjs', 'export default function(){return 24;}');
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  const py = [
+    'import os',
+    'try: p=os.posix_spawn("/proc/self/root/bin/exitprobe",["exitprobe"],{})',
+    'except FileNotFoundError: os._exit(41)',
+    'os._exit(os.waitstatus_to_exitcode(os.waitpid(p,0)[1]))',
+  ].join('\n');
+  const r = await k.run(['python3', '-c', py], {
+    cwd: '/',
+    onStarted: (pid) => {
+      parent = pid;
+    },
+  });
+  assert.equal(changed, true);
+  assert.deepEqual(r, { status: 41, stdout: '', stderr: '' });
+});
+
 for (const before of [false, true]) {
   test(`proc-root exec ${before ? 'refuses a generation change before spawn admission' : 'does not pin the root or lose the admitted child status while waiting'}`, {
     timeout: 60000,

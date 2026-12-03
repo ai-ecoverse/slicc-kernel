@@ -105,7 +105,6 @@ interface MovableHandle {
 
 const RENAMES = '/.slicc-renames';
 const legacyGate = new PathGate();
-const createGate = new PathGate();
 const RENAME_LOCK = 'slicc-rename:';
 const RENAME_ADMIT = 'slicc-rename-admit:';
 const escapeRoot = (name: string): string =>
@@ -201,7 +200,12 @@ export function translate(err: unknown, path: string, op: OpfsOp = 'lookup', map
 
 const META_OPS = ['get', 'update', 'move', 'remove', 'links', 'under', 'all'] as const;
 
-type MetaOp = (typeof META_OPS)[number] | 'fresh' | 'moveIfVacant' | 'updateDurably';
+type MetaOp =
+  | (typeof META_OPS)[number]
+  | 'fresh'
+  | 'recoveryRead'
+  | 'moveIfVacant'
+  | 'updateDurably';
 
 const FILE_ID_TRIES = 3;
 
@@ -218,6 +222,7 @@ function sidecar(meta: MetaStore): MetaStore {
         });
   const names: MetaOp[] = [...META_OPS];
   if (meta.fresh) names.push('fresh');
+  if (meta.recoveryRead) names.push('recoveryRead');
   if (meta.moveIfVacant) names.push('moveIfVacant');
   if (meta.updateDurably) names.push('updateDurably');
   const ops = Object.fromEntries(names.map((op) => [op, guarded(op)])) as unknown as MetaStore;
@@ -508,6 +513,7 @@ export const FILE_TIMES_MS = 100;
 export class OpfsFs implements KernelFs {
   private readonly root: FileSystemDirectoryHandle;
   readonly privateRename: PrivateRename | undefined;
+  private readonly createGate = new PathGate();
   private insidePrivateOp = false;
   private privateRedirect?: (from: string, to: string) => Promise<void>;
   private privateSession?: PrivatePaths;
@@ -961,11 +967,15 @@ export class OpfsFs implements KernelFs {
     const native = (
       parent as FileSystemDirectoryHandle & { directoryIdAt?(path: string): string | undefined }
     ).directoryIdAt;
-    const id = native ? native.call(parent, '/') : await cleanupId(parent);
+    const id = canClaimChild(parent)
+      ? native
+        ? native.call(parent, '/')
+        : await cleanupId(parent)
+      : undefined;
     const key = this.lockPrefix + physicalPath;
     const childKey =
       id !== undefined ? this.lockPrefix + JSON.stringify([id, baseOf(physicalPath)]) : undefined;
-    return createGate.run(childKey ?? key, async () => {
+    return this.createGate.run(childKey ?? key, async () => {
       const locks = this.locks;
       if (!locks) return op();
       if (this.remote && !(await this.remote.peered())) return this.alone(op);
@@ -985,11 +995,17 @@ export class OpfsFs implements KernelFs {
     dir: FileSystemDirectoryHandle,
     name: string,
     kind: K,
-    path: string
+    path: string,
+    checked = false
   ) {
     if (!canClaimChild(dir)) return undefined;
+    const where = this.root.resolve(dir);
+    const parts = checked ? await this.io(where).catch(() => null) : await where;
+    if (!parts) throw fsError('ESTALE', path);
+    const at = resolvePath('/' + parts.join('/'), name);
+    if (checked && at !== path) throw fsError('ESTALE', path);
     const read = this.meta.fresh ?? this.meta.get;
-    if ((await read.call(this.meta, [path]))[0]?.link !== undefined) throw this.taken(path, path);
+    if ((await read.call(this.meta, [at]))[0]?.link !== undefined) throw this.taken(at, path);
     const child = await this.io(claimChild(dir, name, kind));
     if (!child) throw this.taken(path, path);
     return child;
@@ -2147,16 +2163,47 @@ export class OpfsFs implements KernelFs {
     return ino;
   }
 
+  private async prepareClaimed(
+    dir: FileSystemDirectoryHandle,
+    name: string,
+    path: string,
+    claimed: Handle
+  ) {
+    const at = await this.claimedLocation(dir, name, claimed, path);
+    try {
+      return { at, ino: await this.prepareCreation(at, true) };
+    } catch (err) {
+      if ((err as { code?: string }).code === 'EEXIST') {
+        const rollback = (
+          dir as FileSystemDirectoryHandle & {
+            discardEmptyClaim?(name: string, claim: Handle): Promise<void>;
+          }
+        ).discardEmptyClaim;
+        try {
+          await rollback?.call(dir, name, claimed);
+        } catch {}
+        this.forget(at);
+      }
+      throw err;
+    }
+  }
+
   private async createDirectory(
     dir: FileSystemDirectoryHandle,
     name: string,
     path: string,
     owner: NewOwner | undefined,
-    exclusive = false
+    exclusive = false,
+    checked = false
   ) {
-    const claimed = exclusive ? await this.claimNew(dir, name, 'directory', path) : undefined;
-    if (claimed) path = await this.claimedLocation(dir, name, claimed, path);
-    const ino = await this.prepareCreation(path, exclusive);
+    const claimed = exclusive
+      ? await this.claimNew(dir, name, 'directory', path, checked)
+      : undefined;
+    const prepared = claimed
+      ? await this.prepareClaimed(dir, name, path, claimed)
+      : { at: path, ino: await this.prepareCreation(path, exclusive) };
+    path = prepared.at;
+    const { ino } = prepared;
     const handle = claimed ?? (await this.io(dir.getDirectoryHandle(name, { create: true })));
     if (!exclusive) this.remember(path, handle, true);
     const stamp = directoryStamp();
@@ -2213,7 +2260,12 @@ export class OpfsFs implements KernelFs {
   private async createInParent(
     path: string,
     ref: object | undefined,
-    create: (dir: FileSystemDirectoryHandle, name: string, physical: string) => Promise<void>
+    create: (
+      dir: FileSystemDirectoryHandle,
+      name: string,
+      physical: string,
+      checked: boolean
+    ) => Promise<void>
   ): Promise<void> {
     if (normalizePath(path) === '/') throw fsError('EEXIST', path);
     const at = parentOf(path);
@@ -2228,19 +2280,14 @@ export class OpfsFs implements KernelFs {
     await this.locked(
       physical,
       async () => {
-        if (ref) {
+        const checkedClaim = ref !== undefined && canClaimChild(dir);
+        if (ref && !checkedClaim) {
           const where = await this.io(this.root.resolve(dir)).catch(() => null);
           if (!where || `/${where.join('/')}` !== parent.path) throw fsError('ESTALE', path);
         }
-        await this.checkCreation(
-          dir,
-          name,
-          physical,
-          path,
-          ref !== undefined && canClaimChild(dir)
-        );
+        await this.checkCreation(dir, name, physical, path, checkedClaim);
         this.forget(physical);
-        await create(dir, name, physical);
+        await create(dir, name, physical, checkedClaim);
       },
       dir
     );
@@ -2263,16 +2310,17 @@ export class OpfsFs implements KernelFs {
   }
 
   private mkdirExcl(path: string, { owner, parent }: MkdirOptions): Promise<void> {
-    return this.createInParent(path, parent, (dir, name, physical) =>
-      this.createDirectory(dir, name, physical, owner, true)
+    return this.createInParent(path, parent, (dir, name, physical, checked) =>
+      this.createDirectory(dir, name, physical, owner, true, checked)
     );
   }
 
   createExclusive(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
-    return this.createInParent(path, into?.parent, async (dir, name, physical) => {
-      const claimed = await this.claimNew(dir, name, 'file', physical);
-      const made = claimed ? await this.claimedLocation(dir, name, claimed, physical) : physical;
-      const ino = await this.prepareCreation(made, true);
+    return this.createInParent(path, into?.parent, async (dir, name, physical, checked) => {
+      const claimed = await this.claimNew(dir, name, 'file', physical, checked);
+      const { at: made, ino } = claimed
+        ? await this.prepareClaimed(dir, name, physical, claimed)
+        : { at: physical, ino: await this.prepareCreation(physical, true) };
       const handle = claimed ?? (await this.io(dir.getFileHandle(name, { create: true })));
       const stamp = directoryStamp();
       void this.remember(made, handle, true);
@@ -3125,6 +3173,10 @@ export class OpfsFs implements KernelFs {
     return true;
   }
 
+  private recoveryRead(paths: readonly string[]) {
+    return (this.meta.recoveryRead ?? this.meta.fresh ?? this.meta.get).call(this.meta, paths);
+  }
+
   private async sourceId(path: string): Promise<string | undefined> {
     const [dir, name] = await this.parent(path);
     const parent = await this.dir(dir);
@@ -3176,10 +3228,7 @@ export class OpfsFs implements KernelFs {
     const entries = commit?.entries ?? rename.copiedEntries;
     const [dir, name] = await this.parent(from);
     const owns = async () => {
-      const [mark, record] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
-        from,
-        intent,
-      ]);
+      const [mark, record] = await this.recoveryRead([from, intent]);
       return (
         mark?.vacated === true &&
         mark.ino === reservation.ino &&
@@ -3221,7 +3270,7 @@ export class OpfsFs implements KernelFs {
       if (signal?.aborted) return;
       const [current] = await this.meta.under(intent);
       if (current?.rename?.sourceCleanup === id) {
-        const [reservation] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [from]);
+        const [reservation] = await this.recoveryRead([from]);
         if (reservation?.vacated && reservation.ino === id) {
           try {
             await this.removeReserved(intent, from, reservation, current.rename, signal);
@@ -3541,10 +3590,7 @@ export class OpfsFs implements KernelFs {
     to: string,
     generation: number
   ): Promise<boolean> {
-    const [mark, ...parents] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
-      from,
-      ...prefixes(parentOf(to)),
-    ]);
+    const [mark, ...parents] = await this.recoveryRead([from, ...prefixes(parentOf(to))]);
     return (
       mark?.vacated === true &&
       mark.ino === generation &&
@@ -3703,7 +3749,7 @@ export class OpfsFs implements KernelFs {
       return false;
     await manifest.flush();
     if ((await matchingChildren(source, target, true)) === undefined) return false;
-    const [owner] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [intent]);
+    const [owner] = await this.recoveryRead([intent]);
     if (
       !owner?.rename?.migration ||
       owner.rename.at !== rename.at ||
@@ -3758,11 +3804,7 @@ export class OpfsFs implements KernelFs {
 
   private async oldCopy(intent: string, from: string, to: string, at: number, generation: number) {
     const run = async () => {
-      const [entry, mark, placed] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
-        intent,
-        from,
-        to,
-      ]);
+      const [entry, mark, placed] = await this.recoveryRead([intent, from, to]);
       const r = entry?.rename;
       if (!r || r.sourceCleanup !== undefined || r.from !== from || r.to !== to || r.at !== at)
         return;
@@ -3771,10 +3813,7 @@ export class OpfsFs implements KernelFs {
       if (!mark?.vacated || mark.ino !== generation || mark.copyCommit)
         return this.retireIntent(intent);
       if (!placed && (await this.recoverOrDefer(entry, r, generation))) return;
-      const [owner, source, destination] = await (this.meta.fresh ?? this.meta.get).call(
-        this.meta,
-        [intent, from, to]
-      );
+      const [owner, source, destination] = await this.recoveryRead([intent, from, to]);
       if (
         owner?.rename?.at !== at ||
         owner.rename.sourceCleanup !== undefined ||

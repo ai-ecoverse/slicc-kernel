@@ -76,6 +76,7 @@ export type GuardedMove = (
 export interface MetaStore {
   get(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
   fresh?(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
+  recoveryRead?(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
   update(path: string, change: MetaChange): Promise<void>;
   updateDurably?(path: string, change: MetaChange): Promise<void>;
   updateMany?(changes: ReadonlyArray<MetaUpdate>): Promise<void>;
