@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import wabtInit from 'wabt';
-import { createNodeKernel, memoryRoot } from '../../dist/node.js';
+import { attachKernel, createNodeKernel, memoryRoot } from '../../dist/node.js';
 import { setTestSyscallHook } from '../../dist/testing.js';
 import { MemoryMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
@@ -41,11 +41,12 @@ async function installCopy(kernel) {
 
 const creates = ['mkdir', 'symlink', 'mknod', 'mkfifo', 'open', 'rename-slash'];
 const rows = [
-  ...['copy', 'rename', 'link', ...creates].map((op) => ({ op, allowed: true })),
-  ...creates.map((op) => ({ op, allowed: false })),
+  ...['copy', 'rename', 'link', ...creates].map((op) => ({ op, mode: 0o733 })),
+  ...[0o700, 0o711].flatMap((mode) => creates.map((op) => ({ op, mode }))),
 ];
-for (const { op, allowed } of rows) {
-  test(`${op === 'copy' ? 'WASI copy' : 'glue ' + op} ${allowed ? 'uses' : 'refuses'} a peer-created parent which the process still sees as missing`, async (t) => {
+for (const { op, mode } of rows) {
+  const allowed = mode === 0o733;
+  test(`${op === 'copy' ? 'WASI copy' : 'glue ' + op} ${allowed ? 'uses' : 'refuses'} a peer-created ${mode.toString(8)} parent which the process still sees as missing`, async (t) => {
     const root = memoryRoot(),
       meta = new MemoryMeta(),
       peer = new OpfsFs(root, meta);
@@ -74,8 +75,10 @@ for (const { op, allowed } of rows) {
     setTestSyscallHook(async (c) => {
       if (c.pid !== pid || c.op !== 'proc-alarm' || made) return;
       await peer.mkdir(`${cwd}/parent`, {
-        owner: { uid: 0, gid: 0, mode: allowed ? 0o733 : 0o700 },
+        owner: { uid: 0, gid: 0, mode },
       });
+      if (mode === 0o711)
+        await peer.writeFile(`${cwd}/parent/marker`, 'searchable', { uid: 0, gid: 0, mode: 0o444 });
       made = true;
     });
     t.after(() => setTestSyscallHook(undefined));
@@ -91,6 +94,14 @@ for (const { op, allowed } of rows) {
     const leaf = `${cwd}/parent/leaf`;
     if (!allowed) {
       await assert.rejects(peer.lstat(leaf), { code: 'ENOENT' });
+      if (mode === 0o711) {
+        const client = await attachKernel(await kernel.connect({ user: 'cone' }));
+        t.after(() => client.close());
+        assert.equal(
+          new TextDecoder().decode(await client.fs.readFile(`${cwd}/parent/marker`)),
+          'searchable'
+        );
+      }
       assert.equal(await peer.readFile(`${cwd}/src`), 'kept\n');
       if (op === 'rename-slash') assert.equal(await peer.readFile(`${cwd}/tree/marker`), 'moved');
       return;

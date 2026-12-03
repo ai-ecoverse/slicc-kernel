@@ -12,6 +12,8 @@ const program = `export default async function main(ctx){
     if(op==='replace'){await ctx.fs.rename(path,path+'-old');await ctx.fs.mkdir(path);}
     else if(op==='list'){await ctx.write(1,JSON.stringify((await ctx.fs.readdir(path)).sort()));return;}
     else if(op==='scan'){for(const name of await ctx.fs.readdir(path))await ctx.fs.stat(path+'/'+name);}
+    else if(op==='single')await ctx.fs.mkdir(path,{recursive:false});
+    else if(op==='file')await (await ctx.open(path,{create:true,exclusive:true,write:true})).close();
     else await ctx.fs.mkdir(path);
     await ctx.write(1,'ok');
   }catch(e){await ctx.write(1,e.code);}
@@ -34,7 +36,9 @@ async function mounted(t, type, medium = memoryRoot()) {
       { type: 'checked-' + type, source: 'none', target: '/mnt/v' },
       {
         capabilities: {
-          ...(type === 'fsa' ? FSA_CAPABILITIES : { checkedMkdir: true, owners: true }),
+          ...(type === 'fsa'
+            ? FSA_CAPABILITIES
+            : { checkedMkdir: true, checkedCreate: true, owners: true }),
           attrTtl: 0,
           entryTtl: 0,
         },
@@ -71,11 +75,14 @@ for (const type of ['tmpfs', 'fsa'])
     assert.equal(await op('replace', 'p'), 'ok');
     useSnapshot(true);
     assert.equal(await op('mkdir', 'p/child'), 'ESTALE');
+    assert.equal(await op('single', 'p/plain'), 'ESTALE');
+    assert.equal(await op('file', 'p/new-file'), 'ESTALE');
     useSnapshot(false);
     assert.equal(await op('list', 'p'), '[]');
     assert.equal(await op('list', 'p-old'), '["seed"]');
     assert.equal(await op('mkdir', 'p/child'), 'ok');
-    assert.equal(await op('list', 'p'), '["child"]');
+    assert.equal(await op('file', 'p/new-file'), 'ok');
+    assert.equal(await op('list', 'p'), '["child","new-file"]');
   });
 
 test('an FSA parent attribute still works after 4096 unrelated directory lookups', async (t) => {

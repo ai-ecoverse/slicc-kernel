@@ -1,4 +1,5 @@
 import { MemoryBudget } from '../fs/memory-budget.ts';
+import type { FileStamp } from '../fs/rename-cleanup.ts';
 import { snapshotPart } from '../fs/snapshot-part.ts';
 
 type Handle = MemoryFile | MemoryDirectory;
@@ -112,6 +113,7 @@ class MemoryFile {
     return entryId(this);
   }
   readonly kind = 'file';
+  version = 0;
   name: string;
   parent: MemoryDirectory;
   data = new Chunks();
@@ -134,7 +136,10 @@ class MemoryFile {
 
   async getFile(): Promise<File> {
     if (this.parent.removed || this.parent.children.get(this.name) !== this) fail('NotFoundError');
-    return new File(this.data.blobs, this.name, { lastModified: this.lastModified });
+    return Object.assign(
+      new File(this.data.blobs, this.name, { lastModified: this.lastModified }),
+      { sliccVersion: this.version }
+    );
   }
 
   async createWritable({ keepExistingData = false } = {}) {
@@ -183,6 +188,7 @@ class MemoryFile {
         ended = true;
         this.staging.delete(abort);
         this.data = next;
+        this.version++;
         this.lastModified = Date.now();
       },
       abort: async () => abort(),
@@ -281,6 +287,18 @@ class MemoryDirectory {
     }
   }
 
+  async discardEmptyClaim(name: string, claim: Handle): Promise<void> {
+    this.present();
+    valid(name);
+    if (
+      this.children.get(name) !== claim ||
+      (claim.kind === 'directory' ? claim.children.size : claim.data.size) !== 0
+    )
+      return;
+    this.children.delete(name);
+    if (claim.kind === 'directory' || this.budget) claim.remove();
+  }
+
   async createExclusiveChild(name: string, kind: Handle['kind']): Promise<Handle | undefined> {
     this.present();
     valid(name);
@@ -316,7 +334,7 @@ class MemoryDirectory {
     }: {
       recursive?: boolean;
       sliccExpectedHandle?: Handle;
-      sliccExpectedFile?: Pick<File, 'size' | 'lastModified'>;
+      sliccExpectedFile?: FileStamp;
     } = {}
   ): Promise<void> {
     this.present();
@@ -329,7 +347,9 @@ class MemoryDirectory {
       sliccExpectedFile &&
       (found.kind !== 'file' ||
         found.data.size !== sliccExpectedFile.size ||
-        found.lastModified !== sliccExpectedFile.lastModified)
+        found.lastModified !== sliccExpectedFile.lastModified ||
+        (sliccExpectedFile.sliccVersion !== undefined &&
+          found.version !== sliccExpectedFile.sliccVersion))
     )
       return fail('InvalidModificationError');
     if (found.kind === 'directory' && found.children.size > 0 && !recursive) {

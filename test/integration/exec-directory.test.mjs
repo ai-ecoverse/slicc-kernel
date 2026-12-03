@@ -31,6 +31,55 @@ const SPAWNER = `export default async function main(ctx) {
 }
 `;
 
+test('spawn planning distinguishes the parent cwd from the child cwd in direct and PATH launches (#2292)', async (t) => {
+  const k = await createNodeKernel({ users: 'enforce' });
+  t.after(() => k.terminate());
+  await k.users.add({ name: 'cone' });
+  await k.writeFile(
+    '/node_modules/procplanner/package.json',
+    JSON.stringify({ slicc: { commands: { procplanner: { abi: 'js', module: 'main.mjs' } } } })
+  );
+  await k.writeFile(
+    '/node_modules/procplanner/main.mjs',
+    `export default async function(ctx){
+      const parent='/proc/'+ctx.pid+'/cwd',self='/proc/self/cwd';
+      const run=(file,PATH='/bin')=>{const r=ctx.sync.run({argv:[file],cwd:'/tmp/child',env:{PATH}});return r.error?.code ?? r.status;};
+      await ctx.write(1,JSON.stringify([run(parent+'/parent-only'),run(self+'/child-only'),run('parent-only',parent),run('child-only',self)]));
+    }`
+  );
+  const probe = await readFile(new URL('fixtures/exetest/bin/exetest.wasm', import.meta.url));
+  await k.writeFile('/tmp/parent/parent-only', probe, { mode: 0o755 });
+  await k.writeFile('/tmp/child/child-only', probe, { mode: 0o755 });
+  const r = await k.run(['procplanner'], { cwd: '/tmp/parent', user: 'cone' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), [0, 0, 0, 0]);
+});
+
+for (const blocking of ['sync', 'async']) {
+  test(`WASIX file actions see the launched PID and execv keeps it (${blocking}, #2292)`, {
+    timeout: 90000,
+    skip: blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const k = await createNodeKernel({ users: 'enforce', blocking });
+    t.after(() => k.terminate());
+    await install(k, 'wasix-python');
+    const py = [
+      'import os,sys',
+      'action=(os.POSIX_SPAWN_OPEN,0,"/proc/self/stat",os.O_RDONLY,0)',
+      'check="import os,sys; print(os.getpid()==int(open(0).read().split()[0]),flush=True)"',
+      'child=os.posix_spawn(sys.executable,[sys.executable,"-c",check],dict(os.environ),file_actions=[action])',
+      'assert os.waitpid(child,0)[1]==0',
+      'check="import os,sys;print(os.getpid()==int(sys.argv[1]),flush=True)"',
+      'os.execv("/proc/self/root"+sys.executable,[sys.executable,"-c",check,str(os.getpid())])',
+    ].join('\n');
+    assert.deepEqual(await k.run(['python3', '-c', py], { cwd: '/tmp' }), {
+      status: 0,
+      stdout: 'True\nTrue\n',
+      stderr: '',
+    });
+  });
+}
+
 for (const users of ['off', 'enforce']) {
   test(`a direct launch walks its proc root and initial task directories (users: ${users})`, async (t) => {
     const kernel = await createNodeKernel({ users });

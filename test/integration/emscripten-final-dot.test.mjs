@@ -530,7 +530,7 @@ for (const [name, options, skip] of [
     assert.deepEqual(calls, ['fd-chmod', 'fd-chown', 'fd-chmod', 'fd-chmod', 'fd-chmod']);
   });
 
-  for (const row of ['single', 'cache', 'removed', 'view', 'names']) {
+  for (const row of ['single', 'cache', 'removed', 'removed-parent', 'view', 'names']) {
     test(`Emscripten ${name} keeps the held directory for ${row} operations`, {
       skip,
     }, async (t) => {
