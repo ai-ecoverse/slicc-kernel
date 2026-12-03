@@ -1197,7 +1197,7 @@ export class Launcher {
   private readonly swaps = new PackageSwaps(
     (path) => this.packageRootIs(path),
     (root) => this.packageLocks.holding(root),
-    () => this.resetCatalogs()
+    (root) => this.packageSwapped(root)
   );
   private readonly fifos = new FifoTable();
   private readonly memories: WasmMemories;
@@ -1565,9 +1565,8 @@ export class Launcher {
     let found = cache.get(scope);
     if (!found) {
       found = this.swaps
-        .settled()
-        .then(() => this.trustedAppended())
-        .then(async (appended) => {
+        .scan(async () => {
+          const appended = await this.trustedAppended();
           const tiers = await this.tiers(scope, appended);
           const refused: Command[] = [];
           const commands = await scanCommands(
@@ -1611,14 +1610,13 @@ export class Launcher {
     const cache = this.catalogOf(reads).own;
     let found = cache.get(scope);
     if (!found) {
-      found = this.ownCatalog(scope, reads);
+      found = this.swaps.scan(() => this.ownCatalog(scope, reads));
       cache.set(scope, found);
     }
     return found;
   }
 
   private async ownCatalog(scope: string, reads?: SudoReads): Promise<ReadonlySet<string>> {
-    await this.swaps.settled();
     const roots = await pnpmGlobalRoots(this.base, scope);
     const own = await scanCommands(
       this.scanFs(reads),
@@ -1647,14 +1645,13 @@ export class Launcher {
     const cache = this.catalogOf(reads).rules;
     let found = cache.get(scope);
     if (!found) {
-      found = this.scanInterpreters(scope, reads);
+      found = this.swaps.scan(() => this.scanInterpreters(scope, reads));
       cache.set(scope, found);
     }
     return found;
   }
 
   private async scanInterpreters(scope: string, reads?: SudoReads): Promise<BinfmtRule[]> {
-    await this.swaps.settled();
     const declarations: BinfmtRule[] | undefined = reads && [];
     if (declarations) this.catalogOf(reads).declarations.set(scope, declarations);
     return scanBinfmts(
@@ -1740,6 +1737,13 @@ export class Launcher {
             (root) => at === root || at.startsWith(`${root}/`) || root.startsWith(`${at}/`)
           )
       );
+  }
+
+  private packageSwapped(root: string): void {
+    const prefix = root + '/';
+    for (const cache of [this.compiled, this.texts])
+      for (const key of cache.keys()) if (key.startsWith(prefix)) cache.delete(key);
+    this.resetCatalogs();
   }
 
   private resetCatalogs(): void {

@@ -3,7 +3,10 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { createNodeKernel, memoryRoot } from '../../dist/node.js';
 import * as testing from '../../dist/testing.js';
-import { PAIR_FILES, PAIR_ROOT } from './pair-package.mjs';
+import { scanCommands } from '../../src/commands.ts';
+import { OpfsFs } from '../../src/fs/opfs.ts';
+import { PackageSwaps } from '../../src/kernel/package-swaps.ts';
+import { PAIR_FILES, PAIR_MANIFEST, PAIR_ROOT } from './pair-package.mjs';
 
 const ASIDE = `${PAIR_ROOT}_pacquet-stage_1`;
 const STAGE = `${PAIR_ROOT}_pacquet-stage_2`;
@@ -13,6 +16,10 @@ const BASH = new URL('../../node_modules/@ai-ecoverse/wasm-bash/', import.meta.u
 
 const SWAPPER = `export default async function main(ctx) {
   const [, dir, aside, stage, between] = ctx.argv;
+  if(dir==='stamp'){
+    for(const path of ctx.argv.slice(2))await ctx.fs.utimes(path,123456,123456);
+    return;
+  }
   await ctx.fs.rename(dir, aside);
   await ctx.umask();
   if (!stage) return;
@@ -90,6 +97,51 @@ const swaps = async (kernel) =>
     .split(' ')
     .map(Number);
 
+test('a command scan overlapping a swap discards its staged path; aside and stage wait with the root', async () => {
+  const fs = new OpfsFs(memoryRoot());
+  for (const root of [PAIR_ROOT, STAGE]) {
+    await fs.mkdir(root, { recursive: true });
+    await fs.writeFile(root + '/package.json', PAIR_MANIFEST);
+  }
+  const swaps = new PackageSwaps(
+    (p) => p === PAIR_ROOT,
+    async () => () => {},
+    () => {}
+  );
+  const writer = swaps.wrap(fs);
+  const listed = Promise.withResolvers(),
+    resume = Promise.withResolvers(),
+    scanned = Promise.withResolvers();
+  const view = Object.create(fs);
+  let scans = 0;
+  view.readdir = async (p) => {
+    const names = await fs.readdir(p);
+    if (++scans === 1) {
+      listed.resolve();
+      await resume.promise;
+    }
+    return names;
+  };
+  const catalog = swaps.scan(async () => {
+    const commands = await scanCommands(view, '/node_modules');
+    scanned.resolve(commands);
+    return commands;
+  });
+  await listed.promise;
+  await writer.rename(PAIR_ROOT, ASIDE);
+  try {
+    resume.resolve();
+    assert.equal((await scanned.promise).get('pairtest').wasm, STAGE + '/bin/pairtest.wasm');
+    for (const path of [ASIDE, STAGE + '/bin', PAIR_ROOT + '_tmp_x', '/node_modules/.pairtest-1'])
+      assert.ok(swaps.waitFor(path), path);
+    assert.equal(swaps.waitFor(PAIR_ROOT + '2/bin'), undefined);
+  } finally {
+    resume.resolve();
+    await writer.rename(STAGE, PAIR_ROOT);
+  }
+  assert.equal((await catalog).get('pairtest').wasm, WASM);
+});
+
 test('moving a package out of its parent leaves unrelated execs free of a swap wait (#1707)', async (t) => {
   const kernel = await swapKernel(t);
   const [beforeCount, , beforeWaits] = await swaps(kernel);
@@ -125,6 +177,15 @@ test('execs in an unrelated package use the warm catalog while a sibling rename 
 
 test('an exec by path or by name between the two renames of an in-kernel package swap waits for the rename in and runs the new pair, never ENOENT or the aside copy (#1705)', async (t) => {
   const kernel = await swapKernel(t);
+  const stamped = await kernel.run([
+    'swapper',
+    'stamp',
+    WASM,
+    STAGE + '/bin/pairtest.wasm',
+    PAIR_ROOT + '/host/pair.mjs',
+    STAGE + '/host/pair.mjs',
+  ]);
+  assert.equal(stamped.status, 0, stamped.stderr);
   assert.equal((await kernel.run(['pairtest'], { cwd: '/' })).status, 1);
   const { paused, release } = pauseBetweenRenames();
   const swap = kernel.run(['swapper', PAIR_ROOT, ASIDE, STAGE], { cwd: '/' });

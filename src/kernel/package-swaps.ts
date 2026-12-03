@@ -12,6 +12,12 @@ function staged(source: string, target: string): boolean {
   return from.startsWith(`.${name}-`) || STAGES.some((stage) => from.startsWith(`${name}${stage}`));
 }
 
+function inSwap(path: string, root: string, aside: string): boolean {
+  const end = path.indexOf('/', root.lastIndexOf('/') + 1);
+  const sibling = end === -1 ? path : path.slice(0, end);
+  return sibling === root || sibling === aside || staged(sibling, root);
+}
+
 interface Gap {
   aside: string;
   release: () => void;
@@ -33,14 +39,14 @@ export class PackageSwaps {
   private readonly gaps = new Map<string, Gap>();
   private readonly isRoot: (path: string) => boolean;
   private readonly hold: (root: string) => Promise<() => void>;
-  private readonly closed: () => void;
+  private readonly closed: (root: string) => void;
   private readonly gapMs: number;
   private readonly tally: SwapCounts = { swaps: 0, longestMs: 0, waits: 0, waitedMs: 0 };
 
   constructor(
     isRoot: (path: string) => boolean,
     hold: (root: string) => Promise<() => void>,
-    closed: () => void,
+    closed: (root: string) => void,
     gapMs = SWAP_GAP_MS
   ) {
     this.isRoot = isRoot;
@@ -78,11 +84,24 @@ export class PackageSwaps {
     return this.active ? this.wait([...this.gaps.values()]) : Promise.resolve();
   }
 
+  async scan<T>(read: () => Promise<T>): Promise<T> {
+    for (;;) {
+      while (this.active) await this.settled();
+      const version = this.tally.swaps;
+      try {
+        const result = await read();
+        if (version === this.tally.swaps) return result;
+      } catch (err) {
+        if (version === this.tally.swaps) throw err;
+      }
+    }
+  }
+
   waitFor(...paths: string[]): Promise<void> | undefined {
     if (!this.active) return;
     const gaps = [];
     for (const [root, gap] of this.gaps) {
-      if (paths.some((path) => path === root || path.startsWith(root + '/'))) gaps.push(gap);
+      if (paths.some((path) => inSwap(path, root, gap.aside))) gaps.push(gap);
     }
     return gaps.length ? this.wait(gaps) : undefined;
   }
@@ -151,7 +170,7 @@ export class PackageSwaps {
     clearTimeout(gap.timer);
     this.gaps.delete(root);
     this.tally.longestMs = Math.max(this.tally.longestMs, performance.now() - gap.opened);
-    this.closed();
+    this.closed(root);
     gap.done();
     gap.release();
   }
