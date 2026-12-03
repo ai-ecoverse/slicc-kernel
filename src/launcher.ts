@@ -82,7 +82,7 @@ import {
   webLocks,
 } from './fs/unlinked.ts';
 import { askedPath, joinName, parentOf, realDir, walkDir } from './fs/walk.ts';
-import { FsWatchers } from './fs/watch.ts';
+import { FsWatchers, type WatchChange } from './fs/watch.ts';
 import {
   ChangedError,
   type ChildForker,
@@ -1456,9 +1456,7 @@ export class Launcher {
     this.watchers.watch(
       [this.modulesDir, this.pnpmHome, ...this.appended],
       { recursive: true },
-      (change) => {
-        if (!('paths' in change) || !this.swaps.containsChanges(change.paths)) this.resetCatalogs();
-      }
+      (change) => this.catalogNotice(change)
     );
     this.watchers.watch([PASSWD], { recursive: false }, () => {
       this.scopes = undefined;
@@ -1746,6 +1744,10 @@ export class Launcher {
     this.resetCatalogs();
   }
 
+  private catalogNotice(change: WatchChange): void {
+    if (!('paths' in change) || !this.swaps.containsChanges(change.paths)) this.resetCatalogs();
+  }
+
   private resetCatalogs(): void {
     this.catalog = new CatalogCache();
   }
@@ -1756,8 +1758,8 @@ export class Launcher {
         const users = accounts.filter((account) => account.uid !== 0);
         const homes = users.map((account) => pnpmHomeOf(account, this.pnpmHome));
         this.unwatchScopes();
-        this.unwatchScopes = this.watchers.watch(homes, { recursive: true }, () =>
-          this.resetCatalogs()
+        this.unwatchScopes = this.watchers.watch(homes, { recursive: true }, (change) =>
+          this.catalogNotice(change)
         );
         return {
           byUid: new Map(users.map((account, i) => [account.uid, homes[i] as string])),

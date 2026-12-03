@@ -19,13 +19,14 @@ function inSwap(path: string, root: string, aside: string): boolean {
 }
 
 interface Gap {
+  ready: Promise<void>;
   aside: string;
   release: () => void;
   done: () => void;
   settled: Promise<void>;
   timer: ReturnType<typeof setTimeout> | undefined;
   landing: number;
-  opened: number;
+  opened?: number;
 }
 
 export interface SwapCounts {
@@ -37,6 +38,7 @@ export interface SwapCounts {
 
 export class PackageSwaps {
   private readonly gaps = new Map<string, Gap>();
+  private generation = 0;
   private readonly isRoot: (path: string) => boolean;
   private readonly hold: (root: string) => Promise<() => void>;
   private readonly closed: (root: string) => void;
@@ -87,12 +89,12 @@ export class PackageSwaps {
   async scan<T>(read: () => Promise<T>): Promise<T> {
     for (;;) {
       while (this.active) await this.settled();
-      const version = this.tally.swaps;
+      const version = this.generation;
       try {
         const result = await read();
-        if (version === this.tally.swaps) return result;
+        if (version === this.generation) return result;
       } catch (err) {
-        if (version === this.tally.swaps) throw err;
+        if (version === this.generation) throw err;
       }
     }
   }
@@ -150,7 +152,11 @@ export class PackageSwaps {
     const source = fs.resolvePath('/', from);
     const target = fs.resolvePath('/', to);
     const gap = this.gaps.get(target);
-    if (gap) return this.land(gap, target, move);
+    if (gap) {
+      await gap.ready;
+      if (this.gaps.get(target) === gap) return this.land(gap, target, move);
+      return this.rename(fs, from, to, move);
+    }
     if (
       source === target ||
       this.gaps.has(source) ||
@@ -160,34 +166,53 @@ export class PackageSwaps {
       return move();
     }
     const release = await this.hold(source);
-    let kept = false;
+    if (parentOf(source) === parentOf(target)) return this.aside(fs, source, target, release, move);
     try {
       await move();
-      if (parentOf(source) !== parentOf(target)) return;
-      kept = await fs.stat(`${target}/package.json`).then(
-        (st) => st.isFile,
-        () => false
-      );
-      if (kept) this.open(source, target, release);
     } finally {
-      if (!kept) release();
+      release();
     }
   }
 
-  private open(root: string, aside: string, release: () => void): void {
+  private async aside(
+    fs: KernelFs,
+    root: string,
+    aside: string,
+    release: () => void,
+    move: () => Promise<void>
+  ): Promise<void> {
     const { promise, resolve } = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
     const gap: Gap = {
+      ready: ready.promise,
       aside,
       release,
       done: () => resolve(),
       settled: promise,
       timer: undefined,
       landing: 0,
-      opened: performance.now(),
     };
     this.gaps.set(root, gap);
-    this.tally.swaps++;
-    this.arm(root, gap);
+    this.generation++;
+    try {
+      await move();
+      const present = await fs.stat(`${aside}/package.json`).then(
+        (st) => st.isFile,
+        () => false
+      );
+      if (!present) {
+        this.close(root, gap);
+        return;
+      }
+      gap.opened = performance.now();
+      this.tally.swaps++;
+      this.arm(root, gap);
+    } catch (err) {
+      this.close(root, gap);
+      throw err;
+    } finally {
+      ready.resolve();
+    }
   }
 
   private arm(root: string, gap: Gap): void {
@@ -200,7 +225,8 @@ export class PackageSwaps {
     if (this.gaps.get(root) !== gap) return;
     clearTimeout(gap.timer);
     this.gaps.delete(root);
-    this.tally.longestMs = Math.max(this.tally.longestMs, performance.now() - gap.opened);
+    if (gap.opened !== undefined)
+      this.tally.longestMs = Math.max(this.tally.longestMs, performance.now() - gap.opened);
     this.closed(root);
     gap.done();
     gap.release();
