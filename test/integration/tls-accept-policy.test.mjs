@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { receiveRights, refusal, sendRights } from '../../src/kernel/fd-rights.ts';
 import { FdTable, OpenFile } from '../../src/kernel/fd-table.ts';
+import { listenSecure } from '../../src/kernel/net/tls-server.ts';
 import { upgradeSecure } from '../../src/kernel/net/tls-uplink.ts';
 import { KernelSocket, LoopbackNet } from '../../src/kernel/socket.ts';
 
@@ -14,6 +15,17 @@ function pending(t, domain) {
   socket.tlsFrom = { release() {} };
   return socket;
 }
+
+test('a listener keeps its first TLS policy until close (#2331)', async (t) => {
+  const net = new LoopbackNet();
+  net.tlsClient = { engine: async () => ({ serverSessions: true, serverSelect: true }) };
+  const listener = net.listen({ family: 'inet', host: '127.0.0.1', port: 0 });
+  t.after(() => listener.close());
+  await listenSecure({ net }, listener, { select: true });
+  const first = listener.serving;
+  await assert.rejects(listenSecure({ net }, listener, { select: true }), { code: 'EINVAL' });
+  assert.equal(listener.serving, first);
+});
 
 test('a pending server connection rejects client TLS before creating an engine session (#2331)', async (t) => {
   const socket = pending(t, 'inet');
