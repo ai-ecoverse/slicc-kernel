@@ -706,7 +706,7 @@ export function serveHostfsPort(port: MessagePort, transport: HostfsTransport): 
 export function grantConnect(hook: HostfsGrantHook, liveness: PortLiveness = {}): HostfsConnect {
   return async (source, options) => {
     const grant = await hook(source, options);
-    if (!grant || !('port' in grant))
+    if (typeof grant !== 'object' || !grant || !('port' in grant))
       throw fsError('EINVAL', 'a hostfs grant is { port, token?, capabilities? }');
     return new PortTransport(grant, liveness);
   };

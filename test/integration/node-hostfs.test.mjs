@@ -129,3 +129,40 @@ test('hostfs through the Node entry: a host edit mid-read is ESTALE on an inheri
   );
   assert.equal(local.stdout, '1048577\nrc 0\n', local.stderr);
 });
+
+test('a hook that answers the removed { url, token } form or a string leaves the mount nomedium and the kernel usable, and the mount comes up once the hook answers a port (#1711)', async (t) => {
+  const dir = await folder(t, 'slicc-hostfs-old-');
+  await writeFile(join(dir, 'here'), 'on the host');
+  const proxy = await hostfsProxy({ folders: { project: dir }, pingMs: 100 });
+  t.after(() => proxy.close());
+  const answers = [];
+  let port = false;
+  const kernel = await mounted(t, {
+    hostfs: async (source, { readonly }) => {
+      if (port) return proxy.grant(source, readonly);
+      const old =
+        answers.length % 2 ? 'http://127.0.0.1:9/api/hostfs' : { url: proxy.url, token: 'x' };
+      answers.push(typeof old);
+      return old;
+    },
+  });
+  const state = async () => (await kernel.mounts()).map((m) => [m.type, m.target, m.state]);
+  assert.deepEqual(await state(), [['hostfs', '/mnt/h', 'nomedium']]);
+  await assert.rejects(kernel.readFile('/mnt/h/here'), (err) => err.code === 'ENOMEDIUM');
+  const end = Date.now() + 60_000;
+  while (!answers.includes('string')) {
+    assert.ok(Date.now() < end, `the kernel asked the hook ${answers.length} times`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.deepEqual(await state(), [['hostfs', '/mnt/h', 'nomedium']]);
+  const shell = await kernel.run(['bash', '-c', 'echo still here > /tmp/x; cat /tmp/x'], {
+    cwd: '/',
+  });
+  assert.deepEqual([shell.status, shell.stdout], [0, 'still here\n'], shell.stderr);
+  port = true;
+  while ((await state())[0][2] !== 'ok') {
+    assert.ok(Date.now() < end, 'the mount never came up');
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.equal(new TextDecoder().decode(await kernel.readFile('/mnt/h/here')), 'on the host');
+});
