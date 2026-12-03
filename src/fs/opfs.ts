@@ -954,11 +954,19 @@ export class OpfsFs implements KernelFs {
     };
   }
 
-  async withoutDirectoryChanges<T>(op: () => Promise<T>): Promise<T> {
+  withoutDirectoryChanges<T>(open: () => Promise<T>): Promise<T> {
+    return this.directoryNamespace('exclusive', open);
+  }
+
+  private async directoryNamespace<T>(
+    mode: 'exclusive' | 'shared',
+    op: () => Promise<T>
+  ): Promise<T> {
     if (this.rootName === undefined) return op();
     if (!this.locks) throw fsError('ENOTSUP', 'shared directory open');
+    const key = `slicc-directory-namespace:${escapeRoot(this.rootName)}`;
     let result!: T;
-    await this.locks.request(`slicc-directory-namespace:${escapeRoot(this.rootName)}`, async () => {
+    await this.locks.request(key, { mode }, async () => {
       result = await op();
     });
     return result;
@@ -2927,7 +2935,9 @@ export class OpfsFs implements KernelFs {
 
   directoryChange<T>(run: (fs: OpfsFs) => Promise<T>): Promise<T> {
     if (this.insideDirectoryChange || !this.locks || this.rootName === undefined) return run(this);
-    return this.withoutDirectoryChanges(() => run(view(this, { insideDirectoryChange: true })));
+    return this.directoryNamespace('shared', () =>
+      run(view(this, { insideDirectoryChange: true }))
+    );
   }
 
   async alonePlain(
