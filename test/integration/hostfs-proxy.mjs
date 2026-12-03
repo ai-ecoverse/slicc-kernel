@@ -328,14 +328,17 @@ export async function hostfsProxy({
 
   const served = new Set();
 
-  async function grantFor(name, readonly = false) {
+  async function httpGrant(name, readonly = false) {
     const response = await fetch(`${url}/api/hostfs/grant`, {
       method: 'POST',
       headers: { 'X-Bridge-Token': key, 'Content-Type': 'application/json' },
       body: JSON.stringify({ mount: name, readonly }),
     });
-    const grant = await response.json();
-    const port = overPort({ url, ...grant }, serveHostfsPort);
+    return { url, ...(await response.json()) };
+  }
+
+  async function grantFor(name, readonly = false) {
+    const port = overPort(await httpGrant(name, readonly), serveHostfsPort);
     served.add(port.stop);
     return port.grant;
   }
@@ -345,6 +348,7 @@ export async function hostfsProxy({
     key,
     counts,
     grant: grantFor,
+    httpGrant,
     revoke: () => tokens.clear(),
     fault(op, code) {
       if (code === undefined) faults.delete(op);

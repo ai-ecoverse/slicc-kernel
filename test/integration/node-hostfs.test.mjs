@@ -140,8 +140,7 @@ test('a hook that answers the removed { url, token } form or a string leaves the
   const kernel = await mounted(t, {
     hostfs: async (source, { readonly }) => {
       if (port) return proxy.grant(source, readonly);
-      const old =
-        answers.length % 2 ? 'http://127.0.0.1:9/api/hostfs' : { url: proxy.url, token: 'x' };
+      const old = answers.length % 2 ? proxy.url : await proxy.httpGrant(source, readonly);
       answers.push(typeof old);
       return old;
     },
