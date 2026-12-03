@@ -18,12 +18,19 @@ export function clonable(handle: FileSystemHandle): boolean {
   }
 }
 
+export async function pathOf(
+  handle: FileSystemHandle,
+  top: Top = privateTop
+): Promise<string[] | null> {
+  return (await top()).resolve(handle);
+}
+
 export async function portable<T extends FileSystemHandle>(
   handle: T,
   top: Top = privateTop
 ): Promise<Portable<T>> {
   if (clonable(handle)) return { handle };
-  const path = await (await top()).resolve(handle);
+  const path = await pathOf(handle, top);
   if (path === null) {
     throw new Error(
       'this browser cannot hand a folder to a worker unless it is in the origin private file system'

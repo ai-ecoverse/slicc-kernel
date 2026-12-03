@@ -1,7 +1,14 @@
 import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
 import { KernelDgram } from './dgram.ts';
 import { receiveRights, sendRights } from './fd-rights.ts';
-import { type FdTable, KernelError, OpenFile, pollFile } from './fd-table.ts';
+import {
+  type FdTable,
+  type FileRef,
+  fileRef,
+  KernelError,
+  OpenFile,
+  pollFile,
+} from './fd-table.ts';
 import { encodeReceived } from './net/datagram-wire.ts';
 import { isLoopbackHost } from './net/proxy-service.ts';
 import {
@@ -30,9 +37,11 @@ import {
 } from './socket.ts';
 import { filePath, type SocketNames } from './socket-nodes.ts';
 import { type UnixAddr, UnixDgram } from './unix-dgram.ts';
-export type SocketSyscall =
+
+type SocketRequest =
   | {
       op: 'sock-open';
+      withRef?: true;
       domain: SocketDomain;
       type?: 'stream' | 'dgram';
     }
@@ -56,7 +65,6 @@ export type SocketSyscall =
       fd: number;
       nonblock: boolean;
       tls?: boolean;
-      listenerId?: number;
     }
   | {
       op: 'sock-connect';
@@ -66,16 +74,16 @@ export type SocketSyscall =
     }
   | {
       op: 'sock-shutdown';
-      socketId?: number;
       fd: number;
       how: number;
     }
-  | { op: 'sock-reset'; fd: number; socketId?: number }
+  | { op: 'sock-reset'; fd: number }
+  | { op: 'sock-describe'; fd: number }
+  | { op: 'sock-validate-accept'; socket: FileRef; listener: FileRef }
   | { op: 'sock-sendmsg'; fd: number; body: Uint8Array; fds: number[]; nonblock: boolean }
   | { op: 'sock-recvmsg'; fd: number; max: number; cloexec: boolean; nonblock: boolean }
   | {
       op: 'sock-name';
-      socketId?: number;
       fd: number;
       peer: boolean;
     }
@@ -120,7 +128,6 @@ export type SocketSyscall =
     }
   | {
       op: 'sock-tls-upgrade';
-      socketId?: number;
       fd: number;
       servername?: string;
       alpn?: string[];
@@ -133,10 +140,10 @@ export type SocketSyscall =
     }
   | {
       op: 'sock-tls-serve' | 'sock-tls-listen';
-      socketId?: number;
       fd: number;
       backlog?: number;
       from?: number;
+      fromId?: number;
       selector?: string;
       cert?: ClientCertRequest;
       ca?: string[];
@@ -156,15 +163,13 @@ export type SocketSyscall =
     }
   | {
       op: 'sock-tls-select';
-      socketId?: number;
       fd: number;
       selector?: string;
       context?: number;
+      contextId?: number;
       alpn?: string;
       refuse?: number;
     }
-  | { op: 'sock-tls-listening'; fd: number }
-  | { op: 'sock-handle'; fd: number; id: number; close?: boolean }
   | {
       op: 'sock-recvfrom';
       fd: number;
@@ -172,6 +177,7 @@ export type SocketSyscall =
       peek: boolean;
       nonblock: boolean;
     };
+export type SocketSyscall = SocketRequest & { fileId?: number };
 export const SOCKET_OPS: readonly SocketSyscall['op'][] = [
   'sock-open',
   'sock-pair',
@@ -181,6 +187,8 @@ export const SOCKET_OPS: readonly SocketSyscall['op'][] = [
   'sock-connect',
   'sock-shutdown',
   'sock-reset',
+  'sock-describe',
+  'sock-validate-accept',
   'sock-sendmsg',
   'sock-recvmsg',
   'sock-name',
@@ -195,8 +203,6 @@ export const SOCKET_OPS: readonly SocketSyscall['op'][] = [
   'sock-tls-listen',
   'sock-tls-context',
   'sock-tls-select',
-  'sock-tls-listening',
-  'sock-handle',
 ];
 export interface SocketProcess {
   fds: FdTable;
@@ -209,34 +215,18 @@ export interface SocketProcess {
   names?: SocketNames;
   sealed?: SealedBroker | undefined;
 }
-function socketMatches(fds: FdTable, fd: number, id: number): boolean {
-  const file = fds.has(fd) && fds.get(fd).file;
-  return file instanceof KernelSocket && file.id === id;
-}
+type SocketFd = { fd: number; fileId?: number };
 
-type HandleRequest = Extract<SocketSyscall, { op: 'sock-handle' }>;
-
-async function handle(fds: FdTable, req: HandleRequest) {
-  if (!socketMatches(fds, req.fd, req.id)) return ok(false);
-  if (req.close) await fds.close(req.fd);
-  return ok(true);
-}
-
-export function checkSocket(
-  fds: FdTable,
-  req: { op: string } | { fd: number; socketId?: number }
-): void {
-  if ('socketId' in req && req.socketId !== undefined && !socketMatches(fds, req.fd, req.socketId))
-    throw new KernelError('EBADF');
-}
-
-function socketAt(fds: FdTable, fd: number): KernelSocket {
-  const file = anySocketAt(fds, fd);
+function socketAt(fds: FdTable, ref: SocketFd): KernelSocket {
+  const file = anySocketAt(fds, ref);
   if (!(file instanceof KernelSocket)) throw new KernelError('EOPNOTSUPP');
   return file;
 }
-function anySocketAt(fds: FdTable, fd: number): KernelSocket | KernelDgram | UnixDgram {
-  const file = fds.get(fd).file;
+function anySocketAt(
+  fds: FdTable,
+  { fd, fileId }: SocketFd
+): KernelSocket | KernelDgram | UnixDgram {
+  const file = fds.get(fd, fileId).file;
   if (
     !(file instanceof KernelSocket) &&
     !(file instanceof KernelDgram) &&
@@ -246,8 +236,8 @@ function anySocketAt(fds: FdTable, fd: number): KernelSocket | KernelDgram | Uni
   }
   return file;
 }
-function dgramAt(fds: FdTable, fd: number): KernelDgram | UnixDgram {
-  const file = anySocketAt(fds, fd);
+function dgramAt(fds: FdTable, ref: SocketFd): KernelDgram | UnixDgram {
+  const file = anySocketAt(fds, ref);
   if (file instanceof KernelSocket) throw new KernelError('EOPNOTSUPP');
   return file;
 }
@@ -259,22 +249,41 @@ async function unixTarget(proc: SocketProcess, addr: SockAddr): Promise<UnixDgra
 }
 const ok = (json?: unknown): SyncFsResult =>
   json === undefined ? { ok: true, kind: 'void' } : { ok: true, kind: 'json', json };
+function openSocket(
+  req: Extract<SocketSyscall, { op: 'sock-open' }>,
+  { fds, net }: SocketProcess
+): SyncFsResult {
+  const file =
+    req.type !== 'dgram'
+      ? net.socket(req.domain)
+      : req.domain === 'unix'
+        ? new UnixDgram(net)
+        : new KernelDgram(net);
+  const fd = fds.install(new OpenFile(file), 3);
+  return ok(req.withRef ? fileRef(fd, file) : fd);
+}
+
+function describeSocket(fds: FdTable, req: SocketFd): SyncFsResult {
+  const socket = anySocketAt(fds, req);
+  const local =
+    socket.local ?? unnamed(socket instanceof KernelSocket ? socket.domain : domainOf(socket));
+  return ok({
+    ...fileRef(req.fd, socket),
+    local,
+    peer: socket.peer,
+    listening: socket instanceof KernelSocket && socket.listening,
+    ...(socket instanceof KernelSocket && socket.serving ? { tls: tlsListening(socket) } : {}),
+  });
+}
+
 export async function socketSyscall(
   req: SocketSyscall,
   proc: SocketProcess
 ): Promise<SyncFsResult> {
   const { fds, net } = proc;
-  checkSocket(fds, req);
   switch (req.op) {
-    case 'sock-open': {
-      const file =
-        req.type !== 'dgram'
-          ? net.socket(req.domain)
-          : req.domain === 'unix'
-            ? new UnixDgram(net)
-            : new KernelDgram(net);
-      return ok(fds.install(new OpenFile(file), 3));
-    }
+    case 'sock-open':
+      return openSocket(req, proc);
     case 'sock-pair': {
       const [a, b] =
         req.type === 'dgram' && req.domain === 'unix'
@@ -289,37 +298,40 @@ export async function socketSyscall(
       }
     }
     case 'sock-bind':
-      await bind(proc, req.fd, req.addr);
+      await bind(proc, req, req.addr);
       return ok();
-    case 'sock-listen': {
-      const listener = socketAt(fds, req.fd);
-      listener.listen(req.backlog, proc.cred?.());
-      return ok(tlsListening(listener));
-    }
+    case 'sock-listen':
+      socketAt(fds, req).listen(req.backlog, proc.cred?.());
+      return ok();
     case 'sock-accept':
-      return ok(await accept(proc, req));
+      return ok(await accept(proc, req, req.nonblock, req.tls === true));
     case 'sock-connect':
       return connect(req, proc);
     case 'sock-shutdown':
-      anySocketAt(fds, req.fd).shutdown(req.how);
+      anySocketAt(fds, req).shutdown(req.how);
       return ok();
     case 'sock-reset':
-      socketAt(fds, req.fd).resetOnClose();
+      socketAt(fds, req).resetOnClose();
       return ok();
     case 'sock-sendmsg':
       return ok(await sendRights(fds, req, proc.blocking()));
     case 'sock-recvmsg':
       return { ok: true, kind: 'bytes', bytes: await receiveRights(fds, req, proc.blocking()) };
+    case 'sock-validate-accept':
+      if (!(fds.referenced(req.listener) instanceof KernelSocket)) throw new KernelError('EBADF');
+      return ok(fds.referenced(req.socket) instanceof KernelSocket);
+    case 'sock-describe':
+      return describeSocket(fds, req);
     case 'sock-name': {
-      const socket = anySocketAt(fds, req.fd);
+      const socket = anySocketAt(fds, req);
       const addr = req.peer ? socket.peer : socket.local;
       if (req.peer && !addr) throw new KernelError('ENOTCONN');
       return ok(addr ?? unnamed(socket instanceof KernelSocket ? socket.domain : domainOf(socket)));
     }
     case 'sock-getopt':
-      return ok(anySocketAt(fds, req.fd).getOption(req.level, req.name));
+      return ok(anySocketAt(fds, req).getOption(req.level, req.name));
     case 'sock-setopt':
-      anySocketAt(fds, req.fd).setOption(req.level, req.name, req.value);
+      anySocketAt(fds, req).setOption(req.level, req.name, req.value);
       return ok();
     case 'sock-resolve': {
       const addresses = await proc.resolve(req.name, req.family, () => proc.blocking());
@@ -329,26 +341,22 @@ export async function socketSyscall(
     case 'sock-tls':
       return ok(await secureConnect(req, proc));
     case 'sock-tls-upgrade':
-      return ok(await upgradeSecure(proc, socketAt(fds, req.fd), req));
+      return ok(await upgradeSecure(proc, socketAt(fds, req), req));
     case 'sock-tls-serve': {
-      const { from, ...rest } = req;
-      const listener = from === undefined ? {} : { listener: socketAt(fds, from) };
-      return ok(await serveSecure(proc, socketAt(fds, req.fd), { ...rest, ...listener }));
+      const { from, fromId, ...rest } = req;
+      const listener =
+        from === undefined ? {} : { listener: socketAt(fds, { fd: from, fileId: fromId }) };
+      return ok(await serveSecure(proc, socketAt(fds, req), { ...rest, ...listener }));
     }
     case 'sock-tls-context':
       return ok(await contextSecure(proc, req));
     case 'sock-tls-select': {
-      const { fd, ...choice } = req;
-      return ok(await selectSecure(fds, socketAt(fds, fd), choice));
+      return ok(await selectSecure(fds, socketAt(fds, req), req));
     }
     case 'sock-tls-listen':
       return ok(
-        await listenSecure(proc, socketAt(fds, req.fd), req, req.backlog ?? 128, proc.cred?.())
+        await listenSecure(proc, socketAt(fds, req), req, req.backlog ?? 128, proc.cred?.())
       );
-    case 'sock-handle':
-      return handle(fds, req);
-    case 'sock-tls-listening':
-      return ok(tlsListening(socketAt(fds, req.fd)));
     default:
       return datagram(req, proc);
   }
@@ -357,7 +365,7 @@ async function connect(
   req: Extract<SocketSyscall, { op: 'sock-connect' }>,
   proc: SocketProcess
 ): Promise<SyncFsResult> {
-  const target = anySocketAt(proc.fds, req.fd);
+  const target = anySocketAt(proc.fds, req);
   if (target instanceof KernelDgram) {
     target.connectTo(req.addr);
     return ok();
@@ -395,8 +403,8 @@ async function bindUnixDgram(
     throw err;
   }
 }
-async function bind(proc: SocketProcess, fd: number, addr: SockAddr): Promise<void> {
-  const socket = anySocketAt(proc.fds, fd);
+async function bind(proc: SocketProcess, ref: SocketFd, addr: SockAddr): Promise<void> {
+  const socket = anySocketAt(proc.fds, ref);
   if (socket instanceof UnixDgram) return bindUnixDgram(proc, socket, addr);
   const path = filePath(addr);
   if (!(socket instanceof KernelSocket) || path === undefined || !proc.names) {
@@ -416,7 +424,7 @@ async function datagram(
   req: Extract<SocketSyscall, { op: 'sock-sendto' | 'sock-recvfrom' }>,
   proc: SocketProcess
 ): Promise<SyncFsResult> {
-  const dgram = dgramAt(proc.fds, req.fd);
+  const dgram = dgramAt(proc.fds, req);
   if (dgram instanceof UnixDgram) return unixDatagram(req, dgram, proc);
   if (req.op === 'sock-sendto') {
     if (req.nonblock && !pollFile(dgram).writable) throw new KernelError('EAGAIN');
@@ -464,21 +472,19 @@ function unnamed(domain: SocketDomain): SockAddr {
 }
 async function accept(
   proc: SocketProcess,
-  { fd, nonblock, tls: secures = false, listenerId }: Extract<SocketSyscall, { op: 'sock-accept' }>
+  ref: SocketFd,
+  nonblock: boolean,
+  secures: boolean
 ): Promise<{
   fd: number;
-  id: number;
   peer: SockAddr | undefined;
 }> {
-  const listener = socketAt(proc.fds, fd);
-  if (listenerId !== undefined && listener.id !== listenerId) {
-    const code = !secures && listener.serving ? 'EOPNOTSUPP' : 'EBADF';
-    throw new KernelError(code, 'the descriptor no longer refers to this listener');
-  }
+  const listener = socketAt(proc.fds, ref);
   const waits = !nonblock && Boolean(listener.serving) === secures && !pollFile(listener).readable;
   const socket = await listener.accept(waits ? proc.blocking() : undefined, nonblock, secures);
   try {
-    return { fd: proc.fds.install(new OpenFile(socket), 3), id: socket.id, peer: socket.peer };
+    const fd = proc.fds.install(new OpenFile(socket), 3);
+    return { ...(ref.fileId === undefined ? { fd } : fileRef(fd, socket)), peer: socket.peer };
   } catch (err) {
     socket.close();
     throw err;
@@ -526,9 +532,10 @@ async function secureConnect(
   const socket = proc.net.socket('inet');
   const fd = proc.fds.install(new OpenFile(socket), 3);
   try {
-    return { fd, ...(await connectSecure(proc, socket, req.host, req.port, req)) };
+    const session = await connectSecure(proc, socket, req.host, req.port, req);
+    return { ...fileRef(fd, socket), ...session };
   } catch (e) {
-    await Promise.resolve(proc.fds.close(fd));
+    if (proc.fds.has(fd) && proc.fds.get(fd).file === socket) await proc.fds.close(fd);
     throw e;
   }
 }
@@ -545,7 +552,7 @@ async function uplinked(proc: SocketProcess, host: string): Promise<boolean> {
 async function tlsOverTransport(
   req: Extract<SocketSyscall, { op: 'sock-tls' }>,
   proc: SocketProcess
-): Promise<{ fd: number; alpnProtocol: string; servername: string }> {
+): Promise<FileRef & { alpnProtocol: string; servername: string }> {
   if (req.ca) throw new KernelError('ENOTSUP');
   if (req.alpn && req.alpn.length > 0 && !req.alpn.includes('http/1.1')) {
     throw new KernelError('EPROTONOSUPPORT');
@@ -570,5 +577,9 @@ async function tlsOverTransport(
     theirs.close();
     throw err;
   }
-  return { fd: proc.fds.install(new OpenFile(mine), 3), alpnProtocol: 'http/1.1', servername };
+  return {
+    ...fileRef(proc.fds.install(new OpenFile(mine), 3), mine),
+    alpnProtocol: 'http/1.1',
+    servername,
+  };
 }

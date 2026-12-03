@@ -65,7 +65,7 @@ import {
   timesOf,
   umaskRequest,
 } from './js-kernel.ts';
-import { type JsNet, netOps } from './js-net.ts';
+import { type JsNet, type NetIo, netOps } from './js-net.ts';
 import { limitFilesystem, limitOperation } from './js-path-limits.ts';
 import { procFsAsync, procOpenAsync } from './js-proc.ts';
 import {
@@ -75,7 +75,6 @@ import {
   rightsAsync,
 } from './js-rights.ts';
 import { runSync } from './js-run.ts';
-import { receiveSome, sendSome } from './js-socket-stream.ts';
 import {
   type JsCred,
   type JsSyncContext,
@@ -700,7 +699,13 @@ function pendingReads(
     };
     return { signal: stop.signal, done };
   };
-  return { read, closing, watch };
+  const beforeClose = (fd: number) => {
+    const waits = [...(reading.get(fd) ?? [])];
+    return () => {
+      for (const stop of waits) stop.abort(new JsCallError('EBADF', 'read'));
+    };
+  };
+  return { read, closing, watch, beforeClose };
 }
 
 const cryptoRandom = (bytes: Uint8Array) =>
@@ -868,6 +873,32 @@ function limitPaths(
   ctx.sync.open = limitOperation('open', ctx.sync.open, syncCheck);
 }
 
+function socketIo(
+  kernel: JsKernel,
+  infos: Map<number, FdInfo>,
+  beforeClose: (fd: number) => () => void
+): NetIo {
+  return {
+    read: ({ fd, fileId }, signal) => receiveSome(kernel, fd, CHUNK, signal, fileId),
+    send: async ({ fd, fileId }, data, signal) => {
+      let at = 0;
+      do {
+        const body = data.subarray(at, at + MAX_IO);
+        const n = await sendSome(kernel, fd, body, signal, fileId);
+        if (body.length && !n) throw new JsCallError('EPIPE', 'write');
+        at += n;
+      } while (at < data.length);
+    },
+    close: async (ref) => {
+      const closed = beforeClose(ref.fd);
+      const cached = infos.get(ref.fd);
+      await kernel.call({ op: 'fd-close', ...ref });
+      closed();
+      if (infos.get(ref.fd) === cached) infos.delete(ref.fd);
+    },
+  };
+}
+
 export function createContext(o: ContextOptions): CreatedContext {
   const { kernel } = o;
   const infos = new Map<number, FdInfo>();
@@ -897,7 +928,7 @@ export function createContext(o: ContextOptions): CreatedContext {
     infos.set(fd, got);
     return got;
   };
-  const { read, closing, watch } = pendingReads(kernel, info, random);
+  const { read, closing, watch, beforeClose } = pendingReads(kernel, info, random);
 
   const { writes, writeAll, writeSome } = writer(kernel, info, o.pid);
 
@@ -971,8 +1002,8 @@ export function createContext(o: ContextOptions): CreatedContext {
   const io = { read, send: writeAll, close: (fd: number) => ctx.close(fd) };
   const defaults = { env: o.env, cwd: o.cwd, signal: signalNumber };
   const { spawnSync, ...children } = childOps(kernel, io, defaults, syncKernel);
-  const sockets = { ...io, forget: infos.delete.bind(infos) };
-  const { sync: syncNet, ...net } = netOps(kernel, sockets, syncKernel);
+  const streams = socketIo(kernel, infos, beforeClose);
+  const { sync: syncNet, ...net } = netOps(kernel, streams, syncKernel);
 
   const strays = o.strays ?? { exception: new Set(), rejection: new Set() };
   const ctx: JsProgramContext = {
@@ -1170,6 +1201,44 @@ async function readPipe(
   if (signal) return receiveSome(kernel, fd, max, signal);
   const r = await kernel.blocking({ op: 'fd-read', fd, max });
   return r.ok && r.kind === 'bytes' ? r.bytes : new Uint8Array(0);
+}
+
+async function receiveSome(
+  kernel: JsKernel,
+  fd: number,
+  max: number,
+  signal: AbortSignal,
+  fileId?: number
+): Promise<Uint8Array> {
+  for (;;) {
+    signal.throwIfAborted();
+    const r = await kernel.raw({ op: 'fd-read', fd, fileId, max, nonblock: true });
+    if (r.ok) return r.kind === 'bytes' ? r.bytes : new Uint8Array(0);
+    if (r.errno !== 'EAGAIN') throw callError(r, 'fd-read');
+    await kernel.blocking(
+      { op: 'fd-select', fileId, read: [fd], write: [], timeoutMs: -1 },
+      signal
+    );
+  }
+}
+
+async function sendSome(
+  kernel: JsKernel,
+  fd: number,
+  body: Uint8Array,
+  signal: AbortSignal,
+  fileId?: number
+): Promise<number> {
+  for (;;) {
+    signal.throwIfAborted();
+    const r = await kernel.raw({ op: 'fd-write', fd, fileId, body, nonblock: true });
+    if (r.ok) return written(r, body.length);
+    if (r.errno !== 'EAGAIN') throw callError(r, 'fd-write');
+    await kernel.blocking(
+      { op: 'fd-select', fileId, read: [], write: [fd], timeoutMs: -1 },
+      signal
+    );
+  }
 }
 
 function pathOps(

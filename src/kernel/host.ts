@@ -2,7 +2,7 @@ import { headerNotified } from '../async/header-hook.ts';
 import { ChangeView } from '../fs/changes.ts';
 import { Created, type Dac } from '../fs/dac.ts';
 import { type PathGate, type Replacements, UNLINKED_DIR } from '../fs/unlinked.ts';
-import { type AtRoot, HeldPaths } from '../mount/mount-fs.ts';
+import { type AtRoot, HeldPaths, type MountedFileExtent } from '../mount/mount-fs.ts';
 import { dispatchSyncFs, toErrno } from '../realm/sync-fs-dispatch.ts';
 import {
   mintSyncFsToken,
@@ -37,6 +37,7 @@ import type { ClipboardBroker } from './clipboard.ts';
 import { type CpuTimes, ProcessClocks } from './cpu-clock.ts';
 import { type Cred, copyCred } from './cred.ts';
 import type { DeviceNodes } from './devices.ts';
+import { DirectoryTickets } from './directory-tickets.ts';
 import type { EmbedderBroker } from './embedder.ts';
 import { type FdTable, kernelFdKind, type OpenFile, PATH_ONLY, STATUS_FLAGS } from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
@@ -168,6 +169,7 @@ export interface SpawnWasmOptions {
     held: readonly string[]
   ) => { now: number; renames: Array<[string, string]> };
   fileId?: (path: string) => Promise<string | undefined> | undefined;
+  mountedExtent?: (path: string, ino: number) => Promise<MountedFileExtent | undefined> | undefined;
   announceHold?: (
     path: string,
     fid: string | undefined,
@@ -406,7 +408,14 @@ function workerCalls(
       dying.serve(req, async () => {
         const hook = 'path' in req && testSyscallHook();
         if (hook)
-          await hook({ pid: process.pid, op: 'path-request', path: req.path, onBlock: () => {} });
+          await hook({
+            pid: process.pid,
+            op: 'path-request',
+            path: req.path,
+            request: req.op,
+            ...(req.op === 'hold' && req.mode !== undefined && { holdMode: req.mode }),
+            onBlock: () => {},
+          });
         const run = () => processCall(process, req, setup, thread && threadCancel(thread), block);
         if (req.rootVersion === undefined) return run();
         const step = req.op === 'spawn-step' ? req.step : req;
@@ -515,6 +524,18 @@ export function processInit(
   };
 }
 
+function workerInit(
+  opts: SpawnWasmOptions,
+  sab: SharedArrayBuffer,
+  process: WasmProcess,
+  lane?: JsLane
+): ProcessInitMsg {
+  const init = processInit(opts, sab, process.umask, copyCred(process.cred), lane);
+  const slots = process.directorySlots;
+  if (slots) init.directorySlots = slots;
+  return init;
+}
+
 function inherited(
   opts: SpawnWasmOptions
 ): Pick<WasmProcessOptions, 'ignored' | 'umask' | 'cred' | 'dumpable' | 'boot'> {
@@ -562,11 +583,12 @@ function holdingToken(
     ...(opts.statfs ? { statfs: opts.statfs } : {}),
     ...(opts.renames ? { renames: opts.renames } : {}),
     ...(opts.fileId ? { fileId: opts.fileId } : {}),
+    mountedExtent: opts.mountedExtent,
     ...(opts.announceHold ? { announceHold: opts.announceHold } : {}),
     ...(opts.renameSeq ? { renameSeq: opts.renameSeq } : {}),
     ...(opts.program.abi === 'wasi' && { preopened: opts.fds.preopened.bind(opts.fds) }),
-    hold: (path, on, open, real, handle, ino, fid, access) =>
-      holds.hold(path, on, open, real, handle, ino, fid, access),
+    hold: (path, on, open, real, handle, ino, fid, access, mounted) =>
+      holds.hold(path, on, open, real, handle, ino, fid, access, mounted),
     accessOf: (handle) => holds.accessOf(handle),
     boundIno: holds.boundIno.bind(holds),
     heldIdentity: holds.heldIdentity.bind(holds),
@@ -611,6 +633,7 @@ export function processOptions(
 ): WasmProcessOptions {
   return {
     ...inherited(opts),
+    directoryTickets: DirectoryTickets.forGlue(opts.program, opts.fds),
     perCallNonblock: opts.program.abi === 'js',
     atRoot: opts.atRoot,
     ...(opts.owners ? { owners: true } : {}),
@@ -903,10 +926,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     });
     tw.postMessage(threadInit(opts, program, tsab, process.cred, thread, sab));
   };
-  worker.postMessage(
-    processInit(opts, sab, process.umask, copyCred(process.cred), lane?.lane),
-    transferOf(opts, lane?.lane)
-  );
+  worker.postMessage(workerInit(opts, sab, process, lane?.lane), transferOf(opts, lane?.lane));
   const terminate = (code: number, sig: number): void => {
     if (opts.program.abi !== 'wasi' || done) finish(code, sig);
     else dying.start(code, sig, header, process, () => finish(code, sig));

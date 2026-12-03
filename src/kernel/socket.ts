@@ -121,8 +121,6 @@ const NEVER_ABORTED = new AbortController().signal;
 const EMPTY = new Uint8Array(0);
 
 export class KernelSocket implements KernelFile {
-  private static made = 0;
-  readonly id = ++KernelSocket.made;
   private readonly net: LoopbackNet;
   readonly domain: SocketDomain;
   private state: 'open' | 'connecting' | 'preparing' | 'listening' | 'connected' | 'closed' =

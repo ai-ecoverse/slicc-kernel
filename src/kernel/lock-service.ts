@@ -69,6 +69,8 @@ export interface KernelLocks {
 
 interface Pending {
   ask: Ask;
+  cancelled?: true;
+  signal: AbortSignal | undefined;
   resolve(value: unknown): void;
   reject(err: unknown): void;
 }
@@ -171,7 +173,9 @@ export class LockService implements KernelLocks {
     const pending = [...this.pending.entries()];
     this.pending.clear();
     await this.settled;
-    for (const [, p] of pending) void this.serve(p.ask, this.kernel).then(p.resolve, p.reject);
+    for (const [, p] of pending)
+      if (p.cancelled) p.reject(new KernelError('EINTR'));
+      else void this.serve(p.ask, this.kernel, undefined, p.signal).then(p.resolve, p.reject);
   }
 
   private async receive(data: Message): Promise<void> {
@@ -186,7 +190,12 @@ export class LockService implements KernelLocks {
     }
     if (!this.leader || data.from === undefined) return;
     if (data.adopt) return this.adopt(data.from, data.adopt);
-    if (data.cancel !== undefined) return void this.waiting.get(data.cancel)?.abort();
+    if (data.cancel !== undefined) {
+      if (this.granted.has(data.cancel)) return;
+      const cancelled = this.waiting.get(data.cancel) ?? new AbortController();
+      this.waiting.set(data.cancel, cancelled);
+      return cancelled.abort();
+    }
     if (data.ask && data.id !== undefined) await this.request(data.from, data.id, data.ask);
   }
 
@@ -238,7 +247,7 @@ export class LockService implements KernelLocks {
     return token;
   }
 
-  private async serve(ask: Ask, from: string, id?: string): Promise<unknown> {
+  private async serve(ask: Ask, from: string, id?: string, signal?: AbortSignal): Promise<unknown> {
     const t = this.table;
     switch (ask.op) {
       case 'set':
@@ -250,7 +259,13 @@ export class LockService implements KernelLocks {
       }
       case 'wait':
         return this.blockFor(id, () =>
-          t.wait(ask.key, this.ownerFor(from, ask.owner), ask.kind, ask, () => this.signalOf(id))
+          t.wait(
+            ask.key,
+            this.ownerFor(from, ask.owner),
+            ask.kind,
+            ask,
+            () => signal ?? this.signalOf(id)
+          )
         );
       case 'drop':
         return t.dropFile(ask.key, this.ownerFor(from, ask.owner));
@@ -260,7 +275,12 @@ export class LockService implements KernelLocks {
         return t.flocks.set(ask.key, this.tokenFor(from, ask.owner), ask.kind);
       case 'fwait':
         return this.blockFor(id, () =>
-          t.flocks.wait(ask.key, this.tokenFor(from, ask.owner), ask.kind, () => this.signalOf(id))
+          t.flocks.wait(
+            ask.key,
+            this.tokenFor(from, ask.owner),
+            ask.kind,
+            () => signal ?? this.signalOf(id)
+          )
         );
       case 'fdrop':
         return t.flocks.drop(this.tokenFor(from, ask.owner));
@@ -316,8 +336,10 @@ export class LockService implements KernelLocks {
       .entries()
       .map(([key, owner, kind]): [string, number, FlockKind] => [key, this.flockIdOf(owner), kind]);
     this.channel.postMessage({ adopt: { records, flocks }, from: this.kernel });
-    for (const [id, p] of this.pending)
+    for (const [id, p] of this.pending) {
       this.channel.postMessage({ id, from: this.kernel, ask: p.ask });
+      if (p.cancelled) this.channel.postMessage({ cancel: id, from: this.kernel });
+    }
   }
 
   private adopt(from: string, held: NonNullable<Message['adopt']>): void {
@@ -341,17 +363,18 @@ export class LockService implements KernelLocks {
   private async ask(ask: Ask, signal?: AbortSignal): Promise<unknown> {
     await this.role;
     await this.settled;
-    if (this.leader) return this.serve(ask, this.kernel);
+    if (this.leader) return this.serve(ask, this.kernel, undefined, signal);
     const id = `${this.kernel}:${this.next++}`;
     return new Promise<unknown>((resolve, reject) => {
-      this.pending.set(id, { ask, resolve, reject });
+      this.pending.set(id, { ask, signal, resolve, reject });
       this.channel.postMessage({ id, from: this.kernel, ask });
       signal?.addEventListener(
         'abort',
         () => {
-          if (!this.pending.delete(id)) return;
+          const p = this.pending.get(id);
+          if (!p) return;
+          p.cancelled = true;
           this.channel.postMessage({ cancel: id, from: this.kernel });
-          reject(new KernelError('EINTR'));
         },
         { once: true }
       );
@@ -416,6 +439,7 @@ export class LockService implements KernelLocks {
     if (this.leader) return this.table.flocks.set(key, owner, kind);
     const ok = (await this.ask({ op: 'fset', key, owner: this.flockIdOf(owner), kind })) === true;
     if (ok) this.table.flocks.set(key, owner, kind);
+    else this.table.flocks.drop(owner);
     return ok;
   }
 

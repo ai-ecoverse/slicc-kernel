@@ -78,7 +78,19 @@ export interface KernelStreamEntry {
   fifo?: string;
 }
 
-export type ForkStream = KernelStreamEntry | { fd: number; path: string; flags: number };
+export interface ForkDirectoryStream {
+  fd: number;
+  directory: number;
+  flags: number;
+  position: number;
+  description: number;
+  cloexec?: true;
+}
+
+export type ForkStream =
+  | KernelStreamEntry
+  | ForkDirectoryStream
+  | { fd: number; path: string; flags: number };
 
 export interface InheritedFd {
   fd: number;
@@ -108,6 +120,7 @@ export interface WasmProcessInitMsg {
   cwd: string;
   sab: SharedArrayBuffer;
   changes?: SharedArrayBuffer;
+  directorySlots?: SharedArrayBuffer;
   held?: HeldCwdInit;
   hostname?: string | undefined;
   boot?: number;
@@ -187,7 +200,8 @@ export interface WasmThreadSpawnMsg {
   thread: WasmThread;
 }
 
-export interface WasmThreadInitMsg extends Omit<WasmProcessInitMsg, 'type' | 'fork' | 'fds'> {
+export interface WasmThreadInitMsg
+  extends Omit<WasmProcessInitMsg, 'type' | 'fork' | 'fds' | 'directorySlots'> {
   type: typeof WASM_THREAD_INIT;
   thread: WasmThread;
   signals?: SharedArrayBuffer;
