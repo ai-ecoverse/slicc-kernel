@@ -20,12 +20,8 @@ export interface DylinkInfo {
   runtimePath: string[];
 }
 
-function names(at: Section, each: number): string[] {
-  const found: string[] = [];
-  for (let n = at.count(); n > 0; n--) {
-    for (let i = each; i > 0; i--) found.push(at.name());
-  }
-  return found;
+function names(at: Section, into: string[]): void {
+  for (let n = at.count(); n > 0; n--) into.push(at.name());
 }
 
 function symbols(at: Section, each: number): void {
@@ -41,10 +37,10 @@ function subsection(at: Section, info: DylinkInfo): boolean {
     info.memoryAlign = at.u32();
     info.tableSize = at.u32();
     info.tableAlign = at.u32();
-  } else if (at.id === NEEDED) info.needed.push(...names(at, 1));
+  } else if (at.id === NEEDED) names(at, info.needed);
   else if (at.id === EXPORT_INFO) symbols(at, 1);
   else if (at.id === IMPORT_INFO) symbols(at, 2);
-  else if (at.id === RUNTIME_PATH) info.runtimePath.push(...names(at, 1));
+  else if (at.id === RUNTIME_PATH) names(at, info.runtimePath);
   else if (at.id === TARGET_ARCH) at.name();
   else return false;
   return true;

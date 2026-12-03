@@ -58,14 +58,15 @@ function withSubsections(bytes, extra) {
   const [length, at] = readUleb(bytes, start);
   assert.equal(bytes[8], 0);
   assert.equal(new TextDecoder().decode(bytes.subarray(at, at + length)), 'dylink.0');
-  const payload = [...bytes.subarray(start, start + size), ...extra];
-  return new Uint8Array([
-    ...bytes.subarray(0, 8),
-    0,
-    ...uleb(payload.length),
-    ...payload,
-    ...bytes.subarray(start + size),
-  ]);
+  const added = Uint8Array.from(extra);
+  const head = Uint8Array.from([...bytes.subarray(0, 8), 0, ...uleb(size + added.length)]);
+  const rest = bytes.subarray(start + size);
+  const out = new Uint8Array(head.length + size + added.length + rest.length);
+  out.set(head);
+  out.set(bytes.subarray(start, start + size), head.length);
+  out.set(added, head.length + size);
+  out.set(rest, head.length + size + added.length);
+  return out;
 }
 
 const withDylink = (bytes, needed, runpath) =>
@@ -459,4 +460,25 @@ test('a side module with well-formed dylink.0 export info, import info, target a
     }),
     { export: loaded, import: loaded, arch: loaded, unknown: loaded }
   );
+});
+
+function runpaths(count) {
+  const names = Array.from({ length: count }, (_, i) => encoded(`/${i}`));
+  const body = new Uint8Array(uleb(count).length + names.reduce((n, name) => n + name.length, 0));
+  body.set(uleb(count));
+  let at = uleb(count).length;
+  for (const name of names) {
+    body.set(name, at);
+    at += name.length;
+  }
+  const out = new Uint8Array(1 + uleb(body.length).length + body.length);
+  out.set([5, ...uleb(body.length)]);
+  out.set(body, out.length - body.length);
+  return out;
+}
+
+test('a side module whose dylink.0 lists a million runtime paths still loads (#2228)', async (t) => {
+  assert.deepEqual(await dlopened(t, { runpaths: runpaths(1_000_000) }), {
+    runpaths: [0, 'parent: add=47 count=42 inits=1'],
+  });
 });

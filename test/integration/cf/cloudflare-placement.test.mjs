@@ -12,6 +12,7 @@ import {
   until,
 } from './cloudflare-fixture/dev.mjs';
 import { uploadFiles, uploadTree } from './cloudflare-fixture/upload.mjs';
+import { leb, named, section } from './message-wasm.mjs';
 
 const config = fileURLToPath(new URL('./cloudflare-fixture/wrangler.json', import.meta.url));
 const MODULES = join(REPO, 'node_modules/@ai-ecoverse');
@@ -69,6 +70,66 @@ after(async () => {
 
 const skipped = (t) =>
   skipLocally(t, processHost ? dev.skip : 'dist/async-process.js is not built yet (workstream B2)');
+
+const SECOND_PAGES = 640;
+
+function twoMemories() {
+  const ready = [...new TextEncoder().encode('ready\n')];
+  const data = [
+    32,
+    0,
+    0,
+    0,
+    ready.length,
+    0,
+    0,
+    0,
+    48,
+    0,
+    0,
+    0,
+    1,
+    0,
+    0,
+    0,
+    ...new Array(16).fill(0),
+    ...ready,
+  ];
+  const call = (fn, iov) => [0x41, fn === 0 ? 1 : 0, 0x41, iov, 0x41, 1, 0x41, 16, 0x10, fn, 0x1a];
+  const body = [0, ...call(0, 0), ...call(1, 8), 0x0b];
+  return new Uint8Array([
+    0x00,
+    0x61,
+    0x73,
+    0x6d,
+    1,
+    0,
+    0,
+    0,
+    ...section(1, [2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0]),
+    ...section(2, [
+      2,
+      ...named('wasi_snapshot_preview1'),
+      ...named('fd_write'),
+      0,
+      0,
+      ...named('wasi_snapshot_preview1'),
+      ...named('fd_read'),
+      0,
+      0,
+    ]),
+    ...section(3, [1, 1]),
+    ...section(5, [2, 0, 1, 0, ...leb(SECOND_PAGES)]),
+    ...section(7, [2, ...named('memory'), 2, 0, ...named('_start'), 0, 2]),
+    ...section(10, [1, ...leb(body.length), ...body]),
+    ...section(11, [1, 0, 0x41, 0, 0x0b, ...leb(data.length), ...data]),
+  ]);
+}
+
+const TWO_MEMORIES = {
+  name: 'twomem',
+  slicc: { abi: 'wasi', commands: { twomem: { wasm: 'bin/twomem.wasm' } } },
+};
 
 describe('placing processes by isolate memory', { concurrency: false }, () => {
   test('10- and 16-stage pipelines spread over isolates of one image', async (t) => {
@@ -135,6 +196,33 @@ describe('placing processes by isolate memory', { concurrency: false }, () => {
     const after = await run(pipeline(3));
     assert.deepEqual(shown(after), { status: 0, stdout: '100\n', stderr: '' });
     t.diagnostic(`the large substitution ended with status ${big.status}`);
+  });
+
+  test('a program with a second, unexported memory stays counted at both memories after it reports its first (#2228)', async (t) => {
+    if (skipped(t)) return;
+    const { call } = await kernel();
+    const bytes = twoMemories();
+    assert.ok(WebAssembly.validate(bytes));
+    await uploadFiles(call, [
+      ['/node_modules/twomem/package.json', JSON.stringify(TWO_MEMORIES)],
+      ['/node_modules/twomem/bin/twomem.wasm', bytes],
+    ]);
+    const { id } = await call('/kernel/terminal', { argv: ['twomem'] });
+    await until(async () => (await call('/kernel/output', { id })).out.includes('ready'), {
+      timeoutMs: 30_000,
+    });
+    const { placement } = await call('/kernel/forks', {});
+    const used = Object.values(placement).map((shard) => shard.used);
+    await call('/kernel/write', { id, data: 'x\n' });
+    const done = await until(
+      async () => (await call('/kernel/output', { id })).ended ?? undefined,
+      {
+        timeoutMs: 30_000,
+      }
+    );
+    assert.equal(done.status, 0, JSON.stringify(done));
+    assert.equal(used.length, 1, JSON.stringify(placement));
+    assert.ok(used[0] >= (SECOND_PAGES + 1) / 16, `the shard counts ${used[0]} MiB`);
   });
 });
 
