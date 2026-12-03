@@ -111,7 +111,8 @@ static int rows(const char *row) {
     if (openat(d, "new", O_CREAT | O_WRONLY, 0644) != -1 || errno != ENOENT) return 5;
     if (fchdir(d)) return 6;
     if (getcwd(target, sizeof(target)) || errno != ENOENT) return 7;
-    return close(d);
+    if (close(d) || chdir("..")) return 8;
+    return !getcwd(target, sizeof(target)) || strcmp(target, "/tmp");
   }
   int a = open("d/a", O_CREAT | O_RDWR, 0644);
   if (a < 0 || write(a, "old", 3) != 3 || fsync(a) || fstat(a, &before)) return 8;

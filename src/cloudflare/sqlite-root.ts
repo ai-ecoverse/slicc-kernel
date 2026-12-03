@@ -83,6 +83,7 @@ class Files implements Overlay {
   private nextWriter = 1;
   private nextNode: number;
   private retained: number;
+  private savedRetained: number;
   private readonly nodes = new Map<number, NodeRow | null>();
   private readonly named = new Map<string, number>();
   private readonly under = new Map<number, Set<number>>();
@@ -103,19 +104,17 @@ class Files implements Overlay {
     const ids = store.row(
       "SELECT max(id) AS top, (SELECT version FROM slicc_schema WHERE part='retired-node') AS retired FROM slicc_nodes"
     );
-    this.retained = Number(ids?.retired ?? 0);
+    this.retained = this.savedRetained = Number(ids?.retired ?? 0);
     this.nextNode = Math.max(Number(ids?.top ?? ROOT_ID), this.retained) + 1;
     store.register(this);
   }
 
   retainId(id: number): string {
     if (id > this.retained) {
-      const high = Math.max(id, this.nextNode - 1);
-      this.store.run(
-        "INSERT INTO slicc_schema(part,version) VALUES ('retired-node',?) ON CONFLICT(part) DO UPDATE SET version=max(version,excluded.version)",
-        high
-      );
-      this.retained = high;
+      const clean = this.retained === this.savedRetained;
+      this.retained = Math.max(id, this.nextNode - 1);
+      this.store.changed(clean ? 1 : 0, 0);
+      this.store.settle();
     }
     return String(id);
   }
@@ -534,6 +533,11 @@ class Files implements Overlay {
   }
 
   flushInto(store: SqlStore): void {
+    if (this.retained > this.savedRetained)
+      store.run(
+        "INSERT INTO slicc_schema(part,version) VALUES ('retired-node',?) ON CONFLICT(part) DO UPDATE SET version=max(version,excluded.version)",
+        this.retained
+      );
     for (const [id, state] of this.chunks) {
       const row = this.nodes.get(id);
       if (row === null || state.cut === 0) {
@@ -574,6 +578,7 @@ class Files implements Overlay {
   }
 
   flushed(): void {
+    this.savedRetained = this.retained;
     this.nodes.clear();
     this.named.clear();
     this.under.clear();

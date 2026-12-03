@@ -1,5 +1,5 @@
 import { SHARED_TTL_MS } from './changes.ts';
-import { bindDirectory, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
+import { bindDirectory, canClaimChild, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
 import {
   fillMissing,
   type Migration,
@@ -104,6 +104,7 @@ interface MovableHandle {
 
 const RENAMES = '/.slicc-renames';
 const legacyGate = new PathGate();
+const createGate = new PathGate();
 const RENAME_LOCK = 'slicc-rename:';
 const RENAME_ADMIT = 'slicc-rename-admit:';
 const escapeRoot = (name: string): string =>
@@ -246,14 +247,72 @@ function occupied(entry: MetaEntry | undefined): Partial<MetaEntry> {
   return kept;
 }
 
+interface DirectoryStamp {
+  ms: number;
+  order: number;
+  ino?: number | undefined;
+}
+
+let lastOrder = 0;
+
+function directoryStamp(ms = Date.now()): DirectoryStamp {
+  lastOrder = Math.max(lastOrder + 1, ms * 1000);
+  return { ms, order: lastOrder };
+}
+
+function directoryOrder(entry: MetaEntry | undefined, field: 'mtimeAt' | 'ctimeAt'): number {
+  const recorded = entry?.[field];
+  const legacy = (entry?.timesAt ?? -1) * 1000;
+  if (entry?.ctimeAt !== undefined && legacy <= entry.ctimeAt) return recorded ?? -1;
+  return Math.max(recorded ?? -1, legacy);
+}
+
+function dirCtime(entry: MetaEntry | undefined, stamp: DirectoryStamp) {
+  return directoryOrder(entry, 'ctimeAt') >= stamp.order
+    ? {}
+    : {
+        ctimeMs: stamp.ms,
+        timesAt: stamp.ms,
+        ctimeAt: stamp.order,
+        mtimeAt: directoryOrder(entry, 'mtimeAt'),
+      };
+}
+
 function directoryTime(
   path: string,
   entry: MetaEntry | undefined,
-  ms: number
+  stamp: DirectoryStamp
 ): MetaEntry | undefined {
-  return (entry?.timesAt ?? -1) >= ms
-    ? entry
-    : { ...entry, path, mtimeMs: ms, mtimeFor: 0, ctimeMs: ms, timesAt: ms };
+  if (directoryOrder(entry, 'mtimeAt') >= stamp.order) return entry;
+  return {
+    ...entry,
+    path,
+    mtimeMs: stamp.ms,
+    mtimeFor: 0,
+    ...dirCtime(entry, stamp),
+    mtimeAt: stamp.order,
+  };
+}
+
+function statTimes(
+  meta: MetaEntry | undefined,
+  touched: DirectoryStamp | number | undefined,
+  modified?: number
+) {
+  const base = modified ?? 0;
+  const saved = meta?.mtimeFor === base ? (meta.mtimeMs ?? base) : base;
+  const pending = typeof touched === 'number' ? touched : touched?.ms;
+  const order = typeof touched === 'object' ? touched.order : undefined;
+  const mtime =
+    order !== undefined && directoryOrder(meta, 'mtimeAt') >= order ? saved : (pending ?? saved);
+  const changed =
+    order !== undefined && directoryOrder(meta, 'ctimeAt') >= order ? undefined : pending;
+  const ctime = changed ?? meta?.ctimeMs ?? mtime;
+  return {
+    mtime: new Date(mtime),
+    atime: new Date(meta?.atimeMs ?? mtime),
+    ctime: new Date(modified === undefined ? ctime : Math.max(ctime, modified)),
+  };
 }
 
 function vacatedAt(
@@ -522,6 +581,10 @@ export class OpfsFs implements KernelFs {
       (meta as { listen?: (l: (c: Partial<RemoteChange>) => void) => void }).listen?.((c) => {
         for (const path of [...(c.paths ?? []), ...(c.trees ?? [])]) this.forget(path);
         const moved = movedOf(c.moved);
+        if (moved) {
+          this.moveDirectoryTimes(moved.from, moved.to, moved.order);
+          this.saveDirectoryTimes();
+        }
         remote?.emit({
           paths: c.paths ?? [],
           trees: c.trees ?? [],
@@ -537,6 +600,8 @@ export class OpfsFs implements KernelFs {
         if (removed) {
           const path = removed.directoryPath!;
           this.forget(path);
+          if (Number.isSafeInteger(data.order))
+            this.moveDirectoryTimes(path, undefined, data.order);
           const descendants = Array.isArray(data.descendants)
             ? data.descendants
                 .map(removedDirectory)
@@ -887,15 +952,67 @@ export class OpfsFs implements KernelFs {
     return new Promise<void>((resolve) => this.idle.push(resolve));
   }
 
-  private async locked<T>(physicalPath: string, op: () => Promise<T>): Promise<T> {
-    if (!this.locks) return op();
-    if (this.remote && !(await this.remote.peered())) return this.alone(op);
-    const key = `${this.lockPrefix}${physicalPath}`;
-    let result!: T;
-    await this.locks.request(key, async () => {
-      result = await op();
+  private async locked<T>(
+    physicalPath: string,
+    op: () => Promise<T>,
+    parent: FileSystemDirectoryHandle
+  ): Promise<T> {
+    const native = (
+      parent as FileSystemDirectoryHandle & { directoryIdAt?(path: string): string | undefined }
+    ).directoryIdAt;
+    const id = native ? native.call(parent, '/') : await cleanupId(parent);
+    const key = this.lockPrefix + physicalPath;
+    const childKey =
+      id !== undefined ? this.lockPrefix + JSON.stringify([id, baseOf(physicalPath)]) : undefined;
+    return createGate.run(childKey ?? key, async () => {
+      const locks = this.locks;
+      if (!locks) return op();
+      if (this.remote && !(await this.remote.peered())) return this.alone(op);
+      let result!: T;
+      const run = async () => {
+        result = await op();
+      };
+      await locks.request(key, async () => {
+        if (childKey) await locks.request(childKey, run);
+        else await run();
+      });
+      return result;
     });
-    return result;
+  }
+
+  private async claimNew<K extends 'file' | 'directory'>(
+    dir: FileSystemDirectoryHandle,
+    name: string,
+    kind: K,
+    path: string
+  ) {
+    if (!canClaimChild(dir)) return undefined;
+    const read = this.meta.fresh ?? this.meta.get;
+    if ((await read.call(this.meta, [path]))[0]?.link !== undefined) throw this.taken(path, path);
+    const child = await this.io(claimChild(dir, name, kind));
+    if (!child) throw this.taken(path, path);
+    return child;
+  }
+
+  private async claimedLocation(
+    dir: FileSystemDirectoryHandle,
+    name: string,
+    child: Handle,
+    path: string
+  ) {
+    const parts = await this.root.resolve(dir);
+    if (!parts) throw fsError('ESTALE', path);
+    const at = resolvePath('/' + parts.join('/'), name);
+    if (at !== path) {
+      const found =
+        child.kind === 'file' ? await dir.getFileHandle(name) : await dir.getDirectoryHandle(name);
+      if (found !== child) {
+        const id = await cleanupId(child);
+        if (id === undefined || (await cleanupId(found)) !== id) throw fsError('ESTALE', path);
+      }
+      this.forget(path);
+    }
+    return at;
   }
 
   async chown(path: string, change: OwnerChange): Promise<void> {
@@ -918,6 +1035,7 @@ export class OpfsFs implements KernelFs {
         : (stored?.heir ??
           (handing ? ([current.uid, current.gid] as [number, number]) : undefined));
     const ctimeMs = Date.now();
+    const stamp = found.handle?.kind === 'directory' ? directoryStamp(ctimeMs) : undefined;
     await this.meta.update(found.path, (entry) => {
       const { heir: _, ...rest } = entry ?? found.link ?? { path: found.path };
       return {
@@ -926,7 +1044,7 @@ export class OpfsFs implements KernelFs {
         ...next,
         ...(heir ? { heir } : {}),
         ...(change.mode !== undefined ? { mode: change.mode & PERM_MASK } : {}),
-        ctimeMs,
+        ...(stamp ? dirCtime(entry, stamp) : { ctimeMs }),
       };
     });
   }
@@ -1254,7 +1372,7 @@ export class OpfsFs implements KernelFs {
   }
 
   private readonly id = crypto.randomUUID();
-  private readonly dirTimes = new Map<string, number>();
+  private readonly dirTimes = new Map<string, DirectoryStamp>();
   private readonly dirDirty = new Set<string>();
   private readonly fileTimes = new Map<string, number>();
 
@@ -1308,16 +1426,32 @@ export class OpfsFs implements KernelFs {
     return (this.meta.updateMany as NonNullable<MetaStore['updateMany']>)(changes);
   }
 
-  private timesOf(path: string): number | undefined {
+  private timesOf(path: string): DirectoryStamp | number | undefined {
     return this.dirTimes.get(path) ?? this.fileTimes.get(path);
   }
 
   private explicitWins(entry: MetaEntry | undefined, ms: number): boolean {
-    if (entry?.timesAt === undefined || entry.timesBy === this.id) return false;
+    if (entry?.timesAt === undefined || entry.ctimeAt !== undefined || entry.timesBy === this.id)
+      return false;
     return entry.timesAt >= ms;
   }
 
+  private moveDirectoryTimes(from: string, to?: string, order = Infinity): void {
+    if (!this.dirTimes.size) return;
+    if (to !== undefined) {
+      for (const [path, stamp] of this.dirTimes) {
+        if (within(path, to) && stamp.order < order) this.dropDirTime(path);
+      }
+    }
+    for (const [path, stamp] of this.dirTimes) {
+      if (!within(path, from) || stamp.order > order) continue;
+      this.dropDirTime(path);
+      if (to !== undefined) this.queueDirTime(to + path.slice(from.length), stamp);
+    }
+  }
+
   private movePending(from: string, to?: string): void {
+    this.moveDirectoryTimes(from, to);
     if (to !== undefined) {
       for (const path of [...this.fileTimes.keys()]) {
         if (within(path, to)) this.fileTimes.delete(path);
@@ -1335,39 +1469,76 @@ export class OpfsFs implements KernelFs {
     file?: ReturnType<typeof setTimeout> | undefined;
   } = {};
 
+  private dropDirTime(path: string): void {
+    this.dirTimes.delete(path);
+    this.dirDirty.delete(path);
+  }
+
+  private queueDirTime(path: string, stamp: DirectoryStamp): void {
+    if ((this.dirTimes.get(path)?.order ?? -1) >= stamp.order) return;
+    this.dirTimes.set(path, stamp);
+    this.dirDirty.add(path);
+  }
+
   private notifyDirectories(dirs: readonly string[]): void {
     this.changes++;
     if (this.shared()) this.channel?.postMessage(dirs);
     for (const dir of dirs) this.absent.deleteTree(dir);
   }
 
-  private touch(now: number, ...dirs: string[]): void {
+  private touch(stamp: DirectoryStamp, ...dirs: string[]): void {
     this.notifyDirectories(dirs);
-    for (const dir of dirs) {
-      this.dirTimes.set(dir, now);
-      this.dirDirty.add(dir);
-    }
+    for (const dir of dirs) this.queueDirTime(dir, stamp);
+    this.saveDirectoryTimes();
+  }
+
+  private touchCreated(stamp: DirectoryStamp, parent: string, path: string, ino?: number): void {
+    this.notifyDirectories([parent, path]);
+    this.queueDirTime(parent, stamp);
+    this.queueDirTime(path, ino === undefined ? stamp : { ...stamp, ino });
+    this.saveDirectoryTimes();
+  }
+
+  private saveDirectoryTimes(): void {
+    if (!this.dirDirty.size) return;
     this.flushing.dir ??= Promise.resolve()
       .then(() => this.flushDirTimes())
       .catch(() => undefined)
       .finally(() => {
         this.flushing.dir = undefined;
+        this.saveDirectoryTimes();
       });
   }
 
   private async flushDirTimes(): Promise<void> {
     while (this.dirDirty.size > 0) {
-      const pending: Array<[string, number]> = [];
+      const pending: Array<[string, DirectoryStamp]> = [];
+      const retired = new Set<string>();
       for (const path of this.dirDirty) {
-        const ms = this.dirTimes.get(path);
-        if (ms !== undefined) pending.push([path, ms]);
+        const stamp = this.dirTimes.get(path);
+        if (stamp) pending.push([path, stamp]);
       }
       this.dirDirty.clear();
       await this.batched(
-        pending.map(([path, ms]) => ({ path, change: (entry) => directoryTime(path, entry, ms) }))
+        pending.map(([path, stamp]) => ({
+          path,
+          ...(this.channel && {
+            onVacatedAncestor: () => {
+              retired.add(path);
+            },
+          }),
+          change: (entry) => {
+            if (this.dirTimes.get(path) !== stamp) return entry;
+            if (!entry?.vacated) return directoryTime(path, entry, stamp);
+            if (stamp.ino !== undefined && stamp.ino === entry.ino)
+              return directoryTime(path, { ...occupied(entry), path }, stamp);
+            retired.add(path);
+            return entry;
+          },
+        }))
       );
-      for (const [path, ms] of pending)
-        if (this.dirTimes.get(path) === ms) this.dirTimes.delete(path);
+      for (const [path, stamp] of pending)
+        if (this.dirTimes.get(path) === stamp && !retired.has(path)) this.dirTimes.delete(path);
     }
   }
 
@@ -1406,17 +1577,10 @@ export class OpfsFs implements KernelFs {
     path: string,
     handle: Handle,
     meta: MetaEntry | undefined,
-    touched: number | undefined
+    touched: DirectoryStamp | number | undefined
   ): Promise<FsStat> {
     const directory = handle.kind === 'directory';
     const file = directory ? undefined : await this.snapshot(handle as FileSystemFileHandle);
-    const modified = file?.lastModified ?? 0;
-    const kept =
-      meta?.mtimeMs !== undefined && meta.mtimeFor === modified ? meta.mtimeMs : modified;
-    const superseded =
-      directory && touched !== undefined && meta?.timesAt !== undefined && meta.timesAt >= touched;
-    const pending = superseded ? undefined : touched;
-    const mtime = pending ?? kept;
     const socket = !directory && meta?.socket === true;
     const fifo = !directory && meta?.fifo === true;
     return {
@@ -1427,9 +1591,7 @@ export class OpfsFs implements KernelFs {
       ...(fifo ? { isFifo: true } : {}),
       size: file?.size ?? 0,
       mode: this.mode(path, directory, meta),
-      mtime: new Date(mtime),
-      atime: new Date(meta?.atimeMs ?? mtime),
-      ctime: new Date(Math.max(pending ?? meta?.ctimeMs ?? mtime, modified)),
+      ...statTimes(meta, touched, file?.lastModified),
       ino: meta?.ino ?? inodeOf(path),
       ...(meta?.fid !== undefined ? { fid: meta.fid } : {}),
       ...(this.ranged && !directory ? { ranged: true } : {}),
@@ -1881,7 +2043,7 @@ export class OpfsFs implements KernelFs {
       const handle = await this.inDir(dir, (parent) =>
         this.io(parent.getFileHandle(name, { create }))
       );
-      if (!existed) this.touch(Date.now(), parentOf(target));
+      if (!existed) this.touch(directoryStamp(), parentOf(target));
       return [handle, existed, target];
     } catch (err) {
       const code = (err as { name?: unknown })?.name === 'TypeMismatchError' ? 'EISDIR' : null;
@@ -1991,20 +2153,22 @@ export class OpfsFs implements KernelFs {
     owner: NewOwner | undefined,
     exclusive = false
   ) {
+    const claimed = exclusive ? await this.claimNew(dir, name, 'directory', path) : undefined;
+    if (claimed) path = await this.claimedLocation(dir, name, claimed, path);
     const ino = await this.prepareCreation(path, exclusive);
-    const handle = await this.io(dir.getDirectoryHandle(name, { create: true }));
+    const handle = claimed ?? (await this.io(dir.getDirectoryHandle(name, { create: true })));
     if (!exclusive) this.remember(path, handle, true);
+    const stamp = directoryStamp();
     const fields = await this.newFields(path, owner, true);
     if (ino !== undefined && fields) {
       const parent = parentOf(path);
-      const ms = Date.now();
       await this.batched([
-        { path: parent, change: (entry) => directoryTime(parent, entry, ms) },
+        { path: parent, change: (entry) => directoryTime(parent, entry, stamp) },
         {
           path,
           change: (entry) =>
             entry?.ino === ino
-              ? directoryTime(path, { ...occupied(entry), path, ...fields }, ms)
+              ? directoryTime(path, { ...occupied(entry), path, ...fields }, stamp)
               : entry,
         },
       ]);
@@ -2012,7 +2176,7 @@ export class OpfsFs implements KernelFs {
     } else {
       if (fields)
         await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
-      this.touch(Date.now(), parentOf(path), path);
+      this.touchCreated(stamp, parentOf(path), path, ino);
     }
   }
 
@@ -2056,16 +2220,20 @@ export class OpfsFs implements KernelFs {
     const dir = parent.handle;
     const name = baseOf(path);
     const physical = resolvePath(parent.path, name);
-    await this.locked(physical, async () => {
-      if (ref) {
-        const where = await this.io(this.root.resolve(dir)).catch(() => null);
-        if (!where || `/${where.join('/')}` !== parent.path) throw fsError('ESTALE', path);
-      }
-      if (await this.handleExists(dir, name)) throw this.taken(physical, path);
-      this.forget(physical);
-      this.refuse(physical);
-      await this.createDirectory(dir, name, physical, owner, true);
-    });
+    await this.locked(
+      physical,
+      async () => {
+        if (ref) {
+          const where = await this.io(this.root.resolve(dir)).catch(() => null);
+          if (!where || `/${where.join('/')}` !== parent.path) throw fsError('ESTALE', path);
+        }
+        if (await this.handleExists(dir, name)) throw this.taken(physical, path);
+        this.forget(physical);
+        this.refuse(physical);
+        await this.createDirectory(dir, name, physical, owner, true);
+      },
+      dir
+    );
   }
 
   async createExclusive(path: string, owner?: NewOwner): Promise<void> {
@@ -2075,18 +2243,23 @@ export class OpfsFs implements KernelFs {
     const dir = parent.handle;
     const name = baseOf(path);
     const physical = resolvePath(parent.path, name);
-    await this.locked(physical, async () => {
-      if (await this.handleExists(dir, name)) throw this.taken(physical, path);
-      this.forget(physical);
-      this.refuse(physical);
-      await this.prepareCreation(physical, true);
-      const handle = await this.io(dir.getFileHandle(name, { create: true }));
-      const now = Date.now();
-      const made = `${parent.path === '/' ? '' : parent.path}/${name}`;
-      void this.remember(made, handle, true);
-      await this.stampNew(made, owner, false);
-      this.touch(now, parent.path, made);
-    });
+    await this.locked(
+      physical,
+      async () => {
+        if (await this.handleExists(dir, name)) throw this.taken(physical, path);
+        this.forget(physical);
+        this.refuse(physical);
+        const claimed = await this.claimNew(dir, name, 'file', physical);
+        const made = claimed ? await this.claimedLocation(dir, name, claimed, physical) : physical;
+        const ino = await this.prepareCreation(made, true);
+        const handle = claimed ?? (await this.io(dir.getFileHandle(name, { create: true })));
+        const stamp = directoryStamp();
+        void this.remember(made, handle, true);
+        await this.stampNew(made, owner, false);
+        this.touchCreated(stamp, parentOf(made), made, ino);
+      },
+      dir
+    );
   }
 
   private taken(physical: string, path: string): Error {
@@ -2177,6 +2350,7 @@ export class OpfsFs implements KernelFs {
     this.refuse(found.path, true);
     const [removed, ...descendants] = await this.removalStats(found, options.recursive === true);
     const parentId = removed && (await this.removalParentId(found.path));
+    let stamp: DirectoryStamp | undefined;
     if (found.handle) {
       try {
         await this.removePhysical(found.path, options.recursive === true);
@@ -2184,18 +2358,18 @@ export class OpfsFs implements KernelFs {
         if (options.force && (err as { code?: string }).code === 'ENOENT') return;
         throw err;
       }
-      const now = Date.now();
+      stamp = directoryStamp();
       const file = found.handle.kind === 'file';
       if (!file || this.remote?.watched()) this.changed(found.path);
       else this.forget(found.path);
       this.movePending(found.path);
       if (file && this.meta.absent?.(found.path)) {
-        this.touch(now, parentOf(found.path));
+        this.touch(stamp, parentOf(found.path));
         return;
       }
       if (file && this.meta.removeFile) {
         await this.meta.removeFile(found.path);
-        this.touch(now, parentOf(found.path));
+        this.touch(stamp, parentOf(found.path));
         return;
       }
     }
@@ -2203,8 +2377,10 @@ export class OpfsFs implements KernelFs {
       [found.path],
       found.handle?.kind === 'directory' ? vacatedAt(found.path) : undefined
     );
-    if (removed) this.channel?.postMessage({ removed, descendants, parentId });
-    this.touch(Date.now(), parentOf(found.path));
+    const changed = stamp ?? directoryStamp();
+    if (removed)
+      this.channel?.postMessage({ removed, descendants, parentId, order: changed.order });
+    this.touch(changed, parentOf(found.path));
   }
 
   links(): boolean {
@@ -2309,19 +2485,20 @@ export class OpfsFs implements KernelFs {
     }
     if (sourceStat.isDirectory) await this.pinHeld(this.heldUnder(source.path));
     const now = Date.now();
+    const stamp = sourceStat.isDirectory ? directoryStamp(now) : undefined;
     const moving = await this.movedOwner(source);
     const carry = (entry: MetaEntry | undefined): MetaEntry => ({
       ino: inodeOf(source.path),
       ...occupied(entry),
       ...moving,
       path: destination,
-      ctimeMs: now,
+      ...(stamp ? dirCtime(entry, stamp) : { ctimeMs: now }),
     });
     const left = vacatedAt(source.path);
     if (source.link) {
       if (target?.handle) await this.rm(destination);
       await this.meta.move(source.path, destination, carry, left);
-      this.touch(Date.now(), parentOf(source.path), parent.path);
+      this.touch(directoryStamp(), parentOf(source.path), parent.path);
       return;
     }
     const dir = parent.handle as FileSystemDirectoryHandle;
@@ -2379,7 +2556,7 @@ export class OpfsFs implements KernelFs {
       }
       await this.restamp(destination, copies);
       this.changed(source.path, destination);
-      this.touch(Date.now(), parentOf(source.path), parent.path);
+      this.touch(directoryStamp(), parentOf(source.path), parent.path);
     };
     if (!copying) return sourceStat.isDirectory ? place() : this.movingFile(source.path, place);
     if (this.remote && !this.locks) throw fsError('EBUSY', source.path);
@@ -2911,17 +3088,17 @@ export class OpfsFs implements KernelFs {
         ...owner,
         ino,
         path: to,
-        ctimeMs: Date.now(),
+        ...(copies.has('') ? { ctimeMs: Date.now() } : dirCtime(entry, directoryStamp())),
       });
       if (guard) {
         if (!(await this.meta.moveIfVacant?.(from, to, carry, mark, guard))) return false;
       } else await this.meta.move(from, to, carry, mark);
     }
-    if (!emptyBackup) await this.releaseSource(intent, from, to, mark.ino as number, lock);
     this.movePending(from, to);
+    if (!emptyBackup) await this.releaseSource(intent, from, to, mark.ino as number, lock);
     await this.restamp(to, copies);
     this.changed(from, to);
-    this.touch(Date.now(), parentOf(from), parentOf(to));
+    this.touch(directoryStamp(), parentOf(from), parentOf(to));
     if (emptyBackup) {
       await this.intend({ from, to, root, emptyBackup, cleanupOnly: true }, intent);
       await this.cleanSwapIntent(intent, emptyBackup);
@@ -3409,34 +3586,38 @@ export class OpfsFs implements KernelFs {
         expected.parent !== parentId)
     )
       return undefined;
-    return this.locked(to, async () => {
-      if (
-        !(await this.vacantLegacyGeneration(from, to, generation)) ||
-        !(await stillAt(this.root, above, parentId))
-      )
-        return undefined;
-      const found = await directoryAt(parent, name);
-      if (found) return { target: found, existing: true, expected };
-      if (expected && !expected.preparing) return undefined;
-      const target = await bindDirectory(
-        parent,
-        name,
-        async (id) => {
-          const prep: Migration = {
-            generation,
-            source: sourceId,
-            parent: parentId,
-            target: id,
-            preparing: true,
-          };
-          if (!(await this.markMigration(intent, rename, prep, expected))) return false;
-          expected = prep;
-          return true;
-        },
-        () => at(from) === sourceId && at(above) === parentId
-      );
-      return target && { target, existing: false, expected };
-    });
+    return this.locked(
+      to,
+      async () => {
+        if (
+          !(await this.vacantLegacyGeneration(from, to, generation)) ||
+          !(await stillAt(this.root, above, parentId))
+        )
+          return undefined;
+        const found = await directoryAt(parent, name);
+        if (found) return { target: found, existing: true, expected };
+        if (expected && !expected.preparing) return undefined;
+        const target = await bindDirectory(
+          parent,
+          name,
+          async (id) => {
+            const prep: Migration = {
+              generation,
+              source: sourceId,
+              parent: parentId,
+              target: id,
+              preparing: true,
+            };
+            if (!(await this.markMigration(intent, rename, prep, expected))) return false;
+            expected = prep;
+            return true;
+          },
+          () => at(from) === sourceId && at(above) === parentId
+        );
+        return target && { target, existing: false, expected };
+      },
+      parent
+    );
   }
 
   private async recoverLegacyTree(
@@ -3489,9 +3670,9 @@ export class OpfsFs implements KernelFs {
         target,
         {
           directory: (dir, n, rest) =>
-            this.locked(to + rest, () => claimChild(dir, n, 'directory')),
+            this.locked(to + rest, () => claimChild(dir, n, 'directory'), dir),
           file: (dir, n, rest, file) =>
-            this.locked(to + rest, async () => publishFile(dir, n, file)),
+            this.locked(to + rest, async () => publishFile(dir, n, file), dir),
           record: (entry) => manifest.record(entry),
           stamp: (path, before, made) => {
             copies.set(path, { before, made });
@@ -4009,7 +4190,7 @@ export class OpfsFs implements KernelFs {
         ...fields,
       }))
     );
-    this.touch(Date.now(), parent.path);
+    this.touch(directoryStamp(), parent.path);
   }
 
   async realpath(path: string, follow: boolean): Promise<string> {
@@ -4029,11 +4210,12 @@ export class OpfsFs implements KernelFs {
     const directory = found.handle?.kind === 'directory';
     if ((this.mode(found.path, directory, known) & PERM_MASK) === (mode & PERM_MASK)) return;
     const ctimeMs = Date.now();
+    const stamp = directory ? directoryStamp(ctimeMs) : undefined;
     await this.meta.update(found.path, (entry) => ({
       ...entry,
       path: found.path,
       mode: mode & PERM_MASK,
-      ctimeMs,
+      ...(stamp ? dirCtime(entry, stamp) : { ctimeMs }),
     }));
   }
 
@@ -4061,18 +4243,22 @@ export class OpfsFs implements KernelFs {
     }
     const handle = found.handle as Handle;
     const file = handle.kind === 'file' ? await this.io(handle.getFile()) : undefined;
-    this.dirTimes.delete(found.path);
+    this.dropDirTime(found.path);
     this.fileTimes.delete(found.path);
     const ctimeMs = Date.now();
+    const stamp = handle.kind === 'directory' ? directoryStamp(ctimeMs) : undefined;
     await this.meta.update(found.path, (entry) => ({
       ...entry,
       path: found.path,
       atimeMs: atime.getTime(),
-      mtimeMs: mtime.getTime(),
-      mtimeFor: file?.lastModified ?? 0,
-      ctimeMs,
-      timesAt: ctimeMs,
-      timesBy: this.id,
+      ...(stamp ? dirCtime(entry, stamp) : { ctimeMs, timesAt: ctimeMs, timesBy: this.id }),
+      ...(stamp && directoryOrder(entry, 'mtimeAt') >= stamp.order
+        ? {}
+        : {
+            mtimeMs: mtime.getTime(),
+            mtimeFor: file?.lastModified ?? 0,
+            ...(stamp && { mtimeAt: stamp.order }),
+          }),
     }));
   }
 
@@ -4168,10 +4354,14 @@ function removedDirectory(value: unknown): FsStat | undefined {
   return undefined;
 }
 
-function movedOf(moved: unknown): { from: string; to: string } | undefined {
-  const m = moved as { from?: unknown; to?: unknown } | undefined;
-  return typeof m?.from === 'string' && typeof m.to === 'string'
-    ? { from: m.from, to: m.to }
+function movedOf(moved: unknown): { from: string; to: string; order?: number } | undefined {
+  const m = moved as { from?: unknown; to?: unknown; order?: unknown } | undefined;
+  return typeof m?.from === 'string' && typeof m.to === 'string' && !within(m.to, m.from)
+    ? {
+        from: m.from,
+        to: m.to,
+        ...(typeof m.order === 'number' && Number.isSafeInteger(m.order) && { order: m.order }),
+      }
     : undefined;
 }
 
