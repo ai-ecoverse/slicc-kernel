@@ -10,7 +10,16 @@ import type { Cred } from './kernel/cred.ts';
 import { TICKET_ENV } from './kernel/exec-ticket.ts';
 import { tagFields } from './kernel/sealed.ts';
 import { budgetAfterArgs, SUDO_VECTOR_MAX } from './sudo-argv.ts';
-import { EnvFileBudgetError, type FileMap, type SudoFiles, SudoReads } from './sudo-files.ts';
+import {
+  EnvFileBudgetError,
+  type FileMap,
+  type SudoEnvPathFact,
+  type SudoFiles,
+  SudoReads,
+} from './sudo-files.ts';
+
+export type { SudoEnvPathFact } from './sudo-files.ts';
+
 import { type TimestampOwner, type TimestampPolicy, Timestamps } from './sudo-timestamp.ts';
 import {
   auditField,
@@ -63,6 +72,14 @@ function heldBy(st: FsStat | undefined, uid: number): boolean {
   return !!st && (st.uid === 0 || st.uid === uid) && (st.isSymbolicLink || (st.mode & 0o022) === 0);
 }
 
+function envEntrySize(st: FsStat): number | 'directory' | 'special' {
+  if (st.isDirectory) return 'directory';
+  const type = st.mode & 0o170000;
+  return st.isFile && !st.isFifo && !st.isSocket && (type === 0 || type === 0o100000)
+    ? st.size
+    : 'special';
+}
+
 function stickyTempLeaf(st: FsStat, rest: readonly string[], tempDir: boolean): boolean {
   return (
     tempDir &&
@@ -109,10 +126,14 @@ export function changedFile(
 function pinned(
   rule: Rule,
   hashes: Readonly<Record<string, string>>,
-  proof: Pick<SudoFiles, 'routeSha256' | 'chainSha256' | 'writableEnvPath' | 'hasWritableEnvFile'>
+  proof: Pick<
+    SudoFiles,
+    'routeSha256' | 'chainSha256' | 'writableEnvPath' | 'needsEnvChain' | 'onceOnlyEnv'
+  >
 ): boolean {
+  if (proof.onceOnlyEnv && rule.nopasswd) return false;
   if (
-    proof.hasWritableEnvFile &&
+    proof.needsEnvChain &&
     rule.nopasswd &&
     (!rule.chainSha256 || rule.chainSha256 !== proof.chainSha256)
   )
@@ -186,6 +207,7 @@ export interface SudoRequest {
   rootOnly?: Record<string, boolean>;
   userWritable?: SudoFile[];
   writableSearchPaths?: string[];
+  writableEnvFacts?: SudoEnvPathFact[];
   changedManifests?: string[];
   routeSha256?: string;
   chainSha256?: string;
@@ -254,17 +276,18 @@ function promptPath(path: string): string {
 
 function promptPaths(
   files: Record<string, string>,
-  paths: readonly string[] = []
-): string[] | undefined {
+  facts: readonly SudoEnvPathFact[] = []
+): SudoEnvPathFact[] | undefined {
   let budget = REPLAY_BYTES_MAX;
-  const out: string[] = [];
+  const out: SudoEnvPathFact[] = [];
   for (const path of Object.keys(files))
     if ((budget -= storedSize(path) + FACT_OVERHEAD) < 0) return undefined;
-  for (const path of paths) {
-    if (path.length >= budget) return undefined;
+  for (const { path, kind, sha256 } of facts) {
+    if (path.length >= budget / 2) return undefined;
     const shown = promptPath(path);
-    if ((budget -= storedSize(shown) + 1) < 0) return undefined;
-    out.push(shown);
+    budget -= 2 * (storedSize(shown) + 1) + kind.length + (sha256?.length ?? 4) + FACT_OVERHEAD;
+    if (budget < 0) return undefined;
+    out.push({ path: shown, kind, sha256 });
   }
   return out;
 }
@@ -506,7 +529,8 @@ interface RecordedRule {
 
 interface Asked {
   changedManifests?: string[];
-  writableSearchPaths?: string[];
+  writableEnvFacts?: SudoEnvPathFact[];
+  onceOnlyEnv?: true;
   argv: string[];
   path: string;
   cwd: string;
@@ -986,13 +1010,13 @@ export class Sudo {
         trusted: (at) => this.trustedThrough(at, undefined, fs),
         trustedEnvPath: (at, tempDir) => this.heldRoute(at, fs, { allowMissing: true, tempDir }),
         envSize: (at) =>
-          fs.stat(at).then(
-            (st) => (st.isFile ? st.size : ('other' as const)),
-            (err: unknown) =>
+          fs
+            .stat(at)
+            .then(envEntrySize, (err: unknown) =>
               ['ENOENT', 'ENOTDIR'].includes((err as { code: string }).code)
                 ? ('missing' as const)
                 : ('unknown' as const)
-          ),
+            ),
         envDigest: (at, size) =>
           (fs.pread ? fs.pread(at, 0, size + 1) : fs.readFileBuffer(at))
             .then((bytes) => (bytes.byteLength === size ? sha256(bytes) : undefined))
@@ -1186,6 +1210,8 @@ export class Sudo {
     reads.env = env;
     const bound = await this.bound(path, r.cwd, asked, undefined, reads);
     if (!bound) return failed('EPERM', await requestedText(r.argv));
+    if (bound.onceOnlyEnv)
+      return failed('EPERM', 'sudo: a special environment path requires a fresh approval');
     const changed = changedDecision(r.bound, r, bound, path);
     if (changed !== undefined) {
       const missing = (['chainSha256', 'routeSha256'] as const).filter(
@@ -1310,7 +1336,7 @@ export class Sudo {
     if (root || matching.some((rule) => rule.nopasswd)) return grant();
     if (matching.length === 0) return notAllowed();
     if (
-      !bound.writableSearchPaths &&
+      !bound.writableEnvFacts &&
       !parsed.reset &&
       this.timestamps.current(s.owner, s.policy, stampOf(bound))
     ) {
@@ -1326,7 +1352,8 @@ export class Sudo {
         path,
         cwd,
         bound: bound.hashes,
-        ...(bound.writableSearchPaths && { writableSearchPaths: bound.writableSearchPaths }),
+        ...(bound.writableEnvFacts && { writableEnvFacts: bound.writableEnvFacts }),
+        ...(bound.onceOnlyEnv && { onceOnlyEnv: true }),
         ...changedManifests(
           applicable.filter((rule) => !matching.includes(rule)),
           bound
@@ -1344,7 +1371,8 @@ export class Sudo {
       const now = await this.bound(path, cwd, asked, caller.pid, fresh);
       if (!now || changedDecision(bound.hashes, bound, now, path) !== undefined)
         return failed('EPERM', await changedText(parsed.command));
-      const shown = recordable(cwd, [...parsed.command, ...Object.keys(bound.hashes)]);
+      const shown =
+        !now.onceOnlyEnv && recordable(cwd, [...parsed.command, ...Object.keys(bound.hashes)]);
       const result =
         answer.answer === 'once'
           ? grant()
@@ -1355,7 +1383,7 @@ export class Sudo {
               shown,
               grant
             );
-      if (!('error' in result) && !now.writableSearchPaths) this.stamped(s, answer, stampOf(bound));
+      if (!('error' in result) && !now.writableEnvFacts) this.stamped(s, answer, stampOf(bound));
       return result;
     });
   }
@@ -1457,11 +1485,11 @@ export class Sudo {
   private async ask(s: Session, asked: Asked): Promise<Approved | Failure> {
     const { caller, self, target, signal: requester } = s;
     const { argv, path, cwd } = asked;
-    const shownPaths = promptPaths(asked.bound, asked.writableSearchPaths);
+    const shownPaths = promptPaths(asked.bound, asked.writableEnvFacts);
     if (!shownPaths)
       return failed(
         'E2BIG',
-        asked.writableSearchPaths?.length
+        asked.writableEnvFacts?.length
           ? 'sudo: too many user-writable path facts for an approval request'
           : 'sudo: too many user-writable file facts for an approval request'
       );
@@ -1483,17 +1511,18 @@ export class Sudo {
       ...(caller.tty ? { tty: caller.tty } : {}),
       createdAt,
       expiresAt: createdAt + timeout,
-      always: asked.validate
-        ? false
-        : recordable(cwd, [path, ...argv, ...Object.keys(asked.bound)]),
+      always:
+        asked.validate || asked.onceOnlyEnv
+          ? false
+          : recordable(cwd, [path, ...argv, ...Object.keys(asked.bound)]),
       stdin: caller.stdin,
       rootOnly: asked.validate ? {} : await this.rootOnly(cwd, argv.slice(1)),
       ...userWritable(asked.bound),
       ...(asked.changedManifests ? { changedManifests: asked.changedManifests } : {}),
       ...proofOf(asked),
       ...(asked.validate ? { validate: true as const } : {}),
-      ...(asked.writableSearchPaths
-        ? { writableSearchPaths: shownPaths }
+      ...(asked.writableEnvFacts
+        ? { writableSearchPaths: shownPaths.map((f) => f.path), writableEnvFacts: shownPaths }
         : { timestamp: true as const }),
     };
     const control = new AbortController();

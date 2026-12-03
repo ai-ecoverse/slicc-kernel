@@ -118,7 +118,6 @@ class PathPlan {
   readonly env: Record<string, string> = {};
   readonly proof: Record<string, unknown> = {};
   readonly paths = new Map<string, boolean>();
-  readonly search = new Set<string>();
   uncertain = false;
   private readonly present = new Map<string, boolean>();
 
@@ -152,7 +151,6 @@ class PathPlan {
     for (const path of paths) {
       if (!this.present.has(path)) this.present.set(path, await exists(path));
       this.paths.set(path, !separator && TEMP_DIR.test(key) && this.paths.get(path) !== false);
-      if (separator) this.search.add(path);
     }
     this.proof[key] = pathProof(entry, value, paths, this.present);
   }

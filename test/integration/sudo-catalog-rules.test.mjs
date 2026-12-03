@@ -413,8 +413,19 @@ test('a missing package-relative default stays inside the package under sudo, no
   });
   assert.deepEqual(await run('-n', 'pick'), expected);
   await kernel.writeFile(`${dir}/package.json`, manifest('${HOME}/.cache/example'));
-  assert.deepEqual(await run('-n', 'pick'), { ...expected, stdout: '/home/cone/.cache/example\n' });
+  assert.deepEqual(await run('-n', 'pick'), {
+    status: 1,
+    stdout: '',
+    stderr: 'sudo: cone is not allowed to run pick as cone\n',
+  });
   assert.equal(asked.length, 1);
+  await kernel.writeFile('/etc/sudoers.d/self', 'cone (cone) Cmnd /usr/bin/pick\n', {
+    mode: 0o440,
+  });
+  assert.deepEqual(await run('pick'), { ...expected, stdout: '/home/cone/.cache/example\n' });
+  assert.deepEqual(asked[1].writableEnvFacts, [
+    { path: '/home/cone/.cache/example', kind: 'missing', sha256: null },
+  ]);
 });
 
 async function envProbe(t, env) {
@@ -1062,7 +1073,10 @@ test('a root-held env path does not pin an upgrade but an old empty rule stops m
   assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
   await kernel.writeFile(file, manifest('opt/input'));
   await kernel.writeFile('/etc/sudoers.d/self', '');
-  await assert.rejects(kernel.sudoRun(asked[0]), { code: 'EACCES' });
+  await assert.rejects(kernel.sudoRun(asked[0]), {
+    code: 'EPERM',
+    message: 'sudo: pick changed since it was requested',
+  });
   assert.equal(asked.length, 1);
 });
 
@@ -1147,6 +1161,196 @@ test('sudo -l marks commands whose catalog env path is writable even when no com
   assert.match(await list(), /\/usr\/bin\/pick$/m);
 });
 
+async function envDecisionFixture() {
+  const fs = new OpfsFs(memoryRoot());
+  fs.trackOwners();
+  await fs.mkdir('/mutable', { owner: { uid: 0, gid: 0, mode: 0o777 } });
+  await fs.mkdir('/held', { owner: { uid: 0, gid: 0, mode: 0o755 } });
+  await fs.writeFile('/probe', 'command', { uid: 0, gid: 0, mode: 0o755 });
+  const text = fs.readFileBuffer.bind(fs);
+  const planning = Object.create(fs);
+  const stat = fs.stat.bind(fs);
+  const special = new Set();
+  planning.stat = async (at) =>
+    special.has(at)
+      ? { ...(await stat(at)), isFile: false, isDirectory: false, isFifo: true, mode: 0o010600 }
+      : stat(at);
+  planning.pread = async (at, offset, n) => {
+    assert.ok(!special.has(at), 'special files must not be read');
+    return (await text(at)).slice(offset, offset + n);
+  };
+  const asked = [];
+  let paths = [];
+  let answer = { answer: 'once', timestamp: true };
+  const account = {
+    name: 'cone',
+    uid: 1000,
+    gid: 1000,
+    groups: [1000],
+    home: '/',
+    shell: '/bin/sh',
+  };
+  const caller = {
+    cred: { ruid: 1000, euid: 1000, rgid: 1000, egid: 1000, groups: [1000] },
+    pid: 42,
+    stdin: 'none',
+    parent: { pid: 41, started: 1 },
+  };
+  const sudo = new Sudo({
+    fs,
+    planFs: () => planning,
+    users: {
+      lookup: async (name) => ([1000, 'cone'].includes(name) ? account : undefined),
+      groups: async () => [],
+    },
+    mode: 'enforce',
+    hostname: 'test',
+    env: () => ({}),
+    pnpmHome: '/pkg',
+    backing: async (_file, _cwd, reads) => {
+      reads.include(undefined, new Map(paths.map((at) => [at, false])));
+      reads.chainSha256 = 'a'.repeat(64);
+      return [];
+    },
+    approve: (req) => {
+      asked.push(req);
+      return answer;
+    },
+    warn: () => {},
+  });
+  await fs.mkdir('/etc', { owner: { uid: 0, gid: 0, mode: 0o755 } });
+  await sudo.provision();
+  const policy = (tag) =>
+    fs.writeFile(
+      '/etc/sudoers.d/probe',
+      `Defaults timestamp_type=global\n${tag}cone (cone) Cmnd /probe\n`,
+      { uid: 0, gid: 0, mode: 0o440 }
+    );
+  await policy('');
+  const request = (...args) =>
+    sudo.request(
+      caller,
+      { op: 'proc-sudo', args: ['-u', 'cone', ...args], cwd: '/' },
+      new AbortController().signal
+    );
+  return {
+    fs,
+    special,
+    sudo,
+    asked,
+    request,
+    policy,
+    setPaths: (value) => {
+      paths = value;
+    },
+    setAnswer: (value) => {
+      answer = value;
+    },
+  };
+}
+
+test('an unbindable special env path requires a new once decision even with a chain pin', async () => {
+  const { fs, special, sudo, asked, request, policy, setPaths, setAnswer } =
+    await envDecisionFixture();
+  const at = '/mutable/input';
+  await fs.writeFile(at, 'fixture');
+  special.add(at);
+  setPaths([at]);
+  await policy('NOPASSWD ');
+  assert.equal((await request('-n', '/probe')).errno, 'EPERM');
+  await policy('');
+  assert.equal((await request('-v')).done, true);
+  assert.equal((await request('-n', '/probe')).errno, 'EPERM');
+  setAnswer('always');
+  const once = await request('/probe');
+  assert.equal(once.grant.file, '/probe');
+  const req = asked.at(-1);
+  assert.equal(req.always, false);
+  assert.equal(req.timestamp, undefined);
+  assert.match(once.notice, /ran once/);
+  assert.equal((await request('-n', '/probe')).errno, 'EPERM');
+  assert.equal((await sudo.replay(req)).errno, 'EPERM');
+  for (const pin of ['', 'Sha256 none ', `ChainSha256 ${req.chainSha256} Sha256 none `]) {
+    await fs.writeFile('/etc/sudoers.d/probe', `NOPASSWD cone (cone) ${pin}Cmnd /probe\n`);
+    assert.equal((await request('-n', '/probe')).errno, 'EPERM');
+  }
+  await fs.chmod('/probe', 0o777);
+  await policy('');
+  setAnswer('once');
+  await request('/probe');
+  const [file] = asked.at(-1).userWritable;
+  await fs.writeFile(
+    '/etc/sudoers.d/probe',
+    `NOPASSWD cone (cone) Sha256 ${file.path}=${file.sha256} Cmnd /probe\n`
+  );
+  assert.equal((await request('-n', '/probe')).errno, 'EPERM');
+  special.delete(at);
+  await fs.rm(at);
+  await fs.mkdir(at);
+  await policy('');
+  await request('/probe');
+  assert.notEqual(asked.at(-1).chainSha256, req.chainSha256);
+});
+
+test('missing scalar env paths below writable ancestors and dangling user links are listed and pin absence', async () => {
+  const { fs, asked, request, policy, setPaths } = await envDecisionFixture();
+  const missing = '/mutable/sub/config';
+  const link = '/held/link';
+  const safe = '/held/absent';
+  await fs.symlink('/held/absent', link, { uid: 1000, gid: 1000, mode: 0o777 });
+  setPaths([missing, link, safe]);
+  assert.equal((await request('-v')).done, true);
+  await policy('NOPASSWD ');
+  assert.equal((await request('-n', '/probe')).errno, 'EPERM');
+  await policy('');
+  assert.equal((await request('/probe')).grant.file, '/probe');
+  const req = asked.at(-1);
+  assert.deepEqual(req.writableSearchPaths, [link, missing]);
+  assert.deepEqual(
+    req.writableEnvFacts,
+    [link, missing].map((path) => ({ path, kind: 'missing', sha256: null }))
+  );
+  assert.equal(req.timestamp, undefined);
+  assert.equal((await request('-n', '/probe')).errno, 'EPERM');
+  await fs.writeFile(
+    '/etc/sudoers.d/probe',
+    `NOPASSWD cone (cone) ChainSha256 ${req.chainSha256} Sha256 none Cmnd /probe\n`
+  );
+  assert.equal((await request('-n', '/probe')).grant.file, '/probe');
+  await fs.mkdir('/mutable/sub');
+  await fs.writeFile(missing, 'config');
+  assert.equal((await request('-n', '/probe')).errno, 'EPERM');
+  setPaths([safe]);
+  await policy('NOPASSWD ');
+  assert.equal((await request('-n', '/probe')).grant.file, '/probe');
+});
+
+test('a once request marks exactly which escaped environment paths have content hashes', async () => {
+  const { fs, special, asked, request, setPaths } = await envDecisionFixture();
+  const dir = '/mutable';
+  const file = dir + '/file\nname';
+  const pipe = dir + '/pipe';
+  await fs.writeFile(file, '');
+  await fs.writeFile(pipe, 'fixture');
+  special.add(pipe);
+  setPaths([pipe, file, dir, file]);
+  assert.equal((await request('/probe')).grant.file, '/probe');
+  const req = asked[0];
+  assert.deepEqual(req.writableEnvFacts, [
+    { path: dir, kind: 'directory', sha256: null },
+    {
+      path: '/mutable/file\\nname',
+      kind: 'file',
+      sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    },
+    { path: pipe, kind: 'special', sha256: null },
+  ]);
+  assert.deepEqual(
+    req.writableSearchPaths,
+    req.writableEnvFacts.map((f) => f.path)
+  );
+});
+
 test('sudo binds command files and catalog env paths using the same planning view', async () => {
   const view = async (fileMode, envMode) => {
     const fs = new OpfsFs(memoryRoot());
@@ -1163,8 +1367,14 @@ test('sudo binds command files and catalog env paths using the same planning vie
   assert.deepEqual(bound.hashes, {});
   assert.deepEqual(bound.routes, {});
   assert.equal(bound.writableEnvPath, true);
-  assert.deepEqual(bound.writableSearchPaths, ['/data']);
-  assert.equal(bound.hasWritableEnvFile, true);
+  assert.deepEqual(bound.writableEnvFacts, [
+    {
+      path: '/data',
+      kind: 'file',
+      sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    },
+  ]);
+  assert.equal(bound.needsEnvChain, true);
 });
 
 test('sudo -l checks env path links and their directories, not the contents of a named directory', async (t) => {
@@ -1223,10 +1433,12 @@ test('sudo -v does not cover a writable env path; creating the missing path inva
   assert.equal((await run('pick')).stdout, `${dir}/opt/input\n`);
   assert.equal(asked[1].userWritable, undefined);
   assert.match(asked[1].chainSha256, /^[a-f0-9]{64}$/);
-  assert.equal((await run('-n', 'pick')).stdout, `${dir}/opt/input\n`);
+  assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
   await kernel.writeFile(`${dir}/opt/input`, 'data');
   assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
-  assert.equal(asked.length, 2);
+  assert.equal((await run('pick')).status, 0);
+  assert.notEqual(asked[1].chainSha256, asked[2].chainSha256);
+  assert.equal(asked.length, 3);
 });
 
 test('sudo -l shares a catalog scan across rules but reports writability independently for each command', async (t) => {

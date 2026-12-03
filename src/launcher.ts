@@ -2245,7 +2245,7 @@ export class Launcher {
         (path) => fs.exists(path),
         plan.target.unset
       );
-      reads.include(undefined, defaults.paths, defaults.search);
+      reads.include(undefined, defaults.paths);
       reads.uncertainEnv ||= defaults.uncertain;
       plan.defaults = defaults.env;
       target = { ...plan.target, env: defaults.proof };
