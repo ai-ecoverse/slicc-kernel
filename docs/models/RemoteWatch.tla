@@ -49,18 +49,18 @@
 
    The fixes, each a constant. RemoteWatch.cfg and the other configurations without Broken in
    their name have them all; RemoteWatchBroken<Fix>.cfg is the model without that one, and must
-   break. Three are on main:
+   break. Four are on main:
      FixAliveFirst    join() queries only once the alive lock is granted (#912)
      FixFlushMourn    flushingAt() mourns the peer, and a mourn that finds no lock ends the
                       peer's flush (flushedAt), so a peer that closes between `flushing` and
                       `here` does not hold peered() for ever (#1556, #1557)
      FixPruneWaits    prune() ends the waits on a tab it drops (#1668)
-   and three are proposed, found with this model, and not on main yet (the Code: block below is
+     FixPruneKnown    prune() drops only tabs it knew before its query; found with this model
+   and two are proposed, found with this model, and not on main yet (the Code: block below is
    main's, so their Broken configurations are main):
      FixJoinAll       join() waits until every tab whose alive lock its query saw has said hello,
                       flushing or here, or has closed (it mourns each, and the mourn ends the
                       wait), up to JOIN_WAIT_MS, and not for the first answer only
-     FixPruneKnown    prune() drops only tabs it knew before its query
      FixAskGone       a tab declared gone is remembered: ask() to it ends at once, and holds
                       from it are ignored
    And assumptions, of which two have their Broken configuration:
@@ -117,7 +117,7 @@
      src/fs/remote.ts RemoteWatch.heldWithin 38de1e6f
      src/fs/remote.ts RemoteWatch.ask 99fabb6d
      src/fs/remote.ts RemoteWatch.acked a8f861c9
-     src/fs/remote.ts RemoteWatch.prune 637d7227
+     src/fs/remote.ts RemoteWatch.prune afcc7c7f
      src/fs/remote.ts RemoteWatch.wrote 26dce0e0
      src/fs/remote.ts RemoteWatch.acks 6d4e9f43
      src/fs/unlinked.ts UnlinkedKeeper.peerKeep 94eaa962
