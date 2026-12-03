@@ -251,11 +251,7 @@ interface DirectoryStamp {
 let lastOrder = 0;
 
 function directoryStamp(ms = Date.now()): DirectoryStamp {
-  lastOrder = Math.max(
-    lastOrder + 1,
-    ms * 1000,
-    Math.floor((performance.timeOrigin + performance.now()) * 1000)
-  );
+  lastOrder = Math.max(lastOrder + 1, ms * 1000);
   return { ms, order: lastOrder };
 }
 

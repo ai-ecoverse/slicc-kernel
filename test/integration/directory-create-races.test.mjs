@@ -8,14 +8,14 @@ import { memoryRoot } from '../../src/node/memory-root.ts';
 
 const owner = { uid: 17, gid: 23, mode: 0o710 };
 
-async function setup(t, match, shared = false) {
+async function setup(t, match, shared = false, LocalFs = OpfsFs) {
   const name = crypto.randomUUID(),
     factory = new IDBFactory();
   const meta = await openMeta(name, factory),
     visible = await openMeta(name, factory);
   const gate = gateBatch(t, meta, match);
   const root = memoryRoot();
-  const open = (m) => new OpfsFs(root, m, shared ? name : undefined, { locks: null });
+  const open = (m) => new LocalFs(root, m, shared ? name : undefined, { locks: null });
   const fs = open(meta),
     peer = open(visible);
   for (const f of [fs, peer]) f.trackOwners();
@@ -117,6 +117,53 @@ test('a suspended tab can update a directory after a fresh tab even if its perfo
   await fs.flushing.dir;
   assert.deepEqual(times(await fs.stat('/p')), [now, now]);
 });
+
+for (const delayed of [false, true]) {
+  test(`a peer’s drifting performance clock does not override later directory writes (delayed save: ${delayed})`, {
+    timeout: 10000,
+  }, async (t) => {
+    const { OpfsFs: FreshTab } = await import(`../../src/fs/opfs.ts?fresh-drift-${delayed}`);
+    const { OpfsFs: OldTab } = await import(`../../src/fs/opfs.ts?old-drift-${delayed}`);
+    let elapsed = performance.now() + 5000;
+    let now = Math.floor(performance.timeOrigin + elapsed) - 5000;
+    t.mock.method(performance, 'now', () => elapsed);
+    t.mock.method(Date, 'now', () => now);
+    const { fs, root, meta, visible, gate } = await setup(
+      t,
+      (changes) => delayed && changes.length === 1 && changes[0].path === '/p',
+      false,
+      OldTab
+    );
+    const fresh = new FreshTab(root, visible, undefined, { locks: null });
+    await fs.writeFile('/p/a', 'old');
+    if (delayed) await gate.entered;
+    else await fs.flushing.dir;
+    try {
+      elapsed -= 5000;
+      now += 2;
+      await fresh.writeFile('/p/b', 'new');
+      await fresh.flushing.dir;
+      const made = times(await fresh.stat('/p'));
+      now++;
+      await fresh.chmod('/p', 0o711);
+      const changed = times(await fresh.stat('/p'));
+      now++;
+      await fresh.utimes('/p', new Date(37), new Date(19));
+      assert.deepEqual(
+        [made, changed],
+        [
+          [now - 2, now - 2],
+          [now - 2, now - 1],
+        ]
+      );
+    } finally {
+      gate.resume();
+    }
+    await fs.flushing.dir;
+    meta.forgetTrees(['/p']);
+    assert.deepEqual(times(await fs.stat('/p')), [19, now]);
+  });
+}
 
 for (const op of ['chmod', 'chown']) {
   test(`a delayed directory mtime survives a later ${op} without replacing its ctime`, async (t) => {
