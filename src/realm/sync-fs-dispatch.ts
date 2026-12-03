@@ -316,7 +316,11 @@ async function run(
     }
     case 'lstat': {
       const gen = entry.replacements?.generation();
-      const st = statJson(await shownAs(entry, path, await fs.lstat(path)));
+      const found =
+        req.freshParent && fs.linkEntryStat
+          ? await fs.linkEntryStat(path, false)
+          : await fs.lstat(path);
+      const st = statJson(await shownAs(entry, path, found));
       return json(gen === undefined ? st : { ...st, gen });
     }
     case 'readdir':

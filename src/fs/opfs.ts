@@ -3384,7 +3384,7 @@ export class OpfsFs implements KernelFs {
     if (source.handle?.kind !== 'file') throw fsError('EINVAL', `${from}: not a regular file`);
     const [entry] = await this.meta.get([source.path]);
     if (entry?.fifo || entry?.socket) throw fsError('EINVAL', `${from}: not a regular file`);
-    const parent = await this.locate(parentOf(to), true);
+    const parent = await this.exactly(() => this.locate(parentOf(to), true));
     if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', to);
     const destination = resolvePath(parent.path, baseOf(to));
     if (destination === source.path) throw fsError('EINVAL', `${from}: copied onto itself`);

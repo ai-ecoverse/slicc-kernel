@@ -224,6 +224,12 @@ function errnoError(code: string, path: string, direct?: true): Error & { code: 
   return direct ? Object.assign(err, { direct }) : err;
 }
 
+function statReply(value: unknown, path: string) {
+  const st = parseSyncFsStat(value);
+  if (!st) throw errnoError('EIO', path);
+  return st;
+}
+
 function holdSeen(seen: { gen?: number; nofollow?: boolean; ino?: number }) {
   return { gen: seen.gen, ino: seen.ino, ...(seen.nofollow ? { nofollow: true } : {}) };
 }
@@ -379,21 +385,13 @@ export function createSyncFsSabBridge(
     ...directoryViews(transport, opts, () => bridge),
     pinned: (handle) => io({ handle }),
     kept: (handle) => json({ op: 'kept', path: '/', handle }, '/') === true,
-    keptStat: (handle) => {
-      const s = parseSyncFsStat(json({ op: 'stat', path: '/', handle }, '/'));
-      if (!s) throw errnoError('EIO', '/');
-      return s;
-    },
-    stat: (path) => {
-      const s = parseSyncFsStat(json({ op: 'stat', path, ...direct }, path));
-      if (!s) throw errnoError('EIO', path);
-      return s;
-    },
-    lstat: (path) => {
-      const s = parseSyncFsStat(json({ op: 'lstat', path, ...direct }, path));
-      if (!s) throw errnoError('EIO', path);
-      return s;
-    },
+    keptStat: (handle) => statReply(json({ op: 'stat', path: '/', handle }, '/'), '/'),
+    stat: (path) => statReply(json({ op: 'stat', path, ...direct }, path), path),
+    lstat: (path, freshParent) =>
+      statReply(
+        json({ op: 'lstat', path, ...direct, ...(freshParent && { freshParent }) }, path),
+        path
+      ),
     readdir: (path) => {
       const list = json({ op: 'readdir', path }, path);
       if (!Array.isArray(list) || !list.every((s) => typeof s === 'string')) {

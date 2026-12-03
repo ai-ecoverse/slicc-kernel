@@ -80,6 +80,7 @@ export interface SyncFsRequest {
   now?: boolean;
   nofollow?: boolean;
   direct?: boolean;
+  freshParent?: true;
   opening?: boolean;
   devs?: true;
 }
@@ -176,7 +177,7 @@ export interface SyncFsPosixBridge {
   readFile(path: string): Uint8Array;
   writeFile(path: string, bytes: Uint8Array, open?: boolean): void;
   stat(path: string): SyncFsBridgeStat;
-  lstat(path: string): SyncFsBridgeStat;
+  lstat(path: string, freshParent?: true): SyncFsBridgeStat;
   readdir(path: string): string[];
   exists(path: string): boolean;
   mkdir(path: string, mode?: number): void;

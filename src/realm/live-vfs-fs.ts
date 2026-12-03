@@ -186,6 +186,7 @@ export interface LiveFsApi {
   sliccSearch?: 'access' | 'eaccess' | undefined;
   sliccSearchedPath?(path: string, opts: { parent?: boolean; follow?: boolean }): LiveFsNode;
   sliccRenameDirectory?: boolean | undefined;
+  sliccFreshParent?: true | undefined;
   sliccOpenFifo?(stream: LiveFsStream, path: string): void;
 
   nameTable?: (LiveFsNode | null)[] | null;
@@ -980,7 +981,8 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       const listed = parent.live.listed?.get(name);
       parent.live.listed?.delete(name);
       const asked = listed ? listing(parent.live) : asking(bridgeOf(parent));
-      const st = listed ?? call(() => bridgeOf(parent).lstat(childPath(parent, name)));
+      const st =
+        listed ?? call(() => bridgeOf(parent).lstat(childPath(parent, name), Fs.sliccFreshParent));
       return answeredAt(makeNode(parent, name, st), asked);
     },
     mknod(parent, name, mode) {
@@ -1549,14 +1551,12 @@ export function liveRoot(Fs: LiveMountFsApi, bridge: SyncFsPosixBridge): void {
 }
 
 function crosses(Fs: LiveMountFsApi, from: string, to: string): boolean {
-  const parentOf = (path: string) =>
-    Fs.lookupPath?.(path, { parent: true }).node as LiveFsNode | undefined;
+  if (!Fs.lookupPath) return false;
   const name = from.replace(/\/+$/, '').split('/').pop() ?? '';
   try {
-    const fromDir = parentOf(from);
-    const node = fromDir && Fs.lookupNode?.(fromDir, name);
-    const dir = parentOf(to);
-    return !!node && !!dir && !!node.live !== !!dir.live;
+    const fromDir = Fs.lookupPath(from, { parent: true }).node as LiveFsNode;
+    const node = Fs.lookupNode?.(fromDir, name);
+    return !!node && !!node.live !== !!destinationParent(Fs, to).live;
   } catch {
     return false;
   }
@@ -1759,6 +1759,22 @@ function oncePastStaleParent<T>(
   }
 }
 
+function destinationParent(Fs: LiveFsApi, to: string): LiveFsNode {
+  const lookup = () => Fs.lookupPath!(to, { parent: true }).node as LiveFsNode;
+  try {
+    return lookup();
+  } catch (err) {
+    if ((err as { errno?: number }).errno !== wasiErrno('ENOENT')) throw err;
+    const was = Fs.sliccFreshParent;
+    Fs.sliccFreshParent = true;
+    try {
+      return lookup();
+    } finally {
+      Fs.sliccFreshParent = was;
+    }
+  }
+}
+
 function guardCreateParents(Fs: LiveMountFsApi, bridge: SyncFsPosixBridge): void {
   if (Fs.sliccCreateParent) return;
   Fs.sliccCreateParent = true;
@@ -1920,7 +1936,7 @@ export function linkLive(
     Fs.lookupPath(target, { follow: false });
     throw new Fs.ErrnoError(wasiErrno('EEXIST'));
   }
-  const parent = Fs.lookupPath(to, { parent: true }).node as LiveFsNode;
+  const parent = destinationParent(Fs, to);
   if (overName(name)) throw new Fs.ErrnoError(wasiErrno('ENAMETOOLONG'));
   if (!source.live || !parent.live) {
     if (!source.live && !parent.live) return false;
