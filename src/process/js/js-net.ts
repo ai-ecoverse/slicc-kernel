@@ -201,7 +201,7 @@ function serveRequest(tls: JsTlsOptions) {
   return {
     ...(own ? { cert: own } : {}),
     ...(tls.select ? { select: true } : {}),
-    ...(tls.ca !== undefined ? { ca: caList(tls.ca) } : {}),
+    ...(tls.ca ? { ca: caList(tls.ca) } : {}),
     ...(tls.requestCert ? { requestCert: true } : {}),
     ...(tls.rejectUnauthorized === false ? { rejectUnauthorized: false } : {}),
     ...(tls.alpn ? { alpn: [...tls.alpn] } : {}),
