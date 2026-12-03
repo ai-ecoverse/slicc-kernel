@@ -9,7 +9,7 @@ import {
   samePhase,
 } from './legacy-partial.ts';
 import { longParent, overName, overPath } from './limits.ts';
-import { linkNamespace } from './link-namespace.ts';
+import { type LinkNamespace, namespaceFor } from './link-namespace.ts';
 import {
   MemoryMeta,
   type MetaEntry,
@@ -561,6 +561,7 @@ export class OpfsFs implements KernelFs {
     this.privateRename = channel === undefined ? new PrivateRename() : undefined;
     this.meta = sidecar(meta);
     this.createGate = gateFor(meta);
+    this.linkNamespace = namespaceFor(meta);
     this.ranged = options.ranged === true;
     this.locks = options.locks === undefined ? lockManager() : (options.locks ?? undefined);
     this.lockPrefix = `slicc-excl:${channel ?? ''}:`;
@@ -571,7 +572,12 @@ export class OpfsFs implements KernelFs {
     this.remote =
       channel === undefined
         ? undefined
-        : new RemoteWatch(`${channel}:watch`, { locks: this.locks ?? null });
+        : new RemoteWatch(`${channel}:watch`, {
+            locks: this.locks ?? null,
+            ...(!this.hasDirectoryIds() && {
+              links: { namespace: this.linkNamespace, prefix: this.lockPrefix },
+            }),
+          });
     if (this.remote) {
       this.remote.quiet = () => {
         const pending = [...this.inFlight];
@@ -970,23 +976,31 @@ export class OpfsFs implements KernelFs {
   private async locked<T>(
     physicalPath: string,
     op: (shared: boolean) => Promise<T>,
-    parent: FileSystemDirectoryHandle
+    parent?: FileSystemDirectoryHandle,
+    named = false
   ): Promise<T> {
     const native = (
-      parent as FileSystemDirectoryHandle & { directoryIdAt?(path: string): string | undefined }
-    ).directoryIdAt;
-    const id = canClaimChild(parent)
-      ? native
-        ? native.call(parent, '/')
-        : await cleanupId(parent)
-      : undefined;
+      parent as
+        | (FileSystemDirectoryHandle & { directoryIdAt?(path: string): string | undefined })
+        | undefined
+    )?.directoryIdAt;
+    const id =
+      parent && canClaimChild(parent)
+        ? native
+          ? native.call(parent, '/')
+          : await cleanupId(parent)
+        : undefined;
     const key = this.lockPrefix + physicalPath;
     const childKey =
       id !== undefined ? this.lockPrefix + JSON.stringify([id, baseOf(physicalPath)]) : undefined;
     return this.createGate.run(childKey ?? key, async () => {
       const locks = this.locks;
       if (!locks) return op(this.shared());
-      if (this.remote && !(this.creationJoined ? this.shared() : await this.remote.peered()))
+      if (
+        !named &&
+        this.remote &&
+        !(this.creationJoined ? this.shared() : await this.remote.peered())
+      )
         return this.alone(() => op(false));
       let result!: T;
       const run = async () => {
@@ -2291,6 +2305,7 @@ export class OpfsFs implements KernelFs {
   }
 
   private readonly inLinkMutation = false;
+  private readonly linkNamespace: LinkNamespace;
 
   private dirIdentity(dir: FileSystemDirectoryHandle, path: string) {
     const native = dir as FileSystemDirectoryHandle & {
@@ -2307,20 +2322,24 @@ export class OpfsFs implements KernelFs {
   }
 
   private async linkScope<T>(
-    paths: string[],
-    link: boolean,
+    path: string,
+    checked: boolean,
     peered: boolean,
     run: () => Promise<T>
   ): Promise<T> {
-    if (link && peered && !this.locks && paths.some((p) => p !== '/'))
-      throw fsError('EBUSY', paths[0] ?? '/');
-    return linkNamespace(
-      this.createGate,
-      this.rootName ?? '',
-      paths,
-      link,
-      peered ? this.locks : undefined,
-      run
+    const parent = parentOf(path);
+    if (parent === '/') return run();
+    const remote = this.remote;
+    if (checked && peered && !this.locks) throw fsError('EBUSY', parent);
+    return this.linkNamespace.publish(parent, checked, () =>
+      remote?.reservations
+        ? remote.reservations.publish(
+            path,
+            checked,
+            (lock, held) => remote.reserveLink(lock, held),
+            run
+          )
+        : run()
     );
   }
 
@@ -2329,10 +2348,54 @@ export class OpfsFs implements KernelFs {
     run: (fs: OpfsFs) => Promise<T>
   ): Promise<T> {
     if (this.inLinkMutation || this.hasDirectoryIds()) return run(this);
-    const peered = this.shared();
-    const change = () =>
-      this.linkScope(paths, false, peered, () => run(view(this, { inLinkMutation: true })));
-    return this.remote && !peered ? this.alone(change) : change();
+    if (this.remote?.linkStart !== undefined) await this.remote.linkStart;
+    return this.linkNamespace.change(paths, () => run(view(this, { inLinkMutation: true })));
+  }
+
+  private async portableLink(
+    path: string,
+    ref: object | undefined,
+    create: (
+      dir: FileSystemDirectoryHandle,
+      name: string,
+      physical: string,
+      checked: boolean
+    ) => Promise<void>
+  ) {
+    let physical = normalizePath(path);
+    for (let n = 0; n <= MAX_LINKS; n++) {
+      const at = parentOf(physical),
+        name = baseOf(physical);
+      const held = ref && this.directoryRefs.get(ref);
+      if (ref && (!held || held.path !== at)) throw fsError('ESTALE', path);
+      const lockParent =
+        held?.handle ??
+        (canClaimChild(this.root)
+          ? (await this.exactly(() => this.locate(at, true))).handle
+          : undefined);
+      const next = await this.locked(
+        physical,
+        (peered) =>
+          this.linkScope(physical, ref !== undefined, peered, async () => {
+            const parent = held ?? (await this.exactly(() => this.locate(at, true)));
+            if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', path);
+            if (parent.path !== at) return resolvePath(parent.path, name);
+            if (held && at !== '/') {
+              const parts = await this.io(this.root.resolve(held.handle)).catch(() => null);
+              if (!parts || '/' + parts.join('/') !== at) throw fsError('ESTALE', path);
+            }
+            await this.checkCreation(parent.handle, name, physical, path, false);
+            this.forget(physical);
+            await create(parent.handle, name, physical, false);
+            return undefined;
+          }),
+        lockParent?.kind === 'directory' ? lockParent : undefined,
+        at !== '/'
+      );
+      if (next === undefined) return;
+      physical = next;
+    }
+    throw fsError('ELOOP', path);
   }
 
   private async createInParent(
@@ -2347,6 +2410,7 @@ export class OpfsFs implements KernelFs {
     physicalChild = true
   ): Promise<void> {
     if (normalizePath(path) === '/') throw fsError('EEXIST', path);
+    if (!physicalChild && !this.hasDirectoryIds()) return this.portableLink(path, ref, create);
     const at = parentOf(path);
     const parent = ref
       ? this.directoryRefs.get(ref)
@@ -2358,7 +2422,7 @@ export class OpfsFs implements KernelFs {
     const physical = resolvePath(parent.path, name);
     const run = async () => {
       const checkedClaim = physicalChild && ref !== undefined && canClaimChild(dir);
-      if (!checkedClaim && (ref || (!physicalChild && !this.hasDirectoryIds()))) {
+      if (ref && physicalChild && !checkedClaim) {
         const where = await this.io(this.root.resolve(dir)).catch(() => null);
         if (!where || `/${where.join('/')}` !== parent.path) throw fsError('ESTALE', path);
       }
@@ -2366,13 +2430,7 @@ export class OpfsFs implements KernelFs {
       this.forget(physical);
       await create(dir, name, physical, checkedClaim);
     };
-    await this.locked(
-      physical,
-      !physicalChild && !this.hasDirectoryIds()
-        ? (peered) => this.linkScope([parent.path], true, peered, run)
-        : run,
-      dir
-    );
+    await this.locked(physical, run, dir);
   }
 
   private async checkCreation(
@@ -4352,7 +4410,7 @@ export class OpfsFs implements KernelFs {
         await this.entering(at, () =>
           this.meta.update(at, (entry) => {
             if (native && (id === undefined || this.dirIdentity(this.root, parent) !== id)) {
-              refused = 'ESTALE';
+              refused = into ? 'ESTALE' : 'ENOENT';
               return entry;
             }
             if (entry?.link !== undefined) {

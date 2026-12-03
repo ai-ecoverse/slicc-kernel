@@ -1,3 +1,5 @@
+import type { LinkNamespace } from './link-namespace.ts';
+import { LinkReservations } from './link-reservations.ts';
 import type { HeardChange } from './types.ts';
 
 export interface RemoteChange extends HeardChange {
@@ -33,6 +35,9 @@ interface WatchMessage {
   keeps?: true;
   under?: string;
   heldDirs?: string[];
+  reserveLink?: { lock: string; id: string };
+  releaseLink?: string;
+  refused?: true;
   renaming?: PeerRename;
   renamed?: string;
   flushing?: string;
@@ -94,7 +99,13 @@ export class RemoteWatch {
   instance: string | undefined;
   keeps: KeepHandlers | undefined;
   private readonly listeners = new Set<RemoteListener>();
-  private readonly waiting = new Map<number, { left: Set<string>; done: () => void }>();
+  private readonly waiting = new Map<
+    number,
+    { left: Set<string>; done: () => void; refused?: () => void }
+  >();
+  readonly reservations: LinkReservations | undefined;
+  private readonly startLinks = Promise.withResolvers<void>();
+  linkStart: Promise<void> | undefined;
   private readonly locks: LockManagerLike | undefined;
   private mine: readonly string[] = [];
   private seq = 0;
@@ -121,9 +132,20 @@ export class RemoteWatch {
     this.crowd?.(now);
   }
 
-  constructor(name: string, options: { locks?: LockManagerLike | null } = {}) {
+  constructor(
+    name: string,
+    options: {
+      locks?: LockManagerLike | null;
+      links?: { namespace: LinkNamespace; prefix: string };
+    } = {}
+  ) {
     this.name = name;
     this.locks = options.locks === undefined ? lockManager() : (options.locks ?? undefined);
+    this.reservations =
+      this.locks && options.links
+        ? new LinkReservations(options.links.prefix, options.links.namespace, this.locks)
+        : undefined;
+    if (this.reservations) this.linkStart = this.startLinks.promise;
     this.channel = new BroadcastChannel(name);
     this.channel.onmessage = ({ data }) => this.receive(data as WatchMessage);
     (this.channel as BroadcastChannel & { unref?: () => void }).unref?.();
@@ -148,6 +170,11 @@ export class RemoteWatch {
     const prefix = `${this.name}:`;
     const mine = this.lockOf(this.tab);
     const held = ((await this.locks.query()).held ?? []).map((lock) => lock.name ?? '');
+    if (this.reservations) {
+      for (const name of held) this.reservations.receive(name);
+      this.startLinks.resolve();
+      this.linkStart = undefined;
+    }
     if (!held.some((name) => name.startsWith(prefix) && name !== mine) || this.peers.size > 0)
       return;
     await new Promise<void>((resolve) => {
@@ -218,6 +245,7 @@ export class RemoteWatch {
     if (sender !== undefined && data.renames) this.ackers.add(sender);
     const keeper = data.hello ?? data.here;
     if (keeper !== undefined && data.keeps) this.holders.add(keeper);
+    if (this.linkMessage(data)) return;
     if (data.hello !== undefined) this.greeted(data.hello);
     if (data.renaming !== undefined && data.tab !== undefined) this.heard(data);
     if (data.renamed !== undefined) this.renamed?.(data.renamed);
@@ -229,12 +257,39 @@ export class RemoteWatch {
     }
     if (data.tab !== undefined && data.paths !== undefined) this.announced(data);
     this.holdsHeard(data);
-    if (data.ack !== undefined && data.to === this.tab && data.from !== undefined) {
-      if (data.instance !== undefined) this.instances.set(data.from, data.instance);
-      this.heardDirectories(data.ack, data.heldDirs);
-      this.acked(data.ack, data.from);
-    }
+    this.answer(data);
     if (data.changed !== undefined) this.emit({ paths: data.changed, trees: [], content: true });
+  }
+
+  private answer(data: WatchMessage): void {
+    if (data.ack === undefined || data.to !== this.tab || data.from === undefined) return;
+    if (data.instance !== undefined) this.instances.set(data.from, data.instance);
+    this.heardDirectories(data.ack, data.heldDirs);
+    if (data.refused) this.waiting.get(data.ack)?.refused?.();
+    else this.acked(data.ack, data.from);
+  }
+
+  private linkMessage(data: WatchMessage): boolean {
+    const from = data.tab;
+    if (!from) return false;
+    if (typeof data.releaseLink === 'string') {
+      this.reservations?.release(from + ':' + data.releaseLink);
+      return true;
+    }
+    if (data.to !== this.tab || !data.reserveLink) return false;
+    if (!this.peers.has(from)) this.arrived(from);
+    const { lock, id } = data.reserveLink;
+    const ok =
+      typeof lock === 'string' &&
+      typeof id === 'string' &&
+      this.reservations?.receive(lock, from + ':' + id);
+    this.channel.postMessage({
+      ack: data.seq,
+      to: from,
+      from: this.tab,
+      ...(!ok && { refused: true }),
+    });
+    return true;
   }
 
   private arrived(peer: string): void {
@@ -261,6 +316,7 @@ export class RemoteWatch {
       this.others.delete(peer);
       if (this.peerHolds.delete(peer)) this.holdsChanged?.();
       this.keeps?.left(peer);
+      this.reservations?.left(peer);
       this.peers.delete(peer);
       this.ackers.delete(peer);
       this.holders.delete(peer);
@@ -442,7 +498,37 @@ export class RemoteWatch {
     return out;
   }
 
-  ask(to: string, body: Pick<WatchMessage, 'keeping' | 'kept'>, cap: number): Promise<boolean> {
+  async reserveLink(
+    lock: string,
+    held: readonly { name?: string }[]
+  ): Promise<(() => void) | undefined> {
+    const prefix = this.lockOf('');
+    const peers = held.flatMap(({ name }) => {
+      if (!name?.startsWith(prefix)) return [];
+      const tab = name.slice(prefix.length);
+      return tab !== this.tab && /^[a-f0-9-]{36}$/i.test(tab) ? [tab] : [];
+    });
+    if (!peers.length) return () => {};
+    const id = crypto.randomUUID();
+    const release = () => this.channel.postMessage({ tab: this.tab, releaseLink: id });
+    let reserved = false;
+    try {
+      reserved = (
+        await Promise.all(
+          peers.map((p) => this.ask(p, { reserveLink: { lock, id } }, RENAME_ACK_MAX_MS))
+        )
+      ).every((ok) => ok);
+      return reserved ? release : undefined;
+    } finally {
+      if (!reserved) release();
+    }
+  }
+
+  ask(
+    to: string,
+    body: Pick<WatchMessage, 'keeping' | 'kept' | 'reserveLink'>,
+    cap: number
+  ): Promise<boolean> {
     const seq = ++this.seq;
     this.channel.postMessage({ tab: this.tab, to, seq, ...body });
     return new Promise<boolean>((resolve) => {
@@ -454,7 +540,7 @@ export class RemoteWatch {
       const left = new Set([to]);
       const timer = setTimeout(done, cap);
       (timer as { unref?: () => void }).unref?.();
-      this.waiting.set(seq, { left, done });
+      this.waiting.set(seq, { left, done, refused: done });
     });
   }
 
@@ -499,6 +585,7 @@ export class RemoteWatch {
         this.others.delete(tab);
         if (this.peerHolds.delete(tab)) this.holdsChanged?.();
         this.keeps?.left(tab);
+        this.reservations?.left(tab);
         this.ackers.delete(tab);
         this.holders.delete(tab);
         for (const wait of [...this.waiting.values()]) {
