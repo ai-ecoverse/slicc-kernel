@@ -257,8 +257,7 @@ export class AsyncRangedFile {
   private async fetch(runs: Array<[number, number]>): Promise<void> {
     for (const [start, n] of runs) {
       if (!this.io) return;
-      const bytes = await this.io.pread(this.path, start, n, this.version);
-      if (this.io) this.pages.fill(start, bytes);
+      this.pages.fill(start, await this.io.pread(this.path, start, n, this.version));
     }
   }
 

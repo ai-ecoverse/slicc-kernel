@@ -276,8 +276,7 @@ export class VfsNode {
     while (!this.data) {
       const at = this.path;
       try {
-        const data = await this.fs.readFileBuffer(at);
-        if (!this.orphaned) this.data = data;
+        this.data = await this.fs.readFileBuffer(at);
       } catch (err) {
         if (!isMissing(err)) throw err;
         while (this.moving.size > 0) await Promise.all(this.moving);
@@ -286,7 +285,7 @@ export class VfsNode {
         this.data = new Uint8Array(0);
         this.missing = true;
       }
-      this.length = this.data?.length ?? 0;
+      this.length = this.data.length;
     }
     return this.data;
   }
@@ -932,11 +931,12 @@ export class VfsNodes implements UnlinkHolder {
     for (const [p, node] of this.byPath) if (within(p, path)) await node.serial(() => node.flush());
   }
 
-  async unlinking(path: string): Promise<void> {
+  async unlinking(path: string, removingBacking = false): Promise<void> {
+    const keep = removingBacking || !this.keepsOnDisk;
     for (const [held, node] of [...this.byPath]) {
       if (!within(held, path)) continue;
       await node.serial(async () => {
-        await Promise.all([this.keepsOnDisk || node.keep(), node.limit(), node.retainMetadata()]);
+        await Promise.all([keep && node.keep(), node.limit(), node.retainMetadata()]);
       });
     }
   }
@@ -1135,7 +1135,7 @@ export function keepingOpen(
     const a = await nodes.entryKey(fs.resolvePath('/', from));
     const b = await nodes.entryKey(fs.resolvePath('/', to));
     return nodes.onEntry(b, async () => {
-      await nodes.unlinking(b);
+      await nodes.unlinking(b, true);
       if (check) await check(fs);
       await fs.rename(from, to);
       nodes.renamed(a, b);
@@ -1158,7 +1158,7 @@ export function keepingOpen(
     },
     async rm(path, options) {
       const at = await nodes.entryKey(fs.resolvePath('/', path));
-      await nodes.unlinking(at);
+      await nodes.unlinking(at, true);
       await fs.rm(path, options);
       nodes.unlinked(at);
     },

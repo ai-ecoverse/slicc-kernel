@@ -4,6 +4,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { VfsNodes } from '../../src/kernel/vfs-file.ts';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 
@@ -18,6 +19,70 @@ async function install(kernel, name) {
     );
   }
 }
+
+for (const ranged of [false, true]) {
+  test(`an outstanding ${ranged ? 'ranged' : 'whole-file'} read retains the old inode's bytes after detachment`, async () => {
+    const old = new TextEncoder().encode('old version');
+    const next = new TextEncoder().encode('replacement');
+    const path = '/dir/file';
+    const started = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    let data = old;
+    let inode = 1;
+    let reads = 0;
+    const read = async () => {
+      const captured = data.slice();
+      reads++;
+      started.resolve();
+      await resume.promise;
+      return captured;
+    };
+    const nodes = new VfsNodes({
+      stat: async () => ({ ino: inode, size: data.length, ranged }),
+      pread: read,
+      readFileBuffer: read,
+      pwrite: async () => assert.fail('write to the replaced name'),
+      truncate: async () => assert.fail('truncate of the replaced name'),
+      writeFile: async () => assert.fail('write to the replaced name'),
+    });
+    const held = nodes.open(path, undefined, false, undefined, inode);
+    const reading = held.pread(old.length, 0);
+    await started.promise;
+    data = next;
+    const replacement = nodes.open(path, undefined, false, undefined, ++inode);
+    resume.resolve();
+    assert.deepEqual(await reading, old);
+    assert.deepEqual(await held.pread(next.length, 0), old);
+    assert.equal(reads, 1);
+    assert.deepEqual(await replacement.pread(next.length, 0), next);
+    assert.equal(reads, 2);
+  });
+}
+
+test('a late-opened node keeps a complete version through a managed directory replacement', async () => {
+  const path = '/dir/file';
+  const old = Uint8Array.of(97, 98, 99);
+  let current = old;
+  let reads = 0;
+  const nodes = new VfsNodes({
+    stat: async () => ({ ino: 1, ranged: false, size: current.length }),
+    readFileBuffer: async () => {
+      reads++;
+      return current.slice();
+    },
+    writeFile: async () => assert.fail('write through a removed name'),
+  });
+  nodes.keepsOnDisk = true;
+  const held = nodes.open(path, undefined, false, undefined, 1);
+  await nodes.unlinking('/dir');
+  assert.equal(reads, 0);
+  await nodes.unlinking('/dir', true);
+  assert.equal(reads, 1);
+  current = Uint8Array.of(100, 101, 102, 103);
+  nodes.unlinked('/dir');
+  assert.deepEqual(await held.pread(8, 0), old);
+  assert.deepEqual(await nodes.open(path, undefined, false, undefined, 2).pread(8, 0), current);
+});
 
 const ROUNDS = 600;
 const READERS = 8;
