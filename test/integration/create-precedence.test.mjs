@@ -540,10 +540,16 @@ test('under the sudo links policy FIFO and exclusive creates leave a dangling en
 test('legacy driver mkdir is allowed in private directory trees but not across another writer', async (t) => {
   const { kernel, js, as } = await setup(t);
   const uid = Number((await as('bob', ['id', '-u'])).trim());
+  const alice = Number((await as('alice', ['id', '-g'])).trim());
+  const shared = 42000;
+  await kernel.groups.add('shared2286', { gid: shared });
+  await kernel.groups.addMember('shared2286', 'alice');
   const nodes = new Map([
     ['/', 0o755],
     ['/private', 0o755],
     ['/group', 0o775],
+    ['/primary', 0o775],
+    ['/supplementary', 0o775],
     ['/shared', 0o777],
     ['/shared/private', 0o700],
     ['/foreign', 0o755],
@@ -558,7 +564,7 @@ test('legacy driver mkdir is allowed in private directory trees but not across a
         size: 0,
         mtime: 0,
         uid: p === '/foreign' ? uid + 1 : uid,
-        gid: uid,
+        gid: p === '/primary' ? alice : p === '/supplementary' ? shared : uid,
         mode: nodes.get(p),
       };
     },
@@ -577,14 +583,16 @@ test('legacy driver mkdir is allowed in private directory trees but not across a
   for (const [user, rel, want] of [
     ['bob', '/private/a/b', 'ok'],
     ['root', '/foreign/new', 'EACCES'],
-    ['bob', '/group/new', 'EACCES'],
+    ['bob', '/group/new', 'ok'],
+    ['bob', '/primary/new', 'EACCES'],
+    ['bob', '/supplementary/new', 'EACCES'],
     ['bob', '/shared/private/new', 'EACCES'],
     ['bob', '/shared/private', 'ok'],
   ]) {
     const path = target + rel;
     assert.equal(await js(user, ['mkdir-p'], path), rows(['mkdir-p'], [path], want));
   }
-  assert.deepEqual(calls, ['/private/a', '/private/a/b']);
+  assert.deepEqual(calls, ['/private/a', '/private/a/b', '/group/new']);
 });
 
 test('report-mode path checks emit one denial per guest operation (#2286)', async (t) => {

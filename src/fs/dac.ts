@@ -21,6 +21,7 @@ import {
   type FsStat,
   fsError,
   type KernelFs,
+  type MkdirGuard,
   type NewOwner,
   normalizePath,
   type Perm,
@@ -54,6 +55,7 @@ export class Dac {
   private readonly log: (line: string) => void;
   private readonly seen = new Set<string>();
   private suppressed = false;
+  otherGroups?: (uid: number) => Promise<ReadonlySet<number>>;
   tagOf: (pid: number) => string | undefined = () => undefined;
   fenced: (pid: number, path: string) => boolean = () => false;
 
@@ -352,11 +354,25 @@ async function directoryExists(g: Guard, path: string, leaf: boolean): Promise<b
   return true;
 }
 
+function mkdirGuard({ dac, cred }: Guard): MkdirGuard | 'report' {
+  if (!dac.enforcing) return 'report';
+  let others: Promise<ReadonlySet<number>> | undefined;
+  return {
+    cred,
+    privateGroup: async (gid) => {
+      if (!dac.otherGroups) return false;
+      others ??= dac.otherGroups(cred.euid);
+      return !(await others).has(gid);
+    },
+  };
+}
+
 async function makeDirectory(
   g: Guard,
   fs: KernelFs,
   path: string,
   leaf: boolean,
+  checkedAs: MkdirGuard | 'report',
   owner?: NewOwner
 ): Promise<void> {
   const dir = await need(g, 'mkdir', parentOf(path), X_OK, DIR);
@@ -371,7 +387,7 @@ async function makeDirectory(
   const mode = owner && !leaf ? { ...owner, mode: owner.parents } : owner;
   await fs.mkdir(entryIn(dir, path), {
     parent: ref,
-    checkedAs: g.dac.enforcing ? g.cred : 'report',
+    checkedAs,
     ...(mode && { owner: mode }),
   });
 }
@@ -383,13 +399,14 @@ export async function mkdirParents(
   owner?: NewOwner
 ): Promise<void> {
   if (await directoryExists(g, path, true)) return;
+  const checkedAs = mkdirGuard(g);
   const start = g.start && (path === g.start || path.startsWith(g.start + '/')) ? g.start : '/';
   for (const at of chain(path)) {
     if (at === start || (start !== '/' && !at.startsWith(start + '/'))) continue;
     const leaf = at === path;
     if (!leaf && (await directoryExists(g, at, false))) continue;
     try {
-      await makeDirectory(g, fs, at, leaf, owner);
+      await makeDirectory(g, fs, at, leaf, checkedAs, owner);
     } catch (err) {
       if ((err as { code?: string }).code !== 'EEXIST') throw err;
       if (!(await directoryExists(g, at, leaf))) throw fsError('ENOENT', at);

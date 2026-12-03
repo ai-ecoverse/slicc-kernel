@@ -35,6 +35,7 @@ for (const users of ['enforce', 'report'])
     t.after(() => rm(dir, { recursive: true, force: true }));
     const proxy = await hostfsProxy({ folders: { project: dir } });
     t.after(() => proxy.close());
+    await chmod(dir, 0o775);
     await mkdir(join(dir, 'shared'));
     await chmod(join(dir, 'shared'), 0o777);
     const { kernel, make } = await guest(t, {

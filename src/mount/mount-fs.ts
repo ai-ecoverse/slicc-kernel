@@ -11,6 +11,7 @@ import {
   type KernelFs,
   type LinkSource,
   lutimesOf,
+  type MkdirGuard,
   type MkdirOptions,
   mayLink,
   type NewOwner,
@@ -1720,7 +1721,7 @@ class MountFs implements KernelFs {
   private async privateMkdirParent(
     { mount, rel }: Located,
     id: DriverAttr['ino'] | string,
-    caller: Exclude<MkdirOptions['checkedAs'], undefined | 'report'>
+    caller: MkdirGuard
   ): Promise<void> {
     const parent = parentOf(rel);
     for (const at of chain(parent)) {
@@ -1735,9 +1736,10 @@ class MountFs implements KernelFs {
       if (st.readonly && at === parent) throw errnoError('EROFS', path);
       const perm = permOf(st);
       if (
-        (perm.uid !== 0 && perm.uid !== caller.euid) ||
-        st.mode & 0o022 ||
-        !permits(caller, perm, at === parent ? W_OK | X_OK : X_OK)
+        (perm.uid !== 0 && perm.uid !== caller.cred.euid) ||
+        st.mode & 0o002 ||
+        (st.mode & 0o020 && !(await caller.privateGroup(perm.gid))) ||
+        !permits(caller.cred, perm, at === parent ? W_OK | X_OK : X_OK)
       )
         throw errnoError('EACCES', path);
     }

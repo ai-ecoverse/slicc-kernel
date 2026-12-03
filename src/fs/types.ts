@@ -13,11 +13,16 @@ export interface HeardChange {
 
 export const directoryRef = Symbol('directoryRef');
 
+export interface MkdirGuard {
+  cred: Readonly<Cred>;
+  privateGroup(gid: number): Promise<boolean>;
+}
+
 export interface MkdirOptions {
   recursive?: boolean;
   owner?: NewOwner;
   parent?: object;
-  checkedAs?: Readonly<Cred> | 'report';
+  checkedAs?: MkdirGuard | 'report';
 }
 
 export interface FsStat {
