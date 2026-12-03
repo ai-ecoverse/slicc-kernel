@@ -3456,7 +3456,7 @@ export class OpfsFs implements KernelFs {
     const { ino, ...owner } = root;
     const entries = guard ? [] : await this.meta.get([from, to]);
     let mark = entries[0];
-    if (!mark?.vacated || entries[1]?.ino !== ino) {
+    if (onFileCommit || !mark?.vacated || entries[1]?.ino !== ino) {
       mark = vacatedAt(from, await copies.manifest?.marker(to));
       const carry: MetaMoveRoot = (entry) => ({
         ...occupied(entry),

@@ -275,6 +275,54 @@ for (const backend of ['memory', 'SQLite']) {
     assert.equal(await final.fs.exists('/a/old'), false);
     assert.deepEqual(await final.meta.under(intents), []);
   });
+  for (const witness of ['foreign marker', 'wrong generation', 'wrong destination inode'])
+    test(backend + ' does not report a live file commit from ' + witness, async (t) => {
+      const { live } = await fixture(t, backend, true),
+        { meta, fs } = live,
+        from = '/a/old',
+        to = '/b/new',
+        ino = (await fs.stat(from)).ino;
+      if (witness === 'foreign marker') {
+        await meta.update(from, (r) => ({
+          ...r,
+          path: from,
+          ino,
+          vacated: true,
+          copyCommit: { intent: intents + '/another-rename', to, entries: [] },
+        }));
+        await meta.update(to, (r) => ({ ...r, path: to, ino }));
+      }
+      let moves = 0;
+      const failure = t.mock.method(meta, 'move', async (f, d, carry, left) => {
+        moves++;
+        if (witness !== 'foreign marker') {
+          await meta.update(f, () => ({
+            ...left,
+            ino: witness === 'wrong generation' ? left.ino + 1 : left.ino,
+          }));
+          await meta.update(d, (r) => ({
+            ...r,
+            path: d,
+            ino: witness === 'wrong destination inode' ? ino + 1 : ino,
+          }));
+        }
+        throw Error('unconfirmed metadata move');
+      });
+      await assert.rejects(fs.rename(from, to), { code: 'EINPROGRESS' });
+      assert.equal(moves, 1);
+      failure.mock.restore();
+      assert.ok((await meta.under(intents))[0].rename);
+      if (witness === 'foreign marker') {
+        await assert.rejects(fs.writeFile(from, 'forbidden'), { code: 'EBUSY' });
+        await assert.rejects(fs.writeFile(to, 'forbidden'), { code: 'EBUSY' });
+      }
+      assert.equal(
+        await (
+          await (await (await live.root.getDirectoryHandle('a')).getFileHandle('old')).getFile()
+        ).text(),
+        'A'
+      );
+    });
   for (const cleanup of ['complete', 'pending'])
     test(
       backend +
@@ -292,6 +340,7 @@ for (const backend of ['memory', 'SQLite']) {
         t.mock.method(meta, 'move', async (...args) => {
           await move(...args);
           committed = true;
+          if (cleanup === 'pending') throw Error('commit reply lost before restamping');
         });
         const block = t.mock.method(meta, 'update', async (path, change) =>
           update(path, (entry) => {
