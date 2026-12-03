@@ -377,18 +377,21 @@ export class IndexedDbMeta implements MetaStore {
           directoryOrder(request.result, 'mtimeAt') + 1,
           directoryOrder(request.result, 'ctimeAt') + 1
         );
-      store.put({ ...root.result, path: '/', directoryClock: order });
-      this.directoryWrite = write;
-      try {
-        applied.resolve(apply(order));
-      } catch (error) {
-        applied.reject(error);
-        store.transaction.abort();
-      } finally {
-        this.directoryWrite = undefined;
-      }
+      store.put({ ...root.result, path: '/', directoryClock: order }).onsuccess = () => {
+        this.directoryWrite = write;
+        try {
+          applied.resolve(apply(order));
+        } catch (error) {
+          applied.reject(error);
+          store.transaction.abort();
+        } finally {
+          this.directoryWrite = undefined;
+        }
+      };
     };
-    const [, value] = await Promise.all([done, applied.promise]);
+    void done.catch(applied.reject);
+    const value = await applied.promise;
+    await done;
     return value;
   }
 
