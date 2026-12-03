@@ -2647,10 +2647,23 @@ export class WasmProcess {
   }
 
   private async directoryMetadata(dir: OpenDirectory, req: DirectoryChange): Promise<SyncFsResult> {
-    await dir.stat();
-    if (!dir.meta.detached) return this.fdMetadata({ path: dir.meta.dir }, req);
-    dir.changeDetached(req, this.cred, this.guarded(), this.options.owners === true);
-    return { ok: true, kind: 'void' };
+    for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
+      const path = dir.meta.dir;
+      const apply = async () => {
+        await dir.stat();
+        if (dir.meta.detached) {
+          dir.changeDetached(req, this.cred, this.guarded(), this.options.owners === true);
+          return { ok: true, kind: 'void' } as const;
+        }
+        if (dir.meta.dir === path) return this.fdMetadata({ path }, req);
+        return undefined;
+      };
+      const result = this.replacements?.metadata
+        ? await this.replacements.metadata(path, apply)
+        : await apply();
+      if (result) return result;
+    }
+    throw new KernelError('EAGAIN');
   }
 
   private async directoryState(fd: number, full?: true) {

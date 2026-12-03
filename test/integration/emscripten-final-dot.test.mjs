@@ -460,6 +460,43 @@ for (const [name, options, skip] of [
   ['kernel', { emscripten: 'kernel' }, false],
   ['JSPI', ASYNC, NO_JSPI],
 ]) {
+  test(`Emscripten ${name} changes directory metadata by fd after a peer renames it`, {
+    skip,
+  }, async (t) => {
+    const kernel = await fdtailKernel(t, { users: 'enforce', ...options });
+    await kernel.groups.add('project', { gid: 1857 });
+    await kernel.users.add({ name: 'cone', groups: ['project'] });
+    const as = { cwd: '/home/cone', user: 'cone' };
+    const ready = Promise.withResolvers();
+    const calls = [];
+    let pid,
+      out = '';
+    setTestSyscallHook((call) => {
+      if (call.pid === pid && (call.op === 'fd-chmod' || call.op === 'fd-chown'))
+        calls.push(call.op);
+    });
+    t.after(() => setTestSyscallHook(undefined));
+    const holder = kernel.run(['fdtail', 'peer-dir-metadata'], {
+      ...as,
+      onStarted: (id) => {
+        pid = id;
+      },
+      onStdout(s) {
+        out += s;
+        if (out.includes('ready\n')) ready.resolve(true);
+      },
+    });
+    assert.equal(await Promise.race([ready.promise, holder]), true);
+    try {
+      const moved = await kernel.run(['fdtail', 'move-dir'], as);
+      assert.deepEqual(moved, { status: 0, stdout: '', stderr: '' });
+    } finally {
+      await kernel.writeFile('/home/cone/go', '');
+    }
+    assert.deepEqual(await holder, { status: 0, stdout: 'ready\n', stderr: '' });
+    assert.deepEqual(calls, ['fd-chmod', 'fd-chown', 'fd-chmod', 'fd-chmod', 'fd-chmod']);
+  });
+
   for (const row of ['single', 'cache', 'removed', 'view', 'names']) {
     test(`Emscripten ${name} keeps the held directory for ${row} operations`, {
       skip,

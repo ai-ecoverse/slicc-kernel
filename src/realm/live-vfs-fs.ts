@@ -1477,7 +1477,8 @@ function directoryStreams(h: LiveHelpers, raw: LiveStreamOps): LiveStreamOps {
       raw.open(s);
       try {
         const enclosing = leaseOf(s.node);
-        if (enclosing && directoryRoot(s.node) !== undefined) {
+        const pathOnly = !!(s.flags & O_PATH);
+        if (enclosing && enclosing.pathOnly === pathOnly && directoryRoot(s.node) !== undefined) {
           enclosing.retain();
           s.sliccDirectory = enclosing;
         } else if (h.Fs.isDir(s.node.mode) && h.Fs.sliccDirectoryHold) {
@@ -1488,7 +1489,7 @@ function directoryStreams(h: LiveHelpers, raw: LiveStreamOps): LiveStreamOps {
               s.node.live.stat ?? h.statOf(s.node),
               h.bridgeOf(s.node),
               routeOf(s.node),
-              !!(s.flags & O_PATH)
+              pathOnly
             )
           );
           if (lease) s.sliccDirectory = lease;

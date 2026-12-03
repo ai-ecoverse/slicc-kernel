@@ -12,6 +12,8 @@ extern int raw_statat(int fd, const char *path, struct stat *st, int flags);
 __attribute__((import_module("env"), import_name("__syscall_utimensat")))
 extern int raw_utimensat(int fd, const char *path, const struct timespec *ts, int flags);
 
+int __syscall_fchmod(int fd, int mode);
+
 EM_JS(int, slicc_getpid_js, (void), { return Module.sliccPid; });
 
 static void result(const char *tag, int value) {
@@ -242,6 +244,27 @@ static int wait_file(const char *path) {
   return 0;
 }
 
+static int peer_dir_metadata(void) {
+  struct stat orig, st;
+  char alias[96];
+  if (mkdir("before", 0700)) return 1;
+  int d = open("before", O_DIRECTORY | O_RDONLY), p = open("before", O_DIRECTORY | O_PATH);
+  if (d < 0 || p < 0 || fstat(d, &orig)) return 2;
+  puts("ready");
+  fflush(stdout);
+  if (wait_file("go")) return 3;
+  if (fchmod(d, 0710) || stat("after", &st) || st.st_ino != orig.st_ino || (st.st_mode & 0777) != 0710) return 4;
+  if (fchown(d, -1, 1857) || stat("after", &st) || st.st_uid != orig.st_uid || st.st_gid != 1857) return 5;
+  snprintf(alias, sizeof(alias), "/dev/fd/%d", d);
+  if (chmod(alias, 0750) || fstat(d, &st) || (st.st_mode & 0777) != 0750) return 6;
+  if (__syscall_fchmod(p, 0700) != -EBADF || fchown(p, -1, 1857) != -1 || errno != EBADF) return 7;
+  snprintf(alias, sizeof(alias), "/dev/fd/%d", p);
+  if (chmod(alias, 0730) || stat("after", &st) || (st.st_mode & 0777) != 0730 || st.st_gid != 1857) return 8;
+  int reopened = openat(p, ".", O_DIRECTORY | O_RDONLY);
+  if (reopened < 0 || __syscall_fchmod(reopened, 0700) || stat("after", &st) || (st.st_mode & 0777) != 0700) return 9;
+  return close(reopened) || close(d) || close(p);
+}
+
 static int moved_file(const char *check) {
   if (mkdir("t", 0755) || mkdir("other", 0755)) return 44;
   int d = open("t", O_RDONLY | O_DIRECTORY), other = open("other", O_RDONLY | O_DIRECTORY);
@@ -298,6 +321,8 @@ static int created_modes(void) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "peer-dir-metadata")) return peer_dir_metadata();
+  if (argc == 2 && !strcmp(argv[1], "move-dir")) return rename("before", "after") != 0;
   if (argc == 3 && !strcmp(argv[1], "held-meta")) return held_meta(argv[2]);
   if (argc == 3 && !strcmp(argv[1], "moved-file")) return moved_file(argv[2]);
   if (argc == 2 && !strcmp(argv[1], "umask")) return created_modes();

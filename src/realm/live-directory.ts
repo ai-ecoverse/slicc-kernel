@@ -15,6 +15,7 @@ import { type SyncSabTransport, syncEpoch } from './sync-sab-bridge.ts';
 
 export interface DirectoryLease {
   readonly fd: number;
+  readonly pathOnly: boolean;
   current(): string;
   spelling(): string;
   stat(): SyncFsBridgeStat;
@@ -184,6 +185,7 @@ export function directoryAliases(
     );
     const lease: DirectoryLease = {
       fd,
+      pathOnly,
       name() {
         const state = call({ op: 'fd-directory-state', fd, directoryLease: true }) as {
           path: string;

@@ -813,14 +813,21 @@ function chmodReference(ctx: EmContext, fd: number, mode: number): void {
   } else ctx.call({ op: 'fd-chmod', fd, mode: mode & 0o7777, viaAlias: true });
 }
 
+function kernelMetadataFd(ctx: EmContext, fd: number, e: WasiEntry): boolean {
+  if (e.type === 'dir') return e.held === true && !e.pathOnly;
+  return e.type === 'kernel' && !e.pathOnly && ctx.host.fds.kind(fd, e) === 'file';
+}
+
 function chmodPath(ctx: EmContext, path: string, mode: number, follow: boolean): void {
   const fs = ctx.host.o.fs;
   const alias = fdAlias(ctx, path);
   if (alias !== undefined && follow) {
     const entry = ctx.host.fds.get(alias);
     if (entry.type === 'kernel' && entry.pathOnly) chmodReference(ctx, alias, mode);
-    else if (entry.type === 'dir' && entry.pathOnly) chmodPath(ctx, entry.path, mode, true);
-    else chmodFd(ctx, alias, mode);
+    else if (entry.type === 'dir' && entry.pathOnly) {
+      if (entry.held) ctx.call({ op: 'fd-chmod', fd: alias, mode: mode & 0o7777, viaAlias: true });
+      else chmodPath(ctx, entry.path, mode, true);
+    } else chmodFd(ctx, alias, mode);
     return;
   }
   if (!follow && fs.lstat(path).isSymbolicLink) throw new EmError(EM.NOTSUP);
@@ -831,7 +838,7 @@ function chmodFd(ctx: EmContext, fd: number, mode: number): void {
   refusePathOnly(ctx, fd);
   ctx.host.fds.promote(fd, true);
   const e = ctx.host.fds.get(fd);
-  if (e.type === 'kernel' && ctx.host.fds.kind(fd, e) === 'file') {
+  if (kernelMetadataFd(ctx, fd, e)) {
     ctx.sys.fdChmod?.(fd, mode & 0o7777);
     return;
   }
@@ -1079,7 +1086,7 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
     __syscall_fchown32: negated((fd: number, uid: number, gid: number) => {
       refusePathOnly(ctx, fd);
       const e = fds().get(fd);
-      if (e.type === 'kernel' && fds().kind(fd, e) === 'file') {
+      if (kernelMetadataFd(ctx, fd, e)) {
         const id = (v: number) => (v >>> 0 === 0xffffffff ? undefined : v >>> 0);
         ctx.sys.fdChown?.(fd, id(uid), id(gid));
         return;
@@ -1459,10 +1466,7 @@ function moreFileImports(
       if (dirfd !== AT_FDCWD && (!p || (flags & AT_EMPTY_PATH && !str(p)))) {
         if (!p) refusePathOnly(ctx, dirfd);
         const entry = ctx.host.fds.get(dirfd);
-        if (
-          (entry.type === 'dir' && entry.held && !entry.pathOnly) ||
-          (entry.type === 'kernel' && ctx.host.fds.kind(dirfd, entry) === 'file' && !entry.pathOnly)
-        ) {
+        if (kernelMetadataFd(ctx, dirfd, entry)) {
           ctx.call({
             op: 'fd-utimes',
             fd: dirfd,
