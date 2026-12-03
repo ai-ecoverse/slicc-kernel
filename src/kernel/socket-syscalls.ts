@@ -139,7 +139,13 @@ export type SocketSyscall =
       select?: boolean;
       keylog?: boolean;
     }
-  | { op: 'sock-tls-context'; cert?: ClientCertRequest }
+  | {
+      op: 'sock-tls-context';
+      cert?: ClientCertRequest;
+      ca?: string[];
+      requestCert?: boolean;
+      rejectUnauthorized?: boolean;
+    }
   | { op: 'sock-tls-select'; fd: number; context?: number; alpn?: string; refuse?: number }
   | { op: 'sock-tls-listening'; fd: number }
   | {
@@ -288,7 +294,7 @@ export async function socketSyscall(
       return ok(await serveSecure(proc, socketAt(fds, req.fd), { ...rest, ...listener }));
     }
     case 'sock-tls-context':
-      return ok(await contextSecure(proc, req.cert));
+      return ok(await contextSecure(proc, req));
     case 'sock-tls-select': {
       const { fd, ...choice } = req;
       return ok(await selectSecure(fds, socketAt(fds, fd), choice));

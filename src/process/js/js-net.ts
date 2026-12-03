@@ -76,6 +76,9 @@ export interface JsTlsContextOptions {
   cert: unknown;
   key: unknown;
   passphrase?: string;
+  ca?: unknown;
+  requestCert?: boolean;
+  rejectUnauthorized?: boolean;
 }
 
 export interface JsTlsServerSession {
@@ -597,7 +600,16 @@ async function contextOf(
       'ERR_INVALID_ARG_VALUE: a context needs cert and key'
     );
   const fd = (await secureCall(
-    () => kernel.json({ op: 'sock-tls-context', cert: own }),
+    () =>
+      kernel.json({
+        op: 'sock-tls-context',
+        cert: own,
+        ...(options.ca ? { ca: caList(options.ca) } : {}),
+        ...(options.requestCert !== undefined ? { requestCert: options.requestCert === true } : {}),
+        ...(options.rejectUnauthorized !== undefined
+          ? { rejectUnauthorized: options.rejectUnauthorized !== false }
+          : {}),
+      }),
     'tlsContext'
   )) as number;
   let closed: Promise<void> | undefined;
