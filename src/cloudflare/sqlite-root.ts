@@ -473,7 +473,15 @@ class Files implements Overlay {
       writer = this.writer(id);
       const node = this.node(writer.node);
       writer.ended = 'error';
-      if (node && !node.dir) this.land(writer, node);
+      if (!node || node.dir) {
+        this.discard(id);
+        this.claims.delete(writer.node);
+        throw new DOMException(
+          'the file was removed while it was open for writing',
+          'NotFoundError'
+        );
+      }
+      this.land(writer, node);
       writer.ended = 'close';
     }
     this.store.settle();
