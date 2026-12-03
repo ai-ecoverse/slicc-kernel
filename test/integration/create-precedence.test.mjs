@@ -479,6 +479,25 @@ for (const collision of ['EEXIST', 'success'])
     assert.deepEqual([...nodes.keys()], ['/', '/first']);
   });
 
+test('exclusive creation through a directory alias preserves the rights of the initial open', async (t) => {
+  const { as, kernel } = await setup(t);
+  const script = [
+    'import errno,os',
+    "os.symlink('x','/home/alice/alias-file-parent')",
+    "p='/home/alice/alias-file-parent/new-file'",
+    'fd=os.open(p,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0)',
+    "os.write(fd,b'created')",
+    'os.close(fd)',
+    "try: os.close(os.open(p,os.O_WRONLY)); print('reopened')",
+    'except OSError as e: print(errno.errorcode[e.errno])',
+  ].join('\n');
+  assert.equal(await as('alice', ['python3', '-c', script]), 'EACCES\n');
+  assert.equal(
+    new TextDecoder().decode(await kernel.readFile('/home/alice/x/new-file')),
+    'created'
+  );
+});
+
 test('a protected entry in a searchable unwritable parent gets the parent removal error (#2286)', async (t) => {
   const entry = '/home/pub/kept2286';
   const { kernel, as } = await setup(t, { protect: { paths: [entry] } });

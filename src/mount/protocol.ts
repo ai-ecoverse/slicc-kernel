@@ -1,8 +1,9 @@
-export const DRIVER_PROTOCOL: readonly [number, number] = [1, 5];
+export const DRIVER_PROTOCOL: readonly [number, number] = [1, 6];
 
 export interface DriverCapabilities {
   deferredCreate?: boolean;
   checkedMkdir?: boolean;
+  checkedCreate?: boolean;
   readonly?: boolean;
   symlinks?: boolean;
   links?: boolean;
@@ -77,6 +78,12 @@ export type DriverCall =
   | { op: 'read'; fh: number; offset: number; size: number }
   | { op: 'write'; fh: number; offset: number; bytes: Uint8Array }
   | { op: 'release'; fh: number }
+  | ({
+      op: 'create-checked';
+      path: string;
+      kind: 'file' | 'fifo';
+      parentId: number | string;
+    } & DriverOwner)
   | ({ op: 'mkdir'; path: string; parentId?: number | string } & DriverOwner)
   | { op: 'rmdir'; path: string }
   | { op: 'unlink'; path: string }
