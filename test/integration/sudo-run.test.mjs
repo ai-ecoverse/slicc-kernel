@@ -25,9 +25,6 @@ async function install(kernel, name) {
 
 async function boot(t, reply = () => 'deny') {
   const asked = [];
-  const logged = [];
-  const warn = console.warn;
-  console.warn = (...args) => logged.push(args.join(' '));
   const kernel = await createNodeKernel({
     users: 'enforce',
     approve: (req) => {
@@ -35,10 +32,7 @@ async function boot(t, reply = () => 'deny') {
       return reply(req);
     },
   });
-  t.after(() => {
-    console.warn = warn;
-    kernel.terminate();
-  });
+  t.after(() => kernel.terminate());
   await install(kernel, 'wasm-bash');
   await install(kernel, 'wasm-coreutils');
   await kernel.users.add({ name: 'cone', groups: ['sudo'], umask: 0o022 });
@@ -59,7 +53,7 @@ async function boot(t, reply = () => 'deny') {
   t.after(() => client.close());
   const made = await cone(`mkdir -p ${OUT}`);
   assert.equal(made.status, 0, made.stderr);
-  return { kernel, root, cone, ask, asked, client, logged };
+  return { kernel, root, cone, ask, asked, client, logged: () => kernel.sudoAudit() };
 }
 
 async function refused(run, code, message) {
@@ -92,7 +86,7 @@ test('a request that went unanswered runs later as root, detached, with its outp
     await root(`stat -c '%U %G %a' ${OUT}/a.out ${OUT}/a.err`),
     'cone cone 600\ncone cone 600\n'
   );
-  const line = logged.find((l) => l.includes(`REPLAY=${req.id}`));
+  const line = (await logged()).find((l) => l.includes(`REPLAY=${req.id}`));
   assert.equal(
     line,
     `sudo: cone : TTY=unknown ; PWD=/home/cone ; USER=root ; REPLAY=${req.id} ; COMMAND=/usr/bin/bash -c 'cat; tty; echo "$SUDO_USER $PWD"; id -u; echo oops >&2'`
@@ -181,6 +175,16 @@ test('a client bound to a user, a sudo -v request and a request that read a pipe
     'EINVAL',
     'sudo: the request read a file, and that input is gone'
   );
+});
+
+test('an authorized replay whose output file cannot open is not logged again as a policy denial', async (t) => {
+  const { kernel, ask, client } = await boot(t);
+  const req = await ask('sudo id -u');
+  await assert.rejects(client.sudoRun(req, { stdout: '/root/private-output' }), { code: 'EACCES' });
+  const lines = await kernel.sudoAudit();
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], / ; DENIED='approval denied' ; /);
+  assert.ok(lines[1].endsWith(` ; REPLAY=${req.id} ; COMMAND=/usr/bin/id -u`));
 });
 
 test('a user that is gone or has another uid, or may no longer ask, is refused', async (t) => {

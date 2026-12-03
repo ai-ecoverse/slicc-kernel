@@ -101,6 +101,15 @@ static void fdname(char *out, int fd) {
 static int rows(const char *row) {
   char path[96], target[128];
   struct stat st, before;
+  if (!strcmp(row, "removed-parent")) {
+    if (mkdir("p", 0755) || mkdir("p/d", 0755)) return 1;
+    int fd = open("p/d", O_RDONLY | O_DIRECTORY);
+    if (fd < 0 || rmdir("p/d") || rmdir("p") || mkdir("p", 0755)) return 2;
+    if (fchdir(fd) || close(fd) || chdir("..")) return 3;
+    if (getcwd(target, sizeof(target)) || errno != ENOENT) return 4;
+    if (chdir("..")) return 5;
+    return !getcwd(target, sizeof(target)) || strcmp(target, "/tmp");
+  }
   if (mkdir("d", 0755)) return 1;
   int d = open("d", O_DIRECTORY | O_RDONLY);
   if (d < 0) return 2;
@@ -245,6 +254,102 @@ static int wait_file(const char *path) {
   return 0;
 }
 
+static int unused_dirs(void) {
+  int fd[32];
+  struct stat before, after;
+  if (mkdir("original", 0700) || stat("original", &before)) return 1;
+  puts("open");
+  fflush(stdout);
+  for (int i = 0; i < 32; i++) {
+    fd[i] = open("original", O_DIRECTORY | O_RDONLY);
+    if (fd[i] < 0) return 2;
+  }
+  for (int i = 1; i < 32; i++) if (close(fd[i])) return 3;
+  puts("replace");
+  fflush(stdout);
+  if (rmdir("original") || mkdir("original", 0700)) return 4;
+  puts("use");
+  fflush(stdout);
+  if (fstat(fd[0], &after) || after.st_ino != before.st_ino || after.st_nlink != 0) return 5;
+  puts("child");
+  fflush(stdout);
+  if (openat(fd[0], "child", O_CREAT | O_WRONLY, 0600) != -1 || errno != ENOENT) return 6;
+  if (close(fd[0])) return 7;
+  puts("done");
+  fflush(stdout);
+  return 0;
+}
+
+static int ticket_pressure(int promote) {
+  int pipes[2048], pair[2], count = 0;
+  struct stat original, after;
+  if (mkdir("original", 0700) || stat("original", &original)) return 1;
+  while (count + 2 <= (int)(sizeof(pipes) / sizeof(pipes[0]))) {
+    if (pipe(pair)) break;
+    pipes[count++] = pair[0];
+    pipes[count++] = pair[1];
+  }
+  if (count < 4 || count == (int)(sizeof(pipes) / sizeof(pipes[0])) || errno != EMFILE) return 2;
+  int filler = open("original", O_DIRECTORY | O_RDONLY);
+  if (filler < 0 ? errno != EMFILE : fchmod(filler, 0700) != 0) return 3;
+  if (!promote) {
+    if (open("original", O_DIRECTORY | O_RDONLY) >= 0) {
+      puts("directory open succeeded with no kernel fd available");
+      return 4;
+    }
+    if (errno != EMFILE) return 5;
+    puts("directory open: EMFILE");
+  }
+  if (close(pipes[--count])) return 6;
+  int dir = open("original", O_DIRECTORY | O_RDONLY);
+  if (dir < 0) return 7;
+  if (promote) {
+    if (close(pipes[--count])) return 8;
+    if (pipe(pair) == 0) {
+      puts("pipe consumed directory capacity");
+      return 9;
+    }
+    if (errno != EMFILE) return 10;
+    puts("pipe: EMFILE");
+    if (rename("original", "moved") || mkdir("original", 0700)) return 11;
+  }
+  if (fchmod(dir, 0710) || fstat(dir, &after) || after.st_ino != original.st_ino ||
+      (after.st_mode & 0777) != 0710 || close(dir)) return 12;
+  if (promote) {
+    if (stat("original", &after) || after.st_ino == original.st_ino || (after.st_mode & 0777) != 0700) return 13;
+    if (pipe(pair) || close(pair[0]) || close(pair[1])) return 14;
+  }
+  if (filler >= 0 && close(filler)) return 15;
+  while (count > 0) if (close(pipes[--count])) return 16;
+  puts("promoted original");
+  return 0;
+}
+
+static int ticket_fallback(void) {
+  int fd[65];
+  struct stat before, after;
+  if (mkdir("original", 0700) || stat("original", &before)) return 1;
+  puts("open");
+  fflush(stdout);
+  for (int i = 0; i < 65; i++) {
+    fd[i] = open("original", O_DIRECTORY | O_RDONLY);
+    if (fd[i] < 0) return 2;
+  }
+  puts("reuse");
+  fflush(stdout);
+  if (close(fd[0]) || (fd[0] = open("original", O_DIRECTORY | O_RDONLY)) < 0) return 3;
+  if (rmdir("original") || mkdir("original", 0700)) return 4;
+  puts("inspect");
+  fflush(stdout);
+  if (fstat(fd[64], &after) || after.st_ino != before.st_ino || after.st_nlink) return 5;
+  puts("close");
+  fflush(stdout);
+  for (int i = 0; i < 65; i++) if (close(fd[i])) return 6;
+  puts("done");
+  fflush(stdout);
+  return 0;
+}
+
 static int peer_dir_metadata(void) {
   struct stat orig, st;
   char alias[96];
@@ -322,6 +427,10 @@ static int created_modes(void) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "unused-dirs")) return unused_dirs();
+  if (argc == 2 && !strcmp(argv[1], "ticket-fallback")) return ticket_fallback();
+  if (argc == 2 && !strcmp(argv[1], "ticket-full")) return ticket_pressure(0);
+  if (argc == 2 && !strcmp(argv[1], "ticket-promote")) return ticket_pressure(1);
   if (argc == 2 && !strcmp(argv[1], "peer-dir-metadata")) return peer_dir_metadata();
   if (argc == 2 && !strcmp(argv[1], "move-dir")) return rename("before", "after") != 0;
   if (argc == 3 && !strcmp(argv[1], "held-meta")) return held_meta(argv[2]);

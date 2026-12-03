@@ -300,6 +300,92 @@ for (const blocking of ['sync', 'async']) {
   });
 }
 
+for (const user of ['root', 'cone']) {
+  for (const removed of [false, true]) {
+    test(
+      `a forked glue shell inherits the open directory object after ${removed ? 'removal' : 'rename'} (${user}, #2360)`,
+      TIMEOUT,
+      async (t) => {
+        const kernel = await createNodeKernel({ emscripten: 'glue', users: 'enforce' });
+        t.after(() => kernel.terminate());
+        await kernel.users.add({ name: 'cone' });
+        for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+        const script = [
+          'set -e',
+          'mkdir original',
+          'exec 8<original 9<&8',
+          removed ? 'rmdir original' : 'mv original renamed',
+          'mkdir original; : >original/replacement-marker',
+          removed
+            ? 'test -d /dev/fd/8 && test -d /dev/fd/9 || exit 31'
+            : 'test /dev/fd/8 -ef renamed && test /dev/fd/9 -ef renamed || exit 31',
+          'printf "parent\\n"',
+          removed
+            ? '(exec 8<&-; test -d /dev/fd/9 && test ! /dev/fd/9 -ef original && test ! -e /dev/fd/9/replacement-marker || exit 32; printf "inherited\\n")'
+            : '(exec 8<&-; test /dev/fd/9 -ef renamed && test ! /dev/fd/9 -ef original || exit 32; printf "inherited\\n")',
+          'test -d /dev/fd/8',
+        ].join('\n');
+        const r = await kernel.run(['bash', '-c', script], { user, cwd: '/tmp' });
+        assert.deepEqual(r, { status: 0, stdout: 'parent\ninherited\n', stderr: '' });
+      }
+    );
+  }
+}
+
+test(
+  'glue fork preserves the fixed namespace roots but not an unheld writable directory (#2360)',
+  TIMEOUT,
+  async (t) => {
+    const k = await createNodeKernel({ emscripten: 'glue', users: 'enforce' });
+    t.after(() => k.terminate());
+    await k.users.add({ name: 'cone' });
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(k, name);
+    const opts = { cwd: '/tmp', user: 'cone' };
+    let forks = 0;
+    setTestSyscallHook(({ op }) => {
+      if (op === 'proc-fork') forks++;
+    });
+    t.after(() => setTestSyscallHook(undefined));
+    for (const path of ['/', '/dev', '/proc', '/sys']) {
+      forks = 0;
+      const r = await k.run(
+        [
+          'bash',
+          '-c',
+          'set -e; exec 3<"$1"; (test /dev/fd/3 -ef "$1" && printf "inherited\\n"); test -d /dev/fd/3',
+          'bash',
+          path,
+        ],
+        opts
+      );
+      assert.deepEqual(r, { status: 0, stdout: 'inherited\n', stderr: '' }, path);
+      assert.equal(forks, 1, `kernel fork with ${path}`);
+    }
+    forks = 0;
+    const refused = await k.run(
+      ['bash', '-c', 'set -e; exec 3</dev/shm; (printf "inherited\\n"); test -d /dev/fd/3'],
+      opts
+    );
+    assert.equal(forks, 0, 'unheld /dev/shm must not be passed by name to a kernel child');
+    assert.deepEqual(refused, { status: 0, stdout: 'inherited\n', stderr: '' });
+  }
+);
+
+test(
+  'a forked glue shell can pass its restored directory as stdin to a new process (#2360)',
+  TIMEOUT,
+  async (t) => {
+    const k = await createNodeKernel({ emscripten: 'glue', users: 'enforce' });
+    t.after(() => k.terminate());
+    await k.users.add({ name: 'cone' });
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(k, name);
+    const script =
+      'set -e; mkdir sample; exec 0<sample; mv sample renamed; (exec /bin/test /dev/fd/0 -ef renamed); test -d /dev/fd/0';
+    const r = await k.run(['bash', '-c', script], { cwd: '/tmp', user: 'cone' });
+    assert.deepEqual(r, { status: 0, stdout: '', stderr: '' });
+  }
+);
+
 test(
   'a forked glue shell can physically cd to the parent of its removed cwd (#2196)',
   TIMEOUT,
@@ -414,6 +500,37 @@ for (const [emscripten, blocking] of [
 }
 
 for (const blocking of ['sync', 'async']) {
+  test(`WASIX chdir to the parent after rename refreshes the cwd only once (${blocking}, #2317)`, {
+    ...TIMEOUT,
+    skip: blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const kernel = await createNodeKernel({ blocking, users: 'enforce' });
+    t.after(() => kernel.terminate());
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    await kernel.users.add({ name: 'cone' });
+    let armed = false,
+      checks = 0;
+    setTestSyscallHook(({ op }) => {
+      if (op === 'proc-alarm') armed = !armed;
+      else if (armed && op === 'cwd-check') checks++;
+    });
+    t.after(() => setTestSyscallHook(undefined));
+    const src = [
+      'import ctypes,os,signal',
+      'cd=ctypes.CDLL(None).__wasi_chdir',
+      'os.makedirs("/tmp/p/d")',
+      'assert cd(b"/tmp/p/d",8)==0',
+      'os.rename("/tmp/p","/tmp/moved")',
+      'signal.alarm(0)',
+      'assert cd(b"..",2)==0',
+      'signal.alarm(0)',
+      'print(os.getcwd())',
+    ].join('\n');
+    const r = await kernel.run(['python3', '-c', src], { cwd: '/tmp', user: 'cone' });
+    assert.deepEqual(r, { status: 0, stdout: '/tmp/moved\n', stderr: '' });
+    assert.equal(checks, 1);
+  });
+
   for (const viaFd of [false, true]) {
     test(`WASIX enters deleted parents by identity after ${viaFd ? 'fchdir' : 'chdir'} (${blocking}, #2288)`, {
       ...TIMEOUT,
@@ -441,6 +558,9 @@ for (const blocking of ['sync', 'async']) {
         'os.makedirs("/tmp/g/p/d")',
         ...(viaFd ? ['cd(f"/proc/self/fd/{fd}".encode())', 'os.close(fd)'] : []),
         'cd(b"./..//.")',
+        'try: os.getcwd()',
+        'except FileNotFoundError: pass',
+        'else: raise AssertionError("getcwd named a removed parent")',
         'cd(b"..")',
         'print(os.getcwd())',
       ].join('\n');

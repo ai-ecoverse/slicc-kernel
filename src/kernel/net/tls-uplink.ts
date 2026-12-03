@@ -467,6 +467,7 @@ export async function upgradeSecure(
   socket: KernelSocket,
   req: SecureRequest
 ): Promise<SecureSession> {
+  if (socket.tlsFrom) throw new KernelError('EINVAL', 'this socket requires a server handshake');
   const peer = socket.peer;
   if (socket.loopbackLinked) {
     const host = req.servername || (peer?.family === 'inet' ? peer.host : 'localhost');
