@@ -1,0 +1,463 @@
+---- MODULE LockService ----
+(* The flock(2) service a kernel shares with the other kernels on its root: LockService in
+   src/kernel/lock-service.ts, over FlockTable in src/kernel/locks.ts. One kernel leads (it holds
+   the Web Lock slicc-locks-leader); the others ask it over a BroadcastChannel and keep a mirror of
+   their own locks, which they hand to the next leader when the leader's tab goes away.
+
+   Each kernel runs one process, which flocks one file, so a kernel's id is also its owner's.
+   The channel is modelled as one log in total order, every kernel reading it at its own pace
+   and never its own posts (the most favourable reading of BroadcastChannel: the bugs below need
+   no reordering). Steps:
+     StartSet / StartWait   flock(LOCK_NB) / flock() on a process (flockSet / flockWait): on the
+                            leader one FlockTable step, on a follower an `fset` ask
+     Reply                  answered() on the follower, and the rest of flockSet / flockWait
+     Signal                 a signal for a process blocked in flock(): ask()'s abort listener
+                            on a follower, the FlockTable.wait signal on the leader
+     Receive                receive(): adopt, cancel, an ask (request(), which waits for settled)
+     ServeOwn / ServeDeferred / Wake
+                            lead()'s own pending asks, then the requests that waited for
+                            settled, then a FlockTable.wait woken by a drop
+     Crash / Lead / Settle  the leader's tab closes; the next kernel in the Web Lock's queue runs
+                            lead() (reassert), and ANNOUNCE_WAIT_MS later its settled resolves,
+                            by when (the timing assumed) every follower's adopt has arrived
+
+   Promises:
+     Exclusion        no two processes believe they hold the file where one holds it exclusive
+     Agree            once nothing is in flight, the leader's table is what every process was told
+     Interruptible    a process a signal reaches in flock() returns from it
+
+   The fixes, each a constant. LockService.cfg has them all: it is the code once the three
+   fixes are in, one pull request each, which sets its own constant's meaning to what it
+   implemented and stamps the functions it changed. LockServiceBroken<Fix>.cfg is the code without
+   that fix, and must break:
+     FixCancel        a cancelled ask waits for the leader's answer, which is EINTR or the grant
+                      the leader made first; the leader also cancels an ask not served yet
+     FixDedupe        request() also drops an ask whose id it is serving already (one that waits
+                      for settled or for the lock), not only one it answered: with FixCancel,
+                      since both are the leader's handling of an ask by its id
+     FixLeadSignals   lead() serves its own pending asks with their abort signals
+     FixMirror        a follower's mirror drops its lock when an fset of another kind fails, as
+                      FlockTable.set on the leader did
+   And an assumption, which LockServiceBrokenTiming.cfg drops:
+     Timing           a kernel has read what was posted before the leader's tab closed by the
+                      time the Web Lock passes to it
+
+   Bounds: three kernels (two of them are needed for every bug, three for the hand-over ones), one
+   crash, MaxOps flock() calls in all: 3 for LockService.cfg (seconds, as npm test runs it), 4 for
+   the Broken ones, which fail early. MaxOps = 4 holds too (298 M states, 6 min on 8 cores):
+   run that by hand after changing the model.
+
+   Code (compared with this model; `npm run models -- --stamp LockService` after comparing again):
+     src/kernel/lock-service.ts LockService.lead 10c14000
+     src/kernel/lock-service.ts LockService.receive 041c5e41
+     src/kernel/lock-service.ts LockService.answered 0ad7e356
+     src/kernel/lock-service.ts LockService.request 85b3255f
+     src/kernel/lock-service.ts LockService.serve 929debc1
+     src/kernel/lock-service.ts LockService.reassert 62a5bb33
+     src/kernel/lock-service.ts LockService.adopt 9f899399
+     src/kernel/lock-service.ts LockService.ask 475da0a8
+     src/kernel/lock-service.ts LockService.flockSet 1eeaa6c3
+     src/kernel/lock-service.ts LockService.flockWait 1bfac4db
+     src/kernel/locks.ts FlockTable.set 89a32ff0
+     src/kernel/locks.ts FlockTable.wait 2bef025f
+     src/kernel/locks.ts FlockTable.drop 00807406
+*)
+EXTENDS Naturals, Sequences, FiniteSets
+
+CONSTANTS Kernels, First, MaxOps,  \* flock() calls in all
+          MaxCrashes, FixCancel, FixLeadSignals, FixMirror, FixDedupe, Timing
+
+NoK == "nokernel"
+NoId == <<NoK, 0>>
+Kinds == {"none", "shared", "exclusive"}
+Wants == {"shared", "exclusive", "unlock"}
+NoAsk == [id |-> NoId, op |-> "none", kind |-> "none"]
+
+VARIABLES
+  alive,      \* the kernel's tab is open
+  leader,     \* the kernel whose `leader` is true, or NoK between a crash and the next lead()
+  settled,    \* the leader's `settled` has resolved
+  table,      \* table[k][o]: kernel k's FlockTable entry for owner o (a follower: only its own)
+  belief,     \* what flock() last told process k it holds
+  pc,         \* process k: idle, set, wset, wwait, wcancel (FixCancel), lwait
+  want,       \* the kind process k asked for
+  sig,        \* a signal reached process k in flock() and did not end it
+  abortable,  \* process k's wait on the leader's FlockTable listens to its signal
+  pending,    \* kernel k's pending ask (one process, so at most one), NoAsk when none
+  nid,        \* kernel k's `next`
+  msgs,       \* the channel's log
+  cursor,     \* how much of it kernel k has read
+  waits,      \* the leader's FlockTable.wait calls for remote asks, blocked
+  deferred,   \* the leader's requests waiting for settled, in order
+  granted,    \* the leader's `granted`: <<id, result>>
+  cancelled,  \* the leader's aborted controllers for asks not yet served (FixCancel)
+  own,        \* the pending ask lead() took from its own map, served once settled
+  ops,        \* flock() calls made by process k
+  crashes,
+  reassertAt, \* where the current leader's reassert is in the log
+  crashAt     \* how long the log was when the leader crashed
+
+vars == <<alive, leader, settled, table, belief, pc, want, sig, abortable, pending, nid, msgs,
+          cursor, waits, deferred, granted, cancelled, own, ops, crashes, reassertAt, crashAt>>
+
+Calls == LET Sum[S \in SUBSET Kernels] ==
+                IF S = {} THEN 0 ELSE LET x == CHOOSE y \in S : TRUE IN ops[x] + Sum[S \ {x}]
+         IN Sum[Kernels]
+
+Norm(w) == IF w = "unlock" THEN "none" ELSE w
+
+\* FlockTable.free
+Free(t, o, k) == \A x \in Kernels : (x # o /\ t[x] # "none") => (k = "shared" /\ t[x] = "shared")
+
+\* FlockTable.set: <<returned, the table after>>. A lock of another kind is dropped first.
+FSet(t, o, w) ==
+  IF t[o] = Norm(w) /\ w # "unlock" THEN <<TRUE, t>>
+  ELSE LET t1 == [t EXCEPT ![o] = "none"] IN
+       IF w = "unlock" THEN <<TRUE, t1>>
+       ELSE IF ~Free(t1, o, w) THEN <<FALSE, t1>>
+       ELSE <<TRUE, [t1 EXCEPT ![o] = w]>>
+
+M(t, id, from, to, op, kind, res) ==
+  [t |-> t, id |-> id, from |-> from, to |-> to, op |-> op, kind |-> kind, res |-> res]
+Reply(id, from, to, res) == M("reply", id, from, to, "none", "none", res)
+AskMsg(id, from, a) == M("ask", id, from, NoK, a.op, a.kind, "none")
+Cancel(id, from) == M("cancel", id, from, NoK, "none", "none", "none")
+
+Known(id) == \E g \in granted : g[1] = id
+KnownRes(id) == (CHOOSE g \in granted : g[1] = id)[2]
+
+\* A leader whose settled resolved runs lead()'s and request()'s continuations before any task.
+Draining(k) == leader = k /\ settled /\ (own[k] # NoAsk \/ deferred # <<>>)
+Ready(k) == alive[k] /\ ~Draining(k)
+
+Init ==
+  /\ alive = [k \in Kernels |-> TRUE]
+  /\ leader = First
+  /\ settled = TRUE
+  /\ table = [k \in Kernels |-> [o \in Kernels |-> "none"]]
+  /\ belief = [k \in Kernels |-> "none"]
+  /\ pc = [k \in Kernels |-> "idle"]
+  /\ want = [k \in Kernels |-> "none"]
+  /\ sig = [k \in Kernels |-> FALSE]
+  /\ abortable = [k \in Kernels |-> TRUE]
+  /\ pending = [k \in Kernels |-> NoAsk]
+  /\ nid = [k \in Kernels |-> 0]
+  /\ msgs = <<>>
+  /\ cursor = [k \in Kernels |-> 0]
+  /\ waits = {}
+  /\ deferred = <<>>
+  /\ granted = {}
+  /\ cancelled = {}
+  /\ own = [k \in Kernels |-> NoAsk]
+  /\ ops = [k \in Kernels |-> 0]
+  /\ crashes = 0
+  /\ reassertAt = 0
+  /\ crashAt = 0
+
+\* Process k returns from flock() holding `kind`.
+Done(k, kind) ==
+  /\ belief' = [belief EXCEPT ![k] = kind]
+  /\ pc' = [pc EXCEPT ![k] = "idle"]
+  /\ sig' = [sig EXCEPT ![k] = FALSE]
+
+\* A follower posts an ask: ask() puts it in pending and on the channel.
+Post(k, op, kind, extra) ==
+  LET a == [id |-> <<k, nid[k] + 1>>, op |-> op, kind |-> kind] IN
+  /\ pending' = [pending EXCEPT ![k] = a]
+  /\ nid' = [nid EXCEPT ![k] = @ + 1]
+  /\ msgs' = msgs \o extra \o <<AskMsg(a.id, k, a)>>
+
+\* flockSet, flock(LOCK_NB) and flock(LOCK_UN)
+StartSet(k, w) ==
+  /\ Ready(k) /\ pc[k] = "idle" /\ Calls < MaxOps /\ Norm(w) # belief[k]
+  /\ ops' = [ops EXCEPT ![k] = @ + 1]
+  /\ want' = [want EXCEPT ![k] = w]
+  /\ IF leader = k
+       THEN /\ settled
+            /\ LET r == FSet(table[k], k, w) IN
+                 /\ table' = [table EXCEPT ![k] = r[2]]
+                 /\ Done(k, IF r[1] THEN Norm(w) ELSE "none")
+            /\ UNCHANGED <<pending, nid, msgs>>
+       ELSE /\ Post(k, "fset", w, <<>>)
+            /\ pc' = [pc EXCEPT ![k] = "set"]
+            /\ UNCHANGED <<table, belief, sig>>
+  /\ UNCHANGED <<alive, leader, settled, abortable, cursor, waits, deferred, granted, cancelled,
+                 own, crashes, reassertAt, crashAt>>
+
+\* flockWait, flock() that blocks
+StartWait(k, w) ==
+  /\ Ready(k) /\ pc[k] = "idle" /\ Calls < MaxOps /\ w # "unlock" /\ w # belief[k]
+  /\ ops' = [ops EXCEPT ![k] = @ + 1]
+  /\ want' = [want EXCEPT ![k] = w]
+  /\ IF leader = k
+       THEN /\ settled
+            /\ LET r == FSet(table[k], k, w) IN
+                 /\ table' = [table EXCEPT ![k] = r[2]]
+                 /\ IF r[1] THEN Done(k, w)
+                    ELSE /\ pc' = [pc EXCEPT ![k] = "lwait"]
+                         /\ belief' = [belief EXCEPT ![k] = "none"]
+                         /\ UNCHANGED sig
+            /\ abortable' = [abortable EXCEPT ![k] = TRUE]
+            /\ UNCHANGED <<pending, nid, msgs>>
+       ELSE /\ Post(k, "fset", w, <<>>)
+            /\ pc' = [pc EXCEPT ![k] = "wset"]
+            /\ UNCHANGED <<table, belief, sig, abortable>>
+  /\ UNCHANGED <<alive, leader, settled, cursor, waits, deferred, granted, cancelled, own,
+                 crashes, reassertAt, crashAt>>
+
+\* A signal reaches a process blocked in flock().
+Signal(k) ==
+  /\ alive[k] /\ ~sig[k] /\ pc[k] \in {"wwait", "lwait"}
+  /\ IF pc[k] = "lwait"
+       THEN IF abortable[k]
+              THEN /\ Done(k, "none") /\ UNCHANGED <<pending, msgs, own>>
+              ELSE /\ sig' = [sig EXCEPT ![k] = TRUE]
+                   /\ UNCHANGED <<pending, msgs, own, belief, pc>>
+     ELSE IF pending[k] # NoAsk
+       THEN \* ask()'s abort listener: the pending ask is still in the map
+            /\ msgs' = Append(msgs, Cancel(pending[k].id, k))
+            /\ IF FixCancel
+                 THEN /\ pc' = [pc EXCEPT ![k] = "wcancel"]
+                      /\ UNCHANGED <<pending, belief, sig>>
+                 ELSE /\ pending' = [pending EXCEPT ![k] = NoAsk]
+                      /\ Done(k, "none")
+            /\ UNCHANGED own
+     ELSE IF FixLeadSignals /\ own[k] # NoAsk
+       THEN /\ own' = [own EXCEPT ![k] = NoAsk]
+            /\ Done(k, "none")
+            /\ UNCHANGED <<pending, msgs>>
+       ELSE \* lead() took the ask out of the map: the listener finds nothing to cancel
+            /\ sig' = [sig EXCEPT ![k] = TRUE]
+            /\ UNCHANGED <<pending, msgs, own, belief, pc>>
+  /\ UNCHANGED <<alive, leader, settled, table, want, abortable, nid, cursor, waits, deferred,
+                 granted, cancelled, ops, crashes, reassertAt, crashAt>>
+
+\* The mirror after a follower's fset was answered: `if (ok) this.table.flocks.set(...)`.
+Mirror(k, ok) ==
+  IF ok THEN [table EXCEPT ![k] = FSet(table[k], k, want[k])[2]]
+  ELSE IF FixMirror THEN [table EXCEPT ![k][k] = "none"]
+  ELSE table
+
+\* answered(), and what flockSet / flockWait do with the answer
+Answer(k, m) ==
+  IF pending[k].id # m.id
+    THEN UNCHANGED <<table, belief, pc, sig, pending, nid, msgs>>
+    ELSE LET ok == m.res = "ok" IN
+      CASE pc[k] = "set" ->
+             /\ table' = Mirror(k, ok)
+             /\ pending' = [pending EXCEPT ![k] = NoAsk]
+             /\ Done(k, IF ok THEN Norm(want[k]) ELSE "none")
+             /\ UNCHANGED <<nid, msgs>>
+        [] pc[k] = "wset" /\ ok ->
+             /\ table' = Mirror(k, TRUE)
+             /\ pending' = [pending EXCEPT ![k] = NoAsk]
+             /\ Done(k, want[k])
+             /\ UNCHANGED <<nid, msgs>>
+        [] pc[k] = "wset" ->
+             \* `await this.ask({ op: 'fwait', ... }, blocking())`
+             /\ table' = Mirror(k, FALSE)
+             /\ Post(k, "fwait", want[k], <<>>)
+             /\ pc' = [pc EXCEPT ![k] = "wwait"]
+             /\ belief' = [belief EXCEPT ![k] = "none"]
+             /\ UNCHANGED sig
+        [] OTHER ->   \* wwait, wcancel: the grant, or EINTR
+             /\ table' = IF ok THEN Mirror(k, TRUE) ELSE table
+             /\ pending' = [pending EXCEPT ![k] = NoAsk]
+             /\ Done(k, IF ok THEN want[k] ELSE "none")
+             /\ UNCHANGED <<nid, msgs>>
+
+\* serve() of a remote ask on leader l: the table, the replies, the waits after
+Serve(l, m) ==
+  LET r == FSet(table[l], m.from, m.kind) IN
+  IF m.op = "fset" \/ r[1] \/ m.id \in cancelled
+    THEN [t |-> r[2],
+          out |-> <<Reply(m.id, l, m.from, IF r[1] THEN "ok" ELSE IF m.op = "fset" THEN "no" ELSE "EINTR")>>,
+          w |-> waits,
+          g |-> granted \cup {<<m.id, IF r[1] THEN "ok" ELSE IF m.op = "fset" THEN "no" ELSE "EINTR">>}]
+    ELSE [t |-> r[2], out |-> <<>>, w |-> waits \cup {[id |-> m.id, from |-> m.from, kind |-> m.kind]},
+          g |-> granted]
+
+\* receive() on kernel k, of the next message in the log
+Receive(k) ==
+  /\ Ready(k) /\ cursor[k] < Len(msgs)
+  /\ cursor' = [cursor EXCEPT ![k] = @ + 1]
+  /\ LET m == msgs[cursor[k] + 1] IN
+     IF m.from = k THEN UNCHANGED <<table, belief, pc, sig, pending, nid, msgs, waits, deferred,
+                                    granted, cancelled>>
+     ELSE IF m.t = "reassert"
+       THEN \* reassert(): adopt my locks, ask my pending asks again
+            /\ msgs' = msgs
+                   \o (IF table[k][k] # "none"
+                         THEN <<M("adopt", NoId, k, NoK, "none", table[k][k], "none")>> ELSE <<>>)
+                   \o (IF pending[k] # NoAsk THEN <<AskMsg(pending[k].id, k, pending[k])>> ELSE <<>>)
+                   \o (IF FixCancel /\ pc[k] = "wcancel" THEN <<Cancel(pending[k].id, k)>> ELSE <<>>)
+            /\ UNCHANGED <<table, belief, pc, sig, pending, nid, waits, deferred, granted, cancelled>>
+     ELSE IF m.to # NoK
+       THEN IF m.to = k /\ m.t = "reply"
+              THEN /\ Answer(k, m) /\ UNCHANGED <<waits, deferred, granted, cancelled>>
+              ELSE UNCHANGED <<table, belief, pc, sig, pending, nid, msgs, waits, deferred, granted,
+                               cancelled>>
+     ELSE IF leader # k
+       THEN UNCHANGED <<table, belief, pc, sig, pending, nid, msgs, waits, deferred, granted,
+                        cancelled>>
+     ELSE IF m.t = "adopt"
+       THEN /\ table' = [table EXCEPT ![k] = FSet(table[k], m.from, m.kind)[2]]
+            /\ UNCHANGED <<belief, pc, sig, pending, nid, msgs, waits, deferred, granted, cancelled>>
+     ELSE IF m.t = "cancel"
+       THEN LET ws == {w \in waits : w.id = m.id} IN
+            IF ws # {}
+              THEN /\ waits' = waits \ ws
+                   /\ msgs' = Append(msgs, Reply(m.id, k, m.from, "EINTR"))
+                   /\ granted' = granted \cup {<<m.id, "EINTR">>}
+                   /\ UNCHANGED <<table, belief, pc, sig, pending, nid, deferred, cancelled>>
+              ELSE /\ cancelled' = IF FixCancel /\ ~Known(m.id) THEN cancelled \cup {m.id}
+                                   ELSE cancelled
+                   /\ UNCHANGED <<table, belief, pc, sig, pending, nid, msgs, waits, deferred, granted>>
+     ELSE \* an ask: request()
+       IF FixDedupe /\ (\/ \E d \in 1..Len(deferred) : deferred[d].id = m.id
+                        \/ \E w \in waits : w.id = m.id)
+         THEN \* FixDedupe: an ask the leader is serving already is answered once
+              UNCHANGED <<table, belief, pc, sig, pending, nid, msgs, waits, deferred, granted, cancelled>>
+       ELSE IF Known(m.id)
+         THEN /\ msgs' = Append(msgs, Reply(m.id, k, m.from, KnownRes(m.id)))
+              /\ UNCHANGED <<table, belief, pc, sig, pending, nid, waits, deferred, granted, cancelled>>
+       ELSE IF ~settled
+         THEN /\ deferred' = Append(deferred, m)
+              /\ UNCHANGED <<table, belief, pc, sig, pending, nid, msgs, waits, granted, cancelled>>
+       ELSE LET s == Serve(k, m) IN
+            /\ table' = [table EXCEPT ![k] = s.t]
+            /\ msgs' = msgs \o s.out
+            /\ waits' = s.w
+            /\ granted' = s.g
+            /\ UNCHANGED <<belief, pc, sig, pending, nid, deferred, cancelled>>
+  /\ UNCHANGED <<alive, leader, settled, want, abortable, own, ops, crashes, reassertAt, crashAt>>
+
+\* lead(), once settled: its own pending asks, served as `serve(p.ask, this.kernel)`
+ServeOwn(l) ==
+  /\ alive[l] /\ leader = l /\ settled /\ own[l] # NoAsk
+  /\ own' = [own EXCEPT ![l] = NoAsk]
+  /\ LET a == own[l]
+         r == FSet(table[l], l, a.kind) IN
+     IF pc[l] = "wcancel"
+       THEN \* FixCancel: lead() answers a cancelled ask of its own with EINTR
+            /\ Done(l, "none") /\ UNCHANGED <<table, abortable>>
+       ELSE
+     /\ table' = [table EXCEPT ![l] = r[2]]
+     /\ CASE r[1] -> Done(l, Norm(a.kind))
+          [] a.op = "fset" /\ pc[l] = "set" -> Done(l, "none")
+          [] OTHER ->
+               \* a wait (or the fset of flockWait, which asks fwait next: ask() serves it here
+               \* too): FlockTable.wait with the signal of an ask without an id, never aborted
+               /\ pc' = [pc EXCEPT ![l] = "lwait"]
+               /\ belief' = [belief EXCEPT ![l] = "none"]
+               /\ UNCHANGED sig
+     /\ abortable' = [abortable EXCEPT ![l] = FixLeadSignals]
+  /\ UNCHANGED <<alive, leader, settled, want, pending, nid, msgs, cursor, waits, deferred, granted,
+                 cancelled, ops, crashes, reassertAt, crashAt>>
+
+\* request()s that waited for settled, in order
+ServeDeferred(l) ==
+  /\ alive[l] /\ leader = l /\ settled /\ own[l] = NoAsk /\ deferred # <<>>
+  /\ LET s == Serve(l, Head(deferred)) IN
+     /\ table' = [table EXCEPT ![l] = s.t]
+     /\ msgs' = msgs \o s.out
+     /\ waits' = s.w
+     /\ granted' = s.g
+  /\ deferred' = Tail(deferred)
+  /\ UNCHANGED <<alive, leader, settled, belief, pc, want, sig, abortable, pending, nid, cursor,
+                 cancelled, own, ops, crashes, reassertAt, crashAt>>
+
+\* FlockTable.wait of a remote ask, woken by a drop, finds the lock free
+Wake(l, w) ==
+  /\ Ready(l) /\ leader = l /\ w \in waits
+  /\ LET r == FSet(table[l], w.from, w.kind) IN
+     /\ r[1]
+     /\ table' = [table EXCEPT ![l] = r[2]]
+  /\ waits' = waits \ {w}
+  /\ msgs' = Append(msgs, Reply(w.id, l, w.from, "ok"))
+  /\ granted' = granted \cup {<<w.id, "ok">>}
+  /\ UNCHANGED <<alive, leader, settled, belief, pc, want, sig, abortable, pending, nid, cursor,
+                 deferred, cancelled, own, ops, crashes, reassertAt, crashAt>>
+
+\* the leader's own process, blocked in FlockTable.wait, finds the lock free
+LocalWake(l) ==
+  /\ Ready(l) /\ leader = l /\ pc[l] = "lwait"
+  /\ LET r == FSet(table[l], l, want[l]) IN
+     /\ r[1]
+     /\ table' = [table EXCEPT ![l] = r[2]]
+  /\ Done(l, want[l])
+  /\ UNCHANGED <<alive, leader, settled, want, abortable, pending, nid, msgs, cursor, waits,
+                 deferred, granted, cancelled, own, ops, crashes, reassertAt, crashAt>>
+
+\* the leader's tab closes: its processes, its table, its waits go with it
+Crash(l) ==
+  /\ alive[l] /\ leader = l /\ crashes < MaxCrashes
+  /\ alive' = [alive EXCEPT ![l] = FALSE]
+  /\ leader' = NoK
+  /\ crashes' = crashes + 1
+  /\ crashAt' = Len(msgs)
+  /\ waits' = {} /\ deferred' = <<>> /\ granted' = {} /\ cancelled' = {}
+  /\ UNCHANGED <<settled, table, belief, pc, want, sig, abortable, pending, nid, msgs, cursor, own,
+                 ops, reassertAt>>
+
+\* lead(): the next kernel gets the Web Lock
+Lead(k) ==
+  /\ leader = NoK /\ alive[k] /\ ~Draining(k)
+  /\ Timing => cursor[k] >= crashAt
+  /\ leader' = k
+  /\ settled' = FALSE
+  /\ msgs' = Append(msgs, M("reassert", NoId, k, NoK, "none", "none", "none"))
+  /\ reassertAt' = Len(msgs) + 1
+  /\ own' = [own EXCEPT ![k] = pending[k]]
+  /\ pending' = [pending EXCEPT ![k] = NoAsk]
+  /\ UNCHANGED <<alive, table, belief, pc, want, sig, abortable, nid, cursor, waits, deferred,
+                 granted, cancelled, ops, crashes, crashAt>>
+
+\* ANNOUNCE_WAIT_MS after lead(): every follower read the reassert, and its adopt arrived
+Settle(l) ==
+  /\ alive[l] /\ leader = l /\ ~settled
+  /\ \A k \in Kernels : (alive[k] /\ k # l) => cursor[k] >= reassertAt
+  /\ \A i \in (reassertAt + 1)..Len(msgs) : msgs[i].t = "adopt" => cursor[l] >= i
+  /\ settled' = TRUE
+  /\ UNCHANGED <<alive, leader, table, belief, pc, want, sig, abortable, pending, nid, msgs, cursor,
+                 waits, deferred, granted, cancelled, own, ops, crashes, reassertAt, crashAt>>
+
+System ==
+  \/ \E k \in Kernels : Receive(k) \/ ServeOwn(k) \/ ServeDeferred(k) \/ LocalWake(k) \/ Lead(k)
+                        \/ Settle(k)
+  \/ \E k \in Kernels, w \in waits : Wake(k, w)
+
+Next ==
+  \/ System
+  \/ \E k \in Kernels : Signal(k) \/ Crash(k)
+  \/ \E k \in Kernels, w \in Wants : StartSet(k, w) \/ StartWait(k, w)
+
+Fairness ==
+  /\ \A k \in Kernels : WF_vars(Receive(k)) /\ WF_vars(ServeOwn(k)) /\ WF_vars(ServeDeferred(k))
+                        /\ WF_vars(LocalWake(k)) /\ WF_vars(Settle(k))
+  /\ WF_vars(\E k \in Kernels : Lead(k))
+  /\ WF_vars(\E k \in Kernels, w \in waits : Wake(k, w))
+
+Spec == Init /\ [][Next]_vars /\ Fairness
+
+TypeOK ==
+  /\ leader \in Kernels \cup {NoK}
+  /\ \A k \in Kernels : belief[k] \in Kinds /\ \A o \in Kernels : table[k][o] \in Kinds
+  /\ \A k \in Kernels : pc[k] \in {"idle", "set", "wset", "wwait", "wcancel", "lwait"}
+
+\* What process k holds, as far as it knows: only between calls.
+Holds(k) == IF alive[k] /\ pc[k] = "idle" THEN belief[k] ELSE "none"
+
+Exclusion ==
+  \A a, b \in Kernels : (a # b /\ Holds(a) = "exclusive") => Holds(b) = "none"
+
+Quiet ==
+  /\ leader # NoK /\ settled /\ own[leader] = NoAsk /\ deferred = <<>>
+  /\ \A k \in Kernels : alive[k] => (pc[k] = "idle" /\ cursor[k] = Len(msgs))
+
+Agree ==
+  Quiet => /\ waits = {}
+           /\ \A k \in Kernels : alive[k] => table[leader][k] = belief[k]
+
+Interruptible == \A k \in Kernels : sig[k] ~> (pc[k] = "idle" \/ ~alive[k])
+====
