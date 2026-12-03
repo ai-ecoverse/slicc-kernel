@@ -274,6 +274,11 @@ async function refuseExisting(g: Guard, path: string, dir: Walked): Promise<void
   if (await lookupEntry(g.fs, entryIn(dir, path))) throw fsError('EEXIST', path);
 }
 
+async function readonlyParent(fs: KernelFs, path: string): Promise<boolean> {
+  const st = (await lookupEntry(fs, path)) ?? (await fs.linkEntryStat?.(path, false));
+  return st?.readonly === true;
+}
+
 async function destinationIn(
   g: Guard,
   op: string,
@@ -282,7 +287,7 @@ async function destinationIn(
   kind: false | 'replaced' | 'exclusive'
 ) {
   const denied = await unwritable(g, op, path, dir);
-  if (denied || (dir.denied === undefined && dir.perm && (await g.fs.lstat(dir.path)).readonly)) {
+  if (denied || (dir.denied === undefined && dir.perm && (await readonlyParent(g.fs, dir.path)))) {
     if (kind === 'exclusive') await refuseExisting(g, path, dir);
     if (denied) return refuseWrite(g, op, path, denied);
     throw fsError('EROFS', path);
@@ -300,7 +305,7 @@ export async function inParent(
   const dir = await access(g.fs, g.cred, parentOf(path), W_OK | X_OK, linked(g, DIR));
   if (old !== true) return destinationIn(g, op, path, dir, old);
   if (dir.denied === undefined) {
-    if (dir.perm && (await g.fs.lstat(dir.path)).readonly) throw fsError('EROFS', path);
+    if (dir.perm && (await readonlyParent(g.fs, dir.path))) throw fsError('EROFS', path);
     return stickyEntry(g, op, path, dir);
   }
   if (dir.link) return deny(g, op, dir.denied);
