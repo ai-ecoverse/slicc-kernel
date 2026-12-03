@@ -191,7 +191,8 @@ test('sudo pnpm can use a timestamp or an empty binding with a root-owned sticky
   assert.equal(pnpm.status, 0, pnpm.stderr);
   assert.match(pnpm.stdout, /^\d+\.\d+\.\d+/);
   assert.equal((await run('-n', 'pick')).stderr, 'sudo: a password is required\n');
-  await run('-K');
+  assert.equal((await run('-K')).status, 0);
+  assert.equal((await run('-n', 'pnpm', '--version')).stderr, 'sudo: a password is required\n');
   await kernel.writeFile(
     '/etc/sudoers.d/self',
     'NOPASSWD cone (cone) Sha256 none Cmnd /usr/bin/pnpm --version\n',
@@ -234,9 +235,8 @@ test('sudo bash descendants share one catalog scan until the catalog changes', a
     assert.deepEqual(r, { status: 0, stdout: 'before\n'.repeat(n), stderr: '' });
     return scans;
   };
-  const one = await exec(1);
-  const many = await exec(8);
-  assert.ok(one > 0 && many <= one, `one child: ${one} manifest reads; eight: ${many}`);
+  const setup = await exec(0);
+  assert.equal((await exec(8)) - setup, 1);
   await kernel.chmod(`${pkg}/package.json`, 0o666);
   const update = `pick; printf '%s' '${manifest('after')}' > ${pkg}/package.json; pick`;
   const changed = await kernel.run(['sudo', '-u', 'cone', 'bash', '-c', update], as);
