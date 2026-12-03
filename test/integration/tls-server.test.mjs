@@ -852,3 +852,47 @@ test("a context that select chooses checks client certificates against its own c
     JSON.stringify(seen)
   );
 });
+
+test("on a listener that asks for an optional client certificate, a selected context's explicit rejectUnauthorized: true requires one, its ca: [] trusts nobody, its requestCert keeps the listener's rejectUnauthorized, and each served connection holds the client's own certificate (#1537)", {
+  timeout: 120_000,
+}, async (t) => {
+  const seen = await contextsServe(
+    t,
+    { ca: LISTENER_CA.pem, requestCert: true, rejectUnauthorized: false },
+    {
+      inherit: {},
+      strict: { ca: LISTENER_CA.pem, rejectUnauthorized: true },
+      empty: { ca: [] },
+      ask: { ca: CONTEXT_CA.pem, requestCert: true },
+      closed: { requestCert: false },
+    },
+    [
+      ['inherit-a', 'A'],
+      ['inherit-b', 'B'],
+      ['inherit-none', null],
+      ['strict-a', 'A'],
+      ['strict-b', 'B'],
+      ['strict-none', null],
+      ['empty-a', 'A'],
+      ['ask-a', 'A'],
+      ['ask-b', 'B'],
+      ['closed-a', 'A'],
+    ]
+  );
+  assert.deepEqual(
+    seen,
+    {
+      'inherit-a': { authorized: true, error: null, peer: 'A' },
+      'inherit-b': { authorized: false, error: UNTRUSTED, peer: 'B' },
+      'inherit-none': { authorized: false, error: 'UNABLE_TO_GET_ISSUER_CERT', peer: null },
+      'strict-a': { authorized: true, error: null, peer: 'A' },
+      'strict-b': 'refused',
+      'strict-none': 'refused',
+      'empty-a': { authorized: false, error: UNTRUSTED, peer: 'A' },
+      'ask-a': { authorized: false, error: UNTRUSTED, peer: 'A' },
+      'ask-b': { authorized: true, error: null, peer: 'B' },
+      'closed-a': { authorized: false, error: null, peer: null },
+    },
+    JSON.stringify(seen)
+  );
+});
