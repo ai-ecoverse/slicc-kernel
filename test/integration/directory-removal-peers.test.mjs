@@ -42,6 +42,47 @@ async function peers(t, options = { locks: null }, indexed = false) {
   return { root, meta, fs, other };
 }
 
+for (const action of ['rename', 'remove']) {
+  test(`a held-directory open excludes a peer ${action} until descriptor installation (#2356)`, {
+    timeout: 12000,
+  }, async (t) => {
+    const queued = Promise.withResolvers();
+    let armed = false;
+    const locks = {
+      query: () => navigator.locks.query(),
+      request: (key, ...args) => {
+        if (armed && key.startsWith('slicc-directory-namespace:')) queued.resolve();
+        return navigator.locks.request(key, ...args);
+      },
+    };
+    const { fs, other } = await peers(t, { locks }, true);
+    await fs.mkdir('/held');
+    const entered = Promise.withResolvers(),
+      release = Promise.withResolvers();
+    const open = fs.withoutDirectoryChanges(async () => {
+      entered.resolve();
+      await release.promise;
+      return (await fs.stat('/held')).ino;
+    });
+    await entered.promise;
+    const ino = (await other.stat('/held')).ino;
+    armed = true;
+    const change = action === 'rename' ? other.rename('/held', '/moved') : other.rm('/held');
+    try {
+      assert.equal(
+        await Promise.race([queued.promise.then(() => true), change.then(() => false)]),
+        true
+      );
+    } finally {
+      release.resolve();
+      await change;
+    }
+    assert.equal(await open, ino);
+    assert.equal(await other.exists('/held'), false);
+    if (action === 'rename') assert.equal((await other.stat('/moved')).ino, ino);
+  });
+}
+
 function nextChange(fs, match) {
   const gate = Promise.withResolvers();
   const off = fs.remoteChanges((change) => {

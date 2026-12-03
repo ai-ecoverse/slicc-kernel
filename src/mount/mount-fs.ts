@@ -604,6 +604,16 @@ export class MountTable {
   private devices = 0;
   private rootGeneration = 0;
   private rootUsers = 0;
+  private readonly openingFrom = new Set<readonly string[]>();
+
+  async atDirectory<T>(paths: readonly string[], open: () => Promise<T>): Promise<T> {
+    this.openingFrom.add(paths);
+    try {
+      return await open();
+    } finally {
+      this.openingFrom.delete(paths);
+    }
+  }
 
   async atRoot<T>(version: number, run: (release: () => void) => Promise<T>): Promise<T> {
     if (version !== this.rootGeneration) throw errnoError('ENOENT', '/proc root changed');
@@ -622,6 +632,8 @@ export class MountTable {
 
   private canReplace(target: string): void {
     if (target === '/' && this.rootUsers) throw errnoError('EBUSY', target);
+    for (const paths of this.openingFrom)
+      if (paths.some((p) => within(p, target))) throw errnoError('EBUSY', target);
   }
 
   get rootVersion(): number {

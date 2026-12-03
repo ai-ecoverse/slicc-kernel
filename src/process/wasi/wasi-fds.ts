@@ -448,6 +448,11 @@ export class WasiFds {
     this.bump(fd);
   }
 
+  adoptDirectory(fd: number, path: string): void {
+    this.table.set(fd, { type: 'dir', path, held: true });
+    this.bump(fd);
+  }
+
   private readonly dirEpoch = new WeakMap<WasiEntry, number>();
 
   get(fd: number): WasiEntry {

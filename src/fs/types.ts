@@ -143,6 +143,7 @@ export interface KernelFs {
   createExclusive?(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void>;
   copyFile?(from: string, to: string, options: CopyOptions): Promise<void>;
   readonly rootName?: string;
+  withoutDirectoryChanges?<T>(op: () => Promise<T>): Promise<T>;
   chown?(path: string, change: OwnerChange): Promise<void>;
   trackOwners?(): void;
   onPeer?(settle: () => Promise<void>): void;

@@ -17,11 +17,20 @@ export interface SpawnDirectory {
   fd?: number;
 }
 
+export type SpawnPurpose = 'chdir' | 'open' | 'exec';
+export interface SpawnOperand {
+  base: string;
+  tail: string;
+  held?: true;
+}
+
 export type SpawnStep =
   | WasmSyscall
   | Omit<SyncFsRequest, 'token'>
   | SpawnSetupCall
-  | { op: 'spawn-directory'; next?: SpawnDirectory; live?: true };
+  | { op: 'spawn-directory'; next?: SpawnDirectory; live?: true }
+  | { op: 'spawn-operand'; path: string; purpose: SpawnPurpose }
+  | { op: 'spawn-select' };
 export type SpawnSetupCall =
   | { op: 'spawn-enter'; attrs: SpawnAttributes; cwd: string }
   | { op: 'spawn-step'; step: SpawnStep }
@@ -47,6 +56,13 @@ export interface SpawnFrame {
   pid: number;
   child: WasmProcess;
   directory(next?: SpawnDirectory, live?: boolean): Promise<string>;
+  operand(path: string, purpose: SpawnPurpose, signal?: AbortSignal): Promise<SpawnOperand>;
+  selectOperand(): Promise<void>;
+  openOperand(
+    req: Extract<WasmSyscall, { op: 'fd-open-vfs' }>,
+    raw: string,
+    signal?: AbortSignal
+  ): Promise<SyncFsResult>;
   close(): Promise<void>;
   launch(
     req: Extract<WasmSyscall, { op: 'proc-spawn' }>,
@@ -109,6 +125,11 @@ export class SpawnLane {
   ): Promise<SyncFsResult> {
     const { child } = frame;
     switch (req.op) {
+      case 'spawn-operand':
+        return { ok: true, kind: 'json', json: await frame.operand(req.path, req.purpose, signal) };
+      case 'spawn-select':
+        await frame.selectOperand();
+        return { ok: true, kind: 'void' };
       case 'spawn-directory':
         return { ok: true, kind: 'json', json: await frame.directory(req.next, req.live) };
       case 'proc-spawn': {
@@ -123,20 +144,20 @@ export class SpawnLane {
         return { ok: true, kind: 'void' };
       case 'fd-open-vfs': {
         const { path, flags, position, create, exclusive, directory, truncate } = req;
-        return child.syscall(
-          {
-            op: req.op,
-            path,
-            flags,
-            position,
-            ...(req.rootVersion !== undefined && { rootVersion: req.rootVersion }),
-            ...(create ? { create } : {}),
-            ...(exclusive ? { exclusive } : {}),
-            ...(directory ? { directory } : {}),
-            ...(truncate ? { truncate } : {}),
-          },
-          signal
-        );
+        const open = {
+          op: req.op,
+          path,
+          flags,
+          position,
+          ...(req.rootVersion !== undefined && { rootVersion: req.rootVersion }),
+          ...(create ? { create } : {}),
+          ...(exclusive ? { exclusive } : {}),
+          ...(directory ? { directory } : {}),
+          ...(truncate ? { truncate } : {}),
+        };
+        return req.spawnOperand === undefined
+          ? child.syscall(open, signal)
+          : frame.openOperand(open, req.spawnOperand, signal);
       }
       case 'fd-reopen': {
         if (req.flags & 0o1000) {

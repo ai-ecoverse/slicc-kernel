@@ -150,6 +150,10 @@ export class CwdTable {
     this.free.push(slot as number);
   }
 
+  bindingFor(slot: number | undefined) {
+    return slot === undefined ? undefined : this.binding(slot);
+  }
+
   binding(slot: number) {
     const held = this.location(slot);
     const path = held?.path;
@@ -313,22 +317,22 @@ export class CwdTable {
     return h.parent;
   }
 
-  async enterParent(
-    current: () => number | undefined,
+  private async verifiedParent<T>(
+    current: () => Held | undefined,
     stat: (path: string) => Promise<FsStat>,
     search: (st: FsStat) => void,
-    enter: (slot: number, path: string) => HeldCwdReply,
+    enter: (p: TrackedDirectory, st: FsStat) => T,
     blocking?: () => AbortSignal
-  ): Promise<HeldCwdReply> {
-    const h = this.location(current());
+  ): Promise<T> {
+    const h = current();
     const p = this.searchedParent(h, search);
     const deadline = performance.now() + RENAME_WAIT_SHARED_MS;
     for (let i = 0; i < DIRECTORY_RETRIES; i++) {
-      if (this.location(current()) !== h) throw fsError('ENOENT', '..');
+      if (current() !== h) throw fsError('ENOENT', '..');
       const path = p.meta.dir;
       const dead = p.meta.detached === true;
       const st = dead ? p.stat : await stat(path).catch(() => undefined);
-      if (this.location(current()) !== h) throw fsError('ENOENT', '..');
+      if (current() !== h) throw fsError('ENOENT', '..');
       if (p.meta.dir !== path || dead !== (p.meta.detached === true)) continue;
       if (!st?.isDirectory || st.ino === undefined || p.id !== `${st.dev ?? 0}:${st.ino}`) {
         if (!dead && (await this.waitForNotice(p, deadline, blocking))) continue;
@@ -336,11 +340,68 @@ export class CwdTable {
       }
       this.searchedParent(h, search);
       search(st);
-      const slot = this.holdKnown(path, p.id, dead, dead ? st : undefined);
-      this.inheritParent(slot, p.parent);
-      return enter(slot, path);
+      return enter(p, st);
     }
     throw fsError('EAGAIN', '..');
+  }
+
+  enterParent(
+    current: () => number | undefined,
+    stat: (path: string) => Promise<FsStat>,
+    search: (st: FsStat) => void,
+    enter: (slot: number, path: string) => HeldCwdReply,
+    blocking?: () => AbortSignal
+  ) {
+    return this.verifiedParent(
+      () => this.location(current()),
+      stat,
+      search,
+      (p, st) => {
+        const { dir, detached } = p.meta;
+        const slot = this.holdKnown(dir, p.id, detached, detached ? st : undefined);
+        this.inheritParent(slot, p.parent);
+        return enter(slot, dir);
+      },
+      blocking
+    );
+  }
+
+  async directoryParent(
+    dir: HeldDirectory,
+    stat: (path: string) => Promise<FsStat>,
+    search: (st: FsStat) => void,
+    blocking?: () => AbortSignal
+  ) {
+    const slot = this.holdDirectory(dir);
+    try {
+      return await this.verifiedParent(
+        () => this.location(slot),
+        stat,
+        search,
+        (p, st) => {
+          const meta = { ...p.meta };
+          const handle = this.track(meta, p.id);
+          handle.stat = st;
+          if (p.parent) {
+            p.parent.refs++;
+            handle.parent = p.parent;
+          }
+          if (meta.detached) this.directories.delete(meta.dir, meta);
+          return {
+            meta,
+            stat: st,
+            bind: (fn: (st: FsStat) => void) => {
+              this.snapshots.set(meta, fn);
+              if (handle.stat) fn(handle.stat);
+            },
+            release: () => this.releaseDirectory(handle),
+          };
+        },
+        blocking
+      );
+    } finally {
+      this.release(slot);
+    }
   }
 
   async departedParent(
@@ -502,12 +563,23 @@ export class HeldCwd {
 }
 
 export interface HeldOptions {
+  atDirectory?<T>(root: string, path: string, op: () => Promise<T>): Promise<T>;
   trackDirectory?: TrackDirectory;
   cwds?: SharedArrayBuffer;
   cwdSlot?: number;
   cwdState?: { seen: number; dead: boolean };
   cwdCheck?: () => Promise<CwdAnswer>;
   cwdRoute?: () => { root: string; id: string } | null;
+  directoryParent?: (
+    dir: HeldDirectory,
+    search: (st: FsStat) => void,
+    blocking?: () => AbortSignal
+  ) => Promise<{
+    meta: DirectoryLocation;
+    stat: FsStat;
+    bind: (fn: (st: FsStat) => void) => void;
+    release: () => void;
+  }>;
   cwdParent?: (
     search: (stat: FsStat) => void,
     blocking?: () => AbortSignal
@@ -526,15 +598,24 @@ export function heldHooks(
   o: HeldOptions
 ): Pick<
   HeldOptions,
-  'cwdCheck' | 'cwdChdir' | 'trackDirectory' | 'cwdRoute' | 'cwdParent' | 'cwdUp'
+  | 'cwdCheck'
+  | 'cwdChdir'
+  | 'trackDirectory'
+  | 'cwdRoute'
+  | 'cwdParent'
+  | 'cwdUp'
+  | 'directoryParent'
+  | 'atDirectory'
 > {
   if (!o.cwdCheck || !o.cwdChdir) return {};
   return {
     cwdCheck: o.cwdCheck,
     cwdChdir: o.cwdChdir,
+    ...(o.atDirectory && { atDirectory: o.atDirectory }),
     ...(o.cwdRoute && { cwdRoute: o.cwdRoute }),
     ...(o.cwdParent && { cwdParent: o.cwdParent }),
     ...(o.cwdUp && { cwdUp: o.cwdUp }),
+    ...(o.directoryParent && { directoryParent: o.directoryParent }),
     ...(o.trackDirectory && { trackDirectory: o.trackDirectory }),
   };
 }

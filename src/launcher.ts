@@ -500,6 +500,7 @@ interface Planned {
   binfmts?: string[];
   asked?: Record<string, string>;
   cwdBinding?: ReturnType<CwdTable['binding']>;
+  execBinding?: ReturnType<CwdTable['binding']>;
   defaults?: Record<string, string>;
   replan?: Replan;
   recheck?: ((planned: Planned) => Promise<void>) | undefined;
@@ -508,6 +509,7 @@ interface Planned {
 interface PlanContext {
   initial?: InitialProcess | undefined;
   cwdBinding?: ReturnType<CwdTable['binding']> | undefined;
+  execBinding?: ReturnType<CwdTable['binding']> | undefined;
   ppid: number;
   cred: Readonly<Cred>;
   scope: string;
@@ -2351,7 +2353,12 @@ export class Launcher {
 
   private async planOrSearch(req: ChildSpawnRequest, ctx: PlanContext): Promise<Planned> {
     const reads = await this.spawnReads(ctx, req.env);
-    return planOrSearch(req, {
+    const { execBinding } = ctx;
+    if (execBinding) {
+      const dir = execBinding.check();
+      if (!req.file.startsWith('/')) req = { ...req, file: joinName(dir.path, req.file) };
+    }
+    const planned = await planOrSearch(req, {
       listed: (file) => this.commandAt(file, ctx.scope, reads),
       plan: (candidate, catalogOnly) => this.planOne(candidate, ctx, catalogOnly, reads),
       searchable: (dir) => {
@@ -2365,6 +2372,7 @@ export class Launcher {
         );
       },
     });
+    return execBinding ? { ...planned, execBinding } : planned;
   }
 
   private async planOne(
@@ -3296,10 +3304,12 @@ export class Launcher {
           const dumpable = await this.imageDumpable(planned, req.cred);
           if (req.directory)
             await this.searchHeldDirectory(req.directory, this.execGuard(req.cred, req.ppid ?? 0));
+          await planned.execBinding?.verify();
           if (planned.cwdBinding) {
             await planned.cwdBinding.verify();
             planned.cwdBinding.check();
           }
+          planned.execBinding?.check();
           asked.rootWalk?.check(this.mounts.rootVersion);
           planned.rootWalk?.check(this.mounts.rootVersion);
           return this.start({
@@ -4064,11 +4074,11 @@ export class Launcher {
 
   private spawner(ppid: number, report: (message: string) => void): ChildSpawner {
     const spawn = async (
-      cwd: { slot: number | undefined },
+      cwd: { slot: number | undefined; exec?: number },
       ...[req, fds, grant, prepared]: Parameters<ChildSpawner>
     ) => {
       const booked = this.takeTicket(req);
-      const inherited = cwd.slot === undefined ? undefined : this.cwds.binding(cwd.slot);
+      const inherited = this.cwds.bindingFor(cwd.slot);
       req = { ...req, cwd: req.directory?.meta.dir ?? inherited?.path ?? req.cwd };
       if (grant && !(await this.grantedCwd(grant.caller, req.cwd))) {
         await fds.closeAll();
@@ -4088,7 +4098,8 @@ export class Launcher {
       const scope = grant ? '' : await this.scopeOf(cred.euid);
       const file = booked === undefined ? req.file : await this.ticketFile(req, fds);
       const { reserve, reserved, initial } = this.planningChild(ppid, req, cred, cwdFrom, grant);
-      const ctx = { ppid, cred, scope, grant, cwdBinding, initial };
+      const execBinding = this.cwds.bindingFor(cwd.exec);
+      const ctx = { ppid, cred, scope, grant, cwdBinding, initial, execBinding };
       const planned = await this.checkedPlan({ ...req, file }, ctx, fds);
       const pin = await this.unchanged(planned, file, req.cwd, grant);
       const { recheck, ...redeemed } = await this.redeemed(
@@ -4131,23 +4142,27 @@ export class Launcher {
       return childHandle(handle);
     };
     return async (...args) => {
-      const { directory, chdir } = args[0];
+      const { directory, chdir, execDirectory } = args[0];
       const slot = inheritedCwd(chdir, this.cwdSlots.get(ppid));
-      let held: number | undefined;
+      const cwd: { slot: number | undefined; exec?: number } = { slot: undefined };
       try {
-        held = directory
+        if (execDirectory) cwd.exec = this.cwds.holdDirectory(execDirectory);
+        cwd.slot = directory
           ? this.cwds.holdDirectory(directory)
           : slot === undefined
             ? undefined
             : this.cwds.share(slot);
       } catch (err) {
+        this.cwds.release(cwd.exec);
         await args[1].closeAll();
         return spawnFailure(err);
       }
-      const cwd = { slot: held };
       return spawn(cwd, ...args)
         .catch(spawnFailure)
-        .finally(() => this.cwds.release(cwd.slot));
+        .finally(() => {
+          this.cwds.release(cwd.slot);
+          this.cwds.release(cwd.exec);
+        });
     };
   }
 
@@ -4340,6 +4355,14 @@ export class Launcher {
       trackDirectory: (meta, refresh, id) => this.cwds.trackDirectory(meta, refresh, id),
       cwdSlot: slot,
       cwdState: this.cwds.stateOf(slot),
+      atDirectory: (root, path, op) =>
+        this.pathMarks.metadata(root, () =>
+          this.mounts.atDirectory([root, path], () =>
+            this.rootFs.withoutDirectoryChanges ? this.rootFs.withoutDirectoryChanges(op) : op()
+          )
+        ),
+      directoryParent: (dir, search, blocking) =>
+        this.cwds.directoryParent(dir, (at) => this.base.lstat(at), search, blocking),
       cwdParent: (search, blocking) =>
         this.cwds.departedParent(this.cwdSlots.get(pid), search, blocking),
       cwdUp: (search, blocking) =>

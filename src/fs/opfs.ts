@@ -954,6 +954,16 @@ export class OpfsFs implements KernelFs {
     };
   }
 
+  async withoutDirectoryChanges<T>(op: () => Promise<T>): Promise<T> {
+    if (this.rootName === undefined) return op();
+    if (!this.locks) throw fsError('ENOTSUP', 'shared directory open');
+    let result!: T;
+    await this.locks.request(`slicc-directory-namespace:${escapeRoot(this.rootName)}`, async () => {
+      result = await op();
+    });
+    return result;
+  }
+
   private quiet(): Promise<void> {
     if (this.unlocked === 0) return Promise.resolve();
     return new Promise<void>((resolve) => this.idle.push(resolve));
@@ -2913,6 +2923,13 @@ export class OpfsFs implements KernelFs {
   private aloneCalls = 0;
   private aloneDrain: { promise: Promise<void>; resolve: () => void } | undefined;
 
+  readonly insideDirectoryChange = false;
+
+  directoryChange<T>(run: (fs: OpfsFs) => Promise<T>): Promise<T> {
+    if (this.insideDirectoryChange || !this.locks || this.rootName === undefined) return run(this);
+    return this.withoutDirectoryChanges(() => run(view(this, { insideDirectoryChange: true })));
+  }
+
   async alonePlain(
     name: string,
     inner: (...args: unknown[]) => Promise<unknown>,
@@ -4537,7 +4554,7 @@ for (const [names, op] of [
       (...args: unknown[]) => Promise<unknown>
     >;
     const inner = proto[name] as (...args: unknown[]) => Promise<unknown>;
-    proto[name] = async function (this: OpfsFs, ...args: unknown[]) {
+    const dispatch = async function (this: OpfsFs, ...args: unknown[]) {
       try {
         if (name === 'mkdir') {
           const options = args[1] as MkdirOptions | undefined;
@@ -4553,5 +4570,10 @@ for (const [names, op] of [
         throw translate(err, String(args[0]), op, false);
       }
     };
+    proto[name] = REMOVALS.has(name)
+      ? function (this: OpfsFs, ...args: unknown[]) {
+          return this.directoryChange((fs) => dispatch.apply(fs, args));
+        }
+      : dispatch;
   }
 }

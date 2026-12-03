@@ -194,6 +194,7 @@ export interface ProcessSys {
     flags: number,
     position: number,
     opts?: {
+      spawnOperand?: string;
       contents?: Uint8Array;
       orphan?: boolean | import('../fs/detached-inode.ts').DetachedInode;
       truncate?: boolean;

@@ -4,6 +4,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { setTestSyscallHook } from '../../dist/testing.js';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 
@@ -115,6 +116,7 @@ for (const blocking of ['sync', 'async']) {
       'rc=libc.posix_spawn(ctypes.byref(pid),argv[0],acts,None,argv,envp)',
       'assert rc==0,os.strerror(rc)',
       'assert os.waitpid(pid.value,0)[1]==0',
+      'assert not os.path.exists("/tmp/p/d/made")',
       'os.symlink("/bin/cwdfd","/tmp/p/d/local")',
       'assert libc.posix_spawn(ctypes.byref(pid),b"./local",acts,None,argv,envp)==errno.ENOENT',
       'assert libc.posix_spawn_file_actions_addopen(acts,1,b"marker",os.O_WRONLY|os.O_CREAT,0o644)==0',
@@ -125,10 +127,123 @@ for (const blocking of ['sync', 'async']) {
     ].join('\n');
     const r = await kernel.run(['python3', '-c', src], { cwd: '/tmp', user: 'cone' });
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /getcwd ENOENT\nchdir ok\nthen \/tmp\/moved\nparent \[\]\n\/tmp\n$/);
+    assert.equal(
+      r.stdout,
+      [
+        'before error No such file or directory',
+        'getcwd ENOENT',
+        'after error No such file or directory',
+        'create ENOENT',
+        'stat ENOENT',
+        'getcwd ENOENT',
+        'chdir ok',
+        'then /tmp/moved',
+        'parent []',
+        '/tmp',
+        '',
+      ].join('\n')
+    );
     assert.equal(r.stderr, '');
   });
 }
+
+for (const blocking of ['sync', 'async']) {
+  test(`WASIX spawn resolves dot actions and parent operands from the held directory (${blocking}, #2356)`, {
+    timeout: 90000,
+    skip: blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce', blocking, emscripten: 'kernel' });
+    t.after(() => kernel.terminate());
+    await install(kernel, 'wasm-coreutils');
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    await kernel.users.add({ name: 'cone' });
+    await kernel.writeFile(
+      '/tmp/src-probe.wasm',
+      await readFile(new URL('fixtures/exetest/bin/exetest.wasm', import.meta.url))
+    );
+    const src = [
+      'import ctypes,errno,os,shutil',
+      'libc=ctypes.CDLL(None)',
+      'os.makedirs("/tmp/p/d")',
+      'fd=os.open("/tmp/p/d",os.O_RDONLY|os.O_DIRECTORY)',
+      'os.rmdir("/tmp/p/d")',
+      'os.rename("/tmp/p","/tmp/real")',
+      'shutil.copyfile("/tmp/src-probe.wasm","/tmp/real/tool.wasm"); os.chmod("/tmp/real/tool.wasm",0o755)',
+      'with open("/tmp/real/input","w") as f: f.write("original\\n")',
+      'def spawn(file,cd=None,opened=None,search=False):',
+      ' a=ctypes.create_string_buffer(256); pid=ctypes.c_int()',
+      ' assert libc.posix_spawn_file_actions_init(a)==0',
+      ' assert libc.posix_spawn_file_actions_addfchdir_np(a,fd)==0',
+      ' assert libc.posix_spawn_file_actions_addclose(a,fd)==0',
+      ' if cd is not None: assert libc.posix_spawn_file_actions_addchdir_np(a,cd)==0',
+      ' if opened is not None: assert libc.posix_spawn_file_actions_addopen(a,0,opened,os.O_RDONLY,0)==0',
+      ' argv=(ctypes.c_char_p*2)(file,None); envp=(ctypes.c_char_p*1)(None)',
+      ' fn=libc.posix_spawnp if search else libc.posix_spawn',
+      ' rc=fn(ctypes.byref(pid),file,a,None,argv,envp)',
+      ' libc.posix_spawn_file_actions_destroy(a)',
+      ' return errno.errorcode[rc] if rc else os.waitstatus_to_exitcode(os.waitpid(pid.value,0)[1])',
+      'results=[spawn(b"/bin/true",cd=b"."),spawn(b"/bin/true",opened=b"."),spawn(b"/bin/pwd",cd=b".."),spawn(b"/bin/cat",opened=b"../input"),spawn(b"../tool.wasm",search=True),spawn(b"/bin/true",opened=b"absent")]',
+      'os.mkdir("/tmp/g")',
+      'os.makedirs("/tmp/g/p/d")',
+      'os.close(fd); fd=os.open("/tmp/g/p/d",os.O_DIRECTORY|os.O_RDONLY)',
+      'os.rmdir("/tmp/g/p/d"); os.rmdir("/tmp/g/p"); os.rename("/tmp/g","/tmp/grand")',
+      'results.append(spawn(b"/bin/pwd",cd=b"./..//../."))',
+      'print(results,flush=True)',
+    ].join('\n');
+    const r = await kernel.run(['python3', '-c', src], { cwd: '/tmp', user: 'cone' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stderr, '');
+    assert.match(r.stdout, /\/tmp\/grand\n\[0, 0, 0, 0, 0, 'ENOENT', 0\]\n$/);
+    assert.match(r.stdout, /^\/tmp\/real\noriginal\nexe=\/tmp\/real\/tool.wasm /);
+  });
+}
+
+test('a relative open file action follows the held directory when it is renamed before open (#2356)', {
+  timeout: 90000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  await install(kernel, 'wasm-coreutils');
+  await kernel.users.add({ name: 'cone' });
+  const opts = { cwd: '/tmp', user: 'cone' };
+  let parent,
+    armed = false,
+    moved = false;
+  setTestSyscallHook(async (c) => {
+    if (c.pid !== parent) return;
+    if (c.op === 'proc-alarm') armed = true;
+    if (armed && !moved && c.op === 'fd-open-vfs') {
+      moved = true;
+      const rename = await kernel.run(['mv', 'action-dir', 'renamed-dir'], opts);
+      assert.equal(rename.status, 0, rename.stderr);
+    }
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  const src = [
+    'import ctypes,os,signal',
+    'os.mkdir("action-dir")',
+    'with open("action-dir/input","w") as f: f.write("hello\\n")',
+    'fd=os.open("action-dir",os.O_DIRECTORY|os.O_RDONLY)',
+    'libc=ctypes.CDLL(None); a=ctypes.create_string_buffer(256); pid=ctypes.c_int()',
+    'assert libc.posix_spawn_file_actions_init(a)==0',
+    'assert libc.posix_spawn_file_actions_addfchdir_np(a,fd)==0',
+    'assert libc.posix_spawn_file_actions_addopen(a,0,b"input",os.O_RDONLY,0)==0',
+    'argv=(ctypes.c_char_p*2)(b"/bin/cat",None); envp=(ctypes.c_char_p*1)(None)',
+    'signal.alarm(0)',
+    'rc=libc.posix_spawn(ctypes.byref(pid),argv[0],a,None,argv,envp)',
+    'assert rc==0,os.strerror(rc)',
+    'assert os.waitpid(pid.value,0)[1]==0',
+  ].join('\n');
+  const r = await kernel.run(['python3', '-c', src], {
+    ...opts,
+    onStarted: (pid) => {
+      parent = pid;
+    },
+  });
+  assert.equal(moved, true, r.stderr);
+  assert.deepEqual(r, { status: 0, stdout: 'hello\n', stderr: '' });
+});
 
 const SPAWN = [
   'import ctypes, errno, os',

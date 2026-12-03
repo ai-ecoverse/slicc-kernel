@@ -113,6 +113,8 @@ export interface SpawnWasmOptions {
   cwdCheck?: () => Promise<CwdAnswer>;
   cwdParent?: HeldOptions['cwdParent'];
   cwdUp?: HeldOptions['cwdUp'];
+  atDirectory?: HeldOptions['atDirectory'];
+  directoryParent?: HeldOptions['directoryParent'];
   cwdRoute?: () => { root: string; id: string } | null;
   cwdChdir?: ChangeDirectory;
   ignored?: number;
