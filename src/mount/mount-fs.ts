@@ -5,11 +5,13 @@ import { chain } from '../fs/owners.ts';
 import {
   type CopyOptions,
   type DirectoryMatch,
+  directoryRef,
   type FsStat,
   inodeOf,
   type KernelFs,
   type LinkSource,
   lutimesOf,
+  type MkdirOptions,
   mayLink,
   type NewOwner,
   normalizePath,
@@ -470,9 +472,22 @@ function inodeless(mount: Mount, attr: DriverAttr): boolean {
   return true;
 }
 
+const directoryRefs = new WeakMap<
+  object,
+  { mount: Mount; path: string; id: number | string | undefined }
+>();
+
+function mountedDirectory(attr: DriverAttr, path: string, mount: Mount) {
+  if (attr.kind !== 'directory') return {};
+  const ref = {};
+  directoryRefs.set(ref, { mount, path, id: attr.directoryKey ?? attr.ino });
+  return { [directoryRef]: ref };
+}
+
 function statOf(attr: DriverAttr, path: string, mount: Mount): FsStat {
   const mtime = new Date(attr.mtime);
   return {
+    ...mountedDirectory(attr, path, mount),
     isFile: attr.kind === 'file',
     isDirectory: attr.kind === 'directory',
     isSymbolicLink: attr.kind === 'symlink',
@@ -1630,12 +1645,9 @@ class MountFs implements KernelFs {
     );
   }
 
-  async mkdir(
-    path: string,
-    options: { recursive?: boolean; owner?: NewOwner } = {},
-    redirects = 0
-  ): Promise<void> {
+  async mkdir(path: string, options: MkdirOptions = {}, redirects = 0): Promise<void> {
     const found = this.at(path);
+    const parentId = this.mkdirParent(path, found, options.parent);
     if (!found) {
       return this.based(
         [path],
@@ -1648,11 +1660,16 @@ class MountFs implements KernelFs {
     const real = normalizePath(path);
     this.writable(mount, real);
     const { owner } = options;
-    if (!options.recursive) {
+    if (!options.recursive || options.parent) {
       if (rel === '/') throw errnoError('EEXIST', real);
       const made = await this.driverOwner(found, real, owner, true);
       this.table.forget(mount, real);
-      await mount.conn.call({ op: 'mkdir', path: rel, ...made });
+      await mount.conn.call({
+        op: 'mkdir',
+        path: rel,
+        ...(parentId !== undefined && { parentId }),
+        ...made,
+      });
       return;
     }
     const parts = rel.split('/').filter(Boolean);
@@ -1667,6 +1684,21 @@ class MountFs implements KernelFs {
       this.table.forget(mount, full);
       await mount.conn.call({ op: 'mkdir', path: sub, ...made });
     }
+  }
+
+  private mkdirParent(
+    path: string,
+    found: Located | undefined,
+    ref: object | undefined
+  ): number | string | undefined {
+    if (!ref) return;
+    const expected = directoryRefs.get(ref);
+    if (!expected && !found) return;
+    if (!expected || expected.mount !== found?.mount || expected.path !== parentOf(path))
+      throw errnoError('ESTALE', path);
+    if (!expected.mount.caps.checkedMkdir || expected.id === undefined)
+      throw errnoError('ENOTSUP', path);
+    return expected.id;
   }
 
   private checkAttaching(entry: string, options: { recursive?: boolean; file?: boolean }): void {

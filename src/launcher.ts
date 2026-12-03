@@ -4421,6 +4421,7 @@ export class Launcher {
         port2,
         tmpfs(),
         {
+          checkedMkdir: true,
           symlinks: true,
           links: true,
           fifos: true,

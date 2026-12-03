@@ -1,10 +1,12 @@
 import { OpfsFs, type WriteSession } from '../fs/opfs.ts';
-import type { FsStat, KernelFs } from '../fs/types.ts';
+import { directoryRef, type FsStat, type KernelFs } from '../fs/types.ts';
+import { parentOf } from '../fs/walk.ts';
 import { type FilesystemHandlers, fsError, type OpenFlags } from './driver.ts';
 import { mediumSlot } from './medium.ts';
 import type { DriverAttr, DriverCapabilities, DriverEntry } from './protocol.ts';
 
 export const FSA_CAPABILITIES: DriverCapabilities = {
+  checkedMkdir: true,
   listingStats: true,
   ranges: true,
   sessions: true,
@@ -42,6 +44,8 @@ function attrOf(st: FsStat): DriverAttr {
 
 export function kernelFsHandlers(fs: SessionFs): Handlers {
   const handles = new Map<number, Opened>();
+  const keys = new WeakMap<object, string>();
+  const parents = new Map<string, { path: string; ref: object }>();
   let nextFh = 0;
   const handle = (fh: number): Opened => {
     const found = handles.get(fh);
@@ -57,7 +61,18 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
     }
   }
   return {
-    getattr: async (path) => attrOf(await fs.lstat(path)),
+    async getattr(path) {
+      const st = await fs.lstat(path);
+      const attr = attrOf(st),
+        ref = st[directoryRef];
+      if (!ref) return attr;
+      const key = keys.get(ref) ?? crypto.randomUUID();
+      keys.set(ref, key);
+      parents.delete(key);
+      if (parents.size >= 4096) parents.delete(parents.keys().next().value!);
+      parents.set(key, { path, ref });
+      return { ...attr, directoryKey: key };
+    },
     readdir: async (path) =>
       (await fs.readdirStat(path)).flatMap(([name, st]): DriverEntry[] => {
         if (!st) return [];
@@ -89,7 +104,12 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
       handles.delete(fh);
       if (h.session !== undefined) await (await h.session).close();
     },
-    mkdir: (path) => fs.mkdir(path),
+    async mkdir(path, _owner, parentId) {
+      if (parentId === undefined) return fs.mkdir(path);
+      const parent = typeof parentId === 'string' && parents.get(parentId);
+      if (!parent || parent.path !== parentOf(path)) throw fsError('ESTALE', path);
+      await fs.mkdir(path, { parent: parent.ref });
+    },
     async rmdir(path) {
       if (!(await fs.lstat(path)).isDirectory) throw fsError('ENOTDIR', path);
       if ((await fs.readdir(path)).length > 0) throw fsError('ENOTEMPTY', path);
