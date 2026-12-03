@@ -101,6 +101,7 @@ export interface WasmWorkerLike {
 export interface SpawnWasmOptions {
   pid: number;
   hostname?: string | undefined;
+  boot?: number;
   admission: Admission;
   atRoot?: AtRoot;
   changes?: SharedArrayBuffer;
@@ -470,7 +471,7 @@ function openLane(
   };
 }
 
-function processInit(
+export function processInit(
   opts: SpawnWasmOptions,
   sab: SharedArrayBuffer,
   umask: number,
@@ -485,6 +486,7 @@ function processInit(
     env: opts.env,
     cwd: opts.cwd,
     hostname: opts.hostname,
+    ...(opts.boot !== undefined ? { boot: opts.boot } : {}),
     sab,
     umask,
     cred,
@@ -511,9 +513,10 @@ function processInit(
 
 function inherited(
   opts: SpawnWasmOptions
-): Pick<WasmProcessOptions, 'ignored' | 'umask' | 'cred' | 'dumpable'> {
+): Pick<WasmProcessOptions, 'ignored' | 'umask' | 'cred' | 'dumpable' | 'boot'> {
   return {
     ...(opts.ignored ? { ignored: opts.ignored } : {}),
+    ...(opts.boot !== undefined ? { boot: opts.boot } : {}),
     ...(opts.umask !== undefined ? { umask: opts.umask } : {}),
     ...(opts.cred ? { cred: opts.cred } : {}),
     ...(opts.dumpable === false && { dumpable: false }),
@@ -592,7 +595,7 @@ function embedderOptions(opts: SpawnWasmOptions): Partial<WasmProcessOptions> {
   };
 }
 
-function processOptions(
+export function processOptions(
   opts: SpawnWasmOptions,
   header: Int32Array,
   hooks: Pick<
@@ -684,6 +687,7 @@ export function threadInit(
     args: opts.args,
     env: opts.env,
     cwd: opts.cwd,
+    ...(opts.boot !== undefined ? { boot: opts.boot } : {}),
     sab,
     cred: copyCred(cred),
     owners: opts.owners === true,

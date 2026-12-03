@@ -250,6 +250,24 @@ describe('the Computer example Worker', { concurrency: false }, () => {
     assert.equal(boot.held, 0, JSON.stringify(boot));
   });
 
+  test('/sys and /dev read the kernel boot time, not 1970, in every process (#1854)', async (t) => {
+    if (skipped(t)) return;
+    const look = () =>
+      exec(
+        'sleep 1.2; stat -c \'%Y\' /sys /sys/class /sys/bus /dev; while read -r key value; do if [ "$key" = btime ]; then echo "$value"; fi; done < /proc/stat; date +%s'
+      );
+    const first = await look();
+    const second = await look();
+    for (const r of [first, second]) assert.equal(r.stderr, '', JSON.stringify(r));
+    const [a, b] = [first, second].map((r) => r.stdout.trim().split('\n'));
+    const now = Number(a.pop());
+    b.pop();
+    const btime = a.at(-1);
+    assert.deepEqual(a, [btime, btime, btime, btime, btime]);
+    assert.deepEqual(b, a);
+    assert.ok(Math.abs(now - Number(btime)) < 86_400, `boot ${btime}, ${now} now`);
+  });
+
   test('streams output before the run exits', async (t) => {
     if (skipped(t)) return;
     const events = await streamed('echo one; sleep 1; echo two >&2; sleep 1; echo three');

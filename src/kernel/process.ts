@@ -690,6 +690,7 @@ const PR_SET_DUMPABLE = 4;
 const HOSTS_ONLY = new Resolver({ routes: new Routes() });
 
 export interface WasmProcessOptions {
+  boot?: number;
   atRoot?: AtRoot | undefined;
   dumpable?: boolean;
   perCallNonblock?: boolean;
@@ -2100,7 +2101,7 @@ export class WasmProcess {
         ? pathReference(path, tree.stat(path, !req.nofollow))
         : memoryFile(tree.read(path), path, req.position);
     if (inSys(path)) {
-      const sys = new SysTree(() => this.options.devices?.list() ?? []);
+      const sys = new SysTree(() => this.options.devices?.list() ?? [], this.options.boot);
       return snapshot(sys);
     }
     const binfmts = inBinfmtMisc(path) ? await this.binfmtList() : [];
