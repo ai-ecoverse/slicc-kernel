@@ -403,7 +403,13 @@ function workerCalls(
       dying.serve(req, async () => {
         const hook = 'path' in req && testSyscallHook();
         if (hook)
-          await hook({ pid: process.pid, op: 'path-request', path: req.path, onBlock: () => {} });
+          await hook({
+            pid: process.pid,
+            op: 'path-request',
+            path: req.path,
+            request: req.op,
+            onBlock: () => {},
+          });
         const run = () => processCall(process, req, setup, thread && threadCancel(thread), block);
         if (req.rootVersion === undefined) return run();
         const step = req.op === 'spawn-step' ? req.step : req;

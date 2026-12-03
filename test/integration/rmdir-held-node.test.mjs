@@ -4,6 +4,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { setTestSyscallHook } from '../../dist/testing.js';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { UnlinkedKeeper } from '../../src/fs/unlinked.ts';
 import { FdTable } from '../../src/kernel/fd-table.ts';
@@ -13,7 +14,7 @@ import { HeldPaths } from '../../src/mount/mount-fs.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 import { dispatchSyncFs } from '../../src/realm/sync-fs-dispatch.ts';
 import { mintSyncFsToken, revokeSyncFsToken } from '../../src/realm/sync-fs-token-registry.ts';
-import { HOLD_READ } from '../../src/realm/sync-fs-wire.ts';
+import { HOLD_READ, HOLD_RELOOKUP } from '../../src/realm/sync-fs-wire.ts';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 
@@ -132,7 +133,8 @@ for (const lookup of ['lstat', 'readdir-stat', 'stat through a symlink']) {
     await changes.rename('/next', '/dir');
     const after = (await ask({ op: 'stat' })).json;
     assert.notEqual(before.ino, after.ino);
-    const hold = ({ ino, gen }) => ask({ op: 'hold', mode: 3 | HOLD_READ, ino, gen });
+    const hold = ({ ino, gen }, extra = 0) =>
+      ask({ op: 'hold', mode: 3 | HOLD_READ | extra, ino, gen });
     const promote = async (handle, ino) => {
       const result = await proc.syscall({
         op: 'fd-open-vfs',
@@ -155,6 +157,10 @@ for (const lookup of ['lstat', 'readdir-stat', 'stat through a symlink']) {
     const read = await proc.syscall({ op: 'fd-read', fd, max: 64 });
     assert.deepEqual(read.bytes, bytes);
     assert.equal(delayed.errno, 'ENOENT');
+    assert.deepEqual((await hold(before, HOLD_RELOOKUP)).json, { relookup: true });
+    assert.equal(holds.heldIds().length, 1);
+    await changes.rm('/dir', { recursive: true });
+    assert.equal((await hold(after, HOLD_RELOOKUP)).errno, 'ENOENT');
   });
 }
 
@@ -196,6 +202,53 @@ for (const op of ['unlink', 'rename']) {
     const read = async (fd) => (await proc.syscall({ op: 'fd-read', fd, max: 64 })).bytes;
     assert.equal(new TextDecoder().decode(await read(old)), 'old\n');
     assert.deepEqual(await read(current), bytes);
+  });
+}
+
+for (const reader of ['wasix-python', 'wasm-bash']) {
+  test(`a plain ${reader} open across atomic rename-over reads the replacement without ENOENT`, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce' });
+    t.after(() => kernel.terminate());
+    await install(kernel, reader);
+    const path = '/tmp/current';
+    await kernel.writeFile(path, 'old');
+    await kernel.writeFile('/tmp/new', 'complete replacement');
+    await kernel.writeFile(
+      '/node_modules/replacer/package.json',
+      JSON.stringify({
+        name: 'replacer',
+        slicc: { commands: { replacer: { abi: 'js', module: 'main.mjs' } } },
+      })
+    );
+    await kernel.writeFile(
+      '/node_modules/replacer/main.mjs',
+      "export default async function main(ctx) { await ctx.fs.rename('/tmp/new', '/tmp/current'); return 0; }"
+    );
+    let holds = 0;
+    setTestSyscallHook(async ({ path: asked, request }) => {
+      if (asked !== path || request !== 'hold' || ++holds !== 2) return;
+      const result = await kernel.run(['replacer'], { cwd: '/' });
+      assert.equal(result.status, 0, result.stderr);
+    });
+    t.after(() => setTestSyscallHook(undefined));
+    const argv =
+      reader === 'wasix-python'
+        ? [
+            'python3',
+            '-c',
+            "with open('/tmp/current') as held, open('/tmp/current') as current: print(held.read(), current.read(), sep='|', end='')",
+          ]
+        : [
+            'bash',
+            '-c',
+            'exec 3</tmp/current || exit; exec 4</tmp/current || exit; IFS= read -r -u3 old; IFS= read -r -u4 new; printf "%s|%s" "$old" "$new"',
+          ];
+    const result = await kernel.run(argv, { cwd: '/' });
+    assert.ok(holds >= 2, result.stderr);
+    assert.deepEqual(
+      [result.status, result.stdout, result.stderr],
+      [0, 'old|complete replacement', '']
+    );
   });
 }
 

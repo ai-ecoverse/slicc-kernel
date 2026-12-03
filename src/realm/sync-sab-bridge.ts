@@ -4,6 +4,7 @@ import {
   type DirectoryRoute,
   parseSyncFsStat,
   parseSyncFsUsage,
+  ReplacedLookup,
   SYNC_FS_OPS,
   SYNC_FS_READ_ONLY,
   SYNC_FS_REQUEST_TIMEOUT_MS,
@@ -257,8 +258,10 @@ function holds(
       if (mode === 3) {
         const reply = json({ op: 'hold', path, mode: mode | want, ...holdSeen(seen) }, path) as
           | number
+          | { relookup: true }
           | { handle: number; real: string };
         if (typeof reply !== 'object' || reply === null) return reply;
+        if ('relookup' in reply) throw new ReplacedLookup(path);
         reals.set(reply.handle, reply.real);
         return reply.handle;
       }

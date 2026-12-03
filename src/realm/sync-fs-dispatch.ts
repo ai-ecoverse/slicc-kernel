@@ -44,6 +44,7 @@ import {
   type DirectoryRoute,
   HOLD_CREATED,
   HOLD_READ,
+  HOLD_RELOOKUP,
   HOLD_WRITE,
   type SyncFsOp,
   type SyncFsRequest,
@@ -546,14 +547,24 @@ async function opening(entry: SyncFsTokenEntry, path: string, mode: number): Pro
   }
 }
 
-async function stillThere(entry: SyncFsTokenEntry, path: string, real: string, req: SyncFsRequest) {
+type LookupState = 'same' | 'missing' | 'replaced';
+
+async function lookupState(
+  entry: SyncFsTokenEntry,
+  path: string,
+  real: string | undefined,
+  req: SyncFsRequest
+): Promise<LookupState> {
   const r = entry.replacements;
-  if (!r) return;
+  if (!r) return 'same';
   const changed = (p: string) =>
     req.gen === undefined ? req.ino !== undefined : r.changedSince(p, req.gen);
-  if (!changed(path) && (real === path || !changed(real))) return;
-  const st = await entry.fs.stat(real).catch(() => undefined);
-  if (!st || (req.ino !== undefined && st.ino !== req.ino)) throw syncError('ENOENT', path);
+  const at = real ?? path;
+  const unresolved = real === undefined && req.ino !== undefined;
+  if (!unresolved && !changed(path) && (at === path || !changed(at))) return 'same';
+  const st = await entry.fs.stat(at).catch(() => undefined);
+  if (!st) return 'missing';
+  return req.ino === undefined || st.ino === req.ino ? 'same' : 'replaced';
 }
 
 async function writing(entry: SyncFsTokenEntry, path: string, mode: number): Promise<void> {
@@ -577,16 +588,16 @@ async function holdOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest)
     if (req.nofollow && (await entry.fs.lstat(path).catch(() => undefined))?.isSymbolicLink) {
       throw syncError('ELOOP', path);
     }
-    const real = await entry.fs.realpath?.(path, true).catch(() => path);
+    const real = await entry.fs.realpath?.(path, true).catch(() => undefined);
     await writing(entry, real ?? path, mode);
     if (mode & ACCESS_BITS) await entry.source?.open(path, real);
     const at = real ?? path;
-    await stillThere(entry, path, at, req);
+    const state = await lookupState(entry, path, real, req);
     if (req.nofollow && !(await ownEntry(entry, path, at))) continue;
     const fid = req.ino === undefined ? undefined : await idOf(entry, at);
     const changed = (p: string) => r?.missed(p) || r?.changedSince(p, gen) || r?.inFlight?.(p);
     if (!changed(path) && (at === path || !changed(at)))
-      return json(await heldOpen(entry, path, real, req, fid));
+      return json(await heldOpen(entry, path, real, req, fid, state));
     if (at !== path) await r?.landed?.(at);
   }
 }
@@ -596,9 +607,13 @@ async function heldOpen(
   path: string,
   real: string | undefined,
   req: SyncFsRequest,
-  fid: string | undefined
-): Promise<number | { handle: number; real: string } | null> {
-  const access = (req.mode ?? 0) & ACCESS_BITS;
+  fid: string | undefined,
+  state: LookupState
+): Promise<number | { handle: number; real: string } | { relookup: true } | null> {
+  const mode = req.mode ?? 0;
+  if (state === 'replaced' && mode & HOLD_RELOOKUP) return { relookup: true };
+  if (state !== 'same') throw syncError('ENOENT', path);
+  const access = mode & ACCESS_BITS;
   const handle = entry.hold?.(path, true, true, real, undefined, req.ino, fid, access);
   if (handle === undefined) return null;
   await entry.announceHold?.(real ?? path, fid, ((req.mode ?? 0) & HOLD_CREATED) !== 0);

@@ -41,6 +41,24 @@ export type AccessKind = 'open' | 'access' | 'eaccess' | 'follow';
 export const HOLD_READ = 4;
 export const HOLD_WRITE = 8;
 export const HOLD_CREATED = 16;
+export const HOLD_RELOOKUP = 32;
+
+export class ReplacedLookup extends Error {
+  readonly code = 'EAGAIN';
+}
+
+const MAX_OPEN_RELOOKUPS = 16;
+
+export function retryOpenLookup<T>(open: () => T, refresh?: () => void): T {
+  for (let retries = 0; ; retries++) {
+    try {
+      return open();
+    } catch (err) {
+      if (!(err instanceof ReplacedLookup) || retries === MAX_OPEN_RELOOKUPS) throw err;
+      refresh?.();
+    }
+  }
+}
 
 export type SyncFsOp = (typeof SYNC_FS_OPS)[number];
 

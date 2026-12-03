@@ -22,7 +22,9 @@ import {
   directoryBasis,
   HOLD_CREATED,
   HOLD_READ,
+  HOLD_RELOOKUP,
   HOLD_WRITE,
+  retryOpenLookup,
   type SyncFsBridgeStat,
   type SyncFsPosixBridge,
   withWriteHold,
@@ -1210,6 +1212,21 @@ export class WasiFds {
       return this.regular(path, undefined, oflags, rights, fdflags, mode, true);
     }
     if (exclusive && !nofollow && this.isLink(path)) throw new WasiError('EEXIST');
+    return retryOpenLookup(
+      () => this.openNamed(path, oflags, rights, fdflags, mode, nofollow, exclusive),
+      () => (this.fs as { invalidate?(): void }).invalidate?.()
+    );
+  }
+
+  private openNamed(
+    path: string,
+    oflags: number,
+    rights: bigint,
+    fdflags: number,
+    mode: number | undefined,
+    nofollow: boolean,
+    exclusive: boolean
+  ): number {
     const s = nofollow ? this.lstatOrMissing(path) : this.statOrMissing(path);
     if (s?.isSymbolicLink) throw new WasiError(exclusive ? 'EEXIST' : 'ELOOP');
     if (exclusive && s) throw new WasiError('EEXIST');
@@ -1362,7 +1379,7 @@ export class WasiFds {
     fdflags: number
   ): number | undefined {
     if (!st || buffer.handle === undefined || buffer.handle < 0) return undefined;
-    const hold = this.fs.hold?.(path, true, true, undefined, HOLD_READ, {
+    const hold = this.fs.hold?.(path, true, true, undefined, HOLD_READ | HOLD_RELOOKUP, {
       gen: st.gen,
       ...(this.nofollow && { nofollow: true }),
       ...(st.ino !== undefined && { ino: st.ino }),
@@ -1428,7 +1445,7 @@ export class WasiFds {
     if (!readable) this.writeOnly.add(buffer);
     const file = new LocalFile(buffer, readable, writable, (fdflags & FDFLAGS.APPEND) !== 0);
     file.nonblock = (fdflags & FDFLAGS.NONBLOCK) !== 0;
-    file.ino = existing?.ino;
+    file.ino = buffer.bound?.ino;
     return file;
   }
 
@@ -1448,9 +1465,7 @@ export class WasiFds {
     const seen = reply ? reply.seen : this.fs.changes?.now();
     const st = reply?.st ?? (existing?.ranged || !existing ? this.fs.stat(path) : existing);
     const ranged = st.ranged ? st.size : undefined;
-    const asked =
-      (want & 4 ? HOLD_READ : 0) | (want & 2 ? HOLD_WRITE : 0) | (made ? HOLD_CREATED : 0);
-    const asking = this.fs.owners ? asked : asked & ~HOLD_CREATED;
+    const asking = holdMode(want, oflags, made && this.fs.owners === true);
     const handle = this.fs.hold?.(path, true, true, undefined, asking, {
       gen: st.gen,
       ...(this.nofollow ? { nofollow: true } : {}),
@@ -1702,6 +1717,12 @@ function entryOf(info: FdInfo): WasiEntry | undefined {
     append: ((info.flags ?? 0) & O_APPEND) !== 0,
     ...(info.pathOnly ? { pathOnly: true as const } : {}),
   };
+}
+
+function holdMode(want: number, oflags: number, created: boolean): number {
+  const access = (want & 4 ? HOLD_READ : 0) | (want & 2 ? HOLD_WRITE : 0);
+  const lookup = oflags & (OFLAGS.CREAT | OFLAGS.EXCL | OFLAGS.TRUNC) ? 0 : HOLD_RELOOKUP;
+  return access | lookup | (created ? HOLD_CREATED : 0);
 }
 
 function wantOf(oflags: number, rights: bigint): number {

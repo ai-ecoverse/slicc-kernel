@@ -33,7 +33,10 @@ import {
   type DirectoryRoute,
   HOLD_CREATED,
   HOLD_READ,
+  HOLD_RELOOKUP,
   HOLD_WRITE,
+  ReplacedLookup,
+  retryOpenLookup,
   type SyncFsBridgeStat,
   type SyncFsFileIo,
   type SyncFsPosixBridge,
@@ -1127,7 +1130,7 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       if (Fs.isDir(mode)) {
         call(() => bridge.mkdir(path, perm));
       } else if (Fs.isFile(mode)) {
-        const exclusive = opening.get(h.Fs);
+        const exclusive = opening.get(h.Fs)?.exclusive;
         call(() =>
           bridge.create
             ? bridge.create(path, perm, exclusive !== undefined, exclusive)
@@ -1254,7 +1257,16 @@ function takeHold(h: LiveHelpers, stream: LiveFsStream, created: boolean): void 
   const bridge = h.bridgeOf(node);
   const mode = want | (created && bridge.owners ? HOLD_CREATED : 0);
   const seen = s.stat && { gen: s.stat.gen, ...(s.stat.ino !== undefined && { ino: s.stat.ino }) };
-  const handle = h.call(() => bridge.hold?.(liveNodePath(node), true, true, undefined, mode, seen));
+  const lookup = !created && opening.get(h.Fs)?.relookup ? HOLD_RELOOKUP : 0;
+  let handle;
+  try {
+    handle = bridge.hold?.(liveNodePath(node), true, true, undefined, mode | lookup, seen);
+  } catch (err) {
+    if (!(err instanceof ReplacedLookup)) throw toErrno(h.Fs, err);
+    node.parent.live.listed?.delete(node.name);
+    if (inCache(h.Fs, node)) h.Fs.hashRemoveNode?.(node);
+    throw err;
+  }
   if (handle === undefined) return;
   stream.sliccHold = { handle, refs: 1 };
   (s.handles ??= new Map()).set(handle, want);
@@ -1455,7 +1467,7 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
   };
 }
 
-const opening = new WeakMap<LiveFsApi, boolean | undefined>();
+const opening = new WeakMap<LiveFsApi, { exclusive: boolean; relookup: boolean } | undefined>();
 const O_EXCL = 0o200;
 
 function trackOpenFlags(Fs: LiveFsApi): void {
@@ -1464,9 +1476,18 @@ function trackOpenFlags(Fs: LiveFsApi): void {
   opening.set(Fs, undefined);
   Fs.open = function (this: unknown, ...args: unknown[]) {
     const previous = opening.get(Fs);
-    opening.set(Fs, (Number(args[1]) & O_EXCL) !== 0);
+    const [path, flags] = args;
+    const plain =
+      flags === 'r' ||
+      flags === 'r+' ||
+      (typeof flags === 'number' && !(flags & (O_CREAT | O_EXCL | 0o1000)));
+    const relookup = typeof path === 'string' && plain && !!Fs.hashRemoveNode;
+    opening.set(Fs, { exclusive: (Number(flags) & O_EXCL) !== 0, relookup });
     try {
-      return open.apply(this, args);
+      return retryOpenLookup(() => open.apply(this, args));
+    } catch (err) {
+      if (err instanceof ReplacedLookup) throw toErrno(Fs, err);
+      throw err;
     } finally {
       opening.set(Fs, previous);
     }
