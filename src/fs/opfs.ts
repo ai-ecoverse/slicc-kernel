@@ -2819,7 +2819,8 @@ export class OpfsFs implements KernelFs {
     root: RenameRoot,
     intent: string,
     copies: Copies,
-    emptyBackup?: string
+    emptyBackup?: string,
+    lock?: string
   ) {
     const { ino, ...owner } = root;
     const entries = await this.meta.get([from, to]);
@@ -2833,7 +2834,7 @@ export class OpfsFs implements KernelFs {
         mark
       );
     }
-    if (!emptyBackup) await this.releaseSource(intent, from, to, mark.ino as number);
+    if (!emptyBackup) await this.releaseSource(intent, from, to, mark.ino as number, lock);
     this.movePending(from, to);
     await this.restamp(to, copies);
     this.changed(from, to);
@@ -2950,14 +2951,27 @@ export class OpfsFs implements KernelFs {
     parent: FileSystemDirectoryHandle,
     name: string,
     copies: Copies,
-    rest: string
+    rest: string,
+    vacantOnly = false
   ): Promise<void> {
-    if (handle.kind === 'file') return this.copyBytes(handle, parent, name, { copies }, rest);
-    await copies.manifest?.record(await copiedEntry(handle, rest));
+    if (handle.kind === 'file')
+      return this.copyBytes(handle, parent, name, { copies, vacantOnly }, rest);
+    if (vacantOnly && (await this.handleExists(parent, name))) throw fsError('EEXIST', name);
     const dir = await this.io(parent.getDirectoryHandle(name, { create: true }));
     this.others++;
+    await this.duplicateContents(handle, dir, copies, rest, vacantOnly);
+  }
+
+  private async duplicateContents(
+    handle: FileSystemDirectoryHandle,
+    dir: FileSystemDirectoryHandle,
+    copies: Copies,
+    rest: string,
+    vacantOnly = false
+  ) {
+    await copies.manifest?.record(await copiedEntry(handle, rest));
     for await (const child of handle.values())
-      await this.duplicate(child, dir, child.name, copies, rest + '/' + child.name);
+      await this.duplicate(child, dir, child.name, copies, rest + '/' + child.name, vacantOnly);
   }
 
   private readonly hiddenBackups = new Set<string>();
@@ -3142,6 +3156,73 @@ export class OpfsFs implements KernelFs {
     await this.dropSwapIntent(intent, backup);
   }
 
+  private async vacantLegacyGeneration(
+    from: string,
+    to: string,
+    generation: number
+  ): Promise<boolean> {
+    const [mark, ...parents] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
+      from,
+      ...prefixes(parentOf(to)),
+    ]);
+    return (
+      mark?.vacated === true &&
+      mark.ino === generation &&
+      !mark.copyCommit &&
+      !parents.some((p) => p?.vacated || p?.link !== undefined) &&
+      (await this.meta.under(to)).length === 0
+    );
+  }
+
+  private async resumeVacantLegacy(
+    intent: string,
+    rename: NonNullable<MetaEntry['rename']>,
+    generation: number
+  ): Promise<boolean> {
+    const { from, to, root } = rename;
+    const stage = /^\..+\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+    if (!root || rename.replace || stage.test(baseOf(from)) || stage.test(baseOf(to))) return false;
+    const source = await this.swapEntry(from),
+      parent = await this.swapEntry(parentOf(to));
+    if (source?.kind !== 'directory' || parent?.kind !== 'directory') return false;
+    const name = baseOf(to);
+    const target = await this.locked(to, async () => {
+      if (
+        !(await this.vacantLegacyGeneration(from, to, generation)) ||
+        (await this.handleExists(parent, name))
+      )
+        return undefined;
+      return parent.getDirectoryHandle(name, { create: true });
+    });
+    if (!target) return false;
+    for await (const _ of target.keys()) return false;
+    const copies = new Copies(this.meta, intent);
+    await this.meta.remove([manifestRoot(intent)]);
+    try {
+      await this.duplicateContents(source, target, copies, '', true);
+    } catch (err) {
+      if ((err as { code?: string }).code === 'EEXIST') return false;
+      throw err;
+    }
+    await copies.manifest?.flush();
+    if (
+      !(await this.vacantLegacyGeneration(from, to, generation)) ||
+      (await this.root.resolve(source))?.join('/') !== from.slice(1) ||
+      (await this.root.resolve(target))?.join('/') !== to.slice(1)
+    )
+      return false;
+    await this.commitPrivateCopy(
+      from,
+      to,
+      { ...root, ino: generation },
+      intent,
+      copies,
+      undefined,
+      rename.lock
+    );
+    return true;
+  }
+
   private async resumeCopiedTree(
     intent: string,
     rename: NonNullable<MetaEntry['rename']>
@@ -3153,16 +3234,16 @@ export class OpfsFs implements KernelFs {
       return this.releaseSource(intent, from, commit.to, mark.ino, rename.lock);
     }
     if (mark?.vacated && mark.ino !== undefined && mark.ino !== root?.ino) {
-      if (!mark.copyCommit)
-        return this.releaseSource(
-          intent,
-          from,
-          to,
-          mark.ino,
-          rename.lock,
-          !root || placed?.ino !== root.ino
-        );
-      return this.retireIntent(intent);
+      if (mark.copyCommit) return this.retireIntent(intent);
+      if (!placed && (await this.resumeVacantLegacy(intent, rename, mark.ino))) return;
+      return this.releaseSource(
+        intent,
+        from,
+        to,
+        mark.ino,
+        rename.lock,
+        !root || placed?.ino !== root.ino
+      );
     }
     const left = await this.real(from);
     await this.meta.remove([manifestRoot(intent)]);
@@ -3481,11 +3562,12 @@ export class OpfsFs implements KernelFs {
     handle: FileSystemFileHandle,
     dir: FileSystemDirectoryHandle,
     name: string,
-    options: { copies?: Copies },
+    options: { copies?: Copies; vacantOnly?: boolean },
     rest: string
   ): Promise<void> {
     const file = await this.io(handle.getFile());
     await options.copies?.manifest?.record(await copiedEntry(handle, rest, file));
+    if (options.vacantOnly && (await this.handleExists(dir, name))) throw fsError('EEXIST', name);
     const made = await this.io(dir.getFileHandle(name, { create: true }));
     const writable = await this.io(made.createWritable());
     try {
