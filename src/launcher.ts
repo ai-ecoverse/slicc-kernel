@@ -4513,6 +4513,7 @@ export class Launcher {
         tmpfs(),
         {
           checkedMkdir: true,
+          checkedCreate: true,
           symlinks: true,
           links: true,
           fifos: true,

@@ -18,11 +18,14 @@ export interface MkdirGuard {
   privateGroup(gid: number): Promise<boolean>;
 }
 
-export interface MkdirOptions {
+export interface CheckedParent {
+  parent: object;
+  checkedAs?: MkdirGuard | 'report';
+}
+
+export interface MkdirOptions extends Partial<CheckedParent> {
   recursive?: boolean;
   owner?: NewOwner;
-  parent?: object;
-  checkedAs?: MkdirGuard | 'report';
 }
 
 export interface FsStat {
@@ -132,7 +135,7 @@ export interface KernelFs {
   symlink(target: string, path: string, owner?: NewOwner): Promise<void>;
   readlink(path: string): Promise<string>;
   realpath?(path: string, follow: boolean): Promise<string>;
-  createExclusive?(path: string, owner?: NewOwner): Promise<void>;
+  createExclusive?(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void>;
   copyFile?(from: string, to: string, options: CopyOptions): Promise<void>;
   readonly rootName?: string;
   chown?(path: string, change: OwnerChange): Promise<void>;

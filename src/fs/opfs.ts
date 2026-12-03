@@ -42,6 +42,7 @@ import {
 } from './rename-cleanup.ts';
 import { manifestRoot, RenameManifest, storedStamps } from './rename-manifest.ts';
 import {
+  type CheckedParent,
   type CopyOptions,
   type DirectoryMatch,
   directoryRef,
@@ -2100,7 +2101,11 @@ export class OpfsFs implements KernelFs {
     await this.createDirectory(parent.handle, baseOf(path), made, owner);
   }
 
-  private async mkdirExcl(path: string, { owner, parent: ref }: MkdirOptions): Promise<void> {
+  private async createInParent(
+    path: string,
+    ref: object | undefined,
+    create: (dir: FileSystemDirectoryHandle, name: string, physical: string) => Promise<void>
+  ): Promise<void> {
     if (normalizePath(path) === '/') throw fsError('EEXIST', path);
     const at = parentOf(path);
     const parent = ref
@@ -2121,36 +2126,29 @@ export class OpfsFs implements KernelFs {
         if (await this.handleExists(dir, name)) throw this.taken(physical, path);
         this.forget(physical);
         this.refuse(physical);
-        await this.createDirectory(dir, name, physical, owner, true);
+        await create(dir, name, physical);
       },
       dir
     );
   }
 
-  async createExclusive(path: string, owner?: NewOwner): Promise<void> {
-    if (normalizePath(path) === '/') throw fsError('EEXIST', path);
-    const parent = await this.exactly(() => this.locate(parentOf(path), true));
-    if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', path);
-    const dir = parent.handle;
-    const name = baseOf(path);
-    const physical = resolvePath(parent.path, name);
-    await this.locked(
-      physical,
-      async () => {
-        if (await this.handleExists(dir, name)) throw this.taken(physical, path);
-        this.forget(physical);
-        this.refuse(physical);
-        const claimed = await this.claimNew(dir, name, 'file', physical);
-        const made = claimed ? await this.claimedLocation(dir, name, claimed, physical) : physical;
-        await this.prepareCreation(made, true);
-        const handle = claimed ?? (await this.io(dir.getFileHandle(name, { create: true })));
-        const now = Date.now();
-        void this.remember(made, handle, true);
-        await this.stampNew(made, owner, false);
-        this.touch(now, parentOf(made), made);
-      },
-      dir
+  private mkdirExcl(path: string, { owner, parent }: MkdirOptions): Promise<void> {
+    return this.createInParent(path, parent, (dir, name, physical) =>
+      this.createDirectory(dir, name, physical, owner, true)
     );
+  }
+
+  createExclusive(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
+    return this.createInParent(path, into?.parent, async (dir, name, physical) => {
+      const claimed = await this.claimNew(dir, name, 'file', physical);
+      const made = claimed ? await this.claimedLocation(dir, name, claimed, physical) : physical;
+      await this.prepareCreation(made, true);
+      const handle = claimed ?? (await this.io(dir.getFileHandle(name, { create: true })));
+      const now = Date.now();
+      void this.remember(made, handle, true);
+      await this.stampNew(made, owner, false);
+      this.touch(now, parentOf(made), made);
+    });
   }
 
   private taken(physical: string, path: string): Error {

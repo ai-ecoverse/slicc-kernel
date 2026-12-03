@@ -3,6 +3,7 @@ import { ancestryOf, permits, permOf, W_OK, X_OK } from '../fs/access.ts';
 import { copyByBytes } from '../fs/copy.ts';
 import { chain } from '../fs/owners.ts';
 import {
+  type CheckedParent,
   type CopyOptions,
   type DirectoryMatch,
   directoryRef,
@@ -1508,17 +1509,23 @@ class MountFs implements KernelFs {
     return copyByBytes(this, source, to, options);
   }
 
-  async createExclusive(path: string, owner?: NewOwner, redirects = 0): Promise<void> {
+  async createExclusive(
+    path: string,
+    owner?: NewOwner,
+    into?: CheckedParent,
+    redirects = 0
+  ): Promise<void> {
     const real = normalizePath(path);
     const found = this.at(real);
-    if (found) return this.createMounted(found, real, owner);
+    if (found) return this.createMounted(found, real, owner, into);
+    if (into) await this.entryParent(real, found, into.parent, into.checkedAs, 'checkedCreate');
     const exclusive = this.base.createExclusive?.bind(this.base);
     if (exclusive) {
       return this.based(
         [path],
         redirects,
-        () => exclusive(path, owner),
-        ([to], n) => this.createExclusive(to as string, owner, n)
+        () => exclusive(path, owner, into),
+        ([to], n) => this.createExclusive(to as string, owner, into, n)
       );
     }
     const there = await this.lstat(path).then(
@@ -1526,10 +1533,16 @@ class MountFs implements KernelFs {
       () => false
     );
     if (there) throw errnoError('EEXIST', path);
+    if (into) throw errnoError('ENOTSUP', path);
     await this.writeFile(path, new Uint8Array(0), owner);
   }
 
-  private async createMounted(found: Located, real: string, owner?: NewOwner): Promise<void> {
+  private async createMounted(
+    found: Located,
+    real: string,
+    owner?: NewOwner,
+    into?: CheckedParent
+  ): Promise<void> {
     const { mount, rel } = found;
     if (rel === '/') throw errnoError('EEXIST', real);
     await mount.conn.call({ op: 'getattr', path: rel }).then(
@@ -1541,6 +1554,10 @@ class MountFs implements KernelFs {
       }
     );
     this.writable(mount, real);
+    if (owner?.fifo && !mount.caps.fifos) throw errnoError('EPERM', real);
+    const parentId =
+      into && (await this.entryParent(real, found, into.parent, into.checkedAs, 'checkedCreate'));
+    if (parentId !== undefined) return this.checkedFile(found, real, parentId, owner);
     if (owner?.fifo) return this.mkfifo(found, real, owner);
     const made = await this.driverOwner(found, real, owner, false);
     const defer = owner?.plainCreate === true && mount.caps.deferredCreate === true;
@@ -1560,6 +1577,29 @@ class MountFs implements KernelFs {
       if (typeof fh !== 'number' || !Number.isSafeInteger(fh) || fh < 0)
         throw errnoError('EIO', real);
       await mount.conn.call({ op: 'release', fh });
+    } finally {
+      this.table.forget(mount, real);
+    }
+  }
+
+  private async checkedFile(
+    found: Located,
+    real: string,
+    parentId: number | string,
+    owner?: NewOwner
+  ): Promise<void> {
+    const { mount, rel } = found,
+      made = await this.driverOwner(found, real, owner, false);
+    await this.table.commit(real);
+    this.table.forget(mount, real);
+    try {
+      await mount.conn.call({
+        op: 'create-checked',
+        path: rel,
+        parentId,
+        kind: owner?.fifo ? 'fifo' : 'file',
+        ...made,
+      });
     } finally {
       this.table.forget(mount, real);
     }
@@ -1655,7 +1695,8 @@ class MountFs implements KernelFs {
   async mkdir(path: string, options: MkdirOptions = {}, redirects = 0): Promise<void> {
     const found = this.at(path);
     const parentId =
-      options.parent && (await this.mkdirParent(path, found, options.parent, options.checkedAs));
+      options.parent &&
+      (await this.entryParent(path, found, options.parent, options.checkedAs, 'checkedMkdir'));
     if (!found) {
       return this.based(
         [path],
@@ -1694,11 +1735,12 @@ class MountFs implements KernelFs {
     }
   }
 
-  private async mkdirParent(
+  private async entryParent(
     path: string,
     found: Located | undefined,
     ref: object,
-    caller: MkdirOptions['checkedAs']
+    caller: CheckedParent['checkedAs'],
+    capability: 'checkedCreate' | 'checkedMkdir'
   ): Promise<number | string | undefined> {
     const expected = directoryRefs.get(ref);
     if (!expected && !found) return;
@@ -1709,7 +1751,7 @@ class MountFs implements KernelFs {
       expected.path !== parentOf(path)
     )
       throw errnoError('ESTALE', path);
-    if (found.mount.caps.checkedMkdir) {
+    if (found.mount.caps[capability]) {
       if (expected.id === undefined) throw errnoError('ENOTSUP', path);
       return expected.id;
     }
