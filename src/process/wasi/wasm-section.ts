@@ -82,6 +82,10 @@ export class Section {
     return decoder.decode(this.bytes.subarray(start, this.at));
   }
 
+  finish(): void {
+    if (this.at !== this.end) throw MALFORMED;
+  }
+
   rest(): Uint8Array {
     return this.bytes.subarray(this.at, this.end);
   }
