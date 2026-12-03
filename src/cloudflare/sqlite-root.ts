@@ -51,6 +51,7 @@ interface Writer {
   visible: number;
   staged: Map<number, Uint8Array>;
   spilled: Set<number>;
+  ended?: 'close' | 'abort';
 }
 
 function nodeOf(row: Record<string, unknown>): NodeRow {
@@ -324,7 +325,7 @@ class Files implements Overlay {
 
   private writer(id: number): Writer {
     const writer = this.writers.get(id);
-    if (!writer) return fail('InvalidStateError', 'the writable was closed');
+    if (!writer || writer.ended) return fail('InvalidStateError', 'the writable was closed');
     return writer;
   }
 
@@ -467,12 +468,16 @@ class Files implements Overlay {
   }
 
   commit(id: number): void {
-    const writer = this.writer(id);
-    const node = this.node(writer.node);
-    if (node && !node.dir) this.land(writer, node);
+    let writer = this.writers.get(id);
+    if (writer?.ended !== 'close') {
+      writer = this.writer(id);
+      const node = this.node(writer.node);
+      if (node && !node.dir) this.land(writer, node);
+      writer.ended = 'close';
+    }
+    this.store.settle();
     this.discard(id);
     this.claims.delete(writer.node);
-    this.store.settle();
   }
 
   private land(writer: Writer, node: NodeRow): void {
@@ -480,7 +485,7 @@ class Files implements Overlay {
     const cutIdx = cut === undefined ? NO_CUT : Math.floor(cut / CHUNK_BYTES);
     const touched = new Set([...writer.staged.keys(), ...writer.spilled]);
     for (const other of this.writers.values()) {
-      if (other === writer || other.node !== node.id || other.visible <= 0) continue;
+      if (other === writer || other.ended || other.node !== node.id || other.visible <= 0) continue;
       this.preserve(other, touched, cutIdx);
     }
     if (cut !== undefined) {
@@ -536,15 +541,22 @@ class Files implements Overlay {
     const writer = this.writers.get(id);
     if (!writer) return;
     for (const idx of [...writer.staged.keys()]) this.unstage(writer, idx);
+    if (writer.spilled.size > 0) {
+      this.store.run('DELETE FROM slicc_staged WHERE writer = ?', id);
+      writer.spilled.clear();
+    }
     this.writers.delete(id);
-    if (writer.spilled.size > 0) this.store.run('DELETE FROM slicc_staged WHERE writer = ?', id);
   }
 
   abandon(id: number): void {
     const writer = this.writers.get(id);
+    if (!writer) return;
+    writer.ended ??= 'abort';
     this.discard(id);
-    const claim = writer && this.claims.get(writer.node);
-    if (writer && claim && !this.writing(writer.node)) this.unclaim(...claim, writer.node);
+    const claim = this.claims.get(writer.node);
+    if (!claim || this.writing(writer.node)) return;
+    this.claims.delete(writer.node);
+    this.unclaim(...claim, writer.node);
   }
 
   private writing(node: number): boolean {
@@ -553,13 +565,13 @@ class Files implements Overlay {
   }
 
   unclaim(parent: number, name: string, id: number): void {
-    this.claims.delete(id);
     this.store.batch(() => {
       const found = this.child(parent, name);
       if (!found || found.id !== id || (found.dir ? this.hasChildren(id) : found.size !== 0))
         return;
-      if (!found.dir && this.writing(id)) this.claims.set(id, [parent, name]);
-      else this.removeTree(id);
+      if (!found.dir && this.writing(id)) return void this.claims.set(id, [parent, name]);
+      this.claims.delete(id);
+      this.removeTree(id);
     });
   }
 
