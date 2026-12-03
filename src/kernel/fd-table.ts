@@ -22,6 +22,7 @@ export type KernelErrno =
   | 'EINVAL'
   | 'ENOENT'
   | 'ENOTDIR'
+  | 'EISDIR'
   | 'ENOEXEC'
   | 'ECHILD'
   | 'ENOSYS'

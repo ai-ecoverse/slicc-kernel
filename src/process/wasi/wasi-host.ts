@@ -11,7 +11,12 @@ import type { HeldCwd } from '../../kernel/held-cwd.ts';
 import type { ProcOwner } from '../../kernel/proc-info.ts';
 import type { FdInfo } from '../../kernel/process.ts';
 import { KERNEL_SIGINFO, kernelSignalWord, SIG, type SigInfo } from '../../kernel/signals.ts';
-import type { SpawnAttributes, SpawnDirectory } from '../../kernel/spawn-setup.ts';
+import type {
+  SpawnAttributes,
+  SpawnDirectory,
+  SpawnOperand,
+  SpawnPurpose,
+} from '../../kernel/spawn-setup.ts';
 import { parentStep } from '../../realm/emscripten-held-cwd.ts';
 import {
   DEPARTED_PARENT,
@@ -340,6 +345,8 @@ export class WasiHost {
 
   tid = 1;
 
+  spawnOperand?: (path: string, purpose: SpawnPurpose) => SpawnOperand;
+  spawnSelect?: () => void;
   spawnSetup?: (
     attrs: SpawnAttributes,
     cwd: string

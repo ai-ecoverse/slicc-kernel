@@ -42,6 +42,98 @@ async function peers(t, options = { locks: null }, indexed = false) {
   return { root, meta, fs, other };
 }
 
+for (const action of ['rename', 'remove']) {
+  test(`a held-directory open excludes a peer ${action} until descriptor installation (#2356)`, {
+    timeout: 12000,
+  }, async (t) => {
+    const queued = Promise.withResolvers();
+    let armed = false;
+    const locks = {
+      query: () => navigator.locks.query(),
+      request: (key, ...args) => {
+        if (armed && key.startsWith('slicc-directory-namespace:')) queued.resolve();
+        return navigator.locks.request(key, ...args);
+      },
+    };
+    const { fs, other } = await peers(t, { locks }, true);
+    await fs.mkdir('/held');
+    const entered = Promise.withResolvers(),
+      release = Promise.withResolvers();
+    const open = fs.withoutDirectoryChanges(async () => {
+      entered.resolve();
+      await release.promise;
+      return (await fs.stat('/held')).ino;
+    });
+    await entered.promise;
+    const ino = (await other.stat('/held')).ino;
+    armed = true;
+    const change = action === 'rename' ? other.rename('/held', '/moved') : other.rm('/held');
+    try {
+      assert.equal(
+        await Promise.race([queued.promise.then(() => true), change.then(() => false)]),
+        true
+      );
+    } finally {
+      release.resolve();
+      await change;
+    }
+    assert.equal(await open, ino);
+    assert.equal(await other.exists('/held'), false);
+    if (action === 'rename') assert.equal((await other.stat('/moved')).ino, ino);
+  });
+}
+
+test('peer removals can overlap while a held-directory open waits for both (#2356)', {
+  timeout: 12000,
+}, async (t) => {
+  const requested = Promise.withResolvers();
+  let watch = false;
+  const locks = {
+    query: () => navigator.locks.query(),
+    request: (key, ...args) => {
+      const result = navigator.locks.request(key, ...args);
+      if (watch && key.startsWith('slicc-directory-namespace:')) requested.resolve(key);
+      return result;
+    },
+  };
+  const { fs, other, root } = await peers(t, { locks }, true);
+  await fs.mkdir('/a');
+  await fs.mkdir('/b');
+  const entered = { a: Promise.withResolvers(), b: Promise.withResolvers() };
+  const release = { a: Promise.withResolvers(), b: Promise.withResolvers() };
+  const remove = root.removeEntry.bind(root);
+  t.mock.method(root, 'removeEntry', async (name, options) => {
+    if (name === 'a' || name === 'b') {
+      entered[name].resolve();
+      await release[name].promise;
+    }
+    return remove(name, options);
+  });
+  const a = fs.rm('/a');
+  let b, open;
+  try {
+    await Promise.race([entered.a.promise, a]);
+    watch = true;
+    b = other.rm('/b');
+    const key = await Promise.race([requested.promise, b]);
+    const queued = async () => (await locks.query()).pending.some((lock) => lock.name === key);
+    assert.equal(await queued(), false, 'the first removal must not block the second');
+    await Promise.race([entered.b.promise, b]);
+    open = fs.withoutDirectoryChanges(async () => 'installed');
+    assert.equal(await queued(), true);
+    release.a.resolve();
+    await a;
+    assert.equal(await queued(), true, 'the remaining removal still excludes the open');
+    release.b.resolve();
+    assert.equal(await open, 'installed');
+    await b;
+  } finally {
+    release.a.resolve();
+    release.b.resolve();
+    await Promise.allSettled([a, b, open]);
+  }
+});
+
 function nextChange(fs, match) {
   const gate = Promise.withResolvers();
   const off = fs.remoteChanges((change) => {

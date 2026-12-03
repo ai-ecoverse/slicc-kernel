@@ -958,6 +958,24 @@ export class OpfsFs implements KernelFs {
     };
   }
 
+  withoutDirectoryChanges<T>(open: () => Promise<T>): Promise<T> {
+    return this.directoryNamespace('exclusive', open);
+  }
+
+  private async directoryNamespace<T>(
+    mode: 'exclusive' | 'shared',
+    op: () => Promise<T>
+  ): Promise<T> {
+    if (this.rootName === undefined) return op();
+    if (!this.locks) throw fsError('ENOTSUP', 'shared directory open');
+    const key = `slicc-directory-namespace:${escapeRoot(this.rootName)}`;
+    let result!: T;
+    await this.locks.request(key, { mode }, async () => {
+      result = await op();
+    });
+    return result;
+  }
+
   private quiet(): Promise<void> {
     if (this.unlocked === 0) return Promise.resolve();
     return new Promise<void>((resolve) => this.idle.push(resolve));
@@ -2931,6 +2949,15 @@ export class OpfsFs implements KernelFs {
   private aloneCalls = 0;
   private aloneDrain: { promise: Promise<void>; resolve: () => void } | undefined;
 
+  readonly insideDirectoryChange = false;
+
+  directoryChange<T>(run: (fs: OpfsFs) => Promise<T>): Promise<T> {
+    if (this.insideDirectoryChange || !this.locks || this.rootName === undefined) return run(this);
+    return this.directoryNamespace('shared', () =>
+      run(view(this, { insideDirectoryChange: true }))
+    );
+  }
+
   async alonePlain(
     name: string,
     inner: (...args: unknown[]) => Promise<unknown>,
@@ -4556,7 +4583,7 @@ for (const [names, op] of [
       (...args: unknown[]) => Promise<unknown>
     >;
     const inner = proto[name] as (...args: unknown[]) => Promise<unknown>;
-    proto[name] = async function (this: OpfsFs, ...args: unknown[]) {
+    const dispatch = async function (this: OpfsFs, ...args: unknown[]) {
       try {
         if (name === 'copyFile' && (args[2] as CopyOptions).exclusive)
           return await this.creationOp(name, args, inner);
@@ -4574,5 +4601,10 @@ for (const [names, op] of [
         throw translate(err, String(args[0]), op, false);
       }
     };
+    proto[name] = REMOVALS.has(name)
+      ? function (this: OpfsFs, ...args: unknown[]) {
+          return this.directoryChange((fs) => dispatch.apply(fs, args));
+        }
+      : dispatch;
   }
 }

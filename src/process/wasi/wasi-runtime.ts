@@ -12,7 +12,7 @@ import {
   type WasmThreadInitMsg,
 } from '../../kernel/protocol.ts';
 import { defaultAction } from '../../kernel/signals.ts';
-import type { SpawnSetupCall } from '../../kernel/spawn-setup.ts';
+import type { SpawnOperand, SpawnSetupCall } from '../../kernel/spawn-setup.ts';
 import type { SyncFsResult } from '../../realm/sync-fs-wire.ts';
 import {
   createSyncFsSabBridge,
@@ -422,6 +422,13 @@ export function wireSpawnSetup(
         kernel: { sys: kernelSys(scoped), call },
         fs: processFs(scoped, init, call, pid, host.o.rootWalk),
       });
+      view.spawnOperand = (path, purpose) =>
+        kernelResult(transport, {
+          op: 'spawn-step',
+          step: { op: 'spawn-operand', path, purpose },
+        }) as SpawnOperand;
+      view.spawnSelect = () =>
+        void kernelResult(transport, { op: 'spawn-step', step: { op: 'spawn-select' } });
       return {
         host: view,
         directory: (next, live) =>
