@@ -2940,18 +2940,22 @@ export class OpfsFs implements KernelFs {
     const commit = reservation.copyCommit?.intent === intent ? reservation.copyCommit : undefined;
     const entries = commit?.entries ?? rename.copiedEntries;
     const [dir, name] = await this.parent(from);
+    const owns = async () => {
+      const [mark, record] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
+        from,
+        intent,
+      ]);
+      return (
+        mark?.vacated === true &&
+        mark.ino === reservation.ino &&
+        record?.rename !== undefined &&
+        record.rename.sourceCleanup === reservation.ino &&
+        record.rename.from === from &&
+        record.rename.at === rename.at &&
+        mark.copyCommit?.intent === reservation.copyCommit?.intent
+      );
+    };
     if (rename.unverifiedSource || !entries) {
-      const owns = async () => {
-        const [mark, record] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
-          from,
-          intent,
-        ]);
-        return (
-          mark?.vacated === true &&
-          mark.ino === reservation.ino &&
-          record?.rename?.sourceCleanup === reservation.ino
-        );
-      };
       return this.inDir(dir, (parent) =>
         removeLegacyEntry(
           parent,
@@ -2969,6 +2973,7 @@ export class OpfsFs implements KernelFs {
           parent,
           name,
           entries,
+          owns,
           signal,
           commit?.indexed ? (paths) => storedStamps(this.meta, intent, paths) : undefined
         )

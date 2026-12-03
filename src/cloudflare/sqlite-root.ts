@@ -859,7 +859,12 @@ class SqliteDirectoryHandle extends SqliteHandle {
     {
       recursive = false,
       sliccExpectedHandle,
-    }: { recursive?: boolean; sliccExpectedHandle?: SqliteHandle } = {}
+      sliccExpectedFile,
+    }: {
+      recursive?: boolean;
+      sliccExpectedHandle?: SqliteHandle;
+      sliccExpectedFile?: Pick<File, 'size' | 'lastModified'>;
+    } = {}
   ): Promise<void> {
     this.present();
     valid(name);
@@ -870,6 +875,13 @@ class SqliteDirectoryHandle extends SqliteHandle {
       if (
         sliccExpectedHandle &&
         (sliccExpectedHandle.files !== files || sliccExpectedHandle.id !== found.id)
+      )
+        return fail('InvalidModificationError');
+      if (
+        sliccExpectedFile &&
+        (found.dir ||
+          found.size !== sliccExpectedFile.size ||
+          found.modified !== sliccExpectedFile.lastModified)
       )
         return fail('InvalidModificationError');
       if (found.dir && !recursive && files.hasChildren(found.id)) {

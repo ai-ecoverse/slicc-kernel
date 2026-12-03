@@ -146,6 +146,7 @@ class SqliteMeta implements MetaStore, Overlay {
   }
 
   async fresh(paths: readonly string[]): Promise<Array<MetaEntry | undefined>> {
+    for (const path of paths) this.cache.delete(path);
     return this.get(paths);
   }
 
