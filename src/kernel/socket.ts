@@ -3,6 +3,7 @@ import type { Datagram, InetAddr, KernelDgram } from './dgram.ts';
 import { type KernelErrno, KernelError, type KernelFile, type PollState } from './fd-table.ts';
 import { type Destination, Routes } from './net/routes.ts';
 import { SwitchConn } from './net/switch-conn.ts';
+import { TlsDeadline } from './net/tls-deadline.ts';
 import type { TlsClientSupport } from './net/tls-uplink.ts';
 import type { NetworkUplink, UplinkConn } from './net/uplink.ts';
 import { hostPort, uplinkLink } from './net/uplink-socket.ts';
@@ -310,11 +311,17 @@ export class KernelSocket implements KernelFile {
     this.state = 'listening';
     this.listenerCred ??= cred;
   }
-  async accept(signal?: AbortSignal, nonblock = false): Promise<KernelSocket> {
+  async accept(signal?: AbortSignal, nonblock = false, secures = false): Promise<KernelSocket> {
     for (;;) {
       if (this.state !== 'listening') throw new KernelError('EINVAL');
+      if (Boolean(this.serving) !== secures)
+        throw new KernelError('EOPNOTSUPP', 'accept must match the TLS mode of the listener');
       const next = this.queue.shift();
       if (next) {
+        if (this.serving) {
+          next.tlsFrom = this.serving;
+          next.tlsDeadline = new TlsDeadline(this.serving.timeoutMs, () => next.close());
+        }
         this.room.wake();
         return next;
       }
@@ -423,8 +430,9 @@ export class KernelSocket implements KernelFile {
     this.tlsDial = true;
     return this.dial(addr, route, secure);
   }
-  serving: { release(): void } | undefined;
-  tlsFrom: { release(): void } | undefined;
+  serving: { timeoutMs: number; release(): void } | undefined;
+  tlsFrom: KernelSocket['serving'];
+  tlsDeadline: TlsDeadline | undefined;
   pending: (() => void) | undefined;
   private served = false;
   private tlsDial = false;
@@ -475,6 +483,10 @@ export class KernelSocket implements KernelFile {
     signal.addEventListener('abort', abandon, { once: true });
     try {
       made = await make(view);
+      if (signal.aborted || this.state === 'closed') {
+        made.conn.close();
+        throw signal.reason ?? new KernelError('ECONNRESET');
+      }
     } catch (err) {
       if (!(signal.aborted && keeps(signal.reason))) {
         view.close();
@@ -493,6 +505,8 @@ export class KernelSocket implements KernelFile {
       this.changes.wake();
     });
     this.link = { ...plain, ...(raw.peer ? { peer: raw.peer } : {}) };
+    this.tlsDeadline?.finish();
+    this.tlsDeadline = undefined;
     this.tlsFrom = undefined;
     this.changes.wake();
     return made.info;
@@ -639,6 +653,8 @@ export class KernelSocket implements KernelFile {
     const was = this.state;
     if (this.abortive && was === 'connected') this.abort();
     this.state = 'closed';
+    this.tlsDeadline?.close();
+    this.tlsDeadline = undefined;
     this.dialing?.abort(new KernelError('ECONNABORTED'));
     this.dialing = undefined;
     if (was === 'listening') {

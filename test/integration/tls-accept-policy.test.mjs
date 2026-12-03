@@ -43,6 +43,25 @@ test('a bound TLS socket becomes a listener only after its policy is ready (#233
   assert.ok(listener.serving);
 });
 
+test('an unclaimed accepted TLS connection closes at its dequeue deadline (#2331)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const net = new LoopbackNet();
+  const listener = net.socket('inet');
+  await listener.listenTls(2, undefined, async () => ({ timeoutMs: 50, release() {} }));
+  t.after(() => listener.close());
+  const [incoming, peer] = KernelSocket.pair(net, 'inet');
+  t.after(() => peer.close());
+  listener.offer(incoming);
+  t.mock.timers.tick(100);
+  const accepted = await listener.accept(undefined, true, true);
+  const signal = accepted.tlsDeadline.signal;
+  t.mock.timers.tick(49);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.match(signal.reason.message, /ERR_TLS_HANDSHAKE_TIMEOUT/);
+  assert.equal((await peer.read(1)).length, 0);
+});
+
 test('a pending server connection rejects client TLS before creating an engine session (#2331)', async (t) => {
   const socket = pending(t, 'inet');
   const policy = socket.tlsFrom;

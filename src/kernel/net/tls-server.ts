@@ -7,6 +7,7 @@ import {
   type TlsServerInfo,
   tlsServer,
 } from './tls-client.ts';
+import { TlsDeadline, timedOut } from './tls-deadline.ts';
 import {
   TLS_KEYLOG,
   TLS_SERVER_REQUEST_CERT,
@@ -154,14 +155,13 @@ function timeoutOf(req: ServeRequest): number {
   return ms;
 }
 
-const timedOut = new KernelError('EPROTO', 'ERR_TLS_HANDSHAKE_TIMEOUT: TLS handshake timeout');
-
-function handshakeSignal(proc: SecureProcess, ms: number) {
-  const timer = new AbortController();
-  const id = setTimeout(() => timer.abort(timedOut), ms);
+function handshakeSignal(proc: SecureProcess, ms: number, accepted?: TlsDeadline) {
+  const deadline = accepted ?? new TlsDeadline(ms);
   return {
-    signal: AbortSignal.any([handshakeAbort(proc), timer.signal]),
-    done: () => clearTimeout(id),
+    signal: AbortSignal.any([handshakeAbort(proc), deadline.signal]),
+    done: () => {
+      if (!accepted) deadline.finish();
+    },
   };
 }
 
@@ -265,7 +265,7 @@ export async function serveSecure(
     );
   const server = shared ?? (await serverOf(proc, req));
   const { engine, leaf, alpn, store, flags } = server;
-  const limit = handshakeSignal(proc, server.timeoutMs);
+  const limit = handshakeSignal(proc, server.timeoutMs, socket.tlsDeadline);
   const { pausedAt, select } = pausing(limit.signal);
   const certs = (flags & CERT_FLAGS) !== 0;
   const run = socket

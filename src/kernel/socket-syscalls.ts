@@ -419,15 +419,14 @@ async function accept(
   peer: SockAddr | undefined;
 }> {
   const listener = socketAt(proc.fds, fd);
-  if (listener.serving && !secures)
-    throw new KernelError(
-      'EOPNOTSUPP',
-      "accept: a tls listener's connections go only to an accept that secures them"
-    );
-  const waits = !nonblock && !pollFile(listener).readable;
-  const socket = await listener.accept(waits ? proc.blocking() : undefined, nonblock);
-  socket.tlsFrom = listener.serving;
-  return { fd: proc.fds.install(new OpenFile(socket), 3), peer: socket.peer };
+  const waits = !nonblock && Boolean(listener.serving) === secures && !pollFile(listener).readable;
+  const socket = await listener.accept(waits ? proc.blocking() : undefined, nonblock, secures);
+  try {
+    return { fd: proc.fds.install(new OpenFile(socket), 3), peer: socket.peer };
+  } catch (err) {
+    socket.close();
+    throw err;
+  }
 }
 
 const NOT_HTTP_PORTS = new Set([
