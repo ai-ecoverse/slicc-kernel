@@ -26,6 +26,7 @@
    Promises:
      Exclusion        no two processes believe they hold the file where one holds it exclusive
      Agree            once nothing is in flight, the leader's table is what every process was told
+     Bounded          once nothing is in flight, the leader holds no aborted controller
      Interruptible    a process a signal reaches in flock() returns from it
 
    The fixes, each a constant. LockService.cfg has them all: it is the code once the three
@@ -41,6 +42,11 @@
                       process's abort signal: a signal ends the wait with EINTR, and one that
                       came before settled ends it when lead() serves the ask, unless the lock
                       is free by then
+     FixStaleCancel   the leader keeps a cancel for an ask it has not served only while a
+                      request() for that id waits for settled (`serving`), and drops the
+                      controller when the last one is done: a cancel that crossed the old
+                      leader's grant and reaches the next leader finds no request and is
+                      ignored (#2398)
      FixMirror        a follower's mirror drops its lock when an fset of another kind fails, as
                       FlockTable.set on the leader did: flockSet's `else drop(owner)`, which
                       flockWait's first try goes through too
@@ -54,20 +60,22 @@
 
    Bounds: three kernels (two of them are needed for every bug, three for the hand-over ones), one
    crash, MaxOps flock() calls in all: 3 for LockService.cfg (seconds, as npm test runs it), and for
-   each Broken one the fewest that break it (2, or 3 for Mirror), so every configuration stays
+   each Broken one the fewest that break it (2, or 3 for Mirror and StaleCancel), so every configuration stays
    under 2 GB on a CI runner. LockService.cfg declares SYMMETRY Followers: the kernels other than
    First are interchangeable (nothing in the model orders them), which halves the states it
-   stores, and is sound for its invariants; the Broken and liveness configurations do without it.
-   MaxOps = 4 holds too (295 M states without the symmetry, 6 to 10 min on 8 cores): run that by hand
+   stores, and is sound for its invariants; of the Broken and liveness configurations only
+   BrokenStaleCancel uses it, to stay under 2 GB.
+   MaxOps = 4 holds too (259 M states without the symmetry, 6 to 10 min on 8 cores): run that by hand
    after changing the model. LockService.cfg checks the invariants; LockServiceLive.cfg checks
    Interruptible, a liveness property, with the fixes in the code and MaxOps = 2 (seconds; it
    holds at 3 too, in 4 min).
 
    Code (compared with this model; `npm run models -- --stamp LockService` after comparing again):
      src/kernel/lock-service.ts LockService.lead d2677da6
-     src/kernel/lock-service.ts LockService.receive bb997cf8
+     src/kernel/lock-service.ts LockService.receive d5098d58
      src/kernel/lock-service.ts LockService.answered 0ad7e356
-     src/kernel/lock-service.ts LockService.request 85b3255f
+     src/kernel/lock-service.ts LockService.request 088729cf
+     src/kernel/lock-service.ts LockService.done 7d207299
      src/kernel/lock-service.ts LockService.serve 27e5b3fc
      src/kernel/lock-service.ts LockService.reassert 74203025
      src/kernel/lock-service.ts LockService.adopt 9f899399
@@ -81,7 +89,7 @@
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS Kernels, First, MaxOps,  \* flock() calls in all
-          MaxCrashes, FixCancel, FixLeadSignals, FixMirror, Timing
+          MaxCrashes, FixCancel, FixLeadSignals, FixMirror, FixStaleCancel, Timing
 
 NoK == "nokernel"
 NoId == <<NoK, 0>>
@@ -140,6 +148,7 @@ AskMsg(id, from, a) == M("ask", id, from, NoK, a.op, a.kind, "none")
 Cancel(id, from) == M("cancel", id, from, NoK, "none", "none", "none")
 
 Known(id) == \E g \in granted : g[1] = id
+Deferred(id) == \E d \in 1..Len(deferred) : deferred[d].id = id
 KnownRes(id) == (CHOOSE g \in granted : g[1] = id)[2]
 
 \* A leader whose settled resolved runs lead()'s and request()'s continuations before any task.
@@ -328,8 +337,8 @@ Receive(k) ==
                    /\ msgs' = Append(msgs, Reply(m.id, k, m.from, "EINTR"))
                    /\ granted' = granted \cup {<<m.id, "EINTR">>}
                    /\ UNCHANGED <<table, belief, pc, sig, pending, nid, deferred, cancelled>>
-              ELSE /\ cancelled' = IF FixCancel /\ ~Known(m.id) THEN cancelled \cup {m.id}
-                                   ELSE cancelled
+              ELSE /\ cancelled' = IF FixCancel /\ ~Known(m.id) /\ (~FixStaleCancel \/ Deferred(m.id))
+                                     THEN cancelled \cup {m.id} ELSE cancelled
                    /\ UNCHANGED <<table, belief, pc, sig, pending, nid, msgs, waits, deferred, granted>>
      ELSE \* an ask: request()
        IF Known(m.id)
@@ -343,7 +352,8 @@ Receive(k) ==
             /\ msgs' = msgs \o s.out
             /\ waits' = s.w
             /\ granted' = s.g
-            /\ UNCHANGED <<belief, pc, sig, pending, nid, deferred, cancelled>>
+            /\ cancelled' = cancelled \ {m.id}
+            /\ UNCHANGED <<belief, pc, sig, pending, nid, deferred>>
   /\ UNCHANGED <<alive, leader, settled, want, abortable, own, ops, crashes, reassertAt, crashAt>>
 
 \* lead(), once settled: its own pending asks, served as
@@ -383,8 +393,10 @@ ServeDeferred(l) ==
      /\ waits' = s.w
      /\ granted' = s.g
   /\ deferred' = Tail(deferred)
+  /\ cancelled' = IF \E d \in 2..Len(deferred) : deferred[d].id = Head(deferred).id THEN cancelled
+                  ELSE cancelled \ {Head(deferred).id}
   /\ UNCHANGED <<alive, leader, settled, belief, pc, want, sig, abortable, pending, nid, cursor,
-                 cancelled, own, ops, crashes, reassertAt, crashAt>>
+                 own, ops, crashes, reassertAt, crashAt>>
 
 \* FlockTable.wait of a remote ask, woken by a drop, finds the lock free
 Wake(l, w) ==
@@ -479,6 +491,9 @@ Quiet ==
 Agree ==
   Quiet => /\ waits = {}
            /\ \A k \in Kernels : alive[k] => table[leader][k] = belief[k]
+
+\* An aborted controller for an ask not served yet does not outlive the requests for its id.
+Bounded == Quiet => cancelled = {}
 
 Interruptible == \A k \in Kernels : sig[k] ~> (pc[k] = "idle" \/ ~alive[k])
 ====

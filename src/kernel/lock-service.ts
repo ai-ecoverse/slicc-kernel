@@ -107,6 +107,7 @@ export class LockService implements KernelLocks {
   private nextFlock = 1;
   private readonly granted = new Map<string, { errno?: string; ok?: unknown }>();
   private readonly waiting = new Map<string, AbortController>();
+  private readonly serving = new Map<string, number>();
   private settled = Promise.resolve();
   private pruner: ReturnType<typeof setInterval> | undefined;
   readonly flocks: KernelLocks['flocks'];
@@ -191,7 +192,7 @@ export class LockService implements KernelLocks {
     if (!this.leader || data.from === undefined) return;
     if (data.adopt) return this.adopt(data.from, data.adopt);
     if (data.cancel !== undefined) {
-      if (this.granted.has(data.cancel)) return;
+      if (this.granted.has(data.cancel) || !this.serving.has(data.cancel)) return;
       const cancelled = this.waiting.get(data.cancel) ?? new AbortController();
       this.waiting.set(data.cancel, cancelled);
       return cancelled.abort();
@@ -210,16 +211,26 @@ export class LockService implements KernelLocks {
   private async request(from: string, id: string, ask: Ask): Promise<void> {
     const known = this.granted.get(id);
     if (known) return void this.channel.postMessage({ id, to: from, ...known });
-    await this.settled;
+    this.serving.set(id, (this.serving.get(id) ?? 0) + 1);
     let reply: { ok?: unknown; errno?: string };
     try {
+      await this.settled;
       reply = { ok: (await this.serve(ask, from, id)) ?? null };
     } catch (err) {
       reply = { errno: (err as { code?: string }).code ?? 'EIO' };
+    } finally {
+      this.done(id);
     }
     this.granted.set(id, reply);
     if (this.granted.size > 4096) this.granted.delete(this.granted.keys().next().value as string);
     this.channel.postMessage({ id, to: from, ...reply });
+  }
+
+  private done(id: string): void {
+    const left = (this.serving.get(id) ?? 1) - 1;
+    if (left > 0) return void this.serving.set(id, left);
+    this.serving.delete(id);
+    this.waiting.delete(id);
   }
 
   private ownerFor(kernel: string, owner: number): number {
