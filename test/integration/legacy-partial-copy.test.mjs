@@ -109,6 +109,16 @@ for (const difference of ['same size', 'extra', 'kind', 'metadata'])
     }
   );
 
+function retryClock(t) {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  return async (meta, intent) => {
+    const [entry] = await meta.under(intent);
+    assert.ok(entry.rename.retry.until > now);
+    now = entry.rename.retry.until;
+  };
+}
+
 for (const backend of ['memory', 'SQLite'])
   test(
     'a marked ' + backend + ' migration resumes after an interruption between files',
@@ -124,7 +134,9 @@ for (const backend of ['memory', 'SQLite'])
         }
         return read.apply(this, args);
       });
-      await assert.rejects(new OpfsFs(root, meta).reconcile(), { code: 'EIO' });
+      const due = retryClock(t);
+      await new OpfsFs(root, meta).reconcile();
+      await due(meta, intent);
       cut.mock.restore();
       const target = await root.getDirectoryHandle('new'),
         first = await target.getFileHandle('a');
@@ -160,7 +172,9 @@ test('the empty migration directory is bound before the first source snapshot is
     );
     throw Object.assign(Error('interrupted before first file'), { code: 'EIO' });
   });
-  await assert.rejects(new OpfsFs(root, meta).reconcile(), { code: 'EIO' });
+  const due = retryClock(t);
+  await new OpfsFs(root, meta).reconcile();
+  await due(meta, intent);
   stop.mock.restore();
   assert.deepEqual(await Array.fromAsync((await root.getDirectoryHandle('new')).keys()), []);
   const again = new OpfsFs(root, meta);
@@ -196,7 +210,9 @@ for (const backend of ['memory', 'SQLite'])
         },
       };
     });
-    await assert.rejects(new OpfsFs(root, meta).reconcile(), { name: 'QuotaExceededError' });
+    const due = retryClock(t);
+    await new OpfsFs(root, meta).reconcile();
+    await due(meta, intent);
     stop.mock.restore();
     assert.equal(partialObserved, true);
     const target = await root.getDirectoryHandle('new');

@@ -153,6 +153,12 @@ class SqliteMeta implements MetaStore, Overlay {
     this.store.batch(() => this.write(path, change(this.read(path))));
   }
 
+  async updateDurably(path: string, change: MetaChange): Promise<void> {
+    await this.update(path, change);
+    this.store.flush();
+    if (this.store.dirty) throw new Error('metadata checkpoint did not flush');
+  }
+
   async updateMany(changes: ReadonlyArray<MetaUpdate>): Promise<void> {
     this.store.batch(() => {
       for (const { path, change } of changes) this.write(path, change(this.read(path)));

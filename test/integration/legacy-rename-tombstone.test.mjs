@@ -161,7 +161,10 @@ test('an interrupted migration commits its manifest before a later replay sees a
     await move(...args);
     if (args[0] === '/old') throw Object.assign(Error('interrupted'), { code: 'EIO' });
   });
-  await assert.rejects(new OpfsFs(root, meta).reconcile(), { code: 'EIO' });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  await new OpfsFs(root, meta).reconcile();
+  now = (await meta.under(path))[0].rename.retry.until;
   crash.mock.restore();
   assert.equal((await meta.get(['/old']))[0].copyCommit.intent, path);
   const peer = new OpfsFs(root, meta);

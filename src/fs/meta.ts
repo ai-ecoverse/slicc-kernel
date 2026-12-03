@@ -34,6 +34,7 @@ export interface MetaEntry {
     migration?: { generation: number; source: string; parent: string; target: string };
     unverifiedSource?: true;
     sourceCleanup?: number;
+    retry?: { until: number; delay: number };
     physicalSource?: string;
     copiedEntries?: CleanupEntry[];
     emptyBackup?: string;
@@ -67,6 +68,7 @@ export interface MetaStore {
   get(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
   fresh?(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
   update(path: string, change: MetaChange): Promise<void>;
+  updateDurably?(path: string, change: MetaChange): Promise<void>;
   updateMany?(changes: ReadonlyArray<MetaUpdate>): Promise<void>;
   move(
     from: string,
