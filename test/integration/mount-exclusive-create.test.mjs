@@ -191,6 +191,34 @@ for (const emscripten of ['glue', 'kernel'])
     );
   });
 
+test('checked file and FIFO creation use one vacancy probe on a standard OPFS directory', async (t) => {
+  const probes = [],
+    creates = [],
+    names = new Set(['file', 'pipe']);
+  await probe(
+    t,
+    async (_mount, kernel) => {
+      const dir = await kernel.root.getDirectoryHandle('standard-dir', { create: true });
+      Object.defineProperty(dir, 'createExclusiveChild', { value: undefined });
+      for (const method of ['getFileHandle', 'getDirectoryHandle']) {
+        const original = dir[method].bind(dir);
+        t.mock.method(dir, method, (name, options) => {
+          if (names.has(name)) {
+            if (options?.create) {
+              creates.push(name);
+              names.delete(name);
+            } else probes.push(name);
+          }
+          return original(name, options);
+        });
+      }
+    },
+    `check('ok',()=>create('/standard-dir/file'));check('ok',()=>fifo('/standard-dir/pipe'));`
+  );
+  assert.deepEqual(creates, ['file', 'pipe']);
+  assert.deepEqual(probes, ['file', 'pipe']);
+});
+
 test('a detached OPFS parent refuses a checked file or FIFO without creating a child', async (t) => {
   let parent;
   await probe(

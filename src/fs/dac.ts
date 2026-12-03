@@ -387,7 +387,13 @@ async function creationTarget(
   const writable = permits(g.cred, perm, W_OK | X_OK);
   if (exclusiveOp !== undefined) {
     if (!permits(g.cred, perm, X_OK)) deny(g, exclusiveOp, path);
-    if (await lookupEntry(g.fs, entryIn(dir, path), writable && !parent.readonly))
+    const precedence =
+      exclusiveOp === 'mkdir' ||
+      !writable ||
+      parent.readonly ||
+      !parent[directoryRef] ||
+      fs.mayChange !== undefined;
+    if (precedence && (await lookupEntry(g.fs, entryIn(dir, path), writable && !parent.readonly)))
       throw fsError('EEXIST', path);
   }
   if (parent.readonly) throw fsError('EROFS', path);

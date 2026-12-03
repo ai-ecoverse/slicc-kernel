@@ -2232,13 +2232,34 @@ export class OpfsFs implements KernelFs {
           const where = await this.io(this.root.resolve(dir)).catch(() => null);
           if (!where || `/${where.join('/')}` !== parent.path) throw fsError('ESTALE', path);
         }
-        if (await this.handleExists(dir, name)) throw this.taken(physical, path);
+        await this.checkCreation(
+          dir,
+          name,
+          physical,
+          path,
+          ref !== undefined && canClaimChild(dir)
+        );
         this.forget(physical);
-        this.refuse(physical);
         await create(dir, name, physical);
       },
       dir
     );
+  }
+
+  private async checkCreation(
+    dir: FileSystemDirectoryHandle,
+    name: string,
+    physical: string,
+    path: string,
+    atomic: boolean
+  ) {
+    if (!atomic && (await this.handleExists(dir, name))) throw this.taken(physical, path);
+    try {
+      this.refuse(physical);
+    } catch (err) {
+      if (atomic && (await this.handleExists(dir, name))) throw this.taken(physical, path);
+      throw err;
+    }
   }
 
   private mkdirExcl(path: string, { owner, parent }: MkdirOptions): Promise<void> {
