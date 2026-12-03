@@ -44,6 +44,7 @@ export function childGroup(
 }
 
 export interface SpawnFrame {
+  pid: number;
   child: WasmProcess;
   directory(next?: SpawnDirectory, live?: boolean): Promise<string>;
   close(): Promise<void>;
@@ -84,6 +85,7 @@ export class SpawnLane {
         if (this.frame || this.pending !== undefined) throw new KernelError('EBUSY');
         this.frame = this.enter(req.attrs, req.cwd);
         this.launched = false;
+        return { ok: true, kind: 'json', json: this.frame.pid };
       } else if (req.op === 'spawn-step') {
         if (!this.frame) throw new KernelError('EINVAL');
         if (this.pending !== undefined) throw new KernelError('EBUSY');

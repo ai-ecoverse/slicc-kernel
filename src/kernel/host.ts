@@ -53,7 +53,7 @@ import { type Admission, JsThreads, jsThreadCap } from './js-threads.ts';
 import type { KernelLocks } from './lock-service.ts';
 import type { HttpHandles } from './net/http-syscalls.ts';
 import type { Resolver } from './net/resolver.ts';
-import type { BinfmtLine, MountLine, ProcessListing } from './proc-info.ts';
+import type { BinfmtLine, MountLine } from './proc-info.ts';
 import {
   isWasmSyscall,
   type StateListener,
@@ -155,7 +155,8 @@ export interface SpawnWasmOptions {
   shownPid?: number;
   kill?: (pid: number, sig: number, info?: SigInfo) => boolean | Promise<boolean>;
   writesBack?: (pid: number) => boolean;
-  processes?: (viewer: Cred) => ProcessListing;
+  processes?: WasmProcessOptions['processes'];
+  reservePid?: () => number;
   sudo?: WasmProcessOptions['sudo'];
   visudo?: WasmProcessOptions['visudo'];
   crontab?: WasmProcessOptions['crontab'];
@@ -635,6 +636,7 @@ export function processOptions(
     kill: opts.kill,
     ...(opts.writesBack ? { writesBack: opts.writesBack } : {}),
     processes: opts.processes,
+    reservePid: opts.reservePid,
     ...(opts.sudo ? { sudo: opts.sudo } : {}),
     ...(opts.visudo ? { visudo: opts.visudo } : {}),
     ...(opts.crontab ? { crontab: opts.crontab } : {}),

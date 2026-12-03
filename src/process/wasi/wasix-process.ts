@@ -2,6 +2,7 @@ import { longParent, overName, PATH_MAX } from '../../fs/limits.ts';
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
 import type { FdInfo } from '../../kernel/process.ts';
 import type { SpawnAttributes, SpawnDirectory } from '../../kernel/spawn-setup.ts';
+import { descriptorPath } from '../fd-path.ts';
 import { FDFLAGS, OFLAGS, RIGHTS } from './wasi-abi.ts';
 import { normalize, WasiError } from './wasi-files.ts';
 import { WasiExit, type WasiHost } from './wasi-host.ts';
@@ -100,6 +101,9 @@ export class WasixProcess {
     }
     this.componentLimit(req.name, cwd);
     const path = from(cwd, req.name);
+    const alias = scoped ? descriptorPath(path, '/', this.host.o.pid) : undefined;
+    if (alias?.tail)
+      return { file: this.host.execFromDescriptor(alias.fd, alias.tail), search: req.search };
     const file = this.host.lookup(3, path);
     const relative = scoped && !req.name.startsWith('/') && file === normalize(path);
     return { file: relative ? req.name : file, search: req.search };
@@ -171,7 +175,8 @@ export class WasixProcess {
 
   spawn(req: ChildRequest, exec = false): number {
     const blocked = this.inThread() ? this.host.sigmask?.inherited() : undefined;
-    if (!req.attrs && !req.ops?.length) return this.runSpawn(req, exec, undefined, blocked);
+    if (!req.attrs && !req.ops?.length && (exec || !req.name.includes('/')))
+      return this.runSpawn(req, exec, undefined, blocked);
     if (!this.host.spawnSetup) throw new WasiError('ENOSYS');
     this.host.fds.promoteFiles();
     const setup = this.host.spawnSetup(
