@@ -2549,6 +2549,11 @@ export class OpfsFs implements KernelFs {
   private ackBusy = 0;
   private readonly ackMs: number[] = [];
   private readonly ownLocks = new Set<string>();
+  private heldReplayLock?: string;
+
+  private ownsRename(lock: string): boolean {
+    return this.heldReplayLock === lock || this.ownLocks.has(lock);
+  }
   private readonly peerMoves = new Map<string, PeerMove>();
   private readonly peerWaits = new Map<string, Promise<void>>();
   private readonly inflight = new Set<Inflight>();
@@ -2590,14 +2595,14 @@ export class OpfsFs implements KernelFs {
 
   private async learnRenames(): Promise<void> {
     for (const { rename } of await this.meta.under(RENAMES)) {
-      if (rename?.lock === undefined || this.ownLocks.has(rename.lock)) continue;
+      if (rename?.lock === undefined || this.ownsRename(rename.lock)) continue;
       this.notePeer(rename.lock, [rename.from, rename.to]);
     }
   }
 
   private async renamingElsewhere(): Promise<boolean> {
     const { held = [] } = await (this.locks as LockManagerLike).query();
-    return held.some(({ name }) => this.renameHere(name) && !this.ownLocks.has(name as string));
+    return held.some(({ name }) => this.renameHere(name) && !this.ownsRename(name as string));
   }
 
   private lookForRenames(): Promise<void> {
@@ -2613,7 +2618,7 @@ export class OpfsFs implements KernelFs {
           held.some(
             ({ name }) =>
               this.renameHere(name) &&
-              !this.ownLocks.has(name as string) &&
+              !this.ownsRename(name as string) &&
               !this.peerMoves.has(name as string)
           );
         if (unknown()) await this.learnRenames();
@@ -2664,7 +2669,7 @@ export class OpfsFs implements KernelFs {
 
   private peerAt(at: string, listing: boolean, removing = false): PeerMove | undefined {
     for (const move of this.peerMoves.values()) {
-      if (this.ownLocks.has(move.lock)) continue;
+      if (this.ownsRename(move.lock)) continue;
       if (touches(at, move.trees, listing, removing)) return move;
     }
     return undefined;
@@ -2672,6 +2677,7 @@ export class OpfsFs implements KernelFs {
 
   private clashing(from: string, to: string): PeerMove | undefined {
     for (const move of this.peerMoves.values()) {
+      if (move.lock === this.heldReplayLock) continue;
       for (const tree of move.trees) {
         for (const mine of [from, to]) {
           if (tree.some((theirs) => within(mine, theirs) || within(theirs, mine))) return move;
@@ -2692,7 +2698,8 @@ export class OpfsFs implements KernelFs {
           const left = (await this.meta.under(RENAMES))
             .filter((entry) => entry.rename?.lock === move.lock)
             .sort(byIntent);
-          for (const entry of left) await this.finishRename(entry);
+          const inside = view(this, { heldReplayLock: move.lock });
+          for (const entry of left) await inside.finishRename(entry);
         });
       for (const entry of await this.meta.under(RENAMES)) {
         if (entry.rename?.lock !== move.lock) continue;
@@ -3375,7 +3382,10 @@ export class OpfsFs implements KernelFs {
   private async replayWithLock(entry: MetaEntry) {
     const lock = entry.rename?.lock;
     try {
-      if (this.locks && lock) await this.locks.request(lock, () => this.finishRename(entry));
+      if (this.locks && lock)
+        await this.locks.request(lock, () =>
+          view(this, { heldReplayLock: lock }).finishRename(entry)
+        );
       else await this.finishRename(entry);
     } catch (err) {
       await this.deferReplay(entry, err);

@@ -135,7 +135,7 @@ test('an orphan replay waits for the peer already creating its target', {
     peer = new OpfsFs(root, meta, channel);
   await meta.update(intent, (e) => ({
     ...e,
-    rename: { ...e.rename, lock: 'orphan-' + crypto.randomUUID() },
+    rename: { ...e.rename, lock: actor.renameLocks() + crypto.randomUUID() },
   }));
   assert.ok(await actor.peers().joined());
   assert.ok(await peer.peers().joined());
@@ -156,6 +156,8 @@ test('an orphan replay waits for the peer already creating its target', {
     notice.resolve();
     await hear(m);
   });
+  const [orphan] = await meta.under(intent);
+  actor.notePeer(orphan.rename.lock, ['/src', '/dst']);
   const creating = peer.createExclusive('/dst/f');
   await gate.promise;
   const replay = actor.reconcile();
