@@ -1,5 +1,5 @@
 import type { Scrubber } from '@ai-ecoverse/slicc-scrub';
-import { type CatalogEnv, expandDefaults, planDefaults } from './catalog-env.ts';
+import { type CatalogEnv, CatalogPathError, expandDefaults, planDefaults } from './catalog-env.ts';
 import { enableCdp } from './cdp/facade.ts';
 import { CdpHosts } from './cdp/hosts.ts';
 import { CLI_FILE, CLI_MAX, type LeaseCliImage } from './cdp/lease-cli.ts';
@@ -56,7 +56,7 @@ import {
   KERNEL_CALLER,
   sha256,
 } from './fs/integrity.ts';
-import { longParent, PATH_MAX, storedSize } from './fs/limits.ts';
+import { longParent, overPath } from './fs/limits.ts';
 import { META_DB } from './fs/meta.ts';
 import { chain } from './fs/owners.ts';
 import { physicalPathAsync } from './fs/physical-path.ts';
@@ -205,7 +205,6 @@ import {
   parseFstab,
 } from './mount/fstab.ts';
 import {
-  type FetchLike,
   grantConnect,
   type HostfsGrantHook,
   type HostfsTiming,
@@ -295,7 +294,6 @@ export interface LauncherOptions {
   media?: MediaStore;
   onMountPending?: (pending: PendingMedium) => void;
   hostfs?: HostfsGrantHook;
-  hostfsFetch?: FetchLike;
   hostfsTiming?: HostfsTiming;
   processMounts?: ProcessMountPolicy;
   fstabRetries?: readonly number[];
@@ -450,6 +448,7 @@ export interface TerminalSession {
 
 export interface RunResult {
   status: number;
+  launchRefusal?: string;
   signal?: number;
   stdout: Uint8Array;
   stderr: Uint8Array;
@@ -841,7 +840,8 @@ const PASSED: ReadonlySet<unknown> = new Set([
 
 function spawnFailure(err: unknown): never {
   const code = codeOf(err);
-  if (!(err instanceof SpawnError) && isErrno(code)) throw new SpawnError(code);
+  if (!(err instanceof SpawnError) && isErrno(code))
+    throw new SpawnError(code, err instanceof KernelError ? err.detail : undefined);
   throw err;
 }
 
@@ -849,40 +849,40 @@ async function planOrSearch(req: ChildSpawnRequest, s: Searcher): Promise<Planne
   if (req.search !== false) await checkSpelling(req.file, s);
   const bare = !req.file.includes('/') && !COMMAND.test(req.file);
   const searched = bare && req.search !== false;
-  if (searched && (typeof req.search === 'string' || !(await s.listed(req.file)))) {
-    const found = await onPath(req, s);
-    if (found) return found;
-    throw new SpawnError('ENOENT');
-  }
+  if (searched && (typeof req.search === 'string' || !(await s.listed(req.file))))
+    return onPath(req, s);
   return s.plan(req, searched);
 }
 
 async function checkSpelling(file: string, s: Pick<Searcher, 'searchable'>): Promise<void> {
-  if (storedSize(file) >= PATH_MAX) throw new SpawnError('ENAMETOOLONG');
+  if (overPath(file)) throw new SpawnError('ENAMETOOLONG');
   const prefix = longParent(file);
   if (prefix === undefined) return;
-  await s.searchable(prefix || '.');
+  if (file.includes('/')) await s.searchable(prefix || '.');
   throw new SpawnError('ENAMETOOLONG');
 }
 
-async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned | undefined> {
+async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned> {
   const path = typeof req.search === 'string' ? req.search : req.env.PATH;
-  if (typeof path !== 'string') return undefined;
-  let denied = false;
+  if (typeof path !== 'string') throw new SpawnError('ENOENT');
+  let denied: unknown;
+  let last: unknown;
   for (const dir of path.split(':')) {
+    if (overPath(dir)) continue;
+    const spelling = dir === '' ? req.file : `${dir}/${req.file}`;
     const file = dir === '' ? `./${req.file}` : `${dir.replace(/\/+$/, '')}/${req.file}`;
     try {
-      await checkSpelling(dir === '' ? req.file : `${dir}/${req.file}`, s);
+      await checkSpelling(spelling, s);
       await s.searchable(dir === '' ? '.' : dir);
       return await s.plan({ ...req, file });
     } catch (err) {
       const code = codeOf(err);
-      if (code === 'EACCES') denied = true;
-      else if (!PASSED.has(code)) throw err;
+      if (code === 'EACCES') denied = err;
+      else if (PASSED.has(code)) last = err;
+      else throw err;
     }
   }
-  if (denied) throw new SpawnError('EACCES');
-  return undefined;
+  throw denied ?? last ?? new SpawnError('ENOENT');
 }
 
 async function unrunnable(file: {
@@ -1228,10 +1228,7 @@ export class Launcher {
   private readonly media: MediaStore;
   private readonly onMountPending: ((pending: PendingMedium) => void) | undefined;
   private readonly removable = new Map<string, Removable>();
-  private readonly hostfs: Pick<
-    LauncherOptions,
-    'hostfs' | 'hostfsFetch' | 'hostfsTiming' | 'ports'
-  >;
+  private readonly hostfs: Pick<LauncherOptions, 'hostfs' | 'hostfsTiming' | 'ports'>;
 
   get ports(): MakePortPair {
     return this.hostfs.ports ?? messageChannel;
@@ -2243,7 +2240,7 @@ export class Launcher {
         (path) => fs.exists(path),
         plan.target.unset
       );
-      reads.include(undefined, defaults.paths);
+      reads.include(undefined, defaults.paths, defaults.search);
       reads.uncertainEnv ||= defaults.uncertain;
       plan.defaults = defaults.env;
       target = { ...plan.target, env: defaults.proof };
@@ -3253,7 +3250,10 @@ export class Launcher {
     req: Omit<StartRequest, 'program' | 'argv0' | 'args'>,
     seen: Record<string, string>
   ): Promise<LoadedProgram> {
-    const env = { ...(asked.defaults ?? expandDefaults(asked.target.env, seen)), ...req.env };
+    const env = {
+      ...(asked.defaults ?? expandDefaults(asked.target.env, seen, req.env, asked.target.unset)),
+      ...req.env,
+    };
     for (const key of asked.target.unset ?? []) delete env[key];
     delete env[TICKET_ENV];
     const own = env.HOSTNAME;
@@ -4439,15 +4439,10 @@ export class Launcher {
     if (inProcess) return inProcess;
     if (type === 'fsa') return this.fsaDriver(spec);
     if (type === 'hostfs') {
-      const { hostfs, hostfsFetch, hostfsTiming } = this.hostfs;
+      const { hostfs, hostfsTiming } = this.hostfs;
       if (!hostfs)
         throw fsError('ENODEV', 'this kernel has no hostfs hook (createKernel({ hostfs }))');
-      return openHostfs(
-        spec,
-        grantConnect(hostfs, hostfsFetch ?? ((url, init) => fetch(url, init)), hostfsTiming),
-        hostfsTiming,
-        this.ports
-      );
+      return openHostfs(spec, grantConnect(hostfs, hostfsTiming), hostfsTiming, this.ports);
     }
     if (type === 'tmpfs') {
       const { port1, port2 } = this.ports();
@@ -5461,7 +5456,15 @@ export class Launcher {
       ...group,
       ...reserved,
       ...this.identity(account, tagged, options.session),
+    }).catch((cause: unknown) => {
+      if (cause instanceof CatalogPathError) return cause;
+      throw cause;
     });
+    if (handle instanceof CatalogPathError) {
+      const launchRefusal = `${argv[0]}: ${handle.message}`;
+      report(launchRefusal);
+      return { status: NOT_EXECUTABLE, launchRefusal, stdout: concat(out), stderr: concat(err) };
+    }
     options.onStarted?.(handle.pid);
     const status = await handle.exited;
     const signal = handle.termsig();

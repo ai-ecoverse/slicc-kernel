@@ -14,6 +14,17 @@ static void result(const char *label, int rc) {
   printf("%s: %s\n", label, rc < 0 ? strerror(errno) : "ok");
 }
 
+static int parent_miss(const char *op) {
+  struct stat st;
+  if (stat("src", &st)) return 1;
+  if (lstat("parent", &st) != -1 || errno != ENOENT) return 2;
+  alarm(0);
+  if (lstat("parent", &st) != -1 || errno != ENOENT) return 3;
+  if (!strcmp(op, "rename")) return rename("src", "parent/leaf") ? errno : 0;
+  int rv = raw_linkat(AT_FDCWD, "src", AT_FDCWD, "parent/leaf", 0);
+  return rv == -EMLINK ? 0 : rv < 0 ? -rv : 4;
+}
+
 static void hard(int src, const char *from, int dst, const char *to) {
   int rc = raw_linkat(src, from, dst, to, 0);
   if (rc < 0) errno = -rc;
@@ -42,6 +53,7 @@ static int directory_pairs(void) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "parent-miss")) return parent_miss(argv[2]);
   if (argc == 2 && !strcmp(argv[1], "directory-pairs")) return directory_pairs();
   if (argc == 2 && strcmp(argv[1], "proc-root") == 0) {
     struct stat st;

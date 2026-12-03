@@ -1,15 +1,17 @@
-import { type PackageDefault, pathDefault } from './catalog-env.ts';
+import {
+  type EnvDefault,
+  type LiteralDefault,
+  type PackageDefault,
+  pathDefault,
+} from './catalog-env.ts';
+
+export type { EnvDefault, LiteralDefault } from './catalog-env.ts';
+
 import { parseVersion, satisfies } from './fs/engines.ts';
 import { type KernelFs, resolvePath } from './fs/types.ts';
 import { KERNEL_VERSION } from './version.ts';
 
 export type Abi = 'emscripten' | 'wasi' | 'js';
-
-export interface LiteralDefault {
-  literal: string;
-}
-
-export type EnvDefault = string | LiteralDefault;
 
 export interface Command {
   manifests?: readonly string[];
@@ -86,7 +88,21 @@ function inside(pkg: string, rel: unknown): string | undefined {
   return `${pkg}/${clean}`;
 }
 
-type ManifestEnv = Record<string, EnvDefault | null>;
+const INVALID_LIST = Symbol('invalid list');
+type ManifestEnv = Record<string, EnvDefault | null | typeof INVALID_LIST>;
+
+function listDefault(pkg: string, value: object): PackageDefault | typeof INVALID_LIST {
+  const { list, separator } = value as { list?: unknown; separator?: unknown };
+  if (
+    Object.keys(value).length !== 2 ||
+    !Object.hasOwn(value, 'list') ||
+    !Object.hasOwn(value, 'separator') ||
+    typeof list !== 'string' ||
+    (separator !== ':' && separator !== ';' && separator !== ' ')
+  )
+    return INVALID_LIST;
+  return { pkg, value: list.replace(PACKAGE, pkg), separator };
+}
 
 function isLiteral(value: unknown): value is LiteralDefault {
   return (
@@ -106,14 +122,17 @@ function envOf(pkg: string, raw: unknown): ManifestEnv {
     if (typeof value === 'string') env[key] = value.replace(PACKAGE, pkg);
     else if (value === null) env[key] = null;
     else if (isLiteral(value)) env[key] = { literal: value.literal };
+    else if (typeof value === 'object' && ('list' in value || 'separator' in value))
+      env[key] = listDefault(pkg, value);
   }
   return env;
 }
 
-function envFields(merged: ManifestEnv): Pick<Command, 'env' | 'unset'> {
+function envFields(merged: ManifestEnv): Pick<Command, 'env' | 'unset' | 'refused'> {
   const env: Record<string, EnvDefault> = {};
   const unset: string[] = [];
   for (const [key, value] of Object.entries(merged)) {
+    if (value === INVALID_LIST) return { refused: `malformed catalog path list for ${key}` };
     if (value === null) unset.push(key);
     else env[key] = value;
   }
@@ -252,8 +271,11 @@ async function withPackagePaths(
   const env: Record<string, EnvDefault> = {};
   if (provenance) {
     const packageEnv: Record<string, PackageDefault> = {};
-    for (const [key, value] of Object.entries(command.env))
-      if (typeof value === 'string' && pathDefault(key, value)) packageEnv[key] = { pkg, value };
+    for (const [key, value] of Object.entries(command.env)) {
+      if (typeof value !== 'string') continue;
+      if (pathDefault(key, value)) packageEnv[key] = { pkg, value };
+      else if (value.includes('${')) packageEnv[key] = { pkg, value, dotOnly: true };
+    }
     return { ...command, packageEnv };
   }
   for (const [key, value] of Object.entries(command.env)) {

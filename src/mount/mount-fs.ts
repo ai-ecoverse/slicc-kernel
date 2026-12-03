@@ -1549,14 +1549,17 @@ class MountFs implements KernelFs {
     }
   }
 
-  async lstat(path: string, redirects = 0): Promise<FsStat> {
+  async lstat(path: string, redirects = 0, exact = false): Promise<FsStat> {
     const found = this.at(path);
     if (!found) {
       return this.based(
         [path],
         redirects,
-        () => this.base.lstat(path),
-        ([to], n) => this.lstat(to as string, n)
+        () =>
+          exact && this.base.linkEntryStat
+            ? this.base.linkEntryStat(path, false)
+            : this.base.lstat(path),
+        ([to], n) => this.lstat(to as string, n, exact)
       );
     }
     const real = normalizePath(path);
@@ -1573,14 +1576,17 @@ class MountFs implements KernelFs {
     return statOf({ ...attr, size: Math.max(attr.size, ...ends) }, real, mount);
   }
 
-  async stat(path: string, redirects = 0): Promise<FsStat> {
+  async stat(path: string, redirects = 0, exact = false): Promise<FsStat> {
     const real = await this.follow(path);
-    if (this.at(real)) return this.lstat(real);
+    if (this.at(real)) return this.lstat(real, redirects, exact);
     return this.based(
       [real],
       redirects,
-      () => this.base.stat(real),
-      ([to], n) => this.stat(to as string, n)
+      () =>
+        exact && this.base.linkEntryStat
+          ? this.base.linkEntryStat(real, true)
+          : this.base.stat(real),
+      ([to], n) => this.stat(to as string, n, exact)
     );
   }
 
@@ -1800,9 +1806,12 @@ class MountFs implements KernelFs {
     }
   }
 
+  refreshParentMiss(path: string): boolean {
+    return !this.at(path) && (this.base.refreshParentMiss?.(path) ?? false);
+  }
+
   async linkEntryStat(path: string, follow: boolean): Promise<FsStat> {
-    if (!this.at(path) && this.base.linkEntryStat) return this.base.linkEntryStat(path, follow);
-    return follow ? this.stat(path) : this.lstat(path);
+    return follow ? this.stat(path, 0, true) : this.lstat(path, 0, true);
   }
 
   links(path: string): boolean {

@@ -398,7 +398,11 @@ export function createSyncFsSabBridge(
     keptStat: (handle, identity) =>
       statReply(json({ op: 'stat', path: '/', handle, ...(identity && { identity }) }, '/'), '/'),
     stat: (path) => statReply(json({ op: 'stat', path, ...direct }, path), path),
-    lstat: (path) => statReply(json({ op: 'lstat', path, ...direct }, path), path),
+    lstat: (path, freshParent) =>
+      statReply(
+        json({ op: 'lstat', path, ...direct, ...(freshParent && { freshParent }) }, path),
+        path
+      ),
     readdir: (path) => {
       const list = json({ op: 'readdir', path }, path);
       if (!Array.isArray(list) || !list.every((s) => typeof s === 'string')) {

@@ -1,9 +1,19 @@
 import { SHARED_TTL_MS } from './changes.ts';
-import { claimChild, directoryAt, stillAt } from './legacy-copy.ts';
+import { bindDirectory, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
+import {
+  fillMissing,
+  type Migration,
+  matchingChildren,
+  publishFile,
+  sameMigration,
+  samePhase,
+} from './legacy-partial.ts';
 import { longParent, overName, overPath } from './limits.ts';
 import {
   MemoryMeta,
   type MetaEntry,
+  type MetaMoveGuard,
+  type MetaMoveRoot,
   type MetaStore,
   type MetaTransactions,
   type MetaUpdate,
@@ -49,6 +59,7 @@ import {
   redirected,
   resolvePath,
 } from './types.ts';
+import { PathGate } from './unlinked.ts';
 import { view } from './view.ts';
 
 const S_IFDIR = 0o040000;
@@ -90,6 +101,7 @@ interface MovableHandle {
 }
 
 const RENAMES = '/.slicc-renames';
+const legacyGate = new PathGate();
 const RENAME_LOCK = 'slicc-rename:';
 const RENAME_ADMIT = 'slicc-rename-admit:';
 const escapeRoot = (name: string): string =>
@@ -106,6 +118,13 @@ const ACK_SAMPLES = 4096;
 const INTENT_POLL_MS = 5;
 const SOURCE_RETRY_MS = 250;
 const SOURCE_BACKOFF_MS = 1000;
+const MAX_REPLAY_BACKOFF_MS = 60000;
+type RenameRecord = NonNullable<MetaEntry['rename']>;
+type ReplayWait = NonNullable<RenameRecord['retry']>;
+function waitingToReplay(wait: ReplayWait) {
+  const left = wait.until - Date.now();
+  return left > 0 && left <= MAX_REPLAY_BACKOFF_MS;
+}
 
 interface Inflight {
   paths: readonly string[];
@@ -178,7 +197,7 @@ export function translate(err: unknown, path: string, op: OpfsOp = 'lookup', map
 
 const META_OPS = ['get', 'update', 'move', 'remove', 'links', 'under', 'all'] as const;
 
-type MetaOp = (typeof META_OPS)[number] | 'fresh';
+type MetaOp = (typeof META_OPS)[number] | 'fresh' | 'moveIfVacant' | 'updateDurably';
 
 const FILE_ID_TRIES = 3;
 
@@ -193,7 +212,10 @@ function sidecar(meta: MetaStore): MetaStore {
         .catch((err: unknown) => {
           throw translate(err, pathOf(args), 'sidecar', false);
         });
-  const names = meta.fresh ? [...META_OPS, 'fresh' as const] : META_OPS;
+  const names: MetaOp[] = [...META_OPS];
+  if (meta.fresh) names.push('fresh');
+  if (meta.moveIfVacant) names.push('moveIfVacant');
+  if (meta.updateDurably) names.push('updateDurably');
   const ops = Object.fromEntries(names.map((op) => [op, guarded(op)])) as unknown as MetaStore;
   const { updateMany } = meta;
   ops.updateMany = updateMany
@@ -921,7 +943,7 @@ export class OpfsFs implements KernelFs {
       const path = `/${parts.slice(0, at + 1).join('/')}`;
       this.dirs.set(path, dir);
       this.checked.set(dir, performance.now());
-      this.absent.delete(path);
+      this.foundParent(path);
     }
     return dir;
   }
@@ -1013,12 +1035,26 @@ export class OpfsFs implements KernelFs {
     this.absent.set(path, { at: performance.now(), op: this.lookups });
   }
 
+  refreshParentMiss(parent: string): boolean {
+    if (!this.absent.size) return false;
+    const miss = chain(parent).find((path) => this.absent.has(path));
+    if (miss === undefined) return false;
+    this.foundParent(miss);
+    return true;
+  }
+
+  private foundParent(path: string): void {
+    if (!this.absent.has(path)) return;
+    this.absent.deleteTree(path);
+    this.meta.forgetTrees?.([path]);
+  }
+
   private remember(path: string, handle: Handle, looked = false): Handle {
     if (handle.kind !== 'file') {
       if (looked) {
         this.dirs.set(path, handle as FileSystemDirectoryHandle);
         this.checked.set(handle as FileSystemDirectoryHandle, performance.now());
-        this.absent.delete(path);
+        this.foundParent(path);
       }
       return handle;
     }
@@ -1873,8 +1909,9 @@ export class OpfsFs implements KernelFs {
       const name = baseOf(link.path);
       if (!children.has(name)) children.set(name, link);
     }
-    for (const source of this.pendingSources.values()) {
-      if (parentOf(source) === found.path) children.delete(baseOf(source));
+    for (const [intent, source] of this.pendingSources) {
+      if (intent !== this.recoveringIntent && parentOf(source) === found.path)
+        children.delete(baseOf(source));
     }
     for (const backup of this.hiddenBackups) {
       if (parentOf(backup) === found.path) children.delete(baseOf(backup));
@@ -2562,8 +2599,10 @@ export class OpfsFs implements KernelFs {
           for (const entry of left) await this.finishRename(entry);
         });
       for (const entry of await this.meta.under(RENAMES)) {
-        if (entry.rename?.lock === move.lock && entry.rename.sourceCleanup !== undefined)
+        if (entry.rename?.lock !== move.lock) continue;
+        if (entry.rename.sourceCleanup !== undefined)
           this.syncSourceReservation(entry.path, entry.rename.from);
+        else if (entry.rename.retry) this.holdReplay(entry.path, entry.rename, entry.rename.retry);
       }
       this.peerMoves.delete(move.lock);
       for (const [from, to] of move.trees) {
@@ -2835,19 +2874,24 @@ export class OpfsFs implements KernelFs {
     intent: string,
     copies: Copies,
     emptyBackup?: string,
-    lock?: string
-  ) {
+    lock?: string,
+    guard?: MetaMoveGuard
+  ): Promise<boolean> {
     const { ino, ...owner } = root;
-    const entries = await this.meta.get([from, to]);
+    const entries = guard ? [] : await this.meta.get([from, to]);
     let mark = entries[0];
     if (!mark?.vacated || entries[1]?.ino !== ino) {
       mark = vacatedAt(from, await copies.manifest?.marker(to));
-      await this.meta.move(
-        from,
-        to,
-        (entry) => ({ ...occupied(entry), ...owner, ino, path: to, ctimeMs: Date.now() }),
-        mark
-      );
+      const carry: MetaMoveRoot = (entry) => ({
+        ...occupied(entry),
+        ...owner,
+        ino,
+        path: to,
+        ctimeMs: Date.now(),
+      });
+      if (guard) {
+        if (!(await this.meta.moveIfVacant?.(from, to, carry, mark, guard))) return false;
+      } else await this.meta.move(from, to, carry, mark);
     }
     if (!emptyBackup) await this.releaseSource(intent, from, to, mark.ino as number, lock);
     this.movePending(from, to);
@@ -2856,8 +2900,9 @@ export class OpfsFs implements KernelFs {
     this.touch(Date.now(), parentOf(from), parentOf(to));
     if (emptyBackup) {
       await this.intend({ from, to, root, emptyBackup, cleanupOnly: true }, intent);
-      return this.cleanSwapIntent(intent, emptyBackup);
+      await this.cleanSwapIntent(intent, emptyBackup);
     }
+    return true;
   }
 
   private async sourceId(path: string): Promise<string | undefined> {
@@ -2873,8 +2918,9 @@ export class OpfsFs implements KernelFs {
     return cleanupId(handle);
   }
 
-  private retireIntent(intent: string) {
-    return this.meta.remove([intent, manifestRoot(intent)]);
+  private async retireIntent(intent: string) {
+    await this.meta.remove([intent, manifestRoot(intent)]);
+    if (this.stalled.has(intent)) this.syncSourceReservation(intent);
   }
 
   private async releaseSource(
@@ -2909,18 +2955,22 @@ export class OpfsFs implements KernelFs {
     const commit = reservation.copyCommit?.intent === intent ? reservation.copyCommit : undefined;
     const entries = commit?.entries ?? rename.copiedEntries;
     const [dir, name] = await this.parent(from);
+    const owns = async () => {
+      const [mark, record] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
+        from,
+        intent,
+      ]);
+      return (
+        mark?.vacated === true &&
+        mark.ino === reservation.ino &&
+        record?.rename !== undefined &&
+        record.rename.sourceCleanup === reservation.ino &&
+        record.rename.from === from &&
+        record.rename.at === rename.at &&
+        mark.copyCommit?.intent === reservation.copyCommit?.intent
+      );
+    };
     if (rename.unverifiedSource || !entries) {
-      const owns = async () => {
-        const [mark, record] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
-          from,
-          intent,
-        ]);
-        return (
-          mark?.vacated === true &&
-          mark.ino === reservation.ino &&
-          record?.rename?.sourceCleanup === reservation.ino
-        );
-      };
       return this.inDir(dir, (parent) =>
         removeLegacyEntry(
           parent,
@@ -2938,6 +2988,7 @@ export class OpfsFs implements KernelFs {
           parent,
           name,
           entries,
+          owns,
           signal,
           commit?.indexed ? (paths) => storedStamps(this.meta, intent, paths) : undefined
         )
@@ -2979,40 +3030,82 @@ export class OpfsFs implements KernelFs {
     parent: FileSystemDirectoryHandle,
     name: string,
     copies: Copies,
-    rest: string,
-    recoveryTo?: string
+    rest: string
   ): Promise<void> {
-    if (handle.kind === 'file')
-      return this.copyBytes(
-        handle,
-        parent,
-        name,
-        { copies, ...(recoveryTo && { recoveryTo }) },
-        rest
-      );
-    const dir = recoveryTo
-      ? await this.locked(recoveryTo + rest, () => claimChild(parent, name, 'directory'))
-      : await this.io(parent.getDirectoryHandle(name, { create: true }));
-    if (!dir) throw fsError('EEXIST', name);
-    this.others++;
-    await this.duplicateContents(handle, dir, copies, rest, recoveryTo);
-  }
-
-  private async duplicateContents(
-    handle: FileSystemDirectoryHandle,
-    dir: FileSystemDirectoryHandle,
-    copies: Copies,
-    rest: string,
-    recoveryTo?: string
-  ) {
+    if (handle.kind === 'file') return this.copyBytes(handle, parent, name, { copies }, rest);
     await copies.manifest?.record(await copiedEntry(handle, rest));
+    const dir = await this.io(parent.getDirectoryHandle(name, { create: true }));
+    this.others++;
     for await (const child of handle.values())
-      await this.duplicate(child, dir, child.name, copies, rest + '/' + child.name, recoveryTo);
+      await this.duplicate(child, dir, child.name, copies, rest + '/' + child.name);
   }
 
   private readonly hiddenBackups = new Set<string>();
   private readonly pendingSources = new Map<string, string>();
   private readonly retryAfter = new Map<string, number>();
+  private readonly stalled = new Map<
+    string,
+    { at: number; from: string; to: string; wait: ReplayWait }
+  >();
+  private readonly nudged = new Set<string>();
+  private recoveringIntent?: string;
+
+  private replayWait(intent: string, r: RenameRecord | undefined): ReplayWait | undefined {
+    if (!r) return undefined;
+    const local = this.stalled.get(intent);
+    return local?.at === r.at && (!r.retry || local.wait.until >= r.retry.until)
+      ? local.wait
+      : r.retry;
+  }
+
+  private holdReplay(intent: string, r: RenameRecord, wait: ReplayWait) {
+    this.stalled.set(intent, { at: r.at, from: r.from, to: r.to, wait });
+    this.syncSourceReservation(intent, r.from);
+  }
+
+  private async deferReplay(entry: MetaEntry, err: unknown) {
+    const r = entry.rename;
+    if (!r) return;
+    const previous = this.replayWait(entry.path, r);
+    const delay = Math.min(
+      MAX_REPLAY_BACKOFF_MS,
+      previous ? Math.max(SOURCE_BACKOFF_MS, previous.delay * 2) : SOURCE_BACKOFF_MS
+    );
+    const wait = { delay, until: Date.now() + delay };
+    let live = true,
+      reported = !!previous;
+    try {
+      await (this.meta.updateDurably ?? this.meta.update).call(this.meta, entry.path, (current) => {
+        const active = current?.rename;
+        if (!active || active.at !== r.at || active.from !== r.from || active.to !== r.to) {
+          live = false;
+          return current;
+        }
+        reported ||= !!active.retry;
+        return { ...current, path: entry.path, rename: { ...active, retry: wait } };
+      });
+    } catch {}
+    if (!live) return;
+    this.holdReplay(entry.path, r, wait);
+    if (!reported) {
+      const cause = err as { code?: unknown; name?: unknown } | null;
+      console.warn(
+        'slicc-kernel: rename recovery deferred for ' +
+          r.from +
+          ' -> ' +
+          r.to +
+          '; source reserved',
+        typeof cause?.code === 'string' ? cause.code : (cause?.name ?? 'I/O error')
+      );
+    }
+  }
+
+  private nudgeReplay(entry: MetaEntry, wait: ReplayWait) {
+    if (waitingToReplay(wait) || this.nudged.has(entry.path)) return false;
+    this.nudged.add(entry.path);
+    void this.replayWithLock(entry).finally(() => this.nudged.delete(entry.path));
+    return true;
+  }
 
   private async retrySource(
     intent: string,
@@ -3035,8 +3128,12 @@ export class OpfsFs implements KernelFs {
       const [entry] = await this.meta.under(intent);
       controller.signal.throwIfAborted();
       const id = entry?.rename?.sourceCleanup;
-      if (id === undefined) this.syncSourceReservation(intent);
-      else if (eligible) {
+      if (id === undefined) {
+        const wait = this.replayWait(intent, entry?.rename);
+        if (wait && entry) {
+          if (mayClean) attempted = this.nudgeReplay(entry, wait);
+        } else this.syncSourceReservation(intent);
+      } else if (eligible) {
         attempted = true;
         await this.cleanSource(intent, from, id, controller.signal);
       }
@@ -3057,6 +3154,7 @@ export class OpfsFs implements KernelFs {
     if (from === undefined) {
       this.pendingSources.delete(intent);
       this.retryAfter.delete(intent);
+      this.stalled.delete(intent);
     } else this.pendingSources.set(intent, from);
     if (path) this.forget(path);
   }
@@ -3066,6 +3164,7 @@ export class OpfsFs implements KernelFs {
     let attempted = false;
     let deadline: number | undefined;
     for (const [intent, source] of this.pendingSources) {
+      if (intent === this.recoveringIntent) continue;
       if (
         !READS.includes(name as (typeof READS)[number]) &&
         touched.some((p) => {
@@ -3078,14 +3177,19 @@ export class OpfsFs implements KernelFs {
         if (this.pendingSources.has(intent)) throw fsError('EBUSY', source);
       } else {
         const [entry] = await this.meta.under(intent);
-        if (entry?.rename?.sourceCleanup === undefined) this.syncSourceReservation(intent);
+        if (entry?.rename?.sourceCleanup === undefined && !this.replayWait(intent, entry?.rename))
+          this.syncSourceReservation(intent);
       }
     }
   }
 
   private sourceReservation(path: string, ancestor = false): string | undefined {
-    for (const source of this.pendingSources.values())
-      if (within(path, source) || (ancestor && within(source, path))) return source;
+    for (const [intent, source] of this.pendingSources)
+      if (
+        intent !== this.recoveringIntent &&
+        (within(path, source) || (ancestor && within(source, path)))
+      )
+        return source;
     return undefined;
   }
 
@@ -3141,7 +3245,20 @@ export class OpfsFs implements KernelFs {
       const { held: h = [], pending = [] } = await locks.query();
       for (const lock of [...h, ...pending]) held.add(lock.name);
     }
-    const intents = (await this.meta.under(RENAMES))
+    const records = await this.meta.under(RENAMES);
+    if (this.stalled.size) {
+      const live = new Set(records.map((e) => e.path));
+      for (const intent of this.stalled.keys())
+        if (!live.has(intent)) this.syncSourceReservation(intent);
+    }
+    for (const entry of records) {
+      const r = entry.rename,
+        wait = this.replayWait(entry.path, r);
+      if (r && wait) this.holdReplay(entry.path, r, wait);
+      else if (this.stalled.delete(entry.path))
+        this.syncSourceReservation(entry.path, r?.sourceCleanup !== undefined ? r.from : undefined);
+    }
+    const intents = records
       .filter(
         (entry) =>
           entry.rename !== undefined &&
@@ -3155,12 +3272,18 @@ export class OpfsFs implements KernelFs {
           (a.rename as NonNullable<MetaEntry['rename']>).at -
           (b.rename as NonNullable<MetaEntry['rename']>).at
       );
-    for (const entry of intents) {
-      const lock = (entry.rename as NonNullable<MetaEntry['rename']>).lock;
-      if (!locks || !lock) await this.finishRename(entry);
-      else await locks.request(lock, () => this.finishRename(entry));
-    }
+    for (const entry of intents) await this.replayWithLock(entry);
     return intents.length;
+  }
+
+  private async replayWithLock(entry: MetaEntry) {
+    const lock = entry.rename?.lock;
+    try {
+      if (this.locks && lock) await this.locks.request(lock, () => this.finishRename(entry));
+      else await this.finishRename(entry);
+    } catch (err) {
+      await this.deferReplay(entry, err);
+    }
   }
 
   private async finishPrivateSwap(
@@ -3178,7 +3301,8 @@ export class OpfsFs implements KernelFs {
     }
     if (!left) {
       if ((await this.swapEntry(to))?.kind !== 'directory') throw fsError('EIO', to);
-      return this.commitPrivateCopy(from, to, root, intent, new Copies(this.meta, intent), backup);
+      await this.commitPrivateCopy(from, to, root, intent, new Copies(this.meta, intent), backup);
+      return;
     }
     const staged = await this.swapEntry(backup);
     if (staged) {
@@ -3210,7 +3334,88 @@ export class OpfsFs implements KernelFs {
     );
   }
 
-  private async resumeVacantLegacy(
+  private async markMigration(
+    intent: string,
+    rename: NonNullable<MetaEntry['rename']>,
+    migration: Migration,
+    expected: Migration | undefined
+  ): Promise<boolean> {
+    let saved = false;
+    await (this.meta.updateDurably ?? this.meta.update).call(this.meta, intent, (entry) => {
+      const r = entry?.rename;
+      if (
+        !r ||
+        r.sourceCleanup !== undefined ||
+        r.at !== rename.at ||
+        r.from !== rename.from ||
+        r.to !== rename.to ||
+        !samePhase(r.migration, expected)
+      )
+        return entry;
+      saved = true;
+      return { ...entry, path: intent, rename: { ...r, migration } };
+    });
+    return saved;
+  }
+
+  private async migrationLocated(from: string, to: string, proof: Migration): Promise<boolean> {
+    return (
+      (await stillAt(this.root, from, proof.source)) &&
+      (await stillAt(this.root, parentOf(to), proof.parent)) &&
+      (await stillAt(this.root, to, proof.target))
+    );
+  }
+
+  private async legacyTarget(
+    intent: string,
+    rename: NonNullable<MetaEntry['rename']>,
+    parent: FileSystemDirectoryHandle,
+    origin: Pick<Migration, 'generation' | 'source' | 'parent'>,
+    at: (path: string) => string | undefined
+  ) {
+    const { from, to } = rename,
+      above = parentOf(to);
+    const { generation, source: sourceId, parent: parentId } = origin;
+    const name = baseOf(to);
+    let expected = rename.migration;
+    if (
+      expected &&
+      (expected.generation !== generation ||
+        expected.source !== sourceId ||
+        expected.parent !== parentId)
+    )
+      return undefined;
+    return this.locked(to, async () => {
+      if (
+        !(await this.vacantLegacyGeneration(from, to, generation)) ||
+        !(await stillAt(this.root, above, parentId))
+      )
+        return undefined;
+      const found = await directoryAt(parent, name);
+      if (found) return { target: found, existing: true, expected };
+      if (expected && !expected.preparing) return undefined;
+      const target = await bindDirectory(
+        parent,
+        name,
+        async (id) => {
+          const prep: Migration = {
+            generation,
+            source: sourceId,
+            parent: parentId,
+            target: id,
+            preparing: true,
+          };
+          if (!(await this.markMigration(intent, rename, prep, expected))) return false;
+          expected = prep;
+          return true;
+        },
+        () => at(from) === sourceId && at(above) === parentId
+      );
+      return target && { target, existing: false, expected };
+    });
+  }
+
+  private async recoverLegacyTree(
     intent: string,
     rename: NonNullable<MetaEntry['rename']>,
     generation: number
@@ -3218,6 +3423,10 @@ export class OpfsFs implements KernelFs {
     const { from, to, root } = rename;
     const stage = /^\..+\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
     if (!root || rename.replace || stage.test(baseOf(from)) || stage.test(baseOf(to))) return false;
+    const lookup = (
+      this.root as FileSystemDirectoryHandle & { directoryIdAt?(path: string): string | undefined }
+    ).directoryIdAt;
+    if (!lookup || !this.meta.moveIfVacant) return false;
     const above = parentOf(to),
       source = await directoryAt(this.root, from),
       parent = await directoryAt(this.root, above);
@@ -3225,44 +3434,144 @@ export class OpfsFs implements KernelFs {
     const sourceId = await cleanupId(source),
       parentId = await cleanupId(parent);
     if (!sourceId || !parentId) return false;
-    const name = baseOf(to);
-    const target = await this.locked(to, async () => {
-      if (
-        !(await this.vacantLegacyGeneration(from, to, generation)) ||
-        !(await stillAt(this.root, above, parentId))
-      )
-        return undefined;
-      return claimChild(parent, name, 'directory');
-    });
-    if (!target) return false;
-    const targetId = await cleanupId(target);
+    const dest = await this.legacyTarget(
+      intent,
+      rename,
+      parent,
+      { generation, source: sourceId, parent: parentId },
+      lookup.bind(this.root)
+    );
+    if (!dest) return false;
+    const { target, existing, expected } = dest,
+      targetId = await cleanupId(target);
     if (!targetId) return false;
-    const copies = new Copies(this.meta, intent);
-    await this.meta.remove([manifestRoot(intent)]);
-    try {
-      await this.duplicateContents(source, target, copies, '', to);
-    } catch (err) {
-      if ((err as { code?: string }).code === 'EEXIST') return false;
-      throw err;
+    const proof = { generation, source: sourceId, parent: parentId, target: targetId };
+    if (expected && !sameMigration(expected, proof)) return false;
+    if (existing) {
+      const count = await matchingChildren(source, target, false);
+      if (count === undefined || (!count && !expected)) return false;
     }
-    await copies.manifest?.flush();
     if (
-      !(await this.vacantLegacyGeneration(from, to, generation)) ||
-      !(await stillAt(this.root, from, sourceId)) ||
-      !(await stillAt(this.root, above, parentId)) ||
-      !(await stillAt(this.root, to, targetId))
+      !(await this.migrationLocated(from, to, proof)) ||
+      !(await this.markMigration(intent, rename, proof, expected))
     )
       return false;
-    await this.commitPrivateCopy(
+    const copies = new Copies(this.meta, intent),
+      manifest = copies.manifest as RenameManifest;
+    await this.meta.remove([manifestRoot(intent)]);
+    if (
+      !(await fillMissing(
+        source,
+        target,
+        {
+          directory: (dir, n, rest) =>
+            this.locked(to + rest, () => claimChild(dir, n, 'directory')),
+          file: (dir, n, rest, file) =>
+            this.locked(to + rest, async () => publishFile(dir, n, file)),
+          record: (entry) => manifest.record(entry),
+          stamp: (path, before, made) => {
+            copies.set(path, { before, made });
+          },
+        },
+        existing
+      ))
+    )
+      return false;
+    await manifest.flush();
+    if ((await matchingChildren(source, target, true)) === undefined) return false;
+    const [owner] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [intent]);
+    if (
+      !owner?.rename?.migration ||
+      owner.rename.at !== rename.at ||
+      !samePhase(owner.rename.migration, proof) ||
+      !(await this.vacantLegacyGeneration(from, to, generation)) ||
+      !(await this.migrationLocated(from, to, proof))
+    )
+      return false;
+    return this.commitPrivateCopy(
       from,
       to,
       { ...root, ino: generation },
       intent,
       copies,
       undefined,
-      rename.lock
+      rename.lock,
+      {
+        paths: [intent, from, ...prefixes(above)],
+        accepts: ([current, mark, ...parents]) =>
+          !!current?.rename?.migration &&
+          current.rename.at === rename.at &&
+          current.rename.sourceCleanup === undefined &&
+          samePhase(current.rename.migration, proof) &&
+          mark?.vacated === true &&
+          mark.ino === generation &&
+          !mark.copyCommit &&
+          !parents.some((p) => p?.vacated || p?.link !== undefined) &&
+          lookup.call(this.root, from) === sourceId &&
+          lookup.call(this.root, above) === parentId &&
+          lookup.call(this.root, to) === targetId,
+      }
     );
-    return true;
+  }
+
+  private async recoverOrDefer(
+    entry: MetaEntry,
+    r: RenameRecord,
+    generation: number
+  ): Promise<boolean> {
+    const wait = this.replayWait(entry.path, r);
+    if (wait && waitingToReplay(wait)) {
+      this.holdReplay(entry.path, r, wait);
+      return true;
+    }
+    try {
+      return await this.recoverLegacyTree(entry.path, r, generation);
+    } catch (err) {
+      await this.deferReplay(entry, err);
+      return true;
+    }
+  }
+
+  private async oldCopy(intent: string, from: string, to: string, at: number, generation: number) {
+    const run = async () => {
+      const [entry, mark, placed] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [
+        intent,
+        from,
+        to,
+      ]);
+      const r = entry?.rename;
+      if (!r || r.sourceCleanup !== undefined || r.from !== from || r.to !== to || r.at !== at)
+        return;
+      if (mark?.vacated && mark.copyCommit?.intent === intent && mark.ino !== undefined)
+        return this.releaseSource(intent, from, mark.copyCommit.to, mark.ino, r.lock);
+      if (!mark?.vacated || mark.ino !== generation || mark.copyCommit)
+        return this.retireIntent(intent);
+      if (!placed && (await this.recoverOrDefer(entry, r, generation))) return;
+      const [owner, source, destination] = await (this.meta.fresh ?? this.meta.get).call(
+        this.meta,
+        [intent, from, to]
+      );
+      if (
+        owner?.rename?.at !== at ||
+        owner.rename.sourceCleanup !== undefined ||
+        !source?.vacated ||
+        source.ino !== generation ||
+        source.copyCommit
+      )
+        return;
+      await this.releaseSource(
+        intent,
+        from,
+        to,
+        generation,
+        r.lock,
+        !r.root || destination?.ino !== r.root.ino
+      );
+    };
+    await legacyGate.run(intent, async () => {
+      if (this.locks) await this.locks.request(this.lockPrefix + 'legacy-copy:' + intent, run);
+      else await run();
+    });
   }
 
   private async resumeCopiedTree(
@@ -3270,22 +3579,16 @@ export class OpfsFs implements KernelFs {
     rename: NonNullable<MetaEntry['rename']>
   ): Promise<void> {
     const { from, to, root } = rename;
-    const [mark, placed] = await this.meta.get([from, to]);
+    const [mark] = await this.meta.get([from]);
     if (mark?.vacated && mark.ino !== undefined && mark.copyCommit?.intent === intent) {
       const commit = mark.copyCommit;
       return this.releaseSource(intent, from, commit.to, mark.ino, rename.lock);
     }
+    if (rename.migration)
+      return this.oldCopy(intent, from, to, rename.at, rename.migration.generation);
     if (mark?.vacated && mark.ino !== undefined && mark.ino !== root?.ino) {
       if (mark.copyCommit) return this.retireIntent(intent);
-      if (!placed && (await this.resumeVacantLegacy(intent, rename, mark.ino))) return;
-      return this.releaseSource(
-        intent,
-        from,
-        to,
-        mark.ino,
-        rename.lock,
-        !root || placed?.ino !== root.ino
-      );
+      return this.oldCopy(intent, from, to, rename.at, mark.ino);
     }
     const left = await this.real(from);
     await this.meta.remove([manifestRoot(intent)]);
@@ -3348,10 +3651,41 @@ export class OpfsFs implements KernelFs {
     this.remote?.emit({ paths: [], trees: [], moved: { from, to } });
   }
 
+  private earlierReplay(intent: string, r: RenameRecord): boolean {
+    for (const [path, other] of this.stalled) {
+      if (path === intent || other.at > r.at || (other.at === r.at && path > intent)) continue;
+      if (
+        [r.from, r.to].some((a) => [other.from, other.to].some((b) => within(a, b) || within(b, a)))
+      )
+        return true;
+    }
+    return false;
+  }
+
   private async finishRename(entry: MetaEntry): Promise<void> {
-    const [current] = await this.meta.under(entry.path);
-    if (current?.rename === undefined) return;
-    const { from, to, root, emptyBackup, cleanupOnly, sourceCleanup } = current.rename;
+    let latest = entry;
+    try {
+      const [current] = await this.meta.under(entry.path);
+      if (!current?.rename) {
+        if (this.stalled.has(entry.path)) this.syncSourceReservation(entry.path);
+        return;
+      }
+      latest = current;
+      if (this.earlierReplay(entry.path, current.rename)) return;
+      const wait = this.replayWait(entry.path, current.rename);
+      if (wait) {
+        this.holdReplay(entry.path, current.rename, wait);
+        if (waitingToReplay(wait)) return;
+      }
+      const fs = wait ? view(this, { recoveringIntent: entry.path }) : this;
+      await fs.replayRecord(current, current.rename);
+    } catch (err) {
+      await this.deferReplay(latest, err);
+    }
+  }
+
+  private async replayRecord(entry: MetaEntry, rename: RenameRecord): Promise<void> {
+    const { from, to, root, emptyBackup, cleanupOnly, sourceCleanup } = rename;
     if (sourceCleanup !== undefined) return this.cleanSource(entry.path, from, sourceCleanup);
     if (emptyBackup) this.hiddenBackups.add(emptyBackup);
     if (emptyBackup && cleanupOnly) return this.cleanSwapIntent(entry.path, emptyBackup);
@@ -3361,18 +3695,18 @@ export class OpfsFs implements KernelFs {
     this.forget(from);
     this.forget(to);
     try {
-      if (current.rename.emptyBackup && root) {
+      if (emptyBackup && root) {
         await this.finishPrivateSwap(
           entry.path,
           from,
           to,
           root,
-          current.rename.emptyBackup,
+          emptyBackup,
           !!(await this.swapEntry(from))
         );
         return;
       }
-      await this.resumeCopiedTree(entry.path, current.rename);
+      await this.resumeCopiedTree(entry.path, rename);
     } finally {
       this.renamingDirs.delete(barrier);
       resolve();
@@ -3407,7 +3741,7 @@ export class OpfsFs implements KernelFs {
     if (source.handle?.kind !== 'file') throw fsError('EINVAL', `${from}: not a regular file`);
     const [entry] = await this.meta.get([source.path]);
     if (entry?.fifo || entry?.socket) throw fsError('EINVAL', `${from}: not a regular file`);
-    const parent = await this.locate(parentOf(to), true);
+    const parent = await this.exactly(() => this.locate(parentOf(to), true));
     if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', to);
     const destination = resolvePath(parent.path, baseOf(to));
     if (destination === source.path) throw fsError('EINVAL', `${from}: copied onto itself`);
@@ -3604,15 +3938,12 @@ export class OpfsFs implements KernelFs {
     handle: FileSystemFileHandle,
     dir: FileSystemDirectoryHandle,
     name: string,
-    options: { copies?: Copies; recoveryTo?: string },
+    options: { copies?: Copies },
     rest: string
   ): Promise<void> {
     const file = await this.io(handle.getFile());
     await options.copies?.manifest?.record(await copiedEntry(handle, rest, file));
-    const made = options.recoveryTo
-      ? await this.locked(options.recoveryTo + rest, () => claimChild(dir, name, 'file'))
-      : await this.io(dir.getFileHandle(name, { create: true }));
-    if (!made) throw fsError('EEXIST', name);
+    const made = await this.io(dir.getFileHandle(name, { create: true }));
     const writable = await this.io(made.createWritable());
     try {
       await writable.write(file);
@@ -3772,8 +4103,13 @@ export class OpfsFs implements KernelFs {
     let removed = 0;
     const entries = await this.meta.all();
     const carried = new Set(entries.filter((e) => !e.vacated).map((e) => e.ino));
+    const deferred = [...this.stalled.values()];
     const checked = entries.filter(
-      (e) => !e.rename && !e.copyStamp && !(e.vacated && carried.has(inodeOf(e.path)))
+      (e) =>
+        !e.rename &&
+        !e.copyStamp &&
+        !(e.vacated && carried.has(inodeOf(e.path))) &&
+        !deferred.some((r) => within(e.path, r.from) || within(e.path, r.to))
     );
     const real = await this.present(
       checked.flatMap((e) => (e.link === undefined ? [e.path] : [e.path, parentOf(e.path)]))

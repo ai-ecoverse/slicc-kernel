@@ -1,4 +1,11 @@
-import type { MetaChange, MetaEntry, MetaStore, MetaUpdate } from '../fs/meta.ts';
+import type {
+  GuardedMove,
+  MetaChange,
+  MetaEntry,
+  MetaMoveRoot,
+  MetaStore,
+  MetaUpdate,
+} from '../fs/meta.ts';
 import { PathMap } from '../fs/path-map.ts';
 import {
   decodeText,
@@ -28,6 +35,15 @@ const TREE = '(path = ? OR (path >= ? AND path < ?))';
 
 function treeBindings(path: string): Uint8Array[] {
   return [encodeText(path), encodeText(`${path}/`), encodeText(`${path}0`)];
+}
+
+function persist(store: SqlStore, path: string, entry: MetaEntry): void {
+  store.run(
+    'INSERT OR REPLACE INTO slicc_meta (path, dir, entry) VALUES (?, ?, ?)',
+    encodeText(path),
+    entry.dir === undefined ? null : encodeText(entry.dir),
+    JSON.stringify(entry)
+  );
 }
 
 const CACHED = 8192;
@@ -130,11 +146,18 @@ class SqliteMeta implements MetaStore, Overlay {
   }
 
   async fresh(paths: readonly string[]): Promise<Array<MetaEntry | undefined>> {
+    for (const path of paths) this.cache.delete(path);
     return this.get(paths);
   }
 
   async update(path: string, change: MetaChange): Promise<void> {
     this.store.batch(() => this.write(path, change(this.read(path))));
+  }
+
+  async updateDurably(path: string, change: MetaChange): Promise<void> {
+    await this.update(path, change);
+    this.store.flush();
+    if (this.store.dirty) throw new Error('metadata checkpoint did not flush');
   }
 
   async updateMany(changes: ReadonlyArray<MetaUpdate>): Promise<void> {
@@ -151,17 +174,45 @@ class SqliteMeta implements MetaStore, Overlay {
   ): Promise<void> {
     this.store.batch(() => {
       this.dropTree(to);
-      const carried = this.tree(from);
-      const source = carried.find((entry) => entry.path === from);
-      const placed = root(source);
-      this.dropTree(from);
-      for (const entry of carried) {
-        const path = to + entry.path.slice(from.length);
-        if (path !== to) this.write(path, moved(entry, path));
-      }
-      this.write(to, moved(placed, to));
-      if (left) this.write(from, left);
+      this.carry(from, to, root, left);
     });
+  }
+
+  moveIfVacant: GuardedMove = async (from, to, root, left, guard) => {
+    const store = this.store;
+    if (!store.transaction) return false;
+    store.flush();
+    this.cache.clear();
+    return store.atomically(() => {
+      if (
+        store.row(
+          'SELECT 1 AS present FROM slicc_meta WHERE ' + TREE + ' LIMIT 1',
+          ...treeBindings(to)
+        ) ||
+        !guard.accepts(guard.paths.map((p) => this.read(p)))
+      )
+        return false;
+      this.carry(from, to, root, left, store);
+      this.cache.clear();
+      return true;
+    });
+  };
+
+  private carry(from: string, to: string, root: MetaMoveRoot, left?: MetaEntry, store?: SqlStore) {
+    const carried = this.tree(from);
+    const source = carried.find((entry) => entry.path === from);
+    const placed = root(source);
+    if (store) store.run('DELETE FROM slicc_meta WHERE ' + TREE, ...treeBindings(from));
+    else this.dropTree(from);
+    const put = store
+      ? (p: string, e: MetaEntry) => persist(store, p, e)
+      : (p: string, e: MetaEntry) => this.write(p, e);
+    for (const entry of carried) {
+      const path = to + entry.path.slice(from.length);
+      if (path !== to) put(path, moved(entry, path));
+    }
+    put(to, moved(placed, to));
+    if (left) put(from, left);
   }
 
   async remove(paths: readonly string[], left?: MetaEntry): Promise<void> {
@@ -204,12 +255,7 @@ class SqliteMeta implements MetaStore, Overlay {
         store.run('DELETE FROM slicc_meta WHERE path = ?', encodeText(path));
         continue;
       }
-      store.run(
-        'INSERT OR REPLACE INTO slicc_meta (path, dir, entry) VALUES (?, ?, ?)',
-        encodeText(path),
-        entry.dir === undefined ? null : encodeText(entry.dir),
-        JSON.stringify(entry)
-      );
+      persist(store, path, entry);
     }
   }
 
