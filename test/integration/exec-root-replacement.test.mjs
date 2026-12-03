@@ -50,6 +50,24 @@ test('an exec planner without a caller pid checks a proc root against its actual
   await assert.rejects(l.execFile(path, '/', guard(cred)), { code: 'EACCES' });
 });
 
+test('an exec planner with no prospective child pins the caller credentials before consulting procfs (#2347)', async (t) => {
+  const { l } = setup(t, 'enforce');
+  const pid = 81;
+  const owner = { ...userCred(23, 24, [24, 26]), suid: 0 };
+  l.jobs.add(pid, undefined, assert.fail);
+  l.creds.set(pid, {
+    cred: () => ({ ...owner, groups: [...owner.groups] }),
+    dumpable: () => false,
+  });
+  l.described.set(pid, { argv: ['parent'], tty: null, started: 0 });
+  l.processRoots.set(pid, await l.heldRoot());
+  const walk = (cred, path) => l.execDirectory(path, l.execGuard(cred, pid), pid);
+  assert.equal(await walk({ ...owner, groups: [...owner.groups] }, '/proc/self/root'), '/');
+  for (const borrowed of [{ ...owner, suid: 23 }, { ...owner, groups: [24] }, ROOT]) {
+    await assert.rejects(walk(borrowed, '/proc/self/task'), { code: 'EACCES' });
+  }
+});
+
 test('a granted command is a separate proc viewer, whether its credentials match, raise or drop the caller’s effective IDs (#2276, #2292)', async (t) => {
   const { l, fs } = setup(t, 'enforce');
   await fs.writeFile('/tool.wasm', messageWasm('ran').head);
@@ -57,6 +75,7 @@ test('a granted command is a separate proc viewer, whether its credentials match
   const id = await l.heldRoot();
   const alice = userCred(23, 24);
   let caller = { ...alice, suid: 0 };
+  l.creds.set(81, { cred: () => caller, dumpable: () => false });
   const other = { pid: 82, tid: 82, cred: ROOT, root: { id }, dumpable: false };
   t.mock.method(l, 'list', () => [{ ...other, pid: 81, tid: 81, cred: caller }, other]);
   l.processRoots.set(81, id);
@@ -116,6 +135,7 @@ test('inserting different FSA media at the same root invalidates its old process
   assert.ok(first);
   await l.insert('/', memoryRoot(), source);
   l.processRoots.set(81, first);
+  l.creds.set(81, { cred: () => ROOT, dumpable: () => true });
   t.mock.method(l, 'list', () => [{ pid: 81, tid: 81, ...l.procRoot(81, true) }]);
   await assert.rejects(l.execFile('/proc/81/root/tool.wasm', '/', undefined, 81), {
     code: 'ENOENT',

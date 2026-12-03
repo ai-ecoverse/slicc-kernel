@@ -120,6 +120,7 @@ export interface WasmProcessInitMsg {
   cwd: string;
   sab: SharedArrayBuffer;
   changes?: SharedArrayBuffer;
+  directorySlots?: SharedArrayBuffer;
   held?: HeldCwdInit;
   hostname?: string | undefined;
   boot?: number;
@@ -199,7 +200,8 @@ export interface WasmThreadSpawnMsg {
   thread: WasmThread;
 }
 
-export interface WasmThreadInitMsg extends Omit<WasmProcessInitMsg, 'type' | 'fork' | 'fds'> {
+export interface WasmThreadInitMsg
+  extends Omit<WasmProcessInitMsg, 'type' | 'fork' | 'fds' | 'directorySlots'> {
   type: typeof WASM_THREAD_INIT;
   thread: WasmThread;
   signals?: SharedArrayBuffer;
