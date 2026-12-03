@@ -85,6 +85,7 @@ import {
   type ChangeDirectory,
   type CwdAnswer,
   DIRECTORY_RETRIES,
+  type HeldDirectory,
   type HeldOptions,
   type TrackDirectory,
 } from './held-cwd.ts';
@@ -700,6 +701,13 @@ const PR_GET_DUMPABLE = 3;
 const PR_SET_DUMPABLE = 4;
 const HOSTS_ONLY = new Resolver({ routes: new Routes() });
 
+export interface PlanningChild {
+  pid: number;
+  dumpable: boolean;
+  moved: boolean;
+  directory: HeldDirectory | undefined;
+}
+
 export interface WasmProcessOptions {
   boot?: number;
   atRoot?: AtRoot | undefined;
@@ -761,7 +769,8 @@ export interface WasmProcessOptions {
 
   writesBack?: (pid: number) => boolean;
 
-  processes?: (viewer: Cred) => ProcessListing;
+  processes?: (viewer: Cred, child?: PlanningChild) => ProcessListing;
+  reservePid?: (() => number) | undefined;
 
   dlAllowed?:
     | ((asked: string, real: string, effective: number, rootOnly: boolean) => Promise<boolean>)
@@ -853,6 +862,7 @@ function kernelTree(path: string): boolean {
 
 export class WasmProcess {
   private exited = false;
+  private setupProcPid?: number;
   private readonly watches: ProcessWatches;
   private readonly children: ChildTable;
 
@@ -1065,6 +1075,7 @@ export class WasmProcess {
       cwd,
       ...moved,
       ...group,
+      ...(prepared?.setupProcPid !== undefined && { childPid: prepared.setupProcPid }),
       ...(prepared?.setupTerminal?.claim && { terminalClaim: prepared.setupTerminal.claim }),
       ...(exec ? { exec } : {}),
       search: req.search,
@@ -1092,17 +1103,28 @@ export class WasmProcess {
     const cred = attrs.resetIds
       ? { ...caller, euid: caller.ruid, suid: caller.ruid, egid: caller.rgid, sgid: caller.rgid }
       : caller;
+    if (!this.options.reservePid) throw new KernelError('ENOSYS');
+    const pid = this.options.reservePid();
+    let tracked: OpenDirectory | undefined;
+    let moved = false;
+    const listing = this.options.processes;
+    const dumpable = this.dumpable && cred.euid === caller.euid && cred.egid === caller.egid;
     const child = new WasmProcess(this.pid, this.fds.copyFiles(), {
       ...this.options,
       cred,
+      dumpable,
+      processes: (viewer) =>
+        listing?.(viewer, { pid, dumpable, moved, directory: tracked }) ?? {
+          boot: 0,
+          processes: [],
+        },
       umask: this.umask,
       nodes: this.nodes,
     });
+    child.setupProcPid = pid;
     child.replacements = this.replacements;
     child.setupTerminal = { detached: attrs.session === true };
     let held: OpenFile | undefined;
-    let tracked: OpenDirectory | undefined;
-    let moved = false;
     const current = () => tracked?.meta.dir ?? cwd;
     const directory = async (next?: SpawnDirectory) => {
       if (next) {
@@ -1118,6 +1140,7 @@ export class WasmProcess {
       return current();
     };
     return {
+      pid,
       child,
       directory,
       launch: (req, signal) =>
@@ -2174,7 +2197,7 @@ export class WasmProcess {
         mountList: () => this.options.mounts?.() ?? [],
         binfmtList: () => binfmts,
       },
-      (await this.options.identity?.())?.pid ?? this.pid
+      this.setupProcPid ?? (await this.options.identity?.())?.pid ?? this.pid
     );
     return snapshot(tree);
   }
