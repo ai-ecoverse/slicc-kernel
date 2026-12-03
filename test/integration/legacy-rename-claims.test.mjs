@@ -77,7 +77,7 @@ test('a replay takes the exclusive creator lock for each new child', async (t) =
   const peer = new OpfsFs(root, meta, undefined, { locks });
   await assert.rejects(peer.createExclusive('/new/sub/keep'), { code: 'EEXIST' });
   await assert.rejects(peer.mkdir('/new/sub'), { code: 'EEXIST' });
-  assert.equal(keys.length, 2);
+  assert.equal(keys.length, 4);
   assert.ok(keys.every((key) => used.has(key)));
   assert.equal(await fs.readFile('/new/sub/keep'), 'source');
 });
@@ -86,7 +86,7 @@ for (const missing of ['stable ID', 'exclusive create'])
   test('a root without ' + missing + ' cannot start a legacy migration', async (t) => {
     const { root, src, fs, meta, intent } = await fixture(t, 'memory');
     if (missing === 'stable ID') src.getUniqueId = undefined;
-    else root.createExclusiveChild = undefined;
+    else root.prepareExclusiveDirectory = undefined;
     await fs.reconcile();
     assert.equal((await meta.under(intent))[0].rename.unverifiedSource, true);
     await assert.rejects(root.getDirectoryHandle('new'), { name: 'NotFoundError' });

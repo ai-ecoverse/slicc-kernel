@@ -83,6 +83,7 @@ class Files implements Overlay {
   private nextWriter = 1;
   private nextNode: number;
   private retained: number;
+  private savedRetained: number;
   private readonly nodes = new Map<number, NodeRow | null>();
   private readonly named = new Map<string, number>();
   private readonly under = new Map<number, Set<number>>();
@@ -103,19 +104,17 @@ class Files implements Overlay {
     const ids = store.row(
       "SELECT max(id) AS top, (SELECT version FROM slicc_schema WHERE part='retired-node') AS retired FROM slicc_nodes"
     );
-    this.retained = Number(ids?.retired ?? 0);
+    this.retained = this.savedRetained = Number(ids?.retired ?? 0);
     this.nextNode = Math.max(Number(ids?.top ?? ROOT_ID), this.retained) + 1;
     store.register(this);
   }
 
   retainId(id: number): string {
     if (id > this.retained) {
-      const high = Math.max(id, this.nextNode - 1);
-      this.store.run(
-        "INSERT INTO slicc_schema(part,version) VALUES ('retired-node',?) ON CONFLICT(part) DO UPDATE SET version=max(version,excluded.version)",
-        high
-      );
-      this.retained = high;
+      const clean = this.retained === this.savedRetained;
+      this.retained = Math.max(id, this.nextNode - 1);
+      this.store.changed(clean ? 1 : 0, 0);
+      this.store.settle();
     }
     return String(id);
   }
@@ -186,8 +185,16 @@ class Files implements Overlay {
     if (row) this.put({ ...row, ...change }, id);
   }
 
-  create(parent: number, name: string, dir: boolean): number {
-    const id = this.nextNode++;
+  reserveDirectoryId(): number {
+    this.store.flush();
+    const row = this.store.row(
+      "INSERT INTO slicc_schema(part,version) VALUES ('prepared-directory',1) ON CONFLICT(part) DO UPDATE SET version=version+1 WHERE version<9007199254740990 RETURNING version"
+    );
+    if (!row) return fail('QuotaExceededError', 'directory identities exhausted');
+    return -Number(row.version) - 1;
+  }
+
+  create(parent: number, name: string, dir: boolean, id = this.nextNode++): number {
     this.put({ id, parent, name, dir, size: 0, modified: Date.now(), version: 0 }, id);
     this.store.settle();
     return id;
@@ -526,6 +533,11 @@ class Files implements Overlay {
   }
 
   flushInto(store: SqlStore): void {
+    if (this.retained > this.savedRetained)
+      store.run(
+        "INSERT INTO slicc_schema(part,version) VALUES ('retired-node',?) ON CONFLICT(part) DO UPDATE SET version=max(version,excluded.version)",
+        this.retained
+      );
     for (const [id, state] of this.chunks) {
       const row = this.nodes.get(id);
       if (row === null || state.cut === 0) {
@@ -566,6 +578,7 @@ class Files implements Overlay {
   }
 
   flushed(): void {
+    this.savedRetained = this.retained;
     this.nodes.clear();
     this.named.clear();
     this.under.clear();
@@ -815,6 +828,28 @@ class SqliteDirectoryHandle extends SqliteHandle {
     return String(dir.id);
   }
 
+  async prepareExclusiveDirectory(
+    name: string,
+    bind: (id: string) => Promise<boolean>,
+    stable: () => boolean
+  ): Promise<SqliteDirectoryHandle | undefined> {
+    this.present();
+    valid(name);
+    const files = this.files;
+    if (files.child(this.id, name)) return undefined;
+    const id = files.reserveDirectoryId();
+    if (!(await bind(String(id)))) return undefined;
+    const created = files.store.batch(() => {
+      this.present();
+      if (!stable() || files.node(id) || files.child(this.id, name)) return false;
+      files.create(this.id, name, true, id);
+      return true;
+    });
+    if (!created) return undefined;
+    files.store.flush();
+    return new SqliteDirectoryHandle(files, id, name);
+  }
+
   async copyFileExclusive(name: string, file: File): Promise<SqliteFileHandle | undefined> {
     this.present();
     valid(name);
@@ -859,7 +894,12 @@ class SqliteDirectoryHandle extends SqliteHandle {
     {
       recursive = false,
       sliccExpectedHandle,
-    }: { recursive?: boolean; sliccExpectedHandle?: SqliteHandle } = {}
+      sliccExpectedFile,
+    }: {
+      recursive?: boolean;
+      sliccExpectedHandle?: SqliteHandle;
+      sliccExpectedFile?: Pick<File, 'size' | 'lastModified'>;
+    } = {}
   ): Promise<void> {
     this.present();
     valid(name);
@@ -870,6 +910,13 @@ class SqliteDirectoryHandle extends SqliteHandle {
       if (
         sliccExpectedHandle &&
         (sliccExpectedHandle.files !== files || sliccExpectedHandle.id !== found.id)
+      )
+        return fail('InvalidModificationError');
+      if (
+        sliccExpectedFile &&
+        (found.dir ||
+          found.size !== sliccExpectedFile.size ||
+          found.modified !== sliccExpectedFile.lastModified)
       )
         return fail('InvalidModificationError');
       if (found.dir && !recursive && files.hasChildren(found.id)) {

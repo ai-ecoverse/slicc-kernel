@@ -221,6 +221,7 @@ interface Handle {
   path: string;
   write: boolean;
   drafting: boolean;
+  retired?: true;
 }
 
 class Draft {
@@ -530,9 +531,11 @@ class DriverState {
     return draft;
   }
 
-  handle(fh: number): Handle {
+  handle(fh: number, releasing = false): Handle {
     const found = this.handles.get(fh);
     if (!found) throw fsError('EBADF', `handle ${fh}`);
+    if (found.retired && !releasing)
+      throw fsError('ESTALE', `handle ${fh} no longer refers to the named file`);
     return found;
   }
 
@@ -626,7 +629,9 @@ class DriverState {
         if (codeOf(err) === 'ETIMEDOUT') await this.retire(at);
         throw err;
       }
-      await this.retire(at);
+      await this.retire(at).catch((err: unknown) => {
+        if (codeOf(err) !== 'ETIMEDOUT') throw err;
+      });
       return false;
     }
     const st = {
@@ -642,6 +647,11 @@ class DriverState {
   }
 
   private async retire(at: string): Promise<void> {
+    for (const handle of this.handles.values()) {
+      if (handle.path !== at) continue;
+      handle.retired = true;
+      handle.drafting = false;
+    }
     const stale = this.drafts.get(at);
     if (!stale) return;
     this.drafts.delete(at);
@@ -711,7 +721,7 @@ class DriverState {
   }
 
   async release(fh: number): Promise<void> {
-    const h = this.handle(fh);
+    const h = this.handle(fh, true);
     this.handles.delete(fh);
     if (!h.drafting || this.writing(h.path)) return;
     if (this.behind && this.drafts.has(h.path)) await this.later(h.path, this.behind);

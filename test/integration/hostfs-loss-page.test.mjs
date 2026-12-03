@@ -28,7 +28,6 @@ async function mountedOverPort(t) {
   await page.evaluate(
     (p) => {
       window.hostfsProxy = p;
-      window.hostfsOverPort = true;
     },
     { url: proxy.url, key: proxy.key }
   );

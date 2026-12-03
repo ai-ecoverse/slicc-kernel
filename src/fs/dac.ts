@@ -17,9 +17,11 @@ import {
 } from './access.ts';
 import { chain, inGroup } from './owners.ts';
 import {
+  directoryRef,
   type FsStat,
   fsError,
   type KernelFs,
+  type MkdirGuard,
   type NewOwner,
   normalizePath,
   type Perm,
@@ -53,6 +55,7 @@ export class Dac {
   private readonly log: (line: string) => void;
   private readonly seen = new Set<string>();
   private suppressed = false;
+  otherGroups?: (uid: number) => Promise<ReadonlySet<number>>;
   tagOf: (pid: number) => string | undefined = () => undefined;
   fenced: (pid: number, path: string) => boolean = () => false;
 
@@ -274,6 +277,27 @@ async function refuseExisting(g: Guard, path: string, dir: Walked): Promise<void
   if (await lookupEntry(g.fs, entryIn(dir, path))) throw fsError('EEXIST', path);
 }
 
+async function readonlyParent(fs: KernelFs, path: string): Promise<boolean> {
+  const st = (await lookupEntry(fs, path)) ?? (await fs.linkEntryStat?.(path, false));
+  return st?.readonly === true;
+}
+
+async function destinationIn(
+  g: Guard,
+  op: string,
+  path: string,
+  dir: Walked,
+  kind: false | 'replaced' | 'exclusive'
+) {
+  const denied = await unwritable(g, op, path, dir);
+  if (denied || (dir.denied === undefined && dir.perm && (await readonlyParent(g.fs, dir.path)))) {
+    if (kind === 'exclusive') await refuseExisting(g, path, dir);
+    if (denied) return refuseWrite(g, op, path, denied);
+    throw fsError('EROFS', path);
+  }
+  if (kind === 'replaced' && dir.denied === undefined) await stickyEntry(g, op, path, dir);
+}
+
 async function parentAccess(g: Guard, parent: string, refreshed = false): Promise<Walked> {
   const options = linked(g, DIR);
   if (!refreshed && !g.fs.refreshParentMiss?.(parent)) {
@@ -304,24 +328,17 @@ export async function inParent(
 ): Promise<void> {
   await fence(g, op, path);
   const dir = await parentAccess(g, parentOf(path));
-  if (old !== true) {
-    const denied = await unwritable(g, op, path, dir);
-    if (denied) {
-      if (old === 'exclusive') await refuseExisting(g, path, dir);
-      refuseWrite(g, op, path, denied);
-    } else if (old === 'replaced' && dir.denied === undefined) await stickyEntry(g, op, path, dir);
-    return;
+  if (old !== true) return destinationIn(g, op, path, dir, old);
+  if (dir.denied === undefined) {
+    if (dir.perm && (await readonlyParent(g.fs, dir.path))) throw fsError('EROFS', path);
+    return stickyEntry(g, op, path, dir);
   }
-  if (dir.denied === undefined) return stickyEntry(g, op, path, dir);
   if (dir.link) return deny(g, op, dir.denied);
   const lookup = dir.denied === dir.path && dir.perm && permits(g.cred, dir.perm, X_OK);
   if (!lookup) return deny(g, op, path);
-  const entry = await lookupEntry(g.fs, entryIn(dir, path));
-  if (entry) {
-    if (entry.readonly) throw fsError('EROFS', path);
-    const parent = await g.fs.lstat(dir.path);
-    refuseWrite(g, op, path, parent);
-  }
+  const parent = await g.fs.lstat(dir.path);
+  if (parent.readonly) throw fsError('EROFS', path);
+  if (await lookupEntry(g.fs, entryIn(dir, path))) deny(g, op, path);
 }
 
 async function directoryExists(g: Guard, path: string, leaf: boolean): Promise<boolean> {
@@ -337,11 +354,25 @@ async function directoryExists(g: Guard, path: string, leaf: boolean): Promise<b
   return true;
 }
 
+function mkdirGuard({ dac, cred }: Guard): MkdirGuard | 'report' {
+  if (!dac.enforcing) return 'report';
+  let others: Promise<ReadonlySet<number>> | undefined;
+  return {
+    cred,
+    privateGroup: async (gid) => {
+      if (!dac.otherGroups) return false;
+      others ??= dac.otherGroups(cred.euid);
+      return !(await others).has(gid);
+    },
+  };
+}
+
 async function makeDirectory(
   g: Guard,
   fs: KernelFs,
   path: string,
   leaf: boolean,
+  checkedAs: MkdirGuard | 'report',
   owner?: NewOwner
 ): Promise<void> {
   const dir = await need(g, 'mkdir', parentOf(path), X_OK, DIR);
@@ -351,9 +382,14 @@ async function makeDirectory(
   if (parent.readonly) throw fsError('EROFS', path);
   await fs.mayChange?.(path, false);
   if (!permits(g.cred, permOf(parent), W_OK | X_OK)) deny(g, 'mkdir', path);
-  const entry = g.links === undefined ? path : entryIn(dir, path);
+  const ref = parent[directoryRef];
+  if (!ref) throw fsError(ref === null ? 'ENOENT' : 'ENOTSUP', path);
   const mode = owner && !leaf ? { ...owner, mode: owner.parents } : owner;
-  await fs.mkdir(entry, mode ? { owner: mode } : {});
+  await fs.mkdir(entryIn(dir, path), {
+    parent: ref,
+    checkedAs,
+    ...(mode && { owner: mode }),
+  });
 }
 
 export async function mkdirParents(
@@ -362,13 +398,15 @@ export async function mkdirParents(
   fs: KernelFs,
   owner?: NewOwner
 ): Promise<void> {
+  if (await directoryExists(g, path, true)) return;
+  const checkedAs = mkdirGuard(g);
   const start = g.start && (path === g.start || path.startsWith(g.start + '/')) ? g.start : '/';
   for (const at of chain(path)) {
     if (at === start || (start !== '/' && !at.startsWith(start + '/'))) continue;
     const leaf = at === path;
-    if (await directoryExists(g, at, leaf)) continue;
+    if (!leaf && (await directoryExists(g, at, false))) continue;
     try {
-      await makeDirectory(g, fs, at, leaf, owner);
+      await makeDirectory(g, fs, at, leaf, checkedAs, owner);
     } catch (err) {
       if ((err as { code?: string }).code !== 'EEXIST') throw err;
       if (!(await directoryExists(g, at, leaf))) throw fsError('ENOENT', at);
@@ -382,7 +420,10 @@ async function tree(g: Guard, op: string, dir: string, perm: Perm): Promise<void
     if (!st) continue;
     const child = joinName(dir, name);
     if (!sticky(g.cred, perm, permOf(st))) deny(g, op, child, 'EPERM');
-    if (st.isDirectory) await tree(g, op, child, permOf(st));
+    if (st.isDirectory) {
+      if (st.readonly) throw fsError('EROFS', child);
+      await tree(g, op, child, permOf(st));
+    }
   }
 }
 
@@ -390,7 +431,10 @@ export async function removable(g: Guard, op: string, path: string): Promise<voi
   await inParent(g, op, path, true);
   if (g.cred.euid === 0) return;
   const st = await g.fs.lstat(path).catch(() => undefined);
-  if (st?.isDirectory) await tree(g, op, path, permOf(st));
+  if (st?.isDirectory) {
+    if (st.readonly) throw fsError('EROFS', path);
+    await tree(g, op, path, permOf(st));
+  }
 }
 
 export async function renamable(

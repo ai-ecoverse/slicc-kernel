@@ -325,6 +325,123 @@ describe('closed files committed behind the run', () => {
     assert.equal(await fs.readFile(path, 'utf8'), 'buffered');
   });
 
+  it('returns the confirmed exclusive handle even if retiring an old draft times out', {
+    timeout: 2000,
+  }, async () => {
+    const fs = ws.fs;
+    const path = '/confirmed-claim';
+    const oldReply = Promise.withResolvers();
+    const oldBody = Promise.withResolvers();
+    let claims = 0;
+    let stale = true;
+    const driver = workspaceDriver(
+      {
+        stat: (p) => fs.stat(p),
+        lstat: (p) => fs.lstat(p),
+        async writeFile(p, data, flags) {
+          if (flags.exclusive) claims++;
+          else if (stale) {
+            try {
+              await fs.writeFile(p, data, flags);
+              oldBody.resolve('committed');
+            } catch (err) {
+              oldBody.resolve(err.code);
+            }
+            await oldReply.promise;
+            return;
+          }
+          return fs.writeFile(p, data, flags);
+        },
+      },
+      { backendTimeoutMs: 30, writeBehind: { idleMs: 60_000, maxMs: 60_000 } }
+    );
+    const flags = { write: true, create: true, exclusive: false, truncate: true };
+    await fs.writeFile(path, 'old');
+    try {
+      const old = await driver.open(path, flags);
+      await driver.write(old, 0, new TextEncoder().encode('obsolete'));
+      await driver.release(old);
+      await fs.rm(path);
+      stale = false;
+      const claim = await driver.open(path, { ...flags, exclusive: true, truncate: false });
+      assert.equal(driver.pending(), false);
+      assert.equal(await oldBody.promise, 'ECANCELED');
+      assert.equal(await fs.readFile(path, 'utf8'), '');
+      await driver.write(claim, 0, new TextEncoder().encode('fresh'));
+      await driver.release(claim);
+      await driver.flush();
+      assert.equal(await fs.readFile(path, 'utf8'), 'fresh');
+      assert.equal(claims, 1);
+    } finally {
+      oldReply.resolve();
+    }
+  });
+
+  it('old open handles cannot change the replacement after an exclusive claim, even with no pending draft', async () => {
+    const fs = ws.fs;
+    const driver = workspaceDriver(fs, { writeBehind: { idleMs: 60_000, maxMs: 60_000 } });
+    const flags = { write: true, create: false, exclusive: false, truncate: false };
+    const claim = { ...flags, create: true, exclusive: true };
+    const bytes = (value) => new TextEncoder().encode(value);
+    for (const pending of [true, false]) {
+      const path = `/retired-${pending}`;
+      await fs.writeFile(path, 'old');
+      const old = await driver.open(path, flags);
+      const idle = await driver.open(path, flags);
+      const reader = await driver.open(path, { ...flags, write: false });
+      await assert.rejects(driver.open(path, claim), { code: 'EEXIST' });
+      await driver.write(old, 0, bytes('old draft'));
+      if (!pending) await driver.flush(true);
+      await fs.rm(path);
+      const fresh = await driver.open(path, claim);
+      await driver.write(fresh, 0, bytes('fresh'));
+      await assert.rejects(driver.write(old, 0, bytes('stale')), { code: 'ESTALE' });
+      await assert.rejects(driver.write(idle, 0, bytes('stale')), { code: 'ESTALE' });
+      await assert.rejects(driver.read(reader, 0, 5), { code: 'ESTALE' });
+      for (const fh of [old, idle, reader]) await driver.release(fh);
+      assert.equal(await fs.readFile(path, 'utf8'), '');
+      await driver.release(fresh);
+      await driver.flush();
+      assert.equal(await fs.readFile(path, 'utf8'), 'fresh');
+    }
+  });
+
+  it('cancels a read body delivered after the backend deadline without blocking other reads', {
+    timeout: 2000,
+  }, async () => {
+    const fs = ws.fs;
+    const path = '/late-body';
+    await fs.writeFile(path, 'ok');
+    const late = Promise.withResolvers();
+    let calls = 0;
+    let cancelled = 0;
+    const driver = workspaceDriver(
+      {
+        lstat: (p) => fs.lstat(p),
+        readFile: (p, opts) => (++calls === 1 ? late.promise : fs.readFile(p, opts)),
+      },
+      { backendTimeoutMs: 30 }
+    );
+    const reader = await driver.open(path, {
+      write: false,
+      create: false,
+      exclusive: false,
+      truncate: false,
+    });
+    await assert.rejects(driver.read(reader, 0, 2), { code: 'ETIMEDOUT' });
+    assert.equal(new TextDecoder().decode(await driver.read(reader, 0, 2)), 'ok');
+    late.resolve(
+      new ReadableStream({
+        cancel() {
+          cancelled++;
+        },
+      })
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(cancelled, 1);
+    await driver.release(reader);
+  });
+
   it('times out a lost exclusive-create reply without undoing or repeating the commit', {
     timeout: 1500,
   }, async () => {
@@ -355,7 +472,6 @@ describe('closed files committed behind the run', () => {
       exclusive: false,
     });
     await driver.write(old, 0, new TextEncoder().encode('obsolete'));
-    await driver.release(old);
     await fs.rm(path);
     const flags = {
       create: true,
@@ -368,6 +484,8 @@ describe('closed files committed behind the run', () => {
     try {
       await committed.promise;
       await assert.rejects(opening, { code: 'ETIMEDOUT' });
+      await assert.rejects(driver.write(old, 0, Uint8Array.of(1)), { code: 'ESTALE' });
+      await driver.release(old);
       assert.equal(driver.pending(), false);
       await assert.rejects(driver.open(path, flags), { code: 'EEXIST' });
       assert.equal(claims, 1);

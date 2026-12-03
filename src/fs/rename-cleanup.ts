@@ -42,11 +42,49 @@ export async function localCleanup(
   }
 }
 
-async function sameEntry(checked: Handle, current: Handle): Promise<boolean> {
-  if (current === checked) return true;
-  if (checked.isSameEntry) return checked.isSameEntry(current);
-  const id = await cleanupId(checked);
-  return id !== undefined && id === (await cleanupId(current));
+async function sameEntry(
+  checked: Handle,
+  current: Handle,
+  id: string | undefined
+): Promise<boolean> {
+  if (id !== undefined) return (await cleanupId(current)) === id;
+  return current === checked || (!!checked.isSameEntry && (await checked.isSameEntry(current)));
+}
+
+type FileStamp = Pick<File, 'size' | 'lastModified'>;
+
+async function removeChecked(
+  parent: FileSystemDirectoryHandle,
+  name: string,
+  checked: Handle,
+  id: string | undefined,
+  owns: () => Promise<boolean>,
+  signal?: AbortSignal,
+  stamp?: FileStamp
+): Promise<void> {
+  signal?.throwIfAborted();
+  if (!(await owns())) throw fsError('EBUSY', name);
+  const current =
+    checked.kind === 'file'
+      ? await parent.getFileHandle(name)
+      : await parent.getDirectoryHandle(name);
+  if (!(await sameEntry(checked, current, id))) throw fsError('EBUSY', name);
+  if (stamp && current.kind === 'file') {
+    const file = await current.getFile();
+    if (file.size !== stamp.size || file.lastModified !== stamp.lastModified)
+      throw fsError('EBUSY', name);
+  }
+  signal?.throwIfAborted();
+  const bound = (checked as Handle & { remove?(opts: { recursive: boolean }): Promise<void> })
+    .remove;
+  if (typeof FileSystemHandle !== 'undefined' && checked instanceof FileSystemHandle && bound)
+    return bound.call(checked, { recursive: false });
+  const options = {
+    recursive: false,
+    sliccExpectedHandle: checked,
+    ...(stamp && { sliccExpectedFile: { size: stamp.size, lastModified: stamp.lastModified } }),
+  };
+  await parent.removeEntry(name, options);
 }
 
 export async function removeLegacyEntry(
@@ -64,20 +102,9 @@ export async function removeLegacyEntry(
       throw err;
     checked = await parent.getFileHandle(name);
   }
-  if (expected !== undefined && (await cleanupId(checked)) !== expected) return;
-  if (!(await owns())) throw fsError('EBUSY', name);
-  const current =
-    checked.kind === 'file'
-      ? await parent.getFileHandle(name)
-      : await parent.getDirectoryHandle(name);
-  if (!(await sameEntry(checked, current))) throw fsError('EBUSY', name);
-  signal?.throwIfAborted();
-  const bound = (checked as Handle & { remove?(opts: { recursive: boolean }): Promise<void> })
-    .remove;
-  if (typeof FileSystemHandle !== 'undefined' && checked instanceof FileSystemHandle && bound)
-    return bound.call(checked, { recursive: false });
-  const options = { recursive: false, sliccExpectedHandle: checked };
-  await parent.removeEntry(name, options);
+  const id = await cleanupId(checked);
+  if (expected !== undefined && id !== expected) return;
+  await removeChecked(parent, name, checked, id, owns, signal);
 }
 
 export async function copiedEntry(
@@ -103,6 +130,7 @@ async function removeOne(
   name: string,
   entry: CleanupEntry | undefined,
   children: (dir: FileSystemDirectoryHandle, path: string) => Promise<void>,
+  owns: () => Promise<boolean>,
   signal?: AbortSignal
 ): Promise<void> {
   signal?.throwIfAborted();
@@ -112,13 +140,14 @@ async function removeOne(
       entry.kind === 'file'
         ? await parent.getFileHandle(name)
         : await parent.getDirectoryHandle(name);
-    if (entry.id !== undefined && (await cleanupId(handle)) !== entry.id) return;
+    const id = await cleanupId(handle);
+    if (entry.id !== undefined && id !== entry.id) return;
+    let stamp: FileStamp | undefined;
     if (handle.kind === 'file') {
-      const file = await handle.getFile();
-      if (file.lastModified !== entry.mtime || file.size !== entry.size) return;
+      stamp = await handle.getFile();
+      if (stamp.lastModified !== entry.mtime || stamp.size !== entry.size) return;
     } else await children(handle, entry.path);
-    signal?.throwIfAborted();
-    await parent.removeEntry(name);
+    await removeChecked(parent, name, handle, id, owns, signal, stamp);
   } catch (err) {
     if (!absent(err) && (err as { name?: string }).name !== 'TypeMismatchError') throw err;
   }
@@ -128,6 +157,7 @@ export function removeCopied(
   parent: FileSystemDirectoryHandle,
   name: string,
   manifest: CleanupEntry[],
+  owns: () => Promise<boolean>,
   signal?: AbortSignal,
   overflow?: (paths: readonly string[]) => Promise<Map<string, CleanupEntry>>
 ): Promise<void> {
@@ -146,6 +176,7 @@ export function removeCopied(
         names[i] as string,
         entries.get(path) ?? extra?.get(path),
         children,
+        owns,
         signal
       );
   }

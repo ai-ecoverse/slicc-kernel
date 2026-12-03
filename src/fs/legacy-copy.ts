@@ -2,11 +2,20 @@ import { cleanupId } from './rename-cleanup.ts';
 
 type Children = { file: FileSystemFileHandle; directory: FileSystemDirectoryHandle };
 type Parent = FileSystemDirectoryHandle & {
+  prepareExclusiveDirectory?: (
+    name: string,
+    bind: (id: string) => Promise<boolean>,
+    valid: () => boolean
+  ) => Promise<FileSystemDirectoryHandle | undefined>;
   createExclusiveChild?: (
     name: string,
     kind: keyof Children
   ) => Promise<Children[keyof Children] | undefined>;
 };
+
+export function canClaimChild(parent: FileSystemDirectoryHandle): boolean {
+  return typeof (parent as Parent).createExclusiveChild === 'function';
+}
 
 export async function claimChild<K extends keyof Children>(
   parent: FileSystemDirectoryHandle,
@@ -15,6 +24,15 @@ export async function claimChild<K extends keyof Children>(
 ): Promise<Children[K] | undefined> {
   const child = await (parent as Parent).createExclusiveChild?.(name, kind);
   return child?.kind === kind ? (child as Children[K]) : undefined;
+}
+
+export async function bindDirectory(
+  parent: FileSystemDirectoryHandle,
+  name: string,
+  bind: (id: string) => Promise<boolean>,
+  valid: () => boolean
+): Promise<FileSystemDirectoryHandle | undefined> {
+  return (parent as Parent).prepareExclusiveDirectory?.(name, bind, valid);
 }
 
 export async function directoryAt(

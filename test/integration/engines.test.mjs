@@ -77,6 +77,47 @@ test('a package whose engines.slicc-kernel floor is above this kernel has its co
   assert.equal(await term.exited, 126);
 });
 
+test('an engines refusal takes precedence over an unknown env form on a replacing command and its binaries', async (t) => {
+  const { kernel, major, version } = await booted(t);
+  const warnings = [];
+  t.mock.method(console, 'warn', (w) => warnings.push(w));
+  await fixture(kernel, 'pick');
+  assert.equal((await kernel.run(['pick'], { cwd: '/' })).status, 0);
+  const dir = '/node_modules/variant';
+  const floor = `>=${major + 1}.0.0`;
+  await kernel.writeFile(
+    `${dir}/package.json`,
+    JSON.stringify({
+      name: 'variant',
+      version: '1.0.0',
+      engines: { 'slicc-kernel': floor },
+      slicc: {
+        replaces: ['pick'],
+        commands: {
+          pick: { glue: 'pick', wasm: 'pick.wasm', env: { FUTURE: { literal: 'a', extra: true } } },
+        },
+      },
+    })
+  );
+  for (const [file, source] of [
+    ['pick', 'coreutils'],
+    ['pick.wasm', 'coreutils.wasm'],
+  ])
+    await kernel.writeFile(
+      `${dir}/${file}`,
+      await readFile(new URL(`wasm-coreutils/bin/${source}`, modules)),
+      { mode: 0o755 }
+    );
+  for (const word of ['pick', `${dir}/pick`, `${dir}/pick.wasm`])
+    assert.deepEqual(await kernel.run([word], { cwd: '/' }), {
+      status: 126,
+      stdout: '',
+      stderr: `pick: variant@1.0.0 needs slicc-kernel ${floor}; this kernel is ${version}\n`,
+    });
+  assert.equal(warnings.filter((w) => w.includes('variant@1.0.0')).length, 1);
+  assert.ok(!warnings.some((w) => w.includes('FUTURE')));
+});
+
 test('an unreadable engines.slicc-kernel range refuses only that package, and a non-string one is no constraint (#797)', async (t) => {
   const { kernel } = await booted(t);
   await fixture(kernel, 'banana', { 'slicc-kernel': '>=banana' });

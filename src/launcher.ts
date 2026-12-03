@@ -1,5 +1,5 @@
 import type { Scrubber } from '@ai-ecoverse/slicc-scrub';
-import { type CatalogEnv, expandDefaults, planDefaults } from './catalog-env.ts';
+import { type CatalogEnv, CatalogPathError, expandDefaults, planDefaults } from './catalog-env.ts';
 import { enableCdp } from './cdp/facade.ts';
 import { CdpHosts } from './cdp/hosts.ts';
 import { CLI_FILE, CLI_MAX, type LeaseCliImage } from './cdp/lease-cli.ts';
@@ -56,7 +56,7 @@ import {
   KERNEL_CALLER,
   sha256,
 } from './fs/integrity.ts';
-import { longParent, PATH_MAX, storedSize } from './fs/limits.ts';
+import { longParent, overPath } from './fs/limits.ts';
 import { META_DB } from './fs/meta.ts';
 import { chain } from './fs/owners.ts';
 import { physicalPathAsync } from './fs/physical-path.ts';
@@ -82,7 +82,7 @@ import {
   webLocks,
 } from './fs/unlinked.ts';
 import { askedPath, joinName, parentOf, realDir, walkDir } from './fs/walk.ts';
-import { FsWatchers } from './fs/watch.ts';
+import { FsWatchers, type WatchChange } from './fs/watch.ts';
 import {
   ChangedError,
   type ChildForker,
@@ -205,7 +205,6 @@ import {
   parseFstab,
 } from './mount/fstab.ts';
 import {
-  type FetchLike,
   grantConnect,
   type HostfsGrantHook,
   type HostfsTiming,
@@ -295,7 +294,6 @@ export interface LauncherOptions {
   media?: MediaStore;
   onMountPending?: (pending: PendingMedium) => void;
   hostfs?: HostfsGrantHook;
-  hostfsFetch?: FetchLike;
   hostfsTiming?: HostfsTiming;
   processMounts?: ProcessMountPolicy;
   fstabRetries?: readonly number[];
@@ -450,6 +448,7 @@ export interface TerminalSession {
 
 export interface RunResult {
   status: number;
+  launchRefusal?: string;
   signal?: number;
   stdout: Uint8Array;
   stderr: Uint8Array;
@@ -841,7 +840,8 @@ const PASSED: ReadonlySet<unknown> = new Set([
 
 function spawnFailure(err: unknown): never {
   const code = codeOf(err);
-  if (!(err instanceof SpawnError) && isErrno(code)) throw new SpawnError(code);
+  if (!(err instanceof SpawnError) && isErrno(code))
+    throw new SpawnError(code, err instanceof KernelError ? err.detail : undefined);
   throw err;
 }
 
@@ -849,40 +849,40 @@ async function planOrSearch(req: ChildSpawnRequest, s: Searcher): Promise<Planne
   if (req.search !== false) await checkSpelling(req.file, s);
   const bare = !req.file.includes('/') && !COMMAND.test(req.file);
   const searched = bare && req.search !== false;
-  if (searched && (typeof req.search === 'string' || !(await s.listed(req.file)))) {
-    const found = await onPath(req, s);
-    if (found) return found;
-    throw new SpawnError('ENOENT');
-  }
+  if (searched && (typeof req.search === 'string' || !(await s.listed(req.file))))
+    return onPath(req, s);
   return s.plan(req, searched);
 }
 
 async function checkSpelling(file: string, s: Pick<Searcher, 'searchable'>): Promise<void> {
-  if (storedSize(file) >= PATH_MAX) throw new SpawnError('ENAMETOOLONG');
+  if (overPath(file)) throw new SpawnError('ENAMETOOLONG');
   const prefix = longParent(file);
   if (prefix === undefined) return;
-  await s.searchable(prefix || '.');
+  if (file.includes('/')) await s.searchable(prefix || '.');
   throw new SpawnError('ENAMETOOLONG');
 }
 
-async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned | undefined> {
+async function onPath(req: ChildSpawnRequest, s: Searcher): Promise<Planned> {
   const path = typeof req.search === 'string' ? req.search : req.env.PATH;
-  if (typeof path !== 'string') return undefined;
-  let denied = false;
+  if (typeof path !== 'string') throw new SpawnError('ENOENT');
+  let denied: unknown;
+  let last: unknown;
   for (const dir of path.split(':')) {
+    if (overPath(dir)) continue;
+    const spelling = dir === '' ? req.file : `${dir}/${req.file}`;
     const file = dir === '' ? `./${req.file}` : `${dir.replace(/\/+$/, '')}/${req.file}`;
     try {
-      await checkSpelling(dir === '' ? req.file : `${dir}/${req.file}`, s);
+      await checkSpelling(spelling, s);
       await s.searchable(dir === '' ? '.' : dir);
       return await s.plan({ ...req, file });
     } catch (err) {
       const code = codeOf(err);
-      if (code === 'EACCES') denied = true;
-      else if (!PASSED.has(code)) throw err;
+      if (code === 'EACCES') denied = err;
+      else if (PASSED.has(code)) last = err;
+      else throw err;
     }
   }
-  if (denied) throw new SpawnError('EACCES');
-  return undefined;
+  throw denied ?? last ?? new SpawnError('ENOENT');
 }
 
 async function unrunnable(file: {
@@ -1185,7 +1185,7 @@ export class Launcher {
   private readonly swaps = new PackageSwaps(
     (path) => this.packageRootIs(path),
     (root) => this.packageLocks.holding(root),
-    () => this.resetCatalogs()
+    (root) => this.packageSwapped(root)
   );
   private readonly fifos = new FifoTable();
   private readonly memories: WasmMemories;
@@ -1216,7 +1216,8 @@ export class Launcher {
       const { dev, ino } = await this.base.stat(path);
       return `${dev ?? 0}:${ino}`;
     },
-    (path) => this.changes.renamed(path)
+    (path) => this.changes.renamed(path),
+    () => this.rootFs.peers?.()?.crowded() === true
   );
   private readonly cwdSlots = new Map<number, number>();
   private readonly pnpmHome: string;
@@ -1228,10 +1229,7 @@ export class Launcher {
   private readonly media: MediaStore;
   private readonly onMountPending: ((pending: PendingMedium) => void) | undefined;
   private readonly removable = new Map<string, Removable>();
-  private readonly hostfs: Pick<
-    LauncherOptions,
-    'hostfs' | 'hostfsFetch' | 'hostfsTiming' | 'ports'
-  >;
+  private readonly hostfs: Pick<LauncherOptions, 'hostfs' | 'hostfsTiming' | 'ports'>;
 
   get ports(): MakePortPair {
     return this.hostfs.ports ?? messageChannel;
@@ -1444,7 +1442,7 @@ export class Launcher {
     this.watchers.watch(
       [this.modulesDir, this.pnpmHome, ...this.appended],
       { recursive: true },
-      () => this.resetCatalogs()
+      (change) => this.catalogNotice(change)
     );
     this.watchers.watch([PASSWD], { recursive: false }, () => {
       this.scopes = undefined;
@@ -1551,9 +1549,8 @@ export class Launcher {
     let found = cache.get(scope);
     if (!found) {
       found = this.swaps
-        .settled()
-        .then(() => this.trustedAppended())
-        .then(async (appended) => {
+        .scan(async () => {
+          const appended = await this.trustedAppended();
           const tiers = await this.tiers(scope, appended);
           const refused: Command[] = [];
           const commands = await scanCommands(
@@ -1586,9 +1583,14 @@ export class Launcher {
     for (const [name, command] of commands) {
       if (!command.refused) continue;
       commands.set(name, refusing(command));
-      if (this.warned.has(command.refused)) continue;
-      this.warned.add(command.refused);
-      console.warn(`slicc-kernel: refusing the commands of ${command.refused}`);
+      const key = command.refusedManifest ?? command.refused;
+      if (this.warned.has(key)) continue;
+      this.warned.add(key);
+      console.warn(
+        command.refusedManifest
+          ? `slicc-kernel: refusing ${name}: ${command.refused}`
+          : `slicc-kernel: refusing the commands of ${command.refused}`
+      );
     }
     return commands;
   }
@@ -1597,7 +1599,7 @@ export class Launcher {
     const cache = this.catalogOf(reads).own;
     let found = cache.get(scope);
     if (!found) {
-      found = this.ownCatalog(scope, reads);
+      found = this.swaps.scan(() => this.ownCatalog(scope, reads));
       cache.set(scope, found);
     }
     return found;
@@ -1632,7 +1634,7 @@ export class Launcher {
     const cache = this.catalogOf(reads).rules;
     let found = cache.get(scope);
     if (!found) {
-      found = this.scanInterpreters(scope, reads);
+      found = this.swaps.scan(() => this.scanInterpreters(scope, reads));
       cache.set(scope, found);
     }
     return found;
@@ -1726,6 +1728,17 @@ export class Launcher {
       );
   }
 
+  private packageSwapped(root: string): void {
+    const prefix = root + '/';
+    for (const cache of [this.compiled, this.texts])
+      for (const key of cache.keys()) if (key.startsWith(prefix)) cache.delete(key);
+    this.resetCatalogs();
+  }
+
+  private catalogNotice(change: WatchChange): void {
+    if (!('paths' in change) || !this.swaps.containsChanges(change.paths)) this.resetCatalogs();
+  }
+
   private resetCatalogs(): void {
     this.catalog = new CatalogCache();
     this.descendantCatalogs = new WeakMap();
@@ -1737,8 +1750,8 @@ export class Launcher {
         const users = accounts.filter((account) => account.uid !== 0);
         const homes = users.map((account) => pnpmHomeOf(account, this.pnpmHome));
         this.unwatchScopes();
-        this.unwatchScopes = this.watchers.watch(homes, { recursive: true }, () =>
-          this.resetCatalogs()
+        this.unwatchScopes = this.watchers.watch(homes, { recursive: true }, (change) =>
+          this.catalogNotice(change)
         );
         return {
           byUid: new Map(users.map((account, i) => [account.uid, homes[i] as string])),
@@ -1763,20 +1776,46 @@ export class Launcher {
     return (await this.userScopes()).byUid.get(uid) ?? '';
   }
 
+  private async namedCommand(
+    scope: string,
+    name: string,
+    reads?: SudoReads
+  ): Promise<Command | undefined> {
+    const command = (await this.commands(scope, reads)).get(name);
+    if (this.swaps.active) {
+      if (!command) {
+        await this.swaps.settled();
+        return (await this.commands(scope, reads)).get(name);
+      }
+      const waiting = this.swaps.waitFor(
+        command.glue,
+        command.wasm,
+        ...(command.imports ? [command.imports] : []),
+        ...(command.script ? [command.script] : []),
+        ...(command.variants ?? []).map((v) => v.wasm)
+      );
+      if (waiting !== undefined) {
+        await waiting;
+        return (await this.commands(scope, reads)).get(name);
+      }
+    }
+    return command;
+  }
+
   private async commandAt(
     file: string,
     scope: string,
     reads?: SudoReads
   ): Promise<Command | undefined> {
     const system = COMMAND.exec(file)?.[1];
-    if (system !== undefined) return (await this.commands('', reads)).get(system);
-    if (!file.includes('/')) return (await this.commands(scope, reads)).get(file);
+    if (system !== undefined) return this.namedCommand('', system, reads);
+    if (!file.includes('/')) return this.namedCommand(scope, file, reads);
     const slash = file.lastIndexOf('/');
     const owner = (await this.userScopes()).byBin.get(file.slice(0, slash));
     if (owner === undefined || !(await this.ownCommands(owner, reads)).has(file.slice(slash + 1))) {
       return undefined;
     }
-    return (await this.commands(owner, reads)).get(file.slice(slash + 1));
+    return this.namedCommand(owner, file.slice(slash + 1), reads);
   }
 
   async resolve(
@@ -1876,12 +1915,23 @@ export class Launcher {
     return undefined;
   }
 
-  private async shimOwner(script: string, name: string, scope: string, reads?: SudoReads) {
-    const command = (await this.commands(scope, reads)).get(name);
-    if (!command || command.script || command.origin?.script) return undefined;
+  private async shimOwner(
+    script: string,
+    name: string,
+    scope: string,
+    reads?: SudoReads
+  ): Promise<Command | undefined> {
     const target = await this.shimTarget(script, reads);
     if (target === undefined) return undefined;
-    const pkg = await this.installedPackage(await physicalPathAsync(this.base, target), scope);
+    const real = await physicalPathAsync(this.base, target);
+    const waiting = this.swaps.waitFor(real);
+    if (waiting !== undefined) {
+      await waiting;
+      return this.shimOwner(script, name, scope, reads);
+    }
+    const command = await this.namedCommand(scope, name, reads);
+    if (!command || command.script || command.origin?.script) return undefined;
+    const pkg = await this.installedPackage(real, scope);
     if (!pkg) return undefined;
     const glue = command.origin?.glue ?? command.glue;
     const own = await physicalPathAsync(this.base, glue).catch(() => undefined);
@@ -2243,7 +2293,7 @@ export class Launcher {
         (path) => fs.exists(path),
         plan.target.unset
       );
-      reads.include(undefined, defaults.paths);
+      reads.include(undefined, defaults.paths, defaults.search);
       reads.uncertainEnv ||= defaults.uncertain;
       plan.defaults = defaults.env;
       target = { ...plan.target, env: defaults.proof };
@@ -2406,6 +2456,7 @@ export class Launcher {
   ): Promise<ExecFile> {
     if (!file.includes('/') || COMMAND.test(file)) return { file, parentHops: 0 };
     const path = file.startsWith('/') ? file : `${cwd}/${file}`;
+    if (this.swaps.active) await this.swaps.waitFor(await physicalPathAsync(this.base, path));
     const slash = path.lastIndexOf('/');
     const walked = { hops: 0, proc: false };
     const dir = await this.execDirectory(path.slice(0, slash), g, pid, walked, rootWalk);
@@ -2648,6 +2699,7 @@ export class Launcher {
     cred: Readonly<Cred>,
     pid: number
   ): Promise<SudoReads> {
+    await this.swaps.waitFor(...Object.keys(files.routes), ...Object.values(files.routes));
     await this.checkRoutes(files);
     const snapshots = new Map<string, Uint8Array>();
     const reads = this.sudoer.reads(snapshots);
@@ -2721,8 +2773,9 @@ export class Launcher {
   }
 
   private async backingOf(planned: Planned, file: string, cwd: string): Promise<string[]> {
-    const { glue, wasm, imports, copy } = planned.target;
-    const files = [glue, wasm, ...(imports ? [imports] : [])];
+    const { abi, glue, wasm, imports, copy } = planned.target;
+    const files = abi === 'js' && wasm === REFUSED_PATH ? [] : [glue, wasm];
+    if (imports) files.push(imports);
     const sources = planned.sources ?? [];
     for (const [i, name] of [file, ...(planned.via ?? [])].entries()) {
       if (name.includes('/') && !COMMAND.test(name)) files.push(askedPath(cwd, name));
@@ -3253,7 +3306,10 @@ export class Launcher {
     req: Omit<StartRequest, 'program' | 'argv0' | 'args'>,
     seen: Record<string, string>
   ): Promise<LoadedProgram> {
-    const env = { ...(asked.defaults ?? expandDefaults(asked.target.env, seen)), ...req.env };
+    const env = {
+      ...(asked.defaults ?? expandDefaults(asked.target.env, seen, req.env, asked.target.unset)),
+      ...req.env,
+    };
     for (const key of asked.target.unset ?? []) delete env[key];
     delete env[TICKET_ENV];
     const own = env.HOSTNAME;
@@ -3547,8 +3603,8 @@ export class Launcher {
       env: req.env,
       cwd: req.cwd,
       fds: req.fds,
-      fs: stack.fs,
-      noLinks: stack.noLinks,
+      fs: this.swaps.atLaunch(stack.fs),
+      noLinks: this.swaps.atLaunch(stack.noLinks),
       ...(this.prefixes.length > 0 && !stack.writer
         ? { readonlyAt: (path: string) => isProtected(this.prefixes, path) }
         : {}),
@@ -3972,7 +4028,6 @@ export class Launcher {
       ...[req, fds, grant, prepared]: Parameters<ChildSpawner>
     ) => {
       const booked = this.takeTicket(req);
-      await this.swaps.settled();
       const cwdBinding = cwdFrom === undefined ? undefined : this.cwds.binding(cwdFrom);
       req = { ...req, cwd: req.directory?.meta.dir ?? cwdBinding?.path ?? req.cwd };
       if (grant && !(await this.grantedCwd(grant.caller, req.cwd))) {
@@ -4208,9 +4263,7 @@ export class Launcher {
   }
 
   private async chdirHeld(pid: number, path: string, dir?: HeldDirectory): Promise<HeldCwdReply> {
-    const slot = dir
-      ? this.cwds.holdKnown(dir.meta.dir, dir.id, dir.meta.detached === true, dir.snapshot)
-      : await this.cwds.hold(path);
+    const slot = dir ? this.cwds.holdDirectory(dir) : await this.cwds.hold(path);
     return this.installCwd(pid, slot, dir?.meta.dir ?? path);
   }
 
@@ -4345,6 +4398,15 @@ export class Launcher {
   private wireDac(dac: Dac): void {
     dac.tagOf = (pid) => this.tagOf(pid);
     dac.fenced = (pid, path) => this.tags.has(pid) && cronPath(path);
+    dac.otherGroups = async (uid) => {
+      const others = await this.users.otherGroups(uid);
+      for (const process of this.creds.values()) {
+        const c = process.cred();
+        if ([c.ruid, c.euid, c.suid].every((id) => id === 0 || id === uid)) continue;
+        for (const gid of [c.rgid, c.egid, c.sgid, ...c.groups]) others.add(gid);
+      }
+      return others;
+    };
   }
 
   private released(path: string): void {
@@ -4439,15 +4501,10 @@ export class Launcher {
     if (inProcess) return inProcess;
     if (type === 'fsa') return this.fsaDriver(spec);
     if (type === 'hostfs') {
-      const { hostfs, hostfsFetch, hostfsTiming } = this.hostfs;
+      const { hostfs, hostfsTiming } = this.hostfs;
       if (!hostfs)
         throw fsError('ENODEV', 'this kernel has no hostfs hook (createKernel({ hostfs }))');
-      return openHostfs(
-        spec,
-        grantConnect(hostfs, hostfsFetch ?? ((url, init) => fetch(url, init)), hostfsTiming),
-        hostfsTiming,
-        this.ports
-      );
+      return openHostfs(spec, grantConnect(hostfs, hostfsTiming), hostfsTiming, this.ports);
     }
     if (type === 'tmpfs') {
       const { port1, port2 } = this.ports();
@@ -4455,6 +4512,7 @@ export class Launcher {
         port2,
         tmpfs(),
         {
+          checkedMkdir: true,
           symlinks: true,
           links: true,
           fifos: true,
@@ -5276,6 +5334,36 @@ export class Launcher {
     return this.textBusy.view(this.swaps.wrap(unlinked.wrap(kept, (p) => nodes.entryKey(p))));
   }
 
+  private async startingDirectory(
+    dir: string,
+    guard: Guard | undefined,
+    tags: readonly string[] | undefined,
+    base: number | undefined,
+    missing: CwdMissing
+  ): Promise<string> {
+    for (;;) {
+      const cwd = await physicalPathAsync(this.base, dir);
+      const waiting = this.swaps.waitFor(cwd);
+      if (waiting !== undefined) {
+        await waiting;
+        continue;
+      }
+      await this.enterable(guard, cwd);
+      if (await this.base.exists(cwd)) return cwd;
+      const moved = this.swaps.waitFor(cwd);
+      if (moved !== undefined) {
+        await moved;
+        continue;
+      }
+      if (missing === 'error')
+        throw Object.assign(new Error(`cannot change to ${cwd}: No such file or directory`), {
+          code: 'ENOENT',
+        });
+      await this.stackFor(tags, base).fs.mkdir(cwd, { recursive: true });
+      return cwd;
+    }
+  }
+
   private async starting(
     argv: string[],
     dir: string | undefined,
@@ -5285,19 +5373,10 @@ export class Launcher {
     missing: CwdMissing = 'create'
   ) {
     const tag = tags?.[0];
-    await this.swaps.settled();
-    this.resetCatalogs();
+    if (!this.swaps.active) this.resetCatalogs();
     const scope = account.uid === 0 ? '' : pnpmHomeOf(account, this.pnpmHome);
-    const cwd = await physicalPathAsync(this.base, '/' + (dir ?? ''));
     const guard = this.execGuard(credOf(account), 0, tag);
-    await this.enterable(guard, cwd);
-    if (!(await this.base.exists(cwd))) {
-      if (missing === 'error')
-        throw Object.assign(new Error(`cannot change to ${cwd}: No such file or directory`), {
-          code: 'ENOENT',
-        });
-      await this.stackFor(tags, base).fs.mkdir(cwd, { recursive: true });
-    }
+    const cwd = await this.startingDirectory('/' + (dir ?? ''), guard, tags, base, missing);
     const asked = argv[0] ?? '';
     const rootId = await this.heldRoot();
     const reserved: { pid?: number; rootId?: string | undefined } = { rootId };
@@ -5461,7 +5540,15 @@ export class Launcher {
       ...group,
       ...reserved,
       ...this.identity(account, tagged, options.session),
+    }).catch((cause: unknown) => {
+      if (cause instanceof CatalogPathError) return cause;
+      throw cause;
     });
+    if (handle instanceof CatalogPathError) {
+      const launchRefusal = `${argv[0]}: ${handle.message}`;
+      report(launchRefusal);
+      return { status: NOT_EXECUTABLE, launchRefusal, stdout: concat(out), stderr: concat(err) };
+    }
     options.onStarted?.(handle.pid);
     const status = await handle.exited;
     const signal = handle.termsig();
@@ -5476,8 +5563,7 @@ export class Launcher {
     let tags = withTag(undefined, options.base);
     for (const tag of [...replayed.tags, ...added]) tags = withTag(tags, tag);
     const tagged = { tags, tagBase: options.base === undefined ? 0 : 1 };
-    await this.swaps.settled();
-    this.resetCatalogs();
+    if (!this.swaps.active) this.resetCatalogs();
     const req = { file: grant.file, argv: grant.argv, env: grant.env, cwd: grant.cwd };
     const ctx = { ppid: 0, cred: grant.cred, scope: '', grant };
     const requested = async (err: unknown): Promise<never> => {

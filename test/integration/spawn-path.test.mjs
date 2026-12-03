@@ -23,6 +23,8 @@ async function install(kernel, name, skip) {
   }
 }
 
+const TOO_LONG_ENTRY = '/tmp/' + 'é/'.repeat(1364);
+
 const PATH_ERRORS = [
   ['/tmp/no-such-dir/x', '/usr/bin', 'ENOENT'],
   ['no-such-cmd', '/nope:/usr/bin', 'ENOENT'],
@@ -33,6 +35,14 @@ const PATH_ERRORS = [
   ['/tmp/' + 'x'.repeat(256), '/usr/bin', 'ENAMETOOLONG'],
   ['localcmd', '/tmp/plain:/nope:/tmp/good', 0],
   ['absent', '/tmp/plain:/nope', 'ENOENT'],
+  ['absent', '/nope:/tmp/plain', 'ENOTDIR'],
+  ['localcmd', TOO_LONG_ENTRY + ':/tmp/good', 0],
+  ['localcmd', '/'.repeat(4096) + ':/tmp/good', 0],
+  ['localcmd', '/'.repeat(4095 - '/localcmd'.length) + ':/tmp/good', 0],
+  ['localcmd', '/'.repeat(4096 - '/localcmd'.length) + ':/tmp/good', 'ENAMETOOLONG'],
+  ['absent', '/tmp/plain:' + TOO_LONG_ENTRY, 'ENOTDIR'],
+  ['absent', '/tmp/blocked:' + TOO_LONG_ENTRY, 'EACCES'],
+  ['absent', TOO_LONG_ENTRY, 'ENOENT'],
   ['absent', '/tmp/blocked:/tmp/plain:/nope', 'EACCES'],
   ['localcmd', '/tmp/blocked:/tmp/good', 0],
   ['localcmd', '/tmp/loop:/tmp/good', 'ELOOP'],
@@ -101,6 +111,71 @@ for (const api of ['JS sync.run', 'WASIX posix_spawn']) {
     );
   });
 }
+
+test('a searched bare program name is limited by bytes before checking the cwd (#2281)', {
+  timeout: 120000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await kernel.users.add({ name: 'cone' });
+  const opts = { cwd: '/home/cone', user: 'cone' };
+  await kernel.writeFile(
+    '/node_modules/name-limit/package.json',
+    JSON.stringify({ slicc: { commands: { namelimit: { abi: 'js', module: 'probe.mjs' } } } })
+  );
+  await kernel.writeFile(
+    '/node_modules/name-limit/probe.mjs',
+    `export default async function(ctx) {
+    ctx.sync.fs.chmod(ctx.cwd, 0o600);
+    try {
+      for (const name of ctx.argv.slice(1)) {
+        const r = ctx.sync.run({argv:[name], env:{PATH:'.'}});
+        await ctx.write(1,r.error.code+'\\n');
+      }
+    } finally { ctx.sync.fs.chmod(ctx.cwd,0o700); }
+  }`
+  );
+  const names = ['é'.repeat(127) + 'x', 'é'.repeat(128)];
+  const expected = { status: 0, stdout: 'EACCES\nENAMETOOLONG\n', stderr: '' };
+  const js = await kernel.run(['namelimit', ...names], opts);
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  const probe = [
+    'import errno,os,sys',
+    'os.chmod(".",0o600)',
+    'os.environ["PATH"]="."',
+    'try:',
+    ' for name in sys.argv[1:]:',
+    '  try: os.posix_spawnp(name,[name],dict(os.environ))',
+    '  except OSError as e: print(errno.errorcode[e.errno])',
+    'finally: os.chmod("/home/cone",0o700)',
+  ].join('\n');
+  const wasix = await kernel.run(['python3', '-c', probe, ...names], opts);
+  assert.deepEqual([js, wasix], [expected, expected]);
+});
+
+test('WASIX posix_spawn and execv check cwd search permission before NAME_MAX for an unsearched bare name (#2281)', {
+  timeout: 120000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await kernel.users.add({ name: 'cone' });
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  const probe = [
+    'import errno,os',
+    'name = "x" * 256',
+    'for mode in (0o600, 0o700):',
+    ' os.chmod("/home/cone", mode)',
+    ' for fn in (lambda: os.posix_spawn(name,[name],{}), lambda: os.execv(name,[name])):',
+    '  try: fn()',
+    '  except OSError as e: print(errno.errorcode[e.errno])',
+  ].join('\n');
+  const r = await kernel.run(['python3', '-c', probe], { cwd: '/home/cone', user: 'cone' });
+  assert.deepEqual(r, {
+    status: 0,
+    stdout: 'EACCES\nEACCES\nENAMETOOLONG\nENAMETOOLONG\n',
+    stderr: '',
+  });
+});
 
 const SETUP = [
   'mkdir -p /tmp/pbin /tmp/later',
@@ -425,7 +500,7 @@ const ENTRIES = [
 ].join('\n');
 
 for (const users of ['off', 'enforce']) {
-  test(`a WASIX posix_spawnp tries each PATH entry as written, with users ${users}: an entry through a missing name or a file is ENOENT and the search goes on, never to the prog in the cwd, l/.. reaches a/prog through the link, and an empty entry is the cwd, and a .. after the catalog's /usr/bin or /bin still reaches the other (#1979)`, {
+  test(`a WASIX posix_spawnp tries each PATH entry as written, with users ${users}: an entry through a missing name or a file is skipped, the last attempted errno is retained, never to the prog in the cwd, l/.. reaches a/prog through the link, and an empty entry is the cwd, and a .. after the catalog's /usr/bin or /bin still reaches the other (#1979)`, {
     timeout: 180_000,
   }, async (t) => {
     const kernel = await createNodeKernel({ users });
@@ -448,7 +523,7 @@ for (const users of ['off', 'enforce']) {
       r.stdout.trim().split('\n'),
       [
         'missing/.. ENOENT',
-        'file/.. ENOENT',
+        'file/.. ENOTDIR',
         'missing/..:a ran 5',
         'l/.. ran 5',
         'missing/..: ran 9',
@@ -652,6 +727,7 @@ for size in (255, 256):
 for size in (4095, 4096):
     directory = '/' * (size - len(suffix)) + 'usr/bin'
     spawn('candidate' + str(size), 'true', directory)
+    spawn('later' + str(size), 'true', directory + ':/usr/bin')
 spawn('first', 'true', '/usr/bin:' + 'a' * 256)
 spawn('prefix missing', 'true', '/missing/' + 'a' * 256 + ':/usr/bin')
 os.mkdir('/tmp/roundtrip')
@@ -671,7 +747,7 @@ try:
 except OSError as e:
     print('exec', errno.errorcode[e.errno])`;
 
-test('spawn and exec count the program path and each PATH candidate in bytes before stripping slashes; an overlong candidate stops the search (#2035)', {
+test('spawn and exec count bytes before stripping slashes: a short PATH entry that makes a candidate reach PATH_MAX ends the search (#2035, #2281)', {
   timeout: 180_000,
 }, async (t) => {
   const kernel = await createNodeKernel({ users: 'off' });
@@ -686,7 +762,9 @@ test('spawn and exec count the program path and each PATH candidate in bytes bef
     '255 0',
     '256 ENAMETOOLONG',
     'candidate4095 0',
+    'later4095 0',
     'candidate4096 ENAMETOOLONG',
+    'later4096 ENAMETOOLONG',
     'first 0',
     'prefix missing 0',
     'stored 255 True',
@@ -750,17 +828,9 @@ test('a PATH search stops at a candidate whose read fails with an errno glibc do
   await writeFile(join(dir, 'prog'), '#!/bin/sh\nexit 5\n', { mode: 0o755 });
   const proxy = await hostfsProxy({ folders: { project: dir } });
   t.after(() => proxy.close());
-  let failing = false;
-  const hostfsFetch = (url, init) => {
-    const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
-    if (!failing || body?.op !== 'read') return fetch(url, init);
-    const headers = { 'X-Hostfs-Errno': 'EIO', 'Content-Type': 'application/json' };
-    return Promise.resolve(new Response('{"errno":"EIO"}', { status: 500, headers }));
-  };
   const kernel = await createNodeKernel({
     users: 'off',
     hostfs: async (source, { readonly }) => proxy.grant(source, readonly),
-    hostfsFetch,
   });
   t.after(() => kernel.terminate());
   for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
@@ -769,8 +839,8 @@ test('a PATH search stops at a candidate whose read fails with an errno glibc do
   await kernel.mount({ type: 'hostfs', source: 'project', target: '/mnt/h' });
   await kernel.writeFile('/tmp/b/prog', '#!/bin/sh\nexit 7\n', { mode: 0o755 });
   assert.equal((await kernel.run(['ls', '/mnt/h'], { cwd: '/' })).stdout, 'prog\n');
-  failing = true;
+  proxy.fault('read', 'EIO');
   const r = await kernel.run(['python3', '-c', FAILED_READ], { cwd: '/' });
-  failing = false;
+  proxy.fault('read');
   assert.equal(r.stdout, 'EIO\n', r.stderr);
 });

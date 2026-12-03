@@ -40,7 +40,7 @@ import { type SealedOption, sealedHooks } from './kernel/net/sealed-fetch.ts';
 import type { NetworkUplink } from './kernel/net/uplink.ts';
 import { quiet, signalField } from './kernel/signals.ts';
 import { Launcher, type LauncherOptions, tagOption } from './launcher.ts';
-import type { FetchLike, HostfsGrantHook } from './mount/hostfs.ts';
+import type { HostfsGrantHook } from './mount/hostfs.ts';
 import type { MountEntry, MountSpec } from './mount/mount-fs.ts';
 import type { ProcessMountPolicy } from './mount/syscall.ts';
 import { guardedLoopback, type HostLoopback } from './node/loopback.ts';
@@ -172,7 +172,6 @@ export type {
 export type { ConnectorStamp } from './kernel/socket.ts';
 export type {
   HostfsEvent,
-  HostfsGrant,
   HostfsGrantHook,
   HostfsPortGrant,
   HostfsTransport,
@@ -208,8 +207,6 @@ export interface NodeKernelOptions {
   processMounts?: ProcessMountPolicy;
   fstabRetries?: readonly number[];
   hostfs?: HostfsGrantHook;
-  hostfsFetch?: FetchLike;
-  hostfsOrigin?: string;
   cdp?: CdpHook;
   cdpLease?: CdpLeaseOptions;
   facades?: FacadeSpecs;
@@ -264,19 +261,6 @@ function tuningOf(
   return {
     ...(options.wasmMemories ? { wasmMemories: options.wasmMemories } : {}),
     ...(options.emscripten ? { emscripten: options.emscripten } : {}),
-  };
-}
-
-function hostfsFetchOf(options: NodeKernelOptions): { hostfsFetch?: FetchLike } {
-  const { hostfsFetch, hostfsOrigin } = options;
-  if (hostfsOrigin === undefined) return hostfsFetch ? { hostfsFetch } : {};
-  const base: FetchLike = hostfsFetch ?? ((url, init) => fetch(url, init));
-  return {
-    hostfsFetch: (url, init) => {
-      const headers = new Headers(init.headers);
-      headers.set('Origin', hostfsOrigin);
-      return base(url, { ...init, headers });
-    },
   };
 }
 
@@ -798,7 +782,6 @@ export async function createNodeKernel(options: NodeKernelOptions = {}): Promise
     ...(options.processMounts !== undefined ? { processMounts: options.processMounts } : {}),
     ...(options.fstabRetries ? { fstabRetries: options.fstabRetries } : {}),
     ...(options.hostfs ? { hostfs: options.hostfs } : {}),
-    ...hostfsFetchOf(options),
     ...(options.cdp ? { cdp: options.cdp } : {}),
     ...(lease ? { leaseTag: lease.tag, cdp: leaseHook(lease) } : {}),
     ...(options.facades ? { facades: options.facades } : {}),

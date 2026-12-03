@@ -241,6 +241,23 @@ class MemoryDirectory {
     return child;
   }
 
+  async prepareExclusiveDirectory(
+    name: string,
+    bind: (id: string) => Promise<boolean>,
+    stable: () => boolean
+  ): Promise<MemoryDirectory | undefined> {
+    this.present();
+    valid(name);
+    if (this.children.has(name)) return undefined;
+    const child = new MemoryDirectory(name, this);
+    if (!(await bind(entryId(child)))) return undefined;
+    this.present();
+    if (this.children.has(name) || !stable()) return undefined;
+    this.budget?.entry(1);
+    this.children.set(name, child);
+    return child;
+  }
+
   async copyFileExclusive(name: string, file: File): Promise<MemoryFile | undefined> {
     this.present();
     valid(name);
@@ -295,13 +312,25 @@ class MemoryDirectory {
     {
       recursive = false,
       sliccExpectedHandle,
-    }: { recursive?: boolean; sliccExpectedHandle?: Handle } = {}
+      sliccExpectedFile,
+    }: {
+      recursive?: boolean;
+      sliccExpectedHandle?: Handle;
+      sliccExpectedFile?: Pick<File, 'size' | 'lastModified'>;
+    } = {}
   ): Promise<void> {
     this.present();
     valid(name);
     const found = this.children.get(name);
     if (!found) return fail('NotFoundError');
     if (sliccExpectedHandle && sliccExpectedHandle !== found)
+      return fail('InvalidModificationError');
+    if (
+      sliccExpectedFile &&
+      (found.kind !== 'file' ||
+        found.data.size !== sliccExpectedFile.size ||
+        found.lastModified !== sliccExpectedFile.lastModified)
+    )
       return fail('InvalidModificationError');
     if (found.kind === 'directory' && found.children.size > 0 && !recursive) {
       fail('InvalidModificationError');
