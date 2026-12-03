@@ -1,4 +1,4 @@
-import { longParent, PATH_MAX } from '../../fs/limits.ts';
+import { longParent, overName, PATH_MAX } from '../../fs/limits.ts';
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
 import type { FdInfo } from '../../kernel/process.ts';
 import type { SpawnAttributes, SpawnDirectory } from '../../kernel/spawn-setup.ts';
@@ -92,9 +92,13 @@ export class WasixProcess {
     scoped: boolean
   ): { file: string; search: string | false } {
     if (req.pathLength >= PATH_MAX) throw new WasiError('ENAMETOOLONG');
-    this.componentLimit(req.name, cwd);
     if (req.name === '') throw new WasiError('ENOENT');
-    if (!req.name.includes('/')) return { file: req.name, search: req.search };
+    if (!req.name.includes('/')) {
+      if (req.search === false) this.componentLimit(req.name, cwd);
+      else if (overName(req.name)) throw new WasiError('ENAMETOOLONG');
+      return { file: req.name, search: req.search };
+    }
+    this.componentLimit(req.name, cwd);
     const path = from(cwd, req.name);
     const file = this.host.lookup(3, path);
     const relative = scoped && !req.name.startsWith('/') && file === normalize(path);

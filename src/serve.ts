@@ -45,7 +45,7 @@ import {
   tagOption,
 } from './launcher.ts';
 import type { MediumHandle } from './mount/fsa.ts';
-import type { HostfsGrant, HostfsGrantHook, HostfsPortGrant } from './mount/hostfs.ts';
+import type { HostfsGrantHook, HostfsPortGrant } from './mount/hostfs.ts';
 import type { MediaStore } from './mount/media.ts';
 import type { MountSpec } from './mount/mount-fs.ts';
 import type { ProcessMountRequest } from './mount/syscall.ts';
@@ -415,7 +415,7 @@ function answered(
 
 export interface GrantReply {
   id: number;
-  grant?: HostfsGrant | HostfsPortGrant;
+  grant?: HostfsPortGrant;
   error?: string;
 }
 
@@ -757,6 +757,30 @@ class LeaseWorker {
   }
 }
 
+export function grantAsker(port: KernelPort): {
+  ask: HostfsGrantHook;
+  granted(reply: GrantReply): void;
+} {
+  const grants = new Map<number, PromiseWithResolvers<HostfsPortGrant>>();
+  let nextGrant = 0;
+  return {
+    ask(source, options) {
+      const id = ++nextGrant;
+      const waiting = Promise.withResolvers<HostfsPortGrant>();
+      grants.set(id, waiting);
+      port.postMessage({ hostfs: { id, source, ...options } });
+      return waiting.promise;
+    },
+    granted({ id, grant, error }) {
+      const waiting = grants.get(id);
+      if (!waiting) return;
+      grants.delete(id);
+      if (grant) waiting.resolve(grant);
+      else waiting.reject(Object.assign(new Error(error ?? 'no grant'), { code: 'EACCES' }));
+    },
+  };
+}
+
 export function serveKernel(port: KernelPort, deps: ServeDeps): void {
   let launcher: Promise<Launcher> | undefined;
   const leaseWorker = new LeaseWorker();
@@ -870,22 +894,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
     });
   }
 
-  const grants = new Map<number, PromiseWithResolvers<HostfsGrant | HostfsPortGrant>>();
-  let nextGrant = 0;
-  const askGrant: HostfsGrantHook = (source, options) => {
-    const id = ++nextGrant;
-    const waiting = Promise.withResolvers<HostfsGrant | HostfsPortGrant>();
-    grants.set(id, waiting);
-    port.postMessage({ hostfs: { id, source, ...options } });
-    return waiting.promise;
-  };
-  function granted({ id, grant, error }: GrantReply): void {
-    const waiting = grants.get(id);
-    if (!waiting) return;
-    grants.delete(id);
-    if (grant) waiting.resolve(grant);
-    else waiting.reject(Object.assign(new Error(error ?? 'no grant'), { code: 'EACCES' }));
-  }
+  const { ask: askGrant, granted } = grantAsker(port);
 
   const { mountPolicy, allowed } = policyAsker(port);
 

@@ -87,10 +87,12 @@ export interface WaitFlags {
 
 export class SpawnError extends Error {
   readonly code: string;
+  readonly detail?: string;
 
-  constructor(code: string) {
+  constructor(code: string, detail?: string) {
     super(code);
     this.code = code;
+    if (detail !== undefined) this.detail = detail;
   }
 }
 
