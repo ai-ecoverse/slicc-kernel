@@ -747,6 +747,7 @@ function connectionOf(
     return closed;
   };
   const shut = async (how: number) => {
+    if (closed !== undefined) return closed;
     const r = await kernel.raw({ op: 'sock-shutdown', ...ref, how });
     if (!r.ok && r.errno === 'EBADF') throw new JsCallError(r.errno, 'shutdown');
   };
@@ -846,7 +847,7 @@ export function netOps(
       const { tls: _, ...plain } = options;
       const socket = await connect({ ...plain, host });
       return tlsConnect({ ...plain, host, socket }, tls).catch(async (err: unknown) => {
-        await socket.close();
+        await discard(socket);
         throw err;
       });
     }
