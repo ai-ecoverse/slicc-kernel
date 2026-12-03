@@ -513,8 +513,9 @@ test('a protected entry in a searchable unwritable parent gets the parent remova
   assert.equal(result, 'EACCES\n');
 });
 
-test('a guest mkdir reports a detached OPFS parent without making a child', async (t) => {
+test('a guest mkdir or symlink reports a detached portable OPFS parent without making a child', async (t) => {
   const root = memoryRoot();
+  root.directoryIdAt = undefined;
   const { js } = await setup(t, { root });
   const dir = await (await root.getDirectoryHandle('tmp')).getDirectoryHandle('held2286', {
     create: true,

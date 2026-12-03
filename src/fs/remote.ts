@@ -33,6 +33,7 @@ interface WatchMessage {
   changed?: string[];
   renames?: true;
   keeps?: true;
+  linkPins?: true;
   under?: string;
   heldDirs?: string[];
   reserveLink?: { lock: string; id: string };
@@ -93,6 +94,7 @@ export class RemoteWatch {
   private holdsSent = 0;
   private readonly silent = new Set<string>();
   private readonly holders = new Set<string>();
+  private readonly linkPeers = new Set<string>();
   private readonly queries = new Map<number, Set<string>>();
   directoriesUnder: ((path: string) => string[]) | undefined;
   private readonly instances = new Map<string, string>();
@@ -162,7 +164,12 @@ export class RemoteWatch {
         this.settled = true;
         this.recount();
       });
-    this.channel.postMessage({ hello: this.tab, renames: true, keeps: true });
+    this.channel.postMessage({
+      hello: this.tab,
+      renames: true,
+      keeps: true,
+      ...this.linkCapability(),
+    });
   }
 
   private async join(): Promise<void> {
@@ -238,13 +245,22 @@ export class RemoteWatch {
     return `${this.name}:${tab}`;
   }
 
-  private receive(data: WatchMessage): void {
+  private linkCapability() {
+    return this.reservations ? { linkPins: true as const } : {};
+  }
+
+  private capabilities(data: WatchMessage): void {
     const spoke = data.hello ?? data.here ?? data.tab ?? data.from;
     if (spoke !== undefined) this.silent.delete(spoke);
     const sender = data.hello ?? data.here ?? (data.paths !== undefined ? data.tab : undefined);
     if (sender !== undefined && data.renames) this.ackers.add(sender);
     const keeper = data.hello ?? data.here;
     if (keeper !== undefined && data.keeps) this.holders.add(keeper);
+    if (keeper !== undefined && data.linkPins) this.linkPeers.add(keeper);
+  }
+
+  private receive(data: WatchMessage): void {
+    this.capabilities(data);
     if (this.linkMessage(data)) return;
     if (data.hello !== undefined) this.greeted(data.hello);
     if (data.renaming !== undefined && data.tab !== undefined) this.heard(data);
@@ -320,6 +336,7 @@ export class RemoteWatch {
       this.peers.delete(peer);
       this.ackers.delete(peer);
       this.holders.delete(peer);
+      this.linkPeers.delete(peer);
       this.flushedAt(peer);
       this.rebuild();
       this.recount();
@@ -338,6 +355,7 @@ export class RemoteWatch {
         to: peer,
         renames: true,
         keeps: true,
+        ...this.linkCapability(),
       });
       if (this.mine.length > 0) void this.announce(this.mine);
       if (this.myHolds.size > 0) this.sendHolds([...this.myHolds], []);
@@ -500,7 +518,8 @@ export class RemoteWatch {
 
   async reserveLink(
     lock: string,
-    held: readonly { name?: string }[]
+    held: readonly { name?: string }[],
+    legacy: () => Promise<void>
   ): Promise<(() => void) | undefined> {
     const prefix = this.lockOf('');
     const peers = held.flatMap(({ name }) => {
@@ -508,14 +527,16 @@ export class RemoteWatch {
       const tab = name.slice(prefix.length);
       return tab !== this.tab && /^[a-f0-9-]{36}$/i.test(tab) ? [tab] : [];
     });
-    if (!peers.length) return () => {};
+    const capable = peers.filter((tab) => this.linkPeers.has(tab));
+    if (capable.length !== peers.length) await legacy();
+    if (!capable.length) return () => {};
     const id = crypto.randomUUID();
     const release = () => this.channel.postMessage({ tab: this.tab, releaseLink: id });
     let reserved = false;
     try {
       reserved = (
         await Promise.all(
-          peers.map((p) => this.ask(p, { reserveLink: { lock, id } }, RENAME_ACK_MAX_MS))
+          capable.map((p) => this.ask(p, { reserveLink: { lock, id } }, RENAME_ACK_MAX_MS))
         )
       ).every((ok) => ok);
       return reserved ? release : undefined;
@@ -588,6 +609,7 @@ export class RemoteWatch {
         this.reservations?.left(tab);
         this.ackers.delete(tab);
         this.holders.delete(tab);
+        this.linkPeers.delete(tab);
         for (const wait of [...this.waiting.values()]) {
           if (wait.left.delete(tab) && wait.left.size === 0) wait.done();
         }

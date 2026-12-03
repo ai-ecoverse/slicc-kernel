@@ -1,3 +1,4 @@
+import { permits, X_OK } from './access.ts';
 import { SHARED_TTL_MS } from './changes.ts';
 import { bindDirectory, canClaimChild, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
 import {
@@ -2325,7 +2326,8 @@ export class OpfsFs implements KernelFs {
     path: string,
     checked: boolean,
     peered: boolean,
-    run: () => Promise<T>
+    run: () => Promise<T>,
+    checkedAs?: CheckedParent['checkedAs']
   ): Promise<T> {
     const parent = parentOf(path);
     if (parent === '/') return run();
@@ -2336,11 +2338,36 @@ export class OpfsFs implements KernelFs {
         ? remote.reservations.publish(
             path,
             checked,
-            (lock, held) => remote.reserveLink(lock, held),
+            (lock, held) =>
+              remote.reserveLink(lock, held, async () => {
+                if (checked && checkedAs !== 'report')
+                  await this.legacyLinkParent(parent, checkedAs);
+              }),
             run
           )
         : run()
     );
+  }
+
+  private async legacyLinkParent(
+    parent: string,
+    caller?: Exclude<CheckedParent['checkedAs'], 'report'>
+  ) {
+    if (!caller) throw fsError('EBUSY', parent);
+    const ancestors = chain(parent).slice(0, -1);
+    const records = await (this.meta.fresh ?? this.meta.get).call(this.meta, ancestors);
+    for (const [i, entry] of records.entries()) {
+      const owner = ownOf(entry) ?? inherit(records.slice(0, i)),
+        mode = entry?.mode ?? 0o755;
+      if (
+        entry?.link !== undefined ||
+        !permits(caller.cred, { ...owner, mode }, X_OK) ||
+        (owner.uid !== 0 && owner.uid !== caller.cred.euid) ||
+        mode & 0o002 ||
+        (mode & 0o020 && !(await caller.privateGroup(owner.gid)))
+      )
+        throw fsError('EACCES', parent);
+    }
   }
 
   private async changingLinkParents<T>(
@@ -2355,6 +2382,7 @@ export class OpfsFs implements KernelFs {
   private async portableLink(
     path: string,
     ref: object | undefined,
+    checkedAs: CheckedParent['checkedAs'],
     create: (
       dir: FileSystemDirectoryHandle,
       name: string,
@@ -2376,19 +2404,25 @@ export class OpfsFs implements KernelFs {
       const next = await this.locked(
         physical,
         (peered) =>
-          this.linkScope(physical, ref !== undefined, peered, async () => {
-            const parent = held ?? (await this.exactly(() => this.locate(at, true)));
-            if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', path);
-            if (parent.path !== at) return resolvePath(parent.path, name);
-            if (held && at !== '/') {
-              const parts = await this.io(this.root.resolve(held.handle)).catch(() => null);
-              if (!parts || '/' + parts.join('/') !== at) throw fsError('ESTALE', path);
-            }
-            await this.checkCreation(parent.handle, name, physical, path, false);
-            this.forget(physical);
-            await create(parent.handle, name, physical, false);
-            return undefined;
-          }),
+          this.linkScope(
+            physical,
+            ref !== undefined,
+            peered,
+            async () => {
+              const parent = held ?? (await this.exactly(() => this.locate(at, true)));
+              if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', path);
+              if (parent.path !== at) return resolvePath(parent.path, name);
+              if (held && at !== '/') {
+                const parts = await this.io(this.root.resolve(held.handle)).catch(() => null);
+                if (!parts || '/' + parts.join('/') !== at) throw fsError('ESTALE', path);
+              }
+              await this.checkCreation(parent.handle, name, physical, path, false);
+              this.forget(physical);
+              await create(parent.handle, name, physical, false);
+              return undefined;
+            },
+            checkedAs
+          ),
         lockParent?.kind === 'directory' ? lockParent : undefined,
         at !== '/'
       );
@@ -2407,10 +2441,12 @@ export class OpfsFs implements KernelFs {
       physical: string,
       checked: boolean
     ) => Promise<void>,
-    physicalChild = true
+    physicalChild = true,
+    checkedAs?: CheckedParent['checkedAs']
   ): Promise<void> {
     if (normalizePath(path) === '/') throw fsError('EEXIST', path);
-    if (!physicalChild && !this.hasDirectoryIds()) return this.portableLink(path, ref, create);
+    if (!physicalChild && !this.hasDirectoryIds())
+      return this.portableLink(path, ref, checkedAs, create);
     const at = parentOf(path);
     const parent = ref
       ? this.directoryRefs.get(ref)
@@ -4431,7 +4467,8 @@ export class OpfsFs implements KernelFs {
         if (refused) throw fsError(refused, path);
         this.touch(directoryStamp(), parent);
       },
-      false
+      false,
+      into?.checkedAs
     );
   }
 
