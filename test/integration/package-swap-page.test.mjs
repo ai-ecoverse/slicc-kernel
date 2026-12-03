@@ -51,6 +51,33 @@ async function stage(page) {
 const run = (page, argv, kernel = 'kernel') =>
   page.evaluate((a, k) => window[k].run(a, { cwd: '/' }), argv, kernel);
 
+async function pauseSwap(page) {
+  await page.evaluate(async (argv) => {
+    const channel = new BroadcastChannel('swap-pause');
+    const heard = (word) =>
+      new Promise((resolve) => {
+        channel.onmessage = ({ data }) => data === word && resolve();
+      });
+    const armed = heard('armed');
+    channel.postMessage('arm');
+    await armed;
+    const paused = heard('paused');
+    window.swapRun = window.kernel.run(argv, { cwd: '/' });
+    await paused;
+    channel.close();
+    return true;
+  }, SWAP);
+}
+
+async function resumeSwap(page) {
+  await page.evaluate(() => {
+    const channel = new BroadcastChannel('swap-pause');
+    channel.postMessage('release');
+    channel.close();
+    return true;
+  });
+}
+
 function pendingOn(tab, mode, settled) {
   return tab.evaluate(
     async (lock, want, done) => {
@@ -124,6 +151,27 @@ test("a tab holding a package's shared lock parks the kernel's swap of it before
   assert.equal((await run(page, ['pairtest'])).status, 2);
 });
 
+test('an unrelated warm command does not take a swap wait across the OPFS rename notification', async (t) => {
+  const { page, bash } = await booted(chrome, t, { worker: '/swap/pause-worker.js' });
+  await stage(page);
+  const counts = () =>
+    bash('read n longest waits ms < /proc/sys/kernel/slicc_package_swaps; echo "$n $waits"', {
+      cwd: '/',
+    });
+  const before = await counts();
+  assert.equal(before.status, 0, before.stderr);
+  await pauseSwap(page);
+  try {
+    const after = await counts();
+    assert.equal(after.status, 0, after.stderr);
+    const [n, waits] = before.stdout.trim().split(' ').map(Number);
+    assert.deepEqual(after.stdout.trim().split(' ').map(Number), [n + 1, waits]);
+  } finally {
+    await resumeSwap(page);
+  }
+  assert.equal((await page.evaluate(() => window.swapRun)).status, 0);
+});
+
 test("an exec in a peer kernel between the two renames of the other kernel's swap waits on the package's lock and gets the new pair, never ENOENT (#1705)", async (t) => {
   const { page } = await booted(chrome, t, { worker: '/swap/pause-worker.js' });
   await stage(page);
@@ -145,21 +193,7 @@ test("an exec in a peer kernel between the two renames of the other kernel's swa
     return true;
   });
   await page.until(() => window.opfs.exists('tmp/swap-ready'));
-  await page.evaluate(async (argv) => {
-    const channel = new BroadcastChannel('swap-pause');
-    const heard = (word) =>
-      new Promise((resolve) => {
-        channel.onmessage = ({ data }) => data === word && resolve();
-      });
-    const armed = heard('armed');
-    channel.postMessage('arm');
-    await armed;
-    const paused = heard('paused');
-    window.swapRun = window.kernel.run(argv, { cwd: '/' });
-    await paused;
-    channel.close();
-    return true;
-  }, SWAP);
+  await pauseSwap(page);
   await page.evaluate(async () => {
     const { postFsNotice } = await import('/dist/meta.js');
     await window.opfs.write('tmp/swap-go', '');
@@ -167,12 +201,7 @@ test("an exec in a peer kernel between the two renames of the other kernel's swa
     return true;
   });
   const seen = await pendingOn(page, 'shared', 'shellDone');
-  await page.evaluate(() => {
-    const channel = new BroadcastChannel('swap-pause');
-    channel.postMessage('release');
-    channel.close();
-    return true;
-  });
+  await resumeSwap(page);
   assert.deepEqual(await page.evaluate(() => window.shell), {
     status: 0,
     stdout: 'pairtest 2\n',
