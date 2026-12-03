@@ -160,6 +160,11 @@ function movable(handle: Handle): boolean {
   return typeof (handle as Handle & MovableHandle).move === 'function';
 }
 
+interface CachedDirectory {
+  handle: FileSystemDirectoryHandle;
+  observed: number;
+}
+
 interface Located {
   path: string;
   handle?: Handle;
@@ -518,7 +523,7 @@ export class OpfsFs implements KernelFs {
   private privateRedirect?: (from: string, to: string) => Promise<void>;
   private privateSession?: PrivatePaths;
   private readonly meta: MetaStore;
-  private readonly dirs = new PathMap<FileSystemDirectoryHandle>();
+  private readonly dirs = new PathMap<CachedDirectory>();
   private readonly files = new PathMap<FileSystemFileHandle>();
   private readonly absent = new PathMap<{ at: number; op: number }>();
   private lookups = 0;
@@ -530,7 +535,6 @@ export class OpfsFs implements KernelFs {
     { at: number; op: number; file: File; changes: number }
   >();
   private readonly found = new WeakMap<FileSystemFileHandle, number>();
-  private readonly checked = new WeakMap<FileSystemDirectoryHandle, number>();
 
   private readonly channel: BroadcastChannel | undefined;
   private readonly remote: RemoteWatch | undefined;
@@ -1079,8 +1083,7 @@ export class OpfsFs implements KernelFs {
       this.calls++;
       dir = await dir.getDirectoryHandle(parts[at] as string);
       const path = `/${parts.slice(0, at + 1).join('/')}`;
-      this.dirs.set(path, dir);
-      this.checked.set(dir, performance.now());
+      this.dirs.set(path, { handle: dir, observed: performance.now() });
       this.foundParent(path);
     }
     return dir;
@@ -1091,7 +1094,7 @@ export class OpfsFs implements KernelFs {
     let from = parts.length;
     let cached: FileSystemDirectoryHandle | undefined;
     for (; from > 0 && !cached; from--)
-      cached = this.dirs.get(`/${parts.slice(0, from).join('/')}`);
+      cached = this.dirs.get(`/${parts.slice(0, from).join('/')}`)?.handle;
     if (cached) from++;
     const at = `/${parts.slice(0, from).join('/')}`;
     if (cached && !(await this.current(at, cached))) {
@@ -1108,12 +1111,24 @@ export class OpfsFs implements KernelFs {
 
   private async current(path: string, dir: FileSystemDirectoryHandle): Promise<boolean> {
     if (dir === this.root) return path === '/';
-    if (performance.now() - (this.checked.get(dir) ?? -CHECK_MS) < CHECK_MS) return true;
+    const cached = this.dirs.get(path),
+      observed = performance.now();
+    if (cached?.handle === dir && observed - cached.observed < CHECK_MS) return true;
     this.calls++;
     const where = await this.root.resolve(dir).catch(() => null);
     if (where === null || `/${where.join('/')}` !== path) return false;
-    this.checked.set(dir, performance.now());
+    this.recordObservation(path, dir, cached, observed);
     return true;
+  }
+
+  private recordObservation(
+    path: string,
+    dir: FileSystemDirectoryHandle,
+    cached: CachedDirectory | undefined,
+    observed: number
+  ): void {
+    if (cached?.handle === dir && this.dirs.get(path) === cached)
+      cached.observed = Math.max(cached.observed, observed);
   }
 
   private exact = 0;
@@ -1190,8 +1205,7 @@ export class OpfsFs implements KernelFs {
   private remember(path: string, handle: Handle, looked = false): Handle {
     if (handle.kind !== 'file') {
       if (looked) {
-        this.dirs.set(path, handle as FileSystemDirectoryHandle);
-        this.checked.set(handle as FileSystemDirectoryHandle, performance.now());
+        this.dirs.set(path, { handle, observed: performance.now() });
         this.foundParent(path);
       }
       return handle;
@@ -1258,7 +1272,7 @@ export class OpfsFs implements KernelFs {
         this.glances.delete(cached);
       }
     }
-    const kept = this.dirs.get(path);
+    const kept = this.dirs.get(path)?.handle;
     if (kept && (await this.current(path, kept))) return kept;
     const gone = this.absent.get(path);
     if (gone !== undefined && this.exact === 0 && this.recent(gone, ABSENT_LOOKUPS)) {
@@ -2296,8 +2310,11 @@ export class OpfsFs implements KernelFs {
       async () => {
         const checkedClaim = ref !== undefined && canClaimChild(dir);
         if (ref && !checkedClaim) {
+          const cached = this.dirs.get(parent.path),
+            observed = performance.now();
           const where = await this.io(this.root.resolve(dir)).catch(() => null);
           if (!where || `/${where.join('/')}` !== parent.path) throw fsError('ESTALE', path);
+          this.recordObservation(parent.path, dir, cached, observed);
         }
         await this.checkCreation(dir, name, physical, path, checkedClaim);
         this.forget(physical);

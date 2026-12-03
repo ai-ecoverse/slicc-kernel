@@ -2926,6 +2926,7 @@ export class Launcher {
   }
 
   private remounted(target: string): void {
+    this.rootFs.refresh?.([target]);
     if (target === '/') {
       this.rootIdentity = undefined;
       this.changes.flush();
