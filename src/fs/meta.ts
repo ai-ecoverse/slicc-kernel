@@ -41,6 +41,7 @@ export interface MetaEntry {
     privateCopy?: true;
     retainedCopy?: true;
     preparedDirectories?: true;
+    preparationAborted?: true;
     rollForward?: string;
     replaceId?: string;
     targetBound?: true;
@@ -103,6 +104,7 @@ export interface MetaStore {
   under(path: string): Promise<MetaEntry[]>;
   all(): Promise<MetaEntry[]>;
   moveIfVacant?: GuardedMove;
+  abortPreparation?(path: string, at: number, second?: string): Promise<boolean>;
   absent?(path: string): boolean;
   removeFile?(path: string): Promise<void>;
   forgetTrees?(trees: readonly string[]): void;
@@ -130,6 +132,29 @@ function under(path: string, root: string): boolean {
   return path === root || path.startsWith(`${root}/`);
 }
 
+export function abortedPreparation(
+  entry: MetaEntry | undefined,
+  at: number,
+  second: string | undefined,
+  peer: MetaEntry | undefined
+): MetaEntry | undefined {
+  const r = entry?.rename,
+    next = peer?.rename;
+  if (
+    !r?.preparedDirectories ||
+    r.at !== at ||
+    r.sourceCleanup !== undefined ||
+    r.preparationAborted ||
+    (second &&
+      (!next?.replace ||
+        next.from !== r.to ||
+        next.lock !== r.lock ||
+        next.sourceCleanup !== undefined))
+  )
+    return undefined;
+  return { ...entry!, rename: { ...r, preparationAborted: true } };
+}
+
 export class MemoryMeta implements MetaStore {
   private readonly entries = new PathMap<MetaEntry>();
   private readonly limit: number;
@@ -147,6 +172,19 @@ export class MemoryMeta implements MetaStore {
 
   async update(path: string, change: MetaChange): Promise<void> {
     this.set(path, change(this.entries.get(path)));
+  }
+
+  async abortPreparation(path: string, at: number, second?: string) {
+    const cancelled = abortedPreparation(
+      this.entries.get(path),
+      at,
+      second,
+      second ? this.entries.get(second) : undefined
+    );
+    if (!cancelled) return false;
+    this.set(path, cancelled);
+    if (second) this.entries.delete(second);
+    return true;
   }
 
   private set(path: string, entry: MetaEntry | undefined): void {

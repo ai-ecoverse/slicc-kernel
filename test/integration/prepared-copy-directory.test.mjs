@@ -7,7 +7,7 @@ import { OpfsFs } from '../../src/fs/opfs.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 import { sqlStorage } from './cf/sqlite-root-adapter.mjs';
 
-async function topology(t, backend, coordinated = false) {
+async function topology(t, backend, coordinated = false, early = false) {
   const sql = backend === 'SQLite' ? sqlStorage() : undefined;
   if (sql) t.after(() => sql.close());
   const memory = sql ? undefined : { root: memoryRoot(), meta: new MemoryMeta() },
@@ -27,24 +27,27 @@ async function topology(t, backend, coordinated = false) {
     now = intent.rename.retry.until;
     return intent;
   };
-  await live.fs.mkdir('/old/nested', { recursive: true });
+  await live.fs.mkdir('/old');
+  if (early) await live.fs.writeFile('/old/early', 'first file');
+  await live.fs.mkdir('/old/nested');
   await live.fs.writeFile('/old/nested/leaf', 'bytes');
   await live.fs.chmod('/old/nested/leaf', 0o640);
   const proto = Object.getPrototypeOf(live.root);
   const move = Object.getOwnPropertyDescriptor(proto, 'move');
   Object.defineProperty(proto, 'move', { ...move, value: undefined });
   t.after(() => Object.defineProperty(proto, 'move', move));
-  return { live, open, advance };
+  return { live, open, advance, moveDirectory: move.value };
 }
 function interrupt(t, store, target, point) {
   const transition = point.startsWith('activation') || point === 'active',
-    before = point === 'before prepare' || point === 'activation quota';
+    before =
+      point === 'before prepare' || point === 'prepare quota' || point === 'activation quota';
   let hit = false;
   const fault = () => {
     hit = true;
     throw new DOMException(
       'interruption',
-      point === 'activation quota' ? 'QuotaExceededError' : 'AbortError'
+      point.endsWith('quota') ? 'QuotaExceededError' : 'AbortError'
     );
   };
   if (transition) {
@@ -52,6 +55,11 @@ function interrupt(t, store, target, point) {
       write = store.meta[method];
     const mock = t.mock.method(store.meta, method, async function (path, change) {
       let cut = false;
+      const secondLeg =
+        target === 'second root' &&
+        (await store.meta.under('/.slicc-renames')).some(
+          (e) => e.rename?.to === '/new' && !e.rename.replace && path === 'rename-target:' + e.path
+        );
       await write.call(this, path, (old) => {
         const next = change(old);
         cut =
@@ -60,7 +68,11 @@ function interrupt(t, store, target, point) {
           next?.replayDirectory &&
           !next.directoryPreparing &&
           path.startsWith('rename-target:') &&
-          (target === 'root' ? !path.endsWith('/nested') : path.endsWith('/nested'));
+          (target === 'second root'
+            ? secondLeg
+            : target === 'root'
+              ? !path.endsWith('/nested')
+              : path.endsWith('/nested'));
         if (cut && before) fault();
         return next;
       });
@@ -106,7 +118,14 @@ const named = async (root, target) => {
 for (const backend of ['memory', 'SQLite'])
   for (const coordinated of [false, true])
     for (const target of ['root', 'nested'])
-      for (const point of ['before prepare', 'prepared', 'published', 'activation quota', 'active'])
+      for (const point of [
+        'before prepare',
+        'prepare quota',
+        'prepared',
+        'published',
+        'activation quota',
+        'active',
+      ])
         test(
           backend +
             ' ' +
@@ -119,11 +138,20 @@ for (const backend of ['memory', 'SQLite'])
             const { live, open, advance } = await topology(t, backend, coordinated),
               stop = interrupt(t, live, target, point);
             await assert.rejects(live.fs.rename('/old', '/new'), {
-              code: point === 'activation quota' ? 'ENOSPC' : 'ECANCELED',
+              code: point.endsWith('quota') ? 'ENOSPC' : 'ECANCELED',
             });
             stop();
-            const cold = open(),
-              intent = await advance(cold.meta),
+            const cold = open();
+            if (point.endsWith('quota')) {
+              assert.deepEqual(await cold.meta.under('/.slicc-renames'), []);
+              await cold.fs.reconcile();
+              await open().fs.reconcile();
+              assert.equal(await cold.fs.readFile('/old/nested/leaf'), 'bytes');
+              assert.equal((await cold.fs.stat('/old/nested/leaf')).mode & 0o777, 0o640);
+              await assert.rejects(cold.root.getDirectoryHandle('new'), { name: 'NotFoundError' });
+              return;
+            }
+            const intent = await advance(cold.meta),
               key = 'rename-target:' + intent.path + (target === 'root' ? '' : '/nested'),
               [rec] = await cold.meta.get([key]);
             if (point === 'before prepare') assert.equal(rec, undefined);
@@ -148,6 +176,242 @@ for (const backend of ['memory', 'SQLite'])
             assert.deepEqual(await final.meta.under('rename-target:' + intent.path), []);
           }
         );
+for (const backend of ['memory', 'SQLite']) {
+  for (const coordinated of [false, true])
+    test(
+      backend +
+        ' quota after the first file transfer reports pending, not a rolled-back rename (' +
+        coordinated +
+        ')',
+      async (t) => {
+        const { live, open, advance } = await topology(t, backend, coordinated, true),
+          stop = interrupt(t, live, 'nested', 'activation quota');
+        await assert.rejects(live.fs.rename('/old', '/new'), (err) => {
+          assert.equal(err.code, 'EINPROGRESS');
+          assert.match(err.message, /rename outcome pending after ENOSPC/);
+          assert.equal(err.cause.code, 'ENOSPC');
+          return true;
+        });
+        stop();
+        const cold = open();
+        await cold.fs.reconcile();
+        await assert.rejects(cold.fs.rm('/new', { recursive: true }), { code: 'EBUSY' });
+        await assert.rejects(cold.fs.writeFile('/old/changed', 'no'), { code: 'EBUSY' });
+        await cold.fs.writeFile('/unrelated', 'ok');
+        const intent = await advance(cold.meta),
+          dest = await cold.root.getDirectoryHandle('new'),
+          src = await cold.root.getDirectoryHandle('old');
+        assert.equal(
+          await (await (await dest.getFileHandle('early')).getFile()).text(),
+          'first file'
+        );
+        if (coordinated)
+          await assert.rejects(src.getFileHandle('early'), { name: 'NotFoundError' });
+        else
+          assert.equal(
+            await (await (await src.getFileHandle('early')).getFile()).text(),
+            'first file'
+          );
+        await cold.fs.reconcile();
+        const final = open();
+        await final.fs.reconcile();
+        assert.equal(await final.fs.readFile('/new/early'), 'first file');
+        assert.equal(await final.fs.readFile('/new/nested/leaf'), 'bytes');
+        assert.equal(await final.fs.exists('/old'), false);
+        assert.deepEqual(await final.meta.under(intent.path), []);
+      }
+    );
+  for (const coordinated of [false, true])
+    test(
+      backend +
+        ' preserves the existing empty replacement across a pre-transfer quota abort (' +
+        coordinated +
+        ')',
+      async (t) => {
+        const { live, open } = await topology(t, backend, coordinated);
+        await live.fs.mkdir('/new');
+        await live.fs.chmod('/new', 0o751);
+        const original = await live.root.getDirectoryHandle('new'),
+          id = await original.getUniqueId(),
+          stop = interrupt(t, live, 'nested', 'activation quota');
+        await assert.rejects(live.fs.rename('/old', '/new'), { code: 'ENOSPC' });
+        stop();
+        const cold = open();
+        await cold.fs.reconcile();
+        assert.deepEqual(await cold.meta.under('/.slicc-renames'), []);
+        assert.deepEqual((await Array.fromAsync(cold.root.keys())).sort(), ['new', 'old']);
+        assert.equal(await (await cold.root.getDirectoryHandle('new')).getUniqueId(), id);
+        assert.deepEqual(await Array.fromAsync(original.keys()), []);
+        assert.equal((await cold.fs.stat('/new')).mode & 0o777, 0o751);
+        assert.equal(await cold.fs.readFile('/old/nested/leaf'), 'bytes');
+      }
+    );
+  for (const race of ['new file', 'substituted child', 'moved parent'])
+    test(
+      backend +
+        ' quota cancellation preserves a peer ' +
+        race +
+        ' at the actual empty-directory unlink',
+      async (t) => {
+        const { live, open, moveDirectory } = await topology(t, backend),
+          stop = interrupt(t, live, 'nested', 'activation quota'),
+          proto = Object.getPrototypeOf(live.root),
+          discard = proto.discardEmptyClaim;
+        let hit = false,
+          id;
+        t.mock.method(proto, 'discardEmptyClaim', async function (name, dir, located) {
+          if (!hit && name === 'nested') {
+            hit = true;
+            let keep = dir;
+            if (race === 'substituted child') {
+              await this.removeEntry(name);
+              keep = await this.getDirectoryHandle(name, { create: true });
+            }
+            if (race === 'moved parent') await moveDirectory.call(this, live.root, 'relocated');
+            if (race === 'new file') await keep.getFileHandle('peer', { create: true });
+            id = await keep.getUniqueId();
+          }
+          return discard.call(this, name, dir, located);
+        });
+        await assert.rejects(live.fs.rename('/old', '/new'), { code: 'ENOSPC' });
+        stop();
+        assert.equal(hit, true);
+        const cold = open();
+        await cold.fs.reconcile();
+        const parent = await cold.root.getDirectoryHandle(
+            race === 'moved parent' ? 'relocated' : 'new'
+          ),
+          keep = await parent.getDirectoryHandle('nested');
+        assert.equal(await keep.getUniqueId(), id);
+        assert.deepEqual(await Array.fromAsync(keep.keys()), race === 'new file' ? ['peer'] : []);
+        assert.equal(await cold.fs.readFile('/old/nested/leaf'), 'bytes');
+        assert.deepEqual(await cold.meta.under('/.slicc-renames'), []);
+      }
+    );
+  test(
+    backend +
+      ' refusal to persist cancellation returns a pending outcome without physical rollback',
+    async (t) => {
+      const { live, open, advance } = await topology(t, backend),
+        stop = interrupt(t, live, 'nested', 'activation quota');
+      t.mock.method(live.meta, 'abortPreparation', async () => {
+        throw new DOMException('cannot record cancellation', 'QuotaExceededError');
+      });
+      await assert.rejects(live.fs.rename('/old', '/new'), {
+        code: 'EINPROGRESS',
+        message: /rename outcome pending after ENOSPC/,
+      });
+      stop();
+      const cold = open(),
+        intent = await advance(cold.meta),
+        dir = await named(cold.root, 'nested'),
+        id = await dir.getUniqueId();
+      assert.equal(intent.rename.preparationAborted, undefined);
+      await cold.fs.reconcile();
+      assert.equal(await (await named(cold.root, 'nested')).getUniqueId(), id);
+      assert.equal(await cold.fs.readFile('/new/nested/leaf'), 'bytes');
+      assert.equal(await cold.fs.exists('/old'), false);
+    }
+  );
+  test(
+    backend + ' cleanup interruption after durable abort never resurrects the cancelled move',
+    async (t) => {
+      const { live, open, advance } = await topology(t, backend),
+        stop = interrupt(t, live, 'nested', 'activation quota'),
+        proto = Object.getPrototypeOf(live.root),
+        discard = proto.discardEmptyClaim;
+      const failure = t.mock.method(proto, 'discardEmptyClaim', async function (...args) {
+        await discard.apply(this, args);
+        throw Error('lost cleanup reply');
+      });
+      await assert.rejects(live.fs.rename('/old', '/new'), {
+        code: 'EINPROGRESS',
+        message: /cancelled; destination cleanup pending/,
+      });
+      stop();
+      failure.mock.restore();
+      const cold = open(),
+        intent = await advance(cold.meta);
+      assert.equal(intent.rename.preparationAborted, true);
+      await cold.fs.reconcile();
+      await open().fs.reconcile();
+      assert.deepEqual(await cold.meta.under(intent.path), []);
+      assert.equal(await cold.fs.readFile('/old/nested/leaf'), 'bytes');
+      assert.equal(await cold.fs.exists('/new'), false);
+    }
+  );
+  test(
+    backend +
+      ' publishes the staged inode and descendant modes on an uninterrupted coordinated replacement',
+    async (t) => {
+      const { live, open } = await topology(t, backend, true, true);
+      await live.fs.mkdir('/new');
+      const inode = (await live.fs.stat('/old')).ino;
+      await live.fs.rename('/old', '/new');
+      const cold = open();
+      await cold.fs.reconcile();
+      assert.equal((await cold.fs.stat('/new')).ino, inode);
+      assert.equal((await cold.fs.stat('/new/nested/leaf')).mode & 0o777, 0o640);
+      assert.equal(await cold.fs.readFile('/new/early'), 'first file');
+      assert.equal(await cold.fs.exists('/old'), false);
+      assert.deepEqual(await cold.meta.under('/.slicc-renames'), []);
+      assert.deepEqual(await Array.fromAsync(cold.root.keys()), ['new']);
+    }
+  );
+  test(
+    backend + ' quota publishing from the sole replacement stage cannot cancel the second leg',
+    async (t) => {
+      const { live, open, advance } = await topology(t, backend, true);
+      await live.fs.mkdir('/new');
+      const stop = interrupt(t, live, 'second root', 'activation quota');
+      await assert.rejects(live.fs.rename('/old', '/new'), {
+        code: 'EINPROGRESS',
+        message: /pending after ENOSPC/,
+      });
+      stop();
+      const cold = open();
+      await advance(cold.meta);
+      await cold.fs.reconcile();
+      const final = open();
+      await final.fs.reconcile();
+      assert.equal(await final.fs.readFile('/new/nested/leaf'), 'bytes');
+      assert.equal((await final.fs.stat('/new/nested/leaf')).mode & 0o777, 0o640);
+      assert.equal(await final.fs.exists('/old'), false);
+      assert.deepEqual(await final.meta.under('/.slicc-renames'), []);
+    }
+  );
+}
+
+test('a coordinated SQLite replayer with a cached forward intent cannot undo a durable cancellation', async (t) => {
+  const { live, open, advance } = await topology(t, 'SQLite', true),
+    stale = open(),
+    stop = interrupt(t, live, 'nested', 'activation quota'),
+    abort = live.meta.abortPreparation;
+  t.mock.method(live.meta, 'abortPreparation', async function (path, ...rest) {
+    const [forward] = await stale.meta.get([path]);
+    assert.equal(forward.rename.preparationAborted, undefined);
+    return abort.call(this, path, ...rest);
+  });
+  const fail = t.mock.method(Object.getPrototypeOf(live.root), 'discardEmptyClaim', async () => {
+    throw Error('interrupted cleanup');
+  });
+  await assert.rejects(live.fs.rename('/old', '/new'), {
+    code: 'EINPROGRESS',
+    message: /cancelled/,
+  });
+  stop();
+  fail.mock.restore();
+  const record = await advance(stale.meta);
+  assert.equal(record.rename.preparationAborted, true);
+  assert.equal((await stale.meta.get([record.path]))[0].rename.preparationAborted, undefined);
+  await stale.fs.reconcile();
+  const final = open();
+  await final.fs.reconcile();
+  assert.deepEqual(await final.meta.under(record.path), []);
+  assert.equal(await final.fs.readFile('/old/nested/leaf'), 'bytes');
+  assert.equal(await final.fs.exists('/new'), false);
+});
+
 for (const backend of ['memory', 'SQLite'])
   for (const published of [false, true])
     test(backend + ' retries preparation across two cold interruptions', async (t) => {

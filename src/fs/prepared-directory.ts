@@ -1,6 +1,7 @@
 import { bindDirectory, canPrepareDirectory, directoryAt } from './legacy-copy.ts';
+import type { MetaStore } from './meta.ts';
 import { cleanupId } from './rename-cleanup.ts';
-import type { RenameManifest } from './rename-manifest.ts';
+import { type RenameManifest, targetDirectoryRoot } from './rename-manifest.ts';
 import { fsError } from './types.ts';
 
 export class DirectoryPreparationError extends Error {
@@ -16,6 +17,56 @@ export class DirectoryPreparationError extends Error {
           : err?.name === 'QuotaExceededError'
             ? 'ENOSPC'
             : 'EIO';
+  }
+}
+
+export function pendingPreparation(err: DirectoryPreparationError, paths: string, aborted = false) {
+  const detail = aborted
+    ? 'rename cancelled; destination cleanup pending'
+    : 'rename outcome pending';
+  return Object.assign(
+    fsError('EINPROGRESS', paths + ' (' + detail + ' after ENOSPC; reconcile before retrying)'),
+    { cause: err }
+  );
+}
+
+export async function discardPreparedDirectories(
+  root: FileSystemDirectoryHandle,
+  meta: MetaStore,
+  intent: string,
+  to: string,
+  original?: string
+) {
+  const prefix = targetDirectoryRoot(intent),
+    rows = await meta.under(prefix);
+  for (const row of rows.sort((a, b) => b.path.length - a.path.length)) {
+    const rest = row.path.slice(prefix.length),
+      at = to + rest;
+    if (!rest && original) continue;
+    const above = at.slice(0, at.lastIndexOf('/')) || '/',
+      parent = await directoryAt(root, above);
+    if (
+      !parent ||
+      !row.replayDirectory ||
+      !row.replayParent ||
+      (await cleanupId(parent)) !== row.replayParent
+    )
+      continue;
+    const name = at.slice(at.lastIndexOf('/') + 1),
+      dir = await directoryAt(parent, name);
+    if (!dir || (await cleanupId(dir)) !== row.replayDirectory) continue;
+    const where = await location(root, parent, at),
+      discard = (
+        parent as FileSystemDirectoryHandle & {
+          discardEmptyClaim?(
+            n: string,
+            d: FileSystemDirectoryHandle,
+            located: () => boolean
+          ): Promise<void>;
+        }
+      ).discardEmptyClaim;
+    if (!discard) throw fsError('EBUSY', at);
+    await discard.call(parent, name, dir, () => where.matches(row.replayDirectory!));
   }
 }
 
