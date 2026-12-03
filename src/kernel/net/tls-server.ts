@@ -1,4 +1,11 @@
-import { type FdTable, KernelError, type KernelFile, OpenFile } from '../fd-table.ts';
+import {
+  type FdTable,
+  type FileRef,
+  fileRef,
+  KernelError,
+  type KernelFile,
+  OpenFile,
+} from '../fd-table.ts';
 import type { KernelSocket, PeerCred } from '../socket.ts';
 import type { TlsCipher } from './tls-ciphers.ts';
 import {
@@ -53,6 +60,7 @@ export interface ContextRequest {
 
 export interface SelectRequest {
   context?: number;
+  contextId?: number;
   alpn?: string;
   refuse?: number;
 }
@@ -342,7 +350,7 @@ export const TLS_CONTEXTS_MAX = 64;
 export async function contextSecure(
   proc: SecureProcess & { fds: FdTable },
   req: ContextRequest
-): Promise<number> {
+): Promise<FileRef> {
   const cert = req.cert;
   if (!cert) throw new KernelError('EINVAL', 'ERR_INVALID_ARG_VALUE: a context needs cert and key');
   const held = proc.fds.numbers().filter((fd) => proc.fds.get(fd).file instanceof TlsContext);
@@ -361,7 +369,7 @@ export async function contextSecure(
   const file = new OpenFile(new TlsContext(leaf, auth));
   const fd = proc.fds.install(file, 3);
   proc.fds.setCloseOnExec(fd);
-  return fd;
+  return fileRef(fd, file.file);
 }
 
 function authChoice(auth: ContextAuth | undefined, server: Server) {
@@ -373,8 +381,8 @@ function authChoice(auth: ContextAuth | undefined, server: Server) {
   return { clientCa: flags ? auth.store : undefined, certFlags: flags };
 }
 
-function contextAt(fds: FdTable, fd: number, server: Server): ServerChoice {
-  const open = fds.get(fd);
+function contextAt(fds: FdTable, fd: number, server: Server, contextId?: number): ServerChoice {
+  const open = fds.get(fd, contextId);
   const file = open.file;
   if (!(file instanceof TlsContext)) throw new KernelError('EBADF', 'not a tls context');
   const held = open.retain();
@@ -399,7 +407,7 @@ function choiceOf(fds: FdTable, selecting: Selecting, req: SelectRequest): Serve
   if (req.alpn !== undefined && !pause.offer.protocols.includes(req.alpn))
     throw new KernelError('EINVAL', 'ERR_TLS_ALPN_CALLBACK_INVALID_RESULT: not offered');
   return {
-    ...(req.context === undefined ? {} : contextAt(fds, req.context, server)),
+    ...(req.context === undefined ? {} : contextAt(fds, req.context, server, req.contextId)),
     ...(req.alpn === undefined ? {} : { alpn: req.alpn }),
   };
 }

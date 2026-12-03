@@ -2934,6 +2934,7 @@ export class Launcher {
   }
 
   private remounted(target: string): void {
+    this.rootFs.refresh?.([target]);
     if (target === '/') {
       this.rootIdentity = undefined;
       this.changes.flush();
@@ -3693,6 +3694,7 @@ export class Launcher {
       statfs: (path) => this.mounts.statfs(path),
       renames: (since, held) => this.renameLog.since(since, held),
       fileId: (path) => (this.locks.shared?.() === true ? this.rootFileId(path) : undefined),
+      mountedExtent: (path, ino) => this.mounts.mountedExtent(path, ino),
       announceHold: (path, fid, created) =>
         this.locks.shared?.() === true && this.mounts.locate(path) === undefined
           ? this.rootFs.announceHolds?.([[path, fid]], [], !created)

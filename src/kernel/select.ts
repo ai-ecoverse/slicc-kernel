@@ -10,12 +10,17 @@ export interface SelectResult {
   nread?: Record<number, number>;
 }
 
-function ready(fds: FdTable, read: readonly number[], write: readonly number[]): SelectResult {
+function ready(
+  fds: FdTable,
+  read: readonly number[],
+  write: readonly number[],
+  fileId?: number
+): SelectResult {
   const hangup = new Set<number>();
   const nread: Record<number, number> = {};
   const pick = (list: readonly number[], dir: 'readable' | 'writable') =>
     list.filter((fd) => {
-      const state = pollFile(fds.get(fd).file);
+      const state = pollFile(fds.get(fd, fileId).file);
       if (state.hangup) hangup.add(fd);
       const picked = state[dir] || state.hangup;
       if (picked && dir === 'readable' && state.nread !== undefined) nread[fd] = state.nread;
@@ -40,13 +45,14 @@ export async function selectFds(
   read: readonly number[],
   write: readonly number[],
   timeoutMs: number,
-  interrupt: AbortSignal
+  interrupt: AbortSignal,
+  fileId?: number
 ): Promise<SelectResult> {
   const deadline = timeoutMs < 0 ? Number.POSITIVE_INFINITY : performance.now() + timeoutMs;
   const interrupted = interruption(interrupt);
   interrupted.promise.catch(() => {});
   try {
-    return await waitReady(fds, read, write, deadline, interrupted.promise);
+    return await waitReady(fds, read, write, deadline, interrupted.promise, fileId);
   } finally {
     interrupted.done();
   }
@@ -57,16 +63,24 @@ async function waitReady(
   read: readonly number[],
   write: readonly number[],
   deadline: number,
-  interrupted: Promise<never>
+  interrupted: Promise<never>,
+  fileId?: number
 ): Promise<SelectResult> {
   for (;;) {
-    const now = ready(fds, read, write);
+    const now = ready(fds, read, write, fileId);
     if (now.read.length > 0 || now.write.length > 0 || performance.now() >= deadline) return now;
 
     const round = new AbortController();
     const changes = [...new Set([...read, ...write])].flatMap((fd) => {
-      const file = fds.get(fd).file;
-      return file.changed === undefined ? [] : [file.changed(round.signal).catch(() => undefined)];
+      const file = fds.get(fd, fileId).file;
+      const changes =
+        file.changed === undefined ? [] : [file.changed(round.signal).catch(() => undefined)];
+      if (fileId !== undefined) {
+        const removed = Promise.withResolvers<void>();
+        round.signal.addEventListener('abort', fds.onRemove(fd, removed.resolve), { once: true });
+        changes.push(removed.promise);
+      }
+      return changes;
     });
     let cancel = (): void => {};
     const expiry =

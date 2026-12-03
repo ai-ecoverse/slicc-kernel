@@ -4,6 +4,7 @@ import {
   type DirectoryRoute,
   parseSyncFsStat,
   parseSyncFsUsage,
+  ReplacedLookup,
   SYNC_FS_OPS,
   SYNC_FS_READ_ONLY,
   SYNC_FS_REQUEST_TIMEOUT_MS,
@@ -256,24 +257,32 @@ type FsRequest = Omit<SyncFsRequest, 'token'>;
 function holds(
   json: (req: FsRequest, path: string) => unknown,
   run: (req: FsRequest, path: string) => SyncFsResult
-): Pick<SyncFsPosixBridge, 'hold' | 'heldReal' | 'resizeAccess'> {
+): Pick<SyncFsPosixBridge, 'hold' | 'heldReal' | 'openedStat' | 'resizeAccess'> {
   const reals = new Map<number, string>();
+  const current = new Map<number, SyncFsBridgeStat>();
   return {
     hold: (path, held, open, handle, want = 0, seen = {}) => {
       const mode = (held ? 1 : 0) | (open ? 2 : 0);
       if (mode === 3) {
         const reply = json({ op: 'hold', path, mode: mode | want, ...holdSeen(seen) }, path) as
           | number
-          | { handle: number; real: string };
+          | { relookup: true }
+          | { handle: number; real: string; stat?: unknown };
         if (typeof reply !== 'object' || reply === null) return reply;
+        if ('relookup' in reply) throw new ReplacedLookup(path);
+        if (reply.stat !== undefined) current.set(reply.handle, statReply(reply.stat, path));
         reals.set(reply.handle, reply.real);
         return reply.handle;
       }
-      if (open && handle !== undefined) reals.delete(handle);
+      if (open && handle !== undefined) {
+        reals.delete(handle);
+        current.delete(handle);
+      }
       run({ op: 'hold', path, mode, ...(handle !== undefined ? { handle } : {}) }, path);
       return undefined;
     },
     heldReal: (handle) => reals.get(handle),
+    openedStat: (handle) => current.get(handle),
     resizeAccess: (path, handle) => {
       run({ op: 'access', path, arg2: 'resize', handle }, path);
     },

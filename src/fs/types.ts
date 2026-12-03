@@ -47,6 +47,7 @@ export interface FsStat {
   atime: Date;
   ctime: Date;
   ino: number;
+  pathIno?: true;
   fid?: string;
   nlink?: number;
   dev?: number;

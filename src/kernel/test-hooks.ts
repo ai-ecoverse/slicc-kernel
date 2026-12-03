@@ -2,6 +2,8 @@ export interface TestSyscall {
   pid: number;
   op: string;
   path?: string;
+  request?: string;
+  holdMode?: number;
   onBlock(notify: () => void): void;
 }
 

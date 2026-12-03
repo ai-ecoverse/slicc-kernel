@@ -40,6 +40,7 @@ function attrOf(st: FsStat): DriverAttr {
     mtime: st.mtime.getTime(),
     mode: st.mode,
     ino: st.ino,
+    ...(st.pathIno && { pathIno: true as const }),
   };
 }
 

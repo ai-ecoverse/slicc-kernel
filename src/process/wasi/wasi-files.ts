@@ -1083,6 +1083,7 @@ export function cachingBridge(
     lutimes: (p, a, m, now) => mutating(() => bridge.lutimes(p, a, m, now)),
     ...(bridge.hold ? { hold: bridge.hold.bind(bridge) } : {}),
     ...(bridge.heldReal ? { heldReal: bridge.heldReal.bind(bridge) } : {}),
+    ...(bridge.openedStat ? { openedStat: bridge.openedStat.bind(bridge) } : {}),
     ...(bridge.access ? { access: bridge.access.bind(bridge) } : {}),
     ...(bridge.checkPath ? { checkPath: bridge.checkPath.bind(bridge) } : {}),
     ...(bridge.detachedAccess ? { detachedAccess: bridge.detachedAccess.bind(bridge) } : {}),

@@ -634,6 +634,7 @@ class DriverState {
       });
       return false;
     }
+    await this.retire(at);
     const st = {
       mode,
       mtime: Date.now(),
