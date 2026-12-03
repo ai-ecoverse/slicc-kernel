@@ -3714,7 +3714,7 @@ export class OpfsFs implements KernelFs {
 
   private async admitReplay(intent: string, rename: RenameRecord): Promise<void> {
     const { from, to } = rename;
-    const run = async (inside: OpfsFs) => {
+    const run = async (inside: OpfsFs, activeLock?: string) => {
       const [live] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [intent]);
       if (
         live?.rename?.at !== rename.at ||
@@ -3723,7 +3723,7 @@ export class OpfsFs implements KernelFs {
         live.rename.sourceCleanup !== undefined
       )
         return;
-      await inside.precommitCopy(intent, rename);
+      await inside.precommitCopy(intent, activeLock ? { ...rename, lock: activeLock } : rename);
     };
     if (this.privateRename) {
       const op = new PrivatePaths([from, to], false, true);
@@ -3752,7 +3752,7 @@ export class OpfsFs implements KernelFs {
             });
             hooks.notify?.();
             await hooks.started?.();
-            if (published) await run(this);
+            if (published) await run(this, lock);
           } finally {
             if (published)
               await this.meta.update(intent, (current) =>
@@ -3783,7 +3783,7 @@ export class OpfsFs implements KernelFs {
     await this.meta.remove([manifestRoot(intent)]);
     const copies = new Copies(this.meta, intent);
     if (left) {
-      const replaceId = await this.replayReplacement(rename);
+      const replaceId = await this.replayReplacement(intent, rename);
       await this.placeReplay(rename, copies, replaceId);
     }
     if (!rename.privateCopy) return this.commitCoordinatedReplay(intent, rename, left, copies);
@@ -3805,7 +3805,7 @@ export class OpfsFs implements KernelFs {
       parent = (await this.locate(parentOf(to), true)).handle as FileSystemDirectoryHandle;
     await this.checkReplaySidecar(to, replaceId);
     const made = await this.replayCopy(source, parent, baseOf(to), to, copies, '', replaceId);
-    await this.verifyReplayCopy(source, made, !rename.privateCopy);
+    await this.verifyReplayCopy(source, made, !rename.privateCopy && !replaceId);
     await this.checkReplaySidecar(to, replaceId);
     await this.replayLocated(source, from, made, to);
     this.forget(from);
@@ -3905,18 +3905,46 @@ export class OpfsFs implements KernelFs {
     return target;
   }
 
-  private async replayReplacement(rename: RenameRecord): Promise<string | undefined> {
+  private async replayReplacement(
+    intent: string,
+    rename: RenameRecord
+  ): Promise<string | undefined> {
     if (!rename.replace) return undefined;
-    const { to, replaceId } = rename,
+    const { from, to, replaceId } = rename,
       existing = await this.swapEntry(to);
-    if (!existing) return undefined;
+    if (!existing) {
+      if (rename.targetBound) throw fsError('EBUSY', to);
+      return undefined;
+    }
     if (
       existing.kind !== 'directory' ||
       replaceId === undefined ||
       (await cleanupId(existing)) !== replaceId
     )
       throw fsError('EBUSY', to);
-    for await (const _ of existing.keys()) throw fsError('ENOTEMPTY', to);
+    if (rename.targetBound) {
+      const source = await directoryAt(this.root, from);
+      if (!source || (await matchingChildren(source, existing, false)) === undefined)
+        throw fsError('EBUSY', to);
+    } else {
+      for await (const _ of existing.keys()) throw fsError('ENOTEMPTY', to);
+      let saved = false;
+      await (this.meta.updateDurably ?? this.meta.update).call(this.meta, intent, (entry) => {
+        const r = entry?.rename;
+        if (
+          !r?.replace ||
+          r.from !== from ||
+          r.to !== to ||
+          r.at !== rename.at ||
+          r.replaceId !== replaceId ||
+          r.sourceCleanup !== undefined
+        )
+          return entry;
+        saved = true;
+        return { ...entry, path: intent, rename: { ...r, targetBound: true } };
+      });
+      if (!saved) throw fsError('EBUSY', to);
+    }
     return replaceId;
   }
 

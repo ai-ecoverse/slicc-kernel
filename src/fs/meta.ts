@@ -32,6 +32,7 @@ export interface MetaEntry {
     replace?: true;
     privateCopy?: true;
     replaceId?: string;
+    targetBound?: true;
     nativeSource?: string;
     migration?: {
       generation: number;
