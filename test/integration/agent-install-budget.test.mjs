@@ -13,6 +13,26 @@ const chrome = await launch();
 after(() => chrome.close());
 before(() => agentRegistry());
 
+const resolves = (page, phase) =>
+  page.evaluate(
+    (phase) =>
+      new Promise((resolve, reject) => {
+        const channel = new BroadcastChannel('agent-install-resolves');
+        const timer = setTimeout(() => {
+          channel.close();
+          reject(Error('no kernel resolve counters for ' + phase));
+        }, 10000);
+        channel.onmessage = ({ data }) => {
+          if (data?.phase !== phase) return;
+          clearTimeout(timer);
+          channel.close();
+          resolve(data.counts);
+        };
+        channel.postMessage(phase);
+      }),
+    phase
+  );
+
 const counters = async (bash) =>
   (
     await bash(
@@ -27,7 +47,11 @@ const counters = async (bash) =>
 test(`a serial offline agent install stays within ${CALLS_MAX} calls and ${REQUESTS_MAX} OPFS requests, CI samples after #1425`, {
   timeout: 960_000,
 }, async (t) => {
-  const { page, bash } = await booted(chrome, t, { users: 'enforce', registry: true });
+  const { page, bash } = await booted(chrome, t, {
+    users: 'enforce',
+    registry: true,
+    worker: '/count/resolve-worker.js',
+  });
   for (const name of ['wasm-coreutils', 'wasm-tls-engine', 'wasi-pnpm'])
     await installPackage(page, name);
   for (const file of ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml']) {
@@ -38,6 +62,7 @@ test(`a serial offline agent install stays within ${CALLS_MAX} calls and ${REQUE
     (x) => window.opfs.write('opt/agent/.npmrc', x),
     'registry=http://registry.test/\n'
   );
+  await resolves(page, 'start');
   const start = await counters(bash);
   const t0 = Date.now();
   await bash(
@@ -56,12 +81,22 @@ test(`a serial offline agent install stays within ${CALLS_MAX} calls and ${REQUE
   };
   const wall = Date.now() - t0;
   const end = await counters(bash);
+  const sites = await resolves(page, 'stop');
   assert.match(r.stdout, /^rc=0\n/, r.stdout);
   const [calls, lookups, requests] = end.map((v, i) => v - (start[i] ?? 0));
   const line = `agent install: ${(wall / 1000).toFixed(1)} s wall, ${calls} kernel calls, ${lookups} OPFS lookups, ${requests} OPFS requests`;
-  console.log(line);
+  const summary = [
+    line,
+    'agent install: ' +
+      (requests - lookups) +
+      ' non-lookup OPFS requests; native directory.resolve call sites:',
+    ...Object.entries(sites)
+      .sort((a, b) => b[1] - a[1])
+      .map(([frame, n]) => n + ' ' + frame),
+  ].join('\n');
+  console.log(summary);
   if (process.env.GITHUB_STEP_SUMMARY)
-    await appendFile(process.env.GITHUB_STEP_SUMMARY, `${line}\n`);
+    await appendFile(process.env.GITHUB_STEP_SUMMARY, summary + '\n');
   assert.ok(calls <= CALLS_MAX, `${calls} kernel calls, over ${CALLS_MAX}`);
   assert.ok(requests <= REQUESTS_MAX, `${requests} OPFS requests, over ${REQUESTS_MAX}`);
 });
