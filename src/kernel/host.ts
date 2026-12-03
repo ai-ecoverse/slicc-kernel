@@ -168,6 +168,7 @@ export interface SpawnWasmOptions {
     held: readonly string[]
   ) => { now: number; renames: Array<[string, string]> };
   fileId?: (path: string) => Promise<string | undefined> | undefined;
+  inodeDevice?: (path: string, ino: number) => Promise<number | undefined> | undefined;
   announceHold?: (
     path: string,
     fid: string | undefined,
@@ -568,11 +569,12 @@ function holdingToken(
     ...(opts.statfs ? { statfs: opts.statfs } : {}),
     ...(opts.renames ? { renames: opts.renames } : {}),
     ...(opts.fileId ? { fileId: opts.fileId } : {}),
+    inodeDevice: opts.inodeDevice,
     ...(opts.announceHold ? { announceHold: opts.announceHold } : {}),
     ...(opts.renameSeq ? { renameSeq: opts.renameSeq } : {}),
     ...(opts.program.abi === 'wasi' && { preopened: opts.fds.preopened.bind(opts.fds) }),
-    hold: (path, on, open, real, handle, ino, fid, access) =>
-      holds.hold(path, on, open, real, handle, ino, fid, access),
+    hold: (path, on, open, real, handle, ino, fid, access, dev) =>
+      holds.hold(path, on, open, real, handle, ino, fid, access, dev),
     accessOf: (handle) => holds.accessOf(handle),
     boundIno: holds.boundIno.bind(holds),
     heldIdentity: holds.heldIdentity.bind(holds),

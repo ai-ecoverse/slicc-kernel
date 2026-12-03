@@ -48,18 +48,18 @@ for (const ranged of [false, true]) {
       return captured;
     };
     const nodes = new VfsNodes({
-      stat: async () => ({ ino: inode, size: data.length, ranged }),
+      stat: async () => ({ ino: inode, dev: 4, size: data.length, ranged }),
       pread: read,
       readFileBuffer: read,
       pwrite: async () => assert.fail('write to the replaced name'),
       truncate: async () => assert.fail('truncate of the replaced name'),
       writeFile: async () => assert.fail('write to the replaced name'),
     });
-    const held = nodes.open(path, undefined, false, undefined, inode);
+    const held = nodes.open(path, undefined, false, undefined, inode, 4);
     const reading = held.pread(old.length, 0);
     await started.promise;
     data = next;
-    const replacement = nodes.open(path, undefined, false, undefined, ++inode);
+    const replacement = nodes.open(path, undefined, false, undefined, ++inode, 4);
     resume.resolve();
     assert.deepEqual(await reading, old);
     assert.deepEqual(await held.pread(next.length, 0), old);

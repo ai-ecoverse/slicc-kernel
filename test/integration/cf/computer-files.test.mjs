@@ -691,7 +691,7 @@ describe('orphaned kernel file descriptions', () => {
     const path = '/swap';
     const calls = [];
     const nodes = new VfsNodes({
-      stat: async () => ({ ranged: true, size: 10 * 1024 * 1024 }),
+      stat: async () => ({ ranged: true, dev: 4, ino: 1, size: 10 * 1024 * 1024 }),
       pread: async (_, at, n) => {
         calls.push(['read', at]);
         return new Uint8Array(n).fill(97);
@@ -703,9 +703,9 @@ describe('orphaned kernel file descriptions', () => {
         calls.push(['truncate']);
       },
     });
-    const old = nodes.open(path, undefined, true, undefined, 1);
+    const old = nodes.open(path, undefined, true, undefined, 1, 4);
     assert.deepEqual(await old.pread(1, 0), Uint8Array.of(97));
-    const replacement = nodes.open(path, undefined, true, undefined, 2);
+    const replacement = nodes.open(path, undefined, true, undefined, 2, 4);
     assert.equal(nodes.holding(path), replacement);
     calls.length = 0;
     assert.deepEqual(await old.pread(1, 0), Uint8Array.of(97));

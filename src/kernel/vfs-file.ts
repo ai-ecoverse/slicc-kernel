@@ -31,6 +31,7 @@ export interface VfsFileFs extends Partial<AsyncRangedIo> {
     version?: string;
     ino?: number;
     dev?: number;
+    pathIno?: true;
     nlink?: number;
     uid?: number;
     gid?: number;
@@ -82,6 +83,7 @@ export interface VfsFileOptions {
   id?: string;
 
   ino?: number;
+  dev?: number;
 }
 
 export interface VersionPin {
@@ -142,6 +144,7 @@ export class VfsNode {
   id: string | undefined;
 
   ino: number | undefined;
+  dev: number | undefined;
 
   onDirty: (() => void) | undefined;
 
@@ -413,9 +416,16 @@ export class VfsNode {
 
   private seen: { path: string; ino: number } | undefined;
 
-  private note(path: string, st: { ino?: number; dev?: number } | undefined): void {
+  private note(path: string, st: { ino?: number; dev?: number; pathIno?: true } | undefined): void {
     if (this.orphaned || st?.ino === undefined || this.path !== path) return;
-    if (st.dev !== undefined && this.ino !== undefined && this.ino !== st.ino) this.detach();
+    if (
+      !st.pathIno &&
+      st.dev !== undefined &&
+      this.dev !== undefined &&
+      this.ino !== undefined &&
+      (this.dev !== st.dev || this.ino !== st.ino)
+    )
+      this.detach();
     else this.seen = { path, ino: st.ino };
   }
 
@@ -775,15 +785,31 @@ export class VfsNodes implements UnlinkHolder {
     return node;
   }
 
-  open(path: string, pin?: VersionPin, writable = false, id?: string, ino?: number): VfsNode {
+  open(
+    path: string,
+    pin?: VersionPin,
+    writable = false,
+    id?: string,
+    ino?: number,
+    dev?: number
+  ): VfsNode {
     const found = this.named(path, id);
-    const same = !found || ino === undefined || found.ino === undefined || found.ino === ino;
+    const same =
+      !found ||
+      dev === undefined ||
+      found.dev === undefined ||
+      ino === undefined ||
+      found.ino === undefined ||
+      (found.dev === dev && found.ino === ino);
     if (found && !same) found.detach();
     const node =
       (same ? found : undefined) ??
       this.create(path, id, new VfsNode(this.fs, path, undefined, false, false, pin));
     if (same && found && !pin) node.reopened();
-    node.ino ??= ino;
+    if ((!found || !same) && dev !== undefined) {
+      node.ino = ino;
+      node.dev = dev;
+    }
     node.opens++;
     if (writable) node.writers++;
     if (node.opens === 1) this.opened?.(node);
@@ -1247,7 +1273,7 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
       ? new VfsNode(fs, opts.path, opts.contents, !!opts.orphan, opts.dirty === true)
       : opts.contents !== undefined
         ? nodes.adopt(opts.path, opts.contents, opts.dirty === true, writable, opts.id)
-        : nodes.open(opts.path, opts.pin, writable, opts.id, opts.ino);
+        : nodes.open(opts.path, opts.pin, writable, opts.id, opts.ino, opts.dev);
 
   if (typeof opts.orphan === 'object') Object.assign(node.owner, detachedInode(opts.orphan));
   return description(node, opts.orphan ? undefined : nodes, opts, readable, writable);

@@ -2223,7 +2223,7 @@ export class WasmProcess {
         ...(req.create ? { create: true } : {}),
         ...(req.pin ? { pin: req.pin } : {}),
         ...(id !== undefined && !req.orphan ? { id } : {}),
-        ...(req.ino !== undefined && !req.orphan ? { ino: req.ino } : {}),
+        ...(!req.orphan && this.mountedIdentity(req.handle)),
       },
       this.nodes
     );
@@ -2554,7 +2554,12 @@ export class WasmProcess {
   holdsHandle?: (handle: number) => boolean;
 
   handleAccess?: (handle: number) => number | undefined;
-  handleIdentity?: (handle: number) => { ino: number } | undefined;
+  handleIdentity?: (handle: number) => { ino: number; dev?: number } | undefined;
+
+  private mountedIdentity(handle?: number): { ino: number; dev: number } | undefined {
+    const bound = handle === undefined ? undefined : this.handleIdentity?.(handle);
+    return bound?.dev === undefined ? undefined : { ino: bound.ino, dev: bound.dev };
+  }
 
   replacements?: Replacements;
 
@@ -2656,7 +2661,7 @@ export class WasmProcess {
           ...(req.dirty ? { dirty: true } : {}),
           ...(req.pin ? { pin: req.pin } : {}),
           ...(id !== undefined ? { id } : {}),
-          ...(req.ino !== undefined && path === asked ? { ino: req.ino } : {}),
+          ...(!req.orphan && this.mountedIdentity(req.handle)),
         },
         this.nodes
       );

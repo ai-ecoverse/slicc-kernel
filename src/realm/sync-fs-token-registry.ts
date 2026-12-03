@@ -21,7 +21,8 @@ export interface SyncFsTokenEntry {
     handle?: number,
     ino?: number,
     fid?: string,
-    access?: number
+    access?: number,
+    dev?: number
   ) => number | undefined;
   accessOf?: (handle: number) => number | undefined;
   keptFor?: (handle: number) => KeptFile | undefined;
@@ -29,6 +30,9 @@ export interface SyncFsTokenEntry {
   heldIdentity?: (handle: number) => { ino: number; fid?: string } | undefined;
   boundIno?: (handle: number) => { ino: number; fid?: string; doubt: number } | undefined;
   fileId?: (path: string) => Promise<string | undefined> | undefined;
+  inodeDevice?:
+    | ((path: string, ino: number) => Promise<number | undefined> | undefined)
+    | undefined;
   announceHold?: (
     path: string,
     fid: string | undefined,

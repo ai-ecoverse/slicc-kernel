@@ -601,10 +601,10 @@ async function holdOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest)
     const at = real ?? path;
     const state = await lookupState(entry, path, real, req);
     if (req.nofollow && !(await ownEntry(entry, path, at))) continue;
-    const fid = req.ino === undefined ? undefined : await idOf(entry, at);
+    const [fid, dev] = await holdIds(entry, at, req.ino);
     const changed = (p: string) => r?.missed(p) || r?.changedSince(p, gen) || r?.inFlight?.(p);
     if (!changed(path) && (at === path || !changed(at)))
-      return json(await heldOpen(entry, path, real, req, fid, state));
+      return json(await heldOpen(entry, path, real, req, fid, dev, state));
     if (at !== path) await r?.landed?.(at);
   }
 }
@@ -615,16 +615,26 @@ async function heldOpen(
   real: string | undefined,
   req: SyncFsRequest,
   fid: string | undefined,
+  dev: number | undefined,
   state: LookupState
 ): Promise<number | { handle: number; real: string } | { relookup: true } | null> {
   const mode = req.mode ?? 0;
   if (state === 'replaced' && mode & HOLD_RELOOKUP) return { relookup: true };
   if (state !== 'same') throw syncError('ENOENT', path);
   const access = mode & ACCESS_BITS;
-  const handle = entry.hold?.(path, true, true, real, undefined, req.ino, fid, access);
+  const handle = entry.hold?.(path, true, true, real, undefined, req.ino, fid, access, dev);
   if (handle === undefined) return null;
   await entry.announceHold?.(real ?? path, fid, ((req.mode ?? 0) & HOLD_CREATED) !== 0);
   return real !== undefined && real !== path ? { handle, real } : handle;
+}
+
+async function holdIds(
+  entry: SyncFsTokenEntry,
+  path: string,
+  ino?: number
+): Promise<readonly [string | undefined, number | undefined]> {
+  if (ino === undefined) return [undefined, undefined];
+  return Promise.all([idOf(entry, path), entry.inodeDevice?.(path, ino)]);
 }
 
 async function idOf(entry: SyncFsTokenEntry, path: string): Promise<string | undefined> {

@@ -29,6 +29,7 @@ export interface DriverAttr {
   atime?: number;
   mode?: number;
   ino?: number;
+  pathIno?: true;
   nlink?: number;
   etag?: string;
   uid?: number;
