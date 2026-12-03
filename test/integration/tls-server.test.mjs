@@ -807,7 +807,7 @@ async function contextsServe(t, listener, contexts, dials) {
   );
 }
 
-test("a context that select chooses checks client certificates against its own ca, requestCert and rejectUnauthorized, each falling back to the listener's on its own and the ca to the bundled roots, an empty ca trusting nobody as in Node, and one without them keeps the listener's (#1537)", {
+test("a context that select chooses checks client certificates against its own ca, requestCert and rejectUnauthorized, each falling back to the listener's on its own and the ca to the bundled roots, an empty ca trusting nobody and a missing optional certificate reported as UNABLE_TO_GET_ISSUER_CERT as in Node, and one without them keeps the listener's (#1537)", {
   timeout: 120_000,
 }, async (t) => {
   const seen = await contextsServe(
@@ -829,6 +829,7 @@ test("a context that select chooses checks client certificates against its own c
       ['own-b', 'B'],
       ['open-none', null],
       ['loose-a', 'A'],
+      ['loose-none', null],
       ['lax-a', 'A'],
       ['roots-a', 'A'],
       ['empty-a', 'A'],
@@ -843,6 +844,7 @@ test("a context that select chooses checks client certificates against its own c
       'own-b': { authorized: true, error: null, peer: 'B' },
       'open-none': { authorized: false, error: null, peer: null },
       'loose-a': { authorized: false, error: UNTRUSTED, peer: 'A' },
+      'loose-none': { authorized: false, error: 'UNABLE_TO_GET_ISSUER_CERT', peer: null },
       'lax-a': { authorized: false, error: UNTRUSTED, peer: 'A' },
       'roots-a': 'refused',
       'empty-a': 'refused',

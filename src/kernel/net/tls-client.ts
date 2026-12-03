@@ -472,15 +472,19 @@ export async function tlsServer(
     await serverHandshake(conn, session, inbox, { first: () => first, select, certs });
     const asked = certs.asked;
     const chain = session.peerChain();
-    const code = asked ? verifyCode(session.verifyResult) : undefined;
+    const code = !asked
+      ? undefined
+      : chain.length > 0
+        ? verifyCode(session.verifyResult)
+        : 'UNABLE_TO_GET_ISSUER_CERT';
     const protocol = session.version === 0x0304 ? 'TLSv1.3' : 'TLSv1.2';
     const info: TlsServerInfo = {
       protocol,
       cipher: cipherOf(session.ciphersuite, protocol),
       alpnProtocol: session.alpn ?? false,
       servername: session.sni,
-      authorized: asked && chain.length > 0 && code === undefined,
-      ...(asked && chain.length > 0 && code ? { authorizationError: code } : {}),
+      authorized: asked && code === undefined,
+      ...(code ? { authorizationError: code } : {}),
       peerCertificates: chain,
       ...(keylog ? { keylog: session.keylog() } : {}),
     };
