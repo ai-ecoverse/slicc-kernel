@@ -66,14 +66,16 @@ export type SocketSyscall =
     }
   | {
       op: 'sock-shutdown';
+      socketId?: number;
       fd: number;
       how: number;
     }
-  | { op: 'sock-reset'; fd: number }
+  | { op: 'sock-reset'; fd: number; socketId?: number }
   | { op: 'sock-sendmsg'; fd: number; body: Uint8Array; fds: number[]; nonblock: boolean }
   | { op: 'sock-recvmsg'; fd: number; max: number; cloexec: boolean; nonblock: boolean }
   | {
       op: 'sock-name';
+      socketId?: number;
       fd: number;
       peer: boolean;
     }
@@ -118,6 +120,7 @@ export type SocketSyscall =
     }
   | {
       op: 'sock-tls-upgrade';
+      socketId?: number;
       fd: number;
       servername?: string;
       alpn?: string[];
@@ -130,6 +133,7 @@ export type SocketSyscall =
     }
   | {
       op: 'sock-tls-serve' | 'sock-tls-listen';
+      socketId?: number;
       fd: number;
       backlog?: number;
       from?: number;
@@ -152,6 +156,7 @@ export type SocketSyscall =
     }
   | {
       op: 'sock-tls-select';
+      socketId?: number;
       fd: number;
       selector?: string;
       context?: number;
@@ -159,6 +164,7 @@ export type SocketSyscall =
       refuse?: number;
     }
   | { op: 'sock-tls-listening'; fd: number }
+  | { op: 'sock-handle'; fd: number; id: number; close?: boolean }
   | {
       op: 'sock-recvfrom';
       fd: number;
@@ -190,6 +196,7 @@ export const SOCKET_OPS: readonly SocketSyscall['op'][] = [
   'sock-tls-context',
   'sock-tls-select',
   'sock-tls-listening',
+  'sock-handle',
 ];
 export interface SocketProcess {
   fds: FdTable;
@@ -202,6 +209,27 @@ export interface SocketProcess {
   names?: SocketNames;
   sealed?: SealedBroker | undefined;
 }
+function socketMatches(fds: FdTable, fd: number, id: number): boolean {
+  const file = fds.has(fd) && fds.get(fd).file;
+  return file instanceof KernelSocket && file.id === id;
+}
+
+type HandleRequest = Extract<SocketSyscall, { op: 'sock-handle' }>;
+
+async function handle(fds: FdTable, req: HandleRequest) {
+  if (!socketMatches(fds, req.fd, req.id)) return ok(false);
+  if (req.close) await fds.close(req.fd);
+  return ok(true);
+}
+
+export function checkSocket(
+  fds: FdTable,
+  req: { op: string } | { fd: number; socketId?: number }
+): void {
+  if ('socketId' in req && req.socketId !== undefined && !socketMatches(fds, req.fd, req.socketId))
+    throw new KernelError('EBADF');
+}
+
 function socketAt(fds: FdTable, fd: number): KernelSocket {
   const file = anySocketAt(fds, fd);
   if (!(file instanceof KernelSocket)) throw new KernelError('EOPNOTSUPP');
@@ -236,6 +264,7 @@ export async function socketSyscall(
   proc: SocketProcess
 ): Promise<SyncFsResult> {
   const { fds, net } = proc;
+  checkSocket(fds, req);
   switch (req.op) {
     case 'sock-open': {
       const file =
@@ -262,9 +291,11 @@ export async function socketSyscall(
     case 'sock-bind':
       await bind(proc, req.fd, req.addr);
       return ok();
-    case 'sock-listen':
-      socketAt(fds, req.fd).listen(req.backlog, proc.cred?.());
-      return ok();
+    case 'sock-listen': {
+      const listener = socketAt(fds, req.fd);
+      listener.listen(req.backlog, proc.cred?.());
+      return ok(tlsListening(listener));
+    }
     case 'sock-accept':
       return ok(await accept(proc, req));
     case 'sock-connect':
@@ -314,6 +345,8 @@ export async function socketSyscall(
       return ok(
         await listenSecure(proc, socketAt(fds, req.fd), req, req.backlog ?? 128, proc.cred?.())
       );
+    case 'sock-handle':
+      return handle(fds, req);
     case 'sock-tls-listening':
       return ok(tlsListening(socketAt(fds, req.fd)));
     default:
@@ -434,15 +467,18 @@ async function accept(
   { fd, nonblock, tls: secures = false, listenerId }: Extract<SocketSyscall, { op: 'sock-accept' }>
 ): Promise<{
   fd: number;
+  id: number;
   peer: SockAddr | undefined;
 }> {
   const listener = socketAt(proc.fds, fd);
-  if (listenerId !== undefined && listener.id !== listenerId)
-    throw new KernelError('EBADF', 'the descriptor no longer refers to this listener');
+  if (listenerId !== undefined && listener.id !== listenerId) {
+    const code = !secures && listener.serving ? 'EOPNOTSUPP' : 'EBADF';
+    throw new KernelError(code, 'the descriptor no longer refers to this listener');
+  }
   const waits = !nonblock && Boolean(listener.serving) === secures && !pollFile(listener).readable;
   const socket = await listener.accept(waits ? proc.blocking() : undefined, nonblock, secures);
   try {
-    return { fd: proc.fds.install(new OpenFile(socket), 3), peer: socket.peer };
+    return { fd: proc.fds.install(new OpenFile(socket), 3), id: socket.id, peer: socket.peer };
   } catch (err) {
     socket.close();
     throw err;

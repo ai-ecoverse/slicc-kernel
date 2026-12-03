@@ -124,7 +124,7 @@ import {
 } from './signals.ts';
 import { KernelSocket, LoopbackNet } from './socket.ts';
 import { socketNames } from './socket-nodes.ts';
-import { SOCKET_OPS, type SocketSyscall, socketSyscall } from './socket-syscalls.ts';
+import { checkSocket, SOCKET_OPS, type SocketSyscall, socketSyscall } from './socket-syscalls.ts';
 import {
   childGroup,
   type SpawnAttributes,
@@ -171,6 +171,7 @@ export type WasmSyscall = { rootVersion?: number } & (
   | DetachedGroup
   | {
       op: 'fd-read';
+      socketId?: number;
       fd: number;
       max: number;
 
@@ -178,7 +179,7 @@ export type WasmSyscall = { rootVersion?: number } & (
 
       peek?: boolean;
     }
-  | { op: 'fd-write'; fd: number; body: Uint8Array; nonblock?: boolean }
+  | { op: 'fd-write'; fd: number; body: Uint8Array; nonblock?: boolean; socketId?: number }
   | { op: 'fd-close'; fd: number; directoryLease?: true }
   | { op: 'fd-pipe' }
   | { op: 'fd-poll'; fd: number }
@@ -2302,6 +2303,7 @@ export class WasmProcess {
   }
 
   private async fdSyscall(req: FdSyscall, cancelled: AbortSignal): Promise<SyncFsResult> {
+    checkSocket(this.fds, req);
     if (isVfsSyscall(req)) return this.vfsSyscall(req);
     switch (req.op) {
       case 'fd-read':

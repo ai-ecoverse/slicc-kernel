@@ -5,6 +5,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
+import { setTestSyscallHook } from '../../dist/testing.js';
 import { makeCa, selfSigned } from './test-certs.mjs';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
@@ -385,6 +386,33 @@ async function child(ctx, o) {
 export default async function main(ctx) {
   const o = JSON.parse(ctx.argv[1]);
   if (o.child) return child(ctx, o);
+  if (o.ready) {
+    const listener = await ctx.net.listen({tls:{cert:o.own.cert,key:o.own.key}});
+    const connect = () => ctx.net.connect({host:'localhost',port:listener.port,tls:{ca:o.own.cert}});
+    const [first, one] = await Promise.all([listener.accept(), connect()]);
+    const two = await connect();
+    const result = await code(listener.accept());
+    await listener.close(); await first.close(); await one.close();
+    const eof = (await two.readable.getReader().read()).done;
+    await two.close();
+    ctx.write(1, JSON.stringify({result,eof}));
+    return 0;
+  }
+  if (o.delivered) {
+    const listener = await ctx.net.listen({tls:{ cert:o.own.cert,key:o.own.key,ca:o.ca,requestCert:true }});
+    const [served, peer] = await Promise.all([listener.accept(),ctx.net.connect({host:'localhost',port:listener.port,tls:{ca:o.own.cert,cert:o.client.cert,key:o.client.key}})]);
+    const oldFd = served.fd;
+    await ctx.close(oldFd);
+    const [a,b] = await ctx.socketpair();
+    await ctx.write(b,'still open');
+    const read = await code(served.readable.getReader().read());
+    const write = await code(served.writable.getWriter().write(enc.encode('x')));
+    await served.close();
+    const text = dec.decode(await ctx.read(a,16));
+    await ctx.close(a); await ctx.close(b); await peer.close(); await listener.close();
+    ctx.write(1,JSON.stringify({reused:a===oldFd,read,write,text}));
+    return 0;
+  }
   if (o.reuse) {
     const calls = [];
     const policy = (label) => label === 'plain' ? {} : { tls: {
@@ -396,6 +424,7 @@ export default async function main(ctx) {
     await old.close();
     const replacement = await ctx.net.listen(policy(o.reuse[1]));
     const stale = await code(alias.accept({ signal: AbortSignal.timeout(1500) }));
+    await alias.close();
     const accept = serveOne(replacement);
     const reply = await dial(ctx, replacement.port, o, o.reuse[1] === 'plain' ? 'plain' : 'cert');
     const [peer] = await accept;
@@ -936,9 +965,7 @@ test('a TLS listener whose backlog is NaN or negative takes the default backlog,
   }
 });
 
-test('an adopted listener checks the current socket before accepting after descriptor reuse (#2325)', {
-  timeout: 30000,
-}, async (t) => {
+async function reuseFixture(t) {
   const kernel = await createNodeKernel({ users: 'off' });
   t.after(() => kernel.terminate());
   await install(kernel, 'wasm-tls-engine');
@@ -947,19 +974,53 @@ test('an adopted listener checks the current socket before accepting after descr
   const own = selfSigned('localhost');
   const ca = makeCa('test clients');
   const { cert, key, der } = ca.rsaClient('client.test');
+  const run = async (options) => {
+    const r = await kernel.run([
+      'tlsadopt',
+      JSON.stringify({ own, ca: ca.pem, client: { cert, key }, ...options }),
+    ]);
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  return { run, der };
+}
+
+test('a queued TLS connection is not delivered when its identity cannot be checked (#2325)', {
+  timeout: 30000,
+}, async (t) => {
+  const { run } = await reuseFixture(t);
+  let checked = 0;
+  setTestSyscallHook(({ op }) => {
+    if (op === 'sock-handle' && ++checked === 2) throw new Error('handle check unavailable');
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  assert.deepEqual(await run({ ready: true }), { result: 'EIO', eof: true });
+});
+
+test('a TLS connection wrapper can neither use nor close a replacement for its descriptor (#2325)', {
+  timeout: 30000,
+}, async (t) => {
+  const { run } = await reuseFixture(t);
+  assert.deepEqual(await run({ delivered: true }), {
+    reused: true,
+    read: 'EBADF',
+    write: 'EBADF',
+    text: 'still open',
+  });
+});
+
+test('an adopted listener checks the current socket before accepting after descriptor reuse (#2325)', {
+  timeout: 30000,
+}, async (t) => {
+  const { run, der } = await reuseFixture(t);
   for (const [before, after, errno] of [
     ['plain', 'new', 'EOPNOTSUPP'],
     ['old', 'plain', 'EBADF'],
     ['old', 'new', 'EBADF'],
   ]) {
-    const r = await kernel.run([
-      'tlsadopt',
-      JSON.stringify({ own, ca: ca.pem, client: { cert, key }, reuse: [before, after] }),
-    ]);
-    assert.equal(r.status, 0, r.stderr);
     const tls = after !== 'plain';
     assert.deepEqual(
-      JSON.parse(r.stdout),
+      await run({ reuse: [before, after] }),
       {
         reused: true,
         stale: errno,

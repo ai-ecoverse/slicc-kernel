@@ -75,6 +75,7 @@ import {
   rightsAsync,
 } from './js-rights.ts';
 import { runSync } from './js-run.ts';
+import { receiveSome, sendSome } from './js-socket-stream.ts';
 import {
   type JsCred,
   type JsSyncContext,
@@ -970,7 +971,8 @@ export function createContext(o: ContextOptions): CreatedContext {
   const io = { read, send: writeAll, close: (fd: number) => ctx.close(fd) };
   const defaults = { env: o.env, cwd: o.cwd, signal: signalNumber };
   const { spawnSync, ...children } = childOps(kernel, io, defaults, syncKernel);
-  const { sync: syncNet, ...net } = netOps(kernel, io, syncKernel);
+  const sockets = { ...io, forget: infos.delete.bind(infos) };
+  const { sync: syncNet, ...net } = netOps(kernel, sockets, syncKernel);
 
   const strays = o.strays ?? { exception: new Set(), rejection: new Set() };
   const ctx: JsProgramContext = {
@@ -1168,36 +1170,6 @@ async function readPipe(
   if (signal) return receiveSome(kernel, fd, max, signal);
   const r = await kernel.blocking({ op: 'fd-read', fd, max });
   return r.ok && r.kind === 'bytes' ? r.bytes : new Uint8Array(0);
-}
-
-async function receiveSome(
-  kernel: JsKernel,
-  fd: number,
-  max: number,
-  signal: AbortSignal
-): Promise<Uint8Array> {
-  for (;;) {
-    signal.throwIfAborted();
-    const r = await kernel.raw({ op: 'fd-read', fd, max, nonblock: true });
-    if (r.ok) return r.kind === 'bytes' ? r.bytes : new Uint8Array(0);
-    if (r.errno !== 'EAGAIN') throw callError(r, 'fd-read');
-    await kernel.blocking({ op: 'fd-select', read: [fd], write: [], timeoutMs: -1 }, signal);
-  }
-}
-
-async function sendSome(
-  kernel: JsKernel,
-  fd: number,
-  body: Uint8Array,
-  signal: AbortSignal
-): Promise<number> {
-  for (;;) {
-    signal.throwIfAborted();
-    const r = await kernel.raw({ op: 'fd-write', fd, body, nonblock: true });
-    if (r.ok) return written(r, body.length);
-    if (r.errno !== 'EAGAIN') throw callError(r, 'fd-write');
-    await kernel.blocking({ op: 'fd-select', read: [], write: [fd], timeoutMs: -1 }, signal);
-  }
 }
 
 function pathOps(

@@ -228,12 +228,12 @@ export async function listenSecure(
 }
 
 export type TlsListening =
-  | { tls: false }
+  | { tls: false; id: number }
   | { tls: true; id: number; select: boolean; backlog: number; timeoutMs: number };
 
 export function tlsListening(socket: KernelSocket): TlsListening {
   const server = socket.serving as Server | undefined;
-  if (!server) return { tls: false };
+  if (!server) return { tls: false, id: socket.id };
   return {
     tls: true,
     id: socket.id,
