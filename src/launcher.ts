@@ -96,6 +96,7 @@ import {
 import { ClipboardBroker, type ClipboardHook } from './kernel/clipboard.ts';
 import { type DeviceHook, DeviceNodes } from './kernel/devices.ts';
 import { EmbedderBroker, type EmbedderHook } from './kernel/embedder.ts';
+import { isErrno } from './process/wasi-errno.ts';
 import { systemTimeZone } from './time-zone.ts';
 
 type EmbedderSession = { client: number; uid: number };
@@ -109,7 +110,6 @@ import {
   bytesSource,
   deviceFile,
   FdTable,
-  type KernelErrno,
   KernelError,
   memoryFile,
   type OpenFile,
@@ -839,6 +839,12 @@ const PASSED: ReadonlySet<unknown> = new Set([
   'ENODEV',
   'ETIMEDOUT',
 ]);
+
+function spawnFailure(err: unknown): never {
+  const code = codeOf(err);
+  if (!(err instanceof SpawnError) && isErrno(code)) throw new SpawnError(code);
+  throw err;
+}
 
 async function planOrSearch(req: ChildSpawnRequest, s: Searcher): Promise<Planned> {
   if (req.search !== false) await checkSpelling(req.file, s);
@@ -2314,9 +2320,6 @@ export class Launcher {
     catalogOnly = false,
     prepared?: SudoReads
   ): Promise<Planned> {
-    const refused = (err: unknown): never => {
-      throw codeOf(err) === 'EACCES' ? new SpawnError('EACCES') : err;
-    };
     const rootWalk = new ExecRootWalk();
     if (req.rootVersion !== undefined) {
       rootWalk.hold(req.rootVersion);
@@ -2338,7 +2341,7 @@ export class Launcher {
       this.execGuard(cred, ppid),
       ppid,
       rootWalk
-    ).catch(grant?.files ? lost : refused);
+    ).catch(grant?.files ? lost : undefined);
     const reads = prepared ?? (grant?.files && (await this.scriptReads(grant.files, cred, ppid)));
     if (grant?.asked && reads) {
       const destination = await this.sudoer
@@ -2356,7 +2359,7 @@ export class Launcher {
       reads,
       pid: ppid,
     });
-    await this.mayExec(cred, { ...req, file, pid: ppid }, plan, reads).catch(refused);
+    await this.mayExec(cred, { ...req, file, pid: ppid }, plan, reads);
     if (plan.planned)
       return {
         ...plan.planned,
@@ -2721,14 +2724,14 @@ export class Launcher {
     cwd: string,
     scope: string,
     reader: Readonly<Cred>
-  ): Promise<KernelErrno> {
+  ): Promise<string> {
     const path = this.fs.resolvePath(cwd, file);
     return unrunnable({
       directory: () => this.directory(file, path),
       read: () => this.base.readFileBuffer(path),
       binfmt: (head) => this.binfmtOf(path, head, scope, reader),
       interpreter: (interp) => this.base.stat(interp.startsWith('/') ? interp : `${cwd}/${interp}`),
-    }) as Promise<KernelErrno>;
+    });
   }
 
   private async directory(file: string, path: string): Promise<boolean> {
@@ -3955,9 +3958,9 @@ export class Launcher {
       const cred = grant?.cred ?? prepared ?? this.credOf(ppid);
       if (req.chdir && !grant) {
         const g = this.execGuard(cred, ppid);
-        await this.enterable(g, req.cwd).catch(async (err: { code?: unknown }) => {
+        await this.enterable(g, req.cwd).catch(async (err: unknown) => {
           await fds.closeAll();
-          throw err.code === 'EACCES' ? new SpawnError('EACCES') : err;
+          throw err;
         });
       }
       const scope = grant ? '' : await this.scopeOf(cred.euid);
@@ -4003,7 +4006,9 @@ export class Launcher {
     return (...args) => {
       const slot = inheritedCwd(args[0].chdir, this.cwdSlots.get(ppid));
       const held = slot === undefined ? undefined : this.cwds.share(slot);
-      return spawn(held, ...args).finally(() => this.cwds.release(held));
+      return spawn(held, ...args)
+        .catch(spawnFailure)
+        .finally(() => this.cwds.release(held));
     };
   }
 
