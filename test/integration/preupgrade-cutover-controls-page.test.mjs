@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { launch } from '@ai-ecoverse/slicc-shared-web/harness';
+import { build } from 'esbuild';
 import lockfile from '../../package-lock.json' with { type: 'json' };
 
-let chrome;
+let chrome, compiled;
 before(async () => {
   const dist = new URL('.', import.meta.resolve('slicc-kernel-preupgrade')),
     pkg = JSON.parse(await readFile(new URL('../package.json', dist), 'utf8'));
@@ -15,16 +18,148 @@ before(async () => {
     lockfile.packages['node_modules/slicc-kernel-preupgrade'].integrity,
     'sha512-+XqObTLlyopHx4bqxoJh+LavVydCj2E1H+sxs2DCwChX5KYA/pzkEyTl6HMEl4DVa2pfoQsMzCRB7UYRuLVcmw=='
   );
+  compiled = await mkdtemp(join(tmpdir(), 'slicc-split-reader-'));
+  await build({
+    entryPoints: ['src/fs/legacy-export.ts'],
+    outfile: join(compiled, 'export.mjs'),
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    target: 'es2022',
+  });
   chrome = await launch({
     roots: [
       ['/release/', fileURLToPath(dist)],
+      ['/inspect/', compiled],
       ['/control/', 'test/integration/fixtures/preupgrade-control/'],
     ],
     isolated: true,
     timeout: 45000,
   });
 });
-after(() => chrome?.close());
+after(async () => {
+  try {
+    await chrome?.close();
+  } finally {
+    if (compiled) await rm(compiled, { recursive: true, force: true });
+  }
+});
+
+test('inspect and verify both OPFS trees from a real released worker killed after the first native child move', {
+  timeout: 150000,
+}, async (t) => {
+  const mover = await chrome.page(t),
+    observer = await mover.tab(),
+    scope = 'cutover-fixture-' + crypto.randomUUID();
+  await mover.goto('/control/blank.html');
+  await observer.goto('/control/blank.html');
+  const moved = await mover.evaluate(
+    async (s) => (await import('/control/split-history.mjs')).interrupt(s),
+    scope
+  );
+  assert.ok(['a', 'b'].includes(moved));
+  const remaining = moved === 'a' ? 'b' : 'a';
+  await mover.close();
+  const snapshot = () =>
+    observer.evaluate(async (s) => (await import('/control/split-history.mjs')).oldState(s), scope);
+  const before = await snapshot();
+  assert.equal(before.records.length, 1);
+  const [{ path: intent, rename }] = before.records;
+  assert.equal(rename.from, '/old');
+  assert.equal(rename.to, '/new');
+  assert.equal(typeof rename.lock, 'string');
+  assert.ok(rename.root.ino);
+  assert.equal(rename.sourceCleanup, undefined);
+  assert.equal(rename.replaceId, undefined);
+  assert.equal(
+    before.metadata.some((r) => r.path.startsWith('rename-target:' + intent)),
+    false
+  );
+  const directory = (name) => before.tree.find((r) => r[0] === name)[2];
+  assert.deepEqual(directory('old'), [[remaining, 'file', remaining.toUpperCase()]]);
+  assert.deepEqual(directory('new'), [[moved, 'file', moved.toUpperCase()]]);
+  assert.equal(before.metadata.find((r) => r.path === '/old/a').mode, 0o640);
+  assert.equal(before.metadata.find((r) => r.path === '/old/b').mode, 0o604);
+  const inspect = () =>
+    observer.evaluate(
+      async ([s, i]) => {
+        const h = await import('/control/split-history.mjs'),
+          api = await import('/inspect/export.mjs'),
+          reader = await h.reader(s),
+          { sink } = await h.roots(s);
+        return {
+          classified: await api.inspectOldRenames(reader),
+          verified: await api.verifyOldRenameExport(reader, i, sink),
+          source: await h.tree(await sink.getDirectoryHandle('source')),
+          destination: await h.tree(await sink.getDirectoryHandle('destination')),
+          metadata: JSON.parse(
+            await (await (await sink.getFileHandle('metadata.json')).getFile()).text()
+          ),
+        };
+      },
+      [scope, intent]
+    );
+  await observer.evaluate(
+    async ([s, i]) => {
+      const h = await import('/control/split-history.mjs'),
+        api = await import('/inspect/export.mjs'),
+        { sink } = await h.roots(s);
+      await api.exportOldRename(await h.reader(s), i, sink);
+    },
+    [scope, intent]
+  );
+  await observer.reload();
+  const classification = { kind: 'ambiguous-legacy-rename', intent, from: '/old', to: '/new' },
+    saved = await inspect();
+  assert.deepEqual(saved.classified, [classification]);
+  assert.deepEqual(saved.verified, classification);
+  assert.deepEqual(saved.source, directory('old'));
+  assert.deepEqual(saved.destination, directory('new'));
+  assert.deepEqual(saved.metadata, before.metadata);
+  assert.deepEqual(await snapshot(), before);
+  const substituted = await observer.evaluate(
+    async ([s, leaf]) => {
+      const h = await import('/control/split-history.mjs'),
+        { put } = await import('/control/control.mjs'),
+        { root } = await h.roots(s);
+      await root.removeEntry('new', { recursive: true });
+      const absent = await root.getDirectoryHandle('new').then(
+        () => false,
+        (e) => {
+          if (e.name !== 'NotFoundError') throw e;
+          return true;
+        }
+      );
+      const replacement = await root.getDirectoryHandle('new', { create: true });
+      await put(replacement, leaf, leaf.toUpperCase());
+      return absent;
+    },
+    [scope, moved]
+  );
+  assert.equal(
+    substituted,
+    true,
+    'the original destination was removed before the substitute was created'
+  );
+  assert.deepEqual(await snapshot(), before);
+  assert.deepEqual(await inspect(), saved);
+  await observer.evaluate(
+    async ([s, leaf]) => {
+      const h = await import('/control/split-history.mjs'),
+        { put } = await import('/control/control.mjs'),
+        { sink } = await h.roots(s);
+      await put(await sink.getDirectoryHandle('destination'), leaf, 'corrupt');
+    },
+    [scope, moved]
+  );
+  await assert.rejects(inspect(), /EIO/);
+  assert.deepEqual(await snapshot(), before);
+  t.diagnostic(
+    '1.199.7 wrote a real unbound split intent, moved ' +
+      moved +
+      ' natively, and died. Cold export verified both slots and original metadata. An independently substituted destination produced identical observations; export corruption was rejected.'
+  );
+});
 
 async function start(tab, scope, mode) {
   return tab.evaluate(
