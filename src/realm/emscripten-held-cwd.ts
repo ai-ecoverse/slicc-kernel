@@ -1,5 +1,11 @@
+import { overPath } from '../fs/limits.ts';
 import { fsError } from '../fs/types.ts';
 import type { HeldCwd, HeldCwdReply } from '../kernel/held-cwd.ts';
+import { DEPARTED_PARENT } from './sync-fs-wire.ts';
+
+export function parentStep(path: string): boolean {
+  return path.startsWith('.') && !overPath(path) && /^(?:\.\/+)*\.\.(?:\/+\.)*\/*$/.test(path);
+}
 
 export function departedPath(path: string, parent: () => string | undefined): string | undefined {
   const head = /^(?:\.\/+)*\.\.(?=\/|$)/.exec(path);
@@ -30,6 +36,7 @@ export interface HeldCwdFs {
   sliccCwdOperand?(path: string): string;
   chdir?(path: string): void;
   cwd?(): string;
+  currentPath?: string;
   sliccHeldCwd?(): string;
   sliccCwdGone?(): boolean;
   sliccCwdParent?(): { root: string; id: string };
@@ -38,14 +45,19 @@ export interface HeldCwdFs {
 export function holdingCwd(
   Fs: HeldCwdFs,
   held: HeldCwd,
-  chdirred: (path: string) => HeldCwdReply
+  chdirred: (path: string, fd?: number) => HeldCwdReply
 ): void {
   const { chdir, cwd } = Fs;
   if (!chdir || !cwd) return;
+  let adopted = false;
   const current = (): string => {
     const path = cwd.call(Fs);
     const renamed = held.path;
     if (renamed === undefined || renamed === path) return path;
+    if (adopted) {
+      if (typeof Fs.currentPath === 'string') Fs.currentPath = renamed;
+      return renamed;
+    }
     chdir.call(Fs, renamed);
     return cwd.call(Fs);
   };
@@ -62,7 +74,15 @@ export function holdingCwd(
     return current();
   };
   Fs.chdir = (path: string) => {
+    if (parentStep(path) && !held.alive()) {
+      const reply = chdirred('..', DEPARTED_PARENT);
+      if (reply.path === undefined || !held.moved(reply, reply.path)) throw new Fs.ErrnoError(44);
+      adopted = true;
+      if (held.alive()) current();
+      return;
+    }
     chdir.call(Fs, path);
     held.moved(chdirred(cwd.call(Fs)));
+    adopted = false;
   };
 }

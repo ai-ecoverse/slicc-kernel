@@ -796,8 +796,10 @@ function mountProcessVfs(
   transport: SyncSabTransport,
   warn: (message: string) => void
 ) {
-  const ask = (req: { op: 'cwd-check' } | { op: 'cwd-chdir'; path: string }) => {
+  const ask = (req: { op: 'cwd-check' } | { op: 'cwd-chdir'; path: string; fd?: number }) => {
     const r = transport.call(req, Number.POSITIVE_INFINITY, req.op);
+    if (!r.ok && req.op === 'cwd-chdir' && req.fd !== undefined)
+      throw new Fs.ErrnoError(wasiErrno(r.errno));
     return r.ok && r.kind === 'json' ? r.json : {};
   };
   const check = () => ask({ op: 'cwd-check' }) as CwdAnswer;
@@ -817,7 +819,12 @@ function mountProcessVfs(
       throw new Fs.ErrnoError(wasiErrno(reply.ok ? 'ENOENT' : reply.errno));
     return reply.json as { root: string; id: string };
   };
-  holdingCwd(Fs, held, (path) => ask({ op: 'cwd-chdir', path }) as HeldCwdReply);
+  holdingCwd(
+    Fs,
+    held,
+    (path, fd) =>
+      ask({ op: 'cwd-chdir', path, ...(fd === undefined ? {} : { fd }) }) as HeldCwdReply
+  );
   return vfs;
 }
 

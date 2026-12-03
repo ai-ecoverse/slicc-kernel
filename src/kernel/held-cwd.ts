@@ -25,6 +25,15 @@ export interface CwdAnswer {
   path?: string;
 }
 
+interface ParentHold {
+  meta: DirectoryLocation;
+  id: string;
+  refs: number;
+  release(): void;
+  stat?: FsStat;
+  parent?: ParentHold;
+}
+
 interface Held {
   path: string;
   ino: string | number | undefined;
@@ -32,7 +41,7 @@ interface Held {
   dead: boolean;
   verified: number;
   stat?: FsStat;
-  parent?: { meta: DirectoryLocation; id: string; release(): void };
+  parent?: ParentHold;
 }
 
 export type InodeOf = (path: string) => Promise<string | number | undefined>;
@@ -72,6 +81,7 @@ export class CwdTable {
   private readonly directories = new HeldIndex<DirectoryLocation>();
   private readonly slots = new HeldIndex<number>();
   private readonly identities = new WeakMap<DirectoryLocation, string>();
+  private readonly parents = new WeakMap<DirectoryLocation, ParentHold>();
   private readonly snapshots = new WeakMap<DirectoryLocation, (st: FsStat) => void>();
   private readonly changed: (path: string) => void;
   private next = 0;
@@ -113,7 +123,10 @@ export class CwdTable {
   release(slot: number | undefined): void {
     const held = slot === undefined ? undefined : this.held.get(slot);
     if (!held || --held.refs > 0) return;
-    held.parent?.release();
+    for (let p = held.parent; p && --p.refs === 0; p = p.parent) {
+      this.parents.delete(p.meta);
+      p.release();
+    }
     this.held.delete(slot as number);
     this.slots.delete(held.path, slot as number);
     Atomics.add(this.view, slot as number, 1);
@@ -195,21 +208,83 @@ export class CwdTable {
     }
   }
 
+  private retainParent(path: string, id: string): ParentHold {
+    const meta = { dir: parentOf(path) };
+    const parent: ParentHold = {
+      meta,
+      id,
+      refs: 1,
+      release: this.trackDirectory(meta, undefined, id),
+    };
+    this.parents.set(meta, parent);
+    return parent;
+  }
+
+  private detachDirectory(meta: DirectoryLocation, st?: FsStat, parentId?: string): void {
+    if (meta.detached) return;
+    if (st) this.snapshots.get(meta)?.(st);
+    this.directories.delete(meta.dir, meta);
+    meta.detached = true;
+    const p = this.parents.get(meta);
+    if (p && st?.isDirectory && st.ino !== undefined && p.id === `${st.dev ?? 0}:${st.ino}`) {
+      p.stat = st;
+      if (parentId) p.parent = this.retainParent(meta.dir, parentId);
+    }
+  }
+
   private detach(h: Held, stat?: FsStat, parentId?: string): void {
     if (h.dead) return;
     h.dead = true;
     if (stat) h.stat = stat;
-    if (!parentId || !stat?.isDirectory || h.ino !== `${stat.dev ?? 0}:${stat.ino}`) return;
-    const meta = { dir: parentOf(h.path) };
-    h.parent = { meta, id: parentId, release: this.trackDirectory(meta, undefined, parentId) };
+    if (
+      !parentId ||
+      !stat?.isDirectory ||
+      stat.ino === undefined ||
+      h.ino !== `${stat.dev ?? 0}:${stat.ino}`
+    )
+      return;
+    h.parent = this.retainParent(h.path, parentId);
+  }
+
+  private searchedParent(h: Held | undefined, search: (stat: FsStat) => void): ParentHold {
+    if (!h?.dead || !h.stat) throw fsError('ENOENT', '..');
+    search(h.stat);
+    if (!h.parent) throw fsError('ENOENT', '..');
+    return h.parent;
+  }
+
+  async enterParent(
+    current: () => number | undefined,
+    stat: (path: string) => Promise<FsStat>,
+    search: (st: FsStat) => void,
+    enter: (slot: number, path: string) => HeldCwdReply
+  ): Promise<HeldCwdReply> {
+    const h = this.location(current());
+    const p = this.searchedParent(h, search);
+    for (let i = 0; i < DIRECTORY_RETRIES; i++) {
+      const path = p.meta.dir;
+      const dead = p.meta.detached === true;
+      const st = dead ? p.stat : await stat(path).catch(() => undefined);
+      if (this.location(current()) !== h) throw fsError('ENOENT', '..');
+      if (p.meta.dir !== path || dead !== (p.meta.detached === true)) continue;
+      if (!st?.isDirectory || st.ino === undefined || p.id !== `${st.dev ?? 0}:${st.ino}`)
+        throw fsError('ENOENT', '..');
+      this.searchedParent(h, search);
+      search(st);
+      const slot = this.holdKnown(path, p.id, dead, dead ? st : undefined);
+      if (slot === UNTRACKED) throw fsError('EAGAIN', '..');
+      if (p.parent) {
+        p.parent.refs++;
+        this.held.get(slot)!.parent = p.parent;
+      }
+      return enter(slot, path);
+    }
+    throw fsError('EAGAIN', '..');
   }
 
   async departedParent(slot: number | undefined, search: (stat: FsStat) => void) {
     const h = this.location(slot);
-    if (!h?.dead || !h.stat) throw fsError('ENOENT', '..');
-    search(h.stat);
-    const parent = h.parent;
-    if (!parent) throw fsError('ENOENT', '..');
+    const parent = this.searchedParent(h, search);
     for (let i = 0; i < DIRECTORY_RETRIES; i++) {
       const path = parent.meta.dir;
       if (parent.meta.detached || this.location(slot) !== h) throw fsError('ENOENT', '..');
@@ -227,9 +302,7 @@ export class CwdTable {
     const saved = { ...st, nlink: 0 };
     for (const m of this.directories.at(path)) {
       if (this.identities.get(m) !== id) continue;
-      this.snapshots.get(m)?.(saved);
-      m.detached = true;
-      this.directories.delete(path, m);
+      this.detachDirectory(m, saved, parentId);
     }
     for (const slot of this.slots.at(path)) {
       const h = this.held.get(slot)!;
@@ -254,18 +327,20 @@ export class CwdTable {
         if (st) snapshots.set(p, { ...st });
       })
     );
-    const parent = cwds.some(([, h]) => h.path === path)
-      ? await stat(parentOf(path)).catch(() => undefined)
-      : undefined;
-    const parentId = parent?.isDirectory ? `${parent.dev ?? 0}:${parent.ino}` : undefined;
+    const needsParent =
+      cwds.some(([, h]) => h.path === path) ||
+      dirs.some((m) => m.dir === path && this.parents.has(m));
+    const parent = needsParent ? await stat(parentOf(path)).catch(() => undefined) : undefined;
+    const parentId =
+      parent?.isDirectory && parent.ino !== undefined
+        ? `${parent.dev ?? 0}:${parent.ino}`
+        : undefined;
     return async () => {
       if (before?.ino !== undefined && (await unchanged(before, stat, path))) return;
       for (const m of dirs) {
         if (!under(m.dir, path)) continue;
         const st = snapshots.get(m.dir);
-        if (st) this.snapshots.get(m)?.(st);
-        this.directories.delete(m.dir, m);
-        m.detached = true;
+        this.detachDirectory(m, st, m.dir === path ? parentId : undefined);
       }
       if (dirs.length) this.changed(path);
       for (const [slot, h] of cwds) {
@@ -364,6 +439,7 @@ export interface HeldOptions {
   cwdCheck?: () => Promise<CwdAnswer>;
   cwdRoute?: () => { root: string; id: string } | null;
   cwdParent?: (search: (stat: FsStat) => void) => Promise<{ root: string; id: string }>;
+  cwdUp?: (search: (stat: FsStat) => void) => Promise<HeldCwdReply>;
   cwdChdir?: ChangeDirectory;
 }
 
@@ -375,13 +451,17 @@ export function heldInit(o: HeldOptions): { held?: HeldCwdInit } {
 
 export function heldHooks(
   o: HeldOptions
-): Pick<HeldOptions, 'cwdCheck' | 'cwdChdir' | 'trackDirectory' | 'cwdRoute' | 'cwdParent'> {
+): Pick<
+  HeldOptions,
+  'cwdCheck' | 'cwdChdir' | 'trackDirectory' | 'cwdRoute' | 'cwdParent' | 'cwdUp'
+> {
   if (!o.cwdCheck || !o.cwdChdir) return {};
   return {
     cwdCheck: o.cwdCheck,
     cwdChdir: o.cwdChdir,
     ...(o.cwdRoute && { cwdRoute: o.cwdRoute }),
     ...(o.cwdParent && { cwdParent: o.cwdParent }),
+    ...(o.cwdUp && { cwdUp: o.cwdUp }),
     ...(o.trackDirectory && { trackDirectory: o.trackDirectory }),
   };
 }

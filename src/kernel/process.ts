@@ -697,6 +697,7 @@ export interface WasmProcessOptions {
 
   cwdCheck?: () => Promise<CwdAnswer>;
   cwdParent?: HeldOptions['cwdParent'];
+  cwdUp?: HeldOptions['cwdUp'];
   cwdRoute?: () => { root: string; id: string } | null;
   trackDirectory?: TrackDirectory;
 
@@ -2579,11 +2580,13 @@ export class WasmProcess {
     );
   }
 
-  private async departedParent() {
+  private searchParent(stat: FsStat): void {
     const g = this.guarded();
-    const parent = await this.options.cwdParent?.((stat) => {
-      if (g && !permits(g.cred, permOf(stat), X_OK)) deny(g, 'search', '..');
-    });
+    if (g && !permits(g.cred, permOf(stat), X_OK)) deny(g, 'search', '..');
+  }
+
+  private async departedParent() {
+    const parent = await this.options.cwdParent?.((st) => this.searchParent(st));
     if (!parent) throw new KernelError('ENOENT');
     return parent;
   }
@@ -2625,6 +2628,10 @@ export class WasmProcess {
   }
 
   private async changeDirectory(path: string, fd?: number) {
+    if (fd === DEPARTED_PARENT) {
+      if (path !== '..' || !this.options.cwdUp) throw new KernelError('EINVAL');
+      return this.options.cwdUp((st) => this.searchParent(st));
+    }
     if (fd === undefined) return (await this.options.cwdChdir?.(path)) ?? {};
     const dir = directories.get(this.fds.get(fd));
     if (!dir) throw new KernelError('ENOTDIR');
