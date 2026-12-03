@@ -14,6 +14,9 @@ const CREATIONS: ReadonlySet<string> = new Set([
   'renameat2',
   'linkat',
   'symlinkat',
+  'fchmodat',
+  'fchmodat2',
+  'fchownat',
 ]);
 
 function syscall(name: string): string | undefined {
