@@ -13,9 +13,91 @@ EM_JS(int, slicc_socket_js, (int unix_domain, int nonblock, int cloexec), {
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "%d: %s: %s\n", __LINE__, #expr, strerror(errno)); return 1; } } while (0)
 
+static int alias(int fd, int flags) {
+    char name[48];
+    snprintf(name, sizeof(name), "/proc/self/fd/%d", fd);
+    return open(name, flags);
+}
+
+static int inert(int fd) {
+    char byte;
+    int fl = fcntl(fd, F_GETFL);
+    return fl >= 0 && (fl & O_PATH) && !(fl & 3) &&
+        read(fd, &byte, 1) == -1 && errno == EBADF &&
+        write(fd, "x", 1) == -1 && errno == EBADF &&
+        pread(fd, &byte, 1, 0) == -1 && errno == EBADF &&
+        pwrite(fd, "x", 1, 0) == -1 && errno == EBADF;
+}
+
+static int kind(int fd, mode_t type) {
+    struct stat st;
+    return fstat(fd, &st) == 0 && (st.st_mode & S_IFMT) == type;
+}
+
+static int same(int a, int b) {
+    struct stat x, y;
+    return fstat(a, &x) == 0 && fstat(b, &y) == 0 && x.st_dev == y.st_dev && x.st_ino == y.st_ino;
+}
+
+static int pathonly(void) {
+    char got[8] = {0};
+    int n = open("/dev/null", O_WRONLY);
+    CHECK(n >= 0);
+    int p = alias(n, O_PATH);
+    CHECK(p >= 0 && inert(p) && kind(p, S_IFCHR));
+    CHECK((fcntl(n, F_GETFL) & O_ACCMODE) == O_WRONLY && write(n, "x", 1) == 1);
+    int again = alias(p, O_PATH);
+    CHECK(again >= 0 && inert(again) && kind(again, S_IFCHR));
+    CHECK(close(again) == 0 && close(p) == 0);
+    puts("device path ok");
+    p = alias(n, O_PATH | O_NOFOLLOW);
+    CHECK(p >= 0 && inert(p) && kind(p, S_IFLNK));
+    CHECK(write(n, "x", 1) == 1 && close(p) == 0);
+    puts("device link ok");
+    int f = open("pathonly", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(f >= 0 && write(f, "data", 4) == 4);
+    p = alias(f, O_PATH);
+    CHECK(p >= 0 && inert(p) && kind(p, S_IFREG) && same(p, f));
+    CHECK(lseek(f, 0, SEEK_CUR) == 4 && (fcntl(f, F_GETFL) & O_ACCMODE) == O_RDWR);
+    CHECK(close(p) == 0);
+    puts("file path ok");
+    p = alias(f, O_PATH | O_NOFOLLOW);
+    CHECK(p >= 0 && inert(p) && kind(p, S_IFLNK));
+    CHECK(alias(f, O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP);
+    CHECK(close(p) == 0);
+    puts("file link ok");
+    CHECK(mkdir("pathdir", 0700) == 0);
+    int inside = open("pathdir/inside", O_WRONLY | O_CREAT, 0600);
+    CHECK(inside >= 0 && close(inside) == 0);
+    int d = open("pathdir", O_RDONLY | O_DIRECTORY);
+    CHECK(d >= 0);
+    CHECK(rename("pathdir", "pathdir-moved") == 0 && mkdir("pathdir", 0700) == 0);
+    p = alias(d, O_PATH);
+    CHECK(p >= 0 && inert(p) && kind(p, S_IFDIR) && same(p, d));
+    int other = open("pathdir", O_RDONLY | O_DIRECTORY);
+    CHECK(other >= 0 && !same(p, other) && close(other) == 0);
+    inside = openat(p, "inside", O_RDONLY);
+    CHECK(inside >= 0 && close(inside) == 0);
+    inside = openat(d, "inside", O_RDONLY);
+    CHECK(inside >= 0 && close(inside) == 0);
+    CHECK((fcntl(d, F_GETFL) & (O_PATH | O_ACCMODE)) == O_RDONLY && close(p) == 0);
+    puts("directory path ok");
+    int w = alias(n, O_WRONLY);
+    CHECK(w >= 0 && (fcntl(w, F_GETFL) & O_ACCMODE) == O_WRONLY && write(w, "x", 1) == 1);
+    int r = alias(f, O_RDONLY);
+    CHECK(r >= 0 && read(r, got, 4) == 4 && !strcmp(got, "data"));
+    CHECK(write(r, "x", 1) == -1 && errno == EBADF && lseek(f, 0, SEEK_CUR) == 4);
+    int copy = dup(f);
+    CHECK(copy >= 0 && (fcntl(copy, F_GETFL) & O_ACCMODE) == O_RDWR && write(copy, "!", 1) == 1);
+    CHECK(lseek(f, 0, SEEK_CUR) == 5);
+    puts("ordinary reopen ok");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int p[2], fd, s;
     char byte, name[48];
+    if (argc == 2 && !strcmp(argv[1], "pathonly")) return pathonly();
     if (argc == 2 && !strcmp(argv[1], "access")) {
         struct stat st;
         int w = open("/tmp/writable", O_WRONLY | O_NONBLOCK);

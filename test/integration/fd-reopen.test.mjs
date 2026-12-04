@@ -438,24 +438,55 @@ assert os.read(80, 1) == b'x'`;
   assert.equal(got.status, 0, got.stderr);
 });
 
+async function installReopen(kernel) {
+  await kernel.writeFile(
+    '/node_modules/fdreopen/package.json',
+    JSON.stringify({
+      slicc: { commands: { fdreopen: { glue: 'bin/fdreopen', wasm: 'bin/fdreopen.wasm' } } },
+    })
+  );
+  for (const file of ['fdreopen', 'fdreopen.wasm']) {
+    await kernel.writeFile(
+      `/node_modules/fdreopen/bin/${file}`,
+      await readFile(new URL(`fixtures/fdreopen/bin/${file}`, import.meta.url))
+    );
+  }
+}
+
+for (const [name, options] of [
+  ['glue', {}],
+  ['kernel', { emscripten: 'kernel' }],
+  ['JSPI', { emscripten: 'kernel', blocking: 'async' }],
+]) {
+  test(`an O_PATH reopen through /proc/self/fd in ${name} mode is path-only whatever access the descriptor has`, {
+    timeout: 60000,
+    skip: !!options.blocking && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce', ...options });
+    t.after(() => kernel.terminate());
+    await installReopen(kernel);
+    await kernel.users.add({ name: 'cone' });
+    const run = await kernel.run(['fdreopen', 'pathonly'], { user: 'cone', cwd: '/home/cone' });
+    assert.equal(run.stderr, '');
+    assert.deepEqual(run.stdout.trimEnd().split('\n'), [
+      'device path ok',
+      'device link ok',
+      'file path ok',
+      'file link ok',
+      'directory path ok',
+      'ordinary reopen ok',
+    ]);
+    assert.equal(run.status, 0);
+  });
+}
+
 for (const emscripten of ['kernel', 'glue']) {
   test(`Emscripten ${emscripten} reopens pipes and terminals but not sockets`, {
     timeout: 60000,
   }, async (t) => {
     const kernel = await createNodeKernel({ users: 'enforce', emscripten });
     t.after(() => kernel.terminate());
-    await kernel.writeFile(
-      '/node_modules/fdreopen/package.json',
-      JSON.stringify({
-        slicc: { commands: { fdreopen: { glue: 'bin/fdreopen', wasm: 'bin/fdreopen.wasm' } } },
-      })
-    );
-    for (const file of ['fdreopen', 'fdreopen.wasm']) {
-      await kernel.writeFile(
-        `/node_modules/fdreopen/bin/${file}`,
-        await readFile(new URL(`fixtures/fdreopen/bin/${file}`, import.meta.url))
-      );
-    }
+    await installReopen(kernel);
     await kernel.users.add({ name: 'cone' });
     for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
     const cross = await kernel.run([
