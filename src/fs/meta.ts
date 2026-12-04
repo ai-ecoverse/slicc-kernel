@@ -26,6 +26,10 @@ export interface MetaEntry {
   epoch?: number;
   vacated?: true;
   copyStamp?: Omit<CleanupEntry, 'path'>;
+  replayDirectory?: string;
+  replayOwner?: string;
+  replayPath?: string;
+  originalSidecar?: string;
   copyCommit?: { intent: string; to: string; entries: CleanupEntry[]; indexed?: true };
   rename?: {
     from: string;
@@ -33,6 +37,11 @@ export interface MetaEntry {
     at: number;
     replace?: true;
     privateCopy?: true;
+    retainedCopy?: true;
+    rollForward?: string;
+    replaceId?: string;
+    targetBound?: true;
+    nativeSource?: string;
     migration?: {
       generation: number;
       source: string;

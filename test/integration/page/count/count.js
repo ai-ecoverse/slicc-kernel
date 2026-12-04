@@ -67,6 +67,8 @@ const asyncApi = (proto, label, names) => {
     proto[name] = function (...args) {
       const what = `opfs ${label}.${name}`;
       add(what);
+      if (key === 'rename-budget' && label === 'file' && this.name.startsWith('roll-budget-'))
+        add('tree ' + name);
       const t0 = performance.now();
       const p = real.apply(this, args);
       return p.then(
@@ -90,6 +92,7 @@ asyncApi(FileSystemDirectoryHandle.prototype, 'dir', [
   'resolve',
 ]);
 asyncApi(FileSystemFileHandle.prototype, 'file', [
+  'move',
   'getFile',
   'createWritable',
   'createSyncAccessHandle',
