@@ -85,7 +85,7 @@ Object.defineProperty(BroadcastChannel.prototype, 'onmessage', {
           (!state.freezeOnly || this.name.endsWith(state.freezeOnly)))
       ) {
         state.frozen.push(() => listener.call(this, event));
-        if (event.data?.ask?.op === state.freezeAsk) {
+        if (state.freezeAsk !== undefined && event.data?.ask?.op === state.freezeAsk) {
           control.postMessage({ id, frozenAsk: state.freezeAsk });
         }
         if (event.data?.keeping !== undefined) {
