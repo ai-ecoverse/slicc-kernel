@@ -650,22 +650,6 @@ function linkReaders(
   return { readlink };
 }
 
-function unbound(
-  toProc: (path: string, follow: boolean) => string | undefined,
-  snapshot: (q: string) => number,
-  p: string,
-  seen?: { ino?: number }
-): number | undefined {
-  if (seen?.ino !== undefined) return undefined;
-  let q: string | undefined;
-  try {
-    q = toProc(p, true);
-  } catch {
-    return undefined;
-  }
-  return q === undefined ? undefined : snapshot(q);
-}
-
 interface HoldAsk {
   p: string;
   open?: boolean;
@@ -683,9 +667,11 @@ function freshHold(
     const q = toProc(p, true);
     return q === undefined ? undefined : snapshot(q);
   };
-  return (
-    unbound(toProc, snapshot, p, seen) ?? fs.hold?.(p, true, open, undefined, want, seen) ?? late()
-  );
+  if (seen?.ino === undefined) {
+    const held = late();
+    if (held !== undefined) return held;
+  }
+  return fs.hold?.(p, true, open, undefined, want, seen) ?? late();
 }
 
 export function procfsBridge<T extends SyncFsPosixBridge>(
