@@ -91,6 +91,7 @@ export class SpawnLane {
   async close(): Promise<void> {
     const frame = this.frame;
     this.frame = undefined;
+    if (this.pending !== undefined) frame?.child.die();
     await this.pending?.catch(() => undefined);
     await frame?.close();
   }
@@ -146,6 +147,7 @@ export class SpawnLane {
         const { path, flags, position, create, exclusive, directory, truncate } = req;
         const open = {
           op: req.op,
+          fifo: true,
           path,
           flags,
           position,

@@ -1155,6 +1155,7 @@ On a private root (no peer transport), replacing an empty directory first tries 
 **FIFOs** (`mkfifo`, #896):
 - **Creating one:** an Emscripten program's `mkfifo`/`mknod(S_IFIFO)` makes a FIFO node on the OPFS root (in `/tmp`, `/home` and the rest), owned by the caller, with mode `mode & ~umask`. `stat`, `ls -l` (`p`) and `test -p` show it as a FIFO, in Emscripten, WASI and JS programs. A WASIX program makes one through `slicc_fs.path_mkfifo` (see [File modes and the umask](#file-modes-and-the-umask); its libc uses it from wasix-sysroot -33), and `stat`s, `open`s, reads and writes one like any program. An existing name is `EEXIST`. tmpfs mounts (`/dev/shm`, a tmpfs `/tmp`) have FIFO nodes too, through the driver's `fifos` capability ([#907](https://github.com/ai-ecoverse/slicc-kernel/issues/907)). hostfs, `fsa` and media mounts have none, so `mkfifo` there is `EPERM`, and `EROFS` on a readonly path.
 - **Opening one** works as on Linux (fifo(7)). A read-open waits until a writer opens, and a write-open until a reader does. `O_RDWR` doesn't wait. With `O_NONBLOCK` a read-open returns at once, and a write-open with no reader is `ENXIO`. A waiting open is interrupted by a caught signal (`EINTR`), restarts under `SA_RESTART`, and isn't ended by a stop.
+- A WASIX `posix_spawn` open file action uses the same FIFO and honors `O_NONBLOCK` and `O_RDWR`. After an `fchdir` action, a relative open binds the FIFO in the held directory before waiting. A peer can rename or remove another entry while the open waits; replacing the FIFO at its old name does not connect the waiting open to the replacement.
 - **The data path** is the kernel's pipe: the same capacity, `EOF` once the last writer closes, and `SIGPIPE`/`EPIPE` once the last reader closes. The data is dropped when no end is open.
 - **The node's identity, not its name, picks the FIFO:** an open FIFO keeps working after an `unlink` or a `rename`, and a new `mkfifo` at the same name is another FIFO. `/proc/<pid>/fd/N` names the FIFO's path, also in children that inherit the end and in a WASIX program's `readlink("/proc/self/fd/N")` of an end it opened itself ([#909](https://github.com/ai-ecoverse/slicc-kernel/issues/909)).
 - **One kernel per storage root:** the table of open FIFOs is per kernel, so two tabs (two kernels on one origin) opening the same FIFO don't connect. Record locks and `flock` do reach across tabs (see below).
@@ -1943,6 +1944,16 @@ A new leader can also serve one ask twice, as posted and as re-sent by `reassert
 #### HeldAppend
 
 Two one-byte callers (a descriptor and a pathname), one move, one original and one replacement entry. Joining and settling can each suspend after the descriptor supplies the old spelling. A mover can stop between physical replacement and sidecar commit; a caller can stop before returning. The checks are that the replacement never gets the descriptor's byte and two successful appends never claim the same byte. Switching off binding, keeping only the sidecar check, or allowing a positional fallback each breaks `OnlyOpenFile`; dropping the end lock breaks `AllBytes`. This models open handles as distinct file objects: it does not establish the behavior of a particular browser after an interrupted move or repair an incomplete rename.
+
+#### SpawnFifo
+
+A relative WASIX spawn action opens a FIFO under a held directory. One tab owns both pipe ends; a peer tab can rename the FIFO and create a replacement at its old name. The model checks the endpoint is bound to the inode checked during admission, the peer can finish its rename without a writer, a writer that opens and immediately closes still wakes the reader, and a cancelled setup eventually drops its reader. It assumes runnable storage and lock operations finish, not that a writer or a signal ever arrives. It does not model the separate same-tab replacement gate (#2440).
+
+| configuration | breaks | the trace |
+| --- | --- | --- |
+| `BrokenBind` | `SameEndpoint` | Release the namespace after checking the old FIFO but before registering the reader. A peer renames it and creates another; registration picks the replacement. |
+| `BrokenUnlock` | `PeerProgress` | Keep the exclusive lock through the wait. A peer's rename cannot finish until a writer opens, even if the writer needs the rename to finish first. |
+| `BrokenCancel` | `Teardown` | Close the spawn setup without interrupting its blocked reader. With no matching writer, the pending call never returns and the reader remains registered. |
 
 #### RenameJournal
 

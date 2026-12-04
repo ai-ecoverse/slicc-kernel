@@ -69,7 +69,7 @@ test('existing names precede readonly and missing capabilities, even on drivers 
   assert.deepEqual(opened, []);
 });
 
-test('exclusive file and FIFO requests carry the authorized directory identity to the driver', async (t) => {
+test('exclusive file, ordinary bridge create and FIFO requests carry the authorized directory identity to the driver', async (t) => {
   const entries = new Map([
       ['/', { kind: 'directory', ino: 41, uid: 0, gid: 0, mode: 0o755, mtime: 0, size: 0 }],
     ]),
@@ -89,7 +89,7 @@ test('exclusive file and FIFO requests carry the authorized directory identity t
           readdir: async () => [],
           createChecked: async (p, id, kind, owner) => {
             checked.push([p, id, kind]);
-            if (id !== 41 || p === '/stale') throw error('ESTALE');
+            if (id !== 41 || p === '/stale' || p === '/ordinary-stale') throw error('ESTALE');
             if (entries.has(p)) throw error('EEXIST');
             entries.set(p, {
               kind,
@@ -130,21 +130,24 @@ test('exclusive file and FIFO requests carry the authorized directory identity t
       const r = await kernel.run(['exclusive-js'], { cwd: '/' });
       assert.equal(r.status, 0, r.stderr);
     },
-    `check('ok',()=>create('/checked/wasm'));check('ok',()=>fifo('/checked/fifo'));check('EEXIST',()=>create('/checked/wasm'));check('ESTALE',()=>create('/checked/stale'));`
+    `check('ok',()=>create('/checked/wasm'));ctx.fs.symlink('/checked/ordinary','/alias-for-ordinary');check('ok',()=>ctx.fs.create('/alias-for-ordinary',0o600,false,false));check('ESTALE',()=>ctx.fs.create('/checked/ordinary-stale',0o600,false,false));check('ok',()=>fifo('/checked/fifo'));check('EEXIST',()=>create('/checked/wasm'));check('ESTALE',()=>create('/checked/stale'));`
   );
   assert.deepEqual(checked, [
     ['/js', 41, 'file'],
     ['/sync', 41, 'file'],
     ['/wasm', 41, 'file'],
+    ['/ordinary', 41, 'file'],
+    ['/ordinary-stale', 41, 'file'],
     ['/fifo', 41, 'fifo'],
     ['/stale', 41, 'file'],
   ]);
   assert.deepEqual(plain, []);
   assert.ok(!entries.has('/stale'));
+  assert.ok(!entries.has('/ordinary-stale'));
 });
 
 for (const emscripten of ['glue', 'kernel'])
-  test(`exclusive open and mkfifo use checked creation in Emscripten (${emscripten})`, async (t) => {
+  test(`exclusive open, missing O_RDONLY|O_CREAT and mkfifo use checked creation in Emscripten (${emscripten})`, async (t) => {
     const kernel = await createNodeKernel({ emscripten, users: 'enforce' });
     t.after(() => kernel.terminate());
     const fixture = new URL('fixtures/fdtail/', import.meta.url);
@@ -183,10 +186,11 @@ for (const emscripten of ['glue', 'kernel'])
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.stdout, '666 777 666\n600 640 600 750 640\n');
     assert.deepEqual(
-      calls.filter(([path]) => path === '/file' || path === '/fifo'),
+      calls.filter(([path]) => ['/file', '/fifo', '/ro'].includes(path)),
       [
         ['/fifo', rootId, 'fifo'],
         ['/file', rootId, 'file'],
+        ['/ro', rootId, 'file'],
       ]
     );
   });
@@ -271,7 +275,7 @@ test('a detached OPFS parent refuses a checked file or FIFO without creating a c
 });
 
 for (const users of ['enforce', 'report'])
-  test(`legacy exclusive creates distinguish a shared parent from a shared ancestor (users: ${users})`, async (t) => {
+  test(`legacy exclusive and ordinary creates distinguish a shared parent from a shared ancestor (users: ${users})`, async (t) => {
     const entries = new Map([
       ['/', { kind: 'directory', ino: 1, mode: 0o777, size: 0, mtime: 0 }],
       ['/dir', { kind: 'directory', ino: 2, mode: 0o755, size: 0, mtime: 0 }],
@@ -293,7 +297,9 @@ for (const users of ['enforce', 'report'])
             },
             readdir: async () => [],
             open: async (p, f) => {
-              assert.ok(f.create && f.exclusive && !f.truncate);
+              if (p.endsWith('/ordinary'))
+                assert.ok(f.create && f.newEntry && !f.exclusive && !f.truncate);
+              else assert.ok(f.create && f.exclusive && !f.truncate);
               make(p, 'file');
               return 1;
             },
@@ -301,15 +307,17 @@ for (const users of ['enforce', 'report'])
             mkfifo: async (p) => make(p, 'fifo'),
           },
           {},
-          { checkedMkdir: true, fifos: true, attrTtl: 0 }
+          { checkedMkdir: true, fifos: true, deferredCreate: true, attrTtl: 0 }
         );
       },
-      `check('ok',()=>create('/legacy/direct'));check('ok',()=>fifo('/legacy/pipe'));check('${users === 'report' ? 'ok' : 'EACCES'}',()=>create('/legacy/dir/deep'));check('${users === 'report' ? 'ok' : 'EACCES'}',()=>fifo('/legacy/dir/pipe'));`,
+      `check('ok',()=>create('/legacy/direct'));check('ok',()=>fifo('/legacy/pipe'));check('ok',()=>ctx.fs.create('/legacy/ordinary',0o600,false,false));check('${users === 'report' ? 'ok' : 'EACCES'}',()=>ctx.fs.create('/legacy/dir/ordinary',0o600,false,false));check('${users === 'report' ? 'ok' : 'EACCES'}',()=>create('/legacy/dir/deep'));check('${users === 'report' ? 'ok' : 'EACCES'}',()=>fifo('/legacy/dir/pipe'));`,
       { users }
     );
     assert.deepEqual(
       writes,
-      users === 'report' ? ['/direct', '/pipe', '/dir/deep', '/dir/pipe'] : ['/direct', '/pipe']
+      users === 'report'
+        ? ['/direct', '/pipe', '/ordinary', '/dir/ordinary', '/dir/deep', '/dir/pipe']
+        : ['/direct', '/pipe', '/ordinary']
     );
   });
 

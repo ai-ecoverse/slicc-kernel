@@ -198,6 +198,74 @@ for (const blocking of ['sync', 'async']) {
   });
 }
 
+for (const blocking of ['sync', 'async']) {
+  test(`WASIX spawn binds a relative FIFO before waiting for its writer (${blocking}, #2423)`, {
+    timeout: 90000,
+    skip: blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce', blocking, emscripten: 'kernel' });
+    t.after(() => kernel.terminate());
+    await install(kernel, 'wasm-coreutils');
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    await kernel.users.add({ name: 'cone' });
+    const opts = { cwd: '/tmp', user: 'cone' };
+    const ok = { status: 0, stdout: '', stderr: '' };
+    assert.deepEqual(await kernel.run(['mkdir', 'd'], opts), ok);
+    assert.deepEqual(await kernel.run(['mkfifo', 'd/f'], opts), ok);
+    let waiting = Promise.withResolvers();
+    let parent;
+    setTestSyscallHook((call) => {
+      if (call.pid === parent && call.op === 'fd-open-vfs') call.onBlock(waiting.resolve);
+    });
+    t.after(() => setTestSyscallHook(undefined));
+    const src = `import ctypes, errno, os
+libc=ctypes.CDLL(None)
+d=os.open('d',os.O_DIRECTORY|os.O_RDONLY)
+def spawn(flags, program):
+    a=ctypes.create_string_buffer(256); pid=ctypes.c_int()
+    assert libc.posix_spawn_file_actions_init(a)==0
+    assert libc.posix_spawn_file_actions_addfchdir_np(a,d)==0
+    assert libc.posix_spawn_file_actions_addopen(a,0,b'f',flags,0)==0
+    argv=(ctypes.c_char_p*2)(program,None); envp=(ctypes.c_char_p*1)(None)
+    rc=libc.posix_spawn(ctypes.byref(pid),program,a,None,argv,envp)
+    libc.posix_spawn_file_actions_destroy(a)
+    if not rc: assert os.waitpid(pid.value,0)[1]==0
+    return rc
+assert spawn(os.O_RDONLY,b'/bin/cat')==0
+assert spawn(os.O_WRONLY|os.O_NONBLOCK,b'/bin/true')==errno.ENXIO
+assert spawn(os.O_RDONLY|os.O_NONBLOCK,b'/bin/cat')==0
+assert spawn(os.O_RDWR,b'/bin/true')==0`;
+    const startReader = () =>
+      kernel.run(['python3', '-c', src], {
+        ...opts,
+        onStarted: (pid) => {
+          parent = pid;
+        },
+      });
+    const reader = startReader();
+    assert.equal(await Promise.race([waiting.promise.then(() => 'waiting'), reader]), 'waiting');
+    assert.deepEqual(await kernel.run(['mv', 'd/f', 'd/original'], opts), ok);
+    assert.deepEqual(await kernel.run(['mkfifo', 'd/f'], opts), ok);
+    const noReader = `import errno,os
+try: os.open('d/f',os.O_WRONLY|os.O_NONBLOCK)
+except OSError as e: assert e.errno==errno.ENXIO,e
+else: raise AssertionError('unexpected reader at d/f')`;
+    const write = `${noReader}
+w=os.open('d/original',os.O_WRONLY|os.O_NONBLOCK); os.write(w,b'original\\n'); os.close(w)`;
+    assert.deepEqual(await kernel.run(['python3', '-c', write], opts), ok);
+    assert.deepEqual(await reader, { ...ok, stdout: 'original\n' });
+    waiting = Promise.withResolvers();
+    const killed = startReader();
+    assert.equal(await Promise.race([waiting.promise.then(() => 'waiting'), killed]), 'waiting');
+    assert.deepEqual(
+      await kernel.run(['python3', '-c', `import os; os.kill(${parent},9)`], opts),
+      ok
+    );
+    assert.equal((await killed).status, 137);
+    assert.deepEqual(await kernel.run(['python3', '-c', noReader], opts), ok);
+  });
+}
+
 test('a relative open file action follows the held directory when it is renamed before open (#2356)', {
   timeout: 90000,
 }, async (t) => {
