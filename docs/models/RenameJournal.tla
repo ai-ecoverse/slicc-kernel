@@ -17,11 +17,17 @@
                    createWritable, write, close at "new", which replaces its bytes in one step.
                    A failure is undone by privateCopy's catch: a "new" it created is removed
                    (RUndo), then retireIntent() (RDrop)
-     RCommit       commitPrivateCopy(): meta.get of both rows, then meta.move, which leaves at "old"
-                   a vacated mark with a new inode and the copy's manifest (copyCommit: the stamp of
-                   the source as copyBytes read it)
-     RRelease      releaseSource(): the in-memory reservation of "old" (syncSourceReservation), then
-                   the intent becomes cleanup-only (sourceCleanup = the mark's inode)
+     RCommit       meta.move, which leaves at "old" a vacated mark with a new inode and the copy's
+                   manifest (copyCommit: the stamp of the source as copyBytes read it). The rename's
+                   commitPrivateFile() always moves (FixOwnMove); a move that throws may have
+                   landed, and ownCommit() rereads both rows and goes on only for this attempt's
+                   mark and destination inode (FixLiveCommit), else the error returns. The
+                   replay's commitPrivateCopy() reads both rows first and moves unless that was done
+     RRelease      releaseSource(), for the rename the same steps in commitPrivateFile(): the
+                   in-memory reservation of "old" (syncSourceReservation), then the intent becomes
+                   cleanup-only (sourceCleanup = the mark's inode). If that write throws after it
+                   landed, the rename rereads the record (ownCleanup) and goes on (FixLiveCommit);
+                   a refused write, or one it cannot read back, returns the error (Leftover)
      Cl*           cleanSource(), slot c: the per-intent lock (ClLock: localCleanup, and a Web Lock
                    where there is one), the record and the mark (ClCheck), removeReserved() ->
                    removeOne() opens the source and compares it with the manifest (ClProbe),
@@ -50,6 +56,10 @@
                     holds what the calls that returned say: a write that returned is there, and a
                     rename that returned moved the file; one that failed or was cut short by a stop
                     may have moved it or not, but nothing written since is undone
+     OwnLiveCommit  a rename does not fail once its own move and cleanup-only write have both
+                    landed where it can read them back
+     NoFalseSuccess a rename that returns success issued the move that committed it, not another
+                    rename's marker
      NoLiveRemoval  cleanup removes only the copy's source, with the bytes the manifest recorded
      NoLegacy       the replay of these records never takes the legacy path (oldCopy)
 
@@ -67,6 +77,14 @@
      FixSerialize    cleanups of one intent run one at a time: localCleanup in a realm, the Web Lock
                      across tabs (#2253, ce7e157b); without it a nudged replay's cleanup and a
                      conflicting call's retry of it overlap
+     FixLiveCommit   a file rename whose move or cleanup-only write landed but threw reads it back
+                     and goes on (#2424): by the vacated generation, intent, destination path and
+                     inode, or by the record's sourceCleanup. Without it (main) the rename reports
+                     the error after it moved the file, and breaks OwnLiveCommit
+     FixOwnMove      the live file rename issues its own move and never takes commitPrivateCopy's
+                     shortcut (#2424). Without it (main), with Foreign, a marker left by another
+                     rename passes for this one's commit: the rename returns without moving, and
+                     breaks NoFalseSuccess
    Assumptions, each a constant:
      PathBound       identity is by path, as Chrome's getUniqueId(), isSameEntry() and remove() are:
                      an entry recreated at the name passes the id checks, and remove() removes what is
@@ -78,29 +96,41 @@
                      RenameJournal.cfg has it FALSE. RenameJournalBrokenLeftover.cfg is main with it:
                      nothing reserves "new" (nor "old", once a call drops the reservation), a write
                      there returns, and the next replay copies the source over the destination,
-                     undoing what was written since. Open: recovery of uncommitted copies is being
-                     redone in #2322. RenameJournalLeftover.cfg holds with it: cleanup still removes
-                     nothing live, and RenameJournalBrokenStamp.cfg needs it to break
+                     undoing what was written since, or rolls the failed rename forward over the
+                     target. A move or cleanup-only write that landed but cannot be read back, and a
+                     refused cleanup-only write, are such failures too. Open in #2424.
+                     RenameJournalLeftover.cfg holds with it: cleanup still removes nothing live,
+                     and no rename returns success for a move it did not issue.
+                     RenameJournalBrokenStamp.cfg needs it to break
+     Foreign         at the start "old" holds a vacated marker of another rename, with the file's
+                     stamp, and the row at "new" carries its inode. Only without stops
+                     (RenameJournalForeign.cfg): what a replay does with a foreign marker is not
+                     modelled
 
    Not modelled: directories, the coordinated copy of a root with peers and its handshake, the
    staged swap over an empty directory, legacy records (oldCopy, recoverLegacyTree), the drain's
-   500 ms timeout (EBUSY, no effect), the replay's backoff, and edits of the same size within one
+   500 ms timeout (EBUSY, no effect), the replay's backoff, a failed restamp() after the commit
+   (its error returns, as before: the rename may have moved the file), and edits of the same size within one
    clock tick (the stamp tells every write apart here). Every kernel on the root runs this
    protocol: a pass says nothing about an older kernel, or any other writer, on the same root. A
    private root has one kernel at a time; the calls of a boot that stopped do not run on.
 
    Bounds: one rename, MaxOps calls by name, one write session, MaxCrashes stops, a file at "new"
-   or none. RenameJournal.cfg: MaxOps = 4, MaxCrashes = 3 (2.1 M states, 8 s on one core);
-   RenameJournalLeftover.cfg: 3 and 2. Each Broken configuration has the fewest that break it.
-   MaxOps = 6 with MaxCrashes = 4 holds too (21 M states, 3 GB, half a minute on 4 cores), and the
-   Leftover configuration at 5 and 3: run those by hand after changing the model. No symmetry: the
-   names and the cleanup slots play different parts.
+   or none. RenameJournal.cfg: MaxOps = 4, MaxCrashes = 3 (3.2 M states, 12 s on one core);
+   RenameJournalLeftover.cfg: 3 and 2; RenameJournalForeign.cfg: 4 and 0. Each Broken
+   configuration has the fewest that break it. MaxOps = 6 with MaxCrashes = 4 holds too (34 M
+   states, 3.5 GB, two minutes on one core), the Leftover configuration at 5 and 3 (24 M states,
+   2.2 GB, 86 s) and the Foreign one at 6 (0.8 M states): run those by hand after changing the
+   model. No symmetry: the names and the cleanup slots play different parts.
 
    Code (compared with this model; `npm run models -- --stamp RenameJournal` after comparing again):
      src/fs/opfs.ts OpfsFs.privateOp d5741eaf
      src/fs/opfs.ts OpfsFs.usePrivateCopy 8736f574
      src/fs/opfs.ts OpfsFs.moveTo d4735f14
-     src/fs/opfs.ts OpfsFs.privateCopy 3b03b3ba
+     src/fs/opfs.ts OpfsFs.privateCopy eb9d9e77
+     src/fs/opfs.ts OpfsFs.commitPrivateFile 492ad851
+     src/fs/opfs.ts OpfsFs.ownCommit 0774ed9d
+     src/fs/opfs.ts OpfsFs.ownCleanup 261d07ef
      src/fs/opfs.ts OpfsFs.commitPrivateCopy ba1b1ff2
      src/fs/opfs.ts OpfsFs.retireIntent 09e36c82
      src/fs/opfs.ts OpfsFs.releaseSource 91d5bae7
@@ -132,8 +162,10 @@
 *)
 EXTENDS Naturals, FiniteSets, TLC
 
-CONSTANTS MaxOps, MaxCrashes, FixDrain, FixCleanupPhase, FixStamp, FixSerialize, PathBound,
-          Leftover
+CONSTANTS MaxOps, MaxCrashes, FixDrain, FixCleanupPhase, FixStamp, FixSerialize, FixLiveCommit,
+          FixOwnMove, PathBound, Leftover, Foreign
+
+ASSUME Foreign => MaxCrashes = 0
 
 Names == {"old", "new"}
 Slots == {1, 2}
@@ -143,6 +175,7 @@ Root == 1
 None == [o |-> 0, d |-> 0]
 NoRec == [ph |-> "none", id |-> 0, retry |-> FALSE]
 Free == [pc |-> "free", id |-> 0, st |-> None, chk |-> 0, by |-> "none"]
+Ghost == 1000
 
 VARIABLES
   alive,      \* the kernel runs
@@ -181,10 +214,12 @@ Init ==
   /\ \E target \in BOOLEAN :
        /\ phys = [old |-> [o |-> 1, d |-> A], new |-> IF target THEN [o |-> 2, d |-> B] ELSE None]
        /\ specs = {[m |-> [old |-> A, new |-> IF target THEN B ELSE 0], f |-> "old", ren |-> FALSE]}
-  /\ mark = [vac |-> FALSE, ino |-> Root, st |-> None]
-  /\ newRow = FALSE
+  /\ mark = IF Foreign THEN [vac |-> TRUE, ino |-> Ghost, st |-> [o |-> 1, d |-> A]]
+            ELSE [vac |-> FALSE, ino |-> Root, st |-> None]
+  /\ newRow = Foreign
   /\ rec = NoRec /\ rsv = FALSE /\ gate = FALSE
-  /\ r = [pc |-> "idle", mode |-> "rename", snap |-> None, tgt |-> FALSE, id |-> 0, slot |-> 0]
+  /\ r = [pc |-> "idle", mode |-> "rename", snap |-> None, tgt |-> FALSE, id |-> 0, slot |-> 0,
+          lost |-> FALSE, won |-> FALSE, moved |-> FALSE]
   /\ cl = [c \in Slots |-> Free] /\ lockH = 0
   /\ u = [pc |-> "idle", n |-> "old", k |-> "write"]
   /\ wr = [pc |-> "idle", o |-> 0]
@@ -206,7 +241,7 @@ Fail(ok, keep) ==
           /\ UNCHANGED gate
 
 Done ==
-  /\ r' = [r EXCEPT !.pc = "done"] /\ gate' = FALSE
+  /\ r' = [r EXCEPT !.pc = "done", !.won = (r.won \/ Rename)] /\ gate' = FALSE
   /\ booting' = IF Rename THEN booting ELSE FALSE
   /\ specs' = IF Rename THEN {s \in specs : s.ren} ELSE specs
 
@@ -279,18 +314,32 @@ RDrop ==
   /\ UNCHANGED <<alive, crashes, phys, mark, newRow, rsv, cl, lockH, u, wr, ops, renamed, nextO,
                  specs, removedLive>>
 
-\* commitPrivateCopy(): meta.get([from, to]), then meta.move unless that was done
+\* the move: the replay's commitPrivateCopy() skips it when both rows show it done, the rename's
+\* commitPrivateFile() never does (FixOwnMove). A move that throws may have landed: the rename
+\* rereads it (ownCommit) and goes on (FixLiveCommit), or returns the error; a reread that fails
+\* returns it too (Leftover). lost: the rename failed though the move it can read back landed
+Shortcut == mark.vac /\ newRow /\ ~(Rename /\ FixOwnMove)
 RCommit ==
   /\ alive /\ r.pc = "commit"
-  /\ \/ /\ IF mark.vac /\ newRow
-           THEN UNCHANGED <<mark, newRow, nextO>> /\ r' = [r EXCEPT !.id = mark.ino,
-                  !.pc = IF FixCleanupPhase THEN "release" ELSE "premove"]
-           ELSE /\ mark' = [vac |-> TRUE, ino |-> nextO,
-                            st |-> IF FixCleanupPhase THEN r.snap ELSE None]
-                /\ newRow' = TRUE /\ nextO' = nextO + 1
-                /\ r' = [r EXCEPT !.id = nextO, !.pc = IF FixCleanupPhase THEN "release" ELSE "premove"]
-        /\ UNCHANGED <<gate, booting, rsv, rec>>
-     \/ Fail(Leftover, FALSE) /\ UNCHANGED <<mark, newRow, nextO>>
+  /\ LET landed == [vac |-> TRUE, ino |-> nextO, st |-> IF FixCleanupPhase THEN r.snap ELSE None]
+         after == IF FixCleanupPhase THEN "release" ELSE "premove"
+     IN \/ /\ Shortcut
+           /\ r' = [r EXCEPT !.id = mark.ino, !.pc = after]
+           /\ UNCHANGED <<mark, newRow, nextO, gate, booting, rsv, rec>>
+        \/ /\ ~Shortcut
+           /\ mark' = landed /\ newRow' = TRUE /\ nextO' = nextO + 1
+           /\ r' = [r EXCEPT !.id = nextO, !.pc = after, !.moved = (r.moved \/ Rename)]
+           /\ UNCHANGED <<gate, booting, rsv, rec>>
+        \/ Fail(Leftover, FALSE) /\ UNCHANGED <<mark, newRow, nextO>>
+        \/ /\ Rename /\ FixCleanupPhase /\ ~Shortcut
+           /\ mark' = landed /\ newRow' = TRUE /\ nextO' = nextO + 1
+           /\ UNCHANGED <<booting, rsv, rec>>
+           /\ \/ /\ FixLiveCommit /\ UNCHANGED gate
+                 /\ r' = [r EXCEPT !.id = nextO, !.pc = "release", !.moved = TRUE]
+              \/ /\ ~FixLiveCommit /\ gate' = FALSE
+                 /\ r' = [r EXCEPT !.pc = "done", !.lost = TRUE, !.moved = TRUE]
+              \/ /\ Leftover /\ gate' = FALSE
+                 /\ r' = [r EXCEPT !.pc = "done", !.moved = TRUE]
   /\ UNCHANGED <<alive, crashes, phys, cl, lockH, u, wr, ops, renamed, specs, removedLive>>
 
 \* before FixCleanupPhase: commitPrivateCopy's removePhysical(from, true), then the intent goes
@@ -311,7 +360,9 @@ Spawn(id, by) ==
   /\ cl' = [cl EXCEPT ![FreeSlot] = [pc |-> "lock", id |-> id, st |-> None, chk |-> 0, by |-> by]]
   /\ rsv' = TRUE
 
-\* releaseSource(): the reservation, the cleanup-only intent, then cleanSource()
+\* releaseSource(): the reservation, the cleanup-only intent, then cleanSource(). The rename's
+\* cleanup-only write may land and throw: it rereads the record (ownCleanup) and goes on
+\* (FixLiveCommit), or returns the error; a reread that fails returns it too (Leftover)
 RRelease ==
   /\ alive /\ r.pc = "release" /\ HasFree
   /\ \/ /\ rec' = [ph |-> "clean", id |-> r.id, retry |-> FALSE]
@@ -319,6 +370,16 @@ RRelease ==
         /\ r' = [r EXCEPT !.pc = "cleaning", !.slot = FreeSlot]
         /\ UNCHANGED <<gate, booting>>
      \/ Fail(~Rename \/ Leftover, TRUE) /\ cl' = cl
+     \/ /\ Rename /\ rec' = [ph |-> "clean", id |-> r.id, retry |-> FALSE]
+        /\ \/ /\ FixLiveCommit /\ Spawn(r.id, "rename")
+              /\ r' = [r EXCEPT !.pc = "cleaning", !.slot = FreeSlot]
+              /\ UNCHANGED <<gate, booting>>
+           \/ /\ ~FixLiveCommit /\ cl' = cl /\ rsv' = TRUE
+              /\ r' = [r EXCEPT !.pc = "done", !.lost = TRUE] /\ gate' = FALSE
+              /\ UNCHANGED booting
+           \/ /\ Leftover /\ cl' = cl /\ rsv' = TRUE
+              /\ r' = [r EXCEPT !.pc = "done"] /\ gate' = FALSE
+              /\ UNCHANGED booting
   /\ UNCHANGED <<alive, crashes, phys, mark, newRow, lockH, u, wr, ops, renamed, nextO, specs,
                  removedLive>>
 
@@ -542,6 +603,7 @@ TypeOK ==
   /\ rec.ph \in {"none", "copy", "clean"}
   /\ u.pc \in {"idle", "busy", "call"}
   /\ lockH \in {0} \cup Slots
+  /\ {r.lost, r.won, r.moved} \subseteq BOOLEAN
 
 Settled ==
   /\ alive /\ ~booting /\ Idle /\ ~Busy /\ rec = NoRec /\ ~rsv
@@ -552,4 +614,8 @@ Agree == Settled => [n \in Names |-> phys[n].d] \in {s.m : s \in specs}
 NoLiveRemoval == ~removedLive
 
 NoLegacy == r.pc # "legacy"
+
+OwnLiveCommit == ~r.lost
+
+NoFalseSuccess == r.won => r.moved
 ====
