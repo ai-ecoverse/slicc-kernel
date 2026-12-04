@@ -451,37 +451,72 @@ function frozen(bytes: Uint8Array): SyncFsFileIo {
   };
 }
 
-export function physicalProc(
-  fs: Pick<SyncFsPosixBridge, 'stat' | 'changes'>,
+export type Top = 'proc' | 'sys';
+
+export function physicalTops(
+  fs: Pick<SyncFsPosixBridge, 'stat' | 'tops' | 'changes'>,
   now: () => number = () => performance.now()
-): () => boolean {
+): (top: Top) => boolean {
   const view = fs.changes;
-  let seen: { gen: number; physical: boolean; at: number } | undefined;
-  return () => {
-    if (seen && view && (!view.foreign() || now() - seen.at < SHARED_TTL_MS)) {
-      const proc = view.changedSince(seen.gen, '/proc');
-      if (!proc.changed && !view.changedSince(seen.gen, '/').changed) {
-        seen.gen = proc.now;
-        return seen.physical;
-      }
-    }
+  let seen: { gen: number; names: ReadonlySet<string>; at: number } | undefined;
+  const fresh = (): ReadonlySet<string> | undefined => {
+    const last = seen;
+    if (!last || !view || (view.foreign() && now() - last.at >= SHARED_TTL_MS)) return undefined;
+    const root = view.changedSince(last.gen, '/');
+    const moved = TOPS.some((top) => view.changedSince(last.gen, `/${top}`).changed);
+    if (root.changed || moved) return undefined;
+    last.gen = root.now;
+    return last.names;
+  };
+  return (top) => {
+    const known = fresh();
+    if (known) return known.has(top);
     const gen = view?.now();
     const at = now();
-    let physical: boolean;
-    try {
-      fs.stat('/proc');
-      physical = true;
-    } catch (err) {
-      const code = (err as { code?: string }).code;
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        seen = undefined;
-        return false;
-      }
-      physical = false;
-    }
-    seen = gen === undefined ? undefined : { gen, physical, at };
-    return physical;
+    const found = topsOf(fs);
+    const names = new Set(TOPS.filter((_, i) => found[i] === 'ok'));
+    const settled = found.every((code) => code === 'ok' || ABSENT.has(code));
+    seen = gen === undefined || !settled ? undefined : { gen, names, at };
+    return names.has(top);
   };
+}
+
+const TOPS: readonly Top[] = ['proc', 'sys'];
+const ABSENT: ReadonlySet<string> = new Set(['ENOENT', 'ENOTDIR']);
+
+function topsOf(fs: Pick<SyncFsPosixBridge, 'stat' | 'tops'>): string[] {
+  if (fs.tops) {
+    let found: string[] | undefined;
+    try {
+      found = fs.tops();
+    } catch (err) {
+      return TOPS.map(() => codeOf(err));
+    }
+    if (found) return found;
+  }
+  const found: string[] = [];
+  for (const top of TOPS) {
+    try {
+      fs.stat(`/${top}`);
+      found.push('ok');
+    } catch (err) {
+      found.push(codeOf(err));
+    }
+  }
+  return found;
+}
+
+function codeOf(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === 'string' ? code : 'EIO';
+}
+
+export function physicalTop(
+  fs: Pick<SyncFsPosixBridge, 'stat' | 'tops' | 'changes'>,
+  top: Top
+): () => boolean {
+  const tops = physicalTops(fs);
+  return () => tops(top);
 }
 
 export function directMiss(err: unknown, path: string): boolean {
@@ -605,11 +640,12 @@ function linkReaders(
 export function procfsBridge<T extends SyncFsPosixBridge>(
   fs: T,
   tree: ProcTree,
-  state = { snapshots: new Map<number, Uint8Array>(), last: 0, shadowing: physicalProc(fs) },
+  state = { snapshots: new Map<number, Uint8Array>(), last: 0, tops: physicalTops(fs) },
   walk?: RootWalk
 ): T {
   const toProc = (path: string, follow: boolean) => procPath(fs, path, follow);
-  const { shadowing } = state;
+  const { tops } = state;
+  const shadowing = () => tops('proc');
   const via = routing(fs, tree, toProc, shadowing, walk);
   const readOnly = guard(toProc, shadowing);
   const { snapshots } = state;
@@ -740,6 +776,7 @@ export function procfsBridge<T extends SyncFsPosixBridge>(
       return via(p, snapshot, () => fs.hold?.(p, held, open, undefined, want, seen) ?? late(p));
     },
     kept: (handle: number) => snapshots.has(handle) || fs.kept?.(handle) === true,
+    physicalTop: tops,
     escape: (p: string) => (inProc(p) ? current(fs, tree, p, walk) : undefined),
     pinned: (handle: number) => {
       const bytes = snapshots.get(handle);
