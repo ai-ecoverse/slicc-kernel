@@ -3,7 +3,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createNodeKernel, memoryRoot } from '../../dist/node.js';
+import { attachKernel, createNodeKernel, memoryRoot } from '../../dist/node.js';
 import { setTestSyscallHook } from '../../dist/testing.js';
 import { MemoryMeta } from '../../src/fs/meta.ts';
 
@@ -30,6 +30,29 @@ async function booted(t) {
     kernel.run(['bash', '-c', `export PATH=/usr/bin:/bin; ${env}${script}`], { cwd: '/' });
   return { sh, kernel };
 }
+
+async function removedInOneCall(kernel, argv) {
+  const cone = await attachKernel(await kernel.connect({ user: 'cone' }));
+  let out = '';
+  const ready = Promise.withResolvers();
+  const ran = kernel.run(argv, {
+    cwd: '/tmp',
+    user: 'cone',
+    onStdout: (text) => {
+      out += text;
+      if (out.includes('ready\n')) ready.resolve();
+    },
+  });
+  await Promise.race([ready.promise, ran]);
+  await cone.fs.rm('/tmp/g/p');
+  await cone.fs.mkdir('/tmp/g/p/d/e');
+  await cone.fs.rename('/tmp/g', '/tmp/moved');
+  await cone.fs.mkdir('/tmp/g/p/d/e');
+  await cone.fs.writeFile('/tmp/go', '');
+  return ran;
+}
+
+const WAIT_GO = 'n=0; until [ -e /tmp/go ] || [ $n -ge 2400 ]; do sleep 0.05; n=$((n+1)); done';
 
 const py = (lines) =>
   `python3 -c "$(echo ${Buffer.from(['import os, sys', ...lines].join('\n')).toString('base64')} | base64 -d)"`;
@@ -551,6 +574,35 @@ for (const [emscripten, blocking] of [
       assert.doesNotMatch(r.stderr, /cannot chdir to/);
     }
   );
+
+  test(
+    `physical cd from inside a tree removed in one call enters each removed directory, then the moved live parent (${emscripten}, ${blocking}, #2147)`,
+    options,
+    async (t) => {
+      const kernel = await createNodeKernel({ emscripten, blocking, users: 'enforce' });
+      t.after(() => kernel.terminate());
+      for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+      await kernel.users.add({ name: 'cone' });
+      const r = await removedInOneCall(kernel, [
+        'bash',
+        '-c',
+        [
+          'mkdir -p /tmp/g/p/d/e && cd /tmp/g/p/d/e',
+          'echo ready',
+          WAIT_GO,
+          '/bin/pwd -P; echo "pwd=$?"',
+          '(cd -P .. && echo *; /bin/pwd -P; echo "pwd=$?")',
+          'cd -P .. && cd -P .. && echo *',
+          'cd -P .. && /bin/pwd -P',
+        ].join('\n'),
+      ]);
+      assert.deepEqual(
+        [r.status, r.stdout],
+        [0, 'ready\npwd=1\n*\npwd=1\n*\n/tmp/moved\n'],
+        r.stderr
+      );
+    }
+  );
 }
 
 for (const blocking of ['sync', 'async']) {
@@ -622,6 +674,46 @@ for (const blocking of ['sync', 'async']) {
       assert.deepEqual(r, { status: 0, stdout: '/tmp/real\n', stderr: '' });
     });
   }
+
+  test(`WASIX chdir and fchdir from inside a tree removed in one call walk up through each removed directory (${blocking}, #2147)`, {
+    ...TIMEOUT,
+    skip: blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const kernel = await createNodeKernel({ blocking, users: 'enforce' });
+    t.after(() => kernel.terminate());
+    await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    await kernel.users.add({ name: 'cone' });
+    const src = [
+      'import ctypes,os,time',
+      'libc=ctypes.CDLL(None)',
+      'chdir=libc.__wasi_chdir',
+      'chdir.argtypes=[ctypes.c_char_p,ctypes.c_size_t]',
+      'def cd(path):',
+      ' rc=chdir(path,len(path))',
+      ' assert rc==0, (path,rc)',
+      'def where():',
+      ' try: return os.getcwd()',
+      ' except FileNotFoundError: return "ENOENT"',
+      'os.makedirs("/tmp/g/p/d/e")',
+      'fd=os.open("/tmp/g/p/d",os.O_RDONLY|os.O_DIRECTORY)',
+      'cd(b"/tmp/g/p/d/e")',
+      'print("ready",flush=True)',
+      'n=0',
+      'while not os.path.exists("/tmp/go") and n<2400:',
+      ' time.sleep(0.05); n+=1',
+      'seen=[where()]',
+      'for _ in range(3): cd(b".."); seen.append(where())',
+      'cd(f"/proc/self/fd/{fd}".encode()); os.close(fd); seen.append(where())',
+      'for _ in range(2): cd(b".."); seen.append(where())',
+      'print(*seen)',
+    ].join('\n');
+    const r = await removedInOneCall(kernel, ['python3', '-c', src]);
+    assert.deepEqual(
+      [r.status, r.stdout],
+      [0, 'ready\nENOENT ENOENT ENOENT /tmp/moved ENOENT ENOENT /tmp/moved\n'],
+      r.stderr
+    );
+  });
 }
 
 const SHELL = (replace) =>
