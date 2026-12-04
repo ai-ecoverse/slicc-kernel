@@ -1,4 +1,5 @@
 import type { FileRef } from '../../kernel/fd-table.ts';
+import { TLS_HANDSHAKES_MAX } from '../../kernel/net/tls-admission.ts';
 import type { TlsListening } from '../../kernel/net/tls-server.ts';
 import { E } from '../wasi/wasi-abi.ts';
 import { JsCallError, type JsKernel } from './js-kernel.ts';
@@ -488,8 +489,6 @@ async function serveOn(
   return handles.bind(Object.assign(Object.create(conn), { tls: servedOf(wire) }), ref);
 }
 
-export const HANDSHAKES_MAX = 64;
-
 function discard(conn: JsConnection): Promise<void> {
   return conn.close().catch(() => undefined);
 }
@@ -691,7 +690,7 @@ function listeners(ops: ListenerOps) {
     if (!mode) return listenerOf(ops, ref, at);
     let pool = pools.get(ref.fileId);
     if (!pool) {
-      pool = new ListenerAccepts(Math.min(mode.backlog, HANDSHAKES_MAX));
+      pool = new ListenerAccepts(Math.min(mode.backlog, TLS_HANDSHAKES_MAX));
       pools.set(ref.fileId, pool);
     }
     const shared = pool;

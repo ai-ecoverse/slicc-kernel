@@ -318,9 +318,12 @@ export async function socketSyscall(
       return ok(await sendRights(fds, req, proc.blocking()));
     case 'sock-recvmsg':
       return { ok: true, kind: 'bytes', bytes: await receiveRights(fds, req, proc.blocking()) };
-    case 'sock-validate-accept':
-      if (!(fds.referenced(req.listener) instanceof KernelSocket)) throw new KernelError('EBADF');
-      return ok(fds.referenced(req.socket) instanceof KernelSocket);
+    case 'sock-validate-accept': {
+      const listener = fds.referenced(req.listener);
+      if (!(listener instanceof KernelSocket)) throw new KernelError('EBADF');
+      const socket = fds.referenced(req.socket);
+      return ok(socket instanceof KernelSocket && socket.deliver(listener));
+    }
     case 'sock-describe':
       return describeSocket(fds, req);
     case 'sock-name': {
@@ -485,7 +488,10 @@ async function accept(
   const waits = !nonblock && Boolean(listener.serving) === secures && !pollFile(listener).readable;
   const socket = await listener.accept(waits ? proc.blocking() : undefined, nonblock, secures);
   try {
+    if (secures && proc.fds.get(ref.fd, ref.fileId).file !== listener)
+      throw new KernelError('EBADF');
     const fd = proc.fds.install(new OpenFile(socket), 3);
+    if (secures) socket.trackAdmission((removed) => proc.fds.onRemove(fd, removed));
     return { ...(ref.fileId === undefined ? { fd } : fileRef(fd, socket)), peer: socket.peer };
   } catch (err) {
     socket.close();
