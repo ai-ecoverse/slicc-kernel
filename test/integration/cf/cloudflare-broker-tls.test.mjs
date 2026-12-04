@@ -20,9 +20,7 @@ const bytes = await readFile(
   )
 );
 
-test('broker TLS requires the paired leaf, its server name, TLS 1.3 and lease ALPN', {
-  timeout: 20000,
-}, async (t) => {
+async function identity(t, name) {
   const d = await mkdtemp(join(tmpdir(), 'lease-cert-'));
   t.after(() => rm(d, { recursive: true, force: true }));
   execFileSync(
@@ -40,9 +38,9 @@ test('broker TLS requires the paired leaf, its server name, TLS 1.3 and lease AL
       '-out',
       join(d, 'cert'),
       '-subj',
-      '/CN=broker.slicc.invalid',
+      `/CN=${name}`,
       '-addext',
-      'subjectAltName=DNS:broker.slicc.invalid',
+      `subjectAltName=DNS:${name}`,
     ],
     { stdio: 'ignore' }
   );
@@ -50,17 +48,33 @@ test('broker TLS requires the paired leaf, its server name, TLS 1.3 and lease AL
     cert = await readFile(join(d, 'cert'));
   const der = new X509Certificate(cert).raw,
     pin = createHash('sha256').update(der).digest('hex');
-  await assert.rejects(connectLeaseBroker(null, load, der, 'bad'), /invalid broker pin/);
-  await assert.rejects(connectLeaseBroker(null, load, der, '0'.repeat(64)), /certificate mismatch/);
-  for (const [protocol, names, allowed] of [
-    ['TLSv1.3', [alpn], true],
-    ['TLSv1.2', [alpn], false],
-    ['TLSv1.3', [], false],
+  return { key, cert, der, pin };
+}
+
+test('broker TLS requires the paired leaf, its server name, TLS 1.3 and lease ALPN', {
+  timeout: 20000,
+}, async (t) => {
+  const broker = await identity(t, 'broker.slicc.invalid');
+  const wrongName = await identity(t, 'other.slicc.invalid');
+  await assert.rejects(connectLeaseBroker(null, load, broker.der, 'bad'), /invalid broker pin/);
+  await assert.rejects(
+    connectLeaseBroker(null, load, broker.der, '0'.repeat(64)),
+    /certificate mismatch/
+  );
+  const wrongProtocol = /unexpected lease TLS peer or protocol/;
+  for (const [{ key, cert, der, pin }, protocol, names, expectedError] of [
+    [broker, 'TLSv1.3', [alpn], null],
+    [wrongName, 'TLSv1.3', [alpn], { code: 'EPROTO', detail: /^ERR_TLS_CERT_ALTNAME_INVALID:/ }],
+    [broker, 'TLSv1.2', [alpn], wrongProtocol],
+    [broker, 'TLSv1.3', [], wrongProtocol],
   ]) {
-    const server = createServer({ key, cert, maxVersion: protocol, ALPNProtocols: names }, (s) => {
-      s.on('error', () => {});
-      s.write('OK');
-    });
+    const server = createServer(
+      { key, cert, minVersion: protocol, maxVersion: protocol, ALPNProtocols: names },
+      (s) => {
+        s.on('error', () => {});
+        s.write('OK');
+      }
+    );
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const sock = connect(server.address().port, '127.0.0.1');
@@ -84,18 +98,14 @@ test('broker TLS requires the paired leaf, its server name, TLS 1.3 and lease AL
       },
     };
     try {
-      if (allowed) {
+      if (!expectedError) {
         const conn = await connectLeaseBroker(raw, load, der, pin);
         assert.equal(new TextDecoder().decode(await conn.read()), 'OK');
         conn.close();
-      } else
-        await assert.rejects(
-          connectLeaseBroker(raw, load, der, pin),
-          /unexpected lease TLS peer or protocol/
-        );
+      } else await assert.rejects(connectLeaseBroker(raw, load, der, pin), expectedError);
     } finally {
       sock.destroy();
-      server.close();
+      await new Promise((resolve) => server.close(resolve));
     }
   }
 });
