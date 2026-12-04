@@ -3,6 +3,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import wabtInit from 'wabt';
 import { createNodeKernel } from '../../dist/node.js';
 
 test('a sealed guest writing a token across stdout and its reopened pipe emits only the placeholder', async (t) => {
@@ -478,7 +479,243 @@ for (const [name, options] of [
     ]);
     assert.equal(run.status, 0);
   });
+
+  test(`a write-mode reopen of a directory through /proc/self/fd or /dev/fd in ${name} mode is EISDIR and installs nothing (#2495)`, {
+    timeout: 60000,
+    skip: !!options.blocking && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce', ...options });
+    t.after(() => kernel.terminate());
+    await installReopen(kernel);
+    await kernel.users.add({ name: 'cone' });
+    const run = await kernel.run(['fdreopen', 'directory'], { user: 'cone', cwd: '/home/cone' });
+    assert.equal(run.stderr, '');
+    assert.deepEqual(run.stdout.trimEnd().split('\n'), [
+      'directory write refused',
+      'precedence kept',
+      'controls ok',
+      'source intact',
+      'capacity intact',
+      'namespace intact',
+    ]);
+    assert.equal(run.status, 0);
+    assert.equal((await kernel.readFile('/home/cone/dd/keep')).length, 0);
+    await assert.rejects(kernel.readFile('/home/cone/dd'), { code: 'EISDIR' });
+  });
 }
+
+const directoryAlias = `import errno, fcntl, os
+os.mkdir('dd', 0o700)
+os.close(os.open('dd/keep', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+f = os.open('plain', os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+d = os.open('dd', os.O_RDONLY | os.O_DIRECTORY)
+before, fl, inherit = os.fstat(d), fcntl.fcntl(d, fcntl.F_GETFL), os.get_inheritable(d)
+spare = os.dup(d)
+os.close(spare)
+names = sorted(os.listdir('.'))
+def refused(path, mode, code):
+    try: os.close(os.open(path, mode))
+    except OSError as e: assert e.errno == code, (path, mode, errno.errorcode[e.errno])
+    else: raise AssertionError(('opened', path, mode))
+def spelled(fd): return ['/proc/self/fd/%d' % fd, '/dev/fd/%d' % fd]
+for mode in (os.O_WRONLY, os.O_RDWR, os.O_RDWR | os.O_CREAT, os.O_WRONLY | os.O_TRUNC, os.O_RDONLY | os.O_TRUNC, os.O_WRONLY | os.O_APPEND, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC):
+    for path in ['dd', *spelled(d)]: refused(path, mode, errno.EISDIR)
+for path in spelled(d):
+    refused(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, errno.EEXIST)
+    refused(path, os.O_RDWR | os.O_NOFOLLOW, errno.ELOOP)
+for path in spelled(spare):
+    for mode in (os.O_RDONLY, os.O_RDWR, os.O_WRONLY | os.O_TRUNC): refused(path, mode, errno.ENOENT)
+for path in spelled(d):
+    for mode in (os.O_RDONLY, os.O_RDONLY | os.O_DIRECTORY):
+        r = os.open(path, mode)
+        assert os.path.samestat(os.fstat(r), before)
+        os.close(os.open('keep', os.O_RDONLY, dir_fd=r))
+        os.close(r)
+for path in spelled(f):
+    for mode in (os.O_RDONLY, os.O_WRONLY, os.O_RDWR):
+        w = os.open(path, mode)
+        assert os.path.samestat(os.fstat(w), os.fstat(f))
+        os.close(w)
+assert fcntl.fcntl(d, fcntl.F_GETFL) == fl and os.get_inheritable(d) == inherit
+assert os.path.samestat(os.fstat(d), before)
+os.close(os.open('keep', os.O_RDONLY, dir_fd=d))
+for i in range(1100): refused(spelled(d)[i % 2], os.O_RDWR, errno.EISDIR)
+assert os.dup(d) == spare
+assert sorted(os.listdir('.')) == names and os.listdir('dd') == ['keep']
+print('ok')`;
+
+test('a WASI write-mode reopen of a directory through its alias is EISDIR and installs nothing (#2495)', {
+  timeout: 60000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasix-python');
+  await kernel.users.add({ name: 'cone' });
+  const run = await kernel.run(['python3', '-c', directoryAlias], {
+    user: 'cone',
+    cwd: '/home/cone',
+  });
+  assert.deepEqual(run, { status: 0, stdout: 'ok\n', stderr: '' });
+});
+
+const RIGHTS = { read: 2n, write: 64n, readdir: 16384n, all: 0x1fffffffn };
+const OF = { creat: 1, directory: 2, excl: 4, trunc: 8 };
+const ERRNO = {
+  0: 'ok',
+  1: 'differs',
+  20: 'EEXIST',
+  31: 'EISDIR',
+  32: 'ELOOP',
+  44: 'ENOENT',
+  54: 'ENOTDIR',
+};
+const NAMES = [
+  [0, 'dd'],
+  [8, '/proc/self/fd/80'],
+  [32, '/dev/fd/80'],
+];
+const RIGHTS_ROWS = [
+  ['write rights', 0, RIGHTS.read | RIGHTS.write, 0n, 'EISDIR'],
+  ['write rights, inheriting all', 0, RIGHTS.write, RIGHTS.all, 'EISDIR'],
+  ['O_TRUNC', OF.trunc, RIGHTS.read, 0n, 'EISDIR'],
+  ['O_CREAT', OF.creat, RIGHTS.read, 0n, 'EISDIR'],
+  ['O_DIRECTORY | O_TRUNC', OF.directory | OF.trunc, RIGHTS.read, 0n, 'EISDIR'],
+  ['O_CREAT | O_EXCL', OF.creat | OF.excl, RIGHTS.read, 0n, 'EEXIST'],
+  [
+    'O_DIRECTORY, write rights',
+    OF.directory,
+    RIGHTS.read | RIGHTS.write | RIGHTS.readdir,
+    RIGHTS.all,
+    'ok',
+  ],
+  [
+    'O_DIRECTORY, read rights, inheriting all',
+    OF.directory,
+    RIGHTS.read | RIGHTS.readdir,
+    RIGHTS.all,
+    'ok',
+  ],
+  ['read rights, inheriting all', 0, RIGHTS.read | RIGHTS.readdir, RIGHTS.all, 'ok'],
+];
+
+function rightsMatrix() {
+  const str = (at, s) => `(i32.const ${at}) (i32.const ${s.length})`;
+  const tryOpen = (dirflags, [at, name], o, base, inh) =>
+    `(call $put (call $try (i32.const ${dirflags}) ${str(at, name)} (i32.const ${o}) (i64.const ${base}) (i64.const ${inh})))`;
+  const rows = RIGHTS_ROWS.flatMap(([, o, base, inh]) =>
+    NAMES.map((name) => tryOpen(1, name, o, base, inh))
+  );
+  const data = [
+    [0, 'dd'],
+    [8, '/proc/self/fd/80'],
+    [32, '/dev/fd/80'],
+    [48, 'plain'],
+    [56, '/proc/self/fd/82'],
+    [96, '/proc/self/fd/81'],
+    [120, 'dd/keep'],
+    [128, 'keep'],
+  ];
+  return `(module
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fdstat (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+    (import "wasix_32v1" "fd_dup2" (func $dup (param i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    ${data.map(([at, text]) => `(data (i32.const ${at}) "${text}")`).join(' ')}
+    (global $n (mut i32) (i32.const 0))
+    (func $check (param $err i32) (if (local.get $err) (then (call $exit (i32.add (i32.const 100) (local.get $err))))))
+    (func $put (param $v i32)
+      (i32.store8 (i32.add (i32.const 1024) (global.get $n)) (i32.add (i32.const 48) (local.get $v)))
+      (global.set $n (i32.add (global.get $n) (i32.const 1))))
+    (func $try (param $flags i32) (param $at i32) (param $len i32) (param $o i32) (param $base i64) (param $inh i64) (result i32)
+      (local $err i32)
+      (local.set $err (call $open (i32.const 3) (local.get $flags) (local.get $at) (local.get $len) (local.get $o) (local.get $base) (local.get $inh) (i32.const 0) (i32.const 200)))
+      (if (i32.eqz (local.get $err)) (then (call $check (call $close (i32.load (i32.const 200))))))
+      (local.get $err))
+    (func $held (param $at i32) (param $len i32) (param $o i32) (param $base i64) (param $fd i32)
+      (call $check (call $open (i32.const 3) (i32.const 1) (local.get $at) (local.get $len) (local.get $o) (local.get $base) (i64.const ${RIGHTS.all}) (i32.const 0) (i32.const 200)))
+      (call $check (call $dup (i32.load (i32.const 200)) (local.get $fd) (i32.const 0) (i32.const 204)))
+      (if (i32.ne (i32.load (i32.const 204)) (local.get $fd)) (then (call $exit (i32.const 70))))
+      (call $check (call $close (i32.load (i32.const 200)))))
+    (func $spare (result i32)
+      (call $check (call $open (i32.const 3) (i32.const 1) ${str(0, 'dd')} (i32.const 2) (i64.const ${RIGHTS.read | RIGHTS.readdir}) (i64.const 0) (i32.const 0) (i32.const 200)))
+      (call $check (call $close (i32.load (i32.const 200))))
+      (i32.load (i32.const 200)))
+    (func (export "_start")
+      (local $i i32) (local $fd i32) (local $same i32)
+      (call $check (call $mkdir (i32.const 3) ${str(0, 'dd')}))
+      (call $check (call $open (i32.const 3) (i32.const 0) ${str(120, 'dd/keep')} (i32.const 5) (i64.const ${RIGHTS.write}) (i64.const 0) (i32.const 0) (i32.const 200)))
+      (call $check (call $close (i32.load (i32.const 200))))
+      (call $held ${str(0, 'dd')} (i32.const 2) (i64.const ${RIGHTS.read | RIGHTS.readdir}) (i32.const 80))
+      (call $held ${str(48, 'plain')} (i32.const 5) (i64.const ${RIGHTS.read | RIGHTS.write}) (i32.const 82))
+      (call $check (call $fdstat (i32.const 80) (i32.const 300)))
+      (local.set $fd (call $spare))
+      ${rows.join('\n      ')}
+      ${tryOpen(0, NAMES[0], 0, RIGHTS.write, 0n)}
+      ${tryOpen(0, NAMES[1], 0, RIGHTS.write, 0n)}
+      ${tryOpen(0, NAMES[2], 0, RIGHTS.write, 0n)}
+      ${tryOpen(1, [96, '/proc/self/fd/81'], 0, RIGHTS.write, 0n)}
+      ${tryOpen(1, [96, '/proc/self/fd/81'], OF.directory, RIGHTS.read, 0n)}
+      ${tryOpen(1, [56, '/proc/self/fd/82'], 0, RIGHTS.read | RIGHTS.write, 0n)}
+      ${tryOpen(1, [48, 'plain'], OF.directory, RIGHTS.read | RIGHTS.write, 0n)}
+      (loop $more
+        (drop (call $try (i32.const 1) ${str(8, '/proc/self/fd/80')} (i32.const 0) (i64.const ${RIGHTS.write}) (i64.const 0)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $more (i32.lt_u (local.get $i) (i32.const 1100))))
+      (call $put (i32.ne (call $spare) (local.get $fd)))
+      (call $check (call $fdstat (i32.const 80) (i32.const 340)))
+      (local.set $i (i32.const 0))
+      (loop $cmp
+        (local.set $same (i32.or (local.get $same) (i32.ne (i32.load8_u (i32.add (i32.const 300) (local.get $i))) (i32.load8_u (i32.add (i32.const 340) (local.get $i))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $cmp (i32.lt_u (local.get $i) (i32.const 24))))
+      (call $put (local.get $same))
+      (call $put (call $open (i32.const 80) (i32.const 1) ${str(128, 'keep')} (i32.const 0) (i64.const ${RIGHTS.read}) (i64.const 0) (i32.const 0) (i32.const 200)))
+      (i32.store (i32.const 240) (i32.const 1024))
+      (i32.store (i32.const 244) (global.get $n))
+      (call $check (call $write (i32.const 1) (i32.const 240) (i32.const 1) (i32.const 248)))))`;
+}
+
+test('WASI path_open of a directory and its /proc/self/fd and /dev/fd aliases answers from the rights it asks for, alike, and refusals install nothing (#2495)', {
+  timeout: 60000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await kernel.users.add({ name: 'cone' });
+  const wabt = await wabtInit();
+  const mod = wabt.parseWat('rights.wat', rightsMatrix());
+  await kernel.writeFile(
+    '/node_modules/dirrights/package.json',
+    JSON.stringify({ slicc: { abi: 'wasi', commands: { dirrights: { wasm: 'main.wasm' } } } })
+  );
+  await kernel.writeFile('/node_modules/dirrights/main.wasm', mod.toBinary({}).buffer);
+  mod.destroy();
+  const run = await kernel.run(['dirrights'], { user: 'cone', cwd: '/home/cone' });
+  assert.equal(run.status, 0, run.stderr);
+  const got = [...run.stdout].map((c) => ERRNO[c.charCodeAt(0) - 48] ?? c.charCodeAt(0) - 48);
+  const rows = RIGHTS_ROWS.map(([label, , , , want], i) => [
+    label,
+    got.slice(i * NAMES.length, (i + 1) * NAMES.length),
+    Array(NAMES.length).fill(want),
+  ]);
+  for (const [label, outcome, want] of rows) assert.deepEqual(outcome, want, label);
+  assert.deepEqual(got.slice(RIGHTS_ROWS.length * NAMES.length), [
+    'EISDIR',
+    'ELOOP',
+    'ELOOP',
+    'ENOENT',
+    'ENOENT',
+    'ok',
+    'ENOTDIR',
+    'ok',
+    'ok',
+    'ok',
+  ]);
+  assert.equal((await kernel.readFile('/home/cone/dd/keep')).length, 0);
+});
 
 for (const emscripten of ['kernel', 'glue']) {
   test(`Emscripten ${emscripten} reopens pipes and terminals but not sockets`, {

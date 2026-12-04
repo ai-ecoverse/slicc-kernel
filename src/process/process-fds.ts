@@ -1166,6 +1166,13 @@ function reopenLive(
   }
 }
 
+function refuseDirectoryWrite(Fs: ProcessFs, stream: ProcessStream, flags: number): void {
+  if (!Fs.isDir(stream.node.mode) || !(flags & O_ACCMODE || flags & (O_CREAT | O_TRUNC))) return;
+  if (flags & O_CREAT && flags & O_EXCL) throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+  if (flags & 0o400000) throw new Fs.ErrnoError(wasiErrno('ELOOP'));
+  throw new Fs.ErrnoError(wasiErrno('EISDIR'));
+}
+
 export function useDevFd(
   Fs: ProcessFs,
   reopen?: (stream: ProcessStream, flags: number) => ProcessStream | undefined,
@@ -1210,6 +1217,7 @@ export function useDevFd(
       return copy;
     }
     if (typeof flags === 'number') {
+      refuseDirectoryWrite(Fs, stream, flags);
       const fresh = reopenLive(Fs, stream, flags, mode, open);
       if (fresh) return fresh;
     }

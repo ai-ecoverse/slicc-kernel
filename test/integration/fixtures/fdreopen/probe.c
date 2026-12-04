@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <emscripten.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -94,9 +95,106 @@ static int pathonly(void) {
     return 0;
 }
 
+static const char *const SPELLINGS[] = { "/proc/self/fd/%d", "/dev/fd/%d" };
+
+static int spelled(const char *spelling, int fd, int flags) {
+    char name[48];
+    snprintf(name, sizeof(name), spelling, fd);
+    return open(name, flags, 0600);
+}
+
+static int refuse(const char *spelling, int fd, int flags, int code) {
+    int got = spelled(spelling, fd, flags), e = errno;
+    if (got >= 0) close(got);
+    if (got == -1 && e == code) return 1;
+    fprintf(stderr, "%s %d flags 0%o: %s\n", spelling, fd, flags, got >= 0 ? "opened" : strerror(e));
+    return 0;
+}
+
+static int entries(const char *path) {
+    DIR *dir = opendir(path);
+    if (!dir) return -1;
+    int n = 0;
+    while (readdir(dir)) n++;
+    return closedir(dir) ? -1 : n;
+}
+
+static int holds(int dir, const char *name) {
+    int fd = openat(dir, name, O_RDONLY);
+    return fd >= 0 && close(fd) == 0;
+}
+
+static int directory(void) {
+    static const int writes[] = {
+        O_WRONLY, O_RDWR, O_WRONLY | O_TRUNC, O_RDONLY | O_TRUNC, O_WRONLY | O_APPEND,
+        O_RDWR | O_NONBLOCK | O_CLOEXEC, O_WRONLY | O_DIRECTORY, O_RDWR | O_DIRECTORY,
+    };
+    static const int reads[] = { O_RDONLY, O_RDONLY | O_DIRECTORY };
+    static const int paths[] = { O_PATH, O_PATH | O_RDWR, O_PATH | O_WRONLY | O_DIRECTORY };
+    static const int modes[] = { O_RDONLY, O_WRONLY, O_RDWR };
+    struct stat before, after;
+    CHECK(mkdir("dd", 0700) == 0);
+    int keep = open("dd/keep", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(keep >= 0 && close(keep) == 0);
+    int f = open("plain", O_RDWR | O_CREAT | O_EXCL, 0600);
+    int d = open("dd", O_RDONLY | O_DIRECTORY);
+    CHECK(f >= 0 && d >= 0 && fstat(d, &before) == 0);
+    int fl = fcntl(d, F_GETFL), fdfl = fcntl(d, F_GETFD), spare = dup(d);
+    CHECK(fl >= 0 && fdfl >= 0 && spare >= 0 && close(spare) == 0);
+    int opened = entries("/proc/self/fd"), names = entries(".");
+    CHECK(opened > 0 && names > 0);
+    for (unsigned i = 0; i < sizeof(writes) / sizeof(writes[0]); i++) {
+        CHECK(refuse("dd", d, writes[i], EISDIR));
+        for (int s = 0; s < 2; s++) CHECK(refuse(SPELLINGS[s], d, writes[i], EISDIR));
+    }
+    CHECK(refuse("/dev/fd/%d", d, O_RDWR | O_CREAT, EISDIR));
+    puts("directory write refused");
+    CHECK(refuse("/dev/fd/%d", d, O_RDWR | O_CREAT | O_EXCL, EEXIST));
+    for (int s = 0; s < 2; s++) {
+        CHECK(refuse(SPELLINGS[s], d, O_RDWR | O_NOFOLLOW, ELOOP));
+        CHECK(refuse(SPELLINGS[s], d, O_WRONLY | O_TRUNC | O_NOFOLLOW, ELOOP));
+        for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); i++)
+            CHECK(refuse(SPELLINGS[s], spare, modes[i], EBADF));
+        CHECK(refuse(SPELLINGS[s], spare, O_WRONLY | O_TRUNC, EBADF));
+    }
+    puts("precedence kept");
+    for (int s = 0; s < 2; s++) {
+        for (unsigned i = 0; i < sizeof(reads) / sizeof(reads[0]); i++) {
+            int r = spelled(SPELLINGS[s], d, reads[i]);
+            CHECK(r >= 0 && same(r, d) && kind(r, S_IFDIR));
+            CHECK(!(fcntl(r, F_GETFL) & (O_PATH | O_ACCMODE)) && holds(r, "keep") && close(r) == 0);
+        }
+        for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+            int p = spelled(SPELLINGS[s], d, paths[i]);
+            CHECK(p >= 0 && same(p, d) && kind(p, S_IFDIR));
+            CHECK((fcntl(p, F_GETFL) & (O_PATH | O_ACCMODE)) == O_PATH && close(p) == 0);
+        }
+        for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+            int w = spelled(SPELLINGS[s], f, modes[i]);
+            CHECK(w >= 0 && same(w, f) && kind(w, S_IFREG));
+            CHECK((fcntl(w, F_GETFL) & O_ACCMODE) == modes[i] && close(w) == 0);
+            CHECK(refuse(SPELLINGS[s], f, modes[i] | O_DIRECTORY, ENOTDIR));
+            CHECK(refuse("plain", f, modes[i] | O_DIRECTORY, ENOTDIR));
+        }
+    }
+    puts("controls ok");
+    CHECK(fcntl(d, F_GETFL) == fl && fcntl(d, F_GETFD) == fdfl && fstat(d, &after) == 0);
+    CHECK(S_ISDIR(after.st_mode) && after.st_dev == before.st_dev && after.st_ino == before.st_ino);
+    CHECK(holds(d, "keep"));
+    puts("source intact");
+    for (int i = 0; i < 1100; i++) CHECK(refuse(SPELLINGS[i & 1], d, O_RDWR, EISDIR));
+    int next = dup(d);
+    CHECK(next == spare && close(next) == 0 && entries("/proc/self/fd") == opened);
+    puts("capacity intact");
+    CHECK(entries("dd") == 3 && entries(".") == names && access("dd/keep", F_OK) == 0);
+    puts("namespace intact");
+    return close(f) || close(d);
+}
+
 int main(int argc, char **argv) {
     int p[2], fd, s;
     char byte, name[48];
+    if (argc == 2 && !strcmp(argv[1], "directory")) return directory();
     if (argc == 2 && !strcmp(argv[1], "pathonly")) return pathonly();
     if (argc == 2 && !strcmp(argv[1], "access")) {
         struct stat st;
