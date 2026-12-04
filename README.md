@@ -1940,6 +1940,16 @@ Broken configuration is the code without one fix:
 
 A new leader can also serve one ask twice, as posted and as re-sent by `reassert`, when the first copy reaches it after `lead()`. That is no bug: both copies wait for one lock for one owner, and a drop wakes every `FlockTable.wait` on the file in the microtasks after it, before the leader reads another message, so both answer alike. The model has the wake run before the leader's next step; without that it finds a false trace, in which a copy still waits after the other was granted.
 
+#### SpawnFifo
+
+A relative WASIX spawn action opens a FIFO under a held directory. One tab owns both pipe ends; a peer tab can rename the FIFO and create a replacement at its old name. The model checks the endpoint is bound to the inode checked during admission, the peer can finish its rename without a writer, a writer that opens and immediately closes still wakes the reader, and a cancelled setup eventually drops its reader. It assumes runnable storage and lock operations finish, not that a writer or a signal ever arrives. It does not model the separate same-tab replacement gate (#2440).
+
+| configuration | breaks | the trace |
+| --- | --- | --- |
+| `BrokenBind` | `SameEndpoint` | Release the namespace after checking the old FIFO but before registering the reader. A peer renames it and creates another; registration picks the replacement. |
+| `BrokenUnlock` | `PeerProgress` | Keep the exclusive lock through the wait. A peer's rename cannot finish until a writer opens, even if the writer needs the rename to finish first. |
+| `BrokenCancel` | `Teardown` | Close the spawn setup without interrupting its blocked reader. With no matching writer, the pending call never returns and the reader remains registered. |
+
 #### RenameJournal
 
 A copy-fallback rename of one file on a private root (no peer transport), with the kernel stopping at any step and `reconcile()` replaying the journal at the next boot. It covers `privateCopy`, `commitPrivateCopy`, `releaseSource` and `cleanSource` in `src/fs/opfs.ts`, the checks of `src/fs/rename-cleanup.ts` and the admission of `src/fs/private-rename.ts`, with I/O failures at each step, a write session on the file, and programs that write or remove either name. `RenameJournal.cfg` checks `Agree`: once nothing is in flight, each name holds what the calls that returned say. It also checks `NoLiveRemoval`: cleanup removes only the copy's source. Identity is taken to be by path everywhere, as Chrome's `getUniqueId()` and `remove()` are. Every kernel on the root is assumed to run this protocol. Directories, the coordinated copy with peers, the staged swap and legacy records are not modelled. Each Broken configuration is the code without one fix:
