@@ -277,7 +277,7 @@ async function deletedDirectory(kernel, command) {
   return child;
 }
 
-for (const [op, target, user, errno, from = '/dev/null', launch] of [
+for (const [op, target, user, errno, from = '/dev/null', launch, fd = -100] of [
   ['renameat', '/dev/x', 'root', 63],
   ['renameat', '/dev/x', 'cone', 2],
   ['linkat', '/dev/x', 'root', 63],
@@ -292,8 +292,24 @@ for (const [op, target, user, errno, from = '/dev/null', launch] of [
   ['linkat', '/dev/new/', 'root', 44, liveFile],
   ['linkat', '/dev/' + 'a'.repeat(256), 'root', 37, liveFile],
   ['linkat', '/dev/x', 'root', 75, '../file', deletedDirectory],
+  ['renameat', '/dev/x', 'root', 44, '/dev/missing'],
+  ['renameat', '/dev/x', 'cone', 44, '/dev/missing'],
+  ['renameat', '/dev/x', 'cone', 44, '/tmp/absent/file'],
+  ['renameat', '/dev/x', 'cone', 54, `${liveFile}/file`],
+  ['renameat', '/dev/x', 'root', 54, '/dev/null/file'],
+  ['renameat', '/proc/x', 'cone', 44, '/tmp/absent/file'],
+  ['renameat', '/dev/x', 'cone', 8, 'file', undefined, 99],
+  ['renameat', '/dev/x', 'root', 54, 'file', undefined, 1],
+  ['renameat', '/dev/x', 'cone', 75, '/tmp/absent'],
+  ['renameat', '/proc/x', 'cone', 69, liveFile],
+  ['renameat', '/dev/x', 'root', 75, '../file', deletedDirectory],
+  ['linkat', '/dev/x', 'cone', 8, 'file', undefined, 99],
+  ['linkat', '/dev/x', 'root', 54, 'file', undefined, 1],
+  ['linkat', '/proc/x', 'cone', 44, '/tmp/absent'],
+  ['linkat', '/sys/x', 'root', 44, '/dev/missing'],
+  ['linkat', '/proc/x', 'cone', 69, liveFile],
 ]) {
-  test(`the glue refuses ${op} from ${from} into ${target} for ${user} before calling its handler`, async (t) => {
+  test(`the glue refuses ${op} from ${fd === -100 ? '' : `fd ${fd} and `}${from} into ${target} for ${user} before calling its handler`, async (t) => {
     const link = op === 'linkat';
     const deleted = launch === deletedDirectory;
     const probe = deleted
@@ -316,7 +332,7 @@ for (const [op, target, user, errno, from = '/dev/null', launch] of [
       )
       .replace(
         '(call $mkdir (i32.const -100) (i32.const 1024) (i32.const 511))',
-        `(i32.ne (call $mkdir (i32.const -100) (i32.const 2048) (i32.const -100) (i32.const 1024)${link ? ' (i32.const 0)' : ''}) (i32.const -${errno}))`
+        `(i32.ne (call $mkdir (i32.const ${fd}) (i32.const 2048) (i32.const -100) (i32.const 1024)${link ? ' (i32.const 0)' : ''}) (i32.const -${errno}))`
       );
     const r = await run(
       t,
