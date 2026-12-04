@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
 import { setTestSyscallHook } from '../../dist/testing.js';
 import { HeldPaths } from '../../src/mount/mount-fs.ts';
@@ -114,10 +116,23 @@ async function forking(t, run, expected = 1) {
   t.after(() => setTestSyscallHook(undefined));
   const result = await run();
   setTestSyscallHook(undefined);
-  assert.equal(calls['proc-fork'], expected, 'kernel forks, not emulated ones');
+  if (expected === 'some') assert.ok(calls['proc-fork'] > 0, 'kernel forks, not emulated ones');
+  else assert.equal(calls['proc-fork'], expected, 'kernel forks, not emulated ones');
   return Object.assign(result, { promotions: calls['fd-detached-group'] });
 }
 const lines = (run) => run.stdout.trimEnd().split('\n');
+
+const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
+
+async function installPackage(kernel, name) {
+  const base = new URL(`${name}/`, modules);
+  const entries = await readdir(base, { recursive: true, withFileTypes: true });
+  for (const entry of entries.filter((e) => e.isFile())) {
+    const file = join(entry.parentPath, entry.name);
+    const rel = relative(fileURLToPath(base), file);
+    await kernel.writeFile(`/node_modules/@ai-ecoverse/${name}/${rel}`, await readFile(file));
+  }
+}
 
 for (const [name, options] of MODES) {
   const skip = options.blocking !== undefined && typeof WebAssembly.Suspending !== 'function';
@@ -287,6 +302,30 @@ for (const [name, options] of MODES) {
       );
       assert.deepEqual([read.promotions, write.promotions], [1, 1]);
     });
+
+  test(`a program spawned with a procfs file on stdin gets its remaining bytes and leaves the shell's place in ${name} mode (#2453)`, {
+    skip,
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    for (const pkg of ['wasm-bash', 'wasm-coreutils']) await installPackage(kernel, pkg);
+    const script = [
+      'mapfile -t all < /proc/self/status',
+      'n=0; ran=0',
+      'while read -r line; do n=$((n+1)); ls / >/dev/null && ran=$((ran+1)); done < /proc/self/status',
+      'echo "${#all[@]} $n $ran"',
+      '{ read -r first; head -n 1; read -r next; } < /proc/self/status',
+      'printf "%s\\n" "$first" "$next" "${all[0]}" "${all[1]}"',
+    ].join('\n');
+    const run = await forking(t, () => asCone(kernel, ['bash', '-c', script]), 'some');
+    assert.equal(run.status, 0, run.stderr);
+    const [counts, spawned, first, next, line0, line1] = lines(run);
+    const [all, n, ran] = counts.split(' ').map(Number);
+    assert.ok(all > 10, run.stdout);
+    assert.deepEqual([n, ran], [all, all]);
+    assert.deepEqual([first, spawned], [line0, line1]);
+    if (name === 'glue')
+      assert.equal(next, line1, 'the input bytes are a copy, not the description');
+  });
 
   test(`promoting a deleted file in ${name} mode preserves its bytes and distinct offsets`, {
     skip,

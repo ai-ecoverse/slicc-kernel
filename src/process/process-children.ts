@@ -198,6 +198,28 @@ function drain(Fs: ProcessFs, stream: ProcessStream): Uint8Array {
       n = Fs.read(stream, buffer, 0, buffer.length);
     }
   } catch {}
+  return joined(chunks);
+}
+
+function remaining(transport: SyncSabTransport, stream: ProcessStream): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  const fd = stream.sliccKernelFd as number;
+  try {
+    for (let at = stream.stream_ops.llseek!(stream, 0, 1); ; ) {
+      const r = transport.call(
+        { op: 'fd-pread', fd, offset: at, max: 65536 },
+        Infinity,
+        'fd-pread'
+      );
+      if (!r.ok || r.kind !== 'bytes' || r.bytes.length === 0) break;
+      chunks.push(r.bytes);
+      at += r.bytes.length;
+    }
+  } catch {}
+  return joined(chunks);
+}
+
+function joined(chunks: Uint8Array[]): Uint8Array {
   const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
   let offset = 0;
   for (const chunk of chunks) {
@@ -312,7 +334,8 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
     if (((stream.node?.mode ?? 0) & S_IFMT) === S_IFDIR && stream.path) return { dir: stream.path };
     const device = deviceOfStream(stream);
     if (device) return device;
-    return n === 0 ? { input: drain(Fs, stream) } : { capture: true };
+    if (n !== 0) return { capture: true };
+    return { input: stream.sliccKernelData ? remaining(transport, stream) : drain(Fs, stream) };
   };
 
   const kernelWait = (pid: number, nohang: boolean, options = 0): [number, number] | number => {
