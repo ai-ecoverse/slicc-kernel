@@ -1964,6 +1964,19 @@ A copy-fallback rename of one file on a private root (no peer transport), with t
 | `BrokenSerialize` | `NoLiveRemoval` | A deferred replay is nudged, and its cleanup overlaps a conflicting call's retry (before #2253). Both pass every check. The first removes the source and drops the reservation, a program creates the old name, and the second removes that new file. |
 | `BrokenLeftover` | `Agree` | Main, with failures that leave a copy record without a cleanup phase live in a running kernel: the undo's retire, the commit or the release write fails, or a replay's copy is deferred. Nothing reserves the destination, so a write to it returns. The next replay copies the source over the destination and undoes that write, or rolls the failed rename forward over the target. This is open; recovery of uncommitted copies is being redone in #2322. `RenameJournalLeftover.cfg` shows that even then cleanup removes nothing live. |
 
+#### RenameListing
+
+A copy-based directory rename on a root with a dirs channel (a browser tab), against a listing of its tree or a parent, a listing elsewhere and a peer tab's rename of the listed tree ([#2466](https://github.com/ai-ecoverse/slicc-kernel/issues/2466)). It covers `admittedListing`, `settledRename`, `listingsDrained` and the copy branch of `moveTo` in `src/fs/opfs.ts`. The model checks that the crossing listing never returns some children moved and some not (`Whole`), that the rename never waits for the listing elsewhere (`UnrelatedFree`), and that a started rename, the crossing listing and the peer's rename each end. It assumes the kernel steps of the rename, the crossing listing and the peer run, not that the listing elsewhere ever finishes. It reads a directory in one step, and leaves out replay barriers, copies by `copyFile`, and a failure in the middle of the moves.
+
+| configuration | breaks | the trace |
+| --- | --- | --- |
+| `BrokenRecheck` | `Whole` | The listing's check passes, the rename registers and finds no listing to wait for, then the listing registers without checking again and reads the directory after one child moved. |
+| `BrokenDrain` | `Whole` | The rename moves without waiting for listings. A listing admitted before it reads the directory after one child moved (main before #2466). |
+| `BrokenScope` | `UnrelatedFree` | The rename waits for every registered listing, the one elsewhere too, which may never finish. |
+| `BrokenOlder` | `ListingProgress` | The listing's path has a link through the moving tree. The rename waits for the listing, and the listing's own lookups wait for the rename. |
+| `BrokenRelease` | `RenameProgress` | A listing fails and stays registered, so the rename waits for it forever. |
+| `BrokenCallFirst` | `PeerProgress` | The rename waits for the listing before it releases its own call. The listing waits for the peer's rename, and the peer waits for this tab, which waits for the rename's call. In the code the peer gives up with `EBUSY` after `RENAME_ACK_MAX_MS`. |
+
 #### RemoteWatch
 
 How tabs on one OPFS root find each other, declare a tab gone, and keep a file another tab holds open when one removes it: `RemoteWatch` in `src/fs/remote.ts` (`join`, `mourn`, `prune`, holds, `ask`), `peerKeep` and `undoing` in `src/fs/unlinked.ts`, and the launcher's keep handlers. `RemoteWatch.cfg` checks `HeldKept` (the remover's `heldWithin` has every tab whose open of the file returned), `GoneOnlyClosed` and `GoneNotWaited` with three tabs, one of them joining; `RemoteWatchLive.cfg` checks `Boots`, `KeepEnds` and `GateOpens` with two, and `RemoteWatchJoin.cfg` checks `Boots` with two tabs booting at once. The model assumes every tab runs the current protocol; an older kernel on the same root is outside it. Four fixes are on main, and two are proposed with it (`FixJoinAll`, `FixAskGone`): their Broken configurations are main as it is.

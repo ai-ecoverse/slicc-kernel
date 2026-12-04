@@ -1,0 +1,170 @@
+---- MODULE RenameListing ----
+(* A copy-based directory rename on an OPFS root with a dirs channel, against listings of its tree.
+   One crossing listing c lists a directory under the moving tree or a parent of it; one listing u
+   lists a directory elsewhere. The rename R moves K children one by one. A peer tab P may rename a
+   tree that c lists and that touches R's: c waits for it among peers, R's admission waits for it,
+   and P waits for this tab's acknowledgement, which waits for c once it is in flight and for R's
+   own call until R releases it.
+
+   Check: settledRename returns once no barrier in renamingDirs crosses c's forms.
+   Admit: admittedListing's continuation, with no await after Check: it checks busyAt again and
+   registers c in listings with a snapshot of renamingDirs, its older renames.
+   Settle: peerOp waits in peerSettled while P's move is known, then adds c to inflight.
+   Resolve: when c's path has a link whose target walks '..' (walk), the lookups located makes
+   through walkLink, in the view; they wait only for barriers among c's older renames. Enumerate: listing reads the directory in one step.
+   Finish/Fail: the finally of admittedListing removes c from listings; peerOp's done drops inflight.
+   RRegister: moveTo adds its barrier to renamingDirs; R's own call stays in inflight.
+   RRelease: call.release() before admitted. RSnapshot/RDrained: listingsDrained takes the
+   registered listings that cross R and waits for each to leave. RAdmit: admitted takes the rename
+   lock once P is not moving and place starts. RMove: one child moves. RDone/RFail: the finally
+   removes the barrier; RFail is a failure of place before its first move (an intent write).
+   PStart: heardRename notes P's move. PAck: heardRename returns once no inflight op of this tab
+   near P remains, R's call included. PDone: P's move ends.
+
+   Whole: c never returns a listing with some children moved and some not. UnrelatedFree: R never
+   waits for u. RenameProgress, ListingProgress and PeerProgress: a started rename, listing and
+   peer rename end. Weak fairness for the kernel steps of R, c and P; none for u once it registered,
+   which may never finish, and none for starting or for Fail. No deadline is modelled: a stuck
+   acknowledgement would end in EBUSY after RENAME_ACK_MAX_MS in the code.
+   FixRecheck off registers c without checking the barriers again. FixDrain off moves without
+   waiting for listings. FixScope off waits for every registered listing. FixOlder off lets c's
+   lookups wait for every barrier. FixRelease off leaves a failed listing registered. FixCallFirst
+   off drains before releasing R's call. Each Broken config disables one fix.
+   Bounds: K = 2 children, one rename, one peer rename, one listing of each kind. Replay barriers,
+   copyFile destinations, iterators that read the directory in batches and a failure mid-move are
+   not modelled.
+
+   Code:
+   src/fs/opfs.ts crosses 72e72e4d
+   src/fs/opfs.ts OpfsFs.settledRename d3487e73
+   src/fs/opfs.ts OpfsFs.admittedListing 817d59c4
+   src/fs/opfs.ts OpfsFs.listed 659a9888
+   src/fs/opfs.ts OpfsFs.busyAt 0662ae12
+   src/fs/opfs.ts OpfsFs.renameAt 6d3ed09f
+   src/fs/opfs.ts OpfsFs.listingsDrained c908cd28
+   src/fs/opfs.ts OpfsFs.moveTo d4735f14
+   src/fs/opfs.ts OpfsFs.admitted 9e5e5af9
+   src/fs/opfs.ts OpfsFs.peerOp 8ef45920
+   src/fs/opfs.ts OpfsFs.heardRename 1e97a008
+   src/fs/opfs.ts OpfsFs.listing 00127f52
+   src/fs/opfs.ts OpfsFs.located 81df1891
+*)
+EXTENDS Naturals
+CONSTANTS K, Peer, FixRecheck, FixDrain, FixScope, FixOlder, FixRelease, FixCallFirst
+VARIABLES reader, walk, listed, older, inflight, result, ren, barrier, callHeld, waitset, moved, peer
+vars == <<reader, walk, listed, older, inflight, result, ren, barrier, callHeld, waitset, moved, peer>>
+Readers == {"c", "u"}
+Crossing == {"c"}
+
+Init == /\ reader = [r \in Readers |-> "idle"] /\ walk = [r \in Readers |-> FALSE] /\ listed = [r \in Readers |-> FALSE]
+        /\ older = [r \in Readers |-> FALSE] /\ inflight = FALSE
+        /\ result = "none" /\ ren = "idle" /\ barrier = FALSE /\ callHeld = FALSE
+        /\ waitset = {} /\ moved = 0 /\ peer = "idle"
+
+Start(r, w) == /\ reader[r] = "idle" /\ reader' = [reader EXCEPT ![r] = "checking"]
+               /\ walk' = [walk EXCEPT ![r] = w]
+               /\ UNCHANGED <<listed, older, inflight, result, ren, barrier, callHeld, waitset, moved, peer>>
+
+Check(r) == /\ reader[r] = "checking" /\ (r \in Crossing => ~barrier)
+            /\ reader' = [reader EXCEPT ![r] = "checked"]
+            /\ UNCHANGED <<walk, listed, older, inflight, result, ren, barrier, callHeld, waitset, moved, peer>>
+
+Admit(r) == /\ reader[r] = "checked"
+            /\ IF FixRecheck /\ r \in Crossing /\ barrier
+               THEN /\ reader' = [reader EXCEPT ![r] = "checking"]
+                    /\ UNCHANGED <<walk, listed, older>>
+               ELSE /\ reader' = [reader EXCEPT ![r] = IF Peer /\ r \in Crossing THEN "settling" ELSE "resolving"]
+                    /\ listed' = [listed EXCEPT ![r] = TRUE]
+                    /\ older' = [older EXCEPT ![r] = barrier]
+            /\ UNCHANGED <<walk, inflight, result, ren, barrier, callHeld, waitset, moved, peer>>
+
+Settle == /\ reader["c"] = "settling" /\ peer \notin {"announced", "moving"}
+          /\ reader' = [reader EXCEPT !["c"] = "resolving"] /\ inflight' = TRUE
+          /\ UNCHANGED <<walk, listed, older, result, ren, barrier, callHeld, waitset, moved, peer>>
+
+Resolve(r) == /\ reader[r] = "resolving"
+              /\ ~(walk[r] /\ r \in Crossing /\ barrier /\ (older[r] \/ ~FixOlder))
+              /\ reader' = [reader EXCEPT ![r] = "enumerating"]
+              /\ UNCHANGED <<walk, listed, older, inflight, result, ren, barrier, callHeld, waitset, moved, peer>>
+
+Enumerate(r) == /\ reader[r] = "enumerating"
+                /\ reader' = [reader EXCEPT ![r] = "listed"]
+                /\ result' = IF r \notin Crossing THEN result
+                             ELSE IF moved = 0 THEN "before" ELSE IF moved = K THEN "after" ELSE "mixed"
+                /\ UNCHANGED <<walk, listed, older, inflight, ren, barrier, callHeld, waitset, moved, peer>>
+
+Finish(r) == /\ reader[r] = "listed"
+             /\ reader' = [reader EXCEPT ![r] = "done"] /\ listed' = [listed EXCEPT ![r] = FALSE]
+             /\ inflight' = (inflight /\ r \notin Crossing)
+             /\ UNCHANGED <<walk, older, result, ren, barrier, callHeld, waitset, moved, peer>>
+
+Fail(r) == /\ reader[r] \in {"resolving", "enumerating"}
+           /\ reader' = [reader EXCEPT ![r] = "done"]
+           /\ listed' = [listed EXCEPT ![r] = listed[r] /\ ~FixRelease]
+           /\ inflight' = (inflight /\ r \notin Crossing)
+           /\ result' = IF r \in Crossing THEN "error" ELSE result
+           /\ UNCHANGED <<walk, older, ren, barrier, callHeld, waitset, moved, peer>>
+
+RRegister == /\ ren = "idle" /\ ren' = "barrier" /\ barrier' = TRUE /\ callHeld' = Peer
+             /\ UNCHANGED <<walk, reader, listed, older, inflight, result, waitset, moved, peer>>
+
+RRelease == /\ callHeld /\ ren = IF FixCallFirst THEN "barrier" ELSE "drained"
+            /\ callHeld' = FALSE
+            /\ UNCHANGED <<walk, reader, listed, older, inflight, result, ren, barrier, waitset, moved, peer>>
+
+RSnapshot == /\ ren = "barrier" /\ (FixCallFirst => ~callHeld)
+             /\ ren' = "draining"
+             /\ waitset' = IF FixDrain
+                           THEN {r \in Readers : listed[r] /\ (r \in Crossing \/ ~FixScope)}
+                           ELSE {}
+             /\ UNCHANGED <<walk, reader, listed, older, inflight, result, barrier, callHeld, moved, peer>>
+
+RDrained == /\ ren = "draining" /\ \A r \in waitset : ~listed[r]
+            /\ ren' = "drained" /\ waitset' = {}
+            /\ UNCHANGED <<walk, reader, listed, older, inflight, result, barrier, callHeld, moved, peer>>
+
+RAdmit == /\ ren = "drained" /\ ~callHeld /\ peer \notin {"announced", "moving"}
+          /\ ren' = "moving"
+          /\ UNCHANGED <<walk, reader, listed, older, inflight, result, barrier, callHeld, waitset, moved, peer>>
+
+RMove == /\ ren = "moving" /\ moved < K /\ moved' = moved + 1
+         /\ UNCHANGED <<walk, reader, listed, older, inflight, result, ren, barrier, callHeld, waitset, peer>>
+
+RDone == /\ ren = "moving" /\ moved = K /\ ren' = "done" /\ barrier' = FALSE
+         /\ UNCHANGED <<walk, reader, listed, older, inflight, result, callHeld, waitset, moved, peer>>
+
+RFail == /\ ren = "moving" /\ moved = 0 /\ ren' = "failed" /\ barrier' = FALSE
+         /\ UNCHANGED <<walk, reader, listed, older, inflight, result, callHeld, waitset, moved, peer>>
+
+PStart == /\ Peer /\ peer = "idle" /\ peer' = "announced"
+          /\ UNCHANGED <<walk, reader, listed, older, inflight, result, ren, barrier, callHeld, waitset, moved>>
+
+PAck == /\ peer = "announced" /\ ~inflight /\ ~callHeld /\ peer' = "moving"
+        /\ UNCHANGED <<walk, reader, listed, older, inflight, result, ren, barrier, callHeld, waitset, moved>>
+
+PDone == /\ peer = "moving" /\ peer' = "done"
+         /\ UNCHANGED <<walk, reader, listed, older, inflight, result, ren, barrier, callHeld, waitset, moved>>
+
+CrossingStep == Check("c") \/ Admit("c") \/ Settle \/ Resolve("c") \/ Enumerate("c") \/ Finish("c")
+OtherAdmission == Check("u") \/ Admit("u")
+OtherListing == Resolve("u") \/ Enumerate("u") \/ Finish("u")
+RenameStep == RRelease \/ RSnapshot \/ RDrained \/ RAdmit \/ RMove \/ RDone
+PeerStep == PAck \/ PDone
+Next == \/ \E r \in Readers : Fail(r) \/ \E w \in BOOLEAN : Start(r, w)
+        \/ CrossingStep \/ OtherAdmission \/ OtherListing
+        \/ RRegister \/ RenameStep \/ RFail \/ PStart \/ PeerStep
+Spec == Init /\ [][Next]_vars /\ WF_vars(CrossingStep) /\ WF_vars(OtherAdmission)
+        /\ WF_vars(RenameStep) /\ WF_vars(PeerStep)
+
+TypeOK == /\ reader \in [Readers -> {"idle", "checking", "checked", "settling", "resolving", "enumerating", "listed", "done"}]
+          /\ walk \in [Readers -> BOOLEAN] /\ listed \in [Readers -> BOOLEAN] /\ older \in [Readers -> BOOLEAN]
+          /\ inflight \in BOOLEAN /\ result \in {"none", "before", "after", "mixed", "error"}
+          /\ ren \in {"idle", "barrier", "draining", "drained", "moving", "done", "failed"}
+          /\ barrier \in BOOLEAN /\ callHeld \in BOOLEAN /\ waitset \subseteq Readers
+          /\ moved \in 0..K /\ peer \in {"idle", "announced", "moving", "done"}
+Whole == result # "mixed"
+UnrelatedFree == "u" \notin waitset
+RenameProgress == (ren # "idle") ~> (ren \in {"done", "failed"})
+ListingProgress == (reader["c"] # "idle") ~> (reader["c"] = "done")
+PeerProgress == (peer = "announced") ~> (peer = "done")
+====
