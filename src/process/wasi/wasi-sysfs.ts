@@ -6,28 +6,36 @@ import {
   syncError,
 } from '../../realm/sync-fs-wire.ts';
 import { physical } from './wasi-files.ts';
-import { directMiss } from './wasi-procfs.ts';
+import { directMiss, physicalDir } from './wasi-procfs.ts';
 
-const ONE = [
-  'writeFile',
-  'mkdir',
-  'rm',
-  'unlink',
-  'rmdir',
-  'chmod',
-  'utimes',
-  'lutimes',
-  'create',
-  'mkfifo',
-  'chown',
-  'pwrite',
-  'truncate',
-  'append',
-] as const;
+type Last = 'follow' | 'entry' | 'create';
+
+const ONE = {
+  writeFile: 'follow',
+  mkdir: 'entry',
+  rm: 'entry',
+  unlink: 'entry',
+  rmdir: 'entry',
+  chmod: 'follow',
+  utimes: 'follow',
+  lutimes: 'entry',
+  create: 'create',
+  mkfifo: 'entry',
+  chown: 'entry',
+  pwrite: 'follow',
+  truncate: 'follow',
+  append: 'follow',
+} as const satisfies Record<string, Last>;
 const TWO = ['rename', 'link', 'copy'] as const;
 
 function refuse(p: string): never {
   throw syncError('EROFS', p);
+}
+
+function lastOf(name: keyof typeof ONE, rest: unknown[]): Last {
+  if (name === 'create') return rest[2] === true ? 'entry' : 'create';
+  if (name === 'chown') return rest[2] === true ? 'follow' : 'entry';
+  return ONE[name];
 }
 
 function listed(tree: SysTree, p: string): Array<[string, SyncFsBridgeStat | null]> {
@@ -36,15 +44,7 @@ function listed(tree: SysTree, p: string): Array<[string, SyncFsBridgeStat | nul
   return out;
 }
 
-function linked(
-  fs: SyncFsPosixBridge,
-  nodes: () => readonly DeviceNodeInfo[],
-  p: string,
-  follow: boolean,
-  err: unknown
-): { tree: SysTree; at: string } {
-  if ((err as { code?: unknown } | null)?.code !== 'ENOENT' || directMiss(err, p)) throw err;
-  const tree = new SysTree(nodes);
+function sysWalk(fs: SyncFsPosixBridge, tree: SysTree, p: string, last: Last): string | undefined {
   let entered = false;
   const { access } = fs;
   const walk: Parameters<typeof physical>[0] = {
@@ -62,84 +62,176 @@ function linked(
   };
   let at: string;
   try {
-    at = physical(walk, p, true, 'eaccess', undefined, follow ? 'follow' : 'entry');
+    at = physical(walk, p, true, 'eaccess', undefined, last);
   } catch (walked) {
-    throw entered ? walked : err;
+    if (entered) throw walked;
+    return undefined;
   }
-  if (!inSys(at)) throw err;
+  return inSys(at) ? at : undefined;
+}
+
+function linked(
+  fs: SyncFsPosixBridge,
+  nodes: () => readonly DeviceNodeInfo[],
+  p: string,
+  follow: boolean,
+  err: unknown
+): { tree: SysTree; at: string } {
+  if ((err as { code?: unknown } | null)?.code !== 'ENOENT' || directMiss(err, p)) throw err;
+  const tree = new SysTree(nodes);
+  const at = sysWalk(fs, tree, p, follow ? 'follow' : 'entry');
+  if (at === undefined) throw err;
   return { tree, at };
 }
 
 export function sysfsBridge<T extends SyncFsPosixBridge>(
   fs: T,
-  nodes: () => readonly DeviceNodeInfo[]
+  nodes: () => readonly DeviceNodeInfo[],
+  shadowing: () => boolean = physicalDir(fs, '/sys')
 ): T {
   const tree = (): SysTree => new SysTree(nodes);
-  const viaLink = (p: string, follow: boolean, own: () => SyncFsBridgeStat): SyncFsBridgeStat => {
+  const shadowed = (p: string, last: Last): { tree: SysTree; at: string } | undefined => {
+    if (!shadowing()) return undefined;
+    const t = tree();
+    const at = sysWalk(fs, t, p, last);
+    return at === undefined ? undefined : { tree: t, at };
+  };
+  const routed = <R>(
+    p: string,
+    last: Last,
+    inner: (t: SysTree, at: string) => R,
+    own: () => R,
+    miss = false
+  ): R => {
+    if (inSys(p)) return inner(tree(), p);
+    const to = shadowed(p, last);
+    if (to) return inner(to.tree, to.at);
+    if (!miss) return own();
     try {
       return own();
     } catch (err) {
-      const to = linked(fs, nodes, p, follow, err);
-      return { ...to.tree.stat(to.at, follow), escape: to.at };
+      const found = linked(fs, nodes, p, last === 'follow', err);
+      return inner(found.tree, found.at);
     }
   };
-  const over: Partial<SyncFsPosixBridge> = {
-    ...(fs.unscoped && { unscoped: () => sysfsBridge(fs.unscoped!(), nodes) }),
-    ...(fs.fromDirectory && {
-      fromDirectory: (route, target) => sysfsBridge(fs.fromDirectory!(route, target), nodes),
-    }),
-    readFile: (p: string) => (inSys(p) ? tree().read(p) : fs.readFile(p)),
-    stat: (p: string) => (inSys(p) ? tree().stat(p) : viaLink(p, true, () => fs.stat(p))),
-    lstat: (p: string) => (inSys(p) ? tree().stat(p, false) : viaLink(p, false, () => fs.lstat(p))),
-    readlink: (p: string, follow) => {
-      if (inSys(p)) return tree().readlink(p);
-      try {
-        return fs.readlink(p, follow);
-      } catch (err) {
-        const to = linked(fs, nodes, p, false, err);
-        return to.tree.readlink(to.at);
-      }
-    },
-    exists: (p: string) => (inSys(p) ? tree().exists(p) : fs.exists(p)),
-    readdir: (p: string) => {
-      if (inSys(p)) return tree().readdir(p);
-      const names = fs.readdir(p);
-      return p !== '/' || names.includes('sys') ? names : [...names, 'sys'];
-    },
-    readdirStat: (p: string) => {
-      if (inSys(p)) return listed(tree(), p);
-      const entries = fs.readdirStat(p);
-      if (p !== '/' || entries.some(([name]) => name === 'sys')) return entries;
-      return [...entries, ['sys', new SysTree(() => []).stat('/sys')]];
-    },
-    symlink: (target: string, link: string) =>
-      inSys(link) ? refuse(link) : fs.symlink(target, link),
+  const viaLink = (p: string, follow: boolean, own: () => SyncFsBridgeStat): SyncFsBridgeStat => {
+    if (inSys(p)) return tree().stat(p, follow);
+    return routed(
+      p,
+      follow ? 'follow' : 'entry',
+      (t, at) => ({ ...t.stat(at, follow), escape: at }),
+      own,
+      true
+    );
   };
-  const { access, hold, pread } = fs;
+  const guard = <R>(paths: Array<[string, Last]>, run: () => R): R => {
+    for (const [p, last] of paths) {
+      if (inSys(p) || shadowed(p, last)) refuse(p);
+    }
+    return run();
+  };
+  const over: Partial<SyncFsPosixBridge> = {
+    ...(fs.unscoped && { unscoped: () => sysfsBridge(fs.unscoped!(), nodes, shadowing) }),
+    ...(fs.fromDirectory && {
+      fromDirectory: (route, target) =>
+        sysfsBridge(fs.fromDirectory!(route, target), nodes, shadowing),
+    }),
+    readFile: (p: string) =>
+      routed(
+        p,
+        'follow',
+        (t, at) => t.read(at),
+        () => fs.readFile(p)
+      ),
+    stat: (p: string) => viaLink(p, true, () => fs.stat(p)),
+    lstat: (p: string) => viaLink(p, false, () => fs.lstat(p)),
+    readlink: (p: string, follow) =>
+      routed(
+        p,
+        'entry',
+        (t, at) => t.readlink(at),
+        () => fs.readlink(p, follow),
+        true
+      ),
+    exists: (p: string) => {
+      if (inSys(p)) return tree().exists(p);
+      let to: ReturnType<typeof shadowed>;
+      try {
+        to = shadowed(p, 'follow');
+      } catch {
+        return false;
+      }
+      return to ? to.tree.exists(to.at) : fs.exists(p);
+    },
+    readdir: (p: string) =>
+      routed(
+        p,
+        'follow',
+        (t, at) => t.readdir(at),
+        () => {
+          const names = fs.readdir(p);
+          return p !== '/' || names.includes('sys') ? names : [...names, 'sys'];
+        }
+      ),
+    readdirStat: (p: string) =>
+      routed(
+        p,
+        'follow',
+        (t, at) => listed(t, at),
+        () => {
+          const entries = fs.readdirStat(p);
+          if (p !== '/' || entries.some(([name]) => name === 'sys')) return entries;
+          return [...entries, ['sys', new SysTree(() => []).stat('/sys')]];
+        }
+      ),
+    symlink: (target: string, link: string) =>
+      guard([[link, 'entry']], () => fs.symlink(target, link)),
+  };
+  const { access, hold, pread, checkPath } = fs;
   if (access)
     over.access = (p, mode, ...rest) =>
-      inSys(p) ? tree().access(p, mode) : access.call(fs, p, mode, ...rest);
+      routed(
+        p,
+        rest[1] ? 'entry' : 'follow',
+        (t, at) => t.access(at, mode),
+        () => access.call(fs, p, mode, ...rest)
+      );
+  if (checkPath)
+    over.checkPath = (raw, dir, mode, effective, nofollow) => {
+      const p = raw.startsWith('/') ? raw : `${dir}/${raw}`;
+      try {
+        if (shadowed(p, nofollow ? 'entry' : 'follow')) return false;
+      } catch {
+        return false;
+      }
+      return checkPath.call(fs, raw, dir, mode, effective, nofollow);
+    };
   if (hold) over.hold = (p, ...rest) => (inSys(p) ? undefined : hold.call(fs, p, ...rest));
   if (pread)
     over.pread = (p, at, n, version) =>
-      inSys(p)
-        ? tree()
-            .read(p)
-            .subarray(at, at + n)
-        : pread.call(fs, p, at, n, version);
-  for (const name of ONE) {
+      routed(
+        p,
+        'follow',
+        (t, q) => t.read(q).subarray(at, at + n),
+        () => pread.call(fs, p, at, n, version)
+      );
+  for (const name of Object.keys(ONE) as Array<keyof typeof ONE>) {
     const fn = fs[name] as ((p: string, ...rest: unknown[]) => unknown) | undefined;
     if (!fn) continue;
     (over as Record<string, unknown>)[name] = ((p: string, ...rest: unknown[]) =>
-      inSys(p) ? refuse(p) : fn.call(fs, p, ...rest)) as SyncFsPosixBridge[typeof name];
+      guard([[p, lastOf(name, rest)]], () =>
+        fn.call(fs, p, ...rest)
+      )) as SyncFsPosixBridge[typeof name];
   }
   for (const name of TWO) {
     const fn = fs[name] as ((from: string, to: string, ...rest: unknown[]) => unknown) | undefined;
     if (!fn) continue;
-    (over as Record<string, unknown>)[name] = ((from: string, to: string, ...rest: unknown[]) =>
-      inSys(to) || (name !== 'copy' && inSys(from))
-        ? refuse(inSys(to) ? to : from)
-        : fn.call(fs, from, to, ...rest)) as SyncFsPosixBridge[typeof name];
+    (over as Record<string, unknown>)[name] = ((from: string, to: string, ...rest: unknown[]) => {
+      const source: Array<[string, Last]> =
+        name === 'copy' ? [] : [[from, name === 'link' && rest[0] === true ? 'follow' : 'entry']];
+      const target: [string, Last] = [to, name === 'copy' && rest[1] !== true ? 'create' : 'entry'];
+      return guard([target, ...source], () => fn.call(fs, from, to, ...rest));
+    }) as SyncFsPosixBridge[typeof name];
   }
   return new Proxy(fs, {
     get: (target, key, receiver) =>

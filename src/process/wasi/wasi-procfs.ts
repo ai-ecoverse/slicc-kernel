@@ -451,15 +451,16 @@ function frozen(bytes: Uint8Array): SyncFsFileIo {
   };
 }
 
-export function physicalProc(
+export function physicalDir(
   fs: Pick<SyncFsPosixBridge, 'stat' | 'changes'>,
+  dir: string,
   now: () => number = () => performance.now()
 ): () => boolean {
   const view = fs.changes;
   let seen: { gen: number; physical: boolean; at: number } | undefined;
   return () => {
     if (seen && view && (!view.foreign() || now() - seen.at < SHARED_TTL_MS)) {
-      const proc = view.changedSince(seen.gen, '/proc');
+      const proc = view.changedSince(seen.gen, dir);
       if (!proc.changed && !view.changedSince(seen.gen, '/').changed) {
         seen.gen = proc.now;
         return seen.physical;
@@ -469,7 +470,7 @@ export function physicalProc(
     const at = now();
     let physical: boolean;
     try {
-      fs.stat('/proc');
+      fs.stat(dir);
       physical = true;
     } catch (err) {
       const code = (err as { code?: string }).code;
@@ -605,7 +606,11 @@ function linkReaders(
 export function procfsBridge<T extends SyncFsPosixBridge>(
   fs: T,
   tree: ProcTree,
-  state = { snapshots: new Map<number, Uint8Array>(), last: 0, shadowing: physicalProc(fs) },
+  state = {
+    snapshots: new Map<number, Uint8Array>(),
+    last: 0,
+    shadowing: physicalDir(fs, '/proc'),
+  },
   walk?: RootWalk
 ): T {
   const toProc = (path: string, follow: boolean) => procPath(fs, path, follow);

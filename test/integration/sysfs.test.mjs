@@ -995,88 +995,206 @@ test(
   }
 );
 
-const PY_BACKED = [
-  'import errno, os, sys',
+const PY_SHADOWED = [
+  'import errno, os, sys, threading',
+  "if 'thread' in sys.argv[2:]:",
+  '    threading.Thread(target=lambda: None).start()',
   "p = '/sys/class/tty/ttyUSB3/'",
-  'def fails(step):',
+  'def r(step):',
   '    try:',
-  '        os.close(step())',
-  "        return 'ok'",
+  '        v = step()',
+  "        return 'ok' if v is None else v",
   '    except OSError as e:',
   '        return errno.errorcode[e.errno]',
-  'def seen(x):',
+  'def seen(x, name):',
   '    fd = os.open(x, os.O_RDONLY)',
-  '    s, t = os.fstat(fd), os.stat(x)',
-  '    data = os.read(fd, 64).split()[0].decode()',
+  '    s, t, d = os.fstat(fd), os.stat(x), os.stat(p + name)',
+  '    data = os.read(fd, 64)',
   '    os.close(fd)',
-  '    return (data, oct(s.st_mode), s.st_uid, s.st_ino == t.st_ino)',
+  "    return (data.split()[0].decode(), oct(s.st_mode), s.st_uid, data == open(p + name, 'rb').read(), s.st_mode == t.st_mode == d.st_mode, s.st_ino == t.st_ino == d.st_ino)",
   'os.chdir(sys.argv[1])',
-  "for x in (p + 'dev', 'f', 'd/ttyUSB3/dev', p + 'uevent', 'u', 'd/ttyUSB3/uevent'):",
-  '    print(x, *seen(x))',
-  "print(os.stat('f').st_ino == os.stat('d/ttyUSB3/dev').st_ino != os.stat(p + 'dev').st_ino, os.stat('u').st_ino == os.stat(p + 'uevent').st_ino)",
-  "own = [fails(lambda: os.open('f', os.O_WRONLY))] if sys.argv[2:] else []",
-  "print(*own, *[fails(lambda: os.open(x, flags, 0o644)) for x in ('u', 'd/ttyUSB3/uevent') for flags in (os.O_WRONLY, os.O_WRONLY | os.O_CREAT, os.O_RDWR)])",
-  'print(sorted(os.listdir(p)))',
+  "for x, name in (('f', 'dev'), ('r', 'dev'), ('d/ttyUSB3/dev', 'dev'), ('u', 'uevent')):",
+  '    print(x, *seen(x, name))',
+  "print(r(lambda: os.stat('x')), r(lambda: os.open('d/ttyUSB3/extra', os.O_RDONLY)), os.path.exists('x'), os.path.lexists(p + 'extra'), sorted(os.listdir('d/ttyUSB3')), os.listdir('d'))",
+  "print(oct(os.lstat('d/ttyUSB3').st_mode), os.readlink('d/ttyUSB3'), os.path.realpath('f'), os.access('f', os.R_OK), os.access('f', os.W_OK), os.access('d/ttyUSB3/dev', os.W_OK))",
+  "print(r(lambda: os.open('f', os.O_RDONLY | os.O_NOFOLLOW)), r(lambda: os.close(os.open('d/ttyUSB3/dev', os.O_RDONLY | os.O_NOFOLLOW))), r(lambda: os.stat('d/ttyUSB9/dev')), r(lambda: os.stat('f/x')), r(lambda: os.stat('loop')), open('o/passwd').readline().split(':')[0])",
+  "print(*[r(lambda: os.close(os.open(x, flags, 0o644))) for x in ('f', 'd/ttyUSB3/dev') for flags in (os.O_WRONLY, os.O_RDWR, os.O_WRONLY | os.O_TRUNC)])",
+  "print(*[r(lambda: os.close(os.open(x, flags, 0o644))) for x in ('u', 'd/ttyUSB3/uevent') for flags in (os.O_WRONLY, os.O_WRONLY | os.O_CREAT, os.O_RDWR)])",
+  "print(*[r(lambda: os.close(os.open(x, flags, 0o644))) for x in ('n', 'd/ttyUSB3/m') for flags in (os.O_WRONLY | os.O_CREAT, os.O_RDONLY | os.O_CREAT, os.O_WRONLY | os.O_CREAT | os.O_EXCL)])",
+  "print(r(lambda: os.mkdir('d/ttyUSB3/z')), r(lambda: os.unlink('d/ttyUSB3/dev')), r(lambda: os.rename('d/ttyUSB3/dev', 'gone')), r(lambda: os.rename('plain', 'd/ttyUSB3/plain')), r(lambda: os.symlink('/tmp', 'd/ttyUSB3/sl')), r(lambda: os.link('plain', 'd/ttyUSB3/h')))",
+  "print(r(lambda: os.chmod('f', 0o600)), r(lambda: os.utime('f', (1, 1))), r(lambda: os.chown('f', os.getuid(), os.getgid())), r(lambda: os.truncate('f', 0)))",
 ].join('\n');
 
-const BACKED = [
-  '/sys/class/tty/ttyUSB3/dev 188:3 0o100444 0 True',
-  'f physical 0o100644 0 True',
-  'd/ttyUSB3/dev physical 0o100644 0 True',
-  '/sys/class/tty/ttyUSB3/uevent MAJOR=188 0o100444 0 True',
-  'u MAJOR=188 0o100444 0 True',
-  'd/ttyUSB3/uevent MAJOR=188 0o100444 0 True',
-  'True True',
-  'EACCES EROFS EROFS EROFS EROFS EROFS EROFS',
-  "['dev', 'subsystem', 'uevent']",
+const SHADOWED = [
+  'f 188:3 0o100444 0 True True True',
+  'r 188:3 0o100444 0 True True True',
+  'd/ttyUSB3/dev 188:3 0o100444 0 True True True',
+  'u MAJOR=188 0o100444 0 True True True',
+  "ENOENT ENOENT False False ['dev', 'subsystem', 'uevent'] ['ttyUSB3']",
+  '0o120777 ../../devices/virtual/tty/ttyUSB3 /sys/devices/virtual/tty/ttyUSB3/dev True False False',
+  'ELOOP ok ENOENT ENOTDIR ELOOP root',
+  'EROFS EROFS EROFS EROFS EROFS EROFS',
+  'EROFS EROFS EROFS EROFS EROFS EROFS',
+  'EROFS EROFS EEXIST EROFS EROFS EROFS',
+  'EROFS EROFS EROFS EROFS EROFS EROFS',
+  'EROFS EROFS EROFS EROFS',
   '',
 ];
 
-const SH_BACKED = [
-  'cd "$1"',
-  'for x in /sys/class/tty/ttyUSB3/dev f d/ttyUSB3/dev /sys/class/tty/ttyUSB3/uevent u d/ttyUSB3/uevent; do read -r v <$x; echo "$x $v $(stat -L -c "%f %u" $x)"; done',
-  ': >>f; : >>u; : <>d/ttyUSB3/uevent; ls /sys/class/tty/ttyUSB3 | tr "\\n" " "',
+const SH_SHADOWED = [
+  'cd "$1"; p=/sys/class/tty/ttyUSB3',
+  'for x in f d/ttyUSB3/dev u; do read -r v <$x; echo "$x $v $(stat -L -c "%f %u" $x)"; done',
+  'stat -L -c %i f d/ttyUSB3/dev $p/dev | uniq | wc -l',
+  'cat x; ls d/ttyUSB3 | tr "\\n" " "; echo',
+  '[ -w f ] || echo unwritable',
+  ': >f; : >>n; : <>d/ttyUSB3/dev; : >>u; : <>d/ttyUSB3/uevent; mkdir d/ttyUSB3/z; rm -f d/ttyUSB3/dev; chmod 600 f; touch f; ln -s /tmp d/ttyUSB3/sl; mv plain d/ttyUSB3/',
 ].join('\n');
 
-for (const [name, options] of MODES) {
-  test(`Emscripten in ${name} mode and WASIX on its host, with a physical /sys on the root file system: a link reaches the generated file only where the file system has no file of its own, and that one stays read-only, for root too (#2493)`, {
+const SH_SHOWN = [
+  'f 188:3 8124 0',
+  'd/ttyUSB3/dev 188:3 8124 0',
+  'u MAJOR=188 8124 0',
+  '1',
+  'dev subsystem uevent ',
+  'unwritable',
+  '',
+];
+
+const SH_REFUSED = [
+  'cat: x: No such file or directory',
+  'bash: line 6: f: Read-only file system',
+  'bash: line 6: n: Read-only file system',
+  'bash: line 6: d/ttyUSB3/dev: Read-only file system',
+  'bash: line 6: u: Read-only file system',
+  'bash: line 6: d/ttyUSB3/uevent: Read-only file system',
+  'mkdir: cannot create directory ‘d/ttyUSB3/z’: Read-only file system',
+  "rm: cannot remove 'd/ttyUSB3/dev': Read-only file system",
+  "chmod: changing permissions of 'f': Read-only file system",
+  "touch: cannot touch 'f': Read-only file system",
+  "ln: failed to create symbolic link 'd/ttyUSB3/sl': Read-only file system",
+  "mv: inter-device move failed: 'plain' to 'd/ttyUSB3/plain'; unable to remove target: Read-only file system",
+  '',
+];
+
+const LINKS_TO = [
+  ['/sys/class/tty/ttyUSB3/dev', 'f'],
+  ['../../../sys/class/tty/ttyUSB3/dev', 'r'],
+  ['/sys/class/tty/ttyUSB3/uevent', 'u'],
+  ['/sys/class/tty/ttyUSB3/extra', 'x'],
+  ['/sys/class/tty/ttyUSB3/new', 'n'],
+  ['/sys/class/tty', 'd'],
+  ['/etc', 'o'],
+  ['loop', 'loop'],
+];
+
+async function shadowed(kernel, physical = true) {
+  await kernel.devices.add(BARE);
+  await kernel.users.add({ name: 'cone' });
+  await kernel.users.add({ name: 'dot' });
+  if (physical) {
+    await kernel.writeFile('/sys/class/tty/ttyUSB3/dev', 'physical\n');
+    await kernel.writeFile('/sys/class/tty/ttyUSB3/extra', 'extra\n');
+  }
+  await kernel.writeFile('/tmp/shadowed.py', PY_SHADOWED);
+  await kernel.writeFile('/tmp/probe.py', PY_PROBE);
+  const links = (at) =>
+    `import os; os.makedirs('${at}'); open('${at}/plain', 'w').close(); [os.symlink(t, '${at}/' + l) for t, l in ${JSON.stringify(LINKS_TO)}]`;
+  return async (user, at, cwd = '/') => {
+    const as = (argv) => kernel.run(argv, { cwd, ...(user && { user }) });
+    const made = await as(['python3', '-c', links(at)]);
+    assert.equal(made.status, 0, made.stderr);
+    return as;
+  };
+}
+
+async function untouched(kernel) {
+  const physical = async (name) =>
+    new TextDecoder().decode(await kernel.readFile(`/sys/class/tty/ttyUSB3/${name}`));
+  assert.deepEqual([await physical('dev'), await physical('extra')], ['physical\n', 'extra\n']);
+  for (const name of ['new', 'm', 'z', 'sl', 'plain', 'h', 'dev2']) {
+    await assert.rejects(kernel.readFile(`/sys/class/tty/ttyUSB3/${name}`), { code: 'ENOENT' });
+  }
+}
+
+for (const [name, options] of [
+  ['WASIX', {}],
+  ['WASIX on the async host', { blocking: 'async' }],
+]) {
+  test(`${name}, with a physical /sys on the root file system: a link into /sys reaches the generated tree whatever the root holds there, and every change through it is EROFS, for root too (#2500)`, {
     ...TIMEOUT,
     skip: options.blocking !== undefined && NO_JSPI,
   }, async (t) => {
-    const { kernel } = await booted(t, ['wasm-bash', 'wasm-coreutils', 'wasix-python'], options);
-    await kernel.devices.add(BARE);
-    await kernel.users.add({ name: 'cone' });
-    await kernel.writeFile('/sys/class/tty/ttyUSB3/dev', 'physical\n');
-    await kernel.writeFile('/tmp/backed.py', PY_BACKED);
-    const links = (at) =>
-      `import os; os.mkdir('${at}'); [os.symlink(t, '${at}/' + l) for t, l in [('/sys/class/tty/ttyUSB3/dev', 'f'), ('/sys/class/tty/ttyUSB3/uevent', 'u'), ('/sys/class/tty', 'd')]]`;
+    const { kernel } = await booted(t, ['wasix-python'], options);
+    const made = await shadowed(kernel);
     for (const [user, at] of [
       ['cone', '/home/cone/p'],
       [undefined, '/root/p'],
     ]) {
-      const as = (argv) => kernel.run(argv, { cwd: '/', ...(user && { user }) });
-      assert.equal((await as(['python3', '-c', links(at)])).status, 0, at);
-      const py = await as(['python3', '/tmp/backed.py', at, ...(user ? [user] : [])]);
-      assert.equal(py.stderr, '', at);
-      const shown = user ? BACKED : BACKED.map((line) => line.replace('EACCES ', ''));
-      assert.deepEqual(py.stdout.split('\n'), shown, at);
-      if (!user) continue;
-      const sh = await as(['bash', '-c', SH_BACKED, 'bash', at]);
-      assert.deepEqual(sh.stdout.split('\n'), [
-        '/sys/class/tty/ttyUSB3/dev 188:3 8124 0',
-        'f physical 81a4 0',
-        'd/ttyUSB3/dev physical 81a4 0',
-        '/sys/class/tty/ttyUSB3/uevent MAJOR=188 8124 0',
-        'u MAJOR=188 8124 0',
-        'd/ttyUSB3/uevent MAJOR=188 8124 0',
-        'dev subsystem uevent ',
-      ]);
-      assert.deepEqual(sh.stderr.split('\n'), [
-        'bash: line 3: f: Permission denied',
-        'bash: line 3: u: Read-only file system',
-        'bash: line 3: d/ttyUSB3/uevent: Read-only file system',
-        '',
-      ]);
+      const as = await made(user, at);
+      for (const thread of [[], ['thread']]) {
+        const py = await as(['python3', '/tmp/shadowed.py', at, ...thread]);
+        assert.equal(py.stderr, '', `${at} ${thread}`);
+        assert.deepEqual(py.stdout.split('\n'), SHADOWED, `${at} ${thread}`);
+      }
     }
+    await untouched(kernel);
+    const cone = await made('cone', '/home/cone/l', '/home/cone');
+    assert.equal((await cone(['python3', '-c', "import os; os.chmod('.', 0o700)"])).status, 0);
+    const dot = await kernel.run(
+      [
+        'python3',
+        '/tmp/probe.py',
+        '/home/cone/l/f',
+        '/home/cone/l/d/ttyUSB3/dev',
+        '/sys/class/tty/ttyUSB3/dev',
+      ],
+      { cwd: '/', user: 'dot' }
+    );
+    assert.deepEqual(dot, { status: 0, stdout: 'EACCES\nEACCES\n188:3\n', stderr: '' });
   });
 }
+
+for (const [name, options] of MODES) {
+  test(`Emscripten in ${name} mode, with a physical /sys on the root file system: a link into /sys reaches the generated tree whatever the root holds there, and every change through it is EROFS, for root too (#2500)`, {
+    ...TIMEOUT,
+    skip: options.blocking !== undefined && NO_JSPI,
+  }, async (t) => {
+    const { kernel } = await booted(t, ['wasm-bash', 'wasm-coreutils', 'wasix-python'], options);
+    const made = await shadowed(kernel);
+    for (const [user, at] of [
+      ['cone', '/home/cone/p'],
+      [undefined, '/root/p'],
+    ]) {
+      const as = await made(user, at);
+      const sh = await as(['bash', '-c', SH_SHADOWED, 'bash', at]);
+      assert.deepEqual(sh.stdout.split('\n'), SH_SHOWN, at);
+      assert.deepEqual(sh.stderr.split('\n'), SH_REFUSED, at);
+    }
+    await untouched(kernel);
+  });
+}
+
+test(
+  'bash in its glue, a control: a physical /sys on the root file system changes nothing a link into /sys reaches',
+  TIMEOUT,
+  async (t) => {
+    const seen = [];
+    for (const physical of [false, true]) {
+      const { kernel } = await booted(t, ['wasm-bash', 'wasm-coreutils', 'wasix-python']);
+      const made = await shadowed(kernel, physical);
+      const runs = [];
+      for (const [user, at] of [
+        ['cone', '/home/cone/p'],
+        [undefined, '/root/p'],
+      ]) {
+        const as = await made(user, at);
+        const sh = await as(['bash', '-c', SH_SHADOWED, 'bash', at]);
+        assert.deepEqual(sh.stdout.split('\n').slice(0, 5), SH_SHOWN.slice(0, 5), at);
+        runs.push(sh);
+      }
+      if (physical) await untouched(kernel);
+      seen.push(runs);
+    }
+    assert.deepEqual(seen[1], seen[0]);
+  }
+);
