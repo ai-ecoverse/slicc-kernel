@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: ai-ecoverse/slicc-shared-web/.github/workflows/pipeline.yml@v3.5.5
+    uses: ai-ecoverse/slicc-shared-web/.github/workflows/pipeline.yml@v3.5.6
     secrets:
       AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
       SLICC_ISSUES_TOKEN: ${{ secrets.SLICC_ISSUES_TOKEN }}
@@ -34,6 +34,10 @@ jobs:
     with:
       node-version: '>=26.13.0 <27'
       test-glob: test/integration/{,cf/}*.test.mjs
+      strict-tests: |
+        **/*guard*.test.*
+        **/*security*.test.*
+        test/integration/models.test.mjs
       shards: 8
       timeout-minutes: 30
       review-timeout-minutes: 90

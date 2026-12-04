@@ -143,6 +143,160 @@ const QUIET = `export default async function main(ctx) {
 }
 `;
 
+const FIXTURE = {
+  path: 'ttyUSB4',
+  sys: { idVendor: 'abcd', idProduct: '0001', product: 'fixture' },
+};
+const SWAPPED = {
+  path: 'ttyUSB4',
+  sys: { idVendor: '1234', idProduct: '0001', product: 'fixture' },
+};
+const MODES = [
+  ['kernel', { emscripten: 'kernel' }],
+  ['JSPI', { emscripten: 'kernel', blocking: 'async' }],
+];
+const NO_JSPI = typeof WebAssembly.Suspending !== 'function';
+
+const PY_HEAD = [
+  'import errno, os, sys, threading, time',
+  "if 'thread' in sys.argv[1:]:",
+  '    threading.Thread(target=lambda: None).start()',
+  "p = '/sys/class/tty/ttyUSB3/dev'",
+  'def ident(s):',
+  '    return (s.st_ino, s.st_dev, s.st_mode, s.st_nlink, s.st_uid, s.st_gid, s.st_size, s.st_mtime_ns)',
+  'def same(fd):',
+  '    return ident(os.fstat(fd)) == ident(os.stat(p))',
+  'def fails(step):',
+  '    try:',
+  '        step()',
+  "        return 'ok'",
+  '    except OSError as e:',
+  '        return errno.errorcode[e.errno]',
+];
+
+const PY_OPENS = [
+  ...PY_HEAD,
+  'a = os.open(p, os.O_RDONLY)',
+  'first = os.read(a, 2)',
+  'b = os.open(p, os.O_RDONLY)',
+  'print(first, os.read(b, 64), os.read(a, 64), os.lseek(b, 0, os.SEEK_CUR), os.lseek(a, 0, os.SEEK_CUR))',
+  'print(same(a), same(b), oct(os.fstat(a).st_mode), os.fstat(a).st_nlink)',
+  'os.close(b)',
+  'print(os.pread(a, 64, 0), os.read(a, 64), same(a))',
+  "print(fails(lambda: os.write(a, b'x')), fails(lambda: os.fchmod(a, 0o600)), fails(lambda: os.fchown(a, 1, 1)), fails(lambda: os.utime(a, (1, 1))), fails(lambda: os.open(p, os.O_RDWR)))",
+  'print(same(a))',
+].join('\n');
+
+const PY_FORK = [
+  ...PY_HEAD,
+  'a = os.open(p, os.O_RDONLY)',
+  'os.lseek(a, 2, os.SEEK_SET)',
+  'pid = os.fork()',
+  'if pid == 0:',
+  "    print('child', os.read(a, 64), same(a), fails(lambda: os.write(a, b'x')), flush=True)",
+  '    os._exit(0)',
+  'os.waitpid(pid, 0)',
+  "print('parent', os.lseek(a, 0, os.SEEK_CUR), os.read(a, 64), same(a), flush=True)",
+  'c = os.open(p, os.O_RDONLY)',
+  'r, w = os.pipe()',
+  'pid = os.fork()',
+  'if pid == 0:',
+  '    os.close(w)',
+  '    os.read(r, 1)',
+  "    print('late', os.read(c, 64), same(c), flush=True)",
+  '    os._exit(0)',
+  'os.close(r)',
+  'os.close(c)',
+  "os.write(w, b'x')",
+  'os.waitpid(pid, 0)',
+  "print('after', os.pread(a, 64, 0), same(a))",
+].join('\n');
+
+const PY_SWAP = [
+  ...PY_HEAD,
+  "q = '/sys/class/tty/ttyUSB4/device/../../idVendor'",
+  'a = os.open(q, os.O_RDONLY)',
+  'before = ident(os.fstat(a))',
+  "open('/tmp/opened', 'w').close()",
+  "while not os.path.exists('/tmp/swapped'):",
+  '    time.sleep(0.01)',
+  'pid = os.fork()',
+  'if pid == 0:',
+  "    print('child', os.read(a, 64), ident(os.fstat(a)) == before, flush=True)",
+  '    os._exit(0)',
+  'os.waitpid(pid, 0)',
+  "print('parent', os.pread(a, 64, 0), os.lseek(a, 0, os.SEEK_CUR), open(q).read().strip())",
+].join('\n');
+
+const SH_OPENS = [
+  'p=/sys/class/tty/ttyUSB3/dev',
+  'exec 3<$p 4<$p',
+  'read -n 2 a <&3; read b <&4; read c <&3',
+  'echo "$a $b $c"',
+  'exec 4<&-',
+  'read d <&3; echo "end $? [$d]"',
+  'exec 4<$p; read e <&4; echo "again $e"',
+].join('\n');
+
+const SH_FORK = [
+  'p=/sys/class/tty/ttyUSB3/dev',
+  'exec 3<$p; read -n 2 x <&3',
+  '( read y <&3; echo "child $y" )',
+  'read z <&3; echo "parent $? [$z]"',
+  'exec 4<$p; ( read g </tmp/go; read h <&4; echo "late $h" ) & exec 4<&-; echo go >/tmp/go; wait',
+  'exec 6<$p; ( exec 6<&- ); read v <&6; echo "kept $v"',
+].join('\n');
+
+const SH_INHERIT = [
+  'p=/sys/class/tty/ttyUSB3/dev',
+  'exec 3<$p; read -n 2 x <&3',
+  'stat -L -c "%i %d %f %h %u %g %s %Y" $p /dev/fd/3',
+  'cat <&3; read z <&3; echo "after $? [$z]"',
+  'echo x >&3',
+  ': <>$p',
+  'touch /dev/fd/3',
+  'chmod 600 /dev/fd/3',
+  'stat -L -c "%i %d %f %h %u %g %s %Y" /dev/fd/3',
+].join('\n');
+
+const SH_SWAP = [
+  'q=/sys/class/tty/ttyUSB4/device/../../idVendor',
+  'exec 3<$q; : >/tmp/opened',
+  'while [ ! -e /tmp/swapped ]; do :; done',
+  '( read v <&3; echo "child $v" )',
+  'read w <$q; echo "now $w"',
+].join('\n');
+
+async function until(check) {
+  const end = Date.now() + 120_000;
+  while (!(await check())) {
+    if (Date.now() > end) throw new Error('timed out');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+async function swapped(kernel, run) {
+  const node = await kernel.devices.add(FIXTURE);
+  const done = run();
+  await until(() =>
+    kernel.readFile('/tmp/opened').then(
+      () => true,
+      () => false
+    )
+  );
+  await node.remove();
+  await kernel.devices.add(SWAPPED);
+  await kernel.writeFile('/tmp/swapped', '');
+  return done;
+}
+
+function counted(t) {
+  const ops = new Map();
+  t.after(() => setTestSyscallHook(undefined));
+  setTestSyscallHook(({ op }) => ops.set(op, (ops.get(op) ?? 0) + 1));
+  return (op) => ops.get(op) ?? 0;
+}
+
 async function installDir(kernel, dir, at) {
   const entries = await readdir(dir, { recursive: true, withFileTypes: true });
   for (const entry of entries.filter((e) => e.isFile())) {
@@ -463,3 +617,98 @@ test(
     assert.deepEqual(b, a);
   }
 );
+
+for (const [name, options] of [
+  ['WASIX', {}],
+  ['WASIX on the async host', { blocking: 'async' }],
+]) {
+  const skip = options.blocking !== undefined && NO_JSPI;
+  test(`${name}: two opens of one /sys file are separate descriptions, a fork shares one, and each keeps the file it opened (#2473)`, {
+    ...TIMEOUT,
+    skip,
+  }, async (t) => {
+    const { kernel } = await booted(t, ['wasix-python'], options);
+    await kernel.devices.add(BARE);
+    await kernel.writeFile('/tmp/opens.py', PY_OPENS);
+    await kernel.writeFile('/tmp/fork.py', PY_FORK);
+    await kernel.writeFile('/tmp/swap.py', PY_SWAP);
+    const python = (...args) =>
+      kernel.run(['python3', ...args], { cwd: '/tmp', env: { PYTHON_FORK: 'true' } });
+    for (const thread of [[], ['thread']]) {
+      const opens = await python('opens.py', ...thread);
+      assert.equal(opens.stderr, '', thread.join());
+      assert.deepEqual(opens.stdout.split('\n'), [
+        "b'18' b'188:3\\n' b'8:3\\n' 6 6",
+        'True True 0o100444 1',
+        "b'188:3\\n' b'' True",
+        'EBADF EROFS EROFS EROFS EROFS',
+        'True',
+        '',
+      ]);
+      const forks = counted(t);
+      const fork = await python('fork.py', ...thread);
+      setTestSyscallHook(undefined);
+      assert.equal(fork.stderr, '', thread.join());
+      assert.deepEqual(fork.stdout.split('\n'), [
+        "child b'8:3\\n' True EBADF",
+        "parent 6 b'' True",
+        "late b'188:3\\n' True",
+        "after b'188:3\\n' True",
+        '',
+      ]);
+      assert.equal(forks('proc-fork'), 2, thread.join());
+    }
+    const forks = counted(t);
+    const swap = await swapped(kernel, () => python('swap.py'));
+    setTestSyscallHook(undefined);
+    assert.equal(swap.stderr, '');
+    assert.deepEqual(swap.stdout.split('\n'), [
+      "child b'abcd\\n' True",
+      "parent b'abcd\\n' 5 1234",
+      '',
+    ]);
+    assert.equal(forks('proc-fork'), 1);
+  });
+}
+
+for (const [name, options] of MODES) {
+  test(`Emscripten in ${name} mode: two opens of one /sys file are separate descriptions, a fork or a spawn shares one, and each keeps the file it opened (#2473)`, {
+    ...TIMEOUT,
+    skip: options.blocking !== undefined && NO_JSPI,
+  }, async (t) => {
+    const { kernel, bash } = await booted(t, undefined, options);
+    await kernel.devices.add(BARE);
+    assert.deepEqual(await bash('mkfifo /tmp/go'), { status: 0, stdout: '', stderr: '' });
+    const opens = await bash(SH_OPENS);
+    assert.deepEqual(opens, {
+      status: 0,
+      stdout: '18 188:3 8:3\nend 1 []\nagain 188:3\n',
+      stderr: '',
+    });
+    const forks = counted(t);
+    const fork = await bash(SH_FORK);
+    setTestSyscallHook(undefined);
+    assert.deepEqual(fork, {
+      status: 0,
+      stdout: 'child 8:3\nparent 1 []\nlate 188:3\nkept 188:3\n',
+      stderr: '',
+    });
+    assert.equal(forks('proc-fork'), 3);
+    const inherit = await bash(SH_INHERIT);
+    const lines = inherit.stdout.split('\n');
+    assert.match(lines[0], /^\d+ \d+ 8124 1 0 0 6 \d+$/, inherit.stdout);
+    assert.deepEqual(lines, [lines[0], lines[0], '8:3', 'after 1 []', lines[0], '']);
+    assert.deepEqual(inherit.stderr.split('\n'), [
+      'bash: line 5: echo: write error: Bad file descriptor',
+      'bash: line 6: /sys/class/tty/ttyUSB3/dev: Read-only file system',
+      "touch: cannot touch '/dev/fd/3': Read-only file system",
+      "chmod: changing permissions of '/dev/fd/3': Read-only file system",
+      '',
+    ]);
+    const swapForks = counted(t);
+    const swap = await swapped(kernel, () => bash(SH_SWAP));
+    setTestSyscallHook(undefined);
+    assert.deepEqual(swap, { status: 0, stdout: 'child abcd\nnow 1234\n', stderr: '' });
+    assert.equal(swapForks('proc-fork'), 1);
+  });
+}

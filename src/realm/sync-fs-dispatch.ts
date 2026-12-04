@@ -7,6 +7,7 @@ import {
   deny,
   exclusiveEntryTarget,
   fileWritable,
+  followedCreationTarget,
   type Guard,
   inParent,
   linkable,
@@ -518,9 +519,9 @@ async function guard(
     case 'mkfifo':
       return exclusiveEntryTarget(g, op, path);
     case 'create':
-      if (req.exclusive !== false) return exclusiveEntryTarget(g, op, path);
-      await inParent(g, op, path, 'exclusive');
-      return { path: await walkSafe(g, path, true) };
+      return req.exclusive === false
+        ? followedCreationTarget(g, path)
+        : exclusiveEntryTarget(g, op, path);
     case 'symlink':
       await inParent(g, op, path, 'exclusive');
       return { path: await walkSafe(g, path, false) };

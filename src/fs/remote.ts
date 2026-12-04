@@ -104,6 +104,7 @@ export class RemoteWatch {
   private met: (() => void) | undefined;
   private readonly flushes = new Map<string, PromiseWithResolvers<void>>();
   private settled = false;
+  private unsent: object[] | undefined = [];
   quiet: (() => Promise<void>) | undefined;
   crowd: ((crowded: boolean) => void) | undefined;
   gone: (() => void) | undefined;
@@ -130,10 +131,14 @@ export class RemoteWatch {
     (this.channel as BroadcastChannel & { unref?: () => void }).unref?.();
     const granted = new Promise<void>((resolve) => {
       void this.locks?.request(this.lockOf(this.tab), () => {
+        this.send();
         resolve();
         return new Promise<void>(() => {});
       });
-      if (!this.locks) resolve();
+      if (!this.locks) {
+        this.unsent = undefined;
+        resolve();
+      }
     });
     this.joined = granted
       .then(() => this.join())
@@ -141,7 +146,18 @@ export class RemoteWatch {
         this.settled = true;
         this.recount();
       });
-    this.channel.postMessage({ hello: this.tab, renames: true, keeps: true });
+    this.post({ hello: this.tab, renames: true, keeps: true });
+  }
+
+  private post(data: object): void {
+    if (this.unsent) this.unsent.push(data);
+    else this.channel.postMessage(data);
+  }
+
+  private send(): void {
+    const unsent = this.unsent ?? [];
+    this.unsent = undefined;
+    for (const data of unsent) this.channel.postMessage(data);
   }
 
   private async join(): Promise<void> {
@@ -279,7 +295,7 @@ export class RemoteWatch {
   private greeted(peer: string): void {
     this.arrived(peer);
     const answer = () => {
-      this.channel.postMessage({
+      this.post({
         here: this.tab,
         to: peer,
         renames: true,
@@ -292,12 +308,12 @@ export class RemoteWatch {
       answer();
       return;
     }
-    this.channel.postMessage({ flushing: this.tab, to: peer });
+    this.post({ flushing: this.tab, to: peer });
     void this.quiet().then(answer, answer);
   }
 
   private heard({ tab, renaming, seq }: WatchMessage): void {
-    const ack = () => this.channel.postMessage({ ack: seq, from: this.tab, to: tab });
+    const ack = () => this.post({ ack: seq, from: this.tab, to: tab });
     const heard = this.renaming?.(renaming as PeerRename);
     if (heard !== undefined) void heard.then(ack, ack);
     else ack();
@@ -306,7 +322,7 @@ export class RemoteWatch {
   private announced({ tab, paths, seq, under }: WatchMessage): void {
     const from = tab as string;
     if (typeof under === 'string') {
-      this.channel.postMessage({
+      this.post({
         ack: seq,
         from: this.tab,
         to: from,
@@ -318,7 +334,7 @@ export class RemoteWatch {
     if ((paths as string[]).length > 0) this.others.set(from, paths as string[]);
     else this.others.delete(from);
     this.rebuild();
-    this.channel.postMessage({ ack: seq, from: this.tab, to: from });
+    this.post({ ack: seq, from: this.tab, to: from });
   }
 
   private holdsHeard(data: WatchMessage): void {
@@ -339,7 +355,7 @@ export class RemoteWatch {
       if (kept)
         await keeps?.kept(from, kept.items, kept.paths ?? kept.items.map((item) => item.path));
     } finally {
-      this.channel.postMessage({
+      this.post({
         ack: seq,
         from: this.tab,
         to: from,
@@ -359,7 +375,7 @@ export class RemoteWatch {
     if (held.size > 0) this.peerHolds.set(from, held);
     else this.peerHolds.delete(from);
     this.holdsChanged?.();
-    this.channel.postMessage({ ack: seq, from: this.tab, to: from });
+    this.post({ ack: seq, from: this.tab, to: from });
   }
 
   hold(
@@ -406,7 +422,7 @@ export class RemoteWatch {
     const seq = ++this.seq;
     this.holdsSent++;
     const instance = this.instance === undefined ? {} : { instance: this.instance };
-    this.channel.postMessage({
+    this.post({
       tab: this.tab,
       holds: { add: [...add], drop: [...drop], ...instance },
       seq,
@@ -426,7 +442,7 @@ export class RemoteWatch {
     const paths = new Set<string>();
     this.queries.set(seq, paths);
     try {
-      this.channel.postMessage({ tab: this.tab, seq, under: path, paths: this.mine });
+      this.post({ tab: this.tab, seq, under: path, paths: this.mine });
       await this.acks(seq, this.peers);
       return [...paths];
     } finally {
@@ -448,7 +464,7 @@ export class RemoteWatch {
   ask(to: string, body: Pick<WatchMessage, 'keeping' | 'kept'>, cap: number): Promise<boolean> {
     if (this.departed.has(to)) return Promise.resolve(false);
     const seq = ++this.seq;
-    this.channel.postMessage({ tab: this.tab, to, seq, ...body });
+    this.post({ tab: this.tab, to, seq, ...body });
     return new Promise<boolean>((resolve) => {
       const done = () => {
         clearTimeout(timer);
@@ -522,7 +538,7 @@ export class RemoteWatch {
 
   wrote(path: string): void {
     if (!this.union.has(path) && !this.crowded()) return;
-    this.channel.postMessage({ changed: [path] });
+    this.post({ changed: [path] });
     const now = Date.now();
     if (now - this.pruned < PRUNE_EVERY_MS) return;
     this.pruned = now;
@@ -532,13 +548,13 @@ export class RemoteWatch {
   announce(paths: readonly string[]): Promise<void> {
     this.mine = [...paths];
     const seq = ++this.seq;
-    this.channel.postMessage({ tab: this.tab, paths: this.mine, seq, renames: true });
+    this.post({ tab: this.tab, paths: this.mine, seq, renames: true });
     return this.acks(seq, this.peers);
   }
 
   renamingTree(rename: PeerRename, cap = RENAME_ACK_MAX_MS): Promise<string[]> {
     const seq = ++this.seq;
-    this.channel.postMessage({ tab: this.tab, renaming: rename, seq });
+    this.post({ tab: this.tab, renaming: rename, seq });
     const left = new Set(this.ackers);
     if (left.size === 0) return Promise.resolve([]);
     const began = performance.now();
@@ -559,7 +575,7 @@ export class RemoteWatch {
   }
 
   renamedTree(lock: string): void {
-    this.channel.postMessage({ renamed: lock });
+    this.post({ renamed: lock });
   }
 
   private acks(
