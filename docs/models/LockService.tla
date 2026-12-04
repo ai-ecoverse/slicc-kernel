@@ -88,10 +88,15 @@
    And an assumption, which LockServiceBrokenTiming.cfg drops:
      Timing           a kernel has read what was posted before the leader's tab closed by the
                       time the Web Lock passes to it
-   Known costs, outside the properties: a kernel's first flock() waits for its alive lock's
-   registration, and a signal does not end that wait (its fset carries none, as on main); and
-   the ask of a kernel that closed before its lock was registered stays with the leader, which
-   keeps querying every PRUNE_MS while it does.
+   Answered (LockServicePruneLive.cfg) has a live kernel's LOCK_NB, and the first try of its
+   blocking flock(), answered: the witness wait ends once the lock manager registers the
+   kernel's own alive lock, which nothing else requests. A signal does not end that wait (the
+   fset carries no signal, as on main: taking the process's blocking signal before it would
+   make a free lock answer EINTR to a process with a signal pending); the process sees the
+   signal when flock() returns. Freed covers a closed kernel's flocks and FlockTable.waits at
+   the leader, through a leader crash and adoption too (by hand: three kernels, MaxCrashes = 1,
+   MaxOps = 2, 2.9 M states, 2.7 GB); it does not cover an ask the leader keeps for a witness
+   that never comes (`deferred`), nor the leader's prune() timer while it does.
 
    Bounds: three kernels (two of them are needed for every bug, three for the hand-over ones), one
    crash, MaxOps flock() calls in all: 3 for LockService.cfg (seconds, as npm test runs it), and for
@@ -104,7 +109,7 @@
    after changing the model. LockService.cfg checks the invariants; LockServiceLive.cfg checks
    Interruptible, a liveness property, with the fixes in the code and MaxOps = 2 (seconds; it
    holds at 3 too, in 4 min).
-   The alive-lock configurations: LockServicePrune.cfg (MaxOps = 2, 2.8 M states, 50 s and
+   The alive-lock configurations: LockServicePrune.cfg (MaxOps = 2, 2.9 M states, 55 s and
    260 MB on one core), LockServicePruneLive.cfg (two kernels, MaxOps = 3), and each Broken one
    with two kernels and the fewest calls that break it. The other configurations have
    LateReg = FALSE, MaxCloses = 0 and Pruning = FALSE, and check what they checked before.
@@ -530,9 +535,12 @@ Register(k) ==
 \* the remote kernels the leader's prune() looks at: ownerOf and tokens, made when the leader
 \* reads an ask or an adopt of the kernel after its lead() and since prune() last dropped it
 Tracked(l) ==
-  {o \in Kernels \ ({l} \cup pr.leaked) : ((FixWitness /\ Pruning) => o \in pr.seen) /\
-     \E i \in ((IF reassertAt > pr.cut[o] THEN reassertAt ELSE pr.cut[o]) + 1)..cursor[l] :
-       msgs[i].from = o /\ msgs[i].t \in {"ask", "adopt"}}
+  {o \in Kernels \ ({l} \cup pr.leaked) :
+     \/ table[l][o] # "none"
+     \/ \E w \in waits : w.from = o
+     \/ /\ (FixWitness /\ Pruning) => o \in pr.seen
+        /\ \E i \in ((IF reassertAt > pr.cut[o] THEN reassertAt ELSE pr.cut[o]) + 1)..cursor[l] :
+             msgs[i].from = o /\ msgs[i].t \in {"ask", "adopt"}}
 
 \* prune()'s locks.query() answers
 PruneQuery(l) ==
@@ -609,6 +617,10 @@ Bounded == Quiet => cancelled = {}
 \* the locks and waits of a kernel whose tab closed go, at the leader that tracks them
 Freed == \A k \in Kernels :
   ~alive[k] ~> (leader = NoK \/ (table[leader][k] = "none" /\ \A w \in waits : w.from # k))
+
+\* a live kernel's LOCK_NB, and the first try of a blocking flock(), are answered
+Answered == \A k \in Kernels :
+  (alive[k] /\ pc[k] \in {"set", "wset"}) ~> (pc[k] \notin {"set", "wset"} \/ ~alive[k])
 
 Interruptible == \A k \in Kernels : sig[k] ~> (pc[k] = "idle" \/ ~alive[k])
 ====

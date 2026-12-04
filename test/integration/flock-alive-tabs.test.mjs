@@ -72,6 +72,34 @@ test("a tab whose alive lock is registered late keeps the LOCK_EX it took: the l
   assert.equal(after, 'flock EAGAIN');
 });
 
+test('a tab that closes before its alive lock is registered is granted nothing: another tab takes the same file', {
+  timeout: 240_000,
+}, async (t) => {
+  const first = await leader(t);
+  await first.sh('rm -f d.* && : > d.lock');
+  const late = await tab(
+    first.page,
+    '/rename/pause-worker.js?id=gone&lockDelay=60000&lockName=slicc-locks-alive'
+  );
+  late
+    .sh('touch d.asking; flocktest open 0 rw d.lock flock 0 ex touch d.held await d.end')
+    .catch(() => undefined);
+  await until(first.sh, 'd.asking');
+  await delay(1500);
+  await late.page.close();
+  const soon = await exclusiveOnce(first.sh, 'd.lock');
+  await first.sh('flocktest open 0 rw d.lock flock 0 un');
+  await delay(3000);
+  const later = await tryEx(first.sh, 'd.lock');
+  const held = (await first.sh('test -e d.held && echo held || echo never')).stdout.trim();
+  console.log(
+    `after the unregistered tab closed: ${soon.join(', ')}; 3 s later: ${later}; it ${held}`
+  );
+  assert.equal(soon.at(-1), 'flock ok');
+  assert.equal(later, 'flock ok');
+  assert.equal(held, 'never');
+});
+
 test('a LOCK_EX of a tab that closes goes to another tab once the leader sees its alive lock gone', {
   timeout: 240_000,
 }, async (t) => {
