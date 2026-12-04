@@ -17,6 +17,7 @@ import {
   probed,
   probeEvents,
   probeWorker,
+  shapeProblem,
   shapes,
 } from './survivor-probes.mjs';
 import { survivorView } from './survivor-view.mjs';
@@ -80,14 +81,10 @@ test(`instrumented workers give the uninstrumented results, keep every native me
   t.diagnostic(JSON.stringify({ took, seen, boots, known, peer, moves }));
   assert.ok(setups.plain, 'the uninstrumented control did not run');
   assert.deepEqual(seen, setups.plain);
-  assert.deepEqual(
-    boots.map((b) => b.role).sort(),
-    ['mover', 'peer', 'survivor'],
-    JSON.stringify(boots)
-  );
-  assert.ok(
-    boots.every((b) => b.same),
-    JSON.stringify(boots)
+  assert.equal(
+    shapeProblem(boots, ['survivor', 'mover', 'peer']),
+    null,
+    'instrument: ' + JSON.stringify(boots)
   );
   assert.equal(moves?.libMovesAfter, BIG, JSON.stringify(report.replays));
   const outcome = (p) => p && [p.path, p.ret === 0 ? 0 : p.errno];
@@ -138,11 +135,8 @@ async function instrumented(page, report, cut) {
     shell = report.shells.survivor[0],
     seen = predicates(shell),
     boots = shapes(await probeEvents(page));
-  assert.ok(
-    ['survivor', 'mover'].every((role) => boots.some((b) => b.role === role)) &&
-      boots.every((b) => b.same),
-    'instrument: a native shape changed ' + JSON.stringify(boots)
-  );
+  const problem = shapeProblem(boots, ['survivor', 'mover']);
+  assert.equal(problem, null, `instrument: ${problem} ${JSON.stringify(boots)}`);
   assert.equal(mover?.libMovesBefore, cut, 'instrument: ' + JSON.stringify(report.replays));
   assert.ok(seen.a && seen.b, 'instrument: predicates not recorded ' + JSON.stringify(shell));
   return seen;

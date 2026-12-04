@@ -12,7 +12,9 @@ export function listen(tab, key) {
     const events = [],
       channel = new BroadcastChannel('survivor-probes:' + k);
     channel.onmessage = ({ data }) => events.push(data);
-    window.probeLog = { events, channel };
+    const ask = new BroadcastChannel('survivor-probes-ask:' + k);
+    window.probeLog = { events, channel, ask };
+    ask.postMessage('boot');
     return true;
   }, key);
 }
@@ -219,16 +221,31 @@ export function shellProbes(events, { role = 'survivor', dir, at }) {
 }
 
 export function shapes(events) {
-  return events
-    .filter((e) => e.kind === 'boot')
-    .map((e) => ({
-      kernel: short(e.ctx),
-      role: e.role,
-      same: JSON.stringify(e.before) === JSON.stringify(e.after),
-      ...(JSON.stringify(e.before) === JSON.stringify(e.after)
-        ? { move: Object.keys(e.before).filter((k) => k.endsWith('.move') && e.before[k].own) }
-        : { before: e.before, after: e.after }),
-    }));
+  const by = new Map();
+  for (const e of events) {
+    if (e.kind !== 'boot') continue;
+    const same = JSON.stringify(e.before) === JSON.stringify(e.after),
+      seen = by.get(e.ctx);
+    if (seen?.same && !same) Object.assign(seen, { same, before: e.before, after: e.after });
+    else if (!seen)
+      by.set(e.ctx, {
+        kernel: short(e.ctx),
+        role: e.role,
+        same,
+        ...(same
+          ? { move: Object.keys(e.before).filter((k) => k.endsWith('.move') && e.before[k].own) }
+          : { before: e.before, after: e.after }),
+      });
+  }
+  return [...by.values()];
+}
+
+export function shapeProblem(boots, roles) {
+  const missing = roles.filter((role) => !boots.some((b) => b.role === role));
+  if (missing.length) return `no shape report from ${missing.join(', ')}`;
+  const changed = boots.filter((b) => !b.same);
+  if (changed.length) return `a native shape changed in ${changed.map((b) => b.kernel).join(', ')}`;
+  return null;
 }
 
 export function predicates(shell) {

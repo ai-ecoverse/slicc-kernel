@@ -431,3 +431,5 @@ if (role !== 'mover') {
 }
 
 emit('boot', { before, after: shapeOf() });
+const asks = new BroadcastChannel('survivor-probes-ask:' + key);
+asks.onmessage = () => emit('boot', { before, after: shapeOf(), asked: true });
