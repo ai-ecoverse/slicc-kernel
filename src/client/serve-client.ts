@@ -126,12 +126,13 @@ async function fsCall(
   method: string,
   args: unknown[],
   owner?: Owner & { umask: number },
-  g?: Guard
+  guard?: Guard
 ): Promise<Answer> {
   const path = (i: number) => fs.resolvePath('/', String(args[i]));
+  const g = guard && { ...guard, fs };
   if (g && method === 'mkdir') {
     const own = owner && made(owner);
-    await mkdirParents({ ...g, fs }, path(0), fs, own);
+    await mkdirParents(g, path(0), fs, own);
     return { result: true };
   }
   if (g) {

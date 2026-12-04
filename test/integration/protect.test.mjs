@@ -83,6 +83,54 @@ test('a protected prefix is read-only for every process, root included, and for 
   assert.equal(other.stdout.trim(), 'rc=1');
 });
 
+test('on the OPFS root a client connected with a writer tag removes, renames and links under a protected path, while one without it gets EROFS and a writer bound to a user still needs write permission (#2541)', async (t) => {
+  const { page, read, list, exists } = await booted(chrome, t, {
+    protect: { paths: ['/opt/agent'], writers: ['bios-installer'] },
+  });
+  const got = await page.evaluate(async () => {
+    const code = (p) =>
+      p.then(
+        () => 'ok',
+        (e) => e.code
+      );
+    await window.kernel.users.add({ name: 'cone' });
+    const open = async (options) => window.attachKernel(await window.kernel.connect(options));
+    const writer = await open({ tag: 'bios-installer' });
+    const plain = await open({ tag: 'agent' });
+    const cone = await open({ user: 'cone', tag: 'bios-installer' });
+    await writer.fs.mkdir('/opt/agent/d/sub');
+    await writer.fs.mkdir('/opt/agent/e');
+    for (const name of ['a', 'b', 'c', 'sub/f'])
+      await writer.fs.writeFile(`/opt/agent/d/${name}`, name);
+    const refused = [
+      await code(plain.fs.rm('/opt/agent/d/a')),
+      await code(plain.fs.rename('/opt/agent/d/b', '/opt/agent/e/b')),
+      await code(plain.fs.symlink('c', '/opt/agent/d/l')),
+      await code(cone.fs.rm('/opt/agent/d/a')),
+      await code(cone.fs.rename('/opt/agent/d/b', '/opt/agent/e/b')),
+      await code(cone.fs.symlink('c', '/opt/agent/d/l')),
+    ];
+    const done = [
+      await code(writer.fs.rm('/opt/agent/d/a')),
+      await code(writer.fs.rm('/opt/agent/d/sub')),
+      await code(writer.fs.rename('/opt/agent/d/b', '/opt/agent/e/b')),
+      await code(writer.fs.symlink('c', '/opt/agent/d/l')),
+      await writer.fs.readlink('/opt/agent/d/l'),
+      new TextDecoder().decode(await writer.fs.readFile('/opt/agent/d/l')),
+    ];
+    for (const client of [writer, plain, cone]) client.close();
+    return { refused, done };
+  });
+  assert.deepEqual(got, {
+    refused: ['EROFS', 'EROFS', 'EROFS', 'EACCES', 'EACCES', 'EACCES'],
+    done: ['ok', 'ok', 'ok', 'ok', 'c', 'c'],
+  });
+  assert.deepEqual(await list('opt/agent/d'), ['c']);
+  assert.deepEqual(await list('opt/agent/e'), ['b']);
+  assert.equal(await read('opt/agent/e/b'), 'b');
+  assert.equal(await exists('opt/agent/d/a'), false);
+});
+
 test('a program whose files differ from the hashes the page knows does not run, and one that matches does, asked once', async (t) => {
   const fixture = await readFile(new URL('./fixtures/jstest/bin/echo.mjs', import.meta.url));
   const digest = createHash('sha256').update(fixture).digest('hex');
