@@ -95,7 +95,7 @@
     "@ai-ecoverse/wasm-jq": "1.8.2-6",
     "@ai-ecoverse/wasm-procps": "4.0.7-6",
     "@ai-ecoverse/wasm-screen": "5.0.1-16",
-    "@ai-ecoverse/wasm-sqlite3": "3.54.1-1",
+    "@ai-ecoverse/wasm-sqlite3": "3.54.1-2",
     "@ai-ecoverse/wasm-tar": "1.35.0-9",
     "@ai-ecoverse/wasm-tls-engine": "4.3.0-2",
     "@ai-ecoverse/wasm-util-linux": "2.42.4-7",
