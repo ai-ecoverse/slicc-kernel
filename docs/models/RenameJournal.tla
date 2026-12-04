@@ -8,7 +8,8 @@
    no native move(), so the rename copies it (usePrivateCopy throws PRIVATE_COPY, privateOp takes
    PrivateRename.exclusive). A kernel is one boot: its tab or process may stop at any step, and the
    next boot runs reconcile(), which replays what the journal holds before the kernel serves any
-   call. Steps, each an await of the code; most may fail with an I/O error:
+   call. The orphan-pass name index for shared-root creates (DepartingCreate) does not select
+   records or change these private replay steps. Steps, each an await of the code; most may fail with an I/O error:
      RStart        PrivateRename.exclusive: waits for the calls in flight on the two names (drain)
                    and admits no new ones until the rename returns
      RIntend       intend(): the intent record {from, to, root, privateCopy} in the meta store
@@ -113,10 +114,10 @@
      src/fs/opfs.ts OpfsFs.syncSourceReservation d5f850c4
      src/fs/opfs.ts OpfsFs.reservedOp 89ed1144
      src/fs/opfs.ts OpfsFs.intend 0c3503c7
-     src/fs/opfs.ts OpfsFs.finishRenames 3686d225
+     src/fs/opfs.ts OpfsFs.finishRenames a4267fac
      src/fs/opfs.ts OpfsFs.replayWithLock e745637b
      src/fs/opfs.ts OpfsFs.finishRename 67f74c21
-     src/fs/opfs.ts OpfsFs.replayRecord f7022174
+     src/fs/opfs.ts OpfsFs.replayRecord cc79b787
      src/fs/opfs.ts OpfsFs.resumeCopiedTree 809274ea
      src/fs/opfs.ts OpfsFs.reconcile 0b75ecbd
      src/fs/rename-cleanup.ts localCleanup 0009d9c7

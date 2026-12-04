@@ -9,7 +9,8 @@
    Check: settledRename tests the name and resolved parent. A final alias can hide the crossing.
    Admit: admittedListing's continuation, with no await after Check: it checks busyAt again and
    registers c in listings and snapshots renamingDirs for its own lookups, its older renames.
-   Settle: peerOp waits in peerSettled while P's move is known, then adds c to inflight.
+   Settle: peerOp waits in peerSettled while P's move is known, then inPeers adds c to inflight.
+   Joined creates additionally check orphan work (DepartingCreate); a listing does not.
    Resolve: walkLink may look up an intermediate directory for '..'. A final symlink redirects to
    the tree in located. If either reaches an earlier, unfinished rename, Yield unwinds the peer
    call; Leave drops the listing before waiting outside admission. Retry checks the original path after R.
@@ -48,7 +49,8 @@
    src/fs/opfs.ts OpfsFs.listingsDrained c908cd28
    src/fs/opfs.ts OpfsFs.moveTo d4735f14
    src/fs/opfs.ts OpfsFs.admitted 9e5e5af9
-   src/fs/opfs.ts OpfsFs.peerOp 8ef45920
+   src/fs/opfs.ts OpfsFs.peerOp 9589d3ac
+   src/fs/opfs.ts OpfsFs.inPeers 42d8fa45
    src/fs/opfs.ts OpfsFs.heardRename 1e97a008
    src/fs/opfs.ts OpfsFs.listing 00127f52
    src/fs/opfs.ts OpfsFs.located bea7445f
