@@ -9,6 +9,8 @@ import {
 } from './types.ts';
 
 export const UNLINKED_DIR = '.slicc-unlinked';
+export const DIRECTORY_NAMESPACE = Symbol('directory namespace');
+type Mark = string | typeof DIRECTORY_NAMESPACE;
 
 export interface Replacements {
   settled(path: string): Promise<void>;
@@ -26,7 +28,7 @@ export class PathMarks {
   private readonly touched = new Map<string, number>();
   private readonly flying = new Map<string, number>();
   private readonly waiting = new Set<() => void>();
-  private readonly active = new Map<Promise<void>, string>();
+  private readonly active = new Map<Promise<void>, Mark>();
   private readonly naming = new Map<Promise<void>, readonly string[]>();
 
   generation(): number {
@@ -75,7 +77,7 @@ export class PathMarks {
     this.naming.set(promise, paths);
     try {
       if (this.active.size) {
-        const pending = [...this.active].filter(([, at]) => paths.some((p) => within(at, p)));
+        const pending = [...this.active].filter(([, at]) => conflicts(at, paths));
         await Promise.all(pending.map(([done]) => done));
       }
       return await op();
@@ -85,15 +87,14 @@ export class PathMarks {
     }
   }
 
-  async metadata<T>(path: string, op: () => Promise<T>): Promise<T> {
-    while (this.naming.size) {
-      const pending = [...this.naming].filter(([, paths]) => paths.some((p) => within(path, p)));
-      if (!pending.length) break;
-      await Promise.all(pending.map(([done]) => done));
-    }
+  async metadata<T>(path: Mark, op: () => Promise<T>): Promise<T> {
     const { promise, resolve } = Promise.withResolvers<void>();
     this.active.set(promise, path);
     try {
+      if (this.naming.size) {
+        const pending = [...this.naming].filter(([, paths]) => conflicts(path, paths));
+        await Promise.all(pending.map(([done]) => done));
+      }
       return await op();
     } finally {
       this.active.delete(promise);
@@ -187,6 +188,9 @@ type LookupOp = (typeof LOOKUP_OPS)[number];
 
 const within = (path: string, target: string) =>
   path === target || target === '/' || path.startsWith(`${target}/`);
+
+const conflicts = (at: Mark, names: readonly string[]) =>
+  at === DIRECTORY_NAMESPACE || names.some((name) => within(at, name));
 
 const TOUCHED_MAX = 4096;
 const parentOf = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/';
@@ -443,9 +447,9 @@ export class UnlinkedKeeper {
         const [source, target] = await Promise.all(
           [from, to].map((p) => entryKey(fs.resolvePath('/', p)))
         );
-        if (target === source) return move();
         const beforeKeep = check && (() => check(fs));
         await keeper.marks.namingOperation([source, target], async () => {
+          if (target === source) return move();
           const kept = await keeper.peerKeep(target, true, async () => {
             if (beforeKeep) await beforeKeep();
             return keeper.renamable(source, target);

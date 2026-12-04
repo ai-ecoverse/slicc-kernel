@@ -4,12 +4,17 @@
    one peer tab on the root. The peer renames f to moved and may create a different FIFO at f. The writer
    can require that rename first, then try either name. The tabs do not share pipe ends.
 
-   Enter/Check: spawnOpen takes atDirectory, validates the held directory and openNamed
-   checks the path and access. checked identifies the node at that check, not a live handle.
+   Enter: Launcher.heldFor registers DIRECTORY_NAMESPACE with PathMarks.metadata before
+   requesting the exclusive Web Lock under MountTable.atDirectory. No same-tab naming
+   operation competes in this model, so registration and the snapshot of older naming
+   operations are internal steps before the grant. Check: spawnOpen validates the held
+   directory and openNamed checks the path and access. checked is an id, not a live handle.
    Bind: bindNamedFifo stats the target; FifoTable.bind registers a reader in the table
    keyed by dev:ino and snapshots writeOpens before returning the waiting function. No
    await separates entry creation, incrementing the reader count and notifying waiters.
-   LeaveAdmission: the atDirectory callback has returned; the exclusive Web Lock is released.
+   LeaveAdmission: the callback returns the bound wait function. The Web Lock is released,
+   then mount protection and the local PathMarks registration end. Only the Web Lock is
+   visible to this model's peer; openVfs cannot invoke the function until all three end.
    Wait/Meet/Install: openVfs calls the returned function, waits if necessary and installs
    the returned OpenFile. written records even a writer that opened and closed in the gap.
    RequestMove/GrantMove/Move/ReleaseMove/Replace: a shared namespace request, grant,
@@ -37,7 +42,7 @@
    src/kernel/fifo.ts FifoTable.notify 77b1e4c6
    src/kernel/process.ts WasmProcess.cancelSignal 97ab4d60
    src/kernel/process.ts WasmProcess.blockingSignal 04648781
-   src/fs/unlinked.ts PathMarks.metadata ee2e9442
+   src/fs/unlinked.ts PathMarks.metadata b5127326
    src/mount/mount-fs.ts MountTable.atDirectory cd54c2b0
    src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
    src/kernel/process.ts WasmProcess.spawnOpen ee16676c
@@ -56,7 +61,7 @@
    src/kernel/fifo.ts FifoTable.release 2a60ac4d
    src/kernel/fifo.ts FifoTable.drop fc0de8f0
    src/kernel/fifo.ts FifoTable.end bef9908a
-   src/launcher.ts Launcher.heldFor 455b48ee
+   src/launcher.ts Launcher.heldFor 405f2dab
    src/fs/opfs.ts OpfsFs.directoryChange dd0d524b
    src/fs/opfs.ts OpfsFs.directoryNamespace 7de314c8
 *)
