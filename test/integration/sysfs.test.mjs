@@ -994,3 +994,89 @@ test(
     assert.deepEqual(r, { status: 0, stdout: `${LINK_READS.join('\n')}\n`, stderr: '' });
   }
 );
+
+const PY_BACKED = [
+  'import errno, os, sys',
+  "p = '/sys/class/tty/ttyUSB3/'",
+  'def fails(step):',
+  '    try:',
+  '        os.close(step())',
+  "        return 'ok'",
+  '    except OSError as e:',
+  '        return errno.errorcode[e.errno]',
+  'def seen(x):',
+  '    fd = os.open(x, os.O_RDONLY)',
+  '    s, t = os.fstat(fd), os.stat(x)',
+  '    data = os.read(fd, 64).split()[0].decode()',
+  '    os.close(fd)',
+  '    return (data, oct(s.st_mode), s.st_uid, s.st_ino == t.st_ino)',
+  'os.chdir(sys.argv[1])',
+  "for x in (p + 'dev', 'f', 'd/ttyUSB3/dev', p + 'uevent', 'u', 'd/ttyUSB3/uevent'):",
+  '    print(x, *seen(x))',
+  "print(os.stat('f').st_ino == os.stat('d/ttyUSB3/dev').st_ino != os.stat(p + 'dev').st_ino, os.stat('u').st_ino == os.stat(p + 'uevent').st_ino)",
+  "own = [fails(lambda: os.open('f', os.O_WRONLY))] if sys.argv[2:] else []",
+  "print(*own, *[fails(lambda: os.open(x, flags, 0o644)) for x in ('u', 'd/ttyUSB3/uevent') for flags in (os.O_WRONLY, os.O_WRONLY | os.O_CREAT, os.O_RDWR)])",
+  'print(sorted(os.listdir(p)))',
+].join('\n');
+
+const BACKED = [
+  '/sys/class/tty/ttyUSB3/dev 188:3 0o100444 0 True',
+  'f physical 0o100644 0 True',
+  'd/ttyUSB3/dev physical 0o100644 0 True',
+  '/sys/class/tty/ttyUSB3/uevent MAJOR=188 0o100444 0 True',
+  'u MAJOR=188 0o100444 0 True',
+  'd/ttyUSB3/uevent MAJOR=188 0o100444 0 True',
+  'True True',
+  'EACCES EROFS EROFS EROFS EROFS EROFS EROFS',
+  "['dev', 'subsystem', 'uevent']",
+  '',
+];
+
+const SH_BACKED = [
+  'cd "$1"',
+  'for x in /sys/class/tty/ttyUSB3/dev f d/ttyUSB3/dev /sys/class/tty/ttyUSB3/uevent u d/ttyUSB3/uevent; do read -r v <$x; echo "$x $v $(stat -L -c "%f %u" $x)"; done',
+  ': >>f; : >>u; : <>d/ttyUSB3/uevent; ls /sys/class/tty/ttyUSB3 | tr "\\n" " "',
+].join('\n');
+
+for (const [name, options] of MODES) {
+  test(`Emscripten in ${name} mode and WASIX on its host, with a physical /sys on the root file system: a link reaches the generated file only where the file system has no file of its own, and that one stays read-only, for root too (#2493)`, {
+    ...TIMEOUT,
+    skip: options.blocking !== undefined && NO_JSPI,
+  }, async (t) => {
+    const { kernel } = await booted(t, ['wasm-bash', 'wasm-coreutils', 'wasix-python'], options);
+    await kernel.devices.add(BARE);
+    await kernel.users.add({ name: 'cone' });
+    await kernel.writeFile('/sys/class/tty/ttyUSB3/dev', 'physical\n');
+    await kernel.writeFile('/tmp/backed.py', PY_BACKED);
+    const links = (at) =>
+      `import os; os.mkdir('${at}'); [os.symlink(t, '${at}/' + l) for t, l in [('/sys/class/tty/ttyUSB3/dev', 'f'), ('/sys/class/tty/ttyUSB3/uevent', 'u'), ('/sys/class/tty', 'd')]]`;
+    for (const [user, at] of [
+      ['cone', '/home/cone/p'],
+      [undefined, '/root/p'],
+    ]) {
+      const as = (argv) => kernel.run(argv, { cwd: '/', ...(user && { user }) });
+      assert.equal((await as(['python3', '-c', links(at)])).status, 0, at);
+      const py = await as(['python3', '/tmp/backed.py', at, ...(user ? [user] : [])]);
+      assert.equal(py.stderr, '', at);
+      const shown = user ? BACKED : BACKED.map((line) => line.replace('EACCES ', ''));
+      assert.deepEqual(py.stdout.split('\n'), shown, at);
+      if (!user) continue;
+      const sh = await as(['bash', '-c', SH_BACKED, 'bash', at]);
+      assert.deepEqual(sh.stdout.split('\n'), [
+        '/sys/class/tty/ttyUSB3/dev 188:3 8124 0',
+        'f physical 81a4 0',
+        'd/ttyUSB3/dev physical 81a4 0',
+        '/sys/class/tty/ttyUSB3/uevent MAJOR=188 8124 0',
+        'u MAJOR=188 8124 0',
+        'd/ttyUSB3/uevent MAJOR=188 8124 0',
+        'dev subsystem uevent ',
+      ]);
+      assert.deepEqual(sh.stderr.split('\n'), [
+        'bash: line 3: f: Permission denied',
+        'bash: line 3: u: Read-only file system',
+        'bash: line 3: d/ttyUSB3/uevent: Read-only file system',
+        '',
+      ]);
+    }
+  });
+}
