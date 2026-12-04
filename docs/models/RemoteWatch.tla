@@ -85,7 +85,9 @@
    mourn that finds no lock finds a closed tab), LockService's shared(), which also makes an
    open announce its hold (hold() then sends nothing while the tab has no peer), and the second
    announceHeld() after the ids are bound. An ack nobody waits for is not sent. Two concurrent
-   prune()s are one.
+   prune()s are one. CreateWitness covers a storage result, not an open hold. A newly
+   created file's hold announcement does not wait for acks: removal before the peer
+   receives it is not covered by HeldKept or by CreateWitness.
 
    Bounds: three tabs for RemoteWatch.cfg (two up, sharing the root, one holding f, and one
    joining that removes it; one close, one write-prune, keep asks after the remover's look left

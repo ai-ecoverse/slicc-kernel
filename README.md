@@ -1923,6 +1923,28 @@ For the kernel:
 - A violation on the code as it is is a bug to fix, with a test of `test/integration` that drives
   the trace against the real code and fails before the fix. Never weaken a property to get a pass.
 
+#### CreateWitness
+
+Only the internal base-root storage method can request a creation witness:
+`OpfsFs.createExclusive(path, owner, checkedParent, 'witness')` resolves to
+`{ path, heldFile, fid }` for a regular file. The handle comes from the create, and the id
+is committed with the new file's metadata. A collision or failed transaction returns no
+witness. Without the fourth argument the method still resolves to `undefined` and does
+not allocate a witness, assign a file id, or resolve a handle for the result. The
+operation does not look up the finished file by name. The result describes the creation,
+not the current occupant of that name or a right to reopen it.
+
+No guest runtime requests this result. It does not install a descriptor, grant rights,
+change users-off materialization, enable append continuation, or extend driver protocol
+1.6. The intended caller is the missing shared-root append open; it still needs a way
+to seed the ordinary open-file description in the authorized view.
+
+`CreateWitness.cfg` checks a claim, metadata commit and result with one competing file
+and an overlapping id assignment. Its four broken configurations accept a collision,
+publish before commit, substitute a new lookup, or report an id other than the one
+committed. Neither this model nor RemoteWatch's existing-file `HeldKept` covers a
+removal that beats a new file's unacknowledged hold announcement.
+
 #### LockService
 
 `flock(2)` across kernels on one root: `LockService` in `src/kernel/lock-service.ts` over
