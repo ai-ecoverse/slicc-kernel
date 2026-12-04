@@ -165,6 +165,7 @@ async function independentCreate(t, fs, meta, queued) {
 
 for (const mode of [
   'destination after replay starts',
+  'destination with undelayed join',
   'aliased source during discovery',
   'create after replay starts',
   'mkdir after replay starts',
@@ -173,6 +174,8 @@ for (const mode of [
     const { root, source, target, meta, fs, remote, holder, id, lock, intent, alive, gone } =
       await setup(t);
     const early = mode.startsWith('aliased'),
+      undelayed = mode.endsWith('undelayed join'),
+      order = [],
       reading = Promise.withResolvers(),
       indexed = Promise.withResolvers(),
       inside = Promise.withResolvers(),
@@ -191,6 +194,18 @@ for (const mode of [
         return under(p);
       });
     }
+    if (undelayed) {
+      const scan = fs.finishRenames,
+        claim = fs.copyInto;
+      t.mock.method(fs, 'finishRenames', function (...args) {
+        order.push('scan');
+        return scan.apply(this, args);
+      });
+      t.mock.method(fs, 'copyInto', function (...args) {
+        order.push('claim');
+        return claim.apply(this, args);
+      });
+    }
     const move = fs.moveChild;
     t.mock.method(fs, 'moveChild', async function (f, dir, n) {
       if (n === 'last') {
@@ -203,6 +218,7 @@ for (const mode of [
             return done;
           },
         });
+        if (undelayed) order.push('transfer');
         inside.resolve();
         await release.promise;
       }
@@ -228,7 +244,8 @@ for (const mode of [
         joining.resolve();
         const answer = await pending;
         assert.equal(answer, false);
-        if (!early) await inside.promise;
+        if (undelayed) order.push('join returned false');
+        else if (!early) await inside.promise;
         return answer;
       },
       { times: 1 }
@@ -267,12 +284,15 @@ for (const mode of [
       assert.equal(fs.amongPeers(), false);
       assert.equal(await bytes(target, 'first'), 'first');
       assert.equal(await bytes(source, 'last'), 'recovered');
-      const disposition = await Promise.race([gated.promise.then(() => 'waited'), result]);
+      const disposition = undelayed
+        ? undefined
+        : await Promise.race([gated.promise.then(() => 'waited'), result]);
       assert.equal(await fs.readFile('/unrelated'), 'unchanged');
       await independentCreate(t, fs, meta, mode.startsWith('create'));
       await fs.writeFile('/independent', 'ok');
       assert.equal(await bytes(root, 'independent'), 'ok');
       const visible = await bytes(target, 'last').catch((e) => e.name);
+      if (undelayed) order.push('released');
       release.resolve();
       await fs.replaying;
       const actual = {
@@ -288,7 +308,7 @@ for (const mode of [
       };
       assert.deepEqual(actual, {
         discovery: early ? 'waited' : undefined,
-        disposition: 'waited',
+        disposition: undelayed ? undefined : 'waited',
         visible: 'NotFoundError',
         result: early ? 'ok' : mode.startsWith('mkdir') ? 'ENOENT' : 'EEXIST',
         first: 'first',
@@ -297,6 +317,10 @@ for (const mode of [
         children: ['first', 'last'],
         intents: 0,
       });
+      if (undelayed) {
+        assert.deepEqual(order, ['scan', 'join returned false', 'transfer', 'released', 'claim']);
+        assert.equal(await bytes(root, 'template'), 'arriving');
+      }
       if (early) assert.equal(await bytes(root, 'out'), 'recovered');
     } finally {
       allowIndex = true;
