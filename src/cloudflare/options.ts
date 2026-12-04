@@ -1,6 +1,7 @@
 import type { CdpLeaseOptions } from '../cdp/lease.ts';
 import type { CdpHook } from '../cdp/types.ts';
 import type { CronClock } from '../cron/clock.ts';
+import type { FacadeSpecs } from '../facade/types.ts';
 import type { DenialHook } from '../fs/dac.ts';
 import type { MetaStore } from '../fs/meta.ts';
 import type { Protection } from '../fs/protect.ts';
@@ -55,6 +56,7 @@ export interface CloudflareKernelOptions {
   onDenial?: DenialHook;
   sealed?: SealedOption;
   requests?: EmbedderHook;
+  facades?: FacadeSpecs;
   approve?: ApproveHook;
   cdp?: CdpHook;
   protect?: Protection;
