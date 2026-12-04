@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
-import { compileFunction } from 'node:vm';
 import { createNodeKernel } from '../../dist/node.js';
 import { directoryAliases } from '../../src/realm/live-directory.ts';
 import { createLiveVfsPlugin, finalDots } from '../../src/realm/live-vfs-fs.ts';
@@ -18,12 +16,7 @@ import {
   SAB_STATE_READY,
   sabViews,
 } from '../../src/realm/sync-sab-wire.ts';
-
-async function glueFs() {
-  const glue = await readFile(new URL('fixtures/dotaccess/bin/dotaccess', import.meta.url), 'utf8');
-  const load = compileFunction(`${glue}\nreturn FS;`, ['Module', 'require', '__dirname']);
-  return load({ instantiateWasm: () => ({}) }, createRequire(import.meta.url), '.');
-}
+import { glueFs } from './glue-fs.mjs';
 
 test('opening, checking and closing a glue directory lease does not refetch unrelated directory metadata with an idle peer', async (t) => {
   const fs = await glueFs();

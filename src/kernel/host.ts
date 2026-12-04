@@ -170,7 +170,7 @@ export interface SpawnWasmOptions {
     since: number,
     held: readonly string[]
   ) => { now: number; renames: Array<[string, string]> };
-  fileId?: (path: string) => Promise<string | undefined> | undefined;
+  fileId?: SyncFsTokenEntry['fileId'];
   mountedExtent?: (path: string, ino: number) => Promise<MountedFileExtent | undefined> | undefined;
   announceHold?: (
     path: string,
@@ -589,8 +589,7 @@ function holdingToken(
     ...(opts.announceHold ? { announceHold: opts.announceHold } : {}),
     ...(opts.renameSeq ? { renameSeq: opts.renameSeq } : {}),
     ...(opts.program.abi === 'wasi' && { preopened: opts.fds.preopened.bind(opts.fds) }),
-    hold: (path, on, open, real, handle, ino, fid, access, mounted) =>
-      holds.hold(path, on, open, real, handle, ino, fid, access, mounted),
+    hold: holds.hold.bind(holds),
     accessOf: (handle) => holds.accessOf(handle),
     boundIno: holds.boundIno.bind(holds),
     heldIdentity: holds.heldIdentity.bind(holds),

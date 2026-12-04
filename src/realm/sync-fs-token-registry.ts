@@ -1,5 +1,5 @@
 import type { Created, Dac } from '../fs/dac.ts';
-import type { CreateTarget, KernelFs, LinkSource } from '../fs/types.ts';
+import type { BindFile, CreateTarget, FileWitness, KernelFs, LinkSource } from '../fs/types.ts';
 import type { KeptFile, Replacements } from '../fs/unlinked.ts';
 import type { Cred } from '../kernel/cred.ts';
 import type { MountedFileExtent } from '../mount/mount-fs.ts';
@@ -23,14 +23,15 @@ export interface SyncFsTokenEntry {
     ino?: number,
     fid?: string,
     access?: number,
-    mounted?: MountedFileExtent
+    mounted?: MountedFileExtent,
+    witness?: FileWitness
   ) => number | undefined;
   accessOf?: (handle: number) => number | undefined;
   keptFor?: (handle: number) => KeptFile | undefined;
   heldAt?: (handle: number) => string | undefined;
-  heldIdentity?: (handle: number) => { ino: number; fid?: string } | undefined;
+  heldIdentity?: (handle: number) => ({ ino: number; fid?: string } & FileWitness) | undefined;
   boundIno?: (handle: number) => { ino: number; fid?: string; doubt: number } | undefined;
-  fileId?: (path: string) => Promise<string | undefined> | undefined;
+  fileId?: BindFile;
   mountedExtent?:
     | ((path: string, ino: number) => Promise<MountedFileExtent | undefined> | undefined)
     | undefined;

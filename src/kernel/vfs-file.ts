@@ -3,7 +3,10 @@ import { type DetachedInode, detachedInode, reopenError } from '../fs/detached-i
 import { DetachedWrites } from '../fs/detached-writes.ts';
 import { AsyncRangedFile, type AsyncRangedIo } from '../fs/ranged.ts';
 import {
+  type AppendOptions,
+  type BindFile,
   type CheckedParent,
+  type FileWitness,
   fsError,
   type KernelFs,
   mayLink,
@@ -42,7 +45,7 @@ export interface VfsFileFs extends Partial<AsyncRangedIo> {
     ctime?: Date;
   }>;
   readlink?(path: string): Promise<string>;
-  append?(path: string, bytes: Uint8Array): Promise<number>;
+  append?: KernelFs['append'];
   lstat?(path: string): Promise<unknown>;
   realpath?(path: string, follow: boolean): Promise<string>;
   chown?(path: string, change: OwnerChange): Promise<void>;
@@ -86,6 +89,7 @@ export interface VfsFileOptions {
   ino?: number;
   dev?: number;
   heldSize?: number;
+  appendIdentity?: AppendOptions;
 }
 
 export interface VersionPin {
@@ -110,6 +114,18 @@ function within(path: string, root: string): boolean {
 
 export class VfsNode {
   fid: string | undefined;
+  heldFile?: FileSystemFileHandle;
+
+  async bind(id: BindFile): Promise<void> {
+    if (this.fid !== undefined) return;
+    const path = this.path,
+      witness: FileWitness = {};
+    const fid = await id(path, witness)?.catch(() => undefined);
+    if (fid !== undefined && this.path === path && this.fid === undefined) {
+      this.fid = fid;
+      this.heldFile = witness.heldFile;
+    }
+  }
   private data: Uint8Array | undefined;
   private ranged: AsyncRangedFile | undefined;
   private detached: DetachedWrites | undefined;
@@ -462,10 +478,17 @@ export class VfsNode {
     this.cap = undefined;
   }
 
-  async append(bytes: Uint8Array): Promise<number> {
+  async append(bytes: Uint8Array, identity?: AppendOptions): Promise<number> {
     const { append } = this.fs;
+    const options =
+      identity ??
+      (this.named === 0 ? { heldFid: this.fid ?? null, heldFile: this.heldFile } : undefined);
+    const heldFid = options?.heldFid;
+    const bound = typeof heldFid === 'string';
+    if (bound && (!append || this.revoked || (this.named > 0 && this.fid !== heldFid)))
+      throw new KernelError('ESTALE');
     const recently = performance.now() - this.positionalAt < POSITIONAL_MS;
-    if (!append || this.orphaned || this.revoked || bytes.length === 0 || recently) {
+    if (!append || this.orphaned || this.revoked || bytes.length === 0 || (recently && !bound)) {
       const at = await this.size();
       return at + (await this.pwrite(bytes, at));
     }
@@ -473,9 +496,9 @@ export class VfsNode {
     await this.fits((await this.size()) + bytes.length);
     await this.flush();
     if (this.orphaned) return this.append(bytes);
-    const end = await this.followed(() => append.call(this.fs, this.path, bytes)).catch(
+    const end = await this.followed(() => append.call(this.fs, this.path, bytes, options)).catch(
       (err: unknown) => {
-        if (!positional(err)) throw err;
+        if (bound || !positional(err)) throw err;
         return undefined;
       }
     );
@@ -895,10 +918,9 @@ export class VfsNodes implements UnlinkHolder {
     return this.byPath.has(path);
   }
 
-  async bindIds(id: (path: string) => Promise<string | undefined> | undefined): Promise<void> {
-    for (const [path, node] of [...this.byPath]) {
-      if (node.fid !== undefined || this.kept.has(node)) continue;
-      node.fid = await id(path)?.catch(() => undefined);
+  async bindIds(id: BindFile): Promise<void> {
+    for (const node of new Set(this.byPath.values())) {
+      if (!this.kept.has(node)) await node.bind(id);
     }
   }
 
@@ -1111,15 +1133,19 @@ function heldIo(fs: KernelFs, nodes: VfsNodes, changed: (path: string) => void):
     return out;
   };
   return {
-    append: (path: string, bytes: Uint8Array) =>
+    append: (path: string, bytes: Uint8Array, options?: AppendOptions) =>
       write(
         path,
-        (held) => held.append(bytes),
+        (held) => held.append(bytes, options),
         async () => {
-          const end = await fs.append?.(path, bytes, { alone: true }).catch((err: unknown) => {
-            if (!positional(err)) throw err;
-            return undefined;
-          });
+          const bound = typeof options?.heldFid === 'string';
+          if (bound && !fs.append) throw fsError('ESTALE', path);
+          const end = await fs
+            .append?.(path, bytes, { ...options, alone: true })
+            .catch((err: unknown) => {
+              if (bound || !positional(err)) throw err;
+              return undefined;
+            });
           if (end !== undefined) return end;
           const at = (await fs.stat(path)).size;
           if (ranged) await ranged.pwrite(path, at, bytes, true);
@@ -1377,7 +1403,8 @@ function description(
     write: writable
       ? (bytes) =>
           serial(async () => {
-            if ((open.statusFlags ?? 0) & O_APPEND) offset = await node.append(bytes);
+            if ((open.statusFlags ?? 0) & O_APPEND)
+              offset = await node.append(bytes, opts.appendIdentity);
             else offset += await node.pwrite(bytes, offset);
             return bytes.length;
           })

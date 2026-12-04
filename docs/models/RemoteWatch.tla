@@ -22,8 +22,9 @@
      MournQuery / MournGrant
                            mourn(): its query, then its lock request for the peer's alive lock,
                            granted when the peer's tab has closed (the callback: the peer is gone)
-     Open / CloseFile      an open of the existing f (heldOpen, announceHold: hold() waits for
-                           the acks of the peers), the close (released: hold() drops f)
+     Open / CloseFile      an open of the existing f (heldOpen also keeps a host-local file handle
+                           for HeldAppend; nothing new is sent to the peer). announceHold: hold() waits for
+                           the acks of the peers; the close (released: hold() drops f)
      AckTimeout            acks()'s timer: missed, done, prune()
      PruneWrite / PruneRun wrote() at least PRUNE_EVERY_MS after the last prune: prune()'s
                            query, then its loop
@@ -128,9 +129,9 @@
      src/fs/opfs.ts OpfsFs.committed 04043c6d
      src/launcher.ts Launcher.peerKept 4114d8c0
      src/launcher.ts Launcher.announceHeld 8473e378
-     src/launcher.ts Launcher.flushingPeers d5a43ddc
+     src/launcher.ts Launcher.flushingPeers dc1c586b
      src/launcher.ts Launcher.released 4789972f
-     src/realm/sync-fs-dispatch.ts heldOpen af4a708b
+     src/realm/sync-fs-dispatch.ts heldOpen 6f48dad8
 *)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 

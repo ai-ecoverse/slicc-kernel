@@ -1246,20 +1246,21 @@ function appendThrough(h: LiveHelpers, stream: LiveFsStream, bytes: () => Uint8A
   const node = stream.node;
   const s = node.live;
   let length = 0;
-  const after = fileOperand(
-    node,
-    HOLD_WRITE,
-    () => liveNodePath(h.linked.holder(node)),
-    (io, at) => {
-      if (!io.append) return undefined;
-      const body = bytes();
-      length = body.length;
-      return unlessIo(() => {
-        h.flushNode(node);
-        return h.call(() => io.append!(at, body));
-      });
-    }
-  );
+  const handle = stream.sliccHold?.handle;
+  const pinned = handle === undefined ? undefined : h.bridgeOf(node).pinned?.(handle);
+  const append = (io: SyncFsFileIo, at: string) => {
+    if (!io.append) return undefined;
+    const body = bytes();
+    length = body.length;
+    h.flushNode(node);
+    return h.call(() => io.append!(at, body));
+  };
+  if (handle !== undefined && !pinned) throw new h.Fs.ErrnoError(wasiErrno('ESTALE'));
+  const run = () =>
+    pinned ? append(pinned, '/') : append(h.bridgeOf(node), liveNodePath(h.linked.holder(node)));
+  const checked = pinned && s.bound?.dev === undefined;
+  const after = checked ? run() : unlessIo(run);
+  if (checked && after === undefined) throw new h.Fs.ErrnoError(wasiErrno('ESTALE'));
   if (after === undefined) return false;
   if (!s.ranged) {
     s.data = undefined;

@@ -1,11 +1,11 @@
 import { type IntegrityOptions, integritySources, integrityUnknown } from './integrity.ts';
 import {
+  type AppendOptions,
   type FsStat,
   fsError,
   type HeldEntry,
   type KernelFs,
   normalizePath,
-  type PwriteOptions,
   wrapRename,
 } from './types.ts';
 
@@ -243,7 +243,7 @@ export class ProtectedFs {
         : {}),
       ...(fs.append
         ? {
-            async append(path: string, bytes: Uint8Array, options?: PwriteOptions) {
+            async append(path: string, bytes: Uint8Array, options?: AppendOptions) {
               await check(path, true);
               return (fs.append as NonNullable<KernelFs['append']>).call(fs, path, bytes, options);
             },

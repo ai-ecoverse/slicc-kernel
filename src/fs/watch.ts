@@ -1,10 +1,10 @@
 import {
+  type AppendOptions,
   type CopyOptions,
   type KernelFs,
   lutimesOf,
   type MkdirOptions,
   normalizePath,
-  type PwriteOptions,
   rangedOps,
 } from './types.ts';
 
@@ -458,7 +458,7 @@ export class FsWatchers {
     };
     const { append } = fs;
     if (append) {
-      overrides.append = async (path: string, bytes: Uint8Array, options?: PwriteOptions) => {
+      overrides.append = async (path: string, bytes: Uint8Array, options?: AppendOptions) => {
         let end = 0;
         await content(
           async (_path: string) => {

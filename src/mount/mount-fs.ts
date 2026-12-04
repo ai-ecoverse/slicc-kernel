@@ -3,10 +3,13 @@ import { ancestryOf, permits, permOf, W_OK, X_OK } from '../fs/access.ts';
 import { copyByBytes } from '../fs/copy.ts';
 import { chain } from '../fs/owners.ts';
 import {
+  type AppendOptions,
+  type BindFile,
   type CheckedParent,
   type CopyOptions,
   type DirectoryMatch,
   directoryRef,
+  type FileWitness,
   type FsStat,
   inodeOf,
   type KernelFs,
@@ -191,7 +194,7 @@ export class HeldSet extends Set<HeldPaths> {
     }
   }
 
-  async bindIds(id: (path: string) => Promise<string | undefined> | undefined): Promise<void> {
+  async bindIds(id: BindFile): Promise<void> {
     for (const holds of [...this]) await holds.bindIds(id);
   }
 
@@ -231,7 +234,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   private owning: string | undefined;
   private readonly bound = new Map<
     number,
-    { ino: number; fid?: string; mounted?: MountedFileExtent }
+    { ino: number; fid?: string; mounted?: MountedFileExtent } & FileWitness
   >();
   private readonly modes = new Map<number, number>();
   private readonly doubted = new Map<number, number>();
@@ -275,7 +278,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
 
   heldIdentity(
     handle: number
-  ): { ino: number; fid?: string; mounted?: MountedFileExtent } | undefined {
+  ): ({ ino: number; fid?: string; mounted?: MountedFileExtent } & FileWitness) | undefined {
     return this.bound.get(handle);
   }
 
@@ -285,13 +288,14 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     return doubt === undefined || bound === undefined ? undefined : { ...bound, doubt };
   }
 
-  async bindIds(id: (path: string) => Promise<string | undefined> | undefined): Promise<void> {
+  async bindIds(id: BindFile): Promise<void> {
     for (const [handle, bound] of [...this.bound]) {
       const key = this.handles.get(handle);
       if (bound.fid !== undefined || key === undefined) continue;
-      const fid = await id(key)?.catch(() => undefined);
-      if (fid !== undefined && this.bound.get(handle) === bound)
-        this.bound.set(handle, { ...bound, fid });
+      const witness: FileWitness = {};
+      const fid = await id(key, witness)?.catch(() => undefined);
+      if (fid !== undefined && this.bound.get(handle) === bound && this.handles.get(handle) === key)
+        this.bound.set(handle, { ...bound, fid, ...witness });
     }
   }
 
@@ -380,7 +384,8 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     ino?: number,
     fid?: string,
     access = 0,
-    mounted?: MountedFileExtent
+    mounted?: MountedFileExtent,
+    witness?: FileWitness
   ): number | undefined {
     if (open) {
       const made = this.holdOpen(path, on, real, handle);
@@ -391,7 +396,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
       if (made !== undefined && ino !== undefined)
         this.bound.set(made, {
           ino,
-          ...(fid !== undefined && { fid }),
+          ...(fid !== undefined && { fid, ...witness }),
           ...(mounted && { mounted }),
         });
       if (made !== undefined) this.modes.set(made, access);
@@ -1441,7 +1446,7 @@ class MountFs implements KernelFs {
   async append(
     path: string,
     bytes: Uint8Array,
-    options?: PwriteOptions,
+    options?: AppendOptions,
     redirects = 0
   ): Promise<number> {
     const real = await this.follow(path, 0, true);
