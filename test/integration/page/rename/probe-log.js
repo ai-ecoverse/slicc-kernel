@@ -430,6 +430,6 @@ if (role !== 'mover') {
   self.Worker = like(Probed, Native);
 }
 
-emit('boot', { before, after: shapeOf() });
+setTimeout(() => emit('boot', { before, after: shapeOf() }), 0);
 const asks = new BroadcastChannel('survivor-probes-ask:' + key);
 asks.onmessage = () => emit('boot', { before, after: shapeOf(), asked: true });

@@ -13,25 +13,30 @@ channel.onmessage = ({ data }) => {
   }
   if (data === 'release') release?.();
 };
-if (typeof move === 'function')
-  FileSystemFileHandle.prototype.move = async function (...args) {
-    const child = args[0]?.name === 'lib' && /^f[0-9]+$/.test(this.name);
-    if (!child) return move.apply(this, args);
-    if (role === 'mover' && cut > 0) {
-      const done = await move.apply(this, args);
-      moved++;
-      if (moved === cut) {
-        channel.postMessage({ role, leaf: this.name, count: moved });
-        await new Promise(() => undefined);
-      }
-      return done;
+const cutMove = async function (...args) {
+  const child = args[0]?.name === 'lib' && /^f[0-9]+$/.test(this.name);
+  if (!child) return move.apply(this, args);
+  if (role === 'mover' && cut > 0) {
+    const done = await move.apply(this, args);
+    moved++;
+    if (moved === cut) {
+      channel.postMessage({ role, leaf: this.name, count: moved });
+      await new Promise(() => undefined);
     }
-    if (role === 'survivor' && armed) {
-      armed = false;
-      await new Promise((resolve) => {
-        release = resolve;
-        channel.postMessage({ role, leaf: this.name });
-      });
-    }
-    return move.apply(this, args);
-  };
+    return done;
+  }
+  if (role === 'survivor' && armed) {
+    armed = false;
+    await new Promise((resolve) => {
+      release = resolve;
+      channel.postMessage({ role, leaf: this.name });
+    });
+  }
+  return move.apply(this, args);
+};
+const held = Object.getOwnPropertyDescriptor(FileSystemFileHandle.prototype, 'move');
+if (typeof held?.value === 'function') {
+  for (const prop of ['length', 'name'])
+    Object.defineProperty(cutMove, prop, Object.getOwnPropertyDescriptor(held.value, prop));
+  Object.defineProperty(FileSystemFileHandle.prototype, 'move', { ...held, value: cutMove });
+}
