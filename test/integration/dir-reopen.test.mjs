@@ -108,6 +108,7 @@ const ROWS = {
     'no lookup',
     'no create',
     'replacement moved',
+    'display only',
     'reopen after',
     'dup',
     'close reopened',
