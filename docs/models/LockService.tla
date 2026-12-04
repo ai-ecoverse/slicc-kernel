@@ -79,6 +79,11 @@
      FixAbortSeen     that condition: LockServiceBrokenAbortSeen.cfg aborts the waits of every
                       kernel missing from a query and breaks AbortedClosed with a kernel whose
                       lock is registered late
+   A gone kernel's seenAt entry stays (`departed`, the last DEPARTED_KEEP = 4096 of them, the
+   oldest evicted first; SeenKeep in the model), so an ask it posted before its tab closed and
+   that reaches the leader later is aborted too. LockServiceBrokenEvict.cfg, every fix on with
+   SeenKeep = 0, is that late ask once the entry has been evicted: it takes the file for nobody,
+   as on main. The configurations that hold keep every gone kernel (SeenKeep = 2).
    And assumptions, of which two have their Broken configuration:
      Timing           a kernel has read what was posted before the leader's tab closed by the
                       time the Web Lock passes to it
@@ -90,7 +95,8 @@
    lock is still being registered (#2514); LockServicePrune.cfg checks Exclusion only with every
    alive lock registered from the start, and LockServicePruneLate.cfg checks AbortedClosed with
    late registration. Freed covers a closed kernel's flocks and FlockTable.waits at the leader,
-   under Observed.
+   also those of asks that reach it after the kernel was seen gone, under Observed and while its
+   departed entry is kept.
 
    Bounds: three kernels (two of them are needed for every bug, three for the hand-over ones), one
    crash, MaxOps flock() calls in all: 3 for LockService.cfg (seconds, as npm test runs it), and for
@@ -110,7 +116,9 @@
 
    Code (compared with this model; `npm run models -- --stamp LockService` after comparing again):
      src/kernel/lock-service.ts LockService.watchRemotes 86ed32ed
-     src/kernel/lock-service.ts LockService.prune c2b562e1
+     src/kernel/lock-service.ts LockService.prune cd052c00
+     src/kernel/lock-service.ts LockService.saw f8318d7c
+     src/kernel/lock-service.ts LockService.abortGone 50b593e8
      src/kernel/lock-service.ts LockService.lead d2677da6
      src/kernel/lock-service.ts LockService.receive d5098d58
      src/kernel/lock-service.ts LockService.answered 0ad7e356
@@ -130,7 +138,7 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS Kernels, First, MaxOps,  \* flock() calls in all
           MaxCrashes, FixCancel, FixLeadSignals, FixMirror, FixStaleCancel, Timing,
-          LateReg, MaxCloses, Pruning, FixAbortWaits, FixAbortSeen, Observed
+          LateReg, MaxCloses, Pruning, FixAbortWaits, FixAbortSeen, SeenKeep, Observed
 
 NoK == "nokernel"
 NoId == <<NoK, 0>>
@@ -227,7 +235,7 @@ Init ==
   /\ reassertAt = 0
   /\ crashAt = 0
   /\ pr = [reg |-> [k \in Kernels |-> ~LateReg \/ k = First], seen |-> {}, on |-> FALSE,
-          snap |-> {}, stale |-> {}, leaked |-> {}, aborted |-> {}, closes |-> 0,
+          snap |-> {}, stale |-> {}, leaked |-> {}, aborted |-> {}, dep |-> <<>>, closes |-> 0,
           cut |-> [k \in Kernels |-> 0]]
 
 \* Process k returns from flock() holding `kind`.
@@ -478,7 +486,8 @@ Crash(l) ==
   /\ crashAt' = Len(msgs)
   /\ waits' = {} /\ deferred' = <<>> /\ granted' = {} /\ cancelled' = {}
   /\ pr' = [pr EXCEPT !.reg[l] = FALSE, !.seen = {}, !.on = FALSE, !.snap = {},
-                      !.stale = {}, !.leaked = {}, !.aborted = {}, !.cut = [k \in Kernels |-> 0]]
+                      !.stale = {}, !.leaked = {}, !.aborted = {}, !.dep = <<>>,
+                      !.cut = [k \in Kernels |-> 0]]
   /\ UNCHANGED <<settled, table, belief, pc, want, sig, abortable, pending, nid, msgs, cursor, own,
                  ops, reassertAt>>
 
@@ -530,6 +539,12 @@ PruneQuery(l) ==
   /\ UNCHANGED <<table, waits>> /\ UNCHANGED Others
 
 \* prune()'s loop over the kernels it tracks then: drop those whose alive lock the answer lacked
+RECURSIVE SeqOf(_)
+SeqOf(S) == IF S = {} THEN <<>> ELSE LET x == CHOOSE y \in S : TRUE IN <<x>> \o SeqOf(S \ {x})
+InSeq(x, q) == \E i \in 1..Len(q) : q[i] = x
+
+\* prune()'s loop. A kernel listed before and missing now has gone: its seenAt entry joins
+\* `departed`, which keeps the last SeenKeep of them, so a late ask of one is still known
 PruneRun(l) ==
   /\ alive[l] /\ leader = l /\ ~Draining(l) /\ pr.on
   /\ LET gone == {o \in Tracked(l) : o \notin pr.snap}
@@ -537,10 +552,15 @@ PruneRun(l) ==
                  ELSE gone
          ws == {w \in waits : w.from \in gone}
          ab == IF FixAbortWaits THEN {w \in ws : w.from \in left} ELSE {}
+         new == {o \in Kernels \ {l} : o \in pr.seen /\ o \notin pr.snap /\ ~InSeq(o, pr.dep)}
+         d2 == pr.dep \o SeqOf(new)
+         n == IF Len(d2) > SeenKeep THEN Len(d2) - SeenKeep ELSE 0
+         out == {d2[i] : i \in 1..n}
      IN /\ table' = [table EXCEPT ![l] = [o \in Kernels |-> IF o \in gone THEN "none"
                                                          ELSE table[l][o]]]
         /\ waits' = waits \ ab
-        /\ pr' = [pr EXCEPT !.on = FALSE, !.seen = @ \cup pr.snap,
+        /\ pr' = [pr EXCEPT !.on = FALSE, !.seen = (@ \cup pr.snap) \ out,
+                            !.dep = SubSeq(d2, n + 1, Len(d2)),
                             !.aborted = @ \cup {w.from : w \in ab},
                             !.stale = @ \cup {w.id : w \in ws \ ab},
                             !.cut = [o \in Kernels |-> IF o \in gone THEN cursor[l] ELSE @[o]]]

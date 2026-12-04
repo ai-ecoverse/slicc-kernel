@@ -4,6 +4,7 @@ import { type FlockKind, type LockKind, LockTable, type RecordLock } from './loc
 
 export const PRUNE_MS = 1000;
 export const LOCKS_PROTOCOL = 'v1';
+export const DEPARTED_KEEP = 4096;
 
 type Range = { start: number; end: number };
 type Want = { key: string; kind: LockKind } & Range;
@@ -111,6 +112,7 @@ export class LockService implements KernelLocks {
   private settled = Promise.resolve();
   private pruner: ReturnType<typeof setInterval> | undefined;
   private readonly seenAt = new Map<string, number>();
+  private readonly departed = new Set<string>();
   private queries = 0;
   readonly flocks: KernelLocks['flocks'];
 
@@ -328,12 +330,7 @@ export class LockService implements KernelLocks {
   async prune(): Promise<void> {
     const asked = ++this.queries;
     const held = new Set(((await this.locks.query()).held ?? []).map((l) => l.name));
-    const alive = this.aliveOf('');
-    for (const name of held) {
-      if (typeof name !== 'string' || !name.startsWith(alive)) continue;
-      const kernel = name.slice(alive.length);
-      this.seenAt.set(kernel, Math.max(this.seenAt.get(kernel) ?? 0, asked));
-    }
+    this.saw(held, asked);
     for (const [id, { kernel, owner }] of [...this.ownerOf]) {
       if (held.has(this.aliveOf(kernel))) continue;
       this.table.release(id);
@@ -345,22 +342,32 @@ export class LockService implements KernelLocks {
       this.table.flocks.drop(token);
       this.tokens.delete(name);
     }
-    for (const [id, wait] of [...this.waiting]) {
-      const kernel = id.slice(0, id.lastIndexOf(':'));
-      if ((this.seenAt.get(kernel) ?? asked) < asked && !held.has(this.aliveOf(kernel)))
-        wait.abort();
-    }
-    const used = new Set([
-      ...[...this.waiting.keys()].map((id) => id.slice(0, id.lastIndexOf(':'))),
-      ...[...this.ownerOf.values()].map(({ kernel }) => kernel),
-      ...[...this.tokens.keys()].map((name) => name.slice(0, name.lastIndexOf(':'))),
-    ]);
-    for (const [kernel, at] of [...this.seenAt])
-      if (at < asked && !held.has(this.aliveOf(kernel)) && !used.has(kernel))
-        this.seenAt.delete(kernel);
+    this.abortGone(held, asked);
     if (this.pruner && this.ownerOf.size === 0 && this.tokens.size === 0) {
       clearInterval(this.pruner);
       this.pruner = undefined;
+    }
+  }
+
+  private saw(held: Set<string | undefined>, asked: number): void {
+    const alive = this.aliveOf('');
+    for (const name of held) {
+      if (typeof name !== 'string' || !name.startsWith(alive)) continue;
+      const kernel = name.slice(alive.length);
+      this.seenAt.set(kernel, Math.max(this.seenAt.get(kernel) ?? 0, asked));
+    }
+  }
+
+  private abortGone(held: Set<string | undefined>, asked: number): void {
+    const gone = (kernel: string) =>
+      (this.seenAt.get(kernel) ?? asked) < asked && !held.has(this.aliveOf(kernel));
+    for (const [id, wait] of [...this.waiting])
+      if (gone(id.slice(0, id.lastIndexOf(':')))) wait.abort();
+    for (const kernel of this.seenAt.keys()) if (gone(kernel)) this.departed.add(kernel);
+    for (const kernel of this.departed) {
+      if (this.departed.size <= DEPARTED_KEEP) break;
+      this.departed.delete(kernel);
+      this.seenAt.delete(kernel);
     }
   }
 
