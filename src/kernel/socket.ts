@@ -302,7 +302,7 @@ export class KernelSocket implements KernelFile {
       this.listen(backlog, cred);
       this.serving = policy;
     } catch (err) {
-      if (this.state === 'preparing') this.state = 'open';
+      if (this.state === 'preparing') this.close();
       policy?.release();
       throw err;
     }

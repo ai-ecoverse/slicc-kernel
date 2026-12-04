@@ -648,12 +648,13 @@ async function contextOf(
 
 function listenRequest(
   ref: FileRef,
+  addr: InetAddr,
   asked: number | undefined,
   tls?: ReturnType<typeof serveRequest>
 ) {
   const backlog = typeof asked === 'number' && asked >= 0 ? asked : 128;
   return tls
-    ? { op: 'sock-tls-listen' as const, ...ref, backlog, ...tls }
+    ? { op: 'sock-tls-listen' as const, ...ref, addr, backlog, ...tls }
     : { op: 'sock-listen' as const, ...ref, backlog };
 }
 
@@ -892,8 +893,8 @@ export function netOps(
     const tls = options.tls ? serveRequest(options.tls) : undefined;
     const ref = wireRef(lane.json(open));
     try {
-      lane.call({ op: 'sock-bind', ...ref, addr });
-      const mode = lane.json(listenRequest(ref, options.backlog, tls)) as TlsListening;
+      if (!tls) lane.call({ op: 'sock-bind', ...ref, addr });
+      const mode = lane.json(listenRequest(ref, addr, options.backlog, tls)) as TlsListening;
       const at = addressOf(lane.json({ op: 'sock-name', ...ref, peer: false }));
       return listener(ref, at, tls && mode, options.tls?.select);
     } catch (err) {
@@ -915,8 +916,8 @@ export function netOps(
       const tls = options.tls ? serveRequest(options.tls) : undefined;
       return opened(async (ref) => {
         const addr = inetAt(options);
-        await kernel.call({ op: 'sock-bind', ...ref, addr });
-        const req = listenRequest(ref, options.backlog, tls);
+        if (!tls) await kernel.call({ op: 'sock-bind', ...ref, addr });
+        const req = listenRequest(ref, addr, options.backlog, tls);
         const mode = (await secureCall(() => kernel.json(req), 'listen')) as TlsListening;
         return listener(
           ref,
