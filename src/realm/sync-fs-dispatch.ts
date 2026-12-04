@@ -1174,6 +1174,7 @@ export async function dispatchSyncFs(
   const entry =
     original && viewer && original.cred ? { ...original, cred: () => viewer } : original;
   if (!entry) return { ok: false, errno: 'EACCES', message: 'sync-fs: unknown or revoked token' };
+  if (req.op === 'tops') return topsOp(entry, req.token);
   if (req.detached !== undefined && !validDetached(req))
     return { ok: false, errno: 'EINVAL', message: 'invalid detached access request' };
   if (!validHandle(entry, req)) return { ok: false, errno: 'EBADF', message: req.path };
@@ -1227,6 +1228,17 @@ async function routedRequest(
   } catch (e) {
     return toErrno(e);
   }
+}
+
+const TOPS = ['/proc', '/sys'];
+
+async function topsOp(entry: SyncFsTokenEntry, token: string): Promise<SyncFsResult> {
+  const found: string[] = [];
+  for (const path of TOPS) {
+    const r = await dispatchOne(entry, { token, op: 'stat', path });
+    found.push(r.ok ? 'ok' : r.errno);
+  }
+  return json(found);
 }
 
 async function serveRequest(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<SyncFsResult> {

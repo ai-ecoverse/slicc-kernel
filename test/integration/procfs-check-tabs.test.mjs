@@ -149,3 +149,79 @@ test('with an idle peer on the root, pnpm installing a package of many files ask
   assert.ok(alone > 0, 'the kernel counts its calls');
   assert.ok(peered <= 1.15 * alone, `alone ${alone}, with a peer ${peered}`);
 });
+
+for (const [ms, shows] of [
+  [50, 'wrote'],
+  [101, 'EROFS'],
+]) {
+  test(`with another kernel on the root, a physical /sys that appears is taken into account ${ms} ms of the program's clock later: never more than 100 ms, as for /proc (#2500)`, async (t) => {
+    const { page, bash } = await booted(chrome, t);
+    await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
+    assert.deepEqual(
+      await bash('rm -rf /tmp/sq && mkdir -p /tmp/sq && ln -s /sys/class/tty/x /tmp/sq/l', {
+        cwd: '/',
+      }),
+      ok()
+    );
+    await page.evaluate(async () => {
+      await window.secondKernel(
+        { worker: new URL('/notice/program-clock-worker.js', location.href) },
+        'a'
+      );
+      await window.secondKernel({ worker: new URL('/notice/deaf-worker.js', location.href) }, 'b');
+    });
+    const a = kernelOf(page, 'a');
+    assert.deepEqual(await a('cat /proc/sys/kernel/slicc_shared_root'), ok('1\n'));
+    await page.evaluate(() => {
+      window.sqRun = window.a.run(
+        [
+          'bash',
+          '-c',
+          `python3 -c "$(echo ${btoa(
+            [
+              'import os',
+              "open('/tmp/sq/ready', 'w').close()",
+              "while 'go0' not in os.listdir('/tmp/sq-sig'): pass",
+              "open('/tmp/sq/filled', 'w').close()",
+              "while 'go' not in os.listdir('/tmp/sq-sig'): pass",
+              'try:',
+              "    open('/tmp/sq/l', 'a').close()",
+              "    print('wrote')",
+              'except OSError as e:',
+              "    print('EROFS' if 'Read-only' in str(e) else e)",
+            ].join('\n')
+          )} | base64 -d)"`,
+        ],
+        { cwd: '/' }
+      );
+    });
+    assert.deepEqual(await bash('mkdir -p /tmp/sq-sig', { cwd: '/' }), ok());
+    const until = async (path) => {
+      for (;;) {
+        const r = await a(`[ -e ${path} ] && echo yes || echo no`);
+        if (r.stdout === 'yes\n') return;
+      }
+    };
+    await until('/tmp/sq/ready');
+    await programClock(page, { freeze: true });
+    await programClock(page, { advance: 101 });
+    assert.deepEqual(await a(': > /tmp/sq-sig/go0'), ok());
+    await until('/tmp/sq/filled');
+    await page.evaluate(async () => {
+      const top = await navigator.storage.getDirectory();
+      const sys = await top.getDirectoryHandle('sys', { create: true });
+      const tty = await (
+        await sys.getDirectoryHandle('class', { create: true })
+      ).getDirectoryHandle('tty', { create: true });
+      const w = await (await tty.getFileHandle('x', { create: true })).createWritable();
+      await w.write('PHYSICAL\n');
+      await w.close();
+    });
+    await programClock(page, { advance: ms });
+    assert.deepEqual(await a(': > /tmp/sq-sig/go'), ok());
+    assert.deepEqual(await page.evaluate(() => window.sqRun), ok(`${shows}\n`));
+    await page.evaluate(async () =>
+      (await navigator.storage.getDirectory()).removeEntry('sys', { recursive: true })
+    );
+  });
+}
