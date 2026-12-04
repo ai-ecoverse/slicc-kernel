@@ -110,6 +110,10 @@ export class LockService implements KernelLocks {
   private readonly serving = new Map<string, number>();
   private settled = Promise.resolve();
   private pruner: ReturnType<typeof setInterval> | undefined;
+  private readonly seen = new Set<string>();
+  private readonly witnesses = new Map<string, Array<() => void>>();
+  private pruning: Promise<void> | undefined;
+  private again = false;
   readonly flocks: KernelLocks['flocks'];
 
   constructor(options: LockServiceOptions) {
@@ -215,6 +219,7 @@ export class LockService implements KernelLocks {
     let reply: { ok?: unknown; errno?: string };
     try {
       await this.settled;
+      await this.witness(from, id);
       reply = { ok: (await this.serve(ask, from, id)) ?? null };
     } catch (err) {
       reply = { errno: (err as { code?: string }).code ?? 'EIO' };
@@ -316,26 +321,76 @@ export class LockService implements KernelLocks {
     }
   }
 
+  private witness(from: string, id: string): Promise<void> {
+    if (this.seen.has(from)) return Promise.resolve();
+    const signal = this.signalOf(id);
+    return new Promise<void>((resolve, reject) => {
+      const fail = () => reject(new KernelError('EINTR'));
+      if (signal.aborted) return fail();
+      signal.addEventListener('abort', fail, { once: true });
+      const list = this.witnesses.get(from) ?? [];
+      list.push(() => {
+        signal.removeEventListener('abort', fail);
+        resolve();
+      });
+      this.witnesses.set(from, list);
+      this.watchRemotes();
+    });
+  }
+
+  private tracking(): boolean {
+    return this.ownerOf.size > 0 || this.tokens.size > 0 || this.witnesses.size > 0;
+  }
+
   private watchRemotes(): void {
-    if (this.pruner || (this.ownerOf.size === 0 && this.tokens.size === 0)) return;
+    void this.prune();
+    if (this.pruner || !this.tracking()) return;
     this.pruner = setInterval(() => void this.prune(), PRUNE_MS);
     (this.pruner as { unref?: () => void }).unref?.();
   }
 
-  async prune(): Promise<void> {
+  prune(): Promise<void> {
+    if (this.pruning !== undefined) {
+      this.again = true;
+      return this.pruning;
+    }
+    this.pruning = (async () => {
+      do {
+        this.again = false;
+        await this.pruneOnce();
+      } while (this.again);
+    })().finally(() => {
+      this.pruning = undefined;
+    });
+    return this.pruning;
+  }
+
+  private async pruneOnce(): Promise<void> {
     const held = new Set(((await this.locks.query()).held ?? []).map((l) => l.name));
+    for (const [kernel, waiting] of [...this.witnesses]) {
+      if (!held.has(this.aliveOf(kernel))) continue;
+      this.seen.add(kernel);
+      this.witnesses.delete(kernel);
+      for (const go of waiting) go();
+    }
+    const left = new Set<string>();
     for (const [id, { kernel, owner }] of [...this.ownerOf]) {
       if (held.has(this.aliveOf(kernel))) continue;
+      left.add(kernel);
       this.table.release(id);
       this.ownerOf.delete(id);
       this.owners.delete(`${kernel}:${owner}`);
     }
     for (const [name, token] of [...this.tokens]) {
-      if (held.has(this.aliveOf(name.slice(0, name.lastIndexOf(':'))))) continue;
+      const kernel = name.slice(0, name.lastIndexOf(':'));
+      if (held.has(this.aliveOf(kernel))) continue;
+      left.add(kernel);
       this.table.flocks.drop(token);
       this.tokens.delete(name);
     }
-    if (this.pruner && this.ownerOf.size === 0 && this.tokens.size === 0) {
+    for (const [id, wait] of [...this.waiting])
+      if (left.has(id.slice(0, id.lastIndexOf(':')))) wait.abort();
+    if (this.pruner && !this.tracking()) {
       clearInterval(this.pruner);
       this.pruner = undefined;
     }
@@ -354,6 +409,7 @@ export class LockService implements KernelLocks {
   }
 
   private adopt(from: string, held: NonNullable<Message['adopt']>): void {
+    this.seen.add(from);
     for (const [key, locks] of held.records)
       for (const l of locks)
         this.table.set(key, this.ownerFor(from, l.owner), l.kind, l.start, l.end);
