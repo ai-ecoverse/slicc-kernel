@@ -1252,7 +1252,7 @@ export class KernelStreams {
     };
   }
 
-  private sharePipeIdentity(fds: number[]): void {
+  sharePipeIdentity(fds: number[]): void {
     const { fifoStat } = this.sys;
     if (!fifoStat) return;
     let identity: Pick<SyncFsBridgeStat, 'dev' | 'ino'> | undefined;
