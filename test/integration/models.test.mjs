@@ -2,6 +2,24 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fingerprint, models, run, verdict } from './models.mjs';
 
+const REQUIRED = [
+  'LockService',
+  'RemoteWatch',
+  'RenameJournal',
+  'SpawnFifo',
+  'TlsListenerAdmission',
+  'TlsListenerDelivery',
+];
+
+test(`docs/models still has every required model: ${REQUIRED.join(', ')}`, () => {
+  const found = new Set(models().map((model) => model.name));
+  assert.deepEqual(
+    REQUIRED.filter((name) => !found.has(name)),
+    [],
+    'a required model is gone: retire or rename it in REQUIRED in test/integration/models.test.mjs with it'
+  );
+});
+
 for (const model of models()) {
   test(`${model.name}: the code it names is as it was when compared with it`, () => {
     assert.ok(model.code.length > 0, `${model.file} names no code`);
