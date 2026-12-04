@@ -2,6 +2,7 @@ const params = new URL(self.location.href).searchParams,
   key = params.get('key'),
   role = params.get('role'),
   dir = params.get('dir'),
+  shell = `cd ${dir} && for x in a b`,
   channel = new BroadcastChannel('survivor-probes:' + key),
   ctx = role + ':' + crypto.randomUUID().slice(0, 8),
   clock = () => Math.round((performance.timeOrigin + performance.now()) * 100) / 100,
@@ -11,11 +12,21 @@ let seq = 0;
 const emit = (kind, fields) =>
   channel.postMessage({ ctx, role, seq: ++seq, t: clock(), kind, ...fields });
 
-function processProbe({ key, role, dir, kernel }) {
-  const channel = new BroadcastChannel('survivor-probes:' + key),
-    ctx = role + '-proc:' + crypto.randomUUID().slice(0, 8),
-    clock = () => Math.round((performance.timeOrigin + performance.now()) * 100) / 100,
-    names = {
+function like(wrapper, original) {
+  for (const prop of ['length', 'name'])
+    Object.defineProperty(wrapper, prop, Object.getOwnPropertyDescriptor(original, prop));
+  return wrapper;
+}
+
+function install(holder, prop, wrap) {
+  const was = Object.getOwnPropertyDescriptor(holder, prop);
+  if (typeof was?.value !== 'function') return false;
+  Object.defineProperty(holder, prop, { ...was, value: like(wrap(was.value), was.value) });
+  return true;
+}
+
+function processProbe({ key, role, dir, shell, kernel }) {
+  const names = {
       2: 'EACCES',
       6: 'EAGAIN',
       8: 'EBADF',
@@ -38,150 +49,215 @@ function processProbe({ key, role, dir, kernel }) {
       __syscall_faccessat: 1,
       __syscall_chdir: 0,
     },
-    wanted = (path) => path === dir || /(^|\/)[ab]$/.test(path);
-  let seq = 0,
-    pid;
-  const emit = (kind, fields) =>
-    channel.postMessage({ ctx, role, kernel, seq: ++seq, t: clock(), kind, pid, ...fields });
-  self.addEventListener('message', ({ data }) => {
+    clock = () => Math.round((performance.timeOrigin + performance.now()) * 100) / 100;
+  const scope = self;
+  let pid;
+  const onInit = ({ data }) => {
     if (pid !== undefined || data?.pid === undefined || !(data.sab instanceof SharedArrayBuffer))
       return;
     pid = data.pid;
-    emit('proc', {
-      cmd: [data.argv0, ...(data.args ?? [])].join(' ').slice(0, 160),
-      ...(data.fork ? { fork: true } : {}),
-    });
-  });
-  const text = (memory, at) => {
-    const bytes = new Uint8Array(memory.buffer);
-    let end = at;
-    while (end < bytes.length && bytes[end] !== 0) end++;
-    return new TextDecoder().decode(bytes.slice(at, end));
+    scope.removeEventListener('message', onInit);
+    const cmd = [data.argv0, ...(data.args ?? [])].join(' ');
+    if (data.fork || !cmd.includes(shell)) return;
+    const channel = new BroadcastChannel('survivor-probes:' + key),
+      ctx = role + '-proc:' + crypto.randomUUID().slice(0, 8);
+    let seq = 0;
+    const emit = (fields) =>
+      channel.postMessage({
+        ctx,
+        role,
+        kernel,
+        seq: ++seq,
+        t: clock(),
+        kind: 'sys',
+        pid,
+        ...fields,
+      });
+    const wanted = (path) => path === dir || /(^|\/)[ab]$/.test(path);
+    const text = (memory, at) => {
+      const bytes = new Uint8Array(memory.buffer);
+      let end = at;
+      while (end < bytes.length && bytes[end] !== 0) end++;
+      return new TextDecoder().decode(bytes.slice(at, end));
+    };
+    const ns = WebAssembly,
+      held = Object.getOwnPropertyDescriptor(ns, 'instantiate'),
+      instantiate = held.value;
+    let done = false;
+    const wrapper = function (source, imports, ...rest) {
+      const env = imports?.env;
+      if (
+        done ||
+        !env ||
+        Object.isFrozen(env) ||
+        !Object.keys(calls).some((name) => typeof env[name] === 'function')
+      )
+        return instantiate.call(this, source, imports, ...rest);
+      done = true;
+      Object.defineProperty(ns, 'instantiate', held);
+      let memory = env.memory instanceof WebAssembly.Memory ? env.memory : undefined;
+      for (const [name, at] of Object.entries(calls)) {
+        const inner = env[name];
+        if (typeof inner !== 'function') continue;
+        env[name] = like((...args) => {
+          const path = memory && typeof args[at] === 'number' ? text(memory, args[at]) : undefined,
+            began = clock(),
+            ret = inner(...args);
+          if (path !== undefined && wanted(path))
+            emit({
+              call: name.slice(10),
+              path,
+              began,
+              ret,
+              ...(ret < 0 ? { errno: names[-ret] ?? -ret } : {}),
+            });
+          return ret;
+        }, inner);
+      }
+      return instantiate.call(this, source, imports, ...rest).then((made) => {
+        memory ??= Object.values(
+          (made instanceof WebAssembly.Instance ? made : made.instance).exports
+        ).find((value) => value instanceof WebAssembly.Memory);
+        return made;
+      });
+    };
+    Object.defineProperty(ns, 'instantiate', { ...held, value: like(wrapper, instantiate) });
   };
-  const instantiate = WebAssembly.instantiate;
-  WebAssembly.instantiate = async function (source, imports, ...rest) {
-    const env = imports?.env;
-    if (!env || !Object.keys(calls).some((name) => typeof env[name] === 'function'))
-      return instantiate.call(this, source, imports, ...rest);
-    let memory = env.memory instanceof WebAssembly.Memory ? env.memory : undefined;
-    const wrapped = { ...env };
-    for (const [name, at] of Object.entries(calls)) {
-      const inner = env[name];
-      if (typeof inner !== 'function') continue;
-      wrapped[name] = (...args) => {
-        const path = memory && typeof args[at] === 'number' ? text(memory, args[at]) : undefined;
-        const began = clock(),
-          ret = inner(...args);
-        if (path !== undefined && wanted(path))
-          emit('sys', {
-            call: name.slice(10),
-            path,
-            began,
-            ret,
-            ...(ret < 0 ? { errno: names[-ret] ?? -ret } : {}),
-          });
-        return ret;
-      };
-    }
-    const made = await instantiate.call(this, source, { ...imports, env: wrapped }, ...rest);
-    memory ??= Object.values(
-      (made instanceof WebAssembly.Instance ? made : made.instance).exports
-    ).find((value) => value instanceof WebAssembly.Memory);
-    return made;
-  };
+  scope.addEventListener('message', onInit);
 }
 
-const probeUrl = URL.createObjectURL(
-  new Blob([`(${processProbe})(${JSON.stringify({ key, role, dir, kernel: ctx })});\n`], {
-    type: 'text/javascript',
-  })
+const shapeOf = () => {
+  const out = {};
+  const describe = (label, holder, prop) => {
+    const d = holder && Object.getOwnPropertyDescriptor(holder, prop);
+    out[label] = {
+      in: holder ? prop in holder : false,
+      type: typeof holder?.[prop],
+      ...(d
+        ? {
+            own: true,
+            enumerable: d.enumerable,
+            writable: d.writable,
+            configurable: d.configurable,
+            length: d.value?.length,
+            name: d.value?.name,
+          }
+        : {}),
+    };
+  };
+  for (const name of ['FileSystemHandle', 'FileSystemFileHandle', 'FileSystemDirectoryHandle'])
+    describe(name + '.move', self[name]?.prototype, 'move');
+  describe('removeEntry', FileSystemDirectoryHandle.prototype, 'removeEntry');
+  describe('getDirectoryHandle', FileSystemDirectoryHandle.prototype, 'getDirectoryHandle');
+  describe('locks.request', LockManager.prototype, 'request');
+  describe('idb.put', IDBObjectStore.prototype, 'put');
+  describe('idb.delete', IDBObjectStore.prototype, 'delete');
+  describe('Atomics.notify', Atomics, 'notify');
+  describe('Worker', self, 'Worker');
+  out.workerName = self.Worker.name;
+  out.workerLength = self.Worker.length;
+  return out;
+};
+const before = shapeOf();
+
+install(
+  LockManager.prototype,
+  'request',
+  (request) =>
+    function (name, ...rest) {
+      if (
+        typeof name !== 'string' ||
+        !(name.startsWith('slicc-rename') || name.includes(':watch:')) ||
+        typeof rest.at(-1) !== 'function'
+      )
+        return request.call(this, name, ...rest);
+      const callback = rest.pop(),
+        id = Math.random().toString(36).slice(2, 8),
+        options = rest[0] ?? {};
+      emit('lock', {
+        phase: 'request',
+        id,
+        name,
+        ...(options.ifAvailable ? { ifAvailable: true } : {}),
+        ...(options.mode === 'shared' ? { shared: true } : {}),
+      });
+      return request.call(this, name, ...rest, (lock) => {
+        emit('lock', { phase: lock ? 'granted' : 'unavailable', id, name });
+        const result = callback(lock);
+        if (lock)
+          Promise.resolve(result).then(
+            () => emit('lock', { phase: 'released', id, name }),
+            () => emit('lock', { phase: 'released', id, name })
+          );
+        return result;
+      });
+    }
 );
 
-const request = LockManager.prototype.request;
-let locks = 0;
-LockManager.prototype.request = function (name, ...rest) {
-  if (typeof name !== 'string' || !(name.startsWith('slicc-rename') || name.includes(':watch:')))
-    return request.call(this, name, ...rest);
-  const callback = rest.pop(),
-    id = ++locks,
-    options = rest[0] ?? {};
-  emit('lock', {
-    phase: 'request',
-    id,
-    name,
-    ...(options.ifAvailable ? { ifAvailable: true } : {}),
-    ...(options.mode === 'shared' ? { shared: true } : {}),
-  });
-  const held = async (lock) => {
-    emit('lock', { phase: lock ? 'granted' : 'unavailable', id, name });
-    try {
-      return await callback(lock);
-    } finally {
-      if (lock) emit('lock', { phase: 'released', id, name });
-    }
-  };
-  return request.call(this, name, ...rest, held);
-};
-
 let moves = 0;
-function watchMoves(proto) {
-  const move = proto.move;
-  proto.move = async function (...args) {
-    const id = ++moves,
-      [first, second] = args;
-    emit('move', {
-      phase: 'start',
-      id,
-      name: this.name,
-      handle: this.kind,
-      into: typeof first === 'object' ? first?.name : undefined,
-      to: typeof first === 'string' ? first : second,
-    });
-    try {
-      const done = await move.apply(this, args);
-      emit('move', { phase: 'ok', id });
-      return done;
-    } catch (e) {
-      emit('move', { phase: 'error', id, error: e?.name ?? String(e) });
-      throw e;
-    }
-  };
-}
-watchMoves(FileSystemHandle.prototype);
-if (Object.hasOwn(FileSystemFileHandle.prototype, 'move'))
-  watchMoves(FileSystemFileHandle.prototype);
+for (const name of ['FileSystemHandle', 'FileSystemFileHandle', 'FileSystemDirectoryHandle'])
+  install(
+    self[name].prototype,
+    'move',
+    (move) =>
+      function (...args) {
+        const id = ++moves,
+          [first, second] = args;
+        emit('move', {
+          phase: 'start',
+          id,
+          name: this.name,
+          handle: this.kind,
+          into: typeof first === 'object' ? first?.name : undefined,
+          to: typeof first === 'string' ? first : second,
+        });
+        const made = move.apply(this, args);
+        Promise.resolve(made).then(
+          () => emit('move', { phase: 'ok', id }),
+          (e) => emit('move', { phase: 'error', id, error: e?.name ?? String(e) })
+        );
+        return made;
+      }
+  );
 
-const removeEntry = FileSystemDirectoryHandle.prototype.removeEntry;
-FileSystemDirectoryHandle.prototype.removeEntry = async function (name, options) {
-  if (!NAMES.has(name)) return removeEntry.call(this, name, options);
-  const at = {
-    op: 'remove',
-    parent: this.name,
-    name,
-    ...(options?.recursive ? { recursive: true } : {}),
-  };
-  emit('dir', { ...at, phase: 'start' });
-  try {
-    const done = await removeEntry.call(this, name, options);
-    emit('dir', { ...at, phase: 'ok' });
-    return done;
-  } catch (e) {
-    emit('dir', { ...at, phase: 'error', error: e?.name ?? String(e) });
-    throw e;
-  }
-};
-const getDirectoryHandle = FileSystemDirectoryHandle.prototype.getDirectoryHandle;
-FileSystemDirectoryHandle.prototype.getDirectoryHandle = function (name, options) {
-  const made = getDirectoryHandle.call(this, name, options);
-  if (options?.create && NAMES.has(name)) {
-    const at = { op: 'create', parent: this.name, name };
-    void made.then(
-      () => emit('dir', at),
-      (e) => emit('dir', { ...at, error: e?.name ?? String(e) })
-    );
-  }
-  return made;
-};
+install(
+  FileSystemDirectoryHandle.prototype,
+  'removeEntry',
+  (removeEntry) =>
+    function (name, ...rest) {
+      const made = removeEntry.call(this, name, ...rest);
+      if (NAMES.has(name)) {
+        const at = {
+          op: 'remove',
+          parent: this.name,
+          name,
+          ...(rest[0]?.recursive ? { recursive: true } : {}),
+        };
+        emit('dir', { ...at, phase: 'start' });
+        Promise.resolve(made).then(
+          () => emit('dir', { ...at, phase: 'ok' }),
+          (e) => emit('dir', { ...at, phase: 'error', error: e?.name ?? String(e) })
+        );
+      }
+      return made;
+    }
+);
+install(
+  FileSystemDirectoryHandle.prototype,
+  'getDirectoryHandle',
+  (getDirectoryHandle) =>
+    function (name, ...rest) {
+      const made = getDirectoryHandle.call(this, name, ...rest);
+      if (rest[0]?.create && NAMES.has(name)) {
+        const at = { op: 'create', parent: this.name, name };
+        Promise.resolve(made).then(
+          () => emit('dir', at),
+          (e) => emit('dir', { ...at, error: e?.name ?? String(e) })
+        );
+      }
+      return made;
+    }
+);
 
 const txs = new WeakMap();
 let metas = 0;
@@ -223,22 +299,30 @@ function noted(store, write, path) {
   if (relevant(path)) open.writes.push(write);
   else open.below++;
 }
-const put = IDBObjectStore.prototype.put;
-IDBObjectStore.prototype.put = function (value, ...rest) {
-  try {
-    noted(this, { op: 'put', ...brief(value) }, value?.path ?? rest[0]);
-  } catch {}
-  return put.call(this, value, ...rest);
-};
-const remove = IDBObjectStore.prototype.delete;
-IDBObjectStore.prototype.delete = function (query) {
-  try {
-    const range = query instanceof IDBKeyRange,
-      path = range ? query.lower : query;
-    noted(this, { op: range ? 'delete-below' : 'delete', path: String(path) }, path);
-  } catch {}
-  return remove.call(this, query);
-};
+install(
+  IDBObjectStore.prototype,
+  'put',
+  (put) =>
+    function (value, ...rest) {
+      try {
+        noted(this, { op: 'put', ...brief(value) }, value?.path ?? rest[0]);
+      } catch {}
+      return put.call(this, value, ...rest);
+    }
+);
+install(
+  IDBObjectStore.prototype,
+  'delete',
+  (remove) =>
+    function (query, ...rest) {
+      try {
+        const range = query instanceof IDBKeyRange,
+          path = range ? query.lower : query;
+        noted(this, { op: range ? 'delete-below' : 'delete', path: String(path) }, path);
+      } catch {}
+      return remove.call(this, query, ...rest);
+    }
+);
 
 const sabs = new WeakMap();
 const asked = (path) => typeof path === 'string' && exact.has(path);
@@ -270,60 +354,80 @@ function answered(probe, header) {
     emit('rep', { pid: probe.pid, id, ...req, undecoded: String(e) });
   }
 }
-const notify = Atomics.notify;
-Atomics.notify = function (array, index, count) {
-  if (index === 7 && array?.buffer) {
-    const probe = sabs.get(array.buffer);
-    if (probe?.pending.size) answered(probe, array);
-  }
-  return notify.call(Atomics, array, index, count);
-};
 
-const Native = self.Worker;
-self.Worker = class extends Native {
-  #probe = { pid: undefined, pending: new Map() };
-  constructor(url, options) {
-    const wrapped =
-      options?.type === 'module'
-        ? URL.createObjectURL(
-            new Blob(
-              [`import ${JSON.stringify(probeUrl)};\nimport ${JSON.stringify(String(url))};\n`],
-              {
-                type: 'text/javascript',
-              }
-            )
-          )
-        : url;
-    super(wrapped, options);
-    const probe = this.#probe;
-    super.addEventListener('message', ({ data }) => {
-      if (data?.type !== 'sync-sab-req' || !asked(data.req?.path)) return;
-      probe.pending.set(data.id, { op: data.req.op, path: data.req.path });
-      emit('req', { pid: probe.pid, id: data.id, op: data.req.op, path: data.req.path });
-    });
-  }
-  postMessage(message, ...rest) {
-    const probe = this.#probe;
-    if (
-      probe.pid === undefined &&
-      message?.sab instanceof SharedArrayBuffer &&
-      message.pid !== undefined &&
-      !sabs.has(message.sab)
-    ) {
-      probe.pid = message.pid;
-      sabs.set(message.sab, probe);
-      emit('spawn', {
-        pid: message.pid,
-        cmd: [message.argv0, ...(message.args ?? [])].join(' ').slice(0, 160),
-        ...(message.fork ? { fork: true } : {}),
+if (role !== 'mover') {
+  install(
+    Atomics,
+    'notify',
+    (notify) =>
+      function (array, index, ...rest) {
+        if (index === 7 && array?.buffer) {
+          const probe = sabs.get(array.buffer);
+          if (probe?.pending.size) answered(probe, array);
+        }
+        return notify.call(this, array, index, ...rest);
+      }
+  );
+  const probeUrl = URL.createObjectURL(
+    new Blob(
+      [
+        `const like = ${like};\n(${processProbe})(${JSON.stringify({ key, role, dir, shell, kernel: ctx })});\n`,
+      ],
+      {
+        type: 'text/javascript',
+      }
+    )
+  );
+  const wrappedUrls = new Map();
+  const Native = self.Worker;
+  const Probed = class extends Native {
+    #probe = { pid: undefined, pending: new Map() };
+    constructor(url, options) {
+      let wrapped = url;
+      if (options?.type === 'module') {
+        const source = String(url);
+        wrapped = wrappedUrls.get(source);
+        if (!wrapped) {
+          wrapped = URL.createObjectURL(
+            new Blob([`import ${JSON.stringify(probeUrl)};\nimport ${JSON.stringify(source)};\n`], {
+              type: 'text/javascript',
+            })
+          );
+          wrappedUrls.set(source, wrapped);
+        }
+      }
+      super(wrapped, options);
+      const probe = this.#probe;
+      super.addEventListener('message', ({ data }) => {
+        if (data?.type !== 'sync-sab-req' || !asked(data.req?.path)) return;
+        probe.pending.set(data.id, { op: data.req.op, path: data.req.path });
+        emit('req', { pid: probe.pid, id: data.id, op: data.req.op, path: data.req.path });
       });
     }
-    return super.postMessage(message, ...rest);
-  }
-  terminate() {
-    if (this.#probe.pid !== undefined) emit('end', { pid: this.#probe.pid });
-    return super.terminate();
-  }
-};
+    postMessage(message, ...rest) {
+      const probe = this.#probe;
+      if (
+        probe.pid === undefined &&
+        message?.sab instanceof SharedArrayBuffer &&
+        message.pid !== undefined &&
+        !sabs.has(message.sab)
+      ) {
+        probe.pid = message.pid;
+        sabs.set(message.sab, probe);
+        emit('spawn', {
+          pid: message.pid,
+          cmd: [message.argv0, ...(message.args ?? [])].join(' ').slice(0, 160),
+          ...(message.fork ? { fork: true } : {}),
+        });
+      }
+      return super.postMessage(message, ...rest);
+    }
+    terminate() {
+      if (this.#probe.pid !== undefined) emit('end', { pid: this.#probe.pid });
+      return super.terminate();
+    }
+  };
+  self.Worker = like(Probed, Native);
+}
 
-emit('boot', {});
+emit('boot', { before, after: shapeOf() });

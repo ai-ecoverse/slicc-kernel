@@ -12,9 +12,12 @@ import {
   killed,
   listen,
   matchesHistory,
+  predicates,
   probeCount,
   probed,
+  probeEvents,
   probeWorker,
+  shapes,
 } from './survivor-probes.mjs';
 import { survivorView } from './survivor-view.mjs';
 
@@ -23,6 +26,89 @@ after(() => chrome.close());
 
 const BIG = 400;
 const dir = '/root/sp';
+const setups = {};
+
+async function setup(t, instrumented) {
+  const key = crypto.randomUUID(),
+    worker = (role) => (instrumented ? { worker: probeWorker(role, key, dir) } : {});
+  const { page } = await booted(chrome, t, { users: 'enforce', ...worker('survivor') });
+  if (instrumented) await listen(page, key);
+  await installPackage(page, 'wasm-coreutils');
+  const mover = await peerTab(page, { name: 'k', ...worker('mover') });
+  const third = await page.tab();
+  await third.goto('/');
+  await third.until(() => typeof window.boot === 'function');
+  const seen = {};
+  seen.made = await sh(page, tree(dir, BIG));
+  seen.before = await sh(page, whole(dir));
+  const began = performance.now();
+  seen.moved = await sh(mover, `mv ${dir}/a ${dir}/b && echo moved`, 'k');
+  const took = Math.round(performance.now() - began);
+  seen.after = await sh(page, whole(dir));
+  await kernelIn(third, { name: 'newcomer', ...worker('peer') });
+  seen.meanwhile = await sh(third, whole(dir), 'newcomer');
+  seen.marked = await sh(page, `stat -c '%a %u %F' ${dir}/b/lib/f1 ${dir}/b`);
+  return { page, seen, took };
+}
+
+test(`uninstrumented control: a 400-file tree, a peer's directory rename, the survivor's and a booting peer's shells (#2430)`, {
+  timeout: 600_000,
+}, async (t) => {
+  const { seen, took } = await setup(t, false);
+  setups.plain = seen;
+  t.diagnostic(JSON.stringify({ took, seen }));
+  assert.deepEqual(seen.moved, ok('moved\n'));
+  assert.ok(wholeAs(BIG)(seen.after.stdout), JSON.stringify(seen));
+});
+
+test(`instrumented workers give the uninstrumented results, keep every native method's shape and record both predicates with their known outcomes (#2430)`, {
+  timeout: 600_000,
+}, async (t) => {
+  const { page, seen, took } = await setup(t, true);
+  await sleep(500);
+  const events = await probeEvents(page),
+    report = await probed(page, 0, {
+      dir,
+      at: events[0]?.t ?? 0,
+      name: 'setup',
+      roles: ['survivor', 'peer'],
+    }),
+    boots = shapes(events),
+    known = report.shells.survivor.map(predicates),
+    peer = report.shells.peer.map(predicates),
+    moves = Object.entries(report.replays).find(([k]) => k.startsWith('mover:'))?.[1];
+  t.diagnostic(JSON.stringify({ took, seen, boots, known, peer, moves }));
+  assert.ok(setups.plain, 'the uninstrumented control did not run');
+  assert.deepEqual(seen, setups.plain);
+  assert.deepEqual(
+    boots.map((b) => b.role).sort(),
+    ['mover', 'peer', 'survivor'],
+    JSON.stringify(boots)
+  );
+  assert.ok(
+    boots.every((b) => b.same),
+    JSON.stringify(boots)
+  );
+  assert.equal(moves?.libMovesAfter, BIG, JSON.stringify(report.replays));
+  const outcome = (p) => p && [p.path, p.ret === 0 ? 0 : p.errno];
+  assert.deepEqual(
+    known.map(({ a, b }) => [outcome(a), outcome(b)]),
+    [
+      [
+        ['a', 0],
+        ['b', 'ENOENT'],
+      ],
+      [
+        ['a', 'ENOENT'],
+        ['b', 0],
+      ],
+    ],
+    JSON.stringify(report.shells.survivor)
+  );
+  assert.equal(peer.length, 1, JSON.stringify(report.shells.peer));
+  assert.equal(peer[0].a?.errno, 'ENOENT', JSON.stringify(peer));
+  assert.equal(peer[0].b?.ret, 0, JSON.stringify(peer));
+});
 
 async function scene(t, { cut, hold }) {
   const key = crypto.randomUUID();
@@ -45,6 +131,21 @@ async function scene(t, { cut, hold }) {
   const cutAt = await cutSeen(page, 'mover');
   assert.ok(cutAt, `the mover never reached its child move ${cut}`);
   return { key, page, mover, third, from, cutAt };
+}
+
+async function instrumented(page, report, cut) {
+  const mover = Object.entries(report.replays).find(([k]) => k.startsWith('mover:'))?.[1],
+    shell = report.shells.survivor[0],
+    seen = predicates(shell),
+    boots = shapes(await probeEvents(page));
+  assert.ok(
+    ['survivor', 'mover'].every((role) => boots.some((b) => b.role === role)) &&
+      boots.every((b) => b.same),
+    'instrument: a native shape changed ' + JSON.stringify(boots)
+  );
+  assert.equal(mover?.libMovesBefore, cut, 'instrument: ' + JSON.stringify(report.replays));
+  assert.ok(seen.a && seen.b, 'instrument: predicates not recorded ' + JSON.stringify(shell));
+  return seen;
 }
 
 for (const cut of [1, 100, 400]) {
@@ -88,7 +189,8 @@ for (const cut of [1, 100, 400]) {
         probes,
       })
     );
-    assert.ok(wholeAs(BIG)(survivor.stdout), JSON.stringify({ cut, survivor, history, probes }));
+    const seen = await instrumented(page, probes, cut);
+    assert.ok(wholeAs(BIG)(survivor.stdout), JSON.stringify({ cut, survivor, history, seen }));
   });
 }
 
@@ -150,5 +252,6 @@ test(`with the survivor's replay held before its next native move, the survivor'
       probes,
     })
   );
-  assert.ok(wholeAs(BIG)(survivor.stdout), JSON.stringify({ survivor, history, probes }));
+  const seen = await instrumented(page, probes, 1);
+  assert.ok(wholeAs(BIG)(survivor.stdout), JSON.stringify({ survivor, history, seen }));
 });

@@ -13,24 +13,25 @@ channel.onmessage = ({ data }) => {
   }
   if (data === 'release') release?.();
 };
-FileSystemFileHandle.prototype.move = async function (...args) {
-  const child = args[0]?.name === 'lib' && /^f[0-9]+$/.test(this.name);
-  if (!child) return move.apply(this, args);
-  if (role === 'mover' && cut > 0) {
-    const done = await move.apply(this, args);
-    moved++;
-    if (moved === cut) {
-      channel.postMessage({ role, leaf: this.name, count: moved });
-      await new Promise(() => undefined);
+if (typeof move === 'function')
+  FileSystemFileHandle.prototype.move = async function (...args) {
+    const child = args[0]?.name === 'lib' && /^f[0-9]+$/.test(this.name);
+    if (!child) return move.apply(this, args);
+    if (role === 'mover' && cut > 0) {
+      const done = await move.apply(this, args);
+      moved++;
+      if (moved === cut) {
+        channel.postMessage({ role, leaf: this.name, count: moved });
+        await new Promise(() => undefined);
+      }
+      return done;
     }
-    return done;
-  }
-  if (role === 'survivor' && armed) {
-    armed = false;
-    await new Promise((resolve) => {
-      release = resolve;
-      channel.postMessage({ role, leaf: this.name });
-    });
-  }
-  return move.apply(this, args);
-};
+    if (role === 'survivor' && armed) {
+      armed = false;
+      await new Promise((resolve) => {
+        release = resolve;
+        channel.postMessage({ role, leaf: this.name });
+      });
+    }
+    return move.apply(this, args);
+  };

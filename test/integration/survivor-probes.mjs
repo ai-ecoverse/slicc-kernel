@@ -218,19 +218,55 @@ export function shellProbes(events, { role = 'survivor', dir, at }) {
     });
 }
 
+export function shapes(events) {
+  return events
+    .filter((e) => e.kind === 'boot')
+    .map((e) => ({
+      kernel: short(e.ctx),
+      role: e.role,
+      same: JSON.stringify(e.before) === JSON.stringify(e.after),
+      ...(JSON.stringify(e.before) === JSON.stringify(e.after)
+        ? { move: Object.keys(e.before).filter((k) => k.endsWith('.move') && e.before[k].own) }
+        : { before: e.before, after: e.after }),
+    }));
+}
+
+export function predicates(shell) {
+  const first = (name) => {
+    const p = shell?.probes.find(
+      (x) => x.call !== 'chdir' && new RegExp(`(^|/)${name}$`).test(x.path)
+    );
+    return p && { call: p.call, path: p.path, ret: p.ret, ...(p.errno ? { errno: p.errno } : {}) };
+  };
+  return { a: first('a'), b: first('b') };
+}
+
 export function replays(events, at) {
   const by = new Map();
   for (const e of events) {
     if (e.kind !== 'move' && e.kind !== 'lock') continue;
-    const s = by.get(e.ctx) ?? { before: 0, after: 0, open: new Map(), locks: [] };
+    const s = by.get(e.ctx) ?? {
+      before: 0,
+      after: 0,
+      libBefore: 0,
+      libAfter: 0,
+      open: new Map(),
+      locks: [],
+    };
     by.set(e.ctx, s);
     if (e.kind === 'lock' && e.phase !== 'request')
       s.locks.push(`${ms(e.t, at)} ${e.phase} ${lockName(e.name)}#${e.id}`);
-    if (e.kind === 'move' && e.phase === 'start') s.open.set(e.id, e.name);
+    if (e.kind === 'move' && e.phase === 'start') s.open.set(e.id, e);
     if (e.kind === 'move' && e.phase === 'ok') {
+      const lib = s.open.get(e.id)?.into === 'lib';
       s.open.delete(e.id);
-      if (e.t < at) s.before++;
-      else s.after++;
+      if (e.t < at) {
+        s.before++;
+        if (lib) s.libBefore++;
+      } else {
+        s.after++;
+        if (lib) s.libAfter++;
+      }
     }
   }
   return Object.fromEntries(
@@ -239,7 +275,9 @@ export function replays(events, at) {
       {
         movesBeforeKill: s.before,
         movesAfterKill: s.after,
-        inFlight: [...s.open.values()],
+        libMovesBefore: s.libBefore,
+        libMovesAfter: s.libAfter,
+        inFlight: [...s.open.values()].map((e) => e.name),
         locks: s.locks.slice(-12),
       },
     ])
@@ -271,6 +309,7 @@ export async function probed(
   return {
     shells: Object.fromEntries(roles.map((role) => [role, shellProbes(events, { role, dir, at })])),
     replays: replays(events, at),
+    boots: shapes(events),
     events: events.length,
     ...(lines ? { timeline: timeline(events, at, lines) } : {}),
   };
