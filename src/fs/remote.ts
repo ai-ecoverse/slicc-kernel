@@ -500,7 +500,6 @@ export class RemoteWatch {
     let left = false;
     for (const tab of known) {
       if (!held.has(this.lockOf(tab))) {
-        this.departed.add(tab);
         if (this.peers.delete(tab)) left = true;
         this.others.delete(tab);
         if (this.peerHolds.delete(tab)) this.holdsChanged?.();
