@@ -1211,11 +1211,13 @@ export class WasiFds {
     rights: bigint,
     fdflags: number,
     mode?: number,
-    nofollow = false
+    nofollow = false,
+    accessMode = false
   ): number {
     this.made = undefined;
     this.created = false;
     this.nofollow = nofollow;
+    this.accessMode = accessMode;
     const exclusive = (oflags & OFLAGS.CREAT) !== 0 && (oflags & OFLAGS.EXCL) !== 0;
     const special = this.openSpecial(path, oflags, rights, fdflags, exclusive);
     if (special !== undefined) return special;
@@ -1255,7 +1257,7 @@ export class WasiFds {
       throw new WasiError(s ? 'ENOTDIR' : 'ENOENT');
     }
     if (s?.isDirectory) {
-      refuseDirectoryWrite(oflags, rights);
+      refuseDirectoryWrite(oflags, rights, this.accessMode);
       return this.openDirectory(path, s);
     }
     if (!s && !(oflags & OFLAGS.CREAT)) throw new WasiError('ENOENT');
@@ -1280,6 +1282,8 @@ export class WasiFds {
   }
 
   private nofollow = false;
+
+  private accessMode = false;
 
   reopenDirectory(fd: number): number | undefined {
     const seen = this.fs.changes?.renames();
@@ -1677,7 +1681,7 @@ export class WasiFds {
 
   private reopen(fd: number, flags: number, oflags: number, rights: bigint): number {
     const e = this.get(fd);
-    if (e.type === 'dir') refuseDirectoryWrite(oflags, rights);
+    if (e.type === 'dir') refuseDirectoryWrite(oflags, rights, this.accessMode);
     if (e.type === 'kernel') {
       const at = this.restarting(() => this.kernel.call({ op: 'fd-reopen', fd, flags })) as number;
       const status = (this.kernel.call({ op: 'fd-info', fd: at }) as FdInfo).flags;
@@ -1712,8 +1716,9 @@ function deviceEntry(meta: DeviceMeta): Extract<WasiEntry, { type: 'device' }> {
   return { type: 'device', device: meta.device, ...(meta.access ? { access: meta.access } : {}) };
 }
 
-function refuseDirectoryWrite(oflags: number, rights: bigint): void {
-  const asked = (oflags & OFLAGS.DIRECTORY) === 0 && (rights & RIGHTS.FD_WRITE) !== 0n;
+function refuseDirectoryWrite(oflags: number, rights: bigint, accessMode: boolean): void {
+  const asked =
+    (accessMode || (oflags & OFLAGS.DIRECTORY) === 0) && (rights & RIGHTS.FD_WRITE) !== 0n;
   if (asked || (oflags & (OFLAGS.CREAT | OFLAGS.TRUNC)) !== 0) throw new WasiError('EISDIR');
 }
 

@@ -478,7 +478,8 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
     rightsOf(flags),
     fdflagsOf(flags),
     created,
-    nofollow
+    nofollow,
+    true
   );
   dirAccess(ctx, fd, flags);
   if (flags & O_CLOEXEC) fds.setCloexec(fd, true);

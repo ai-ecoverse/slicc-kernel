@@ -127,7 +127,7 @@ static int holds(int dir, const char *name) {
 static int directory(void) {
     static const int writes[] = {
         O_WRONLY, O_RDWR, O_WRONLY | O_TRUNC, O_RDONLY | O_TRUNC, O_WRONLY | O_APPEND,
-        O_RDWR | O_NONBLOCK | O_CLOEXEC,
+        O_RDWR | O_NONBLOCK | O_CLOEXEC, O_WRONLY | O_DIRECTORY, O_RDWR | O_DIRECTORY,
     };
     static const int reads[] = { O_RDONLY, O_RDONLY | O_DIRECTORY };
     static const int paths[] = { O_PATH, O_PATH | O_RDWR, O_PATH | O_WRONLY | O_DIRECTORY };
@@ -173,6 +173,8 @@ static int directory(void) {
             int w = spelled(SPELLINGS[s], f, modes[i]);
             CHECK(w >= 0 && same(w, f) && kind(w, S_IFREG));
             CHECK((fcntl(w, F_GETFL) & O_ACCMODE) == modes[i] && close(w) == 0);
+            CHECK(refuse(SPELLINGS[s], f, modes[i] | O_DIRECTORY, ENOTDIR));
+            CHECK(refuse("plain", f, modes[i] | O_DIRECTORY, ENOTDIR));
         }
     }
     puts("controls ok");
