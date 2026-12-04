@@ -57,7 +57,7 @@ test('/proc/self/exe links to the file a program was run from, a copy run by pat
     {
       status: 0,
       stdout:
-        '/node_modules/@ai-ecoverse/wasm-coreutils/bin/coreutils\n/node_modules/@ai-ecoverse/wasm-bash/bin/bash\ncmdline comm exe fd root stat statm status \n/\n',
+        '/node_modules/@ai-ecoverse/wasm-coreutils/bin/coreutils\n/node_modules/@ai-ecoverse/wasm-bash/bin/bash\ncmdline comm cwd exe fd root stat statm status \n/\n',
       stderr: '',
     }
   );
