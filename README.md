@@ -2300,15 +2300,17 @@ A WASIX C program for `test/integration/long-timers.test.mjs` (#767).
 
 ### `epollmask`
 
-A WASIX C program for `test/integration/epoll-mask.test.mjs` (#771). It calls `slicc.sigmask_epoll_wait` directly (`import_module("slicc")`) with `SIGUSR1` and `SIGALRM` blocked outside the call, and checks four cases:
+A WASIX C program for `test/integration/epoll-mask.test.mjs` (#771). It calls `slicc.sigmask_epoll_wait` directly (`import_module("slicc")`) with `SIGUSR1` and `SIGALRM` blocked outside the call, and checks these cases:
 - a pending `SIGUSR1` the call's mask unblocks gives `EINTR` at once, with the handler run;
 - with nothing ready, a 200 ms wait times out with 0 events;
-- a `SIGALRM` from a 100 ms interval timer, unblocked by the call's mask, ends a wait with no timeout;
+- a `SIGALRM` from a 100 ms interval timer, unblocked by the call's mask, ends a wait with no timeout, at least 100 ms and less than 1 s after the program began to arm it. The time is measured from before `setitimer`, so neither the arming call nor a stall before the wait can make a correct alarm look early (#2515). The signal may already be pending when a stalled program makes the call, which still ends with `EINTR`. A row that isn't `on time` says whether the call ended `early` or `late`, how long after the arming began, when the arming returned and the call was made, and whether `SIGALRM` was pending just before the call;
+- a second 100 ms `SIGALRM` comes during 50 ms waits whose mask blocks it, which end with `ok` and 0 events, until `sigpending` shows it pending, no sooner than 100 ms after the arming began. The next call, which unblocks it, gives `EINTR` at once, with the handler run;
+- a forked child sends `SIGALRM` once `/proc/<pid>/status` shows the parent's `SigBlk` without it, which only the call's mask leaves out, and `/proc/<pid>/task/1/stat` shows the parent blocked (`S`), checking each millisecond for up to 3,000 tries. So the signal comes during a blocked wait, after `sigpending` showed it wasn't pending before the call, and the call ends with `EINTR` and the handler run. The row says `never seen waiting` when the child gave up and sent it anyway;
 - with one descriptor ready, the call returns 1 event.
 
 After the calls, a `SIGUSR1` stays pending, which shows the old mask is back.
 
-**Build:** `WASIX_SYSROOT_28=/path/to/wasix-sysroot ./build.sh`, with `wasixcc` 0.4.7 and binaryen's `wasm-opt` on `PATH`. `bin/epollmask.wasm` is 40,878 bytes, sha256 `63a5482ac4d281800329f7c90615028188d549f733065afc379cce737915f566`.
+**Build:** `WASIX_SYSROOT_28=/path/to/wasix-sysroot ./build.sh`, with `wasixcc` 0.4.7 and Homebrew's binaryen `wasm-opt` 132 on `PATH`. Two builds give the same bytes: `bin/epollmask.wasm` is 63,203 bytes, sha256 `27b21b8d7904c8f4c98e741b2883d61534d20745c429f69c5b39d56cef4357ac`.
 
 ### `forkrelocs`
 
