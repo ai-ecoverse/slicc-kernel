@@ -150,6 +150,7 @@ for (const exclusive of [false, true]) {
         op: 'fd-open-vfs',
         path,
         create: true,
+        fifo: true,
         exclusive,
         truncate: true,
         flags: 1,

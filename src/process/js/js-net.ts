@@ -1,4 +1,5 @@
 import type { FileRef } from '../../kernel/fd-table.ts';
+import { TLS_HANDSHAKES_MAX } from '../../kernel/net/tls-admission.ts';
 import type { TlsListening } from '../../kernel/net/tls-server.ts';
 import { E } from '../wasi/wasi-abi.ts';
 import { JsCallError, type JsKernel } from './js-kernel.ts';
@@ -488,8 +489,6 @@ async function serveOn(
   return handles.bind(Object.assign(Object.create(conn), { tls: servedOf(wire) }), ref);
 }
 
-export const HANDSHAKES_MAX = 64;
-
 function discard(conn: JsConnection): Promise<void> {
   return conn.close().catch(() => undefined);
 }
@@ -649,12 +648,13 @@ async function contextOf(
 
 function listenRequest(
   ref: FileRef,
+  addr: InetAddr,
   asked: number | undefined,
   tls?: ReturnType<typeof serveRequest>
 ) {
   const backlog = typeof asked === 'number' && asked >= 0 ? asked : 128;
   return tls
-    ? { op: 'sock-tls-listen' as const, ...ref, backlog, ...tls }
+    ? { op: 'sock-tls-listen' as const, ...ref, addr, backlog, ...tls }
     : { op: 'sock-listen' as const, ...ref, backlog };
 }
 
@@ -690,7 +690,7 @@ function listeners(ops: ListenerOps) {
     if (!mode) return listenerOf(ops, ref, at);
     let pool = pools.get(ref.fileId);
     if (!pool) {
-      pool = new ListenerAccepts(Math.min(mode.backlog, HANDSHAKES_MAX));
+      pool = new ListenerAccepts(Math.min(mode.backlog, TLS_HANDSHAKES_MAX));
       pools.set(ref.fileId, pool);
     }
     const shared = pool;
@@ -893,8 +893,8 @@ export function netOps(
     const tls = options.tls ? serveRequest(options.tls) : undefined;
     const ref = wireRef(lane.json(open));
     try {
-      lane.call({ op: 'sock-bind', ...ref, addr });
-      const mode = lane.json(listenRequest(ref, options.backlog, tls)) as TlsListening;
+      if (!tls) lane.call({ op: 'sock-bind', ...ref, addr });
+      const mode = lane.json(listenRequest(ref, addr, options.backlog, tls)) as TlsListening;
       const at = addressOf(lane.json({ op: 'sock-name', ...ref, peer: false }));
       return listener(ref, at, tls && mode, options.tls?.select);
     } catch (err) {
@@ -916,8 +916,8 @@ export function netOps(
       const tls = options.tls ? serveRequest(options.tls) : undefined;
       return opened(async (ref) => {
         const addr = inetAt(options);
-        await kernel.call({ op: 'sock-bind', ...ref, addr });
-        const req = listenRequest(ref, options.backlog, tls);
+        if (!tls) await kernel.call({ op: 'sock-bind', ...ref, addr });
+        const req = listenRequest(ref, addr, options.backlog, tls);
         const mode = (await secureCall(() => kernel.json(req), 'listen')) as TlsListening;
         return listener(
           ref,

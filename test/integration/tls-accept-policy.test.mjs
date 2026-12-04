@@ -14,8 +14,9 @@ export default async function main(ctx) {
   const identity = { cert: own.cert, key: own.key };
   const auth = { ca: own.cert, servername: 'localhost', cert: client.cert, key: client.key };
   let result;
-  if (mode === 'open' || mode === 'serve') {
-    const l = await ctx.net.listen({ ...at, tls: { ...identity, ca, requestCert: true, handshakeTimeout: 1000 } });
+  if (mode === 'open' || mode === 'syncOpen' || mode === 'serve') {
+    const options = { ...at, tls: { ...identity, ca, requestCert: true, handshakeTimeout: 1000 } };
+    const l = mode === 'syncOpen' ? ctx.sync.net.listen(options) : await ctx.net.listen(options);
     if (mode === 'serve') {
       const conn = await l.accept({ signal: AbortSignal.timeout(15000) });
       result = conn.tls.authorized;
@@ -97,8 +98,10 @@ async function fixture(t) {
 function pause(t, op) {
   const entered = Promise.withResolvers();
   const accepting = Promise.withResolvers();
+  const before = new Set();
   const resume = Promise.withResolvers();
   setTestSyscallHook(({ op: call }) => {
+    before.add(call);
     if (call === 'sock-accept') accepting.resolve();
     if (call === op) {
       entered.resolve();
@@ -110,22 +113,25 @@ function pause(t, op) {
     resume.resolve();
   };
   t.after(release);
-  return { entered: entered.promise, accepting: accepting.promise, release };
+  return { entered: entered.promise, accepting: accepting.promise, before, release };
 }
 
 test('a client cannot connect before TLS listen installs the policy (#2331)', {
   timeout: 30000,
 }, async (t) => {
   const run = await fixture(t);
-  const gate = pause(t, 'sock-tls-listen');
-  const opening = run('open');
-  try {
-    await gate.entered;
-    assert.equal(await run('probe'), 'ECONNREFUSED');
-  } finally {
-    gate.release();
+  for (const mode of ['open', 'syncOpen']) {
+    const gate = pause(t, 'sock-tls-listen');
+    const opening = run(mode);
+    try {
+      await gate.entered;
+      assert.equal(gate.before.has('sock-bind'), false, mode);
+      assert.equal(await run('probe'), 'ECONNREFUSED');
+    } finally {
+      gate.release();
+      assert.equal(await opening, 'listening');
+    }
   }
-  assert.equal(await opening, 'listening');
 });
 
 test('an idle client sees EOF before the delayed server handshake starts; the next client completes mutual TLS (#2331)', {
