@@ -2332,7 +2332,7 @@ export class WasmProcess {
         ...(req.create ? { create: true } : {}),
         ...(req.pin ? { pin: req.pin } : {}),
         ...(id !== undefined && !req.orphan ? { id } : {}),
-        ...(!req.orphan && this.mountedIdentity(req.handle)),
+        ...(!req.orphan && this.openIdentity(req.handle)),
       },
       this.nodes
     );
@@ -2673,12 +2673,18 @@ export class WasmProcess {
   holdsHandle?: (handle: number) => boolean;
 
   handleAccess?: (handle: number) => number | undefined;
-  handleIdentity?: (handle: number) => { ino: number; mounted?: MountedFileExtent } | undefined;
+  handleIdentity?: (
+    handle: number
+  ) =>
+    | { ino: number; fid?: string; heldFile?: FileSystemFileHandle; mounted?: MountedFileExtent }
+    | undefined;
 
-  private mountedIdentity(
-    handle?: number
-  ): { ino: number; dev: number; heldSize: number } | undefined {
+  private openIdentity(handle?: number) {
     const bound = handle === undefined ? undefined : this.handleIdentity?.(handle);
+    if (bound?.fid !== undefined)
+      return {
+        appendIdentity: { heldFid: bound.fid, ...(bound.heldFile && { heldFile: bound.heldFile }) },
+      };
     return (
       bound?.mounted && { ino: bound.ino, dev: bound.mounted.dev, heldSize: bound.mounted.size }
     );
@@ -2787,7 +2793,7 @@ export class WasmProcess {
           ...(req.dirty ? { dirty: true } : {}),
           ...(req.pin ? { pin: req.pin } : {}),
           ...(id !== undefined ? { id } : {}),
-          ...(!req.orphan && this.mountedIdentity(req.handle)),
+          ...(!req.orphan && this.openIdentity(req.handle)),
         },
         this.nodes
       );

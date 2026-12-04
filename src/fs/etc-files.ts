@@ -1,4 +1,5 @@
 import {
+  type AppendOptions,
   type FsStat,
   fsError,
   inodeOf,
@@ -115,8 +116,8 @@ export function withEtcFiles(fs: KernelFs, files: ReadonlyMap<string, () => stri
     },
     ...(fs.append
       ? {
-          append: async (path: string, bytes: Uint8Array, options?: PwriteOptions) => {
-            if (files.has(path)) await materialize(path);
+          append: async (path: string, bytes: Uint8Array, options?: AppendOptions) => {
+            if (options?.heldFid == null && files.has(path)) await materialize(path);
             return (fs.append as NonNullable<KernelFs['append']>).call(fs, path, bytes, options);
           },
         }

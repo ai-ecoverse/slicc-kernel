@@ -42,10 +42,12 @@ import {
 } from './rename-cleanup.ts';
 import { manifestRoot, RenameManifest, storedStamps } from './rename-manifest.ts';
 import {
+  type AppendOptions,
   type CheckedParent,
   type CopyOptions,
   type DirectoryMatch,
   directoryRef,
+  type FileWitness,
   type FsStat,
   fsError,
   inodeOf,
@@ -117,6 +119,10 @@ const REMOVALS = new Set(['rm', 'rename']);
 const RETRY = Symbol('retry');
 const PRIVATE_COPY = Symbol('private-copy');
 const PRIVATE_NATIVE = Symbol('private-native');
+
+function appendFid(name: string, args: unknown[]): string | null | undefined {
+  return name === 'append' ? (args[2] as AppendOptions | undefined)?.heldFid : undefined;
+}
 const ACK_SAMPLES = 4096;
 const INTENT_POLL_MS = 5;
 const SOURCE_RETRY_MS = 250;
@@ -652,13 +658,15 @@ export class OpfsFs implements KernelFs {
     throw fsError('EAGAIN', `${path}: moved while its file id was assigned`);
   }
 
-  bindId(path: string): Promise<string | undefined> {
-    return this.assignId(path);
+  bindId(path: string, witness?: FileWitness): Promise<string | undefined> {
+    return this.assignId(path, witness);
   }
 
-  private async assignId(path: string): Promise<string | undefined> {
+  private async assignId(path: string, witness?: FileWitness): Promise<string | undefined> {
     const found = await this.locate(path, true);
     const [entry] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [found.path]);
+    if (witness && found.handle?.kind === 'file')
+      witness.heldFile = found.handle as FileSystemFileHandle;
     if (entry?.fid !== undefined) return entry.fid;
     const fid = crypto.randomUUID();
     let moved = false;
@@ -1969,9 +1977,11 @@ export class OpfsFs implements KernelFs {
     }
   }
 
-  async append(path: string, bytes: Uint8Array, options?: PwriteOptions): Promise<number> {
+  async append(path: string, bytes: Uint8Array, options?: AppendOptions): Promise<number> {
     const crowded = this.locks !== undefined && this.remote !== undefined && this.shared();
-    if (!crowded && options?.alone !== true) {
+    const fid = options?.heldFid;
+    if (crowded && fid === null) throw fsError('ESTALE', path);
+    if (!crowded && typeof fid !== 'string' && options?.alone !== true) {
       throw fsError('ENOTSUP', `${path}: appended by position while no other tab shares the root`);
     }
     const at = normalizePath(path);
@@ -1985,8 +1995,19 @@ export class OpfsFs implements KernelFs {
       if (entry?.fifo || entry?.socket) throw fsError('ENXIO', path);
       const handle = found.handle as FileSystemFileHandle;
       return await this.ending(found.path, async () => {
-        const end = (await this.io(handle.getFile())).size;
-        await this.writeAt(handle, found.path, path, end, bytes);
+        let opened = handle;
+        if (typeof fid === 'string') {
+          const current = (await this.meta.fresh?.([found.path]))?.[0];
+          if (current?.fid !== fid || current.vacated) throw fsError('ESTALE', path);
+          const file = options?.heldFile;
+          if (!file || (file !== handle && !(await file.isSameEntry?.(handle))))
+            throw fsError('ESTALE', path);
+          const where = await this.io(this.root.resolve(file));
+          if (!where || '/' + where.join('/') !== found.path) throw fsError('ESTALE', path);
+          opened = file;
+        }
+        const end = (await this.io(opened.getFile())).size;
+        await this.writeAt(opened, found.path, path, end, bytes);
         return end + bytes.length;
       });
     } finally {
@@ -3025,6 +3046,19 @@ export class OpfsFs implements KernelFs {
       for (const at of paths) checked.push(...(await this.peerSettled(at, listing, removing)));
       if (!checked.some((at) => this.peerAt(at, listing, removing))) break;
     }
+    const fid = appendFid(name, args);
+    if (fid === null) throw fsError('ESTALE', String(args[0]));
+    const run = () => this.peerAdmitted(name, args, inner, checked, removing);
+    return fid === undefined ? run() : this.withoutDirectoryChanges(run);
+  }
+
+  private async peerAdmitted(
+    name: string,
+    args: unknown[],
+    inner: (...args: unknown[]) => Promise<unknown>,
+    checked: string[],
+    removing: boolean
+  ): Promise<unknown> {
     const busy: Inflight = { paths: checked, removing, release: () => undefined };
     const done = () => {
       this.inflight.delete(busy);
@@ -4594,7 +4628,8 @@ for (const [names, op] of [
         }
         if (this.privateRename) return await this.privateOp(name, args, inner);
         if (op === 'read') await this.settledRename(args[0]);
-        if (this.amongPeers() || name === 'writeSession')
+        const boundAppend = typeof appendFid(name, args) === 'string';
+        if (this.amongPeers() || name === 'writeSession' || boundAppend)
           return await this.peerOp(name, args, inner);
         return await this.alonePlain(name, inner, args);
       } catch (err) {

@@ -1,4 +1,10 @@
-import { type KernelFs, normalizePath, type PwriteOptions, rangedOps } from './types.ts';
+import {
+  type AppendOptions,
+  type KernelFs,
+  normalizePath,
+  type PwriteOptions,
+  rangedOps,
+} from './types.ts';
 
 const MAGIC = [0x00, 0x61, 0x73, 0x6d];
 const MAX_FRESH = 65_536;
@@ -108,7 +114,7 @@ export class FreshModules {
     };
     const { append } = fs;
     if (append) {
-      overrides.append = async (path: string, bytes: Uint8Array, options?: PwriteOptions) => {
+      overrides.append = async (path: string, bytes: Uint8Array, options?: AppendOptions) => {
         const fresh = this.fresh.has(normalizePath(path));
         const end = await append.call(fs, path, bytes, options);
         if (fresh && end - bytes.length < MAGIC.length) await decide(path);

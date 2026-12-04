@@ -70,7 +70,15 @@ import {
   writerTags,
 } from './fs/protect.ts';
 import { TextBusy } from './fs/text-busy.ts';
-import type { HeardChange, KernelFs, NewOwner, PeerKeeps, Peers, UsersMode } from './fs/types.ts';
+import type {
+  FileWitness,
+  HeardChange,
+  KernelFs,
+  NewOwner,
+  PeerKeeps,
+  Peers,
+  UsersMode,
+} from './fs/types.ts';
 import { fsError, normalizePath } from './fs/types.ts';
 import {
   type KeptFile,
@@ -3693,7 +3701,7 @@ export class Launcher {
       replacements: stack.unlinked,
       statfs: (path) => this.mounts.statfs(path),
       renames: (since, held) => this.renameLog.since(since, held),
-      fileId: (path) => (this.locks.shared?.() === true ? this.rootFileId(path) : undefined),
+      fileId: this.sharedFileId.bind(this),
       mountedExtent: (path, ino) => this.mounts.mountedExtent(path, ino),
       announceHold: (path, fid, created) =>
         this.locks.shared?.() === true && this.mounts.locate(path) === undefined
@@ -5318,10 +5326,12 @@ export class Launcher {
   private nodeOpened(node: VfsNode): void {
     const path = node.path;
     if (this.locks.shared?.() !== true || this.mounts.locate(path) !== undefined) return;
-    void (async () => {
-      node.fid ??= await this.rootFileId(path)?.catch(() => undefined);
-      if (node.opens > 0) await this.rootFs.announceHolds?.([[node.path, node.fid]], [], false);
-    })();
+    const binding = node.bind(this.rootFileId.bind(this));
+    void node
+      .serial(() => binding)
+      .then(() => {
+        if (node.opens > 0) return this.rootFs.announceHolds?.([[node.path, node.fid]], [], false);
+      });
   }
 
   private announceHeld(): Promise<void> | undefined {
@@ -5332,8 +5342,12 @@ export class Launcher {
     return held.length === 0 ? undefined : this.rootFs.announceHolds?.(held, [], false);
   }
 
-  private rootFileId(path: string): Promise<string | undefined> | undefined {
-    return this.mounts.locate(path) === undefined ? this.rootFs.bindId?.(path) : undefined;
+  private sharedFileId(path: string, witness?: FileWitness) {
+    return this.locks.shared?.() === true ? this.rootFileId(path, witness) : undefined;
+  }
+
+  private rootFileId(path: string, witness?: FileWitness): Promise<string | undefined> | undefined {
+    return this.mounts.locate(path) === undefined ? this.rootFs.bindId?.(path, witness) : undefined;
   }
 
   private flushingPeers(fs: KernelFs): Peers | undefined {
@@ -5349,9 +5363,9 @@ export class Launcher {
       if (crowded) {
         void this.announceHeld();
         void this.held
-          .bindIds((path) => this.rootFileId(path))
+          .bindIds(this.rootFileId.bind(this))
           .then(() =>
-            Promise.all([...this.openFiles].map((open) => open.bindIds((p) => this.rootFileId(p))))
+            Promise.all([...this.openFiles].map((open) => open.bindIds(this.rootFileId.bind(this))))
           )
           .then(() => this.announceHeld());
         for (const nodes of this.openFiles) nodes.shared();

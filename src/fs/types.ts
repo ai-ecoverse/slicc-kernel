@@ -153,7 +153,7 @@ export interface KernelFs {
   heldBy?(held: (dir: string) => readonly string[]): void;
   directoryHolds?(held: (dir: string) => string[]): void;
   fileId?(path: string): Promise<string>;
-  bindId?(path: string): Promise<string | undefined>;
+  bindId?(path: string, witness?: FileWitness): Promise<string | undefined>;
   remoteChanges?(listener: (change: HeardChange) => void): () => void;
   refresh?(trees: readonly string[]): void;
   peers?(): Peers | undefined;
@@ -161,7 +161,7 @@ export interface KernelFs {
   ancestry?(path: string): Promise<Array<Perm | undefined>>;
   hasOwner?(path: string): Promise<boolean>;
   chmod(path: string, mode: number): Promise<void>;
-  append?(path: string, bytes: Uint8Array, options?: PwriteOptions): Promise<number>;
+  append?(path: string, bytes: Uint8Array, options?: AppendOptions): Promise<number>;
   utimes(path: string, atime: Date, mtime: Date): Promise<void>;
   lutimes?(path: string, atime: Date, mtime: Date): Promise<void>;
   pread?(path: string, offset: number, length: number, version?: string): Promise<Uint8Array>;
@@ -243,7 +243,20 @@ export interface PeerKeeps {
 
 export interface PwriteOptions {
   create?: false;
+}
+
+export interface FileWitness {
+  heldFile?: FileSystemFileHandle;
+}
+
+export type BindFile = (
+  path: string,
+  witness?: FileWitness
+) => Promise<string | undefined> | undefined;
+
+export interface AppendOptions extends FileWitness {
   alone?: true;
+  heldFid?: string | null;
 }
 
 export type RangedOps = Required<Pick<KernelFs, 'pread' | 'pwrite' | 'truncate'>>;
