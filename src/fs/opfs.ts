@@ -93,6 +93,7 @@ const GLANCE_LOOKUPS = 64;
 const GLANCE_CAP_MS = 100;
 const ABSENT_NAMES = 4096;
 const FILE_HANDLES = 4096;
+const HOLD_ENDS = 4096;
 const STALE: ReadonlySet<string> = new Set(['NotFoundError', 'TypeMismatchError']);
 const REPLACED_ATTEMPTS = 4;
 const RECONCILE_LISTINGS = 8;
@@ -604,6 +605,7 @@ export class OpfsFs implements KernelFs {
         for (const move of [...this.peerMoves.values()]) void this.peerMoved(move);
       };
       this.remote.renaming = (rename) => this.heardRename(rename);
+      this.remote.holdsChanged = () => this.holdsMoved();
       this.remote.renamed = (lock) => {
         const move = this.peerMoves.get(lock);
         if (!move) return;
@@ -751,8 +753,31 @@ export class OpfsFs implements KernelFs {
   }
 
   peerHolds(listener: (paths: string[]) => void): void {
-    const remote = this.remote;
-    if (remote) remote.holdsChanged = () => listener(remote.peerHeldPaths());
+    this.holdsListener = listener;
+  }
+
+  private holdsListener: ((paths: string[]) => void) | undefined;
+  private peerHeldNow: ReadonlySet<string> = new Set();
+  private readonly holdEnds = new Map<string, number>();
+  private ends = 0;
+  private forgotten = 0;
+
+  private holdsMoved(): void {
+    const paths = (this.remote as RemoteWatch).peerHeldPaths();
+    const now = new Set(paths);
+    for (const path of this.peerHeldNow) if (!now.has(path)) this.unheld(normalizePath(path));
+    this.peerHeldNow = now;
+    this.holdsListener?.(paths);
+  }
+
+  private unheld(path: string): void {
+    if (!this.holdEnds.has(path) && this.holdEnds.size >= HOLD_ENDS) {
+      this.forgotten = this.ends;
+      this.holdEnds.clear();
+    }
+    this.holdEnds.set(path, ++this.ends);
+    const handle = this.files.get(path);
+    if (handle) this.glances.delete(handle);
   }
 
   holdCounts(): { mine: number; peers: number; sent: number; held: string[] } | undefined {
@@ -1305,7 +1330,7 @@ export class OpfsFs implements KernelFs {
     if (cached && fresh) {
       if (this.glanced(cached)) return this.remember(path, cached);
       try {
-        await this.glance(cached);
+        await this.glance(cached, path);
         return this.remember(path, cached);
       } catch (err) {
         if (!STALE.has((err as { name?: string })?.name as string))
@@ -1628,13 +1653,15 @@ export class OpfsFs implements KernelFs {
     return fresh ? seen.file : undefined;
   }
 
-  private async glance(handle: FileSystemFileHandle): Promise<File> {
+  private async glance(handle: FileSystemFileHandle, path: string): Promise<File> {
     const at = performance.now();
     const op = this.lookups;
     const before = this.changes;
+    const ends = this.ends;
     this.calls++;
     const file = await handle.getFile();
-    if (before === this.changes) this.glances.set(handle, { at, op, file, changes: before });
+    const kept = before === this.changes && (this.holdEnds.get(path) ?? this.forgotten) <= ends;
+    if (kept) this.glances.set(handle, { at, op, file, changes: before });
     else this.glances.delete(handle);
     return file;
   }
@@ -1644,12 +1671,14 @@ export class OpfsFs implements KernelFs {
     this.glances.delete(handle);
   }
 
-  private async snapshot(handle: FileSystemFileHandle): Promise<File> {
-    return this.glanced(handle) ?? this.glance(handle);
+  private async snapshot(handle: FileSystemFileHandle, path: string): Promise<File> {
+    return this.glanced(handle) ?? this.glance(handle, path);
   }
 
   private fileOf(handle: FileSystemFileHandle, path: string): Promise<File> {
-    return this.remote?.peerHeld(path).length ? this.glance(handle) : this.snapshot(handle);
+    return this.remote?.peerHeld(path).length
+      ? this.glance(handle, path)
+      : this.snapshot(handle, path);
   }
 
   private async statOf(
@@ -4311,7 +4340,7 @@ export class OpfsFs implements KernelFs {
 
   private async modified(path: string): Promise<number> {
     const handle = await this.handle(path);
-    return handle.kind === 'file' ? (await this.snapshot(handle)).lastModified : 0;
+    return handle.kind === 'file' ? (await this.snapshot(handle, path)).lastModified : 0;
   }
 
   private async restamp(path: string, copies: Copies): Promise<void> {
