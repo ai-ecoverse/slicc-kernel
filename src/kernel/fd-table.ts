@@ -1,4 +1,5 @@
 import type { FsStat, Perm } from '../fs/types.ts';
+import type { SyncFsBridgeStat } from '../realm/sync-fs-wire.ts';
 import type { ClipboardChannel } from './clipboard.ts';
 import type { DeviceChannel } from './devices.ts';
 import type { EmbedderChannel } from './embedder.ts';
@@ -287,7 +288,8 @@ export function memoryFile(
   path: string,
   position = 0,
   orphan = false,
-  clock = new InodeTimes()
+  clock = new InodeTimes(),
+  stat?: SyncFsBridgeStat
 ): OpenFile {
   let offset = position;
   return new OpenFile({
@@ -322,7 +324,9 @@ export function memoryFile(
       size: data.length,
       times: clock,
       ...(orphan ? { orphan: true as const } : {}),
+      ...(stat && { stat }),
     }),
+    ...(stat && { known: () => stat.ino }),
     clock,
     clockOwner: { uid: 0, gid: 0, mode: 0o444 },
     close: () => {},

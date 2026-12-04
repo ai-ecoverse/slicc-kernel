@@ -92,6 +92,7 @@ import {
   type TrackDirectory,
 } from './held-cwd.ts';
 import { AsyncOps, HOST_OPS, type HostSyscall, hostSyscall, type LockTarget } from './host-ops.ts';
+import { InodeTimes } from './inode-times.ts';
 import type { JobTable, TerminalClaim } from './jobs.ts';
 import type { KernelLocks } from './lock-service.ts';
 import type { LockKind } from './locks.ts';
@@ -2301,7 +2302,10 @@ export class WasmProcess {
         : memoryFile(tree.read(path), path, req.position);
     if (inSys(path)) {
       const sys = new SysTree(() => this.options.devices?.list() ?? [], this.options.boot);
-      return snapshot(sys);
+      if (req.flags & O_PATH) return snapshot(sys);
+      const st = sys.stat(path, !req.nofollow);
+      if (st.isSymbolicLink) throw new KernelError('ELOOP');
+      return memoryFile(sys.read(path), path, req.position, false, new InodeTimes(st.mtimeMs), st);
     }
     const binfmts = inBinfmtMisc(path) ? await this.binfmtList() : [];
     const tree = new ProcTree(
@@ -3130,6 +3134,7 @@ export class WasmProcess {
     const keeper = this.replacements;
     for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
       const vfs = await stat();
+      if (!vfs.orphan && inSys(vfs.path)) throw new KernelError('EROFS');
       if (req.op === 'fd-chmod' && vfs.orphan && file?.metadataRef && file.clockOwner) {
         const inode = file.clockOwner,
           g = this.guarded();
