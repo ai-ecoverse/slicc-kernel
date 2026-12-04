@@ -104,9 +104,10 @@ for (const backend of ['memory', 'SQLite'])
 
 for (const backend of ['memory', 'SQLite'])
   test(
-    'an already-open ' +
-      backend +
-      ' creator cannot reuse an ID reserved by an unpublished migration directory',
+    (backend === 'SQLite'
+      ? 'an already-open SQLite creator'
+      : 'a creator on the same memory root') +
+      ' cannot reuse an ID reserved by an unpublished migration directory',
     async (t) => {
       const { meta, intent, cold, interruptedBoot } = await setup(t, backend);
       const alreadyOpen = cold();
@@ -148,8 +149,12 @@ for (const backend of ['memory', 'SQLite'])
     await next.fs.reconcile();
     const recovered = await next.root.getDirectoryHandle('new');
     assert.notEqual(await recovered.getUniqueId(), id);
+    assert.equal(await next.fs.readFile('/new/a'), 'A');
+    assert.equal(await next.fs.readFile('/new/b'), 'B');
     assert.equal(await next.fs.readFile('/new/c'), 'C');
     assert.deepEqual(await next.meta.under(intent), []);
+    assert.equal(await next.fs.exists('/old'), false);
+    await assert.rejects(next.root.getDirectoryHandle('old'), { name: 'NotFoundError' });
   });
 
 test('SQLite lists recovered negative-ID directories after ordinary siblings in allocation order', async (t) => {

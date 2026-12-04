@@ -415,6 +415,13 @@ export async function exclusiveEntryTarget(
   return creationTarget(g, g.fs, path, dir, mkdirGuard(g), op);
 }
 
+export async function followedCreationTarget(g: Guard, path: string): Promise<CreateTarget> {
+  await fence(g, 'create', path);
+  const leaf = await need(g, 'create', path, 0, { follow: true });
+  const target = leaf.denied === undefined ? leaf.path : await realTarget(g.fs, path);
+  return exclusiveEntryTarget(g, 'create', target);
+}
+
 async function makeDirectory(
   g: Guard,
   fs: KernelFs,

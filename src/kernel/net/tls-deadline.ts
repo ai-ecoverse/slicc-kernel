@@ -8,9 +8,11 @@ export const timedOut = new KernelError(
 export class TlsDeadline {
   private readonly stop = new AbortController();
   readonly signal = this.stop.signal;
+  readonly expiresAt: number;
   private readonly timer: ReturnType<typeof setTimeout>;
 
   constructor(ms: number, expire?: () => void) {
+    this.expiresAt = performance.timeOrigin + performance.now() + ms;
     this.timer = setTimeout(() => {
       this.stop.abort(timedOut);
       expire?.();
