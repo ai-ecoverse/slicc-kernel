@@ -18,6 +18,7 @@ export const MOURN_TRIES = 5;
 export const MOURN_RETRY_MS = 100;
 export const RENAME_ACK_MAX_MS = 10_000;
 export const ANNOUNCE_POLL_MS = 20;
+export const JOIN_WAIT_MS = 10_000;
 
 interface WatchMessage {
   hello?: string;
@@ -103,6 +104,7 @@ export class RemoteWatch {
   private readonly joined: Promise<void>;
   private met: (() => void) | undefined;
   private readonly flushes = new Map<string, PromiseWithResolvers<void>>();
+  private readonly unheard = new Set<string>();
   private settled = false;
   private unsent: object[] | undefined = [];
   quiet: (() => Promise<void>) | undefined;
@@ -165,16 +167,29 @@ export class RemoteWatch {
     const prefix = `${this.name}:`;
     const mine = this.lockOf(this.tab);
     const held = ((await this.locks.query()).held ?? []).map((lock) => lock.name ?? '');
-    if (!held.some((name) => name.startsWith(prefix) && name !== mine) || this.peers.size > 0)
-      return;
+    const others = held
+      .filter((name) => name.startsWith(prefix) && name !== mine)
+      .map((name) => name.slice(prefix.length));
+    if (others.length === 0) return;
+    for (const tab of others)
+      if (!this.peers.has(tab) && !this.flushes.has(tab)) this.unheard.add(tab);
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, ANNOUNCE_WAIT_MS);
+      const timer = setTimeout(resolve, JOIN_WAIT_MS);
       this.met = () => {
+        if (this.unheard.size > 0) return;
         clearTimeout(timer);
         resolve();
       };
+      for (const tab of others) void this.mourn(tab);
+      this.met();
     });
+    this.unheard.clear();
     await Promise.all([...this.flushes.values()].map((flush) => flush.promise));
+  }
+
+  private answered(peer: string): void {
+    this.unheard.delete(peer);
+    this.met?.();
   }
 
   private flushingAt(peer: string): void {
@@ -182,12 +197,13 @@ export class RemoteWatch {
       this.flushes.set(peer, Promise.withResolvers<void>());
       void this.mourn(peer);
     }
-    this.met?.();
+    this.answered(peer);
   }
 
   private flushedAt(peer: string): void {
     this.flushes.get(peer)?.resolve();
     this.flushes.delete(peer);
+    this.answered(peer);
   }
 
   async peered(): Promise<boolean> {
@@ -242,7 +258,6 @@ export class RemoteWatch {
     if (data.here !== undefined && data.to === this.tab) {
       this.flushedAt(data.here);
       this.arrived(data.here);
-      this.met?.();
     }
     if (data.tab !== undefined && data.paths !== undefined) this.announced(data);
     this.holdsHeard(data);
@@ -258,6 +273,7 @@ export class RemoteWatch {
     this.peers.add(peer);
     this.recount();
     void this.mourn(peer);
+    this.answered(peer);
   }
 
   private async mourn(peer: string, tries = MOURN_TRIES): Promise<void> {

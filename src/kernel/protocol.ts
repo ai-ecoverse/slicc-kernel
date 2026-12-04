@@ -87,10 +87,26 @@ export interface ForkDirectoryStream {
   cloexec?: true;
 }
 
+export interface ForkSnapshot {
+  path: string;
+  attrs: Record<string, number>;
+  readOnly?: true;
+}
+
+export interface ForkSnapshotStream {
+  fd: number;
+  snapshot: ForkSnapshot;
+  kernel: number;
+  flags: number;
+  description: number;
+  cloexec?: true;
+}
+
 export type ForkStream =
   | KernelStreamEntry
   | ForkDirectoryStream
   | { released: number }
+  | ForkSnapshotStream
   | { fd: number; path: string; flags: number };
 
 export interface InheritedFd {

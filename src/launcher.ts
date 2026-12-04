@@ -4355,7 +4355,7 @@ export class Launcher {
   private heldFor(pid: number, slot: number): HeldOptions {
     return {
       cwds: this.cwds.sab,
-      trackDirectory: (meta, refresh, id) => this.cwds.trackDirectory(meta, refresh, id),
+      trackDirectory: (...args) => this.cwds.trackDirectory(...args),
       cwdSlot: slot,
       cwdState: this.cwds.stateOf(slot),
       atDirectory: (root, path, op) =>

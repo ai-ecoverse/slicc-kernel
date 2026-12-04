@@ -59,6 +59,16 @@ static int same(int fd, const struct stat *want) {
   return S_ISDIR(st.st_mode) && st.st_ino == want->st_ino && st.st_dev == want->st_dev;
 }
 
+static int gone(int fd, const struct stat *want) {
+  struct stat st;
+  return same(fd, want) && fstat(fd, &st) == 0 && st.st_nlink == 0;
+}
+
+static int touch(const char *name) {
+  int fd = open(name, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  return fd >= 0 && close(fd) == 0;
+}
+
 static int pathonly(int fd) {
   int fl = fcntl(fd, F_GETFL);
   return fl >= 0 && (fl & O_PATH);
@@ -221,6 +231,141 @@ static void full(void) {
   close(again);
 }
 
+static int unmade(int dir, const char *name) {
+  errno = 0;
+  int fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  int saved = errno;
+  if (fd >= 0) close(fd);
+  errno = saved;
+  return fd == -1 && errno == ENOENT;
+}
+
+static int unfound(int dir, const char *name) {
+  errno = 0;
+  int fd = openat(dir, name, O_RDONLY);
+  int saved = errno;
+  if (fd >= 0) close(fd);
+  errno = saved;
+  return fd == -1 && errno == ENOENT;
+}
+
+static int departed(int dir, const struct stat *want) {
+  struct stat st;
+  return fstatat(dir, "", &st, AT_EMPTY_PATH) == 0 && st.st_ino == want->st_ino &&
+         st.st_nlink == 0;
+}
+
+static int away(const char *name, const struct stat *want, const char *text) {
+  struct stat st;
+  int dir = open(name, O_RDONLY | O_DIRECTORY);
+  int ok = dir >= 0 && fstat(dir, &st) == 0 && st.st_ino != want->st_ino && st.st_nlink > 0 &&
+           reads(dir, text) && unfound(dir, "new");
+  if (dir >= 0) close(dir);
+  return ok;
+}
+
+static int up(int fd) {
+  char buf[256];
+  errno = 0;
+  int ok = fchdir(fd) == 0 && getcwd(buf, sizeof buf) == NULL && errno == ENOENT;
+  errno = 0;
+  return ok && chdir("..") == 0 && access("marker", F_OK) == 0;
+}
+
+static int unmoved(int fd) {
+  char link[32], buf[256];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  ssize_t n = readlink(link, buf, sizeof buf - 1);
+  if (n < 0) return 0;
+  buf[n] = 0;
+  return strstr(buf, "/gg") != NULL && strstr(buf, "/gg-new") == NULL;
+}
+
+static void removed(void) {
+  struct stat sd;
+  int base = open("/dev/null", O_RDONLY);
+  close(base);
+  row("fixture", make("gg", "inside\n") && touch("marker"));
+  int d = open("gg", O_RDONLY | O_DIRECTORY);
+  row("source", d >= 0 && fstat(d, &sd) == 0);
+  row("remove", unlink("gg/inside") == 0 && rmdir("gg") == 0);
+  row("source removed", gone(d, &sd));
+  row("replacement", make("gg", "other\n"));
+  int p = reopen(d, O_PATH);
+  row("reopen", p >= 0 && p != d && gone(p, &sd));
+  int q = reopen(p, O_PATH);
+  row("nested", q >= 0 && gone(q, &sd));
+  int r = reopen(d, O_PATH | O_DIRECTORY | O_CLOEXEC);
+  row("independent", r >= 0 && gone(r, &sd) && fcntl(r, F_GETFD) == FD_CLOEXEC);
+  row("close source", close(d) == 0 && closed(d));
+  row("fstat", gone(p, &sd));
+  row("empty path", departed(p, &sd));
+  row("no lookup", unfound(p, "inside") && unfound(q, "inside"));
+  row("no create", unmade(p, "new") && unmade(r, "new"));
+  row("replacement moved", rename("gg", "gg-new") == 0 && unmoved(p) && unmoved(q) && unmoved(r));
+  int s = reopen(p, O_PATH);
+  row("reopen after", s >= 0 && gone(s, &sd));
+  int t = dup(p);
+  row("dup", t >= 0 && gone(t, &sd));
+  row("close reopened", close(p) == 0 && closed(p));
+  row("parent", up(t));
+  row("dup after", gone(t, &sd) && unfound(t, "inside"));
+  row("close dups", close(t) == 0 && close(s) == 0 && close(q) == 0);
+  row("independent after", gone(r, &sd) && unfound(r, "inside"));
+  row("close last", close(r) == 0);
+  row("released", closed(p) && closed(q) && closed(r) && closed(s) && closed(t));
+  row("replacement kept", away("gg-new", &sd, "other\n"));
+  int again = open("/dev/null", O_RDONLY);
+  row("fd reuse", again == base);
+  close(again);
+}
+
+static void removed_rights(void) {
+  struct stat sd;
+  row("fixture", make("rg", "inside\n"));
+  int d = open("rg", O_RDONLY | O_DIRECTORY);
+  row("source", d >= 0 && fstat(d, &sd) == 0);
+  row("remove", unlink("rg/inside") == 0 && rmdir("rg") == 0);
+  int p = reopen(d, O_PATH);
+  row("reopen", p >= 0 && pathonly(p) && gone(p, &sd));
+  int q = reopen(p, O_PATH | O_DIRECTORY);
+  row("nested", q >= 0 && pathonly(q) && gone(q, &sd));
+  row("source rights", !pathonly(d) && data_descriptor(d));
+  row("close source", close(d) == 0);
+  row("read refused", unreadable(p) && unreadable(q));
+  row("getdents refused", listing(p) == -EBADF && listing(q) == -EBADF);
+  int t = dup(p);
+  row("dup path only", t >= 0 && pathonly(t) && unreadable(t) && listing(t) == -EBADF);
+  row("close", close(p) == 0 && close(q) == 0 && close(t) == 0);
+}
+
+static void removed_full(void) {
+  struct stat sd;
+  static int fill[8192];
+  int n = 0, fd;
+  int base = open("/dev/null", O_RDONLY);
+  close(base);
+  row("fixture", make("hh", "inside\n"));
+  int d = open("hh", O_RDONLY | O_DIRECTORY);
+  row("source", d >= 0 && fstat(d, &sd) == 0);
+  row("remove", unlink("hh/inside") == 0 && rmdir("hh") == 0);
+  while (n < 8192 && (fd = dup(d)) >= 0) fill[n++] = fd;
+  row("filled", n > 0 && n < 8192 && errno == EMFILE);
+  int p = reopen(d, O_PATH);
+  row("refused", p == -1 && errno == EMFILE);
+  errno = 0;
+  row("freed", close(fill[--n]) == 0);
+  p = reopen(d, O_PATH);
+  row("room", p >= 0 && gone(p, &sd));
+  while (n) close(fill[--n]);
+  row("close source", close(d) == 0);
+  row("after", gone(p, &sd) && unfound(p, "inside"));
+  row("close", close(p) == 0);
+  int again = open("/dev/null", O_RDONLY);
+  row("fd reuse", again == base);
+  close(again);
+}
+
 int main(int argc, char **argv) {
   if (argc != 3) return 2;
   char *home = mkdtemp(argv[2]);
@@ -229,6 +374,9 @@ int main(int argc, char **argv) {
   else if (!strcmp(argv[1], "rights")) rights();
   else if (!strcmp(argv[1], "binding")) binding();
   else if (!strcmp(argv[1], "full")) full();
+  else if (!strcmp(argv[1], "removed")) removed();
+  else if (!strcmp(argv[1], "removed-rights")) removed_rights();
+  else if (!strcmp(argv[1], "removed-full")) removed_full();
   else return 2;
   return failures ? 1 : 0;
 }

@@ -58,7 +58,7 @@
 
    The fixes, each a constant. RemoteWatch.cfg and the other configurations without Broken in
    their name have them all; RemoteWatchBroken<Fix>.cfg is the model without that one, and must
-   break. Seven are on main:
+   break. Eight are on main:
      FixAliveFirst    join() queries only once the alive lock is granted (#912)
      FixFlushMourn    flushingAt() mourns the peer, and a mourn that finds no lock ends the
                       peer's flush (flushedAt), so a peer that closes between `flushing` and
@@ -76,11 +76,10 @@
                       prune() drops on a query that missed its lock is not remembered: a query
                       or a timeout is no proof that a tab sharing the root, such as one of an
                       older kernel, has gone
-   and one is proposed, found with this model, and not on main yet (the Code: block below is
-   main's, so its Broken configuration is main):
      FixJoinAll       join() waits until every tab whose alive lock its query saw has said hello,
                       flushing or here, or has closed (it mourns each, and the mourn ends the
-                      wait), up to JOIN_WAIT_MS, and not for the first answer only
+                      wait), up to JOIN_WAIT_MS, and not for the first answer only; found
+                      with this model
      FixProven        only mourn()'s grant marks a tab departed, not prune(), and only when its
                       query saw the lock held: a pending request of that name may be another
                       tab's mourn, or an owner that never held it, so mourn() treats it as no
@@ -131,14 +130,15 @@
      src/fs/remote.ts RemoteWatch.constructor 8906a4e1
      src/fs/remote.ts RemoteWatch.post 4ece7309
      src/fs/remote.ts RemoteWatch.send 1d4426ff
-     src/fs/remote.ts RemoteWatch.join bfbe1ee2
-     src/fs/remote.ts RemoteWatch.flushingAt 1e6fe0c1
-     src/fs/remote.ts RemoteWatch.flushedAt b7b6b3a1
+     src/fs/remote.ts RemoteWatch.join 9c96dc47
+     src/fs/remote.ts RemoteWatch.answered 615341c2
+     src/fs/remote.ts RemoteWatch.flushingAt 404830b6
+     src/fs/remote.ts RemoteWatch.flushedAt 024d0f3c
      src/fs/remote.ts RemoteWatch.peered 26ea5f8e
      src/fs/remote.ts RemoteWatch.crowded eb1491e4
      src/fs/remote.ts RemoteWatch.recount 5004bd48
-     src/fs/remote.ts RemoteWatch.receive d53de758
-     src/fs/remote.ts RemoteWatch.arrived 7f7a0278
+     src/fs/remote.ts RemoteWatch.receive 9ff0b5c7
+     src/fs/remote.ts RemoteWatch.arrived 3d8afb15
      src/fs/remote.ts RemoteWatch.mourn e9ca0065
      src/fs/remote.ts RemoteWatch.greeted f1c8b657
      src/fs/remote.ts RemoteWatch.holdsHeard 1681527d

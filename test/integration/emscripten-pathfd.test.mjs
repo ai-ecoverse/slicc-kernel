@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
 import { setTestSyscallHook } from '../../dist/testing.js';
 import { HeldPaths } from '../../src/mount/mount-fs.ts';
@@ -106,7 +108,31 @@ async function unchanged(kernel, files) {
 }
 
 const asCone = (kernel, argv) => kernel.run(argv, { user: 'cone', cwd: '/home/cone' });
+async function forking(t, run, expected = 1) {
+  const calls = { 'proc-fork': 0, 'fd-detached-group': 0 };
+  setTestSyscallHook(({ op }) => {
+    if (op in calls) calls[op]++;
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  const result = await run();
+  setTestSyscallHook(undefined);
+  if (expected === 'some') assert.ok(calls['proc-fork'] > 0, 'kernel forks, not emulated ones');
+  else assert.equal(calls['proc-fork'], expected, 'kernel forks, not emulated ones');
+  return Object.assign(result, { promotions: calls['fd-detached-group'] });
+}
 const lines = (run) => run.stdout.trimEnd().split('\n');
+
+const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
+
+async function installPackage(kernel, name) {
+  const base = new URL(`${name}/`, modules);
+  const entries = await readdir(base, { recursive: true, withFileTypes: true });
+  for (const entry of entries.filter((e) => e.isFile())) {
+    const file = join(entry.parentPath, entry.name);
+    const rel = relative(fileURLToPath(base), file);
+    await kernel.writeFile(`/node_modules/@ai-ecoverse/${name}/${rel}`, await readFile(file));
+  }
+}
 
 for (const [name, options] of MODES) {
   const skip = options.blocking !== undefined && typeof WebAssembly.Suspending !== 'function';
@@ -207,6 +233,98 @@ for (const [name, options] of MODES) {
     const r = await asCone(k, ['pathfd', 'named-metadata']);
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.deepEqual(lines(r), ['pending size ok', 'pending times ok']);
+  });
+
+  test(`parent and child share a procfs file's open description after fork, and independent opens stay independent, in ${name} mode (#2453)`, {
+    skip,
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    const glue = name === 'glue';
+    const run = await forking(
+      t,
+      () => asCone(kernel, ['pathfd', 'fork-proc', ...(glue ? ['names'] : [])]),
+      2
+    );
+    assert.deepEqual(
+      lines(run),
+      [
+        'child descriptors',
+        'child rights',
+        ...(glue ? ['child name', 'child metadata'] : []),
+        'child offset',
+        'child setfl',
+        'child offset seen',
+        'child setfl seen',
+        'parent independent',
+        'parent moves',
+        'parent offset seen',
+        'parent setfl seen',
+        'child independent',
+        'child contents',
+        'child close',
+        'child',
+        'parent descriptors',
+        'parent name',
+        'parent offset',
+        'parent pread',
+        'second fork',
+        'released',
+      ].map((r) => `${r} ok`),
+      run.stderr
+    );
+    assert.equal(run.status, 0, run.stderr);
+    if (glue) assert.equal(run.promotions, 2, 'one promotion per open description');
+  });
+
+  if (name === 'glue')
+    test(`parent and child share a sysfs file's open description after fork, with its read-only rights, in ${name} mode (#2453)`, async (t) => {
+      const devices = {
+        open() {
+          throw new Error('no port in this test');
+        },
+      };
+      const kernel = await boot(t, { ...options, devices });
+      await kernel.devices.add({ path: 'ttyUSB3' });
+      const path = '/sys/class/tty/ttyUSB3/dev';
+      const read = await forking(t, () => asCone(kernel, ['pathfd', 'fork-sys', path]));
+      assert.deepEqual(
+        lines(read),
+        ['child sysfs ok', 'child sysfs metadata ok', 'child ok', 'parent sysfs ok'],
+        read.stderr
+      );
+      const write = await forking(t, () =>
+        kernel.run(['pathfd', 'fork-sys-write', path], { cwd: '/' })
+      );
+      assert.deepEqual(
+        lines(write),
+        ['child write ok', 'child ok', 'parent write ok'],
+        write.stderr
+      );
+      assert.deepEqual([read.promotions, write.promotions], [1, 1]);
+    });
+
+  test(`a program spawned with a procfs file on stdin gets its remaining bytes and leaves the shell's place in ${name} mode (#2453)`, {
+    skip,
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    for (const pkg of ['wasm-bash', 'wasm-coreutils']) await installPackage(kernel, pkg);
+    const script = [
+      'mapfile -t all < /proc/self/status',
+      'n=0; ran=0',
+      'while read -r line; do n=$((n+1)); ls / >/dev/null && ran=$((ran+1)); done < /proc/self/status',
+      'echo "${#all[@]} $n $ran"',
+      '{ read -r first; head -n 1; read -r next; } < /proc/self/status',
+      'printf "%s\\n" "$first" "$next" "${all[0]}" "${all[1]}"',
+    ].join('\n');
+    const run = await forking(t, () => asCone(kernel, ['bash', '-c', script]), 'some');
+    assert.equal(run.status, 0, run.stderr);
+    const [counts, spawned, first, next, line0, line1] = lines(run);
+    const [all, n, ran] = counts.split(' ').map(Number);
+    assert.ok(all > 10, run.stdout);
+    assert.deepEqual([n, ran], [all, all]);
+    assert.deepEqual([first, spawned], [line0, line1]);
+    if (name === 'glue')
+      assert.equal(next, line1, 'the input bytes are a copy, not the description');
   });
 
   test(`promoting a deleted file in ${name} mode preserves its bytes and distinct offsets`, {
