@@ -1,0 +1,13 @@
+{
+  "name": "dirreopen",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "dirreopen": {
+        "glue": "bin/dirreopen",
+        "wasm": "bin/dirreopen.wasm"
+      }
+    }
+  }
+}
