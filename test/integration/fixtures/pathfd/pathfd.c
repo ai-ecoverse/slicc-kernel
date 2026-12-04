@@ -427,6 +427,106 @@ static void trips(const char *what, int count) {
   else printf("%ld\n", end-start);
 }
 
+static int same(int fd, const struct stat *want) {
+  struct stat st;
+  return !fstat(fd, &st) && st.st_ino == want->st_ino && st.st_dev == want->st_dev && st.st_mode == want->st_mode;
+}
+
+static int finished(pid_t child) {
+  int status;
+  return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
+static void fork_link(int reopen) {
+  int data = open("target", O_CREAT | O_EXCL | O_WRONLY, 0600);
+  if (data < 0 || write(data, "data", 4) != 4 || close(data) || symlink("target", "link")) { row("setup", 0); return; }
+  int fd = open("link", O_PATH | O_NOFOLLOW), alias = dup(fd);
+  struct stat held, now;
+  if (fd < 0 || alias < 0 || fstat(fd, &held) || !S_ISLNK(held.st_mode) || rename("link", "moved") ||
+      symlink("target", "link") || lstat("link", &now) || now.st_ino == held.st_ino) { row("setup", 0); return; }
+  fflush(stdout);
+  pid_t child = fork();
+  if (!child) {
+    char byte, path[64];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    row("child link", same(fd, &held) && same(alias, &held) && (fcntl(fd, F_GETFL) & O_PATH) && (fcntl(alias, F_GETFL) & O_PATH));
+    row("child path-only", refused(read(fd, &byte, 1)) && refused(write(alias, "x", 1)));
+    if (reopen) {
+      int again = open(path, O_RDONLY);
+      row("child reopen", again < 0 || (same(again, &held) && (fcntl(again, F_GETFL) & O_PATH) && refused(read(again, &byte, 1)) && !close(again)));
+    }
+    row("child close", !close(fd) && fcntl(fd, F_GETFD) == -1 && same(alias, &held) && !close(alias));
+    fflush(stdout);
+    _exit(failures);
+  }
+  row("child", finished(child));
+  row("parent link", same(fd, &held) && (fcntl(fd, F_GETFL) & O_PATH) && !close(fd) && same(alias, &held) && !close(alias));
+}
+
+static long status_pid(const char *text) {
+  const char *at = strstr(text, "\nPid:");
+  return at ? strtol(at + 5, NULL, 10) : -1;
+}
+
+static void fork_proc(void) {
+  int fd = open("/proc/self/status", O_RDONLY), ref = open("/proc/self/status", O_PATH);
+  char head[6] = {0};
+  struct stat held, path_held;
+  if (fd < 0 || ref < 0 || read(fd, head, 5) != 5 || strcmp(head, "Name:") || fstat(fd, &held) || fstat(ref, &path_held)) { row("setup", 0); return; }
+  int alias = dup(fd);
+  pid_t parent = getpid();
+  fflush(stdout);
+  pid_t child = fork();
+  if (!child) {
+    char text[4096] = {0}, byte;
+    ssize_t n = read(alias, text, sizeof text - 1);
+    row("child offset", n > 0 && text[0] == '\t' && lseek(fd, 0, SEEK_CUR) == 5 + n);
+    row("child contents", status_pid(text) == parent && getppid() == parent);
+    row("child file", same(fd, &held) && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY && refused(write(fd, "x", 1)));
+    row("child path-only", same(ref, &path_held) && (fcntl(ref, F_GETFL) & O_PATH) && refused(read(ref, &byte, 1)));
+    memset(text, 0, sizeof text);
+    row("child close", !close(alias) && lseek(fd, 0, SEEK_SET) == 0 && read(fd, text, sizeof text - 1) > 0 &&
+        !strncmp(text, "Name:", 5) && status_pid(text) == parent && !close(fd) && !close(ref));
+    fflush(stdout);
+    _exit(failures);
+  }
+  row("child", finished(child));
+  char text[4096] = {0};
+  row("parent file", same(fd, &held) && same(ref, &path_held) && pread(fd, text, sizeof text - 1, 0) > 0 &&
+      status_pid(text) == parent && !close(alias) && !close(fd) && !close(ref));
+}
+
+static void fork_sys(const char *path) {
+  char whole[64] = {0};
+  int fd = open(path, O_RDONLY);
+  struct stat held;
+  if (fd < 0 || read(fd, whole, sizeof whole - 1) < 3 || lseek(fd, 2, SEEK_SET) != 2 || fstat(fd, &held)) { row("setup", 0); return; }
+  fflush(stdout);
+  pid_t child = fork();
+  if (!child) {
+    char rest[64] = {0};
+    row("child sysfs", read(fd, rest, sizeof rest - 1) > 0 && !strcmp(rest, whole + 2) && same(fd, &held) && refused(write(fd, "x", 1)) && !close(fd));
+    fflush(stdout);
+    _exit(failures);
+  }
+  row("child", finished(child));
+  row("parent sysfs", same(fd, &held) && !close(fd));
+}
+
+static void fork_sys_write(const char *path) {
+  int fd = open(path, O_RDWR);
+  if (fd < 0) { row("refused open", errno == EROFS); return; }
+  fflush(stdout);
+  pid_t child = fork();
+  if (!child) {
+    row("child write", write(fd, "x", 1) == -1 && errno == EROFS && !close(fd));
+    fflush(stdout);
+    _exit(failures);
+  }
+  row("child", finished(child));
+  row("parent write", write(fd, "x", 1) == -1 && errno == EROFS && !close(fd));
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) return 2;
   if (!strcmp(argv[1], "inherited")) return inherited();
@@ -455,6 +555,10 @@ int main(int argc, char **argv) {
     else inherited_private();
   }
   else if (!strcmp(argv[1], "calls")) calls();
+  else if (!strcmp(argv[1], "fork-link")) fork_link(argc == 3 && !strcmp(argv[2], "reopen"));
+  else if (!strcmp(argv[1], "fork-proc")) fork_proc();
+  else if (!strcmp(argv[1], "fork-sys") && argc == 3) fork_sys(argv[2]);
+  else if (!strcmp(argv[1], "fork-sys-write") && argc == 3) fork_sys_write(argv[2]);
   else if (!strcmp(argv[1], "guarded")) {
     guarded("/srv/open", 0644);
     guarded("/srv/private", 0600);

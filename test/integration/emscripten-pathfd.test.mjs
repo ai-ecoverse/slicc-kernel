@@ -209,6 +209,69 @@ for (const [name, options] of MODES) {
     assert.deepEqual(lines(r), ['pending size ok', 'pending times ok']);
   });
 
+  test(`fork keeps an O_PATH|O_NOFOLLOW link descriptor and its alias on the original link in ${name} mode (#2453)`, {
+    skip,
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    const glue = name === 'glue';
+    const run = await asCone(kernel, ['pathfd', 'fork-link', ...(glue ? ['reopen'] : [])]);
+    assert.deepEqual(
+      lines(run),
+      [
+        'child link',
+        'child path-only',
+        ...(glue ? ['child reopen'] : []),
+        'child close',
+        'child',
+        'parent link',
+      ].map((r) => `${r} ok`),
+      run.stderr
+    );
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(decoder.decode(await kernel.readFile('/home/cone/target')), 'data');
+  });
+
+  test(`fork keeps procfs contents, offsets and path-only references in ${name} mode (#2453)`, {
+    skip,
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    const run = await asCone(kernel, ['pathfd', 'fork-proc']);
+    assert.deepEqual(
+      lines(run),
+      [
+        'child offset',
+        'child contents',
+        'child file',
+        'child path-only',
+        'child close',
+        'child',
+        'parent file',
+      ].map((r) => `${r} ok`),
+      run.stderr
+    );
+    assert.equal(run.status, 0, run.stderr);
+  });
+
+  if (name === 'glue')
+    test(`fork keeps a sysfs file's contents, offset and read-only rights in ${name} mode (#2453)`, async (t) => {
+      const devices = {
+        open() {
+          throw new Error('no port in this test');
+        },
+      };
+      const kernel = await boot(t, { ...options, devices });
+      await kernel.devices.add({ path: 'ttyUSB3' });
+      const path = '/sys/class/tty/ttyUSB3/dev';
+      const read = await asCone(kernel, ['pathfd', 'fork-sys', path]);
+      assert.deepEqual(lines(read), ['child sysfs ok', 'child ok', 'parent sysfs ok'], read.stderr);
+      const write = await kernel.run(['pathfd', 'fork-sys-write', path], { cwd: '/' });
+      assert.deepEqual(
+        lines(write),
+        ['child write ok', 'child ok', 'parent write ok'],
+        write.stderr
+      );
+    });
+
   test(`promoting a deleted file in ${name} mode preserves its bytes and distinct offsets`, {
     skip,
   }, async (t) => {
