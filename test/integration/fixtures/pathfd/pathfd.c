@@ -485,6 +485,7 @@ static void fork_proc(int names) {
     row("child descriptors", fcntl(fd, F_GETFD) == 0 && fcntl(alias, F_GETFD) == FD_CLOEXEC && nlinked(fd, &held) && nlinked(alias, &held));
     row("child rights", (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY && refused(write(fd, "x", 1)));
     if (names) row("child name", named(fd, name));
+    if (names) row("child metadata", !fchmod(fd, 0600) && !fchown(fd, getuid(), getgid()) && !futimens(fd, NULL) && nlinked(fd, &held));
     row("child offset", read(alias, text, 4) == 4 && text[0] == '\t' && lseek(fd, 0, SEEK_CUR) == 9);
     row("child setfl", !fcntl(fd, F_SETFL, O_NONBLOCK) && (fcntl(alias, F_GETFL) & O_NONBLOCK));
     fflush(stdout);
@@ -527,7 +528,9 @@ static void fork_sys(const char *path) {
   pid_t child = fork();
   if (!child) {
     char rest[64] = {0};
-    row("child sysfs", read(fd, rest, sizeof rest - 1) > 0 && !strcmp(rest, whole + 2) && nlinked(fd, &held) && refused(write(fd, "x", 1)) && !close(fd));
+    row("child sysfs", read(fd, rest, sizeof rest - 1) > 0 && !strcmp(rest, whole + 2) && nlinked(fd, &held) && refused(write(fd, "x", 1)));
+    row("child sysfs metadata", fchmod(fd, 0600) == -1 && errno == EROFS && fchown(fd, getuid(), getgid()) == -1 && errno == EROFS &&
+        futimens(fd, NULL) == -1 && errno == EROFS && nlinked(fd, &held) && lseek(fd, 0, SEEK_CUR) == (off_t)strlen(whole) && !close(fd));
     fflush(stdout);
     _exit(failures);
   }

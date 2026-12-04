@@ -235,7 +235,7 @@ for (const [name, options] of MODES) {
       [
         'child descriptors',
         'child rights',
-        ...(glue ? ['child name'] : []),
+        ...(glue ? ['child name', 'child metadata'] : []),
         'child offset',
         'child setfl',
         'child offset seen',
@@ -272,7 +272,11 @@ for (const [name, options] of MODES) {
       await kernel.devices.add({ path: 'ttyUSB3' });
       const path = '/sys/class/tty/ttyUSB3/dev';
       const read = await forking(t, () => asCone(kernel, ['pathfd', 'fork-sys', path]));
-      assert.deepEqual(lines(read), ['child sysfs ok', 'child ok', 'parent sysfs ok'], read.stderr);
+      assert.deepEqual(
+        lines(read),
+        ['child sysfs ok', 'child sysfs metadata ok', 'child ok', 'parent sysfs ok'],
+        read.stderr
+      );
       const write = await forking(t, () =>
         kernel.run(['pathfd', 'fork-sys-write', path], { cwd: '/' })
       );

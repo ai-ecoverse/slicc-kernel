@@ -508,14 +508,16 @@ function snapshotStream(
     for (const key of TIMES) if (key in st) st[key] = new Date(st[key] as number);
     return st;
   };
-  const ops = snapshot.readOnly
-    ? {
-        write: () => {
-          throw new Fs.ErrnoError(wasiErrno('EROFS'));
-        },
-      }
-    : {};
-  Object.assign(node, { sliccSnapshot: snapshot, node_ops: { getattr }, stream_ops: ops });
+  const readOnly = () => {
+    throw new Fs.ErrnoError(wasiErrno('EROFS'));
+  };
+  const ops = snapshot.readOnly ? { write: readOnly } : {};
+  const setattr = snapshot.readOnly ? readOnly : () => {};
+  Object.assign(node, {
+    sliccSnapshot: snapshot,
+    node_ops: { getattr, setattr },
+    stream_ops: ops,
+  });
   const stream = Fs.createStream(
     {
       node,
