@@ -3302,7 +3302,68 @@ export class OpfsFs implements KernelFs {
       await this.retireIntent(intent);
       throw translate(err, to, 'write');
     }
-    await this.commitPrivateCopy(source.path, to, root, intent, copies);
+    if (handle.kind === 'file') await this.commitPrivateFile(source.path, to, root, intent, copies);
+    else await this.commitPrivateCopy(source.path, to, root, intent, copies);
+  }
+
+  private async commitPrivateFile(
+    from: string,
+    to: string,
+    root: RenameRoot,
+    intent: string,
+    copies: Copies
+  ): Promise<void> {
+    const { ino, ...owner } = root;
+    const mark = vacatedAt(from, await copies.manifest?.marker(to));
+    const carry: MetaMoveRoot = (entry) => ({
+      ...occupied(entry),
+      ...owner,
+      ino,
+      path: to,
+      ctimeMs: Date.now(),
+    });
+    try {
+      await this.meta.move(from, to, carry, mark);
+    } catch (err) {
+      if (!(await this.ownCommit(intent, from, to, mark.ino, ino))) throw err;
+    }
+    this.movePending(from, to);
+    const id = mark.ino;
+    this.syncSourceReservation(intent, from);
+    try {
+      await this.intend({ from, to, sourceCleanup: id }, intent);
+    } catch (err) {
+      if (!(await this.ownCleanup(intent, from, to, id))) throw err;
+    }
+    await this.cleanSource(intent, from, id);
+    await this.restamp(to, copies);
+    this.changed(from, to);
+    this.touch(directoryStamp(), parentOf(from), parentOf(to));
+  }
+
+  private async ownCleanup(intent: string, from: string, to: string, id: number) {
+    const rows = await this.recoveryRead([intent]).catch(() => undefined);
+    const record = rows?.[0]?.rename;
+    return record?.sourceCleanup === id && record.from === from && record.to === to;
+  }
+
+  private async ownCommit(
+    intent: string,
+    from: string,
+    to: string,
+    generation: number,
+    ino: number
+  ): Promise<boolean> {
+    const rows = await this.recoveryRead([from, to]).catch(() => undefined);
+    const [mark, placed] = rows ?? [];
+    return (
+      mark?.vacated === true &&
+      mark.ino === generation &&
+      mark.copyCommit?.intent === intent &&
+      mark.copyCommit.to === to &&
+      placed?.vacated !== true &&
+      placed?.ino === ino
+    );
   }
 
   private async dropSwapIntent(intent: string, backup: string) {
