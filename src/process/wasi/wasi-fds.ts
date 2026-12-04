@@ -1,6 +1,6 @@
 import { renameWait } from '../../fs/changes.ts';
 import { detachedInode } from '../../fs/detached-inode.ts';
-import { heldDirectoryPath } from '../../fs/dev-removal.ts';
+import { heldDirectoryPath, inSys } from '../../fs/dev-removal.ts';
 import { MAX_LINKS } from '../../fs/limits.ts';
 import { linkedWatch } from '../../fs/ranged.ts';
 import { parentOf } from '../../fs/walk.ts';
@@ -1340,6 +1340,7 @@ export class WasiFds {
   ): number {
     if (s?.isFifo) return this.kernelFifo(path, s, oflags, rights, fdflags);
     if (s?.isSocket) throw new WasiError('ENXIO');
+    if (inSys(path)) return this.kernelFile(path, s, oflags, rights, fdflags, mode, created);
     this.followRenames();
     const buffer = !created && (this.buffers.get(path) ?? this.sharing(path, s));
     const access = openAccess(s, oflags, rights);
