@@ -1,10 +1,10 @@
 import type { ChildStdio, InheritedSlot } from '../../kernel/children.ts';
 import type { Cred } from '../../kernel/cred.ts';
 import { defaultAction } from '../../kernel/signals.ts';
-import { inheritedSignals } from '../process-children.ts';
+import { inheritedSignals, stdioDup } from '../process-children.ts';
 import { identify } from '../process-runtime.ts';
 import type { EmContext } from './context.ts';
-import { EM, errnoOf, negated } from './errno.ts';
+import { EM, EmError, errnoOf, negated } from './errno.ts';
 import { afterStopped, holdStopped, sleepIn } from './wasi.ts';
 
 const WNOHANG = 1;
@@ -50,10 +50,13 @@ function restartedCall(ctx: EmContext, req: Parameters<EmContext['call']>[0]): u
   }
 }
 
-function slot(ctx: EmContext, fd: number, n: number): ChildStdio {
+function slot(ctx: EmContext, fd: number, n: number, dup: boolean): ChildStdio {
   const e = fd >= 0 ? ctx.host.fds.find(fd) : undefined;
-  if (!e) return fd < 0 ? { none: true } : { closed: true };
-  if (fd === n && ctx.host.fds.cloexec.has(fd)) return { closed: true };
+  if (!e) {
+    if (dup) throw new EmError(EM.BADF);
+    return fd < 0 ? { none: true } : { closed: true };
+  }
+  if (!dup && fd === n && ctx.host.fds.cloexec.has(fd)) return { closed: true };
   if (e.type === 'kernel' || e.type === 'dir') return { fd };
   if (e.type === 'device') return { device: e.device, ...(e.access ? { access: e.access } : {}) };
   return { none: true };
@@ -136,16 +139,19 @@ function spawnChild(
   }
 ): number {
   const { fds } = ctx.host;
+  const stdio: ChildStdio[] = [];
   try {
     fds.flushAll();
     fds.promoteFiles();
+    for (let n = 0; n < 3; n++) {
+      const fd = req.stdio[n] ?? -1;
+      stdio.push(slot(ctx, fd, n, stdioDup(req.actions, n, fd)));
+    }
   } catch (e) {
     const errno = errnoOf(e);
     if (errno === undefined) throw e;
     return -errno;
   }
-  const stdio: ChildStdio[] = [];
-  for (let n = 0; n < 3; n++) stdio.push(slot(ctx, req.stdio[n] ?? -1, n));
   const inherit = inherited(ctx, req.actions);
   const spawn = {
     op: 'proc-spawn' as const,

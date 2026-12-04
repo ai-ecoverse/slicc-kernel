@@ -272,6 +272,14 @@ function anySelect(
 
 const heldCwdOf = (Fs: ProcessFs): string => (Fs.sliccHeldCwd ?? Fs.cwd).call(Fs);
 
+export function stdioDup(
+  actions: ReadonlyArray<readonly [number, number]> | undefined,
+  target: number,
+  source: number
+): boolean {
+  return actions?.findLast(([fd]) => fd === target)?.[1] === source;
+}
+
 function credOps(
   call: (req: WasmSyscall, label: string) => SyncFsResult,
   owner: ProcessKernelDeps['owner']
@@ -290,6 +298,28 @@ function credOps(
   };
 }
 
+function stdioSlot(
+  Fs: ProcessFs,
+  fd: number,
+  n: number,
+  dup: boolean,
+  promote?: (stream: ProcessStream) => void
+): ChildStdio {
+  const stream = fd >= 0 ? Fs.getStream(fd) : null;
+  if (!stream) {
+    if (dup) throw new Fs.ErrnoError(wasiErrno('EBADF'));
+    return fd < 0 ? { none: true } : { closed: true };
+  }
+  if (!dup && fd === n && closesOnExec(stream)) return { closed: true };
+  promote?.(stream);
+  if (stream.sliccKernelFd !== undefined) return { fd: stream.sliccKernelFd };
+  const directory = directorySlot(Fs, stream);
+  if (directory) return directory;
+  const device = deviceOfStream(stream);
+  if (device) return device;
+  return n === 0 ? { input: drain(Fs, stream) } : { capture: true };
+}
+
 export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
   const { transport, Fs } = deps;
   if (deps.stdioPromoter) lockPromoters.set(Fs, deps.stdioPromoter);
@@ -299,19 +329,6 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
     transport.call(req, Infinity, label);
 
   const at = (path: string) => (path === '' || path.startsWith('/') ? path : `${Fs.cwd()}/${path}`);
-
-  const slot = (fd: number, n: number, promote?: (stream: ProcessStream) => void): ChildStdio => {
-    const stream = fd >= 0 ? Fs.getStream(fd) : null;
-    if (!stream) return fd < 0 ? { none: true } : { closed: true };
-    if (fd === n && closesOnExec(stream)) return { closed: true };
-    promote?.(stream);
-    if (stream.sliccKernelFd !== undefined) return { fd: stream.sliccKernelFd };
-    const directory = directorySlot(Fs, stream);
-    if (directory) return directory;
-    const device = deviceOfStream(stream);
-    if (device) return device;
-    return n === 0 ? { input: drain(Fs, stream) } : { capture: true };
-  };
 
   const kernelWait = (pid: number, nohang: boolean, options = 0): [number, number] | number => {
     const req = {
@@ -363,7 +380,10 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
     exec: boolean
   ): number => {
     const promote = deps.stdioPromoter?.();
-    const stdio = [0, 1, 2].map((n) => slot(fds[n] ?? -1, n, promote));
+    const stdio = [0, 1, 2].map((n) => {
+      const fd = fds[n] ?? -1;
+      return stdioSlot(Fs, fd, n, stdioDup(actions, n, fd), promote);
+    });
     const inherit = deps.inherit?.(actions) ?? [];
     const req = {
       op: 'proc-spawn' as const,

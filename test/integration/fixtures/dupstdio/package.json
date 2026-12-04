@@ -1,0 +1,13 @@
+{
+  "name": "dupstdio",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "dupstdio": {
+        "glue": "bin/dupstdio",
+        "wasm": "bin/dupstdio.wasm"
+      }
+    }
+  }
+}
