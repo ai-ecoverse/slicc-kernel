@@ -30,6 +30,8 @@ import { checkPathAccess } from '../fs/path-access.ts';
 import { physicalPathAsync } from '../fs/physical-path.ts';
 import {
   type CheckedParent,
+  type CreatedFile,
+  createdContent,
   type FsStat,
   type HeldEntry,
   type KernelFs,
@@ -37,10 +39,12 @@ import {
   lutimesOf,
   mayLink,
   type NewOwner,
+  type OnCreated,
   type PwriteOptions,
   publishForOpen,
   rangedOps,
 } from '../fs/types.ts';
+import { view } from '../fs/view.ts';
 import { joinName, parentOf, realTarget } from '../fs/walk.ts';
 import type { Cred } from '../kernel/cred.ts';
 import type { MountedFileExtent } from '../mount/mount-fs.ts';
@@ -323,7 +327,7 @@ async function statForOpen(
   const publish = st[publishForOpen];
   if (!publish) return st;
   const want = (req.mode ?? 0) & (HOLD_READ | HOLD_WRITE);
-  await opening(entry, path, want);
+  await opening(entry, path, want, false);
   await writing(entry, path, want);
   if (want) await entry.source?.open(path);
   await publish();
@@ -386,8 +390,8 @@ async function run(
       return copyOp(entry, path, req);
     case 'mkfifo':
     case 'create': {
-      await createExclusive(fs, path, createOwner(entry, req), entry.createIn);
-      if (req.op === 'create' && req.opening) entry.created?.add(path);
+      const owner = createOwner(entry, req);
+      await createExclusive(fs, path, owner, entry.createIn, entry.forOpen);
       entry.fresh?.(path);
       return done;
     }
@@ -578,11 +582,15 @@ async function guard(
   }
 }
 
-async function opening(entry: SyncFsTokenEntry, path: string, mode: number): Promise<void> {
+async function opening(
+  entry: SyncFsTokenEntry,
+  path: string,
+  mode: number,
+  initial: boolean
+): Promise<void> {
   const g = guardOf(entry);
   const want = (mode & HOLD_READ ? R_OK : 0) | (mode & HOLD_WRITE ? W_OK : 0);
-  const created = (mode & HOLD_CREATED) !== 0 && entry.created?.take(path) === true;
-  if (g && !created) {
+  if (g && !initial) {
     await need(g, 'open', path, want, { directory: false });
   }
 }
@@ -622,8 +630,15 @@ async function holdOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest)
   }
   const r = entry.replacements;
   const current = !!(mode & HOLD_CURRENT && mode & HOLD_RELOOKUP && !(mode & HOLD_CREATED));
-  const openIt = () => registerHold(entry, path, req, mode, current);
-  return current && r?.metadata ? r.metadata(path, openIt) : openIt();
+  const receipt =
+    req.creationId === undefined
+      ? undefined
+      : entry.created?.take(req.creationId, path, mode & ACCESS_BITS);
+  if (req.creationId !== undefined && !receipt) throw syncError('ESTALE', path);
+  const openIt = () => registerHold(entry, path, req, mode, current, receipt);
+  return (receipt || current) && r?.metadata
+    ? r.metadata(receipt?.file?.path ?? path, openIt)
+    : openIt();
 }
 
 async function registerHold(
@@ -631,13 +646,14 @@ async function registerHold(
   path: string,
   req: SyncFsRequest,
   mode: number,
-  current: boolean
+  current: boolean,
+  receipt?: { file?: CreatedFile }
 ) {
   for (;;) {
     const r = entry.replacements;
     await r?.settled(path);
     const gen = r?.generation() ?? 0;
-    await opening(entry, path, mode);
+    await opening(entry, path, mode, !!receipt);
     if (req.nofollow && (await entry.fs.lstat(path).catch(() => undefined))?.isSymbolicLink) {
       throw syncError('ELOOP', path);
     }
@@ -647,10 +663,16 @@ async function registerHold(
     const at = real ?? path;
     const { stat, bound, state } = await observedHold(entry, path, real, req, current);
     if (req.nofollow && !(await ownEntry(entry, path, at))) continue;
-    const [fid, mounted] = await holdIds(entry, at, bound.ino);
+    const [fid, mounted] = receipt?.file
+      ? [receipt.file.fid, undefined]
+      : await holdIds(entry, at, bound.ino);
     const changed = (p: string) => r?.missed(p) || r?.changedSince(p, gen) || r?.inFlight?.(p);
-    if (!changed(path) && (at === path || !changed(at)))
-      return json(await heldOpen(entry, path, real, bound, fid, mounted, state, stat));
+    if (!changed(path) && (at === path || !changed(at))) {
+      if (receipt?.file && !(await receipt.file.matches(at))) throw syncError('ESTALE', path);
+      return json(
+        await heldOpen(entry, path, real, bound, fid, mounted, state, stat, receipt?.file)
+      );
+    }
     if (at !== path) await r?.landed?.(at);
   }
 }
@@ -677,7 +699,8 @@ async function heldOpen(
   fid: string | undefined,
   mounted: MountedFileExtent | undefined,
   state: LookupState,
-  stat?: FsStat
+  stat?: FsStat,
+  created?: CreatedFile
 ): Promise<
   number | { handle: number; real: string; stat?: SyncFsStatJson } | { relookup: true } | null
 > {
@@ -685,7 +708,18 @@ async function heldOpen(
   if (state === 'replaced' && mode & HOLD_RELOOKUP) return { relookup: true };
   if (state !== 'same') throw syncError('ENOENT', path);
   const access = mode & ACCESS_BITS;
-  const handle = entry.hold?.(path, true, true, real, undefined, req.ino, fid, access, mounted);
+  const handle = entry.hold?.(
+    path,
+    true,
+    true,
+    real,
+    undefined,
+    req.ino,
+    fid,
+    access,
+    mounted,
+    created
+  );
   if (handle === undefined) return null;
   await entry.announceHold?.(real ?? path, fid, ((req.mode ?? 0) & HOLD_CREATED) !== 0);
   if (stat) return { handle, real: real ?? path, stat: statJson(stat) };
@@ -989,9 +1023,10 @@ async function createExclusive(
   fs: KernelFs,
   path: string,
   owner?: NewOwner,
-  into?: CheckedParent
+  into?: CheckedParent,
+  opened?: OnCreated
 ): Promise<void> {
-  if (fs.createExclusive) return fs.createExclusive(path, owner, into);
+  if (fs.createExclusive) return fs.createExclusive(path, owner, into, opened);
   if (
     await fs.lstat(path).then(
       () => true,
@@ -1078,16 +1113,26 @@ async function gatedByHandle(
   const heldAt = () => (req.handle === undefined ? undefined : opEntry.heldAt?.(req.handle));
   if (req.handle !== undefined) await opEntry.replacements?.landed?.(heldAt() ?? path);
   const at = heldAt() ?? path;
-  const serve = async () => run(opEntry, await keptOr(opEntry, at, req.handle), opReq);
+  const serve = async () => {
+    const current = await keptOr(opEntry, at, req.handle);
+    const file = req.handle === undefined ? undefined : opEntry.createdAt?.(req.handle);
+    if (!file) return run(opEntry, current, opReq);
+    if (CONTENT.has(req.op)) {
+      await opEntry.fs.mayChange?.(current, true);
+      await opEntry.fs.mayWrite?.(current);
+    }
+    return run({ ...opEntry, fs: view(opEntry.fs, createdContent(file)) }, current, opReq);
+  };
   return entry.gate ? entry.gate(at, serve) : serve();
 }
 
 async function keptOr(entry: SyncFsTokenEntry, path: string, handle?: number): Promise<string> {
   if (handle !== undefined) {
     const hidden = entry.keptFor?.(handle)?.hidden;
-    if (hidden !== undefined) return hidden;
-    const at = entry.heldAt?.(handle) ?? path;
-    await bound(entry, at, handle);
+    const at = hidden ?? entry.heldAt?.(handle) ?? path;
+    const file = entry.createdAt?.(handle);
+    if (file && !(await file.matches(at))) throw syncError('ESTALE', path);
+    if (hidden === undefined) await bound(entry, at, handle);
     return at;
   }
   const kept = entry.unlinked?.(path);
@@ -1301,12 +1346,40 @@ async function devTarget(
 }
 
 async function created(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<SyncFsResult> {
-  const result = await dispatchOne(entry, req);
+  let file: CreatedFile | undefined;
+  const access = req.createAccess;
+  const capture =
+    req.opening &&
+    entry.created &&
+    access !== undefined &&
+    access > 0 &&
+    (access & ~ACCESS_BITS) === 0;
+  const scoped = capture
+    ? {
+        ...entry,
+        forOpen: (f: CreatedFile) => {
+          file = f;
+        },
+      }
+    : entry;
+  const result = await dispatchOne(scoped, req);
   if (!result.ok) return result;
   const seen = entry.changes?.now();
   const looked = await dispatchOne(entry, { ...req, op: 'stat' });
-  if (!looked.ok || looked.kind !== 'json') return json(null);
-  return seen === undefined ? looked : json({ ...(looked.json as object), seen });
+  if (!looked.ok || looked.kind !== 'json')
+    return file ? toErrno(syncError('ESTALE', req.path)) : json(null);
+  const creationId = capture
+    ? entry.created!.add({
+        path: entry.fs.resolvePath(entry.cwd, req.path),
+        access: access!,
+        ...(file && { file }),
+      })
+    : undefined;
+  return json({
+    ...(looked.json as object),
+    ...(seen !== undefined && { seen }),
+    ...(creationId && { creationId }),
+  });
 }
 
 const DENIED: ReadonlySet<string> = new Set(['EACCES', 'EPERM']);

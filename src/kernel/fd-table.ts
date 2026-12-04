@@ -1,4 +1,4 @@
-import type { FsStat, Perm } from '../fs/types.ts';
+import type { CreatedFile, FsStat, Perm } from '../fs/types.ts';
 import type { ClipboardChannel } from './clipboard.ts';
 import type { DeviceChannel } from './devices.ts';
 import type { EmbedderChannel } from './embedder.ts';
@@ -127,6 +127,7 @@ export interface KernelFile {
   stat?(): Promise<{ path: string; size: number; orphan?: true; times?: InodeTimes }>;
 
   known?(): number | undefined;
+  createdFile?: CreatedFile;
 
   tty?: KernelTty;
 

@@ -98,10 +98,10 @@ function exclusiveEntries(
   const create = fs.createExclusive?.bind(fs);
   if (!create) return {};
   return {
-    async createExclusive(path, owner, into) {
+    async createExclusive(path, owner, into, opened) {
       if (!owner?.plainCreate && BIN_ENTRY.test(path) && (await virtual(path))?.isFile)
         throw fsError('EEXIST', path);
-      return create(path, owner, into);
+      return create(path, owner, into, opened);
     },
   };
 }

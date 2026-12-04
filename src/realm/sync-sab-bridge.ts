@@ -248,11 +248,49 @@ function statReply(value: unknown, path: string) {
   return st;
 }
 
-function holdSeen(seen: { gen?: number; nofollow?: boolean; ino?: number }) {
-  return { gen: seen.gen, ino: seen.ino, ...(seen.nofollow ? { nofollow: true } : {}) };
+function holdSeen(seen: {
+  gen?: number;
+  nofollow?: boolean;
+  ino?: number;
+  creationId?: string | undefined;
+}) {
+  return {
+    gen: seen.gen,
+    ino: seen.ino,
+    ...(seen.nofollow ? { nofollow: true } : {}),
+    ...(seen.creationId && { creationId: seen.creationId }),
+  };
 }
 
 type FsRequest = Omit<SyncFsRequest, 'token'>;
+
+function createWith(
+  run: (req: FsRequest, path: string) => SyncFsResult
+): NonNullable<SyncFsPosixBridge['create']> {
+  return (path, mode, opening, exclusive = true, createAccess) => {
+    const r = run(
+      {
+        op: 'create',
+        path,
+        exclusive,
+        identity: true,
+        ...(mode !== undefined && { mode }),
+        ...(opening && { opening }),
+        ...(createAccess !== undefined && { createAccess }),
+      },
+      path
+    );
+    if (!r.ok || r.kind !== 'json') return;
+    const st = parseSyncFsStat(r.json);
+    if (!st) return;
+    const { seen, creationId } = r.json as { seen?: unknown; creationId?: unknown };
+    return {
+      ...st,
+      ...(typeof seen === 'number' && { seen }),
+      ...(typeof creationId === 'string' && { creationId }),
+    };
+  };
+}
 
 function holds(
   json: (req: FsRequest, path: string) => unknown,
@@ -502,15 +540,7 @@ export function createSyncFsSabBridge(
     copy: (from, to, mode, exclusive) => {
       run({ op: 'copy', path: from, arg2: to, mode, ...(exclusive ? { exclusive } : {}) }, to);
     },
-    create: (path, mode, opening, exclusive = true) => {
-      const flags = { ...(mode !== undefined ? { mode } : {}), ...(opening ? { opening } : {}) };
-      const r = run({ op: 'create', path, ...flags, exclusive, identity: true }, path);
-      if (!r.ok || r.kind !== 'json') return undefined;
-      const st = parseSyncFsStat(r.json);
-      if (!st) return undefined;
-      const { seen } = r.json as { seen?: unknown };
-      return typeof seen === 'number' ? { ...st, seen } : st;
-    },
+    create: createWith(run),
     chown: (path, uid, gid, follow, handle) => {
       const ids = { ...(uid !== undefined ? { uid } : {}), ...(gid !== undefined ? { gid } : {}) };
       changing(

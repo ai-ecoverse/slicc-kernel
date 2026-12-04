@@ -202,7 +202,7 @@ export interface ProcessSys {
       exclusive?: boolean;
       existing?: boolean;
       directory?: boolean;
-      created?: boolean;
+      creationId?: string;
       pin?: { version: string; size: number };
       handle?: number;
       ino?: number;

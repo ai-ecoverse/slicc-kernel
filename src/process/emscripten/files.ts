@@ -471,10 +471,9 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
   const nofollow = (flags & O_NOFOLLOW) !== 0;
   if (deviceOf(target)) ctx.host.interrupted?.();
   if (target === path && !deviceOf(path) && !inDev(path)) refusedLookup(ctx, path);
-  const opened = readOnlyCreate(ctx, target, flags, created);
   const fd = fds.open(
     alias === undefined ? target : `/dev/fd/${alias}`,
-    oflagsOf(opened),
+    oflagsOf(flags),
     rightsOf(flags),
     fdflagsOf(flags),
     created,
@@ -556,34 +555,6 @@ function refusedLookup(ctx: EmContext, path: string): void {
     const code = (err as { code?: unknown }).code;
     if (code === 'EACCES' || code === 'EPERM') throw err;
   }
-}
-
-function readOnlyCreate(
-  ctx: EmContext,
-  path: string,
-  flags: number,
-  mode: number | undefined
-): number {
-  if (!(flags & O_CREAT) || (flags & O_ACCMODE) !== 0 || flags & O_DIRECTORY) return flags;
-  if (deviceOf(path) || fdAlias(ctx, path) !== undefined || inDev(path)) return flags;
-  const fs = ctx.host.o.fs;
-  let exists = true;
-  try {
-    fs.lstat(path);
-  } catch (err) {
-    if (!missing(err)) throw err;
-    exists = false;
-  }
-  if (exists && flags & O_EXCL) throw new EmError(EM.EXIST);
-  if (!exists) {
-    try {
-      if (fs.create) fs.create(path, mode, false, (flags & O_EXCL) !== 0);
-      else fs.writeFile(path, new Uint8Array(0));
-    } catch (err) {
-      if ((err as { code?: unknown }).code !== 'EEXIST' || flags & O_EXCL) throw err;
-    }
-  }
-  return flags & ~(O_CREAT | O_EXCL);
 }
 
 function dirAccess(ctx: EmContext, fd: number, flags: number): void {

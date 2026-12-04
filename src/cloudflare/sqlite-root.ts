@@ -1026,7 +1026,16 @@ class SqliteDirectoryHandle extends SqliteHandle {
     });
   }
 
+  containsEntry(handle: unknown, path: string): boolean {
+    const parts = this.partsOf(handle);
+    return parts !== null && '/' + parts.join('/') === path;
+  }
+
   async resolve(handle: unknown): Promise<string[] | null> {
+    return this.partsOf(handle);
+  }
+
+  private partsOf(handle: unknown): string[] | null {
     if (!(handle instanceof SqliteHandle) || handle.files !== this.files) return null;
     const names: string[] = [];
     for (let at = handle.id; at !== this.id; ) {

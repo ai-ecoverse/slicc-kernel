@@ -17,6 +17,7 @@ import {
 } from './access.ts';
 import { chain, inGroup } from './owners.ts';
 import {
+  type CreatedFile,
   type CreateTarget,
   directoryRef,
   type FsStat,
@@ -108,16 +109,21 @@ export class Dac {
 
 const MAX_CREATED = 1024;
 
+type CreatedOpen = { file?: CreatedFile; path: string; access: number };
 export class Created {
-  private readonly paths = new Set<string>();
-
-  add(path: string): void {
-    if (this.paths.size >= MAX_CREATED) this.paths.clear();
-    this.paths.add(normalizePath(path));
+  private readonly pending = new Map<string, CreatedOpen>();
+  add(receipt: CreatedOpen): string {
+    if (this.pending.size >= MAX_CREATED) this.pending.delete(this.pending.keys().next().value!);
+    const id = crypto.randomUUID();
+    this.pending.set(id, receipt);
+    return id;
   }
-
-  take(path: string): boolean {
-    return this.paths.delete(normalizePath(path));
+  take(id: string, path: string, access: number): CreatedOpen {
+    const receipt = this.pending.get(id);
+    this.pending.delete(id);
+    if (!receipt || (access & receipt.access) !== access || receipt.path !== normalizePath(path))
+      throw fsError('ESTALE', path);
+    return receipt;
   }
 }
 
@@ -415,11 +421,15 @@ export async function exclusiveEntryTarget(
   return creationTarget(g, g.fs, path, dir, mkdirGuard(g), op);
 }
 
-export async function followedCreationTarget(g: Guard, path: string): Promise<CreateTarget> {
-  await fence(g, 'create', path);
-  const leaf = await need(g, 'create', path, 0, { follow: true });
+export async function followedCreationTarget(
+  g: Guard,
+  path: string,
+  op: 'open' | 'create' = 'create'
+): Promise<CreateTarget> {
+  await fence(g, op, path);
+  const leaf = await need(g, op, path, 0, { follow: true });
   const target = leaf.denied === undefined ? leaf.path : await realTarget(g.fs, path);
-  return exclusiveEntryTarget(g, 'create', target);
+  return exclusiveEntryTarget(g, op, target);
 }
 
 async function makeDirectory(

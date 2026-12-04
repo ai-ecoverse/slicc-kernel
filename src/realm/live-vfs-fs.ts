@@ -95,6 +95,7 @@ interface LiveNodeState {
   handle?: number;
   handles?: Map<number, number>;
   created?: boolean;
+  creationId?: string | undefined;
 }
 
 export interface LiveFsNode {
@@ -1149,15 +1150,17 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       const path = childPath(parent, name);
       const bridge = bridgeOf(parent);
       const perm = mode & PERM_MASK;
+      let creationId: string | undefined;
       if (Fs.isDir(mode)) {
         call(() => bridge.mkdir(path, perm));
       } else if (Fs.isFile(mode)) {
-        const exclusive = opening.get(h.Fs)?.exclusive;
-        call(() =>
+        const attempt = opening.get(h.Fs);
+        const made = call(() =>
           bridge.create
-            ? bridge.create(path, perm, exclusive !== undefined, exclusive)
+            ? bridge.create(path, perm, attempt !== undefined, attempt?.exclusive, attempt?.want)
             : bridge.writeFile(path, new Uint8Array(0))
         );
+        creationId = made?.creationId;
       } else if ((mode & S_IFMT) === S_IFIFO && bridge.mkfifo) {
         call(() => bridge.mkfifo?.(path, mode & PERM_MASK));
       } else {
@@ -1174,7 +1177,10 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       });
 
       node.live.stat = undefined;
-      if (Fs.isFile(mode)) node.live.created = true;
+      if (Fs.isFile(mode)) {
+        node.live.created = true;
+        node.live.creationId = creationId;
+      }
       return node;
     },
     rename(oldNode, newDir, newName) {
@@ -1279,9 +1285,12 @@ function takeHold(h: LiveHelpers, stream: LiveFsStream, created: boolean): void 
   const bridge = h.bridgeOf(node);
   const mode = want | (created && bridge.owners ? HOLD_CREATED : 0);
   const observed = s.openCount > 0 ? (s.bound ?? s.stat) : s.stat;
-  const seen = observed && {
-    gen: observed.gen,
-    ...(observed.ino !== undefined && { ino: observed.ino }),
+  const creationId = created ? s.creationId : undefined;
+  s.creationId = undefined;
+  const seen = {
+    gen: observed?.gen,
+    ...(observed?.ino !== undefined && { ino: observed.ino }),
+    ...(creationId && { creationId }),
   };
   const attempt = opening.get(h.Fs);
   const lookup =

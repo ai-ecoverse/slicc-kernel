@@ -5,6 +5,7 @@ import {
   type Dac,
   deny,
   exclusiveEntryTarget,
+  followedCreationTarget,
   type Guard,
   heldChmodMode,
   heldRetimable,
@@ -18,7 +19,7 @@ import { type DetachedInode, reopenAccess } from '../fs/detached-inode.ts';
 import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import { storedSize } from '../fs/limits.ts';
 import { chownAs } from '../fs/owners.ts';
-import type { CreateTarget, FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
+import type { CreatedFile, CreateTarget, FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
 import { joinName } from '../fs/walk.ts';
 import type { AtRoot, MountedFileExtent } from '../mount/mount-fs.ts';
@@ -205,7 +206,7 @@ export type WasmSyscall = { rootVersion?: number } & (
       exclusive?: boolean;
       directory?: boolean;
 
-      created?: boolean;
+      creationId?: string;
 
       existing?: boolean;
 
@@ -1570,6 +1571,8 @@ export class WasmProcess {
     const vfs = await file.stat?.().catch(() => undefined);
     if (!vfs || vfs.orphan) return objectKey(file);
     const st = await this.options.fs.stat?.(vfs.path).catch(() => undefined);
+    if (file.createdFile && !(await file.createdFile.matches(vfs.path)))
+      throw new KernelError('ESTALE');
     if (!st) return objectKey(file);
     const key = identityKey(st, vfs.path);
     fileKeys.set(open, key);
@@ -1901,7 +1904,7 @@ export class WasmProcess {
   private async openNamed(
     asked: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     cancelled: AbortSignal
-  ) {
+  ): Promise<number> {
     const req = pathOpen(asked);
     if (req.handle !== undefined)
       req.path = this.heldTarget(req.handle, openWants(req.flags, req.truncate));
@@ -1913,7 +1916,8 @@ export class WasmProcess {
     const alias = await this.openAlias(req, guard);
     if (alias !== undefined) return alias;
     await this.protectOpen(req);
-    const checked = await this.mayOpen(req, guard);
+    const receipt = this.creationReceipt(req);
+    const checked = receipt ? undefined : await this.mayOpen(req, guard);
     if (req.fifo && !req.exclusive && !(req.flags & O_PATH)) {
       const opened = await this.openFifo(req, cancelled);
       if (opened !== undefined) return opened;
@@ -1933,18 +1937,26 @@ export class WasmProcess {
       await this.refuseWrites(req, path);
       const open = { ...req, path };
       const plain = this.plainMode(req.mode);
-      if (req.exclusive) {
-        await nodes.createExclusive(path, this.newOwner(req.mode), checked?.createIn);
-        if (plain !== undefined) await fs.chmod?.(path, plain);
-        this.fds.installAt(
-          fd,
-          this.openVfsFile({ ...open, create: false, truncate: false }, undefined, fs)
-        );
+      if (req.exclusive || checked?.createIn) {
+        if (!(await this.installCreation(fd, open, fs, checked, plain))) {
+          await this.fds.close(fd);
+          return this.openNamed(
+            { ...asked, create: false, exclusive: false, existing: true },
+            cancelled
+          );
+        }
       } else if (req.create) {
         await nodes.onEntry(path, async () => {
           const marks = this.options.owners || plain !== undefined;
-          const fresh = marks && !(await present(fs, path, true));
-          this.fds.installAt(fd, this.openVfsFile(open, await nodes.identify(path), fs));
+          const fresh = !guard && marks && !(await present(fs, path, true));
+          this.fds.installAt(
+            fd,
+            this.openVfsFile(
+              guard ? { ...open, create: false } : open,
+              await nodes.identify(path),
+              fs
+            )
+          );
           await this.fds.get(fd).file.stat?.();
           if (fresh && plain !== undefined) await fs.chmod?.(path, plain);
           else if (fresh) {
@@ -1952,7 +1964,7 @@ export class WasmProcess {
           }
         });
       } else {
-        await this.openExisting(req, marked, fd, open, fs, { at: path, gen });
+        await this.openExisting(req, marked, fd, open, fs, { at: path, gen }, receipt?.file);
       }
       if (req.existing && !(await present(fs, path, true))) {
         throw new KernelError('ENOENT');
@@ -1962,6 +1974,53 @@ export class WasmProcess {
       throw err;
     }
     return fd;
+  }
+
+  private async installCreation(
+    fd: number,
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    fs: VfsFileFs,
+    checked: CreateTarget | undefined,
+    plain: number | undefined
+  ) {
+    const { path } = req;
+    let file: CreatedFile | undefined;
+    const owner =
+      this.newOwner(req.mode) ??
+      (plain === undefined ? undefined : { uid: 0, gid: 0, mode: plain });
+    try {
+      await this.nodes.createExclusive(
+        path,
+        owner && !req.exclusive ? { ...owner, plainCreate: true } : owner,
+        checked?.createIn,
+        (created) => {
+          file = created;
+        }
+      );
+    } catch (err) {
+      if (!req.exclusive && (err as { code?: string }).code === 'EEXIST') return false;
+      throw err;
+    }
+    const install = async () => {
+      await this.nodes.currentNode(path);
+      if (file && !(await file.matches(path))) throw new KernelError('ESTALE');
+      if (!file && plain !== undefined) await fs.chmod?.(path, plain);
+      this.fds.installAt(
+        fd,
+        this.openVfsFile({ ...req, create: false, truncate: false }, undefined, fs, file)
+      );
+    };
+    if (file && this.replacements?.metadata) await this.replacements.metadata(path, install);
+    else await install();
+    return true;
+  }
+
+  private creationReceipt(req: Extract<FdSyscall, { op: 'fd-open-vfs' }>) {
+    if (req.creationId === undefined) return;
+    const created = this.options.guard?.created;
+    if (!created || req.exclusive || req.create || req.handle !== undefined || req.flags & O_PATH)
+      throw new KernelError('ESTALE');
+    return created.take(req.creationId, req.path, openWants(req.flags, req.truncate));
   }
 
   private async spawnOpen(
@@ -2052,7 +2111,8 @@ export class WasmProcess {
 
   private async identified(
     stat: () => Promise<{ path: string; size: number; orphan?: true }>,
-    known?: () => number | undefined
+    known?: () => number | undefined,
+    creation?: CreatedFile
   ): Promise<{ path: string; size: number; orphan?: true; ino?: number }> {
     const first = await stat();
     if (first.orphan) return first;
@@ -2063,6 +2123,7 @@ export class WasmProcess {
       const now = await stat();
       if (now.path !== first.path || now.orphan) return now;
       const st = await fs.stat?.(now.path).catch(() => undefined);
+      if (creation && !(await creation.matches(now.path))) throw new KernelError('ESTALE');
       return st?.ino === undefined ? now : { ...now, ino: st.ino };
     };
     return fs.exclusive ? fs.exclusive(first.path, look) : look();
@@ -2120,7 +2181,8 @@ export class WasmProcess {
     fd: number,
     open: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     fs: KernelFs | VfsFileFs,
-    first: { at: string; gen: number }
+    first: { at: string; gen: number },
+    creation?: CreatedFile
   ): Promise<void> {
     const nodes = this.nodes;
     const own = unfollowed(req);
@@ -2131,9 +2193,11 @@ export class WasmProcess {
         if (req.directory && !(await this.heldStat({ path: at })).isDirectory)
           throw new KernelError('ENOTDIR');
         await this.stillOpen(at, req.handle);
-        return nodes.identify(at);
+        const id = await nodes.identify(at);
+        if (creation && !(await creation.matches(at))) throw new KernelError('ESTALE');
+        return id;
       },
-      (id, at) => this.fds.installAt(fd, this.openVfsFile({ ...open, path: at }, id, fs)),
+      (id, at) => this.fds.installAt(fd, this.openVfsFile({ ...open, path: at }, id, fs, creation)),
       first
     );
   }
@@ -2155,12 +2219,17 @@ export class WasmProcess {
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     g = this.guarded()
   ): Promise<CreateTarget | undefined> {
-    const { guard } = this.options;
     if (!g || req.orphan || req.handle !== undefined) return;
     if (req.exclusive) return exclusiveEntryTarget(g, 'open', req.path);
-    if (req.created && guard?.created?.take(req.path)) return;
-    const want = openWants(req.flags, req.truncate);
-    await openable(g, 'open', req.path, accessBits(want), req.create === true);
+    const want = accessBits(openWants(req.flags, req.truncate));
+    if (req.create && !(await present(g.fs, req.path, true))) {
+      try {
+        return await followedCreationTarget(g, req.path, 'open');
+      } catch (err) {
+        if ((err as { code?: string }).code !== 'EEXIST') throw err;
+      }
+    }
+    await openable(g, 'open', req.path, want, false);
   }
 
   private heldTarget(handle: number, want: number): string {
@@ -2302,14 +2371,18 @@ export class WasmProcess {
   private openVfsFile(
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     id?: string,
-    fs = this.options.fs
+    fs = this.options.fs,
+    creation?: CreatedFile
   ): OpenFile {
+    const backing =
+      creation ?? (req.handle === undefined ? undefined : this.createdAt?.(req.handle));
     const file = vfsFile(
       fs,
       {
         path: req.path,
         flags: req.flags,
         position: req.position,
+        ...(backing && { creation: backing }),
         ...(req.contents !== undefined ? { contents: req.contents } : {}),
         ...(req.orphan ? { orphan: req.orphan } : {}),
         ...(req.truncate ? { truncate: true } : {}),
@@ -2618,7 +2691,7 @@ export class WasmProcess {
       return {
         ok: true,
         kind: 'json',
-        json: await this.identified(file.stat.bind(file), file.known?.bind(file)),
+        json: await this.identified(file.stat.bind(file), file.known?.bind(file), file.createdFile),
       };
     const vfs = await file.stat();
     if (!req.full || 'stat' in vfs) return { ok: true, kind: 'json', json: vfs };
@@ -2639,6 +2712,8 @@ export class WasmProcess {
         },
       };
     const st = vfs.orphan ? undefined : await this.heldStat(vfs).catch(() => undefined);
+    if (!vfs.orphan && file.createdFile && !(await file.createdFile.matches(vfs.path)))
+      throw new KernelError('ESTALE');
     return { ok: true, kind: 'json', json: { ...vfs, ...(st ? { stat: statJson(st) } : {}) } };
   }
 
@@ -2657,6 +2732,7 @@ export class WasmProcess {
   holdsHandle?: (handle: number) => boolean;
 
   handleAccess?: (handle: number) => number | undefined;
+  createdAt?: (handle: number) => CreatedFile | undefined;
   handleIdentity?: (handle: number) => { ino: number; mounted?: MountedFileExtent } | undefined;
 
   private mountedIdentity(
@@ -3114,6 +3190,8 @@ export class WasmProcess {
     const keeper = this.replacements;
     for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
       const vfs = await stat();
+      if (!vfs.orphan && file?.createdFile && !(await file.createdFile.matches(vfs.path)))
+        throw new KernelError('ESTALE');
       if (req.op === 'fd-chmod' && vfs.orphan && file?.metadataRef && file.clockOwner) {
         const inode = file.clockOwner,
           g = this.guarded();
@@ -3131,6 +3209,8 @@ export class WasmProcess {
       const result = await keeper.metadata(vfs.path, async () => {
         const live = await stat();
         if (live.path !== vfs.path || live.orphan) return undefined;
+        if (file?.createdFile && !(await file.createdFile.matches(live.path)))
+          throw new KernelError('ESTALE');
         return this.fdMetadata(live, req);
       });
       if (result) return result;

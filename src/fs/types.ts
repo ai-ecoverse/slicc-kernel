@@ -88,6 +88,32 @@ export interface NewOwner extends Owner {
   plainCreate?: true;
 }
 
+export type OnCreated = (file: CreatedFile) => void;
+
+export interface CreatedFile {
+  readonly path: string;
+  readonly heldFile: FileSystemFileHandle;
+  readonly fid?: string;
+  matches(path: string): boolean | Promise<boolean>;
+  size(): Promise<number>;
+  read(offset: number, length: number): Promise<Uint8Array>;
+  write(path: string, offset: number, bytes: Uint8Array): Promise<void>;
+  truncate(path: string, size: number): Promise<void>;
+  replace(path: string, bytes: Uint8Array): Promise<void>;
+  append(path: string, bytes: Uint8Array): Promise<number>;
+}
+
+export function createdContent(file: CreatedFile) {
+  return {
+    readFileBuffer: async () => file.read(0, await file.size()),
+    writeFile: (at: string, bytes: Uint8Array) => file.replace(at, bytes),
+    pread: (_: string, offset: number, n: number) => file.read(offset, n),
+    pwrite: file.write,
+    truncate: file.truncate,
+    append: file.append,
+  };
+}
+
 export interface CopyOptions {
   exclusive: boolean;
   owner?: NewOwner;
@@ -143,7 +169,12 @@ export interface KernelFs {
   symlink(target: string, path: string, owner?: NewOwner): Promise<void>;
   readlink(path: string): Promise<string>;
   realpath?(path: string, follow: boolean): Promise<string>;
-  createExclusive?(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void>;
+  createExclusive?(
+    path: string,
+    owner?: NewOwner,
+    into?: CheckedParent,
+    opened?: OnCreated
+  ): Promise<void>;
   copyFile?(from: string, to: string, options: CopyOptions): Promise<void>;
   readonly rootName?: string;
   withoutDirectoryChanges?<T>(op: () => Promise<T>): Promise<T>;

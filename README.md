@@ -1922,6 +1922,12 @@ For the kernel:
 - A violation on the code as it is is a bug to fix, with a test of `test/integration` that drives
   the trace against the real code and fails before the fix. Never weaken a property to get a pass.
 
+#### CreatedOpen
+
+A guarded guest open on the base root can claim a missing regular file under its checked parent. The creation returns the child handle; on a shared root it also returns the file ID committed with the new metadata. The initial descriptor uses the requested access mode, even if the new file's mode denies a later open. A non-exclusive collision grants no creator rights: the caller opens the winner with the ordinary checks. Driver protocol 1.6 does not return a child handle. The users-off deferred open still materializes after opening its local node; it does not get a creation receipt.
+
+`CreatedOpen.cfg` checks the handoff from the claim to the descriptor with one peer and two distinguishable children. Without `FixHandle` a second lookup can install the peer's file; without `FixRights` a read grant can install a writer; without `FixOnce` two opens can use one grant. This models installation, not handle identity across a later copied move or failed replacement.
+
 #### LockService
 
 `flock(2)` across kernels on one root: `LockService` in `src/kernel/lock-service.ts` over

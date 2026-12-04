@@ -5,6 +5,7 @@ import { chain } from '../fs/owners.ts';
 import {
   type CheckedParent,
   type CopyOptions,
+  type CreatedFile,
   type DirectoryMatch,
   directoryRef,
   type FsStat,
@@ -17,6 +18,7 @@ import {
   mayLink,
   type NewOwner,
   normalizePath,
+  type OnCreated,
   type OwnerChange,
   type Perm,
   type PwriteOptions,
@@ -226,6 +228,10 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   private readonly aliases = new Map<string, string>();
   private readonly handles = new Map<number, string>();
   private readonly keptHandles = new Map<number, KeptFile>();
+  private readonly createdHandles = new Map<number, CreatedFile>();
+  createdAt(handle: number): CreatedFile | undefined {
+    return this.createdHandles.get(handle);
+  }
   private readonly uses = new Map<KeptFile, number>();
   private lastHandle = 0;
   private owning: string | undefined;
@@ -369,6 +375,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   releaseAll(): void {
     for (const file of [...this.uses.keys()]) this.letGo(file, true);
     this.keptHandles.clear();
+    this.createdHandles.clear();
   }
 
   hold(
@@ -380,7 +387,8 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     ino?: number,
     fid?: string,
     access = 0,
-    mounted?: MountedFileExtent
+    mounted?: MountedFileExtent,
+    created?: CreatedFile
   ): number | undefined {
     if (open) {
       const made = this.holdOpen(path, on, real, handle);
@@ -394,7 +402,10 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
           ...(fid !== undefined && { fid }),
           ...(mounted && { mounted }),
         });
-      if (made !== undefined) this.modes.set(made, access);
+      if (made !== undefined) {
+        this.modes.set(made, access);
+        if (created) this.createdHandles.set(made, created);
+      }
       return made;
     }
     this.holdWrite(path, on);
@@ -408,6 +419,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     if (handle !== undefined) {
       const kept = this.keptHandles.get(handle);
       this.handles.delete(handle);
+      this.createdHandles.delete(handle);
       this.modes.delete(handle);
       this.keptHandles.delete(handle);
       if (kept) this.letGo(kept);
@@ -418,6 +430,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
       this.opens.delete(key);
       for (const id of this.handlesAt(key)) {
         this.handles.delete(id);
+        this.createdHandles.delete(id);
         this.modes.delete(id);
       }
       const kept = this.unlinked.get(key);
@@ -1592,6 +1605,7 @@ class MountFs implements KernelFs {
     path: string,
     owner?: NewOwner,
     into?: CheckedParent,
+    opened?: OnCreated,
     redirects = 0
   ): Promise<void> {
     const real = normalizePath(path);
@@ -1600,11 +1614,15 @@ class MountFs implements KernelFs {
     if (into) await this.entryParent(real, found, into.parent, into.checkedAs, 'checkedCreate');
     const exclusive = this.base.createExclusive?.bind(this.base);
     if (exclusive) {
+      const scoped =
+        opened &&
+        ((file: CreatedFile) =>
+          opened({ ...file, matches: (at) => !this.at(at) && file.matches(at) }));
       return this.based(
         [path],
         redirects,
-        () => exclusive(path, owner, into),
-        ([to], n) => this.createExclusive(to as string, owner, into, n)
+        () => exclusive(path, owner, into, scoped),
+        ([to], n) => this.createExclusive(to as string, owner, into, opened, n)
       );
     }
     const there = await this.lstat(path).then(
