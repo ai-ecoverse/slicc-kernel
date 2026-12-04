@@ -26,8 +26,9 @@ control.onmessage = ({ data }) => {
 };
 const request = LockManager.prototype.request;
 let lockDelay = Number(new URL(self.location.href).searchParams.get('lockDelay') ?? 0);
+const lockName = new URL(self.location.href).searchParams.get('lockName') ?? ':watch:';
 LockManager.prototype.request = function (name, ...rest) {
-  if (lockDelay > 0 && String(name).includes(':watch:')) {
+  if (lockDelay > 0 && String(name).includes(lockName)) {
     const ms = lockDelay;
     lockDelay = 0;
     return new Promise((resolve) => setTimeout(resolve, ms)).then(() =>
