@@ -87,9 +87,26 @@ export interface ForkDirectoryStream {
   cloexec?: true;
 }
 
+export interface PinnedObject {
+  path: string;
+  attrs: Record<string, number>;
+  readOnly?: true;
+}
+
+export interface ForkPinnedStream {
+  fd: number;
+  pinned: PinnedObject;
+  kernel?: number;
+  flags: number;
+  position: number;
+  description: number;
+  cloexec?: true;
+}
+
 export type ForkStream =
   | KernelStreamEntry
   | ForkDirectoryStream
+  | ForkPinnedStream
   | { released: number }
   | { fd: number; path: string; flags: number };
 

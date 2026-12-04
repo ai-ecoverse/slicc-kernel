@@ -106,6 +106,18 @@ async function unchanged(kernel, files) {
 }
 
 const asCone = (kernel, argv) => kernel.run(argv, { user: 'cone', cwd: '/home/cone' });
+
+async function forking(t, run, expected = 1) {
+  const calls = { 'proc-fork': 0, 'fd-detached-group': 0 };
+  setTestSyscallHook(({ op }) => {
+    if (op in calls) calls[op]++;
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  const result = await run();
+  setTestSyscallHook(undefined);
+  assert.equal(calls['proc-fork'], expected, 'kernel forks, not emulated ones');
+  return Object.assign(result, { promotions: calls['fd-detached-group'] });
+}
 const lines = (run) => run.stdout.trimEnd().split('\n');
 
 for (const [name, options] of MODES) {
@@ -208,6 +220,95 @@ for (const [name, options] of MODES) {
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.deepEqual(lines(r), ['pending size ok', 'pending times ok']);
   });
+
+  test(`fork keeps an O_PATH|O_NOFOLLOW link descriptor and its alias on the original link in ${name} mode (#2453)`, {
+    skip,
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    const glue = name === 'glue';
+    const run = await forking(t, () =>
+      asCone(kernel, ['pathfd', 'fork-link', ...(glue ? ['reopen'] : [])])
+    );
+    assert.deepEqual(
+      lines(run),
+      [
+        'child link',
+        'child path-only',
+        ...(glue ? ['child reopen'] : []),
+        'child close',
+        'child',
+        'parent link',
+      ].map((r) => `${r} ok`),
+      run.stderr
+    );
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(decoder.decode(await kernel.readFile('/home/cone/target')), 'data');
+  });
+
+  test(`parent and child share a procfs file's description after fork, and independent opens stay independent, in ${name} mode (#2453)`, {
+    skip,
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    const glue = name === 'glue';
+    const run = await forking(
+      t,
+      () => asCone(kernel, ['pathfd', 'fork-proc', ...(glue ? ['names'] : [])]),
+      2
+    );
+    assert.deepEqual(
+      lines(run),
+      [
+        'child descriptors',
+        'child rights',
+        ...(glue ? ['child name'] : []),
+        'child path-only',
+        'child offset',
+        'child setfl',
+        'child offset seen',
+        'child setfl seen',
+        'parent independent',
+        'parent moves',
+        'parent offset seen',
+        'parent setfl seen',
+        'child independent',
+        'child contents',
+        'child close',
+        'child',
+        'parent descriptors',
+        'parent name',
+        'parent offset',
+        'parent pread',
+        'second fork',
+        'released',
+      ].map((r) => `${r} ok`),
+      run.stderr
+    );
+    assert.equal(run.status, 0, run.stderr);
+    if (glue) assert.equal(run.promotions, 2, 'one promotion per open description');
+  });
+
+  if (name === 'glue')
+    test(`fork keeps a sysfs file's contents, offset and read-only rights in ${name} mode (#2453)`, async (t) => {
+      const devices = {
+        open() {
+          throw new Error('no port in this test');
+        },
+      };
+      const kernel = await boot(t, { ...options, devices });
+      await kernel.devices.add({ path: 'ttyUSB3' });
+      const path = '/sys/class/tty/ttyUSB3/dev';
+      const read = await forking(t, () => asCone(kernel, ['pathfd', 'fork-sys', path]));
+      assert.deepEqual(lines(read), ['child sysfs ok', 'child ok', 'parent sysfs ok'], read.stderr);
+      const write = await forking(t, () =>
+        kernel.run(['pathfd', 'fork-sys-write', path], { cwd: '/' })
+      );
+      assert.deepEqual(
+        lines(write),
+        ['child write ok', 'child ok', 'parent write ok'],
+        write.stderr
+      );
+      assert.deepEqual([read.promotions, write.promotions], [1, 1]);
+    });
 
   test(`promoting a deleted file in ${name} mode preserves its bytes and distinct offsets`, {
     skip,
