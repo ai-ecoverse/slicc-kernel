@@ -493,7 +493,7 @@ export class FdTable {
     this.watching.set(fd, waits.add(wake));
     return () => {
       waits.delete(wake);
-      if (!waits.size) this.watching?.delete(fd);
+      if (!waits.size && this.watching?.get(fd) === waits) this.watching.delete(fd);
     };
   }
 
