@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { after, test } from 'node:test';
 import { launch } from './chrome.mjs';
 import { booted, installPackage } from './kernel.mjs';
@@ -8,32 +9,122 @@ const chrome = await launch();
 after(() => chrome.close());
 
 const WRITER = [
-  'import os, time',
+  'import errno, json, os, sys, time',
   "os.chdir('/root/rc')",
+  'def attempt(pw, fs):',
+  '    try:',
+  '        got = pw()',
+  '    except OSError as e:',
+  "        return 'pwrite', e.errno, None",
+  '    try:',
+  '        fs()',
+  '    except OSError as e:',
+  "        return 'fsync', e.errno, got",
+  '    return None, None, got',
+  'def control(pw, fs):',
+  '    called = []',
+  '    op, code, got = attempt(pw, lambda: (called.append(1), fs()))',
+  "    return {'op': op, 'errno': code, 'name': errno.errorcode.get(code), 'wrote': got, 'fsync': bool(called)}",
+  "probe = os.open('ctl', os.O_RDWR | os.O_CREAT, 0o600)",
+  "ro = os.open('ctl', os.O_RDONLY)",
+  "gone = os.open('ctl', os.O_RDONLY); os.close(gone)",
+  "controls = [control(lambda: os.pwrite(ro, b'x', 0), lambda: os.fsync(ro)), control(lambda: os.pwrite(probe, b'x', 0), lambda: os.fsync(gone))]",
+  "os.close(ro); os.close(probe); os.unlink('ctl')",
   "open('f', 'w').write('old')",
   "fd = os.open('f', os.O_RDWR)",
   "open('ready', 'w').close()",
-  'errs = {}; n = 0',
+  'def seen(i, op, code, got):',
+  "    entry = {'i': i, 'op': op, 'errno': code, 'name': errno.errorcode.get(code), 'wrote': got, 't': round(time.monotonic() - t0, 4), 'wall': time.time()}",
+  '    try:',
+  "        entry['names'] = sorted(os.listdir('.'))",
+  '    except OSError as e:',
+  "        entry['names'] = e.errno",
+  '    try:',
+  '        st = os.fstat(fd)',
+  "        entry['fstat'] = [st.st_ino, st.st_size, st.st_nlink]",
+  '    except OSError as e:',
+  "        entry['fstat'] = e.errno",
+  '    return entry',
+  "pw = lambda: os.pwrite(fd, b'x', 0)",
+  'fs = lambda: os.fsync(fd)',
+  'errs = {}; ops = {}; first = []; short = []; n = 0',
+  't0 = time.monotonic(); start = time.time()',
   'end = time.time() + 40',
   'while time.time() < end:',
-  '    try:',
-  "        os.pwrite(fd, b'x', 0); os.fsync(fd)",
-  '    except OSError as e:',
-  '        errs[e.errno] = errs.get(e.errno, 0) + 1',
+  '    op, code, got = attempt(pw, fs)',
+  '    if op:',
+  '        errs[code] = errs.get(code, 0) + 1',
+  "        key = op + ':' + str(errno.errorcode.get(code, code))",
+  '        ops[key] = ops.get(key, 0) + 1',
+  '        if len(first) < 3: first.append(seen(n, op, code, got))',
+  '    elif got != 1 and len(short) < 3:',
+  '        short.append(seen(n, None, None, got))',
   '    n += 1',
   "    if os.path.exists('stop'): break",
   'print(n, errs)',
+  'stopped = time.time()',
+  'try:',
+  '    st = os.fstat(fd)',
+  "    final = {'fstat': [st.st_ino, st.st_size, st.st_nlink], 'bytes': os.pread(fd, 8, 0).decode('latin-1')}",
+  'except OSError as e:',
+  "    final = {'errno': e.errno}",
+  "print('diag ' + json.dumps({'controls': controls, 'ops': ops, 'first': first, 'short': short, 'start': start, 'stopped': stopped, 'final': final}), file=sys.stderr)",
 ].join('\n');
+
+const MOVER = [
+  'cd /root/rc && m=()',
+  'for i in $(seq 1 60); do a=$EPOCHREALTIME; mv f g; b=$EPOCHREALTIME; mv g f; m+=("$a $b $EPOCHREALTIME"); done',
+  ': > stop',
+  'printf "%s\\n" "${m[@]}" > /root/rc-moves 2> /dev/null',
+  'echo moved',
+].join('\n');
+
+const lock = JSON.parse(
+  await readFile(new URL('../../package-lock.json', import.meta.url), 'utf8')
+);
+
+async function toolchain(page) {
+  const out = { chrome: await page.evaluate(() => navigator.userAgent) };
+  for (const name of ['wasix-python', 'wasm-coreutils', 'wasm-bash']) {
+    const at = new URL(`../../node_modules/@ai-ecoverse/${name}/package.json`, import.meta.url);
+    const installed = JSON.parse(await readFile(at, 'utf8')).version;
+    out[name] = { installed, locked: lock.packages[`node_modules/@ai-ecoverse/${name}`]?.version };
+  }
+  return out;
+}
+
+const rounds = (moves) =>
+  (moves ?? '')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => line.split(' ').map(Number));
+
+function during(rows, wall) {
+  for (const [k, [a, b, c]] of rows.entries()) {
+    if (wall < a) return { before: k + 1, gap: a - wall };
+    if (wall <= b) return { round: k + 1, in: 'mv f g', a, b };
+    if (wall <= c) return { round: k + 1, in: 'mv g f', b, c };
+  }
+  return rows.length ? { after: rows.length, gap: wall - rows.at(-1)[2] } : {};
+}
+
+function split(stderr) {
+  const lines = stderr.split('\n');
+  const line = lines.find((l) => l.startsWith('diag '));
+  const rest = lines.filter((l) => l !== line && l !== '').join('\n');
+  return { diag: line ? JSON.parse(line.slice(5)) : undefined, rest };
+}
 
 test("a program's writes through a descriptor follow another tab's plain moves of its file, 120 of them, with no errors (#1454, #1442)", {
   timeout: 600_000,
 }, async (t) => {
-  const { page } = await booted(chrome, t);
+  const { page } = await booted(chrome, t, { worker: '/rename/writer-worker.js' });
   await installPackage(page, 'wasm-coreutils');
   await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
-  const other = await peerTab(page);
+  const other = await peerTab(page, { worker: '/rename/mover-worker.js' });
   assert.equal(
-    (await sh(page, 'rm -rf /root/rc && mkdir -p /root/rc && echo made')).stdout,
+    (await sh(page, 'rm -rf /root/rc /root/rc-moves && mkdir -p /root/rc && echo made')).stdout,
     'made\n'
   );
   await page.evaluate((script) => {
@@ -41,15 +132,51 @@ test("a program's writes through a descriptor follow another tab's plain moves o
   }, WRITER);
   while (!(await page.evaluate(() => window.opfs.exists('root/rc/ready'))))
     await new Promise((resolve) => setTimeout(resolve, 20));
-  const mover = await sh(
-    other,
-    'cd /root/rc && for i in $(seq 1 60); do mv f g; mv g f; done; : > stop; echo moved'
-  );
+  const began = Date.now() / 1000;
+  const mover = await sh(other, MOVER);
+  const ended = Date.now() / 1000;
   const writer = await page.evaluate(() => window.writer);
-  console.log(`writer: ${writer.stdout.trim()} ${writer.stderr.trim()}`);
+  const { diag, rest } = split(writer.stderr);
+  const backing = await page.evaluate(async () => ({
+    f: await window.opfs.read('root/rc/f'),
+    g: await window.opfs.read('root/rc/g'),
+    names: await window.opfs.list('root/rc').catch(() => null),
+    moves: await window.opfs.read('root/rc-moves'),
+  }));
+  const { moves, ...files } = backing;
+  const rows = rounds(moves);
+  const placed = (entry) => ({ ...entry, during: during(rows, entry.wall) });
+  console.log(`writer: ${writer.stdout.trim()} ${rest.trim()}`);
   console.log(`mover: ${JSON.stringify(mover)}`);
+  console.log(
+    `diagnostics: ${JSON.stringify({
+      toolchain: await toolchain(page),
+      writer: {
+        status: writer.status,
+        ...diag,
+        first: diag?.first.map(placed),
+        short: diag?.short.map(placed),
+      },
+      mover: {
+        status: mover.status,
+        stderr: mover.stderr,
+        began,
+        ended,
+        moves: rows.length,
+      },
+      backing: files,
+    })}`
+  );
   assert.equal(mover.stdout, 'moved\n');
   assert.match(writer.stdout, /^\d+ \{\}\n$/, 'the writer saw errors');
+  assert.deepEqual(
+    diag?.controls.map((c) => [c.op, c.fsync, c.wrote, typeof c.errno]),
+    [
+      ['pwrite', false, null, 'number'],
+      ['fsync', true, 1, 'number'],
+    ],
+    'the attribution controls'
+  );
 });
 
 const steer = (tab, msg) =>
