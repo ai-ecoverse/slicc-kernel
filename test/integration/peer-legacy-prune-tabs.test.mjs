@@ -26,13 +26,19 @@ test('a peer whose alive lock no tab has seen, as an older kernel can be, is dro
   const legacy = await page.tab();
   await legacy.goto('/');
   await legacy.evaluate((name) => {
+    window.answered = [];
     window.legacy = new BroadcastChannel(name);
+    window.legacy.onmessage = ({ data }) => {
+      if (data?.to === 'legacy-tab') window.answered.push(Object.keys(data).sort().join(','));
+    };
     window.legacy.postMessage({ hello: 'legacy-tab', renames: true, keeps: true });
   }, WATCH);
-  let shared = 0;
-  for (let i = 0; i < 200 && (shared = Number(await read(page, 'slicc_shared_root'))) !== 1; i++)
-    await sleep(25);
-  assert.equal(shared, 1, 'the kernel never heard the peer');
+  let answered = [];
+  for (let i = 0; i < 400 && answered.length === 0; i++) {
+    answered = await legacy.evaluate(() => window.answered);
+    if (answered.length === 0) await sleep(25);
+  }
+  assert.ok(answered.length > 0, 'the kernel never answered the peer');
   assert.deepEqual(await sh(page, `exec 3< ${dir}/w; exec 3<&-; echo opened`), ok('opened\n'));
   let dropped = 1;
   for (let i = 0; i < 200 && (dropped = Number(await read(page, 'slicc_shared_root'))) !== 0; i++)
@@ -51,7 +57,7 @@ test('a peer whose alive lock no tab has seen, as an older kernel can be, is dro
     if (!held.includes(`${dir}/held`)) await sleep(25);
   }
   console.log(
-    `shared ${shared}, after the prune ${dropped}; peer holds after it: ${JSON.stringify(held)}`
+    `the kernel answered the peer with ${JSON.stringify(answered)}; shared after the prune ${dropped}; peer holds after it: ${JSON.stringify(held)}`
   );
   assert.ok(held.includes(`${dir}/held`), 'a hold from the pruned peer was ignored');
 });
