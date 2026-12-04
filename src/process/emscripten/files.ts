@@ -227,10 +227,20 @@ export function fdTarget(ctx: EmContext, fd: number): string {
   return target ?? `pipe:[${fd}]`;
 }
 
-export function pathStat(ctx: EmContext, path: string, follow: boolean): EmStat {
+function unvisited(seen: Set<number>, fd: number): void {
+  if (seen.has(fd)) throw new EmError(EM.BADF);
+  seen.add(fd);
+}
+
+export function pathStat(
+  ctx: EmContext,
+  path: string,
+  follow: boolean,
+  seen = new Set<number>()
+): EmStat {
   const alias = fdAlias(ctx, path);
   if (alias !== undefined) {
-    if (follow) return fdStat(ctx, alias);
+    if (follow) return fdStat(ctx, alias, seen);
     const target = /^\/dev\/std/.test(path) ? '' : fdTarget(ctx, alias);
     if (/^\/dev\/std/.test(path)) return emStat(ctx, path, linkStat(`/proc/self/fd/${alias}`));
     return emStat(ctx, path, {
@@ -289,11 +299,12 @@ function kernelFdStat(ctx: EmContext, fd: number, kind: string, pathOnly = false
   });
 }
 
-export function fdStat(ctx: EmContext, fd: number): EmStat {
+export function fdStat(ctx: EmContext, fd: number, seen = new Set<number>()): EmStat {
   const { fds } = ctx.host;
   const e = fds.get(fd);
+  unvisited(seen, fd);
   if (e.type === 'dir')
-    return e.detached ? emStat(ctx, e.path, e.detached) : pathStat(ctx, e.path, true);
+    return e.detached ? emStat(ctx, e.path, e.detached) : pathStat(ctx, e.path, true, seen);
   if (e.type === 'device') {
     return emStat(ctx, `/dev/${e.device}`, bridgeStat(ctx, `/dev/${e.device}`, true));
   }
@@ -582,15 +593,15 @@ function readOnlyCreate(
   if (!(flags & O_CREAT) || (flags & O_ACCMODE) !== 0 || flags & O_DIRECTORY) return flags;
   if (deviceOf(path) || fdAlias(ctx, path) !== undefined || inDev(path)) return flags;
   const fs = ctx.host.o.fs;
-  let exists = true;
+  let st: SyncFsBridgeStat | undefined;
   try {
-    fs.lstat(path);
+    st = fs.lstat(path);
   } catch (err) {
     if (!missing(err)) throw err;
-    exists = false;
   }
-  if (exists && flags & O_EXCL) throw new EmError(EM.EXIST);
-  if (!exists) {
+  if (st && flags & O_EXCL) throw new EmError(EM.EXIST);
+  if (st && namesDirectory(ctx, path, st, flags)) return flags;
+  if (!st) {
     try {
       if (fs.create) fs.create(path, mode, false, (flags & O_EXCL) !== 0);
       else fs.writeFile(path, new Uint8Array(0));
@@ -599,6 +610,21 @@ function readOnlyCreate(
     }
   }
   return flags & ~(O_CREAT | O_EXCL);
+}
+
+function namesDirectory(
+  ctx: EmContext,
+  path: string,
+  st: SyncFsBridgeStat,
+  flags: number
+): boolean {
+  if (st.isDirectory) return true;
+  if (!st.isSymbolicLink || flags & O_NOFOLLOW) return false;
+  try {
+    return ctx.host.o.fs.stat(path).isDirectory;
+  } catch {
+    return false;
+  }
 }
 
 function dirAccess(ctx: EmContext, fd: number, flags: number): void {
@@ -841,15 +867,22 @@ function kernelMetadataFd(ctx: EmContext, fd: number, e: WasiEntry): boolean {
   return e.type === 'kernel' && !e.pathOnly && ctx.host.fds.kind(fd, e) === 'file';
 }
 
-function chmodPath(ctx: EmContext, path: string, mode: number, follow: boolean): void {
+function chmodPath(
+  ctx: EmContext,
+  path: string,
+  mode: number,
+  follow: boolean,
+  seen = new Set<number>()
+): void {
   const fs = ctx.host.o.fs;
   const alias = fdAlias(ctx, path);
   if (alias !== undefined && follow) {
     const entry = ctx.host.fds.get(alias);
+    unvisited(seen, alias);
     if (entry.type === 'kernel' && entry.pathOnly) chmodReference(ctx, alias, mode);
     else if (entry.type === 'dir' && entry.pathOnly) {
       if (entry.held) ctx.call({ op: 'fd-chmod', fd: alias, mode: mode & 0o7777, viaAlias: true });
-      else chmodPath(ctx, entry.path, mode, true);
+      else chmodPath(ctx, entry.path, mode, true, seen);
     } else chmodFd(ctx, alias, mode);
     return;
   }

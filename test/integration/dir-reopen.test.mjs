@@ -12,6 +12,32 @@ const KERNEL = [
   ['kernel', { emscripten: 'kernel' }],
   ['JSPI', { emscripten: 'kernel', blocking: 'async' }],
 ];
+const ALIASED = ['fstat', 'empty', 'alias', 'fstatat', 'openat', 'faccessat'];
+const answers = (label, reached) => [
+  ...ALIASED.map((call) => `${label} ${call} ${reached ? 'ok' : 'EBADF'}`),
+  `${label} getfl path`,
+  `${label} read EBADF`,
+  `${label} fchmod ${reached ? 'EPERM' : 'EBADF'}`,
+];
+const LINES = {
+  synthetic: (mode) => [
+    'source ok',
+    'reopen ok',
+    ...answers('valid', true),
+    'close dup ok',
+    'close source ok',
+    'cycle ok',
+    ...answers('cycle', mode === 'glue'),
+    'unrelated ok',
+    'close cycle ok',
+    'dup2 ok',
+    ...answers('dup2', mode === 'glue'),
+    'unrelated ok',
+    'close ok',
+    'released ok',
+    'fd reuse ok',
+  ],
+};
 const ROWS = {
   lifetime: [
     'fixture',
@@ -143,6 +169,8 @@ const TITLES = {
   full: 'gets EMFILE from a directory reopen into a full table, leaks nothing, and reopens once a slot frees',
   rights:
     'gets only path-only rights on a reopened directory and its duplicates while the source keeps its own',
+  synthetic:
+    'answers each call on a duplicate of a path-only /dev reopen, and once a duplicate takes the closed source number, kernel modes refuse its alias loop with EBADF and keep running',
   removed:
     'reopens a removed directory through /proc/self/fd as that directory, with nlink 0, no lookups, its parent kept and no hold on the name made after it',
   'removed-full':
@@ -166,7 +194,7 @@ async function boot(t, options) {
 
 for (const [mode, options] of [GLUE, ...KERNEL]) {
   const skip = options.blocking && !JSPI ? 'this Node has no WebAssembly.Suspending (JSPI)' : false;
-  for (const name of Object.keys(ROWS)) {
+  for (const name of [...Object.keys(ROWS), ...Object.keys(LINES)]) {
     test(`an Emscripten program in ${mode} mode ${TITLES[name]}`, { skip }, async (t) => {
       const kernel = await boot(t, options);
       const run = await kernel.run(['dirreopen', name, '/tmp/dirreopen.XXXXXX'], {
@@ -175,7 +203,7 @@ for (const [mode, options] of [GLUE, ...KERNEL]) {
       });
       assert.deepEqual(
         run.stdout.trimEnd().split('\n'),
-        ROWS[name].map((row) => `${row} ok`),
+        LINES[name]?.(mode) ?? ROWS[name].map((row) => `${row} ok`),
         run.stderr
       );
       assert.equal(run.status, 0, run.stderr);

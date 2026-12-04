@@ -39,6 +39,7 @@ export {
 } from './cdp/lease.ts';
 export type { CdpConnection, CdpHook, CdpRequest } from './cdp/types.ts';
 export { attachKernel, type KernelClient } from './client/attach.ts';
+export { connectLeaseBroker } from './cloudflare/broker-tls.ts';
 export {
   type ExecEvent,
   type KillSignalName,
