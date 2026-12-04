@@ -288,6 +288,89 @@ test('a peer rename waits for an overlapping operation paused in cleanup admissi
   assert.equal(await fs.readFile('/target/peer'), 'bytes');
 });
 
+for (const opener of ['local', 'peer'])
+  test(`a ${opener} held open queued behind a namespace change in cleanup runs before a later peer rename (#2429)`, {
+    timeout: 6000,
+  }, async (t) => {
+    const channel = crypto.randomUUID();
+    const { root, fs, meta, allow } = await setup(t, channel);
+    const peer = new OpfsFs(root, meta, channel);
+    assert.ok(await peer.peers().joined());
+    assert.ok(await fs.peers().joined());
+    await fs.mkdir('/source');
+    await fs.writeFile('/source/peer', 'bytes');
+    (await root.getDirectoryHandle('source')).move = undefined;
+    await fs.rename('/old', '/new');
+    allow();
+    const key = 'slicc-directory-namespace:' + channel;
+    const namespace = async () => {
+      const { held = [], pending = [] } = await navigator.locks.query();
+      const modes = (locks) => locks.filter((lock) => lock.name === key).map((lock) => lock.mode);
+      return { held: modes(held), pending: modes(pending) };
+    };
+    const events = [];
+    const entered = Promise.withResolvers(),
+      release = Promise.withResolvers();
+    const reserved = fs.reservedOp;
+    let paused = false;
+    t.mock.method(fs, 'reservedOp', async function (name, args) {
+      if (!paused && name === 'rename' && args[0] === '/old') {
+        paused = true;
+        entered.resolve();
+        await release.promise;
+      }
+      return reserved.call(this, name, args);
+    });
+    const clean = fs.cleanSource;
+    let cleaning;
+    t.mock.method(fs, 'cleanSource', async function (...args) {
+      cleaning = await namespace();
+      await clean.apply(this, args);
+      events.push('cleaned');
+    });
+    const hear = fs.heardRename;
+    t.mock.method(fs, 'heardRename', function (notice) {
+      events.push('notice');
+      return hear.call(this, notice);
+    });
+    const holder = opener === 'local' ? fs : peer;
+    const ino = (await holder.stat('/source')).ino;
+    const local = fs.rename('/old', '/target');
+    const refused = assert.rejects(local, { code: 'ENOENT' });
+    let open, later;
+    try {
+      await Promise.race([entered.promise, local]);
+      assert.deepEqual(await namespace(), { held: ['shared'], pending: [] });
+      open = holder.withoutDirectoryChanges(async () => {
+        events.push('open');
+        return {
+          locks: await namespace(),
+          ino: (await holder.stat('/source')).ino,
+          marker: await holder.readFile('/source/peer'),
+        };
+      });
+      later = peer.rename('/source', '/target').then(() => events.push('renamed'));
+      assert.deepEqual(await namespace(), { held: ['shared'], pending: ['exclusive', 'shared'] });
+      assert.deepEqual(events, []);
+    } finally {
+      release.resolve();
+    }
+    await refused;
+    assert.deepEqual(cleaning, { held: ['shared'], pending: ['exclusive', 'shared'] });
+    assert.deepEqual(await open, {
+      locks: { held: ['exclusive'], pending: ['shared'] },
+      ino,
+      marker: 'bytes',
+    });
+    await later;
+    assert.deepEqual(events, ['cleaned', 'open', 'notice', 'renamed']);
+    assert.deepEqual(await namespace(), { held: [], pending: [] });
+    assert.equal(await fs.readFile('/target/peer'), 'bytes');
+    assert.equal(await peer.exists('/source'), false);
+    await assert.rejects(root.getDirectoryHandle('old'), { name: 'NotFoundError' });
+    assert.deepEqual(await meta.under('/.slicc-renames'), []);
+  });
+
 for (const change of ['replaced', 'modified'])
   test('in-session cleanup on a shared root preserves a ' + change + ' source', async (t) => {
     const channel = crypto.randomUUID();
