@@ -3158,7 +3158,7 @@ export class WasmProcess {
     const keeper = this.replacements;
     for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
       const vfs = await stat();
-      if (!vfs.orphan && inSys(vfs.path)) throw new KernelError('EROFS');
+      if (heldReadOnly(vfs, req.op)) throw new KernelError('EROFS');
       if (req.op === 'fd-chmod' && vfs.orphan && file?.metadataRef && file.clockOwner) {
         const inode = file.clockOwner,
           g = this.guarded();
@@ -3842,6 +3842,11 @@ export class WasmProcess {
     if (!this.options.nodes) this.options.openFiles?.delete(this.nodes);
     await this.options.http?.closeAll();
   }
+}
+
+function heldReadOnly(vfs: { path: string; orphan?: true }, op: string): boolean {
+  if (!vfs.orphan && inSys(vfs.path)) return true;
+  return op === 'fd-chmod' && (vfs as { stat?: SyncFsBridgeStat }).stat?.readonly === true;
 }
 
 function pathReference(path: string, stat: SyncFsBridgeStat): OpenFile {
