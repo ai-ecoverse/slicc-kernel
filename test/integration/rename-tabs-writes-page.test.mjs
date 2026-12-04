@@ -15,6 +15,7 @@ import {
   wholeAs,
 } from './rename-tabs.mjs';
 
+import { killed, listen, probeCount, probed, probeWorker } from './survivor-probes.mjs';
 import { survivorView } from './survivor-view.mjs';
 
 const chrome = await launch();
@@ -101,10 +102,15 @@ test("a peer tab's writes through an open descriptor are never lost silently whi
 test('a kernel killed in the middle of a directory rename leaves every file exactly once, for the surviving tab, a tab that boots meanwhile and after a reboot (#1140)', {
   timeout: 1_500_000,
 }, async (t) => {
-  const { page } = await booted(chrome, t, { users: 'enforce' });
-  await installPackage(page, 'wasm-coreutils');
   const dir = '/root/rk';
-  const other = await peerTab(page, { name: 'k' });
+  const key = crypto.randomUUID();
+  const { page } = await booted(chrome, t, {
+    users: 'enforce',
+    worker: probeWorker('survivor', key, dir),
+  });
+  await listen(page, key);
+  await installPackage(page, 'wasm-coreutils');
+  const other = await peerTab(page, { name: 'k', worker: probeWorker('mover', key, dir) });
   const third = await page.tab();
   await third.goto('/');
   await third.until(() => typeof window.boot === 'function');
@@ -115,26 +121,36 @@ test('a kernel killed in the middle of a directory rename leaves every file exac
   const full = performance.now() - began;
   console.log(`a whole rename of ${BIG} files takes ${Math.round(full)} ms`);
   for (let round = 0; round < KILLS; round++) {
+    const from = await probeCount(page);
     assert.deepEqual(await sh(page, tree(dir, BIG)), ok('made\n'));
     const before = (await sh(page, marked)).stdout;
     await other.evaluate((d) => {
       window.mv = window.k.run(['mv', `${d}/a`, `${d}/b`], { cwd: '/' }).catch(() => null);
     }, dir);
     await sleep(Math.round(((round + 0.5) / KILLS) * full));
-    await other.evaluate(() => window.k.terminate());
-    const booting = kernelIn(third, { name: `k${round}` });
+    const at = await killed(other);
+    const booting = kernelIn(third, { name: `k${round}`, worker: probeWorker('peer', key, dir) });
     const survivor = await sh(page, whole(dir));
     if (!wholeAs(BIG)(survivor.stdout)) {
       const physical = await survivorView(page, dir, BIG).catch((e) => ({
         inspectionError: e.message,
       }));
-      assert.fail('survivor, round ' + round + ': ' + JSON.stringify({ survivor, physical }));
+      const probes = await probed(page, from, {
+        dir,
+        at,
+        name: `round-${round}`,
+        wait: 2000,
+        lines: 160,
+      }).catch((e) => ({ probeError: e.message }));
+      assert.fail(
+        'survivor, round ' + round + ': ' + JSON.stringify({ survivor, physical, probes })
+      );
     }
     await booting;
     const meanwhile = await sh(third, whole(dir), `k${round}`);
     assert.ok(wholeAs(BIG)(meanwhile.stdout), `third tab, round ${round}: ${meanwhile.stdout}`);
     await third.evaluate((n) => window[n].terminate(), `k${round}`);
-    await kernelIn(other, { name: 'k' });
+    await kernelIn(other, { name: 'k', worker: probeWorker('mover', key, dir) });
     const rebooted = await sh(other, whole(dir), 'k');
     assert.ok(wholeAs(BIG)(rebooted.stdout), `after a reboot, round ${round}: ${rebooted.stdout}`);
     const name = rebooted.stdout.trim()[0];
@@ -143,5 +159,12 @@ test('a kernel killed in the middle of a directory rename leaves every file exac
       ok(before),
       `round ${round}`
     );
+    const seen = await probed(page, from, {
+      dir,
+      at,
+      name: `round-${round}`,
+      roles: ['survivor', 'peer'],
+    }).catch((e) => ({ probeError: e.message }));
+    t.diagnostic(`round ${round}: ${JSON.stringify(seen)}`);
   }
 });
