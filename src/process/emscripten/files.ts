@@ -476,7 +476,10 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
     if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
     return fd;
   }
-  if (flags & O_PATH) return heldPathOnly(ctx, alias, flags) ?? openPathOnly(ctx, target, flags);
+  if (flags & O_PATH) {
+    const named = alias === undefined || path.startsWith('/dev/') ? target : `/dev/fd/${alias}`;
+    return heldPathOnly(ctx, alias, flags) ?? openPathOnly(ctx, named, flags);
+  }
   const umask = ctx.host.umask();
   const created = flags & O_CREAT ? mode & 0o7777 & ~umask : undefined;
   const nofollow = (flags & O_NOFOLLOW) !== 0;
