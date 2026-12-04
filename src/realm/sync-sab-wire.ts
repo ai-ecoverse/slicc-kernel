@@ -138,6 +138,7 @@ export function encodeSabResult(result: SyncFsResult): SabEncodedResult {
           message: result.message,
           ...(result.direct ? { direct: true } : {}),
           ...(result.dev !== undefined ? { dev: result.dev } : {}),
+          ...(result.tree ? { tree: true } : {}),
           ...(result.detail ? { detail: result.detail } : {}),
         })
       ),
@@ -173,6 +174,7 @@ export function decodeSabResult(status: number, payload: Uint8Array): SyncFsResu
           message?: unknown;
           direct?: unknown;
           dev?: unknown;
+          tree?: unknown;
           detail?: unknown;
         };
         const errno =
@@ -186,6 +188,7 @@ export function decodeSabResult(status: number, payload: Uint8Array): SyncFsResu
           message,
           ...(parsed.direct === true ? { direct: true as const } : {}),
           ...(typeof parsed.dev === 'string' ? { dev: parsed.dev } : {}),
+          ...(parsed.tree === true ? { tree: true as const } : {}),
           ...(parsed.detail === 'transport' ||
           parsed.detail === 'placeholder' ||
           parsed.detail === 'forbidden-header'

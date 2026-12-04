@@ -24,7 +24,7 @@ import {
   writable,
 } from '../fs/dac.ts';
 import { detachedError } from '../fs/detached-inode.ts';
-import { devCreation, devRemoval } from '../fs/dev-removal.ts';
+import { devCreation, devRemoval, inSys } from '../fs/dev-removal.ts';
 import { chownAs, ownerOf } from '../fs/owners.ts';
 import { checkPathAccess } from '../fs/path-access.ts';
 import { physicalPathAsync } from '../fs/physical-path.ts';
@@ -1275,41 +1275,58 @@ const DEV_PROBES: ReadonlySet<string> = new Set([
   'utimes',
 ]);
 
+const TREE_PROBES: ReadonlySet<string> = new Set([
+  'stat',
+  'lstat',
+  'read',
+  'exists',
+  'readdir',
+  'readlink',
+]);
+
+function inTree(path: string): boolean {
+  return path === '/proc' || path.startsWith('/proc/') || inSys(path);
+}
+
 async function devsOf(
   entry: SyncFsTokenEntry,
   req: SyncFsRequest,
   result: SyncFsResult
 ): Promise<SyncFsResult> {
-  if (req.devs !== true || !DEV_PROBES.has(req.op)) return result;
+  const devs = req.devs === true && DEV_PROBES.has(req.op);
+  const trees = req.trees === true && TREE_PROBES.has(req.op);
+  if (!devs && !trees) return result;
   const absent = result.ok
     ? result.kind === 'json' && result.json === false
     : result.errno === 'ENOENT';
   if (!absent) return result;
-  const dev = await devTarget(entry, req, entry.fs.resolvePath(entry.cwd, req.path));
-  if (dev === undefined) return result;
-  return result.ok ? json({ dev }) : { ...result, dev };
+  const path = entry.fs.resolvePath(entry.cwd, req.path);
+  const resolved = await missTarget(entry, req, path);
+  if (resolved === path) return result;
+  if (devs && (resolved === '/dev' || resolved.startsWith('/dev/')))
+    return result.ok ? json({ dev: resolved }) : { ...result, dev: resolved };
+  if (trees && inTree(resolved))
+    return result.ok ? json({ tree: true }) : { ...result, tree: true };
+  return result;
 }
 
-async function devTarget(
+async function missTarget(
   entry: SyncFsTokenEntry,
   req: SyncFsRequest,
   path: string
-): Promise<string | undefined> {
+): Promise<string> {
   const look = async (op: 'lstat' | 'readlink', at: string) => {
     const r = await dispatchPath(entry, { token: req.token, op, path: at });
     if (!r.ok) throw new Error(r.errno);
     return (r as { json?: unknown }).json;
   };
-  const resolved = await physicalPathAsync(
+  return physicalPathAsync(
     {
       lstat: async (p) => (await look('lstat', p)) as { isSymbolicLink?: boolean },
       readlink: async (p) => String(await look('readlink', p)),
     },
     path
   );
-  return resolved !== path && (resolved === '/dev' || resolved.startsWith('/dev/'))
-    ? resolved
-    : undefined;
 }
 
 async function created(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<SyncFsResult> {

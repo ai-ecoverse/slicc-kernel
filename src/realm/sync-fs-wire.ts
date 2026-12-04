@@ -123,6 +123,7 @@ export interface SyncFsRequest {
   forOpen?: true;
   opening?: boolean;
   devs?: true;
+  trees?: true;
 }
 
 export type SyncFsResult =
@@ -135,6 +136,7 @@ export type SyncFsResult =
       message: string;
       direct?: true;
       dev?: string;
+      tree?: true;
       detail?: 'transport' | 'placeholder' | 'forbidden-header';
     };
 
