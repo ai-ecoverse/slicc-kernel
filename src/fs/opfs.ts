@@ -370,6 +370,14 @@ interface DirRename {
   done: Promise<void>;
 }
 
+class ListingAfter {
+  readonly done: Promise<void>;
+
+  constructor(move: DirRename) {
+    this.done = move.done;
+  }
+}
+
 function crosses(move: DirRename, at: string): boolean {
   return (
     within(at, move.from) ||
@@ -1388,6 +1396,7 @@ export class OpfsFs implements KernelFs {
         }
         this.crossing(path, current);
         await this.privateRedirect?.(previous, current);
+        this.checkListingTarget(current);
       }
     }
     throw fsError('ELOOP', path);
@@ -4101,22 +4110,29 @@ export class OpfsFs implements KernelFs {
     inner: (...args: unknown[]) => Promise<unknown>,
     args: unknown[]
   ): Promise<unknown> {
-    let forms = await this.settledRename(args[0]);
-    if (forms.length === 0) return this.listed(this, name, inner, args);
-    while (forms.some((at) => this.busyAt(at))) forms = await this.settledRename(args[0]);
-    const { promise, resolve } = Promise.withResolvers<void>();
-    const listing = { forms, done: promise };
-    this.listings.add(listing);
-    try {
-      return await this.listed(
-        view(this, { olderRenames: new Set(this.renamingDirs) }),
-        name,
-        inner,
-        args
-      );
-    } finally {
-      this.listings.delete(listing);
-      resolve();
+    for (;;) {
+      const forms = await this.settledRename(args[0]);
+      if (forms.length === 0) return this.listed(this, name, inner, args);
+      if (forms.some((at) => this.busyAt(at))) continue;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      const listing = { forms, done: promise };
+      this.listings.add(listing);
+      let after: ListingAfter;
+      try {
+        return await this.listed(
+          view(this, { olderRenames: new Set(this.renamingDirs) }),
+          name,
+          inner,
+          args
+        );
+      } catch (err) {
+        if (!(err instanceof ListingAfter)) throw err;
+        after = err;
+      } finally {
+        this.listings.delete(listing);
+        resolve();
+      }
+      await after.done;
     }
   }
 
@@ -4195,8 +4211,15 @@ export class OpfsFs implements KernelFs {
     this.committed(target);
   }
 
+  private checkListingTarget(at: string): undefined {
+    if (!this.olderRenames) return;
+    for (const move of this.olderRenames)
+      if (this.renamingDirs.has(move) && crosses(move, at)) throw new ListingAfter(move);
+  }
+
   private renameAt(at: string): { done: Promise<void> } | undefined {
-    for (const m of this.olderRenames ?? this.renamingDirs) if (crosses(m, at)) return m;
+    if (this.olderRenames) return this.checkListingTarget(at);
+    for (const m of this.renamingDirs) if (crosses(m, at)) return m;
     return undefined;
   }
 
@@ -4653,6 +4676,7 @@ for (const [names, op] of [
           return await this.peerOp(name, args, inner);
         return await this.alonePlain(name, inner, args);
       } catch (err) {
+        if (err instanceof ListingAfter) throw err;
         throw translate(err, String(args[0]), op, false);
       }
     };

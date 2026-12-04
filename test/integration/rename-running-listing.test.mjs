@@ -40,7 +40,7 @@ async function tree(t, { peer = false, links = [] } = {}) {
   t.mock.method(file, 'move', async function (...args) {
     const moved = await move.apply(this, args);
     if (++state.moves === FILES / 2) {
-      state.half?.();
+      await state.half?.();
       await Promise.race([state.reader, ticks(50)]);
     }
     return moved;
@@ -157,6 +157,61 @@ test('a readdir that arrives while a copy rename moves waits and sees the moved 
   await fs.rename('/st/big', '/st/old');
   const [big, old, st] = await late;
   assert.deepEqual({ big, old, st }, moved);
+});
+
+function firstListingExit(t, fs, path, withPeer) {
+  const exited = Promise.withResolvers();
+  const lane = withPeer ? 'peerOp' : 'alonePlain';
+  const run = fs[lane];
+  t.mock.method(fs, lane, function (...args) {
+    const pending = run.apply(this, args);
+    const [name] = args;
+    return args[withPeer ? 1 : 2][0] === path && (name === 'readdir' || name === 'readdirStat')
+      ? pending.finally(exited.resolve)
+      : pending;
+  });
+  return exited.promise;
+}
+
+for (const peer of [false, true])
+  test(`after a copy rename registers, a listing of a final '..' link releases admission and finishes after the move (${peer ? 'joined peer' : 'alone'}, #2482)`, {
+    timeout: 20_000,
+  }, async (t) => {
+    const { fs } = await tree(t, { peer, links: [['st/big/lib/..', '/up']] });
+    const registered = Promise.withResolvers(),
+      resume = Promise.withResolvers();
+    const drain = fs.writesDrained;
+    t.mock.method(fs, 'writesDrained', async function (path) {
+      await drain.call(this, path);
+      registered.resolve();
+      await resume.promise;
+    });
+    const exited = firstListingExit(t, fs, '/up', peer);
+    const rename = fs.rename('/st/big', '/st/old');
+    await registered.promise;
+    const listing = outcome(fs.readdir('/up'));
+    try {
+      await exited;
+      assert.deepEqual(await fs.readdir('/other'), ['x']);
+    } finally {
+      resume.resolve();
+    }
+    assert.deepEqual(await Promise.all([rename, listing]), [undefined, 'ENOENT']);
+    assert.deepEqual(await after(fs), moved);
+  });
+
+test('a final symlink to the receiving directory lists the whole destination after the move (#2482)', {
+  timeout: 20_000,
+}, async (t) => {
+  const { fs, state } = await tree(t, { links: [['st/old/lib', '/incoming']] });
+  const exited = firstListingExit(t, fs, '/incoming', false);
+  let listing;
+  state.half = () => {
+    listing = fs.readdirStat('/incoming').then((entries) => entries.map(([name]) => name));
+    return exited;
+  };
+  await fs.rename('/st/big', '/st/old');
+  assert.deepEqual(await listing, NAMES);
 });
 
 test('a readdir whose check passed just before a copy rename registered checks again and waits for the rename (#2466)', {
