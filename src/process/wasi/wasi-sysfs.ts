@@ -5,6 +5,8 @@ import {
   type SyncFsPosixBridge,
   syncError,
 } from '../../realm/sync-fs-wire.ts';
+import { physical } from './wasi-files.ts';
+import { directMiss } from './wasi-procfs.ts';
 
 const ONE = [
   'writeFile',
@@ -34,20 +36,70 @@ function listed(tree: SysTree, p: string): Array<[string, SyncFsBridgeStat | nul
   return out;
 }
 
+function linked(
+  fs: SyncFsPosixBridge,
+  nodes: () => readonly DeviceNodeInfo[],
+  p: string,
+  follow: boolean,
+  err: unknown
+): { tree: SysTree; at: string } {
+  if ((err as { code?: unknown } | null)?.code !== 'ENOENT' || directMiss(err, p)) throw err;
+  const tree = new SysTree(nodes);
+  let entered = false;
+  const { access } = fs;
+  const walk: Parameters<typeof physical>[0] = {
+    lstat: (q) => {
+      if (!inSys(q)) return fs.lstat(q);
+      entered = true;
+      return tree.stat(q, false);
+    },
+    readlink: (q, deep) => (inSys(q) ? tree.readlink(q) : fs.readlink(q, deep)),
+    access: (q, ...rest) => {
+      if (!inSys(q)) access?.call(fs, q, ...rest);
+    },
+    ...(fs.links && { links: true }),
+    ...(fs.owners && { owners: true }),
+  };
+  let at: string;
+  try {
+    at = physical(walk, p, true, 'eaccess', undefined, follow ? 'follow' : 'entry');
+  } catch (walked) {
+    throw entered ? walked : err;
+  }
+  if (!inSys(at)) throw err;
+  return { tree, at };
+}
+
 export function sysfsBridge<T extends SyncFsPosixBridge>(
   fs: T,
   nodes: () => readonly DeviceNodeInfo[]
 ): T {
   const tree = (): SysTree => new SysTree(nodes);
+  const viaLink = (p: string, follow: boolean, own: () => SyncFsBridgeStat): SyncFsBridgeStat => {
+    try {
+      return own();
+    } catch (err) {
+      const to = linked(fs, nodes, p, follow, err);
+      return { ...to.tree.stat(to.at, follow), escape: to.at };
+    }
+  };
   const over: Partial<SyncFsPosixBridge> = {
     ...(fs.unscoped && { unscoped: () => sysfsBridge(fs.unscoped!(), nodes) }),
     ...(fs.fromDirectory && {
       fromDirectory: (route, target) => sysfsBridge(fs.fromDirectory!(route, target), nodes),
     }),
     readFile: (p: string) => (inSys(p) ? tree().read(p) : fs.readFile(p)),
-    stat: (p: string) => (inSys(p) ? tree().stat(p) : fs.stat(p)),
-    lstat: (p: string) => (inSys(p) ? tree().stat(p, false) : fs.lstat(p)),
-    readlink: (p: string, follow) => (inSys(p) ? tree().readlink(p) : fs.readlink(p, follow)),
+    stat: (p: string) => (inSys(p) ? tree().stat(p) : viaLink(p, true, () => fs.stat(p))),
+    lstat: (p: string) => (inSys(p) ? tree().stat(p, false) : viaLink(p, false, () => fs.lstat(p))),
+    readlink: (p: string, follow) => {
+      if (inSys(p)) return tree().readlink(p);
+      try {
+        return fs.readlink(p, follow);
+      } catch (err) {
+        const to = linked(fs, nodes, p, false, err);
+        return to.tree.readlink(to.at);
+      }
+    },
     exists: (p: string) => (inSys(p) ? tree().exists(p) : fs.exists(p)),
     readdir: (p: string) => {
       if (inSys(p)) return tree().readdir(p);
