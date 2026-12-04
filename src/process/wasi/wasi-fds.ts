@@ -1,5 +1,5 @@
 import { renameWait } from '../../fs/changes.ts';
-import { detachedInode } from '../../fs/detached-inode.ts';
+import { type DetachedShown, detachedInode } from '../../fs/detached-inode.ts';
 import { heldDirectoryPath, inSys } from '../../fs/dev-removal.ts';
 import { MAX_LINKS } from '../../fs/limits.ts';
 import { linkedWatch } from '../../fs/ranged.ts';
@@ -592,12 +592,14 @@ export class WasiFds {
   private promoteBuffer(buffer: FileBuffer, group: Map<LocalFile, number[]>): void {
     const files = [...group];
     const orphan = buffer.isOrphan() || files.some(([f]) => (f.readHold ?? buffer.handle ?? 0) < 0);
+    const shown = orphan ? this.snapshotShown(buffer, files) : undefined;
     if (orphan)
       this.kernel.call({
         op: 'fd-detached-group',
         path: files[0]![0].path,
         orphan: detachedInode(buffer.bound),
         contents: buffer.contents(),
+        ...(shown && { shown }),
         descriptions: files.map(([f, slots]) => ({
           flags: localFlags(f),
           position: f.offset,
@@ -622,6 +624,19 @@ export class WasiFds {
       }
       this.drop(f);
     }
+  }
+
+  private snapshotShown(
+    buffer: FileBuffer,
+    files: [LocalFile, number[]][]
+  ): DetachedShown | undefined {
+    if (buffer.isOrphan()) return undefined;
+    for (const [f] of files) {
+      const handle = f.readHold ?? buffer.handle;
+      if (handle === undefined || this.fs.generatedSnapshot?.(handle) !== true) return undefined;
+    }
+    const nlink = buffer.bound?.nlink;
+    return nlink === undefined ? {} : { nlink };
   }
 
   snapshot(): WasiForkFd[] {

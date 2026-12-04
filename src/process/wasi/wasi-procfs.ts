@@ -809,6 +809,7 @@ export function procfsBridge<T extends SyncFsPosixBridge>(
       return via(p, snapshot, () => freshHold(fs, toProc, snapshot, { p, open, want, seen }));
     },
     kept: (handle: number) => snapshots.has(handle) || fs.kept?.(handle) === true,
+    generatedSnapshot: (handle: number) => snapshots.has(handle),
     physicalTop: tops,
     escape: (p: string) => (inProc(p) ? current(fs, tree, p, walk) : undefined),
     pinned: (handle: number) => {
