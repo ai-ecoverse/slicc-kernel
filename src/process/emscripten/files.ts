@@ -1100,7 +1100,11 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
   const table: WebAssembly.ModuleImports = {
     __syscall_chdir: negated((p: number) => {
       const raw = str(p);
-      if (!ctx.cwd.up(raw)) ctx.cwd.chdir(lookup(ctx, AT_FDCWD, raw));
+      if (ctx.cwd.up(raw)) return;
+      const path = lookup(ctx, AT_FDCWD, raw);
+      const held = heldAlias(ctx, path);
+      if (held) ctx.cwd.enter(...held);
+      else ctx.cwd.chdir(path);
     }),
     __syscall_fchdir: negated((fd: number) => ctx.cwd.fchdir(fd)),
     __syscall_getcwd: negated((buf: number, size: number) => {
@@ -1349,6 +1353,16 @@ function lookup(
   if (entry?.type === 'dir' && (entry.path === DEV_FD || procFdDir(ctx, entry.path)))
     return entry.path;
   return ctx.host.looked(path, raw, kind);
+}
+
+function heldAlias(
+  ctx: EmContext,
+  path: string
+): [number, Extract<WasiEntry, { type: 'dir' }>] | undefined {
+  const fd = fdAlias(ctx, path);
+  if (fd === undefined || !ctx.host.fds.find(fd)) return undefined;
+  const e = ctx.host.fds.get(fd);
+  return e.type === 'dir' && e.held && !e.detached ? [fd, e] : undefined;
 }
 
 function dotted(raw: string): '.' | '..' | undefined {
