@@ -114,7 +114,7 @@
      src/fs/opfs.ts OpfsFs.syncSourceReservation d5f850c4
      src/fs/opfs.ts OpfsFs.reservedOp 89ed1144
      src/fs/opfs.ts OpfsFs.intend 0c3503c7
-     src/fs/opfs.ts OpfsFs.finishRenames a4267fac
+     src/fs/opfs.ts OpfsFs.finishRenames 15b6ed10
      src/fs/opfs.ts OpfsFs.replayWithLock e745637b
      src/fs/opfs.ts OpfsFs.finishRename 67f74c21
      src/fs/opfs.ts OpfsFs.replayRecord cc79b787

@@ -29,17 +29,17 @@
 
    Code:
    src/fs/remote.ts RemoteWatch.peered 26ea5f8e
-   src/fs/remote.ts RemoteWatch.mourn 4c782597
+   src/fs/remote.ts RemoteWatch.mourn e9ca0065
    src/fs/opfs.ts OpfsFs.creationOp 820cd43a
    src/fs/opfs.ts OpfsFs.peerOp 9589d3ac
-   src/fs/opfs.ts OpfsFs.creationBlocked 58494b27
-   src/fs/opfs.ts OpfsFs.orphans b644419f
-   src/fs/opfs.ts OpfsFs.finishRenames a4267fac
+   src/fs/opfs.ts OpfsFs.creationBlocked 67d602c9
+   src/fs/opfs.ts OpfsFs.orphans 5b642d37
+   src/fs/opfs.ts OpfsFs.finishRenames 15b6ed10
    src/fs/opfs.ts OpfsFs.replayRecord cc79b787
    src/fs/opfs.ts OpfsFs.resolvedForms 157eef3c
-   src/fs/orphan-pass.ts OrphanPass.blocked b063dc55
-   src/fs/orphan-pass.ts OrphanPass.dispatch --------
-   src/fs/orphan-pass.ts OrphanPass.end --------
+   src/fs/orphan-pass.ts OrphanPass.blocked b3d51375
+   src/fs/orphan-pass.ts OrphanPass.dispatch a1cfb7bc
+   src/fs/orphan-pass.ts OrphanPass.end 64dce890
 *)
 CONSTANTS FixJoin, FixIndex, FixWait, FixPair, FixAlias, FixScope, FixQueued
 C == "crossing"
