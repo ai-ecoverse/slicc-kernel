@@ -6,7 +6,7 @@ import {
   syncError,
 } from '../../realm/sync-fs-wire.ts';
 import { physical } from './wasi-files.ts';
-import { directMiss, physicalDir } from './wasi-procfs.ts';
+import { directMiss, physicalTop } from './wasi-procfs.ts';
 
 type Last = 'follow' | 'entry' | 'create';
 
@@ -87,7 +87,9 @@ function linked(
 export function sysfsBridge<T extends SyncFsPosixBridge>(
   fs: T,
   nodes: () => readonly DeviceNodeInfo[],
-  shadowing: () => boolean = physicalDir(fs, '/sys')
+  shadowing: () => boolean = fs.physicalTop
+    ? () => fs.physicalTop?.('sys') === true
+    : physicalTop(fs, 'sys')
 ): T {
   const tree = (): SysTree => new SysTree(nodes);
   const shadowed = (p: string, last: Last): { tree: SysTree; at: string } | undefined => {

@@ -1198,3 +1198,145 @@ test(
     assert.deepEqual(seen[1], seen[0]);
   }
 );
+
+const QUIET_PY =
+  "import os\nfor _ in range(50):\n    os.stat('/tmp')\nopen('/etc/passwd').read()\n";
+const QUIET_SH = 'for i in 1 2 3; do test -e /tmp; done; read -r x </etc/passwd';
+
+function asked(t) {
+  const seen = [];
+  t.after(() => setTestSyscallHook(undefined));
+  setTestSyscallHook(({ op, pid, path, request }) => {
+    if (op === 'path-request') seen.push({ pid, path, request });
+  });
+  return seen;
+}
+
+for (const [name, options, argv] of [
+  ['WASIX', {}, ['python3', '-c', QUIET_PY]],
+  ['WASIX on the async host', { blocking: 'async' }, ['python3', '-c', QUIET_PY]],
+  ...MODES.map(([mode, o]) => [`Emscripten in ${mode} mode`, o, ['bash', '-c', QUIET_SH]]),
+]) {
+  test(`${name}: a program that never looks at /proc or /sys asks the kernel once whether the root file system has a physical /proc or /sys, in one request for both (#2500)`, {
+    ...TIMEOUT,
+    skip: options.blocking !== undefined && NO_JSPI,
+  }, async (t) => {
+    const { kernel } = await booted(t, ['wasm-bash', 'wasm-coreutils', 'wasix-python'], options);
+    const seen = asked(t);
+    const r = await kernel.run(argv, { cwd: '/' });
+    setTestSyscallHook(undefined);
+    assert.deepEqual(r, { status: 0, stdout: '', stderr: '' });
+    const pids = [...new Set(seen.map(({ pid }) => pid))];
+    assert.equal(pids.length, 1, JSON.stringify(pids));
+    const probes = seen.filter(
+      ({ path, request }) =>
+        request === 'tops' ||
+        (['stat', 'lstat', 'exists'].includes(request) && ['/proc', '/sys'].includes(path))
+    );
+    assert.deepEqual(probes, [{ pid: pids[0], path: '/', request: 'tops' }]);
+  });
+}
+
+const TOP_LINKS = [
+  ['/proc/version', 'pv'],
+  ['/sys/class/tty/ttyUSB3/dev', 'sd'],
+  ['/sys/class/tty/ttyUSB3/new', 'sn'],
+];
+
+const PY_TOPS = [
+  'import errno, os, sys',
+  'def changed(step):',
+  '    try:',
+  '        step()',
+  "        return 'ok'",
+  '    except OSError as e:',
+  '        return errno.errorcode[e.errno]',
+  'os.chdir(sys.argv[1])',
+  "print(oct(os.stat('pv').st_mode), open('sd').read().strip(), changed(lambda: os.chmod('pv', 0o644)), changed(lambda: os.close(os.open('sn', os.O_WRONLY | os.O_CREAT, 0o644))))",
+].join('\n');
+
+const SH_TOPS = [
+  'cd "$1"; read -r d <sd; echo "$(stat -L -c %a pv) $d"',
+  'chmod 644 pv; : >sn',
+].join('\n');
+
+const SHAPES = [
+  ['no physical /proc or /sys', async () => {}, 'ENOENT'],
+  [
+    'a physical /proc and /sys that are directories',
+    async (kernel) => {
+      await kernel.writeFile('/proc/version', 'PHYSICAL\n');
+      await kernel.writeFile('/sys/class/tty/ttyUSB3/dev', 'physical\n');
+    },
+    'EROFS',
+  ],
+  [
+    'a physical /proc and /sys that are regular files',
+    async (kernel) => {
+      await kernel.writeFile('/proc', 'PHYSICAL\n');
+      await kernel.writeFile('/sys', 'physical\n');
+    },
+    'EROFS',
+  ],
+];
+
+const SHOWN = {
+  ENOENT: 'No such file or directory',
+  EROFS: 'Read-only file system',
+};
+
+for (const [name, options] of [
+  ['WASIX', {}],
+  ['WASIX on the async host', { blocking: 'async' }],
+  ...MODES,
+]) {
+  const python = !name.startsWith('WASIX') ? false : true;
+  const route = python ? name : `Emscripten in ${name} mode`;
+  test(`${route}: through a link, the generated /proc and /sys answer whatever the root file system has at those names, and a change through a link is EROFS once the root has the name, as a directory or a file, also when the caller may search / but not list it (#2500)`, {
+    ...TIMEOUT,
+    skip: options.blocking !== undefined && NO_JSPI,
+  }, async (t) => {
+    for (const [shape, make, refused] of SHAPES) {
+      const { kernel } = await booted(t, ['wasm-bash', 'wasm-coreutils', 'wasix-python'], options);
+      await kernel.devices.add(BARE);
+      await kernel.users.add({ name: 'cone' });
+      await make(kernel);
+      await kernel.chmod('/', 0o711);
+      for (const [user, at] of [
+        ['cone', '/home/cone/t'],
+        [undefined, '/root/t'],
+      ]) {
+        const as = (argv) => kernel.run(argv, { cwd: '/', ...(user && { user }) });
+        const links = `import os; os.mkdir('${at}'); [os.symlink(a, '${at}/' + b) for a, b in ${JSON.stringify(TOP_LINKS)}]`;
+        assert.equal((await as(['python3', '-c', links])).status, 0, `${shape} ${at}`);
+        const listed = await as([
+          'python3',
+          '-c',
+          "import errno, os\ntry:\n    os.listdir('/')\nexcept OSError as e:\n    print(e.errno == errno.EACCES)",
+        ]);
+        assert.equal(listed.stdout, user ? 'True\n' : '', `${shape} ${at}`);
+        if (python) {
+          const py = await as(['python3', '-c', PY_TOPS, at]);
+          assert.deepEqual(
+            [py.stdout, py.stderr],
+            [`0o100444 188:3 ${refused} ${refused}\n`, ''],
+            `${shape} ${at}`
+          );
+        } else {
+          const sh = await as(['bash', '-c', SH_TOPS, 'bash', at]);
+          assert.deepEqual(
+            [sh.stdout, sh.stderr],
+            [
+              '444 188:3\n',
+              `chmod: changing permissions of 'pv': Read-only file system\nbash: line 2: sn: ${SHOWN[refused]}\n`,
+            ],
+            `${shape} ${at}`
+          );
+        }
+      }
+      for (const path of ['/sys/class/tty/ttyUSB3/new']) {
+        await assert.rejects(kernel.readFile(path), undefined, `${shape} ${path}`);
+      }
+    }
+  });
+}
