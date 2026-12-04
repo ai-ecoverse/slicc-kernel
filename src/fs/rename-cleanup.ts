@@ -108,13 +108,17 @@ export async function removeLegacyEntry(
   owns: () => Promise<boolean>,
   signal?: AbortSignal
 ): Promise<void> {
-  let checked: Handle;
+  let checked: FileSystemDirectoryHandle;
   try {
     checked = await parent.getDirectoryHandle(name);
   } catch (err) {
-    if (expected === undefined || (err as { name?: string }).name !== 'TypeMismatchError')
+    if (
+      expected === undefined ||
+      (err as { name?: string }).name !== 'TypeMismatchError' ||
+      (await cleanupId(await parent.getFileHandle(name))) === expected
+    )
       throw err;
-    checked = await parent.getFileHandle(name);
+    return;
   }
   const id = await cleanupId(checked);
   if (expected !== undefined && id !== expected) return;
