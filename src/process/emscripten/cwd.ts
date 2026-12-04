@@ -5,7 +5,7 @@ import type { WasmSyscall } from '../../kernel/process.ts';
 import type { HeldCwdInit } from '../../kernel/protocol.ts';
 import { departedPath, parentStep } from '../../realm/emscripten-held-cwd.ts';
 import { DEPARTED_PARENT } from '../../realm/sync-fs-wire.ts';
-import type { SearchKind } from '../wasi/wasi-files.ts';
+import type { SearchKind, WasiEntry } from '../wasi/wasi-files.ts';
 import type { WasiHost } from '../wasi/wasi-host.ts';
 import { EM, EmError } from './errno.ts';
 
@@ -96,7 +96,10 @@ export class EmCwd {
   }
 
   fchdir(fd: number): void {
-    const e = this.host.fds.dir(fd);
+    this.enter(fd, this.host.fds.dir(fd));
+  }
+
+  enter(fd: number, e: Extract<WasiEntry, { type: 'dir' }>): void {
     if (!e.held) {
       this.chdir(e.path);
       return;
