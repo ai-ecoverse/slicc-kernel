@@ -16,6 +16,7 @@ control.onmessage = ({ data }) => {
   if (data.release) for (const go of state.held.splice(0)) go();
   if (data.thaw) {
     state.freeze = false;
+    state.freezeAsk = undefined;
     for (const go of state.frozen.splice(0)) go();
   }
   if (data.queries) {
@@ -78,11 +79,15 @@ Object.defineProperty(BroadcastChannel.prototype, 'onmessage', {
   set(listener) {
     handler.set.call(this, (event) => {
       if (
-        state.freeze &&
-        this.name !== 'pause-control' &&
-        (!state.freezeOnly || this.name.endsWith(state.freezeOnly))
+        (state.freezeAsk !== undefined && event.data?.ask?.op === state.freezeAsk) ||
+        (state.freeze &&
+          this.name !== 'pause-control' &&
+          (!state.freezeOnly || this.name.endsWith(state.freezeOnly)))
       ) {
         state.frozen.push(() => listener.call(this, event));
+        if (event.data?.ask?.op === state.freezeAsk) {
+          control.postMessage({ id, frozenAsk: state.freezeAsk });
+        }
         if (event.data?.keeping !== undefined) {
           state.keepings = (state.keepings ?? 0) + 1;
           control.postMessage({ id, keepings: state.keepings });
