@@ -3,6 +3,7 @@ import type { Datagram, InetAddr, KernelDgram } from './dgram.ts';
 import { type KernelErrno, KernelError, type KernelFile, type PollState } from './fd-table.ts';
 import { type Destination, Routes } from './net/routes.ts';
 import { SwitchConn } from './net/switch-conn.ts';
+import { TLS_HANDSHAKES_MAX } from './net/tls-admission.ts';
 import { TlsDeadline } from './net/tls-deadline.ts';
 import type { TlsClientSupport } from './net/tls-uplink.ts';
 import type { NetworkUplink, UplinkConn } from './net/uplink.ts';
@@ -140,6 +141,9 @@ export class KernelSocket implements KernelFile {
   private writeShut = false;
   private readonly queue: KernelSocket[] = [];
   private backlog = 0;
+  declare private handshakes?: number;
+  declare private admittedBy?: KernelSocket;
+  declare private unwatchAdmission?: () => void;
   get listenBacklog(): number {
     return this.backlog;
   }
@@ -251,7 +255,7 @@ export class KernelSocket implements KernelFile {
   poll(): PollState {
     if (this.tlsFrom) return { readable: true, writable: true, hangup: false, error: true };
     if (this.state === 'listening') {
-      return { readable: this.queue.length > 0, writable: false, hangup: false };
+      return { readable: this.acceptReady, writable: false, hangup: false };
     }
     if (this.state === 'connecting') return { readable: false, writable: false, hangup: false };
     if (this.failed) return { readable: true, writable: true, hangup: true };
@@ -298,7 +302,7 @@ export class KernelSocket implements KernelFile {
       this.listen(backlog, cred);
       this.serving = policy;
     } catch (err) {
-      if (this.state === 'preparing') this.state = 'open';
+      if (this.state === 'preparing') this.close();
       policy?.release();
       throw err;
     }
@@ -310,18 +314,49 @@ export class KernelSocket implements KernelFile {
       if (this.domain === 'unix') throw new KernelError('EINVAL');
       this.bind({ family: 'inet', host: '0.0.0.0', port: 0 });
     }
+    const previous = this.backlog;
     this.backlog = Math.min(Math.max(backlog, 1), SOMAXCONN);
+    if (this.serving && this.backlog > previous) this.changes.wake();
     this.state = 'listening';
     this.listenerCred ??= cred;
   }
+  private get acceptReady(): boolean {
+    return (
+      this.queue.length > 0 &&
+      (!this.serving || (this.handshakes ?? 0) < Math.min(this.backlog, TLS_HANDSHAKES_MAX))
+    );
+  }
+
+  trackAdmission(subscribe: (removed: () => void) => () => void): void {
+    if (this.admittedBy) this.unwatchAdmission = subscribe(() => this.close());
+  }
+
+  private releaseAdmission(): void {
+    const listener = this.admittedBy;
+    if (!listener) return;
+    this.admittedBy = undefined;
+    this.unwatchAdmission?.();
+    this.unwatchAdmission = undefined;
+    listener.handshakes = (listener.handshakes as number) - 1;
+    listener.changes.wake();
+  }
+
+  deliver(listener: KernelSocket): boolean {
+    if (this.admittedBy !== listener || this.tlsFrom) return false;
+    this.releaseAdmission();
+    return true;
+  }
+
   async accept(signal?: AbortSignal, nonblock = false, secures = false): Promise<KernelSocket> {
     for (;;) {
       if (this.state !== 'listening') throw new KernelError('EINVAL');
       if (Boolean(this.serving) !== secures)
         throw new KernelError('EOPNOTSUPP', 'accept must match the TLS mode of the listener');
-      const next = this.queue.shift();
+      const next = this.acceptReady ? this.queue.shift() : undefined;
       if (next) {
         if (this.serving) {
+          this.handshakes = (this.handshakes ?? 0) + 1;
+          next.admittedBy = this;
           next.tlsFrom = this.serving;
           next.tlsDeadline = new TlsDeadline(this.serving.timeoutMs, () => next.close());
         }
@@ -656,6 +691,7 @@ export class KernelSocket implements KernelFile {
     const was = this.state;
     if (this.abortive && was === 'connected') this.abort();
     this.state = 'closed';
+    this.releaseAdmission();
     this.tlsDeadline?.close();
     this.tlsDeadline = undefined;
     this.dialing?.abort(new KernelError('ECONNABORTED'));

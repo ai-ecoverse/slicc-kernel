@@ -31,13 +31,13 @@ export class FifoTable {
     return this.fifos.size;
   }
 
-  async open(
+  bind(
     path: string,
     st: FsStat,
     access: OpenAccess,
     nonblock: boolean,
     signal: AbortSignal
-  ): Promise<OpenFile> {
+  ): () => Promise<OpenFile> {
     const key = `${st.dev ?? 0}:${st.ino}`;
     const fifo = this.entry(key, path, st);
     if (access === 'write' && nonblock && fifo.readers === 0) {
@@ -50,22 +50,24 @@ export class FifoTable {
     if (reads) this.count(fifo, 'readers', 1);
     if (writes) this.count(fifo, 'writers', 1);
     this.notify(fifo);
-    try {
-      if (!nonblock && access === 'read') {
-        while (fifo.writers === 0 && fifo.writeOpens === seen.writeOpens) {
-          await this.changed(fifo, signal);
+    return async () => {
+      try {
+        if (!nonblock && access === 'read') {
+          while (fifo.writers === 0 && fifo.writeOpens === seen.writeOpens) {
+            await this.changed(fifo, signal);
+          }
         }
-      }
-      if (!nonblock && access === 'write') {
-        while (fifo.readers === 0 && fifo.readOpens === seen.readOpens) {
-          await this.changed(fifo, signal);
+        if (!nonblock && access === 'write') {
+          while (fifo.readers === 0 && fifo.readOpens === seen.readOpens) {
+            await this.changed(fifo, signal);
+          }
         }
+      } catch (e) {
+        this.release(key, fifo, reads, writes);
+        throw errno(e);
       }
-    } catch (e) {
-      this.release(key, fifo, reads, writes);
-      throw errno(e);
-    }
-    return this.end(key, path, fifo, reads, writes);
+      return this.end(key, path, fifo, reads, writes);
+    };
   }
 
   private entry(key: string, path: string, st: FsStat): Fifo {
