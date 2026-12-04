@@ -217,6 +217,7 @@ interface FdRef {
         size: number;
         orphan?: true;
         times?: Pick<SyncFsBridgeStat, 'atimeMs' | 'mtimeMs' | 'ctimeMs'>;
+        stat?: SyncFsBridgeStat;
       }
     | undefined;
 }
@@ -2144,6 +2145,7 @@ export class WasiHost {
     if (e.type === 'file') return this.localFilestat(e.file);
     if (vfs?.times)
       return filestatOf(vfs.path ?? '', {
+        ...vfs.stat,
         ...vfs.times,
         isDirectory: false,
         isFile: true,
