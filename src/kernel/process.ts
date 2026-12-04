@@ -2301,10 +2301,12 @@ export class WasmProcess {
     if (req.flags & WRITE_ACCESS || req.create || req.truncate || req.exclusive) {
       throw new KernelError('EROFS');
     }
-    const snapshot = (tree: SysTree | ProcTree) =>
-      req.flags & O_PATH
-        ? pathReference(path, tree.stat(path, !req.nofollow))
-        : memoryFile(tree.read(path), path, req.position);
+    const snapshot = (tree: SysTree | ProcTree) => {
+      if (req.flags & O_PATH) return pathReference(path, tree.stat(path, !req.nofollow));
+      const data = tree.read(path);
+      const st = { ...tree.stat(path), size: data.length };
+      return memoryFile(data, path, req.position, false, new InodeTimes(st.mtimeMs), st);
+    };
     if (inSys(path)) {
       const sys = new SysTree(() => this.options.devices?.list() ?? [], this.options.boot);
       if (req.flags & O_PATH) return snapshot(sys);
