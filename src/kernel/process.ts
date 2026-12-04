@@ -99,7 +99,12 @@ import { HTTP_OPS, type HttpHandles, type HttpSyscall } from './net/http-syscall
 import { NO_TRANSPORT } from './net/network.ts';
 import { Resolver } from './net/resolver.ts';
 import { Routes } from './net/routes.ts';
-import { changesDirectory, type DirectoryChange, OpenDirectory } from './open-directory.ts';
+import {
+  changesDirectory,
+  type DirectoryChange,
+  directories,
+  OpenDirectory,
+} from './open-directory.ts';
 import {
   type BinfmtLine,
   type MountLine,
@@ -686,8 +691,6 @@ function clipboardLine(text: string): string {
 let nextOpenKey = 1;
 
 const fileKeys = new WeakMap<object, string>();
-
-const directories = new WeakMap<OpenFile, OpenDirectory>();
 
 function identityKey(st: { ino?: number; dev?: number }, path: string): string {
   return st.ino === undefined ? path : `${st.dev ?? 0}:${st.ino}`;

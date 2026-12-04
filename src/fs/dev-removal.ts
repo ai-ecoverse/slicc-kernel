@@ -13,6 +13,12 @@ export function inSys(path: string): boolean {
   return path === '/sys' || path.startsWith('/sys/');
 }
 
+export type FixedDirectory = '/' | '/dev' | '/proc' | '/sys';
+
+export function fixedDirectoryPath(path: unknown): path is FixedDirectory {
+  return path === '/' || path === '/dev' || path === '/proc' || path === '/sys';
+}
+
 export function heldDirectoryPath(path: string): boolean {
   return !inDevTree(path) && !inSys(path) && path !== '/proc' && !path.startsWith('/proc/');
 }
