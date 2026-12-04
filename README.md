@@ -1915,6 +1915,10 @@ it, and use a `SYMMETRY` only where nothing in the model tells its members apart
   Bigger bounds are for `npx everystate -workers auto` by hand.
 - **`FooBroken*.cfg`**, at least one: the model with a guard of the code taken away (a constant
   that switches it off), which must break a promise. A model that never failed proves nothing.
+- **Its name in `REQUIRED`** in `test/integration/models.test.mjs`. The test finds every model in
+  `docs/models/` and checks it whether it is listed or not, but it fails when a listed one is gone,
+  so a model can't drop out with all its checks unnoticed. A retired or renamed model changes that
+  list in the same pull request.
 
 #### How to write one
 
@@ -1996,6 +2000,7 @@ The first runs of the model found two traces the code can't take, and the model 
 `.github/workflows/ci.yml` is the whole CI and release: one caller of [slicc-shared-web's pipeline](https://github.com/ai-ecoverse/slicc-shared-web#pipeline), pinned to the release of the `@ai-ecoverse/slicc-shared-web` devDependency, so the workflow and the harness the tests use move together. `test/integration/workflows.test.mjs` holds it to that.
 
 - **Pull requests and the merge queue:** `npm run lint` (Biome, TypeScript and the shared rules), then the integration tests (`npm test`) split by their timings across 8 shards on the pool, and on a pull request the Claude and Codex reviews, with the kernel's prompt in `review-prompt`. `ci / integration` and `ci / review` are the checks `main`'s merge queue requires. Renovate's pull requests get no review: their integration tests hold them.
+- **The test model:** the pipeline's `test-model` stays at its default, `build`, which skips no test. `strict-tests` lists the pipeline's default `**/*guard*.test.*` and `**/*security*.test.*`, since setting it replaces them, and adds `test/integration/models.test.mjs`, whose checks depend on `docs/models/` and on the code the models fingerprint rather than on its own file. That list proves nothing about a pipeline release that selects or prunes. Before `test-model` becomes `select` or `prune`, check that the pinned pipeline runs every strict file in both modes, also on a pull request that changes only a specification or fingerprinted code. Until then neither mode is on.
 - **Releases:** every push to `main` runs semantic-release on a GitHub-hosted runner, which tags the commit, creates the GitHub release and publishes to npm through trusted publishing, with provenance from `.github/workflows/ci.yml` on `refs/heads/main`. There is no release workflow, no manual release and no certification after the merge: what reaches `main` went through the merge queue's `ci / integration` and the pull request's `ci / review`, so bios and homescoop can pin any release by its provenance. `fledgling.workflow` in `package.json` names `ci.yml`, and `npm run trust` registers it with npm.
 - **The packed tarball:** `packed-kernel.test.mjs` packs the package, installs the tarball on its own and runs homescoop's bash and coreutils through its Node entry, so a release that ships without a file its entries load fails CI, and `types-package.test.mjs` type-checks a consumer of its declarations.
 
