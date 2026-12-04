@@ -216,7 +216,7 @@ class MemoryFile {
     valid(name);
     const old = parent.children.get(name);
     if (old?.kind === 'directory') fail('InvalidModificationError');
-    if (old && old !== this && parent.budget) old.remove();
+    if (old && old !== this) old.remove();
     this.parent.children.delete(this.name);
     this.name = name;
     this.parent = parent;
@@ -382,7 +382,7 @@ class MemoryDirectory {
       fail('InvalidModificationError');
     }
     this.children.delete(name);
-    if (found.kind === 'directory' || this.budget) found.remove();
+    found.remove();
   }
 
   async resolve(handle: Handle): Promise<string[] | null> {
@@ -396,8 +396,7 @@ class MemoryDirectory {
 
   remove(): void {
     this.removed = true;
-    for (const child of this.children.values())
-      if (child.kind === 'directory' || this.budget) child.remove();
+    for (const child of this.children.values()) child.remove();
     if (this.budget) {
       this.children.clear();
       if (this.parent) this.budget.entry(-1);

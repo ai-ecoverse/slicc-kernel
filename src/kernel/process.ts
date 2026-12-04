@@ -92,6 +92,7 @@ import {
   type TrackDirectory,
 } from './held-cwd.ts';
 import { AsyncOps, HOST_OPS, type HostSyscall, hostSyscall, type LockTarget } from './host-ops.ts';
+import { InodeTimes } from './inode-times.ts';
 import type { JobTable, TerminalClaim } from './jobs.ts';
 import type { KernelLocks } from './lock-service.ts';
 import type { LockKind } from './locks.ts';
@@ -893,6 +894,7 @@ export class WasmProcess {
   private readonly gone = new AbortController();
 
   private dying = false;
+  private setupChildren?: Set<WasmProcess>;
 
   umask = DEFAULT_UMASK;
 
@@ -1116,6 +1118,7 @@ export class WasmProcess {
   }
 
   spawnFrame(attrs: SpawnAttributes, cwd: string): SpawnFrame {
+    if (this.dying) throw new KernelError('EINTR');
     const group = childGroup(this.options.jobs, this.pid, attrs);
     if (typeof group === 'string') throw new SpawnError(group === 'ESRCH' ? 'EPERM' : group);
     const caller = this.cred;
@@ -1148,6 +1151,7 @@ export class WasmProcess {
       async (dir) => child.searchParent(await dir.stat())
     );
     child.setupCwd = state;
+    (this.setupChildren ??= new Set()).add(child);
     const directory = async (next?: SpawnDirectory, live?: boolean) => {
       if (next) {
         const dir = next.fd === undefined ? undefined : directories.get(child.fds.get(next.fd));
@@ -1174,6 +1178,7 @@ export class WasmProcess {
           )
         ),
       close: async () => {
+        this.setupChildren?.delete(child);
         child.setupTerminal?.claim?.release();
         await state.close();
         await child.fds.closeAll();
@@ -1347,6 +1352,7 @@ export class WasmProcess {
   die(): void {
     if (this.dying) return;
     this.dying = true;
+    for (const child of this.setupChildren ?? []) child.die();
     this.interrupt.abort();
     this.wake?.();
   }
@@ -1637,7 +1643,10 @@ export class WasmProcess {
     if (file.embedder) return this.readEmbedder(file, req, cancelled);
 
     if (file instanceof EventFd && req.max < EventFd.SIZE) throw new KernelError('EINVAL');
-    if (req.max <= 0) return new Uint8Array(0);
+    if (req.max <= 0) {
+      if (file instanceof KernelSocket) file.requireData();
+      return new Uint8Array(0);
+    }
     if (file instanceof KernelSocket && file.unconnected) throw new KernelError('ENOTCONN');
     const ready = pollFile(file).readable;
     if (!ready && req.nonblock) throw new KernelError('EAGAIN');
@@ -1888,14 +1897,15 @@ export class WasmProcess {
     return this.openProc(req, alias);
   }
 
-  private async openVfs(
-    asked: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
-    cancelled: AbortSignal
-  ): Promise<number> {
-    if (asked.spawnOperand === undefined) return this.openNamed(asked, cancelled);
-    const { spawnOperand, ...rest } = asked;
-    if (!this.setupCwd) throw new KernelError('EINVAL');
-    return this.spawnOpen(this.setupCwd.lookup('open', spawnOperand), rest, cancelled);
+  private async openVfs(asked: Extract<FdSyscall, { op: 'fd-open-vfs' }>, cancelled: AbortSignal) {
+    let opened: number | (() => Promise<OpenFile>);
+    if (asked.spawnOperand === undefined) opened = await this.openNamed(asked, cancelled);
+    else {
+      const { spawnOperand, ...rest } = asked;
+      if (!this.setupCwd) throw new KernelError('EINVAL');
+      opened = await this.spawnOpen(this.setupCwd.lookup('open', spawnOperand), rest, cancelled);
+    }
+    return typeof opened === 'number' ? opened : this.fds.install(await opened(), 3);
   }
 
   private async openNamed(
@@ -1915,7 +1925,7 @@ export class WasmProcess {
     await this.protectOpen(req);
     const checked = await this.mayOpen(req, guard);
     if (req.fifo && !req.exclusive && !(req.flags & O_PATH)) {
-      const opened = await this.openFifo(req, cancelled);
+      const opened = await this.bindNamedFifo(req, cancelled);
       if (opened !== undefined) return opened;
     }
     const marked = await this.markedPath(req, checked?.path);
@@ -1968,7 +1978,7 @@ export class WasmProcess {
     lookup: SpawnLookup,
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     cancelled: AbortSignal
-  ): Promise<number> {
+  ) {
     const { dir, tail, base } = lookup;
     if (!tail) {
       if (req.directory && req.create) throw new KernelError('EINVAL');
@@ -2008,29 +2018,36 @@ export class WasmProcess {
     throw new KernelError('EAGAIN');
   }
 
-  private async openFifo(
+  private async bindNamedFifo(
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     cancelled: AbortSignal
-  ): Promise<number | undefined> {
+  ) {
     const path = await this.nodes.targetKey(req.path);
-    const st = await (this.heldFs() as KernelFs).stat(path);
-    if (!st.isFifo) return undefined;
-    return this.fds.install(await this.fifoEnd(path, st, req.flags, cancelled), 3);
+    let st: FsStat;
+    try {
+      st = await (this.heldFs() as KernelFs).stat(path);
+    } catch (err) {
+      if (req.create && (err as KernelError).code === 'ENOENT') return;
+      throw err;
+    }
+    if (!st.isFifo) return;
+    if (req.directory) throw new KernelError('ENOTDIR');
+    return this.bindFifo(path, st, req.flags, cancelled);
   }
 
-  private fifoEnd(
+  private bindFifo(
     path: string,
     st: FsStat,
     flags: number,
     cancelled: AbortSignal
-  ): Promise<OpenFile> {
+  ): () => Promise<OpenFile> {
     const fifos = this.options.fifos;
     if (!fifos) throw new KernelError('ENXIO');
     const access = openAccess(flags);
     const nonblock = (flags & O_NONBLOCK) !== 0;
     const blocks = !nonblock && access !== 'both';
     const signal = blocks ? this.blockingSignal(cancelled) : cancelled;
-    return fifos.open(path, st, access, nonblock, signal);
+    return fifos.bind(path, st, access, nonblock, signal);
   }
 
   private openDevice(
@@ -2285,7 +2302,10 @@ export class WasmProcess {
         : memoryFile(tree.read(path), path, req.position);
     if (inSys(path)) {
       const sys = new SysTree(() => this.options.devices?.list() ?? [], this.options.boot);
-      return snapshot(sys);
+      if (req.flags & O_PATH) return snapshot(sys);
+      const st = sys.stat(path, !req.nofollow);
+      if (st.isSymbolicLink) throw new KernelError('ELOOP');
+      return memoryFile(sys.read(path), path, req.position, false, new InodeTimes(st.mtimeMs), st);
     }
     const binfmts = inBinfmtMisc(path) ? await this.binfmtList() : [];
     const tree = new ProcTree(
@@ -2377,7 +2397,7 @@ export class WasmProcess {
       const st = await this.heldStat({ path: this.options.fifos?.backing(file.fifoId) });
       if (identityKey(st, path) !== file.fifoId) throw new KernelError('ESTALE');
       check(permOf(st), path);
-      return this.fifoEnd(path, st, flags, cancelled);
+      return this.bindFifo(path, st, flags, cancelled)();
     }
     if (!file.stat && file.clockOwner) check(file.clockOwner, 'pipe');
     if (file.reopen)
@@ -3114,6 +3134,7 @@ export class WasmProcess {
     const keeper = this.replacements;
     for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
       const vfs = await stat();
+      if (!vfs.orphan && inSys(vfs.path)) throw new KernelError('EROFS');
       if (req.op === 'fd-chmod' && vfs.orphan && file?.metadataRef && file.clockOwner) {
         const inode = file.clockOwner,
           g = this.guarded();

@@ -1590,30 +1590,36 @@ interface PathPair {
 type PairLookup = 'parent' | boolean;
 
 function pairPath(fs: ProcessFs, name: string, fd: number): string | undefined {
-  if (!name || name.startsWith('/') || fd === AT_FDCWD) return name;
-  try {
-    const stream = fs.getStream(fd);
-    return stream?.path && fs.isDir(stream.node.mode) ? `${stream.path}/${name}` : undefined;
-  } catch {
-    return undefined;
-  }
+  if (!name) throw new fs.ErrnoError(wasiErrno('ENOENT'));
+  if (name.startsWith('/') || fd === AT_FDCWD) return name;
+  const stream = fs.getStream(fd);
+  if (!stream) throw new fs.ErrnoError(wasiErrno('EBADF'));
+  if (!fs.isDir(stream.node.mode)) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
+  return stream.path ? `${stream.path}/${name}` : undefined;
 }
+
+const PAIR_ERRORS = new Set(
+  ['EACCES', 'EBADF', 'ELOOP', 'ENAMETOOLONG', 'ENOENT', 'ENOTDIR'].map(wasiErrno)
+);
 
 function devicePairError(
   fs: ProcessFs,
-  from: string | undefined,
-  to: string | undefined,
+  source: { name: string; fd: number },
+  target: { name: string; fd: number },
   lookup: PairLookup,
   refused: number
 ): number {
-  if (!from || !to || !fs.sliccSearchedPath) return refused;
-  let sourceFound = false;
+  if (!fs.sliccSearchedPath) return refused;
   try {
-    const source = fs.sliccSearchedPath(
+    const from = pairPath(fs, source.name, source.fd);
+    if (!from) return refused;
+    const found = fs.sliccSearchedPath(
       from,
       lookup === 'parent' ? { parent: true } : { follow: lookup }
     );
-    sourceFound = true;
+    if (refused === -wasiErrno('EROFS')) return refused;
+    const to = pairPath(fs, target.name, target.fd);
+    if (!to) return refused;
     const destination = fs.sliccSearchedPath(to, { parent: true });
     if (lookup !== 'parent' && to.endsWith('/')) {
       fs.sliccSearchedPath(to, { follow: true });
@@ -1622,19 +1628,14 @@ function devicePairError(
     if (
       destination.mount &&
       !destination.live &&
-      source.mount &&
-      (source.live || source.mount !== destination.mount)
+      found.mount &&
+      (found.live || found.mount !== destination.mount)
     )
       return -wasiErrno('EXDEV');
+    if (lookup === 'parent') fs.sliccSearchedPath(from, { follow: false });
   } catch (err) {
     const n = (err as { errno?: number } | null)?.errno;
-    if (
-      n === wasiErrno('EACCES') ||
-      n === wasiErrno('ENAMETOOLONG') ||
-      ((sourceFound || lookup !== 'parent') &&
-        (n === wasiErrno('ENOENT') || n === wasiErrno('ENOTDIR')))
-    )
-      return -n;
+    if (n !== undefined && PAIR_ERRORS.has(n)) return -n;
   }
   return refused;
 }
@@ -1664,12 +1665,14 @@ function checkedPair(
       refused &&
       from &&
       to &&
-      (refused === -wasiErrno('EPERM') || refused === -wasiErrno('EACCES'))
+      (refused === -wasiErrno('EPERM') ||
+        refused === -wasiErrno('EACCES') ||
+        refused === -wasiErrno('EROFS'))
     ) {
       return devicePairError(
         fs,
-        pairPath(fs, from.name, sourceFd),
-        pairPath(fs, to.name, dirfd),
+        { name: from.name, fd: sourceFd },
+        { name: to.name, fd: dirfd },
         lookup,
         refused
       );

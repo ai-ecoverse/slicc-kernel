@@ -49,19 +49,24 @@
 
    The fixes, each a constant. RemoteWatch.cfg and the other configurations without Broken in
    their name have them all; RemoteWatchBroken<Fix>.cfg is the model without that one, and must
-   break. Four are on main:
+   break. Six are on main:
      FixAliveFirst    join() queries only once the alive lock is granted (#912)
      FixFlushMourn    flushingAt() mourns the peer, and a mourn that finds no lock ends the
                       peer's flush (flushedAt), so a peer that closes between `flushing` and
                       `here` does not hold peered() for ever (#1556, #1557)
      FixPruneWaits    prune() ends the waits on a tab it drops (#1668)
+     FixPruneKnown    prune() drops only tabs it knew before its query; found with this model
+     FixGrantFirst    a tab posts nothing on the watch channel (post()) until its alive lock is
+                      granted (send(), in the lock's callback), so a tab that reads a message from
+                      it finds its lock in a later query until it closes, whatever order the
+                      browser delivers lock requests and channel messages in; what it posts
+                      before it closes unsent is never sent (#2458)
      FixJoinAll       join() waits until every tab whose alive lock its query saw has said hello,
                       flushing or here, or has closed (it mourns each, and the mourn ends the
-                      wait), up to JOIN_WAIT_MS, and not for the first answer only; found with
-                      this model
-   and two are proposed, found with this model, and not on main yet (the Code: block below is
-   main's, so their Broken configurations are main):
-     FixPruneKnown    prune() drops only tabs it knew before its query
+                      wait), up to JOIN_WAIT_MS, and not for the first answer only; found
+                      with this model
+   and one is proposed, found with this model, and not on main yet (the Code: block below is
+   main's, so its Broken configuration is main):
      FixAskGone       a tab declared gone is remembered: ask() to it ends at once, and holds
                       from it are ignored
    And assumptions, of which two have their Broken configuration:
@@ -71,9 +76,7 @@
                       so acks()'s and join()'s timers and a keep ask's cap end only waits on
                       closed tabs; and a Web Locks
                       query answers before the tab asking, or the tab it asks about, has booted
-   and three the model always makes: a tab's alive lock is registered before anyone reads a
-   message the tab posted (the constructor requests it before the hello) and before its boot
-   ends; locks are registered in the order they were requested (LockGrant waits for the tabs
+   and two the model always makes: locks are registered in the order they were requested (LockGrant waits for the tabs
    up when its tab booted); and the rest of a boot after peered() lets the messages already
    posted to the tab be read before a program runs (BootDone).
    Every tab runs the current protocol: an older kernel version on the same root (without
@@ -99,7 +102,9 @@
    does Boots with three tabs, two of them joining (1.7 M states, 3.2 GB).
 
    Code (compared with this model; `npm run models -- --stamp RemoteWatch` after comparing again):
-     src/fs/remote.ts RemoteWatch.constructor 485d309a
+     src/fs/remote.ts RemoteWatch.constructor 8906a4e1
+     src/fs/remote.ts RemoteWatch.post 4ece7309
+     src/fs/remote.ts RemoteWatch.send 1d4426ff
      src/fs/remote.ts RemoteWatch.join 9c96dc47
      src/fs/remote.ts RemoteWatch.answered 615341c2
      src/fs/remote.ts RemoteWatch.flushingAt 404830b6
@@ -110,17 +115,17 @@
      src/fs/remote.ts RemoteWatch.receive 9ff0b5c7
      src/fs/remote.ts RemoteWatch.arrived 3d8afb15
      src/fs/remote.ts RemoteWatch.mourn 4c782597
-     src/fs/remote.ts RemoteWatch.greeted bb5225ed
+     src/fs/remote.ts RemoteWatch.greeted f1c8b657
      src/fs/remote.ts RemoteWatch.holdsHeard 1681527d
-     src/fs/remote.ts RemoteWatch.keepOne ceb9861d
-     src/fs/remote.ts RemoteWatch.heldBy ca5fcbee
+     src/fs/remote.ts RemoteWatch.keepOne 87ae0c86
+     src/fs/remote.ts RemoteWatch.heldBy e34f7d85
      src/fs/remote.ts RemoteWatch.hold 8763aae7
-     src/fs/remote.ts RemoteWatch.sendHolds 96103737
+     src/fs/remote.ts RemoteWatch.sendHolds 8449f75f
      src/fs/remote.ts RemoteWatch.heldWithin 38de1e6f
-     src/fs/remote.ts RemoteWatch.ask 99fabb6d
+     src/fs/remote.ts RemoteWatch.ask 5768922b
      src/fs/remote.ts RemoteWatch.acked a8f861c9
-     src/fs/remote.ts RemoteWatch.prune 637d7227
-     src/fs/remote.ts RemoteWatch.wrote 26dce0e0
+     src/fs/remote.ts RemoteWatch.prune afcc7c7f
+     src/fs/remote.ts RemoteWatch.wrote 67a3773f
      src/fs/remote.ts RemoteWatch.acks 6d4e9f43
      src/fs/unlinked.ts UnlinkedKeeper.peerKeep 94eaa962
      src/fs/unlinked.ts UnlinkedKeeper.setAside b0f5281a
@@ -138,6 +143,7 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS Tabs, Old, Holders, Removers, Writers, MaxCloses, MaxPrunes,
           KeepAsks, FixAliveFirst, FixFlushMourn, FixPruneWaits, FixJoinAll, FixPruneKnown, FixAskGone,
+          FixGrantFirst,
           Timing, Prompt
 
 Up == "up"
@@ -307,7 +313,7 @@ Handle(x, t, m) ==
 
 Receive(x, t) ==
   /\ status[x] = Up /\ inbox[t][x] # <<>>
-  /\ lock[t] \/ status[t] = Closed
+  /\ FixGrantFirst => (lock[t] \/ status[t] = Closed)
   /\ LET m == Head(inbox[t][x])
          r == Handle(x, t, m)
          box == [inbox EXCEPT ![t][x] = Tail(@)]
@@ -397,7 +403,8 @@ Close(t) ==
   /\ status' = [status EXCEPT ![t] = Closed]
   /\ lock' = [lock EXCEPT ![t] = FALSE]
   /\ closes' = closes + 1
-  /\ inbox' = [f \in Tabs |-> [u \in Tabs |-> IF u = t THEN <<>> ELSE inbox[f][u]]]
+  /\ inbox' = [f \in Tabs |-> [u \in Tabs |->
+                 IF u = t \/ (FixGrantFirst /\ f = t /\ ~lock[t]) THEN <<>> ELSE inbox[f][u]]]
   /\ UNCHANGED <<helloTo, local, exists, dropped, wrongGone, prunes>>
 
 Holding(h) == status[h] = Up /\ local[h].holding = "yes"

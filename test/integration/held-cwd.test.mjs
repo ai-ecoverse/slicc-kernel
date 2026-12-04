@@ -332,6 +332,60 @@ for (const user of ['root', 'cone']) {
   }
 }
 
+const ENCLOSED = (kind) =>
+  [
+    'count() { local n=0 fds=() x; while exec {x}<"$1"; do fds+=("$x"); n=$((n+1)); done 2>/dev/null; for x in "${fds[@]}"; do exec {x}<&-; done; echo "$n"; }',
+    `held() { test /dev/fd/$1 -ef "$2/${kind}"${kind === 'sub' ? ' && test /dev/fd/$1/.. -ef "$2"' : ''}; }`,
+    'set -e',
+    'mkdir -p base/d/sub && printf "kept\\n" > base/d/f',
+    '( count base >c0 )',
+    `exec 8<base/d; exec 9</dev/fd/8/${kind}; exec 8<&-; exec 7<&9`,
+    'held 9 base/d || exit 31',
+    '(',
+    '  held 9 base/d && held 7 base/d || exit 32',
+    '  count base >c1',
+    '  mv base/d base/e && mkdir -p base/d/sub && : >base/d/f',
+    '  held 9 base/e && held 7 base/e || exit 33',
+    '  if held 9 base/d; then exit 34; fi',
+    '  rm -r base/d && mv base/e base/d',
+    '  exec 9<&-',
+    '  held 7 base/d || exit 35',
+    '  count base >c2',
+    '  exec 7<&-',
+    '  count base >c3',
+    ')',
+    '( held 9 base/d || exit 36 )',
+    'held 9 base/d && held 7 base/d || exit 37',
+    'count base >p1',
+    'exec 9<&-',
+    'held 7 base/d || exit 38',
+    'count base >p2',
+    'exec 7<&-',
+    'count base >p3',
+    'echo "$(<c0) $(<c1) $(<c2) $(<c3) $(<p1) $(<p2) $(<p3)"',
+  ].join('\n');
+
+for (const user of ['root', 'cone']) {
+  for (const kind of ['sub', 'f']) {
+    test(
+      `a forked glue shell drops the kernel fd held only to enclose an inherited ${kind === 'f' ? 'file' : 'directory'}, which the child and the parent keep using (${user}, #2457)`,
+      TIMEOUT,
+      async (t) => {
+        const kernel = await createNodeKernel({ emscripten: 'glue', users: 'enforce' });
+        t.after(() => kernel.terminate());
+        await kernel.users.add({ name: 'cone' });
+        for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+        const r = await kernel.run(['bash', '-c', ENCLOSED(kind)], { user, cwd: '/tmp' });
+        assert.equal(r.status, 0, r.stderr);
+        const [c0, ...rest] = r.stdout.trim().split(' ').map(Number);
+        assert.ok(c0 > 1000, r.stdout);
+        const [c1, c2, c3, p1, p2, p3] = rest.map((n) => c0 - n);
+        assert.deepEqual({ c1, c2, c3, p1, p2, p3 }, { c1: 1, c2: 1, c3: 0, p1: 2, p2: 2, p3: 0 });
+      }
+    );
+  }
+}
+
 test(
   'glue fork preserves the fixed namespace roots but not an unheld writable directory (#2360)',
   TIMEOUT,

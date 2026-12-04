@@ -73,6 +73,7 @@ import { TextBusy } from './fs/text-busy.ts';
 import type { HeardChange, KernelFs, NewOwner, PeerKeeps, Peers, UsersMode } from './fs/types.ts';
 import { fsError, normalizePath } from './fs/types.ts';
 import {
+  DIRECTORY_NAMESPACE,
   type KeptFile,
   PathMarks,
   PEER_GATE_MS,
@@ -4358,10 +4359,12 @@ export class Launcher {
       cwdSlot: slot,
       cwdState: this.cwds.stateOf(slot),
       atDirectory: (root, path, op) =>
-        this.pathMarks.metadata(root, () =>
-          this.mounts.atDirectory([root, path], () =>
-            this.rootFs.withoutDirectoryChanges ? this.rootFs.withoutDirectoryChanges(op) : op()
-          )
+        this.pathMarks.metadata(
+          this.rootFs.rootName === undefined ? root : DIRECTORY_NAMESPACE,
+          () =>
+            this.mounts.atDirectory([root, path], () =>
+              this.rootFs.withoutDirectoryChanges ? this.rootFs.withoutDirectoryChanges(op) : op()
+            )
         ),
       directoryParent: (dir, search, blocking) =>
         this.cwds.directoryParent(dir, (at) => this.base.lstat(at), search, blocking),

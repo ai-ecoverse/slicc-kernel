@@ -80,6 +80,14 @@ test('a pull request deploys staging through tools/cf-staging.sh, and the deploy
   });
 });
 
+test('the formal models are strict tests next to the pipeline default guard and security globs, and the test model stays the pipeline default', () => {
+  assert.match(
+    ci,
+    /\n {6}strict-tests: \|\n {8}\*\*\/\*guard\*\.test\.\*\n {8}\*\*\/\*security\*\.test\.\*\n {8}test\/integration\/models\.test\.mjs\n {6}[a-z]/
+  );
+  assert.equal(input('test-model'), undefined);
+});
+
 test('every shard runs npm test, whose test script loads the staging env guard', () => {
   assert.equal(input('test'), undefined);
   assert.match(pkg.scripts.test, /^node --test /);

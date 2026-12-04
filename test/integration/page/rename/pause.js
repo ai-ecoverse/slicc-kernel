@@ -1,6 +1,15 @@
 const id = new URL(self.location.href).searchParams.get('id') ?? '';
 const control = new BroadcastChannel('pause-control');
-const state = { pause: undefined, watch: undefined, held: [], freeze: false, frozen: [] };
+const state = {
+  pause: undefined,
+  watch: undefined,
+  held: [],
+  freeze: new URL(self.location.href).searchParams.has('freeze'),
+  freezeOnly: new URL(self.location.href).searchParams.get('freeze') || undefined,
+  frozen: [],
+  holdQueries: undefined,
+  queries: [],
+};
 control.onmessage = ({ data }) => {
   if (data?.id !== id) return;
   if (data.set) Object.assign(state, data.set);
@@ -9,7 +18,30 @@ control.onmessage = ({ data }) => {
     state.freeze = false;
     for (const go of state.frozen.splice(0)) go();
   }
+  if (data.queries) {
+    state.holdQueries = undefined;
+    for (const go of state.queries.splice(0)) go();
+  }
   control.postMessage({ id, done: data.seq });
+};
+const request = LockManager.prototype.request;
+let lockDelay = Number(new URL(self.location.href).searchParams.get('lockDelay') ?? 0);
+LockManager.prototype.request = function (name, ...rest) {
+  if (lockDelay > 0 && String(name).includes(':watch:')) {
+    const ms = lockDelay;
+    lockDelay = 0;
+    return new Promise((resolve) => setTimeout(resolve, ms)).then(() =>
+      request.call(this, name, ...rest)
+    );
+  }
+  return request.call(this, name, ...rest);
+};
+const query = LockManager.prototype.query;
+LockManager.prototype.query = function () {
+  const result = query.call(this);
+  if (!state.holdQueries || !new Error().stack?.includes(state.holdQueries)) return result;
+  control.postMessage({ id, queried: state.queries.length + 1 });
+  return new Promise((resolve, reject) => state.queries.push(() => result.then(resolve, reject)));
 };
 const get = IDBObjectStore.prototype.get;
 const asked = new WeakMap();
@@ -44,7 +76,11 @@ Object.defineProperty(BroadcastChannel.prototype, 'onmessage', {
   ...handler,
   set(listener) {
     handler.set.call(this, (event) => {
-      if (state.freeze && this.name !== 'pause-control') {
+      if (
+        state.freeze &&
+        this.name !== 'pause-control' &&
+        (!state.freezeOnly || this.name.endsWith(state.freezeOnly))
+      ) {
         state.frozen.push(() => listener.call(this, event));
         if (event.data?.keeping !== undefined) {
           state.keepings = (state.keepings ?? 0) + 1;

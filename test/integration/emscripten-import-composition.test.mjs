@@ -159,8 +159,14 @@ const rows = [
 
 for (const [name, params, args, jsArgs, check] of rows) {
   test(`a minified ${name} import receives a checked pathname and its original ABI arguments`, async (t) => {
-    const dest = name === 'linkat' ? '../dev/zero' : 'example';
-    const source = wat
+    const link = name === 'linkat';
+    const dest = link ? 'm/x' : 'example';
+    const own = link
+      ? wat
+          .replace('(memory (export', '(import "env" "begin" (func $begin))\n  (memory (export')
+          .replace('(call $mkdir', '(call $begin)\n    (call $mkdir')
+      : wat;
+    const source = own
       .replace('example', dest)
       .replace('"m" (func $mkdir (param i32 i32 i32)', `"q" (func $mkdir (param ${params})`)
       .replace(
@@ -179,7 +185,8 @@ for (const [name, params, args, jsArgs, check] of rows) {
         `const path=p=>typeof p==="object"&&SYSCALLS.getStr(p)===${JSON.stringify(dest)};`,
         'const source=p=>typeof p==="object"&&SYSCALLS.getStr(p)==="/dev/null";',
         `function ___syscall_${name}(${jsArgs}){return ${check}?0:4}`,
-        `${marker}q:___syscall_${name},`,
+        ...(link ? ['function begin(){FS.mkdir("/tmp/m");FS.mount(MEMFS,{},"/tmp/m")}'] : []),
+        `${marker}q:___syscall_${name},${link ? 'begin,' : ''}`,
       ].join('\n')
     );
     assert.equal(r.status, 0, r.stderr);
@@ -277,7 +284,7 @@ async function deletedDirectory(kernel, command) {
   return child;
 }
 
-for (const [op, target, user, errno, from = '/dev/null', launch] of [
+for (const [op, target, user, errno, from = '/dev/null', launch, fd = -100] of [
   ['renameat', '/dev/x', 'root', 63],
   ['renameat', '/dev/x', 'cone', 2],
   ['linkat', '/dev/x', 'root', 63],
@@ -292,8 +299,26 @@ for (const [op, target, user, errno, from = '/dev/null', launch] of [
   ['linkat', '/dev/new/', 'root', 44, liveFile],
   ['linkat', '/dev/' + 'a'.repeat(256), 'root', 37, liveFile],
   ['linkat', '/dev/x', 'root', 75, '../file', deletedDirectory],
+  ['renameat', '/dev/x', 'root', 44, '/dev/missing'],
+  ['renameat', '/dev/x', 'cone', 44, '/dev/missing'],
+  ['renameat', '/dev/x', 'cone', 44, '/tmp/absent/file'],
+  ['renameat', '/dev/x', 'cone', 54, `${liveFile}/file`],
+  ['renameat', '/dev/x', 'root', 54, '/dev/null/file'],
+  ['renameat', '/proc/x', 'cone', 44, '/tmp/absent/file'],
+  ['renameat', '/dev/x', 'cone', 8, 'file', undefined, 99],
+  ['renameat', '/dev/x', 'root', 54, 'file', undefined, 1],
+  ['renameat', '/dev/x', 'cone', 75, '/tmp/absent'],
+  ['renameat', '/proc/x', 'cone', 69, liveFile],
+  ['renameat', '/dev/x', 'root', 75, '../file', deletedDirectory],
+  ['linkat', '/dev/x', 'cone', 8, 'file', undefined, 99],
+  ['linkat', '/dev/x', 'root', 54, 'file', undefined, 1],
+  ['linkat', '/proc/x', 'cone', 44, '/tmp/absent'],
+  ['linkat', '/sys/x', 'root', 44, '/dev/missing'],
+  ['linkat', '/proc/x', 'cone', 69, liveFile],
+  ['linkat', '/dev/null', 'cone', 20, '/dev/zero'],
+  ['linkat', '/proc/self', 'root', 20, '/dev/zero'],
 ]) {
-  test(`the glue refuses ${op} from ${from} into ${target} for ${user} before calling its handler`, async (t) => {
+  test(`the glue refuses ${op} from ${fd === -100 ? '' : `fd ${fd} and `}${from} into ${target} for ${user} before calling its handler`, async (t) => {
     const link = op === 'linkat';
     const deleted = launch === deletedDirectory;
     const probe = deleted
@@ -316,7 +341,7 @@ for (const [op, target, user, errno, from = '/dev/null', launch] of [
       )
       .replace(
         '(call $mkdir (i32.const -100) (i32.const 1024) (i32.const 511))',
-        `(i32.ne (call $mkdir (i32.const -100) (i32.const 2048) (i32.const -100) (i32.const 1024)${link ? ' (i32.const 0)' : ''}) (i32.const -${errno}))`
+        `(i32.ne (call $mkdir (i32.const ${fd}) (i32.const 2048) (i32.const -100) (i32.const 1024)${link ? ' (i32.const 0)' : ''}) (i32.const -${errno}))`
       );
     const r = await run(
       t,

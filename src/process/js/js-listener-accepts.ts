@@ -16,7 +16,8 @@ export class ListenerAccepts {
   private readonly lanes = new Map<AcceptLane, AbortController>();
   private readonly waiters = new Set<() => void>();
   private readonly ready: JsConnection[] = [];
-  private inFlight = 0;
+  private readonly handshaking = new Set<JsConnection>();
+  private delivering = 0;
   private draining = false;
 
   constructor(cap: number) {
@@ -32,6 +33,7 @@ export class ListenerAccepts {
     this.lanes.delete(lane);
     if (!this.lanes.size) {
       this.stopping.abort(reason);
+      for (const conn of this.handshaking) discard(conn);
       for (const conn of this.ready.splice(0)) discard(conn);
     }
     this.wake();
@@ -39,7 +41,7 @@ export class ListenerAccepts {
   }
 
   finish(conn: JsConnection, retry = false): void {
-    this.inFlight--;
+    this.delivering--;
     if (retry) {
       if (this.lanes.size) this.ready.unshift(conn);
       else discard(conn);
@@ -66,7 +68,7 @@ export class ListenerAccepts {
 
   private handshake(lane: AcceptLane, conn: JsConnection): void {
     const signal = this.stopping.signal;
-    this.inFlight++;
+    this.handshaking.add(conn);
     lane
       .serve(conn, signal)
       .then(
@@ -77,14 +79,14 @@ export class ListenerAccepts {
         () => discard(conn)
       )
       .finally(() => {
-        this.inFlight--;
+        this.handshaking.delete(conn);
         this.wake();
       });
   }
 
   private async pump(): Promise<void> {
     while (this.lanes.size) {
-      if (this.inFlight + this.ready.length >= this.cap) {
+      if (this.handshaking.size + this.delivering + this.ready.length >= this.cap) {
         await this.changed(this.stopping.signal);
         continue;
       }
@@ -108,7 +110,7 @@ export class ListenerAccepts {
       signal.throwIfAborted();
       const next = this.ready.shift();
       if (next) {
-        this.inFlight++;
+        this.delivering++;
         return next;
       }
       await this.changed(signal);
