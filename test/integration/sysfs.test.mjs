@@ -712,3 +712,371 @@ for (const [name, options] of MODES) {
     assert.equal(swapForks('proc-fork'), 1);
   });
 }
+
+const PY_LINKS = [
+  ...PY_HEAD,
+  'os.chdir(sys.argv[1])',
+  "for target, name in [(p, 'f'), ('../../../sys/class/tty/ttyUSB3/dev', 'r'), ('/sys/class/tty', 'd'), ('f', 'c'), ('loop', 'loop')]:",
+  '    os.symlink(target, name)',
+  "q = 'd/ttyUSB3/dev'",
+  "print([ident(os.stat(x)) == ident(os.stat(p)) for x in ('f', 'r', q, 'c')], oct(os.lstat('f').st_mode), oct(os.lstat('d/ttyUSB3').st_mode), os.readlink('d/ttyUSB3'), os.path.realpath('c'), os.listdir('d'))",
+  "a = os.open('f', os.O_RDONLY)",
+  'first = os.read(a, 2)',
+  'b = os.open(q, os.O_RDONLY)',
+  'c = os.open(p, os.O_RDONLY)',
+  'print(first, os.read(b, 64), os.read(a, 64), os.read(c, 2), [os.lseek(x, 0, os.SEEK_CUR) for x in (a, b, c)], [same(x) for x in (a, b, c)])',
+  "print(fails(lambda: os.open('f', os.O_RDONLY | os.O_NOFOLLOW)), fails(lambda: os.close(os.open(q, os.O_RDONLY | os.O_NOFOLLOW))), fails(lambda: os.open('d/ttyUSB3', os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)), fails(lambda: os.open('loop', os.O_RDONLY)), fails(lambda: os.stat('f/x')), fails(lambda: os.stat('d/ttyUSB9/dev')))",
+  "print(fails(lambda: os.write(a, b'x')), fails(lambda: os.open('f', os.O_RDWR)), fails(lambda: os.open(q, os.O_WRONLY | os.O_TRUNC)), os.access('f', os.R_OK), os.access('f', os.W_OK), fails(lambda: os.chmod('f', 0o600)), fails(lambda: os.utime(q, (1, 1))))",
+  "os.symlink(p, 'k0')",
+  'for i in range(1, 40):',
+  "    os.symlink('k%d' % (i - 1), 'k%d' % i)",
+  "print(same(os.open('k38', os.O_RDONLY)), fails(lambda: os.stat('k39')), os.read(os.open('ttyUSB3/dev', os.O_RDONLY, dir_fd=os.open('d', os.O_RDONLY | os.O_DIRECTORY)), 64))",
+  "os.unlink('f')",
+  "os.symlink('/sys/class/tty/ttyUSB3/uevent', 'f')",
+  "print(os.pread(a, 64, 0), same(a), open('c').readline().strip())",
+  "os.unlink('f')",
+  "open('f', 'w').write('plain')",
+  "print(os.pread(a, 64, 0), same(a), open('c').read())",
+].join('\n');
+
+const PY_LINK_FORK = [
+  ...PY_HEAD,
+  'os.chdir(sys.argv[1])',
+  "os.symlink('/sys/class/tty', 'd')",
+  "a = os.open('d/ttyUSB3/dev', os.O_RDONLY)",
+  'os.lseek(a, 2, os.SEEK_SET)',
+  'pid = os.fork()',
+  'if pid == 0:',
+  "    b = os.open('d/ttyUSB3/dev', os.O_RDONLY)",
+  "    print('child', os.read(a, 64), os.read(b, 2), same(a), same(b), flush=True)",
+  '    os._exit(0)',
+  'os.waitpid(pid, 0)',
+  "print('parent', os.lseek(a, 0, os.SEEK_CUR), os.read(a, 64), same(a), flush=True)",
+].join('\n');
+
+const PY_LINK_SWAP = [
+  ...PY_HEAD,
+  "os.symlink('/sys/class/tty/ttyUSB4/device/../../idVendor', '/tmp/v')",
+  "a = os.open('/tmp/v', os.O_RDONLY)",
+  'before = ident(os.fstat(a))',
+  "open('/tmp/opened', 'w').close()",
+  "while not os.path.exists('/tmp/swapped'):",
+  '    time.sleep(0.01)',
+  'pid = os.fork()',
+  'if pid == 0:',
+  "    print('child', os.read(a, 64), ident(os.fstat(a)) == before, flush=True)",
+  '    os._exit(0)',
+  'os.waitpid(pid, 0)',
+  "print('parent', os.pread(a, 64, 0), os.lseek(a, 0, os.SEEK_CUR), open('/tmp/v').read().strip())",
+].join('\n');
+
+const PY_PROBE = [
+  'import errno, os, sys',
+  'for x in sys.argv[1:]:',
+  '    try:',
+  '        print(open(x).read().strip())',
+  '    except OSError as e:',
+  '        print(errno.errorcode[e.errno])',
+].join('\n');
+
+const LINKED = ['/home/cone/l/f', '/home/cone/l/d/ttyUSB3/dev', '/sys/class/tty/ttyUSB3/dev'];
+
+async function linkUsers(kernel) {
+  await kernel.users.add({ name: 'cone', groups: ['sudo'] });
+  await kernel.users.add({ name: 'dot' });
+  await kernel.writeFile('/etc/sudoers.d/cone', 'NOPASSWD cone Cmnd *\n');
+  await kernel.chmod('/etc/sudoers.d/cone', 0o440);
+  await kernel.writeFile('/tmp/probe.py', PY_PROBE);
+}
+
+for (const [name, options] of [
+  ['WASIX', {}],
+  ['WASIX on the async host', { blocking: 'async' }],
+]) {
+  test(`${name}: a link into /sys, as the file or a directory on the way, opens and stats the file it resolves to, with the walk's permissions (#2493)`, {
+    ...TIMEOUT,
+    skip: options.blocking !== undefined && NO_JSPI,
+  }, async (t) => {
+    const { kernel } = await booted(t, ['wasix-python'], options);
+    await kernel.devices.add(BARE);
+    await linkUsers(kernel);
+    await kernel.writeFile('/tmp/links.py', PY_LINKS);
+    await kernel.writeFile('/tmp/linkfork.py', PY_LINK_FORK);
+    await kernel.writeFile('/tmp/linkswap.py', PY_LINK_SWAP);
+    const cone = (...args) =>
+      kernel.run(['python3', ...args], {
+        cwd: '/home/cone',
+        user: 'cone',
+        env: { PYTHON_FORK: 'true' },
+      });
+    for (const thread of [[], ['thread']]) {
+      const at = `/home/cone/${thread.length}`;
+      assert.equal(
+        (await cone('-c', `import os; os.mkdir('${at}'); os.mkdir('${at}f')`)).status,
+        0
+      );
+      const links = await cone('/tmp/links.py', at, ...thread);
+      assert.equal(links.stderr, '', thread.join());
+      assert.deepEqual(links.stdout.split('\n'), [
+        "[True, True, True, True] 0o120777 0o120777 ../../devices/virtual/tty/ttyUSB3 /sys/devices/virtual/tty/ttyUSB3/dev ['ttyUSB3']",
+        "b'18' b'188:3\\n' b'8:3\\n' b'18' [6, 6, 2] [True, True, True]",
+        'ELOOP ok ELOOP ELOOP ENOTDIR ENOENT',
+        'EBADF EROFS EROFS True False ENOENT ENOENT',
+        "True ELOOP b'188:3\\n'",
+        "b'188:3\\n' True MAJOR=188",
+        "b'188:3\\n' True plain",
+        '',
+      ]);
+      const forks = counted(t);
+      const fork = await cone('/tmp/linkfork.py', `${at}f`, ...thread);
+      setTestSyscallHook(undefined);
+      assert.equal(fork.stderr, '', thread.join());
+      assert.deepEqual(fork.stdout.split('\n'), [
+        "child b'8:3\\n' b'18' True True",
+        "parent 6 b'' True",
+        '',
+      ]);
+      assert.equal(forks('proc-fork'), 1, thread.join());
+    }
+    const forks = counted(t);
+    const swap = await swapped(kernel, () => cone('/tmp/linkswap.py'));
+    setTestSyscallHook(undefined);
+    assert.equal(swap.stderr, '');
+    assert.deepEqual(swap.stdout.split('\n'), [
+      "child b'abcd\\n' True",
+      "parent b'abcd\\n' 5 1234",
+      '',
+    ]);
+    assert.equal(forks('proc-fork'), 1);
+    const made = await cone(
+      '-c',
+      "import os; os.mkdir('l'); os.symlink('/sys/class/tty/ttyUSB3/dev', 'l/f'); os.symlink('/sys/class/tty', 'l/d'); os.chmod('.', 0o700)"
+    );
+    assert.equal(made.status, 0, made.stderr);
+    const dot = await kernel.run(['python3', '/tmp/probe.py', ...LINKED], {
+      cwd: '/',
+      user: 'dot',
+    });
+    assert.deepEqual(dot, { status: 0, stdout: 'EACCES\nEACCES\n188:3\n', stderr: '' });
+    if (options.blocking) return;
+    const sudo = await kernel.run(['sudo', 'python3', '/tmp/probe.py', ...LINKED], {
+      cwd: '/',
+      user: 'cone',
+    });
+    assert.deepEqual(sudo, { status: 0, stdout: 'EACCES\nEACCES\n188:3\n', stderr: '' });
+  });
+}
+
+const SH_LINK_READS = [
+  'p=/sys/class/tty/ttyUSB3/dev; q=d/ttyUSB3/dev; mkdir w; cd w',
+  'ln -s $p f; ln -s ../../../sys/class/tty/ttyUSB3/dev r; ln -s /sys/class/tty d; ln -s f c; ln -s loop loop',
+  'cat f r $q c',
+  'stat -L -c "%i %d %f %h %u %g %s %Y" f r $q c $p | uniq | wc -l',
+  'stat -c %F f d/ttyUSB3; readlink d/ttyUSB3; readlink -f c; ls d',
+  'exec 3<f 4<$q 5<$p; read -n 2 a <&3; read b <&4; read c <&3; read -n 2 e <&5; echo "$a $b $c $e"',
+];
+
+const LINK_READS = [
+  '188:3',
+  '188:3',
+  '188:3',
+  '188:3',
+  '1',
+  'symbolic link',
+  'symbolic link',
+  '../../devices/virtual/tty/ttyUSB3',
+  '/sys/devices/virtual/tty/ttyUSB3/dev',
+  'ttyUSB3',
+  '18 188:3 8:3 18',
+];
+
+const SH_LINKS = [
+  ...SH_LINK_READS,
+  'ttyprobe stat f; ttyprobe lstat f; ttyprobe ls d; ttyprobe link d/ttyUSB3; ttyprobe access $q; ttyprobe nofollow f; ttyprobe nofollow $q',
+  'stat -L -c "%i %d %f %h %u %g %s %Y" /dev/fd/3 /dev/fd/4 $p | uniq | wc -l',
+  'cat loop; cat f/x; cat d/ttyUSB9/dev; echo x >f; : <>$q; chmod 600 f; touch $q',
+  '[ -r f ] && echo readable; [ -w f ] || echo unwritable',
+  'exec 6<f; read -n 2 m <&6; ln -sfn /sys/class/tty/ttyUSB3/uevent f; read -r j <c; read k <&6; echo "relinked $j $k"',
+  'rm f; echo plain >f; read l <c; echo "replaced $l $(cat /dev/fd/6)"',
+].join('\n');
+
+const SH_LINK_FORK = [
+  'exec 3<v/d/ttyUSB3/dev; read -n 2 g <&3',
+  '( read h <&3; read -n 2 o <v/d/ttyUSB3/dev; echo "child $h $o" ); read i <&3; echo "parent $? [$i]"',
+].join('\n');
+
+const SH_LINK_SWAP = [
+  'exec 3</tmp/v; : >/tmp/opened',
+  'while [ ! -e /tmp/swapped ]; do :; done',
+  '( read v <&3; echo "child $v" )',
+  'read w </tmp/v; echo "now $w"',
+].join('\n');
+
+for (const [name, options] of MODES) {
+  test(`Emscripten in ${name} mode: a link into /sys, as the file or a directory on the way, opens and stats the file it resolves to, with the walk's permissions (#2493)`, {
+    ...TIMEOUT,
+    skip: options.blocking !== undefined && NO_JSPI,
+  }, async (t) => {
+    const { kernel } = await booted(t, undefined, options);
+    await kernel.devices.add(BARE);
+    await linkUsers(kernel);
+    const as = (user, script, cwd = `/home/${user}`) =>
+      kernel.run(['bash', '-c', script], { cwd, user });
+    const links = await as('cone', SH_LINKS);
+    assert.deepEqual(links.stdout.split('\n'), [
+      ...LINK_READS,
+      'stat mode=100444 uid=0 gid=0',
+      'lstat mode=120777 uid=1000 gid=1000',
+      'ttyUSB3',
+      'link ../../devices/virtual/tty/ttyUSB3',
+      'access 0',
+      'nofollow Symbolic link loop',
+      'nofollow opened',
+      '1',
+      'readable',
+      'unwritable',
+      'relinked MAJOR=188 8:3',
+      'replaced plain 188:3',
+      '',
+    ]);
+    assert.deepEqual(links.stderr.split('\n'), [
+      'cat: loop: Symbolic link loop',
+      'cat: f/x: Not a directory',
+      'cat: d/ttyUSB9/dev: No such file or directory',
+      'bash: line 9: f: Read-only file system',
+      'bash: line 9: d/ttyUSB3/dev: Read-only file system',
+      "chmod: changing permissions of 'f': Read-only file system",
+      "touch: cannot touch 'd/ttyUSB3/dev': Read-only file system",
+      '',
+    ]);
+    const setup =
+      'mkdir v && ln -s /sys/class/tty v/d && ln -s /sys/class/tty/ttyUSB4/device/../../idVendor /tmp/v';
+    assert.equal((await as('cone', setup)).status, 0);
+    const forks = counted(t);
+    const fork = await as('cone', SH_LINK_FORK);
+    setTestSyscallHook(undefined);
+    assert.deepEqual(fork, { status: 0, stdout: 'child 8:3 18\nparent 1 []\n', stderr: '' });
+    assert.equal(forks('proc-fork'), 1);
+    const swapForks = counted(t);
+    const swap = await swapped(kernel, () => as('cone', SH_LINK_SWAP));
+    setTestSyscallHook(undefined);
+    assert.deepEqual(swap, { status: 0, stdout: 'child abcd\nnow 1234\n', stderr: '' });
+    assert.equal(swapForks('proc-fork'), 1);
+    const made = await as(
+      'cone',
+      'mkdir l && ln -s /sys/class/tty/ttyUSB3/dev l/f && ln -s /sys/class/tty l/d && chmod 700 .'
+    );
+    assert.equal(made.status, 0, made.stderr);
+    const denied = [
+      'cat: /home/cone/l/f: Permission denied',
+      'cat: /home/cone/l/d/ttyUSB3/dev: Permission denied',
+      '',
+    ].join('\n');
+    const dot = await as('dot', `for x in ${LINKED.join(' ')}; do cat $x; done`, '/');
+    assert.deepEqual([dot.stdout, dot.stderr], ['188:3\n', denied]);
+    if (options.blocking) return;
+    const sudo = await as('cone', `for x in ${LINKED.join(' ')}; do sudo cat $x; done`, '/');
+    assert.deepEqual([sudo.stdout, sudo.stderr], ['188:3\n', denied]);
+  });
+}
+
+test(
+  'bash in its glue, a control: the same links into /sys read and stat as their /sys files',
+  TIMEOUT,
+  async (t) => {
+    const { kernel } = await booted(t);
+    await kernel.devices.add(BARE);
+    await kernel.users.add({ name: 'cone' });
+    const r = await kernel.run(['bash', '-c', SH_LINK_READS.join('\n')], {
+      cwd: '/home/cone',
+      user: 'cone',
+    });
+    assert.deepEqual(r, { status: 0, stdout: `${LINK_READS.join('\n')}\n`, stderr: '' });
+  }
+);
+
+const PY_BACKED = [
+  'import errno, os, sys',
+  "p = '/sys/class/tty/ttyUSB3/'",
+  'def fails(step):',
+  '    try:',
+  '        os.close(step())',
+  "        return 'ok'",
+  '    except OSError as e:',
+  '        return errno.errorcode[e.errno]',
+  'def seen(x):',
+  '    fd = os.open(x, os.O_RDONLY)',
+  '    s, t = os.fstat(fd), os.stat(x)',
+  '    data = os.read(fd, 64).split()[0].decode()',
+  '    os.close(fd)',
+  '    return (data, oct(s.st_mode), s.st_uid, s.st_ino == t.st_ino)',
+  'os.chdir(sys.argv[1])',
+  "for x in (p + 'dev', 'f', 'd/ttyUSB3/dev', p + 'uevent', 'u', 'd/ttyUSB3/uevent'):",
+  '    print(x, *seen(x))',
+  "print(os.stat('f').st_ino == os.stat('d/ttyUSB3/dev').st_ino != os.stat(p + 'dev').st_ino, os.stat('u').st_ino == os.stat(p + 'uevent').st_ino)",
+  "own = [fails(lambda: os.open('f', os.O_WRONLY))] if sys.argv[2:] else []",
+  "print(*own, *[fails(lambda: os.open(x, flags, 0o644)) for x in ('u', 'd/ttyUSB3/uevent') for flags in (os.O_WRONLY, os.O_WRONLY | os.O_CREAT, os.O_RDWR)])",
+  'print(sorted(os.listdir(p)))',
+].join('\n');
+
+const BACKED = [
+  '/sys/class/tty/ttyUSB3/dev 188:3 0o100444 0 True',
+  'f physical 0o100644 0 True',
+  'd/ttyUSB3/dev physical 0o100644 0 True',
+  '/sys/class/tty/ttyUSB3/uevent MAJOR=188 0o100444 0 True',
+  'u MAJOR=188 0o100444 0 True',
+  'd/ttyUSB3/uevent MAJOR=188 0o100444 0 True',
+  'True True',
+  'EACCES EROFS EROFS EROFS EROFS EROFS EROFS',
+  "['dev', 'subsystem', 'uevent']",
+  '',
+];
+
+const SH_BACKED = [
+  'cd "$1"',
+  'for x in /sys/class/tty/ttyUSB3/dev f d/ttyUSB3/dev /sys/class/tty/ttyUSB3/uevent u d/ttyUSB3/uevent; do read -r v <$x; echo "$x $v $(stat -L -c "%f %u" $x)"; done',
+  ': >>f; : >>u; : <>d/ttyUSB3/uevent; ls /sys/class/tty/ttyUSB3 | tr "\\n" " "',
+].join('\n');
+
+for (const [name, options] of MODES) {
+  test(`Emscripten in ${name} mode and WASIX on its host, with a physical /sys on the root file system: a link reaches the generated file only where the file system has no file of its own, and that one stays read-only, for root too (#2493)`, {
+    ...TIMEOUT,
+    skip: options.blocking !== undefined && NO_JSPI,
+  }, async (t) => {
+    const { kernel } = await booted(t, ['wasm-bash', 'wasm-coreutils', 'wasix-python'], options);
+    await kernel.devices.add(BARE);
+    await kernel.users.add({ name: 'cone' });
+    await kernel.writeFile('/sys/class/tty/ttyUSB3/dev', 'physical\n');
+    await kernel.writeFile('/tmp/backed.py', PY_BACKED);
+    const links = (at) =>
+      `import os; os.mkdir('${at}'); [os.symlink(t, '${at}/' + l) for t, l in [('/sys/class/tty/ttyUSB3/dev', 'f'), ('/sys/class/tty/ttyUSB3/uevent', 'u'), ('/sys/class/tty', 'd')]]`;
+    for (const [user, at] of [
+      ['cone', '/home/cone/p'],
+      [undefined, '/root/p'],
+    ]) {
+      const as = (argv) => kernel.run(argv, { cwd: '/', ...(user && { user }) });
+      assert.equal((await as(['python3', '-c', links(at)])).status, 0, at);
+      const py = await as(['python3', '/tmp/backed.py', at, ...(user ? [user] : [])]);
+      assert.equal(py.stderr, '', at);
+      const shown = user ? BACKED : BACKED.map((line) => line.replace('EACCES ', ''));
+      assert.deepEqual(py.stdout.split('\n'), shown, at);
+      if (!user) continue;
+      const sh = await as(['bash', '-c', SH_BACKED, 'bash', at]);
+      assert.deepEqual(sh.stdout.split('\n'), [
+        '/sys/class/tty/ttyUSB3/dev 188:3 8124 0',
+        'f physical 81a4 0',
+        'd/ttyUSB3/dev physical 81a4 0',
+        '/sys/class/tty/ttyUSB3/uevent MAJOR=188 8124 0',
+        'u MAJOR=188 8124 0',
+        'd/ttyUSB3/uevent MAJOR=188 8124 0',
+        'dev subsystem uevent ',
+      ]);
+      assert.deepEqual(sh.stderr.split('\n'), [
+        'bash: line 3: f: Permission denied',
+        'bash: line 3: u: Read-only file system',
+        'bash: line 3: d/ttyUSB3/uevent: Read-only file system',
+        '',
+      ]);
+    }
+  });
+}
