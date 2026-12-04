@@ -107,6 +107,7 @@ export type ForkStream =
   | KernelStreamEntry
   | ForkDirectoryStream
   | ForkPinnedStream
+  | { released: number }
   | { fd: number; path: string; flags: number };
 
 export interface InheritedFd {

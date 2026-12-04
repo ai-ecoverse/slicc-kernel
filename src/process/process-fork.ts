@@ -13,6 +13,7 @@ import type {
   KernelStreamEntry,
   PinnedObject,
 } from '../kernel/protocol.ts';
+import type { DirectoryLease } from '../realm/live-directory.ts';
 import { inheritedDirectory, type LiveFsNode } from '../realm/live-vfs-fs.ts';
 import type { SyncFsBridgeStat } from '../realm/sync-fs-wire.ts';
 import type { SyncSabTransport } from '../realm/sync-sab-bridge.ts';
@@ -169,7 +170,21 @@ export function describeForFork(
     const entry = streamEntry(Fs, stream, described);
     if (entry) out.push(entry);
   }
-  return out;
+  return [...out, ...enclosingOnly(Fs)];
+}
+
+function enclosingOnly(Fs: ProcessFs): ForkStream[] {
+  const visible = new Set<DirectoryLease>();
+  const enclosing = new Set<DirectoryLease>();
+  for (const stream of Fs.streams) {
+    if (stream?.sliccDirectory) visible.add(stream.sliccDirectory);
+    const outer = (stream as { sliccEnclosing?: DirectoryLease } | null | undefined)
+      ?.sliccEnclosing;
+    if (outer) enclosing.add(outer);
+  }
+  return [...enclosing]
+    .filter((lease) => !visible.has(lease))
+    .map((lease) => ({ released: lease.fd }));
 }
 
 function pinnedEntry(
@@ -567,6 +582,14 @@ export function restoreForkedStreams(
   for (const stream of Fs.streams) if (stream) Fs.closeStream(stream.fd);
   const directories = new Map<number, ProcessStream>();
   for (const entry of table) {
+    if ('released' in entry) {
+      transport.call(
+        { op: 'fd-close', fd: entry.released, directoryLease: true },
+        Infinity,
+        'release enclosing directory'
+      );
+      continue;
+    }
     if ('directory' in entry) {
       placeDirectory(Fs, transport, entry, directories);
     } else if ('pinned' in entry) {
