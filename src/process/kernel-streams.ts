@@ -1247,8 +1247,34 @@ export class KernelStreams {
       }
       this.attach(this.Fs.getStream(fds.readable_fd) as ProcessStream, read, false);
       this.attach(this.Fs.getStream(fds.writable_fd) as ProcessStream, write, false);
+      this.sharePipeIdentity([fds.readable_fd, fds.writable_fd]);
       return fds;
     };
+  }
+
+  private sharePipeIdentity(fds: number[]): void {
+    const { fifoStat } = this.sys;
+    if (!fifoStat) return;
+    let identity: Pick<SyncFsBridgeStat, 'dev' | 'ino'> | undefined;
+    for (const fd of fds) {
+      const end = this.Fs.getStream(fd) as ProcessStream;
+      const getattr = end.stream_ops.getattr;
+      if (!getattr) continue;
+      end.stream_ops = {
+        ...end.stream_ops,
+        getattr: (stream) => {
+          const kfd = stream.sliccKernelFd;
+          if (!identity && kfd !== undefined) {
+            const st = this.call(() => fifoStat.call(this.sys, kfd));
+            identity = {
+              ...(st?.dev !== undefined && { dev: st.dev }),
+              ...(st?.ino !== undefined && { ino: st.ino }),
+            };
+          }
+          return { ...getattr(stream), ...identity };
+        },
+      };
+    }
   }
 
   private restarting<T>(syscall: () => T): T {
