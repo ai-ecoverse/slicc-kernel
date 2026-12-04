@@ -212,10 +212,9 @@ for (const [mode, options] of MODES) {
     assert.equal(calls['proc-fork'], 2, 'bash forks each command of the pipeline');
     assert.equal(calls['proc-exec'], 2, 'and each fork execs stdiopath');
     assert.equal(agreeing(rows), 2 * 3 * ALIASES.length * OPENS.length);
-    const end = kernel ? /^fifo same path inert keep$/ : /^fifo (same|other) path inert keep$/;
     for (const spelling of ALIASES) {
-      assert.match(rows.get(`w@1 1 ${spelling} path`), end);
-      assert.match(rows.get(`r@0 0 ${spelling} path`), end);
+      assert.equal(rows.get(`w@1 1 ${spelling} path`), 'fifo same path inert keep');
+      assert.equal(rows.get(`r@0 0 ${spelling} path`), 'fifo same path inert keep');
     }
     for (const who of ['w', 'r']) {
       for (const slot of ['0', '1', '2']) {
