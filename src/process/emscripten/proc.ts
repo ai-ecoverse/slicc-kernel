@@ -50,11 +50,11 @@ function restartedCall(ctx: EmContext, req: Parameters<EmContext['call']>[0]): u
   }
 }
 
-function slot(ctx: EmContext, fd: number): ChildStdio {
+function slot(ctx: EmContext, fd: number, n: number): ChildStdio {
   const e = fd >= 0 ? ctx.host.fds.find(fd) : undefined;
-  if (!e) return { none: true };
-  if (e.type === 'kernel') return { fd };
-  if (e.type === 'dir') return { dir: e.path };
+  if (!e) return fd < 0 ? { none: true } : { closed: true };
+  if (fd === n && ctx.host.fds.cloexec.has(fd)) return { closed: true };
+  if (e.type === 'kernel' || e.type === 'dir') return { fd };
   if (e.type === 'device') return { device: e.device, ...(e.access ? { access: e.access } : {}) };
   return { none: true };
 }
@@ -64,7 +64,7 @@ function inherited(ctx: EmContext, actions: Array<[number, number]>): InheritedS
   const table = new Map<number, { slot: InheritedSlot | undefined; cloexec: boolean }>();
   for (const entry of fds.snapshot()) {
     const cloexec = fds.cloexec.has(entry.fd);
-    if (entry.type === 'kernel')
+    if (entry.type === 'kernel' || (entry.type === 'dir' && entry.preopen === undefined))
       table.set(entry.fd, { slot: { fd: entry.fd, kernel: entry.fd }, cloexec });
     else if (entry.type === 'device') {
       const access = entry.access ? { access: entry.access } : {};
@@ -74,13 +74,8 @@ function inherited(ctx: EmContext, actions: Array<[number, number]>): InheritedS
   for (const [target, source] of actions) {
     if (target <= 2) continue;
     const from = source >= 0 ? table.get(source) : undefined;
-    if (from?.slot) {
-      const moved =
-        'kernel' in from.slot
-          ? { fd: target, kernel: from.slot.kernel }
-          : { ...from.slot, fd: target };
-      table.set(target, { slot: moved, cloexec: false });
-    } else table.delete(target);
+    if (from?.slot) table.set(target, { slot: { ...from.slot, fd: target }, cloexec: false });
+    else table.delete(target);
   }
   const out: InheritedSlot[] = [];
   for (const [fd, { slot: s, cloexec }] of table) {
@@ -150,7 +145,7 @@ function spawnChild(
     return -errno;
   }
   const stdio: ChildStdio[] = [];
-  for (let n = 0; n < 3; n++) stdio.push(slot(ctx, req.stdio[n] ?? -1));
+  for (let n = 0; n < 3; n++) stdio.push(slot(ctx, req.stdio[n] ?? -1, n));
   const inherit = inherited(ctx, req.actions);
   const spawn = {
     op: 'proc-spawn' as const,

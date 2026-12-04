@@ -3,6 +3,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import wabt from 'wabt';
 import { createNodeKernel, memoryRoot } from '../../dist/node.js';
 import { setTestSyscallHook } from '../../dist/testing.js';
 import { MemoryMeta } from '../../src/fs/meta.ts';
@@ -368,6 +369,141 @@ test(
     );
     assert.equal(forks, 0, 'unheld /dev/shm must not be passed by name to a kernel child');
     assert.deepEqual(refused, { status: 0, stdout: 'inherited\n', stderr: '' });
+  }
+);
+
+for (const [emscripten, blocking, user] of [
+  ['glue', 'sync', 'root'],
+  ['glue', 'sync', 'cone'],
+  ['kernel', 'sync', 'cone'],
+  ['kernel', 'async', 'cone'],
+]) {
+  test(`spawn and exec preserve a removed directory on stdio (${emscripten}, ${blocking}, ${user}, #2370)`, {
+    ...TIMEOUT,
+    skip: blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const kernel = await createNodeKernel({ emscripten, blocking, users: 'enforce' });
+    t.after(() => kernel.terminate());
+    await kernel.users.add({ name: 'cone' });
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    const opts = { cwd: '/tmp', user };
+    const check =
+      'for n in 0 1 2 80; do test -d /dev/fd/$n && ! test /dev/fd/$n -ef d || exit 41; done';
+    const script = [
+      'set -e; mkdir d; exec 0<d 80<&0',
+      'rmdir d; mkdir d',
+      `/bin/bash -c '${check}' 1<&0 2<&0`,
+      'printf "spawned\\n"',
+      `exec /bin/bash -c '${check}' 1<&0 2<&0`,
+    ].join('\n');
+    assert.deepEqual(await kernel.run(['bash', '-c', script], opts), {
+      status: 0,
+      stdout: 'spawned\n',
+      stderr: '',
+    });
+  });
+}
+
+for (const blocking of ['sync', 'async']) {
+  test(`WASIX directory inheritance uses the fd and filters close-on-exec (${blocking}, #2370)`, {
+    ...TIMEOUT,
+    skip: blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const k = await createNodeKernel({ blocking, users: 'enforce' });
+    t.after(() => k.terminate());
+    await k.users.add({ name: 'cone' });
+    await install(k, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    const mod = (await wabt()).parseWat(
+      'dir-stat.wat',
+      `(module
+      (import "wasi_snapshot_preview1" "fd_filestat_get" (func $stat (param i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+      (memory (export "memory") 1)
+      (func $dir (param $fd i32) (param $p i32)
+        (if (call $stat (local.get $fd) (local.get $p)) (then (call $exit (i32.const 21))))
+        (if (i32.ne (i32.load8_u offset=16 (local.get $p)) (i32.const 3)) (then (call $exit (i32.const 22))))
+        (if (i64.ne (i64.load offset=24 (local.get $p)) (i64.const 0)) (then (call $exit (i32.const 23)))))
+      (func (export "_start")
+        (call $dir (i32.const 0) (i32.const 0)) (call $dir (i32.const 80) (i32.const 64))
+        (if (i64.ne (i64.load (i32.const 8)) (i64.load (i32.const 72))) (then (call $exit (i32.const 24))))
+        (if (i32.ne (call $stat (i32.const 2) (i32.const 0)) (i32.const 8)) (then (call $exit (i32.const 26))))
+        (if (i32.ne (call $stat (i32.const 81) (i32.const 0)) (i32.const 8)) (then (call $exit (i32.const 25))))))`
+    );
+    await k.writeFile('/tmp/dir-stat.wasm', mod.toBinary({}).buffer, { mode: 0o755 });
+    mod.destroy();
+    const parent = `import os
+os.mkdir('d'); d=os.open('d',os.O_RDONLY|os.O_DIRECTORY)
+for fd in (0,2,80,81): os.dup2(d,fd)
+os.close(d); os.set_inheritable(81,False); os.set_inheritable(2,False)
+os.rmdir('d'); os.mkdir('d')
+prog='/tmp/dir-stat.wasm'; args=[prog]
+pid=os.posix_spawn(prog,args,os.environ); rc=os.waitstatus_to_exitcode(os.waitpid(pid,0)[1]); assert rc==0,rc
+print('spawned',flush=True); os.execve(prog,args,os.environ)`;
+    const r = await k.run(['python3', '-c', parent], { cwd: '/tmp', user: 'cone' });
+    assert.deepEqual(r, { status: 0, stdout: 'spawned\n', stderr: '' });
+  });
+}
+
+test(
+  'a JS child can pass its inherited directory fd to a glue child after a rename (#2370)',
+  TIMEOUT,
+  async (t) => {
+    const k = await createNodeKernel({ users: 'enforce' });
+    t.after(() => k.terminate());
+    await k.users.add({ name: 'cone' });
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(k, name);
+    await k.writeFile(
+      '/node_modules/dirrelay/package.json',
+      JSON.stringify({
+        name: 'dirrelay',
+        slicc: { commands: { dirrelay: { abi: 'js', module: 'relay.mjs' } } },
+      })
+    );
+    await k.writeFile(
+      '/node_modules/dirrelay/relay.mjs',
+      `export default async function main(ctx) {
+    if ((await ctx.fdStatus(0)).type !== 'directory') throw Error('expected directory stdin');
+    const argv = ['bash','-c','test /dev/fd/0 -ef moved && test /dev/fd/80 -ef moved && ! test /dev/fd/80 -ef d'];
+    for (const child of [await ctx.spawn({argv,fds:{80:0}}),ctx.sync.spawn({argv,fds:{80:0}})]) {
+      if ((await child.wait()).status !== 0) throw Error('changed directory');
+    }
+  }`
+    );
+    const r = await k.run(
+      ['bash', '-c', 'set -e; mkdir d; exec 0<d; mv d moved; mkdir d; dirrelay'],
+      { cwd: '/tmp', user: 'cone' }
+    );
+    assert.deepEqual(r, { status: 0, stdout: '', stderr: '' });
+  }
+);
+
+test(
+  'a spawned glue child accepts fixed root directories but not an unheld directory (#2370)',
+  TIMEOUT,
+  async (t) => {
+    const k = await createNodeKernel({ emscripten: 'glue', users: 'enforce' });
+    t.after(() => k.terminate());
+    await k.users.add({ name: 'cone' });
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(k, name);
+    await install(k, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+    const opts = { cwd: '/tmp', user: 'cone' };
+    const check = 'test /dev/fd/0 -ef "$1" && test /dev/fd/80 -ef "$1"';
+    const script = `set -e; for p in / /dev /proc /sys; do exec 80<"$p"; /bin/bash -c '${check}' child "$p" <&80; done`;
+    assert.deepEqual(await k.run(['bash', '-c', script], opts), {
+      status: 0,
+      stdout: '',
+      stderr: '',
+    });
+    const probe = `import errno,os
+fd=os.open('/dev/shm',os.O_RDONLY|os.O_DIRECTORY)
+try: os.posix_spawn('/bin/true',['true'],os.environ,file_actions=[(os.POSIX_SPAWN_DUP2,fd,0)])
+except OSError as e: assert e.errno==errno.ENOTSUP,e
+else: raise AssertionError('passed an unheld directory')`;
+    assert.deepEqual(await k.run(['python3', '-c', probe], opts), {
+      status: 0,
+      stdout: '',
+      stderr: '',
+    });
   }
 );
 

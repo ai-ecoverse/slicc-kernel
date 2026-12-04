@@ -225,7 +225,7 @@ export class WasixProcess {
   }
 
   private childStdio(fd: number, keep: ReadonlySet<number>): ChildStdio {
-    if (!keep.has(fd)) return { none: true };
+    if (!keep.has(fd)) return this.host.fds.cloexec.has(fd) ? { closed: true } : { none: true };
     const entry = this.host.fds.get(fd);
     if (entry.type === 'device')
       return { device: entry.device, ...(entry.access ? { access: entry.access } : {}) };

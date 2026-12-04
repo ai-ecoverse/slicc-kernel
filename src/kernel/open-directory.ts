@@ -2,6 +2,7 @@ import { type Guard, heldChmodMode, heldRetimable } from '../fs/dac.ts';
 import { mayChown } from '../fs/owners.ts';
 import { type FsStat, fsError } from '../fs/types.ts';
 import type { Cred } from './cred.ts';
+import type { OpenFile } from './fd-table.ts';
 import { DIRECTORY_RETRIES, type HeldDirectory } from './held-cwd.ts';
 import type { WasmSyscall } from './process.ts';
 
@@ -15,6 +16,8 @@ export interface DirectoryLocation {
   dir: string;
   detached?: true;
 }
+
+export const directories = new WeakMap<OpenFile, OpenDirectory>();
 
 export class OpenDirectory implements HeldDirectory {
   readonly meta: DirectoryLocation;

@@ -187,7 +187,7 @@ export class WasiFds {
     }>,
     root = false
   ): void {
-    for (const fd of [0, 1, 2]) this.table.set(fd, this.stdioEntry(fd));
+    for (const fd of [0, 1, 2]) this.adoptStdio(fd);
     const preopens = this.preopens(cwd, root);
     const top = 3 + preopens.length;
     for (const { fd, kind, dir, flags, device } of inherited) {
@@ -225,7 +225,7 @@ export class WasiFds {
 
   adoptCopy(fd: number): number {
     const at = this.kernel.call({ op: 'fd-dup', fd, min: 3 }) as number;
-    this.table.set(at, this.stdioEntry(at));
+    this.adoptStdio(at);
     return at;
   }
 
@@ -341,16 +341,19 @@ export class WasiFds {
     }
   }
 
-  private stdioEntry(fd: number): WasiEntry {
-    let info: FdInfo;
+  private adoptStdio(fd: number): void {
+    let info: FdInfo | undefined;
     try {
       info = this.kernel.call({ op: 'fd-info', fd }) as FdInfo;
-    } catch {
-      return kernelEntry();
+    } catch (err) {
+      if ((err as { code?: string }).code === 'EBADF') return;
     }
-    return info?.meta && 'dir' in info.meta
-      ? { type: 'dir', path: info.meta.dir, ...preopenOf(info.meta) }
-      : { ...kernelEntry(), ...(info?.pathOnly && { pathOnly: true }) };
+    this.table.set(
+      fd,
+      info?.meta && 'dir' in info.meta
+        ? { type: 'dir', path: info.meta.dir, ...preopenOf(info.meta) }
+        : { ...kernelEntry(), ...(info?.pathOnly && { pathOnly: true }) }
+    );
   }
 
   private fetch(fd: number): WasiEntry | undefined {
@@ -680,7 +683,8 @@ export class WasiFds {
           this.cloexec.has(fd),
         ]);
     for (const [fd, e, cloexec] of all) {
-      if (cloexec || (fd > 2 && (e.type !== 'kernel' || this.implicitCloexec))) continue;
+      const inherit = e.type === 'kernel' || (e.type === 'dir' && e.preopen === undefined);
+      if (cloexec || (fd > 2 && (!inherit || this.implicitCloexec))) continue;
       out.add(fd);
     }
     return out;

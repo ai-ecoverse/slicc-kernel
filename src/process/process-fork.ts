@@ -1,4 +1,5 @@
 import { type DetachedInode, detachedInode } from '../fs/detached-inode.ts';
+import { type FixedDirectory, fixedDirectoryPath } from '../fs/dev-removal.ts';
 import type { InheritedSlot } from '../kernel/children.ts';
 import type { DeviceAccess, DeviceMeta, KernelDevice } from '../kernel/fd-table.ts';
 import type { ForkDirectoryStream, ForkStream, KernelStreamEntry } from '../kernel/protocol.ts';
@@ -114,16 +115,22 @@ export function vfsPromoter(
   };
 }
 
-const fixedRoots = new Set(['/', '/dev', '/proc', '/sys']);
-
-function fixedDirectory(Fs: ProcessFs, stream: ProcessStream): boolean {
+function fixedDirectory(Fs: ProcessFs, stream: ProcessStream): FixedDirectory | undefined {
   const path = stream.path;
-  return (
-    !!path &&
-    fixedRoots.has(path) &&
+  if (
+    fixedDirectoryPath(path) &&
     (path === '/' ? Object.is(Fs.root, stream.node) : !('live' in stream.node)) &&
     Fs.lookupPath?.(path, { follow: false }).node === stream.node
-  );
+  )
+    return path;
+}
+
+export function directorySlot(Fs: ProcessFs, stream: ProcessStream) {
+  if (stream.sliccDirectory) return { fd: stream.sliccDirectory.fd };
+  if (((stream.node?.mode ?? 0) & 0o170000) !== 0o040000) return;
+  const dir = fixedDirectory(Fs, stream);
+  if (!dir) throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
+  return { dir, ...(stream.flags & O_PATH && { pathOnly: true as const }) };
 }
 
 export function describeForFork(
@@ -218,7 +225,7 @@ export function describeInherited(
   const out: InheritedSlot[] = [];
   for (const [fd, stream] of slots) {
     promote(stream);
-    const slot = inheritedSlot(fd, stream);
+    const slot = inheritedSlot(Fs, fd, stream);
     if (slot) out.push(slot);
   }
   return out;
@@ -231,8 +238,14 @@ export function deviceOfStream(stream: ProcessStream): DeviceMeta | undefined {
   return { device, ...(access ? { access } : {}) };
 }
 
-function inheritedSlot(fd: number, stream: ProcessStream): InheritedSlot | undefined {
+function inheritedSlot(
+  Fs: ProcessFs,
+  fd: number,
+  stream: ProcessStream
+): InheritedSlot | undefined {
   if (stream.sliccKernelFd === undefined) {
+    const dir = directorySlot(Fs, stream);
+    if (dir) return dir.fd !== undefined ? { fd, kernel: dir.fd } : { fd, ...dir };
     const device = deviceOfStream(stream);
     return device ? { fd, ...device } : undefined;
   }
@@ -301,24 +314,31 @@ export function placeKernelStream(
   return stream;
 }
 
-function restoreDirectory(
+export function restoreDirectory(
   Fs: ProcessFs,
   transport: SyncSabTransport,
-  entry: ForkDirectoryStream
+  entry: Pick<ForkDirectoryStream, 'fd' | 'directory' | 'flags' | 'position'>,
+  fixed?: string
 ): ProcessStream {
   const result = transport.call(
     { op: 'fd-directory-state', fd: entry.directory, full: true, directoryLease: true },
     Infinity,
     'inherit directory'
   );
-  if (!result.ok || result.kind !== 'json' || !result.json)
+  if (!result.ok || result.kind !== 'json')
     throw new Fs.ErrnoError(wasiErrno(result.ok ? 'EBADF' : result.errno));
+  if (!result.json) {
+    if (!fixedDirectoryPath(fixed)) throw new Fs.ErrnoError(wasiErrno('EBADF'));
+    const stream = Fs.open(fixed, 0o200000 | (entry.flags & O_PATH));
+    return place(Fs, stream, entry.fd);
+  }
   const state = result.json as { path: string; stat: SyncFsBridgeStat; pathOnly?: true };
   if (Boolean(entry.flags & O_PATH) !== Boolean(state.pathOnly))
     throw new Fs.ErrnoError(wasiErrno('EBADF'));
   return Fs.createStream(
     {
       ...inheritedDirectory(Fs, entry.directory, state.path, state.stat, !!state.pathOnly),
+      path: `/proc/self/fd/${entry.fd}`,
       seekable: true,
       flags: entry.flags,
       position: entry.position,

@@ -1,3 +1,4 @@
+import { type FixedDirectory, fixedDirectoryPath } from '../fs/dev-removal.ts';
 import type { BlockedMask } from '../realm/sync-sab-wire.ts';
 import type { SudoFiles } from '../sudo-files.ts';
 import type { Cred } from './cred.ts';
@@ -13,7 +14,23 @@ import {
 } from './fd-table.ts';
 import type { HeldDirectory } from './held-cwd.ts';
 import type { TerminalClaim } from './jobs.ts';
+import { directories } from './open-directory.ts';
 import type { ForkState } from './protocol.ts';
+
+type RootSlot = { dir: FixedDirectory; pathOnly?: true };
+
+function rootDirectory(slot: RootSlot): OpenFile {
+  if (!fixedDirectoryPath(slot.dir)) throw new KernelError('ENOTSUP');
+  return heldFile({ dir: slot.dir, ...(slot.pathOnly && { pathOnly: true }) });
+}
+
+function inheritFile(source: FdTable, fd: number): OpenFile {
+  const open = source.get(fd);
+  const meta = open.file.heldMeta;
+  if (meta && 'dir' in meta && !directories.has(open) && !fixedDirectoryPath(meta.dir))
+    throw new KernelError('ENOTSUP');
+  return open.retain();
+}
 
 export type ChildStdio =
   | { fd: number }
@@ -21,7 +38,8 @@ export type ChildStdio =
   | { capture: true; max?: number; overflow?: () => void; control?: CaptureControl }
   | { sameAs: number }
   | { none: true }
-  | { dir: string }
+  | { closed: true }
+  | RootSlot
   | DeviceMeta;
 
 export interface CaptureControl {
@@ -30,7 +48,7 @@ export interface CaptureControl {
   ended(): void;
 }
 
-export type InheritedSlot = { fd: number; kernel: number } | ({ fd: number } & DeviceMeta);
+export type InheritedSlot = { fd: number } & ({ kernel: number } | DeviceMeta | RootSlot);
 
 export interface ChildSpawnRequest {
   childPid?: number;
@@ -257,6 +275,7 @@ export class ChildTable {
     const captured = new Map<number, Uint8Array[]>();
     try {
       for (const [n, slot] of stdio.entries()) {
+        if ('closed' in slot) continue;
         fds.installAt(
           n,
           'sameAs' in slot
@@ -271,7 +290,10 @@ export class ChildTable {
           fds.installAt(slot.fd, deviceFile(slot.device, slot.access));
           continue;
         }
-        fds.installAt(slot.fd, source.get(slot.kernel).retain());
+        fds.installAt(
+          slot.fd,
+          'dir' in slot ? rootDirectory(slot) : inheritFile(source, slot.kernel)
+        );
       }
     } catch (e) {
       await fds.closeAll();
@@ -336,10 +358,10 @@ export class ChildTable {
     captured: Map<number, Uint8Array[]>,
     source: FdTable
   ): OpenFile {
-    if ('fd' in slot) return source.get(slot.fd).retain();
+    if ('fd' in slot) return inheritFile(source, slot.fd);
     if ('input' in slot) return bytesSource(slot.input);
     if ('device' in slot) return deviceFile(slot.device, slot.access);
-    if ('dir' in slot) return heldFile({ dir: slot.dir });
+    if ('dir' in slot) return rootDirectory(slot);
     if ('capture' in slot) {
       const chunks: Uint8Array[] = [];
       captured.set(n, chunks);

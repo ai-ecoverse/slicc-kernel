@@ -6,16 +6,15 @@ import { defaultAction, SIG, sigbit } from '../kernel/signals.ts';
 import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
 import type { SyncSabTransport } from '../realm/sync-sab-bridge.ts';
 import type { ProcessFs, ProcessStream } from './kernel-streams.ts';
-import { deviceOfStream } from './process-fork.ts';
+import { closesOnExec } from './process-fds.ts';
+import { deviceOfStream, directorySlot } from './process-fork.ts';
 import type { HttpKernel } from './process-http.ts';
 import { lockPromoters } from './process-locks.ts';
 import type { SocketKernel } from './process-sockets.ts';
 import type { Owner } from './realm-user.ts';
 import { wasiErrno } from './wasi-errno.ts';
 
-const S_IFMT = 0o170000;
 const UNSEEDED = sigbit(SIG.KILL) | sigbit(SIG.STOP) | 1;
-const S_IFDIR = 0o040000;
 
 const POLLIN = 0x001;
 const POLLOUT = 0x004;
@@ -178,7 +177,7 @@ function forkRestarted(
   });
 }
 
-function afterFlush(beforeSpawn: () => void, next: () => number = () => 0): number {
+function afterFlush(beforeSpawn: () => void, next: () => number): number {
   try {
     beforeSpawn();
     return next();
@@ -303,12 +302,12 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
 
   const slot = (fd: number, n: number, promote?: (stream: ProcessStream) => void): ChildStdio => {
     const stream = fd >= 0 ? Fs.getStream(fd) : null;
-    if (!stream) return { none: true };
+    if (!stream) return fd < 0 ? { none: true } : { closed: true };
+    if (fd === n && closesOnExec(stream)) return { closed: true };
     promote?.(stream);
     if (stream.sliccKernelFd !== undefined) return { fd: stream.sliccKernelFd };
-    if (stream.sliccDirectory) return { fd: stream.sliccDirectory.fd };
-
-    if (((stream.node?.mode ?? 0) & S_IFMT) === S_IFDIR && stream.path) return { dir: stream.path };
+    const directory = directorySlot(Fs, stream);
+    if (directory) return directory;
     const device = deviceOfStream(stream);
     if (device) return device;
     return n === 0 ? { input: drain(Fs, stream) } : { capture: true };
@@ -363,8 +362,6 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
     actions: ReadonlyArray<readonly [number, number]> | undefined,
     exec: boolean
   ): number => {
-    const unflushed = afterFlush(deps.beforeSpawn);
-    if (unflushed < 0) return unflushed;
     const promote = deps.stdioPromoter?.();
     const stdio = [0, 1, 2].map((n) => slot(fds[n] ?? -1, n, promote));
     const inherit = deps.inherit?.(actions) ?? [];
@@ -400,7 +397,9 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
 
   return {
     spawn(file, argv, env, cwd, fds, actions) {
-      return spawnChild(file, argv, env, cwd, fds, actions, false);
+      return afterFlush(deps.beforeSpawn, () =>
+        spawnChild(file, argv, env, cwd, fds, actions, false)
+      );
     },
     fork(state) {
       const snapshotAt = deps.deliveries?.();
@@ -413,7 +412,9 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
     select: (read, write, timeoutMs) => anySelect(Fs, transport, read, write, timeoutMs),
     execWait: execWait,
     execve(file, argv, env, cwd) {
-      const pid = spawnChild(file, argv, env, cwd, [0, 1, 2], undefined, true);
+      const pid = afterFlush(deps.beforeSpawn, () =>
+        spawnChild(file, argv, env, cwd, [0, 1, 2], undefined, true)
+      );
       if (pid < 0) return pid;
       const status = execWait(pid);
       execCaptures.get(pid)?.();

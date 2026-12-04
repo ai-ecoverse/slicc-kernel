@@ -80,6 +80,7 @@ import {
   describeForFork,
   describeInherited,
   placeKernelStream,
+  restoreDirectory,
   restoreForkedStreams,
   vfsPromoter,
 } from './process-fork.ts';
@@ -373,12 +374,16 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
   };
 }
 
-export function wireKernelFd(Fs: ProcessFs, streams: KernelStreams, entry: InheritedFd): void {
-  if (
-    entry.dir !== undefined &&
-    openAt(Fs, entry.fd, entry.dir, O_DIRECTORY | ((entry.flags ?? 0) & O_PATH))
-  )
+export function wireKernelFd(
+  Fs: ProcessFs,
+  streams: KernelStreams,
+  entry: InheritedFd,
+  transport: SyncSabTransport
+): void {
+  if (entry.dir !== undefined) {
+    wireDirectory(Fs, transport, entry.fd, entry.dir, entry.flags ?? 0);
     return;
+  }
   if (entry.device && openDevice(Fs, entry.fd, entry.device)) return;
 
   placeKernelStream(Fs, streams, {
@@ -408,10 +413,20 @@ function openDevice(Fs: ProcessFs, fd: number, meta: DeviceMeta): boolean {
   return openAt(Fs, fd, `/dev/${meta.device}`, accessMode(meta.access));
 }
 
-function openHeld(Fs: ProcessFs, fd: number, meta: HeldMeta): boolean {
-  return 'dir' in meta
-    ? openAt(Fs, fd, meta.dir, (meta.pathOnly ? O_PATH : O_RDONLY) | O_DIRECTORY)
-    : openDevice(Fs, fd, meta);
+function wireDirectory(
+  Fs: ProcessFs,
+  transport: SyncSabTransport,
+  fd: number,
+  dir: string,
+  flags: number
+): void {
+  if (Fs.getStream(fd)) Fs.closeStream(fd);
+  restoreDirectory(
+    Fs,
+    transport,
+    { fd, directory: fd, flags: O_DIRECTORY | (flags & O_PATH), position: 0 },
+    dir
+  );
 }
 
 function openAt(Fs: ProcessFs, fd: number, path: string, flags: number): boolean {
@@ -437,15 +452,35 @@ const PLACED: ReadonlySet<string> = new Set([
   'sealed',
 ]);
 
-export function wireKernelStdio(Fs: ProcessFs, streams: KernelStreams, sys?: ProcessSys): void {
+function stdioKind(Fs: ProcessFs, sys: ProcessSys, fd: number) {
+  try {
+    return sys.kind?.(fd);
+  } catch (err) {
+    if ((err as SyscallError).code !== 'EBADF') throw err;
+    Fs.closeStream(fd);
+    return null;
+  }
+}
+
+export function wireKernelStdio(
+  Fs: ProcessFs,
+  streams: KernelStreams,
+  sys: ProcessSys,
+  transport: SyncSabTransport
+): void {
   for (const fd of [0, 1, 2]) {
     const stream = Fs.getStream(fd);
     if (!stream) continue;
-    const kind = sys?.kind?.(fd);
-    const meta = kind === 'device' || kind === 'held' ? sys?.heldMeta?.(fd) : undefined;
-    if (meta && openHeld(Fs, fd, meta)) continue;
+    const kind = stdioKind(Fs, sys, fd);
+    if (kind === null) continue;
+    const meta = kind === 'device' || kind === 'held' ? sys.heldMeta?.(fd) : undefined;
+    if (meta && 'dir' in meta) {
+      wireDirectory(Fs, transport, fd, meta.dir, meta.pathOnly ? O_PATH : O_RDONLY);
+      continue;
+    }
+    if (meta && openDevice(Fs, fd, meta)) continue;
     if (kind && PLACED.has(kind)) {
-      const flags = sys?.access
+      const flags = sys.access
         ? (stream.flags & ~O_ACCMODE) | accessMode(sys.access(fd))
         : stream.flags;
       Fs.closeStream(fd);
@@ -1002,8 +1037,8 @@ export async function runWasmProcess(
   useProcfs(running.FS as unknown as ProcFs, sys, id.pid, undefined, rootWalk);
   if (init.fork) restoreForkedStreams(running.FS, streams, init.fork.streams ?? [], transport);
   else {
-    wireKernelStdio(running.FS, streams, sys);
-    for (const entry of init.fds ?? []) wireKernelFd(running.FS, streams, entry);
+    wireKernelStdio(running.FS, streams, sys, transport);
+    for (const entry of init.fds ?? []) wireKernelFd(running.FS, streams, entry, transport);
   }
   const pipefs = ownValue<ProcessPipeFs>(running, 'PIPEFS');
   if (pipefs) streams.usePipes(pipefs);
