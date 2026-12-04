@@ -650,6 +650,30 @@ function linkReaders(
   return { readlink };
 }
 
+interface HoldAsk {
+  p: string;
+  open?: boolean;
+  want?: number;
+  seen?: { gen?: number; nofollow?: boolean; ino?: number };
+}
+
+function freshHold(
+  fs: SyncFsPosixBridge,
+  toProc: (path: string, follow: boolean) => string | undefined,
+  snapshot: (q: string) => number,
+  { p, open, want, seen }: HoldAsk
+): number | undefined {
+  const late = (): number | undefined => {
+    const q = toProc(p, true);
+    return q === undefined ? undefined : snapshot(q);
+  };
+  if (seen?.ino === undefined) {
+    const held = late();
+    if (held !== undefined) return held;
+  }
+  return fs.hold?.(p, true, open, undefined, want, seen) ?? late();
+}
+
 export function procfsBridge<T extends SyncFsPosixBridge>(
   fs: T,
   tree: ProcTree,
@@ -666,10 +690,6 @@ export function procfsBridge<T extends SyncFsPosixBridge>(
     const handle = --state.last;
     snapshots.set(handle, tree.read(q));
     return handle;
-  };
-  const late = (p: string): number | undefined => {
-    const q = toProc(p, true);
-    return q === undefined ? undefined : snapshot(q);
   };
   const over: Partial<SyncFsPosixBridge> = {
     ...(fs.fromDirectory && {
@@ -782,11 +802,11 @@ export function procfsBridge<T extends SyncFsPosixBridge>(
       open?: boolean,
       handle?: number,
       want?: number,
-      seen?: { gen?: number; nofollow?: boolean }
+      seen?: { gen?: number; nofollow?: boolean; ino?: number }
     ) => {
       if (handle !== undefined && snapshots.delete(handle)) return undefined;
       if (!held) return fs.hold?.(p, held, open, handle);
-      return via(p, snapshot, () => fs.hold?.(p, held, open, undefined, want, seen) ?? late(p));
+      return via(p, snapshot, () => freshHold(fs, toProc, snapshot, { p, open, want, seen }));
     },
     kept: (handle: number) => snapshots.has(handle) || fs.kept?.(handle) === true,
     physicalTop: tops,
