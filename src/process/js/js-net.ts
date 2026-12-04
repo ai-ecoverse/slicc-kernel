@@ -2,6 +2,7 @@ import type { FileRef } from '../../kernel/fd-table.ts';
 import { TLS_HANDSHAKES_MAX } from '../../kernel/net/tls-admission.ts';
 import type { TlsListening } from '../../kernel/net/tls-server.ts';
 import { E } from '../wasi/wasi-abi.ts';
+import { fixedListener } from './js-fixed-accepts.ts';
 import { JsCallError, type JsKernel } from './js-kernel.ts';
 import { type AcceptLane, ListenerAccepts } from './js-listener-accepts.ts';
 import type { JsSyncKernel } from './js-sync.ts';
@@ -688,6 +689,18 @@ function listeners(ops: ListenerOps) {
     if (mode?.select && !selection)
       throw new JsCallError('EINVAL', 'adopt', 'selection belongs to the creating TLS listener');
     if (!mode) return listenerOf(ops, ref, at);
+    if (!mode.select)
+      return fixedListener(
+        ops.kernel,
+        ref,
+        at,
+        () => ops.io.close(ref),
+        (wire) => {
+          const description = wire as Description & { session: ServedWire };
+          const conn = connectionOf(ops.kernel, ops.io, ops.handles, description);
+          return Object.assign(conn, { tls: servedOf(description.session) });
+        }
+      );
     let pool = pools.get(ref.fileId);
     if (!pool) {
       pool = new ListenerAccepts(Math.min(mode.backlog, TLS_HANDSHAKES_MAX));

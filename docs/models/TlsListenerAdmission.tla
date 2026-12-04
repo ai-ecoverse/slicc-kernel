@@ -13,7 +13,7 @@
      src/kernel/socket.ts KernelSocket.trackAdmission 0b8a0051
      src/kernel/socket.ts KernelSocket.deliver b95a7039
      src/kernel/socket.ts KernelSocket.releaseAdmission 98d35fe8
-     src/kernel/socket-syscalls.ts accept 079d6c7c
+     src/kernel/socket-syscalls.ts accept bb87fd7e
 *)
 EXTENDS Naturals, FiniteSets
 CONSTANTS Workers, Endpoints, Limit, FixShared, FixPending, FixRemove
