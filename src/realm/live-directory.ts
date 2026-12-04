@@ -25,6 +25,7 @@ export interface DirectoryLease {
   retain(): void;
   release(): void;
   view(node: LiveFsNode, path: string): LiveFsNode;
+  removedCopy(): { lease: DirectoryLease; path: string } | undefined;
 }
 
 interface Anchor {
@@ -283,6 +284,17 @@ export function directoryAliases(
             else active.delete(root.mount);
           }
         }
+      },
+      removedCopy() {
+        const state = descriptor.state(true) as {
+          path: string;
+          stat: SyncFsBridgeStat;
+          detached?: SyncFsBridgeStat;
+        };
+        if (!state.detached) return undefined;
+        const at = { fd: descriptor.fd(), id, root: state.path, path: state.path };
+        const copy = fs.sliccDirectoryHold!(state.path, state.stat, bridge, at, true);
+        return copy && { lease: copy, path: state.path };
       },
       view(source, real) {
         if (root) return root;

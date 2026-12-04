@@ -62,7 +62,8 @@ export type ChangeDirectory = (path: string, directory?: HeldDirectory) => Promi
 export type TrackDirectory = (
   meta: DirectoryLocation,
   remember?: (st: FsStat) => void,
-  id?: string
+  id?: string,
+  from?: DirectoryLocation
 ) => () => void;
 
 function relocated(path: string, from: string, to: string): string {
@@ -205,11 +206,13 @@ export class CwdTable {
   trackDirectory(
     meta: DirectoryLocation,
     remember?: (st: FsStat) => void,
-    id?: string
+    id?: string,
+    from?: DirectoryLocation
   ): () => void {
     if (remember) this.snapshots.set(meta, remember);
     if (id !== undefined) {
       const hold = this.track(meta, id);
+      if (from) this.retain(hold, from);
       return () => this.releaseDirectory(hold);
     }
     this.directories.add(meta.dir, meta);
@@ -238,6 +241,17 @@ export class CwdTable {
     this.directories.add(meta.dir, meta);
     this.tracked.set(meta, hold);
     return hold;
+  }
+
+  private retain(hold: TrackedDirectory, from: DirectoryLocation): void {
+    if (hold.meta.detached) this.directories.delete(hold.meta.dir, hold.meta);
+    const source = this.tracked.get(from);
+    if (source?.id !== hold.id) return;
+    if (source.stat) hold.stat = source.stat;
+    if (source.parent) {
+      source.parent.refs++;
+      hold.parent = source.parent;
+    }
   }
 
   private releaseDirectory(hold: TrackedDirectory | undefined): void {
