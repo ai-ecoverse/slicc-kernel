@@ -159,8 +159,14 @@ const rows = [
 
 for (const [name, params, args, jsArgs, check] of rows) {
   test(`a minified ${name} import receives a checked pathname and its original ABI arguments`, async (t) => {
-    const dest = name === 'linkat' ? '../dev/zero' : 'example';
-    const source = wat
+    const link = name === 'linkat';
+    const dest = link ? 'm/x' : 'example';
+    const own = link
+      ? wat
+          .replace('(memory (export', '(import "env" "begin" (func $begin))\n  (memory (export')
+          .replace('(call $mkdir', '(call $begin)\n    (call $mkdir')
+      : wat;
+    const source = own
       .replace('example', dest)
       .replace('"m" (func $mkdir (param i32 i32 i32)', `"q" (func $mkdir (param ${params})`)
       .replace(
@@ -179,7 +185,8 @@ for (const [name, params, args, jsArgs, check] of rows) {
         `const path=p=>typeof p==="object"&&SYSCALLS.getStr(p)===${JSON.stringify(dest)};`,
         'const source=p=>typeof p==="object"&&SYSCALLS.getStr(p)==="/dev/null";',
         `function ___syscall_${name}(${jsArgs}){return ${check}?0:4}`,
-        `${marker}q:___syscall_${name},`,
+        ...(link ? ['function begin(){FS.mkdir("/tmp/m");FS.mount(MEMFS,{},"/tmp/m")}'] : []),
+        `${marker}q:___syscall_${name},${link ? 'begin,' : ''}`,
       ].join('\n')
     );
     assert.equal(r.status, 0, r.stderr);
@@ -308,6 +315,8 @@ for (const [op, target, user, errno, from = '/dev/null', launch, fd = -100] of [
   ['linkat', '/proc/x', 'cone', 44, '/tmp/absent'],
   ['linkat', '/sys/x', 'root', 44, '/dev/missing'],
   ['linkat', '/proc/x', 'cone', 69, liveFile],
+  ['linkat', '/dev/null', 'cone', 20, '/dev/zero'],
+  ['linkat', '/proc/self', 'root', 20, '/dev/zero'],
 ]) {
   test(`the glue refuses ${op} from ${fd === -100 ? '' : `fd ${fd} and `}${from} into ${target} for ${user} before calling its handler`, async (t) => {
     const link = op === 'linkat';

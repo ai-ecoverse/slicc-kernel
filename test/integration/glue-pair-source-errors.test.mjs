@@ -80,7 +80,7 @@ for (const [user, policy, denied] of [
     });
   });
 
-  test(`glue link reports a source error before the /dev, /proc and /sys policy and changes nothing (${user})`, async (t) => {
+  test(`glue link reports a source error or an existing name before the /dev, /proc and /sys policy and changes nothing (${user})`, async (t) => {
     const bash = await scratch(t, user);
     const rows = [
       ['loop/file', '/dev/new', '', 'Symbolic link loop'],
@@ -88,6 +88,8 @@ for (const [user, policy, denied] of [
       ['absent', '/proc/new', '', 'No such file or directory'],
       ['absent', '/sys/new', '0', 'No such file or directory'],
       ['original/file', '/proc/new', '0', 'Not a directory'],
+      ['/dev/zero', '/dev/null', '', 'File exists'],
+      ['/dev/zero', '/proc/self', '0', 'File exists'],
       ['/dev/null', '/dev/new', '', denied],
       ['loop', '/dev/new', '0', 'Cross-device link'],
       ['original', '/proc/new', '', 'Read-only file system'],
