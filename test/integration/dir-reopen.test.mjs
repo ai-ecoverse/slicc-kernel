@@ -67,6 +67,59 @@ const ROWS = {
     'close',
     'fd reuse',
   ],
+  removed: [
+    'fixture',
+    'source',
+    'remove',
+    'source removed',
+    'replacement',
+    'reopen',
+    'nested',
+    'independent',
+    'close source',
+    'fstat',
+    'empty path',
+    'no lookup',
+    'no create',
+    'replacement moved',
+    'reopen after',
+    'dup',
+    'close reopened',
+    'parent',
+    'dup after',
+    'close dups',
+    'independent after',
+    'close last',
+    'released',
+    'replacement kept',
+    'fd reuse',
+  ],
+  'removed-full': [
+    'fixture',
+    'source',
+    'remove',
+    'filled',
+    'refused',
+    'freed',
+    'room',
+    'close source',
+    'after',
+    'close',
+    'fd reuse',
+  ],
+  'removed-rights': [
+    'fixture',
+    'source',
+    'remove',
+    'reopen',
+    'nested',
+    'source rights',
+    'close source',
+    'read refused',
+    'getdents refused',
+    'dup path only',
+    'close',
+  ],
   rights: [
     'fixture',
     'source',
@@ -89,7 +142,14 @@ const TITLES = {
   full: 'gets EMFILE from a directory reopen into a full table, leaks nothing, and reopens once a slot frees',
   rights:
     'gets only path-only rights on a reopened directory and its duplicates while the source keeps its own',
+  removed:
+    'reopens a removed directory through /proc/self/fd as that directory, with nlink 0, no lookups, its parent kept and no hold on the name made after it',
+  'removed-full':
+    'gets EMFILE from a removed directory reopen into a full table, leaks nothing, and reopens once a slot frees',
+  'removed-rights':
+    'gets only path-only rights on a reopened removed directory and its duplicates while the source keeps its own',
 };
+const CONTROL = ['lifetime', 'binding', 'full', 'removed', 'removed-full'];
 
 async function boot(t, options) {
   const kernel = await createNodeKernel({ users: 'enforce', ...options });
@@ -106,7 +166,7 @@ async function boot(t, options) {
 
 for (const [mode, options] of [GLUE, ...KERNEL]) {
   const skip = options.blocking && !JSPI ? 'this Node has no WebAssembly.Suspending (JSPI)' : false;
-  const scenarios = mode === 'glue' ? ['lifetime', 'binding', 'full'] : Object.keys(ROWS);
+  const scenarios = mode === 'glue' ? CONTROL : Object.keys(ROWS);
   for (const name of scenarios) {
     test(`an Emscripten program in ${mode} mode ${TITLES[name]}`, { skip }, async (t) => {
       const kernel = await boot(t, options);

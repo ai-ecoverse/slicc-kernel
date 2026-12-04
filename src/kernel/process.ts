@@ -100,7 +100,12 @@ import { HTTP_OPS, type HttpHandles, type HttpSyscall } from './net/http-syscall
 import { NO_TRANSPORT } from './net/network.ts';
 import { Resolver } from './net/resolver.ts';
 import { Routes } from './net/routes.ts';
-import { changesDirectory, type DirectoryChange, OpenDirectory } from './open-directory.ts';
+import {
+  changesDirectory,
+  type DirectoryChange,
+  type DirectoryLocation,
+  OpenDirectory,
+} from './open-directory.ts';
 import {
   type BinfmtLine,
   type MountLine,
@@ -3008,6 +3013,15 @@ export class WasmProcess {
         suffix.split('/').some((s) => !s || s === '.' || s === '..' || s.includes('\0')))
     )
       throw new KernelError('EINVAL');
+    const removed = suffix === '' ? this.removedDirectory(parent, id) : undefined;
+    if (removed) {
+      const meta: DirectoryLocation & { pathOnly?: true } = {
+        dir: removed.meta.dir,
+        detached: true,
+        ...(pathOnly && { pathOnly }),
+      };
+      return this.reserveDirectory(fd, min, meta, removed.snapshot, ticket, removed.meta);
+    }
     let root: string;
     return this.unmissed(
       async () => {
@@ -3034,12 +3048,20 @@ export class WasmProcess {
     );
   }
 
+  private removedDirectory(parent: DirectoryBasis, id: string): OpenDirectory | undefined {
+    const dir = directories.get(this.fds.get(parent.fd));
+    return dir?.meta.detached && dir.id === parent.id && dir.id === id && dir.snapshot
+      ? dir
+      : undefined;
+  }
+
   private reserveDirectory(
     fd: number | undefined,
     min: number,
     meta: { dir: string },
     st?: FsStat | string,
-    ticket?: number
+    ticket?: number,
+    from?: DirectoryLocation
   ): number {
     const file = heldFile(meta);
     if (st) {
@@ -3049,7 +3071,7 @@ export class WasmProcess {
       });
       directories.set(file, held);
       if (this.options.trackDirectory)
-        file.onClose(this.options.trackDirectory(meta, (st) => held.remember(st), held.id));
+        file.onClose(this.options.trackDirectory(meta, (st) => held.remember(st), held.id, from));
     }
     if (ticket !== undefined) return this.options.directoryTickets!.put(ticket, file);
     return this.reserveFile(fd, min, file);

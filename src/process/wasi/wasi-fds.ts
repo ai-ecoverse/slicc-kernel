@@ -1292,6 +1292,7 @@ export class WasiFds {
       pathOnly: true,
       held: true,
       heldId: e.heldId,
+      ...(e.detached && { detached: e.detached }),
     };
     const at = this.install(copy, 3, e.heldId, { fd, id: e.heldId, suffix: '' });
     if (seen !== undefined) this.dirEpoch.set(copy, seen);
