@@ -149,7 +149,6 @@ const TITLES = {
   'removed-rights':
     'gets only path-only rights on a reopened removed directory and its duplicates while the source keeps its own',
 };
-const CONTROL = ['lifetime', 'binding', 'full', 'removed', 'removed-full'];
 
 async function boot(t, options) {
   const kernel = await createNodeKernel({ users: 'enforce', ...options });
@@ -166,8 +165,7 @@ async function boot(t, options) {
 
 for (const [mode, options] of [GLUE, ...KERNEL]) {
   const skip = options.blocking && !JSPI ? 'this Node has no WebAssembly.Suspending (JSPI)' : false;
-  const scenarios = mode === 'glue' ? CONTROL : Object.keys(ROWS);
-  for (const name of scenarios) {
+  for (const name of Object.keys(ROWS)) {
     test(`an Emscripten program in ${mode} mode ${TITLES[name]}`, { skip }, async (t) => {
       const kernel = await boot(t, options);
       const run = await kernel.run(['dirreopen', name, '/tmp/dirreopen.XXXXXX'], {

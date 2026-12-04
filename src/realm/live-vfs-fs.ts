@@ -1588,6 +1588,13 @@ function heldDirectoryOps(node: LiveFsNode, dir: DirectoryLease): LiveStreamOps 
   };
 }
 
+export function removedDirectory(held: { node: object; sliccDirectory?: DirectoryLease }) {
+  const copy = held.sliccDirectory?.removedCopy();
+  if (!copy) return undefined;
+  const node = copy.lease.view(held.node as LiveFsNode, copy.path);
+  return { node, stream_ops: heldDirectoryOps(node, copy.lease), sliccDirectory: copy.lease };
+}
+
 export function inheritedDirectory(
   fs: LiveMountFsApi,
   kernel: number,

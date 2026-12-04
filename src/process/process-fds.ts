@@ -9,6 +9,7 @@ import {
   type LiveLinkFs,
   linkLive,
   liveNodePath,
+  removedDirectory,
 } from '../realm/live-vfs-fs.ts';
 import { withWriteHold } from '../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../version.ts';
@@ -1121,6 +1122,25 @@ function reopenDetached(fs: ProcessFs, original: ProcessStream, flags: number): 
   return copy;
 }
 
+function removedStream(fs: ProcessFs, stream: ProcessStream, path: string) {
+  const removed = removedDirectory(stream);
+  if (!removed) return undefined;
+  try {
+    return fs.createStream({
+      ...removed,
+      path,
+      flags: O_PATH,
+      seekable: true,
+      position: 0,
+      ungotten: [],
+      error: false,
+    });
+  } catch (err) {
+    removed.sliccDirectory.release();
+    throw err;
+  }
+}
+
 function fdLink(
   fs: ProcessFs,
   lookup: NonNullable<ProcessFs['lookupPath']>,
@@ -1193,7 +1213,7 @@ export function useDevFd(
   const open = Fs.open.bind(Fs);
   const pathOnly = (stream: ProcessStream, path: string, flags: number, mode?: number) => {
     if (flags & 0o400000) return lookup ? fdLink(Fs, lookup, path) : open(path, flags, mode);
-    if (stream.sliccDirectory) return open(path, flags, mode);
+    if (stream.sliccDirectory) return removedStream(Fs, stream, path) ?? open(path, flags, mode);
     return (
       reopenLive(Fs, stream, flags, mode, open) ??
       reopen?.(stream, flags) ??
