@@ -76,7 +76,10 @@
      FixJoinAll       join() waits until every tab whose alive lock its query saw has said hello,
                       flushing or here, or has closed (it mourns each, and the mourn ends the
                       wait), up to JOIN_WAIT_MS, and not for the first answer only
-     FixProven        only mourn()'s grant marks a tab departed, not prune() (#2436 review); its
+     FixProven        only mourn()'s grant marks a tab departed, not prune(), and only when its
+                      query saw the lock held: a pending request of that name may be another
+                      tab's mourn, or an owner that never held it, so mourn() treats it as no
+                      lock at all and leaves the tab to prune(), reversibly (#2436 review); its
                       Broken configuration, a departure made permanent by a bare miss, breaks
                       ProvenClosed with an older kernel's tab
    And assumptions, of which three have their Broken configuration:
@@ -113,7 +116,7 @@
 
    Bounds: three tabs for RemoteWatch.cfg (two up, sharing the root, one holding f, and one
    joining that removes it; one close, one write-prune, keep asks after the remover's look left
-   out: they change no membership), 3.2 M states, 70 s and 350 MB on one core. RemoteWatchLive.cfg
+   out: they change no membership), 3.6 M states, 80 s and 410 MB on one core. RemoteWatchLive.cfg
    checks the liveness properties with two tabs (one up, one joining; both may hold f, the
    joiner removes it) and the keep asks; RemoteWatchJoin.cfg checks Boots with two tabs booting
    at once. Each Broken configuration is the fewest tabs and steps that break it. By hand
@@ -131,7 +134,7 @@
      src/fs/remote.ts RemoteWatch.recount 5004bd48
      src/fs/remote.ts RemoteWatch.receive d53de758
      src/fs/remote.ts RemoteWatch.arrived 7f7a0278
-     src/fs/remote.ts RemoteWatch.mourn ad7be3f0
+     src/fs/remote.ts RemoteWatch.mourn e9ca0065
      src/fs/remote.ts RemoteWatch.greeted bb5225ed
      src/fs/remote.ts RemoteWatch.holdsHeard 1681527d
      src/fs/remote.ts RemoteWatch.keepOne ceb9861d
@@ -396,7 +399,7 @@ PruneRun(x) ==
   /\ wrongGone' = (wrongGone \/ \E t \in gone : status[t] = Up)
   /\ UNCHANGED <<status, lock, helloTo, exists, dropped, closes, prunes>>
 
-Found(x, t) == lock[t] \/ (status[t] = Closed /\ \E y \in Tabs \ {x} : status[y] = Up /\ t \in local[y].mq)
+Found(x, t) == lock[t]
 
 MournQuery(x, t) ==
   LET l == local[x] IN
@@ -413,7 +416,8 @@ MournGrant(x, t) ==
   /\ status[x] = Up /\ t \in l.mq /\ status[t] = Closed
   /\ Timing => inbox[t][x] = <<>>
   /\ Step(x, Recount(Unwait(Left(HeardFrom([l EXCEPT !.mq = @ \ {t}, !.holds = @ \ {t},
-                                     !.departed = @ \cup {t}, !.proven = @ \cup {t},
+                                     !.departed = @ \cup {t},
+                                     !.proven = @ \cup {t},
                                      !.peers = @ \ {t}, !.flushes = @ \ {t}], t), t), t)))
   /\ UNCHANGED <<status, lock, helloTo, exists, dropped, wrongGone, closes, prunes>>
 

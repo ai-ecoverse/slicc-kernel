@@ -248,8 +248,8 @@ export class RemoteWatch {
     if (!this.locks || this.mourned.has(peer)) return;
     this.mourned.add(peer);
     const name = this.lockOf(peer);
-    const { held = [], pending = [] } = await this.locks.query();
-    if (![...held, ...pending].some((lock) => lock.name === name)) {
+    const { held = [] } = await this.locks.query();
+    if (!held.some((lock) => lock.name === name)) {
       this.mourned.delete(peer);
       const live = this.peers.has(peer) || this.flushes.has(peer);
       if (tries > 1 && live) {
