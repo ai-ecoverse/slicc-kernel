@@ -1642,7 +1642,10 @@ export class WasmProcess {
     if (file.embedder) return this.readEmbedder(file, req, cancelled);
 
     if (file instanceof EventFd && req.max < EventFd.SIZE) throw new KernelError('EINVAL');
-    if (req.max <= 0) return new Uint8Array(0);
+    if (req.max <= 0) {
+      if (file instanceof KernelSocket) file.requireData();
+      return new Uint8Array(0);
+    }
     if (file instanceof KernelSocket && file.unconnected) throw new KernelError('ENOTCONN');
     const ready = pollFile(file).readable;
     if (!ready && req.nonblock) throw new KernelError('EAGAIN');

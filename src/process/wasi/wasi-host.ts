@@ -1873,7 +1873,7 @@ export class WasiHost {
         const peek = (riflags & RIFLAGS.PEEK) !== 0;
         const want = mem.capacity(iovs, n);
         const data =
-          (riflags & RIFLAGS.WAITALL) !== 0 && !peek
+          want > 0 && (riflags & RIFLAGS.WAITALL) !== 0 && !peek
             ? this.recvAll(fd, want)
             : o.kernel.sys.read(fd, Math.min(want, MAX_READ), { peek });
         mem.view().setUint32(outLen, mem.scatter(iovs, n, data), true);

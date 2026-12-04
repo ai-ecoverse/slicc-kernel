@@ -141,6 +141,7 @@ type SocketRequest =
   | {
       op: 'sock-tls-serve' | 'sock-tls-listen';
       fd: number;
+      addr?: Extract<SockAddr, { family: 'inet' }>;
       backlog?: number;
       from?: number;
       fromId?: number;
@@ -353,10 +354,11 @@ export async function socketSyscall(
     case 'sock-tls-select': {
       return ok(await selectSecure(fds, socketAt(fds, req), req));
     }
-    case 'sock-tls-listen':
-      return ok(
-        await listenSecure(proc, socketAt(fds, req), req, req.backlog ?? 128, proc.cred?.())
-      );
+    case 'sock-tls-listen': {
+      const socket = socketAt(fds, req);
+      if (req.addr) socket.bind(req.addr);
+      return ok(await listenSecure(proc, socket, req, req.backlog ?? 128, proc.cred?.()));
+    }
     default:
       return datagram(req, proc);
   }
