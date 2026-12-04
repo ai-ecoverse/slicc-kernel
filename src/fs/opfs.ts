@@ -1648,6 +1648,10 @@ export class OpfsFs implements KernelFs {
     return this.glanced(handle) ?? this.glance(handle);
   }
 
+  private fileOf(handle: FileSystemFileHandle, path: string): Promise<File> {
+    return this.remote?.peerHeld(path).length ? this.glance(handle) : this.snapshot(handle);
+  }
+
   private async statOf(
     path: string,
     handle: Handle,
@@ -1655,7 +1659,7 @@ export class OpfsFs implements KernelFs {
     touched: DirectoryStamp | number | undefined
   ): Promise<FsStat> {
     const directory = handle.kind === 'directory';
-    const file = directory ? undefined : await this.snapshot(handle as FileSystemFileHandle);
+    const file = directory ? undefined : await this.fileOf(handle as FileSystemFileHandle, path);
     const socket = !directory && meta?.socket === true;
     const fifo = !directory && meta?.fifo === true;
     return {
