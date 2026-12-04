@@ -89,7 +89,7 @@
     "@ai-ecoverse/wasm-coreutils": "9.12.0-15",
     "@ai-ecoverse/wasm-curl": "8.22.0-10",
     "@ai-ecoverse/wasm-git": "2.55.0-22",
-    "@ai-ecoverse/wasm-gmake": "4.4.1-9",
+    "@ai-ecoverse/wasm-gmake": "4.4.1-10",
     "@ai-ecoverse/wasm-imagemagick": "7.1.2-36-2",
     "@ai-ecoverse/wasm-imagemagick-heif": "7.1.2-36-2",
     "@ai-ecoverse/wasm-jq": "1.8.2-6",
