@@ -41,9 +41,10 @@
      HeldKept         a file another tab holds open (its open returned) is set aside for it when
                       a tab removes it: the remover's heldWithin has every holder
      GoneOnlyClosed   a tab declares gone (mourn's callback, prune) only a tab that has closed
-     GoneNotWaited    no wait (an open's acks, a keep ask) waits on a tab proven gone, and
-                      prune() ends the waits pending on a tab it drops (a keep asked of that tab
-                      later waits its cap, as on main: the tab may be alive)
+     GoneNotWaited    no wait (an open's acks, a keep ask) waits on a tab declared gone, and
+                      prune() ends the waits pending on a tab it drops. Gone means proven by a
+                      granted mourn; a keep asked of a tab prune() dropped later still waits
+                      main's cap, since it may be alive (#2480)
      Boots            every tab finishes booting, or closes
      ProvenClosed     a tab remembered as gone (`departed` in the code, `proven` here) has
                       closed: only mourn()'s grant of its alive lock, which this tab saw held
