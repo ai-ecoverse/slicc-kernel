@@ -47,6 +47,8 @@ interface Held {
 
 export type InodeOf = (path: string) => Promise<string | number | undefined>;
 
+type Enclosing = (at: string) => TrackedDirectory | undefined;
+
 const under = (path: string, changed: string): boolean =>
   changed === '/' || path === changed || path.startsWith(`${changed}/`);
 
@@ -297,7 +299,7 @@ export class CwdTable {
     });
   }
 
-  private detachDirectory(meta: DirectoryLocation, st?: FsStat, parentId?: string): void {
+  private detachDirectory(meta: DirectoryLocation, st?: FsStat, enclosing?: Enclosing): void {
     if (meta.detached) return;
     if (st) this.snapshots.get(meta)?.(st);
     this.directories.delete(meta.dir, meta);
@@ -306,22 +308,48 @@ export class CwdTable {
     this.wake(p);
     if (p && st?.isDirectory && st.ino !== undefined && p.id === `${st.dev ?? 0}:${st.ino}`) {
       p.stat = st;
-      if (parentId) p.parent = this.track({ dir: parentOf(meta.dir) }, parentId);
+      const above = enclosing?.(meta.dir);
+      if (above) p.parent = above;
     }
   }
 
-  private detach(h: Held, stat?: FsStat, parentId?: string): void {
+  private detach(h: Held, stat?: FsStat, enclosing?: Enclosing): void {
     if (h.dead) return;
     h.dead = true;
     if (stat) h.stat = stat;
-    if (
-      !parentId ||
-      !stat?.isDirectory ||
-      stat.ino === undefined ||
-      h.ino !== `${stat.dev ?? 0}:${stat.ino}`
-    )
+    if (!stat?.isDirectory || stat.ino === undefined || h.ino !== `${stat.dev ?? 0}:${stat.ino}`)
       return;
-    h.parent = this.track({ dir: parentOf(h.path) }, parentId);
+    const above = enclosing?.(h.path);
+    if (above) h.parent = above;
+  }
+
+  private enclosingOf(
+    path: string,
+    parentId: string | undefined,
+    snapshots: ReadonlyMap<string, FsStat> = new Map()
+  ): Enclosing {
+    const made = new Map<string, TrackedDirectory>();
+    const up = (at: string): TrackedDirectory | undefined => {
+      if (at === path) return parentId ? this.track({ dir: parentOf(path) }, parentId) : undefined;
+      const dir = parentOf(at);
+      const known = made.get(dir);
+      if (known) {
+        known.refs++;
+        return known;
+      }
+      const st = snapshots.get(dir);
+      if (!st?.isDirectory || st.ino === undefined) return undefined;
+      const hold: TrackedDirectory = {
+        meta: { dir, detached: true },
+        id: `${st.dev ?? 0}:${st.ino}`,
+        refs: 1,
+        stat: st,
+        parent: up(dir),
+      };
+      made.set(dir, hold);
+      return hold;
+    };
+    return up;
   }
 
   private searchedParent(h: Held | undefined, search: (stat: FsStat) => void): TrackedDirectory {
@@ -445,14 +473,15 @@ export class CwdTable {
   removed(path: string, st: FsStat, parentId?: string): void {
     const id = `${st.dev ?? 0}:${st.ino}`;
     const saved = { ...st, nlink: 0 };
+    const enclosing = this.enclosingOf(path, parentId);
     for (const m of this.directories.at(path)) {
       if (this.tracked.get(m)?.id !== id) continue;
-      this.detachDirectory(m, saved, parentId);
+      this.detachDirectory(m, saved, enclosing);
     }
     for (const slot of this.slots.at(path)) {
       const h = this.held.get(slot)!;
       if (h.ino !== id) continue;
-      this.detach(h, saved, parentId);
+      this.detach(h, saved, enclosing);
       this.slots.delete(path, slot);
       Atomics.add(this.view, slot, 1);
     }
@@ -465,16 +494,17 @@ export class CwdTable {
     if (!dirs.length && !cwds.length) return undefined;
     const before = replacing ? await stat(path).catch(() => undefined) : undefined;
     const snapshots = new Map<string, FsStat>();
-    const paths = new Set([...dirs.map((m) => m.dir), ...cwds.map(([, h]) => h.path)]);
+    const within = (p: string): string[] => (p === path ? [p] : [p, ...within(parentOf(p))]);
+    const paths = new Set(
+      [...dirs.map((m) => m.dir), ...cwds.map(([, h]) => h.path)].flatMap(within)
+    );
     await Promise.all(
       [...paths].map(async (p) => {
         const st = await stat(p).catch(() => undefined);
         if (st) snapshots.set(p, { ...st });
       })
     );
-    const needsParent =
-      cwds.some(([, h]) => h.path === path) ||
-      dirs.some((m) => m.dir === path && this.tracked.has(m));
+    const needsParent = cwds.length > 0 || dirs.some((m) => this.tracked.has(m));
     const parent = needsParent ? await stat(parentOf(path)).catch(() => undefined) : undefined;
     const parentId =
       parent?.isDirectory && parent.ino !== undefined
@@ -482,16 +512,15 @@ export class CwdTable {
         : undefined;
     return async () => {
       if (before?.ino !== undefined && (await unchanged(before, stat, path))) return;
+      const enclosing = this.enclosingOf(path, parentId, snapshots);
       for (const m of dirs) {
         if (!under(m.dir, path)) continue;
-        const st = snapshots.get(m.dir);
-        this.detachDirectory(m, st, m.dir === path ? parentId : undefined);
+        this.detachDirectory(m, snapshots.get(m.dir), enclosing);
       }
       if (dirs.length) this.changed(path);
       for (const [slot, h] of cwds) {
         if (this.held.get(slot) !== h || !under(h.path, path)) continue;
-        const st = snapshots.get(h.path);
-        this.detach(h, st, h.path === path ? parentId : undefined);
+        this.detach(h, snapshots.get(h.path), enclosing);
         this.slots.delete(h.path, slot);
         Atomics.add(this.view, slot, 1);
       }

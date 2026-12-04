@@ -296,6 +296,7 @@ export interface ProcessStream {
   sliccKernelSocket?: boolean;
   sliccKernelFifo?: string;
   sliccDevice?: boolean;
+  sliccLink?: (stream: ProcessStream) => string;
   path?: string;
   flags: number;
   position: number;
@@ -911,6 +912,7 @@ export class KernelStreams {
       const copy = fs.createStream({
         node: stream.node,
         path: stream.path,
+        ...(stream.sliccLink && { sliccLink: stream.sliccLink }),
         flags: mode & (PATH_ONLY | 0o6003),
         seekable: false,
         position: 0,

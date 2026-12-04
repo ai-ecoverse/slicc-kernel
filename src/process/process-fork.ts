@@ -405,6 +405,12 @@ function asFifo(stream: ProcessStream, streams: KernelStreams, identity: string)
     size: 0,
   }));
   streams.sharePipeIdentity([stream.fd]);
+  stream.sliccLink = pipeLink;
+}
+
+function pipeLink(stream: ProcessStream): string {
+  const st = stream.stream_ops.getattr?.(stream) as { ino?: number } | undefined;
+  return st?.ino === undefined ? (stream.path ?? '') : `pipe:[${st.ino}]`;
 }
 
 export function placeKernelStream(
