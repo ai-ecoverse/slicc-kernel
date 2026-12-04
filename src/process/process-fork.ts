@@ -1,9 +1,20 @@
 import { type DetachedInode, detachedInode } from '../fs/detached-inode.ts';
 import type { InheritedSlot } from '../kernel/children.ts';
-import type { DeviceAccess, DeviceMeta, KernelDevice } from '../kernel/fd-table.ts';
-import type { ForkDirectoryStream, ForkStream, KernelStreamEntry } from '../kernel/protocol.ts';
+import {
+  type DeviceAccess,
+  type DeviceMeta,
+  type KernelDevice,
+  STATUS_FLAGS,
+} from '../kernel/fd-table.ts';
+import type {
+  ForkDirectoryStream,
+  ForkSnapshot,
+  ForkSnapshotStream,
+  ForkStream,
+  KernelStreamEntry,
+} from '../kernel/protocol.ts';
 import type { DirectoryLease } from '../realm/live-directory.ts';
-import { inheritedDirectory } from '../realm/live-vfs-fs.ts';
+import { inheritedDirectory, type LiveFsNode } from '../realm/live-vfs-fs.ts';
 import type { SyncFsBridgeStat } from '../realm/sync-fs-wire.ts';
 import type { SyncSabTransport } from '../realm/sync-sab-bridge.ts';
 import type { KernelStreams, ProcessFs, ProcessStream, ProcessSys } from './kernel-streams.ts';
@@ -134,17 +145,21 @@ export function describeForFork(
   livePath: (stream: ProcessStream) => string
 ): ForkStream[] {
   const promote = vfsPromoter(Fs, sys, streams, livePath);
+  shareSnapshots(Fs, sys, streams);
   const out: ForkStream[] = [];
   const descriptions = new Map<object, number>();
+  const described = (stream: ProcessStream) => {
+    const description = descriptions.get(stream.shared) ?? stream.fd;
+    descriptions.set(stream.shared, description);
+    return description;
+  };
   for (const stream of Fs.streams) {
     if (!stream) continue;
     if (stream.sliccDirectory) {
-      const description = descriptions.get(stream.shared) ?? stream.fd;
-      descriptions.set(stream.shared, description);
       out.push({
         fd: stream.fd,
         directory: stream.sliccDirectory.fd,
-        description,
+        description: described(stream),
         flags: stream.flags,
         position: stream.position,
         ...(closesOnExec(stream) && { cloexec: true }),
@@ -152,7 +167,10 @@ export function describeForFork(
       continue;
     }
     promote(stream);
-    if (stream.sliccKernelFd !== undefined) {
+    const snapshot = (stream.node as SnapshotNode).sliccSnapshot;
+    if (stream.sliccKernelData && snapshot) {
+      out.push(snapshotEntry(stream, snapshot, described(stream)));
+    } else if (stream.sliccKernelFd !== undefined) {
       out.push(kernelEntry(stream, stream.sliccKernelFd));
     } else if (Fs.isDir(stream.node.mode) && !fixedDirectory(Fs, stream)) {
       throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
@@ -176,6 +194,100 @@ function enclosingOnly(Fs: ProcessFs): ForkStream[] {
   return [...enclosing]
     .filter((lease) => !visible.has(lease))
     .map((lease) => ({ released: lease.fd }));
+}
+
+interface SnapshotBag {
+  sliccProc?: Uint8Array;
+  sliccSys?: Uint8Array;
+}
+
+interface SnapshotNode {
+  sliccSnapshot?: ForkSnapshot;
+}
+
+function snapshotOf(stream: ProcessStream): Uint8Array | undefined {
+  const { sliccProc, sliccSys } = stream as ProcessStream & SnapshotBag;
+  return stream.flags & O_PATH ? undefined : (sliccProc ?? sliccSys);
+}
+
+function shownPath(Fs: ProcessFs & { readlink?(path: string): string }, path: string): string {
+  const self = /^\/proc\/self(?=\/|$)/;
+  if (!self.test(path)) return path;
+  const pid = Fs.readlink?.('/proc/self');
+  return pid ? path.replace(self, `/proc/${pid}`) : path;
+}
+
+function snapshotMeta(Fs: ProcessFs, stream: ProcessStream): ForkSnapshot {
+  const node = stream.node;
+  const st = stream.stream_ops.getattr?.(stream) ?? node.node_ops?.getattr?.(node);
+  const attrs: Record<string, number> = {};
+  for (const [key, value] of Object.entries(st ?? {})) {
+    if (typeof value === 'number') attrs[key] = value;
+    else if (value instanceof Date) attrs[key] = value.getTime();
+  }
+  return {
+    path: shownPath(Fs, stream.path as string),
+    attrs: { ...attrs, mode: attrs.mode ?? node.mode },
+    ...((stream as SnapshotBag).sliccSys && { readOnly: true as const }),
+  };
+}
+
+function shareKernel(streams: KernelStreams, stream: ProcessStream, kfd: number): void {
+  const { write, poll, fsync, getattr } = stream.stream_ops;
+  streams.attachFile(stream, kfd);
+  delete stream.sliccKernelFile;
+  stream.stream_ops = { ...stream.stream_ops, write, poll, fsync, getattr };
+  stream.sliccKernelData = true;
+}
+
+function shareSnapshots(Fs: ProcessFs, sys: ProcessSys, streams: KernelStreams): void {
+  const groups = new Map<object, ProcessStream[]>();
+  for (const stream of Fs.streams) {
+    if (!stream || stream.sliccKernelFd !== undefined || !snapshotOf(stream)) continue;
+    const group = groups.get(stream.shared) ?? [];
+    group.push(stream);
+    groups.set(stream.shared, group);
+  }
+  const shared: Array<[ProcessStream[], ForkSnapshot, number]> = [];
+  try {
+    for (const group of groups.values()) {
+      const first = group[0]!;
+      const snapshot = snapshotMeta(Fs, first);
+      const { uid, gid, mode } = snapshot.attrs;
+      const [kfd] = sys.promoteDetached({
+        op: 'fd-detached-group',
+        path: snapshot.path,
+        contents: snapshotOf(first)!,
+        orphan: detachedInode({ uid, gid, mode: (mode as number) & 0o7777, readonly: true }),
+        descriptions: [{ flags: first.flags & O_ACCMODE, position: first.position }],
+      });
+      shared.push([group, snapshot, kfd!]);
+      if (first.flags & STATUS_FLAGS) sys.setStatusFlags?.(kfd!, first.flags & STATUS_FLAGS);
+    }
+  } catch (err) {
+    for (const [, , kfd] of shared) sys.close(kfd);
+    throw err;
+  }
+  for (const [group, snapshot, kfd] of shared)
+    for (const stream of group) {
+      (stream.node as SnapshotNode).sliccSnapshot = snapshot;
+      shareKernel(streams, stream, kfd);
+    }
+}
+
+function snapshotEntry(
+  stream: ProcessStream,
+  snapshot: ForkSnapshot,
+  description: number
+): ForkSnapshotStream {
+  return {
+    fd: stream.fd,
+    snapshot,
+    kernel: stream.sliccKernelFd as number,
+    description,
+    flags: stream.flags,
+    ...(closesOnExec(stream) && { cloexec: true as const }),
+  };
 }
 
 const NAMED_DEVICES: Readonly<Record<string, 'sealed' | 'clipboard' | 'embedder'>> = {
@@ -247,6 +359,7 @@ export function deviceOfStream(stream: ProcessStream): DeviceMeta | undefined {
 }
 
 function inheritedSlot(fd: number, stream: ProcessStream): InheritedSlot | undefined {
+  if (stream.sliccKernelData) return undefined;
   if (stream.sliccKernelFd === undefined) {
     const device = deviceOfStream(stream);
     return device ? { fd, ...device } : undefined;
@@ -370,6 +483,71 @@ function placeDirectory(
   setCloseOnExec(placed, entry.cloexec === true);
 }
 
+const TIMES = ['atime', 'mtime', 'ctime'];
+
+let snapshotNames = 0;
+
+function snapshotStream(
+  Fs: ProcessFs,
+  streams: KernelStreams,
+  entry: ForkSnapshotStream
+): ProcessStream {
+  const { snapshot } = entry;
+  const dir = '/dev/slicc-fd';
+  Fs.mkdirTree(dir);
+  const parent = Fs.lookupPath?.(dir).node as LiveFsNode;
+  const node = Fs.createNode(
+    parent,
+    `snapshot-${++snapshotNames}`,
+    snapshot.attrs.mode as number,
+    0
+  );
+  Fs.hashRemoveNode?.(node);
+  const getattr = () => {
+    const st: Record<string, unknown> = { ...snapshot.attrs };
+    for (const key of TIMES) if (key in st) st[key] = new Date(st[key] as number);
+    return st;
+  };
+  const readOnly = () => {
+    throw new Fs.ErrnoError(wasiErrno('EROFS'));
+  };
+  const ops = snapshot.readOnly ? { write: readOnly } : {};
+  const setattr = snapshot.readOnly ? readOnly : () => {};
+  Object.assign(node, {
+    sliccSnapshot: snapshot,
+    node_ops: { getattr, setattr },
+    stream_ops: ops,
+  });
+  const stream = Fs.createStream(
+    {
+      node,
+      path: snapshot.path,
+      stream_ops: ops,
+      seekable: true,
+      flags: entry.flags,
+      position: 0,
+      ungotten: [],
+      error: false,
+    },
+    entry.fd
+  );
+  shareKernel(streams, stream, entry.kernel);
+  return stream;
+}
+
+function placeSnapshot(Fs: ProcessFs, streams: KernelStreams, entry: ForkSnapshotStream): void {
+  const first = entry.description === entry.fd ? undefined : Fs.getStream(entry.description);
+  if (
+    entry.description !== entry.fd &&
+    (!(first?.node as SnapshotNode | undefined)?.sliccSnapshot ||
+      first?.sliccKernelFd !== entry.kernel)
+  )
+    throw new Fs.ErrnoError(wasiErrno('EBADF'));
+  const placed = first ? Fs.dupStream(first, entry.fd) : snapshotStream(Fs, streams, entry);
+  placed.flags = entry.flags;
+  setCloseOnExec(placed, entry.cloexec === true);
+}
+
 export function restoreForkedStreams(
   Fs: ProcessFs,
   streams: KernelStreams,
@@ -389,6 +567,10 @@ export function restoreForkedStreams(
     }
     if ('directory' in entry) {
       placeDirectory(Fs, transport, entry, directories);
+      continue;
+    }
+    if ('snapshot' in entry) {
+      placeSnapshot(Fs, streams, entry);
       continue;
     }
     try {
