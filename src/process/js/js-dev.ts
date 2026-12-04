@@ -400,8 +400,13 @@ function* aliasOf(
   const info = yield* fdInfo(fd, abs);
   const file = info.kind === 'file';
   if (file) {
-    const at = (yield { op: 'fd-vfs-stat', fd }) as { path: string; orphan?: true; kept?: true };
-    if (!at.orphan && !at.kept)
+    const at = (yield { op: 'fd-vfs-stat', fd }) as {
+      path: string;
+      orphan?: true;
+      kept?: true;
+      stat?: { isSymbolicLink?: boolean };
+    };
+    if (!at.orphan && !at.kept && !at.stat?.isSymbolicLink)
       return {
         fd: (yield { ...openRequest(at.path, { ...o, create: false }), flags }) as number,
         file,

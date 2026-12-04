@@ -1281,6 +1281,22 @@ export class WasiFds {
 
   private nofollow = false;
 
+  reopenDirectory(fd: number): number | undefined {
+    const seen = this.fs.changes?.renames();
+    const e = this.get(fd);
+    if (e.type !== 'dir' || e.preopen !== undefined || e.heldId === undefined) return undefined;
+    const copy: Extract<WasiEntry, { type: 'dir' }> = {
+      type: 'dir',
+      path: e.path,
+      pathOnly: true,
+      held: true,
+      heldId: e.heldId,
+    };
+    const at = this.install(copy, 3, e.heldId, { fd, id: e.heldId, suffix: '' });
+    if (seen !== undefined) this.dirEpoch.set(copy, seen);
+    return at;
+  }
+
   private readonly inos = new WeakMap<FileBuffer, number>();
 
   private otherFile(buffer: FileBuffer, st: SyncFsBridgeStat | undefined): boolean {

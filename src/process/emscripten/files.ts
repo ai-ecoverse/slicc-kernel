@@ -465,7 +465,7 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
     if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
     return fd;
   }
-  if (flags & O_PATH) return openPathOnly(ctx, target, flags);
+  if (flags & O_PATH) return heldPathOnly(ctx, alias, flags) ?? openPathOnly(ctx, target, flags);
   const umask = ctx.host.umask();
   const created = flags & O_CREAT ? mode & 0o7777 & ~umask : undefined;
   const nofollow = (flags & O_NOFOLLOW) !== 0;
@@ -485,6 +485,13 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
   return fd;
 }
 
+interface AliasTarget {
+  path: string;
+  orphan?: boolean;
+  kept?: true;
+  stat?: { isSymbolicLink?: boolean };
+}
+
 function reopenAlias(
   ctx: EmContext,
   alias: number,
@@ -493,21 +500,21 @@ function reopenAlias(
 ): number | undefined {
   const { fds } = ctx.host;
   const src = fds.get(alias);
-  const linked: { path: string; orphan?: boolean; kept?: true } | undefined =
+  const linked: AliasTarget | undefined =
     src.type === 'file'
       ? { path: src.file.path, orphan: src.file.buffer.isOrphan() }
       : src.type === 'kernel' && fds.kind(alias, src) === 'file'
-        ? (ctx.call({ op: 'fd-vfs-stat', fd: alias }) as {
-            path: string;
-            orphan?: true;
-            kept?: true;
-          })
+        ? (ctx.call({ op: 'fd-vfs-stat', fd: alias }) as AliasTarget)
         : undefined;
   if (!linked || inDev(linked.path) || fdAlias(ctx, linked.path) !== undefined) return undefined;
   if (flags & O_EXCL && flags & O_CREAT) throw new EmError(EM.EXIST);
   if (flags & O_NOFOLLOW) {
     if (flags & O_PATH) return undefined;
     throw new EmError(EM.LOOP);
+  }
+  if (linked.stat?.isSymbolicLink) {
+    if (!(flags & O_PATH)) throw new EmError(EM.LOOP);
+    return reopenPathOnly(ctx, alias, flags, linked.path);
   }
   if (!linked.orphan && !linked.kept) return openPath(ctx, linked.path, flags & ~O_CREAT, mode);
   if (flags & O_DIRECTORY) throw new EmError(EM.NOTDIR);
@@ -528,6 +535,13 @@ function reopenPathOnly(ctx: EmContext, alias: number, flags: number, path: stri
   const fd = ctx.call({ op: 'fd-reopen', fd: alias, flags }) as number;
   fds.adoptPathOnly(fd, path);
   if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
+  return fd;
+}
+
+function heldPathOnly(ctx: EmContext, alias: number | undefined, flags: number) {
+  if (alias === undefined || flags & O_NOFOLLOW) return undefined;
+  const fd = ctx.host.fds.reopenDirectory(alias);
+  if (fd !== undefined && flags & O_CLOEXEC) ctx.host.fds.setCloexec(fd, true);
   return fd;
 }
 
