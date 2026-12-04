@@ -465,7 +465,7 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
     if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
     return fd;
   }
-  if (flags & O_PATH) return openPathOnly(ctx, target, flags);
+  if (flags & O_PATH) return heldPathOnly(ctx, alias, flags) ?? openPathOnly(ctx, target, flags);
   const umask = ctx.host.umask();
   const created = flags & O_CREAT ? mode & 0o7777 & ~umask : undefined;
   const nofollow = (flags & O_NOFOLLOW) !== 0;
@@ -478,7 +478,8 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
     rightsOf(flags),
     fdflagsOf(flags),
     created,
-    nofollow
+    nofollow,
+    true
   );
   dirAccess(ctx, fd, flags);
   if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
@@ -535,6 +536,13 @@ function reopenPathOnly(ctx: EmContext, alias: number, flags: number, path: stri
   const fd = ctx.call({ op: 'fd-reopen', fd: alias, flags }) as number;
   fds.adoptPathOnly(fd, path);
   if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
+  return fd;
+}
+
+function heldPathOnly(ctx: EmContext, alias: number | undefined, flags: number) {
+  if (alias === undefined || flags & O_NOFOLLOW) return undefined;
+  const fd = ctx.host.fds.reopenDirectory(alias);
+  if (fd !== undefined && flags & O_CLOEXEC) ctx.host.fds.setCloexec(fd, true);
   return fd;
 }
 

@@ -1211,11 +1211,13 @@ export class WasiFds {
     rights: bigint,
     fdflags: number,
     mode?: number,
-    nofollow = false
+    nofollow = false,
+    accessMode = false
   ): number {
     this.made = undefined;
     this.created = false;
     this.nofollow = nofollow;
+    this.accessMode = accessMode;
     const exclusive = (oflags & OFLAGS.CREAT) !== 0 && (oflags & OFLAGS.EXCL) !== 0;
     const special = this.openSpecial(path, oflags, rights, fdflags, exclusive);
     if (special !== undefined) return special;
@@ -1255,8 +1257,7 @@ export class WasiFds {
       throw new WasiError(s ? 'ENOTDIR' : 'ENOENT');
     }
     if (s?.isDirectory) {
-      const asked = (oflags & OFLAGS.DIRECTORY) === 0 && (rights & RIGHTS.FD_WRITE) !== 0n;
-      if (asked || (oflags & (OFLAGS.CREAT | OFLAGS.TRUNC)) !== 0) throw new WasiError('EISDIR');
+      refuseDirectoryWrite(oflags, rights, this.accessMode);
       return this.openDirectory(path, s);
     }
     if (!s && !(oflags & OFLAGS.CREAT)) throw new WasiError('ENOENT');
@@ -1281,6 +1282,24 @@ export class WasiFds {
   }
 
   private nofollow = false;
+
+  private accessMode = false;
+
+  reopenDirectory(fd: number): number | undefined {
+    const seen = this.fs.changes?.renames();
+    const e = this.get(fd);
+    if (e.type !== 'dir' || e.preopen !== undefined || e.heldId === undefined) return undefined;
+    const copy: Extract<WasiEntry, { type: 'dir' }> = {
+      type: 'dir',
+      path: e.path,
+      pathOnly: true,
+      held: true,
+      heldId: e.heldId,
+    };
+    const at = this.install(copy, 3, e.heldId, { fd, id: e.heldId, suffix: '' });
+    if (seen !== undefined) this.dirEpoch.set(copy, seen);
+    return at;
+  }
 
   private readonly inos = new WeakMap<FileBuffer, number>();
 
@@ -1318,7 +1337,7 @@ export class WasiFds {
       fileFlags(readable, writable, !!(fdflags & FDFLAGS.APPEND)) |
       (fdflags & FDFLAGS.NONBLOCK ? O_NONBLOCK : 0) |
       (oflags & OFLAGS.TRUNC ? 0o1000 : 0);
-    return this.reopen(alias, flags);
+    return this.reopen(alias, flags, oflags, rights);
   }
 
   private escaped(path: string, oflags: number, rights: bigint): string | undefined {
@@ -1660,8 +1679,9 @@ export class WasiFds {
     }
   }
 
-  private reopen(fd: number, flags: number): number {
+  private reopen(fd: number, flags: number, oflags: number, rights: bigint): number {
     const e = this.get(fd);
+    if (e.type === 'dir') refuseDirectoryWrite(oflags, rights, this.accessMode);
     if (e.type === 'kernel') {
       const at = this.restarting(() => this.kernel.call({ op: 'fd-reopen', fd, flags })) as number;
       const status = (this.kernel.call({ op: 'fd-info', fd: at }) as FdInfo).flags;
@@ -1694,6 +1714,12 @@ function ringed(shared: Int32Array): boolean {
 
 function deviceEntry(meta: DeviceMeta): Extract<WasiEntry, { type: 'device' }> {
   return { type: 'device', device: meta.device, ...(meta.access ? { access: meta.access } : {}) };
+}
+
+function refuseDirectoryWrite(oflags: number, rights: bigint, accessMode: boolean): void {
+  const asked =
+    (accessMode || (oflags & OFLAGS.DIRECTORY) === 0) && (rights & RIGHTS.FD_WRITE) !== 0n;
+  if (asked || (oflags & (OFLAGS.CREAT | OFLAGS.TRUNC)) !== 0) throw new WasiError('EISDIR');
 }
 
 function refuseWrite(s: { readonly?: boolean } | undefined, oflags: number, rights: bigint): void {

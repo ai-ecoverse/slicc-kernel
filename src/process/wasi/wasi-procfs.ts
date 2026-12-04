@@ -484,7 +484,7 @@ export function physicalProc(
   };
 }
 
-function directMiss(err: unknown, path: string): boolean {
+export function directMiss(err: unknown, path: string): boolean {
   if ((err as { direct?: unknown } | null)?.direct !== true) return false;
   return !path.split('/').some((part) => part === '.' || part === '..');
 }
