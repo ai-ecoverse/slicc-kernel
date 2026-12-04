@@ -2,6 +2,7 @@ import { type DetachedInode, detachedInode } from '../fs/detached-inode.ts';
 import type { InheritedSlot } from '../kernel/children.ts';
 import type { DeviceAccess, DeviceMeta, KernelDevice } from '../kernel/fd-table.ts';
 import type { ForkDirectoryStream, ForkStream, KernelStreamEntry } from '../kernel/protocol.ts';
+import type { DirectoryLease } from '../realm/live-directory.ts';
 import { inheritedDirectory } from '../realm/live-vfs-fs.ts';
 import type { SyncFsBridgeStat } from '../realm/sync-fs-wire.ts';
 import type { SyncSabTransport } from '../realm/sync-sab-bridge.ts';
@@ -160,7 +161,21 @@ export function describeForFork(
       out.push({ fd: stream.fd, path: stream.path, flags });
     }
   }
-  return out;
+  return [...out, ...enclosingOnly(Fs)];
+}
+
+function enclosingOnly(Fs: ProcessFs): ForkStream[] {
+  const visible = new Set<DirectoryLease>();
+  const enclosing = new Set<DirectoryLease>();
+  for (const stream of Fs.streams) {
+    if (stream?.sliccDirectory) visible.add(stream.sliccDirectory);
+    const outer = (stream as { sliccEnclosing?: DirectoryLease } | null | undefined)
+      ?.sliccEnclosing;
+    if (outer) enclosing.add(outer);
+  }
+  return [...enclosing]
+    .filter((lease) => !visible.has(lease))
+    .map((lease) => ({ released: lease.fd }));
 }
 
 const NAMED_DEVICES: Readonly<Record<string, 'sealed' | 'clipboard' | 'embedder'>> = {
@@ -364,6 +379,14 @@ export function restoreForkedStreams(
   for (const stream of Fs.streams) if (stream) Fs.closeStream(stream.fd);
   const directories = new Map<number, ProcessStream>();
   for (const entry of table) {
+    if ('released' in entry) {
+      transport.call(
+        { op: 'fd-close', fd: entry.released, directoryLease: true },
+        Infinity,
+        'release enclosing directory'
+      );
+      continue;
+    }
     if ('directory' in entry) {
       placeDirectory(Fs, transport, entry, directories);
       continue;
