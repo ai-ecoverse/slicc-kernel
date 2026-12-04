@@ -82,7 +82,56 @@ export interface ServedSession {
   keylog?: string[];
 }
 
+interface FixedSession {
+  open: OpenFile;
+  socket: KernelSocket;
+  session: ServedSession;
+}
+
+export class FixedSessions {
+  private readonly ready: FixedSession[] = [];
+  private readonly waiting = new Set<() => void>();
+  private readonly stop = new AbortController();
+  readonly signal = this.stop.signal;
+
+  get available(): boolean {
+    return this.ready.length > 0;
+  }
+
+  wait(wake: () => void): () => void {
+    this.waiting.add(wake);
+    return () => {
+      this.waiting.delete(wake);
+    };
+  }
+
+  put(item: FixedSession, retry = false): void {
+    if (this.signal.aborted) void item.open.release();
+    else {
+      if (retry) this.ready.unshift(item);
+      else this.ready.push(item);
+      this.wake();
+    }
+  }
+
+  take(): FixedSession | undefined {
+    return this.ready.shift();
+  }
+
+  close(): void {
+    this.stop.abort();
+    for (const item of this.ready.splice(0)) void item.open.release();
+    this.wake();
+  }
+
+  private wake(): void {
+    for (const wake of this.waiting) wake();
+    this.waiting.clear();
+  }
+}
+
 interface Server {
+  fixed?: FixedSessions;
   engine: TlsEngine;
   leaf: TlsLeaf | undefined;
   store: TlsStore | undefined;
@@ -239,6 +288,15 @@ export async function listenSecure(
   const key = req.select ? crypto.randomUUID() : undefined;
   await socket.listenTls(backlog, cred, async () => {
     const server = await serverOf(proc, req);
+    if (!key) {
+      const fixed = new FixedSessions();
+      const release = server.release;
+      server.fixed = fixed;
+      server.release = () => {
+        fixed.close();
+        release();
+      };
+    }
     if (key) selectors.set(server, { owner: proc.fds, key });
     return server;
   });
@@ -248,6 +306,12 @@ export async function listenSecure(
     ...listening,
     ...(key ? { selector: key, liveSelectors: liveSelectors(proc.fds) } : {}),
   };
+}
+
+export function fixedSessions(listener: KernelSocket): FixedSessions {
+  const queue = (listener.serving as Server | undefined)?.fixed;
+  if (!queue) throw new KernelError('EOPNOTSUPP');
+  return queue;
 }
 
 export interface TlsListening {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { FdTable } from '../../src/kernel/fd-table.ts';
+import { FdTable, nullFile } from '../../src/kernel/fd-table.ts';
 import { WasmProcess } from '../../src/kernel/process.ts';
 import { KernelSocket, LoopbackNet } from '../../src/kernel/socket.ts';
 import { createContext } from '../../src/process/js/js-context.ts';
@@ -24,19 +24,33 @@ function processNet(pid, fds, net, observe, before) {
     .ctx.net;
 }
 
-function transport(t) {
+function transport(t, paused) {
   const net = new LoopbackNet();
   let handshakes = 0;
+  const completed = [];
   net.tlsClient = {
     engine: async () => ({
       serverSessions: true,
       importLeaf: () => ({ release() {} }),
       serverSession: () => {
         const id = String(++handshakes);
+        let needsInput = paused && id === '2';
         return {
-          step: () => 1,
+          step: () => {
+            if (!needsInput) return 1;
+            paused.resolve();
+            return 0;
+          },
+          feed: (bytes) => {
+            needsInput = false;
+            return bytes.length;
+          },
+          feedEnd() {},
           take: () => new Uint8Array(),
-          peerChain: () => [],
+          peerChain: () => {
+            completed[Number(id)]?.resolve();
+            return [];
+          },
           read: () => 'eof',
           free() {},
           close() {},
@@ -51,81 +65,109 @@ function transport(t) {
     const [endpoint, peer] = KernelSocket.pair(net, 'inet');
     t.after(() => peer.close());
     assert.ok(listener.offer(endpoint));
+    return peer;
   };
-  return { net, offer };
+  const finished = (id) => {
+    completed[id] = Promise.withResolvers();
+    return completed[id].promise;
+  };
+  return { net, offer, finished };
 }
 
-for (const release of [
-  'deliver',
-  'close wrapper',
+test('an active inheritor receives a completed connection exactly once while its original acceptor stays idle', {
+  timeout: 5000,
+}, async (t) => {
+  const { net, offer, finished } = transport(t);
+  const fds = new FdTable();
+  const parent = processNet(1, fds, net);
+  const l = await parent.listen({
+    backlog: 1,
+    tls: { cert: Uint8Array.of(48, 1), key: 'fixture' },
+  });
+  const listener = fds.get(l.fd).file;
+  const childFds = fds.copyFiles();
+  t.after(() => Promise.all([fds.closeAll(), childFds.closeAll()]));
+  const child = await processNet(2, childFds, net).adopt(l.fd);
+  offer(listener);
+  const one = await l.accept();
+  const ready = finished(2);
+  offer(listener);
+  await ready;
+  assert.deepEqual(fds.numbers(), [l.fd, one.fd]);
+  assert.deepEqual(childFds.numbers(), [child.fd]);
+  offer(listener);
+  assert.ok(listener.full);
+  const two = await child.accept({ signal: AbortSignal.timeout(1500) });
+  const three = await l.accept({ signal: AbortSignal.timeout(1500) });
+  assert.deepEqual(
+    [one, two, three].map((c) => c.tls.servername),
+    ['1', '2', '3']
+  );
+  await Promise.all([one.close(), two.close(), three.close(), child.close(), l.close()]);
+});
+
+for (const action of [
+  'cancel',
+  'close while ready',
   'close during handshake',
   'exit process',
   'replace descriptor',
 ]) {
-  test(`a child inheriting a TLS listener shares its single slot: ${release}`, {
+  test(`a shared completion survives an acceptor that leaves: ${action}`, {
     timeout: 5000,
   }, async (t) => {
-    const { net, offer } = transport(t);
-    const fds = new FdTable();
-    const second = Promise.withResolvers();
-    let n = 0;
-    const paused = Promise.withResolvers();
-    const serving = Promise.withResolvers();
-    const parent = processNet(
-      1,
-      fds,
-      net,
-      (r) => {
-        if (r.ok && ++n === 2) second.resolve(r.json);
-      },
-      (req) => {
-        if (n !== 2) return;
-        if (release === 'deliver' && req.op === 'sock-accept') return paused.promise;
-        if (release === 'close during handshake' && req.op === 'sock-tls-serve') {
-          serving.resolve();
-          return paused.promise;
-        }
-      }
+    const stalled = Promise.withResolvers();
+    const { net, offer, finished } = transport(
+      t,
+      action === 'close during handshake' ? stalled : undefined
     );
-    t.after(() => fds.closeAll());
+    const fds = new FdTable();
+    const waiting = Promise.withResolvers();
+    let cancelling = false;
+    const parent = processNet(1, fds, net, undefined, (req) => {
+      if (cancelling && req.op === 'sock-tls-claim' && req.wait) waiting.resolve();
+    });
     const l = await parent.listen({
       backlog: 1,
       tls: { cert: Uint8Array.of(48, 1), key: 'fixture' },
     });
     const listener = fds.get(l.fd).file;
     const childFds = fds.copyFiles();
-    t.after(() => childFds.closeAll());
-    const attempt = Promise.withResolvers();
-    const child = await processNet(2, childFds, net, (r) => attempt.resolve(r)).adopt(l.fd);
+    t.after(() => Promise.all([fds.closeAll(), childFds.closeAll()]));
+    const child = await processNet(2, childFds, net).adopt(l.fd);
     offer(listener);
     const first = await l.accept();
     assert.equal(first.tls.servername, '1');
-    offer(listener);
-    const ref = await second.promise;
-    if (release === 'close during handshake') await serving.promise;
-    offer(listener);
-    const next = child.accept();
-    const competing = await attempt.promise;
-    assert.equal(competing.errno, 'EAGAIN');
-    assert.equal(listener.poll().readable, false);
-    if (release === 'deliver') {
-      const served = await l.accept();
-      assert.equal(served.tls.servername, '2');
-      await l.close();
-      paused.resolve();
-      await served.close();
-    } else if (release === 'close wrapper' || release === 'close during handshake') await l.close();
-    else if (release === 'exit process') await fds.closeAll();
-    else {
-      const dup = fds.dup(ref.fd, 3);
-      fds.dup2(first.fd, ref.fd);
-      assert.ok(fds.has(dup));
-      await l.close();
+    if (action === 'cancel') {
+      cancelling = true;
+      const stop = new AbortController();
+      const cancelled = assert.rejects(l.accept({ signal: stop.signal }), { name: 'AbortError' });
+      await waiting.promise;
+      stop.abort();
+      await cancelled;
     }
-    const served = await next;
-    paused.resolve();
-    assert.equal(served.tls.protocol, 'TLSv1.3');
-    await served.close();
+    const ready = finished(2);
+    const peer = offer(listener);
+    if (action === 'close during handshake') await stalled.promise;
+    else await ready;
+    offer(listener);
+    assert.ok(listener.full);
+    assert.equal(listener.poll().readable, false);
+    if (action === 'close during handshake') {
+      await l.close();
+      await peer.write(Uint8Array.of(1));
+    } else if (action === 'close while ready') await l.close();
+    else if (action === 'exit process') await fds.closeAll();
+    else if (action === 'replace descriptor') {
+      fds.installAt(l.fd, nullFile());
+      await assert.rejects(l.accept(), { code: 'EBADF' });
+    }
+    const two = await child.accept();
+    const three = await child.accept();
+    assert.deepEqual([two.tls.servername, three.tls.servername], ['2', '3']);
+    await two.close();
+    await three.close();
     await child.close();
+    if (action === 'cancel') await l.close();
   });
 }
