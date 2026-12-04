@@ -364,6 +364,21 @@ function within(path: string, root: string): boolean {
   return path === root || path.startsWith(`${root}/`);
 }
 
+interface DirRename {
+  from: string;
+  to: string;
+  done: Promise<void>;
+}
+
+function crosses(move: DirRename, at: string): boolean {
+  return (
+    within(at, move.from) ||
+    within(at, move.to) ||
+    at === parentOf(move.from) ||
+    at === parentOf(move.to)
+  );
+}
+
 interface Positioned {
   write(at: number, bytes: Uint8Array): unknown;
   truncate(size: number): unknown;
@@ -2684,12 +2699,23 @@ export class OpfsFs implements KernelFs {
         lock = `${this.renameLocks()}${crypto.randomUUID()}`;
         this.ownLocks.add(lock);
         call?.release();
+        await this.listingsDrained(entry);
         await this.admitted(locks, lock, source.path, destination, place, hooks);
       } else await place();
     } finally {
       if (lock) this.ownLocks.delete(lock);
       this.renamingDirs.delete(entry);
       resolve();
+    }
+  }
+
+  private async listingsDrained(move: DirRename): Promise<void> {
+    const resolving = view(this, { olderRenames: new Set<DirRename>() });
+    for (const { forms, done } of [...this.listings]) {
+      const crossing =
+        forms.some((at) => crosses(move, at)) ||
+        (await resolving.resolvedForms(forms[0])).some((at) => crosses(move, at));
+      if (crossing) await done;
     }
   }
 
@@ -3540,7 +3566,9 @@ export class OpfsFs implements KernelFs {
     if (this.sourceReservation(path, ancestor)) throw fsError('EBUSY', path);
   }
 
-  private readonly renamingDirs = new Set<{ from: string; to: string; done: Promise<void> }>();
+  private readonly renamingDirs = new Set<DirRename>();
+  private readonly listings = new Set<{ forms: string[]; done: Promise<void> }>();
+  private olderRenames: ReadonlySet<DirRename> | undefined;
 
   private intents = 0;
 
@@ -4050,21 +4078,55 @@ export class OpfsFs implements KernelFs {
     }
   }
 
-  async settledRename(path: unknown): Promise<void> {
-    if ((this.renamingDirs.size === 0 && this.copying.size === 0) || typeof path !== 'string')
-      return;
+  async settledRename(path: unknown): Promise<string[]> {
+    if (typeof path !== 'string') return [];
     const at = normalizePath(path);
+    if ((this.olderRenames ?? this.renamingDirs).size === 0 && this.copying.size === 0) return [at];
     for (let real: string | undefined; ; ) {
       const busy = this.busyAt(at) ?? (real === undefined ? undefined : this.busyAt(real));
       if (busy) {
         await busy.done;
         continue;
       }
-      if (real !== undefined || at === '/') return;
+      if (real !== undefined) return [at, real];
+      if (at === '/') return [at];
       const parent = await this.realpath(parentOf(at), true).catch(() => parentOf(at));
       real = resolvePath(parent, baseOf(at));
-      if (real === at) return;
+      if (real === at) return [at];
     }
+  }
+
+  async admittedListing(
+    name: string,
+    inner: (...args: unknown[]) => Promise<unknown>,
+    args: unknown[]
+  ): Promise<unknown> {
+    let forms = await this.settledRename(args[0]);
+    if (forms.length === 0) return this.listed(this, name, inner, args);
+    while (forms.some((at) => this.busyAt(at))) forms = await this.settledRename(args[0]);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const listing = { forms, done: promise };
+    this.listings.add(listing);
+    try {
+      return await this.listed(
+        view(this, { olderRenames: new Set(this.renamingDirs) }),
+        name,
+        inner,
+        args
+      );
+    } finally {
+      this.listings.delete(listing);
+      resolve();
+    }
+  }
+
+  private listed(
+    fs: OpfsFs,
+    name: string,
+    inner: (...args: unknown[]) => Promise<unknown>,
+    args: unknown[]
+  ): Promise<unknown> {
+    return fs.amongPeers() ? fs.peerOp(name, args, inner) : fs.alonePlain(name, inner, args);
   }
 
   private busyAt(at: string): { done: Promise<void> } | undefined {
@@ -4134,15 +4196,7 @@ export class OpfsFs implements KernelFs {
   }
 
   private renameAt(at: string): { done: Promise<void> } | undefined {
-    for (const m of this.renamingDirs) {
-      if (
-        within(at, m.from) ||
-        within(at, m.to) ||
-        at === parentOf(m.from) ||
-        at === parentOf(m.to)
-      )
-        return m;
-    }
+    for (const m of this.olderRenames ?? this.renamingDirs) if (crosses(m, at)) return m;
     return undefined;
   }
 
@@ -4593,6 +4647,7 @@ for (const [names, op] of [
             return await this.creationOp(name, args, inner);
         }
         if (this.privateRename) return await this.privateOp(name, args, inner);
+        if (LISTINGS.has(name)) return await this.admittedListing(name, inner, args);
         if (op === 'read') await this.settledRename(args[0]);
         if (this.amongPeers() || name === 'writeSession')
           return await this.peerOp(name, args, inner);
