@@ -6,6 +6,7 @@ import { joinName } from '../../fs/walk.ts';
 import type { Cred } from '../../kernel/cred.ts';
 import { hostnameOf, hostsFile, initHostname } from '../../kernel/net/loopback-names.ts';
 import { PROC_FD_DIR_MODE } from '../../kernel/proc-info.ts';
+import type { FdInfo } from '../../kernel/process.ts';
 import { EMSCRIPTEN_FIXED_DIRS } from '../../realm/emscripten-mounts.ts';
 import type { SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../../version.ts';
@@ -214,14 +215,15 @@ function linkStat(target: string): SyncFsBridgeStat {
   };
 }
 
-export function fdTarget(ctx: EmContext, fd: number): string {
+export function fdTarget(ctx: EmContext, fd: number, display = false): string {
   const e = ctx.host.fds.get(fd);
   if (e.type === 'file') return e.file.path;
   if (e.type === 'dir') return e.path;
   if (e.type === 'device') return `/dev/${e.device}`;
   if (ctx.host.fds.kind(fd, e) === 'stream') {
-    const info = ctx.call({ op: 'fd-info', fd }) as { fifo?: string };
+    const info = ctx.call({ op: 'fd-info', fd }) as Pick<FdInfo, 'fifo' | 'fifoStat'>;
     if (info.fifo !== undefined) return info.fifo;
+    if (display && info.fifoStat) return `pipe:[${info.fifoStat.ino}]`;
   }
   const target = devSync(devKernel(ctx), devResolveTarget(`/dev/fd/${fd}`));
   return target ?? `pipe:[${fd}]`;
@@ -1104,7 +1106,7 @@ function readlink(ctx: EmContext, path: string): string {
   if (alias !== undefined) {
     if (/^\/dev\/(stdin|stdout|stderr)$/.test(path)) return `/proc/self/fd/${alias}`;
     const e = ctx.host.fds.get(alias);
-    return e.type === 'dir' && e.detached ? `${e.path} (deleted)` : fdTarget(ctx, alias);
+    return e.type === 'dir' && e.detached ? `${e.path} (deleted)` : fdTarget(ctx, alias, true);
   }
   return ctx.host.o.fs.readlink(path);
 }
