@@ -558,6 +558,67 @@ test('a WASI write-mode reopen of a directory through its alias is EISDIR and in
   assert.deepEqual(run, { status: 0, stdout: 'ok\n', stderr: '' });
 });
 
+const symlinks = `(module
+  (import "wasi_snapshot_preview1" "path_symlink" (func $ln (param i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "dd") (data (i32.const 8) "link") (data (i32.const 16) "plain") (data (i32.const 24) "flink")
+  (func (export "_start")
+    (call $exit (i32.or
+      (call $ln (i32.const 0) (i32.const 2) (i32.const 3) (i32.const 8) (i32.const 4))
+      (call $ln (i32.const 16) (i32.const 5) (i32.const 3) (i32.const 24) (i32.const 5))))))`;
+
+for (const [name, options] of [
+  ['glue', {}],
+  ['kernel', { emscripten: 'kernel' }],
+  ['JSPI', { emscripten: 'kernel', blocking: 'async' }],
+]) {
+  test(`open(name, O_RDONLY | O_CREAT) in ${name} mode is EISDIR for a directory and still opens or creates a file (#2510)`, {
+    timeout: 60000,
+    skip: !!options.blocking && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce', ...options });
+    t.after(() => kernel.terminate());
+    for (const file of ['package.json', 'bin/locktest', 'bin/locktest.wasm'])
+      await kernel.writeFile(
+        `/node_modules/locktest/${file}`,
+        await readFile(new URL(`fixtures/locktest/${file}`, import.meta.url))
+      );
+    const wabt = await wabtInit();
+    const mod = wabt.parseWat('symlinks.wat', symlinks);
+    await kernel.writeFile(
+      '/node_modules/symlinks/package.json',
+      JSON.stringify({ slicc: { abi: 'wasi', commands: { symlinks: { wasm: 'main.wasm' } } } })
+    );
+    await kernel.writeFile('/node_modules/symlinks/main.wasm', mod.toBinary({}).buffer);
+    mod.destroy();
+    await kernel.writeFile('/home/cone/dd/keep', 'kept');
+    await kernel.writeFile('/home/cone/plain', 'data');
+    await kernel.users.add({ name: 'cone' });
+    const as = { user: 'cone', cwd: '/home/cone' };
+    const made = await kernel.run(['symlinks'], as);
+    assert.equal(made.status, 0, made.stderr);
+    const names = ['dd', '/home/cone/dd', 'link', 'plain', 'flink', 'fresh'];
+    const run = await kernel.run(
+      ['locktest', ...names.flatMap((n) => ['open', n, 'r', 'size', 'close'])],
+      as
+    );
+    assert.equal(run.stderr, '');
+    assert.deepEqual(run.stdout.trimEnd().split('\n'), [
+      ...Array(3).fill(['open Is a directory', 'size EBADF']).flat(),
+      'size 4',
+      'size 4',
+      'size 0',
+    ]);
+    assert.equal(run.status, 0);
+    const text = async (path) => new TextDecoder().decode(await kernel.readFile(path));
+    assert.equal(await text('/home/cone/plain'), 'data');
+    assert.equal(await text('/home/cone/dd/keep'), 'kept');
+    assert.equal(await text('/home/cone/fresh'), '');
+    await assert.rejects(kernel.readFile('/home/cone/dd'), { code: 'EISDIR' });
+  });
+}
+
 const RIGHTS = { read: 2n, write: 64n, readdir: 16384n, all: 0x1fffffffn };
 const OF = { creat: 1, directory: 2, excl: 4, trunc: 8 };
 const ERRNO = {
