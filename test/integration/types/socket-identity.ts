@@ -18,6 +18,7 @@ type NoTopLevelId = Exclude<
   | 'sock-sendto'
   | 'sock-setopt'
   | 'sock-shutdown'
+  | 'sock-tls-claim'
   | 'sock-tls-listen'
   | 'sock-tls-select'
   | 'sock-tls-serve'
@@ -31,6 +32,11 @@ export type SocketIdentityChecks = [
   Check<Accepts<FileRef & { op: 'sock-accept'; nonblock: true }>>,
   Reject<Accepts<FileRef & { op: 'sock-accept'; nonblock: false }>>,
   Reject<Accepts<FileRef & { op: 'sock-accept'; nonblock: boolean }>>,
+  Check<Accepts<FileRef & { op: 'sock-accept'; nonblock: true; tls: true; fixed: true }>>,
+  Reject<Accepts<{ op: 'sock-accept'; fd: number; nonblock: true; tls: true; fixed: true }>>,
+  Reject<Accepts<FileRef & { op: 'sock-accept'; nonblock: true; fixed: true }>>,
+  Check<Accepts<FileRef & { op: 'sock-tls-claim'; wait: true }>>,
+  Reject<Accepts<{ op: 'sock-tls-claim'; fd: number }>>,
   Check<Accepts<FileRef & { op: 'sock-name'; peer: boolean }>>,
   Check<Accepts<{ op: 'sock-validate-accept'; socket: FileRef; listener: FileRef }>>,
   Check<

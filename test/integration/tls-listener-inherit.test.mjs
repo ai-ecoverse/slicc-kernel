@@ -56,7 +56,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const code = (p) => p.then((v) => (v instanceof Uint8Array ? dec.decode(v) : v), (e) => e.code);
 export default async function main(ctx) {
   const o = JSON.parse(ctx.argv[1]);
-  const l = await ctx.net.listen({ tls: { cert: o.own.cert, key: o.own.key, ca: o.ca, requestCert: true } });
+  const l = await ctx.net.listen({ tls: { cert: o.own.cert, key: o.own.key, ca: o.ca, requestCert: true, select: () => ({}) } });
   const accepting = l.accept().catch((e) => e.code);
   const client = await ctx.net.connect({ host: 'localhost', port: l.port });
   const out = {};
@@ -83,7 +83,7 @@ export default async function main(ctx) {
 }
 `;
 
-test("a JavaScript program's own fd read or write on a TLS listener's accepted connection before its handshake is EPROTO, so nothing reaches the client in plaintext (#2331)", {
+test("a JavaScript program's own fd read or write on a selectable TLS listener's accepted connection before its handshake is EPROTO, so nothing reaches the client in plaintext (#2331)", {
   timeout: 120_000,
 }, async (t) => {
   const kernel = await createNodeKernel({ users: 'off' });

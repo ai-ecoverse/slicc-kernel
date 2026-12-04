@@ -14,10 +14,10 @@ export default async function main(ctx) {
   const identity = { cert: own.cert, key: own.key };
   const auth = { ca: own.cert, servername: 'localhost', cert: client.cert, key: client.key };
   let result;
-  if (mode === 'open' || mode === 'syncOpen' || mode === 'serve') {
-    const options = { ...at, tls: { ...identity, ca, requestCert: true, handshakeTimeout: 1000 } };
+  if (mode === 'open' || mode === 'syncOpen' || mode === 'serve' || mode === 'serveSelecting') {
+    const options = { ...at, tls: { ...identity, ca, requestCert: true, handshakeTimeout: 1000, ...(mode === 'serveSelecting' ? {select: () => ({})} : {}) } };
     const l = mode === 'syncOpen' ? ctx.sync.net.listen(options) : await ctx.net.listen(options);
-    if (mode === 'serve') {
+    if (mode === 'serve' || mode === 'serveSelecting') {
       const conn = await l.accept({ signal: AbortSignal.timeout(15000) });
       result = conn.tls.authorized;
       await conn.close();
@@ -139,7 +139,7 @@ test('an idle client sees EOF before the delayed server handshake starts; the ne
 }, async (t) => {
   const run = await fixture(t);
   const gate = pause(t, 'sock-tls-serve');
-  const serving = run('serve');
+  const serving = run('serveSelecting');
   let eof;
   try {
     await gate.accepting;
