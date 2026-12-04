@@ -106,6 +106,18 @@ async function unchanged(kernel, files) {
 }
 
 const asCone = (kernel, argv) => kernel.run(argv, { user: 'cone', cwd: '/home/cone' });
+
+async function forking(t, run) {
+  let forks = 0;
+  setTestSyscallHook(({ op }) => {
+    if (op === 'proc-fork') forks++;
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  const result = await run();
+  setTestSyscallHook(undefined);
+  assert.equal(forks, 1, 'one kernel fork, not an emulated one');
+  return result;
+}
 const lines = (run) => run.stdout.trimEnd().split('\n');
 
 for (const [name, options] of MODES) {
@@ -214,7 +226,9 @@ for (const [name, options] of MODES) {
   }, async (t) => {
     const kernel = await boot(t, options);
     const glue = name === 'glue';
-    const run = await asCone(kernel, ['pathfd', 'fork-link', ...(glue ? ['reopen'] : [])]);
+    const run = await forking(t, () =>
+      asCone(kernel, ['pathfd', 'fork-link', ...(glue ? ['reopen'] : [])])
+    );
     assert.deepEqual(
       lines(run),
       [
@@ -235,7 +249,7 @@ for (const [name, options] of MODES) {
     skip,
   }, async (t) => {
     const kernel = await boot(t, options);
-    const run = await asCone(kernel, ['pathfd', 'fork-proc']);
+    const run = await forking(t, () => asCone(kernel, ['pathfd', 'fork-proc']));
     assert.deepEqual(
       lines(run),
       [
@@ -262,9 +276,11 @@ for (const [name, options] of MODES) {
       const kernel = await boot(t, { ...options, devices });
       await kernel.devices.add({ path: 'ttyUSB3' });
       const path = '/sys/class/tty/ttyUSB3/dev';
-      const read = await asCone(kernel, ['pathfd', 'fork-sys', path]);
+      const read = await forking(t, () => asCone(kernel, ['pathfd', 'fork-sys', path]));
       assert.deepEqual(lines(read), ['child sysfs ok', 'child ok', 'parent sysfs ok'], read.stderr);
-      const write = await kernel.run(['pathfd', 'fork-sys-write', path], { cwd: '/' });
+      const write = await forking(t, () =>
+        kernel.run(['pathfd', 'fork-sys-write', path], { cwd: '/' })
+      );
       assert.deepEqual(
         lines(write),
         ['child write ok', 'child ok', 'parent write ok'],
