@@ -1095,6 +1095,16 @@ function linkStdio(Fs: ProcessFs): void {
   }
 }
 
+function separateCopy(fs: ProcessFs, original: ProcessStream, flags: number): ProcessStream {
+  const copy = fs.dupStream(original, -1);
+  copy.shared = { ...original.shared };
+  copy.flags = flags;
+  copy.position = 0;
+  copy.ungotten = [];
+  copy.error = false;
+  return copy;
+}
+
 function reopenDetached(fs: ProcessFs, original: ProcessStream, flags: number): ProcessStream {
   if (flags & 0o200000) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
   if (!(flags & O_PATH)) {
@@ -1102,20 +1112,37 @@ function reopenDetached(fs: ProcessFs, original: ProcessStream, flags: number): 
     checkLiveInode(fs, node, 'open', flags);
     if (flags & O_TRUNC) node.node_ops.truncateDetached(node);
   }
-  const copy = fs.dupStream(original, -1);
-  copy.shared = { ...original.shared };
-  copy.flags = flags & O_PATH ? O_PATH : flags & (O_ACCMODE | STATUS_FLAGS);
-  copy.position = 0;
-  copy.ungotten = [];
-  copy.error = false;
+  const copy = separateCopy(
+    fs,
+    original,
+    flags & O_PATH ? O_PATH : flags & (O_ACCMODE | STATUS_FLAGS)
+  );
   setCloseOnExec(copy, !!(flags & O_CLOEXEC));
   return copy;
+}
+
+function fdLink(
+  fs: ProcessFs,
+  lookup: NonNullable<ProcessFs['lookupPath']>,
+  path: string
+): ProcessStream {
+  const node = lookup(path, { follow: false }).node as ProcessStream['node'];
+  node.mode ??= LINK_MODE;
+  return fs.createStream({
+    node,
+    path,
+    flags: O_PATH,
+    seekable: false,
+    position: 0,
+    stream_ops: {},
+    ungotten: [],
+    error: false,
+  });
 }
 
 function reopenLive(
   Fs: ProcessFs,
   stream: ProcessStream,
-  path: string,
   flags: number,
   mode: number | undefined,
   open: ProcessFs['open']
@@ -1123,10 +1150,7 @@ function reopenLive(
   const node = stream.node as unknown as LiveFsNode;
   if (stream.sliccKernelFile || !node.live || !Fs.isFile(node.mode)) return undefined;
   if (flags & O_CREAT && flags & O_EXCL) throw new Fs.ErrnoError(wasiErrno('EEXIST'));
-  if (flags & 0o400000) {
-    if (flags & O_PATH) return open(path, flags, mode);
-    throw new Fs.ErrnoError(wasiErrno('ELOOP'));
-  }
+  if (flags & 0o400000) throw new Fs.ErrnoError(wasiErrno('ELOOP'));
   if (node.live.orphan) return reopenDetached(Fs, stream, flags);
   const scoped = directoryView(node);
   const at = liveNodePath(node);
@@ -1167,20 +1191,31 @@ export function useDevFd(
     return stream;
   };
   const open = Fs.open.bind(Fs);
+  const pathOnly = (stream: ProcessStream, path: string, flags: number, mode?: number) => {
+    if (flags & 0o400000) return lookup ? fdLink(Fs, lookup, path) : open(path, flags, mode);
+    if (stream.sliccDirectory) return open(path, flags, mode);
+    return (
+      reopenLive(Fs, stream, flags, mode, open) ??
+      reopen?.(stream, flags) ??
+      separateCopy(Fs, stream, O_PATH)
+    );
+  };
   Fs.open = (path, flags, mode) => {
     const fd = fdOf(path);
     if (fd === undefined) return open(path, flags, mode);
     const stream = target(fd);
+    if (typeof flags === 'number' && flags & O_PATH) {
+      const copy = pathOnly(stream, path, flags, mode);
+      setCloseOnExec(copy, (flags & O_CLOEXEC) !== 0);
+      return copy;
+    }
     if (typeof flags === 'number') {
-      const fresh = reopenLive(Fs, stream, path, flags, mode, open);
+      const fresh = reopenLive(Fs, stream, flags, mode, open);
       if (fresh) return fresh;
     }
     if (stream.sliccKernelFile && typeof flags === 'number') {
       if (flags & O_CREAT && flags & O_EXCL) throw new Fs.ErrnoError(wasiErrno('EEXIST'));
-      if (flags & 0o400000) {
-        if (flags & O_PATH) return open(path, flags, mode);
-        throw new Fs.ErrnoError(wasiErrno('ELOOP'));
-      }
+      if (flags & 0o400000) throw new Fs.ErrnoError(wasiErrno('ELOOP'));
     }
     const copy = reopen?.(stream, flags) ?? Fs.dupStream(stream, -1);
     setCloseOnExec(copy, typeof flags === 'number' && (flags & O_CLOEXEC) !== 0);

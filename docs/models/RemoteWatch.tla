@@ -41,15 +41,24 @@
      HeldKept         a file another tab holds open (its open returned) is set aside for it when
                       a tab removes it: the remover's heldWithin has every holder
      GoneOnlyClosed   a tab declares gone (mourn's callback, prune) only a tab that has closed
-     GoneNotWaited    no wait (an open's acks, a keep ask) waits on a tab declared gone
+     GoneNotWaited    no wait (an open's acks, a keep ask) waits on a tab declared gone, and
+                      prune() ends the waits pending on a tab it drops. Gone means proven by a
+                      granted mourn; a keep asked of a tab prune() dropped later still waits
+                      main's cap, since it may be alive (#2480)
      Boots            every tab finishes booting, or closes
+     ProvenClosed     a tab remembered as gone (`departed` in the code, `proven` here) has
+                      closed: only mourn()'s grant of its alive lock, which this tab saw held
+                      before, proves it; a prune() that misses the lock, a timeout or a lock
+                      never seen proves nothing. RemoteWatchLegacy.cfg checks it with a tab of an
+                      older kernel, whose messages may be read before its lock is registered
      KeepEnds         a remove's keep asks end without their caps, and so does a kept file's
-                      shared ask (SHARED_ACK_MS, 24 h)
+                      shared ask (SHARED_ACK_MS, 24 h), including those asked after the holder's
+                      release is proven; under Observed (below)
      GateOpens        a holder's gate for another tab's keeping opens without PEER_GATE_MS
 
    The fixes, each a constant. RemoteWatch.cfg and the other configurations without Broken in
    their name have them all; RemoteWatchBroken<Fix>.cfg is the model without that one, and must
-   break. Six are on main:
+   break. Eight are on main:
      FixAliveFirst    join() queries only once the alive lock is granted (#912)
      FixFlushMourn    flushingAt() mourns the peer, and a mourn that finds no lock ends the
                       peer's flush (flushedAt), so a peer that closes between `flushing` and
@@ -61,15 +70,28 @@
                       it finds its lock in a later query until it closes, whatever order the
                       browser delivers lock requests and channel messages in; what it posts
                       before it closes unsent is never sent (#2458)
+     FixAskGone       a tab proven gone is remembered (`departed`, only in mourn()'s callback:
+                      its alive lock was granted to this tab, so it released it): ask() to it
+                      ends at once, and holds from it are ignored; found with this model. A tab
+                      prune() drops on a query that missed its lock is not remembered: a query
+                      or a timeout is no proof that a tab sharing the root, such as one of an
+                      older kernel, has gone
      FixJoinAll       join() waits until every tab whose alive lock its query saw has said hello,
                       flushing or here, or has closed (it mourns each, and the mourn ends the
                       wait), up to JOIN_WAIT_MS, and not for the first answer only; found
                       with this model
-   and one is proposed, found with this model, and not on main yet (the Code: block below is
-   main's, so its Broken configuration is main):
-     FixAskGone       a tab declared gone is remembered: ask() to it ends at once, and holds
-                      from it are ignored
-   And assumptions, of which two have their Broken configuration:
+     FixProven        only mourn()'s grant marks a tab departed, not prune(), and only when its
+                      query saw the lock held: a pending request of that name may be another
+                      tab's mourn, or an owner that never held it, so mourn() treats it as no
+                      lock at all and leaves the tab to prune(), reversibly (#2436 review); its
+                      Broken configuration, a departure made permanent by a bare miss, breaks
+                      ProvenClosed with an older kernel's tab
+   And assumptions, of which three have their Broken configuration:
+     Observed         every holder's alive lock is seen by a mourn() of every other tab before
+                      the holder closes (its messages read, the mourn's query answered). Without
+                      it, nothing proves such a holder gone, and a keep asked of it waits its cap,
+                      24 h for a shared kept file, as on main (#2480):
+                      RemoteWatchBrokenObserved.cfg. Only RemoteWatchLive.cfg assumes it
      Timing           a tab has read what a peer posted before closing by the time it is granted
                       that peer's alive lock (LockService's)
      Prompt           a live tab answers within ANNOUNCE_WAIT_MS (and so within join()'s wait),
@@ -79,8 +101,11 @@
    and two the model always makes: locks are registered in the order they were requested (LockGrant waits for the tabs
    up when its tab booted); and the rest of a boot after peered() lets the messages already
    posted to the tab be read before a program runs (BootDone).
-   Every tab runs the current protocol: an older kernel version on the same root (without
-   keeps, without flushing) is outside the model, and a pass says nothing about it.
+   Every tab runs the current protocol, except Legacy's, whose messages may be read before its
+   alive lock is registered (RemoteWatchLegacy.cfg checks only ProvenClosed with one: prune() can
+   still drop it, as on main, but not for good). An older kernel without keeps or flushing is
+   outside the model. RemoteWatchBrokenNeverProven.cfg must reach a proven departure, so the
+   proven path is not vacuous.
 
    Left out: watch announcements (announce(), `others`), renames (renamingTree, heardRename),
    `silent` and `holders` (every peer answers, every peer keeps), the file ids, rename over
@@ -93,7 +118,7 @@
 
    Bounds: three tabs for RemoteWatch.cfg (two up, sharing the root, one holding f, and one
    joining that removes it; one close, one write-prune, keep asks after the remover's look left
-   out: they change no membership), 3.2 M states, 70 s and 350 MB on one core. RemoteWatchLive.cfg
+   out: they change no membership), 3.6 M states, 80 s and 410 MB on one core. RemoteWatchLive.cfg
    checks the liveness properties with two tabs (one up, one joining; both may hold f, the
    joiner removes it) and the keep asks; RemoteWatchJoin.cfg checks Boots with two tabs booting
    at once. Each Broken configuration is the fewest tabs and steps that break it. By hand
@@ -114,15 +139,15 @@
      src/fs/remote.ts RemoteWatch.recount 5004bd48
      src/fs/remote.ts RemoteWatch.receive 9ff0b5c7
      src/fs/remote.ts RemoteWatch.arrived 3d8afb15
-     src/fs/remote.ts RemoteWatch.mourn 4c782597
+     src/fs/remote.ts RemoteWatch.mourn e9ca0065
      src/fs/remote.ts RemoteWatch.greeted f1c8b657
      src/fs/remote.ts RemoteWatch.holdsHeard 1681527d
      src/fs/remote.ts RemoteWatch.keepOne 87ae0c86
-     src/fs/remote.ts RemoteWatch.heldBy e34f7d85
+     src/fs/remote.ts RemoteWatch.heldBy cd79cf75
      src/fs/remote.ts RemoteWatch.hold 8763aae7
      src/fs/remote.ts RemoteWatch.sendHolds 8449f75f
      src/fs/remote.ts RemoteWatch.heldWithin 38de1e6f
-     src/fs/remote.ts RemoteWatch.ask 5768922b
+     src/fs/remote.ts RemoteWatch.ask ecedfd32
      src/fs/remote.ts RemoteWatch.acked a8f861c9
      src/fs/remote.ts RemoteWatch.prune afcc7c7f
      src/fs/remote.ts RemoteWatch.wrote 67a3773f
@@ -143,8 +168,7 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS Tabs, Old, Holders, Removers, Writers, MaxCloses, MaxPrunes,
           KeepAsks, FixAliveFirst, FixFlushMourn, FixPruneWaits, FixJoinAll, FixPruneKnown, FixAskGone,
-          FixGrantFirst,
-          Timing, Prompt
+          FixGrantFirst, FixProven, Timing, Prompt, Observed, Legacy
 
 Up == "up"
 Closed == "closed"
@@ -157,7 +181,7 @@ Fresh == [peers |-> {}, flushes |-> {}, mpend |-> {}, mq |-> {}, holds |-> {}, m
           holding |-> "no", waitLeft |-> {}, answer |-> {},
           join |-> "start", jflush |-> {}, unheard |-> {}, booted |-> FALSE, goneK |-> {},
           gate |-> {}, rm |-> "idle", asked |-> {}, keepLeft |-> {}, keptLeft |-> {},
-          shared |-> FALSE, departed |-> {}, pruning |-> FALSE, snap |-> {}, cand |-> {}]
+          shared |-> FALSE, departed |-> {}, proven |-> {}, stale |-> FALSE, pruning |-> FALSE, snap |-> {}, cand |-> {}]
 
 OldTab(x) == [Fresh EXCEPT !.peers = Old \ {x}, !.mq = Old \ {x}, !.join = "done",
                            !.booted = TRUE]
@@ -298,7 +322,7 @@ Handle(x, t, m) ==
     [] m.t = "here" ->
          LET a == Arrive([l EXCEPT !.flushes = @ \ {t}], t) IN R(Met(a.l), a.out)
     [] m.t = "holds" ->
-         R(IF FixAskGone /\ t \in l.departed THEN l
+         R(IF FixAskGone /\ t \in l.proven THEN l
            ELSE [l EXCEPT !.holds = IF m.add THEN @ \cup {t} ELSE @ \ {t}],
            IF m.w THEN <<To(t, [t |-> "hack"])>> ELSE <<>>)
     [] m.t = "hack" ->
@@ -313,7 +337,7 @@ Handle(x, t, m) ==
 
 Receive(x, t) ==
   /\ status[x] = Up /\ inbox[t][x] # <<>>
-  /\ FixGrantFirst => (lock[t] \/ status[t] = Closed)
+  /\ t \in Legacy \/ ~FixGrantFirst \/ lock[t] \/ status[t] = Closed
   /\ LET m == Head(inbox[t][x])
          r == Handle(x, t, m)
          box == [inbox EXCEPT ![t][x] = Tail(@)]
@@ -360,7 +384,8 @@ PruneWrite(x) ==
   /\ UNCHANGED <<status, lock, inbox, helloTo, exists, dropped, wrongGone, closes>>
 
 PruneOne(l, t) ==
-  LET l1 == Left([l EXCEPT !.peers = @ \ {t}, !.holds = @ \ {t}, !.departed = @ \cup {t}], t) IN
+  LET l1 == Left([l EXCEPT !.peers = @ \ {t}, !.holds = @ \ {t}, !.departed = @ \cup {t},
+                           !.proven = IF FixProven THEN @ ELSE @ \cup {t}], t) IN
   IF FixPruneWaits THEN Unwait(l1, t) ELSE l1
 
 RECURSIVE PruneAll(_, _)
@@ -373,11 +398,13 @@ PruneRun(x) ==
                  \cap (l.peers \cup l.holds)) \ l.snap
   IN
   /\ status[x] = Up /\ l.pruning
-  /\ Step(x, Recount([PruneAll(l, gone) EXCEPT !.pruning = FALSE, !.snap = {}, !.cand = {}]))
+  /\ LET p == PruneAll(l, gone) IN
+     Step(x, Recount([p EXCEPT !.pruning = FALSE, !.snap = {}, !.cand = {},
+                       !.stale = @ \/ gone \cap (p.waitLeft \cup p.keepLeft \cup p.keptLeft) # {}]))
   /\ wrongGone' = (wrongGone \/ \E t \in gone : status[t] = Up)
   /\ UNCHANGED <<status, lock, helloTo, exists, dropped, closes, prunes>>
 
-Found(x, t) == lock[t] \/ (status[t] = Closed /\ \E y \in Tabs \ {x} : status[y] = Up /\ t \in local[y].mq)
+Found(x, t) == lock[t]
 
 MournQuery(x, t) ==
   LET l == local[x] IN
@@ -395,16 +422,20 @@ MournGrant(x, t) ==
   /\ Timing => inbox[t][x] = <<>>
   /\ Step(x, Recount(Unwait(Left(HeardFrom([l EXCEPT !.mq = @ \ {t}, !.holds = @ \ {t},
                                      !.departed = @ \cup {t},
+                                     !.proven = @ \cup {t},
                                      !.peers = @ \ {t}, !.flushes = @ \ {t}], t), t), t)))
   /\ UNCHANGED <<status, lock, helloTo, exists, dropped, wrongGone, closes, prunes>>
 
 Close(t) ==
   /\ status[t] = Up /\ closes < MaxCloses
+  /\ Observed => \A x \in Tabs \ {t} :
+                   status[x] = Up => (inbox[t][x] = <<>> /\ t \notin local[x].mpend)
   /\ status' = [status EXCEPT ![t] = Closed]
   /\ lock' = [lock EXCEPT ![t] = FALSE]
   /\ closes' = closes + 1
   /\ inbox' = [f \in Tabs |-> [u \in Tabs |->
-                 IF u = t \/ (FixGrantFirst /\ f = t /\ ~lock[t]) THEN <<>> ELSE inbox[f][u]]]
+                 IF u = t \/ (FixGrantFirst /\ t \notin Legacy /\ f = t /\ ~lock[t]) THEN <<>>
+                 ELSE inbox[f][u]]]
   /\ UNCHANGED <<helloTo, local, exists, dropped, wrongGone, prunes>>
 
 Holding(h) == status[h] = Up /\ local[h].holding = "yes"
@@ -436,7 +467,7 @@ RmAside(r) ==
   /\ status[r] = Up /\ l.rm = "keeping" /\ l.keepLeft = {}
   /\ exists' = FALSE
   /\ Step(r, R([l EXCEPT !.rm = "kept",
-                          !.keptLeft = IF FixAskGone THEN l.asked \ l.departed ELSE l.asked,
+                          !.keptLeft = IF FixAskGone THEN l.asked \ l.proven ELSE l.asked,
                           !.shared = Cardinality(l.asked) > 1 \/ l.holding \in {"opening", "yes"}],
                  Asks(l.asked, [t |-> "kept"])))
   /\ UNCHANGED <<status, lock, helloTo, dropped, wrongGone, closes, prunes>>
@@ -485,9 +516,14 @@ HeldKept == ~dropped
 
 GoneOnlyClosed == ~wrongGone
 
+ProvenClosed == \A x, t \in Tabs : t \in local[x].proven => status[t] = Closed
+
+NeverProven == \A x \in Tabs : local[x].proven = {}
+
 GoneNotWaited ==
   \A t \in Tabs : status[t] = Up =>
-    (local[t].waitLeft \cup local[t].keepLeft \cup local[t].keptLeft) \cap local[t].departed = {}
+    /\ ~local[t].stale
+    /\ (local[t].waitLeft \cup local[t].keepLeft \cup local[t].keptLeft) \cap local[t].proven = {}
 
 Boots == \A t \in Tabs : status[t] = Up ~> (local[t].booted \/ status[t] = Closed)
 

@@ -82,6 +82,7 @@ export class RemoteWatch {
   private readonly tab = crypto.randomUUID();
   private readonly peers = new Set<string>();
   private readonly mourned = new Set<string>();
+  private readonly departed = new Set<string>();
   private readonly others = new Map<string, readonly string[]>();
   private readonly union = new Set<string>();
   private readonly myHolds = new Map<string, string | undefined>();
@@ -279,8 +280,8 @@ export class RemoteWatch {
     if (!this.locks || this.mourned.has(peer)) return;
     this.mourned.add(peer);
     const name = this.lockOf(peer);
-    const { held = [], pending = [] } = await this.locks.query();
-    if (![...held, ...pending].some((lock) => lock.name === name)) {
+    const { held = [] } = await this.locks.query();
+    if (!held.some((lock) => lock.name === name)) {
       this.mourned.delete(peer);
       const live = this.peers.has(peer) || this.flushes.has(peer);
       if (tries > 1 && live) {
@@ -290,6 +291,7 @@ export class RemoteWatch {
     }
     void this.locks.request(name, async () => {
       this.mourned.delete(peer);
+      this.departed.add(peer);
       this.others.delete(peer);
       if (this.peerHolds.delete(peer)) this.holdsChanged?.();
       this.keeps?.left(peer);
@@ -380,6 +382,7 @@ export class RemoteWatch {
 
   private heldBy({ tab, holds, seq }: WatchMessage): void {
     const from = tab as string;
+    if (this.departed.has(from)) return;
     const { add, drop } = holds as NonNullable<WatchMessage['holds']>;
     if (holds?.instance !== undefined) this.instances.set(from, holds.instance);
     const held = this.peerHolds.get(from) ?? new Map<string, string | undefined>();
@@ -475,6 +478,7 @@ export class RemoteWatch {
   }
 
   ask(to: string, body: Pick<WatchMessage, 'keeping' | 'kept'>, cap: number): Promise<boolean> {
+    if (this.departed.has(to)) return Promise.resolve(false);
     const seq = ++this.seq;
     this.post({ tab: this.tab, to, seq, ...body });
     return new Promise<boolean>((resolve) => {
