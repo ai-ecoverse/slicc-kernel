@@ -480,6 +480,35 @@ for (const [name, options] of [
   });
 }
 
+for (const [name, options] of [
+  ['glue', {}],
+  ['kernel', { emscripten: 'kernel' }],
+  ['JSPI', { emscripten: 'kernel', blocking: 'async' }],
+]) {
+  test(`an O_PATH reopen of a pipe end through /proc/self/fd in ${name} mode has that pipe's st_dev and st_ino`, {
+    timeout: 60000,
+    skip: !!options.blocking && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce', ...options });
+    t.after(() => kernel.terminate());
+    await installReopen(kernel);
+    await kernel.users.add({ name: 'cone' });
+    const run = await kernel.run(['fdreopen', 'pipeid'], { user: 'cone', cwd: '/home/cone' });
+    assert.equal(run.stderr, '');
+    assert.deepEqual(run.stdout.trimEnd().split('\n'), [
+      'read end: dev same, ino same',
+      'other pipe: dev same, ino differs',
+      'write end path: dev same, ino same',
+      'read end path: dev same, ino same',
+      'duplicate path: dev same, ino same',
+      'closed writers: dev same, ino same',
+      'closed writers: dev same, ino same',
+      'closed pipe: dev same, ino same',
+    ]);
+    assert.equal(run.status, 0);
+  });
+}
+
 for (const emscripten of ['kernel', 'glue']) {
   test(`Emscripten ${emscripten} reopens pipes and terminals but not sockets`, {
     timeout: 60000,

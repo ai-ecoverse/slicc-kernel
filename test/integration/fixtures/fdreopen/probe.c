@@ -94,10 +94,47 @@ static int pathonly(void) {
     return 0;
 }
 
+static const char *match(int yes) {
+    return yes ? "same" : "differs";
+}
+
+static int report(const char *what, int fd, const struct stat *want) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return 0;
+    printf("%s: dev %s, ino %s\n", what, match(st.st_dev == want->st_dev),
+        match(st.st_ino == want->st_ino));
+    return 1;
+}
+
+static int pipeid(void) {
+    struct stat end, gone;
+    char devfd[48], byte;
+    int p[2], o[2];
+    CHECK(pipe(p) == 0 && pipe(o) == 0 && fstat(p[1], &end) == 0);
+    CHECK(report("read end", p[0], &end) && report("other pipe", o[1], &end));
+    int q = alias(p[1], O_PATH);
+    CHECK(q >= 0 && inert(q) && kind(q, S_IFIFO) && report("write end path", q, &end));
+    int r = alias(p[0], O_PATH);
+    CHECK(r >= 0 && inert(r) && kind(r, S_IFIFO) && report("read end path", r, &end));
+    int d = dup(p[1]);
+    CHECK(d >= 0 && d != p[1]);
+    snprintf(devfd, sizeof(devfd), "/dev/fd/%d", d);
+    int via = open(devfd, O_PATH);
+    CHECK(via >= 0 && inert(via) && report("duplicate path", via, &end));
+    CHECK(close(q) == 0 && fstat(q, &gone) == -1 && errno == EBADF);
+    CHECK(write(p[1], "x", 1) == 1 && close(p[1]) == 0 && close(d) == 0);
+    CHECK(read(p[0], &byte, 1) == 1 && byte == 'x' && read(p[0], &byte, 1) == 0);
+    CHECK(report("closed writers", via, &end) && report("closed writers", r, &end));
+    CHECK(close(p[0]) == 0 && report("closed pipe", r, &end));
+    CHECK(close(via) == 0 && close(r) == 0 && close(o[0]) == 0 && close(o[1]) == 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int p[2], fd, s;
     char byte, name[48];
     if (argc == 2 && !strcmp(argv[1], "pathonly")) return pathonly();
+    if (argc == 2 && !strcmp(argv[1], "pipeid")) return pipeid();
     if (argc == 2 && !strcmp(argv[1], "access")) {
         struct stat st;
         int w = open("/tmp/writable", O_WRONLY | O_NONBLOCK);
