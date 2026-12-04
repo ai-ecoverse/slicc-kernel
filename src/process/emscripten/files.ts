@@ -582,15 +582,15 @@ function readOnlyCreate(
   if (!(flags & O_CREAT) || (flags & O_ACCMODE) !== 0 || flags & O_DIRECTORY) return flags;
   if (deviceOf(path) || fdAlias(ctx, path) !== undefined || inDev(path)) return flags;
   const fs = ctx.host.o.fs;
-  let exists = true;
+  let st: SyncFsBridgeStat | undefined;
   try {
-    fs.lstat(path);
+    st = fs.lstat(path);
   } catch (err) {
     if (!missing(err)) throw err;
-    exists = false;
   }
-  if (exists && flags & O_EXCL) throw new EmError(EM.EXIST);
-  if (!exists) {
+  if (st && flags & O_EXCL) throw new EmError(EM.EXIST);
+  if (st && namesDirectory(ctx, path, st, flags)) return flags;
+  if (!st) {
     try {
       if (fs.create) fs.create(path, mode, false, (flags & O_EXCL) !== 0);
       else fs.writeFile(path, new Uint8Array(0));
@@ -599,6 +599,21 @@ function readOnlyCreate(
     }
   }
   return flags & ~(O_CREAT | O_EXCL);
+}
+
+function namesDirectory(
+  ctx: EmContext,
+  path: string,
+  st: SyncFsBridgeStat,
+  flags: number
+): boolean {
+  if (st.isDirectory) return true;
+  if (!st.isSymbolicLink || flags & O_NOFOLLOW) return false;
+  try {
+    return ctx.host.o.fs.stat(path).isDirectory;
+  } catch {
+    return false;
+  }
 }
 
 function dirAccess(ctx: EmContext, fd: number, flags: number): void {
