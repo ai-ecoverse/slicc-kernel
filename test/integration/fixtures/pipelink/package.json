@@ -1,0 +1,13 @@
+{
+  "name": "pipelink",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "pipelink": {
+        "glue": "bin/pipelink",
+        "wasm": "bin/pipelink.wasm"
+      }
+    }
+  }
+}
