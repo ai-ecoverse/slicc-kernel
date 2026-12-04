@@ -65,7 +65,20 @@ type Restore = { path: string; mode: number };
 
 export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
   const handles = new Map<number, Remote>();
+  const scopes = new WeakMap<HostfsTransport, string>();
   let nextFh = 0;
+  let nextScope = 0;
+  const scope = (client: HostfsTransport): string => {
+    const known = scopes.get(client);
+    if (known) return known;
+    const made = `${++nextScope}:`;
+    scopes.set(client, made);
+    return made;
+  };
+  const identified = (client: HostfsTransport, { directoryKey, ...attr }: DriverAttr) =>
+    attr.kind === 'directory' && typeof directoryKey === 'string'
+      ? { ...attr, directoryKey: scope(client) + directoryKey }
+      : attr;
   const fresh = (remote: Remote): Remote => {
     if (remote.client.token === remote.token && !remote.client.gone) return remote;
     throw fsError('ESTALE', 'the folder was granted again, so this open file is gone');
@@ -107,13 +120,18 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
     }
   }
   const handlers: MediumHandlers = {
-    getattr: async (path) => await call<DriverAttr>('stat', { path: rel(path) }),
+    async getattr(path) {
+      const client = current();
+      return identified(client, await client.call<DriverAttr>('stat', { path: rel(path) }));
+    },
     async readdir(path) {
-      const { entries } = await call<{ entries: Array<{ name: string; attr: DriverAttr }> }>(
-        'list',
-        { path: rel(path) }
+      const client = current();
+      const { entries } = await client.call<{
+        entries: Array<{ name: string; attr: DriverAttr }>;
+      }>('list', { path: rel(path) });
+      return entries.map(
+        ({ name, attr }): DriverEntry => ({ name, kind: attr.kind, attr: identified(client, attr) })
       );
-      return entries.map(({ name, attr }): DriverEntry => ({ name, kind: attr.kind, attr }));
     },
     async open(path: string, flags: OpenFlags) {
       const client = current();
@@ -166,7 +184,19 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
         if (remote.restore) await settle(current(), remote.restore);
       }
     },
-    mkdir: async (path) => void (await call('mkdir', { path: rel(path) })),
+    async mkdir(path, _owner, parentId) {
+      const client = current();
+      if (parentId === undefined) return void (await client.call('mkdir', { path: rel(path) }));
+      if (client.capabilities.checkedMkdir !== true || typeof parentId !== 'string')
+        throw fsError('ENOTSUP', `${path}: this folder has no checked mkdir`);
+      const prefix = scope(client);
+      if (!parentId.startsWith(prefix))
+        throw fsError(
+          'ESTALE',
+          `${path}: the folder was granted again since its parent was looked up`
+        );
+      await client.call('mkdir', { path: rel(path), parent: parentId.slice(prefix.length) });
+    },
     rmdir: async (path) => void (await call('rmdir', { path: rel(path) })),
     unlink: async (path) => void (await call('unlink', { path: rel(path) })),
     rename: async (from, to) => void (await call('rename', { from: rel(from), to: rel(to) })),
@@ -727,13 +757,14 @@ export async function openHostfs(
   const stop = new AbortController();
   let active: HostfsTransport | undefined;
   const handlers = hostfsHandlers(() => active as HostfsTransport);
-  const ranged = () => ({
+  const granted = () => ({
     ...(active?.capabilities.ranges === true ? { ranges: true } : {}),
+    ...(active?.capabilities.checkedMkdir === true ? { checkedMkdir: true } : {}),
     ...(active ? { maxIo: Math.min(active.maxIo, HOSTFS_IO) } : {}),
   });
   const served = serveFilesystem(
     port2,
-    { ...slot.handlers, mount: ranged },
+    { ...slot.handlers, mount: granted },
     {
       symlinks: true,
       chmod: true,
