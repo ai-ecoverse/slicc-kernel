@@ -107,16 +107,16 @@ async function unchanged(kernel, files) {
 
 const asCone = (kernel, argv) => kernel.run(argv, { user: 'cone', cwd: '/home/cone' });
 
-async function forking(t, run) {
-  let forks = 0;
+async function forking(t, run, expected = 1) {
+  const calls = { 'proc-fork': 0, 'fd-detached-group': 0 };
   setTestSyscallHook(({ op }) => {
-    if (op === 'proc-fork') forks++;
+    if (op in calls) calls[op]++;
   });
   t.after(() => setTestSyscallHook(undefined));
   const result = await run();
   setTestSyscallHook(undefined);
-  assert.equal(forks, 1, 'one kernel fork, not an emulated one');
-  return result;
+  assert.equal(calls['proc-fork'], expected, 'kernel forks, not emulated ones');
+  return Object.assign(result, { promotions: calls['fd-detached-group'] });
 }
 const lines = (run) => run.stdout.trimEnd().split('\n');
 
@@ -245,25 +245,46 @@ for (const [name, options] of MODES) {
     assert.equal(decoder.decode(await kernel.readFile('/home/cone/target')), 'data');
   });
 
-  test(`fork keeps procfs contents, offsets and path-only references in ${name} mode (#2453)`, {
+  test(`parent and child share a procfs file's description after fork, and independent opens stay independent, in ${name} mode (#2453)`, {
     skip,
   }, async (t) => {
     const kernel = await boot(t, options);
-    const run = await forking(t, () => asCone(kernel, ['pathfd', 'fork-proc']));
+    const glue = name === 'glue';
+    const run = await forking(
+      t,
+      () => asCone(kernel, ['pathfd', 'fork-proc', ...(glue ? ['names'] : [])]),
+      2
+    );
     assert.deepEqual(
       lines(run),
       [
-        'child offset',
-        'child contents',
-        'child file',
+        'child descriptors',
+        'child rights',
+        ...(glue ? ['child name'] : []),
         'child path-only',
+        'child offset',
+        'child setfl',
+        'child offset seen',
+        'child setfl seen',
+        'parent independent',
+        'parent moves',
+        'parent offset seen',
+        'parent setfl seen',
+        'child independent',
+        'child contents',
         'child close',
         'child',
-        'parent file',
+        'parent descriptors',
+        'parent name',
+        'parent offset',
+        'parent pread',
+        'second fork',
+        'released',
       ].map((r) => `${r} ok`),
       run.stderr
     );
     assert.equal(run.status, 0, run.stderr);
+    if (glue) assert.equal(run.promotions, 2, 'one promotion per open description');
   });
 
   if (name === 'glue')
@@ -286,6 +307,7 @@ for (const [name, options] of MODES) {
         ['child write ok', 'child ok', 'parent write ok'],
         write.stderr
       );
+      assert.deepEqual([read.promotions, write.promotions], [1, 1]);
     });
 
   test(`promoting a deleted file in ${name} mode preserves its bytes and distinct offsets`, {

@@ -287,6 +287,7 @@ export interface ProcessStream {
   sliccKernelFd?: number;
 
   sliccKernelFile?: boolean;
+  sliccKernelData?: boolean;
   ungotten?: number[];
   error?: boolean;
 
@@ -373,6 +374,15 @@ function datesOf(real: object | undefined): Record<string, Date> {
     if (/^[amc]time(?:Ms)?$/.test(key) && (typeof value === 'string' || typeof value === 'number'))
       dates[key.replace(/Ms$/, '')] = new Date(value);
   return dates;
+}
+
+function openMode(flags: number | string): number {
+  if (typeof flags === 'number') return flags;
+  return (
+    (flags.includes('+') ? 2 : flags === 'r' ? 0 : 1) |
+    (flags.startsWith('a') ? 0o2000 : 0) |
+    (flags.startsWith('w') ? O_TRUNC : 0)
+  );
 }
 
 export class KernelStreams {
@@ -865,15 +875,10 @@ export class KernelStreams {
 
   reopenFile(stream: ProcessStream, flags: number | string): ProcessStream | undefined {
     const kfd = stream.sliccKernelFd;
-    const mode =
-      typeof flags === 'number'
-        ? flags
-        : (flags.includes('+') ? 2 : flags === 'r' ? 0 : 1) |
-          (flags.startsWith('a') ? 0o2000 : 0) |
-          (flags.startsWith('w') ? O_TRUNC : 0);
+    const mode = openMode(flags);
     if ((stream.node.mode & 0o170000) === 0o140000 && !(mode & PATH_ONLY))
       throw new this.Fs.ErrnoError(wasiErrno('ENXIO'));
-    if (kfd === undefined) return undefined;
+    if (kfd === undefined || stream.sliccKernelData) return undefined;
     const name = stream.sliccKernelFile ? this.call(() => this.sys.fileName?.(kfd)) : undefined;
     const detached = name?.orphan || name?.kept;
     if (detached && mode & O_DIRECTORY) throw new this.Fs.ErrnoError(wasiErrno('ENOTDIR'));

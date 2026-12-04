@@ -1,6 +1,11 @@
 import { type DetachedInode, detachedInode } from '../fs/detached-inode.ts';
 import type { InheritedSlot } from '../kernel/children.ts';
-import type { DeviceAccess, DeviceMeta, KernelDevice } from '../kernel/fd-table.ts';
+import {
+  type DeviceAccess,
+  type DeviceMeta,
+  type KernelDevice,
+  STATUS_FLAGS,
+} from '../kernel/fd-table.ts';
 import type {
   ForkDirectoryStream,
   ForkPinnedStream,
@@ -139,6 +144,7 @@ export function describeForFork(
   livePath: (stream: ProcessStream) => string
 ): ForkStream[] {
   const promote = vfsPromoter(Fs, sys, streams, livePath);
+  shareSnapshots(Fs, sys, streams);
   const out: ForkStream[] = [];
   const descriptions = new Map<object, number>();
   const described = (stream: ProcessStream) => {
@@ -160,33 +166,48 @@ export function describeForFork(
       continue;
     }
     promote(stream);
-    if (stream.sliccKernelFd !== undefined) {
-      out.push(kernelEntry(stream, stream.sliccKernelFd));
-      continue;
-    }
-    if (Fs.isDir(stream.node.mode)) {
-      if (!fixedDirectory(Fs, stream)) throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
-    } else {
-      const pinned = pinnedObject(Fs, stream);
-      if (pinned) {
-        out.push({
-          fd: stream.fd,
-          pinned,
-          description: described(stream),
-          flags: stream.flags,
-          position: stream.position,
-          ...(closesOnExec(stream) && { cloexec: true }),
-        });
-        continue;
-      }
-      if (stream.path && !namedHere(Fs, stream)) throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
-    }
-    if (stream.path) {
-      const flags = stream.flags | (closesOnExec(stream) ? O_CLOEXEC : 0);
-      out.push({ fd: stream.fd, path: stream.path, flags });
-    }
+    const entry = streamEntry(Fs, stream, described);
+    if (entry) out.push(entry);
   }
   return out;
+}
+
+function pinnedEntry(
+  stream: ProcessStream,
+  pinned: PinnedObject,
+  description: number,
+  kernel?: number
+): ForkPinnedStream {
+  return {
+    fd: stream.fd,
+    pinned,
+    ...(kernel !== undefined && { kernel }),
+    description,
+    flags: stream.flags,
+    position: kernel === undefined ? stream.position : 0,
+    ...(closesOnExec(stream) && { cloexec: true as const }),
+  };
+}
+
+function streamEntry(
+  Fs: ProcessFs,
+  stream: ProcessStream,
+  described: (stream: ProcessStream) => number
+): ForkStream | undefined {
+  const kept = (stream.node as PinnedNode).sliccPinned;
+  if (stream.sliccKernelData && kept)
+    return pinnedEntry(stream, kept, described(stream), stream.sliccKernelFd);
+  if (stream.sliccKernelFd !== undefined) return kernelEntry(stream, stream.sliccKernelFd);
+  if (Fs.isDir(stream.node.mode)) {
+    if (!fixedDirectory(Fs, stream)) throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
+  } else {
+    const pinned = pinnedObject(Fs, stream);
+    if (pinned) return pinnedEntry(stream, pinned, described(stream));
+    if (stream.path && !namedHere(Fs, stream)) throw new Fs.ErrnoError(wasiErrno('ENOTSUP'));
+  }
+  if (!stream.path) return undefined;
+  const flags = stream.flags | (closesOnExec(stream) ? O_CLOEXEC : 0);
+  return { fd: stream.fd, path: stream.path, flags };
 }
 
 interface SnapshotBag {
@@ -214,13 +235,60 @@ function shownPath(Fs: ProcessFs & { readlink?(path: string): string }, path: st
   return pid ? path.replace(self, `/proc/${pid}`) : path;
 }
 
+function snapshotOf(stream: ProcessStream): Uint8Array | undefined {
+  const { sliccProc, sliccSys } = stream as ProcessStream & SnapshotBag;
+  return stream.flags & O_PATH ? undefined : (sliccProc ?? sliccSys);
+}
+
+function shareKernel(streams: KernelStreams, stream: ProcessStream, kfd: number): void {
+  const { write, poll, fsync, getattr } = stream.stream_ops;
+  streams.attachFile(stream, kfd);
+  delete stream.sliccKernelFile;
+  stream.stream_ops = { ...stream.stream_ops, write, poll, fsync, getattr };
+  stream.sliccKernelData = true;
+}
+
+function shareSnapshots(Fs: ProcessFs, sys: ProcessSys, streams: KernelStreams): void {
+  const groups = new Map<object, ProcessStream[]>();
+  for (const stream of Fs.streams) {
+    if (!stream || stream.sliccKernelFd !== undefined || !snapshotOf(stream)) continue;
+    const group = groups.get(stream.shared) ?? [];
+    group.push(stream);
+    groups.set(stream.shared, group);
+  }
+  const shared: Array<[ProcessStream[], PinnedObject, number]> = [];
+  try {
+    for (const group of groups.values()) {
+      const first = group[0]!;
+      const pinned = pinnedObject(Fs, first)!;
+      const { uid, gid, mode } = pinned.attrs;
+      const [kfd] = sys.promoteDetached({
+        op: 'fd-detached-group',
+        path: pinned.path,
+        contents: snapshotOf(first)!,
+        orphan: detachedInode({ uid, gid, mode: (mode as number) & 0o7777, readonly: true }),
+        descriptions: [{ flags: first.flags & O_ACCMODE, position: first.position }],
+      });
+      shared.push([group, pinned, kfd!]);
+      if (first.flags & STATUS_FLAGS) sys.setStatusFlags?.(kfd!, first.flags & STATUS_FLAGS);
+    }
+  } catch (err) {
+    for (const [, , kfd] of shared) sys.close(kfd);
+    throw err;
+  }
+  for (const [group, pinned, kfd] of shared)
+    for (const stream of group) {
+      (stream.node as PinnedNode).sliccPinned = pinned;
+      shareKernel(streams, stream, kfd);
+    }
+}
+
 function pinnedObject(Fs: ProcessFs, stream: ProcessStream): PinnedObject | undefined {
   const node = stream.node as ProcessStream['node'] & PinnedNode;
   if (node.sliccPinned) return node.sliccPinned;
-  const { sliccProc, sliccSys } = stream as ProcessStream & SnapshotBag;
-  const bytes = sliccProc ?? sliccSys;
+  const { sliccSys } = stream as ProcessStream & SnapshotBag;
   const pathOnly = (stream.flags & O_PATH) !== 0;
-  if (!pathOnly && !bytes) return undefined;
+  if (!pathOnly && !snapshotOf(stream)) return undefined;
   const own = stream.stream_ops.getattr;
   const st = own ? own(stream) : node.node_ops?.getattr?.(node);
   const attrs: Record<string, number> = {};
@@ -231,7 +299,6 @@ function pinnedObject(Fs: ProcessFs, stream: ProcessStream): PinnedObject | unde
   return {
     path: shownPath(Fs, stream.path ?? ''),
     attrs: { ...attrs, mode: attrs.mode ?? stream.node.mode },
-    ...(!pathOnly && { bytes }),
     ...(!pathOnly && sliccSys && { readOnly: true as const }),
   };
 }
@@ -305,6 +372,7 @@ export function deviceOfStream(stream: ProcessStream): DeviceMeta | undefined {
 }
 
 function inheritedSlot(fd: number, stream: ProcessStream): InheritedSlot | undefined {
+  if (stream.sliccKernelData) return undefined;
   if (stream.sliccKernelFd === undefined) {
     const device = deviceOfStream(stream);
     return device ? { fd, ...device } : undefined;
@@ -433,21 +501,12 @@ const TIMES = ['atime', 'mtime', 'ctime'];
 let pinnedNames = 0;
 
 function pinnedOps(Fs: ProcessFs, pinned: PinnedObject): object {
-  const bytes = pinned.bytes;
   return {
     llseek: (stream: ProcessStream, offset: number, whence: number) => {
-      const at =
-        (whence === 1 ? stream.position : whence === 2 ? (bytes?.length ?? 0) : 0) + offset;
+      const at = (whence === 1 ? stream.position : 0) + offset;
       if (at < 0) throw new Fs.ErrnoError(wasiErrno('EINVAL'));
       return at;
     },
-    ...(bytes && {
-      read: (_: ProcessStream, buffer: Uint8Array, offset: number, length: number, at: number) => {
-        const chunk = bytes.subarray(at, at + length);
-        buffer.set(chunk, offset);
-        return chunk.length;
-      },
-    }),
     ...(pinned.readOnly && {
       write: () => {
         throw new Fs.ErrnoError(wasiErrno('EROFS'));
@@ -485,11 +544,15 @@ function pinnedStream(Fs: ProcessFs, entry: ForkPinnedStream): ProcessStream {
   );
 }
 
-function placePinned(Fs: ProcessFs, entry: ForkPinnedStream): void {
+function placePinned(Fs: ProcessFs, streams: KernelStreams, entry: ForkPinnedStream): void {
   const first = entry.description === entry.fd ? undefined : Fs.getStream(entry.description);
-  if (entry.description !== entry.fd && !(first?.node as PinnedNode | undefined)?.sliccPinned)
+  if (
+    entry.description !== entry.fd &&
+    (!(first?.node as PinnedNode | undefined)?.sliccPinned || first?.sliccKernelFd !== entry.kernel)
+  )
     throw new Fs.ErrnoError(wasiErrno('EBADF'));
   const placed = first ? Fs.dupStream(first, entry.fd) : pinnedStream(Fs, entry);
+  if (!first && entry.kernel !== undefined) shareKernel(streams, placed, entry.kernel);
   placed.flags = entry.flags;
   placed.position = entry.position;
   setCloseOnExec(placed, entry.cloexec === true);
@@ -507,7 +570,7 @@ export function restoreForkedStreams(
     if ('directory' in entry) {
       placeDirectory(Fs, transport, entry, directories);
     } else if ('pinned' in entry) {
-      placePinned(Fs, entry);
+      placePinned(Fs, streams, entry);
     } else if ('kernel' in entry) {
       try {
         placeKernelStream(Fs, streams, entry);

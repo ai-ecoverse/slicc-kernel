@@ -90,13 +90,13 @@ export interface ForkDirectoryStream {
 export interface PinnedObject {
   path: string;
   attrs: Record<string, number>;
-  bytes?: Uint8Array;
   readOnly?: true;
 }
 
 export interface ForkPinnedStream {
   fd: number;
   pinned: PinnedObject;
+  kernel?: number;
   flags: number;
   position: number;
   description: number;

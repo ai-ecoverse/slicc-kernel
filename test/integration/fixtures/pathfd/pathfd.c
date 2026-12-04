@@ -468,32 +468,81 @@ static long status_pid(const char *text) {
   return at ? strtol(at + 5, NULL, 10) : -1;
 }
 
-static void fork_proc(void) {
+static int capacity(void) {
+  int fds[1024], n = 0;
+  while (n < 1024 && (fds[n] = open(".", O_RDONLY | O_DIRECTORY)) >= 0) n++;
+  for (int i = 0; i < n; i++) close(fds[i]);
+  return n;
+}
+
+static int nlinked(int fd, const struct stat *want) {
+  struct stat st;
+  return same(fd, want) && !fstat(fd, &st) && st.st_nlink == want->st_nlink && st.st_size == want->st_size;
+}
+
+static int named(int fd, const char *want) {
+  char path[64], link[256];
+  snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+  ssize_t n = readlink(path, link, sizeof link - 1);
+  if (n < 0) return 0;
+  link[n] = 0;
+  return !strcmp(link, want);
+}
+
+static void fork_proc(int names) {
+  int to_child[2], to_parent[2];
+  if (pipe(to_child) || pipe(to_parent)) { row("setup", 0); return; }
+  int before = capacity();
   int fd = open("/proc/self/status", O_RDONLY), ref = open("/proc/self/status", O_PATH);
-  char head[6] = {0};
+  int other = open("/proc/self/status", O_RDONLY);
+  char head[6] = {0}, name[256], opened[256] = {0}, byte, link[64];
   struct stat held, path_held;
-  if (fd < 0 || ref < 0 || read(fd, head, 5) != 5 || strcmp(head, "Name:") || fstat(fd, &held) || fstat(ref, &path_held)) { row("setup", 0); return; }
+  snprintf(name, sizeof name, "/proc/%d/status", getpid());
+  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  if (readlink(link, opened, sizeof opened - 1) < 0) { row("setup", 0); return; }
+  if (fd < 0 || ref < 0 || other < 0 || read(fd, head, 5) != 5 || strcmp(head, "Name:") || fstat(fd, &held) || fstat(ref, &path_held)) { row("setup", 0); return; }
   int alias = dup(fd);
+  if (alias < 0 || fcntl(alias, F_SETFD, FD_CLOEXEC)) { row("setup", 0); return; }
   pid_t parent = getpid();
   fflush(stdout);
   pid_t child = fork();
   if (!child) {
-    char text[4096] = {0}, byte;
-    ssize_t n = read(alias, text, sizeof text - 1);
-    row("child offset", n > 0 && text[0] == '\t' && lseek(fd, 0, SEEK_CUR) == 5 + n);
-    row("child contents", status_pid(text) == parent && getppid() == parent);
-    row("child file", same(fd, &held) && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY && refused(write(fd, "x", 1)));
+    char text[4096] = {0};
+    row("child descriptors", fcntl(fd, F_GETFD) == 0 && fcntl(alias, F_GETFD) == FD_CLOEXEC && nlinked(fd, &held) && nlinked(alias, &held));
+    row("child rights", (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY && refused(write(fd, "x", 1)));
+    if (names) row("child name", named(fd, name));
     row("child path-only", same(ref, &path_held) && (fcntl(ref, F_GETFL) & O_PATH) && refused(read(ref, &byte, 1)));
+    row("child offset", read(alias, text, 4) == 4 && text[0] == '\t' && lseek(fd, 0, SEEK_CUR) == 9);
+    row("child setfl", !fcntl(fd, F_SETFL, O_NONBLOCK) && (fcntl(alias, F_GETFL) & O_NONBLOCK));
+    fflush(stdout);
+    if (write(to_parent[1], "c", 1) != 1 || read(to_child[0], &byte, 1) != 1) _exit(9);
+    row("parent offset seen", lseek(alias, 0, SEEK_CUR) == 20);
+    row("parent setfl seen", !(fcntl(fd, F_GETFL) & O_NONBLOCK));
+    row("child independent", lseek(other, 0, SEEK_CUR) == 0);
     memset(text, 0, sizeof text);
-    row("child close", !close(alias) && lseek(fd, 0, SEEK_SET) == 0 && read(fd, text, sizeof text - 1) > 0 &&
-        !strncmp(text, "Name:", 5) && status_pid(text) == parent && !close(fd) && !close(ref));
+    row("child contents", read(fd, text, sizeof text - 1) > 0 && status_pid(text) == parent && getppid() == parent);
+    row("child close", !close(alias) && lseek(fd, 0, SEEK_SET) == 0 && !close(fd) && !close(ref) && !close(other));
     fflush(stdout);
     _exit(failures);
   }
+  if (child < 0 || read(to_parent[0], &byte, 1) != 1) { row("child", 0); return; }
+  row("child offset seen", lseek(fd, 0, SEEK_CUR) == 9);
+  row("child setfl seen", (fcntl(alias, F_GETFL) & O_NONBLOCK) != 0);
+  row("parent independent", lseek(other, 0, SEEK_CUR) == 0);
+  row("parent moves", lseek(fd, 20, SEEK_SET) == 20 && !fcntl(alias, F_SETFL, 0));
+  fflush(stdout);
+  if (write(to_child[1], "p", 1) != 1) { row("child", 0); return; }
   row("child", finished(child));
   char text[4096] = {0};
-  row("parent file", same(fd, &held) && same(ref, &path_held) && pread(fd, text, sizeof text - 1, 0) > 0 &&
-      status_pid(text) == parent && !close(alias) && !close(fd) && !close(ref));
+  row("parent descriptors", nlinked(fd, &held) && same(ref, &path_held) && fcntl(alias, F_GETFD) == FD_CLOEXEC && fcntl(fd, F_GETFD) == 0);
+  row("parent name", named(fd, opened));
+  row("parent offset", lseek(fd, 0, SEEK_CUR) == 0);
+  row("parent pread", pread(fd, text, sizeof text - 1, 0) > 0 && !strncmp(text, "Name:", 5) && status_pid(text) == parent && lseek(fd, 0, SEEK_CUR) == 0);
+  fflush(stdout);
+  pid_t again = fork();
+  if (!again) _exit(!(nlinked(fd, &held) && nlinked(alias, &held) && lseek(alias, 0, SEEK_CUR) == 0));
+  row("second fork", finished(again));
+  row("released", !close(alias) && !close(fd) && !close(ref) && !close(other) && capacity() == before);
 }
 
 static void fork_sys(const char *path) {
@@ -505,12 +554,12 @@ static void fork_sys(const char *path) {
   pid_t child = fork();
   if (!child) {
     char rest[64] = {0};
-    row("child sysfs", read(fd, rest, sizeof rest - 1) > 0 && !strcmp(rest, whole + 2) && same(fd, &held) && refused(write(fd, "x", 1)) && !close(fd));
+    row("child sysfs", read(fd, rest, sizeof rest - 1) > 0 && !strcmp(rest, whole + 2) && nlinked(fd, &held) && refused(write(fd, "x", 1)) && !close(fd));
     fflush(stdout);
     _exit(failures);
   }
   row("child", finished(child));
-  row("parent sysfs", same(fd, &held) && !close(fd));
+  row("parent sysfs", nlinked(fd, &held) && lseek(fd, 0, SEEK_CUR) == (off_t)strlen(whole) && refused(write(fd, "x", 1)) && !close(fd));
 }
 
 static void fork_sys_write(const char *path) {
@@ -556,7 +605,7 @@ int main(int argc, char **argv) {
   }
   else if (!strcmp(argv[1], "calls")) calls();
   else if (!strcmp(argv[1], "fork-link")) fork_link(argc == 3 && !strcmp(argv[2], "reopen"));
-  else if (!strcmp(argv[1], "fork-proc")) fork_proc();
+  else if (!strcmp(argv[1], "fork-proc")) fork_proc(argc == 3 && !strcmp(argv[2], "names"));
   else if (!strcmp(argv[1], "fork-sys") && argc == 3) fork_sys(argv[2]);
   else if (!strcmp(argv[1], "fork-sys-write") && argc == 3) fork_sys_write(argv[2]);
   else if (!strcmp(argv[1], "guarded")) {
