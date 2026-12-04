@@ -134,6 +134,35 @@ async function setup(t) {
   };
 }
 
+async function independentCreate(t, fs, meta, queued) {
+  const readAhead = Promise.withResolvers(),
+    release = Promise.withResolvers();
+  if (queued) {
+    const under = meta.under.bind(meta);
+    t.mock.method(meta, 'under', async (p) => {
+      if (p === index) {
+        readAhead.resolve();
+        await release.promise;
+      }
+      return under(p);
+    });
+    void fs.orphans();
+  }
+  try {
+    const outcome = await Promise.race([
+      fs.createExclusive('/independent').then(() => 'created'),
+      readAhead.promise.then(() => 'looked ahead'),
+    ]);
+    assert.equal(
+      outcome,
+      'created',
+      'work still queued behind this replay must not gate a disjoint create'
+    );
+  } finally {
+    release.resolve();
+  }
+}
+
 for (const mode of [
   'destination after replay starts',
   'aliased source during discovery',
@@ -221,8 +250,10 @@ for (const mode of [
       assert.ok(census.held.some((l) => l.name === alive));
       assert.ok(census.held.some((l) => l.name === lock));
       assert.ok(census.pending.some((l) => l.name === alive));
+      if (remote.departed) assert.equal(remote.departed.has(id), false);
       holder.stop();
       await gone;
+      if (remote.departed) assert.ok(remote.departed.has(id));
       let discovery;
       if (early) {
         await reading.promise;
@@ -237,9 +268,8 @@ for (const mode of [
       assert.equal(await bytes(target, 'first'), 'first');
       assert.equal(await bytes(source, 'last'), 'recovered');
       const disposition = await Promise.race([gated.promise.then(() => 'waited'), result]);
-      if (mode.startsWith('create')) void fs.orphans();
       assert.equal(await fs.readFile('/unrelated'), 'unchanged');
-      await fs.createExclusive('/independent');
+      await independentCreate(t, fs, meta, mode.startsWith('create'));
       await fs.writeFile('/independent', 'ok');
       assert.equal(await bytes(root, 'independent'), 'ok');
       const visible = await bytes(target, 'last').catch((e) => e.name);

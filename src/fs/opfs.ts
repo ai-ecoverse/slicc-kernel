@@ -3046,25 +3046,17 @@ export class OpfsFs implements KernelFs {
       : inside.alonePlain(name, inner, args);
   }
 
-  private readonly orphanPasses = new Set<OrphanPass>();
+  private orphanPass?: OrphanPass;
   private readonly replayMoves = new Set<DirRename>();
 
   private orphanWork() {
-    return this.orphanPasses.size || this.replayMoves.size || this.peerWaits.size;
+    return this.orphanPass !== undefined || this.replayMoves.size !== 0;
   }
 
   private creationBlocked(paths: string[]): Promise<void> | undefined {
     for (const move of this.replayMoves)
       if (paths.some((p) => crossesReplay(p, move))) return move.done;
-    for (const [lock, wait] of this.peerWaits) {
-      const move = this.peerMoves.get(lock);
-      if (move && paths.some((p) => touches(p, move.trees, false))) return wait;
-    }
-    for (const pass of this.orphanPasses) {
-      const wait = pass.blocked(paths);
-      if (wait) return wait;
-    }
-    return undefined;
+    return this.orphanPass?.blocked(paths);
   }
 
   amongPeers(): boolean {
@@ -3670,25 +3662,24 @@ export class OpfsFs implements KernelFs {
   private replaying: Promise<unknown> = Promise.resolve();
 
   private orphans(): Promise<unknown> {
-    const pass = new OrphanPass(
-      this.orphanPasses.size ? () => this.meta.under(RENAMES) : undefined
-    );
-    this.orphanPasses.add(pass);
-    this.replaying = this.replaying
-      .then(() => this.finishRenames(true, pass))
-      .catch((err: unknown) => {
-        pass.fail(err);
+    this.replaying = this.replaying.then(async () => {
+      const pass = new OrphanPass();
+      this.orphanPass = pass;
+      let failed: { error: unknown } | undefined;
+      try {
+        return await this.finishRenames(true, pass);
+      } catch (error) {
+        failed = { error };
         return 0;
-      })
-      .finally(() => {
-        pass.index([]);
-        this.orphanPasses.delete(pass);
-      });
+      } finally {
+        this.orphanPass = undefined;
+        pass.end(failed);
+      }
+    });
     return this.replaying;
   }
 
   private async finishRenames(orphaned = false, pass?: OrphanPass): Promise<number> {
-    pass?.start();
     const locks = this.locks;
     const held = new Set<string | undefined>();
     if (orphaned && locks) {
@@ -3722,10 +3713,9 @@ export class OpfsFs implements KernelFs {
           (a.rename as NonNullable<MetaEntry['rename']>).at -
           (b.rename as NonNullable<MetaEntry['rename']>).at
       );
-    pass?.index(intents);
     for (const entry of intents) {
+      if (entry.rename) pass?.dispatch(entry.rename);
       await this.replayWithLock(entry);
-      pass?.finished(entry.path);
     }
     return intents.length;
   }
