@@ -28,6 +28,7 @@ import {
   HOLD_WRITE,
   retryOpenLookup,
   type SyncFsBridgeStat,
+  type SyncFsCreated,
   type SyncFsPosixBridge,
   withWriteHold,
 } from '../../realm/sync-fs-wire.ts';
@@ -1221,7 +1222,11 @@ export class WasiFds {
     if (special !== undefined) return special;
     const outside = this.escaped(path, oflags, rights);
     if (outside !== undefined) return this.open(outside, oflags, rights, fdflags, mode);
-    if (exclusive && !(oflags & OFLAGS.DIRECTORY) && this.madeAtOnce(path, mode)) {
+    if (
+      exclusive &&
+      !(oflags & OFLAGS.DIRECTORY) &&
+      this.madeAtOnce(path, mode, holdAccess(wantOf(oflags, rights)))
+    ) {
       return this.regular(path, undefined, oflags, rights, fdflags, mode, true);
     }
     if (exclusive && !nofollow && this.isLink(path)) throw new WasiError('EEXIST');
@@ -1485,7 +1490,7 @@ export class WasiFds {
     created: boolean,
     current: boolean
   ): FileBuffer {
-    const made = created || (!existing && this.createNew(path, oflags, mode));
+    const made = created || (!existing && this.createNew(path, oflags, mode, holdAccess(want)));
     const reply = made ? this.made : undefined;
     this.made = undefined;
     const empty = made || (oflags & OFLAGS.TRUNC) !== 0;
@@ -1496,6 +1501,7 @@ export class WasiFds {
       holdMode(want, oflags, made, this.fs.owners === true) | (current ? HOLD_CURRENT : 0);
     const handle = this.fs.hold?.(path, true, true, undefined, asking, {
       gen: st.gen,
+      creationId: reply?.st.creationId,
       ...(this.nofollow ? { nofollow: true } : {}),
       ...(st.ino !== undefined ? { ino: st.ino } : {}),
     });
@@ -1548,12 +1554,15 @@ export class WasiFds {
     const nonblock = (fdflags & FDFLAGS.NONBLOCK) !== 0;
     const flags = fileFlags(readable, writable, append) | (nonblock ? O_NONBLOCK : 0);
 
-    const made = created || (!existing && this.createNew(path, oflags, mode));
-
+    const made =
+      created ||
+      (!existing && this.createNew(path, oflags, mode, holdAccess(wantOf(oflags, rights))));
+    const creationId = made ? this.made?.st.creationId : undefined;
+    this.made = undefined;
     const truncate = (oflags & OFLAGS.TRUNC) !== 0;
     const fd = this.kernel.sys.openVfs(path, flags, 0, {
       ...(truncate ? { truncate } : {}),
-      ...(made ? { created: true } : {}),
+      ...(creationId ? { creationId } : {}),
       ...(this.nofollow && !made ? { nofollow: true } : {}),
     });
     const ino = writable ? (this.openedIno(fd) ?? this.inoOf(path)) : undefined;
@@ -1599,33 +1608,44 @@ export class WasiFds {
 
   created = false;
 
-  private made: { st: SyncFsBridgeStat; seen: number | undefined } | undefined;
+  private made: { st: SyncFsCreated; seen: number | undefined } | undefined;
 
-  private creating(path: string, mode?: number, exclusive = true): void {
-    const st = this.fs.create?.(path, mode, true, exclusive);
+  private creating(
+    path: string,
+    mode: number | undefined,
+    exclusive: boolean,
+    access: number
+  ): void {
+    const st = this.fs.create?.(path, mode, true, exclusive, access);
     this.made = st ? { st, seen: st.seen } : undefined;
     this.created = true;
   }
 
-  private madeAtOnce(path: string, mode?: number): boolean {
+  private madeAtOnce(path: string, mode: number | undefined, access: number): boolean {
     if (!this.fs.create) return false;
     try {
-      this.creating(path, mode);
+      this.creating(path, mode, true, access);
       return true;
     } catch (err) {
-      if ((err as { code?: string }).code === 'EEXIST') throw err;
-      return false;
+      if ((err as { code?: string }).code === 'EROFS' && this.lstatOrMissing(path))
+        throw new WasiError('EEXIST');
+      throw err;
     }
   }
 
-  private createNew(path: string, oflags: number, mode?: number): boolean {
+  private createNew(
+    path: string,
+    oflags: number,
+    mode: number | undefined,
+    access: number
+  ): boolean {
     if (!this.fs.create) {
       this.fs.writeFile(path, new Uint8Array(0));
       this.created = true;
       return true;
     }
     try {
-      this.creating(path, mode, (oflags & OFLAGS.EXCL) !== 0);
+      this.creating(path, mode, (oflags & OFLAGS.EXCL) !== 0, access);
       return true;
     } catch (err) {
       if (oflags & OFLAGS.EXCL || (err as { code?: string }).code !== 'EEXIST') throw err;

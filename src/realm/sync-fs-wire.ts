@@ -121,6 +121,8 @@ export interface SyncFsRequest {
   freshParent?: true;
   forOpen?: true;
   opening?: boolean;
+  createAccess?: number;
+  creationId?: string;
   devs?: true;
 }
 
@@ -182,7 +184,7 @@ export interface SyncFsBridgeStat {
   gen?: number;
 }
 
-export type SyncFsCreated = SyncFsBridgeStat & { seen?: number };
+export type SyncFsCreated = SyncFsBridgeStat & { seen?: number; creationId?: string };
 
 export interface SyncFsUsage {
   quota: number;
@@ -239,7 +241,7 @@ export interface SyncFsPosixBridge {
     open?: boolean,
     handle?: number,
     want?: number,
-    seen?: { gen?: number; nofollow?: boolean; ino?: number }
+    seen?: { gen?: number; nofollow?: boolean; ino?: number; creationId?: string | undefined }
   ): number | undefined;
   heldReal?(handle: number): string | undefined;
   openedStat?(handle: number): SyncFsBridgeStat | undefined;
@@ -257,7 +259,8 @@ export interface SyncFsPosixBridge {
     path: string,
     mode?: number,
     opening?: boolean,
-    exclusive?: boolean
+    exclusive?: boolean,
+    access?: number
   ): SyncFsCreated | undefined | void;
   mkfifo?(path: string, mode: number): void;
   copy?(from: string, to: string, mode: number, exclusive: boolean): void;

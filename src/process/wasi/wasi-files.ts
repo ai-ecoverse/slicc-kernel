@@ -843,7 +843,7 @@ const remember =
   (cache: StatCache, seen: SeenAt, blind: boolean, fill: (entry: object) => void) =>
   (path: string, made: SyncFsCreated | undefined | void): SyncFsCreated | undefined | void => {
     if (!made || blind) return made;
-    const { seen: at, ...st } = made;
+    const { seen: at, creationId: _, ...st } = made;
     fill(st);
     cache.put(cache.stats, path, st);
     if (at !== undefined) seen.saw(cache.stats, path, at);
@@ -947,6 +947,11 @@ function cachedRoutes(
     ...(unscoped && { unscoped: () => cachingBridge(unscoped.call(bridge), now, shared) }),
   };
 }
+
+type TailCreate =
+  Parameters<NonNullable<SyncFsPosixBridge['create']>> extends [string, ...infer Tail]
+    ? Tail
+    : never;
 
 function openStats(
   bridge: SyncFsPosixBridge,
@@ -1107,10 +1112,10 @@ export function cachingBridge(
     ...(bridge.pinned ? { pinned: (handle: number) => pinnedIo(bridge, handle, rewriting) } : {}),
     ...(bridge.create
       ? {
-          create: (p: string, mode?: number, opening?: boolean, exclusive?: boolean) =>
+          create: (p: string, ...args: TailCreate) =>
             kept(
               p,
-              mutating(() => bridge.create?.(p, mode, opening, exclusive), ...entry(p))
+              mutating(() => bridge.create?.(p, ...args), ...entry(p))
             ),
         }
       : {}),

@@ -385,10 +385,24 @@ class MemoryDirectory {
     found.remove();
   }
 
+  containsEntry(handle: Handle, path: string): boolean {
+    const parts = this.partsOf(handle);
+    return parts !== null && '/' + parts.join('/') === path;
+  }
+
   async resolve(handle: Handle): Promise<string[] | null> {
+    return this.partsOf(handle);
+  }
+
+  private partsOf(handle: Handle): string[] | null {
     const names: string[] = [];
     for (let at: Handle | null = handle; at !== this; at = at.parent) {
-      if (!at || (at.kind === 'directory' && at.removed)) return null;
+      if (
+        !at?.parent ||
+        at.parent.children.get(at.name) !== at ||
+        (at.kind === 'directory' && at.removed)
+      )
+        return null;
       names.unshift(at.name);
     }
     return names;

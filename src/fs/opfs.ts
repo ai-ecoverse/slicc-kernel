@@ -44,6 +44,7 @@ import { manifestRoot, RenameManifest, storedStamps } from './rename-manifest.ts
 import {
   type CheckedParent,
   type CopyOptions,
+  type CreatedFile,
   type DirectoryMatch,
   directoryRef,
   type FsStat,
@@ -53,6 +54,7 @@ import {
   type MkdirOptions,
   type NewOwner,
   normalizePath,
+  type OnCreated,
   type Owner,
   type OwnerChange,
   type PeerKeeps,
@@ -885,7 +887,12 @@ export class OpfsFs implements KernelFs {
     return Object.keys(fields).length > 0 ? fields : undefined;
   }
 
-  private async stampNew(path: string, owner: NewOwner | undefined, directory: boolean) {
+  private async stampNew(
+    path: string,
+    owner: NewOwner | undefined,
+    directory: boolean,
+    opened = false
+  ): Promise<string | undefined> {
     const owned = await this.newFields(path, owner, directory);
     if (owner?.socket && owner.fifo) throw new Error('a new node is a socket or a FIFO, not both');
     const kind = directory
@@ -897,7 +904,15 @@ export class OpfsFs implements KernelFs {
           : undefined;
     const unique = kind === 'fifo' ? { ino: inodeOf(`${path}\0${crypto.randomUUID()}`) } : {};
     const fields = kind ? { ...owned, ...unique, [kind]: true as const } : owned;
-    if (fields) await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
+    const proposed = opened && this.shared() ? crypto.randomUUID() : undefined;
+    if (!fields && proposed === undefined) return;
+    let fid: string | undefined;
+    await this.meta.update(path, (entry) => {
+      if (proposed !== undefined) fid = entry?.vacated ? proposed : (entry?.fid ?? proposed);
+      return { ...occupied(entry), path, ...fields, ...(fid !== undefined && { fid }) };
+    });
+    if (fid !== undefined && fid === proposed) this.idWrites++;
+    return fid;
   }
 
   private guarded: readonly string[] = [];
@@ -1061,7 +1076,8 @@ export class OpfsFs implements KernelFs {
       const at = resolvePath((await this.locate(parentOf(path), true)).path, baseOf(path));
       this.refuse(at);
       const { uid = 0, gid = 0, mode } = change;
-      return this.stampNew(at, { uid, gid, ...(mode !== undefined ? { mode } : {}) }, false);
+      await this.stampNew(at, { uid, gid, ...(mode !== undefined ? { mode } : {}) }, false);
+      return;
     }
     const found = await this.locate(path, change.follow !== false);
     this.refuse(found.path);
@@ -1969,7 +1985,11 @@ export class OpfsFs implements KernelFs {
     }
   }
 
-  async append(path: string, bytes: Uint8Array, options?: PwriteOptions): Promise<number> {
+  async append(
+    path: string,
+    bytes: Uint8Array,
+    options?: PwriteOptions & { heldFile?: FileSystemFileHandle; heldFid?: string | null }
+  ): Promise<number> {
     const crowded = this.locks !== undefined && this.remote !== undefined && this.shared();
     if (!crowded && options?.alone !== true) {
       throw fsError('ENOTSUP', `${path}: appended by position while no other tab shares the root`);
@@ -1985,8 +2005,11 @@ export class OpfsFs implements KernelFs {
       if (entry?.fifo || entry?.socket) throw fsError('ENXIO', path);
       const handle = found.handle as FileSystemFileHandle;
       return await this.ending(found.path, async () => {
-        const end = (await this.io(handle.getFile())).size;
-        await this.writeAt(handle, found.path, path, end, bytes);
+        const opened = options?.heldFile ?? handle;
+        if (options?.heldFile && !(await this.createdFileMatches(opened, found.path)))
+          throw fsError('ESTALE', found.path);
+        const end = (await this.io(opened.getFile())).size;
+        await this.writeAt(opened, found.path, path, end, bytes);
         return end + bytes.length;
       });
     } finally {
@@ -2009,6 +2032,15 @@ export class OpfsFs implements KernelFs {
     await this.refuseNode(path, (await this.io(handle.getFile())).size === 0);
     const resolve = this.ranged || this.remote?.watched();
     const target = resolve || this.counted.length > 0 ? (await this.locate(path, true)).path : path;
+    return this.truncateHandle(handle, target, path, size);
+  }
+
+  private async truncateHandle(
+    handle: FileSystemFileHandle,
+    target: string,
+    path: string,
+    size: number
+  ) {
     await this.counting(target);
     this.wrote(handle);
     try {
@@ -2106,6 +2138,15 @@ export class OpfsFs implements KernelFs {
     const [file, existed, target] = await this.fileFor(path, owner?.existing !== true);
     if (!existed) await this.stampNew(target, owner, false);
     if (!existed && content.length === 0) return;
+    return this.replaceHandle(file, target, path, content);
+  }
+
+  private async replaceHandle(
+    file: FileSystemFileHandle,
+    target: string,
+    path: string,
+    content: Uint8Array | string
+  ) {
     let writable: FileSystemWritableFileStream | undefined;
     this.wrote(file);
     try {
@@ -2365,14 +2406,69 @@ export class OpfsFs implements KernelFs {
     );
   }
 
-  createExclusive(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
+  createExclusive(
+    path: string,
+    owner?: NewOwner,
+    into?: CheckedParent,
+    opened?: OnCreated
+  ): Promise<void> {
     return this.createInParent(path, into?.parent, (dir, name, physical, checked) =>
       this.creating(dir, name, physical, 'file', true, checked, async (made, handle, ino) => {
         const stamp = directoryStamp();
         void this.remember(made, handle, true);
-        await this.stampNew(made, owner, false);
-        return () => this.touchCreated(stamp, parentOf(made), made, ino);
+        const regular = opened && !owner?.fifo && !owner?.socket && handle.kind === 'file';
+        const fid = await this.stampNew(made, owner, false, !!regular);
+        return () => {
+          this.touchCreated(stamp, parentOf(made), made, ino);
+          if (regular) opened(this.createdFile(handle, made, fid));
+        };
       })
+    );
+  }
+
+  private createdFile(handle: FileSystemFileHandle, path: string, fid?: string): CreatedFile {
+    const snapshot = () => this.io(handle.getFile());
+    const matches = async (at: string) => {
+      if (!(await this.createdFileMatches(handle, at))) return false;
+      if (fid === undefined) return true;
+      const [row] = await (this.meta.fresh ?? this.meta.get).call(this.meta, [at]);
+      return row?.fid === fid && !row.vacated;
+    };
+    const withWrite = async <T>(at: string, op: () => Promise<T>) => {
+      const ended = this.writeStarted(at);
+      try {
+        if (!(await matches(at))) throw fsError('ESTALE', at);
+        this.refuse(at);
+        return await op();
+      } finally {
+        ended();
+      }
+    };
+    return {
+      path,
+      heldFile: handle,
+      ...(fid !== undefined && { fid }),
+      matches,
+      size: async () => (await snapshot()).size,
+      read: async (offset, n) =>
+        new Uint8Array(await (await snapshot()).slice(offset, offset + n).arrayBuffer()),
+      write: (at, offset, bytes) =>
+        withWrite(at, () => this.writeAt(handle, at, at, offset, bytes)),
+      replace: (at, bytes) => withWrite(at, () => this.replaceHandle(handle, at, at, bytes)),
+      truncate: (at, size) =>
+        withWrite(at, () => this.ending(at, () => this.truncateHandle(handle, at, at, size))),
+      append: (at, bytes) =>
+        this.append(at, bytes, { alone: true, heldFile: handle, heldFid: fid ?? null }),
+    };
+  }
+
+  private createdFileMatches(handle: Handle, path: string): boolean | Promise<boolean> {
+    const native = this.root as FileSystemDirectoryHandle & {
+      containsEntry?(handle: Handle, path: string): boolean;
+    };
+    if (native.containsEntry) return native.containsEntry(handle, path);
+    return this.io(this.root.resolve(handle)).then(
+      (where) => where !== null && '/' + where.join('/') === path
     );
   }
 

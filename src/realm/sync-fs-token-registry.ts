@@ -1,5 +1,5 @@
 import type { Created, Dac } from '../fs/dac.ts';
-import type { CreateTarget, KernelFs, LinkSource } from '../fs/types.ts';
+import type { CreatedFile, CreateTarget, KernelFs, LinkSource } from '../fs/types.ts';
 import type { KeptFile, Replacements } from '../fs/unlinked.ts';
 import type { Cred } from '../kernel/cred.ts';
 import type { MountedFileExtent } from '../mount/mount-fs.ts';
@@ -8,6 +8,7 @@ export interface SyncFsTokenEntry {
   fs: KernelFs;
   linkSource?: LinkSource;
   createIn?: CreateTarget['createIn'];
+  forOpen?: (file: CreatedFile) => void;
   noLinks?: KernelFs;
   cwd: string;
   directoryPath?(fd: number, id: string, cancelled?: AbortSignal): Promise<string>;
@@ -23,8 +24,10 @@ export interface SyncFsTokenEntry {
     ino?: number,
     fid?: string,
     access?: number,
-    mounted?: MountedFileExtent
+    mounted?: MountedFileExtent,
+    created?: CreatedFile
   ) => number | undefined;
+  createdAt?: (handle: number) => CreatedFile | undefined;
   accessOf?: (handle: number) => number | undefined;
   keptFor?: (handle: number) => KeptFile | undefined;
   heldAt?: (handle: number) => string | undefined;

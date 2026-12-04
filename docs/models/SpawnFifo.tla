@@ -6,6 +6,8 @@
 
    Enter/Check: spawnOpen takes atDirectory, validates the held directory and openNamed
    checks the path and access. checked identifies the node at that check, not a live handle.
+   This FIFO already exists; a missing checked regular-file create instead attempts its
+   claim, and a non-exclusive collision starts a new ordinary open with access checks.
    Bind: bindNamedFifo stats the target; FifoTable.bind registers a reader in the table
    keyed by dev:ino and snapshots writeOpens before returning the waiting function. No
    await separates entry creation, incrementing the reader count and notifying waiters.
@@ -41,7 +43,7 @@
    src/mount/mount-fs.ts MountTable.atDirectory cd54c2b0
    src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
    src/kernel/process.ts WasmProcess.spawnOpen ee16676c
-   src/kernel/process.ts WasmProcess.openNamed 859aa1d6
+   src/kernel/process.ts WasmProcess.openNamed 67f3cf82
    src/kernel/process.ts WasmProcess.bindNamedFifo 1b8e35ca
    src/kernel/process.ts WasmProcess.bindFifo 3b64b7c2
    src/kernel/process.ts WasmProcess.openVfs f040ed38

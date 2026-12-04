@@ -4,10 +4,13 @@ import { DetachedWrites } from '../fs/detached-writes.ts';
 import { AsyncRangedFile, type AsyncRangedIo } from '../fs/ranged.ts';
 import {
   type CheckedParent,
+  type CreatedFile,
+  createdContent,
   fsError,
   type KernelFs,
   mayLink,
   type NewOwner,
+  type OnCreated,
   type OwnerChange,
   type PwriteOptions,
   type RenameCheck,
@@ -86,6 +89,7 @@ export interface VfsFileOptions {
   ino?: number;
   dev?: number;
   heldSize?: number;
+  creation?: CreatedFile;
 }
 
 export interface VersionPin {
@@ -108,8 +112,20 @@ function within(path: string, root: string): boolean {
   return path === root || path.startsWith(root.endsWith('/') ? root : `${root}/`);
 }
 
+function createdIo(base: VfsFileFs, file: CreatedFile): VfsFileFs {
+  return {
+    stat: async (path) => {
+      const st = await base.stat?.(path);
+      if (!(await file.matches(path))) throw fsError('ESTALE', path);
+      return { ...st, size: await file.size(), ranged: true };
+    },
+    ...createdContent(file),
+  };
+}
+
 export class VfsNode {
   fid: string | undefined;
+  heldFile?: FileSystemFileHandle;
   private data: Uint8Array | undefined;
   private ranged: AsyncRangedFile | undefined;
   private detached: DetachedWrites | undefined;
@@ -136,7 +152,17 @@ export class VfsNode {
 
   private revoked = false;
 
-  private readonly fs: VfsFileFs;
+  private fs: VfsFileFs;
+  creation: CreatedFile | undefined;
+
+  bindCreation(file: CreatedFile): void {
+    if (this.creation === file) return;
+    if (this.creation) throw fsError('ESTALE', this.path);
+    this.creation = file;
+    this.heldFile = file.heldFile;
+    this.fid = file.fid;
+    this.fs = createdIo(this.fs, file);
+  }
 
   path: string;
 
@@ -670,13 +696,18 @@ export class VfsNodes implements UnlinkHolder {
     return walk();
   }
 
-  createExclusive(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
+  createExclusive(
+    path: string,
+    owner?: NewOwner,
+    into?: CheckedParent,
+    opened?: OnCreated
+  ): Promise<void> {
     return this.onEntry(path, async () => {
       const node = this.byPath.get(path);
       const held = node ? await node.serial(async () => node.holds()) : false;
       if (held) throw fsError('EEXIST', path);
       const exclusive = (this.fs as Partial<Pick<KernelFs, 'createExclusive'>>).createExclusive;
-      if (exclusive) return exclusive.call(this.fs, path, owner, into);
+      if (exclusive) return exclusive.call(this.fs, path, owner, into, opened);
       if (await present(this.fs, path)) throw fsError('EEXIST', path);
       if (into) throw fsError('ENOTSUP', path);
       await this.fs.writeFile(path, new Uint8Array(0), owner);
@@ -690,6 +721,7 @@ export class VfsNodes implements UnlinkHolder {
   }
 
   async identify(path: string): Promise<string | undefined> {
+    await this.currentNode(path);
     return this.byPath.has(path) || !mayLink(this.fs, path) ? undefined : this.identity(path);
   }
 
@@ -781,6 +813,15 @@ export class VfsNodes implements UnlinkHolder {
     return node && !node.orphaned ? node : undefined;
   }
 
+  async currentNode(path: string): Promise<VfsNode | undefined> {
+    const node = this.holding(path);
+    if (node?.creation && !(await node.creation.matches(path))) {
+      if (this.byPath.get(path) === node) node.detach();
+      return undefined;
+    }
+    return node;
+  }
+
   holding(path: string): VfsNode | undefined {
     if (this.byPath.size === 0) return undefined;
     const node = this.byPath.get(path);
@@ -812,20 +853,23 @@ export class VfsNodes implements UnlinkHolder {
     id?: string,
     ino?: number,
     dev?: number,
-    heldSize?: number
+    heldSize?: number,
+    creation?: CreatedFile
   ): VfsNode {
     const found = this.named(path, id);
     const same =
-      !found ||
-      dev === undefined ||
-      found.dev === undefined ||
-      ino === undefined ||
-      found.ino === undefined ||
-      (found.dev === dev && found.ino === ino);
+      (!creation || !found || found.creation === creation) &&
+      (!found ||
+        dev === undefined ||
+        found.dev === undefined ||
+        ino === undefined ||
+        found.ino === undefined ||
+        (found.dev === dev && found.ino === ino));
     if (found && !same) found.detach();
     const node =
       (same ? found : undefined) ??
       this.create(path, id, new VfsNode(this.fs, path, undefined, false, false, pin));
+    if (creation) node.bindCreation(creation);
     if (same && found && !pin) node.reopened();
     if ((!found || !same) && dev !== undefined) {
       node.ino = ino;
@@ -1083,7 +1127,7 @@ async function aliasOf(fs: KernelFs, nodes: VfsNodes, at: string): Promise<VfsNo
 }
 
 async function heldAt(fs: KernelFs, nodes: VfsNodes, at: string): Promise<VfsNode | undefined> {
-  const held = nodes.holding(at);
+  const held = await nodes.currentNode(at);
   if (held || !nodes.holdsAny() || nodes.plainAt(at)) return held;
   const shape = nodes.shape;
   const found = await aliasOf(fs, nodes, at);
@@ -1227,9 +1271,9 @@ export function keepingOpen(
         if (held.path !== at) changed(held.path);
       });
     },
-    createExclusive: async (path, owner, into) => {
+    createExclusive: async (path, owner, into, opened) => {
       const at = fs.resolvePath('/', path);
-      return nodes.createExclusive(into ? at : await nodes.entryKey(at), owner, into);
+      return nodes.createExclusive(into ? at : await nodes.entryKey(at), owner, into, opened);
     },
     symlink: (target, path, owner) =>
       nodes.onEntry(fs.resolvePath('/', path), () => fs.symlink(target, path, owner)),
@@ -1295,8 +1339,18 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
       ? new VfsNode(fs, opts.path, opts.contents, !!opts.orphan, opts.dirty === true)
       : opts.contents !== undefined
         ? nodes.adopt(opts.path, opts.contents, opts.dirty === true, writable, opts.id)
-        : nodes.open(opts.path, opts.pin, writable, opts.id, opts.ino, opts.dev, opts.heldSize);
+        : nodes.open(
+            opts.path,
+            opts.pin,
+            writable,
+            opts.id,
+            opts.ino,
+            opts.dev,
+            opts.heldSize,
+            opts.creation
+          );
 
+  if (!nodes && opts.creation) node.bindCreation(opts.creation);
   if (typeof opts.orphan === 'object') Object.assign(node.owner, detachedInode(opts.orphan));
   return description(node, opts.orphan ? undefined : nodes, opts, readable, writable);
 }
@@ -1331,6 +1385,7 @@ function description(
     });
 
   const open: OpenFile = new OpenFile({
+    ...(node.creation && { createdFile: node.creation }),
     ...(opts.flags & PATH_ONLY ? { pathOnly: true } : {}),
     metadataRef() {
       if (nodes) node.opens++;
