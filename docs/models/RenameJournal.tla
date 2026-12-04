@@ -98,7 +98,7 @@
    Code (compared with this model; `npm run models -- --stamp RenameJournal` after comparing again):
      src/fs/opfs.ts OpfsFs.privateOp d5741eaf
      src/fs/opfs.ts OpfsFs.usePrivateCopy 8736f574
-     src/fs/opfs.ts OpfsFs.moveTo cf4aa2a5
+     src/fs/opfs.ts OpfsFs.moveTo d4735f14
      src/fs/opfs.ts OpfsFs.privateCopy 3b03b3ba
      src/fs/opfs.ts OpfsFs.commitPrivateCopy ba1b1ff2
      src/fs/opfs.ts OpfsFs.retireIntent 09e36c82

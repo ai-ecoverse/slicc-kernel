@@ -4,7 +4,8 @@ const state = {
   pause: undefined,
   watch: undefined,
   held: [],
-  freeze: false,
+  freeze: new URL(self.location.href).searchParams.has('freeze'),
+  freezeOnly: new URL(self.location.href).searchParams.get('freeze') || undefined,
   frozen: [],
   holdQueries: undefined,
   queries: [],
@@ -22,6 +23,18 @@ control.onmessage = ({ data }) => {
     for (const go of state.queries.splice(0)) go();
   }
   control.postMessage({ id, done: data.seq });
+};
+const request = LockManager.prototype.request;
+let lockDelay = Number(new URL(self.location.href).searchParams.get('lockDelay') ?? 0);
+LockManager.prototype.request = function (name, ...rest) {
+  if (lockDelay > 0 && String(name).includes(':watch:')) {
+    const ms = lockDelay;
+    lockDelay = 0;
+    return new Promise((resolve) => setTimeout(resolve, ms)).then(() =>
+      request.call(this, name, ...rest)
+    );
+  }
+  return request.call(this, name, ...rest);
 };
 const query = LockManager.prototype.query;
 LockManager.prototype.query = function () {
@@ -63,7 +76,11 @@ Object.defineProperty(BroadcastChannel.prototype, 'onmessage', {
   ...handler,
   set(listener) {
     handler.set.call(this, (event) => {
-      if (state.freeze && this.name !== 'pause-control') {
+      if (
+        state.freeze &&
+        this.name !== 'pause-control' &&
+        (!state.freezeOnly || this.name.endsWith(state.freezeOnly))
+      ) {
         state.frozen.push(() => listener.call(this, event));
         if (event.data?.keeping !== undefined) {
           state.keepings = (state.keepings ?? 0) + 1;

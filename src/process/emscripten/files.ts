@@ -485,6 +485,13 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
   return fd;
 }
 
+interface AliasTarget {
+  path: string;
+  orphan?: boolean;
+  kept?: true;
+  stat?: { isSymbolicLink?: boolean };
+}
+
 function reopenAlias(
   ctx: EmContext,
   alias: number,
@@ -493,21 +500,21 @@ function reopenAlias(
 ): number | undefined {
   const { fds } = ctx.host;
   const src = fds.get(alias);
-  const linked: { path: string; orphan?: boolean; kept?: true } | undefined =
+  const linked: AliasTarget | undefined =
     src.type === 'file'
       ? { path: src.file.path, orphan: src.file.buffer.isOrphan() }
       : src.type === 'kernel' && fds.kind(alias, src) === 'file'
-        ? (ctx.call({ op: 'fd-vfs-stat', fd: alias }) as {
-            path: string;
-            orphan?: true;
-            kept?: true;
-          })
+        ? (ctx.call({ op: 'fd-vfs-stat', fd: alias }) as AliasTarget)
         : undefined;
   if (!linked || inDev(linked.path) || fdAlias(ctx, linked.path) !== undefined) return undefined;
   if (flags & O_EXCL && flags & O_CREAT) throw new EmError(EM.EXIST);
   if (flags & O_NOFOLLOW) {
     if (flags & O_PATH) return undefined;
     throw new EmError(EM.LOOP);
+  }
+  if (linked.stat?.isSymbolicLink) {
+    if (!(flags & O_PATH)) throw new EmError(EM.LOOP);
+    return reopenPathOnly(ctx, alias, flags, linked.path);
   }
   if (!linked.orphan && !linked.kept) return openPath(ctx, linked.path, flags & ~O_CREAT, mode);
   if (flags & O_DIRECTORY) throw new EmError(EM.NOTDIR);

@@ -39,7 +39,9 @@ import {
 import { filePath, type SocketNames } from './socket-nodes.ts';
 import { type UnixAddr, UnixDgram } from './unix-dgram.ts';
 
-type SocketRequest =
+type SocketFd = { fd: number; fileId?: number };
+
+type WithoutSocketRef =
   | {
       op: 'sock-open';
       withRef?: true;
@@ -51,69 +53,13 @@ type SocketRequest =
       domain: SocketDomain;
       type?: 'stream' | 'dgram';
     }
-  | {
-      op: 'sock-bind';
-      fd: number;
-      addr: SockAddr;
-    }
-  | {
-      op: 'sock-listen';
-      fd: number;
-      backlog: number;
-    }
-  | {
-      op: 'sock-accept';
-      fd: number;
-      nonblock: boolean;
-      tls?: boolean;
-      fixed?: true;
-    }
-  | {
-      op: 'sock-connect';
-      fd: number;
-      addr: SockAddr;
-      nonblock: boolean;
-    }
-  | {
-      op: 'sock-shutdown';
-      fd: number;
-      how: number;
-    }
-  | { op: 'sock-reset'; fd: number }
-  | ({ op: 'sock-tls-claim'; wait?: true } & FileRef)
-  | { op: 'sock-describe'; fd: number }
   | { op: 'sock-validate-accept'; socket: FileRef; listener: FileRef }
   | { op: 'sock-sendmsg'; fd: number; body: Uint8Array; fds: number[]; nonblock: boolean }
   | { op: 'sock-recvmsg'; fd: number; max: number; cloexec: boolean; nonblock: boolean }
   | {
-      op: 'sock-name';
-      fd: number;
-      peer: boolean;
-    }
-  | {
-      op: 'sock-getopt';
-      fd: number;
-      level: number;
-      name: number;
-    }
-  | {
-      op: 'sock-setopt';
-      fd: number;
-      level: number;
-      name: number;
-      value: number;
-    }
-  | {
       op: 'sock-resolve';
       name: string;
       family: ResolveFamily;
-    }
-  | {
-      op: 'sock-sendto';
-      fd: number;
-      body: Uint8Array;
-      addr?: SockAddr;
-      nonblock: boolean;
     }
   | {
       op: 'sock-tls';
@@ -130,8 +76,56 @@ type SocketRequest =
       path?: 'kernel' | 'transport';
     }
   | {
+      op: 'sock-tls-context';
+      cert?: ClientCertRequest;
+      ca?: string[];
+      requestCert?: boolean;
+      rejectUnauthorized?: boolean;
+    };
+
+type SocketOperation =
+  | {
+      op: 'sock-bind';
+      addr: SockAddr;
+    }
+  | {
+      op: 'sock-listen';
+      backlog: number;
+    }
+  | {
+      op: 'sock-connect';
+      addr: SockAddr;
+      nonblock: boolean;
+    }
+  | {
+      op: 'sock-shutdown';
+      how: number;
+    }
+  | { op: 'sock-reset' }
+  | { op: 'sock-describe' }
+  | {
+      op: 'sock-name';
+      peer: boolean;
+    }
+  | {
+      op: 'sock-getopt';
+      level: number;
+      name: number;
+    }
+  | {
+      op: 'sock-setopt';
+      level: number;
+      name: number;
+      value: number;
+    }
+  | {
+      op: 'sock-sendto';
+      body: Uint8Array;
+      addr?: SockAddr;
+      nonblock: boolean;
+    }
+  | {
       op: 'sock-tls-upgrade';
-      fd: number;
       servername?: string;
       alpn?: string[];
       ca?: true | string[];
@@ -143,7 +137,6 @@ type SocketRequest =
     }
   | {
       op: 'sock-tls-serve' | 'sock-tls-listen';
-      fd: number;
       addr?: Extract<SockAddr, { family: 'inet' }>;
       backlog?: number;
       from?: number;
@@ -159,15 +152,7 @@ type SocketRequest =
       keylog?: boolean;
     }
   | {
-      op: 'sock-tls-context';
-      cert?: ClientCertRequest;
-      ca?: string[];
-      requestCert?: boolean;
-      rejectUnauthorized?: boolean;
-    }
-  | {
       op: 'sock-tls-select';
-      fd: number;
       selector?: string;
       context?: number;
       contextId?: number;
@@ -176,12 +161,26 @@ type SocketRequest =
     }
   | {
       op: 'sock-recvfrom';
-      fd: number;
       max: number;
       peek: boolean;
       nonblock: boolean;
     };
-export type SocketSyscall = SocketRequest & { fileId?: number };
+
+type AcceptRequest = { op: 'sock-accept' } & (
+  | { fd: number; nonblock: boolean; fileId?: never; tls?: boolean; fixed?: never }
+  | (FileRef & { nonblock: true } & (
+        | { tls: true; fixed?: true }
+        | { tls?: boolean; fixed?: never }
+      ))
+);
+
+type ClaimRequest = FileRef & { op: 'sock-tls-claim'; wait?: true };
+
+export type SocketSyscall =
+  | (WithoutSocketRef & { fileId?: never })
+  | (SocketOperation & SocketFd)
+  | AcceptRequest
+  | ClaimRequest;
 export const SOCKET_OPS: readonly SocketSyscall['op'][] = [
   'sock-open',
   'sock-pair',
@@ -220,7 +219,6 @@ export interface SocketProcess {
   names?: SocketNames;
   sealed?: SealedBroker | undefined;
 }
-type SocketFd = { fd: number; fileId?: number };
 
 function socketAt(fds: FdTable, ref: SocketFd): KernelSocket {
   const file = anySocketAt(fds, ref);
@@ -481,10 +479,7 @@ function unnamed(domain: SocketDomain): SockAddr {
     ? { family: 'inet', host: '0.0.0.0', port: 0 }
     : { family: 'unix', path: '' };
 }
-function claimSecure(
-  proc: SocketProcess,
-  ref: Extract<SocketRequest, { op: 'sock-tls-claim' }>
-): SyncFsResult | Promise<SyncFsResult> {
+function claimSecure(proc: SocketProcess, ref: ClaimRequest): SyncFsResult | Promise<SyncFsResult> {
   const listener = proc.fds.referenced(ref);
   if (!(listener instanceof KernelSocket)) throw new KernelError('EBADF');
   const sessions = fixedSessions(listener);

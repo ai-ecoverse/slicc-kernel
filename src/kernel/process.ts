@@ -3846,6 +3846,12 @@ function pathReference(path: string, stat: SyncFsBridgeStat): OpenFile {
   return new OpenFile({
     pathOnly: true,
     stat: async () => ({ path, size: stat.size, stat }),
+    ...(stat.isSymbolicLink && {
+      reopen: () => {
+        throw new KernelError('ELOOP');
+      },
+      metadataRef: () => pathReference(path, stat),
+    }),
     close: () => {},
   });
 }

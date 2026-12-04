@@ -2185,16 +2185,21 @@ function parentOperand(
   return { path: name, route: { ...parent, fd: DEPARTED_PARENT, path: name } };
 }
 
-function crossMountLink(Fs: LiveLinkFs, parent: LiveFsNode, to: string): never {
+function vacant(Fs: LiveLinkFs, to: string): void {
   try {
     Fs.lookupPath(to, { follow: false });
   } catch (err) {
     if ((err as { errno?: number }).errno !== wasiErrno('ENOENT')) throw err;
-    if (parent.live && liveBridge(parent).stat(liveNodePath(parent)).readonly)
-      throw new Fs.ErrnoError(wasiErrno('EROFS'));
-    throw new Fs.ErrnoError(wasiErrno('EXDEV'));
+    return;
   }
   throw new Fs.ErrnoError(wasiErrno('EEXIST'));
+}
+
+function crossMountLink(Fs: LiveLinkFs, parent: LiveFsNode, to: string): never {
+  vacant(Fs, to);
+  if (parent.live && liveBridge(parent).stat(liveNodePath(parent)).readonly)
+    throw new Fs.ErrnoError(wasiErrno('EROFS'));
+  throw new Fs.ErrnoError(wasiErrno('EXDEV'));
 }
 
 export function linkLive(
@@ -2221,7 +2226,10 @@ export function linkLive(
   const parent = destinationParent(Fs, to);
   if (overName(name)) throw new Fs.ErrnoError(wasiErrno('ENAMETOOLONG'));
   if (!source.live || !parent.live) {
-    if (!source.live && !parent.live) return false;
+    if (!source.live && !parent.live) {
+      vacant(Fs, to);
+      return false;
+    }
     return crossMountLink(Fs, parent, to);
   }
   flushOne(Fs, source);

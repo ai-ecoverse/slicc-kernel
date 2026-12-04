@@ -1095,6 +1095,16 @@ function linkStdio(Fs: ProcessFs): void {
   }
 }
 
+function separateCopy(fs: ProcessFs, original: ProcessStream, flags: number): ProcessStream {
+  const copy = fs.dupStream(original, -1);
+  copy.shared = { ...original.shared };
+  copy.flags = flags;
+  copy.position = 0;
+  copy.ungotten = [];
+  copy.error = false;
+  return copy;
+}
+
 function reopenDetached(fs: ProcessFs, original: ProcessStream, flags: number): ProcessStream {
   if (flags & 0o200000) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
   if (!(flags & O_PATH)) {
@@ -1102,20 +1112,37 @@ function reopenDetached(fs: ProcessFs, original: ProcessStream, flags: number): 
     checkLiveInode(fs, node, 'open', flags);
     if (flags & O_TRUNC) node.node_ops.truncateDetached(node);
   }
-  const copy = fs.dupStream(original, -1);
-  copy.shared = { ...original.shared };
-  copy.flags = flags & O_PATH ? O_PATH : flags & (O_ACCMODE | STATUS_FLAGS);
-  copy.position = 0;
-  copy.ungotten = [];
-  copy.error = false;
+  const copy = separateCopy(
+    fs,
+    original,
+    flags & O_PATH ? O_PATH : flags & (O_ACCMODE | STATUS_FLAGS)
+  );
   setCloseOnExec(copy, !!(flags & O_CLOEXEC));
   return copy;
+}
+
+function fdLink(
+  fs: ProcessFs,
+  lookup: NonNullable<ProcessFs['lookupPath']>,
+  path: string
+): ProcessStream {
+  const node = lookup(path, { follow: false }).node as ProcessStream['node'];
+  node.mode ??= LINK_MODE;
+  return fs.createStream({
+    node,
+    path,
+    flags: O_PATH,
+    seekable: false,
+    position: 0,
+    stream_ops: {},
+    ungotten: [],
+    error: false,
+  });
 }
 
 function reopenLive(
   Fs: ProcessFs,
   stream: ProcessStream,
-  path: string,
   flags: number,
   mode: number | undefined,
   open: ProcessFs['open']
@@ -1123,10 +1150,7 @@ function reopenLive(
   const node = stream.node as unknown as LiveFsNode;
   if (stream.sliccKernelFile || !node.live || !Fs.isFile(node.mode)) return undefined;
   if (flags & O_CREAT && flags & O_EXCL) throw new Fs.ErrnoError(wasiErrno('EEXIST'));
-  if (flags & 0o400000) {
-    if (flags & O_PATH) return open(path, flags, mode);
-    throw new Fs.ErrnoError(wasiErrno('ELOOP'));
-  }
+  if (flags & 0o400000) throw new Fs.ErrnoError(wasiErrno('ELOOP'));
   if (node.live.orphan) return reopenDetached(Fs, stream, flags);
   const scoped = directoryView(node);
   const at = liveNodePath(node);
@@ -1167,20 +1191,31 @@ export function useDevFd(
     return stream;
   };
   const open = Fs.open.bind(Fs);
+  const pathOnly = (stream: ProcessStream, path: string, flags: number, mode?: number) => {
+    if (flags & 0o400000) return lookup ? fdLink(Fs, lookup, path) : open(path, flags, mode);
+    if (stream.sliccDirectory) return open(path, flags, mode);
+    return (
+      reopenLive(Fs, stream, flags, mode, open) ??
+      reopen?.(stream, flags) ??
+      separateCopy(Fs, stream, O_PATH)
+    );
+  };
   Fs.open = (path, flags, mode) => {
     const fd = fdOf(path);
     if (fd === undefined) return open(path, flags, mode);
     const stream = target(fd);
+    if (typeof flags === 'number' && flags & O_PATH) {
+      const copy = pathOnly(stream, path, flags, mode);
+      setCloseOnExec(copy, (flags & O_CLOEXEC) !== 0);
+      return copy;
+    }
     if (typeof flags === 'number') {
-      const fresh = reopenLive(Fs, stream, path, flags, mode, open);
+      const fresh = reopenLive(Fs, stream, flags, mode, open);
       if (fresh) return fresh;
     }
     if (stream.sliccKernelFile && typeof flags === 'number') {
       if (flags & O_CREAT && flags & O_EXCL) throw new Fs.ErrnoError(wasiErrno('EEXIST'));
-      if (flags & 0o400000) {
-        if (flags & O_PATH) return open(path, flags, mode);
-        throw new Fs.ErrnoError(wasiErrno('ELOOP'));
-      }
+      if (flags & 0o400000) throw new Fs.ErrnoError(wasiErrno('ELOOP'));
     }
     const copy = reopen?.(stream, flags) ?? Fs.dupStream(stream, -1);
     setCloseOnExec(copy, typeof flags === 'number' && (flags & O_CLOEXEC) !== 0);
@@ -1590,30 +1625,36 @@ interface PathPair {
 type PairLookup = 'parent' | boolean;
 
 function pairPath(fs: ProcessFs, name: string, fd: number): string | undefined {
-  if (!name || name.startsWith('/') || fd === AT_FDCWD) return name;
-  try {
-    const stream = fs.getStream(fd);
-    return stream?.path && fs.isDir(stream.node.mode) ? `${stream.path}/${name}` : undefined;
-  } catch {
-    return undefined;
-  }
+  if (!name) throw new fs.ErrnoError(wasiErrno('ENOENT'));
+  if (name.startsWith('/') || fd === AT_FDCWD) return name;
+  const stream = fs.getStream(fd);
+  if (!stream) throw new fs.ErrnoError(wasiErrno('EBADF'));
+  if (!fs.isDir(stream.node.mode)) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
+  return stream.path ? `${stream.path}/${name}` : undefined;
 }
+
+const PAIR_ERRORS = new Set(
+  ['EACCES', 'EBADF', 'ELOOP', 'ENAMETOOLONG', 'ENOENT', 'ENOTDIR'].map(wasiErrno)
+);
 
 function devicePairError(
   fs: ProcessFs,
-  from: string | undefined,
-  to: string | undefined,
+  source: { name: string; fd: number },
+  target: { name: string; fd: number },
   lookup: PairLookup,
   refused: number
 ): number {
-  if (!from || !to || !fs.sliccSearchedPath) return refused;
-  let sourceFound = false;
+  if (!fs.sliccSearchedPath) return refused;
   try {
-    const source = fs.sliccSearchedPath(
+    const from = pairPath(fs, source.name, source.fd);
+    if (!from) return refused;
+    const found = fs.sliccSearchedPath(
       from,
       lookup === 'parent' ? { parent: true } : { follow: lookup }
     );
-    sourceFound = true;
+    if (refused === -wasiErrno('EROFS')) return refused;
+    const to = pairPath(fs, target.name, target.fd);
+    if (!to) return refused;
     const destination = fs.sliccSearchedPath(to, { parent: true });
     if (lookup !== 'parent' && to.endsWith('/')) {
       fs.sliccSearchedPath(to, { follow: true });
@@ -1622,19 +1663,14 @@ function devicePairError(
     if (
       destination.mount &&
       !destination.live &&
-      source.mount &&
-      (source.live || source.mount !== destination.mount)
+      found.mount &&
+      (found.live || found.mount !== destination.mount)
     )
       return -wasiErrno('EXDEV');
+    if (lookup === 'parent') fs.sliccSearchedPath(from, { follow: false });
   } catch (err) {
     const n = (err as { errno?: number } | null)?.errno;
-    if (
-      n === wasiErrno('EACCES') ||
-      n === wasiErrno('ENAMETOOLONG') ||
-      ((sourceFound || lookup !== 'parent') &&
-        (n === wasiErrno('ENOENT') || n === wasiErrno('ENOTDIR')))
-    )
-      return -n;
+    if (n !== undefined && PAIR_ERRORS.has(n)) return -n;
   }
   return refused;
 }
@@ -1664,12 +1700,14 @@ function checkedPair(
       refused &&
       from &&
       to &&
-      (refused === -wasiErrno('EPERM') || refused === -wasiErrno('EACCES'))
+      (refused === -wasiErrno('EPERM') ||
+        refused === -wasiErrno('EACCES') ||
+        refused === -wasiErrno('EROFS'))
     ) {
       return devicePairError(
         fs,
-        pairPath(fs, from.name, sourceFd),
-        pairPath(fs, to.name, dirfd),
+        { name: from.name, fd: sourceFd },
+        { name: to.name, fd: dirfd },
         lookup,
         refused
       );
