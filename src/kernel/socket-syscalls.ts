@@ -13,6 +13,7 @@ import { encodeReceived } from './net/datagram-wire.ts';
 import { isLoopbackHost } from './net/proxy-service.ts';
 import {
   contextSecure,
+  fixedSessions,
   listenSecure,
   selectSecure,
   serveSecure,
@@ -65,6 +66,7 @@ type SocketRequest =
       fd: number;
       nonblock: boolean;
       tls?: boolean;
+      fixed?: true;
     }
   | {
       op: 'sock-connect';
@@ -78,6 +80,7 @@ type SocketRequest =
       how: number;
     }
   | { op: 'sock-reset'; fd: number }
+  | ({ op: 'sock-tls-claim'; wait?: true } & FileRef)
   | { op: 'sock-describe'; fd: number }
   | { op: 'sock-validate-accept'; socket: FileRef; listener: FileRef }
   | { op: 'sock-sendmsg'; fd: number; body: Uint8Array; fds: number[]; nonblock: boolean }
@@ -188,6 +191,7 @@ export const SOCKET_OPS: readonly SocketSyscall['op'][] = [
   'sock-connect',
   'sock-shutdown',
   'sock-reset',
+  'sock-tls-claim',
   'sock-describe',
   'sock-validate-accept',
   'sock-sendmsg',
@@ -305,9 +309,11 @@ export async function socketSyscall(
       socketAt(fds, req).listen(req.backlog, proc.cred?.());
       return ok();
     case 'sock-accept':
-      return ok(await accept(proc, req, req.nonblock, req.tls === true));
+      return ok(await accept(proc, req, req.nonblock, req.tls === true, req.fixed));
     case 'sock-connect':
       return connect(req, proc);
+    case 'sock-tls-claim':
+      return claimSecure(proc, req);
     case 'sock-shutdown':
       anySocketAt(fds, req).shutdown(req.how);
       return ok();
@@ -475,21 +481,83 @@ function unnamed(domain: SocketDomain): SockAddr {
     ? { family: 'inet', host: '0.0.0.0', port: 0 }
     : { family: 'unix', path: '' };
 }
+function claimSecure(
+  proc: SocketProcess,
+  ref: Extract<SocketRequest, { op: 'sock-tls-claim' }>
+): SyncFsResult | Promise<SyncFsResult> {
+  const listener = proc.fds.referenced(ref);
+  if (!(listener instanceof KernelSocket)) throw new KernelError('EBADF');
+  const sessions = fixedSessions(listener);
+  if (ref.wait) {
+    if (sessions.available) return ok();
+    const signal = proc.blocking();
+    return waitForClaim(proc.fds, ref, sessions, signal);
+  }
+  const item = sessions.take();
+  if (!item) throw new KernelError('EAGAIN');
+  const { open, socket, session } = item;
+  let fd: number;
+  try {
+    fd = proc.fds.install(open.retain(), 3);
+  } catch (err) {
+    sessions.put(item, true);
+    throw err;
+  }
+  void open.release();
+  if (!socket.deliver(listener)) {
+    void proc.fds.close(fd);
+    throw new KernelError('EBADF');
+  }
+  return ok({ ...fileRef(fd, socket), local: socket.local, peer: socket.peer, session });
+}
+
+async function waitForClaim(
+  fds: FdTable,
+  ref: FileRef,
+  sessions: ReturnType<typeof fixedSessions>,
+  signal: AbortSignal
+): Promise<SyncFsResult> {
+  const changed = Promise.withResolvers<void>();
+  const unready = sessions.wait(changed.resolve);
+  const unbind = fds.onRemove(ref.fd, changed.resolve);
+  const wake = () => changed.resolve();
+  signal.addEventListener('abort', wake, { once: true });
+  try {
+    if (!signal.aborted) await changed.promise;
+    fds.get(ref.fd, ref.fileId);
+    if (signal.aborted) throw new KernelError('EINTR');
+    return ok();
+  } finally {
+    signal.removeEventListener('abort', wake);
+    unbind();
+    unready();
+  }
+}
+
 async function accept(
   proc: SocketProcess,
   ref: SocketFd,
   nonblock: boolean,
-  secures: boolean
-): Promise<{
-  fd: number;
-  peer: SockAddr | undefined;
-}> {
+  secures: boolean,
+  fixed?: true
+): Promise<{ fd: number; peer: SockAddr | undefined } | void> {
   const listener = socketAt(proc.fds, ref);
+  const sessions = fixed ? fixedSessions(listener) : undefined;
   const waits = !nonblock && Boolean(listener.serving) === secures && !pollFile(listener).readable;
   const socket = await listener.accept(waits ? proc.blocking() : undefined, nonblock, secures);
   try {
     if (secures && proc.fds.get(ref.fd, ref.fileId).file !== listener)
       throw new KernelError('EBADF');
+    if (sessions) {
+      void serveSecure({ ...proc, cancelled: sessions.signal }, socket, { listener }).then(
+        (session) => {
+          if ('select' in session) socket.close();
+          else sessions.put({ socket, session, open: new OpenFile(socket) });
+        },
+        () => socket.close()
+      );
+      return;
+    }
     const fd = proc.fds.install(new OpenFile(socket), 3);
     if (secures) socket.trackAdmission((removed) => proc.fds.onRemove(fd, removed));
     return { ...(ref.fileId === undefined ? { fd } : fileRef(fd, socket)), peer: socket.peer };
