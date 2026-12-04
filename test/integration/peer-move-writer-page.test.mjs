@@ -79,22 +79,51 @@ const MOVER = [
   'echo moved',
 ].join('\n');
 
-const lock = JSON.parse(
-  await readFile(new URL('../../package-lock.json', import.meta.url), 'utf8')
-);
+const settled = (run) =>
+  Promise.resolve()
+    .then(run)
+    .then(
+      (value) => ({ value }),
+      (error) => ({ error: `${error?.name ?? 'Error'}: ${error?.message ?? error}` })
+    );
 
-async function toolchain(page) {
-  const out = { chrome: await page.evaluate(() => navigator.userAgent) };
-  for (const name of ['wasix-python', 'wasm-coreutils', 'wasm-bash']) {
+const backed = (tab, path) =>
+  settled(() =>
+    tab.evaluate(async (p) => {
+      try {
+        const text = await window.opfs.read(p);
+        return text === null ? { present: true, unreadable: true } : { present: true, text };
+      } catch (error) {
+        if (error?.name === 'NotFoundError') return { present: false };
+        return { present: 'unknown', error: `${error?.name}: ${error?.message}` };
+      }
+    }, path)
+  );
+
+const listed = (tab, path) =>
+  settled(() =>
+    tab.evaluate(async (p) => {
+      try {
+        return { present: true, names: await window.opfs.list(p) };
+      } catch (error) {
+        if (error?.name === 'NotFoundError') return { present: false };
+        return { present: 'unknown', error: `${error?.name}: ${error?.message}` };
+      }
+    }, path)
+  );
+
+const version = (name) =>
+  settled(async () => {
+    const lock = JSON.parse(
+      await readFile(new URL('../../package-lock.json', import.meta.url), 'utf8')
+    );
     const at = new URL(`../../node_modules/@ai-ecoverse/${name}/package.json`, import.meta.url);
     const installed = JSON.parse(await readFile(at, 'utf8')).version;
-    out[name] = { installed, locked: lock.packages[`node_modules/@ai-ecoverse/${name}`]?.version };
-  }
-  return out;
-}
+    return { installed, locked: lock.packages[`node_modules/@ai-ecoverse/${name}`]?.version };
+  });
 
 const rounds = (moves) =>
-  (moves ?? '')
+  moves
     .trim()
     .split('\n')
     .filter(Boolean)
@@ -106,14 +135,19 @@ function during(rows, wall) {
     if (wall <= b) return { round: k + 1, in: 'mv f g', a, b };
     if (wall <= c) return { round: k + 1, in: 'mv g f', b, c };
   }
-  return rows.length ? { after: rows.length, gap: wall - rows.at(-1)[2] } : {};
+  return rows.length ? { after: rows.length, gap: wall - rows.at(-1)[2] } : { rounds: 0 };
 }
 
 function split(stderr) {
-  const lines = stderr.split('\n');
+  const lines = String(stderr ?? '').split('\n');
   const line = lines.find((l) => l.startsWith('diag '));
   const rest = lines.filter((l) => l !== line && l !== '').join('\n');
-  return { diag: line ? JSON.parse(line.slice(5)) : undefined, rest };
+  if (!line) return { rest, diag: { error: 'no diag line' } };
+  try {
+    return { rest, diag: { value: JSON.parse(line.slice(5)) } };
+  } catch (error) {
+    return { rest, diag: { error: `${error.name}: ${error.message}` } };
+  }
 }
 
 test("a program's writes through a descriptor follow another tab's plain moves of its file, 120 of them, with no errors (#1454, #1442)", {
@@ -135,42 +169,41 @@ test("a program's writes through a descriptor follow another tab's plain moves o
   const began = Date.now() / 1000;
   const mover = await sh(other, MOVER);
   const ended = Date.now() / 1000;
+  console.log(`mover: ${JSON.stringify(mover)}`);
   const writer = await page.evaluate(() => window.writer);
   const { diag, rest } = split(writer.stderr);
-  const backing = await page.evaluate(async () => ({
-    f: await window.opfs.read('root/rc/f'),
-    g: await window.opfs.read('root/rc/g'),
-    names: await window.opfs.list('root/rc').catch(() => null),
-    moves: await window.opfs.read('root/rc-moves'),
-  }));
-  const { moves, ...files } = backing;
-  const rows = rounds(moves);
-  const placed = (entry) => ({ ...entry, during: during(rows, entry.wall) });
   console.log(`writer: ${writer.stdout.trim()} ${rest.trim()}`);
-  console.log(`mover: ${JSON.stringify(mover)}`);
+  console.log(`writer diag: ${JSON.stringify(diag)}`);
+  const f = await backed(page, 'root/rc/f');
+  const g = await backed(page, 'root/rc/g');
+  const names = await listed(page, 'root/rc');
+  const moves = await backed(page, 'root/rc-moves');
+  const rows =
+    moves.value?.text === undefined ? undefined : await settled(() => rounds(moves.value.text));
+  const placed = (entry) =>
+    rows?.value
+      ? { i: entry.i, during: during(rows.value, entry.wall) }
+      : { i: entry.i, during: rows ?? { error: 'no moves file' } };
+  const chromeVersion = await settled(() => page.evaluate(() => navigator.userAgent));
+  const versions = {};
+  for (const name of ['wasix-python', 'wasm-coreutils', 'wasm-bash'])
+    versions[name] = await version(name);
+  const failures = diag.value?.first ?? [];
+  const shorts = diag.value?.short ?? [];
   console.log(
-    `diagnostics: ${JSON.stringify({
-      toolchain: await toolchain(page),
-      writer: {
-        status: writer.status,
-        ...diag,
-        first: diag?.first.map(placed),
-        short: diag?.short.map(placed),
-      },
-      mover: {
-        status: mover.status,
-        stderr: mover.stderr,
-        began,
-        ended,
-        moves: rows.length,
-      },
-      backing: files,
+    `observations: ${JSON.stringify({
+      mover: { status: mover.status, stderr: mover.stderr, began, ended },
+      moves: moves.value?.present === true ? { rounds: rows?.value?.length ?? rows } : moves,
+      first: failures.map(placed),
+      short: shorts.map(placed),
+      backing: { f, g, names },
+      toolchain: { chrome: chromeVersion, ...versions },
     })}`
   );
   assert.equal(mover.stdout, 'moved\n');
   assert.match(writer.stdout, /^\d+ \{\}\n$/, 'the writer saw errors');
   assert.deepEqual(
-    diag?.controls.map((c) => [c.op, c.fsync, c.wrote, typeof c.errno]),
+    diag.value?.controls.map((c) => [c.op, c.fsync, c.wrote, typeof c.errno]),
     [
       ['pwrite', false, null, 'number'],
       ['fsync', true, 1, 'number'],
