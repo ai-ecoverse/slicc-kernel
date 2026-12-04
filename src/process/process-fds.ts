@@ -754,7 +754,8 @@ function positioned(original: Positional, write: boolean, deps: PositionalDeps):
     const stream = deps.fs()?.getStream(Number(fd));
     if (stream && stream.flags & O_PATH) return EBADF;
     const memory = deps.memory();
-    const kfd = stream?.sliccKernelFile ? stream.sliccKernelFd : undefined;
+    const kfd =
+      stream?.sliccKernelFile || stream?.sliccKernelData ? stream.sliccKernelFd : undefined;
     if (kfd === undefined || !memory || !(write ? deps.sys.pwrite : deps.sys.pread)) {
       return original(fd, iov, iovcnt, ...rest);
     }
