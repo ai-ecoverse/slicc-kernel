@@ -47,8 +47,8 @@ test("a tab whose alive lock is registered late is not dropped by another tab's 
   const boot = kernelIn(joiner, {
     worker: '/rename/pause-worker.js?id=j&lockDelay=6000&freeze=:watch',
   });
-  await sleep(1500);
-  const early = await shared(page);
+  let early = 0;
+  for (let i = 0; i < 160 && (early = await shared(page)) !== 1; i++) await sleep(25);
   assert.deepEqual(await sh(page, `exec 3< ${dir}/w; exec 3<&-; echo opened`), ok('opened\n'));
   await sleep(1000);
   const pruned = await shared(page);
