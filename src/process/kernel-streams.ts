@@ -385,6 +385,11 @@ function openMode(flags: number | string): number {
   );
 }
 
+const UNOPENABLE: ReadonlyMap<number, string> = new Map([
+  [0o140000, 'ENXIO'],
+  [0o120000, 'ELOOP'],
+]);
+
 export class KernelStreams {
   private readonly refs = new Map<number, number>();
 
@@ -876,8 +881,8 @@ export class KernelStreams {
   reopenFile(stream: ProcessStream, flags: number | string): ProcessStream | undefined {
     const kfd = stream.sliccKernelFd;
     const mode = openMode(flags);
-    if ((stream.node.mode & 0o170000) === 0o140000 && !(mode & PATH_ONLY))
-      throw new this.Fs.ErrnoError(wasiErrno('ENXIO'));
+    const refused = mode & PATH_ONLY ? undefined : UNOPENABLE.get(stream.node.mode & 0o170000);
+    if (refused) throw new this.Fs.ErrnoError(wasiErrno(refused));
     if (kfd === undefined || stream.sliccKernelData) return undefined;
     const name = stream.sliccKernelFile ? this.call(() => this.sys.fileName?.(kfd)) : undefined;
     const detached = name?.orphan || name?.kept;
