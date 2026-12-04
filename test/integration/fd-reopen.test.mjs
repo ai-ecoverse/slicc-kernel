@@ -478,7 +478,84 @@ for (const [name, options] of [
     ]);
     assert.equal(run.status, 0);
   });
+
+  test(`a write-mode reopen of a directory through /proc/self/fd or /dev/fd in ${name} mode is EISDIR and installs nothing (#2495)`, {
+    timeout: 60000,
+    skip: !!options.blocking && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce', ...options });
+    t.after(() => kernel.terminate());
+    await installReopen(kernel);
+    await kernel.users.add({ name: 'cone' });
+    const run = await kernel.run(['fdreopen', 'directory'], { user: 'cone', cwd: '/home/cone' });
+    assert.equal(run.stderr, '');
+    assert.deepEqual(run.stdout.trimEnd().split('\n'), [
+      'directory write refused',
+      'precedence kept',
+      'controls ok',
+      'source intact',
+      'capacity intact',
+      'namespace intact',
+    ]);
+    assert.equal(run.status, 0);
+    assert.equal((await kernel.readFile('/home/cone/dd/keep')).length, 0);
+    await assert.rejects(kernel.readFile('/home/cone/dd'), { code: 'EISDIR' });
+  });
 }
+
+const directoryAlias = `import errno, fcntl, os
+os.mkdir('dd', 0o700)
+os.close(os.open('dd/keep', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+f = os.open('plain', os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+d = os.open('dd', os.O_RDONLY | os.O_DIRECTORY)
+before, fl, inherit = os.fstat(d), fcntl.fcntl(d, fcntl.F_GETFL), os.get_inheritable(d)
+spare = os.dup(d)
+os.close(spare)
+names = sorted(os.listdir('.'))
+def refused(path, mode, code):
+    try: os.close(os.open(path, mode))
+    except OSError as e: assert e.errno == code, (path, mode, errno.errorcode[e.errno])
+    else: raise AssertionError(('opened', path, mode))
+def spelled(fd): return ['/proc/self/fd/%d' % fd, '/dev/fd/%d' % fd]
+for mode in (os.O_WRONLY, os.O_RDWR, os.O_RDWR | os.O_CREAT, os.O_WRONLY | os.O_TRUNC, os.O_RDONLY | os.O_TRUNC, os.O_WRONLY | os.O_APPEND, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC):
+    for path in ['dd', *spelled(d)]: refused(path, mode, errno.EISDIR)
+for path in spelled(d):
+    refused(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, errno.EEXIST)
+    refused(path, os.O_RDWR | os.O_NOFOLLOW, errno.ELOOP)
+for path in spelled(spare):
+    for mode in (os.O_RDONLY, os.O_RDWR, os.O_WRONLY | os.O_TRUNC): refused(path, mode, errno.ENOENT)
+for path in spelled(d):
+    for mode in (os.O_RDONLY, os.O_RDONLY | os.O_DIRECTORY):
+        r = os.open(path, mode)
+        assert os.path.samestat(os.fstat(r), before)
+        os.close(os.open('keep', os.O_RDONLY, dir_fd=r))
+        os.close(r)
+for path in spelled(f):
+    for mode in (os.O_RDONLY, os.O_WRONLY, os.O_RDWR):
+        w = os.open(path, mode)
+        assert os.path.samestat(os.fstat(w), os.fstat(f))
+        os.close(w)
+assert fcntl.fcntl(d, fcntl.F_GETFL) == fl and os.get_inheritable(d) == inherit
+assert os.path.samestat(os.fstat(d), before)
+os.close(os.open('keep', os.O_RDONLY, dir_fd=d))
+for i in range(1100): refused(spelled(d)[i % 2], os.O_RDWR, errno.EISDIR)
+assert os.dup(d) == spare
+assert sorted(os.listdir('.')) == names and os.listdir('dd') == ['keep']
+print('ok')`;
+
+test('a WASI write-mode reopen of a directory through its alias is EISDIR and installs nothing (#2495)', {
+  timeout: 60000,
+}, async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasix-python');
+  await kernel.users.add({ name: 'cone' });
+  const run = await kernel.run(['python3', '-c', directoryAlias], {
+    user: 'cone',
+    cwd: '/home/cone',
+  });
+  assert.deepEqual(run, { status: 0, stdout: 'ok\n', stderr: '' });
+});
 
 for (const emscripten of ['kernel', 'glue']) {
   test(`Emscripten ${emscripten} reopens pipes and terminals but not sockets`, {
