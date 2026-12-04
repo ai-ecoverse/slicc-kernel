@@ -38,9 +38,12 @@
    Exact: once B has closed, the file is x0, y0, x1, y1, ... in the order they were written.
 
    Bounds: N turns each. The records are the same length, so a write at an old end replaces
-   exactly one record, as y35 replaced x35 in #2533. RemoteWatch covers how a hold is announced,
-   heard and dropped; here A holds the file throughout. A tab that closes ends the turns, and
-   after that no record is written that could be lost, so closing is left out.
+   exactly one record, which would give the stream #2533's final read returned (y35 where x35
+   was). RemoteWatch covers how a hold is announced, heard and dropped; here A holds the file
+   throughout, as the appender of #2533's test holds its descriptor until after its last record.
+   A hold A drops right after an append, before B's next end, is not modelled: with the append's
+   notice lost, B can then take its end from the short-lived read and overwrite the append
+   (#2542). A tab that closes ends the turns, so closing the tab is left out.
 
    Code (compared with this model; `npm run models -- --stamp HeldEnd` after comparing again):
      src/fs/opfs.ts OpfsFs.append e3158696

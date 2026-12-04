@@ -186,15 +186,27 @@ for (const [route, open] of Object.entries(routes)) {
   }
 }
 
-test('a file no other tab holds keeps answering a stat from the read the kernel just made, and a held one reads OPFS again (#2533)', {
+const again = async (writer, path) => {
+  await writer.stat(path);
+  const before = writer.opfsCalls();
+  await writer.stat(path);
+  return writer.opfsCalls() - before;
+};
+
+test('a file no other tab holds answers a second stat from the read the kernel just made, with no OPFS call (#2533)', {
   timeout: 30_000,
 }, async (t) => {
   const { writer } = await tabs(t);
-  const again = async (path) => {
-    await writer.stat(path);
-    const before = writer.opfsCalls();
-    await writer.stat(path);
-    return writer.opfsCalls() - before;
-  };
-  assert.deepEqual([await again(ELSEWHERE), await again(LOG)], [0, 1]);
+  assert.equal(await again(writer, ELSEWHERE), 0);
+});
+
+test('a file another tab holds answers each stat from OPFS, one call more (#2533)', {
+  timeout: 30_000,
+}, async (t) => {
+  const { writer } = await tabs(t);
+  assert.equal(
+    await again(writer, LOG),
+    1,
+    'the second stat of the held file was answered from the earlier read'
+  );
 });
