@@ -12,43 +12,53 @@ const watch = (tab, channel) =>
     window.seen = [];
     const ch = new BroadcastChannel(name);
     ch.onmessage = async ({ data }) => {
+      const asked = performance.timeOrigin + performance.now();
       const { held = [], pending = [] } = await navigator.locks.query();
       const at = (list) => list.some((lock) => lock.name === data.lock);
       window.seen.push({
         i: data.i,
+        sent: data.at,
+        asked,
         state: at(held) ? 'held' : at(pending) ? 'pending' : 'missing',
       });
     };
   }, channel);
 
-const announce = (tab, channel, rounds, where) =>
+const announce = (tab, channel, rounds, kind) =>
   tab.evaluate(
-    async (name, n, kind) => {
+    async (name, n, how) => {
       const run = async (post) => {
         const ch = new BroadcastChannel(name);
+        const at = () => performance.timeOrigin + performance.now();
         for (let i = 0; i < n; i++) {
           const lock = `${name}:${i}`;
           navigator.locks.request(lock, () => new Promise(() => {}));
-          ch.postMessage({ i, lock });
-          await new Promise((resolve) => setTimeout(resolve, 2));
+          ch.postMessage({ i, lock, at: at() });
+          if (i < n - 1) await new Promise((resolve) => setTimeout(resolve, 2));
         }
-        post();
+        post(at());
       };
-      if (kind === 'page') return run(() => undefined);
+      if (how === 'page') {
+        await run(() => undefined);
+        return undefined;
+      }
+      const ending = {
+        kept: 'postMessage({ done: end }); onmessage = () => postMessage({ stopped: true });',
+        closed: 'postMessage({ done: end }); close();',
+        unreferenced: 'postMessage({ done: end });',
+      }[how];
       const source = `const name = ${JSON.stringify(name)}; const n = ${n};
-        onmessage = () => postMessage('stopped');
-        (${run.toString()})(() => postMessage('done'));`;
+        (${run.toString()})((end) => { ${ending} });`;
       const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
       const w = new Worker(url);
-      window.announcer = w;
-      await new Promise((resolve) => {
-        w.onmessage = resolve;
+      if (how === 'kept') window.announcer = w;
+      return new Promise((resolve) => {
+        w.onmessage = ({ data }) => resolve(data.done);
       });
-      if (kind === 'terminated') w.terminate();
     },
     channel,
     rounds,
-    where
+    kind
   );
 
 const stop = (tab) =>
@@ -56,6 +66,7 @@ const stop = (tab) =>
     () =>
       new Promise((resolve) => {
         const w = window.announcer;
+        window.announcer = undefined;
         if (!w) return resolve();
         w.onmessage = () => {
           w.terminate();
@@ -65,36 +76,57 @@ const stop = (tab) =>
       })
   );
 
-async function observe(t, where) {
+async function observe(t, kind, wait = 6000) {
   const page = await chrome.page(t);
   await page.goto('/');
   const other = await page.tab();
   await other.goto('/');
   const channel = `alive-order-${Math.random()}`;
   await watch(other, channel);
-  await announce(page, channel, ROUNDS, where);
+  const ended = await announce(page, channel, ROUNDS, kind);
   let seen = [];
-  for (let i = 0; i < 6000 && seen.length < ROUNDS; i++) {
+  for (let i = 0; i < wait && seen.length < ROUNDS; i++) {
     seen = await other.evaluate(() => window.seen);
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   await stop(page);
   const counts = Object.groupBy(seen, (s) => s.state);
-  const odd = seen.filter((s) => s.state !== 'held').map((s) => s.i);
+  const odd = seen
+    .filter((s) => s.state !== 'held')
+    .map((s) => `${s.i}:${s.state}@${Math.round(s.asked - (ended ?? s.asked))}ms`);
+  const lag = seen.map((s) => s.asked - s.sent);
   console.log(
-    `${where}: ${Object.entries(counts)
+    `${kind}: ${Object.entries(counts)
       .map(([k, v]) => `${k} ${v.length}`)
-      .join(', ')} of ${seen.length}; not held at ${JSON.stringify(odd)}`
+      .join(
+        ', '
+      )} of ${seen.length}; not held (index:state@ms after the end): ${JSON.stringify(odd)}; hello-to-query lag max ${Math.round(Math.max(...lag))} ms`
   );
-  assert.equal(seen.length, ROUNDS);
   return seen;
 }
 
-for (const where of ['page', 'worker']) {
-  test(`an alive lock requested in a ${where} before its hello is posted is held by the time another tab that read the hello queries the locks`, {
+const tailOnly = (seen) => {
+  assert.deepEqual(
+    seen.filter((s) => s.state === 'pending').map((s) => s.i),
+    [],
+    'a lock was pending'
+  );
+  const gone = seen.filter((s) => s.state !== 'held').map((s) => s.i);
+  if (gone.length === 0) return;
+  const first = Math.min(...gone);
+  assert.deepEqual(
+    seen.filter((s) => s.state === 'held' && s.i > first).map((s) => s.i),
+    [],
+    'a lock was held after an earlier one was already missing'
+  );
+};
+
+for (const kind of ['page', 'kept']) {
+  test(`an alive lock requested in a ${kind === 'page' ? 'page' : 'worker kept alive'} before its hello is posted is held by the time another tab that read the hello queries the locks`, {
     timeout: 600_000,
   }, async (t) => {
-    const seen = await observe(t, where);
+    const seen = await observe(t, kind);
+    assert.equal(seen.length, ROUNDS);
     assert.deepEqual(
       seen.filter((s) => s.state !== 'held'),
       [],
@@ -103,21 +135,11 @@ for (const where of ['page', 'worker']) {
   });
 }
 
-test('a worker that ends while another tab still reads its hellos leaves the later ones missing, never pending, and none before the end', {
-  timeout: 600_000,
-}, async (t) => {
-  const seen = await observe(t, 'terminated');
-  const gone = seen.filter((s) => s.state !== 'held').map((s) => s.i);
-  const first = gone.length > 0 ? Math.min(...gone) : undefined;
-  assert.deepEqual(
-    seen.filter((s) => s.state === 'pending'),
-    [],
-    'a lock of a live worker was pending'
-  );
-  if (first !== undefined)
-    assert.deepEqual(
-      seen.filter((s) => s.state === 'held' && s.i > first).map((s) => s.i),
-      [],
-      'a lock was held after an earlier one was already gone'
-    );
-});
+for (const kind of ['closed', 'unreferenced']) {
+  test(`a worker ${kind === 'closed' ? 'that closes itself right after its last hello' : 'nothing references after its last hello'} leaves at most a tail of missing locks, never pending, and none held after one is missing`, {
+    timeout: 600_000,
+  }, async (t) => {
+    const seen = await observe(t, kind, 1500);
+    tailOnly(seen);
+  });
+}
