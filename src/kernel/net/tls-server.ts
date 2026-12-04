@@ -170,6 +170,7 @@ function handshakeSignal(proc: SecureProcess, ms: number, accepted?: TlsDeadline
   const deadline = accepted ?? new TlsDeadline(ms);
   return {
     signal: AbortSignal.any([handshakeAbort(proc), deadline.signal]),
+    expiresAt: deadline.expiresAt,
     done: () => {
       if (!accepted) deadline.finish();
     },
@@ -311,7 +312,7 @@ export async function serveSecure(
   proc: SecureProcess & { fds: FdTable },
   socket: KernelSocket,
   req: ServeRequest
-): Promise<ServedSession | { select: ServerOffer }> {
+): Promise<ServedSession | { select: ServerOffer; expiresAt: number }> {
   const shared = req.listener?.serving as Server | undefined;
   if (req.listener && !shared) throw new KernelError('EINVAL', 'the listener has no tls');
   if (socket.tlsFrom && socket.tlsFrom !== shared)
@@ -350,7 +351,7 @@ export async function serveSecure(
   if (!('pause' in first)) return servedOf(first);
   selections.set(socket, { pause: first.pause, run, server });
   socket.pending = () => first.pause.fail(new KernelError('ECONNRESET'));
-  return { select: first.pause.offer };
+  return { select: first.pause.offer, expiresAt: limit.expiresAt };
 }
 
 const REFUSALS: ReadonlySet<number> = new Set([112, 120, 40, 49, 80]);
