@@ -19,6 +19,7 @@ import {
   type MetaUpdate,
 } from './meta.ts';
 import { noticeOf } from './notice.ts';
+import { crossesReplay, OrphanPass } from './orphan-pass.ts';
 import { chain, inherit, ownOf, ROOT_OWNER, sameOwner } from './owners.ts';
 import { PathMap } from './path-map.ts';
 import { PrivatePaths, PrivateRename } from './private-rename.ts';
@@ -3011,11 +3012,19 @@ export class OpfsFs implements KernelFs {
     }
   }
 
-  private async resolvedForms(at: string): Promise<string[]> {
+  private async resolvedForms(at: string, strict = false): Promise<string[]> {
     if (at === '/') return [];
-    const parent = await PLAIN.realpath.call(this, parentOf(at), true).catch(() => parentOf(at));
+    const fallback = (err: unknown, path: string) => {
+      if (strict && !missing(err)) throw err;
+      return path;
+    };
+    const parent = await PLAIN.realpath
+      .call(this, parentOf(at), true)
+      .catch((err: unknown) => fallback(err, parentOf(at)));
     const named = resolvePath(parent, baseOf(at));
-    const target = await PLAIN.realpath.call(this, at, true).catch(() => named);
+    const target = await PLAIN.realpath
+      .call(this, at, true)
+      .catch((err: unknown) => fallback(err, named));
     return [...new Set([named, target])].filter((form) => form !== at);
   }
 
@@ -3032,9 +3041,22 @@ export class OpfsFs implements KernelFs {
       await this.remote.peered();
       inside = view(this, { creationJoined: true });
     }
-    return inside.amongPeers()
-      ? inside.peerOp(name, args, inner)
+    return inside.amongPeers() || inside.orphanWork()
+      ? inside.peerOp(name, args, inner, true)
       : inside.alonePlain(name, inner, args);
+  }
+
+  private orphanPass?: OrphanPass;
+  private readonly replayMoves = new Set<DirRename>();
+
+  private orphanWork() {
+    return this.orphanPass !== undefined || this.replayMoves.size !== 0;
+  }
+
+  private creationBlocked(paths: string[]): Promise<void> | undefined {
+    for (const move of this.replayMoves)
+      if (paths.some((p) => crossesReplay(p, move))) return move.done;
+    return this.orphanPass?.blocked(paths);
   }
 
   amongPeers(): boolean {
@@ -3044,7 +3066,8 @@ export class OpfsFs implements KernelFs {
   async peerOp(
     name: string,
     args: unknown[],
-    inner: (...args: unknown[]) => Promise<unknown>
+    inner: (...args: unknown[]) => Promise<unknown>,
+    creation = false
   ): Promise<unknown> {
     if (name === 'append') await this.remote?.peered();
     const paths = (
@@ -3055,11 +3078,36 @@ export class OpfsFs implements KernelFs {
     const listing = LISTINGS.has(name);
     const removing = REMOVALS.has(name);
     const checked = [...paths];
-    while (this.amongPeers()) {
+    const unsettled = (wasPeered: boolean) =>
+      this.amongPeers() && (!wasPeered || checked.some((at) => this.peerAt(at, listing, removing)));
+    for (;;) {
       checked.length = 0;
-      for (const at of paths) checked.push(...(await this.peerSettled(at, listing, removing)));
-      if (!checked.some((at) => this.peerAt(at, listing, removing))) break;
+      const peered = this.amongPeers();
+      if (peered) {
+        for (const at of paths) checked.push(...(await this.peerSettled(at, listing, removing)));
+        if (unsettled(true)) continue;
+      } else checked.push(...paths);
+      if (!creation || !this.orphanWork()) break;
+      let wait = this.creationBlocked(checked);
+      if (wait === undefined) {
+        for (const at of paths) checked.push(...(await this.resolvedForms(at, true)));
+        wait = this.creationBlocked(checked);
+      }
+      if (wait !== undefined) await wait;
+      else if (!unsettled(peered)) break;
+      await this.remote?.peered();
     }
+    if (creation && !this.amongPeers()) return this.alonePlain(name, inner, args);
+    return this.inPeers(name, args, inner, checked, removing);
+  }
+
+  private async inPeers(
+    name: string,
+    args: unknown[],
+    inner: (...args: unknown[]) => Promise<unknown>,
+    checked: string[],
+    removing: boolean
+  ) {
     const busy: Inflight = { paths: checked, removing, release: () => undefined };
     const done = () => {
       this.inflight.delete(busy);
@@ -3614,11 +3662,24 @@ export class OpfsFs implements KernelFs {
   private replaying: Promise<unknown> = Promise.resolve();
 
   private orphans(): Promise<unknown> {
-    this.replaying = this.replaying.then(() => this.finishRenames(true)).catch(() => 0);
+    this.replaying = this.replaying.then(async () => {
+      const pass = new OrphanPass();
+      this.orphanPass = pass;
+      let failed: { error: unknown } | undefined;
+      try {
+        return await this.finishRenames(true, pass);
+      } catch (error) {
+        failed = { error };
+        return 0;
+      } finally {
+        this.orphanPass = undefined;
+        pass.end(failed);
+      }
+    });
     return this.replaying;
   }
 
-  private async finishRenames(orphaned = false): Promise<number> {
+  private async finishRenames(orphaned = false, pass?: OrphanPass): Promise<number> {
     const locks = this.locks;
     const held = new Set<string | undefined>();
     if (orphaned && locks) {
@@ -3652,7 +3713,10 @@ export class OpfsFs implements KernelFs {
           (a.rename as NonNullable<MetaEntry['rename']>).at -
           (b.rename as NonNullable<MetaEntry['rename']>).at
       );
-    for (const entry of intents) await this.replayWithLock(entry);
+    for (const entry of intents) {
+      if (entry.rename) pass?.dispatch(entry.rename);
+      await this.replayWithLock(entry);
+    }
     return intents.length;
   }
 
@@ -4066,6 +4130,7 @@ export class OpfsFs implements KernelFs {
     const { promise, resolve } = Promise.withResolvers<void>();
     const barrier = { from, to, done: promise };
     this.renamingDirs.add(barrier);
+    this.replayMoves.add(barrier);
     this.forget(from);
     this.forget(to);
     try {
@@ -4082,6 +4147,7 @@ export class OpfsFs implements KernelFs {
       }
       await this.resumeCopiedTree(entry.path, rename);
     } finally {
+      this.replayMoves.delete(barrier);
       this.renamingDirs.delete(barrier);
       resolve();
     }
