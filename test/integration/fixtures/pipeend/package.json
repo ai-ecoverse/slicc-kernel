@@ -1,0 +1,13 @@
+{
+  "name": "pipeend",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "pipeend": {
+        "glue": "bin/pipeend",
+        "wasm": "bin/pipeend.wasm"
+      }
+    }
+  }
+}

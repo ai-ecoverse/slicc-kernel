@@ -374,6 +374,7 @@ interface DirStreamOps {
 export interface ProcFs {
   root?: Pick<LiveFsNode, 'live' | 'mount'>;
   sliccPid?: number;
+  sliccCwdGone?(): boolean;
   lookupPath?(path: string, opts?: { follow?: boolean }): { node: object };
   createNode?(parent: object, name: string, mode: number, rdev: number): object;
   hashRemoveNode?(node: object): void;
@@ -445,10 +446,25 @@ function pidLinks(
       };
       return link;
     },
+    cwdLink: (parent: ProcNode): ProcNode => {
+      if (!info(self, true)?.cwd) throw error();
+      const link = fresh(parent, 'cwd', LINK_MODE);
+      link.node_ops.readlink = () => {
+        const cwd = info(self, true)?.cwd;
+        if (!cwd) throw error();
+        if ('denied' in cwd) throw error(EACCES);
+        return cwd.dead || fs.sliccCwdGone?.() ? `${cwd.path} (deleted)` : cwd.path;
+      };
+      link.sliccFollowLink = () => {
+        throw error();
+      };
+      return link;
+    },
     names: (target: number, own = false): string[] => {
       const of = info(target, own);
       return [
         ...(of?.exe === undefined && !of?.exeDenied ? [] : ['exe']),
+        ...(own && of?.cwd ? ['cwd'] : []),
         ...(of?.root ? ['root'] : []),
       ];
     },
@@ -648,6 +664,7 @@ export function useProcfs(
     lookup: (parent, name) => {
       if (name === 'exe') return links.exeLink(parent, pid, true);
       if (name === 'root') return links.rootLink(parent, pid, true);
+      if (name === 'cwd') return links.cwdLink(parent);
       if ((PID_FILES as readonly string[]).includes(name)) {
         return file(parent, name, pidContent(pid, name as PidFile, true));
       }

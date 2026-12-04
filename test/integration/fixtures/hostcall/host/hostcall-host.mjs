@@ -33,6 +33,14 @@ function* operation(ctx, request) {
       return { argv: ctx.argv, cwd: yield ctxCall(() => ctx.cwd()) };
     case 'exists':
       return yield ctxCall(() => ctx.fs.exists(request.path));
+    case 'link': {
+      const address = ctx.env.SLICC_LINK_URL;
+      if (!address) return null;
+      const port = Number(address.slice('tcp://127.0.0.1:'.length));
+      const fd = yield ctxCall(() => ctx.net.connect({ host: '127.0.0.1', port }));
+      yield ctxCall(() => ctx.syscall({ op: 'fd-write', fd, body: encoder.encode('hello') }));
+      return { address, received: yield* drain(ctx, fd) };
+    }
     case 'http': {
       const head = yield ctxCall(() =>
         ctx.syscall({

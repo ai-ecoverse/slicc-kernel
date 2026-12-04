@@ -404,6 +404,7 @@ function asFifo(stream: ProcessStream, streams: KernelStreams, identity: string)
     ino: fixed,
     size: 0,
   }));
+  streams.sharePipeIdentity([stream.fd]);
 }
 
 export function placeKernelStream(

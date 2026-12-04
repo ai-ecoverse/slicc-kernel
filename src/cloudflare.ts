@@ -39,6 +39,7 @@ export {
 } from './cdp/lease.ts';
 export type { CdpConnection, CdpHook, CdpRequest } from './cdp/types.ts';
 export { attachKernel, type KernelClient } from './client/attach.ts';
+export { connectLeaseBroker } from './cloudflare/broker-tls.ts';
 export {
   type ExecEvent,
   type KillSignalName,
@@ -82,6 +83,13 @@ export {
   type TlsEngineFactory,
   type TlsEngineModule,
 } from './cloudflare/tls.ts';
+export type {
+  FacadeConnection,
+  FacadeHook,
+  FacadeInfo,
+  FacadeSpec,
+  FacadeSpecs,
+} from './facade/types.ts';
 export type { FilesystemHandlers, OpenFlags, ServedFilesystem } from './mount/driver.ts';
 export { fsError } from './mount/driver.ts';
 export { type InProcessDriver, inProcessMount } from './mount/in-process.ts';
@@ -268,6 +276,7 @@ export async function createCloudflareKernel(
     createWorker: () => trackedWorker(processes, live, terminated),
     ...(options.modules ? { modules: options.modules } : {}),
     ...(options.commands ? { commands: options.commands } : {}),
+    ...(options.facades ? { facades: options.facades } : {}),
     ...(options.env ? { env: options.env } : {}),
     ...(transport ? { transport } : {}),
     ...(options.network?.uplink ? { uplink: options.network.uplink } : {}),

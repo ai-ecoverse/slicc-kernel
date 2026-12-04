@@ -272,13 +272,24 @@ static int up(int fd) {
   return ok && chdir("..") == 0 && access("marker", F_OK) == 0;
 }
 
-static int unmoved(int fd) {
+static int devnamed(int fd, const char *tail) {
   char link[32], buf[256];
-  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  snprintf(link, sizeof link, "/dev/fd/%d", fd);
   ssize_t n = readlink(link, buf, sizeof buf - 1);
   if (n < 0) return 0;
   buf[n] = 0;
-  return strstr(buf, "/gg") != NULL && strstr(buf, "/gg-new") == NULL;
+  size_t t = strlen(tail);
+  return (size_t)n > t && buf[n - t - 1] == '/' && !strcmp(buf + n - t, tail);
+}
+
+static int displayed(int fd) {
+  struct stat st;
+  char link[32];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  errno = 0;
+  int shown = lstat("gg (deleted)", &st) == -1 && errno == ENOENT;
+  return shown && chmod(link, 0750) == 0 && fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0750 &&
+         lstat("gg (deleted)", &st) == -1 && errno == ENOENT;
 }
 
 static void removed(void) {
@@ -289,7 +300,7 @@ static void removed(void) {
   int d = open("gg", O_RDONLY | O_DIRECTORY);
   row("source", d >= 0 && fstat(d, &sd) == 0);
   row("remove", unlink("gg/inside") == 0 && rmdir("gg") == 0);
-  row("source removed", gone(d, &sd));
+  row("source removed", gone(d, &sd) && named(d, "gg (deleted)") && devnamed(d, "gg (deleted)"));
   row("replacement", make("gg", "other\n"));
   int p = reopen(d, O_PATH);
   row("reopen", p >= 0 && p != d && gone(p, &sd));
@@ -302,7 +313,10 @@ static void removed(void) {
   row("empty path", departed(p, &sd));
   row("no lookup", unfound(p, "inside") && unfound(q, "inside"));
   row("no create", unmade(p, "new") && unmade(r, "new"));
-  row("replacement moved", rename("gg", "gg-new") == 0 && unmoved(p) && unmoved(q) && unmoved(r));
+  row("replacement moved", rename("gg", "gg-new") == 0 && named(p, "gg (deleted)") &&
+                               named(q, "gg (deleted)") && named(r, "gg (deleted)") &&
+                               devnamed(p, "gg (deleted)"));
+  row("display only", displayed(p));
   int s = reopen(p, O_PATH);
   row("reopen after", s >= 0 && gone(s, &sd));
   int t = dup(p);
@@ -366,6 +380,82 @@ static void removed_full(void) {
   close(again);
 }
 
+static const char *got(int ok, int r) {
+  return ok ? "ok" : r < 0 ? ename(errno) : "other";
+}
+
+static void calls(const char *label, int fd, const struct stat *want) {
+  struct stat st;
+  char name[32], c;
+  int r;
+  snprintf(name, sizeof name, "/proc/self/fd/%d", fd);
+  errno = 0;
+  r = fstat(fd, &st);
+  printf("%s fstat %s\n", label, got(r == 0 && st.st_ino == want->st_ino, r));
+  errno = 0;
+  r = fstatat(fd, "", &st, AT_EMPTY_PATH);
+  printf("%s empty %s\n", label, got(r == 0 && st.st_ino == want->st_ino, r));
+  errno = 0;
+  r = stat(name, &st);
+  printf("%s alias %s\n", label, got(r == 0 && st.st_ino == want->st_ino, r));
+  errno = 0;
+  r = fstatat(fd, "null", &st, 0);
+  printf("%s fstatat %s\n", label, got(r == 0 && S_ISCHR(st.st_mode), r));
+  errno = 0;
+  r = openat(fd, "null", O_RDONLY);
+  printf("%s openat %s\n", label, got(r >= 0 && read(r, &c, 1) == 0, r));
+  if (r >= 0) close(r);
+  errno = 0;
+  r = faccessat(fd, "null", R_OK, 0);
+  printf("%s faccessat %s\n", label, got(r == 0, r));
+  r = fcntl(fd, F_GETFL);
+  printf("%s getfl %s\n", label, r < 0 ? ename(errno) : r & O_PATH ? "path" : "data");
+  errno = 0;
+  r = read(fd, &c, 1);
+  printf("%s read %s\n", label, got(0, r));
+  errno = 0;
+  r = fchmod(fd, 0755);
+  printf("%s fchmod %s\n", label, got(0, r));
+}
+
+static void unrelated(const struct stat *want) {
+  struct stat st;
+  int fresh = open("/dev", O_RDONLY | O_DIRECTORY);
+  int path = reopen(fresh, O_PATH);
+  row("unrelated", stat("/dev/null", &st) == 0 && S_ISCHR(st.st_mode) && fresh >= 0 &&
+                       fstat(fresh, &st) == 0 && st.st_ino == want->st_ino && path >= 0 &&
+                       fstat(path, &st) == 0 && st.st_ino == want->st_ino);
+  close(path);
+  close(fresh);
+}
+
+static void synthetic(void) {
+  struct stat sd;
+  int base = open("/dev/null", O_RDONLY);
+  close(base);
+  int d = open("/dev", O_RDONLY | O_DIRECTORY);
+  row("source", d >= 0 && fstat(d, &sd) == 0);
+  int p = reopen(d, O_PATH);
+  int t = dup(p);
+  row("reopen", p >= 0 && t >= 0);
+  calls("valid", t, &sd);
+  row("close dup", close(t) == 0);
+  row("close source", close(d) == 0);
+  t = dup(p);
+  row("cycle", t == d);
+  calls("cycle", t, &sd);
+  unrelated(&sd);
+  row("close cycle", close(t) == 0);
+  row("dup2", dup2(p, d) == d);
+  calls("dup2", d, &sd);
+  unrelated(&sd);
+  row("close", close(d) == 0 && close(p) == 0);
+  row("released", closed(d) && closed(p));
+  int again = open("/dev/null", O_RDONLY);
+  row("fd reuse", again == base);
+  close(again);
+}
+
 int main(int argc, char **argv) {
   if (argc != 3) return 2;
   char *home = mkdtemp(argv[2]);
@@ -374,6 +464,7 @@ int main(int argc, char **argv) {
   else if (!strcmp(argv[1], "rights")) rights();
   else if (!strcmp(argv[1], "binding")) binding();
   else if (!strcmp(argv[1], "full")) full();
+  else if (!strcmp(argv[1], "synthetic")) synthetic();
   else if (!strcmp(argv[1], "removed")) removed();
   else if (!strcmp(argv[1], "removed-rights")) removed_rights();
   else if (!strcmp(argv[1], "removed-full")) removed_full();

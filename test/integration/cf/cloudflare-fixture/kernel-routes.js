@@ -117,6 +117,20 @@ function fakeBrowser(modeOf) {
   };
 }
 
+function stampedLink(stamp, { name }) {
+  return {
+    onmessage: null,
+    onclose: null,
+    send(bytes) {
+      const prefix = new TextEncoder().encode(name + ':' + stamp.users + ':' + stamp.uid + ':');
+      this.onmessage(prefix);
+      this.onmessage(bytes);
+      this.onclose();
+    },
+    close() {},
+  };
+}
+
 const EMBEDDER_MODES = { refuse: 'reject', gone: 'close' };
 
 export class KernelRoutes {
@@ -178,6 +192,7 @@ export class KernelRoutes {
     cdp,
     clock = true,
     leaseFixture = false,
+    linkFixture = false,
   }) {
     this.kernel?.terminate();
     this.leaseClient = undefined;
@@ -186,11 +201,13 @@ export class KernelRoutes {
     const started = Date.now();
     const storage = this.ctx.storage;
     const self = () => this.env.PLUMBING.get(this.ctx.id);
+    const facades = linkFixture ? { facades: { link: { port: 7400, hook: stampedLink } } } : {};
     this.kernel = await createCloudflareKernel(
       lease
-        ? { loader: this.env.LOADER, cdpLease: { tag, adapter: lease.adapter } }
+        ? { loader: this.env.LOADER, cdpLease: { tag, adapter: lease.adapter }, ...facades }
         : {
             loader: this.env.LOADER,
+            ...facades,
             ...(clock
               ? {
                   clock: () =>
