@@ -272,13 +272,24 @@ static int up(int fd) {
   return ok && chdir("..") == 0 && access("marker", F_OK) == 0;
 }
 
-static int unmoved(int fd) {
+static int devnamed(int fd, const char *tail) {
   char link[32], buf[256];
-  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  snprintf(link, sizeof link, "/dev/fd/%d", fd);
   ssize_t n = readlink(link, buf, sizeof buf - 1);
   if (n < 0) return 0;
   buf[n] = 0;
-  return strstr(buf, "/gg") != NULL && strstr(buf, "/gg-new") == NULL;
+  size_t t = strlen(tail);
+  return (size_t)n > t && buf[n - t - 1] == '/' && !strcmp(buf + n - t, tail);
+}
+
+static int displayed(int fd) {
+  struct stat st;
+  char link[32];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  errno = 0;
+  int shown = lstat("gg (deleted)", &st) == -1 && errno == ENOENT;
+  return shown && chmod(link, 0750) == 0 && fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0750 &&
+         lstat("gg (deleted)", &st) == -1 && errno == ENOENT;
 }
 
 static void removed(void) {
@@ -289,7 +300,7 @@ static void removed(void) {
   int d = open("gg", O_RDONLY | O_DIRECTORY);
   row("source", d >= 0 && fstat(d, &sd) == 0);
   row("remove", unlink("gg/inside") == 0 && rmdir("gg") == 0);
-  row("source removed", gone(d, &sd));
+  row("source removed", gone(d, &sd) && named(d, "gg (deleted)") && devnamed(d, "gg (deleted)"));
   row("replacement", make("gg", "other\n"));
   int p = reopen(d, O_PATH);
   row("reopen", p >= 0 && p != d && gone(p, &sd));
@@ -302,7 +313,10 @@ static void removed(void) {
   row("empty path", departed(p, &sd));
   row("no lookup", unfound(p, "inside") && unfound(q, "inside"));
   row("no create", unmade(p, "new") && unmade(r, "new"));
-  row("replacement moved", rename("gg", "gg-new") == 0 && unmoved(p) && unmoved(q) && unmoved(r));
+  row("replacement moved", rename("gg", "gg-new") == 0 && named(p, "gg (deleted)") &&
+                               named(q, "gg (deleted)") && named(r, "gg (deleted)") &&
+                               devnamed(p, "gg (deleted)"));
+  row("display only", displayed(p));
   int s = reopen(p, O_PATH);
   row("reopen after", s >= 0 && gone(s, &sd));
   int t = dup(p);

@@ -1070,7 +1070,8 @@ function readlink(ctx: EmContext, path: string): string {
   const alias = fdAlias(ctx, path);
   if (alias !== undefined) {
     if (/^\/dev\/(stdin|stdout|stderr)$/.test(path)) return `/proc/self/fd/${alias}`;
-    return fdTarget(ctx, alias);
+    const e = ctx.host.fds.get(alias);
+    return e.type === 'dir' && e.detached ? `${e.path} (deleted)` : fdTarget(ctx, alias);
   }
   return ctx.host.o.fs.readlink(path);
 }
