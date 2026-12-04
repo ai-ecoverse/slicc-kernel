@@ -110,6 +110,8 @@ export class LockService implements KernelLocks {
   private readonly serving = new Map<string, number>();
   private settled = Promise.resolve();
   private pruner: ReturnType<typeof setInterval> | undefined;
+  private readonly seenAt = new Map<string, number>();
+  private queries = 0;
   readonly flocks: KernelLocks['flocks'];
 
   constructor(options: LockServiceOptions) {
@@ -317,13 +319,21 @@ export class LockService implements KernelLocks {
   }
 
   private watchRemotes(): void {
+    void this.prune();
     if (this.pruner || (this.ownerOf.size === 0 && this.tokens.size === 0)) return;
     this.pruner = setInterval(() => void this.prune(), PRUNE_MS);
     (this.pruner as { unref?: () => void }).unref?.();
   }
 
   async prune(): Promise<void> {
+    const asked = ++this.queries;
     const held = new Set(((await this.locks.query()).held ?? []).map((l) => l.name));
+    const alive = this.aliveOf('');
+    for (const name of held) {
+      if (typeof name !== 'string' || !name.startsWith(alive)) continue;
+      const kernel = name.slice(alive.length);
+      this.seenAt.set(kernel, Math.max(this.seenAt.get(kernel) ?? 0, asked));
+    }
     for (const [id, { kernel, owner }] of [...this.ownerOf]) {
       if (held.has(this.aliveOf(kernel))) continue;
       this.table.release(id);
@@ -335,6 +345,19 @@ export class LockService implements KernelLocks {
       this.table.flocks.drop(token);
       this.tokens.delete(name);
     }
+    for (const [id, wait] of [...this.waiting]) {
+      const kernel = id.slice(0, id.lastIndexOf(':'));
+      if ((this.seenAt.get(kernel) ?? asked) < asked && !held.has(this.aliveOf(kernel)))
+        wait.abort();
+    }
+    const used = new Set([
+      ...[...this.waiting.keys()].map((id) => id.slice(0, id.lastIndexOf(':'))),
+      ...[...this.ownerOf.values()].map(({ kernel }) => kernel),
+      ...[...this.tokens.keys()].map((name) => name.slice(0, name.lastIndexOf(':'))),
+    ]);
+    for (const [kernel, at] of [...this.seenAt])
+      if (at < asked && !held.has(this.aliveOf(kernel)) && !used.has(kernel))
+        this.seenAt.delete(kernel);
     if (this.pruner && this.ownerOf.size === 0 && this.tokens.size === 0) {
       clearInterval(this.pruner);
       this.pruner = undefined;
