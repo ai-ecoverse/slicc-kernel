@@ -1,0 +1,13 @@
+{
+  "name": "linkreopen",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "linkreopen": {
+        "glue": "bin/linkreopen",
+        "wasm": "bin/linkreopen.wasm"
+      }
+    }
+  }
+}
