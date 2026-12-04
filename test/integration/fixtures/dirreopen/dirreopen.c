@@ -366,6 +366,82 @@ static void removed_full(void) {
   close(again);
 }
 
+static const char *got(int ok, int r) {
+  return ok ? "ok" : r < 0 ? ename(errno) : "other";
+}
+
+static void calls(const char *label, int fd, const struct stat *want) {
+  struct stat st;
+  char name[32], c;
+  int r;
+  snprintf(name, sizeof name, "/proc/self/fd/%d", fd);
+  errno = 0;
+  r = fstat(fd, &st);
+  printf("%s fstat %s\n", label, got(r == 0 && st.st_ino == want->st_ino, r));
+  errno = 0;
+  r = fstatat(fd, "", &st, AT_EMPTY_PATH);
+  printf("%s empty %s\n", label, got(r == 0 && st.st_ino == want->st_ino, r));
+  errno = 0;
+  r = stat(name, &st);
+  printf("%s alias %s\n", label, got(r == 0 && st.st_ino == want->st_ino, r));
+  errno = 0;
+  r = fstatat(fd, "null", &st, 0);
+  printf("%s fstatat %s\n", label, got(r == 0 && S_ISCHR(st.st_mode), r));
+  errno = 0;
+  r = openat(fd, "null", O_RDONLY);
+  printf("%s openat %s\n", label, got(r >= 0 && read(r, &c, 1) == 0, r));
+  if (r >= 0) close(r);
+  errno = 0;
+  r = faccessat(fd, "null", R_OK, 0);
+  printf("%s faccessat %s\n", label, got(r == 0, r));
+  r = fcntl(fd, F_GETFL);
+  printf("%s getfl %s\n", label, r < 0 ? ename(errno) : r & O_PATH ? "path" : "data");
+  errno = 0;
+  r = read(fd, &c, 1);
+  printf("%s read %s\n", label, got(0, r));
+  errno = 0;
+  r = fchmod(fd, 0755);
+  printf("%s fchmod %s\n", label, got(0, r));
+}
+
+static void unrelated(const struct stat *want) {
+  struct stat st;
+  int fresh = open("/dev", O_RDONLY | O_DIRECTORY);
+  int path = reopen(fresh, O_PATH);
+  row("unrelated", stat("/dev/null", &st) == 0 && S_ISCHR(st.st_mode) && fresh >= 0 &&
+                       fstat(fresh, &st) == 0 && st.st_ino == want->st_ino && path >= 0 &&
+                       fstat(path, &st) == 0 && st.st_ino == want->st_ino);
+  close(path);
+  close(fresh);
+}
+
+static void synthetic(void) {
+  struct stat sd;
+  int base = open("/dev/null", O_RDONLY);
+  close(base);
+  int d = open("/dev", O_RDONLY | O_DIRECTORY);
+  row("source", d >= 0 && fstat(d, &sd) == 0);
+  int p = reopen(d, O_PATH);
+  int t = dup(p);
+  row("reopen", p >= 0 && t >= 0);
+  calls("valid", t, &sd);
+  row("close dup", close(t) == 0);
+  row("close source", close(d) == 0);
+  t = dup(p);
+  row("cycle", t == d);
+  calls("cycle", t, &sd);
+  unrelated(&sd);
+  row("close cycle", close(t) == 0);
+  row("dup2", dup2(p, d) == d);
+  calls("dup2", d, &sd);
+  unrelated(&sd);
+  row("close", close(d) == 0 && close(p) == 0);
+  row("released", closed(d) && closed(p));
+  int again = open("/dev/null", O_RDONLY);
+  row("fd reuse", again == base);
+  close(again);
+}
+
 int main(int argc, char **argv) {
   if (argc != 3) return 2;
   char *home = mkdtemp(argv[2]);
@@ -374,6 +450,7 @@ int main(int argc, char **argv) {
   else if (!strcmp(argv[1], "rights")) rights();
   else if (!strcmp(argv[1], "binding")) binding();
   else if (!strcmp(argv[1], "full")) full();
+  else if (!strcmp(argv[1], "synthetic")) synthetic();
   else if (!strcmp(argv[1], "removed")) removed();
   else if (!strcmp(argv[1], "removed-rights")) removed_rights();
   else if (!strcmp(argv[1], "removed-full")) removed_full();
