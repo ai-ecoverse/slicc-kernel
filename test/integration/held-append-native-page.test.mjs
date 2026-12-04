@@ -37,20 +37,32 @@ async function actor(page, name) {
   return call;
 }
 
+async function pair(t, run) {
+  const a = await chrome.page(t),
+    b = await a.tab(),
+    name = 'append-' + crypto.randomUUID();
+  const [writer, peer] = await Promise.all([actor(a, name), actor(b, name)]);
+  try {
+    assert.deepEqual(await Promise.all([writer('joined'), peer('joined')]), [true, true]);
+    await peer('seed');
+    const { fid, nativeFile, count } = await writer('open');
+    assert.ok(fid && nativeFile);
+    assert.equal(count, 1);
+    await run(writer, peer, fid, count);
+  } finally {
+    await Promise.all([a, b].map((p) => p.evaluate(() => window.stopHeld())));
+    await a.evaluate(async (name) => {
+      await (await navigator.storage.getDirectory()).removeEntry(name, { recursive: true });
+      indexedDB.deleteDatabase(name);
+    }, name);
+  }
+}
+
 for (const point of ['peered', 'peerSettled']) {
   test('native OPFS: held O_APPEND across ' + point + ', rename and old-name recreation (#2449)', {
     timeout: 90000,
   }, async (t) => {
-    const a = await chrome.page(t),
-      b = await a.tab(),
-      name = 'append-' + crypto.randomUUID();
-    const [writer, peer] = await Promise.all([actor(a, name), actor(b, name)]);
-    try {
-      assert.deepEqual(await Promise.all([writer('joined'), peer('joined')]), [true, true]);
-      await peer('seed');
-      const { fid, nativeFile, count } = await writer('open');
-      assert.ok(fid && nativeFile);
-      assert.equal(count, 1);
+    await pair(t, async (writer, peer, fid, count) => {
       assert.equal(await writer('pauseAppend', point), '/a/log');
       await peer('move');
       assert.equal(await writer('moved'), '/b/log');
@@ -86,12 +98,40 @@ for (const point of ['peered', 'peerSettled']) {
           after,
         })
       );
-    } finally {
-      await Promise.all([a, b].map((p) => p.evaluate(() => window.stopHeld())));
-      await a.evaluate(async (name) => {
-        await (await navigator.storage.getDirectory()).removeEntry(name, { recursive: true });
-        indexedDB.deleteDatabase(name);
-      }, name);
-    }
+    });
   });
+}
+
+for (const replacement of [false, true]) {
+  const scenario = replacement
+    ? 'foreign physical replacement, stale sidecar'
+    : 'unchanged committed destination';
+  test(
+    'native OPFS: descriptor append after copying a held child: ' + scenario,
+    { timeout: 90000 },
+    (t) =>
+      pair(t, async (writer, peer, fid) => {
+        assert.deepEqual(await peer('copiedMove'), [['b', 'log']]);
+        assert.equal(await writer('moved'), '/b/log');
+        assert.deepEqual(await peer('movedFile'), { fid, text: 'original+' });
+        if (replacement) {
+          const other = await peer('interruptedReplacement');
+          assert.ok(other && other !== fid);
+          await writer('forgetMoved');
+        }
+        const before = await writer('inspectHeld');
+        const copiedHandle = await peer('inspectCopy');
+        assert.deepEqual(before.raw, { fid, text: replacement ? 'foreign' : 'original+' });
+        const result = await writer('writeMoved');
+        const after = await peer('movedFile');
+        console.log(JSON.stringify({ scenario, before, copiedHandle, result, after }));
+        assert.deepEqual(
+          { result, after },
+          {
+            result: replacement ? { code: 'ESTALE' } : { count: 1 },
+            after: { fid, text: replacement ? 'foreign' : 'original+!' },
+          }
+        );
+      })
+  );
 }

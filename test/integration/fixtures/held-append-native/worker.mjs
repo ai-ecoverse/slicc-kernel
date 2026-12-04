@@ -4,7 +4,7 @@ import { VfsNodes, vfsFile } from '../../../../src/kernel/vfs-file.ts';
 
 const from = '/a/log',
   to = '/b/log';
-let root, fs, meta, nodes, fd, resume, written;
+let root, fs, meta, nodes, fd, resume, written, copiedFile;
 const moved = Promise.withResolvers();
 
 async function init(name) {
@@ -67,6 +67,68 @@ async function physical(path) {
   return { fid: (await meta.fresh([path]))[0]?.fid, text: await (await file.getFile()).text() };
 }
 
+async function copiedMove() {
+  const proto = FileSystemFileHandle.prototype,
+    create = proto.createWritable;
+  const closed = [];
+  proto.createWritable = async function (...args) {
+    const writable = await create.apply(this, args),
+      close = writable.close.bind(writable);
+    writable.close = async () => {
+      await close();
+      copiedFile = this;
+      closed.push(await root.resolve(this));
+    };
+    return writable;
+  };
+  const protos = [FileSystemDirectoryHandle.prototype, FileSystemFileHandle.prototype];
+  const original = protos.map((p) => Object.getOwnPropertyDescriptor(p, 'move'));
+  try {
+    for (const p of protos)
+      Object.defineProperty(p, 'move', { configurable: true, value: undefined });
+    await fs.rename('/a', '/b');
+    return closed;
+  } finally {
+    for (const [i, p] of protos.entries()) {
+      if (original[i]) Object.defineProperty(p, 'move', original[i]);
+      else delete p.move;
+    }
+    proto.createWritable = create;
+  }
+}
+
+async function interruptedReplacement() {
+  await fs.writeFile('/foreign', 'foreign');
+  const foreign = await fs.fileId('/foreign');
+  const commit = fs.meta.move;
+  let atCommit = false;
+  fs.meta.move = async (a, b, ...rest) => {
+    if (a !== '/foreign' || b !== to) return commit.call(fs.meta, a, b, ...rest);
+    atCommit = true;
+    throw Object.assign(Error('interrupted native metadata commit'), { code: 'EIO' });
+  };
+  try {
+    await fs.rename('/foreign', to);
+    throw Error('replacement unexpectedly returned');
+  } catch (e) {
+    if (!atCommit || e.code !== 'EIO') throw e;
+    return foreign;
+  } finally {
+    fs.meta.move = commit;
+  }
+}
+
+async function observeHandle(opened) {
+  const current = await (await root.getDirectoryHandle('b')).getFileHandle('log');
+  const observed = (p) => p.catch((e) => ({ error: e.name }));
+  return {
+    raw: await physical(to),
+    openedAt: await observed(root.resolve(opened)),
+    sameEntry: await observed(opened.isSameEntry(current)),
+    openedText: await observed(opened.getFile().then((file) => file.text())),
+  };
+}
+
 const ops = {
   init,
   async joined() {
@@ -95,6 +157,17 @@ const ops = {
     resume.resolve();
     return written;
   },
+  copiedMove,
+  interruptedReplacement,
+  inspectHeld: () => observeHandle(nodes.holding(to).heldFile),
+  inspectCopy: () => observeHandle(copiedFile),
+  forgetMoved: () => fs.refresh([to]),
+  writeMoved: () =>
+    fd.file.write(Uint8Array.of(33)).then(
+      (count) => ({ count }),
+      (e) => ({ code: e.code })
+    ),
+  movedFile: () => physical(to),
   pathAppend: () => fs.append(from, Uint8Array.of(80)),
   snapshot: () => Promise.all([physical(from), physical(to)]),
 };
