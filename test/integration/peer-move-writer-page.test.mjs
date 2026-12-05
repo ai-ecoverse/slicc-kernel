@@ -43,12 +43,12 @@ test("a program's writes through a descriptor follow another tab's plain moves o
     await new Promise((resolve) => setTimeout(resolve, 20));
   const mover = await sh(
     other,
-    'cd /root/rc && for i in $(seq 1 60); do mv f g; mv g f; done; : > stop; echo moved'
+    'cd /root/rc || exit; n=0 s=0; for i in $(seq 1 60); do mv f g && mv g f || { s=$?; break; }; n=$((n + 1)); done; : > stop || exit; echo "moved $n"; exit $((s ? s : n != 60))'
   );
   const writer = await page.evaluate(() => window.writer);
   console.log(`writer: ${writer.stdout.trim()} ${writer.stderr.trim()}`);
   console.log(`mover: ${JSON.stringify(mover)}`);
-  assert.equal(mover.stdout, 'moved\n');
+  assert.deepEqual(mover, { status: 0, stdout: 'moved 60\n', stderr: '' });
   assert.match(writer.stdout, /^\d+ \{\}\n$/, 'the writer saw errors');
 });
 
