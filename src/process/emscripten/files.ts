@@ -1,3 +1,4 @@
+import { detachedLinks } from '../../fs/detached-inode.ts';
 import { devCreation, devRemoval } from '../../fs/dev-removal.ts';
 import { longParent, overPath } from '../../fs/limits.ts';
 import { physicalPath } from '../../fs/physical-path.ts';
@@ -284,7 +285,8 @@ function kernelFdStat(ctx: EmContext, fd: number, kind: string, pathOnly = false
     )
       return kernelFdStat(ctx, fd, kind);
     const base = st.stat ?? { isDirectory: false, isFile: true, size: st.size };
-    return emStat(ctx, st.path, { ...base, ...st.times, ...(st.orphan && { nlink: 0 }) }, st.size);
+    const links = st.orphan && detachedLinks(st);
+    return emStat(ctx, st.path, { ...base, ...st.times, ...links }, st.size);
   }
   if (kind === 'tty' || kind === 'device' || kind === 'stream') {
     return emStat(ctx, fdTarget(ctx, fd), devSync(devKernel(ctx), devFdStat(fd)));
