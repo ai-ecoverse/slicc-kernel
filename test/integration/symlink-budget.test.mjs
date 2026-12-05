@@ -33,7 +33,7 @@ for (const n of [39, 40, 41]) {
 }
 
 for (const users of ['enforce', 'off']) {
-  test(`40 symlinks in one lookup resolve and 41 are ELOOP, in the WASI, JS and kernel walks (users: ${users})`, async (t) => {
+  test(`40 symlinks in one lookup resolve and 41 are ELOOP, in the WASI, JS, Emscripten glue and kernel walks (users: ${users})`, async (t) => {
     const kernel = await createNodeKernel({ users });
     t.after(() => kernel.terminate());
     for (const name of ['wasm-bash', 'wasm-coreutils', 'wasi-ripgrep']) {
@@ -60,7 +60,6 @@ for (const users of ['enforce', 'off']) {
         (e) => e.code
       );
       assert.deepEqual([path, api], [path, ok ? 'E' : 'ELOOP']);
-      if (n === 40) continue;
       const cat = await bash(`cat ${path}`);
       assert.deepEqual([path, cat.status, cat.stdout], [path, ok ? 0 : 1, ok ? 'E' : '']);
     }
