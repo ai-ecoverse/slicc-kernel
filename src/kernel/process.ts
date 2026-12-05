@@ -14,7 +14,13 @@ import {
   TTY_MODE,
   ttyOpenable,
 } from '../fs/dac.ts';
-import { type DetachedInode, reopenAccess } from '../fs/detached-inode.ts';
+import {
+  type DetachedInode,
+  type DetachedShown,
+  detachedLinks,
+  detachedShown,
+  reopenAccess,
+} from '../fs/detached-inode.ts';
 import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import { storedSize } from '../fs/limits.ts';
 import { chownAs } from '../fs/owners.ts';
@@ -173,6 +179,7 @@ export interface DetachedGroup {
   path: string;
   orphan: DetachedInode;
   contents: Uint8Array;
+  shown?: DetachedShown;
   descriptions: { flags: number; position: number; slots?: number[] }[];
 }
 
@@ -2661,7 +2668,7 @@ export class WasmProcess {
             isDirectory: false,
             size: vfs.size,
             mode: 0o100000 | (file.clockOwner.mode & 0o7777),
-            nlink: 0,
+            ...detachedLinks(vfs),
           },
         },
       };
@@ -2751,7 +2758,13 @@ export class WasmProcess {
       return slots;
     });
     this.fds.requireCapacity(needed);
-    const describe = detachedDescriptions(this.options.fs, req.path, req.orphan, req.contents);
+    const describe = detachedDescriptions(
+      this.options.fs,
+      req.path,
+      req.orphan,
+      req.contents,
+      detachedShown(req.shown)
+    );
     return req.descriptions.map(({ flags, position }, i) => {
       const open = describe(flags, position);
       const slots = targets[i]!;

@@ -1,4 +1,5 @@
 import { sticky, W_OK } from '../../fs/access.ts';
+import { detachedLinks } from '../../fs/detached-inode.ts';
 import { inDevTree } from '../../fs/dev-removal.ts';
 import { longParent } from '../../fs/limits.ts';
 import { physicalLeaf, physicalPath } from '../../fs/physical-path.ts';
@@ -2150,7 +2151,7 @@ export class WasiHost {
         isDirectory: false,
         isFile: true,
         size: vfs.size,
-        ...(vfs.orphan && { nlink: 0 }),
+        ...(vfs.orphan && detachedLinks(vfs)),
       });
     if (vfs?.path) return this.statOrphanable(vfs.path, vfs.size, vfs.orphan, vfs.orphan);
     if (kind === 'stream') {
