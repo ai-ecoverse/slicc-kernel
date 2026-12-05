@@ -409,6 +409,7 @@ function withPidFiles(names: string[], extra: string[]): string[] {
 function pidLinks(
   fresh: (parent: ProcNode, name: string, mode: number) => ProcNode,
   info: (target: number, own: boolean) => ProcessInfo | undefined,
+  peer: (target: number) => { of?: ProcessInfo; viewer?: ProcessInfo | undefined },
   error: (errno?: number) => Error,
   self: number,
   fs: ProcFs,
@@ -460,11 +461,26 @@ function pidLinks(
       };
       return link;
     },
+    peerCwdLink: (parent: ProcNode, target: number): ProcNode => {
+      if (!peer(target).of?.cwd) throw error();
+      const link = fresh(parent, 'cwd', LINK_MODE);
+      link.node_ops.readlink = () => {
+        const { of, viewer } = peer(target);
+        if (!of?.cwd) throw error();
+        const { cwd } = of;
+        if ('denied' in cwd || !viewer || !mayTrace(viewer, of)) throw error(EACCES);
+        return cwd.dead ? `${cwd.path} (deleted)` : cwd.path;
+      };
+      link.sliccFollowLink = () => {
+        throw error();
+      };
+      return link;
+    },
     names: (target: number, own = false): string[] => {
       const of = info(target, own);
       return [
         ...(of?.exe === undefined && !of?.exeDenied ? [] : ['exe']),
-        ...(own && of?.cwd ? ['cwd'] : []),
+        ...(of?.cwd ? ['cwd'] : []),
         ...(of?.root ? ['root'] : []),
       ];
     },
@@ -476,6 +492,14 @@ function pidSource(procList: () => ProcessListing, error: () => Error) {
     (own ? processes.find((p) => p.tid === target) : undefined) ??
     processes.find((p) => p.pid === target || p.tid === target);
   const infoOf = (target: number, own = false) => find(procList().processes, target, own);
+  const peerOf = (target: number, self: number) => {
+    const processes = procList().processes;
+    const rows = processes.filter((p) => p.pid === target || p.tid === target);
+    return {
+      ...(rows.length === 1 && { of: rows[0] }),
+      viewer: find(processes, self, true),
+    };
+  };
   const pidContent =
     (target: number, name: PidFile, own = false) =>
     () => {
@@ -484,7 +508,7 @@ function pidSource(procList: () => ProcessListing, error: () => Error) {
       if (!info) throw error();
       return pidFile(name, info, listing.boot);
     };
-  return { infoOf, pidContent };
+  return { infoOf, peerOf, pidContent };
 }
 
 export function useProcfs(
@@ -548,7 +572,7 @@ export function useProcfs(
     };
     return node;
   };
-  const { infoOf, pidContent } = pidSource(procList, error);
+  const { infoOf, peerOf, pidContent } = pidSource(procList, error);
   const sysDir = (parent: ProcNode, name: string, tree: ProcSysTree): ProcNode => {
     const dir = fresh(parent, name, DIR_MODE);
     dir.node_ops.lookup = (at, child) => {
@@ -561,7 +585,7 @@ export function useProcfs(
     dir.node_ops.readdir = () => ['.', '..', ...sysNames(tree, sys)];
     return dir;
   };
-  const links = pidLinks(fresh, infoOf, error, pid, Fs, walk);
+  const links = pidLinks(fresh, infoOf, (target) => peerOf(target, pid), error, pid, Fs, walk);
   const pidNames = (names: string[]) => withPidFiles(names, links.names(pid, true));
   const pidDir = (name: string, target: number): ProcNode => {
     const dir = fresh(proc, name, DIR_MODE);
@@ -569,6 +593,7 @@ export function useProcfs(
     dir.node_ops.lookup = (parent, child) => {
       if (child === 'exe') return links.exeLink(parent, target);
       if (child === 'root') return links.rootLink(parent, target);
+      if (child === 'cwd') return links.peerCwdLink(parent, target);
       if (!(PID_FILES as readonly string[]).includes(child)) throw error();
       return file(parent, child, pidContent(target, child as PidFile));
     };
