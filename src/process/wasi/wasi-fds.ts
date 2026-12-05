@@ -1082,6 +1082,7 @@ export class WasiFds {
   }
 
   routedCwd?: (path: string) => string | undefined;
+  ownCwd?: (path: string) => boolean;
   descendAlias?: (
     path: string,
     suffix: string,
@@ -1102,8 +1103,8 @@ export class WasiFds {
       : normalize(prefix);
     const target = this.routedCwd?.(parent) ?? this.fs.escape?.(parent);
     if (!target) return joined;
-    if (parent.endsWith('/root')) {
-      budget.hops += parent === '/proc/self/root' ? 2 : 1;
+    if (parent.endsWith('/root') || this.ownCwd?.(parent)) {
+      budget.hops += parent.startsWith('/proc/self/') ? 2 : 1;
       if (budget.hops > MAX_LINKS) throw new WasiError('ELOOP');
     } else if (!suffix.split('/').includes('..')) return target + '/' + suffix;
     return physicalFrom(

@@ -390,11 +390,11 @@ export class WasiHost {
     this.o = { ...o, kernel: { sys, call } };
     this.startCwd = o.cwd;
     this.fds = new WasiFds(this.o.kernel, o.fs);
+    const ownCwd = (p: string) => p === '/proc/self/cwd' || p === `/proc/${this.o.pid}/cwd`;
+    this.fds.ownCwd = ownCwd;
     this.fds.routedCwd = (p) => {
       const e = this.routedEntries?.get(AT_FDCWD);
-      return e?.type === 'dir' && (p === '/proc/self/cwd' || p === `/proc/${this.o.pid}/cwd`)
-        ? e.path
-        : undefined;
+      return e?.type === 'dir' && ownCwd(p) ? e.path : undefined;
     };
     this.fds.descendAlias = (path, suffix, kind, follow) =>
       this.descendAlias(path, suffix, kind, follow);
