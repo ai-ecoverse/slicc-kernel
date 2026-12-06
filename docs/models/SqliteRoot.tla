@@ -48,8 +48,9 @@
                  fdatasync (the durable hook)), and the flushes of updateDurably, moveIfVacant,
                  reserveDirectoryId, configure and of settle past maxBytes or maxEntries (a step
                  then a Point). SqlStore.flush clears the timer before the transaction; with
-                 FixSchedule a failed flush schedules its retry (SqlStore.retry, from 2 idleMs
-                 doubling up to RETRY_MAX_MS), without it, as before, nothing. A failed Point
+                 FixSchedule a failed flush schedules its retry (SqlStore.retry, from 2 idleMs,
+                 or 2 x 50 ms when idleMs is 0, doubling up to RETRY_MAX_MS), without it, as
+                 before, nothing. A failed Point
                  rejects its call, except a client reply: settled's postMessage throws, so
                  the reply is never posted. DirectFaults lets these fail.
      Restart     an unclean stop at any step and the next start: memory is gone, Files'
@@ -105,7 +106,7 @@
      src/cloudflare/sqlite-store.ts SqlStore.batch 4a55e9eb
      src/cloudflare/sqlite-store.ts SqlStore.settle 7eaf8b24
      src/cloudflare/sqlite-store.ts SqlStore.schedule 8ef31628
-     src/cloudflare/sqlite-store.ts SqlStore.retry debfb325
+     src/cloudflare/sqlite-store.ts SqlStore.retry 4cdf9eed
      src/cloudflare/sqlite-store.ts SqlStore.tick b8b33d90
      src/cloudflare/sqlite-store.ts SqlStore.flush 8bb0d653
      src/cloudflare/sqlite-store.ts SqlStore.atomically 66d1db0f
