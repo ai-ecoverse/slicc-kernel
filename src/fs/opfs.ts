@@ -523,6 +523,12 @@ async function positioned(handle: FileSystemFileHandle, op: (io: Positioned) => 
   if (extent.big()) extent.check((await handle.getFile()).size);
 }
 
+export interface CreatedFile {
+  readonly path: string;
+  readonly heldFile: FileSystemFileHandle;
+  readonly fid: string;
+}
+
 export interface WriteSession {
   write(at: number, bytes: Uint8Array): Promise<void>;
   truncate(size: number): Promise<void>;
@@ -934,7 +940,12 @@ export class OpfsFs implements KernelFs {
     return Object.keys(fields).length > 0 ? fields : undefined;
   }
 
-  private async stampNew(path: string, owner: NewOwner | undefined, directory: boolean) {
+  private async stampNew(
+    path: string,
+    owner: NewOwner | undefined,
+    directory: boolean,
+    wantId = false
+  ) {
     const owned = await this.newFields(path, owner, directory);
     if (owner?.socket && owner.fifo) throw new Error('a new node is a socket or a FIFO, not both');
     const kind = directory
@@ -946,7 +957,19 @@ export class OpfsFs implements KernelFs {
           : undefined;
     const unique = kind === 'fifo' ? { ino: inodeOf(`${path}\0${crypto.randomUUID()}`) } : {};
     const fields = kind ? { ...owned, ...unique, [kind]: true as const } : owned;
-    if (fields) await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
+    if (!fields && !wantId) return;
+    const proposed = wantId ? crypto.randomUUID() : undefined;
+    let fid: string | undefined;
+    await this.meta.update(path, (entry) => {
+      const next = { ...occupied(entry), path, ...fields };
+      if (proposed !== undefined) {
+        fid = entry?.vacated ? proposed : (entry?.fid ?? proposed);
+        next.fid = fid;
+      }
+      return next;
+    });
+    if (proposed !== undefined && proposed === fid) this.idWrites++;
+    return fid;
   }
 
   private guarded: readonly string[] = [];
@@ -1110,7 +1133,8 @@ export class OpfsFs implements KernelFs {
       const at = resolvePath((await this.locate(parentOf(path), true)).path, baseOf(path));
       this.refuse(at);
       const { uid = 0, gid = 0, mode } = change;
-      return this.stampNew(at, { uid, gid, ...(mode !== undefined ? { mode } : {}) }, false);
+      await this.stampNew(at, { uid, gid, ...(mode !== undefined ? { mode } : {}) }, false);
+      return;
     }
     const found = await this.locate(path, change.follow !== false);
     this.refuse(found.path);
@@ -2255,18 +2279,18 @@ export class OpfsFs implements KernelFs {
     return ino;
   }
 
-  private async creating(
+  private async creating<T>(
     dir: FileSystemDirectoryHandle,
     name: string,
     path: string,
     kind: Handle['kind'],
     exclusive: boolean,
     checked: boolean,
-    commit: (at: string, handle: Handle, ino?: number) => Promise<() => void>
-  ): Promise<void> {
+    commit: (at: string, handle: Handle, ino?: number) => Promise<() => T>
+  ): Promise<T> {
     const claimed = exclusive ? await this.claimNew(dir, name, kind, path, checked) : undefined;
     let at = path;
-    let publish: () => void;
+    let publish: () => T;
     try {
       if (claimed) at = await this.claimedLocation(dir, name, claimed, path);
       const ino = await this.prepareCreation(at, exclusive);
@@ -2362,7 +2386,7 @@ export class OpfsFs implements KernelFs {
     await this.createDirectory(parent.handle, baseOf(path), made, owner);
   }
 
-  private async createInParent(
+  private async createInParent<T>(
     path: string,
     ref: object | undefined,
     create: (
@@ -2370,8 +2394,8 @@ export class OpfsFs implements KernelFs {
       name: string,
       physical: string,
       checked: boolean
-    ) => Promise<void>
-  ): Promise<void> {
+    ) => Promise<T>
+  ): Promise<T> {
     if (normalizePath(path) === '/') throw fsError('EEXIST', path);
     const at = parentOf(path);
     const parent = ref
@@ -2382,7 +2406,7 @@ export class OpfsFs implements KernelFs {
     const dir = parent.handle;
     const name = baseOf(path);
     const physical = resolvePath(parent.path, name);
-    await this.locked(
+    return this.locked(
       physical,
       async () => {
         const checkedClaim = ref !== undefined && canClaimChild(dir);
@@ -2395,7 +2419,7 @@ export class OpfsFs implements KernelFs {
         }
         await this.checkCreation(dir, name, physical, path, checkedClaim);
         this.forget(physical);
-        await create(dir, name, physical, checkedClaim);
+        return create(dir, name, physical, checkedClaim);
       },
       dir
     );
@@ -2423,13 +2447,30 @@ export class OpfsFs implements KernelFs {
     );
   }
 
-  createExclusive(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
+  createExclusive(
+    path: string,
+    owner: NewOwner | undefined,
+    into: CheckedParent | undefined,
+    result: 'witness'
+  ): Promise<CreatedFile>;
+  createExclusive(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void>;
+  createExclusive(
+    path: string,
+    owner?: NewOwner,
+    into?: CheckedParent,
+    result?: 'witness'
+  ): Promise<void | CreatedFile> {
+    if (result && (owner?.fifo || owner?.socket)) return Promise.reject(fsError('EINVAL', path));
     return this.createInParent(path, into?.parent, (dir, name, physical, checked) =>
       this.creating(dir, name, physical, 'file', true, checked, async (made, handle, ino) => {
         const stamp = directoryStamp();
         void this.remember(made, handle, true);
-        await this.stampNew(made, owner, false);
-        return () => this.touchCreated(stamp, parentOf(made), made, ino);
+        const fid = await this.stampNew(made, owner, false, result === 'witness');
+        return () => {
+          this.touchCreated(stamp, parentOf(made), made, ino);
+          if (fid !== undefined)
+            return { path: made, heldFile: handle as FileSystemFileHandle, fid };
+        };
       })
     );
   }
