@@ -20,6 +20,8 @@ export class JsCallError extends Error {
 
   dev: string | undefined;
 
+  tree: true | undefined;
+
   constructor(code: string, what: string, detail?: string) {
     super(`${what}: ${code}`);
     this.name = 'JsCallError';
@@ -93,7 +95,7 @@ export function timesOf(atimeMs: unknown, mtimeMs: unknown): { atimeMs: number; 
 }
 
 export function callError(
-  result: { errno: string; message: string; dev?: string; detail?: string },
+  result: { errno: string; message: string; dev?: string; tree?: true; detail?: string },
   op: string
 ): JsCallError {
   const { errno, message } = result;
@@ -114,6 +116,7 @@ export function callError(
           : undefined
   );
   err.dev = result.dev;
+  if (result.tree) err.tree = true;
   return err;
 }
 
