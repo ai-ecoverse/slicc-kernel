@@ -4,7 +4,8 @@
    their staged and spilled chunks, the claims of exclusive creates), SqlStore in
    src/cloudflare/sqlite-store.ts (the dirty count, the timer, the flush and its transaction),
    SqliteMeta in src/cloudflare/sqlite-meta.ts (the metadata overlay, flushed in the same
-   transaction), and the durability points of createCloudflareKernel in src/cloudflare.ts.
+   transaction), and the durability points of createCloudflareKernel in src/cloudflare.ts, with
+   flushOf and settled in src/cloudflare/durable.ts.
 
    The Durable Object is one thread. Every method of the root runs synchronously from its call to
    its return (an async method with no await inside), so each is one step here, and steps
@@ -50,8 +51,10 @@
                  then a Point). SqlStore.flush clears the timer before the transaction; with
                  FixSchedule a failed flush schedules its retry (SqlStore.retry, from 2 idleMs
                  doubling up to RETRY_MAX_MS), without it, as before, nothing. A failed Point
-                 rejects its call, except a client reply: settled's postMessage throws, so
-                 the reply is never posted. DirectFaults lets these fail.
+                 rejects its call with EIO (createCloudflareKernel's flush). A client reply
+                 whose flush fails: with FixReply, settled posts an EIO error in place of a
+                 result (an error reply is posted as it is); without it, as before,
+                 postMessage throws and the reply is never posted. DirectFaults lets these fail.
      Restart     an unclean stop at any step and the next start: memory is gone, Files'
                  constructor deletes slicc_staged and takes nextNode past the largest node and
                  the retained identity
@@ -83,7 +86,7 @@
                   a restart (87068adf, 21abcc5d)
      Scheduled    a dirty overlay always has a timer pending, so it is flushed within maxMs while
                   storage works, and retried with backoff while it fails
-     Answered     a client reply is always posted
+     Answered     a client reply is always posted, never a result whose flush failed
    A writable's close lands all its bytes or leaves the file's old contents, and a failed close
    never lands half: MemWhole and DurWhole after every step, with landSpilled's flush failing.
 
@@ -95,9 +98,8 @@
    assumes every caller of the root runs the current kernel protocol. Rows and their order inside
    one transaction are the code's (flushInto, then extra).
 
-   FixSchedule is on in every must-hold configuration; BrokenSchedule is the code before it.
-   Open, a Broken configuration (README):
-     FixReply     proposed, FALSE everywhere: a client reply whose flush fails is never posted
+   FixSchedule and FixReply are on in every must-hold configuration; BrokenSchedule and
+   BrokenReply are the code before each.
    FixErrored's guard is subsumed by FixUndo: without it a retried close lands again, now whole.
 
    Code (compared with this model; `npm run models -- --stamp SqliteRoot` after comparing again):
@@ -153,8 +155,9 @@
      src/cloudflare/sqlite-meta.ts SqliteMeta.moveIfVacant 9b7f4721
      src/cloudflare/sqlite-meta.ts SqliteMeta.flushInto f7d3668c
      src/cloudflare/sqlite-meta.ts SqliteMeta.flushed 86ecd069
-     src/cloudflare.ts settled 82683d99
-     src/cloudflare.ts createCloudflareKernel d60e7f3b
+     src/cloudflare/durable.ts settled bf0f7a10
+     src/cloudflare/durable.ts flushOf b8a3cd3f
+     src/cloudflare.ts createCloudflareKernel e59bb0c9
 *)
 EXTENDS Integers, FiniteSets, TLC
 
