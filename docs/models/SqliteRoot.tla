@@ -49,12 +49,13 @@
                  fdatasync (the durable hook)), and the flushes of updateDurably, moveIfVacant,
                  reserveDirectoryId, configure and of settle past maxBytes or maxEntries (a step
                  then a Point). SqlStore.flush clears the timer before the transaction; with
-                 FixSchedule a failed flush schedules its retry (SqlStore.retry, from 2 idleMs
-                 doubling up to RETRY_MAX_MS), without it, as before, nothing. A failed Point
-                 rejects its call with EIO (createCloudflareKernel's flush). A client reply
-                 whose flush fails: with FixReply, settled posts an EIO error in place of a
-                 result (an error reply is posted as it is); without it, as before,
-                 postMessage throws and the reply is never posted. DirectFaults lets these fail.
+                 FixSchedule a failed flush schedules its retry (SqlStore.retry, from 2 idleMs,
+                 or 2 x 50 ms when idleMs is 0, doubling up to RETRY_MAX_MS), without it, as
+                 before, nothing. A failed Point rejects its call with EIO
+                 (createCloudflareKernel's flush). A client reply whose flush fails: with
+                 FixReply, settled posts an EIO error in place of a result (an error reply is
+                 posted as it is); without it, as before, postMessage throws and the reply is
+                 never posted. DirectFaults lets these fail.
      Restart     an unclean stop at any step and the next start: memory is gone, Files'
                  constructor deletes slicc_staged and takes nextNode past the largest node and
                  the retained identity
@@ -107,7 +108,7 @@
      src/cloudflare/sqlite-store.ts SqlStore.batch 4a55e9eb
      src/cloudflare/sqlite-store.ts SqlStore.settle 7eaf8b24
      src/cloudflare/sqlite-store.ts SqlStore.schedule 8ef31628
-     src/cloudflare/sqlite-store.ts SqlStore.retry debfb325
+     src/cloudflare/sqlite-store.ts SqlStore.retry 4cdf9eed
      src/cloudflare/sqlite-store.ts SqlStore.tick b8b33d90
      src/cloudflare/sqlite-store.ts SqlStore.flush 8bb0d653
      src/cloudflare/sqlite-store.ts SqlStore.atomically 66d1db0f

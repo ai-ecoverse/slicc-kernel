@@ -171,7 +171,8 @@ export class SqlStore {
     if (this.failures++ === 0) {
       console.warn(`slicc-kernel: flushing the SQLite file system failed, will retry: ${err}`);
     }
-    this.schedule(Math.min(behind.idleMs * 2 ** this.failures, RETRY_MAX_MS));
+    const seed = behind.idleMs > 0 ? behind.idleMs : BEHIND.idleMs;
+    this.schedule(Math.min(seed * 2 ** this.failures, RETRY_MAX_MS));
   }
 
   flush(extra?: () => void): void {
