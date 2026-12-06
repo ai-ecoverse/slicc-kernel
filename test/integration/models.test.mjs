@@ -10,6 +10,7 @@ const REQUIRED = [
   'RemoteWatch',
   'RenameJournal',
   'SpawnFifo',
+  'SqliteRoot',
   'TlsListenerAdmission',
   'TlsListenerDelivery',
 ];
