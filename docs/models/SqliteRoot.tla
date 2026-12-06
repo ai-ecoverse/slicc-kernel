@@ -41,14 +41,16 @@
      Move        SqliteFileHandle.move, over a file at the target name too
      Export      getUniqueId (Files.retainId) and a metadata write recording the identity, as
                  OpfsFs's rename cleanup records it (one SqliteMeta.write)
-     Tick        the write-behind timer (SqlStore.tick): a flush of the overlay, or on failure a
-                 retry scheduled with backoff
+     Tick        the write-behind timer (SqlStore.tick): a flush of the overlay; on failure the
+                 flush schedules its retry with backoff (SqlStore.retry)
      Point       a flush outside the timer: sqliteFlush at a durability point (the end of run(),
                  writeFile(), chmod(), a terminal's exit, a client reply (settled), fsync and
                  fdatasync (the durable hook)), and the flushes of updateDurably, moveIfVacant,
                  reserveDirectoryId, configure and of settle past maxBytes or maxEntries (a step
-                 then a Point). SqlStore.flush clears the timer before the transaction. A failed
-                 Point rejects its call, except a client reply: settled's postMessage throws, so
+                 then a Point). SqlStore.flush clears the timer before the transaction; with
+                 FixSchedule a failed flush schedules its retry (SqlStore.retry, from 2 idleMs
+                 doubling up to RETRY_MAX_MS), without it, as before, nothing. A failed Point
+                 rejects its call, except a client reply: settled's postMessage throws, so
                  the reply is never posted. DirectFaults lets these fail.
      Restart     an unclean stop at any step and the next start: memory is gone, Files'
                  constructor deletes slicc_staged and takes nextNode past the largest node and
@@ -79,7 +81,8 @@
      Pending      a deferred claim discard waits only while a writable of the file is registered
      Retained     an identity handed out and recorded is never given to another node, also after
                   a restart (87068adf, 21abcc5d)
-     Scheduled    (SqliteRootTiming.cfg) a dirty overlay always has a timer pending
+     Scheduled    a dirty overlay always has a timer pending, so it is flushed within maxMs while
+                  storage works, and retried with backoff while it fails
      Answered     a client reply is always posted
    A writable's close lands all its bytes or leaves the file's old contents, and a failed close
    never lands half: MemWhole and DurWhole after every step, with landSpilled's flush failing.
@@ -92,21 +95,19 @@
    assumes every caller of the root runs the current kernel protocol. Rows and their order inside
    one transaction are the code's (flushInto, then extra).
 
-   Open, each a Broken configuration (README):
-     FixSchedule  proposed, FALSE everywhere: a flush outside the timer that fails leaves the
-                  overlay without a timer, so the window is no longer bounded by 1 s
+   FixSchedule is on in every must-hold configuration; BrokenSchedule is the code before it.
+   Open, a Broken configuration (README):
      FixReply     proposed, FALSE everywhere: a client reply whose flush fails is never posted
-   Must-hold configurations other than SqliteRootTiming.cfg leave Scheduled out; that one assumes
-   no flush outside the timer fails (DirectFaults FALSE). FixErrored's guard is subsumed by
-   FixUndo: without it a retried close lands again, now whole.
+   FixErrored's guard is subsumed by FixUndo: without it a retried close lands again, now whole.
 
    Code (compared with this model; `npm run models -- --stamp SqliteRoot` after comparing again):
      src/cloudflare/sqlite-store.ts SqlStore.changed c14f5b97
      src/cloudflare/sqlite-store.ts SqlStore.batch 4a55e9eb
      src/cloudflare/sqlite-store.ts SqlStore.settle 7eaf8b24
      src/cloudflare/sqlite-store.ts SqlStore.schedule 8ef31628
-     src/cloudflare/sqlite-store.ts SqlStore.tick 31f3ef40
-     src/cloudflare/sqlite-store.ts SqlStore.flush 3ecc2f53
+     src/cloudflare/sqlite-store.ts SqlStore.retry debfb325
+     src/cloudflare/sqlite-store.ts SqlStore.tick b8b33d90
+     src/cloudflare/sqlite-store.ts SqlStore.flush 8bb0d653
      src/cloudflare/sqlite-store.ts SqlStore.atomically 66d1db0f
      src/cloudflare/sqlite-store.ts sqliteFlush a9101419
      src/cloudflare/sqlite-root.ts Files.constructor cdac06ee
