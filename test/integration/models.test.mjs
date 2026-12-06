@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { fingerprint, models, run, verdict } from './models.mjs';
 
 const REQUIRED = [
+  'ChangeRing',
   'HeldEnd',
   'HeldOpen',
   'LockService',
