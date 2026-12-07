@@ -65,8 +65,7 @@
 
    Timing: the write-behind timer (idleMs = 50 ms, maxMs = 1000 ms) is assumed to fire within
    maxMs while armed; the model checks that whenever an unowned draft awaits write-behind, closed
-   is set and the timer is armed (WriteBehindScheduled), and that once idle and any pending timer
-   flushes nothing, no timer remains armed (IdleNoTimer).
+   is set and the timer is armed (WriteBehindScheduled). It does not measure elapsed time.
 
    Promises, pinned to the code:
      ClaimFirst           An exclusive open succeeds only once the driver's exclusive writeFile
@@ -77,19 +76,26 @@
                           replacement file after retirement (1d0edc8f, FixRetireHandles).
      ConfirmedClaim       An exclusive open whose writeFile succeeded never fails with ETIMEDOUT
                           when retiring a stale draft times out (f5f503b1, FixConfirmedClaim).
-     NoPartialCommit      The Workspace never observes an unclosed or aborted draft stream.
+     NoPartialCommit      Only completed streams link, an assumption about the Workspace backend.
      WriteBehindScheduled Whenever a draft exists with writeBehind enabled, no writer handle is
                           open on it, and no driver op is currently finishing/abandoning it, the
                           path is in closed and a write-behind timer is armed.
      ExitLanded           Once a run's exit event fires (with no backend timeouts during landing),
                           no draft remains uncommitted in driver.drafts (ba985481, FixLandOpen).
-     IdleNoTimer          After a flush on an empty closed set with no drafts, no timer is armed.
+     IdleNoTimer          Once exited with no draft or queued path, no timer is armed.
 
    Bounds and what is left out: one path, two handles, up to MaxOps driver operations, OtherOps
    external writer actions, and Timeouts backend timeouts. Directory operations, symlinks, hard
    links, rename, chmod, read-only mounts, readdir, and kernel-side detached-fd page caches
    (src/fs/ranged.ts, src/kernel/vfs-file.ts) are left out. A pass assumes every caller runs the
-   current kernel protocol.
+   current kernel protocol. The must-hold configs exclude direct read-only opens and truncates.
+   BrokenReadDrafting holds a read-only driver handle on a created draft without reading it,
+   so writer close does not schedule the path. BrokenTruncateSchedule replaces a closed draft
+   with written bytes without requeuing the new empty draft. These are direct-driver traces.
+   Neither guest case reproduced on the unfixed sliccBackend route (#2607, hosted attempt 2):
+   independent backing reads before exit saw the truncate and the closed writer's last bytes
+   while its guest reader remained open. The proposed truncate fix (#2606) gave the same guest
+   result. Neither switch is a shipped fix. See README, WorkspaceDriver, for the hosted controls.
 
    Code (compared with this model; `npm run models -- --stamp WorkspaceDriver` after comparing again):
      src/cloudflare/computer-driver.ts Draft.constructor 3131cf3c
