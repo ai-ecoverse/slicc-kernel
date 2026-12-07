@@ -6,6 +6,7 @@ import { booted } from './kernel.mjs';
 
 const chrome = await launch();
 after(() => chrome.close());
+const wabt = await wabtInit();
 
 test('the test page and its nested dedicated workers can block on Atomics.wait', async (t) => {
   const page = await chrome.page(t);
@@ -65,7 +66,6 @@ const WITHHELD = [
   'serial',
 ].map((n) => `${n}=undefined/undefined`);
 
-const wabt = await wabtInit();
 const WASI_EXIT = [
   ...wabt
     .parseWat(
