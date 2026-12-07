@@ -13,6 +13,7 @@ const REQUIRED = [
   'SqliteRoot',
   'TlsListenerAdmission',
   'TlsListenerDelivery',
+  'WorkspaceDriver',
 ];
 
 test(`docs/models still has every required model: ${REQUIRED.join(', ')}`, () => {
