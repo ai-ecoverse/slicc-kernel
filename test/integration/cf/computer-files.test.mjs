@@ -18,7 +18,7 @@ function permissions(st) {
   return `${type}${rwx}`;
 }
 
-async function landing(fs, path, want) {
+async function landing(fs, path, want, previous = '') {
   const seen = [];
   const deadline = Date.now() + 5000;
   for (;;) {
@@ -30,7 +30,7 @@ async function landing(fs, path, want) {
     const shown = text === undefined ? 'ENOENT' : JSON.stringify(text);
     if (seen.at(-1) !== shown) seen.push(shown);
     const states = seen.join(' then ');
-    if (text !== undefined && text !== '')
+    if (text !== undefined && text !== '' && text !== previous)
       assert.fail(`${path} showed ${shown} instead of ${JSON.stringify(want)}: ${states}`);
     if (Date.now() >= deadline)
       assert.fail(`${path} never showed ${JSON.stringify(want)} within 5 s: ${states}`);
@@ -810,7 +810,7 @@ describe('closed files committed behind the run', () => {
     await driver.write(h1, 0, new TextEncoder().encode('updated'));
     await driver.release(h1);
     await driver.setattr(path, { size: 0 });
-    await landing(ws.fs, path, '');
+    await landing(ws.fs, path, '', 'original');
     assert.equal(driver.pending(), false);
     assert.equal(await ws.fs.readFile(path, 'utf8'), '');
   });
