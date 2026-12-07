@@ -70,10 +70,12 @@
    Promises, pinned to the code:
      ClaimFirst           An exclusive open succeeds only once the driver's exclusive writeFile
                           created the empty file (068f6870, FixClaimAwait).
-     NoStaleDraft         A draft created before a driver reclaim (exclusive or plain create)
-                          never commits over the replacement file (5808aeb6, FixRetireDraft).
-     StaleRefuse          A handle opened before a driver reclaim never writes over the
-                          replacement file after retirement (1d0edc8f, FixRetireHandles).
+     NoStaleDraft         ApplyDraftCommit does not publish an older draft over a driver reclaim
+                          (5808aeb6, FixRetireDraft).
+     StaleRefuse          ApplyDraftCommit does not publish writes from a stale handle over the
+                          reclaimed file (1d0edc8f, FixRetireHandles). Both invariants exclude
+                          LateCommitApply: FinishTimeout drops the draft identity, and the
+                          timed-out backend write may still replace newer bytes.
      ConfirmedClaim       An exclusive open whose writeFile succeeded never fails with ETIMEDOUT
                           when retiring a stale draft times out (f5f503b1, FixConfirmedClaim).
      NoPartialCommit      Only completed streams link, an assumption about the Workspace backend.
