@@ -797,6 +797,24 @@ describe('closed files committed behind the run', () => {
     }
   });
 
+  it('truncating a closed write-behind draft to zero still commits within write-behind', async () => {
+    const path = '/truncate-closed-draft';
+    await ws.fs.writeFile(path, 'original');
+    const driver = workspaceDriver(ws.fs, { writeBehind: { idleMs: 20, maxMs: 50 } });
+    const h1 = await driver.open(path, {
+      write: true,
+      create: false,
+      exclusive: false,
+      truncate: false,
+    });
+    await driver.write(h1, 0, new TextEncoder().encode('updated'));
+    await driver.release(h1);
+    await driver.setattr(path, { size: 0 });
+    await landing(ws.fs, path, '');
+    assert.equal(driver.pending(), false);
+    assert.equal(await ws.fs.readFile(path, 'utf8'), '');
+  });
+
   it('shows a file a background process holds open as empty', { timeout: 20_000 }, async () => {
     const prompt = await computerWith();
     try {

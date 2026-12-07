@@ -2097,7 +2097,7 @@ The promises: an exclusive open succeeds only after its exclusive `writeFile` cr
 | `BrokenConfirmedClaim` | `ConfirmedClaim` | Retiring a stale draft times out after an exclusive `writeFile` succeeded, and `open` rejects with `ETIMEDOUT` (before `f5f503b1`). |
 | `BrokenLandOpen` | `ExitLanded` | A run exits while a handle's `release` has not yet reached the mount; `landed` flushes only `closed` drafts, leaving the open draft uncommitted at `exit` (before `ba985481`). |
 | `BrokenReadDrafting` | `WriteBehindScheduled` | Proposed fix (`FixReadDrafting`, not yet on `main`): a read-only open of a pending `created` draft sets `drafting = true`, so closing the writer leaves `writing(path)` true and skips scheduling write-behind. |
-| `BrokenTruncateSchedule` | `WriteBehindScheduled` | Proposed fix (`FixTruncateSchedule`, not yet on `main`): `truncateTo(path, 0)` on a closed write-behind draft removes `path` from `closed`, abandons the old draft, installs a fresh draft, and returns without scheduling `later()` or `finish()`. |
+| `BrokenTruncateSchedule` | `WriteBehindScheduled` | `truncateTo(path, 0)` on a closed write-behind draft removes `path` from `closed`, abandons the old draft, installs a fresh draft, and returns without scheduling `later()` or `finish()`. |
 ### CI and releases
 
 `.github/workflows/ci.yml` is the whole CI and release: one caller of [slicc-shared-web's pipeline](https://github.com/ai-ecoverse/slicc-shared-web#pipeline), pinned to the release of the `@ai-ecoverse/slicc-shared-web` devDependency, so the workflow and the harness the tests use move together. `test/integration/workflows.test.mjs` holds it to that.

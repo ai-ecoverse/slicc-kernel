@@ -105,7 +105,7 @@
      src/cloudflare/computer-driver.ts DriverState.finish e67b7f60
      src/cloudflare/computer-driver.ts DriverState.draftFor 01309883
      src/cloudflare/computer-driver.ts DriverState.handle 87216d41
-     src/cloudflare/computer-driver.ts DriverState.truncateTo 3addbdce
+     src/cloudflare/computer-driver.ts DriverState.truncateTo feeeb529
      src/cloudflare/computer-driver.ts DriverState.createFile b396dc86
      src/cloudflare/computer-driver.ts DriverState.retire b7909335
      src/cloudflare/computer-driver.ts DriverState.open 05ff85d7

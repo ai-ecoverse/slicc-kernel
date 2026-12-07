@@ -566,6 +566,7 @@ class DriverState {
       fresh.truncate(0);
       if (draft.modeChanged) fresh.modeChanged = true;
       this.drafts.set(path, fresh);
+      if (this.behind) await this.later(path, this.behind);
       return;
     }
     await this.finish(path);
