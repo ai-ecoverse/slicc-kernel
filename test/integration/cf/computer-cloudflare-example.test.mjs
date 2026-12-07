@@ -64,6 +64,35 @@ async function streamed(source, extra = {}, onEvent = () => {}) {
   return events;
 }
 
+async function observeBeforeExit(source, gate, files) {
+  const observations = [];
+  const observed = async ([path, expected]) => {
+    const states = [];
+    const end = Date.now() + 5000;
+    for (;;) {
+      const { status, text } = await read(path);
+      const state = { status, text, bytes: new TextEncoder().encode(text).length };
+      if (states.at(-1)?.status !== status || states.at(-1)?.text !== text) states.push(state);
+      if ((status === 200 && text === expected) || Date.now() >= end) return { path, states };
+      if (status !== 200 && status !== 404) return { path, states };
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+  const events = await streamed(
+    [source, 'echo observing', `until [ -e ${gate} ]; do sleep 0.1; done`].join('; '),
+    { timeoutMs: 30_000 },
+    async (event) => {
+      if (event.name !== 'stdout' || !event.value.includes('observing')) return;
+      try {
+        observations.push(...(await Promise.all(files.map(observed))));
+      } finally {
+        assert.equal((await put(gate, 'resume')).httpStatus, 200);
+      }
+    }
+  );
+  return { events: events.map(({ name, value, code }) => ({ name, value, code })), observations };
+}
+
 async function restartedDev() {
   if (remote.url) return;
   await dev.stop();
@@ -286,6 +315,65 @@ describe('the Computer example Worker', { concurrency: false }, () => {
     );
     assert.ok(two.at - one.at > 200, `two came ${Math.round(two.at - one.at)} ms after one`);
     assert.ok(three.at - two.at > 200, `three came ${Math.round(three.at - two.at)} ms after two`);
+  });
+
+  test('a guest truncating a just-closed file publishes zero bytes before exit', async (t) => {
+    if (!remote.url) return t.skip('hosted staging Workspace control');
+    const file = '/workspace/truncate-closed';
+    const control = '/workspace/truncate-control';
+    assert.equal((await put(file, 'original')).httpStatus, 200);
+    const receipt = await observeBeforeExit(
+      [
+        'printf updated > truncate-closed || exit 21',
+        ': > truncate-closed || exit 22',
+        'printf closed > truncate-control || exit 23',
+      ].join('; '),
+      '/workspace/truncate-observed',
+      [
+        [file, ''],
+        [control, 'closed'],
+      ]
+    );
+    const after = await read(file);
+    const details = JSON.stringify({ ...receipt, after });
+    t.diagnostic(details);
+    assert.equal(receipt.events.at(-1)?.code, 0, details);
+    assert.deepEqual(
+      receipt.observations.map(({ states }) => states.at(-1)),
+      [
+        { status: 200, text: '', bytes: 0 },
+        { status: 200, text: 'closed', bytes: 6 },
+      ],
+      details
+    );
+    assert.deepEqual(after, { status: 200, text: '' }, details);
+  });
+
+  test('a guest reader remains open while the closed writer publishes its bytes', async (t) => {
+    if (!remote.url) return t.skip('hosted staging Workspace control');
+    const file = '/workspace/read-open';
+    const receipt = await observeBeforeExit(
+      [
+        'exec 3> read-open || exit 31',
+        'printf before >&3 || exit 32',
+        'exec 4< read-open || exit 33',
+        'printf after >&3 || exit 34',
+        'exec 3>&- || exit 35',
+        ': <&4 || exit 36',
+      ].join('; '),
+      '/workspace/read-observed',
+      [[file, 'beforeafter']]
+    );
+    const after = await read(file);
+    const details = JSON.stringify({ ...receipt, after });
+    t.diagnostic(details);
+    assert.equal(receipt.events.at(-1)?.code, 0, details);
+    assert.deepEqual(
+      receipt.observations[0]?.states.at(-1),
+      { status: 200, text: 'beforeafter', bytes: 11 },
+      details
+    );
+    assert.deepEqual(after, { status: 200, text: 'beforeafter' }, details);
   });
 
   test('sleep 1 lasts a second on the kernel clock', async (t) => {
