@@ -80,7 +80,7 @@
     "@ai-ecoverse/slicc-shared-web": "3.9.1",
     "@ai-ecoverse/wasi-cargo": "0.99.0-6",
     "@ai-ecoverse/wasi-pnpm": "12.9.1-21",
-    "@ai-ecoverse/wasi-ripgrep": "15.2.0-5",
+    "@ai-ecoverse/wasi-ripgrep": "16.0.0-1",
     "@ai-ecoverse/wasi-rustc": "1.98.1-10",
     "@ai-ecoverse/wasi-zig": "0.16.0-20",
     "@ai-ecoverse/wasix-bind": "9.20.29-3",
