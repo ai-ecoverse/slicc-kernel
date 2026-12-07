@@ -376,6 +376,19 @@ export class KernelRoutes {
       case '/kernel/flush-fault':
         this.faults = args.times;
         return json({ ok: true });
+      case '/kernel/client-write': {
+        const attached = await attachKernel(await this.kernel.connect(), { locks: null });
+        const started = Date.now();
+        const outcome = await Promise.race([
+          attached.fs.writeFile(args.path, args.data).then(
+            () => ({ ok: true }),
+            (err) => ({ error: String(err?.message ?? err), code: err?.code ?? null })
+          ),
+          new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), args.waitMs)),
+        ]);
+        attached.close();
+        return json({ ...outcome, ms: Date.now() - started });
+      }
       case '/kernel/stored':
         return json({ files: this.stored(args) });
       case '/kernel/file-read':
