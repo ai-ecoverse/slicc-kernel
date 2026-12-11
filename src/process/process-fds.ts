@@ -966,13 +966,16 @@ function describeFdDir(Fs: ProcessFs, owner?: () => ProcOwner): void {
       const stream = Fs.getStream(Number(name));
       const lease = stream?.sliccDirectory;
       const scoped = stream?.node as LiveFsNode | undefined;
+      const link = stream?.sliccLink;
       entry.node_ops = {
         ...entry.node_ops,
         ...(lease
           ? { readlink: () => lease.name() }
           : scoped?.live && leaseOf(scoped)
             ? { readlink: () => liveNodePath(scoped) }
-            : {}),
+            : link
+              ? { readlink: () => link(stream) }
+              : {}),
         getattr: () => syntheticAttr(LINK_MODE, entry.id ?? 0, owner?.()),
       };
       return entry;

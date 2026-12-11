@@ -296,6 +296,7 @@ export interface ProcessStream {
   sliccKernelSocket?: boolean;
   sliccKernelFifo?: string;
   sliccDevice?: boolean;
+  sliccLink?: (stream: ProcessStream) => string;
   path?: string;
   flags: number;
   position: number;
@@ -389,6 +390,11 @@ const UNOPENABLE: ReadonlyMap<number, string> = new Map([
   [0o140000, 'ENXIO'],
   [0o120000, 'ELOOP'],
 ]);
+
+function pipeLink(stream: ProcessStream): string {
+  const st = stream.stream_ops.getattr?.(stream) as { ino?: number } | undefined;
+  return st?.ino === undefined ? (stream.path ?? '') : `pipe:[${st.ino}]`;
+}
 
 export class KernelStreams {
   private readonly refs = new Map<number, number>();
@@ -911,6 +917,7 @@ export class KernelStreams {
       const copy = fs.createStream({
         node: stream.node,
         path: stream.path,
+        ...(stream.sliccLink && { sliccLink: stream.sliccLink }),
         flags: mode & (PATH_ONLY | 0o6003),
         seekable: false,
         position: 0,
@@ -1274,6 +1281,7 @@ export class KernelStreams {
           return { ...getattr(stream), ...identity };
         },
       };
+      end.sliccLink = pipeLink;
     }
   }
 

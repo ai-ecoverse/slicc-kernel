@@ -162,14 +162,17 @@ export class SqlStore {
     }
     try {
       this.flush();
-      this.failures = 0;
-    } catch (err) {
-      if (this.failures === 0) {
-        console.warn(`slicc-kernel: flushing the SQLite file system failed, will retry: ${err}`);
-      }
-      this.failures++;
-      this.schedule(Math.min(behind.idleMs * 2 ** this.failures, RETRY_MAX_MS));
+    } catch {}
+  }
+
+  private retry(err: unknown): void {
+    const behind = this.behind;
+    if (!behind) return;
+    if (this.failures++ === 0) {
+      console.warn(`slicc-kernel: flushing the SQLite file system failed, will retry: ${err}`);
     }
+    const seed = behind.idleMs > 0 ? behind.idleMs : BEHIND.idleMs;
+    this.schedule(Math.min(seed * 2 ** this.failures, RETRY_MAX_MS));
   }
 
   flush(extra?: () => void): void {
@@ -188,6 +191,10 @@ export class SqlStore {
       this.dirtyEntries = 0;
       this.dirtyBytes = 0;
       this.flushes++;
+      this.failures = 0;
+    } catch (err) {
+      this.retry(err);
+      throw err;
     } finally {
       this.flushing = false;
     }

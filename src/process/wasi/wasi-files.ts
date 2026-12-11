@@ -1055,6 +1055,7 @@ export function cachingBridge(
     ...(bridge.renames ? { renames: bridge.renames.bind(bridge) } : {}),
     readFile: (p) => bridge.readFile(p),
     readdir: (p) => bridge.readdir(p),
+    ...(bridge.tops && { tops: bridge.tops.bind(bridge) }),
 
     readdirStat: (p: string) => {
       const gen = view?.now();
