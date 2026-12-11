@@ -104,7 +104,6 @@ function pathOnly(got, held, key) {
 
 for (const [mode, options] of MODES) {
   const skip = options.blocking && !JSPI ? 'this Node has no WebAssembly.Suspending (JSPI)' : false;
-  const kernel = options.emscripten === 'kernel';
 
   test(`an Emscripten program in ${mode} mode opens /proc/self/fd/N with O_PATH for N 0, 1 or 2 holding a pipe end, /dev/null, a file or a directory, as /dev/fd/N and a descriptor above 2 on the same object do`, {
     skip,
@@ -128,7 +127,7 @@ for (const [mode, options] of MODES) {
           assert.equal(rows.get(`${key} path-nofollow`), 'lnk other path inert keep', key);
           const directory = rows.get(`${key} path-directory`);
           if (held === 'dir same') pathOnly(directory, held, `${key} path-directory`);
-          else if (kernel || what !== 'null') assert.equal(directory, 'ENOTDIR', key);
+          else assert.equal(directory, 'ENOTDIR', key);
         }
       }
     }
