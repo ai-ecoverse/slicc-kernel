@@ -2,28 +2,57 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { launch } from './chrome.mjs';
 import { booted, installPackage } from './kernel.mjs';
+import { LATE, WRITER } from './peer-move-writer.mjs';
 import { peerTab, sh } from './rename-tabs.mjs';
 
 const chrome = await launch();
 after(() => chrome.close());
 
-const WRITER = [
-  'import os, time',
-  "os.chdir('/root/rc')",
-  "open('f', 'w').write('old')",
-  "fd = os.open('f', os.O_RDWR)",
-  "open('ready', 'w').close()",
-  'errs = {}; n = 0',
-  'end = time.time() + 40',
-  'while time.time() < end:',
-  '    try:',
-  "        os.pwrite(fd, b'x', 0); os.fsync(fd)",
-  '    except OSError as e:',
-  '        errs[e.errno] = errs.get(e.errno, 0) + 1',
-  '    n += 1',
-  "    if os.path.exists('stop'): break",
-  'print(n, errs)',
-].join('\n');
+const settled = (promise) =>
+  promise.then(
+    (value) => ({ value }),
+    (error) => ({ error })
+  );
+
+const shown = (value) =>
+  JSON.stringify(value, (_, v) => (v instanceof Error ? `${v.name}: ${v.message}` : v));
+
+const backing = (page, dir) =>
+  page.evaluate(async (d) => {
+    const read = async (name) => {
+      try {
+        let at = await navigator.storage.getDirectory();
+        for (const part of d.split('/')) at = await at.getDirectoryHandle(part);
+        const file = await (await at.getFileHandle(name)).getFile();
+        const head = new Uint8Array(await file.slice(0, 64).arrayBuffer());
+        return { size: file.size, bytes: String.fromCharCode(...head) };
+      } catch (error) {
+        return { error: `${error?.name}: ${error?.message}` };
+      }
+    };
+    return { f: await read('f'), g: await read('g') };
+  }, dir);
+
+async function started(page, script, ready) {
+  await page.evaluate((s) => {
+    window.writerEnded = false;
+    window.writer = window.kernel.run(['python3', '-c', s], { cwd: '/' });
+    const ended = () => {
+      window.writerEnded = true;
+    };
+    window.writer.then(ended, ended);
+  }, script);
+  for (;;) {
+    const state = await page.evaluate(
+      async (p) => (window.writerEnded ? 'ended' : (await window.opfs.exists(p)) ? 'ready' : ''),
+      ready
+    );
+    if (state === 'ready') return;
+    if (state === 'ended')
+      assert.fail(`the writer ended first: ${shown(await page.evaluate(() => window.writer))}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
 
 test("a program's writes through a descriptor follow another tab's plain moves of its file, 120 of them, with no errors (#1454, #1442)", {
   timeout: 600_000,
@@ -36,20 +65,19 @@ test("a program's writes through a descriptor follow another tab's plain moves o
     (await sh(page, 'rm -rf /root/rc && mkdir -p /root/rc && echo made')).stdout,
     'made\n'
   );
-  await page.evaluate((script) => {
-    window.writer = window.kernel.run(['python3', '-c', script], { cwd: '/' });
-  }, WRITER);
-  while (!(await page.evaluate(() => window.opfs.exists('root/rc/ready'))))
-    await new Promise((resolve) => setTimeout(resolve, 20));
+  await started(page, WRITER, 'root/rc/ready');
   const mover = await sh(
     other,
     'cd /root/rc || exit; n=0 s=0; for i in $(seq 1 60); do mv f g && mv g f || { s=$?; break; }; n=$((n + 1)); done; : > stop || exit; echo "moved $n"; exit $((s ? s : n != 60))'
   );
   const writer = await page.evaluate(() => window.writer);
+  const backed = await settled(backing(page, 'root/rc'));
   console.log(`writer: ${writer.stdout.trim()} ${writer.stderr.trim()}`);
   console.log(`mover: ${JSON.stringify(mover)}`);
+  console.log(`after: ${shown({ status: writer.status, backing: backed })}`);
   assert.deepEqual(mover, { status: 0, stdout: 'moved 60\n', stderr: '' });
   assert.match(writer.stdout, /^\d+ \{\}\n$/, 'the writer saw errors');
+  if (backed.error) throw backed.error;
 });
 
 const steer = (tab, msg) =>
@@ -79,33 +107,19 @@ test("a descriptor's write after another tab moved its file waits for the move t
     (await sh(page, 'rm -rf /root/rl && mkdir -p /root/rl && echo made')).stdout,
     'made\n'
   );
-  const script = [
-    'import os, time',
-    "os.chdir('/root/rl')",
-    "open('f', 'w').write('old')",
-    "fd = os.open('f', os.O_RDWR)",
-    "open('ready', 'w').close()",
-    "while not os.path.exists('go'): time.sleep(0.01)",
-    'try:',
-    "    os.pwrite(fd, b'x', 0); os.fsync(fd)",
-    "    print('wrote')",
-    'except OSError as e:',
-    "    print('errno', e.errno)",
-  ].join('\n');
-  await page.evaluate((s) => {
-    window.writer = window.kernel.run(['python3', '-c', s], { cwd: '/' });
-  }, script);
-  while (!(await page.evaluate(() => window.opfs.exists('root/rl/ready'))))
-    await new Promise((resolve) => setTimeout(resolve, 20));
+  await started(page, LATE, 'root/rl/ready');
   await steer(page, { set: { freeze: true } });
-  assert.equal(
-    (await sh(other, 'cd /root/rl && mv f g && : > go && echo moved')).stdout,
-    'moved\n'
-  );
+  const mover = await sh(other, 'cd /root/rl && mv f g && : > go && echo moved');
+  assert.equal(mover.stdout, 'moved\n', `late mover: ${JSON.stringify(mover)}`);
   await new Promise((resolve) => setTimeout(resolve, 400));
   await steer(page, { thaw: true });
   const writer = await page.evaluate(() => window.writer);
+  const final = await settled(sh(other, 'cat /root/rl/g'));
+  const backed = await settled(backing(page, 'root/rl'));
   console.log(`late move: ${writer.stdout.trim()} ${writer.stderr.trim()}`);
+  console.log(`late after: ${shown({ mover, status: writer.status, final, backing: backed })}`);
   assert.equal(writer.stdout, 'wrote\n');
-  assert.equal((await sh(other, 'cat /root/rl/g')).stdout, 'xld');
+  if (final.error) throw final.error;
+  assert.equal(final.value.stdout, 'xld');
+  if (backed.error) throw backed.error;
 });
