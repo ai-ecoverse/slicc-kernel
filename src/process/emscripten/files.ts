@@ -5,6 +5,7 @@ import { physicalPath } from '../../fs/physical-path.ts';
 import { inodeOf } from '../../fs/types.ts';
 import { joinName } from '../../fs/walk.ts';
 import type { Cred } from '../../kernel/cred.ts';
+import { PIPEFS_DEV } from '../../kernel/fd-table.ts';
 import { hostnameOf, hostsFile, initHostname } from '../../kernel/net/loopback-names.ts';
 import { PROC_FD_DIR_MODE } from '../../kernel/proc-info.ts';
 import type { FdInfo } from '../../kernel/process.ts';
@@ -226,7 +227,30 @@ export function fdTarget(ctx: EmContext, fd: number, display = false): string {
     if (info.fifo !== undefined) return info.fifo;
     if (display && info.fifoStat) return `pipe:[${info.fifoStat.ino}]`;
   }
+  if (display && e.pathOnly) return referenceTarget(ctx, fd);
   const target = devSync(devKernel(ctx), devResolveTarget(`/dev/fd/${fd}`));
+  return target ?? `pipe:[${fd}]`;
+}
+
+function referenceTarget(ctx: EmContext, fd: number): string {
+  let retained: SyncFsBridgeStat | undefined;
+  const kernel = {
+    json: (req: Parameters<EmContext['call']>[0]) => {
+      const answer = ctx.call(req);
+      if (req.op === 'fd-vfs-stat') retained = (answer as { stat?: SyncFsBridgeStat }).stat;
+      return answer;
+    },
+  };
+  const target = devSync(kernel, devResolveTarget(`/dev/fd/${fd}`));
+  const ino = retained?.ino;
+  if (
+    retained?.isFifo &&
+    retained.dev === PIPEFS_DEV &&
+    ino !== undefined &&
+    Number.isSafeInteger(ino) &&
+    ino > 0
+  )
+    return `pipe:[${ino}]`;
   return target ?? `pipe:[${fd}]`;
 }
 

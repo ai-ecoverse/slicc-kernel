@@ -1,0 +1,13 @@
+{
+  "name": "pipepath",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "pipepath": {
+        "glue": "bin/pipepath",
+        "wasm": "bin/pipepath.wasm"
+      }
+    }
+  }
+}
