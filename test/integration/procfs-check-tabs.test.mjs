@@ -22,83 +22,171 @@ const programClock = (page, change) =>
     control.close();
   }, change);
 
+const probe = (page, change = {}) =>
+  page.evaluate(async (c) => {
+    const control = new BroadcastChannel('procfs-check');
+    const id = Math.random();
+    const done = new Promise((resolve) => {
+      control.onmessage = ({ data }) => data.done === id && resolve(data);
+    });
+    control.postMessage({ ...c, id });
+    const { tops, heard } = await done;
+    control.close();
+    return { tops, heard };
+  }, change);
+
 const kernelOf = (page, name) => (script) =>
   page.evaluate((n, s) => window[n].run(['bash', '-c', s], { cwd: '/' }), name, script);
 
 const calls = async (sh) =>
   Number((await sh('read -r n < /proc/sys/kernel/slicc_fs_calls; echo $n')).stdout);
 
-for (const [ms, shows] of [
-  [50, 'wrote'],
-  [101, 'EROFS'],
-]) {
-  test(`with another kernel on the root, a physical /proc that appears is taken into account ${ms} ms of the program's clock later: never more than 100 ms (#1017)`, async (t) => {
-    const { page, bash } = await booted(chrome, t);
-    await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
-    assert.deepEqual(
-      await bash('rm -rf /tmp/pq && mkdir -p /tmp/pq && ln -s /proc/version /tmp/pq/l', {
-        cwd: '/',
-      }),
-      ok()
-    );
-    await page.evaluate(async () => {
-      await window.secondKernel(
-        { worker: new URL('/notice/program-clock-worker.js', location.href) },
-        'a'
-      );
-      await window.secondKernel({ worker: new URL('/notice/deaf-worker.js', location.href) }, 'b');
-    });
-    const a = kernelOf(page, 'a');
-    assert.deepEqual(await a('cat /proc/sys/kernel/slicc_shared_root'), ok('1\n'));
-    await page.evaluate(() => {
-      window.pqRun = window.a.run(
-        [
-          'bash',
-          '-c',
-          `python3 -c "$(echo ${btoa(
-            [
-              'import os',
-              "open('/tmp/pq/ready', 'w').close()",
-              "while 'go0' not in os.listdir('/tmp/pq-sig'): pass",
-              "open('/tmp/pq/filled', 'w').close()",
-              "while 'go' not in os.listdir('/tmp/pq-sig'): pass",
-              'try:',
-              "    open('/tmp/pq/l', 'a').close()",
-              "    print('wrote')",
-              'except OSError as e:',
-              "    print('EROFS' if 'Read-only' in str(e) else e)",
-            ].join('\n')
-          )} | base64 -d)"`,
-        ],
-        { cwd: '/' }
-      );
-    });
-    assert.deepEqual(await bash('mkdir -p /tmp/pq-sig', { cwd: '/' }), ok());
-    const until = async (path) => {
-      for (;;) {
-        const r = await a(`[ -e ${path} ] && echo yes || echo no`);
-        if (r.stdout === 'yes\n') return;
-      }
+const PHYSICAL = 'PHYSICAL\n';
+const KERNEL_WINDOW_MS = 101;
+
+const CHECK = [
+  'import errno, os, sys, time',
+  "link, direct, write = sys.argv[1], sys.argv[2], sys.argv[3] == '1'",
+  'def look(p):',
+  '    try:',
+  '        return str(os.stat(p).st_size)',
+  '    except OSError as e:',
+  '        return errno.errorcode[e.errno]',
+  "print('top-ready', flush=True)",
+  'sys.stdin.readline()',
+  'm0 = time.monotonic()',
+  'os.stat(os.path.dirname(link))',
+  'm1 = time.monotonic()',
+  "print('top-filled', flush=True)",
+  'sys.stdin.readline()',
+  'm2 = time.monotonic()',
+  'seen = look(link)',
+  "refused = '-'",
+  'if write:',
+  '    try:',
+  "        open(link, 'a').close()",
+  "        refused = 'wrote'",
+  '    except OSError as e:',
+  '        refused = errno.errorcode[e.errno]',
+  "shown = 'direct' if seen == look(direct) else seen",
+  "print('top-result', m0 == m1, round((m2 - m1) * 1000), shown, refused, flush=True)",
+].join('\n');
+
+const WINDOWS = [
+  [50, 0, `${PHYSICAL.length} -`],
+  [101, 1, 'direct EROFS'],
+];
+
+const PROC = {
+  setup: 'rm -rf /tmp/pq && mkdir -p /tmp/pq && ln -s /proc/version /tmp/pq/l',
+  link: '/tmp/pq/l',
+  direct: '/proc/version',
+  at: ['proc', 'version'],
+};
+
+const SYS = {
+  setup: 'rm -rf /tmp/sq && mkdir -p /tmp/sq && ln -s /sys/class/tty/x /tmp/sq/l',
+  link: '/tmp/sq/l',
+  direct: '/sys/class/tty/x',
+  at: ['sys', 'class', 'tty', 'x'],
+};
+
+const terminal = (page, argv) =>
+  page.evaluate(async (v) => {
+    const decoder = new TextDecoder();
+    const waits = new Set();
+    const tty = { out: '', over: false };
+    const wake = () => {
+      for (const look of [...waits]) look();
     };
-    await until('/tmp/pq/ready');
-    await programClock(page, { freeze: true });
-    await programClock(page, { advance: 101 });
-    assert.deepEqual(await a(': > /tmp/pq-sig/go0'), ok());
-    await until('/tmp/pq/filled');
-    await page.evaluate(async () => {
-      const top = await navigator.storage.getDirectory();
-      const proc = await top.getDirectoryHandle('proc', { create: true });
-      const w = await (await proc.getFileHandle('version', { create: true })).createWritable();
-      await w.write('PHYSICAL\n');
-      await w.close();
+    tty.term = await window.a.openTerminal(v, {
+      cwd: '/',
+      onData: (bytes) => {
+        tty.out += decoder.decode(bytes, { stream: true });
+        wake();
+      },
     });
-    await programClock(page, { advance: ms });
-    assert.deepEqual(await a(': > /tmp/pq-sig/go'), ok());
-    assert.deepEqual(await page.evaluate(() => window.pqRun), ok(`${shows}\n`));
-    await page.evaluate(async () =>
-      (await navigator.storage.getDirectory()).removeEntry('proc', { recursive: true })
+    tty.ended = tty.term.ended.finally(() => {
+      tty.over = true;
+      wake();
+    });
+    tty.line = (tag) =>
+      new Promise((resolve) => {
+        const look = () => {
+          const lines = tty.out.split('\n').slice(0, -1);
+          const hit = lines.find((line) => line.startsWith(tag));
+          if (hit === undefined && !tty.over) return;
+          waits.delete(look);
+          resolve(
+            hit === undefined
+              ? `ended before ${tag}: ${JSON.stringify(tty.out)}`
+              : hit.slice(tag.length).trim()
+          );
+        };
+        waits.add(look);
+        look();
+      });
+    window.tty = tty;
+  }, argv);
+
+async function appears(t, { setup, link, direct, at }, ms, expected) {
+  const { page, bash } = await booted(chrome, t);
+  await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
+  assert.deepEqual(await bash(setup, { cwd: '/' }), ok());
+  await page.evaluate(async () => {
+    await window.secondKernel(
+      { worker: new URL('/notice/procfs-check-worker.js', location.href) },
+      'a'
     );
+    await window.secondKernel({ worker: new URL('/notice/deaf-worker.js', location.href) }, 'b');
   });
+  assert.deepEqual(await kernelOf(page, 'a')('cat /proc/sys/kernel/slicc_shared_root'), ok('1\n'));
+  await terminal(page, ['python3', '-c', CHECK, link, direct, ms > 100 ? '1' : '0']);
+  const line = (tag) => page.evaluate((g) => window.tty.line(g), tag);
+  const go = () => page.evaluate(() => window.tty.term.write('go\r'));
+  assert.equal(await line('top-ready'), '');
+  const ready = await probe(page);
+  await programClock(page, { freeze: true });
+  await programClock(page, { advance: 101 });
+  await go();
+  assert.equal(await line('top-filled'), '');
+  const filled = await probe(page);
+  await page.evaluate(
+    async (p, s) => {
+      let dir = await navigator.storage.getDirectory();
+      for (const name of p.slice(0, -1)) dir = await dir.getDirectoryHandle(name, { create: true });
+      const w = await (await dir.getFileHandle(p.at(-1), { create: true })).createWritable();
+      await w.write(s);
+      await w.close();
+    },
+    at,
+    PHYSICAL
+  );
+  await probe(page, { skip: KERNEL_WINDOW_MS });
+  await programClock(page, { advance: ms });
+  await go();
+  const result = await line('top-result');
+  const checked = await probe(page);
+  const { status } = await page.evaluate(() => window.tty.ended);
+  assert.deepEqual(
+    {
+      status,
+      result,
+      fill: filled.tops - ready.tops,
+      heard: checked.heard - ready.heard,
+      check: checked.tops - filled.tops,
+    },
+    { status: 0, result: expected.result, fill: 1, heard: 0, check: expected.check }
+  );
+  await page.evaluate(
+    async (top) => (await navigator.storage.getDirectory()).removeEntry(top, { recursive: true }),
+    at[0]
+  );
+}
+
+for (const [ms, check, seen] of WINDOWS) {
+  test(`with another kernel on the root, a physical /proc that appears is taken into account ${ms} ms of the program's clock later: never more than 100 ms (#1017)`, (t) =>
+    appears(t, PROC, ms, { check, result: `True ${ms} ${seen}` }));
 }
 
 test('with an idle peer on the root, pnpm installing a package of many files asks the kernel at most 1.15 times as often per file as alone (#1017)', async (t) => {
@@ -150,78 +238,7 @@ test('with an idle peer on the root, pnpm installing a package of many files ask
   assert.ok(peered <= 1.15 * alone, `alone ${alone}, with a peer ${peered}`);
 });
 
-for (const [ms, shows] of [
-  [50, 'wrote'],
-  [101, 'EROFS'],
-]) {
-  test(`with another kernel on the root, a physical /sys that appears is taken into account ${ms} ms of the program's clock later: never more than 100 ms, as for /proc (#2500)`, async (t) => {
-    const { page, bash } = await booted(chrome, t);
-    await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
-    assert.deepEqual(
-      await bash('rm -rf /tmp/sq && mkdir -p /tmp/sq && ln -s /sys/class/tty/x /tmp/sq/l', {
-        cwd: '/',
-      }),
-      ok()
-    );
-    await page.evaluate(async () => {
-      await window.secondKernel(
-        { worker: new URL('/notice/program-clock-worker.js', location.href) },
-        'a'
-      );
-      await window.secondKernel({ worker: new URL('/notice/deaf-worker.js', location.href) }, 'b');
-    });
-    const a = kernelOf(page, 'a');
-    assert.deepEqual(await a('cat /proc/sys/kernel/slicc_shared_root'), ok('1\n'));
-    await page.evaluate(() => {
-      window.sqRun = window.a.run(
-        [
-          'bash',
-          '-c',
-          `python3 -c "$(echo ${btoa(
-            [
-              'import os',
-              "open('/tmp/sq/ready', 'w').close()",
-              "while 'go0' not in os.listdir('/tmp/sq-sig'): pass",
-              "open('/tmp/sq/filled', 'w').close()",
-              "while 'go' not in os.listdir('/tmp/sq-sig'): pass",
-              'try:',
-              "    open('/tmp/sq/l', 'a').close()",
-              "    print('wrote')",
-              'except OSError as e:',
-              "    print('EROFS' if 'Read-only' in str(e) else e)",
-            ].join('\n')
-          )} | base64 -d)"`,
-        ],
-        { cwd: '/' }
-      );
-    });
-    assert.deepEqual(await bash('mkdir -p /tmp/sq-sig', { cwd: '/' }), ok());
-    const until = async (path) => {
-      for (;;) {
-        const r = await a(`[ -e ${path} ] && echo yes || echo no`);
-        if (r.stdout === 'yes\n') return;
-      }
-    };
-    await until('/tmp/sq/ready');
-    await programClock(page, { freeze: true });
-    await programClock(page, { advance: 101 });
-    assert.deepEqual(await a(': > /tmp/sq-sig/go0'), ok());
-    await until('/tmp/sq/filled');
-    await page.evaluate(async () => {
-      const top = await navigator.storage.getDirectory();
-      const sys = await top.getDirectoryHandle('sys', { create: true });
-      const tty = await (
-        await sys.getDirectoryHandle('class', { create: true })
-      ).getDirectoryHandle('tty', { create: true });
-      const w = await (await tty.getFileHandle('x', { create: true })).createWritable();
-      await w.write('PHYSICAL\n');
-      await w.close();
-    });
-    await programClock(page, { advance: ms });
-    assert.deepEqual(await a(': > /tmp/sq-sig/go'), ok());
-    assert.deepEqual(await page.evaluate(() => window.sqRun), ok(`${shows}\n`));
-    await page.evaluate(async () =>
-      (await navigator.storage.getDirectory()).removeEntry('sys', { recursive: true })
-    );
-  });
+for (const [ms, check, seen] of WINDOWS) {
+  test(`with another kernel on the root, a physical /sys that appears is taken into account ${ms} ms of the program's clock later: never more than 100 ms, as for /proc (#2500)`, (t) =>
+    appears(t, SYS, ms, { check, result: `True ${ms} ${seen}` }));
 }
