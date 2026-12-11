@@ -78,7 +78,7 @@ async function booted(t, portable) {
 const SAME = 'same() { [ "$(sha256sum < "$1")" = "$(sha256sum < "$2")" ]; }; ';
 
 for (const kind of ['claiming', 'portable']) {
-  test(`an exclusive copy names its new file by its parent's real path, so it doesn't probe that file again: about 2.5 OPFS lookups per copied file on a ${kind} root, under 3.4, not 3.5 (#2389)`, {
+  test(`an exclusive copy names its new file by its parent's real path, so it doesn't probe that file again: under 3.4 OPFS lookups per copied file on a ${kind} root, roughly 3 in measured runs, against 3.5 or more before (#2389)`, {
     timeout: 120_000,
   }, async (t) => {
     const bash = await booted(t, kind === 'portable');
