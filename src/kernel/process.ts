@@ -14,7 +14,13 @@ import {
   TTY_MODE,
   ttyOpenable,
 } from '../fs/dac.ts';
-import { type DetachedInode, reopenAccess } from '../fs/detached-inode.ts';
+import {
+  type DetachedInode,
+  type DetachedShown,
+  detachedLinks,
+  detachedShown,
+  reopenAccess,
+} from '../fs/detached-inode.ts';
 import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import { storedSize } from '../fs/limits.ts';
 import { chownAs } from '../fs/owners.ts';
@@ -173,6 +179,7 @@ export interface DetachedGroup {
   path: string;
   orphan: DetachedInode;
   contents: Uint8Array;
+  shown?: DetachedShown;
   descriptions: { flags: number; position: number; slots?: number[] }[];
 }
 
@@ -2301,10 +2308,12 @@ export class WasmProcess {
     if (req.flags & WRITE_ACCESS || req.create || req.truncate || req.exclusive) {
       throw new KernelError('EROFS');
     }
-    const snapshot = (tree: SysTree | ProcTree) =>
-      req.flags & O_PATH
-        ? pathReference(path, tree.stat(path, !req.nofollow))
-        : memoryFile(tree.read(path), path, req.position);
+    const snapshot = (tree: SysTree | ProcTree) => {
+      if (req.flags & O_PATH) return pathReference(path, tree.stat(path, !req.nofollow));
+      const data = tree.read(path);
+      const st = { ...tree.stat(path), size: data.length };
+      return memoryFile(data, path, req.position, false, new InodeTimes(st.mtimeMs), st);
+    };
     if (inSys(path)) {
       const sys = new SysTree(() => this.options.devices?.list() ?? [], this.options.boot);
       if (req.flags & O_PATH) return snapshot(sys);
@@ -2659,7 +2668,7 @@ export class WasmProcess {
             isDirectory: false,
             size: vfs.size,
             mode: 0o100000 | (file.clockOwner.mode & 0o7777),
-            nlink: 0,
+            ...detachedLinks(vfs),
           },
         },
       };
@@ -2749,7 +2758,13 @@ export class WasmProcess {
       return slots;
     });
     this.fds.requireCapacity(needed);
-    const describe = detachedDescriptions(this.options.fs, req.path, req.orphan, req.contents);
+    const describe = detachedDescriptions(
+      this.options.fs,
+      req.path,
+      req.orphan,
+      req.contents,
+      detachedShown(req.shown)
+    );
     return req.descriptions.map(({ flags, position }, i) => {
       const open = describe(flags, position);
       const slots = targets[i]!;
@@ -3156,7 +3171,7 @@ export class WasmProcess {
     const keeper = this.replacements;
     for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
       const vfs = await stat();
-      if (!vfs.orphan && inSys(vfs.path)) throw new KernelError('EROFS');
+      if (heldReadOnly(vfs, req.op)) throw new KernelError('EROFS');
       if (req.op === 'fd-chmod' && vfs.orphan && file?.metadataRef && file.clockOwner) {
         const inode = file.clockOwner,
           g = this.guarded();
@@ -3840,6 +3855,11 @@ export class WasmProcess {
     if (!this.options.nodes) this.options.openFiles?.delete(this.nodes);
     await this.options.http?.closeAll();
   }
+}
+
+function heldReadOnly(vfs: { path: string; orphan?: true }, op: string): boolean {
+  if (!vfs.orphan && inSys(vfs.path)) return true;
+  return op === 'fd-chmod' && (vfs as { stat?: SyncFsBridgeStat }).stat?.readonly === true;
 }
 
 function pathReference(path: string, stat: SyncFsBridgeStat): OpenFile {

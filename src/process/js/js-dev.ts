@@ -1,3 +1,4 @@
+import { detachedLinks } from '../../fs/detached-inode.ts';
 import { inShm } from '../../fs/dev-removal.ts';
 import { bootTime } from '../../kernel/boot-time.ts';
 import {
@@ -207,7 +208,7 @@ function* fdStat(fd: number, path: string): DevStep<SyncFsBridgeStat> {
       isFile: file.stat?.isFile ?? true,
       size: file.size,
       ...file.times,
-      ...(file.orphan && { nlink: 0 }),
+      ...(file.orphan && detachedLinks(file)),
     };
   }
   if (info.meta && 'device' in info.meta) return yield* devStat('/dev/' + info.meta.device, true);

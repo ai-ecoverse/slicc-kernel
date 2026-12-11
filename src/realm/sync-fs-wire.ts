@@ -34,6 +34,7 @@ export const SYNC_FS_OPS = [
   'lchown',
   'access',
   'renames',
+  'tops',
 ] as const;
 
 export type AccessKind = 'open' | 'access' | 'eaccess' | 'follow';
@@ -152,6 +153,7 @@ export const SYNC_FS_READ_ONLY: ReadonlySet<string> = new Set([
   'kept',
   'access',
   'renames',
+  'tops',
 ]);
 
 export interface SyncFsBridgeStat {
@@ -213,6 +215,7 @@ export interface SyncFsPosixBridge {
   changes?: ChangeView;
   pinned?(handle: number): SyncFsFileIo;
   kept?(handle: number): boolean;
+  generatedSnapshot?(handle: number): boolean;
   keptStat?(handle: number, identity?: true): SyncFsBridgeStat;
   readFile(path: string): Uint8Array;
   writeFile(path: string, bytes: Uint8Array, open?: boolean): void;
@@ -230,6 +233,8 @@ export interface SyncFsPosixBridge {
   symlink(target: string, linkPath: string): void;
   readlink(path: string, follow?: boolean): string;
   escape?(path: string): string | undefined;
+  physicalTop?(top: 'proc' | 'sys'): boolean;
+  tops?(): string[] | undefined;
   chmod(path: string, mode: number): void;
   utimes(path: string, atimeMs: number, mtimeMs: number, now?: boolean): void;
   lutimes(path: string, atimeMs: number, mtimeMs: number, now?: boolean): void;

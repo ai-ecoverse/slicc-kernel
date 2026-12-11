@@ -1,5 +1,10 @@
 import { copyByBytes } from '../fs/copy.ts';
-import { type DetachedInode, detachedInode, reopenError } from '../fs/detached-inode.ts';
+import {
+  type DetachedInode,
+  type DetachedShown,
+  detachedInode,
+  reopenError,
+} from '../fs/detached-inode.ts';
 import { DetachedWrites } from '../fs/detached-writes.ts';
 import { AsyncRangedFile, type AsyncRangedIo } from '../fs/ranged.ts';
 import {
@@ -141,6 +146,7 @@ export class VfsNode {
   path: string;
 
   orphaned: boolean;
+  shown: DetachedShown | undefined;
   readonly clock = new InodeTimes();
   readonly owner = detachedInode();
 
@@ -1265,10 +1271,12 @@ export function detachedDescriptions(
   fs: VfsFileFs,
   path: string,
   inode: DetachedInode,
-  contents: Uint8Array
+  contents: Uint8Array,
+  shown?: DetachedShown
 ) {
   const node = new VfsNode(fs, path, contents, true);
   Object.assign(node.owner, detachedInode(inode));
+  node.shown = shown;
   return (flags: number, position: number) => {
     const access = flags & O_ACCMODE;
     const data = !(flags & PATH_ONLY);
@@ -1411,7 +1419,9 @@ function description(
       serial(async () => ({
         path: node.path,
         size: await node.statSize(),
-        ...(node.orphaned ? { orphan: true as const, times: node.clock } : {}),
+        ...(node.orphaned
+          ? { orphan: true as const, times: node.clock, ...(node.shown && { shown: node.shown }) }
+          : {}),
         ...(nodes?.keptNode(node) && { kept: true as const }),
       })),
     clock: node.clock,

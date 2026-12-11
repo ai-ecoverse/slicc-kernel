@@ -32,7 +32,7 @@ import {
   taskIds,
   taskStat,
 } from '../procfs.ts';
-import { normalize, SHARED_TTL_MS } from './wasi-files.ts';
+import { normalize, SHARED_TTL_MS, X_OK } from './wasi-files.ts';
 
 export interface ProcSource {
   plannerCred?: Readonly<Cred>;
@@ -343,12 +343,12 @@ const MAX_HOPS = 40;
 
 type ProcRefusal = { refused: string };
 type ProcWalk = Generator<
-  { at: string; check: boolean },
+  { at: string; check: boolean; leave?: true },
   string | undefined | ProcRefusal,
   string | boolean | ProcRefusal
 >;
 
-function* procWalk(path: string, follow: boolean): ProcWalk {
+function* procWalk(path: string, follow: boolean, leaving = false): ProcWalk {
   let done: string[] = [];
   let todo = path.split('/').filter((part) => part !== '');
   let hops = 0;
@@ -357,6 +357,7 @@ function* procWalk(path: string, follow: boolean): ProcWalk {
     const part = todo.shift() as string;
     if (part === '.') continue;
     if (part === '..') {
+      if (leaving && done.length > 0) yield { at: `/${done.join('/')}`, check: false, leave: true };
       done.pop();
       continue;
     }
@@ -381,6 +382,10 @@ function failed(err: unknown): ProcRefusal {
   return { refused: typeof code === 'string' ? code : 'ENOENT' };
 }
 
+function missing(err: unknown): boolean {
+  return (err as { code?: unknown } | null)?.code === 'ENOENT';
+}
+
 function refusalOf(found: boolean | ProcRefusal): ProcRefusal | undefined {
   if (found === true) return undefined;
   return found === false ? { refused: 'ENOTDIR' } : found;
@@ -391,23 +396,31 @@ function throughLink(target: string, done: string[], todo: string[]): [string[],
   return [target.startsWith('/') ? [] : done, [...parts, ...todo]];
 }
 
-function procPath(
-  fs: Pick<SyncFsPosixBridge, 'lstat' | 'readlink'>,
-  path: string,
-  follow: boolean
-): string | undefined {
-  const walk = procWalk(path, follow);
+type WalkFs = Pick<SyncFsPosixBridge, 'lstat' | 'readlink' | 'access' | 'links' | 'owners'>;
+
+function lookup(fs: WalkFs, at: string, check: boolean): string | boolean | ProcRefusal {
+  let st: SyncFsBridgeStat;
+  try {
+    st = fs.lstat(at);
+  } catch (err) {
+    return failed(err);
+  }
+  if (!st.isSymbolicLink) return !check || st.isDirectory;
+  if (fs.links) fs.access?.(at, 0, 'follow', true);
+  try {
+    return fs.readlink(at);
+  } catch (err) {
+    return failed(err);
+  }
+}
+
+function procPath(fs: WalkFs, path: string, follow: boolean): string | undefined {
+  const walk = procWalk(path, follow, fs.owners === true);
   let step = walk.next();
   while (!step.done) {
-    const { at, check } = step.value;
-    let target: string | boolean | ProcRefusal;
-    try {
-      const st = fs.lstat(at);
-      target = st.isSymbolicLink ? fs.readlink(at) : !check || st.isDirectory;
-    } catch (err) {
-      target = failed(err);
-    }
-    step = walk.next(target);
+    const { at, check, leave } = step.value;
+    if (leave) fs.access?.(at, X_OK, 'eaccess');
+    step = walk.next(leave || lookup(fs, at, check));
   }
   const result = step.value;
   if (typeof result === 'object') throw syncError(result.refused, path);
@@ -451,37 +464,72 @@ function frozen(bytes: Uint8Array): SyncFsFileIo {
   };
 }
 
-export function physicalProc(
-  fs: Pick<SyncFsPosixBridge, 'stat' | 'changes'>,
+export type Top = 'proc' | 'sys';
+
+export function physicalTops(
+  fs: Pick<SyncFsPosixBridge, 'stat' | 'tops' | 'changes'>,
   now: () => number = () => performance.now()
-): () => boolean {
+): (top: Top) => boolean {
   const view = fs.changes;
-  let seen: { gen: number; physical: boolean; at: number } | undefined;
-  return () => {
-    if (seen && view && (!view.foreign() || now() - seen.at < SHARED_TTL_MS)) {
-      const proc = view.changedSince(seen.gen, '/proc');
-      if (!proc.changed && !view.changedSince(seen.gen, '/').changed) {
-        seen.gen = proc.now;
-        return seen.physical;
-      }
-    }
+  let seen: { gen: number; names: ReadonlySet<string>; at: number } | undefined;
+  const fresh = (): ReadonlySet<string> | undefined => {
+    const last = seen;
+    if (!last || !view || (view.foreign() && now() - last.at >= SHARED_TTL_MS)) return undefined;
+    const root = view.changedSince(last.gen, '/');
+    const moved = TOPS.some((top) => view.changedSince(last.gen, `/${top}`).changed);
+    if (root.changed || moved) return undefined;
+    last.gen = root.now;
+    return last.names;
+  };
+  return (top) => {
+    const known = fresh();
+    if (known) return known.has(top);
     const gen = view?.now();
     const at = now();
-    let physical: boolean;
-    try {
-      fs.stat('/proc');
-      physical = true;
-    } catch (err) {
-      const code = (err as { code?: string }).code;
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        seen = undefined;
-        return false;
-      }
-      physical = false;
-    }
-    seen = gen === undefined ? undefined : { gen, physical, at };
-    return physical;
+    const found = topsOf(fs);
+    const names = new Set(TOPS.filter((_, i) => found[i] === 'ok'));
+    const settled = found.every((code) => code === 'ok' || ABSENT.has(code));
+    seen = gen === undefined || !settled ? undefined : { gen, names, at };
+    return names.has(top);
   };
+}
+
+const TOPS: readonly Top[] = ['proc', 'sys'];
+const ABSENT: ReadonlySet<string> = new Set(['ENOENT', 'ENOTDIR']);
+
+function topsOf(fs: Pick<SyncFsPosixBridge, 'stat' | 'tops'>): string[] {
+  if (fs.tops) {
+    let found: string[] | undefined;
+    try {
+      found = fs.tops();
+    } catch (err) {
+      return TOPS.map(() => codeOf(err));
+    }
+    if (found) return found;
+  }
+  const found: string[] = [];
+  for (const top of TOPS) {
+    try {
+      fs.stat(`/${top}`);
+      found.push('ok');
+    } catch (err) {
+      found.push(codeOf(err));
+    }
+  }
+  return found;
+}
+
+function codeOf(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === 'string' ? code : 'EIO';
+}
+
+export function physicalTop(
+  fs: Pick<SyncFsPosixBridge, 'stat' | 'tops' | 'changes'>,
+  top: Top
+): () => boolean {
+  const tops = physicalTops(fs);
+  return () => tops(top);
 }
 
 export function directMiss(err: unknown, path: string): boolean {
@@ -575,7 +623,7 @@ function routing(
     try {
       return own();
     } catch (err) {
-      if (directMiss(err, p)) throw err;
+      if (!missing(err) || directMiss(err, p)) throw err;
       const real = toProc(p, follow);
       if (real === undefined) throw err;
       return proc(real);
@@ -602,14 +650,39 @@ function linkReaders(
   return { readlink };
 }
 
+interface HoldAsk {
+  p: string;
+  open?: boolean;
+  want?: number;
+  seen?: { gen?: number; nofollow?: boolean; ino?: number };
+}
+
+function freshHold(
+  fs: SyncFsPosixBridge,
+  toProc: (path: string, follow: boolean) => string | undefined,
+  snapshot: (q: string) => number,
+  { p, open, want, seen }: HoldAsk
+): number | undefined {
+  const late = (): number | undefined => {
+    const q = toProc(p, true);
+    return q === undefined ? undefined : snapshot(q);
+  };
+  if (seen?.ino === undefined) {
+    const held = late();
+    if (held !== undefined) return held;
+  }
+  return fs.hold?.(p, true, open, undefined, want, seen) ?? late();
+}
+
 export function procfsBridge<T extends SyncFsPosixBridge>(
   fs: T,
   tree: ProcTree,
-  state = { snapshots: new Map<number, Uint8Array>(), last: 0, shadowing: physicalProc(fs) },
+  state = { snapshots: new Map<number, Uint8Array>(), last: 0, tops: physicalTops(fs) },
   walk?: RootWalk
 ): T {
   const toProc = (path: string, follow: boolean) => procPath(fs, path, follow);
-  const { shadowing } = state;
+  const { tops } = state;
+  const shadowing = () => tops('proc');
   const via = routing(fs, tree, toProc, shadowing, walk);
   const readOnly = guard(toProc, shadowing);
   const { snapshots } = state;
@@ -617,10 +690,6 @@ export function procfsBridge<T extends SyncFsPosixBridge>(
     const handle = --state.last;
     snapshots.set(handle, tree.read(q));
     return handle;
-  };
-  const late = (p: string): number | undefined => {
-    const q = toProc(p, true);
-    return q === undefined ? undefined : snapshot(q);
   };
   const over: Partial<SyncFsPosixBridge> = {
     ...(fs.fromDirectory && {
@@ -680,7 +749,7 @@ export function procfsBridge<T extends SyncFsPosixBridge>(
         fs.stat(p);
         return true;
       } catch (err) {
-        if (directMiss(err, p)) return false;
+        if (!missing(err) || directMiss(err, p)) return false;
       }
       const late = probe();
       return typeof late === 'string' && tree.exists(late);
@@ -733,13 +802,15 @@ export function procfsBridge<T extends SyncFsPosixBridge>(
       open?: boolean,
       handle?: number,
       want?: number,
-      seen?: { gen?: number; nofollow?: boolean }
+      seen?: { gen?: number; nofollow?: boolean; ino?: number }
     ) => {
       if (handle !== undefined && snapshots.delete(handle)) return undefined;
       if (!held) return fs.hold?.(p, held, open, handle);
-      return via(p, snapshot, () => fs.hold?.(p, held, open, undefined, want, seen) ?? late(p));
+      return via(p, snapshot, () => freshHold(fs, toProc, snapshot, { p, open, want, seen }));
     },
     kept: (handle: number) => snapshots.has(handle) || fs.kept?.(handle) === true,
+    generatedSnapshot: (handle: number) => snapshots.has(handle),
+    physicalTop: tops,
     escape: (p: string) => (inProc(p) ? current(fs, tree, p, walk) : undefined),
     pinned: (handle: number) => {
       const bytes = snapshots.get(handle);

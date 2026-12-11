@@ -326,11 +326,31 @@ function directoryViews(
   };
 }
 
+function presence(
+  json: (req: FsRequest, label: string) => unknown
+): Pick<SyncFsPosixBridge, 'tops'> {
+  return {
+    tops: () => {
+      let found: unknown;
+      try {
+        found = json({ op: 'tops', path: '/' }, '/');
+      } catch (err) {
+        if ((err as { code?: unknown }).code === 'EINVAL') return undefined;
+        throw err;
+      }
+      if (!Array.isArray(found) || found.length !== 2) throw errnoError('EIO', '/');
+      if (!found.every((s) => typeof s === 'string')) throw errnoError('EIO', '/');
+      return found as string[];
+    },
+  };
+}
+
 function accessMethods(
   run: (req: FsRequest, label: string) => unknown,
   json: (req: FsRequest, label: string) => unknown
-): Pick<SyncFsPosixBridge, 'checkPath' | 'access' | 'detachedAccess'> {
+): Pick<SyncFsPosixBridge, 'checkPath' | 'access' | 'detachedAccess' | 'tops'> {
   return {
+    ...presence(json),
     detachedAccess: (path, inode, op, flags) => {
       run({ op: 'access', path, detached: { inode, op }, mode: flags }, path);
     },
