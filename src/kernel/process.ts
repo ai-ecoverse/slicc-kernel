@@ -86,6 +86,7 @@ import {
   OpenFile,
   openAccess,
   openPipe,
+  PIPEFS_DEV,
   pollFile,
 } from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
@@ -705,8 +706,6 @@ const directories = new WeakMap<OpenFile, OpenDirectory>();
 function identityKey(st: { ino?: number; dev?: number }, path: string): string {
   return st.ino === undefined ? path : `${st.dev ?? 0}:${st.ino}`;
 }
-
-const PIPEFS_DEV = 14;
 
 function objectId(file: KernelFile): number {
   return fileIdOf(file.tty ?? file.identity ?? file.pty ?? file);

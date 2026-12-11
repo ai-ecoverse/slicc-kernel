@@ -91,6 +91,7 @@ export interface PollState {
 }
 
 export const PATH_ONLY = 0o10000000;
+export const PIPEFS_DEV = 14;
 export const STATUS_FLAGS = 0o2000 | 0o4000;
 
 export interface KernelFile {
