@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
-import { openMeta } from '../../src/fs/meta.ts';
+import { IndexedDbMeta, openMeta, openMetaDb } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 
@@ -40,6 +40,27 @@ for (const owners of [false, true]) {
     assert.deepEqual(allWrites, [owners ? 2 : 1, 2]);
   });
 }
+
+test('ordering and an ordinary directory metadata write share one IndexedDB transaction', async (t) => {
+  const db = await openMetaDb(crypto.randomUUID(), new IDBFactory());
+  const meta = new IndexedDbMeta(db),
+    fs = new OpfsFs(memoryRoot(), meta);
+  t.after(() => meta.close());
+  await fs.mkdir('/p');
+  await fs.flushing.dir;
+  const tx = t.mock.method(db, 'transaction');
+  for (const mutate of [
+    () => fs.mkdir('/p/sub'),
+    () => fs.createExclusive('/p/new'),
+    () => fs.chmod('/p', 0o711),
+    () => fs.utimes('/p', new Date(4), new Date(5)),
+  ]) {
+    tx.mock.resetCalls();
+    await mutate();
+    await fs.flushing.dir;
+    assert.equal(tx.mock.calls.filter((c) => c.arguments[1] === 'readwrite').length, 1);
+  }
+});
 
 async function removalSnapshot(t, owners) {
   const root = memoryRoot(),

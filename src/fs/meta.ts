@@ -9,6 +9,8 @@ export interface MetaEntry {
   mtimeMs?: number;
   mtimeFor?: number;
   timesAt?: number;
+  directoryClock?: number;
+  clockBasis?: [number, number];
   ctimeAt?: number;
   mtimeAt?: number;
   timesBy?: string;
@@ -73,7 +75,22 @@ export type GuardedMove = (
   guard: MetaMoveGuard
 ) => Promise<boolean>;
 
+export function directoryOrder(entry: MetaEntry | undefined, field: 'mtimeAt' | 'ctimeAt'): number {
+  const recorded = entry?.[field];
+  const wall = entry?.timesAt ?? -1;
+  const basis = entry?.clockBasis;
+  const legacy =
+    wall * 1000 + (basis && basis[1] === entry?.ctimeAt ? basis[1] - basis[0] * 1000 : 0);
+  if (entry?.ctimeAt !== undefined && legacy <= entry.ctimeAt) return recorded ?? -1;
+  return Math.max(recorded ?? -1, legacy);
+}
+
 export interface MetaStore {
+  withDirectoryOrder?<T>(
+    ms: number,
+    paths: readonly string[],
+    apply: (order: number) => T | Promise<T>
+  ): Promise<T>;
   get(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
   fresh?(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
   recoveryRead?(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
@@ -233,9 +250,14 @@ function checkAncestor(
   };
 }
 
-function settle<T>(transaction: IDBTransaction, value: () => T): Promise<T> {
+interface MetaTransaction {
+  store: IDBObjectStore;
+  done: Promise<void>;
+}
+
+function completion(transaction: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
-    transaction.oncomplete = () => resolve(value());
+    transaction.oncomplete = () => resolve();
     transaction.onabort = () =>
       reject(transaction.error ?? new Error('metadata transaction aborted'));
   });
@@ -306,7 +328,7 @@ export class IndexedDbMeta implements MetaStore {
 
   private async read({ entries, links }: ReadBatch): Promise<ReadResult> {
     this.settleRemoves();
-    const [transaction, store] = this.transaction('readonly');
+    const { done, store } = this.transaction('readonly');
     const result: ReadResult = { entries: new Map(), links: new Map() };
     for (const path of entries) {
       const request = store.get(path);
@@ -319,7 +341,8 @@ export class IndexedDbMeta implements MetaStore {
         request.onsuccess = () => void result.links.set(dir, request.result as MetaEntry[]);
       }
     }
-    return settle(transaction, () => result);
+    await done;
+    return result;
   }
 
   private changed(invalidation: Invalidation): void {
@@ -333,11 +356,51 @@ export class IndexedDbMeta implements MetaStore {
     return { ...this.counted };
   }
 
-  private transaction(mode: IDBTransactionMode): [IDBTransaction, IDBObjectStore] {
+  private directoryWrite?: MetaTransaction;
+
+  async withDirectoryOrder<T>(
+    ms: number,
+    paths: readonly string[],
+    apply: (order: number) => T | Promise<T>
+  ): Promise<T> {
+    this.settleRemoves();
+    const write = this.transaction('readwrite');
+    const { done, store } = write;
+    const root = store.get('/');
+    const prior = [...new Set(paths)].filter((p) => p !== '/').map((p) => store.get(p));
+    const applied = Promise.withResolvers<T>();
+    (prior.at(-1) ?? root).onsuccess = () => {
+      let order = Math.max(ms * 1000, (root.result?.directoryClock ?? -1) + 1);
+      for (const request of [root, ...prior])
+        order = Math.max(
+          order,
+          directoryOrder(request.result, 'mtimeAt') + 1,
+          directoryOrder(request.result, 'ctimeAt') + 1
+        );
+      store.put({ ...root.result, path: '/', directoryClock: order }).onsuccess = () => {
+        this.directoryWrite = write;
+        try {
+          applied.resolve(apply(order));
+        } catch (error) {
+          applied.reject(error);
+          store.transaction.abort();
+        } finally {
+          this.directoryWrite = undefined;
+        }
+      };
+    };
+    void done.catch(applied.reject);
+    const value = await applied.promise;
+    await done;
+    return value;
+  }
+
+  private transaction(mode: IDBTransactionMode): MetaTransaction {
+    if (mode === 'readwrite' && this.directoryWrite) return this.directoryWrite;
     if (mode === 'readonly') this.counted.reads++;
     else this.counted.writes++;
     const transaction = this.db.transaction(META_STORE, mode);
-    return [transaction, transaction.objectStore(META_STORE)];
+    return { store: transaction.objectStore(META_STORE), done: completion(transaction) };
   }
 
   async get(paths: readonly string[]): Promise<Array<MetaEntry | undefined>> {
@@ -352,16 +415,15 @@ export class IndexedDbMeta implements MetaStore {
   }
 
   async fresh(paths: readonly string[]): Promise<Array<MetaEntry | undefined>> {
-    const [transaction, store] = this.transaction('readonly');
+    const { done, store } = this.transaction('readonly');
     const requests = paths.map((path) => store.get(path));
-    return settle(transaction, () =>
-      requests.map((request) => (request.result as MetaEntry | undefined) ?? undefined)
-    );
+    await done;
+    return requests.map((request) => (request.result as MetaEntry | undefined) ?? undefined);
   }
 
   async update(path: string, change: MetaChange): Promise<void> {
     this.settleRemoves();
-    const [transaction, store] = this.transaction('readwrite');
+    const { done, store } = this.transaction('readwrite');
     const request = store.get(path);
     let next: MetaEntry | undefined;
     request.onsuccess = () => {
@@ -369,7 +431,7 @@ export class IndexedDbMeta implements MetaStore {
       if (next) store.put(next);
       else store.delete(path);
     };
-    await settle(transaction, () => undefined);
+    await done;
     this.changed({ paths: [path] });
     this.cache.set(path, next ?? null);
   }
@@ -377,7 +439,7 @@ export class IndexedDbMeta implements MetaStore {
   async updateMany(changes: ReadonlyArray<MetaUpdate>): Promise<void> {
     if (changes.length === 0) return;
     this.settleRemoves();
-    const [transaction, store] = this.transaction('readwrite');
+    const { done, store } = this.transaction('readwrite');
     const next = new Map<string, MetaEntry | null>();
     for (const { path, change, onVacatedAncestor } of changes) {
       const request = store.get(path);
@@ -393,7 +455,7 @@ export class IndexedDbMeta implements MetaStore {
         checkAncestor(store, parentOf(path), write, onVacatedAncestor);
       };
     }
-    await settle(transaction, () => undefined);
+    await done;
     if (next.size) this.changed({ paths: [...next.keys()] });
     for (const [path, entry] of next) this.cache.set(path, entry);
   }
@@ -423,7 +485,7 @@ export class IndexedDbMeta implements MetaStore {
     guard?: MetaMoveGuard
   ): Promise<boolean> {
     this.settleRemoves();
-    const [transaction, store] = this.transaction('readwrite');
+    const { done, store } = this.transaction('readwrite');
     const accept = guard ? guardedRead(store, to, guard) : undefined;
     if (!accept) {
       store.delete(to);
@@ -441,7 +503,7 @@ export class IndexedDbMeta implements MetaStore {
         placed = moved(root(source.result), to);
       } catch (err) {
         failure = err;
-        transaction.abort();
+        store.transaction.abort();
         return;
       }
       applied = true;
@@ -454,7 +516,7 @@ export class IndexedDbMeta implements MetaStore {
       store.put(placed);
       if (left) store.put(left);
     };
-    await settle(transaction, () => undefined).catch((err) => {
+    await done.catch((err) => {
       throw failure ?? err;
     });
     if (applied)
@@ -492,13 +554,13 @@ export class IndexedDbMeta implements MetaStore {
   }
 
   private async removeNow(paths: readonly string[], left?: MetaEntry): Promise<void> {
-    const [transaction, store] = this.transaction('readwrite');
+    const { done, store } = this.transaction('readwrite');
     for (const path of paths) {
       store.delete(path);
       store.delete(descendants(path));
     }
     if (left) store.put(left);
-    await settle(transaction, () => undefined);
+    await done;
     this.changed({ trees: paths });
     if (left) this.cache.set(left.path, left);
   }
@@ -513,7 +575,7 @@ export class IndexedDbMeta implements MetaStore {
     const batch = this.removing;
     if (batch.size === 0) return Promise.resolve();
     this.removing = new Map();
-    const [transaction, store] = this.transaction('readwrite');
+    const { done, store } = this.transaction('readwrite');
     for (const [path, seen] of batch) {
       const request = store.get(path);
       request.onsuccess = () => {
@@ -521,7 +583,7 @@ export class IndexedDbMeta implements MetaStore {
       };
     }
     const paths = [...batch.keys()];
-    return settle(transaction, () => void this.channel.postMessage({ paths }));
+    return done.then(() => this.channel.postMessage({ paths }));
   }
 
   async links(dir: string): Promise<MetaEntry[]> {
@@ -531,21 +593,21 @@ export class IndexedDbMeta implements MetaStore {
 
   async under(path: string): Promise<MetaEntry[]> {
     this.settleRemoves();
-    const [transaction, store] = this.transaction('readonly');
+    const { done, store } = this.transaction('readonly');
     const self = store.get(path);
     const below = store.getAll(descendants(path));
-    return settle(transaction, () =>
-      [self.result as MetaEntry | undefined, ...(below.result as MetaEntry[])].filter(
-        (entry): entry is MetaEntry => entry !== undefined
-      )
+    await done;
+    return [self.result as MetaEntry | undefined, ...(below.result as MetaEntry[])].filter(
+      (entry): entry is MetaEntry => entry !== undefined
     );
   }
 
   async all(): Promise<MetaEntry[]> {
     this.settleRemoves();
-    const [transaction, store] = this.transaction('readonly');
+    const { done, store } = this.transaction('readonly');
     const request = store.getAll();
-    return settle(transaction, () => request.result as MetaEntry[]);
+    await done;
+    return request.result as MetaEntry[];
   }
 }
 

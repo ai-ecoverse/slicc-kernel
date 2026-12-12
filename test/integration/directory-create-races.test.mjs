@@ -98,6 +98,54 @@ test('a legacy tab can update a new directory stamp and its newer write survives
   assert.deepEqual(times(await peer.stat('/p')), [now, now]);
 });
 
+test('a legacy directory row remains writable on both sides of a wall-clock rollback', async (t) => {
+  let now = 3000;
+  t.mock.method(Date, 'now', () => now);
+  const name = crypto.randomUUID(),
+    factory = new IDBFactory(),
+    root = memoryRoot();
+  await root.getDirectoryHandle('p', { create: true });
+  const legacy = await openMeta(name, factory),
+    writer = await openMeta(name, factory);
+  t.after(() => {
+    legacy.close();
+    writer.close();
+  });
+  await legacy.update('/p', () => ({
+    path: '/p',
+    mtimeFor: 0,
+    mtimeMs: 23,
+    ctimeMs: 9000,
+    timesAt: 9000,
+  }));
+  const gate = gateBatch(t, writer, (changes) => changes.length === 1 && changes[0].path === '/p');
+  const { OpfsFs: FreshTab } = await import('../../src/fs/opfs.ts?legacy-rollback');
+  const fs = new FreshTab(root, writer, undefined, { locks: null });
+  await fs.utimes('/p', new Date(1), new Date(2));
+  const initial = await fs.stat('/p');
+  assert.deepEqual([+initial.atime, ...times(initial)], [1, 2, 3000]);
+  now = 3100;
+  await fs.writeFile('/p/child', 'held');
+  await gate.entered;
+  try {
+    now = 3200;
+    await legacy.update('/p', (e) =>
+      e.timesAt < now ? { ...e, timesAt: now, mtimeMs: now, ctimeMs: now } : e
+    );
+    writer.forgetTrees(['/p']);
+    assert.deepEqual(times(await fs.stat('/p')), [3200, 3200]);
+  } finally {
+    gate.resume();
+    await fs.flushing.dir;
+  }
+  await fs.chmod('/p', 0o710);
+  now++;
+  await fs.writeFile('/p/after', 'keep');
+  await fs.flushing.dir;
+  const final = await fs.stat('/p');
+  assert.deepEqual([+final.atime, ...times(final)], [1, 3201, 3201]);
+});
+
 test('a suspended tab can update a directory after a fresh tab even if its performance clock stopped', async (t) => {
   const { OpfsFs: OtherTab } = await import('../../src/fs/opfs.ts?independent-clock');
   let elapsed = 100,
@@ -117,6 +165,58 @@ test('a suspended tab can update a directory after a fresh tab even if its perfo
   await fs.flushing.dir;
   assert.deepEqual(times(await fs.stat('/p')), [now, now]);
 });
+
+for (const operation of ['create', 'chmod']) {
+  test(`a reloaded tab orders ${operation} after a pending save across wall-clock rollback`, {
+    timeout: 10000,
+  }, async (t) => {
+    const { OpfsFs: OldTab } = await import(`../../src/fs/opfs.ts?before-rollback-${operation}`);
+    const { OpfsFs: NewTab } = await import(`../../src/fs/opfs.ts?after-rollback-${operation}`);
+    const factory = new IDBFactory(),
+      name = crypto.randomUUID(),
+      root = memoryRoot();
+    let now = 9000;
+    t.mock.method(Date, 'now', () => now);
+    const a = await openMeta(name, factory);
+    t.after(() => a.close());
+    const gate = gateBatch(t, a, (changes) => changes.length === 1 && changes[0].path === '/p');
+    const old = new OldTab(root, a, undefined, { locks: null });
+    await old.mkdir('/p');
+    await old.flushing.dir;
+    await old.utimes('/p', new Date(17), new Date(23));
+    now = 12000;
+    await old.writeFile('/p/first', 'old');
+    await gate.entered;
+    now = 3000;
+    const b = await openMeta(name, factory);
+    t.after(() => b.close());
+    const fresh = new NewTab(root, b, undefined, { locks: null });
+    try {
+      if (operation === 'create') await fresh.writeFile('/p/second', 'new');
+      else await fresh.chmod('/p', 0o700);
+      await fresh.flushing.dir;
+      const before = await fresh.stat('/p');
+      assert.deepEqual(
+        [+before.atime, ...times(before)],
+        [17, operation === 'create' ? 3000 : 23, 3000]
+      );
+    } finally {
+      gate.resume();
+      await old.flushing.dir;
+    }
+    b.forgetTrees(['/p']);
+    const after = await fresh.stat('/p');
+    assert.deepEqual(
+      [+after.atime, ...times(after)],
+      [17, operation === 'create' ? 3000 : 12000, 3000]
+    );
+    now++;
+    await old.writeFile('/p/third', 'resumed');
+    await old.flushing.dir;
+    b.forgetTrees(['/p']);
+    assert.deepEqual(times(await fresh.stat('/p')), [3001, 3001]);
+  });
+}
 
 for (const delayed of [false, true]) {
   test(`a peer’s drifting performance clock does not override later directory writes (delayed save: ${delayed})`, {
