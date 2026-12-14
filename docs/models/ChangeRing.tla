@@ -83,7 +83,7 @@
    descriptor's pending run, the kernel's own file nodes (VfsNode) and the stat caches that
    ChangeView.foreign switches. The workers of one WASI process's threads are workers here too.
 
-   Open, each a Broken configuration (README):
+   Open, each a Broken configuration:
      FixDirty   proposed, FALSE everywhere (#2591): fresh() would reread on a change also while
                 the file has unwritten pages (Pages.refresh keeping them). On main
                 RangedFile.reread returns early then, so a worker with one dirty page keeps

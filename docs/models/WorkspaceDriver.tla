@@ -97,7 +97,7 @@
    Neither guest case reproduced on the unfixed sliccBackend route (#2607, hosted attempt 2):
    independent backing reads before exit saw the truncate and the closed writer's last bytes
    while its guest reader remained open. The proposed truncate fix (#2606) gave the same guest
-   result. Neither switch is a shipped fix. See README, WorkspaceDriver, for the hosted controls.
+   result. Neither switch is a shipped fix.
 
    Code (compared with this model; `npm run models -- --stamp WorkspaceDriver` after comparing again):
      src/cloudflare/computer-driver.ts Draft.constructor 3131cf3c
