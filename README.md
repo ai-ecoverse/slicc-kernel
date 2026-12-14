@@ -309,7 +309,7 @@ npm run models      # the TLA+ models in docs/models/
 - **Unit tests** in `test/unit/` stay out of git. The pre-commit hook runs them and requires every changed line in `src/` to be covered.
 - **Models:** steps that can interleave across tabs, workers or a crash have a TLA+ model in [`docs/models/`](docs/models), checked with [everystate](https://github.com/mattzcarey/everystate), with a `Broken` configuration per guard that must fail.
 - **CI and releases:** `.github/workflows/ci.yml` runs slicc-shared-web's pipeline: lint, the integration tests on 8 shards, a staging deploy of `examples/cloudflare-computer`, and the Claude and Codex reviews. semantic-release publishes every push to `main` to npm; `fix`, `feat` and `perf` commits release, the rest don't.
-- **Repo rules:** no comments anywhere, and no documentation besides this README and `AGENTS.md`.
+- **Repo rules:** no comments in code, and no Markdown files besides this README and `AGENTS.md`; the models in `docs/models/` are TLA+, with their prose in their own headers.
 
 ## License
 
