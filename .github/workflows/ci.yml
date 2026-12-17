@@ -38,7 +38,7 @@ jobs:
         **/*guard*.test.*
         **/*security*.test.*
         test/integration/models.test.mjs
-      shards: 8
+      shards: 16
       timeout-minutes: 30
       review-timeout-minutes: 90
       deploy: sh tools/cf-staging.sh >> "$GITHUB_STEP_SUMMARY"
