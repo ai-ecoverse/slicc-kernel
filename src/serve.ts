@@ -23,6 +23,7 @@ import { type IntegrityReply, integrityAsker } from './integrity-relay.ts';
 import type { ClipboardHook } from './kernel/clipboard.ts';
 import type { DeviceHook, DeviceSpec } from './kernel/devices.ts';
 import { dialSocket, serveSocket } from './kernel/dial.ts';
+import { type Dmi, dmiOption } from './kernel/dmi.ts';
 import type { EmbedderHook, EmbedderKindPolicy } from './kernel/embedder.ts';
 import type { WasmWorkerLike } from './kernel/host.ts';
 import { CA_DB, caStore } from './kernel/net/network.ts';
@@ -75,6 +76,7 @@ export interface InitRequest {
   doh?: string | false;
   hostfs?: boolean;
   hostname?: string;
+  dmi?: Dmi;
   timeZone?: string;
   users?: UsersMode;
   protect?: ProtectInit;
@@ -582,6 +584,7 @@ function hostOptions(
   devices: ReturnType<typeof devicesAsker>
 ): {
   hostname?: string;
+  dmi?: Dmi;
   timeZone?: string;
   doh?: string | false;
   users?: UsersMode;
@@ -597,6 +600,7 @@ function hostOptions(
   return {
     cron: { lock: `slicc-kernel-cron:${req.metadata ?? META_DB}` },
     ...(req.hostname !== undefined ? { hostname: req.hostname } : {}),
+    ...dmiOption(req.dmi),
     ...(req.timeZone !== undefined ? { timeZone: req.timeZone } : {}),
     ...(req.doh !== undefined ? { doh: req.doh } : {}),
     ...(req.users !== undefined ? { users: req.users } : {}),
