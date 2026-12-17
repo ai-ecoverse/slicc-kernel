@@ -5185,6 +5185,20 @@ export class Launcher {
 
   private readonly peerGates = new Map<string, Array<Promise<() => void>>>();
 
+  private retiring(path: string): () => boolean {
+    const retire = this.held.retiring(path);
+    return () => {
+      if (this.peerKeeping(path) || this.pathMarks.inFlight(path)) return false;
+      retire();
+      return true;
+    };
+  }
+
+  private peerKeeping(path: string): boolean {
+    for (const key of this.peerGates.keys()) if (key.endsWith(`\0${path}`)) return true;
+    return false;
+  }
+
   private peerOptions(fs: KernelFs): { peers?: PeerKeeps; dirOwner?: NewOwner } {
     const peers = fs.peerKeeps?.();
     queueMicrotask(() => fs.servePeerKeeps?.(this.unlinked.id, this.peerKept()));
@@ -5330,6 +5344,8 @@ export class Launcher {
     const nodes = new VfsNodes(fs, (path) => this.released(path), entries);
     nodes.opened = (node) => this.nodeOpened(node);
     nodes.crowded = (path) => this.peerHeldPaths.has(path);
+    nodes.retiring = (path) => this.retiring(path);
+    nodes.others = () => this.openFiles;
     return nodes;
   }
 

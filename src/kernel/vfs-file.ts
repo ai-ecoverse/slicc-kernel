@@ -628,6 +628,10 @@ export class VfsNodes implements UnlinkHolder {
 
   crowded: ((path: string) => boolean) | undefined;
 
+  retiring: ((path: string) => () => boolean) | undefined;
+
+  others: (() => Iterable<VfsNodes>) | undefined;
+
   private readonly fs: VfsFileFs;
 
   readonly entries: Map<string, Promise<unknown>>;
@@ -677,16 +681,38 @@ export class VfsNodes implements UnlinkHolder {
   }
 
   createExclusive(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
-    return this.onEntry(path, async () => {
-      const node = this.byPath.get(path);
-      const held = node ? await node.serial(async () => node.holds()) : false;
-      if (held) throw fsError('EEXIST', path);
-      const exclusive = (this.fs as Partial<Pick<KernelFs, 'createExclusive'>>).createExclusive;
-      if (exclusive) return exclusive.call(this.fs, path, owner, into);
-      if (await present(this.fs, path)) throw fsError('EEXIST', path);
-      if (into) throw fsError('ENOTSUP', path);
-      await this.fs.writeFile(path, new Uint8Array(0), owner);
-    });
+    return this.onEntry(path, () => this.claimed(path, () => this.claim(path, owner, into)));
+  }
+
+  private displaced(path: string, node: VfsNode): void {
+    if (this.byPath.get(path) === node && !this.dropName(path, node)) node.detach();
+  }
+
+  private heldAcross(path: string): Array<[VfsNodes, VfsNode]> {
+    const found: Array<[VfsNodes, VfsNode]> = [];
+    for (const nodes of this.others?.() ?? [this]) {
+      const node = nodes.byPath.get(path);
+      if (node) found.push([nodes, node]);
+    }
+    return found;
+  }
+
+  async claimed(path: string, op: () => Promise<void>): Promise<void> {
+    const held = this.heldAcross(path);
+    for (const [, node] of held)
+      if (await node.serial(async () => node.holds())) throw fsError('EEXIST', path);
+    const retire = this.retiring?.(path);
+    await op();
+    if (retire && !retire()) return;
+    for (const [nodes, node] of held) await node.serial(async () => nodes.displaced(path, node));
+  }
+
+  private async claim(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
+    const exclusive = (this.fs as Partial<Pick<KernelFs, 'createExclusive'>>).createExclusive;
+    if (exclusive) return exclusive.call(this.fs, path, owner, into);
+    if (await present(this.fs, path)) throw fsError('EEXIST', path);
+    if (into) throw fsError('ENOTSUP', path);
+    await this.fs.writeFile(path, new Uint8Array(0), owner);
   }
 
   private async identity(path: string): Promise<string | undefined> {
@@ -1260,10 +1286,15 @@ export function keepingOpen(
             const at = fs.resolvePath('/', to);
             const key = await nodes.entryKey(at);
             const looked = !options.exclusive || nodes.holdsName(baseName(at));
-            if (looked && (await heldAt(fs, nodes, at)))
+            const keyed = options.exclusive && nodes.holding(key) !== undefined;
+            if (keyed || (looked && (await heldAt(fs, nodes, at))))
               return copyByBytes(this, from, to, options);
+            const copy = () => fs.copyFile?.(from, to, options) as Promise<void>;
             try {
-              await nodes.onEntry(key, () => fs.copyFile?.(from, to, options) as Promise<void>);
+              await nodes.onEntry(key, async () => {
+                if (options.exclusive) await nodes.claimed(key, copy);
+                else await copy();
+              });
             } catch (err) {
               if (looked || !(await heldAt(fs, nodes, at))) throw err;
               await copyByBytes(this, from, to, options);
