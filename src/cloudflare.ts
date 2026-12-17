@@ -20,6 +20,7 @@ import { sqliteRoot } from './cloudflare/sqlite-root.ts';
 import { OpfsFs } from './fs/opfs.ts';
 import { DEFAULT_USERS, fsError, modeOption } from './fs/types.ts';
 import type { ConnectOptions } from './index.ts';
+import { dmiOption } from './kernel/dmi.ts';
 import { type EmbedderHook, kindsOf } from './kernel/embedder.ts';
 import type { WasmWorkerLike } from './kernel/host.ts';
 import { sealedHooks } from './kernel/net/sealed-fetch.ts';
@@ -90,6 +91,7 @@ export type {
   FacadeSpec,
   FacadeSpecs,
 } from './facade/types.ts';
+export type { Dmi } from './kernel/dmi.ts';
 export type { FilesystemHandlers, OpenFlags, ServedFilesystem } from './mount/driver.ts';
 export { fsError } from './mount/driver.ts';
 export { type InProcessDriver, inProcessMount } from './mount/in-process.ts';
@@ -271,6 +273,7 @@ export async function createCloudflareKernel(
     ...(options.network?.tlsEngine ? { tlsEngine: options.network.tlsEngine } : {}),
     ...(options.processMounts !== undefined ? { processMounts: options.processMounts } : {}),
     ...(options.hostname !== undefined ? { hostname: options.hostname } : {}),
+    ...dmiOption(options.dmi),
     ...(options.timeZone !== undefined ? { timeZone: options.timeZone } : {}),
     users: options.users === undefined ? DEFAULT_USERS : options.users,
     ...(options.onDenial ? { onDenial: options.onDenial } : {}),

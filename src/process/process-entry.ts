@@ -1,5 +1,6 @@
 import { useBootTime } from '../kernel/boot-time.ts';
 import { useLocalClock } from '../kernel/cpu-clock.ts';
+import { useDmi } from '../kernel/dmi.ts';
 import {
   JS_THREAD_EXIT,
   JS_THREAD_INIT,
@@ -90,6 +91,7 @@ export function processEntry(
     const type = (data as { type?: string } | undefined)?.type;
     if (type !== WASM_THREAD_INIT && type !== WASM_PROCESS_INIT && type !== JS_THREAD_INIT) return;
     useBootTime((data as { boot?: unknown }).boot);
+    useDmi((data as { dmi?: unknown }).dmi);
     const refusal = sealOnce();
     if (type === JS_THREAD_INIT) {
       if (refusal) return failed(refusal.error);

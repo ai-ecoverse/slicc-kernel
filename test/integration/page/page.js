@@ -650,6 +650,7 @@ window.boot = async (options = {}) => {
       ...handles,
       ...(options.cdp ? { cdp: cdpHook } : {}),
       ...(options.timeZone ? { timeZone: options.timeZone } : {}),
+      ...(options.dmi ? { dmi: options.dmi } : {}),
       ...(options.protect ? { protect: protection(options.protect) } : {}),
       ...(options.clipboard ? { clipboard: clipboardHook } : {}),
       ...(options.sealedFetch ? { sealed: sealedFetchHook } : {}),

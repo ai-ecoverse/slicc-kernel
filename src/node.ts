@@ -33,6 +33,7 @@ import type {
 } from './index.ts';
 import type { ClipboardHook } from './kernel/clipboard.ts';
 import { type DeviceHook, devicesHook } from './kernel/devices.ts';
+import { type Dmi, dmiOption } from './kernel/dmi.ts';
 import { type EmbedderHook, kindsOf } from './kernel/embedder.ts';
 import type { WasmWorkerLike } from './kernel/host.ts';
 import type { RouteTable } from './kernel/net/routes.ts';
@@ -140,6 +141,7 @@ export type {
   DeviceStamp,
   DeviceStreams,
 } from './kernel/devices.ts';
+export type { Dmi } from './kernel/dmi.ts';
 export type {
   EmbedderHook,
   EmbedderKindPolicy,
@@ -212,6 +214,7 @@ export interface NodeKernelOptions {
   cdpLease?: CdpLeaseOptions;
   facades?: FacadeSpecs;
   hostname?: string;
+  dmi?: Dmi;
   timeZone?: string;
   users?: UsersMode;
   onDenial?: DenialHook;
@@ -788,6 +791,7 @@ export async function createNodeKernel(options: NodeKernelOptions = {}): Promise
     ...(lease ? { leaseTag: lease.tag, cdp: leaseHook(lease) } : {}),
     ...(options.facades ? { facades: options.facades } : {}),
     ...(options.hostname !== undefined ? { hostname: options.hostname } : {}),
+    ...dmiOption(options.dmi),
     timeZone,
     users: options.users === undefined ? DEFAULT_USERS : options.users,
     ...(options.onDenial ? { onDenial: options.onDenial } : {}),

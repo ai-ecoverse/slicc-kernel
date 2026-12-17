@@ -25,6 +25,7 @@ import { DEFAULT_USERS, type UsersMode } from './fs/types.ts';
 import { integrityAnswerer } from './integrity-relay.ts';
 import type { ClipboardHook } from './kernel/clipboard.ts';
 import { type DeviceHook, type DeviceSpec, devicesHook } from './kernel/devices.ts';
+import { type Dmi, dmiOf, dmiOption } from './kernel/dmi.ts';
 import { type EmbedderHook, kindsOf } from './kernel/embedder.ts';
 import { isHostname } from './kernel/net/loopback-names.ts';
 import type { TransportCall } from './kernel/net/remote-transport.ts';
@@ -104,6 +105,7 @@ export type {
   DeviceStamp,
   DeviceStreams,
 } from './kernel/devices.ts';
+export type { Dmi } from './kernel/dmi.ts';
 export type {
   EmbedderHook,
   EmbedderKindPolicy,
@@ -247,6 +249,7 @@ export interface KernelOptions {
   cdpLease?: CdpLeaseOptions;
   facades?: FacadeSpecs;
   hostname?: string;
+  dmi?: Dmi;
   timeZone?: string;
   users?: UsersMode;
   onDenial?: DenialHook;
@@ -485,6 +488,7 @@ async function initCall(
     ...(options.cdp ? { cdp: true } : {}),
     ...facadesInit(options.facades),
     ...(options.hostname !== undefined ? { hostname: options.hostname } : {}),
+    ...dmiOption(options.dmi),
     ...(options.timeZone !== undefined ? { timeZone: options.timeZone } : {}),
     users: options.users === undefined ? DEFAULT_USERS : options.users,
     ...(options.onDenial ? { denials: true } : {}),
@@ -724,6 +728,7 @@ function checkOptions(options: KernelOptions): CdpLeaseOptions | undefined {
     throw new Error(`not a host name: ${String(options.hostname)}`);
   }
   if (options.timeZone !== undefined) systemTimeZone(options.timeZone);
+  dmiOf(options.dmi);
   if (options.protect) protectInit(options.protect);
   if (options.devices) devicesHook(options.devices);
   integrityOptions(options.protect?.integrity);

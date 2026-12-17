@@ -70,6 +70,7 @@ Every option is optional. The ones you are most likely to set:
 | `onDenial` | called for every permission check that fails |
 | `protect` | `{ paths, writers? }`: directories no process may change, root included |
 | `hostname`, `timeZone` | the node name (default `slicc`) and IANA time zone (default the browser's) |
+| `dmi` | firmware and product strings for [`/sys/class/dmi/id`](#sys), such as `{ bios_vendor, bios_version, bios_date, bios_release, sys_vendor, product_name }` |
 | `hostfs`, `onMountPending` | hooks for host folders and user-picked folders (see [Mounts](#mounts)) |
 | `sealed`, `clipboard`, `requests`, `devices` | the page's side of [`/dev/sealed`](#devsealed), [`/dev/clipboard`](#devclipboard), [`/dev/embedder`](#devembedder) and serial ports |
 | `cdp`, `facades` | a browser for programs to drive, and loopback ports the page serves (see [Network](#network)) |
@@ -272,6 +273,8 @@ Every process has `/proc/<pid>/` with `cmdline`, `status`, `stat`, `fd/`, `cwd`,
 ### `/sys`
 
 A read-only tree describing the serial devices: `/sys/class/tty/<name>` with `dev` and `uevent`, and, for a device added with USB details (`sys: { idVendor, idProduct, … }`), the USB device directories with vendor, product and serial that Linux tools read.
+
+With the `dmi` option, `/sys/class/dmi/id` links to `/sys/devices/virtual/dmi/id`, which holds one file per field given, the value and a newline, as Linux shows the firmware's DMI table. So `cat /sys/class/dmi/id/bios_version` names the firmware a program runs on. The fields are those Linux shows to every user: `bios_vendor`, `bios_version`, `bios_date`, `bios_release`, `ec_firmware_release`, `sys_vendor`, `product_name`, `product_version`, `product_sku`, `product_family`, `board_vendor`, `board_name`, `board_version`, `board_asset_tag`, `chassis_vendor`, `chassis_type`, `chassis_version` and `chassis_asset_tag`. Serial numbers and UUIDs, which Linux shows only to root, aren't among them. Each value is a printable string of at most 255 characters. Any other field or value makes `createKernel` reject. Without the option there is no `/sys/class/dmi`.
 
 ## What you can rely on
 
