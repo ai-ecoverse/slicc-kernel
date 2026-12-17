@@ -97,6 +97,62 @@ for (const kind of ['claiming', 'portable']) {
   });
 }
 
+for (const kind of ['claiming', 'portable']) {
+  for (const [tool, route] of [
+    ['copytest', 'path_copy_file'],
+    ['copyhost', 'ctx.fs.copyFile'],
+  ]) {
+    test(`an exclusive copy by ${route} from a process that holds another file open doesn't look its new name up for an open alias first: on a ${kind} root it costs within half an OPFS lookup of a copy with nothing open, against one more lookup per copied file before (#2668)`, {
+      timeout: 120_000,
+    }, async (t) => {
+      const bash = await booted(t, kind === 'portable');
+      const r = await bash(
+        `mkdir -p /home/n/s /home/n/t /home/n/d /home/n/e && for i in $(seq 0 39); do head -c 3000 /dev/urandom > /home/n/s/f$i; head -c 3000 /dev/urandom > /home/n/t/f$i; done && ${tool} many /home/n/s /home/n/d 40 && exec 3< /home/n/s/f0 && ${tool} many /home/n/t /home/n/e 40 && for i in $(seq 0 39); do same /home/n/t/f$i /home/n/e/f$i || echo differs $i; done`
+      );
+      assert.equal(r.status, 0, r.stderr);
+      const [alone, open, ...rest] = r.stdout.trim().split('\n');
+      assert.deepEqual(rest, []);
+      const [plain, [calls, lookups, requests]] = [alone, open].map((line) =>
+        line.split(' ').map((v) => Number(v) / 40)
+      );
+      console.log(
+        `${kind} root, ${route}, per exclusive copy with a file open: ${calls.toFixed(2)} kernel calls, ${lookups.toFixed(2)} OPFS lookups, ${requests.toFixed(2)} OPFS requests; with nothing open ${plain[1].toFixed(2)} lookups`
+      );
+      assert.ok(calls <= 1.5, `${calls} kernel calls per copy`);
+      assert.ok(
+        lookups - plain[1] < 0.5,
+        `${lookups} OPFS lookups per copy, ${plain[1]} with nothing open`
+      );
+      assert.ok(lookups >= 1, `${lookups} OPFS lookups per copy`);
+    });
+  }
+}
+
+test('an exclusive copy onto a file its process holds open, by its name, through a symlinked parent or as a hard link, on the root or on another mount, fails with EEXIST and leaves the file as it was, by path_copy_file and by ctx.fs.copyFile (#2668)', {
+  timeout: 120_000,
+}, async (t) => {
+  const bash = await booted(t, true);
+  const r = await bash(
+    [
+      'mkdir -p /home/e && printf src > /home/e/src',
+      'for at in /home/e /dev/shm/e; do mkdir -p $at/real && ln -s $at/real $at/alias && printf kept > $at/real/t; done',
+      'ln /dev/shm/e/real/t /dev/shm/e/hard',
+      'exec 3< /home/e/real/t 4< /dev/shm/e/real/t',
+      'for tool in copytest copyhost; do for to in /home/e/real/t /home/e/alias/t /dev/shm/e/real/t /dev/shm/e/alias/t /dev/shm/e/hard; do $tool copy /home/e/src $to 644 1; done; done',
+      'cat /home/e/real/t /dev/shm/e/real/t; echo',
+    ].join('\n')
+  );
+  assert.equal(r.status, 0, r.stderr);
+  const refused = [
+    '/home/e/real/t',
+    '/home/e/alias/t',
+    '/dev/shm/e/real/t',
+    '/dev/shm/e/alias/t',
+    '/dev/shm/e/hard',
+  ].map((to) => `copy ${to}: File exists`);
+  assert.deepEqual(r.stdout.trim().split('\n'), [...refused, ...refused, 'keptkept']);
+});
+
 test('a watch on the real directory hears an exclusive copy made through a symlinked parent, by path_copy_file and by ctx.fs.copyFile, and a plain copy through a symlink to a file in it, and once the parent link points elsewhere only that directory hears the next one (#2389)', {
   timeout: 120_000,
 }, async (t) => {
