@@ -715,6 +715,7 @@ function merge(
 export class LinkSync {
   private count = 0;
   private gen = 0;
+  private readonly own = new Set<number>();
 
   readonly linker: WasixLinker;
   private readonly call: (req: WasmSyscall) => unknown;
@@ -762,12 +763,21 @@ export class LinkSync {
   }
 
   private publish(record: LinkRecord): void {
-    const since = this.call({ op: 'dl-log', append: record, from: this.count }) as LinkRecord[];
-
-    for (const r of since.slice(0, -1)) this.linker.replay(r);
-    this.count += since.length;
+    const from = this.count;
+    const since = this.call({ op: 'dl-log', append: record, from }) as LinkRecord[];
+    this.own.add(from + since.length - 1);
+    this.apply(since, from);
     this.bump();
     this.catchUp();
+  }
+
+  private apply(records: readonly LinkRecord[], from: number): void {
+    for (const [i, record] of records.entries()) {
+      const at = from + i;
+      if (at < this.count) continue;
+      if (!this.own.delete(at)) this.linker.replay(record);
+      this.count = Math.max(this.count, at + 1);
+    }
   }
 
   current(): void {
@@ -777,9 +787,8 @@ export class LinkSync {
   catchUp(): void {
     for (;;) {
       const gen = this.ids ? Atomics.load(this.ids, DL_GEN) : 0;
-      const since = this.call({ op: 'dl-log', from: this.count }) as LinkRecord[];
-      for (const r of since) this.linker.replay(r);
-      this.count += since.length;
+      const from = this.count;
+      this.apply(this.call({ op: 'dl-log', from }) as LinkRecord[], from);
       if (!this.ids || Atomics.load(this.ids, DL_GEN) === gen) {
         this.gen = gen;
         return;
