@@ -5345,6 +5345,7 @@ export class Launcher {
     nodes.opened = (node) => this.nodeOpened(node);
     nodes.crowded = (path) => this.peerHeldPaths.has(path);
     nodes.retiring = (path) => this.retiring(path);
+    nodes.others = () => this.openFiles;
     return nodes;
   }
 

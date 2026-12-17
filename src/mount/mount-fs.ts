@@ -266,7 +266,9 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
 
   isKept(path: string): boolean {
     const ids = this.handlesAt(path);
-    return ids.length === 0 ? this.unlinked.has(path) : ids.every((id) => this.keptHandles.has(id));
+    return ids.length === 0
+      ? this.unlinked.has(path)
+      : ids.every((id) => this.keptHandles.has(id) || this.retired.has(id));
   }
 
   private handlesAt(path: string): number[] {
@@ -353,7 +355,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
 
   boundAt(path: string, fid: string | undefined): number[] {
     return this.handlesAt(path).filter(
-      (id) => !this.keptHandles.has(id) && this.bound.get(id)?.fid === fid
+      (id) => !this.keptHandles.has(id) && !this.retired.has(id) && this.bound.get(id)?.fid === fid
     );
   }
 
@@ -364,7 +366,9 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   }
 
   keep(path: string, file: KeptFile): void {
-    const fresh = this.handlesAt(path).filter((id) => !this.keptHandles.has(id));
+    const fresh = this.handlesAt(path).filter(
+      (id) => !this.keptHandles.has(id) && !this.retired.has(id)
+    );
     for (const id of fresh) this.keptHandles.set(id, file);
     this.uses.set(file, Math.max(fresh.length, 1));
     this.unlinked.set(path, file);

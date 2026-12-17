@@ -630,6 +630,8 @@ export class VfsNodes implements UnlinkHolder {
 
   retiring: ((path: string) => () => boolean) | undefined;
 
+  others: (() => Iterable<VfsNodes>) | undefined;
+
   private readonly fs: VfsFileFs;
 
   readonly entries: Map<string, Promise<unknown>>;
@@ -679,23 +681,30 @@ export class VfsNodes implements UnlinkHolder {
   }
 
   createExclusive(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
-    return this.onEntry(path, async () => {
-      const node = this.byPath.get(path);
-      const held = node ? await node.serial(async () => node.holds()) : false;
-      if (held) throw fsError('EEXIST', path);
-      const retired = await this.claimed(path, () => this.claim(path, owner, into));
-      if (retired && node) await node.serial(async () => this.displaced(path, node));
-    });
+    return this.onEntry(path, () => this.claimed(path, () => this.claim(path, owner, into)));
   }
 
   private displaced(path: string, node: VfsNode): void {
     if (this.byPath.get(path) === node && !this.dropName(path, node)) node.detach();
   }
 
-  async claimed(path: string, op: () => Promise<void>): Promise<boolean> {
+  private heldAcross(path: string): Array<[VfsNodes, VfsNode]> {
+    const found: Array<[VfsNodes, VfsNode]> = [];
+    for (const nodes of this.others?.() ?? [this]) {
+      const node = nodes.byPath.get(path);
+      if (node) found.push([nodes, node]);
+    }
+    return found;
+  }
+
+  async claimed(path: string, op: () => Promise<void>): Promise<void> {
+    const held = this.heldAcross(path);
+    for (const [, node] of held)
+      if (await node.serial(async () => node.holds())) throw fsError('EEXIST', path);
     const retire = this.retiring?.(path);
     await op();
-    return retire ? retire() : true;
+    if (retire && !retire()) return;
+    for (const [nodes, node] of held) await node.serial(async () => nodes.displaced(path, node));
   }
 
   private async claim(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
