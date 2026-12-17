@@ -93,7 +93,7 @@
     "@ai-ecoverse/wasm-imagemagick": "7.1.2-38-1",
     "@ai-ecoverse/wasm-imagemagick-heif": "7.1.2-38-1",
     "@ai-ecoverse/wasm-jq": "1.8.2-6",
-    "@ai-ecoverse/wasm-procps": "4.0.7-6",
+    "@ai-ecoverse/wasm-procps": "4.0.8-1",
     "@ai-ecoverse/wasm-screen": "5.0.1-16",
     "@ai-ecoverse/wasm-sqlite3": "3.55.0-1",
     "@ai-ecoverse/wasm-tar": "1.35.0-9",
