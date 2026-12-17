@@ -555,8 +555,8 @@ export class UnlinkedKeeper {
         }
       }
     };
-    await take();
     gated();
+    await take();
     const held = new Map<string, UnlinkHolder[]>();
     const hidden = new Map<string, string>();
     const moved: Array<() => void> = [];
