@@ -191,6 +191,13 @@ export class HeldSet extends Set<HeldPaths> {
     }
   }
 
+  retiring(path: string): () => void {
+    const found = [...this].map((holds) => [holds, holds.keyOf(path), holds.liveAt(path)] as const);
+    return () => {
+      for (const [holds, key, ids] of found) holds.retire(key, ids);
+    };
+  }
+
   async bindIds(id: (path: string) => Promise<string | undefined> | undefined): Promise<void> {
     for (const holds of [...this]) await holds.bindIds(id);
   }
@@ -235,6 +242,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   >();
   private readonly modes = new Map<number, number>();
   private readonly doubted = new Map<number, number>();
+  private readonly retired = new Set<number>();
   private doubts = 0;
 
   onIdle?: (path: string) => void;
@@ -277,6 +285,19 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     handle: number
   ): { ino: number; fid?: string; mounted?: MountedFileExtent } | undefined {
     return this.bound.get(handle);
+  }
+
+  liveAt(path: string): number[] {
+    return this.handlesAt(this.keyOf(path)).filter((id) => !this.keptHandles.has(id));
+  }
+
+  retire(key: string, ids: readonly number[]): void {
+    for (const id of ids)
+      if (this.handles.get(id) === key && !this.keptHandles.has(id)) this.retired.add(id);
+  }
+
+  isRetired(handle: number): boolean {
+    return this.retired.has(handle);
   }
 
   boundIno(handle: number): { ino: number; fid?: string; doubt: number } | undefined {
@@ -408,6 +429,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     if (handle !== undefined) {
       const kept = this.keptHandles.get(handle);
       this.handles.delete(handle);
+      this.retired.delete(handle);
       this.modes.delete(handle);
       this.keptHandles.delete(handle);
       if (kept) this.letGo(kept);
@@ -418,6 +440,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
       this.opens.delete(key);
       for (const id of this.handlesAt(key)) {
         this.handles.delete(id);
+        this.retired.delete(id);
         this.modes.delete(id);
       }
       const kept = this.unlinked.get(key);

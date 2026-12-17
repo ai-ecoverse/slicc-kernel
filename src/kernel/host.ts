@@ -597,6 +597,7 @@ function holdingToken(
       holds.hold(path, on, open, real, handle, ino, fid, access, mounted),
     accessOf: (handle) => holds.accessOf(handle),
     boundIno: holds.boundIno.bind(holds),
+    retired: holds.isRetired.bind(holds),
     heldIdentity: holds.heldIdentity.bind(holds),
     trust: holds.trust.bind(holds),
     keptFor: (handle) => holds.keptFor(handle),

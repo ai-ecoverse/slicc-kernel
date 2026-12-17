@@ -1086,6 +1086,10 @@ async function keptOr(entry: SyncFsTokenEntry, path: string, handle?: number): P
   if (handle !== undefined) {
     const hidden = entry.keptFor?.(handle)?.hidden;
     if (hidden !== undefined) return hidden;
+    if (entry.retired?.(handle)) {
+      staleFds++;
+      throw syncError('ESTALE', path);
+    }
     const at = entry.heldAt?.(handle) ?? path;
     await bound(entry, at, handle);
     return at;
