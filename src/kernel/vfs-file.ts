@@ -1259,7 +1259,7 @@ export function keepingOpen(
             await nodes.flushLinked(source);
             const at = fs.resolvePath('/', to);
             const key = await nodes.entryKey(at);
-            if (!options.exclusive && (await heldAt(fs, nodes, at)))
+            if (options.exclusive ? nodes.holding(at) : await heldAt(fs, nodes, at))
               return copyByBytes(this, from, to, options);
             try {
               await nodes.onEntry(key, () => fs.copyFile?.(from, to, options) as Promise<void>);
