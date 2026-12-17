@@ -128,7 +128,7 @@ for (const kind of ['claiming', 'portable']) {
   }
 }
 
-test('an exclusive copy onto a file its process holds open, by its name or through a symlinked parent, on the root or on another mount, fails with EEXIST and leaves the file as it was, by path_copy_file and by ctx.fs.copyFile (#2668)', {
+test('an exclusive copy onto a file its process holds open, by its name, through a symlinked parent or as a hard link, on the root or on another mount, fails with EEXIST and leaves the file as it was, by path_copy_file and by ctx.fs.copyFile (#2668)', {
   timeout: 120_000,
 }, async (t) => {
   const bash = await booted(t, true);
@@ -136,8 +136,9 @@ test('an exclusive copy onto a file its process holds open, by its name or throu
     [
       'mkdir -p /home/e && printf src > /home/e/src',
       'for at in /home/e /dev/shm/e; do mkdir -p $at/real && ln -s $at/real $at/alias && printf kept > $at/real/t; done',
+      'ln /dev/shm/e/real/t /dev/shm/e/hard',
       'exec 3< /home/e/real/t 4< /dev/shm/e/real/t',
-      'for tool in copytest copyhost; do for to in /home/e/real/t /home/e/alias/t /dev/shm/e/real/t /dev/shm/e/alias/t; do $tool copy /home/e/src $to 644 1; done; done',
+      'for tool in copytest copyhost; do for to in /home/e/real/t /home/e/alias/t /dev/shm/e/real/t /dev/shm/e/alias/t /dev/shm/e/hard; do $tool copy /home/e/src $to 644 1; done; done',
       'cat /home/e/real/t /dev/shm/e/real/t; echo',
     ].join('\n')
   );
@@ -147,6 +148,7 @@ test('an exclusive copy onto a file its process holds open, by its name or throu
     '/home/e/alias/t',
     '/dev/shm/e/real/t',
     '/dev/shm/e/alias/t',
+    '/dev/shm/e/hard',
   ].map((to) => `copy ${to}: File exists`);
   assert.deepEqual(r.stdout.trim().split('\n'), [...refused, ...refused, 'keptkept']);
 });

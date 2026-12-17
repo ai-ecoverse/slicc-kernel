@@ -1259,12 +1259,13 @@ export function keepingOpen(
             await nodes.flushLinked(source);
             const at = fs.resolvePath('/', to);
             const key = await nodes.entryKey(at);
-            if (options.exclusive ? nodes.holding(at) : await heldAt(fs, nodes, at))
+            const looked = !options.exclusive || nodes.holdsName(baseName(at));
+            if (looked && (await heldAt(fs, nodes, at)))
               return copyByBytes(this, from, to, options);
             try {
               await nodes.onEntry(key, () => fs.copyFile?.(from, to, options) as Promise<void>);
             } catch (err) {
-              if (!options.exclusive || !(await heldAt(fs, nodes, at))) throw err;
+              if (looked || !(await heldAt(fs, nodes, at))) throw err;
               await copyByBytes(this, from, to, options);
             }
           },
