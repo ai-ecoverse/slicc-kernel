@@ -81,7 +81,7 @@ test('a pull request deploys staging through tools/cf-staging.sh, and the deploy
   });
 });
 
-test('the formal models are strict tests next to the pipeline default guard and security globs, pull requests skip quiet tests, and the tests whose inputs are repo files always run', () => {
+test('the formal models are strict tests next to the pipeline default guard and security globs, pull requests skip quiet tests, and the guard, security and staging rows and the tests whose inputs are repo files always run', () => {
   assert.match(
     ci,
     /\n {6}strict-tests: \|\n {8}\*\*\/\*guard\*\.test\.\*\n {8}\*\*\/\*security\*\.test\.\*\n {8}test\/integration\/models\.test\.mjs\n {6}[a-z]/
@@ -91,14 +91,20 @@ test('the formal models are strict tests next to the pipeline default guard and 
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
-  for (const file of [
+  for (const entry of [
+    '**/*guard*.test.*',
+    '**/*security*.test.*',
     'test/integration/models.test.mjs',
     'test/integration/lead-signals-tabs.test.mjs',
     'test/integration/workflows.test.mjs',
     'test/integration/cf/staging-tool.test.mjs',
+    'test/integration/cf/staging-key-guard.test.mjs',
+    'test/integration/cf/computer-cloudflare-staging.test.mjs',
+    'test/integration/cf/frozen-clock-staging.test.mjs',
   ])
-    assert.ok(always.includes(file), file);
-  for (const file of always) assert.ok(existsSync(new URL(`../../${file}`, import.meta.url)), file);
+    assert.ok(always.includes(entry), entry);
+  for (const entry of always.filter((entry) => !entry.includes('*')))
+    assert.ok(existsSync(new URL(`../../${entry}`, import.meta.url)), entry);
 });
 
 test('every shard runs npm test, whose test script loads the staging env guard', () => {
