@@ -3,14 +3,17 @@ import { test } from 'node:test';
 import { fingerprint, models, run, verdict } from './models.mjs';
 
 const REQUIRED = [
+  'ChangeRing',
   'HeldEnd',
   'HeldOpen',
   'LockService',
   'RemoteWatch',
   'RenameJournal',
   'SpawnFifo',
+  'SqliteRoot',
   'TlsListenerAdmission',
   'TlsListenerDelivery',
+  'WorkspaceDriver',
 ];
 
 test(`docs/models still has every required model: ${REQUIRED.join(', ')}`, () => {

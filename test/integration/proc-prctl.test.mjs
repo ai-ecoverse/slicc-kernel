@@ -61,7 +61,7 @@ for (const [abi, blocking] of [
         'bin/emprctl.wasm',
       ]);
     }
-    const gates = [3, 5].map((call) => ({
+    const gates = [1, 3, 5].map((call) => ({
       call,
       paused: Promise.withResolvers(),
       resume: Promise.withResolvers(),
@@ -101,14 +101,6 @@ for (const [abi, blocking] of [
         for (const [leaf, value] of links) {
           const path = `/proc/${targetPid}/${leaf}`;
           const peer = await k.run(['readlink', '-v', path], opts);
-          if (abi === 'glue' && leaf === 'cwd') {
-            assert.deepEqual(peer, {
-              status: 1,
-              stdout: '',
-              stderr: `readlink: ${path}: No such file or directory\n`,
-            });
-            continue;
-          }
           assert.deepEqual(
             peer,
             gate.call === 3

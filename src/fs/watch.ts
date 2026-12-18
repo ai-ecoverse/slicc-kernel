@@ -7,6 +7,7 @@ import {
   type PwriteOptions,
   rangedOps,
 } from './types.ts';
+import { joinName } from './walk.ts';
 
 export type WatchChange = { paths: string[] } | { overflow: true };
 
@@ -327,14 +328,16 @@ export class FsWatchers {
         this.emit(type, paths);
       };
     const reals = this.reals;
-    const realOf = async (path: string): Promise<string> => {
+    const realOf = async (path: string, created = false): Promise<string> => {
       const at = normalizePath(path);
       const known = reals.get(at);
       if (known !== undefined) return known;
       if (!fs.realpath) return at;
       let real: string;
       try {
-        real = await fs.realpath(at, true);
+        real = created
+          ? joinName(await fs.realpath(parentOf(at), true), baseOf(at))
+          : await fs.realpath(at, true);
       } catch {
         return at;
       }
@@ -345,7 +348,8 @@ export class FsWatchers {
     const content =
       <A extends [string, ...unknown[]]>(
         run: (...args: A) => Promise<void>,
-        types: (fresh: boolean, args: A) => WatchEventType[]
+        types: (fresh: boolean, args: A) => WatchEventType[],
+        creates = false
       ) =>
       async (...args: A) => {
         const at = normalizePath(args[0]);
@@ -355,7 +359,7 @@ export class FsWatchers {
           await run(...args);
           done = true;
         } finally {
-          const real = await realOf(at);
+          const real = await realOf(at, done && creates);
           const paths = real === at ? [at] : [at, real];
           this.report(paths);
           if (done) for (const type of types(fresh, args)) this.emit(type, paths);
@@ -392,7 +396,8 @@ export class FsWatchers {
             copyFile: (from: string, to: string, options: CopyOptions) =>
               content(
                 (_to: string) => fs.copyFile?.(from, to, options) as Promise<void>,
-                written
+                written,
+                options.exclusive === true
               )(to),
           }
         : {}),

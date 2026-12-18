@@ -15,6 +15,7 @@ import type {
   Terminal,
   TerminalOptions,
 } from '../index.ts';
+import type { Dmi } from '../kernel/dmi.ts';
 import type { EmbedderHook } from '../kernel/embedder.ts';
 import type { RouteTable } from '../kernel/net/routes.ts';
 import type { SealedOption } from '../kernel/net/sealed-fetch.ts';
@@ -51,6 +52,7 @@ export interface CloudflareKernelOptions {
   };
   processMounts?: ProcessMountPolicy;
   hostname?: string;
+  dmi?: Dmi;
   timeZone?: string;
   users?: UsersMode;
   onDenial?: DenialHook;

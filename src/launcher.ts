@@ -106,6 +106,7 @@ const NO_SESSION: EmbedderSession = { client: -1, uid: -1 };
 
 import type { CpuTimes } from './kernel/cpu-clock.ts';
 import { type Cred, copyCred, maySee, maySignal, ROOT, sameCred } from './kernel/cred.ts';
+import { type Dmi, dmiOf } from './kernel/dmi.ts';
 import { argvDigest, type Booked, TICKET_ENV } from './kernel/exec-ticket.ts';
 import {
   bytesSource,
@@ -306,6 +307,7 @@ export interface LauncherOptions {
   uplink?: NetworkUplink;
   doh?: string | false;
   hostname?: string;
+  dmi?: Dmi;
   timeZone?: string;
   users?: UsersMode;
   wasmMemories?: { ceiling?: number; idleMs?: number };
@@ -1109,6 +1111,12 @@ class CatalogCache {
   readonly declarations = new Map<string, BinfmtRule[]>();
 }
 
+function nodeName(given: string | undefined): string {
+  const hostname = given ?? DEFAULT_HOSTNAME;
+  if (!isHostname(hostname)) throw new Error(`not a host name: ${String(hostname)}`);
+  return hostname;
+}
+
 export class Launcher {
   private readonly emscripten: LauncherOptions['emscripten'];
   private readonly admit: LauncherOptions['admit'];
@@ -1211,6 +1219,7 @@ export class Launcher {
   readonly routes: Routes;
   readonly resolver: Resolver;
   readonly hostname: string;
+  readonly dmi: Dmi;
   readonly timeZone: string;
   readonly watchers = new FsWatchers();
   private readonly changes = new FileChanges();
@@ -1334,9 +1343,9 @@ export class Launcher {
     this.appended = appendedRoots(options.commands);
     this.cdp = new CdpHosts(options.cdp, options.leaseTag, (pid) => this.sessionOf(pid).client);
     this.facades = new FacadeHosts(options.facades);
-    const hostname = options.hostname ?? DEFAULT_HOSTNAME;
-    if (!isHostname(hostname)) throw new Error(`not a host name: ${String(hostname)}`);
+    const hostname = nodeName(options.hostname);
     this.hostname = hostname;
+    this.dmi = dmiOf(options.dmi);
     this.timeZone = systemTimeZone(options.timeZone, clockZone(options.cron?.clock));
     this.env = {
       ...networkEnv(hostname),
@@ -2512,7 +2521,10 @@ export class Launcher {
     await execDirLink(this.fs, '/', g);
     const visit = async (part: string) => {
       rootWalk?.check(this.mounts.rootVersion);
-      if (inSys(part)) return (sys ??= new SysTree(() => this.devices.list())).directoryLink(part);
+      if (inSys(part))
+        return (sys ??= new SysTree(() => this.devices.list(), undefined, this.dmi)).directoryLink(
+          part
+        );
       if (/^\/dev\/(?:fd$|(?:pts|serial)(?:\/|$)|tty(?:USB|ACM)\d+$)/.test(part))
         return execDevDirectory(
           part,
@@ -3640,8 +3652,7 @@ export class Launcher {
       program: req.program,
       changes: this.changes.sab,
       atRoot: (version, run) => this.mounts.atRoot(version, run),
-      hostname: this.hostname,
-      boot: this.boot,
+      ...this.machine(),
       ...this.heldFor(pid, cwdSlot),
       argv0: req.argv0,
       args: req.args,
@@ -3754,6 +3765,10 @@ export class Launcher {
       else this.zombies.add(pid);
     });
     return handle;
+  }
+
+  private machine(): { hostname: string; boot: number; dmi: Dmi } {
+    return { hostname: this.hostname, boot: this.boot, dmi: this.dmi };
   }
 
   private shownIds(req: StartRequest): { ppid?: number; shownPid?: number } {
@@ -5170,6 +5185,20 @@ export class Launcher {
 
   private readonly peerGates = new Map<string, Array<Promise<() => void>>>();
 
+  private retiring(path: string): () => boolean {
+    const retire = this.held.retiring(path);
+    return () => {
+      if (this.peerKeeping(path) || this.pathMarks.inFlight(path)) return false;
+      retire();
+      return true;
+    };
+  }
+
+  private peerKeeping(path: string): boolean {
+    for (const key of this.peerGates.keys()) if (key.endsWith(`\0${path}`)) return true;
+    return false;
+  }
+
   private peerOptions(fs: KernelFs): { peers?: PeerKeeps; dirOwner?: NewOwner } {
     const peers = fs.peerKeeps?.();
     queueMicrotask(() => fs.servePeerKeeps?.(this.unlinked.id, this.peerKept()));
@@ -5315,6 +5344,8 @@ export class Launcher {
     const nodes = new VfsNodes(fs, (path) => this.released(path), entries);
     nodes.opened = (node) => this.nodeOpened(node);
     nodes.crowded = (path) => this.peerHeldPaths.has(path);
+    nodes.retiring = (path) => this.retiring(path);
+    nodes.others = () => this.openFiles;
     return nodes;
   }
 

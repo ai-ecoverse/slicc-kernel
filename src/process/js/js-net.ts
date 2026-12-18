@@ -107,6 +107,7 @@ export interface JsConnection {
   readonly writable: WritableStream<Uint8Array>;
   close(): Promise<void>;
   reset(): Promise<void>;
+  stopReading(): Promise<void>;
 }
 
 export interface JsListener extends AsyncIterable<JsConnection> {
@@ -345,9 +346,11 @@ function wireRef(wire: unknown): FileRef {
 
 class Handles {
   private refs = new WeakMap<object, FileRef>();
+  private owners = new WeakMap<object, ReadOwner>();
 
-  bind<T extends object>(wrapper: T, ref: FileRef): T {
+  bind<T extends object>(wrapper: T, ref: FileRef, owner?: ReadOwner): T {
     this.refs.set(wrapper, ref);
+    if (owner) this.owners.set(wrapper, owner);
     return wrapper;
   }
 
@@ -356,6 +359,63 @@ class Handles {
     if (!ref) throw new JsCallError('EBADF', 'socket reference');
     return ref;
   }
+
+  secured<T extends object>(conn: T, extra: object): T {
+    const wrapper = Object.assign(Object.create(conn) as T, extra);
+    return this.bind(wrapper, this.get(conn), this.owners.get(conn));
+  }
+
+  async upgrade<T>(conn: object, run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } finally {
+      this.owners.get(conn)?.resume();
+    }
+  }
+}
+
+interface ReadOwner {
+  pull(deliver: (chunk: Uint8Array) => void): Promise<void>;
+  stop(): Promise<void>;
+  resume(): void;
+}
+
+function readOwner(
+  read: (signal: AbortSignal) => Promise<Uint8Array>,
+  closed: AbortSignal
+): ReadOwner {
+  let stopped: PromiseWithResolvers<void> | undefined;
+  let turn: { yielded: AbortController; done: Promise<void> } | undefined;
+  const resume = () => {
+    stopped?.resolve();
+    stopped = undefined;
+  };
+  closed.addEventListener('abort', resume, { once: true });
+  return {
+    async pull(deliver) {
+      for (;;) {
+        if (stopped) await stopped.promise;
+        const yielded = new AbortController();
+        const done = Promise.withResolvers<void>();
+        turn = { yielded, done: done.promise };
+        try {
+          deliver(await read(AbortSignal.any([closed, yielded.signal])));
+          return;
+        } catch (err) {
+          if (!yielded.signal.aborted || err !== yielded.signal.reason || closed.aborted) throw err;
+        } finally {
+          turn = undefined;
+          done.resolve();
+        }
+      }
+    },
+    stop() {
+      if (!closed.aborted) stopped ??= Promise.withResolvers<void>();
+      turn?.yielded.abort();
+      return turn?.done ?? Promise.resolve();
+    },
+    resume,
+  };
 }
 
 interface InetAddr {
@@ -487,7 +547,7 @@ async function serveOn(
       throw thrown ?? err;
     });
   }
-  return handles.bind(Object.assign(Object.create(conn), { tls: servedOf(wire) }), ref);
+  return handles.secured(conn, { tls: servedOf(wire) });
 }
 
 function discard(conn: JsConnection): Promise<void> {
@@ -758,13 +818,14 @@ function connectionOf(
     const r = await kernel.raw({ op: 'sock-shutdown', ...ref, how });
     if (!r.ok && r.errno === 'EBADF') throw new JsCallError(r.errno, 'shutdown');
   };
+  const owner = readOwner((signal) => secureCall(() => io.read(ref, signal), 'read'), stop.signal);
   const readable = new ReadableStream<Uint8Array>(
     {
-      async pull(controller) {
-        const chunk = await secureCall(() => io.read(ref, stop.signal), 'read');
-        if (chunk.length > 0) controller.enqueue(chunk);
-        else controller.close();
-      },
+      pull: (controller) =>
+        owner.pull((chunk) => {
+          if (chunk.length > 0) controller.enqueue(chunk);
+          else controller.close();
+        }),
       cancel: async () => void (await shut(SHUT_RD)),
     },
     { highWaterMark: 0 }
@@ -779,7 +840,12 @@ function connectionOf(
     abort: () => close(),
   });
   const reset = resetOf(kernel, ref, () => closed !== undefined, close);
-  return handles.bind({ fd: ref.fd, local, remote, readable, writable, close, reset }, ref);
+  const stopReading = () => owner.stop();
+  return handles.bind(
+    { fd: ref.fd, local, remote, readable, writable, close, reset, stopReading },
+    ref,
+    owner
+  );
 }
 
 export function netOps(
@@ -874,11 +940,7 @@ export function netOps(
       return done.ok && done.kind === 'json' ? done.json : undefined;
     })) as WireSession & Partial<FileRef>;
     const session = sessionOf(r);
-    if (socket)
-      return handles.bind(
-        Object.assign(Object.create(socket), { tls: session }),
-        handles.get(socket)
-      );
+    if (socket) return handles.secured(socket, { tls: session });
     return Object.assign(await connection(wireRef(r)), { tls: session });
   };
 
@@ -940,14 +1002,18 @@ export function netOps(
         );
       });
     },
-    secure: async (conn, tls) => {
-      if (tls.server !== true) return tlsConnect({ socket: conn }, tls);
-      return serve(conn, serveRequest(tls), undefined, tls.select, tls.handshakeTimeout);
-    },
+    secure: (conn, tls) =>
+      handles.upgrade(conn, async () => {
+        if (tls.server !== true) return tlsConnect({ socket: conn }, tls);
+        return serve(conn, serveRequest(tls), undefined, tls.select, tls.handshakeTimeout);
+      }),
     tlsContext: (options) => contextOf(kernel, io, handles, options),
     connect: (options) => {
       (options.signal ?? NEVER).throwIfAborted();
-      return options.tls ? tlsConnect(options, options.tls) : connect(options);
+      if (!options.tls) return connect(options);
+      const tls = options.tls;
+      if (!options.socket) return tlsConnect(options, tls);
+      return handles.upgrade(options.socket, () => tlsConnect(options, tls));
     },
   };
 }

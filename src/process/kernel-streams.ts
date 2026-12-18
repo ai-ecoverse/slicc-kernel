@@ -391,6 +391,11 @@ const UNOPENABLE: ReadonlyMap<number, string> = new Map([
   [0o120000, 'ELOOP'],
 ]);
 
+function pipeLink(stream: ProcessStream): string {
+  const st = stream.stream_ops.getattr?.(stream) as { ino?: number } | undefined;
+  return st?.ino === undefined ? (stream.path ?? '') : `pipe:[${st.ino}]`;
+}
+
 export class KernelStreams {
   private readonly refs = new Map<number, number>();
 
@@ -1276,6 +1281,7 @@ export class KernelStreams {
           return { ...getattr(stream), ...identity };
         },
       };
+      end.sliccLink = pipeLink;
     }
   }
 

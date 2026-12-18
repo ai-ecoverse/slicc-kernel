@@ -1,4 +1,5 @@
 import { sticky, W_OK } from '../../fs/access.ts';
+import { detachedLinks } from '../../fs/detached-inode.ts';
 import { inDevTree } from '../../fs/dev-removal.ts';
 import { longParent } from '../../fs/limits.ts';
 import { physicalLeaf, physicalPath } from '../../fs/physical-path.ts';
@@ -389,11 +390,11 @@ export class WasiHost {
     this.o = { ...o, kernel: { sys, call } };
     this.startCwd = o.cwd;
     this.fds = new WasiFds(this.o.kernel, o.fs);
+    const ownCwd = (p: string) => p === '/proc/self/cwd' || p === `/proc/${this.o.pid}/cwd`;
+    this.fds.ownCwd = ownCwd;
     this.fds.routedCwd = (p) => {
       const e = this.routedEntries?.get(AT_FDCWD);
-      return e?.type === 'dir' && (p === '/proc/self/cwd' || p === `/proc/${this.o.pid}/cwd`)
-        ? e.path
-        : undefined;
+      return e?.type === 'dir' && ownCwd(p) ? e.path : undefined;
     };
     this.fds.descendAlias = (path, suffix, kind, follow) =>
       this.descendAlias(path, suffix, kind, follow);
@@ -2150,7 +2151,7 @@ export class WasiHost {
         isDirectory: false,
         isFile: true,
         size: vfs.size,
-        ...(vfs.orphan && { nlink: 0 }),
+        ...(vfs.orphan && detachedLinks(vfs)),
       });
     if (vfs?.path) return this.statOrphanable(vfs.path, vfs.size, vfs.orphan, vfs.orphan);
     if (kind === 'stream') {

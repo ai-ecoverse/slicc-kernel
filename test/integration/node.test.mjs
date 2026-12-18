@@ -199,6 +199,7 @@ test('a command pnpm installs globally runs in the same shell, and is gone once 
   for (const name of ['wasm-bash', 'wasm-coreutils', 'wasm-tls-engine', 'wasi-pnpm']) {
     await install(kernel, name);
   }
+  const ripgrep = JSON.parse(await readFile(new URL('wasi-ripgrep/package.json', modules), 'utf8'));
   const term = await kernel.openTerminal(['bash', '-i'], { cwd: '/home' });
   let screen = '';
   term.onData = (bytes) => {
@@ -216,10 +217,10 @@ test('a command pnpm installs globally runs in the same shell, and is gone once 
   await until('before 127');
   assert.match(screen, /home \/usr\/local\/share\/pnpm/);
   term.write(
-    'pnpm add -g @ai-ecoverse/wasi-ripgrep >/dev/null && rg --version | head -1 && echo "added $((40+2))"\r'
+    `pnpm add -g @ai-ecoverse/wasi-ripgrep@${ripgrep.version} >/dev/null && rg --version | head -1 && echo "added $((40+2))"\r`
   );
   await until('added 42');
-  assert.match(screen, /ripgrep 15\.2\.0/);
+  assert.ok(screen.split(/[\r\n]/).includes(`ripgrep ${ripgrep.homescoop.upstream}`), screen);
   term.write(
     'pnpm remove -g @ai-ecoverse/wasi-ripgrep >/dev/null; rg --version 2>/dev/null; echo "removed $?"\r'
   );

@@ -3,6 +3,7 @@ import type { WasiForkState } from '../process/wasi/wasix-fork.ts';
 import type { LinkRecord } from '../process/wasi/wasix-linker.ts';
 import type { BlockedMask } from '../realm/sync-sab-wire.ts';
 import type { Cred } from './cred.ts';
+import type { Dmi } from './dmi.ts';
 import type { DeviceMeta, KernelFdKind } from './fd-table.ts';
 
 export const WASM_PROCESS_INIT = 'wasm-process-init';
@@ -141,6 +142,7 @@ export interface WasmProcessInitMsg {
   held?: HeldCwdInit;
   hostname?: string | undefined;
   boot?: number;
+  dmi?: Dmi | undefined;
   ppid?: number;
   umask?: number;
   cred?: Cred;

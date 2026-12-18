@@ -1,9 +1,11 @@
+import { detachedLinks } from '../../fs/detached-inode.ts';
 import { devCreation, devRemoval } from '../../fs/dev-removal.ts';
 import { longParent, overPath } from '../../fs/limits.ts';
 import { physicalPath } from '../../fs/physical-path.ts';
 import { inodeOf } from '../../fs/types.ts';
 import { joinName } from '../../fs/walk.ts';
 import type { Cred } from '../../kernel/cred.ts';
+import { PIPEFS_DEV } from '../../kernel/fd-table.ts';
 import { hostnameOf, hostsFile, initHostname } from '../../kernel/net/loopback-names.ts';
 import { PROC_FD_DIR_MODE } from '../../kernel/proc-info.ts';
 import type { FdInfo } from '../../kernel/process.ts';
@@ -225,7 +227,30 @@ export function fdTarget(ctx: EmContext, fd: number, display = false): string {
     if (info.fifo !== undefined) return info.fifo;
     if (display && info.fifoStat) return `pipe:[${info.fifoStat.ino}]`;
   }
+  if (display && e.pathOnly) return referenceTarget(ctx, fd);
   const target = devSync(devKernel(ctx), devResolveTarget(`/dev/fd/${fd}`));
+  return target ?? `pipe:[${fd}]`;
+}
+
+function referenceTarget(ctx: EmContext, fd: number): string {
+  let retained: SyncFsBridgeStat | undefined;
+  const kernel = {
+    json: (req: Parameters<EmContext['call']>[0]) => {
+      const answer = ctx.call(req);
+      if (req.op === 'fd-vfs-stat') retained = (answer as { stat?: SyncFsBridgeStat }).stat;
+      return answer;
+    },
+  };
+  const target = devSync(kernel, devResolveTarget(`/dev/fd/${fd}`));
+  const ino = retained?.ino;
+  if (
+    retained?.isFifo &&
+    retained.dev === PIPEFS_DEV &&
+    ino !== undefined &&
+    Number.isSafeInteger(ino) &&
+    ino > 0
+  )
+    return `pipe:[${ino}]`;
   return target ?? `pipe:[${fd}]`;
 }
 
@@ -284,7 +309,8 @@ function kernelFdStat(ctx: EmContext, fd: number, kind: string, pathOnly = false
     )
       return kernelFdStat(ctx, fd, kind);
     const base = st.stat ?? { isDirectory: false, isFile: true, size: st.size };
-    return emStat(ctx, st.path, { ...base, ...st.times, ...(st.orphan && { nlink: 0 }) }, st.size);
+    const links = st.orphan && detachedLinks(st);
+    return emStat(ctx, st.path, { ...base, ...st.times, ...links }, st.size);
   }
   if (kind === 'tty' || kind === 'device' || kind === 'stream') {
     return emStat(ctx, fdTarget(ctx, fd), devSync(devKernel(ctx), devFdStat(fd)));
@@ -478,7 +504,10 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
     if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
     return fd;
   }
-  if (flags & O_PATH) return heldPathOnly(ctx, alias, flags) ?? openPathOnly(ctx, target, flags);
+  if (flags & O_PATH) {
+    const named = alias === undefined || path.startsWith('/dev/') ? target : `/dev/fd/${alias}`;
+    return heldPathOnly(ctx, alias, flags) ?? openPathOnly(ctx, named, flags);
+  }
   const umask = ctx.host.umask();
   const created = flags & O_CREAT ? mode & 0o7777 & ~umask : undefined;
   const nofollow = (flags & O_NOFOLLOW) !== 0;

@@ -8,6 +8,23 @@ export interface DetachedInode {
   readonly: boolean;
 }
 
+export interface DetachedShown {
+  nlink?: number;
+}
+
+export function detachedShown(value: unknown): DetachedShown | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const { nlink } = value as { nlink?: unknown };
+  if (nlink === undefined) return {};
+  return Number.isSafeInteger(nlink) && (nlink as number) >= 0
+    ? { nlink: nlink as number }
+    : undefined;
+}
+
+export function detachedLinks(st: object): { nlink?: number } {
+  return detachedShown((st as { shown?: unknown }).shown) ?? { nlink: 0 };
+}
+
 export function detachedInode(st?: Partial<DetachedInode>): DetachedInode {
   return {
     uid: st?.uid ?? 0,

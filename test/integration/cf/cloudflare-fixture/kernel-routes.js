@@ -143,6 +143,41 @@ export class KernelRoutes {
     this.fetched = [];
     this.tree = new Map();
     this.next = 1;
+    this.faults = 0;
+  }
+
+  transaction(fn) {
+    return this.ctx.storage.transactionSync(() => {
+      const out = fn();
+      if (this.faults > 0) {
+        this.faults--;
+        throw new Error('SQLITE_IOERR: a transient failure the test asked for');
+      }
+      return out;
+    });
+  }
+
+  stored({ name }) {
+    const sql = this.ctx.storage.sql;
+    const key = new Uint8Array(name.length * 2);
+    for (let i = 0; i < name.length; i++) {
+      key[2 * i] = name.charCodeAt(i) >> 8;
+      key[2 * i + 1] = name.charCodeAt(i) & 0xff;
+    }
+    const rows = sql.exec('SELECT id, size FROM slicc_nodes WHERE name = ? AND dir = 0', key);
+    return rows.toArray().map(({ id, size }) => {
+      const parts = sql
+        .exec('SELECT data FROM slicc_chunks WHERE node = ? ORDER BY idx', id)
+        .toArray()
+        .map((row) => new Uint8Array(row.data));
+      const bytes = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+      let at = 0;
+      for (const part of parts) {
+        bytes.set(part, at);
+        at += part.length;
+      }
+      return { size, text: new TextDecoder().decode(bytes.subarray(0, size)) };
+    });
   }
 
   async mountTree({ target }) {
@@ -226,7 +261,7 @@ export class KernelRoutes {
               ...(max ? { max } : {}),
             },
             ...(persist
-              ? { sql: storage.sql, sqlite: { transaction: (fn) => storage.transactionSync(fn) } }
+              ? { sql: storage.sql, sqlite: { transaction: (fn) => this.transaction(fn) } }
               : {}),
             ...(network ? { network: this.network(doh) } : {}),
             ...(commands ? { commands: { append: commands } } : {}),
@@ -338,6 +373,24 @@ export class KernelRoutes {
         } catch (err) {
           return json({ thrown: String(err?.message ?? err), code: err?.code ?? null });
         }
+      case '/kernel/flush-fault':
+        this.faults = args.times;
+        return json({ ok: true });
+      case '/kernel/client-write': {
+        const attached = await attachKernel(await this.kernel.connect(), { locks: null });
+        const started = Date.now();
+        const outcome = await Promise.race([
+          attached.fs.writeFile(args.path, args.data).then(
+            () => ({ ok: true }),
+            (err) => ({ error: String(err?.message ?? err), code: err?.code ?? null })
+          ),
+          new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), args.waitMs)),
+        ]);
+        attached.close();
+        return json({ ...outcome, ms: Date.now() - started });
+      }
+      case '/kernel/stored':
+        return json({ files: this.stored(args) });
       case '/kernel/file-read':
         try {
           return json({ data: new TextDecoder().decode(await this.kernel.readFile(args.path)) });

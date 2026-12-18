@@ -1,3 +1,4 @@
+import { detachedLinks } from '../fs/detached-inode.ts';
 import type { Cred } from '../kernel/cred.ts';
 import type { DeviceNodeInfo } from '../kernel/devices.ts';
 import type { DeviceMeta, HeldMeta, PollState } from '../kernel/fd-table.ts';
@@ -160,10 +161,11 @@ function heldAttrs(value: unknown): object | undefined {
         times?: { atimeMs: number; mtimeMs: number; ctimeMs: number };
         size: number;
         orphan?: true;
+        shown?: unknown;
       }
     | undefined;
   if (!r?.times) return r?.stat;
-  return { ...r.stat, ...r.times, size: r.size, ...(r.orphan && { nlink: 0 }) };
+  return { ...r.stat, ...r.times, size: r.size, ...(r.orphan && detachedLinks(r)) };
 }
 
 function statusSys(

@@ -2,6 +2,7 @@ import { inSys } from '../fs/dev-removal.ts';
 import type { SyncFsBridgeStat } from '../realm/sync-fs-wire.ts';
 import { bootTime } from './boot-time.ts';
 import { DEVICE_NAME, type DeviceNodeInfo } from './devices.ts';
+import { type Dmi, dmiInfo } from './dmi.ts';
 
 export { inSys };
 
@@ -10,6 +11,9 @@ const VIRTUAL = '/sys/devices/virtual/tty';
 const CLASS = '/sys/class/tty';
 const USB_BUS = '/sys/bus/usb';
 const SERIAL_BUS = '/sys/bus/usb-serial';
+const DMI_PARENT = '/sys/class';
+const DMI_CLASS = `${DMI_PARENT}/dmi`;
+const DMI_ID = '/sys/devices/virtual/dmi/id';
 const ALWAYS = ['/sys/class/tty', '/sys/bus/usb', '/sys/bus/usb-serial', '/sys/devices'];
 const DIR_MODE = 0o40755;
 const FILE_MODE = 0o100444;
@@ -110,10 +114,19 @@ function addNode(layout: Layout, node: DeviceNodeInfo): void {
   layout.link(`${usb}/subsystem`, USB_BUS);
 }
 
-export function sysLayout(nodes: readonly DeviceNodeInfo[]): Map<string, Entry> {
+function addDmi(layout: Layout, dmi: Dmi): void {
+  const fields = Object.keys(dmi).sort();
+  if (fields.length === 0) return;
+  layout.link(`${DMI_CLASS}/id`, DMI_ID);
+  for (const field of fields) layout.file(`${DMI_ID}/${field}`, `${dmi[field]}\n`);
+  layout.link(`${DMI_ID}/subsystem`, DMI_CLASS);
+}
+
+export function sysLayout(nodes: readonly DeviceNodeInfo[], dmi: Dmi = {}): Map<string, Entry> {
   const layout = new Layout();
   for (const dir of ALWAYS) layout.dir(dir);
   for (const node of nodes) addNode(layout, node);
+  addDmi(layout, dmi);
   return layout.entries;
 }
 
@@ -162,21 +175,40 @@ function walked(path: string, follow: boolean): string | undefined {
 export class SysTree {
   private readonly source: () => readonly DeviceNodeInfo[];
   private readonly born: number | undefined;
+  private readonly dmi: Dmi | undefined;
   private built: Map<string, Entry> | undefined;
 
-  constructor(source: () => readonly DeviceNodeInfo[], born?: number) {
+  constructor(source: () => readonly DeviceNodeInfo[], born?: number, dmi?: Dmi) {
     this.source = source;
     this.born = born;
+    this.dmi = dmi;
+  }
+
+  static of(
+    devices: { list(): readonly DeviceNodeInfo[] } | undefined,
+    born?: number,
+    dmi?: Dmi
+  ): SysTree {
+    return new SysTree(() => devices?.list() ?? [], born, dmi);
+  }
+
+  private fields(): Dmi {
+    return this.dmi ?? dmiInfo();
   }
 
   private layout(): Map<string, Entry> {
-    this.built ??= sysLayout(this.source());
+    this.built ??= sysLayout(this.source(), this.fields());
     return this.built;
+  }
+
+  private fixed(at: string): boolean {
+    if (at === DMI_PARENT) return Object.keys(this.fields()).length === 0;
+    return FIXED.has(at);
   }
 
   private find(path: string, follow: boolean, listing = false): { at: string; entry: Entry } {
     const known = walked(path, follow);
-    if (known !== undefined && (!listing || FIXED.has(known)))
+    if (known !== undefined && (!listing || this.fixed(known)))
       return { at: known, entry: SKELETON.get(known) as Entry };
     const entries = this.layout();
     const at = walk(entries, path, follow);

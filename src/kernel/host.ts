@@ -38,6 +38,7 @@ import { type CpuTimes, ProcessClocks } from './cpu-clock.ts';
 import { type Cred, copyCred } from './cred.ts';
 import type { DeviceNodes } from './devices.ts';
 import { DirectoryTickets } from './directory-tickets.ts';
+import type { Dmi } from './dmi.ts';
 import type { EmbedderBroker } from './embedder.ts';
 import { type FdTable, kernelFdKind, type OpenFile, PATH_ONLY, STATUS_FLAGS } from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
@@ -103,6 +104,7 @@ export interface SpawnWasmOptions {
   pid: number;
   hostname?: string | undefined;
   boot?: number;
+  dmi?: Dmi | undefined;
   admission: Admission;
   atRoot?: AtRoot;
   changes?: SharedArrayBuffer;
@@ -502,6 +504,7 @@ export function processInit(
     cwd: opts.cwd,
     hostname: opts.hostname,
     ...(opts.boot !== undefined ? { boot: opts.boot } : {}),
+    dmi: opts.dmi,
     sab,
     umask,
     cred,
@@ -540,10 +543,11 @@ function workerInit(
 
 function inherited(
   opts: SpawnWasmOptions
-): Pick<WasmProcessOptions, 'ignored' | 'umask' | 'cred' | 'dumpable' | 'boot'> {
+): Pick<WasmProcessOptions, 'ignored' | 'umask' | 'cred' | 'dumpable' | 'boot' | 'dmi'> {
   return {
     ...(opts.ignored ? { ignored: opts.ignored } : {}),
     ...(opts.boot !== undefined ? { boot: opts.boot } : {}),
+    dmi: opts.dmi,
     ...(opts.umask !== undefined ? { umask: opts.umask } : {}),
     ...(opts.cred ? { cred: opts.cred } : {}),
     ...(opts.dumpable === false && { dumpable: false }),
@@ -593,6 +597,7 @@ function holdingToken(
       holds.hold(path, on, open, real, handle, ino, fid, access, mounted),
     accessOf: (handle) => holds.accessOf(handle),
     boundIno: holds.boundIno.bind(holds),
+    retired: holds.isRetired.bind(holds),
     heldIdentity: holds.heldIdentity.bind(holds),
     trust: holds.trust.bind(holds),
     keptFor: (handle) => holds.keptFor(handle),
@@ -719,6 +724,7 @@ export function threadInit(
     env: opts.env,
     cwd: opts.cwd,
     ...(opts.boot !== undefined ? { boot: opts.boot } : {}),
+    dmi: opts.dmi,
     sab,
     cred: copyCred(cred),
     owners: opts.owners === true,
