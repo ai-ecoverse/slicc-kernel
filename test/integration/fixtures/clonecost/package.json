@@ -1,0 +1,13 @@
+{
+  "name": "clonecost",
+  "private": true,
+  "slicc": {
+    "abi": "wasi",
+    "commands": {
+      "clonecost": {
+        "wasm": "bin/copyhost.wasm",
+        "imports": "host/bench.mjs"
+      }
+    }
+  }
+}
