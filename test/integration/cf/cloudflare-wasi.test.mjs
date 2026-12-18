@@ -1,24 +1,18 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { client, deployedAt, REPO, skipLocally, startDev } from './cloudflare-fixture/dev.mjs';
+import { pythonFiles } from './cloudflare-fixture/python-files.mjs';
 import { uploadTree } from './cloudflare-fixture/upload.mjs';
 
 const config = fileURLToPath(new URL('./cloudflare-fixture/wrangler.json', import.meta.url));
 const MODULES = join(REPO, 'node_modules/@ai-ecoverse');
 const FILES = 200;
-const PYTHON_SKIPPED = new Set([
-  '__pycache__',
-  'test',
-  'idlelib',
-  'ensurepip',
-  'site-packages',
-  'tkinter',
-  'turtledemo',
-  'pydoc_data',
-  'lib2to3',
-]);
+const ARCHIVE_BYTES = 27_887_030;
 let dev;
 let call;
 let processHost;
@@ -31,12 +25,14 @@ const wall = async (work) => {
 
 const programs = (path) => path === 'package.json' || path === 'bin' || path.startsWith('bin/');
 
-function python(path, dir) {
-  if (path === 'package.json' || path === 'bin' || path === 'bin/python.wasm') return true;
-  if (path === 'lib' || path === 'lib/python3.15') return true;
-  if (!path.startsWith('lib/python3.15/')) return false;
-  const name = path.split('/').at(-1);
-  return !(dir && PYTHON_SKIPPED.has(name));
+function pattern(length) {
+  const bytes = Buffer.alloc(length);
+  let x = 2680;
+  for (let i = 0; i < length; i++) {
+    x = (Math.imul(x, 1103515245) + 12345) >>> 0;
+    bytes[i] = x >>> 24;
+  }
+  return bytes;
 }
 
 before(async () => {
@@ -107,7 +103,7 @@ describe('WASI programs in Dynamic Workers over the SQLite root', { concurrency:
         call,
         join(MODULES, 'wasix-python'),
         '/node_modules/@ai-ecoverse/wasix-python',
-        python
+        pythonFiles
       )
     );
     t.diagnostic(`installed ${upload.value} python files in ${upload.ms} ms`);
@@ -126,5 +122,22 @@ describe('WASI programs in Dynamic Workers over the SQLite root', { concurrency:
     const warm = await wall(() => run(['python', '-c', 'print(6 * 7)']));
     assert.equal(warm.value.stdout, '42\n');
     t.diagnostic(`python -c: cold ${cold.ms} ms, warm ${warm.ms} ms`);
+  });
+
+  test('a file as large as lib/python315.zip reaches the SQLite root intact and reads back in a Dynamic Worker', async (t) => {
+    if (skipped(t)) return;
+    const dir = await mkdtemp(join(tmpdir(), 'slicc-cf-large-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const bytes = pattern(ARCHIVE_BYTES);
+    await writeFile(join(dir, 'large.bin'), bytes);
+    const upload = await wall(() => uploadTree(call, dir, '/root/large'));
+    assert.equal(upload.value, 1);
+    const sum = await wall(() => run(['sha256sum', '/root/large/large.bin']));
+    assert.equal(sum.value.status, 0, sum.value.stderr);
+    assert.equal(
+      sum.value.stdout,
+      `${createHash('sha256').update(bytes).digest('hex')}  /root/large/large.bin\n`
+    );
+    t.diagnostic(`${ARCHIVE_BYTES} bytes: upload ${upload.ms} ms, sha256sum ${sum.ms} ms`);
   });
 });
