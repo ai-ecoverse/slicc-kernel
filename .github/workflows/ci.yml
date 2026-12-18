@@ -40,6 +40,8 @@ jobs:
         test/integration/models.test.mjs
       test-model: select
       test-model-always: |
+        **/*guard*.test.*
+        **/*security*.test.*
         test/integration/models.test.mjs
         test/integration/big-file-tool.test.mjs
         test/integration/lead-signals-tabs.test.mjs
