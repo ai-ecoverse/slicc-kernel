@@ -1761,7 +1761,8 @@ export class Launcher {
   }
 
   private userScopes(): Promise<UserScopes> {
-    this.scopes ??= this.users.list().then(
+    if (this.scopes !== undefined) return this.scopes;
+    const scopes: Promise<UserScopes> = this.users.list().then(
       (accounts) => {
         const users = accounts.filter((account) => account.uid !== 0);
         const homes = users.map((account) => pnpmHomeOf(account, this.pnpmHome));
@@ -1775,9 +1776,13 @@ export class Launcher {
           owners: new Map(homes.map((home, i) => [home, credOf(users[i] as Account)])),
         };
       },
-      () => ({ byUid: new Map(), byBin: new Map() })
+      () => {
+        if (this.scopes === scopes) this.scopes = undefined;
+        return { byUid: new Map(), byBin: new Map() };
+      }
     );
-    return this.scopes;
+    this.scopes = scopes;
+    return scopes;
   }
 
   private async userCommandDir(
