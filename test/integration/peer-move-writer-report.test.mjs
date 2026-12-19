@@ -22,7 +22,11 @@ async function python(t) {
     );
   }
   const text = async (path) => new TextDecoder().decode(await kernel.readFile(path));
-  const run = (script, dir, { pwrite = [], fsync = [], short = [], stop = 0, go = false } = {}) =>
+  const run = (
+    script,
+    dir,
+    { pwrite = [], fsync = [], short = [], stop = 0, go = false, readlink = false } = {}
+  ) =>
     kernel.run(
       [
         'python3',
@@ -46,12 +50,21 @@ async function python(t) {
           "        fd = os.open('/root/ctl', os.O_RDONLY); os.close(fd)",
           '    return real[1](fd)',
           'os.pwrite, os.fsync = pwrite, fsync',
+          ...(readlink
+            ? [
+                'real_readlink = os.readlink',
+                'def readlink(path):',
+                "    fd = os.open('/root/ctl', os.O_RDONLY); os.close(fd)",
+                "    return real_readlink('/proc/self/fd/%d' % fd)",
+                'os.readlink = readlink',
+              ]
+            : []),
           script,
         ].join('\n'),
       ],
       { cwd: '/' }
     );
-  return { run, text };
+  return { kernel, run, text };
 }
 
 test("the moving tabs' writer reports which call failed, its errno and iteration, and a short write, and nothing when every call succeeds (#2534)", {
@@ -79,32 +92,72 @@ test("the moving tabs' writer reports which call failed, its errno and iteration
   });
 });
 
-test('the late-move writer reports which of its pwrite and fsync failed, with the errno, and a short write, and nothing when both succeed (#2582)', {
+test("the late-move writer reports which of its pwrite and fsync failed, with the errno, and a short write, and then its descriptor's name, or why reading the name failed without changing that report (#2582)", {
   timeout: 300_000,
 }, async (t) => {
   const { run, text } = await python(t);
   const seen = async (opts) => {
     const r = await run(LATE, '/root/rl', { go: true, ...opts });
-    return { ...r, stderr: r.stderr && JSON.parse(r.stderr), f: await text('/root/rl/f') };
+    return {
+      ...r,
+      stderr: r.stderr
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line)),
+      f: await text('/root/rl/f'),
+    };
   };
   const failed = (call, pwrite) => ({ i: 0, call, errno: 8, name: 'EBADF', pwrite });
-  assert.deepEqual(await seen(), { status: 0, stdout: 'wrote\n', stderr: '', f: 'xld' });
-  assert.deepEqual(await seen({ pwrite: [0] }), {
-    status: 0,
-    stdout: 'errno 8\n',
-    stderr: failed('pwrite', null),
-    f: 'old',
-  });
-  assert.deepEqual(await seen({ fsync: [0] }), {
-    status: 0,
-    stdout: 'errno 8\n',
-    stderr: failed('fsync', 1),
-    f: 'xld',
-  });
-  assert.deepEqual(await seen({ short: [0] }), {
+  const named = { target: '/root/rl/f' };
+  const unnamed = { target: null, errno: 44, name: 'ENOENT' };
+  for (const [opts, stdout, report, f] of [
+    [{}, 'wrote\n', [], 'xld'],
+    [{ pwrite: [0] }, 'errno 8\n', [failed('pwrite', null)], 'old'],
+    [{ fsync: [0] }, 'errno 8\n', [failed('fsync', 1)], 'xld'],
+    [{ short: [0] }, 'wrote\n', [{ i: 0, call: null, errno: null, name: null, pwrite: 0 }], 'old'],
+  ]) {
+    assert.deepEqual(await seen(opts), { status: 0, stdout, stderr: [...report, named], f });
+    assert.deepEqual(await seen({ ...opts, readlink: true }), {
+      status: 0,
+      stdout,
+      stderr: [...report, unnamed],
+      f,
+    });
+  }
+});
+
+test("the late-move writer names the file another process moved its descriptor's file to, where its byte lands, and the file itself when nothing moved (#2582)", {
+  timeout: 300_000,
+}, async (t) => {
+  const { kernel, run, text } = await python(t);
+  const writer = run(LATE, '/root/rl');
+  const mover = await kernel.run(
+    [
+      'python3',
+      '-c',
+      [
+        'import os, time',
+        "while not os.path.exists('/root/rl/ready'): time.sleep(0.01)",
+        "os.rename('/root/rl/f', '/root/rl/g')",
+        "open('/root/rl/go', 'w').close()",
+        "print('moved')",
+      ].join('\n'),
+    ],
+    { cwd: '/' }
+  );
+  assert.deepEqual(mover, { status: 0, stdout: 'moved\n', stderr: '' });
+  assert.deepEqual(await writer, {
     status: 0,
     stdout: 'wrote\n',
-    stderr: { i: 0, call: null, errno: null, name: null, pwrite: 0 },
-    f: 'old',
+    stderr: '{"target": "/root/rl/g"}\n',
   });
+  assert.equal(await text('/root/rl/g'), 'xld');
+  await assert.rejects(text('/root/rl/f'), { code: 'ENOENT' });
+  assert.deepEqual(await run(LATE, '/root/rl', { go: true }), {
+    status: 0,
+    stdout: 'wrote\n',
+    stderr: '{"target": "/root/rl/f"}\n',
+  });
+  assert.equal(await text('/root/rl/f'), 'xld');
+  await assert.rejects(text('/root/rl/g'), { code: 'ENOENT' });
 });
