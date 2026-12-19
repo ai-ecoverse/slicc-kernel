@@ -64,8 +64,7 @@ export interface DnsQuestion {
 }
 
 type Parsed =
-  | { ok: true; question: DnsQuestion }
-  | { ok: false; id: number; flags: number; rcode: number };
+  { ok: true; question: DnsQuestion } | { ok: false; id: number; flags: number; rcode: number };
 
 const u16 = (b: Uint8Array, at: number): number => (b[at] << 8) | b[at + 1];
 
