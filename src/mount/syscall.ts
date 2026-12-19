@@ -63,8 +63,7 @@ export interface ProcessMountRequest {
 }
 
 export type ProcessMountPolicy =
-  | boolean
-  | ((req: ProcessMountRequest) => boolean | Promise<boolean>);
+  boolean | ((req: ProcessMountRequest) => boolean | Promise<boolean>);
 
 export function parseMountOptions(data: string): Record<string, string> {
   const options: Record<string, string> = {};

@@ -9,12 +9,7 @@ export interface DialPortLike {
 }
 
 export type DialMessage =
-  | Uint8Array
-  | { end: true }
-  | { close: true }
-  | { more: true }
-  | { ack: true }
-  | { error: string };
+  Uint8Array | { end: true } | { close: true } | { more: true } | { ack: true } | { error: string };
 
 const CHUNK = 64 * 1024;
 

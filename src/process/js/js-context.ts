@@ -291,8 +291,7 @@ export interface JsCrontabCall {
 }
 
 export type JsCrontabAnswer =
-  | { text: string; error?: undefined }
-  | { error: string; text?: undefined };
+  { text: string; error?: undefined } | { error: string; text?: undefined };
 
 export interface JsVisudoCall {
   files?: { name: string; text: string }[];

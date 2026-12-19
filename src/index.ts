@@ -373,13 +373,7 @@ export interface TerminalOptions {
 }
 
 export type TerminalSignal =
-  | 'SIGINT'
-  | 'SIGTSTP'
-  | 'SIGQUIT'
-  | 'SIGHUP'
-  | 'SIGTERM'
-  | 'SIGKILL'
-  | 'SIGCONT';
+  'SIGINT' | 'SIGTSTP' | 'SIGQUIT' | 'SIGHUP' | 'SIGTERM' | 'SIGKILL' | 'SIGCONT';
 
 export interface Ended {
   status: number;

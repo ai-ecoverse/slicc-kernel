@@ -190,9 +190,7 @@ export interface JsThreadExitMsg {
 }
 
 export type JsThreadControl =
-  | { tid: number }
-  | { errno: 'EAGAIN' | 'ESRCH'; message: string }
-  | { exited: number };
+  { tid: number } | { errno: 'EAGAIN' | 'ESRCH'; message: string } | { exited: number };
 
 export interface WasmProcessExitMsg {
   type: typeof WASM_PROCESS_EXIT;
