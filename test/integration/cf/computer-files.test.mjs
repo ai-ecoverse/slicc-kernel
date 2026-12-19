@@ -41,6 +41,10 @@ async function landing(fs, path, want) {
 describe('the Workspace mounted in the kernel', () => {
   let computer;
   let ws;
+  const mounted = async () => {
+    await ws.ready('slicc');
+    assert.equal((await ws.fs.stat(MOUNT)).isDirectory, true);
+  };
   before(async () => {
     computer = await computerWith();
     ws = computer.workspace;
@@ -166,6 +170,7 @@ describe('the Workspace mounted in the kernel', () => {
   });
 
   it('keeps the mode of a file it rewrites', async () => {
+    await mounted();
     await ws.fs.writeFile(`${MOUNT}/kept.sh`, 'old', { mode: 0o750 });
     const result = await run(ws, 'echo new > kept.sh && cat kept.sh');
     assert.equal(result.stdout, 'new\n');
@@ -173,6 +178,7 @@ describe('the Workspace mounted in the kernel', () => {
   });
 
   it('sees what workspace.fs changes between runs at once', async () => {
+    await mounted();
     await ws.fs.writeFile(`${MOUNT}/changing.txt`, 'first');
     assert.equal((await run(ws, 'cat changing.txt')).stdout, 'first');
     await ws.fs.writeFile(`${MOUNT}/changing.txt`, 'second, longer');
@@ -182,6 +188,7 @@ describe('the Workspace mounted in the kernel', () => {
   });
 
   it('answers a hard link the way other link-less mounts do', async () => {
+    await mounted();
     await ws.fs.writeFile(`${MOUNT}/single.txt`, 'one name');
     const result = await run(ws, 'ln single.txt second.txt');
     assert.notEqual(result.exitCode, 0);
