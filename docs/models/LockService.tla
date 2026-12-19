@@ -14,11 +14,13 @@
      Signal                 a signal for a process blocked in flock(): ask()'s abort listener
                             on a follower, the FlockTable.wait signal on the leader
      Receive                receive(): adopt, cancel, an ask (request(), which waits for settled)
-     ServeOwn / ServeDeferred / Wake / LocalWake
+     ServeOwn / ServeDeferred / Wake / LocalWake / LateFail
                             lead()'s own pending asks, then the requests that waited for
                             settled, then a FlockTable.wait (of a remote ask or of the leader's
                             own process) woken by a drop: in the microtasks after the drop, so
-                            before the leader reads another message or starts another call
+                            before the leader reads another message or starts another call. A
+                            woken wait whose signal was aborted after the wake takes the lock
+                            if it is free, and otherwise ends EINTR (LateFail)
      Crash / Lead / Settle  the leader's tab closes; the next kernel in the Web Lock's queue runs
                             lead() (reassert), and ANNOUNCE_WAIT_MS later its settled resolves,
                             by when (the timing assumed) every follower's adopt has arrived
@@ -40,6 +42,7 @@
      Freed            the flocks and FlockTable.waits of a kernel whose tab closed go at the
                       leader that tracks them (under Observed)
      AbortedClosed    prune() aborts the waits only of kernels whose tabs closed
+     AbortStops       a FlockTable.wait prune() aborted never takes the lock
 
    The fixes, each a constant. LockService.cfg has them all: it is the code once the three
    fixes are in, one pull request each, which sets its own constant's meaning to what it
@@ -79,6 +82,15 @@
      FixAbortSeen     that condition: LockServiceBrokenAbortSeen.cfg aborts the waits of every
                       kernel missing from a query and breaks AbortedClosed with a kernel whose
                       lock is registered late
+     FixAbortFirst    prune() aborts those waits (abortGone()) before its loop drops any lock.
+                      On main the loop ran first: a holder and a waiter on one file, both seen,
+                      whose tabs closed before one query, went in one prune(), the holder's drop
+                      woke the waiter's FlockTable.wait, a wake takes the abort listener away,
+                      so the abort after it did nothing, and the woken wait took the free file
+                      under the token the same loop had forgotten: for nobody, until the
+                      leader's tab closed (#2514). LockServiceBrokenAbortFirst.cfg is that order
+                      and breaks AbortStops; LockServicePruneClose.cfg holds with two closes.
+                      Record waits (LockTable.wait, `release`) take the same order in the code
    A gone kernel's seenAt entry stays (`departed`, the last DEPARTED_KEEP = 4096 of them, the
    oldest evicted first; SeenKeep in the model), so an ask it posted before its tab closed and
    that reaches the leader later is aborted too. LockServiceBrokenEvict.cfg, every fix on with
@@ -110,13 +122,15 @@
    Interruptible, a liveness property, with the fixes in the code and MaxOps = 2 (seconds; it
    holds at 3 too, in 4 min).
    The alive-lock configurations: LockServicePrune.cfg (three kernels, a crash, MaxOps = 2, 1.5 M
-   states, 25 s on one core), LockServicePruneLate.cfg and LockServicePruneLive.cfg (two kernels,
-   MaxOps = 3), and each Broken one with two kernels. The other configurations have
+   states, 25 s on one core), LockServicePruneClose.cfg (three kernels, two closes, no crash,
+   MaxOps = 2), LockServicePruneLate.cfg and LockServicePruneLive.cfg (two kernels, MaxOps = 3),
+   each Broken one with two kernels, and BrokenAbortFirst with the three a holder and a waiter
+   that both close need. The other configurations have
    LateReg = FALSE, MaxCloses = 0 and Pruning = FALSE, and check what they checked before.
 
    Code (compared with this model; `npm run models -- --stamp LockService` after comparing again):
      src/kernel/lock-service.ts LockService.watchRemotes 86ed32ed
-     src/kernel/lock-service.ts LockService.prune cd052c00
+     src/kernel/lock-service.ts LockService.prune 1e52160f
      src/kernel/lock-service.ts LockService.saw f8318d7c
      src/kernel/lock-service.ts LockService.abortGone 50b593e8
      src/kernel/lock-service.ts LockService.lead d2677da6
@@ -138,7 +152,8 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS Kernels, First, MaxOps,  \* flock() calls in all
           MaxCrashes, FixCancel, FixLeadSignals, FixMirror, FixStaleCancel, Timing,
-          LateReg, MaxCloses, Pruning, FixAbortWaits, FixAbortSeen, SeenKeep, Observed
+          LateReg, MaxCloses, Pruning, FixAbortWaits, FixAbortSeen, FixAbortFirst, SeenKeep,
+          Observed
 
 NoK == "nokernel"
 NoId == <<NoK, 0>>
@@ -171,7 +186,8 @@ VARIABLES
   crashAt,    \* how long the log was when the leader crashed
   pr          \* alive locks and the leader's prune(): reg (registered with the lock manager),
               \* seen (a query listed it held), on/snap (a query answered), stale and leaked
-              \* (FlockTable.wait of a pruned kernel), aborted, closes, cut
+              \* (FlockTable.wait of a pruned kernel), late (a wait a drop woke before prune()
+              \* aborted it), took (such a wait took the lock), aborted, closes, cut
 
 vars == <<alive, leader, settled, table, belief, pc, want, sig, abortable, pending, nid, msgs,
           cursor, waits, deferred, granted, cancelled, own, ops, crashes, reassertAt, crashAt, pr>>
@@ -206,7 +222,8 @@ KnownRes(id) == (CHOOSE g \in granted : g[1] = id)[2]
 \* A leader whose settled resolved runs lead()'s and request()'s continuations before any task.
 Serving(k) == leader = k /\ settled /\ (own[k] # NoAsk \/ deferred # <<>>)
 \* A drop wakes every FlockTable.wait on the file: one that can take the lock now runs next.
-Woken(k) == leader = k /\ (\/ \E w \in waits : FSet(table[k], w.from, w.kind)[1]
+\* So does one whose signal was aborted after the drop woke it: it takes the lock or ends EINTR.
+Woken(k) == leader = k /\ (\/ \E w \in waits : FSet(table[k], w.from, w.kind)[1] \/ w.id \in pr.late
                            \/ pc[k] = "lwait" /\ FSet(table[k], k, want[k])[1])
 Draining(k) == Serving(k) \/ Woken(k)
 Ready(k) == alive[k] /\ ~Draining(k)
@@ -235,8 +252,8 @@ Init ==
   /\ reassertAt = 0
   /\ crashAt = 0
   /\ pr = [reg |-> [k \in Kernels |-> ~LateReg \/ k = First], seen |-> {}, on |-> FALSE,
-          snap |-> {}, stale |-> {}, leaked |-> {}, aborted |-> {}, dep |-> <<>>, closes |-> 0,
-          cut |-> [k \in Kernels |-> 0]]
+          snap |-> {}, stale |-> {}, leaked |-> {}, late |-> {}, took |-> FALSE, aborted |-> {},
+          dep |-> <<>>, closes |-> 0, cut |-> [k \in Kernels |-> 0]]
 
 \* Process k returns from flock() holding `kind`.
 Done(k, kind) ==
@@ -462,10 +479,23 @@ Wake(l, w) ==
   /\ waits' = waits \ {w}
   /\ msgs' = Append(msgs, Reply(w.id, l, w.from, "ok"))
   /\ granted' = granted \cup {<<w.id, "ok">>}
-  /\ pr' = IF w.id \in pr.stale THEN [pr EXCEPT !.leaked = @ \cup {w.from}, !.stale = @ \ {w.id}]
-          ELSE pr
+  /\ pr' = IF w.id \in pr.stale
+            THEN [pr EXCEPT !.leaked = @ \cup {w.from}, !.stale = @ \ {w.id}, !.late = @ \ {w.id},
+                            !.took = @ \/ w.id \in pr.late]
+            ELSE pr
   /\ UNCHANGED <<alive, leader, settled, belief, pc, want, sig, abortable, pending, nid, cursor,
                  deferred, cancelled, own, ops, crashes, reassertAt, crashAt>>
+
+\* a FlockTable.wait a drop woke, whose signal prune() aborted after, finds the lock taken: EINTR
+LateFail(l, w) ==
+  /\ alive[l] /\ ~Serving(l) /\ leader = l /\ w \in waits /\ w.id \in pr.late
+  /\ ~FSet(table[l], w.from, w.kind)[1]
+  /\ waits' = waits \ {w}
+  /\ msgs' = Append(msgs, Reply(w.id, l, w.from, "EINTR"))
+  /\ granted' = granted \cup {<<w.id, "EINTR">>}
+  /\ pr' = [pr EXCEPT !.late = @ \ {w.id}, !.stale = @ \ {w.id}]
+  /\ UNCHANGED <<table, alive, leader, settled, belief, pc, want, sig, abortable, pending, nid,
+                 cursor, deferred, cancelled, own, ops, crashes, reassertAt, crashAt>>
 
 \* the leader's own process, blocked in FlockTable.wait, finds the lock free
 LocalWake(l) ==
@@ -486,7 +516,7 @@ Crash(l) ==
   /\ crashAt' = Len(msgs)
   /\ waits' = {} /\ deferred' = <<>> /\ granted' = {} /\ cancelled' = {}
   /\ pr' = [pr EXCEPT !.reg[l] = FALSE, !.seen = {}, !.on = FALSE, !.snap = {},
-                      !.stale = {}, !.leaked = {}, !.aborted = {}, !.dep = <<>>,
+                      !.stale = {}, !.leaked = {}, !.late = {}, !.aborted = {}, !.dep = <<>>,
                       !.cut = [k \in Kernels |-> 0]]
   /\ UNCHANGED <<settled, table, belief, pc, want, sig, abortable, pending, nid, msgs, cursor, own,
                  ops, reassertAt>>
@@ -544,7 +574,10 @@ SeqOf(S) == IF S = {} THEN <<>> ELSE LET x == CHOOSE y \in S : TRUE IN <<x>> \o 
 InSeq(x, q) == \E i \in 1..Len(q) : q[i] = x
 
 \* prune()'s loop. A kernel listed before and missing now has gone: its seenAt entry joins
-\* `departed`, which keeps the last SeenKeep of them, so a late ask of one is still known
+\* `departed`, which keeps the last SeenKeep of them, so a late ask of one is still known.
+\* With FixAbortFirst, abortGone() aborts the gone kernels' waits before the loop drops any lock.
+\* Without it the drops came first: a drop of a lock on the file woke every wait on it, which took
+\* its abort listener away, so the waits the abort was for stay, `late`, under forgotten tokens
 PruneRun(l) ==
   /\ alive[l] /\ leader = l /\ ~Draining(l) /\ pr.on
   /\ LET gone == {o \in Tracked(l) : o \notin pr.snap}
@@ -552,17 +585,20 @@ PruneRun(l) ==
                  ELSE gone
          ws == {w \in waits : w.from \in gone}
          ab == IF FixAbortWaits THEN {w \in ws : w.from \in left} ELSE {}
+         dropped == \E o \in gone : table[l][o] # "none"
+         late == IF ~FixAbortFirst /\ dropped THEN ab ELSE {}
          new == {o \in Kernels \ {l} : o \in pr.seen /\ o \notin pr.snap /\ ~InSeq(o, pr.dep)}
          d2 == pr.dep \o SeqOf(new)
          n == IF Len(d2) > SeenKeep THEN Len(d2) - SeenKeep ELSE 0
          out == {d2[i] : i \in 1..n}
      IN /\ table' = [table EXCEPT ![l] = [o \in Kernels |-> IF o \in gone THEN "none"
                                                          ELSE table[l][o]]]
-        /\ waits' = waits \ ab
+        /\ waits' = waits \ (ab \ late)
         /\ pr' = [pr EXCEPT !.on = FALSE, !.seen = (@ \cup pr.snap) \ out,
                             !.dep = SubSeq(d2, n + 1, Len(d2)),
                             !.aborted = @ \cup {w.from : w \in ab},
-                            !.stale = @ \cup {w.id : w \in ws \ ab},
+                            !.stale = @ \cup {w.id : w \in (ws \ ab) \cup late},
+                            !.late = @ \cup {w.id : w \in late},
                             !.cut = [o \in Kernels |-> IF o \in gone THEN cursor[l] ELSE @[o]]]
   /\ UNCHANGED Others
 
@@ -578,7 +614,7 @@ FollowerClose(k) ==
 System ==
   \/ \E k \in Kernels : Receive(k) \/ ServeOwn(k) \/ ServeDeferred(k) \/ LocalWake(k) \/ Lead(k)
                         \/ Settle(k) \/ Register(k) \/ PruneQuery(k) \/ PruneRun(k)
-  \/ \E k \in Kernels, w \in waits : Wake(k, w)
+  \/ \E k \in Kernels, w \in waits : Wake(k, w) \/ LateFail(k, w)
 
 Next ==
   \/ System
@@ -590,7 +626,7 @@ Fairness ==
                         /\ WF_vars(LocalWake(k)) /\ WF_vars(Settle(k)) /\ WF_vars(Register(k))
                         /\ WF_vars(PruneQuery(k)) /\ WF_vars(PruneRun(k))
   /\ WF_vars(\E k \in Kernels : Lead(k))
-  /\ WF_vars(\E k \in Kernels, w \in waits : Wake(k, w))
+  /\ WF_vars(\E k \in Kernels, w \in waits : Wake(k, w) \/ LateFail(k, w))
 
 Followers == Permutations(Kernels \ {First})
 
@@ -624,6 +660,9 @@ Freed == \A k \in Kernels :
 
 \* prune() aborts the waits only of a kernel whose tab closed
 AbortedClosed == \A k \in pr.aborted : ~alive[k]
+
+\* a FlockTable.wait prune() aborted never takes the lock
+AbortStops == ~pr.took
 
 Interruptible == \A k \in Kernels : sig[k] ~> (pc[k] = "idle" \/ ~alive[k])
 ====

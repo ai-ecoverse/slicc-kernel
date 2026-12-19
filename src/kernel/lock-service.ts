@@ -331,6 +331,7 @@ export class LockService implements KernelLocks {
     const asked = ++this.queries;
     const held = new Set(((await this.locks.query()).held ?? []).map((l) => l.name));
     this.saw(held, asked);
+    this.abortGone(held, asked);
     for (const [id, { kernel, owner }] of [...this.ownerOf]) {
       if (held.has(this.aliveOf(kernel))) continue;
       this.table.release(id);
@@ -342,7 +343,6 @@ export class LockService implements KernelLocks {
       this.table.flocks.drop(token);
       this.tokens.delete(name);
     }
-    this.abortGone(held, asked);
     if (this.pruner && this.ownerOf.size === 0 && this.tokens.size === 0) {
       clearInterval(this.pruner);
       this.pruner = undefined;
