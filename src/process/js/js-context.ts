@@ -538,7 +538,7 @@ async function vfsStat(
 ): Promise<SyncFsBridgeStat> {
   try {
     if (!clean()) await kernel.call({ op: 'fd-path-flush', path: abs });
-    const s = parseSyncFsStat(await kernel.json({ op, path: abs, devs: true }));
+    const s = parseSyncFsStat(await kernel.json({ op, path: abs, devs: true, trees: true }));
     if (!s) throw new JsCallError('EIO', op);
     return s;
   } catch (err) {
@@ -1262,7 +1262,7 @@ function pathOps(
     async readdir(path) {
       const abs = resolve(path);
       if (inDev(abs)) return devAsync(kernel, devReaddir(abs));
-      return (await kernel.json({ op: 'readdir', path: abs })) as string[];
+      return (await kernel.json({ op: 'readdir', path: abs, trees: true })) as string[];
     },
     mkdir: async (path, options) =>
       void (await kernel.call({
@@ -1303,7 +1303,7 @@ function pathOps(
     async readlink(path) {
       const abs = resolve(path);
       if (inDev(abs)) return devAsync(kernel, devReadlink(abs));
-      return String(await kernel.json({ op: 'readlink', path: abs }));
+      return String(await kernel.json({ op: 'readlink', path: abs, trees: true }));
     },
     async statfs(path) {
       let abs = resolve(path);
@@ -1324,7 +1324,7 @@ function pathOps(
       if (inDev(abs)) return readWhole(await open(abs));
       try {
         if (!clean()) await kernel.call({ op: 'fd-path-flush', path: abs });
-        return await kernel.bytes({ op: 'read', path: abs, devs: true });
+        return await kernel.bytes({ op: 'read', path: abs, devs: true, trees: true });
       } catch (err) {
         if (!(err instanceof JsCallError) || err.code !== 'ENOENT') throw err;
         const devPath = err.dev;

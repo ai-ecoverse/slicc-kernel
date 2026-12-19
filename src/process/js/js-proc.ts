@@ -6,13 +6,15 @@ import {
   type ProcessListing,
 } from '../../kernel/proc-info.ts';
 import { inSys, SysTree } from '../../kernel/sysfs.ts';
+import { parseSyncFsStat } from '../../realm/sync-fs-wire.ts';
 import type { SyncSabRequestBody } from '../../realm/sync-sab-wire.ts';
 import { descriptorPath } from '../fd-path.ts';
 import { memorySource } from '../procfs.ts';
+import { normalize } from '../wasi/wasi-files.ts';
 import { inBinfmtMisc, inProc, ProcTree } from '../wasi/wasi-procfs.ts';
-import { type DevStep, devAsync, devSync } from './js-dev.ts';
+import { type DevStep, devAsync, devExists, devSync, inDev } from './js-dev.ts';
 import { index, readingInto } from './js-io.ts';
-import { JsCallError } from './js-kernel.ts';
+import { devOf, JsCallError } from './js-kernel.ts';
 
 export { inProc };
 
@@ -146,6 +148,140 @@ function promised<T extends object>(file: T): T {
 
 type ProcRun = <T>(step: DevStep<T>) => T | Promise<T>;
 
+const MAX_LINKS = 40;
+const X_OK = 1;
+
+function isMiss(err: unknown): boolean {
+  return err instanceof JsCallError && err.code === 'ENOENT';
+}
+
+function treeHint(err: unknown): boolean {
+  return isMiss(err) && (err as JsCallError).tree === true;
+}
+
+function* probed(abs: string, follow: boolean): DevStep<boolean> {
+  try {
+    yield { op: follow ? 'stat' : 'lstat', path: abs, trees: true };
+  } catch (err) {
+    return treeHint(err);
+  }
+  return false;
+}
+
+const ENTERED = new WeakSet<object>();
+
+function entered(err: JsCallError): JsCallError {
+  ENTERED.add(err);
+  return err;
+}
+
+interface Walk {
+  done: string[];
+  todo: string[];
+  hops: number;
+  tree?: SysTree;
+}
+
+function splice(walk: Walk, target: string): void {
+  if (target.startsWith('/')) walk.done = [];
+  walk.todo = [...target.split('/').filter((p) => p !== '' && p !== '.'), ...walk.todo];
+}
+
+function* leave(walk: Walk): DevStep<void> {
+  const left = `/${walk.done.join('/')}`;
+  if (!inSys(left)) yield { op: 'access', path: left, mode: X_OK, arg2: 'eaccess' };
+  walk.done.pop();
+}
+
+function* sysPart(walk: Walk, at: string, part: string, abs: string): DevStep<void> {
+  if (!walk.tree) {
+    const nodes = (yield { op: 'fd-dev-nodes' }) as DeviceNodeInfo[];
+    walk.tree = new SysTree(() => nodes);
+  }
+  const { tree } = walk;
+  let st: ReturnType<SysTree['stat']>;
+  try {
+    st = tree.stat(at, false);
+  } catch (err) {
+    throw entered(callError(err, abs));
+  }
+  if (st.isSymbolicLink) {
+    if (++walk.hops > MAX_LINKS) throw entered(new JsCallError('ELOOP', abs));
+    splice(walk, tree.readlink(at));
+  } else if (walk.todo.length > 0 && !st.isDirectory) {
+    throw entered(new JsCallError('ENOTDIR', abs));
+  } else {
+    walk.done.push(part);
+  }
+}
+
+function* outerPart(walk: Walk, at: string, part: string): DevStep<boolean> {
+  const st = parseSyncFsStat(yield { op: 'lstat', path: at });
+  if (st?.isSymbolicLink) {
+    if (++walk.hops > MAX_LINKS) return false;
+    yield { op: 'access', path: at, mode: 0, arg2: 'follow', nofollow: true };
+    splice(walk, String(yield { op: 'readlink', path: at }));
+    return true;
+  }
+  if (walk.todo.length > 0 && !st?.isDirectory) return false;
+  walk.done.push(part);
+  return true;
+}
+
+function* walked(abs: string, follow: boolean): DevStep<string | undefined> {
+  const walk: Walk = {
+    done: [],
+    todo: abs.split('/').filter((part) => part !== '' && part !== '.'),
+    hops: 0,
+  };
+  while (walk.todo.length > 0) {
+    const part = walk.todo.shift() as string;
+    if (part === '..') {
+      yield* leave(walk);
+      continue;
+    }
+    const at = `/${[...walk.done, part].join('/')}`;
+    if (inProc(at)) {
+      const whole = normalize(`/${[...walk.done, part, ...walk.todo].join('/')}`);
+      return inProc(whole) ? whole : undefined;
+    }
+    const last = walk.todo.length === 0 && !follow;
+    if (last && inSys(at)) walk.done.push(part);
+    else if (inSys(at)) yield* sysPart(walk, at, part, abs);
+    else if (last || !(yield* outerPart(walk, at, part))) return undefined;
+  }
+  const target = `/${walk.done.join('/')}`;
+  return inSys(target) ? target : undefined;
+}
+
+function* linkedTo(abs: string, follow: boolean, err: unknown, probe: boolean): DevStep<string> {
+  const hint = treeHint(err) || (probe && isMiss(err) && (yield* probed(abs, follow)));
+  if (!hint) throw err;
+  let target: string | undefined;
+  try {
+    target = yield* walked(abs, follow);
+  } catch (walk) {
+    if (walk instanceof Error && ENTERED.has(walk)) throw walk;
+    target = undefined;
+  }
+  if (target === undefined) throw err;
+  return target;
+}
+
+function then<T, R>(value: T | Promise<T>, next: (value: T) => R | Promise<R>): R | Promise<R> {
+  return value instanceof Promise ? value.then(next) : next(value);
+}
+
+function recovering<T>(attempt: () => T, recover: (err: unknown) => T): T {
+  let out: T;
+  try {
+    out = attempt();
+  } catch (err) {
+    return recover(err);
+  }
+  return (out instanceof Promise ? out.catch(recover) : out) as T;
+}
+
 interface ProcPaths {
   resolve: (path: string) => string;
   pid: number;
@@ -161,7 +297,47 @@ function procOps(paths: ProcPaths, run: ProcRun) {
   };
   const step = <T>(abs: string, op: (tree: ReadTree) => T) =>
     run(inSys(abs) ? sysStep(abs, op) : procStep(abs, paths.pid, op));
-  return { at, step };
+  const linked = <T>(
+    path: string,
+    follow: boolean,
+    attempt: () => T,
+    found: (target: string, err: unknown) => T,
+    probe = false
+  ): T => {
+    const abs = paths.resolve(path);
+    if (inDev(abs)) return attempt();
+    return recovering(attempt, (err) =>
+      then(run(linkedTo(abs, follow, err, probe)), (target) => found(target, err))
+    ) as T;
+  };
+  return { at, step, linked };
+}
+
+function* existsVia(abs: string, pid: number): DevStep<boolean> {
+  const found = yield { op: 'exists', path: abs, devs: true, trees: true };
+  if (found === true) return true;
+  const dev = devOf(found);
+  if (dev !== undefined) return yield* devExists(dev);
+  if ((found as { tree?: unknown } | null)?.tree !== true) return false;
+  const missing = new JsCallError('ENOENT', abs);
+  missing.tree = true;
+  let target: string;
+  try {
+    target = yield* linkedTo(abs, true, missing, false);
+  } catch {
+    return false;
+  }
+  return inSys(target)
+    ? yield* sysStep(target, (tree) => tree.exists(target))
+    : yield* procStep(target, pid, (tree) => tree.exists(target));
+}
+
+function* refusedThere(target: string, pid: number, err: unknown): DevStep<never> {
+  const there = inSys(target)
+    ? yield* sysStep(target, (tree) => tree.exists(target))
+    : yield* procStep(target, pid, (tree) => tree.exists(target));
+  if (there) readOnly(target);
+  throw err;
 }
 
 export function withProc<F extends Record<string, unknown>>(
@@ -169,7 +345,7 @@ export function withProc<F extends Record<string, unknown>>(
   paths: ProcPaths,
   run: ProcRun
 ): F {
-  const { at, step } = procOps(paths, run);
+  const { at, step, linked } = procOps(paths, run);
   const out: Record<string, unknown> = { ...fs };
   const pass = fs as Record<string, (...args: unknown[]) => unknown>;
   const reads: Record<string, (tree: ReadTree, abs: string) => unknown> = {
@@ -181,12 +357,18 @@ export function withProc<F extends Record<string, unknown>>(
     readFile: (tree, abs) => tree.read(abs),
   };
   for (const [name, read] of Object.entries(reads)) {
+    const answer = (abs: string) =>
+      name === 'readlink' && /^\/proc\/(?:self|[1-9]\d*)\/root$/.test(abs)
+        ? run(shownRoot(abs, paths.pid))
+        : step(abs, (tree) => read(tree, abs));
+    const follow = name !== 'lstat' && name !== 'readlink';
     out[name] = (path: string, ...rest: unknown[]) => {
       const abs = at(path);
-      if (!abs) return pass[name]?.(path, ...rest);
-      if (name === 'readlink' && /^\/proc\/(?:self|[1-9]\d*)\/root$/.test(abs))
-        return run(shownRoot(abs, paths.pid));
-      return step(abs, (tree) => read(tree, abs));
+      if (abs) return answer(abs);
+      const attempt = () => pass[name]?.(path, ...rest);
+      if (name !== 'exists') return linked(path, follow, attempt, answer);
+      const whole = paths.resolve(path);
+      return inDev(whole) ? attempt() : run(existsVia(whole, paths.pid));
     };
   }
   const readdir = out.readdir as (path: string) => unknown;
@@ -199,7 +381,16 @@ export function withProc<F extends Record<string, unknown>>(
   for (const name of WRITES) {
     out[name] = (path: string, ...rest: unknown[]) => {
       const abs = at(path);
-      return abs ? run(refuse(abs)) : pass[name]?.(path, ...rest);
+      if (abs) return run(refuse(abs));
+      const attempt = () => pass[name]?.(path, ...rest);
+      if (name !== 'writeFile') return attempt();
+      return linked(
+        path,
+        true,
+        attempt,
+        (target, err) => run(refusedThere(target, paths.pid, err)),
+        true
+      );
     };
   }
   for (const name of TWO) {
@@ -226,10 +417,20 @@ export function procOpen<O, R>(
   run: ProcRun,
   async = false
 ): (path: string, options?: O) => R {
-  const { at, step } = procOps(paths, run);
-  return (path, options) => {
+  const { at, step, linked } = procOps(paths, run);
+  const opened = (path: string, options?: O): R => {
     const abs = at(path);
-    if (!abs) return open(path, options);
+    if (!abs)
+      return linked(
+        path,
+        true,
+        () => open(path, options),
+        (target, err) =>
+          procWrites(options as ProcOpenOptions | undefined)
+            ? (run(refusedThere(target, paths.pid, err)) as R)
+            : opened(target, options),
+        true
+      );
     const alias = descriptorPath(abs, '/', paths.pid);
     if (alias && !alias.tail) return open('/dev/fd/' + alias.fd, options);
     if (procWrites(options as ProcOpenOptions | undefined)) return run(refuse(abs)) as R;
@@ -238,6 +439,7 @@ export function procOpen<O, R>(
       return async ? promised(file) : file;
     }) as R;
   };
+  return opened;
 }
 
 type Lane = { json(req: SyncSabRequestBody): unknown };

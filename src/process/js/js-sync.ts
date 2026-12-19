@@ -355,7 +355,7 @@ export function syncOps(
     if (inDev(abs)) return devSync(kernel, devStat(abs, op === 'stat'));
     try {
       if (!clean()) kernel.call({ op: 'fd-path-flush', path: abs });
-      const s = parseSyncFsStat(kernel.json({ op, path: abs, devs: true }));
+      const s = parseSyncFsStat(kernel.json({ op, path: abs, devs: true, trees: true }));
       if (!s) throw new JsCallError('EIO', op);
       return s;
     } catch (err) {
@@ -564,7 +564,7 @@ function syncPathOps(
     readdir(path) {
       const abs = resolve(path);
       if (inDev(abs)) return devSync(kernel, devReaddir(abs));
-      return kernel.json({ op: 'readdir', path: abs }) as string[];
+      return kernel.json({ op: 'readdir', path: abs, trees: true }) as string[];
     },
     mkdir: (path, options) =>
       void kernel.call({
@@ -604,7 +604,7 @@ function syncPathOps(
     readlink(path) {
       const abs = resolve(path);
       if (inDev(abs)) return devSync(kernel, devReadlink(abs));
-      return String(kernel.json({ op: 'readlink', path: abs }));
+      return String(kernel.json({ op: 'readlink', path: abs, trees: true }));
     },
     statfs(path) {
       let abs = resolve(path);
@@ -622,7 +622,7 @@ function syncPathOps(
       if (inDev(abs)) return readWholeSync(open(abs));
       try {
         if (!clean()) kernel.call({ op: 'fd-path-flush', path: abs });
-        return kernel.bytes({ op: 'read', path: abs, devs: true });
+        return kernel.bytes({ op: 'read', path: abs, devs: true, trees: true });
       } catch (err) {
         if (!(err instanceof JsCallError) || err.code !== 'ENOENT') throw err;
         const devPath = err.dev;
