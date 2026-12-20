@@ -225,6 +225,10 @@ export class Pages {
     }
   }
 
+  shrunk(size: number): void {
+    if (this.shrink === size) this.shrink = undefined;
+  }
+
   flushed(): void {
     for (const [page, extents] of this.dirty) if (extents.length === 0) this.dirty.delete(page);
     this.shrink = undefined;

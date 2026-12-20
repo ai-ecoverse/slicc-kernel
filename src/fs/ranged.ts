@@ -209,7 +209,10 @@ export class RangedFile {
     const plan = this.pages.plan();
     let done = 0;
     try {
-      if (plan.shrink !== undefined) this.io.truncate(this.path, plan.shrink);
+      if (plan.shrink !== undefined) {
+        this.io.truncate(this.path, plan.shrink);
+        this.pages.shrunk(plan.shrink);
+      }
       for (const run of plan.runs) {
         const end = run.offset + run.bytes.length;
         this.io.pwrite(this.path, run.offset, run.bytes, true);
@@ -301,7 +304,10 @@ export class AsyncRangedFile {
     const plan = this.pages.plan();
     let done = 0;
     try {
-      if (plan.shrink !== undefined) await this.io?.truncate(this.path, plan.shrink);
+      if (plan.shrink !== undefined) {
+        await this.io?.truncate(this.path, plan.shrink);
+        this.pages.shrunk(plan.shrink);
+      }
       for (const run of plan.runs) {
         if (!this.io) return;
         const end = run.offset + run.bytes.length;
