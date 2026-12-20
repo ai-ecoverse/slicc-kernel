@@ -1,0 +1,13 @@
+{
+  "name": "dirspawn",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "dirspawn": {
+        "glue": "bin/dirspawn",
+        "wasm": "bin/dirspawn.wasm"
+      }
+    }
+  }
+}

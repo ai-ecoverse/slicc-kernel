@@ -6,16 +6,15 @@ import { defaultAction, SIG, sigbit } from '../kernel/signals.ts';
 import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
 import type { SyncSabTransport } from '../realm/sync-sab-bridge.ts';
 import type { ProcessFs, ProcessStream } from './kernel-streams.ts';
-import { deviceOfStream } from './process-fork.ts';
+import { closesOnExec } from './process-fds.ts';
+import { deviceOfStream, directorySlot } from './process-fork.ts';
 import type { HttpKernel } from './process-http.ts';
 import { lockPromoters } from './process-locks.ts';
 import type { SocketKernel } from './process-sockets.ts';
 import type { Owner } from './realm-user.ts';
 import { wasiErrno } from './wasi-errno.ts';
 
-const S_IFMT = 0o170000;
 const UNSEEDED = sigbit(SIG.KILL) | sigbit(SIG.STOP) | 1;
-const S_IFDIR = 0o040000;
 
 const POLLIN = 0x001;
 const POLLOUT = 0x004;
@@ -325,13 +324,13 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
 
   const slot = (fd: number, n: number, promote?: (stream: ProcessStream) => void): ChildStdio => {
     const stream = fd >= 0 ? Fs.getStream(fd) : null;
-    if (!stream) return { none: true };
+    if (!stream) return fd < 0 ? { none: true } : { closed: true };
+    if (fd === n && closesOnExec(stream)) return { closed: true };
     promote?.(stream);
     if (stream.sliccKernelFd !== undefined && !stream.sliccKernelData)
       return { fd: stream.sliccKernelFd };
-    if (stream.sliccDirectory) return { fd: stream.sliccDirectory.fd };
-
-    if (((stream.node?.mode ?? 0) & S_IFMT) === S_IFDIR && stream.path) return { dir: stream.path };
+    const directory = directorySlot(Fs, stream);
+    if (directory) return directory;
     const device = deviceOfStream(stream);
     if (device) return device;
     if (n !== 0) return { capture: true };

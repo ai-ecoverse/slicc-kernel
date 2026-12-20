@@ -3,6 +3,7 @@ import type { Cred } from '../../kernel/cred.ts';
 import { defaultAction } from '../../kernel/signals.ts';
 import { inheritedSignals } from '../process-children.ts';
 import { identify } from '../process-runtime.ts';
+import type { WasiForkFd } from '../wasi/wasi-fds.ts';
 import type { EmContext } from './context.ts';
 import { EM, errnoOf, negated } from './errno.ts';
 import { afterStopped, holdStopped, sleepIn } from './wasi.ts';
@@ -50,27 +51,28 @@ function restartedCall(ctx: EmContext, req: Parameters<EmContext['call']>[0]): u
   }
 }
 
-function slot(ctx: EmContext, fd: number): ChildStdio {
+function slot(ctx: EmContext, fd: number, n: number): ChildStdio {
   const e = fd >= 0 ? ctx.host.fds.find(fd) : undefined;
-  if (!e) return { none: true };
-  if (e.type === 'kernel') return { fd };
-  if (e.type === 'dir') return { dir: e.path };
+  if (!e) return fd < 0 ? { none: true } : { closed: true };
+  if (fd === n && ctx.host.fds.cloexec.has(fd)) return { closed: true };
+  if (e.type === 'dir' && e.preopen !== undefined) return { dir: e.path };
+  if (e.type === 'kernel' || e.type === 'dir') return { fd };
   if (e.type === 'device') return { device: e.device, ...(e.access ? { access: e.access } : {}) };
   return { none: true };
+}
+
+function ownSlot(entry: WasiForkFd): InheritedSlot | undefined {
+  if (entry.type === 'kernel' || (entry.type === 'dir' && entry.preopen === undefined))
+    return { fd: entry.fd, kernel: entry.fd };
+  if (entry.type !== 'device') return undefined;
+  return { fd: entry.fd, device: entry.device, ...(entry.access ? { access: entry.access } : {}) };
 }
 
 function inherited(ctx: EmContext, actions: Array<[number, number]>): InheritedSlot[] {
   const { fds } = ctx.host;
   const table = new Map<number, { slot: InheritedSlot | undefined; cloexec: boolean }>();
-  for (const entry of fds.snapshot()) {
-    const cloexec = fds.cloexec.has(entry.fd);
-    if (entry.type === 'kernel')
-      table.set(entry.fd, { slot: { fd: entry.fd, kernel: entry.fd }, cloexec });
-    else if (entry.type === 'device') {
-      const access = entry.access ? { access: entry.access } : {};
-      table.set(entry.fd, { slot: { fd: entry.fd, device: entry.device, ...access }, cloexec });
-    } else table.set(entry.fd, { slot: undefined, cloexec });
-  }
+  for (const entry of fds.snapshot())
+    table.set(entry.fd, { slot: ownSlot(entry), cloexec: fds.cloexec.has(entry.fd) });
   for (const [target, source] of actions) {
     if (target <= 2) continue;
     const from = source >= 0 ? table.get(source) : undefined;
@@ -150,7 +152,7 @@ function spawnChild(
     return -errno;
   }
   const stdio: ChildStdio[] = [];
-  for (let n = 0; n < 3; n++) stdio.push(slot(ctx, req.stdio[n] ?? -1));
+  for (let n = 0; n < 3; n++) stdio.push(slot(ctx, req.stdio[n] ?? -1, n));
   const inherit = inherited(ctx, req.actions);
   const spawn = {
     op: 'proc-spawn' as const,
