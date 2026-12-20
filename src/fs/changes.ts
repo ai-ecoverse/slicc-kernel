@@ -10,6 +10,24 @@ export function renameWait(view: ChangeView): number {
   return view.foreign() ? RENAME_WAIT_SHARED_MS : RENAME_WAIT_MS;
 }
 
+export interface Seen {
+  gen: number;
+  at: number;
+}
+
+export function unchanged(
+  view: Pick<ChangeView, 'foreign' | 'changedSince'>,
+  seen: Seen,
+  names: readonly string[],
+  now: number
+): boolean {
+  if (view.foreign() && now - seen.at >= SHARED_TTL_MS) return false;
+  const root = view.changedSince(seen.gen, '/');
+  if (root.changed || names.some((name) => view.changedSince(seen.gen, name).changed)) return false;
+  seen.gen = root.now;
+  return true;
+}
+
 const DIRTY = RING + RING_SIZE * SLOT;
 const FOREIGN = DIRTY + 1;
 const RENAMES = FOREIGN + 1;

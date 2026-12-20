@@ -116,3 +116,25 @@ export async function physicalPathAsync(
   }
   return `/${walk.done.join('/')}`;
 }
+
+export async function enteredAsync(
+  fs: AsyncLinkReader,
+  path: string,
+  followLast: boolean,
+  inside: (path: string) => boolean
+): Promise<boolean> {
+  const walk = start(path);
+  for (let part = next(walk); part !== undefined; part = next(walk)) {
+    const at = `/${[...walk.done, part].join('/')}`;
+    if (inside(at)) return inside(rest(walk, part));
+    if (!followLast && walk.todo.length === 0) return false;
+    const st = await fs.lstat(at).catch(() => undefined);
+    if (!st) return false;
+    if (!st.isSymbolicLink) walk.done.push(part);
+    else {
+      const target = await fs.readlink(at).catch(() => undefined);
+      if (target === undefined || !follow(walk, target)) return false;
+    }
+  }
+  return false;
+}

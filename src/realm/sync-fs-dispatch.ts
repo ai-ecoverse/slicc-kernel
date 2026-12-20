@@ -1,4 +1,5 @@
 import { permits, permOf, present, R_OK, trustedLink, W_OK, walk, X_OK } from '../fs/access.ts';
+import { type Seen, unchanged } from '../fs/changes.ts';
 import { callerStat } from '../fs/command-stat.ts';
 import { copyByBytes } from '../fs/copy.ts';
 import {
@@ -27,7 +28,7 @@ import { detachedError } from '../fs/detached-inode.ts';
 import { devCreation, devRemoval, inSys } from '../fs/dev-removal.ts';
 import { chownAs, ownerOf } from '../fs/owners.ts';
 import { checkPathAccess } from '../fs/path-access.ts';
-import { physicalPathAsync } from '../fs/physical-path.ts';
+import { enteredAsync, physicalPathAsync } from '../fs/physical-path.ts';
 import {
   type CheckedParent,
   type FsStat,
@@ -1292,6 +1293,46 @@ function inTree(path: string): boolean {
   return path === '/proc' || path.startsWith('/proc/') || inSys(path);
 }
 
+const ABSENT: ReadonlySet<unknown> = new Set(['ENOENT', 'ENOTDIR']);
+const SHADOWS = new WeakMap<object, Seen & { found: boolean }>();
+
+async function shadowed(entry: SyncFsTokenEntry): Promise<boolean> {
+  const { fs, changes } = entry;
+  const now = performance.now();
+  const seen = SHADOWS.get(fs);
+  if (changes && seen && unchanged(changes, seen, TOPS, now)) return seen.found;
+  const gen = changes?.now();
+  const codes = await Promise.all(
+    TOPS.map((top) =>
+      fs.lstat(top).then(
+        () => 'ok',
+        (err: { code?: unknown } | null) => err?.code
+      )
+    )
+  );
+  const found = codes.includes('ok');
+  if (gen === undefined || !codes.every((code) => code === 'ok' || ABSENT.has(code)))
+    SHADOWS.delete(fs);
+  else SHADOWS.set(fs, { gen, at: now, found });
+  return found;
+}
+
+async function inShadowedTree(
+  entry: SyncFsTokenEntry,
+  req: SyncFsRequest,
+  path: string
+): Promise<boolean> {
+  if (req.trees !== true || !TREE_PROBES.has(req.op) || inTree(path)) return false;
+  if (!(await shadowed(entry))) return false;
+  return enteredAsync(entry.fs, path, !NOT_FOLLOWING.has(req.op), inTree);
+}
+
+function treeMiss(req: SyncFsRequest, path: string): SyncFsResult {
+  return req.op === 'exists'
+    ? json({ tree: true })
+    : { ok: false, errno: 'ENOENT', message: `${path}: in a generated tree`, tree: true };
+}
+
 async function devsOf(
   entry: SyncFsTokenEntry,
   req: SyncFsRequest,
@@ -1302,7 +1343,7 @@ async function devsOf(
   if (!devs && !trees) return result;
   const absent = result.ok
     ? result.kind === 'json' && result.json === false
-    : result.errno === 'ENOENT';
+    : result.errno === 'ENOENT' && !result.tree;
   if (!absent) return result;
   const path = entry.fs.resolvePath(entry.cwd, req.path);
   const resolved = await missTarget(entry, req, path);
@@ -1496,6 +1537,7 @@ async function dispatchPath(entry: SyncFsTokenEntry, req: SyncFsRequest): Promis
         return await rmPermitted(entry, path, req, resolved);
       return resolved;
     }
+    if (await inShadowedTree(entry, req, path)) return treeMiss(req, path);
     const { path: resolvedPath, arg2: resolvedArg2, entry: opEntry } = resolved;
     const opReq = resolvedArg2 ? { ...req, arg2: resolvedArg2 } : req;
     if (req.op === 'statfs')

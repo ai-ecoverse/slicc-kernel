@@ -1,3 +1,4 @@
+import { unchanged } from '../../fs/changes.ts';
 import type { Cred } from '../../kernel/cred.ts';
 import {
   type BinfmtLine,
@@ -32,7 +33,7 @@ import {
   taskIds,
   taskStat,
 } from '../procfs.ts';
-import { normalize, SHARED_TTL_MS, X_OK } from './wasi-files.ts';
+import { normalize, X_OK } from './wasi-files.ts';
 
 export interface ProcSource {
   plannerCred?: Readonly<Cred>;
@@ -474,11 +475,7 @@ export function physicalTops(
   let seen: { gen: number; names: ReadonlySet<string>; at: number } | undefined;
   const fresh = (): ReadonlySet<string> | undefined => {
     const last = seen;
-    if (!last || !view || (view.foreign() && now() - last.at >= SHARED_TTL_MS)) return undefined;
-    const root = view.changedSince(last.gen, '/');
-    const moved = TOPS.some((top) => view.changedSince(last.gen, `/${top}`).changed);
-    if (root.changed || moved) return undefined;
-    last.gen = root.now;
+    if (!last || !view || !unchanged(view, last, TOP_PATHS, now())) return undefined;
     return last.names;
   };
   return (top) => {
@@ -495,6 +492,7 @@ export function physicalTops(
 }
 
 const TOPS: readonly Top[] = ['proc', 'sys'];
+const TOP_PATHS = TOPS.map((top) => `/${top}`);
 const ABSENT: ReadonlySet<string> = new Set(['ENOENT', 'ENOTDIR']);
 
 function topsOf(fs: Pick<SyncFsPosixBridge, 'stat' | 'tops'>): string[] {
