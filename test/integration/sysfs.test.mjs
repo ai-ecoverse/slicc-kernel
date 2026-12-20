@@ -1684,6 +1684,34 @@ const JS_SHADOWED = `export default async function main(ctx) {
 }
 `;
 
+const JS_HIDDEN = `export default async function main(ctx) {
+  const { fs, sync } = ctx;
+  const f = ctx.argv[1];
+  const p = '/sys/class/tty/ttyUSB3/dev';
+  const text = (b) => new TextDecoder().decode(b).trim();
+  const id = (s) => [s.ino, s.mode, s.size, s.uid, s.gid, s.isFile].join(':');
+  const got = async (step) => {
+    try {
+      return await step();
+    } catch (e) {
+      return e.code;
+    }
+  };
+  const a = await got(() => ctx.open(f));
+  const out = [
+    (await fs.stat(f)).mode.toString(8),
+    id(await fs.stat(f)) === id(await fs.stat(p)),
+    await got(async () => text(await fs.readFile(f))),
+    await got(() => text(sync.fs.readFile(f))),
+    text(await fs.readFile(p)),
+    typeof a === 'string' ? a : a.fd,
+    typeof a === 'string' ? a : text(await a.read(0, 64)),
+  ];
+  if (typeof a !== 'string') await a.close();
+  await ctx.write(1, out.join(' ') + '\\n');
+}
+`;
+
 const JS_WRITE_PROBE = `export default async function main(ctx) {
   const code = async (step) => {
     try {
@@ -1721,7 +1749,7 @@ const PHYSICAL = [
 ];
 
 test(
-  "JS programs, with a physical /sys and /proc on the root file system: a link into /sys or /proc reaches the generated entry whatever the root holds there, and a change through it answers as the direct path does, with the walk's permissions (#2562)",
+  "JS programs, with a physical /sys and /proc on the root file system: a link into /sys or /proc reaches the generated entry whatever the root holds there, and a change through it answers as the direct path does, with the walk's permissions and not the physical file's (#2562)",
   TIMEOUT,
   async (t) => {
     const { kernel } = await booted(t, []);
@@ -1743,6 +1771,7 @@ test(
     await jsCommand(kernel, 'jsshadowed', JS_SHADOWED);
     await jsCommand(kernel, 'jsprobe', JS_PROBE);
     await jsCommand(kernel, 'jswprobe', JS_WRITE_PROBE);
+    await jsCommand(kernel, 'jshidden', JS_HIDDEN);
     for (const [user, at] of [
       ['cone', '/home/cone/p'],
       [undefined, '/root/p'],
@@ -1784,6 +1813,16 @@ test(
     const sudoWrites = await kernel.run(['sudo', 'jswprobe', ...paths], { cwd: '/', user: 'cone' });
     assert.deepEqual(sudoWrites, { status: 0, stdout: refused, stderr: '' });
     assert.deepEqual(await attested(kernel, PHYSICAL), before);
+    await kernel.chmod('/sys/class/tty/ttyUSB3/dev', 0o600);
+    const hidden = await attested(kernel, ['/sys/class/tty/ttyUSB3/dev']);
+    assert.deepEqual(hidden[0].slice(1, 4), ['physical\n', 0o100600, 0]);
+    const unreadable = await kernel.run(['jshidden', '/home/cone/p/f'], { cwd: '/', user: 'cone' });
+    assert.deepEqual(unreadable, {
+      status: 0,
+      stdout: '100444 true 188:3 188:3 188:3 -1 188:3\n',
+      stderr: '',
+    });
+    assert.deepEqual(await attested(kernel, ['/sys/class/tty/ttyUSB3/dev']), hidden);
   }
 );
 
