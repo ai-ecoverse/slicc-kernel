@@ -103,6 +103,8 @@ describe('the real kernel in a Durable Object with processes in Dynamic Workers'
 
   test('two processes of one image share one isolate', async (t) => {
     if (skipped(t)) return;
+    const loaded = await call('/kernel/run', { argv: ['fake', 'out'] });
+    assert.equal(loaded.status, 7, loaded.stderr);
     const before = await call('/kernel/stats');
     const a = await terminal(['fake', 'hang']);
     const b = await terminal(['fake', 'hang']);
