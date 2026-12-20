@@ -66,6 +66,7 @@ import type { ClipboardBroker, ClipboardChannel, ClipboardStamp } from './clipbo
 import { type Cred, type CredChange, changeCred, copyCred, ROOT } from './cred.ts';
 import type { DeviceMetaChange, DeviceNodes, DeviceStamp } from './devices.ts';
 import type { DirectoryTickets } from './directory-tickets.ts';
+import type { Dmi } from './dmi.ts';
 import { EMBEDDER_PATH, type EmbedderBroker, type EmbedderCaller } from './embedder.ts';
 import { EPOLL_OPS, type EpollSyscall, epollSyscall } from './epoll.ts';
 import { EventFd } from './eventfd.ts';
@@ -86,6 +87,7 @@ import {
   OpenFile,
   openAccess,
   openPipe,
+  PIPEFS_DEV,
   pollFile,
 } from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
@@ -706,8 +708,6 @@ function identityKey(st: { ino?: number; dev?: number }, path: string): string {
   return st.ino === undefined ? path : `${st.dev ?? 0}:${st.ino}`;
 }
 
-const PIPEFS_DEV = 14;
-
 function objectId(file: KernelFile): number {
   return fileIdOf(file.tty ?? file.identity ?? file.pty ?? file);
 }
@@ -733,6 +733,7 @@ export interface PlanningChild {
 
 export interface WasmProcessOptions {
   boot?: number;
+  dmi?: Dmi | undefined;
   atRoot?: AtRoot | undefined;
   dumpable?: boolean;
   perCallNonblock?: boolean;
@@ -2315,7 +2316,7 @@ export class WasmProcess {
       return memoryFile(data, path, req.position, false, new InodeTimes(st.mtimeMs), st);
     };
     if (inSys(path)) {
-      const sys = new SysTree(() => this.options.devices?.list() ?? [], this.options.boot);
+      const sys = SysTree.of(this.options.devices, this.options.boot, this.options.dmi);
       if (req.flags & O_PATH) return snapshot(sys);
       const st = sys.stat(path, !req.nofollow);
       if (st.isSymbolicLink) throw new KernelError('ELOOP');

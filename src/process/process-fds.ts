@@ -1225,11 +1225,11 @@ export function useDevFd(
   const pathOnly = (stream: ProcessStream, path: string, flags: number, mode?: number) => {
     if (flags & 0o400000) return lookup ? fdLink(Fs, lookup, path) : open(path, flags, mode);
     if (stream.sliccDirectory) return removedStream(Fs, stream, path) ?? open(path, flags, mode);
-    return (
-      reopenLive(Fs, stream, flags, mode, open) ??
-      reopen?.(stream, flags) ??
-      separateCopy(Fs, stream, O_PATH)
-    );
+    const fresh = reopenLive(Fs, stream, flags, mode, open) ?? reopen?.(stream, flags);
+    if (fresh) return fresh;
+    if (flags & 0o200000 && !Fs.isDir(stream.node.mode))
+      throw new Fs.ErrnoError(wasiErrno('ENOTDIR'));
+    return separateCopy(Fs, stream, O_PATH);
   };
   Fs.open = (path, flags, mode) => {
     const fd = fdOf(path);

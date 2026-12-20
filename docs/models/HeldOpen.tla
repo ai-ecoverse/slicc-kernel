@@ -46,7 +46,7 @@
      src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
      src/fs/opfs.ts OpfsFs.directoryChange dd0d524b
      src/fs/opfs.ts OpfsFs.directoryNamespace 7de314c8
-     src/kernel/vfs-file.ts keepingOpen 810ba891
+     src/kernel/vfs-file.ts keepingOpen c1d40dc2
      src/kernel/vfs-file.ts VfsNodes.onEntry 69eb1f5b
      src/kernel/open-directory.ts OpenDirectory.stat 9c4385fc
      src/kernel/process.ts WasmProcess.spawnOpen ee16676c

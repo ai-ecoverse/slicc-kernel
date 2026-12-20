@@ -4,6 +4,7 @@ import { checkedLease, leaseHook } from './cdp/lease.ts';
 import type { MessagePortLike } from './client/protocol.ts';
 import { type ServedClient, serveClient } from './client/serve-client.ts';
 import { tick } from './cloudflare/clock-skew.ts';
+import { flushOf, settled } from './cloudflare/durable.ts';
 import { Images } from './cloudflare/images.ts';
 import { ISOLATE_WAIT_MS, IsolateGate, MAX_ISOLATES } from './cloudflare/isolates.ts';
 import {
@@ -16,10 +17,10 @@ import type { CloudflareKernel, CloudflareKernelOptions } from './cloudflare/opt
 import { PIECE_BYTES } from './cloudflare/rpc-pack.ts';
 import { sqliteMeta } from './cloudflare/sqlite-meta.ts';
 import { sqliteRoot } from './cloudflare/sqlite-root.ts';
-import { sqliteFlush } from './cloudflare/sqlite-store.ts';
 import { OpfsFs } from './fs/opfs.ts';
 import { DEFAULT_USERS, fsError, modeOption } from './fs/types.ts';
 import type { ConnectOptions } from './index.ts';
+import { dmiOption } from './kernel/dmi.ts';
 import { type EmbedderHook, kindsOf } from './kernel/embedder.ts';
 import type { WasmWorkerLike } from './kernel/host.ts';
 import { sealedHooks } from './kernel/net/sealed-fetch.ts';
@@ -90,6 +91,7 @@ export type {
   FacadeSpec,
   FacadeSpecs,
 } from './facade/types.ts';
+export type { Dmi } from './kernel/dmi.ts';
 export type { FilesystemHandlers, OpenFlags, ServedFilesystem } from './mount/driver.ts';
 export { fsError } from './mount/driver.ts';
 export { type InProcessDriver, inProcessMount } from './mount/in-process.ts';
@@ -193,17 +195,6 @@ function trackedWorker(
 
 let sessions = 0;
 
-function settled(port: MessagePort, flush: () => void): MessagePort {
-  const post = port.postMessage.bind(port);
-  port.postMessage = ((message: unknown, transfer?: Transferable[]) => {
-    if (message && typeof message === 'object' && ('result' in message || 'error' in message)) {
-      flush();
-    }
-    post(message, transfer as Transferable[]);
-  }) as MessagePort['postMessage'];
-  return port;
-}
-
 function client(
   launcher: Launcher,
   clients: Set<ServedClient>,
@@ -244,9 +235,7 @@ export async function createCloudflareKernel(
   const lease = checkedLease(options, 'cloudflare');
   const hooks = sealedHooks(options.sealed);
   const { root, fs } = rootFs(options);
-  const flush = () => {
-    if (options.sql) sqliteFlush(options.sql);
-  };
+  const flush = flushOf(options.sql);
   await fs.reconcile();
   const images = new Images();
   const gate = isolateGate(options);
@@ -284,6 +273,7 @@ export async function createCloudflareKernel(
     ...(options.network?.tlsEngine ? { tlsEngine: options.network.tlsEngine } : {}),
     ...(options.processMounts !== undefined ? { processMounts: options.processMounts } : {}),
     ...(options.hostname !== undefined ? { hostname: options.hostname } : {}),
+    ...dmiOption(options.dmi),
     ...(options.timeZone !== undefined ? { timeZone: options.timeZone } : {}),
     users: options.users === undefined ? DEFAULT_USERS : options.users,
     ...(options.onDenial ? { onDenial: options.onDenial } : {}),

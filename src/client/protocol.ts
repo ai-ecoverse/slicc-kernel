@@ -124,11 +124,7 @@ export interface TraceMessage {
 }
 
 export type KernelMessage =
-  | { hello: KernelHello }
-  | ClientReply
-  | WatchEvent
-  | TraceMessage
-  | TransportReply;
+  { hello: KernelHello } | ClientReply | WatchEvent | TraceMessage | TransportReply;
 
 export interface ProcessEntry {
   pid: number;

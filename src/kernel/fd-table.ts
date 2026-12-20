@@ -91,6 +91,7 @@ export interface PollState {
 }
 
 export const PATH_ONLY = 0o10000000;
+export const PIPEFS_DEV = 14;
 export const STATUS_FLAGS = 0o2000 | 0o4000;
 
 export interface KernelFile {
@@ -154,8 +155,7 @@ export interface KernelFile {
 }
 
 export type HeldMeta =
-  | { dir: string; preopen?: string; rootId?: string; twin?: number; pathOnly?: true }
-  | DeviceMeta;
+  { dir: string; preopen?: string; rootId?: string; twin?: number; pathOnly?: true } | DeviceMeta;
 
 export interface DeviceMeta {
   device: KernelDevice;
@@ -398,15 +398,7 @@ export function heldFile(meta?: HeldMeta): OpenFile {
 }
 
 export type KernelFdKind =
-  | 'tty'
-  | 'stream'
-  | 'file'
-  | 'socket'
-  | 'held'
-  | 'device'
-  | 'sealed'
-  | 'clipboard'
-  | 'embedder';
+  'tty' | 'stream' | 'file' | 'socket' | 'held' | 'device' | 'sealed' | 'clipboard' | 'embedder';
 
 export function kernelFdKind(file: KernelFile): Exclude<KernelFdKind, 'socket'> {
   if (file.held) return 'held';

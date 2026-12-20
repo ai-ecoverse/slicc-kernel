@@ -30,6 +30,7 @@ export interface SyncFsTokenEntry {
   heldAt?: (handle: number) => string | undefined;
   heldIdentity?: (handle: number) => { ino: number; fid?: string } | undefined;
   boundIno?: (handle: number) => { ino: number; fid?: string; doubt: number } | undefined;
+  retired?: (handle: number) => boolean;
   fileId?: (path: string) => Promise<string | undefined> | undefined;
   mountedExtent?:
     | ((path: string, ino: number) => Promise<MountedFileExtent | undefined> | undefined)

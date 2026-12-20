@@ -208,11 +208,7 @@ export function translate(err: unknown, path: string, op: OpfsOp = 'lookup', map
 const META_OPS = ['get', 'update', 'move', 'remove', 'links', 'under', 'all'] as const;
 
 type MetaOp =
-  | (typeof META_OPS)[number]
-  | 'fresh'
-  | 'recoveryRead'
-  | 'moveIfVacant'
-  | 'updateDurably';
+  (typeof META_OPS)[number] | 'fresh' | 'recoveryRead' | 'moveIfVacant' | 'updateDurably';
 
 const FILE_ID_TRIES = 3;
 

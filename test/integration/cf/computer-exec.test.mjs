@@ -99,7 +99,8 @@ describe('the slicc backend in the Workspace runtime', () => {
       id: 'killed-sleep',
     });
     const result = handle.result();
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    const watch = await ws.runtime.getExec('killed-sleep', { backend: 'slicc', encoding: 'utf8' });
+    for await (const event of watch) if (event.name === 'stdout') break;
     await ws.runtime.killExec('killed-sleep', { backend: 'slicc' });
     const ended = await result;
     assert.equal(ended.status, 'cancelled');

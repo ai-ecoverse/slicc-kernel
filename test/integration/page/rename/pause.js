@@ -41,7 +41,18 @@ LockManager.prototype.request = function (name, ...rest) {
 const query = LockManager.prototype.query;
 LockManager.prototype.query = function () {
   const result = query.call(this);
-  if (!state.holdQueries || !new Error().stack?.includes(state.holdQueries)) return result;
+  const stack = new Error().stack ?? '';
+  if (state.watchQueries && stack.includes(state.watchQueries)) {
+    result.then(
+      ({ held = [] }) =>
+        control.postMessage({
+          id,
+          alive: held.filter((l) => String(l.name).startsWith('slicc-locks-alive:')).length,
+        }),
+      () => undefined
+    );
+  }
+  if (!state.holdQueries || !stack.includes(state.holdQueries)) return result;
   control.postMessage({ id, queried: state.queries.length + 1 });
   return new Promise((resolve, reject) => state.queries.push(() => result.then(resolve, reject)));
 };

@@ -1,0 +1,13 @@
+{
+  "name": "stdiopath",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "stdiopath": {
+        "glue": "bin/stdiopath",
+        "wasm": "bin/stdiopath.wasm"
+      }
+    }
+  }
+}
