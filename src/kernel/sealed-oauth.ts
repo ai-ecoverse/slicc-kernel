@@ -36,12 +36,7 @@ export type SealedOAuthRequest = { v: 1 } & (
 );
 
 export type SealedOAuthState =
-  | 'ready'
-  | 'refreshing'
-  | 'expired'
-  | 'reauth-required'
-  | 'removed'
-  | 'locked';
+  'ready' | 'refreshing' | 'expired' | 'reauth-required' | 'removed' | 'locked';
 
 export interface SealedOAuthStatus {
   v: 1;

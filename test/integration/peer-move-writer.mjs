@@ -44,6 +44,11 @@ export const LATE = [
   "open('ready', 'w').close()",
   "while not os.path.exists('go'): time.sleep(0.01)",
   'op, code, got = put(fd)',
+  'try:',
+  "    at = {'target': os.readlink('/proc/self/fd/%d' % fd)}",
+  'except OSError as e:',
+  "    at = {'target': None, 'errno': e.errno, 'name': errno.errorcode.get(e.errno)}",
   "print('wrote' if op is None else f'errno {code}')",
   'if op or got != 1: print(json.dumps(seen(0, op, code, got)), file=sys.stderr)',
+  'print(json.dumps(at), file=sys.stderr)',
 ].join('\n');

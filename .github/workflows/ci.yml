@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: ai-ecoverse/slicc-shared-web/.github/workflows/pipeline.yml@v3.14.1
+    uses: ai-ecoverse/slicc-shared-web/.github/workflows/pipeline.yml@v3.17.0
     secrets:
       AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
       SLICC_ISSUES_TOKEN: ${{ secrets.SLICC_ISSUES_TOKEN }}
@@ -38,6 +38,21 @@ jobs:
         **/*guard*.test.*
         **/*security*.test.*
         test/integration/models.test.mjs
+      test-model: select
+      test-model-always: |
+        **/*guard*.test.*
+        **/*security*.test.*
+        test/integration/models.test.mjs
+        test/integration/big-file-tool.test.mjs
+        test/integration/lead-signals-tabs.test.mjs
+        test/integration/on-base.test.mjs
+        test/integration/workflows.test.mjs
+        test/integration/cf/cloudflare-python-files.test.mjs
+        test/integration/cf/computer-cloudflare-example.test.mjs
+        test/integration/cf/computer-cloudflare-staging.test.mjs
+        test/integration/cf/frozen-clock-staging.test.mjs
+        test/integration/cf/staging-key-guard.test.mjs
+        test/integration/cf/staging-tool.test.mjs
       shards: 16
       timeout-minutes: 30
       review-timeout-minutes: 90

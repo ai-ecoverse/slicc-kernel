@@ -84,6 +84,11 @@ describe('kernel port pairs inside the Durable Object', { concurrency: false }, 
 
   test('an attachKernel client through kernel.connect() runs, takes stdin bytes and reads files', async (t) => {
     if (skipped(t)) return;
+    const booted = await json('GET', '/boot');
+    assert.ok(
+      booted.mounts?.some((mount) => mount.endsWith(' /workspace')),
+      JSON.stringify(booted)
+    );
     const stdin = randomBytes(200_000);
     const text = `written by the client ${crypto.randomUUID()}\n`;
     const result = await json('POST', '/client', {
