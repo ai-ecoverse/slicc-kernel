@@ -17,7 +17,9 @@
 
    The kernel worker, one task at a time, each a JavaScript task that no other kernel task
    interleaves with:
-     KWriteBack     a worker's write-back (RangedFile.flush, Pages.plan: every dirty page, whole)
+     KWriteBack     a worker's write-back (RangedFile.flush, Pages.plan): with FixExact (#2592)
+                    the cells the worker wrote, as Pages.mark keeps each dirty page's extents and
+                    Pages.runs writes only those; without it, as before, every dirty page, whole
      KThrough       a worker's crowded write-through (FileBuffer.pwrite while another tab holds
                     the file): heldIo's pwrite or the watched file system's, then
      KAdd .. KTag   FileChanges.publish of the path: the Atomics.add of GEN, then the slot's
@@ -51,7 +53,7 @@
                               buffer was dropped or never loaded, the position, then readFile
      Write, WFresh, WWrite    RangedFile.write from a descriptor open for reading: fresh(), then
                               the pread of a page the write doesn't cover (Pages.partial), then
-                              Pages.write. The page is dirty until a Flush.
+                              Pages.write. The cell is dirty until a Flush, and so its page.
      Flush                    RangedFile.flush: at close, fsync, an unlock, WRITEBACK bytes, or
                               before any call into the kernel (WasiHost's flushEarly)
      Through, TSend, TFresh   FileBuffer.pwrite while another tab holds the file (Crowded),
@@ -89,10 +91,12 @@
                 RangedFile.reread returns early then, so a worker with one dirty page keeps
                 another worker's change out of every clean page and the size, and has moved its
                 position past it (since #949).
-     Split      FALSE (#2592): a write-back writes whole pages, so the bytes of a dirty page that
-                the worker never wrote go back as it last read them, over another worker's write.
-   Must-hold configurations assume Eager (a worker writes back its unwritten pages before its
-   next call that reads or writes the file) and keep Split.
+   Without FixExact a write-back writes whole pages, so the bytes of a dirty page that the worker
+   never wrote go back as it last read them, over another worker's write: ChangeRingBrokenPage,
+   both cells in one page. Must-hold configurations assume Eager (a worker writes back its
+   unwritten pages before its next call that reads or writes the file) and FixExact; with Split
+   a page is one cell and FixExact changes nothing, so ChangeRingPage and ChangeRingPagePeer
+   keep both cells in one page.
 
    Code (compared with this model; `npm run models -- --stamp ChangeRing` after comparing again):
      src/fs/changes.ts FileChanges.publish 3b7d8314
@@ -106,13 +110,15 @@
      src/fs/ranged.ts RangedFile.wrote 839b0770
      src/fs/ranged.ts RangedFile.read 6c7f997b
      src/fs/ranged.ts RangedFile.write 9da4b085
-     src/fs/ranged.ts RangedFile.flush 3354dd46
+     src/fs/ranged.ts RangedFile.flush a2400e0e
      src/fs/pages.ts Pages.missing 3c558f06
      src/fs/pages.ts Pages.partial 702ebbe8
      src/fs/pages.ts Pages.fill dcbc779c
-     src/fs/pages.ts Pages.write f56b25c4
-     src/fs/pages.ts Pages.plan 3fb777f1
-     src/fs/pages.ts Pages.flushed 8170c41e
+     src/fs/pages.ts Pages.write cadf2f89
+     src/fs/pages.ts Pages.mark 99086692
+     src/fs/pages.ts Pages.plan 242c6b1c
+     src/fs/pages.ts Pages.runs 2fbdf107
+     src/fs/pages.ts Pages.flushed 452fb4f2
      src/fs/pages.ts Pages.landed e2226521
      src/fs/pages.ts Pages.refresh 4f029a2c
      src/process/wasi/wasi-files.ts FileBuffer.load 5e0f7e36
@@ -132,7 +138,7 @@
 *)
 EXTENDS Integers, FiniteSets
 
-CONSTANTS Procs, Whole, Split, Eager, Size, M, R, Start,
+CONSTANTS Procs, Whole, Split, FixExact, Eager, Size, M, R, Start,
           Readers, Reads, Writes, Throughs, Others, PeerWrites, Lockers, Crowded, Throughers,
           FixWrap, FixSeenFirst, FixThrough, FixGrant, FixDirty
 
@@ -478,7 +484,8 @@ PeerUnlock ==
 KWriteBack(p) ==
   /\ kpc = "idle" /\ req[p].k = "wb"
   /\ LET f == fc[p]
-         cs == {c \in Cells : DirtyPage(f, PageOf[c]) /\ c <= f.len}
+         cs == {c \in Cells : (IF FixExact THEN c \in f.dirty ELSE DirtyPage(f, PageOf[c]))
+                               /\ c <= f.len}
      IN /\ store' = [c \in Cells |-> IF c \notin cs THEN store[c]
                                      ELSE IF c \in f.dirty THEN seq + 1
                                      ELSE Value(f, c)]

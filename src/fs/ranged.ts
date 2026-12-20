@@ -207,9 +207,19 @@ export class RangedFile {
     this.flushPending();
     if (this.pinned || !this.pages.changed) return;
     const plan = this.pages.plan();
-    if (plan.shrink !== undefined) this.io.truncate(this.path, plan.shrink);
-    for (const run of plan.runs) this.io.pwrite(this.path, run.offset, run.bytes, true);
-    if (plan.extend !== undefined) this.io.truncate(this.path, plan.extend);
+    let done = 0;
+    try {
+      if (plan.shrink !== undefined) this.io.truncate(this.path, plan.shrink);
+      for (const run of plan.runs) {
+        const end = run.offset + run.bytes.length;
+        this.io.pwrite(this.path, run.offset, run.bytes, true);
+        done = end;
+      }
+      if (plan.extend !== undefined) this.io.truncate(this.path, plan.extend);
+      done = Number.POSITIVE_INFINITY;
+    } finally {
+      this.pages.restore(plan, done);
+    }
     this.version = undefined;
     this.pages.flushed();
   }
@@ -289,12 +299,20 @@ export class AsyncRangedFile {
   async flush(): Promise<void> {
     if (this.pinned || !this.pages.changed) return;
     const plan = this.pages.plan();
-    if (plan.shrink !== undefined) await this.io?.truncate(this.path, plan.shrink);
-    for (const run of plan.runs) {
-      if (!this.io) return;
-      await this.io.pwrite(this.path, run.offset, run.bytes, true);
+    let done = 0;
+    try {
+      if (plan.shrink !== undefined) await this.io?.truncate(this.path, plan.shrink);
+      for (const run of plan.runs) {
+        if (!this.io) return;
+        const end = run.offset + run.bytes.length;
+        await this.io.pwrite(this.path, run.offset, run.bytes, true);
+        done = end;
+      }
+      if (plan.extend !== undefined) await this.io?.truncate(this.path, plan.extend);
+      done = Number.POSITIVE_INFINITY;
+    } finally {
+      this.pages.restore(plan, done);
     }
-    if (plan.extend !== undefined) await this.io?.truncate(this.path, plan.extend);
     this.version = undefined;
     this.pages.flushed();
   }
