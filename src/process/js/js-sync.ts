@@ -572,11 +572,12 @@ function syncPathOps(
         path: resolve(path),
         ...(options?.recursive === false ? { exclusive: true } : {}),
         mode: options?.mode === undefined ? 0o777 : modeOf(options.mode),
+        trees: true,
       }),
-    rm: (path) => void kernel.call({ op: 'rm', path: resolve(path) }),
-    unlink: (path) => void kernel.call({ op: 'unlink', path: resolve(path) }),
+    rm: (path) => void kernel.call({ op: 'rm', path: resolve(path), trees: true }),
+    unlink: (path) => void kernel.call({ op: 'unlink', path: resolve(path), trees: true }),
     rename: (from, to) =>
-      void kernel.call({ op: 'rename', path: resolve(from), arg2: resolve(to) }),
+      void kernel.call({ op: 'rename', path: resolve(from), arg2: resolve(to), trees: true }),
     chmod(path, mode) {
       const abs = resolve(path);
       const bits = modeOf(mode);
@@ -598,9 +599,10 @@ function syncPathOps(
         kernel.call({ op: 'utimes', path: abs, ...times, devs: true, trees: true })
       );
     },
-    link: (from, to) => void kernel.call({ op: 'link', path: resolve(from), arg2: resolve(to) }),
+    link: (from, to) =>
+      void kernel.call({ op: 'link', path: resolve(from), arg2: resolve(to), trees: true }),
     symlink: (target, path) =>
-      void kernel.call({ op: 'symlink', path: resolve(path), arg2: target }),
+      void kernel.call({ op: 'symlink', path: resolve(path), arg2: target, trees: true }),
     readlink(path) {
       const abs = resolve(path);
       if (inDev(abs)) return devSync(kernel, devReadlink(abs));

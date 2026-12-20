@@ -1673,6 +1673,38 @@ const JS_SHADOWED = `export default async function main(ctx) {
       await done(() => fs.utimes(at('plain'), 1000, 1000)),
     ].join(' ')
   );
+  out.push(
+    [
+      await done(() => fs.mkdir(at('d/ttyUSB3/z'))),
+      await done(() => sync.fs.mkdir(at('d/ttyUSB9/z'), { recursive: false })),
+      await done(() => fs.symlink('/tmp', at('d/ttyUSB3/sl'))),
+      await done(() => sync.fs.symlink('/tmp', at('d/ttyUSB9/sl'))),
+      await done(() => fs.unlink(at('d/ttyUSB3/dev'))),
+      await done(() => sync.fs.unlink(at('d/ttyUSB3/extra'))),
+      await done(() => fs.rm(at('d/ttyUSB3'))),
+      await done(() => fs.link(at('plain'), at('d/ttyUSB3/h'))),
+      await done(() => sync.fs.link(at('d/ttyUSB3/dev'), at('h'))),
+      await done(() => fs.rename(at('plain'), at('d/ttyUSB3/moved'))),
+      await done(() => sync.fs.rename(at('d/ttyUSB3/extra'), at('out'))),
+      await done(() => fs.rename(at('plain'), at('d/ttyUSB9/moved'))),
+      await done(() => fs.mkdir(at('pd/z'))),
+      await done(() => sync.fs.unlink(at('pd/version'))),
+      await done(() => fs.mkdir('/sys/class/tty/ttyUSB3/z')),
+      await done(() => fs.rename(at('plain'), '/sys/class/tty/ttyUSB3/moved')),
+    ].join(' ')
+  );
+  out.push(
+    [
+      await done(() => fs.mkdir(at('od'))),
+      await done(() => fs.symlink('/tmp', at('od/sl'))),
+      await done(() => fs.link(at('plain'), at('od/h'))),
+      await done(() => fs.rename(at('plain'), at('od/m'))),
+      await done(() => sync.fs.rename(at('od/m'), at('plain'))),
+      await done(() => sync.fs.unlink(at('od/sl'))),
+      await done(() => fs.rm(at('od'))),
+      await done(() => fs.unlink(at('od'))),
+    ].join(' ')
+  );
   const calls = () => Number(text(sync.fs.readFile('/proc/sys/kernel/slicc_fs_calls')));
   const span = (op) => {
     const before = calls();
@@ -1699,6 +1731,14 @@ const JS_SHADOWED = `export default async function main(ctx) {
       cost(() => sync.fs.chown(at('gone'), me.euid, me.egid)),
       cost(() => sync.fs.utimes(at('plain'), 2000, 2000)),
       cost(() => sync.fs.utimes(at('gone'), 2000, 2000)),
+      cost(() => sync.fs.mkdir(at('cd'))),
+      cost(() => sync.fs.rename(at('cd'), at('cd2'))),
+      cost(() => sync.fs.symlink('/tmp', at('cd2/sl'))),
+      cost(() => sync.fs.link(at('plain'), at('cd2/h'))),
+      cost(() => sync.fs.unlink(at('cd2/h'))),
+      cost(() => sync.fs.rm(at('cd2'))),
+      cost(() => sync.fs.unlink(at('gone'))),
+      cost(() => sync.fs.rename(at('gone'), at('gone2'))),
     ].join(' ')
   );
   await ctx.write(1, out.join('\\n') + '\\n');
@@ -1756,6 +1796,31 @@ const JS_WRITE_PROBE = `export default async function main(ctx) {
 }
 `;
 
+const JS_NAME_PROBE = `export default async function main(ctx) {
+  const { fs } = ctx;
+  const code = async (step) => {
+    try {
+      await step();
+      return 'ok';
+    } catch (e) {
+      return e.code;
+    }
+  };
+  const out = [];
+  for (const x of ctx.argv.slice(1))
+    out.push(
+      [
+        await code(() => fs.unlink(x)),
+        await code(() => fs.mkdir(x + 'd')),
+        await code(() => fs.rename(x, x + 'm')),
+        await code(() => fs.symlink('/tmp', x + 's')),
+        await code(() => fs.link(x, x + 'h')),
+      ].join(' ')
+    );
+  await ctx.write(1, out.join('\\n') + '\\n');
+}
+`;
+
 async function attested(kernel, paths) {
   const out = [];
   for (const path of paths) {
@@ -1774,6 +1839,11 @@ const PHYSICAL = [
   '/sys/class/tty/ttyUSB3/extra',
   '/proc/version',
   '/sys/class/tty/ttyUSB3/new',
+  '/sys/class/tty/ttyUSB3/z',
+  '/sys/class/tty/ttyUSB3/sl',
+  '/sys/class/tty/ttyUSB3/h',
+  '/sys/class/tty/ttyUSB3/moved',
+  '/proc/z',
 ];
 
 test(
@@ -1794,12 +1864,18 @@ test(
         ['/sys/class/tty/ttyUSB3/extra', 'extra\n', 0o100644, 0],
         ['/proc/version', 'PHYSICAL\n', 0o100644, 0],
         ['/sys/class/tty/ttyUSB3/new', 'absent'],
+        ['/sys/class/tty/ttyUSB3/z', 'absent'],
+        ['/sys/class/tty/ttyUSB3/sl', 'absent'],
+        ['/sys/class/tty/ttyUSB3/h', 'absent'],
+        ['/sys/class/tty/ttyUSB3/moved', 'absent'],
+        ['/proc/z', 'absent'],
       ]
     );
     await jsCommand(kernel, 'jsshadowed', JS_SHADOWED);
     await jsCommand(kernel, 'jsprobe', JS_PROBE);
     await jsCommand(kernel, 'jswprobe', JS_WRITE_PROBE);
     await jsCommand(kernel, 'jshidden', JS_HIDDEN);
+    await jsCommand(kernel, 'jsnprobe', JS_NAME_PROBE);
     for (const [user, at] of [
       ['cone', '/home/cone/p'],
       [undefined, '/root/p'],
@@ -1816,7 +1892,9 @@ test(
           'ENOENT ENOENT ENOENT ENOTDIR 188:3 ELOOP ENOENT EROFS EROFS',
           'EROFS EROFS EROFS EROFS EROFS EROFS EROFS EROFS ENOENT ENOENT ENOENT ENOENT EROFS EROFS ok',
           'EROFS EROFS EROFS EROFS EROFS EROFS ENOENT ENOENT EROFS EROFS ok ok',
-          `1 1 1 1 1 ${at.split('/').length + 3} 1 ${at.split('/').length + 2} 1 1 1 1 1 1`,
+          'EROFS ENOENT EROFS ENOENT EROFS EROFS EROFS EROFS EROFS EROFS EROFS ENOENT EROFS EROFS EROFS EROFS',
+          'ok ok EPERM ok ok ok ok ENOENT',
+          `1 1 1 1 1 ${at.split('/').length + 3} 1 ${at.split('/').length + 2} 1 1 1 1 1 1 1 1 1 1 1 1 1 1`,
           '',
         ],
         at
@@ -1842,6 +1920,17 @@ test(
     assert.deepEqual(dotWrites, { status: 0, stdout: refused, stderr: '' });
     const sudoWrites = await kernel.run(['sudo', 'jswprobe', ...paths], { cwd: '/', user: 'cone' });
     assert.deepEqual(sudoWrites, { status: 0, stdout: refused, stderr: '' });
+    const named = [
+      '/home/cone/l/d/ttyUSB3/dev',
+      '/home/cone/l/d/ttyUSB3/z',
+      '/sys/class/tty/ttyUSB3/dev',
+    ];
+    const unnamed =
+      'EACCES EACCES EACCES EACCES EACCES\nEACCES EACCES EACCES EACCES EACCES\nEROFS EROFS EROFS EROFS EROFS\n';
+    const dotNames = await kernel.run(['jsnprobe', ...named], { cwd: '/', user: 'dot' });
+    assert.deepEqual(dotNames, { status: 0, stdout: unnamed, stderr: '' });
+    const sudoNames = await kernel.run(['sudo', 'jsnprobe', ...named], { cwd: '/', user: 'cone' });
+    assert.deepEqual(sudoNames, { status: 0, stdout: unnamed, stderr: '' });
     assert.deepEqual(await attested(kernel, PHYSICAL), before);
     await kernel.chmod('/sys/class/tty/ttyUSB3/dev', 0o600);
     const hidden = await attested(kernel, ['/sys/class/tty/ttyUSB3/dev']);
@@ -1878,6 +1967,11 @@ const JS_READS = `export default async function main(ctx) {
     () => fs.chmod(at('f'), 0o600),
     () => fs.chown(at('f'), 0, 0),
     () => fs.utimes(at('f'), 1000, 1000),
+    () => fs.mkdir(at('d/ttyUSB3/z')),
+    () => fs.symlink('/tmp', at('d/ttyUSB3/sl')),
+    () => fs.unlink(at('d/ttyUSB3/dev')),
+    () => fs.link(at('d/ttyUSB3/dev'), at('h')),
+    () => fs.rename(at('d/ttyUSB3/dev'), at('moved')),
   ]) {
     try {
       await step();
@@ -1890,55 +1984,66 @@ const JS_READS = `export default async function main(ctx) {
 }
 `;
 
-for (const [shape, users, physical, runs] of [
+const BOTH = [
+  ['cone', '/home/cone/r'],
+  [undefined, '/root/r'],
+];
+
+for (const [shape, users, physical, runs, changes] of [
   [
-    "with users: 'off' and a physical /sys",
+    "with users: 'off' and a physical /sys: a link into /sys reaches the generated entry, and a change through it is EROFS",
     'off',
     '/sys/class/tty/ttyUSB3/dev',
     [[undefined, '/root/r']],
+    'EROFS EROFS EROFS EROFS EROFS EROFS EROFS EROFS EROFS',
   ],
   [
-    'with a regular file at /sys on the root file system',
+    'with a regular file at /sys on the root file system: a link into /sys reaches the generated entry, and a change through it is EROFS',
     'enforce',
     '/sys',
-    [
-      ['cone', '/home/cone/r'],
-      [undefined, '/root/r'],
-    ],
+    BOTH,
+    'EROFS EROFS EROFS EROFS EROFS EROFS EROFS EROFS EROFS',
+  ],
+  [
+    "a control, without a physical /sys: a link into /sys reaches the generated entry, and a change through it keeps #2572's answers",
+    'enforce',
+    undefined,
+    BOTH,
+    'EROFS ENOENT ENOENT ENOENT ENOENT ENOENT ENOENT ENOENT ENOENT',
   ],
 ]) {
-  test(
-    `JS programs, ${shape}: a link into /sys reaches the generated entry, and a change through it is EROFS (#2562)`,
-    TIMEOUT,
-    async (t) => {
-      const kernel = await createNodeKernel({
-        users,
-        devices: {
-          open() {
-            throw new Error('no port in this test');
-          },
+  test(`JS programs, ${shape} (#2562)`, TIMEOUT, async (t) => {
+    const kernel = await createNodeKernel({
+      users,
+      devices: {
+        open() {
+          throw new Error('no port in this test');
         },
-      });
-      t.after(() => kernel.terminate());
-      await kernel.devices.add(BARE);
-      if (users !== 'off') await kernel.users.add({ name: 'cone' });
-      await kernel.writeFile(physical, 'physical\n');
-      const before = await attested(kernel, [physical]);
-      await jsCommand(kernel, 'jsreads', JS_READS);
-      for (const [user, at] of runs) {
-        const r = await kernel.run(['jsreads', at], { cwd: '/', ...(user && { user }) });
-        assert.deepEqual(
-          r,
-          {
-            status: 0,
-            stdout: '100444 188:3 188:3 -1 dev,subsystem,uevent true EROFS EROFS EROFS EROFS\n',
-            stderr: '',
-          },
-          at
-        );
-      }
-      assert.deepEqual(await attested(kernel, [physical]), before);
-      assert.equal(before[0][1], 'physical\n');
+      },
+    });
+    t.after(() => kernel.terminate());
+    await kernel.devices.add(BARE);
+    if (users !== 'off') await kernel.users.add({ name: 'cone' });
+    const watched = physical ? [physical] : [];
+    if (physical) await kernel.writeFile(physical, 'physical\n');
+    const before = await attested(kernel, watched);
+    await jsCommand(kernel, 'jsreads', JS_READS);
+    for (const [user, at] of runs) {
+      const r = await kernel.run(['jsreads', at], { cwd: '/', ...(user && { user }) });
+      assert.deepEqual(
+        r,
+        {
+          status: 0,
+          stdout: `100444 188:3 188:3 -1 dev,subsystem,uevent true ${changes}\n`,
+          stderr: '',
+        },
+        at
+      );
     }
-  );
+    assert.deepEqual(await attested(kernel, watched), before);
+    assert.deepEqual(
+      before.map((a) => a[1]),
+      watched.map(() => 'physical\n')
+    );
+  });
 }

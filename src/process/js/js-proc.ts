@@ -288,7 +288,7 @@ interface ProcPaths {
 }
 
 const WRITES = ['mkdir', 'rm', 'unlink', 'chmod', 'chown', 'utimes', 'writeFile'] as const;
-const LINKED_WRITES: ReadonlySet<string> = new Set(['chmod', 'chown', 'utimes', 'writeFile']);
+const NAMED_WRITES: ReadonlySet<string> = new Set(['mkdir', 'rm', 'unlink']);
 const TWO = ['rename', 'link'] as const;
 
 function procOps(paths: ProcPaths, run: ProcRun) {
@@ -341,6 +341,27 @@ function* refusedThere(target: string, pid: number, err: unknown): DevStep<never
   throw err;
 }
 
+function* refusedIn(target: string, pid: number, err: unknown): DevStep<never> {
+  const parent = target.slice(0, target.lastIndexOf('/')) || '/';
+  if (!inSys(parent) && !inProc(parent)) readOnly(target);
+  return yield* refusedThere(parent, pid, err);
+}
+
+function* refusedEither(both: string[], pid: number, err: unknown): DevStep<never> {
+  for (const abs of both) {
+    if (inDev(abs)) continue;
+    let target: string;
+    try {
+      target = yield* linkedTo(abs, false, err, false);
+    } catch (thrown) {
+      if (thrown !== err) throw thrown;
+      continue;
+    }
+    yield* refusedIn(target, pid, err);
+  }
+  throw err;
+}
+
 export function withProc<F extends Record<string, unknown>>(
   fs: F,
   paths: ProcPaths,
@@ -384,12 +405,13 @@ export function withProc<F extends Record<string, unknown>>(
       const abs = at(path);
       if (abs) return run(refuse(abs));
       const attempt = () => pass[name]?.(path, ...rest);
-      if (!LINKED_WRITES.has(name)) return attempt();
+      const named = NAMED_WRITES.has(name);
       return linked(
         path,
-        true,
+        !named,
         attempt,
-        (target, err) => run(refusedThere(target, paths.pid, err)),
+        (target, err) =>
+          run(named ? refusedIn(target, paths.pid, err) : refusedThere(target, paths.pid, err)),
         name === 'writeFile'
       );
     };
@@ -397,12 +419,23 @@ export function withProc<F extends Record<string, unknown>>(
   for (const name of TWO) {
     out[name] = (from: string, to: string) => {
       const abs = at(from) ?? at(to);
-      return abs ? run(refuse(abs)) : pass[name]?.(from, to);
+      if (abs) return run(refuse(abs));
+      const both = [paths.resolve(from), paths.resolve(to)];
+      return recovering(
+        () => pass[name]?.(from, to),
+        (err) => run(refusedEither(both, paths.pid, err))
+      );
     };
   }
   out.symlink = (target: string, path: string) => {
     const abs = at(path);
-    return abs ? run(refuse(abs)) : pass.symlink?.(target, path);
+    if (abs) return run(refuse(abs));
+    return linked(
+      path,
+      false,
+      () => pass.symlink?.(target, path),
+      (to, err) => run(refusedIn(to, paths.pid, err))
+    );
   };
   return out as F;
 }

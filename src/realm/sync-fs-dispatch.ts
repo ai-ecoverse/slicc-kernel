@@ -879,6 +879,12 @@ async function guarded(
   if (LOOKS.has(req.op) && (await entry.holdsKept?.(path))) return {};
   try {
     const target = entry.targetStart === g.start ? g : { ...g, start: entry.targetStart };
+    if (await inShadowedTree(entry, req, path)) {
+      const [first, second] = namedPaths(entry, req, path);
+      await searchable(g, req.op, first as string, followsLast(req.op));
+      if (second !== undefined) await searchable(target, req.op, second, false);
+      return { result: treeMiss(req, path) };
+    }
     if (req.op === 'mkdir' && !req.exclusive) {
       const owner = mkdirOptions(entry, req.mode).owner;
       if (entry.revoked?.(path)) throw syncError('EIO', path);
@@ -888,10 +894,6 @@ async function guarded(
     }
     const removing = REMOVING.has(req.op);
     if (!removing) await mayChange(entry, path, req, g, target);
-    if (await inShadowedTree(entry, req, path)) {
-      await searchable(g, req.op, path, !NOT_FOLLOWING.has(req.op));
-      return { result: treeMiss(req, path) };
-    }
     const paths = await guard(g, path, req, entry.cwd, target);
     if (removing) await mayChange(entry, path, req, g, target);
     return { paths };
@@ -1293,7 +1295,32 @@ const TREE_PROBES: ReadonlySet<string> = new Set([
   'readlink',
 ]);
 
-const SHADOW_OPS: ReadonlySet<string> = new Set([...TREE_PROBES, 'chmod', 'chown', 'utimes']);
+const NAME_OPS: ReadonlySet<string> = new Set([
+  'mkdir',
+  'rm',
+  'unlink',
+  'symlink',
+  'link',
+  'rename',
+]);
+
+const PAIRED: ReadonlySet<string> = new Set(['link', 'rename']);
+
+const SHADOW_OPS: ReadonlySet<string> = new Set([
+  ...TREE_PROBES,
+  'chmod',
+  'chown',
+  'utimes',
+  ...NAME_OPS,
+]);
+
+function followsLast(op: SyncFsOp): boolean {
+  return !NOT_FOLLOWING.has(op) && !NAME_OPS.has(op);
+}
+
+function namedPaths(entry: SyncFsTokenEntry, req: SyncFsRequest, path: string): string[] {
+  return PAIRED.has(req.op) ? [path, entry.fs.resolvePath(entry.cwd, req.arg2 ?? '')] : [path];
+}
 
 function inTree(path: string): boolean {
   return path === '/proc' || path.startsWith('/proc/') || inSys(path);
@@ -1328,9 +1355,13 @@ async function inShadowedTree(
   req: SyncFsRequest,
   path: string
 ): Promise<boolean> {
-  if (req.trees !== true || !SHADOW_OPS.has(req.op) || inTree(path)) return false;
-  if (!(await shadowed(entry))) return false;
-  return enteredAsync(entry.fs, path, !NOT_FOLLOWING.has(req.op), inTree);
+  if (req.trees !== true || !SHADOW_OPS.has(req.op)) return false;
+  const outside = namedPaths(entry, req, path).filter((p) => !inTree(p));
+  if (outside.length === 0 || !(await shadowed(entry))) return false;
+  for (const p of outside) {
+    if (await enteredAsync(entry.fs, p, followsLast(req.op), inTree)) return true;
+  }
+  return false;
 }
 
 function treeMiss(req: SyncFsRequest, path: string): SyncFsResult {

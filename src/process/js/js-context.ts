@@ -1269,11 +1269,18 @@ function pathOps(
         path: resolve(path),
         ...(options?.recursive === false ? { exclusive: true } : {}),
         mode: options?.mode === undefined ? 0o777 : modeOf(options.mode),
+        trees: true,
       })),
-    rm: async (path) => void (await kernel.call({ op: 'rm', path: resolve(path) })),
-    unlink: async (path) => void (await kernel.call({ op: 'unlink', path: resolve(path) })),
+    rm: async (path) => void (await kernel.call({ op: 'rm', path: resolve(path), trees: true })),
+    unlink: async (path) =>
+      void (await kernel.call({ op: 'unlink', path: resolve(path), trees: true })),
     rename: async (from, to) =>
-      void (await kernel.call({ op: 'rename', path: resolve(from), arg2: resolve(to) })),
+      void (await kernel.call({
+        op: 'rename',
+        path: resolve(from),
+        arg2: resolve(to),
+        trees: true,
+      })),
     async chmod(path, mode) {
       const abs = resolve(path);
       const bits = modeOf(mode);
@@ -1296,9 +1303,9 @@ function pathOps(
       );
     },
     link: async (from, to) =>
-      void (await kernel.call({ op: 'link', path: resolve(from), arg2: resolve(to) })),
+      void (await kernel.call({ op: 'link', path: resolve(from), arg2: resolve(to), trees: true })),
     symlink: async (target, path) =>
-      void (await kernel.call({ op: 'symlink', path: resolve(path), arg2: target })),
+      void (await kernel.call({ op: 'symlink', path: resolve(path), arg2: target, trees: true })),
     async readlink(path) {
       const abs = resolve(path);
       if (inDev(abs)) return devAsync(kernel, devReadlink(abs));
