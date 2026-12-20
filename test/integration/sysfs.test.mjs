@@ -2005,11 +2005,11 @@ for (const [shape, users, physical, runs, changes] of [
     'EROFS EROFS EROFS EROFS EROFS EROFS EROFS EROFS EROFS',
   ],
   [
-    "a control, without a physical /sys: a link into /sys reaches the generated entry, and a change through it keeps #2572's answers",
+    "a control, without a physical /sys: a link into /sys reaches the generated entry, a change through it keeps #2572's answers, and a recursive mkdir answers as mkdir -p does",
     'enforce',
     undefined,
     BOTH,
-    'EROFS ENOENT ENOENT ENOENT ENOENT ENOENT ENOENT ENOENT ENOENT',
+    'EROFS ENOENT ENOENT ENOENT EROFS ENOENT ENOENT ENOENT ENOENT',
   ],
 ]) {
   test(`JS programs, ${shape} (#2562)`, TIMEOUT, async (t) => {
@@ -2045,5 +2045,215 @@ for (const [shape, users, physical, runs, changes] of [
       before.map((a) => a[1]),
       watched.map(() => 'physical\n')
     );
+  });
+}
+
+const MKDIR_LINKS = [
+  ['/sys/class/tty', 'lnk'],
+  ['/sys/class/tty/ttyUSB3/dev', 'lnkf'],
+  ['/proc/self', 'lp'],
+  ['/proc/version', 'lpf'],
+];
+
+const MKDIR_PATHS = [
+  'lnk',
+  'lnk/ttyUSB3',
+  'lp',
+  '/sys',
+  '/sys/class/tty',
+  '/proc/self',
+  'lnkf',
+  'lpf',
+  '/sys/class/tty/ttyUSB3/dev',
+  'lnk/new/deeper',
+  'lnk/ttyUSB9/x',
+  '/sys/class/tty/new',
+  '/proc/new',
+  'lnkf/x',
+  '/sys/class/tty/ttyUSB3/dev/x',
+  'plain/a/b',
+  'plain/a/b',
+];
+
+const MKDIR_SHOWN =
+  'ok ok ok ok ok ok EEXIST EEXIST EEXIST EROFS EROFS EROFS EROFS ENOTDIR ENOTDIR ok ok';
+
+const MKDIR_SHAPES = [
+  {
+    shape: 'no physical /sys or /proc',
+    make: async () => {},
+    watched: ['/sys', '/proc'],
+    exclusive: 'ENOENT',
+    wasix: 'ok ok ok ok ok ok EEXIST EEXIST EEXIST ENOENT ENOENT EROFS EROFS ENOENT EROFS ok ok',
+  },
+  {
+    shape: 'a physical /sys',
+    make: (kernel) => kernel.writeFile('/sys/class/tty/ttyUSB3/dev', 'physical\n'),
+    watched: [
+      '/sys/class/tty/ttyUSB3/dev',
+      '/sys/class/tty/new',
+      '/sys/class/tty/ttyUSB9',
+      '/proc',
+    ],
+    exclusive: 'EROFS',
+    wasix: 'ok ok ok ok ok ok EEXIST EEXIST EEXIST EROFS EROFS EROFS EROFS ENOTDIR EROFS ok ok',
+  },
+];
+
+const JS_MKDIR = `export default async function main(ctx) {
+  const { fs, sync } = ctx;
+  const base = ctx.argv[1];
+  const at = (p) => (p.startsWith('/') ? p : base + '/' + p);
+  const text = (b) => new TextDecoder().decode(b).trim();
+  const code = async (step) => {
+    try {
+      await step();
+      return 'ok';
+    } catch (e) {
+      return e.code;
+    }
+  };
+  await fs.mkdir(base, { recursive: true });
+  await fs.writeFile(at('plainfile'), 'p');
+  for (const [t, n] of ${JSON.stringify(MKDIR_LINKS)}) await fs.symlink(t, at(n));
+  const out = [];
+  for (const api of [fs, sync.fs]) {
+    const row = [];
+    for (const p of ${JSON.stringify(MKDIR_PATHS)}) row.push(await code(() => api.mkdir(at(p), { recursive: true })));
+    out.push(row.join(' '));
+  }
+  out.push(
+    [
+      await code(() => fs.mkdir(at('lnk'), { recursive: false })),
+      await code(() => sync.fs.mkdir(at('lnk/new'), { recursive: false })),
+      await code(() => fs.mkdir('/sys/class/tty', { recursive: false })),
+      await code(() => fs.mkdir(at('plainfile/x'))),
+    ].join(' ')
+  );
+  const calls = () => Number(text(sync.fs.readFile('/proc/sys/kernel/slicc_fs_calls')));
+  const span = (op) => {
+    const before = calls();
+    try {
+      op();
+    } catch {}
+    return calls() - before;
+  };
+  const idle = span(() => {});
+  const cost = (op) => span(op) - idle;
+  out.push(
+    [
+      cost(() => sync.fs.mkdir(at('c/d'))),
+      cost(() => sync.fs.mkdir(at('c/d'))),
+      cost(() => sync.fs.mkdir(at('plainfile/y'))),
+      cost(() => sync.fs.mkdir(at('gone/x'), { recursive: false })),
+      cost(() => sync.fs.mkdir(at('c/d'), { recursive: false })),
+    ].join(' ')
+  );
+  await ctx.write(1, out.join('\\n') + '\\n');
+}
+`;
+
+test(
+  'JS programs: a recursive mkdir of a link into /sys or /proc, or of a generated directory, answers as mkdir -p does, with or without a physical /sys, and creates nothing on the root file system (#2716)',
+  TIMEOUT,
+  async (t) => {
+    for (const { shape, make, watched, exclusive } of MKDIR_SHAPES) {
+      const { kernel } = await booted(t, []);
+      await kernel.devices.add(BARE);
+      await kernel.users.add({ name: 'cone' });
+      await make(kernel);
+      const before = await attested(kernel, watched);
+      await jsCommand(kernel, 'jsmkdir', JS_MKDIR);
+      for (const [user, at] of [
+        ['cone', '/home/cone/m'],
+        [undefined, '/root/m'],
+      ]) {
+        const r = await kernel.run(['jsmkdir', at], { cwd: '/', ...(user && { user }) });
+        assert.equal(r.stderr, '', `${shape} ${at}`);
+        assert.deepEqual(
+          r.stdout.split('\n'),
+          [MKDIR_SHOWN, MKDIR_SHOWN, `EEXIST ${exclusive} EROFS ENOTDIR`, '1 1 1 1 1', ''],
+          `${shape} ${at}`
+        );
+      }
+      assert.deepEqual(await attested(kernel, watched), before, shape);
+    }
+  }
+);
+
+const PY_MKDIR = [
+  'import errno, os, sys',
+  'os.makedirs(sys.argv[1], exist_ok=True)',
+  'os.chdir(sys.argv[1])',
+  `for t, n in ${JSON.stringify(MKDIR_LINKS)}:`,
+  '    os.symlink(t, n)',
+  'out = []',
+  `for p in ${JSON.stringify(MKDIR_PATHS)}:`,
+  '    try:',
+  '        os.makedirs(p, exist_ok=True)',
+  "        out.append('ok')",
+  '    except OSError as e:',
+  '        out.append(errno.errorcode[e.errno])',
+  "print(' '.join(out))",
+].join('\n');
+
+const SH_MKDIR = [
+  'cd "$1"',
+  ...MKDIR_LINKS.map(([target, name]) => `ln -s ${target} ${name}`),
+  `for p in ${MKDIR_PATHS.join(' ')}; do if mkdir -p "$p"; then printf 'ok '; else printf 'fail '; fi; done`,
+  'echo',
+].join('\n');
+
+const SH_MKDIR_REFUSED = [
+  'mkdir: cannot create directory ‘lnkf’: File exists',
+  'mkdir: cannot create directory ‘lpf’: File exists',
+  'mkdir: cannot create directory ‘/sys/class/tty/ttyUSB3/dev’: File exists',
+  'mkdir: cannot create directory ‘lnk/new’: Read-only file system',
+  'mkdir: cannot create directory ‘lnk/ttyUSB9’: Read-only file system',
+  'mkdir: cannot create directory ‘/sys/class/tty/new’: Read-only file system',
+  'mkdir: cannot create directory ‘/proc/new’: Read-only file system',
+  'mkdir: cannot create directory ‘lnkf’: Not a directory',
+  'mkdir: cannot create directory ‘/sys/class/tty/ttyUSB3/dev’: Not a directory',
+  '',
+];
+
+for (const [name, options, packages] of [
+  ['WASIX', {}, ['wasix-python']],
+  ['WASIX on the async host', { blocking: 'async' }, ['wasix-python']],
+  ['bash in its glue', {}, ['wasm-bash', 'wasm-coreutils']],
+  ...MODES.map(([mode, o]) => [`Emscripten in ${mode} mode`, o, ['wasm-bash', 'wasm-coreutils']]),
+]) {
+  const python = packages.includes('wasix-python');
+  test(`${name}, a control: mkdir -p of a link to a generated directory, or of the directory itself, succeeds with or without a physical /sys, and creates nothing on the root file system (#2716)`, {
+    ...TIMEOUT,
+    skip: options.blocking !== undefined && NO_JSPI,
+  }, async (t) => {
+    for (const { shape, make, watched, wasix } of MKDIR_SHAPES) {
+      const { kernel } = await booted(t, packages, options);
+      await kernel.devices.add(BARE);
+      await kernel.users.add({ name: 'cone' });
+      await make(kernel);
+      const before = await attested(kernel, watched);
+      if (python) await kernel.writeFile('/tmp/mkdir.py', PY_MKDIR);
+      for (const [user, at] of [
+        ['cone', '/home/cone/m'],
+        [undefined, '/root/m'],
+      ]) {
+        const as = (argv) => kernel.run(argv, { cwd: '/', ...(user && { user }) });
+        if (python) {
+          const py = await as(['python3', '/tmp/mkdir.py', at]);
+          assert.deepEqual([py.stdout, py.stderr], [`${wasix}\n`, ''], `${shape} ${at}`);
+        } else {
+          assert.equal((await as(['mkdir', '-p', at])).status, 0, `${shape} ${at}`);
+          const sh = await as(['bash', '-c', SH_MKDIR, 'bash', at]);
+          assert.deepEqual(
+            [sh.stdout, sh.stderr.split('\n')],
+            [`${MKDIR_SHOWN.replace(/E[A-Z]+/g, 'fail')} \n`, SH_MKDIR_REFUSED],
+            `${shape} ${at}`
+          );
+        }
+      }
+      assert.deepEqual(await attested(kernel, watched), before, shape);
+    }
   });
 }
