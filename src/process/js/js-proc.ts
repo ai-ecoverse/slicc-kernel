@@ -341,6 +341,34 @@ function* refusedThere(target: string, pid: number, err: unknown): DevStep<never
   throw err;
 }
 
+function recursive(options: unknown): boolean {
+  return (options as { recursive?: unknown } | undefined)?.recursive !== false;
+}
+
+function* madeIn(abs: string, pid: number): DevStep<void> {
+  let st: ReturnType<ReadTree['stat']>;
+  try {
+    st = inSys(abs)
+      ? yield* sysStep(abs, (tree) => tree.stat(abs, true))
+      : yield* procStep(abs, pid, (tree) => tree.stat(abs, true));
+  } catch (err) {
+    if (isMiss(err)) readOnly(abs);
+    throw err;
+  }
+  if (!st.isDirectory) throw new JsCallError('EEXIST', abs);
+}
+
+function* madeVia(abs: string, pid: number, err: unknown): DevStep<void> {
+  let target: string;
+  try {
+    target = yield* linkedTo(abs, true, err, false);
+  } catch (walk) {
+    if (walk !== err && isMiss(walk)) readOnly(abs);
+    throw walk;
+  }
+  yield* madeIn(target, pid);
+}
+
 function* refusedIn(target: string, pid: number, err: unknown): DevStep<never> {
   const parent = target.slice(0, target.lastIndexOf('/')) || '/';
   if (!inSys(parent) && !inProc(parent)) readOnly(target);
@@ -403,8 +431,14 @@ export function withProc<F extends Record<string, unknown>>(
   for (const name of WRITES) {
     out[name] = (path: string, ...rest: unknown[]) => {
       const abs = at(path);
-      if (abs) return run(refuse(abs));
       const attempt = () => pass[name]?.(path, ...rest);
+      if (name === 'mkdir' && recursive(rest[0])) {
+        if (abs) return run(madeIn(abs, paths.pid));
+        const whole = paths.resolve(path);
+        if (inDev(whole)) return attempt();
+        return recovering(attempt, (err) => run(madeVia(whole, paths.pid, err)));
+      }
+      if (abs) return run(refuse(abs));
       const named = NAMED_WRITES.has(name);
       return linked(
         path,

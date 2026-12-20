@@ -881,7 +881,7 @@ async function guarded(
     const target = entry.targetStart === g.start ? g : { ...g, start: entry.targetStart };
     if (await inShadowedTree(entry, req, path)) {
       const [first, second] = namedPaths(entry, req, path);
-      await searchable(g, req.op, first as string, followsLast(req.op));
+      await searchable(g, req.op, first as string, followsLast(req));
       if (second !== undefined) await searchable(target, req.op, second, false);
       return { result: treeMiss(req, path) };
     }
@@ -1314,8 +1314,12 @@ const SHADOW_OPS: ReadonlySet<string> = new Set([
   ...NAME_OPS,
 ]);
 
-function followsLast(op: SyncFsOp): boolean {
-  return !NOT_FOLLOWING.has(op) && !NAME_OPS.has(op);
+function recursiveMkdir(req: SyncFsRequest): boolean {
+  return req.op === 'mkdir' && !req.exclusive;
+}
+
+function followsLast(req: SyncFsRequest): boolean {
+  return recursiveMkdir(req) || (!NOT_FOLLOWING.has(req.op) && !NAME_OPS.has(req.op));
 }
 
 function namedPaths(entry: SyncFsTokenEntry, req: SyncFsRequest, path: string): string[] {
@@ -1359,7 +1363,7 @@ async function inShadowedTree(
   const outside = namedPaths(entry, req, path).filter((p) => !inTree(p));
   if (outside.length === 0 || !(await shadowed(entry))) return false;
   for (const p of outside) {
-    if (await enteredAsync(entry.fs, p, followsLast(req.op), inTree)) return true;
+    if (await enteredAsync(entry.fs, p, followsLast(req), inTree)) return true;
   }
   return false;
 }
@@ -1376,7 +1380,7 @@ async function devsOf(
   result: SyncFsResult
 ): Promise<SyncFsResult> {
   const devs = req.devs === true && DEV_PROBES.has(req.op);
-  const trees = req.trees === true && TREE_PROBES.has(req.op);
+  const trees = req.trees === true && (TREE_PROBES.has(req.op) || recursiveMkdir(req));
   if (!devs && !trees) return result;
   const absent = result.ok
     ? result.kind === 'json' && result.json === false
