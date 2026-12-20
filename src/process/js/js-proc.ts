@@ -6,7 +6,7 @@ import {
   type ProcessListing,
 } from '../../kernel/proc-info.ts';
 import { inSys, SysTree } from '../../kernel/sysfs.ts';
-import { parseSyncFsStat } from '../../realm/sync-fs-wire.ts';
+import { parseSyncFsStat, type SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
 import type { SyncSabRequestBody } from '../../realm/sync-sab-wire.ts';
 import { descriptorPath } from '../fd-path.ts';
 import { memorySource } from '../procfs.ts';
@@ -62,6 +62,28 @@ export function* procStep<T>(abs: string, pid: number, run: (tree: ProcTree) => 
   } catch (err) {
     throw callError(err, abs);
   }
+}
+
+const MAGIC_DIRS = /^\/proc\/(?:self|[1-9]\d*)\/(?:cwd|root)$/;
+
+function* procStat(abs: string, pid: number): DevStep<SyncFsBridgeStat> {
+  const tree = yield* processTree(abs, pid);
+  let to: ReturnType<ProcTree['escapeTo']>;
+  try {
+    const retired = MAGIC_DIRS.test(abs) ? tree.retired(abs) : undefined;
+    if (retired) return retired;
+    to = MAGIC_DIRS.test(abs) ? tree.escapeTo(abs) : undefined;
+    if (!to) return tree.stat(abs, true);
+  } catch (err) {
+    throw callError(err, abs);
+  }
+  const { target, id, version } = to;
+  const st = parseSyncFsStat(
+    yield { op: 'stat', path: target, ...(version !== undefined && { rootVersion: version }) }
+  );
+  if (!st || (id !== undefined && directoryIdentity(st) !== id))
+    throw new JsCallError('ENOENT', abs);
+  return st;
 }
 
 function* shownRoot(abs: string, pid: number): DevStep<string> {
@@ -350,7 +372,7 @@ function* madeIn(abs: string, pid: number): DevStep<void> {
   try {
     st = inSys(abs)
       ? yield* sysStep(abs, (tree) => tree.stat(abs, true))
-      : yield* procStep(abs, pid, (tree) => tree.stat(abs, true));
+      : yield* procStat(abs, pid);
   } catch (err) {
     if (isMiss(err)) readOnly(abs);
     throw err;
@@ -410,7 +432,9 @@ export function withProc<F extends Record<string, unknown>>(
     const answer = (abs: string) =>
       name === 'readlink' && /^\/proc\/(?:self|[1-9]\d*)\/root$/.test(abs)
         ? run(shownRoot(abs, paths.pid))
-        : step(abs, (tree) => read(tree, abs));
+        : name === 'stat' && MAGIC_DIRS.test(abs)
+          ? run(procStat(abs, paths.pid))
+          : step(abs, (tree) => read(tree, abs));
     const follow = name !== 'lstat' && name !== 'readlink';
     out[name] = (path: string, ...rest: unknown[]) => {
       const abs = at(path);
