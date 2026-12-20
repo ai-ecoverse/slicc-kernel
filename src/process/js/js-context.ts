@@ -1278,7 +1278,7 @@ function pathOps(
       const abs = resolve(path);
       const bits = modeOf(mode);
       await devChangeAsync(kernel, abs, { mode: bits }, () =>
-        kernel.call({ op: 'chmod', path: abs, mode: bits, devs: true })
+        kernel.call({ op: 'chmod', path: abs, mode: bits, devs: true, trees: true })
       );
     },
     async chown(path, uid, gid) {

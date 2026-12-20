@@ -383,13 +383,13 @@ export function withProc<F extends Record<string, unknown>>(
       const abs = at(path);
       if (abs) return run(refuse(abs));
       const attempt = () => pass[name]?.(path, ...rest);
-      if (name !== 'writeFile') return attempt();
+      if (name !== 'writeFile' && name !== 'chmod') return attempt();
       return linked(
         path,
         true,
         attempt,
         (target, err) => run(refusedThere(target, paths.pid, err)),
-        true
+        name === 'writeFile'
       );
     };
   }

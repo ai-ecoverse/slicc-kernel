@@ -581,7 +581,7 @@ function syncPathOps(
       const abs = resolve(path);
       const bits = modeOf(mode);
       devChangeSync(kernel, abs, { mode: bits }, () =>
-        kernel.call({ op: 'chmod', path: abs, mode: bits, devs: true })
+        kernel.call({ op: 'chmod', path: abs, mode: bits, devs: true, trees: true })
       );
     },
     chown(path, uid, gid) {

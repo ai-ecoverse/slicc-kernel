@@ -875,7 +875,7 @@ async function guarded(
   req: SyncFsRequest
 ): Promise<{ result: SyncFsResult } | { paths?: GuardPaths }> {
   const g = operationGuard(guardOf(entry));
-  if (!g) return {};
+  if (!g) return (await inShadowedTree(entry, req, path)) ? { result: treeMiss(req, path) } : {};
   if (LOOKS.has(req.op) && (await entry.holdsKept?.(path))) return {};
   try {
     const target = entry.targetStart === g.start ? g : { ...g, start: entry.targetStart };
@@ -888,6 +888,10 @@ async function guarded(
     }
     const removing = REMOVING.has(req.op);
     if (!removing) await mayChange(entry, path, req, g, target);
+    if (await inShadowedTree(entry, req, path)) {
+      await searchable(g, req.op, path, !NOT_FOLLOWING.has(req.op));
+      return { result: treeMiss(req, path) };
+    }
     const paths = await guard(g, path, req, entry.cwd, target);
     if (removing) await mayChange(entry, path, req, g, target);
     return { paths };
@@ -1289,6 +1293,8 @@ const TREE_PROBES: ReadonlySet<string> = new Set([
   'readlink',
 ]);
 
+const SHADOW_OPS: ReadonlySet<string> = new Set([...TREE_PROBES, 'chmod']);
+
 function inTree(path: string): boolean {
   return path === '/proc' || path.startsWith('/proc/') || inSys(path);
 }
@@ -1322,7 +1328,7 @@ async function inShadowedTree(
   req: SyncFsRequest,
   path: string
 ): Promise<boolean> {
-  if (req.trees !== true || !TREE_PROBES.has(req.op) || inTree(path)) return false;
+  if (req.trees !== true || !SHADOW_OPS.has(req.op) || inTree(path)) return false;
   if (!(await shadowed(entry))) return false;
   return enteredAsync(entry.fs, path, !NOT_FOLLOWING.has(req.op), inTree);
 }
@@ -1537,7 +1543,6 @@ async function dispatchPath(entry: SyncFsTokenEntry, req: SyncFsRequest): Promis
         return await rmPermitted(entry, path, req, resolved);
       return resolved;
     }
-    if (await inShadowedTree(entry, req, path)) return treeMiss(req, path);
     const { path: resolvedPath, arg2: resolvedArg2, entry: opEntry } = resolved;
     const opReq = resolvedArg2 ? { ...req, arg2: resolvedArg2 } : req;
     if (req.op === 'statfs')
