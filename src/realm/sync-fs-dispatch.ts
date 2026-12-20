@@ -1293,7 +1293,7 @@ const TREE_PROBES: ReadonlySet<string> = new Set([
   'readlink',
 ]);
 
-const SHADOW_OPS: ReadonlySet<string> = new Set([...TREE_PROBES, 'chmod']);
+const SHADOW_OPS: ReadonlySet<string> = new Set([...TREE_PROBES, 'chmod', 'chown', 'utimes']);
 
 function inTree(path: string): boolean {
   return path === '/proc' || path.startsWith('/proc/') || inSys(path);

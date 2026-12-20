@@ -1656,6 +1656,23 @@ const JS_SHADOWED = `export default async function main(ctx) {
       await done(() => fs.chmod(at('plain'), 0o640)),
     ].join(' ')
   );
+  const me = sync.cred();
+  out.push(
+    [
+      await done(() => fs.chown(at('f'), me.euid, me.egid)),
+      await done(() => sync.fs.chown(at('d/ttyUSB3/dev'), me.euid, me.egid)),
+      await done(() => fs.utimes(at('f'), 1000, 1000)),
+      await done(() => sync.fs.utimes(at('d/ttyUSB3/dev'), 1000, 1000)),
+      await done(() => fs.chown(at('pv'), me.euid, me.egid)),
+      await done(() => sync.fs.utimes(at('pd/version'), 1000, 1000)),
+      await done(() => fs.chown(at('d/ttyUSB3/extra'), me.euid, me.egid)),
+      await done(() => fs.utimes(at('d/ttyUSB3/new'), 1000, 1000)),
+      await done(() => fs.chown(p, me.euid, me.egid)),
+      await done(() => fs.utimes(p, 1000, 1000)),
+      await done(() => fs.chown(at('plain'), me.euid, me.egid)),
+      await done(() => fs.utimes(at('plain'), 1000, 1000)),
+    ].join(' ')
+  );
   const calls = () => Number(text(sync.fs.readFile('/proc/sys/kernel/slicc_fs_calls')));
   const span = (op) => {
     const before = calls();
@@ -1678,6 +1695,10 @@ const JS_SHADOWED = `export default async function main(ctx) {
       cost(() => sync.fs.writeFile(at('gone/x'), 'x')),
       cost(() => sync.fs.chmod(at('plain'), 0o644)),
       cost(() => sync.fs.chmod(at('gone'), 0o644)),
+      cost(() => sync.fs.chown(at('plain'), me.euid, me.egid)),
+      cost(() => sync.fs.chown(at('gone'), me.euid, me.egid)),
+      cost(() => sync.fs.utimes(at('plain'), 2000, 2000)),
+      cost(() => sync.fs.utimes(at('gone'), 2000, 2000)),
     ].join(' ')
   );
   await ctx.write(1, out.join('\\n') + '\\n');
@@ -1723,7 +1744,14 @@ const JS_WRITE_PROBE = `export default async function main(ctx) {
   };
   const out = [];
   for (const x of ctx.argv.slice(1))
-    out.push([await code(() => ctx.fs.writeFile(x, 'w\\n')), await code(() => ctx.fs.chmod(x, 0o600))].join(' '));
+    out.push(
+      [
+        await code(() => ctx.fs.writeFile(x, 'w\\n')),
+        await code(() => ctx.fs.chmod(x, 0o600)),
+        await code(() => ctx.fs.chown(x, 0, 0)),
+        await code(() => ctx.fs.utimes(x, 1000, 1000)),
+      ].join(' ')
+    );
   await ctx.write(1, out.join('\\n') + '\\n');
 }
 `;
@@ -1787,7 +1815,8 @@ test(
           'true ../../devices/virtual/tty/ttyUSB3 ../../devices/virtual/tty/ttyUSB3 dev,subsystem,uevent dev,subsystem,uevent true false false true /sys/class/tty/ttyUSB3/dev',
           'ENOENT ENOENT ENOENT ENOTDIR 188:3 ELOOP ENOENT EROFS EROFS',
           'EROFS EROFS EROFS EROFS EROFS EROFS EROFS EROFS ENOENT ENOENT ENOENT ENOENT EROFS EROFS ok',
-          `1 1 1 1 1 ${at.split('/').length + 3} 1 ${at.split('/').length + 2} 1 1`,
+          'EROFS EROFS EROFS EROFS EROFS EROFS ENOENT ENOENT EROFS EROFS ok ok',
+          `1 1 1 1 1 ${at.split('/').length + 3} 1 ${at.split('/').length + 2} 1 1 1 1 1 1`,
           '',
         ],
         at
@@ -1807,7 +1836,8 @@ test(
     assert.deepEqual(dot, { status: 0, stdout: 'EACCES\nEACCES\nEACCES\n188:3\n', stderr: '' });
     const sudo = await kernel.run(['sudo', 'jsprobe', ...paths], { cwd: '/', user: 'cone' });
     assert.deepEqual(sudo, { status: 0, stdout: 'EACCES\nEACCES\nEACCES\n188:3\n', stderr: '' });
-    const refused = 'EACCES EACCES\nEACCES EACCES\nEACCES EACCES\nEROFS EROFS\n';
+    const refused =
+      'EACCES EACCES EACCES EACCES\nEACCES EACCES EACCES EACCES\nEACCES EACCES EACCES EACCES\nEROFS EROFS EROFS EROFS\n';
     const dotWrites = await kernel.run(['jswprobe', ...paths], { cwd: '/', user: 'dot' });
     assert.deepEqual(dotWrites, { status: 0, stdout: refused, stderr: '' });
     const sudoWrites = await kernel.run(['sudo', 'jswprobe', ...paths], { cwd: '/', user: 'cone' });
@@ -1843,7 +1873,12 @@ const JS_READS = `export default async function main(ctx) {
     await fs.exists(at('d/ttyUSB3/uevent')),
   ];
   await a.close();
-  for (const step of [() => fs.writeFile(at('f'), 'w\\n'), () => fs.chmod(at('f'), 0o600)]) {
+  for (const step of [
+    () => fs.writeFile(at('f'), 'w\\n'),
+    () => fs.chmod(at('f'), 0o600),
+    () => fs.chown(at('f'), 0, 0),
+    () => fs.utimes(at('f'), 1000, 1000),
+  ]) {
     try {
       await step();
       out.push('ok');
@@ -1896,7 +1931,7 @@ for (const [shape, users, physical, runs] of [
           r,
           {
             status: 0,
-            stdout: '100444 188:3 188:3 -1 dev,subsystem,uevent true EROFS EROFS\n',
+            stdout: '100444 188:3 188:3 -1 dev,subsystem,uevent true EROFS EROFS EROFS EROFS\n',
             stderr: '',
           },
           at

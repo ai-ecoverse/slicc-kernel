@@ -288,6 +288,7 @@ interface ProcPaths {
 }
 
 const WRITES = ['mkdir', 'rm', 'unlink', 'chmod', 'chown', 'utimes', 'writeFile'] as const;
+const LINKED_WRITES: ReadonlySet<string> = new Set(['chmod', 'chown', 'utimes', 'writeFile']);
 const TWO = ['rename', 'link'] as const;
 
 function procOps(paths: ProcPaths, run: ProcRun) {
@@ -383,7 +384,7 @@ export function withProc<F extends Record<string, unknown>>(
       const abs = at(path);
       if (abs) return run(refuse(abs));
       const attempt = () => pass[name]?.(path, ...rest);
-      if (name !== 'writeFile' && name !== 'chmod') return attempt();
+      if (!LINKED_WRITES.has(name)) return attempt();
       return linked(
         path,
         true,

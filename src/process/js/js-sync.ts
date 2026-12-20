@@ -588,14 +588,14 @@ function syncPathOps(
       const abs = resolve(path);
       const ids = idsOf(uid, gid);
       devChangeSync(kernel, abs, ids, () =>
-        kernel.call({ op: 'chown', path: abs, ...ids, devs: true })
+        kernel.call({ op: 'chown', path: abs, ...ids, devs: true, trees: true })
       );
     },
     utimes(path, atimeMs, mtimeMs) {
       const abs = resolve(path);
       const times = timesOf(atimeMs, mtimeMs);
       devChangeSync(kernel, abs, times, () =>
-        kernel.call({ op: 'utimes', path: abs, ...times, devs: true })
+        kernel.call({ op: 'utimes', path: abs, ...times, devs: true, trees: true })
       );
     },
     link: (from, to) => void kernel.call({ op: 'link', path: resolve(from), arg2: resolve(to) }),
