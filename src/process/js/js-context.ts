@@ -1269,36 +1269,43 @@ function pathOps(
         path: resolve(path),
         ...(options?.recursive === false ? { exclusive: true } : {}),
         mode: options?.mode === undefined ? 0o777 : modeOf(options.mode),
+        trees: true,
       })),
-    rm: async (path) => void (await kernel.call({ op: 'rm', path: resolve(path) })),
-    unlink: async (path) => void (await kernel.call({ op: 'unlink', path: resolve(path) })),
+    rm: async (path) => void (await kernel.call({ op: 'rm', path: resolve(path), trees: true })),
+    unlink: async (path) =>
+      void (await kernel.call({ op: 'unlink', path: resolve(path), trees: true })),
     rename: async (from, to) =>
-      void (await kernel.call({ op: 'rename', path: resolve(from), arg2: resolve(to) })),
+      void (await kernel.call({
+        op: 'rename',
+        path: resolve(from),
+        arg2: resolve(to),
+        trees: true,
+      })),
     async chmod(path, mode) {
       const abs = resolve(path);
       const bits = modeOf(mode);
       await devChangeAsync(kernel, abs, { mode: bits }, () =>
-        kernel.call({ op: 'chmod', path: abs, mode: bits, devs: true })
+        kernel.call({ op: 'chmod', path: abs, mode: bits, devs: true, trees: true })
       );
     },
     async chown(path, uid, gid) {
       const abs = resolve(path);
       const ids = idsOf(uid, gid);
       await devChangeAsync(kernel, abs, ids, () =>
-        kernel.call({ op: 'chown', path: abs, ...ids, devs: true })
+        kernel.call({ op: 'chown', path: abs, ...ids, devs: true, trees: true })
       );
     },
     async utimes(path, atimeMs, mtimeMs) {
       const abs = resolve(path);
       const times = timesOf(atimeMs, mtimeMs);
       await devChangeAsync(kernel, abs, times, () =>
-        kernel.call({ op: 'utimes', path: abs, ...times, devs: true })
+        kernel.call({ op: 'utimes', path: abs, ...times, devs: true, trees: true })
       );
     },
     link: async (from, to) =>
-      void (await kernel.call({ op: 'link', path: resolve(from), arg2: resolve(to) })),
+      void (await kernel.call({ op: 'link', path: resolve(from), arg2: resolve(to), trees: true })),
     symlink: async (target, path) =>
-      void (await kernel.call({ op: 'symlink', path: resolve(path), arg2: target })),
+      void (await kernel.call({ op: 'symlink', path: resolve(path), arg2: target, trees: true })),
     async readlink(path) {
       const abs = resolve(path);
       if (inDev(abs)) return devAsync(kernel, devReadlink(abs));

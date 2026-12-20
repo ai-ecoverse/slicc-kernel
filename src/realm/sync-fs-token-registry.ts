@@ -1,3 +1,4 @@
+import type { ChangeView } from '../fs/changes.ts';
 import type { Created, Dac } from '../fs/dac.ts';
 import type { CreateTarget, KernelFs, LinkSource } from '../fs/types.ts';
 import type { KeptFile, Replacements } from '../fs/unlinked.ts';
@@ -60,7 +61,7 @@ export interface SyncFsTokenEntry {
   created?: Created;
   holdsKept?: (path: string) => Promise<boolean>;
   replacements?: Replacements;
-  changes?: { now(): number };
+  changes?: Pick<ChangeView, 'now' | 'foreign' | 'changedSince'>;
   fresh?: (path: string) => void;
   source?: SourceCheck;
 }

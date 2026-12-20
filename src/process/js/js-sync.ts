@@ -572,35 +572,37 @@ function syncPathOps(
         path: resolve(path),
         ...(options?.recursive === false ? { exclusive: true } : {}),
         mode: options?.mode === undefined ? 0o777 : modeOf(options.mode),
+        trees: true,
       }),
-    rm: (path) => void kernel.call({ op: 'rm', path: resolve(path) }),
-    unlink: (path) => void kernel.call({ op: 'unlink', path: resolve(path) }),
+    rm: (path) => void kernel.call({ op: 'rm', path: resolve(path), trees: true }),
+    unlink: (path) => void kernel.call({ op: 'unlink', path: resolve(path), trees: true }),
     rename: (from, to) =>
-      void kernel.call({ op: 'rename', path: resolve(from), arg2: resolve(to) }),
+      void kernel.call({ op: 'rename', path: resolve(from), arg2: resolve(to), trees: true }),
     chmod(path, mode) {
       const abs = resolve(path);
       const bits = modeOf(mode);
       devChangeSync(kernel, abs, { mode: bits }, () =>
-        kernel.call({ op: 'chmod', path: abs, mode: bits, devs: true })
+        kernel.call({ op: 'chmod', path: abs, mode: bits, devs: true, trees: true })
       );
     },
     chown(path, uid, gid) {
       const abs = resolve(path);
       const ids = idsOf(uid, gid);
       devChangeSync(kernel, abs, ids, () =>
-        kernel.call({ op: 'chown', path: abs, ...ids, devs: true })
+        kernel.call({ op: 'chown', path: abs, ...ids, devs: true, trees: true })
       );
     },
     utimes(path, atimeMs, mtimeMs) {
       const abs = resolve(path);
       const times = timesOf(atimeMs, mtimeMs);
       devChangeSync(kernel, abs, times, () =>
-        kernel.call({ op: 'utimes', path: abs, ...times, devs: true })
+        kernel.call({ op: 'utimes', path: abs, ...times, devs: true, trees: true })
       );
     },
-    link: (from, to) => void kernel.call({ op: 'link', path: resolve(from), arg2: resolve(to) }),
+    link: (from, to) =>
+      void kernel.call({ op: 'link', path: resolve(from), arg2: resolve(to), trees: true }),
     symlink: (target, path) =>
-      void kernel.call({ op: 'symlink', path: resolve(path), arg2: target }),
+      void kernel.call({ op: 'symlink', path: resolve(path), arg2: target, trees: true }),
     readlink(path) {
       const abs = resolve(path);
       if (inDev(abs)) return devSync(kernel, devReadlink(abs));

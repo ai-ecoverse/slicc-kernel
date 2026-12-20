@@ -1,4 +1,5 @@
 import { permits, permOf, present, R_OK, trustedLink, W_OK, walk, X_OK } from '../fs/access.ts';
+import { type Seen, unchanged } from '../fs/changes.ts';
 import { callerStat } from '../fs/command-stat.ts';
 import { copyByBytes } from '../fs/copy.ts';
 import {
@@ -27,7 +28,7 @@ import { detachedError } from '../fs/detached-inode.ts';
 import { devCreation, devRemoval, inSys } from '../fs/dev-removal.ts';
 import { chownAs, ownerOf } from '../fs/owners.ts';
 import { checkPathAccess } from '../fs/path-access.ts';
-import { physicalPathAsync } from '../fs/physical-path.ts';
+import { enteredAsync, physicalPathAsync } from '../fs/physical-path.ts';
 import {
   type CheckedParent,
   type FsStat,
@@ -874,10 +875,16 @@ async function guarded(
   req: SyncFsRequest
 ): Promise<{ result: SyncFsResult } | { paths?: GuardPaths }> {
   const g = operationGuard(guardOf(entry));
-  if (!g) return {};
+  if (!g) return (await inShadowedTree(entry, req, path)) ? { result: treeMiss(req, path) } : {};
   if (LOOKS.has(req.op) && (await entry.holdsKept?.(path))) return {};
   try {
     const target = entry.targetStart === g.start ? g : { ...g, start: entry.targetStart };
+    if (await inShadowedTree(entry, req, path)) {
+      const [first, second] = namedPaths(entry, req, path);
+      await searchable(g, req.op, first as string, followsLast(req.op));
+      if (second !== undefined) await searchable(target, req.op, second, false);
+      return { result: treeMiss(req, path) };
+    }
     if (req.op === 'mkdir' && !req.exclusive) {
       const owner = mkdirOptions(entry, req.mode).owner;
       if (entry.revoked?.(path)) throw syncError('EIO', path);
@@ -1288,8 +1295,79 @@ const TREE_PROBES: ReadonlySet<string> = new Set([
   'readlink',
 ]);
 
+const NAME_OPS: ReadonlySet<string> = new Set([
+  'mkdir',
+  'rm',
+  'unlink',
+  'symlink',
+  'link',
+  'rename',
+]);
+
+const PAIRED: ReadonlySet<string> = new Set(['link', 'rename']);
+
+const SHADOW_OPS: ReadonlySet<string> = new Set([
+  ...TREE_PROBES,
+  'chmod',
+  'chown',
+  'utimes',
+  ...NAME_OPS,
+]);
+
+function followsLast(op: SyncFsOp): boolean {
+  return !NOT_FOLLOWING.has(op) && !NAME_OPS.has(op);
+}
+
+function namedPaths(entry: SyncFsTokenEntry, req: SyncFsRequest, path: string): string[] {
+  return PAIRED.has(req.op) ? [path, entry.fs.resolvePath(entry.cwd, req.arg2 ?? '')] : [path];
+}
+
 function inTree(path: string): boolean {
   return path === '/proc' || path.startsWith('/proc/') || inSys(path);
+}
+
+const ABSENT: ReadonlySet<unknown> = new Set(['ENOENT', 'ENOTDIR']);
+const SHADOWS = new WeakMap<object, Seen & { found: boolean }>();
+
+async function shadowed(entry: SyncFsTokenEntry): Promise<boolean> {
+  const { fs, changes } = entry;
+  const now = performance.now();
+  const seen = SHADOWS.get(fs);
+  if (changes && seen && unchanged(changes, seen, TOPS, now)) return seen.found;
+  const gen = changes?.now();
+  const codes = await Promise.all(
+    TOPS.map((top) =>
+      fs.lstat(top).then(
+        () => 'ok',
+        (err: { code?: unknown } | null) => err?.code
+      )
+    )
+  );
+  const found = codes.includes('ok');
+  if (gen === undefined || !codes.every((code) => code === 'ok' || ABSENT.has(code)))
+    SHADOWS.delete(fs);
+  else SHADOWS.set(fs, { gen, at: now, found });
+  return found;
+}
+
+async function inShadowedTree(
+  entry: SyncFsTokenEntry,
+  req: SyncFsRequest,
+  path: string
+): Promise<boolean> {
+  if (req.trees !== true || !SHADOW_OPS.has(req.op)) return false;
+  const outside = namedPaths(entry, req, path).filter((p) => !inTree(p));
+  if (outside.length === 0 || !(await shadowed(entry))) return false;
+  for (const p of outside) {
+    if (await enteredAsync(entry.fs, p, followsLast(req.op), inTree)) return true;
+  }
+  return false;
+}
+
+function treeMiss(req: SyncFsRequest, path: string): SyncFsResult {
+  return req.op === 'exists'
+    ? json({ tree: true })
+    : { ok: false, errno: 'ENOENT', message: `${path}: in a generated tree`, tree: true };
 }
 
 async function devsOf(
@@ -1302,7 +1380,7 @@ async function devsOf(
   if (!devs && !trees) return result;
   const absent = result.ok
     ? result.kind === 'json' && result.json === false
-    : result.errno === 'ENOENT';
+    : result.errno === 'ENOENT' && !result.tree;
   if (!absent) return result;
   const path = entry.fs.resolvePath(entry.cwd, req.path);
   const resolved = await missTarget(entry, req, path);

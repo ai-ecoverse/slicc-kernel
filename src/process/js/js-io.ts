@@ -163,7 +163,7 @@ export function isExclusive(o: JsOpenOptions): boolean {
 }
 
 export function absent(err: unknown): undefined {
-  if (err instanceof JsCallError && err.code === 'ENOENT') return undefined;
+  if (err instanceof JsCallError && err.code === 'ENOENT' && !err.tree) return undefined;
   throw err;
 }
 
