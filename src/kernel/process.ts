@@ -74,7 +74,7 @@ import {
   type DeviceAccess,
   deviceAt,
   deviceFile,
-  FdTable,
+  type FdTable,
   fileIdOf,
   type HeldMeta,
   heldFile,
@@ -123,6 +123,14 @@ import {
 } from './proc-info.ts';
 import type { DlState, ForkState } from './protocol.ts';
 import { PTY_OPS, type PtySyscall, type PtyTable, ptsNumber, ptySyscall, sizeKey } from './pty.ts';
+import {
+  mayPrlimit,
+  type PrlimitRequest,
+  RLIMIT,
+  type Rlimit,
+  Rlimits,
+  resourceOf,
+} from './rlimits.ts';
 import { type RunRequest, runChild } from './run-child.ts';
 import { type SealedBroker, type SealedCaller, type SealedRequester, tagFields } from './sealed.ts';
 import { selectFds } from './select.ts';
@@ -249,12 +257,13 @@ export type WasmSyscall = { rootVersion?: number } & (
   | { op: 'fd-select'; read: number[]; write: number[]; timeoutMs: number; fileId?: number }
   | { op: 'fd-open-ref'; path: string; stat: SyncFsBridgeStat }
   | { op: 'fd-info'; fd: number }
-  | { op: 'fd-dup'; fd: number; min?: number }
+  | { op: 'fd-dup'; fd: number; min?: number; floor?: number }
   | { op: 'fd-reopen'; fd: number; flags: number; ifAvailable?: boolean }
   | {
       op: 'fd-reserve';
       fd?: number;
       min?: number;
+      floor?: number;
       meta?: HeldMeta;
       directoryId?: string;
       directoryLease?: true;
@@ -298,6 +307,7 @@ export type WasmSyscall = { rootVersion?: number } & (
     }
   | { op: 'fd-renumber'; from: number; to: number; keep?: boolean }
   | { op: 'proc-umask'; mask?: number }
+  | PrlimitRequest
   | { op: 'proc-prctl'; option: number; arg?: number }
   | { op: 'proc-fd-owner' }
   | { op: 'cwd-check' }
@@ -569,6 +579,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'fd-list',
   'proc-alarm',
   'proc-umask',
+  'proc-prlimit',
   'proc-prctl',
   'proc-fd-owner',
   'cwd-check',
@@ -724,6 +735,12 @@ const PR_GET_DUMPABLE = 3;
 const PR_SET_DUMPABLE = 4;
 const HOSTS_ONLY = new Resolver({ routes: new Routes() });
 
+export interface LimitTarget {
+  limits: Rlimits;
+  cred: Readonly<Cred>;
+  self: boolean;
+}
+
 export interface PlanningChild {
   pid: number;
   dumpable: boolean;
@@ -753,6 +770,10 @@ export interface WasmProcessOptions {
   source?: SourceCheck;
 
   umask?: number;
+
+  limits?: Rlimits;
+
+  prlimitTarget?: (pid: number) => LimitTarget | undefined;
 
   cred?: Cred;
 
@@ -911,6 +932,8 @@ export class WasmProcess {
 
   umask = DEFAULT_UMASK;
 
+  readonly limits: Rlimits;
+
   cred: Cred;
   dumpable: boolean;
 
@@ -961,6 +984,8 @@ export class WasmProcess {
     this.watches = new ProcessWatches(options.watches);
     this.inherited = options.ignored ?? 0;
     this.umask = options.umask ?? DEFAULT_UMASK;
+    this.limits = new Rlimits(options.limits);
+    fds.limit = () => this.limits.soft(RLIMIT.NOFILE);
     this.cred = copyCred(options.cred ?? ROOT);
     this.dumpable = options.dumpable ?? true;
     this.children = new ChildTable(fds, options.spawner, options.forker);
@@ -1153,6 +1178,7 @@ export class WasmProcess {
           processes: [],
         },
       umask: this.umask,
+      limits: this.limits,
       nodes: this.nodes,
     });
     child.setupProcPid = pid;
@@ -2430,6 +2456,23 @@ export class WasmProcess {
     );
   }
 
+  private async pipeFds(): Promise<[number, number]> {
+    const pipe = openPipe(undefined, { uid: this.cred.euid, gid: this.cred.egid, mode: 0o600 });
+    let read: number;
+    try {
+      read = this.fds.install(pipe.read, 3);
+    } catch (e) {
+      await Promise.resolve(pipe.write.release());
+      throw e;
+    }
+    try {
+      return [read, this.fds.install(pipe.write, 3)];
+    } catch (e) {
+      await Promise.resolve(this.fds.close(read));
+      throw e;
+    }
+  }
+
   private async fdSyscall(req: FdSyscall, cancelled: AbortSignal): Promise<SyncFsResult> {
     if (isVfsSyscall(req)) return this.vfsSyscall(req);
     switch (req.op) {
@@ -2457,18 +2500,8 @@ export class WasmProcess {
       case 'fd-close':
         await this.closeFd(req.fd, req.fileId);
         return { ok: true, kind: 'void' };
-      case 'fd-pipe': {
-        const pipe = openPipe(undefined, { uid: this.cred.euid, gid: this.cred.egid, mode: 0o600 });
-        const read = this.fds.install(pipe.read, 3);
-        let write: number;
-        try {
-          write = this.fds.install(pipe.write, 3);
-        } catch (e) {
-          await Promise.resolve(this.fds.close(read));
-          throw e;
-        }
-        return { ok: true, kind: 'json', json: [read, write] };
-      }
+      case 'fd-pipe':
+        return { ok: true, kind: 'json', json: await this.pipeFds() };
       case 'fd-poll':
         return { ok: true, kind: 'json', json: pollFile(this.fds.get(req.fd).file) };
       case 'fd-open-ref':
@@ -2507,8 +2540,10 @@ export class WasmProcess {
       case 'fd-reopen':
         return { ok: true, kind: 'json', json: await this.reopenFd(req, cancelled) };
       case 'fd-dup':
+        this.fds.beneath(req.floor ?? -1, 'EINVAL');
         return { ok: true, kind: 'json', json: this.fds.dup(req.fd, req.min ?? 3) };
       case 'fd-reserve':
+        this.fds.beneath(req.floor ?? -1, 'EINVAL');
         return {
           ok: true,
           kind: 'json',
@@ -2544,6 +2579,7 @@ export class WasmProcess {
         return { ok: true, kind: 'void' };
       case 'fd-renumber':
         if (req.from !== req.to) {
+          this.fds.beneath(req.to, 'EBADF');
           await this.fds.dup2Clipboard(req.from, req.to);
           if (!req.keep) await Promise.resolve(this.fds.close(req.from));
         }
@@ -2748,7 +2784,7 @@ export class WasmProcess {
         throw new KernelError('EINVAL');
       if (!slots) {
         while (used.has(next)) next++;
-        if (next >= FdTable.MAX_FDS) throw new KernelError('EMFILE');
+        if (next >= this.fds.top()) throw new KernelError('EMFILE');
         needed++;
         return [next++];
       }
@@ -3491,6 +3527,22 @@ export class WasmProcess {
     return { ok: true, kind: 'json', json: await (prepared ? prepared() : this.spawn(req)) };
   }
 
+  private prlimit(req: PrlimitRequest): Rlimit {
+    const self: LimitTarget = { limits: this.limits, cred: this.cred, self: true };
+    const pid = req.pid ?? 0;
+    const target =
+      pid === 0
+        ? self
+        : (this.options.prlimitTarget?.(pid) ?? (pid === this.pid ? self : undefined));
+    if (!target) throw new KernelError('ESRCH');
+    if (!target.self && !mayPrlimit(this.cred, target.cred)) throw new KernelError('EPERM');
+    return target.limits.set(
+      resourceOf(req.resource),
+      req.limit ?? undefined,
+      this.cred.euid === 0
+    );
+  }
+
   private prctl(option: number, arg?: number): number {
     if (option === PR_GET_DUMPABLE) return Number(this.dumpable);
     if (option !== PR_SET_DUMPABLE || (arg !== 0 && arg !== 1)) throw new KernelError('EINVAL');
@@ -3583,6 +3635,8 @@ export class WasmProcess {
         return { ok: true, kind: 'void' };
       case 'proc-umask':
         return { ok: true, kind: 'json', json: this.setUmask(req.mask) };
+      case 'proc-prlimit':
+        return { ok: true, kind: 'json', json: this.prlimit(req) };
       case 'cwd-check':
         return {
           ok: true,

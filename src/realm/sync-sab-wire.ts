@@ -17,8 +17,8 @@ export function copyWindow(out: Uint8Array, window: Uint8Array, chunk: number, a
   setBytes.call(out, bytesPart.call(window, 0, chunk), at);
 }
 
-export const SAB_HEADER_I32 = 18;
-export const SAB_CLOCK_OFFSET = SAB_HEADER_I32 * 4;
+export const SAB_HEADER_I32 = 19;
+export const SAB_CLOCK_OFFSET = Math.ceil((SAB_HEADER_I32 * 4) / 8) * 8;
 export const SAB_CLOCK_I64 = 3;
 export const SAB_HEADER_BYTES = SAB_CLOCK_OFFSET + SAB_CLOCK_I64 * 8;
 
@@ -50,6 +50,17 @@ export const SAB_I_STOP = 15;
 export const SAB_I_BLOCKED = 16;
 
 export const SAB_I_BLOCKED_HI = 17;
+
+export const SAB_I_NOFILE = 18;
+
+export function storeNofile(header: Int32Array, soft: number): void {
+  sabStore(header, SAB_I_NOFILE, Math.min(soft, 0x7ffffffe) + 1);
+}
+
+export function loadNofile(header: Int32Array): number {
+  const stored = sabLoad(header, SAB_I_NOFILE);
+  return stored > 0 ? stored - 1 : Infinity;
+}
 
 export type BlockedMask = readonly [number, number];
 

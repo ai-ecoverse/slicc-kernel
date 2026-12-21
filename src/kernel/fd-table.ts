@@ -440,14 +440,17 @@ export class FdTable {
   static readonly MAX_FDS = 1024;
 
   handles: ForkedHandles | undefined;
+  limit: (() => number) | undefined;
   private fds = new Map<number, OpenFile>();
   private watching?: Map<number, Set<() => void>>;
   private readonly cloexec = new Set<number>();
   private readonly directoryReservations = new Set<() => boolean>();
 
   private directoryRoom(count = 1): boolean {
-    let available = FdTable.MAX_FDS - this.fds.size;
-    for (let fd = 0; fd < 3; fd++) if (!this.fds.has(fd)) available--;
+    const top = this.top();
+    let available = top - this.fds.size;
+    if (top < FdTable.MAX_FDS) for (const fd of this.fds.keys()) if (fd >= top) available++;
+    for (let fd = 0; fd < Math.min(3, top); fd++) if (!this.fds.has(fd)) available--;
     if (available < this.directoryReservations.size + count) {
       for (const live of this.directoryReservations)
         if (!live()) this.directoryReservations.delete(live);
@@ -557,8 +560,13 @@ export class FdTable {
     return fd;
   }
 
+  top(): number {
+    return Math.min(FdTable.MAX_FDS, this.limit?.() ?? FdTable.MAX_FDS);
+  }
+
   install(file: OpenFile, min = 0): number {
-    for (let fd = min; fd < FdTable.MAX_FDS; fd++) {
+    const top = this.top();
+    for (let fd = min; fd < top; fd++) {
       if (!this.fds.has(fd)) {
         this.checkGrowth(fd, file);
         this.fds.set(fd, file);
@@ -615,6 +623,10 @@ export class FdTable {
 
   dup(fd: number, min = 0): number {
     return this.install(this.get(fd).retain(), min);
+  }
+
+  beneath(fd: number, errno: KernelErrno): void {
+    if (fd >= (this.limit?.() ?? Infinity)) throw new KernelError(errno);
   }
 
   dup2(oldFd: number, newFd: number): number {

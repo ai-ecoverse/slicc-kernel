@@ -285,6 +285,7 @@ With the `dmi` option, `/sys/class/dmi/id` links to `/sys/devices/virtual/dmi/id
 - **Secrets stay out of processes.** Sealed values travel as placeholders that the page fills at the edge.
 - **Your files are in OPFS** (or on the mount you chose), where the OPFS API sees them. An interrupted directory rename is finished or rolled back at the next boot.
 - **Linux semantics:** errno values, signals, `fork`, `waitpid`, renames, links and times follow Linux.
+- **Resource limits** belong to each process and pass to its children across `fork`, spawn and `exec`. The kernel applies `RLIMIT_NOFILE`, 4096 by default, and for Wasm programs `RLIMIT_CPU`; it keeps and reports the other limits without applying them.
 - **Compatibility.** The public entries and their types change only additively, and every [homescoop](https://github.com/ai-ecoverse/homescoop) package keeps running. A package that needs a newer kernel says so in `engines["slicc-kernel"]`.
 
 ## Related repos

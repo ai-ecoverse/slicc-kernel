@@ -168,11 +168,12 @@ import {
   type ProcessInfo,
   traceCredentials,
 } from './kernel/proc-info.ts';
-import { DEFAULT_UMASK, type PlanningChild } from './kernel/process.ts';
+import { DEFAULT_UMASK, type LimitTarget, type PlanningChild } from './kernel/process.ts';
 import type { ForkState, Program } from './kernel/protocol.ts';
 import { PtyTable } from './kernel/pty.ts';
 import { RenameLog } from './kernel/rename-log.ts';
 import { PackageLocks } from './kernel/replacing.ts';
+import { Rlimits } from './kernel/rlimits.ts';
 import { type ScrubSecret, scrubbedAll, scrubberOf, scrubStdio } from './kernel/scrub-file.ts';
 import {
   SealedBroker,
@@ -707,6 +708,7 @@ interface StartRequest {
   ignored?: number;
   blocked?: BlockedMask;
   umask?: number;
+  limits?: Rlimits | undefined;
   cred: Cred;
   tags?: readonly string[] | undefined;
   tagBase?: number | undefined;
@@ -726,6 +728,7 @@ function processAttributes(req: StartRequest) {
   return {
     cred: req.cred,
     ...(req.umask !== undefined && { umask: req.umask }),
+    ...(req.limits && { limits: req.limits }),
     ...(req.dumpable === false && { dumpable: false }),
   };
 }
@@ -3679,6 +3682,7 @@ export class Launcher {
       spawner: this.spawner(pid, req.report),
       forker: this.forker(pid, req),
       kill: (target, sig, info) => this.kill(target, sig, this.credOf(pid), pid, info),
+      prlimitTarget: (target) => this.prlimitTarget(pid, target),
       writesBack: (target) => this.processes.get(target)?.writesBack() === true,
       reservePid: this.reservePid,
       processes: (viewer, child) => ({
@@ -4100,6 +4104,7 @@ export class Launcher {
       cwd: { slot: number | undefined; exec?: number },
       ...[req, fds, grant, prepared]: Parameters<ChildSpawner>
     ) => {
+      const limits = this.limitsOf(ppid);
       const booked = this.takeTicket(req);
       const inherited = this.cwds.bindingFor(cwd.slot);
       req = { ...req, cwd: req.directory?.meta.dir ?? inherited?.path ?? req.cwd };
@@ -4150,6 +4155,7 @@ export class Launcher {
           ppid,
           ...this.spawnSignals(ppid, req),
           umask: this.umaskOf(ppid),
+          limits,
           cred,
           tags: this.tagsOf(ppid),
           tagBase: this.tagBases.get(ppid),
@@ -4451,6 +4457,7 @@ export class Launcher {
       ...image
     } = parent;
     return async (state, given) => {
+      const limits = this.limitsOf(ppid);
       const dumpable = this.creds.get(ppid)?.dumpable() ?? false;
       const cred = this.credOf(ppid);
       const slot = this.cwds.share(this.cwdSlots.get(ppid));
@@ -4467,6 +4474,7 @@ export class Launcher {
           ignored: this.ignoredBy(ppid, true),
           blocked: this.blockedBy(ppid),
           umask: this.umaskOf(ppid),
+          limits,
           cred,
           dumpable,
           tags: this.tagsOf(ppid),
@@ -4505,6 +4513,19 @@ export class Launcher {
 
   private umaskOf(pid: number): number {
     return this.processes.get(pid)?.umask?.() ?? DEFAULT_UMASK;
+  }
+
+  private limitsOf(pid: number): Rlimits | undefined {
+    const live = this.processes.get(pid)?.limits?.();
+    return live && new Rlimits(live);
+  }
+
+  private prlimitTarget(from: number, pid: number): LimitTarget | undefined {
+    if (!Number.isInteger(pid) || pid <= 0) return undefined;
+    const image = this.imageOf(pid);
+    const limits = this.processes.get(image)?.limits?.();
+    if (!limits) return undefined;
+    return { limits, cred: this.credOf(image), self: image === this.imageOf(from) };
   }
 
   private imageOf(pid: number): number {

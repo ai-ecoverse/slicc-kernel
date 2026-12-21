@@ -170,6 +170,7 @@ export type {
   JsWriteOptions,
 } from './process/js/js-context.ts';
 export type { JsStatFs } from './process/js/js-io.ts';
+export type { JsResource, JsRlimit } from './process/js/js-kernel.ts';
 export type {
   JsAddress,
   JsConnection,

@@ -2,6 +2,7 @@ import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { STATUS_FLAGS } from '../kernel/fd-table.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
 import { type MountLine, PROC_FD_DIR_MODE, type ProcOwner } from '../kernel/proc-info.ts';
+import { type PrlimitRequest, prlimitAt, type Rlimit } from '../kernel/rlimits.ts';
 import { directoryView, leaseOf, liveBridge } from '../realm/live-directory.ts';
 import {
   checkLiveInode,
@@ -18,6 +19,7 @@ import { descriptorPath } from './fd-path.ts';
 import {
   O_NONBLOCK,
   type ProcessFs,
+  type ProcessPipeFs,
   type ProcessStream,
   type ProcessSys,
 } from './kernel-streams.ts';
@@ -97,6 +99,8 @@ export interface CloexecDeps {
   status?: Pick<ProcessSys, 'statusFlags' | 'setStatusFlags'>;
   pty?: PtyKernel;
   finishPoll?: GlueSyscall;
+
+  nofile?: () => number;
 
   timer?: { arm(ms: number): void };
 
@@ -198,6 +202,26 @@ function cloexecPipe2(pipe2: GlueSyscall, deps: CloexecDeps): GlueSyscall {
   };
 }
 
+function limitedFcntl(fcntl: GlueSyscall, deps: CloexecDeps): GlueSyscall {
+  return (fd = -1, cmd = -1, varargs = 0, ...rest) => {
+    const Fs = deps.fs();
+    const top = deps.nofile?.() ?? Infinity;
+    const min = deps.heap()?.[varargs >> 2];
+    const dup = cmd === F_DUPFD || cmd === F_DUPFD_CLOEXEC;
+    if (!dup || !Fs?.getStream(fd) || min === undefined || min < 0 || top === Infinity)
+      return fcntl(fd, cmd, varargs, ...rest);
+    if (min >= top) return -wasiErrno('EINVAL');
+    let at = min;
+    while (at < top && Fs.getStream(at)) at++;
+    return at < top ? fcntl(fd, cmd, varargs, ...rest) : -wasiErrno('EMFILE');
+  };
+}
+
+function limitedTarget(dup3: GlueSyscall, deps: CloexecDeps): GlueSyscall {
+  return (fd = -1, newfd = -1, ...rest) =>
+    fd !== newfd && newfd >= (deps.nofile?.() ?? Infinity) ? -EBADF : dup3(fd, newfd, ...rest);
+}
+
 function quietTarget(dup3: GlueSyscall, deps: CloexecDeps): GlueSyscall {
   return (fd = -1, newfd = -1, flags = 0, ...rest) => {
     const Fs = deps.fs();
@@ -246,12 +270,15 @@ function wrapperFactories(
     ...(timer ? { setitimer: (f: GlueSyscall) => kernelTimer(f, timer) } : {}),
     fcntl: (f) =>
       pathFcntl(
-        cloexecFcntl(deps.locks ? recordLock(f, { ...deps.locks, fs: deps.fs }) : f, deps),
+        limitedFcntl(
+          cloexecFcntl(deps.locks ? recordLock(f, { ...deps.locks, fs: deps.fs }) : f, deps),
+          deps
+        ),
         deps
       ),
     pipe2: (f) => cloexecPipe2(f, deps),
 
-    dup3: (f) => cloexecByFlag(quietTarget(f, deps), 2, deps),
+    dup3: (f) => cloexecByFlag(limitedTarget(quietTarget(f, deps), deps), 2, deps),
     socket: (f) => cloexecByFlag(f, 1, deps),
     accept4: (f) => cloexecByFlag(f, 3, deps),
     fdatasync: (f) => pathless(f, deps),
@@ -441,6 +468,7 @@ export interface KernelImports {
   mkdirat?: unknown;
   mknodat?: unknown;
   umask?: unknown;
+  prlimit64?: unknown;
   fchdir?: unknown;
   fchmodat?: unknown;
   fchmodat2?: unknown;
@@ -476,6 +504,7 @@ export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
   mkdirat: '__syscall_mkdirat',
   mknodat: '__syscall_mknodat',
   umask: '__syscall_umask',
+  prlimit64: '__syscall_prlimit64',
   fchdir: '__syscall_fchdir',
   fchmodat: '__syscall_fchmodat',
   fchmodat2: '__syscall_fchmodat2',
@@ -598,6 +627,49 @@ export function kernelUmask(imports: WebAssembly.Imports, deps: UmaskDeps): void
       return old;
     };
   });
+}
+
+export function kernelPrlimit(
+  imports: WebAssembly.Imports,
+  glue: KernelImports | undefined,
+  deps: { memory(): WebAssembly.Memory | undefined; call(req: PrlimitRequest): Rlimit }
+): void {
+  const prlimit: Syscall = (pid = 0, resource = -1, next = 0, old = 0) => {
+    const memory = deps.memory();
+    if (!memory) return -wasiErrno('EFAULT');
+    try {
+      prlimitAt(() => new DataView(memory.buffer), deps.call, { pid, resource, next, old });
+      return 0;
+    } catch (err) {
+      return err instanceof RangeError ? -wasiErrno('EFAULT') : -errnoOf(err);
+    }
+  };
+  wrapImport(imports, 'prlimit64', glue, () => prlimit, true);
+}
+
+function lowestFree(Fs: ProcessFs, top: number, count: number): number | undefined {
+  let found = 0;
+  for (let fd = 0; fd < top; fd++) if (!Fs.getStream(fd) && ++found === count) return fd;
+  return undefined;
+}
+
+export function limitStreams(Fs: ProcessFs, nofile: () => number, pipes?: ProcessPipeFs): void {
+  const full = () => new Fs.ErrnoError(wasiErrno('EMFILE'));
+  const create = Fs.createStream.bind(Fs);
+  Fs.createStream = (stream, fd) => {
+    const top = nofile();
+    if ((fd !== undefined && fd !== -1) || top === Infinity) return create(stream, fd);
+    const at = lowestFree(Fs, top, 1);
+    if (at === undefined) throw full();
+    return create(stream, at);
+  };
+  if (!pipes) return;
+  const createPipe = pipes.createPipe.bind(pipes);
+  pipes.createPipe = () => {
+    const top = nofile();
+    if (top !== Infinity && lowestFree(Fs, top, 2) === undefined) throw full();
+    return createPipe();
+  };
 }
 
 const UTIME_NOW = 0x3fffffff;
