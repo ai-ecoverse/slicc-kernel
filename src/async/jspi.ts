@@ -136,6 +136,24 @@ export function reentered<A extends unknown[], R>(
   return entry;
 }
 
+const BREATHE_POLLS = 64;
+const BREATHE_MS = 10;
+const breathing = { polls: 0, at: 0 };
+
+function later(fn: () => void): void {
+  const immediate = (globalThis as { setImmediate?: (fn: () => void) => void }).setImmediate;
+  if (immediate) immediate(fn);
+  else setTimeout(fn, 0);
+}
+
+export async function breathe(): Promise<void> {
+  const now = performance.now();
+  if (++breathing.polls < BREATHE_POLLS && now - breathing.at < BREATHE_MS) return;
+  breathing.polls = 0;
+  breathing.at = now;
+  await new Promise<void>((resolve) => later(resolve));
+}
+
 export function refusedModule(_bytes?: unknown): WebAssembly.Module {
   throw new Error('compiling wasm at run time is not supported by the async process host');
 }

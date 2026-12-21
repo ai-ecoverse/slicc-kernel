@@ -12,6 +12,7 @@ export const config = {
     memberSeed('src/process/wasi/wasi-futex.ts', 'Futexes', 'wait'),
     memberSeed('src/process/wasi/wasi-futex.ts', 'Futexes', 'pause'),
     typeSeed('src/process/wasi/wasi-sigmask.ts', 'SignalWait'),
+    typeSeed('src/process/wasi/wasm-breathe.ts', 'breathe'),
   ],
   asyncCallbacks: ['Promise.then', 'Promise.catch', 'Promise.finally'],
   lostInto: ['WebAssembly.ImportValue', 'WebAssembly.ModuleImports', 'WebAssembly.Imports'],
@@ -32,5 +33,6 @@ export const config = {
   overrides: {
     'src/process/wasi/wasm-reentry.ts':
       "export { maySuspend, reentered } from '../../async/jspi.ts';\n",
+    'src/process/wasi/wasm-breathe.ts': "export { breathe } from '../../async/jspi.ts';\n",
   },
 };

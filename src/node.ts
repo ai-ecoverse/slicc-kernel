@@ -233,6 +233,7 @@ export interface NodeKernelOptions {
   emscripten?: 'glue' | 'kernel';
   blocking?: 'sync' | 'async';
   asyncProcess?: AsyncProcessOptions;
+  loopSignals?: boolean;
 }
 
 export interface NodeKernel {
@@ -262,10 +263,11 @@ export interface NodeKernel {
 
 function tuningOf(
   options: NodeKernelOptions
-): Pick<LauncherOptions, 'wasmMemories' | 'emscripten'> {
+): Pick<LauncherOptions, 'wasmMemories' | 'emscripten' | 'loopSignals'> {
   return {
     ...(options.wasmMemories ? { wasmMemories: options.wasmMemories } : {}),
     ...(options.emscripten ? { emscripten: options.emscripten } : {}),
+    ...(options.loopSignals === true ? { loopSignals: true } : {}),
   };
 }
 

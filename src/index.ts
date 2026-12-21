@@ -259,6 +259,7 @@ export interface KernelOptions {
   devices?: DeviceHook;
   approve?: ApproveHook;
   protect?: Protection;
+  loopSignals?: boolean;
 }
 
 interface HostfsRequest {
@@ -461,6 +462,9 @@ async function insertCall(
   return { op: 'insert', target, source, ...(await portable(handle)) };
 }
 
+const loopSignalsOf = (on: boolean | undefined): { loopSignals?: true } =>
+  on === true ? { loopSignals: true } : {};
+
 async function initCall(
   options: KernelOptions,
   transport: NetworkTransport | undefined
@@ -484,6 +488,7 @@ async function initCall(
     ...(options.hostname !== undefined ? { hostname: options.hostname } : {}),
     ...dmiOption(options.dmi),
     ...(options.timeZone !== undefined ? { timeZone: options.timeZone } : {}),
+    ...loopSignalsOf(options.loopSignals),
     users: options.users === undefined ? DEFAULT_USERS : options.users,
     ...(options.onDenial ? { denials: true } : {}),
     ...(hooks.request ? { sealed: true } : {}),

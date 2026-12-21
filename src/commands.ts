@@ -24,6 +24,7 @@ export interface Command {
   argv0Path?: boolean;
   argv0Fixed?: true;
   preopenRoot?: boolean;
+  loopSignals?: boolean;
   args?: string[];
   env?: Record<string, EnvDefault>;
   unset?: string[];
@@ -50,6 +51,7 @@ interface CommandEntry {
   argv0?: unknown;
   argv0Path?: unknown;
   preopenRoot?: unknown;
+  loopSignals?: unknown;
   args?: unknown;
   env?: unknown;
   script?: unknown;
@@ -260,6 +262,7 @@ function commandOf(
     ...(fixed ? { argv0Fixed: true as const } : {}),
     ...(raw.argv0Path === true ? { argv0Path: true } : {}),
     ...(abi === 'wasi' && raw.preopenRoot === true ? { preopenRoot: true } : {}),
+    ...(abi === 'wasi' && raw.loopSignals === true ? { loopSignals: true } : {}),
     ...(args ? { args } : {}),
     ...withEnv,
     ...(imports ? { imports } : {}),

@@ -282,6 +282,7 @@ export async function createCloudflareKernel(
     ...(hooks.fetch ? { sealedFetch: hooks.fetch } : {}),
     ...(lease ? { leaseTag: lease.tag, cdp: leaseHook(lease) } : embedderHooks(options)),
     ...(options.wasmMemories ? { wasmMemories: options.wasmMemories } : {}),
+    ...(options.loopSignals === true ? { loopSignals: true } : {}),
     cron: { poll: false, ...options.cron },
   });
   await launcher.prepare();

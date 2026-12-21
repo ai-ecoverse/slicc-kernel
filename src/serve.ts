@@ -79,6 +79,7 @@ export interface InitRequest {
   dmi?: Dmi;
   timeZone?: string;
   users?: UsersMode;
+  loopSignals?: boolean;
   protect?: ProtectInit;
   denials?: boolean;
   sealed?: boolean;
@@ -573,6 +574,9 @@ async function connectClient(
   return unbind || devices ? { port: port2, client } : port2;
 }
 
+const loopSignalsOf = (on: boolean | undefined): { loopSignals?: true } =>
+  on === true ? { loopSignals: true } : {};
+
 function hostOptions(
   req: InitRequest,
   port: KernelPort,
@@ -843,6 +847,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
         ...(req.modules ? { modules: req.modules } : {}),
         ...(req.commands ? { commands: req.commands } : {}),
         ...(req.env ? { env: req.env } : {}),
+        ...loopSignalsOf(req.loopSignals),
         ...hostOptions(
           req,
           port,

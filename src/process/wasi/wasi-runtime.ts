@@ -27,6 +27,7 @@ import { identify, kernelSys } from '../process-runtime.ts';
 import { SignalGate, type SignalHooks } from '../process-signals.ts';
 import { rawStack } from '../raw-stack.ts';
 import { dylinkInfo } from './dylink.ts';
+import { LOOP_CHECK, withLoopChecks } from './loop-checks.ts';
 import { cachingBridge, physical, realFile } from './wasi-files.ts';
 import type { Futexes } from './wasi-futex.ts';
 import { WasiExit, type WasiFunction, WasiHost, type WasiHostOptions } from './wasi-host.ts';
@@ -55,6 +56,7 @@ import {
   TABLE_BASE,
   WasixLinker,
 } from './wasix-linker.ts';
+import { breathe } from './wasm-breathe.ts';
 import { definedFunctions, mainModule, nameFrame, sidecarNames } from './wasm-names.ts';
 import { reentered } from './wasm-reentry.ts';
 
@@ -99,7 +101,7 @@ const RESERVED = RESERVED_NAMESPACES;
 export const UNDELIVERED: Readonly<Record<string, readonly string[]>> = {
   [PREVIEW1]: ['proc_exit', 'clock_time_get'],
   [WASIX]: ['proc_exit2', 'thread_exit', 'thread_spawn_v2', 'callback_signal'],
-  [SLICC]: ['sigaction_set', 'siginfo_take'],
+  [SLICC]: ['sigaction_set', 'siginfo_take', LOOP_CHECK],
   wasi: ['thread-spawn'],
 };
 
@@ -112,6 +114,24 @@ export function wireSignals(host: WasiHost, gate: SignalGate): void {
   host.deliverDue = () => void gate.interrupt();
   host.fds.restartable = () => gate.restartable();
 }
+
+export function loopCheck(
+  host: WasiHost,
+  driver: AsyncifyDriver,
+  before?: () => void
+): WasiFunction {
+  return () => {
+    if (driver.idle) {
+      breathe();
+      before?.();
+      host.interrupted?.();
+    }
+    return undefined;
+  };
+}
+
+const importsLoopCheck = (module: WebAssembly.Module): boolean =>
+  WebAssembly.Module.imports(module).some((i) => i.module === SLICC && i.name === LOOP_CHECK);
 
 export function catchUpFirst(
   host: WasiHost,
@@ -581,7 +601,13 @@ async function instantiate(
     () => memory ?? (instance?.exports.memory as WebAssembly.Memory),
     () => instance
   );
-  const slicc = traced(stats, 'slicc', { ...host.sliccImports(), ...wasixHost?.sliccSpawn() });
+  const slicc = traced(stats, 'slicc', {
+    ...host.sliccImports(),
+    ...wasixHost?.sliccSpawn(),
+    ...(importsLoopCheck(module)
+      ? { [LOOP_CHECK]: loopCheck(host, driver, catchUpFirst(host, sync)) }
+      : {}),
+  });
   const sliccFs = traced(stats, 'slicc_fs', host.sliccFsImports());
   const sliccTty = traced(stats, 'slicc_tty', host.sliccTtyImports());
   const hostImports = linkImports(
@@ -671,6 +697,8 @@ export function linkerHost(host: WasiHost, imports: () => WebAssembly.Imports): 
   const open = (path: string) => host.o.fs.readFile(path) as Uint8Array<ArrayBuffer>;
   return {
     secure: host.o.checkedLibraries === 'secure',
+    image: (bytes) =>
+      LOOP_CHECK in (imports()[SLICC] ?? {}) ? (withLoopChecks(bytes) ?? bytes) : bytes,
     read: (path) => {
       try {
         return open(path);
@@ -1033,11 +1061,15 @@ function programNames(
   const path = program.names;
   if (path === undefined) return undefined;
   const read = (p: string) => host.o.fs.readFile(p);
-  const imported = WebAssembly.Module.imports(program.module).filter((i) => i.kind === 'function');
-  return sidecarNames(read, path, {
+  const listed = WebAssembly.Module.imports(program.module).filter((i) => i.kind === 'function');
+  const check = listed.findIndex((i) => i.module === SLICC && i.name === LOOP_CHECK);
+  const imported = listed.filter((_, i) => i !== check);
+  const names = sidecarNames(read, path, {
     functions: () => imported.length + definedFunctions(read(program.path as string)),
     warn: (line) => warned.push(line),
   });
+  if (check < 0) return names;
+  return (index) => (index === check ? LOOP_CHECK : names(index > check ? index - 1 : index));
 }
 
 async function programImports(
