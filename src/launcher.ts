@@ -4486,6 +4486,7 @@ export class Launcher {
       terminalClaim: _claim,
       pid: _pid,
       scrub: _scrub,
+      cpuSpent: _spent,
       ...image
     } = parent;
     return async (state, given) => {
