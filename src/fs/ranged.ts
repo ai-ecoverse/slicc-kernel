@@ -200,7 +200,11 @@ export class RangedFile {
 
   truncate(size: number): void {
     this.flushPending();
-    this.pages.truncate(size);
+    if (!this.pinned) {
+      this.io.truncate(this.path, size);
+      this.version = undefined;
+    }
+    this.pages.truncate(size, !this.pinned);
   }
 
   flush(): void {
@@ -209,16 +213,11 @@ export class RangedFile {
     const plan = this.pages.plan();
     let done = 0;
     try {
-      if (plan.shrink !== undefined) {
-        this.io.truncate(this.path, plan.shrink);
-        this.pages.shrunk(plan.shrink);
-      }
       for (const run of plan.runs) {
         const end = run.offset + run.bytes.length;
         this.io.pwrite(this.path, run.offset, run.bytes, true);
         done = end;
       }
-      if (plan.extend !== undefined) this.io.truncate(this.path, plan.extend);
       done = Number.POSITIVE_INFINITY;
     } finally {
       this.pages.restore(plan, done);
@@ -250,6 +249,7 @@ export class AsyncRangedFile {
   private detached: DetachedWrites | undefined;
   private pinned = false;
   private version: string | undefined;
+  private writing: Promise<void> = Promise.resolve();
   path: string;
 
   constructor(io: AsyncRangedIo, path: string, size: number, version?: string) {
@@ -289,9 +289,15 @@ export class AsyncRangedFile {
     if (!this.pinned && this.pages.dirtyBytes >= WRITEBACK) await this.flush();
   }
 
-  truncate(size: number): void {
+  async truncate(size: number): Promise<void> {
+    await this.writing;
+    const applied = !this.pinned;
+    if (applied) {
+      await this.io?.truncate(this.path, size);
+      this.version = undefined;
+    }
     if (this.detached) this.detached.truncate(size);
-    else this.pages.truncate(size);
+    else this.pages.truncate(size, applied);
   }
 
   wrote(at: number, length: number): void {
@@ -299,22 +305,24 @@ export class AsyncRangedFile {
     this.version = undefined;
   }
 
-  async flush(): Promise<void> {
+  flush(): Promise<void> {
+    const done = this.writeBack();
+    const settled = done.catch(() => undefined);
+    this.writing = this.writing.then(() => settled);
+    return done;
+  }
+
+  private async writeBack(): Promise<void> {
     if (this.pinned || !this.pages.changed) return;
     const plan = this.pages.plan();
     let done = 0;
     try {
-      if (plan.shrink !== undefined) {
-        await this.io?.truncate(this.path, plan.shrink);
-        this.pages.shrunk(plan.shrink);
-      }
       for (const run of plan.runs) {
         if (!this.io) return;
         const end = run.offset + run.bytes.length;
         await this.io.pwrite(this.path, run.offset, run.bytes, true);
         done = end;
       }
-      if (plan.extend !== undefined) await this.io?.truncate(this.path, plan.extend);
       done = Number.POSITIVE_INFINITY;
     } finally {
       this.pages.restore(plan, done);

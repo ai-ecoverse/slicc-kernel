@@ -155,7 +155,8 @@ test('bytes the root does not store past its quota fail a write, a sync or the c
   timeout: 300_000,
 }, async (t) => {
   const run = await quotaKernel(t, false);
-  for (const mode of ['write', 'truncate']) lost(await run(mode), mode, /close ENOSPC/);
+  lost(await run('write'), 'write', /close ENOSPC/);
+  lost(await run('truncate'), 'truncate', /^write ENOSPC closed/);
   lost(await run('whole'), 'whole', /write ENOSPC/);
   await assert.rejects(run.kernel.writeFile('/tmp/embedded.bin', new Uint8Array(24 * MIB)), {
     code: 'ENOSPC',
@@ -166,5 +167,6 @@ test('bytes a sync access handle does not store past its quota fail the write-ba
   timeout: 300_000,
 }, async (t) => {
   const run = await quotaKernel(t, true);
-  for (const mode of ['write', 'truncate']) lost(await run(mode), mode, /close ENOSPC/);
+  lost(await run('write'), 'write', /close ENOSPC/);
+  lost(await run('truncate'), 'truncate', /^write ENOSPC closed/);
 });

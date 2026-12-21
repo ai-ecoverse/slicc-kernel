@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
-import { readdir, readFile } from 'node:fs/promises';
-import { join, relative } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { createNodeKernel, memoryRoot } from '../../dist/node.js';
 import { PAGE, RUN } from '../../src/fs/pages.ts';
 import { AsyncRangedFile, RangedFile } from '../../src/fs/ranged.ts';
+import { faultyRoot, install, stepped, stepping } from './cut-guests.mjs';
 
 const FAR = RUN + 10;
 
@@ -53,65 +51,90 @@ function expect(length, ...parts) {
   return out;
 }
 
+const ones = (n) => new Uint8Array(n).fill(1);
+
 const same = (a, b, message) =>
   assert.ok(Buffer.from(a).equals(Buffer.from(b)), `${message}: ${a.length} bytes`);
+
+const failing = async (b, fault, op) => {
+  b.faults.push(fault);
+  await assert.rejects(async () => op(), { code: 'ENOSPC' });
+  assert.equal(b.faults.length, 0);
+};
 
 const cases = [
   [
     'a write-back that fails at a later run after a shrink keeps the runs that landed when it is retried',
-    () => new Uint8Array(4 * PAGE).fill(1),
-    covering(3 * PAGE),
-    async (f) => {
+    () => ones(4 * PAGE),
+    async (f, b) => {
       await f.read(0, 4 * PAGE);
-      f.truncate(PAGE);
+      await f.truncate(PAGE);
       await f.write(PAGE, new Uint8Array(PAGE).fill(7));
       await f.write(3 * PAGE, Uint8Array.of(9));
+      await failing(b, covering(3 * PAGE), () => f.flush());
+      await f.flush();
     },
     () =>
       expect(
         3 * PAGE + 1,
-        [0, new Uint8Array(PAGE).fill(1)],
+        [0, ones(PAGE)],
         [PAGE, new Uint8Array(PAGE).fill(7)],
         [3 * PAGE, Uint8Array.of(9)]
       ),
   ],
   [
     'a write-back that fails past 1 MiB after a cut to nothing keeps the first byte when it is retried',
-    () => new Uint8Array(100).fill(1),
-    covering(FAR),
-    async (f) => {
-      f.truncate(0);
+    () => ones(100),
+    async (f, b) => {
+      await f.truncate(0);
       await f.write(0, Uint8Array.of(1));
       await f.write(FAR, Uint8Array.of(2));
+      await failing(b, covering(FAR), () => f.flush());
+      await f.flush();
     },
     () => expect(FAR + 1, [0, Uint8Array.of(1)], [FAR, Uint8Array.of(2)]),
   ],
   [
-    'a write-back whose extension fails after a shrink keeps the runs that landed when it is retried',
-    () => new Uint8Array(100).fill(1),
-    sized(3 * PAGE),
-    async (f) => {
-      f.truncate(10);
+    'a grow that fails is reported by the truncate, and the write-back neither grows nor cuts the file',
+    () => ones(100),
+    async (f, b) => {
+      await f.truncate(10);
       await f.write(20, Uint8Array.of(5));
-      f.truncate(3 * PAGE);
+      await failing(b, sized(3 * PAGE), () => f.truncate(3 * PAGE));
+      assert.equal(f.size(), 21);
+      await f.flush();
     },
-    () => expect(3 * PAGE, [0, new Uint8Array(10).fill(1)], [20, Uint8Array.of(5)]),
+    () => expect(21, [0, ones(10)], [20, Uint8Array.of(5)]),
   ],
   [
-    'a write-back whose cut fails cuts and writes everything when it is retried',
-    () => new Uint8Array(100).fill(1),
-    sized(10),
-    async (f) => {
-      f.truncate(10);
+    'a cut that fails is reported by the truncate, and no write-back makes it later',
+    () => ones(100),
+    async (f, b) => {
+      await failing(b, sized(10), () => f.truncate(10));
+      assert.equal(f.size(), 100);
       await f.write(0, Uint8Array.of(5));
       await f.write(FAR, Uint8Array.of(2));
+      await f.flush();
     },
-    () =>
-      expect(FAR + 1, [0, Uint8Array.of(5, 1, 1, 1, 1, 1, 1, 1, 1, 1)], [FAR, Uint8Array.of(2)]),
+    () => expect(FAR + 1, [0, Uint8Array.of(5)], [1, ones(99)], [FAR, Uint8Array.of(2)]),
+  ],
+  [
+    'a truncate after a write-back that failed partway cuts the run that had landed past the old end',
+    () => ones(PAGE),
+    async (f, b) => {
+      await f.read(0, PAGE);
+      await f.write(2 * PAGE, Uint8Array.of(5));
+      await f.write(4 * PAGE, Uint8Array.of(6));
+      await failing(b, covering(4 * PAGE), () => f.flush());
+      await f.truncate(PAGE + 10);
+      await f.write(6 * PAGE, Uint8Array.of(8));
+      await f.flush();
+    },
+    () => expect(6 * PAGE + 1, [0, ones(PAGE)], [6 * PAGE, Uint8Array.of(8)]),
   ],
 ];
 
-for (const [label, initial, fault, steps, wanted] of cases) {
+for (const [label, initial, steps, wanted] of cases) {
   for (const kind of ['RangedFile', 'AsyncRangedFile']) {
     test(`${label} (${kind})`, async () => {
       const b = backing(initial());
@@ -119,145 +142,20 @@ for (const [label, initial, fault, steps, wanted] of cases) {
         kind === 'RangedFile'
           ? new RangedFile(b.io, '/f', b.stored().length)
           : new AsyncRangedFile(b.later, '/f', b.stored().length);
-      await steps(f);
-      b.faults.push(fault);
-      await assert.rejects(async () => f.flush(), { code: 'ENOSPC' });
-      assert.equal(b.faults.length, 0);
-      await f.flush();
+      await steps(f, b);
       same(b.stored(), wanted(), kind);
       assert.equal(f.size(), wanted().length);
     });
   }
 }
 
-const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
-
-async function install(kernel, name) {
-  const base = fileURLToPath(new URL(`${name}/`, modules));
-  const entries = await readdir(base, { recursive: true, withFileTypes: true });
-  for (const entry of entries.filter((e) => e.isFile())) {
-    const file = join(entry.parentPath, entry.name);
-    await kernel.writeFile(
-      `/node_modules/@ai-ecoverse/${name}/${relative(base, file)}`,
-      await readFile(file)
-    );
-  }
-}
-
-function faultyFile(file, faults) {
-  const quota = () => new DOMException('the quota is spent', 'QuotaExceededError');
-  const fail = (what) => {
-    const i = faults.findIndex((f) => f(what));
-    if (i < 0) return;
-    faults.splice(i, 1);
-    throw quota();
-  };
-  return new Proxy(file, {
-    get(target, key) {
-      if (key !== 'createWritable') {
-        const value = Reflect.get(target, key);
-        return typeof value === 'function' ? value.bind(target) : value;
-      }
-      return async (options) => {
-        const writable = await target.createWritable(options);
-        return {
-          write: async (data) => {
-            if (data?.type === 'write' && data.position !== undefined)
-              fail({
-                name: target.name,
-                at: data.position,
-                end: data.position + data.data.length,
-              });
-            return writable.write(data);
-          },
-          seek: (at) => writable.seek(at),
-          abort: () => writable.abort(),
-          truncate: async (size) => {
-            fail({ name: target.name, size });
-            return writable.truncate(size);
-          },
-          close: () => writable.close(),
-        };
-      };
-    },
-  });
-}
-
-function faultyDir(dir, faults) {
-  const files = new Map();
-  const file = (h) => {
-    if (!files.has(h)) files.set(h, faultyFile(h, faults));
-    return files.get(h);
-  };
-  return new Proxy(dir, {
-    get(target, key) {
-      if (key === 'getDirectoryHandle')
-        return async (...args) => faultyDir(await target.getDirectoryHandle(...args), faults);
-      if (key === 'getFileHandle')
-        return async (...args) => file(await target.getFileHandle(...args));
-      if (key === 'values')
-        return async function* () {
-          for await (const h of target.values())
-            yield h.kind === 'file' ? file(h) : faultyDir(h, faults);
-        };
-      const value = Reflect.get(target, key);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
-}
-
-const PROGRAM = `export default async function main(ctx) {
-  const [, mode, path, far] = ctx.argv;
-  const out = [];
-  const f = await ctx.open(path, { read: true, write: true, truncate: true });
-  await f.write(0, Uint8Array.of(mode === 'extend' ? 5 : 1));
-  if (mode === 'extend') await f.truncate(${3 * PAGE});
-  else await f.write(Number(far), Uint8Array.of(2));
-  for (let i = 0; i < 2; i++) {
-    try {
-      await f.sync();
-      out.push('synced');
-    } catch (err) {
-      out.push(err.code);
-    }
-  }
-  await f.close();
-  await ctx.write(1, out.join(' ') + '\\n');
-  return 0;
-}`;
-
-const python = (name, mode) =>
-  [
-    'import errno, os',
-    `fd = os.open('${name}', os.O_RDWR)`,
-    'os.ftruncate(fd, 0)',
-    `os.pwrite(fd, bytes([${mode === 'extend' ? 5 : 1}]), 0)`,
-    mode === 'extend' ? `os.ftruncate(fd, ${3 * PAGE})` : `os.pwrite(fd, bytes([2]), ${FAR})`,
-    'out = []',
-    'for i in range(2):',
-    '    try:',
-    '        os.fsync(fd)',
-    "        out.append('synced')",
-    '    except OSError as e:',
-    '        out.append(errno.errorcode[e.errno])',
-    'os.close(fd)',
-    "print(' '.join(out))",
-  ].join('\n');
-
 async function booted(t) {
   const faults = [];
   const root = memoryRoot();
-  const kernel = await createNodeKernel({ root: faultyDir(root, faults) });
+  const kernel = await createNodeKernel({ root: faultyRoot(root, faults) });
   t.after(() => kernel.terminate());
   await install(kernel, 'wasix-python');
-  await kernel.writeFile(
-    '/node_modules/retrier/package.json',
-    JSON.stringify({
-      name: 'retrier',
-      slicc: { commands: { retrier: { abi: 'js', module: 'main.mjs' } } },
-    })
-  );
-  await kernel.writeFile('/node_modules/retrier/main.mjs', PROGRAM);
+  await stepping(kernel);
   const stored = async (name) => {
     const dir = await root.getDirectoryHandle('tmp');
     const file = await (await dir.getFileHandle(name)).getFile();
@@ -267,13 +165,19 @@ async function booted(t) {
 }
 
 const guests = [
-  ['a WASI descriptor', 'wasi', (name, mode) => ['python3', '-c', python(name, mode)]],
+  [
+    'a WASI descriptor',
+    'wasi',
+    (name, steps) => ['python3', '-c', stepped(name, ['cut:0', ...steps])],
+  ],
   [
     'a JS program descriptor opened with O_TRUNC',
     'js',
-    (name, mode) => ['retrier', mode, name, String(FAR)],
+    (name, steps) => ['stepper', 'trunc', name, ...steps],
   ],
 ];
+
+const leading = (id) => (id === 'wasi' ? 'cut ' : '');
 
 for (const [label, id, argv] of guests) {
   test(`${label} whose fsync failed at a later run after a cut keeps the bytes that landed once fsync is retried`, {
@@ -281,27 +185,52 @@ for (const [label, id, argv] of guests) {
   }, async (t) => {
     const k = await booted(t);
     const name = `retry-${id}-run`;
-    await k.kernel.writeFile(`/tmp/${name}`, new Uint8Array(100).fill(1));
+    await k.kernel.writeFile(`/tmp/${name}`, ones(100));
     k.faults.push((w) => w.name === name && w.at !== undefined && w.at <= FAR && FAR < w.end);
-    const r = await k.kernel.run(argv(name, 'run'), { cwd: '/tmp' });
+    const steps = ['write:0:1', `write:${FAR}:2`, 'sync', 'sync'];
+    const r = await k.kernel.run(argv(name, steps), { cwd: '/tmp' });
     assert.equal(r.status, 0, r.stderr);
-    assert.equal(r.stdout.trim(), 'ENOSPC synced');
+    assert.equal(r.stdout.trim(), `${leading(id)}ENOSPC synced`);
     assert.equal(k.faults.length, 0);
-    const after = await k.stored(name);
-    same(after, expect(FAR + 1, [0, Uint8Array.of(1)], [FAR, Uint8Array.of(2)]), id);
+    same(await k.stored(name), expect(FAR + 1, [0, Uint8Array.of(1)], [FAR, Uint8Array.of(2)]), id);
   });
 
-  test(`${label} whose fsync failed to extend the file after a cut keeps the bytes that landed once fsync is retried`, {
+  test(`${label} whose grow failed after a cut has its ftruncate report it, and fsync neither grows nor cuts the file`, {
     timeout: 300_000,
   }, async (t) => {
     const k = await booted(t);
     const name = `retry-${id}-extend`;
-    await k.kernel.writeFile(`/tmp/${name}`, new Uint8Array(100).fill(1));
+    await k.kernel.writeFile(`/tmp/${name}`, ones(100));
     k.faults.push((w) => w.name === name && w.size === 3 * PAGE);
-    const r = await k.kernel.run(argv(name, 'extend'), { cwd: '/tmp' });
+    const steps = ['write:0:5', `cut:${3 * PAGE}`, 'size', 'sync', 'sync'];
+    const r = await k.kernel.run(argv(name, steps), { cwd: '/tmp' });
     assert.equal(r.status, 0, r.stderr);
-    assert.equal(r.stdout.trim(), 'ENOSPC synced');
+    assert.equal(r.stdout.trim(), `${leading(id)}ENOSPC 1 synced synced`);
     assert.equal(k.faults.length, 0);
-    same(await k.stored(name), expect(3 * PAGE, [0, Uint8Array.of(5)]), id);
+    same(await k.stored(name), Uint8Array.of(5), id);
+  });
+
+  test(`${label} that truncates after an fsync failed partway cuts the bytes that had landed past the old end`, {
+    timeout: 300_000,
+  }, async (t) => {
+    const k = await booted(t);
+    const name = `retry-${id}-stale`;
+    await k.kernel.writeFile(`/tmp/${name}`, ones(PAGE));
+    k.faults.push((w) => w.name === name && w.at !== undefined && w.at === 4 * PAGE);
+    const steps = [
+      `cut:${PAGE}`,
+      `read:${PAGE}`,
+      `write:${2 * PAGE}:5`,
+      `write:${4 * PAGE}:6`,
+      'sync',
+      `cut:${PAGE + 10}`,
+      `write:${6 * PAGE}:8`,
+      'sync',
+    ];
+    const r = await k.kernel.run(argv(name, steps), { cwd: '/tmp' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(k.faults.length, 0);
+    same(await k.stored(name), expect(6 * PAGE + 1, [6 * PAGE, Uint8Array.of(8)]), id);
+    assert.equal(r.stdout.trim(), `${leading(id)}cut ENOSPC cut synced`);
   });
 }

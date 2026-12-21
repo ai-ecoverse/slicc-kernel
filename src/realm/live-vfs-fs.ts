@@ -937,7 +937,8 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
     const s = node.live;
     const ranged = s.openCount > 0 ? rangedOf(node) : undefined;
     if (ranged) {
-      ranged.truncate(size);
+      const cut = () => call(() => ranged.truncate(size));
+      followingOnce(cut, () => renames.follow(node, true));
       markDirty(node);
       return;
     }

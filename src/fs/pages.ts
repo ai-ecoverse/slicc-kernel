@@ -13,16 +13,13 @@ export interface Run {
 }
 
 export interface FlushPlan {
-  shrink?: number;
   runs: Iterable<Run>;
-  extend?: number;
   taken: Array<[number, Extents]>;
 }
 
 export class Pages {
   length: number;
   private stored: number;
-  private shrink: number | undefined;
   private readonly pages = new Map<number, Uint8Array>();
   private readonly dirty = new Map<number, Extents>();
   private readonly free: Uint8Array[] = [];
@@ -38,7 +35,7 @@ export class Pages {
   }
 
   get changed(): boolean {
-    return this.dirty.size > 0 || this.shrink !== undefined || this.length !== this.stored;
+    return this.dirty.size > 0 || this.length !== this.stored;
   }
 
   missing(at: number, length: number): Array<[number, number]> {
@@ -119,11 +116,8 @@ export class Pages {
     this.length = Math.max(this.length, at + bytes.length);
   }
 
-  truncate(size: number): void {
-    if (size < this.stored) {
-      this.stored = size;
-      this.shrink = Math.min(this.shrink ?? size, size);
-    }
+  truncate(size: number, applied = false): void {
+    if (applied || size < this.stored) this.stored = size;
     if (size < this.length) {
       const edge = Math.floor(size / PAGE);
       for (const page of [...this.pages.keys()]) {
@@ -179,14 +173,7 @@ export class Pages {
       if (extents.length > 0) taken.push([page, extents]);
       this.dirty.set(page, []);
     }
-    const last = taken[taken.length - 1];
-    const written = Math.max(this.stored, last ? last[0] * PAGE + lastEnd(last[1]) : 0);
-    return {
-      ...(this.shrink !== undefined ? { shrink: this.shrink } : {}),
-      runs: this.runs(taken),
-      ...(this.length > written ? { extend: this.length } : {}),
-      taken,
-    };
+    return { runs: this.runs(taken), taken };
   }
 
   private *runs(taken: Array<[number, Extents]>): Generator<Run> {
@@ -214,6 +201,7 @@ export class Pages {
   }
 
   restore(plan: FlushPlan, from: number): void {
+    if (from > this.stored) this.stored = Math.min(from, this.length);
     for (const [page, extents] of plan.taken) {
       const base = page * PAGE;
       if (base + PAGE <= from || !this.dirty.has(page)) continue;
@@ -225,13 +213,8 @@ export class Pages {
     }
   }
 
-  shrunk(size: number): void {
-    if (this.shrink === size) this.shrink = undefined;
-  }
-
   flushed(): void {
     for (const [page, extents] of this.dirty) if (extents.length === 0) this.dirty.delete(page);
-    this.shrink = undefined;
     this.stored = this.length;
     this.evict();
   }
@@ -260,8 +243,8 @@ export class Pages {
   refresh(size: number): void {
     if (this.pinned) return;
     for (const page of [...this.pages.keys()]) if (!this.dirty.has(page)) this.drop(page);
-    const resized = this.length !== this.stored || this.shrink !== undefined;
-    if (this.shrink === undefined) this.stored = size;
+    const resized = this.length !== this.stored;
+    this.stored = size;
     this.length = resized ? Math.max(this.length, this.stored) : size;
   }
 
@@ -307,13 +290,6 @@ function setBits(bits: Uint8Array, from: number, to: number): void {
 function clearBits(bits: Uint8Array, cut: number): void {
   for (let i = cut; (i & 7) !== 0; i++) bits[i >> 3] = (bits[i >> 3] as number) & ~(1 << (i & 7));
   bits.fill(0, (cut + 7) >> 3);
-}
-
-function lastEnd(extents: Extents): number {
-  if (!(extents instanceof Uint8Array)) return extents[extents.length - 1] as number;
-  let i = extents.length - 1;
-  while (extents[i] === 0) i--;
-  return i * 8 + 32 - Math.clz32(extents[i] as number);
 }
 
 function* extentsOf(extents: Extents): Generator<[number, number]> {
