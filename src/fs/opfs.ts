@@ -4645,23 +4645,22 @@ export class OpfsFs implements KernelFs {
       }
       const stamp = directoryStamp(Date.now());
       let moved = false;
-      const changes = [
-        {
-          path: at,
-          change: (entry: MetaEntry | undefined) => {
-            moved = !here();
-            return moved ? entry : { ...entry, path: at, mode: want, ...dirCtime(entry, stamp) };
-          },
-        },
-      ];
+      const changes: MetaUpdate[] = [];
       if (left !== undefined)
         changes.push({
           path: left,
           change: (entry) =>
-            !moved && this.carried(left, entry, named?.ino, idAt)
+            this.carried(left, entry, named?.ino, idAt)
               ? { ...entry, path: left, mode: want, ...dirCtime(entry, stamp) }
               : entry,
         });
+      changes.push({
+        path: at,
+        change: (entry) => {
+          moved = !here();
+          return moved ? entry : { ...entry, path: at, mode: want, ...dirCtime(entry, stamp) };
+        },
+      });
       await this.batched(changes);
       if (!moved) return at;
     }

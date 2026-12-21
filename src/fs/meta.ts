@@ -137,10 +137,6 @@ export class MemoryMeta implements MetaStore {
     this.set(path, change(this.entries.get(path)));
   }
 
-  async updateMany(changes: ReadonlyArray<MetaUpdate>): Promise<void> {
-    for (const { path, change } of changes) this.set(path, change(this.entries.get(path)));
-  }
-
   private set(path: string, entry: MetaEntry | undefined): void {
     if (entry && this.entries.size >= this.limit && !this.entries.has(path))
       throw Object.assign(new Error('metadata quota'), { code: 'ENOSPC' });

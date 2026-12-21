@@ -379,26 +379,6 @@ function withoutDirectoryIds(root) {
 async function sharedMeta(t, options, ids) {
   const memory = ids ? memoryRoot() : withoutDirectoryIds(memoryRoot());
   const meta = new MemoryMeta();
-  let armed = false;
-  const peer = new OpfsFs(memory, meta);
-  const before = async (paths) => {
-    if (!armed || !paths.includes('/w/a/d')) return;
-    armed = false;
-    await peer.rename('/w/a/d', '/w/b/d');
-    await peer.mkdir('/w/a/d');
-    await peer.chmod('/w/a/d', 0o755);
-  };
-  const update = meta.update.bind(meta);
-  const many = meta.updateMany?.bind(meta);
-  meta.update = async (path, change) => {
-    await before([path]);
-    return update(path, change);
-  };
-  if (many)
-    meta.updateMany = async (changes) => {
-      await before(changes.map((c) => c.path));
-      return many(changes);
-    };
   const kernel = await createNodeKernel({ root: memory, meta, ...options });
   t.after(() => kernel.terminate());
   await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
@@ -411,6 +391,18 @@ async function sharedMeta(t, options, ids) {
     { cwd: '/' }
   );
   assert.equal(made.status, 0, made.stderr);
+  const peer = new OpfsFs(memory, meta);
+  let armed = false;
+  const update = meta.update.bind(meta);
+  meta.update = async (path, change) => {
+    if (armed && path === '/w/a/d') {
+      armed = false;
+      await peer.rename('/w/a/d', '/w/b/d');
+      await peer.mkdir('/w/a/d');
+      await peer.chmod('/w/a/d', 0o755);
+    }
+    return update(path, change);
+  };
   const modes = async () =>
     Promise.all(['/w/b/d', '/w/a/d'].map(async (p) => (await peer.stat(p)).mode & 0o7777));
   return {
@@ -424,43 +416,59 @@ async function sharedMeta(t, options, ids) {
   };
 }
 
+const HALF_DONE = [
+  ['after both of its metadata writes', false],
+  ['between its two metadata writes', true],
+];
+
 for (const [route, options, skip] of ROUTES)
-  test(`WASIX, ${route}: fd_chmod on an open directory, on the memory root, while another frontend's rename has moved the directory but not yet its metadata, changes the directory, and the rename carries the new mode (#2726)`, {
-    ...TIMEOUT,
-    skip,
-  }, async (t) => {
-    const shared = await sharedMeta(t, options, true);
-    const move = shared.meta.move.bind(shared.meta);
-    const entered = Promise.withResolvers();
-    const release = Promise.withResolvers();
-    shared.meta.move = async (...args) => {
-      entered.resolve();
-      await release.promise;
-      return move(...args);
-    };
-    let renaming;
-    const r = await paused(
-      shared.kernel,
-      (more) =>
-        shared.kernel.run(
-          ['python3', '-c', [...PRELUDE, OPEN, 'wait()', 'print(ch(fd))'].join('\n')],
-          {
-            cwd: '/',
-            ...more,
-          }
-        ),
-      async () => {
-        renaming = shared.peer.rename('/w/a/d', '/w/b/d');
-        await entered.promise;
-      }
-    );
-    release.resolve();
-    await renaming;
-    assert.deepEqual(
-      [r, (await shared.peer.stat('/w/b/d')).mode & 0o7777],
-      [{ status: 0, stdout: 'ok\n', stderr: '' }, 0o701]
-    );
-  });
+  for (const [when, between] of HALF_DONE)
+    test(`WASIX, ${route}: fd_chmod on an open directory, on the memory root, while another frontend's rename has moved the directory but not yet its metadata, which it moves ${when}, changes the directory, and the rename carries the new mode (#2726)`, {
+      ...TIMEOUT,
+      skip,
+    }, async (t) => {
+      const shared = await sharedMeta(t, options, true);
+      const move = shared.meta.move.bind(shared.meta);
+      const update = shared.meta.update.bind(shared.meta);
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      let renaming;
+      let armed = false;
+      shared.meta.move = async (...args) => {
+        entered.resolve();
+        await release.promise;
+        return move(...args);
+      };
+      shared.meta.update = async (path, change) => {
+        await update(path, change);
+        if (!armed || !['/w/a/d', '/w/b/d'].includes(path)) return;
+        armed = false;
+        release.resolve();
+        await renaming;
+      };
+      const r = await paused(
+        shared.kernel,
+        (more) =>
+          shared.kernel.run(
+            ['python3', '-c', [...PRELUDE, OPEN, 'wait()', 'print(ch(fd))'].join('\n')],
+            {
+              cwd: '/',
+              ...more,
+            }
+          ),
+        async () => {
+          renaming = shared.peer.rename('/w/a/d', '/w/b/d');
+          await entered.promise;
+          armed = between;
+        }
+      );
+      release.resolve();
+      await renaming;
+      assert.deepEqual(
+        [r, (await shared.peer.stat('/w/b/d')).mode & 0o7777],
+        [{ status: 0, stdout: 'ok\n', stderr: '' }, 0o701]
+      );
+    });
 
 const PEER_ROWS = [
   ['the cwd preopen', true, 'fd = 3', '/w/a/d', 'ENOENT', [0o755, 0o755]],
