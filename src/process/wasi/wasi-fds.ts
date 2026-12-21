@@ -1288,7 +1288,7 @@ export class WasiFds {
   openDirectory(path: string, st: SyncFsBridgeStat, pathOnly = false): number {
     const real = st.plainDir ? path : physical(this.fs, path, true);
     const parent = directoryBasis(this.route, real);
-    const id = (!this.fs.owners || parent) && heldDirectoryPath(real) ? directoryId(st) : undefined;
+    const id = heldDirectoryPath(real) ? directoryId(st) : undefined;
     const e: Extract<WasiEntry, { type: 'dir' }> = {
       type: 'dir',
       path: real,

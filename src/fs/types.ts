@@ -116,6 +116,7 @@ export interface Peers {
 export type DirectoryMatch = (path: string, id: string) => boolean;
 export type RenameCheck = (view: KernelFs) => Promise<void>;
 export type LinkSource = Pick<FsStat, 'ino' | 'dev' | 'uid' | 'gid' | 'mode'>;
+export type DirectoryMode = (st: FsStat, path: string) => number;
 
 export interface KernelFs {
   resolvePath(base: string, path: string): string;
@@ -161,6 +162,7 @@ export interface KernelFs {
   ancestry?(path: string): Promise<Array<Perm | undefined>>;
   hasOwner?(path: string): Promise<boolean>;
   chmod(path: string, mode: number): Promise<void>;
+  chmodDirectory?(ref: object, mode: DirectoryMode): Promise<string | undefined>;
   append?(path: string, bytes: Uint8Array, options?: PwriteOptions): Promise<number>;
   utimes(path: string, atime: Date, mtime: Date): Promise<void>;
   lutimes?(path: string, atime: Date, mtime: Date): Promise<void>;

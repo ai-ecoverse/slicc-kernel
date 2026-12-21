@@ -283,6 +283,7 @@ export function withCommandDirs(
     ...(fs.append ? { append: fs.append.bind(fs) } : {}),
     ...(fs.hasOwner ? { hasOwner: fs.hasOwner.bind(fs) } : {}),
     chmod: (path, mode) => fs.chmod(path, mode),
+    ...(fs.chmodDirectory ? { chmodDirectory: fs.chmodDirectory.bind(fs) } : {}),
     utimes: (path, atime, mtime) => fs.utimes(path, atime, mtime),
     lutimes: (path, atime, mtime) => lutimesOf(fs, path, atime, mtime),
     ...(ranged

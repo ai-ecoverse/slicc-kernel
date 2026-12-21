@@ -46,6 +46,7 @@ import {
   type CheckedParent,
   type CopyOptions,
   type DirectoryMatch,
+  type DirectoryMode,
   directoryRef,
   type FsStat,
   fsError,
@@ -72,6 +73,11 @@ const S_IFLNK = 0o120000;
 const S_IFSOCK = 0o140000;
 const S_IFIFO = 0o010000;
 const PERM_MASK = 0o7777;
+const BOUND_ATTEMPTS = 8;
+
+type DirectoryIds = FileSystemDirectoryHandle & {
+  directoryIdAt?(path: string): string | undefined;
+};
 const S_ISGID = 0o2000;
 const READ_ATTEMPTS = 3;
 
@@ -568,6 +574,7 @@ export class OpfsFs implements KernelFs {
   private readonly appendPrefix: string;
   readonly rootName: string | undefined;
   private readonly renamePrefix: string;
+  readonly chmodDirectory?: (ref: object, mode: DirectoryMode) => Promise<string | undefined>;
 
   constructor(
     root: FileSystemDirectoryHandle,
@@ -576,6 +583,8 @@ export class OpfsFs implements KernelFs {
     options: { ranged?: boolean; locks?: LockManagerLike | null } = {}
   ) {
     this.root = root;
+    if (typeof (root as DirectoryIds).directoryIdAt === 'function')
+      this.chmodDirectory = this.chmodBound;
     this.privateRename = channel === undefined ? new PrivateRename() : undefined;
     this.meta = sidecar(meta);
     this.ranged = options.ranged === true;
@@ -4582,6 +4591,37 @@ export class OpfsFs implements KernelFs {
       mode: mode & PERM_MASK,
       ...(stamp ? dirCtime(entry, stamp) : { ctimeMs }),
     }));
+  }
+
+  private async chmodBound(ref: object, mode: DirectoryMode): Promise<string | undefined> {
+    const held = this.directoryRefs.get(ref);
+    const idAt = (this.root as DirectoryIds).directoryIdAt;
+    const id = held && (await cleanupId(held.handle));
+    if (!held || !idAt || id === undefined) return undefined;
+    for (let attempt = 0; attempt < BOUND_ATTEMPTS; attempt++) {
+      const where = await this.io(this.root.resolve(held.handle)).catch(() => null);
+      if (!where) throw fsError('ENOENT', held.path);
+      const at = normalizePath(`/${where.join('/')}`);
+      this.refuse(at);
+      const st = this.markStat(at, await this.described({ path: at, handle: held.handle }));
+      const want = mode(st, at) & PERM_MASK;
+      const here = () => idAt.call(this.root, at) === id;
+      if ((st.mode & PERM_MASK) === want) {
+        if (here()) return at;
+        continue;
+      }
+      const stamp = directoryStamp(Date.now());
+      let moved = false;
+      await this.meta.update(at, (entry) => {
+        if (!here()) {
+          moved = true;
+          return entry;
+        }
+        return { ...entry, path: at, mode: want, ...dirCtime(entry, stamp) };
+      });
+      if (!moved) return at;
+    }
+    throw fsError('EAGAIN', held.path);
   }
 
   async utimes(path: string, atime: Date, mtime: Date): Promise<void> {

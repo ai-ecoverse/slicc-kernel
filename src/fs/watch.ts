@@ -1,5 +1,6 @@
 import {
   type CopyOptions,
+  type DirectoryMode,
   type KernelFs,
   lutimesOf,
   type MkdirOptions,
@@ -302,6 +303,21 @@ export class FsWatchers {
     watcher.notify(paths.length > WATCH_BATCH_LIMIT ? { overflow: true } : { paths });
   }
 
+  private chmodDirectory(fs: KernelFs): Pick<KernelFs, 'chmodDirectory'> {
+    const run = fs.chmodDirectory?.bind(fs);
+    if (!run) return {};
+    return {
+      chmodDirectory: async (ref: object, mode: DirectoryMode) => {
+        const at = await run(ref, mode);
+        if (at !== undefined) {
+          this.report([at]);
+          this.emit('change', [at]);
+        }
+        return at;
+      },
+    };
+  }
+
   wrap(
     fs: KernelFs,
     retiring?: (
@@ -453,6 +469,7 @@ export class FsWatchers {
       ),
       symlink: reshaping(after(fs.symlink.bind(fs), (_target, path) => [path], 'rename')),
       chmod: after(fs.chmod.bind(fs), (path) => [path], 'change'),
+      ...this.chmodDirectory(fs),
       ...(fs.chown ? { chown: after(fs.chown.bind(fs), (path) => [path], 'change') } : {}),
       utimes: after(fs.utimes.bind(fs), (path) => [path], 'change'),
       lutimes: after(

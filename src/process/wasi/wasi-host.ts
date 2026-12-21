@@ -1,6 +1,6 @@
 import { sticky, W_OK } from '../../fs/access.ts';
 import { detachedLinks } from '../../fs/detached-inode.ts';
-import { inDevTree } from '../../fs/dev-removal.ts';
+import { heldDirectoryPath, inDevTree } from '../../fs/dev-removal.ts';
 import { longParent } from '../../fs/limits.ts';
 import { physicalLeaf, physicalPath } from '../../fs/physical-path.ts';
 import { parentOf } from '../../fs/walk.ts';
@@ -1231,11 +1231,15 @@ export class WasiHost {
       this.fds.promote(ref.fd, true);
       ref = this.ref(ref.fd);
     }
-    if (this.kernelMetaFd(ref)) {
+    if (this.kernelMetaFd(ref) || this.kernelDirectory(ref)) {
       if (!this.o.kernel.sys.fdChmod) throw new WasiError('ENOSYS');
       return void this.o.kernel.sys.fdChmod(ref.fd, mode & 0o7777, viaAlias);
     }
     this.o.fs.chmod(this.refPath(ref), mode & 0o7777);
+  }
+
+  private kernelDirectory(ref: FdRef): boolean {
+    return ref.entry.type === 'dir' && heldDirectoryPath(ref.entry.path);
   }
 
   private pathChown(path: string, uid: number, gid: number, follow: boolean): void {

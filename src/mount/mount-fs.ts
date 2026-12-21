@@ -6,6 +6,7 @@ import {
   type CheckedParent,
   type CopyOptions,
   type DirectoryMatch,
+  type DirectoryMode,
   directoryRef,
   type FsStat,
   inodeOf,
@@ -1118,10 +1119,13 @@ class MountFs implements KernelFs {
   private readonly base: KernelFs;
   private readonly rejectLinks: boolean;
 
+  readonly chmodDirectory?: (ref: object, mode: DirectoryMode) => Promise<string | undefined>;
+
   constructor(table: MountTable, base: KernelFs, rejectLinks = false) {
     this.table = table;
     this.base = base;
     this.rejectLinks = rejectLinks;
+    if (base.chmodDirectory) this.chmodDirectory = base.chmodDirectory.bind(base);
   }
 
   static {

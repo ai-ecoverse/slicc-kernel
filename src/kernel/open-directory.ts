@@ -1,6 +1,6 @@
 import { type Guard, heldChmodMode, heldRetimable } from '../fs/dac.ts';
 import { mayChown } from '../fs/owners.ts';
-import { type FsStat, fsError } from '../fs/types.ts';
+import { directoryRef, type FsStat, fsError } from '../fs/types.ts';
 import type { Cred } from './cred.ts';
 import { DIRECTORY_RETRIES, type HeldDirectory } from './held-cwd.ts';
 import type { WasmSyscall } from './process.ts';
@@ -19,6 +19,7 @@ export interface DirectoryLocation {
 export class OpenDirectory implements HeldDirectory {
   readonly meta: DirectoryLocation;
   readonly id: string;
+  readonly ref: object | undefined;
   private saved: FsStat | undefined;
   private readonly lookup: (path: string) => Promise<FsStat>;
 
@@ -29,6 +30,7 @@ export class OpenDirectory implements HeldDirectory {
   ) {
     this.meta = meta;
     this.id = typeof st === 'string' ? st : `${st.dev ?? 0}:${st.ino}`;
+    this.ref = typeof st === 'string' ? undefined : (st[directoryRef] ?? undefined);
     if (typeof st !== 'string') this.saved = { ...st };
     this.lookup = lookup;
   }
