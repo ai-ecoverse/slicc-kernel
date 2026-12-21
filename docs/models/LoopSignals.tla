@@ -1,8 +1,11 @@
 ---- MODULE LoopSignals ----
-(* A caught signal reaches a WASIX thread that spins in a loop making no WASI calls (#2730).
+(* A caught signal reaches a WASIX thread that spins in a loop making no WASI calls (#2730), and
+   a disposition reaches the kernel before sigaction returns (#2742).
 
-   The program installs a handler (Install: slicc.sigaction_set, which reports nothing to the
-   kernel), may make one WASI call before its loop (Call: the delivering import wrapper, which
+   The program installs a handler (Install: slicc.sigaction_set records it; with FixReturn,
+   Return is the same call reporting it through SignalGate.reportDispositions before it returns,
+   as the Emscripten hooks do, Module.sliccKernel.sigaction with glue and env.slicc_sigaction_js
+   run by the kernel), may make one WASI call before its loop (Call: the delivering import wrapper, which
    reports dispositions through SignalGate.report and delivers what is pending), blocks and
    unblocks the signal once (Block, Unblock: WasiSigmask.set, which delivers on unblock), and
    then loops for ever. An Asyncify rewind calls no import but the one it resumes, so the mask
@@ -19,6 +22,7 @@
    host the bit reaches the program as a message (inflight) that is applied when the program
    breathes or makes a WASI call; in the sync host the program reads the shared header at once.
 
+   InstalledNotDefault: once sigaction has returned, a raise never takes the default action.
    NotLost: a signal the kernel accepted is pending, in flight or was handled once; coalesced
    raises count once. NeverWhileBlocked: no handler runs while the signal is blocked.
    NoRewindDelivery: no handler runs during an Asyncify rewind. CaughtNotDefault: once the
@@ -30,7 +34,9 @@
    Configurations: LoopSignals (sync host) and LoopSignalsAsync (JSPI host) hold. Broken:
    BrokenChecks is a module without loop checks, today's behaviour, and Delivered fails;
    BrokenBreathe drops the macrotask in the JSPI host; BrokenMask delivers regardless of the
-   mask; BrokenIdle polls during a rewind; BrokenReport leaves dispositions unreported.
+   mask; BrokenIdle polls during a rewind; BrokenReport leaves dispositions unreported at a
+   loop check, for a sigaction that doesn't report (FixReturn FALSE, today's Emscripten
+   program without the hook); BrokenReturn returns from sigaction before reporting.
 
    Bounds: one thread, one signal, two raises, one WASI call before the loop, one block and
    unblock, one rewind, a check every two iterations. Threads, timers and the kernel's choice
@@ -48,10 +54,14 @@
      src/process/wasi/loop-checks.ts Code.open 0e208e26
      src/process/wasi/loop-checks.ts Code.close ccb9d3d6
      src/kernel/host.ts killThread 18d88cc3
+     src/process/process-signals.ts SignalGate.reportDispositions 9c03138b
+     src/process/wasi/wasi-host.ts WasiHost.sliccImports 09d1ea12
+     src/process/emscripten/proc.ts procImports 69153362
+     src/process/process-children.ts createProcessKernel 2bcae27d
 *)
 EXTENDS Naturals
 
-CONSTANTS Async, Checks, FixBreathe, FixMask, FixIdle, FixReport
+CONSTANTS Async, Checks, FixBreathe, FixMask, FixIdle, FixReport, FixReturn
 
 N == 2
 MaxRaises == 2
@@ -95,10 +105,16 @@ Deliver(seen, masked) ==
          /\ UNCHANGED <<handled, wrong>>
 
 Install == /\ pc = "start"
-           /\ pc' = "call"
+           /\ pc' = IF FixReturn THEN "installing" ELSE "call"
            /\ disp' = "handler"
            /\ UNCHANGED <<reported, blocked, pending, inflight, iter, due, phase, accepted,
                           handled, raises, killed, calls, blocks, rewinds, polled, wrong>>
+
+Return == /\ pc = "installing" /\ ~killed
+          /\ pc' = "call"
+          /\ reported' = disp
+          /\ UNCHANGED <<disp, blocked, pending, inflight, iter, due, phase, accepted, handled,
+                         raises, killed, calls, blocks, rewinds, polled, wrong>>
 
 Call == /\ pc = "call" /\ ~killed
         /\ pc' = "loop"
@@ -175,14 +191,14 @@ Raise == /\ Running /\ raises < MaxRaises
          /\ UNCHANGED <<pc, disp, reported, blocked, iter, due, phase, handled, calls, blocks,
                         rewinds, polled, wrong>>
 
-Program == Install \/ Call \/ Skip \/ Iterate \/ Poll \/ Unblock \/ Rewound
+Program == Install \/ Return \/ Call \/ Skip \/ Iterate \/ Poll \/ Unblock \/ Rewound
 
 Next == Program \/ Block \/ Rewind \/ Raise
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Install) /\ WF_vars(Call \/ Skip) /\ WF_vars(Iterate)
-        /\ WF_vars(Poll) /\ WF_vars(Unblock) /\ WF_vars(Rewound)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Install) /\ WF_vars(Return) /\ WF_vars(Call \/ Skip)
+        /\ WF_vars(Iterate) /\ WF_vars(Poll) /\ WF_vars(Unblock) /\ WF_vars(Rewound)
 
-TypeOK == /\ pc \in {"start", "call", "loop"}
+TypeOK == /\ pc \in {"start", "installing", "call", "loop"}
           /\ disp \in {"default", "handler"}
           /\ reported \in {"default", "handler"}
           /\ blocked \in BOOLEAN
@@ -203,6 +219,8 @@ NeverWhileBlocked == "blocked" \notin wrong
 NoRewindDelivery == "rewind" \notin wrong
 
 CaughtNotDefault == killed => ~polled
+
+InstalledNotDefault == killed => pc \in {"start", "installing"}
 
 Delivered == (pending \/ inflight) ~> (killed \/ (~pending /\ ~inflight))
 ====

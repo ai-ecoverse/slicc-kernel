@@ -1,0 +1,26 @@
+{
+  "name": "sigwindow",
+  "private": true,
+  "slicc": {
+    "commands": {
+      "sigwindow-em": {
+        "abi": "emscripten",
+        "glue": "bin/sigwindow-em",
+        "wasm": "bin/sigwindow-em.wasm"
+      },
+      "sigwindow-plain": {
+        "abi": "emscripten",
+        "glue": "bin/sigwindow-plain",
+        "wasm": "bin/sigwindow-plain.wasm"
+      },
+      "sigwindow": {
+        "abi": "wasi",
+        "wasm": "bin/sigwindow.wasm"
+      },
+      "sigwindow-js": {
+        "abi": "js",
+        "module": "sigwindow.mjs"
+      }
+    }
+  }
+}

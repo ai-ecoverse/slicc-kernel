@@ -133,6 +133,10 @@ export class SignalGate {
     this.raw.call(req, Number.POSITIVE_INFINITY, 'sig-mask');
   }
 
+  reportDispositions(): void {
+    this.report();
+  }
+
   quiet<T>(fn: () => T): T {
     this.quieted++;
     try {
