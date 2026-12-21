@@ -461,3 +461,70 @@ for (const users of ['enforce', 'off']) {
     );
   });
 }
+
+const SPIN_MS = (ms) =>
+  `t=\${EPOCHREALTIME/./}; while (( \${EPOCHREALTIME/./} - t < ${ms * 1000} )); do :; done`;
+
+test("the CPU time a process spent carries across exec into the new image, which ends by SIGXCPU at the chain's total, through one and two execs from bash and WASIX (#2737)", {
+  timeout: 300_000,
+}, async (t) => {
+  const kernel = await boot(t, {}, ['wasm-bash', 'wasm-coreutils']);
+  for (const [what, script] of [
+    ['bash, then an exec', `${SPIN_MS(1500)}; exec rlimit-em spin`],
+    ['bash, then two execs', `${SPIN_MS(700)}; exec rlimit-wasix spinfor 700 exec rlimit-em spin`],
+  ]) {
+    const got = await kernel.run(
+      ['rlimit-js', 'set', '0', '2', 'inf', 'run', 'bash', '-c', script],
+      {
+        cwd: '/tmp',
+      }
+    );
+    const [, took] = /^set ok\nrun 152 24 (\d+)\n$/.exec(got.stdout) ?? [];
+    assert.ok(took, `${what}: ${got.stdout}${got.stderr}`);
+    assert.ok(Number(took) >= 1800 && Number(took) < 3000, `${what}: SIGXCPU after ${took} ms`);
+  }
+  const started = Date.now();
+  const wasix = await kernel.run(
+    ['rlimit-wasix', 'set', '0', '2', 'inf', 'spinfor', '1500', 'exec', 'rlimit-em', 'spin'],
+    { cwd: '/tmp' }
+  );
+  const took = Date.now() - started;
+  assert.deepEqual(wasix, { status: 152, signal: 'SIGXCPU', stdout: 'set ok\n', stderr: '' });
+  assert.ok(took >= 1800 && took < 3000, `WASIX, then an exec: SIGXCPU after ${took} ms`);
+});
+
+test('each SIGXCPU raises the soft RLIMIT_CPU by a second, as on Linux, so a process that ignores it sees the raised limit and its children get it (#2737)', {
+  timeout: 300_000,
+}, async (t) => {
+  const kernel = await boot(t, {}, ['wasm-bash', 'wasm-coreutils']);
+  const script = `trap '' XCPU; echo ignoring; ${SPIN_MS(1500)}; rlimit-wasi get 0`;
+  const got = await kernel.run(['rlimit-js', 'set', '0', '1', '5', 'run', 'bash', '-c', script], {
+    cwd: '/tmp',
+  });
+  assert.equal(got.stderr, '');
+  assert.match(got.stdout, /^set ok\nignoring\nget 2 5\nrun 0 0 \d+\n$/);
+});
+
+test("a child forked after an exec starts its CPU time at zero, as on Linux, while the exec'd image keeps the time its chain spent (#2737)", {
+  timeout: 120_000,
+}, async (t) => {
+  const kernel = await boot(t);
+  const argv = [
+    'set',
+    '0',
+    '2',
+    '2',
+    'spinfor',
+    '1400',
+    'exec',
+    'rlimit-wasix',
+    'fork',
+    'spinfor',
+    '1000',
+  ];
+  assert.deepEqual(await kernel.run(['rlimit-wasix', ...argv], { cwd: '/tmp' }), {
+    status: 0,
+    stdout: 'set ok\nfork 0\n',
+    stderr: '',
+  });
+});

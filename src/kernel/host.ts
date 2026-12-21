@@ -126,6 +126,7 @@ export interface SpawnWasmOptions {
   blocked?: BlockedMask;
   umask?: number;
   limits?: Rlimits | undefined;
+  cpuSpent?: number | undefined;
   prlimitTarget?: WasmProcessOptions['prlimitTarget'];
   cred?: Cred;
   dumpable?: boolean;
@@ -961,7 +962,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   };
   const kill = (code = 137): void =>
     finish(code, code > 128 && code < 160 ? code - 128 : undefined);
-  cpu = cpuLimit(clocks, process, signal);
+  cpu = cpuLimit(clocks, process, signal, opts.cpuSpent);
   return {
     pid: opts.pid,
     exited,
@@ -995,13 +996,15 @@ function publishNofile(
 function cpuLimit(
   clocks: ProcessClocks,
   process: WasmProcess,
-  signal: (sig: number) => void
+  signal: (sig: number) => void,
+  spent: number | undefined
 ): CpuLimit {
   return new CpuLimit({
     times: () => clocks.times(),
     running: () => clocks.running(),
     limits: process.limits,
     signal: (sig) => signal(sig),
+    spent,
   });
 }
 
