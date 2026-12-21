@@ -84,10 +84,7 @@ static void spin_for(double seconds, long rate) {
   for (long chunks = (long)(seconds * rate); chunks > 0; chunks--) burn(CHUNK);
 }
 
-int main(int argc, char **argv) {
-  setvbuf(stdout, NULL, _IONBF, 0);
-  const char *mode = argc > 1 ? argv[1] : "ignore";
-  long rate = per_second();
+static void probe(const char *mode, long rate) {
   if (!strcmp(mode, "default")) {
     set(SIGTERM, SIG_IGN);
     printf("ignoring\n");
@@ -97,6 +94,47 @@ int main(int argc, char **argv) {
     set(SIGTERM, !strcmp(mode, "catch") ? on_signal : SIG_IGN);
   }
   spin_for(1.5, rate);
+}
+
+#ifndef __EMSCRIPTEN__
+#include <pthread.h>
+
+static const char *thread_mode;
+static long thread_rate;
+static int finished;
+
+static void *on_thread(void *arg) {
+  (void)arg;
+  probe(thread_mode, thread_rate);
+  __atomic_store_n(&finished, 1, __ATOMIC_SEQ_CST);
+  return NULL;
+}
+
+static int threaded(const char *mode, long rate, int spin) {
+  pthread_t thread;
+  thread_mode = mode;
+  thread_rate = rate;
+  if (pthread_create(&thread, NULL, on_thread, NULL)) return 1;
+  while (spin && !__atomic_load_n(&finished, __ATOMIC_SEQ_CST)) burn(CHUNK);
+  pthread_join(thread, NULL);
+  return 0;
+}
+#endif
+
+static int run(const char *mode, long rate) {
+#ifndef __EMSCRIPTEN__
+  if (!strncmp(mode, "thread-", 7)) return threaded(mode + 7, rate, 0);
+  if (!strncmp(mode, "spin-", 5)) return threaded(mode + 5, rate, 1);
+#endif
+  probe(mode, rate);
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IONBF, 0);
+  const char *mode = argc > 1 ? argv[1] : "ignore";
+  long rate = per_second();
+  if (run(mode, rate)) return 1;
   printf("after\n");
   printf("caught %d\n", (int)got);
   return 0;

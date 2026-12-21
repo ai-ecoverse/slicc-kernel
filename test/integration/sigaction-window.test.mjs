@@ -18,12 +18,20 @@ const BOUND_MS = 20_000;
 const decoder = new TextDecoder();
 
 const RUNTIMES = [
-  ['Emscripten with its glue', 'sigwindow-em', { emscripten: 'glue' }],
-  ['Emscripten run by the kernel', 'sigwindow-em', { emscripten: 'kernel' }],
-  ['Emscripten on the async host', 'sigwindow-em', { emscripten: 'kernel', blocking: 'async' }],
-  ['WASIX', 'sigwindow', {}],
-  ['WASIX on the async host', 'sigwindow', { blocking: 'async' }],
-  ['JS', 'sigwindow-js', {}],
+  ['Emscripten with its glue', 'sigwindow-em', { emscripten: 'glue' }, ''],
+  ['Emscripten run by the kernel', 'sigwindow-em', { emscripten: 'kernel' }, ''],
+  ['Emscripten on the async host', 'sigwindow-em', { emscripten: 'kernel', blocking: 'async' }, ''],
+  ['WASIX', 'sigwindow', {}, ''],
+  ['WASIX on the async host', 'sigwindow', { blocking: 'async' }, ''],
+  ['WASIX, sigaction on a pthread', 'sigwindow', {}, 'thread-'],
+  ['WASIX, sigaction on a pthread while the main thread spins', 'sigwindow', {}, 'spin-'],
+  [
+    'WASIX on the async host, sigaction on a pthread',
+    'sigwindow',
+    { blocking: 'async' },
+    'thread-',
+  ],
+  ['JS', 'sigwindow-js', {}, ''],
 ];
 
 async function booted(t, options) {
@@ -65,37 +73,39 @@ async function window(kernel, argv, after) {
   return { ended: ended ?? `still running after ${BOUND_MS} ms`, out: shown() };
 }
 
-for (const [runtime, command, options] of RUNTIMES) {
+for (const [runtime, command, options, on] of RUNTIMES) {
   const skip = options.blocking === 'async' && !jspi;
+  const whose = on ? "the thread's" : "the program's";
+  const issue = on ? '#2747' : '#2742';
 
-  test(`${runtime}: a SIGTERM sent after sigaction ignores it, before the program's next kernel call, is ignored (#2742)`, {
+  test(`${runtime}: a SIGTERM sent after sigaction ignores it, before ${whose} next kernel call, is ignored (${issue})`, {
     skip,
     timeout: 120_000,
   }, async (t) => {
     const kernel = await booted(t, options);
-    assert.deepEqual(await window(kernel, [command, 'ignore'], 'before'), {
+    assert.deepEqual(await window(kernel, [command, `${on}ignore`], 'before'), {
       ended: { status: 0 },
       out: 'before\nafter\ncaught 0\n',
     });
   });
 
-  test(`${runtime}: a SIGTERM sent after sigaction installs a handler, before the program's next kernel call, runs the handler (#2742)`, {
+  test(`${runtime}: a SIGTERM sent after sigaction installs a handler, before ${whose} next kernel call, runs the handler (${issue})`, {
     skip,
     timeout: 120_000,
   }, async (t) => {
     const kernel = await booted(t, options);
-    assert.deepEqual(await window(kernel, [command, 'catch'], 'before'), {
+    assert.deepEqual(await window(kernel, [command, `${on}catch`], 'before'), {
       ended: { status: 0 },
       out: 'before\nafter\ncaught 15\n',
     });
   });
 
-  test(`${runtime}: a SIGTERM sent after sigaction restores SIG_DFL, before the program's next kernel call, ends the program (#2742)`, {
+  test(`${runtime}: a SIGTERM sent after sigaction restores SIG_DFL, before ${whose} next kernel call, ends the program (${issue})`, {
     skip,
     timeout: 120_000,
   }, async (t) => {
     const kernel = await booted(t, options);
-    assert.deepEqual(await window(kernel, [command, 'default'], 'ignoring'), {
+    assert.deepEqual(await window(kernel, [command, `${on}default`], 'ignoring'), {
       ended: { status: 143, signal: 'SIGTERM' },
       out: 'ignoring\n',
     });
