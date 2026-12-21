@@ -59,9 +59,9 @@
    across it. A tab that closes ends the turns, so closing the tab is left out.
 
    Code (compared with this model; `npm run models -- --stamp HeldEnd` after comparing again):
-     src/fs/opfs.ts OpfsFs.append e3158696
+     src/fs/opfs.ts OpfsFs.append 3bd904fa
      src/fs/opfs.ts OpfsFs.ending e1d4737e
-     src/fs/opfs.ts OpfsFs.pwrite 0c8deced
+     src/fs/opfs.ts OpfsFs.pwrite 28144294
      src/fs/opfs.ts OpfsFs.writeAt bd103769
      src/fs/opfs.ts OpfsFs.wrote 941a2a44
      src/fs/opfs.ts OpfsFs.forget b574f265
@@ -80,11 +80,11 @@
      src/fs/remote.ts RemoteWatch.heldBy cd79cf75
      src/kernel/vfs-file.ts VfsNode.size 94440089
      src/kernel/vfs-file.ts VfsNode.peerHeld ab744ada
-     src/kernel/vfs-file.ts VfsNode.exact 9c740e04
-     src/kernel/vfs-file.ts VfsNode.pwrite dd63e313
+     src/kernel/vfs-file.ts VfsNode.exact 669247aa
+     src/kernel/vfs-file.ts VfsNode.pwrite b1918ae9
      src/kernel/vfs-file.ts VfsNode.landed 75ff6f9a
      src/kernel/vfs-file.ts VfsNode.markDirty 5a6958d0
-     src/kernel/vfs-file.ts VfsNode.flush cb67e93d
+     src/kernel/vfs-file.ts VfsNode.flush 7123c152
      src/process/wasi/wasi-files.ts FileBuffer.crowded 4cb7c8fc
      src/process/wasi/wasi-files.ts FileBuffer.exact 9f71ab31
      src/process/wasi/wasi-files.ts FileBuffer.size c16d0dc8

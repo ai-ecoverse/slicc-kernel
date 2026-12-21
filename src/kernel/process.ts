@@ -2184,8 +2184,9 @@ export class WasmProcess {
     fs: KernelFs | VfsFileFs,
     path: string
   ): Promise<object | undefined> {
-    if (req.handle !== undefined || req.flags & O_PATH || !fs.bindsFiles) return undefined;
-    const st = await fs.stat?.(path).catch(() => undefined);
+    if (req.handle !== undefined || !fs.bindsFiles) return undefined;
+    const look = unfollowed(req) ? fs.lstat : fs.stat;
+    const st = (await look?.call(fs, path).catch(() => undefined)) as FsStat | undefined;
     return st && !st.isDirectory ? st[fileRef] : undefined;
   }
 

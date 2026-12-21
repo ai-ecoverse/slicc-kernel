@@ -1204,11 +1204,16 @@ async function holdingObject(
   const at = fs.resolvePath('/', path);
   const held = await heldAt(fs, nodes, at);
   if (!held) return undefined;
-  if (options?.bound !== undefined) return held.bound === options.bound ? held : undefined;
-  if (held.bound === undefined || !fs.bindsFiles) return held;
-  const now = st ?? (await fs.stat(path).catch(() => undefined));
-  if (now?.[fileRef] === held.bound) return held;
-  nodes.unname(at, held);
+  const wanted = options?.bound ?? held.bound;
+  if (wanted === undefined || !fs.bindsFiles) return held;
+  if (options?.bound !== undefined && held.bound !== undefined)
+    return held.bound === options.bound ? held : undefined;
+  const now = options?.bound === undefined && st ? st : await fs.stat(path).catch(() => undefined);
+  if (now?.[fileRef] === wanted) {
+    held.bound ??= wanted;
+    return held;
+  }
+  if (held.bound !== undefined) nodes.unname(at, held);
   return undefined;
 }
 

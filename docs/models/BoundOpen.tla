@@ -56,7 +56,7 @@
      src/realm/sync-fs-dispatch.ts keptOr 3ab2af4f
      src/kernel/vfs-file.ts VfsNodes.open 3e4d6dd7
      src/kernel/vfs-file.ts VfsNodes.claimed b582cc89
-     src/kernel/vfs-file.ts holdingObject 802e1516
+     src/kernel/vfs-file.ts holdingObject 6abf22a1
 *)
 EXTENDS Naturals, FiniteSets
 

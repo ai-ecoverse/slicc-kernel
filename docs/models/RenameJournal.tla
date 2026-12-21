@@ -137,7 +137,7 @@
      src/fs/opfs.ts OpfsFs.removeReserved b4ba061e
      src/fs/opfs.ts OpfsFs.cleanSource 75821368
      src/fs/opfs.ts OpfsFs.duplicate fa37f0d9
-     src/fs/opfs.ts OpfsFs.copyBytes 2f96529c
+     src/fs/opfs.ts OpfsFs.copyBytes 4a7c450e
      src/fs/opfs.ts OpfsFs.deferReplay bae127d0
      src/fs/opfs.ts OpfsFs.nudgeReplay 721d1f0e
      src/fs/opfs.ts OpfsFs.retrySource 199dc525
