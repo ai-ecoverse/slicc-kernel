@@ -22,7 +22,7 @@ if ! command -v wasixcc >/dev/null; then
 fi
 export WASIXCC_SYSROOT_PREFIX="${WASIX_SYSROOT_42:?the unpacked @ai-ecoverse/wasix-sysroot 2025.9.30-42 package}"
 export WASIXCC_WASM_EXCEPTIONS=legacy
-wasixcc -O2 "$here/sigwindow.c" -o "$work/sigwindow.wasm"
+wasixcc -O2 -pthread "$here/sigwindow.c" -o "$work/sigwindow.wasm"
 wasm-opt -O2 --strip-debug --strip-producers --enable-threads --enable-bulk-memory --enable-mutable-globals \
   --enable-sign-ext --enable-nontrapping-float-to-int --enable-exception-handling \
   "$work/sigwindow.wasm" -o "$here/bin/sigwindow.wasm"

@@ -48,7 +48,7 @@
      src/process/wasi/wasi-runtime.ts loopCheck 256e2996
      src/async/jspi.ts breathe 24573fcb
      src/process/process-signals.ts SignalGate.interrupt b7dc6f65
-     src/process/process-signals.ts SignalGate.report 280b0e34
+     src/process/process-signals.ts SignalGate.report bf0c2ede
      src/process/process-signals.ts SignalGate.deliver 7a835c59
      src/process/wasi/wasi-sigmask.ts WasiSigmask.set 3b512761
      src/process/wasi/loop-checks.ts Code.open 0e208e26

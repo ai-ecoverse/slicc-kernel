@@ -1,6 +1,7 @@
 import { defaultAction, SIG, sigbit } from '../../kernel/signals.ts';
 import type { SignalHooks, SignalMasks } from '../process-signals.ts';
 import { E } from './wasi-abi.ts';
+import { DISPOSITION_WORDS, DISPOSITIONS } from './wasi-files.ts';
 import { WasiExit } from './wasi-host.ts';
 import { reentered } from './wasm-reentry.ts';
 
@@ -20,6 +21,15 @@ const SA_NOCLDWAIT = 2;
 const DISPOSITION_IGNORE = 1;
 const DISPOSITION_HANDLER = 2;
 
+const LOCK = 0;
+const VERSION = 1;
+const HANDLERS = 2;
+const IGNORING = 3;
+const RESTARTING = 4;
+const NODEFER = 5;
+const DEFAULTS = 6;
+const NOCLDWAIT = 7;
+
 export interface WasiSignalState {
   callback?: string;
   hooked?: true;
@@ -31,6 +41,10 @@ export interface WasiSignalState {
 }
 
 const withBit = (mask: number, bit: number, on: boolean): number => (on ? mask | bit : mask & ~bit);
+
+const put = (words: Int32Array, at: number, bit: number, on: boolean): void => {
+  Atomics.store(words, at, withBit(Atomics.load(words, at), bit, on));
+};
 
 const WASIX_LIBC_DEFAULT_LINE = /^Program recieved (?:stop|termination|fatal) signal: [^\n]+\n$/;
 
@@ -48,13 +62,9 @@ export class WasiSignals implements SignalHooks {
 
   private hooked = false;
 
-  private handlers = 0;
+  private words: Int32Array = new Int32Array(DISPOSITION_WORDS);
 
-  private ignoring = 0;
-
-  private restarting = 0;
-
-  private nodefer = 0;
+  private seen = 0;
 
   private running = 0;
 
@@ -65,10 +75,6 @@ export class WasiSignals implements SignalHooks {
   unblocking(bits: number): void {
     this.lifted |= bits & this.running;
   }
-
-  private defaults = 0;
-
-  private nocldwait = false;
 
   private readonly fallBack: (sig: number) => void;
   private readonly onKilled: ((code: number) => void) | undefined;
@@ -85,8 +91,14 @@ export class WasiSignals implements SignalHooks {
     this.exports = exports;
   }
 
+  share(ids: Int32Array): void {
+    this.words = ids.subarray(DISPOSITIONS, DISPOSITIONS + DISPOSITION_WORDS);
+  }
+
   register(name: string): void {
-    if (typeof this.exports?.[name] === 'function') this.callback = name;
+    if (this.callback === name || typeof this.exports?.[name] !== 'function') return;
+    this.callback = name;
+    this.locked((words) => Atomics.add(words, VERSION, 1));
   }
 
   useHook(): void {
@@ -96,45 +108,61 @@ export class WasiSignals implements SignalHooks {
   disposition(sig: number, disposition: number, flags: number): number {
     if (sig < 1 || sig > 31 || (DELIVERED_MASK & sigbit(sig)) === 0) return E.INVAL;
     const bit = sigbit(sig);
-    this.handlers = withBit(this.handlers, bit, disposition === DISPOSITION_HANDLER);
-    this.ignoring = withBit(this.ignoring, bit, disposition === DISPOSITION_IGNORE);
-    this.restarting = withBit(this.restarting, bit, (flags & SA_RESTART) !== 0);
-    this.nodefer = withBit(this.nodefer, bit, (flags & SA_NODEFER) !== 0);
-    this.defaults = withBit(this.defaults, bit, disposition === 0);
-    if (sig === SIG.CHLD) this.nocldwait = (flags & SA_NOCLDWAIT) !== 0;
+    this.locked((words) => {
+      put(words, HANDLERS, bit, disposition === DISPOSITION_HANDLER);
+      put(words, IGNORING, bit, disposition === DISPOSITION_IGNORE);
+      put(words, RESTARTING, bit, (flags & SA_RESTART) !== 0);
+      put(words, NODEFER, bit, (flags & SA_NODEFER) !== 0);
+      put(words, DEFAULTS, bit, disposition === 0);
+      if (sig === SIG.CHLD) Atomics.store(words, NOCLDWAIT, (flags & SA_NOCLDWAIT) !== 0 ? 1 : 0);
+      Atomics.add(words, VERSION, 1);
+    });
     return E.SUCCESS;
   }
 
   snapshot(): WasiSignalState {
-    return {
+    return this.locked((words) => ({
       ...(this.callback ? { callback: this.callback } : {}),
       ...(this.hooked ? { hooked: true as const } : {}),
-      handlers: this.handlers,
-      ignoring: this.ignoring,
-      restarting: this.restarting,
+      handlers: Atomics.load(words, HANDLERS),
+      ignoring: Atomics.load(words, IGNORING),
+      restarting: Atomics.load(words, RESTARTING),
       uncaught: this.uncaught,
-      ...(this.nocldwait ? { nocldwait: true as const } : {}),
-    };
+      ...(Atomics.load(words, NOCLDWAIT) ? { nocldwait: true as const } : {}),
+    }));
   }
 
   restore(state: WasiSignalState): void {
     if (state.callback) this.register(state.callback);
     if (state.hooked) this.hooked = true;
-    this.handlers = state.handlers;
-    this.ignoring = state.ignoring;
-    this.restarting = state.restarting;
     this.uncaught = state.uncaught;
-    this.nocldwait = state.nocldwait === true;
+    this.locked((words) => {
+      Atomics.store(words, HANDLERS, state.handlers);
+      Atomics.store(words, IGNORING, state.ignoring);
+      Atomics.store(words, RESTARTING, state.restarting);
+      Atomics.store(words, NOCLDWAIT, state.nocldwait ? 1 : 0);
+      Atomics.add(words, VERSION, 1);
+    });
+  }
+
+  hookedMasks(): SignalMasks | null {
+    if (!this.hooked || Atomics.load(this.words, VERSION) === this.seen) return null;
+    return this.locked((words) => {
+      this.seen = Atomics.load(words, VERSION);
+      const nocldwait = Atomics.load(words, NOCLDWAIT) ? { nocldwait: true } : {};
+      return {
+        caught: this.handler() ? Atomics.load(words, HANDLERS) : 0,
+        ignored: Atomics.load(words, IGNORING),
+        restart: Atomics.load(words, RESTARTING),
+        defaults: Atomics.exchange(words, DEFAULTS, 0),
+        ...nocldwait,
+        seq: this.seen,
+      };
+    });
   }
 
   masks(): SignalMasks | null {
-    if (this.hooked) {
-      const caught = this.handler() ? this.handlers : 0;
-      const defaults = this.defaults;
-      this.defaults = 0;
-      const nocldwait = this.nocldwait ? { nocldwait: true } : {};
-      return { caught, ignored: this.ignoring, restart: this.restarting, defaults, ...nocldwait };
-    }
+    if (this.hooked) return this.hookedMasks();
     if (!this.handler()) return null;
     return { caught: DELIVERED_MASK & ~this.uncaught & ~KERNEL_DEFAULTS, ignored: 0, restart: 0 };
   }
@@ -142,12 +170,13 @@ export class WasiSignals implements SignalHooks {
   raise(sig: number): void {
     const handler = this.handler();
     if (!handler && !this.hooked) return;
-    if (!handler || (this.hooked && (this.handlers & sigbit(sig)) === 0)) {
-      if ((this.ignoring & sigbit(sig)) === 0) this.defaultAction(sig);
+    if (!handler || (this.hooked && (Atomics.load(this.words, HANDLERS) & sigbit(sig)) === 0)) {
+      if ((Atomics.load(this.words, IGNORING) & sigbit(sig)) === 0) this.defaultAction(sig);
       return;
     }
     const bit = sigbit(sig);
-    if ((this.running & bit) !== 0 && ((this.nodefer | this.lifted) & bit) === 0) {
+    const nodefer = Atomics.load(this.words, NODEFER);
+    if ((this.running & bit) !== 0 && ((nodefer | this.lifted) & bit) === 0) {
       this.deferred |= bit;
       return;
     }
@@ -204,6 +233,18 @@ export class WasiSignals implements SignalHooks {
     this.uncaught |= sigbit(sig);
     this.fallBack(sig);
     if (defaultAction(sig) !== 'terminate') this.uncaught &= ~sigbit(sig);
+  }
+
+  private locked<T>(fn: (words: Int32Array) => T): T {
+    const words = this.words;
+    for (;;) {
+      if (Atomics.compareExchange(words, LOCK, 0, 1) === 0) break;
+    }
+    try {
+      return fn(words);
+    } finally {
+      Atomics.store(words, LOCK, 0);
+    }
   }
 
   private handler(): ((sig: number) => void) | undefined {
