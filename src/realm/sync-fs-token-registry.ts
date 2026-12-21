@@ -24,9 +24,11 @@ export interface SyncFsTokenEntry {
     ino?: number,
     fid?: string,
     access?: number,
-    mounted?: MountedFileExtent
+    mounted?: MountedFileExtent,
+    ref?: object
   ) => number | undefined;
   accessOf?: (handle: number) => number | undefined;
+  heldRef?: (handle: number) => object | undefined;
   keptFor?: (handle: number) => KeptFile | undefined;
   heldAt?: (handle: number) => string | undefined;
   heldIdentity?: (handle: number) => { ino: number; fid?: string } | undefined;

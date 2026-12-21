@@ -1,4 +1,5 @@
 import {
+  type BoundOptions,
   type FsStat,
   fsError,
   inodeOf,
@@ -91,7 +92,10 @@ export function withEtcFiles(fs: KernelFs, files: ReadonlyMap<string, () => stri
   const ranged = rangedOps(fs);
   const materialize = materializer(fs, listedAbsent);
   const own: Partial<KernelFs> = {
-    stat: (path) => fs.stat(path).catch(fallback(path, (b, at) => statOf(at, b))),
+    stat: (path, options) =>
+      options?.bound
+        ? fs.stat(path, options)
+        : fs.stat(path).catch(fallback(path, (b, at) => statOf(at, b))),
     lstat: (path) => fs.lstat(path).catch(fallback(path, (b, at) => statOf(at, b))),
     exists: async (path) => (await fs.exists(path)) || (files.has(path) && (await absent(path))),
     ...(fs.createExclusive
@@ -109,25 +113,37 @@ export function withEtcFiles(fs: KernelFs, files: ReadonlyMap<string, () => stri
         }
       : {}),
     readFile: (path) => fs.readFile(path).catch(fallback(path, (b) => new TextDecoder().decode(b))),
-    writeFile: async (path, content, owner) => {
+    writeFile: async (path, content, owner, options) => {
+      if (options?.bound) return fs.writeFile(path, content, owner, options);
       if (owner?.existing && files.has(path)) await materialize(path);
       return fs.writeFile(path, content, owner);
     },
     ...(fs.append
       ? {
           append: async (path: string, bytes: Uint8Array, options?: PwriteOptions) => {
-            if (files.has(path)) await materialize(path);
+            if (files.has(path) && !options?.bound) await materialize(path);
             return (fs.append as NonNullable<KernelFs['append']>).call(fs, path, bytes, options);
           },
         }
       : {}),
-    readFileBuffer: (path) => fs.readFileBuffer(path).catch(fallback(path, (b) => b)),
+    readFileBuffer: (path, options) =>
+      options?.bound
+        ? fs.readFileBuffer(path, options)
+        : fs.readFileBuffer(path).catch(fallback(path, (b) => b)),
     ...(ranged
       ? {
-          pread: (path: string, offset: number, length: number, version?: string) =>
-            ranged
-              .pread(path, offset, length, version)
-              .catch(fallback(path, (b) => b.slice(offset, offset + length))),
+          pread: (
+            path: string,
+            offset: number,
+            length: number,
+            version?: string,
+            options?: BoundOptions
+          ) =>
+            options?.bound
+              ? ranged.pread(path, offset, length, version, options)
+              : ranged
+                  .pread(path, offset, length, version)
+                  .catch(fallback(path, (b) => b.slice(offset, offset + length))),
           pwrite: async (
             path: string,
             offset: number,
@@ -135,10 +151,11 @@ export function withEtcFiles(fs: KernelFs, files: ReadonlyMap<string, () => stri
             transfer?: boolean,
             options?: PwriteOptions
           ) => {
-            if (files.has(path)) await materialize(path);
+            if (files.has(path) && !options?.bound) await materialize(path);
             return ranged.pwrite(path, offset, bytes, transfer, options);
           },
-          truncate: async (path: string, size: number) => {
+          truncate: async (path: string, size: number, options?: BoundOptions) => {
+            if (options?.bound) return ranged.truncate(path, size, options);
             if (files.has(path)) await materialize(path);
             return ranged.truncate(path, size);
           },

@@ -8,7 +8,10 @@ import {
 import { DetachedWrites } from '../fs/detached-writes.ts';
 import { AsyncRangedFile, type AsyncRangedIo } from '../fs/ranged.ts';
 import {
+  type BoundOptions,
   type CheckedParent,
+  type FsStat,
+  fileRef,
   fsError,
   type KernelFs,
   mayLink,
@@ -23,12 +26,22 @@ import { joinName, parentOf, realDir, realTarget } from '../fs/walk.ts';
 import { KernelError, OpenFile, PATH_ONLY, STATUS_FLAGS } from './fd-table.ts';
 import { InodeTimes } from './inode-times.ts';
 
-export interface VfsFileFs extends Partial<AsyncRangedIo> {
-  readFileBuffer(path: string): Promise<Uint8Array>;
-  writeFile(path: string, content: Uint8Array, owner?: NewOwner): Promise<void>;
+export interface VfsFileFs extends Partial<Pick<KernelFs, 'pread' | 'pwrite' | 'truncate'>> {
+  readFileBuffer(path: string, options?: BoundOptions): Promise<Uint8Array>;
+  writeFile(
+    path: string,
+    content: Uint8Array,
+    owner?: NewOwner,
+    options?: BoundOptions
+  ): Promise<void>;
   mayChange?(path: string, follow: boolean, whole?: boolean): Promise<void>;
   mayWrite?(path: string): Promise<void>;
-  stat?(path: string): Promise<{
+  bindsFiles?: true;
+  stat?(
+    path: string,
+    options?: BoundOptions
+  ): Promise<{
+    [fileRef]?: object;
     readonly?: boolean;
     isDirectory?: boolean;
     maxFile?: number;
@@ -47,7 +60,7 @@ export interface VfsFileFs extends Partial<AsyncRangedIo> {
     ctime?: Date;
   }>;
   readlink?(path: string): Promise<string>;
-  append?(path: string, bytes: Uint8Array): Promise<number>;
+  append?(path: string, bytes: Uint8Array, options?: PwriteOptions): Promise<number>;
   lstat?(path: string): Promise<unknown>;
   realpath?(path: string, follow: boolean): Promise<string>;
   chown?(path: string, change: OwnerChange): Promise<void>;
@@ -91,6 +104,7 @@ export interface VfsFileOptions {
   ino?: number;
   dev?: number;
   heldSize?: number;
+  bound?: object;
 }
 
 export interface VersionPin {
@@ -154,7 +168,24 @@ export class VfsNode {
 
   ino: number | undefined;
   dev: number | undefined;
+  bound: object | undefined;
   private heldSize: number | undefined;
+
+  private get via(): BoundOptions | undefined {
+    return this.bound === undefined ? undefined : { bound: this.bound };
+  }
+
+  private io(): AsyncRangedIo | undefined {
+    const io = rangedOps(this.fs);
+    const via = this.via;
+    if (!io || !via) return io;
+    return {
+      pread: (path, offset, length, version) => io.pread(path, offset, length, version, via),
+      pwrite: (path, offset, bytes, transfer) =>
+        io.pwrite(path, offset, bytes, transfer, { create: false, ...via }),
+      truncate: (path, size) => io.truncate(path, size, via),
+    };
+  }
 
   rememberSize(size: number | undefined): void {
     if (size !== undefined) this.heldSize = size;
@@ -247,13 +278,14 @@ export class VfsNode {
   private async prepare(onFd = this.named === 0): Promise<AsyncRangedFile | undefined> {
     if (this.revoked) throw new KernelError('EIO');
     if (this.ranged || this.data || this.detached) return this.ranged;
-    const io = rangedOps(this.fs);
+    const io = this.io();
     if (io && this.pin && !this.orphaned) {
       this.ranged = new AsyncRangedFile(io, this.path, this.pin.size, this.pin.version);
       return this.ranged;
     }
     const at = this.path;
-    const st = io && !this.orphaned ? await this.fs.stat?.(at).catch(() => undefined) : undefined;
+    const st =
+      io && !this.orphaned ? await this.fs.stat?.(at, this.via).catch(() => undefined) : undefined;
     this.note(at, st);
     if (this.orphaned) return this.ranged;
     if (io && st?.ranged) {
@@ -265,7 +297,7 @@ export class VfsNode {
   }
 
   async retainMetadata(): Promise<void> {
-    const st = await this.fs.stat?.(this.path).catch(() => undefined);
+    const st = await this.fs.stat?.(this.path, this.via).catch(() => undefined);
     if (!st) return;
     Object.assign(this.owner, detachedInode(st));
     if (st.atime) this.clock.atimeMs = st.atime.getTime();
@@ -299,7 +331,7 @@ export class VfsNode {
       if (this.orphaned) throw new KernelError('ESTALE');
       const at = this.path;
       try {
-        this.data = await this.fs.readFileBuffer(at);
+        this.data = await this.fs.readFileBuffer(at, this.via);
         this.detached?.supply(this.data);
       } catch (err) {
         if (!isMissing(err)) throw err;
@@ -341,7 +373,14 @@ export class VfsNode {
     if (await this.prepare()) return;
     if (!this.missing || this.orphaned) return;
     this.missing = false;
-    await this.fs.writeFile(this.path, this.data?.slice(0, this.length) ?? new Uint8Array(0));
+    await this.fs.writeFile(
+      this.path,
+      (this.data as Uint8Array).slice(0, this.length),
+      undefined,
+      this.via
+    );
+    if (this.bound === undefined && this.fs.bindsFiles)
+      this.bound = (await this.fs.stat?.(this.path).catch(() => undefined))?.[fileRef];
     if (!this.dirty) this.data = undefined;
   }
 
@@ -376,9 +415,9 @@ export class VfsNode {
   private async exact(): Promise<number | undefined> {
     await this.flush();
     const { stat } = this.fs;
-    const io = rangedOps(this.fs);
+    const io = this.io();
     if (!stat || !io) return undefined;
-    const st = await this.followed(() => stat.call(this.fs, this.path));
+    const st = await this.followed(() => stat.call(this.fs, this.path, this.via));
     this.peered = this.crowded?.(this.path) === true;
     const size = st.size ?? 0;
     if (this.orphaned) return undefined;
@@ -479,7 +518,7 @@ export class VfsNode {
     await this.fits((await this.size()) + bytes.length);
     await this.flush();
     if (this.orphaned) return this.append(bytes);
-    const end = await this.followed(() => append.call(this.fs, this.path, bytes)).catch(
+    const end = await this.followed(() => append.call(this.fs, this.path, bytes, this.via)).catch(
       (err: unknown) => {
         if (!positional(err)) throw err;
         return undefined;
@@ -504,7 +543,7 @@ export class VfsNode {
     if (bytes.length === 0) return 0;
     await this.settled();
     await this.fits(at + bytes.length);
-    const io = this.peerHeld() ? rangedOps(this.fs) : undefined;
+    const io = this.peerHeld() ? this.io() : undefined;
     if (io && at + bytes.length > (await this.size()) && !this.orphaned) {
       const copy = bytes.slice();
       await this.followed(() => io.pwrite(this.path, at, copy, true));
@@ -554,7 +593,7 @@ export class VfsNode {
   private async settled(): Promise<void> {
     if (this.failed) return this.flush();
     if (!this.doubt) return;
-    const err = await this.fs.stat?.(this.path).then(
+    const err = await this.fs.stat?.(this.path, this.via).then(
       () => undefined,
       (e: unknown) => e
     );
@@ -598,7 +637,12 @@ export class VfsNode {
       await this.followed(() =>
         this.ranged
           ? this.ranged.flush()
-          : this.fs.writeFile(this.path, (this.data as Uint8Array).slice(0, this.length))
+          : this.fs.writeFile(
+              this.path,
+              (this.data as Uint8Array).slice(0, this.length),
+              undefined,
+              this.via
+            )
       );
     } catch (err) {
       this.dirty = true;
@@ -689,7 +733,15 @@ export class VfsNodes implements UnlinkHolder {
   }
 
   private displaced(path: string, node: VfsNode): void {
-    if (this.byPath.get(path) === node && !this.dropName(path, node)) node.detach();
+    if (this.byPath.get(path) !== node) return;
+    if (node.bound !== undefined) this.unname(path, node);
+    else if (!this.dropName(path, node)) node.detach();
+  }
+
+  unname(path: string, node: VfsNode): void {
+    if (this.byPath.get(path) !== node) return;
+    this.reshaped();
+    this.byPath.delete(path);
   }
 
   private heldAcross(path: string): Array<[VfsNodes, VfsNode]> {
@@ -704,7 +756,8 @@ export class VfsNodes implements UnlinkHolder {
   async claimed(path: string, op: () => Promise<void>): Promise<void> {
     const held = this.heldAcross(path);
     for (const [, node] of held)
-      if (await node.serial(async () => node.holds())) throw fsError('EEXIST', path);
+      if (node.bound === undefined && (await node.serial(async () => node.holds())))
+        throw fsError('EEXIST', path);
     const retire = this.retiring?.(path);
     await op();
     if (retire && !retire()) return;
@@ -848,9 +901,13 @@ export class VfsNodes implements UnlinkHolder {
     id?: string,
     ino?: number,
     dev?: number,
-    heldSize?: number
+    heldSize?: number,
+    bound?: object
   ): VfsNode {
-    const found = this.named(path, id);
+    const named = this.named(path, id);
+    const other = named?.bound !== undefined && bound !== undefined && named.bound !== bound;
+    if (named && other) this.unname(path, named);
+    const found = other ? undefined : named;
     const same =
       !found ||
       dev === undefined ||
@@ -862,6 +919,7 @@ export class VfsNodes implements UnlinkHolder {
     const node =
       (same ? found : undefined) ??
       this.create(path, id, new VfsNode(this.fs, path, undefined, false, false, pin));
+    if (bound !== undefined) node.bound ??= bound;
     if (same && found && !pin) node.reopened();
     if ((!found || !same) && dev !== undefined) {
       node.ino = ino;
@@ -879,14 +937,20 @@ export class VfsNodes implements UnlinkHolder {
     contents: Uint8Array,
     dirty: boolean,
     writable = false,
-    id?: string
+    id?: string,
+    bound?: object
   ): VfsNode {
     let node = this.named(path, id);
+    if (node?.bound !== undefined && bound !== undefined && node.bound !== bound) {
+      this.unname(path, node);
+      node = undefined;
+    }
     if (!node) {
       node = this.create(path, id, new VfsNode(this.fs, path, contents, false, dirty));
     } else if (dirty) {
       node.replace(contents);
     }
+    if (bound !== undefined) node.bound ??= bound;
     node.opens++;
     if (writable) node.writers++;
     if (node.opens === 1) this.opened?.(node);
@@ -956,7 +1020,10 @@ export class VfsNodes implements UnlinkHolder {
   }
 
   async keptInode(node: VfsNode): Promise<DetachedInode> {
-    const st = await this.fs.stat?.(node.path);
+    const st = await this.fs.stat?.(
+      node.path,
+      node.bound === undefined ? undefined : { bound: node.bound }
+    );
     if (!st) throw new KernelError('ESTALE');
     return detachedInode(st);
   }
@@ -1127,15 +1194,40 @@ async function heldAt(fs: KernelFs, nodes: VfsNodes, at: string): Promise<VfsNod
   return found;
 }
 
+async function holdingObject(
+  fs: KernelFs,
+  nodes: VfsNodes,
+  path: string,
+  options?: BoundOptions,
+  st?: FsStat
+): Promise<VfsNode | undefined> {
+  const at = fs.resolvePath('/', path);
+  const held = await heldAt(fs, nodes, at);
+  if (!held) return undefined;
+  const wanted = options?.bound ?? held.bound;
+  if (wanted === undefined || !fs.bindsFiles) return held;
+  if (options?.bound !== undefined && held.bound !== undefined)
+    return held.bound === options.bound ? held : undefined;
+  const now = options?.bound === undefined && st ? st : await fs.stat(path).catch(() => undefined);
+  if (now?.[fileRef] === wanted) {
+    held.bound ??= wanted;
+    return held;
+  }
+  if (held.bound !== undefined) nodes.unname(at, held);
+  return undefined;
+}
+
 function heldIo(fs: KernelFs, nodes: VfsNodes, changed: (path: string) => void): Partial<KernelFs> {
   const ranged = rangedOps(fs);
-  const node = (path: string) => heldAt(fs, nodes, fs.resolvePath('/', path));
+  const node = (path: string, options?: BoundOptions, st?: FsStat) =>
+    holdingObject(fs, nodes, path, options, st);
   const write = async <T>(
     path: string,
+    options: BoundOptions | undefined,
     op: (held: VfsNode) => Promise<T>,
     fallback: () => Promise<T>
   ) => {
-    const held = await node(path);
+    const held = await node(path, options);
     if (!held) return fallback();
     const out = await held.byName(async () => {
       const done = await op(held);
@@ -1146,48 +1238,56 @@ function heldIo(fs: KernelFs, nodes: VfsNodes, changed: (path: string) => void):
     if (held.path !== fs.resolvePath('/', path)) changed(held.path);
     return out;
   };
+  const sized = async (path: string, st: FsStat, options?: BoundOptions) => {
+    const held = st.isFile && !st.isSymbolicLink ? await node(path, options, st) : undefined;
+    return held ? { ...st, size: await held.byName(() => held.size()) } : st;
+  };
   return {
-    append: (path: string, bytes: Uint8Array) =>
+    append: (path: string, bytes: Uint8Array, options?: PwriteOptions) =>
       write(
         path,
+        options,
         (held) => held.append(bytes),
         async () => {
-          const end = await fs.append?.(path, bytes, { alone: true }).catch((err: unknown) => {
-            if (!positional(err)) throw err;
-            return undefined;
-          });
+          const end = await fs
+            .append?.(path, bytes, { ...options, alone: true })
+            .catch((err: unknown) => {
+              if (!positional(err)) throw err;
+              return undefined;
+            });
           if (end !== undefined) return end;
-          const at = (await fs.stat(path)).size;
-          if (ranged) await ranged.pwrite(path, at, bytes, true);
+          const via = options?.bound === undefined ? undefined : { bound: options.bound };
+          const at = (await fs.stat(path, via)).size;
+          if (ranged) await ranged.pwrite(path, at, bytes, true, via);
           else {
             const whole = new Uint8Array(at + bytes.length);
-            whole.set(await fs.readFileBuffer(path));
+            whole.set(await fs.readFileBuffer(path, via));
             whole.set(bytes, at);
-            await fs.writeFile(path, whole);
+            await fs.writeFile(path, whole, undefined, via);
           }
           return at + bytes.length;
         }
       ),
-    async stat(path) {
-      const st = await fs.stat(path);
-      const held = st.isFile ? await node(path) : undefined;
-      return held ? { ...st, size: await held.byName(() => held.size()) } : st;
-    },
-    async lstat(path) {
-      const st = await fs.lstat(path);
-      const held = st.isFile && !st.isSymbolicLink ? await node(path) : undefined;
-      return held ? { ...st, size: await held.byName(() => held.size()) } : st;
-    },
-    async readFileBuffer(path) {
-      const held = await node(path);
-      if (!held) return fs.readFileBuffer(path);
+    stat: async (path, options) => sized(path, await fs.stat(path, options), options),
+    lstat: async (path) => sized(path, await fs.lstat(path)),
+    async readFileBuffer(path, options) {
+      const held = await node(path, options);
+      if (!held) return fs.readFileBuffer(path, options);
       return held.byName(async () => held.pread(await held.size(), 0));
     },
     ...(ranged
       ? {
-          pread: async (path: string, at: number, n: number, version?: string) => {
-            const held = await node(path);
-            return held ? held.byName(() => held.pread(n, at)) : ranged.pread(path, at, n, version);
+          pread: async (
+            path: string,
+            at: number,
+            n: number,
+            version?: string,
+            options?: BoundOptions
+          ) => {
+            const held = await node(path, options);
+            return held
+              ? held.byName(() => held.pread(n, at))
+              : ranged.pread(path, at, n, version, options);
           },
           pwrite: (
             path: string,
@@ -1198,14 +1298,16 @@ function heldIo(fs: KernelFs, nodes: VfsNodes, changed: (path: string) => void):
           ) =>
             write(
               path,
+              options,
               async (held) => void (await held.pwrite(bytes, at)),
               () => ranged.pwrite(path, at, bytes, transfer, options)
             ),
-          truncate: (path: string, size: number) =>
+          truncate: (path: string, size: number, options?: BoundOptions) =>
             write(
               path,
+              options,
               (held) => held.truncate(size),
-              () => ranged.truncate(path, size)
+              () => ranged.truncate(path, size, options)
             ),
         }
       : {}),
@@ -1250,10 +1352,10 @@ export function keepingOpen(
     },
     rename,
     checkedRename: rename,
-    writeFile: async (path, content, owner) => {
+    writeFile: async (path, content, owner, options) => {
       const at = fs.resolvePath('/', path);
-      const held = await heldAt(fs, nodes, at);
-      if (!held) return nodes.onEntry(at, () => fs.writeFile(path, content, owner));
+      const held = await holdingObject(fs, nodes, at, options);
+      if (!held) return nodes.onEntry(at, () => fs.writeFile(path, content, owner, options));
       const bytes = typeof content === 'string' ? new TextEncoder().encode(content) : content;
       return held.byName(async () => {
         await held.truncate(0);
@@ -1344,9 +1446,19 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
     !nodes || opts.orphan
       ? new VfsNode(fs, opts.path, opts.contents, !!opts.orphan, opts.dirty === true)
       : opts.contents !== undefined
-        ? nodes.adopt(opts.path, opts.contents, opts.dirty === true, writable, opts.id)
-        : nodes.open(opts.path, opts.pin, writable, opts.id, opts.ino, opts.dev, opts.heldSize);
+        ? nodes.adopt(opts.path, opts.contents, opts.dirty === true, writable, opts.id, opts.bound)
+        : nodes.open(
+            opts.path,
+            opts.pin,
+            writable,
+            opts.id,
+            opts.ino,
+            opts.dev,
+            opts.heldSize,
+            opts.bound
+          );
 
+  if (!nodes && !opts.orphan && opts.bound !== undefined) node.bound = opts.bound;
   if (typeof opts.orphan === 'object') Object.assign(node.owner, detachedInode(opts.orphan));
   return description(node, opts.orphan ? undefined : nodes, opts, readable, writable);
 }

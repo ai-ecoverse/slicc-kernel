@@ -425,7 +425,7 @@ export class UnlinkedKeeper {
       ...fs,
       ...LOOKUP_OPS.reduce<Partial<KernelFs>>((all, name) => Object.assign(all, looking(name)), {}),
       links: (path) => mayLink(fs, path),
-      stat: (path) => unreplaced(path, async () => counted(await fs.stat(path))),
+      stat: (path, options) => unreplaced(path, async () => counted(await fs.stat(path, options))),
       lstat: (path) => unreplaced(path, async () => counted(await fs.lstat(path))),
       async rm(path, options) {
         const target = await entryKey(fs.resolvePath('/', path));

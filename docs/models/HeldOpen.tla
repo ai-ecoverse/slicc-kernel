@@ -39,14 +39,14 @@
      src/fs/unlinked.ts conflicts fcb92ef3
      src/fs/unlinked.ts PathMarks.metadata b5127326
      src/fs/unlinked.ts PathMarks.namingOperation a40ea744
-     src/fs/unlinked.ts UnlinkedKeeper.wrap 1ef63e5d
+     src/fs/unlinked.ts UnlinkedKeeper.wrap 7f4c71aa
      src/fs/unlinked.ts UnlinkedKeeper.pin 78f2f6ff
      src/fs/unlinked.ts UnlinkedKeeper.settled 7f78d9a2
      src/launcher.ts Launcher.heldFor b184fbce
      src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
      src/fs/opfs.ts OpfsFs.directoryChange dd0d524b
      src/fs/opfs.ts OpfsFs.directoryNamespace 7de314c8
-     src/kernel/vfs-file.ts keepingOpen c1d40dc2
+     src/kernel/vfs-file.ts keepingOpen 3e931489
      src/kernel/vfs-file.ts VfsNodes.onEntry 69eb1f5b
      src/kernel/open-directory.ts OpenDirectory.stat 9c4385fc
      src/kernel/process.ts WasmProcess.spawnOpen ee16676c

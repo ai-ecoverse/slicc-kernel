@@ -121,6 +121,28 @@ function directoryModes(fs: KernelFs): Pick<KernelFs, 'chmodDirectory' | 'chmodI
   };
 }
 
+function boundThrough(fs: KernelFs, named: KernelFs): KernelFs {
+  if (!fs.bindsFiles) return named;
+  const { pread } = named;
+  return {
+    ...named,
+    bindsFiles: true,
+    readFileBuffer: (path, options) =>
+      options?.bound ? fs.readFileBuffer(path, options) : named.readFileBuffer(path),
+    writeFile: (path, content, owner, options) =>
+      options?.bound
+        ? fs.writeFile(path, content, owner, options)
+        : named.writeFile(path, content, owner),
+    stat: (path, options) => (options?.bound ? fs.stat(path, options) : named.stat(path)),
+    ...(pread && {
+      pread: (path, offset, length, version, options) =>
+        options?.bound
+          ? (fs.pread as NonNullable<KernelFs['pread']>)(path, offset, length, version, options)
+          : pread(path, offset, length, version),
+    }),
+  };
+}
+
 export function withCommandDirs(
   fs: KernelFs,
   names: () => Promise<ReadonlySet<string>>,
@@ -231,7 +253,7 @@ export function withCommandDirs(
     }
   }
 
-  return {
+  return boundThrough(fs, {
     resolvePath: (base, path) => fs.resolvePath(base, path),
     readFile: (path) =>
       fs.readFile(path).catch(async (err) => {
@@ -304,5 +326,5 @@ export function withCommandDirs(
             }),
         }
       : {}),
-  };
+  });
 }

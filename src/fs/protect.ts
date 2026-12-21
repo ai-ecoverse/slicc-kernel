@@ -1,5 +1,6 @@
 import { type IntegrityOptions, integritySources, integrityUnknown } from './integrity.ts';
 import {
+  type BoundOptions,
   type DirectoryEntry,
   type DirectoryMode,
   type FsStat,
@@ -211,8 +212,8 @@ export class ProtectedFs {
       async mayChange(path: string, follow: boolean, whole = false) {
         await check(path, follow, whole);
       },
-      async stat(path: string) {
-        return marked(path, await fs.stat(path));
+      async stat(path: string, options?: BoundOptions) {
+        return marked(path, await fs.stat(path, options));
       },
       async lstat(path: string) {
         return marked(path, await fs.lstat(path));
@@ -274,9 +275,9 @@ export class ProtectedFs {
         : {}),
       ...(fs.truncate
         ? {
-            async truncate(path: string, size: number) {
+            async truncate(path: string, size: number, options?: BoundOptions) {
               await check(path, true);
-              return fs.truncate?.(path, size);
+              return fs.truncate?.(path, size, options);
             },
           }
         : {}),

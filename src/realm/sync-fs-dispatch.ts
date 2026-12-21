@@ -30,8 +30,10 @@ import { chownAs, ownerOf } from '../fs/owners.ts';
 import { checkPathAccess } from '../fs/path-access.ts';
 import { enteredAsync, physicalPathAsync } from '../fs/physical-path.ts';
 import {
+  type BoundOptions,
   type CheckedParent,
   type FsStat,
+  fileRef,
   type HeldEntry,
   type KernelFs,
   type LinkSource,
@@ -284,7 +286,12 @@ async function shownAs(entry: SyncFsTokenEntry, path: string, st: FsStat): Promi
   return callerStat(guardOf(entry), (await real?.catch(() => path)) ?? path, st);
 }
 
-function readSource(entry: SyncFsTokenEntry, path: string): Promise<Uint8Array> {
+function readSource(
+  entry: SyncFsTokenEntry,
+  path: string,
+  bound?: BoundOptions
+): Promise<Uint8Array> {
+  if (bound) return entry.fs.readFileBuffer(path, bound);
   const plain = () => entry.fs.readFileBuffer(path);
   return entry.source ? entry.source.read(path, plain) : plain();
 }
@@ -336,14 +343,15 @@ async function statForOpen(
 async function run(
   entry: SyncFsTokenEntry,
   path: string,
-  req: SyncFsRequest
+  req: SyncFsRequest,
+  bound?: BoundOptions
 ): Promise<SyncFsResult> {
   const { fs, cwd } = entry;
   switch (req.op) {
     case 'read':
-      return { ok: true, kind: 'bytes', bytes: await readSource(entry, path) };
+      return { ok: true, kind: 'bytes', bytes: await readSource(entry, path, bound) };
     case 'write':
-      await fs.writeFile(path, req.body ?? new Uint8Array(0), writeOwner(entry, req));
+      await fs.writeFile(path, req.body ?? new Uint8Array(0), writeOwner(entry, req), bound);
       return done;
     case 'exists':
       return json(await fs.exists(path));
@@ -411,9 +419,9 @@ async function run(
     case 'pread':
     case 'pwrite':
     case 'truncate':
-      return ranged(fs, path, req);
+      return ranged(fs, path, req, bound);
     case 'append':
-      return json(await appended(fs, path, req.body ?? new Uint8Array(0), req.handle));
+      return json(await appended(fs, path, req.body ?? new Uint8Array(0), req.handle, bound));
     default:
       return { ok: false, errno: 'EINVAL', message: `sync-fs: unknown op '${req.op as string}'` };
   }
@@ -649,9 +657,10 @@ async function registerHold(
     const { stat, bound, state } = await observedHold(entry, path, real, req, current);
     if (req.nofollow && !(await ownEntry(entry, path, at))) continue;
     const [fid, mounted] = await holdIds(entry, at, bound.ino);
+    const ref = await openedRef(entry, at, stat);
     const changed = (p: string) => r?.missed(p) || r?.changedSince(p, gen) || r?.inFlight?.(p);
     if (!changed(path) && (at === path || !changed(at)))
-      return json(await heldOpen(entry, path, real, bound, fid, mounted, state, stat));
+      return json(await heldOpen(entry, path, real, bound, [fid, mounted, ref], state, stat));
     if (at !== path) await r?.landed?.(at);
   }
 }
@@ -675,8 +684,7 @@ async function heldOpen(
   path: string,
   real: string | undefined,
   req: SyncFsRequest,
-  fid: string | undefined,
-  mounted: MountedFileExtent | undefined,
+  [fid, mounted, ref]: readonly [string | undefined, MountedFileExtent | undefined, object?],
   state: LookupState,
   stat?: FsStat
 ): Promise<
@@ -686,11 +694,32 @@ async function heldOpen(
   if (state === 'replaced' && mode & HOLD_RELOOKUP) return { relookup: true };
   if (state !== 'same') throw syncError('ENOENT', path);
   const access = mode & ACCESS_BITS;
-  const handle = entry.hold?.(path, true, true, real, undefined, req.ino, fid, access, mounted);
+  const handle = entry.hold?.(
+    path,
+    true,
+    true,
+    real,
+    undefined,
+    req.ino,
+    fid,
+    access,
+    mounted,
+    ref
+  );
   if (handle === undefined) return null;
   await entry.announceHold?.(real ?? path, fid, ((req.mode ?? 0) & HOLD_CREATED) !== 0);
   if (stat) return { handle, real: real ?? path, stat: statJson(stat) };
   return real !== undefined && real !== path ? { handle, real } : handle;
+}
+
+async function openedRef(
+  entry: SyncFsTokenEntry,
+  at: string,
+  stat?: FsStat
+): Promise<object | undefined> {
+  if (!entry.fs.bindsFiles) return undefined;
+  const st = stat ?? (await entry.fs.stat(at).catch(() => undefined));
+  return st?.isFile ? st[fileRef] : undefined;
 }
 
 async function holdIds(
@@ -1016,15 +1045,16 @@ async function appended(
   fs: KernelFs,
   path: string,
   body: Uint8Array,
-  handle?: number
+  handle?: number,
+  bound?: BoundOptions
 ): Promise<number> {
   const key = (await fs.realpath?.(path, true).catch(() => undefined)) ?? path;
   const before = appending.get(key) ?? Promise.resolve();
   const run = before.then(async () => {
-    if (fs.append) return fs.append(path, body);
-    const size = (await fs.stat(path)).size;
+    if (fs.append) return fs.append(path, body, bound);
+    const size = (await fs.stat(path, bound)).size;
     const ops = rangedOps(fs);
-    if (ops) await ops.pwrite(path, size, body, true, noCreate(handle));
+    if (ops) await ops.pwrite(path, size, body, true, { ...noCreate(handle), ...bound });
     else {
       const whole = new Uint8Array(size + body.length);
       whole.set(await fs.readFileBuffer(path));
@@ -1045,7 +1075,12 @@ function noCreate(handle: number | undefined): PwriteOptions | undefined {
   return handle === undefined ? undefined : { create: false };
 }
 
-async function ranged(fs: KernelFs, path: string, req: SyncFsRequest): Promise<SyncFsResult> {
+async function ranged(
+  fs: KernelFs,
+  path: string,
+  req: SyncFsRequest,
+  bound?: BoundOptions
+): Promise<SyncFsResult> {
   const ops = rangedOps(fs);
   if (!ops) throw syncError('ENOSYS', path);
   const offset = req.offset ?? 0;
@@ -1053,11 +1088,14 @@ async function ranged(fs: KernelFs, path: string, req: SyncFsRequest): Promise<S
     return {
       ok: true,
       kind: 'bytes',
-      bytes: await ops.pread(path, offset, req.length ?? 0, req.version),
+      bytes: await ops.pread(path, offset, req.length ?? 0, req.version, bound),
     };
   if (req.op === 'pwrite')
-    await ops.pwrite(path, offset, req.body ?? new Uint8Array(0), true, noCreate(req.handle));
-  else await ops.truncate(path, req.length ?? 0);
+    await ops.pwrite(path, offset, req.body ?? new Uint8Array(0), true, {
+      ...noCreate(req.handle),
+      ...bound,
+    });
+  else await ops.truncate(path, req.length ?? 0, bound);
   return done;
 }
 
@@ -1085,14 +1123,21 @@ async function gatedByHandle(
   const heldAt = () => (req.handle === undefined ? undefined : opEntry.heldAt?.(req.handle));
   if (req.handle !== undefined) await opEntry.replacements?.landed?.(heldAt() ?? path);
   const at = heldAt() ?? path;
-  const serve = async () => run(opEntry, await keptOr(opEntry, at, req.handle), opReq);
+  const bound = boundTo(opEntry, req.handle);
+  const serve = async () => run(opEntry, await keptOr(opEntry, at, req.handle), opReq, bound);
   return entry.gate ? entry.gate(at, serve) : serve();
+}
+
+function boundTo(entry: SyncFsTokenEntry, handle?: number): BoundOptions | undefined {
+  const ref = handle === undefined ? undefined : entry.heldRef?.(handle);
+  return ref === undefined ? undefined : { bound: ref };
 }
 
 async function keptOr(entry: SyncFsTokenEntry, path: string, handle?: number): Promise<string> {
   if (handle !== undefined) {
     const hidden = entry.keptFor?.(handle)?.hidden;
     if (hidden !== undefined) return hidden;
+    if (entry.heldRef?.(handle) !== undefined) return entry.heldAt?.(handle) ?? path;
     if (entry.retired?.(handle)) {
       staleFds++;
       throw syncError('ESTALE', path);
@@ -1131,7 +1176,7 @@ async function keptStat(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<Sy
   const handle = req.handle!;
   if (req.identity) {
     const path = await keptOr(entry, req.path, handle);
-    return json(statJson(await entry.fs.stat(path)));
+    return json(statJson(await entry.fs.stat(path, boundTo(entry, handle))));
   }
   const hidden = entry.keptFor?.(handle)?.hidden;
   if (hidden === undefined)

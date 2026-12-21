@@ -37,7 +37,7 @@ const HOLDER = `export default async function main(ctx) {
   const w = mode === 'dirty' ? 'none' : await tried(async () => void (await f.write(0, enc('LATE')), await f.sync()));
   const r = await tried(async () => new TextDecoder().decode(await f.read(0, 64)));
   const c = await tried(() => f.close());
-  await ctx.fs.writeFile(D + '/wrote', mode === 'dirty' ? 'write=none' : 'write=' + w + ' read=' + r + ' close=' + c);
+  await ctx.fs.writeFile(D + '/wrote', mode === 'dirty' ? 'write=none close=' + c : 'write=' + w + ' read=' + r + ' close=' + c);
 }
 `;
 
@@ -199,6 +199,7 @@ async function row(k, r) {
 }
 
 const JS_OWN = 'write=ok read=LATE-1AL close=ok';
+const JS_STALE = 'write=ESTALE read=LATE-1AL close=ESTALE';
 const STACKS = [
   ['ordinary', 'ordinary', undefined, undefined],
   ['ordinary', 'writer-tagged', undefined, TAG],
@@ -206,7 +207,7 @@ const STACKS = [
   ['writer-tagged', 'writer-tagged', TAG, TAG],
 ];
 
-test('a JS program holding a file the page removed keeps its writes to itself after another process creates that name exclusively, whether either is a protect writer or not: the new file keeps its bytes through the old descriptor writing, syncing, closing and the new name being removed, read through a descriptor on the new file; without the removal the create fails and both see one file (#2675)', {
+test("a JS program holding a file the page removed never writes into the file another process then creates at that name exclusively, whether either is a protect writer or not: the old descriptor's writes, sync and close fail with ESTALE, and the new file keeps its bytes through them and the new name being removed, read through a descriptor on the new file; without the removal the create fails and both see one file (#2675)", {
   timeout: 600_000,
 }, async (t) => {
   const k = await booted(t, false);
@@ -233,7 +234,7 @@ test('a JS program holding a file the page removed keeps its writes to itself af
         label,
         created: 'made',
         afterCreate: replacement,
-        old: JS_OWN,
+        old: JS_STALE,
         replacement,
         atK: 'absent',
       });
@@ -256,7 +257,7 @@ test('a JS program holding a file the page removed keeps its writes to itself af
   assert.deepEqual(got, want);
 });
 
-test('an exclusive copy or set -C onto a name a JS program in the other process stack holds with unwritten bytes fails with EEXIST, and an exclusive copy of an unrelated name leaves that program and its file alone (#2675)', {
+test("an exclusive copy or set -C onto a name whose removed file a JS program in the other process stack holds with unwritten bytes makes the new file, which keeps its bytes while the program's write-back fails with ESTALE, and an exclusive copy of an unrelated name leaves that program and its file alone (#2675)", {
   timeout: 600_000,
 }, async (t) => {
   const k = await booted(t, false);
@@ -275,9 +276,12 @@ test('an exclusive copy or set -C onto a name a JS program in the other process 
         removal: 'outside',
         mode: 'dirty',
       });
-      assert.equal(out.created, 'File exists', label);
-      assert.ok(out.afterCreate === 'absent' || out.afterCreate.startsWith('HELD-3'), label);
-      assert.equal(out.old, 'write=none', label);
+      const made = creator === 'excl' ? MADE : COPIED;
+      assert.deepEqual(
+        [out.created, out.afterCreate, out.old, out.atK],
+        ['made', made, 'write=none close=ESTALE', made],
+        label
+      );
     }
     const unrelated = await row(k, {
       holder: 'js',

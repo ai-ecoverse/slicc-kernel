@@ -1,4 +1,10 @@
-import { type KernelFs, normalizePath, type PwriteOptions, rangedOps } from './types.ts';
+import {
+  type BoundOptions,
+  type KernelFs,
+  normalizePath,
+  type PwriteOptions,
+  rangedOps,
+} from './types.ts';
 
 const MAGIC = [0x00, 0x61, 0x73, 0x6d];
 const MAX_FRESH = 65_536;
@@ -71,8 +77,13 @@ export class FreshModules {
       fresh.added = want;
     };
     const overrides: Partial<Record<keyof KernelFs, unknown>> = {
-      writeFile: async (path: string, content: Uint8Array | string, owner?: unknown) => {
-        await fs.writeFile(path, content, owner as never);
+      writeFile: async (
+        path: string,
+        content: Uint8Array | string,
+        owner?: unknown,
+        options?: BoundOptions
+      ) => {
+        await fs.writeFile(path, content, owner as never, options);
         if (this.fresh.has(normalizePath(path))) {
           await decide(
             path,
@@ -130,8 +141,8 @@ export class FreshModules {
         await ranged.pwrite(path, at, bytes, transfer, options);
         if (touches) await decide(path, first);
       };
-      overrides.truncate = async (path: string, size: number) => {
-        await ranged.truncate(path, size);
+      overrides.truncate = async (path: string, size: number, options?: BoundOptions) => {
+        await ranged.truncate(path, size, options);
         if (size < MAGIC.length && this.fresh.has(normalizePath(path))) await decide(path);
       };
     }
