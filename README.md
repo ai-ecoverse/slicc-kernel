@@ -150,7 +150,7 @@ The Worker needs a Worker Loader binding and a SQLite-backed Durable Object clas
 - **No JS programs and no `dlopen`**, nor anything else that compiles wasm at run time.
 - **Threads take turns**, so they never make a program faster. An Emscripten program built with `-pthread` runs on one thread, and its `pthread_create` fails.
 - **Program size and memory:** a Dynamic Worker's code must be under 64 MiB, and it has 128 MB of memory, so a program whose wasm memory starts larger can't run.
-- **CPU and signals:** a process that computes for 30 s without a system call is ended by Cloudflare, and a signal, `SIGKILL` included, takes effect only at its next system call.
+- **CPU and signals:** a process that computes for 30 s without a system call is ended by Cloudflare, and a signal, `SIGKILL` included, takes effect only at its next system call, or inside its loops with `loopSignals`.
 - **HTTPS** needs the TLS engine passed in as `network.tlsEngine`, because Workers can't compile it at run time.
 
 `createNodeKernel({ blocking: 'async', emscripten: 'kernel' })` runs the same runtime on Node, for tests.
@@ -169,6 +169,7 @@ Commands come from installed packages in npm's `node_modules` layout. A package 
 - **Working directory of WASI preview1 programs:** a program on wasi-libc, such as one built with Rust's std, gets `PWD`, but its own `getcwd()` starts at `/`. Started below `/`, it can report success and create in the wrong place: an absolute path whose top-level name doesn't exist, such as `/new`, lands under the working directory, and a relative path that starts with a top-level name, such as `tmp/x`, lands under `/tmp`. The `preopenRoot` entry flag and taking the directory from `PWD` don't fix both, alone or together. If the job can run from `/`, start it there and pass absolute paths.
 - **JS programs** are one self-contained ES module. Its default export is called with a context (`argv`, `env`, `cwd`, stdio streams, `open`, `fs`, `spawn`, `fetch` and more) and returns the exit status. Each run is a real process in its own worker: it has a pid, takes part in pipes and job control, and `^C` reaches it. [slicc-jsh](https://github.com/ai-ecoverse/slicc-jsh) runs Node programs on this ABI.
 - **Entries** may set `argv0`, `args` and `env`, and `variants` that pick another build by environment.
+- **Signals in busy loops:** a WASI or WASIX program gets a caught signal at its next system call, and also inside a loop that makes none when its entry sets `"loopSignals": true` or the kernel is created with `loopSignals: true`, which slows perl and python by up to about 4% and tight C loops by up to about 20%.
 - **Where they show up:** every command is in `/usr/bin`, and `PATH` is `$PNPM_HOME/bin:/usr/local/bin:/usr/bin:/bin`. A user's own global packages (`pnpm add -g`) are that user's commands only.
 
 **The kernel's own commands** are `sudo`, `visudo`, `crontab` and `sealed`, in `/usr/bin`. A package's command of the same name never wins over them. **Cron** needs no daemon: the kernel runs `/etc/crontab` and the tables `crontab -e` edits, in the kernel's time zone, folds runs missed while the tab was closed into one, and never runs a due job twice.

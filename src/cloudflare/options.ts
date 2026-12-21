@@ -64,6 +64,7 @@ export interface CloudflareKernelOptions {
   protect?: Protection;
   cron?: { clock?: CronClock; poll?: boolean };
   wasmMemories?: { ceiling?: number; idleMs?: number };
+  loopSignals?: boolean;
 }
 
 export interface CloudflareKernel {

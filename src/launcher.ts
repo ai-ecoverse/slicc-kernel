@@ -237,6 +237,7 @@ import {
 import { tmpfs } from './mount/tmpfs.ts';
 import { type MakePortPair, messageChannel } from './ports.ts';
 import { execDevDirectory } from './process/js/js-dev.ts';
+import { loopChecked } from './process/wasi/loop-checks.ts';
 import {
   customSectionsOf,
   type ForeignResults,
@@ -326,6 +327,7 @@ export interface LauncherOptions {
   moduleUrl?: ModuleUrlMaker;
   packageLocks?: string;
   emscripten?: 'glue' | 'kernel';
+  loopSignals?: boolean;
   admit?: (program: Program, from: { ppid?: number }) => Promise<() => void>;
   compile?: (bytes: Uint8Array, key: string, source: ProgramSource) => Promise<WebAssembly.Module>;
   tlsEngine?: () => Promise<TlsEngineModule>;
@@ -471,6 +473,7 @@ interface Target {
   unset?: string[];
   imports?: string;
   preopenRoot?: boolean;
+  loopSignals?: boolean;
   asked?: string;
   variants?: readonly CommandVariant[];
   copy?: string;
@@ -1016,6 +1019,15 @@ function interpreter(head: Uint8Array): string {
 
 export { expandDefaults };
 
+function loopSource(source: ProgramSource): ProgramSource {
+  const checked = (read: () => Promise<Uint8Array>) => async () => loopChecked(await read());
+  return {
+    ...source,
+    read: checked(source.read),
+    kept: () => source.kept().map((at) => ({ path: at.path, read: checked(at.read) })),
+  };
+}
+
 function targetOf(command: Command, reads?: SudoReads): Target {
   reads?.include(command.manifests);
   return {
@@ -1030,6 +1042,7 @@ function targetOf(command: Command, reads?: SudoReads): Target {
     ...(command.unset ? { unset: command.unset } : {}),
     ...(command.imports ? { imports: command.imports } : {}),
     ...(command.preopenRoot ? { preopenRoot: true } : {}),
+    ...(command.loopSignals ? { loopSignals: true } : {}),
     ...(command.variants ? { variants: command.variants } : {}),
   };
 }
@@ -1122,6 +1135,7 @@ function nodeName(given: string | undefined): string {
 
 export class Launcher {
   private readonly emscripten: LauncherOptions['emscripten'];
+  private readonly loopSignals: LauncherOptions['loopSignals'];
   private readonly admit: LauncherOptions['admit'];
   readonly fs: KernelFs;
   readonly processFs: KernelFs;
@@ -1155,6 +1169,7 @@ export class Launcher {
   private unwatchScopes: () => void = () => undefined;
   private readonly warned = new Set<string>();
   private readonly compiled = new Map<string, Promise<Compiled>>();
+  private readonly looped = new Map<string, Promise<Compiled>>();
   private readonly libcs = new WeakMap<WebAssembly.Module, number>();
   private readonly texts = new Map<string, Promise<string>>();
   private revocations = 0;
@@ -1332,7 +1347,7 @@ export class Launcher {
     });
     this.mounted = this.mounts.wrap(options.fs);
     this.base = this.rooted(this.mounted);
-    this.createWorker = options.createWorker;
+    ({ createWorker: this.createWorker, loopSignals: this.loopSignals } = options);
     ({ compile: this.compile, emscripten: this.emscripten, admit: this.admit } = options);
     ({ moduleUrl: this.moduleUrl, createDriverWorker: this.createDriverWorker } = options);
     this.media = options.media ?? memoryMedia();
@@ -1749,7 +1764,7 @@ export class Launcher {
 
   private packageSwapped(root: string): void {
     const prefix = root + '/';
-    for (const cache of [this.compiled, this.texts])
+    for (const cache of [this.compiled, this.looped, this.texts])
       for (const key of cache.keys()) if (key.startsWith(prefix)) cache.delete(key);
     this.resetCatalogs();
   }
@@ -2924,13 +2939,18 @@ export class Launcher {
     return found;
   }
 
-  private async module(path: string, caller: LoadCaller, asked?: string): Promise<Compiled> {
+  private async module(
+    path: string,
+    caller: LoadCaller,
+    asked?: string,
+    loops = false
+  ): Promise<Compiled> {
     const pin = await this.pinOf(path, caller);
     const [destination] = Object.keys(pin);
     const sum = destination === undefined ? undefined : pin[destination];
     const key = sum === undefined ? await this.cacheKey(path, asked) : `${path}:sha256:${sum}`;
     const checked = this.leaseImage ? await this.leaseImage.bytes(path) : undefined;
-    const loaded = this.cached(this.compiled, key, async () => {
+    const loaded = this.cached(loops ? this.looped : this.compiled, key, async () => {
       const { bytes: read, key: readKey } = checked
         ? { bytes: checked, key }
         : await this.keyed(path, caller, asked, destination);
@@ -2940,9 +2960,11 @@ export class Launcher {
       const foreign = foreignImports(bytes, pathImports);
       const libc = libcVersionOf(bytes);
       const named = customSectionsOf(bytes, 'name', 1).length > 0;
+      const source = loops ? loopSource(this.sourceOf(path)) : this.sourceOf(path);
+      const image = loops ? loopChecked(bytes) : bytes;
       const compiled = this.compile
-        ? await this.compile(bytes, key, this.sourceOf(path))
-        : await WebAssembly.compile(bytes as BufferSource);
+        ? await this.compile(image, key, source)
+        : await WebAssembly.compile(image as BufferSource);
       if (libc !== undefined) this.libcs.set(compiled, libc);
       return {
         value: { module: compiled, ...(memory ? { memory } : {}), foreign, pathImports, named },
@@ -3112,8 +3134,10 @@ export class Launcher {
   }
 
   private forgetCompiled(path: string): void {
-    for (const key of this.compiled.keys()) {
-      if (key.startsWith(`${path}:`) || key.startsWith(`${path}\0`)) this.compiled.delete(key);
+    for (const cache of [this.compiled, this.looped]) {
+      for (const key of cache.keys()) {
+        if (key.startsWith(`${path}:`) || key.startsWith(`${path}\0`)) cache.delete(key);
+      }
     }
   }
 
@@ -3245,7 +3269,8 @@ export class Launcher {
       ]);
       return { glue, module, path: target.glue, pathImports };
     }
-    const { module, memory, foreign, named } = await this.module(target.wasm, caller, asked);
+    const loops = target.loopSignals === true || this.loopSignals === true;
+    const { module, memory, foreign, named } = await this.module(target.wasm, caller, asked, loops);
     const names =
       env.SLICC_WASM_BACKTRACE === '1' && !named ? await this.names(target.wasm) : undefined;
     const imports = target.imports ? await this.text(target.imports, caller) : undefined;
@@ -4802,7 +4827,7 @@ export class Launcher {
           .split('\0')
           .slice(0, 2)
           .some((part) => isProtected(roots, part)));
-    for (const cache of [this.compiled, this.texts] as Map<string, unknown>[]) {
+    for (const cache of [this.compiled, this.looped, this.texts] as Map<string, unknown>[]) {
       for (const key of [...cache.keys()]) if (hit(key)) cache.delete(key);
     }
     if (at === undefined) this.integrity.forget();

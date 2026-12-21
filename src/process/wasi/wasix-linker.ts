@@ -110,6 +110,8 @@ export interface LinkerHost {
   isDirectory(path: string): boolean;
 
   allowed(asked: string, real: string, rootOnly?: boolean): boolean;
+
+  image?(bytes: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer>;
 }
 
 interface Linked {
@@ -557,7 +559,7 @@ export class WasixLinker {
     if (cached) return cached;
     const bytes = this.host.read(this.checked(path, path));
     if (!bytes) throw new DlError(`${path}: gone`);
-    return new WebAssembly.Module(bytes);
+    return new WebAssembly.Module(this.host.image?.(bytes) ?? bytes);
   }
 
   private module(handle: number): Linked {
@@ -656,7 +658,7 @@ export class WasixLinker {
     }
     let module: WebAssembly.Module;
     try {
-      module = new WebAssembly.Module(bytes);
+      module = new WebAssembly.Module(this.host.image?.(bytes) ?? bytes);
     } catch (e) {
       throw new DlError(`${path}: not a wasm module (${(e as Error).message})`);
     }

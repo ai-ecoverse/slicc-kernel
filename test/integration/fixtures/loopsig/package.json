@@ -1,0 +1,20 @@
+{
+  "name": "loopsig",
+  "private": true,
+  "slicc": {
+    "abi": "wasi",
+    "commands": {
+      "loopsig": {
+        "wasm": "bin/loopsig.wasm",
+        "loopSignals": true
+      },
+      "loopsig-pie": {
+        "wasm": "bin/loopsig-pie.wasm",
+        "loopSignals": true
+      },
+      "loopsig-plain": {
+        "wasm": "bin/loopsig.wasm"
+      }
+    }
+  }
+}

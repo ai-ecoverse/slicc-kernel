@@ -232,6 +232,7 @@ export class KernelRoutes {
     clock = true,
     leaseFixture = false,
     linkFixture = false,
+    loopSignals = false,
   }) {
     this.kernel?.terminate();
     this.leaseClient = undefined;
@@ -270,6 +271,7 @@ export class KernelRoutes {
             ...(network ? { network: this.network(doh) } : {}),
             ...(commands ? { commands: { append: commands } } : {}),
             ...(cdp ? { cdp: fakeBrowser((runtime) => EMBEDDER_MODES[runtime] ?? 'answer') } : {}),
+            ...(loopSignals ? { loopSignals: true } : {}),
           }
     );
     await install(this.kernel);
