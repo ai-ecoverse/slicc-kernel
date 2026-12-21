@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #if !defined(RLIMIT_WASI) && !defined(__EMSCRIPTEN__)
@@ -118,6 +119,12 @@ static int run(int argc, char **argv);
 
 static volatile uint64_t spun;
 
+static double now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
 static int step(int argc, char **argv, int *used) {
   const char *op = argv[0];
   limit l = {0, 0};
@@ -169,6 +176,10 @@ static int step(int argc, char **argv, int *used) {
     else
       printf("await ok\n");
     if (fd >= 0) close(fd);
+  } else if (strcmp(op, "spinfor") == 0 && argc > 1) {
+    *used = 2;
+    double until = now_ms() + atof(argv[1]);
+    while (now_ms() < until) spun++;
   } else if (strcmp(op, "spin") == 0) {
     fflush(stdout);
     for (;;) spun++;
