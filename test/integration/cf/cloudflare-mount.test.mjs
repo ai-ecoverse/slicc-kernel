@@ -38,6 +38,14 @@ after(async () => {
   await dev?.stop?.();
 });
 
+const image = async () => {
+  const mounted = await call('/kernel/mount-tree', { target: '/image' });
+  assert.deepEqual(
+    { type: mounted.type, target: mounted.target, state: mounted.state },
+    { type: 'tree', target: '/image', state: 'ok' }
+  );
+};
+
 const skipped = (t) =>
   skipLocally(t, processHost ? dev.skip : 'dist/async-process.js is not built yet (workstream B2)');
 
@@ -50,11 +58,7 @@ describe('a file system the Durable Object serves itself', { concurrency: false 
 
   test('programs run from a read-only in-process mount that is a command root', async (t) => {
     if (skipped(t)) return;
-    const mounted = await call('/kernel/mount-tree', { target: '/image' });
-    assert.deepEqual(
-      { type: mounted.type, target: mounted.target, state: mounted.state },
-      { type: 'tree', target: '/image', state: 'ok' }
-    );
+    await image();
     const r = await run(
       'echo hi | cat; type ls; ls /image/node_modules/@ai-ecoverse; wc -c < /image/node_modules/@ai-ecoverse/wasm-bash/package.json; while read -r source target type options rest; do [ "$target" = /image ] && echo "$source $type $options"; done < /proc/mounts'
     );
@@ -71,6 +75,7 @@ describe('a file system the Durable Object serves itself', { concurrency: false 
 
   test('the mount refuses every change, and the root beside it takes them', async (t) => {
     if (skipped(t)) return;
+    await image();
     const r = await run(
       'touch /image/new; echo touch=$?; echo x > /image/node_modules/@ai-ecoverse/wasm-bash/package.json; echo write=$?; rm /image/node_modules/@ai-ecoverse/wasm-bash/bin/bash.wasm; echo rm=$?; mkdir /image/d; echo mkdir=$?; echo y > /tmp/beside && cat /tmp/beside'
     );

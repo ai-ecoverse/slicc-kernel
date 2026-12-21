@@ -45,7 +45,9 @@ import { manifestRoot, RenameManifest, storedStamps } from './rename-manifest.ts
 import {
   type CheckedParent,
   type CopyOptions,
+  type DirectoryEntry,
   type DirectoryMatch,
+  type DirectoryMode,
   directoryRef,
   type FsStat,
   fsError,
@@ -72,6 +74,11 @@ const S_IFLNK = 0o120000;
 const S_IFSOCK = 0o140000;
 const S_IFIFO = 0o010000;
 const PERM_MASK = 0o7777;
+const BOUND_ATTEMPTS = 8;
+
+type DirectoryIds = FileSystemDirectoryHandle & {
+  directoryIdAt?(path: string): string | undefined;
+};
 const S_ISGID = 0o2000;
 const READ_ATTEMPTS = 3;
 
@@ -568,6 +575,7 @@ export class OpfsFs implements KernelFs {
   private readonly appendPrefix: string;
   readonly rootName: string | undefined;
   private readonly renamePrefix: string;
+  readonly chmodDirectory?: KernelFs['chmodDirectory'];
 
   constructor(
     root: FileSystemDirectoryHandle,
@@ -576,6 +584,8 @@ export class OpfsFs implements KernelFs {
     options: { ranged?: boolean; locks?: LockManagerLike | null } = {}
   ) {
     this.root = root;
+    if (typeof (root as DirectoryIds).directoryIdAt === 'function')
+      this.chmodDirectory = this.chmodBound;
     this.privateRename = channel === undefined ? new PrivateRename() : undefined;
     this.meta = sidecar(meta);
     this.ranged = options.ranged === true;
@@ -4582,6 +4592,93 @@ export class OpfsFs implements KernelFs {
       mode: mode & PERM_MASK,
       ...(stamp ? dirCtime(entry, stamp) : { ctimeMs }),
     }));
+  }
+
+  async chmodIdentified(
+    path: string,
+    mode: number,
+    expected: Pick<FsStat, 'ino'>
+  ): Promise<boolean> {
+    const found = await this.locate(path, true);
+    this.refuse(found.path);
+    const at = found.path;
+    const same = (entry: MetaEntry | undefined) => (entry?.ino ?? inodeOf(at)) === expected.ino;
+    const directory = found.handle?.kind === 'directory';
+    const want = mode & PERM_MASK;
+    const [known] = await this.meta.get([at]);
+    if (same(known) && (this.mode(at, directory, known) & PERM_MASK) === want) return true;
+    const ctimeMs = Date.now();
+    const stamp = directory ? directoryStamp(ctimeMs) : undefined;
+    let replaced = false;
+    await this.meta.update(at, (entry) => {
+      if (!same(entry)) {
+        replaced = true;
+        return entry;
+      }
+      return { ...entry, path: at, mode: want, ...(stamp ? dirCtime(entry, stamp) : { ctimeMs }) };
+    });
+    if (replaced) throw fsError('ENOENT', path);
+    return true;
+  }
+
+  private async chmodBound(
+    ref: object,
+    mode: DirectoryMode,
+    named?: DirectoryEntry
+  ): Promise<string | undefined> {
+    const held = this.directoryRefs.get(ref);
+    const idAt = (this.root as DirectoryIds).directoryIdAt;
+    const id = held && (await cleanupId(held.handle));
+    if (!held || !idAt || id === undefined) return undefined;
+    for (let attempt = 0; attempt < BOUND_ATTEMPTS; attempt++) {
+      const where = await this.io(this.root.resolve(held.handle)).catch(() => null);
+      if (!where) throw fsError('ENOENT', held.path);
+      const at = normalizePath(`/${where.join('/')}`);
+      this.refuse(at);
+      const st = this.markStat(at, await this.described({ path: at, handle: held.handle }));
+      const want = mode(st, at) & PERM_MASK;
+      const here = () => idAt.call(this.root, at) === id;
+      const left = named && named.path !== at ? named.path : undefined;
+      if (left === undefined && (st.mode & PERM_MASK) === want) {
+        if (here()) return at;
+        continue;
+      }
+      const stamp = directoryStamp(Date.now());
+      let moved = false;
+      const changes: MetaUpdate[] = [];
+      if (left !== undefined)
+        changes.push({
+          path: left,
+          change: (entry) =>
+            this.carried(left, entry, named?.ino, idAt)
+              ? { ...entry, path: left, mode: want, ...dirCtime(entry, stamp) }
+              : entry,
+        });
+      changes.push({
+        path: at,
+        change: (entry) => {
+          moved = !here();
+          return moved ? entry : { ...entry, path: at, mode: want, ...dirCtime(entry, stamp) };
+        },
+      });
+      await this.batched(changes);
+      if (!moved) return at;
+    }
+    throw fsError('EAGAIN', held.path);
+  }
+
+  private carried(
+    path: string,
+    entry: MetaEntry | undefined,
+    ino: number | undefined,
+    idAt: (path: string) => string | undefined
+  ): entry is MetaEntry {
+    return (
+      entry !== undefined &&
+      !entry.vacated &&
+      (entry.ino ?? inodeOf(path)) === ino &&
+      idAt.call(this.root, path) === undefined
+    );
   }
 
   async utimes(path: string, atime: Date, mtime: Date): Promise<void> {

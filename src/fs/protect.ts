@@ -1,5 +1,7 @@
 import { type IntegrityOptions, integritySources, integrityUnknown } from './integrity.ts';
 import {
+  type DirectoryEntry,
+  type DirectoryMode,
   type FsStat,
   fsError,
   type HeldEntry,
@@ -181,6 +183,27 @@ export class ProtectedFs {
         await check(path, true);
         return fs.chmod(path, mode);
       },
+      ...(fs.chmodDirectory
+        ? {
+            chmodDirectory: async (ref: object, mode: DirectoryMode, named?: DirectoryEntry) =>
+              fs.chmodDirectory?.(
+                ref,
+                (st, at) => {
+                  if (isProtected(this.prefixes, at)) throw fsError('EROFS', at);
+                  return mode(st, at);
+                },
+                named
+              ),
+          }
+        : {}),
+      ...(fs.chmodIdentified
+        ? {
+            async chmodIdentified(path: string, mode: number, expected: Pick<FsStat, 'ino'>) {
+              await check(path, true);
+              return (await fs.chmodIdentified?.(path, mode, expected)) === true;
+            },
+          }
+        : {}),
       async utimes(path: string, atime: Date, mtime: Date) {
         await check(path, true);
         return fs.utimes(path, atime, mtime);

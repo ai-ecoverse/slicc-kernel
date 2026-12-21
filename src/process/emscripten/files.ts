@@ -1,5 +1,5 @@
 import { detachedLinks } from '../../fs/detached-inode.ts';
-import { devCreation, devRemoval } from '../../fs/dev-removal.ts';
+import { devCreation, devRemoval, heldDirectoryPath } from '../../fs/dev-removal.ts';
 import { longParent, overPath } from '../../fs/limits.ts';
 import { physicalPath } from '../../fs/physical-path.ts';
 import { inodeOf } from '../../fs/types.ts';
@@ -925,7 +925,7 @@ function chmodFd(ctx: EmContext, fd: number, mode: number): void {
   refusePathOnly(ctx, fd);
   ctx.host.fds.promote(fd, true);
   const e = ctx.host.fds.get(fd);
-  if (kernelMetadataFd(ctx, fd, e)) {
+  if (kernelMetadataFd(ctx, fd, e) || (e.type === 'dir' && heldDirectoryPath(e.path))) {
     ctx.sys.fdChmod?.(fd, mode & 0o7777);
     return;
   }

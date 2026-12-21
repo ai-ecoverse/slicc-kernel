@@ -1118,10 +1118,23 @@ class MountFs implements KernelFs {
   private readonly base: KernelFs;
   private readonly rejectLinks: boolean;
 
+  readonly chmodDirectory?: KernelFs['chmodDirectory'];
+
   constructor(table: MountTable, base: KernelFs, rejectLinks = false) {
     this.table = table;
     this.base = base;
     this.rejectLinks = rejectLinks;
+    if (base.chmodDirectory) this.chmodDirectory = base.chmodDirectory.bind(base);
+  }
+
+  async chmodIdentified(
+    path: string,
+    mode: number,
+    expected: Pick<FsStat, 'ino'>
+  ): Promise<boolean> {
+    const real = await this.follow(path);
+    if (this.at(real) || !this.base.chmodIdentified) return false;
+    return this.base.chmodIdentified(real, mode, expected);
   }
 
   static {

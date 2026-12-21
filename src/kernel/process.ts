@@ -2866,18 +2866,81 @@ export class WasmProcess {
     for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
       const path = dir.meta.dir;
       const apply = async () => {
-        await dir.stat();
+        if (await this.boundChmod(dir, req)) return { ok: true, kind: 'void' } as const;
+        const st = await dir.stat();
         if (dir.meta.detached) {
           dir.changeDetached(req, this.cred, this.guarded(), this.options.owners === true);
           return { ok: true, kind: 'void' } as const;
         }
-        if (dir.meta.dir === path) return this.fdMetadata({ path }, req);
-        return undefined;
+        if (dir.meta.dir !== path) return undefined;
+        const checked = req.op === 'fd-chmod' && (await this.identifiedChmod(dir, path, st, req));
+        return checked === undefined ? undefined : checked || this.fdMetadata({ path }, req);
       };
       const result = this.replacements?.metadata
         ? await this.replacements.metadata(path, apply)
         : await apply();
       if (result) return result;
+    }
+    throw new KernelError('EAGAIN');
+  }
+
+  private async identifiedChmod(
+    dir: OpenDirectory,
+    path: string,
+    st: FsStat,
+    req: Extract<DirectoryChange, { op: 'fd-chmod' }>
+  ): Promise<SyncFsResult | false | undefined> {
+    const fs = this.heldFs();
+    if (!fs.chmodIdentified) return false;
+    const g = this.guarded();
+    const mode = g ? heldChmodMode(g, path, st, req.mode) : req.mode;
+    try {
+      if (!(await fs.chmodIdentified(path, mode, st))) return false;
+    } catch (err) {
+      if ((err as { code?: unknown })?.code === 'ENOENT' && dir.meta.dir !== path) return undefined;
+      throw err;
+    }
+    return { ok: true, kind: 'void' };
+  }
+
+  private async boundChmod(dir: OpenDirectory, req: DirectoryChange): Promise<boolean> {
+    const fs = this.heldFs();
+    if (req.op !== 'fd-chmod' || !dir.ref || !fs.chmodDirectory || dir.meta.detached) return false;
+    const g = this.guarded();
+    const at = await fs.chmodDirectory(
+      dir.ref,
+      (st, path) => (g ? heldChmodMode(g, path, st, req.mode) : req.mode),
+      { path: dir.meta.dir, ino: dir.ino }
+    );
+    return at !== undefined;
+  }
+
+  private namedDirectory(meta: Extract<HeldMeta, { dir: string }>): OpenDirectory | undefined {
+    const lookup = async (path: string) => {
+      await this.replacements?.landed?.(path);
+      return this.heldStat({ path });
+    };
+    if (meta.preopen === undefined) return undefined;
+    if (meta.rootId !== undefined) return new OpenDirectory({ dir: meta.dir }, meta.rootId, lookup);
+    if (meta.preopen !== '.' && meta.preopen !== './') return undefined;
+    const cwd = this.options.cwdRoute?.();
+    return cwd ? new OpenDirectory({ dir: cwd.root }, cwd.id, lookup) : undefined;
+  }
+
+  private async namedDirectoryMetadata(
+    meta: Extract<HeldMeta, { dir: string }>,
+    req: Extract<DirectoryChange, { op: 'fd-chmod' }>
+  ): Promise<SyncFsResult> {
+    for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
+      const dir = this.namedDirectory(meta);
+      if (!dir) return this.fdMetadata({ path: meta.dir }, req);
+      try {
+        return await this.directoryMetadata(dir, req);
+      } catch (err) {
+        const now = meta.rootId === undefined ? this.options.cwdRoute?.() : undefined;
+        const moved = now !== undefined && now !== null && now.root !== dir.meta.dir;
+        if ((err as { code?: unknown })?.code !== 'ENOENT' || !moved) throw err;
+      }
     }
     throw new KernelError('EAGAIN');
   }
@@ -3000,7 +3063,7 @@ export class WasmProcess {
     }
     if (!meta || !('dir' in meta) || meta.preopen !== undefined || !heldDirectoryPath(meta.dir))
       return this.reserveFile(fd, min, heldFile(meta));
-    if (!this.options.guard && directoryId !== undefined)
+    if (!this.options.guard && directoryId !== undefined && !this.heldFs().chmodDirectory)
       return this.reserveDirectory(fd, min, meta, directoryId, ticket);
     return this.unmissed(
       async () => meta.dir,
@@ -3127,6 +3190,9 @@ export class WasmProcess {
     const dir = directories.get(open);
     if (dir) return this.directoryMetadata(dir, req);
     const file = open.file;
+    const named = file.heldMeta;
+    if (req.op === 'fd-chmod' && named && 'dir' in named && heldDirectoryPath(named.dir))
+      return this.namedDirectoryMetadata(named, req);
     if (file.device) {
       const { op: _, fd: __, ...change } = req;
       return this.devMeta(file.device.path, change);

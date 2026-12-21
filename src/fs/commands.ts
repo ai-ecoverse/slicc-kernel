@@ -114,6 +114,13 @@ function permissionLookups(fs: KernelFs) {
   };
 }
 
+function directoryModes(fs: KernelFs): Pick<KernelFs, 'chmodDirectory' | 'chmodIdentified'> {
+  return {
+    ...(fs.chmodDirectory && { chmodDirectory: fs.chmodDirectory.bind(fs) }),
+    ...(fs.chmodIdentified && { chmodIdentified: fs.chmodIdentified.bind(fs) }),
+  };
+}
+
 export function withCommandDirs(
   fs: KernelFs,
   names: () => Promise<ReadonlySet<string>>,
@@ -283,6 +290,7 @@ export function withCommandDirs(
     ...(fs.append ? { append: fs.append.bind(fs) } : {}),
     ...(fs.hasOwner ? { hasOwner: fs.hasOwner.bind(fs) } : {}),
     chmod: (path, mode) => fs.chmod(path, mode),
+    ...directoryModes(fs),
     utimes: (path, atime, mtime) => fs.utimes(path, atime, mtime),
     lutimes: (path, atime, mtime) => lutimesOf(fs, path, atime, mtime),
     ...(ranged

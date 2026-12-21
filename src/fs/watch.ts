@@ -1,5 +1,8 @@
 import {
   type CopyOptions,
+  type DirectoryEntry,
+  type DirectoryMode,
+  type FsStat,
   type KernelFs,
   lutimesOf,
   type MkdirOptions,
@@ -302,6 +305,33 @@ export class FsWatchers {
     watcher.notify(paths.length > WATCH_BATCH_LIMIT ? { overflow: true } : { paths });
   }
 
+  private changedDirectory(at: string | undefined): void {
+    if (at === undefined) return;
+    this.report([at]);
+    this.emit('change', [at]);
+  }
+
+  private chmodDirectory(fs: KernelFs): Pick<KernelFs, 'chmodDirectory' | 'chmodIdentified'> {
+    const run = fs.chmodDirectory?.bind(fs);
+    const identified = fs.chmodIdentified?.bind(fs);
+    return {
+      ...(run && {
+        chmodDirectory: async (ref: object, mode: DirectoryMode, named?: DirectoryEntry) => {
+          const at = await run(ref, mode, named);
+          this.changedDirectory(at);
+          return at;
+        },
+      }),
+      ...(identified && {
+        chmodIdentified: async (path: string, mode: number, expected: Pick<FsStat, 'ino'>) => {
+          const done = await identified(path, mode, expected);
+          this.changedDirectory(done ? normalizePath(path) : undefined);
+          return done;
+        },
+      }),
+    };
+  }
+
   wrap(
     fs: KernelFs,
     retiring?: (
@@ -453,6 +483,7 @@ export class FsWatchers {
       ),
       symlink: reshaping(after(fs.symlink.bind(fs), (_target, path) => [path], 'rename')),
       chmod: after(fs.chmod.bind(fs), (path) => [path], 'change'),
+      ...this.chmodDirectory(fs),
       ...(fs.chown ? { chown: after(fs.chown.bind(fs), (path) => [path], 'change') } : {}),
       utimes: after(fs.utimes.bind(fs), (path) => [path], 'change'),
       lutimes: after(
