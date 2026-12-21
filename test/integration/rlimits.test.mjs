@@ -436,3 +436,28 @@ test('with users off, every process may raise a hard limit it lowered (#2729)', 
     { status: 0, stdout: lines('set ok', 'set ok', 'get 64 200'), stderr: '' }
   );
 });
+
+for (const users of ['enforce', 'off']) {
+  test(`sudo runs its command with the caller's limits, a lowered hard limit too, with users ${users} (#2729)`, {
+    timeout: 300_000,
+  }, async (t) => {
+    const kernel = await boot(t, { users, approve: () => 'once' }, ['wasm-bash', 'wasm-coreutils']);
+    const as = users === 'enforce' ? { user: 'cone' } : {};
+    if (users === 'enforce') {
+      await kernel.users.add({ name: 'cone', groups: ['sudo'] });
+      const rule =
+        "printf 'NOPASSWD cone Cmnd *\\n' > /etc/sudoers.d/cone && chmod 440 /etc/sudoers.d/cone";
+      assert.equal((await kernel.run(['bash', '-c', rule], { cwd: '/' })).status, 0);
+    }
+    const script = 'sudo rlimit-wasix get 7 get 4; sudo rlimit-js get 7; sudo rlimit-em get 4';
+    const got = await kernel.run(
+      ['rlimit-js', 'set', '7', '64', '100', 'set', '4', '5', '6', 'run', 'bash', '-c', script],
+      { cwd: '/tmp', ...as }
+    );
+    assert.equal(got.stderr, '');
+    assert.match(
+      got.stdout,
+      /^set ok\nset ok\nget 64 100\nget 5 6\nget 64 100\nget 5 6\nrun 0 0 \d+\n$/
+    );
+  });
+}
