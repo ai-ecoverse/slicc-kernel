@@ -15,7 +15,8 @@
                FixOlder: a live tab without the marker refuses at once (NoModificationAllowedError).
      Ask       posts the ask with its own asker lock held.
      Hear      collects the answers; a tab whose alive lock is gone needs none (DropDead).
-               FixTimeout: after RELEASE_WAIT_MS it gives up (TimeoutError) instead of waiting.
+               Tick counts the wait; FixTimeout: at Cap ticks (timeoutMs) it gives up
+               (TimeoutError) instead of waiting on. WaitCapped: no wait outlasts the cap.
      Write     once every live tab answered ok: removes P and writes N there (write()).
      Done      releases its asker lock (also when its page closes: Gone).
    A kernel tab that hears the ask (onRelease):
@@ -58,9 +59,10 @@ Descs == {"d0", "d1", "d2", "n1"}
 Kernel(d) == CASE d = "d0" -> "K0" [] d \in {"d1", "n1"} -> "K1" [] OTHER -> "K2"
 Initial == {"d1", "d2"} \cup (IF Old THEN {"d0"} ELSE {})
 Writes == 2
+Cap == 2
 
-VARIABLES at, D, alive, hung, rq, ans, marked, gate, ev
-vars == <<at, D, alive, hung, rq, ans, marked, gate, ev>>
+VARIABLES at, D, alive, hung, rq, waited, ans, marked, gate, ev
+vars == <<at, D, alive, hung, rq, waited, ans, marked, gate, ev>>
 
 Desc0 == [st |-> "closed", own |-> None, n |-> 0, stale |-> FALSE]
 Open0(o) == [st |-> "open", own |-> o, n |-> 0, stale |-> FALSE]
@@ -71,6 +73,7 @@ Init ==
   /\ alive = Kernels
   /\ hung = FALSE
   /\ rq = [st |-> "idle", waits |-> {}]
+  /\ waited = 0
   /\ ans = [k \in Speakers |-> "none"]
   /\ marked = [k \in Speakers |-> FALSE]
   /\ gate = [k \in Speakers |-> FALSE]
@@ -84,19 +87,26 @@ Look ==
   /\ IF FixOlder /\ (alive \ Speakers) # {}
      THEN rq' = [rq EXCEPT !.st = "refused"]
      ELSE rq' = [st |-> "asking", waits |-> alive \cap Speakers]
-  /\ UNCHANGED <<at, D, alive, hung, ans, marked, gate, ev>>
+  /\ UNCHANGED <<waited, at, D, alive, hung, ans, marked, gate, ev>>
 
 DropDead ==
   /\ rq.st = "asking"
   /\ \E k \in rq.waits : k \notin alive /\ rq' = [rq EXCEPT !.waits = @ \ {k}]
-  /\ UNCHANGED <<at, D, alive, hung, ans, marked, gate, ev>>
+  /\ UNCHANGED <<waited, at, D, alive, hung, ans, marked, gate, ev>>
+
+Tick ==
+  /\ rq.st = "asking"
+  /\ \E k \in rq.waits : ans[k] = "none"
+  /\ waited < (IF FixTimeout THEN Cap ELSE Cap + 1)
+  /\ waited' = waited + 1
+  /\ UNCHANGED <<at, D, alive, hung, rq, ans, marked, gate, ev>>
 
 Timeout ==
   /\ FixTimeout
-  /\ rq.st = "asking"
+  /\ rq.st = "asking" /\ waited = Cap
   /\ \E k \in rq.waits : ans[k] = "none"
   /\ rq' = [rq EXCEPT !.st = "timedout"]
-  /\ UNCHANGED <<at, D, alive, hung, ans, marked, gate, ev>>
+  /\ UNCHANGED <<waited, at, D, alive, hung, ans, marked, gate, ev>>
 
 Heard(k) == k \notin rq.waits \/ ans[k] = "ok"
 
@@ -105,13 +115,13 @@ Write ==
   /\ \A k \in rq.waits : Heard(k)
   /\ at' = "N"
   /\ rq' = [rq EXCEPT !.st = "written"]
-  /\ UNCHANGED <<D, alive, hung, ans, marked, gate, ev>>
+  /\ UNCHANGED <<waited, D, alive, hung, ans, marked, gate, ev>>
 
 Done ==
   /\ rq.st \in {"written", "timedout"}
   /\ rq' = [rq EXCEPT !.st = "done"]
   /\ gate' = [k \in Speakers |-> FALSE]
-  /\ UNCHANGED <<at, D, alive, hung, ans, marked, ev>>
+  /\ UNCHANGED <<waited, at, D, alive, hung, ans, marked, ev>>
 
 Writing(k) == \E d \in Descs : Kernel(d) = k /\ D[d].st = "writing"
 
@@ -123,24 +133,24 @@ Mark(k) ==
   /\ gate' = [gate EXCEPT ![k] = FixGate]
   /\ D' = [d \in Descs |-> IF FixMark /\ Kernel(d) = k /\ IsOpen(d) /\ D[d].own = at
                            THEN [D[d] EXCEPT !.stale = TRUE] ELSE D[d]]
-  /\ UNCHANGED <<at, alive, hung, rq, ans, ev>>
+  /\ UNCHANGED <<waited, at, alive, hung, rq, ans, ev>>
 
 Answer(k) ==
   /\ k \in alive /\ ~(hung /\ k = "K2") /\ marked[k] /\ ans[k] = "none" /\ rq.st = "asking"
   /\ ans' = [ans EXCEPT ![k] = "ok"]
-  /\ UNCHANGED <<at, D, alive, hung, rq, marked, gate, ev>>
+  /\ UNCHANGED <<waited, at, D, alive, hung, rq, marked, gate, ev>>
 
 Lease(k) ==
   /\ ~FixLease
   /\ gate[k] /\ ans[k] = "ok"
   /\ gate' = [gate EXCEPT ![k] = FALSE]
-  /\ UNCHANGED <<at, D, alive, hung, rq, ans, marked, ev>>
+  /\ UNCHANGED <<waited, at, D, alive, hung, rq, ans, marked, ev>>
 
 Reopen(d) ==
   /\ d = "n1" /\ Live(d) /\ D[d].st = "closed"
   /\ ~gate[Kernel(d)]
   /\ D' = [D EXCEPT ![d] = Open0(at)]
-  /\ UNCHANGED <<at, alive, hung, rq, ans, marked, gate, ev>>
+  /\ UNCHANGED <<waited, at, alive, hung, rq, ans, marked, gate, ev>>
 
 WriteStart(d) ==
   /\ Live(d) /\ D[d].st = "open" /\ D[d].n < Writes
@@ -149,29 +159,29 @@ WriteStart(d) ==
           /\ D' = [D EXCEPT ![d].n = @ + 1]
      ELSE /\ D' = [D EXCEPT ![d].st = "writing"]
           /\ UNCHANGED ev
-  /\ UNCHANGED <<at, alive, hung, rq, ans, marked, gate>>
+  /\ UNCHANGED <<waited, at, alive, hung, rq, ans, marked, gate>>
 
 WriteCommit(d) ==
   /\ Live(d) /\ D[d].st = "writing"
   /\ ev' = ev \cup {<<d, "w", at>>}
   /\ D' = [D EXCEPT ![d].st = "open", ![d].n = @ + 1]
-  /\ UNCHANGED <<at, alive, hung, rq, ans, marked, gate>>
+  /\ UNCHANGED <<waited, at, alive, hung, rq, ans, marked, gate>>
 
 Close(d) ==
   /\ Live(d) /\ D[d].st = "open"
   /\ D' = [D EXCEPT ![d].st = "done"]
-  /\ UNCHANGED <<at, alive, hung, rq, ans, marked, gate, ev>>
+  /\ UNCHANGED <<waited, at, alive, hung, rq, ans, marked, gate, ev>>
 
 Die ==
   /\ Dies /\ "K2" \in alive
   /\ alive' = alive \ {"K2"}
   /\ gate' = [gate EXCEPT !["K2"] = FALSE]
-  /\ UNCHANGED <<at, D, hung, rq, ans, marked, ev>>
+  /\ UNCHANGED <<waited, at, D, hung, rq, ans, marked, ev>>
 
 Hang ==
   /\ Hangs /\ ~hung /\ "K2" \in alive
   /\ hung' = TRUE
-  /\ UNCHANGED <<at, D, alive, rq, ans, marked, gate, ev>>
+  /\ UNCHANGED <<waited, at, D, alive, rq, ans, marked, gate, ev>>
 
 Settled ==
   /\ rq.st \in {"refused", "done"}
@@ -180,7 +190,7 @@ Settled ==
 Idle == Settled /\ UNCHANGED vars
 
 Next ==
-  \/ Look \/ DropDead \/ Timeout \/ Write \/ Done \/ Die \/ Hang
+  \/ Look \/ DropDead \/ Tick \/ Timeout \/ Write \/ Done \/ Die \/ Hang
   \/ \E k \in Speakers : Mark(k) \/ Answer(k) \/ Lease(k)
   \/ \E d \in Descs : Reopen(d) \/ WriteStart(d) \/ WriteCommit(d) \/ Close(d)
   \/ Idle
@@ -189,6 +199,8 @@ Spec == Init /\ [][Next]_vars
 
 NoForeignWrite == \A e \in ev : e[1] # "d0" /\ e[2] = "w" => e[3] = D[e[1]].own
 NoForeignWriteAll == \A e \in ev : e[2] = "w" => e[3] = D[e[1]].own
+WaitCapped == waited <= Cap
+
 NoStaleWhileUnasked == \A e \in ev : e[2] = "stale" => marked[Kernel(e[1])]
 
 NotReachWritten == rq.st # "written"

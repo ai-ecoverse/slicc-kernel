@@ -84,7 +84,7 @@
      src/kernel/vfs-file.ts VfsNode.pwrite b1918ae9
      src/kernel/vfs-file.ts VfsNode.landed 75ff6f9a
      src/kernel/vfs-file.ts VfsNode.markDirty 5a6958d0
-     src/kernel/vfs-file.ts VfsNode.flush 7123c152
+     src/kernel/vfs-file.ts VfsNode.flush 0d852cdc
      src/process/wasi/wasi-files.ts FileBuffer.crowded 4cb7c8fc
      src/process/wasi/wasi-files.ts FileBuffer.exact 9f71ab31
      src/process/wasi/wasi-files.ts FileBuffer.size c16d0dc8

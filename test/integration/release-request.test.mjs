@@ -3,8 +3,12 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createNodeKernel, memoryRoot, requestRelease } from '../../dist/node.js';
-import { setTestRootChannel } from '../../dist/testing.js';
+import * as kernels from '../../dist/node.js';
+import * as testing from '../../dist/testing.js';
+
+const { createNodeKernel, memoryRoot } = kernels;
+const requestRelease = (...args) => kernels.requestRelease(...args);
+const setTestRootChannel = (name) => testing.setTestRootChannel?.(name);
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 const JSPI =
@@ -343,6 +347,7 @@ test(
     channel.postMessage({
       releaseAsk: { id: 'v2', path: '/f', reason: 'replace', asker: `${name}#asker:v2`, v: 2 },
     });
-    assert.equal(await answer, 'version');
+    const late = new Promise((resolve) => setTimeout(() => resolve('no answer'), 5000).unref());
+    assert.equal(await Promise.race([answer, late]), 'version');
   }
 );
