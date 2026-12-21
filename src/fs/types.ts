@@ -225,6 +225,8 @@ export interface KernelFs {
   holdCounts?(): { mine: number; peers: number; sent: number; held: string[] } | undefined;
   peerHolds?(listener: (paths: string[]) => void): void;
   rehold?(from: string, to: string): void;
+  onRelease?(releasing: (path: string) => Promise<() => void>): void;
+  writesLanded?(path: string): Promise<void>;
   peerKeeps?(): PeerKeeps | undefined;
   servePeerKeeps?(
     instance: string,

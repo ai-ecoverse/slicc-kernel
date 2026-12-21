@@ -31,6 +31,7 @@ import {
   lockManager,
   type PeerRename,
   RENAME_ACK_MAX_MS,
+  type Releasing,
   type RemoteChange,
   type RemoteListener,
   RemoteWatch,
@@ -761,6 +762,14 @@ export class OpfsFs implements KernelFs {
 
   remoteChanges(listener: RemoteListener): () => void {
     return this.remote?.listen(listener) ?? (() => {});
+  }
+
+  onRelease(releasing: Releasing): void {
+    if (this.remote) this.remote.releasing = releasing;
+  }
+
+  writesLanded(path: string): Promise<void> {
+    return this.writesDrained(normalizePath(path));
   }
 
   announceHolds(

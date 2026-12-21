@@ -46,7 +46,7 @@
    src/mount/mount-fs.ts MountTable.atDirectory cd54c2b0
    src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
    src/kernel/process.ts WasmProcess.spawnOpen ee16676c
-   src/kernel/process.ts WasmProcess.openNamed 104eeef0
+   src/kernel/process.ts WasmProcess.openNamed 3450b8a5
    src/kernel/process.ts WasmProcess.bindNamedFifo 1b8e35ca
    src/kernel/process.ts WasmProcess.bindFifo 3b64b7c2
    src/kernel/process.ts WasmProcess.openVfs f040ed38

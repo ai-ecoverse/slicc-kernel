@@ -19,6 +19,25 @@ export const MOURN_RETRY_MS = 100;
 export const RENAME_ACK_MAX_MS = 10_000;
 export const ANNOUNCE_POLL_MS = 20;
 export const JOIN_WAIT_MS = 10_000;
+export const RELEASE_VERSION = 1;
+
+export interface ReleaseAsk {
+  id: string;
+  path: string;
+  reason: 'replace' | 'remove';
+  asker: string;
+  v: number;
+}
+
+export type Releasing = (path: string, reason: ReleaseAsk['reason']) => Promise<() => void>;
+
+export function releaseMarker(name: string, tab: string): string {
+  return `${name}#release:${tab}`;
+}
+
+export function askerLock(name: string, id: string): string {
+  return `${name}#asker:${id}`;
+}
 
 interface WatchMessage {
   hello?: string;
@@ -41,6 +60,7 @@ interface WatchMessage {
   keeping?: { paths: string[] };
   kept?: { items: PeerKept[]; paths?: string[] };
   instance?: string;
+  releaseAsk?: ReleaseAsk;
 }
 
 export interface PeerKept {
@@ -113,6 +133,7 @@ export class RemoteWatch {
   holdsChanged: (() => void) | undefined;
   renaming: ((rename: PeerRename) => Promise<void>) | undefined;
   renamed: ((lock: string) => void) | undefined;
+  releasing: Releasing | undefined;
   private readonly ackers = new Set<string>();
   private told: boolean | undefined;
   private counted = 0;
@@ -131,6 +152,7 @@ export class RemoteWatch {
     this.channel = new BroadcastChannel(name);
     this.channel.onmessage = ({ data }) => this.receive(data as WatchMessage);
     (this.channel as BroadcastChannel & { unref?: () => void }).unref?.();
+    void this.locks?.request(releaseMarker(name, this.tab), () => new Promise<void>(() => {}));
     const granted = new Promise<void>((resolve) => {
       void this.locks?.request(this.lockOf(this.tab), () => {
         this.send();
@@ -267,6 +289,26 @@ export class RemoteWatch {
       this.acked(data.ack, data.from);
     }
     if (data.changed !== undefined) this.emit({ paths: data.changed, trees: [], content: true });
+    if (data.releaseAsk !== undefined) void this.releaseAsked(data.releaseAsk);
+  }
+
+  private async releaseAsked(ask: ReleaseAsk): Promise<void> {
+    const answer = (verdict: { ok: true } | { refused: string }) =>
+      this.channel.postMessage({ releaseAnswer: ask.id, tab: this.tab, ...verdict });
+    if (ask.v !== RELEASE_VERSION || typeof ask.path !== 'string' || !this.releasing) {
+      answer({ refused: ask.v === RELEASE_VERSION ? 'busy' : 'version' });
+      return;
+    }
+    let end: () => void;
+    try {
+      end = await this.releasing(ask.path, ask.reason);
+    } catch {
+      answer({ refused: 'busy' });
+      return;
+    }
+    answer({ ok: true });
+    if (this.locks) void this.locks.request(ask.asker, async () => end());
+    else end();
   }
 
   private arrived(peer: string): void {

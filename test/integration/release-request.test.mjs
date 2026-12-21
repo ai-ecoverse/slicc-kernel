@@ -1,0 +1,348 @@
+import assert from 'node:assert/strict';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createNodeKernel, memoryRoot, requestRelease } from '../../dist/node.js';
+import { setTestRootChannel } from '../../dist/testing.js';
+
+const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
+const JSPI =
+  typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function';
+const TIMEOUT = { timeout: 600_000 };
+
+const ASYNC_HOLDER = `export default async function main(ctx) {
+  const [, path, dir] = ctx.argv;
+  const enc = (s) => new TextEncoder().encode(s);
+  const wait = async (name) => {
+    while (!(await ctx.fs.exists(dir + '/' + name))) await new Promise((r) => setTimeout(r, 5));
+  };
+  const tried = async (op) => {
+    try {
+      return (await op()) ?? 'ok';
+    } catch (err) {
+      return String(err?.code ?? err);
+    }
+  };
+  const f = await ctx.open(path, { read: true, write: true });
+  await f.write(0, enc('HELD-1'));
+  await f.sync();
+  await ctx.fs.writeFile(dir + '/opened', '');
+  await wait('made');
+  const w = await tried(async () => void (await f.write(6, enc('H2')), await f.sync()));
+  const c = await tried(() => f.close());
+  await ctx.fs.writeFile(dir + '/closed', 'write=' + w + ' close=' + c);
+}
+`;
+
+const SYNC_HOLDER = `export default async function main(ctx) {
+  const [, path, dir] = ctx.argv;
+  const s = ctx.sync;
+  const enc = (t) => new TextEncoder().encode(t);
+  const nap = new Int32Array(new SharedArrayBuffer(4));
+  const wait = (name) => {
+    while (!s.fs.exists(dir + '/' + name)) Atomics.wait(nap, 0, 0, 5);
+  };
+  const tried = (op) => {
+    try {
+      return op() ?? 'ok';
+    } catch (err) {
+      return String(err?.code ?? err);
+    }
+  };
+  const f = s.open(path, { read: true, write: true });
+  f.write(0, enc('HELD-1'));
+  f.sync();
+  s.fs.writeFile(dir + '/opened', '');
+  wait('made');
+  const w = tried(() => void (f.write(6, enc('H2')), f.sync()));
+  const c = tried(() => f.close());
+  s.fs.writeFile(dir + '/closed', 'write=' + w + ' close=' + c);
+}
+`;
+
+const OPENER = (dir) => `exec 4<>${dir}/k; : > ${dir}/reopened; printf LATER >&4; exec 4>&-`;
+
+const PYTHON = (dir, threaded) =>
+  [
+    'import os, time, threading',
+    `d = '${dir}'`,
+    "fd = os.open(d + '/k', os.O_RDWR)",
+    "os.write(fd, b'HELD-1')",
+    'os.fsync(fd)',
+    "open(d + '/opened', 'w').close()",
+    'while not os.path.exists(d + "/made"): time.sleep(0.005)',
+    'def tried(op):',
+    '    try:',
+    '        return op()',
+    '    except OSError as e:',
+    "        return 'errno%d' % e.errno",
+    'out = {}',
+    "def late(): out['w'] = tried(lambda: (os.pwrite(fd, b'H2', 6), os.fsync(fd)) and 'ok')",
+    threaded ? 't = threading.Thread(target=late); t.start(); t.join()' : 'late()',
+    "c = tried(lambda: os.close(fd) or 'ok')",
+    "open(d + '/closed', 'w').write('write=%s close=%s' % (out['w'], c))",
+  ].join('\n');
+
+const BASH = (dir) =>
+  `exec 3<>${dir}/k; printf HELD-1 >&3; : > ${dir}/opened; until [ -e ${dir}/made ]; do :; done; printf H2 >&3 2>/dev/null; exec 3>&-; : > ${dir}/closed`;
+
+async function install(kernel, name, skip) {
+  const base = new URL(`${name}/`, modules);
+  const entries = await readdir(base, { recursive: true, withFileTypes: true });
+  for (const entry of entries.filter((e) => e.isFile())) {
+    const file = join(entry.parentPath, entry.name);
+    const rel = relative(fileURLToPath(base), file);
+    if (skip?.test(rel)) continue;
+    await kernel.writeFile(`/node_modules/@ai-ecoverse/${name}/${rel}`, await readFile(file));
+  }
+}
+
+let rooms = 0;
+
+async function booted(t, options = {}, python = false) {
+  const metadata = `release-${process.pid}-${rooms++}`;
+  setTestRootChannel(`slicc-kernel-dirs:${metadata}`);
+  const root = memoryRoot();
+  const kernel = await createNodeKernel({ root, ...options });
+  setTestRootChannel(undefined);
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+  if (python) await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  for (const [name, source] of [
+    ['holder', ASYNC_HOLDER],
+    ['syncholder', SYNC_HOLDER],
+  ]) {
+    await kernel.writeFile(
+      `/node_modules/${name}/package.json`,
+      JSON.stringify({ name, slicc: { commands: { [name]: { abi: 'js', module: 'main.mjs' } } } })
+    );
+    await kernel.writeFile(`/node_modules/${name}/main.mjs`, source);
+  }
+  return { root, kernel, metadata, n: 0 };
+}
+
+async function dirOf(root, path, create = false) {
+  let at = root;
+  for (const part of path.split('/').filter(Boolean))
+    at = await at.getDirectoryHandle(part, { create });
+  return at;
+}
+
+async function stored(root, path) {
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  try {
+    const dir = await dirOf(root, path.slice(0, path.lastIndexOf('/')));
+    return await (await (await dir.getFileHandle(name)).getFile()).text();
+  } catch (err) {
+    return err?.name === 'NotFoundError' ? 'absent' : String(err);
+  }
+}
+
+async function put(root, path, text) {
+  const dir = await dirOf(root, path.slice(0, path.lastIndexOf('/')), true);
+  const file = await dir.getFileHandle(path.slice(path.lastIndexOf('/') + 1), { create: true });
+  const w = await file.createWritable();
+  await w.write(text);
+  await w.close();
+}
+
+async function until(root, path) {
+  for (let i = 0; i < 24000; i++) {
+    if ((await stored(root, path)) !== 'absent') return;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error(`${path} never appeared`);
+}
+
+const HOLDERS = {
+  js: (dir) => ['holder', `${dir}/k`, dir],
+  jssync: (dir) => ['syncholder', `${dir}/k`, dir],
+  bash: (dir) => ['bash', '-c', BASH(dir)],
+  python: (dir) => ['python3', '-c', PYTHON(dir, false)],
+  pthread: (dir) => ['python3', '-c', PYTHON(dir, true)],
+};
+
+const STALE = {
+  js: 'write=ESTALE close=ok',
+  jssync: 'write=ESTALE close=ok',
+  bash: '',
+  python: /^write=errno72 /,
+  pthread: /^write=errno72 /,
+};
+
+async function released(k, holder, reason) {
+  const dir = `/w${k.n++}`;
+  await k.kernel.writeFile(`${dir}/k`, 'ORIGINAL');
+  const held = k.kernel.run(HOLDERS[holder](dir), { cwd: '/' });
+  await until(k.root, `${dir}/opened`);
+  let opener;
+  const wrote = await requestRelease(`${dir}/k`, { reason, metadata: k.metadata }, async () => {
+    opener = k.kernel.run(['bash', '-c', OPENER(dir)], { cwd: '/' });
+    await new Promise((r) => setTimeout(r, 100));
+    const early = await stored(k.root, `${dir}/reopened`);
+    if (reason === 'replace') await put(k.root, `${dir}/k`, 'RESTORED');
+    else await (await dirOf(k.root, dir)).removeEntry('k');
+    return early;
+  });
+  await k.kernel.writeFile(`${dir}/made`, '');
+  await until(k.root, `${dir}/closed`);
+  const h = await held;
+  assert.equal(h.status, 0, h.stderr);
+  const o = await opener;
+  return {
+    reopenedEarly: wrote !== 'absent',
+    old: await stored(k.root, `${dir}/closed`),
+    opener: o.status === 0 ? 'ok' : o.stderr.trim(),
+    at: await stored(k.root, `${dir}/k`),
+  };
+}
+
+const told = (want, got) =>
+  (typeof want === 'string' ? want === got : want.test(got)) ? 'ESTALE' : got;
+
+const RUNTIMES = [
+  ['Emscripten glue', {}],
+  ['Emscripten kernel', { emscripten: 'kernel' }],
+  ['JSPI', { emscripten: 'kernel', blocking: 'async' }],
+];
+
+for (const [runtime, options] of RUNTIMES)
+  for (const holder of Object.keys(HOLDERS)) {
+    if (runtime === 'JSPI' && holder.startsWith('js')) continue;
+    test(`${runtime}: requestRelease to replace a file ${holder} holds open lets the page write it once every kernel tab has let go: the open descriptor answers ESTALE after, its write never reaches the new bytes, and a new open waits for the request to end (#2676)`, {
+      ...TIMEOUT,
+      skip: runtime === 'JSPI' && !JSPI && 'this Node has no WebAssembly.Suspending (JSPI)',
+    }, async (t) => {
+      const k = await booted(t, options, holder.startsWith('p'));
+      const got = await released(k, holder, 'replace');
+      assert.deepEqual(
+        { ...got, old: told(STALE[holder], got.old) },
+        {
+          reopenedEarly: false,
+          old: 'ESTALE',
+          opener: 'ok',
+          at: 'LATERRED',
+        }
+      );
+    });
+  }
+
+test(
+  'requestRelease to remove a file a JS program holds open lets the page remove it, and the descriptor answers ESTALE after (#2676)',
+  TIMEOUT,
+  async (t) => {
+    const k = await booted(t);
+    const got = await released(k, 'js', 'remove');
+    assert.deepEqual(got, {
+      reopenedEarly: false,
+      old: 'write=ESTALE close=ok',
+      opener: 'ok',
+      at: 'LATER',
+    });
+  }
+);
+
+function fakeTab(name, { speaks, answers = false }) {
+  const tab = crypto.randomUUID();
+  const ends = [];
+  const hold = (lock) =>
+    new Promise((granted) => {
+      void navigator.locks.request(lock, () => {
+        granted();
+        return new Promise((end) => ends.push(end));
+      });
+    });
+  const channel = new BroadcastChannel(name);
+  if (answers)
+    channel.onmessage = ({ data }) => {
+      if (data?.releaseAsk)
+        channel.postMessage({ releaseAnswer: data.releaseAsk.id, tab, ok: true });
+    };
+  return {
+    ready: Promise.all([
+      ...(speaks ? [hold(`${name}#release:${tab}`)] : []),
+      hold(`${name}:${tab}`),
+    ]),
+    close: () => {
+      for (const end of ends) end();
+      channel.close();
+    },
+  };
+}
+
+test(
+  'requestRelease with no kernel tab on the root writes at once, with an older kernel tab refuses with NoModificationAllowedError, with a tab that never answers gives up with TimeoutError, waits for a tab that dies, and an aborted signal stops it; the write runs only when every tab let go (#2676)',
+  TIMEOUT,
+  async (t) => {
+    const metadata = `release-fake-${process.pid}`;
+    const name = `slicc-kernel-dirs:${metadata}:watch`;
+    const runs = [];
+    const ask = (extra = {}) =>
+      requestRelease('/f', { reason: 'replace', metadata, ...extra }, async () => {
+        runs.push(extra.label ?? 'write');
+        return 'wrote';
+      }).then(
+        (v) => v,
+        (err) => err.name
+      );
+    const got = { alone: await ask({ label: 'alone' }) };
+    const older = fakeTab(name, { speaks: false });
+    await older.ready;
+    got.older = await ask({ label: 'older' });
+    older.close();
+    const silent = fakeTab(name, { speaks: true });
+    await silent.ready;
+    got.silent = await ask({ label: 'silent', timeoutMs: 300 });
+    const dying = fakeTab(name, { speaks: true });
+    await dying.ready;
+    setTimeout(() => dying.close(), 200);
+    silent.close();
+    got.dying = await ask({ label: 'dying', timeoutMs: 5000 });
+    const answering = fakeTab(name, { speaks: true, answers: true });
+    await answering.ready;
+    got.answered = await ask({ label: 'answered' });
+    const stop = new AbortController();
+    const quiet = fakeTab(name, { speaks: true });
+    await quiet.ready;
+    setTimeout(() => stop.abort(), 100);
+    got.aborted = await ask({ label: 'aborted', signal: stop.signal, timeoutMs: 5000 });
+    quiet.close();
+    answering.close();
+    t.after(() => undefined);
+    assert.deepEqual(
+      [got, runs],
+      [
+        {
+          alone: 'wrote',
+          older: 'NoModificationAllowedError',
+          silent: 'TimeoutError',
+          dying: 'wrote',
+          answered: 'wrote',
+          aborted: 'AbortError',
+        },
+        ['alone', 'dying', 'answered'],
+      ]
+    );
+  }
+);
+
+test(
+  'a kernel tab refuses a release request of a protocol version it does not speak (#2676)',
+  TIMEOUT,
+  async (t) => {
+    const k = await booted(t);
+    const name = `slicc-kernel-dirs:${k.metadata}:watch`;
+    const channel = new BroadcastChannel(name);
+    t.after(() => channel.close());
+    const answer = new Promise((resolve) => {
+      channel.onmessage = ({ data }) => {
+        if (data?.releaseAnswer === 'v2') resolve(data.refused ?? 'ok');
+      };
+    });
+    channel.postMessage({
+      releaseAsk: { id: 'v2', path: '/f', reason: 'replace', asker: `${name}#asker:v2`, v: 2 },
+    });
+    assert.equal(await answer, 'version');
+  }
+);

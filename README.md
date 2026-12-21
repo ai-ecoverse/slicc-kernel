@@ -203,6 +203,24 @@ A facade is a loopback port that only programs in the kernel can reach, and whos
 
 In Node and in a Durable Object, an open file stays the file it opened: reads, writes and appends through the descriptor follow it when it or its directory is renamed, and never reach a file that later takes its name. Once that file is gone (removed through the root around the kernel, replaced, or moved by another kernel that had to copy it), they fail with `ESTALE`, and so do `fsync` and `close` for unwritten bytes, which a JS program keeps. In the browser a descriptor still follows its name, because OPFS can't tell a file from the one that replaced it.
 
+### Replacing files from the page
+
+A page or service worker that replaces or removes a file in the kernel's tree (an installer, a restore) should ask the kernel tabs to let go of it first:
+
+```js
+import { requestRelease } from '@ai-ecoverse/slicc-kernel';
+
+await requestRelease('/os/app.js', { reason: 'replace' }, async () => {
+  const root = await navigator.storage.getDirectory();
+  const file = await (await root.getDirectoryHandle('os')).getFileHandle('app.js');
+  const w = await file.createWritable();
+  await w.write(bytes);
+  await w.close();
+});
+```
+
+Every kernel tab on the root finishes the writes in flight to that path (a file, or a whole tree), and from then on the descriptors open on it answer `ESTALE` instead of reaching the new bytes. Opens of the path wait until your callback has settled. Pass the `metadata` name you gave `createKernel`, if any, an `AbortSignal` as `signal`, and `timeoutMs` (2000 by default). It rejects without calling you with a `DOMException`: `NoModificationAllowedError` when a tab refuses or runs a kernel too old to answer, `TimeoutError` when a tab doesn't answer in time, `AbortError` when the signal aborts. A tab that closes meanwhile isn't waited for.
+
 ### Mounts
 
 `kernel.mount({ type, source, target, options })` mounts a file system on an existing directory, for every process. `kernel.umount(target)` and `kernel.mounts()` do what you'd expect, and programs can also call `mount(2)` themselves unless `processMounts: false`.

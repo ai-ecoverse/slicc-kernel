@@ -474,6 +474,14 @@ export class UnlinkedKeeper {
     };
   }
 
+  hold(path: string, until: Promise<void>): void {
+    const mine: Replacing = { done: until, sealed: false };
+    this.replacing.set(path, mine);
+    void until.then(() => {
+      if (this.replacing.get(path) === mine) this.replacing.delete(path);
+    });
+  }
+
   async settled(path: string): Promise<void> {
     for (let p = path; this.replacing.size > 0; p = parentOf(p)) {
       await this.replacing.get(p)?.done;

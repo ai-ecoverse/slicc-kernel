@@ -105,6 +105,7 @@ export interface VfsFileOptions {
   dev?: number;
   heldSize?: number;
   bound?: object;
+  stale?: true;
 }
 
 export interface VersionPin {
@@ -153,7 +154,7 @@ export class VfsNode {
 
   made = false;
 
-  private revoked = false;
+  private revoked: 'EIO' | 'ESTALE' | false = false;
 
   private readonly fs: VfsFileFs;
 
@@ -267,8 +268,8 @@ export class VfsNode {
     this.onDetach?.();
   }
 
-  revoke(): void {
-    this.revoked = true;
+  revoke(code: 'EIO' | 'ESTALE' = 'EIO'): void {
+    this.revoked = code;
     clearTimeout(this.writeBack);
     this.writeBack = undefined;
     this.data = undefined;
@@ -276,7 +277,7 @@ export class VfsNode {
   }
 
   private async prepare(onFd = this.named === 0): Promise<AsyncRangedFile | undefined> {
-    if (this.revoked) throw new KernelError('EIO');
+    if (this.revoked) throw new KernelError(this.revoked);
     if (this.ranged || this.data || this.detached) return this.ranged;
     const io = this.io();
     if (io && this.pin && !this.orphaned) {
@@ -326,7 +327,7 @@ export class VfsNode {
   }
 
   async load(onFd = this.named === 0): Promise<Uint8Array> {
-    if (this.revoked) throw new KernelError('EIO');
+    if (this.revoked) throw new KernelError(this.revoked);
     while (!this.data) {
       if (this.orphaned) throw new KernelError('ESTALE');
       const at = this.path;
@@ -626,7 +627,7 @@ export class VfsNode {
   }
 
   async flush(): Promise<void> {
-    if (this.revoked && this.dirty) throw new KernelError('EIO');
+    if (this.revoked && this.dirty) throw new KernelError(this.revoked);
     if (!this.dirty || this.orphaned || !(this.data || this.ranged)) {
       this.failed = false;
       return;
@@ -1094,10 +1095,10 @@ export class VfsNodes implements UnlinkHolder {
     }
   }
 
-  revoke(prefix: string): void {
+  revoke(prefix: string, code: 'EIO' | 'ESTALE' = 'EIO'): void {
     for (const [path, node] of [...this.byPath]) {
       if (!within(path, prefix)) continue;
-      node.revoke();
+      node.revoke(code);
       this.forget(node);
     }
   }
@@ -1442,6 +1443,11 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
   if (!opts.orphan && !writable && (opts.dirty || opts.contents !== undefined))
     throw new KernelError('EBADF');
 
+  if (opts.stale) {
+    const node = new VfsNode(fs, opts.path);
+    node.revoke('ESTALE');
+    return description(node, undefined, opts, readable, writable);
+  }
   const node =
     !nodes || opts.orphan
       ? new VfsNode(fs, opts.path, opts.contents, !!opts.orphan, opts.dirty === true)

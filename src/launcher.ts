@@ -5236,6 +5236,17 @@ export class Launcher {
 
   private readonly peerGates = new Map<string, Array<Promise<() => void>>>();
 
+  private async releasing(path: string): Promise<() => void> {
+    const at = normalizePath(path);
+    const gate = Promise.withResolvers<void>();
+    for (const keeper of [this.unlinked, this.writers?.unlinked]) keeper?.hold(at, gate.promise);
+    for (const nodes of this.openFiles) await nodes.flush(at).catch(() => undefined);
+    await this.rootFs.writesLanded?.(at);
+    this.held.replace(at);
+    for (const nodes of this.openFiles) nodes.revoke(at, 'ESTALE');
+    return () => gate.resolve();
+  }
+
   private retiring(path: string): () => boolean {
     const retire = this.held.retiring(path);
     return () => {
@@ -5253,6 +5264,7 @@ export class Launcher {
   private peerOptions(fs: KernelFs): { peers?: PeerKeeps; dirOwner?: NewOwner } {
     const peers = fs.peerKeeps?.();
     queueMicrotask(() => fs.servePeerKeeps?.(this.unlinked.id, this.peerKept()));
+    fs.onRelease?.((path) => this.releasing(path));
     return {
       ...(peers ? { peers } : {}),
       ...(this.owners ? { dirOwner: { uid: 0, gid: 0, mode: 0o700 } } : {}),

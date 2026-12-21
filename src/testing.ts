@@ -17,6 +17,7 @@ export { type CronClock, type FakeCronClock, fakeCronClock } from './cron/clock.
 export { placeholderFloor } from './kernel/net/placeholder-floor.ts';
 export { sealedFetcher } from './kernel/net/sealed-fetch.ts';
 export {
+  setTestRootChannel,
   setTestSyscallHook,
   type TestSyscall,
   type TestSyscallHook,
