@@ -21,8 +21,11 @@ export type ChildStdio =
   | { capture: true; max?: number; overflow?: () => void; control?: CaptureControl }
   | { sameAs: number }
   | { none: true }
-  | { dir: string }
+  | { closed: true }
+  | NamedDirectory
   | DeviceMeta;
+
+type NamedDirectory = { dir: string };
 
 export interface CaptureControl {
   shut: boolean;
@@ -30,7 +33,7 @@ export interface CaptureControl {
   ended(): void;
 }
 
-export type InheritedSlot = { fd: number; kernel: number } | ({ fd: number } & DeviceMeta);
+export type InheritedSlot = { fd: number } & ({ kernel: number } | DeviceMeta | NamedDirectory);
 
 export interface ChildSpawnRequest {
   childPid?: number;
@@ -257,6 +260,7 @@ export class ChildTable {
     const captured = new Map<number, Uint8Array[]>();
     try {
       for (const [n, slot] of stdio.entries()) {
+        if ('closed' in slot) continue;
         fds.installAt(
           n,
           'sameAs' in slot
@@ -271,7 +275,10 @@ export class ChildTable {
           fds.installAt(slot.fd, deviceFile(slot.device, slot.access));
           continue;
         }
-        fds.installAt(slot.fd, source.get(slot.kernel).retain());
+        fds.installAt(
+          slot.fd,
+          'dir' in slot ? heldFile({ dir: slot.dir }) : source.get(slot.kernel).retain()
+        );
       }
     } catch (e) {
       await fds.closeAll();

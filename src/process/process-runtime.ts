@@ -80,6 +80,7 @@ import {
 import {
   describeForFork,
   describeInherited,
+  inheritDirectory,
   placeKernelStream,
   restoreForkedStreams,
   vfsPromoter,
@@ -375,10 +376,16 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
   };
 }
 
-export function wireKernelFd(Fs: ProcessFs, streams: KernelStreams, entry: InheritedFd): void {
+export function wireKernelFd(
+  Fs: ProcessFs,
+  streams: KernelStreams,
+  entry: InheritedFd,
+  transport: SyncSabTransport
+): void {
   if (
     entry.dir !== undefined &&
-    openAt(Fs, entry.fd, entry.dir, O_DIRECTORY | ((entry.flags ?? 0) & O_PATH))
+    (inheritDirectory(Fs, transport, entry.fd) ||
+      openAt(Fs, entry.fd, entry.dir, O_DIRECTORY | ((entry.flags ?? 0) & O_PATH)))
   )
     return;
   if (entry.device && openDevice(Fs, entry.fd, entry.device)) return;
@@ -439,12 +446,29 @@ const PLACED: ReadonlySet<string> = new Set([
   'sealed',
 ]);
 
-export function wireKernelStdio(Fs: ProcessFs, streams: KernelStreams, sys?: ProcessSys): void {
+function stdioKind(Fs: ProcessFs, fd: number, sys?: ProcessSys): string | null | undefined {
+  try {
+    return sys?.kind?.(fd);
+  } catch (err) {
+    if ((err as SyscallError).code !== 'EBADF') throw err;
+    Fs.closeStream(fd);
+    return null;
+  }
+}
+
+export function wireKernelStdio(
+  Fs: ProcessFs,
+  streams: KernelStreams,
+  sys: ProcessSys | undefined,
+  transport: SyncSabTransport
+): void {
   for (const fd of [0, 1, 2]) {
     const stream = Fs.getStream(fd);
     if (!stream) continue;
-    const kind = sys?.kind?.(fd);
+    const kind = stdioKind(Fs, fd, sys);
+    if (kind === null) continue;
     const meta = kind === 'device' || kind === 'held' ? sys?.heldMeta?.(fd) : undefined;
+    if (meta && 'dir' in meta && inheritDirectory(Fs, transport, fd)) continue;
     if (meta && openHeld(Fs, fd, meta)) continue;
     if (kind && PLACED.has(kind)) {
       const flags = sys?.access
@@ -1004,8 +1028,8 @@ export async function runWasmProcess(
   useProcfs(running.FS as unknown as ProcFs, sys, id.pid, undefined, rootWalk);
   if (init.fork) restoreForkedStreams(running.FS, streams, init.fork.streams ?? [], transport);
   else {
-    wireKernelStdio(running.FS, streams, sys);
-    for (const entry of init.fds ?? []) wireKernelFd(running.FS, streams, entry);
+    wireKernelStdio(running.FS, streams, sys, transport);
+    for (const entry of init.fds ?? []) wireKernelFd(running.FS, streams, entry, transport);
   }
   const pipefs = ownValue<ProcessPipeFs>(running, 'PIPEFS');
   if (pipefs) streams.usePipes(pipefs);
