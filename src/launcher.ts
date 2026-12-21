@@ -712,6 +712,7 @@ interface StartRequest {
   blocked?: BlockedMask;
   umask?: number;
   limits?: Rlimits | undefined;
+  cpuSpent?: number | undefined;
   cred: Cred;
   tags?: readonly string[] | undefined;
   tagBase?: number | undefined;
@@ -732,6 +733,7 @@ function processAttributes(req: StartRequest) {
     cred: req.cred,
     ...(req.umask !== undefined && { umask: req.umask }),
     ...(req.limits && { limits: req.limits }),
+    ...(req.cpuSpent !== undefined && { cpuSpent: req.cpuSpent }),
     ...(req.dumpable === false && { dumpable: false }),
   };
 }
@@ -3969,6 +3971,11 @@ export class Launcher {
     for (const { tags, cred, draft } of held.events) this.traces.publish(tags, cred, draft);
   }
 
+  private chainCpu(pid: number): number {
+    const { utime = 0, stime = 0 } = this.chainTimes(pid);
+    return utime + stime;
+  }
+
   private chainTimes(pid: number): { utime?: number; stime?: number } {
     let utime = 0;
     let stime = 0;
@@ -4161,7 +4168,7 @@ export class Launcher {
         planned,
         fds
       );
-      const exec = req.exec ? { exec: true } : {};
+      const exec = req.exec ? { exec: true, cpuSpent: this.chainCpu(ppid) } : {};
       const deciding = req.exec ? undefined : this.undecided(ppid);
       const replan = () => this.planOrSearch({ ...req, file }, ctx);
       const approved = this.approvedChain(planned, file, req.cwd, grant);

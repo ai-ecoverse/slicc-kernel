@@ -148,6 +148,12 @@ export class Rlimits {
     return old;
   }
 
+  raiseSoft(resource: number, by: number): void {
+    const pair = this.table[resource] as Pair;
+    pair[0] += by;
+    for (const listener of this.listeners) listener(resource);
+  }
+
   onChange(listener: (resource: number) => void): () => void {
     this.listeners.add(listener);
     return () => void this.listeners.delete(listener);
