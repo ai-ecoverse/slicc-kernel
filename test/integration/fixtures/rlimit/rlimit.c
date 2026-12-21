@@ -7,12 +7,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#ifndef RLIMIT_WASI
-#include <sys/socket.h>
-#endif
-
 #if !defined(RLIMIT_WASI) && !defined(__EMSCRIPTEN__)
 #include <spawn.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #endif
 
@@ -191,12 +188,17 @@ static int step(int argc, char **argv, int *used) {
       printf("pipe %d %d\n", p[0], p[1]);
     else
       printf("pipe %s\n", name(errno));
-  } else if (strcmp(op, "socket") == 0) {
-    result("socket", socket(AF_INET, SOCK_STREAM, 0));
-  } else if (strcmp(op, "pid") == 0) {
-    printf("pid %d\n", getpid());
 #endif
 #if !defined(RLIMIT_WASI) && !defined(__EMSCRIPTEN__)
+  } else if (strcmp(op, "socket") == 0) {
+    result("socket", socket(AF_INET, SOCK_STREAM, 0));
+  } else if (strcmp(op, "busy") == 0) {
+    fflush(stdout);
+    for (;;) {
+      int fd = dup(1);
+      if (fd >= 0) close(fd);
+      spun++;
+    }
   } else if (strcmp(op, "spawn") == 0 && argc > 1) {
     *used = argc;
     fflush(stdout);
