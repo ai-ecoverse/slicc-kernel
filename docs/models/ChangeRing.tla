@@ -19,7 +19,12 @@
    interleaves with:
      KWriteBack     a worker's write-back (RangedFile.flush, Pages.plan): with FixExact (#2592)
                     the cells the worker wrote, as Pages.mark keeps each dirty page's extents and
-                    Pages.runs writes only those; without it, as before, every dirty page, whole
+                    Pages.runs writes only those; without it, as before, every dirty page, whole.
+                    Without FixCut it first cuts the file to the worker's pending shrink and
+                    afterwards sets its size to the worker's length when that is past every cell
+                    it wrote, as the write-back did before #2693
+     KCut           a worker's truncate with FixCut (#2693): the truncate of the file, then
+                    its publish, KAdd .. KTag
      KThrough       a worker's crowded write-through (FileBuffer.pwrite while another tab holds
                     the file): heldIo's pwrite or the watched file system's, then
      KAdd .. KTag   FileChanges.publish of the path: the Atomics.add of GEN, then the slot's
@@ -64,6 +69,11 @@
                               as in bcbf5b5f, it is before, and the position taken after
      LockReq, GReread, Unlock fcntl_lock (slicc-lock.ts): written back first, the grant, the
                               reread; an unlock writes back first
+     Truncate                 RangedFile.truncate (ftruncate, an O_TRUNC open): with FixCut the
+                              file's truncate (KCut), and when it returns Pages.truncate, which
+                              drops the cells past the size and stores the size; without it
+                              only Pages.truncate, which keeps the cut pending when it is below
+                              what is stored, for the next write-back
    The other tab: PeerWrite writes storage and posts a notice; with Lockers it writes only under
    the lock (PeerLock, PeerUnlock), as a locked read-modify-write does.
 
@@ -72,8 +82,9 @@
              read started: a worker's write-back or write-through once its call returned, the
              other tab's write once its notice has been heard, and under a lock across kernels
              what the other tab wrote before it released the lock. A worker's own unwritten
-             bytes are excluded.
-     Kept    no write that returned is undone in storage by a write-back over it
+             bytes are excluded, and so is a write that a cut took away since (Gone, Live).
+     Kept    no write that returned is undone in storage by a write-back over it, nor by a
+             cut, unless a truncate that returned or took effect after the write made it (Gone)
 
    Assumptions and bounds: every tab runs the current protocol. The kernel answers a stat or
    read with storage as it is (HeldEnd covers the kernel's own reads). Reads, Writes and
@@ -81,9 +92,10 @@
    files' publishes; M is large enough that GEN never laps a worker's position, as 2^32 changes
    between two of a worker's looks never happen. Left out: the names (an alias through a symlink
    or hard link, watchedChange's viaAlias and viaLink, and renames: the MOVES ring with
-   renamed and movedSince has the same layout as this one), truncation, a write-only
-   descriptor's pending run, the kernel's own file nodes (VfsNode) and the stat caches that
-   ChangeView.foreign switches. The workers of one WASI process's threads are workers here too.
+   renamed and movedSince has the same layout as this one), a write-only descriptor's pending
+   run, a write-back that fails partway (Pages.restore), the kernel's own file nodes (VfsNode)
+   and the stat caches that ChangeView.foreign switches. The workers of one WASI process's
+   threads are workers here too.
 
    Open, each a Broken configuration:
      FixDirty   proposed, FALSE everywhere (#2591): fresh() would reread on a change also while
@@ -96,7 +108,10 @@
    both cells in one page. Must-hold configurations assume Eager (a worker writes back its
    unwritten pages before its next call that reads or writes the file) and FixExact; with Split
    a page is one cell and FixExact changes nothing, so ChangeRingPage and ChangeRingPagePeer
-   keep both cells in one page.
+   keep both cells in one page. Must-hold configurations keep FixCut. In ChangeRingCut one worker
+   shrinks and grows the file while the other tab writes and another worker writes and reads,
+   and it holds; without FixCut, ChangeRingBrokenCut's write-back cuts the other tab's write
+   that came after the truncate had returned (#2693).
 
    Code (compared with this model; `npm run models -- --stamp ChangeRing` after comparing again):
      src/fs/changes.ts FileChanges.publish 3b7d8314
@@ -110,17 +125,19 @@
      src/fs/ranged.ts RangedFile.wrote 839b0770
      src/fs/ranged.ts RangedFile.read 6c7f997b
      src/fs/ranged.ts RangedFile.write 9da4b085
-     src/fs/ranged.ts RangedFile.flush 494e7fd5
+     src/fs/ranged.ts RangedFile.truncate d15ab928
+     src/fs/ranged.ts RangedFile.flush 20b80dc2
      src/fs/pages.ts Pages.missing 3c558f06
      src/fs/pages.ts Pages.partial 702ebbe8
      src/fs/pages.ts Pages.fill dcbc779c
      src/fs/pages.ts Pages.write cadf2f89
+     src/fs/pages.ts Pages.truncate b2961e53
      src/fs/pages.ts Pages.mark 99086692
-     src/fs/pages.ts Pages.plan 242c6b1c
+     src/fs/pages.ts Pages.plan 30f982e5
      src/fs/pages.ts Pages.runs 2fbdf107
-     src/fs/pages.ts Pages.flushed 452fb4f2
+     src/fs/pages.ts Pages.flushed aff6c9b0
      src/fs/pages.ts Pages.landed e2226521
-     src/fs/pages.ts Pages.refresh 4f029a2c
+     src/fs/pages.ts Pages.refresh 9565164a
      src/process/wasi/wasi-files.ts FileBuffer.load 5e0f7e36
      src/process/wasi/wasi-files.ts FileBuffer.wrote 81bdcb12
      src/process/wasi/wasi-files.ts FileBuffer.pwrite ffb1eb05
@@ -140,9 +157,11 @@ EXTENDS Integers, FiniteSets
 
 CONSTANTS Procs, Whole, Split, FixExact, Eager, Size, M, R, Start,
           Readers, Reads, Writes, Throughs, Others, PeerWrites, Lockers, Crowded, Throughers,
-          FixWrap, FixSeenFirst, FixThrough, FixGrant, FixDirty
+          Cutters, Cuts,
+          FixWrap, FixSeenFirst, FixThrough, FixGrant, FixDirty, FixCut
 
 None == "none"
+NoCut == 3
 Absent == -2
 Mine == -1
 Cells == {1, 2}
@@ -150,6 +169,7 @@ PageOf == [c \in Cells |-> IF Split THEN c ELSE 1]
 CellsOf(x) == {c \in Cells : PageOf[c] = x}
 First(x) == CHOOSE c \in CellsOf(x) : \A d \in CellsOf(x) : c <= d
 Max(S) == CHOOSE m \in S : \A n \in S : n <= m
+Min(S) == CHOOSE m \in S : \A n \in S : m <= n
 H == M \div 2
 W(x) == ((x + H) % M) - H
 Slot(g) == g % R
@@ -158,18 +178,19 @@ Dist(now, was) == IF FixWrap THEN (now - was) % M ELSE now - was
 Ranged(p) == p \notin Whole
 
 VARIABLES gen, tag, hash,
-          store, len, seq, retd, heard, peerSeq, notices, pw, owner, lockFloor, others,
+          store, len, seq, retd, heard, peerSeq, notices, pw, owner, lockFloor, others, gone,
           kpc, ktask, kg,
           pc, seen, fc, op, stale, req, n
 
 ring == <<gen, tag, hash>>
-world == <<store, len, seq, retd, heard, peerSeq, notices, pw, owner, lockFloor, others>>
+world == <<store, len, seq, retd, heard, peerSeq, notices, pw, owner, lockFloor, others, gone>>
 kernel == <<kpc, ktask, kg>>
 vars == <<ring, world, kernel, pc, seen, fc, op, stale, req, n>>
 
 Blank == [cell |-> 0, now |-> 0, i |-> 0, hit |-> FALSE, res |-> FALSE, cont |-> None,
           before |-> FALSE, s |-> 0, floor |-> 0]
-NoCache == [cache |-> [c \in Cells |-> Absent], dirty |-> {}, len |-> 0, stored |-> 0]
+NoCache == [cache |-> [c \in Cells |-> Absent], dirty |-> {}, len |-> 0, stored |-> 0,
+             shrink |-> NoCut]
 NoReq == [k |-> None]
 
 InitSlot(i) == Max({g \in 1..Start : g % R = i})
@@ -189,6 +210,7 @@ Init ==
   /\ owner = None
   /\ lockFloor = [c \in Cells |-> 0]
   /\ others = 0
+  /\ gone = [c \in Cells |-> 0]
   /\ kpc = "idle"
   /\ ktask = NoReq
   /\ kg = 0
@@ -198,27 +220,43 @@ Init ==
   /\ op = [p \in Procs |-> Blank]
   /\ stale = [p \in Procs |-> FALSE]
   /\ req = [p \in Procs |-> NoReq]
-  /\ n = [p \in Procs |-> [reads |-> 0, writes |-> 0, throughs |-> 0, locked |-> FALSE]]
+  /\ n = [p \in Procs |-> [reads |-> 0, writes |-> 0, throughs |-> 0, cuts |-> 0,
+                           locked |-> FALSE]]
 
-Floor(p, c) == Max({retd[c], heard[c]} \cup (IF owner = p THEN {lockFloor[c]} ELSE {}))
+Live(c, s) == IF s <= gone[c] THEN 0 ELSE s
+
+Floor(p, c) == Max({Live(c, retd[c]), Live(c, heard[c])} \cup
+                   (IF owner = p THEN {Live(c, lockFloor[c])} ELSE {}))
 
 Cached(f, x) == \E c \in CellsOf(x) : f.cache[c] # Absent
 DirtyPage(f, x) == \E c \in CellsOf(x) : c \in f.dirty
 HasData(f) == \E c \in Cells : f.cache[c] # Absent
 Value(f, c) == IF c > f.len \/ f.cache[c] = Absent THEN 0 ELSE f.cache[c]
+Pending(f) == f.shrink # NoCut \/ f.len # f.stored
 
-\* RangedFile.reread: `this.changed` (unwritten pages or size) returns early; else the stat, and
-\* Pages.refresh drops the clean pages
+\* RangedFile.reread: `this.changed` (unwritten pages, a pending cut or size) returns early; else
+\* the stat, and Pages.refresh drops the clean pages
 Refresh(f) ==
   [f EXCEPT !.cache = [c \in Cells |-> IF DirtyPage(f, PageOf[c]) THEN @[c] ELSE Absent],
                  !.stored = len,
                  !.len = IF f.len # f.stored THEN Max({f.len, len}) ELSE len]
 
-Reread(f) == IF f.dirty # {} \/ f.len # f.stored THEN f ELSE Refresh(f)
+Reread(f) == IF f.dirty # {} \/ Pending(f) THEN f ELSE Refresh(f)
 
 Fresh1(f) == IF FixDirty THEN Refresh(f) ELSE Reread(f)
 
 Drop(f) == [f EXCEPT !.cache = [c \in Cells |-> Absent]]
+
+Zeroed(s, size) == [c \in Cells |-> IF c > size THEN 0 ELSE s[c]]
+
+\* Pages.truncate: the cells past the size go; with applied (FixCut) the file has the size, else
+\* a cut below what is stored stays pending
+Truncated(f, size, applied) ==
+  [f EXCEPT !.cache = [c \in Cells |-> IF c > size THEN Absent ELSE @[c]],
+            !.dirty = {c \in @ : c <= size},
+            !.len = size,
+            !.stored = IF applied \/ size < @ THEN size ELSE @,
+            !.shrink = IF ~applied /\ size < f.stored THEN Min({@, size}) ELSE @]
 
 Ready(p) == pc[p] = "idle" /\ (~Eager \/ fc[p].dirty = {})
 
@@ -228,7 +266,9 @@ Check(p, next) ==
   /\ pc' = [pc EXCEPT ![p] = "c_gen"]
   /\ op' = [op EXCEPT ![p].cont = next]
 
-Got(p, v) == stale' = [stale EXCEPT ![p] = @ \/ (v # Mine /\ v < op[p].floor)]
+Got(p, v) ==
+  stale' = [stale EXCEPT ![p] = @ \/ (v # Mine /\ v < op[p].floor
+                                      /\ ~(v = 0 /\ op[p].floor <= gone[op[p].cell]))]
 
 Back(p, res) ==
   /\ pc' = [pc EXCEPT ![p] = op[p].cont]
@@ -389,10 +429,23 @@ WWrite(p) ==
   /\ UNCHANGED <<ring, world, kernel, seen, stale, req, n>>
 
 Flush(p) ==
-  /\ pc[p] = "idle" /\ fc[p].dirty # {}
+  /\ pc[p] = "idle" /\ (fc[p].dirty # {} \/ (~FixCut /\ Pending(fc[p])))
   /\ req' = [req EXCEPT ![p] = [k |-> "wb"]]
   /\ pc' = [pc EXCEPT ![p] = "wait"]
   /\ UNCHANGED <<ring, world, kernel, seen, fc, op, stale, n>>
+
+Truncate(p, size) ==
+  /\ Ready(p) /\ Ranged(p) /\ p \in Cutters /\ n[p].cuts < Cuts
+  /\ n' = [n EXCEPT ![p].cuts = @ + 1]
+  /\ IF FixCut
+     THEN /\ req' = [req EXCEPT ![p] = [k |-> "cut", size |-> size]]
+          /\ pc' = [pc EXCEPT ![p] = "wait"]
+          /\ UNCHANGED <<fc, gone>>
+     ELSE /\ fc' = [fc EXCEPT ![p] = Truncated(@, size, FALSE)]
+          /\ gone' = [c \in Cells |-> IF c > size THEN seq ELSE gone[c]]
+          /\ UNCHANGED <<req, pc>>
+  /\ UNCHANGED <<ring, store, len, seq, retd, heard, peerSeq, notices, pw, owner, lockFloor,
+                 others, kernel, seen, op, stale>>
 
 (* ---------------------------------------------------------------- crowded write-through *)
 
@@ -451,7 +504,7 @@ Unlock(p) ==
   /\ Ready(p) /\ owner = p /\ fc[p].dirty = {}
   /\ owner' = None
   /\ UNCHANGED <<ring, store, len, seq, retd, heard, peerSeq, notices, pw, lockFloor, others,
-                 kernel, pc, seen, fc, op, stale, req, n>>
+                 gone, kernel, pc, seen, fc, op, stale, req, n>>
 
 (* ---------------------------------------------------------------- the other tab *)
 
@@ -464,20 +517,20 @@ PeerWrite(c) ==
   /\ peerSeq' = [peerSeq EXCEPT ![c] = seq + 1]
   /\ notices' = notices \cup {<<c, seq + 1>>}
   /\ pw' = pw + 1
-  /\ UNCHANGED <<ring, retd, heard, owner, lockFloor, others, kernel,
+  /\ UNCHANGED <<ring, retd, heard, owner, lockFloor, others, gone, kernel,
                  pc, seen, fc, op, stale, req, n>>
 
 PeerLock ==
   /\ Lockers # {} /\ owner = None /\ pw < PeerWrites
   /\ owner' = "peer"
   /\ UNCHANGED <<ring, store, len, seq, retd, heard, peerSeq, notices, pw, lockFloor, others,
-                 kernel, pc, seen, fc, op, stale, req, n>>
+                 gone, kernel, pc, seen, fc, op, stale, req, n>>
 
 PeerUnlock ==
   /\ owner = "peer"
   /\ owner' = None
   /\ UNCHANGED <<ring, store, len, seq, retd, heard, peerSeq, notices, pw, lockFloor, others,
-                 kernel, pc, seen, fc, op, stale, req, n>>
+                 gone, kernel, pc, seen, fc, op, stale, req, n>>
 
 (* ---------------------------------------------------------------- the kernel worker *)
 
@@ -486,15 +539,31 @@ KWriteBack(p) ==
   /\ LET f == fc[p]
          cs == {c \in Cells : (IF FixExact THEN c \in f.dirty ELSE DirtyPage(f, PageOf[c]))
                                /\ c <= f.len}
-     IN /\ store' = [c \in Cells |-> IF c \notin cs THEN store[c]
-                                     ELSE IF c \in f.dirty THEN seq + 1
-                                     ELSE Value(f, c)]
-        /\ len' = Max({len} \cup cs)
+         cut == f.shrink # NoCut
+         base == IF cut THEN Zeroed(store, f.shrink) ELSE store
+         wrote == [c \in Cells |-> IF c \notin cs THEN base[c]
+                                   ELSE IF c \in f.dirty THEN seq + 1
+                                   ELSE Value(f, c)]
+         grown == Max({IF cut THEN f.shrink ELSE len} \cup cs)
+         extend == ~FixCut /\ f.len > Max({f.stored} \cup cs)
+     IN /\ store' = IF extend THEN Zeroed(wrote, f.len) ELSE wrote
+        /\ len' = IF extend THEN f.len ELSE grown
   /\ seq' = seq + 1
   /\ ktask' = [k |-> "wb", p |-> p, s |-> seq + 1]
   /\ kpc' = "add"
   /\ req' = [req EXCEPT ![p] = NoReq]
-  /\ UNCHANGED <<ring, retd, heard, peerSeq, notices, pw, owner, lockFloor, others, kg,
+  /\ UNCHANGED <<ring, retd, heard, peerSeq, notices, pw, owner, lockFloor, others, gone, kg,
+                 pc, seen, fc, op, stale, n>>
+
+KCut(p) ==
+  /\ kpc = "idle" /\ req[p].k = "cut"
+  /\ store' = Zeroed(store, req[p].size)
+  /\ len' = req[p].size
+  /\ gone' = [c \in Cells |-> IF c > req[p].size THEN seq ELSE gone[c]]
+  /\ ktask' = [k |-> "cut", p |-> p, size |-> req[p].size]
+  /\ kpc' = "add"
+  /\ req' = [req EXCEPT ![p] = NoReq]
+  /\ UNCHANGED <<ring, seq, retd, heard, peerSeq, notices, pw, owner, lockFloor, others, kg,
                  pc, seen, fc, op, stale, n>>
 
 KThrough(p) ==
@@ -505,7 +574,7 @@ KThrough(p) ==
   /\ ktask' = [k |-> "thr", p |-> p, s |-> seq + 1]
   /\ kpc' = "add"
   /\ req' = [req EXCEPT ![p] = NoReq]
-  /\ UNCHANGED <<ring, retd, heard, peerSeq, notices, pw, owner, lockFloor, others, kg,
+  /\ UNCHANGED <<ring, retd, heard, peerSeq, notices, pw, owner, lockFloor, others, gone, kg,
                  pc, seen, fc, op, stale, n>>
 
 KGrant(p) ==
@@ -515,8 +584,8 @@ KGrant(p) ==
   /\ gen' = IF FixGrant THEN W(gen + R + 1) ELSE gen
   /\ req' = [req EXCEPT ![p] = NoReq]
   /\ IF FixGrant THEN pc' = [pc EXCEPT ![p] = "g_reread"] /\ UNCHANGED op ELSE Done(p)
-  /\ UNCHANGED <<tag, hash, store, len, seq, retd, heard, peerSeq, notices, pw, others, kernel,
-                 seen, fc, stale, n>>
+  /\ UNCHANGED <<tag, hash, store, len, seq, retd, heard, peerSeq, notices, pw, others, gone,
+                 kernel, seen, fc, stale, n>>
 
 KHear(m) ==
   /\ kpc = "idle" /\ m \in notices
@@ -525,7 +594,7 @@ KHear(m) ==
   /\ ktask' = [k |-> "hear", c |-> m[1], s |-> m[2]]
   /\ kpc' = "add"
   /\ UNCHANGED <<tag, hash, store, len, seq, retd, heard, peerSeq, pw, owner, lockFloor, others,
-                 kg, pc, seen, fc, op, stale, req, n>>
+                 gone, kg, pc, seen, fc, op, stale, req, n>>
 
 KOther ==
   /\ kpc = "idle" /\ others < Others
@@ -533,7 +602,7 @@ KOther ==
   /\ ktask' = [k |-> "other"]
   /\ kpc' = "add"
   /\ UNCHANGED <<ring, store, len, seq, retd, heard, peerSeq, notices, pw, owner, lockFloor,
-                 kg, pc, seen, fc, op, stale, req, n>>
+                 gone, kg, pc, seen, fc, op, stale, req, n>>
 
 KAdd ==
   /\ kpc = "add"
@@ -573,9 +642,13 @@ KTag ==
             /\ fc' = [fc EXCEPT ![p] =
                         [f EXCEPT !.cache = [c \in Cells |->
                                                IF c \in f.dirty THEN ktask.s ELSE @[c]],
-                                  !.dirty = {}, !.stored = f.len]]
+                                  !.dirty = {}, !.stored = f.len, !.shrink = NoCut]]
             /\ Done(p)
             /\ UNCHANGED heard
+       [] ktask.k = "cut" ->
+            /\ fc' = [fc EXCEPT ![ktask.p] = Truncated(@, ktask.size, TRUE)]
+            /\ Done(ktask.p)
+            /\ UNCHANGED <<retd, heard>>
        [] ktask.k = "thr" ->
             LET p == ktask.p
                 c == op[p].cell
@@ -590,8 +663,8 @@ KTag ==
             /\ UNCHANGED <<retd, fc, pc, op>>
        [] OTHER ->
             UNCHANGED <<retd, heard, fc, pc, op>>
-  /\ UNCHANGED <<gen, hash, store, len, seq, peerSeq, notices, pw, owner, lockFloor, others, kg,
-                 seen, stale, req, n>>
+  /\ UNCHANGED <<gen, hash, store, len, seq, peerSeq, notices, pw, owner, lockFloor, others,
+                 gone, kg, seen, stale, req, n>>
 
 Next ==
   \/ \E p \in Procs :
@@ -600,7 +673,8 @@ Next ==
        \/ \E c \in Cells : Read(p, c) \/ Write(p, c) \/ Through(p, c)
        \/ RFresh(p) \/ RFetch(p) \/ LSeen(p) \/ LRead(p) \/ WFresh(p) \/ WWrite(p)
        \/ Flush(p) \/ TSend(p) \/ TFresh(p) \/ LockReq(p) \/ GReread(p) \/ Unlock(p)
-       \/ KWriteBack(p) \/ KThrough(p) \/ KGrant(p)
+       \/ \E size \in 0..2 : Truncate(p, size)
+       \/ KWriteBack(p) \/ KThrough(p) \/ KGrant(p) \/ KCut(p)
   \/ \E c \in Cells : PeerWrite(c)
   \/ PeerLock \/ PeerUnlock
   \/ \E m \in notices : KHear(m)
@@ -615,6 +689,7 @@ TypeOK ==
 
 Fresh == \A p \in Procs : ~stale[p]
 
-Kept == \A c \in Cells : store[c] >= retd[c] /\ store[c] >= peerSeq[c]
+Kept == \A c \in Cells : /\ (store[c] >= retd[c] \/ retd[c] <= gone[c])
+                        /\ (store[c] >= peerSeq[c] \/ peerSeq[c] <= gone[c])
 
 ====

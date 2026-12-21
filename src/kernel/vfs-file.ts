@@ -526,13 +526,17 @@ export class VfsNode {
     return bytes.length;
   }
 
-  async truncate(size: number): Promise<void> {
+  async truncate(size: number, opening = false): Promise<void> {
     await this.settled();
     await this.fits(size);
     const ranged = await this.prepare();
-    const sparse = ranged ?? this.detached;
-    if (sparse) {
-      sparse.truncate(size);
+    if (ranged) {
+      if (!opening || ranged.size() !== size) await this.followed(() => ranged.truncate(size));
+      this.markDirty();
+      return;
+    }
+    if (this.detached) {
+      this.detached.truncate(size);
       this.markDirty();
       return;
     }
@@ -1362,7 +1366,7 @@ function description(
   };
   if (opts.create || opts.truncate) node.made = true;
   if (opts.create) atOpen(() => node.materialize());
-  if (opts.truncate) atOpen(() => node.truncate(0));
+  if (opts.truncate) atOpen(() => node.truncate(0, true));
   const takeOpenError = (): void => {
     if (!openError) return;
     const { err } = openError;

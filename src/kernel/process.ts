@@ -1976,6 +1976,7 @@ export class WasmProcess {
         });
       } else {
         await this.openExisting(req, marked, fd, open, fs, { at: path, gen });
+        if (req.truncate) await this.fds.get(fd).file.stat?.();
       }
       if (req.existing && !(await present(fs, path, true))) {
         throw new KernelError('ENOENT');
