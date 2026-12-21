@@ -504,3 +504,27 @@ test('each SIGXCPU raises the soft RLIMIT_CPU by a second, as on Linux, so a pro
   assert.equal(got.stderr, '');
   assert.match(got.stdout, /^set ok\nignoring\nget 2 5\nrun 0 0 \d+\n$/);
 });
+
+test("a child forked after an exec starts its CPU time at zero, as on Linux, while the exec'd image keeps the time its chain spent (#2737)", {
+  timeout: 120_000,
+}, async (t) => {
+  const kernel = await boot(t);
+  const argv = [
+    'set',
+    '0',
+    '2',
+    '2',
+    'spinfor',
+    '1400',
+    'exec',
+    'rlimit-wasix',
+    'fork',
+    'spinfor',
+    '1000',
+  ];
+  assert.deepEqual(await kernel.run(['rlimit-wasix', ...argv], { cwd: '/tmp' }), {
+    status: 0,
+    stdout: 'set ok\nfork 0\n',
+    stderr: '',
+  });
+});
