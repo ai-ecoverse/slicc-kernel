@@ -14,6 +14,7 @@ export interface SignalMasks {
   restart: number;
   defaults?: number;
   nocldwait?: boolean;
+  seq?: number;
 }
 
 export interface SignalHooks {
@@ -117,11 +118,11 @@ export class SignalGate {
     }
     if (!masks) return;
     this.restart = masks.restart;
-    const { caught, ignored, defaults = 0 } = masks;
+    const { caught, ignored, defaults = 0, seq } = masks;
     const nocldwait = masks.nocldwait === true;
     const was = this.reported;
     const same = caught === was.caught && ignored === was.ignored && nocldwait === was.nocldwait;
-    if (same && defaults === 0) return;
+    if (same && defaults === 0 && seq === undefined) return;
     this.reported = { caught, ignored, nocldwait };
     const req = {
       op: 'sig-mask' as const,
@@ -129,6 +130,7 @@ export class SignalGate {
       ignored,
       ...(defaults ? { defaults } : {}),
       ...(nocldwait ? { nocldwait } : {}),
+      ...(seq !== undefined ? { seq } : {}),
     };
     this.raw.call(req, Number.POSITIVE_INFINITY, 'sig-mask');
   }

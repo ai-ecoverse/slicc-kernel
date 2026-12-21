@@ -885,11 +885,13 @@ function mainThreads(
   port: SabPostLike,
   module: WebAssembly.Module,
   memory: WebAssembly.Memory | undefined,
-  cap: number
+  cap: number,
+  signals: WasiSignals
 ): WasiThreads | undefined {
-  return memory?.buffer instanceof SharedArrayBuffer && spawnsThreads(module)
-    ? new WasiThreads(port, memory, cap, MAIN_TID)
-    : undefined;
+  if (!(memory?.buffer instanceof SharedArrayBuffer) || !spawnsThreads(module)) return undefined;
+  const threads = new WasiThreads(port, memory, cap, MAIN_TID);
+  signals.share(threads.ids);
+  return threads;
 }
 
 function startupFailure(error: unknown, say: (message: string) => void): undefined {
@@ -945,7 +947,8 @@ export async function runWasiProcess(
   }
   const fork = init.fork?.wasi;
   const memory = createImportedMemory(init.program.memory, fork ? init.fork?.memory : undefined);
-  const threads = mainThreads(port, module, memory, given.threadCap ?? threadCap(init.env));
+  const cap = given.threadCap ?? threadCap(init.env);
+  const threads = mainThreads(port, module, memory, cap, signals);
   const host = new WasiHost({
     args: [init.argv0, ...init.args],
     env: init.env,
@@ -1102,12 +1105,13 @@ export async function runWasiThread(
   const { thread } = init;
   const kernelFor = (hooks: SignalHooks) => kernelOf(init, port, hooks, undefined, given.transport);
   const { transport, sys, call, say, gate, published, rootWalk } = kernelFor({
-    masks: () => null,
+    masks: () => signals.hookedMasks(),
     raise: (sig) => signals.raise(sig),
   });
   const signals = new WasiSignals(takeThreadDefault(call, init.pid));
   const cap = given.threadCap ?? threadCap(init.env);
   const threads = new WasiThreads(port, thread.memory, cap, thread.tid, thread.ids);
+  signals.share(threads.ids);
   threads.received = thread.modules;
   const id = identify(transport, init);
   const host = new WasiHost({
@@ -1134,12 +1138,15 @@ export async function runWasiThread(
   const { memory } = thread;
   const { instance, driver, linkedStack } = await instantiate(host, module, memory, threads, {
     thread: true,
+    signals,
     foreign: init.program.foreign,
     path: init.program.path,
     ...(program ? { program } : {}),
   });
   signals.bind(instance.exports);
   signals.register(SIGNAL_CALLBACK);
+  if (importsSigactionHook(module)) signals.useHook();
+  host.signals = signals;
   wireSignals(host, gate);
   host.onRaise = (sig) => signals.raised(sig);
   const low = isWasix(module) ? threadStackLow(host.mem.view(), thread.arg) : undefined;

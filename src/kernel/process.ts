@@ -411,7 +411,14 @@ export type WasmSyscall = { rootVersion?: number } & (
   | { op: 'proc-setsid' }
   | { op: 'tty-pgrp-get'; fd: number }
   | { op: 'tty-pgrp-set'; fd: number; pgrp: number }
-  | { op: 'sig-mask'; caught: number; ignored: number; defaults?: number; nocldwait?: boolean }
+  | {
+      op: 'sig-mask';
+      caught: number;
+      ignored: number;
+      defaults?: number;
+      nocldwait?: boolean;
+      seq?: number;
+    }
   | { op: 'sig-inherited' }
   | { op: 'sig-waiting'; tid: number; set: number }
   | { op: 'sig-timeout'; timeoutMs: number }
@@ -929,6 +936,8 @@ export class WasmProcess {
   private inherited = 0;
 
   private nocldwait = false;
+
+  private maskSeq = 0;
 
   private interrupt = new AbortController();
 
@@ -3777,9 +3786,13 @@ export class WasmProcess {
     if (req.op === 'sig-inherited') {
       return { ok: true, kind: 'json', json: this.inherited & ~this.caught };
     }
+    this.inherited &= ~(req.defaults ?? 0);
+    if (req.seq !== undefined) {
+      if (req.seq <= this.maskSeq) return { ok: true, kind: 'void' };
+      this.maskSeq = req.seq;
+    }
     this.caught = req.caught;
     this.ignored = req.ignored;
-    this.inherited &= ~(req.defaults ?? 0);
     this.nocldwait = req.nocldwait === true;
     return { ok: true, kind: 'void' };
   }

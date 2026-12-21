@@ -632,7 +632,9 @@ const RING_SIZE = 64;
 const SLOT = 3;
 export const FD_RING = RING + RING_SIZE * SLOT;
 export const FD_RING_SIZE = 64;
-export const SHARED_IDS_BYTES = (FD_RING + FD_RING_SIZE * 2) * 4;
+export const DISPOSITIONS = FD_RING + FD_RING_SIZE * 2;
+export const DISPOSITION_WORDS = 8;
+export const SHARED_IDS_BYTES = (DISPOSITIONS + DISPOSITION_WORDS) * 4;
 
 type Cached = SyncFsBridgeStat | Miss;
 
