@@ -181,6 +181,10 @@ export class KernelRoutes {
   }
 
   async mountTree({ target }) {
+    const mounted = (await this.kernel.mounts()).find(
+      (entry) => entry.target === target && entry.type === 'tree'
+    );
+    if (mounted) return mounted;
     const client = await attachKernel(await this.kernel.connect(), { locks: null });
     await client.fs.mkdir(target);
     await client.close();
