@@ -1,0 +1,407 @@
+import assert from 'node:assert/strict';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createNodeKernel } from '../../dist/node.js';
+
+const fixture = new URL('fixtures/rlimit/', import.meta.url);
+const FILES = [
+  'package.json',
+  'rlimit.mjs',
+  'bin/rlimit-em',
+  'bin/rlimit-em.wasm',
+  'bin/rlimit-wasix.wasm',
+  'bin/rlimit-wasi.wasm',
+];
+const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
+const NO_JSPI = typeof WebAssembly.Suspending !== 'function';
+const CPU = 0;
+const NOFILE = 7;
+
+async function install(kernel, name) {
+  const base = new URL(`${name}/`, modules);
+  for (const entry of await readdir(base, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const file = join(entry.parentPath, entry.name);
+    await kernel.writeFile(
+      `/node_modules/@ai-ecoverse/${name}/${relative(fileURLToPath(base), file)}`,
+      await readFile(file)
+    );
+  }
+}
+
+async function boot(t, options = {}, packages = []) {
+  const kernel = await createNodeKernel(options);
+  t.after(() => kernel.terminate());
+  for (const file of FILES)
+    await kernel.writeFile(`/node_modules/rlimit/${file}`, await readFile(new URL(file, fixture)));
+  for (const name of packages) await install(kernel, name);
+  return kernel;
+}
+
+const lines = (...rows) => `${rows.join('\n')}\n`;
+
+const ROUTES = [
+  ['WASIX', 'rlimit-wasix', {}],
+  ['WASIX on the async host', 'rlimit-wasix', { blocking: 'async' }],
+  ['WASI', 'rlimit-wasi', {}],
+  ['Emscripten with its glue', 'rlimit-em', { emscripten: 'glue' }],
+  ['Emscripten run by the kernel', 'rlimit-em', { emscripten: 'kernel' }],
+  ['Emscripten on the async host', 'rlimit-em', { emscripten: 'kernel', blocking: 'async' }],
+  ['JS', 'rlimit-js', {}],
+];
+
+const asyncOnly = (options) => options.blocking === 'async' && NO_JSPI;
+
+for (const [route, command, options] of ROUTES) {
+  test(`${route} reads and sets its resource limits in the kernel, with Linux's numbering, defaults and EINVAL (#2729)`, {
+    timeout: 120_000,
+    skip: asyncOnly(options),
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    const wasm = command !== 'rlimit-js';
+    const argv = [
+      command,
+      ...['get', NOFILE, 'get', CPU, 'set', NOFILE, 64, 4096, 'get', NOFILE],
+      ...['set', NOFILE, 100, 50, 'set', 16, 1, 1, 'get', NOFILE],
+      ...['pget', 0, NOFILE, 'pget', 99999, NOFILE],
+      ...(wasm
+        ? ['bad', NOFILE]
+        : ['sset', NOFILE, 32, 64, 'sget', NOFILE, 'get', 'RLIMIT_NOFILE']),
+    ].map(String);
+    assert.deepEqual(await kernel.run(argv, { cwd: '/tmp' }), {
+      status: 0,
+      stdout: lines(
+        'get 4096 4096',
+        'get inf inf',
+        'set ok',
+        'get 64 4096',
+        'set EINVAL',
+        'set EINVAL',
+        'get 64 4096',
+        'pget 64 4096',
+        'pget ESRCH',
+        ...(wasm ? ['bad EFAULT'] : ['sset ok', 'sget 32 64', 'get 32 64'])
+      ),
+      stderr: '',
+    });
+  });
+}
+
+test("a child gets a copy of its parent's limits, a lowered hard limit too, through spawn, fork and exec from bash, WASIX and JS (#2729)", {
+  timeout: 300_000,
+}, async (t) => {
+  const kernel = await boot(t, {}, ['wasm-bash', 'wasm-coreutils']);
+  const script = [
+    'rlimit-wasi get 7',
+    'rlimit-em get 7',
+    'echo "$(rlimit-wasix get 7)"',
+    'rlimit-wasix fork get 7',
+    'rlimit-wasix spawn rlimit-wasi get 7',
+    'rlimit-wasix set 7 32 80 exec rlimit-em get 7',
+    'rlimit-js get 7',
+    'bash -c "rlimit-wasi get 7"',
+    'exec rlimit-wasix get 7',
+  ].join('; ');
+  const run = ['rlimit-js', 'set', '7', '64', '100', 'run', 'bash', '-c', script];
+  const got = await kernel.run(run, { cwd: '/tmp' });
+  assert.equal(got.stderr, '');
+  assert.match(
+    got.stdout,
+    new RegExp(
+      `^${[
+        'set ok',
+        'get 64 100',
+        'get 64 100',
+        'get 64 100',
+        'get 64 100',
+        'fork 0',
+        'get 64 100',
+        'spawn 0',
+        'set ok',
+        'get 32 80',
+        'get 64 100',
+        'get 64 100',
+        'get 64 100',
+        'run 0 0 \\d+',
+      ].join('\\n')}\\n$`
+    )
+  );
+});
+
+const FULL = (command) =>
+  command === 'rlimit-wasi'
+    ? {
+        argv: ['set', '7', '12', '4096', 'fill', 'set', '7', '8', '4096', 'valid', '10'],
+        rest: ['close', '10', 'open', 'set', '7', '4096', '4096', 'open'],
+        out: [
+          'set ok',
+          'fill 11 EMFILE',
+          'set ok',
+          'valid 10',
+          'close 0',
+          'open EMFILE',
+          'set ok',
+          'open 10',
+        ],
+      }
+    : command === 'rlimit-js'
+      ? {
+          argv: ['set', '7', '12', '4096', 'fill', 'pipe', 'set', '7', '8', '4096', 'valid', '10'],
+          rest: [
+            'close',
+            '10',
+            'open',
+            'close',
+            '9',
+            'close',
+            '8',
+            'pipe',
+            'set',
+            '7',
+            '4096',
+            '4096',
+            'open',
+          ],
+          out: [
+            'set ok',
+            'fill 11 EMFILE',
+            'pipe EMFILE',
+            'set ok',
+            'valid 10',
+            'close 0',
+            'open EMFILE',
+            'close 0',
+            'close 0',
+            'pipe EMFILE',
+            'set ok',
+            'open 8',
+          ],
+        }
+      : {
+          argv: ['set', '7', '12', '4096', 'fill', 'pipe', 'socket', 'dup', '0', 'dupfd', '0', '5'],
+          rest: [
+            ...['dupfd', '0', '12', 'dup2', '0', '12', 'close', '11', 'dup2', '0', '11'],
+            ...['set', '7', '8', '4096', 'valid', '10', 'close', '10', 'open', 'dup2', '0', '9'],
+            ...['set', '7', '4096', '4096', 'dup2', '0', '12', 'open'],
+          ],
+          out: [
+            'set ok',
+            'fill 11 EMFILE',
+            'pipe EMFILE',
+            'socket EMFILE',
+            'dup EMFILE',
+            'dupfd EMFILE',
+            'dupfd EINVAL',
+            'dup2 EBADF',
+            'close 0',
+            'dup2 11',
+            'set ok',
+            'valid 10',
+            'close 0',
+            'open EMFILE',
+            'dup2 EBADF',
+            'set ok',
+            'dup2 12',
+            'open 10',
+          ],
+        };
+
+for (const [route, command, options] of ROUTES) {
+  test(`${route} gets EMFILE for a new descriptor at or above its soft RLIMIT_NOFILE and EBADF for dup2 there, and keeps descriptors above a lowered limit (#2729)`, {
+    timeout: 120_000,
+    skip: asyncOnly(options),
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    const { argv, rest, out } = FULL(command);
+    assert.deepEqual(await kernel.run([command, ...argv, ...rest], { cwd: '/tmp' }), {
+      status: 0,
+      stdout: lines(...out),
+      stderr: '',
+    });
+  });
+}
+
+test('bash under a soft RLIMIT_NOFILE of 12 gets Too many open files opening a thirteenth descriptor and Bad file descriptor redirecting to fd 12 (#2729)', {
+  timeout: 300_000,
+}, async (t) => {
+  const kernel = await boot(t, {}, ['wasm-bash', 'wasm-coreutils']);
+  const opens = [3, 4, 5, 6, 7, 8, 9, 10, 11].map((fd) => `exec ${fd}</dev/null`).join('; ');
+  const script = `${opens}; echo full; : </dev/null; echo "open $?"; exec 11<&-; exec 12</dev/null; echo "dup2 $?"`;
+  const got = await kernel.run(
+    ['rlimit-js', 'set', '7', '12', '4096', 'run', 'bash', '-c', script],
+    {
+      cwd: '/tmp',
+    }
+  );
+  assert.match(got.stdout, /^set ok\nfull\nopen 1\ndup2 1\nrun 0 0 \d+\n$/);
+  assert.match(
+    got.stderr,
+    /^bash: line 1: \/dev\/null: Too many open files\nbash: line 1: 12: Bad file descriptor\n$/
+  );
+});
+
+test("a soft RLIMIT_NOFILE that another process lowers applies to the target's next descriptor, with its glue, run by the kernel and in WASIX (#2729)", {
+  timeout: 300_000,
+}, async (t) => {
+  for (const [command, options] of [
+    ['rlimit-em', { emscripten: 'glue' }],
+    ['rlimit-em', { emscripten: 'kernel' }],
+    ['rlimit-wasix', {}],
+  ]) {
+    const kernel = await createNodeKernel(options);
+    try {
+      for (const file of FILES)
+        await kernel.writeFile(
+          `/node_modules/rlimit/${file}`,
+          await readFile(new URL(file, fixture))
+        );
+      await install(kernel, 'wasm-coreutils');
+      assert.equal((await kernel.run(['mkfifo', '/tmp/go'], { cwd: '/' })).status, 0);
+      let pid;
+      const started = Promise.withResolvers();
+      const target = kernel.run([command, 'await', '/tmp/go', 'fill'], {
+        cwd: '/tmp',
+        onStarted: (p) => {
+          pid = p;
+          started.resolve();
+        },
+      });
+      await started.promise;
+      const set = await kernel.run(['rlimit-wasix', 'pset', String(pid), '7', '12', '4096'], {
+        cwd: '/tmp',
+      });
+      assert.deepEqual(set, { status: 0, stdout: 'pset 4096 4096\n', stderr: '' }, command);
+      const go = await kernel.run(['tee', '/tmp/go'], { cwd: '/tmp', stdin: new Uint8Array([10]) });
+      assert.equal(go.status, 0, go.stderr);
+      assert.deepEqual(
+        await target,
+        { status: 0, stdout: 'await ok\nfill 11 EMFILE\n', stderr: '' },
+        command
+      );
+    } finally {
+      await kernel.terminate();
+    }
+  }
+});
+
+for (const [route, command, options] of [
+  ['WASIX', 'rlimit-wasix', {}],
+  ['WASI', 'rlimit-wasi', {}],
+  ['Emscripten with its glue', 'rlimit-em', { emscripten: 'glue' }],
+  ['Emscripten run by the kernel', 'rlimit-em', { emscripten: 'kernel' }],
+]) {
+  test(`${route} spinning past a soft RLIMIT_CPU of one second ends by SIGXCPU (#2729)`, {
+    timeout: 120_000,
+  }, async (t) => {
+    const kernel = await boot(t, options);
+    const started = Date.now();
+    const got = await kernel.run([command, 'set', '0', '1', 'inf', 'spin'], { cwd: '/tmp' });
+    const took = Date.now() - started;
+    assert.deepEqual(got, { status: 152, signal: 'SIGXCPU', stdout: 'set ok\n', stderr: '' });
+    assert.ok(took >= 900 && took < 6000, `ended after ${took} ms`);
+  });
+}
+
+test('bash spinning under ulimit-style limits set by its parent ends by SIGXCPU within about a second of the soft limit, and by SIGKILL at the hard limit when it ignores SIGXCPU (#2729)', {
+  timeout: 300_000,
+}, async (t) => {
+  const kernel = await boot(t, {}, ['wasm-bash', 'wasm-coreutils']);
+  const spin = 'while :; do :; done';
+  const soft = await kernel.run(['rlimit-js', 'set', '0', '1', '10', 'run', 'bash', '-c', spin], {
+    cwd: '/tmp',
+  });
+  const [, softTook] = /^set ok\nrun 152 24 (\d+)\n$/.exec(soft.stdout) ?? [];
+  assert.ok(softTook, soft.stdout + soft.stderr);
+  assert.ok(Number(softTook) >= 900 && Number(softTook) < 2500, `SIGXCPU after ${softTook} ms`);
+  const hard = await kernel.run(
+    ['rlimit-js', 'set', '0', '1', '2', 'run', 'bash', '-c', `trap '' XCPU; ${spin}`],
+    { cwd: '/tmp' }
+  );
+  const [, hardTook] = /^set ok\nrun 137 9 (\d+)\n$/.exec(hard.stdout) ?? [];
+  assert.ok(hardTook, hard.stdout + hard.stderr);
+  assert.ok(Number(hardTook) >= 1900 && Number(hardTook) < 3500, `SIGKILL after ${hardTook} ms`);
+});
+
+for (const [route, options] of [
+  ['WASIX', {}],
+  ['JS', {}],
+]) {
+  test(`with users on, ${route} as a user can lower a hard limit but not raise it again (EPERM), root can, RLIMIT_NOFILE stops at 4096, and prlimit on another process follows the same-uid-or-root rule (#2729)`, {
+    timeout: 300_000,
+  }, async (t) => {
+    const kernel = await boot(t, { users: 'enforce', ...options }, ['wasm-coreutils']);
+    await kernel.users.add({ name: 'cone' });
+    const command = route === 'JS' ? 'rlimit-js' : 'rlimit-wasix';
+    const raise = [
+      'set',
+      '7',
+      '64',
+      '100',
+      'set',
+      '7',
+      '64',
+      '200',
+      'get',
+      '7',
+      'set',
+      '7',
+      '64',
+      '5000',
+    ];
+    assert.deepEqual(await kernel.run([command, ...raise], { cwd: '/tmp', user: 'cone' }), {
+      status: 0,
+      stdout: lines('set ok', 'set EPERM', 'get 64 100', 'set EPERM'),
+      stderr: '',
+    });
+    assert.deepEqual(await kernel.run([command, ...raise], { cwd: '/tmp' }), {
+      status: 0,
+      stdout: lines('set ok', 'set ok', 'get 64 200', 'set EPERM'),
+      stderr: '',
+    });
+    const sleeper = async (user) => {
+      const started = Promise.withResolvers();
+      const run = kernel.run(['sleep', '60'], {
+        cwd: '/tmp',
+        ...(user ? { user } : {}),
+        onStarted: started.resolve,
+      });
+      return { pid: await started.promise, run };
+    };
+    const mine = await sleeper('cone');
+    const roots = await sleeper();
+    const other = (pid) => ['pset', String(pid), '7', '10', '20', 'pget', String(pid), '7'];
+    assert.deepEqual(
+      await kernel.run([command, ...other(mine.pid), ...other(roots.pid)], {
+        cwd: '/tmp',
+        user: 'cone',
+      }),
+      {
+        status: 0,
+        stdout: lines('pset 4096 4096', 'pget 10 20', 'pset EPERM', 'pget EPERM'),
+        stderr: '',
+      }
+    );
+    assert.deepEqual(await kernel.run([command, ...other(roots.pid)], { cwd: '/tmp' }), {
+      status: 0,
+      stdout: lines('pset 4096 4096', 'pget 10 20'),
+      stderr: '',
+    });
+  });
+}
+
+test('with users off, every process may raise a hard limit it lowered (#2729)', {
+  timeout: 120_000,
+}, async (t) => {
+  const kernel = await boot(t, { users: 'off' });
+  assert.deepEqual(
+    await kernel.run(
+      ['rlimit-wasix', 'set', '7', '64', '100', 'set', '7', '64', '200', 'get', '7'],
+      {
+        cwd: '/tmp',
+      }
+    ),
+    { status: 0, stdout: lines('set ok', 'set ok', 'get 64 200'), stderr: '' }
+  );
+});
