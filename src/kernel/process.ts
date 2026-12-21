@@ -2866,13 +2866,14 @@ export class WasmProcess {
       const path = dir.meta.dir;
       const apply = async () => {
         if (await this.boundChmod(dir, req)) return { ok: true, kind: 'void' } as const;
-        await dir.stat();
+        const st = await dir.stat();
         if (dir.meta.detached) {
           dir.changeDetached(req, this.cred, this.guarded(), this.options.owners === true);
           return { ok: true, kind: 'void' } as const;
         }
-        if (dir.meta.dir === path) return this.fdMetadata({ path }, req);
-        return undefined;
+        if (dir.meta.dir !== path) return undefined;
+        const checked = req.op === 'fd-chmod' && (await this.identifiedChmod(dir, path, st, req));
+        return checked === undefined ? undefined : checked || this.fdMetadata({ path }, req);
       };
       const result = this.replacements?.metadata
         ? await this.replacements.metadata(path, apply)
@@ -2880,6 +2881,25 @@ export class WasmProcess {
       if (result) return result;
     }
     throw new KernelError('EAGAIN');
+  }
+
+  private async identifiedChmod(
+    dir: OpenDirectory,
+    path: string,
+    st: FsStat,
+    req: Extract<DirectoryChange, { op: 'fd-chmod' }>
+  ): Promise<SyncFsResult | false | undefined> {
+    const fs = this.heldFs();
+    if (!fs.chmodIdentified) return false;
+    const g = this.guarded();
+    const mode = g ? heldChmodMode(g, path, st, req.mode) : req.mode;
+    try {
+      if (!(await fs.chmodIdentified(path, mode, st))) return false;
+    } catch (err) {
+      if ((err as { code?: unknown })?.code === 'ENOENT' && dir.meta.dir !== path) return undefined;
+      throw err;
+    }
+    return { ok: true, kind: 'void' };
   }
 
   private async boundChmod(dir: OpenDirectory, req: DirectoryChange): Promise<boolean> {

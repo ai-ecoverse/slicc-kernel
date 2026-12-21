@@ -191,6 +191,14 @@ export class ProtectedFs {
               }),
           }
         : {}),
+      ...(fs.chmodIdentified
+        ? {
+            async chmodIdentified(path: string, mode: number, expected: Pick<FsStat, 'ino'>) {
+              await check(path, true);
+              return (await fs.chmodIdentified?.(path, mode, expected)) === true;
+            },
+          }
+        : {}),
       async utimes(path: string, atime: Date, mtime: Date) {
         await check(path, true);
         return fs.utimes(path, atime, mtime);

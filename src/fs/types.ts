@@ -163,6 +163,7 @@ export interface KernelFs {
   hasOwner?(path: string): Promise<boolean>;
   chmod(path: string, mode: number): Promise<void>;
   chmodDirectory?(ref: object, mode: DirectoryMode): Promise<string | undefined>;
+  chmodIdentified?(path: string, mode: number, expected: Pick<FsStat, 'ino'>): Promise<boolean>;
   append?(path: string, bytes: Uint8Array, options?: PwriteOptions): Promise<number>;
   utimes(path: string, atime: Date, mtime: Date): Promise<void>;
   lutimes?(path: string, atime: Date, mtime: Date): Promise<void>;

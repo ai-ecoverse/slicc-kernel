@@ -371,6 +371,142 @@ for (const [name, options, skip] of [
   });
 }
 
+function withoutDirectoryIds(root) {
+  Object.defineProperty(root, 'directoryIdAt', { value: undefined });
+  return root;
+}
+
+async function sharedMeta(t, options, ids) {
+  const memory = ids ? memoryRoot() : withoutDirectoryIds(memoryRoot());
+  const meta = new MemoryMeta();
+  const kernel = await createNodeKernel({ root: memory, meta, ...options });
+  t.after(() => kernel.terminate());
+  await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  const made = await kernel.run(
+    [
+      'python3',
+      '-c',
+      "import os\nfor p in ['/w/a/d', '/w/b']: os.makedirs(p)\nos.chmod('/w/a/d', 0o755)",
+    ],
+    { cwd: '/' }
+  );
+  assert.equal(made.status, 0, made.stderr);
+  const peer = new OpfsFs(memory, meta);
+  let armed = false;
+  const update = meta.update.bind(meta);
+  meta.update = async (path, change) => {
+    if (armed && path === '/w/a/d') {
+      armed = false;
+      await peer.rename('/w/a/d', '/w/b/d');
+      await peer.mkdir('/w/a/d');
+      await peer.chmod('/w/a/d', 0o755);
+    }
+    return update(path, change);
+  };
+  const modes = async () =>
+    Promise.all(['/w/b/d', '/w/a/d'].map(async (p) => (await peer.stat(p)).mode & 0o7777));
+  return {
+    kernel,
+    arm: () => {
+      armed = true;
+    },
+    modes,
+  };
+}
+
+const PEER_ROWS = [
+  ['the cwd preopen', true, 'fd = 3', '/w/a/d', 'ENOENT', [0o755, 0o755]],
+  [
+    'an open directory, on a root whose directories have no object ids, as on Chrome OPFS,',
+    false,
+    OPEN,
+    '/',
+    'ENOENT',
+    [0o755, 0o755],
+  ],
+  [
+    'an open directory, on the memory root, which follows the directory object,',
+    true,
+    OPEN,
+    '/',
+    'ok',
+    [0o701, 0o755],
+  ],
+];
+
+for (const [route, options, skip] of ROUTES)
+  for (const [what, ids, open, cwd, errno, modes] of PEER_ROWS)
+    test(`WASIX, ${route}: when another frontend on the same metadata renames the directory away and makes its name again between the identity check and the mode write, fd_chmod on ${what} ${errno === 'ok' ? 'changes the directory it opened' : 'is ENOENT and changes neither directory'} (#2726)`, {
+      ...TIMEOUT,
+      skip,
+    }, async (t) => {
+      const shared = await sharedMeta(t, options, ids);
+      const r = await paused(
+        shared.kernel,
+        (more) =>
+          shared.kernel.run(
+            ['python3', '-c', [...PRELUDE, open, 'wait()', 'print(ch(fd))'].join('\n')],
+            { cwd, ...more }
+          ),
+        async () => shared.arm()
+      );
+      assert.deepEqual(
+        [r, await shared.modes()],
+        [{ status: 0, stdout: `${errno}\n`, stderr: '' }, modes]
+      );
+    });
+
+for (const [route, options] of [
+  ['users off', { users: 'off' }],
+  ['users on', { users: 'enforce' }],
+])
+  test(
+    `WASI, ${route}: when another frontend on the same metadata renames an opened directory away and makes its name again between the identity check and the mode write, on a root whose directories have no object ids, fd_chmod is ENOENT and changes neither directory (#2726)`,
+    TIMEOUT,
+    async (t) => {
+      const shared = await sharedMeta(t, options, false);
+      await wasiProgram(shared.kernel, 'stillchmod', { open: true });
+      let pid;
+      setTestSyscallHook((call) => {
+        if (call.pid === pid && call.op === 'fd-chmod') shared.arm();
+      });
+      t.after(() => setTestSyscallHook(undefined));
+      const r = await shared.kernel.run(['stillchmod'], {
+        cwd: '/',
+        onStarted: (p) => {
+          pid = p;
+        },
+      });
+      assert.deepEqual([r.status, await shared.modes()], [44, [0o755, 0o755]]);
+    }
+  );
+
+test('OpfsFs chmodIdentified writes the mode only while the entry at the path still has the identity the caller checked, in the same metadata write (#2726)', async () => {
+  const root = memoryRoot();
+  const meta = new MemoryMeta();
+  const fs = new OpfsFs(root, meta);
+  const peer = new OpfsFs(root, meta);
+  await fs.mkdir('/a/d', { recursive: true });
+  await fs.chmod('/a/d', 0o755);
+  const st = await fs.stat('/a/d');
+  const mode = async (p) => (await peer.stat(p)).mode & 0o7777;
+  assert.equal(await fs.chmodIdentified('/a/d', 0o755, st), true);
+  assert.equal(await fs.chmodIdentified('/a/d', 0o711, st), true);
+  assert.equal(await mode('/a/d'), 0o711);
+  const update = meta.update.bind(meta);
+  meta.update = async (path, change) => {
+    meta.update = update;
+    await peer.rename('/a/d', '/a/e');
+    await peer.mkdir('/a/d');
+    await peer.chmod('/a/d', 0o755);
+    return update(path, change);
+  };
+  await assert.rejects(fs.chmodIdentified('/a/d', 0o701, st), { code: 'ENOENT' });
+  assert.deepEqual([await mode('/a/e'), await mode('/a/d')], [0o711, 0o755]);
+  await assert.rejects(fs.chmodIdentified('/a/d', 0o755, st), { code: 'ENOENT' });
+  assert.equal(await mode('/a/d'), 0o755);
+});
+
 async function rootFs(t, backend) {
   if (backend === 'memory') return { root: memoryRoot() };
   const { sqliteRoot } = await import('../../src/cloudflare/sqlite-root.ts');

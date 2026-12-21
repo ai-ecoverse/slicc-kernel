@@ -4593,6 +4593,33 @@ export class OpfsFs implements KernelFs {
     }));
   }
 
+  async chmodIdentified(
+    path: string,
+    mode: number,
+    expected: Pick<FsStat, 'ino'>
+  ): Promise<boolean> {
+    const found = await this.locate(path, true);
+    this.refuse(found.path);
+    const at = found.path;
+    const same = (entry: MetaEntry | undefined) => (entry?.ino ?? inodeOf(at)) === expected.ino;
+    const directory = found.handle?.kind === 'directory';
+    const want = mode & PERM_MASK;
+    const [known] = await this.meta.get([at]);
+    if (same(known) && (this.mode(at, directory, known) & PERM_MASK) === want) return true;
+    const ctimeMs = Date.now();
+    const stamp = directory ? directoryStamp(ctimeMs) : undefined;
+    let replaced = false;
+    await this.meta.update(at, (entry) => {
+      if (!same(entry)) {
+        replaced = true;
+        return entry;
+      }
+      return { ...entry, path: at, mode: want, ...(stamp ? dirCtime(entry, stamp) : { ctimeMs }) };
+    });
+    if (replaced) throw fsError('ENOENT', path);
+    return true;
+  }
+
   private async chmodBound(ref: object, mode: DirectoryMode): Promise<string | undefined> {
     const held = this.directoryRefs.get(ref);
     const idAt = (this.root as DirectoryIds).directoryIdAt;

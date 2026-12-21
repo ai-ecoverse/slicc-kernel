@@ -1128,6 +1128,16 @@ class MountFs implements KernelFs {
     if (base.chmodDirectory) this.chmodDirectory = base.chmodDirectory.bind(base);
   }
 
+  async chmodIdentified(
+    path: string,
+    mode: number,
+    expected: Pick<FsStat, 'ino'>
+  ): Promise<boolean> {
+    const real = await this.follow(path);
+    if (this.at(real) || !this.base.chmodIdentified) return false;
+    return this.base.chmodIdentified(real, mode, expected);
+  }
+
   static {
     const proto = MountFs.prototype as unknown as Record<string, Relinkable>;
     for (const [name, at] of RELINKED) {
