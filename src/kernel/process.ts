@@ -2906,8 +2906,10 @@ export class WasmProcess {
     const fs = this.heldFs();
     if (req.op !== 'fd-chmod' || !dir.ref || !fs.chmodDirectory || dir.meta.detached) return false;
     const g = this.guarded();
-    const at = await fs.chmodDirectory(dir.ref, (st, path) =>
-      g ? heldChmodMode(g, path, st, req.mode) : req.mode
+    const at = await fs.chmodDirectory(
+      dir.ref,
+      (st, path) => (g ? heldChmodMode(g, path, st, req.mode) : req.mode),
+      { path: dir.meta.dir, ino: dir.ino }
     );
     return at !== undefined;
   }

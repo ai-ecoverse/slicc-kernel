@@ -20,6 +20,7 @@ export class OpenDirectory implements HeldDirectory {
   readonly meta: DirectoryLocation;
   readonly id: string;
   readonly ref: object | undefined;
+  readonly ino: number | undefined;
   private saved: FsStat | undefined;
   private readonly lookup: (path: string) => Promise<FsStat>;
 
@@ -31,6 +32,7 @@ export class OpenDirectory implements HeldDirectory {
     this.meta = meta;
     this.id = typeof st === 'string' ? st : `${st.dev ?? 0}:${st.ino}`;
     this.ref = typeof st === 'string' ? undefined : (st[directoryRef] ?? undefined);
+    this.ino = typeof st === 'string' ? undefined : st.ino;
     if (typeof st !== 'string') this.saved = { ...st };
     this.lookup = lookup;
   }

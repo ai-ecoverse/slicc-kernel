@@ -1,5 +1,6 @@
 import {
   type CopyOptions,
+  type DirectoryEntry,
   type DirectoryMode,
   type FsStat,
   type KernelFs,
@@ -315,8 +316,8 @@ export class FsWatchers {
     const identified = fs.chmodIdentified?.bind(fs);
     return {
       ...(run && {
-        chmodDirectory: async (ref: object, mode: DirectoryMode) => {
-          const at = await run(ref, mode);
+        chmodDirectory: async (ref: object, mode: DirectoryMode, named?: DirectoryEntry) => {
+          const at = await run(ref, mode, named);
           this.changedDirectory(at);
           return at;
         },

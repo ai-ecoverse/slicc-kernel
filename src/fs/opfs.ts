@@ -45,6 +45,7 @@ import { manifestRoot, RenameManifest, storedStamps } from './rename-manifest.ts
 import {
   type CheckedParent,
   type CopyOptions,
+  type DirectoryEntry,
   type DirectoryMatch,
   type DirectoryMode,
   directoryRef,
@@ -574,7 +575,7 @@ export class OpfsFs implements KernelFs {
   private readonly appendPrefix: string;
   readonly rootName: string | undefined;
   private readonly renamePrefix: string;
-  readonly chmodDirectory?: (ref: object, mode: DirectoryMode) => Promise<string | undefined>;
+  readonly chmodDirectory?: KernelFs['chmodDirectory'];
 
   constructor(
     root: FileSystemDirectoryHandle,
@@ -4620,7 +4621,11 @@ export class OpfsFs implements KernelFs {
     return true;
   }
 
-  private async chmodBound(ref: object, mode: DirectoryMode): Promise<string | undefined> {
+  private async chmodBound(
+    ref: object,
+    mode: DirectoryMode,
+    named?: DirectoryEntry
+  ): Promise<string | undefined> {
     const held = this.directoryRefs.get(ref);
     const idAt = (this.root as DirectoryIds).directoryIdAt;
     const id = held && (await cleanupId(held.handle));
@@ -4633,22 +4638,48 @@ export class OpfsFs implements KernelFs {
       const st = this.markStat(at, await this.described({ path: at, handle: held.handle }));
       const want = mode(st, at) & PERM_MASK;
       const here = () => idAt.call(this.root, at) === id;
-      if ((st.mode & PERM_MASK) === want) {
+      const left = named && named.path !== at ? named.path : undefined;
+      if (left === undefined && (st.mode & PERM_MASK) === want) {
         if (here()) return at;
         continue;
       }
       const stamp = directoryStamp(Date.now());
       let moved = false;
-      await this.meta.update(at, (entry) => {
-        if (!here()) {
-          moved = true;
-          return entry;
-        }
-        return { ...entry, path: at, mode: want, ...dirCtime(entry, stamp) };
-      });
+      const changes = [
+        {
+          path: at,
+          change: (entry: MetaEntry | undefined) => {
+            moved = !here();
+            return moved ? entry : { ...entry, path: at, mode: want, ...dirCtime(entry, stamp) };
+          },
+        },
+      ];
+      if (left !== undefined)
+        changes.push({
+          path: left,
+          change: (entry) =>
+            !moved && this.carried(left, entry, named?.ino, idAt)
+              ? { ...entry, path: left, mode: want, ...dirCtime(entry, stamp) }
+              : entry,
+        });
+      await this.batched(changes);
       if (!moved) return at;
     }
     throw fsError('EAGAIN', held.path);
+  }
+
+  private carried(
+    path: string,
+    entry: MetaEntry | undefined,
+    ino: number | undefined,
+    idAt: (path: string) => string | undefined
+  ): entry is MetaEntry {
+    return (
+      entry !== undefined &&
+      !entry.vacated &&
+      (entry.ino ?? inodeOf(path)) === ino &&
+      idAt.call(this.root, path) === undefined
+    );
   }
 
   async utimes(path: string, atime: Date, mtime: Date): Promise<void> {

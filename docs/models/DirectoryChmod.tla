@@ -1,0 +1,176 @@
+---- MODULE DirectoryChmod ----
+(* fd_chmod on a directory descriptor while another kernel frontend renames the directory away
+   and makes its name again, or a writer outside the kernel moves or replaces it (#2726).
+
+   Directory O was opened at P. Its metadata entry at P has ino 1 and the old mode. The
+   descriptor is the kernel's OpenDirectory: the path its tracker last saw (tracked), the ino it
+   opened (1) and, on a root with directory object ids, the directory object itself.
+
+   Peer: another kernel frontend on the same root and metadata renames P to Q in two steps, as
+   OpfsFs.moveTo does: PeerPlace moves the directory (place, a native move), PeerMeta moves its
+   metadata (meta.move: Q's entry is dropped, P's entry is carried to Q, P is left vacated with a
+   fresh ino). PeerHeard is this kernel's tracker hearing the rename; it may never happen.
+   PeerMake makes a directory R at P; prepareCreation reuses the vacated ino, so R's ino is 2.
+   Outside (Outside): while fd_chmod runs, a page or service worker moves O to Q and puts X at P
+   through the OPFS API, writing no metadata, so X inherits P's entry. A move like that after
+   fd_chmod answered leaves O's metadata behind whatever fd_chmod did, so it is left out.
+
+   Identity route (Objects FALSE: Chrome OPFS, and every preopen): WasmProcess.directoryMetadata
+   checks the identity at the tracked path (Check: OpenDirectory.stat, a stat whose ino is the
+   entry's) and then writes the mode at that path (Write: identifiedChmod, chmodIdentified). With
+   FixCas the write compares the entry's ino inside the same metadata transaction and is ENOENT
+   when it differs; the kernel retries when its tracker meanwhile followed the directory.
+
+   Object route (Objects TRUE: memory root, SQLite root): boundChmod hands the directory object
+   to chmodBound, which finds where the object is now (Resolve: root.resolve) and then writes
+   (Bind: one batched metadata write, MemoryMeta.updateMany). With FixHere the write checks,
+   in the same step, that the object is still there (directoryIdAt) and retries otherwise. With
+   FixCarry, while the entry at the tracked path still has the opened ino and nothing is there,
+   the same write gives that entry the mode too: a peer's rename that has placed the directory
+   but not yet moved its metadata then carries the new mode instead of overwriting it.
+
+   NoForeign: no write gives the mode to an entry that describes a directory other than O.
+   Landed: once fd_chmod answered ok and no rename is half done, O's mode is the new one.
+
+   Configurations: DirectoryChmod (object route, peer and outside writer) and
+   DirectoryChmodIdentity (identity route, peer only) hold. Broken: BrokenCas, BrokenHere and
+   BrokenCarry drop one guard each; BrokenOutside is the identity route with a writer outside
+   the kernel, the window #2726 keeps open; BrokenReachObject and BrokenReachIdentity show an
+   ok answer is reachable on each route.
+
+   Bounds: one descriptor, one fd_chmod with two attempts, one peer rename and re-creation, one
+   outside move and replacement. Removal is left out: a kernel removal detaches the descriptor
+   (changeDetached) and one outside answers ENOENT on both routes. Mounts and the DAC check
+   (heldChmodMode) are left out; modes are old and new.
+
+   Code (compared with this model; `npm run models -- --stamp DirectoryChmod` after comparing
+   again):
+     src/kernel/process.ts WasmProcess.directoryMetadata 9b424fe2
+     src/kernel/process.ts WasmProcess.identifiedChmod 563d3160
+     src/kernel/process.ts WasmProcess.boundChmod 81e27981
+     src/kernel/open-directory.ts OpenDirectory.stat 9c4385fc
+     src/fs/opfs.ts OpfsFs.chmodIdentified 76bece34
+     src/fs/opfs.ts OpfsFs.chmodBound e6501d21
+     src/fs/opfs.ts OpfsFs.carried f0692f4a
+     src/fs/opfs.ts OpfsFs.moveTo d4735f14
+     src/fs/opfs.ts OpfsFs.prepareCreation e7933717
+     src/fs/meta.ts MemoryMeta.updateMany e71bacc7
+     src/fs/meta.ts MemoryMeta.move 1362a971
+*)
+EXTENDS Naturals
+
+CONSTANTS Objects, Outside, FixCas, FixHere, FixCarry
+
+Paths == {"P", "Q"}
+None == "none"
+Entry(i, m) == [here |-> TRUE, ino |-> i, mode |-> m, vacated |-> FALSE]
+Vacated(i) == [here |-> TRUE, ino |-> i, mode |-> "old", vacated |-> TRUE]
+Absent == [here |-> FALSE, ino |-> 0, mode |-> "old", vacated |-> FALSE]
+
+VARIABLES phys, meta, tracked, pc, at, tries, res, wrote, peer, outside
+
+vars == <<phys, meta, tracked, pc, at, tries, res, wrote, peer, outside>>
+
+Init == /\ phys = [p \in Paths |-> IF p = "P" THEN "O" ELSE None]
+        /\ meta = [p \in Paths |-> IF p = "P" THEN Entry(1, "old") ELSE Absent]
+        /\ tracked = "P"
+        /\ pc = "idle"
+        /\ at = None
+        /\ tries = 0
+        /\ res = None
+        /\ wrote = {}
+        /\ peer = "start"
+        /\ outside = "start"
+
+Ino(p) == meta[p].ino
+Where(o) == IF \E p \in Paths : phys[p] = o THEN CHOOSE p \in Paths : phys[p] = o ELSE None
+ModeOf(o) == IF Where(o) = None THEN "old" ELSE meta[Where(o)].mode
+Changed(p) == IF meta[p].here THEN [meta[p] EXCEPT !.mode = "new"] ELSE Entry(0, "new")
+
+Answer(r) == /\ pc' = "done"
+             /\ res' = r
+             /\ UNCHANGED <<at, tries>>
+
+Again == IF tries < 1 THEN /\ pc' = "idle" /\ tries' = tries + 1 /\ UNCHANGED <<at, res>>
+         ELSE Answer("eagain")
+
+PeerPlace == /\ peer = "start" /\ phys["P"] = "O" /\ phys["Q"] = None
+             /\ phys' = [phys EXCEPT !["P"] = None, !["Q"] = "O"]
+             /\ peer' = "placed"
+             /\ UNCHANGED <<meta, tracked, pc, at, tries, res, wrote, outside>>
+
+PeerMeta == /\ peer = "placed"
+            /\ meta' = [meta EXCEPT !["Q"] = meta["P"], !["P"] = Vacated(2)]
+            /\ peer' = "moved"
+            /\ UNCHANGED <<phys, tracked, pc, at, tries, res, wrote, outside>>
+
+PeerHeard == /\ peer \in {"moved", "made"} /\ tracked = "P"
+             /\ tracked' = "Q"
+             /\ UNCHANGED <<phys, meta, pc, at, tries, res, wrote, peer, outside>>
+
+PeerMake == /\ peer = "moved" /\ phys["P"] = None
+            /\ phys' = [phys EXCEPT !["P"] = "R"]
+            /\ meta' = [meta EXCEPT !["P"] = Entry(Ino("P"), "old")]
+            /\ peer' = "made"
+            /\ UNCHANGED <<tracked, pc, at, tries, res, wrote, outside>>
+
+OutsideMove == /\ Outside /\ outside = "start" /\ peer = "start" /\ pc # "done"
+               /\ phys["P"] = "O" /\ phys["Q"] = None
+               /\ phys' = [phys EXCEPT !["P"] = None, !["Q"] = "O"]
+               /\ outside' = "moved"
+               /\ UNCHANGED <<meta, tracked, pc, at, tries, res, wrote, peer>>
+
+OutsideMake == /\ outside = "moved" /\ phys["P"] = None
+               /\ phys' = [phys EXCEPT !["P"] = "X"]
+               /\ outside' = "made"
+               /\ UNCHANGED <<meta, tracked, pc, at, tries, res, wrote, peer>>
+
+Check == /\ ~Objects /\ pc = "idle"
+         /\ IF phys[tracked] # None /\ Ino(tracked) = 1
+              THEN /\ pc' = "checked" /\ at' = tracked /\ UNCHANGED <<tries, res>>
+              ELSE Answer("enoent")
+         /\ UNCHANGED <<phys, meta, tracked, wrote, peer, outside>>
+
+Write == /\ pc = "checked"
+         /\ IF phys[at] = None \/ (FixCas /\ Ino(at) # 1)
+              THEN /\ IF tracked # at THEN Again ELSE Answer("enoent")
+                   /\ UNCHANGED <<meta, wrote>>
+              ELSE /\ meta' = [meta EXCEPT ![at] = Changed(at)]
+                   /\ wrote' = wrote \cup {phys[at]}
+                   /\ Answer("ok")
+         /\ UNCHANGED <<phys, tracked, peer, outside>>
+
+Resolve == /\ Objects /\ pc = "idle"
+           /\ IF Where("O") = None
+                THEN Answer("enoent")
+                ELSE /\ pc' = "resolved" /\ at' = Where("O") /\ UNCHANGED <<tries, res>>
+           /\ UNCHANGED <<phys, meta, tracked, wrote, peer, outside>>
+
+Carries(p) == /\ FixCarry /\ p # at /\ phys[p] = None
+              /\ meta[p].here /\ ~meta[p].vacated /\ meta[p].ino = 1
+
+Bind == /\ pc = "resolved"
+        /\ IF FixHere /\ phys[at] # "O"
+             THEN /\ Again
+                  /\ UNCHANGED <<meta, wrote>>
+             ELSE /\ meta' = [p \in Paths |-> IF p = at \/ Carries(p) THEN Changed(p) ELSE meta[p]]
+                  /\ wrote' = wrote \cup {phys[at]}
+                  /\ Answer("ok")
+        /\ UNCHANGED <<phys, tracked, peer, outside>>
+
+Next == \/ PeerPlace \/ PeerMeta \/ PeerHeard \/ PeerMake \/ OutsideMove \/ OutsideMake
+        \/ Check \/ Write \/ Resolve \/ Bind
+
+Spec == Init /\ [][Next]_vars
+
+TypeOK == /\ pc \in {"idle", "checked", "resolved", "done"}
+          /\ res \in {None, "ok", "enoent", "eagain"}
+          /\ tracked \in Paths
+          /\ wrote \subseteq {"O", "R", "X", None}
+
+NoForeign == wrote \subseteq {"O", None}
+
+Landed == (pc = "done" /\ res = "ok" /\ peer # "placed") => ModeOf("O") = "new"
+
+NeverChanged == ~(pc = "done" /\ res = "ok")
+====
