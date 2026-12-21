@@ -9,14 +9,10 @@ import { withChecks } from './loop-checks-proto.mjs';
 export const DESIGNS = {
   base: null,
   count: { design: 'count' },
-  load: { design: 'load' },
-  'local-16': { design: 'local', mask: 0xffff },
   'local-16h': { design: 'local', mask: 0xffff, hint: true },
-  'global-16h': { design: 'global', mask: 0xffff, hint: true },
-  'hybrid-h': { design: 'hybrid', mask: 0xffff, entry: true, hint: true },
-  direct1: { design: 'direct1' },
-  direct1h: { design: 'direct1', hint: true },
   'direct1-plain-h': { design: 'direct1', atomic: false, hint: true },
+  'exit-local-16h': { design: 'local', mask: 0xffff, hint: true, exit: true },
+  'exit-direct1h': { design: 'direct1', hint: true, exit: true },
 };
 
 export const NAMES = Object.keys(DESIGNS);

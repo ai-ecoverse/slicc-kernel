@@ -174,6 +174,175 @@ function scan(end, loops) {
   if (p !== end) throw new Unknown();
 }
 
+function adjust(frames, d) {
+  let extra = 0;
+  for (let k = 0; k < d && k < frames.length; k++) if (frames[frames.length - 1 - k]) extra += 3;
+  return d + extra;
+}
+
+function exitRewrite(end, w, ctx) {
+  const frames = [false];
+  let from = p;
+  let loops = 0;
+  const flushTo = (q) => {
+    w.slice(b, from, q);
+  };
+  const label = () => {
+    const q = p;
+    const d = u();
+    return { q, d };
+  };
+  while (p < end) {
+    const at = p;
+    const op = b[p++];
+    if (op === 0x02 || op === 0x04 || op === 0x06 || op === 0x03) {
+      const btStart = p;
+      const t = b[p];
+      let ok = true;
+      if (t === 0x63 || t === 0x64) {
+        p++;
+        leb();
+      } else if (t >= 0x40 && t < 0x80) p++;
+      else {
+        const idx = u();
+        ok = (ctx.sigParams[idx] ?? 1) === 0;
+      }
+      const bt = b.subarray(btStart, p);
+      if (op !== 0x03 || !ok) {
+        frames.push(false);
+        continue;
+      }
+      flushTo(at);
+      w.bytes([0x02, ...bt, 0x03, ...bt, 0x02, 0x40, 0x03, ...bt]);
+      w.bytes(ctx.cond);
+      ctx.hints.push(w.len - ctx.base);
+      w.bytes([0x0d, 0x01]);
+      from = p;
+      frames.push(true);
+      loops++;
+      continue;
+    }
+    switch (op) {
+      case 0x0b: {
+        const inst = frames.pop();
+        if (inst) {
+          flushTo(p);
+          w.bytes([0x0c, 0x02, 0x0b, 0x10, ...encode(ctx.helper), 0x0c, 0x00, 0x0b, 0x0b]);
+          from = p;
+        }
+        continue;
+      }
+      case 0x0c:
+      case 0x0d:
+      case 0x09:
+      case 0xd5:
+      case 0xd6: {
+        const { q, d } = label();
+        const nd = adjust(frames, d);
+        if (nd !== d) {
+          flushTo(q);
+          w.bytes(encode(nd));
+          from = p;
+        }
+        continue;
+      }
+      case 0x18: {
+        const inst = frames.pop();
+        if (inst) throw new Unknown();
+        const { q, d } = label();
+        const nd = adjust(frames, d);
+        if (nd !== d) {
+          flushTo(q);
+          w.bytes(encode(nd));
+          from = p;
+        }
+        continue;
+      }
+      case 0x0e: {
+        const n = u();
+        flushTo(p);
+        from = p;
+        for (let i = 0; i <= n; i++) {
+          const d = u();
+          w.bytes(encode(adjust(frames, d)));
+        }
+        from = p;
+        continue;
+      }
+      case 0x1f: {
+        const t = b[p];
+        if (t === 0x63 || t === 0x64) {
+          p++;
+          leb();
+        } else if (t >= 0x40 && t < 0x80) p++;
+        else u();
+        const n = u();
+        flushTo(p);
+        from = p;
+        for (let i = 0; i < n; i++) {
+          const kind = b[p++];
+          w.bytes([kind]);
+          if (kind < 2) {
+            const tq = p;
+            leb();
+            w.slice(b, tq, p);
+          }
+          w.bytes(encode(adjust(frames, u())));
+        }
+        from = p;
+        frames.push(false);
+        continue;
+      }
+    }
+    p = at;
+    const one = [];
+    scanOne(one);
+  }
+  if (p !== end || frames.length !== 0) throw new Unknown();
+  w.slice(b, from, end);
+  return loops;
+}
+
+function scanOne(loops) {
+  const op = b[p++];
+  switch (OPS[op]) {
+    case NONE:
+      break;
+    case U32:
+    case LEB:
+      leb();
+      break;
+    case U32X2:
+      leb();
+      leb();
+      break;
+    case SELECT:
+      for (let n = u(); n > 0; n--) valtype();
+      break;
+    case MEMARG:
+      memarg();
+      break;
+    case F32:
+      p += 4;
+      break;
+    case F64:
+      p += 8;
+      break;
+    case MISC:
+      misc();
+      break;
+    case SIMD:
+      simd();
+      break;
+    case ATOMIC:
+      atomic();
+      break;
+    default:
+      throw new Unknown();
+  }
+  void loops;
+}
+
 function encode(n) {
   const out = [];
   let v = n;
@@ -448,7 +617,7 @@ function instrument(src, o, stats) {
   const table = l.tableImports + l.tables;
   const global = l.globalImports + l.globals;
   const memory = l.memImports + l.mems;
-  const at = { helper, global, memory, imports: l.funcImports };
+  const at = { helper, global, memory, imports: l.funcImports, sigParams: l.sigParams };
   b = src;
   p = code.start;
   const count = u();
@@ -549,7 +718,39 @@ function writeCode(out, src, bodies, o, at, needsLocal, helperBody) {
     body.len = 0;
     const offs = [];
     const instrumented = f.loops.length > 0 || o.entry;
-    if (!instrumented) {
+    if (o.exit && f.loops.length > 0) {
+      b = src;
+      p = f.start;
+      const groups = u();
+      const groupsStart = p;
+      const inner = new Out(f.end - f.start + f.loops.length * 32 + 64);
+      inner.bytes(needsLocal ? encode(groups + 1) : encode(groups));
+      inner.slice(src, groupsStart, f.localsEnd);
+      if (needsLocal) inner.bytes([0x01, 0x7f]);
+      const mask = o.mask ?? 0xffff;
+      const cond =
+        o.design === 'local'
+          ? [
+              0x20,
+              ...encode(f.local),
+              0x41,
+              0x01,
+              0x6a,
+              0x22,
+              ...encode(f.local),
+              0x41,
+              ...signed(mask),
+              0x71,
+              0x45,
+            ]
+          : [0x41, 0x00, 0x28, 0x42, ...encode(at.memory), ...encode(32)];
+      const ctx = { cond, helper: at.helper, sigParams: at.sigParams, hints: [], base: 0 };
+      p = f.localsEnd;
+      exitRewrite(f.end, inner, ctx);
+      body.bytes(encode(inner.len));
+      body.slice(inner.buf, 0, inner.len);
+      offs.push(...ctx.hints);
+    } else if (!instrumented) {
       const head = encode(f.end - f.start);
       body.bytes(head);
       body.slice(src, f.start, f.end);
