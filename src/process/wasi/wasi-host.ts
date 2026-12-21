@@ -362,6 +362,7 @@ export class WasiHost {
   linkedModules: (() => Record<string, WebAssembly.Module>) | undefined;
 
   interrupted: (() => boolean) | undefined;
+  dispositions: (() => void) | undefined;
 
   quietly: <T>(fn: () => T) => T = UNGATED.quiet;
 
@@ -1363,6 +1364,7 @@ export class WasiHost {
         if (!this.signals) return E.NOSYS;
         const errno = this.signals.disposition(sig, disposition, flags);
         if (errno === E.SUCCESS && disposition === SIG_IGN) this.sigmask?.discard(sig);
+        if (errno === E.SUCCESS) this.dispositions?.();
         return errno;
       },
       sigmask_set: (how: number, lo: number, hi: number, old: number) => {

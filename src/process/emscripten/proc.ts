@@ -299,6 +299,10 @@ export function procImports(ctx: EmContext, state: ProcState): WebAssembly.Modul
       return status(ctx, { op: 'proc-kill', pid, sig });
     },
     slicc_pause_js: () => status(ctx, { op: 'sig-pause' }),
+    slicc_sigaction_js: () => {
+      ctx.gate.reportDispositions();
+      return 0;
+    },
     slicc_sig_inherited_js: () => {
       try {
         const bits = inheritedSignals(ctx.transport);

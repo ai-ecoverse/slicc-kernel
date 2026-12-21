@@ -109,6 +109,7 @@ const DELIVERED = [PREVIEW1, WASIX, SLICC, SLICC_FS, SLICC_TTY];
 
 export function wireSignals(host: WasiHost, gate: SignalGate): void {
   host.interrupted = () => gate.interrupt();
+  host.dispositions = () => gate.reportDispositions();
   host.raisedOnEntry = () => gate.raisedOnEntry();
   host.quietly = (fn) => gate.quiet(fn);
   host.deliverDue = () => void gate.interrupt();

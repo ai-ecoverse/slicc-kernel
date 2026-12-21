@@ -74,6 +74,8 @@ export interface ProcessKernel {
 
   pause(): number;
 
+  sigaction(sig: number): number;
+
   sigInherited(): number;
 
   setpgid(pid: number, pgid: number): number;
@@ -144,6 +146,8 @@ export interface ProcessKernelDeps {
   memory?(): WebAssembly.Memory | undefined;
 
   deliveries?(): number;
+
+  dispositions?(): void;
 }
 
 function restarted(issue: () => SyncFsResult): SyncFsResult {
@@ -444,6 +448,10 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
       return status;
     },
     pause: () => status(call({ op: 'sig-pause' }, 'pause')),
+    sigaction: () => {
+      deps.dispositions?.();
+      return 0;
+    },
     sigInherited: () => inheritedOf(call({ op: 'sig-inherited' }, 'sig-inherited')),
     mount(source, target, type, flags, data) {
       const req = { op: 'mount' as const, source, target: at(target), type, flags, data };

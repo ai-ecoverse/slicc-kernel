@@ -1071,6 +1071,7 @@ export async function runWasmProcess(
     restartable,
     memory: () => memory,
     deliveries: () => signals.deliveries(),
+    dispositions: () => signals.reportDispositions(),
     describeFork: () => describeForFork(running.FS, sys, streams, livePath),
     inherit: (actions) => describeInherited(running.FS, sys, streams, livePath, actions),
     stdioPromoter: () => vfsPromoter(running.FS, sys, streams, livePath),
