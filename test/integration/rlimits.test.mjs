@@ -223,7 +223,7 @@ for (const [route, command, options] of ROUTES) {
   });
 }
 
-test('bash under a soft RLIMIT_NOFILE of 12 gets Too many open files opening a thirteenth descriptor and Bad file descriptor redirecting to fd 12 (#2729)', {
+test("bash under a soft RLIMIT_NOFILE of 12 gets EMFILE, musl's No file descriptors available, opening a thirteenth descriptor and Bad file descriptor redirecting to fd 12 (#2729)", {
   timeout: 300_000,
 }, async (t) => {
   const kernel = await boot(t, {}, ['wasm-bash', 'wasm-coreutils']);
@@ -238,7 +238,7 @@ test('bash under a soft RLIMIT_NOFILE of 12 gets Too many open files opening a t
   assert.match(got.stdout, /^set ok\nfull\nopen 1\ndup2 1\nrun 0 0 \d+\n$/);
   assert.match(
     got.stderr,
-    /^bash: line 1: \/dev\/null: Too many open files\nbash: line 1: 12: Bad file descriptor\n$/
+    /^bash: line 1: \/dev\/null: No file descriptors available\nbash: line 1: 12: Bad file descriptor\n$/
   );
 });
 
@@ -360,17 +360,19 @@ for (const [route, options] of [
       stdout: lines('set ok', 'set ok', 'get 64 200', 'set EPERM'),
       stderr: '',
     });
-    const sleeper = async (user) => {
+    for (const fifo of ['/tmp/go-a', '/tmp/go-r'])
+      assert.equal((await kernel.run(['mkfifo', fifo], { cwd: '/' })).status, 0);
+    const sleeper = async (user, fifo) => {
       const started = Promise.withResolvers();
-      const run = kernel.run(['sleep', '60'], {
+      const run = kernel.run(['rlimit-wasix', 'await', fifo], {
         cwd: '/tmp',
         ...(user ? { user } : {}),
         onStarted: started.resolve,
       });
       return { pid: await started.promise, run };
     };
-    const mine = await sleeper('cone');
-    const roots = await sleeper();
+    const mine = await sleeper('cone', '/tmp/go-a');
+    const roots = await sleeper(undefined, '/tmp/go-r');
     const other = (pid) => ['pset', String(pid), '7', '10', '20', 'pget', String(pid), '7'];
     assert.deepEqual(
       await kernel.run([command, ...other(mine.pid), ...other(roots.pid)], {
@@ -388,6 +390,13 @@ for (const [route, options] of [
       stdout: lines('pset 4096 4096', 'pget 10 20'),
       stderr: '',
     });
+    const go = new Uint8Array([10]);
+    assert.equal(
+      (await kernel.run(['tee', '/tmp/go-a', '/tmp/go-r'], { cwd: '/', stdin: go })).status,
+      0
+    );
+    for (const ended of await Promise.all([mine.run, roots.run]))
+      assert.deepEqual(ended, { status: 0, stdout: 'await ok\n', stderr: '' });
   });
 }
 
