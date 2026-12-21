@@ -1,0 +1,25 @@
+{
+  "name": "rlimit",
+  "private": true,
+  "slicc": {
+    "commands": {
+      "rlimit-em": {
+        "abi": "emscripten",
+        "glue": "bin/rlimit-em",
+        "wasm": "bin/rlimit-em.wasm"
+      },
+      "rlimit-wasix": {
+        "abi": "wasi",
+        "wasm": "bin/rlimit-wasix.wasm"
+      },
+      "rlimit-wasi": {
+        "abi": "wasi",
+        "wasm": "bin/rlimit-wasi.wasm"
+      },
+      "rlimit-js": {
+        "abi": "js",
+        "module": "rlimit.mjs"
+      }
+    }
+  }
+}

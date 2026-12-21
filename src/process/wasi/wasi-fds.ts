@@ -504,13 +504,20 @@ export class WasiFds {
     return e;
   }
 
-  private install(e: WasiEntry, min = 3, directoryId?: string, parent?: DirectoryBasis): number {
+  private install(
+    e: WasiEntry,
+    min = 3,
+    directoryId?: string,
+    parent?: DirectoryBasis,
+    floor?: number
+  ): number {
     const meta = metaOf(e);
     const fd = this.kernel.call({
       op: 'fd-reserve',
       ...(directoryId !== undefined ? { directoryId } : {}),
       ...(parent && { parent }),
       ...(min > 3 ? { min } : {}),
+      ...(floor !== undefined && { floor }),
       ...(meta ? { meta } : {}),
     }) as number;
     this.table.set(fd, e);
@@ -525,12 +532,18 @@ export class WasiFds {
   dup(fd: number, min: number, cloexec: boolean): number {
     const e = this.get(fd);
     let at: number;
+    const floor = min > 0 ? { floor: min } : {};
     if (e.type !== 'file') {
-      at = this.kernel.call({ op: 'fd-dup', fd, min: Math.max(3, min) }) as number;
+      at = this.kernel.call({ op: 'fd-dup', fd, min: Math.max(3, min), ...floor }) as number;
       this.table.set(at, { ...e });
     } else {
       e.file.refs++;
-      at = this.install(e, min);
+      try {
+        at = this.install(e, min, undefined, undefined, floor.floor);
+      } catch (err) {
+        e.file.refs--;
+        throw err;
+      }
     }
     if (cloexec) this.setCloexec(at, true);
     this.bump(at);

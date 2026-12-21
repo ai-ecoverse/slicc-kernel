@@ -11,6 +11,7 @@ import type { DeviceMeta, KernelFdKind } from '../../kernel/fd-table.ts';
 import type { HeldCwd } from '../../kernel/held-cwd.ts';
 import type { ProcOwner } from '../../kernel/proc-info.ts';
 import type { FdInfo } from '../../kernel/process.ts';
+import { prlimitAt, type Rlimit } from '../../kernel/rlimits.ts';
 import { KERNEL_SIGINFO, kernelSignalWord, SIG, type SigInfo } from '../../kernel/signals.ts';
 import type {
   SpawnAttributes,
@@ -930,6 +931,14 @@ export class WasiHost {
     return this.o.kernel.call({ op: 'proc-fd-owner' }) as ProcOwner;
   }
 
+  prlimit(pid: number, resource: number, next: number, old: number): void {
+    prlimitAt(
+      () => this.mem.view(),
+      (req) => this.o.kernel.call(req) as Rlimit,
+      { pid, resource, next, old }
+    );
+  }
+
   prctl(option: number, arg: number, out: number): void {
     this.mem.bytes(out, 4);
     const result = this.o.kernel.call({ op: 'proc-prctl', option, arg }) as number;
@@ -1315,6 +1324,8 @@ export class WasiHost {
       umount2: (tp: number, tl: number, flags: number) =>
         void this.o.kernel.call({ op: 'umount', target: path(tp, tl), flags }),
       prctl: (option: number, arg: number, out: number) => void this.prctl(option, arg, out),
+      prlimit: (pid: number, resource: number, next: number, old: number) =>
+        void this.prlimit(pid, resource, next, old),
       cred_get: (out: number) => {
         const cred = this.creds.get();
         const view = mem.view();

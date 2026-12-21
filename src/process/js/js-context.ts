@@ -60,8 +60,12 @@ import {
   idsOf,
   JsCallError,
   type JsKernel,
+  type JsResource,
+  type JsRlimit,
+  jsRlimit,
   modeOf,
   prctlRequest,
+  prlimitRequest,
   timesOf,
   umaskRequest,
 } from './js-kernel.ts';
@@ -237,6 +241,7 @@ export interface JsProgramContext {
   crontab(call: JsCrontabCall): Promise<JsCrontabAnswer>;
   umask(mask?: number): Promise<number>;
   prctl(option: number, arg?: number): Promise<number>;
+  prlimit(pid: number, resource: JsResource, limits?: JsRlimit): Promise<JsRlimit>;
   net: JsNet;
   websocket(url: string | URL, options?: JsWebSocketOptions): Promise<JsWebSocket>;
   tty: JsTty;
@@ -651,6 +656,14 @@ function setcredOn(syncKernel: JsSyncKernel): JsSyncContext['setcred'] {
   };
 }
 
+function credOn(syncKernel: JsSyncKernel): Pick<JsSyncContext, 'setcred' | 'prlimit'> {
+  return {
+    setcred: setcredOn(syncKernel),
+    prlimit: (pid, resource, limits) =>
+      jsRlimit(syncKernel.json(prlimitRequest(pid, resource, limits))),
+  };
+}
+
 function watchingSyncOps(kernel: JsKernel, syncKernel: JsSyncKernel, shared: SyncShared) {
   const ops = syncOps(syncKernel, shared);
   const watch: JsSyncContext['fs']['watch'] = (path, options, listener) => {
@@ -816,8 +829,10 @@ function cleanOf(sab: SharedArrayBuffer | undefined): () => boolean {
 function policyOps(
   kernel: JsKernel,
   o: ContextOptions
-): Pick<JsProgramContext, 'sudo' | 'visudo' | 'crontab'> {
+): Pick<JsProgramContext, 'sudo' | 'visudo' | 'crontab' | 'prlimit'> {
   return {
+    prlimit: async (pid, resource, limits) =>
+      jsRlimit(await kernel.json(prlimitRequest(pid, resource, limits))),
     sudo: async (args) =>
       (await kernel.json({
         op: 'proc-sudo',
@@ -994,7 +1009,7 @@ export function createContext(o: ContextOptions): CreatedContext {
     cred: () => syncKernel.json({ op: 'proc-cred' }) as JsCred,
     umask: (mask) => syncKernel.json(umaskRequest(mask)) as number,
     prctl: (option, arg) => syncKernel.json(prctlRequest(option, arg)) as number,
-    setcred: setcredOn(syncKernel),
+    ...credOn(syncKernel),
     ...realmOps(o),
   };
 

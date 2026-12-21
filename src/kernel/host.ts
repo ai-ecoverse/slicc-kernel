@@ -31,10 +31,12 @@ import {
   SAB_I_STOP,
   SAB_I_TIMERS,
   storeBlocked,
+  storeNofile,
 } from '../realm/sync-sab-wire.ts';
 import type { ChildForker, ChildSpawner } from './children.ts';
 import type { ClipboardBroker } from './clipboard.ts';
 import { type CpuTimes, ProcessClocks } from './cpu-clock.ts';
+import { CpuLimit } from './cpu-limit.ts';
 import { type Cred, copyCred } from './cred.ts';
 import type { DeviceNodes } from './devices.ts';
 import { DirectoryTickets } from './directory-tickets.ts';
@@ -84,6 +86,7 @@ import {
   type WasmThreadInitMsg,
 } from './protocol.ts';
 import type { PtyTable } from './pty.ts';
+import { RLIMIT, type Rlimits } from './rlimits.ts';
 import type { SealedBroker } from './sealed.ts';
 import type { SemTable } from './sem.ts';
 import { SIG, type SigInfo, sigbit } from './signals.ts';
@@ -122,6 +125,8 @@ export interface SpawnWasmOptions {
   ignored?: number;
   blocked?: BlockedMask;
   umask?: number;
+  limits?: Rlimits | undefined;
+  prlimitTarget?: WasmProcessOptions['prlimitTarget'];
   cred?: Cred;
   dumpable?: boolean;
   owners?: boolean;
@@ -213,6 +218,7 @@ export interface WasmProcessHandle {
   blockedSignals?(): BlockedMask;
   signalMasks?(): { ignored: number; caught: number };
   umask?(): number;
+  limits?(): Rlimits;
   cred(): Cred;
   dumpable(): boolean;
   writesBack(): boolean;
@@ -543,12 +549,17 @@ function workerInit(
 
 function inherited(
   opts: SpawnWasmOptions
-): Pick<WasmProcessOptions, 'ignored' | 'umask' | 'cred' | 'dumpable' | 'boot' | 'dmi'> {
+): Pick<
+  WasmProcessOptions,
+  'ignored' | 'umask' | 'limits' | 'prlimitTarget' | 'cred' | 'dumpable' | 'boot' | 'dmi'
+> {
   return {
     ...(opts.ignored ? { ignored: opts.ignored } : {}),
     ...(opts.boot !== undefined ? { boot: opts.boot } : {}),
     dmi: opts.dmi,
     ...(opts.umask !== undefined ? { umask: opts.umask } : {}),
+    ...(opts.limits ? { limits: opts.limits } : {}),
+    ...(opts.prlimitTarget ? { prlimitTarget: opts.prlimitTarget } : {}),
     ...(opts.cred ? { cred: opts.cred } : {}),
     ...(opts.dumpable === false && { dumpable: false }),
   };
@@ -819,6 +830,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     )
   );
   publishStops(process, header);
+  const nofile = publishNofile(process, header, threadSignals);
   const holds = new HeldPaths();
   opts.held?.add(holds);
   const token = holdingToken(opts, holds, process, {
@@ -841,6 +853,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
 
   const { promise: exited, resolve: settle } = Promise.withResolvers<number>();
   let done = false;
+  let cpu: CpuLimit | undefined;
   const crash = new CrashSlot((message) => crashReport(process, opts.onError, message));
   let endedBy: number | undefined;
 
@@ -849,6 +862,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     if (crash.status && !crash.reported) return;
     done = true;
     started(true);
+    cpu?.stop();
     clocks.freeze();
     dying.clear();
     endedBy = sig ?? process.execTermsig;
@@ -911,6 +925,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     const tsab = new SharedArrayBuffer(SAB_HEADER_BYTES + SAB_DEFAULT_WINDOW_BYTES);
     const tw = opts.createWorker();
     const tsignals = threadSignalsOf(tsab);
+    nofile(tsignals.header);
     if (thread.blocked) storeBlocked(tsignals.header, thread.blocked);
     threadSignals.set(thread.tid, tsignals);
     const calls = workerCalls(process, token, dying, program.abi, opts.atRoot, tsignals);
@@ -945,6 +960,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   };
   const kill = (code = 137): void =>
     finish(code, code > 128 && code < 160 ? code - 128 : undefined);
+  cpu = cpuLimit(clocks, process, signal);
   return {
     pid: opts.pid,
     exited,
@@ -958,6 +974,34 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     writesBack: () => opts.program.abi === 'wasi' && !done,
     ...clockViews(clocks),
   };
+}
+
+function publishNofile(
+  process: WasmProcess,
+  header: Int32Array,
+  threads: Map<number, ThreadSignals>
+): (into: Int32Array) => void {
+  const nofile = (into: Int32Array) => storeNofile(into, process.limits.soft(RLIMIT.NOFILE));
+  nofile(header);
+  process.limits.onChange((resource) => {
+    if (resource !== RLIMIT.NOFILE) return;
+    nofile(header);
+    for (const thread of threads.values()) nofile(thread.header);
+  });
+  return nofile;
+}
+
+function cpuLimit(
+  clocks: ProcessClocks,
+  process: WasmProcess,
+  signal: (sig: number) => void
+): CpuLimit {
+  return new CpuLimit({
+    times: () => clocks.times(),
+    running: () => clocks.running(),
+    limits: process.limits,
+    signal: (sig) => signal(sig),
+  });
 }
 
 function jsThreadsOf(
@@ -994,13 +1038,14 @@ function processViews(
   header: Int32Array
 ): Pick<
   WasmProcessHandle,
-  'ignoredSignals' | 'blockedSignals' | 'signalMasks' | 'umask' | 'cred' | 'dumpable'
+  'ignoredSignals' | 'blockedSignals' | 'signalMasks' | 'umask' | 'limits' | 'cred' | 'dumpable'
 > {
   return {
     ignoredSignals: (fork) => process.inheritable(fork),
     blockedSignals: () => (opts.program.abi === 'wasi' ? loadBlocked(header) : [0, 0]),
     signalMasks: () => process.signalMasks(),
     umask: () => process.umask,
+    limits: () => process.limits,
     cred: () => copyCred(process.cred),
     dumpable: () => process.dumpable,
   };

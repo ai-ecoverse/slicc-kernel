@@ -11,6 +11,7 @@ import {
   WASM_PROCESS_READY,
   type WasmProcessInitMsg,
 } from '../kernel/protocol.ts';
+import type { Rlimit } from '../kernel/rlimits.ts';
 import { SIG } from '../kernel/signals.ts';
 import type { Termios } from '../kernel/tty.ts';
 import { holdingCwd } from '../realm/emscripten-held-cwd.ts';
@@ -27,6 +28,7 @@ import {
   type SyncSabTransport,
 } from '../realm/sync-sab-bridge.ts';
 import {
+  loadNofile,
   publishMemory,
   SAB_HEADER_I32,
   SAB_I_KILLED,
@@ -55,9 +57,11 @@ import {
   type KernelImports,
   kernelAccess,
   kernelLink,
+  kernelPrlimit,
   kernelTruncate,
   kernelUmask,
   kernelUname,
+  limitStreams,
   linuxDevices,
   type Memalign,
   noFollowUtimes,
@@ -564,6 +568,7 @@ const GLUE_TRAILER = [
   "  mkdirat: typeof ___syscall_mkdirat === 'function' ? ___syscall_mkdirat : undefined,",
   "  mknodat: typeof ___syscall_mknodat === 'function' ? ___syscall_mknodat : undefined,",
   "  umask: typeof ___syscall_umask === 'function' ? ___syscall_umask : undefined,",
+  "  prlimit64: typeof ___syscall_prlimit64 === 'function' ? ___syscall_prlimit64 : undefined,",
   "  fchmodat: typeof ___syscall_fchmodat === 'function' ? ___syscall_fchmodat : undefined,",
   "  fchmodat2: typeof ___syscall_fchmodat2 === 'function' ? ___syscall_fchmodat2 : undefined,",
   "  fchownat: typeof ___syscall_fchownat === 'function' ? ___syscall_fchownat : undefined,",
@@ -766,6 +771,14 @@ function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: Wrap
     set: (mask) =>
       void transport.call({ op: 'proc-umask', mask }, Number.POSITIVE_INFINITY, 'umask'),
   });
+  kernelPrlimit(imports, kernelGlue, {
+    memory,
+    call: (req) => {
+      const r = transport.call(req, Number.POSITIVE_INFINITY, 'prlimit');
+      if (!r.ok) throw new SyscallError(r.errno);
+      return (r.kind === 'json' ? r.json : undefined) as Rlimit;
+    },
+  });
   const fsOf = () => ownValue<ProcessFs>(module, 'FS');
   noFollowUtimes(imports, fsOf, kernelGlue?.utimensat ?? utimensatOf(module), memory);
   kernelAccess(imports, fsOf, memory, kernelGlue, deps.stack);
@@ -914,9 +927,10 @@ export async function runWasmProcess(
   deps: { evaluate?: GlueEvaluator; warn?: (message: string) => void } = {}
 ): Promise<number> {
   const seeded = { bits: 0 };
+  const header = new Int32Array(init.sab, 0, SAB_HEADER_I32);
   const signals = new SignalGate(
     createSyncSabTransport(init.sab, port, { memory: () => memory?.buffer.byteLength ?? 0 }),
-    new Int32Array(init.sab, 0, SAB_HEADER_I32),
+    header,
     {
       masks: () => signalMasks(module as unknown as RunningModule, seeded),
       raise: (sig) => (module as unknown as RunningModule).sliccRaise?.(sig),
@@ -966,6 +980,7 @@ export async function runWasmProcess(
             status: sys,
             locks: { kernel: sys, memory: () => memory?.buffer, flush: () => early() },
             timer: alarmTimer(transport),
+            nofile: () => loadNofile(header),
           });
           kernelWrappers(imports, module, {
             kernelGlue,
@@ -1033,6 +1048,7 @@ export async function runWasmProcess(
   }
   const pipefs = ownValue<ProcessPipeFs>(running, 'PIPEFS');
   if (pipefs) streams.usePipes(pipefs);
+  limitStreams(running.FS, () => loadNofile(header), pipefs);
   streams.useControllingTerminal();
   streams.useKernelFdMetadata();
   useDevFd(running.FS, (stream, flags) => streams.reopenFile(stream, flags), sys.procFdOwner);

@@ -1,4 +1,5 @@
 import type { WasmSyscall } from '../../kernel/process.ts';
+import { type PrlimitRequest, RLIM_INFINITY, RLIMIT, type Rlimit } from '../../kernel/rlimits.ts';
 import { type DefaultAction, defaultAction, SIG, sigbit, signalsIn } from '../../kernel/signals.ts';
 import type { SyncFsResult } from '../../realm/sync-fs-wire.ts';
 import {
@@ -59,6 +60,40 @@ export function prctlRequest(
   if (!Number.isInteger(option) || (arg !== undefined && !Number.isInteger(arg)))
     throw new JsCallError('EINVAL', 'prctl');
   return { op: 'proc-prctl', option, ...(arg !== undefined && { arg }) };
+}
+
+export interface JsRlimit {
+  soft: number;
+  hard: number;
+}
+
+export type JsResource = number | `RLIMIT_${string}`;
+
+function rlimitOf(value: unknown): number {
+  if (value === Infinity) return RLIM_INFINITY;
+  if (!Number.isSafeInteger(value) || (value as number) < 0)
+    throw new JsCallError('EINVAL', 'prlimit');
+  return value as number;
+}
+
+export function prlimitRequest(pid: unknown, resource: unknown, limits?: unknown): PrlimitRequest {
+  if (!Number.isInteger(pid)) throw new JsCallError('EINVAL', 'prlimit');
+  if ((pid as number) < 0) throw new JsCallError('ESRCH', 'prlimit');
+  const named =
+    typeof resource === 'string' && resource.startsWith('RLIMIT_')
+      ? RLIMIT[resource.slice(7) as keyof typeof RLIMIT]
+      : resource;
+  if (!Number.isInteger(named)) throw new JsCallError('EINVAL', 'prlimit');
+  const req: PrlimitRequest = { op: 'proc-prlimit', pid: pid as number, resource: named as number };
+  if (limits === undefined) return req;
+  if (typeof limits !== 'object' || limits === null) throw new JsCallError('EINVAL', 'prlimit');
+  const { soft, hard } = limits as Partial<JsRlimit>;
+  return { ...req, limit: { cur: rlimitOf(soft), max: rlimitOf(hard) } };
+}
+
+export function jsRlimit(limit: unknown): JsRlimit {
+  const { cur, max } = limit as Rlimit;
+  return { soft: cur < 0 ? Infinity : cur, hard: max < 0 ? Infinity : max };
 }
 
 export function umaskRequest(mask: unknown): { op: 'proc-umask'; mask?: number } {

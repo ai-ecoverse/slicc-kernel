@@ -1597,6 +1597,9 @@ function moreFileImports(
       else run();
     }),
     __syscall_umask: (mask: number) => ctx.host.umask(mask & 0o777),
+    __syscall_prlimit64: negated((pid: number, resource: number, next: number, old: number) =>
+      ctx.host.prlimit(pid, resource, next, old)
+    ),
     __syscall_uname: negated((buf: number) => {
       if (!buf) return -EM.FAULT;
       const fields = [

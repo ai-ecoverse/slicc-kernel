@@ -1,3 +1,4 @@
+import { RLIMIT, type Rlimit } from '../../kernel/rlimits.ts';
 import type { Termios } from '../../kernel/tty.ts';
 import { TIOCGPTN, TIOCPKT, TIOCSCTTY, TIOCSPTLCK, TIOCSWINSZ } from '../process-pty.ts';
 import type { EmContext } from './context.ts';
@@ -167,6 +168,11 @@ function lockAllowed(ctx: EmContext, fd: number, varargs: number): boolean {
   return true;
 }
 
+function softNofile(ctx: EmContext): number {
+  const { cur } = ctx.call({ op: 'proc-prlimit', resource: RLIMIT.NOFILE }) as Rlimit;
+  return cur < 0 ? Infinity : cur;
+}
+
 function fcntl(ctx: EmContext, fd: number, cmd: number, varargs: number): number {
   const { fds } = ctx.host;
   const arg = () => ctx.mem.view().getInt32(varargs, true);
@@ -322,6 +328,7 @@ export function fdImports(ctx: EmContext): WebAssembly.ModuleImports {
       fds.get(fd);
       if (fd === newfd) return -EM.INVAL;
       if (newfd < 0 || newfd >= 4096) return -EM.BADF;
+      if (flags === 0 && fds.find(newfd) && newfd >= softNofile(ctx)) return -EM.BADF;
       if (flags === 0 && fds.find(newfd)) {
         try {
           fds.close(newfd);

@@ -53,6 +53,8 @@ import {
   idsOf,
   JsCallError,
   type JsKernel,
+  type JsResource,
+  type JsRlimit,
   modeOf,
   timesOf,
 } from './js-kernel.ts';
@@ -110,6 +112,7 @@ export interface JsSyncContext {
   kill(pid: number, signal?: number | `SIG${string}`): void;
   cred(): JsCred;
   prctl(option: number, arg?: number): number;
+  prlimit(pid: number, resource: JsResource, limits?: JsRlimit): JsRlimit;
   umask(mask?: number): number;
   setcred(change: Partial<JsCred>): JsCred;
   runScript(
@@ -281,6 +284,7 @@ export function syncOps(
   | 'cred'
   | 'setcred'
   | 'prctl'
+  | 'prlimit'
   | 'kernel'
   | 'umask'
   | 'fs'
