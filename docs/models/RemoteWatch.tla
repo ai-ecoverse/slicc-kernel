@@ -137,7 +137,7 @@
      src/fs/remote.ts RemoteWatch.peered 26ea5f8e
      src/fs/remote.ts RemoteWatch.crowded eb1491e4
      src/fs/remote.ts RemoteWatch.recount 5004bd48
-     src/fs/remote.ts RemoteWatch.receive f7f74aab
+     src/fs/remote.ts RemoteWatch.receive 39918fb3
      src/fs/remote.ts RemoteWatch.arrived 3d8afb15
      src/fs/remote.ts RemoteWatch.mourn e9ca0065
      src/fs/remote.ts RemoteWatch.greeted f1c8b657

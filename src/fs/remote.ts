@@ -29,7 +29,19 @@ export interface ReleaseAsk {
   v: number;
 }
 
-export type Releasing = (path: string, reason: ReleaseAsk['reason']) => Promise<() => void>;
+export type Releasing = (
+  path: string,
+  reason: ReleaseAsk['reason']
+) => Promise<(replaced: boolean) => void>;
+
+export const RELEASE_LEASE_MS = 2000;
+export const RELEASE_SETTLE_MS = 50;
+
+interface Release {
+  state: 'blocking' | 'acked' | 'committed' | 'expired' | 'ended';
+  end?: (replaced: boolean) => void;
+  timer?: ReturnType<typeof setTimeout>;
+}
 
 export function releaseMarker(name: string, tab: string): string {
   return `${name}#release:${tab}`;
@@ -61,6 +73,9 @@ interface WatchMessage {
   kept?: { items: PeerKept[]; paths?: string[] };
   instance?: string;
   releaseAsk?: ReleaseAsk;
+  releaseCommit?: string;
+  releaseAbort?: string;
+  releaseDone?: string;
 }
 
 export interface PeerKept {
@@ -134,6 +149,7 @@ export class RemoteWatch {
   renaming: ((rename: PeerRename) => Promise<void>) | undefined;
   renamed: ((lock: string) => void) | undefined;
   releasing: Releasing | undefined;
+  private readonly releases = new Map<string, Release>();
   private readonly ackers = new Set<string>();
   private told: boolean | undefined;
   private counted = 0;
@@ -290,6 +306,7 @@ export class RemoteWatch {
     }
     if (data.changed !== undefined) this.emit({ paths: data.changed, trees: [], content: true });
     if (data.releaseAsk !== undefined) void this.releaseAsked(data.releaseAsk);
+    this.releaseHeard(data);
   }
 
   private async releaseAsked(ask: ReleaseAsk): Promise<void> {
@@ -299,16 +316,68 @@ export class RemoteWatch {
       answer({ refused: ask.v === RELEASE_VERSION ? 'busy' : 'version' });
       return;
     }
-    let end: () => void;
+    const release: Release = { state: 'blocking' };
+    this.releases.set(ask.id, release);
+    release.timer = setTimeout(() => this.releaseEnded(ask.id, 'expired'), RELEASE_LEASE_MS);
     try {
-      end = await this.releasing(ask.path, ask.reason);
+      release.end = await this.releasing(ask.path, ask.reason);
     } catch {
+      this.releaseEnded(ask.id, 'ended');
       answer({ refused: 'busy' });
       return;
     }
+    if (release.state !== 'blocking') {
+      const expired = release.state === 'expired';
+      this.releases.delete(ask.id);
+      release.state = 'ended';
+      release.end(false);
+      if (expired) answer({ refused: 'expired' });
+      return;
+    }
+    release.state = 'acked';
     answer({ ok: true });
-    if (this.locks) void this.locks.request(ask.asker, async () => end());
-    else end();
+    void this.locks?.request(ask.asker, async () => {
+      if (!this.releases.has(ask.id)) return;
+      await new Promise((resolve) => setTimeout(resolve, RELEASE_SETTLE_MS));
+      const left = this.releases.get(ask.id);
+      if (left) this.releaseEnded(ask.id, left.state === 'committed' ? 'replaced' : 'ended');
+    });
+  }
+
+  private releaseHeard(data: WatchMessage): void {
+    const id = data.releaseCommit ?? data.releaseAbort ?? data.releaseDone;
+    const release = id === undefined ? undefined : this.releases.get(id);
+    if (id === undefined || !release) return;
+    if (data.releaseDone !== undefined) {
+      if (release.state === 'committed') this.releaseEnded(id, 'replaced');
+      return;
+    }
+    if (data.releaseAbort !== undefined) {
+      this.releaseEnded(id, 'ended');
+      return;
+    }
+    const ok = release.state === 'acked';
+    if (ok) {
+      clearTimeout(release.timer);
+      release.state = 'committed';
+    }
+    this.channel.postMessage({
+      releaseCommitted: id,
+      tab: this.tab,
+      ...(ok ? { ok: true } : { refused: 'expired' }),
+    });
+  }
+
+  private releaseEnded(id: string, how: 'expired' | 'ended' | 'replaced'): void {
+    const release = this.releases.get(id);
+    if (!release) return;
+    clearTimeout(release.timer);
+    const expired = how === 'expired';
+    release.state = expired ? 'expired' : 'ended';
+    if (!expired) this.releases.delete(id);
+    const end = release.end;
+    release.end = undefined;
+    end?.(how === 'replaced');
   }
 
   private arrived(peer: string): void {

@@ -69,6 +69,7 @@ import {
   protectedPrefixes,
   writerTags,
 } from './fs/protect.ts';
+import { ReleaseGate } from './fs/release-gate.ts';
 import { TextBusy } from './fs/text-busy.ts';
 import type { HeardChange, KernelFs, NewOwner, PeerKeeps, Peers, UsersMode } from './fs/types.ts';
 import { fsError, normalizePath } from './fs/types.ts';
@@ -5236,15 +5237,24 @@ export class Launcher {
 
   private readonly peerGates = new Map<string, Array<Promise<() => void>>>();
 
-  private async releasing(path: string): Promise<() => void> {
+  private async releasing(path: string): Promise<(replaced: boolean) => void> {
     const at = normalizePath(path);
-    const gate = Promise.withResolvers<void>();
-    for (const keeper of [this.unlinked, this.writers?.unlinked]) keeper?.hold(at, gate.promise);
-    for (const nodes of this.openFiles) await nodes.flush(at).catch(() => undefined);
-    await this.rootFs.writesLanded?.(at);
-    this.held.replace(at);
-    for (const nodes of this.openFiles) nodes.revoke(at, 'ESTALE');
-    return () => gate.resolve();
+    const gate = new ReleaseGate(at);
+    for (const keeper of [this.unlinked, this.writers?.unlinked]) keeper?.hold(at, gate);
+    try {
+      for (const nodes of this.openFiles) await nodes.flush(at).catch(() => undefined);
+      await this.rootFs.writesLanded?.(at);
+    } catch (err) {
+      gate.end();
+      throw err;
+    }
+    return (replaced) => {
+      if (replaced) {
+        this.held.replace(at);
+        for (const nodes of this.openFiles) nodes.revoke(at, 'ESTALE');
+      }
+      gate.end();
+    };
   }
 
   private retiring(path: string): () => boolean {
@@ -5409,6 +5419,7 @@ export class Launcher {
     nodes.crowded = (path) => this.peerHeldPaths.has(path);
     nodes.retiring = (path) => this.retiring(path);
     nodes.others = () => this.openFiles;
+    nodes.gated = (path) => this.unlinked.released(path);
     return nodes;
   }
 

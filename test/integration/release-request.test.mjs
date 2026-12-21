@@ -74,16 +74,18 @@ const PYTHON = (dir, threaded) =>
     "fd = os.open(d + '/k', os.O_RDWR)",
     "os.write(fd, b'HELD-1')",
     'os.fsync(fd)',
-    "open(d + '/opened', 'w').close()",
-    'while not os.path.exists(d + "/made"): time.sleep(0.005)',
     'def tried(op):',
     '    try:',
     '        return op()',
     '    except OSError as e:',
     "        return 'errno%d' % e.errno",
     'out = {}',
-    "def late(): out['w'] = tried(lambda: (os.pwrite(fd, b'H2', 6), os.fsync(fd)) and 'ok')",
-    threaded ? 't = threading.Thread(target=late); t.start(); t.join()' : 'late()',
+    'def late():',
+    '    while not os.path.exists(d + "/made"): time.sleep(0.005)',
+    "    out['w'] = tried(lambda: (os.pwrite(fd, b'H2', 6), os.fsync(fd)) and 'ok')",
+    ...(threaded ? ['t = threading.Thread(target=late)', 't.start()'] : []),
+    "open(d + '/opened', 'w').close()",
+    threaded ? 't.join()' : 'late()',
     "c = tried(lambda: os.close(fd) or 'ok')",
     "open(d + '/closed', 'w').write('write=%s close=%s' % (out['w'], c))",
   ].join('\n');
@@ -262,6 +264,8 @@ function fakeTab(name, { speaks, answers = false }) {
     channel.onmessage = ({ data }) => {
       if (data?.releaseAsk)
         channel.postMessage({ releaseAnswer: data.releaseAsk.id, tab, ok: true });
+      if (data?.releaseCommit)
+        channel.postMessage({ releaseCommitted: data.releaseCommit, tab, ok: true });
     };
   return {
     ready: Promise.all([
@@ -351,3 +355,264 @@ test(
     assert.equal(await Promise.race([answer, late]), 'version');
   }
 );
+
+const nap = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const KEPT = {
+  js: 'write=ok close=ok',
+  jssync: 'write=ok close=ok',
+  bash: '',
+  python: 'write=ok close=ok',
+  pthread: 'write=ok close=ok',
+};
+
+const BUSY = {
+  js: 'write=EBUSY close=ok',
+  jssync: 'write=EBUSY close=ok',
+  bash: '',
+  python: /^write=errno10 /,
+  pthread: /^write=errno10 /,
+};
+
+function refusingTab(name) {
+  const tab = crypto.randomUUID();
+  const ends = [];
+  const seen = { kernel: false };
+  const hold = (lock) =>
+    new Promise((granted) => {
+      void navigator.locks.request(lock, () => {
+        granted();
+        return new Promise((end) => ends.push(end));
+      });
+    });
+  const channel = new BroadcastChannel(name);
+  channel.onmessage = ({ data }) => {
+    if (data?.releaseAnswer === undefined || data.tab === tab || data.ok !== true) return;
+    seen.kernel = true;
+    channel.postMessage({ releaseAnswer: data.releaseAnswer, tab, refused: 'busy' });
+  };
+  return {
+    seen,
+    ready: Promise.all([hold(`${name}#release:${tab}`), hold(`${name}:${tab}`)]),
+    close: () => {
+      for (const end of ends) end();
+      channel.close();
+    },
+  };
+}
+
+async function refusedRelease(k, holder) {
+  const dir = `/w${k.n++}`;
+  await k.kernel.writeFile(`${dir}/k`, 'ORIGINAL');
+  const held = k.kernel.run(HOLDERS[holder](dir), { cwd: '/' });
+  await until(k.root, `${dir}/opened`);
+  const refuser = refusingTab(`slicc-kernel-dirs:${k.metadata}:watch`);
+  await refuser.ready;
+  const got = await requestRelease(
+    `${dir}/k`,
+    { reason: 'replace', metadata: k.metadata },
+    async () => {
+      await put(k.root, `${dir}/k`, 'RESTORED');
+      return 'wrote';
+    }
+  ).then(
+    (v) => v,
+    (err) => err.name
+  );
+  refuser.close();
+  await k.kernel.writeFile(`${dir}/made`, '');
+  await until(k.root, `${dir}/closed`);
+  const h = await held;
+  assert.equal(h.status, 0, h.stderr);
+  return {
+    got,
+    kernelAnswered: refuser.seen.kernel,
+    old: await stored(k.root, `${dir}/closed`),
+    at: await stored(k.root, `${dir}/k`),
+  };
+}
+
+async function outlasted(k, holder) {
+  const dir = `/w${k.n++}`;
+  await k.kernel.writeFile(`${dir}/k`, 'ORIGINAL');
+  const held = k.kernel.run(HOLDERS[holder](dir), { cwd: '/' });
+  await until(k.root, `${dir}/opened`);
+  const got = await requestRelease(
+    `${dir}/k`,
+    { reason: 'replace', metadata: k.metadata },
+    async () => {
+      await put(k.root, `${dir}/made`, '');
+      const started = Date.now();
+      const o = await Promise.race([
+        k.kernel.run(['bash', '-c', `exec 4<>${dir}/k && printf X >&4`], { cwd: '/' }),
+        nap(6000).then(() => ({ status: -1, stderr: 'still waiting' })),
+      ]);
+      await Promise.race([until(k.root, `${dir}/closed`), nap(6000)]);
+      const waited = Date.now() - started;
+      await put(k.root, `${dir}/k`, 'RESTORED');
+      return { opener: o.status === 0 ? 'ok' : o.stderr.trim(), waited };
+    }
+  );
+  const h = await held;
+  assert.equal(h.status, 0, h.stderr);
+  const old = await stored(k.root, `${dir}/closed`);
+  return {
+    opener: /busy/i.test(got.opener) ? 'EBUSY' : got.opener,
+    waitedTheLease: got.waited >= 1900,
+    old: typeof BUSY[holder] === 'string' || !BUSY[holder].test(old) ? old : 'EBUSY',
+    at: await stored(k.root, `${dir}/k`),
+  };
+}
+
+for (const [runtime, options] of RUNTIMES)
+  for (const holder of Object.keys(HOLDERS)) {
+    if (runtime === 'JSPI' && holder.startsWith('js')) continue;
+    const skip = runtime === 'JSPI' && !JSPI && 'this Node has no WebAssembly.Suspending (JSPI)';
+    test(`${runtime}: a requestRelease another tab refuses after this kernel tab answered leaves the file ${holder} holds open alone: the request fails with NoModificationAllowedError without writing, and the descriptor's next write lands with no ESTALE (#2676)`, {
+      ...TIMEOUT,
+      skip,
+    }, async (t) => {
+      const k = await booted(t, options, holder.startsWith('p'));
+      assert.deepEqual(await refusedRelease(k, holder), {
+        got: 'NoModificationAllowedError',
+        kernelAnswered: true,
+        old: KEPT[holder],
+        at: 'HELD-1H2',
+      });
+    });
+    test(`${runtime}: while a committed requestRelease writes for longer than the lease, a write through the descriptor ${holder} holds open and a new open of the path each answer EBUSY after the lease instead of reaching the old file (#2676)`, {
+      ...TIMEOUT,
+      skip,
+    }, async (t) => {
+      const k = await booted(t, options, holder.startsWith('p'));
+      assert.deepEqual(await outlasted(k, holder), {
+        opener: 'EBUSY',
+        waitedTheLease: true,
+        old: typeof BUSY[holder] === 'string' ? BUSY[holder] : 'EBUSY',
+        at: 'RESTORED',
+      });
+    });
+  }
+
+test(
+  'a kernel tab ends a release by itself: when its requester goes away before commit nothing changes, when it goes away after commit the descriptors answer ESTALE, and an ask nobody commits ends after the lease and a late commit is answered expired (#2676)',
+  TIMEOUT,
+  async (t) => {
+    const k = await booted(t);
+    const name = `slicc-kernel-dirs:${k.metadata}:watch`;
+    const channel = new BroadcastChannel(name);
+    t.after(() => channel.close());
+    const heard = [];
+    channel.onmessage = ({ data }) => heard.push(data);
+    const next = async (match) => {
+      for (let i = 0; i < 2000; i++) {
+        const found = heard.find(match);
+        if (found) return found;
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      throw new Error('no answer');
+    };
+    const asked = async (id) => {
+      const dir = `/w${k.n++}`;
+      await k.kernel.writeFile(`${dir}/k`, 'ORIGINAL');
+      const held = k.kernel.run(HOLDERS.js(dir), { cwd: '/' });
+      await until(k.root, `${dir}/opened`);
+      const asker = `${name}#asker:${id}`;
+      let leave;
+      await new Promise((granted) => {
+        void navigator.locks.request(asker, () => {
+          granted();
+          return new Promise((end) => {
+            leave = end;
+          });
+        });
+      });
+      channel.postMessage({
+        releaseAsk: { id, path: `${dir}/k`, reason: 'replace', asker, v: 1 },
+      });
+      const answer = await next((d) => d.releaseAnswer === id);
+      const finish = async () => {
+        await k.kernel.writeFile(`${dir}/made`, '');
+        await until(k.root, `${dir}/closed`);
+        assert.equal((await held).status, 0);
+        return stored(k.root, `${dir}/closed`);
+      };
+      return { answer: answer.ok === true ? 'ok' : answer.refused, leave, finish };
+    };
+    const commit = async (id) => {
+      channel.postMessage({ releaseCommit: id });
+      const got = await next((d) => d.releaseCommitted === id);
+      return got.ok === true ? 'ok' : got.refused;
+    };
+    const before = await asked('before');
+    before.leave();
+    await new Promise((r) => setTimeout(r, 300));
+    const after = await asked('after');
+    const afterCommit = await commit('after');
+    after.leave();
+    await new Promise((r) => setTimeout(r, 300));
+    const lease = await asked('lease');
+    await new Promise((r) => setTimeout(r, 2300));
+    const late = await commit('lease');
+    const leased = await lease.finish();
+    lease.leave();
+    assert.deepEqual(
+      {
+        before: [before.answer, await before.finish()],
+        after: [after.answer, afterCommit, await after.finish()],
+        lease: [lease.answer, late, leased],
+      },
+      {
+        before: ['ok', 'write=ok close=ok'],
+        after: ['ok', 'ok', 'write=ESTALE close=ok'],
+        lease: ['ok', 'expired', 'write=ok close=ok'],
+      }
+    );
+  }
+);
+
+const SPAWNER = (dir) =>
+  [
+    'import os, time, threading',
+    `d = '${dir}'`,
+    "fd = os.open(d + '/k', os.O_RDWR)",
+    "os.write(fd, b'HELD-1')",
+    'os.fsync(fd)',
+    "open(d + '/opened', 'w').close()",
+    'while not os.path.exists(d + "/made"): time.sleep(0.005)',
+    't = threading.Thread(target=lambda: None)',
+    'try:',
+    '    t.start()',
+    '    t.join()',
+    "    got = 'started'",
+    'except RuntimeError:',
+    "    got = 'refused'",
+    'os.close(fd)',
+    "open(d + '/closed', 'w').write('thread=' + got)",
+  ].join('\n');
+
+for (const [runtime, options] of RUNTIMES)
+  test(`${runtime}: a WASI program that starts a thread while a committed requestRelease of a file it holds open writes for longer than the lease gets EAGAIN from pthread_create instead of being killed, and starts one after the request ends (#2676)`, {
+    ...TIMEOUT,
+    skip: runtime === 'JSPI' && !JSPI && 'this Node has no WebAssembly.Suspending (JSPI)',
+  }, async (t) => {
+    const k = await booted(t, options, true);
+    const run = async (stall) => {
+      const dir = `/w${k.n++}`;
+      await k.kernel.writeFile(`${dir}/k`, 'ORIGINAL');
+      const held = k.kernel.run(['python3', '-c', SPAWNER(dir)], { cwd: '/' });
+      await until(k.root, `${dir}/opened`);
+      await requestRelease(`${dir}/k`, { reason: 'replace', metadata: k.metadata }, async () => {
+        if (!stall) return;
+        await put(k.root, `${dir}/made`, '');
+        await Promise.race([until(k.root, `${dir}/closed`), held, nap(6000)]);
+      });
+      if (!stall) await k.kernel.writeFile(`${dir}/made`, '');
+      const h = await held;
+      return [h.status, await stored(k.root, `${dir}/closed`), h.status === 0 ? '' : h.stderr];
+    };
+    assert.deepEqual(
+      { during: await run(true), after: await run(false) },
+      { during: [0, 'thread=refused', ''], after: [0, 'thread=started', ''] }
+    );
+  });

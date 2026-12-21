@@ -1,3 +1,4 @@
+import type { ReleaseGate } from './release-gate.ts';
 import {
   type FsStat,
   fsError,
@@ -19,6 +20,7 @@ export interface Replacements {
   changedSince(path: string, gen: number): boolean;
   inFlight?(path: string): boolean;
   landed?(path: string): Promise<void>;
+  released?(path: string): Promise<void> | undefined;
   metadata?<T>(path: string, op: () => Promise<T>): Promise<T>;
 }
 
@@ -474,15 +476,30 @@ export class UnlinkedKeeper {
     };
   }
 
-  hold(path: string, until: Promise<void>): void {
-    const mine: Replacing = { done: until, sealed: false };
-    this.replacing.set(path, mine);
-    void until.then(() => {
-      if (this.replacing.get(path) === mine) this.replacing.delete(path);
+  private readonly gates = new Map<string, Set<ReleaseGate>>();
+
+  hold(path: string, gate: ReleaseGate): void {
+    let held = this.gates.get(path);
+    if (!held) this.gates.set(path, (held = new Set()));
+    const mine = held;
+    mine.add(gate);
+    void gate.ended.then(() => {
+      mine.delete(gate);
+      if (mine.size === 0 && this.gates.get(path) === mine) this.gates.delete(path);
     });
   }
 
+  released(path: string): Promise<void> | undefined {
+    if (this.gates.size === 0) return undefined;
+    for (let p = path; ; p = parentOf(p)) {
+      for (const gate of this.gates.get(p) ?? [])
+        if (gate.open) return gate.pass(path).then(() => this.released(path));
+      if (p === '/') return undefined;
+    }
+  }
+
   async settled(path: string): Promise<void> {
+    await this.released(path);
     for (let p = path; this.replacing.size > 0; p = parentOf(p)) {
       await this.replacing.get(p)?.done;
       if (p === '/') return;

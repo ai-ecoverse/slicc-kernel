@@ -6,6 +6,7 @@ import {
 } from '../../kernel/protocol.ts';
 import type { SabPostLike } from '../../realm/sync-sab-bridge.ts';
 import { anyBlocked, type BlockedMask } from '../../realm/sync-sab-wire.ts';
+import { SyscallError } from '../kernel-streams.ts';
 import { SHARED_IDS_BYTES } from './wasi-files.ts';
 
 const LAST_TID = 0;
@@ -60,7 +61,13 @@ export class WasiThreads {
       Atomics.sub(this.ids, RUNNING, 1);
       return -1;
     }
-    this.beforeSpawn?.();
+    try {
+      this.beforeSpawn?.();
+    } catch (err) {
+      if (!(err instanceof SyscallError)) throw err;
+      Atomics.sub(this.ids, RUNNING, 1);
+      return -1;
+    }
     const tid = Atomics.add(this.ids, LAST_TID, 1) + 1;
     const modules = this.modules?.();
     const blocked = this.blocked?.();

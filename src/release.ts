@@ -22,10 +22,13 @@ const SETTLE_MS = 50;
 
 interface Answer {
   releaseAnswer?: string;
+  releaseCommitted?: string;
   tab?: string;
   ok?: true;
   refused?: string;
 }
+
+type Phase = 'releaseAnswer' | 'releaseCommitted';
 
 function refused(message: string): DOMException {
   return new DOMException(message, 'NoModificationAllowedError');
@@ -63,11 +66,13 @@ function answered(
   locks: LockManagerLike,
   name: string,
   ask: ReleaseAsk,
+  phase: Phase,
   waiting: Set<string>,
-  options: ReleaseOptions
+  options: ReleaseOptions,
+  deadline: number,
+  heard = new Set<string>()
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    const timeoutMs = options.timeoutMs ?? RELEASE_TIMEOUT_MS;
     const end = (err?: unknown) => {
       clearTimeout(timer);
       clearInterval(pruning);
@@ -80,19 +85,22 @@ function answered(
       if (waiting.size === 0) end();
     };
     const aborted = () => end(options.signal?.reason ?? new DOMException('aborted', 'AbortError'));
+    const late = () => new DOMException(`${ask.path}: no answer in time`, 'TimeoutError');
     channel.onmessage = ({ data }: MessageEvent<Answer>) => {
-      if (data?.releaseAnswer !== ask.id || data.tab === undefined) return;
+      if (data?.[phase] !== ask.id || data.tab === undefined || !waiting.has(data.tab)) return;
       if (data.ok !== true) {
-        end(refused(`${ask.path}: a kernel tab refused to release it (${data.refused})`));
+        end(
+          data.refused === 'expired'
+            ? late()
+            : refused(`${ask.path}: a kernel tab refused to release it (${data.refused})`)
+        );
         return;
       }
+      heard.add(data.tab);
       waiting.delete(data.tab);
       settle();
     };
-    const timer = setTimeout(
-      () => end(new DOMException(`${ask.path}: no answer in ${timeoutMs} ms`, 'TimeoutError')),
-      timeoutMs
-    );
+    const timer = setTimeout(() => end(late()), Math.max(0, deadline - Date.now()));
     const pruning = setInterval(() => {
       void tabsOf(locks, name).then(({ tabs }) => {
         for (const tab of [...waiting]) if (!tabs.has(tab)) waiting.delete(tab);
@@ -100,7 +108,10 @@ function answered(
       });
     }, PRUNE_MS);
     options.signal?.addEventListener('abort', aborted, { once: true });
-    channel.postMessage({ releaseAsk: ask });
+    channel.postMessage(
+      phase === 'releaseAnswer' ? { releaseAsk: ask } : { releaseCommit: ask.id }
+    );
+    settle();
   });
 }
 
@@ -119,16 +130,28 @@ export async function requestRelease<T>(
   let result!: T;
   await locks.request(asker, async () => {
     const waiting = await kernelTabs(locks, name);
-    if (waiting.size > 0) {
-      const channel = new BroadcastChannel(name);
-      try {
-        const ask = { id, path: at, reason: options.reason, asker, v: RELEASE_VERSION };
-        await answered(channel, locks, name, ask, waiting, options);
-      } finally {
-        channel.close();
-      }
+    if (waiting.size === 0) {
+      result = await write();
+      return;
     }
-    result = await write();
+    const channel = new BroadcastChannel(name);
+    const deadline = Date.now() + (options.timeoutMs ?? RELEASE_TIMEOUT_MS);
+    const ask = { id, path: at, reason: options.reason, asker, v: RELEASE_VERSION };
+    try {
+      const heard = new Set<string>();
+      await answered(channel, locks, name, ask, 'releaseAnswer', waiting, options, deadline, heard);
+      await answered(channel, locks, name, ask, 'releaseCommitted', heard, options, deadline);
+    } catch (err) {
+      channel.postMessage({ releaseAbort: id });
+      channel.close();
+      throw err;
+    }
+    try {
+      result = await write();
+    } finally {
+      channel.postMessage({ releaseDone: id });
+      channel.close();
+    }
   });
   return result;
 }

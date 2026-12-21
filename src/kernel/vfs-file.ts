@@ -156,6 +156,8 @@ export class VfsNode {
 
   private revoked: 'EIO' | 'ESTALE' | false = false;
 
+  gated: ((path: string) => Promise<void> | undefined) | undefined;
+
   private readonly fs: VfsFileFs;
 
   path: string;
@@ -679,6 +681,8 @@ export class VfsNodes implements UnlinkHolder {
 
   retiring: ((path: string) => () => boolean) | undefined;
 
+  gated: ((path: string) => Promise<void> | undefined) | undefined;
+
   others: (() => Iterable<VfsNodes>) | undefined;
 
   private readonly fs: VfsFileFs;
@@ -889,6 +893,7 @@ export class VfsNodes implements UnlinkHolder {
     node.onDirty = () => this.changed?.(node.path);
     node.onDirtyState = (on) => this.dirtied?.(on ? 1 : -1);
     node.crowded = (at) => this.crowded?.(at) === true;
+    node.gated = (at) => this.gated?.(at);
     node.recount();
     this.byPath.set(path, node);
     if (id !== undefined) this.know(node, id);
@@ -1492,11 +1497,15 @@ function description(
     throw err;
   };
   let offset = opts.position;
-  const serial = <T>(op: () => Promise<T>) =>
-    node.serial(() => {
-      takeOpenError();
-      return op();
-    });
+  const serial = <T>(op: () => Promise<T>) => {
+    const run = () =>
+      node.serial(() => {
+        takeOpenError();
+        return op();
+      });
+    const gate = node.gated?.(node.path);
+    return gate === undefined ? run() : gate.then(run);
+  };
 
   const open: OpenFile = new OpenFile({
     ...(opts.flags & PATH_ONLY ? { pathOnly: true } : {}),
