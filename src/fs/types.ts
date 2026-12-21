@@ -12,6 +12,7 @@ export interface HeardChange {
 }
 
 export const directoryRef = Symbol('directoryRef');
+export const fileRef = Symbol('fileRef');
 export const publishForOpen = Symbol('publishForOpen');
 
 export interface MkdirGuard {
@@ -36,6 +37,7 @@ export interface MkdirOptions extends Partial<CheckedParent> {
 
 export interface FsStat {
   [directoryRef]?: object | null;
+  [fileRef]?: object;
   [publishForOpen]?: () => Promise<void>;
   directoryPath?: string;
   isFile: boolean;
@@ -126,10 +128,15 @@ export interface KernelFs {
   resolvePath(base: string, path: string): string;
   exclusive?<T>(path: string, run: (held: HeldEntry) => Promise<T>, follow?: boolean): Promise<T>;
   readFile(path: string): Promise<string>;
-  readFileBuffer(path: string): Promise<Uint8Array>;
-  writeFile(path: string, content: Uint8Array | string, owner?: NewOwner): Promise<void>;
+  readFileBuffer(path: string, options?: BoundOptions): Promise<Uint8Array>;
+  writeFile(
+    path: string,
+    content: Uint8Array | string,
+    owner?: NewOwner,
+    options?: BoundOptions
+  ): Promise<void>;
   exists(path: string): Promise<boolean>;
-  stat(path: string): Promise<FsStat>;
+  stat(path: string, options?: BoundOptions): Promise<FsStat>;
   linkEntryStat?(path: string, follow: boolean): Promise<FsStat>;
   refreshParentMiss?(parent: string): boolean;
   lstat(path: string): Promise<FsStat>;
@@ -172,10 +179,17 @@ export interface KernelFs {
     named?: DirectoryEntry
   ): Promise<string | undefined>;
   chmodIdentified?(path: string, mode: number, expected: Pick<FsStat, 'ino'>): Promise<boolean>;
+  readonly bindsFiles?: true;
   append?(path: string, bytes: Uint8Array, options?: PwriteOptions): Promise<number>;
   utimes(path: string, atime: Date, mtime: Date): Promise<void>;
   lutimes?(path: string, atime: Date, mtime: Date): Promise<void>;
-  pread?(path: string, offset: number, length: number, version?: string): Promise<Uint8Array>;
+  pread?(
+    path: string,
+    offset: number,
+    length: number,
+    version?: string,
+    options?: BoundOptions
+  ): Promise<Uint8Array>;
   pwrite?(
     path: string,
     offset: number,
@@ -183,7 +197,7 @@ export interface KernelFs {
     transfer?: boolean,
     options?: PwriteOptions
   ): Promise<void>;
-  truncate?(path: string, size: number): Promise<void>;
+  truncate?(path: string, size: number, options?: BoundOptions): Promise<void>;
   protect?(prefixes: readonly string[], versions?: boolean): void;
   unguarded?(): KernelFs;
   noLinks?(): KernelFs;
@@ -252,7 +266,11 @@ export interface PeerKeeps {
   ): Promise<boolean>;
 }
 
-export interface PwriteOptions {
+export interface BoundOptions {
+  bound?: object;
+}
+
+export interface PwriteOptions extends BoundOptions {
   create?: false;
   alone?: true;
 }

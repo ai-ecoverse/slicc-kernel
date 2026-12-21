@@ -3,6 +3,7 @@ import { ancestryOf, permits, permOf, W_OK, X_OK } from '../fs/access.ts';
 import { copyByBytes } from '../fs/copy.ts';
 import { chain } from '../fs/owners.ts';
 import {
+  type BoundOptions,
   type CheckedParent,
   type CopyOptions,
   type DirectoryMatch,
@@ -241,6 +242,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     { ino: number; fid?: string; mounted?: MountedFileExtent }
   >();
   private readonly modes = new Map<number, number>();
+  private readonly refs = new Map<number, object>();
   private readonly doubted = new Map<number, number>();
   private readonly retired = new Set<number>();
   private doubts = 0;
@@ -347,6 +349,10 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     return this.modes.get(handle);
   }
 
+  refOf(handle: number): object | undefined {
+    return this.refs.get(handle);
+  }
+
   keeps(hidden: string): boolean {
     for (const file of this.uses.keys()) if (file.hidden === hidden) return true;
     for (const file of this.unlinked.values()) if (file.hidden === hidden) return true;
@@ -405,14 +411,17 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     ino?: number,
     fid?: string,
     access = 0,
-    mounted?: MountedFileExtent
+    mounted?: MountedFileExtent,
+    ref?: object
   ): number | undefined {
     if (open) {
       const made = this.holdOpen(path, on, real, handle);
       if (handle !== undefined) {
         this.bound.delete(handle);
         this.doubted.delete(handle);
+        this.refs.delete(handle);
       }
+      if (made !== undefined && ref !== undefined) this.refs.set(made, ref);
       if (made !== undefined && ino !== undefined)
         this.bound.set(made, {
           ino,
@@ -446,6 +455,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
         this.handles.delete(id);
         this.retired.delete(id);
         this.modes.delete(id);
+        this.refs.delete(id);
       }
       const kept = this.unlinked.get(key);
       if (kept) this.letGo(kept, true);
@@ -1119,12 +1129,14 @@ class MountFs implements KernelFs {
   private readonly rejectLinks: boolean;
 
   readonly chmodDirectory?: KernelFs['chmodDirectory'];
+  readonly bindsFiles?: true;
 
   constructor(table: MountTable, base: KernelFs, rejectLinks = false) {
     this.table = table;
     this.base = base;
     this.rejectLinks = rejectLinks;
     if (base.chmodDirectory) this.chmodDirectory = base.chmodDirectory.bind(base);
+    if (base.bindsFiles) this.bindsFiles = true;
   }
 
   async chmodIdentified(
@@ -1288,7 +1300,8 @@ class MountFs implements KernelFs {
     return new TextDecoder().decode(await this.readFileBuffer(path));
   }
 
-  async readFileBuffer(path: string, redirects = 0): Promise<Uint8Array> {
+  async readFileBuffer(path: string, options?: BoundOptions, redirects = 0): Promise<Uint8Array> {
+    if (options?.bound) return this.base.readFileBuffer(path, options);
     const real = await this.follow(path);
     const found = this.at(real);
     if (!found) {
@@ -1296,7 +1309,7 @@ class MountFs implements KernelFs {
         [real],
         redirects,
         () => this.base.readFileBuffer(real),
-        ([to], n) => this.readFileBuffer(to as string, n)
+        ([to], n) => this.readFileBuffer(to as string, undefined, n)
       );
     }
     for (let attempt = 1; ; attempt++) {
@@ -1341,14 +1354,16 @@ class MountFs implements KernelFs {
     path: string,
     content: Uint8Array | string,
     owner?: NewOwner,
+    options?: BoundOptions,
     redirects = 0
   ): Promise<void> {
+    if (options?.bound) return this.base.writeFile(path, content, owner, options);
     const real = await this.follow(path, 0, true);
     const found = this.at(real);
     if (!found) {
       const write = () => this.base.writeFile(real, content, owner);
       return this.based([real], redirects, write, ([to], n) =>
-        this.writeFile(to as string, content, owner, n)
+        this.writeFile(to as string, content, owner, undefined, n)
       );
     }
     const { mount, rel } = found;
@@ -1412,8 +1427,11 @@ class MountFs implements KernelFs {
     offset: number,
     length: number,
     version?: string,
+    options?: BoundOptions,
     redirects = 0
   ): Promise<Uint8Array> {
+    if (options?.bound && this.base.pread)
+      return this.base.pread(path, offset, length, version, options);
     const gone =
       (at: string) =>
       (err: unknown): never => {
@@ -1428,7 +1446,7 @@ class MountFs implements KernelFs {
         [real],
         redirects,
         () => pread.call(this.base, real, offset, length),
-        ([to], n) => this.pread(to as string, offset, length, version, n)
+        ([to], n) => this.pread(to as string, offset, length, version, undefined, n)
       );
     }
     if (!found) return (await this.base.readFileBuffer(real)).slice(offset, offset + length);
@@ -1484,8 +1502,9 @@ class MountFs implements KernelFs {
     options?: PwriteOptions,
     redirects = 0
   ): Promise<number> {
-    const real = await this.follow(path, 0, true);
     const { append } = this.base;
+    if (options?.bound && append) return append.call(this.base, path, bytes, options);
+    const real = await this.follow(path, 0, true);
     if (!this.at(real) && append) {
       return this.based(
         [real],
@@ -1505,9 +1524,11 @@ class MountFs implements KernelFs {
     options?: PwriteOptions,
     redirects = 0
   ): Promise<void> {
+    const { pwrite } = this.base;
+    if (options?.bound && pwrite)
+      return pwrite.call(this.base, path, offset, bytes, false, options);
     const real = await this.follow(path, 0, true);
     const found = this.at(real);
-    const { pwrite } = this.base;
     if (!found && pwrite) {
       return this.based(
         [real],
@@ -1563,16 +1584,17 @@ class MountFs implements KernelFs {
     }
   }
 
-  async truncate(path: string, size: number, redirects = 0): Promise<void> {
+  async truncate(path: string, size: number, options?: BoundOptions, redirects = 0): Promise<void> {
+    const { truncate } = this.base;
+    if (options?.bound && truncate) return truncate.call(this.base, path, size, options);
     const real = await this.follow(path);
     const found = this.at(real);
-    const { truncate } = this.base;
     if (!found && truncate) {
       return this.based(
         [real],
         redirects,
         () => truncate.call(this.base, real, size),
-        ([to], n) => this.truncate(to as string, size, n)
+        ([to], n) => this.truncate(to as string, size, undefined, n)
       );
     }
     if (!found?.mount.caps.ranges) {
@@ -1763,7 +1785,8 @@ class MountFs implements KernelFs {
     return st;
   }
 
-  async stat(path: string, redirects = 0, exact = false): Promise<FsStat> {
+  async stat(path: string, options?: BoundOptions, redirects = 0, exact = false): Promise<FsStat> {
+    if (options?.bound) return this.base.stat(path, options);
     const real = await this.follow(path);
     if (this.at(real)) return this.lstat(real, redirects, exact);
     return this.based(
@@ -1773,7 +1796,7 @@ class MountFs implements KernelFs {
         exact && this.base.linkEntryStat
           ? this.base.linkEntryStat(real, true)
           : this.base.stat(real),
-      ([to], n) => this.stat(to as string, n, exact)
+      ([to], n) => this.stat(to as string, undefined, n, exact)
     );
   }
 
@@ -2078,7 +2101,7 @@ class MountFs implements KernelFs {
   }
 
   async linkEntryStat(path: string, follow: boolean): Promise<FsStat> {
-    return follow ? this.stat(path, 0, true) : this.lstat(path, 0, true);
+    return follow ? this.stat(path, undefined, 0, true) : this.lstat(path, 0, true);
   }
 
   links(path: string): boolean {

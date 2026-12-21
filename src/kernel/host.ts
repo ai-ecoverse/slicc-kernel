@@ -560,6 +560,7 @@ function heldBy(process: WasmProcess, holds: HeldPaths, replacements?: Replaceme
   process.holdsHandle = (handle) => holds.holdsHandle(handle);
   process.handleAccess = (handle) => holds.accessOf(handle);
   process.handleIdentity = (handle) => holds.heldIdentity(handle);
+  process.handleRef = holds.refOf.bind(holds);
   if (replacements) process.replacements = replacements;
 }
 
@@ -593,9 +594,9 @@ function holdingToken(
     ...(opts.announceHold ? { announceHold: opts.announceHold } : {}),
     ...(opts.renameSeq ? { renameSeq: opts.renameSeq } : {}),
     ...(opts.program.abi === 'wasi' && { preopened: opts.fds.preopened.bind(opts.fds) }),
-    hold: (path, on, open, real, handle, ino, fid, access, mounted) =>
-      holds.hold(path, on, open, real, handle, ino, fid, access, mounted),
+    hold: holds.hold.bind(holds),
     accessOf: (handle) => holds.accessOf(handle),
+    heldRef: holds.refOf.bind(holds),
     boundIno: holds.boundIno.bind(holds),
     retired: holds.isRetired.bind(holds),
     heldIdentity: holds.heldIdentity.bind(holds),

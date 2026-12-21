@@ -200,6 +200,8 @@ A facade is a loopback port that only programs in the kernel can reach, and whos
 
 `/` is the OPFS root. Files are shared by every process and visible through the OPFS API as soon as the process that wrote them has closed them. `createKernel` creates `/tmp` and `/home`. The kernel provides `/dev`, `/proc` and `/sys` itself. Two tabs on the same origin can run kernels on the same root: they see each other's changes, share `fcntl` and `flock` locks, and agree on renames.
 
+In Node and in a Durable Object, an open file stays the file it opened: reads, writes and appends through the descriptor follow it when it or its directory is renamed, and never reach a file that later takes its name. Once that file is gone (removed through the root around the kernel, replaced, or moved by another kernel that had to copy it), they fail with `ESTALE`, and so do `fsync` and `close` for unwritten bytes, which a JS program keeps. In the browser a descriptor still follows its name, because OPFS can't tell a file from the one that replaced it.
+
 ### Mounts
 
 `kernel.mount({ type, source, target, options })` mounts a file system on an existing directory, for every process. `kernel.umount(target)` and `kernel.mounts()` do what you'd expect, and programs can also call `mount(2)` themselves unless `processMounts: false`.

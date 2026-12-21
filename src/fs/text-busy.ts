@@ -112,9 +112,9 @@ export class TextBusy {
         await fs.rm(path, options);
         await removedAt(path);
       },
-      async writeFile(path, content, owner) {
+      async writeFile(path, content, owner, options) {
         await check(path);
-        return fs.writeFile(path, content, owner);
+        return fs.writeFile(path, content, owner, options);
       },
       ...(pwrite
         ? {
@@ -134,9 +134,9 @@ export class TextBusy {
         : {}),
       ...(truncate
         ? {
-            async truncate(path, size) {
+            async truncate(path, size, options) {
               await check(path);
-              return truncate.call(fs, path, size);
+              return truncate.call(fs, path, size, options);
             },
           }
         : {}),

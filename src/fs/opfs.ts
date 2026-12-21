@@ -1,4 +1,5 @@
 import { SHARED_TTL_MS } from './changes.ts';
+import { FileBindings } from './file-bindings.ts';
 import { bindDirectory, canClaimChild, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
 import {
   fillMissing,
@@ -43,6 +44,7 @@ import {
 } from './rename-cleanup.ts';
 import { manifestRoot, RenameManifest, storedStamps } from './rename-manifest.ts';
 import {
+  type BoundOptions,
   type CheckedParent,
   type CopyOptions,
   type DirectoryEntry,
@@ -50,6 +52,7 @@ import {
   type DirectoryMode,
   directoryRef,
   type FsStat,
+  fileRef,
   fsError,
   inodeOf,
   type KernelFs,
@@ -125,6 +128,7 @@ const LISTINGS = new Set(['readdir', 'readdirStat']);
 const REMOVALS = new Set(['rm', 'rename']);
 const RETRY = Symbol('retry');
 const PRIVATE_COPY = Symbol('private-copy');
+const UNBOUND = Symbol('unbound');
 const PRIVATE_NATIVE = Symbol('private-native');
 const ACK_SAMPLES = 4096;
 const INTENT_POLL_MS = 5;
@@ -151,7 +155,10 @@ interface PeerMove {
   done?: true;
 }
 
-class Copies extends Map<string, { before: number; made: FileSystemFileHandle }> {
+class Copies extends Map<
+  string,
+  { before: number; made: FileSystemFileHandle; source?: FileSystemFileHandle }
+> {
   manifest?: RenameManifest;
 
   constructor(meta: MetaStore, intent?: string) {
@@ -576,6 +583,9 @@ export class OpfsFs implements KernelFs {
   readonly rootName: string | undefined;
   private readonly renamePrefix: string;
   readonly chmodDirectory?: KernelFs['chmodDirectory'];
+  readonly bindsFiles?: true;
+  private readonly objects: boolean;
+  private readonly bindings = new FileBindings();
 
   constructor(
     root: FileSystemDirectoryHandle,
@@ -584,8 +594,11 @@ export class OpfsFs implements KernelFs {
     options: { ranged?: boolean; locks?: LockManagerLike | null } = {}
   ) {
     this.root = root;
-    if (typeof (root as DirectoryIds).directoryIdAt === 'function')
+    this.objects = typeof (root as DirectoryIds).directoryIdAt === 'function';
+    if (this.objects) {
       this.chmodDirectory = this.chmodBound;
+      this.bindsFiles = true;
+    }
     this.privateRename = channel === undefined ? new PrivateRename() : undefined;
     this.meta = sidecar(meta);
     this.ranged = options.ranged === true;
@@ -1745,8 +1758,57 @@ export class OpfsFs implements KernelFs {
         this.refForDirectory.set(found.handle, token);
         st[directoryRef] = token;
       }
+    } else if (this.objects && found.handle?.kind === 'file') {
+      const ref = await this.bindings.refOf(found.handle as FileSystemFileHandle);
+      if (ref) st[fileRef] = ref;
     }
     return st;
+  }
+
+  private async boundAt(
+    options: BoundOptions | undefined,
+    path: string
+  ): Promise<{ handle: FileSystemFileHandle; at: string } | undefined> {
+    const handle = this.objects ? this.bindings.handleOf(options?.bound) : undefined;
+    if (!handle) return undefined;
+    const where = await this.io(this.root.resolve(handle)).catch(() => null);
+    if (!where) throw fsError('ESTALE', path);
+    return { handle, at: normalizePath(`/${where.join('/')}`) };
+  }
+
+  private async staled<T>(path: string, op: () => Promise<T>): Promise<T> {
+    try {
+      return await op();
+    } catch (err) {
+      const error = translate(err, path) as Error & { domName?: string };
+      throw missing(error) || error.domName === 'NotFoundError' ? fsError('ESTALE', path) : error;
+    }
+  }
+
+  private async boundWrite<T>(
+    options: BoundOptions | undefined,
+    path: string,
+    op: (handle: FileSystemFileHandle, at: string) => Promise<T>
+  ): Promise<T | typeof UNBOUND> {
+    const first = await this.boundAt(options, path);
+    if (!first) return UNBOUND;
+    if (this.renamesInFlight()) await this.writeWaits(first.at);
+    const bound = (await this.boundAt(options, path)) ?? first;
+    const ended = this.writeStarted(bound.at);
+    try {
+      return await this.staled(path, () => op(bound.handle, bound.at));
+    } finally {
+      ended();
+    }
+  }
+
+  private async boundStat(path: string, options: BoundOptions | undefined) {
+    const bound = await this.boundAt(options, path);
+    if (!bound) return undefined;
+    return this.staled(path, async () => {
+      await this.io(bound.handle.getFile());
+      return this.describe({ path: bound.at, handle: bound.handle });
+    });
   }
 
   private markStat(path: string, stat: FsStat): FsStat {
@@ -1767,7 +1829,9 @@ export class OpfsFs implements KernelFs {
     return { ...stat, ...(ownOf(meta) ?? inherit(entries)) };
   }
 
-  stat(path: string): Promise<FsStat> {
+  async stat(path: string, options?: BoundOptions): Promise<FsStat> {
+    const bound = options?.bound ? await this.boundStat(path, options) : undefined;
+    if (bound) return bound;
     return this.unreplaced(() =>
       swapped(async () => this.describe(await this.located(path, true)))
     );
@@ -1833,7 +1897,13 @@ export class OpfsFs implements KernelFs {
     if (entry?.fifo || entry?.socket) throw fsError('ENXIO', path);
   }
 
-  async readFileBuffer(path: string): Promise<Uint8Array> {
+  async readFileBuffer(path: string, options?: BoundOptions): Promise<Uint8Array> {
+    const bound = await this.boundAt(options, path);
+    if (bound)
+      return this.staled(
+        path,
+        async () => new Uint8Array(await (await this.io(bound.handle.getFile())).arrayBuffer())
+      );
     const bytes = await this.reading(
       path,
       async (handle) => new Uint8Array(await (await this.io(handle.getFile())).arrayBuffer())
@@ -1863,7 +1933,19 @@ export class OpfsFs implements KernelFs {
     });
   }
 
-  async pread(path: string, offset: number, length: number): Promise<Uint8Array> {
+  async pread(
+    path: string,
+    offset: number,
+    length: number,
+    _version?: string,
+    options?: BoundOptions
+  ): Promise<Uint8Array> {
+    const bound = await this.boundAt(options, path);
+    if (bound)
+      return this.staled(path, async () => {
+        const file = await this.io(bound.handle.getFile());
+        return new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
+      });
     return this.reading(path, async (handle) => {
       const seen = this.glanced(handle);
       if (seen && length > 0 && offset + length <= seen.size) {
@@ -1887,6 +1969,11 @@ export class OpfsFs implements KernelFs {
     _transfer?: boolean,
     options?: PwriteOptions
   ): Promise<void> {
+    const bound = await this.boundWrite(options, path, async (handle, target) => {
+      const write = () => this.writeAt(handle, target, path, offset, bytes);
+      await (this.remote?.peerHeld(target).length ? this.ending(target, write) : write());
+    });
+    if (bound !== UNBOUND) return;
     const at = normalizePath(path);
     const movedAway = this.renamesInFlight() ? await this.writeWaits(at) : false;
     const ended = this.writeStarted(at);
@@ -2022,7 +2109,11 @@ export class OpfsFs implements KernelFs {
     }
   }
 
-  async truncate(path: string, size: number): Promise<void> {
+  async truncate(path: string, size: number, options?: BoundOptions): Promise<void> {
+    const bound = await this.boundWrite(options, path, (handle, target) =>
+      this.ending(target, () => this.truncateAt(handle, target, path, size))
+    );
+    if (bound !== UNBOUND) return;
     const at = normalizePath(path);
     if (this.renamesInFlight()) await this.writeWaits(at);
     const ended = this.writeStarted(at);
@@ -2038,6 +2129,14 @@ export class OpfsFs implements KernelFs {
     if (!crowded && options?.alone !== true) {
       throw fsError('ENOTSUP', `${path}: appended by position while no other tab shares the root`);
     }
+    const bound = await this.boundWrite(options, path, (handle, target) =>
+      this.ending(target, async () => {
+        const end = (await this.io(handle.getFile())).size;
+        await this.writeAt(handle, target, path, end, bytes);
+        return end + bytes.length;
+      })
+    );
+    if (bound !== UNBOUND) return bound;
     const at = normalizePath(path);
     if (this.renamesInFlight()) await this.writeWaits(at);
     const ended = this.writeStarted(at);
@@ -2073,6 +2172,15 @@ export class OpfsFs implements KernelFs {
     await this.refuseNode(path, (await this.io(handle.getFile())).size === 0);
     const resolve = this.ranged || this.remote?.watched();
     const target = resolve || this.counted.length > 0 ? (await this.locate(path, true)).path : path;
+    await this.truncateAt(handle, target, path, size);
+  }
+
+  private async truncateAt(
+    handle: FileSystemFileHandle,
+    target: string,
+    path: string,
+    size: number
+  ): Promise<void> {
     await this.counting(target);
     this.wrote(handle);
     try {
@@ -2166,10 +2274,28 @@ export class OpfsFs implements KernelFs {
     }
   }
 
-  async writeFile(path: string, content: Uint8Array | string, owner?: NewOwner): Promise<void> {
+  async writeFile(
+    path: string,
+    content: Uint8Array | string,
+    owner?: NewOwner,
+    options?: BoundOptions
+  ): Promise<void> {
+    const bound = await this.boundWrite(options, path, (handle, target) =>
+      this.rewrite(handle, target, path, content)
+    );
+    if (bound !== UNBOUND) return;
     const [file, existed, target] = await this.fileFor(path, owner?.existing !== true);
     if (!existed) await this.stampNew(target, owner, false);
     if (!existed && content.length === 0) return;
+    await this.rewrite(file, target, path, content);
+  }
+
+  private async rewrite(
+    file: FileSystemFileHandle,
+    target: string,
+    path: string,
+    content: Uint8Array | string
+  ): Promise<void> {
     let writable: FileSystemWritableFileStream | undefined;
     this.wrote(file);
     try {
@@ -4413,6 +4539,8 @@ export class OpfsFs implements KernelFs {
   private async restamp(path: string, copies: Copies): Promise<void> {
     if (copies.size === 0) return;
     const copied = [...copies];
+    for (const [, { made, source }] of copied)
+      if (source) await this.bindings.handOver(source, made);
     const entries = await this.meta.get(copied.map(([rest]) => path + rest));
     for (const [i, [rest, { before, made }]] of copied.entries()) {
       if (entries[i]?.mtimeFor !== before) continue;
@@ -4535,6 +4663,7 @@ export class OpfsFs implements KernelFs {
     options.copies?.set(rest, {
       before: options.copies.get(rest)?.before ?? file.lastModified,
       made,
+      source: handle,
     });
   }
 

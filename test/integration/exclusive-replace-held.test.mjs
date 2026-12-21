@@ -186,7 +186,10 @@ async function row(k, n, { holder, removal, creator, through, name = 'k', mode =
 }
 
 const seen = {
-  js: { live: 'write=ok read=HELD-1H2 close=ok', retired: 'write=ok read=HELD-1H2 close=ok' },
+  js: {
+    live: 'write=ok read=HELD-1H2 close=ok',
+    retired: 'write=ESTALE read=HELD-1H2 close=ESTALE',
+  },
   bash: { live: 'write=0', retired: 'write=1' },
   python: {
     live: 'write=ok read=HELD-1H2 close=ok',
@@ -259,7 +262,7 @@ for (const [runtime, options] of RUNTIMES)
     });
   }
 
-test('an exclusive creation of another name leaves a held file whose name the page removed as it was, and an exclusive copy onto that name while the holder has unwritten bytes fails with EEXIST, directly or through a symlinked parent, by path_copy_file, ctx.fs.copyFile and set -C (#2675)', {
+test("an exclusive creation of another name leaves a held file whose name the page removed as it was, and on the memory root an exclusive copy onto that name while the holder has unwritten bytes makes the new file, which keeps its bytes while the holder's write-back fails with ESTALE, directly or through a symlinked parent, by path_copy_file, ctx.fs.copyFile and set -C (#2675)", {
   timeout: 600_000,
 }, async (t) => {
   const k = await booted(t, {}, true);
@@ -295,13 +298,15 @@ test('an exclusive creation of another name leaves a held file whose name the pa
   assert.equal(python.created, 'made');
   assert.equal(python.afterClose, COPIED);
   assert.equal(python.k, 'absent');
-  assert.match(python.old, /^write=errno44 /);
+  assert.match(python.old, /^write=errno72 /);
   assert.equal(js.created, 'made');
   assert.equal(js.afterClose, MADE);
   for (const d of dirty) {
-    assert.equal(d.created, 'File exists', d.label);
-    for (const at of [d.afterCreate, d.afterWrite, d.afterClose])
-      assert.ok(at === 'absent' || at.startsWith('HELD-3'), `${d.label}: ${at}`);
-    assert.match(d.old, /^write=none read=HELD-3AL /, d.label);
+    const made = d.label.includes('set -C') ? MADE : COPIED;
+    assert.deepEqual(
+      [d.created, d.afterCreate, d.afterWrite, d.afterClose, d.old],
+      ['made', made, made, made, 'write=none read=HELD-3AL close=ESTALE'],
+      d.label
+    );
   }
 });

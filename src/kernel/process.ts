@@ -24,7 +24,14 @@ import {
 import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import { storedSize } from '../fs/limits.ts';
 import { chownAs } from '../fs/owners.ts';
-import type { CreateTarget, FsStat, KernelFs, NewOwner, Perm } from '../fs/types.ts';
+import {
+  type CreateTarget,
+  type FsStat,
+  fileRef,
+  type KernelFs,
+  type NewOwner,
+  type Perm,
+} from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
 import { joinName } from '../fs/walk.ts';
 import type { AtRoot, MountedFileExtent } from '../mount/mount-fs.ts';
@@ -1959,15 +1966,17 @@ export class WasmProcess {
       if (req.exclusive) {
         await nodes.createExclusive(path, this.newOwner(req.mode), checked?.createIn);
         if (plain !== undefined) await fs.chmod?.(path, plain);
+        const bound = await this.openedRef(req, fs, path);
         this.fds.installAt(
           fd,
-          this.openVfsFile({ ...open, create: false, truncate: false }, undefined, fs)
+          this.openVfsFile({ ...open, create: false, truncate: false }, undefined, fs, bound)
         );
       } else if (req.create) {
         await nodes.onEntry(path, async () => {
           const marks = this.options.owners || plain !== undefined;
           const fresh = marks && !(await present(fs, path, true));
-          this.fds.installAt(fd, this.openVfsFile(open, await nodes.identify(path), fs));
+          const bound = await this.openedRef(req, fs, path);
+          this.fds.installAt(fd, this.openVfsFile(open, await nodes.identify(path), fs, bound));
           await this.fds.get(fd).file.stat?.();
           if (fresh && plain !== undefined) await fs.chmod?.(path, plain);
           else if (fresh) {
@@ -2162,11 +2171,22 @@ export class WasmProcess {
         if (req.directory && !(await this.heldStat({ path: at })).isDirectory)
           throw new KernelError('ENOTDIR');
         await this.stillOpen(at, req.handle);
-        return nodes.identify(at);
+        return [await nodes.identify(at), await this.openedRef(req, fs, at)] as const;
       },
-      (id, at) => this.fds.installAt(fd, this.openVfsFile({ ...open, path: at }, id, fs)),
+      ([id, bound], at) =>
+        this.fds.installAt(fd, this.openVfsFile({ ...open, path: at }, id, fs, bound)),
       first
     );
+  }
+
+  private async openedRef(
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    fs: KernelFs | VfsFileFs,
+    path: string
+  ): Promise<object | undefined> {
+    if (req.handle !== undefined || req.flags & O_PATH || !fs.bindsFiles) return undefined;
+    const st = await fs.stat?.(path).catch(() => undefined);
+    return st && !st.isDirectory ? st[fileRef] : undefined;
   }
 
   private async openPath(
@@ -2338,7 +2358,8 @@ export class WasmProcess {
   private openVfsFile(
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     id?: string,
-    fs = this.options.fs
+    fs = this.options.fs,
+    bound?: object
   ): OpenFile {
     const file = vfsFile(
       fs,
@@ -2353,6 +2374,7 @@ export class WasmProcess {
         ...(req.pin ? { pin: req.pin } : {}),
         ...(id !== undefined && !req.orphan ? { id } : {}),
         ...(!req.orphan && this.mountedIdentity(req.handle)),
+        ...(!req.orphan && (bound === undefined ? this.boundOf(req.handle) : { bound })),
       },
       this.nodes
     );
@@ -2694,6 +2716,12 @@ export class WasmProcess {
 
   handleAccess?: (handle: number) => number | undefined;
   handleIdentity?: (handle: number) => { ino: number; mounted?: MountedFileExtent } | undefined;
+  handleRef?: (handle: number) => object | undefined;
+
+  private boundOf(handle?: number): { bound: object } | undefined {
+    const bound = handle === undefined ? undefined : this.handleRef?.(handle);
+    return bound === undefined ? undefined : { bound };
+  }
 
   private mountedIdentity(
     handle?: number
@@ -2814,6 +2842,7 @@ export class WasmProcess {
           ...(req.pin ? { pin: req.pin } : {}),
           ...(id !== undefined ? { id } : {}),
           ...(!req.orphan && this.mountedIdentity(req.handle)),
+          ...(!req.orphan && this.boundOf(req.handle)),
         },
         this.nodes
       );
