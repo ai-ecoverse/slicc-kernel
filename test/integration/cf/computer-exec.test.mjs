@@ -130,7 +130,28 @@ describe('the slicc backend in the Workspace runtime', () => {
     assert.equal(timed.status, 'cancelled');
     assert.equal(timed.exitCode, 143);
     assert.ok(performance.now() - start < 10_000);
-    const stubborn = await run(ws, 'trap "" TERM; sleep 30', { timeoutMs: 300 });
+    const timeoutMs = 2000;
+    const started = performance.now();
+    const handle = await ws.runtime.exec('trap "" TERM; echo trapped; sleep 30', {
+      backend: 'slicc',
+      encoding: 'utf8',
+      id: 'stubborn',
+      timeoutMs,
+    });
+    const result = handle.result();
+    const watch = await ws.runtime.getExec('stubborn', { backend: 'slicc', encoding: 'utf8' });
+    let trapped;
+    for await (const event of watch) {
+      if (event.name !== 'stdout') continue;
+      trapped = performance.now() - started;
+      break;
+    }
+    assert.ok(
+      trapped !== undefined && trapped < timeoutMs,
+      `the trap must be in place before the ${timeoutMs} ms timeout, not at ${trapped} ms`
+    );
+    const stubborn = await result;
+    assert.equal(stubborn.stdout, 'trapped\n');
     assert.equal(stubborn.exitCode, 137);
     assert.ok(performance.now() - start < 20_000);
   });
