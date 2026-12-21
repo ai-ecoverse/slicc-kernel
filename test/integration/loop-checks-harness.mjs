@@ -8,14 +8,15 @@ import { withChecks } from './loop-checks-proto.mjs';
 
 export const DESIGNS = {
   base: null,
+  count: { design: 'count' },
+  load: { design: 'load' },
   'local-16': { design: 'local', mask: 0xffff },
-  'global-16': { design: 'global', mask: 0xffff },
-  'global-16+entry': { design: 'global', mask: 0xffff, entry: true },
-  hybrid: { design: 'hybrid', mask: 0xffff, entry: true },
+  'local-16h': { design: 'local', mask: 0xffff, hint: true },
+  'global-16h': { design: 'global', mask: 0xffff, hint: true },
+  'hybrid-h': { design: 'hybrid', mask: 0xffff, entry: true, hint: true },
   direct1: { design: 'direct1' },
-  'direct1-plain': { design: 'direct1', atomic: false },
-  direct4: { design: 'direct4' },
-  'direct1+entry': { design: 'direct1', entry: true },
+  direct1h: { design: 'direct1', hint: true },
+  'direct1-plain-h': { design: 'direct1', atomic: false, hint: true },
 };
 
 export const NAMES = Object.keys(DESIGNS);
@@ -197,7 +198,7 @@ export async function guest(kind) {
       (name) => [
         `bash-${name}`,
         '-c',
-        's=$EPOCHREALTIME; i=0; while ((i<300000)); do ((i++)); done; e=$EPOCHREALTIME; echo "$s $e"',
+        's=$EPOCHREALTIME; i=0; while ((i<20000)); do ((i++)); done; e=$EPOCHREALTIME; echo "$s $e"',
       ],
     ]);
     work.push([
@@ -205,7 +206,7 @@ export async function guest(kind) {
       (name) => [
         `bash-${name}`,
         '-c',
-        's=$EPOCHREALTIME; x=; for ((i=0;i<40000;i++)); do x+=a; y=${x//a/b}; done; e=$EPOCHREALTIME; echo "$s $e"',
+        's=$EPOCHREALTIME; x=; for ((i=0;i<3000;i++)); do x+=a; y=${x//a/b}; done; e=$EPOCHREALTIME; echo "$s $e"',
       ],
     ]);
   }

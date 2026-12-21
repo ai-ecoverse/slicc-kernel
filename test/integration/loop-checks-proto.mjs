@@ -347,6 +347,14 @@ function snippet(o, local, at, entry = false) {
       ? [0x41, 0x00, 0x28, 0x42, ...encode(at.memory), ...encode(offset)]
       : [0x41, 0x00, 0xfe, 0x10, 0x42, ...encode(at.memory), ...encode(offset)];
   switch (o.design) {
+    case 'nop':
+      return [0x01];
+    case 'count':
+      return [0x20, ...encode(local), 0x41, 0x01, 0x6a, 0x21, ...encode(local)];
+    case 'flag':
+      return [0x23, ...encode(at.global), ...call];
+    case 'load':
+      return [0x41, 0x00, 0xfe, 0x10, 0x42, ...encode(at.memory), ...encode(32), 0x1a];
     case 'local':
       return [
         0x20,
@@ -440,7 +448,7 @@ function instrument(src, o, stats) {
   const table = l.tableImports + l.tables;
   const global = l.globalImports + l.globals;
   const memory = l.memImports + l.mems;
-  const at = { helper, global, memory };
+  const at = { helper, global, memory, imports: l.funcImports };
   b = src;
   p = code.start;
   const count = u();
@@ -467,7 +475,7 @@ function instrument(src, o, stats) {
     bodies.push({ start, end, localsEnd, local: locals, loops: found });
     p = end;
   }
-  const needsLocal = o.design === 'local' || o.design === 'hybrid';
+  const needsLocal = o.design === 'local' || o.design === 'hybrid' || o.design === 'count';
   const out = new Out(src.length + loops * 24 + 4096);
   out.bytes(src.subarray(0, 8));
   const voidSig = [0x60, 0x00, 0x00];
@@ -493,8 +501,10 @@ function instrument(src, o, stats) {
     [4, [0x70, 0x01, 0x01, 0x01]],
     [7, [...name(POLL_EXPORT), 0x01, ...encode(table)]],
   ]);
-  if (o.design === 'global' || o.design === 'hybrid') wanted.set(6, [0x7f, 0x01, 0x41, 0x00, 0x0b]);
-  if (o.design === 'direct1' || o.design === 'direct4') wanted.set(5, [0x03, 0x01, 0x01]);
+  if (o.design === 'global' || o.design === 'hybrid' || o.design === 'flag')
+    wanted.set(6, [0x7f, 0x01, 0x41, 0x00, 0x0b]);
+  if (o.design === 'direct1' || o.design === 'direct4' || o.design === 'load')
+    wanted.set(5, [0x03, 0x01, 0x01]);
   const emitted = new Set();
   const flush = (rank) => {
     for (const [id, extra] of wanted) {
@@ -531,10 +541,13 @@ function instrument(src, o, stats) {
 
 function writeCode(out, src, bodies, o, at, needsLocal, helperBody) {
   const parts = [];
+  const hints = [];
+  const ifAt = (snip) => snip.length - (4 + encode(at.helper).length);
   let total = 0;
   const body = new Out(1 << 16);
-  for (const f of bodies) {
+  bodies.forEach((f, fi) => {
     body.len = 0;
+    const offs = [];
     const instrumented = f.loops.length > 0 || o.entry;
     if (!instrumented) {
       const head = encode(f.end - f.start);
@@ -556,14 +569,17 @@ function writeCode(out, src, bodies, o, at, needsLocal, helperBody) {
         first.length +
         (f.end - f.localsEnd) +
         f.loops.length * snip.length;
+      const headLen = encode(size).length;
       body.bytes(encode(size));
       body.bytes(localsHead);
       body.slice(src, groupsStart, f.localsEnd);
       body.bytes(localsTail);
+      if (first.length) offs.push(body.len + ifAt(first) - headLen);
       body.bytes(first);
       let from = f.localsEnd;
       for (const loop of f.loops) {
         body.slice(src, from, loop);
+        offs.push(body.len + ifAt(snip) - headLen);
         body.bytes(snip);
         from = loop;
       }
@@ -572,6 +588,19 @@ function writeCode(out, src, bodies, o, at, needsLocal, helperBody) {
     const part = body.buf.slice(0, body.len);
     parts.push(part);
     total += part.length;
+    if ((offs.length && o.hint && !o.design.startsWith('direct')) || (offs.length && o.hint)) {
+      const entry = [...encode(at.imports + fi), ...encode(offs.length)];
+      for (const off of offs) entry.push(...encode(off), 0x01, 0x00);
+      hints.push(entry);
+    }
+  });
+  if (hints.length) {
+    const content = [
+      ...name('metadata.code.branch_hint'),
+      ...encode(hints.length),
+      ...hints.flat(),
+    ];
+    out.bytes([0, ...encode(content.length), ...content]);
   }
   const helper = [...encode(helperBody.length), ...helperBody];
   const head = encode(bodies.length + 1);
