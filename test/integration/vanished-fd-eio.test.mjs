@@ -15,7 +15,7 @@ const PROGRAM = `export default async (ctx) => {
   return 0;
 };`;
 
-test('a read through an open descriptor whose file was removed outside the kernel before its first read fails with EIO, as on Linux, not ENOENT (#1423)', async (t) => {
+test('a read through an open descriptor whose file was removed outside the kernel before its first read fails with ESTALE on a root that binds descriptors, not ENOENT (#1423, #2675)', async (t) => {
   const kernel = await createNodeKernel({ users: 'off' });
   t.after(() => kernel.terminate());
   await kernel.writeFile(
@@ -36,7 +36,7 @@ test('a read through an open descriptor whose file was removed outside the kerne
   await (await kernel.root.getDirectoryHandle('w')).removeEntry('f');
   await kernel.writeFile('/w/go', '');
   const r = await running;
-  assert.deepEqual([r.status, r.stdout, r.stderr], [0, 'error EIO', '']);
+  assert.deepEqual([r.status, r.stdout, r.stderr], [0, 'error ESTALE', '']);
 });
 
 const HOLDER = `export default async (ctx) => {
