@@ -329,7 +329,8 @@ export function serveTransport(
       const response = await transport.fetch(
         requestOf(call, abort.signal, uploads),
         attributed ? call.owner : undefined,
-        attributed ? call.stamp : undefined
+        attributed ? call.stamp : undefined,
+        ...(attributed && call.caller ? [call.caller] : [])
       );
       if (!open.has(call.nid)) {
         await response.cancel();

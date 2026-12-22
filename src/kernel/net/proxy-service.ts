@@ -520,6 +520,7 @@ export class RealmProxy {
   ): Promise<RealmTransportResponse> {
     const sent = BODILESS_METHODS.has(req.method) ? undefined : body;
     try {
+      const caller = connectorOf(socket);
       const fetching = this.options.transport.fetch(
         {
           url: toHostLoopback(url),
@@ -529,7 +530,8 @@ export class RealmProxy {
           signal,
         },
         socket.peerCred?.pid,
-        socket.peerStamp
+        socket.peerStamp,
+        ...(caller ? [caller] : [])
       );
       return await untilAborted(fetching, signal);
     } catch (e) {

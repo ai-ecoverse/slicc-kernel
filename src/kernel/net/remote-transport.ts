@@ -27,6 +27,7 @@ export type TransportCall =
       redirect?: RealmRedirectPolicy;
       owner?: number;
       stamp?: SealedCaller;
+      caller?: NetworkCaller;
     }
   | { net: 'body-chunk'; nid: number; bytes: Uint8Array }
   | { net: 'body-end'; nid: number }
@@ -218,7 +219,8 @@ export class RemoteTransport implements RealmTransport {
   async fetch(
     request: RealmTransportRequest,
     owner?: number,
-    stamp?: SealedCaller
+    stamp?: SealedCaller,
+    caller?: NetworkCaller
   ): Promise<RealmTransportResponse> {
     const nid = ++this.nextId;
     const { signal, redirect } = request;
@@ -256,6 +258,7 @@ export class RemoteTransport implements RealmTransport {
         ...(redirect !== undefined ? { redirect } : {}),
         ...(owner !== undefined ? { owner } : {}),
         ...(stamp ? { stamp } : {}),
+        ...(this.attributed && caller ? { caller } : {}),
       });
     } catch (e) {
       finish();
