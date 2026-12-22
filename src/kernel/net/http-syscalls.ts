@@ -214,6 +214,13 @@ export class HttpHandles {
     return { handle, head: entry.head };
   }
 
+  private async caller(): Promise<SealedCaller | undefined> {
+    const caller = await this.stamp?.();
+    if (this.stamp && !caller)
+      throw Object.assign(new Error('the calling process is gone'), { code: 'ESRCH' });
+    return caller;
+  }
+
   private async respond(handle: number, req: HttpRequestBody, entry: Open): Promise<SyncFsResult> {
     const port = this.local?.port(req.url);
     try {
@@ -227,7 +234,7 @@ export class HttpHandles {
       };
       const response =
         port === undefined
-          ? await this.transport.fetch(request, this.owner, await this.stamp?.())
+          ? await this.transport.fetch(request, this.owner, await this.caller())
           : await (this.local as KernelLoopback).fetch(request, port);
       entry.body = response.body[Symbol.asyncIterator]();
       entry.cancel = () => response.cancel();
