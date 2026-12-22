@@ -24,6 +24,7 @@ import {
   type PwriteOptions,
   publishForOpen,
   redirectOf,
+  type TruncateOptions,
 } from '../fs/types.ts';
 import type { KeptFile, UnlinkHolder } from '../fs/unlinked.ts';
 import { view } from '../fs/view.ts';
@@ -1637,7 +1638,12 @@ class MountFs implements KernelFs {
     }
   }
 
-  async truncate(path: string, size: number, options?: BoundOptions, redirects = 0): Promise<void> {
+  async truncate(
+    path: string,
+    size: number,
+    options?: TruncateOptions,
+    redirects = 0
+  ): Promise<void> {
     const { truncate } = this.base;
     if (options?.bound && truncate) return truncate.call(this.base, path, size, options);
     const real = await this.follow(path);
@@ -1646,9 +1652,14 @@ class MountFs implements KernelFs {
       return this.based(
         [real],
         redirects,
-        () => truncate.call(this.base, real, size),
-        ([to], n) => this.truncate(to as string, size, undefined, n)
+        () => truncate.call(this.base, real, size, options),
+        ([to], n) => this.truncate(to as string, size, options, n)
       );
+    }
+    const grow = options?.grow && { grow: true as const };
+    if (grow && !found?.mount.caps.growth) {
+      if ((await this.stat(real)).size >= size) return;
+      throw errnoError('ENOTSUP', real);
     }
     if (!found?.mount.caps.ranges) {
       return this.writeFile(real, resized(await this.readFileBuffer(real), size));
@@ -1660,7 +1671,7 @@ class MountFs implements KernelFs {
     const session = this.table.writing(real);
     if (session) session.truncated = true;
     try {
-      await mount.conn.call({ op: 'setattr', path: rel, size });
+      await mount.conn.call({ op: 'setattr', path: rel, size, ...grow });
     } finally {
       this.table.forget(mount, real);
     }

@@ -5,6 +5,7 @@ import {
   normalizePath,
   type PwriteOptions,
   rangedOps,
+  type TruncateOptions,
 } from './types.ts';
 
 const MAGIC = [0x00, 0x61, 0x73, 0x6d];
@@ -142,7 +143,7 @@ export class FreshModules {
         await ranged.pwrite(path, at, bytes, transfer, options);
         if (touches) await decide(path, first);
       };
-      overrides.truncate = async (path: string, size: number, options?: BoundOptions) => {
+      overrides.truncate = async (path: string, size: number, options?: TruncateOptions) => {
         await ranged.truncate(path, size, options);
         if (size < MAGIC.length && this.fresh.has(normalizePath(path))) await decide(path);
       };

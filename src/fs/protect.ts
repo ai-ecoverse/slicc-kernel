@@ -9,6 +9,7 @@ import {
   type KernelFs,
   normalizePath,
   type PwriteOptions,
+  type TruncateOptions,
   wrapRename,
 } from './types.ts';
 
@@ -275,7 +276,7 @@ export class ProtectedFs {
         : {}),
       ...(fs.truncate
         ? {
-            async truncate(path: string, size: number, options?: BoundOptions) {
+            async truncate(path: string, size: number, options?: TruncateOptions) {
               await check(path, true);
               return fs.truncate?.(path, size, options);
             },

@@ -18,7 +18,8 @@ const MAX_GID = 0xfffffffe;
 const USERS_GROUP = 'users';
 const HOME_DIR = /^\/home\/[^/]+$/;
 export const SYSTEM_PNPM_HOME = '/usr/local/share/pnpm';
-export const PNPM_CONFIG = 'minimumReleaseAge: 1440\n';
+export const PNPM_CONFIG =
+  "minimumReleaseAge: 1440\nminimumReleaseAgeExclude:\n  - '@ai-ecoverse/*'\n";
 
 export interface Account {
   name: string;

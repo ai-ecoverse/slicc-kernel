@@ -206,6 +206,7 @@ export interface LiveFsApi {
   ErrnoError: new (errno: number) => Error & { errno: number };
   closeStream?(fd: number): void;
   doTruncate?(stream: LiveFsStream | null, node: LiveFsNode, size: number): void;
+  sliccGrow?(stream: LiveFsStream, size: number): void;
   sliccTouch?: boolean;
   sliccReading?: LiveFsNode | undefined;
   sliccCred?: LiveCred;
@@ -775,9 +776,27 @@ function heldRangedIo(node: LiveFsNode, path: () => string): RangedIo {
       fileOperand(node, HOLD_READ, path, (io, p) => io.pread!(p, at, n, version)),
     pwrite: (_: string, at: number, bytes: Uint8Array, transfer?: boolean) =>
       fileOperand(node, HOLD_WRITE, path, (io, p) => io.pwrite!(p, at, bytes, transfer)),
-    truncate: (_: string, size: number) =>
-      fileOperand(node, HOLD_WRITE, path, (io, p) => io.truncate!(p, size)),
+    truncate: (_: string, size: number, grow?: boolean) =>
+      fileOperand(node, HOLD_WRITE, path, (io, p) => io.truncate!(p, size, grow)),
   };
+}
+
+function resizeByName(
+  bridge: SyncFsPosixBridge,
+  path: string,
+  size: number,
+  inPlace: boolean
+): void {
+  if (inPlace && bridge.truncate) {
+    bridge.truncate(path, size);
+    return;
+  }
+  const bytes = new Uint8Array(size);
+  if (size > 0) {
+    const cur = bridge.readFile(path);
+    bytes.set(cur.subarray(0, Math.min(size, cur.length)));
+  }
+  bridge.writeFile(path, bytes);
 }
 
 function checkResize(
@@ -936,12 +955,17 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
     if (!s.orphan) s.stat = undefined;
   }
 
-  function truncate(node: LiveFsNode, size: number, stream?: LiveFsStream | null): void {
+  function truncate(
+    node: LiveFsNode,
+    size: number,
+    stream?: LiveFsStream | null,
+    grow = false
+  ): void {
     checkResize(Fs, node, size, stream, statOf);
     const s = node.live;
     const ranged = s.openCount > 0 ? rangedOf(node) : undefined;
     if (ranged) {
-      const cut = () => call(() => ranged.truncate(size));
+      const cut = () => call(() => ranged.truncate(size, grow));
       followingOnce(cut, () => renames.follow(node, true));
       markDirty(node);
       return;
@@ -949,6 +973,7 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
     if (s.openCount > 0) {
       if (size > 0) ensureLoaded(node);
       else s.loaded = true;
+      if (grow && size <= s.len) return;
       const buf = ensureCapacity(node, size);
       if (size > s.len) buf.fill(0, s.len, size);
       s.len = size;
@@ -956,19 +981,8 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
       return;
     }
 
-    const path = liveNodePath(node);
-    const bridge = bridgeOf(node);
-    if (statOf(node).ranged && bridge.truncate) {
-      call(() => bridge.truncate?.(path, size));
-      s.stat = undefined;
-      return;
-    }
-    const bytes = new Uint8Array(size);
-    if (size > 0) {
-      const cur = call(() => bridgeOf(node).readFile(path));
-      bytes.set(cur.subarray(0, Math.min(size, cur.length)));
-    }
-    call(() => bridgeOf(node).writeFile(path, bytes));
+    const { ranged: inPlace } = statOf(node);
+    call(() => resizeByName(bridgeOf(node), liveNodePath(node), size, inPlace === true));
     s.stat = undefined;
   }
 
@@ -1688,6 +1702,10 @@ export function createLiveVfsPlugin(Fs: LiveFsApi): LiveVfsPlugin {
   const ops: LiveOpsTables = {};
   const h = createHelpers(Fs, ops);
   trackOpenFlags(Fs);
+  Fs.sliccGrow = (stream, size) => {
+    h.truncate(stream.node, size, stream, true);
+    if (!stream.node.live.orphan) stream.node.live.stat = undefined;
+  };
   const doTruncate = Fs.doTruncate?.bind(Fs);
   if (doTruncate) {
     Fs.doTruncate = (stream, node, size) => {

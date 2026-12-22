@@ -1110,7 +1110,7 @@ async function ranged(
       ...noCreate(req.handle),
       ...bound,
     });
-  else await ops.truncate(path, req.length ?? 0, bound);
+  else await ops.truncate(path, req.length ?? 0, req.grow ? { ...bound, grow: true } : bound);
   return done;
 }
 

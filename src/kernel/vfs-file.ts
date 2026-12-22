@@ -182,7 +182,7 @@ export class VfsNode {
       pread: (path, offset, length, version) => io.pread(path, offset, length, version, via),
       pwrite: (path, offset, bytes, transfer) =>
         io.pwrite(path, offset, bytes, transfer, { create: false, ...via }),
-      truncate: (path, size) => io.truncate(path, size, via),
+      truncate: (path, size, options) => io.truncate(path, size, { ...options, ...via }),
     };
   }
 
@@ -562,15 +562,17 @@ export class VfsNode {
     return bytes.length;
   }
 
-  async truncate(size: number, opening = false): Promise<void> {
+  async truncate(size: number, opening = false, grow = false): Promise<void> {
     await this.settled();
     await this.fits(size);
     const ranged = await this.prepare();
     if (ranged) {
-      if (!opening || ranged.size() !== size) await this.followed(() => ranged.truncate(size));
+      if (!opening || ranged.size() !== size)
+        await this.followed(() => ranged.truncate(size, grow));
       this.markDirty();
       return;
     }
+    if (grow && size <= (this.detached?.size() ?? this.length)) return;
     if (this.detached) {
       this.detached.truncate(size);
       this.markDirty();
@@ -1587,10 +1589,10 @@ function description(
         if (!writable) throw new KernelError('EBADF');
         return node.pwrite(bytes, at);
       }),
-    resize: (size) =>
+    resize: (size, grow) =>
       serial(() => {
         if (!writable) throw new KernelError('EBADF');
-        return node.truncate(size);
+        return node.truncate(size, false, grow);
       }),
     stat: () =>
       serial(async () => ({

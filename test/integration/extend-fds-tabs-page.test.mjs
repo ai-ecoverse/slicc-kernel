@@ -8,6 +8,7 @@ const chrome = await launch();
 after(() => chrome.close());
 
 const N = 40;
+
 const BLIND = '/blind-worker.js?path=%2Froot%2Fap%2Flog';
 const turn = (n) => `'/root/ap/t%d' % (${n})`;
 const appender = [

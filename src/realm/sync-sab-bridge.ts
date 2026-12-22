@@ -436,8 +436,8 @@ export function createSyncFsSabBridge(
       const transferred = owned ? [body.buffer as ArrayBuffer] : [];
       changing({ op: 'pwrite', path, offset, body, ...id }, path, transferred);
     },
-    truncate: (path, length) => {
-      changing({ op: 'truncate', path, length, ...id }, path);
+    truncate: (path, length, grow) => {
+      changing({ op: 'truncate', path, length, ...(grow && { grow }), ...id }, path);
     },
     append: (path, body) => json({ op: 'append', path, body, ...id }, path) as number,
   });
