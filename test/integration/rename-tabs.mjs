@@ -21,20 +21,25 @@ export async function joined(page, name = 'kernel', peers = 1) {
   throw new Error(`${name} never saw ${peers} peer(s)`);
 }
 
-export async function peerTab(page, { worker, name = 'kernel', wait = true } = {}) {
+export async function peerTab(page, { worker, name = 'kernel', wait = true, holdFiles } = {}) {
   const other = await page.tab();
   await other.goto('/');
   await other.until(() => typeof window.boot === 'function');
-  await kernelIn(other, { worker, name });
+  await kernelIn(other, { worker, name, holdFiles });
   if (wait) await joined(page);
   return other;
 }
 
-export function kernelIn(tab, { worker, name = 'kernel' } = {}) {
+export function kernelIn(tab, { worker, name = 'kernel', holdFiles } = {}) {
   return tab.evaluate(
-    (w, n) => window.secondKernel(w ? { worker: new URL(w, location.href) } : {}, n),
+    (w, n, h) =>
+      window.secondKernel(
+        { ...(w ? { worker: new URL(w, location.href) } : {}), ...(h ? { holdFiles: true } : {}) },
+        n
+      ),
     worker ?? null,
-    name
+    name,
+    holdFiles === true
   );
 }
 

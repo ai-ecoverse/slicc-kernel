@@ -658,6 +658,7 @@ window.boot = async (options = {}) => {
       ...(options.requests ? { requests: requestHook } : {}),
       ...(options.devices ? { devices: fakeDevices('page') } : {}),
       ...(options.worker ? { worker: new URL(options.worker, location.href) } : {}),
+      ...(options.holdFiles ? { holdFiles: true } : {}),
     })
   );
   return true;

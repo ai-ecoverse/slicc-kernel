@@ -50,6 +50,7 @@ import {
 import { SHM } from './fs/dev-removal.ts';
 import { HOSTNAME_PATH, withEtcFiles } from './fs/etc-files.ts';
 import { FreshModules } from './fs/fresh-modules.ts';
+import type { HeldFile as HeldWrite } from './fs/held-files.ts';
 import {
   Integrity,
   type IntegrityCaller,
@@ -1282,8 +1283,41 @@ export class Launcher {
     (path) => this.released(path),
     (from, to) => {
       if (this.mounts.locate(to) === undefined) this.rootFs.rehold?.(from, to);
-    }
+    },
+    (holds, id, path, on) => this.handleWriting(holds, id, path, on)
   );
+
+  private readonly writeHolds = new WeakMap<object, Map<number, Promise<HeldWrite | undefined>>>();
+
+  private writeHold(path: string): Promise<HeldWrite | undefined> {
+    const hold = this.rootFs.holdWrite;
+    if (!hold || this.mounts.locate(path) !== undefined) return Promise.resolve(undefined);
+    return hold.call(this.rootFs, path).catch(() => undefined);
+  }
+
+  private readonly nodeHolds = new WeakMap<object, Promise<HeldWrite | undefined>>();
+
+  private nodeWriting(node: { path: string }, on: boolean): void {
+    if (on) {
+      this.nodeHolds.set(node, this.writeHold(node.path));
+      return;
+    }
+    const hold = this.nodeHolds.get(node);
+    this.nodeHolds.delete(node);
+    void hold?.then((held) => held?.release());
+  }
+
+  private handleWriting(holds: object, id: number, path: string, on: boolean): void {
+    let mine = this.writeHolds.get(holds);
+    if (!mine) this.writeHolds.set(holds, (mine = new Map()));
+    if (on) {
+      mine.set(id, this.writeHold(path));
+      return;
+    }
+    const hold = mine.get(id);
+    mine.delete(id);
+    void hold?.then((held) => held?.release());
+  }
   private readonly processMounts: ProcessMountPolicy;
   private readonly booting = new AbortController();
   fstab: Promise<FstabResult[]> = Promise.resolve([]);
@@ -5257,9 +5291,11 @@ export class Launcher {
     const at = normalizePath(path);
     const gate = new ReleaseGate(at);
     this.releaseGates.hold(at, gate);
+    let resume: ((replaced: boolean) => void) | undefined;
     try {
       for (const nodes of this.openFiles) await nodes.flush(at).catch(() => undefined);
       await this.rootFs.writesLanded?.(at);
+      resume = await this.rootFs.pauseHolds?.(at);
     } catch (err) {
       gate.end();
       throw err;
@@ -5269,6 +5305,7 @@ export class Launcher {
         this.held.replace(at);
         for (const nodes of this.openFiles) nodes.revoke(at, 'ESTALE');
       }
+      resume?.(replaced);
       gate.end();
     };
   }
@@ -5439,6 +5476,7 @@ export class Launcher {
   private openNodes(fs: VfsFileFs, entries?: Map<string, Promise<unknown>>): VfsNodes {
     const nodes = new VfsNodes(fs, (path) => this.released(path), entries);
     nodes.opened = (node) => this.nodeOpened(node);
+    nodes.writing = (node, on) => this.nodeWriting(node, on);
     nodes.crowded = (path) => this.peerHeldPaths.has(path);
     nodes.retiring = (path) => this.retiring(path);
     nodes.others = () => this.openFiles;

@@ -62,7 +62,7 @@
      src/fs/opfs.ts OpfsFs.append 3bd904fa
      src/fs/opfs.ts OpfsFs.ending e1d4737e
      src/fs/opfs.ts OpfsFs.pwrite 28144294
-     src/fs/opfs.ts OpfsFs.writeAt bd103769
+     src/fs/opfs.ts OpfsFs.writeAt e5979935
      src/fs/opfs.ts OpfsFs.wrote 941a2a44
      src/fs/opfs.ts OpfsFs.forget b574f265
      src/fs/opfs.ts OpfsFs.notifyDirectories edf1fd1e
