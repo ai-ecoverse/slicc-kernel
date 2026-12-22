@@ -246,18 +246,21 @@ const STARTERS = [
 ];
 
 const LABELS = { red: ['red', 'one'], blue: ['blue', 'two'] };
+const DEVICES = { red: '/dev/ttyUSB0', blue: '/dev/ttyUSB1' };
 
 const report = (label) => `#!/usr/bin/env bash
 ${TAGS}
-exec 3<>/dev/embedder
-printf '%s\\n' '{"kind":"test.who","label":"${label}"}' >&3
-read -r reply <&3
-exec 3>&-
+: 3<>${DEVICES[label]}
 while IFS=$'\\t' read -r k r e s f; do [ "$k" = Uid: ] && uid="$r $e $s $f"; done < /proc/$$/status
 nested=$(bash -c "$(declare -f T); T \\$\\$")
-echo "$$|$PPID|$uid|$(T $$)|$nested|$reply" > /tmp/seen-${label}
+echo "$$|$PPID|$uid|$(T $$)|$nested" > /tmp/seen-${label}
 until [ -e /tmp/finish ]; do sleep 0.05; done
 `;
+
+const tagList = (text) => (text === '' ? [] : text.split(','));
+
+const identity = (from) =>
+  from ? { pid: from.pid, uid: from.uid, gid: from.gid, tags: from.tags ?? [] } : 'not seen';
 
 async function eventually(read) {
   for (let i = 0; i < 600; i++) {
@@ -274,14 +277,13 @@ for (const [name, argv, options] of STARTERS) {
     skip: options.blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
   }, async (t) => {
     const callers = {};
-    const requests = {
-      kinds: { 'test.who': {} },
-      handle: async ({ options: asked, stamp }) => {
-        callers[asked.label] = stamp;
-        return 'answered\n';
+    const devices = {
+      open: ({ path, stamp }) => {
+        callers[path] = stamp;
+        return { readable: new ReadableStream(), writable: new WritableStream() };
       },
     };
-    const kernel = await createNodeKernel({ users: 'enforce', requests, ...options });
+    const kernel = await createNodeKernel({ users: 'enforce', devices, ...options });
     t.after(() => kernel.terminate());
     for (const pkg of ['wasm-bash', 'wasm-coreutils']) await install(kernel, pkg);
     if (argv[0] === 'python3') await install(kernel, 'wasix-python');
@@ -295,8 +297,10 @@ for (const [name, argv, options] of STARTERS) {
       'export default async (ctx) => { await ctx.spawn({ argv: [ctx.argv[1]] }); }'
     );
     const labels = Object.keys(LABELS);
-    for (const label of labels)
+    for (const label of labels) {
+      await kernel.devices.add({ path: DEVICES[label], mode: 0o666 });
       await kernel.writeFile(`/tmp/start-${label}`, report(label), { mode: 0o755 });
+    }
 
     const tmp = await kernel.root.getDirectoryHandle('tmp');
     const proto = Object.getPrototypeOf(await tmp.getFileHandle('start-red'));
@@ -325,6 +329,8 @@ for (const [name, argv, options] of STARTERS) {
     for (const parent of Object.values(parents)) await parent.ended;
     resume.resolve();
 
+    const observed = {};
+    const expected = {};
     for (const [label, tags] of Object.entries(LABELS)) {
       const line = await eventually(() =>
         kernel.readFile(`/tmp/seen-${label}`).then(
@@ -332,20 +338,24 @@ for (const [name, argv, options] of STARTERS) {
           () => undefined
         )
       );
-      const [pid, ppid, uids, own, nested, reply] = line.split('|');
-      const record = (await clients[label].ps()).find((entry) => entry.pid === Number(pid));
-      const caller = callers[label];
-      const picked = (from) =>
-        from && { pid: from.pid, uid: from.uid, gid: from.gid, tags: from.tags };
-      t.diagnostic(JSON.stringify({ label, line, record: picked(record), caller: picked(caller) }));
-      const expected = { pid: Number(pid), uid, gid, tags };
-      assert.deepEqual([ppid, reply], ['1', 'answered']);
-      assert.equal(uids, `${uid} ${uid} ${uid} ${uid}`);
-      assert.deepEqual([own, nested], [tags.join(), tags.join()]);
-      assert.deepEqual(picked(record), expected);
-      assert.deepEqual(picked(caller), expected);
-      assert.equal(caller.tag, tags[0]);
+      const [shown, ppid, uids, own, nested] = line.split('|');
+      const pid = Number(shown);
+      const record = (await clients[label].ps()).find((entry) => entry.pid === pid);
+      observed[label] = {
+        child: { pid, ppid, uids, tags: tagList(own) },
+        nested: { tags: tagList(nested) },
+        record: identity(record),
+        hook: identity(callers[DEVICES[label]]),
+      };
+      expected[label] = {
+        child: { pid, ppid: '1', uids: `${uid} ${uid} ${uid} ${uid}`, tags },
+        nested: { tags },
+        record: { pid, uid, gid, tags },
+        hook: { pid, uid, gid, tags },
+      };
+      t.diagnostic(`${label}: ${JSON.stringify(observed[label])}`);
     }
     await kernel.writeFile('/tmp/finish', '');
+    assert.deepEqual(observed, expected);
   });
 }
