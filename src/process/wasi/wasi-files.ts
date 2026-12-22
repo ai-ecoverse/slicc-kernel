@@ -860,8 +860,7 @@ function copying(
   const { copy } = bridge;
   if (!copy) return {};
   return {
-    copy: (from, to, mode, exclusive) =>
-      mutating(() => copy.call(bridge, from, to, mode, exclusive), ...entry(to)),
+    copy: (from, to, ...how) => mutating(() => copy.call(bridge, from, to, ...how), ...entry(to)),
   };
 }
 
@@ -1089,14 +1088,14 @@ export function cachingBridge(
     },
     writeFile: (p, bytes, open) =>
       rewriting(p, () => bridge.writeFile(p, bytes, open), ...entry(p).slice(1)),
-    mkdir: (p) => mutating(() => bridge.mkdir(p), ...entry(p)),
+    mkdir: (p, mode) => mutating(() => bridge.mkdir(p, mode), ...entry(p)),
     rm: (p) => mutating(() => bridge.rm(p)),
     rename: (from, to) => mutating(() => bridge.rename(from, to)),
     link: (from, to, follow) => mutating(() => bridge.link(from, to, follow)),
     unlink: (p) => mutating(() => bridge.unlink(p)),
     rmdir: (p) => mutating(() => bridge.rmdir(p)),
     symlink: (target, link) => mutating(() => bridge.symlink(target, link), ...entry(link)),
-    chmod: (p, mode) => relabeling(p, () => bridge.chmod(p, mode)),
+    chmod: (p, ...how) => relabeling(p, () => bridge.chmod(p, ...how)),
     utimes: (p, a, m, now) => relabeling(p, () => bridge.utimes(p, a, m, now)),
     lutimes: (p, a, m, now) => mutating(() => bridge.lutimes(p, a, m, now)),
     ...(bridge.hold ? { hold: bridge.hold.bind(bridge) } : {}),

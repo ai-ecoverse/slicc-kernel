@@ -212,7 +212,7 @@ export function importsContext({
         fresh ? o.mode : undefined,
         o.nofollow === true
       );
-      if (o.mode !== undefined && !existed && !fresh) fs.chmod(abs, o.mode);
+      if (o.mode !== undefined && !existed && !fresh) fs.chmod(abs, o.mode, true);
       return fd;
     },
     close(fd) {

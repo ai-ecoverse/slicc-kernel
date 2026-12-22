@@ -23,6 +23,7 @@ import {
 } from '../fs/detached-inode.ts';
 import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import { storedSize } from '../fs/limits.ts';
+import { Made } from '../fs/made.ts';
 import { chownAs } from '../fs/owners.ts';
 import {
   type CheckedParent,
@@ -255,7 +256,7 @@ export type WasmSyscall = { rootVersion?: number } & (
   | { op: 'fd-pwrite'; fd: number; offset: number; body: Uint8Array }
   | { op: 'fd-resize'; fd: number; size: number; posix?: true }
   | { op: 'fd-vfs-stat'; fd: number; identity?: boolean; full?: boolean }
-  | { op: 'fd-chmod'; fd: number; mode: number; viaAlias?: true }
+  | { op: 'fd-chmod'; fd: number; mode: number; viaAlias?: true; made?: boolean }
   | { op: 'fd-chown'; fd: number; uid?: number; gid?: number }
   | { op: 'fd-utimes'; fd: number; atimeMs: number | null; mtimeMs: number | null; now?: boolean }
   | { op: 'fd-path-flush'; path: string; durable?: true }
@@ -949,6 +950,8 @@ export class WasmProcess {
   private setupChildren?: Set<WasmProcess>;
 
   umask = DEFAULT_UMASK;
+
+  readonly made = new Made();
 
   readonly limits: Rlimits;
 
@@ -2046,7 +2049,7 @@ export class WasmProcess {
     const { path } = req;
     const plain = this.plainMode(req.mode);
     await this.nodes.createExclusive(path, this.newOwner(req.mode), into);
-    if (plain !== undefined) await fs.chmod?.(path, plain);
+    if (plain !== undefined) await fs.chmod?.(path, plain, true);
     const bound = await this.openedRef(req, fs, path);
     this.fds.installAt(fd, this.openVfsFile({ ...req, truncate: false }, undefined, fs, bound));
   }
@@ -3421,7 +3424,8 @@ export class WasmProcess {
     const st = await this.heldStat(vfs);
     if (req.op === 'fd-chmod') {
       if (!fs.chmod) throw new KernelError('ENOSYS');
-      await fs.chmod(path, g ? heldChmodMode(g, path, st, req.mode) : req.mode);
+      const mode = g ? heldChmodMode(g, path, st, req.mode) : req.mode;
+      await fs.chmod(path, mode, req.made === true && this.made.has(st));
       return { ok: true, kind: 'void' };
     }
     if (!fs.utimes) throw new KernelError('ENOSYS');

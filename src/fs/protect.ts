@@ -180,9 +180,9 @@ export class ProtectedFs {
         await check(args[1], false);
         return fs.symlink(...args);
       },
-      async chmod(path: string, mode: number) {
+      async chmod(path: string, mode: number, exact?: boolean) {
         await check(path, true);
-        return fs.chmod(path, mode);
+        return fs.chmod(path, mode, exact);
       },
       ...(fs.chmodDirectory
         ? {

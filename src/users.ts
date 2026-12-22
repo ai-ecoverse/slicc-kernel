@@ -249,7 +249,7 @@ export class UserDb {
     const pnpm = `${row.home}/.local/share/pnpm`;
     if (!(await this.fs.exists(pnpm))) {
       await this.fs.mkdir(pnpm, made);
-      await this.fs.chmod(pnpm, row.name.startsWith('scoop-') ? 0o750 : 0o700);
+      await this.fs.chmod(pnpm, row.name.startsWith('scoop-') ? 0o750 : 0o700, true);
     }
     const config = `${row.home}/.config/pnpm/config.yaml`;
     if (!(await this.fs.exists(config))) {

@@ -146,7 +146,7 @@
      src/process/wasi/wasi-fds.ts WasiFds.freshBuffer 8848178a
      src/process/wasi/slicc-lock.ts lockImports 67dfdd69
      src/realm/live-vfs-fs.ts rangedFileOf 5fe7b5e6
-     src/realm/sync-fs-dispatch.ts created a225c211
+     src/realm/sync-fs-dispatch.ts created f3d6a76b
      src/kernel/host-ops.ts recordLock 46934039
      src/kernel/host-ops.ts grantedAcross 7c067f97
      src/kernel/lock-service.ts LockService.fresh 1dcdcea1

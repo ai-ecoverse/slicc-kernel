@@ -237,7 +237,7 @@ export interface ProcessSys {
   fdStat?(fd: number): object | undefined;
   fifoStat?(fd: number): SyncFsBridgeStat | undefined;
   fdResize?(fd: number, size: number): void;
-  fdChmod?(fd: number, mode: number, viaAlias?: true): void;
+  fdChmod?(fd: number, mode: number, viaAlias?: boolean, made?: boolean): void;
   fdChown?(fd: number, uid: number | undefined, gid: number | undefined): void;
   fdUtimes?(fd: number, atimeMs: number | null, mtimeMs: number | null, now: boolean): void;
 
