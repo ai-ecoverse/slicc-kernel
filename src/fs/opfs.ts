@@ -1,5 +1,5 @@
 import { SHARED_TTL_MS } from './changes.ts';
-import { devCreation } from './dev-removal.ts';
+import { devCreation, generatedDev } from './dev-removal.ts';
 import { FileBindings } from './file-bindings.ts';
 import { type HeldFile, HeldFiles } from './held-files.ts';
 import { bindDirectory, canClaimChild, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
@@ -1199,6 +1199,10 @@ export class OpfsFs implements KernelFs {
     if (refused) throw fsError(code ?? refused, path);
   }
 
+  private ignoreGenerated(at: string, path: string): void {
+    if (this.forPrograms && generatedDev(at)) throw fsError('ENOENT', path);
+  }
+
   private refuse(path: string, holding = false): void {
     this.reserveWrite(path, holding);
     if (isProtected(this.guarded, path) || (holding && holdsProtected(this.guarded, path))) {
@@ -1636,6 +1640,7 @@ export class OpfsFs implements KernelFs {
   private async located(path: string, follow: boolean): Promise<Located> {
     let current = path;
     for (let hops = 0; hops <= MAX_LINKS; hops++) {
+      this.ignoreGenerated(current, path);
       try {
         return { path: current, handle: await this.handle(current) };
       } catch (err) {
@@ -2580,6 +2585,8 @@ export class OpfsFs implements KernelFs {
     for (const backup of this.hiddenBackups) {
       if (parentOf(backup) === found.path) children.delete(baseOf(backup));
     }
+    if (this.forPrograms && found.path === '/dev')
+      for (const name of children.keys()) if (generatedDev(`/dev/${name}`)) children.delete(name);
     return [found.path, [...children].sort(([a], [b]) => (a < b ? -1 : 1))];
   }
 
