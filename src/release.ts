@@ -125,8 +125,8 @@ export async function requestRelease<T>(
   if (!locks) return write();
   const name = `${dirsChannel(options.metadata ?? META_DB)}:watch`;
   const id = crypto.randomUUID();
-  const asker = askerLock(name, id);
   const at = `/${path.split('/').filter(Boolean).join('/')}`;
+  const asker = askerLock(name, id, at);
   let result!: T;
   await locks.request(asker, async () => {
     const waiting = await kernelTabs(locks, name);

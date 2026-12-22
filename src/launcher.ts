@@ -69,7 +69,7 @@ import {
   protectedPrefixes,
   writerTags,
 } from './fs/protect.ts';
-import { ReleaseGate } from './fs/release-gate.ts';
+import { ReleaseGate, ReleaseGates } from './fs/release-gate.ts';
 import { TextBusy } from './fs/text-busy.ts';
 import type { HeardChange, KernelFs, NewOwner, PeerKeeps, Peers, UsersMode } from './fs/types.ts';
 import { fsError, normalizePath } from './fs/types.ts';
@@ -5237,10 +5237,18 @@ export class Launcher {
 
   private readonly peerGates = new Map<string, Array<Promise<() => void>>>();
 
+  private readonly releaseGates = new ReleaseGates();
+
+  private joinedRelease(path: string, ended: Promise<void>): void {
+    const gate = new ReleaseGate(normalizePath(path));
+    this.releaseGates.hold(gate.path, gate);
+    void ended.then(() => gate.end());
+  }
+
   private async releasing(path: string): Promise<(replaced: boolean) => void> {
     const at = normalizePath(path);
     const gate = new ReleaseGate(at);
-    for (const keeper of [this.unlinked, this.writers?.unlinked]) keeper?.hold(at, gate);
+    this.releaseGates.hold(at, gate);
     try {
       for (const nodes of this.openFiles) await nodes.flush(at).catch(() => undefined);
       await this.rootFs.writesLanded?.(at);
@@ -5271,13 +5279,20 @@ export class Launcher {
     return false;
   }
 
-  private peerOptions(fs: KernelFs): { peers?: PeerKeeps; dirOwner?: NewOwner } {
+  private peerOptions(fs: KernelFs): {
+    peers?: PeerKeeps;
+    dirOwner?: NewOwner;
+    releases: ReleaseGates;
+  } {
     const peers = fs.peerKeeps?.();
     queueMicrotask(() => fs.servePeerKeeps?.(this.unlinked.id, this.peerKept()));
     fs.onRelease?.((path) => this.releasing(path));
+    const seen = fs.joinReleases?.((path, ended) => this.joinedRelease(path, ended));
+    if (seen !== undefined) this.releaseGates.awaiting(seen);
     return {
       ...(peers ? { peers } : {}),
       ...(this.owners ? { dirOwner: { uid: 0, gid: 0, mode: 0o700 } } : {}),
+      releases: this.releaseGates,
     };
   }
 
@@ -5498,6 +5513,7 @@ export class Launcher {
       (path) => this.mountRoot(path),
       {
         locks: webLocks(),
+        releases: this.releaseGates,
         busy: (path) => [...this.openFiles].some((open) => open.holds(path)),
         owner: this.unlinkOwnerOption,
         marks: this.pathMarks,

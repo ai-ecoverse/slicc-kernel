@@ -10,9 +10,12 @@
    as it opens. With Dies, K2's tab may close at any point, losing its descriptor; with Hangs, K2
    may stop answering while its tab stays alive; with Refuses, K2 answers the ask with a refusal.
    With Leaves, the requester's page may close at any point; with Stalls, it may stop while it
-   keeps its lock.
+   keeps its lock. With Boots, K3 is a kernel tab that starts while the request runs, and opens
+   P later (n3). Others is how many of K1, K2 run: with 0, K3 is the only kernel on the root
+   (bios's first boot: no tab to ask); Old and K2's faults need 2.
 
-   The requester (requestRelease), under its own asker lock:
+   The requester (requestRelease):
+     Take      takes its asker lock, whose name carries P.
      Look      queries the Web Locks: the kernel tabs alive and which of them hold the marker.
                FixOlder: a live tab without the marker refuses at once (NoModificationAllowedError).
      Ask       posts the ask and collects the answers; a tab whose alive lock is gone needs none
@@ -39,6 +42,13 @@
                requester posted before it let go.
      Busy      a caller that waited on a committed block for the lease (w reaches Cap) answers
                EBUSY and the block stays (FixBusy). BusyCapped: no caller waits longer.
+   A kernel tab that starts (RemoteWatch.join, Launcher.joinedRelease):
+     BootLock  takes its tab lock; Look sees it from then on.
+     Scan      queries the held locks (FixJoinOrder: only after BootLock) and, for an asker lock
+               it was not asked for yet, holds the lock's path until that lock is released
+               (FixJoin), with no timer and EBUSY for a caller that waits on it for the lease.
+               FixJoinFirst: the kernel serves no open before the scan. Nothing is marked: it had
+               no descriptor open on the path.
 
    NoForeignWrite: a descriptor of a kernel that speaks the protocol writes only the file it
    opened. NoForeignWriteAll adds the older kernel's. NoStaleWithoutReplace: a descriptor answers
@@ -49,16 +59,20 @@
 
    Code (compared with this model; `npm run models -- --stamp ReleaseRequest` after comparing
    again):
-     src/release.ts requestRelease 167c48d0
+     src/release.ts requestRelease d7984311
      src/release.ts kernelTabs 0e738714
      src/release.ts answered 503c7bf6
-     src/fs/remote.ts RemoteWatch.releaseAsked ddb39703
+     src/fs/remote.ts RemoteWatch.releaseAsked 245a58a3
      src/fs/remote.ts RemoteWatch.releaseHeard 8465a887
      src/fs/remote.ts RemoteWatch.releaseEnded 6e5b2103
-     src/launcher.ts Launcher.releasing 8897bab4
+     src/launcher.ts Launcher.releasing 95f6c637
      src/fs/release-gate.ts ReleaseGate.pass 631829e6
-     src/fs/unlinked.ts UnlinkedKeeper.hold 3c3fa3f9
-     src/fs/unlinked.ts UnlinkedKeeper.released 72fe5786
+     src/fs/release-gate.ts ReleaseGates.hold 3c3fa3f9
+     src/fs/release-gate.ts ReleaseGates.released 0c8005b4
+     src/fs/remote.ts RemoteWatch.joinAskers 3aa8baa7
+     src/fs/remote.ts RemoteWatch.joinReleases 44406988
+     src/launcher.ts Launcher.joinedRelease 3b7bed5a
+     src/launcher.ts Launcher.peerOptions fc96ddbf
      src/mount/mount-fs.ts HeldPaths.replace 5159dbbd
      src/kernel/vfs-file.ts VfsNodes.revoke f40b4f08
      src/kernel/vfs-file.ts description cb471381
@@ -67,21 +81,26 @@
 *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Old, Dies, Hangs, Refuses, Leaves, Stalls,
-          FixOlder, FixTimeout, FixDrain, FixBlock, FixGate, FixCommitMark, FixCommitAck,
+CONSTANTS Old, Dies, Hangs, Refuses, Leaves, Stalls, Boots, Others,
+          FixJoin, FixJoinFirst, FixJoinOrder, FixOlder, FixTimeout, FixDrain, FixBlock, FixGate, FixCommitMark, FixCommitAck,
           FixLease, FixSettle, FixBusy
 
 None == "none"
-Kernels == IF Old THEN {"K0", "K1", "K2"} ELSE {"K1", "K2"}
-Speakers == {"K1", "K2"}
-Descs == {"d0", "d1", "d2", "n1"}
-Kernel(d) == CASE d = "d0" -> "K0" [] d \in {"d1", "n1"} -> "K1" [] OTHER -> "K2"
+Booting == IF Boots THEN {"K3"} ELSE {}
+Running == CASE Others = 0 -> {} [] Others = 1 -> {"K1"} [] OTHER -> {"K1", "K2"} \cup
+                                                                (IF Old THEN {"K0"} ELSE {})
+Kernels == Running \cup Booting
+Speakers == (Kernels \ {"K0"})
+Descs == {"d0", "d1", "d2", "n1", "n3"}
+Kernel(d) ==
+  CASE d = "d0" -> "K0" [] d \in {"d1", "n1"} -> "K1" [] d = "n3" -> "K3" [] OTHER -> "K2"
 Initial == {"d1", "d2"} \cup (IF Old THEN {"d0"} ELSE {})
+Later == {"n1", "n3"}
 Writes == 2
 Cap == 2
 
-VARIABLES at, D, w, alive, hung, rq, waited, ans, cans, tab, gate, ev
-vars == <<at, D, w, alive, hung, rq, waited, ans, cans, tab, gate, ev>>
+VARIABLES at, D, w, alive, hung, rq, waited, ans, cans, tab, gate, boot, ev
+vars == <<at, D, w, alive, hung, rq, waited, ans, cans, tab, gate, boot, ev>>
 
 Desc0 == [st |-> "closed", own |-> None, n |-> 0, stale |-> FALSE]
 Open0(o) == [st |-> "open", own |-> o, n |-> 0, stale |-> FALSE]
@@ -100,37 +119,45 @@ Init ==
   /\ cans = [k \in Speakers |-> None]
   /\ tab = [k \in Speakers |-> "idle"]
   /\ gate = [k \in Speakers |-> FALSE]
+  /\ boot = [lock |-> FALSE, scanned |-> FALSE, joined |-> FALSE]
   /\ ev = {}
 
 Live(d) == Kernel(d) \in alive
+Tabs == alive \ (IF boot.lock THEN {} ELSE {"K3"})
+AskerHeld == rq.st \in {"locked", "asking", "committing", "written", "stalled"}
 IsOpen(d) == D[d].st \in {"open", "writing"}
 Acts(k) == k \in alive /\ ~(hung /\ k = "K2")
 Active == rq.st \in {"asking", "committing"}
 Pending(k) == IF rq.st = "asking" THEN ans[k] = None ELSE FixCommitAck /\ cans[k] = None
 
-Look ==
+Take ==
   /\ rq.st = "idle"
-  /\ IF FixOlder /\ (alive \ Speakers) # {}
+  /\ rq' = [rq EXCEPT !.st = "locked"]
+  /\ UNCHANGED <<boot, at, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
+
+Look ==
+  /\ rq.st = "locked"
+  /\ IF FixOlder /\ (Tabs \ Speakers) # {}
      THEN rq' = [rq EXCEPT !.st = "refused", !.why = "older"]
-     ELSE rq' = [rq EXCEPT !.st = "asking", !.asked = alive \cap Speakers,
-                           !.waits = alive \cap Speakers]
-  /\ UNCHANGED <<at, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
+     ELSE rq' = [rq EXCEPT !.st = "asking", !.asked = Tabs \cap Speakers,
+                           !.waits = Tabs \cap Speakers]
+  /\ UNCHANGED <<boot, at, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
 
 DropDead ==
   /\ Active
-  /\ \E k \in rq.waits : k \notin alive /\ rq' = [rq EXCEPT !.waits = @ \ {k}]
-  /\ UNCHANGED <<at, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
+  /\ \E k \in rq.waits : k \notin Tabs /\ rq' = [rq EXCEPT !.waits = @ \ {k}]
+  /\ UNCHANGED <<boot, at, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
 
 Tick ==
   /\ Active
   /\ \E k \in rq.waits : Pending(k)
   /\ waited < (IF FixTimeout THEN Cap ELSE Cap + 1)
   /\ waited' = waited + 1
-  /\ UNCHANGED <<at, D, w, alive, hung, rq, ans, cans, tab, gate, ev>>
+  /\ UNCHANGED <<boot, at, D, w, alive, hung, rq, ans, cans, tab, gate, ev>>
 
 Fail(why) ==
   /\ rq' = [rq EXCEPT !.st = "done", !.abort = TRUE, !.why = why]
-  /\ UNCHANGED <<at, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
+  /\ UNCHANGED <<boot, at, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
 
 Timeout ==
   /\ FixTimeout /\ Active /\ waited = Cap
@@ -151,29 +178,29 @@ Commit ==
   /\ rq.st = "asking"
   /\ \A k \in rq.waits : ans[k] = "ok"
   /\ rq' = [rq EXCEPT !.st = "committing", !.commit = TRUE]
-  /\ UNCHANGED <<at, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
+  /\ UNCHANGED <<boot, at, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
 
 Write ==
   /\ rq.st = "committing"
   /\ FixCommitAck => \A k \in rq.waits : cans[k] = "ok"
   /\ at' = "N"
   /\ rq' = [rq EXCEPT !.st = "written"]
-  /\ UNCHANGED <<D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
+  /\ UNCHANGED <<boot, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
 
 Finish ==
   /\ rq.st = "written"
   /\ rq' = [rq EXCEPT !.st = "done", !.done = TRUE]
-  /\ UNCHANGED <<at, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
+  /\ UNCHANGED <<boot, at, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
 
 Leave ==
-  /\ Leaves /\ rq.st \in {"asking", "committing", "written"}
+  /\ Leaves /\ rq.st \in {"locked", "asking", "committing", "written"}
   /\ rq' = [rq EXCEPT !.st = "gone"]
-  /\ UNCHANGED <<at, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
+  /\ UNCHANGED <<boot, at, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
 
 Stall ==
-  /\ Stalls /\ rq.st \in {"asking", "committing", "written"}
+  /\ Stalls /\ rq.st \in {"locked", "asking", "committing", "written"}
   /\ rq' = [rq EXCEPT !.st = "stalled"]
-  /\ UNCHANGED <<at, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
+  /\ UNCHANGED <<boot, at, D, w, alive, hung, waited, ans, cans, tab, gate, ev>>
 
 Marked(k) == [d \in Descs |-> IF Kernel(d) = k /\ IsOpen(d) THEN [D[d] EXCEPT !.stale = TRUE]
                               ELSE D[d]]
@@ -184,13 +211,13 @@ Block(k) ==
   /\ Acts(k) /\ k \in rq.asked /\ tab[k] = "idle" /\ ~(Refuses /\ k = "K2")
   /\ tab' = [tab EXCEPT ![k] = "blocking"]
   /\ gate' = [gate EXCEPT ![k] = TRUE]
-  /\ UNCHANGED <<at, D, w, alive, hung, rq, waited, ans, cans, ev>>
+  /\ UNCHANGED <<boot, at, D, w, alive, hung, rq, waited, ans, cans, ev>>
 
 Refuse(k) ==
   /\ Refuses /\ k = "K2" /\ Acts(k) /\ k \in rq.asked /\ tab[k] = "idle"
   /\ ans' = [ans EXCEPT ![k] = "refused"]
   /\ tab' = [tab EXCEPT ![k] = "ended"]
-  /\ UNCHANGED <<at, D, w, alive, hung, rq, waited, cans, gate, ev>>
+  /\ UNCHANGED <<boot, at, D, w, alive, hung, rq, waited, cans, gate, ev>>
 
 Answer(k) ==
   /\ Acts(k) /\ tab[k] = "blocking"
@@ -198,15 +225,16 @@ Answer(k) ==
   /\ ans' = [ans EXCEPT ![k] = "ok"]
   /\ tab' = [tab EXCEPT ![k] = "acked"]
   /\ D' = IF FixCommitMark THEN D ELSE Marked(k)
-  /\ UNCHANGED <<at, w, alive, hung, rq, waited, cans, gate, ev>>
+  /\ UNCHANGED <<boot, at, w, alive, hung, rq, waited, cans, gate, ev>>
 
 Lease(k) ==
+  /\ ~(k = "K3" /\ boot.joined)
   /\ Acts(k)
   /\ tab[k] \in {"blocking", "acked"} \/ (~FixLease /\ tab[k] = "committed")
   /\ tab' = [tab EXCEPT ![k] = "expired"]
   /\ gate' = [gate EXCEPT ![k] = FALSE]
   /\ ans' = IF tab[k] = "blocking" THEN [ans EXCEPT ![k] = "expired"] ELSE ans
-  /\ UNCHANGED <<at, D, w, alive, hung, rq, waited, cans, ev>>
+  /\ UNCHANGED <<boot, at, D, w, alive, hung, rq, waited, cans, ev>>
 
 Committed(k) ==
   /\ Acts(k) /\ rq.commit /\ cans[k] = None /\ tab[k] \in {"acked", "expired"}
@@ -215,13 +243,13 @@ Committed(k) ==
           /\ tab' = [tab EXCEPT ![k] = "committed"]
      ELSE /\ cans' = [cans EXCEPT ![k] = "expired"]
           /\ UNCHANGED tab
-  /\ UNCHANGED <<at, D, w, alive, hung, rq, waited, ans, gate, ev>>
+  /\ UNCHANGED <<boot, at, D, w, alive, hung, rq, waited, ans, gate, ev>>
 
 Ended(k, replaced) ==
   /\ tab' = [tab EXCEPT ![k] = "ended"]
   /\ gate' = [gate EXCEPT ![k] = FALSE]
   /\ D' = IF replaced /\ FixCommitMark THEN Marked(k) ELSE D
-  /\ UNCHANGED <<at, w, alive, hung, rq, waited, ans, cans, ev>>
+  /\ UNCHANGED <<boot, at, w, alive, hung, rq, waited, ans, cans, ev>>
 
 Aborted(k) ==
   /\ Acts(k) /\ rq.abort /\ tab[k] \in {"blocking", "acked", "committed"}
@@ -236,18 +264,37 @@ Gone(k) ==
   /\ FixSettle => ~rq.abort /\ ~rq.done
   /\ Ended(k, tab[k] = "committed")
 
-Blocked(d) == Kernel(d) \in Speakers /\ gate[Kernel(d)]
+Joined(d) == Kernel(d) = "K3" /\ boot.joined
+Blocked(d) == Kernel(d) \in Speakers /\ (gate[Kernel(d)] \/ Joined(d))
 Waiting(d) ==
-  /\ Live(d) /\ Blocked(d) /\ tab[Kernel(d)] = "committed"
+  /\ Live(d) /\ Blocked(d) /\ (Joined(d) \/ tab[Kernel(d)] = "committed")
   /\ \/ FixBlock /\ D[d].st = "open" /\ D[d].n < Writes
-     \/ FixGate /\ d = "n1" /\ D[d].st = "closed"
+     \/ FixGate /\ d \in Later /\ D[d].st = "closed"
+
+BootLock ==
+  /\ Boots /\ ~boot.lock
+  /\ boot' = [boot EXCEPT !.lock = TRUE]
+  /\ UNCHANGED <<at, D, w, alive, hung, rq, waited, ans, cans, tab, gate, ev>>
+
+Scan ==
+  /\ Boots /\ ~boot.scanned
+  /\ FixJoinOrder => boot.lock
+  /\ boot' = [boot EXCEPT !.scanned = TRUE,
+                           !.joined = FixJoin /\ AskerHeld /\ tab["K3"] = "idle"]
+  /\ UNCHANGED <<at, D, w, alive, hung, rq, waited, ans, cans, tab, gate, ev>>
+
+JoinEnd ==
+  /\ boot.joined /\ ~AskerHeld
+  /\ boot' = [boot EXCEPT !.joined = FALSE]
+  /\ UNCHANGED <<at, D, w, alive, hung, rq, waited, ans, cans, tab, gate, ev>>
 
 Reopen(d) ==
-  /\ d = "n1" /\ Live(d) /\ D[d].st = "closed"
+  /\ d \in Later /\ Live(d) /\ D[d].st = "closed"
+  /\ d = "n3" => (FixJoinFirst => boot.scanned)
   /\ FixGate => ~Blocked(d)
   /\ D' = [D EXCEPT ![d] = [Open0(at) EXCEPT !.st = "writing"]]
   /\ w' = [w EXCEPT ![d] = 0]
-  /\ UNCHANGED <<at, alive, hung, rq, waited, ans, cans, tab, gate, ev>>
+  /\ UNCHANGED <<boot, at, alive, hung, rq, waited, ans, cans, tab, gate, ev>>
 
 WriteStart(d) ==
   /\ Live(d) /\ D[d].st = "open" /\ D[d].n < Writes
@@ -258,43 +305,43 @@ WriteStart(d) ==
      ELSE /\ D' = [D EXCEPT ![d].st = "writing"]
           /\ UNCHANGED ev
   /\ w' = [w EXCEPT ![d] = 0]
-  /\ UNCHANGED <<at, alive, hung, rq, waited, ans, cans, tab, gate>>
+  /\ UNCHANGED <<boot, at, alive, hung, rq, waited, ans, cans, tab, gate>>
 
 WriteCommit(d) ==
   /\ Live(d) /\ D[d].st = "writing"
   /\ ev' = ev \cup {<<d, "w", at>>}
   /\ D' = [D EXCEPT ![d].st = "open", ![d].n = @ + 1]
-  /\ UNCHANGED <<at, w, alive, hung, rq, waited, ans, cans, tab, gate>>
+  /\ UNCHANGED <<boot, at, w, alive, hung, rq, waited, ans, cans, tab, gate>>
 
 Close(d) ==
   /\ Live(d) /\ D[d].st = "open"
   /\ D' = [D EXCEPT ![d].st = "done"]
   /\ w' = [w EXCEPT ![d] = 0]
-  /\ UNCHANGED <<at, alive, hung, rq, waited, ans, cans, tab, gate, ev>>
+  /\ UNCHANGED <<boot, at, alive, hung, rq, waited, ans, cans, tab, gate, ev>>
 
 Wait(d) ==
   /\ Waiting(d)
   /\ w[d] < (IF FixBusy THEN Cap ELSE Cap + 1)
   /\ w' = [w EXCEPT ![d] = @ + 1]
-  /\ UNCHANGED <<at, D, alive, hung, rq, waited, ans, cans, tab, gate, ev>>
+  /\ UNCHANGED <<boot, at, D, alive, hung, rq, waited, ans, cans, tab, gate, ev>>
 
 Busy(d) ==
   /\ FixBusy /\ Waiting(d) /\ w[d] = Cap
   /\ ev' = ev \cup {<<d, "busy", None>>}
   /\ D' = IF D[d].st = "open" THEN [D EXCEPT ![d].n = @ + 1] ELSE [D EXCEPT ![d].st = "busy"]
   /\ w' = [w EXCEPT ![d] = 0]
-  /\ UNCHANGED <<at, alive, hung, rq, waited, ans, cans, tab, gate>>
+  /\ UNCHANGED <<boot, at, alive, hung, rq, waited, ans, cans, tab, gate>>
 
 Die ==
   /\ Dies /\ "K2" \in alive
   /\ alive' = alive \ {"K2"}
   /\ gate' = [gate EXCEPT !["K2"] = FALSE]
-  /\ UNCHANGED <<at, D, w, hung, rq, waited, ans, cans, tab, ev>>
+  /\ UNCHANGED <<boot, at, D, w, hung, rq, waited, ans, cans, tab, ev>>
 
 Hang ==
   /\ Hangs /\ ~hung /\ "K2" \in alive
   /\ hung' = TRUE
-  /\ UNCHANGED <<at, D, w, alive, rq, waited, ans, cans, tab, gate, ev>>
+  /\ UNCHANGED <<boot, at, D, w, alive, rq, waited, ans, cans, tab, gate, ev>>
 
 Settled ==
   /\ rq.st \in {"refused", "done", "gone", "stalled"}
@@ -303,7 +350,8 @@ Settled ==
 Idle == Settled /\ UNCHANGED vars
 
 Next ==
-  \/ Look \/ DropDead \/ Tick \/ Timeout \/ Refused \/ Expired \/ Commit \/ Write \/ Finish
+  \/ Take \/ Look \/ DropDead \/ Tick \/ Timeout \/ Refused \/ Expired \/ Commit \/ Write
+  \/ Finish \/ BootLock \/ Scan \/ JoinEnd
   \/ Leave \/ Stall \/ Die \/ Hang
   \/ \E k \in Speakers :
        Block(k) \/ Refuse(k) \/ Answer(k) \/ Lease(k) \/ Committed(k) \/ Aborted(k) \/ Done(k)
@@ -330,5 +378,11 @@ NotReachExpired == rq.why # "expired"
 NotReachBusy == ~\E e \in ev : e[2] = "busy"
 NotReachAbortAfterAnswer == ~(rq.why = "refused" /\ ans["K1"] = "ok" /\ tab["K1"] = "ended")
 NotReachGoneBeforeCommit == ~(rq.st = "gone" /\ ~rq.commit /\ ans["K1"] = "ok")
+NotReachJoined == ~boot.joined
+NotReachJoinedBusy == ~(<<"n3", "busy", None>> \in ev /\ boot.joined)
+NotReachJoinedNew == ~(\E e \in ev : e[1] = "n3" /\ e[2] = "w" /\ e[3] = "N" /\ boot.scanned
+                       /\ rq.commit /\ "K3" \notin rq.asked)
+NotReachJoinedAsked == ~(boot.joined /\ tab["K3"] # "idle")
+NotReachAskedFirst == ~(boot.scanned /\ ~boot.joined /\ AskerHeld /\ tab["K3"] # "idle")
 NotReachGoneAfterCommit == ~(rq.st = "gone" /\ cans["K1"] = "ok" /\ tab["K1"] = "ended")
 ====

@@ -47,9 +47,25 @@ export function releaseMarker(name: string, tab: string): string {
   return `${name}#release:${tab}`;
 }
 
-export function askerLock(name: string, id: string): string {
-  return `${name}#asker:${id}`;
+export function askerLock(name: string, id: string, path: string): string {
+  return `${name}#asker:${id}:${encodeURIComponent(path)}`;
 }
+
+export function askerOf(name: string, lock: string): { id: string; path: string } | undefined {
+  const prefix = `${name}#asker:`;
+  if (!lock.startsWith(prefix)) return undefined;
+  const rest = lock.slice(prefix.length);
+  const cut = rest.indexOf(':');
+  if (cut <= 0) return undefined;
+  try {
+    const path = decodeURIComponent(rest.slice(cut + 1));
+    return path.startsWith('/') ? { id: rest.slice(0, cut), path } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export type Joining = (path: string, ended: Promise<void>) => void;
 
 interface WatchMessage {
   hello?: string;
@@ -150,6 +166,9 @@ export class RemoteWatch {
   renamed: ((lock: string) => void) | undefined;
   releasing: Releasing | undefined;
   private readonly releases = new Map<string, Release>();
+  private readonly joinedAsks = new Map<string, { path: string; ended: Promise<void> }>();
+  private joining: Joining | undefined;
+  private readonly askersSeen = Promise.withResolvers<void>();
   private readonly ackers = new Set<string>();
   private told: boolean | undefined;
   private counted = 0;
@@ -180,8 +199,10 @@ export class RemoteWatch {
         resolve();
       }
     });
+    if (!this.locks) this.askersSeen.resolve();
     this.joined = granted
       .then(() => this.join())
+      .finally(() => this.askersSeen.resolve())
       .then(() => {
         this.settled = true;
         this.recount();
@@ -205,6 +226,7 @@ export class RemoteWatch {
     const prefix = `${this.name}:`;
     const mine = this.lockOf(this.tab);
     const held = ((await this.locks.query()).held ?? []).map((lock) => lock.name ?? '');
+    this.joinAskers(held);
     const others = held
       .filter((name) => name.startsWith(prefix) && name !== mine)
       .map((name) => name.slice(prefix.length));
@@ -223,6 +245,25 @@ export class RemoteWatch {
     });
     this.unheard.clear();
     await Promise.all([...this.flushes.values()].map((flush) => flush.promise));
+  }
+
+  private joinAskers(held: readonly string[]): void {
+    for (const lock of held) {
+      const ask = askerOf(this.name, lock);
+      if (!ask || this.joinedAsks.has(ask.id) || this.releases.has(ask.id)) continue;
+      const quiet = () => undefined;
+      const ended = Promise.resolve(this.locks?.request(lock, async () => {})).then(quiet, quiet);
+      this.joinedAsks.set(ask.id, { path: ask.path, ended });
+      void ended.then(() => this.joinedAsks.delete(ask.id));
+      this.joining?.(ask.path, ended);
+    }
+    this.askersSeen.resolve();
+  }
+
+  joinReleases(joining: Joining): Promise<void> {
+    this.joining = joining;
+    for (const { path, ended } of this.joinedAsks.values()) joining(path, ended);
+    return this.askersSeen.promise;
   }
 
   private answered(peer: string): void {
@@ -318,9 +359,11 @@ export class RemoteWatch {
     }
     const release: Release = { state: 'blocking' };
     this.releases.set(ask.id, release);
-    release.timer = setTimeout(() => this.releaseEnded(ask.id, 'expired'), RELEASE_LEASE_MS);
+    const joined = this.joinedAsks.has(ask.id);
+    if (!joined)
+      release.timer = setTimeout(() => this.releaseEnded(ask.id, 'expired'), RELEASE_LEASE_MS);
     try {
-      release.end = await this.releasing(ask.path, ask.reason);
+      release.end = joined ? () => {} : await this.releasing(ask.path, ask.reason);
     } catch {
       this.releaseEnded(ask.id, 'ended');
       answer({ refused: 'busy' });

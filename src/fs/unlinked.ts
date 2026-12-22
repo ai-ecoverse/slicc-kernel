@@ -1,4 +1,4 @@
-import type { ReleaseGate } from './release-gate.ts';
+import { type ReleaseGate, ReleaseGates } from './release-gate.ts';
 import {
   type FsStat,
   fsError,
@@ -342,9 +342,11 @@ export class UnlinkedKeeper {
       dirOwner?: NewOwner;
       marks?: PathMarks;
       peers?: PeerKeeps | undefined;
+      releases?: ReleaseGates;
     } = {}
   ) {
     this.peers = options.peers;
+    this.releases = options.releases ?? new ReleaseGates();
     this.marks = options.marks ?? new PathMarks();
     const { locks, owner } = options;
     this.dirOwner = options.dirOwner;
@@ -476,26 +478,14 @@ export class UnlinkedKeeper {
     };
   }
 
-  private readonly gates = new Map<string, Set<ReleaseGate>>();
+  private readonly releases: ReleaseGates;
 
   hold(path: string, gate: ReleaseGate): void {
-    let held = this.gates.get(path);
-    if (!held) this.gates.set(path, (held = new Set()));
-    const mine = held;
-    mine.add(gate);
-    void gate.ended.then(() => {
-      mine.delete(gate);
-      if (mine.size === 0 && this.gates.get(path) === mine) this.gates.delete(path);
-    });
+    this.releases.hold(path, gate);
   }
 
   released(path: string): Promise<void> | undefined {
-    if (this.gates.size === 0) return undefined;
-    for (let p = path; ; p = parentOf(p)) {
-      for (const gate of this.gates.get(p) ?? [])
-        if (gate.open) return gate.pass(path).then(() => this.released(path));
-      if (p === '/') return undefined;
-    }
+    return this.releases.released(path);
   }
 
   async settled(path: string): Promise<void> {

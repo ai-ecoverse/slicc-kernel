@@ -26,6 +26,7 @@ import { PathMap } from './path-map.ts';
 import { PrivatePaths, PrivateRename } from './private-rename.ts';
 import { holdsProtected, isProtected } from './protect.ts';
 import {
+  type Joining,
   type KeepHandlers,
   type LockManagerLike,
   lockManager,
@@ -766,6 +767,10 @@ export class OpfsFs implements KernelFs {
 
   onRelease(releasing: Releasing): void {
     if (this.remote) this.remote.releasing = releasing;
+  }
+
+  joinReleases(joining: Joining): Promise<void> | undefined {
+    return this.remote?.joinReleases(joining);
   }
 
   writesLanded(path: string): Promise<void> {

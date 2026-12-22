@@ -227,6 +227,7 @@ export interface KernelFs {
   rehold?(from: string, to: string): void;
   onRelease?(releasing: (path: string) => Promise<(replaced: boolean) => void>): void;
   writesLanded?(path: string): Promise<void>;
+  joinReleases?(joining: (path: string, ended: Promise<void>) => void): Promise<void> | undefined;
   peerKeeps?(): PeerKeeps | undefined;
   servePeerKeeps?(
     instance: string,

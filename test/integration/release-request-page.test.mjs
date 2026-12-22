@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { launch } from './chrome.mjs';
 import { booted, ok } from './kernel.mjs';
-import { peerTab, sh } from './rename-tabs.mjs';
+import { kernelIn, peerTab, sh } from './rename-tabs.mjs';
 
 const chrome = await launch();
 after(() => chrome.close());
@@ -206,4 +206,109 @@ test('requestRelease in the page refuses with NoModificationAllowedError while a
     return { got, wrote };
   });
   assert.deepEqual(answer, { got: 'NoModificationAllowedError', wrote: false });
+});
+
+const nap = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function bootedDuring(asker, text, hold) {
+  await asker.evaluate(
+    ({ text }) => {
+      window.step = Promise.withResolvers();
+      window.inWrite = Promise.withResolvers();
+      window.req = import('/dist/index.js').then(({ requestRelease }) =>
+        requestRelease('/os/rrj/k', { reason: 'replace' }, async () => {
+          window.inWrite.resolve();
+          await window.step.promise;
+          const root = await navigator.storage.getDirectory();
+          const dir = await (await root.getDirectoryHandle('os')).getDirectoryHandle('rrj');
+          const w = await (await dir.getFileHandle('k')).createWritable();
+          await w.write(text);
+          await w.close();
+        }).then(
+          () => 'released',
+          (err) => err.name
+        )
+      );
+    },
+    { text }
+  );
+  await asker.evaluate(() => window.inWrite.promise);
+  const late = await asker.tab();
+  await late.goto('/');
+  await late.until(() => typeof window.secondKernel === 'function');
+  await kernelIn(late);
+  const plain = await late.evaluate(() =>
+    window.kernel.run(['bash', '-c', 'printf plain'], { cwd: '/' })
+  );
+  const started = Date.now();
+  await late.evaluate(() => {
+    window.readDone = false;
+    window.reading = window.kernel.run(
+      ['bash', '-c', 'IFS= read -r x < /os/rrj/k; printf "%s" "$x"'],
+      {
+        cwd: '/',
+      }
+    );
+    window.reading.then(() => {
+      window.readDone = true;
+    });
+  });
+  while (Date.now() - started < hold && !(await late.evaluate(() => window.readDone)))
+    await nap(50);
+  const waited = Date.now() - started;
+  const early = await late.evaluate(() => window.readDone);
+  await asker.evaluate(() => window.step.resolve());
+  const answer = await asker.evaluate(() => window.req);
+  const read = await late.evaluate(() => window.reading);
+  return {
+    answer,
+    plain: plain.stdout,
+    early,
+    read: read.stdout === '' && /busy/i.test(read.stderr) ? 'EBUSY' : read.stdout,
+    waitedTheLease: waited >= 1900,
+  };
+}
+
+test('requestRelease from a page while no kernel tab is open on the root: a kernel tab that boots while the page writes finishes booting and runs programs, and a read of the file there waits for the write and sees only the new bytes, or answers EBUSY after the lease (#2676)', {
+  timeout: 300_000,
+}, async (t) => {
+  const { page } = await booted(chrome, t);
+  assert.deepEqual(
+    await sh(page, 'mkdir -p /os/rrj && printf ORIGINAL > /os/rrj/k && echo ready'),
+    ok('ready\n')
+  );
+  const asker = await page.tab();
+  await asker.goto('/');
+  await asker.until(() => typeof window.secondKernel === 'function');
+  await page.close();
+  const tabs = () =>
+    asker.evaluate(async () => {
+      const held = (await navigator.locks.query()).held ?? [];
+      const prefix = 'slicc-kernel-dirs:slicc-kernel:watch:';
+      return held.filter((lock) => lock.name.startsWith(prefix)).length;
+    });
+  for (let i = 0; i < 100 && (await tabs()) > 0; i++) await nap(50);
+  assert.equal(await tabs(), 0);
+  const waits = await bootedDuring(asker, 'RESTORED', 300);
+  const busy = await bootedDuring(asker, 'SECOND', 6000);
+  assert.deepEqual(
+    { waits, busy, at: await stored(asker, '/os/rrj/k') },
+    {
+      waits: {
+        answer: 'released',
+        plain: 'plain',
+        early: false,
+        read: 'RESTORED',
+        waitedTheLease: false,
+      },
+      busy: {
+        answer: 'released',
+        plain: 'plain',
+        early: true,
+        read: 'EBUSY',
+        waitedTheLease: true,
+      },
+      at: 'SECOND',
+    }
+  );
 });

@@ -616,3 +616,168 @@ for (const [runtime, options] of RUNTIMES)
       { during: [0, 'thread=refused', ''], after: [0, 'thread=started', ''] }
     );
   });
+
+const ASYNC_READER = `export default async function main(ctx) {
+  const [, path, out] = ctx.argv;
+  let got;
+  try {
+    const f = await ctx.open(path, { read: true });
+    got = new TextDecoder().decode(await f.read(0, 64));
+    await f.close();
+  } catch (err) {
+    got = String(err?.code ?? err);
+  }
+  await ctx.fs.writeFile(out, got);
+}
+`;
+
+const SYNC_READER = `export default async function main(ctx) {
+  const [, path, out] = ctx.argv;
+  const s = ctx.sync;
+  let got;
+  try {
+    const f = s.open(path, { read: true });
+    got = new TextDecoder().decode(f.read(0, 64));
+    f.close();
+  } catch (err) {
+    got = String(err?.code ?? err);
+  }
+  s.fs.writeFile(out, got);
+}
+`;
+
+const READERS = {
+  js: (path, out) => ['reader', path, out],
+  jssync: (path, out) => ['syncreader', path, out],
+  bash: (path, out) => ['bash', '-c', `IFS= read -r x < ${path}; printf "%s" "$x" > ${out}`],
+  python: (path, out) => [
+    'python3',
+    '-c',
+    [
+      'import os',
+      'try:',
+      `    fd = os.open('${path}', os.O_RDONLY)`,
+      '    got = os.read(fd, 64).decode()',
+      '    os.close(fd)',
+      'except OSError as e:',
+      "    got = 'errno%d' % e.errno",
+      `open('${out}', 'w').write(got)`,
+    ].join('\n'),
+  ],
+};
+
+const READ_BUSY = { js: 'EBUSY', jssync: 'EBUSY', python: 'errno10' };
+
+async function prepared(t, python) {
+  setTestRootChannel(`slicc-kernel-dirs:prep-${process.pid}-${rooms++}`);
+  const root = memoryRoot();
+  const prep = await createNodeKernel({ root });
+  setTestRootChannel(undefined);
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(prep, name);
+  if (python) await install(prep, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  for (const [name, source] of [
+    ['reader', ASYNC_READER],
+    ['syncreader', SYNC_READER],
+  ]) {
+    await prep.writeFile(
+      `/node_modules/${name}/package.json`,
+      JSON.stringify({ name, slicc: { commands: { [name]: { abi: 'js', module: 'main.mjs' } } } })
+    );
+    await prep.writeFile(`/node_modules/${name}/main.mjs`, source);
+  }
+  await prep.writeFile('/node_modules/pkg/data', 'OLDPKG');
+  prep.terminate();
+  const metadata = `release-join-${process.pid}-${rooms++}`;
+  const kernels = [];
+  t.after(() => {
+    for (const kernel of kernels) kernel.terminate();
+  });
+  const boot = async (options = {}) => {
+    setTestRootChannel(`slicc-kernel-dirs:${metadata}`);
+    const kernel = await createNodeKernel({ root, ...options });
+    setTestRootChannel(undefined);
+    kernels.push(kernel);
+    return kernel;
+  };
+  return { root, metadata, boot };
+}
+
+async function readOnBoot(room, options, reader, dir, text, hold) {
+  const seen = `${dir}/seen-${text}`;
+  let run;
+  const during = await requestRelease(
+    `${dir}/k`,
+    { reason: 'replace', metadata: room.metadata },
+    async () => {
+      const late = await room.boot(options);
+      const plain = await late.run(['bash', '-c', 'printf plain'], { cwd: '/' });
+      const started = Date.now();
+      run = late.run(READERS[reader](`${dir}/k`, seen), { cwd: '/' });
+      await Promise.race([until(room.root, seen), nap(hold)]);
+      const early = await stored(room.root, seen);
+      await put(room.root, `${dir}/k`, text);
+      return { plain: plain.stdout, early, waited: Date.now() - started };
+    }
+  );
+  const r = await run;
+  const got = await stored(room.root, seen);
+  const busy = READ_BUSY[reader] ?? '';
+  return {
+    plain: during.plain,
+    early: during.early === 'absent' ? 'absent' : 'read',
+    seen: got === busy && (busy !== '' || /busy/i.test(r.stderr)) ? 'EBUSY' : got,
+    waitedTheLease: during.waited >= 1900,
+  };
+}
+
+for (const lone of [false, true])
+  for (const [runtime, options] of RUNTIMES)
+    for (const reader of Object.keys(READERS)) {
+      if (runtime === 'JSPI' && reader.startsWith('js')) continue;
+      const others = lone ? 'no kernel tab is open on the root' : 'another kernel tab is open';
+      test(`${runtime}: a kernel that boots while requestRelease writes, when ${others}, boots and runs programs, and ${reader} opening the released file there waits for the request and reads only the new bytes, or answers EBUSY after the lease (#2676)`, {
+        ...TIMEOUT,
+        skip: runtime === 'JSPI' && !JSPI && 'this Node has no WebAssembly.Suspending (JSPI)',
+      }, async (t) => {
+        const room = await prepared(t, reader === 'python');
+        const dir = '/w';
+        await put(room.root, `${dir}/k`, 'ORIGINAL');
+        if (!lone) await room.boot(options);
+        const waits = await readOnBoot(room, options, reader, dir, 'RESTORED', 300);
+        const busy = await readOnBoot(room, options, reader, dir, 'SECOND', 6000);
+        assert.deepEqual(
+          { waits, busy, at: await stored(room.root, `${dir}/k`) },
+          {
+            waits: { plain: 'plain', early: 'absent', seen: 'RESTORED', waitedTheLease: false },
+            busy: { plain: 'plain', early: 'read', seen: 'EBUSY', waitedTheLease: true },
+            at: 'SECOND',
+          }
+        );
+      });
+    }
+
+for (const lone of [false, true])
+  test(
+    `a kernel that boots while requestRelease replaces a tree under /node_modules, when ${lone ? 'no kernel tab is open on the root' : 'another kernel tab is open'}, finishes booting, and a program reading the tree there waits for the request and sees only the new bytes (#2676)`,
+    TIMEOUT,
+    async (t) => {
+      const room = await prepared(t, false);
+      if (!lone) await room.boot();
+      let run;
+      const early = await requestRelease(
+        '/node_modules',
+        { reason: 'replace', metadata: room.metadata },
+        async () => {
+          const late = await room.boot();
+          run = late.run(['bash', '-c', 'cat /node_modules/pkg/data'], { cwd: '/' });
+          await nap(300);
+          const dir = await dirOf(room.root, '/node_modules/pkg');
+          await dir.removeEntry('data');
+          await put(room.root, '/node_modules/pkg/data', 'NEWPKG');
+          return 'booted';
+        }
+      );
+      const r = await run;
+      assert.deepEqual([early, r.status, r.stdout], ['booted', 0, 'NEWPKG']);
+    }
+  );
