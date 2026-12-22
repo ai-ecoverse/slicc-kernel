@@ -232,7 +232,7 @@ It only takes effect while every kernel tab on the root was started with `holdFi
 
 ### Mounts
 
-`kernel.mount({ type, source, target, options })` mounts a file system on an existing directory, for every process. `kernel.umount(target)` and `kernel.mounts()` do what you'd expect, and programs can also call `mount(2)` themselves unless `processMounts: false`.
+`kernel.mount({ type, source, target, options })` mounts a file system on an existing directory, for every process. `kernel.umount(target)` and `kernel.mounts()` do what you'd expect, and programs can also call `mount(2)` themselves unless `processMounts: false`. `processMounts` can also be a function that decides each such mount and unmount: it gets the request and, as `caller`, the process that asked (pid, user, groups and tags), which a program can't forge.
 
 | type | what it is |
 | --- | --- |
