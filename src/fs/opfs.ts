@@ -2186,17 +2186,17 @@ export class OpfsFs implements KernelFs {
     options?: PwriteOptions
   ): Promise<void> {
     const bound = await this.boundWrite(options, path, async (handle, target) => {
-      await this.endingAt(target, () => this.writeAt(handle, target, path, offset, bytes));
+      await this.placed(target, handle, () => this.writeAt(handle, target, path, offset, bytes));
     });
     if (bound !== UNBOUND) return;
     const at = normalizePath(path);
     const movedAway = this.renamesInFlight() ? await this.writeWaits(at) : false;
     const ended = this.writeStarted(at);
-    const write = async (put: OpfsFs['endingAt']) => {
+    const write = async () => {
       const [kept, target, existed] = await this.keptFor(path);
       if (kept) {
         try {
-          await put(target, () => this.writeAt(kept, target, path, offset, bytes));
+          await this.placed(target, kept, () => this.writeAt(kept, target, path, offset, bytes));
           return;
         } catch (err) {
           if ((err as { code?: string }).code !== 'ENOENT') throw err;
@@ -2207,12 +2207,10 @@ export class OpfsFs implements KernelFs {
         path,
         !existed && !movedAway && options?.create !== false
       );
-      await put(target, () => this.writeAt(handle, target, path, offset, bytes));
+      await this.placed(target, handle, () => this.writeAt(handle, target, path, offset, bytes));
     };
     try {
-      await (this.remote?.peerHeld(at).length
-        ? this.ending(path, () => write((_, op) => op()))
-        : write((target, op) => this.endingAt(target, op)));
+      await write();
     } finally {
       ended();
     }
@@ -2379,6 +2377,15 @@ export class OpfsFs implements KernelFs {
   private async ending<T>(path: string, op: () => Promise<T>): Promise<T> {
     if (!this.locks || !this.remote || !this.shared()) return op();
     return this.endingAt((await this.locate(path, true)).path, op);
+  }
+
+  private placed(
+    target: string,
+    handle: FileSystemFileHandle,
+    op: () => Promise<void>
+  ): Promise<void> {
+    const alone = 'createSyncAccessHandle' in handle && !this.remote?.peerHeld(target).length;
+    return alone ? op() : this.endingAt(target, op);
   }
 
   private async endingAt<T>(physical: string, op: () => Promise<T>): Promise<T> {

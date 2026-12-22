@@ -426,6 +426,7 @@ for (const [kernel, writer] of [
   for (const [name, write] of [
     ['a whole-file write', (fs) => fs.writeFile('/f', RECORD)],
     ['a copy over the file', (fs) => fs.copyFile('/record', '/f', {})],
+    ['a write at an offset', (fs) => fs.pwrite('/f', 0, new TextEncoder().encode(RECORD))],
   ])
     test(
       `without access handles, ${name} by ${kernel} waits until a grow has replaced the file, so the grow doesn't put back the file it started from`,

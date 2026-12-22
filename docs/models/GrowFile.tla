@@ -16,13 +16,18 @@
               Without FixCompare it goes by the size See read. Without FixWrite it sets the size.
               Another tab's handle can write between the two calls (Compare, Extend), since the
               step is only synchronous inside one worker.
-   WLock      W takes the same lock before it writes (OpfsFs.endingAt in pwrite, ending in append
-              and truncate), whenever another tab is there. FixWriterLock; before, it took it only
-              once it had heard that a peer holds the file (Heard).
+   WLock      W takes the same lock before it writes (OpfsFs.placed in pwrite) if its kernel has
+              heard that another tab holds the file (Heard). G's tab holds it, since G has it open,
+              and the open of a file that was there waits for the other tabs to hear. Without
+              access handles W takes the lock whenever another tab is there (FixStreamLock).
+              append and truncate always do (ending).
    Write      W's bytes land.
 
    NoShrink: the file never gets shorter than it was. Kept: once W has written, its record stays.
    Grown: once G has grown the file, it has at least Want cells, until a whole-file write.
+
+   A writer whose kernel hasn't heard yet takes no lock (Unheard). The file still never gets
+   shorter, but Kept breaks: G's zero can land on the record (BrokenUnheard). That is a limit.
 
    Streams: a root without access handles (Node's memory root, or a page's main thread). There
    each writer opens a writable stream, which starts from a copy of the file, and closing it puts
@@ -45,13 +50,14 @@
      src/fs/opfs.ts OpfsFs.streamed f6265265
      src/fs/opfs.ts OpfsFs.ending 43a3403a
      src/fs/opfs.ts OpfsFs.endingAt 34943189
-     src/fs/opfs.ts OpfsFs.pwrite 01d76965
+     src/fs/opfs.ts OpfsFs.placed 71691490
+     src/fs/opfs.ts OpfsFs.pwrite 34d7bd66
      src/fs/opfs.ts OpfsFs.truncate c1ce85e7
      src/fs/opfs.ts OpfsFs.truncateAt fed644f9
 *)
 EXTENDS Naturals, Sequences
 
-CONSTANTS Want, FixLock, FixCompare, FixWrite, FixWriterLock, Heard, Streams
+CONSTANTS Want, FixLock, FixCompare, FixWrite, FixStreamLock, Heard, Streams
 
 Zero == "zero"
 Old == "old"
@@ -119,7 +125,7 @@ Free ==
   /\ g' = "done"
   /\ UNCHANGED <<at, whole, copy, wcopy, file, saw, w, longest>>
 
-Locks == FixWriterLock \/ Heard
+Locks == Heard \/ (Streams /\ FixStreamLock)
 
 WLock ==
   /\ w = "start"
