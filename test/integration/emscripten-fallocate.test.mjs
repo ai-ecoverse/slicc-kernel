@@ -86,7 +86,7 @@ const ERRORS = [
   ['fallocfd 7 0 0 7<>f', 'Invalid argument'],
   ['fallocfd 7 1 9223372036854775807 7<>f', 'File too large'],
   ['fallocfd 7 0 3 7<>/dev/null', 'No such device'],
-  ['{ fallocfd 7 0 3 7>&1 >&2 | cat; } 2>&1', 'Illegal seek'],
+  ['{ fallocfd 7 0 3 7>&1 >&2 | cat; } 2>&1', 'Invalid seek'],
 ];
 
 async function booted(t, options, ...packages) {
