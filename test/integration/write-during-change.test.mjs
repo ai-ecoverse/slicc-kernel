@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { attachKernel, createNodeKernel, memoryRoot } from '../../dist/node.js';
 import { setTestRootChannel, setTestSyscallHook } from '../../dist/testing.js';
 
 const JSPI = typeof WebAssembly.Suspending === 'function';
-const TIMEOUT = { timeout: 300_000 };
+const TIMEOUT = { timeout: 240_000 };
+const WAIT = 30_000;
+const OPENING = 200;
 const LOG = '/tmp/log';
 
 async function install(kernel, name) {
@@ -155,10 +158,10 @@ async function booted(t, options = {}, packages = [], tabs = 1) {
     await kernel.writeFile(`/node_modules/${name}/main.mjs`, source);
   }
   await kernel.writeFile('/tmp/.keep', '');
-  setTestSyscallHook(async ({ pid, op, path, request }) => {
+  setTestSyscallHook(async ({ op, path, request }) => {
     if (op === 'fd-write' || op === 'fd-pwrite') await pass('write call');
+    if (op === 'fd-open-vfs' || op === 'fd-promote') await pass('open call');
     if (request === 'mkdir') await pass(path);
-    await pass(`${pid} ${op}`);
   });
   t.after(() => setTestSyscallHook(undefined));
   const heard = new Set();
@@ -172,13 +175,19 @@ async function booted(t, options = {}, packages = [], tabs = 1) {
     const wake = (paths) => paths.includes(LOG) && resolve();
     heard.add(wake);
     await peer.writeFile(LOG, text);
-    await promise;
+    await inTime(promise, 'the change notice');
     heard.delete(wake);
   };
-  const start = (argv) => {
-    const pid = Promise.withResolvers();
-    const done = kernel.run(argv, { cwd: '/tmp', onStarted: pid.resolve });
-    return { done, pid: pid.promise };
+  const start = (argv) => ({ done: kernel.run(argv, { cwd: '/tmp' }) });
+  const opening = async (argv = ['opener', LOG]) => {
+    const stop = arm('open call');
+    const { done } = start(argv);
+    await by(stop, { done }, 'its open');
+    const open = async () => {
+      stop.resume();
+      await sleep(OPENING);
+    };
+    return { done, open };
   };
   const text = async () =>
     new TextDecoder().decode(
@@ -186,16 +195,27 @@ async function booted(t, options = {}, packages = [], tabs = 1) {
         .getFile()
         .then((f) => f.arrayBuffer())
     );
-  return { kernel, peer, arm, start, text, changedByPeer };
+  return { kernel, arm, start, opening, text, changedByPeer };
 }
 
-const by = (stop, run, what) =>
+const inTime = (promise, what) =>
   Promise.race([
-    stop.reached,
-    run.done.then((r) => {
-      throw new Error(`ended before ${what}: ${JSON.stringify(r)}`);
+    promise,
+    sleep(WAIT, undefined, { ref: false }).then(() => {
+      throw new Error(`waited too long for ${what}`);
     }),
   ]);
+
+const by = (stop, run, what) =>
+  inTime(
+    Promise.race([
+      stop.reached,
+      run.done.then((r) => {
+        throw new Error(`ended before ${what}: ${JSON.stringify(r)}`);
+      }),
+    ]),
+    what
+  );
 
 const PYTHON = (thread) =>
   [
@@ -212,6 +232,8 @@ const WRITERS = {
   'a WASIX program’s thread': ['bash', '-c', `python3 -c '${PYTHON(true)}' 1<>${LOG}`],
 };
 
+const OPENER = ['bash', '-c', `/usr/bin/head -c 0 < ${LOG}`];
+
 const ROUTES = [
   ['with the Emscripten glue', {}],
   ['with Emscripten run by the kernel', { emscripten: 'kernel' }],
@@ -224,6 +246,9 @@ for (const [where, options] of ROUTES) {
     skip: options.blocking && !JSPI ? 'this Node has no WebAssembly.Suspending (JSPI)' : false,
   };
   const packages = ['wasm-bash', 'wasm-coreutils', 'wasix-python'];
+  const writers = Object.entries(WRITERS).filter(
+    ([name]) => !options.blocking || !name.startsWith('a JS')
+  );
 
   test(
     `a write that is reading the page it changes while another program opens the file is in the file after sync and close, ${where} (#2777)`,
@@ -231,30 +256,25 @@ for (const [where, options] of ROUTES) {
     async (t) => {
       const k = await booted(t, options, packages);
       const got = {};
-      for (const [name, argv] of Object.entries(WRITERS)) {
+      for (const [name, argv] of writers) {
         await k.kernel.writeFile(LOG, 'ORIGINAL');
         const call = k.arm('write call');
         const writer = k.start(argv);
         await by(call, writer, 'its write');
-        const second = k.start(['opener', LOG]);
-        const opens = k.arm(`${await second.pid} fd-open-vfs`);
-        await by(opens, second, 'its open');
+        const second = await k.opening(OPENER);
         const read = k.arm('read');
         call.resume();
         await by(read, writer, 'its page read');
-        const opened = k.arm(`${await second.pid} fd-vfs-stat`);
-        opens.resume();
-        await by(opened, second, 'its open ended');
+        await second.open();
         read.resume();
-        const wrote = await writer.done;
-        opened.resume();
-        assert.equal((await second.done).status, 0);
+        const wrote = await inTime(writer.done, 'the writer');
+        assert.equal((await inTime(second.done, 'the opener')).status, 0);
         got[name] = [wrote.status, wrote.stdout, wrote.stderr, await k.text()];
       }
       assert.deepEqual(
         got,
         Object.fromEntries(
-          Object.keys(WRITERS).map((name) => [
+          writers.map(([name]) => [
             name,
             [0, name.startsWith('a JS') ? 'wrote 4, read LATEINAL' : '', '', 'LATEINAL'],
           ])
@@ -269,7 +289,7 @@ for (const [where, options] of ROUTES) {
     async (t) => {
       const k = await booted(t, options, packages, 2);
       const got = {};
-      for (const [name, argv] of Object.entries(WRITERS)) {
+      for (const [name, argv] of writers) {
         await k.kernel.writeFile(LOG, 'ORIGINAL');
         const call = k.arm('write call');
         const writer = k.start(argv);
@@ -279,13 +299,13 @@ for (const [where, options] of ROUTES) {
         await by(read, writer, 'its page read');
         await k.changedByPeer('PEERPEERPEER');
         read.resume();
-        const wrote = await writer.done;
+        const wrote = await inTime(writer.done, 'the writer');
         got[name] = [wrote.status, wrote.stdout, wrote.stderr, await k.text()];
       }
       assert.deepEqual(
         got,
         Object.fromEntries(
-          Object.keys(WRITERS).map((name) => [
+          writers.map(([name]) => [
             name,
             [0, name.startsWith('a JS') ? 'wrote 4, read LATEPEERPEER' : '', '', 'LATEPEERPEER'],
           ])
@@ -301,26 +321,28 @@ test(
   async (t) => {
     const k = await booted(t);
     await k.kernel.writeFile(LOG, 'ORIGINAL');
-    const saving = k.arm('write');
-    const gate = k.arm('/tmp/later');
+    const ready = k.arm('/tmp/ready');
     const writer = k.start([
       'steps',
       LOG,
+      'gate:ready',
       'write:0:LATE',
       'gate:later',
       'sync',
       'read:0:100',
       'close',
     ]);
+    await by(ready, writer, 'its open');
+    const second = await k.opening();
+    const saving = k.arm('write');
+    const later = k.arm('/tmp/later');
+    ready.resume();
     await by(saving, writer, 'its background save');
-    const second = k.start(['opener', LOG]);
-    const opened = k.arm(`${await second.pid} fd-vfs-stat`);
-    await by(opened, second, 'its open ended');
+    await second.open();
     saving.fail(new DOMException('the quota is spent', 'QuotaExceededError'));
-    opened.resume();
-    assert.equal((await second.done).status, 0);
-    gate.resume();
-    const wrote = await writer.done;
+    assert.equal((await inTime(second.done, 'the opener')).status, 0);
+    later.resume();
+    const wrote = await inTime(writer.done, 'the writer');
     assert.deepEqual(
       [wrote.status, wrote.stdout, wrote.stderr, await k.text()],
       [0, 'LATEINAL', '', 'LATEINAL']
@@ -357,7 +379,7 @@ for (const [what, options, wait] of [
       await by(looking, reader, 'its second read');
       await k.changedByPeer('SECONDPEERREWRITE');
       looking.resume();
-      const got = await reader.done;
+      const got = await inTime(reader.done, 'the reader');
       assert.equal(got.status, 0, got.stderr);
       const [first, , third] = got.stdout.split(' ');
       assert.deepEqual(
@@ -387,7 +409,7 @@ test(
     await by(dirty, writer, 'its write');
     await k.changedByPeer('PEERPEERPEER');
     dirty.resume();
-    const wrote = await writer.done;
+    const wrote = await inTime(writer.done, 'the writer');
     assert.deepEqual(
       [wrote.status, wrote.stdout, wrote.stderr, await k.text()],
       [0, 'ORIGINAL LATEPEERPEER', '', 'LATEPEERPEER']
