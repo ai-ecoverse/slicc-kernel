@@ -249,6 +249,8 @@ project        /mnt/project  hostfs  ro           0 0
 
 Renaming a mount point, or a directory that contains one, fails with `EBUSY`: unmount, rename, then mount again.
 
+On a `hostfs` folder owned by another user, as seven mounts a linked folder for the cone, root can make directories and files below the top level only when the host binds each create to the directory it checked (`checkedMkdir` and `checkedCreate` in its grant). A host without them keeps the stricter rule: every directory above the new entry must be root's or the caller's.
+
 ## Users and permissions
 
 Every process has Linux credentials, and with `users: 'enforce'` (the default) files have owners and modes that the kernel checks for every kind of program. `/etc/passwd` and `/etc/group` are real files with `root`, `nobody` and a few standard groups. Add users from the page:
