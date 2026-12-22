@@ -60,11 +60,23 @@ const SPUN =
 const sender = (src, spun = '') =>
   `rm -f /tmp/ready /tmp/sent; ${py(src)} & until [ -e /tmp/ready ]; do :; done; ${spun}kill -USR1 $!; kill -USR1 $!; touch /tmp/sent; wait $!; echo "status $?"`;
 
-async function booted(t) {
+async function setPythonLoopSignals(kernel, on) {
+  const manifest = JSON.parse(
+    await readFile(new URL('wasix-python/package.json', modules), 'utf8')
+  );
+  manifest.slicc.commands.python3.loopSignals = on;
+  await kernel.writeFile(
+    '/node_modules/@ai-ecoverse/wasix-python/package.json',
+    JSON.stringify(manifest)
+  );
+}
+
+async function booted(t, { loopSignals } = {}) {
   const kernel = await createNodeKernel();
   t.after(() => kernel.terminate());
   for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
   await install(kernel, 'wasix-python', /^lib\/libpython[^/]*\.a$/);
+  if (loopSignals !== undefined) await setPythonLoopSignals(kernel, loopSignals);
   return kernel;
 }
 
@@ -77,10 +89,10 @@ test('two SIGUSR1s sent while the program blocks it are both pending at once; un
   assert.equal(r.stdout, 'runs 1\nstatus 0\n');
 });
 
-test('a second SIGUSR1 sent while the first is still pending at a program spinning without kernel calls coalesces too: one handler run, and the program lives (#1088)', {
+test('a second SIGUSR1 sent while the first is still pending at a program spinning without kernel calls, in a package that does not opt in with loopSignals, coalesces too: one handler run, and the program lives (#1088)', {
   timeout: 180_000,
 }, async (t) => {
-  const kernel = await booted(t);
+  const kernel = await booted(t, { loopSignals: false });
   const r = await kernel.run(['bash', '-c', sender(SPINNING, SPUN)], { cwd: '/' });
   assert.equal(r.stderr, '');
   assert.equal(r.stdout, 'runs 1\nstatus 0\n');
@@ -135,10 +147,10 @@ async function terminal(kernel, script) {
 
 const settle = (ms) => new Promise((r) => setTimeout(r, ms));
 
-test('a repeated ^C ends a WASI program that computes without making kernel calls, as its caught SIGINT can never run there (#1088)', {
+test('a repeated ^C ends a WASI program that computes without making kernel calls, in a package that does not opt in with loopSignals, as its caught SIGINT can never run there (#1088)', {
   timeout: 180_000,
 }, async (t) => {
-  const kernel = await booted(t);
+  const kernel = await booted(t, { loopSignals: false });
   const script = [
     'import os, signal',
     "signal.signal(signal.SIGINT, lambda s, f: os.write(1, b'handled\\n'))",
@@ -158,6 +170,41 @@ test('a repeated ^C ends a WASI program that computes without making kernel call
   }
   assert.notEqual(result, 'running', screen());
   assert.equal(result.s, 130);
+});
+
+test('each ^C runs the SIGINT handler of a WASI program that computes without making kernel calls, in a package that opts in with loopSignals, and none ends it (#2730)', {
+  timeout: 180_000,
+}, async (t) => {
+  const kernel = await booted(t, { loopSignals: true });
+  const script = [
+    'import os, signal',
+    'hits = []',
+    'def h(s, f):',
+    '    hits.append(s)',
+    "    os.write(1, b'handled %d\\n' % len(hits))",
+    'signal.signal(signal.SIGINT, h)',
+    "open('/tmp/ready', 'w').close()",
+    'while len(hits) < 4: pass',
+    "os.write(1, b'done\\n')",
+  ].join('\n');
+  const { term, screen } = await terminal(kernel, script);
+  let status = 'running';
+  term.exited.then((s) => {
+    status = s;
+  });
+  const until = async (seen) => {
+    const deadline = Date.now() + 20_000;
+    while (!seen() && status === 'running' && Date.now() < deadline) await settle(10);
+  };
+  for (const n of [1, 2, 3, 4]) {
+    term.write('\x03');
+    await until(() => screen().includes(`handled ${n}\r\n`));
+  }
+  await until(() => status !== 'running');
+  assert.deepEqual(
+    { status, screen: screen() },
+    { status: 0, screen: `${[1, 2, 3, 4].map((n) => `^Chandled ${n}\r\n`).join('')}done\r\n` }
+  );
 });
 
 test('a SIGINT held while its own handler runs, then sent again, gives one more handler run, not a kill (#1088)', {
