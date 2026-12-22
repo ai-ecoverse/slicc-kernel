@@ -46,6 +46,13 @@ t = os.open('/dev/stdout', os.O_WRONLY | os.O_TRUNC)
 print(os.fstat(f).st_size, os.path.exists('shared'), end='', file=sys.stderr)
 `;
 
+const DROPPED = `import errno, os, sys
+os.setuid(int(sys.argv[1]))
+try: os.open('/dev/stdout', os.O_WRONLY | os.O_TRUNC)
+except OSError as e: print(errno.errorcode[e.errno], end='', file=sys.stderr)
+else: print('opened', end='', file=sys.stderr)
+`;
+
 const wasi = (path) => `(module
   (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
@@ -63,13 +70,16 @@ async function boot(t, options) {
   const kernel = await createNodeKernel({ users: 'enforce', ...options });
   t.after(() => kernel.terminate());
   for (const name of ['wasm-bash', 'wasm-coreutils', 'wasix-python']) await install(kernel, name);
-  await kernel.users.add({ name: 'cone' });
+  const { uid } = await kernel.users.add({ name: 'cone' });
   await kernel.writeFile('/tmp/open.py', PY);
   await kernel.writeFile('/tmp/shared.py', SHARED);
+  await kernel.writeFile('/tmp/dropped.py', DROPPED);
   const wabt = await wabtInit();
   const commands = {};
   for (const [name, path] of [
     ['wasistdout', '/dev/stdout'],
+    ['wasidevfd', '/dev/fd/1'],
+    ['wasiprocfd', '/proc/self/fd/1'],
     ['wasiplain', '/tmp/f'],
   ]) {
     const mod = wabt.parseWat(`${name}.wat`, wasi(path));
@@ -82,17 +92,14 @@ async function boot(t, options) {
     '/node_modules/wasiopen/package.json',
     JSON.stringify({ slicc: { abi: 'wasi', commands } })
   );
-  const after = async (command, redirect, options = {}) => {
+  const after = async (command, redirect) => {
     await kernel.writeFile('/tmp/f', OLD);
     const script = `${command} 1${redirect}/tmp/f`;
-    const { status, stderr } = await kernel.run(['bash', '-c', script], {
-      cwd: '/tmp',
-      ...options,
-    });
+    const { status, stderr } = await kernel.run(['bash', '-c', script], { cwd: '/tmp' });
     const bytes = new TextDecoder().decode(await kernel.readFile('/tmp/f'));
     return { status, stderr, bytes };
   };
-  return { kernel, after };
+  return { kernel, after, uid };
 }
 
 const py = (path, early = '-', where = 'main') => `python3 /tmp/open.py ${path} ${early} ${where}`;
@@ -108,19 +115,25 @@ for (const [name, options] of [
   };
 
   test(
-    `a WASI or WASIX open of /dev/stdout with O_TRUNC empties the file on stdout and starts at its beginning, on ${name} (#2811)`,
+    `a WASI or WASIX open of /dev/stdout, /dev/fd/1 or /proc/self/fd/1 with O_TRUNC empties the file on stdout and starts at its beginning, on ${name} (#2811)`,
     opts,
     async (t) => {
       const { after } = await boot(t, options);
       const got = {};
       const want = {};
       for (const redirect of ['>>', '<>']) {
-        got[`WASI ${redirect}`] = await after('wasistdout', redirect);
-        want[`WASI ${redirect}`] = { status: 0, stderr: '', bytes: 'new\n' };
-        got[`WASIX ${redirect}`] = await after(py('/dev/stdout'), redirect);
+        for (const [command, path] of [
+          ['wasistdout', '/dev/stdout'],
+          ['wasidevfd', '/dev/fd/1'],
+          ['wasiprocfd', '/proc/self/fd/1'],
+        ]) {
+          got[`WASI ${path} ${redirect}`] = await after(command, redirect);
+          want[`WASI ${path} ${redirect}`] = { status: 0, stderr: '', bytes: 'new\n' };
+          got[`WASIX ${path} ${redirect}`] = await after(py(path), redirect);
+          want[`WASIX ${path} ${redirect}`] = { status: 0, stderr: '0 0', bytes: 'new\n' };
+        }
         got[`WASIX thread ${redirect}`] = await after(py('/dev/stdout', '-', 'thread'), redirect);
-        for (const how of ['WASIX', 'WASIX thread'])
-          want[`${how} ${redirect}`] = { status: 0, stderr: '0 0', bytes: 'new\n' };
+        want[`WASIX thread ${redirect}`] = { status: 0, stderr: '0 0', bytes: 'new\n' };
         got[`early output ${redirect}`] = await after(py('/dev/stdout', 'early'), redirect);
       }
       want['early output >>'] = { status: 0, stderr: '0 0', bytes: 'new\nlate\n' };
@@ -157,13 +170,13 @@ for (const [name, options] of [
     `a user who may not write the file on stdout is refused and leaves it alone, on ${name} (#2811)`,
     opts,
     async (t) => {
-      const { after } = await boot(t, options);
-      for (const redirect of ['>>', '<>']) {
-        const got = await after(`sudo -u cone ${py('/dev/stdout')}`, redirect);
-        assert.equal(got.status, 1, got.stderr);
-        assert.match(got.stderr, /PermissionError: .*'\/dev\/stdout'/);
-        assert.equal(got.bytes, OLD);
-      }
+      const { after, uid } = await boot(t, options);
+      for (const redirect of ['>>', '<>'])
+        assert.deepEqual(await after(`python3 /tmp/dropped.py ${uid}`, redirect), {
+          status: 0,
+          stderr: 'EACCES',
+          bytes: OLD,
+        });
     }
   );
 }
