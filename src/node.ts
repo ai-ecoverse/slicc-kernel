@@ -197,7 +197,7 @@ export type {
   SudoStdin,
 } from './sudo.ts';
 export type { NetworkRedirectPolicy } from './transport.ts';
-export { fetchTransport, type NetworkTransport } from './transport.ts';
+export { fetchTransport, type NetworkCaller, type NetworkTransport } from './transport.ts';
 export { memoryRoot };
 
 export interface NodeKernelOptions {

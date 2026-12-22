@@ -196,14 +196,26 @@ function bridgeStat(ctx: EmContext, path: string, follow: boolean, flush = true)
   }
 }
 
-function devTarget(ctx: EmContext, path: string): string | undefined {
-  let real: string;
+function linkTarget(ctx: EmContext, path: string): string | undefined {
   try {
-    real = physicalPath(ctx.host.o.fs, path);
+    const real = physicalPath(ctx.host.o.fs, path);
+    return real === path ? undefined : real;
   } catch {
     return undefined;
   }
-  return real !== path && inDev(real) ? real : undefined;
+}
+
+function devTarget(ctx: EmContext, path: string): string | undefined {
+  const real = linkTarget(ctx, path);
+  return real !== undefined && inDev(real) ? real : undefined;
+}
+
+function openTarget(ctx: EmContext, path: string): string | undefined {
+  const real = linkTarget(ctx, path);
+  if (real === undefined) return undefined;
+  const alias = fdAlias(ctx, real);
+  const open = alias === undefined ? inDev(real) : ctx.host.fds.find(alias) !== undefined;
+  return open ? real : undefined;
 }
 
 function linkStat(target: string): SyncFsBridgeStat {
@@ -485,9 +497,10 @@ function openAt(ctx: EmContext, path: string, flags: number, mode: number): numb
   try {
     return openFile(ctx, path, flags, mode);
   } catch (err) {
-    const real = missing(err) && !(flags & O_NOFOLLOW) ? devTarget(ctx, path) : undefined;
+    const real = missing(err) && !(flags & O_NOFOLLOW) ? openTarget(ctx, path) : undefined;
     if (real === undefined) throw err;
-    return openAt(ctx, real, flags, mode);
+    const held = fdAlias(ctx, real) !== undefined;
+    return openAt(ctx, real, held ? flags & ~O_CREAT : flags, mode);
   }
 }
 

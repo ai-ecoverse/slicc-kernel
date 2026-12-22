@@ -1024,6 +1024,9 @@ function syntheticAttr(mode: number, ino: number, owner?: ProcOwner): object {
 
 interface FdDirNode {
   id?: number;
+  mode?: number;
+  sliccFd?: number;
+  stream_ops?: object;
   node_ops?: {
     lookup?: (parent: FdDirNode, name: string) => FdDirNode;
     readlink?: () => string;
@@ -1061,7 +1064,7 @@ function describeFdDir(Fs: ProcessFs, owner?: () => ProcOwner): void {
               : {}),
         getattr: () => syntheticAttr(LINK_MODE, entry.id ?? 0, owner?.()),
       };
-      return entry;
+      return Object.assign(entry, { mode: CHAR_DEVICE, sliccFd: Number(name), stream_ops: {} });
     },
   };
 }
@@ -1235,6 +1238,7 @@ function fdLink(
   path: string
 ): ProcessStream {
   const node = lookup(path, { follow: false }).node as ProcessStream['node'];
+  if ((node as FdDirNode).sliccFd !== undefined) node.mode = LINK_MODE;
   node.mode ??= LINK_MODE;
   return fs.createStream({
     node,
@@ -1317,7 +1321,13 @@ export function useDevFd(
   };
   Fs.open = (path, flags, mode) => {
     const fd = fdOf(path);
-    if (fd === undefined) return open(path, flags, mode);
+    if (fd === undefined) {
+      const opened = open(path, flags, mode);
+      const linked = (opened.node as FdDirNode | undefined)?.sliccFd;
+      if (linked === undefined) return opened;
+      Fs.closeStream(opened.fd);
+      return Fs.open(`/proc/self/fd/${linked}`, flags, mode);
+    }
     const stream = target(fd);
     if (typeof flags === 'number' && flags & O_PATH) {
       const copy = pathOnly(stream, path, flags, mode);

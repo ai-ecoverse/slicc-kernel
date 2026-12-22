@@ -9,6 +9,7 @@ const PACKAGE = JSON.stringify({
   slicc: { commands: { asker: { abi: 'js', module: 'main.mjs' } } },
 });
 const PROGRAM = `export default async function main(ctx) {
+  await ctx.fetch('https://requests.test/').catch(() => undefined);
   await ctx.websocket('wss://sockets.test/feed').catch(() => undefined);
   await (await ctx.net.connect({ host: '${HOST}', port: 80 })).close();
   await ctx.write(1, String(ctx.pid));
@@ -17,7 +18,7 @@ const PROGRAM = `export default async function main(ctx) {
 const chrome = await launch();
 after(() => chrome.close());
 
-test('the websocket, dial and udp hooks on the page get the calling process through the worker, and a client cannot claim one', async (t) => {
+test('the fetch, websocket, dial and udp hooks on the page get the calling process through the worker, and a client cannot claim one', async (t) => {
   const { page } = await booted(chrome, t);
   const got = await page.evaluate(
     async ({ host, tag, manifest, program }) => {
@@ -52,7 +53,10 @@ test('the websocket, dial and udp hooks on the page get the calling process thro
           maxRequestBody: 1024,
           websocket: true,
         },
-        fetch: () => Promise.reject(new Error('mock')),
+        fetch: (_, owner, stamp, caller) => {
+          calls.push(['fetch', caller, owner, stamp === undefined]);
+          return Promise.reject(new Error('mock'));
+        },
         websocket: (_, owner, caller) => {
           calls.push(['websocket', caller, owner]);
           return Promise.reject(new Error('mock'));
@@ -87,6 +91,7 @@ test('the websocket, dial and udp hooks on the page get the calling process thro
   assert.deepEqual(
     got.processes.map(([hook, { ppid, ...caller }]) => [hook, caller]),
     [
+      ['fetch', got.pid],
       ['websocket', got.pid],
       ['dial', got.pid],
       ['udp', Number(udp)],
@@ -95,6 +100,7 @@ test('the websocket, dial and udp hooks on the page get the calling process thro
       { pid, uid, gid, user: 'worker', groups, users: 'enforce', tag: TAG },
     ])
   );
-  assert.equal(got.processes[0][2], got.pid);
+  assert.deepEqual(got.processes[0].slice(2), [got.pid, true]);
+  assert.equal(got.processes[1][2], got.pid);
   assert.deepEqual(got.claimed, [['websocket', 'undefined', 'undefined']]);
 });

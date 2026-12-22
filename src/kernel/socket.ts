@@ -111,6 +111,7 @@ export interface PeerCred {
   pid: number;
   uid: number;
   gid: number;
+  caller?: SealedCaller;
 }
 export type ConnectorStamp = SealedCaller;
 export interface SocketName {
@@ -754,6 +755,7 @@ export class LoopbackNet {
   private readonly reserved = new Set<number>();
   private readonly facades = new Map<number, string>();
   private proxyStamped: number | undefined;
+  private proxyPort: number | undefined;
   private readonly stamped = new Set<number>();
   private nextEphemeral = EPHEMERAL_FIRST;
   private route: UplinkRoute | undefined;
@@ -831,6 +833,14 @@ export class LoopbackNet {
   }
   stampPeers(port: number): void {
     this.stamped.add(port);
+  }
+  nameConnectors(port: number): void {
+    this.proxyPort = port;
+  }
+  namesConnector(addr: SockAddr): boolean {
+    return (
+      addr.family === 'inet' && addr.port === this.proxyPort && isLoopback(canonicalHost(addr.host))
+    );
   }
   stampProxy(port: number): void {
     this.proxyStamped = port;

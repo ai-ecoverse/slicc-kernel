@@ -110,8 +110,8 @@ export function placeholderFloor(
           },
         }
       : {}),
-    async fetch(request, owner, stamp) {
-      if (!detected(request, known())) return inner.fetch(request, owner, stamp);
+    async fetch(request, owner, stamp, ...caller) {
+      if (!detected(request, known())) return inner.fetch(request, owner, stamp, ...caller);
       if (!fill || !stamp) throw new PlaceholderRefused();
       return fill(request, stamp);
     },
