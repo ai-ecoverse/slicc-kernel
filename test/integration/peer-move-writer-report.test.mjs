@@ -4,7 +4,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel } from '../../dist/node.js';
-import { LATE, WRITER } from './peer-move-writer.mjs';
+import { LATE, lostWrites, WRITER } from './peer-move-writer.mjs';
 
 const base = fileURLToPath(
   new URL('../../node_modules/@ai-ecoverse/wasix-python/', import.meta.url)
@@ -67,15 +67,21 @@ async function python(t) {
   return { kernel, run, text };
 }
 
-test("the moving tabs' writer reports which call failed, its errno and iteration, and a short write, and nothing when every call succeeds (#2534)", {
+test("the moving tabs' writer reports which call failed, its errno and iteration, and a short write, and nothing when every call succeeds, and its file shows each write that did not land (#2534, #2738)", {
   timeout: 300_000,
 }, async (t) => {
   const { run, text } = await python(t);
   const clean = await run(WRITER, '/root/rc', { stop: 6 });
   assert.deepEqual(clean, { status: 0, stdout: '6 {}\n', stderr: '' });
-  assert.equal(await text('/root/rc/f'), 'xld');
+  const lost = async () => lostWrites(await text('/root/rc/f'), 6);
+  assert.equal(await text('/root/rc/f'), 'oldxxxxxx');
+  assert.deepEqual(await lost(), []);
   const pwrite = await run(WRITER, '/root/rc', { pwrite: [2], stop: 6 });
+  assert.deepEqual(await lost(), [2]);
   const fsync = await run(WRITER, '/root/rc', { fsync: [2], short: [4], stop: 6 });
+  assert.deepEqual(await lost(), [4]);
+  await run(WRITER, '/root/rc', { short: [0, 5], stop: 6 });
+  assert.deepEqual(await lost(), [0, 5]);
   assert.equal(pwrite.stdout, '6 {8: 1}\n');
   assert.equal(fsync.stdout, pwrite.stdout);
   assert.deepEqual([pwrite.status, fsync.status], [0, 0]);

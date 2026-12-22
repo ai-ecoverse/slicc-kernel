@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { launch } from './chrome.mjs';
 import { booted, installPackage } from './kernel.mjs';
-import { LATE, WRITER } from './peer-move-writer.mjs';
+import { LATE, lostWrites, WRITER } from './peer-move-writer.mjs';
 import { peerTab, sh } from './rename-tabs.mjs';
 
 const chrome = await launch();
@@ -15,7 +15,9 @@ const settled = (promise) =>
   );
 
 const shown = (value) =>
-  JSON.stringify(value, (_, v) => (v instanceof Error ? `${v.name}: ${v.message}` : v));
+  JSON.stringify(value, (_, v) =>
+    v instanceof Error ? `${v.name}: ${v.message}` : typeof v === 'string' ? v.slice(0, 200) : v
+  );
 
 const backing = (page, dir) =>
   page.evaluate(async (d) => {
@@ -24,8 +26,7 @@ const backing = (page, dir) =>
         let at = await navigator.storage.getDirectory();
         for (const part of d.split('/')) at = await at.getDirectoryHandle(part);
         const file = await (await at.getFileHandle(name)).getFile();
-        const head = new Uint8Array(await file.slice(0, 64).arrayBuffer());
-        return { size: file.size, bytes: String.fromCharCode(...head) };
+        return { size: file.size, text: await file.text() };
       } catch (error) {
         return { error: `${error?.name}: ${error?.message}` };
       }
@@ -54,8 +55,25 @@ async function started(page, script, ready) {
   }
 }
 
+const MOVER = [
+  'cd /root/rc || exit',
+  'n=0 busy=0',
+  'move() {',
+  '  until said=$(mv "$1" "$2" 2>&1); do',
+  '    case $said in',
+  "      *': Resource busy') busy=$((busy + 1)); [ $busy -lt 1000 ] || return 1;;",
+  '      *) echo "$said" >&2; return 1;;',
+  '    esac',
+  '  done',
+  '}',
+  'for i in $(seq 1 60); do move f g && move g f || break; n=$((n + 1)); done',
+  ': > stop || exit',
+  'echo "moved $n busy $busy"',
+  'exit $((n != 60))',
+].join('\n');
+
 for (const holdFiles of [false, true])
-  test(`a program's writes through a descriptor follow another tab's plain moves of its file, 120 of them, with no errors${holdFiles ? ', when both tabs hold the files their programs write (#2738)' : ''} (#1454, #1442)`, {
+  test(`a program's writes through a descriptor follow another tab's plain moves of its file, 120 of them, with no errors and none lost${holdFiles ? ', when both tabs hold the files their programs write and no move finds the file busy' : ', also when Chrome refuses a move as busy and mv has to try again'} (#1454, #1442, #2738)`, {
     timeout: 600_000,
   }, async (t) => {
     const { page } = await booted(chrome, t, holdFiles ? { holdFiles: true } : {});
@@ -67,18 +85,22 @@ for (const holdFiles of [false, true])
       'made\n'
     );
     await started(page, WRITER, 'root/rc/ready');
-    const mover = await sh(
-      other,
-      'cd /root/rc || exit; n=0 s=0; for i in $(seq 1 60); do mv f g && mv g f || { s=$?; break; }; n=$((n + 1)); done; : > stop || exit; echo "moved $n"; exit $((s ? s : n != 60))'
-    );
+    const mover = await sh(other, MOVER);
     const writer = await page.evaluate(() => window.writer);
     const backed = await settled(backing(page, 'root/rc'));
     console.log(`writer: ${writer.stdout.trim()} ${writer.stderr.trim()}`);
     console.log(`mover: ${JSON.stringify(mover)}`);
     console.log(`after: ${shown({ status: writer.status, backing: backed })}`);
-    assert.deepEqual(mover, { status: 0, stdout: 'moved 60\n', stderr: '' });
+    const busy = holdFiles ? 0 : Number(/ busy (\d+)\n$/.exec(mover.stdout)?.[1]);
+    assert.deepEqual(mover, { status: 0, stdout: `moved 60 busy ${busy}\n`, stderr: '' });
     assert.match(writer.stdout, /^\d+ \{\}\n$/, 'the writer saw errors');
     if (backed.error) throw backed.error;
+    const writes = Number.parseInt(writer.stdout, 10);
+    const { f, g } = backed.value;
+    assert.equal(f.error, undefined);
+    assert.deepEqual(lostWrites(f.text, writes), [], 'the file lost writes');
+    assert.equal(f.text, `old${'x'.repeat(writes)}`);
+    assert.match(String(g.error), /^NotFoundError/, 'the file is there under both names');
   });
 
 const steer = (tab, msg) =>
