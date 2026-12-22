@@ -17,7 +17,7 @@ const SYSTEM = 82;
 const ABSENT = 99;
 const { signal } = new AbortController();
 
-async function setup(t) {
+async function setup(t, options = {}) {
   const seen = { approve: [], cdp: [], sealedFetch: [], mounts: [] };
   const fs = new OpfsFs(memoryRoot());
   const l = new Launcher({
@@ -40,6 +40,7 @@ async function setup(t) {
       seen.mounts.push(req);
       return false;
     },
+    ...options,
   });
   t.after(() => l.unmountAll());
   await l.prepare();
@@ -171,6 +172,77 @@ test('a start uses the credentials its caller had when it asked, and is refused 
   await assert.rejects(spawn(ABSENT, fds), { code: 'ESRCH' });
   assert.equal(closed.mock.callCount(), 1);
   assert.equal(started.mock.callCount(), before);
+});
+
+test('mount and umount need a known caller before and after the policy answers, and change nothing without one', async (t) => {
+  const asked = [];
+  const granted = [];
+  let answering = () => undefined;
+  const { l, uid } = await setup(t, {
+    processMounts: async ({ op, pid }) => {
+      asked.push([op, pid]);
+      answering();
+      return true;
+    },
+    hostfs: async (source) => {
+      granted.push(source);
+      throw Object.assign(new Error('mock'), { code: 'EACCES' });
+    },
+  });
+  for (const [path, owner] of [
+    ['/kept', uid],
+    ['/user', uid],
+    ['/root-only', 0],
+  ]) {
+    await l.fs.mkdir(path);
+    await l.fs.chown(path, { uid: owner, gid: owner, follow: true });
+  }
+  const mount = (pid, target, type) =>
+    code(() => l.processMount(pid, { source: 'mock', target, type, flags: 0, data: '' }, signal));
+  const umount = (pid, target) => code(() => l.processUmount(pid, target, 0));
+  const table = () =>
+    l.mounts.listed().map(({ target, type, source }) => ({ target, type, source }));
+  const calls = () => [asked.splice(0), granted.splice(0)];
+
+  assert.equal(await mount(USER, '/kept', 'tmpfs'), 'answered');
+  assert.deepEqual(calls(), [[['mount', USER]], []]);
+  const before = table();
+  assert.ok(before.some(({ target }) => target === '/kept'));
+
+  for (const type of ['tmpfs', 'hostfs']) assert.equal(await mount(ABSENT, '/user', type), 'ESRCH');
+  assert.equal(await umount(ABSENT, '/kept'), 'ESRCH');
+  assert.deepEqual(calls(), [[], []]);
+  assert.deepEqual(table(), before);
+
+  const known = l.creds.get(USER);
+  answering = () => l.creds.delete(USER);
+  for (const type of ['tmpfs', 'hostfs']) {
+    assert.equal(await mount(USER, '/user', type), 'ESRCH');
+    assert.deepEqual(calls(), [[['mount', USER]], []]);
+    l.creds.set(USER, known);
+  }
+  assert.equal(await umount(USER, '/kept'), 'ESRCH');
+  assert.deepEqual(calls(), [[['umount', USER]], []]);
+  assert.deepEqual(table(), before);
+  l.creds.set(USER, known);
+  answering = () => undefined;
+
+  assert.equal(await mount(USER, '/root-only', 'tmpfs'), 'EPERM');
+  assert.equal(await mount(USER, '/user', 'hostfs'), 'answered');
+  assert.deepEqual(granted.splice(0), ['mock']);
+  assert.equal(await umount(USER, '/user'), 'answered');
+  assert.deepEqual(table(), before);
+  assert.equal(await umount(USER, '/kept'), 'answered');
+  assert.equal(await mount(SYSTEM, '/root-only', 'tmpfs'), 'answered');
+  assert.deepEqual(asked.splice(0), [
+    ['mount', USER],
+    ['mount', USER],
+    ['umount', USER],
+    ['umount', USER],
+    ['mount', SYSTEM],
+  ]);
+  const targets = table().map(({ target }) => target);
+  assert.deepEqual([targets.includes('/kept'), targets.includes('/root-only')], [false, true]);
 });
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
