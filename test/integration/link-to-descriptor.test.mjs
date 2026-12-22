@@ -155,6 +155,10 @@ for (const [mode, options] of [
             `${link}; echo old > f; { ${write}; } >> f; cat f`
           );
           want[`${how} ${target} file`] = APPENDS.has(how) ? 'old\nnew\n' : 'new\n';
+          if (how !== 'python w') continue;
+          const direct = write.replace('link', target);
+          want[`${how} ${target} file`] = await output(`echo old > f; { ${direct}; } >> f; cat f`);
+          assert.match(want[`${how} ${target} file`], /^(?:old\n)?new\n$/);
         }
       for (const target of ['/dev/stdin', '/dev/fd/0', '/proc/self/fd/0'])
         for (const [how, read] of Object.entries(READS).filter(runs)) {
