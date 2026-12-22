@@ -4,6 +4,8 @@ import { test } from 'node:test';
 import wabtInit from 'wabt';
 import { createNodeKernel, memoryRoot } from '../../dist/node.js';
 import { setTestRootChannel, setTestSyscallHook } from '../../dist/testing.js';
+import { MemoryMeta } from '../../src/fs/meta.ts';
+import { OpfsFs } from '../../src/fs/opfs.ts';
 import { install } from './cut-guests.mjs';
 
 const TIMEOUT = { timeout: 60_000 };
@@ -133,16 +135,7 @@ for (const [runtime, commands] of Object.entries(RUNTIMES))
         async (t) => {
           const { first, second, stored } = await tabs(t);
           await first.writeFile('/tmp/f', START);
-          const reached = Promise.withResolvers();
-          const resume = Promise.withResolvers();
-          setTestSyscallHook(async (call) => {
-            if (!grows(call)) return;
-            setTestSyscallHook(undefined);
-            reached.resolve();
-            await resume.promise;
-          });
-          t.after(() => setTestSyscallHook(undefined));
-          t.after(() => resume.resolve());
+          const gate = barrier(t, grows);
           const script = [
             descriptor === 'shared' ? 'exec 7<>f' : ':',
             ...(through
@@ -153,10 +146,10 @@ for (const [runtime, commands] of Object.entries(RUNTIMES))
               : [commands[descriptor]]),
           ].join('\n');
           const growing = first.run(['bash', '-c', script], { cwd: '/tmp' });
-          const at = await Promise.race([reached.promise.then(() => 'held'), growing]);
+          const at = await Promise.race([gate.reached, growing]);
           assert.equal(at, 'held', 'the call never reached the resize');
           await writes({ first, second });
-          resume.resolve();
+          gate.resume();
           assert.deepEqual(await growing, { status: 0, stdout: 'ok\n', stderr: '' });
           const left = await stored();
           assert.equal(
@@ -190,3 +183,202 @@ for (const [runtime, commands] of Object.entries(RUNTIMES))
         }
     }
   );
+
+function barrier(t, grows) {
+  const reached = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  setTestSyscallHook(async (call) => {
+    if (!grows(call)) return;
+    setTestSyscallHook(undefined);
+    reached.resolve('held');
+    await resume.promise;
+  });
+  t.after(() => setTestSyscallHook(undefined));
+  t.after(() => resume.resolve());
+  return { reached: reached.promise, resume: resume.resolve };
+}
+
+async function raced(t, kernel, cwd, script) {
+  const gate = barrier(t, DESCRIPTORS.shared.grows);
+  const growing = kernel.run(['bash', '-c', script], { cwd });
+  assert.equal(await Promise.race([gate.reached, growing]), 'held');
+  await WRITERS['the shell through the same descriptor']({ first: kernel });
+  gate.resume();
+  return growing;
+}
+
+const HELD = [
+  `${RUNTIMES['a program in its glue'].shared} & until [ -e /tmp/held ]; do sleep 0.01; done`,
+  `printf ${RECORD} >&7; : > /tmp/wrote; wait`,
+].join('\n');
+
+for (const [name, change, show, want] of [
+  ['renamed', 'mv f g; printf new > f', 'cat g; echo; cat f', [RECORD, 'new']],
+  ['unlinked', 'rm f; printf new > f', 'cat /dev/fd/7; echo; cat f', [RECORD, 'new']],
+])
+  test(
+    `fallocate on a descriptor whose file was ${name} grows that file, keeps what another process wrote past the new end meanwhile, and leaves the file now at the name alone`,
+    TIMEOUT,
+    async (t) => {
+      const { first } = await tabs(t);
+      await first.writeFile('/tmp/f', START);
+      const r = await raced(t, first, '/tmp', `exec 7<>f; ${change}; ${HELD}; ${show}`);
+      assert.deepEqual(r, { status: 0, stdout: ['ok', ...want].join('\n'), stderr: '' });
+    }
+  );
+
+test(
+  'fallocate on /dev/shm keeps what another process wrote past the new end meanwhile, and grows a file with zeros',
+  TIMEOUT,
+  async (t) => {
+    const { first } = await tabs(t);
+    const start = `printf ${START} > f; exec 7<>f`;
+    const r = await raced(t, first, '/dev/shm', `${start}; ${HELD}; cat f`);
+    assert.deepEqual(r, { status: 0, stdout: `ok\n${RECORD}`, stderr: '' });
+    const alone = `${start}; fallocfd 7 0 ${SIZE}; stat -c %s f; tr '\\0' . < f`;
+    assert.deepEqual(await first.run(['bash', '-c', alone], { cwd: '/dev/shm' }), {
+      status: 0,
+      stdout: `ok\n${SIZE}\n${START.padEnd(SIZE, '.')}`,
+      stderr: '',
+    });
+  }
+);
+
+const PLAIN = `
+const errno = (code) => Object.assign(new Error(code), { code });
+export default function () {
+  const files = new Map([['/f', new TextEncoder().encode('${START}')]]);
+  const handles = new Map();
+  let last = 0;
+  const sized = (bytes, size) => {
+    const next = new Uint8Array(size);
+    next.set(bytes.subarray(0, size));
+    return next;
+  };
+  return {
+    capabilities: { attrTtl: 0, ranges: true },
+    handlers: {
+      async getattr(p) {
+        if (p === '/') return { kind: 'directory', size: 0, mtime: 0, mode: 0o40777 };
+        if (!files.has(p)) throw errno('ENOENT');
+        return { kind: 'file', size: files.get(p).length, mtime: 0, mode: 0o100666 };
+      },
+      readdir: async () => [...files.keys()].map((p) => ({ name: p.slice(1), kind: 'file' })),
+      async open(p) {
+        if (!files.has(p)) throw errno('ENOENT');
+        handles.set(++last, p);
+        return last;
+      },
+      read: async (h, at, n) => files.get(handles.get(h)).slice(at, at + n),
+      async write(h, at, bytes) {
+        const p = handles.get(h);
+        const now = files.get(p);
+        const next = sized(now, Math.max(now.length, at + bytes.length));
+        next.set(bytes, at);
+        files.set(p, next);
+      },
+      release: async (h) => void handles.delete(h),
+      async setattr(p, { size }) {
+        if (size !== undefined) files.set(p, sized(files.get(p), size));
+      },
+    },
+  };
+}
+`;
+
+test(
+  "fallocate on a mount whose driver can't grow a file in one step is ENOTSUP and leaves it alone, or succeeds if it is long enough already, and ftruncate still cuts and grows it",
+  TIMEOUT,
+  async (t) => {
+    const { first } = await tabs(t);
+    const slicc = { filesystems: { plain: { module: 'd.mjs' } } };
+    await first.writeFile('/node_modules/plainfs/package.json', JSON.stringify({ slicc }));
+    await first.writeFile('/node_modules/plainfs/d.mjs', PLAIN);
+    await first.run(['bash', '-c', 'mkdir -p /mnt/p'], { cwd: '/' });
+    const mounted = await first.mount({ type: 'plain', source: 'none', target: '/mnt/p' });
+    assert.equal(mounted.state, 'ok');
+    const show = "stat -c %s f; tr '\\0' . < f; echo";
+    const script = [
+      `exec 7<>f; fallocfd 7 0 ${SIZE}; ${show}`,
+      `fallocfd 7 0 ${START.length}; ${show}`,
+      `truncate -s 8 f; ${show}; truncate -s 2 f; ${show}`,
+    ].join('\n');
+    const r = await first.run(['bash', '-c', script], { cwd: '/mnt/p' });
+    assert.deepEqual(r.stdout.split('\n'), [
+      'Not supported',
+      '6',
+      START,
+      'ok',
+      '6',
+      START,
+      '8',
+      `${START}..`,
+      '2',
+      'ab',
+      '',
+    ]);
+    assert.equal(r.stderr, '');
+  }
+);
+
+function accessible(file, log) {
+  let bytes;
+  const open = async () => {
+    bytes ??= new Uint8Array(await (await file.getFile()).arrayBuffer());
+    const put = (next) => {
+      bytes = next;
+    };
+    return {
+      getSize: () => bytes.length,
+      write(data, { at }) {
+        const next = new Uint8Array(Math.max(bytes.length, at + data.length));
+        next.set(bytes);
+        next.set(data, at);
+        put(next);
+        log.push(`write ${at}+${data.length}`);
+        return data.length;
+      },
+      truncate(size) {
+        const next = new Uint8Array(size);
+        next.set(bytes.subarray(0, size));
+        put(next);
+        log.push(`truncate ${size}`);
+      },
+      flush() {},
+      close() {},
+    };
+  };
+  file.createSyncAccessHandle = open;
+  file.getFile = async () => new File([bytes ?? new Uint8Array(0)], file.name);
+}
+
+test(
+  "with access handles, a grow waits for another tab's append under the file's lock, then compares the size the file has by then, and writes one byte instead of setting a size",
+  TIMEOUT,
+  async (t) => {
+    const root = memoryRoot();
+    const file = await root.getFileHandle('f', { create: true });
+    const log = [];
+    accessible(file, log);
+    const [meta, channel] = [new MemoryMeta(), crypto.randomUUID()];
+    const options = { ranged: true, locks: navigator.locks };
+    const tabs = [0, 1].map(() => new OpfsFs(root, meta, channel, options));
+    for (const tab of tabs) assert.ok(await tab.peers().joined());
+    const [grower, writer] = tabs;
+    const encoder = new TextEncoder();
+    const text = async () => new TextDecoder().decode(await grower.readFileBuffer('/f'));
+    await writer.pwrite('/f', 0, encoder.encode(START));
+    log.length = 0;
+    const appended = writer.append('/f', encoder.encode(RECORD));
+    const grown = grower.truncate('/f', SIZE, { grow: true });
+    await Promise.all([appended, grown]);
+    assert.equal(await text(), START + RECORD);
+    assert.deepEqual(log, [`write ${START.length}+${RECORD.length}`]);
+    await grower.truncate('/f', 40, { grow: true });
+    assert.equal(await text(), (START + RECORD).padEnd(40, '\0'));
+    assert.deepEqual(log.slice(1), ['write 39+1']);
+    await grower.truncate('/f', 2);
+    assert.equal(await text(), 'ab');
+    assert.deepEqual(log.slice(2), ['truncate 2']);
+  }
+);
