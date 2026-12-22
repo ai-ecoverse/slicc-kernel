@@ -69,6 +69,7 @@ Every option is optional. The ones you are most likely to set:
 | `approve` | decides `sudo` requests that need a person's approval; without it, they are denied |
 | `onDenial` | called for every permission check that fails |
 | `protect` | `{ paths, writers? }`: directories no process may change, root included |
+| `holdFiles` | `true`: on Chrome, hold the files programs have open for writing so pages and service workers can't replace them without `requestRelease` (see [Holding the files programs write](#holding-the-files-programs-write-chrome)); default off |
 | `hostname`, `timeZone` | the node name (default `slicc`) and IANA time zone (default the browser's) |
 | `dmi` | firmware and product strings for [`/sys/class/dmi/id`](#sys), such as `{ bios_vendor, bios_version, bios_date, bios_release, sys_vendor, product_name }` |
 | `hostfs`, `onMountPending` | hooks for host folders and user-picked folders (see [Mounts](#mounts)) |
@@ -220,6 +221,12 @@ await requestRelease('/os/app.js', { reason: 'replace' }, async () => {
 ```
 
 Every kernel tab on the root finishes the writes in flight to that path (a file, or a whole tree) and holds it: reads, writes and new opens there wait. Once every tab has answered, the request commits and your callback runs. When it settles, the descriptors that were open on the path answer `ESTALE` from then on instead of reaching the new bytes, and the path is free again. If the request fails instead, the tabs let go and their descriptors carry on as if nothing had happened. A tab holds a path it hasn't committed for at most two seconds. A committed path stays held until your callback settles or your page closes, which counts as a replace; a program that waits on it for more than two seconds gets `EBUSY`, never the old file. Pass the `metadata` name you gave `createKernel`, if any, an `AbortSignal` as `signal`, and `timeoutMs` (2000 by default). It rejects without calling you with a `DOMException`: `NoModificationAllowedError` when a tab refuses or runs a kernel too old to answer, `TimeoutError` when a tab doesn't answer in time, `AbortError` when the signal aborts. A tab that closes meanwhile isn't waited for, and a kernel tab that starts meanwhile, even while no other tab is open, makes its opens of the path wait until your callback has settled (or answer `EBUSY` after two seconds), so its programs never see your write in progress. That kernel still boots as usual. A page that writes without asking still races the kernel's descriptors.
+
+### Holding the files programs write (Chrome)
+
+`createKernel({ holdFiles: true })` makes the kernel keep an OPFS access handle open on each file a program has open for writing, from its first writable open to its last close, so the program's writes always reach the file it opened. While the handle is open, Chrome refuses every page, service worker and other tab a direct `createWritable`, `removeEntry` or `move` of that file, or of a directory it is in, with `NoModificationAllowedError`, at once, and the file stays as it was. A page that replaces, removes or moves files in the kernel's tree therefore has to call `requestRelease` first. The hold ends when the program closes the file, and shortly after its tab closes. The kernel's own `mv`, `rm`, copies and writes keep working, from any tab.
+
+It only takes effect while every kernel tab on the root was started with `holdFiles`. When a tab without it starts, the others let go of the files they hold and behave as without the option, and files opened before that tab closes again aren't held again. A tab without the option that writes before the others have noticed it can still meet a hold, and a page or service worker with no kernel running in it isn't noticed at all. Files open only for reading aren't held, and directories can't be. Without `holdFiles`, Chrome behaves as before.
 
 ### Mounts
 

@@ -197,6 +197,7 @@ export class RemoteWatch {
   readonly holds: boolean;
   private holdsSeen = Number.NEGATIVE_INFINITY;
   private readonly paused = new Map<string, (outcome: HoldOutcome) => void>();
+  private readonly doneEarly = new Map<string, HoldOutcome>();
   private readonly holdAnswers = new Map<string, (tab: string) => void>();
   private readonly releases = new Map<string, Release>();
   private readonly joinedAsks = new Map<string, { path: string; ended: Promise<void> }>();
@@ -347,12 +348,15 @@ export class RemoteWatch {
       finish(outcome);
     };
     this.paused.set(ask.id, end);
+    const early = this.doneEarly.get(ask.id);
+    this.doneEarly.delete(ask.id);
     const timer = setTimeout(() => end({ unknown: true }), HOLD_PAUSE_MAX_MS);
     this.locks
       ?.request(this.lockOf(ask.tab), { signal: watching.signal }, async () =>
         end({ unknown: true })
       )
       .catch(() => undefined);
+    if (early) end(early);
   }
 
   private holdHeard(data: WatchMessage): void {
@@ -361,8 +365,15 @@ export class RemoteWatch {
     if (data.holdAsk !== undefined) void this.holdAsked(data.holdAsk);
     if (data.holdAnswer !== undefined && data.tab !== undefined)
       this.holdAnswers.get(data.holdAnswer)?.(data.tab);
-    if (data.holdDone !== undefined)
-      this.paused.get(data.holdDone)?.(data.at === undefined ? {} : { at: data.at });
+    if (data.holdDone === undefined) return;
+    const outcome = data.at === undefined ? {} : { at: data.at };
+    const end = this.paused.get(data.holdDone);
+    if (end) {
+      end(outcome);
+      return;
+    }
+    if (this.doneEarly.size >= 64) this.doneEarly.clear();
+    this.doneEarly.set(data.holdDone, outcome);
   }
 
   private post(data: object): void {

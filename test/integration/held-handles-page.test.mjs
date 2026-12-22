@@ -95,8 +95,8 @@ const outside = (page, op, path) =>
             await w.write('INTEGRITY');
             await w.close();
           }),
-        dirMove: async () => {
-          await (await at.getDirectoryHandle(name)).move(at, `${name}-moved`);
+        dirReplace: async () => {
+          await at.removeEntry(name, { recursive: true });
           await put(await at.getDirectoryHandle(name, { create: true }), 'f', 'REUSED');
         },
       };
@@ -141,8 +141,8 @@ const FLOWS = [
     'append',
   ],
   [
-    'the page moves the directory of a file a program holds open for appending and reuses its name (#2449)',
-    'dirMove',
+    'the page removes the directory of a file a program holds open for appending and reuses its name (#2449)',
+    'dirReplace',
     '/root/hhd',
     '/f',
     'append',

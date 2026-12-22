@@ -63,9 +63,9 @@
      src/release.ts kernelTabs 0e738714
      src/release.ts answered 503c7bf6
      src/fs/remote.ts RemoteWatch.releaseAsked 245a58a3
-     src/fs/remote.ts RemoteWatch.releaseHeard 8465a887
+     src/fs/remote.ts RemoteWatch.releaseHeard 369b8021
      src/fs/remote.ts RemoteWatch.releaseEnded 6e5b2103
-     src/launcher.ts Launcher.releasing 95f6c637
+     src/launcher.ts Launcher.releasing 08b0fc21
      src/fs/release-gate.ts ReleaseGate.pass 631829e6
      src/fs/release-gate.ts ReleaseGates.hold 3c3fa3f9
      src/fs/release-gate.ts ReleaseGates.released 0c8005b4
