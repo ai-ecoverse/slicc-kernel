@@ -10,7 +10,7 @@ import { setTestRootChannel, setTestSyscallHook } from '../../dist/testing.js';
 const JSPI = typeof WebAssembly.Suspending === 'function';
 const TIMEOUT = { timeout: 240_000 };
 const WAIT = 30_000;
-const OPENING = 200;
+const MARK = '/tmp/mark';
 const LOG = '/tmp/log';
 
 async function install(kernel, name) {
@@ -25,6 +25,7 @@ async function install(kernel, name) {
 
 function stops() {
   const armed = new Map();
+  const held = new Set();
   return {
     arm(kind) {
       const reached = Promise.withResolvers();
@@ -32,12 +33,17 @@ function stops() {
       armed.set(kind, { reached, resume });
       return { reached: reached.promise, resume: resume.resolve, fail: resume.reject };
     },
-    async pass(kind) {
+    async pass(kind, detail) {
       const stop = armed.get(kind);
       if (!stop) return;
       armed.delete(kind);
-      stop.reached.resolve();
-      await stop.resume.promise;
+      held.add(stop);
+      stop.reached.resolve(detail);
+      await stop.resume.promise.finally(() => held.delete(stop));
+    },
+    release() {
+      armed.clear();
+      for (const stop of held) stop.resume.resolve();
     },
   };
 }
@@ -108,10 +114,6 @@ const PROGRAMS = {
   await f.close();
   await ctx.write(1, 'wrote ' + n + ', read ' + back);
 }`,
-  opener: `export default async function main(ctx) {
-  const f = await ctx.open(ctx.argv[1], { read: true });
-  await f.close();
-}`,
   steps: `export default async function main(ctx) {
   const [, path, ...steps] = ctx.argv;
   const f = await ctx.open(path, { read: true, write: true });
@@ -135,7 +137,8 @@ const PROGRAMS = {
 let roots = 0;
 
 async function booted(t, options = {}, packages = [], tabs = 1) {
-  const { arm, pass } = stops();
+  const { arm, pass, release } = stops();
+  t.after(release);
   const memory = memoryRoot();
   const root = chromeLike(memory, { pass });
   const channel = `slicc-kernel-dirs:write-during-change-${process.pid}-${roots++}`;
@@ -158,9 +161,10 @@ async function booted(t, options = {}, packages = [], tabs = 1) {
     await kernel.writeFile(`/node_modules/${name}/main.mjs`, source);
   }
   await kernel.writeFile('/tmp/.keep', '');
-  setTestSyscallHook(async ({ op, path, request }) => {
+  setTestSyscallHook(async ({ pid, op, path, request }) => {
+    await pass(`${pid} next`);
     if (op === 'fd-write' || op === 'fd-pwrite') await pass('write call');
-    if (op === 'fd-open-vfs' || op === 'fd-promote') await pass('open call');
+    if (op === 'fd-open-vfs' || op === 'fd-promote') await pass('open call', pid);
     if (request === 'mkdir') await pass(path);
   });
   t.after(() => setTestSyscallHook(undefined));
@@ -170,22 +174,28 @@ async function booted(t, options = {}, packages = [], tabs = 1) {
     for (const wake of [...heard]) wake(change.paths ?? []);
   });
   t.after(() => watch.close());
-  const changedByPeer = async (text) => {
+  const heardOf = async (path, op) => {
     const { promise, resolve } = Promise.withResolvers();
-    const wake = (paths) => paths.includes(LOG) && resolve();
+    const wake = (paths) => paths.includes(path) && resolve();
     heard.add(wake);
-    await peer.writeFile(LOG, text);
-    await inTime(promise, 'the change notice');
+    await op();
+    await inTime(promise, `the notice of ${path}`);
     heard.delete(wake);
   };
+  const changedByPeer = async (text) => {
+    await heardOf(MARK, () => kernel.writeFile(MARK, ''));
+    await heardOf(LOG, () => peer.writeFile(LOG, text));
+  };
   const start = (argv) => ({ done: kernel.run(argv, { cwd: '/tmp' }) });
-  const opening = async (argv = ['opener', LOG]) => {
+  const opening = async () => {
     const stop = arm('open call');
-    const { done } = start(argv);
-    await by(stop, { done }, 'its open');
+    const { done } = start(OPENER);
+    const pid = await by(stop, { done }, 'its open');
     const open = async () => {
+      const next = arm(`${pid} next`);
       stop.resume();
-      await sleep(OPENING);
+      await by(next, { done }, 'the call after its open');
+      next.resume();
     };
     return { done, open };
   };
@@ -261,7 +271,7 @@ for (const [where, options] of ROUTES) {
         const call = k.arm('write call');
         const writer = k.start(argv);
         await by(call, writer, 'its write');
-        const second = await k.opening(OPENER);
+        const second = await k.opening();
         const read = k.arm('read');
         call.resume();
         await by(read, writer, 'its page read');
@@ -319,7 +329,7 @@ test(
   'when saving a program’s bytes in the background fails while another program opens the file, the next sync saves them or reports the error, and never answers ok without them (#2777)',
   TIMEOUT,
   async (t) => {
-    const k = await booted(t);
+    const k = await booted(t, {}, ['wasm-bash', 'wasm-coreutils']);
     await k.kernel.writeFile(LOG, 'ORIGINAL');
     const ready = k.arm('/tmp/ready');
     const writer = k.start([
