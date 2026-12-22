@@ -1,5 +1,6 @@
 import { compile, MIN_VALUE, type Scrubber } from '@ai-ecoverse/slicc-scrub';
 import {
+  type CallerOf,
   type FdTable,
   KernelError,
   type KernelFile,
@@ -25,9 +26,10 @@ export function scrubberOf(secrets: ScrubSecret[], sameLength = false): Scrubber
   return usable.length > 0 ? compile(usable, { idleMs: SCRUB_IDLE_MS, sameLength }) : undefined;
 }
 
-async function writeAll(file: KernelFile, bytes: Uint8Array): Promise<void> {
+async function writeAll(file: KernelFile, bytes: Uint8Array, caller?: CallerOf): Promise<void> {
   const write = file.write as NonNullable<KernelFile['write']>;
-  for (let at = 0; at < bytes.length; ) at += await write.call(file, bytes.subarray(at));
+  for (let at = 0; at < bytes.length; )
+    at += await write.call(file, bytes.subarray(at), undefined, caller);
 }
 
 function bound<K extends keyof KernelFile>(file: KernelFile, key: K): Partial<KernelFile> {
@@ -47,6 +49,7 @@ export function scrubbed(inner: OpenFile, scrubber: Scrubber, idleMs = SCRUB_IDL
   let busy = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let failed: unknown;
+  let last: CallerOf | undefined;
   const waiters = new Set<() => void>();
   const quiet = () => !busy && pending === 0;
   const wake = () => {
@@ -60,10 +63,11 @@ export function scrubbed(inner: OpenFile, scrubber: Scrubber, idleMs = SCRUB_IDL
   };
   const later = (inner: OpenFile, bytes: Uint8Array): void => {
     if (bytes.length === 0) return;
+    const by = last;
     inner.retain();
     pending += 1;
     tail = tail
-      .then(() => writeAll(inner.file, bytes))
+      .then(() => writeAll(inner.file, bytes, by))
       .finally(() => inner.release())
       .catch((err: unknown) => {
         if (failed === undefined) failed = err;
@@ -122,11 +126,15 @@ export function scrubbed(inner: OpenFile, scrubber: Scrubber, idleMs = SCRUB_IDL
         await changed(signal);
       }
     };
-    const send = async (out: Uint8Array, signal?: AbortSignal): Promise<void> => {
+    const send = async (
+      out: Uint8Array,
+      signal: AbortSignal | undefined,
+      caller: CallerOf | undefined
+    ): Promise<void> => {
       const write = file.write as NonNullable<KernelFile['write']>;
       for (let at = 0; at < out.length; ) {
         try {
-          at += await write.call(file, out.subarray(at), signal);
+          at += await write.call(file, out.subarray(at), signal, caller);
         } catch (err) {
           if (!signal?.aborted || !interrupted(err)) throw err;
         }
@@ -158,8 +166,9 @@ export function scrubbed(inner: OpenFile, scrubber: Scrubber, idleMs = SCRUB_IDL
       ...(file.device ? { device: file.device } : {}),
       ...(file.write
         ? {
-            write: async (bytes: Uint8Array, signal?: AbortSignal) => {
+            write: async (bytes: Uint8Array, signal?: AbortSignal, caller?: CallerOf) => {
               await turn(signal);
+              last = caller;
               const taken =
                 signal?.aborted && bytes.length > SCRUB_NONBLOCK_MAX
                   ? bytes.subarray(0, SCRUB_NONBLOCK_MAX)
@@ -168,7 +177,7 @@ export function scrubbed(inner: OpenFile, scrubber: Scrubber, idleMs = SCRUB_IDL
                 raise();
                 if (timer !== undefined) clearTimeout(timer);
                 timer = undefined;
-                await send(stream.push(taken), signal);
+                await send(stream.push(taken), signal, caller);
               } finally {
                 busy = false;
                 if (quiet()) wake();

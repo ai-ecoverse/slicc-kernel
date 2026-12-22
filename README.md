@@ -189,8 +189,9 @@ await kernel.run(['curl', '-sS', 'https://registry.npmjs.org/@ai-ecoverse/wasm-b
 - **The proxy:** programs start with `http_proxy` and `https_proxy` set to the kernel's proxy on `127.0.0.1:3128`, which ends TLS with a certificate from the kernel's own CA and hands each request to the transport, as JS programs' `fetch` does.
 - **Transports:** `fetchTransport()` is the page's `fetch`, bound by CORS, and `nodeTransport()` is Node's. An embedder with a way around CORS, such as slicc-extension or a linked slicc-cli, passes its own. Without one, every request gets `502`.
 - **The host machine** is `host.slicc.internal`, as `host.docker.internal` is in Docker. `localhost` stays the kernel's own loopback.
-- **DNS:** the kernel answers names itself on `127.0.0.53`, from `/etc/hosts`, its own names and the uplink. Other names go to the uplink's nameserver or a DNS-over-HTTPS forwarder (`network.doh`) when there is one; otherwise they fail and nothing leaves the kernel.
+- **DNS:** the kernel answers names itself on `127.0.0.53`, from `/etc/hosts`, its own names and the uplink. Other names go to the uplink's nameserver or a DNS-over-HTTPS forwarder (`network.doh`) when there is one; otherwise they fail and nothing leaves the kernel. Programs share lookups and cached answers, so one `uplink.resolve` can stand for several processes or none, and it isn't told who asked.
 - **Uplink:** `network.uplink` gives the kernel a page-owned way into another network, such as a tailnet. It supplies names, routes and raw TCP (and optionally UDP), so programs can speak any protocol to hosts it routes.
+- **Who is asking:** `transport.websocket`, `uplink.dial` and `uplink.udp` get the calling process as their last argument: pid, user, groups and tags, which a program can't forge. For UDP that is the process whose send opens the flow. A call from a process the kernel can't identify fails with `ESRCH` before the hook is asked. The argument is missing for the kernel's own DNS lookups, for a client's own request and, for now, for a WebSocket a program opens through the proxy, so don't read a missing caller as trust.
 
 ### Browser automation (CDP)
 
@@ -250,6 +251,8 @@ project        /mnt/project  hostfs  ro           0 0
 ```
 
 Renaming a mount point, or a directory that contains one, fails with `EBUSY`: unmount, rename, then mount again.
+
+On a `hostfs` folder owned by another user, as seven mounts a linked folder for the cone, root can make directories and files below the top level only when the host binds each create to the directory it checked (`checkedMkdir` and `checkedCreate` in its grant). A host without them keeps the stricter rule: every directory above the new entry must be root's or the caller's.
 
 ## Users and permissions
 

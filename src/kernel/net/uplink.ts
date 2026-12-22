@@ -1,3 +1,4 @@
+import type { SealedCaller } from '../sealed.ts';
 import { Routes, type RouteTable } from './routes.ts';
 
 export interface UplinkTraits {
@@ -65,8 +66,8 @@ export interface NetworkUplink {
     family: ResolveFamily,
     signal?: AbortSignal
   ): Promise<string[] | ResolveAnswer>;
-  dial(req: UplinkDial): Promise<UplinkConn>;
-  udp?(req: UplinkUdpOpen): Promise<UplinkUdp>;
+  dial(req: UplinkDial, caller?: SealedCaller): Promise<UplinkConn>;
+  udp?(req: UplinkUdpOpen, caller?: SealedCaller): Promise<UplinkUdp>;
 }
 
 export function carriesUdp(uplink: NetworkUplink): boolean {
@@ -75,13 +76,13 @@ export function carriesUdp(uplink: NetworkUplink): boolean {
 
 export type UplinkCall =
   | { uplink: 'resolve'; uid: number; name: string; family: ResolveFamily }
-  | { uplink: 'dial'; uid: number; host: string; port: number }
+  | { uplink: 'dial'; uid: number; host: string; port: number; caller?: SealedCaller }
   | { uplink: 'cancel'; uid: number }
   | { uplink: 'read'; uid: number; cid: number }
   | { uplink: 'write'; uid: number; cid: number; bytes: Uint8Array }
   | { uplink: 'close-write'; cid: number }
   | { uplink: 'close'; cid: number }
-  | { uplink: 'udp-open'; uid: number; family: 4 | 6 }
+  | { uplink: 'udp-open'; uid: number; family: 4 | 6; caller?: SealedCaller }
   | { uplink: 'udp-send'; uid: number; cid: number; bytes: Uint8Array; host: string; port: number }
   | { uplink: 'udp-recv'; uid: number; cid: number }
   | { uplink: 'udp-close'; cid: number };
@@ -154,8 +155,8 @@ export function serveUplink(peer: UplinkPeer, uplink: NetworkUplink): UplinkServ
   };
   const dial = async (call: Extract<UplinkCall, { uplink: 'dial' }>, signal: AbortSignal) => {
     refuseLocal(call.host);
-    const { host, port } = call;
-    const opened = await uplink.dial({ network: 'tcp', host, port, signal });
+    const { host, port, caller } = call;
+    const opened = await uplink.dial({ network: 'tcp', host, port, signal }, caller);
     if (signal.aborted || closed) {
       opened.close();
       return undefined;
@@ -254,7 +255,7 @@ class UdpServer {
       if (!this.uplink.udp || this.uplink.traits.udp !== true) {
         throw Object.assign(new Error('the uplink carries no datagrams'), { code: 'ENETUNREACH' });
       }
-      const opened = await this.uplink.udp({ family: call.family, signal });
+      const opened = await this.uplink.udp({ family: call.family, signal }, call.caller);
       if (signal.aborted || this.closed()) {
         opened.close();
         return undefined;
@@ -345,11 +346,11 @@ export class RemoteUplink implements NetworkUplink {
     return answerOf(reply);
   }
 
-  async dial(req: UplinkDial): Promise<UplinkConn> {
+  async dial(req: UplinkDial, caller?: SealedCaller): Promise<UplinkConn> {
     req.signal.throwIfAborted();
     const { host, port } = req;
     const opened = await this.ask<Extract<Answer, { uplink: 'dialled' }>>(
-      { uplink: 'dial', uid: ++this.nextId, host, port },
+      { uplink: 'dial', uid: ++this.nextId, host, port, ...(caller ? { caller } : {}) },
       req.signal
     );
     const { cid, localAddr, remoteAddr } = opened;
@@ -377,10 +378,15 @@ export class RemoteUplink implements NetworkUplink {
     };
   }
 
-  async udp(req: UplinkUdpOpen): Promise<UplinkUdp> {
+  async udp(req: UplinkUdpOpen, caller?: SealedCaller): Promise<UplinkUdp> {
     req.signal.throwIfAborted();
     const opened = await this.ask<Extract<Answer, { uplink: 'udp-opened' }>>(
-      { uplink: 'udp-open', uid: ++this.nextId, family: req.family },
+      {
+        uplink: 'udp-open',
+        uid: ++this.nextId,
+        family: req.family,
+        ...(caller ? { caller } : {}),
+      },
       req.signal
     );
     const { cid, localAddr } = opened;
