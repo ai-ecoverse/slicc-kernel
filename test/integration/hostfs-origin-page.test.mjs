@@ -8,6 +8,7 @@ after(() => chrome.close());
 
 async function prepare(options = {}) {
   const { serveHostfsPort } = await import('/dist/index.js');
+  window.origins?.terminate();
   window.asked = [];
   window.answer = 'grant';
   const attr = { kind: 'directory', size: 0, mtime: 0, mode: 0o40755 };
@@ -31,6 +32,7 @@ async function prepare(options = {}) {
   };
   const hostfs = async (source, asked) => {
     window.asked.push({ source, ...asked });
+    if (window.answer === 'offline') throw new Error('no host folder');
     if (window.answer !== 'grant') return { refused: true };
     const { port1, port2 } = new MessageChannel();
     serveHostfsPort(port2, transport);
@@ -121,6 +123,36 @@ test('on the page a mount comes back after a reload with the origin the kernel s
       ['unbound-client', true],
     ]
   );
+});
+
+test('on the page a new mount by the page ends the old token in IndexedDB, and a hook that fails keeps the new one', async (t) => {
+  const { page, bash } = await booted(chrome, t);
+  await bash('mkdir -p /mnt/page', { cwd: '/' });
+  const at = spec('/mnt/page');
+  const mount = (how, answer = 'grant') =>
+    page.evaluate(
+      async (at, how, answer) => {
+        window.answer = answer;
+        const said = await window.tryMount(at, how);
+        const [entry] = await window.origins.mounts();
+        return { said, state: entry?.state, token: entry?.token };
+      },
+      at,
+      how,
+      answer
+    );
+  await page.evaluate(prepare);
+  const old = await mount({ origin: 'page' });
+  await page.evaluate(prepare);
+  const made = await mount({ origin: 'page' }, 'offline');
+  assert.deepEqual([old.state, made.state], ['ok', 'nomedium']);
+  await page.evaluate(prepare);
+  assert.equal((await mount({ token: old.token })).said, 'ESTALE');
+  assert.deepEqual(await mount({ token: made.token }), {
+    said: 'mounted',
+    state: 'ok',
+    token: made.token,
+  });
 });
 
 test('a page kernel without a metadata database refuses host folders that need a record', async (t) => {
