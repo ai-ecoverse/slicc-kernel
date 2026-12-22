@@ -338,19 +338,28 @@ export class TlsLeaf {
 export class TlsSession {
   private readonly engine: TlsEngine;
   private readonly m: TlsEngineModule;
-  private readonly ptr: number;
+  private at: number;
   constructor(engine: TlsEngine, m: TlsEngineModule, ptr: number) {
     this.engine = engine;
     this.m = m;
-    this.ptr = ptr;
+    this.at = ptr;
+  }
+  private get ptr(): number {
+    if (this.freed) throw new TlsError(0, 'tls: the session is closed');
+    return this.at;
+  }
+  get freed(): boolean {
+    return this.at === 0;
   }
   feed(bytes: Uint8Array): number {
+    if (this.freed) return bytes.length;
     return this.engine.withBytes(bytes, (ptr) => this.m._tls_feed(this.ptr, ptr, bytes.length));
   }
   feedEnd(): void {
-    this.m._tls_feed_eof(this.ptr);
+    if (!this.freed) this.m._tls_feed_eof(this.ptr);
   }
   read(): Uint8Array | 'more' | 'eof' {
+    if (this.freed) return 'eof';
     const out = this.engine.intoScratch((ptr, max) => this.m._tls_read(this.ptr, ptr, max));
     if (out instanceof Uint8Array) return out;
     if (out === 0) return 'more';
@@ -363,15 +372,17 @@ export class TlsSession {
     return n;
   }
   take(): Uint8Array {
-    if (this.m._tls_out_size(this.ptr) === 0) return new Uint8Array(0);
+    if (this.freed || this.m._tls_out_size(this.ptr) === 0) return new Uint8Array(0);
     const out = this.engine.intoScratch((ptr, max) => this.m._tls_out_take(this.ptr, ptr, max));
     return out instanceof Uint8Array ? out : new Uint8Array(0);
   }
   close(): void {
-    this.m._tls_close(this.ptr);
+    if (!this.freed) this.m._tls_close(this.ptr);
   }
   free(): void {
+    if (this.freed) return;
     this.m._tls_session_free(this.ptr);
+    this.at = 0;
   }
   private get c(): TlsClientModule {
     return this.m as TlsClientModule;

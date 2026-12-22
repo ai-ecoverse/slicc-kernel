@@ -1124,6 +1124,10 @@ function locksForPackages(options: LauncherOptions) {
   return new PackageLocks(options.packageLocks ?? META_DB, options.leaseImage ? null : undefined);
 }
 
+function programView(fs: KernelFs): KernelFs {
+  return fs.programs?.() ?? fs;
+}
+
 class CatalogCache {
   readonly commands = new Map<string, Promise<Map<string, Command>>>();
   readonly own = new Map<string, Promise<ReadonlySet<string>>>();
@@ -1436,7 +1440,9 @@ export class Launcher {
     this.facades.enable(this.net);
     const fs = this.commandFs(this.base);
     this.textBusy = this.busyImages(fs);
-    this.nodes = this.openNodes(fs);
+    const guests = this.mounts.wrap(programView(options.fs));
+    const guestFs = this.commandFs(this.rooted(guests));
+    this.nodes = this.openNodes(guestFs);
     this.nodes.keepsOnDisk = true;
     this.openFiles.add(this.nodes);
     options.fs.onPeer?.(() => this.flushOpen());
@@ -1471,16 +1477,11 @@ export class Launcher {
       throw new TypeError('protect.writers needs a root file system with an unguarded view');
     }
     if (!options.fs.noLinks) throw new TypeError('the root file system needs a noLinks view');
-    this.unguardedRoot = options.fs.unguarded?.() ?? options.fs;
+    this.unguardedRoot = programView(options.fs.unguarded?.() ?? options.fs);
     this.prefixes = protectedPrefixes(options.protect?.paths ?? []);
     this.protection = this.prefixes.length > 0 ? new ProtectedFs(this.prefixes) : undefined;
-    this.processFs = this.protection?.view(this.fs) ?? this.fs;
-    const noLinks = this.processChain(
-      this.commandFs(this.rooted(this.noLinksOf(this.mounted))),
-      this.nodes,
-      this.unlinked
-    );
-    this.noLinksFs = this.protection?.view(noLinks) ?? noLinks;
+    this.processFs = this.guestChain(guestFs);
+    this.noLinksFs = this.guestChain(this.commandFs(this.rooted(this.noLinksOf(guests))));
     const integrity = options.protect?.integrity;
     integrityOptions(integrity);
     options.fs.protect?.(this.prefixes, Boolean(integrity));
@@ -3743,7 +3744,7 @@ export class Launcher {
       },
       spawner: this.spawner(pid, req.report),
       forker: this.forker(pid, req),
-      kill: (target, sig, info) => this.kill(target, sig, this.credOf(pid), pid, info),
+      kill: (target, sig, info) => this.kill(target, sig, handle.cred(), pid, info),
       prlimitTarget: (target) => this.prlimitTarget(pid, target),
       writesBack: (target) => this.processes.get(target)?.writesBack() === true,
       reservePid: this.reservePid,
@@ -3990,8 +3991,8 @@ export class Launcher {
   private traceEmit(pid: number, build: () => TraceDraft): void {
     if (this.traces.idle) return;
     const tags = this.tagsOf(pid);
-    const cred = this.credOf(pid);
-    if (!this.traces.wants(tags, cred)) return;
+    const cred = this.knownCred(pid);
+    if (!cred || !this.traces.wants(tags, cred)) return;
     const held = this.traceHeld.get(pid);
     if (held) held.events.push({ tags, cred: copyCred(cred), draft: build() });
     else this.traces.publish(tags, cred, build());
@@ -4076,8 +4077,8 @@ export class Launcher {
     for (const member of members.values()) {
       const described = this.described.get(member.pid);
       if ((member.execed && superseded.has(member.pid)) || !described) continue;
-      const cred = this.credOf(member.pid);
-      if (!maySee(viewer, cred)) continue;
+      const cred = this.knownCred(member.pid);
+      if (!cred || !maySee(viewer, cred)) continue;
       const root = rootOf(member);
       const tags = this.tagsOf(member.pid) ?? this.tagsOf(root.pid);
       listed.push({
@@ -4169,6 +4170,7 @@ export class Launcher {
   private spawner(ppid: number, report: (message: string) => void): ChildSpawner {
     const spawn = async (
       cwd: { slot: number | undefined; exec?: number },
+      cred: Readonly<Cred>,
       ...[req, fds, grant, prepared]: Parameters<ChildSpawner>
     ) => {
       const limits = this.limitsOf(ppid);
@@ -4180,7 +4182,6 @@ export class Launcher {
         throw new SpawnError('EACCES');
       }
       const group = await this.spawnGroup(ppid, req, fds, prepared);
-      const cred = grant?.cred ?? prepared ?? this.credOf(ppid);
       if (req.chdir && !grant) {
         const g = this.execGuard(cred, ppid);
         await this.enterable(g, req.cwd, req.directory).catch(async (err: unknown) => {
@@ -4238,7 +4239,12 @@ export class Launcher {
       return childHandle(handle);
     };
     return async (...args) => {
-      const { directory, chdir, execDirectory } = args[0];
+      const [{ directory, chdir, execDirectory }, fds, grant, prepared] = args;
+      const cred = grant?.cred ?? prepared ?? this.knownCred(ppid);
+      if (!cred) {
+        await fds.closeAll();
+        throw new SpawnError('ESRCH');
+      }
       const slot = inheritedCwd(chdir, this.cwdSlots.get(ppid));
       const cwd: { slot: number | undefined; exec?: number } = { slot: undefined };
       try {
@@ -4250,10 +4256,10 @@ export class Launcher {
             : this.cwds.share(slot);
       } catch (err) {
         this.cwds.release(cwd.exec);
-        await args[1].closeAll();
+        await fds.closeAll();
         return spawnFailure(err);
       }
-      return spawn(cwd, ...args)
+      return spawn(cwd, copyCred(cred), ...args)
         .catch(spawnFailure)
         .finally(() => {
           this.cwds.release(cwd.slot);
@@ -4592,8 +4598,9 @@ export class Launcher {
     if (!Number.isInteger(pid) || pid <= 0) return undefined;
     const image = this.imageOf(pid);
     const limits = this.processes.get(image)?.limits?.();
-    if (!limits) return undefined;
-    return { limits, cred: this.credOf(image), self: image === this.imageOf(from) };
+    const cred = this.knownCred(image);
+    if (!limits || !cred) return undefined;
+    return { limits, cred, self: image === this.imageOf(from) };
   }
 
   private imageOf(pid: number): number {
@@ -4606,8 +4613,14 @@ export class Launcher {
     }
   }
 
+  private knownCred(pid: number): Cred | undefined {
+    return this.creds.get(pid)?.cred();
+  }
+
   credOf(pid: number): Cred {
-    return this.creds.get(pid)?.cred() ?? copyCred(ROOT);
+    const cred = this.knownCred(pid);
+    if (!cred) throw new KernelError('ESRCH');
+    return cred;
   }
 
   private wireSealed(): void {
@@ -4709,9 +4722,11 @@ export class Launcher {
   ): boolean {
     const info = forwarded ?? this.senderInfo(sender, from);
     const session = from === undefined ? undefined : this.jobs.sidOf(from);
-    const may = (target: number) =>
-      !sender ||
-      maySignal(sender, this.credOf(target)) ||
+    const may = (target: number) => {
+      const cred = this.knownCred(target);
+      return !sender || (cred !== undefined && maySignal(sender, cred)) || related(target);
+    };
+    const related = (target: number) =>
       (sig === SIG.CONT && session !== undefined && this.jobs.sidOf(target) === session) ||
       (from !== undefined && this.imageOf(from) === this.imageOf(target)) ||
       (from !== undefined && this.granted.get(this.jobs.shown(target)) === from) ||
@@ -5116,10 +5131,16 @@ export class Launcher {
   }
 
   private async processMount(pid: number, call: MountCall, signal: AbortSignal): Promise<void> {
+    this.credOf(pid);
     const spec = mountCall(call);
     spec.target = await this.physicalMount(spec.target);
     refusedTarget(spec.target);
-    await this.permit({ op: 'mount', pid, ...spec, options: { ...spec.options } });
+    await this.permit({
+      op: 'mount',
+      pid: this.jobs.shown(pid),
+      ...spec,
+      options: { ...spec.options },
+    });
     await this.mountsOwn(
       this.credOf(pid),
       spec.target,
@@ -5150,6 +5171,7 @@ export class Launcher {
   }
 
   private async processUmount(pid: number, target: string, flags: number): Promise<void> {
+    this.credOf(pid);
     const call = umountCall(target, flags);
     let mounted: MountEntry | undefined;
     call.target = await this.physicalMount(call.target, !(flags & UMOUNT_NOFOLLOW));
@@ -5158,7 +5180,7 @@ export class Launcher {
       mounted = this.mounts.mounted(call.target);
       await this.permit({
         op: 'umount',
-        pid,
+        pid: this.jobs.shown(pid),
         target: call.target,
         ...(mounted ? { type: mounted.type, source: mounted.source } : {}),
       });
@@ -5641,6 +5663,11 @@ export class Launcher {
     nodes.movedAway = (from, to) => this.moved(from, to, nodes);
     nodes.dirtied = (delta) => this.changes.dirtied(delta);
     return this.processView(fs, nodes, unlinked);
+  }
+
+  private guestChain(fs: KernelFs): KernelFs {
+    const programs = this.processChain(fs, this.nodes, this.unlinked);
+    return this.protection?.view(programs) ?? programs;
   }
 
   private processView(fs: KernelFs, nodes: VfsNodes, unlinked: UnlinkedKeeper): KernelFs {

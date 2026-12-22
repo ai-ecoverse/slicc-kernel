@@ -90,13 +90,12 @@ interface MayDeleteFs {
 function storeSymlinks(
   Fs: EmscriptenFsForHook & { mayCreate?(parent: LiveFsNode, name: string): number }
 ): void {
-  const { mayCreate } = Fs;
-  if (!Fs.symlink || !mayCreate || !Fs.lookupPath) return;
+  if (!Fs.symlink || !Fs.mayCreate || !Fs.lookupPath) return;
   Fs.symlink = (target, path) => {
     if (!target || !path) throw new Fs.ErrnoError(wasiErrno('ENOENT'));
     const parent = Fs.lookupPath!(path, { parent: true }).node as LiveFsNode;
     const name = path.slice(path.lastIndexOf('/') + 1);
-    const refused = mayCreate.call(Fs, parent, name);
+    const refused = Fs.mayCreate!(parent, name);
     if (refused) throw new Fs.ErrnoError(refused);
     if (!parent.node_ops.symlink) throw new Fs.ErrnoError(wasiErrno('EPERM'));
     return parent.node_ops.symlink(parent, name, target);
