@@ -1581,10 +1581,10 @@ function description(
         if (!writable) throw new KernelError('EBADF');
         return node.pwrite(bytes, at);
       }),
-    resize: (size) =>
-      serial(() => {
+    resize: (size, grow) =>
+      serial(async () => {
         if (!writable) throw new KernelError('EBADF');
-        return node.truncate(size);
+        if (!grow || size > (await node.size())) await node.truncate(size);
       }),
     stat: () =>
       serial(async () => ({

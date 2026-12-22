@@ -27,13 +27,8 @@ const EXCEPTIONS = [
   'llvm_eh_typeid_for',
 ];
 const MISSING = {
-  'wasm-imagemagick': [
-    '__cxa_find_matching_catch_2',
-    '__resumeException',
-    '__syscall_fallocate',
-    '_munmap_js',
-  ],
-  'wasm-imagemagick-heif': [...EXCEPTIONS, '__syscall_fallocate', '_munmap_js'].sort(),
+  'wasm-imagemagick': ['__cxa_find_matching_catch_2', '__resumeException'],
+  'wasm-imagemagick-heif': EXCEPTIONS,
 };
 
 const provided = ({ module, name }) =>
@@ -92,7 +87,7 @@ for (const [where, options] of MODES)
     assert.match(other.stderr, /does not provide env\.__syscall_unlisted\n/);
   });
 
-test("every Emscripten package this repository tests with imports only functions on the published list, except ImageMagick's C++ exceptions, munmap and fallocate (#2780)", async () => {
+test("every Emscripten package this repository tests with imports only functions on the published list, except ImageMagick's C++ exceptions (#2780)", async () => {
   const json = async (url) => JSON.parse(await readFile(url, 'utf8'));
   const { devDependencies } = await json(new URL('package.json', root));
   const missing = {};

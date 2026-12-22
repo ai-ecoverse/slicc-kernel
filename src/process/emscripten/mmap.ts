@@ -25,6 +25,8 @@ function readAt(ctx: EmContext, fd: number, target: Uint8Array, position: number
 
 export function mmapImport(ctx: EmContext): WebAssembly.ModuleImports {
   return {
+    _munmap_js: () => 0,
+    _msync_js: () => 0,
     _mmap_js: negated(
       (
         len: number,
