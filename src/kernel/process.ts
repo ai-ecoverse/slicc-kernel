@@ -1991,6 +1991,7 @@ export class WasmProcess {
       const nodes = this.nodes;
       const gen = this.replacements?.generation() ?? 0;
       const path = checked?.path ?? (await this.openPath(req, marked));
+      await this.replacements?.settled(path);
       if (inProc(path)) {
         this.fds.installAt(fd, await this.procFile(req, path));
         return fd;
@@ -2411,6 +2412,7 @@ export class WasmProcess {
         ...(id !== undefined && !req.orphan ? { id } : {}),
         ...(!req.orphan && this.mountedIdentity(req.handle)),
         ...(!req.orphan && (bound === undefined ? this.boundOf(req.handle) : { bound })),
+        ...this.staleOf(req.handle),
       },
       this.nodes
     );
@@ -2764,6 +2766,12 @@ export class WasmProcess {
   handleIdentity?: (handle: number) => { ino: number; mounted?: MountedFileExtent } | undefined;
   handleRef?: (handle: number) => object | undefined;
 
+  handleReplaced?: (handle: number) => boolean;
+
+  private staleOf(handle?: number): { stale: true } | undefined {
+    return handle !== undefined && this.handleReplaced?.(handle) ? { stale: true } : undefined;
+  }
+
   private boundOf(handle?: number): { bound: object } | undefined {
     const bound = handle === undefined ? undefined : this.handleRef?.(handle);
     return bound === undefined ? undefined : { bound };
@@ -2889,6 +2897,7 @@ export class WasmProcess {
           ...(id !== undefined ? { id } : {}),
           ...(!req.orphan && this.mountedIdentity(req.handle)),
           ...(!req.orphan && this.boundOf(req.handle)),
+          ...this.staleOf(req.handle),
         },
         this.nodes
       );

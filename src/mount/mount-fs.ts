@@ -192,6 +192,10 @@ export class HeldSet extends Set<HeldPaths> {
     }
   }
 
+  replace(path: string): void {
+    for (const holds of this) holds.replace(path);
+  }
+
   retiring(path: string): () => void {
     const found = [...this].map((holds) => [holds, holds.keyOf(path), holds.liveAt(path)] as const);
     return () => {
@@ -245,6 +249,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   private readonly refs = new Map<number, object>();
   private readonly doubted = new Map<number, number>();
   private readonly retired = new Set<number>();
+  private readonly replaced = new Set<number>();
   private doubts = 0;
 
   onIdle?: (path: string) => void;
@@ -302,6 +307,14 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
 
   isRetired(handle: number): boolean {
     return this.retired.has(handle);
+  }
+
+  replace(path: string): void {
+    for (const [id, key] of this.handles) if (within(key, path)) this.replaced.add(id);
+  }
+
+  isReplaced(handle: number): boolean {
+    return this.replaced.has(handle);
   }
 
   boundIno(handle: number): { ino: number; fid?: string; doubt: number } | undefined {
@@ -443,6 +456,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
       const kept = this.keptHandles.get(handle);
       this.handles.delete(handle);
       this.retired.delete(handle);
+      this.replaced.delete(handle);
       this.modes.delete(handle);
       this.keptHandles.delete(handle);
       if (kept) this.letGo(kept);
@@ -454,6 +468,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
       for (const id of this.handlesAt(key)) {
         this.handles.delete(id);
         this.retired.delete(id);
+        this.replaced.delete(id);
         this.modes.delete(id);
         this.refs.delete(id);
       }

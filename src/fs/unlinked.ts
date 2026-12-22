@@ -1,3 +1,4 @@
+import { type ReleaseGate, ReleaseGates } from './release-gate.ts';
 import {
   type FsStat,
   fsError,
@@ -19,6 +20,7 @@ export interface Replacements {
   changedSince(path: string, gen: number): boolean;
   inFlight?(path: string): boolean;
   landed?(path: string): Promise<void>;
+  released?(path: string): Promise<void> | undefined;
   metadata?<T>(path: string, op: () => Promise<T>): Promise<T>;
 }
 
@@ -340,9 +342,11 @@ export class UnlinkedKeeper {
       dirOwner?: NewOwner;
       marks?: PathMarks;
       peers?: PeerKeeps | undefined;
+      releases?: ReleaseGates;
     } = {}
   ) {
     this.peers = options.peers;
+    this.releases = options.releases ?? new ReleaseGates();
     this.marks = options.marks ?? new PathMarks();
     const { locks, owner } = options;
     this.dirOwner = options.dirOwner;
@@ -474,7 +478,18 @@ export class UnlinkedKeeper {
     };
   }
 
+  private readonly releases: ReleaseGates;
+
+  hold(path: string, gate: ReleaseGate): void {
+    this.releases.hold(path, gate);
+  }
+
+  released(path: string): Promise<void> | undefined {
+    return this.releases.released(path);
+  }
+
   async settled(path: string): Promise<void> {
+    await this.released(path);
     for (let p = path; this.replacing.size > 0; p = parentOf(p)) {
       await this.replacing.get(p)?.done;
       if (p === '/') return;

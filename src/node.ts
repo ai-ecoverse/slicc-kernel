@@ -40,6 +40,7 @@ import type { RouteTable } from './kernel/net/routes.ts';
 import { type SealedOption, sealedHooks } from './kernel/net/sealed-fetch.ts';
 import type { NetworkUplink } from './kernel/net/uplink.ts';
 import { quiet, signalField } from './kernel/signals.ts';
+import { testRootChannel } from './kernel/test-hooks.ts';
 import { Launcher, type LauncherOptions, tagOption } from './launcher.ts';
 import type { HostfsGrantHook } from './mount/hostfs.ts';
 import type { MountEntry, MountSpec } from './mount/mount-fs.ts';
@@ -180,6 +181,7 @@ export type {
 } from './mount/hostfs.ts';
 export { serveHostfsPort } from './mount/hostfs.ts';
 export type { MountEntry, MountSpec } from './mount/mount-fs.ts';
+export { type ReleaseOptions, requestRelease } from './release.ts';
 export type {
   ApproveHook,
   SudoAnswer,
@@ -657,7 +659,7 @@ function checkedRequests(hook: EmbedderHook): EmbedderHook {
 }
 
 function rootFs(root: FileSystemDirectoryHandle, options: NodeKernelOptions): OpfsFs {
-  return new OpfsFs(root, options.meta, undefined, {
+  return new OpfsFs(root, options.meta, testRootChannel(), {
     ranged: options.ranged ?? isMemoryRoot(root),
   });
 }

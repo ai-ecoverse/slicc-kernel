@@ -41,7 +41,7 @@
      src/fs/unlinked.ts PathMarks.namingOperation a40ea744
      src/fs/unlinked.ts UnlinkedKeeper.wrap 7f4c71aa
      src/fs/unlinked.ts UnlinkedKeeper.pin 78f2f6ff
-     src/fs/unlinked.ts UnlinkedKeeper.settled 7f78d9a2
+     src/fs/unlinked.ts UnlinkedKeeper.settled f59dda6f
      src/launcher.ts Launcher.heldFor b184fbce
      src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
      src/fs/opfs.ts OpfsFs.directoryChange dd0d524b

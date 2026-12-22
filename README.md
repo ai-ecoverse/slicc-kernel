@@ -203,6 +203,24 @@ A facade is a loopback port that only programs in the kernel can reach, and whos
 
 In Node and in a Durable Object, an open file stays the file it opened: reads, writes and appends through the descriptor follow it when it or its directory is renamed, and never reach a file that later takes its name. Once that file is gone (removed through the root around the kernel, replaced, or moved by another kernel that had to copy it), they fail with `ESTALE`, and so do `fsync` and `close` for unwritten bytes, which a JS program keeps. In the browser a descriptor still follows its name, because OPFS can't tell a file from the one that replaced it.
 
+### Replacing files from the page
+
+A page or service worker that replaces or removes a file in the kernel's tree (an installer, a restore) should ask the kernel tabs to let go of it first:
+
+```js
+import { requestRelease } from '@ai-ecoverse/slicc-kernel';
+
+await requestRelease('/os/app.js', { reason: 'replace' }, async () => {
+  const root = await navigator.storage.getDirectory();
+  const file = await (await root.getDirectoryHandle('os')).getFileHandle('app.js');
+  const w = await file.createWritable();
+  await w.write(bytes);
+  await w.close();
+});
+```
+
+Every kernel tab on the root finishes the writes in flight to that path (a file, or a whole tree) and holds it: reads, writes and new opens there wait. Once every tab has answered, the request commits and your callback runs. When it settles, the descriptors that were open on the path answer `ESTALE` from then on instead of reaching the new bytes, and the path is free again. If the request fails instead, the tabs let go and their descriptors carry on as if nothing had happened. A tab holds a path it hasn't committed for at most two seconds. A committed path stays held until your callback settles or your page closes, which counts as a replace; a program that waits on it for more than two seconds gets `EBUSY`, never the old file. Pass the `metadata` name you gave `createKernel`, if any, an `AbortSignal` as `signal`, and `timeoutMs` (2000 by default). It rejects without calling you with a `DOMException`: `NoModificationAllowedError` when a tab refuses or runs a kernel too old to answer, `TimeoutError` when a tab doesn't answer in time, `AbortError` when the signal aborts. A tab that closes meanwhile isn't waited for, and a kernel tab that starts meanwhile, even while no other tab is open, makes its opens of the path wait until your callback has settled (or answer `EBUSY` after two seconds), so its programs never see your write in progress. That kernel still boots as usual. A page that writes without asking still races the kernel's descriptors.
+
 ### Mounts
 
 `kernel.mount({ type, source, target, options })` mounts a file system on an existing directory, for every process. `kernel.umount(target)` and `kernel.mounts()` do what you'd expect, and programs can also call `mount(2)` themselves unless `processMounts: false`.

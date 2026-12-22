@@ -199,6 +199,7 @@ export type {
   JsWebSocketMessage,
   JsWebSocketOptions,
 } from './process/js/js-websocket.ts';
+export { type ReleaseOptions, requestRelease } from './release.ts';
 export type {
   ApproveHook,
   SudoAnswer,

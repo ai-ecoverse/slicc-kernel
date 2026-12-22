@@ -19,6 +19,53 @@ export const MOURN_RETRY_MS = 100;
 export const RENAME_ACK_MAX_MS = 10_000;
 export const ANNOUNCE_POLL_MS = 20;
 export const JOIN_WAIT_MS = 10_000;
+export const RELEASE_VERSION = 1;
+
+export interface ReleaseAsk {
+  id: string;
+  path: string;
+  reason: 'replace' | 'remove';
+  asker: string;
+  v: number;
+}
+
+export type Releasing = (
+  path: string,
+  reason: ReleaseAsk['reason']
+) => Promise<(replaced: boolean) => void>;
+
+export const RELEASE_LEASE_MS = 2000;
+export const RELEASE_SETTLE_MS = 50;
+
+interface Release {
+  state: 'blocking' | 'acked' | 'committed' | 'expired' | 'ended';
+  end?: (replaced: boolean) => void;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+export function releaseMarker(name: string, tab: string): string {
+  return `${name}#release:${tab}`;
+}
+
+export function askerLock(name: string, id: string, path: string): string {
+  return `${name}#asker:${id}:${encodeURIComponent(path)}`;
+}
+
+export function askerOf(name: string, lock: string): { id: string; path: string } | undefined {
+  const prefix = `${name}#asker:`;
+  if (!lock.startsWith(prefix)) return undefined;
+  const rest = lock.slice(prefix.length);
+  const cut = rest.indexOf(':');
+  if (cut <= 0) return undefined;
+  try {
+    const path = decodeURIComponent(rest.slice(cut + 1));
+    return path.startsWith('/') ? { id: rest.slice(0, cut), path } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export type Joining = (path: string, ended: Promise<void>) => void;
 
 interface WatchMessage {
   hello?: string;
@@ -41,6 +88,10 @@ interface WatchMessage {
   keeping?: { paths: string[] };
   kept?: { items: PeerKept[]; paths?: string[] };
   instance?: string;
+  releaseAsk?: ReleaseAsk;
+  releaseCommit?: string;
+  releaseAbort?: string;
+  releaseDone?: string;
 }
 
 export interface PeerKept {
@@ -113,6 +164,11 @@ export class RemoteWatch {
   holdsChanged: (() => void) | undefined;
   renaming: ((rename: PeerRename) => Promise<void>) | undefined;
   renamed: ((lock: string) => void) | undefined;
+  releasing: Releasing | undefined;
+  private readonly releases = new Map<string, Release>();
+  private readonly joinedAsks = new Map<string, { path: string; ended: Promise<void> }>();
+  private joining: Joining | undefined;
+  private readonly askersSeen = Promise.withResolvers<void>();
   private readonly ackers = new Set<string>();
   private told: boolean | undefined;
   private counted = 0;
@@ -131,6 +187,7 @@ export class RemoteWatch {
     this.channel = new BroadcastChannel(name);
     this.channel.onmessage = ({ data }) => this.receive(data as WatchMessage);
     (this.channel as BroadcastChannel & { unref?: () => void }).unref?.();
+    void this.locks?.request(releaseMarker(name, this.tab), () => new Promise<void>(() => {}));
     const granted = new Promise<void>((resolve) => {
       void this.locks?.request(this.lockOf(this.tab), () => {
         this.send();
@@ -142,8 +199,10 @@ export class RemoteWatch {
         resolve();
       }
     });
+    if (!this.locks) this.askersSeen.resolve();
     this.joined = granted
       .then(() => this.join())
+      .finally(() => this.askersSeen.resolve())
       .then(() => {
         this.settled = true;
         this.recount();
@@ -167,6 +226,7 @@ export class RemoteWatch {
     const prefix = `${this.name}:`;
     const mine = this.lockOf(this.tab);
     const held = ((await this.locks.query()).held ?? []).map((lock) => lock.name ?? '');
+    this.joinAskers(held);
     const others = held
       .filter((name) => name.startsWith(prefix) && name !== mine)
       .map((name) => name.slice(prefix.length));
@@ -185,6 +245,25 @@ export class RemoteWatch {
     });
     this.unheard.clear();
     await Promise.all([...this.flushes.values()].map((flush) => flush.promise));
+  }
+
+  private joinAskers(held: readonly string[]): void {
+    for (const lock of held) {
+      const ask = askerOf(this.name, lock);
+      if (!ask || this.joinedAsks.has(ask.id) || this.releases.has(ask.id)) continue;
+      const quiet = () => undefined;
+      const ended = Promise.resolve(this.locks?.request(lock, async () => {})).then(quiet, quiet);
+      this.joinedAsks.set(ask.id, { path: ask.path, ended });
+      void ended.then(() => this.joinedAsks.delete(ask.id));
+      this.joining?.(ask.path, ended);
+    }
+    this.askersSeen.resolve();
+  }
+
+  joinReleases(joining: Joining): Promise<void> {
+    this.joining = joining;
+    for (const { path, ended } of this.joinedAsks.values()) joining(path, ended);
+    return this.askersSeen.promise;
   }
 
   private answered(peer: string): void {
@@ -267,6 +346,81 @@ export class RemoteWatch {
       this.acked(data.ack, data.from);
     }
     if (data.changed !== undefined) this.emit({ paths: data.changed, trees: [], content: true });
+    if (data.releaseAsk !== undefined) void this.releaseAsked(data.releaseAsk);
+    this.releaseHeard(data);
+  }
+
+  private async releaseAsked(ask: ReleaseAsk): Promise<void> {
+    const answer = (verdict: { ok: true } | { refused: string }) =>
+      this.channel.postMessage({ releaseAnswer: ask.id, tab: this.tab, ...verdict });
+    if (ask.v !== RELEASE_VERSION || typeof ask.path !== 'string' || !this.releasing) {
+      answer({ refused: ask.v === RELEASE_VERSION ? 'busy' : 'version' });
+      return;
+    }
+    const release: Release = { state: 'blocking' };
+    this.releases.set(ask.id, release);
+    const joined = this.joinedAsks.has(ask.id);
+    if (!joined)
+      release.timer = setTimeout(() => this.releaseEnded(ask.id, 'expired'), RELEASE_LEASE_MS);
+    try {
+      release.end = joined ? () => {} : await this.releasing(ask.path, ask.reason);
+    } catch {
+      this.releaseEnded(ask.id, 'ended');
+      answer({ refused: 'busy' });
+      return;
+    }
+    if (release.state !== 'blocking') {
+      const expired = release.state === 'expired';
+      this.releases.delete(ask.id);
+      release.state = 'ended';
+      release.end(false);
+      if (expired) answer({ refused: 'expired' });
+      return;
+    }
+    release.state = 'acked';
+    answer({ ok: true });
+    void this.locks?.request(ask.asker, async () => {
+      if (!this.releases.has(ask.id)) return;
+      await new Promise((resolve) => setTimeout(resolve, RELEASE_SETTLE_MS));
+      const left = this.releases.get(ask.id);
+      if (left) this.releaseEnded(ask.id, left.state === 'committed' ? 'replaced' : 'ended');
+    });
+  }
+
+  private releaseHeard(data: WatchMessage): void {
+    const id = data.releaseCommit ?? data.releaseAbort ?? data.releaseDone;
+    const release = id === undefined ? undefined : this.releases.get(id);
+    if (id === undefined || !release) return;
+    if (data.releaseDone !== undefined) {
+      if (release.state === 'committed') this.releaseEnded(id, 'replaced');
+      return;
+    }
+    if (data.releaseAbort !== undefined) {
+      this.releaseEnded(id, 'ended');
+      return;
+    }
+    const ok = release.state === 'acked';
+    if (ok) {
+      clearTimeout(release.timer);
+      release.state = 'committed';
+    }
+    this.channel.postMessage({
+      releaseCommitted: id,
+      tab: this.tab,
+      ...(ok ? { ok: true } : { refused: 'expired' }),
+    });
+  }
+
+  private releaseEnded(id: string, how: 'expired' | 'ended' | 'replaced'): void {
+    const release = this.releases.get(id);
+    if (!release) return;
+    clearTimeout(release.timer);
+    const expired = how === 'expired';
+    release.state = expired ? 'expired' : 'ended';
+    if (!expired) this.releases.delete(id);
+    const end = release.end;
+    release.end = undefined;
+    end?.(how === 'replaced');
   }
 
   private arrived(peer: string): void {

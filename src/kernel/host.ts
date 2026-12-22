@@ -573,6 +573,7 @@ function heldBy(process: WasmProcess, holds: HeldPaths, replacements?: Replaceme
   process.handleAccess = (handle) => holds.accessOf(handle);
   process.handleIdentity = (handle) => holds.heldIdentity(handle);
   process.handleRef = holds.refOf.bind(holds);
+  process.handleReplaced = holds.isReplaced.bind(holds);
   if (replacements) process.replacements = replacements;
 }
 
@@ -611,6 +612,7 @@ function holdingToken(
     heldRef: holds.refOf.bind(holds),
     boundIno: holds.boundIno.bind(holds),
     retired: holds.isRetired.bind(holds),
+    replaced: holds.isReplaced.bind(holds),
     heldIdentity: holds.heldIdentity.bind(holds),
     trust: holds.trust.bind(holds),
     keptFor: (handle) => holds.keptFor(handle),

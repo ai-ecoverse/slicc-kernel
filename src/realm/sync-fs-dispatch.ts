@@ -1135,6 +1135,15 @@ function boundTo(entry: SyncFsTokenEntry, handle?: number): BoundOptions | undef
 
 async function keptOr(entry: SyncFsTokenEntry, path: string, handle?: number): Promise<string> {
   if (handle !== undefined) {
+    const gate = entry.replacements?.released?.(entry.heldAt?.(handle) ?? path);
+    if (gate !== undefined)
+      await gate.catch(() => {
+        throw syncError('EBUSY', path);
+      });
+    if (entry.replaced?.(handle)) {
+      staleFds++;
+      throw syncError('ESTALE', path);
+    }
     const hidden = entry.keptFor?.(handle)?.hidden;
     if (hidden !== undefined) return hidden;
     if (entry.heldRef?.(handle) !== undefined) return entry.heldAt?.(handle) ?? path;

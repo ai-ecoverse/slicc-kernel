@@ -26,11 +26,13 @@ import { PathMap } from './path-map.ts';
 import { PrivatePaths, PrivateRename } from './private-rename.ts';
 import { holdsProtected, isProtected } from './protect.ts';
 import {
+  type Joining,
   type KeepHandlers,
   type LockManagerLike,
   lockManager,
   type PeerRename,
   RENAME_ACK_MAX_MS,
+  type Releasing,
   type RemoteChange,
   type RemoteListener,
   RemoteWatch,
@@ -761,6 +763,18 @@ export class OpfsFs implements KernelFs {
 
   remoteChanges(listener: RemoteListener): () => void {
     return this.remote?.listen(listener) ?? (() => {});
+  }
+
+  onRelease(releasing: Releasing): void {
+    if (this.remote) this.remote.releasing = releasing;
+  }
+
+  joinReleases(joining: Joining): Promise<void> | undefined {
+    return this.remote?.joinReleases(joining);
+  }
+
+  writesLanded(path: string): Promise<void> {
+    return this.writesDrained(normalizePath(path));
   }
 
   announceHolds(
