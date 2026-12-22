@@ -1151,6 +1151,7 @@ export function useFifoOpens(
 }
 
 export function useDevRemoval(Fs: ProcessFs): void {
+  useGeneratedNames(Fs);
   const fs = Fs as unknown as RemovalFs;
   for (const name of ['unlink', 'rmdir'] as const) {
     const remove = fs[name];
@@ -1972,6 +1973,34 @@ function refusedCreation(
   }
 }
 
+interface CreatingFs {
+  sliccCreating?: boolean;
+  sliccCred?: { euid: number };
+  mayCreate?(dir: object, name: string): number;
+  getPath?(node: object): string;
+}
+
+function useGeneratedNames(Fs: ProcessFs): void {
+  const fs = Fs as CreatingFs;
+  const { mayCreate, getPath } = fs;
+  if (!mayCreate || !getPath) return;
+  fs.mayCreate = (dir, name) => {
+    const code = mayCreate.call(fs, dir, name);
+    if (code || !fs.sliccCreating) return code;
+    const refused = devCreation(absoluteOf(name, getPath.call(fs, dir)), fs.sliccCred);
+    return refused ? wasiErrno(refused) : 0;
+  };
+}
+
+function creatingIn(Fs: ProcessFs, create: () => number): number {
+  Fs.sliccCreating = true;
+  try {
+    return create();
+  } finally {
+    Fs.sliccCreating = false;
+  }
+}
+
 function renameCreations(
   imports: WebAssembly.Imports,
   fs: () => ProcessFs | undefined,
@@ -2000,7 +2029,7 @@ function renameCreations(
             const sent: PathArg[] = [...args];
             sent[source] = copies[0] as PathArg;
             sent[dest] = copies[1] as PathArg;
-            return forward(own, ...sent);
+            return creatingIn(Fs, () => forward(own, ...sent));
           })
       );
     });
@@ -2085,7 +2114,8 @@ export function devCreations(
     return withOperandLengths(Fs, [target], () => {
       const refused = refusedCreation(Fs, dirfd, target.name, create);
       if (refused !== 0) return refused;
-      return once(Fs, stack, heap, [target], ([copy]) => made(copy as PathArg));
+      const run = () => once(Fs, stack, heap, [target], ([copy]) => made(copy as PathArg));
+      return create ? creatingIn(Fs, run) : run();
     });
   };
   for (const name of [

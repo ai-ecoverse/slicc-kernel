@@ -201,6 +201,7 @@ export interface KernelFs {
   protect?(prefixes: readonly string[], versions?: boolean): void;
   unguarded?(): KernelFs;
   noLinks?(): KernelFs;
+  programs?(): KernelFs;
   mayChange?(path: string, follow: boolean, whole?: boolean): Promise<void>;
   mayWrite?(path: string): Promise<void>;
   commandTarget?(path: string): Promise<string | undefined>;
