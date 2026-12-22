@@ -213,7 +213,7 @@ const HELD = [
 ].join('\n');
 
 for (const [name, change, show, want] of [
-  ['renamed', 'mv f g; printf new > f', 'cat g; echo; cat f', [RECORD, 'new']],
+  ['renamed', 'mv f g; bash -c "printf new > f"', 'cat g; echo; cat f', [RECORD, 'new']],
   ['unlinked', 'rm f; printf new > f', 'cat /dev/fd/7; echo; cat f', [RECORD, 'new']],
 ])
   test(
