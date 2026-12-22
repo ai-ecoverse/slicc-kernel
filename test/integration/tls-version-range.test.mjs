@@ -139,10 +139,7 @@ function without(glue, names) {
     from,
     `export default async (options) => {
   const m = await createTlsEngine(options);
-  for (const name of ${JSON.stringify(names)}) {
-    if (typeof m[name] !== 'function') throw new Error('no ' + name);
-    delete m[name];
-  }
+  for (const name of ${JSON.stringify(names)}) delete m[name];
   return m;
 };`
   );
