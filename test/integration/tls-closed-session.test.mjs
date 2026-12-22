@@ -34,22 +34,40 @@ async function overlapping(ctx, l, server, client, rounds) {
   out.push(await text(mine.readable));
   return out;
 }
+async function step(stage, run) {
+  const signal = AbortSignal.timeout(10000);
+  const late = new Promise((_, fail) => {
+    signal.addEventListener('abort', () => fail(signal.reason), { once: true });
+  });
+  try {
+    return await Promise.race([run(signal), late]);
+  } catch (e) {
+    throw { stage, name: e.name, code: e.code, detail: e.detail };
+  }
+}
 async function listening(ctx, l, client, rounds) {
-  const plain = () => ctx.net.connect({ host: '127.0.0.1', port: l.port });
-  const accept = () => l.accept({ signal: AbortSignal.timeout(10000) });
+  const plain = (at) =>
+    step(at + ': connect', (signal) => ctx.net.connect({ host: '127.0.0.1', port: l.port, signal }));
+  const dial = (at, socket) =>
+    step(at + ': client handshake', (signal) => ctx.net.connect({ socket, tls: client, signal }));
+  const accept = (at) => step(at + ': accept', (signal) => l.accept({ signal }));
+  const close = (at, side, conn) => step(at + ': ' + side + ' close', () => conn.close());
   const out = [];
-  let mine = await ctx.net.secure(await plain(), client);
-  let theirs = await accept();
+  let [theirs, mine] = await Promise.all([
+    accept('opening'),
+    plain('opening').then((socket) => dial('opening', socket)),
+  ]);
   for (let i = 0; i < rounds; i++) {
-    await mine.close();
+    const at = 'round ' + i;
+    await close(at, 'client', mine);
     await pause();
-    const next = await plain();
+    const next = await plain(at);
     await pause();
-    await theirs.close();
+    await close(at, 'server', theirs);
     await pause();
-    mine = await ctx.net.secure(next, client);
+    mine = await dial(at, next);
     out.push(\`dialled \${mine.tls.protocol}\`);
-    theirs = await accept();
+    theirs = await accept(at);
     out.push(\`accepted \${theirs.tls.protocol}\`);
   }
   return out;
@@ -67,7 +85,7 @@ export default async function main(ctx) {
       out = await listening(ctx, l, { ca, servername: 'a.test' }, times);
     }
   } catch (e) {
-    out = { name: e.name, code: e.code, detail: e.detail };
+    out = { stage: e.stage, name: e.name, code: e.code, detail: e.detail };
   }
   await ctx.write(1, JSON.stringify(out));
   ctx.exit(0);
