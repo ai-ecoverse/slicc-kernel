@@ -493,8 +493,8 @@ function openAt(ctx: EmContext, path: string, flags: number, mode: number): numb
 
 function openFile(ctx: EmContext, path: string, flags: number, mode: number): number {
   const { fds } = ctx.host;
-  if (flags & O_CREAT) refusedCreation(ctx, path);
   const alias = fdAlias(ctx, path);
+  if (flags & O_CREAT && (alias === undefined || !fds.find(alias))) refusedCreation(ctx, path);
   const target = alias !== undefined && alias > 2 ? `/dev/fd/${alias}` : path;
   const reopened = alias === undefined ? undefined : reopenAlias(ctx, alias, flags, mode);
   if (reopened !== undefined) return reopened;
