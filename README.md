@@ -156,6 +156,8 @@ The Worker needs a Worker Loader binding and a SQLite-backed Durable Object clas
 
 `createNodeKernel({ blocking: 'async', emscripten: 'kernel' })` runs the same runtime on Node, for tests.
 
+This runtime brings its own version of the functions an Emscripten program imports, instead of running the program's glue. `@ai-ecoverse/slicc-kernel/emscripten-imports.json` lists them. A program that imports a function outside the list doesn't start, and one listed under `unsupported` is there but always fails.
+
 ## Commands
 
 Commands come from installed packages in npm's `node_modules` layout. A package names its commands in a `slicc` block in `package.json`:
@@ -248,6 +250,8 @@ project        /mnt/project  hostfs  ro           0 0
 ```
 
 Renaming a mount point, or a directory that contains one, fails with `EBUSY`: unmount, rename, then mount again.
+
+On a `hostfs` folder owned by another user, as seven mounts a linked folder for the cone, root can make directories and files below the top level only when the host binds each create to the directory it checked (`checkedMkdir` and `checkedCreate` in its grant). A host without them keeps the stricter rule: every directory above the new entry must be root's or the caller's.
 
 ## Users and permissions
 
