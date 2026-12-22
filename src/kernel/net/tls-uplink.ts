@@ -38,6 +38,7 @@ export interface SecureProcess {
   net: LoopbackNet;
   sealed?: SealedBroker | undefined;
   stamp?(): Promise<SealedCaller>;
+  caller(): Promise<SealedCaller>;
   cred?(): { pid: number };
   blocking(): AbortSignal;
   cancelled?: AbortSignal;
@@ -431,7 +432,8 @@ export async function connectSecure(
   let info: TlsClientInfo | undefined;
   const { make, abandon } = secure(await prepare(support, req, servername), { proc, port });
   try {
-    await socket.connectSecure({ family: 'inet', host: address, port }, route, async (conn) => {
+    const target = { family: 'inet', host: address, port } as const;
+    await socket.connectSecure(target, route, await proc.caller(), async (conn) => {
       info = await conn.upgrade(make);
     });
   } finally {

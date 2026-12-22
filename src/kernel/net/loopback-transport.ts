@@ -192,7 +192,7 @@ export class KernelLoopback {
       void socket.connect(
         { family: 'inet', host: '127.0.0.1', port },
         false,
-        this.cred(),
+        { ...this.cred(), ...(stamp ? { caller: stamp } : {}) },
         stamp,
         false
       );

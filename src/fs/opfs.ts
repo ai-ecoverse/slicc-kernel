@@ -2529,10 +2529,31 @@ export class OpfsFs implements KernelFs {
       this.rewrite(handle, target, path, content)
     );
     if (bound !== UNBOUND) return;
-    const [file, existed, target] = await this.fileFor(path, owner?.existing !== true);
-    if (!existed) await this.stampNew(target, owner, false);
+    const create = owner?.existing !== true;
+    const make = async () => {
+      const found = await this.fileFor(path, create);
+      if (!found[1]) await this.stampNew(found[2], owner, false);
+      return found;
+    };
+    const [file, existed, target] = await (create && this.shared()
+      ? this.makingAmongPeers(path, make)
+      : make());
     if (!existed && content.length === 0) return;
     await this.rewrite(file, target, path, content);
+  }
+
+  private async makingAmongPeers<T>(path: string, make: () => Promise<T>): Promise<T> {
+    const [target, existed] = await this.writeTarget(path);
+    if (existed) return make();
+    const parent = await this.dir(parentOf(target));
+    return this.locked(
+      target,
+      () => {
+        this.forget(target);
+        return make();
+      },
+      parent
+    );
   }
 
   private async rewrite(

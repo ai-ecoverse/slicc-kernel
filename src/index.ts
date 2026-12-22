@@ -217,6 +217,7 @@ export {
   type FetchTransportOptions,
   fetchTransport,
   type HeaderList,
+  type NetworkCaller,
   type NetworkExit,
   type NetworkRedirectPolicy,
   type NetworkRequest,

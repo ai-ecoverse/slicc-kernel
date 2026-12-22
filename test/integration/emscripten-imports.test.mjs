@@ -14,32 +14,24 @@ const MODES = [
   ['on the async (JSPI) host', { blocking: 'async' }],
 ];
 
-const EXCEPTIONS = [
-  '__cxa_begin_catch',
-  '__cxa_end_catch',
-  '__cxa_find_matching_catch_2',
-  '__cxa_find_matching_catch_3',
-  '__cxa_find_matching_catch_6',
-  '__cxa_rethrow',
-  '__cxa_throw',
-  '__cxa_uncaught_exceptions',
-  '__resumeException',
-  'llvm_eh_typeid_for',
-];
 const MISSING = {
-  'wasm-imagemagick': [
-    '__cxa_find_matching_catch_2',
-    '__resumeException',
-    '__syscall_fallocate',
-    '_munmap_js',
-  ],
-  'wasm-imagemagick-heif': [...EXCEPTIONS, '__syscall_fallocate', '_munmap_js'].sort(),
+  'wasm-imagemagick': ['__syscall_fallocate', '_munmap_js'],
+  'wasm-imagemagick-heif': ['__syscall_fallocate', '_munmap_js'],
 };
+const EXAMPLES = { __cxa_find_matching_catch_: '4', invoke_: 'vi' };
+const EXCEPTION_EXPORTS = [
+  '__cxa_can_catch',
+  '__cxa_decrement_exception_refcount',
+  '__cxa_get_exception_ptr',
+  '__cxa_increment_exception_refcount',
+  '_emscripten_tempret_set',
+  'setThrew',
+];
 
 const provided = ({ module, name }) =>
   list[module]?.includes(name) || list.prefixes[module]?.some((prefix) => name.startsWith(prefix));
 
-const program = (imports) => `(module
+const program = (imports, exports = []) => `(module
   ${imports.map(([module, name]) => `(import "${module}" "${name}" (func))`).join('\n  ')}
   (memory (export "memory") 2)
   (table (export "__indirect_function_table") 1 funcref)
@@ -52,13 +44,14 @@ const program = (imports) => `(module
   (func (export "_emscripten_stack_alloc") (param i32) (result i32)
     (global.set $sp (i32.and (i32.sub (global.get $sp) (local.get 0)) (i32.const -16)))
     (global.get $sp))
+  ${exports.map((name) => `(func (export "${name}"))`).join('\n  ')}
   (func (export "__main_argc_argv") (param i32 i32) (result i32) (i32.const 0)))`;
 
-async function started(t, options, imports) {
+async function started(t, options, imports, exports) {
   const kernel = await createNodeKernel({ emscripten: 'kernel', users: 'enforce', ...options });
   t.after(() => kernel.terminate());
   const wabt = await wabtInit();
-  const mod = wabt.parseWat('importer.wat', program(imports));
+  const mod = wabt.parseWat('importer.wat', program(imports, exports));
   const at = '/node_modules/importer';
   await kernel.writeFile(`${at}/main.wasm`, new Uint8Array(mod.toBinary({}).buffer));
   mod.destroy();
@@ -84,15 +77,39 @@ for (const [where, options] of MODES)
   }, async (t) => {
     const all = ['env', 'wasi_snapshot_preview1'].flatMap((module) => [
       ...list[module].map((name) => [module, name]),
-      ...(list.prefixes[module] ?? []).map((prefix) => [module, `${prefix}vi`]),
+      ...(list.prefixes[module] ?? []).map((prefix) => [module, `${prefix}${EXAMPLES[prefix]}`]),
     ]);
-    assert.deepEqual(await started(t, options, all), { status: 0, stdout: '', stderr: '' });
+    assert.deepEqual(await started(t, options, all, EXCEPTION_EXPORTS), {
+      status: 0,
+      stdout: '',
+      stderr: '',
+    });
     const other = await started(t, options, [['env', '__syscall_unlisted']]);
     assert.equal(other.status, 126);
     assert.match(other.stderr, /does not provide env\.__syscall_unlisted\n/);
   });
 
-test("every Emscripten package this repository tests with imports only functions on the published list, except ImageMagick's C++ exceptions, munmap and fallocate (#2780)", async () => {
+for (const [where, options] of MODES)
+  test(`a C++ program ${where} that lacks an export its exceptions need is refused by name (#2816)`, {
+    ...TIMEOUT,
+    skip: options.blocking && !JSPI ? 'this Node has no WebAssembly.Suspending (JSPI)' : false,
+  }, async (t) => {
+    const imports = [
+      ['env', '__cxa_throw'],
+      ['env', '__cxa_find_matching_catch_3'],
+    ];
+    const exports = ['__cxa_increment_exception_refcount', '_emscripten_tempret_set'];
+    const { status, stderr } = await started(t, options, imports, exports);
+    assert.deepEqual(
+      [status, stderr],
+      [
+        126,
+        'importer: cannot start: its C++ exceptions need exports it does not have: __cxa_can_catch\n',
+      ]
+    );
+  });
+
+test("every Emscripten package this repository tests with imports only functions on the published list, except ImageMagick's munmap and fallocate (#2780)", async () => {
   const json = async (url) => JSON.parse(await readFile(url, 'utf8'));
   const { devDependencies } = await json(new URL('package.json', root));
   const missing = {};

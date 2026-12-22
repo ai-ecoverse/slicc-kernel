@@ -4,7 +4,13 @@ import { toHostLoopback } from './loopback-names.ts';
 import { type KernelLoopback, LOOPBACK_TRAITS } from './loopback-transport.ts';
 import { NO_TRANSPORT } from './network.ts';
 import { PlaceholderRefused } from './placeholder-floor.ts';
-import { FORBIDDEN_HEADER, type HeaderList, type RealmTransport } from './transport.ts';
+import {
+  FORBIDDEN_HEADER,
+  type HeaderList,
+  type RealmTransport,
+  type RealmTransportRequest,
+  type RealmTransportResponse,
+} from './transport.ts';
 import { WS_OPS, WsHandles, type WsSyscall } from './ws-syscalls.ts';
 
 export interface HttpRequestBody {
@@ -129,17 +135,21 @@ export class HttpHandles {
 
   private readonly stamp: (() => Promise<SealedCaller | undefined>) | undefined;
 
+  private readonly identify: (() => Promise<SealedCaller | undefined>) | undefined;
+
   constructor(
     transport: RealmTransport,
     owner?: number,
     local?: KernelLoopback,
-    stamp?: () => Promise<SealedCaller | undefined>
+    stamp?: () => Promise<SealedCaller | undefined>,
+    identify?: () => Promise<SealedCaller | undefined>
   ) {
     this.transport = transport;
     this.owner = owner;
     this.local = local;
     this.stamp = stamp;
-    this.ws = new WsHandles(transport, () => ++this.nextHandle, local);
+    this.identify = identify;
+    this.ws = new WsHandles(transport, () => ++this.nextHandle, local, { owner, identify });
   }
 
   syscall(req: HttpSyscall): Promise<SyncFsResult> {
@@ -214,11 +224,19 @@ export class HttpHandles {
     return { handle, head: entry.head };
   }
 
-  private async caller(): Promise<SealedCaller | undefined> {
-    const caller = await this.stamp?.();
-    if (this.stamp && !caller)
+  private async known(
+    look: (() => Promise<SealedCaller | undefined>) | undefined
+  ): Promise<SealedCaller | undefined> {
+    const caller = await look?.();
+    if (look && !caller)
       throw Object.assign(new Error('the calling process is gone'), { code: 'ESRCH' });
     return caller;
+  }
+
+  private async outside(request: RealmTransportRequest): Promise<RealmTransportResponse> {
+    const stamp = await this.known(this.stamp);
+    const caller = await this.known(this.identify);
+    return this.transport.fetch(request, this.owner, stamp, ...(caller ? [caller] : []));
   }
 
   private async respond(handle: number, req: HttpRequestBody, entry: Open): Promise<SyncFsResult> {
@@ -234,7 +252,7 @@ export class HttpHandles {
       };
       const response =
         port === undefined
-          ? await this.transport.fetch(request, this.owner, await this.caller())
+          ? await this.outside(request)
           : await (this.local as KernelLoopback).fetch(request, port);
       entry.body = response.body[Symbol.asyncIterator]();
       entry.cancel = () => response.cancel();

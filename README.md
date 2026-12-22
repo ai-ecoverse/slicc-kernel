@@ -24,7 +24,7 @@ npm install @ai-ecoverse/slicc-kernel
 - **The kernel runs in a dedicated worker the page owns**, with one nested worker per process. A `SharedWorker` can't host it, because Chromium never isolates one.
 - **The CSP must allow `eval` and `blob:` workers** (`worker-src 'self' blob:`): processes evaluate Emscripten glue with `new Function` and run from a pinned `blob:` copy of the process worker, so updating the package under a running kernel never mixes versions.
 - **Programs are npm packages in OPFS**, under `/node_modules` by default (see [Commands](#commands)). [homescoop](https://github.com/ai-ecoverse/homescoop) builds them. HTTPS from programs also needs [`@ai-ecoverse/wasm-tls-engine`](https://www.npmjs.com/package/@ai-ecoverse/wasm-tls-engine) there.
-- **The Node entry needs Node 26 or later.**
+- **The Node entry needs Node 26.12.1 or later.**
 
 ## Quick start
 
@@ -106,7 +106,7 @@ All clients share one process table, so a terminal on the page can `ps` and `kil
 
 ### Headless in Node, for tests
 
-`@ai-ecoverse/slicc-kernel/node` runs the same kernel in Node 26 or later, without a browser, so packages built for SLICC can test against it. It's a testing entry, not a supported runtime: there's no OPFS, and JS programs get the same guard as in the page but no sandbox.
+`@ai-ecoverse/slicc-kernel/node` runs the same kernel in Node 26.12.1 or later, without a browser, so packages built for SLICC can test against it. It's a testing entry, not a supported runtime: there's no OPFS, and JS programs get the same guard as in the page but no sandbox.
 
 ```js
 import { createNodeKernel, nodeTransport } from '@ai-ecoverse/slicc-kernel/node';
@@ -189,8 +189,9 @@ await kernel.run(['curl', '-sS', 'https://registry.npmjs.org/@ai-ecoverse/wasm-b
 - **The proxy:** programs start with `http_proxy` and `https_proxy` set to the kernel's proxy on `127.0.0.1:3128`, which ends TLS with a certificate from the kernel's own CA and hands each request to the transport, as JS programs' `fetch` does.
 - **Transports:** `fetchTransport()` is the page's `fetch`, bound by CORS, and `nodeTransport()` is Node's. An embedder with a way around CORS, such as slicc-extension or a linked slicc-cli, passes its own. Without one, every request gets `502`.
 - **The host machine** is `host.slicc.internal`, as `host.docker.internal` is in Docker. `localhost` stays the kernel's own loopback.
-- **DNS:** the kernel answers names itself on `127.0.0.53`, from `/etc/hosts`, its own names and the uplink. Other names go to the uplink's nameserver or a DNS-over-HTTPS forwarder (`network.doh`) when there is one; otherwise they fail and nothing leaves the kernel.
+- **DNS:** the kernel answers names itself on `127.0.0.53`, from `/etc/hosts`, its own names and the uplink. Other names go to the uplink's nameserver or a DNS-over-HTTPS forwarder (`network.doh`) when there is one; otherwise they fail and nothing leaves the kernel. Programs share lookups and cached answers, so one `uplink.resolve` can stand for several processes or none, and it isn't told who asked.
 - **Uplink:** `network.uplink` gives the kernel a page-owned way into another network, such as a tailnet. It supplies names, routes and raw TCP (and optionally UDP), so programs can speak any protocol to hosts it routes.
+- **Who is asking:** `transport.fetch`, `transport.websocket`, `uplink.dial` and `uplink.udp` get the calling process as their last argument: pid, user, groups and tags, which a program can't forge. For UDP that is the process whose send opens the flow. A call from a process the kernel can't identify fails with `ESRCH` before the hook is asked. With `via: 'proxy'` it is the process that connected to the proxy, which isn't always the one that sent the request. It is missing only for the kernel's own DNS lookups and a client's own requests.
 
 ### Browser automation (CDP)
 
@@ -232,7 +233,7 @@ It only takes effect while every kernel tab on the root was started with `holdFi
 
 ### Mounts
 
-`kernel.mount({ type, source, target, options })` mounts a file system on an existing directory, for every process. `kernel.umount(target)` and `kernel.mounts()` do what you'd expect, and programs can also call `mount(2)` themselves unless `processMounts: false`.
+`kernel.mount({ type, source, target, options })` mounts a file system on an existing directory, for every process. `kernel.umount(target)` and `kernel.mounts()` do what you'd expect, and programs can also call `mount(2)` themselves unless `processMounts: false`. `processMounts` can also be a function that decides each such mount and unmount: it gets the request and, as `caller`, the process that asked (pid, user, groups and tags), which a program can't forge.
 
 | type | what it is |
 | --- | --- |

@@ -46,7 +46,7 @@
      src/fs/opfs.ts OpfsFs.staled c0fa7a21
      src/fs/opfs.ts OpfsFs.boundWrite 8082770a
      src/fs/opfs.ts OpfsFs.pwrite 34d7bd66
-     src/fs/opfs.ts OpfsFs.writeFile 8b26fbc1
+     src/fs/opfs.ts OpfsFs.writeFile 8e54210a
      src/fs/opfs.ts OpfsFs.copyBytes 4a7c450e
      src/fs/opfs.ts OpfsFs.restamp b0c850f8
      src/fs/file-bindings.ts FileBindings.refOf d2ba913d
@@ -55,7 +55,7 @@
      src/realm/sync-fs-dispatch.ts openedRef 1e29898b
      src/realm/sync-fs-dispatch.ts keptOr 0a1ce7a5
      src/kernel/vfs-file.ts VfsNodes.open fd4fc6ea
-     src/kernel/vfs-file.ts VfsNodes.claimed b582cc89
+     src/kernel/vfs-file.ts VfsNodes.claimed 47af201e
      src/kernel/vfs-file.ts holdingObject 6abf22a1
 *)
 EXTENDS Naturals, FiniteSets

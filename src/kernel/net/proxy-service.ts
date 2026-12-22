@@ -34,6 +34,7 @@ import { toHostLoopback } from './loopback-names.ts';
 import { PlaceholderRefused } from './placeholder-floor.ts';
 import type {
   HeaderList,
+  NetworkCaller,
   RealmTransport,
   RealmTransportResponse,
   RealmWebSocket,
@@ -321,6 +322,12 @@ function timedSource(conn: KernelSocket, idle: Idle, stop: AbortSignal): ByteSou
     },
   };
 }
+function connectorOf({ peerCred }: KernelSocket): NetworkCaller | undefined {
+  if (!peerCred) return undefined;
+  if (!peerCred.caller) throw new KernelError('ESRCH', 'the connecting process is gone');
+  return { ...peerCred.caller, via: 'proxy' };
+}
+
 export function webSocketTarget(req: RequestHead): RequestHead {
   return { ...req, target: req.target.replace(/^ws(s?):/i, (_, s) => `http${s.toLowerCase()}:`) };
 }
@@ -513,6 +520,7 @@ export class RealmProxy {
   ): Promise<RealmTransportResponse> {
     const sent = BODILESS_METHODS.has(req.method) ? undefined : body;
     try {
+      const caller = connectorOf(socket);
       const fetching = this.options.transport.fetch(
         {
           url: toHostLoopback(url),
@@ -522,7 +530,8 @@ export class RealmProxy {
           signal,
         },
         socket.peerCred?.pid,
-        socket.peerStamp
+        socket.peerStamp,
+        ...(caller ? [caller] : [])
       );
       return await untilAborted(fetching, signal);
     } catch (e) {
@@ -629,12 +638,14 @@ export class RealmProxy {
     void watchHangup(ctx.socket, hangup, waiting.signal);
     let socket: RealmWebSocket;
     try {
-      socket = await transport.websocket({
+      const request = {
         url: toHostLoopback(href).replace(/^http/, 'ws'),
         protocols,
         headers: forwardRequestHeaders(req.headers),
         signal: AbortSignal.any([this.stop.signal, hangup.signal]),
-      });
+      };
+      const caller = connectorOf(ctx.socket);
+      socket = await transport.websocket(request, ctx.socket.peerCred?.pid, caller);
     } catch (e) {
       waiting.abort();
       const status = e instanceof PlaceholderRefused ? e.status : 502;

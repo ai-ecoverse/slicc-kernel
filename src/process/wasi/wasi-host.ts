@@ -1730,8 +1730,7 @@ export class WasiHost {
         if (oflags & OFLAGS.CREAT && (slashed(raw) || dotted(raw))) {
           this.creating(dirfd, raw, (oflags & OFLAGS.EXCL) !== 0);
         }
-        try {
-          const asked = this.lookup(dirfd, raw, undefined, followsOpen(follow, oflags));
+        const open = (asked: string) => {
           const alias = this.fdAlias(asked);
           if (alias && !alias.stdio) this.openFd(alias.fd);
           const path = alias && !alias.stdio ? `/dev/fd/${alias.fd}` : asked;
@@ -1740,14 +1739,15 @@ export class WasiHost {
             .view()
             .setUint32(out, fds.open(path, oflags, rights, fdflags, undefined, !follow), true);
           if (fds.created) this.created(path, 0o666);
+        };
+        try {
+          open(this.lookup(dirfd, raw, undefined, followsOpen(follow, oflags)));
         } catch (err) {
           if ((err as { code?: string }).code !== 'ENOENT') throw err;
           const joined = raw.startsWith('/') ? raw : `${fds.dir(dirfd).path}/${raw}`;
-          const resolved = this.resolveForDev(joined, follow);
+          const resolved = this.openTarget(joined, follow);
           if (!resolved) throw err;
-          mem
-            .view()
-            .setUint32(out, fds.open(resolved, oflags, rights, fdflags, undefined, !follow), true);
+          open(resolved);
         }
       },
       path_filestat_get: (dirfd: number, lookup: number, p: number, l: number, out: number) =>
@@ -2340,6 +2340,13 @@ export class WasiHost {
     } catch {
       return undefined;
     }
+  }
+
+  private openTarget(path: string, follow: boolean): string | undefined {
+    if (!follow) return this.resolveForDev(path, false);
+    const real = physicalLeaf(this.o.fs, path);
+    if (real === undefined || real === path) return undefined;
+    return inDev(real) || this.fdAlias(real) ? real : undefined;
   }
 
   private writeSiginfo(at: number, sig: number, tid: number, waited = true): boolean {

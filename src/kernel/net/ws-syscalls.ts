@@ -1,8 +1,14 @@
 import type { SyncFsResult } from '../../realm/sync-fs-wire.ts';
+import type { SealedCaller } from '../sealed.ts';
 import { toHostLoopback } from './loopback-names.ts';
 import type { KernelLoopback } from './loopback-transport.ts';
 import { NO_WEBSOCKET } from './proxy-service.ts';
-import type { HeaderList, RealmTransport, RealmWebSocket } from './transport.ts';
+import type {
+  HeaderList,
+  RealmTransport,
+  RealmWebSocket,
+  RealmWebSocketRequest,
+} from './transport.ts';
 
 export type WsSyscall =
   | { op: 'net-ws-open'; url: string; protocols: string[]; headers: HeaderList }
@@ -46,16 +52,28 @@ function fail(errno: string, text: string): SyncFsResult {
   return { ok: false, errno, message: text };
 }
 
+export interface WsCaller {
+  owner?: number | undefined;
+  identify?: (() => Promise<SealedCaller | undefined>) | undefined;
+}
+
 export class WsHandles {
   private readonly transport: RealmTransport;
   private readonly open = new Map<number, OpenSocket>();
   private readonly next: () => number;
   private readonly local: KernelLoopback | undefined;
+  private readonly caller: WsCaller;
 
-  constructor(transport: RealmTransport, next: () => number, local?: KernelLoopback) {
+  constructor(
+    transport: RealmTransport,
+    next: () => number,
+    local?: KernelLoopback,
+    caller: WsCaller = {}
+  ) {
     this.transport = transport;
     this.next = next;
     this.local = local;
+    this.caller = caller;
   }
 
   owns(handle: number): boolean {
@@ -102,10 +120,7 @@ export class WsHandles {
     try {
       socket =
         port === undefined
-          ? await (transport.websocket as NonNullable<RealmTransport['websocket']>)({
-              url: toHostLoopback(req.url),
-              ...open,
-            })
+          ? await this.outside({ url: toHostLoopback(req.url), ...open })
           : await (local as KernelLoopback).websocket({ url: req.url, ...open }, port);
     } catch (e) {
       return fail(errnoOf(e), message(e));
@@ -127,6 +142,15 @@ export class WsHandles {
     });
     entry.messages = socket.messages[Symbol.asyncIterator]();
     return { ok: true, kind: 'json', json: { protocol: socket.protocol } };
+  }
+
+  private async outside(request: RealmWebSocketRequest): Promise<RealmWebSocket> {
+    const { owner, identify } = this.caller;
+    const caller = await identify?.();
+    if (!caller) throw Object.assign(new Error('the calling process is gone'), { code: 'ESRCH' });
+    request.signal.throwIfAborted();
+    const open = this.transport.websocket as NonNullable<RealmTransport['websocket']>;
+    return open.call(this.transport, request, owner, caller);
   }
 
   private async recv(socket: RealmWebSocket, entry: OpenSocket): Promise<SyncFsResult> {
