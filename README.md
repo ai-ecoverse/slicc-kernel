@@ -24,7 +24,7 @@ npm install @ai-ecoverse/slicc-kernel
 - **The kernel runs in a dedicated worker the page owns**, with one nested worker per process. A `SharedWorker` can't host it, because Chromium never isolates one.
 - **The CSP must allow `eval` and `blob:` workers** (`worker-src 'self' blob:`): processes evaluate Emscripten glue with `new Function` and run from a pinned `blob:` copy of the process worker, so updating the package under a running kernel never mixes versions.
 - **Programs are npm packages in OPFS**, under `/node_modules` by default (see [Commands](#commands)). [homescoop](https://github.com/ai-ecoverse/homescoop) builds them. HTTPS from programs also needs [`@ai-ecoverse/wasm-tls-engine`](https://www.npmjs.com/package/@ai-ecoverse/wasm-tls-engine) there.
-- **The Node entry needs Node 26 or later.**
+- **The Node entry needs Node 26.12.1 or later.**
 
 ## Quick start
 
@@ -106,7 +106,7 @@ All clients share one process table, so a terminal on the page can `ps` and `kil
 
 ### Headless in Node, for tests
 
-`@ai-ecoverse/slicc-kernel/node` runs the same kernel in Node 26 or later, without a browser, so packages built for SLICC can test against it. It's a testing entry, not a supported runtime: there's no OPFS, and JS programs get the same guard as in the page but no sandbox.
+`@ai-ecoverse/slicc-kernel/node` runs the same kernel in Node 26.12.1 or later, without a browser, so packages built for SLICC can test against it. It's a testing entry, not a supported runtime: there's no OPFS, and JS programs get the same guard as in the page but no sandbox.
 
 ```js
 import { createNodeKernel, nodeTransport } from '@ai-ecoverse/slicc-kernel/node';
