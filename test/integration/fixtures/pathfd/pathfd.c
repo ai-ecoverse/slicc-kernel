@@ -695,8 +695,8 @@ static void gone(const char *how) {
 
 static void links_left(const char *how) {
   struct stat st;
-  int fd = open("gone", O_CREAT | O_EXCL | O_RDWR, 0640);
-  if (write(fd, "abcdef", 6) != 6 || link("gone", "moved") || fstat(fd, &st) || dup2(fd, 80) != 80) { row("setup", 0); return; }
+  int fd = open("gone", O_RDWR);
+  if (fd < 0 || fstat(fd, &st) || dup2(fd, 80) != 80) { row("setup", 0); return; }
   row("two names", describes(fd, &st, 6, 2) && told(how, &st, 6, 2));
   row("one name", !unlink("gone") && describes(fd, &st, 6, 1) && told(how, &st, 6, 1));
   row("no name", !unlink("moved") && describes(fd, &st, 6, 0) && told(how, &st, 6, 0));

@@ -1,0 +1,13 @@
+{
+  "name": "fallocpass",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "fallocpass": {
+        "glue": "bin/fallocpass",
+        "wasm": "bin/fallocpass.wasm"
+      }
+    }
+  }
+}

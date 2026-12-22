@@ -14,7 +14,7 @@ const MODES = [
   ['on the async (JSPI) host', ASYNC, NO_JSPI],
 ];
 
-const FIXTURES = new Set(['pathfd', 'fallocfd']);
+const FIXTURES = new Set(['pathfd', 'fallocfd', 'fallocpass']);
 
 async function booted(t, options, ...packages) {
   const kernel = await createNodeKernel({ users: 'enforce', ...options });
@@ -60,6 +60,8 @@ done`;
 const ORDERS = ['after the pass', 'before the pass', 'by the child'].flatMap((when) =>
   ['unlink', 'rename', 'replace', 'over'].map((how) => `${how} ${when} ok`)
 );
+
+const NAMES = 'printf abcdef > gone; chmod 640 gone; ln gone moved; exec pathfd links $1';
 
 const LINKED = `printf abcdef > gone
 ln gone moved
@@ -121,9 +123,9 @@ for (const [where, options, skip] of MODES) {
       `an Emscripten program ${where} and the child it passes a file to by ${pass} get the same answers from fstat, with O_PATH and after a write too, whether the name goes before the pass, after it or by the child, and count the names left on a file system with hard links (#2779)`,
       how,
       async (t) => {
-        const run = await booted(t, options, 'pathfd');
+        const run = await booted(t, options, 'pathfd', 'wasm-bash', 'wasm-coreutils');
         assert.deepEqual(await run(['pathfd', 'gone', pass]), ORDERS);
-        const left = await run(['pathfd', 'links', pass], '/dev/shm');
+        const left = await run(['bash', '-c', NAMES, 'sh', pass], '/dev/shm');
         assert.deepEqual(left, ['two names ok', 'one name ok', 'no name ok']);
       }
     );
@@ -133,9 +135,9 @@ test(
   'posix_fallocate in a glue program grows a file it passed to a child, once its name is unlinked or renamed (#2779)',
   TIMEOUT,
   async (t) => {
-    const run = await booted(t, {}, 'fallocfd');
+    const run = await booted(t, {}, 'fallocfd', 'fallocpass');
     for (const how of ['unlink', 'rename'])
-      assert.deepEqual(await run(['fallocfd', 'passed', how]), ['ok', 'ok'], how);
+      assert.deepEqual(await run(['fallocpass', how]), ['ok', 'ok'], how);
   }
 );
 
