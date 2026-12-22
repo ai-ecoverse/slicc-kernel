@@ -7,7 +7,7 @@
    other tab writes, and an owner and mode set by whoever made it.
 
    PeerMake     the other tab makes the file with its bytes, its owner and mode. A kernel makes it
-                under the create lock; a whole-file write takes it too (OpfsFs.madeAmongPeers).
+                under the create lock; a whole-file write takes it too (OpfsFs.makingAmongPeers).
    PeerRemove   the other tab removes it.
    Look         the open looks whether the file is there (protectOpen, refuseReadonly) and then
                 checks what it may do: create in the directory, or open this file (mayOpen).
@@ -47,8 +47,9 @@
      src/fs/opfs.ts OpfsFs.createExclusive c17bdb05
      src/fs/opfs.ts OpfsFs.createInParent ac745ea8
      src/fs/opfs.ts OpfsFs.creating 4b73f615
-     src/fs/opfs.ts OpfsFs.writeFile bd28e94c
-     src/fs/opfs.ts OpfsFs.madeAmongPeers 506a3313
+     src/fs/opfs.ts OpfsFs.writeFile 8e54210a
+     src/fs/opfs.ts OpfsFs.makingAmongPeers d9cd54ee
+     src/fs/opfs.ts OpfsFs.locked 7a0d5309
 *)
 EXTENDS Naturals
 

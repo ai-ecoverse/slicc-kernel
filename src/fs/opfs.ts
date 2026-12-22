@@ -2464,24 +2464,30 @@ export class OpfsFs implements KernelFs {
     );
     if (bound !== UNBOUND) return;
     const create = owner?.existing !== true;
-    const made = create && this.shared() && (await this.madeAmongPeers(path, owner));
-    if (made && content.length === 0) return;
-    const [file, existed, target] = await this.fileFor(path, create);
-    if (!existed) await this.stampNew(target, owner, false);
+    const make = async () => {
+      const found = await this.fileFor(path, create);
+      if (!found[1]) await this.stampNew(found[2], owner, false);
+      return found;
+    };
+    const [file, existed, target] = await (create && this.shared()
+      ? this.makingAmongPeers(path, make)
+      : make());
     if (!existed && content.length === 0) return;
     await this.rewrite(file, target, path, content);
   }
 
-  private async madeAmongPeers(path: string, owner: NewOwner | undefined): Promise<boolean> {
+  private async makingAmongPeers<T>(path: string, make: () => Promise<T>): Promise<T> {
     const [target, existed] = await this.writeTarget(path);
-    if (existed) return false;
-    try {
-      await PLAIN.createExclusive.call(this, target, owner);
-      return true;
-    } catch (err) {
-      if ((err as { code?: unknown }).code !== 'EEXIST') throw err;
-      return false;
-    }
+    if (existed) return make();
+    const parent = await this.dir(parentOf(target));
+    return this.locked(
+      target,
+      () => {
+        this.forget(target);
+        return make();
+      },
+      parent
+    );
   }
 
   private async rewrite(
