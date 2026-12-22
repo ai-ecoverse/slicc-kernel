@@ -8,6 +8,7 @@ export interface WithheldOptions {
   sudo?: unknown;
   spawn?: unknown;
   readonly?: unknown;
+  network?: unknown;
   requests?: unknown;
   devices?: unknown;
 }
@@ -20,6 +21,7 @@ function flag(name: string, value: unknown): boolean | undefined {
 export function withheldBy(options: WithheldOptions): Withheld | undefined {
   const sudo = flag('sudo', options.sudo);
   const spawn = flag('spawn', options.spawn);
+  flag('network', options.network);
   if (flag('readonly', options.readonly)) {
     const { requests, devices } = options;
     for (const [name, value] of Object.entries({ sudo, spawn, requests, devices })) {

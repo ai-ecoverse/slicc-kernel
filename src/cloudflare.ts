@@ -1,5 +1,6 @@
 import { HOST_SOURCE, PROCESS_SOURCE } from 'slicc:cloudflare-sources';
 import { remoteWorker } from './async/remote-worker.ts';
+import { kernelSupports, supported } from './capabilities.ts';
 import { checkedLease, leaseHook } from './cdp/lease.ts';
 import type { MessagePortLike } from './client/protocol.ts';
 import { type ServedClient, serveClient } from './client/serve-client.ts';
@@ -203,6 +204,7 @@ function client(
   flush: () => void
 ): MessagePort {
   tagOption(tag);
+  supported(limits, kernelSupports);
   const withheld = withheldBy({ ...limits, requests, devices });
   const session = ++sessions;
   const endLease = launcher.cdp.bindClient(session, tag, requests || devices);
@@ -382,6 +384,7 @@ export async function createCloudflareKernel(
       addMember: (group, user) => guard(() => launcher.users.addMember(group, user)),
       removeMember: (group, user) => guard(() => launcher.users.removeMember(group, user)),
     },
+    supports: (name) => !terminated && kernelSupports(name),
     async connect(connectOptions = {}) {
       if (terminated) throw new Error(TERMINATED);
       const { user } = connectOptions;

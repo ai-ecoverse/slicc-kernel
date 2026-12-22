@@ -1,4 +1,5 @@
 import { fresh } from '../bytes.ts';
+import { PORT_CAPABILITIES } from '../capabilities.ts';
 import { portCdpHook } from '../cdp/port.ts';
 import { devicesAsker, devicesReplyOf } from '../devices-relay.ts';
 import { embedderAsker, embedderReplyOf } from '../embedder-relay.ts';
@@ -712,6 +713,7 @@ export function serveClient(port: MessagePortLike, host: ClientHost): ServedClie
         traits: transport.traits,
         ...(launcher.usersMode ? { users: launcher.usersMode } : {}),
         ...(host.lock ? { lock: host.lock } : {}),
+        ...(message.capabilities === true ? { capabilities: PORT_CAPABILITIES } : {}),
       },
     });
     watches.set(TRAITS_WATCH, traitsWatch(launcher, transport, send));
