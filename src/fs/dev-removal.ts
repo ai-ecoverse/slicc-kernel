@@ -9,6 +9,13 @@ export function inDevTree(path: string): boolean {
   return path === '/dev' || path.startsWith('/dev/');
 }
 
+const GENERATED =
+  /^\/dev\/(?:std(?:in|out|err)|fd|null|zero|full|u?random|tty(?:(?:USB|ACM)?\d+)?|ptmx|pts|sealed|clipboard|embedder|serial)(?:\/|$)/;
+
+export function generatedDev(path: string): boolean {
+  return path.startsWith('/dev/') && GENERATED.test(path);
+}
+
 export function inSys(path: string): boolean {
   return path === '/sys' || path.startsWith('/sys/');
 }
