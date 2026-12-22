@@ -630,8 +630,84 @@ static void change(const char *op, const char *on, off_t n) {
   puts(r < 0 ? strerror(errno) : "ok");
 }
 
+static int describes(int fd, const struct stat *want, off_t size, nlink_t links) {
+  struct stat st;
+  return same(fd, want) && !fstat(fd, &st) && st.st_uid == want->st_uid && st.st_gid == want->st_gid &&
+      st.st_size == size && st.st_blocks == 8 && st.st_nlink == links;
+}
+
+static int unname(const char *how) {
+  if (!strcmp(how, "unlink") || !strcmp(how, "replace")) {
+    if (unlink("gone")) return 1;
+  } else if (!strcmp(how, "rename")) return rename("gone", "moved") != 0;
+  if (!strcmp(how, "unlink")) return 0;
+  int fd = open("other", O_CREAT | O_EXCL | O_WRONLY, 0600);
+  return fd < 0 || write(fd, "1234", 4) != 4 || close(fd) || rename("other", "gone");
+}
+
+static int described(char **want) {
+  struct stat st = {.st_ino = strtoull(want[0], NULL, 10), .st_dev = atoi(want[1]), .st_mode = S_IFREG | 0640, .st_uid = atoi(want[2]), .st_gid = atoi(want[3])};
+  return !describes(80, &st, atoi(want[4]), atoi(want[5]));
+}
+
+static int passed(const char *how, char **args) {
+  pid_t child;
+  fflush(stdout);
+  if (!strcmp(how, "fork")) {
+    child = fork();
+    if (!child) _exit(args[1][0] == 'd' ? described(args + 2) : unname(args[2]));
+  } else if (posix_spawn(&child, "/usr/bin/pathfd", NULL, NULL, args, environ)) return 0;
+  return finished(child);
+}
+
+static int told(const char *how, const struct stat *want, off_t size, nlink_t links) {
+  char ino[24], dev[24], uid[24], gid[24], bytes[24], left[24];
+  snprintf(ino, sizeof ino, "%llu", (unsigned long long)want->st_ino);
+  snprintf(dev, sizeof dev, "%d", (int)want->st_dev);
+  snprintf(uid, sizeof uid, "%d", (int)want->st_uid);
+  snprintf(gid, sizeof gid, "%d", (int)want->st_gid);
+  snprintf(bytes, sizeof bytes, "%d", (int)size);
+  snprintf(left, sizeof left, "%d", (int)links);
+  char *args[] = {"pathfd", "described", ino, dev, uid, gid, bytes, left, NULL};
+  return passed(how, args);
+}
+
+static void gone(const char *how) {
+  static const char *const hows[] = {"unlink", "rename", "replace", "over"};
+  static const char *const whens[] = {"after the pass", "before the pass", "by the child"};
+  char name[64];
+  for (int i = 0; i < 12; i++) {
+    const char *change = hows[i % 4];
+    nlink_t links = i % 4 == 1;
+    struct stat st;
+    snprintf(name, sizeof name, "%s %s", change, whens[i / 4]);
+    unlink("gone");
+    unlink("moved");
+    int fd = open("gone", O_CREAT | O_EXCL | O_RDWR, 0640), ref = open("gone", O_PATH);
+    if (write(fd, "abcdef", 6) != 6 || fstat(fd, &st) || dup2(fd, 80) != 80) { row("setup", 0); return; }
+    char *args[] = {"pathfd", "unname", (char *)change, NULL};
+    int ok = i < 4 ? told(how, &st, 6, 1) && !unname(change) : i < 8 ? !unname(change) && told(how, &st, 6, links) : passed(how, args);
+    ok = ok && describes(fd, &st, 6, links) && describes(ref, &st, 6, links);
+    ok = ok && write(fd, "XY", 2) == 2 && describes(fd, &st, 8, links) && told(how, &st, 8, links);
+    row(name, ok && !close(fd) && !close(ref) && !close(80));
+  }
+}
+
+static void links_left(const char *how) {
+  struct stat st;
+  int fd = open("gone", O_CREAT | O_EXCL | O_RDWR, 0640);
+  if (write(fd, "abcdef", 6) != 6 || link("gone", "moved") || fstat(fd, &st) || dup2(fd, 80) != 80) { row("setup", 0); return; }
+  row("two names", describes(fd, &st, 6, 2) && told(how, &st, 6, 2));
+  row("one name", !unlink("gone") && describes(fd, &st, 6, 1) && told(how, &st, 6, 1));
+  row("no name", !unlink("moved") && describes(fd, &st, 6, 0) && told(how, &st, 6, 0));
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) return 2;
+  if (argc == 8 && !strcmp(argv[1], "described")) return described(argv + 2);
+  if (argc == 3 && !strcmp(argv[1], "unname")) return unname(argv[2]);
+  if (argc == 3 && !strcmp(argv[1], "gone")) { gone(argv[2]); return failures; }
+  if (argc == 3 && !strcmp(argv[1], "links")) { links_left(argv[2]); return failures; }
   if (argc == 5 && !strcmp(argv[1], "change")) { change(argv[2], argv[3], atoll(argv[4])); return 0; }
   if (!strcmp(argv[1], "resize-child")) return resize_child();
   if (argc == 4 && !strcmp(argv[1], "resize")) { resize(argv[2], !strcmp(argv[3], "unlinked")); return failures; }

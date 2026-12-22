@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { createNodeKernel } from '../../dist/node.js';
 import { install } from './cut-guests.mjs';
@@ -13,14 +14,24 @@ const MODES = [
   ['on the async (JSPI) host', ASYNC, NO_JSPI],
 ];
 
+const FIXTURES = new Set(['pathfd', 'fallocfd']);
+
 async function booted(t, options, ...packages) {
   const kernel = await createNodeKernel({ users: 'enforce', ...options });
   t.after(() => kernel.terminate());
   await kernel.users.add({ name: 'cone' });
-  for (const name of packages) await install(kernel, name);
+  for (const name of packages) {
+    if (!FIXTURES.has(name)) await install(kernel, name);
+    else
+      for (const file of ['package.json', `bin/${name}`, `bin/${name}.wasm`])
+        await kernel.writeFile(
+          `/node_modules/${name}/${file}`,
+          await readFile(new URL(`fixtures/${name}/${file}`, import.meta.url))
+        );
+  }
   return async (argv, cwd = '/home/cone') => {
     const r = await kernel.run(argv, { user: 'cone', cwd });
-    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.status, 0, r.stderr + r.stdout);
     assert.equal(r.stderr, '');
     return r.stdout.trimEnd().split('\n');
   };
@@ -45,6 +56,10 @@ const GONE = `for how in unlink rename replace over; do
   echo "$seen $(stat -L -c '%h %s %b' /dev/fd/7)"
   exec 7>&-
 done`;
+
+const ORDERS = ['after the pass', 'before the pass', 'by the child'].flatMap((when) =>
+  ['unlink', 'rename', 'replace', 'over'].map((how) => `${how} ${when} ok`)
+);
 
 const LINKED = `printf abcdef > gone
 ln gone moved
@@ -100,7 +115,29 @@ for (const [where, options, skip] of MODES) {
       assert.deepEqual(await run(['bash', '-c', LINKED], '/dev/shm'), ['2', '1', '0']);
     }
   );
+
+  for (const pass of ['spawn', 'fork'])
+    test(
+      `an Emscripten program ${where} and the child it passes a file to by ${pass} get the same answers from fstat, with O_PATH and after a write too, whether the name goes before the pass, after it or by the child, and count the names left on a file system with hard links (#2779)`,
+      how,
+      async (t) => {
+        const run = await booted(t, options, 'pathfd');
+        assert.deepEqual(await run(['pathfd', 'gone', pass]), ORDERS);
+        const left = await run(['pathfd', 'links', pass], '/dev/shm');
+        assert.deepEqual(left, ['two names ok', 'one name ok', 'no name ok']);
+      }
+    );
 }
+
+test(
+  'posix_fallocate in a glue program grows a file it passed to a child, once its name is unlinked or renamed (#2779)',
+  TIMEOUT,
+  async (t) => {
+    const run = await booted(t, {}, 'fallocfd');
+    for (const how of ['unlink', 'rename'])
+      assert.deepEqual(await run(['fallocfd', 'passed', how]), ['ok', 'ok'], how);
+  }
+);
 
 for (const [where, options, skip] of [
   ['', {}, false],
