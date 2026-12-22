@@ -156,6 +156,8 @@ The Worker needs a Worker Loader binding and a SQLite-backed Durable Object clas
 
 `createNodeKernel({ blocking: 'async', emscripten: 'kernel' })` runs the same runtime on Node, for tests.
 
+This runtime brings its own version of the functions an Emscripten program imports, instead of running the program's glue. `@ai-ecoverse/slicc-kernel/emscripten-imports.json` lists them. A program that imports a function outside the list doesn't start, and one listed under `unsupported` is there but always fails.
+
 ## Commands
 
 Commands come from installed packages in npm's `node_modules` layout. A package names its commands in a `slicc` block in `package.json`:
