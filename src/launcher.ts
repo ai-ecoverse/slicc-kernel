@@ -5125,10 +5125,23 @@ export class Launcher {
     for (const target of targets.sort((a, b) => b.length - a.length)) this.unmountAt(target, true);
   }
 
-  private async permit(req: ProcessMountRequest): Promise<void> {
+  private async permit(
+    image: number,
+    req: Omit<ProcessMountRequest, 'pid' | 'caller'>
+  ): Promise<void> {
     const policy = !this.cdp.leaseOnly && this.processMounts;
-    const allowed = typeof policy === 'function' ? await policy(req) : policy;
-    if (!allowed) throw fsError('EPERM', `process ${req.pid} may not ${req.op} ${req.target}`);
+    const allowed =
+      typeof policy === 'function'
+        ? await policy({ ...req, ...(await this.mountCaller(image)) })
+        : policy;
+    const pid = this.jobs.shown(image);
+    if (!allowed) throw fsError('EPERM', `process ${pid} may not ${req.op} ${req.target}`);
+  }
+
+  private async mountCaller(image: number): Promise<Pick<ProcessMountRequest, 'pid' | 'caller'>> {
+    const caller = await this.liveStamp(image);
+    if (!caller || !this.knownCred(image)) throw new KernelError('ESRCH');
+    return { pid: caller.pid, caller };
   }
 
   private async processMount(pid: number, call: MountCall, signal: AbortSignal): Promise<void> {
@@ -5136,12 +5149,7 @@ export class Launcher {
     const spec = mountCall(call);
     spec.target = await this.physicalMount(spec.target);
     refusedTarget(spec.target);
-    await this.permit({
-      op: 'mount',
-      pid: this.jobs.shown(pid),
-      ...spec,
-      options: { ...spec.options },
-    });
+    await this.permit(pid, { op: 'mount', ...spec, options: { ...spec.options } });
     await this.mountsOwn(
       this.credOf(pid),
       spec.target,
@@ -5179,9 +5187,8 @@ export class Launcher {
     refusedTarget(call.target);
     for (;;) {
       mounted = this.mounts.mounted(call.target);
-      await this.permit({
+      await this.permit(pid, {
         op: 'umount',
-        pid: this.jobs.shown(pid),
         target: call.target,
         ...(mounted ? { type: mounted.type, source: mounted.source } : {}),
       });
