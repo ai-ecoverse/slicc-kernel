@@ -235,6 +235,7 @@ export interface LiveVfsPlugin {
   node_ops: LiveNodeOps;
   stream_ops: LiveStreamOps;
   flushDirty(): void;
+  follow(node: LiveFsNode): boolean;
 
   mounts: Set<LiveFsMount>;
   handled?: Set<LiveFsNode>;
@@ -1719,6 +1720,7 @@ export function createLiveVfsPlugin(Fs: LiveFsApi): LiveVfsPlugin {
     stream_ops: streamOps,
     handled: h.handled,
     flushDirty: () => h.flushDirty(),
+    follow: (node) => h.follow(node),
     mount(mount) {
       const st = h.call(() => mount.opts.bridge.stat(mount.opts.root));
       h.watchRenames(mount.opts.bridge);
@@ -1991,7 +1993,9 @@ function guardStaleNodes(Fs: LiveMountFsApi, plugin: LiveVfsPlugin): void {
   Fs.lookupNode = (parent, name) => {
     const view = parent.live ? liveBridge(parent).changes : undefined;
     const before = view?.now() ?? 0;
-    const node = lookupNode(parent, name);
+    const found = lookupNode(parent, name);
+    const renamed = ownedBy(plugin, found) && found.live.openCount > 0 && plugin.follow(found);
+    const node = renamed ? lookupNode(parent, name) : found;
     if (!ownedBy(plugin, node)) return node;
     const pendingOpen =
       node.live.pendingIdentity && !node.live.created && opening.get(Fs)?.exclusive === false;
