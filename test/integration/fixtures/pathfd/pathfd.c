@@ -38,6 +38,12 @@ static int refused(long r) {
   return ok;
 }
 
+static int failed(int r, int want) {
+  int ok = r == -1 && errno == want;
+  errno = 0;
+  return ok;
+}
+
 static void calls(void) {
   struct stat st;
   char byte;
@@ -483,7 +489,7 @@ static void fork_proc(int names) {
   if (!child) {
     char text[4096] = {0};
     row("child descriptors", fcntl(fd, F_GETFD) == 0 && fcntl(alias, F_GETFD) == FD_CLOEXEC && nlinked(fd, &held) && nlinked(alias, &held));
-    row("child rights", (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY && refused(write(fd, "x", 1)));
+    row("child rights", (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY && refused(write(fd, "x", 1)) && failed(ftruncate(fd, 0), EINVAL));
     if (names) row("child name", named(fd, name));
     if (names) row("child metadata", !fchmod(fd, 0600) && !fchown(fd, getuid(), getgid()) && !futimens(fd, NULL) && nlinked(fd, &held));
     row("child offset", read(alias, text, 4) == 4 && text[0] == '\t' && lseek(fd, 0, SEEK_CUR) == 9);
@@ -552,8 +558,83 @@ static void fork_sys_write(const char *path) {
   row("parent write", write(fd, "x", 1) == -1 && errno == EROFS && !close(fd));
 }
 
+static int whole(int fd, const char *want, size_t n) {
+  char data[32];
+  struct stat st;
+  return !fstat(fd, &st) && st.st_size == (off_t)n && pread(fd, data, sizeof data, 0) == (ssize_t)n && !memcmp(data, want, n);
+}
+
+static int resize_child(void) {
+  static const int held[] = {0, 1, 2, 80};
+  char byte;
+  for (int i = 0; i < 4; i++)
+    if (ftruncate(held[i], 5 - i) || !whole(80, "abcde", 5 - i)) return 10 + i;
+  if (ftruncate(0, 4) || !whole(1, "ab\0\0", 4)) return 14;
+  int copy = dup(80);
+  if (copy < 0 || ftruncate(copy, 3) || !whole(0, "ab\0", 3) || close(copy)) return 15;
+  if (!failed(ftruncate(80, -1), EINVAL) || !failed(ftruncate(81, 0), EINVAL)) return 16;
+  if (!failed(ftruncate(82, 0), EBADF) || !failed(ftruncate(99, 0), EBADF)) return 17;
+  if (!failed(ftruncate(83, 0), EINVAL) || !whole(80, "ab\0", 3)) return 18;
+  if (write(83, "c", 1) != 1 || read(84, &byte, 1) != 1) return 19;
+  if (!whole(80, "a\0\0", 3) || lseek(80, 0, SEEK_CUR) != 7) return 20;
+  return write(80, "Y", 1) != 1;
+}
+
+static void resize(const char *how, int unlinked) {
+  int up[2], down[2], status = 0;
+  char byte, code[8];
+  struct stat st;
+  int fd = open("resized", O_CREAT | O_EXCL | O_RDWR, 0600);
+  int reader = open("resized", O_RDONLY), path = open("resized", O_PATH);
+  if (fd < 0 || reader < 0 || path < 0 || pipe(up) || pipe(down) || write(fd, "abcdef", 6) != 6 ||
+      (unlinked && unlink("resized")) || dup2(fd, 80) != 80 || dup2(reader, 81) != 81 || dup2(path, 82) != 82 ||
+      dup2(up[1], 83) != 83 || dup2(down[0], 84) != 84) { row("setup", 0); return; }
+  fflush(stdout);
+  pid_t child;
+  if (!strcmp(how, "fork")) {
+    child = fork();
+    if (!child) _exit(dup2(80, 0) || dup2(80, 1) != 1 || dup2(80, 2) != 2 ? 9 : resize_child());
+  } else {
+    char *args[] = {"pathfd", "resize-child", NULL};
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    for (int i = 0; i < 3; i++) posix_spawn_file_actions_adddup2(&fa, 80, i);
+    if (posix_spawn(&child, "/usr/bin/pathfd", &fa, NULL, args, environ)) child = -1;
+  }
+  close(83);
+  close(up[1]);
+  if (child < 0 || read(up[0], &byte, 1) != 1) {
+    waitpid(child, &status, 0);
+    snprintf(code, sizeof code, "step %d", WEXITSTATUS(status));
+    row(code, 0);
+    return;
+  }
+  row("child's cut seen", whole(fd, "ab\0", 3));
+  row("write past it", write(fd, "X", 1) == 1 && whole(fd, "ab\0\0\0\0X", 7));
+  row("parent's cut", !ftruncate(fd, 1) && whole(fd, "a", 1));
+  row("parent's growth", !ftruncate(fd, 3) && whole(fd, "a\0\0", 3));
+  row("parent's refusals", failed(ftruncate(reader, 0), EINVAL) && failed(ftruncate(path, 0), EBADF) && failed(ftruncate(fd, -1), EINVAL));
+  row("the name", unlinked ? stat("resized", &st) == -1 : !stat("resized", &st) && st.st_size == 3);
+  row("release", write(down[1], "p", 1) == 1 && waitpid(child, &status, 0) == child && status == 0);
+  row("child's write", whole(fd, "a\0\0\0\0\0\0Y", 8));
+}
+
+static void change(const char *op, const char *on, off_t n) {
+  int fd = atoi(on), r = -1;
+  if (!strcmp(op, "ftruncate")) r = ftruncate(fd, n);
+  if (!strcmp(op, "truncate")) r = truncate(on, n);
+  if (!strcmp(op, "open")) r = open(on, O_WRONLY | O_TRUNC);
+  if (!strcmp(op, "map")) r = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED ? -1 : 0;
+  if (!strcmp(op, "fsync") && write(fd, "w", 1) == 1) r = fsync(fd);
+  if (!strcmp(op, "fdatasync") && write(fd, "w", 1) == 1) r = fdatasync(fd);
+  puts(r < 0 ? strerror(errno) : "ok");
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) return 2;
+  if (argc == 5 && !strcmp(argv[1], "change")) { change(argv[2], argv[3], atoll(argv[4])); return 0; }
+  if (!strcmp(argv[1], "resize-child")) return resize_child();
+  if (argc == 4 && !strcmp(argv[1], "resize")) { resize(argv[2], !strcmp(argv[3], "unlinked")); return failures; }
   if (!strcmp(argv[1], "inherited")) return inherited();
   if (!strcmp(argv[1], "inherited-deleted")) return inherited_deleted();
   if (!strcmp(argv[1], "named-metadata")) return named_metadata();
