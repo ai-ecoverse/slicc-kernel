@@ -1147,6 +1147,7 @@ export class Launcher {
   private readonly admit: LauncherOptions['admit'];
   readonly fs: KernelFs;
   readonly processFs: KernelFs;
+  private readonly programFs: KernelFs;
   private readonly noLinksFs: KernelFs;
   private readonly mounted: KernelFs;
   private protection: ProtectedFs | undefined;
@@ -1480,8 +1481,10 @@ export class Launcher {
     this.unguardedRoot = programView(options.fs.unguarded?.() ?? options.fs);
     this.prefixes = protectedPrefixes(options.protect?.paths ?? []);
     this.protection = this.prefixes.length > 0 ? new ProtectedFs(this.prefixes) : undefined;
-    this.processFs = this.guestChain(guestFs);
-    this.noLinksFs = this.guestChain(this.commandFs(this.rooted(this.noLinksOf(guests))));
+    this.programFs = this.guestChain(guestFs);
+    this.processFs = this.shielded(this.programFs);
+    const noLinks = this.commandFs(this.rooted(this.noLinksOf(guests)));
+    this.noLinksFs = this.shielded(this.guestChain(noLinks));
     const integrity = options.protect?.integrity;
     integrityOptions(integrity);
     options.fs.protect?.(this.prefixes, Boolean(integrity));
@@ -2534,7 +2537,7 @@ export class Launcher {
 
   private execGuard(cred: Readonly<Cred>, pid: number, tag?: string): Guard | undefined {
     const { dac } = this;
-    return dac && { fs: this.fs, cred, pid, dac, tag, links: this.links.get(pid) };
+    return dac && { fs: this.programFs, cred, pid, dac, tag, links: this.links.get(pid) };
   }
 
   private async execFile(
@@ -5645,8 +5648,11 @@ export class Launcher {
   }
 
   private guestChain(fs: KernelFs): KernelFs {
-    const programs = this.processChain(fs, this.nodes, this.unlinked);
-    return this.protection?.view(programs) ?? programs;
+    return this.processChain(fs, this.nodes, this.unlinked);
+  }
+
+  private shielded(fs: KernelFs): KernelFs {
+    return this.protection?.view(fs) ?? fs;
   }
 
   private processView(fs: KernelFs, nodes: VfsNodes, unlinked: UnlinkedKeeper): KernelFs {

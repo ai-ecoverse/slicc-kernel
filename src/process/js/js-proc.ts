@@ -518,7 +518,8 @@ export function procOpen<O, R>(
         true,
         () => open(path, options),
         (target, err) =>
-          procWrites(options as ProcOpenOptions | undefined)
+          procWrites(options as ProcOpenOptions | undefined) &&
+          !descriptorPath(target, '/', paths.pid)
             ? (run(refusedThere(target, paths.pid, err)) as R)
             : opened(target, options),
         true
