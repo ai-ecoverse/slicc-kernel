@@ -51,13 +51,14 @@
      src/fs/held-files.ts HeldFiles.use 13a6675f
      src/fs/held-files.ts HeldFiles.pause ba2ca29a
      src/fs/held-files.ts HeldFiles.freed ddac57a8
-     src/fs/opfs.ts OpfsFs.held dbc83ace
+     src/fs/opfs.ts OpfsFs.held c27441b5
+     src/fs/opfs.ts OpfsFs.heldOnce 906f744f
      src/fs/opfs.ts OpfsFs.heldMove 9b3419d8
      src/fs/opfs.ts OpfsFs.peerPausing 4cf2a85d
      src/fs/opfs.ts OpfsFs.positionedAt e5f1395a
      src/fs/opfs.ts OpfsFs.pauseHolds bdd4bb54
-     src/fs/remote.ts RemoteWatch.holdRelease bc10411e
-     src/fs/remote.ts RemoteWatch.holdAsked 7142b258
+     src/fs/remote.ts RemoteWatch.holdRelease 0efe1301
+     src/fs/remote.ts RemoteWatch.holdAsked ecd62a7c
      src/launcher.ts Launcher.releasing 08b0fc21
 *)
 EXTENDS Naturals, FiniteSets

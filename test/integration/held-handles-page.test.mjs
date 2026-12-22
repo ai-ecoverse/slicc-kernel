@@ -397,3 +397,97 @@ test('a kernel tab without holdFiles that starts while files are held makes ever
     }
   );
 });
+
+const SYNC_HOLDER = [
+  'mkdir -p /node_modules/syncholder /node_modules/flusher',
+  `echo '{"name":"syncholder","slicc":{"commands":{"syncholder":{"abi":"js","module":"main.mjs"}}}}' > /node_modules/syncholder/package.json`,
+  `echo '{"name":"flusher","slicc":{"commands":{"flusher":{"abi":"js","module":"main.mjs"}}}}' > /node_modules/flusher/package.json`,
+  "cat > /node_modules/syncholder/main.mjs <<'EOF'",
+  'export default async function main(ctx) {',
+  '  const [, path, dir] = ctx.argv;',
+  '  const s = ctx.sync;',
+  '  const nap = new Int32Array(new SharedArrayBuffer(4));',
+  '  const f = s.open(path, { read: true, write: true });',
+  "  s.fs.writeFile(dir + '/opened', '');",
+  "  while (!s.fs.exists(dir + '/made')) Atomics.wait(nap, 0, 0, 5);",
+  '  f.close();',
+  '}',
+  'EOF',
+  "cat > /node_modules/flusher/main.mjs <<'EOF'",
+  'export default async function main(ctx) {',
+  '  const [, path, tag, out] = ctx.argv;',
+  '  const got = [];',
+  '  for (let i = 0; i < 6; i++) {',
+  '    try {',
+  '      await ctx.fs.writeFile(path, (tag + i).repeat(400));',
+  "      got.push('ok');",
+  '    } catch (err) {',
+  '      got.push(String(err?.code ?? err));',
+  '    }',
+  '  }',
+  "  await ctx.fs.writeFile(out, got.join(' '));",
+  '}',
+  'EOF',
+  'echo installed',
+].join('\n');
+
+test('two tabs with holdFiles that both hold a file and write it whole or rename it at the same moment both succeed, one after the other, and the file is one of the two writes, whole', {
+  timeout: 300_000,
+}, async (t) => {
+  const { page } = await booted(chrome, t, HOLD);
+  const other = await peerTab(page, HOLD);
+  assert.deepEqual(await sh(page, SYNC_HOLDER), ok('installed\n'));
+  assert.deepEqual(
+    await sh(
+      page,
+      'rm -rf /root/ht && mkdir -p /root/ht/a /root/ht/b && printf ORIGINAL > /root/ht/f && echo ready'
+    ),
+    ok('ready\n')
+  );
+  const hold = (tab, d) =>
+    tab.evaluate((dir) => {
+      window.syncHolding = window.kernel.run(['syncholder', '/root/ht/f', dir], { cwd: '/' });
+    }, d);
+  await hold(page, '/root/ht/a');
+  await hold(other, '/root/ht/b');
+  await until(page, '/root/ht/a/opened');
+  await until(page, '/root/ht/b/opened');
+  const flush = (tab, tag) =>
+    tab.evaluate(
+      (g) => window.kernel.run(['flusher', '/root/ht/f', g, `/root/ht/${g}.out`], { cwd: '/' }),
+      tag
+    );
+  const flushed = await Promise.all([flush(page, 'A'), flush(other, 'B')]);
+  const outs = [await stored(page, '/root/ht/A.out'), await stored(page, '/root/ht/B.out')];
+  const final = await stored(page, '/root/ht/f');
+  const whole = [];
+  for (const tag of ['A', 'B']) for (let i = 0; i < 6; i++) whole.push((tag + i).repeat(400));
+  const moved = await Promise.all([
+    sh(page, 'mv /root/ht/f /root/ht/ga'),
+    sh(other, 'mv /root/ht/f /root/ht/gb'),
+  ]);
+  await page.evaluate(() => window.opfs.write('root/ht/a/made', ''));
+  await page.evaluate(() => window.opfs.write('root/ht/b/made', ''));
+  const held = [
+    await page.evaluate(() => window.syncHolding),
+    await other.evaluate(() => window.syncHolding),
+  ];
+  assert.deepEqual(
+    {
+      flushed: flushed.map((r) => r.status),
+      outs,
+      whole: whole.includes(final),
+      moved: moved.map((r) => r.status).sort(),
+      busy: moved.some((r) => /busy/i.test(r.stderr)),
+      held: held.map((r) => r.status),
+    },
+    {
+      flushed: [0, 0],
+      outs: ['ok ok ok ok ok ok', 'ok ok ok ok ok ok'],
+      whole: true,
+      moved: [0, 1],
+      busy: false,
+      held: [0, 0],
+    }
+  );
+});

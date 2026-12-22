@@ -29,6 +29,7 @@ import { holdsProtected, isProtected } from './protect.ts';
 import {
   type HoldAsk,
   type HoldOutcome,
+  HoldYield,
   type Joining,
   type KeepHandlers,
   type LockManagerLike,
@@ -858,6 +859,24 @@ export class OpfsFs implements KernelFs {
     op: () => Promise<T>,
     moved?: (path: string) => string | undefined
   ): Promise<T> {
+    let rank: string | undefined;
+    for (;;) {
+      try {
+        return await this.heldOnce(tree, op, moved, rank);
+      } catch (err) {
+        if (!(err instanceof HoldYield)) throw err;
+        rank = err.rank;
+        await err.after;
+      }
+    }
+  }
+
+  private async heldOnce<T>(
+    tree: string,
+    op: () => Promise<T>,
+    moved: ((path: string) => string | undefined) | undefined,
+    rank: string | undefined
+  ): Promise<T> {
     if (!this.holding || !this.remote) return op();
     const own = this.heldFiles.size > 0 ? await this.heldFiles.pause(tree) : undefined;
     const at = moved ? (moved(tree) ?? null) : undefined;
@@ -865,13 +884,13 @@ export class OpfsFs implements KernelFs {
     let peers: ((at?: string | null) => void) | undefined;
     let ok = false;
     try {
-      if (remote.heldWithin(tree).length > 0) peers = await remote.holdRelease(tree, at);
+      if (remote.heldWithin(tree).length > 0) peers = await remote.holdRelease(tree, at, rank);
       let result: T;
       try {
         result = await op();
       } catch (err) {
         if (peers || !lockedOut(err)) throw err;
-        peers = await remote.holdRelease(tree, at);
+        peers = await remote.holdRelease(tree, at, rank);
         result = await op();
       }
       ok = true;

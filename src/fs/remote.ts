@@ -77,6 +77,7 @@ export function holdsMarker(name: string, tab: string): string {
 
 export interface HoldAsk {
   id: string;
+  rank?: string;
   tree: string;
   to?: string | null;
   tab: string;
@@ -89,6 +90,29 @@ export interface HoldOutcome {
 }
 
 export type HoldPausing = (ask: HoldAsk) => Promise<(outcome: HoldOutcome) => void>;
+
+export class HoldYield extends Error {
+  readonly after: Promise<void>;
+
+  readonly rank: string;
+
+  constructor(after: Promise<void>, rank: string) {
+    super('another tab goes first');
+    this.after = after;
+    this.rank = rank;
+  }
+}
+
+const overlaps = (a: string, b: string) =>
+  a === b || a === '/' || b === '/' || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+
+const before = (
+  a: { rank?: string; id: string; tab: string },
+  b: { rank: string; tab: string }
+) => {
+  const rank = a.rank ?? a.id;
+  return rank < b.rank || (rank === b.rank && a.tab < b.tab);
+};
 
 interface WatchMessage {
   hello?: string;
@@ -198,6 +222,12 @@ export class RemoteWatch {
   private holdsSeen = Number.NEGATIVE_INFINITY;
   private readonly paused = new Map<string, (outcome: HoldOutcome) => void>();
   private readonly doneEarly = new Map<string, HoldOutcome>();
+  private readonly asking = new Map<
+    string,
+    { tree: string; rank: string; yieldTo: (ask: HoldAsk) => void }
+  >();
+  private readonly pending = new Map<string, HoldAsk>();
+  private readonly ended = new Map<string, PromiseWithResolvers<void>>();
   private readonly holdAnswers = new Map<string, (tab: string) => void>();
   private readonly releases = new Map<string, Release>();
   private readonly joinedAsks = new Map<string, { path: string; ended: Promise<void> }>();
@@ -291,14 +321,22 @@ export class RemoteWatch {
 
   async holdRelease(
     tree: string,
-    to: string | null | undefined
+    to: string | null | undefined,
+    ranked?: string
   ): Promise<(at?: string | null) => void> {
     const { holders } = this.holds ? await this.nonHolders() : { holders: [] };
     if (holders.length === 0) return () => undefined;
     const id = crypto.randomUUID();
+    const rank = ranked ?? id;
+    const mine = { rank, tab: this.tab };
     const left = new Set(holders);
     const done = (at?: string | null) =>
       this.channel.postMessage({ holdDone: id, ...(at !== undefined ? { at } : {}) });
+    const first = [...this.pending.values()].find(
+      (ask) => overlaps(ask.tree, tree) && before(ask, mine)
+    );
+    if (first) throw new HoldYield(this.endOf(first), rank);
+    let winner: HoldAsk | undefined;
     const answered = await new Promise<boolean>((resolve) => {
       const settle = () => {
         if (left.size > 0) return;
@@ -308,8 +346,17 @@ export class RemoteWatch {
         clearTimeout(timer);
         clearInterval(pruning);
         this.holdAnswers.delete(id);
+        this.asking.delete(id);
         resolve(ok);
       };
+      this.asking.set(id, {
+        tree,
+        rank,
+        yieldTo: (ask) => {
+          winner = ask;
+          finish(false);
+        },
+      });
       this.holdAnswers.set(id, (tab) => {
         left.delete(tab);
         settle();
@@ -321,20 +368,53 @@ export class RemoteWatch {
           settle();
         });
       }, ANNOUNCE_POLL_MS * 5);
-      const ask: HoldAsk = { id, tree, tab: this.tab, v: 1, ...(to !== undefined ? { to } : {}) };
+      const ask: HoldAsk = {
+        id,
+        rank,
+        tree,
+        tab: this.tab,
+        v: 1,
+        ...(to !== undefined ? { to } : {}),
+      };
       this.channel.postMessage({ holdAsk: ask });
     });
     if (!answered) {
       done();
+      if (winner) throw new HoldYield(this.endOf(winner), rank);
       throw fsError('EBUSY', tree);
     }
     return done;
   }
 
+  private endOf(ask: HoldAsk): Promise<void> {
+    let end = this.ended.get(ask.id);
+    if (!end) {
+      const made = Promise.withResolvers<void>();
+      this.ended.set(ask.id, made);
+      const watching = new AbortController();
+      const timer = setTimeout(made.resolve, HOLD_PAUSE_MAX_MS);
+      this.locks
+        ?.request(this.lockOf(ask.tab), { signal: watching.signal }, async () => made.resolve())
+        .catch(() => undefined);
+      void made.promise.then(() => {
+        clearTimeout(timer);
+        watching.abort();
+        this.ended.delete(ask.id);
+      });
+      end = made;
+    }
+    return end.promise;
+  }
+
   private async holdAsked(ask: HoldAsk): Promise<void> {
     if (ask.tab === this.tab || ask.v !== 1 || typeof ask.tree !== 'string') return;
     const pausing = this.holds ? this.holdPausing : undefined;
+    this.pending.set(ask.id, ask);
+    for (const mine of [...this.asking.values()])
+      if (overlaps(mine.tree, ask.tree) && before(ask, { rank: mine.rank, tab: this.tab }))
+        mine.yieldTo(ask);
     const finish = pausing ? await pausing(ask).catch(() => undefined) : undefined;
+    this.pending.delete(ask.id);
     this.channel.postMessage({ holdAnswer: ask.id, tab: this.tab });
     if (!finish) return;
     let ended = false;
@@ -366,6 +446,8 @@ export class RemoteWatch {
     if (data.holdAnswer !== undefined && data.tab !== undefined)
       this.holdAnswers.get(data.holdAnswer)?.(data.tab);
     if (data.holdDone === undefined) return;
+    this.ended.get(data.holdDone)?.resolve();
+    this.pending.delete(data.holdDone);
     const outcome = data.at === undefined ? {} : { at: data.at };
     const end = this.paused.get(data.holdDone);
     if (end) {
