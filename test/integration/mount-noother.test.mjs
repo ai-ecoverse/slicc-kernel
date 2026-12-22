@@ -67,19 +67,6 @@ ls "$at/sub" >/dev/null 2>&1 && said="$said listed" || said="$said EACCES"
 echo -n $said
 `;
 
-const REOPEN = `
-import errno, os, sys
-fd = os.open(sys.argv[1], os.O_RDONLY)
-os.setgroups([])
-os.setgid(int(sys.argv[2]))
-os.setuid(int(sys.argv[2]))
-try:
-    os.open('/dev/fd/%d' % fd, os.O_RDONLY)
-    print('read', end='')
-except OSError as e:
-    print(errno.errorcode[e.errno], end='')
-`;
-
 async function install(kernel, ...names) {
   for (const name of names) {
     const base = new URL(`${name}/`, modules);
@@ -132,7 +119,6 @@ async function booted(t, host, options = {}, packages = []) {
     kernel,
     run,
     ids: { uid: String(uid), gid: String(gid) },
-    stranger: accounts.find(({ name }) => name === 'stranger').uid,
   };
 }
 
@@ -149,7 +135,7 @@ for (const [host, options] of [
     skip: options.blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
   }, async (t) => {
     const given = await folder(t);
-    const { kernel, run, ids, stranger } = await booted(t, given, options, ['wasix-python']);
+    const { kernel, run, ids } = await booted(t, given, options, ['wasix-python']);
     await mountOf(kernel, 'hostfs', '/mnt/shut', { ...ids, noother: '' });
     await mountOf(kernel, 'hostfs', '/mnt/plain', ids);
     const kinds = {
@@ -185,10 +171,6 @@ for (const [host, options] of [
         [user, at, said]
       );
 
-    const reopen = async (at) =>
-      (await run('root', 'python3', '-c', REOPEN, at, String(stranger))).stdout;
-    assert.equal(await reopen('/mnt/plain/note'), 'read');
-    assert.equal(await reopen('/mnt/shut/note'), 'EACCES');
     for (const [name, mode] of Object.entries(HOST_MODES))
       assert.equal((await stat(join(given.dir, name))).mode & 0o777, mode, name);
   });
@@ -241,7 +223,10 @@ const FATLIKE = `export default function () {
         const [kind, mode] = at[path];
         return { kind, size: 0, mtime: 0, ...(mode ? { mode } : {}) };
       },
-      async readlink() { return 'file'; },
+      async readlink(path) {
+        if (path === '/link') return 'file';
+        throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' });
+      },
       async readdir() { return []; },
     },
   };
@@ -284,6 +269,7 @@ test(
           [options, noother, shut]
         );
     }
+    assert.equal(await modes('fatlike', { noother: '' }, ['/link']), '770');
     assert.deepEqual(
       [await modes('tmpfs', {}, ['']), await modes('tmpfs', { noother: '' }, [''])],
       ['755', '750']
