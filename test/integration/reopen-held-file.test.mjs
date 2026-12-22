@@ -4,7 +4,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import wabtInit from 'wabt';
-import { createNodeKernel } from '../../dist/node.js';
+import { attachKernel, createNodeKernel } from '../../dist/node.js';
 
 async function install(kernel, name) {
   const base = fileURLToPath(new URL(`../../node_modules/@ai-ecoverse/${name}/`, import.meta.url));
@@ -99,7 +99,7 @@ async function boot(t, options) {
     );
     return { ...r, bytes: await bytes() };
   };
-  return { kernel, root, run, bytes };
+  return { kernel, root, run, bytes, uid };
 }
 
 const quoted = (script) => `bash -c '${script}'`;
@@ -243,6 +243,49 @@ for (const [mode, options] of [
           assert.notEqual(r.status, 0, `${program} ${how}`);
           assert.equal(await bytes('/opt/fixed/f'), 'fixed\n', `${program} ${how}`);
         }
+    }
+  );
+
+  test(
+    `a reopen follows the same rules for protected files as an open by name, in ${mode} mode (#2835)`,
+    opts,
+    async (t) => {
+      const { kernel, root, uid } = await boot(t, options);
+      const path = '/etc/crontab';
+      const limited = await attachKernel(await kernel.connect({ user: 'root', sudo: false }));
+      const callers = {
+        root: (argv) => kernel.run(argv, { cwd: '/tmp' }),
+        limited: (argv) => limited.run(argv, { cwd: '/tmp' }),
+        tagged: (argv) => kernel.run(argv, { cwd: '/tmp', tag: 'red' }),
+      };
+      const got = {};
+      const want = {};
+      for (const [caller, run] of Object.entries(callers))
+        for (const how of ['trunc', 'plain'])
+          for (const [program, command] of Object.entries({
+            ...programs('/dev/fd/1', how, js),
+            ...(how === 'trunc' && { name: quoted(`echo new > ${path}`) }),
+          })) {
+            await kernel.writeFile(path, OLD);
+            const { status } = await run(['bash', '-c', `${command} 1<${path}`]);
+            const text = new TextDecoder().decode(await kernel.readFile(path));
+            const keeps = how === 'plain' && program.startsWith('WASI');
+            const may = caller === 'root' && !keeps;
+            got[`${caller} ${program} ${how}`] = [status === 0, text];
+            want[`${caller} ${program} ${how}`] = [may, !may ? OLD : how === 'trunc' ? CUT : OVER];
+          }
+      assert.deepEqual(got, want);
+      const command = '/usr/bin/held-devfd-trunc';
+      for (const [mode, may] of [
+        ['644', true],
+        ['600', false],
+      ]) {
+        await root(`chmod ${mode} /node_modules/held/devfd-trunc.wasm`);
+        for (const file of [command, '/dev/fd/0', '/dev/stdin']) {
+          const r = await root(`exec python3 /tmp/drop.py ${uid} cat ${file} 0<${command}`);
+          assert.deepEqual([r.status === 0, r.stdout !== ''], [may, may], `${mode} ${file}`);
+        }
+      }
     }
   );
 }

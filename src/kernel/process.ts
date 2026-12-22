@@ -10,6 +10,7 @@ import {
   heldRetimable,
   openable,
   operationGuard,
+  reopenable,
   searchable,
   TTY_MODE,
   ttyOpenable,
@@ -2546,7 +2547,9 @@ export class WasmProcess {
     const { path } = held;
     const truncate = (flags & 0o1000) !== 0;
     const req = { op: 'fd-open-vfs' as const, path, flags, position: 0, truncate };
+    const guard = this.guarded();
     await this.protectOpen(req);
+    if (guard) await reopenable(guard, path, accessBits(openWants(flags, truncate)));
     await this.sourceOpen(req);
     await this.replacements?.settled(path);
     await this.refuseWrites(req, path);
