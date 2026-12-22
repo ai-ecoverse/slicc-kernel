@@ -52,7 +52,8 @@
     "./meta": {
       "types": "./dist/types/meta.d.ts",
       "default": "./dist/meta.js"
-    }
+    },
+    "./emscripten-imports.json": "./dist/emscripten-imports.json"
   },
   "files": [
     "dist"
@@ -88,7 +89,7 @@
     "@ai-ecoverse/wasix-python": "3.15.3-7",
     "@ai-ecoverse/wasm-bash": "5.3.0-28",
     "@ai-ecoverse/wasm-coreutils": "9.12.0-19",
-    "@ai-ecoverse/wasm-curl": "8.22.0-10",
+    "@ai-ecoverse/wasm-curl": "8.24.0-1",
     "@ai-ecoverse/wasm-git": "2.56.1-1",
     "@ai-ecoverse/wasm-gmake": "4.4.1-11",
     "@ai-ecoverse/wasm-imagemagick": "7.1.2-38-2",
