@@ -19,15 +19,15 @@ const wasi = (open) => `(module
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
   (memory (export "memory") 1)
   (data (i32.const 0) "f")
-  (data (i32.const 16) "\\20\\00\\00\\00\\03\\00\\00\\00ok\\0a")
-  (func (export "_start") (local $fd i32)
+  (data (i32.const 16) "\\18\\00\\00\\00\\03\\00\\00\\00ok\\0a")
+  (func (export "_start") (local $fd i32) (local $err i32)
     ${open}
-    (if (call $allocate (local.get $fd) (i64.const 0) (i64.const ${SIZE}))
-      (then (call $exit (i32.const 2))))
+    (local.set $err (call $allocate (local.get $fd) (i64.const 0) (i64.const ${SIZE})))
+    (if (local.get $err) (then (call $exit (local.get $err))))
     (drop (call $write (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 8)))))`;
 
 const WASI = {
-  allocfd: wasi('(local.set $fd (i32.const 7))'),
+  allocfd: wasi('(local.set $fd (i32.const 0))'),
   allocown: wasi(`(if (call $open (i32.const 3) (i32.const 1) (i32.const 0) (i32.const 1)
       (i32.const 0) (i64.const 0x1fffffff) (i64.const 0) (i32.const 0) (i32.const 8))
       (then (call $exit (i32.const 1))))
@@ -39,7 +39,7 @@ const RUNTIMES = {
     shared: `fallocfd 7 0 ${SIZE}`,
     own: `ownalloc 3 0 ${SIZE} /tmp/f`,
   },
-  'a WASI program': { shared: 'allocfd', own: 'allocown' },
+  'a WASI program': { shared: 'allocfd <&7', own: 'allocown' },
 };
 
 const DESCRIPTORS = {
