@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { createNodeKernel } from '../../dist/node.js';
 
 const fixture = new URL('fixtures/sigwindow/', import.meta.url);
+const bashPackage = new URL('../../node_modules/@ai-ecoverse/wasm-bash/', import.meta.url);
 const FILES = [
   'package.json',
   'sigwindow.mjs',
@@ -125,3 +126,23 @@ test('an Emscripten program whose sigaction does not call the hook tells the ker
     out: 'ignoring\nafter\ncaught 0\n',
   });
 });
+
+for (const [runtime, , options] of RUNTIMES.filter(([, command]) => command === 'sigwindow-em')) {
+  test(`${runtime}: a SIGTERM sent after bash's trap '' TERM, in a loop without kernel calls, is ignored (#2742)`, {
+    skip: options.blocking === 'async' && !jspi,
+    timeout: 120_000,
+  }, async (t) => {
+    const kernel = await booted(t, options);
+    for (const file of ['package.json', 'bin/bash', 'bin/bash.wasm'])
+      await kernel.writeFile(
+        `/node_modules/@ai-ecoverse/wasm-bash/${file}`,
+        await readFile(new URL(file, bashPackage))
+      );
+    const loop = 'i=0; while [ $i -lt 400000 ]; do i=$((i+1)); done';
+    const script = `echo before; trap "" TERM; ${loop}; echo after`;
+    assert.deepEqual(await window(kernel, ['bash', '-c', script], 'before'), {
+      ended: { status: 0 },
+      out: 'before\nafter\n',
+    });
+  });
+}

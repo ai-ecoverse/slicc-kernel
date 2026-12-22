@@ -528,3 +528,60 @@ test("a child forked after an exec starts its CPU time at zero, as on Linux, whi
     stderr: '',
   });
 });
+
+const BASH_ROUTES = [
+  ['with its glue', { emscripten: 'glue' }],
+  ['run by the kernel', { emscripten: 'kernel' }],
+  ['on the async host', { emscripten: 'kernel', blocking: 'async' }],
+];
+
+for (const [route, options] of BASH_ROUTES) {
+  test(`bash's ulimit, ${route}, sets the limits its children get, a lowered hard limit too (#2729)`, {
+    timeout: 120_000,
+    skip: asyncOnly(options),
+  }, async (t) => {
+    const kernel = await boot(t, options, ['wasm-bash']);
+    const script = [
+      'ulimit -S -n 64',
+      "bash -c 'ulimit -n; ulimit -H -n'",
+      'ulimit -H -n 100',
+      "bash -c 'ulimit -n; ulimit -H -n'",
+      'rlimit-wasi get 7',
+    ].join('; ');
+    assert.deepEqual(await kernel.run(['bash', '-c', script], { cwd: '/tmp' }), {
+      status: 0,
+      stdout: lines('64', '4096', '64', '100', 'get 64 100'),
+      stderr: '',
+    });
+  });
+
+  test(`bash, ${route}, reports musl's No file descriptors available once ulimit -S -n leaves no descriptor free, and opens again when it is raised (#2729)`, {
+    timeout: 120_000,
+    skip: asyncOnly(options),
+  }, async (t) => {
+    const kernel = await boot(t, options, ['wasm-bash']);
+    const open = ': </dev/null; echo "open $?"';
+    const script = [3, 64].map((n) => `ulimit -S -n ${n}; ${open}`).join('; ');
+    assert.deepEqual(await kernel.run(['bash', '-c', script], { cwd: '/tmp' }), {
+      status: 0,
+      stdout: lines('open 1', 'open 0'),
+      stderr: 'bash: line 1: /dev/null: No file descriptors available\n',
+    });
+  });
+
+  if (options.blocking === 'async') continue;
+
+  test(`ulimit -S -t 1 in bash, ${route}, ends its busy loop by SIGXCPU, and ulimit -t 1, which lowers the hard limit too, by SIGKILL, as on Linux (#2729)`, {
+    timeout: 120_000,
+  }, async (t) => {
+    const kernel = await boot(t, options, ['wasm-bash']);
+    const spin = `${SPIN_MS(10_000)}; echo survived`;
+    for (const [ulimit, ended] of [
+      ['ulimit -S -t 1', { status: 152, signal: 'SIGXCPU' }],
+      ['ulimit -t 1', { status: 137, signal: 'SIGKILL' }],
+    ]) {
+      const got = await kernel.run(['bash', '-c', `${ulimit}; ${spin}`], { cwd: '/tmp' });
+      assert.deepEqual(got, { ...ended, stdout: '', stderr: '' }, ulimit);
+    }
+  });
+}
