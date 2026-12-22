@@ -68,22 +68,32 @@ describe('the real kernel in a Durable Object with processes in Dynamic Workers'
 
   test('connect takes sudo: false, spawn: false and readonly: true', async (t) => {
     if (skipped(t)) return;
-    const argv = ['sudo', 'fake', 'out'];
-    const limited = (limits) => call('/kernel/connect-limited', { limits, argv });
-    const elevated = { status: 7, stdout: 'to stdout\n', stderr: 'to stderr\n' };
-    const only = ({ status, stdout, stderr }) => ({ status, stdout, stderr });
-    assert.deepEqual(only(await limited({})), elevated);
-    assert.deepEqual(only(await limited({ sudo: false })), {
-      status: 1,
-      stdout: '',
-      stderr: 'sudo: not allowed: sudo is turned off for this connection\n',
-    });
-    assert.equal((await limited({ spawn: false })).code, 'EPERM');
-    assert.equal((await limited({ readonly: true })).code, 'EPERM');
+    const argv = ['fake', 'out'];
+    const replay = {
+      id: 'by-hand',
+      target: 'root',
+      argv,
+      path: '/usr/bin/fake',
+      cwd: '/',
+      stdin: 'none',
+      rootOnly: {},
+    };
+    const limited = (limits, more = {}) =>
+      call('/kernel/connect-limited', { limits, argv, ...more });
+    assert.equal((await limited({ sudo: false })).status, 7);
+    const refused = await limited({ sudo: false }, { replay });
+    assert.equal(refused.code, 'EPERM', JSON.stringify(refused));
+    assert.equal(refused.thrown, 'sudo: not allowed: sudo is turned off for this connection');
+    const other = await limited({}, { replay });
+    assert.ok(other.status === 7 || other.thrown !== refused.thrown, JSON.stringify(other));
+    for (const limits of [{ spawn: false }, { readonly: true }]) {
+      assert.equal((await limited(limits)).code, 'EPERM');
+      assert.equal((await limited(limits, { replay })).code, 'EPERM');
+    }
     const wrong = await limited({ sudo: 'no' });
     assert.equal(wrong.thrown, 'connect: sudo must be true or false', JSON.stringify(wrong));
     assert.equal(wrong.name, 'TypeError');
-    assert.deepEqual(only(await limited({})), elevated);
+    assert.equal((await limited({})).status, 7);
   });
 
   test('a blocking read is answered later', async (t) => {

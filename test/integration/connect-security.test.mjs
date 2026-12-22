@@ -217,11 +217,9 @@ const ROUTES = [
 for (const [name, options] of [
   ['', {}],
   [" with emscripten: 'kernel'", { emscripten: 'kernel' }],
-  [' in the async host', { blocking: 'async', emscripten: 'kernel' }],
 ]) {
   test(`every process a sudo: false connection starts is refused, whatever kind of program starts it${name}`, {
     timeout: 170_000,
-    skip: options.blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
   }, async (t) => {
     const { kernel, asked, connect } = await boot(t, {
       policy: 'NOPASSWD cone Cmnd *',
@@ -239,7 +237,7 @@ for (const [name, options] of [
       assert.deepEqual([got.stdout + got.stderr, route], [REFUSED, route]);
     }
     const runs = async ({ client }, argv) => {
-      const r = await client.run(argv, { cwd: '/tmp' });
+      const r = await client.run(argv, { cwd: '/tmp', env: { PYTHON_FORK: 'true' } });
       return (r.stdout + r.stderr).split('\n').sort();
     };
     const line = REFUSED.trim();
@@ -362,6 +360,42 @@ test("a root client's sudoRun is refused and logged with sudo: false, and still 
   const run = await root.client.sudoRun(request, { stdout: '/tmp/out' });
   assert.deepEqual(await run.ended, { status: 0 });
   assert.equal(await text('/tmp/out'), '0\n');
+});
+
+test('the async host, which runs no JS programs and so no sudo, refuses sudoRun and processes with the same options', {
+  skip: typeof WebAssembly.Suspending !== 'function',
+}, async (t) => {
+  const { connect } = await boot(t, {
+    policy: 'NOPASSWD cone Cmnd *',
+    blocking: 'async',
+    emscripten: 'kernel',
+  });
+  const limited = await connect({ sudo: false, user: 'root' });
+  const normal = await connect({ user: 'root' });
+  const script = 'sudo id -u; id -u';
+  for (const { sh } of [normal, limited]) {
+    assert.deepEqual(await sh(script), {
+      status: 0,
+      stdout: '0\n',
+      stderr: 'the async process host runs no JS programs\n',
+    });
+  }
+  const request = {
+    id: 'by-hand',
+    user: 'cone',
+    uid: 1000,
+    target: 'root',
+    argv: ['id', '-u'],
+    path: '/usr/bin/id',
+    cwd: '/tmp',
+    stdin: 'none',
+    rootOnly: {},
+  };
+  const answer = ({ client }) => client.sudoRun(request).then(String, (err) => err.message);
+  assert.equal(await answer(limited), REFUSED.trim());
+  assert.notEqual(await answer(normal), REFUSED.trim());
+  const none = await connect({ spawn: false });
+  await assert.rejects(none.client.run(['id'], { cwd: '/' }), { code: 'EPERM' });
 });
 
 test('sudo: false holds when users are off or only reported', async (t) => {

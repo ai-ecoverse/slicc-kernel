@@ -370,6 +370,13 @@ export class KernelRoutes {
             locks: null,
           });
           try {
+            if (args.replay) {
+              const known = (await this.kernel.users.list()).find((user) => user.name === 'cone');
+              const { name, uid } =
+                known ?? (await this.kernel.users.add({ name: 'cone', groups: ['sudo'] }));
+              const run = await limited.sudoRun({ ...args.replay, user: name, uid });
+              return json(await run.ended);
+            }
             const { status, stdout, stderr } = await limited.run(args.argv, { cwd: '/' });
             return json({ status, stdout, stderr });
           } finally {
