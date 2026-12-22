@@ -140,10 +140,12 @@ async function server(t, cert, options = {}) {
     { key: cert.key, cert: cert.cert, ...options },
     http(log, options.leak, options.delay)
   );
+  const versions = [];
+  s.on('secureConnection', (sock) => versions.push(sock.getProtocol()));
   s.on('tlsClientError', () => {});
   await new Promise((r) => s.listen(0, '127.0.0.1', r));
   t.after(() => s.close());
-  return { port: s.address().port, log };
+  return { port: s.address().port, log, versions };
 }
 
 function pipeTo(port) {
@@ -536,5 +538,28 @@ test(
       { host: 'elsewhere.test', port: 443, tls: { keylog: true }, writes: [req] },
     ]);
     assert.equal(transport.code, 'ENOTSUP', JSON.stringify(transport));
+  }
+);
+
+test(
+  'minVersion and maxVersion limit an A2 session that substitutes: the server negotiates the version asked for and gets the secret (#2760)',
+  TIMEOUT,
+  async (t) => {
+    const a = await server(t, ca.server('api.test'));
+    const { run, asked } = await kernelWith(t, [['api.test', a.port]]);
+    const writes = [get([`Authorization: Bearer ${PH}`])];
+    const got = await run([
+      { host: 'api.test', port: 465, tls: { maxVersion: 'TLSv1.2' }, writes },
+      { host: 'api.test', port: 465, tls: { minVersion: 'TLSv1.3' }, writes },
+    ]);
+    assert.deepEqual(a.versions, ['TLSv1.2', 'TLSv1.3']);
+    got.forEach((r, i) => {
+      assert.equal(r.substitutes, true, JSON.stringify(r));
+      assert.equal(r.verified, true);
+      assert.equal(r.got.includes(SECRET), false, r.got);
+      const { head } = a.log[i][0];
+      assert.equal(head.includes(`Authorization: Bearer ${SECRET}\r\n`), true, head);
+    });
+    assert.equal(asked.length, 2);
   }
 );

@@ -287,6 +287,9 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     fdStat(fd) {
       return heldAttrs(json(call({ op: 'fd-vfs-stat', fd, full: true }, `fd-vfs-stat ${fd}`)));
     },
+    fdResize(fd, size) {
+      call({ op: 'fd-resize', fd, size, posix: true }, `fd-resize ${fd}`);
+    },
     fdChmod(fd, mode, viaAlias) {
       call({ op: 'fd-chmod', fd, mode, ...(viaAlias && { viaAlias }) }, `fd-chmod ${fd}`);
     },

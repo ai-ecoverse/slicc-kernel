@@ -281,7 +281,18 @@ function wrapperFactories(
     dup3: (f) => cloexecByFlag(limitedTarget(quietTarget(f, deps), deps), 2, deps),
     socket: (f) => cloexecByFlag(f, 1, deps),
     accept4: (f) => cloexecByFlag(f, 3, deps),
-    fdatasync: (f) => pathless(f, deps),
+    fdatasync: (f) =>
+      pathless((fd, ...args) => {
+        const done = f(fd, ...args);
+        const stream = deps.fs()?.getStream(fd);
+        if (done !== 0 || !stream) return done;
+        try {
+          stream.stream_ops.fsync?.(stream);
+          return 0;
+        } catch (err) {
+          return -errnoOf(err);
+        }
+      }, deps),
     getdents: (f) =>
       pathless((fd, ...args) => {
         const stream = deps.fs()?.getStream(fd);
