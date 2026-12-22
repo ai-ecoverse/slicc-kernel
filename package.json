@@ -52,7 +52,8 @@
     "./meta": {
       "types": "./dist/types/meta.d.ts",
       "default": "./dist/meta.js"
-    }
+    },
+    "./emscripten-imports.json": "./dist/emscripten-imports.json"
   },
   "files": [
     "dist"
