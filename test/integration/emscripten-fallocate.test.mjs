@@ -15,6 +15,7 @@ const MODES = [
 const [FD, SIZE] = [7, 9];
 const [PROT_READ, PROT_WRITE, MAP_SHARED, MAP_PRIVATE] = [1, 2, 1, 2];
 const FALLOC_FL_KEEP_SIZE = 1;
+const FALLOC_FL_PUNCH_HOLE = 2;
 const [ENODEV, ENOTSUP] = [43, 138];
 
 const i32 = (n) => `(i32.const ${n})`;
@@ -27,15 +28,32 @@ const mmap = (prot, flags) =>
 const unmap = (call, prot, flags) =>
   `(call $${call} ${AT} ${i32(4)} ${i32(prot)} ${i32(flags)} ${i32(FD)} ${i64(0)})`;
 
+const ABCD = 0x64636261;
+const PRIVATE = [PROT_READ | PROT_WRITE, MAP_PRIVATE];
+const SHARED = [PROT_READ, MAP_SHARED];
+const sized = `(drop (call $seek ${i32(FD)} ${i64(0)} (i32.const 2) (i32.const 2056))) (i32.load (i32.const 2056))`;
+
 const STEPS = [
-  [fallocate(FALLOC_FL_KEEP_SIZE, 0, SIZE), -ENOTSUP],
+  [fallocate(FALLOC_FL_KEEP_SIZE, 0, 50), -ENOTSUP],
+  [fallocate(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE, 0, 2), -ENOTSUP],
   [mmap(PROT_READ | PROT_WRITE, MAP_SHARED), -ENODEV],
-  [mmap(PROT_READ | PROT_WRITE, MAP_PRIVATE), 0],
-  [`(i32.load8_u ${AT})`, 97],
+  [sized, 6],
+  [mmap(...SHARED), 0],
+  [`(i32.load ${AT})`, ABCD],
+  [unmap('msync', ...SHARED), 0],
+  [unmap('munmap', ...SHARED), 0],
+  [mmap(...PRIVATE), 0],
+  [`(i32.load ${AT})`, ABCD],
   [`(i32.store8 ${AT} (i32.const 88)) (i32.const 0)`, 0],
-  [unmap('msync', PROT_READ | PROT_WRITE, MAP_PRIVATE), 0],
-  [unmap('munmap', PROT_READ | PROT_WRITE, MAP_PRIVATE), 0],
+  [unmap('msync', ...PRIVATE), 0],
+  [unmap('munmap', ...PRIVATE), 0],
+  [mmap(...PRIVATE), 0],
+  [`(i32.load ${AT})`, ABCD],
+  [sized, 6],
   [fallocate(0, 2, SIZE - 2), 0],
+  [sized, SIZE],
+  [fallocate(0, 0, 3), 0],
+  [sized, SIZE],
 ];
 
 const WAT = `(module
@@ -43,6 +61,7 @@ const WAT = `(module
   (import "env" "_mmap_js" (func $mmap (param i32 i32 i32 i32 i64 i32 i32) (result i32)))
   (import "env" "_msync_js" (func $msync (param i32 i32 i32 i32 i32 i64) (result i32)))
   (import "env" "_munmap_js" (func $munmap (param i32 i32 i32 i32 i32 i64) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_seek" (func $seek (param i32 i64 i32 i32) (result i32)))
   (memory (export "memory") 4)
   (table (export "__indirect_function_table") 1 funcref)
   (global $sp (mut i32) (i32.const 65536))
@@ -102,7 +121,7 @@ for (const [where, options] of MODES) {
   };
 
   test(
-    `an Emscripten program ${where} that imports fallocate, msync and munmap starts: fallocate modes are ENOTSUP, a writable shared mapping stays ENODEV, and msync and munmap of a private one succeed and leave the file alone (#2780)`,
+    `an Emscripten program ${where} that imports fallocate, msync and munmap starts: fallocate grows the file with zeros and never shortens it, its other modes are ENOTSUP and a writable shared mapping ENODEV, both without changing size or bytes, and msync and munmap of a private or read-only mapping succeed and leave the file alone (#2780)`,
     how,
     async (t) => {
       const kernel = await booted(t, options, 'wasm-bash');
@@ -122,10 +141,14 @@ for (const [where, options] of MODES) {
     how,
     async (t) => {
       const kernel = await booted(t, options, 'wasm-bash', 'wasm-coreutils');
-      const script = ['printf ab > f', ...ERRORS.map(([line]) => line), 'cat f'].join('\n');
+      const script = [
+        'printf ab > f',
+        ...ERRORS.map(([line]) => `${line}; stat -c %s f; cat f; echo`),
+      ].join('\n');
       const r = await kernel.run(['bash', '-c', script], { cwd: '/tmp' });
       assert.equal(r.stderr, '');
-      assert.deepEqual(r.stdout.split('\n'), [...ERRORS.map(([, want]) => want), 'ab']);
+      const want = ERRORS.flatMap(([, error]) => [error, '2', 'ab']);
+      assert.deepEqual(r.stdout.trimEnd().split('\n'), want);
     }
   );
 
