@@ -4963,6 +4963,8 @@ export class Launcher {
     const at = { ...spec, target: await this.physicalMount(spec.target) };
     const { origins } = this;
     if (origins && spec.type === 'hostfs') {
+      const target = normalizePath(at.target);
+      if (this.mounts.mounted(target)) throw fsError('EBUSY', `${target} is already mounted`);
       const use = await origins.fromPage(at, spec.target, how);
       return origins.shown(await this.attachHostfs(origins, at, use));
     }

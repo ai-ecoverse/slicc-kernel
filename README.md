@@ -249,7 +249,7 @@ const { token, type, source, target, options } = saved;
 await kernel.mount({ type, source, target, options }, { token });
 ```
 
-The kernel mounts it only if all of them are as listed. `kernel.umount` ends the token. A folder the person picks now is mounted with `{ origin: 'page' }`. One remembered from before there were tokens is tried with `{ origin: 'unknown' }`: that only asks the hook and mounts nothing, a refusal is remembered, and after a yes the page mounts it with `{ origin: 'page' }`. Only the page sees tokens and origins, not clients or programs.
+The kernel mounts it only if all of them are as listed. An unmount ends the token, and so does mounting the folder anew with `{ origin: 'page' }`. A hook that fails, for example because the host is offline, doesn't: the folder is mounted without its files, and the kernel keeps trying. A folder the person picks now is mounted with `{ origin: 'page' }`. One remembered from before there were tokens is tried with `{ origin: 'unknown' }`: that only asks the hook and mounts nothing, a refusal is remembered, and after a yes the page mounts it with `{ origin: 'page' }`. Only the page sees tokens and origins, not clients or programs.
 
 At boot the kernel mounts what `/etc/fstab` lists, in the usual format:
 

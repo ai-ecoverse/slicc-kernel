@@ -1,16 +1,17 @@
 ---- MODULE HostfsOrigin ----
 (* Who mounted one host folder, kept across reloads, with two tabs on one root.
    Each write to the kernel's database is one transaction: Keep stores a record and, for the
-   page, clears a stored no; StoreNo and Drop are one write each. A tab can crash between any
+   page, clears a stored no and ends the folder's other tokens; StoreNo and Drop are one write each. A tab can crash between any
    two steps. Its mount is gone then, and what it wrote stays.
    New starts a mount with a fresh token, Restore one with a token the page kept. The hook is
-   asked in "asking" and answers with Grant or Refuse. A refusal stores a no when the page
+   asked in "asking" and answers with Grant or Refuse. A hook that fails is a Grant here: the
+   folder is mounted without its files and keeps its token. A refusal stores a no when the page
    mounted the folder, then ends the token. Unmount ends it too. Unknown asks about a folder
    without a record and waits for an Answer: a yes changes nothing here, since the page then
    starts a New mount. Restore reads the record and Check the stored no, so another tab can
    unmount or refuse in between: the mount then goes on with a token that no later restore takes.
-   born is who really made a token, kept the tokens with a stored record and dead those an
-   unmount has ended. revived, nagged and half note a restore of a dead token, a question after
+   born is who really made a token, kept the tokens with a stored record and dead those that
+   an unmount or a later mount by the page has ended. revived, nagged and half note a restore of a dead token, a question after
    a no, and a page's token that ended before its no was stored. Not modelled: other folders,
    a mount that fails for another reason, which drops a fresh token and keeps a restored one,
    a database that fails, which refuses the mount, and fstab, which has no token.
@@ -22,12 +23,12 @@
      src/mount/hostfs-origins.ts HostfsOrigins.refused fd414ad7
      src/mount/hostfs-origins.ts HostfsOrigins.failed 290358ea
      src/mount/hostfs-origins.ts HostfsOrigins.forget 4f2148e0
-     src/mount/hostfs-records.ts openRecords 3ed64e52
+     src/mount/hostfs-records.ts openRecords d252f308
      src/launcher.ts Launcher.attachHostfs 5f3a755e
      src/launcher.ts Launcher.refusedLater 7049b4fe
      src/launcher.ts Launcher.unmountFor 7bc73703
 *)
-CONSTANTS Tabs, Tokens, FixKeep, FixLost, FixDrop, FixNo, FixAsk
+CONSTANTS Tabs, Tokens, FixKeep, FixLost, FixDrop, FixNo, FixAsk, FixReplace
 VARIABLES rec, no, pc, tok, shown, said, born, kept, dead, revived, nagged, half
 vars == <<rec, no, pc, tok, shown, said, born, kept, dead, revived, nagged, half>>
 Kinds == {"page", "process"}
@@ -44,10 +45,14 @@ New(w, t, k) == /\ pc[w] = "idle" /\ born[t] = None
                 /\ shown' = [shown EXCEPT ![w] = k]
                 /\ pc' = [pc EXCEPT ![w] = IF FixKeep THEN "keeping" ELSE "asking"]
                 /\ UNCHANGED <<rec, no, said, kept, dead, revived, nagged, half>>
-Keep(w) == /\ pc[w] = "keeping" /\ rec' = [rec EXCEPT ![tok[w]] = shown[w]]
-           /\ no' = (no /\ shown[w] # "page") /\ kept' = kept \cup {tok[w]}
+Keep(w) == /\ pc[w] = "keeping"
+           /\ LET page == shown[w] = "page"
+              IN /\ rec' = [t \in Tokens |-> IF t = tok[w] THEN shown[w]
+                                           ELSE IF page /\ FixReplace THEN None ELSE rec[t]]
+                 /\ no' = (no /\ ~page) /\ dead' = IF page THEN dead \cup kept ELSE dead
+           /\ kept' = kept \cup {tok[w]}
            /\ pc' = [pc EXCEPT ![w] = "asking"]
-           /\ UNCHANGED <<tok, shown, said, born, dead, revived, nagged, half>>
+           /\ UNCHANGED <<tok, shown, said, born, revived, nagged, half>>
 Restore(w, t) == /\ pc[w] = "idle" /\ t \in kept
                  /\ rec[t] # None \/ ~FixLost
                  /\ tok' = [tok EXCEPT ![w] = t] /\ pc' = [pc EXCEPT ![w] = "checking"]

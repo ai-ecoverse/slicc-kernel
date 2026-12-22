@@ -50,8 +50,12 @@ export function memoryRecords(): HostfsRecords {
   return {
     get: async (token) => structuredClone(records.get(token)),
     async keep(record) {
+      if (record.origin.kind === 'page') {
+        refusals.delete(keyOf(record));
+        for (const old of [...records.values()])
+          if (keyOf(old) === keyOf(record)) records.delete(old.token);
+      }
       records.set(record.token, structuredClone(record));
-      if (record.origin.kind === 'page') refusals.delete(keyOf(record));
     },
     drop: async (token) => void records.delete(token),
     refused: async (folder) => refusals.has(keyOf(folder)),
@@ -71,6 +75,17 @@ function settled<T>(request: IDBRequest<T>): Promise<T> {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
+}
+
+function endOthers(records: IDBObjectStore, record: HostfsRecord): void {
+  const each = records.openCursor();
+  each.onsuccess = () => {
+    const at = each.result;
+    if (!at) return;
+    const old = at.value as HostfsRecord;
+    if (old.token !== record.token && keyOf(old) === keyOf(record)) at.delete();
+    at.continue();
+  };
 }
 
 export async function openRecords(name: string, factory: IDBFactory): Promise<HostfsRecords> {
@@ -94,7 +109,9 @@ export async function openRecords(name: string, factory: IDBFactory): Promise<Ho
     keep: (record) =>
       write((records, refusals) => {
         records.put(record, record.token);
-        if (record.origin.kind === 'page') refusals.delete(keyOf(record));
+        if (record.origin.kind !== 'page') return;
+        refusals.delete(keyOf(record));
+        endOthers(records, record);
       }),
     drop: (token) => write((records) => void records.delete(token)),
     refused: async (folder) => (await read(REFUSALS, keyOf(folder))) === true,

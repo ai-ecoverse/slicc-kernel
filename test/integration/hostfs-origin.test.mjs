@@ -456,6 +456,128 @@ test(
   }
 );
 
+const OFFLINE = () =>
+  Promise.reject(
+    Object.assign(new Error('no host folder project'), { code: 'EACCES', ...REFUSED })
+  );
+
+test(
+  'a hook that fails refuses nothing: the folder waits without its files, the token lasts and nothing is stored',
+  TIMEOUT,
+  async (t) => {
+    const given = page(t);
+    const root = memoryRoot();
+    let kernel = await boot(t, given, { root });
+    await programs(kernel);
+    for (const name of ['a', 'b']) await kernel.writeFile(`/mnt/${name}/.keep`, '');
+    const restart = async () => {
+      kernel.terminate();
+      given.take();
+      kernel = await boot(t, given, { root });
+    };
+    const r = await kernel.run(['mounttest', 'mount', 'project', '/mnt/a', 'hostfs', '0', ''], {
+      cwd: '/',
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const [{ token, origin }] = await folders(kernel);
+    assert.equal(origin.kind, 'process');
+
+    given.answer = OFFLINE;
+    for (let i = 0; i < 2; i++) {
+      await restart();
+      const waiting = await kernel.mount(spec('/mnt/a'), { token });
+      assert.deepEqual([waiting.state, waiting.token, waiting.origin], ['nomedium', token, origin]);
+    }
+    given.answer = () => given.host.grant();
+    await until(async () => (await listed(kernel, '/mnt/a')).state === 'ok');
+    assert.ok(given.take().every((asked) => asked.origin.kind === 'process'));
+
+    given.answer = OFFLINE;
+    const made = await kernel.mount(spec('/mnt/b'), PAGE);
+    assert.equal(made.state, 'nomedium');
+    await restart();
+    for (let i = 0; i < 2; i++) {
+      assert.equal(await code(() => kernel.mount(spec('/mnt/a'), UNKNOWN)), 'EACCES');
+      assert.equal(given.take().length, 1);
+    }
+    given.answer = () => given.host.grant();
+    for (const [target, last] of [
+      ['/mnt/a', token],
+      ['/mnt/b', made.token],
+    ])
+      assert.equal((await kernel.mount(spec(target), { token: last })).state, 'ok');
+  }
+);
+
+test(
+  "the page's own mount ends the folder's older tokens, but not those of other folders or of a folder that is still mounted",
+  TIMEOUT,
+  async (t) => {
+    const given = page(t);
+    const root = memoryRoot();
+    const first = await boot(t, given, { root });
+    for (const name of ['a', 'b']) await first.writeFile(`/mnt/${name}/.keep`, '');
+    const client = await clientOf(t, first, {});
+    for (const name of ['a', 'b']) await client.mount(spec(`/mnt/${name}`));
+    const [a, b] = await folders(first);
+    given.take();
+    assert.equal(await code(() => first.mount(spec('/mnt/a'), PAGE)), 'EBUSY');
+    first.terminate();
+
+    const second = await boot(t, given, { root });
+    assert.equal(
+      (await second.mount(spec('/mnt/a'), { token: a.token })).origin.kind,
+      'unbound-client'
+    );
+    second.terminate();
+    const third = await boot(t, given, { root });
+    const made = await third.mount(spec('/mnt/a'), PAGE);
+    third.terminate();
+    given.take();
+
+    const last = await boot(t, given, { root });
+    assert.equal(await code(() => last.mount(spec('/mnt/a'), { token: a.token })), 'ESTALE');
+    assert.deepEqual(given.take(), []);
+    for (const { target, token, origin } of [made, b]) {
+      const back = await last.mount(spec(target), { token });
+      assert.deepEqual([back.token, back.origin], [token, origin]);
+    }
+  }
+);
+
+for (const [name, answer] of [
+  ['', (given) => given.host.grant()],
+  [' while the host is offline', OFFLINE],
+])
+  test(
+    `after a stored no the page's own mount${name} mounts and clears it, so the next unknown is asked again`,
+    TIMEOUT,
+    async (t) => {
+      const given = page(t);
+      const root = memoryRoot();
+      const first = await boot(t, given, { root });
+      await first.writeFile('/mnt/a/.keep', '');
+      const unknown = (kernel) => code(() => kernel.mount(spec('/mnt/a'), UNKNOWN));
+      given.answer = () => REFUSED;
+      assert.equal(await unknown(first), 'EACCES');
+      assert.equal(given.take().length, 1);
+      assert.equal(await unknown(first), 'EACCES');
+      assert.deepEqual(given.take(), []);
+
+      given.answer = () => answer(given);
+      const made = await first.mount(spec('/mnt/a'), PAGE);
+      assert.deepEqual([made.target, made.origin], ['/mnt/a', { kind: 'page' }]);
+      first.terminate();
+      given.take();
+      const second = await boot(t, given, { root });
+      assert.equal(await unknown(second), 'EACCES');
+      assert.deepEqual(
+        given.take().map(({ origin }) => origin.kind),
+        ['unknown']
+      );
+    }
+  );
+
 test(
   'an unmount by the page, a client or a program ends the token, and closing the kernel keeps it',
   TIMEOUT,
