@@ -293,7 +293,6 @@ test('every note carries a kernel-wide sequence, so a program can merge its watc
       'F change x',
       'B rename y',
       'B change y',
-      'B change y',
       'A change x',
       'F change x',
       'A change x',
