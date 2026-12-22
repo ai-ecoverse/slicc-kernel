@@ -60,8 +60,8 @@
 
    Code (compared with this model; `npm run models -- --stamp HeldEnd` after comparing again):
      src/fs/opfs.ts OpfsFs.append 3bd904fa
-     src/fs/opfs.ts OpfsFs.ending e1d4737e
-     src/fs/opfs.ts OpfsFs.pwrite 28144294
+     src/fs/opfs.ts OpfsFs.ending 43a3403a
+     src/fs/opfs.ts OpfsFs.pwrite 34d7bd66
      src/fs/opfs.ts OpfsFs.writeAt e5979935
      src/fs/opfs.ts OpfsFs.wrote 941a2a44
      src/fs/opfs.ts OpfsFs.forget b574f265

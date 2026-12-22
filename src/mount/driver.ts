@@ -66,6 +66,7 @@ export interface DriverSetAttr {
   mtime?: number;
   atime?: number;
   size?: number;
+  grow?: true;
   uid?: number;
   gid?: number;
 }
@@ -102,6 +103,7 @@ const SET_ATTRS = ['mode', 'mtime', 'atime', 'size', 'uid', 'gid'] as const;
 function setAttrOf(req: DriverSetAttr): DriverSetAttr {
   const attr: DriverSetAttr = {};
   for (const key of SET_ATTRS) if (req[key] !== undefined) attr[key] = req[key];
+  if (req.grow) attr.grow = true;
   return attr;
 }
 

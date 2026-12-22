@@ -62,6 +62,18 @@ export function negated(fn: Syscall): (...args: never[]) => number {
   };
 }
 
+const refusals = new WeakSet<object>();
+
+export function refuses(errno: number): () => number {
+  const refuse = () => errno;
+  refusals.add(refuse);
+  return refuse;
+}
+
+export function isRefusal(fn: unknown): boolean {
+  return typeof fn === 'function' && refusals.has(fn);
+}
+
 export function positive(fn: Syscall): (...args: never[]) => number {
   return (...args) => {
     try {

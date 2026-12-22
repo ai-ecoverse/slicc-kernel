@@ -64,6 +64,7 @@ const NOT_STAMPED =
 const DENIED = 'sudo: approval denied';
 const DENIAL_MAX = 500;
 const ABORTED = Symbol('aborted');
+const WITHHELD = 'sudo is turned off for this connection';
 const RAN_ONCE = "sudo: ran once; this command line can't be recorded as always";
 const ROOT_ONLY_MAX = 64;
 const OPERANDS_MAX = 256;
@@ -452,6 +453,7 @@ export interface SudoCaller {
   terminal?: TimestampOwner['terminal'];
   parent?: TimestampOwner['parent'];
   stdin: SudoStdin;
+  withheld?: boolean;
   report?: ((line: string) => Promise<void>) | undefined;
 }
 
@@ -1121,6 +1123,7 @@ export class Sudo {
   async request(caller: SudoCaller, call: SudoCall, signal: AbortSignal): Promise<SudoResult> {
     if (call.args.length === 1 && (call.args[0] === '--help' || call.args[0] === '-h'))
       return { list: this.o.mode === 'enforce' ? `${USAGE}\n\n${SCRIPT_HELP}\n` : `${USAGE}\n` };
+    if (caller.withheld) return this.refuseWithheld(caller, call);
     const parsed = parseArgs(call.args);
     if (typeof parsed === 'string') return failed('EINVAL', parsed);
     if (this.o.mode !== 'enforce') {
@@ -1138,6 +1141,22 @@ export class Sudo {
     };
     const result = this.authorize(caller, call, signal, parsed, decision);
     return parsed.command.length ? this.audited(decision, result) : result;
+  }
+
+  private async refuseWithheld(caller: SudoCaller, call: SudoCall): Promise<Failure> {
+    const parsed = parseArgs(call.args);
+    const { user, command } = typeof parsed === 'string' ? { user: 'root', command: [] } : parsed;
+    const self = await this.o.users.lookup(caller.cred.ruid).catch(() => undefined);
+    const decision: SudoDecision = {
+      user: self?.name ?? String(caller.cred.ruid),
+      target: user,
+      tty: caller.terminal?.tty ?? caller.tty ?? 'unknown',
+      cwd: call.cwd,
+      argv: command.length > 0 ? command : ['sudo', ...call.args],
+      allowed: '',
+    };
+    await this.audit.record(decision, WITHHELD);
+    return failed('EPERM', `sudo: not allowed: ${WITHHELD}`);
   }
 
   private async audited<T extends SudoResult | SudoReplayed>(
@@ -1214,10 +1233,10 @@ export class Sudo {
     });
   }
 
-  async replay(value: unknown): Promise<SudoReplayed | Failure> {
+  async replay(value: unknown, withheld = false): Promise<SudoReplayed | Failure> {
     const r = replayOf(value);
     if ('error' in r) return r;
-    if (this.o.mode !== 'enforce') {
+    if (!withheld && this.o.mode !== 'enforce') {
       return failed('EINVAL', `sudo: users are '${this.o.mode}', so no request needed approval`);
     }
     const decision: SudoDecision = {
@@ -1227,8 +1246,12 @@ export class Sudo {
       cwd: r.cwd,
       argv: [r.path, ...r.argv.slice(1)],
       allowed: `REPLAY=${auditField(r.id)}`,
-      reason: 'saved request no longer authorized',
+      reason: withheld ? WITHHELD : 'saved request no longer authorized',
     };
+    if (withheld) {
+      const refused = failed('EPERM', `sudo: not allowed: ${WITHHELD}`);
+      return this.audited(decision, Promise.resolve(refused));
+    }
     return this.audited(decision, this.replayCommand(r));
   }
 

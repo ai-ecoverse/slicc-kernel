@@ -14,6 +14,7 @@ export interface JobTags {
 export interface CrontabCaller {
   tags?: readonly string[] | undefined;
   base?: number | undefined;
+  withheld?: boolean;
 }
 
 export type TableTags = Record<string, Record<string, JobTags>>;
@@ -57,6 +58,8 @@ export interface CrontabsOptions {
   lookup(user: string | number): Promise<Account | undefined>;
 }
 
+const WITHHELD = "crontab: not allowed: a job would run without this connection's restrictions";
+
 const ACTIONS = new Set(['list', 'remove', 'install']);
 
 export function crontabCall(req: Partial<CrontabCall>): CrontabCall | undefined {
@@ -84,6 +87,7 @@ export class Crontabs {
     call: CrontabCall,
     caller: CrontabCaller = {}
   ): Promise<CrontabResult> {
+    if (caller.withheld && call.action === 'install') return { error: WITHHELD };
     const self = await this.o.lookup(cred.ruid);
     if (!self) return { error: `crontab: your uid ${cred.ruid} is not in /etc/passwd` };
     let target = self;

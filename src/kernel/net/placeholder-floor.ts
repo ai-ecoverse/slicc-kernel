@@ -104,14 +104,14 @@ export function placeholderFloor(
     },
     ...(open
       ? {
-          websocket: async (request) => {
+          websocket: async (request, ...caller) => {
             refuseSocket(request, known());
-            return open(request);
+            return open(request, ...caller);
           },
         }
       : {}),
-    async fetch(request, owner, stamp) {
-      if (!detected(request, known())) return inner.fetch(request, owner, stamp);
+    async fetch(request, owner, stamp, ...caller) {
+      if (!detected(request, known())) return inner.fetch(request, owner, stamp, ...caller);
       if (!fill || !stamp) throw new PlaceholderRefused();
       return fill(request, stamp);
     },

@@ -1,4 +1,5 @@
 import { normalizePath } from '../fs/types.ts';
+import type { SealedCaller } from '../kernel/sealed.ts';
 import { errnoError } from './connection.ts';
 import { type MountSpec, parseSize } from './mount-fs.ts';
 
@@ -56,6 +57,7 @@ export interface MountCall {
 export interface ProcessMountRequest {
   op: 'mount' | 'umount';
   pid: number;
+  caller: SealedCaller;
   target: string;
   type?: string;
   source?: string;

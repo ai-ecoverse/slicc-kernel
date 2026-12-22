@@ -2,6 +2,7 @@ import type { SealedCaller } from '../sealed.ts';
 import {
   FORBIDDEN_HEADER,
   type HeaderList,
+  type NetworkCaller,
   type RealmRedirectHop,
   type RealmRedirectPolicy,
   type RealmTransport,
@@ -26,13 +27,22 @@ export type TransportCall =
       redirect?: RealmRedirectPolicy;
       owner?: number;
       stamp?: SealedCaller;
+      caller?: NetworkCaller;
     }
   | { net: 'body-chunk'; nid: number; bytes: Uint8Array }
   | { net: 'body-end'; nid: number }
   | { net: 'body-error'; nid: number; message: string }
   | { net: 'read'; nid: number }
   | { net: 'cancel'; nid: number }
-  | { net: 'ws-open'; nid: number; url: string; protocols: string[]; headers: HeaderList }
+  | {
+      net: 'ws-open';
+      nid: number;
+      url: string;
+      protocols: string[];
+      headers: HeaderList;
+      owner?: number;
+      caller?: NetworkCaller;
+    }
   | { net: 'ws-send'; nid: number; data: RealmWebSocketMessage }
   | { net: 'ws-close'; nid: number; code?: number; reason?: string }
   | { net: 'ws-consumed'; nid: number; n: number };
@@ -117,9 +127,12 @@ export class RemoteTransport implements RealmTransport {
 
   private failure: Error | undefined;
 
-  constructor(port: TransportPort, traits: RealmTransportTraits) {
+  private readonly attributed: boolean;
+
+  constructor(port: TransportPort, traits: RealmTransportTraits, attributed = false) {
     this.port = port;
     this.traits = traits;
+    this.attributed = attributed;
   }
 
   receive(reply: TransportReply): void {
@@ -206,7 +219,8 @@ export class RemoteTransport implements RealmTransport {
   async fetch(
     request: RealmTransportRequest,
     owner?: number,
-    stamp?: SealedCaller
+    stamp?: SealedCaller,
+    caller?: NetworkCaller
   ): Promise<RealmTransportResponse> {
     const nid = ++this.nextId;
     const { signal, redirect } = request;
@@ -244,6 +258,7 @@ export class RemoteTransport implements RealmTransport {
         ...(redirect !== undefined ? { redirect } : {}),
         ...(owner !== undefined ? { owner } : {}),
         ...(stamp ? { stamp } : {}),
+        ...(this.attributed && caller ? { caller } : {}),
       });
     } catch (e) {
       finish();
@@ -294,7 +309,11 @@ export class RemoteTransport implements RealmTransport {
     };
   }
 
-  async websocket(request: RealmWebSocketRequest): Promise<RealmWebSocket> {
+  async websocket(
+    request: RealmWebSocketRequest,
+    owner?: number,
+    caller?: NetworkCaller
+  ): Promise<RealmWebSocket> {
     const nid = ++this.nextId;
     const { signal } = request;
     signal.throwIfAborted();
@@ -308,6 +327,8 @@ export class RemoteTransport implements RealmTransport {
         url: request.url,
         protocols: request.protocols,
         headers: request.headers,
+        ...(this.attributed && owner !== undefined ? { owner } : {}),
+        ...(this.attributed && caller ? { caller } : {}),
       });
     } finally {
       signal.removeEventListener('abort', abort);

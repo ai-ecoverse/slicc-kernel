@@ -25,6 +25,7 @@ import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import { storedSize } from '../fs/limits.ts';
 import { chownAs } from '../fs/owners.ts';
 import {
+  type CheckedParent,
   type CreateTarget,
   type FsStat,
   fileRef,
@@ -78,6 +79,7 @@ import { EMBEDDER_PATH, type EmbedderBroker, type EmbedderCaller } from './embed
 import { EPOLL_OPS, type EpollSyscall, epollSyscall } from './epoll.ts';
 import { EventFd } from './eventfd.ts';
 import {
+  type CallerOf,
   type DeviceAccess,
   deviceAt,
   deviceFile,
@@ -251,7 +253,7 @@ export type WasmSyscall = { rootVersion?: number } & (
     }
   | { op: 'fd-pread'; fd: number; offset: number; max: number }
   | { op: 'fd-pwrite'; fd: number; offset: number; body: Uint8Array }
-  | { op: 'fd-resize'; fd: number; size: number; posix?: true }
+  | { op: 'fd-resize'; fd: number; size: number; posix?: true; grow?: true }
   | { op: 'fd-vfs-stat'; fd: number; identity?: boolean; full?: boolean }
   | { op: 'fd-chmod'; fd: number; mode: number; viaAlias?: true }
   | { op: 'fd-chown'; fd: number; uid?: number; gid?: number }
@@ -1772,7 +1774,9 @@ export class WasmProcess {
     if (!stderr?.write || stderr.clipboard || stderr.embedder || stderr.sealed) return;
     const timeout = new Promise<0>((r) => setTimeout(() => r(0), 1000));
     await Promise.race([
-      stderr.write(new TextEncoder().encode(`${line}\n`), AbortSignal.timeout(1000)).catch(() => 0),
+      stderr
+        .write(new TextEncoder().encode(`${line}\n`), AbortSignal.timeout(1000), this.caller)
+        .catch(() => 0),
       timeout,
     ]);
   }
@@ -1890,7 +1894,8 @@ export class WasmProcess {
     if (!stderr?.write || stderr.sealed || stderr.clipboard) return false;
     const bytes = new TextEncoder().encode(`${line}\n`);
     const timeout = new Promise<0>((r) => setTimeout(() => r(0), 1000));
-    const sent = await Promise.race([stderr.write(bytes, AbortSignal.timeout(1000)), timeout]).then(
+    const sending = stderr.write(bytes, AbortSignal.timeout(1000), this.caller);
+    const sent = await Promise.race([sending, timeout]).then(
       (n) => n,
       () => 0
     );
@@ -1906,7 +1911,9 @@ export class WasmProcess {
     const line = `${name}: /dev/clipboard: ${clipboardLine(err.detail)}\n`;
     const timeout = new Promise<0>((r) => setTimeout(() => r(0), 1000));
     await Promise.race([
-      stderr.write(new TextEncoder().encode(line), AbortSignal.timeout(1000)).catch(() => 0),
+      stderr
+        .write(new TextEncoder().encode(line), AbortSignal.timeout(1000), this.caller)
+        .catch(() => 0),
       timeout,
     ]);
   }
@@ -1928,14 +1935,15 @@ export class WasmProcess {
     if (file.embedder) return this.writeEmbedder(file, body, nonblock, cancelled);
     if (!pollFile(file).writable) {
       if (nonblock) throw new KernelError('EAGAIN');
-      return file.write(body, this.blockingSignal(cancelled));
+      return file.write(body, this.blockingSignal(cancelled), this.caller);
     }
 
-    if (nonblock) return file.write(body, AbortSignal.abort());
+    if (nonblock) return file.write(body, AbortSignal.abort(), this.caller);
 
     return file.write(
       body,
-      this.options.hasPending?.() ? AbortSignal.abort() : this.cancelSignal(cancelled)
+      this.options.hasPending?.() ? AbortSignal.abort() : this.cancelSignal(cancelled),
+      this.caller
     );
   }
 
@@ -1967,6 +1975,17 @@ export class WasmProcess {
     asked: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     cancelled: AbortSignal
   ) {
+    for (let i = 0; i < DIRECTORY_RETRIES; i++) {
+      const opened = await this.openChecked(asked, cancelled);
+      if (opened !== undefined) return opened;
+    }
+    throw new KernelError('EAGAIN');
+  }
+
+  private async openChecked(
+    asked: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    cancelled: AbortSignal
+  ) {
     const req = pathOpen(asked);
     if (req.handle !== undefined)
       req.path = this.heldTarget(req.handle, openWants(req.flags, req.truncate));
@@ -1977,7 +1996,7 @@ export class WasmProcess {
     const guard = operationGuard(req.handle === undefined ? this.guarded() : undefined);
     const alias = await this.openAlias(req, guard);
     if (alias !== undefined) return alias;
-    await this.protectOpen(req);
+    const there = await this.protectOpen(req);
     const checked = await this.mayOpen(req, guard);
     if (req.fifo && !req.exclusive && !(req.flags & O_PATH)) {
       const opened = await this.bindNamedFifo(req, cancelled);
@@ -1998,27 +2017,12 @@ export class WasmProcess {
       }
       await this.refuseWrites(req, path);
       const open = { ...req, path };
-      const plain = this.plainMode(req.mode);
-      if (req.exclusive) {
-        await nodes.createExclusive(path, this.newOwner(req.mode), checked?.createIn);
-        if (plain !== undefined) await fs.chmod?.(path, plain);
-        const bound = await this.openedRef(req, fs, path);
-        this.fds.installAt(
-          fd,
-          this.openVfsFile({ ...open, create: false, truncate: false }, undefined, fs, bound)
-        );
-      } else if (req.create) {
-        await nodes.onEntry(path, async () => {
-          const marks = this.options.owners || plain !== undefined;
-          const fresh = marks && !(await present(fs, path, true));
-          const bound = await this.openedRef(req, fs, path);
-          this.fds.installAt(fd, this.openVfsFile(open, await nodes.identify(path), fs, bound));
-          await this.fds.get(fd).file.stat?.();
-          if (fresh && plain !== undefined) await fs.chmod?.(path, plain);
-          else if (fresh) {
-            await fs.chown?.(path, { ...this.newOwner(req.mode), kind: 'new' });
-          }
-        });
+      if (req.exclusive) await this.openExclusive(open, fd, fs, checked?.createIn);
+      else if (req.create) {
+        if (!(await nodes.onEntry(path, () => this.openOrCreate(open, fd, fs, there)))) {
+          await Promise.resolve(this.fds.close(fd));
+          return undefined;
+        }
       } else {
         await this.openExisting(req, marked, fd, open, fs, { at: path, gen });
         if (req.truncate) await this.fds.get(fd).file.stat?.();
@@ -2031,6 +2035,42 @@ export class WasmProcess {
       throw err;
     }
     return fd;
+  }
+
+  private async openExclusive(
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    fd: number,
+    fs: KernelFs | VfsFileFs,
+    into: CheckedParent | undefined
+  ): Promise<void> {
+    const { path } = req;
+    const plain = this.plainMode(req.mode);
+    await this.nodes.createExclusive(path, this.newOwner(req.mode), into);
+    if (plain !== undefined) await fs.chmod?.(path, plain);
+    const bound = await this.openedRef(req, fs, path);
+    this.fds.installAt(fd, this.openVfsFile({ ...req, truncate: false }, undefined, fs, bound));
+  }
+
+  private async openOrCreate(
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    fd: number,
+    fs: KernelFs | VfsFileFs,
+    checked: boolean | undefined
+  ): Promise<boolean> {
+    const { nodes } = this;
+    const { path } = req;
+    const there = await present(fs, path, true);
+    if (checked !== undefined && there !== checked) return false;
+    if (!there && !(await nodes.createNew(path, this.creatorOf(req.mode)))) return false;
+    const bound = await this.openedRef(req, fs, path);
+    this.fds.installAt(fd, this.openVfsFile(req, await nodes.identify(path), fs, bound));
+    try {
+      await this.fds.get(fd).file.stat?.();
+    } catch (err) {
+      if (await present(fs, path, true).catch(() => true)) throw err;
+      return false;
+    }
+    return true;
   }
 
   private async spawnOpen(
@@ -2152,13 +2192,15 @@ export class WasmProcess {
     if (writesData(req)) await this.options.fs.mayWrite?.(path);
   }
 
-  private async protectOpen(req: Extract<FdSyscall, { op: 'fd-open-vfs' }>): Promise<void> {
+  private async protectOpen(
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>
+  ): Promise<boolean | undefined> {
     const { fs } = this.options;
-    if (req.flags & O_PATH) return;
+    if (req.flags & O_PATH) return undefined;
     if (req.exclusive && (await present(fs, req.path, false))) throw new KernelError('EEXIST');
     if (unfollowed(req)) await notLink(fs, req.path);
     if (this.writesAt(req)) await fs.mayChange?.(req.path, !req.exclusive && !req.nofollow);
-    await refuseReadonly(fs, req.path, req.flags, req);
+    return refuseReadonly(fs, req.path, req.flags, req);
   }
 
   private writesAt(req: Extract<FdSyscall, { op: 'fd-open-vfs' }>): boolean {
@@ -2309,6 +2351,12 @@ export class WasmProcess {
     return this.sealedCaller();
   }
 
+  private readonly caller: CallerOf = async () => {
+    const caller = await this.sealedCaller();
+    if (this.dying) throw new KernelError('ESRCH');
+    return caller;
+  };
+
   private async sealedCaller(): Promise<SealedCaller> {
     const shown = await this.options.identity?.();
     const broker = this.options.sealed as SealedBroker;
@@ -2351,6 +2399,11 @@ export class WasmProcess {
   private newOwner(mode = 0o666): NewOwner | undefined {
     if (!this.options.owners) return undefined;
     return { uid: this.cred.euid, gid: this.cred.egid, mode: mode & 0o7777 & ~this.umask };
+  }
+
+  private creatorOf(mode: number | undefined): NewOwner {
+    const wanted = mode === undefined ? {} : { mode: mode & 0o7777 & ~this.umask };
+    return { uid: 0, gid: 0, ...wanted, ...this.newOwner(mode), plainCreate: true };
   }
 
   private async openProc(
@@ -2407,7 +2460,6 @@ export class WasmProcess {
         ...(req.contents !== undefined ? { contents: req.contents } : {}),
         ...(req.orphan ? { orphan: req.orphan } : {}),
         ...(req.truncate ? { truncate: true } : {}),
-        ...(req.create ? { create: true } : {}),
         ...(req.pin ? { pin: req.pin } : {}),
         ...(id !== undefined && !req.orphan ? { id } : {}),
         ...(!req.orphan && this.mountedIdentity(req.handle)),
@@ -2704,7 +2756,7 @@ export class WasmProcess {
         return { ok: true, kind: 'json', json: await file.pwrite(req.body, req.offset) };
       case 'fd-resize':
         resizeRights(file, req.posix);
-        await file.resize(req.size);
+        await file.resize(req.size, req.grow);
         return { ok: true, kind: 'void' };
       case 'fd-utimes':
         await file.flush?.();
@@ -3546,6 +3598,7 @@ export class WasmProcess {
       resolve: (name, family, blocking) => resolver.resolve(name, family, blocking),
       cred: () => ({ pid: this.pid, uid: this.cred.euid, gid: this.cred.egid }),
       stamp: () => this.connectorStamp(),
+      caller: this.caller,
       sealed: this.options.sealed,
       names: socketNames({
         fs: this.heldFs() as KernelFs,

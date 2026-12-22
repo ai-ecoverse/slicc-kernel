@@ -87,6 +87,11 @@ function cappedDir(dir, sync = false) {
         return async (...args) => cappedDir(await target.getDirectoryHandle(...args), sync);
       if (key === 'getFileHandle')
         return async (...args) => file(await target.getFileHandle(...args));
+      if (key === 'createExclusiveChild')
+        return async (name, kind) => {
+          const made = await target.createExclusiveChild(name, kind);
+          return made?.kind === 'file' ? file(made) : made;
+        };
       if (key === 'values')
         return async function* () {
           for await (const h of target.values())

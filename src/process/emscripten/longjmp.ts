@@ -1,6 +1,11 @@
 import type { EmContext } from './context.ts';
+import { CxxException } from './exceptions.ts';
 
 export const LONGJMP = Number.POSITIVE_INFINITY;
+
+export const INVOKE = 'invoke_';
+
+const unwinds = (e: unknown): boolean => e === LONGJMP || e instanceof CxxException;
 
 function dynCallOf(
   ctx: EmContext,
@@ -18,7 +23,11 @@ function dynCallOf(
   return [`table:${index}`, fn];
 }
 
-export function invoke(ctx: EmContext, sig: string): (...args: unknown[]) => unknown {
+export function invoke(
+  ctx: EmContext,
+  sig: string,
+  taken: (e: unknown) => boolean = unwinds
+): (...args: unknown[]) => unknown {
   const returnsI64 = sig.startsWith('j');
   return (index, ...rest) => {
     const ex = ctx.exports();
@@ -31,7 +40,7 @@ export function invoke(ctx: EmContext, sig: string): (...args: unknown[]) => unk
       return ctx.enter(name, fn, args);
     } catch (e) {
       restore(sp);
-      if (e !== (e as number) + 0) throw e;
+      if (!taken(e)) throw e;
       (ex.setThrew as (threw: number, value: number) => void)(1, 0);
       return returnsI64 ? 0n : undefined;
     }
@@ -44,8 +53,8 @@ export function invokeImports(
 ): WebAssembly.ModuleImports {
   const out: WebAssembly.ModuleImports = {};
   for (const imp of WebAssembly.Module.imports(module)) {
-    if (imp.module !== 'env' || !imp.name.startsWith('invoke_')) continue;
-    out[imp.name] = invoke(ctx, imp.name.slice('invoke_'.length));
+    if (imp.module !== 'env' || !imp.name.startsWith(INVOKE)) continue;
+    out[imp.name] = invoke(ctx, imp.name.slice(INVOKE.length));
   }
   return out;
 }

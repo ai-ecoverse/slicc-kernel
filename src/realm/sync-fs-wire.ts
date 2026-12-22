@@ -108,6 +108,7 @@ export interface SyncFsRequest {
   mtimeMs?: number;
   offset?: number;
   length?: number;
+  grow?: true;
   version?: string;
   handle?: number;
   gen?: number;
@@ -275,7 +276,7 @@ export interface SyncFsPosixBridge {
   statfs?(path?: string): SyncFsUsage | null;
   pread?(path: string, offset: number, length: number, version?: string): Uint8Array;
   pwrite?(path: string, offset: number, bytes: Uint8Array, transfer?: boolean): void;
-  truncate?(path: string, size: number): void;
+  truncate?(path: string, size: number, grow?: boolean): void;
   append?(path: string, bytes: Uint8Array): number;
   identify?(): void;
   identifyNext?(): void;

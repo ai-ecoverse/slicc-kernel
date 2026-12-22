@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { MessageChannel, type MessagePort, type Worker } from 'node:worker_threads';
 import { type AsyncProcessOptions, nodeAsyncHost } from './async/node-host.ts';
+import { kernelSupports, supported } from './capabilities.ts';
 import { type CdpLeaseOptions, checkedLease, leaseHook } from './cdp/lease.ts';
 import type { CdpHook } from './cdp/types.ts';
 import type { SudoRun, SudoRunOptions } from './client/attach.ts';
@@ -53,6 +54,7 @@ import { signalNumber } from './serve.ts';
 import type { ApproveHook, SudoReplay } from './sudo.ts';
 import { systemTimeZone } from './time-zone.ts';
 import { fetchTransport, type NetworkTransport } from './transport.ts';
+import { withheldBy } from './withheld.ts';
 
 export type { KernelLink, ProcessLink } from './async/link.ts';
 export { type MessageLinks, type MessagePortLike, messageLinks } from './async/message-link.ts';
@@ -195,7 +197,7 @@ export type {
   SudoStdin,
 } from './sudo.ts';
 export type { NetworkRedirectPolicy } from './transport.ts';
-export { fetchTransport, type NetworkTransport } from './transport.ts';
+export { fetchTransport, type NetworkCaller, type NetworkTransport } from './transport.ts';
 export { memoryRoot };
 
 export interface NodeKernelOptions {
@@ -249,6 +251,7 @@ export interface NodeKernel {
   readonly sealed: KernelSealed;
   attest(path: string): Promise<Attestation>;
   attest(path: string, options: { absent: 'allow' }): Promise<Attestation | AttestTombstone>;
+  supports(name: string): boolean;
   connect(options?: ConnectOptions): Promise<MessagePort>;
   sudoRun(request: SudoReplay, options?: SudoRunOptions): Promise<SudoRun>;
   sudoAudit(): Promise<string[]>;
@@ -612,9 +615,11 @@ const portSessions = new WeakMap<object, number>();
 function nodeClient(
   launcher: Launcher,
   clients: Set<ServedClient>,
-  { user, tag, requests, devices }: ConnectOptions
+  { user, tag, requests, devices, ...limits }: ConnectOptions
 ): MessagePort {
   tagOption(tag);
+  supported(limits, kernelSupports);
+  const withheld = withheldBy({ ...limits, requests, devices });
   const session = ++nodeSessions;
   const endLease = launcher.cdp.bindClient(session, tag, requests || devices);
   const { port1, port2 } = new MessageChannel();
@@ -622,6 +627,7 @@ function nodeClient(
     launcher: async () => launcher,
     signal: signalNumber,
     session,
+    withheld,
     ...(requests === 'attach' ? { attachRequests: true } : {}),
     ...(devices === 'attach' ? { attachDevices: true } : {}),
     ...(user !== undefined ? { user } : {}),
@@ -895,6 +901,7 @@ export async function createNodeKernel(options: NodeKernelOptions = {}): Promise
     sudoRun: (replay, sudoOptions = {}) => nodeSudoRun(launcher, guard, replay, sudoOptions),
     sudoAudit: () => guard(async () => launcher.sudoAudit()),
     devices: nodeDevices(launcher, guard),
+    supports: (name) => !terminated && kernelSupports(name),
     async connect(connectOptions = {}) {
       if (terminated) throw new Error(TERMINATED);
       const { user } = connectOptions;

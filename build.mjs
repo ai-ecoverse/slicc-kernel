@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { buildAsyncProcess } from './tools/derive-async/build.mjs';
+import { emscriptenImports } from './tools/emscripten-imports.mjs';
 import { assertWorkerBuild } from './tools/worker-build.mjs';
 
 const { version: declared } = JSON.parse(
@@ -154,6 +155,10 @@ await build({
   plugins: [externalAs({ 'slicc:cloudflare-sources': './cloudflare-sources.js' })],
   logLevel: 'warning',
 });
+await writeFile(
+  new URL('./dist/emscripten-imports.json', import.meta.url),
+  `${JSON.stringify(emscriptenImports(), null, 2)}\n`
+);
 execFileSync(
   process.execPath,
   [

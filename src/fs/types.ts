@@ -197,10 +197,11 @@ export interface KernelFs {
     transfer?: boolean,
     options?: PwriteOptions
   ): Promise<void>;
-  truncate?(path: string, size: number, options?: BoundOptions): Promise<void>;
+  truncate?(path: string, size: number, options?: TruncateOptions): Promise<void>;
   protect?(prefixes: readonly string[], versions?: boolean): void;
   unguarded?(): KernelFs;
   noLinks?(): KernelFs;
+  programs?(): KernelFs;
   mayChange?(path: string, follow: boolean, whole?: boolean): Promise<void>;
   mayWrite?(path: string): Promise<void>;
   commandTarget?(path: string): Promise<string | undefined>;
@@ -273,6 +274,10 @@ export interface PeerKeeps {
 
 export interface BoundOptions {
   bound?: object;
+}
+
+export interface TruncateOptions extends BoundOptions {
+  grow?: true;
 }
 
 export interface PwriteOptions extends BoundOptions {

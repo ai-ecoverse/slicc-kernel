@@ -10,6 +10,7 @@ import {
 import { installPackage, kernelPair, shown, skip } from './async-wasi-harness.mjs';
 
 const WAIT_MS = 300;
+
 const REALTIME_STEP_MS = 1;
 const FUTEX_FLOOR = (WAIT_MS - REALTIME_STEP_MS) / 1000;
 

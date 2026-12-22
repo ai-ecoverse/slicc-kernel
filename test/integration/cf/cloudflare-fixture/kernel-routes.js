@@ -364,6 +364,27 @@ export class KernelRoutes {
           mounts: mounts.map((entry) => entry.target),
         });
       }
+      case '/kernel/connect-limited':
+        try {
+          const limited = await attachKernel(await this.kernel.connect(args.limits), {
+            locks: null,
+          });
+          try {
+            if (args.replay) {
+              const known = (await this.kernel.users.list()).find((user) => user.name === 'cone');
+              const { name, uid } =
+                known ?? (await this.kernel.users.add({ name: 'cone', groups: ['sudo'] }));
+              const run = await limited.sudoRun({ ...args.replay, user: name, uid });
+              return json(await run.ended);
+            }
+            const { status, stdout, stderr } = await limited.run(args.argv, { cwd: '/' });
+            return json({ status, stdout, stderr });
+          } finally {
+            await limited.close();
+          }
+        } catch (err) {
+          return json({ thrown: String(err?.message ?? err), name: err?.name, code: err?.code });
+        }
       case '/kernel/serve-cdp': {
         const attached = await attachKernel(await this.kernel.connect(), { locks: null });
         await attached.serveCdp(

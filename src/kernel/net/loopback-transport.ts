@@ -185,13 +185,15 @@ export class KernelLoopback {
       throw errno('ENOTSUP', `TLS to the kernel's loopback is not supported: ${url.origin}`);
     }
     signal.throwIfAborted();
+    const stamp = await this.stamp?.();
+    if (this.stamp && !stamp) throw errno('ESRCH', 'the calling process is gone');
     const socket = this.net.socket('inet');
     try {
       void socket.connect(
         { family: 'inet', host: '127.0.0.1', port },
         false,
-        this.cred(),
-        this.stamp ? await this.stamp() : undefined,
+        { ...this.cred(), ...(stamp ? { caller: stamp } : {}) },
+        stamp,
         false
       );
     } catch (err) {

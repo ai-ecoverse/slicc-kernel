@@ -122,7 +122,7 @@ test('the shards split exactly the files npm test runs, on a Node that semantic-
   assert.ok(pkg.scripts.test.endsWith(` '${input('test-glob')}'`), pkg.scripts.test);
   assert.doesNotMatch(pkg.scripts.test, /NODE_OPTIONS/);
   assert.equal(input('node-version'), "'>=26.13.0 <27'");
-  assert.equal(pkg.engines.node, '>=26');
+  assert.equal(pkg.engines.node, '>=26.12.1');
   const releaser = JSON.parse(await read('node_modules/semantic-release/package.json'));
   assert.match(releaser.engines.node, /^>=26\.13(\.0)?$/);
 

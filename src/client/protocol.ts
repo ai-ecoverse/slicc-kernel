@@ -12,6 +12,7 @@ export interface ClientHello {
   lock?: string;
   requests?: Record<string, { group?: string; users?: Array<string | number> }>;
   devices?: true;
+  capabilities?: true;
 }
 
 export interface KernelHello {
@@ -19,6 +20,7 @@ export interface KernelHello {
   lock?: string;
   traits?: RealmTransportTraits;
   users?: UsersMode;
+  capabilities?: readonly string[];
   error?: string;
 }
 

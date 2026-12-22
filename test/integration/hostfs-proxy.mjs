@@ -83,7 +83,7 @@ export async function hostfsProxy({
   const tokens = new Map();
   const handles = new Map();
   const sockets = new Set();
-  const counts = { grants: 0, watches: 0 };
+  const counts = { grants: 0, watches: 0, opens: 0, reads: 0 };
   let muted = false;
   const faults = new Map();
   let nextFh = 0;
@@ -177,6 +177,7 @@ export async function hostfsProxy({
   }
 
   async function open(grant, req, path) {
+    counts.opens++;
     const st = await lstatOf(path).catch((err) => {
       if (err.code === 'ENOENT') return null;
       throw err;
@@ -197,6 +198,7 @@ export async function hostfsProxy({
   }
 
   async function read(req, res) {
+    counts.reads++;
     const h = handles.get(req.fh);
     if (!h) throw fail('EBADF', `handle ${req.fh}`);
     const st = await lstatOf(h.path);

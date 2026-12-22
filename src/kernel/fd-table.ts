@@ -6,7 +6,7 @@ import type { EmbedderChannel } from './embedder.ts';
 import { InodeTimes } from './inode-times.ts';
 import { KernelPipe, type PipeError } from './pipe.ts';
 import type { PtyPair } from './pty.ts';
-import type { SealedChannel } from './sealed.ts';
+import type { SealedCaller, SealedChannel } from './sealed.ts';
 import type { KernelTty } from './tty.ts';
 
 export type KernelErrno =
@@ -94,6 +94,8 @@ export const PATH_ONLY = 0o10000000;
 export const PIPEFS_DEV = 14;
 export const STATUS_FLAGS = 0o2000 | 0o4000;
 
+export type CallerOf = () => Promise<SealedCaller>;
+
 export interface KernelFile {
   pathOnly?: true;
   metadataRef?(): OpenFile;
@@ -107,7 +109,7 @@ export interface KernelFile {
 
   peek?(max: number, signal?: AbortSignal): Promise<Uint8Array>;
 
-  write?(bytes: Uint8Array, signal?: AbortSignal): Promise<number>;
+  write?(bytes: Uint8Array, signal?: AbortSignal, caller?: CallerOf): Promise<number>;
 
   close(): void | Promise<void>;
 
@@ -124,7 +126,7 @@ export interface KernelFile {
   pread?(max: number, at: number): Promise<Uint8Array>;
   pwrite?(bytes: Uint8Array, at: number): Promise<number>;
 
-  resize?(size: number): Promise<void>;
+  resize?(size: number, grow?: boolean): Promise<void>;
 
   stat?(): Promise<{
     path: string;
