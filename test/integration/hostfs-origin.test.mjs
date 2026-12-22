@@ -392,6 +392,71 @@ test(
 );
 
 test(
+  'a refused line of /etc/fstab is tried once at each boot and stores no refusal, and a stored one does not stop it',
+  TIMEOUT,
+  async (t) => {
+    const given = page(t);
+    const root = memoryRoot();
+    const seed = await boot(t, given, { root });
+    await seed.writeFile('/etc/fstab', 'project /mnt/line hostfs rw 0 0\n');
+    await seed.writeFile('/mnt/line/.keep', '');
+    seed.terminate();
+    const line = [{ source: 'project', readonly: false, origin: { kind: 'fstab' } }];
+    const started = async (state) => {
+      const kernel = await boot(t, given, { root });
+      await until(async () => (await listed(kernel, '/mnt/line'))?.state === state);
+      assert.deepEqual(given.take(), line);
+      return kernel;
+    };
+
+    given.answer = () => REFUSED;
+    for (let i = 0; i < 2; i++) {
+      const kernel = await started('failed');
+      assert.match((await listed(kernel, '/mnt/line')).error, /refused/);
+      kernel.terminate();
+    }
+    const asking = await started('failed');
+    assert.equal(await code(() => asking.mount(spec('/mnt/line'), UNKNOWN)), 'EACCES');
+    assert.deepEqual(
+      given.take().map(({ origin }) => origin.kind),
+      ['unknown']
+    );
+    asking.terminate();
+
+    given.answer = () => given.host.grant();
+    const kernel = await started('ok');
+    await kernel.umount('/mnt/line');
+    assert.equal(await code(() => kernel.mount(spec('/mnt/line'), UNKNOWN)), 'EACCES');
+    assert.deepEqual(given.take(), []);
+  }
+);
+
+test(
+  "a refused program or client leaves no refusal for the folder, so the next one and the page's question are still asked",
+  TIMEOUT,
+  async (t) => {
+    const given = page(t);
+    const kernel = await boot(t, given);
+    await programs(kernel);
+    await kernel.writeFile('/mnt/a/.keep', '');
+    const client = await clientOf(t, kernel, {});
+    const program = () =>
+      kernel.run(['mounttest', 'mount', 'project', '/mnt/a', 'hostfs', '0', ''], { cwd: '/' });
+    given.answer = () => REFUSED;
+    assert.match((await program()).stderr, /Permission denied/);
+    assert.equal(await code(() => client.mount(spec('/mnt/a'))), 'EACCES');
+    given.answer = () => undefined;
+    assert.equal(await code(() => kernel.mount(spec('/mnt/a'), UNKNOWN)), 'EACCES');
+    given.answer = () => given.host.grant();
+    assert.equal((await program()).status, 0);
+    assert.deepEqual(
+      given.take().map(({ origin }) => origin.kind),
+      ['process', 'unbound-client', 'unknown', 'process']
+    );
+  }
+);
+
+test(
   'an unmount by the page, a client or a program ends the token, and closing the kernel keeps it',
   TIMEOUT,
   async (t) => {

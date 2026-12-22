@@ -110,8 +110,7 @@ export class HostfsOrigins {
     return this.unknown(spec);
   }
 
-  async fromFstab(spec: MountSpec): Promise<HostfsUse> {
-    await this.unrefused(spec);
+  fromFstab(): HostfsUse {
     return { origin: { kind: 'fstab' }, asked: false };
   }
 
@@ -181,10 +180,7 @@ export class HostfsOrigins {
   }
 
   async refused(use: HostfsUse, spec: MountSpec): Promise<void> {
-    const { kind } = use.origin;
-    if (kind === 'page' || kind === 'fstab') {
-      await stored(this.records.refuse(this.folder(spec)));
-    }
+    if (use.origin.kind === 'page') await stored(this.records.refuse(this.folder(spec)));
     await this.forget(use);
   }
 

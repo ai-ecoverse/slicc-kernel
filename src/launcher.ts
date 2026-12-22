@@ -4979,7 +4979,7 @@ export class Launcher {
     const at = { ...spec, target: await this.physicalMount(spec.target) };
     const { origins } = this;
     if (!origins || spec.type !== 'hostfs') return this.attachMount(at);
-    return this.attachHostfs(origins, at, await origins.fromFstab(at));
+    return this.attachHostfs(origins, at, origins.fromFstab());
   }
 
   private async attachFor(

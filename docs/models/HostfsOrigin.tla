@@ -19,7 +19,7 @@
      src/mount/hostfs-origins.ts HostfsOrigins.record 4316a65b
      src/mount/hostfs-origins.ts HostfsOrigins.restore cb235be0
      src/mount/hostfs-origins.ts HostfsOrigins.unknown a423fac2
-     src/mount/hostfs-origins.ts HostfsOrigins.refused 84c1c0b9
+     src/mount/hostfs-origins.ts HostfsOrigins.refused fd414ad7
      src/mount/hostfs-origins.ts HostfsOrigins.failed 290358ea
      src/mount/hostfs-origins.ts HostfsOrigins.forget 4f2148e0
      src/mount/hostfs-records.ts openRecords 3ed64e52
