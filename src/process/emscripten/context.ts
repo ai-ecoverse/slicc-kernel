@@ -50,5 +50,6 @@ export interface EmContext {
   exports(): EmExports;
   enter(name: string, fn: WasmExport, args: readonly unknown[]): unknown;
   exit(status: number): never;
+  abort(what: string): never;
   say(text: string): void;
 }

@@ -25,11 +25,12 @@ import type { EmContext, EmExports } from './context.ts';
 import { EmCwd } from './cwd.ts';
 import { dnsImports } from './dns.ts';
 import { EM, EmError } from './errno.ts';
+import { exceptionImports, missingExceptionExports } from './exceptions.ts';
 import { fdImports } from './fds.ts';
 import { type FilesState, fileImports } from './files.ts';
 import { EmFork } from './fork.ts';
 import { putString } from './layout.ts';
-import { invoke, invokeImports } from './longjmp.ts';
+import { invoke, invokeImports, LONGJMP } from './longjmp.ts';
 import { mmapImport } from './mmap.ts';
 import { netImports } from './net.ts';
 import { procImports } from './proc.ts';
@@ -217,7 +218,7 @@ function resizeHeap(ctx: EmContext, requested: number): number {
 
 function runtimeImports(ctx: EmContext, rt: EmRuntime): WebAssembly.ModuleImports {
   const { mem } = ctx;
-  const sighandler = invoke(ctx, 'vi');
+  const sighandler = invoke(ctx, 'vi', (e) => e === LONGJMP);
   return {
     exit: (status: number) => rt.exit(status),
     _abort_js: () => abort(ctx, ''),
@@ -283,6 +284,7 @@ export function buildImports(
     ...pthreadImports(ctx),
     ...runtimeImports(ctx, rt),
     ...invokeImports(ctx, module),
+    ...exceptionImports(ctx, module),
   };
   const preview1 = wasiImports(ctx, state);
   if (ctx.init.env.SLICC_EMSCRIPTEN_TRACE === '1') {
@@ -406,6 +408,7 @@ export async function runEmscriptenProcess(
     exports: () => rt.exports(),
     enter: (name, fn, args) => rt.enter(name, fn, args),
     exit: (status) => rt.exit(status),
+    abort: (what) => abort(ctx, what),
     say,
   };
   rt.ctx = ctx;
@@ -420,6 +423,13 @@ export async function runEmscriptenProcess(
   if (missing.length > 0) {
     say(
       `${init.argv0}: cannot start: the kernel's Emscripten runtime does not provide ${missing.join(', ')}`
+    );
+    return NOT_RUNNABLE;
+  }
+  const lacks = missingExceptionExports(module);
+  if (lacks.length > 0) {
+    say(
+      `${init.argv0}: cannot start: its C++ exceptions need exports it does not have: ${lacks.join(', ')}`
     );
     return NOT_RUNNABLE;
   }

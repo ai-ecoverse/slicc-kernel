@@ -1,4 +1,5 @@
 #include <csetjmp>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -72,7 +73,7 @@ struct Partial {
   ~Partial() { say("never: a half-built object has no destructor call"); }
 };
 
-[[gnu::noinline]] static void raise(int kind) {
+[[gnu::noinline]] static void toss(int kind) {
   switch (kind) {
     case 0: throw 42;
     case 1: throw Both();
@@ -86,7 +87,7 @@ struct Partial {
 
 static void select(int kind) {
   try {
-    raise(kind);
+    toss(kind);
     say("went on");
   } catch (const std::logic_error &error) {
     say((std::string("logic_error ") + error.what()).c_str());
@@ -167,7 +168,7 @@ static const Counted *seen;
 static int rethrow() {
   try {
     try {
-      raise(2);
+      toss(2);
     } catch (...) {
       sort();
       sort();
@@ -236,6 +237,46 @@ static int jumping() {
   return 0;
 }
 
+static void handling(int) {
+  try {
+    throw 11;
+  } catch (int value) {
+    say("the handler caught", value);
+  }
+}
+
+static void throwing(int) { throw 12; }
+
+struct Kicker {
+  ~Kicker() {
+    raise(SIGUSR1);
+    say("uncaught after the signal", std::uncaught_exceptions());
+  }
+};
+
+[[gnu::noinline]] static void kick() {
+  raise(SIGUSR2);
+  say("never: went on after the handler threw");
+}
+
+static int signalled() {
+  signal(SIGUSR1, handling);
+  signal(SIGUSR2, throwing);
+  try {
+    Kicker kicker;
+    throw 13;
+  } catch (int value) {
+    say("caught", value);
+  }
+  try {
+    kick();
+  } catch (int value) {
+    say("out of the handler", value);
+  }
+  say("uncaught", std::uncaught_exceptions());
+  return 0;
+}
+
 static int leaving() {
   atexit([] { say("atexit"); });
   try {
@@ -249,7 +290,7 @@ static int leaving() {
 
 [[gnu::noinline]] static void promised() noexcept {
   Guard guard("promised");
-  raise(2);
+  toss(2);
 }
 
 int main(int argc, char **argv) {
@@ -262,10 +303,11 @@ int main(int argc, char **argv) {
   if (!strcmp(mode, "rethrow")) return rethrow();
   if (!strcmp(mode, "pointer")) return pointer();
   if (!strcmp(mode, "longjmp")) return jumping();
+  if (!strcmp(mode, "signal")) return signalled();
   if (!strcmp(mode, "exit")) return leaving();
   if (!strcmp(mode, "uncaught")) {
     Guard guard("main");
-    raise(2);
+    toss(2);
   }
   if (!strcmp(mode, "noexcept")) promised();
   if (!strcmp(mode, "bare")) throw;
