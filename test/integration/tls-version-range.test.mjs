@@ -46,7 +46,7 @@ async function listening(ctx, { mode, tls, own, other }) {
   return ctx.net.listen({ tls: { select, ...range } });
 }
 async function served(ctx, l, { mode, tls, own }) {
-  let c = await l.accept();
+  let c = await l.accept({ signal: AbortSignal.timeout(30000) });
   try {
     if (mode === 'secure') c = await ctx.net.secure(c, { server: true, ...own, ...tls });
     const w = c.writable.getWriter();
