@@ -1,4 +1,10 @@
-import { KERNEL_CAPABILITIES, received } from './capabilities.ts';
+import {
+  declaredSupports,
+  KERNEL_CAPABILITIES,
+  kernelSupports,
+  received,
+  type Supports,
+} from './capabilities.ts';
 import { LEASE_USER, LeaseCliImage, type LeaseCliInput } from './cdp/lease-cli.ts';
 import { portCdpHook } from './cdp/port.ts';
 import type { CdpHook } from './cdp/types.ts';
@@ -56,6 +62,7 @@ import { type SealedReply, sealedAsker } from './sealed-relay.ts';
 import type { ApproveHook, SudoReply } from './sudo.ts';
 import type { AddUser, RemoveUser } from './users.ts';
 import { withheldBy } from './withheld.ts';
+import { declaredPolicy, type WorkerPolicies } from './worker-policy.ts';
 
 export interface KernelPort {
   postMessage(message: unknown, transfer?: Transferable[]): void;
@@ -96,6 +103,7 @@ export interface InitRequest {
   leaseTag?: string;
   leaseMemory?: true;
   capabilities?: true;
+  workerPolicy?: WorkerPolicies;
   facades?: Record<string, { port: number; hook?: boolean }>;
 }
 
@@ -489,9 +497,13 @@ function attestOps(port: KernelPort) {
   };
 }
 
-function offered(req: KernelRequest): { capabilities?: readonly string[] } {
+function pageSupports(workerPolicy?: WorkerPolicies): Supports {
+  return declaredSupports(kernelSupports, declaredPolicy(workerPolicy));
+}
+
+function offered(req: KernelRequest, supports: Supports): { capabilities?: readonly string[] } {
   return req.op === 'init' && req.capabilities === true
-    ? { capabilities: KERNEL_CAPABILITIES }
+    ? { capabilities: KERNEL_CAPABILITIES.filter(supports) }
     : {};
 }
 
@@ -539,6 +551,7 @@ interface ConnectDeps {
   devices: ReturnType<typeof devicesAsker>;
   held: (() => Promise<string>) | undefined;
   locks: LockManagerLike | undefined;
+  supports: Supports;
 }
 
 let clientIds = 0;
@@ -549,7 +562,7 @@ async function connectClient(
 ): Promise<MessagePort | { port: MessagePort; client: number }> {
   const l = await deps.ready();
   tagOption(tag);
-  received(limits, require);
+  received(limits, require, deps.supports);
   const withheld = withheldBy({ ...limits, requests: bind, devices });
   if (user !== undefined && !(await l.users.lookup(user))) {
     throw fsError('ENOENT', `no user ${String(user)}`);
@@ -832,10 +845,19 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
   const approvals = sudoApprovals(port);
   const locks = deps.locks === null ? undefined : (deps.locks ?? locksOf());
   const holdLock = lockHolder();
+  let supports = pageSupports();
 
   const connect = (req: ConnectRequest) =>
     connectClient(
-      { ready, clients, requests, devices, held: locks && (() => holdLock(locks)), locks },
+      {
+        ready,
+        clients,
+        requests,
+        devices,
+        held: locks && (() => holdLock(locks)),
+        locks,
+        supports,
+      },
       req
     );
 
@@ -847,6 +869,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
   const processes = processOps(ready, reply);
 
   async function init(req: InitRequest): Promise<true | 'cdp-lease-v1'> {
+    supports = pageSupports(req.workerPolicy);
     if (req.leaseTag || req.leaseMemory) {
       launcher = leaseWorker.boot(req, deps, port, launcher !== undefined);
       await launcher;
@@ -952,7 +975,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
     if (answered(event.data, remote, uplink, approvals)) return;
     const req = event.data as KernelRequest;
     leaseWorker.command(req, ready, clients, handle).then(
-      (result) => reply(req.id, { result, ...offered(req) }, transferOf(req, result)),
+      (result) => reply(req.id, { result, ...offered(req, supports) }, transferOf(req, result)),
       (err) => reply(req.id, failure(err))
     );
   });

@@ -610,6 +610,7 @@ async function secureConnect(
 ): Promise<unknown> {
   if (!Number.isInteger(req.port) || req.port < 1 || req.port > 65535)
     throw new KernelError('EINVAL');
+  if (proc.net.offline) throw new KernelError('ENETUNREACH');
   const controls = sessionControls(req);
   const kernelPath = wantsKernel(req, controls) && (await uplinked(proc, req.host));
   if (!kernelPath) {

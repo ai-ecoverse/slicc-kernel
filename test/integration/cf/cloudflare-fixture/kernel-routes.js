@@ -370,6 +370,15 @@ export class KernelRoutes {
             locks: null,
           });
           try {
+            const request = { url: 'https://web.test/', method: 'GET', headers: [] };
+            const mount = { type: 'tmpfs', source: 'none', target: '/tmp' };
+            if (args.via === 'fetch') await limited.fetch(request);
+            if (args.via === 'dial') await limited.dial({ port: 8099 });
+            if (args.via === 'mount') await limited.mount(mount);
+            if (args.via === 'supports') {
+              const names = ['connect-network-false', 'connect-sudo-ask'];
+              return json({ supports: names.map((name) => this.kernel.supports(name)) });
+            }
             if (args.replay) {
               const known = (await this.kernel.users.list()).find((user) => user.name === 'cone');
               const { name, uid } =

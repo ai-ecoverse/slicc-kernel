@@ -13,8 +13,7 @@ const RESTRICTED = [
 ];
 const UNKNOWN = [
   [{ sudo: 'ask' }, ['connect-sudo-ask']],
-  [{ network: false }, ['connect-network-false']],
-  [{ sudo: false, network: false }, ['connect-sudo-false', 'connect-network-false']],
+  [{ sudo: 'ask', spawn: false }, ['connect-sudo-ask', 'connect-spawn-false']],
 ];
 const PLAIN = [
   undefined,
@@ -222,7 +221,7 @@ test('a client learns what its own port supports, and older sides see no change'
 test('the Node kernel supports exactly the options it enforces', async (t) => {
   const kernel = await createNodeKernel();
   t.after(() => kernel.terminate());
-  for (const name of ALL) assert.equal(kernel.supports(name), true);
+  for (const name of [...ALL, 'connect-network-false']) assert.equal(kernel.supports(name), true);
   assert.equal(kernel.supports('sudo-ask'), false);
   assert.equal(kernel.supports('connect-sudo-ask'), false);
   for (const [options, names] of UNKNOWN)
@@ -230,5 +229,6 @@ test('the Node kernel supports exactly the options it enforces', async (t) => {
       kernel.connect(options),
       unsupported(names.filter((n) => !ALL.includes(n)))
     );
-  for (const [options] of RESTRICTED) (await kernel.connect(options)).close();
+  for (const [options] of [...RESTRICTED, [{ network: false }]])
+    (await kernel.connect(options)).close();
 });

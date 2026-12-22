@@ -634,7 +634,7 @@ function deviceBinding(
 }
 
 function transportFor(host: ClientHost, l: Launcher): RealmTransport {
-  if (host.withheld?.writes) return refusedTransport();
+  if (host.withheld?.network) return refusedTransport();
   return host.transport?.() ?? l.transport;
 }
 

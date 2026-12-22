@@ -41,6 +41,7 @@ export const READ_ONLY_FS = {
   exists: true,
 } as const satisfies Record<FsMethod, boolean>;
 
+const DIALS: ReadonlySet<string> = new Set(['dial', 'mount', 'umount']);
 const STARTS: ReadonlySet<string> = new Set(['spawn', 'open-terminal', 'sudo-run']);
 
 function allowed(table: Readonly<Record<string, boolean>>, name: string): boolean {
@@ -56,11 +57,21 @@ export function refuseWithheld(req: ClientRequest, withheld: Withheld | undefine
   }
   if (withheld?.spawn && STARTS.has(req.op))
     throw fsError('EPERM', `${req.op}: this connection may not start programs`);
+  if (withheld?.network && DIALS.has(req.op))
+    throw fsError('EPERM', `${req.op}: this connection may not use the network`);
 }
 
-export function refusedTransport(): RealmTransport {
+export function refusedTransport(code = 'EPERM'): RealmTransport {
+  const refuse = () => Promise.reject(fsError(code, 'this connection may not use the network'));
   return {
-    traits: { manualRedirects: false, encodedBodies: false, maxRequestBody: 0, unavailable: true },
-    fetch: () => Promise.reject(fsError('EPERM', 'fetch: this connection may only read files')),
+    traits: {
+      manualRedirects: false,
+      encodedBodies: false,
+      maxRequestBody: 0,
+      unavailable: true,
+      websocket: true,
+    },
+    fetch: refuse,
+    websocket: refuse,
   };
 }
