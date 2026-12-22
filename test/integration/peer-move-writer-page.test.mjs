@@ -72,8 +72,8 @@ const MOVER = [
   'exit $((n != 60))',
 ].join('\n');
 
-for (const holdFiles of [false, true])
-  test(`a program's writes through a descriptor follow another tab's plain moves of its file, 120 of them, with no errors and none lost${holdFiles ? ', when both tabs hold the files their programs write and no move finds the file busy' : ', also when Chrome refuses a move as busy and mv has to try again'} (#1454, #1442, #2738)`, {
+for (const [k, holdFiles] of [...Array(10).fill(false), true, true].entries())
+  test(`${k}: a program's writes through a descriptor follow another tab's plain moves of its file, 120 of them, with no errors and none lost${holdFiles ? ', when both tabs hold the files their programs write and no move finds the file busy' : ', also when Chrome refuses a move as busy and mv has to try again'} (#1454, #1442, #2738)`, {
     timeout: 600_000,
   }, async (t) => {
     const { page } = await booted(chrome, t, holdFiles ? { holdFiles: true } : {});
