@@ -80,6 +80,7 @@ export interface InitRequest {
   timeZone?: string;
   users?: UsersMode;
   loopSignals?: boolean;
+  holdFiles?: boolean;
   protect?: ProtectInit;
   denials?: boolean;
   sealed?: boolean;
@@ -577,6 +578,9 @@ async function connectClient(
 const loopSignalsOf = (on: boolean | undefined): { loopSignals?: true } =>
   on === true ? { loopSignals: true } : {};
 
+const holdFilesOf = (req: { holdFiles?: boolean }): { holdFiles?: true } =>
+  req.holdFiles === true ? { holdFiles: true } : {};
+
 function hostOptions(
   req: InitRequest,
   port: KernelPort,
@@ -838,7 +842,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
       const net = remotes(port, req);
       ({ transport: remote, uplink } = net);
       const ranged = await inOpfs(deps, root);
-      const fs = new OpfsFs(root, meta, dirsChannelOf(name), { ranged });
+      const fs = new OpfsFs(root, meta, dirsChannelOf(name), { ranged, ...holdFilesOf(req) });
       await fs.reconcile();
       const started = new Launcher({
         fs,

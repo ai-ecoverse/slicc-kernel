@@ -54,7 +54,7 @@
      src/realm/sync-fs-dispatch.ts registerHold 2fe6ccfe
      src/realm/sync-fs-dispatch.ts openedRef 1e29898b
      src/realm/sync-fs-dispatch.ts keptOr 0a1ce7a5
-     src/kernel/vfs-file.ts VfsNodes.open 3e4d6dd7
+     src/kernel/vfs-file.ts VfsNodes.open fd4fc6ea
      src/kernel/vfs-file.ts VfsNodes.claimed b582cc89
      src/kernel/vfs-file.ts holdingObject 6abf22a1
 *)
