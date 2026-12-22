@@ -4,6 +4,7 @@ import { enableCdp } from './cdp/facade.ts';
 import { CdpHosts } from './cdp/hosts.ts';
 import { CLI_FILE, CLI_MAX, type LeaseCliImage } from './cdp/lease-cli.ts';
 import type { CdpHook } from './cdp/types.ts';
+import { readRegular } from './client/regular-file.ts';
 import { serveClient } from './client/serve-client.ts';
 import {
   type Abi,
@@ -43,6 +44,7 @@ import {
   execDirLink,
   type Guard,
   need,
+  operationGuard,
   readable,
   TTY_MODE,
   writable,
@@ -127,7 +129,12 @@ import {
   type HeldOptions,
   inheritedCwd,
 } from './kernel/held-cwd.ts';
-import { spawnWasmProcess, type WasmProcessHandle, type WasmWorkerLike } from './kernel/host.ts';
+import {
+  type SpawnWasmOptions,
+  spawnWasmProcess,
+  type WasmProcessHandle,
+  type WasmWorkerLike,
+} from './kernel/host.ts';
 import { type JobMember, JobTable } from './kernel/jobs.ts';
 import { type KernelLocks, kernelLocks } from './kernel/lock-service.ts';
 import {
@@ -287,6 +294,7 @@ import {
   UserDb,
   userEnv,
 } from './users.ts';
+import type { Withheld } from './withheld.ts';
 
 export interface LauncherOptions {
   unlinkOwner?: UnlinkOwner;
@@ -427,6 +435,7 @@ export interface RunOptions {
   tag?: string;
   tags?: readonly string[];
   tagBase?: number;
+  withheld?: Withheld | undefined;
   login?: boolean;
   session?: number;
   cwdMissing?: CwdMissing;
@@ -442,6 +451,7 @@ export interface TerminalOptions {
   tag?: string;
   tags?: readonly string[];
   tagBase?: number;
+  withheld?: Withheld | undefined;
   session?: number;
   onData: (bytes: Uint8Array) => void;
 }
@@ -665,6 +675,7 @@ export interface SudoRunRequest {
   tag?: unknown;
   base?: string | undefined;
   session?: number | undefined;
+  withheld?: Withheld | undefined;
 }
 
 export interface SudoRunning {
@@ -720,6 +731,7 @@ interface StartRequest {
   cred: Cred;
   tags?: readonly string[] | undefined;
   tagBase?: number | undefined;
+  withheld?: Withheld | undefined;
   session?: EmbedderSession | undefined;
   parent?: LaunchContext | undefined;
   links?: number | undefined;
@@ -737,6 +749,7 @@ type ProcessTags = Readonly<Pick<StartRequest, 'tags' | 'tagBase'>>;
 
 interface LaunchContext extends ProcessTags {
   readonly session: EmbedderSession | undefined;
+  readonly withheld: Withheld | undefined;
   readonly scrubs: readonly Scrubber[] | undefined;
   readonly sealedScrubs: ScrubTree;
   readonly links: number | undefined;
@@ -819,13 +832,23 @@ export function withTag(
   return [...(tags ?? []), tag];
 }
 
-function tagsOption(options: { tag?: string; tags?: readonly string[]; tagBase?: number }) {
+function tagsOption(options: {
+  tag?: string;
+  tags?: readonly string[];
+  tagBase?: number;
+  withheld?: Withheld | undefined;
+}) {
   tagOption(options.tag);
   const tags = options.tags ?? withTag(undefined, options.tag);
-  return { tags, tagBase: options.tags ? (options.tagBase ?? 0) : (tags?.length ?? 0) };
+  return {
+    tags,
+    tagBase: options.tags ? (options.tagBase ?? 0) : (tags?.length ?? 0),
+    withheld: options.withheld,
+  };
 }
 
 const CRON_PATHS = ['/etc/crontab', '/var/spool/cron'];
+const CRON_FENCE = new ProtectedFs(CRON_PATHS);
 
 export function cronPath(path: string): boolean {
   return CRON_PATHS.some(
@@ -1230,6 +1253,7 @@ export class Launcher {
   private readonly tags = new Map<number, readonly string[]>();
   private readonly sessions = new Map<number, EmbedderSession>();
   private readonly tagBases = new Map<number, number>();
+  private readonly withheldFrom = new Set<number>();
   private readonly links = new Map<number, number>();
   private readonly freshModules = new FreshModules();
   private readonly imagePaths = new WeakMap<object, ImagePath>();
@@ -3606,6 +3630,7 @@ export class Launcher {
       tags: req.tags,
       tagBase: req.tagBase,
       session: session && Object.freeze({ ...session }),
+      withheld: parent?.withheld ?? req.withheld,
       scrubs: scrubs && Object.freeze(scrubs),
       sealedScrubs: parent?.sealedScrubs ?? this.sealed.sessions.treeOf(pid),
       links,
@@ -3617,6 +3642,7 @@ export class Launcher {
   private marks(pid: number, req: StartRequest, context: LaunchContext): void {
     if (req.tags?.length) this.tags.set(pid, req.tags);
     if (context.session) this.sessions.set(pid, context.session);
+    if (context.withheld) this.withheldFrom.add(pid);
     if (req.tagBase !== undefined) this.tagBases.set(pid, req.tagBase);
     if (context.links !== undefined) this.links.set(pid, context.links);
     if (context.sudoTree) this.sudoTrees.set(pid, context.sudoTree);
@@ -3718,7 +3744,7 @@ export class Launcher {
     const cwdSlot = this.cwds.share(req.cwdSlot);
     this.cwdSlots.set(pid, cwdSlot);
     const context = this.contextOf(pid, req);
-    const { scrubs } = context;
+    const { scrubs, withheld } = context;
     const stack = this.stackFor(req.tags, req.tagBase);
     const terminal = req.fds.stdioTerminal();
     const decided = req.decided ?? Promise.resolve(true);
@@ -3764,11 +3790,7 @@ export class Launcher {
       env: req.env,
       cwd: req.cwd,
       fds: req.fds,
-      fs: this.swaps.atLaunch(stack.fs),
-      noLinks: this.swaps.atLaunch(stack.noLinks),
-      ...(this.prefixes.length > 0 && !stack.writer
-        ? { readonlyAt: (path: string) => isProtected(this.prefixes, path) }
-        : {}),
+      ...this.filesFor(stack, withheld),
       createWorker: this.createWorker,
       admission: this.memories,
       onError: req.report,
@@ -3801,9 +3823,7 @@ export class Launcher {
         fileIds: this.rootFs.fileIdWrites?.() ?? 0,
         holds: this.rootFs.holdCounts?.(),
       }),
-      sudo: (call, signal, stdin, report) => this.sudo(pid, call, signal, stdin, report),
-      visudo: (call) => this.visudo(pid, call),
-      crontab: (call) => this.crontab(pid, call),
+      ...this.ownCalls(pid, withheld),
       openFiles: this.openFiles,
       nodes: stack.nodes,
       held: this.held,
@@ -3905,6 +3925,7 @@ export class Launcher {
     this.tags.delete(pid);
     this.sessions.delete(pid);
     this.tagBases.delete(pid);
+    this.withheldFrom.delete(pid);
     this.links.delete(pid);
     this.sudoTrees.delete(pid);
     this.granted.delete(pid);
@@ -4140,7 +4161,11 @@ export class Launcher {
     return threads ? { threads } : {};
   }
 
-  private crontab(pid: number, call: CrontabCall): Promise<CrontabResult> {
+  private crontab(
+    pid: number,
+    call: CrontabCall,
+    withheld: Withheld | undefined
+  ): Promise<CrontabResult> {
     this.crontabs ??= new Crontabs({
       fs: this.fs,
       owners: this.owners,
@@ -4149,6 +4174,7 @@ export class Launcher {
     return this.crontabs.request(this.credOf(pid), call, {
       tags: this.tagsOf(pid),
       base: this.tagBases.get(pid),
+      withheld: withheld !== undefined,
     });
   }
 
@@ -4157,7 +4183,8 @@ export class Launcher {
     call: SudoCall,
     signal: AbortSignal,
     stdin: SudoStdin,
-    report?: (line: string) => Promise<void>
+    report: ((line: string) => Promise<void>) | undefined,
+    withheld: Withheld | undefined
   ): Promise<SudoResult> {
     const caller = {
       cred: this.credOf(pid),
@@ -4167,6 +4194,7 @@ export class Launcher {
       ...this.timestampOwner(pid),
       stdin,
       report,
+      withheld: withheld?.sudo === true,
     };
     return this.sudoer.request(caller, call, signal);
   }
@@ -4187,6 +4215,35 @@ export class Launcher {
 
   private startedOf(shown: number): number | undefined {
     return this.running(shown) ? this.described.get(shown)?.started : undefined;
+  }
+
+  private filesFor(
+    stack: WriterStack,
+    withheld: Withheld | undefined
+  ): Pick<SpawnWasmOptions, 'fs' | 'noLinks' | 'readonlyAt'> {
+    const fs = this.swaps.atLaunch(stack.fs);
+    const noLinks = this.swaps.atLaunch(stack.noLinks);
+    const prefixes = stack.writer ? [] : this.prefixes;
+    if (withheld && !this.dac) {
+      return {
+        fs: CRON_FENCE.view(fs),
+        noLinks: CRON_FENCE.view(noLinks),
+        readonlyAt: (path) => isProtected(CRON_PATHS, path) || isProtected(prefixes, path),
+      };
+    }
+    if (prefixes.length === 0) return { fs, noLinks };
+    return { fs, noLinks, readonlyAt: (path) => isProtected(prefixes, path) };
+  }
+
+  private ownCalls(
+    pid: number,
+    withheld: Withheld | undefined
+  ): Pick<SpawnWasmOptions, 'sudo' | 'visudo' | 'crontab'> {
+    return {
+      sudo: (call, signal, stdin, report) => this.sudo(pid, call, signal, stdin, report, withheld),
+      visudo: (call) => this.visudo(pid, call),
+      crontab: (call) => this.crontab(pid, call, withheld),
+    };
   }
 
   private visudo(pid: number, call: VisudoCall): Promise<VisudoResult> {
@@ -4705,7 +4762,8 @@ export class Launcher {
 
   private wireDac(dac: Dac): void {
     dac.tagOf = (pid) => this.tagOf(pid);
-    dac.fenced = (pid, path) => this.tags.has(pid) && cronPath(path);
+    dac.fenced = (pid, path) =>
+      (this.tags.has(pid) || this.withheldFrom.has(pid)) && cronPath(path);
     dac.otherGroups = async (uid) => {
       const others = await this.users.otherGroups(uid);
       for (const process of this.creds.values()) {
@@ -5312,15 +5370,31 @@ export class Launcher {
 
   private identity(
     account: Account,
-    given: { tags: readonly string[] | undefined; tagBase: number },
+    given: {
+      tags: readonly string[] | undefined;
+      tagBase: number;
+      withheld?: Withheld | undefined;
+    },
     session = 0
-  ): Pick<StartRequest, 'cred' | 'umask' | 'tags' | 'tagBase' | 'session'> {
+  ): Pick<StartRequest, 'cred' | 'umask' | 'tags' | 'tagBase' | 'withheld' | 'session'> {
     return {
       ...given,
       session: { client: session, uid: account.uid },
       cred: credOf(account),
       ...(account.umask !== undefined ? { umask: account.umask } : {}),
     };
+  }
+
+  readRegular(path: string, given?: Guard): Promise<Uint8Array> {
+    const g = operationGuard(given);
+    const files = {
+      fs: this.fs,
+      noLinks: this.noLinksFs,
+      marks: this.pathMarks,
+      mountType: (at: string) => this.mounts.locate(at)?.mount.type,
+      shared: () => this.locks.shared?.() === true,
+    };
+    return readRegular(files, path, async (at) => g && readable(g, 'read', at));
   }
 
   fsFor(tag: string | undefined): KernelFs {
@@ -5953,7 +6027,7 @@ export class Launcher {
 
   async sudoRun(replay: unknown, options: SudoRunRequest = {}): Promise<SudoRunning> {
     const added = tagList(options.tag);
-    const replayed = await this.sudoer.replay(replay);
+    const replayed = await this.sudoer.replay(replay, options.withheld?.sudo === true);
     if ('error' in replayed) throw sudoFailure(replayed.errno, replayed.error);
     const { grant, caller, target } = replayed;
     let tags = withTag(undefined, options.base);

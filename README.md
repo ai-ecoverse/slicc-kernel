@@ -92,7 +92,7 @@ A `Terminal` has `pid`, `write(data)`, `resize(cols, rows)`, `signal(name)`, `cl
 
 ### Other tabs and workers
 
-`kernel.connect({ user, tag }?)` makes a `MessagePort` for another client of the same kernel. Hand it to a worker, or through a `SharedWorker` to another tab. `attachKernel(port)` turns it into a client:
+`kernel.connect({ user, tag, sudo, spawn, readonly }?)` makes a `MessagePort` for another client of the same kernel. Hand it to a worker, or through a `SharedWorker` to another tab. `attachKernel(port)` turns it into a client:
 
 ```js
 import { attachKernel } from '@ai-ecoverse/slicc-kernel';
@@ -103,6 +103,18 @@ await client.fs.writeFile('/tmp/note.txt', 'hello');
 ```
 
 All clients share one process table, so a terminal on the page can `ps` and `kill` what a worker started. A client has `spawn`, `run`, `openTerminal`, `ps`, `kill`, `fs` (with `watch`), `fetch`, `trace`, mounts and `close`. A port made with `user` is bound to that user; without it, the client is root.
+
+Three more options keep rights from a connection. They hold for every process it starts, also after it closes, and other connections of the same user keep theirs:
+
+| option | |
+| --- | --- |
+| `sudo: false` | `sudo` is refused, whatever the policy says and without asking `approve`, and so is installing a crontab |
+| `spawn: false` | the client can't start programs (`run`, `spawn`, `openTerminal`, `sudoRun`); files still work |
+| `readonly: true` | the client can only read and watch files. `readFile` takes regular files on the root and on `tmpfs`; on any other mount it fails with `ENOTSUP`, while `stat`, `lstat` and `realpath` work there too. A link on the root into such a mount changes nothing: `readFile` still fails with `ENOTSUP`. In a directory the user can't search, all four fail with `EACCES`, which comes before `ENOTSUP` |
+
+A kernel says which of them it enforces: `kernel.supports('connect-sudo-false')`, `'connect-spawn-false'` and `'connect-readonly'`. With an option its worker doesn't enforce, `connect` fails with `ENOSYS`. A kernel from before these options has no `supports` and ignores them, so check first if you rely on one.
+
+They aren't a boundary between a user's own programs. The connection still acts as its user, so unless it's read-only it can change that user's files, such as `~/.bashrc`, and with `sudo: false` its programs can drive the user's other running programs, such as a `screen` session. A root connection can change the `sudo` policy itself. For a real boundary, use a separate user without `sudo` rights.
 
 ### Headless in Node, for tests
 

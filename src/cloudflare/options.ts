@@ -77,6 +77,7 @@ export interface CloudflareKernel {
   writeFile(path: string, data: string | Uint8Array, options?: { mode?: number }): Promise<void>;
   readFile(path: string): Promise<Uint8Array>;
   chmod(path: string, mode: number): Promise<void>;
+  supports(name: string): boolean;
   connect(options?: ConnectOptions): Promise<MessagePort>;
   readonly users: KernelUsers;
   readonly groups: KernelGroups;

@@ -1,3 +1,4 @@
+import { KERNEL_CAPABILITIES, received } from './capabilities.ts';
 import { LEASE_USER, LeaseCliImage, type LeaseCliInput } from './cdp/lease-cli.ts';
 import { portCdpHook } from './cdp/port.ts';
 import type { CdpHook } from './cdp/types.ts';
@@ -54,6 +55,7 @@ import { leaseMemoryRoot } from './node/memory-root.ts';
 import { type SealedReply, sealedAsker } from './sealed-relay.ts';
 import type { ApproveHook, SudoReply } from './sudo.ts';
 import type { AddUser, RemoveUser } from './users.ts';
+import { withheldBy } from './withheld.ts';
 
 export interface KernelPort {
   postMessage(message: unknown, transfer?: Transferable[]): void;
@@ -93,6 +95,7 @@ export interface InitRequest {
   cdp?: boolean;
   leaseTag?: string;
   leaseMemory?: true;
+  capabilities?: true;
   facades?: Record<string, { port: number; hook?: boolean }>;
 }
 
@@ -130,6 +133,11 @@ export interface ConnectRequest {
   op: 'connect';
   user?: string | number;
   tag?: string;
+  sudo?: boolean;
+  spawn?: boolean;
+  readonly?: boolean;
+  network?: boolean;
+  require?: readonly string[];
   requests?: Record<string, EmbedderKindPolicy> | 'attach';
   devices?: true | 'attach';
 }
@@ -481,6 +489,12 @@ function attestOps(port: KernelPort) {
   };
 }
 
+function offered(req: KernelRequest): { capabilities?: readonly string[] } {
+  return req.op === 'init' && req.capabilities === true
+    ? { capabilities: KERNEL_CAPABILITIES }
+    : {};
+}
+
 function failure(err: unknown): { error: string; code?: string } {
   const code = (err as { code?: unknown } | null)?.code;
   return {
@@ -531,10 +545,12 @@ let clientIds = 0;
 
 async function connectClient(
   deps: ConnectDeps,
-  { user, tag, requests: bind, devices }: Omit<ConnectRequest, 'id' | 'op'>
+  { user, tag, requests: bind, devices, require, ...limits }: Omit<ConnectRequest, 'id' | 'op'>
 ): Promise<MessagePort | { port: MessagePort; client: number }> {
   const l = await deps.ready();
   tagOption(tag);
+  received(limits, require);
+  const withheld = withheldBy({ ...limits, requests: bind, devices });
   if (user !== undefined && !(await l.users.lookup(user))) {
     throw fsError('ENOENT', `no user ${String(user)}`);
   }
@@ -552,6 +568,7 @@ async function connectClient(
     launcher: deps.ready,
     signal: signalNumber,
     session: client,
+    withheld,
     ...(bind === 'attach' ? { attachRequests: true } : {}),
     ...(devices === 'attach' ? { attachDevices: true } : {}),
     ...(user !== undefined ? { user } : {}),
@@ -935,7 +952,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
     if (answered(event.data, remote, uplink, approvals)) return;
     const req = event.data as KernelRequest;
     leaseWorker.command(req, ready, clients, handle).then(
-      (result) => reply(req.id, { result }, transferOf(req, result)),
+      (result) => reply(req.id, { result, ...offered(req) }, transferOf(req, result)),
       (err) => reply(req.id, failure(err))
     );
   });

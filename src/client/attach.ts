@@ -1,3 +1,4 @@
+import { capabilitiesOf } from '../capabilities.ts';
 import { type CdpOpen, serveCdpPort } from '../cdp/port.ts';
 import type { CdpHook } from '../cdp/types.ts';
 import { devicesAnswerer } from '../devices-relay.ts';
@@ -175,6 +176,7 @@ export interface TraceOptions {
 export type ClientFetchRequest = Omit<RealmTransportRequest, 'signal'> & { signal?: AbortSignal };
 
 export interface KernelClient {
+  supports(name: string): boolean;
   readonly protocol: readonly [number, number];
   readonly transport: RealmTransport;
   readonly users: UsersMode;
@@ -713,6 +715,7 @@ async function greet(
       ...(lock ? { lock } : {}),
       ...(requests ? { requests } : {}),
       ...(devices ? { devices: true } : {}),
+      capabilities: true,
     },
   });
   const timer = setTimeout(
@@ -762,7 +765,9 @@ export async function attachKernel(
     hello.traits ?? UNAVAILABLE
   );
   channel.remote = transport;
+  const capabilities = capabilitiesOf(hello.capabilities);
   return {
+    supports: (name) => channel.failure === undefined && capabilities.has(name),
     protocol: hello.protocol,
     transport,
     users: hello.users ?? 'off',
