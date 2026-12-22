@@ -98,6 +98,7 @@ import {
   openPipe,
   PIPEFS_DEV,
   pollFile,
+  type ReopenFile,
 } from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
 import {
@@ -267,7 +268,7 @@ export type WasmSyscall = { rootVersion?: number } & (
   | { op: 'fd-open-ref'; path: string; stat: SyncFsBridgeStat }
   | { op: 'fd-info'; fd: number }
   | { op: 'fd-dup'; fd: number; min?: number; floor?: number }
-  | { op: 'fd-reopen'; fd: number; flags: number; ifAvailable?: boolean }
+  | { op: 'fd-reopen'; fd: number; flags: number; ifAvailable?: boolean; fresh?: true }
   | {
       op: 'fd-reserve';
       fd?: number;
@@ -2481,7 +2482,7 @@ export class WasmProcess {
       const opened = await this.fds.reopen(
         req.fd,
         req.flags,
-        (source) => this.reopenFile(source, req.flags, cancelled),
+        (source) => this.reopenFile(source, req.flags, cancelled, req.fresh),
         req.ifAvailable || file.pathOnly
       );
       if (opened === null && !req.ifAvailable) throw new KernelError('EBADF');
@@ -2511,7 +2512,8 @@ export class WasmProcess {
   private async reopenFile(
     source: OpenFile,
     flags: number,
-    cancelled: AbortSignal
+    cancelled: AbortSignal,
+    fresh = false
   ): Promise<OpenFile | undefined> {
     const { file } = source;
     if (file instanceof KernelSocket || isDatagram(file)) throw new KernelError('ENXIO');
@@ -2528,11 +2530,27 @@ export class WasmProcess {
       return this.bindFifo(path, st, flags, cancelled)();
     }
     if (!file.stat && file.clockOwner) check(file.clockOwner, 'pipe');
-    if (file.reopen)
-      return file.reopen(flags, (inner) => this.reopenFile(inner, flags, cancelled), check);
+    if (file.reopen) {
+      const named = fresh && (await this.reopensNamed(file, flags));
+      const inner: ReopenFile = (held) => this.reopenFile(held, flags, cancelled, fresh);
+      return file.reopen(flags, inner, check, named);
+    }
     if (!file.tty && !file.pty) return undefined;
     if (file.tty?.owner) check(file.tty.owner, file.tty.name ?? '/dev/tty');
     return source.retain().withAccess(openAccess(flags));
+  }
+
+  private async reopensNamed(file: KernelFile, flags: number): Promise<boolean> {
+    const held = await file.stat?.();
+    if (!held || held.orphan || held.kept || !heldDirectoryPath(held.path)) return false;
+    const { path } = held;
+    const truncate = (flags & 0o1000) !== 0;
+    const req = { op: 'fd-open-vfs' as const, path, flags, position: 0, truncate };
+    await this.protectOpen(req);
+    await this.sourceOpen(req);
+    await this.replacements?.settled(path);
+    await this.refuseWrites(req, path);
+    return true;
   }
 
   private nonblocking(fd: number, requested?: boolean): boolean {

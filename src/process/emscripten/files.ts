@@ -572,16 +572,24 @@ function reopenAlias(
     if (!(flags & O_PATH)) throw new EmError(EM.LOOP);
     return reopenPathOnly(ctx, alias, flags, linked.path);
   }
-  if (!linked.orphan && !linked.kept) return openPath(ctx, linked.path, flags & ~O_CREAT, mode);
+  const named = !linked.orphan && !linked.kept;
+  if (named && (flags & O_PATH || !heldDirectoryPath(linked.path)))
+    return openPath(ctx, linked.path, flags & ~O_CREAT, mode);
   if (flags & O_DIRECTORY) throw new EmError(EM.NOTDIR);
   if (flags & O_PATH) return reopenPathOnly(ctx, alias, flags, linked.path);
-  const fd =
-    src.type === 'file'
-      ? fds.detachedFile(src.file, flags)
-      : (ctx.call({ op: 'fd-reopen', fd: alias, flags, ifAvailable: true }) as number | null);
-  if (fd === null) throw new EmError(EM.BADF);
-  if (src.type === 'kernel') fds.adopt(fd, 'file', !!(flags & O_NONBLOCK));
+  const fd = named
+    ? fds.reopenHeld(alias, linked.path, flags)
+    : reopenDetached(ctx, alias, src, flags);
   if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
+  return fd;
+}
+
+function reopenDetached(ctx: EmContext, alias: number, src: WasiEntry, flags: number): number {
+  const { fds } = ctx.host;
+  if (src.type === 'file') return fds.detachedFile(src.file, flags);
+  const fd = ctx.call({ op: 'fd-reopen', fd: alias, flags, ifAvailable: true }) as number | null;
+  if (fd === null) throw new EmError(EM.BADF);
+  fds.adopt(fd, 'file', !!(flags & O_NONBLOCK));
   return fd;
 }
 

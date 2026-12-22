@@ -102,7 +102,8 @@ export interface KernelFile {
   reopen?(
     flags: number,
     open: ReopenFile,
-    authorize: (owner: Perm, path: string) => void
+    authorize: (owner: Perm, path: string) => void,
+    named?: boolean
   ): OpenFile | undefined | Promise<OpenFile | undefined>;
 
   read?(max: number, signal?: AbortSignal): Promise<Uint8Array>;
@@ -128,7 +129,13 @@ export interface KernelFile {
 
   resize?(size: number): Promise<void>;
 
-  stat?(): Promise<{ path: string; size: number; orphan?: true; times?: InodeTimes }>;
+  stat?(): Promise<{
+    path: string;
+    size: number;
+    orphan?: true;
+    kept?: true;
+    times?: InodeTimes;
+  }>;
 
   known?(): number | undefined;
 
