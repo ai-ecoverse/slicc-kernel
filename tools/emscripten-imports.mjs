@@ -1,4 +1,5 @@
 import { isRefusal } from '../src/process/emscripten/errno.ts';
+import { FIND_CATCH } from '../src/process/emscripten/exceptions.ts';
 import { INVOKE } from '../src/process/emscripten/longjmp.ts';
 import { buildImports } from '../src/process/emscripten/runtime.ts';
 
@@ -12,7 +13,7 @@ export function emscriptenImports() {
   return {
     env: names(env),
     wasi_snapshot_preview1: names(wasi),
-    prefixes: { env: [INVOKE] },
+    prefixes: { env: [FIND_CATCH, INVOKE] },
     unsupported: { env: names(env).filter((name) => isRefusal(env[name])) },
   };
 }
