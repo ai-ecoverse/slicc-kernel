@@ -2,6 +2,7 @@ import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
 import { KernelDgram } from './dgram.ts';
 import { receiveRights, sendRights } from './fd-rights.ts';
 import {
+  type CallerOf,
   type FdTable,
   type FileRef,
   fileRef,
@@ -223,6 +224,7 @@ export interface SocketProcess {
   resolve(name: string, family: ResolveFamily, blocking: () => AbortSignal): Promise<string[]>;
   cred?(): PeerCred;
   stamp?(): Promise<ConnectorStamp>;
+  caller: CallerOf;
   names?: SocketNames;
   sealed?: SealedBroker | undefined;
 }
@@ -377,6 +379,11 @@ export async function socketSyscall(
       return datagram(req, proc);
   }
 }
+async function connector(proc: SocketProcess): Promise<PeerCred | undefined> {
+  const caller = await proc.caller();
+  const cred = proc.cred?.();
+  return cred && { ...cred, caller };
+}
 async function connect(
   req: Extract<SocketSyscall, { op: 'sock-connect' }>,
   proc: SocketProcess
@@ -392,8 +399,11 @@ async function connect(
   }
   const path = filePath(req.addr);
   const name = path !== undefined ? await proc.names?.find(path) : undefined;
-  const stamp = proc.net.stampsPeers(req.addr) && (await proc.stamp?.());
-  const dialing = target.connect(req.addr, true, proc.cred?.(), stamp || undefined, true, name);
+  const stamp = proc.net.dials(req.addr)
+    ? await proc.caller()
+    : proc.net.stampsPeers(req.addr) && (await proc.stamp?.());
+  const cred = proc.net.namesConnector(req.addr) ? await connector(proc) : proc.cred?.();
+  const dialing = target.connect(req.addr, true, cred, stamp || undefined, true, name);
   if (req.nonblock) {
     dialing?.catch(() => undefined);
     throw new KernelError('EINPROGRESS');
@@ -444,7 +454,7 @@ async function datagram(
   if (dgram instanceof UnixDgram) return unixDatagram(req, dgram, proc);
   if (req.op === 'sock-sendto') {
     if (req.nonblock && !pollFile(dgram).writable) throw new KernelError('EAGAIN');
-    return ok(await dgram.send(req.body, req.addr));
+    return ok(await dgram.send(req.body, req.addr, proc.caller));
   }
   const ready = pollFile(dgram).readable;
   if (req.nonblock && !ready) throw new KernelError('EAGAIN');
@@ -647,7 +657,7 @@ async function tlsOverTransport(
     servername.includes(':') && !servername.startsWith('[') ? `[${servername}]` : servername;
   const origin = req.port === 443 ? `https://${host}` : `https://${host}:${req.port}`;
   const stamp = proc.net.originsStamped ? await proc.stamp?.() : undefined;
-  const [mine, theirs] = KernelSocket.pair(proc.net, 'inet', proc.cred?.());
+  const [mine, theirs] = KernelSocket.pair(proc.net, 'inet', await connector(proc));
   theirs.peerStamp = stamp;
   mine.peer = { family: 'inet', host: req.host, port: req.port };
   try {

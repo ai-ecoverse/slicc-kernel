@@ -2,6 +2,10 @@ import type { SealedCaller } from '../sealed.ts';
 
 export const FORBIDDEN_HEADER = 'forbidden-header';
 
+export interface NetworkCaller extends SealedCaller {
+  via?: 'proxy';
+}
+
 export type HeaderList = ReadonlyArray<readonly [name: string, value: string]>;
 export type RealmRedirectPolicy = 'follow' | 'manual' | 'error';
 export interface RealmTransportRequest {
@@ -72,7 +76,12 @@ export interface RealmTransport {
   fetch(
     request: RealmTransportRequest,
     owner?: number,
-    stamp?: SealedCaller
+    stamp?: SealedCaller,
+    caller?: NetworkCaller
   ): Promise<RealmTransportResponse>;
-  websocket?(request: RealmWebSocketRequest): Promise<RealmWebSocket>;
+  websocket?(
+    request: RealmWebSocketRequest,
+    owner?: number,
+    caller?: NetworkCaller
+  ): Promise<RealmWebSocket>;
 }

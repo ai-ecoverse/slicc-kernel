@@ -75,8 +75,10 @@
      src/launcher.ts Launcher.peerOptions fc96ddbf
      src/mount/mount-fs.ts HeldPaths.replace 5159dbbd
      src/kernel/vfs-file.ts VfsNodes.revoke f40b4f08
-     src/kernel/vfs-file.ts description 55026833
-     src/kernel/process.ts WasmProcess.openNamed 3450b8a5
+     src/kernel/vfs-file.ts description 4b1bdae4
+     src/kernel/process.ts WasmProcess.openNamed a5e93e76
+     src/kernel/process.ts WasmProcess.openChecked 0c9a16fe
+     src/kernel/process.ts WasmProcess.openOrCreate d94946b5
      src/realm/sync-fs-dispatch.ts keptOr 0a1ce7a5
 *)
 EXTENDS Naturals, FiniteSets

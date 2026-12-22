@@ -1,3 +1,4 @@
+import { capabilitiesOf, type Supports, supported } from './capabilities.ts';
 import { type CdpLeaseOptions, checkedLease, leaseHook } from './cdp/lease.ts';
 import { checkCli, type LeaseCliInput } from './cdp/lease-cli.ts';
 import { type CdpOpen, serveCdpPort } from './cdp/port.ts';
@@ -49,6 +50,7 @@ import type { ApproveHook, SudoReplay, SudoRequest } from './sudo.ts';
 import { systemTimeZone } from './time-zone.ts';
 import { type NetworkTransport, serveTransport } from './transport.ts';
 import type { Account, AddGroup, AddUser, Group, RemoveUser } from './users.ts';
+import { withheldBy } from './withheld.ts';
 
 export {
   CDP_LEASE_VERSION,
@@ -217,6 +219,7 @@ export {
   type FetchTransportOptions,
   fetchTransport,
   type HeaderList,
+  type NetworkCaller,
   type NetworkExit,
   type NetworkRedirectPolicy,
   type NetworkRequest,
@@ -301,6 +304,9 @@ export interface RunResult {
 export interface ConnectOptions {
   user?: string | number;
   tag?: string;
+  sudo?: boolean;
+  spawn?: boolean;
+  readonly?: boolean;
   requests?: EmbedderHook | 'attach';
   devices?: DeviceHook | 'attach';
 }
@@ -340,6 +346,7 @@ export interface KernelSealed {
 }
 
 export interface Kernel {
+  supports(name: string): boolean;
   installLeaseCli(input: LeaseCliInput): Promise<void>;
   run(argv: string[], options?: RunOptions): Promise<RunResult>;
   openTerminal(argv: string[], options?: TerminalOptions): Promise<Terminal>;
@@ -404,6 +411,7 @@ interface Reply {
   fd?: 1 | 2;
   bytes?: Uint8Array;
   started?: number;
+  capabilities?: unknown;
 }
 
 interface Pending {
@@ -411,11 +419,13 @@ interface Pending {
   reject: (error: Error) => void;
   output?: (fd: 1 | 2, bytes: Uint8Array) => void;
   started?: (pid: number) => void;
+  capabilities?: (answer: unknown) => void;
 }
 
 interface Handlers {
   output?: Pending['output'];
   started?: Pending['started'];
+  capabilities?: Pending['capabilities'];
 }
 
 const ISOLATION =
@@ -479,6 +489,7 @@ async function initCall(
   const hooks = sealedHooks(options.sealed);
   return {
     op: 'init',
+    capabilities: true,
     ...(options.root ? rootField(await portable(options.root)) : {}),
     ...(options.modules ? { modules: options.modules } : {}),
     ...(options.commands ? { commands: options.commands } : {}),
@@ -754,6 +765,27 @@ interface Bound {
   requests: Map<number, EmbedderHook>;
   devices: Map<number, DeviceHook>;
   ports: WeakMap<object, number>;
+  supports: Supports;
+}
+
+function settle(call: Pending, { capabilities, error, code, result }: Reply): void {
+  call.capabilities?.(capabilities);
+  if (error !== undefined) call.reject(failed(error, code));
+  else call.resolve(result);
+}
+
+function offers(alive: () => boolean) {
+  let names = capabilitiesOf(undefined);
+  return {
+    supports: (name: string) => alive() && names.has(name),
+    take: (answer: unknown) => {
+      names = capabilitiesOf(answer);
+    },
+  };
+}
+
+function boundTo(supports: Supports): Bound {
+  return { requests: new Map(), devices: new Map(), ports: new WeakMap(), supports };
 }
 
 function connector(
@@ -761,11 +793,14 @@ function connector(
   bound: Bound
 ): (options?: ConnectOptions) => Promise<MessagePort> {
   return async (connectOptions = {}) => {
+    const require = supported(connectOptions, bound.supports);
+    withheldBy(connectOptions);
     const { requests, devices, ...rest } = connectOptions;
     const hook = devices !== undefined && devices !== 'attach' ? devicesHook(devices) : undefined;
     const made = (await call({
       op: 'connect',
       ...rest,
+      ...(require.length > 0 ? { require } : {}),
       ...(requests === 'attach' ? { requests } : requests ? { requests: kindsOf(requests) } : {}),
       ...(devices === 'attach' ? { devices } : hook ? { devices: true as const } : {}),
     })) as MessagePort | { port: MessagePort; client: number };
@@ -780,8 +815,12 @@ function connector(
 function clientApi(
   call: (req: KernelCall) => Promise<unknown>,
   bound: Bound
-): Pick<Kernel, 'connect' | 'devices'> {
-  return { connect: connector(call, bound), devices: kernelDevices(call, bound) };
+): Pick<Kernel, 'connect' | 'devices' | 'supports'> {
+  return {
+    supports: bound.supports,
+    connect: connector(call, bound),
+    devices: kernelDevices(call, bound),
+  };
 }
 
 function kernelDevices(call: (req: KernelCall) => Promise<unknown>, bound: Bound): KernelDevices {
@@ -900,16 +939,17 @@ function pageOnly(call: (req: KernelCall) => Promise<unknown>): Pick<Kernel, 'at
 async function bootWorker(
   options: KernelOptions,
   leaseTag: string | undefined,
-  call: (req: KernelCall) => Promise<unknown>,
+  call: (req: KernelCall, handlers?: Handlers) => Promise<unknown>,
   worker: Worker,
-  fail: (err: Error) => void
+  fail: (err: Error) => void,
+  capabilities: (answer: unknown) => void
 ) {
   try {
     const init = await initCall(options, options.network?.transport);
-    const initialized = await call({
-      ...init,
-      ...(leaseTag ? { leaseTag, leaseMemory: true as const } : {}),
-    });
+    const initialized = await call(
+      { ...init, ...(leaseTag ? { leaseTag, leaseMemory: true as const } : {}) },
+      { capabilities }
+    );
     if (leaseTag && initialized !== 'cdp-lease-v1')
       throw new Error('worker does not support a lease-only kernel');
   } catch (err) {
@@ -964,7 +1004,8 @@ export async function createKernel(options: KernelOptions = {}): Promise<Kernel>
   );
   const cdp = cdpBridge(lease ? leaseHook(lease) : options.cdp);
   const facades = facadeBridge(options.facades);
-  const bound: Bound = { requests: new Map(), devices: new Map(), ports: new WeakMap() };
+  const offered = offers(() => failure === undefined);
+  const bound = boundTo(offered.supports);
   const sealed = hookRelays(worker, options, bound);
   const approvals = approver(options.approve, worker);
   const fail = (error: Error) => {
@@ -1026,8 +1067,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Kernel>
     if (data.fd !== undefined) return call.output?.(data.fd, data.bytes as Uint8Array);
     if (data.started !== undefined) return call.started?.(data.started);
     pending.delete(data.id);
-    if (data.error !== undefined) call.reject(failed(data.error, data.code));
-    else call.resolve(data.result);
+    settle(call, data);
   });
   worker.addEventListener('error', (event) => {
     event.preventDefault();
@@ -1087,7 +1127,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Kernel>
     };
   }
 
-  await bootWorker(options, lease?.tag, call, worker, fail);
+  await bootWorker(options, lease?.tag, call, worker, fail, offered.take);
 
   return {
     installLeaseCli: installer(call),

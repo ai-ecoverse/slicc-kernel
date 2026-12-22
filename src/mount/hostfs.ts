@@ -2,7 +2,13 @@ import { type MakePortPair, messageChannel } from '../ports.ts';
 import { type FilesystemHandlers, fsError, type OpenFlags, serveFilesystem } from './driver.ts';
 import { type MediumHandlers, mediumSlot } from './medium.ts';
 import type { MountSpec, OpenedDriver } from './mount-fs.ts';
-import type { DriverAttr, DriverCapabilities, DriverEntry, DriverStatfs } from './protocol.ts';
+import type {
+  DriverAttr,
+  DriverCapabilities,
+  DriverEntry,
+  DriverOwner,
+  DriverStatfs,
+} from './protocol.ts';
 
 export interface HostfsPortGrant {
   port: MessagePort;
@@ -187,15 +193,18 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
     async mkdir(path, _owner, parentId) {
       const client = current();
       if (parentId === undefined) return void (await client.call('mkdir', { path: rel(path) }));
-      if (client.capabilities.checkedMkdir !== true || typeof parentId !== 'string')
-        throw fsError('ENOTSUP', `${path}: this folder has no checked mkdir`);
-      const prefix = scope(client);
-      if (!parentId.startsWith(prefix))
-        throw fsError(
-          'ESTALE',
-          `${path}: the folder was granted again since its parent was looked up`
-        );
-      await client.call('mkdir', { path: rel(path), parent: parentId.slice(prefix.length) });
+      const parent = hostParent(client, scope(client), path, parentId, 'checkedMkdir');
+      await client.call('mkdir', { path: rel(path), parent });
+    },
+    createChecked: async (path, parentId, kind, owner) => {
+      if (kind !== 'file') throw fsError('EPERM', `${path}: this folder has no FIFOs`);
+      const client = current();
+      await createIn(
+        client,
+        path,
+        hostParent(client, scope(client), path, parentId, 'checkedCreate'),
+        owner
+      );
     },
     rmdir: async (path) => void (await call('rmdir', { path: rel(path) })),
     unlink: async (path) => void (await call('unlink', { path: rel(path) })),
@@ -211,6 +220,43 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
     statfs: () => call<DriverStatfs>('statfs'),
   };
   return handlers;
+}
+
+function hostParent(
+  client: HostfsTransport,
+  prefix: string,
+  path: string,
+  parentId: number | string,
+  capability: 'checkedMkdir' | 'checkedCreate'
+): string {
+  if (client.capabilities[capability] !== true || typeof parentId !== 'string')
+    throw fsError('ENOTSUP', `${path}: this folder has no ${capability}`);
+  if (!parentId.startsWith(prefix))
+    throw fsError('ESTALE', `${path}: the folder was granted again since its parent was looked up`);
+  return parentId.slice(prefix.length);
+}
+
+async function createIn(
+  client: HostfsTransport,
+  path: string,
+  parent: string,
+  owner: DriverOwner | undefined
+): Promise<void> {
+  const opened = await client.call<{ fh: number; attr?: DriverAttr; created?: boolean }>('open', {
+    path: rel(path),
+    write: true,
+    create: true,
+    exclusive: true,
+    truncate: false,
+    ...(owner ? { owner } : {}),
+    parent,
+  });
+  await client.call('release', { fh: opened.fh }, true);
+  if (
+    opened.created === false ||
+    (opened.attr && (opened.attr.kind !== 'file' || opened.attr.size !== 0))
+  )
+    throw fsError('EEXIST', path);
 }
 
 const KEEP: OpenFlags = { write: false, create: false, truncate: false, exclusive: false };
@@ -760,6 +806,7 @@ export async function openHostfs(
   const granted = () => ({
     ...(active?.capabilities.ranges === true ? { ranges: true } : {}),
     ...(active?.capabilities.checkedMkdir === true ? { checkedMkdir: true } : {}),
+    ...(active?.capabilities.checkedCreate === true ? { checkedCreate: true } : {}),
     ...(active ? { maxIo: Math.min(active.maxIo, HOSTFS_IO) } : {}),
   });
   const served = serveFilesystem(

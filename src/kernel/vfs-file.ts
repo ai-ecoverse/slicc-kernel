@@ -97,8 +97,6 @@ export interface VfsFileOptions {
 
   truncate?: boolean;
 
-  create?: boolean;
-
   id?: string;
 
   ino?: number;
@@ -150,8 +148,6 @@ export class VfsNode {
 
   writers = 0;
 
-  private missing = false;
-
   made = false;
 
   private revoked: 'EIO' | 'ESTALE' | false = false;
@@ -186,7 +182,7 @@ export class VfsNode {
       pread: (path, offset, length, version) => io.pread(path, offset, length, version, via),
       pwrite: (path, offset, bytes, transfer) =>
         io.pwrite(path, offset, bytes, transfer, { create: false, ...via }),
-      truncate: (path, size) => io.truncate(path, size, via),
+      truncate: (path, size, options) => io.truncate(path, size, { ...options, ...via }),
     };
   }
 
@@ -237,9 +233,23 @@ export class VfsNode {
   }
 
   serial<T>(op: () => Promise<T>): Promise<T> {
-    const next = this.queue.then(op);
+    const next = this.queue.then(() => this.step(op));
     this.queue = next.catch(() => undefined);
     return next;
+  }
+
+  private stepping = false;
+
+  private outdated = false;
+
+  private async step<T>(op: () => Promise<T>): Promise<T> {
+    this.stepping = true;
+    try {
+      return await op();
+    } finally {
+      this.stepping = false;
+      if (this.outdated) this.reread();
+    }
   }
 
   private named = 0;
@@ -342,7 +352,6 @@ export class VfsNode {
         if (this.path !== at) continue;
         if (!this.made) throw new KernelError(onFd ? 'EIO' : 'ENOENT');
         this.data = new Uint8Array(0);
-        this.missing = true;
       }
       this.length = this.data.length;
     }
@@ -359,7 +368,8 @@ export class VfsNode {
   }
 
   reread(): void {
-    if (this.dirty || this.orphaned || this.pin || this.revoked) return;
+    this.outdated = this.stepping || this.dirty;
+    if (this.outdated || this.orphaned || this.pin || this.revoked) return;
     this.data = undefined;
     this.ranged = undefined;
   }
@@ -368,23 +378,7 @@ export class VfsNode {
     this.ranged = undefined;
     this.data = new Uint8Array(contents);
     this.length = this.data.length;
-    this.missing = false;
     this.markDirty();
-  }
-
-  async materialize(): Promise<void> {
-    if (await this.prepare()) return;
-    if (!this.missing || this.orphaned) return;
-    this.missing = false;
-    await this.fs.writeFile(
-      this.path,
-      (this.data as Uint8Array).slice(0, this.length),
-      undefined,
-      this.via
-    );
-    if (this.bound === undefined && this.fs.bindsFiles)
-      this.bound = (await this.fs.stat?.(this.path).catch(() => undefined))?.[fileRef];
-    if (!this.dirty) this.data = undefined;
   }
 
   async size(): Promise<number> {
@@ -568,15 +562,17 @@ export class VfsNode {
     return bytes.length;
   }
 
-  async truncate(size: number, opening = false): Promise<void> {
+  async truncate(size: number, opening = false, grow = false): Promise<void> {
     await this.settled();
     await this.fits(size);
     const ranged = await this.prepare();
     if (ranged) {
-      if (!opening || ranged.size() !== size) await this.followed(() => ranged.truncate(size));
+      if (!opening || ranged.size() !== size)
+        await this.followed(() => ranged.truncate(size, grow));
       this.markDirty();
       return;
     }
+    if (grow && size <= (this.detached?.size() ?? this.length)) return;
     if (this.detached) {
       this.detached.truncate(size);
       this.markDirty();
@@ -760,15 +756,27 @@ export class VfsNodes implements UnlinkHolder {
     return found;
   }
 
-  async claimed(path: string, op: () => Promise<void>): Promise<void> {
+  async claimed(path: string, op: () => Promise<void>, over = false): Promise<void> {
     const held = this.heldAcross(path);
-    for (const [, node] of held)
+    for (const [, node] of over ? [] : held)
       if (node.bound === undefined && (await node.serial(async () => node.holds())))
         throw fsError('EEXIST', path);
     const retire = this.retiring?.(path);
     await op();
     if (retire && !retire()) return;
     for (const [nodes, node] of held) await node.serial(async () => nodes.displaced(path, node));
+  }
+
+  async createNew(path: string, owner: NewOwner): Promise<boolean> {
+    const { createExclusive } = this.fs as Partial<Pick<KernelFs, 'createExclusive'>>;
+    if (!createExclusive) throw fsError('ENOTSUP', path);
+    try {
+      await this.claimed(path, () => createExclusive.call(this.fs, path, owner), true);
+      return true;
+    } catch (err) {
+      if (errCode(err) !== 'EEXIST') throw err;
+      return false;
+    }
   }
 
   private async claim(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
@@ -1159,9 +1167,9 @@ export async function refuseReadonly(
   path: string,
   flags: number,
   opts: { create?: boolean; truncate?: boolean } = {}
-): Promise<void> {
+): Promise<boolean | undefined> {
   const writes = (flags & O_ACCMODE) !== 0 || opts.truncate === true;
-  if ((!writes && !opts.create) || !fs.stat) return;
+  if ((!writes && !opts.create) || !fs.stat) return undefined;
   const stat = (p: string) =>
     fs.stat?.(p).catch((err: unknown) => {
       const code = (err as { code?: unknown } | null)?.code;
@@ -1169,9 +1177,10 @@ export async function refuseReadonly(
       throw err;
     });
   const own = await stat(path);
-  if (own && !writes) return;
+  if (own && !writes) return true;
   const st = own ?? (await stat(await targetDir(fs, path)));
   if (st?.readonly) throw new KernelError('EROFS');
+  return own !== undefined;
 }
 
 const baseName = (path: string) => path.slice(path.lastIndexOf('/') + 1);
@@ -1489,8 +1498,7 @@ function description(
       openError ??= { err };
     });
   };
-  if (opts.create || opts.truncate) node.made = true;
-  if (opts.create) atOpen(() => node.materialize());
+  if (opts.truncate) node.made = true;
   if (opts.truncate) atOpen(() => node.truncate(0, true));
   const takeOpenError = (): void => {
     if (!openError) return;
@@ -1582,9 +1590,9 @@ function description(
         return node.pwrite(bytes, at);
       }),
     resize: (size, grow) =>
-      serial(async () => {
+      serial(() => {
         if (!writable) throw new KernelError('EBADF');
-        if (!grow || size > (await node.size())) await node.truncate(size);
+        return node.truncate(size, false, grow);
       }),
     stat: () =>
       serial(async () => ({

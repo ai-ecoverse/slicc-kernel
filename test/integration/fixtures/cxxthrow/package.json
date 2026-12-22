@@ -1,0 +1,17 @@
+{
+  "name": "cxxthrow",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "cxxthrow": {
+        "glue": "bin/cxxthrow",
+        "wasm": "bin/cxxthrow.wasm"
+      },
+      "cxxthrow-dyncalls": {
+        "glue": "bin/cxxthrow-dyncalls",
+        "wasm": "bin/cxxthrow-dyncalls.wasm"
+      }
+    }
+  }
+}

@@ -2,6 +2,7 @@ import type { SealedCaller } from '../sealed.ts';
 import { unfollowed } from './remote-transport.ts';
 import type {
   HeaderList,
+  NetworkCaller,
   RealmRedirectHop,
   RealmTransport,
   RealmTransportRequest,
@@ -103,11 +104,10 @@ export function replayingHops(inner: RealmTransport, heldMs = HELD_MS): RealmTra
     ...(inner.websocket ? { websocket: inner.websocket.bind(inner) } : {}),
     async fetch(
       request: RealmTransportRequest,
-      ...rest: [caller?: number, stamp?: SealedCaller]
+      ...rest: [owner?: number, stamp?: SealedCaller, caller?: NetworkCaller]
     ): Promise<RealmTransportResponse> {
       if (unfollowed(request.redirect)) return inner.fetch(request, ...rest);
-      const [caller] = rest;
-      const owner = caller ?? KERNEL;
+      const owner = rest[0] ?? KERNEL;
       const key = keyOf(owner, request.method, request.url);
       const waiting = held.get(key);
       if (waiting && waiting.fingerprint === fingerprint(request.headers)) {

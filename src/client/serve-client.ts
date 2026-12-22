@@ -1,4 +1,5 @@
 import { fresh } from '../bytes.ts';
+import { PORT_CAPABILITIES } from '../capabilities.ts';
 import { portCdpHook } from '../cdp/port.ts';
 import { devicesAsker, devicesReplyOf } from '../devices-relay.ts';
 import { embedderAsker, embedderReplyOf } from '../embedder-relay.ts';
@@ -15,18 +16,26 @@ import {
   searchable,
   writable,
 } from '../fs/dac.ts';
+import { physicalPathAsync } from '../fs/physical-path.ts';
 import { fsError, type KernelFs, type NewOwner, type Owner } from '../fs/types.ts';
-import { parentOf } from '../fs/walk.ts';
+import { joinName, parentOf } from '../fs/walk.ts';
 import type { WatchChange } from '../fs/watch.ts';
-import { type Cred, copyCred, ROOT } from '../kernel/cred.ts';
 import { dialSocket, serveSocket } from '../kernel/dial.ts';
 import type { TransportCall } from '../kernel/net/remote-transport.ts';
 import type { RealmTransport } from '../kernel/net/transport.ts';
 import { SIG, signalField } from '../kernel/signals.ts';
 import { type TraceBatch, type TraceSubscription, traceLimit } from '../kernel/trace.ts';
-import { type Launcher, sudoFailure, type TerminalSession, tagList, withTag } from '../launcher.ts';
+import {
+  cronPath,
+  type Launcher,
+  sudoFailure,
+  type TerminalSession,
+  tagList,
+  withTag,
+} from '../launcher.ts';
 import { serveTransport, type TransportServer } from '../transport.ts';
 import { type Account, credOf } from '../users.ts';
+import type { Withheld } from '../withheld.ts';
 import {
   type ClientHello,
   type ClientRequest,
@@ -38,6 +47,7 @@ import {
   type TerminalAction,
   versionError,
 } from './protocol.ts';
+import { refusedTransport, refuseWithheld } from './refusals.ts';
 
 export interface ClientHost {
   scope?: 'transport';
@@ -51,6 +61,7 @@ export interface ClientHost {
   session?: number;
   attachRequests?: boolean;
   attachDevices?: boolean;
+  withheld?: Withheld | undefined;
 }
 
 export interface ServedClient {
@@ -109,16 +120,52 @@ const CLIENT_CHECKS: Readonly<Record<string, ClientCheck>> = {
   exists: (g, at) => searchable(g, 'exists', at(0), true),
 };
 
-function clientFs(
+const CRON_CHANGES: Readonly<Record<string, readonly number[]>> = {
+  writeFile: [0],
+  rm: [0],
+  rename: [0, 1],
+  symlink: [1],
+};
+
+async function refuseCron(
   l: Launcher,
+  self: Account | undefined,
   tag: string | undefined,
-  self: Parameters<typeof ownerFor>[1] & Parameters<typeof guardFor>[1],
+  { method, args }: Extract<ClientRequest, { op: 'fs' }>
+): Promise<void> {
+  for (const i of CRON_CHANGES[method] ?? []) {
+    const path = l.fs.resolvePath('/', String(args[i]));
+    const real =
+      method === 'writeFile'
+        ? await physicalPathAsync(l.fs, path)
+        : joinName(
+            await physicalPathAsync(l.fs, parentOf(path)),
+            path.slice(path.lastIndexOf('/') + 1)
+          );
+    if (!cronPath(real)) continue;
+    const tagged = tag === undefined ? {} : { tag };
+    l.dac?.fence({ pid: 0, uid: self?.uid ?? 0, op: method, path, errno: 'EACCES', ...tagged });
+    throw fsError('EACCES', path);
+  }
+}
+
+async function clientFs(
+  l: Launcher,
+  { tag, withheld }: ClientHost,
+  self: Account | undefined,
   req: Extract<ClientRequest, { op: 'fs' }>
 ): Promise<Answer> {
-  if (!(FS_METHODS as readonly string[]).includes(req.method)) {
-    throw new Error(`unknown file system call ${req.method}`);
+  const { method, args } = req;
+  if (!(FS_METHODS as readonly string[]).includes(method)) {
+    throw new Error(`unknown file system call ${method}`);
   }
-  return fsCall(l.fsFor(tag), req.method, req.args, ownerFor(l, self), guardFor(l, self, tag));
+  if (withheld) await refuseCron(l, self, tag, req);
+  const guard = guardFor(l, self, tag);
+  if (withheld?.writes && method === 'readFile') {
+    const bytes = fresh(await l.readRegular(String(args[0]), guard));
+    return { result: bytes, transfer: [bytes.buffer] };
+  }
+  return fsCall(l.fsFor(tag), method, args, ownerFor(l, self), guard);
 }
 
 async function fsCall(
@@ -240,22 +287,18 @@ async function runAs(l: Launcher, self: Account, requested?: string | number): P
   return target;
 }
 
-function clientCred(self: Account | undefined): Cred {
-  return self ? credOf(self) : copyCred(ROOT);
-}
-
 async function runTagged(
   l: Launcher,
   self: Account,
   options: { user?: string | number | undefined; tag?: unknown },
-  tag: string | undefined,
-  session = -1
+  { tag, session = -1, withheld }: ClientHost
 ): Promise<{
   user: Account;
   tag: string | undefined;
   tags: readonly string[] | undefined;
   tagBase: number;
   session: number;
+  withheld: Withheld | undefined;
 }> {
   let tags = withTag(undefined, tag);
   for (const added of tagList(options.tag)) tags = withTag(tags, added);
@@ -265,6 +308,7 @@ async function runTagged(
     tags,
     tagBase: tag === undefined ? 0 : 1,
     session,
+    withheld,
   };
 }
 
@@ -526,6 +570,7 @@ async function sudoRunAs(
     tag,
     base: host.tag,
     session: host.session,
+    withheld: host.withheld,
   });
   reply(req.id, { started: running.pid });
   const { status, signal } = await running.ended;
@@ -588,6 +633,18 @@ function deviceBinding(
   };
 }
 
+function transportFor(host: ClientHost, l: Launcher): RealmTransport {
+  if (host.withheld?.writes) return refusedTransport();
+  return host.transport?.() ?? l.transport;
+}
+
+function mayAsk(host: ClientHost, req: ClientRequest): void {
+  if (host.scope === 'transport' && req.op !== 'detach') {
+    throw fsError('EPERM', `${req.op}: this client may only use the network transport`);
+  }
+  refuseWithheld(req, host.withheld);
+}
+
 export function serveClient(port: MessagePortLike, host: ClientHost): ServedClient {
   let state: 'new' | 'open' | 'closed' = 'new';
   let self: Account | undefined;
@@ -632,7 +689,7 @@ export function serveClient(port: MessagePortLike, host: ClientHost): ServedClie
     }
     const launcher = await host.launcher();
     if (host.scope !== 'transport') self = await accountOf(launcher, host.user ?? 0);
-    const transport = host.transport?.() ?? launcher.transport;
+    const transport = transportFor(host, launcher);
     net = serveTransport({ postMessage: (m, t) => send(m, t) }, transport);
     state = 'open';
     if (message.lock && host.locks) void host.locks.request(message.lock, () => detach());
@@ -642,6 +699,7 @@ export function serveClient(port: MessagePortLike, host: ClientHost): ServedClie
         traits: transport.traits,
         ...(launcher.usersMode ? { users: launcher.usersMode } : {}),
         ...(host.lock ? { lock: host.lock } : {}),
+        ...(message.capabilities === true ? { capabilities: PORT_CAPABILITIES } : {}),
       },
     });
     watches.set(TRAITS_WATCH, traitsWatch(launcher, transport, send));
@@ -650,7 +708,7 @@ export function serveClient(port: MessagePortLike, host: ClientHost): ServedClie
   async function terminal(req: Extract<ClientRequest, { op: 'open-terminal' }>, l: Launcher) {
     const session = await l.openTerminal(req.argv, {
       ...req.options,
-      ...(await runTagged(l, self as Account, req.options, host.tag, host.session)),
+      ...(await runTagged(l, self as Account, req.options, host)),
       onData: (bytes) => reply(req.id, { fd: 1, bytes: bytes.slice() }),
     });
     if (state === 'closed') {
@@ -674,7 +732,7 @@ export function serveClient(port: MessagePortLike, host: ClientHost): ServedClie
     let leader: number | undefined;
     const result = await l.run(req.argv, {
       ...req.options,
-      ...(await runTagged(l, self as Account, req.options, host.tag, host.session)),
+      ...(await runTagged(l, self as Account, req.options, host)),
       collect: false,
       onStdout: out(1),
       onStderr: out(2),
@@ -693,9 +751,7 @@ export function serveClient(port: MessagePortLike, host: ClientHost): ServedClie
   }
 
   async function handle(req: ClientRequest): Promise<Answer> {
-    if (host.scope === 'transport' && req.op !== 'detach') {
-      throw fsError('EPERM', `${req.op}: this client may only use the network transport`);
-    }
+    mayAsk(host, req);
     const l = await host.launcher();
     switch (req.op) {
       case 'spawn':
@@ -709,14 +765,14 @@ export function serveClient(port: MessagePortLike, host: ClientHost): ServedClie
       case 'ps':
         return { result: processes(l, self as Account) };
       case 'fs':
-        return clientFs(l, host.tag, self, req);
+        return clientFs(l, host, self, req);
       case 'watch':
       case 'unwatch':
         return watchOp(l, req, watches, send, guard(l));
       case 'mount':
-        return { result: await l.mountAs(clientCred(self), req.spec) };
+        return { result: await l.mountAs(credOf(self as Account), req.spec) };
       case 'umount':
-        return { result: await l.umountAs(clientCred(self), req.target).then(() => true) };
+        return { result: await l.umountAs(credOf(self as Account), req.target).then(() => true) };
       case 'mounts':
         return { result: l.mounts.listed() };
       case 'dial':

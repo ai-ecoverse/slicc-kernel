@@ -68,13 +68,13 @@ export function watchedChange(
 export interface RangedIo {
   pread(path: string, offset: number, length: number, version?: string): Uint8Array;
   pwrite(path: string, offset: number, bytes: Uint8Array, transfer?: boolean): void;
-  truncate(path: string, size: number): void;
+  truncate(path: string, size: number, grow?: boolean): void;
 }
 
 export interface AsyncRangedIo {
   pread(path: string, offset: number, length: number, version?: string): Promise<Uint8Array>;
   pwrite(path: string, offset: number, bytes: Uint8Array, transfer?: boolean): Promise<void>;
-  truncate(path: string, size: number): Promise<void>;
+  truncate(path: string, size: number, options?: { grow?: true }): Promise<void>;
 }
 
 export class RangedFile {
@@ -198,13 +198,13 @@ export class RangedFile {
     this.pending = undefined;
   }
 
-  truncate(size: number): void {
+  truncate(size: number, grow = false): void {
     this.flushPending();
     if (!this.pinned) {
-      this.io.truncate(this.path, size);
+      this.io.truncate(this.path, size, grow);
       this.version = undefined;
     }
-    this.pages.truncate(size, !this.pinned);
+    if (!grow || size > this.pages.length) this.pages.truncate(size, !this.pinned);
   }
 
   flush(): void {
@@ -289,13 +289,14 @@ export class AsyncRangedFile {
     if (!this.pinned && this.pages.dirtyBytes >= WRITEBACK) await this.flush();
   }
 
-  async truncate(size: number): Promise<void> {
+  async truncate(size: number, grow = false): Promise<void> {
     await this.writing;
     const applied = !this.pinned;
     if (applied) {
-      await this.io?.truncate(this.path, size);
+      await this.io?.truncate(this.path, size, grow ? { grow } : undefined);
       this.version = undefined;
     }
+    if (grow && size <= this.size()) return;
     if (this.detached) this.detached.truncate(size);
     else this.pages.truncate(size, applied);
   }

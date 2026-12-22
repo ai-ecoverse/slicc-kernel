@@ -4,6 +4,7 @@ import type { TransportCall, TransportReply } from './kernel/net/remote-transpor
 import {
   FORBIDDEN_HEADER,
   type HeaderList,
+  type NetworkCaller,
   type RealmRedirectHop,
   type RealmRedirectPolicy,
   type RealmTransport,
@@ -19,6 +20,7 @@ import { openWebSocket, type WebSocketConstructor } from './websocket-transport.
 
 export type {
   HeaderList,
+  NetworkCaller,
   RealmRedirectHop as NetworkRedirectHop,
   RealmRedirectPolicy as NetworkRedirectPolicy,
   RealmTransport as NetworkTransport,
@@ -327,7 +329,8 @@ export function serveTransport(
       const response = await transport.fetch(
         requestOf(call, abort.signal, uploads),
         attributed ? call.owner : undefined,
-        attributed ? call.stamp : undefined
+        attributed ? call.stamp : undefined,
+        ...(attributed && call.caller ? [call.caller] : [])
       );
       if (!open.has(call.nid)) {
         await response.cancel();
@@ -356,12 +359,16 @@ export function serveTransport(
     open.set(call.nid, { abort });
     try {
       if (!transport.websocket) throw new Error(NO_WEBSOCKET);
-      const socket = await transport.websocket({
-        url: call.url,
-        protocols: call.protocols,
-        headers: call.headers,
-        signal: abort.signal,
-      });
+      const socket = await transport.websocket(
+        {
+          url: call.url,
+          protocols: call.protocols,
+          headers: call.headers,
+          signal: abort.signal,
+        },
+        attributed ? call.owner : undefined,
+        attributed ? call.caller : undefined
+      );
       if (!open.delete(call.nid)) {
         socket.close(1000, 'cancelled');
         return;

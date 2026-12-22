@@ -125,7 +125,7 @@
      src/fs/ranged.ts RangedFile.wrote 839b0770
      src/fs/ranged.ts RangedFile.read 6c7f997b
      src/fs/ranged.ts RangedFile.write 9da4b085
-     src/fs/ranged.ts RangedFile.truncate d15ab928
+     src/fs/ranged.ts RangedFile.truncate 7519e4e1
      src/fs/ranged.ts RangedFile.flush 20b80dc2
      src/fs/pages.ts Pages.missing 3c558f06
      src/fs/pages.ts Pages.partial 702ebbe8

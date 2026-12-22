@@ -4,6 +4,7 @@ import { enableCdp } from './cdp/facade.ts';
 import { CdpHosts } from './cdp/hosts.ts';
 import { CLI_FILE, CLI_MAX, type LeaseCliImage } from './cdp/lease-cli.ts';
 import type { CdpHook } from './cdp/types.ts';
+import { readRegular } from './client/regular-file.ts';
 import { serveClient } from './client/serve-client.ts';
 import {
   type Abi,
@@ -43,6 +44,7 @@ import {
   execDirLink,
   type Guard,
   need,
+  operationGuard,
   readable,
   TTY_MODE,
   writable,
@@ -127,7 +129,12 @@ import {
   type HeldOptions,
   inheritedCwd,
 } from './kernel/held-cwd.ts';
-import { spawnWasmProcess, type WasmProcessHandle, type WasmWorkerLike } from './kernel/host.ts';
+import {
+  type SpawnWasmOptions,
+  spawnWasmProcess,
+  type WasmProcessHandle,
+  type WasmWorkerLike,
+} from './kernel/host.ts';
 import { type JobMember, JobTable } from './kernel/jobs.ts';
 import { type KernelLocks, kernelLocks } from './kernel/lock-service.ts';
 import {
@@ -159,6 +166,7 @@ import { replayingHops } from './kernel/net/redirect-hops.ts';
 import { Resolver } from './kernel/net/resolver.ts';
 import { Routes, type RouteTable } from './kernel/net/routes.ts';
 import { type SealedFetchHook, sealedFetcher } from './kernel/net/sealed-fetch.ts';
+import type { ScrubTree } from './kernel/net/sealed-scrubs.ts';
 import type { TlsEngine, TlsEngineModule } from './kernel/net/tls-engine.ts';
 import type { RealmTransport } from './kernel/net/transport.ts';
 import type { NetworkUplink } from './kernel/net/uplink.ts';
@@ -286,6 +294,7 @@ import {
   UserDb,
   userEnv,
 } from './users.ts';
+import type { Withheld } from './withheld.ts';
 
 export interface LauncherOptions {
   unlinkOwner?: UnlinkOwner;
@@ -426,6 +435,7 @@ export interface RunOptions {
   tag?: string;
   tags?: readonly string[];
   tagBase?: number;
+  withheld?: Withheld | undefined;
   login?: boolean;
   session?: number;
   cwdMissing?: CwdMissing;
@@ -441,6 +451,7 @@ export interface TerminalOptions {
   tag?: string;
   tags?: readonly string[];
   tagBase?: number;
+  withheld?: Withheld | undefined;
   session?: number;
   onData: (bytes: Uint8Array) => void;
 }
@@ -559,6 +570,7 @@ interface Redeemer {
   ppid: number;
   cred: Readonly<Cred>;
   scope: string;
+  tags: readonly string[] | undefined;
   booked: Booked | null | undefined;
 }
 
@@ -663,6 +675,7 @@ export interface SudoRunRequest {
   tag?: unknown;
   base?: string | undefined;
   session?: number | undefined;
+  withheld?: Withheld | undefined;
 }
 
 export interface SudoRunning {
@@ -718,7 +731,9 @@ interface StartRequest {
   cred: Cred;
   tags?: readonly string[] | undefined;
   tagBase?: number | undefined;
+  withheld?: Withheld | undefined;
   session?: EmbedderSession | undefined;
+  parent?: LaunchContext | undefined;
   links?: number | undefined;
   decided?: Promise<boolean>;
   pid?: number | undefined;
@@ -728,6 +743,23 @@ interface StartRequest {
   exactCwd?: true;
   rootId?: string | undefined;
   cwdSlot?: number | undefined;
+}
+
+type ProcessTags = Readonly<Pick<StartRequest, 'tags' | 'tagBase'>>;
+
+interface LaunchContext extends ProcessTags {
+  readonly session: EmbedderSession | undefined;
+  readonly withheld: Withheld | undefined;
+  readonly scrubs: readonly Scrubber[] | undefined;
+  readonly sealedScrubs: ScrubTree;
+  readonly links: number | undefined;
+  readonly sudoTree: object | undefined;
+  readonly rootId: string | undefined;
+}
+
+function tagsAtStart({ tags, tagBase }: StartRequest): ProcessTags {
+  if (!tags?.length) return Object.freeze({ tags: undefined, tagBase: undefined });
+  return Object.freeze({ tags: Object.freeze([...tags]), tagBase: tagBase ?? tags.length });
 }
 
 function processAttributes(req: StartRequest) {
@@ -800,13 +832,23 @@ export function withTag(
   return [...(tags ?? []), tag];
 }
 
-function tagsOption(options: { tag?: string; tags?: readonly string[]; tagBase?: number }) {
+function tagsOption(options: {
+  tag?: string;
+  tags?: readonly string[];
+  tagBase?: number;
+  withheld?: Withheld | undefined;
+}) {
   tagOption(options.tag);
   const tags = options.tags ?? withTag(undefined, options.tag);
-  return { tags, tagBase: options.tags ? (options.tagBase ?? 0) : (tags?.length ?? 0) };
+  return {
+    tags,
+    tagBase: options.tags ? (options.tagBase ?? 0) : (tags?.length ?? 0),
+    withheld: options.withheld,
+  };
 }
 
 const CRON_PATHS = ['/etc/crontab', '/var/spool/cron'];
+const CRON_FENCE = new ProtectedFs(CRON_PATHS);
 
 export function cronPath(path: string): boolean {
   return CRON_PATHS.some(
@@ -1124,6 +1166,10 @@ function locksForPackages(options: LauncherOptions) {
   return new PackageLocks(options.packageLocks ?? META_DB, options.leaseImage ? null : undefined);
 }
 
+function programView(fs: KernelFs): KernelFs {
+  return fs.programs?.() ?? fs;
+}
+
 class CatalogCache {
   readonly commands = new Map<string, Promise<Map<string, Command>>>();
   readonly own = new Map<string, Promise<ReadonlySet<string>>>();
@@ -1143,6 +1189,7 @@ export class Launcher {
   private readonly admit: LauncherOptions['admit'];
   readonly fs: KernelFs;
   readonly processFs: KernelFs;
+  private readonly programFs: KernelFs;
   private readonly noLinksFs: KernelFs;
   private readonly mounted: KernelFs;
   private protection: ProtectedFs | undefined;
@@ -1206,6 +1253,7 @@ export class Launcher {
   private readonly tags = new Map<number, readonly string[]>();
   private readonly sessions = new Map<number, EmbedderSession>();
   private readonly tagBases = new Map<number, number>();
+  private readonly withheldFrom = new Set<number>();
   private readonly links = new Map<number, number>();
   private readonly freshModules = new FreshModules();
   private readonly imagePaths = new WeakMap<object, ImagePath>();
@@ -1327,7 +1375,6 @@ export class Launcher {
   private fill: PlaceholderFill | undefined;
   private readonly fills = new AbortController();
   private placeholders: readonly string[] = [];
-  private readonly scrubs = new Map<number, Scrubber[]>();
   private readonly clipboard: ClipboardBroker;
   readonly embedder: EmbedderBroker;
   readonly devices: DeviceNodes;
@@ -1436,7 +1483,9 @@ export class Launcher {
     this.facades.enable(this.net);
     const fs = this.commandFs(this.base);
     this.textBusy = this.busyImages(fs);
-    this.nodes = this.openNodes(fs);
+    const guests = this.mounts.wrap(programView(options.fs));
+    const guestFs = this.commandFs(this.rooted(guests));
+    this.nodes = this.openNodes(guestFs);
     this.nodes.keepsOnDisk = true;
     this.openFiles.add(this.nodes);
     options.fs.onPeer?.(() => this.flushOpen());
@@ -1471,16 +1520,13 @@ export class Launcher {
       throw new TypeError('protect.writers needs a root file system with an unguarded view');
     }
     if (!options.fs.noLinks) throw new TypeError('the root file system needs a noLinks view');
-    this.unguardedRoot = options.fs.unguarded?.() ?? options.fs;
+    this.unguardedRoot = programView(options.fs.unguarded?.() ?? options.fs);
     this.prefixes = protectedPrefixes(options.protect?.paths ?? []);
     this.protection = this.prefixes.length > 0 ? new ProtectedFs(this.prefixes) : undefined;
-    this.processFs = this.protection?.view(this.fs) ?? this.fs;
-    const noLinks = this.processChain(
-      this.commandFs(this.rooted(this.noLinksOf(this.mounted))),
-      this.nodes,
-      this.unlinked
-    );
-    this.noLinksFs = this.protection?.view(noLinks) ?? noLinks;
+    this.programFs = this.guestChain(guestFs);
+    this.processFs = this.shielded(this.programFs);
+    const noLinks = this.commandFs(this.rooted(this.noLinksOf(guests)));
+    this.noLinksFs = this.shielded(this.guestChain(noLinks));
     const integrity = options.protect?.integrity;
     integrityOptions(integrity);
     options.fs.protect?.(this.prefixes, Boolean(integrity));
@@ -2533,7 +2579,7 @@ export class Launcher {
 
   private execGuard(cred: Readonly<Cred>, pid: number, tag?: string): Guard | undefined {
     const { dac } = this;
-    return dac && { fs: this.fs, cred, pid, dac, tag, links: this.links.get(pid) };
+    return dac && { fs: this.programFs, cred, pid, dac, tag, links: this.links.get(pid) };
   }
 
   private async execFile(
@@ -2665,7 +2711,7 @@ export class Launcher {
 
   private async redeem(
     req: ChildSpawnRequest,
-    { ppid, cred, scope, booked, resolved, reserve }: Redeemer,
+    { ppid, cred, scope, tags, booked, resolved, reserve }: Redeemer,
     planned: Planned
   ): Promise<Redeemed & { pid: number; cwd: string }> {
     const { [TICKET_ENV]: ticket = '', ...env } = req.env;
@@ -2681,7 +2727,7 @@ export class Launcher {
     const { requested: path, requestedCwd: cwd } = booked;
     const pid = reserve();
     const ids = { pid: req.exec ? caller : pid, ppid: caller };
-    const stamp = await this.sealed.stamp(ids, cred, this.tagsOf(ppid));
+    const stamp = await this.sealed.stamp(ids, cred, tags);
     const interpreters = await this.interpreterChain(planned, booked.cwd, scope);
     const trust = async (plan: Planned) =>
       this.usersMode === 'enforce' &&
@@ -3379,8 +3425,7 @@ export class Launcher {
     try {
       const cwdSlot = inherited ?? (await this.cwds.hold(cwd));
       const rootId =
-        req.rootId ??
-        (req.ppid === undefined ? await this.heldRoot() : this.processRoots.get(req.ppid));
+        req.rootId ?? (req.ppid === undefined ? await this.heldRoot() : req.parent?.rootId);
       const handle = await this.admitted(
         program,
         req.fds,
@@ -3527,8 +3572,9 @@ export class Launcher {
   }
 
   private httpFor(pid: number): HttpHandles {
-    const stamp = this.fill ? () => this.liveStamp(pid) : undefined;
-    return new HttpHandles(this.transport, pid, this.loopbackFor(pid), stamp);
+    const live = () => this.liveStamp(pid);
+    const stamp = this.fill ? live : undefined;
+    return new HttpHandles(this.transport, pid, this.loopbackFor(pid), stamp, live);
   }
 
   private loopbackFor(pid: number): KernelLoopback {
@@ -3575,21 +3621,31 @@ export class Launcher {
     };
   }
 
-  private treeScrubs(req: StartRequest): Scrubber[] | undefined {
-    const inherited = req.ppid !== undefined ? this.scrubs.get(req.ppid) : undefined;
-    return req.scrub ? [...(inherited ?? []), req.scrub] : inherited;
+  private contextOf(pid: number, req: StartRequest): LaunchContext {
+    const { parent, links, scrub, rootId } = req;
+    const scrubs = scrub ? [...(parent?.scrubs ?? []), scrub] : parent?.scrubs;
+    const kept = req.pinned && !req.fork ? undefined : parent?.sudoTree;
+    const session = req.session ?? parent?.session;
+    return Object.freeze({
+      tags: req.tags,
+      tagBase: req.tagBase,
+      session: session && Object.freeze({ ...session }),
+      withheld: parent?.withheld ?? req.withheld,
+      scrubs: scrubs && Object.freeze(scrubs),
+      sealedScrubs: parent?.sealedScrubs ?? this.sealed.sessions.treeOf(pid),
+      links,
+      sudoTree: links === undefined ? undefined : (kept ?? {}),
+      rootId,
+    });
   }
 
-  private marks(pid: number, req: StartRequest): void {
+  private marks(pid: number, req: StartRequest, context: LaunchContext): void {
     if (req.tags?.length) this.tags.set(pid, req.tags);
-    const session = req.session ?? this.sessions.get(req.ppid ?? -1);
-    if (session) this.sessions.set(pid, session);
-    if (req.tags?.length) this.tagBases.set(pid, req.tagBase ?? req.tags.length);
-    if (req.links !== undefined) {
-      this.links.set(pid, req.links);
-      const inherited = this.sudoTrees.get(req.ppid ?? -1);
-      this.sudoTrees.set(pid, (req.pinned && !req.fork) || !inherited ? {} : inherited);
-    }
+    if (context.session) this.sessions.set(pid, context.session);
+    if (context.withheld) this.withheldFrom.add(pid);
+    if (req.tagBase !== undefined) this.tagBases.set(pid, req.tagBase);
+    if (context.links !== undefined) this.links.set(pid, context.links);
+    if (context.sudoTree) this.sudoTrees.set(pid, context.sudoTree);
     if (req.command !== undefined) this.programs.set(pid, req.command);
     this.cwdPaths.set(pid, req.cwd);
   }
@@ -3677,13 +3733,18 @@ export class Launcher {
     this.processRoots.delete(pid);
   }
 
-  private start(req: StartRequest): WasmProcessHandle {
+  private start(given: StartRequest): WasmProcessHandle {
+    return this.startImage({ ...given, ...tagsAtStart(given) });
+  }
+
+  private startImage(req: StartRequest): WasmProcessHandle {
     this.mayStart(req);
     this.sampling();
     const pid = req.pid ?? this.reservePid();
     const cwdSlot = this.cwds.share(req.cwdSlot);
     this.cwdSlots.set(pid, cwdSlot);
-    const scrubs = this.treeScrubs(req);
+    const context = this.contextOf(pid, req);
+    const { scrubs, withheld } = context;
     const stack = this.stackFor(req.tags, req.tagBase);
     const terminal = req.fds.stdioTerminal();
     const decided = req.decided ?? Promise.resolve(true);
@@ -3729,11 +3790,7 @@ export class Launcher {
       env: req.env,
       cwd: req.cwd,
       fds: req.fds,
-      fs: this.swaps.atLaunch(stack.fs),
-      noLinks: this.swaps.atLaunch(stack.noLinks),
-      ...(this.prefixes.length > 0 && !stack.writer
-        ? { readonlyAt: (path: string) => isProtected(this.prefixes, path) }
-        : {}),
+      ...this.filesFor(stack, withheld),
       createWorker: this.createWorker,
       admission: this.memories,
       onError: req.report,
@@ -3741,9 +3798,9 @@ export class Launcher {
         this.memories.learn();
         return req.quietOom === true;
       },
-      spawner: this.spawner(pid, req.report),
-      forker: this.forker(pid, req),
-      kill: (target, sig, info) => this.kill(target, sig, this.credOf(pid), pid, info),
+      spawner: this.spawner(pid, req.report, context),
+      forker: this.forker(pid, req, context),
+      kill: (target, sig, info) => this.kill(target, sig, handle.cred(), pid, info),
       prlimitTarget: (target) => this.prlimitTarget(pid, target),
       writesBack: (target) => this.processes.get(target)?.writesBack() === true,
       reservePid: this.reservePid,
@@ -3766,9 +3823,7 @@ export class Launcher {
         fileIds: this.rootFs.fileIdWrites?.() ?? 0,
         holds: this.rootFs.holdCounts?.(),
       }),
-      sudo: (call, signal, stdin, report) => this.sudo(pid, call, signal, stdin, report),
-      visudo: (call) => this.visudo(pid, call),
-      crontab: (call) => this.crontab(pid, call),
+      ...this.ownCalls(pid, withheld),
       openFiles: this.openFiles,
       nodes: stack.nodes,
       held: this.held,
@@ -3801,10 +3856,9 @@ export class Launcher {
       ...this.shownIds(req),
     });
     this.processes.set(pid, handle);
-    if (scrubs) this.scrubs.set(pid, scrubs);
-    if (req.ppid !== undefined) this.sealed.sessions.inherit(req.ppid, pid);
+    this.sealed.sessions.join(pid, context.sealedScrubs);
     this.creds.set(pid, { cred: handle.cred, dumpable: handle.dumpable });
-    this.marks(pid, req);
+    this.marks(pid, req, context);
     if (req.ppid !== undefined && this.controlsJobs(req.ppid)) this.settling.started(pid, req.ppid);
     this.jobs.add(pid, req.ppid, (sig, info) => handle.signal(sig, info), terminal);
     if (req.exec && req.ppid !== undefined) this.jobs.exec(req.ppid, pid, true);
@@ -3824,7 +3878,6 @@ export class Launcher {
       if (spent) addTimes(this.imageTimes, this.jobs.shown(pid), spent);
       this.stopped.delete(pid);
       this.processes.delete(pid);
-      this.scrubs.delete(pid);
       this.sealed.sessions.drop(pid);
       if (this.processes.size === 0) {
         clearInterval(this.sampler);
@@ -3872,6 +3925,7 @@ export class Launcher {
     this.tags.delete(pid);
     this.sessions.delete(pid);
     this.tagBases.delete(pid);
+    this.withheldFrom.delete(pid);
     this.links.delete(pid);
     this.sudoTrees.delete(pid);
     this.granted.delete(pid);
@@ -3990,8 +4044,8 @@ export class Launcher {
   private traceEmit(pid: number, build: () => TraceDraft): void {
     if (this.traces.idle) return;
     const tags = this.tagsOf(pid);
-    const cred = this.credOf(pid);
-    if (!this.traces.wants(tags, cred)) return;
+    const cred = this.knownCred(pid);
+    if (!cred || !this.traces.wants(tags, cred)) return;
     const held = this.traceHeld.get(pid);
     if (held) held.events.push({ tags, cred: copyCred(cred), draft: build() });
     else this.traces.publish(tags, cred, build());
@@ -4076,8 +4130,8 @@ export class Launcher {
     for (const member of members.values()) {
       const described = this.described.get(member.pid);
       if ((member.execed && superseded.has(member.pid)) || !described) continue;
-      const cred = this.credOf(member.pid);
-      if (!maySee(viewer, cred)) continue;
+      const cred = this.knownCred(member.pid);
+      if (!cred || !maySee(viewer, cred)) continue;
       const root = rootOf(member);
       const tags = this.tagsOf(member.pid) ?? this.tagsOf(root.pid);
       listed.push({
@@ -4107,7 +4161,11 @@ export class Launcher {
     return threads ? { threads } : {};
   }
 
-  private crontab(pid: number, call: CrontabCall): Promise<CrontabResult> {
+  private crontab(
+    pid: number,
+    call: CrontabCall,
+    withheld: Withheld | undefined
+  ): Promise<CrontabResult> {
     this.crontabs ??= new Crontabs({
       fs: this.fs,
       owners: this.owners,
@@ -4116,6 +4174,7 @@ export class Launcher {
     return this.crontabs.request(this.credOf(pid), call, {
       tags: this.tagsOf(pid),
       base: this.tagBases.get(pid),
+      withheld: withheld !== undefined,
     });
   }
 
@@ -4124,7 +4183,8 @@ export class Launcher {
     call: SudoCall,
     signal: AbortSignal,
     stdin: SudoStdin,
-    report?: (line: string) => Promise<void>
+    report: ((line: string) => Promise<void>) | undefined,
+    withheld: Withheld | undefined
   ): Promise<SudoResult> {
     const caller = {
       cred: this.credOf(pid),
@@ -4134,6 +4194,7 @@ export class Launcher {
       ...this.timestampOwner(pid),
       stdin,
       report,
+      withheld: withheld?.sudo === true,
     };
     return this.sudoer.request(caller, call, signal);
   }
@@ -4156,6 +4217,35 @@ export class Launcher {
     return this.running(shown) ? this.described.get(shown)?.started : undefined;
   }
 
+  private filesFor(
+    stack: WriterStack,
+    withheld: Withheld | undefined
+  ): Pick<SpawnWasmOptions, 'fs' | 'noLinks' | 'readonlyAt'> {
+    const fs = this.swaps.atLaunch(stack.fs);
+    const noLinks = this.swaps.atLaunch(stack.noLinks);
+    const prefixes = stack.writer ? [] : this.prefixes;
+    if (withheld && !this.dac) {
+      return {
+        fs: CRON_FENCE.view(fs),
+        noLinks: CRON_FENCE.view(noLinks),
+        readonlyAt: (path) => isProtected(CRON_PATHS, path) || isProtected(prefixes, path),
+      };
+    }
+    if (prefixes.length === 0) return { fs, noLinks };
+    return { fs, noLinks, readonlyAt: (path) => isProtected(prefixes, path) };
+  }
+
+  private ownCalls(
+    pid: number,
+    withheld: Withheld | undefined
+  ): Pick<SpawnWasmOptions, 'sudo' | 'visudo' | 'crontab'> {
+    return {
+      sudo: (call, signal, stdin, report) => this.sudo(pid, call, signal, stdin, report, withheld),
+      visudo: (call) => this.visudo(pid, call),
+      crontab: (call) => this.crontab(pid, call, withheld),
+    };
+  }
+
   private visudo(pid: number, call: VisudoCall): Promise<VisudoResult> {
     return this.sudoer.check(this.credOf(pid), call);
   }
@@ -4166,12 +4256,18 @@ export class Launcher {
     return this.cwds.binding(cwd.slot);
   }
 
-  private spawner(ppid: number, report: (message: string) => void): ChildSpawner {
+  private spawner(
+    ppid: number,
+    report: (message: string) => void,
+    own: LaunchContext
+  ): ChildSpawner {
     const spawn = async (
       cwd: { slot: number | undefined; exec?: number },
+      cred: Readonly<Cred>,
       ...[req, fds, grant, prepared]: Parameters<ChildSpawner>
     ) => {
       const limits = this.limitsOf(ppid);
+      const umask = this.umaskOf(ppid);
       const booked = this.takeTicket(req);
       const inherited = this.cwds.bindingFor(cwd.slot);
       req = { ...req, cwd: req.directory?.meta.dir ?? inherited?.path ?? req.cwd };
@@ -4180,7 +4276,6 @@ export class Launcher {
         throw new SpawnError('EACCES');
       }
       const group = await this.spawnGroup(ppid, req, fds, prepared);
-      const cred = grant?.cred ?? prepared ?? this.credOf(ppid);
       if (req.chdir && !grant) {
         const g = this.execGuard(cred, ppid);
         await this.enterable(g, req.cwd, req.directory).catch(async (err: unknown) => {
@@ -4199,7 +4294,7 @@ export class Launcher {
       const pin = await this.unchanged(planned, file, req.cwd, grant);
       const { recheck, ...redeemed } = await this.redeemed(
         req,
-        { ppid, cred, scope, booked, resolved: file, reserve },
+        { ppid, cred, scope, tags: own.tags, booked, resolved: file, reserve },
         planned,
         fds
       );
@@ -4221,12 +4316,13 @@ export class Launcher {
           report,
           ppid,
           ...this.spawnSignals(ppid, req),
-          umask: this.umaskOf(ppid),
+          umask,
           limits,
           cred,
-          tags: this.tagsOf(ppid),
-          tagBase: this.tagBases.get(ppid),
-          links: grant ? grant.cred.euid : this.links.get(ppid),
+          tags: own.tags,
+          tagBase: own.tagBase,
+          parent: own,
+          links: grant ? grant.cred.euid : own.links,
           ...group,
           terminalClaim: req.terminalClaim,
           ...exec,
@@ -4238,7 +4334,12 @@ export class Launcher {
       return childHandle(handle);
     };
     return async (...args) => {
-      const { directory, chdir, execDirectory } = args[0];
+      const [{ directory, chdir, execDirectory }, fds, grant, prepared] = args;
+      const cred = grant?.cred ?? prepared ?? this.knownCred(ppid);
+      if (!cred) {
+        await fds.closeAll();
+        throw new SpawnError('ESRCH');
+      }
       const slot = inheritedCwd(chdir, this.cwdSlots.get(ppid));
       const cwd: { slot: number | undefined; exec?: number } = { slot: undefined };
       try {
@@ -4250,10 +4351,10 @@ export class Launcher {
             : this.cwds.share(slot);
       } catch (err) {
         this.cwds.release(cwd.exec);
-        await args[1].closeAll();
+        await fds.closeAll();
         return spawnFailure(err);
       }
-      return spawn(cwd, ...args)
+      return spawn(cwd, copyCred(cred), ...args)
         .catch(spawnFailure)
         .finally(() => {
           this.cwds.release(cwd.slot);
@@ -4513,7 +4614,7 @@ export class Launcher {
     return { slot, path: at, ...this.cwds.stateOf(slot) };
   }
 
-  private forker(ppid: number, parent: StartRequest): ChildForker {
+  private forker(ppid: number, parent: StartRequest, own: LaunchContext): ChildForker {
     const {
       exec: _exec,
       pgid: _pgid,
@@ -4526,6 +4627,7 @@ export class Launcher {
     } = parent;
     return async (state, given) => {
       const limits = this.limitsOf(ppid);
+      const umask = this.umaskOf(ppid);
       const dumpable = this.creds.get(ppid)?.dumpable() ?? false;
       const cred = this.credOf(ppid);
       const slot = this.cwds.share(this.cwdSlots.get(ppid));
@@ -4541,13 +4643,14 @@ export class Launcher {
           fork: forkInCwd(state, cwd),
           ignored: this.ignoredBy(ppid, true),
           blocked: this.blockedBy(ppid),
-          umask: this.umaskOf(ppid),
+          umask,
           limits,
           cred,
           dumpable,
-          tags: this.tagsOf(ppid),
-          tagBase: this.tagBases.get(ppid),
-          links: this.links.get(ppid),
+          session: own.session,
+          parent: own,
+          rootId: own.rootId,
+          links: own.links,
         });
       };
       try {
@@ -4592,8 +4695,9 @@ export class Launcher {
     if (!Number.isInteger(pid) || pid <= 0) return undefined;
     const image = this.imageOf(pid);
     const limits = this.processes.get(image)?.limits?.();
-    if (!limits) return undefined;
-    return { limits, cred: this.credOf(image), self: image === this.imageOf(from) };
+    const cred = this.knownCred(image);
+    if (!limits || !cred) return undefined;
+    return { limits, cred, self: image === this.imageOf(from) };
   }
 
   private imageOf(pid: number): number {
@@ -4606,8 +4710,14 @@ export class Launcher {
     }
   }
 
+  private knownCred(pid: number): Cred | undefined {
+    return this.creds.get(pid)?.cred();
+  }
+
   credOf(pid: number): Cred {
-    return this.creds.get(pid)?.cred() ?? copyCred(ROOT);
+    const cred = this.knownCred(pid);
+    if (!cred) throw new KernelError('ESRCH');
+    return cred;
   }
 
   private wireSealed(): void {
@@ -4652,7 +4762,8 @@ export class Launcher {
 
   private wireDac(dac: Dac): void {
     dac.tagOf = (pid) => this.tagOf(pid);
-    dac.fenced = (pid, path) => this.tags.has(pid) && cronPath(path);
+    dac.fenced = (pid, path) =>
+      (this.tags.has(pid) || this.withheldFrom.has(pid)) && cronPath(path);
     dac.otherGroups = async (uid) => {
       const others = await this.users.otherGroups(uid);
       for (const process of this.creds.values()) {
@@ -4709,9 +4820,11 @@ export class Launcher {
   ): boolean {
     const info = forwarded ?? this.senderInfo(sender, from);
     const session = from === undefined ? undefined : this.jobs.sidOf(from);
-    const may = (target: number) =>
-      !sender ||
-      maySignal(sender, this.credOf(target)) ||
+    const may = (target: number) => {
+      const cred = this.knownCred(target);
+      return !sender || (cred !== undefined && maySignal(sender, cred)) || related(target);
+    };
+    const related = (target: number) =>
       (sig === SIG.CONT && session !== undefined && this.jobs.sidOf(target) === session) ||
       (from !== undefined && this.imageOf(from) === this.imageOf(target)) ||
       (from !== undefined && this.granted.get(this.jobs.shown(target)) === from) ||
@@ -4776,6 +4889,7 @@ export class Launcher {
           owners: true,
           linkTimes: true,
           ranges: true,
+          growth: true,
           attrTtl: 0,
         },
         { owned: true }
@@ -5109,17 +5223,31 @@ export class Launcher {
     for (const target of targets.sort((a, b) => b.length - a.length)) this.unmountAt(target, true);
   }
 
-  private async permit(req: ProcessMountRequest): Promise<void> {
+  private async permit(
+    image: number,
+    req: Omit<ProcessMountRequest, 'pid' | 'caller'>
+  ): Promise<void> {
     const policy = !this.cdp.leaseOnly && this.processMounts;
-    const allowed = typeof policy === 'function' ? await policy(req) : policy;
-    if (!allowed) throw fsError('EPERM', `process ${req.pid} may not ${req.op} ${req.target}`);
+    const allowed =
+      typeof policy === 'function'
+        ? await policy({ ...req, ...(await this.mountCaller(image)) })
+        : policy;
+    const pid = this.jobs.shown(image);
+    if (!allowed) throw fsError('EPERM', `process ${pid} may not ${req.op} ${req.target}`);
+  }
+
+  private async mountCaller(image: number): Promise<Pick<ProcessMountRequest, 'pid' | 'caller'>> {
+    const caller = await this.liveStamp(image);
+    if (!caller || !this.knownCred(image)) throw new KernelError('ESRCH');
+    return { pid: caller.pid, caller };
   }
 
   private async processMount(pid: number, call: MountCall, signal: AbortSignal): Promise<void> {
+    this.credOf(pid);
     const spec = mountCall(call);
     spec.target = await this.physicalMount(spec.target);
     refusedTarget(spec.target);
-    await this.permit({ op: 'mount', pid, ...spec, options: { ...spec.options } });
+    await this.permit(pid, { op: 'mount', ...spec, options: { ...spec.options } });
     await this.mountsOwn(
       this.credOf(pid),
       spec.target,
@@ -5150,15 +5278,15 @@ export class Launcher {
   }
 
   private async processUmount(pid: number, target: string, flags: number): Promise<void> {
+    this.credOf(pid);
     const call = umountCall(target, flags);
     let mounted: MountEntry | undefined;
     call.target = await this.physicalMount(call.target, !(flags & UMOUNT_NOFOLLOW));
     refusedTarget(call.target);
     for (;;) {
       mounted = this.mounts.mounted(call.target);
-      await this.permit({
+      await this.permit(pid, {
         op: 'umount',
-        pid,
         target: call.target,
         ...(mounted ? { type: mounted.type, source: mounted.source } : {}),
       });
@@ -5243,15 +5371,31 @@ export class Launcher {
 
   private identity(
     account: Account,
-    given: { tags: readonly string[] | undefined; tagBase: number },
+    given: {
+      tags: readonly string[] | undefined;
+      tagBase: number;
+      withheld?: Withheld | undefined;
+    },
     session = 0
-  ): Pick<StartRequest, 'cred' | 'umask' | 'tags' | 'tagBase' | 'session'> {
+  ): Pick<StartRequest, 'cred' | 'umask' | 'tags' | 'tagBase' | 'withheld' | 'session'> {
     return {
       ...given,
       session: { client: session, uid: account.uid },
       cred: credOf(account),
       ...(account.umask !== undefined ? { umask: account.umask } : {}),
     };
+  }
+
+  readRegular(path: string, given?: Guard): Promise<Uint8Array> {
+    const g = operationGuard(given);
+    const files = {
+      fs: this.fs,
+      noLinks: this.noLinksFs,
+      marks: this.pathMarks,
+      mountType: (at: string) => this.mounts.locate(at)?.mount.type,
+      shared: () => this.locks.shared?.() === true,
+    };
+    return readRegular(files, path, async (at) => g && readable(g, 'read', at));
   }
 
   fsFor(tag: string | undefined): KernelFs {
@@ -5643,6 +5787,14 @@ export class Launcher {
     return this.processView(fs, nodes, unlinked);
   }
 
+  private guestChain(fs: KernelFs): KernelFs {
+    return this.processChain(fs, this.nodes, this.unlinked);
+  }
+
+  private shielded(fs: KernelFs): KernelFs {
+    return this.protection?.view(fs) ?? fs;
+  }
+
   private processView(fs: KernelFs, nodes: VfsNodes, unlinked: UnlinkedKeeper): KernelFs {
     const kept = keepingOpen(fs, nodes, (path) => this.changes.publish(path));
     return this.textBusy.view(this.swaps.wrap(unlinked.wrap(kept, (p) => nodes.entryKey(p))));
@@ -5876,7 +6028,7 @@ export class Launcher {
 
   async sudoRun(replay: unknown, options: SudoRunRequest = {}): Promise<SudoRunning> {
     const added = tagList(options.tag);
-    const replayed = await this.sudoer.replay(replay);
+    const replayed = await this.sudoer.replay(replay, options.withheld?.sudo === true);
     if ('error' in replayed) throw sudoFailure(replayed.errno, replayed.error);
     const { grant, caller, target } = replayed;
     let tags = withTag(undefined, options.base);
