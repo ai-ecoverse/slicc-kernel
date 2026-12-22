@@ -33,7 +33,7 @@ const MISSING = {
     '__syscall_fallocate',
     '_munmap_js',
   ],
-  'wasm-imagemagick-heif': [...EXCEPTIONS, '__syscall_fallocate', '_munmap_js'],
+  'wasm-imagemagick-heif': [...EXCEPTIONS, '__syscall_fallocate', '_munmap_js'].sort(),
 };
 
 const provided = ({ module, name }) =>
