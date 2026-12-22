@@ -300,6 +300,7 @@ export interface ProcessStream {
   path?: string;
   flags: number;
   position: number;
+  seekable?: boolean;
   tty?: unknown;
   node: {
     mode: number;
@@ -431,6 +432,7 @@ export class KernelStreams {
     this.refs.set(kfd, (this.refs.get(kfd) ?? 0) + 1);
 
     stream.sliccKernelFd = kfd;
+    stream.seekable = false;
     stream.stream_ops = this.ops(kfd, stream.stream_ops);
     if (terminal ?? this.sys.isatty?.(kfd) ?? false) stream.tty = this.ttyOps(kfd);
     else delete stream.tty;
@@ -936,6 +938,7 @@ export class KernelStreams {
 
   attachFile(stream: ProcessStream, kfd: number): void {
     this.attach(stream, kfd, false);
+    stream.seekable = true;
     stream.sliccKernelFile = true;
     stream.stream_ops = {
       ...stream.stream_ops,
