@@ -48,10 +48,11 @@ export async function readRegular(
 ): Promise<Uint8Array> {
   const from = fs.resolvePath('/', asked);
   for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+    await permitted(from);
     const path = await physicalPathAsync(fs, from);
     const mounted = mountType(path);
     if (mounted !== undefined && mounted !== 'tmpfs')
-      throw fsError('ENOTSUP', `${path}: a ${mounted} mount has no checked read`);
+      throw fsError('ENOTSUP', `${from}: a ${mounted} mount has no checked read`);
     const read = await marks.metadata(path, async () => {
       if ((await physicalPathAsync(fs, from)) !== path) return undefined;
       await permitted(path);

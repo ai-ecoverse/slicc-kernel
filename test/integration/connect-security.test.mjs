@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
@@ -673,10 +673,14 @@ test('a read-only client reads the file it checked: a rename onto it waits for t
   await assert.rejects(client.fs.readFile('/tmp/to-f'), { code: 'EPERM' });
 });
 
-test('a read-only client reads files on the root and on tmpfs, and is refused on hostfs before the host is asked to read', async (t) => {
+async function mounted(t) {
   const dir = await mkdtemp(join(tmpdir(), 'slicc-readonly-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await writeFile(join(dir, 'f'), 'host');
+  await writeFile(join(dir, 'kept'), 'host');
+  await chmod(dir, 0o755);
+  await chmod(join(dir, 'f'), 0o644);
+  await chmod(join(dir, 'kept'), 0o600);
   const proxy = await hostfsProxy({ folders: { project: dir }, capabilities: { ranges: true } });
   t.after(() => proxy.close());
   const { kernel, connect } = await boot(t, {
@@ -688,12 +692,74 @@ test('a read-only client reads files on the root and on tmpfs, and is refused on
   await kernel.mount({ type: 'tmpfs', source: 'none', target: '/mnt/t' });
   await kernel.writeFile('/mnt/t/f', 'memory');
   await kernel.writeFile('/tmp/f', 'root');
-  const { client } = await connect({ user: 'root', readonly: true });
-  assert.equal(await client.fs.readText('/tmp/f'), 'root');
-  assert.equal(await client.fs.readText('/mnt/t/f'), 'memory');
-  assert.equal((await client.fs.stat('/mnt/h/f')).size, 4);
-  await assert.rejects(client.fs.readFile('/mnt/h/f'), { code: 'ENOTSUP' });
-  assert.equal(await (await connect({ user: 'root' })).client.fs.readText('/mnt/h/f'), 'host');
+  const admin = await connect({ user: 'root' });
+  const clients = async (user) => ({
+    readonly: (await connect({ user, readonly: true })).client.fs,
+    normal: (await connect({ user })).client.fs,
+  });
+  return { kernel, admin: admin.client.fs, clients, counts: proxy.counts };
+}
+
+test('readFile, stat, lstat and realpath of a read-only client, on a path and on a link to it: the root and tmpfs give all four, and hostfs all but readFile, which asks the host for no bytes', async (t) => {
+  const { admin, clients, counts } = await mounted(t);
+  const files = { '/tmp/f': 'root', '/mnt/t/f': 'memory', '/mnt/h/f': 'host' };
+  const aliases = { '/tmp/f': '/alias-root', '/mnt/t/f': '/alias-tmpfs', '/mnt/h/f': '/alias' };
+  for (const [target, alias] of Object.entries(aliases)) await admin.symlink(target, alias);
+  const users = await Promise.all(['root', 'cone'].map(clients));
+  for (const { readonly } of users)
+    for (const [target, text] of Object.entries(files))
+      for (const path of [target, aliases[target]]) {
+        if (target === '/mnt/h/f')
+          await assert.rejects(readonly.readFile(path), { code: 'ENOTSUP' }, path);
+        else assert.equal(await readonly.readText(path), text, path);
+        const st = await readonly.stat(path);
+        assert.deepEqual([st.isFile, st.isSymbolicLink, st.size], [true, false, text.length], path);
+        const own = await readonly.lstat(path);
+        assert.deepEqual(
+          [own.isFile, own.isSymbolicLink],
+          [path === target, path !== target],
+          path
+        );
+        assert.equal(await readonly.realpath(path), target);
+      }
+  assert.deepEqual([counts.opens, counts.reads], [0, 0]);
+  for (const { readonly, normal } of users)
+    for (const target of Object.keys(files))
+      for (const path of [target, aliases[target]])
+        for (const method of ['stat', 'lstat', 'realpath'])
+          assert.deepEqual(await readonly[method](path), await normal[method](path), path);
+  for (const { normal } of users)
+    for (const path of ['/mnt/h/f', '/alias']) assert.equal(await normal.readText(path), 'host');
+  assert.ok(counts.opens > 0 && counts.reads > 0);
+});
+
+test('a read-only client is refused where a normal client of its user is, before it learns where a link leads', async (t) => {
+  const { kernel, admin, clients } = await mounted(t);
+  await kernel.writeFile('/closed/.keep', '');
+  const links = { '/closed/root': '/tmp/f', '/closed/host': '/mnt/h/f', '/closed/none': '/none' };
+  for (const [link, target] of Object.entries(links)) await admin.symlink(target, link);
+  await admin.symlink('/mnt/h/kept', '/kept');
+  await kernel.chmod('/closed', 0o700);
+  const { readonly, normal } = await clients('cone');
+  const refusal = (fs, method, path) =>
+    fs[method](path).then(
+      () => assert.fail(`${method} ${path}`),
+      ({ code, message }) => ({ code, message })
+    );
+  for (const link of Object.keys(links))
+    for (const method of ['readFile', 'stat', 'lstat', 'realpath']) {
+      const refused = await refusal(readonly, method, link);
+      assert.equal(refused.code, 'EACCES', `${method} ${link}`);
+      assert.deepEqual(refused, await refusal(normal, method, link));
+    }
+  for (const path of ['/mnt/h/kept', '/kept']) {
+    assert.deepEqual(
+      await refusal(readonly, 'readFile', path),
+      await refusal(normal, 'readFile', path)
+    );
+    assert.equal((await refusal(readonly, 'readFile', path)).code, 'EACCES');
+    assert.equal((await readonly.stat(path)).size, 4);
+  }
 });
 
 test('without object references, a checked read notices another tab, retries, and never opens a special file or an unknown mount', async () => {

@@ -44,6 +44,7 @@ import {
   execDirLink,
   type Guard,
   need,
+  operationGuard,
   readable,
   TTY_MODE,
   writable,
@@ -5318,7 +5319,8 @@ export class Launcher {
     };
   }
 
-  readRegular(path: string, g?: Guard): Promise<Uint8Array> {
+  readRegular(path: string, given?: Guard): Promise<Uint8Array> {
+    const g = operationGuard(given);
     const files = {
       fs: this.fs,
       noLinks: this.noLinksFs,
