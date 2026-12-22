@@ -233,9 +233,23 @@ export class VfsNode {
   }
 
   serial<T>(op: () => Promise<T>): Promise<T> {
-    const next = this.queue.then(op);
+    const next = this.queue.then(() => this.step(op));
     this.queue = next.catch(() => undefined);
     return next;
+  }
+
+  private stepping = false;
+
+  private outdated = false;
+
+  private async step<T>(op: () => Promise<T>): Promise<T> {
+    this.stepping = true;
+    try {
+      return await op();
+    } finally {
+      this.stepping = false;
+      if (this.outdated) this.reread();
+    }
   }
 
   private named = 0;
@@ -354,7 +368,8 @@ export class VfsNode {
   }
 
   reread(): void {
-    if (this.dirty || this.orphaned || this.pin || this.revoked) return;
+    this.outdated = this.stepping || this.dirty;
+    if (this.outdated || this.orphaned || this.pin || this.revoked) return;
     this.data = undefined;
     this.ranged = undefined;
   }
