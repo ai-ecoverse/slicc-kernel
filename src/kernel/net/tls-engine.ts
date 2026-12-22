@@ -53,6 +53,7 @@ type TlsSessionExport =
   | 'tls_server_refuse'
   | 'tls_client_alpn'
   | 'tls_keylog'
+  | 'tls_version_flags'
   | 'tls_client_cert'
   | 'tls_ciphersuite'
   | 'tls_name_mismatch'
@@ -79,6 +80,8 @@ export const TLS_SERVER_REQUIRE_CERT = 2;
 export const TLS_SERVER_SELECT = 4;
 export const TLS_HANDSHAKE_SELECT = 2;
 export const TLS_KEYLOG = 8;
+export const TLS_MAX_1_2 = 16;
+export const TLS_MIN_1_3 = 32;
 
 const SCRATCH = 64 * 1024;
 const EOF = -1;
@@ -146,6 +149,9 @@ export class TlsEngine {
   }
   get keylogs(): boolean {
     return typeof this.m._tls_keylog === 'function';
+  }
+  get versionRange(): boolean {
+    return typeof this.m._tls_version_flags === 'function';
   }
   get serverSelect(): boolean {
     return typeof this.m._tls_server_select === 'function';

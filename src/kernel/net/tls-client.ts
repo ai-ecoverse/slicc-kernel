@@ -16,6 +16,7 @@ import {
   type TlsSession,
   type TlsStore,
 } from './tls-engine.ts';
+import { noVersion } from './tls-versions.ts';
 import type { UplinkConn } from './uplink.ts';
 
 const WRITE_CHUNK = 16 * 1024;
@@ -67,6 +68,7 @@ export interface TlsClientOptions {
   clientCertificate?: boolean;
   bundled?: boolean;
   keylog?: boolean;
+  versions?: number;
 }
 
 function isIP(name: string): boolean {
@@ -78,7 +80,8 @@ export function clientFlags(o: TlsClientOptions): number {
     (o.insecure ? TLS_CLIENT_INSECURE_SKIP_VERIFY : 0) |
     (o.sni === false ? TLS_CLIENT_NO_SNI : 0) |
     (o.checkHostname === false ? TLS_CLIENT_VERIFY_CHAIN_ONLY : 0) |
-    (o.keylog ? TLS_KEYLOG : 0)
+    (o.keylog ? TLS_KEYLOG : 0) |
+    (o.versions ?? 0)
   );
 }
 
@@ -417,6 +420,17 @@ async function chosen(
   );
 }
 
+const clientLeft = () =>
+  new KernelError('ECONNRESET', 'the client closed the connection during the TLS handshake');
+
+const VERSION_ALERT = [0x15, 3, 3, 0, 2, 2, 70];
+
+export async function refuseVersions(conn: UplinkConn): Promise<never> {
+  if (!(await conn.read())) throw clientLeft();
+  await conn.write(Uint8Array.from(VERSION_ALERT)).catch(() => undefined);
+  throw noVersion();
+}
+
 async function serverHandshake(
   conn: UplinkConn,
   session: TlsSession,
@@ -441,12 +455,7 @@ async function serverHandshake(
     }
     await send(conn, session);
     if (step === 1) return;
-    if (!(await inbox.more())) {
-      throw new KernelError(
-        'ECONNRESET',
-        'the client closed the connection during the TLS handshake'
-      );
-    }
+    if (!(await inbox.more())) throw clientLeft();
   }
 }
 

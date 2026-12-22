@@ -9,6 +9,7 @@ import { endPointBinding } from './sealed-binding.ts';
 import { type SealedSession, sealedConn, substitutes } from './sealed-conn.ts';
 import { openSession, type TlsClientInfo, type TlsClientOptions, tlsClient } from './tls-client.ts';
 import { type TlsEngine, TlsError, type TlsSession, type TlsStore } from './tls-engine.ts';
+import { checkVersions, clientVersions, type TlsVersions } from './tls-versions.ts';
 import type { ResolveFamily, UplinkConn } from './uplink.ts';
 
 export interface TlsClientSupport {
@@ -16,7 +17,7 @@ export interface TlsClientSupport {
   roots: () => Promise<Uint8Array>;
 }
 
-export interface SecureRequest {
+export interface SecureRequest extends TlsVersions {
   servername?: string;
   alpn?: string[];
   ca?: true | string[];
@@ -303,6 +304,7 @@ async function prepareWith(
       'ERR_INVALID_ARG_VALUE: checkHostname: false needs rejectUnauthorized'
     );
   }
+  const versions = clientVersions(req);
   const { engine, store, own } = await setUp(support, req);
   const options: TlsClientOptions = {
     engine,
@@ -313,6 +315,7 @@ async function prepareWith(
     ...(req.sni === false ? { sni: false } : {}),
     ...(req.checkHostname === false ? { checkHostname: false } : {}),
     ...(req.keylog === true ? { keylog: true } : {}),
+    versions,
     clientCertificate: cert !== undefined,
     bundled: own === undefined,
   };
@@ -320,6 +323,7 @@ async function prepareWith(
   try {
     if (req.keylog === true && !engine.keylogs)
       throw new KernelError('ENOTSUP', 'the installed tls engine has no key log');
+    checkVersions(engine, versions);
     const controls = req.sni === false || req.checkHostname === false || cert !== undefined;
     if (controls && !engine.sessionControls) {
       throw new KernelError('ENOTSUP', 'the installed tls engine has no client certificates');

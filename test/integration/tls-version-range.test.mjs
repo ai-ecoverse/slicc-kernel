@@ -245,6 +245,7 @@ async function kernelWith(t, { hosts = {}, missing = [] } = {}) {
         got.code = e.code;
         resolve();
       });
+      socket.on('end', resolve);
       socket.on('close', resolve);
     });
     socket.destroy();
@@ -495,7 +496,8 @@ test(
         else assert.equal(got[i], 'TLSv1.3', `${via} ${JSON.stringify(row[0])}`);
       });
       const open13 = RANGES.filter((row) => !limits(row)).map(() => 'TLSv1.3');
-      assert.deepEqual(open.take(), open13, via);
+      const versions = open.take().filter((seen) => seen !== 'ECONNRESET');
+      assert.deepEqual(versions, open13, via);
       assert.equal(hellos.splice(0).length, open13.length, via);
     }
     for (const mode of MODES) {

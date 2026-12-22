@@ -10,6 +10,7 @@ import {
 import { KernelSocket, type PeerCred } from '../socket.ts';
 import type { TlsCipher } from './tls-ciphers.ts';
 import {
+  refuseVersions,
   type ServerChoice,
   type ServerOffer,
   type TlsServerInfo,
@@ -39,8 +40,9 @@ import {
   supportOf,
   wipe,
 } from './tls-uplink.ts';
+import { checkVersions, type TlsVersions, versionFlags, versionless } from './tls-versions.ts';
 
-export interface ServeRequest {
+export interface ServeRequest extends TlsVersions {
   cert?: ClientCertRequest;
   ca?: string[];
   requestCert?: boolean;
@@ -177,12 +179,14 @@ function selectFlag(req: ServeRequest): number {
 }
 
 function flagsOf(req: ServeRequest): number {
-  return certFlags(req) | selectFlag(req) | (req.keylog ? TLS_KEYLOG : 0);
+  return certFlags(req) | selectFlag(req) | (req.keylog ? TLS_KEYLOG : 0) | versionFlags(req);
 }
 
-type Needs = { select?: boolean | undefined; keylog?: boolean | undefined };
+type Needs = Pick<ServeRequest, 'select' | 'keylog' | keyof TlsVersions>;
 
-async function engineOf(proc: SecureProcess, { select, keylog }: Needs): Promise<TlsEngine> {
+async function engineOf(proc: SecureProcess, needs: Needs): Promise<TlsEngine> {
+  const { select, keylog } = needs;
+  const versions = versionFlags(needs);
   const engine = await supportOf(proc.net).engine();
   if (!engine.serverSessions)
     throw new KernelError('ENOTSUP', 'the installed tls engine has no server sessions');
@@ -190,6 +194,7 @@ async function engineOf(proc: SecureProcess, { select, keylog }: Needs): Promise
     throw new KernelError('ENOTSUP', 'the installed tls engine has no key log');
   if (select && !engine.serverSelect)
     throw new KernelError('ENOTSUP', 'the installed tls engine has no server selection');
+  checkVersions(engine, versions);
   return engine;
 }
 
@@ -393,13 +398,15 @@ export async function serveSecure(
   const run = socket
     .secureLink(
       (raw) =>
-        tlsServer(
-          raw,
-          engine.serverSession(leaf, alpn, store, flags),
-          certs,
-          flags & TLS_SERVER_SELECT ? select : undefined,
-          (flags & TLS_KEYLOG) !== 0
-        ),
+        versionless(flags)
+          ? refuseVersions(raw)
+          : tlsServer(
+              raw,
+              engine.serverSession(leaf, alpn, store, flags),
+              certs,
+              flags & TLS_SERVER_SELECT ? select : undefined,
+              (flags & TLS_KEYLOG) !== 0
+            ),
       limit.signal,
       (reason) => !shared && reason === timedOut,
       shared

@@ -25,6 +25,7 @@ import {
   upgradeSecure,
   uplinkAddress,
 } from './net/tls-uplink.ts';
+import { clientVersions } from './net/tls-versions.ts';
 import type { ResolveFamily } from './net/uplink.ts';
 import type { SealedBroker } from './sealed.ts';
 import {
@@ -73,6 +74,8 @@ type WithoutSocketRef =
       checkHostname?: false;
       clientCert?: ClientCertRequest;
       keylog?: boolean;
+      minVersion?: string;
+      maxVersion?: string;
       path?: 'kernel' | 'transport';
     }
   | {
@@ -134,6 +137,8 @@ type SocketOperation =
       checkHostname?: false;
       clientCert?: ClientCertRequest;
       keylog?: boolean;
+      minVersion?: string;
+      maxVersion?: string;
     }
   | {
       op: 'sock-tls-serve' | 'sock-tls-listen';
@@ -150,6 +155,8 @@ type SocketOperation =
       handshakeTimeout?: number;
       select?: boolean;
       keylog?: boolean;
+      minVersion?: string;
+      maxVersion?: string;
     }
   | {
       op: 'sock-tls-select';
@@ -568,6 +575,7 @@ const NOT_HTTP_PORTS = new Set([
 const HOST_NAME = /^[A-Za-z0-9.-]+$|^\[?[0-9A-Fa-f:.]+\]?$/;
 function sessionControls(req: Extract<SocketSyscall, { op: 'sock-tls' }>): boolean {
   return (
+    clientVersions(req) !== 0 ||
     req.sni === false ||
     req.checkHostname === false ||
     req.clientCert !== undefined ||
@@ -575,12 +583,12 @@ function sessionControls(req: Extract<SocketSyscall, { op: 'sock-tls' }>): boole
   );
 }
 
-function wantsKernel(req: Extract<SocketSyscall, { op: 'sock-tls' }>): boolean {
+function wantsKernel(req: Extract<SocketSyscall, { op: 'sock-tls' }>, controls: boolean): boolean {
   if (req.path === 'kernel') return true;
   if (req.path === 'transport') return false;
   return (
     Array.isArray(req.ca) ||
-    sessionControls(req) ||
+    controls ||
     (req.alpn !== undefined && req.alpn.length > 0 && !req.alpn.includes('http/1.1')) ||
     NOT_HTTP_PORTS.has(req.port)
   );
@@ -592,9 +600,10 @@ async function secureConnect(
 ): Promise<unknown> {
   if (!Number.isInteger(req.port) || req.port < 1 || req.port > 65535)
     throw new KernelError('EINVAL');
-  const kernelPath = wantsKernel(req) && (await uplinked(proc, req.host));
+  const controls = sessionControls(req);
+  const kernelPath = wantsKernel(req, controls) && (await uplinked(proc, req.host));
   if (!kernelPath) {
-    if (req.path === 'kernel' || Array.isArray(req.ca) || sessionControls(req)) {
+    if (req.path === 'kernel' || Array.isArray(req.ca) || controls) {
       delete req.clientCert;
       throw new KernelError('ENOTSUP');
     }

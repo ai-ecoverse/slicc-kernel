@@ -38,6 +38,8 @@ export interface JsTlsCipher {
   readonly version: 'TLSv1.0' | 'TLSv1.2' | 'TLSv1.3';
 }
 
+export type JsTlsVersion = 'TLSv1' | 'TLSv1.1' | 'TLSv1.2' | 'TLSv1.3';
+
 export interface JsTlsOptions {
   servername?: string;
   alpn?: string[];
@@ -54,6 +56,8 @@ export interface JsTlsOptions {
   requestCert?: boolean;
   handshakeTimeout?: number;
   keylog?: boolean;
+  minVersion?: JsTlsVersion;
+  maxVersion?: JsTlsVersion;
   select?: JsTlsSelect;
 }
 
@@ -201,6 +205,13 @@ function keyText(key: unknown, what: string): string {
   throw new JsCallError('EINVAL', what, 'ERR_INVALID_ARG_TYPE: key must be a string or bytes');
 }
 
+function versionsOf({ minVersion, maxVersion }: JsTlsOptions) {
+  return {
+    ...(minVersion != null ? { minVersion: String(minVersion) } : {}),
+    ...(maxVersion != null ? { maxVersion: String(maxVersion) } : {}),
+  };
+}
+
 function serveRequest(tls: JsTlsOptions) {
   const own = clientCert(tls, 'listen').clientCert;
   if (tls.select !== undefined && typeof tls.select !== 'function')
@@ -216,6 +227,7 @@ function serveRequest(tls: JsTlsOptions) {
     ...(tls.alpn ? { alpn: [...tls.alpn] } : {}),
     ...(tls.handshakeTimeout !== undefined ? { handshakeTimeout: tls.handshakeTimeout } : {}),
     ...(tls.keylog === true ? { keylog: true } : {}),
+    ...versionsOf(tls),
   };
 }
 
@@ -268,6 +280,7 @@ function tlsRequest(tls: JsTlsOptions) {
     ...(tls.sni === false ? { sni: false as const } : {}),
     ...(tls.checkHostname === false ? { checkHostname: false as const } : {}),
     ...(tls.keylog === true ? { keylog: true } : {}),
+    ...versionsOf(tls),
     ...clientCert(tls),
   };
 }
@@ -320,14 +333,17 @@ function withAlert(err: JsCallError): JsCallError {
   return alert === undefined ? err : Object.assign(err, { alert: Number(alert) });
 }
 
+function secureError(err: unknown, what: string): unknown {
+  const e = err as JsCallError;
+  const code = e.code === 'EPROTO' && e.detail ? TLS_CODE.exec(e.detail)?.[1] : undefined;
+  return code ? withAlert(new JsCallError(code, what, e.detail)) : err;
+}
+
 async function secureCall<T>(call: () => Promise<T>, what = 'connect'): Promise<T> {
   try {
     return await call();
   } catch (err) {
-    const e = err as JsCallError;
-    const code = e.code === 'EPROTO' && e.detail ? TLS_CODE.exec(e.detail)?.[1] : undefined;
-    if (code) throw withAlert(new JsCallError(code, what, e.detail));
-    throw err;
+    throw secureError(err, what);
   }
 }
 
@@ -974,7 +990,7 @@ export function netOps(
       return listener(ref, at, tls && mode, options.tls?.select);
     } catch (err) {
       lane.raw({ op: 'fd-close', ...ref });
-      throw err;
+      throw secureError(err, 'listen');
     }
   };
 
