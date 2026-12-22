@@ -320,6 +320,21 @@ function blockingPoll(ctx: EmContext, ptr: number, n: number, timeoutMs: number)
   return count;
 }
 
+function pipe(ctx: EmContext, ptr: number, flags: number): number {
+  if (flags & ~(O_CLOEXEC | O_NONBLOCK)) return -EM.INVAL;
+  if (ptr === 0) return -EM.FAULT;
+  const { fds } = ctx.host;
+  const ends = fds.pipe();
+  for (const fd of ends) {
+    if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
+    if (flags & O_NONBLOCK) fds.setFlags(fd, true, false);
+  }
+  const v = ctx.mem.view();
+  v.setInt32(ptr, ends[0], true);
+  v.setInt32(ptr + 4, ends[1], true);
+  return 0;
+}
+
 export function fdImports(ctx: EmContext): WebAssembly.ModuleImports {
   const { fds } = ctx.host;
   return {
@@ -344,13 +359,8 @@ export function fdImports(ctx: EmContext): WebAssembly.ModuleImports {
     __syscall_ioctl: negated((fd: number, op: number, varargs: number) =>
       ioctl(ctx, fd, op, varargs)
     ),
-    __syscall_pipe: negated((ptr: number) => {
-      if (ptr === 0) return -EM.FAULT;
-      const [r, w] = fds.pipe();
-      const v = ctx.mem.view();
-      v.setInt32(ptr, r, true);
-      v.setInt32(ptr + 4, w, true);
-    }),
+    __syscall_pipe: negated((ptr: number) => pipe(ctx, ptr, 0)),
+    __syscall_pipe2: negated((ptr: number, flags: number) => pipe(ctx, ptr, flags)),
     __syscall_flock: negated((fd: number, op: number) => {
       const flock = ctx.host.sliccImports().flock as (fd: number, op: number) => number;
       const r = flock(fd, op);
