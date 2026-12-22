@@ -92,7 +92,7 @@ A `Terminal` has `pid`, `write(data)`, `resize(cols, rows)`, `signal(name)`, `cl
 
 ### Other tabs and workers
 
-`kernel.connect({ user, tag }?)` makes a `MessagePort` for another client of the same kernel. Hand it to a worker, or through a `SharedWorker` to another tab. `attachKernel(port)` turns it into a client:
+`kernel.connect({ user, tag, sudo, spawn, readonly }?)` makes a `MessagePort` for another client of the same kernel. Hand it to a worker, or through a `SharedWorker` to another tab. `attachKernel(port)` turns it into a client:
 
 ```js
 import { attachKernel } from '@ai-ecoverse/slicc-kernel';
@@ -103,6 +103,18 @@ await client.fs.writeFile('/tmp/note.txt', 'hello');
 ```
 
 All clients share one process table, so a terminal on the page can `ps` and `kill` what a worker started. A client has `spawn`, `run`, `openTerminal`, `ps`, `kill`, `fs` (with `watch`), `fetch`, `trace`, mounts and `close`. A port made with `user` is bound to that user; without it, the client is root.
+
+Three more options keep rights from a connection. They hold for every process it starts, also after it closes, and other connections of the same user keep theirs:
+
+| option | |
+| --- | --- |
+| `sudo: false` | `sudo` is refused, whatever the policy says and without asking `approve`, and so is installing a crontab |
+| `spawn: false` | the client can't start programs (`run`, `spawn`, `openTerminal`, `sudoRun`); files still work |
+| `readonly: true` | the client can only read and watch files. `readFile` takes regular files on the root and on `tmpfs`; on any other mount it fails with `ENOTSUP`, while `stat`, `lstat` and `realpath` work there too. A link on the root into such a mount changes nothing: `readFile` still fails with `ENOTSUP`. In a directory the user can't search, all four fail with `EACCES`, which comes before `ENOTSUP` |
+
+A kernel says which of them it enforces: `kernel.supports('connect-sudo-false')`, `'connect-spawn-false'` and `'connect-readonly'`. With an option its worker doesn't enforce, `connect` fails with `ENOSYS`. A kernel from before these options has no `supports` and ignores them, so check first if you rely on one.
+
+They aren't a boundary between a user's own programs. The connection still acts as its user, so unless it's read-only it can change that user's files, such as `~/.bashrc`, and with `sudo: false` its programs can drive the user's other running programs, such as a `screen` session. A root connection can change the `sudo` policy itself. For a real boundary, use a separate user without `sudo` rights.
 
 ### Headless in Node, for tests
 
@@ -252,6 +264,8 @@ project        /mnt/project  hostfs  ro           0 0
 
 Renaming a mount point, or a directory that contains one, fails with `EBUSY`: unmount, rename, then mount again.
 
+`fallocate` on a mounted folder fails with `ENOTSUP`, unless the file is already long enough. Only `tmpfs`, and package drivers that declare the `growth` capability, can grow a file safely while others write to it.
+
 On a `hostfs` folder owned by another user, as seven mounts a linked folder for the cone, root can make directories and files below the top level only when the host binds each create to the directory it checked (`checkedMkdir` and `checkedCreate` in its grant). A host without them keeps the stricter rule: every directory above the new entry must be root's or the caller's.
 
 ## Users and permissions
@@ -263,7 +277,7 @@ await kernel.users.add({ name: 'cone', groups: ['sudo'] });
 await kernel.run(['bash', '-lc', 'id; touch ~/x'], { user: 'cone' });
 ```
 
-A new user gets the next free uid from 1000 up, a private group and a home under `/home`. A process that isn't root sees only its own user's processes in `ps` and `/proc`. `'report'` checks without refusing (every failure goes to `onDenial`), and `'off'` has no owners at all.
+A new user gets the next free uid from 1000 up, a private group and a home under `/home`. Its pnpm settings, `~/.config/pnpm/config.yaml`, skip releases less than a day old, except those of `@ai-ecoverse` packages. A config file that already exists is left as it is. A process that isn't root sees only its own user's processes in `ps` and `/proc`. `'report'` checks without refusing (every failure goes to `onDenial`), and `'off'` has no owners at all.
 
 **Sudo** is the kernel's own command. The policy is `/etc/sudoers` and `/etc/sudoers.d/`, in the kernel's own form or the common sudoers(5) subset, and by default lets members of `sudo` ask for any command. A request that needs approval goes to the page's `approve` hook, which answers `'once'`, `'always'` or `'deny'`. With no hook, it's denied. `visudo -c` checks a policy file before you install it. `sudo` elevates only under `'enforce'`.
 

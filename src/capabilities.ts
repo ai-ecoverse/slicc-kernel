@@ -1,0 +1,54 @@
+import { fsError } from './fs/types.ts';
+
+const CONNECT = {
+  sudo: 'connect-sudo-false',
+  spawn: 'connect-spawn-false',
+  readonly: 'connect-readonly',
+} as const;
+
+export const KERNEL_CAPABILITIES: readonly string[] = Object.freeze(Object.values(CONNECT));
+
+export const PORT_CAPABILITIES: readonly string[] = Object.freeze([]);
+
+export type Supports = (name: string) => boolean;
+
+export const kernelSupports: Supports = (name) => KERNEL_CAPABILITIES.includes(name);
+
+export function capabilitiesOf(answer: unknown): ReadonlySet<string> {
+  const valid = Array.isArray(answer) && answer.every((name) => typeof name === 'string');
+  return new Set(valid ? (answer as string[]) : []);
+}
+
+export interface Restrictions {
+  sudo?: unknown;
+  spawn?: unknown;
+  readonly?: unknown;
+  network?: unknown;
+}
+
+function requiredBy({ sudo, spawn, readonly, network }: Restrictions): string[] {
+  return [
+    ...(sudo === false ? [CONNECT.sudo] : []),
+    ...(sudo === 'ask' ? ['connect-sudo-ask'] : []),
+    ...(spawn === false ? [CONNECT.spawn] : []),
+    ...(readonly === true ? [CONNECT.readonly] : []),
+    ...(network === false ? ['connect-network-false'] : []),
+  ];
+}
+
+export function supported(restrictions: Restrictions, supports: Supports): string[] {
+  const required = requiredBy(restrictions);
+  const unsupported = required.filter((name) => !supports(name));
+  if (unsupported.length === 0) return required;
+  const error = fsError('ENOSYS', `connect: this kernel has no ${unsupported.join(', ')}`);
+  throw Object.assign(error, { unsupported });
+}
+
+export function received(restrictions: Restrictions, require: unknown): void {
+  const required = supported(restrictions, kernelSupports);
+  if (require === undefined) return;
+  const asked = capabilitiesOf(require);
+  const same = asked.size === required.length && required.every((name) => asked.has(name));
+  if (!same || !Array.isArray(require) || require.length !== required.length)
+    throw fsError('ENOSYS', 'connect: the required restrictions and the options differ');
+}

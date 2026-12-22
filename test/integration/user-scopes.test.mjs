@@ -53,3 +53,28 @@ test("a user's own commands run again once the account tables read back after a 
   const direct = await kernel.run(['owntool'], { cwd: '/home/cone', user: 'cone' });
   assert.equal(direct.stdout, 'own ran\n', direct.stderr);
 });
+
+test('a new user gets a pnpm config that waits a day except for @ai-ecoverse packages, and an existing config stays as it is', async (t) => {
+  const kernel = await createNodeKernel({ users: 'enforce' });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils', 'wasi-pnpm']) await install(kernel, name);
+  const config = '/home/cone/.config/pnpm/config.yaml';
+  const text = async () => Buffer.from(await kernel.readFile(config)).toString('utf8');
+  const fresh = "minimumReleaseAge: 1440\nminimumReleaseAgeExclude:\n  - '@ai-ecoverse/*'\n";
+  await kernel.users.add({ name: 'cone' });
+  assert.equal(await text(), fresh);
+  const list = await kernel.run(['pnpm', 'config', 'list'], { cwd: '/home/cone', user: 'cone' });
+  assert.equal(list.status, 0, list.stderr);
+  const { minimumReleaseAge, minimumReleaseAgeExclude } = JSON.parse(list.stdout);
+  assert.deepEqual(
+    { minimumReleaseAge, minimumReleaseAgeExclude },
+    { minimumReleaseAge: 1440, minimumReleaseAgeExclude: ['@ai-ecoverse/*'] }
+  );
+  await kernel.users.add({ name: 'cone' });
+  assert.equal(await text(), fresh);
+  for (const kept of ['minimumReleaseAge: 1440\n', '# mine\r\nminimumReleaseAge: 60']) {
+    await kernel.writeFile(config, kept);
+    await kernel.users.add({ name: 'cone' });
+    assert.equal(await text(), kept);
+  }
+});

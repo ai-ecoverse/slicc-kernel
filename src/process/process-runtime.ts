@@ -56,6 +56,7 @@ import {
   goneCwdGetcwd,
   type KernelImports,
   kernelAccess,
+  kernelAllocate,
   kernelLink,
   kernelPrlimit,
   kernelTruncate,
@@ -286,8 +287,9 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
     fdStat(fd) {
       return heldAttrs(json(call({ op: 'fd-vfs-stat', fd, full: true }, `fd-vfs-stat ${fd}`)));
     },
-    fdResize(fd, size) {
-      call({ op: 'fd-resize', fd, size, posix: true }, `fd-resize ${fd}`);
+    fdResize(fd, size, grow) {
+      const req = { op: 'fd-resize' as const, fd, size, posix: true as const };
+      call(grow ? { ...req, grow } : req, `fd-resize ${fd}`);
     },
     fdChmod(fd, mode, viaAlias) {
       call({ op: 'fd-chmod', fd, mode, ...(viaAlias && { viaAlias }) }, `fd-chmod ${fd}`);
@@ -581,6 +583,7 @@ const GLUE_TRAILER = [
   "  faccessat: typeof ___syscall_faccessat === 'function' ? ___syscall_faccessat : undefined,",
   "  linkat: typeof ___syscall_linkat === 'function' ? ___syscall_linkat : undefined,",
   "  truncate64: typeof ___syscall_truncate64 === 'function' ? ___syscall_truncate64 : undefined,",
+  "  fallocate: typeof ___syscall_fallocate === 'function' ? ___syscall_fallocate : undefined,",
   "  symlinkat: typeof ___syscall_symlinkat === 'function' ? ___syscall_symlinkat : undefined,",
   "  uname: typeof ___syscall_uname === 'function' ? ___syscall_uname : undefined,",
   "  utimensat: typeof ___syscall_utimensat === 'function' ? ___syscall_utimensat : undefined,",
@@ -788,6 +791,7 @@ function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: Wrap
   removedCwdStat(imports, module, deps);
   kernelLink(imports, fsOf, memory, kernelGlue, deps.stack);
   kernelTruncate(imports, fsOf, memory, kernelGlue);
+  kernelAllocate(imports, fsOf, sys, kernelGlue);
   devCreations(imports, fsOf, memory, kernelGlue, deps.stack);
   kernelUname(imports, initHostname(init), memory, kernelGlue);
   wrapImport(

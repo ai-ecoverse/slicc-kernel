@@ -7,6 +7,7 @@ const chrome = await launch();
 after(() => chrome.close());
 
 const SIZE = 8 * 1024 * 1024;
+
 const ROUNDS = 12;
 const FILES = 60;
 
