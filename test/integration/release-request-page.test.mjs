@@ -312,3 +312,91 @@ test('requestRelease from a page while no kernel tab is open on the root: a kern
     }
   );
 });
+
+for (const holdFiles of [false, true])
+  test(`requestRelease given the root a kernel was created with, a directory under the page's OPFS, asks that kernel's tabs${holdFiles ? ', and with holdFiles in both tabs ends the hold that refuses the page a direct write,' : ''} so its program's descriptor answers ESTALE after instead of writing into the page's new file`, {
+    timeout: 300_000,
+  }, async (t) => {
+    const dir = holdFiles ? 'rr-sub-held' : 'rr-sub';
+    const { page } = await booted(chrome, t, holdFiles ? { holdFiles: true } : {});
+    const tab = await page.tab();
+    await tab.goto('/');
+    await tab.until(() => typeof window.secondKernel === 'function');
+    const lines = HOLDER.split('\n');
+    const source = lines.slice(
+      lines.findIndex((l) => l.startsWith('cat >')) + 1,
+      lines.indexOf('EOF')
+    );
+    await tab.evaluate(
+      async ([main, name, hold]) => {
+        const top = await navigator.storage.getDirectory();
+        const sub = await top.getDirectoryHandle(name, { create: true });
+        const put = async (path, text) => {
+          const parts = path.split('/');
+          const name = parts.pop();
+          let at = sub;
+          for (const part of parts) at = await at.getDirectoryHandle(part, { create: true });
+          const w = await (await at.getFileHandle(name, { create: true })).createWritable();
+          await w.write(text);
+          await w.close();
+        };
+        await put(
+          'node_modules/holder/package.json',
+          JSON.stringify({
+            name: 'holder',
+            slicc: { commands: { holder: { abi: 'js', module: 'main.mjs' } } },
+          })
+        );
+        await put('node_modules/holder/main.mjs', main);
+        await put('rr/k', 'ORIGINAL');
+        await window.secondKernel({ root: sub, ...(hold ? { holdFiles: true } : {}) }, 'kernel');
+      },
+      [source.join('\n'), dir, holdFiles]
+    );
+    await tab.evaluate(() => {
+      window.holding = window.kernel.run(['holder', '/rr/k', '/rr', 'rw'], { cwd: '/' });
+    });
+    await until(page, `/${dir}/rr/opened`);
+    const direct = await page.evaluate(async (name) => {
+      const top = await navigator.storage.getDirectory();
+      const sub = await top.getDirectoryHandle(name);
+      const file = await (await sub.getDirectoryHandle('rr')).getFileHandle('k');
+      try {
+        await (await file.createWritable()).abort();
+        return null;
+      } catch (err) {
+        return err.name;
+      }
+    }, dir);
+    const answer = await page.evaluate(async (name) => {
+      const { requestRelease } = await import('/dist/index.js');
+      const top = await navigator.storage.getDirectory();
+      const sub = await top.getDirectoryHandle(name);
+      return requestRelease('/rr/k', { reason: 'replace', root: sub }, async () => {
+        const file = await (await sub.getDirectoryHandle('rr')).getFileHandle('k');
+        const w = await file.createWritable();
+        await w.write('RESTORED');
+        await w.close();
+      }).then(
+        () => 'released',
+        (err) => err.name
+      );
+    }, dir);
+    await page.evaluate((name) => window.opfs.write(`${name}/rr/made`, ''), dir);
+    const held = await tab.evaluate(() => window.holding);
+    assert.equal(held.status, 0, held.stderr);
+    assert.deepEqual(
+      {
+        direct,
+        answer,
+        old: await stored(page, `/${dir}/rr/closed`),
+        at: await stored(page, `/${dir}/rr/k`),
+      },
+      {
+        direct: holdFiles ? 'NoModificationAllowedError' : null,
+        answer: 'released',
+        old: 'write=ESTALE close=ok',
+        at: 'RESTORED',
+      }
+    );
+  });
