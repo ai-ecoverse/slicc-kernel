@@ -25,6 +25,7 @@ import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import { storedSize } from '../fs/limits.ts';
 import { chownAs } from '../fs/owners.ts';
 import {
+  type CheckedParent,
   type CreateTarget,
   type FsStat,
   fileRef,
@@ -1967,6 +1968,17 @@ export class WasmProcess {
     asked: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     cancelled: AbortSignal
   ) {
+    for (let i = 0; i < DIRECTORY_RETRIES; i++) {
+      const opened = await this.openChecked(asked, cancelled);
+      if (opened !== undefined) return opened;
+    }
+    throw new KernelError('EAGAIN');
+  }
+
+  private async openChecked(
+    asked: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    cancelled: AbortSignal
+  ) {
     const req = pathOpen(asked);
     if (req.handle !== undefined)
       req.path = this.heldTarget(req.handle, openWants(req.flags, req.truncate));
@@ -1977,6 +1989,7 @@ export class WasmProcess {
     const guard = operationGuard(req.handle === undefined ? this.guarded() : undefined);
     const alias = await this.openAlias(req, guard);
     if (alias !== undefined) return alias;
+    const there = await this.presentFor(req);
     await this.protectOpen(req);
     const checked = await this.mayOpen(req, guard);
     if (req.fifo && !req.exclusive && !(req.flags & O_PATH)) {
@@ -1998,27 +2011,12 @@ export class WasmProcess {
       }
       await this.refuseWrites(req, path);
       const open = { ...req, path };
-      const plain = this.plainMode(req.mode);
-      if (req.exclusive) {
-        await nodes.createExclusive(path, this.newOwner(req.mode), checked?.createIn);
-        if (plain !== undefined) await fs.chmod?.(path, plain);
-        const bound = await this.openedRef(req, fs, path);
-        this.fds.installAt(
-          fd,
-          this.openVfsFile({ ...open, create: false, truncate: false }, undefined, fs, bound)
-        );
-      } else if (req.create) {
-        await nodes.onEntry(path, async () => {
-          const marks = this.options.owners || plain !== undefined;
-          const fresh = marks && !(await present(fs, path, true));
-          const bound = await this.openedRef(req, fs, path);
-          this.fds.installAt(fd, this.openVfsFile(open, await nodes.identify(path), fs, bound));
-          await this.fds.get(fd).file.stat?.();
-          if (fresh && plain !== undefined) await fs.chmod?.(path, plain);
-          else if (fresh) {
-            await fs.chown?.(path, { ...this.newOwner(req.mode), kind: 'new' });
-          }
-        });
+      if (req.exclusive) await this.openExclusive(open, fd, fs, checked?.createIn);
+      else if (req.create) {
+        if (!(await nodes.onEntry(path, () => this.openOrCreate(open, fd, fs, there)))) {
+          await Promise.resolve(this.fds.close(fd));
+          return undefined;
+        }
       } else {
         await this.openExisting(req, marked, fd, open, fs, { at: path, gen });
         if (req.truncate) await this.fds.get(fd).file.stat?.();
@@ -2031,6 +2029,49 @@ export class WasmProcess {
       throw err;
     }
     return fd;
+  }
+
+  private async presentFor(
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>
+  ): Promise<boolean | undefined> {
+    if (!req.create || req.exclusive) return undefined;
+    return present(this.options.fs, req.path, true).catch(() => undefined);
+  }
+
+  private async openExclusive(
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    fd: number,
+    fs: KernelFs | VfsFileFs,
+    into: CheckedParent | undefined
+  ): Promise<void> {
+    const { path } = req;
+    const plain = this.plainMode(req.mode);
+    await this.nodes.createExclusive(path, this.newOwner(req.mode), into);
+    if (plain !== undefined) await fs.chmod?.(path, plain);
+    const bound = await this.openedRef(req, fs, path);
+    this.fds.installAt(fd, this.openVfsFile({ ...req, truncate: false }, undefined, fs, bound));
+  }
+
+  private async openOrCreate(
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    fd: number,
+    fs: KernelFs | VfsFileFs,
+    checked: boolean | undefined
+  ): Promise<boolean> {
+    const { nodes } = this;
+    const { path } = req;
+    const there = await present(fs, path, true);
+    if (checked !== undefined && there !== checked) return false;
+    if (!there && !(await nodes.createNew(path, this.creatorOf(req.mode)))) return false;
+    const bound = await this.openedRef(req, fs, path);
+    this.fds.installAt(fd, this.openVfsFile(req, await nodes.identify(path), fs, bound));
+    try {
+      await this.fds.get(fd).file.stat?.();
+    } catch (err) {
+      if (await present(fs, path, true).catch(() => true)) throw err;
+      return false;
+    }
+    return true;
   }
 
   private async spawnOpen(
@@ -2353,6 +2394,11 @@ export class WasmProcess {
     return { uid: this.cred.euid, gid: this.cred.egid, mode: mode & 0o7777 & ~this.umask };
   }
 
+  private creatorOf(mode: number | undefined): NewOwner {
+    const wanted = mode === undefined ? {} : { mode: mode & 0o7777 & ~this.umask };
+    return { uid: 0, gid: 0, ...wanted, ...this.newOwner(mode), plainCreate: true };
+  }
+
   private async openProc(
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     path: string
@@ -2407,7 +2453,6 @@ export class WasmProcess {
         ...(req.contents !== undefined ? { contents: req.contents } : {}),
         ...(req.orphan ? { orphan: req.orphan } : {}),
         ...(req.truncate ? { truncate: true } : {}),
-        ...(req.create ? { create: true } : {}),
         ...(req.pin ? { pin: req.pin } : {}),
         ...(id !== undefined && !req.orphan ? { id } : {}),
         ...(!req.orphan && this.mountedIdentity(req.handle)),
