@@ -21,7 +21,10 @@ async function prepare(options = {}) {
     capabilities: {},
     token: 'mock',
     maxIo: 1024,
-    call: async (op) => answers[op] ?? {},
+    call: async (op) => {
+      if (answers[op]) return answers[op];
+      throw Object.assign(new Error(op), { code: 'EINVAL' });
+    },
     read: async () => new Uint8Array(),
     write: async () => {},
     watch: (signal, _, opened) =>

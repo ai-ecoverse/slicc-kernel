@@ -33,7 +33,10 @@ async function install(kernel, base, at) {
 }
 
 async function until(check) {
-  while (!(await check())) await new Promise((resolve) => setTimeout(resolve, 20));
+  for (let i = 0; !(await check()); i++) {
+    assert.ok(i < 750, `still not: ${check}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }
 
 function page(t) {
