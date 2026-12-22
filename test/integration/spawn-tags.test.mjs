@@ -232,3 +232,75 @@ test('a tag added to a spawn of an untagged connection never makes a writer, whi
   });
   assert.equal(forged.stdout, '1\n', forged.stderr);
 });
+
+const LEAVERS = [
+  ['a JS program', ['leaver'], {}],
+  [
+    'a WASIX program',
+    [
+      'python3',
+      '-c',
+      "import os; os.posix_spawn('/tmp/late.sh', ['/tmp/late.sh'], dict(os.environ))",
+    ],
+    {},
+  ],
+  [
+    'a WASIX program in the async host',
+    [
+      'python3',
+      '-c',
+      "import os; os.posix_spawn('/tmp/late.sh', ['/tmp/late.sh'], dict(os.environ))",
+    ],
+    { blocking: 'async', emscripten: 'kernel' },
+  ],
+];
+
+for (const [name, argv, options] of LEAVERS) {
+  test(`process tags are preserved during an asynchronous start: ${name}`, {
+    timeout: 90_000,
+    skip: options.blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const { kernel, client } = await booted(t, options);
+    if (argv[0] === 'python3') await install(kernel, 'wasix-python');
+    await kernel.writeFile(
+      '/node_modules/leaver/package.json',
+      JSON.stringify({ slicc: { commands: { leaver: { abi: 'js', module: 'main.mjs' } } } })
+    );
+    await kernel.writeFile(
+      '/node_modules/leaver/main.mjs',
+      "export default async (ctx) => { await ctx.spawn({ argv: ['/tmp/late.sh'] }); }"
+    );
+    await kernel.writeFile(
+      '/tmp/late.sh',
+      `#!/usr/bin/env bash\n${TAGS}\necho "$(T $$) ppid $PPID $(bash -c "$(declare -f T); T \\$\\$") end" > /tmp/late\n`,
+      { mode: 0o755 }
+    );
+    const script = await (await kernel.root.getDirectoryHandle('tmp')).getFileHandle('late.sh');
+    const proto = Object.getPrototypeOf(script);
+    const { getFile } = proto;
+    const planning = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    t.mock.method(proto, 'getFile', async function (...args) {
+      if (this.name === 'late.sh') {
+        planning.resolve();
+        await resume.promise;
+      }
+      return getFile.apply(this, args);
+    });
+    const parent = await client.spawn(argv, { cwd: '/tmp', tag: 'guest' });
+    await planning.promise;
+    await parent.signal('SIGKILL');
+    assert.deepEqual(await parent.ended, { status: 137, signal: 'SIGKILL' });
+    assert.deepEqual(await client.ps(), []);
+    resume.resolve();
+    let late = '';
+    for (let i = 0; i < 600 && !late.includes('end'); i++) {
+      await delay(50);
+      late = await kernel.readFile('/tmp/late').then(
+        (bytes) => new TextDecoder().decode(bytes),
+        () => ''
+      );
+    }
+    assert.equal(late, 'agent,guest ppid 1 agent,guest end\n');
+  });
+}

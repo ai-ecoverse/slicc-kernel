@@ -559,6 +559,7 @@ interface Redeemer {
   ppid: number;
   cred: Readonly<Cred>;
   scope: string;
+  tags: readonly string[] | undefined;
   booked: Booked | null | undefined;
 }
 
@@ -728,6 +729,13 @@ interface StartRequest {
   exactCwd?: true;
   rootId?: string | undefined;
   cwdSlot?: number | undefined;
+}
+
+type ProcessTags = Readonly<Pick<StartRequest, 'tags' | 'tagBase'>>;
+
+function tagsAtStart({ tags, tagBase }: StartRequest): ProcessTags {
+  if (!tags?.length) return Object.freeze({ tags: undefined, tagBase: undefined });
+  return Object.freeze({ tags: Object.freeze([...tags]), tagBase: tagBase ?? tags.length });
 }
 
 function processAttributes(req: StartRequest) {
@@ -2665,7 +2673,7 @@ export class Launcher {
 
   private async redeem(
     req: ChildSpawnRequest,
-    { ppid, cred, scope, booked, resolved, reserve }: Redeemer,
+    { ppid, cred, scope, tags, booked, resolved, reserve }: Redeemer,
     planned: Planned
   ): Promise<Redeemed & { pid: number; cwd: string }> {
     const { [TICKET_ENV]: ticket = '', ...env } = req.env;
@@ -2681,7 +2689,7 @@ export class Launcher {
     const { requested: path, requestedCwd: cwd } = booked;
     const pid = reserve();
     const ids = { pid: req.exec ? caller : pid, ppid: caller };
-    const stamp = await this.sealed.stamp(ids, cred, this.tagsOf(ppid));
+    const stamp = await this.sealed.stamp(ids, cred, tags);
     const interpreters = await this.interpreterChain(planned, booked.cwd, scope);
     const trust = async (plan: Planned) =>
       this.usersMode === 'enforce' &&
@@ -3584,7 +3592,7 @@ export class Launcher {
     if (req.tags?.length) this.tags.set(pid, req.tags);
     const session = req.session ?? this.sessions.get(req.ppid ?? -1);
     if (session) this.sessions.set(pid, session);
-    if (req.tags?.length) this.tagBases.set(pid, req.tagBase ?? req.tags.length);
+    if (req.tagBase !== undefined) this.tagBases.set(pid, req.tagBase);
     if (req.links !== undefined) {
       this.links.set(pid, req.links);
       const inherited = this.sudoTrees.get(req.ppid ?? -1);
@@ -3677,7 +3685,12 @@ export class Launcher {
     this.processRoots.delete(pid);
   }
 
-  private start(req: StartRequest): WasmProcessHandle {
+  private start(given: StartRequest): WasmProcessHandle {
+    const tagged = tagsAtStart(given);
+    return this.startImage({ ...given, ...tagged }, tagged);
+  }
+
+  private startImage(req: StartRequest, tagged: ProcessTags): WasmProcessHandle {
     this.mayStart(req);
     this.sampling();
     const pid = req.pid ?? this.reservePid();
@@ -3741,7 +3754,7 @@ export class Launcher {
         this.memories.learn();
         return req.quietOom === true;
       },
-      spawner: this.spawner(pid, req.report),
+      spawner: this.spawner(pid, req.report, tagged),
       forker: this.forker(pid, req),
       kill: (target, sig, info) => this.kill(target, sig, this.credOf(pid), pid, info),
       prlimitTarget: (target) => this.prlimitTarget(pid, target),
@@ -4166,7 +4179,11 @@ export class Launcher {
     return this.cwds.binding(cwd.slot);
   }
 
-  private spawner(ppid: number, report: (message: string) => void): ChildSpawner {
+  private spawner(
+    ppid: number,
+    report: (message: string) => void,
+    tagged: ProcessTags
+  ): ChildSpawner {
     const spawn = async (
       cwd: { slot: number | undefined; exec?: number },
       ...[req, fds, grant, prepared]: Parameters<ChildSpawner>
@@ -4199,7 +4216,7 @@ export class Launcher {
       const pin = await this.unchanged(planned, file, req.cwd, grant);
       const { recheck, ...redeemed } = await this.redeemed(
         req,
-        { ppid, cred, scope, booked, resolved: file, reserve },
+        { ppid, cred, scope, tags: tagged.tags, booked, resolved: file, reserve },
         planned,
         fds
       );
@@ -4224,8 +4241,7 @@ export class Launcher {
           umask: this.umaskOf(ppid),
           limits,
           cred,
-          tags: this.tagsOf(ppid),
-          tagBase: this.tagBases.get(ppid),
+          ...tagged,
           links: grant ? grant.cred.euid : this.links.get(ppid),
           ...group,
           terminalClaim: req.terminalClaim,
@@ -4545,8 +4561,6 @@ export class Launcher {
           limits,
           cred,
           dumpable,
-          tags: this.tagsOf(ppid),
-          tagBase: this.tagBases.get(ppid),
           links: this.links.get(ppid),
         });
       };
