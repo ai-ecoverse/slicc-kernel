@@ -6,6 +6,7 @@ import {
   type KernelFs,
   type PwriteOptions,
   rangedOps,
+  type TruncateOptions,
 } from './types.ts';
 
 export const HOSTNAME_PATH = '/etc/hostname';
@@ -154,10 +155,10 @@ export function withEtcFiles(fs: KernelFs, files: ReadonlyMap<string, () => stri
             if (files.has(path) && !options?.bound) await materialize(path);
             return ranged.pwrite(path, offset, bytes, transfer, options);
           },
-          truncate: async (path: string, size: number, options?: BoundOptions) => {
+          truncate: async (path: string, size: number, options?: TruncateOptions) => {
             if (options?.bound) return ranged.truncate(path, size, options);
             if (files.has(path)) await materialize(path);
-            return ranged.truncate(path, size);
+            return ranged.truncate(path, size, options);
           },
         }
       : {}),

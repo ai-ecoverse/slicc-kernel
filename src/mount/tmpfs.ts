@@ -256,7 +256,7 @@ export function tmpfs(): FilesystemHandlers {
       if (change.size !== undefined) {
         if (node.kind !== 'file')
           throw fsError(node.kind === 'directory' ? 'EISDIR' : 'EINVAL', path);
-        node.data.truncate(change.size);
+        if (!change.grow || change.size > node.data.size) node.data.truncate(change.size);
         node.mtime = Date.now();
       }
       if (change.mtime !== undefined) node.mtime = change.mtime;

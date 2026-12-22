@@ -4889,6 +4889,7 @@ export class Launcher {
           owners: true,
           linkTimes: true,
           ranges: true,
+          growth: true,
           attrTtl: 0,
         },
         { owned: true }
