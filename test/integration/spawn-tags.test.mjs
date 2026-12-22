@@ -233,74 +233,119 @@ test('a tag added to a spawn of an untagged connection never makes a writer, whi
   assert.equal(forged.stdout, '1\n', forged.stderr);
 });
 
-const LEAVERS = [
-  ['a JS program', ['leaver'], {}],
-  [
-    'a WASIX program',
-    [
-      'python3',
-      '-c',
-      "import os; os.posix_spawn('/tmp/late.sh', ['/tmp/late.sh'], dict(os.environ))",
-    ],
-    {},
-  ],
+const POSIX_SPAWN = 'import os, sys; os.posix_spawn(sys.argv[1], [sys.argv[1]], dict(os.environ))';
+
+const STARTERS = [
+  ['a JS program', ['starter'], {}],
+  ['a WASIX program', ['python3', '-c', POSIX_SPAWN], {}],
   [
     'a WASIX program in the async host',
-    [
-      'python3',
-      '-c',
-      "import os; os.posix_spawn('/tmp/late.sh', ['/tmp/late.sh'], dict(os.environ))",
-    ],
+    ['python3', '-c', POSIX_SPAWN],
     { blocking: 'async', emscripten: 'kernel' },
   ],
 ];
 
-for (const [name, argv, options] of LEAVERS) {
-  test(`process tags are preserved during an asynchronous start: ${name}`, {
-    timeout: 90_000,
+const LABELS = { red: ['red', 'one'], blue: ['blue', 'two'] };
+
+const report = (label) => `#!/usr/bin/env bash
+${TAGS}
+exec 3<>/dev/embedder
+printf '%s\\n' '{"kind":"test.who","label":"${label}"}' >&3
+read -r reply <&3
+exec 3>&-
+while IFS=$'\\t' read -r k r e s f; do [ "$k" = Uid: ] && uid="$r $e $s $f"; done < /proc/$$/status
+nested=$(bash -c "$(declare -f T); T \\$\\$")
+echo "$$|$PPID|$uid|$(T $$)|$nested|$reply" > /tmp/seen-${label}
+until [ -e /tmp/finish ]; do sleep 0.05; done
+`;
+
+async function eventually(read) {
+  for (let i = 0; i < 600; i++) {
+    const got = await read();
+    if (got) return got;
+    await delay(50);
+  }
+  assert.fail('nothing was reported');
+}
+
+for (const [name, argv, options] of STARTERS) {
+  test(`process tags are preserved during an asynchronous start, with pid and uid as in the process record and in a hook's caller: ${name}`, {
+    timeout: 120_000,
     skip: options.blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
   }, async (t) => {
-    const { kernel, client } = await booted(t, options);
+    const callers = {};
+    const requests = {
+      kinds: { 'test.who': {} },
+      handle: async ({ options: asked, stamp }) => {
+        callers[asked.label] = stamp;
+        return 'answered\n';
+      },
+    };
+    const kernel = await createNodeKernel({ users: 'enforce', requests, ...options });
+    t.after(() => kernel.terminate());
+    for (const pkg of ['wasm-bash', 'wasm-coreutils']) await install(kernel, pkg);
     if (argv[0] === 'python3') await install(kernel, 'wasix-python');
+    const { uid, gid } = await kernel.users.add({ name: 'cone' });
     await kernel.writeFile(
-      '/node_modules/leaver/package.json',
-      JSON.stringify({ slicc: { commands: { leaver: { abi: 'js', module: 'main.mjs' } } } })
+      '/node_modules/starter/package.json',
+      JSON.stringify({ slicc: { commands: { starter: { abi: 'js', module: 'main.mjs' } } } })
     );
     await kernel.writeFile(
-      '/node_modules/leaver/main.mjs',
-      "export default async (ctx) => { await ctx.spawn({ argv: ['/tmp/late.sh'] }); }"
+      '/node_modules/starter/main.mjs',
+      'export default async (ctx) => { await ctx.spawn({ argv: [ctx.argv[1]] }); }'
     );
-    await kernel.writeFile(
-      '/tmp/late.sh',
-      `#!/usr/bin/env bash\n${TAGS}\necho "$(T $$) ppid $PPID $(bash -c "$(declare -f T); T \\$\\$") end" > /tmp/late\n`,
-      { mode: 0o755 }
-    );
-    const script = await (await kernel.root.getDirectoryHandle('tmp')).getFileHandle('late.sh');
-    const proto = Object.getPrototypeOf(script);
+    const labels = Object.keys(LABELS);
+    for (const label of labels)
+      await kernel.writeFile(`/tmp/start-${label}`, report(label), { mode: 0o755 });
+
+    const tmp = await kernel.root.getDirectoryHandle('tmp');
+    const proto = Object.getPrototypeOf(await tmp.getFileHandle('start-red'));
     const { getFile } = proto;
-    const planning = Promise.withResolvers();
+    const held = Object.fromEntries(labels.map((l) => [`start-${l}`, Promise.withResolvers()]));
     const resume = Promise.withResolvers();
     t.mock.method(proto, 'getFile', async function (...args) {
-      if (this.name === 'late.sh') {
-        planning.resolve();
+      if (Object.hasOwn(held, this.name)) {
+        held[this.name].resolve();
         await resume.promise;
       }
       return getFile.apply(this, args);
     });
-    const parent = await client.spawn(argv, { cwd: '/tmp', tag: 'guest' });
-    await planning.promise;
-    await parent.signal('SIGKILL');
-    assert.deepEqual(await parent.ended, { status: 137, signal: 'SIGKILL' });
-    assert.deepEqual(await client.ps(), []);
-    resume.resolve();
-    let late = '';
-    for (let i = 0; i < 600 && !late.includes('end'); i++) {
-      await delay(50);
-      late = await kernel.readFile('/tmp/late').then(
-        (bytes) => new TextDecoder().decode(bytes),
-        () => ''
-      );
+
+    const clients = {};
+    const parents = {};
+    for (const [label, [tag, added]] of Object.entries(LABELS)) {
+      clients[label] = await attachKernel(await kernel.connect({ user: 'cone', tag }));
+      parents[label] = await clients[label].spawn([...argv, `/tmp/start-${label}`], {
+        cwd: '/tmp',
+        tag: added,
+      });
     }
-    assert.equal(late, 'agent,guest ppid 1 agent,guest end\n');
+    await Promise.all(Object.values(held).map(({ promise }) => promise));
+    for (const parent of Object.values(parents)) await parent.signal('SIGKILL');
+    for (const parent of Object.values(parents)) await parent.ended;
+    resume.resolve();
+
+    for (const [label, tags] of Object.entries(LABELS)) {
+      const line = await eventually(() =>
+        kernel.readFile(`/tmp/seen-${label}`).then(
+          (bytes) => new TextDecoder().decode(bytes).trim(),
+          () => undefined
+        )
+      );
+      const [pid, ppid, uids, own, nested, reply] = line.split('|');
+      const record = (await clients[label].ps()).find((entry) => entry.pid === Number(pid));
+      const caller = callers[label];
+      const picked = (from) =>
+        from && { pid: from.pid, uid: from.uid, gid: from.gid, tags: from.tags };
+      t.diagnostic(JSON.stringify({ label, line, record: picked(record), caller: picked(caller) }));
+      const expected = { pid: Number(pid), uid, gid, tags };
+      assert.deepEqual([ppid, reply], ['1', 'answered']);
+      assert.equal(uids, `${uid} ${uid} ${uid} ${uid}`);
+      assert.deepEqual([own, nested], [tags.join(), tags.join()]);
+      assert.deepEqual(picked(record), expected);
+      assert.deepEqual(picked(caller), expected);
+      assert.equal(caller.tag, tags[0]);
+    }
+    await kernel.writeFile('/tmp/finish', '');
   });
 }
