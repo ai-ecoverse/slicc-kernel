@@ -251,6 +251,7 @@ function runtimeImports(ctx: EmContext, rt: EmRuntime): WebAssembly.ModuleImport
       ctx.call({ op: 'proc-alarm', sig: SIG.ALRM, ms: ms ?? 0, repeat: false, timer: 0 });
       return 0;
     },
+    emscripten_random: () => Math.random(),
     slicc_webcrypto_random: (out: number, len: number) => {
       for (let at = 0; at < len; at += 65536) {
         crypto.getRandomValues(
