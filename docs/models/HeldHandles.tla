@@ -36,12 +36,20 @@
    gone from every name. NoSpuriousError: closing handles never fails a write in flight.
    AtomicRewrite: no file is ever seen half rewritten. WaitCapped: the requester's wait is capped.
 
+   With Overlap, a second operation (op2, another tab's rename of P to R, or a local one racing the
+   first) pauses every holder's handle on the file at P (its own pause, and holdAsk to the tabs),
+   moves it once all have answered, and reopens them at R. A mover that doesn't ask, inside the
+   first operation's window, is the documented limit above.
+   FixQueue: a pause of a handle another operation has paused waits for that one to end
+   (HeldFiles.pause queues on the file); without it, it counts the handle as paused and the first
+   operation's end reopens it where it was, under the second's move.
+
    Bounds: one operation, two writes per descriptor, one page change.
 
    Code (compared with this model; `npm run models -- --stamp HeldHandles` after comparing again):
-     src/fs/held-files.ts HeldFiles.hold a846a17a
+     src/fs/held-files.ts HeldFiles.hold 5bc4858f
      src/fs/held-files.ts HeldFiles.use 13a6675f
-     src/fs/held-files.ts HeldFiles.pause 370c88e4
+     src/fs/held-files.ts HeldFiles.pause ba2ca29a
      src/fs/held-files.ts HeldFiles.freed ddac57a8
      src/fs/opfs.ts OpfsFs.held dbc83ace
      src/fs/opfs.ts OpfsFs.heldMove 9b3419d8
@@ -54,11 +62,11 @@
 *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Dies, Hangs, Page, Readers, Kinds,
-          FixHold, FixBlock, FixRetarget, FixReopen, FixStale, FixTimeout, FixSwap
+CONSTANTS Dies, Hangs, Page, Readers, Kinds, Overlap,
+          FixHold, FixBlock, FixRetarget, FixReopen, FixStale, FixTimeout, FixSwap, FixQueue
 
 None == "none"
-Names == {"P", "Q"}
+Names == {"P", "Q", "R"}
 Objs == {"O", "N"}
 Speakers == {"K1", "K2"}
 Kernels == Speakers
@@ -70,9 +78,10 @@ Holding == IF FixHold THEN {"d1", "d2"} ELSE {}
 Writes == 2
 Cap == 2
 
-VARIABLES at, ver, held, writable, D, alive, hung, rq, waited, ans, cans, tab, gate, rel, page, pw, ev
+VARIABLES at, ver, held, writable, D, alive, hung, rq, waited, ans, cans, tab, gate, rel, page, pw,
+          ev, op2, p2
 vars == <<at, ver, held, writable, D, alive, hung, rq, waited, ans, cans, tab, gate, rel, page, pw,
-          ev>>
+          ev, op2, p2>>
 fsVars == <<at, ver, held, writable>>
 tabVars == <<ans, cans, tab, gate, rel>>
 
@@ -98,6 +107,8 @@ Init ==
   /\ page = "idle"
   /\ pw = {}
   /\ ev = {}
+  /\ op2 = "idle"
+  /\ p2 = {}
 
 Live(d) == Kernel(d) \in alive
 IsOpen(d) == D[d].st \in {"open", "writing"}
@@ -113,23 +124,23 @@ Look ==
   /\ \E kind \in Kinds :
        rq' = [rq EXCEPT !.st = "asking", !.kind = kind, !.asked = alive \cap Speakers,
                         !.waits = alive \cap Speakers]
-  /\ UNCHANGED <<fsVars, D, alive, hung, waited, tabVars, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, fsVars, D, alive, hung, waited, tabVars, page, pw, ev>>
 
 DropDead ==
   /\ Active
   /\ \E k \in rq.waits : k \notin alive /\ rq' = [rq EXCEPT !.waits = @ \ {k}]
-  /\ UNCHANGED <<fsVars, D, alive, hung, waited, tabVars, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, fsVars, D, alive, hung, waited, tabVars, page, pw, ev>>
 
 Tick ==
   /\ Active
   /\ \E k \in rq.waits : Pending(k)
   /\ waited < (IF FixTimeout THEN Cap ELSE Cap + 1)
   /\ waited' = waited + 1
-  /\ UNCHANGED <<fsVars, D, alive, hung, rq, tabVars, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, fsVars, D, alive, hung, rq, tabVars, page, pw, ev>>
 
 Abort ==
   /\ rq' = [rq EXCEPT !.st = "aborted", !.abort = TRUE]
-  /\ UNCHANGED <<fsVars, D, alive, hung, waited, tabVars, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, fsVars, D, alive, hung, waited, tabVars, page, pw, ev>>
 
 Timeout ==
   /\ FixTimeout /\ Active /\ waited = Cap
@@ -140,7 +151,7 @@ Commit ==
   /\ rq.st = "asking"
   /\ \A k \in rq.waits : ans[k] = "ok"
   /\ rq' = [rq EXCEPT !.st = "committing", !.commit = TRUE]
-  /\ UNCHANGED <<fsVars, D, alive, hung, waited, tabVars, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, fsVars, D, alive, hung, waited, tabVars, page, pw, ev>>
 
 Released == rq.st = "committing" /\ \A k \in rq.waits : cans[k] = "ok"
 
@@ -156,43 +167,44 @@ Operate ==
        /\ CASE rq.kind = "move" ->
                  /\ at' = [at EXCEPT !["P"] = None, !["Q"] = o]
                  /\ rq' = [rq EXCEPT !.st = "written"]
-                 /\ UNCHANGED <<ver, writable>>
+                 /\ UNCHANGED <<op2, p2, ver, writable>>
             [] rq.kind = "replace" ->
                  /\ at' = [at EXCEPT !["P"] = "N"]
                  /\ rq' = [rq EXCEPT !.st = "written"]
-                 /\ UNCHANGED <<ver, writable>>
+                 /\ UNCHANGED <<op2, p2, ver, writable>>
             [] rq.kind = "remove" ->
                  /\ at' = [at EXCEPT !["P"] = None]
                  /\ rq' = [rq EXCEPT !.st = "written"]
-                 /\ UNCHANGED <<ver, writable>>
+                 /\ UNCHANGED <<op2, p2, ver, writable>>
             [] OTHER ->
                  /\ rq' = [rq EXCEPT !.st = "writing"]
                  /\ IF FixSwap
                     THEN writable' = [writable EXCEPT ![o] = TRUE] /\ UNCHANGED ver
                     ELSE ver' = [ver EXCEPT ![o] = "torn"] /\ UNCHANGED writable
                  /\ UNCHANGED at
-  /\ UNCHANGED <<held, D, alive, hung, waited, tabVars, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, held, D, alive, hung, waited, tabVars, page, pw, ev>>
 
 Swapped ==
   /\ rq.st = "writing"
   /\ ver' = [ver EXCEPT !["O"] = "v1"]
   /\ writable' = [writable EXCEPT !["O"] = FALSE]
   /\ rq' = [rq EXCEPT !.st = "written"]
-  /\ UNCHANGED <<at, held, D, alive, hung, waited, tabVars, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, at, held, D, alive, hung, waited, tabVars, page, pw, ev>>
 
 Finish ==
   /\ rq.st = "written"
   /\ rq' = [rq EXCEPT !.st = "done", !.done = TRUE]
-  /\ UNCHANGED <<fsVars, D, alive, hung, waited, tabVars, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, fsVars, D, alive, hung, waited, tabVars, page, pw, ev>>
 
 Block(k) ==
   /\ Acts(k) /\ k \in rq.asked /\ tab[k] = "idle"
   /\ tab' = [tab EXCEPT ![k] = "blocking"]
   /\ gate' = [gate EXCEPT ![k] = FixBlock]
-  /\ UNCHANGED <<fsVars, D, alive, hung, rq, waited, ans, cans, rel, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, fsVars, D, alive, hung, rq, waited, ans, cans, rel, page, pw, ev>>
 
 Answer(k) ==
   /\ Acts(k) /\ tab[k] = "blocking" /\ ~Writing(k)
+  /\ FixQueue => \A d \in Descs : Kernel(d) = k => d \notin p2
   /\ LET o == at["P"]
          R == {d \in Descs : Kernel(d) = k /\ D[d].h # None /\ D[d].h = o}
      IN /\ D' = [d \in Descs |-> IF d \in R THEN [D[d] EXCEPT !.h = None] ELSE D[d]]
@@ -200,13 +212,13 @@ Answer(k) ==
         /\ rel' = [rel EXCEPT ![k] = R]
   /\ ans' = [ans EXCEPT ![k] = "ok"]
   /\ tab' = [tab EXCEPT ![k] = "acked"]
-  /\ UNCHANGED <<at, ver, writable, alive, hung, rq, waited, cans, gate, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, at, ver, writable, alive, hung, rq, waited, cans, gate, page, pw, ev>>
 
 Committed(k) ==
   /\ Acts(k) /\ rq.commit /\ tab[k] = "acked"
   /\ cans' = [cans EXCEPT ![k] = "ok"]
   /\ tab' = [tab EXCEPT ![k] = "committed"]
-  /\ UNCHANGED <<fsVars, D, alive, hung, rq, waited, ans, gate, rel, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, fsVars, D, alive, hung, rq, waited, ans, gate, rel, page, pw, ev>>
 
 Reopened(d, n) ==
   IF at[n] = D[d].obj THEN [D[d] EXCEPT !.name = n, !.h = at[n]]
@@ -218,7 +230,7 @@ Ended(k, D2) ==
                              \cup {d \in Descs : Kernel(d) = k /\ D2[d].h = o}]
   /\ tab' = [tab EXCEPT ![k] = "ended"]
   /\ gate' = [gate EXCEPT ![k] = FALSE]
-  /\ UNCHANGED <<at, ver, writable, alive, hung, rq, waited, ans, cans, rel, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, at, ver, writable, alive, hung, rq, waited, ans, cans, rel, page, pw, ev>>
 
 Done(k) ==
   /\ Acts(k) /\ rq.done /\ tab[k] = "committed"
@@ -243,6 +255,7 @@ Blocked(d) == Kernel(d) \in Speakers /\ gate[Kernel(d)]
 
 WriteStart(d) ==
   /\ Live(d) /\ Writer(d) /\ D[d].st = "open" /\ D[d].n < Writes /\ ~Blocked(d)
+  /\ d \notin p2
   /\ LET o == at[D[d].name] IN
        CASE D[d].stale ->
               /\ ev' = ev \cup {<<d, "stale", Reachable(D[d].obj)>>}
@@ -250,7 +263,7 @@ WriteStart(d) ==
               /\ UNCHANGED held
          [] D[d].h # None ->
               /\ D' = [D EXCEPT ![d].st = "writing"]
-              /\ UNCHANGED <<held, ev>>
+              /\ UNCHANGED <<op2, p2, held, ev>>
          [] o = None ->
               /\ ev' = ev \cup {<<d, "stale", Reachable(D[d].obj)>>}
               /\ D' = [D EXCEPT ![d].n = @ + 1, ![d].stale = TRUE]
@@ -260,7 +273,7 @@ WriteStart(d) ==
               /\ D' = [D EXCEPT ![d].st = "writing", ![d].h = o]
               /\ held' = [held EXCEPT ![o] = @ \cup {d}]
               /\ UNCHANGED ev
-  /\ UNCHANGED <<at, ver, writable, alive, hung, rq, waited, tabVars, page, pw>>
+  /\ UNCHANGED <<op2, p2, at, ver, writable, alive, hung, rq, waited, tabVars, page, pw>>
 
 Keeps(d) == FixHold /\ Kernel(d) \in Speakers
 
@@ -271,13 +284,13 @@ WriteCommit(d) ==
      THEN D' = [D EXCEPT ![d].st = "open", ![d].n = @ + 1] /\ UNCHANGED held
      ELSE /\ D' = [D EXCEPT ![d].st = "open", ![d].n = @ + 1, ![d].h = None]
           /\ held' = [held EXCEPT ![D[d].h] = @ \ {d}]
-  /\ UNCHANGED <<at, ver, writable, alive, hung, rq, waited, tabVars, page, pw>>
+  /\ UNCHANGED <<op2, p2, at, ver, writable, alive, hung, rq, waited, tabVars, page, pw>>
 
 Close(d) ==
   /\ Live(d) /\ D[d].st = "open"
   /\ D' = [D EXCEPT ![d].st = "done", ![d].h = None]
   /\ held' = IF D[d].h = None THEN held ELSE [held EXCEPT ![D[d].h] = @ \ {d}]
-  /\ UNCHANGED <<at, ver, writable, alive, hung, rq, waited, tabVars, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, at, ver, writable, alive, hung, rq, waited, tabVars, page, pw, ev>>
 
 OpenOn(o, ds) == {d \in ds : Kernel(d) \in Speakers /\ Live(d) /\ IsOpen(d) /\ ~D[d].stale
                              /\ D[d].obj = o}
@@ -286,31 +299,71 @@ PageChange(to) ==
   /\ Page /\ page = "idle"
   /\ LET o == at["P"] IN
        IF o # None /\ (held[o] # {} \/ writable[o])
-       THEN page' = "refused" /\ UNCHANGED <<at, pw>>
+       THEN page' = "refused" /\ UNCHANGED <<op2, p2, at, pw>>
        ELSE /\ page' = "wrote"
             /\ at' = [at EXCEPT !["P"] = to]
             /\ pw' = {[writers |-> OpenOn(o, {"d1", "d2"}), readers |-> OpenOn(o, {"r2"}),
                        window |-> \E k \in Speakers : tab[k] \in {"acked", "committed"}]}
-  /\ UNCHANGED <<ver, held, writable, D, alive, hung, rq, waited, tabVars, ev>>
+  /\ UNCHANGED <<op2, p2, ver, held, writable, D, alive, hung, rq, waited, tabVars, ev>>
 
 Die ==
   /\ Dies /\ "K2" \in alive
   /\ alive' = alive \ {"K2"}
   /\ gate' = [gate EXCEPT !["K2"] = FALSE]
-  /\ UNCHANGED <<fsVars, D, hung, rq, waited, ans, cans, tab, rel, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, fsVars, D, hung, rq, waited, ans, cans, tab, rel, page, pw, ev>>
 
 HoldEnd ==
   /\ "K2" \notin alive
   /\ \E o \in Objs : \E d \in held[o] : Kernel(d) = "K2"
   /\ held' = [o \in Objs |-> {d \in held[o] : Kernel(d) # "K2"}]
-  /\ UNCHANGED <<at, ver, writable, D, alive, hung, rq, waited, tabVars, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, at, ver, writable, D, alive, hung, rq, waited, tabVars, page, pw, ev>>
 
 Hang ==
   /\ Hangs /\ ~hung /\ "K2" \in alive
   /\ hung' = TRUE
-  /\ UNCHANGED <<fsVars, D, alive, rq, waited, tabVars, page, pw, ev>>
+  /\ UNCHANGED <<op2, p2, fsVars, D, alive, rq, waited, tabVars, page, pw, ev>>
+
+PausedBy1(d) == d \in rel[Kernel(d)] /\ tab[Kernel(d)] \in {"acked", "committed"}
+
+Op2Start ==
+  /\ Overlap /\ op2 = "idle"
+  /\ op2' = "pausing"
+  /\ UNCHANGED <<at, ver, held, writable, D, alive, hung, rq, waited, ans, cans, tab, gate, rel,
+                 page, pw, ev, p2>>
+
+Op2Pause(d) ==
+  /\ op2 = "pausing" /\ Live(d) /\ d \notin p2 /\ D[d].obj = "O" /\ D[d].st = "open"
+  /\ \/ /\ D[d].h # None /\ D[d].h = at["P"]
+        /\ D' = [D EXCEPT ![d].h = None]
+        /\ held' = [held EXCEPT ![D[d].h] = @ \ {d}]
+     \/ /\ ~FixQueue /\ PausedBy1(d)
+        /\ UNCHANGED <<D, held>>
+  /\ p2' = p2 \cup {d}
+  /\ UNCHANGED <<at, ver, writable, alive, hung, rq, waited, ans, cans, tab, gate, rel, page, pw,
+                 ev, op2>>
+
+Op2Move ==
+  /\ op2 = "pausing" /\ at["P"] = "O" /\ held["O"] = {} /\ ~writable["O"]
+  /\ \A d \in Descs : Live(d) /\ Writer(d) /\ D[d].st = "open" /\ D[d].obj = "O" => d \in p2
+  /\ at' = [at EXCEPT !["P"] = None, !["R"] = "O"]
+  /\ op2' = "moved"
+  /\ UNCHANGED <<ver, held, writable, D, alive, hung, rq, waited, ans, cans, tab, gate, rel, page,
+                 pw, ev, p2>>
+
+Op2End ==
+  /\ op2 \in {"pausing", "moved"}
+  /\ LET n == IF op2 = "moved" THEN "R" ELSE "P"
+         D2 == [d \in Descs |-> IF d \in p2 /\ Live(d) /\ D[d].st = "open" /\ ~PausedBy1(d)
+                                THEN Reopened(d, n) ELSE D[d]]
+     IN /\ D' = D2
+        /\ held' = [o \in Objs |-> {d \in Descs : (d \in held[o] \/ (d \in p2 /\ D2[d].h = o))}]
+  /\ op2' = "done"
+  /\ p2' = {}
+  /\ UNCHANGED <<at, ver, writable, alive, hung, rq, waited, ans, cans, tab, gate, rel, page, pw,
+                 ev>>
 
 Settled ==
+  /\ op2 \in {"idle", "done"}
   /\ rq.st \in {"done", "aborted", "refused"}
   /\ \A k \in Speakers : ~Acts(k) \/ tab[k] \in {"idle", "ended"}
   /\ \A d \in Descs : D[d].st # "writing" \/ ~Live(d)
@@ -320,6 +373,7 @@ Idle == Settled /\ UNCHANGED vars
 Next ==
   \/ Look \/ DropDead \/ Tick \/ Timeout \/ Commit \/ Refused \/ Operate \/ Swapped \/ Finish
   \/ Die \/ HoldEnd \/ Hang \/ \E to \in {"N", None} : PageChange(to)
+  \/ Op2Start \/ Op2Move \/ Op2End \/ \E d \in Descs : Op2Pause(d)
   \/ \E k \in Speakers : Block(k) \/ Answer(k) \/ Committed(k) \/ Done(k) \/ Aborted(k)
   \/ \E d \in Descs : WriteStart(d) \/ WriteCommit(d) \/ Close(d)
   \/ Idle

@@ -35,7 +35,7 @@
      src/fs/remote.ts RemoteWatch.greetedHolds b0f20bc6
      src/fs/opfs.ts OpfsFs.holdWrite 502e8274
      src/fs/held-files.ts HeldFiles.drop f422853a
-     src/fs/held-files.ts HeldFiles.hold a846a17a
+     src/fs/held-files.ts HeldFiles.hold 5bc4858f
 *)
 EXTENDS Naturals, FiniteSets
 

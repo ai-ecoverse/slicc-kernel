@@ -18,7 +18,6 @@ interface Entry {
   refs: number;
   access: HeldAccess | undefined;
   queue: Promise<unknown>;
-  paused: boolean;
   dropped: boolean;
 }
 
@@ -90,7 +89,6 @@ export class HeldFiles {
         refs: 0,
         access: undefined,
         queue: Promise.resolve(),
-        paused: false,
         dropped: false,
       };
       this.entries.set(path, made);
@@ -99,6 +97,12 @@ export class HeldFiles {
           made.access = await this.opener(made.path).catch(() => undefined);
       });
       entry = made;
+    } else if (!entry.access) {
+      const retried = entry;
+      void this.step(retried, async () => {
+        if (!retried.access && retried.refs > 0 && !retried.dropped)
+          retried.access = await this.opener(retried.path).catch(() => undefined);
+      });
     }
     const mine = entry;
     mine.refs++;
@@ -126,11 +130,8 @@ export class HeldFiles {
   }
 
   async pause(tree: string): Promise<Resume> {
-    const hit = [...this.entries.values()].filter(
-      (entry) => within(entry.path, tree) && !entry.paused
-    );
+    const hit = [...this.entries.values()].filter((entry) => within(entry.path, tree));
     const held = hit.map((entry) => {
-      entry.paused = true;
       const closing = Promise.withResolvers<void>();
       const resumed = Promise.withResolvers<string | undefined>();
       void this.step(entry, async () => {
@@ -138,7 +139,6 @@ export class HeldFiles {
         entry.access = undefined;
         closing.resolve();
         const to = await resumed.promise;
-        entry.paused = false;
         if (entry.dropped) return;
         if (to === undefined) {
           this.forget(entry);
