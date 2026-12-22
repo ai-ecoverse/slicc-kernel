@@ -356,7 +356,7 @@ function remotes(
   req: InitRequest
 ): { transport?: RemoteTransport; uplink?: RemoteUplink } {
   return {
-    ...(req.transport ? { transport: new RemoteTransport(port, req.transport) } : {}),
+    ...(req.transport ? { transport: new RemoteTransport(port, req.transport, true) } : {}),
     ...(req.uplink
       ? {
           uplink: new RemoteUplink(

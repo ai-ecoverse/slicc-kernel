@@ -78,6 +78,7 @@ import { EMBEDDER_PATH, type EmbedderBroker, type EmbedderCaller } from './embed
 import { EPOLL_OPS, type EpollSyscall, epollSyscall } from './epoll.ts';
 import { EventFd } from './eventfd.ts';
 import {
+  type CallerOf,
   type DeviceAccess,
   deviceAt,
   deviceFile,
@@ -1772,7 +1773,9 @@ export class WasmProcess {
     if (!stderr?.write || stderr.clipboard || stderr.embedder || stderr.sealed) return;
     const timeout = new Promise<0>((r) => setTimeout(() => r(0), 1000));
     await Promise.race([
-      stderr.write(new TextEncoder().encode(`${line}\n`), AbortSignal.timeout(1000)).catch(() => 0),
+      stderr
+        .write(new TextEncoder().encode(`${line}\n`), AbortSignal.timeout(1000), this.caller)
+        .catch(() => 0),
       timeout,
     ]);
   }
@@ -1890,7 +1893,8 @@ export class WasmProcess {
     if (!stderr?.write || stderr.sealed || stderr.clipboard) return false;
     const bytes = new TextEncoder().encode(`${line}\n`);
     const timeout = new Promise<0>((r) => setTimeout(() => r(0), 1000));
-    const sent = await Promise.race([stderr.write(bytes, AbortSignal.timeout(1000)), timeout]).then(
+    const sending = stderr.write(bytes, AbortSignal.timeout(1000), this.caller);
+    const sent = await Promise.race([sending, timeout]).then(
       (n) => n,
       () => 0
     );
@@ -1906,7 +1910,9 @@ export class WasmProcess {
     const line = `${name}: /dev/clipboard: ${clipboardLine(err.detail)}\n`;
     const timeout = new Promise<0>((r) => setTimeout(() => r(0), 1000));
     await Promise.race([
-      stderr.write(new TextEncoder().encode(line), AbortSignal.timeout(1000)).catch(() => 0),
+      stderr
+        .write(new TextEncoder().encode(line), AbortSignal.timeout(1000), this.caller)
+        .catch(() => 0),
       timeout,
     ]);
   }
@@ -1928,14 +1934,15 @@ export class WasmProcess {
     if (file.embedder) return this.writeEmbedder(file, body, nonblock, cancelled);
     if (!pollFile(file).writable) {
       if (nonblock) throw new KernelError('EAGAIN');
-      return file.write(body, this.blockingSignal(cancelled));
+      return file.write(body, this.blockingSignal(cancelled), this.caller);
     }
 
-    if (nonblock) return file.write(body, AbortSignal.abort());
+    if (nonblock) return file.write(body, AbortSignal.abort(), this.caller);
 
     return file.write(
       body,
-      this.options.hasPending?.() ? AbortSignal.abort() : this.cancelSignal(cancelled)
+      this.options.hasPending?.() ? AbortSignal.abort() : this.cancelSignal(cancelled),
+      this.caller
     );
   }
 
@@ -2308,6 +2315,12 @@ export class WasmProcess {
   connectorStamp(): Promise<SealedCaller> {
     return this.sealedCaller();
   }
+
+  private readonly caller: CallerOf = async () => {
+    const caller = await this.sealedCaller();
+    if (this.dying) throw new KernelError('ESRCH');
+    return caller;
+  };
 
   private async sealedCaller(): Promise<SealedCaller> {
     const shown = await this.options.identity?.();
@@ -3544,6 +3557,7 @@ export class WasmProcess {
       resolve: (name, family, blocking) => resolver.resolve(name, family, blocking),
       cred: () => ({ pid: this.pid, uid: this.cred.euid, gid: this.cred.egid }),
       stamp: () => this.connectorStamp(),
+      caller: this.caller,
       sealed: this.options.sealed,
       names: socketNames({
         fs: this.heldFs() as KernelFs,

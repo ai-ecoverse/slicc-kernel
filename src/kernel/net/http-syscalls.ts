@@ -133,13 +133,14 @@ export class HttpHandles {
     transport: RealmTransport,
     owner?: number,
     local?: KernelLoopback,
-    stamp?: () => Promise<SealedCaller | undefined>
+    stamp?: () => Promise<SealedCaller | undefined>,
+    identify?: () => Promise<SealedCaller | undefined>
   ) {
     this.transport = transport;
     this.owner = owner;
     this.local = local;
     this.stamp = stamp;
-    this.ws = new WsHandles(transport, () => ++this.nextHandle, local);
+    this.ws = new WsHandles(transport, () => ++this.nextHandle, local, { owner, identify });
   }
 
   syscall(req: HttpSyscall): Promise<SyncFsResult> {
