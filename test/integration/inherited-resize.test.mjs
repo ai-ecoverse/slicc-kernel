@@ -171,11 +171,12 @@ for (const [where, options] of MODES) {
   );
 }
 
-test(
-  'posix_fallocate in a glue program grows the file on a descriptor it inherited, with its name or unlinked, and never shortens it (#2766)',
-  TIMEOUT,
-  async (t) => {
-    const { kernel, sh } = await booted(t, {});
+for (const [where, options] of MODES)
+  test(`posix_fallocate in a program ${where} grows the file on a descriptor it inherited, with its name or unlinked, and never shortens it (#2766, #2780)`, {
+    ...TIMEOUT,
+    skip: options.blocking && !JSPI ? 'this Node has no WebAssembly.Suspending (JSPI)' : false,
+  }, async (t) => {
+    const { kernel, sh } = await booted(t, options);
     await fixture(kernel, 'fallocfd');
     const show = 'od -An -c /dev/fd/7';
     const out = await sh([
@@ -196,5 +197,4 @@ test(
         'a b c d e f \\0 \\0 \\0',
       ]
     );
-  }
-);
+  });
