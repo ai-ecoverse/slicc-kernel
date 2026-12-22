@@ -53,8 +53,8 @@ test('the websocket, dial and udp hooks on the page get the calling process thro
           websocket: true,
         },
         fetch: () => Promise.reject(new Error('mock')),
-        websocket: (_, owner, stamp) => {
-          calls.push(['websocket', stamp, owner]);
+        websocket: (_, owner, caller) => {
+          calls.push(['websocket', caller, owner]);
           return Promise.reject(new Error('mock'));
         },
       };

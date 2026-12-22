@@ -134,14 +134,13 @@ export class HttpHandles {
     owner?: number,
     local?: KernelLoopback,
     stamp?: () => Promise<SealedCaller | undefined>,
-    socketStamp?: () => Promise<SealedCaller | undefined>
+    identify?: () => Promise<SealedCaller | undefined>
   ) {
     this.transport = transport;
     this.owner = owner;
     this.local = local;
     this.stamp = stamp;
-    const caller = { owner, stamp: socketStamp };
-    this.ws = new WsHandles(transport, () => ++this.nextHandle, local, caller);
+    this.ws = new WsHandles(transport, () => ++this.nextHandle, local, { owner, identify });
   }
 
   syscall(req: HttpSyscall): Promise<SyncFsResult> {

@@ -77,6 +77,6 @@ export interface RealmTransport {
   websocket?(
     request: RealmWebSocketRequest,
     owner?: number,
-    stamp?: SealedCaller
+    caller?: SealedCaller
   ): Promise<RealmWebSocket>;
 }

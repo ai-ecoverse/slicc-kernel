@@ -39,7 +39,7 @@ export type TransportCall =
       protocols: string[];
       headers: HeaderList;
       owner?: number;
-      stamp?: SealedCaller;
+      caller?: SealedCaller;
     }
   | { net: 'ws-send'; nid: number; data: RealmWebSocketMessage }
   | { net: 'ws-close'; nid: number; code?: number; reason?: string }
@@ -308,7 +308,7 @@ export class RemoteTransport implements RealmTransport {
   async websocket(
     request: RealmWebSocketRequest,
     owner?: number,
-    stamp?: SealedCaller
+    caller?: SealedCaller
   ): Promise<RealmWebSocket> {
     const nid = ++this.nextId;
     const { signal } = request;
@@ -324,7 +324,7 @@ export class RemoteTransport implements RealmTransport {
         protocols: request.protocols,
         headers: request.headers,
         ...(this.attributed && owner !== undefined ? { owner } : {}),
-        ...(this.attributed && stamp ? { stamp } : {}),
+        ...(this.attributed && caller ? { caller } : {}),
       });
     } finally {
       signal.removeEventListener('abort', abort);

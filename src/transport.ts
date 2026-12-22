@@ -364,7 +364,7 @@ export function serveTransport(
           signal: abort.signal,
         },
         attributed ? call.owner : undefined,
-        attributed ? call.stamp : undefined
+        attributed ? call.caller : undefined
       );
       if (!open.delete(call.nid)) {
         socket.close(1000, 'cancelled');

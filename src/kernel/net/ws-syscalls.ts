@@ -54,7 +54,7 @@ function fail(errno: string, text: string): SyncFsResult {
 
 export interface WsCaller {
   owner?: number | undefined;
-  stamp?: (() => Promise<SealedCaller | undefined>) | undefined;
+  identify?: (() => Promise<SealedCaller | undefined>) | undefined;
 }
 
 export class WsHandles {
@@ -145,8 +145,8 @@ export class WsHandles {
   }
 
   private async outside(request: RealmWebSocketRequest): Promise<RealmWebSocket> {
-    const { owner, stamp } = this.caller;
-    const caller = await stamp?.();
+    const { owner, identify } = this.caller;
+    const caller = await identify?.();
     if (!caller) throw Object.assign(new Error('the calling process is gone'), { code: 'ESRCH' });
     request.signal.throwIfAborted();
     const open = this.transport.websocket as NonNullable<RealmTransport['websocket']>;
