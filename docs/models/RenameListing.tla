@@ -52,8 +52,8 @@
    src/fs/opfs.ts OpfsFs.peerOp 9589d3ac
    src/fs/opfs.ts OpfsFs.inPeers 42d8fa45
    src/fs/opfs.ts OpfsFs.heardRename 1e97a008
-   src/fs/opfs.ts OpfsFs.listing 00127f52
-   src/fs/opfs.ts OpfsFs.located bea7445f
+   src/fs/opfs.ts OpfsFs.listing 4b003b92
+   src/fs/opfs.ts OpfsFs.located 4ec47cef
 *)
 EXTENDS Naturals
 CONSTANTS K, Peer, FixRecheck, FixDrain, FixScope, FixOlder, FixRelease, FixCallFirst, FixOrder, FixTarget
