@@ -94,6 +94,7 @@ interface Mount extends MountEntry {
 }
 
 const S_ISGID = 0o2000;
+const OTHER_BITS = 0o007;
 const ID = /^\d{1,10}$/;
 const MASK = /^0*[0-7]{1,4}$/;
 const MAX_ID = 0xfffffffe;
@@ -126,6 +127,11 @@ function checkMasks(options: Record<string, string>): void {
 }
 
 function modeOf(attr: DriverAttr, mount: Mount): number {
+  const mode = maskedMode(attr, mount);
+  return mount.options.noother === undefined ? mode : mode & ~OTHER_BITS;
+}
+
+function maskedMode(attr: DriverAttr, mount: Mount): number {
   const type =
     attr.kind === 'directory'
       ? 0o40000
