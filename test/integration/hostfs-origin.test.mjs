@@ -7,7 +7,6 @@ import { attachKernel, createNodeKernel, serveHostfsPort } from '../../dist/node
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { userCred } from '../../src/kernel/cred.ts';
 import { Launcher } from '../../src/launcher.ts';
-import { memoryRecords, noRecords } from '../../src/mount/hostfs-records.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 import { memoryHost } from './hostfs-memory-host.mjs';
 
@@ -432,6 +431,8 @@ test(
   }
 );
 
+const stores = () => import('../../src/mount/hostfs-records.ts');
+
 function launched(t, hostfsRecords, hostfs) {
   const l = new Launcher({
     fs: new OpfsFs(memoryRoot()),
@@ -445,7 +446,9 @@ function launched(t, hostfsRecords, hostfs) {
 }
 
 test('a kernel that cannot keep records mounts no host folder and asks nobody', async (t) => {
-  const l = launched(t, noRecords(), async () => assert.fail('the hook was asked'));
+  const l = launched(t, (await stores()).noRecords(), async () =>
+    assert.fail('the hook was asked')
+  );
   await l.prepare();
   await l.fs.mkdir('/a');
   for (const how of [PAGE, UNKNOWN, { token: 'made-up' }])
@@ -454,7 +457,7 @@ test('a kernel that cannot keep records mounts no host folder and asks nobody', 
 });
 
 test('a refusal that cannot be kept still mounts nothing', async (t) => {
-  const records = memoryRecords();
+  const records = (await stores()).memoryRecords();
   records.refuse = async () => {
     throw new Error('the disk is full');
   };
@@ -468,7 +471,7 @@ test('a refusal that cannot be kept still mounts nothing', async (t) => {
 
 test('a process that is gone before or while its origin is kept gets ESRCH, and the hook is not asked', async (t) => {
   const given = page(t);
-  const records = memoryRecords();
+  const records = (await stores()).memoryRecords();
   const kept = [];
   const { keep, drop } = records;
   let during = () => {};
