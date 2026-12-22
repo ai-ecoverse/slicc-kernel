@@ -154,11 +154,16 @@ for (const [runtime, commands] of Object.entries(RUNTIMES))
           ].join('\n');
           const growing = first.run(['bash', '-c', script], { cwd: '/tmp' });
           const at = await Promise.race([reached.promise.then(() => 'held'), growing]);
-          assert.equal(at, 'held');
+          assert.equal(at, 'held', 'the call never reached the resize');
           await writes({ first, second });
           resume.resolve();
           assert.deepEqual(await growing, { status: 0, stdout: 'ok\n', stderr: '' });
-          assert.equal(await stored(), RECORD);
+          const left = await stored();
+          assert.equal(
+            left,
+            RECORD,
+            `the file holds ${left.length} bytes: ${JSON.stringify(left)}`
+          );
         }
       );
     }
