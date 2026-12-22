@@ -126,7 +126,13 @@ export interface KernelFile {
 
   resize?(size: number): Promise<void>;
 
-  stat?(): Promise<{ path: string; size: number; orphan?: true; times?: InodeTimes }>;
+  stat?(): Promise<{
+    path: string;
+    size: number;
+    orphan?: true;
+    kept?: true;
+    times?: InodeTimes;
+  }>;
 
   known?(): number | undefined;
 
