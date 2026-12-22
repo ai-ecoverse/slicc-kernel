@@ -4,6 +4,7 @@ import { enableCdp } from './cdp/facade.ts';
 import { CdpHosts } from './cdp/hosts.ts';
 import { CLI_FILE, CLI_MAX, type LeaseCliImage } from './cdp/lease-cli.ts';
 import type { CdpHook } from './cdp/types.ts';
+import { readRegular } from './client/regular-file.ts';
 import { serveClient } from './client/serve-client.ts';
 import {
   type Abi,
@@ -826,6 +827,7 @@ function tagsOption(options: {
 }
 
 const CRON_PATHS = ['/etc/crontab', '/var/spool/cron'];
+const CRON_FENCE = new ProtectedFs(CRON_PATHS);
 
 export function cronPath(path: string): boolean {
   return CRON_PATHS.some(
@@ -3750,11 +3752,7 @@ export class Launcher {
       env: req.env,
       cwd: req.cwd,
       fds: req.fds,
-      fs: this.swaps.atLaunch(stack.fs),
-      noLinks: this.swaps.atLaunch(stack.noLinks),
-      ...(this.prefixes.length > 0 && !stack.writer
-        ? { readonlyAt: (path: string) => isProtected(this.prefixes, path) }
-        : {}),
+      ...this.filesFor(stack, req.withheld),
       createWorker: this.createWorker,
       admission: this.memories,
       onError: req.report,
@@ -4181,6 +4179,24 @@ export class Launcher {
 
   private startedOf(shown: number): number | undefined {
     return this.running(shown) ? this.described.get(shown)?.started : undefined;
+  }
+
+  private filesFor(
+    stack: WriterStack,
+    withheld: Withheld | undefined
+  ): Pick<SpawnWasmOptions, 'fs' | 'noLinks' | 'readonlyAt'> {
+    const fs = this.swaps.atLaunch(stack.fs);
+    const noLinks = this.swaps.atLaunch(stack.noLinks);
+    const prefixes = stack.writer ? [] : this.prefixes;
+    if (withheld && !this.dac) {
+      return {
+        fs: CRON_FENCE.view(fs),
+        noLinks: CRON_FENCE.view(noLinks),
+        readonlyAt: (path) => isProtected(CRON_PATHS, path) || isProtected(prefixes, path),
+      };
+    }
+    if (prefixes.length === 0) return { fs, noLinks };
+    return { fs, noLinks, readonlyAt: (path) => isProtected(prefixes, path) };
   }
 
   private ownCalls(
@@ -5300,6 +5316,17 @@ export class Launcher {
       cred: credOf(account),
       ...(account.umask !== undefined ? { umask: account.umask } : {}),
     };
+  }
+
+  readRegular(path: string, g?: Guard): Promise<Uint8Array> {
+    const files = {
+      fs: this.fs,
+      noLinks: this.noLinksFs,
+      marks: this.pathMarks,
+      mountType: (at: string) => this.mounts.locate(at)?.mount.type,
+      shared: () => this.locks.shared?.() === true,
+    };
+    return readRegular(files, path, async (at) => g && readable(g, 'read', at));
   }
 
   fsFor(tag: string | undefined): KernelFs {

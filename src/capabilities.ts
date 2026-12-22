@@ -29,7 +29,7 @@ export interface Restrictions {
 function requiredBy({ sudo, spawn, readonly, network }: Restrictions): string[] {
   return [
     ...(sudo === false ? [CONNECT.sudo] : []),
-    ...(sudo === 'ask' ? ['sudo-ask'] : []),
+    ...(sudo === 'ask' ? ['connect-sudo-ask'] : []),
     ...(spawn === false ? [CONNECT.spawn] : []),
     ...(readonly === true ? [CONNECT.readonly] : []),
     ...(network === false ? ['connect-network-false'] : []),

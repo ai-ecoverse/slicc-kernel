@@ -12,7 +12,7 @@ const RESTRICTED = [
   [{ sudo: false, spawn: false }, ['connect-sudo-false', 'connect-spawn-false']],
 ];
 const UNKNOWN = [
-  [{ sudo: 'ask' }, ['sudo-ask']],
+  [{ sudo: 'ask' }, ['connect-sudo-ask']],
   [{ network: false }, ['connect-network-false']],
   [{ sudo: false, network: false }, ['connect-sudo-false', 'connect-network-false']],
 ];
@@ -75,7 +75,7 @@ test('a page refuses a restriction its worker did not offer, and posts no connec
       const workers = await page(t, [answer]);
       const kernel = await createKernel();
       assert.equal(workers[0].sent[0].capabilities, true);
-      for (const name of [...ALL, 'sudo-ask', '', 'toString'])
+      for (const name of [...ALL, 'connect-sudo-ask', 'sudo-ask', '', 'toString'])
         assert.equal(kernel.supports(name), offered.includes(name), name);
       let posted = 0;
       for (const [options, names] of [...RESTRICTED, ...UNKNOWN]) {
@@ -224,6 +224,7 @@ test('the Node kernel supports exactly the options it enforces', async (t) => {
   t.after(() => kernel.terminate());
   for (const name of ALL) assert.equal(kernel.supports(name), true);
   assert.equal(kernel.supports('sudo-ask'), false);
+  assert.equal(kernel.supports('connect-sudo-ask'), false);
   for (const [options, names] of UNKNOWN)
     await assert.rejects(
       kernel.connect(options),

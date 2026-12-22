@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { readdir, readFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { attachKernel, createNodeKernel } from '../../dist/node.js';
 import { fakeCronClock } from '../../dist/testing.js';
+import { hostfsProxy } from './hostfs-proxy.mjs';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 const REFUSED = 'sudo: not allowed: sudo is turned off for this connection\n';
@@ -584,4 +586,183 @@ test('readonly: true reads and watches, refuses every other operation of the pro
     'to-f',
     'to-p',
   ]);
+});
+
+const CRON_JS = `export default async function main(ctx) {
+  const tried = (work) => work().then(() => 'done', (e) => e.code);
+  const job = '* * * * * root echo x\\n';
+  const out = [
+    await tried(() => ctx.fs.writeFile('/etc/crontab', job)),
+    await tried(() => ctx.fs.writeFile('/tmp/tab', job)),
+    await tried(() => ctx.fs.rename('/tmp/job', '/var/spool/cron/crontabs/root')),
+    await tried(() => ctx.fs.writeFile('/tmp/js', 'x')),
+  ];
+  await ctx.write(1, out.join());
+}`;
+
+const CRON_PYTHON = `
+import errno, os
+def tried(work):
+    try:
+        work(); return 'done'
+    except OSError as e: return errno.errorcode[e.errno]
+def put(path):
+    with open(path, 'a') as f: f.write('* * * * * root echo x\\n')
+print(','.join(tried(w) for w in [
+    lambda: put('/etc/crontab'), lambda: put('/tmp/tab'),
+    lambda: os.link('/etc/crontab', '/tmp/hard'), lambda: put('/tmp/py')]), end='')
+`;
+
+for (const users of ['off', 'report', 'enforce']) {
+  test(`a restricted root process of any kind cannot write cron's files, and writes others as before, with users: '${users}'`, {
+    timeout: 120_000,
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users, onDenial: () => {} });
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils', 'wasix-python']) await install(kernel, name);
+    await program(kernel, 'cronjs', CRON_JS);
+    const setup = 'echo "# kept" > /etc/crontab; ln -s /etc/crontab /tmp/tab; echo x > /tmp/job';
+    assert.equal((await kernel.run(['bash', '-c', setup], { cwd: '/' })).status, 0);
+    const client = await attachKernel(await kernel.connect({ sudo: false }));
+    const run = async (...argv) => (await client.run(argv, { cwd: '/' })).stdout;
+    const shell =
+      'for f in /etc/crontab /tmp/tab /var/spool/cron/crontabs/root /tmp/sh; do ( echo "* * * * * root echo x" >> $f ) 2>/dev/null; echo $?; done; mv /etc/crontab /tmp/moved 2>/dev/null; echo $?';
+    assert.equal(await run('bash', '-c', shell), '1\n1\n1\n0\n1\n');
+    const refused = Array(3).fill(users === 'off' ? 'EROFS' : 'EACCES');
+    assert.equal(await run('cronjs'), [...refused, 'done'].join());
+    assert.equal(await run('python3', '-c', CRON_PYTHON), [...refused, 'done'].join());
+    assert.equal(new TextDecoder().decode(await kernel.readFile('/etc/crontab')), '# kept\n');
+    const normal = await kernel.run(['bash', '-c', 'echo "# more" >> /etc/crontab'], { cwd: '/' });
+    assert.equal(normal.status, 0, normal.stderr);
+  });
+}
+
+test('a read-only client reads the file it checked: a rename onto it waits for the read, and the next read refuses what is there then', async (t) => {
+  const { kernel, connect } = await boot(t);
+  const { client } = await connect({ readonly: true });
+  const normal = await connect();
+  assert.equal((await normal.sh('printf text > f; mkfifo p; ln -s f to-f')).status, 0);
+  const file = await (await kernel.root.getDirectoryHandle('tmp')).getFileHandle('f');
+  const proto = Object.getPrototypeOf(file);
+  const { getFile } = proto;
+  const reading = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const hold = t.mock.method(proto, 'getFile', async function (...args) {
+    const found = await getFile.apply(this, args);
+    if (this.name !== 'f') return found;
+    return Object.defineProperty(found, 'arrayBuffer', {
+      value: async () => {
+        reading.resolve();
+        await resume.promise;
+        return Blob.prototype.arrayBuffer.call(found);
+      },
+    });
+  });
+  const read = client.fs.readText('/tmp/to-f');
+  await reading.promise;
+  let moved = false;
+  const move = normal.client.fs.rename('/tmp/p', '/tmp/f').then(() => {
+    moved = true;
+  });
+  await delay(100);
+  assert.equal(moved, false);
+  resume.resolve();
+  assert.equal(await read, 'text');
+  await move;
+  hold.mock.restore();
+  await assert.rejects(client.fs.readFile('/tmp/to-f'), { code: 'EPERM' });
+});
+
+test('a read-only client reads files on the root and on tmpfs, and is refused on hostfs before the host is asked to read', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'slicc-readonly-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'f'), 'host');
+  const proxy = await hostfsProxy({ folders: { project: dir }, capabilities: { ranges: true } });
+  t.after(() => proxy.close());
+  const { kernel, connect } = await boot(t, {
+    hostfs: (mount, { readonly }) => proxy.grant(mount, readonly),
+  });
+  await kernel.writeFile('/mnt/h/.keep', '');
+  await kernel.mount({ type: 'hostfs', source: 'project', target: '/mnt/h' });
+  await kernel.writeFile('/mnt/t/.keep', '');
+  await kernel.mount({ type: 'tmpfs', source: 'none', target: '/mnt/t' });
+  await kernel.writeFile('/mnt/t/f', 'memory');
+  await kernel.writeFile('/tmp/f', 'root');
+  const { client } = await connect({ user: 'root', readonly: true });
+  assert.equal(await client.fs.readText('/tmp/f'), 'root');
+  assert.equal(await client.fs.readText('/mnt/t/f'), 'memory');
+  assert.equal((await client.fs.stat('/mnt/h/f')).size, 4);
+  await assert.rejects(client.fs.readFile('/mnt/h/f'), { code: 'ENOTSUP' });
+  assert.equal(await (await connect({ user: 'root' })).client.fs.readText('/mnt/h/f'), 'host');
+});
+
+test('without object references, a checked read notices another tab, retries, and never opens a special file or an unknown mount', async () => {
+  const { readRegular } = await import('../../src/client/regular-file.ts');
+  const { PathMarks } = await import('../../src/fs/unlinked.ts');
+  const entry = (more = {}) => ({
+    isFile: true,
+    isDirectory: false,
+    isSymbolicLink: false,
+    mode: 0o100644,
+    size: 4,
+    ino: 1,
+    ctime: new Date(1000),
+    mtime: new Date(1000),
+    ...more,
+  });
+  const attempt = async (stats, more = {}) => {
+    const calls = { stat: 0, read: 0 };
+    const next = () => stats[Math.min(calls.stat++, stats.length - 1)];
+    const noLinks = {
+      lstat: async () => next(),
+      stat: async () => ({}),
+      readFileBuffer: async () => {
+        calls.read++;
+        return new TextEncoder().encode('text');
+      },
+    };
+    const fs = {
+      resolvePath: (_, path) => path,
+      lstat: async () => ({ isSymbolicLink: false, isDirectory: true }),
+      readlink: () => assert.fail('no link'),
+    };
+    const files = {
+      fs,
+      noLinks,
+      marks: new PathMarks(),
+      mountType: () => undefined,
+      shared: () => true,
+      ...more,
+    };
+    const result = await readRegular(files, '/f', async () => undefined).then(
+      (bytes) => new TextDecoder().decode(bytes),
+      (err) => err.code
+    );
+    return [result, calls.stat, calls.read];
+  };
+  const other = entry({ ino: 2 });
+  const moved = entry({ ctime: new Date(2000) });
+  assert.deepEqual(await attempt([entry()]), ['text', 2, 1]);
+  assert.deepEqual(await attempt([entry(), other, other]), ['text', 4, 2]);
+  assert.deepEqual(await attempt([entry(), moved, moved]), ['text', 4, 2]);
+  assert.deepEqual(await attempt([entry(), entry({ isFile: false, isFifo: true })]), [
+    'EPERM',
+    3,
+    1,
+  ]);
+  let ino = 0;
+  const changing = Array.from({ length: 20 }, () => entry({ ino: ++ino }));
+  assert.deepEqual(await attempt(changing), ['ESTALE', 10, 5]);
+  assert.deepEqual(await attempt([entry(), other], { shared: () => false }), ['text', 1, 1]);
+  for (const special of [
+    { isFifo: true },
+    { isSocket: true },
+    { isFile: false },
+    { mode: 0o020666 },
+    { isSymbolicLink: true },
+  ])
+    assert.deepEqual(await attempt([entry(special)]), ['EPERM', 1, 0], JSON.stringify(special));
+  for (const type of ['hostfs', 'fsa', 'package'])
+    assert.deepEqual(await attempt([entry()], { mountType: () => type }), ['ENOTSUP', 0, 0]);
+  assert.deepEqual(await attempt([entry()], { mountType: () => 'tmpfs' }), ['text', 2, 1]);
 });

@@ -150,16 +150,6 @@ async function refuseCron(
   }
 }
 
-async function regularFile(fs: KernelFs, asked: unknown): Promise<string> {
-  const path = await physicalPathAsync(fs, fs.resolvePath('/', String(asked)));
-  const st = await fs.stat(path);
-  if (st.isDirectory) throw fsError('EISDIR', path);
-  const type = st.mode & 0o170000;
-  if (!st.isFile || st.isFifo || st.isSocket || (type !== 0 && type !== 0o100000))
-    throw fsError('EPERM', `${path}: this connection may only read regular files`);
-  return path;
-}
-
 async function clientFs(
   l: Launcher,
   { tag, withheld }: ClientHost,
@@ -171,9 +161,12 @@ async function clientFs(
     throw new Error(`unknown file system call ${method}`);
   }
   if (withheld) await refuseCron(l, self, tag, req);
-  const fs = l.fsFor(tag);
-  const regular = withheld?.writes && method === 'readFile';
-  return fsCall(fs, method, args, ownerFor(l, self), guardFor(l, self, tag), regular);
+  const guard = guardFor(l, self, tag);
+  if (withheld?.writes && method === 'readFile') {
+    const bytes = fresh(await l.readRegular(String(args[0]), guard));
+    return { result: bytes, transfer: [bytes.buffer] };
+  }
+  return fsCall(l.fsFor(tag), method, args, ownerFor(l, self), guard);
 }
 
 async function fsCall(
@@ -181,8 +174,7 @@ async function fsCall(
   method: string,
   args: unknown[],
   owner?: Owner & { umask: number },
-  guard?: Guard,
-  regular = false
+  guard?: Guard
 ): Promise<Answer> {
   const path = (i: number) => fs.resolvePath('/', String(args[i]));
   const g = guard && { ...guard, fs };
@@ -203,8 +195,7 @@ async function fsCall(
   }
   switch (method) {
     case 'readFile': {
-      const at = regular ? await regularFile(fs, args[0]) : path(0);
-      const bytes = fresh(await fs.readFileBuffer(at));
+      const bytes = fresh(await fs.readFileBuffer(path(0)));
       return { result: bytes, transfer: [bytes.buffer] };
     }
     case 'writeFile':
