@@ -59,7 +59,7 @@
 
    Code (compared with this model; `npm run models -- --stamp ReleaseRequest` after comparing
    again):
-     src/release.ts requestRelease d7984311
+     src/release.ts requestRelease 0036a8b3
      src/release.ts kernelTabs 0e738714
      src/release.ts answered 503c7bf6
      src/fs/remote.ts RemoteWatch.releaseAsked 245a58a3
