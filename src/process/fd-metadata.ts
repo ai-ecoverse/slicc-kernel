@@ -10,6 +10,7 @@ interface MetadataFs {
   fchown?(fd: number, uid: number, gid: number): void;
   chmod?(path: string | object, mode: number, dontFollow?: boolean): void;
   fchmod?(fd: number, mode: number): void;
+  ftruncate?(fd: number, size: number): void;
   utime?(path: string, atime: number | null, mtime: number | null): void;
   sliccTouch?: boolean;
 }
@@ -23,7 +24,7 @@ function timeOf(value: number | null | undefined): number | null {
 }
 
 export function useKernelFdMetadata(Fs: ProcessFs, sys: ProcessSys, call: Call): void {
-  const { fdChown, fdChmod, fdUtimes } = sys;
+  const { fdChown, fdChmod, fdUtimes, fdResize } = sys;
   const meta = Fs as unknown as MetadataFs;
   const kernelFd = (stream: ProcessStream | null | undefined): number | undefined =>
     stream?.sliccKernelFile ? stream.sliccKernelFd : undefined;
@@ -83,6 +84,14 @@ export function useKernelFdMetadata(Fs: ProcessFs, sys: ProcessSys, call: Call):
       const kfd = metadataFd(Fs.getStream(fd));
       if (kfd === undefined) return fchmod(fd, mode);
       call(() => fdChmod.call(sys, kfd, mode & 0o7777));
+    };
+  }
+  if (fdResize && meta.ftruncate) {
+    const ftruncate = meta.ftruncate.bind(Fs);
+    meta.ftruncate = (fd, size) => {
+      const kfd = kernelFd(Fs.getStream(fd));
+      if (kfd === undefined || size < 0) return ftruncate(fd, size);
+      call(() => fdResize.call(sys, kfd, size));
     };
   }
   if (fdUtimes && meta.utime) {

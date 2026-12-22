@@ -1,0 +1,13 @@
+{
+  "name": "fallocfd",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "fallocfd": {
+        "glue": "bin/fallocfd",
+        "wasm": "bin/fallocfd.wasm"
+      }
+    }
+  }
+}
