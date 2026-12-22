@@ -8,6 +8,7 @@ import { fakeUplink } from '../../dist/testing.js';
 import { FdTable } from '../../src/kernel/fd-table.ts';
 import { LoopbackNet } from '../../src/kernel/socket.ts';
 import { socketSyscall } from '../../src/kernel/socket-syscalls.ts';
+import { dnsAnswer } from './cf/cloudflare-fixture/dns-answer.js';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 
@@ -20,6 +21,15 @@ async function install(kernel, name) {
       `/node_modules/@ai-ecoverse/${name}/${relative(fileURLToPath(base), file)}`,
       await readFile(file)
     );
+  }
+}
+
+async function installSocktest(kernel) {
+  const socktest = new URL('fixtures/socktest/', import.meta.url);
+  for (const file of await readdir(socktest, { recursive: true, withFileTypes: true })) {
+    const path = join(file.parentPath, file.name);
+    const to = `/node_modules/socktest/${relative(fileURLToPath(socktest), path)}`;
+    if (file.isFile()) await kernel.writeFile(to, await readFile(path));
   }
 }
 
@@ -192,12 +202,7 @@ for (const [name, options] of [
       await install(kernel, pkg);
     await kernel.users.add({ name: 'cone' });
     await program(kernel, 'netcalls', NETWORK_CALLS);
-    const socktest = new URL('fixtures/socktest/', import.meta.url);
-    for (const file of await readdir(socktest, { recursive: true, withFileTypes: true })) {
-      const path = join(file.parentPath, file.name);
-      const to = `/node_modules/socktest/${relative(fileURLToPath(socktest), path)}`;
-      if (file.isFile()) await kernel.writeFile(to, await readFile(path));
-    }
+    await installSocktest(kernel);
     const normal = await attachKernel(await kernel.connect({ user: 'cone' }));
     const limited = await attachKernel(await kernel.connect({ user: 'cone', network: false }));
     const server = await normal.spawn(['python3', '-c', SERVER], { cwd: '/tmp' });
@@ -279,6 +284,85 @@ for (const [name, options] of [
     assert.deepEqual([...new Set(calls)].sort(), needed);
     assert.equal(await normal.fs.readText('/tmp/served'), 'connected');
     await server.signal('SIGKILL');
+  });
+}
+
+const LOOKUP = `export default async (ctx) => {
+  const got = await ctx.net.resolve(ctx.argv[1], { family: 4 }).then((a) => a.join(), () => 'failed');
+  await ctx.write(1, got + '\\n');
+}`;
+
+const PYTHON_LOOKUP = `
+import socket, sys
+try: print(socket.getaddrinfo(sys.argv[1], 80, socket.AF_INET)[0][4][0])
+except socket.gaierror: print('failed')
+`;
+
+for (const [name, options] of [
+  ['', {}],
+  [" with emscripten: 'kernel'", { emscripten: 'kernel' }],
+  [' in the async host', { blocking: 'async', emscripten: 'kernel' }],
+]) {
+  test(`network: false gets no answer the kernel has cached for others, asks neither resolve nor fetch, and still reads /etc/hosts${name}`, {
+    timeout: 170_000,
+    skip: options.blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const calls = [];
+    const uplink = {
+      ...fakeUplink({ routes: { prefixes: [], exit: true } }),
+      resolve: async (name) => {
+        calls.push(`resolve ${name}`);
+        return name === 'uplink.test' ? { addresses: ['203.0.113.7'], ttl: 60 } : [];
+      },
+    };
+    const transport = {
+      traits: { manualRedirects: true, encodedBodies: true, maxRequestBody: 1 << 20 },
+      fetch: async (req) => {
+        calls.push('fetch');
+        const body = (async function* () {
+          yield dnsAnswer(req.body);
+        })();
+        const headers = [['content-type', 'application/dns-message']];
+        return { status: 200, statusText: 'OK', headers, body, cancel: async () => {} };
+      },
+    };
+    const kernel = await createNodeKernel({
+      users: 'enforce',
+      network: { uplink, transport, doh: 'https://dns.test/q' },
+      ...options,
+    });
+    t.after(() => kernel.terminate());
+    await install(kernel, 'wasix-python');
+    await installSocktest(kernel);
+    await program(kernel, 'lookup', LOOKUP);
+    await kernel.users.add({ name: 'cone' });
+    await kernel.writeFile('/etc/hosts', '127.0.0.1 localhost\n203.0.113.9 listed.test\n');
+    const normal = await attachKernel(await kernel.connect({ user: 'cone' }));
+    const limited = await attachKernel(await kernel.connect({ user: 'cone', network: false }));
+    const python = ['python3', '-c', PYTHON_LOOKUP];
+    const programs = options.blocking === 'async' ? [python] : [python, ['lookup']];
+    const lookup = async (client, argv, name) => {
+      const r = await client.run([...argv, name], { cwd: '/tmp' });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout.trim();
+    };
+    for (const [name, asked] of [
+      ['uplink.test', ['resolve uplink.test']],
+      ['example.com', ['resolve example.com', 'fetch']],
+    ]) {
+      const address = await lookup(normal, python, name);
+      assert.match(address, /^\d+\.\d+\.\d+\.\d+$/);
+      assert.deepEqual(calls.splice(0), asked);
+      for (const argv of programs) assert.equal(await lookup(limited, argv, name), 'failed', name);
+      const em = await limited.run(['socktest', 'http', name, '80', '/'], { cwd: '/tmp' });
+      assert.match(em.stdout, /^getaddrinfo: /);
+      for (const argv of programs) assert.equal(await lookup(normal, argv, name), address);
+      assert.deepEqual(calls, [], `${name} was cached, and nothing asked for it again`);
+    }
+    for (const client of [limited, normal])
+      for (const argv of programs)
+        assert.equal(await lookup(client, argv, 'listed.test'), '203.0.113.9');
+    assert.deepEqual(calls, []);
   });
 }
 
