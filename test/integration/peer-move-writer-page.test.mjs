@@ -54,31 +54,32 @@ async function started(page, script, ready) {
   }
 }
 
-test("a program's writes through a descriptor follow another tab's plain moves of its file, 120 of them, with no errors (#1454, #1442)", {
-  timeout: 600_000,
-}, async (t) => {
-  const { page } = await booted(chrome, t);
-  await installPackage(page, 'wasm-coreutils');
-  await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
-  const other = await peerTab(page);
-  assert.equal(
-    (await sh(page, 'rm -rf /root/rc && mkdir -p /root/rc && echo made')).stdout,
-    'made\n'
-  );
-  await started(page, WRITER, 'root/rc/ready');
-  const mover = await sh(
-    other,
-    'cd /root/rc || exit; n=0 s=0; for i in $(seq 1 60); do mv f g && mv g f || { s=$?; break; }; n=$((n + 1)); done; : > stop || exit; echo "moved $n"; exit $((s ? s : n != 60))'
-  );
-  const writer = await page.evaluate(() => window.writer);
-  const backed = await settled(backing(page, 'root/rc'));
-  console.log(`writer: ${writer.stdout.trim()} ${writer.stderr.trim()}`);
-  console.log(`mover: ${JSON.stringify(mover)}`);
-  console.log(`after: ${shown({ status: writer.status, backing: backed })}`);
-  assert.deepEqual(mover, { status: 0, stdout: 'moved 60\n', stderr: '' });
-  assert.match(writer.stdout, /^\d+ \{\}\n$/, 'the writer saw errors');
-  if (backed.error) throw backed.error;
-});
+for (const holdFiles of [false, true])
+  test(`a program's writes through a descriptor follow another tab's plain moves of its file, 120 of them, with no errors${holdFiles ? ', when both tabs hold the files their programs write (#2738)' : ''} (#1454, #1442)`, {
+    timeout: 600_000,
+  }, async (t) => {
+    const { page } = await booted(chrome, t, holdFiles ? { holdFiles: true } : {});
+    await installPackage(page, 'wasm-coreutils');
+    await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
+    const other = await peerTab(page, holdFiles ? { holdFiles: true } : {});
+    assert.equal(
+      (await sh(page, 'rm -rf /root/rc && mkdir -p /root/rc && echo made')).stdout,
+      'made\n'
+    );
+    await started(page, WRITER, 'root/rc/ready');
+    const mover = await sh(
+      other,
+      'cd /root/rc || exit; n=0 s=0; for i in $(seq 1 60); do mv f g && mv g f || { s=$?; break; }; n=$((n + 1)); done; : > stop || exit; echo "moved $n"; exit $((s ? s : n != 60))'
+    );
+    const writer = await page.evaluate(() => window.writer);
+    const backed = await settled(backing(page, 'root/rc'));
+    console.log(`writer: ${writer.stdout.trim()} ${writer.stderr.trim()}`);
+    console.log(`mover: ${JSON.stringify(mover)}`);
+    console.log(`after: ${shown({ status: writer.status, backing: backed })}`);
+    assert.deepEqual(mover, { status: 0, stdout: 'moved 60\n', stderr: '' });
+    assert.match(writer.stdout, /^\d+ \{\}\n$/, 'the writer saw errors');
+    if (backed.error) throw backed.error;
+  });
 
 const steer = (tab, msg) =>
   tab.evaluate(

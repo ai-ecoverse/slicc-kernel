@@ -27,6 +27,7 @@ import {
 import type { KeptFile, UnlinkHolder } from '../fs/unlinked.ts';
 import { view } from '../fs/view.ts';
 import { joinName, realDir, realTarget } from '../fs/walk.ts';
+import { HOLD_WRITE } from '../realm/sync-fs-wire.ts';
 import { DriverConnection, type DriverPortLike, errnoError } from './connection.ts';
 import type {
   DriverAttr,
@@ -169,19 +170,29 @@ function linkedTo(mount: Mount, path: string): (attr: DriverAttr | undefined) =>
 
 const within = (path: string, target: string) =>
   path === target || target === '/' || path.startsWith(`${target}/`);
+export type HeldWriter = (holds: HeldPaths, id: number, path: string, on: boolean) => void;
+
 export class HeldSet extends Set<HeldPaths> {
   private readonly idle: (path: string) => void;
   private readonly moved: ((from: string, to: string) => void) | undefined;
+  private readonly writer: HeldWriter | undefined;
 
-  constructor(idle: (path: string) => void, moved?: (from: string, to: string) => void) {
+  constructor(
+    idle: (path: string) => void,
+    moved?: (from: string, to: string) => void,
+    writer?: HeldWriter
+  ) {
     super();
     this.idle = idle;
     this.moved = moved;
+    this.writer = writer;
   }
 
   override add(holds: HeldPaths): this {
     holds.onIdle = this.idle;
     holds.onMoved = this.moved;
+    const { writer } = this;
+    if (writer) holds.onWriter = (id, path, on) => writer(holds, id, path, on);
     return super.add(holds);
   }
 
@@ -253,6 +264,14 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   private doubts = 0;
 
   onIdle?: (path: string) => void;
+
+  onWriter?: (id: number, path: string, on: boolean) => void;
+
+  private dropMode(id: number): void {
+    const mode = this.modes.get(id);
+    this.modes.delete(id);
+    if (mode !== undefined && mode & HOLD_WRITE) this.onWriter?.(id, '', false);
+  }
   onMoved?: (from: string, to: string) => void;
 
   keyOf(path: string): string {
@@ -442,6 +461,8 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
           ...(mounted && { mounted }),
         });
       if (made !== undefined) this.modes.set(made, access);
+      if (made !== undefined && access & HOLD_WRITE)
+        this.onWriter?.(made, this.handles.get(made) ?? path, true);
       return made;
     }
     this.holdWrite(path, on);
@@ -457,7 +478,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
       this.handles.delete(handle);
       this.retired.delete(handle);
       this.replaced.delete(handle);
-      this.modes.delete(handle);
+      this.dropMode(handle);
       this.keptHandles.delete(handle);
       if (kept) this.letGo(kept);
     }
@@ -469,7 +490,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
         this.handles.delete(id);
         this.retired.delete(id);
         this.replaced.delete(id);
-        this.modes.delete(id);
+        this.dropMode(id);
         this.refs.delete(id);
       }
       const kept = this.unlinked.get(key);

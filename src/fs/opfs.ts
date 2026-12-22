@@ -1,5 +1,6 @@
 import { SHARED_TTL_MS } from './changes.ts';
 import { FileBindings } from './file-bindings.ts';
+import { type HeldFile, HeldFiles } from './held-files.ts';
 import { bindDirectory, canClaimChild, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
 import {
   fillMissing,
@@ -26,6 +27,8 @@ import { PathMap } from './path-map.ts';
 import { PrivatePaths, PrivateRename } from './private-rename.ts';
 import { holdsProtected, isProtected } from './protect.ts';
 import {
+  type HoldAsk,
+  type HoldOutcome,
   type Joining,
   type KeepHandlers,
   type LockManagerLike,
@@ -489,23 +492,33 @@ function writeAll(access: SyncAccess, at: number, bytes: Uint8Array): void {
   }
 }
 
+function lockedOut(err: unknown): boolean {
+  const error = err as { name?: unknown; code?: unknown } | null;
+  return error?.code === 'EBUSY' || LOCKED.has(error?.name as string);
+}
+
+function accessed(access: SyncAccess, op: (io: Positioned) => unknown): void {
+  const extent = new Extent();
+  op({
+    write: (at, bytes) => {
+      writeAll(access, at, bytes);
+      extent.wrote(at + bytes.length);
+    },
+    truncate: (n) => {
+      access.truncate(n);
+      extent.cut(n);
+    },
+  });
+  access.flush();
+  if (access.getSize) extent.check(access.getSize());
+}
+
 async function positioned(handle: FileSystemFileHandle, op: (io: Positioned) => unknown) {
   const extent = new Extent();
   const access = await openSync(handle);
   if (access) {
     try {
-      op({
-        write: (at, bytes) => {
-          writeAll(access, at, bytes);
-          extent.wrote(at + bytes.length);
-        },
-        truncate: (n) => {
-          access.truncate(n);
-          extent.cut(n);
-        },
-      });
-      access.flush();
-      if (access.getSize) extent.check(access.getSize());
+      accessed(access, op);
     } finally {
       access.close();
     }
@@ -593,9 +606,10 @@ export class OpfsFs implements KernelFs {
     root: FileSystemDirectoryHandle,
     meta: MetaStore = new MemoryMeta(),
     channel?: string,
-    options: { ranged?: boolean; locks?: LockManagerLike | null } = {}
+    options: { ranged?: boolean; locks?: LockManagerLike | null; holdFiles?: boolean } = {}
   ) {
     this.root = root;
+    this.holding = options.holdFiles === true && channel !== undefined;
     this.objects = typeof (root as DirectoryIds).directoryIdAt === 'function';
     if (this.objects) {
       this.chmodDirectory = this.chmodBound;
@@ -613,8 +627,10 @@ export class OpfsFs implements KernelFs {
     this.remote =
       channel === undefined
         ? undefined
-        : new RemoteWatch(`${channel}:watch`, { locks: this.locks ?? null });
+        : new RemoteWatch(`${channel}:watch`, { locks: this.locks ?? null, holds: this.holding });
     if (this.remote) {
+      this.remote.holdPausing = (ask) => this.peerPausing(ask);
+      this.remote.unheld = () => void this.heldFiles.drop();
       this.remote.quiet = () => {
         const pending = [...this.inFlight];
         return this.quiet()
@@ -775,6 +791,112 @@ export class OpfsFs implements KernelFs {
 
   writesLanded(path: string): Promise<void> {
     return this.writesDrained(normalizePath(path));
+  }
+
+  private readonly holding: boolean;
+
+  private readonly heldFiles = new HeldFiles((path) => this.heldAccess(path));
+
+  private async heldAccess(path: string): Promise<SyncAccess | undefined> {
+    const found = await this.locate(path, true).catch(() => undefined);
+    if (found?.handle?.kind !== 'file') return undefined;
+    return openSync(found.handle as FileSystemFileHandle);
+  }
+
+  async holdWrite(path: string): Promise<HeldFile | undefined> {
+    if (!this.holding || !this.remote) return undefined;
+    const found = await this.locate(path, true).catch(() => undefined);
+    const handle = found?.handle;
+    if (!found || handle?.kind !== 'file' || !('createSyncAccessHandle' in handle))
+      return undefined;
+    const [entry] = await this.meta.get([found.path]);
+    if (entry?.fifo || entry?.socket) return undefined;
+    if (!(await this.remote.holdsAllowed())) return undefined;
+    this.heldFiles.enable();
+    return this.heldFiles.hold(found.path);
+  }
+
+  async pauseHolds(path: string): Promise<((replaced: boolean) => void) | undefined> {
+    if (!this.holding || this.heldFiles.size === 0) return undefined;
+    const resume = await this.heldFiles.pause(normalizePath(path));
+    return (replaced) => resume(replaced ? () => undefined : undefined);
+  }
+
+  private async peerPausing(ask: HoldAsk): Promise<(outcome: HoldOutcome) => void> {
+    const tree = normalizePath(ask.tree);
+    const resume = await this.heldFiles.pause(tree);
+    const to = typeof ask.to === 'string' ? normalizePath(ask.to) : ask.to;
+    const moved = (at: string) => (p: string) => at + p.slice(tree.length);
+    return (outcome) => {
+      if (!outcome.unknown) {
+        if (outcome.at === null) resume(() => undefined);
+        else if (typeof outcome.at === 'string') resume(moved(normalizePath(outcome.at)));
+        else resume();
+        return;
+      }
+      this.forget(tree);
+      void this.exists(tree).then(
+        (there) => resume(there || typeof to !== 'string' ? undefined : moved(to)),
+        () => resume()
+      );
+    };
+  }
+
+  private positionedAt(
+    target: string,
+    handle: FileSystemFileHandle,
+    op: (io: Positioned) => unknown
+  ): Promise<void> {
+    if (this.heldFiles.size === 0) return positioned(handle, op);
+    return this.heldFiles
+      .use(target, (access) => accessed(access, op))
+      .then((used) => (used ? undefined : positioned(handle, op)));
+  }
+
+  private async held<T>(
+    tree: string,
+    op: () => Promise<T>,
+    moved?: (path: string) => string | undefined
+  ): Promise<T> {
+    if (!this.holding || !this.remote) return op();
+    const own = this.heldFiles.size > 0 ? await this.heldFiles.pause(tree) : undefined;
+    const at = moved ? (moved(tree) ?? null) : undefined;
+    const remote = this.remote;
+    let peers: ((at?: string | null) => void) | undefined;
+    let ok = false;
+    try {
+      if (remote.heldWithin(tree).length > 0) peers = await remote.holdRelease(tree, at);
+      let result: T;
+      try {
+        result = await op();
+      } catch (err) {
+        if (peers || !lockedOut(err)) throw err;
+        peers = await remote.holdRelease(tree, at);
+        result = await op();
+      }
+      ok = true;
+      return result;
+    } finally {
+      peers?.(ok ? at : undefined);
+      own?.(ok ? moved : undefined);
+    }
+  }
+
+  private async heldMove<T>(
+    from: string,
+    to: string,
+    over: boolean,
+    op: () => Promise<T>
+  ): Promise<T> {
+    const onto = over && this.heldFiles.size > 0 ? await this.heldFiles.pause(to) : undefined;
+    let ok = false;
+    try {
+      const result = await this.held(from, op, (p) => to + p.slice(from.length));
+      ok = true;
+      return result;
+    } finally {
+      onto?.(ok ? () => undefined : undefined);
+    }
   }
 
   announceHolds(
@@ -2043,7 +2165,7 @@ export class OpfsFs implements KernelFs {
     try {
       await this.retrying(
         path,
-        () => this.io(positioned(handle, (io) => io.write(offset, bytes))),
+        () => this.io(this.positionedAt(target, handle, (io) => io.write(offset, bytes))),
         true
       );
     } finally {
@@ -2198,7 +2320,11 @@ export class OpfsFs implements KernelFs {
     await this.counting(target);
     this.wrote(handle);
     try {
-      await this.retrying(path, () => this.io(positioned(handle, (io) => io.truncate(size))), true);
+      await this.retrying(
+        path,
+        () => this.io(this.positionedAt(target, handle, (io) => io.truncate(size))),
+        true
+      );
     } finally {
       this.wrote(handle);
       await this.recounting(handle, target);
@@ -2209,11 +2335,15 @@ export class OpfsFs implements KernelFs {
   async writeSession(path: string, truncate: boolean): Promise<WriteSession> {
     const [handle, , target] = await this.fileFor(path);
     this.privateSession?.bind(target);
+    const resume = this.holding ? await this.heldFiles.pause(target) : undefined;
     const writable = await this.retrying(
       path,
       () => this.io(handle.createWritable({ keepExistingData: !truncate })),
       true
-    );
+    ).catch((err: unknown) => {
+      resume?.();
+      throw err;
+    });
     return {
       write: (at, bytes) =>
         writable
@@ -2227,10 +2357,13 @@ export class OpfsFs implements KernelFs {
         }),
       close: async () => {
         this.wrote(handle);
-        await writable.close().catch((err: unknown) => {
-          this.wrote(handle);
-          throw translate(err, path, 'commit', false);
-        });
+        await writable
+          .close()
+          .catch((err: unknown) => {
+            this.wrote(handle);
+            throw translate(err, path, 'commit', false);
+          })
+          .finally(() => resume?.());
         this.wrote(handle);
         this.committed(target);
       },
@@ -2313,9 +2446,11 @@ export class OpfsFs implements KernelFs {
     let writable: FileSystemWritableFileStream | undefined;
     this.wrote(file);
     try {
-      writable = await this.io(file.createWritable());
-      await writable.write(content as FileSystemWriteChunkType);
-      await writable.close();
+      await this.held(target, async () => {
+        writable = await this.io(file.createWritable());
+        await writable.write(content as FileSystemWriteChunkType);
+        await writable.close();
+      });
       if (typeof content !== 'string' && content.length >= CHECKED_BYTES) {
         const extent = new Extent();
         extent.cut(content.length);
@@ -2645,9 +2780,11 @@ export class OpfsFs implements KernelFs {
 
   private async removePhysical(path: string, recursive: boolean): Promise<void> {
     const [dir, name] = await this.parent(path);
-    await this.inDir(dir, (parent) =>
-      unlocked(name, () => this.io(parent.removeEntry(name, { recursive })))
-    ).catch((err: unknown) => {
+    const remove = () =>
+      this.inDir(dir, (parent) =>
+        unlocked(name, () => this.io(parent.removeEntry(name, { recursive })))
+      );
+    await this.held(normalizePath(path), remove, () => undefined).catch((err: unknown) => {
       throw translate(err, path);
     });
   }
@@ -2828,8 +2965,10 @@ export class OpfsFs implements KernelFs {
     const copying = needsCopy(source.handle as Handle, swap);
     const staged = resolvePath(parent.path, staging);
     if (this.usePrivateCopy(source.handle as Handle, copying))
-      return this.privateCopy(source, parent, destination, target?.handle, moving);
-    const place = async () => {
+      return this.heldMove(source.path, destination, target !== null, () =>
+        this.privateCopy(source, parent, destination, target?.handle, moving)
+      );
+    const placing = async () => {
       this.forget(destination);
       const root = { ino: sourceStat.ino, ...moving };
       const owned = lock ? { lock } : {};
@@ -2876,6 +3015,7 @@ export class OpfsFs implements KernelFs {
       this.changed(source.path, destination);
       this.touch(directoryStamp(), parentOf(source.path), parent.path);
     };
+    const place = () => this.heldMove(source.path, destination, target !== null, placing);
     if (!copying) return sourceStat.isDirectory ? place() : this.movingFile(source.path, place);
     if (this.remote && !this.locks) throw fsError('EBUSY', source.path);
     const { promise, resolve } = Promise.withResolvers<void>();
@@ -4504,9 +4644,12 @@ export class OpfsFs implements KernelFs {
         if (entry?.fifo || entry?.socket) throw fsError('ENXIO', to);
       }
       this.wrote(handle);
-      writable = await handle.createWritable();
-      await writable.write(file);
-      await writable.close();
+      const into = handle;
+      await this.held(target, async () => {
+        writable = await into.createWritable();
+        await writable.write(file);
+        await writable.close();
+      });
     } catch (err) {
       await writable?.abort().catch(() => undefined);
       if (created) await PLAIN.rm.call(this, target, { file: true }).catch(() => undefined);

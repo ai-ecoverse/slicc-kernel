@@ -262,6 +262,7 @@ export interface KernelOptions {
   approve?: ApproveHook;
   protect?: Protection;
   loopSignals?: boolean;
+  holdFiles?: boolean;
 }
 
 interface HostfsRequest {
@@ -467,6 +468,9 @@ async function insertCall(
 const loopSignalsOf = (on: boolean | undefined): { loopSignals?: true } =>
   on === true ? { loopSignals: true } : {};
 
+const holdFilesOf = (on: boolean | undefined): { holdFiles?: true } =>
+  on === true ? { holdFiles: true } : {};
+
 async function initCall(
   options: KernelOptions,
   transport: NetworkTransport | undefined
@@ -491,6 +495,7 @@ async function initCall(
     ...dmiOption(options.dmi),
     ...(options.timeZone !== undefined ? { timeZone: options.timeZone } : {}),
     ...loopSignalsOf(options.loopSignals),
+    ...holdFilesOf(options.holdFiles),
     users: options.users === undefined ? DEFAULT_USERS : options.users,
     ...(options.onDenial ? { denials: true } : {}),
     ...(hooks.request ? { sealed: true } : {}),

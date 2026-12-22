@@ -5,6 +5,7 @@ import { booted, ok } from './kernel.mjs';
 import { peerTab, sh } from './rename-tabs.mjs';
 
 const chrome = await launch();
+const HOLD = { holdFiles: true };
 after(() => chrome.close());
 
 const HOLDER = [
@@ -148,10 +149,10 @@ const FLOWS = [
   ],
 ];
 
-test('a page or service worker that writes, removes or moves a file a kernel program holds open for writing, without requestRelease, gets NoModificationAllowedError at once, the file stays as it was, and the program keeps writing to it (#2449, #2675, #2676)', {
+test('with holdFiles in every kernel tab, a page or service worker that writes, removes or moves a file a kernel program holds open for writing, without requestRelease, gets NoModificationAllowedError at once, the file stays as it was, and the program keeps writing to it (#2449, #2675, #2676)', {
   timeout: 600_000,
 }, async (t) => {
-  const { page } = await booted(chrome, t);
+  const { page } = await booted(chrome, t, HOLD);
   assert.deepEqual(await sh(page, HOLDER), ok('installed\n'));
   const got = [];
   for (const [i, [what, op, path, inside, mode]] of FLOWS.entries()) {
@@ -202,8 +203,8 @@ test('a page or service worker that writes, removes or moves a file a kernel pro
 test('the hold ends when the program closes the file, so the page can write it after, and when the tab running the program closes', {
   timeout: 300_000,
 }, async (t) => {
-  const { page } = await booted(chrome, t);
-  const other = await peerTab(page);
+  const { page } = await booted(chrome, t, HOLD);
+  const other = await peerTab(page, HOLD);
   assert.deepEqual(await sh(page, HOLDER), ok('installed\n'));
   assert.deepEqual(
     await sh(
@@ -259,8 +260,8 @@ for (const [where, peer] of [
   test(`a kernel's mv, rm and rewrite of a file a program holds open for writing in ${where} succeed, and the program's writes follow the moved file, keep the removed one and land in the rewritten one (#2738)`, {
     timeout: 300_000,
   }, async (t) => {
-    const { page } = await booted(chrome, t);
-    const other = peer ? await peerTab(page) : page;
+    const { page } = await booted(chrome, t, HOLD);
+    const other = peer ? await peerTab(page, HOLD) : page;
     assert.deepEqual(await sh(page, HOLDER), ok('installed\n'));
     const got = {};
     for (const [step, script] of [
@@ -300,3 +301,99 @@ for (const [where, peer] of [
       rewrite: { ran: ok('done\n'), old: 'write=ok close=ok', f: 'LATE' },
     });
   });
+
+async function heldBy(tab, file, dir) {
+  await tab.evaluate(
+    ([f, d]) => {
+      window.holdings ??= {};
+      window.holdings[d] = window.kernel.run(['holder', f, d, 'rw'], { cwd: '/' });
+    },
+    [file, dir]
+  );
+}
+
+async function letGo(page, tab, dir) {
+  await page.evaluate((p) => window.opfs.write(p, ''), `${dir.slice(1)}/made`);
+  const held = await tab.evaluate((d) => window.holdings[d], dir);
+  assert.equal(held.status, 0, held.stderr);
+}
+
+for (const [what, options, peer] of [
+  ['without holdFiles, Chrome behaves as before: the page', {}, null],
+  [
+    'when another kernel tab on the root runs without holdFiles, a tab with it holds nothing: the page',
+    HOLD,
+    {},
+  ],
+])
+  test(`${what} writes a file a program holds open for writing`, {
+    timeout: 300_000,
+  }, async (t) => {
+    const { page } = await booted(chrome, t, options);
+    if (peer) await peerTab(page, peer);
+    assert.deepEqual(await sh(page, HOLDER), ok('installed\n'));
+    assert.deepEqual(
+      await sh(page, 'mkdir -p /root/hho /os/hho && printf ORIGINAL > /os/hho/a && echo ready'),
+      ok('ready\n')
+    );
+    await heldBy(page, '/os/hho/a', '/root/hho');
+    await until(page, '/root/hho/opened');
+    const tried = await outside(page, 'restore', '/os/hho/a');
+    await letGo(page, page, '/root/hho');
+    assert.deepEqual(tried, { error: null, fast: true });
+  });
+
+test('a kernel tab without holdFiles that starts while files are held makes every tab let go of them, and once it closes only files opened after hold again', {
+  timeout: 300_000,
+}, async (t) => {
+  const { page } = await booted(chrome, t, HOLD);
+  assert.deepEqual(await sh(page, HOLDER), ok('installed\n'));
+  assert.deepEqual(
+    await sh(
+      page,
+      'mkdir -p /root/hha /root/hhb /os/hha && printf ORIGINAL > /os/hha/a && printf ORIGINAL > /os/hha/b && echo ready'
+    ),
+    ok('ready\n')
+  );
+  await heldBy(page, '/os/hha/a', '/root/hha');
+  await until(page, '/root/hha/opened');
+  const before = await outside(page, 'restore', '/os/hha/a');
+  const plain = await peerTab(page);
+  let dropped;
+  for (let i = 0; i < 100; i++) {
+    dropped = await outside(page, 'restore', '/os/hha/a');
+    if (dropped.error === null) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  await plain.close();
+  const tabs = () =>
+    page.evaluate(async () => {
+      const held = (await navigator.locks.query()).held ?? [];
+      return held.filter((lock) => lock.name.startsWith('slicc-kernel-dirs:slicc-kernel:watch:'))
+        .length;
+    });
+  for (let i = 0; i < 100 && (await tabs()) > 1; i++) await new Promise((r) => setTimeout(r, 50));
+  await new Promise((r) => setTimeout(r, 1200));
+  await heldBy(page, '/os/hha/b', '/root/hhb');
+  await until(page, '/root/hhb/opened');
+  const fresh = await outside(page, 'restore', '/os/hha/b');
+  const old = await outside(page, 'outsideNew', '/os/hha/a');
+  await letGo(page, page, '/root/hha');
+  await letGo(page, page, '/root/hhb');
+  assert.deepEqual(
+    {
+      before: before.error,
+      dropped: dropped.error,
+      fresh: fresh.error,
+      old: old.error,
+      b: await stored(page, '/os/hha/b'),
+    },
+    {
+      before: 'NoModificationAllowedError',
+      dropped: null,
+      fresh: 'NoModificationAllowedError',
+      old: null,
+      b: 'LATEGEDL',
+    }
+  );
+});

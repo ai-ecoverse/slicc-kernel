@@ -675,6 +675,8 @@ export class VfsNodes implements UnlinkHolder {
   movedAway: ((from: string, to: string) => void) | undefined;
   opened: ((node: VfsNode) => void) | undefined;
 
+  writing: ((node: VfsNode, on: boolean) => void) | undefined;
+
   dirtied: ((delta: number) => void) | undefined;
 
   crowded: ((path: string) => boolean) | undefined;
@@ -933,7 +935,7 @@ export class VfsNodes implements UnlinkHolder {
     }
     if (dev !== undefined && node.dev === dev && node.ino === ino) node.rememberSize(heldSize);
     node.opens++;
-    if (writable) node.writers++;
+    if (writable && ++node.writers === 1) this.writing?.(node, true);
     if (node.opens === 1) this.opened?.(node);
     return node;
   }
@@ -958,7 +960,7 @@ export class VfsNodes implements UnlinkHolder {
     }
     if (bound !== undefined) node.bound ??= bound;
     node.opens++;
-    if (writable) node.writers++;
+    if (writable && ++node.writers === 1) this.writing?.(node, true);
     if (node.opens === 1) this.opened?.(node);
     return node;
   }
@@ -976,7 +978,7 @@ export class VfsNodes implements UnlinkHolder {
 
   closed(node: VfsNode, writable = false): void {
     node.opens--;
-    if (writable) node.writers--;
+    if (writable && --node.writers === 0) this.writing?.(node, false);
     if (node.opens > 0) {
       if (writable && node.writers === 0) this.onClosed?.(node.path);
       return;
