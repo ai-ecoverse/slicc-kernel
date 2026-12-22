@@ -94,7 +94,7 @@ function classified(all, from) {
 export function stress(holdFiles) {
   const options = { worker: WORKER, ...(holdFiles ? { holdFiles: true } : {}) };
   let chrome;
-  const opened = launch().then((c) => (chrome = c));
+  const opened = process.env.SLICC_STRESS && launch().then((c) => (chrome = c));
   after(() => chrome?.close());
   for (const [where, peer] of [
     ['another tab', true],
@@ -102,6 +102,7 @@ export function stress(holdFiles) {
   ])
     test(`stress: a rewrite from ${where}, then the program's write, ${holdFiles ? 'with' : 'without'} holdFiles`, {
       timeout: BUDGET_MS + 240_000,
+      skip: process.env.SLICC_STRESS ? false : 'set SLICC_STRESS to run the stress',
     }, async (t) => {
       const { page } = await booted(await opened, t, options);
       const other = peer ? await peerTab(page, options) : page;
