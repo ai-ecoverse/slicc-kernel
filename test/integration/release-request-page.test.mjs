@@ -312,3 +312,51 @@ test('requestRelease from a page while no kernel tab is open on the root: a kern
     }
   );
 });
+
+test("requestRelease given the root a kernel was created with, a directory under the page's OPFS, asks that kernel's tabs, so its program's descriptor answers ESTALE after instead of writing into the page's new file", {
+  timeout: 300_000,
+}, async (t) => {
+  const { page } = await booted(chrome, t);
+  const tab = await page.tab();
+  await tab.goto('/');
+  await tab.until(() => typeof window.secondKernel === 'function');
+  await tab.evaluate(async () => {
+    const top = await navigator.storage.getDirectory();
+    const sub = await top.getDirectoryHandle('rr-sub', { create: true });
+    await window.secondKernel({ root: sub }, 'kernel');
+  });
+  assert.deepEqual(await sh(tab, HOLDER), ok('installed\n'));
+  assert.deepEqual(
+    await sh(tab, 'mkdir -p /rr && printf ORIGINAL > /rr/k && echo ready'),
+    ok('ready\n')
+  );
+  await tab.evaluate(() => {
+    window.holding = window.kernel.run(['holder', '/rr/k', '/rr', 'rw'], { cwd: '/' });
+  });
+  await until(page, '/rr-sub/rr/opened');
+  const answer = await page.evaluate(async () => {
+    const { requestRelease } = await import('/dist/index.js');
+    const top = await navigator.storage.getDirectory();
+    const sub = await top.getDirectoryHandle('rr-sub');
+    return requestRelease('/rr/k', { reason: 'replace', root: sub }, async () => {
+      const file = await (await sub.getDirectoryHandle('rr')).getFileHandle('k');
+      const w = await file.createWritable();
+      await w.write('RESTORED');
+      await w.close();
+    }).then(
+      () => 'released',
+      (err) => err.name
+    );
+  });
+  await page.evaluate(() => window.opfs.write('rr-sub/rr/made', ''));
+  const held = await tab.evaluate(() => window.holding);
+  assert.equal(held.status, 0, held.stderr);
+  assert.deepEqual(
+    {
+      answer,
+      old: await stored(page, '/rr-sub/rr/closed'),
+      at: await stored(page, '/rr-sub/rr/k'),
+    },
+    { answer: 'released', old: 'write=ESTALE close=ok', at: 'RESTORED' }
+  );
+});
