@@ -1165,9 +1165,9 @@ export async function refuseReadonly(
   path: string,
   flags: number,
   opts: { create?: boolean; truncate?: boolean } = {}
-): Promise<void> {
+): Promise<boolean | undefined> {
   const writes = (flags & O_ACCMODE) !== 0 || opts.truncate === true;
-  if ((!writes && !opts.create) || !fs.stat) return;
+  if ((!writes && !opts.create) || !fs.stat) return undefined;
   const stat = (p: string) =>
     fs.stat?.(p).catch((err: unknown) => {
       const code = (err as { code?: unknown } | null)?.code;
@@ -1175,9 +1175,10 @@ export async function refuseReadonly(
       throw err;
     });
   const own = await stat(path);
-  if (own && !writes) return;
+  if (own && !writes) return true;
   const st = own ?? (await stat(await targetDir(fs, path)));
   if (st?.readonly) throw new KernelError('EROFS');
+  return own !== undefined;
 }
 
 const baseName = (path: string) => path.slice(path.lastIndexOf('/') + 1);

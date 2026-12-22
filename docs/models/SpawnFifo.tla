@@ -47,7 +47,7 @@
    src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
    src/kernel/process.ts WasmProcess.spawnOpen ee16676c
    src/kernel/process.ts WasmProcess.openNamed a5e93e76
-   src/kernel/process.ts WasmProcess.openChecked 2d1f89fe
+   src/kernel/process.ts WasmProcess.openChecked 0c9a16fe
    src/kernel/process.ts WasmProcess.bindNamedFifo 1b8e35ca
    src/kernel/process.ts WasmProcess.bindFifo 3b64b7c2
    src/kernel/process.ts WasmProcess.openVfs f040ed38

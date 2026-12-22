@@ -1989,8 +1989,7 @@ export class WasmProcess {
     const guard = operationGuard(req.handle === undefined ? this.guarded() : undefined);
     const alias = await this.openAlias(req, guard);
     if (alias !== undefined) return alias;
-    const there = await this.presentFor(req);
-    await this.protectOpen(req);
+    const there = await this.protectOpen(req);
     const checked = await this.mayOpen(req, guard);
     if (req.fifo && !req.exclusive && !(req.flags & O_PATH)) {
       const opened = await this.bindNamedFifo(req, cancelled);
@@ -2029,13 +2028,6 @@ export class WasmProcess {
       throw err;
     }
     return fd;
-  }
-
-  private async presentFor(
-    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>
-  ): Promise<boolean | undefined> {
-    if (!req.create || req.exclusive) return undefined;
-    return present(this.options.fs, req.path, true).catch(() => undefined);
   }
 
   private async openExclusive(
@@ -2193,13 +2185,15 @@ export class WasmProcess {
     if (writesData(req)) await this.options.fs.mayWrite?.(path);
   }
 
-  private async protectOpen(req: Extract<FdSyscall, { op: 'fd-open-vfs' }>): Promise<void> {
+  private async protectOpen(
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>
+  ): Promise<boolean | undefined> {
     const { fs } = this.options;
-    if (req.flags & O_PATH) return;
+    if (req.flags & O_PATH) return undefined;
     if (req.exclusive && (await present(fs, req.path, false))) throw new KernelError('EEXIST');
     if (unfollowed(req)) await notLink(fs, req.path);
     if (this.writesAt(req)) await fs.mayChange?.(req.path, !req.exclusive && !req.nofollow);
-    await refuseReadonly(fs, req.path, req.flags, req);
+    return refuseReadonly(fs, req.path, req.flags, req);
   }
 
   private writesAt(req: Extract<FdSyscall, { op: 'fd-open-vfs' }>): boolean {

@@ -9,8 +9,8 @@
    PeerMake     the other tab makes the file with its bytes, its owner and mode. A kernel makes it
                 under the create lock; a whole-file write takes it too (OpfsFs.madeAmongPeers).
    PeerRemove   the other tab removes it.
-   Look         the open looks whether the file is there (presentFor) and then checks what it may
-                do: create in the directory, or open this file (protectOpen, mayOpen).
+   Look         the open looks whether the file is there (protectOpen, refuseReadonly) and then
+                checks what it may do: create in the directory, or open this file (mayOpen).
    Again        with the name's turn in this kernel (onEntry), it looks again (openOrCreate). With
                 FixRecheck, another answer than before starts the open again from Look.
    Make         nothing was there: it creates the file (VfsNodes.createNew). FixAtomic: only if
@@ -32,14 +32,15 @@
    Bounds: Makes files made by the other tab, Tries starts of the open, one name. Left out: two
    opens in one kernel, which take turns (onEntry); the other tab removing the file that was
    checked, or the one this open just made, and making another before the open, which any open by
-   name may meet; and in Chrome a page that makes the file itself, without the kernel and so
-   without the lock: OPFS has no exclusive create, so such a file keeps its bytes but may get the
-   open's owner and mode.
+   name may meet; and writers that take no part in the lock. The create is one step because the
+   root has an exclusive create, or, on OPFS, which has none, because it takes a lock that
+   exclusive creates and whole-file writes of the other kernels take too.
 
    Code (compared with this model; `npm run models -- --stamp OpenCreate` after comparing again):
      src/kernel/process.ts WasmProcess.openNamed a5e93e76
-     src/kernel/process.ts WasmProcess.openChecked 2d1f89fe
-     src/kernel/process.ts WasmProcess.presentFor 237291ad
+     src/kernel/process.ts WasmProcess.openChecked 0c9a16fe
+     src/kernel/process.ts WasmProcess.protectOpen 4e7f09f3
+     src/kernel/vfs-file.ts refuseReadonly d603aedd
      src/kernel/process.ts WasmProcess.openOrCreate d94946b5
      src/kernel/vfs-file.ts VfsNodes.createNew dcecab04
      src/kernel/vfs-file.ts VfsNodes.claimed 47af201e
