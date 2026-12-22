@@ -116,7 +116,7 @@ test(
     const plain = await booted(t);
     await plain.kernel.sealed.setPlaceholders([PLACEHOLDER]);
     assert.deepEqual((await plain.ask(PLACEHOLDER)).said, ['EACCES']);
-    assert.match((await plain.curl(header)).said, /^refused: /);
+    assert.match((await plain.curl(header)).said, /refused: this request has a sealed placeholder/);
     assert.deepEqual(plain.calls, []);
 
     const asked = [];

@@ -54,7 +54,7 @@ test('the fetch, websocket, dial and udp hooks on the page get the calling proce
           websocket: true,
         },
         fetch: (_, owner, stamp, caller) => {
-          calls.push(['fetch', caller, owner, stamp]);
+          calls.push(['fetch', caller, owner, stamp === undefined]);
           return Promise.reject(new Error('mock'));
         },
         websocket: (_, owner, caller) => {
@@ -100,7 +100,7 @@ test('the fetch, websocket, dial and udp hooks on the page get the calling proce
       { pid, uid, gid, user: 'worker', groups, users: 'enforce', tag: TAG },
     ])
   );
-  assert.deepEqual(got.processes[0].slice(2), [got.pid, undefined]);
+  assert.deepEqual(got.processes[0].slice(2), [got.pid, true]);
   assert.equal(got.processes[1][2], got.pid);
   assert.deepEqual(got.claimed, [['websocket', 'undefined', 'undefined']]);
 });
