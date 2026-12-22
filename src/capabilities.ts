@@ -6,7 +6,10 @@ const CONNECT = {
   readonly: 'connect-readonly',
 } as const;
 
-export const KERNEL_CAPABILITIES: readonly string[] = Object.freeze(Object.values(CONNECT));
+export const KERNEL_CAPABILITIES: readonly string[] = Object.freeze([
+  ...Object.values(CONNECT),
+  'users-remove',
+]);
 
 export const PORT_CAPABILITIES: readonly string[] = Object.freeze([]);
 

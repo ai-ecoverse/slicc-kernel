@@ -104,6 +104,8 @@ export interface WasmWorkerLike {
 }
 
 export interface SpawnWasmOptions {
+  entering?: WasmProcessOptions['entering'];
+  entered?: WasmProcessOptions['entered'];
   pid: number;
   hostname?: string | undefined;
   boot?: number;
@@ -655,6 +657,8 @@ export function processOptions(
 ): WasmProcessOptions {
   return {
     ...inherited(opts),
+    entering: opts.entering,
+    entered: opts.entered,
     directoryTickets: DirectoryTickets.forGlue(opts.program, opts.fds),
     perCallNonblock: opts.program.abi === 'js',
     atRoot: opts.atRoot,
