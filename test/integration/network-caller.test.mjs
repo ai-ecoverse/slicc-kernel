@@ -3,9 +3,15 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { attachKernel, createNodeKernel } from '../../dist/node.js';
+import { attachKernel, createNodeKernel, fetchTransport } from '../../dist/node.js';
 import { fakeUplink } from '../../dist/testing.js';
 import { OpfsFs } from '../../src/fs/opfs.ts';
+import { userCred } from '../../src/kernel/cred.ts';
+import { FdTable, KernelError } from '../../src/kernel/fd-table.ts';
+import { Routes } from '../../src/kernel/net/routes.ts';
+import { WasmProcess } from '../../src/kernel/process.ts';
+import { SealedBroker } from '../../src/kernel/sealed.ts';
+import { LoopbackNet } from '../../src/kernel/socket.ts';
 import { Launcher } from '../../src/launcher.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 
@@ -14,6 +20,7 @@ const HOST = '192.0.2.7';
 const TAG = 'synthetic-tag';
 const WS_URL = 'wss://sockets.test/feed';
 const TIMEOUT = { timeout: 120_000 };
+const CLAIMED = { pid: 1, ppid: 0, uid: 0, gid: 0, groups: [0], users: 'enforce' };
 
 const HOSTS = [
   ['', {}],
@@ -282,14 +289,13 @@ test(
 
     const client = await attachKernel(await kernel.connect({ tag: TAG }));
     t.after(() => client.close());
-    const forged = { pid: 1, ppid: 0, uid: 0, gid: 0, groups: [0], users: 'enforce' };
     const request = {
       url: WS_URL,
       protocols: [],
       headers: [],
       signal: new AbortController().signal,
     };
-    await assert.rejects(client.transport.websocket(request, 1, forged), { code: 'EHOSTUNREACH' });
+    await assert.rejects(client.transport.websocket(request, 1, CLAIMED), { code: 'EHOSTUNREACH' });
     assert.deepEqual(mock.callers(), [['websocket', undefined]]);
 
     await run('asker', 'proxy');
@@ -351,6 +357,8 @@ test('a WebSocket of a process the kernel no longer knows fails with ESRCH and r
       url: WS_URL,
       protocols: [],
       headers: [],
+      owner: 1,
+      stamp: CLAIMED,
     });
     return (await http.syscall({ op: 'net-ws-ready', handle: json })).errno;
   };
@@ -363,3 +371,101 @@ test('a WebSocket of a process the kernel no longer knows fails with ESRCH and r
   assert.equal(await open(), 'ESRCH');
   assert.deepEqual(mock.seen, []);
 });
+
+test('a TCP dial or a UDP send of a process that cannot be looked up fails with ESRCH and reaches no hook, and another process sharing the socket is asked for itself', async () => {
+  const { uplink, callers, seen } = hooks();
+  const net = new LoopbackNet();
+  const routes = new Routes(false);
+  routes.set({ prefixes: [], exit: true });
+  net.useUplink({ uplink, routes });
+  const start = (pid, identity, fds = new FdTable()) =>
+    new WasmProcess(pid, fds, {
+      fs: new OpfsFs(memoryRoot()),
+      net,
+      sealed: new SealedBroker(undefined, 'enforce'),
+      cred: userCred(1000, 1000),
+      identity,
+    });
+  let lookup = async () => ({ pid: 81, ppid: 1 });
+  const lost = start(81, () => lookup());
+  const json = async (process, req) => {
+    const r = await process.syscall(req);
+    assert.ok(r.ok, JSON.stringify(r));
+    return r.json;
+  };
+  const addr = { family: 'inet', host: HOST, port: 9 };
+  const web = { ...addr, port: 80 };
+  const body = new TextEncoder().encode('synthetic');
+  const tcp = () => json(lost, { op: 'sock-open', domain: 'inet' });
+  const udp = () => json(lost, { op: 'sock-open', domain: 'inet', type: 'dgram' });
+  const steps = {
+    connect: async () => ({ op: 'sock-connect', fd: await tcp(), addr: web, nonblock: false }),
+    'nonblocking connect': async () => ({
+      op: 'sock-connect',
+      fd: await tcp(),
+      addr: web,
+      nonblock: true,
+    }),
+    sendto: async () => ({ op: 'sock-sendto', fd: await udp(), addr, body, nonblock: false }),
+    write: async () => {
+      const fd = await udp();
+      await json(lost, { op: 'sock-connect', fd, addr, nonblock: false });
+      return { op: 'fd-write', fd, body };
+    },
+  };
+  const claiming = { caller: CLAIMED, stamp: CLAIMED };
+  const known = lookup;
+  const unknown = async () => {
+    throw new KernelError('ESRCH');
+  };
+  for (const [name, step] of Object.entries(steps)) {
+    const failing = { ...(await step()), ...claiming };
+    lookup = unknown;
+    assert.deepEqual([name, (await lost.syscall(failing)).errno], [name, 'ESRCH']);
+    assert.deepEqual([name, seen], [name, []]);
+    lookup = known;
+    const nonblock = name === 'nonblocking connect';
+    const got = await lost.syscall({ ...(await step()), ...claiming });
+    assert.deepEqual([name, got.ok || got.errno], [name, nonblock ? 'EINPROGRESS' : true]);
+    assert.deepEqual(
+      callers().map(([hook, who]) => [hook, who.pid, who.uid]),
+      [[name.endsWith('connect') ? 'dial' : 'udp', 81, 1000]]
+    );
+  }
+
+  const fd = await udp();
+  const other = start(82, async () => ({ pid: 82, ppid: 81 }), lost.fds.fork());
+  const held = Promise.withResolvers();
+  lookup = () => held.promise;
+  const send = { op: 'sock-sendto', fd, addr, body, nonblock: false };
+  const ending = lost.syscall(send);
+  await lost.exit();
+  held.resolve({ pid: 81, ppid: 1 });
+  assert.equal((await ending).ok, false);
+  assert.deepEqual(seen, []);
+  assert.equal(await json(other, send), body.length);
+  assert.deepEqual(
+    callers().map(([hook, who]) => [hook, who.pid]),
+    [['udp', 82]]
+  );
+  await other.exit();
+});
+
+test(
+  'the caller stays with the hook: a fetchTransport WebSocket sends nothing about it',
+  TIMEOUT,
+  async (t) => {
+    const opened = [];
+    class MockSocket {
+      constructor(...args) {
+        opened.push(args);
+        throw new Error('mock');
+      }
+    }
+    const transport = fetchTransport({ webSocket: MockSocket, webSocketHeaders: true });
+    const kernel = await booted(t, { transport }, {});
+    const run = await connected(t, kernel, { tag: TAG });
+    await run('asker', 'websocket');
+    assert.deepEqual(opened, [[WS_URL, { protocols: ['feed'], headers: {} }]]);
+  }
+);

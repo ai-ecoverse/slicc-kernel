@@ -2312,7 +2312,15 @@ export class WasmProcess {
     }
   }
 
-  private readonly caller: CallerOf = () => this.sealedCaller();
+  connectorStamp(): Promise<SealedCaller> {
+    return this.sealedCaller();
+  }
+
+  private readonly caller: CallerOf = async () => {
+    const caller = await this.sealedCaller();
+    if (this.dying) throw new KernelError('ESRCH');
+    return caller;
+  };
 
   private async sealedCaller(): Promise<SealedCaller> {
     const shown = await this.options.identity?.();
@@ -3548,7 +3556,8 @@ export class WasmProcess {
       cancelled,
       resolve: (name, family, blocking) => resolver.resolve(name, family, blocking),
       cred: () => ({ pid: this.pid, uid: this.cred.euid, gid: this.cred.egid }),
-      stamp: this.caller,
+      stamp: () => this.connectorStamp(),
+      caller: this.caller,
       sealed: this.options.sealed,
       names: socketNames({
         fs: this.heldFs() as KernelFs,

@@ -7,6 +7,7 @@ import {
   type PollState,
 } from './fd-table.ts';
 import { carriesUdp, type NetworkUplink, type UplinkUdp } from './net/uplink.ts';
+import type { SealedCaller } from './sealed.ts';
 import { Changes, canonicalHost, type LoopbackNet, type SockAddr } from './socket.ts';
 
 export type InetAddr = Extract<SockAddr, { family: 'inet' }>;
@@ -154,26 +155,24 @@ export class KernelDgram implements KernelFile {
     return bytes.length;
   }
 
-  private async openFlow(
-    uplink: NetworkUplink,
-    family: 4 | 6,
-    caller?: CallerOf
-  ): Promise<UplinkUdp> {
-    if (!uplink.udp) throw new KernelError('ENETUNREACH');
-    const opener = await caller?.();
-    if (!opener) throw new KernelError('ESRCH');
-    if (this.closed) throw new KernelError('EBADF');
-    return uplink.udp({ family, signal: this.stop.signal }, opener);
-  }
-
-  private uplinkSocket(
+  private async uplinkSocket(
     uplink: NetworkUplink,
     family: 4 | 6,
     caller?: CallerOf
   ): Promise<UplinkUdp> {
     const known = this.uplinks.get(family);
     if (known !== undefined) return known;
-    const opening = this.openFlow(uplink, family, caller);
+    const opener = await caller?.();
+    if (!opener) throw new KernelError('ESRCH');
+    if (this.closed) throw new KernelError('EBADF');
+    return this.uplinks.get(family) ?? this.openFlow(uplink, family, opener);
+  }
+
+  private openFlow(uplink: NetworkUplink, family: 4 | 6, opener: SealedCaller): Promise<UplinkUdp> {
+    const opening = Promise.resolve().then(() => {
+      if (!uplink.udp) throw new KernelError('ENETUNREACH');
+      return uplink.udp({ family, signal: this.stop.signal }, opener);
+    });
     this.uplinks.set(family, opening);
     opening.then(
       (socket) => {

@@ -393,7 +393,10 @@ export class KernelSocket implements KernelFile {
     if (addr.family !== this.domain) throw new KernelError('EAFNOSUPPORT');
     this.failed = undefined;
     const route = viaUplink && addr.family === 'inet' ? this.net.uplinkFor(addr.host) : undefined;
-    if (route) return this.dial(addr as Extract<SockAddr, { family: 'inet' }>, route, stamp);
+    if (route) {
+      if (!stamp) throw new KernelError('ESRCH');
+      return this.dial(addr as Extract<SockAddr, { family: 'inet' }>, route, stamp);
+    }
     const target = this.net.target(addr, name);
     if (!this.local) {
       if (addr.family === 'inet') {
@@ -462,7 +465,7 @@ export class KernelSocket implements KernelFile {
   connectSecure(
     addr: Extract<SockAddr, { family: 'inet' }>,
     route: UplinkRoute,
-    caller: SealedCaller | undefined,
+    caller: SealedCaller,
     secure: (conn: SwitchConn) => Promise<void>
   ): Promise<void> {
     if (this.state !== 'open') throw new KernelError('EISCONN');
@@ -559,7 +562,7 @@ export class KernelSocket implements KernelFile {
   private dial(
     addr: Extract<SockAddr, { family: 'inet' }>,
     route: UplinkRoute,
-    caller: SealedCaller | undefined,
+    caller: SealedCaller,
     secure?: (conn: SwitchConn) => Promise<void>
   ): Promise<void> {
     this.state = 'connecting';
@@ -835,11 +838,10 @@ export class LoopbackNet {
   get originsStamped(): boolean {
     return this.proxyStamped !== undefined;
   }
-  asksCaller(addr: SockAddr): boolean {
-    if (addr.family === 'inet' && this.uplinkFor(addr.host)) return true;
-    return this.stampsPeers(addr);
+  dials(addr: SockAddr): boolean {
+    return addr.family === 'inet' && this.uplinkFor(addr.host) !== undefined;
   }
-  private stampsPeers(addr: SockAddr): boolean {
+  stampsPeers(addr: SockAddr): boolean {
     if (addr.family !== 'inet' || !isLoopback(canonicalHost(addr.host))) return false;
     return (
       this.facades.has(addr.port) || this.stamped.has(addr.port) || this.proxyStamped === addr.port

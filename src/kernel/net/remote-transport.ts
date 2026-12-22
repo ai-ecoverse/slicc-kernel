@@ -125,9 +125,12 @@ export class RemoteTransport implements RealmTransport {
 
   private failure: Error | undefined;
 
-  constructor(port: TransportPort, traits: RealmTransportTraits) {
+  private readonly attributed: boolean;
+
+  constructor(port: TransportPort, traits: RealmTransportTraits, attributed = false) {
     this.port = port;
     this.traits = traits;
+    this.attributed = attributed;
   }
 
   receive(reply: TransportReply): void {
@@ -320,8 +323,8 @@ export class RemoteTransport implements RealmTransport {
         url: request.url,
         protocols: request.protocols,
         headers: request.headers,
-        ...(owner !== undefined ? { owner } : {}),
-        ...(stamp ? { stamp } : {}),
+        ...(this.attributed && owner !== undefined ? { owner } : {}),
+        ...(this.attributed && stamp ? { stamp } : {}),
       });
     } finally {
       signal.removeEventListener('abort', abort);
