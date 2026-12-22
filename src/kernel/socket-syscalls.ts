@@ -288,11 +288,16 @@ function describeSocket(fds: FdTable, req: SocketFd): SyncFsResult {
   });
 }
 
+function refuseUnixNames(net: LoopbackNet, req: SocketSyscall): void {
+  if (net.offline && 'addr' in req && req.addr?.family === 'unix') throw new KernelError('EPERM');
+}
+
 export async function socketSyscall(
   req: SocketSyscall,
   proc: SocketProcess
 ): Promise<SyncFsResult> {
   const { fds, net } = proc;
+  refuseUnixNames(net, req);
   switch (req.op) {
     case 'sock-open':
       return openSocket(req, proc);

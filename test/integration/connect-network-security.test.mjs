@@ -5,6 +5,9 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { attachKernel, createNodeKernel } from '../../dist/node.js';
 import { fakeUplink } from '../../dist/testing.js';
+import { FdTable } from '../../src/kernel/fd-table.ts';
+import { LoopbackNet } from '../../src/kernel/socket.ts';
+import { socketSyscall } from '../../src/kernel/socket-syscalls.ts';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 
@@ -189,6 +192,12 @@ for (const [name, options] of [
       await install(kernel, pkg);
     await kernel.users.add({ name: 'cone' });
     await program(kernel, 'netcalls', NETWORK_CALLS);
+    const socktest = new URL('fixtures/socktest/', import.meta.url);
+    for (const file of await readdir(socktest, { recursive: true, withFileTypes: true })) {
+      const path = join(file.parentPath, file.name);
+      const to = `/node_modules/socktest/${relative(fileURLToPath(socktest), path)}`;
+      if (file.isFile()) await kernel.writeFile(to, await readFile(path));
+    }
     const normal = await attachKernel(await kernel.connect({ user: 'cone' }));
     const limited = await attachKernel(await kernel.connect({ user: 'cone', network: false }));
     const server = await normal.spawn(['python3', '-c', SERVER], { cwd: '/tmp' });
@@ -238,6 +247,18 @@ for (const [name, options] of [
     ]) {
       assert.notEqual((await limited.run([...curl, ...args], { cwd: '/tmp' })).status, 0);
     }
+    const unix = async (client, ...argv) => {
+      const r = await client.run(['socktest', ...argv], { cwd: '/tmp' });
+      return r.stdout.trim();
+    };
+    const listening = normal.run(['socktest', 'unixserver', '/tmp/unix', '1'], { cwd: '/tmp' });
+    for (const start = Date.now(); !(await normal.fs.exists('/tmp/unix')); )
+      assert.ok(Date.now() - start < 30_000, 'the Unix server never listened');
+    assert.match(await unix(limited, 'unixclient', '/tmp/unix', 'x'), /connect: .*not permitted/i);
+    assert.match(await unix(limited, 'unixserver', '/tmp/own', '1'), /bind: .*not permitted/i);
+    assert.equal(await normal.fs.exists('/tmp/own'), false);
+    assert.match(await unix(normal, 'unixclient', '/tmp/unix', 'x'), /^reply /);
+    assert.equal((await listening).status, 0);
     await assert.rejects(limited.dial({ port: 8099 }), { code: 'EPERM' });
     await assert.rejects(limited.dial({ port: 7400 }), { code: 'EPERM' });
     const request = { url: 'https://web.test/', method: 'GET', headers: [] };
@@ -263,10 +284,17 @@ for (const [name, options] of [
 
 const UNIX = `
 import errno, os, socket, sys
-role, kind, path = sys.argv[1:4]
-s = socket.socket(socket.AF_UNIX, getattr(socket, kind))
+role, kind, where = sys.argv[1:4]
+name = chr(0) + where[1:] if where.startswith('@') else where
+def made():
+    return socket.socket(socket.AF_UNIX, getattr(socket, kind))
+def tried(work):
+    try:
+        work(); return 'done'
+    except OSError as e: return errno.errorcode[e.errno]
 if role == 'serve':
-    s.bind(path)
+    s = made()
+    s.bind(name)
     if kind == 'SOCK_STREAM': s.listen()
     open(sys.argv[4], 'w').close()
     peer = s.accept()[0] if kind == 'SOCK_STREAM' else s
@@ -277,47 +305,79 @@ elif role == 'pair':
     if pid == 0:
         a.sendall(b'pair'); os._exit(0)
     print(b.recv(10).decode()); os.waitpid(pid, 0)
+elif role == 'bind': print(tried(lambda: made().bind(name)))
+elif role == 'sendto': print(tried(lambda: made().sendto(b'sent', name)))
 else:
-    try:
-        s.connect(path); s.send(b'sent'); print('sent')
-    except OSError as e: print(errno.errorcode[e.errno])
+    s = made()
+    print(tried(lambda: (s.connect(name), s.send(b'sent'))))
 `;
 
-test('with network: false, Unix sockets work between processes of the restriction and not across it, in either direction', {
+test('with network: false, a program can neither bind nor reach a Unix socket, and a socketpair still works', {
   timeout: 170_000,
 }, async (t) => {
   const kernel = await createNodeKernel({ users: 'enforce' });
   t.after(() => kernel.terminate());
   await install(kernel, 'wasix-python');
   await kernel.users.add({ name: 'cone' });
-  const sides = {
-    normal: await attachKernel(await kernel.connect({ user: 'cone' })),
-    limited: await attachKernel(await kernel.connect({ user: 'cone', network: false })),
-    peer: await attachKernel(await kernel.connect({ user: 'cone', network: false })),
+  const normal = await attachKernel(await kernel.connect({ user: 'cone' }));
+  const limited = await attachKernel(await kernel.connect({ user: 'cone', network: false }));
+  const python = async (client, ...args) => {
+    const r = await client.run(['python3', '-c', UNIX, ...args], { cwd: '/home/cone', env: FORK });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
   };
   let n = 0;
-  const python = (side, ...args) =>
-    sides[side].run(['python3', '-c', UNIX, ...args], { cwd: '/home/cone', env: FORK });
   for (const kind of ['SOCK_STREAM', 'SOCK_DGRAM']) {
-    for (const side of ['normal', 'limited'])
-      assert.equal((await python(side, 'pair', kind, '-')).stdout, 'pair\n');
-    for (const [server, client, answer] of [
-      ['normal', 'normal', 'sent'],
-      ['limited', 'limited', 'sent'],
-      ['limited', 'peer', 'sent'],
-      ['normal', 'limited', 'ECONNREFUSED'],
-      ['limited', 'normal', 'ECONNREFUSED'],
-    ]) {
-      const path = `/home/cone/s${++n}`;
-      const serving = python(server, 'serve', kind, path, `${path}.ready`);
-      for (const start = Date.now(); !(await sides.normal.fs.exists(`${path}.ready`)); )
-        assert.ok(Date.now() - start < 30_000, 'the server never listened');
-      const got = await python(client, 'connect', kind, path);
-      assert.deepEqual([kind, server, client, got.stdout], [kind, server, client, `${answer}\n`]);
-      if (answer !== 'sent')
-        assert.equal((await python(server, 'connect', kind, path)).stdout, 'sent\n');
-      assert.equal((await serving).stdout, 'sent\n');
-    }
+    for (const client of [normal, limited])
+      assert.equal(await python(client, 'pair', kind, '-'), 'pair');
+    const [free, taken, missing] = [1, 2, 3].map(() => `/home/cone/s${++n}`);
+    const ready = `/home/cone/ready${n}`;
+    const serving = python(normal, 'serve', kind, taken, ready);
+    for (const start = Date.now(); !(await normal.fs.exists(ready)); )
+      assert.ok(Date.now() - start < 30_000, 'the server never listened');
+    for (const name of [free, taken, missing, '@abstract'])
+      for (const role of kind === 'SOCK_DGRAM'
+        ? ['bind', 'connect', 'sendto']
+        : ['bind', 'connect'])
+        assert.equal(await python(limited, role, kind, name), 'EPERM', `${role} ${name}`);
+    assert.equal(await normal.fs.exists(free), false);
+    assert.equal(await python(normal, 'bind', kind, free), 'done');
+    assert.equal(await python(normal, 'connect', kind, taken), 'done');
+    assert.equal(await serving, 'sent');
+  }
+});
+
+test('the kernel refuses an abstract Unix name of a process without a network, whatever the socket, and takes it from others', async () => {
+  const addr = { family: 'unix', path: '\0name' };
+  for (const type of ['stream', 'dgram']) {
+    const net = new LoopbackNet();
+    const process = (net) => {
+      const proc = { fds: new FdTable(), net, blocking: () => new AbortController().signal };
+      const call = async (req) =>
+        socketSyscall(req, proc).then(
+          (answer) => answer.json ?? 'done',
+          (err) => err.code
+        );
+      return { call, open: () => call({ op: 'sock-open', domain: 'unix', type }) };
+    };
+    const server = process(net);
+    const listener = await server.open();
+    assert.equal(await server.call({ op: 'sock-bind', fd: listener, addr }), 'done');
+    if (type === 'stream') await server.call({ op: 'sock-listen', fd: listener, backlog: 1 });
+    const requests = (fd) => [
+      { op: 'sock-connect', fd, addr, nonblock: false },
+      ...(type === 'dgram'
+        ? [{ op: 'sock-sendto', fd, addr, body: new Uint8Array(1), nonblock: true }]
+        : []),
+    ];
+    for (const req of requests(await server.open()))
+      assert.equal(await server.call(req), req.op === 'sock-sendto' ? 1 : 'done', req.op);
+    const limited = process(new LoopbackNet(true));
+    const fd = await limited.open();
+    for (const req of [{ op: 'sock-bind', fd, addr }, ...requests(fd)])
+      assert.equal(await limited.call(req), 'EPERM', req.op);
+    const [a, b] = await limited.call({ op: 'sock-pair', domain: 'unix', type });
+    assert.ok(Number.isInteger(a) && Number.isInteger(b));
   }
 });
 

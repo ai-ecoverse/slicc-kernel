@@ -110,7 +110,7 @@ Four more options keep rights from a connection. They hold for every process it 
 | --- | --- |
 | `sudo: false` | `sudo` is refused, whatever the policy says and without asking `approve`, and so is installing a crontab |
 | `spawn: false` | the client can't start programs (`run`, `spawn`, `openTerminal`, `sudoRun`); files still work |
-| `network: false` | programs get no network: no sockets, loopback, proxy, facades, name lookups beyond `/etc/hosts`, `fetch` or WebSocket, and no `mount`. The client's `dial`, `fetch` and mounts are refused too, and so is installing a crontab |
+| `network: false` | programs get no network: no TCP or UDP, no Unix sockets (abstract ones included), no loopback, proxy, facades, name lookups beyond `/etc/hosts`, `fetch` or WebSocket, and no `mount`. An unnamed `socketpair` still works, as a pipe does. The client's `dial`, `fetch` and mounts are refused too, and so is installing a crontab |
 | `readonly: true` | the client can only read and watch files. `readFile` takes regular files on the root and on `tmpfs`; on any other mount it fails with `ENOTSUP`, while `stat`, `lstat` and `realpath` work there too. A link on the root into such a mount changes nothing: `readFile` still fails with `ENOTSUP`. In a directory the user can't search, all four fail with `EACCES`, which comes before `ENOTSUP` |
 
 A kernel says which of them it enforces: `kernel.supports('connect-sudo-false')`, `'connect-spawn-false'`, `'connect-network-false'` and `'connect-readonly'`. With an option its worker doesn't enforce, `connect` fails with `ENOSYS`. A kernel from before these options has no `supports` and ignores them, so check first if you rely on one.
