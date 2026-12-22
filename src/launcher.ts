@@ -1124,6 +1124,10 @@ function locksForPackages(options: LauncherOptions) {
   return new PackageLocks(options.packageLocks ?? META_DB, options.leaseImage ? null : undefined);
 }
 
+function programView(fs: KernelFs): KernelFs {
+  return fs.programs?.() ?? fs;
+}
+
 class CatalogCache {
   readonly commands = new Map<string, Promise<Map<string, Command>>>();
   readonly own = new Map<string, Promise<ReadonlySet<string>>>();
@@ -1436,7 +1440,9 @@ export class Launcher {
     this.facades.enable(this.net);
     const fs = this.commandFs(this.base);
     this.textBusy = this.busyImages(fs);
-    this.nodes = this.openNodes(fs);
+    const guests = this.mounts.wrap(programView(options.fs));
+    const guestFs = this.commandFs(this.rooted(guests));
+    this.nodes = this.openNodes(guestFs);
     this.nodes.keepsOnDisk = true;
     this.openFiles.add(this.nodes);
     options.fs.onPeer?.(() => this.flushOpen());
@@ -1471,16 +1477,11 @@ export class Launcher {
       throw new TypeError('protect.writers needs a root file system with an unguarded view');
     }
     if (!options.fs.noLinks) throw new TypeError('the root file system needs a noLinks view');
-    this.unguardedRoot = options.fs.unguarded?.() ?? options.fs;
+    this.unguardedRoot = programView(options.fs.unguarded?.() ?? options.fs);
     this.prefixes = protectedPrefixes(options.protect?.paths ?? []);
     this.protection = this.prefixes.length > 0 ? new ProtectedFs(this.prefixes) : undefined;
-    this.processFs = this.protection?.view(this.fs) ?? this.fs;
-    const noLinks = this.processChain(
-      this.commandFs(this.rooted(this.noLinksOf(this.mounted))),
-      this.nodes,
-      this.unlinked
-    );
-    this.noLinksFs = this.protection?.view(noLinks) ?? noLinks;
+    this.processFs = this.guestChain(guestFs);
+    this.noLinksFs = this.guestChain(this.commandFs(this.rooted(this.noLinksOf(guests))));
     const integrity = options.protect?.integrity;
     integrityOptions(integrity);
     options.fs.protect?.(this.prefixes, Boolean(integrity));
@@ -5641,6 +5642,11 @@ export class Launcher {
     nodes.movedAway = (from, to) => this.moved(from, to, nodes);
     nodes.dirtied = (delta) => this.changes.dirtied(delta);
     return this.processView(fs, nodes, unlinked);
+  }
+
+  private guestChain(fs: KernelFs): KernelFs {
+    const programs = this.processChain(fs, this.nodes, this.unlinked);
+    return this.protection?.view(programs) ?? programs;
   }
 
   private processView(fs: KernelFs, nodes: VfsNodes, unlinked: UnlinkedKeeper): KernelFs {
