@@ -236,7 +236,7 @@ interface Positional {
   pread(max: number, at: number): Uint8Array;
   pwrite(bytes: Uint8Array, at: number): number;
   size(): number;
-  truncate(size: number): void;
+  truncate(size: number, grow?: true): void;
 }
 
 interface Filestat {
@@ -1642,7 +1642,7 @@ export class WasiHost {
       fd_allocate: (fd: number, offset: bigint, len: bigint) => {
         const file = this.positional(fd, 'write');
         const end = Number(offset + len);
-        if (end > file.size()) file.truncate(end);
+        file.truncate(end, true);
       },
     };
   }
@@ -1967,7 +1967,10 @@ export class WasiHost {
       pwrite: (body, at) =>
         this.changed(fd, e, kernel.call({ op: 'fd-pwrite', fd, offset: at, body }) as number),
       size: () => this.kernelStat(fd).size,
-      truncate: (size) => this.changed(fd, e, void kernel.call({ op: 'fd-resize', fd, size })),
+      truncate: (size, grow) => {
+        const req = { op: 'fd-resize' as const, fd, size, ...(grow && { grow }) };
+        this.changed(fd, e, void kernel.call(req));
+      },
     };
   }
 

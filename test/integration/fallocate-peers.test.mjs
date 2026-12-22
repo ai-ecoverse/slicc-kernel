@@ -13,7 +13,8 @@ const START = 'abcdef';
 const SIZE = 9;
 const RECORD = '0123456789ABCDEFGHIJZ';
 
-const wasi = (open) => `(module
+const wasi = (open, imports = '') => `(module
+  ${imports}
   (import "wasi_snapshot_preview1" "path_open"
     (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_allocate" (func $allocate (param i32 i64 i64) (result i32)))
@@ -28,12 +29,17 @@ const wasi = (open) => `(module
     (if (local.get $err) (then (call $exit (local.get $err))))
     (drop (call $write (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 8)))))`;
 
-const WASI = {
-  allocfd: wasi('(local.set $fd (i32.const 0))'),
-  allocown: wasi(`(if (call $open (i32.const 3) (i32.const 1) (i32.const 0) (i32.const 1)
+const HANDED = '(local.set $fd (i32.const 0))';
+const OPENED = `(if (call $open (i32.const 3) (i32.const 1) (i32.const 0) (i32.const 1)
       (i32.const 0) (i64.const 0x1fffffff) (i64.const 0) (i32.const 0) (i32.const 8))
       (then (call $exit (i32.const 1))))
-    (local.set $fd (i32.load (i32.const 8)))`),
+    (local.set $fd (i32.load (i32.const 8)))`;
+const WASIX = '(import "wasix_32v1" "prctl" (func (param i32 i32 i32) (result i32)))';
+const WASI = {
+  allocfd: wasi(HANDED),
+  allocown: wasi(OPENED),
+  xallocfd: wasi(HANDED, WASIX),
+  xallocown: wasi(OPENED, WASIX),
 };
 
 const RUNTIMES = {
@@ -70,13 +76,13 @@ async function write(kernel) {
   assert.deepEqual(r, { status: 0, stdout: '', stderr: '' });
 }
 
-async function tabs(t) {
+async function tabs(t, options = {}) {
   const root = memoryRoot();
   const channel = `slicc-kernel-dirs:fallocate-${crypto.randomUUID()}`;
   const boot = async () => {
     setTestRootChannel(channel);
     try {
-      const kernel = await createNodeKernel({ root });
+      const kernel = await createNodeKernel({ root, ...options });
       t.after(() => kernel.terminate());
       return kernel;
     } finally {
@@ -160,6 +166,36 @@ for (const [runtime, commands] of Object.entries(RUNTIMES))
         }
       );
     }
+
+const ASYNC = { emscripten: 'kernel', blocking: 'async' };
+const JSPI = typeof WebAssembly.Suspending === 'function';
+const X = { shared: 'xallocfd <&7', own: 'xallocown' };
+
+for (const [runtime, options, commands] of [
+  ['a WASIX program', {}, X],
+  ['a WASI program on the async host', ASYNC, RUNTIMES['a WASI program']],
+  ['a WASIX program on the async host', ASYNC, X],
+])
+  test(`fallocate by ${runtime} keeps what another process wrote past the new end while the call was on its way, on a shared descriptor and on its own`, {
+    timeout: 120_000,
+    skip: options.blocking && !JSPI ? 'this Node has no WebAssembly.Suspending (JSPI)' : false,
+  }, async (t) => {
+    const { first, stored } = await tabs(t, options);
+    const got = {};
+    for (const [descriptor, { grows }] of Object.entries(DESCRIPTORS)) {
+      await first.writeFile('/tmp/f', START);
+      const gate = barrier(t, grows);
+      const script = `${descriptor === 'shared' ? 'exec 7<>f; ' : ''}${commands[descriptor]}`;
+      const growing = first.run(['bash', '-c', script], { cwd: '/tmp' });
+      const at = await Promise.race([gate.reached, growing]);
+      assert.equal(at, 'held', `the call never reached the resize: ${JSON.stringify(at)}`);
+      await write(first);
+      gate.resume();
+      got[descriptor] = [await growing, await stored()];
+    }
+    const want = [{ status: 0, stdout: 'ok\n', stderr: '' }, RECORD];
+    assert.deepEqual(got, { shared: want, own: want });
+  });
 
 for (const [runtime, commands] of Object.entries(RUNTIMES))
   test(
@@ -382,3 +418,48 @@ test(
     assert.deepEqual(log.slice(2), ['truncate 2']);
   }
 );
+
+for (const [kernel, writer] of [
+  ['the same kernel', 0],
+  ['another tab', 1],
+])
+  for (const [name, write] of [
+    ['a whole-file write', (fs) => fs.writeFile('/f', RECORD)],
+    ['a copy over the file', (fs) => fs.copyFile('/record', '/f', {})],
+  ])
+    test(
+      `without access handles, ${name} by ${kernel} waits until a grow has replaced the file, so the grow doesn't put back the file it started from`,
+      TIMEOUT,
+      async () => {
+        const root = memoryRoot();
+        const [meta, channel] = [new MemoryMeta(), crypto.randomUUID()];
+        const options = { ranged: true, locks: navigator.locks };
+        const tabs = [0, 1].map(() => new OpfsFs(root, meta, channel, options));
+        for (const tab of tabs) assert.ok(await tab.peers().joined());
+        await tabs[0].writeFile('/record', RECORD);
+        await tabs[0].writeFile('/f', START);
+        const file = await root.getFileHandle('f');
+        const proto = Object.getPrototypeOf(file);
+        const { createWritable } = proto;
+        const copied = Promise.withResolvers();
+        const resume = Promise.withResolvers();
+        proto.createWritable = async function (opts) {
+          proto.createWritable = createWritable;
+          const writable = await createWritable.call(this, opts);
+          const close = writable.close.bind(writable);
+          writable.close = async () => {
+            copied.resolve();
+            await resume.promise;
+            await close();
+          };
+          return writable;
+        };
+        const grown = tabs[0].truncate('/f', SIZE, { grow: true });
+        await copied.promise;
+        const written = write(tabs[writer]);
+        await Promise.race([written, new Promise((r) => setTimeout(r, 200))]);
+        resume.resolve();
+        await Promise.all([grown, written]);
+        assert.equal(await tabs[0].readFile('/f'), RECORD);
+      }
+    );

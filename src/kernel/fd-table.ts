@@ -124,7 +124,7 @@ export interface KernelFile {
   pread?(max: number, at: number): Promise<Uint8Array>;
   pwrite?(bytes: Uint8Array, at: number): Promise<number>;
 
-  resize?(size: number): Promise<void>;
+  resize?(size: number, grow?: boolean): Promise<void>;
 
   stat?(): Promise<{ path: string; size: number; orphan?: true; times?: InodeTimes }>;
 

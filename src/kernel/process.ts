@@ -251,7 +251,7 @@ export type WasmSyscall = { rootVersion?: number } & (
     }
   | { op: 'fd-pread'; fd: number; offset: number; max: number }
   | { op: 'fd-pwrite'; fd: number; offset: number; body: Uint8Array }
-  | { op: 'fd-resize'; fd: number; size: number; posix?: true }
+  | { op: 'fd-resize'; fd: number; size: number; posix?: true; grow?: true }
   | { op: 'fd-vfs-stat'; fd: number; identity?: boolean; full?: boolean }
   | { op: 'fd-chmod'; fd: number; mode: number; viaAlias?: true }
   | { op: 'fd-chown'; fd: number; uid?: number; gid?: number }
@@ -2704,7 +2704,7 @@ export class WasmProcess {
         return { ok: true, kind: 'json', json: await file.pwrite(req.body, req.offset) };
       case 'fd-resize':
         resizeRights(file, req.posix);
-        await file.resize(req.size);
+        await file.resize(req.size, req.grow);
         return { ok: true, kind: 'void' };
       case 'fd-utimes':
         await file.flush?.();

@@ -14,7 +14,7 @@ import {
 } from '../realm/live-vfs-fs.ts';
 import { withWriteHold } from '../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../version.ts';
-import { signed64 } from './emscripten/i64.ts';
+import { pair64, signed64 } from './emscripten/i64.ts';
 import { descriptorPath } from './fd-path.ts';
 import {
   O_NONBLOCK,
@@ -490,6 +490,7 @@ export interface KernelImports {
   faccessat?: unknown;
   linkat?: unknown;
   truncate64?: unknown;
+  fallocate?: unknown;
   symlinkat?: unknown;
   uname?: unknown;
   utimensat?: unknown;
@@ -526,6 +527,7 @@ export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
   faccessat: '__syscall_faccessat',
   linkat: '__syscall_linkat',
   truncate64: '__syscall_truncate64',
+  fallocate: '__syscall_fallocate',
   symlinkat: '__syscall_symlinkat',
   uname: '__syscall_uname',
   utimensat: '__syscall_utimensat',
@@ -1936,6 +1938,40 @@ export function kernelTruncate(
         return length > MAX_LENGTH && Fs?.lookupPath && heap
           ? tooLarge(Fs, heap, path)
           : own(path, ...words);
+      },
+    true
+  );
+}
+
+export function kernelAllocate(
+  imports: WebAssembly.Imports,
+  fs: () => ProcessFs | undefined,
+  sys: Pick<ProcessSys, 'fdResize'>,
+  glue?: KernelImports
+): void {
+  wrapImport(
+    imports,
+    'fallocate',
+    glue,
+    (own) =>
+      (fd, mode, ...words) => {
+        const Fs = fs();
+        const stream = Fs?.getStream(fd);
+        const [at, length] = pair64(words);
+        const size = Number(at + length);
+        const refused = mode !== 0 || at < 0n || length < 0n || !Number.isSafeInteger(size);
+        if (!stream || refused || stream.flags & O_PATH || !(stream.flags & O_ACCMODE))
+          return own(fd, mode, ...words);
+        const kernel = stream.sliccKernelFile ? stream.sliccKernelFd : undefined;
+        const live = (stream.node as Partial<LiveFsNode>).live && Fs?.isFile(stream.node.mode);
+        try {
+          if (kernel !== undefined && sys.fdResize) sys.fdResize(kernel, size, true);
+          else if (kernel === undefined && live && Fs?.sliccGrow) Fs.sliccGrow(stream, size);
+          else return own(fd, mode, ...words);
+          return 0;
+        } catch (err) {
+          return -errnoOf(err);
+        }
       },
     true
   );

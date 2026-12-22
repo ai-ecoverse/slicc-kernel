@@ -71,8 +71,8 @@ export class FileBuffer {
           this.retried(() => pread.call(fs, this.where, ...rest)),
         pwrite: (_: string, ...rest: [number, Uint8Array, boolean?]) =>
           this.retried(() => pwrite.call(fs, this.where, ...rest)),
-        truncate: (_: string, size: number) =>
-          this.retried(() => truncate.call(fs, this.where, size)),
+        truncate: (_: string, size: number, grow?: boolean) =>
+          this.retried(() => truncate.call(fs, this.where, size, grow)),
       };
       this.ranged = new RangedFile(io, path, size, version, watch);
     } else if (empty) {
@@ -263,15 +263,17 @@ export class FileBuffer {
     return end;
   }
 
-  truncate(size: number): void {
+  truncate(size: number, grow = false): void {
     this.live();
     this.fits(size);
-    this.dirty = true;
     if (this.ranged) {
-      this.ranged.truncate(size);
+      this.dirty = true;
+      this.ranged.truncate(size, grow);
       return;
     }
     this.load();
+    if (grow && size <= this.length) return;
+    this.dirty = true;
     this.ensure(size);
     this.whole = true;
     if (size > this.length) (this.data as Uint8Array).fill(0, this.length, size);
@@ -382,8 +384,8 @@ export class LocalFile {
     return n;
   }
 
-  truncate(size: number): void {
-    this.buffer.truncate(size);
+  truncate(size: number, grow = false): void {
+    this.buffer.truncate(size, grow);
   }
 
   flush(): void {
@@ -1135,7 +1137,8 @@ export function cachingBridge(
           pread: bridge.pread.bind(bridge),
           pwrite: (p: string, at: number, bytes: Uint8Array, transfer?: boolean) =>
             rewriting(p, () => bridge.pwrite?.(p, at, bytes, transfer)),
-          truncate: (p: string, size: number) => rewriting(p, () => bridge.truncate?.(p, size)),
+          truncate: (p: string, size: number, grow?: boolean) =>
+            rewriting(p, () => bridge.truncate?.(p, size, grow)),
         }
       : {}),
     ...(bridge.append
@@ -1164,7 +1167,7 @@ function pinnedIo(
     writeFile: (p, bytes, open) => rewriting(p, () => io.writeFile(p, bytes, open)),
     pread: (p, at, n, version) => pread(p, at, n, version),
     pwrite: (p, at, bytes, transfer) => rewriting(p, () => pwrite(p, at, bytes, transfer)),
-    truncate: (p, size) => rewriting(p, () => truncate(p, size)),
+    truncate: (p, size, grow) => rewriting(p, () => truncate(p, size, grow)),
     ...(io.append
       ? {
           append: (p: string, bytes: Uint8Array) =>

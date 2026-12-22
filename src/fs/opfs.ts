@@ -74,6 +74,7 @@ import {
   type PwriteOptions,
   redirected,
   resolvePath,
+  type TruncateOptions,
 } from './types.ts';
 import { PathGate } from './unlinked.ts';
 import { view } from './view.ts';
@@ -409,7 +410,10 @@ function crosses(move: DirRename, at: string): boolean {
 interface Positioned {
   write(at: number, bytes: Uint8Array): unknown;
   truncate(size: number): unknown;
+  grow(size: number): unknown;
 }
+
+const UNCHANGED = Symbol('unchanged');
 
 interface SyncAccess {
   write(bytes: Uint8Array, options: { at: number }): number;
@@ -510,12 +514,22 @@ function accessed(access: SyncAccess, op: (io: Positioned) => unknown): void {
       access.truncate(n);
       extent.cut(n);
     },
+    grow: (n) => {
+      if (!access.getSize) throw fsError('ENOTSUP', 'grow');
+      if (access.getSize() >= n) return;
+      writeAll(access, n - 1, new Uint8Array(1));
+      extent.wrote(n);
+    },
   });
   access.flush();
   if (access.getSize) extent.check(access.getSize());
 }
 
-async function positioned(handle: FileSystemFileHandle, op: (io: Positioned) => unknown) {
+async function positioned(
+  handle: FileSystemFileHandle,
+  op: (io: Positioned) => unknown,
+  growing = false
+) {
   const extent = new Extent();
   const access = await openSync(handle);
   if (access) {
@@ -526,9 +540,10 @@ async function positioned(handle: FileSystemFileHandle, op: (io: Positioned) => 
     }
     return;
   }
+  if (growing && 'createSyncAccessHandle' in handle) throw fsError('EBUSY', handle.name);
   const writable = await handle.createWritable({ keepExistingData: true });
   try {
-    await op({
+    const done = await op({
       write: async (at, bytes) => {
         await writable.write({
           type: 'write',
@@ -541,7 +556,13 @@ async function positioned(handle: FileSystemFileHandle, op: (io: Positioned) => 
         await writable.truncate(n);
         extent.cut(n);
       },
+      grow: async (n) => {
+        if ((await handle.getFile()).size >= n) return UNCHANGED;
+        await writable.truncate(n);
+        extent.cut(n);
+      },
     });
+    if (done === UNCHANGED) return await writable.abort();
   } catch (err) {
     await writable.abort();
     throw err;
@@ -847,12 +868,40 @@ export class OpfsFs implements KernelFs {
   private positionedAt(
     target: string,
     handle: FileSystemFileHandle,
-    op: (io: Positioned) => unknown
+    op: (io: Positioned) => unknown,
+    growing = false
   ): Promise<void> {
-    if (this.heldFiles.size === 0) return positioned(handle, op);
+    const apart = () => this.streamed(target, handle, () => positioned(handle, op, growing));
+    if (this.heldFiles.size === 0) return apart();
     return this.heldFiles
       .use(target, (access) => accessed(access, op))
-      .then((used) => (used ? undefined : positioned(handle, op)));
+      .then((used) => (used ? undefined : apart()));
+  }
+
+  private readonly streams = new Map<string, Promise<unknown>>();
+
+  private streamed<T>(
+    target: string,
+    handle: FileSystemFileHandle,
+    op: () => Promise<T>
+  ): Promise<T> {
+    if ('createSyncAccessHandle' in handle) return op();
+    const run = (this.streams.get(target) ?? Promise.resolve()).then(op);
+    const settled = run.catch(() => undefined);
+    this.streams.set(target, settled);
+    void settled.then(() => {
+      if (this.streams.get(target) === settled) this.streams.delete(target);
+    });
+    return run;
+  }
+
+  private contents(
+    target: string,
+    handle: FileSystemFileHandle,
+    op: () => Promise<void>
+  ): Promise<void> {
+    if ('createSyncAccessHandle' in handle) return this.held(target, op);
+    return this.endingAt(target, () => this.held(target, () => this.streamed(target, handle, op)));
   }
 
   private async held<T>(
@@ -2137,18 +2186,17 @@ export class OpfsFs implements KernelFs {
     options?: PwriteOptions
   ): Promise<void> {
     const bound = await this.boundWrite(options, path, async (handle, target) => {
-      const write = () => this.writeAt(handle, target, path, offset, bytes);
-      await (this.remote?.peerHeld(target).length ? this.ending(target, write) : write());
+      await this.endingAt(target, () => this.writeAt(handle, target, path, offset, bytes));
     });
     if (bound !== UNBOUND) return;
     const at = normalizePath(path);
     const movedAway = this.renamesInFlight() ? await this.writeWaits(at) : false;
     const ended = this.writeStarted(at);
-    const write = async () => {
+    const write = async (put: OpfsFs['endingAt']) => {
       const [kept, target, existed] = await this.keptFor(path);
       if (kept) {
         try {
-          await this.writeAt(kept, target, path, offset, bytes);
+          await put(target, () => this.writeAt(kept, target, path, offset, bytes));
           return;
         } catch (err) {
           if ((err as { code?: string }).code !== 'ENOENT') throw err;
@@ -2159,10 +2207,12 @@ export class OpfsFs implements KernelFs {
         path,
         !existed && !movedAway && options?.create !== false
       );
-      await this.writeAt(handle, target, path, offset, bytes);
+      await put(target, () => this.writeAt(handle, target, path, offset, bytes));
     };
     try {
-      await (this.remote?.peerHeld(at).length ? this.ending(path, write) : write());
+      await (this.remote?.peerHeld(at).length
+        ? this.ending(path, () => write((_, op) => op()))
+        : write((target, op) => this.endingAt(target, op)));
     } finally {
       ended();
     }
@@ -2276,16 +2326,18 @@ export class OpfsFs implements KernelFs {
     }
   }
 
-  async truncate(path: string, size: number, options?: BoundOptions): Promise<void> {
+  async truncate(path: string, size: number, options?: TruncateOptions): Promise<void> {
+    const grow = options?.grow === true;
+    if (grow && this.shared() && !this.locks) throw fsError('ENOTSUP', path);
     const bound = await this.boundWrite(options, path, (handle, target) =>
-      this.ending(target, () => this.truncateAt(handle, target, path, size))
+      this.ending(target, () => this.truncateAt(handle, target, path, size, grow))
     );
     if (bound !== UNBOUND) return;
     const at = normalizePath(path);
     if (this.renamesInFlight()) await this.writeWaits(at);
     const ended = this.writeStarted(at);
     try {
-      await this.ending(path, () => this.truncated(path, size));
+      await this.ending(path, () => this.truncated(path, size, grow));
     } finally {
       ended();
     }
@@ -2326,7 +2378,11 @@ export class OpfsFs implements KernelFs {
 
   private async ending<T>(path: string, op: () => Promise<T>): Promise<T> {
     if (!this.locks || !this.remote || !this.shared()) return op();
-    const physical = (await this.locate(path, true)).path;
+    return this.endingAt((await this.locate(path, true)).path, op);
+  }
+
+  private async endingAt<T>(physical: string, op: () => Promise<T>): Promise<T> {
+    if (!this.locks || !this.remote || !this.shared()) return op();
     let result!: T;
     await this.locks.request(`${this.appendPrefix}${physical}`, async () => {
       result = await op();
@@ -2334,28 +2390,26 @@ export class OpfsFs implements KernelFs {
     return result;
   }
 
-  private async truncated(path: string, size: number): Promise<void> {
+  private async truncated(path: string, size: number, grow: boolean): Promise<void> {
     const handle = await this.existing(path, true);
     await this.refuseNode(path, (await this.io(handle.getFile())).size === 0);
     const resolve = this.ranged || this.remote?.watched();
     const target = resolve || this.counted.length > 0 ? (await this.locate(path, true)).path : path;
-    await this.truncateAt(handle, target, path, size);
+    await this.truncateAt(handle, target, path, size, grow);
   }
 
   private async truncateAt(
     handle: FileSystemFileHandle,
     target: string,
     path: string,
-    size: number
+    size: number,
+    grow: boolean
   ): Promise<void> {
+    const op = (io: Positioned) => (grow ? io.grow(size) : io.truncate(size));
     await this.counting(target);
     this.wrote(handle);
     try {
-      await this.retrying(
-        path,
-        () => this.io(this.positionedAt(target, handle, (io) => io.truncate(size))),
-        true
-      );
+      await this.retrying(path, () => this.io(this.positionedAt(target, handle, op, grow)), true);
     } finally {
       this.wrote(handle);
       await this.recounting(handle, target);
@@ -2478,7 +2532,7 @@ export class OpfsFs implements KernelFs {
     let writable: FileSystemWritableFileStream | undefined;
     this.wrote(file);
     try {
-      await this.held(target, async () => {
+      await this.contents(target, file, async () => {
         writable = await this.io(file.createWritable());
         await writable.write(content as FileSystemWriteChunkType);
         await writable.close();
@@ -4679,7 +4733,7 @@ export class OpfsFs implements KernelFs {
       }
       this.wrote(handle);
       const into = handle;
-      await this.held(target, async () => {
+      await this.contents(target, into, async () => {
         writable = await into.createWritable();
         await writable.write(file);
         await writable.close();
