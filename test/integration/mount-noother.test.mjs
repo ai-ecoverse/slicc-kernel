@@ -301,6 +301,7 @@ for (const users of ['enforce', 'off'])
         const user = users === 'off' ? {} : { user: 'worker' };
         const r = await kernel.run(argv, { cwd: '/', ...user });
         assert.equal(r.status, 0, r.stderr);
+        return r.stdout;
       };
       for (const [name, mode] of [
         ['private', 0o600],
@@ -343,6 +344,9 @@ for (const users of ['enforce', 'off'])
         }
       }
       assert.deepEqual(seen.shut, seen.plain);
+      const modes = ['stat', '-c', '%a', 'py-file', 'py-dir'];
+      const shown = await run('bash', '-c', `cd /mnt/shut/in-shut-022; ${modes.join(' ')}`);
+      assert.equal(shown, '750\n750\n');
       for (const name of ['py-secret', 'py-thread'])
         assert.equal(seen.shut['000'][name], '600', name);
       assert.equal(seen.shut['077']['py-file'], '700');
