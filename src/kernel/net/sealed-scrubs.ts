@@ -22,7 +22,7 @@ interface Entry {
   scrubber: Scrubber | undefined;
 }
 
-type Tree = Map<string, Entry>;
+export type ScrubTree = Map<string, Entry>;
 
 export interface SessionScrub {
   version: number;
@@ -34,7 +34,7 @@ export interface ScrubScope {
   of(): SessionScrub | undefined;
 }
 
-function addTo(tree: Tree, host: string, secrets: readonly ScrubSecret[]): void {
+function addTo(tree: ScrubTree, host: string, secrets: readonly ScrubSecret[]): void {
   const entry = tree.get(host) ?? { secrets: [], version: 0, scrubber: undefined };
   const fresh = secrets.filter((s) => !entry.secrets.some((e) => e.value === s.value));
   if (fresh.length === 0) return;
@@ -44,7 +44,7 @@ function addTo(tree: Tree, host: string, secrets: readonly ScrubSecret[]): void 
   tree.set(host, entry);
 }
 
-function scrubOf(tree: Tree | undefined, host: string): SessionScrub | undefined {
+function scrubOf(tree: ScrubTree | undefined, host: string): SessionScrub | undefined {
   const entry = tree?.get(host);
   if (!entry) return undefined;
   entry.scrubber ??= scrubberOf(entry.secrets, true);
@@ -52,9 +52,9 @@ function scrubOf(tree: Tree | undefined, host: string): SessionScrub | undefined
 }
 
 export class SessionScrubs {
-  private readonly trees = new Map<number, Tree>();
+  private readonly trees = new Map<number, ScrubTree>();
 
-  private treeOf(pid: number): Tree {
+  treeOf(pid: number): ScrubTree {
     let tree = this.trees.get(pid);
     if (!tree) {
       tree = new Map();
@@ -63,8 +63,8 @@ export class SessionScrubs {
     return tree;
   }
 
-  inherit(parent: number, child: number): void {
-    this.trees.set(child, this.treeOf(parent));
+  join(pid: number, tree: ScrubTree): void {
+    this.trees.set(pid, tree);
   }
 
   scope(pid: number, host: string): ScrubScope {

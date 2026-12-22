@@ -1,4 +1,5 @@
 import { SHARED_TTL_MS } from './changes.ts';
+import { devCreation, generatedDev } from './dev-removal.ts';
 import { FileBindings } from './file-bindings.ts';
 import { type HeldFile, HeldFiles } from './held-files.ts';
 import { bindDirectory, canClaimChild, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
@@ -1138,6 +1139,21 @@ export class OpfsFs implements KernelFs {
     return view(this, { rejectLinks: true }) as unknown as KernelFs;
   }
 
+  private readonly forPrograms: boolean = false;
+
+  programs(): KernelFs {
+    return view(this, { forPrograms: true }) as unknown as KernelFs;
+  }
+
+  private refuseName(path: string, code?: 'ENOENT'): void {
+    const refused = this.forPrograms ? devCreation(path, undefined) : undefined;
+    if (refused) throw fsError(code ?? refused, path);
+  }
+
+  private ignoreGenerated(at: string, path: string): void {
+    if (this.forPrograms && generatedDev(at)) throw fsError('ENOENT', path);
+  }
+
   private refuse(path: string, holding = false): void {
     this.reserveWrite(path, holding);
     if (isProtected(this.guarded, path) || (holding && holdsProtected(this.guarded, path))) {
@@ -1575,6 +1591,7 @@ export class OpfsFs implements KernelFs {
   private async located(path: string, follow: boolean): Promise<Located> {
     let current = path;
     for (let hops = 0; hops <= MAX_LINKS; hops++) {
+      this.ignoreGenerated(current, path);
       try {
         return { path: current, handle: await this.handle(current) };
       } catch (err) {
@@ -2410,6 +2427,7 @@ export class OpfsFs implements KernelFs {
     const parent = await this.exactly(() => this.locate(parentOf(wanted), true));
     const target = resolvePath(parent.path, baseOf(wanted));
     if (create) {
+      this.refuseName(target, 'ENOENT');
       this.refuse(target);
       if (target !== path) await this.prepareCreation(target);
       else if (entry?.ino === undefined) await this.childIdentity(target, above);
@@ -2506,6 +2524,8 @@ export class OpfsFs implements KernelFs {
     for (const backup of this.hiddenBackups) {
       if (parentOf(backup) === found.path) children.delete(baseOf(backup));
     }
+    if (this.forPrograms && found.path === '/dev')
+      for (const name of children.keys()) if (generatedDev(`/dev/${name}`)) children.delete(name);
     return [found.path, [...children].sort(([a], [b]) => (a < b ? -1 : 1))];
   }
 
@@ -2564,6 +2584,7 @@ export class OpfsFs implements KernelFs {
     checked: boolean,
     commit: (at: string, handle: Handle, ino?: number) => Promise<() => void>
   ): Promise<void> {
+    this.refuseName(path, kind === 'file' ? 'ENOENT' : undefined);
     const claimed = exclusive ? await this.claimNew(dir, name, kind, path, checked) : undefined;
     let at = path;
     let publish: () => void;
@@ -2929,6 +2950,7 @@ export class OpfsFs implements KernelFs {
     const parent = await this.exactly(() => this.locate(parentOf(to), true));
     if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', to);
     const destination = resolvePath(parent.path, baseOf(to));
+    this.refuseName(destination);
     this.refuse(destination, true);
     if (directory && source.handle?.kind !== 'directory') throw fsError('ENOTDIR', from);
     if (source.path === destination) return;
@@ -4848,6 +4870,7 @@ export class OpfsFs implements KernelFs {
     const parent = await this.exactly(() => this.locate(parentOf(path), true));
     if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', path);
     const at = resolvePath(parent.path, baseOf(path));
+    this.refuseName(at);
     this.refuse(at);
     if (
       await this.exactly(() => this.locate(at, false)).then(

@@ -1,5 +1,5 @@
 import type { EmContext } from './context.ts';
-import { EM } from './errno.ts';
+import { EM, refuses } from './errno.ts';
 import type { WasmExport } from './reentry.ts';
 
 const DEFAULT_STACK = 65536;
@@ -29,7 +29,7 @@ export function pthreadImports(ctx: EmContext): WebAssembly.ModuleImports {
   const nothing = () => {};
   return {
     _emscripten_init_main_thread_js: (self: number) => initMainThread(ctx, self),
-    __pthread_create_js: () => EM.AGAIN,
+    __pthread_create_js: refuses(EM.AGAIN),
     _emscripten_thread_set_strongref: nothing,
     _emscripten_thread_mailbox_await: nothing,
     _emscripten_thread_cleanup: nothing,

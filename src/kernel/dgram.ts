@@ -1,6 +1,13 @@
 import { wasiErrno } from '../process/wasi-errno.ts';
-import { type KernelErrno, KernelError, type KernelFile, type PollState } from './fd-table.ts';
+import {
+  type CallerOf,
+  type KernelErrno,
+  KernelError,
+  type KernelFile,
+  type PollState,
+} from './fd-table.ts';
 import { carriesUdp, type NetworkUplink, type UplinkUdp } from './net/uplink.ts';
+import type { SealedCaller } from './sealed.ts';
 import { Changes, canonicalHost, type LoopbackNet, type SockAddr } from './socket.ts';
 
 export type InetAddr = Extract<SockAddr, { family: 'inet' }>;
@@ -106,7 +113,7 @@ export class KernelDgram implements KernelFile {
     return pending;
   }
 
-  async send(bytes: Uint8Array, to?: SockAddr): Promise<number> {
+  async send(bytes: Uint8Array, to?: SockAddr, caller?: CallerOf): Promise<number> {
     if (this.closed) throw new KernelError('EBADF');
     const pending = this.takeError();
     if (pending) throw new KernelError(pending);
@@ -117,7 +124,7 @@ export class KernelDgram implements KernelFile {
     if (bytes.length > max) throw new KernelError('EMSGSIZE');
     const where = this.route(target.host);
     const local = this.bound();
-    if (where === 'uplink') return this.sendUp(bytes, target);
+    if (where === 'uplink') return this.sendUp(bytes, target, caller);
     const from: InetAddr = {
       family: 'inet',
       host: local.host === '0.0.0.0' ? '127.0.0.1' : local.host,
@@ -132,12 +139,12 @@ export class KernelDgram implements KernelFile {
     return bytes.length;
   }
 
-  private async sendUp(bytes: Uint8Array, to: InetAddr): Promise<number> {
+  private async sendUp(bytes: Uint8Array, to: InetAddr, caller?: CallerOf): Promise<number> {
     const uplink = this.net.uplinkFor(to.host)?.uplink;
     if (!uplink || !carriesUdp(uplink)) throw new KernelError('ENETUNREACH');
     this.sending += bytes.length;
     try {
-      const socket = await this.uplinkSocket(uplink, familyOf(to.host));
+      const socket = await this.uplinkSocket(uplink, familyOf(to.host), caller);
       await socket.send(bytes.slice(), to.host, to.port);
     } catch (e) {
       throw sendError(e);
@@ -148,12 +155,23 @@ export class KernelDgram implements KernelFile {
     return bytes.length;
   }
 
-  private uplinkSocket(uplink: NetworkUplink, family: 4 | 6): Promise<UplinkUdp> {
+  private async uplinkSocket(
+    uplink: NetworkUplink,
+    family: 4 | 6,
+    caller?: CallerOf
+  ): Promise<UplinkUdp> {
     const known = this.uplinks.get(family);
     if (known !== undefined) return known;
+    const opener = await caller?.();
+    if (!opener) throw new KernelError('ESRCH');
+    if (this.closed) throw new KernelError('EBADF');
+    return this.uplinks.get(family) ?? this.openFlow(uplink, family, opener);
+  }
+
+  private openFlow(uplink: NetworkUplink, family: 4 | 6, opener: SealedCaller): Promise<UplinkUdp> {
     const opening = Promise.resolve().then(() => {
       if (!uplink.udp) throw new KernelError('ENETUNREACH');
-      return uplink.udp({ family, signal: this.stop.signal });
+      return uplink.udp({ family, signal: this.stop.signal }, opener);
     });
     this.uplinks.set(family, opening);
     opening.then(
@@ -233,8 +251,8 @@ export class KernelDgram implements KernelFile {
     return (await this.receive(max, true, signal)).bytes;
   }
 
-  write(bytes: Uint8Array): Promise<number> {
-    return this.send(bytes);
+  write(bytes: Uint8Array, _signal?: AbortSignal, caller?: CallerOf): Promise<number> {
+    return this.send(bytes, undefined, caller);
   }
 
   poll(): PollState {

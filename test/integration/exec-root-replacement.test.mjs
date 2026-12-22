@@ -86,10 +86,8 @@ test('a granted command is a separate proc viewer, whether its credentials match
   }));
   const spawn = (cred, pid) => {
     const file = `/proc/${pid}/root/tool.wasm`;
-    return l.spawner(81, assert.fail)({ file, argv: [file], cwd: '/', env: {} }, new FdTable(), {
-      cred,
-      caller,
-    });
+    const spawner = l.spawner(81, assert.fail, {});
+    return spawner({ file, argv: [file], cwd: '/', env: {} }, new FdTable(), { cred, caller });
   };
   assert.equal(
     (await l.execFile('/proc/81/root/tool.wasm', '/', l.execGuard(caller, 81), 81)).file,
