@@ -37,7 +37,7 @@ export interface ClientCertRequest {
 export interface SecureProcess {
   net: LoopbackNet;
   sealed?: SealedBroker | undefined;
-  stamp?(): Promise<SealedCaller>;
+  stamp(): Promise<SealedCaller>;
   cred?(): { pid: number };
   blocking(): AbortSignal;
   cancelled?: AbortSignal;
@@ -356,7 +356,7 @@ export function anchoringOf(seal: Seal, info: TlsClientInfo, servername: string)
 function sealing(seal: Seal, raw: UplinkConn, info: TlsClientInfo, servername: string) {
   const { proc } = seal;
   const broker = proc.sealed;
-  if (!broker || !proc.stamp || !proc.cred) return undefined;
+  if (!broker || !proc.cred) return undefined;
   const stamp = proc.stamp.bind(proc);
   const session: SealedSession = {
     broker,
@@ -428,10 +428,12 @@ export async function connectSecure(
   if (!route)
     throw new KernelError('ENOTSUP', 'TLS in the kernel needs a destination the uplink routes');
   const support = supportOf(proc.net);
+  const caller = await proc.stamp();
   let info: TlsClientInfo | undefined;
   const { make, abandon } = secure(await prepare(support, req, servername), { proc, port });
   try {
-    await socket.connectSecure({ family: 'inet', host: address, port }, route, async (conn) => {
+    const target = { family: 'inet', host: address, port } as const;
+    await socket.connectSecure(target, route, caller, async (conn) => {
       info = await conn.upgrade(make);
     });
   } finally {

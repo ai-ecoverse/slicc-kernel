@@ -222,7 +222,7 @@ export interface SocketProcess {
   cancelled?: AbortSignal;
   resolve(name: string, family: ResolveFamily, blocking: () => AbortSignal): Promise<string[]>;
   cred?(): PeerCred;
-  stamp?(): Promise<ConnectorStamp>;
+  stamp(): Promise<ConnectorStamp>;
   names?: SocketNames;
   sealed?: SealedBroker | undefined;
 }
@@ -392,8 +392,8 @@ async function connect(
   }
   const path = filePath(req.addr);
   const name = path !== undefined ? await proc.names?.find(path) : undefined;
-  const stamp = proc.net.stampsPeers(req.addr) && (await proc.stamp?.());
-  const dialing = target.connect(req.addr, true, proc.cred?.(), stamp || undefined, true, name);
+  const stamp = proc.net.asksCaller(req.addr) ? await proc.stamp() : undefined;
+  const dialing = target.connect(req.addr, true, proc.cred?.(), stamp, true, name);
   if (req.nonblock) {
     dialing?.catch(() => undefined);
     throw new KernelError('EINPROGRESS');
@@ -444,7 +444,7 @@ async function datagram(
   if (dgram instanceof UnixDgram) return unixDatagram(req, dgram, proc);
   if (req.op === 'sock-sendto') {
     if (req.nonblock && !pollFile(dgram).writable) throw new KernelError('EAGAIN');
-    return ok(await dgram.send(req.body, req.addr));
+    return ok(await dgram.send(req.body, req.addr, () => proc.stamp()));
   }
   const ready = pollFile(dgram).readable;
   if (req.nonblock && !ready) throw new KernelError('EAGAIN');

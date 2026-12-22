@@ -104,9 +104,9 @@ export function placeholderFloor(
     },
     ...(open
       ? {
-          websocket: async (request) => {
+          websocket: async (request, ...caller) => {
             refuseSocket(request, known());
-            return open(request);
+            return open(request, ...caller);
           },
         }
       : {}),

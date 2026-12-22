@@ -32,7 +32,15 @@ export type TransportCall =
   | { net: 'body-error'; nid: number; message: string }
   | { net: 'read'; nid: number }
   | { net: 'cancel'; nid: number }
-  | { net: 'ws-open'; nid: number; url: string; protocols: string[]; headers: HeaderList }
+  | {
+      net: 'ws-open';
+      nid: number;
+      url: string;
+      protocols: string[];
+      headers: HeaderList;
+      owner?: number;
+      stamp?: SealedCaller;
+    }
   | { net: 'ws-send'; nid: number; data: RealmWebSocketMessage }
   | { net: 'ws-close'; nid: number; code?: number; reason?: string }
   | { net: 'ws-consumed'; nid: number; n: number };
@@ -294,7 +302,11 @@ export class RemoteTransport implements RealmTransport {
     };
   }
 
-  async websocket(request: RealmWebSocketRequest): Promise<RealmWebSocket> {
+  async websocket(
+    request: RealmWebSocketRequest,
+    owner?: number,
+    stamp?: SealedCaller
+  ): Promise<RealmWebSocket> {
     const nid = ++this.nextId;
     const { signal } = request;
     signal.throwIfAborted();
@@ -308,6 +320,8 @@ export class RemoteTransport implements RealmTransport {
         url: request.url,
         protocols: request.protocols,
         headers: request.headers,
+        ...(owner !== undefined ? { owner } : {}),
+        ...(stamp ? { stamp } : {}),
       });
     } finally {
       signal.removeEventListener('abort', abort);
