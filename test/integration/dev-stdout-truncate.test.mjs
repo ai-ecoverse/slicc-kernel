@@ -78,6 +78,8 @@ async function boot(t, options) {
   const commands = {};
   for (const [name, path] of [
     ['wasistdout', '/dev/stdout'],
+    ['wasidevfd', '/dev/fd/1'],
+    ['wasiprocfd', '/proc/self/fd/1'],
     ['wasiplain', '/tmp/f'],
   ]) {
     const mod = wabt.parseWat(`${name}.wat`, wasi(path));
@@ -90,13 +92,10 @@ async function boot(t, options) {
     '/node_modules/wasiopen/package.json',
     JSON.stringify({ slicc: { abi: 'wasi', commands } })
   );
-  const after = async (command, redirect, options = {}) => {
+  const after = async (command, redirect) => {
     await kernel.writeFile('/tmp/f', OLD);
     const script = `${command} 1${redirect}/tmp/f`;
-    const { status, stderr } = await kernel.run(['bash', '-c', script], {
-      cwd: '/tmp',
-      ...options,
-    });
+    const { status, stderr } = await kernel.run(['bash', '-c', script], { cwd: '/tmp' });
     const bytes = new TextDecoder().decode(await kernel.readFile('/tmp/f'));
     return { status, stderr, bytes };
   };
@@ -116,19 +115,25 @@ for (const [name, options] of [
   };
 
   test(
-    `a WASI or WASIX open of /dev/stdout with O_TRUNC empties the file on stdout and starts at its beginning, on ${name} (#2811)`,
+    `a WASI or WASIX open of /dev/stdout, /dev/fd/1 or /proc/self/fd/1 with O_TRUNC empties the file on stdout and starts at its beginning, on ${name} (#2811)`,
     opts,
     async (t) => {
       const { after } = await boot(t, options);
       const got = {};
       const want = {};
       for (const redirect of ['>>', '<>']) {
-        got[`WASI ${redirect}`] = await after('wasistdout', redirect);
-        want[`WASI ${redirect}`] = { status: 0, stderr: '', bytes: 'new\n' };
-        got[`WASIX ${redirect}`] = await after(py('/dev/stdout'), redirect);
+        for (const [command, path] of [
+          ['wasistdout', '/dev/stdout'],
+          ['wasidevfd', '/dev/fd/1'],
+          ['wasiprocfd', '/proc/self/fd/1'],
+        ]) {
+          got[`WASI ${path} ${redirect}`] = await after(command, redirect);
+          want[`WASI ${path} ${redirect}`] = { status: 0, stderr: '', bytes: 'new\n' };
+          got[`WASIX ${path} ${redirect}`] = await after(py(path), redirect);
+          want[`WASIX ${path} ${redirect}`] = { status: 0, stderr: '0 0', bytes: 'new\n' };
+        }
         got[`WASIX thread ${redirect}`] = await after(py('/dev/stdout', '-', 'thread'), redirect);
-        for (const how of ['WASIX', 'WASIX thread'])
-          want[`${how} ${redirect}`] = { status: 0, stderr: '0 0', bytes: 'new\n' };
+        want[`WASIX thread ${redirect}`] = { status: 0, stderr: '0 0', bytes: 'new\n' };
         got[`early output ${redirect}`] = await after(py('/dev/stdout', 'early'), redirect);
       }
       want['early output >>'] = { status: 0, stderr: '0 0', bytes: 'new\nlate\n' };
