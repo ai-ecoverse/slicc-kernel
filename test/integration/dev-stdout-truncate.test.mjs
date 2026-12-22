@@ -46,6 +46,13 @@ t = os.open('/dev/stdout', os.O_WRONLY | os.O_TRUNC)
 print(os.fstat(f).st_size, os.path.exists('shared'), end='', file=sys.stderr)
 `;
 
+const DROPPED = `import errno, os, sys
+os.setuid(int(sys.argv[1]))
+try: os.open('/dev/stdout', os.O_WRONLY | os.O_TRUNC)
+except OSError as e: print(errno.errorcode[e.errno], end='', file=sys.stderr)
+else: print('opened', end='', file=sys.stderr)
+`;
+
 const wasi = (path) => `(module
   (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
@@ -63,9 +70,10 @@ async function boot(t, options) {
   const kernel = await createNodeKernel({ users: 'enforce', ...options });
   t.after(() => kernel.terminate());
   for (const name of ['wasm-bash', 'wasm-coreutils', 'wasix-python']) await install(kernel, name);
-  await kernel.users.add({ name: 'cone' });
+  const { uid } = await kernel.users.add({ name: 'cone' });
   await kernel.writeFile('/tmp/open.py', PY);
   await kernel.writeFile('/tmp/shared.py', SHARED);
+  await kernel.writeFile('/tmp/dropped.py', DROPPED);
   const wabt = await wabtInit();
   const commands = {};
   for (const [name, path] of [
@@ -92,7 +100,7 @@ async function boot(t, options) {
     const bytes = new TextDecoder().decode(await kernel.readFile('/tmp/f'));
     return { status, stderr, bytes };
   };
-  return { kernel, after };
+  return { kernel, after, uid };
 }
 
 const py = (path, early = '-', where = 'main') => `python3 /tmp/open.py ${path} ${early} ${where}`;
@@ -157,13 +165,13 @@ for (const [name, options] of [
     `a user who may not write the file on stdout is refused and leaves it alone, on ${name} (#2811)`,
     opts,
     async (t) => {
-      const { after } = await boot(t, options);
-      for (const redirect of ['>>', '<>']) {
-        const got = await after(`sudo -u cone ${py('/dev/stdout')}`, redirect);
-        assert.equal(got.status, 1, got.stderr);
-        assert.match(got.stderr, /PermissionError: .*'\/dev\/stdout'/);
-        assert.equal(got.bytes, OLD);
-      }
+      const { after, uid } = await boot(t, options);
+      for (const redirect of ['>>', '<>'])
+        assert.deepEqual(await after(`python3 /tmp/dropped.py ${uid}`, redirect), {
+          status: 0,
+          stderr: 'EACCES',
+          bytes: OLD,
+        });
     }
   );
 }
