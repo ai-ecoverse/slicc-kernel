@@ -34,24 +34,25 @@ async function overlapping(ctx, l, server, client, rounds) {
   out.push(await text(mine.readable));
   return out;
 }
-async function hurried(ctx, l, client, dials) {
-  const served = (async () => {
-    const seen = [];
-    while (seen.length < dials) {
-      const c = await l.accept();
-      seen.push(c.tls.protocol);
-      await c.close();
-    }
-    return seen;
-  })();
+async function listening(ctx, l, client, rounds) {
+  const plain = () => ctx.net.connect({ host: '127.0.0.1', port: l.port });
+  const accept = () => l.accept({ signal: AbortSignal.timeout(10000) });
   const out = [];
-  for (let i = 0; i < dials; i++) {
-    const c = await ctx.net.connect({ host: '127.0.0.1', port: l.port, tls: client });
-    out.push(c.tls.protocol);
-    await c.close();
+  let mine = await ctx.net.secure(await plain(), client);
+  let theirs = await accept();
+  for (let i = 0; i < rounds; i++) {
+    await mine.close();
+    await pause();
+    const next = await plain();
+    await pause();
+    await theirs.close();
+    await pause();
+    mine = await ctx.net.secure(next, client);
+    out.push(\`dialled \${mine.tls.protocol}\`);
+    theirs = await accept();
+    out.push(\`accepted \${theirs.tls.protocol}\`);
   }
-  const late = new Promise((done) => setTimeout(() => done('a handshake the client finished never reached accept'), 10000));
-  return [out, await Promise.race([served, late])];
+  return out;
 }
 export default async function main(ctx) {
   const { mode, own, ca, times } = JSON.parse(ctx.argv[1]);
@@ -63,10 +64,10 @@ export default async function main(ctx) {
       out = await overlapping(ctx, l, { server: true, ...own }, client, times);
     } else {
       const l = await ctx.net.listen({ tls: own });
-      out = await hurried(ctx, l, { ca, servername: 'a.test' }, times);
+      out = await listening(ctx, l, { ca, servername: 'a.test' }, times);
     }
   } catch (e) {
-    out = { code: e.code, detail: e.detail };
+    out = { name: e.name, code: e.code, detail: e.detail };
   }
   await ctx.write(1, JSON.stringify(out));
   ctx.exit(0);
@@ -112,10 +113,10 @@ test('a TLS connection its program has closed leaves the next handshake alone wh
   assert.deepEqual(await run('overlapping', 20), [...Array(20).fill('TLSv1.2'), 'still here']);
 });
 
-test('a TLS listener accepts every client that finishes its handshake, also when each closes at once and the next dials', {
+test('a TLS listener accepts every client that finished its handshake, also when connections closed on one side end on the other while it shakes hands', {
   timeout: 60_000,
 }, async (t) => {
   const run = await fixture(t);
-  const all = Array(200).fill('TLSv1.3');
-  assert.deepEqual(await run('hurried', 200), [all, all]);
+  const round = ['dialled TLSv1.3', 'accepted TLSv1.3'];
+  assert.deepEqual(await run('listening', 20), Array(20).fill(round).flat());
 });
