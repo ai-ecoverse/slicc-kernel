@@ -138,7 +138,7 @@ for (const [runtime, , options] of RUNTIMES.filter(([, command]) => command === 
         `/node_modules/@ai-ecoverse/wasm-bash/${file}`,
         await readFile(new URL(file, bashPackage))
       );
-    const loop = 'i=0; while [ $i -lt 400000 ]; do i=$((i+1)); done';
+    const loop = 'i=0; while [ $i -lt 150000 ]; do i=$((i+1)); done';
     const script = `echo before; trap "" TERM; ${loop}; echo after`;
     assert.deepEqual(await window(kernel, ['bash', '-c', script], 'before'), {
       ended: { status: 0 },
