@@ -213,9 +213,20 @@ import {
 import {
   grantConnect,
   type HostfsGrantHook,
+  HostfsRefused,
   type HostfsTiming,
   openHostfs,
 } from './mount/hostfs.ts';
+import {
+  type HostfsMountOrigin,
+  type HostfsOrigins,
+  type HostfsUse,
+  hostfsOrigins,
+  type PageMountEntry,
+  useOf,
+  withUse,
+} from './mount/hostfs-origins.ts';
+import type { HostfsOrigin, HostfsRecords } from './mount/hostfs-records.ts';
 import { openInProcess } from './mount/in-process.ts';
 import { type MediaStore, memoryMedia } from './mount/media.ts';
 import {
@@ -301,6 +312,7 @@ export interface LauncherOptions {
   media?: MediaStore;
   onMountPending?: (pending: PendingMedium) => void;
   hostfs?: HostfsGrantHook;
+  hostfsRecords?: HostfsRecords;
   hostfsTiming?: HostfsTiming;
   processMounts?: ProcessMountPolicy;
   fstabRetries?: readonly number[];
@@ -1271,6 +1283,7 @@ export class Launcher {
   private readonly onMountPending: ((pending: PendingMedium) => void) | undefined;
   private readonly removable = new Map<string, Removable>();
   private readonly hostfs: Pick<LauncherOptions, 'hostfs' | 'hostfsTiming' | 'ports'>;
+  private readonly origins: HostfsOrigins | undefined;
 
   get ports(): MakePortPair {
     return this.hostfs.ports ?? messageChannel;
@@ -1394,6 +1407,7 @@ export class Launcher {
     this.media = options.media ?? memoryMedia();
     this.onMountPending = options.onMountPending;
     this.hostfs = options;
+    this.origins = hostfsOrigins(options);
     this.fstabRetries = options.fstabRetries ?? FSTAB_RETRIES;
     this.processMounts = options.processMounts ?? true;
     this.pnpmHome = options.env?.PNPM_HOME ?? SYSTEM_PNPM_HOME;
@@ -4775,7 +4789,15 @@ export class Launcher {
       const { hostfs, hostfsTiming } = this.hostfs;
       if (!hostfs)
         throw fsError('ENODEV', 'this kernel has no hostfs hook (createKernel({ hostfs }))');
-      return openHostfs(spec, grantConnect(hostfs, hostfsTiming), hostfsTiming, this.ports);
+      const { origins } = this;
+      if (!origins)
+        return openHostfs(spec, grantConnect(hostfs, hostfsTiming), hostfsTiming, this.ports);
+      const use = useOf(spec);
+      const connect = grantConnect(origins.asking(use), hostfsTiming);
+      return openHostfs(spec, connect, hostfsTiming, this.ports, () => {
+        use.refused = true;
+        void this.refusedLater(spec, use);
+      });
     }
     if (type === 'tmpfs') {
       const { port1, port2 } = this.ports();
@@ -4937,8 +4959,76 @@ export class Launcher {
     return this.fileWatches.watch(paths, notify);
   }
 
-  async mount(spec: MountSpec): Promise<MountEntry> {
-    return this.attachMount({ ...spec, target: await this.physicalMount(spec.target) });
+  async mount(spec: MountSpec, how?: HostfsMountOrigin): Promise<PageMountEntry> {
+    const at = { ...spec, target: await this.physicalMount(spec.target) };
+    const { origins } = this;
+    if (origins && spec.type === 'hostfs') {
+      const use = await origins.fromPage(at, spec.target, how);
+      return origins.shown(await this.attachHostfs(origins, at, use));
+    }
+    if (how !== undefined)
+      throw fsError('EINVAL', 'only a hostfs mount of a page with hostfsOrigins has an origin');
+    return this.attachMount(at);
+  }
+
+  pageMounts(): PageMountEntry[] {
+    return this.mounts.listed().map((entry) => this.origins?.shown(entry) ?? entry);
+  }
+
+  private async mountLine(spec: MountSpec): Promise<MountEntry> {
+    const at = { ...spec, target: await this.physicalMount(spec.target) };
+    const { origins } = this;
+    if (!origins || spec.type !== 'hostfs') return this.attachMount(at);
+    return this.attachHostfs(origins, at, await origins.fromFstab(at));
+  }
+
+  private async attachFor(
+    spec: MountSpec,
+    originOf: () => Promise<HostfsOrigin>,
+    known: () => void = () => undefined
+  ): Promise<MountEntry> {
+    const { origins } = this;
+    if (!origins || spec.type !== 'hostfs') return this.attachMount(spec);
+    const use = await origins.record(spec, await originOf());
+    return this.attachHostfs(origins, spec, use, known);
+  }
+
+  private async attachHostfs(
+    origins: HostfsOrigins,
+    spec: MountSpec,
+    use: HostfsUse,
+    known: () => void = () => undefined
+  ): Promise<MountEntry> {
+    let entry: MountEntry;
+    try {
+      known();
+      entry = await this.attachMount(withUse(spec, use));
+    } catch (err) {
+      await origins.failed(use, spec, err);
+      throw err;
+    }
+    origins.attach(entry.target, use);
+    if (use.refused) {
+      await this.refusedLater(spec, use);
+      throw new HostfsRefused(spec.source);
+    }
+    return entry;
+  }
+
+  private async refusedLater(spec: MountSpec, use: HostfsUse): Promise<void> {
+    const { origins } = this;
+    const target = normalizePath(spec.target);
+    if (origins?.at(target) !== use) return;
+    this.unmountAt(target, true);
+    await origins.refused(use, spec).catch((err: unknown) => console.warn(String(err)));
+  }
+
+  private async processOrigin(pid: number): Promise<HostfsOrigin> {
+    const tags = [...(this.tagsOf(pid) ?? [])];
+    const caller = await this.liveStamp(pid);
+    if (!caller) throw new KernelError('ESRCH');
+    const { tag: _, tags: __, ...who } = caller;
+    return { kind: 'process', ...who, tags };
   }
 
   private async physicalMount(target: string, follow = true): Promise<string> {
@@ -5100,11 +5190,18 @@ export class Launcher {
   }
 
   async umount(target: string, detach = false): Promise<void> {
-    this.unmountAt(await realDir(this.fs, target), detach);
+    await this.unmountFor(await realDir(this.fs, target), detach);
+  }
+
+  private async unmountFor(at: string, detach = false): Promise<void> {
+    const use = this.origins?.at(normalizePath(at));
+    this.unmountAt(at, detach);
+    await this.origins?.forget(use);
   }
 
   private unmountAt(at: string, detach = false): void {
     this.mounts.umount(at, detach);
+    this.origins?.detach(normalizePath(at));
     this.pnpmStale();
     if (!detach) return;
     for (const nodes of this.openFiles) nodes.revoke(at);
@@ -5147,20 +5244,24 @@ export class Launcher {
       spec.target,
       async () => (await this.fs.stat(spec.target)).uid
     );
-    const entry = await this.attachMount(this.mountedBy(spec, this.credOf(pid)));
-    if (signal.aborted) this.unmountAt(entry.target, true);
+    const entry = await this.attachFor(
+      this.mountedBy(spec, this.credOf(pid)),
+      () => this.processOrigin(pid),
+      () => void this.credOf(pid)
+    );
+    if (signal.aborted) await this.unmountFor(entry.target, true);
   }
 
-  async mountAs(cred: Cred, spec: MountSpec): Promise<MountEntry> {
+  async mountAs(cred: Cred, spec: MountSpec, origin: HostfsOrigin): Promise<MountEntry> {
     const target = await this.physicalMount(spec.target);
     await this.mountsOwn(cred, target, async () => (await this.fs.stat(target)).uid);
-    return this.attachMount(this.mountedBy({ ...spec, target }, cred));
+    return this.attachFor(this.mountedBy({ ...spec, target }, cred), async () => origin);
   }
 
   async umountAs(cred: Cred, target: string): Promise<void> {
     const at = await this.physicalMount(target);
     await this.mountsOwn(cred, at, async () => Number(this.mounts.mounted(at)?.options.uid));
-    this.unmountAt(at);
+    await this.unmountFor(at);
   }
 
   private async mountsOwn(cred: Cred, target: string, owner: () => Promise<unknown>) {
@@ -5188,7 +5289,7 @@ export class Launcher {
       if (this.mounts.mounted(call.target) === mounted) break;
     }
     await this.mountsOwn(this.credOf(pid), call.target, async () => Number(mounted?.options.uid));
-    this.unmountAt(call.target, call.detach);
+    await this.unmountFor(call.target, call.detach);
   }
 
   async prepare(): Promise<void> {
@@ -5214,7 +5315,7 @@ export class Launcher {
     return mountFstab(
       lines,
       (spec) =>
-        this.mount(spec).catch((err: unknown) => {
+        this.mountLine(spec).catch((err: unknown) => {
           this.mounts.note(spec, 'pending', (err as Error)?.message ?? String(err));
           throw err;
         }),

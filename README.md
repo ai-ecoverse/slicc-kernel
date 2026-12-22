@@ -242,6 +242,15 @@ It only takes effect while every kernel tab on the root was started with `holdFi
 | `hostfs` | a folder a host exports over a `MessagePort` the page serves, such as a linked slicc-cli's `--mount` folder |
 | package drivers | a package can declare its own file system type, run in a worker of its own |
 
+With `createKernel({ hostfs, hostfsOrigins: true })` the `hostfs` hook is also told who mounts a folder, as `origin`: a program, a client, the page or `/etc/fstab`. It can answer `{ refused: true }`, and then the folder isn't mounted and the kernel doesn't ask again. The kernel keeps each origin in its own database, so a page that restores its folders gives back what `kernel.mounts()` listed:
+
+```js
+const { token, type, source, target, options } = saved;
+await kernel.mount({ type, source, target, options }, { token });
+```
+
+The kernel mounts it only if all of them are as listed. `kernel.umount` ends the token. A folder the person picks now is mounted with `{ origin: 'page' }`. One remembered from before there were tokens is tried with `{ origin: 'unknown' }`: that only asks the hook and mounts nothing, a refusal is remembered, and after a yes the page mounts it with `{ origin: 'page' }`. Only the page sees tokens and origins, not clients or programs.
+
 At boot the kernel mounts what `/etc/fstab` lists, in the usual format:
 
 ```

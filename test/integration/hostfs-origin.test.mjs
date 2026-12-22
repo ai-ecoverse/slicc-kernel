@@ -1,0 +1,507 @@
+import assert from 'node:assert/strict';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { attachKernel, createNodeKernel, serveHostfsPort } from '../../dist/node.js';
+import { OpfsFs } from '../../src/fs/opfs.ts';
+import { userCred } from '../../src/kernel/cred.ts';
+import { Launcher } from '../../src/launcher.ts';
+import { memoryRecords, noRecords } from '../../src/mount/hostfs-records.ts';
+import { memoryRoot } from '../../src/node/memory-root.ts';
+import { memoryHost } from './hostfs-memory-host.mjs';
+
+const BASH = new URL('../../node_modules/@ai-ecoverse/wasm-bash/', import.meta.url);
+const MOUNTTEST = new URL('fixtures/mounttest/', import.meta.url);
+const TAGS = ['synthetic-tag', 'second-tag'];
+const TIMEOUT = { timeout: 60_000 };
+const PAGE = { origin: 'page' };
+const UNKNOWN = { origin: 'unknown' };
+const REFUSED = { refused: true };
+const spec = (target, options) => ({
+  type: 'hostfs',
+  source: 'project',
+  target,
+  ...(options ? { options } : {}),
+});
+
+async function install(kernel, base, at) {
+  const entries = await readdir(base, { recursive: true, withFileTypes: true });
+  for (const entry of entries.filter((e) => e.isFile())) {
+    const file = join(entry.parentPath, entry.name);
+    await kernel.writeFile(`${at}/${relative(fileURLToPath(base), file)}`, await readFile(file));
+  }
+}
+
+async function until(check) {
+  while (!(await check())) await new Promise((resolve) => setTimeout(resolve, 20));
+}
+
+function page(t) {
+  const host = memoryHost(serveHostfsPort);
+  t.after(() => host.close());
+  const asked = [];
+  const given = {
+    host,
+    asked,
+    answer: () => host.grant(),
+    hostfs: async (source, options) => {
+      asked.push({ source, ...options });
+      return given.answer(options);
+    },
+    take: () => asked.splice(0),
+  };
+  return given;
+}
+
+async function boot(t, given, options = {}) {
+  const kernel = await createNodeKernel({
+    hostfs: given.hostfs,
+    hostfsOrigins: true,
+    ...options,
+  });
+  t.after(() => kernel.terminate());
+  return kernel;
+}
+
+async function programs(kernel) {
+  await install(kernel, BASH, '/node_modules/@ai-ecoverse/wasm-bash');
+  await install(kernel, MOUNTTEST, '/node_modules/mounttest');
+}
+
+async function clientOf(t, kernel, options) {
+  const client = await attachKernel(await kernel.connect(options));
+  t.after(() => client.close());
+  return client;
+}
+
+const code = (work) =>
+  Promise.resolve()
+    .then(work)
+    .then(
+      () => 'mounted',
+      (err) => err.code
+    );
+
+const folders = async (kernel) =>
+  (await kernel.mounts()).filter((entry) => entry.type === 'hostfs');
+
+const listed = async (kernel, target) =>
+  (await folders(kernel)).find((entry) => entry.target === target);
+
+const again = ({ type, source, target, options }) => ({ type, source, target, options });
+
+const MOUNTS = 'while read -r line; do echo "$line"; done < /proc/mounts';
+
+test(
+  'the hook is told who mounts a folder, and only the page can read it back',
+  TIMEOUT,
+  async (t) => {
+    const given = page(t);
+    const root = memoryRoot();
+    const first = await boot(t, given, { root });
+    await programs(first);
+    await first.writeFile('/etc/fstab', 'project /mnt/line hostfs ro 0 0\n');
+    for (const name of ['line', 'page']) await first.writeFile(`/mnt/${name}/.keep`, '');
+    await first.users.add({ name: 'worker', groups: ['dialout'] });
+    first.terminate();
+
+    const kernel = await boot(t, given, { root });
+    const { uid, gid, groups } = (await kernel.users.list()).find(({ name }) => name === 'worker');
+    await until(async () => (await listed(kernel, '/mnt/line'))?.state === 'ok');
+    assert.deepEqual(given.take(), [
+      { source: 'project', readonly: true, origin: { kind: 'fstab' } },
+    ]);
+
+    const byPage = await kernel.mount(spec('/mnt/page'), PAGE);
+    assert.deepEqual(given.take(), [
+      { source: 'project', readonly: false, origin: { kind: 'page' } },
+    ]);
+
+    const claimed = { token: byPage.token, origin: { kind: 'page' }, how: PAGE };
+    const bound = await clientOf(t, kernel, { user: 'worker', tag: TAGS[0] });
+    await bound.fs.mkdir('/tmp/bound');
+    const seen = await bound.mount({ ...spec('/tmp/bound'), ...claimed });
+    const [asBound] = given.take();
+    assert.deepEqual(asBound.origin, { kind: 'client', uid, gid, user: 'worker', tags: [TAGS[0]] });
+
+    const free = await clientOf(t, kernel, { tag: TAGS[0] });
+    await free.fs.mkdir('/tmp/free');
+    await free.mount(spec('/tmp/free'));
+    assert.deepEqual(given.take()[0].origin, { kind: 'unbound-client', tags: [TAGS[0]] });
+
+    const run = async (script, options) => {
+      const r = await bound.run(['bash', '-c', script], { cwd: '/tmp', ...options });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout;
+    };
+    await bound.fs.mkdir('/tmp/program');
+    const pid = Number(
+      await run(
+        "echo $$; exec mounttest mount project /tmp/program hostfs 0 'token=x,origin=page'",
+        {
+          tag: TAGS[1],
+        }
+      )
+    );
+    const [{ origin }] = given.take();
+    const { ppid, ...process } = origin;
+    assert.deepEqual(process, {
+      kind: 'process',
+      pid,
+      uid,
+      gid,
+      user: 'worker',
+      groups,
+      users: 'enforce',
+      tags: TAGS,
+    });
+
+    const shown = await folders(kernel);
+    assert.deepEqual(
+      shown.map(({ target, origin, token }) => [target, origin.kind, typeof token]),
+      [
+        ['/mnt/line', 'fstab', 'undefined'],
+        ['/mnt/page', 'page', 'string'],
+        ['/tmp/bound', 'client', 'string'],
+        ['/tmp/free', 'unbound-client', 'string'],
+        ['/tmp/program', 'process', 'string'],
+      ]
+    );
+    assert.equal(new Set(shown.map(({ token }) => token)).size, 5);
+    for (const entry of [seen, ...(await bound.mounts()), ...(await free.mounts())])
+      assert.deepEqual([entry.token, entry.origin], [undefined, undefined]);
+    const table = await run(MOUNTS);
+    assert.match(table, /\/tmp\/program hostfs/);
+    for (const { token } of shown.slice(1)) assert.ok(!table.includes(token));
+  }
+);
+
+test(
+  'a folder mounts, lists, unloads and comes back with its origin from the listed values, whoever mounted it',
+  TIMEOUT,
+  async (t) => {
+    const given = page(t);
+    const root = memoryRoot();
+    const first = await boot(t, given, { root });
+    await programs(first);
+    for (const name of ['real', 'plain']) await first.writeFile(`/mnt/${name}/.keep`, '');
+    await first.users.add({ name: 'worker' });
+    const { uid, gid } = (await first.users.list()).find(({ name }) => name === 'worker');
+    const worker = await clientOf(t, first, { user: 'worker', tag: TAGS[0] });
+    await worker.fs.symlink('/mnt/real', '/home/worker/link');
+    await worker.fs.mkdir('/home/worker/own');
+    await first.mount(spec('/home/worker/link', { ro: '', umask: '077' }), PAGE);
+    await first.mount(spec('/mnt/plain'), PAGE);
+    const mounted = await worker.run(
+      ['mounttest', 'mount', 'project', '/home/worker/own', 'hostfs', '0', 'uid=0,gid=0'],
+      { cwd: '/tmp' }
+    );
+    assert.equal(mounted.status, 0, mounted.stderr);
+    const before = await folders(first);
+    assert.deepEqual(before.map(again), [
+      spec('/mnt/real', { ro: '', umask: '077' }),
+      spec('/mnt/plain', {}),
+      spec('/home/worker/own', { uid: String(uid), gid: String(gid) }),
+    ]);
+    given.take();
+    first.terminate();
+
+    const second = await boot(t, given, { root });
+    const alias = { ...again(before[0]), target: '/home/worker/link' };
+    assert.equal(await code(() => second.mount(alias, { token: before[0].token })), 'ESTALE');
+    for (const entry of before) {
+      const { token } = entry;
+      const options = Object.fromEntries(Object.entries(entry.options).reverse());
+      const restored = await second.mount({ ...again(entry), options }, { token });
+      assert.deepEqual([restored.token, restored.origin], [token, entry.origin]);
+      assert.deepEqual(given.take(), [
+        {
+          source: 'project',
+          readonly: 'ro' in entry.options,
+          origin: entry.origin,
+          reconnect: true,
+        },
+      ]);
+    }
+    const after = await folders(second);
+    assert.deepEqual(after.map(again), before.map(again));
+    assert.deepEqual(
+      after.map(({ origin }) => origin.kind),
+      ['page', 'page', 'process']
+    );
+  }
+);
+
+test(
+  'a token for another mount, another root or none is refused, asks nobody and keeps the record',
+  TIMEOUT,
+  async (t) => {
+    const given = page(t);
+    const root = memoryRoot();
+    const first = await boot(t, given, { root });
+    for (const name of ['a', 'b']) await first.writeFile(`/mnt/${name}/.keep`, '');
+    const options = { uid: '1000', gid: '1000' };
+    const { token } = await first.mount(spec('/mnt/a', options), PAGE);
+    const bare = await first.mount(spec('/mnt/b'), PAGE);
+    given.take();
+    first.terminate();
+
+    const kernel = await boot(t, given, { root });
+    const wrong = [
+      spec('/mnt/a', { ...options, uid: '1001' }),
+      spec('/mnt/a', { ...options, gid: '1001' }),
+      spec('/mnt/a', { uid: '1000' }),
+      spec('/mnt/a', { gid: '1000' }),
+      spec('/mnt/a'),
+      spec('/mnt/a', { ...options, ro: '' }),
+      spec('/mnt/a', { ...options, umask: '000' }),
+      spec('/mnt/a', { ...options, fmask: '000' }),
+      spec('/mnt/a', { ...options, dmask: '000' }),
+      spec('/mnt/b', options),
+      { ...spec('/mnt/a', options), source: 'other' },
+    ];
+    for (const each of wrong)
+      assert.equal(await code(() => kernel.mount(each, { token })), 'ESTALE', JSON.stringify(each));
+    for (const added of [{ uid: '0' }, { gid: '0' }, { umask: '022' }])
+      assert.equal(
+        await code(() => kernel.mount(spec('/mnt/b', added), { token: bare.token })),
+        'ESTALE'
+      );
+    assert.equal(
+      await code(() => kernel.mount(spec('/mnt/a', options), { token: 'made-up' })),
+      'ESTALE'
+    );
+
+    for (const how of [
+      undefined,
+      {},
+      { origin: 'fstab' },
+      { origin: { kind: 'process', uid: 0 } },
+      { token: 7 },
+      { token, origin: 'page' },
+    ])
+      assert.equal(await code(() => kernel.mount(spec('/mnt/a', options), how)), 'EINVAL');
+    const elsewhere = await boot(t, given);
+    await elsewhere.writeFile('/mnt/a/.keep', '');
+    assert.equal(await code(() => elsewhere.mount(spec('/mnt/a', options), { token })), 'ESTALE');
+    assert.deepEqual([given.asked, await folders(kernel)], [[], []]);
+
+    assert.equal(await code(() => kernel.mount(spec('/mnt/a', options), { token })), 'mounted');
+    assert.equal(
+      await code(() => kernel.mount({ ...spec('/mnt/b'), type: 'tmpfs' }, PAGE)),
+      'EINVAL'
+    );
+    assert.equal(await code(() => kernel.mount({ ...spec('/mnt/b'), type: 'tmpfs' })), 'mounted');
+  }
+);
+
+test(
+  'an unknown folder mounts nothing: a yes needs a mount from the page, a no stays until one, and no answer keeps neither',
+  TIMEOUT,
+  async (t) => {
+    const given = page(t);
+    const root = memoryRoot();
+    let kernel = await boot(t, given, { root });
+    await kernel.writeFile('/mnt/old/.keep', '');
+    const restart = async () => {
+      kernel.terminate();
+      kernel = await boot(t, given, { root });
+    };
+    const ask = () => code(() => kernel.mount(spec('/mnt/old'), UNKNOWN));
+    const question = [
+      { source: 'project', readonly: false, origin: { kind: 'unknown' }, reconnect: true },
+    ];
+    const nothing = async () => assert.deepEqual(await folders(kernel), []);
+
+    for (const answer of [
+      () => undefined,
+      () => given.host.grant(),
+      () => Promise.reject(new Error('the tab is closing')),
+    ]) {
+      given.answer = answer;
+      assert.equal(await ask(), 'EACCES');
+      assert.deepEqual(given.take(), question);
+      await nothing();
+    }
+
+    given.answer = () => REFUSED;
+    assert.equal(await ask(), 'EACCES');
+    assert.deepEqual(given.take(), question);
+    given.answer = () => given.host.grant();
+    for (const pause of [async () => {}, restart]) {
+      await pause();
+      assert.equal(await ask(), 'EACCES');
+      assert.deepEqual(given.take(), []);
+      await nothing();
+    }
+
+    const { token, origin } = await kernel.mount(spec('/mnt/old'), PAGE);
+    assert.deepEqual([given.take().length, origin], [1, { kind: 'page' }]);
+    await restart();
+    assert.equal(await code(() => kernel.mount(spec('/mnt/old'), { token })), 'mounted');
+    await kernel.umount('/mnt/old');
+    given.take();
+    assert.equal(await ask(), 'EACCES');
+    assert.deepEqual(given.take(), question);
+  }
+);
+
+test(
+  'a refusal leaves nothing mounted, is asked once and ends the token, at once and on a later reconnect',
+  TIMEOUT,
+  async (t) => {
+    const given = page(t);
+    const root = memoryRoot();
+    const first = await boot(t, given, { root });
+    await programs(first);
+    await first.writeFile('/mnt/a/.keep', '');
+    given.answer = () => REFUSED;
+    assert.equal(await code(() => first.mount(spec('/mnt/a'), PAGE)), 'EACCES');
+    const refused = await first.run(
+      ['mounttest', 'mount', 'project', '/mnt/a', 'hostfs', '0', ''],
+      {
+        cwd: '/',
+      }
+    );
+    assert.match(refused.stderr, /Permission denied/);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    assert.deepEqual([given.take().length, await folders(first)], [2, []]);
+
+    given.answer = () => given.host.grant();
+    const { token } = await first.mount(spec('/mnt/a'), PAGE);
+    given.take();
+    first.terminate();
+    const second = await boot(t, given, { root });
+    await second.mount(spec('/mnt/a'), { token });
+    given.answer = () => REFUSED;
+    await given.host.connection(1).opened;
+    given.host.connection(1).drop();
+    await until(async () => (await folders(second)).length === 0);
+    assert.deepEqual(
+      given.take().map(({ origin, reconnect }) => [origin.kind, reconnect]),
+      [
+        ['page', true],
+        ['page', true],
+      ]
+    );
+    given.answer = () => given.host.grant();
+    assert.equal(await code(() => second.mount(spec('/mnt/a'), { token })), 'ESTALE');
+    assert.equal(await code(() => second.mount(spec('/mnt/a'), UNKNOWN)), 'EACCES');
+    assert.deepEqual(given.take(), []);
+  }
+);
+
+test(
+  'an unmount by the page, a client or a program ends the token, and closing the kernel keeps it',
+  TIMEOUT,
+  async (t) => {
+    const given = page(t);
+    const kernel = await boot(t, given);
+    await programs(kernel);
+    await kernel.writeFile('/mnt/a/.keep', '');
+    const client = await clientOf(t, kernel, {});
+    for (const unmount of [
+      () => kernel.umount('/mnt/a'),
+      () => client.umount('/mnt/a'),
+      () => kernel.run(['mounttest', 'umount', '/mnt/a', '0'], { cwd: '/' }),
+    ]) {
+      const { token } = await kernel.mount(spec('/mnt/a'), PAGE);
+      await until(() => code(unmount).then((said) => said === 'mounted'));
+      assert.deepEqual(await folders(kernel), []);
+      assert.equal(await code(() => kernel.mount(spec('/mnt/a'), { token })), 'ESTALE');
+    }
+  }
+);
+
+test(
+  'without hostfsOrigins a mount, the hook and the list are as they were',
+  TIMEOUT,
+  async (t) => {
+    const given = page(t);
+    const kernel = await boot(t, given, { hostfsOrigins: false });
+    await kernel.writeFile('/mnt/a/.keep', '');
+    const entry = await kernel.mount(spec('/mnt/a'));
+    assert.deepEqual(Object.keys(entry).sort(), ['options', 'source', 'state', 'target', 'type']);
+    assert.deepEqual(await folders(kernel), [entry]);
+    assert.deepEqual(given.take(), [{ source: 'project', readonly: false }]);
+    await kernel.umount('/mnt/a');
+    for (const how of [PAGE, UNKNOWN, { token: 'made-up' }])
+      assert.equal(await code(() => kernel.mount(spec('/mnt/a'), how)), 'EINVAL');
+    assert.deepEqual(given.asked, []);
+  }
+);
+
+function launched(t, hostfsRecords, hostfs) {
+  const l = new Launcher({
+    fs: new OpfsFs(memoryRoot()),
+    users: 'enforce',
+    createWorker: () => assert.fail('no program may start'),
+    hostfs,
+    hostfsRecords,
+  });
+  t.after(() => l.unmountAll());
+  return l;
+}
+
+test('a kernel that cannot keep records mounts no host folder and asks nobody', async (t) => {
+  const l = launched(t, noRecords(), async () => assert.fail('the hook was asked'));
+  await l.prepare();
+  await l.fs.mkdir('/a');
+  for (const how of [PAGE, UNKNOWN, { token: 'made-up' }])
+    assert.equal(await code(() => l.mount(spec('/a'), how)), 'EIO');
+  assert.deepEqual(l.pageMounts(), []);
+});
+
+test('a refusal that cannot be kept still mounts nothing', async (t) => {
+  const records = memoryRecords();
+  records.refuse = async () => {
+    throw new Error('the disk is full');
+  };
+  const l = launched(t, records, async () => REFUSED);
+  await l.prepare();
+  await l.fs.mkdir('/a');
+  for (const how of [PAGE, UNKNOWN])
+    assert.equal(await code(() => l.mount(spec('/a'), how)), 'EIO');
+  assert.deepEqual(l.pageMounts(), []);
+});
+
+test('a process that is gone before or while its origin is kept gets ESRCH, and the hook is not asked', async (t) => {
+  const given = page(t);
+  const records = memoryRecords();
+  const kept = [];
+  const { keep, drop } = records;
+  let during = () => {};
+  records.keep = async (record) => {
+    kept.push(record.token);
+    during();
+    await keep(record);
+  };
+  records.drop = async (token) => {
+    kept.splice(kept.indexOf(token), 1);
+    await drop(token);
+  };
+  const l = launched(t, records, given.hostfs);
+  await l.prepare();
+  await l.fs.mkdir('/a');
+  const pid = 81;
+  const known = { cred: () => userCred(0, 0), dumpable: () => true };
+  l.jobs.add(pid, undefined, () => undefined);
+  const { signal } = new AbortController();
+  const mount = () =>
+    code(() => l.processMount(pid, { ...spec('/a'), flags: 0, data: '' }, signal));
+  assert.equal(await mount(), 'ESRCH');
+  l.creds.set(pid, known);
+  const nameOf = l.sealed.userOf;
+  during = () => l.creds.delete(pid);
+  assert.equal(await mount(), 'ESRCH');
+  assert.deepEqual([given.asked, kept, l.pageMounts()], [[], [], []]);
+  during = () => {};
+  l.sealed.userOf = nameOf;
+  l.creds.set(pid, known);
+  assert.equal(await mount(), 'mounted');
+  assert.deepEqual(
+    given.take().map(({ origin }) => [origin.kind, origin.pid, origin.uid]),
+    [['process', pid, 0]]
+  );
+});

@@ -40,8 +40,9 @@ import {
 import { quiet, signalField } from './kernel/signals.ts';
 import type { PendingMedium } from './launcher.ts';
 import type { MediumHandle } from './mount/fsa.ts';
-import type { HostfsGrantHook } from './mount/hostfs.ts';
-import type { MountEntry, MountSpec } from './mount/mount-fs.ts';
+import type { HostfsGrantHook, HostfsGrantOptions } from './mount/hostfs.ts';
+import type { HostfsMountOrigin, PageMountEntry } from './mount/hostfs-origins.ts';
+import type { MountSpec } from './mount/mount-fs.ts';
 import type { ProcessMountPolicy, ProcessMountRequest } from './mount/syscall.ts';
 import { sealedAnswerer } from './sealed-relay.ts';
 import type { FileChanged, InitRequest, KernelCall, TerminalAction } from './serve.ts';
@@ -146,10 +147,14 @@ export type { ConnectorStamp } from './kernel/socket.ts';
 export type {
   HostfsEvent,
   HostfsGrantHook,
+  HostfsGrantOptions,
   HostfsPortGrant,
+  HostfsRefusal,
   HostfsTransport,
 } from './mount/hostfs.ts';
 export { serveHostfsPort } from './mount/hostfs.ts';
+export type { HostfsMountOrigin, PageMountEntry } from './mount/hostfs-origins.ts';
+export type { HostfsOrigin } from './mount/hostfs-records.ts';
 export type { MountEntry, MountSpec } from './mount/mount-fs.ts';
 export type { ProcessMountPolicy, ProcessMountRequest } from './mount/syscall.ts';
 export type { JsChild, JsExited, JsSpawnOptions, JsStdio } from './process/js/js-children.ts';
@@ -247,6 +252,7 @@ export interface KernelOptions {
   requestDirectory?: () => Promise<FileSystemDirectoryHandle>;
   onMountPending?: (pending: MountPending) => void;
   hostfs?: HostfsGrantHook;
+  hostfsOrigins?: boolean;
   processMounts?: ProcessMountPolicy;
   cdp?: CdpHook;
   cdpLease?: CdpLeaseOptions;
@@ -266,10 +272,9 @@ export interface KernelOptions {
   holdFiles?: boolean;
 }
 
-interface HostfsRequest {
+interface HostfsRequest extends HostfsGrantOptions {
   id: number;
   source: string;
-  readonly: boolean;
 }
 
 export interface MountPending {
@@ -356,9 +361,9 @@ export interface Kernel {
   updateTransportTraits(): Promise<boolean>;
   dial(options: DialOptions): Promise<DialledSocket>;
   loopbackFetch(input: RequestInfo | URL, options: LoopbackFetchOptions): Promise<Response>;
-  mount(spec: MountSpec): Promise<MountEntry>;
+  mount(spec: MountSpec, how?: HostfsMountOrigin): Promise<PageMountEntry>;
   umount(target: string): Promise<void>;
-  mounts(): Promise<MountEntry[]>;
+  mounts(): Promise<PageMountEntry[]>;
   insert(target: string, handle: FileSystemDirectoryHandle): Promise<void>;
   attest(path: string): Promise<Attestation>;
   attest(path: string, options: { absent: 'allow' }): Promise<Attestation | AttestTombstone>;
@@ -472,6 +477,11 @@ const loopSignalsOf = (on: boolean | undefined): { loopSignals?: true } =>
 const holdFilesOf = (on: boolean | undefined): { holdFiles?: true } =>
   on === true ? { holdFiles: true } : {};
 
+function hostfsInit(options: KernelOptions): Pick<InitRequest, 'hostfs' | 'hostfsOrigins'> {
+  if (!options.hostfs) return {};
+  return { hostfs: true, ...(options.hostfsOrigins === true ? { hostfsOrigins: true } : {}) };
+}
+
 async function initCall(
   options: KernelOptions,
   transport: NetworkTransport | undefined
@@ -489,7 +499,7 @@ async function initCall(
     ...(transport ? { transport: transport.traits } : {}),
     ...uplinkInit(options.network?.uplink),
     ...(options.network?.doh !== undefined ? { doh: options.network.doh } : {}),
-    ...(options.hostfs ? { hostfs: true } : {}),
+    ...hostfsInit(options),
     ...(options.cdp ? { cdp: true } : {}),
     ...facadesInit(options.facades),
     ...(options.hostname !== undefined ? { hostname: options.hostname } : {}),
@@ -949,6 +959,21 @@ function installer(call: (req: KernelCall) => Promise<unknown>) {
   };
 }
 
+function mountCalls(
+  call: (request: KernelCall) => Promise<unknown>
+): Pick<Kernel, 'mount' | 'umount' | 'mounts'> {
+  return {
+    mount: async (spec, how) =>
+      (await call({
+        op: 'mount',
+        spec,
+        ...(how !== undefined ? { how } : {}),
+      })) as PageMountEntry,
+    umount: async (target) => void (await call({ op: 'umount', target })),
+    mounts: async () => (await call({ op: 'mounts' })) as PageMountEntry[],
+  };
+}
+
 export async function createKernel(options: KernelOptions = {}): Promise<Kernel> {
   const lease = checkOptions(options);
   const url = options.worker ?? new URL('./kernel-worker.js', import.meta.url);
@@ -991,11 +1016,12 @@ export async function createKernel(options: KernelOptions = {}): Promise<Kernel>
     if (!options.requestDirectory) throw new Error('this page cannot ask for a folder');
     return options.requestDirectory();
   }
-  async function grantHostfs({ id, source, readonly }: HostfsRequest): Promise<void> {
+  async function grantHostfs({ id, source, ...asked }: HostfsRequest): Promise<void> {
     try {
       if (!options.hostfs) throw new Error('this page gives no host folders');
-      const grant = await options.hostfs(source, { readonly });
-      worker.postMessage({ hostfsGrant: { id, grant } }, 'port' in grant ? [grant.port] : []);
+      const grant = await options.hostfs(source, asked);
+      const ports = grant && 'port' in grant ? [grant.port] : [];
+      worker.postMessage({ hostfsGrant: { id, grant } }, ports);
     } catch (err) {
       worker.postMessage({ hostfsGrant: { id, error: (err as Error).message ?? String(err) } });
     }
@@ -1115,9 +1141,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Kernel>
     updateTransportTraits: traitsUpdater(transport, call),
     dial: dials.dial,
     loopbackFetch: (input, fetchOptions) => loopbackFetch(dials.dial, input, fetchOptions),
-    mount: async (spec) => (await call({ op: 'mount', spec })) as MountEntry,
-    umount: async (target) => void (await call({ op: 'umount', target })),
-    mounts: async () => (await call({ op: 'mounts' })) as MountEntry[],
+    ...mountCalls(call),
     insert: async (target, handle) => void (await call(await insertCall(target, handle))),
     ...pageOnly(call),
     watch: files.watch,

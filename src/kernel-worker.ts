@@ -3,6 +3,7 @@ import { syncAccessHandles } from './fs/opfs.ts';
 import { rootId } from './fs/roots.ts';
 import type { WasmWorkerLike } from './kernel/host.ts';
 import { blobModuleUrl } from './launcher.ts';
+import { openRecords } from './mount/hostfs-records.ts';
 import { openMedia } from './mount/media.ts';
 import { pinScript } from './pin.ts';
 import { type KernelPort, serveKernel } from './serve.ts';
@@ -18,5 +19,6 @@ serveKernel(globalThis as unknown as KernelPort, {
   moduleUrl: blobModuleUrl,
   metadata: (name) => openMeta(name, indexedDB),
   media: (name) => openMedia(name, indexedDB),
+  hostfsRecords: (name) => openRecords(name, indexedDB),
   rootId: (root) => rootId(indexedDB, root),
 });
