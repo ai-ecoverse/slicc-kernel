@@ -36,7 +36,7 @@ import { wasiErrno } from '../wasi-errno.ts';
 import type { EmContext } from './context.ts';
 import { AT_FDCWD } from './cwd.ts';
 import { EM, EmError, negated } from './errno.ts';
-import { signed64 } from './i64.ts';
+import { pair64, signed64 } from './i64.ts';
 import {
   DIRENT_SIZE,
   type EmStat,
@@ -1124,6 +1124,26 @@ function truncateFd(ctx: EmContext, fd: number, size: number): void {
   throw new EmError(EM.INVAL);
 }
 
+function allocate(ctx: EmContext, fd: number, mode: number, at: bigint, length: bigint): number {
+  refusePathOnly(ctx, fd);
+  const { fds } = ctx.host;
+  const e = fds.get(fd);
+  if (at < 0n || length <= 0n) return -EM.INVAL;
+  if (mode !== 0) return -EM.NOTSUP;
+  if (e.type === 'dir' || (fdFlags(ctx, fd) & 3) === 0) return -EM.BADF;
+  const kind = e.type === 'kernel' ? fds.kind(fd, e) : e.type;
+  if (kind !== 'file') return kind === 'stream' ? -EM.SPIPE : -EM.NODEV;
+  const size = Number(at + length);
+  if (!Number.isSafeInteger(size)) return -EM.FBIG;
+  if (e.type === 'file') {
+    e.file.buffer.truncate(size, true);
+    return 0;
+  }
+  ctx.call({ op: 'fd-resize', fd, size, grow: true });
+  if (e.type === 'kernel') ctx.host.o.fs.touched?.(e.path, e.ino);
+  return 0;
+}
+
 function truncatePath(ctx: EmContext, raw: string, size: number): void {
   const path = ctx.cwd.resolve(AT_FDCWD, raw, false, undefined, true);
   if (slashed(raw) || dotted(raw)) {
@@ -1294,6 +1314,9 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
       if (size < 0) return -EM.INVAL;
       truncateFd(ctx, fd, size);
     }),
+    __syscall_fallocate: negated((fd: number, mode: number, ...range: (number | bigint)[]) =>
+      allocate(ctx, fd, mode, ...pair64(range))
+    ),
     ...moreFileImports(ctx, state, str),
   };
   return routedFiles(ctx, table, (saved, fn) => {

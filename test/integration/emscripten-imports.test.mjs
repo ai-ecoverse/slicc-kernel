@@ -14,10 +14,6 @@ const MODES = [
   ['on the async (JSPI) host', { blocking: 'async' }],
 ];
 
-const MISSING = {
-  'wasm-imagemagick': ['__syscall_fallocate', '_munmap_js'],
-  'wasm-imagemagick-heif': ['__syscall_fallocate', '_munmap_js'],
-};
 const EXAMPLES = { __cxa_find_matching_catch_: '4', invoke_: 'vi' };
 const EXCEPTION_EXPORTS = [
   '__cxa_can_catch',
@@ -109,7 +105,7 @@ for (const [where, options] of MODES)
     );
   });
 
-test("every Emscripten package this repository tests with imports only functions on the published list, except ImageMagick's munmap and fallocate (#2780)", async () => {
+test('every Emscripten package this repository tests with imports only functions on the published list (#2780)', async () => {
   const json = async (url) => JSON.parse(await readFile(url, 'utf8'));
   const { devDependencies } = await json(new URL('package.json', root));
   const missing = {};
@@ -130,5 +126,5 @@ test("every Emscripten package this repository tests with imports only functions
     if (lacks.size > 0) missing[name.replace('@ai-ecoverse/', '')] = [...lacks].sort();
   }
   assert.ok(checked > 10, `${checked} programs`);
-  assert.deepEqual(missing, MISSING);
+  assert.deepEqual(missing, {});
 });
