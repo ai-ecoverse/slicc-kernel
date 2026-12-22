@@ -8,10 +8,12 @@ import {
   type ReleaseAsk,
   releaseMarker,
 } from './fs/remote.ts';
+import { metadataName, rootId } from './fs/roots.ts';
 
 export interface ReleaseOptions {
   reason: 'replace' | 'remove';
   metadata?: string;
+  root?: FileSystemDirectoryHandle;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
@@ -115,6 +117,12 @@ function answered(
   });
 }
 
+async function metadataOf(options: ReleaseOptions): Promise<string> {
+  if (options.metadata !== undefined || !options.root) return options.metadata ?? META_DB;
+  const top = await globalThis.navigator?.storage?.getDirectory?.().catch(() => undefined);
+  return metadataName(top, options.root, (root) => rootId(indexedDB, root));
+}
+
 export async function requestRelease<T>(
   path: string,
   options: ReleaseOptions,
@@ -123,7 +131,7 @@ export async function requestRelease<T>(
   options.signal?.throwIfAborted();
   const locks = lockManager();
   if (!locks) return write();
-  const name = `${dirsChannel(options.metadata ?? META_DB)}:watch`;
+  const name = `${dirsChannel(await metadataOf(options))}:watch`;
   const id = crypto.randomUUID();
   const at = `/${path.split('/').filter(Boolean).join('/')}`;
   const asker = askerLock(name, id, at);
