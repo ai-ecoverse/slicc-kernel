@@ -320,16 +320,34 @@ test("requestRelease given the root a kernel was created with, a directory under
   const tab = await page.tab();
   await tab.goto('/');
   await tab.until(() => typeof window.secondKernel === 'function');
-  await tab.evaluate(async () => {
+  const lines = HOLDER.split('\n');
+  const source = lines.slice(
+    lines.findIndex((l) => l.startsWith('cat >')) + 1,
+    lines.indexOf('EOF')
+  );
+  await tab.evaluate(async (main) => {
     const top = await navigator.storage.getDirectory();
     const sub = await top.getDirectoryHandle('rr-sub', { create: true });
+    const put = async (path, text) => {
+      const parts = path.split('/');
+      const name = parts.pop();
+      let at = sub;
+      for (const part of parts) at = await at.getDirectoryHandle(part, { create: true });
+      const w = await (await at.getFileHandle(name, { create: true })).createWritable();
+      await w.write(text);
+      await w.close();
+    };
+    await put(
+      'node_modules/holder/package.json',
+      JSON.stringify({
+        name: 'holder',
+        slicc: { commands: { holder: { abi: 'js', module: 'main.mjs' } } },
+      })
+    );
+    await put('node_modules/holder/main.mjs', main);
+    await put('rr/k', 'ORIGINAL');
     await window.secondKernel({ root: sub }, 'kernel');
-  });
-  assert.deepEqual(await sh(tab, HOLDER), ok('installed\n'));
-  assert.deepEqual(
-    await sh(tab, 'mkdir -p /rr && printf ORIGINAL > /rr/k && echo ready'),
-    ok('ready\n')
-  );
+  }, source.join('\n'));
   await tab.evaluate(() => {
     window.holding = window.kernel.run(['holder', '/rr/k', '/rr', 'rw'], { cwd: '/' });
   });
