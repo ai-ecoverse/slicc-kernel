@@ -254,7 +254,7 @@ It only takes effect while every kernel tab on the root was started with `holdFi
 | `hostfs` | a folder a host exports over a `MessagePort` the page serves, such as a linked slicc-cli's `--mount` folder |
 | package drivers | a package can declare its own file system type, run in a worker of its own |
 
-With the option `noother`, everything on a mount is closed to users who are neither its owner nor in its group, whatever modes the host gives its files. The owner and the group keep theirs, and the modes on the host don't change.
+With the option `noother`, everything on a mount is closed to users who are neither its owner nor in its group, whatever modes the host gives its files. The owner and the group keep theirs. The option itself changes no modes on the host, but a program that reads a mode and writes it back, as `chmod g+w` does, writes it without the bits for others.
 
 At boot the kernel mounts what `/etc/fstab` lists, in the usual format:
 

@@ -183,14 +183,14 @@ test(
     const { kernel, run, ids } = await booted(t, given, {}, ['wasix-python']);
     await mountOf(kernel, 'hostfs', '/mnt/shut', { ...ids, noother: '' });
     const script = [
-      'cd /mnt/shut; echo new > made; chmod 666 note; chmod 777 sub/in',
+      'cd /mnt/shut; echo new > made; chmod 666 note; chmod 777 sub/in; chmod g+w tool',
       'stat -c "%a %n" made note sub/in open tool',
       'cat made; rm made',
     ].join('\n');
     const made = await run('worker', 'bash', '-c', script);
     assert.deepEqual(made, {
       status: 0,
-      stdout: '640 made\n660 note\n770 sub/in\n660 open\n750 tool\nnew\n',
+      stdout: '640 made\n660 note\n770 sub/in\n660 open\n770 tool\nnew\n',
       stderr: '',
     });
     const python = [
@@ -207,8 +207,8 @@ test(
     });
     const onHost = async (name) => ((await stat(join(given.dir, name))).mode & 0o777).toString(8);
     assert.deepEqual(
-      [await onHost('note'), await onHost('sub/in'), await onHost('fresh')],
-      ['666', '777', '604']
+      [await onHost('note'), await onHost('sub/in'), await onHost('fresh'), await onHost('tool')],
+      ['666', '777', '604', '770']
     );
   }
 );
