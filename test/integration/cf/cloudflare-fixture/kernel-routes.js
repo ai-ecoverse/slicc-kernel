@@ -364,6 +364,20 @@ export class KernelRoutes {
           mounts: mounts.map((entry) => entry.target),
         });
       }
+      case '/kernel/connect-limited':
+        try {
+          const limited = await attachKernel(await this.kernel.connect(args.limits), {
+            locks: null,
+          });
+          try {
+            const { status, stdout, stderr } = await limited.run(args.argv, { cwd: '/' });
+            return json({ status, stdout, stderr });
+          } finally {
+            await limited.close();
+          }
+        } catch (err) {
+          return json({ thrown: String(err?.message ?? err), name: err?.name, code: err?.code });
+        }
       case '/kernel/serve-cdp': {
         const attached = await attachKernel(await this.kernel.connect(), { locks: null });
         await attached.serveCdp(

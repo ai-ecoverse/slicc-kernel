@@ -127,7 +127,12 @@ import {
   type HeldOptions,
   inheritedCwd,
 } from './kernel/held-cwd.ts';
-import { spawnWasmProcess, type WasmProcessHandle, type WasmWorkerLike } from './kernel/host.ts';
+import {
+  type SpawnWasmOptions,
+  spawnWasmProcess,
+  type WasmProcessHandle,
+  type WasmWorkerLike,
+} from './kernel/host.ts';
 import { type JobMember, JobTable } from './kernel/jobs.ts';
 import { type KernelLocks, kernelLocks } from './kernel/lock-service.ts';
 import {
@@ -286,6 +291,7 @@ import {
   UserDb,
   userEnv,
 } from './users.ts';
+import type { Withheld } from './withheld.ts';
 
 export interface LauncherOptions {
   unlinkOwner?: UnlinkOwner;
@@ -426,6 +432,7 @@ export interface RunOptions {
   tag?: string;
   tags?: readonly string[];
   tagBase?: number;
+  withheld?: Withheld | undefined;
   login?: boolean;
   session?: number;
   cwdMissing?: CwdMissing;
@@ -441,6 +448,7 @@ export interface TerminalOptions {
   tag?: string;
   tags?: readonly string[];
   tagBase?: number;
+  withheld?: Withheld | undefined;
   session?: number;
   onData: (bytes: Uint8Array) => void;
 }
@@ -663,6 +671,7 @@ export interface SudoRunRequest {
   tag?: unknown;
   base?: string | undefined;
   session?: number | undefined;
+  withheld?: Withheld | undefined;
 }
 
 export interface SudoRunning {
@@ -718,6 +727,7 @@ interface StartRequest {
   cred: Cred;
   tags?: readonly string[] | undefined;
   tagBase?: number | undefined;
+  withheld?: Withheld | undefined;
   session?: EmbedderSession | undefined;
   links?: number | undefined;
   decided?: Promise<boolean>;
@@ -800,10 +810,19 @@ export function withTag(
   return [...(tags ?? []), tag];
 }
 
-function tagsOption(options: { tag?: string; tags?: readonly string[]; tagBase?: number }) {
+function tagsOption(options: {
+  tag?: string;
+  tags?: readonly string[];
+  tagBase?: number;
+  withheld?: Withheld | undefined;
+}) {
   tagOption(options.tag);
   const tags = options.tags ?? withTag(undefined, options.tag);
-  return { tags, tagBase: options.tags ? (options.tagBase ?? 0) : (tags?.length ?? 0) };
+  return {
+    tags,
+    tagBase: options.tags ? (options.tagBase ?? 0) : (tags?.length ?? 0),
+    withheld: options.withheld,
+  };
 }
 
 const CRON_PATHS = ['/etc/crontab', '/var/spool/cron'];
@@ -1206,6 +1225,7 @@ export class Launcher {
   private readonly tags = new Map<number, readonly string[]>();
   private readonly sessions = new Map<number, EmbedderSession>();
   private readonly tagBases = new Map<number, number>();
+  private readonly withheldFrom = new Set<number>();
   private readonly links = new Map<number, number>();
   private readonly freshModules = new FreshModules();
   private readonly imagePaths = new WeakMap<object, ImagePath>();
@@ -3585,6 +3605,7 @@ export class Launcher {
     const session = req.session ?? this.sessions.get(req.ppid ?? -1);
     if (session) this.sessions.set(pid, session);
     if (req.tags?.length) this.tagBases.set(pid, req.tagBase ?? req.tags.length);
+    if (req.withheld) this.withheldFrom.add(pid);
     if (req.links !== undefined) {
       this.links.set(pid, req.links);
       const inherited = this.sudoTrees.get(req.ppid ?? -1);
@@ -3741,7 +3762,7 @@ export class Launcher {
         this.memories.learn();
         return req.quietOom === true;
       },
-      spawner: this.spawner(pid, req.report),
+      spawner: this.spawner(pid, req.report, req.withheld),
       forker: this.forker(pid, req),
       kill: (target, sig, info) => this.kill(target, sig, this.credOf(pid), pid, info),
       prlimitTarget: (target) => this.prlimitTarget(pid, target),
@@ -3766,9 +3787,7 @@ export class Launcher {
         fileIds: this.rootFs.fileIdWrites?.() ?? 0,
         holds: this.rootFs.holdCounts?.(),
       }),
-      sudo: (call, signal, stdin, report) => this.sudo(pid, call, signal, stdin, report),
-      visudo: (call) => this.visudo(pid, call),
-      crontab: (call) => this.crontab(pid, call),
+      ...this.ownCalls(pid, req.withheld),
       openFiles: this.openFiles,
       nodes: stack.nodes,
       held: this.held,
@@ -3872,6 +3891,7 @@ export class Launcher {
     this.tags.delete(pid);
     this.sessions.delete(pid);
     this.tagBases.delete(pid);
+    this.withheldFrom.delete(pid);
     this.links.delete(pid);
     this.sudoTrees.delete(pid);
     this.granted.delete(pid);
@@ -4107,7 +4127,11 @@ export class Launcher {
     return threads ? { threads } : {};
   }
 
-  private crontab(pid: number, call: CrontabCall): Promise<CrontabResult> {
+  private crontab(
+    pid: number,
+    withheld: Withheld | undefined,
+    call: CrontabCall
+  ): Promise<CrontabResult> {
     this.crontabs ??= new Crontabs({
       fs: this.fs,
       owners: this.owners,
@@ -4116,11 +4140,13 @@ export class Launcher {
     return this.crontabs.request(this.credOf(pid), call, {
       tags: this.tagsOf(pid),
       base: this.tagBases.get(pid),
+      withheld: withheld !== undefined,
     });
   }
 
   private sudo(
     pid: number,
+    withheld: Withheld | undefined,
     call: SudoCall,
     signal: AbortSignal,
     stdin: SudoStdin,
@@ -4134,6 +4160,7 @@ export class Launcher {
       ...this.timestampOwner(pid),
       stdin,
       report,
+      withheld: withheld?.sudo === true,
     };
     return this.sudoer.request(caller, call, signal);
   }
@@ -4156,6 +4183,17 @@ export class Launcher {
     return this.running(shown) ? this.described.get(shown)?.started : undefined;
   }
 
+  private ownCalls(
+    pid: number,
+    withheld: Withheld | undefined
+  ): Pick<SpawnWasmOptions, 'sudo' | 'visudo' | 'crontab'> {
+    return {
+      sudo: (call, signal, stdin, report) => this.sudo(pid, withheld, call, signal, stdin, report),
+      visudo: (call) => this.visudo(pid, call),
+      crontab: (call) => this.crontab(pid, withheld, call),
+    };
+  }
+
   private visudo(pid: number, call: VisudoCall): Promise<VisudoResult> {
     return this.sudoer.check(this.credOf(pid), call);
   }
@@ -4166,7 +4204,11 @@ export class Launcher {
     return this.cwds.binding(cwd.slot);
   }
 
-  private spawner(ppid: number, report: (message: string) => void): ChildSpawner {
+  private spawner(
+    ppid: number,
+    report: (message: string) => void,
+    withheld: Withheld | undefined
+  ): ChildSpawner {
     const spawn = async (
       cwd: { slot: number | undefined; exec?: number },
       ...[req, fds, grant, prepared]: Parameters<ChildSpawner>
@@ -4226,6 +4268,7 @@ export class Launcher {
           cred,
           tags: this.tagsOf(ppid),
           tagBase: this.tagBases.get(ppid),
+          withheld,
           links: grant ? grant.cred.euid : this.links.get(ppid),
           ...group,
           terminalClaim: req.terminalClaim,
@@ -4652,7 +4695,8 @@ export class Launcher {
 
   private wireDac(dac: Dac): void {
     dac.tagOf = (pid) => this.tagOf(pid);
-    dac.fenced = (pid, path) => this.tags.has(pid) && cronPath(path);
+    dac.fenced = (pid, path) =>
+      (this.tags.has(pid) || this.withheldFrom.has(pid)) && cronPath(path);
     dac.otherGroups = async (uid) => {
       const others = await this.users.otherGroups(uid);
       for (const process of this.creds.values()) {
@@ -5243,9 +5287,13 @@ export class Launcher {
 
   private identity(
     account: Account,
-    given: { tags: readonly string[] | undefined; tagBase: number },
+    given: {
+      tags: readonly string[] | undefined;
+      tagBase: number;
+      withheld?: Withheld | undefined;
+    },
     session = 0
-  ): Pick<StartRequest, 'cred' | 'umask' | 'tags' | 'tagBase' | 'session'> {
+  ): Pick<StartRequest, 'cred' | 'umask' | 'tags' | 'tagBase' | 'withheld' | 'session'> {
     return {
       ...given,
       session: { client: session, uid: account.uid },
@@ -5876,7 +5924,7 @@ export class Launcher {
 
   async sudoRun(replay: unknown, options: SudoRunRequest = {}): Promise<SudoRunning> {
     const added = tagList(options.tag);
-    const replayed = await this.sudoer.replay(replay);
+    const replayed = await this.sudoer.replay(replay, options.withheld?.sudo === true);
     if ('error' in replayed) throw sudoFailure(replayed.errno, replayed.error);
     const { grant, caller, target } = replayed;
     let tags = withTag(undefined, options.base);

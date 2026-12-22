@@ -49,6 +49,7 @@ import type { ApproveHook, SudoReplay, SudoRequest } from './sudo.ts';
 import { systemTimeZone } from './time-zone.ts';
 import { type NetworkTransport, serveTransport } from './transport.ts';
 import type { Account, AddGroup, AddUser, Group, RemoveUser } from './users.ts';
+import { withheldBy } from './withheld.ts';
 
 export {
   CDP_LEASE_VERSION,
@@ -301,6 +302,9 @@ export interface RunResult {
 export interface ConnectOptions {
   user?: string | number;
   tag?: string;
+  sudo?: boolean;
+  spawn?: boolean;
+  readonly?: boolean;
   requests?: EmbedderHook | 'attach';
   devices?: DeviceHook | 'attach';
 }
@@ -761,6 +765,7 @@ function connector(
   bound: Bound
 ): (options?: ConnectOptions) => Promise<MessagePort> {
   return async (connectOptions = {}) => {
+    withheldBy(connectOptions);
     const { requests, devices, ...rest } = connectOptions;
     const hook = devices !== undefined && devices !== 'attach' ? devicesHook(devices) : undefined;
     const made = (await call({

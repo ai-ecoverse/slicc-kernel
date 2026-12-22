@@ -1,0 +1,553 @@
+import assert from 'node:assert/strict';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { attachKernel, createNodeKernel } from '../../dist/node.js';
+import { fakeCronClock } from '../../dist/testing.js';
+
+const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
+const REFUSED = 'sudo: not allowed: sudo is turned off for this connection\n';
+const PERSON = { answer: 'once', timestamp: true };
+
+async function install(kernel, name) {
+  const base = new URL(`${name}/`, modules);
+  const entries = await readdir(base, { recursive: true, withFileTypes: true });
+  for (const entry of entries.filter((e) => e.isFile())) {
+    const file = join(entry.parentPath, entry.name);
+    await kernel.writeFile(
+      `/node_modules/@ai-ecoverse/${name}/${relative(fileURLToPath(base), file)}`,
+      await readFile(file)
+    );
+  }
+}
+
+async function program(kernel, name, source) {
+  await kernel.writeFile(
+    `/node_modules/${name}/package.json`,
+    JSON.stringify({ name, slicc: { commands: { [name]: { abi: 'js', module: 'main.mjs' } } } })
+  );
+  await kernel.writeFile(`/node_modules/${name}/main.mjs`, source);
+}
+
+async function boot(t, { policy, packages = [], answer = PERSON, ...options } = {}) {
+  const asked = [];
+  const kernel = await createNodeKernel({
+    users: 'enforce',
+    approve: (req) => {
+      asked.push(req);
+      return answer;
+    },
+    ...options,
+  });
+  t.after(() => kernel.terminate());
+  for (const name of ['wasm-bash', 'wasm-coreutils', ...packages]) await install(kernel, name);
+  await kernel.users.add({ name: 'cone' });
+  if (policy) await kernel.writeFile('/etc/sudoers.d/policy', `${policy}\n`, { mode: 0o440 });
+  const connect = async (limits = {}) => {
+    const client = await attachKernel(await kernel.connect({ user: 'cone', ...limits }));
+    const sh = async (script, more = {}) => {
+      const r = await client.run(['bash', '-c', script], { cwd: '/tmp', ...more });
+      return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+    };
+    return { client, sh };
+  };
+  const text = (path) =>
+    kernel.readFile(path).then(
+      (bytes) => new TextDecoder().decode(bytes),
+      () => undefined
+    );
+  const written = async (path) => {
+    for (let i = 0; i < 600; i++) {
+      const got = await text(path);
+      if (got?.endsWith('end\n')) return got;
+      await delay(50);
+    }
+    assert.fail(`${path} was never written`);
+  };
+  return { kernel, asked, connect, text, written };
+}
+
+const refused = { status: 1, stdout: '', stderr: REFUSED };
+const asRoot = { status: 0, stdout: '0\n', stderr: '' };
+
+test('connect takes only booleans for sudo, spawn and readonly, and readonly excludes the rights it withholds', async (t) => {
+  const { kernel } = await boot(t);
+  for (const name of ['sudo', 'spawn', 'readonly']) {
+    for (const value of [null, 0, 1, '', 'false', {}]) {
+      await assert.rejects(kernel.connect({ [name]: value }), {
+        name: 'TypeError',
+        message: `connect: ${name} must be true or false`,
+      });
+    }
+  }
+  const hook = { kinds: { a: {} }, handle: () => ({}) };
+  for (const more of [{ sudo: true }, { spawn: true }, { requests: hook }, { devices: 'attach' }]) {
+    await assert.rejects(kernel.connect({ readonly: true, ...more }), {
+      name: 'TypeError',
+      message: `connect: readonly can't be combined with ${Object.keys(more)[0]}`,
+    });
+  }
+  for (const options of [{ sudo: undefined }, { sudo: true, spawn: true, readonly: false }]) {
+    const client = await attachKernel(await kernel.connect(options));
+    assert.equal((await client.run(['sudo', 'id', '-u'], { cwd: '/' })).stdout, '0\n');
+  }
+});
+
+test('sudo: false refuses what a NOPASSWD rule lets another connection of the same user do, without calling the hook', async (t) => {
+  const { kernel, asked, connect } = await boot(t, { policy: 'NOPASSWD cone Cmnd *' });
+  const normal = await connect();
+  const limited = await connect({ sudo: false, tag: 'agent' });
+  assert.deepEqual(await normal.sh('sudo id -u'), asRoot);
+  assert.deepEqual(await limited.sh('sudo id -u'), refused);
+  assert.deepEqual(await limited.sh('sudo -n id -u'), refused);
+  assert.deepEqual(await limited.sh('sudo -u cone id -u'), refused);
+  assert.deepEqual(await normal.sh('sudo id -u'), asRoot);
+  assert.deepEqual(asked, []);
+  const denied = (await kernel.sudoAudit()).filter((line) => line.includes(' ; DENIED='));
+  assert.equal(denied.length, 3, denied.join('\n'));
+  for (const line of denied) {
+    assert.match(
+      line,
+      /^sudo: cone : .*DENIED='?sudo.is.turned.off.for.this.connection'? ; COMMAND=id -u$/
+    );
+  }
+  assert.match(denied[2], / ; USER=cone ; /);
+});
+
+test('sudo: false refuses what a sudoers rule for ALL lets a person approve elsewhere, and records nothing to replay', async (t) => {
+  const { asked, connect, text } = await boot(t, { policy: 'cone ALL=(ALL) ALL' });
+  const normal = await connect();
+  const limited = await connect({ sudo: false });
+  assert.deepEqual(await limited.sh('sudo id -u'), refused);
+  assert.deepEqual(asked, []);
+  assert.deepEqual(await normal.sh('sudo id -u'), asRoot);
+  assert.equal(asked.length, 1);
+  assert.deepEqual(await limited.sh('sudo id -u'), refused);
+  assert.equal(asked.length, 1);
+  assert.equal(await text('/etc/sudoers.d/cone'), undefined);
+});
+
+test('sudo: false neither uses, makes, extends nor clears a live timestamp of the user, and -l, -v, -k and -K are refused and logged', async (t) => {
+  const clock = fakeCronClock();
+  const { kernel, asked, connect } = await boot(t, {
+    policy: 'Defaults timestamp_type=global, timestamp_timeout=5\ncone Cmnd *',
+    sudo: { clock },
+  });
+  const normal = await connect();
+  const limited = await connect({ sudo: false });
+  assert.deepEqual(await limited.sh('sudo -v'), refused);
+  assert.equal((await normal.sh('sudo -n true')).status, 1);
+  assert.deepEqual(await normal.sh('sudo id -u'), asRoot);
+  assert.equal(asked.length, 1);
+  clock.advance(4 * 60_000);
+  for (const args of ['-n id -u', 'id -u', '-l', '-v', '-nv', '-k', '-K', '-k id -u', '--what']) {
+    assert.deepEqual(await limited.sh(`sudo ${args}`), refused, args);
+  }
+  assert.match((await limited.sh('sudo --help')).stdout, /^usage: sudo/);
+  const logged = (await kernel.sudoAudit())
+    .filter((line) => line.includes('DENIED=') && line.includes('turned'))
+    .map((line) => line.split(' ; COMMAND=')[1]);
+  assert.deepEqual(logged, [
+    'sudo -v',
+    'id -u',
+    'id -u',
+    'sudo -l',
+    'sudo -v',
+    'sudo -nv',
+    'sudo -k',
+    'sudo -K',
+    'id -u',
+    'sudo --what',
+  ]);
+  clock.advance(30_000);
+  assert.deepEqual(await normal.sh('sudo -n id -u'), asRoot);
+  assert.equal(asked.length, 1);
+  assert.equal((await normal.sh('sudo -k')).status, 0);
+  assert.deepEqual(await normal.sh('sudo id -u'), asRoot);
+  clock.advance(4 * 60_000 + 30_000);
+  assert.deepEqual(await limited.sh('sudo id -u'), refused);
+  clock.advance(60_000);
+  assert.equal((await normal.sh('sudo -n id -u')).status, 1);
+  assert.equal(asked.length, 2);
+});
+
+const SPAWNER = `export default async function main(ctx) {
+  const own = await ctx.sudo(['id', '-u']);
+  await ctx.write(1, (own.errno ?? 'granted') + '\\n');
+  if (own.pid) await ctx.wait(own.pid);
+  const child = await ctx.spawn({ argv: ['sudo', 'id', '-u'] });
+  await child.wait();
+  const synced = ctx.sync.spawn({ argv: ['bash', '-c', 'sudo id -u'] });
+  await ctx.wait(synced.pid);
+}
+`;
+
+const PYTHON = [
+  'import os, subprocess, threading',
+  'def run():',
+  "    r = subprocess.run(['sudo', 'id', '-u'], capture_output=True, text=True)",
+  '    print(r.returncode, (r.stdout + r.stderr).strip(), flush=True)',
+  'run()',
+  't = threading.Thread(target=run)',
+  't.start(); t.join()',
+  'pid = os.fork()',
+  'if pid == 0:',
+  '    run()',
+  '    os._exit(0)',
+  'os.waitpid(pid, 0)',
+  "pid = os.posix_spawn('/usr/bin/bash', ['bash', '-c', 'sudo id -u 2>&1; echo $?'], dict(os.environ))",
+  'os.waitpid(pid, 0)',
+  "os.execvp('sudo', ['sudo', 'id', '-u'])",
+].join('\n');
+
+const ROUTES = [
+  'sudo id -u',
+  '( ( sudo id -u ) )',
+  'echo "$(sudo id -u 2>&1)" >&2',
+  'sudo id -u & wait $!',
+  'bash -c "bash -c \\"sudo id -u\\""',
+  'env -i /usr/bin/sudo id -u',
+  'timeout 60 sudo id -u',
+  '/tmp/script.sh',
+  'exec sudo id -u',
+];
+
+for (const [name, options] of [
+  ['', {}],
+  [" with emscripten: 'kernel'", { emscripten: 'kernel' }],
+  [' in the async host', { blocking: 'async', emscripten: 'kernel' }],
+]) {
+  test(`every process a sudo: false connection starts is refused, whatever kind of program starts it${name}`, {
+    timeout: 170_000,
+    skip: options.blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const { kernel, asked, connect } = await boot(t, {
+      policy: 'NOPASSWD cone Cmnd *',
+      packages: ['wasix-python'],
+      ...options,
+    });
+    await program(kernel, 'spawner', SPAWNER);
+    await kernel.writeFile('/tmp/script.sh', '#!/usr/bin/env bash\nsudo id -u\n', { mode: 0o755 });
+    const normal = await connect();
+    const limited = await connect({ sudo: false });
+    for (const route of ROUTES) {
+      const allowed = await normal.sh(route);
+      assert.deepEqual([allowed.stdout + allowed.stderr, route], ['0\n', route]);
+      const got = await limited.sh(route);
+      assert.deepEqual([got.stdout + got.stderr, route], [REFUSED, route]);
+    }
+    const runs = async ({ client }, argv) => {
+      const r = await client.run(argv, { cwd: '/tmp' });
+      return (r.stdout + r.stderr).split('\n').sort();
+    };
+    const line = REFUSED.trim();
+    assert.deepEqual(await runs(normal, ['spawner']), ['', '0', '0', '0', 'granted']);
+    assert.deepEqual(await runs(limited, ['spawner']), ['', 'EPERM', line, line]);
+    const python = ['python3', '-c', PYTHON];
+    assert.deepEqual(await runs(normal, python), ['', '0', '0', '0', '0 0', '0 0', '0 0']);
+    assert.deepEqual(await runs(limited, python), [
+      '',
+      '1',
+      `1 ${line}`,
+      `1 ${line}`,
+      `1 ${line}`,
+      line,
+      line,
+    ]);
+    const { client } = limited;
+    let shown = '';
+    const terminal = await client.openTerminal(['bash', '-c', 'sudo id -u'], {
+      cwd: '/tmp',
+      onData: (bytes) => (shown += new TextDecoder().decode(bytes)),
+    });
+    assert.equal(await terminal.exited, 1);
+    assert.equal(shown.replaceAll('\r', ''), REFUSED);
+    assert.deepEqual(asked, []);
+  });
+}
+
+test('a detached process keeps sudo: false after its parent, and then its connection, are gone', async (t) => {
+  const { kernel, connect, written } = await boot(t, { policy: 'NOPASSWD cone Cmnd *' });
+  const limited = await connect({ sudo: false });
+  const script =
+    'until [ -e /tmp/go ]; do sleep 0.05; done; { echo $PPID; sudo id -u; bash -c "sudo id -u"; echo end; } > /tmp/late 2>&1';
+  assert.equal((await limited.sh(`( ( ${script} ) & )`)).status, 0);
+  await limited.client.close();
+  await kernel.writeFile('/tmp/go', '');
+  assert.equal(await written('/tmp/late'), `1\n${REFUSED}${REFUSED}end\n`);
+});
+
+test('a child whose parent is killed and reaped while its start is still planned keeps sudo: false', async (t) => {
+  const { kernel, connect, written } = await boot(t, { policy: 'NOPASSWD cone Cmnd *' });
+  await kernel.writeFile(
+    '/tmp/late.sh',
+    '#!/usr/bin/env bash\n{ sudo id -u; echo end; } > /tmp/late 2>&1\n',
+    { mode: 0o755 }
+  );
+  await program(
+    kernel,
+    'leaver',
+    "export default async (ctx) => { await ctx.spawn({ argv: ['/tmp/late.sh'] }); }"
+  );
+  const handle = await (await kernel.root.getDirectoryHandle('tmp')).getFileHandle('late.sh');
+  const proto = Object.getPrototypeOf(handle);
+  const { getFile } = proto;
+  const planning = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  t.mock.method(proto, 'getFile', async function (...args) {
+    if (this.name === 'late.sh') {
+      planning.resolve();
+      await resume.promise;
+    }
+    return getFile.apply(this, args);
+  });
+  const { client } = await connect({ sudo: false });
+  const leaver = await client.spawn(['leaver'], { cwd: '/tmp' });
+  await planning.promise;
+  await leaver.signal('SIGKILL');
+  assert.deepEqual(await leaver.ended, { status: 137, signal: 'SIGKILL' });
+  assert.deepEqual(await client.ps(), []);
+  resume.resolve();
+  assert.equal(await written('/tmp/late'), `${REFUSED}end\n`);
+});
+
+test('a sudo: false process cannot install a crontab, by crontab or by writing the files, and can still list and remove one', async (t) => {
+  const { kernel, connect, text } = await boot(t, { policy: 'NOPASSWD cone Cmnd *' });
+  const normal = await connect();
+  const limited = await connect({ sudo: false });
+  const kept = '@daily echo kept\n';
+  assert.equal((await normal.sh(`printf '${kept}' | crontab -`)).status, 0);
+  const why = "crontab: not allowed: a job would run without this connection's restrictions\n";
+  assert.deepEqual(await limited.sh("echo '* * * * * sudo id' | crontab -"), {
+    status: 1,
+    stdout: '',
+    stderr: why,
+  });
+  const edited = await limited.sh('EDITOR="echo @daily x >" crontab -e');
+  assert.equal(edited.status, 1);
+  assert.ok(edited.stderr.startsWith(why), edited.stderr);
+  assert.deepEqual(await limited.sh('crontab -l'), { status: 0, stdout: kept, stderr: '' });
+  assert.equal((await limited.sh('crontab -r')).status, 0);
+  assert.equal((await normal.sh('crontab -l')).status, 1);
+  const root = await connect({ sudo: false, user: 'root' });
+  const before = await text('/etc/crontab');
+  const direct = await root.sh(
+    'ln -s /etc/crontab /tmp/tab; echo "* * * * * root sudo id" >> /etc/crontab; echo $?; echo x > /tmp/tab; echo $?; echo x > /var/spool/cron/crontabs/cone; echo $?'
+  );
+  assert.equal(direct.stdout, '1\n1\n1\n', direct.stderr);
+  assert.equal(await text('/etc/crontab'), before);
+  assert.equal(await text('/var/spool/cron/crontabs/cone'), undefined);
+});
+
+test("a root client's sudoRun is refused and logged with sudo: false, and still runs a normal connection's request without it", async (t) => {
+  const { kernel, asked, connect, text } = await boot(t, {
+    policy: 'cone Cmnd *',
+    answer: 'deny',
+  });
+  const normal = await connect({ tag: 'person' });
+  assert.equal((await normal.sh('sudo id -u')).status, 1);
+  const [request] = asked;
+  const limited = await connect({ sudo: false, user: 'root' });
+  await assert.rejects(limited.client.sudoRun(request), {
+    code: 'EPERM',
+    message: REFUSED.trim(),
+  });
+  assert.match(
+    (await kernel.sudoAudit()).at(-1),
+    / ; DENIED='?sudo.is.turned.off.for.this.connection'? ; COMMAND=\S+id -u$/
+  );
+  const root = await connect({ user: 'root' });
+  const run = await root.client.sudoRun(request, { stdout: '/tmp/out' });
+  assert.deepEqual(await run.ended, { status: 0 });
+  assert.equal(await text('/tmp/out'), '0\n');
+});
+
+test('sudo: false holds when users are off or only reported', async (t) => {
+  for (const users of ['off', 'report']) {
+    const kernel = await createNodeKernel({ users, onDenial: () => {} });
+    t.after(() => kernel.terminate());
+    await install(kernel, 'wasm-bash');
+    const limited = await attachKernel(await kernel.connect({ sudo: false }));
+    const normal = await attachKernel(await kernel.connect());
+    const run = (client) => client.run(['sudo', 'bash', '-c', 'echo ran'], { cwd: '/' });
+    assert.equal((await run(normal)).stdout, 'ran\n');
+    const got = await run(limited);
+    assert.deepEqual([got.status, got.stdout, got.stderr], [1, '', REFUSED]);
+    assert.equal((await kernel.sudoAudit()).length, 1);
+  }
+});
+
+test('spawn: false refuses run, spawn, openTerminal and sudoRun, starts nothing, and leaves files and other connections alone', async (t) => {
+  const { kernel, asked, connect, text } = await boot(t, {
+    policy: 'cone Cmnd *',
+    answer: 'deny',
+  });
+  const normal = await connect();
+  assert.equal((await normal.sh('sudo touch /tmp/ran')).status, 1);
+  const { client } = await connect({ spawn: false, user: 'root' });
+  const refusal = (op) => ({
+    code: 'EPERM',
+    message: `EPERM: ${op}: this connection may not start programs`,
+  });
+  const touch = ['touch', '/tmp/ran'];
+  await assert.rejects(client.run(touch, { cwd: '/' }), refusal('spawn'));
+  await assert.rejects(client.spawn(touch, { cwd: '/' }), refusal('spawn'));
+  await assert.rejects(client.openTerminal(touch, { cwd: '/' }), refusal('open-terminal'));
+  await assert.rejects(client.sudoRun(asked[0]), refusal('sudo-run'));
+  assert.deepEqual(await client.ps(), []);
+  assert.equal(await text('/tmp/ran'), undefined);
+  await client.fs.writeFile('/tmp/note', 'kept');
+  assert.equal(await client.fs.readText('/tmp/note'), 'kept');
+  assert.deepEqual(await normal.sh('cat /tmp/note'), { status: 0, stdout: 'kept', stderr: '' });
+  assert.equal((await kernel.sudoAudit()).length, 1);
+});
+
+for (const users of ['enforce', 'off']) {
+  test(`a restricted client cannot start a job by writing cron's files, with users: '${users}'`, async (t) => {
+    const kernel = await createNodeKernel({ users });
+    t.after(() => kernel.terminate());
+    const normal = await attachKernel(await kernel.connect());
+    await normal.fs.writeFile('/etc/crontab', '');
+    await normal.fs.symlink('/etc/crontab', '/tmp/tab');
+    await normal.fs.symlink('/var/spool/cron', '/tmp/spool');
+    await normal.fs.writeFile('/tmp/job', '* * * * * root touch /tmp/ran\n');
+    const { fs } = await attachKernel(await kernel.connect({ spawn: false }));
+    const job = '* * * * * root touch /tmp/ran\n';
+    for (const attempt of [
+      () => fs.writeFile('/etc/crontab', job),
+      () => fs.writeFile('/tmp/tab', job),
+      () => fs.writeFile('/tmp/spool/crontabs/root', job),
+      () => fs.rename('/tmp/job', '/etc/crontab'),
+      () => fs.rename('/tmp/job', '/tmp/spool/crontabs/root'),
+      () => fs.symlink('/tmp/job', '/var/spool/cron/crontabs/root'),
+      () => fs.rename('/var/spool', '/tmp/moved'),
+      () => fs.rm('/etc/crontab'),
+    ]) {
+      await assert.rejects(attempt(), { code: 'EACCES' }, String(attempt));
+    }
+    assert.equal(await fs.readText('/etc/crontab'), '');
+    await fs.rename('/tmp/job', '/tmp/job2');
+    await fs.rm('/tmp/tab');
+    await fs.writeFile('/etc/motd', 'hi');
+  });
+}
+
+test('readonly: true reads and watches, refuses every other operation of the protocol, and an operation nobody decided on', async (t) => {
+  const { READ_ONLY_FS, READ_ONLY_OPS } = await import('../../src/client/refusals.ts');
+  const fetched = [];
+  const transport = {
+    traits: { manualRedirects: true, encodedBodies: true, maxRequestBody: 1024, websocket: true },
+    fetch: async (req) => {
+      fetched.push(req.url);
+      throw new Error('sent');
+    },
+    websocket: async (req) => {
+      fetched.push(req.url);
+      throw new Error('sent');
+    },
+  };
+  const { kernel, connect } = await boot(t, { network: { transport } });
+  const { client } = await connect({ readonly: true });
+  const normal = await connect();
+  const made = await normal.sh(
+    'printf text > f; mkfifo p; ln -s p to-p; ln -s f to-f; mkdir d; echo x > d/x'
+  );
+  assert.equal(made.status, 0, made.stderr);
+
+  const { fs } = client;
+  assert.equal(await fs.readText('/tmp/f'), 'text');
+  assert.equal(await fs.readText('/tmp/to-f'), 'text');
+  assert.equal((await fs.stat('/tmp/to-f')).size, 4);
+  assert.equal((await fs.lstat('/tmp/to-f')).isSymbolicLink, true);
+  assert.equal(await fs.readlink('/tmp/to-f'), 'f');
+  assert.equal(await fs.realpath('/tmp/to-f'), '/tmp/f');
+  assert.deepEqual(await fs.readdir('/tmp/d'), ['x']);
+  assert.equal(await fs.exists('/tmp/none'), false);
+  const changed = Promise.withResolvers();
+  const watch = await fs.watch(['/tmp/f'], {}, changed.resolve);
+  await normal.client.fs.writeFile('/tmp/f', 'more');
+  assert.deepEqual(await changed.promise, { paths: ['/tmp/f'] });
+  watch.close();
+  await kernel.writeFile('/root/secret', 's', { mode: 0o600 });
+  await assert.rejects(fs.readFile('/root/secret'), { code: 'EACCES' });
+  await assert.rejects(fs.readFile('/tmp/d'), { code: 'EISDIR' });
+  await assert.rejects(fs.readFile('/tmp/none'), { code: 'ENOENT' });
+  for (const path of ['/tmp/p', '/tmp/to-p']) {
+    await assert.rejects(fs.readFile(path), {
+      code: 'EPERM',
+      message: 'EPERM: /tmp/p: this connection may only read regular files',
+    });
+  }
+
+  const reads = ['exists', 'lstat', 'readFile', 'readdir', 'readlink', 'realpath', 'stat'];
+  const changes = ['mkdir', 'rename', 'rm', 'symlink', 'writeFile'];
+  assert.deepEqual(Object.keys(READ_ONLY_FS).sort(), [...reads, ...changes].sort());
+  const allowed = ['detach', 'fs', 'unwatch', 'watch'];
+  const denied = [
+    'dial',
+    'kill',
+    'mount',
+    'mounts',
+    'open-terminal',
+    'ps',
+    'serve-cdp',
+    'serve-facade',
+    'spawn',
+    'sudo-run',
+    'terminal',
+    'trace',
+    'umount',
+    'unserve-cdp',
+    'unserve-facade',
+    'untrace',
+  ];
+  assert.deepEqual(Object.keys(READ_ONLY_OPS).sort(), [...allowed, ...denied].sort());
+
+  const port = await kernel.connect({ user: 'cone', readonly: true });
+  const waiting = new Map();
+  port.addEventListener('message', ({ data }) => waiting.get(data.nid ?? data.id ?? 0)?.(data));
+  port.start();
+  let ids = 0;
+  const send = (message) => {
+    const { promise, resolve } = Promise.withResolvers();
+    const id = message.hello ? 0 : ++ids;
+    waiting.set(id, resolve);
+    port.postMessage({ ...message, ...(message.net ? { nid: id } : { id }) });
+    return promise;
+  };
+  assert.equal((await send({ hello: { protocol: [1, 0] } })).hello.traits.unavailable, true);
+  for (const op of [...denied, 'constructor', 'later']) {
+    const answer = await send({
+      op,
+      argv: ['touch', '/tmp/ran'],
+      options: { cwd: '/' },
+      spec: { type: 'tmpfs', source: 'none', target: '/home/cone' },
+      pid: -1,
+      signal: 'SIGKILL',
+      port: 80,
+      name: 'link',
+      tag: 'x',
+    });
+    assert.deepEqual([op, answer.code, answer.started], [op, 'EPERM', undefined]);
+  }
+  for (const method of [...changes, 'chmod', '__proto__']) {
+    const answer = await send({ op: 'fs', method, args: ['/tmp/f', '/tmp/g'] });
+    assert.deepEqual([method, answer.code], [method, 'EROFS']);
+  }
+  const url = 'https://example.invalid/';
+  const sent = await send({ net: 'fetch', url, method: 'GET', headers: [] });
+  assert.deepEqual([sent.net, sent.code], ['error', 'EPERM']);
+  const socket = await send({ net: 'ws-open', url, protocols: [], headers: [] });
+  assert.notEqual(socket.net, 'ws-opened');
+  assert.deepEqual(fetched, []);
+  assert.equal(await normal.client.fs.readText('/tmp/f'), 'more');
+  assert.deepEqual((await normal.client.fs.readdir('/tmp')).sort(), [
+    'd',
+    'f',
+    'p',
+    'to-f',
+    'to-p',
+  ]);
+});

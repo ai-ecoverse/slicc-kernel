@@ -66,6 +66,26 @@ describe('the real kernel in a Durable Object with processes in Dynamic Workers'
     assert.ok(Array.isArray(r.mounts));
   });
 
+  test('connect takes sudo: false, spawn: false and readonly: true', async (t) => {
+    if (skipped(t)) return;
+    const argv = ['sudo', 'fake', 'out'];
+    const limited = (limits) => call('/kernel/connect-limited', { limits, argv });
+    const elevated = { status: 7, stdout: 'to stdout\n', stderr: 'to stderr\n' };
+    const only = ({ status, stdout, stderr }) => ({ status, stdout, stderr });
+    assert.deepEqual(only(await limited({})), elevated);
+    assert.deepEqual(only(await limited({ sudo: false })), {
+      status: 1,
+      stdout: '',
+      stderr: 'sudo: not allowed: sudo is turned off for this connection\n',
+    });
+    assert.equal((await limited({ spawn: false })).code, 'EPERM');
+    assert.equal((await limited({ readonly: true })).code, 'EPERM');
+    const wrong = await limited({ sudo: 'no' });
+    assert.equal(wrong.thrown, 'connect: sudo must be true or false', JSON.stringify(wrong));
+    assert.equal(wrong.name, 'TypeError');
+    assert.deepEqual(only(await limited({})), elevated);
+  });
+
   test('a blocking read is answered later', async (t) => {
     if (skipped(t)) return;
     const cat = await terminal(['fake', 'cat']);

@@ -54,6 +54,7 @@ import { leaseMemoryRoot } from './node/memory-root.ts';
 import { type SealedReply, sealedAsker } from './sealed-relay.ts';
 import type { ApproveHook, SudoReply } from './sudo.ts';
 import type { AddUser, RemoveUser } from './users.ts';
+import { withheldBy } from './withheld.ts';
 
 export interface KernelPort {
   postMessage(message: unknown, transfer?: Transferable[]): void;
@@ -130,6 +131,9 @@ export interface ConnectRequest {
   op: 'connect';
   user?: string | number;
   tag?: string;
+  sudo?: boolean;
+  spawn?: boolean;
+  readonly?: boolean;
   requests?: Record<string, EmbedderKindPolicy> | 'attach';
   devices?: true | 'attach';
 }
@@ -531,10 +535,11 @@ let clientIds = 0;
 
 async function connectClient(
   deps: ConnectDeps,
-  { user, tag, requests: bind, devices }: Omit<ConnectRequest, 'id' | 'op'>
+  { user, tag, requests: bind, devices, ...limits }: Omit<ConnectRequest, 'id' | 'op'>
 ): Promise<MessagePort | { port: MessagePort; client: number }> {
   const l = await deps.ready();
   tagOption(tag);
+  const withheld = withheldBy({ ...limits, requests: bind, devices });
   if (user !== undefined && !(await l.users.lookup(user))) {
     throw fsError('ENOENT', `no user ${String(user)}`);
   }
@@ -552,6 +557,7 @@ async function connectClient(
     launcher: deps.ready,
     signal: signalNumber,
     session: client,
+    withheld,
     ...(bind === 'attach' ? { attachRequests: true } : {}),
     ...(devices === 'attach' ? { attachDevices: true } : {}),
     ...(user !== undefined ? { user } : {}),

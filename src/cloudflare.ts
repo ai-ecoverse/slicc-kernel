@@ -29,6 +29,7 @@ import { Launcher, type ModuleUrl, tagOption } from './launcher.ts';
 import { isMemoryRoot, memoryRoot } from './node/memory-root.ts';
 import { localPorts } from './ports.ts';
 import { signalNumber } from './serve.ts';
+import { withheldBy } from './withheld.ts';
 
 export {
   CDP_LEASE_VERSION,
@@ -198,10 +199,11 @@ let sessions = 0;
 function client(
   launcher: Launcher,
   clients: Set<ServedClient>,
-  { user, tag, requests, devices }: ConnectOptions,
+  { user, tag, requests, devices, ...limits }: ConnectOptions,
   flush: () => void
 ): MessagePort {
   tagOption(tag);
+  const withheld = withheldBy({ ...limits, requests, devices });
   const session = ++sessions;
   const endLease = launcher.cdp.bindClient(session, tag, requests || devices);
   const ports = launcher.ports();
@@ -211,6 +213,7 @@ function client(
     launcher: async () => launcher,
     signal: signalNumber,
     session,
+    withheld,
     ...(requests === 'attach' ? { attachRequests: true } : {}),
     ...(user !== undefined ? { user } : {}),
     ...(tag !== undefined ? { tag } : {}),

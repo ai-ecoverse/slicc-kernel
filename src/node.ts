@@ -53,6 +53,7 @@ import { signalNumber } from './serve.ts';
 import type { ApproveHook, SudoReplay } from './sudo.ts';
 import { systemTimeZone } from './time-zone.ts';
 import { fetchTransport, type NetworkTransport } from './transport.ts';
+import { withheldBy } from './withheld.ts';
 
 export type { KernelLink, ProcessLink } from './async/link.ts';
 export { type MessageLinks, type MessagePortLike, messageLinks } from './async/message-link.ts';
@@ -612,9 +613,10 @@ const portSessions = new WeakMap<object, number>();
 function nodeClient(
   launcher: Launcher,
   clients: Set<ServedClient>,
-  { user, tag, requests, devices }: ConnectOptions
+  { user, tag, requests, devices, ...limits }: ConnectOptions
 ): MessagePort {
   tagOption(tag);
+  const withheld = withheldBy({ ...limits, requests, devices });
   const session = ++nodeSessions;
   const endLease = launcher.cdp.bindClient(session, tag, requests || devices);
   const { port1, port2 } = new MessageChannel();
@@ -622,6 +624,7 @@ function nodeClient(
     launcher: async () => launcher,
     signal: signalNumber,
     session,
+    withheld,
     ...(requests === 'attach' ? { attachRequests: true } : {}),
     ...(devices === 'attach' ? { attachDevices: true } : {}),
     ...(user !== undefined ? { user } : {}),
