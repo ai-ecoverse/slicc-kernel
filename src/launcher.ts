@@ -3528,8 +3528,9 @@ export class Launcher {
   }
 
   private httpFor(pid: number): HttpHandles {
-    const stamp = this.fill ? () => this.liveStamp(pid) : undefined;
-    return new HttpHandles(this.transport, pid, this.loopbackFor(pid), stamp);
+    const live = () => this.liveStamp(pid);
+    const stamp = this.fill ? live : undefined;
+    return new HttpHandles(this.transport, pid, this.loopbackFor(pid), stamp, live);
   }
 
   private loopbackFor(pid: number): KernelLoopback {

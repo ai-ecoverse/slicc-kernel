@@ -356,12 +356,16 @@ export function serveTransport(
     open.set(call.nid, { abort });
     try {
       if (!transport.websocket) throw new Error(NO_WEBSOCKET);
-      const socket = await transport.websocket({
-        url: call.url,
-        protocols: call.protocols,
-        headers: call.headers,
-        signal: abort.signal,
-      });
+      const socket = await transport.websocket(
+        {
+          url: call.url,
+          protocols: call.protocols,
+          headers: call.headers,
+          signal: abort.signal,
+        },
+        attributed ? call.owner : undefined,
+        attributed ? call.caller : undefined
+      );
       if (!open.delete(call.nid)) {
         socket.close(1000, 'cancelled');
         return;
