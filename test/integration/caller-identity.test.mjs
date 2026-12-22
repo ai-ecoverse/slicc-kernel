@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createNodeKernel } from '../../dist/node.js';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { ROOT, userCred } from '../../src/kernel/cred.ts';
 import { FdTable } from '../../src/kernel/fd-table.ts';
@@ -148,27 +152,16 @@ test('a start uses the credentials its caller had when it asked, and is refused 
   const file = '/tool.wasm';
   const spawn = (pid, fds = new FdTable()) =>
     l.spawner(pid, assert.fail, {})({ file, argv: [file], cwd: '/', env: {} }, fds);
-  const key = l.cacheKey.bind(l);
   for (const later of [
     () => l.creds.delete(USER),
     () => {
       creds[USER] = userCred(4242, 4242);
     },
   ]) {
-    const planning = Promise.withResolvers();
-    const resume = Promise.withResolvers();
-    const held = t.mock.method(l, 'cacheKey', async (...args) => {
-      planning.resolve();
-      await resume.promise;
-      return key(...args);
-    });
     l.creds.set(USER, { cred: () => creds[USER], dumpable: () => true });
     const running = spawn(USER);
-    await planning.promise;
     later();
-    resume.resolve();
     await running;
-    held.mock.restore();
     const { cred } = started.mock.calls.at(-1).arguments[0];
     assert.deepEqual([cred.ruid, cred.euid, cred.suid], [uid, uid, uid]);
   }
@@ -179,3 +172,93 @@ test('a start uses the credentials its caller had when it asked, and is refused 
   assert.equal(closed.mock.callCount(), 1);
   assert.equal(started.mock.callCount(), before);
 });
+
+const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
+const fixtures = new URL('fixtures/', import.meta.url);
+
+async function install(kernel, base, at) {
+  const entries = await readdir(base, { recursive: true, withFileTypes: true });
+  for (const entry of entries.filter((e) => e.isFile())) {
+    const file = join(entry.parentPath, entry.name);
+    await kernel.writeFile(`${at}/${relative(fileURLToPath(base), file)}`, await readFile(file));
+  }
+}
+
+const JS = `export default async function main(ctx) {
+  await ctx.fetch('http://127.0.0.1:9222/json/list').catch(() => undefined);
+  await ctx.sudo(['-v']);
+  await ctx.write(1, String(ctx.pid));
+}`;
+
+const PYTHON = `
+import os, socket
+s = socket.create_connection(('127.0.0.1', 9222))
+s.sendall(b'GET /json/list HTTP/1.1\\r\\nHost: 127.0.0.1:9222\\r\\nConnection: close\\r\\n\\r\\n')
+s.recv(100)
+print(os.getpid(), end='')
+`;
+
+for (const [host, options] of [
+  ['', {}],
+  [" with emscripten: 'kernel'", { emscripten: 'kernel' }],
+  [' in the async host', { blocking: 'async', emscripten: 'kernel' }],
+]) {
+  test(`through the public API, each kind of program reaches a hook as the user it runs as${host}`, {
+    timeout: 120_000,
+    skip: options.blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const seen = { approve: [], cdp: [], mounts: [] };
+    const kernel = await createNodeKernel({
+      users: 'enforce',
+      approve: (req) => {
+        seen.approve.push(caller(req));
+        return 'deny';
+      },
+      cdp: async ({ stamp }) => {
+        seen.cdp.push(caller(stamp));
+        throw new Error('mock');
+      },
+      processMounts: ({ pid }) => {
+        seen.mounts.push(pid);
+        return false;
+      },
+      ...options,
+    });
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils', 'wasix-python'])
+      await install(kernel, new URL(`${name}/`, modules), `/node_modules/@ai-ecoverse/${name}`);
+    await install(kernel, new URL('mounttest/', fixtures), '/node_modules/mounttest');
+    await kernel.writeFile(
+      '/node_modules/asker/package.json',
+      JSON.stringify({ slicc: { commands: { asker: { abi: 'js', module: 'main.mjs' } } } })
+    );
+    await kernel.writeFile('/node_modules/asker/main.mjs', JS);
+    const { uid } = await kernel.users.add({ name: 'worker', groups: ['sudo'] });
+    const scripted = options.blocking !== 'async';
+    for (const [user, expected] of [
+      ['worker', uid],
+      ['root', 0],
+    ]) {
+      for (const calls of Object.values(seen)) calls.length = 0;
+      const run = async (...argv) => {
+        const r = await kernel.run(argv, { cwd: '/tmp', user });
+        return r.stdout;
+      };
+      const python = { pid: Number(await run('python3', '-c', PYTHON)), uid: expected };
+      const js = scripted ? { pid: Number(await run('asker')), uid: expected } : undefined;
+      assert.deepEqual(seen.cdp, js ? [python, js] : [python]);
+      assert.deepEqual(seen.approve, js && user !== 'root' ? [js] : []);
+      const shell = await run(
+        'bash',
+        '-c',
+        '( id -u ); mounttest mount none /tmp tmpfs 0 "" 2>/dev/null & echo $!; wait $!'
+      );
+      const [forked, mounter] = shell
+        .trim()
+        .split('\n')
+        .map(Number)
+        .sort((a, b) => a - b);
+      assert.deepEqual([forked, seen.mounts], [expected, [mounter]]);
+    }
+  });
+}

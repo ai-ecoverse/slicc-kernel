@@ -5134,7 +5134,12 @@ export class Launcher {
     const spec = mountCall(call);
     spec.target = await this.physicalMount(spec.target);
     refusedTarget(spec.target);
-    await this.permit({ op: 'mount', pid, ...spec, options: { ...spec.options } });
+    await this.permit({
+      op: 'mount',
+      pid: this.jobs.shown(pid),
+      ...spec,
+      options: { ...spec.options },
+    });
     await this.mountsOwn(
       this.credOf(pid),
       spec.target,
@@ -5174,7 +5179,7 @@ export class Launcher {
       mounted = this.mounts.mounted(call.target);
       await this.permit({
         op: 'umount',
-        pid,
+        pid: this.jobs.shown(pid),
         target: call.target,
         ...(mounted ? { type: mounted.type, source: mounted.source } : {}),
       });
