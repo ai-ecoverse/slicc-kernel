@@ -314,6 +314,7 @@ export interface ProcessStream {
 
 export interface ProcessFs extends EmscriptenFsForHook {
   sliccPid?: number;
+  sliccCreating?: boolean;
   streams: (ProcessStream | null | undefined)[];
   createStream(stream: object, fd?: number): ProcessStream;
   getStream(fd: number): ProcessStream | null;
@@ -636,7 +637,7 @@ export class KernelStreams {
         if (!ttyNames().includes(path)) throw e;
         this.creatingTerminal = true;
         try {
-          mkdev.call(fs, path, makedev.call(fs, 6, 0));
+          this.own(() => mkdev.call(fs, path, makedev.call(fs, 6, 0)));
         } finally {
           this.creatingTerminal = false;
         }
@@ -676,7 +677,7 @@ export class KernelStreams {
         this.creatingTerminal = true;
         let made: boolean;
         try {
-          made = make(parent, name);
+          made = this.own(() => make(parent, name));
         } finally {
           this.creatingTerminal = false;
         }
@@ -740,7 +741,7 @@ export class KernelStreams {
         making = true;
         let made: boolean;
         try {
-          made = make(getPath.call(fs, parent), name);
+          made = this.own(() => make(getPath.call(fs, parent), name));
         } finally {
           making = false;
         }
@@ -861,7 +862,7 @@ export class KernelStreams {
     const { analyzePath, mkdev, makedev } = this.Fs as unknown as TtyNodeFs;
     if (!TTY_PATH.test(name) || !analyzePath || !mkdev || !makedev) return;
     if (!analyzePath.call(this.Fs, name).exists)
-      mkdev.call(this.Fs, name, makedev.call(this.Fs, 6, 0));
+      this.own(() => mkdev.call(this.Fs, name, makedev.call(this.Fs, 6, 0)));
   }
 
   private ttyOps(kfd: number): object {
@@ -881,10 +882,23 @@ export class KernelStreams {
 
   fileStream(id: number, flags: number): ProcessStream {
     const dir = '/dev/slicc-fd';
-    this.Fs.mkdirTree(dir);
-    const stream = this.Fs.open(`${dir}/${id}`, O_CREAT);
+    const stream = this.own(() => {
+      this.Fs.mkdirTree(dir);
+      return this.Fs.open(`${dir}/${id}`, O_CREAT);
+    });
     stream.flags = flags;
     return stream;
+  }
+
+  private own<T>(create: () => T): T {
+    const { Fs } = this;
+    const guest = Fs.sliccCreating === true;
+    Fs.sliccCreating = false;
+    try {
+      return create();
+    } finally {
+      Fs.sliccCreating = guest;
+    }
   }
 
   reopenFile(stream: ProcessStream, flags: number | string): ProcessStream | undefined {

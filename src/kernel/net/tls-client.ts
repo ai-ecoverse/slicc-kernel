@@ -283,19 +283,13 @@ function alerted(err: TlsError, session: TlsSession): KernelError {
 }
 
 function plaintext(conn: UplinkConn, session: TlsSession, inbox: Ciphertext): UplinkConn {
-  let freed = false;
   let writeClosed = false;
-  const free = () => {
-    if (freed) return;
-    freed = true;
-    session.free();
-  };
   return {
     localAddr: conn.localAddr,
     remoteAddr: conn.remoteAddr,
     async read() {
       for (;;) {
-        if (freed) return null;
+        if (session.freed) return null;
         let got: ReturnType<TlsSession['read']>;
         try {
           got = session.read();
@@ -309,15 +303,15 @@ function plaintext(conn: UplinkConn, session: TlsSession, inbox: Ciphertext): Up
       }
     },
     async write(bytes) {
-      if (freed) throw new KernelError('EPIPE');
       for (;;) {
+        if (session.freed) throw new KernelError('EPIPE');
         const n = session.write(bytes.subarray(0, WRITE_CHUNK));
         await send(conn, session);
         if (n > 0) return n;
       }
     },
     closeWrite() {
-      if (writeClosed || freed) return;
+      if (writeClosed || session.freed) return;
       writeClosed = true;
       session.close();
       void send(conn, session)
@@ -325,7 +319,7 @@ function plaintext(conn: UplinkConn, session: TlsSession, inbox: Ciphertext): Up
         .finally(() => conn.closeWrite());
     },
     close() {
-      free();
+      session.free();
       conn.close();
     },
   };

@@ -2,6 +2,8 @@ import type { EmContext } from './context.ts';
 
 export const LONGJMP = Number.POSITIVE_INFINITY;
 
+export const INVOKE = 'invoke_';
+
 function dynCallOf(
   ctx: EmContext,
   sig: string,
@@ -44,8 +46,8 @@ export function invokeImports(
 ): WebAssembly.ModuleImports {
   const out: WebAssembly.ModuleImports = {};
   for (const imp of WebAssembly.Module.imports(module)) {
-    if (imp.module !== 'env' || !imp.name.startsWith('invoke_')) continue;
-    out[imp.name] = invoke(ctx, imp.name.slice('invoke_'.length));
+    if (imp.module !== 'env' || !imp.name.startsWith(INVOKE)) continue;
+    out[imp.name] = invoke(ctx, imp.name.slice(INVOKE.length));
   }
   return out;
 }

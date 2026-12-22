@@ -266,7 +266,7 @@ function runtimeImports(ctx: EmContext, rt: EmRuntime): WebAssembly.ModuleImport
   };
 }
 
-function buildImports(
+export function buildImports(
   ctx: EmContext,
   rt: EmRuntime,
   module: WebAssembly.Module
