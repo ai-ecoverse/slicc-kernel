@@ -4,7 +4,9 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { inProcessMount } from '../../dist/driver.js';
 import { attachKernel, createNodeKernel } from '../../dist/node.js';
+import { tmpfs } from '../../src/mount/tmpfs.ts';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 const OUT = '/home/cone/.slicc/sudo-runs';
@@ -62,6 +64,45 @@ async function refused(run, code, message) {
     assert.equal(err.message, message);
     return true;
   });
+}
+
+async function selfLink(cone, path) {
+  const made = await cone(`ln -sT ${path} ${path}`);
+  assert.deepEqual([made.status, made.stderr], [0, '']);
+}
+
+async function running(client, tag) {
+  return (await client.ps()).filter((p) => p.tags?.includes(tag)).map((p) => p.argv);
+}
+
+async function neverStarted({ cone, client }, tag, link) {
+  assert.deepEqual(await running(client, tag), []);
+  const left = await cone(`readlink ${link}; ls ${OUT}/ran`);
+  assert.equal(left.stdout, `${link}\n`);
+}
+
+async function holding(kernel, root) {
+  const files = tmpfs();
+  const gates = new Map();
+  const open = async (path, flags) => {
+    const gate = gates.get(`/held${path}`);
+    gate?.reached.resolve();
+    await gate?.released.promise;
+    return files.open(path, flags);
+  };
+  await root('mkdir /held');
+  await kernel.mount(
+    inProcessMount(
+      { type: 'held', source: 'none', target: '/held' },
+      { handlers: { ...files, open }, capabilities: { chmod: true, owners: true, attrTtl: 0 } }
+    )
+  );
+  await root('chmod 1777 /held');
+  return (path) => {
+    const gate = { reached: Promise.withResolvers(), released: Promise.withResolvers() };
+    gates.set(path, gate);
+    return { reached: gate.reached.promise, release: gate.released.resolve };
+  };
 }
 
 test('a request that went unanswered runs later as root, detached, with its output in files the caller owns', async (t) => {
@@ -347,6 +388,67 @@ test('output goes only where the caller may write, and the same file for both is
   const run = await client.sudoRun(req, { stdout: `${OUT}/both`, stderr: `${OUT}/both` });
   assert.deepEqual(await run.ended, { status: 0 });
   assert.equal(await root(`cat ${OUT}/both; stat -c '%U %a' ${OUT}/both`), 'out\nerr\ncone 640\n');
+});
+
+for (const stream of ['stdout', 'stderr']) {
+  test(`sudoRun starts the command only once its ${stream} file exists and belongs to the caller`, async (t) => {
+    const { kernel, root, ask, client } = await boot(t);
+    const hold = await holding(kernel, root);
+    const files = { stdout: `${OUT}/a.out`, stderr: `${OUT}/a.err`, [stream]: `/held/${stream}` };
+    const { stdout, stderr } = files;
+    const req = await ask(
+      `sudo bash -c '[ -f ${stdout} ] && [ -f ${stderr} ] && [ "$(stat -c %U ${stdout} ${stderr} | uniq)" = cone ]'`
+    );
+    const creation = hold(files[stream]);
+    const call = client.sudoRun(req, { ...files, tag: 'sudo-run:1' });
+    await Promise.race([creation.reached, call]);
+    assert.deepEqual(await running(client, 'sudo-run:1'), []);
+    creation.release();
+    assert.deepEqual(await (await call).ended, { status: 0 });
+  });
+
+  test(`sudoRun with a link to itself at its ${stream} path fails with ELOOP, starts nothing and leaves the link in place`, async (t) => {
+    const kit = await boot(t);
+    const { cone, ask, client } = kit;
+    const files = { stdout: `${OUT}/a.out`, stderr: `${OUT}/a.err` };
+    const link = files[stream];
+    const req = await ask(`sudo bash -c 'echo > ${OUT}/ran; sleep 60'`);
+    await selfLink(cone, link);
+    const call = client.sudoRun(req, { ...files, tag: 'sudo-run:1' });
+    await refused(call, 'ELOOP', `sudo: ${link}: ELOOP`);
+    await neverStarted(kit, 'sudo-run:1', link);
+  });
+}
+
+test('a link to itself put at the stdout path before a sudoRun already sent opens it makes that call fail with ELOOP and start nothing', async (t) => {
+  const kit = await boot(t);
+  const { kernel, root, cone, ask, client } = kit;
+  const hold = await holding(kernel, root);
+  const script = '/held/run.sh';
+  await kernel.writeFile(script, `#!/bin/bash\necho > ${OUT}/ran\nsleep 60\n`, { mode: 0o755 });
+  const req = await ask(`sudo ${script}`);
+  const [stdout, stderr] = [`${OUT}/a.out`, `${OUT}/a.err`];
+  const reading = hold(script);
+  const call = client.sudoRun(req, { stdout, stderr, tag: 'sudo-run:1' });
+  await Promise.race([reading.reached, call]);
+  await selfLink(cone, stdout);
+  reading.release();
+  await refused(call, 'ELOOP', `sudo: ${stdout}: ELOOP`);
+  await neverStarted(kit, 'sudo-run:1', stdout);
+});
+
+test('once a sudoRun command runs, a link can no longer take its stdout path, and the run ends normally', async (t) => {
+  const { root, cone, ask, client } = await boot(t);
+  const [stdout, stderr] = [`${OUT}/a.out`, `${OUT}/a.err`];
+  const req = await ask(`sudo bash -c 'until [ -e ${OUT}/go ]; do sleep 0.05; done; echo done'`);
+  const run = await client.sudoRun(req, { stdout, stderr });
+  const late = await cone(`ln -sT ${stdout} ${stdout}`);
+  assert.equal(late.status, 1);
+  assert.match(late.stderr, /File exists/);
+  assert.ok((await client.ps()).some((p) => p.pid === run.pid));
+  await root(`touch ${OUT}/go`);
+  assert.deepEqual(await run.ended, { status: 0 });
+  assert.equal(await root(`cat ${stdout}; stat -c %F ${stdout}`), 'done\nregular file\n');
 });
 
 test('a client of a kernel before protocol 1.16 refuses sudoRun without sending it', async () => {
