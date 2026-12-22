@@ -2,6 +2,7 @@ import type { SealedCaller } from '../sealed.ts';
 import {
   FORBIDDEN_HEADER,
   type HeaderList,
+  type NetworkCaller,
   type RealmRedirectHop,
   type RealmRedirectPolicy,
   type RealmTransport,
@@ -39,7 +40,7 @@ export type TransportCall =
       protocols: string[];
       headers: HeaderList;
       owner?: number;
-      caller?: SealedCaller;
+      caller?: NetworkCaller;
     }
   | { net: 'ws-send'; nid: number; data: RealmWebSocketMessage }
   | { net: 'ws-close'; nid: number; code?: number; reason?: string }
@@ -308,7 +309,7 @@ export class RemoteTransport implements RealmTransport {
   async websocket(
     request: RealmWebSocketRequest,
     owner?: number,
-    caller?: SealedCaller
+    caller?: NetworkCaller
   ): Promise<RealmWebSocket> {
     const nid = ++this.nextId;
     const { signal } = request;

@@ -4,6 +4,7 @@ import type { TransportCall, TransportReply } from './kernel/net/remote-transpor
 import {
   FORBIDDEN_HEADER,
   type HeaderList,
+  type NetworkCaller,
   type RealmRedirectHop,
   type RealmRedirectPolicy,
   type RealmTransport,
@@ -19,6 +20,7 @@ import { openWebSocket, type WebSocketConstructor } from './websocket-transport.
 
 export type {
   HeaderList,
+  NetworkCaller,
   RealmRedirectHop as NetworkRedirectHop,
   RealmRedirectPolicy as NetworkRedirectPolicy,
   RealmTransport as NetworkTransport,

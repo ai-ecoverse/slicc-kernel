@@ -196,6 +196,7 @@ export function enableNetwork(
       await tls.close();
     });
   };
+  net.nameConnectors(REALM_PROXY_PORT);
   net.activate({ family: 'inet', host: '127.0.0.1', port: REALM_PROXY_PORT }, start);
   net.useOrigins((conn, origin) => {
     if (!proxy) start();

@@ -28,6 +28,16 @@ const HOSTS = [
   [' in the async host', { blocking: 'async', emscripten: 'kernel' }],
 ];
 
+const UPGRADE = [
+  'GET http://sockets.test/feed HTTP/1.1',
+  'Host: sockets.test',
+  'Upgrade: websocket',
+  'Connection: Upgrade',
+  'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+  'Sec-WebSocket-Version: 13',
+  '\r\n',
+].join('\r\n');
+
 const JS = `export default async function main(ctx) {
   const say = (err) => err.cause?.code ?? err.code ?? err.message;
   const steps = {
@@ -38,8 +48,7 @@ const JS = `export default async function main(ctx) {
       const c = await ctx.net.connect({ host: '127.0.0.1', port: 3128 });
       const w = c.writable.getWriter();
       await w.write(new TextEncoder().encode(
-        'GET http://sockets.test/feed HTTP/1.1\\r\\nHost: sockets.test\\r\\nUpgrade: websocket\\r\\n' +
-        'Connection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n'
+        ${JSON.stringify(UPGRADE)}
       ));
       await c.readable.getReader().read();
     },
@@ -92,6 +101,18 @@ if child == 0:
     os._exit(0)
 os.waitpid(child, 0)
 s.send(b'parent')
+print(os.getpid(), child, end='')
+`;
+
+const PYTHON_PROXY = `
+import os, socket, sys
+s = socket.create_connection(('127.0.0.1', 3128))
+child = os.fork()
+if child == 0:
+    s.sendall(sys.argv[1].encode())
+    s.recv(100)
+    os._exit(0)
+os.waitpid(child, 0)
 print(os.getpid(), child, end='')
 `;
 
@@ -274,7 +295,7 @@ for (const [host, options] of HOSTS) {
 }
 
 test(
-  "the kernel's own DNS dial, a client's own request and a WebSocket through the proxy have no caller, whatever the client claims",
+  "the kernel's own DNS dial and a client's own requests have no caller, also through the proxy, whatever the client claims",
   TIMEOUT,
   async (t) => {
     const nameserver = '192.0.2.53';
@@ -298,7 +319,11 @@ test(
     await assert.rejects(client.transport.websocket(request, 1, CLAIMED), { code: 'EHOSTUNREACH' });
     assert.deepEqual(mock.callers(), [['websocket', undefined]]);
 
-    await run('asker', 'proxy');
+    const socket = await client.dial({ host: '127.0.0.1', port: 3128 });
+    const writer = socket.writable.getWriter();
+    await writer.write(new TextEncoder().encode(UPGRADE));
+    await socket.readable.getReader().read();
+    await writer.close().catch(() => undefined);
     assert.deepEqual(mock.callers(), [['websocket', undefined]]);
 
     const { pid } = JSON.parse(await run('asker', 'websocket'));
@@ -308,6 +333,30 @@ test(
     );
   }
 );
+
+for (const [host, options] of HOSTS) {
+  const skip = options.blocking === 'async' && typeof WebAssembly.Suspending !== 'function';
+  test(`through the proxy the websocket hook gets the process that connected, marked as such, also when its child sends the request${host}`, {
+    ...TIMEOUT,
+    skip,
+  }, async (t) => {
+    const mock = hooks();
+    const kernel = await booted(t, mock, options, 'wasix-python');
+    await kernel.users.add({ name: 'worker' });
+    const run = await connected(t, kernel, { user: 'worker', tag: TAG });
+    const output = await run('python3', '-c', PYTHON_PROXY, UPGRADE);
+    const [parent, child] = output.split(' ').map(Number);
+    assert.notEqual(parent, child);
+    const via = ([hook, who]) => [hook, who.pid, who.user, who.tag, who.via];
+    assert.deepEqual(mock.callers().map(via), [['websocket', parent, 'worker', TAG, 'proxy']]);
+    if (options.blocking === 'async') return;
+    const { pid } = JSON.parse(await run('asker', 'proxy', 'websocket'));
+    assert.deepEqual(mock.callers().map(via), [
+      ['websocket', pid, 'worker', TAG, 'proxy'],
+      ['websocket', pid, 'worker', TAG, undefined],
+    ]);
+  });
+}
 
 for (const users of ['off', 'report']) {
   test(`with users: '${users}' the caller says so`, TIMEOUT, async (t) => {
