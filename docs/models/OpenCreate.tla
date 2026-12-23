@@ -41,7 +41,7 @@
      src/kernel/process.ts WasmProcess.openChecked 0c9a16fe
      src/kernel/process.ts WasmProcess.protectOpen 4e7f09f3
      src/kernel/vfs-file.ts refuseReadonly d603aedd
-     src/kernel/process.ts WasmProcess.openOrCreate d94946b5
+     src/kernel/process.ts WasmProcess.openOrCreate 82638af5
      src/kernel/vfs-file.ts VfsNodes.createNew dcecab04
      src/kernel/vfs-file.ts VfsNodes.claimed 47af201e
      src/fs/opfs.ts OpfsFs.createExclusive c17bdb05
