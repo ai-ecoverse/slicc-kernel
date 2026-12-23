@@ -283,7 +283,7 @@ await kernel.run(['bash', '-lc', 'id; touch ~/x'], { user: 'cone' });
 - Its crontab is deleted.
 - Its uid is never given to a later user. The kernel lists removed uids in `/etc/removed-uids`, so keep that file. No program can start as, or switch to, a removed uid.
 
-Its home goes too, unless you pass `keepHome`. If the programs don't stop within 15 seconds, or a tab on the root runs a kernel too old to stop them, `remove` fails with `EBUSY` and the user stays, though its programs may have been stopped. A kernel that does all this answers `true` to `kernel.supports('users-remove')`. An older one doesn't, and only removes the account and the home.
+Its home goes too, unless you pass `keepHome`. If the programs don't stop within 15 seconds, or a tab on the root runs a kernel too old to stop them, `remove` fails with `EBUSY` and the user stays, though its programs may have been stopped. A program the page started with `sudoRun` for the user, running as another user, isn't stopped. A uid removed by an older kernel isn't in the list, so a later user can still get it. A kernel that does all this answers `true` to `kernel.supports('users-remove')`. An older one doesn't, and only removes the account and the home.
 
 A new user gets the next free uid from 1000 up, a private group and a home under `/home`. Its pnpm settings, `~/.config/pnpm/config.yaml`, skip releases less than a day old, except those of `@ai-ecoverse` packages. A config file that already exists is left as it is. A process that isn't root sees only its own user's processes in `ps` and `/proc`. `'report'` checks without refusing (every failure goes to `onDenial`), and `'off'` has no owners at all.
 
