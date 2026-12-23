@@ -768,6 +768,8 @@ export interface PlanningChild {
 }
 
 export interface WasmProcessOptions {
+  entering?: ((cred: Readonly<Cred>) => Promise<void> | undefined) | undefined;
+  entered?: ((cred: Readonly<Cred>) => void) | undefined;
   boot?: number;
   dmi?: Dmi | undefined;
   atRoot?: AtRoot | undefined;
@@ -3678,10 +3680,22 @@ export class WasmProcess {
     return 0;
   }
 
-  private setCred(change: CredChange): Cred {
-    const next = changeCred(this.cred, change);
+  private async setCred(change: CredChange): Promise<Cred> {
+    let next = changeCred(this.cred, change);
+    try {
+      for (;;) {
+        const waiting = this.options.entering?.(next);
+        if (waiting === undefined) break;
+        await waiting;
+        next = changeCred(this.cred, change);
+      }
+    } catch (err) {
+      this.options.entered?.(this.cred);
+      throw err;
+    }
     if (next.euid !== this.cred.euid || next.egid !== this.cred.egid) this.dumpable = false;
     this.cred = next;
+    this.options.entered?.(next);
     return copyCred(next);
   }
 
@@ -3788,7 +3802,7 @@ export class WasmProcess {
       case 'proc-cred':
         return { ok: true, kind: 'json', json: copyCred(this.cred) };
       case 'proc-setcred':
-        return { ok: true, kind: 'json', json: this.setCred(req.change) };
+        return { ok: true, kind: 'json', json: await this.setCred(req.change) };
       case 'proc-prctl':
         return { ok: true, kind: 'json', json: this.prctl(req.option, req.arg) };
       case 'proc-fd-owner':

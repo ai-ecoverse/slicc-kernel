@@ -56,6 +56,7 @@ export interface CrontabsOptions {
   fs: KernelFs;
   owners: boolean;
   lookup(user: string | number): Promise<Account | undefined>;
+  serial<T>(work: () => Promise<T>): Promise<T>;
 }
 
 const WITHHELD = "crontab: not allowed: a job would run without this connection's restrictions";
@@ -88,6 +89,22 @@ export class Crontabs {
     caller: CrontabCaller = {}
   ): Promise<CrontabResult> {
     if (caller.withheld && call.action === 'install') return { error: WITHHELD };
+    if (call.action === 'list') return this.answer(cred, call, caller);
+    return this.o.serial(() => this.answer(cred, call, caller));
+  }
+
+  async drop(name: string): Promise<void> {
+    const path = `${SPOOL_DIR}/${name}`;
+    const { fs } = this.o;
+    await fs.rm(path, { recursive: true, force: true });
+    if ((await readTags(fs))[path]) await this.retag(path, '', {});
+  }
+
+  private async answer(
+    cred: Readonly<Cred>,
+    call: CrontabCall,
+    caller: CrontabCaller
+  ): Promise<CrontabResult> {
     const self = await this.o.lookup(cred.ruid);
     if (!self) return { error: `crontab: your uid ${cred.ruid} is not in /etc/passwd` };
     let target = self;

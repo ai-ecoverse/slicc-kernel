@@ -282,6 +282,14 @@ await kernel.users.add({ name: 'cone', groups: ['sudo'] });
 await kernel.run(['bash', '-lc', 'id; touch ~/x'], { user: 'cone' });
 ```
 
+`kernel.users.remove(name, { keepHome }?)` ends the user:
+
+- Every program of the user stops, in every kernel tab on the root, before the promise resolves. That includes what it started with `sudo`. Unwritten output of a killed program can be lost, as with `kill -9`.
+- Its crontab is deleted.
+- Its uid is never given to a later user. The kernel lists removed uids in `/etc/removed-uids`, so keep that file. No program can start as, or switch to, a removed uid.
+
+Its home goes too, unless you pass `keepHome`. If the programs don't stop within 15 seconds, or a tab on the root runs a kernel too old to stop them, `remove` fails with `EBUSY` and the user stays, though its programs may have been stopped. A program the page started with `sudoRun` for the user, running as another user, isn't stopped. A uid removed by an older kernel isn't in the list, so a later user can still get it. A kernel that does all this answers `true` to `kernel.supports('users-remove')`. An older one doesn't, and only removes the account and the home.
+
 A new user gets the next free uid from 1000 up, a private group and a home under `/home`. Its pnpm settings, `~/.config/pnpm/config.yaml`, skip releases less than a day old, except those of `@ai-ecoverse` packages. A config file that already exists is left as it is. A process that isn't root sees only its own user's processes in `ps` and `/proc`. `'report'` checks without refusing (every failure goes to `onDenial`), and `'off'` has no owners at all.
 
 **Sudo** is the kernel's own command. The policy is `/etc/sudoers` and `/etc/sudoers.d/`, in the kernel's own form or the common sudoers(5) subset, and by default lets members of `sudo` ask for any command. A request that needs approval goes to the page's `approve` hook, which answers `'once'`, `'always'` or `'deny'`. With no hook, it's denied. `visudo -c` checks a policy file before you install it. `sudo` elevates only under `'enforce'`.
