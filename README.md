@@ -257,6 +257,15 @@ It only takes effect while every kernel tab on the root was started with `holdFi
 | `hostfs` | a folder a host exports over a `MessagePort` the page serves, such as a linked slicc-cli's `--mount` folder |
 | package drivers | a package can declare its own file system type, run in a worker of its own |
 
+With `createKernel({ hostfs, hostfsOrigins: true })` the `hostfs` hook is also told who mounts a folder, as `origin`: a program, a client, the page or `/etc/fstab`. It can answer `{ refused: true }`, and then the folder isn't mounted and the kernel stops trying; a line of `/etc/fstab` is tried again at the next boot. The kernel keeps each origin in its own database, so a page that restores its folders gives back what `kernel.mounts()` listed:
+
+```js
+const { token, type, source, target, options } = saved;
+await kernel.mount({ type, source, target, options }, { token });
+```
+
+The kernel mounts it only if all of them are as listed. An unmount ends the token, and so does mounting the folder anew with `{ origin: 'page' }`. A hook that fails, for example because the host is offline, doesn't: the folder is mounted without its files, and the kernel keeps trying. A folder the person picks now is mounted with `{ origin: 'page' }`. One remembered from before there were tokens is tried with `{ origin: 'unknown' }`: that only asks the hook and mounts nothing, a refusal is remembered, and after a yes the page mounts it with `{ origin: 'page' }`. Only the page sees tokens and origins, not clients or programs.
+
 With the option `noother`, everything on a mount is closed to the kernel's users who are neither its owner nor in its group, whatever modes the host gives its files. It hides the permission bits for others and leaves them alone on the host: a `chmod` there sets the bits for the owner and the group only. So neither `chmod 600` nor `mkdir -m 700` on such a mount makes anything private on the computer. `kernel.supports('mount-noother')` says whether a kernel has the option; an older one ignores it.
 
 At boot the kernel mounts what `/etc/fstab` lists, in the usual format:

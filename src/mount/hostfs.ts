@@ -1,5 +1,6 @@
 import { type MakePortPair, messageChannel } from '../ports.ts';
 import { type FilesystemHandlers, fsError, type OpenFlags, serveFilesystem } from './driver.ts';
+import type { HostfsOrigin } from './hostfs-records.ts';
 import { type MediumHandlers, mediumSlot } from './medium.ts';
 import type { MountSpec, OpenedDriver } from './mount-fs.ts';
 import type {
@@ -16,10 +17,28 @@ export interface HostfsPortGrant {
   capabilities?: DriverCapabilities;
 }
 
+export interface HostfsRefusal {
+  refused: true;
+}
+
+export interface HostfsGrantOptions {
+  readonly: boolean;
+  origin?: HostfsOrigin;
+  reconnect?: true;
+}
+
 export type HostfsGrantHook = (
   source: string,
-  options: { readonly: boolean }
-) => Promise<HostfsPortGrant>;
+  options: HostfsGrantOptions
+) => Promise<HostfsPortGrant | HostfsRefusal | undefined>;
+
+export class HostfsRefused extends Error {
+  readonly code = 'EACCES';
+
+  constructor(source: string) {
+    super(`EACCES: the page refused the host folder ${source}`);
+  }
+}
 
 export interface HostfsEvent {
   paths?: string[];
@@ -792,7 +811,8 @@ export async function openHostfs(
   spec: MountSpec,
   connect: HostfsConnect,
   timing: HostfsTiming = {},
-  ports: MakePortPair = messageChannel
+  ports: MakePortPair = messageChannel,
+  onRefused?: () => void
 ): Promise<OpenedDriver> {
   const readonly = spec.options?.ro !== undefined;
   const { port1, port2 } = ports();
@@ -820,9 +840,19 @@ export async function openHostfs(
       ...(readonly ? { readonly: true } : {}),
     }
   );
+  const refused = Promise.withResolvers<never>();
+  let settled = false;
+  const refusal = (err: unknown): never => {
+    if (err instanceof HostfsRefused) {
+      stop.abort();
+      if (settled) onRefused?.();
+      else refused.reject(err);
+    }
+    throw err;
+  };
   const watching = keepWatching(
     {
-      connect: () => connect(spec.source, { readonly }),
+      connect: () => connect(spec.source, { readonly }).catch(refusal),
       up(client) {
         active = timed(client, timing.callMs ?? HOSTFS_CALL_MS);
         slot.insert(client, handlers);
@@ -837,14 +867,17 @@ export async function openHostfs(
     },
     stop.signal
   );
-  await watching.ready;
-  return {
-    port: port1,
-    present: slot.present,
-    dispose() {
-      stop.abort();
-      port1.close();
-      port2.close();
-    },
+  const dispose = () => {
+    stop.abort();
+    port1.close();
+    port2.close();
   };
+  try {
+    await Promise.race([watching.ready, refused.promise]);
+  } catch (err) {
+    dispose();
+    throw err;
+  }
+  settled = true;
+  return { port: port1, present: slot.present, dispose };
 }
