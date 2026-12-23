@@ -373,6 +373,7 @@ export function timeImports(ctx: EmContext): WebAssembly.ModuleImports {
       const isDst =
         summer !== winter && date.getTimezoneOffset() === Math.min(winter, summer) ? 1 : 0;
       put(tm + 32, isDst);
+      return Number(Number.isNaN(date.getTime()));
     },
     _gmtime_js: (time: bigint, tm: number) => {
       const date = new Date(i53(time) * 1000);
@@ -385,6 +386,7 @@ export function timeImports(ctx: EmContext): WebAssembly.ModuleImports {
       put(tm + 24, date.getUTCDay());
       const start = Date.UTC(date.getUTCFullYear(), 0, 1, 0, 0, 0, 0);
       put(tm + 28, ((date.getTime() - start) / 86400000) | 0);
+      return Number(Number.isNaN(date.getTime()));
     },
     _mktime_js: (tm: number) => {
       const date = new Date(
