@@ -4,17 +4,22 @@ import { rootId } from './fs/roots.ts';
 import type { WasmWorkerLike } from './kernel/host.ts';
 import { blobModuleUrl } from './launcher.ts';
 import { openMedia } from './mount/media.ts';
-import { pinScript } from './pin.ts';
+import { type ScriptUrls, scriptUrls } from './pin.ts';
 import { type KernelPort, serveKernel } from './serve.ts';
 
-const processWorker = pinScript(new URL('./process-worker.js', import.meta.url));
-const driverWorker = pinScript(new URL('./driver-worker.js', import.meta.url));
+let scripts: ScriptUrls;
 
 serveKernel(globalThis as unknown as KernelPort, {
   storage: () => navigator.storage.getDirectory(),
   syncAccess: syncAccessHandles(),
-  createWorker: () => new Worker(processWorker, { type: 'module' }) as WasmWorkerLike,
-  createDriverWorker: () => new Worker(driverWorker, { type: 'module' }) as WasmWorkerLike,
+  pin: (given) => {
+    scripts = scriptUrls(given, {
+      process: new URL('./process-worker.js', import.meta.url),
+      driver: new URL('./driver-worker.js', import.meta.url),
+    });
+  },
+  createWorker: () => new Worker(scripts.process, { type: 'module' }) as WasmWorkerLike,
+  createDriverWorker: () => new Worker(scripts.driver, { type: 'module' }) as WasmWorkerLike,
   moduleUrl: blobModuleUrl,
   metadata: (name) => openMeta(name, indexedDB),
   media: (name) => openMedia(name, indexedDB),

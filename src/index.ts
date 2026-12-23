@@ -1,4 +1,4 @@
-import { capabilitiesOf, type Supports, supported } from './capabilities.ts';
+import { capabilitiesOf, declaredSupports, type Supports, supported } from './capabilities.ts';
 import { type CdpLeaseOptions, checkedLease, leaseHook } from './cdp/lease.ts';
 import { checkCli, type LeaseCliInput } from './cdp/lease-cli.ts';
 import { type CdpOpen, serveCdpPort } from './cdp/port.ts';
@@ -44,6 +44,7 @@ import type { MediumHandle } from './mount/fsa.ts';
 import type { HostfsGrantHook } from './mount/hostfs.ts';
 import type { MountEntry, MountSpec } from './mount/mount-fs.ts';
 import type { ProcessMountPolicy, ProcessMountRequest } from './mount/syscall.ts';
+import { readScripts } from './pin.ts';
 import { sealedAnswerer } from './sealed-relay.ts';
 import type { FileChanged, InitRequest, KernelCall, TerminalAction } from './serve.ts';
 import type { ApproveHook, SudoReplay, SudoRequest } from './sudo.ts';
@@ -51,6 +52,12 @@ import { systemTimeZone } from './time-zone.ts';
 import { type NetworkTransport, serveTransport } from './transport.ts';
 import type { Account, AddGroup, AddUser, Group, RemoveUser } from './users.ts';
 import { withheldBy } from './withheld.ts';
+import {
+  type DeclaredPolicy,
+  declaredPolicy,
+  requirePolicy,
+  type WorkerPolicies,
+} from './worker-policy.ts';
 
 export {
   CDP_LEASE_VERSION,
@@ -230,6 +237,13 @@ export {
   type NetworkWebSocketRequest,
 } from './transport.ts';
 export type { Account, AddGroup, AddUser, Group, RemoveUser } from './users.ts';
+export {
+  type MissingPolicy,
+  NetworkPolicyError,
+  WORKER_POLICY,
+  type WorkerPolicies,
+  type WorkerScript,
+} from './worker-policy.ts';
 
 export interface NetworkOptions {
   transport?: NetworkTransport;
@@ -267,6 +281,7 @@ export interface KernelOptions {
   protect?: Protection;
   loopSignals?: boolean;
   holdFiles?: boolean;
+  workerPolicy?: WorkerPolicies;
 }
 
 interface HostfsRequest {
@@ -306,6 +321,7 @@ export interface ConnectOptions {
   tag?: string;
   sudo?: boolean;
   spawn?: boolean;
+  network?: boolean;
   readonly?: boolean;
   requests?: EmbedderHook | 'attach';
   devices?: DeviceHook | 'attach';
@@ -766,6 +782,7 @@ interface Bound {
   devices: Map<number, DeviceHook>;
   ports: WeakMap<object, number>;
   supports: Supports;
+  declared: DeclaredPolicy;
 }
 
 function settle(call: Pending, { capabilities, error, code, result }: Reply): void {
@@ -774,18 +791,26 @@ function settle(call: Pending, { capabilities, error, code, result }: Reply): vo
   else call.resolve(result);
 }
 
-function offers(alive: () => boolean) {
+interface Offers {
+  supports: Supports;
+  declared: DeclaredPolicy;
+  take(answer: unknown): void;
+}
+
+function offers(alive: () => boolean, workerPolicy: unknown): Offers {
+  const declared = declaredPolicy(workerPolicy);
   let names = capabilitiesOf(undefined);
   return {
-    supports: (name: string) => alive() && names.has(name),
-    take: (answer: unknown) => {
+    supports: declaredSupports((name) => alive() && names.has(name), declared),
+    declared,
+    take: (answer) => {
       names = capabilitiesOf(answer);
     },
   };
 }
 
-function boundTo(supports: Supports): Bound {
-  return { requests: new Map(), devices: new Map(), ports: new WeakMap(), supports };
+function boundTo({ supports, declared }: Offers): Bound {
+  return { requests: new Map(), devices: new Map(), ports: new WeakMap(), supports, declared };
 }
 
 function connector(
@@ -793,6 +818,7 @@ function connector(
   bound: Bound
 ): (options?: ConnectOptions) => Promise<MessagePort> {
   return async (connectOptions = {}) => {
+    if (connectOptions.network === false) requirePolicy(bound.declared);
     const require = supported(connectOptions, bound.supports);
     withheldBy(connectOptions);
     const { requests, devices, ...rest } = connectOptions;
@@ -936,19 +962,30 @@ function pageOnly(call: (req: KernelCall) => Promise<unknown>): Pick<Kernel, 'at
   };
 }
 
+async function declaration(
+  { worker }: KernelOptions,
+  { complete }: DeclaredPolicy
+): Promise<Pick<InitRequest, 'workerPolicy' | 'workerScripts'>> {
+  return complete ? { workerPolicy: complete, workerScripts: await readScripts(worker) } : {};
+}
+
 async function bootWorker(
   options: KernelOptions,
   leaseTag: string | undefined,
   call: (req: KernelCall, handlers?: Handlers) => Promise<unknown>,
   worker: Worker,
   fail: (err: Error) => void,
-  capabilities: (answer: unknown) => void
+  { declared, take }: Offers
 ) {
   try {
     const init = await initCall(options, options.network?.transport);
     const initialized = await call(
-      { ...init, ...(leaseTag ? { leaseTag, leaseMemory: true as const } : {}) },
-      { capabilities }
+      {
+        ...init,
+        ...(await declaration(options, declared)),
+        ...(leaseTag ? { leaseTag, leaseMemory: true as const } : {}),
+      },
+      { capabilities: take }
     );
     if (leaseTag && initialized !== 'cdp-lease-v1')
       throw new Error('worker does not support a lease-only kernel');
@@ -991,6 +1028,7 @@ function installer(call: (req: KernelCall) => Promise<unknown>) {
 
 export async function createKernel(options: KernelOptions = {}): Promise<Kernel> {
   const lease = checkOptions(options);
+  const offered = offers(() => failure === undefined, options.workerPolicy);
   const url = options.worker ?? new URL('./kernel-worker.js', import.meta.url);
   const worker = new Worker(url, { type: 'module', name: 'slicc-kernel' });
   const pending = new Map<number, Pending>();
@@ -1004,8 +1042,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Kernel>
   );
   const cdp = cdpBridge(lease ? leaseHook(lease) : options.cdp);
   const facades = facadeBridge(options.facades);
-  const offered = offers(() => failure === undefined);
-  const bound = boundTo(offered.supports);
+  const bound = boundTo(offered);
   const sealed = hookRelays(worker, options, bound);
   const approvals = approver(options.approve, worker);
   const fail = (error: Error) => {
@@ -1127,7 +1164,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Kernel>
     };
   }
 
-  await bootWorker(options, lease?.tag, call, worker, fail, offered.take);
+  await bootWorker(options, lease?.tag, call, worker, fail, offered);
 
   return {
     installLeaseCli: installer(call),

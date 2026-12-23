@@ -1,9 +1,11 @@
 import { fsError } from './fs/types.ts';
+import type { DeclaredPolicy } from './worker-policy.ts';
 
 const CONNECT = {
   sudo: 'connect-sudo-false',
   spawn: 'connect-spawn-false',
   readonly: 'connect-readonly',
+  network: 'connect-network-false',
 } as const;
 
 export const KERNEL_CAPABILITIES: readonly string[] = Object.freeze([
@@ -16,6 +18,10 @@ export const PORT_CAPABILITIES: readonly string[] = Object.freeze([]);
 export type Supports = (name: string) => boolean;
 
 export const kernelSupports: Supports = (name) => KERNEL_CAPABILITIES.includes(name);
+
+export function declaredSupports(supports: Supports, { missing }: DeclaredPolicy): Supports {
+  return (name) => supports(name) && (name !== CONNECT.network || missing.length === 0);
+}
 
 export function capabilitiesOf(answer: unknown): ReadonlySet<string> {
   const valid = Array.isArray(answer) && answer.every((name) => typeof name === 'string');
@@ -35,7 +41,7 @@ function requiredBy({ sudo, spawn, readonly, network }: Restrictions): string[] 
     ...(sudo === 'ask' ? ['connect-sudo-ask'] : []),
     ...(spawn === false ? [CONNECT.spawn] : []),
     ...(readonly === true ? [CONNECT.readonly] : []),
-    ...(network === false ? ['connect-network-false'] : []),
+    ...(network === false ? [CONNECT.network] : []),
   ];
 }
 
@@ -47,8 +53,12 @@ export function supported(restrictions: Restrictions, supports: Supports): strin
   throw Object.assign(error, { unsupported });
 }
 
-export function received(restrictions: Restrictions, require: unknown): void {
-  const required = supported(restrictions, kernelSupports);
+export function received(
+  restrictions: Restrictions,
+  require: unknown,
+  supports: Supports = kernelSupports
+): void {
+  const required = supported(restrictions, supports);
   if (require === undefined) return;
   const asked = capabilitiesOf(require);
   const same = asked.size === required.length && required.every((name) => asked.has(name));

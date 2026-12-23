@@ -66,7 +66,7 @@ describe('the real kernel in a Durable Object with processes in Dynamic Workers'
     assert.ok(Array.isArray(r.mounts));
   });
 
-  test('connect takes sudo: false, spawn: false and readonly: true', async (t) => {
+  test('connect takes sudo: false, spawn: false, network: false and readonly: true', async (t) => {
     if (skipped(t)) return;
     const argv = ['fake', 'out'];
     const replay = {
@@ -90,6 +90,11 @@ describe('the real kernel in a Durable Object with processes in Dynamic Workers'
       assert.equal((await limited(limits)).code, 'EPERM');
       assert.equal((await limited(limits, { replay })).code, 'EPERM');
     }
+    assert.equal((await limited({ network: false })).status, 7);
+    for (const via of ['fetch', 'dial', 'mount'])
+      assert.equal((await limited({ network: false }, { via })).code, 'EPERM', via);
+    const { supports } = await limited({}, { via: 'supports' });
+    assert.deepEqual(supports, [true, false]);
     const wrong = await limited({ sudo: 'no' });
     assert.equal(wrong.thrown, 'connect: sudo must be true or false', JSON.stringify(wrong));
     assert.equal(wrong.name, 'TypeError');
