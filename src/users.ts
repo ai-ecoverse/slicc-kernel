@@ -1,3 +1,4 @@
+import { type QuotaUsage, quotaLimit } from './fs/quota.ts';
 import type { KernelFs } from './fs/types.ts';
 import { fsError, normalizePath } from './fs/types.ts';
 import { type Cred, userCred } from './kernel/cred.ts';
@@ -179,6 +180,10 @@ function homeGroupOf(groups: GroupRow[], name: string | undefined): GroupRow | u
 export interface UserDbHooks {
   exclusive<T>(run: () => Promise<T>): Promise<T>;
   leaving(user: { name: string; uid: number }, remove: () => Promise<void>): Promise<void>;
+  quota?: {
+    set(uid: number, limit: number | undefined): Promise<void>;
+    usage(uid: number): Promise<QuotaUsage | undefined>;
+  };
 }
 
 const ALONE: UserDbHooks = { exclusive: (run) => run(), leaving: (_, remove) => remove() };
@@ -491,6 +496,28 @@ export class UserDb {
       }
       return { name: row.name, gid: row.gid, members: [...row.members] };
     });
+  }
+
+  private async quotaOf(name: string) {
+    const { quota } = this.hooks;
+    if (!quota) throw fsError('ENOTSUP', 'this kernel keeps no user ceilings');
+    const row = parsed((await this.tables()).passwd).find((r) => r.name === name);
+    if (!row) throw fsError('ENOENT', `no user ${String(name)}`);
+    if (!isAccountUid(row.uid)) throw fsError('EPERM', `${name} is a system account`);
+    return { quota, uid: row.uid };
+  }
+
+  setQuota(name: string, bytes: number | null): Promise<void> {
+    return this.serial(async () => {
+      const limit = bytes === null ? undefined : quotaLimit(bytes);
+      const { quota, uid } = await this.quotaOf(name);
+      await quota.set(uid, limit);
+    });
+  }
+
+  async quota(name: string): Promise<QuotaUsage | undefined> {
+    const { quota, uid } = await this.quotaOf(name);
+    return quota.usage(uid);
   }
 
   remove(name: string, options: RemoveUser = {}): Promise<boolean> {

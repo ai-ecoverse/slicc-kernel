@@ -4,6 +4,7 @@ import {
   kernelSupports,
   received,
   type Supports,
+  usersSupport,
 } from './capabilities.ts';
 import { LEASE_USER, LeaseCliImage, type LeaseCliInput } from './cdp/lease-cli.ts';
 import { portCdpHook } from './cdp/port.ts';
@@ -24,6 +25,7 @@ import { dirsChannel } from './fs/notice.ts';
 import { OpfsFs } from './fs/opfs.ts';
 import { clonable, directoryAt, type Portable } from './fs/portable.ts';
 import { type ProtectInit, type Protection, protectInit } from './fs/protect.ts';
+import { lockManager } from './fs/remote.ts';
 import { metadataName } from './fs/roots.ts';
 import { fsError, modeOption, type UsersMode } from './fs/types.ts';
 import { type IntegrityReply, integrityAsker } from './integrity-relay.ts';
@@ -159,6 +161,8 @@ export type DevicesRequest =
 export type UsersRequest =
   | { id: number; op: 'users-add'; user: AddUser }
   | { id: number; op: 'users-remove'; name: string; options?: RemoveUser }
+  | { id: number; op: 'users-set-quota'; name: string; bytes: number | null }
+  | { id: number; op: 'users-quota'; name: string }
   | { id: number; op: 'users-list' }
   | { id: number; op: 'groups-list' }
   | { id: number; op: 'groups-add'; name: string; gid: number }
@@ -451,6 +455,8 @@ export interface GrantReply {
 const USERS_OPS: ReadonlySet<string> = new Set([
   'users-add',
   'users-remove',
+  'users-set-quota',
+  'users-quota',
   'users-list',
   'groups-list',
   'groups-add',
@@ -546,6 +552,8 @@ function usersOp(l: Launcher, req: UsersRequest | DevicesRequest): Promise<unkno
   if (req.op === 'devices-add' || req.op === 'devices-remove') return devicesOp(l, req);
   if (req.op === 'users-add') return l.users.add(req.user);
   if (req.op === 'users-remove') return l.users.remove(req.name, req.options);
+  if (req.op === 'users-set-quota') return l.users.setQuota(req.name, req.bytes);
+  if (req.op === 'users-quota') return l.users.quota(req.name);
   if (req.op === 'groups-list') return l.users.groups();
   if (req.op === 'groups-add') return l.users.addGroup(req.name, req.gid);
   if (req.op === 'groups-add-member') return l.users.addMember(req.group, req.user);
@@ -886,7 +894,8 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
   const processes = processOps(ready, reply);
 
   async function init(req: InitRequest): Promise<true | 'cdp-lease-v1'> {
-    supports = pageSupports(req.workerScripts && req.workerPolicy);
+    const users = lockManager() ? req.users : 'off';
+    supports = usersSupport(pageSupports(req.workerScripts && req.workerPolicy), users);
     deps.pin?.(req.workerScripts);
     if (req.leaseTag || req.leaseMemory) {
       launcher = leaseWorker.boot(req, deps, port, launcher !== undefined);

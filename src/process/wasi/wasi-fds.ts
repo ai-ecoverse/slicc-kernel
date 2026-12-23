@@ -1615,6 +1615,7 @@ export class WasiFds {
     const buffer = new FileBuffer(io, path, empty, st.maxFile, size, st.version, watch).emptied(
       (oflags & OFLAGS.TRUNC) !== 0
     );
+    buffer.metered = st.metered === true;
     buffer.moved = (missing) => this.followRenames(missing);
     buffer.bound = st;
     buffer.handle = handle;

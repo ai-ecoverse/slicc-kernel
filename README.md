@@ -290,6 +290,21 @@ await kernel.run(['bash', '-lc', 'id; touch ~/x'], { user: 'cone' });
 
 Its home goes too, unless you pass `keepHome`. If the programs don't stop within 15 seconds, or a tab on the root runs a kernel too old to stop them, `remove` fails with `EBUSY` and the user stays, though its programs may have been stopped. A program the page started with `sudoRun` for the user, running as another user, isn't stopped. A uid removed by an older kernel isn't in the list, so a later user can still get it. A kernel that does all this answers `true` to `kernel.supports('users-remove')`. An older one doesn't, and only removes the account and the home.
 
+`kernel.users.setQuota(name, bytes)` gives a user a byte ceiling, and `null` takes it away. `kernel.users.quota(name)` answers `{ limit, used }`, or `undefined` without one:
+
+```js
+if (kernel.supports('user-quota')) await kernel.users.setQuota('cone', 500 * 1024 * 1024);
+```
+
+- A write that would take the user's files past the ceiling fails with `EDQUOT` and changes nothing in the file, from any program and in every kernel tab on the root. `ENOSPC` still means the disk is full. Deleting or shortening a file gives the space back, and a user already over a new ceiling can still do that, and overwrite in place.
+- It counts the contents of the files the user owns in the kernel's root, whoever writes them, so `chown` to the user can fail with `EDQUOT` too. What the user makes as root with `sudo` belongs to root and doesn't count. Names, directories and links don't count, and neither does anything on a mount: not a folder on the computer, and not `tmpfs` or `/dev/shm`, which are memory.
+- Only the page can set it. It is kept outside the file system, so no program can change it, root included. It stays for later boots, until `users.remove` ends the user.
+- Users without a ceiling aren't counted, and their writes take no extra lock. For a user with one, each write that makes a file longer costs a transaction in the metadata store.
+
+There is one way past the ceiling: when root gives the user a file (`chown`) that another program is still writing to, a write already running at that moment can pass it by at most that write's own size. After that, no write that needs more space succeeds until the user is below the ceiling again. A program that had a file open before the ceiling was set can hear of `EDQUOT` from `fsync` or `close` instead of `write`.
+
+`setQuota` counts the user's files first. It fails with `EBUSY` and changes nothing while a tab on the root runs a kernel that doesn't enforce ceilings: an older one, or one with `users: 'off'`. If such a tab opens later, its own writes aren't refused. They still count, so the user's next write in a newer tab is. Files that a page writes into OPFS itself count from the next boot, or once it calls `postFsNotice`. `kernel.supports('user-quota')` is true only when the kernel enforces ceilings, so not with `users: 'off'`, and an older kernel answers `false` or has no `supports`.
+
 A new user gets the next free uid from 1000 up, a private group and a home under `/home`. Its pnpm settings, `~/.config/pnpm/config.yaml`, skip releases less than a day old, except those of `@ai-ecoverse` packages. A config file that already exists is left as it is. A process that isn't root sees only its own user's processes in `ps` and `/proc`. `'report'` checks without refusing (every failure goes to `onDenial`), and `'off'` has no owners at all.
 
 **Sudo** is the kernel's own command. The policy is `/etc/sudoers` and `/etc/sudoers.d/`, in the kernel's own form or the common sudoers(5) subset, and by default lets members of `sudo` ask for any command. A request that needs approval goes to the page's `approve` hook, which answers `'once'`, `'always'` or `'deny'`. With no hook, it's denied. `visudo -c` checks a policy file before you install it. `sudo` elevates only under `'enforce'`.

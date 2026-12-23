@@ -89,6 +89,7 @@ interface LiveNodeState {
   listedGen?: number | undefined;
 
   maxFile?: number;
+  metered?: boolean;
 
   ranges?: boolean;
   ranged?: RangedFile;
@@ -500,6 +501,7 @@ function freshState(stat?: SyncFsBridgeStat): LiveNodeState {
         statAt: syncCallCount(),
         filledAt: performance.now(),
         seenAt: syncEpoch(),
+        metered: stat.metered === true,
         ...base,
       }
     : base;
@@ -834,6 +836,15 @@ function checkResize(
   if (st.maxFile !== undefined && size > st.maxFile) throw new Fs.ErrnoError(wasiErrno('EFBIG'));
 }
 
+function flushGrown(s: LiveNodeState, before: number, flush: () => void): void {
+  try {
+    flush();
+  } catch (err) {
+    s.len = before;
+    throw err;
+  }
+}
+
 function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
   const bridgeOf = liveBridge;
   const dirty = new Set<LiveFsNode>();
@@ -975,10 +986,12 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
       if (size > 0) ensureLoaded(node);
       else s.loaded = true;
       if (grow && size <= s.len) return;
+      const before = s.len;
       const buf = ensureCapacity(node, size);
       if (size > s.len) buf.fill(0, s.len, size);
       s.len = size;
       markDirty(node);
+      if (s.metered && size > before) flushGrown(s, before, () => flushNode(node));
       return;
     }
 
@@ -1296,6 +1309,36 @@ function appendThrough(h: LiveHelpers, stream: LiveFsStream, bytes: () => Uint8A
   return true;
 }
 
+function growThrough(
+  h: LiveHelpers,
+  node: LiveFsNode,
+  bytes: () => Uint8Array,
+  position: number,
+  end: number
+): boolean {
+  const s = node.live;
+  const ranged = h.rangedOf(node);
+  if (!ranged) h.ensureLoaded(node);
+  if (end <= (ranged ? ranged.size() : s.len)) return false;
+  const path = () => liveNodePath(h.linked.holder(node));
+  const written = fileOperand(node, HOLD_WRITE, path, (io, at) => {
+    const { pwrite } = io;
+    if (!pwrite) return false;
+    h.flushNode(node);
+    h.call(() => pwrite.call(io, at, position, bytes(), true));
+    return true;
+  });
+  if (!written) return false;
+  if (ranged) ranged.wrote(position, end - position);
+  else {
+    s.data = undefined;
+    s.loaded = false;
+    s.len = 0;
+  }
+  s.stat = undefined;
+  return true;
+}
+
 function takeHold(h: LiveHelpers, stream: LiveFsStream, created: boolean): void {
   const { node } = stream;
   const s = node.live;
@@ -1445,6 +1488,7 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
           const st = statOf(stream.node);
           if (st.readonly) throw new Fs.ErrnoError(wasiErrno('EROFS'));
           stream.node.live.maxFile = st.maxFile;
+          stream.node.live.metered = st.metered === true;
         } catch (err) {
           if (stream.fd !== undefined) Fs.closeStream?.(stream.fd);
           throw err;
@@ -1527,6 +1571,7 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
       if (s.maxFile !== undefined && end > s.maxFile) throw new Fs.ErrnoError(wasiErrno('EFBIG'));
       const bytes = () => new Uint8Array(buffer.buffer, buffer.byteOffset + offset, length).slice();
       if (!stale(s) && stream.flags & O_APPEND && appendThrough(h, stream, bytes)) return length;
+      if (s.metered && !stale(s) && growThrough(h, node, bytes, position, end)) return length;
       const ranged = rangedOf(node);
       if (ranged) {
         const bytes = new Uint8Array(buffer.buffer, buffer.byteOffset + offset, length);

@@ -181,6 +181,7 @@ export interface SyncFsBridgeStat {
   dev?: number;
   readonly?: boolean;
   maxFile?: number;
+  metered?: true;
   ranged?: boolean;
   linkable?: boolean;
   version?: string;
@@ -372,6 +373,7 @@ export function parseSyncFsStat(json: unknown): SyncFsBridgeStat | null {
     ...(typeof s.dev === 'number' ? { dev: s.dev } : {}),
     ...(s.readonly === true ? { readonly: true } : {}),
     ...(typeof s.maxFile === 'number' ? { maxFile: s.maxFile } : {}),
+    ...(s.metered === true ? { metered: true } : {}),
     ...(s.ranged === true ? { ranged: true } : {}),
     ...(s.linkable === true ? { linkable: true } : {}),
     ...(typeof s.version === 'string' ? { version: s.version } : {}),

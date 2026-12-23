@@ -294,6 +294,7 @@ import {
   pnpmHomeOf,
   SYSTEM_PNPM_HOME,
   UserDb,
+  type UserDbHooks,
   userEnv,
 } from './users.ts';
 import type { Withheld } from './withheld.ts';
@@ -1575,8 +1576,22 @@ export class Launcher {
         this.userPrograms.finish(uid, name, async () => {
           await this.cronTables().drop(name);
           await remove();
+          if (this.owners) await this.rootFs.setUserQuota?.(uid, undefined).catch(() => undefined);
         }),
+      ...this.quotaHooks(),
     });
+  }
+
+  private quotaHooks(): Pick<UserDbHooks, 'quota'> {
+    const fs = this.rootFs;
+    const { setUserQuota, userQuota } = fs;
+    if (!this.owners || !setUserQuota || !userQuota) return {};
+    return {
+      quota: {
+        set: (uid, limit) => setUserQuota.call(fs, uid, limit),
+        usage: (uid) => userQuota.call(fs, uid),
+      },
+    };
   }
 
   private watchCatalogs() {

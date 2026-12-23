@@ -8,10 +8,13 @@ const CONNECT = {
   network: 'connect-network-false',
 } as const;
 
+const USER_QUOTA = 'user-quota';
+
 export const KERNEL_CAPABILITIES: readonly string[] = Object.freeze([
   ...Object.values(CONNECT),
   'mount-noother',
   'users-remove',
+  USER_QUOTA,
 ]);
 
 export const PORT_CAPABILITIES: readonly string[] = Object.freeze([]);
@@ -22,6 +25,14 @@ export const kernelSupports: Supports = (name) => KERNEL_CAPABILITIES.includes(n
 
 export function declaredSupports(supports: Supports, { missing }: DeclaredPolicy): Supports {
   return (name) => supports(name) && (name !== CONNECT.network || missing.length === 0);
+}
+
+export function usersSupport(supports: Supports, mode: unknown): Supports {
+  return (name) => supports(name) && (name !== USER_QUOTA || mode !== 'off');
+}
+
+export function needsUserQuota(supports: Supports): void {
+  if (!supports(USER_QUOTA)) throw fsError('ENOSYS', `this kernel has no ${USER_QUOTA}`);
 }
 
 export function capabilitiesOf(answer: unknown): ReadonlySet<string> {

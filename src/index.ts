@@ -1,4 +1,10 @@
-import { capabilitiesOf, declaredSupports, type Supports, supported } from './capabilities.ts';
+import {
+  capabilitiesOf,
+  declaredSupports,
+  needsUserQuota,
+  type Supports,
+  supported,
+} from './capabilities.ts';
 import { type CdpLeaseOptions, checkedLease, leaseHook } from './cdp/lease.ts';
 import { checkCli, type LeaseCliInput } from './cdp/lease-cli.ts';
 import { type CdpOpen, serveCdpPort } from './cdp/port.ts';
@@ -22,6 +28,7 @@ import type { Denial, DenialHook } from './fs/dac.ts';
 import { integrityOptions } from './fs/integrity.ts';
 import { type Portable, portable } from './fs/portable.ts';
 import { type Protection, protectInit } from './fs/protect.ts';
+import type { QuotaUsage } from './fs/quota.ts';
 import { DEFAULT_USERS, type UsersMode } from './fs/types.ts';
 import { integrityAnswerer } from './integrity-relay.ts';
 import type { ClipboardHook } from './kernel/clipboard.ts';
@@ -105,6 +112,7 @@ export type {
 } from './facade/types.ts';
 export type { Attestation, AttestedDir, AttestOptions, AttestTombstone } from './fs/attest.ts';
 export type { Denial, DenialHook } from './fs/dac.ts';
+export type { QuotaUsage } from './fs/quota.ts';
 export type { ClipboardHook, ClipboardStamp } from './kernel/clipboard.ts';
 export type {
   DeviceHook,
@@ -350,6 +358,8 @@ export interface KernelUsers {
   readonly mode: UsersMode;
   add(user: AddUser): Promise<Account>;
   remove(name: string, options?: RemoveUser): Promise<boolean>;
+  setQuota(name: string, bytes: number | null): Promise<void>;
+  quota(name: string): Promise<QuotaUsage | undefined>;
   list(): Promise<Account[]>;
 }
 
@@ -631,13 +641,15 @@ function kernelGroups(call: (req: KernelCall) => Promise<unknown>): KernelGroups
 
 function accounts(
   call: (req: KernelCall) => Promise<unknown>,
+  supports: Supports,
   mode: UsersMode | undefined
 ): { users: KernelUsers; groups: KernelGroups } {
-  return { users: kernelUsers(call, mode), groups: kernelGroups(call) };
+  return { users: kernelUsers(call, supports, mode), groups: kernelGroups(call) };
 }
 
 function kernelUsers(
   call: (req: KernelCall) => Promise<unknown>,
+  supports: Supports,
   mode: UsersMode = DEFAULT_USERS
 ): KernelUsers {
   return {
@@ -645,6 +657,14 @@ function kernelUsers(
     add: async (user) => (await call({ op: 'users-add', user })) as Account,
     remove: async (name, options) =>
       (await call({ op: 'users-remove', name, ...(options ? { options } : {}) })) as boolean,
+    setQuota: async (name, bytes) => {
+      needsUserQuota(supports);
+      await call({ op: 'users-set-quota', name, bytes });
+    },
+    quota: async (name) => {
+      needsUserQuota(supports);
+      return (await call({ op: 'users-quota', name })) as QuotaUsage | undefined;
+    },
     list: async () => (await call({ op: 'users-list' })) as Account[],
   };
 }
@@ -1182,7 +1202,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Kernel>
     sudoRun: (replay, sudoOptions = {}) => sudoRunOn(request, replay, sudoOptions),
     sudoAudit: async () => (await call({ op: 'sudo-audit' })) as string[],
     ...clientApi(call, bound),
-    ...accounts(call, options.users === undefined ? DEFAULT_USERS : options.users),
+    ...accounts(call, bound.supports, options.users === undefined ? DEFAULT_USERS : options.users),
     setRoutes: async (routes) => void (await call({ op: 'routes', routes })),
     chmod: async (path, mode) => void (await call({ op: 'chmod', path, mode })),
     integrity: {
