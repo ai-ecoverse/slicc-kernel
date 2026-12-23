@@ -758,6 +758,10 @@ export class LoopbackNet {
   private proxyPort: number | undefined;
   private readonly stamped = new Set<number>();
   private nextEphemeral = EPHEMERAL_FIRST;
+  readonly offline: boolean;
+  constructor(offline = false) {
+    this.offline = offline;
+  }
   private route: UplinkRoute | undefined;
   private origins: ((conn: KernelSocket, origin: string) => Promise<void>) | undefined;
   useOrigins(serve: (conn: KernelSocket, origin: string) => Promise<void>): void {
@@ -777,6 +781,7 @@ export class LoopbackNet {
     return this.destination(host) === 'uplink' ? route : undefined;
   }
   destination(host: string): Destination {
+    if (this.offline) return 'unreachable';
     return (this.route?.routes ?? LOCAL_ONLY).classify(host);
   }
   bindDgram(socket: KernelDgram, addr: SockAddr, kernel = false): InetAddr {
@@ -814,7 +819,7 @@ export class LoopbackNet {
     return true;
   }
   private bindable(addr: Extract<SockAddr, { family: 'inet' }>, kernel: boolean): void {
-    if (addr.host !== '0.0.0.0' && !isLoopback(addr.host)) {
+    if (this.offline || (addr.host !== '0.0.0.0' && !isLoopback(addr.host))) {
       throw new KernelError('EADDRNOTAVAIL');
     }
     if (!kernel && this.reserved.has(addr.port)) throw new KernelError('EADDRINUSE');
@@ -894,7 +899,7 @@ export class LoopbackNet {
     if (this.bound.get(key) === socket) this.bound.delete(key);
   }
   target(addr: SockAddr, name?: SocketName): KernelSocket {
-    if (addr.family === 'inet' && !isLoopback(canonicalHost(addr.host))) {
+    if (addr.family === 'inet' && (this.offline || !isLoopback(canonicalHost(addr.host)))) {
       throw new KernelError('ENETUNREACH');
     }
     const key = keyOf(addr, name);

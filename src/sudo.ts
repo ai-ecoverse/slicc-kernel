@@ -223,6 +223,7 @@ export interface SudoRequest {
   chainSha256?: string;
   validate?: true;
   timestamp?: true;
+  network?: false;
 }
 
 export interface SudoFile {
@@ -247,6 +248,7 @@ export type SudoReplay = Pick<
   | 'tag'
   | 'tags'
   | 'validate'
+  | 'network'
 >;
 
 export interface SudoReplayed {
@@ -254,6 +256,7 @@ export interface SudoReplayed {
   caller: Account;
   target: Account;
   tags: readonly string[];
+  offline: boolean;
 }
 
 const REPLAY_ID = /^[!-~]{1,256}$/;
@@ -345,6 +348,7 @@ interface Replay {
   routeSha256?: string;
   chainSha256?: string;
   tags: string[];
+  offline: boolean;
 }
 
 function replayOf(value: unknown): Replay | Failure {
@@ -354,7 +358,7 @@ function replayOf(value: unknown): Replay | Failure {
   if (r.stdin === 'pipe' || r.stdin === 'file') {
     return failed('EINVAL', `sudo: the request read a ${r.stdin}, and that input is gone`);
   }
-  const { id, user, uid, target, argv, path, cwd, stdin, tag, tags } = r;
+  const { id, user, uid, target, argv, path, cwd, stdin, tag, tags, network } = r;
   const rootOnly = flagsOf(r.rootOnly);
   const bound = filesOf(r.userWritable);
   const { routeSha256, chainSha256 } = r;
@@ -377,6 +381,7 @@ function replayOf(value: unknown): Replay | Failure {
     (stdin === 'tty' || stdin === 'none') &&
     (tag === undefined || typeof tag === 'string') &&
     (tags === undefined || strings(tags, REPLAY_TAGS_MAX)) &&
+    (network === undefined || network === false) &&
     rootOnly !== undefined &&
     bound !== undefined;
   if (!valid) return failed('EINVAL', NOT_A_REQUEST);
@@ -395,6 +400,7 @@ function replayOf(value: unknown): Replay | Failure {
     ...(routeSha256 === undefined ? {} : { routeSha256 }),
     ...(chainSha256 === undefined ? {} : { chainSha256 }),
     tags: [...new Set(all)],
+    offline: network === false,
   };
 }
 
@@ -454,6 +460,7 @@ export interface SudoCaller {
   parent?: TimestampOwner['parent'];
   stdin: SudoStdin;
   withheld?: boolean;
+  offline?: boolean;
   report?: ((line: string) => Promise<void>) | undefined;
 }
 
@@ -1327,7 +1334,7 @@ export class Sudo {
       caller: cred,
       files: bound,
     };
-    return { grant, caller: self, target, tags: r.tags };
+    return { grant, caller: self, target, tags: r.tags, offline: r.offline };
   }
 
   private async replayRules(
@@ -1614,6 +1621,7 @@ export class Sudo {
       ...(asked.changedManifests ? { changedManifests: asked.changedManifests } : {}),
       ...proofOf(asked),
       ...(asked.validate ? { validate: true as const } : {}),
+      ...(caller.offline ? { network: false as const } : {}),
       ...(asked.writableEnvFacts
         ? { writableSearchPaths: shownPaths.map((f) => f.path), writableEnvFacts: shownPaths }
         : { timestamp: true as const }),

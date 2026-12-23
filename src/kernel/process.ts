@@ -2821,7 +2821,9 @@ export class WasmProcess {
         },
       };
     const st = vfs.orphan ? undefined : await this.heldStat(vfs).catch(() => undefined);
-    return { ok: true, kind: 'json', json: { ...vfs, ...(st ? { stat: statJson(st) } : {}) } };
+    const links = vfs.kept && st?.nlink === undefined && { nlink: 0 };
+    const stat = st && { ...statJson(st), ...links };
+    return { ok: true, kind: 'json', json: { ...vfs, ...(stat && { stat }) } };
   }
 
   keptPath?: (path: string) => string | undefined;

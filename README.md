@@ -92,7 +92,7 @@ A `Terminal` has `pid`, `write(data)`, `resize(cols, rows)`, `signal(name)`, `cl
 
 ### Other tabs and workers
 
-`kernel.connect({ user, tag, sudo, spawn, readonly }?)` makes a `MessagePort` for another client of the same kernel. Hand it to a worker, or through a `SharedWorker` to another tab. `attachKernel(port)` turns it into a client:
+`kernel.connect({ user, tag, sudo, spawn, network, readonly }?)` makes a `MessagePort` for another client of the same kernel. Hand it to a worker, or through a `SharedWorker` to another tab. `attachKernel(port)` turns it into a client:
 
 ```js
 import { attachKernel } from '@ai-ecoverse/slicc-kernel';
@@ -104,17 +104,20 @@ await client.fs.writeFile('/tmp/note.txt', 'hello');
 
 All clients share one process table, so a terminal on the page can `ps` and `kill` what a worker started. A client has `spawn`, `run`, `openTerminal`, `ps`, `kill`, `fs` (with `watch`), `fetch`, `trace`, mounts and `close`. A port made with `user` is bound to that user; without it, the client is root.
 
-Three more options keep rights from a connection. They hold for every process it starts, also after it closes, and other connections of the same user keep theirs:
+Four more options keep rights from a connection. They hold for every process it starts, also after it closes, and other connections of the same user keep theirs:
 
 | option | |
 | --- | --- |
 | `sudo: false` | `sudo` is refused, whatever the policy says and without asking `approve`, and so is installing a crontab |
 | `spawn: false` | the client can't start programs (`run`, `spawn`, `openTerminal`, `sudoRun`); files still work |
+| `network: false` | programs get no network: no TCP or UDP, no Unix sockets (abstract ones included), no loopback, proxy, facades, name lookups beyond `/etc/hosts`, `fetch` or WebSocket, and no `mount`. An unnamed `socketpair` still works, as a pipe does. The client's `dial`, `fetch` and mounts are refused too, and so is installing a crontab |
 | `readonly: true` | the client can only read and watch files. `readFile` takes regular files on the root and on `tmpfs`; on any other mount it fails with `ENOTSUP`, while `stat`, `lstat` and `realpath` work there too. A link on the root into such a mount changes nothing: `readFile` still fails with `ENOTSUP`. In a directory the user can't search, all four fail with `EACCES`, which comes before `ENOTSUP` |
 
-A kernel says which of them it enforces: `kernel.supports('connect-sudo-false')`, `'connect-spawn-false'` and `'connect-readonly'`. With an option its worker doesn't enforce, `connect` fails with `ENOSYS`. A kernel from before these options has no `supports` and ignores them, so check first if you rely on one.
+A kernel says which of them it enforces: `kernel.supports('connect-sudo-false')`, `'connect-spawn-false'`, `'connect-network-false'` and `'connect-readonly'`. With an option its worker doesn't enforce, `connect` fails with `ENOSYS`. A kernel from before these options has no `supports` and ignores them, so check first if you rely on one.
 
 They aren't a boundary between a user's own programs. The connection still acts as its user, so unless it's read-only it can change that user's files, such as `~/.bashrc`, and with `sudo: false` its programs can drive the user's other running programs, such as a `screen` session. A root connection can change the `sudo` policy itself. For a real boundary, use a separate user without `sudo` rights.
+
+In a page, `network: false` also needs a declaration from the code that makes the kernel. Serve `kernel-worker.js`, `process-worker.js` and `driver-worker.js` with the `Content-Security-Policy` in `WORKER_POLICY`, or a tighter one, and pass the policy you serve for each to `createKernel({ workerPolicy: { kernel, process, driver } })`. The page then reads the process and driver scripts and hands them to the kernel worker, which requests nothing itself. Do both: with the policy but no declaration, the kernel worker can't read them. A policy that allows more than `WORKER_POLICY`, such as the page's own origin for scripts or connections, is too wide. If one is missing or too wide, `kernel.supports('connect-network-false')` is false and `connect` rejects with `NetworkPolicyError` and makes no port. The kernel checks the declaration, not what the browser applies. Node and Cloudflare don't need it, and the Node entry is for tests, not a browser sandbox. The page's own hooks, such as `requests` and `sealed`, still answer these programs: a hook that uses the network decides by its caller.
 
 ### Headless in Node, for tests
 
@@ -339,7 +342,7 @@ With the `dmi` option, `/sys/class/dmi/id` links to `/sys/devices/virtual/dmi/id
 
 - **Permissions are on by default.** Owners, modes and `sudo` are enforced the same way for every kind of program, and `sudo` grants only what the policy and, where asked, the page's `approve` hook allow.
 - **Programs reach the network only through what the page passes in:** the transport, an uplink or a DNS forwarder. Nothing else leaves the kernel, and the Node transport refuses the host's own loopback and metadata addresses unless you opt in.
-- **JS programs go through the kernel.** Before a program's module loads, the kernel withholds its worker's own storage and network APIs, so in a browser its code can't reach OPFS or the network around the kernel. Under Node it gets the same guard, but no sandbox.
+- **JS programs go through the kernel.** Before a program's module loads, the kernel withholds its worker's own storage and network APIs, so its files and network calls go through the kernel. Under Node it gets the same guard, but no sandbox.
 - **Secrets stay out of processes.** Sealed values travel as placeholders that the page fills at the edge.
 - **Your files are in OPFS** (or on the mount you chose), where the OPFS API sees them. An interrupted directory rename is finished or rolled back at the next boot.
 - **Linux semantics:** errno values, signals, `fork`, `waitpid`, renames, links and times follow Linux.

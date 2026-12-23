@@ -2030,8 +2030,9 @@ export class WasiHost {
     };
   }
 
-  private kernelStat(fd: number): NonNullable<FdRef['vfs']> {
-    return this.o.kernel.call({ op: 'fd-vfs-stat', fd }) as NonNullable<FdRef['vfs']>;
+  private kernelStat(fd: number, full = false): NonNullable<FdRef['vfs']> {
+    const req = { op: 'fd-vfs-stat' as const, fd, ...(full && { full }) };
+    return this.o.kernel.call(req) as NonNullable<FdRef['vfs']>;
   }
 
   private write(fd: number, data: Uint8Array): number {
@@ -2170,7 +2171,7 @@ export class WasiHost {
 
   private refStat(ref: FdRef): Filestat {
     const { entry: e, fd, kind } = ref;
-    const vfs = this.refVfs(ref);
+    const vfs = kind === 'file' ? (ref.vfs = this.kernelStat(fd, true)) : undefined;
     if (e.type === 'dir') return filestatOf(e.path, e.detached ?? this.o.fs.stat(e.path));
     if (e.type === 'file') return this.localFilestat(e.file);
     if (vfs?.times)
@@ -2182,6 +2183,7 @@ export class WasiHost {
         size: vfs.size,
         ...(vfs.orphan && detachedLinks(vfs)),
       });
+    if (vfs?.stat) return this.sized(vfs.path ?? '', vfs.stat, vfs.size);
     if (vfs?.path) return this.statOrphanable(vfs.path, vfs.size, vfs.orphan, vfs.orphan);
     if (kind === 'stream') {
       const { fifoStat, name, terminal, times } = this.o.kernel.call({

@@ -654,6 +654,9 @@ async function globals(ctx) {
     'webkitRequestFileSystemSync',
     'webkitResolveLocalFileSystemURL',
     'webkitResolveLocalFileSystemSyncURL',
+    'FontFace',
+    'FontFaceSet',
+    'fonts',
   ];
   const seen = names.map((n) => `${n}=${typeof globalThis[n]}`);
   seen.push(`storage=${typeof globalThis.navigator?.storage}`);

@@ -4,6 +4,7 @@ import { enableCdp } from './cdp/facade.ts';
 import { CdpHosts } from './cdp/hosts.ts';
 import { CLI_FILE, CLI_MAX, type LeaseCliImage } from './cdp/lease-cli.ts';
 import type { CdpHook } from './cdp/types.ts';
+import { refusedTransport } from './client/refusals.ts';
 import { readRegular } from './client/regular-file.ts';
 import { serveClient } from './client/serve-client.ts';
 import {
@@ -1293,6 +1294,7 @@ export class Launcher {
     (tty) => this.settling.reading(this.jobs.tcgetpgrp(tty, 0))
   );
   readonly net = new LoopbackNet();
+  private offline: Required<Pick<SpawnWasmOptions, 'net' | 'resolver'>> | undefined;
   readonly cdp: CdpHosts;
   readonly facades: FacadeHosts;
   private readonly ca: () => Promise<RealmCa>;
@@ -3585,6 +3587,36 @@ export class Launcher {
     });
   }
 
+  private offlineNet(): NonNullable<Launcher['offline']> {
+    const net = new LoopbackNet(true);
+    net.tlsClient = this.net.tlsClient;
+    const hosts = hostsReader(this.base);
+    const { routes, hostname } = this;
+    return { net, resolver: new Resolver({ routes, hostname, hosts }) };
+  }
+
+  private networkFor(
+    pid: number,
+    withheld: Withheld | undefined
+  ): Pick<SpawnWasmOptions, 'net' | 'http' | 'resolver' | 'mount' | 'umount'> {
+    if (!withheld?.network) {
+      return {
+        net: this.net,
+        http: this.httpFor(pid),
+        resolver: this.resolver,
+        mount: (call, signal) => this.processMount(pid, call, signal),
+        umount: (target, flags) => this.processUmount(pid, target, flags),
+      };
+    }
+    const refuse = async () => {
+      throw fsError('EPERM', 'this connection may not mount or unmount file systems');
+    };
+    this.offline ??= this.offlineNet();
+    const live = () => this.liveStamp(pid);
+    const http = new HttpHandles(refusedTransport('ENETUNREACH'), pid, undefined, undefined, live);
+    return { ...this.offline, http, mount: refuse, umount: refuse };
+  }
+
   private httpFor(pid: number): HttpHandles {
     const live = () => this.liveStamp(pid);
     const stamp = this.fill ? live : undefined;
@@ -3854,17 +3886,13 @@ export class Launcher {
       renameSeq: (from, to) => this.renameLog.seqOf(from, to),
       mounts: () => this.mounts.list(),
       binfmts: (viewer) => this.binfmtLines(viewer),
-      mount: (call, signal) => this.processMount(pid, call, signal),
-      umount: (target, flags) => this.processUmount(pid, target, flags),
       jobs: this.jobs,
       ptys: this.ptys,
-      net: this.net,
-      http: this.httpFor(pid),
+      ...this.networkFor(pid, withheld),
       locks: this.locks,
       fifos: this.fifos,
       sems: this.sems,
       watches: this.watchSource(pid),
-      resolver: this.resolver,
       onReap: (child) => this.reaped(child, pid),
       ...(req.fork ? { fork: req.fork } : {}),
       ...this.shownIds(req),
@@ -4209,6 +4237,7 @@ export class Launcher {
       stdin,
       report,
       withheld: withheld?.sudo === true,
+      offline: withheld?.network === true,
     };
     return this.sudoer.request(caller, call, signal);
   }
@@ -6134,9 +6163,11 @@ export class Launcher {
     const replayed = await this.sudoer.replay(replay, options.withheld?.sudo === true);
     if ('error' in replayed) throw sudoFailure(replayed.errno, replayed.error);
     const { grant, caller, target } = replayed;
+    const withheld =
+      replayed.offline || options.withheld?.network ? { network: true as const } : undefined;
     let tags = withTag(undefined, options.base);
     for (const tag of [...replayed.tags, ...added]) tags = withTag(tags, tag);
-    const tagged = { tags, tagBase: options.base === undefined ? 0 : 1 };
+    const tagged = { tags, tagBase: options.base === undefined ? 0 : 1, withheld };
     if (!this.swaps.active) this.resetCatalogs();
     const req = { file: grant.file, argv: grant.argv, env: grant.env, cwd: grant.cwd };
     const ctx = { ppid: 0, cred: grant.cred, scope: '', grant };
