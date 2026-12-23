@@ -297,7 +297,8 @@ if (kernel.supports('user-quota')) await kernel.users.setQuota('cone', 500 * 102
 ```
 
 - A write that would take the user's files past the ceiling fails with `EDQUOT` and changes nothing in the file, from any program and in every kernel tab on the root. `ENOSPC` still means the disk is full. Deleting or shortening a file gives the space back, and a user already over a new ceiling can still do that, and overwrite in place.
-- It counts the contents of the files the user owns in the kernel's root, whoever writes them, so `chown` to the user can fail with `EDQUOT` too. What the user makes as root with `sudo` belongs to root and doesn't count. Names, directories and links don't count, and neither does anything on a mount: not a folder on the computer, and not `tmpfs` or `/dev/shm`, which are memory.
+- It counts the contents of the files the user owns in the kernel's root, whoever writes them, so `chown` to the user can fail with `EDQUOT` too. What the user makes as root with `sudo` belongs to root and doesn't count. Names, directories and links don't count, and neither does anything on a mount, such as a folder on the computer.
+- `tmpfs` and `/dev/shm` don't count either, so a user with a ceiling can still fill them, and they take the page's memory.
 - Only the page can set it. It is kept outside the file system, so no program can change it, root included. It stays for later boots, until `users.remove` ends the user.
 - Users without a ceiling aren't counted, and their writes take no extra lock. For a user with one, each write that makes a file longer costs a transaction in the metadata store.
 
