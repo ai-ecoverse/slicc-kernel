@@ -41,7 +41,9 @@
 
    Left out: a tab with an older kernel. Setting a ceiling fails while one is there, and while one
    is there later every write counts first (Quotas.older). Its own writes aren't held back. Also a
-   write that fails (its bytes are measured again), and a rename's crash replay (it raises under).
+   write that fails (its bytes are measured again), and a rename's crash replay: OpfsFs.replayWithLock
+   raises under (Quotas.replayed), and when the store refuses that, each tab raises it before it next
+   reserves or answers quota() (Quotas.remark).
    A browser can cut a listing short while another tab removes a file next to it, so a scan lists a
    directory until a pass finds nothing new (OpfsFs.everyChild). Here a scan sees every file.
 
@@ -56,7 +58,7 @@
      src/fs/quota.ts Quotas.moving cd0b81e2
      src/fs/quota.ts Quotas.alone ec5d9c14
      src/fs/quota.ts Quotas.resized 57c2e7b8
-     src/fs/quota.ts Quotas.reserve f4d1c8e7
+     src/fs/quota.ts Quotas.reserve 3fc158e0
      src/fs/quota.ts Quotas.settle 6e323c41
      src/fs/quota.ts Quotas.doubt d778a01a
      src/fs/quota.ts Quotas.doubtful dcd84fe9

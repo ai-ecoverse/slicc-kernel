@@ -145,7 +145,7 @@
      src/fs/opfs.ts OpfsFs.reservedOp 89ed1144
      src/fs/opfs.ts OpfsFs.intend 0c3503c7
      src/fs/opfs.ts OpfsFs.finishRenames 15b6ed10
-     src/fs/opfs.ts OpfsFs.replayWithLock ffebc2e1
+     src/fs/opfs.ts OpfsFs.replayWithLock 5362b0b7
      src/fs/opfs.ts OpfsFs.finishRename 67f74c21
      src/fs/opfs.ts OpfsFs.replayRecord cc79b787
      src/fs/opfs.ts OpfsFs.resumeCopiedTree 809274ea

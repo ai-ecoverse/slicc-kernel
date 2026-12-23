@@ -4424,7 +4424,7 @@ export class OpfsFs implements KernelFs {
       await this.deferReplay(entry, err);
     } finally {
       this.replayedEarly = true;
-      await this.quota?.doubt('under');
+      await this.quota?.replayed();
     }
   }
 

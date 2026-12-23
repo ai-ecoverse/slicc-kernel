@@ -497,3 +497,113 @@ test(
     assert.deepEqual(await next.users.quota('cone'), { limit: base + LIMIT, used: base + LIMIT });
   }
 );
+
+async function leaver(t, channel, lock) {
+  const gone = Promise.withResolvers();
+  const locks = {
+    query: () => navigator.locks.query(),
+    request: (name, ...args) => {
+      const run = args.pop();
+      return navigator.locks.request(name, ...args, (held) =>
+        Promise.race([run(held), gone.promise])
+      );
+    },
+  };
+  const fs = new OpfsFs(memoryRoot(), new MemoryMeta(), channel, { locks });
+  fs.trackOwners();
+  await fs.peers().joined();
+  await new Promise((held) => {
+    void locks.request(lock, () => {
+      held();
+      return gone.promise;
+    });
+  });
+  const leave = () => {
+    for (const { channel: open } of [fs, fs.remote, fs.quota]) open.close();
+    gone.resolve();
+  };
+  t.after(leave);
+  return leave;
+}
+
+const raises = (was, now) =>
+  Object.entries(now?.quota?.users ?? {}).some(
+    ([uid, { under }]) => under > (was?.quota?.users[uid]?.under ?? 0)
+  );
+
+for (const [who, survivor] of [
+  ['the tab that finished them', 0],
+  ['another tab', 1],
+])
+  for (const ask of ['write', 'quota()'])
+    test(
+      `renames a tab left half done are all finished when the store refuses to mark the count, and the next ${ask} in ${who} counts again`,
+      TIMEOUT,
+      async (t) => {
+        const meta = new MemoryMeta();
+        const { first, open, channel, root: files } = await tabs(t, { meta });
+        const half = [];
+        const left = async () => (await meta.get(half)).filter(Boolean).length;
+        const finished = Promise.withResolvers();
+        const late = new Proxy(meta, {
+          get(target, key) {
+            const value = Reflect.get(target, key);
+            if (typeof value !== 'function') return value;
+            return async (...args) => {
+              if (key === 'under' && half.length > 0) await finished.promise;
+              return value.apply(target, args);
+            };
+          },
+        });
+        const kernels = [first, await open({ meta: late })];
+        const root = (script) => first.run(['bash', '-c', script], { cwd: '/' });
+        const names = ['out1', 'out2'];
+        for (const name of names) {
+          await sh(first, `mkdir ${name}`);
+          await root(`mkdir -p /srv/${name}; head -c 3000 /dev/zero > /srv/${name}/x`);
+        }
+        const home = await (await files.getDirectoryHandle('home')).getDirectoryHandle('cone');
+        for (const name of names) await home.removeEntry(name);
+        const { uid, gid } = (await first.users.list()).find(({ name }) => name === 'cone');
+        const low = await limited(first, 4000);
+        const lock = `slicc-rename:${channel}:${crypto.randomUUID()}`;
+        const leave = await leaver(t, channel, lock);
+        for (const [i, name] of names.entries()) {
+          const path = `/.slicc-renames/${name}`;
+          const move = { from: `${HOME}/${name}`, to: `/srv/${name}`, at: i + 1, lock };
+          half.push(path);
+          await meta.update(path, () => ({
+            path,
+            rename: { ...move, root: { ino: 71 + i, uid, gid } },
+          }));
+        }
+        await sleep(500);
+        assert.equal(await left(), 2, 'both renames wait for their tab');
+        let refused = 0;
+        const update = meta.update.bind(meta);
+        meta.update = async (path, change) => {
+          const [was] = await meta.get([path]);
+          if (path === QUOTA_KEY && raises(was, change(was))) {
+            refused++;
+            throw new Error('the store is unavailable');
+          }
+          return update(path, change);
+        };
+        leave();
+        for (let i = 0; i < 200 && (refused < 2 || (await left()) > 0); i++) await sleep(25);
+        assert.equal(await left(), 0, 'every rename is finished');
+        assert.equal(refused, 2);
+        finished.resolve();
+        await sleep(200);
+        const kernel = kernels[survivor];
+        if (ask === 'write') assert.equal((await sh(kernel, 'echo x > more')).status, 1);
+        meta.update = update;
+        if (ask === 'write') assert.equal((await sh(kernel, 'echo x > more')).status, 1);
+        assert.deepEqual(await kernel.users.quota('cone'), { limit: low + 4000, used: low + 6000 });
+        for (const name of names)
+          assert.equal(
+            (await root(`stat -c %U:%s /srv/${name} /srv/${name}/*`)).stdout.match(/cone/g)?.length,
+            2
+          );
+      }
+    );

@@ -137,6 +137,8 @@ export class Quotas {
   private adoption: Promise<void> = Promise.resolve();
   private enlisted = false;
   private unsettled = false;
+  private unmarked = 0;
+  private remarked = 0;
   private loose = 0;
   private idle: Array<() => void> = [];
   private running: Promise<void> = Promise.resolve();
@@ -151,7 +153,9 @@ export class Quotas {
       this.channel = new BroadcastChannel(`${peers.name}:quota`);
       (this.channel as BroadcastChannel & { unref?: () => void }).unref?.();
       this.channel.onmessage = ({ data }) => {
-        if ((data as { gen?: unknown })?.gen !== this.gen) void this.adopt().catch(() => undefined);
+        if ((data as { unmarked?: unknown })?.unmarked === true) this.unmarked++;
+        else if ((data as { gen?: unknown })?.gen !== this.gen)
+          void this.adopt().catch(() => undefined);
       };
       peers.onPeer((peer) => {
         this.strangers.add(peer);
@@ -206,6 +210,7 @@ export class Quotas {
   async usage(uid: number): Promise<QuotaUsage | undefined> {
     await this.ready;
     for (let counted = false; ; counted = true) {
+      await this.remark();
       const user = (await this.read())?.users[uid];
       if (!user) return undefined;
       const sure = sureUnder(user) && !(await this.doubtful(user));
@@ -338,6 +343,20 @@ export class Quotas {
     });
   }
 
+  async replayed(): Promise<void> {
+    await this.doubt('under').catch(() => {
+      this.unmarked++;
+      this.channel?.postMessage({ unmarked: true });
+    });
+  }
+
+  private async remark(): Promise<void> {
+    const { unmarked } = this;
+    if (unmarked === this.remarked) return;
+    await this.doubt('under');
+    this.remarked = Math.max(this.remarked, unmarked);
+  }
+
   private lock(name: string): string {
     return `slicc-quota-${name}:${this.host.root}`;
   }
@@ -441,6 +460,7 @@ export class Quotas {
       await this.enlist();
       return 'ok';
     }
+    await this.remark();
     if (!counted && (await this.older())) return 'unsure';
     let verdict: Verdict = 'free';
     let seen: UserQuota | undefined;
