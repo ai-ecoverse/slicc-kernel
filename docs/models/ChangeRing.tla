@@ -139,11 +139,11 @@
      src/fs/pages.ts Pages.landed e2226521
      src/fs/pages.ts Pages.refresh 9565164a
      src/process/wasi/wasi-files.ts FileBuffer.load 5e0f7e36
-     src/process/wasi/wasi-files.ts FileBuffer.wrote 81bdcb12
-     src/process/wasi/wasi-files.ts FileBuffer.pwrite ffb1eb05
+     src/process/wasi/wasi-files.ts FileBuffer.wrote 9893116b
+     src/process/wasi/wasi-files.ts FileBuffer.pwrite 249691ef
      src/process/wasi/wasi-files.ts FileBuffer.reread b3d3eb75
      src/process/wasi/wasi-files.ts FileBuffer.flush 0721b9f2
-     src/process/wasi/wasi-fds.ts WasiFds.freshBuffer 39eca548
+     src/process/wasi/wasi-fds.ts WasiFds.freshBuffer 648fb64b
      src/process/wasi/slicc-lock.ts lockImports 67dfdd69
      src/realm/live-vfs-fs.ts rangedFileOf 5fe7b5e6
      src/realm/sync-fs-dispatch.ts created f3d6a76b

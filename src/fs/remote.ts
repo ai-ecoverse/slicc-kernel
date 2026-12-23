@@ -180,8 +180,8 @@ export function lockManager(): LockManagerLike | undefined {
 
 export class RemoteWatch {
   private readonly channel: BroadcastChannel;
-  private readonly name: string;
-  private readonly tab = crypto.randomUUID();
+  readonly name: string;
+  readonly tab = crypto.randomUUID();
   private readonly peers = new Set<string>();
   private readonly mourned = new Set<string>();
   private readonly departed = new Set<string>();
@@ -212,6 +212,7 @@ export class RemoteWatch {
   quiet: (() => Promise<void>) | undefined;
   crowd: ((crowded: boolean) => void) | undefined;
   gone: (() => void) | undefined;
+  newPeer: ((peer: string) => void) | undefined;
   holdsChanged: (() => void) | undefined;
   renaming: ((rename: PeerRename) => Promise<void>) | undefined;
   renamed: ((lock: string) => void) | undefined;
@@ -672,8 +673,14 @@ export class RemoteWatch {
     end?.(how === 'replaced');
   }
 
+  peerTabs(): string[] {
+    return [...this.peers];
+  }
+
   private arrived(peer: string): void {
+    const known = this.peers.has(peer);
     this.peers.add(peer);
+    if (!known) this.newPeer?.(peer);
     this.recount();
     void this.mourn(peer);
     this.answered(peer);

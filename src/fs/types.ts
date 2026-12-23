@@ -1,4 +1,5 @@
 import type { Cred } from '../kernel/cred.ts';
+import type { QuotaUsage } from './quota.ts';
 
 export interface HeardChange {
   removed?: FsStat;
@@ -60,6 +61,7 @@ export interface FsStat {
   dev?: number;
   readonly?: boolean;
   maxFile?: number;
+  metered?: true;
   ranged?: boolean;
   linkable?: boolean;
   version?: string;
@@ -172,6 +174,8 @@ export interface KernelFs {
   withoutDirectoryChanges?<T>(op: () => Promise<T>): Promise<T>;
   chown?(path: string, change: OwnerChange): Promise<void>;
   trackOwners?(): void;
+  setUserQuota?(uid: number, limit: number | undefined): Promise<void>;
+  userQuota?(uid: number): Promise<QuotaUsage | undefined>;
   onPeer?(settle: () => Promise<void>): void;
   heldBy?(held: (dir: string) => readonly string[]): void;
   directoryHolds?(held: (dir: string) => string[]): void;

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { MessageChannel, type MessagePort, type Worker } from 'node:worker_threads';
 import { type AsyncProcessOptions, nodeAsyncHost } from './async/node-host.ts';
-import { kernelSupports, supported } from './capabilities.ts';
+import { kernelSupports, supported, usersSupport } from './capabilities.ts';
 import { type CdpLeaseOptions, checkedLease, leaseHook } from './cdp/lease.ts';
 import type { CdpHook } from './cdp/types.ts';
 import type { SudoRun, SudoRunOptions } from './client/attach.ts';
@@ -715,6 +715,8 @@ function nodeAccounts(
       mode: launcher.usersMode,
       add: (user) => guard(() => launcher.users.add(user)),
       remove: (name, options) => guard(() => launcher.users.remove(name, options)),
+      setQuota: (name, bytes) => guard(() => launcher.users.setQuota(name, bytes)),
+      quota: (name) => guard(() => launcher.users.quota(name)),
       list: () => guard(() => launcher.users.list()),
     },
     groups: {
@@ -914,7 +916,7 @@ export async function createNodeKernel(options: NodeKernelOptions = {}): Promise
     sudoRun: (replay, sudoOptions = {}) => nodeSudoRun(launcher, guard, replay, sudoOptions),
     sudoAudit: () => guard(async () => launcher.sudoAudit()),
     devices: nodeDevices(launcher, guard),
-    supports: (name) => !terminated && kernelSupports(name),
+    supports: (name) => !terminated && usersSupport(kernelSupports, launcher.usersMode)(name),
     async connect(connectOptions = {}) {
       if (terminated) throw new Error(TERMINATED);
       const { user } = connectOptions;

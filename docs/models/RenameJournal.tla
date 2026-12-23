@@ -49,7 +49,8 @@
                    resumeCopiedTree(): a mark with this intent's copyCommit only releases the source,
                    a source still there is copied and committed again (RRead on), and a gone source
                    retires the record. A replay that fails is deferred (deferReplay(): the retry on
-                   the record, holdReplay() reserves the source) and later nudged by a call on it
+                   the record, holdReplay() reserves the source) and later nudged by a call on it, or
+                   by a count that waits for it (halfMoved(), as a call that ends in EBUSY here)
 
    Promises:
      Agree          once nothing is in flight and the journal and reservations are empty, each name
@@ -126,8 +127,8 @@
    Code (compared with this model; `npm run models -- --stamp RenameJournal` after comparing again):
      src/fs/opfs.ts OpfsFs.privateOp d5741eaf
      src/fs/opfs.ts OpfsFs.usePrivateCopy 8736f574
-     src/fs/opfs.ts OpfsFs.moveTo 9ee9045b
-     src/fs/opfs.ts OpfsFs.privateCopy eb9d9e77
+     src/fs/opfs.ts OpfsFs.moveTo ef403899
+     src/fs/opfs.ts OpfsFs.privateCopy 3d7edd05
      src/fs/opfs.ts OpfsFs.commitPrivateFile 492ad851
      src/fs/opfs.ts OpfsFs.ownCommit 0774ed9d
      src/fs/opfs.ts OpfsFs.ownCleanup 261d07ef
@@ -135,7 +136,7 @@
      src/fs/opfs.ts OpfsFs.retireIntent 09e36c82
      src/fs/opfs.ts OpfsFs.releaseSource 91d5bae7
      src/fs/opfs.ts OpfsFs.removeReserved b4ba061e
-     src/fs/opfs.ts OpfsFs.cleanSource 75821368
+     src/fs/opfs.ts OpfsFs.cleanSource 1b1c7ba0
      src/fs/opfs.ts OpfsFs.duplicate fa37f0d9
      src/fs/opfs.ts OpfsFs.copyBytes 4a7c450e
      src/fs/opfs.ts OpfsFs.deferReplay bae127d0
@@ -145,8 +146,8 @@
      src/fs/opfs.ts OpfsFs.reservedOp 89ed1144
      src/fs/opfs.ts OpfsFs.intend 0c3503c7
      src/fs/opfs.ts OpfsFs.finishRenames 15b6ed10
-     src/fs/opfs.ts OpfsFs.replayWithLock e745637b
-     src/fs/opfs.ts OpfsFs.finishRename 67f74c21
+     src/fs/opfs.ts OpfsFs.replayWithLock 5362b0b7
+     src/fs/opfs.ts OpfsFs.finishRename 7798733c
      src/fs/opfs.ts OpfsFs.replayRecord cc79b787
      src/fs/opfs.ts OpfsFs.resumeCopiedTree 809274ea
      src/fs/opfs.ts OpfsFs.reconcile 0b75ecbd

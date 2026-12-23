@@ -1616,6 +1616,7 @@ export class WasiFds {
       (oflags & OFLAGS.TRUNC) !== 0,
       made
     );
+    buffer.metered = st.metered === true;
     buffer.moved = (missing) => this.followRenames(missing);
     buffer.bound = st;
     buffer.handle = handle;

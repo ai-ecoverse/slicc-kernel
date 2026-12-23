@@ -1,5 +1,6 @@
 import { BatchedReads, Invalidations, type ReadBatch, type ReadResult } from './meta-reads.ts';
 import { PathMap } from './path-map.ts';
+import type { QuotaRecord } from './quota.ts';
 import type { CleanupEntry } from './rename-cleanup.ts';
 
 export interface MetaEntry {
@@ -25,6 +26,7 @@ export interface MetaEntry {
   writes?: number;
   epoch?: number;
   vacated?: true;
+  quota?: QuotaRecord;
   copyStamp?: Omit<CleanupEntry, 'path'>;
   copyCommit?: { intent: string; to: string; entries: CleanupEntry[]; indexed?: true };
   rename?: {
@@ -32,6 +34,7 @@ export interface MetaEntry {
     to: string;
     at: number;
     replace?: true;
+    unmoved?: true;
     privateCopy?: true;
     migration?: {
       generation: number;
@@ -79,6 +82,7 @@ export interface MetaStore {
   recoveryRead?(paths: readonly string[]): Promise<Array<MetaEntry | undefined>>;
   update(path: string, change: MetaChange): Promise<void>;
   updateDurably?(path: string, change: MetaChange): Promise<void>;
+  quietly?(path: string, change: MetaChange): Promise<void>;
   updateMany?(changes: ReadonlyArray<MetaUpdate>): Promise<void>;
   move(
     from: string,
@@ -372,6 +376,18 @@ export class IndexedDbMeta implements MetaStore {
     await settle(transaction, () => undefined);
     this.changed({ paths: [path] });
     this.cache.set(path, next ?? null);
+  }
+
+  async quietly(path: string, change: MetaChange): Promise<void> {
+    const [transaction, store] = this.transaction('readwrite');
+    const request = store.get(path);
+    request.onsuccess = () => {
+      const next = change(request.result);
+      if (next === request.result) return;
+      if (next) store.put(next);
+      else store.delete(path);
+    };
+    await settle(transaction, () => undefined);
   }
 
   async updateMany(changes: ReadonlyArray<MetaUpdate>): Promise<void> {

@@ -92,6 +92,7 @@ export interface SyncFsStatJson {
   dev?: number;
   readonly?: boolean;
   maxFile?: number;
+  metered?: true;
   ranged?: boolean;
   linkable?: boolean;
   version?: string;
@@ -118,6 +119,7 @@ export function statJson(s: FsStat): SyncFsStatJson {
     ...(s.dev !== undefined ? { dev: s.dev } : {}),
     ...(s.readonly ? { readonly: true } : {}),
     ...(s.maxFile ? { maxFile: s.maxFile } : {}),
+    ...(s.metered ? { metered: true } : {}),
     ...(s.ranged ? { ranged: true } : {}),
     ...(s.linkable ? { linkable: true } : {}),
     ...(s.version !== undefined ? { version: s.version } : {}),
