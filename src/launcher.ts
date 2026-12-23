@@ -201,6 +201,7 @@ import { childGroup } from './kernel/spawn-setup.ts';
 import { inSys, SysTree } from './kernel/sysfs.ts';
 import { type TraceDraft, TraceHub } from './kernel/trace.ts';
 import { KernelTty } from './kernel/tty.ts';
+import { sharedUsers, type UserProgram, UserPrograms } from './kernel/user-programs.ts';
 import { keepingOpen, type VfsFileFs, type VfsNode, VfsNodes, vfsFile } from './kernel/vfs-file.ts';
 import { defaultCeiling, WasmMemories } from './kernel/wasm-memories.ts';
 import { visibleTo, type WatchSource } from './kernel/watch-ops.ts';
@@ -785,6 +786,11 @@ function processAttributes(req: StartRequest) {
   };
 }
 
+function programUids(req: StartRequest, { ruid, euid, suid }: Readonly<Cred>): number[] {
+  const session = (req.session ?? req.parent?.session)?.uid;
+  return [...new Set([ruid, euid, suid, ...(session === undefined ? [] : [session])])];
+}
+
 function linksOf(req: StartRequest): { links?: number } {
   return req.links === undefined ? {} : { links: req.links };
 }
@@ -1275,6 +1281,7 @@ export class Launcher {
   private readonly imageReleases = new Map<number, () => void>();
   private readonly granted = new Map<number, number>();
   readonly users: UserDb;
+  private readonly userPrograms: UserPrograms;
   private readonly sudoer: Sudo;
   private readonly jobs = new JobTable();
   private readonly locks: KernelLocks;
@@ -1451,8 +1458,7 @@ export class Launcher {
     ({ moduleUrl: this.moduleUrl, createDriverWorker: this.createDriverWorker } = options);
     this.media = options.media ?? memoryMedia();
     this.onMountPending = options.onMountPending;
-    this.hostfs = options;
-    this.origins = hostfsOrigins(options);
+    [this.hostfs, this.origins] = [options, hostfsOrigins(options)];
     this.fstabRetries = options.fstabRetries ?? FSTAB_RETRIES;
     this.processMounts = options.processMounts ?? true;
     this.pnpmHome = options.env?.PNPM_HOME ?? SYSTEM_PNPM_HOME;
@@ -1551,7 +1557,8 @@ export class Launcher {
         options.onDenial?.(event)
       );
     }
-    this.users = new UserDb(this.fs, this.owners);
+    this.userPrograms = this.programsByUser(options.fs.rootName ?? options.cron?.lock);
+    this.users = this.userDb();
     const { sudoClock } = options;
     this.sudoer = new Sudo({
       fs: this.fs,
@@ -1568,6 +1575,21 @@ export class Launcher {
     });
     this.cron = this.cronService(options.cron);
     this.watchCatalogs();
+  }
+
+  private programsByUser(root: string | undefined): UserPrograms {
+    return new UserPrograms(sharedUsers(root, this.locks), (uid) => this.users.wasRemoved(uid));
+  }
+
+  private userDb(): UserDb {
+    return new UserDb(this.fs, this.owners, {
+      exclusive: (run) => this.userPrograms.exclusive(run),
+      leaving: ({ name, uid }, remove) =>
+        this.userPrograms.finish(uid, name, async () => {
+          await this.cronTables().drop(name);
+          await remove();
+        }),
+    });
   }
 
   private watchCatalogs() {
@@ -3779,11 +3801,25 @@ export class Launcher {
     this.processRoots.delete(pid);
   }
 
-  private start(given: StartRequest): WasmProcessHandle {
-    return this.startImage({ ...given, ...tagsAtStart(given) });
+  private async start(given: StartRequest): Promise<WasmProcessHandle> {
+    const req = { ...given, ...tagsAtStart(given) };
+    const program: UserProgram = { uids: new Set() };
+    try {
+      const waiting = this.userPrograms.enter(program, programUids(req, req.cred));
+      if (waiting !== undefined) await waiting;
+      this.userPrograms.check(program);
+      const handle = this.startImage(req, program);
+      program.end = () => handle.signal(SIG.KILL);
+      void handle.exited.finally(() => this.userPrograms.keep(program));
+      return handle;
+    } catch (err) {
+      this.userPrograms.keep(program);
+      await req.fds.closeAll();
+      throw err;
+    }
   }
 
-  private startImage(req: StartRequest): WasmProcessHandle {
+  private startImage(req: StartRequest, user: UserProgram): WasmProcessHandle {
     this.mayStart(req);
     this.sampling();
     const pid = req.pid ?? this.reservePid();
@@ -3811,6 +3847,8 @@ export class Launcher {
       },
       settling: () => this.settling.isSettling(pid),
       durable: this.durable,
+      entering: (cred) => this.userPrograms.enter(user, programUids(req, cred)),
+      entered: (cred) => this.userPrograms.keep(user, programUids(req, cred)),
       ...(req.ignored ? { ignored: req.ignored } : {}),
       ...(anyBlocked(req.blocked) ? { blocked: req.blocked } : {}),
       ...processAttributes(req),
@@ -4203,17 +4241,22 @@ export class Launcher {
     return threads ? { threads } : {};
   }
 
+  private cronTables(): Crontabs {
+    this.crontabs ??= new Crontabs({
+      fs: this.fs,
+      owners: this.owners,
+      lookup: (user) => this.users.lookup(user),
+      serial: (work) => this.users.serial(work),
+    });
+    return this.crontabs;
+  }
+
   private crontab(
     pid: number,
     call: CrontabCall,
     withheld: Withheld | undefined
   ): Promise<CrontabResult> {
-    this.crontabs ??= new Crontabs({
-      fs: this.fs,
-      owners: this.owners,
-      lookup: (user) => this.users.lookup(user),
-    });
-    return this.crontabs.request(this.credOf(pid), call, {
+    return this.cronTables().request(this.credOf(pid), call, {
       tags: this.tagsOf(pid),
       base: this.tagBases.get(pid),
       withheld: withheld !== undefined,
@@ -5346,6 +5389,7 @@ export class Launcher {
 
   unmountAll(): void {
     this.cron.stop();
+    this.userPrograms.close();
     this.booting.abort();
     const targets = this.mounts.list().map((m) => m.target);
     for (const target of targets.sort((a, b) => b.length - a.length)) this.unmountAt(target, true);

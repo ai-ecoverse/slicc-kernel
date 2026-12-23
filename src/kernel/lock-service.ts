@@ -76,6 +76,10 @@ interface Pending {
   reject(err: unknown): void;
 }
 
+export function aliveLock(root: string, kernel: string): string {
+  return `slicc-locks-alive:${LOCKS_PROTOCOL}:${root}:${kernel}`;
+}
+
 export interface LockServiceOptions {
   root: string;
   locks: LockManagerLike & {
@@ -151,7 +155,7 @@ export class LockService implements KernelLocks {
   }
 
   private aliveOf(kernel: string): string {
-    return `slicc-locks-alive:${LOCKS_PROTOCOL}:${this.root}:${kernel}`;
+    return aliveLock(this.root, kernel);
   }
 
   private elect(): Promise<void> {

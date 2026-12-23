@@ -11,6 +11,7 @@ const CONNECT = {
 export const KERNEL_CAPABILITIES: readonly string[] = Object.freeze([
   ...Object.values(CONNECT),
   'mount-noother',
+  'users-remove',
 ]);
 
 export const PORT_CAPABILITIES: readonly string[] = Object.freeze([]);
