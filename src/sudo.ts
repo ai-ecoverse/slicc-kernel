@@ -1685,7 +1685,6 @@ export class Sudo {
     return {
       ...this.o.env(),
       ...userEnv(target, this.o.pnpmHome),
-      SHELL: target.shell,
       ...caller,
       PATH: SECURE_PATH,
       PWD: cwd,
