@@ -44,7 +44,9 @@ import { quiet, signalField } from './kernel/signals.ts';
 import { testRootChannel } from './kernel/test-hooks.ts';
 import { Launcher, type LauncherOptions, tagOption } from './launcher.ts';
 import type { HostfsGrantHook } from './mount/hostfs.ts';
-import type { MountEntry, MountSpec } from './mount/mount-fs.ts';
+import type { HostfsMountOrigin, PageMountEntry } from './mount/hostfs-origins.ts';
+import { type HostfsRecords, memoryRecords } from './mount/hostfs-records.ts';
+import type { MountSpec } from './mount/mount-fs.ts';
 import type { ProcessMountPolicy } from './mount/syscall.ts';
 import { guardedLoopback, type HostLoopback } from './node/loopback.ts';
 import { isMemoryRoot, memoryRoot } from './node/memory-root.ts';
@@ -178,10 +180,14 @@ export type { ConnectorStamp } from './kernel/socket.ts';
 export type {
   HostfsEvent,
   HostfsGrantHook,
+  HostfsGrantOptions,
   HostfsPortGrant,
+  HostfsRefusal,
   HostfsTransport,
 } from './mount/hostfs.ts';
 export { serveHostfsPort } from './mount/hostfs.ts';
+export type { HostfsMountOrigin, PageMountEntry } from './mount/hostfs-origins.ts';
+export type { HostfsOrigin } from './mount/hostfs-records.ts';
 export type { MountEntry, MountSpec } from './mount/mount-fs.ts';
 export { type ReleaseOptions, requestRelease } from './release.ts';
 export type {
@@ -214,6 +220,7 @@ export interface NodeKernelOptions {
   processMounts?: ProcessMountPolicy;
   fstabRetries?: readonly number[];
   hostfs?: HostfsGrantHook;
+  hostfsOrigins?: boolean;
   cdp?: CdpHook;
   cdpLease?: CdpLeaseOptions;
   facades?: FacadeSpecs;
@@ -260,9 +267,9 @@ export interface NodeKernel {
   readonly devices: KernelDevices;
   setRoutes(routes: RouteTable): Promise<void>;
   updateTransportTraits(): Promise<boolean>;
-  mount(spec: MountSpec): Promise<MountEntry>;
+  mount(spec: MountSpec, how?: HostfsMountOrigin): Promise<PageMountEntry>;
   umount(target: string): Promise<void>;
-  mounts(): Promise<MountEntry[]>;
+  mounts(): Promise<PageMountEntry[]>;
   terminate(): void;
 }
 
@@ -760,6 +767,14 @@ function nodeDevices(
   };
 }
 
+const hostfsRecords = new WeakMap<FileSystemDirectoryHandle, HostfsRecords>();
+
+function recordsOf(root: FileSystemDirectoryHandle): HostfsRecords {
+  const records = hostfsRecords.get(root) ?? memoryRecords();
+  hostfsRecords.set(root, records);
+  return records;
+}
+
 export async function createNodeKernel(options: NodeKernelOptions = {}): Promise<NodeKernel> {
   const lease = checkedLease(options, 'node');
   const hooks = sealedHooks(options.sealed);
@@ -797,6 +812,7 @@ export async function createNodeKernel(options: NodeKernelOptions = {}): Promise
     ...(options.processMounts !== undefined ? { processMounts: options.processMounts } : {}),
     ...(options.fstabRetries ? { fstabRetries: options.fstabRetries } : {}),
     ...(options.hostfs ? { hostfs: options.hostfs } : {}),
+    ...(options.hostfsOrigins === true ? { hostfsRecords: recordsOf(root) } : {}),
     ...(options.cdp ? { cdp: options.cdp } : {}),
     ...(lease ? { leaseTag: lease.tag, cdp: leaseHook(lease) } : {}),
     ...(options.facades ? { facades: options.facades } : {}),
@@ -889,9 +905,9 @@ export async function createNodeKernel(options: NodeKernelOptions = {}): Promise
     attest: ((path, attestOptions) =>
       guard(() => launcher.attest(path, attestOptions))) as NodeKernel['attest'],
     readFile: async (path) => launcher.fs.readFileBuffer(path),
-    mount: (spec) => guard(() => launcher.mount(spec)),
+    mount: (spec, how) => guard(() => launcher.mount(spec, how)),
     umount: (target) => guard(async () => launcher.umount(target)),
-    mounts: async () => launcher.mounts.listed(),
+    mounts: async () => launcher.pageMounts(),
     setRoutes: (routes) => guard(async () => launcher.setRoutes(routes)),
     updateTransportTraits: () => guard(async () => launcher.updateTransportTraits()),
     ...nodeAccounts(launcher, guard),

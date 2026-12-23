@@ -33,6 +33,8 @@ import {
   tagList,
   withTag,
 } from '../launcher.ts';
+import type { HostfsOrigin } from '../mount/hostfs-records.ts';
+import type { MountSpec } from '../mount/mount-fs.ts';
 import { serveTransport, type TransportServer } from '../transport.ts';
 import { type Account, credOf } from '../users.ts';
 import type { Withheld } from '../withheld.ts';
@@ -285,6 +287,21 @@ async function runAs(l: Launcher, self: Account, requested?: string | number): P
     throw fsError('EPERM', `${self.name} may not run as ${target.name}`);
   }
   return target;
+}
+
+function clientOrigin(host: ClientHost, self: Account): HostfsOrigin {
+  const tags = host.tag === undefined ? [] : [host.tag];
+  if (host.user === undefined) return { kind: 'unbound-client', tags };
+  return { kind: 'client', uid: self.uid, gid: self.gid, user: self.name, tags };
+}
+
+async function clientMount(
+  l: Launcher,
+  host: ClientHost,
+  self: Account,
+  spec: MountSpec
+): Promise<Answer> {
+  return { result: await l.mountAs(credOf(self), spec, clientOrigin(host, self)) };
 }
 
 async function runTagged(
@@ -770,7 +787,7 @@ export function serveClient(port: MessagePortLike, host: ClientHost): ServedClie
       case 'unwatch':
         return watchOp(l, req, watches, send, guard(l));
       case 'mount':
-        return { result: await l.mountAs(credOf(self as Account), req.spec) };
+        return clientMount(l, host, self as Account, req.spec);
       case 'umount':
         return { result: await l.umountAs(credOf(self as Account), req.target).then(() => true) };
       case 'mounts':
