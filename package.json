@@ -83,7 +83,7 @@
     "@ai-ecoverse/wasi-pnpm": "12.9.1-23",
     "@ai-ecoverse/wasi-ripgrep": "16.0.0-1",
     "@ai-ecoverse/wasi-rustc": "1.98.1-10",
-    "@ai-ecoverse/wasi-zig": "0.16.0-25",
+    "@ai-ecoverse/wasi-zig": "0.17.1-1",
     "@ai-ecoverse/wasix-bind": "9.20.32-1",
     "@ai-ecoverse/wasix-perl": "5.42.3-1",
     "@ai-ecoverse/wasix-python": "3.15.3-8",
