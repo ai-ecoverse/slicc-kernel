@@ -51,7 +51,7 @@ export function socketNames(deps: SocketNameDeps): SocketNames {
       }
       const remove = () => fs.rm(path, { file: true }).catch(() => undefined);
       try {
-        if (!deps.owners && owner.mode !== undefined) await fs.chmod(path, owner.mode);
+        if (!deps.owners && owner.mode !== undefined) await fs.chmod(path, owner.mode, true);
         return { ...nameOf(await fs.lstat(path)), remove };
       } catch (err) {
         await remove();

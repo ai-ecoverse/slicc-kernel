@@ -1503,8 +1503,7 @@ function moreFileImports(
       const fs = ctx.host.o.fs;
       if (fs.exists(path)) throw new EmError(EM.EXIST);
       const perm = mode & 0o7777 & ~ctx.host.umask();
-      fs.mkdir(path, fs.owners ? perm : undefined);
-      if (!fs.owners && perm !== 0o755) fs.chmod(path, perm);
+      fs.mkdir(path, perm);
     }),
     __syscall_mknodat: negated((dirfd: number, p: number, mode: number) => {
       const type = mode & S_IFMT;

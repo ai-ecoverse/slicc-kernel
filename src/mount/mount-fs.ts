@@ -9,6 +9,7 @@ import {
   type DirectoryMatch,
   directoryRef,
   type FsStat,
+  HIDDEN_BITS,
   inodeOf,
   type KernelFs,
   type LinkSource,
@@ -95,6 +96,7 @@ interface Mount extends MountEntry {
 }
 
 const S_ISGID = 0o2000;
+const OTHER_BITS = 0o007;
 const ID = /^\d{1,10}$/;
 const MASK = /^0*[0-7]{1,4}$/;
 const MAX_ID = 0xfffffffe;
@@ -126,25 +128,39 @@ function checkMasks(options: Record<string, string>): void {
   }
 }
 
-function modeOf(attr: DriverAttr, mount: Mount): number {
-  const type =
-    attr.kind === 'directory'
-      ? 0o40000
-      : attr.kind === 'symlink'
-        ? 0o120000
-        : attr.kind === 'fifo'
-          ? 0o10000
-          : 0o100000;
-  const fallback =
-    type | (attr.kind === 'directory' ? 0o755 : attr.kind === 'symlink' ? 0o777 : 0o644);
-  if (mount.caps.owners) return attr.mode ?? fallback;
+function checkNoOther({ noother }: Record<string, string>): void {
+  if (noother !== undefined && noother !== '' && noother !== '1')
+    throw errnoError('EINVAL', `noother=${noother}`);
+}
+
+const hidesOther = (mount: Mount): boolean => mount.options.noother !== undefined;
+
+function modesOf(attr: DriverAttr, mount: Mount): Pick<FsStat, 'mode' | typeof HIDDEN_BITS> {
+  const mode = maskedMode(attr, mount);
+  if (!hidesOther(mount)) return { mode };
+  return { mode: mode & ~OTHER_BITS, [HIDDEN_BITS]: mode & OTHER_BITS };
+}
+
+function typeOf({ kind }: DriverAttr): number {
+  if (kind === 'directory') return 0o40000;
+  if (kind === 'symlink') return 0o120000;
+  return kind === 'fifo' ? 0o10000 : 0o100000;
+}
+
+function driverMode(attr: DriverAttr): number {
+  const { kind, mode } = attr;
+  return mode ?? typeOf(attr) | (kind === 'directory' ? 0o755 : kind === 'symlink' ? 0o777 : 0o644);
+}
+
+function maskedMode(attr: DriverAttr, mount: Mount): number {
+  if (mount.caps.owners) return driverMode(attr);
   const umask = maskOption(mount.options.umask);
   const fmask = maskOption(mount.options.fmask) ?? umask;
   const dmask = maskOption(mount.options.dmask) ?? umask;
   const mask = attr.kind === 'directory' ? dmask : fmask;
-  if (mask === undefined) return attr.mode ?? fallback;
+  if (mask === undefined) return driverMode(attr);
   const base = attr.kind === 'directory' || attr.kind === 'symlink' ? 0o777 : 0o666;
-  return type | (base & ~mask);
+  return typeOf(attr) | (base & ~mask);
 }
 
 const MAX_LINKS = 40;
@@ -588,7 +604,7 @@ function statOf(attr: DriverAttr, path: string, mount: Mount): FsStat {
     isSymbolicLink: attr.kind === 'symlink',
     ...(attr.kind === 'fifo' ? { isFifo: true } : {}),
     size: attr.size,
-    mode: modeOf(attr, mount),
+    ...modesOf(attr, mount),
     mtime,
     atime: attr.atime === undefined ? mtime : new Date(attr.atime),
     ctime: mtime,
@@ -846,6 +862,7 @@ export class MountTable {
     const options = { ...spec.options };
     if (this.deps.owners) checkIds(options);
     checkMasks(options);
+    checkNoOther(options);
     const maxFile = options.maxfile !== undefined ? parseSize(options.maxfile) : undefined;
     const opened = await this.deps.open(spec.type, { ...spec, target, options });
     let mounted: Mount | undefined;
@@ -2313,20 +2330,31 @@ class MountFs implements KernelFs {
     await this.setPermissions(
       { mount, rel },
       real,
-      Object.fromEntries(attrs.filter(([, value]) => value !== undefined))
+      Object.fromEntries(attrs.filter(([, value]) => value !== undefined)),
+      fresh !== false
     );
   }
 
-  private async setPermissions({ mount, rel }: Located, real: string, change: DriverOwner) {
+  private async setPermissions(
+    { mount, rel }: Located,
+    real: string,
+    change: DriverOwner,
+    exact: boolean
+  ) {
     this.table.forget(mount, real);
     try {
+      if (change.mode !== undefined && !exact && hidesOther(mount)) {
+        const attr = (await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr;
+        const mode = (change.mode & ~OTHER_BITS) | (driverMode(attr) & OTHER_BITS);
+        change = { ...change, mode };
+      }
       await mount.conn.call({ op: 'setattr', path: rel, ...change });
     } finally {
       this.table.forget(mount, real);
     }
   }
 
-  async chmod(path: string, mode: number, redirects = 0): Promise<void> {
+  async chmod(path: string, mode: number, exact = false, redirects = 0): Promise<void> {
     const real = await this.follow(path);
     const found = this.at(real);
     if (!found) {
@@ -2334,12 +2362,12 @@ class MountFs implements KernelFs {
         [real],
         redirects,
         () => this.base.chmod(real, mode),
-        ([to], n) => this.chmod(to as string, mode, n)
+        ([to], n) => this.chmod(to as string, mode, exact, n)
       );
     }
     this.writable(found.mount, real);
     if (!found.mount.caps.chmod) return;
-    await this.setPermissions(found, real, { mode });
+    await this.setPermissions(found, real, { mode }, exact);
   }
 
   async utimes(path: string, atime: Date, mtime: Date, redirects = 0): Promise<void> {

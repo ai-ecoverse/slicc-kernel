@@ -40,6 +40,7 @@ import {
   ReplacedLookup,
   retryOpenLookup,
   type SyncFsBridgeStat,
+  type SyncFsCreated,
   type SyncFsFileIo,
   type SyncFsPosixBridge,
   type SyncFsUsage,
@@ -95,6 +96,8 @@ interface LiveNodeState {
   handle?: number;
   handles?: Map<number, number>;
   created?: boolean;
+  making?: object | undefined;
+  hidden?: number | undefined;
 }
 
 export interface LiveFsNode {
@@ -1128,8 +1131,10 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       if (attr.mode !== undefined && attr.mode !== null) {
         if (Fs.isLink(node.mode)) throw new Fs.ErrnoError(wasiErrno('EOPNOTSUPP'));
         const perm = attr.mode & PERM_MASK;
-        if (perm !== (node.mode & PERM_MASK)) {
-          metadataCall(() => bridgeOf(node).chmod(path, perm));
+        const { making, hidden = 0 } = node.live;
+        const made = making !== undefined && making === opening.get(Fs);
+        if (perm !== ((made ? node.mode | hidden : node.mode) & PERM_MASK)) {
+          metadataCall(() => bridgeOf(node).chmod(path, perm, made));
           node.mode = (node.mode & ~PERM_MASK) | perm;
         }
       }
@@ -1165,14 +1170,15 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       const path = childPath(parent, name);
       const bridge = bridgeOf(parent);
       const perm = mode & PERM_MASK;
+      let made: SyncFsCreated | undefined;
       if (Fs.isDir(mode)) {
         call(() => bridge.mkdir(path, perm));
       } else if (Fs.isFile(mode)) {
         const exclusive = opening.get(h.Fs)?.exclusive;
-        call(() =>
+        made = call(() =>
           bridge.create
-            ? bridge.create(path, perm, exclusive !== undefined, exclusive)
-            : bridge.writeFile(path, new Uint8Array(0))
+            ? bridge.create(path, perm, exclusive !== undefined, exclusive) || undefined
+            : void bridge.writeFile(path, new Uint8Array(0))
         );
       } else if ((mode & S_IFMT) === S_IFIFO && bridge.mkfifo) {
         call(() => bridge.mkfifo?.(path, mode & PERM_MASK));
@@ -1191,6 +1197,8 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
 
       node.live.stat = undefined;
       if (Fs.isFile(mode)) node.live.created = true;
+      if (made?.hidden !== undefined)
+        Object.assign(node.live, { making: opening.get(Fs), hidden: made.hidden });
       return node;
     },
     rename(oldNode, newDir, newName) {

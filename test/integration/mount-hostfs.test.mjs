@@ -9,6 +9,7 @@ import { booted } from './kernel.mjs';
 import { hostFolder } from './mount-host.mjs';
 
 const chrome = await launch();
+
 after(() => chrome.close());
 
 test('hostfs against the mock proxy: programs and git work on a host folder, a file over 100 MB has no cap, host edits show up, and the mount survives the proxy restarting', (t) =>

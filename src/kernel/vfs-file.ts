@@ -64,7 +64,7 @@ export interface VfsFileFs extends Partial<Pick<KernelFs, 'pread' | 'pwrite' | '
   lstat?(path: string): Promise<unknown>;
   realpath?(path: string, follow: boolean): Promise<string>;
   chown?(path: string, change: OwnerChange): Promise<void>;
-  chmod?(path: string, mode: number): Promise<void>;
+  chmod?(path: string, mode: number, exact?: boolean): Promise<void>;
   links?(path: string): boolean;
   exclusive?<T>(path: string, run: () => Promise<T>): Promise<T>;
 }

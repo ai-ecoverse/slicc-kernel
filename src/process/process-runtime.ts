@@ -291,8 +291,9 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
       const req = { op: 'fd-resize' as const, fd, size, posix: true as const };
       call(grow ? { ...req, grow } : req, `fd-resize ${fd}`);
     },
-    fdChmod(fd, mode, viaAlias) {
-      call({ op: 'fd-chmod', fd, mode, ...(viaAlias && { viaAlias }) }, `fd-chmod ${fd}`);
+    fdChmod(fd, mode, viaAlias, made) {
+      const how = { ...(viaAlias && { viaAlias: true as const }), ...(made && { made }) };
+      call({ op: 'fd-chmod', fd, mode, ...how }, `fd-chmod ${fd}`);
     },
     fdChown(fd, uid, gid) {
       const ids = { ...(uid !== undefined ? { uid } : {}), ...(gid !== undefined ? { gid } : {}) };

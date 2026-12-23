@@ -321,6 +321,7 @@ export class WasiHost {
   readonly fds: WasiFds;
   private readonly creds: CredCache;
   private readonly umasks: UmaskCache;
+  private making: { at: number; of: number | string } | undefined;
   private readonly started = performance.now();
   private cache: Record<string, WasiFunction> | undefined;
 
@@ -977,22 +978,29 @@ export class WasiHost {
       const dir = slashed(raw) || dotted(raw) ? dirOf(raw) : undefined;
       const there = (flags & COPY_EXCL) !== 0 && dotted(raw);
       if (dir !== undefined) this.createsIn(this.looked(place(dstDirfd, dir), dir), there);
-      const bits = flags & COPY_MODE ? (this.o.fs.stat(from).mode ?? 0) : mode;
-      this.copyFile(from, to, bits, (flags & COPY_EXCL) !== 0);
+      const keeps = (flags & COPY_MODE) !== 0;
+      const bits = keeps ? (this.o.fs.stat(from).mode ?? 0) : mode;
+      this.copyFile(from, to, bits, (flags & COPY_EXCL) !== 0, keeps);
       return E.SUCCESS;
     };
   }
 
-  copyFile(from: string, to: string, mode: number, exclusive: boolean): void {
+  copyFile(from: string, to: string, mode: number, exclusive: boolean, keepsMode = false): void {
     const { copy } = this.o.fs;
     if (!copy) throw new WasiError('ENOSYS');
     this.fds.flushPath(from);
-    copy.call(this.o.fs, from, to, mode & 0o7777 & ~this.umasks.get(), exclusive);
+    copy.call(this.o.fs, from, to, mode & 0o7777 & ~this.umasks.get(), exclusive, keepsMode);
   }
 
-  private created(path: string, mode: number): void {
+  private created(path: string, mode: number, of: number | string): void {
     const umask = this.umasks.get();
-    if (umask !== DEFAULT_UMASK) this.o.fs.chmod(path, mode & ~umask);
+    if (umask !== DEFAULT_UMASK) this.o.fs.chmod(path, mode & ~umask, true);
+    this.making = { at: imported, of };
+  }
+
+  private makes(of: number | string, mode: number): boolean {
+    const { making } = this;
+    return making?.of === of && making.at + 1 === imported && !(mode & this.umasks.get());
   }
 
   sliccTtyImports(): Record<string, WasiFunction> {
@@ -1151,7 +1159,8 @@ export class WasiHost {
             return void this.fdChmod(ref, mode, true);
         }
         const bits = mode & 0o7777;
-        this.devChange(path, true, { mode: bits }, () => this.o.fs.chmod(path, bits));
+        const made = this.makes(`${dirfd}:${this.readPath(dirfd, p, l)}`, bits);
+        this.devChange(path, true, { mode: bits }, () => this.o.fs.chmod(path, bits, made));
       },
       path_mkfifo: (dirfd: number, p: number, l: number, mode: number) => {
         const { mkfifo } = this.o.fs;
@@ -1237,15 +1246,16 @@ export class WasiHost {
   }
 
   private fdChmod(ref: FdRef, mode: number, viaAlias?: true): void {
+    const made = this.makes(ref.fd, mode & 0o7777);
     if (ref.entry.type === 'file') {
       this.fds.promote(ref.fd, true);
       ref = this.ref(ref.fd);
     }
     if (this.kernelMetaFd(ref) || this.kernelDirectory(ref)) {
       if (!this.o.kernel.sys.fdChmod) throw new WasiError('ENOSYS');
-      return void this.o.kernel.sys.fdChmod(ref.fd, mode & 0o7777, viaAlias);
+      return void this.o.kernel.sys.fdChmod(ref.fd, mode & 0o7777, viaAlias, made);
     }
-    this.o.fs.chmod(this.refPath(ref), mode & 0o7777);
+    this.o.fs.chmod(this.refPath(ref), mode & 0o7777, made);
   }
 
   private kernelDirectory(ref: FdRef): boolean {
@@ -1735,10 +1745,9 @@ export class WasiHost {
           if (alias && !alias.stdio) this.openFd(alias.fd);
           const path = alias && !alias.stdio ? `/dev/fd/${alias.fd}` : asked;
           if (deviceOf(path)) this.interrupted?.();
-          mem
-            .view()
-            .setUint32(out, fds.open(path, oflags, rights, fdflags, undefined, !follow), true);
-          if (fds.created) this.created(path, 0o666);
+          const fd = fds.open(path, oflags, rights, fdflags, undefined, !follow);
+          mem.view().setUint32(out, fd, true);
+          if (fds.created) this.created(path, 0o666, fd);
         };
         try {
           open(this.lookup(dirfd, raw, undefined, followsOpen(follow, oflags)));
@@ -1776,7 +1785,7 @@ export class WasiHost {
         this.entryAlias(path, raw, 'EEXIST');
         if (o.fs.exists(path)) throw new WasiError('EEXIST');
         o.fs.mkdir(path);
-        this.created(path, 0o777);
+        this.created(path, 0o777, `${dirfd}:${this.readPath(dirfd, p, l)}`);
       },
       path_remove_directory: (dirfd: number, p: number, l: number) => {
         const [path, , raw] = named(dirfd, p, l, 'EINVAL', 'ENOTEMPTY');
@@ -2585,10 +2594,13 @@ function direntRecord(next: number, ino: bigint, name: string, filetype: number)
   return record;
 }
 
+let imported = 0;
+
 export function wrap(table: Record<string, WasiFunction>): Record<string, WasiFunction> {
   const out: Record<string, WasiFunction> = {};
   for (const [name, fn] of Object.entries(table)) {
     out[name] = (...args: never[]) => {
+      imported++;
       try {
         return fn(...args) ?? E.SUCCESS;
       } catch (e) {

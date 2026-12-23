@@ -19,7 +19,7 @@ import { PIECE_BYTES } from './cloudflare/rpc-pack.ts';
 import { sqliteMeta } from './cloudflare/sqlite-meta.ts';
 import { sqliteRoot } from './cloudflare/sqlite-root.ts';
 import { OpfsFs } from './fs/opfs.ts';
-import { DEFAULT_USERS, fsError, modeOption } from './fs/types.ts';
+import { DEFAULT_USERS, emptyWithMode, fsError, modeOption } from './fs/types.ts';
 import type { ConnectOptions } from './index.ts';
 import { dmiOption } from './kernel/dmi.ts';
 import { type EmbedderHook, kindsOf } from './kernel/embedder.ts';
@@ -360,10 +360,7 @@ export async function createCloudflareKernel(
       const mode = writeOptions.mode === undefined ? undefined : modeOption(writeOptions.mode);
       const parent = path.slice(0, path.lastIndexOf('/')) || '/';
       await launcher.fs.mkdir(parent, { recursive: true });
-      if (mode !== undefined) {
-        await launcher.fs.writeFile(path, '');
-        await launcher.fs.chmod(path, mode);
-      }
+      if (mode !== undefined) await emptyWithMode(launcher.fs, path, mode);
       await launcher.fs.writeFile(path, data).finally(flush);
     },
     chmod: async (path, mode) => launcher.fs.chmod(path, modeOption(mode)).finally(flush),

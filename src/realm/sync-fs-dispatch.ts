@@ -35,6 +35,7 @@ import {
   type FsStat,
   fileRef,
   type HeldEntry,
+  HIDDEN_BITS,
   type KernelFs,
   type LinkSource,
   lutimesOf,
@@ -72,6 +73,7 @@ export function toErrno(err: unknown): SyncFsResult {
 }
 
 export interface SyncFsStatJson {
+  [HIDDEN_BITS]?: number;
   gen?: number;
   pendingIdentity?: true;
   isDirectory: boolean;
@@ -121,6 +123,7 @@ export function statJson(s: FsStat): SyncFsStatJson {
     ...(s.version !== undefined ? { version: s.version } : {}),
     ...(s.uid !== undefined ? { uid: s.uid } : {}),
     ...(s.gid !== undefined ? { gid: s.gid } : {}),
+    ...(s[HIDDEN_BITS] !== undefined && { [HIDDEN_BITS]: s[HIDDEN_BITS] }),
   };
 }
 
@@ -231,7 +234,7 @@ async function missingParents(
     if (!(await fs.exists(p))) dirs.push(p);
   }
   return async () => {
-    for (const p of dirs) await fs.chmod(p, mode);
+    for (const p of dirs) await fs.chmod(p, mode, true);
   };
 }
 
@@ -277,8 +280,17 @@ async function runMkdir(
     ? mkdirExclusive(entry, path, req.mode)
     : fs.mkdir(path, mkdirOptions(entry, req.mode)));
   await fixParents?.();
-  if (fresh) await fs.chmod(path, plain);
+  if (fresh) await fs.chmod(path, plain, true);
+  if (req.mode === undefined) await remember(entry, path);
   return done;
+}
+
+async function remember({ fs, made }: SyncFsTokenEntry, path: string): Promise<void> {
+  const st = made && (await fs.stat(path));
+  if (st?.[HIDDEN_BITS] === undefined) return;
+  const publish = st[publishForOpen];
+  await publish?.();
+  made?.add(publish ? await fs.stat(path) : st);
 }
 
 async function shownAs(entry: SyncFsTokenEntry, path: string, st: FsStat): Promise<FsStat> {
@@ -404,7 +416,8 @@ async function run(
       return json(await fs.readlink(path));
     case 'chmod': {
       const g = guardOf(entry);
-      await fs.chmod(path, g ? await chmodMode(g, path, req.mode ?? 0) : (req.mode ?? 0));
+      const mode = g ? await chmodMode(g, path, req.mode ?? 0) : (req.mode ?? 0);
+      await fs.chmod(path, mode, req.made === true && entry.made?.has(await fs.stat(path)));
       return done;
     }
     case 'utimes':
@@ -940,11 +953,13 @@ async function copyOp(
 ): Promise<SyncFsResult> {
   const { fs, cwd } = entry;
   const to = fs.resolvePath(cwd, req.arg2 ?? '');
-  const mode = (req.mode ?? 0o666) & 0o7777 & ~(entry.umask?.() ?? 0o022);
+  const hidden = req.keepsMode ? ((await fs.stat(path))[HIDDEN_BITS] ?? 0) : 0;
+  const mode = ((req.mode ?? 0o666) | hidden) & 0o7777 & ~(entry.umask?.() ?? 0o022);
   const owner = ownerFor(entry, mode);
+  const made = !owner && (req.exclusive === true || !(await fs.exists(to)));
   const options = { exclusive: req.exclusive === true, ...(owner ? { owner } : {}) };
   await (fs.copyFile ? fs.copyFile(path, to, options) : copyByBytes(fs, path, to, options));
-  if (!owner) await fs.chmod(to, mode);
+  if (!owner) await fs.chmod(to, mode, made);
   entry.fresh?.(to);
   return done;
 }
@@ -1475,7 +1490,13 @@ async function created(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<Syn
   const seen = entry.changes?.now();
   const looked = await dispatchOne(entry, { ...req, op: 'stat' });
   if (!looked.ok || looked.kind !== 'json') return json(null);
-  return seen === undefined ? looked : json({ ...(looked.json as object), seen });
+  const hidden = (looked.json as SyncFsStatJson)[HIDDEN_BITS];
+  if (hidden !== undefined) await remember(entry, entry.fs.resolvePath(entry.cwd, req.path));
+  return json({
+    ...(looked.json as object),
+    ...(seen !== undefined && { seen }),
+    ...(hidden !== undefined && { hidden }),
+  });
 }
 
 const DENIED: ReadonlySet<string> = new Set(['EACCES', 'EPERM']);

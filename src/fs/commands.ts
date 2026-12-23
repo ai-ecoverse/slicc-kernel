@@ -311,7 +311,7 @@ export function withCommandDirs(
     ...(fs.copyFile ? { copyFile: fs.copyFile.bind(fs) } : {}),
     ...(fs.append ? { append: fs.append.bind(fs) } : {}),
     ...(fs.hasOwner ? { hasOwner: fs.hasOwner.bind(fs) } : {}),
-    chmod: (path, mode) => fs.chmod(path, mode),
+    chmod: (path, mode, exact) => fs.chmod(path, mode, exact),
     ...directoryModes(fs),
     utimes: (path, atime, mtime) => fs.utimes(path, atime, mtime),
     lutimes: (path, atime, mtime) => lutimesOf(fs, path, atime, mtime),
