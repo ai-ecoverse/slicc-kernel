@@ -102,7 +102,7 @@
     "@ai-ecoverse/wasm-tls-engine": "4.3.0-4",
     "@ai-ecoverse/wasm-util-linux": "2.42.4-8",
     "@biomejs/biome": "2.6.11",
-    "@cloudflare/computer": "0.11.5",
+    "@cloudflare/computer": "0.11.6",
     "@types/node": "26.6.12",
     "acorn": "8.19.2",
     "esbuild": "0.28.2",
