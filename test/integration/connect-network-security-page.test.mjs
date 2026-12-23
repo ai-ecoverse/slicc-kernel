@@ -211,9 +211,18 @@ test('on the page, with each worker script served as declared, network: false ke
   for (const refused of [got.fetch, got.dial]) assert.equal(refused[1], 'EPERM');
 });
 
-test('under the declared policy, neither a program nor a file system driver loads a module from an origin, and the kernel worker requests nothing', async (t) => {
-  const other = await origin();
-  for (const policy of [undefined, WORKER_POLICY]) {
+for (const [name, policy] of [
+  [
+    'under the declared policy, neither a program nor a file system driver loads a module from an origin, and the kernel worker requests nothing',
+    WORKER_POLICY,
+  ],
+  [
+    'without a policy, the same module loads are answered, and the kernel worker reads its two scripts',
+    undefined,
+  ],
+]) {
+  test(name, async (t) => {
+    const other = await origin();
     const at = await origin(policy);
     const page = await opened(t, at);
     const source = loads({ same: at.url, other: other.url });
@@ -258,6 +267,5 @@ test('under the declared policy, neither a program nor a file system driver load
       at.byKernelWorker(),
       policy ? [] : ['/dist/process-worker.js', '/dist/driver-worker.js']
     );
-    other.asked.length = 0;
-  }
-});
+  });
+}
