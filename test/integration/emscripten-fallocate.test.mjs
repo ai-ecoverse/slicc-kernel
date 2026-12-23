@@ -80,6 +80,8 @@ const WAT = `(module
 
 const ERRORS = [
   ['fallocfd 7 0 3 7<f', 'Bad file descriptor'],
+  ['fallocfd 7 0 1 7<f', 'Bad file descriptor'],
+  ['printf x | fallocfd 0 0 3', 'Bad file descriptor'],
   ['fallocfd 99 0 3', 'Bad file descriptor'],
   ['fallocfd 7 0 3 7<.', 'Bad file descriptor'],
   ['fallocfd 7 -1 3 7<>f', 'Invalid argument'],
@@ -137,22 +139,6 @@ for (const [where, options] of MODES) {
   );
 
   test(
-    `posix_fallocate in an Emscripten program ${where} answers Linux's errors and changes nothing: EBADF, EINVAL, EFBIG, ENODEV and ESPIPE (#2780)`,
-    how,
-    async (t) => {
-      const kernel = await booted(t, options, 'wasm-bash', 'wasm-coreutils');
-      const script = [
-        'printf ab > f',
-        ...ERRORS.map(([line]) => `${line}; stat -c %s f; cat f; echo`),
-      ].join('\n');
-      const r = await kernel.run(['bash', '-c', script], { cwd: '/tmp' });
-      assert.equal(r.stderr, '');
-      const want = ERRORS.flatMap(([, error]) => [error, '2', 'ab']);
-      assert.deepEqual(r.stdout.trimEnd().split('\n'), want);
-    }
-  );
-
-  test(
     `posix_fallocate in an Emscripten program ${where} keeps what another process wrote past the new end while the call was on its way (#2780)`,
     how,
     async (t) => {
@@ -177,3 +163,19 @@ for (const [where, options] of MODES) {
     }
   );
 }
+
+for (const [where, options] of [['in its glue', { emscripten: 'glue' }], ...MODES])
+  test(`posix_fallocate in an Emscripten program ${where} answers Linux's errors and changes nothing: EBADF, EINVAL, EFBIG, ENODEV and ESPIPE (#2780, #2781)`, {
+    timeout: 120_000,
+    skip: options.blocking && !JSPI ? 'this Node has no WebAssembly.Suspending (JSPI)' : false,
+  }, async (t) => {
+    const kernel = await booted(t, options, 'wasm-bash', 'wasm-coreutils');
+    const script = [
+      'printf ab > f',
+      ...ERRORS.map(([line]) => `${line}; stat -c %s f; cat f; echo`),
+    ].join('\n');
+    const r = await kernel.run(['bash', '-c', script], { cwd: '/tmp' });
+    assert.equal(r.stderr, '');
+    const want = ERRORS.flatMap(([, error]) => [error, '2', 'ab']);
+    assert.deepEqual(r.stdout.trimEnd().split('\n'), want);
+  });

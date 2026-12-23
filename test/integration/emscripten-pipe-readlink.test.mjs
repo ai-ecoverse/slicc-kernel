@@ -120,7 +120,7 @@ for (const [name, options] of MODES) {
     assert.equal(own, link);
   });
 
-  test(`stdin fed from bytes, captured output and descriptors that are no pipe keep their names in ${name} mode`, {
+  test(`stdin fed from bytes and descriptors that are no pipe keep their names, and captured output is named as the pipe it is, one for both after 2>&1, in ${name} mode`, {
     skip,
     timeout: 120000,
   }, async (t) => {
@@ -135,10 +135,15 @@ wait
 exec 5<&0
 readlink -v /proc/self/fd/0 /proc/self/fd/1 /proc/self/fd/2 /dev/fd/0 /dev/stdin /proc/self/fd/5 2>&1
 stat -L -c '%F %d' - /proc/self/fd/1 /proc/self/fd/2
+stat -L -c 'pipe:[%i]' /proc/self/fd/1 /proc/self/fd/2 2>&1
 cat`,
       { stdin: 'bytes in\n' }
     );
-    assert.deepEqual(run.stdout.trimEnd().split('\n'), [
+    const lines = run.stdout.trimEnd().split('\n');
+    const [out, err] = lines.splice(-3, 2);
+    assert.match(out, /^pipe:\[\d+\]$/);
+    assert.equal(err, out);
+    assert.deepEqual(lines, [
       '/home/cone/f',
       '/dev/null',
       '/dev/null',
@@ -147,14 +152,14 @@ cat`,
       '/home/cone/ff',
       'fifo 1',
       'pipe:[0]',
-      'pipe:[1]',
-      'pipe:[2]',
+      out,
+      out,
       'pipe:[0]',
       '/proc/self/fd/0',
       'pipe:[5]',
       'fifo 1',
-      'fifo 1',
-      'fifo 1',
+      'fifo 14',
+      'fifo 14',
       'bytes in',
     ]);
   });

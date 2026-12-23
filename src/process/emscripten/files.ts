@@ -1158,10 +1158,37 @@ function truncatePath(ctx: EmContext, raw: string, size: number): void {
     if (!procFdDir(ctx, path) && path !== DEV_FD) ctx.host.looked(path, raw);
     throw new EmError(EM.ISDIR);
   }
+  const alias = fdAlias(ctx, path);
+  if (alias !== undefined) {
+    truncateAlias(ctx, alias, size);
+    return;
+  }
+  try {
+    truncateNamed(ctx, path, size);
+  } catch (err) {
+    const real = missing(err) ? openTarget(ctx, path) : undefined;
+    const held = real === undefined ? undefined : fdAlias(ctx, real);
+    if (held === undefined) throw err;
+    truncateAlias(ctx, held, size);
+  }
+}
+
+function truncateNamed(ctx: EmContext, path: string, size: number): void {
   const st = bridgeStat(ctx, path, true, false);
   if (st.isDirectory) throw new EmError(EM.ISDIR);
   if (!st.isFile) throw new EmError(EM.INVAL);
   ctx.host.fds.resizePath(path, st, size);
+}
+
+function truncateAlias(ctx: EmContext, alias: number, size: number): void {
+  const { fds } = ctx.host;
+  if (fds.get(alias).type === 'dir') throw new EmError(EM.ISDIR);
+  fds.promote(alias);
+  const e = fds.get(alias);
+  if (e.type !== 'kernel' || fds.kind(alias, e) !== 'file') throw new EmError(EM.INVAL);
+  if (!Number.isSafeInteger(size)) throw new EmError(EM.FBIG);
+  ctx.call({ op: 'fd-truncate', fd: alias, size });
+  ctx.host.o.fs.touched?.(e.path, e.ino);
 }
 
 function syncFd(ctx: EmContext, fd: number): void {
