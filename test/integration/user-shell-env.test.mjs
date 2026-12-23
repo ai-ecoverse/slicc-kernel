@@ -61,3 +61,31 @@ for (const [how, shell] of [
     assert.equal(await shell(client, { env }), '/bin/dash');
   });
 }
+
+test('sudo and sudoRun: SHELL is the shell of the target user, and /bin/sh when that field is empty', async (t) => {
+  const asked = [];
+  const kernel = await boot(t, {
+    approve: (request) => {
+      asked.push(request);
+      return 'once';
+    },
+  });
+  const rules = 'cone (dot) Cmnd *\ncone (root) Cmnd *\n';
+  await kernel.writeFile('/etc/sudoers.d/cone', rules, { mode: 0o440 });
+  const seen = {};
+  for (const target of ['dot', 'root']) {
+    const argv = ['sudo', '-u', target, ...ARGV];
+    const direct = await kernel.run(argv, { cwd: '/', user: 'cone' });
+    assert.equal(direct.status, 0, direct.stderr);
+    const stdout = `/home/cone/${target}.out`;
+    const replayed = await kernel.sudoRun(asked.at(-1), { stdout });
+    const ended = await replayed.ended;
+    const output = new TextDecoder().decode(await kernel.readFile(stdout));
+    seen[target] = [direct.stdout, ended.status, output];
+  }
+  assert.equal(asked.length, 2);
+  assert.deepEqual(seen, {
+    dot: ['/bin/sh\n', 0, '/bin/sh\n'],
+    root: ['/bin/bash\n', 0, '/bin/bash\n'],
+  });
+});
