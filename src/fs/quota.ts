@@ -5,6 +5,7 @@ export const QUOTA_KEY = 'quota:';
 export const COUNT_WAIT_MS = 15_000;
 export const ADOPT_WAIT_MS = 5000;
 const LOOK_MS = 20;
+const HALF_MS = 50;
 const RETRY_MS = 4;
 const MEET_MS = 100;
 const MET_MS = 1000;
@@ -62,6 +63,7 @@ export interface QuotaHost {
   replayed: boolean;
   owner(path: string): Promise<FileOwner>;
   scan(uids: ReadonlySet<number>): Promise<Map<number, number>>;
+  halfMoved(uids: ReadonlySet<number>): Promise<ReadonlySet<number>>;
   forget(): void;
 }
 
@@ -141,8 +143,8 @@ export class Quotas {
   private remarked = 0;
   private loose = 0;
   private idle: Array<() => void> = [];
-  private running: Promise<void> = Promise.resolve();
-  private next: Promise<void> | undefined;
+  private running: Promise<unknown> = Promise.resolve();
+  private next: Promise<ReadonlySet<number>> | undefined;
 
   constructor(host: QuotaHost) {
     this.host = host;
@@ -195,7 +197,7 @@ export class Quotas {
     });
     if (limit === undefined) return before === undefined ? undefined : this.told();
     try {
-      await this.count(true);
+      await this.countFor(uid, true);
     } catch (err) {
       await this.tx((record) => {
         const { [uid]: user, ...users } = record.users;
@@ -216,7 +218,7 @@ export class Quotas {
       const sure = sureUnder(user) && !(await this.doubtful(user));
       if (sure && (counted || !(await this.older())))
         return { limit: user.limit, used: user.used as number };
-      await this.count();
+      await this.countFor(uid);
     }
   }
 
@@ -233,7 +235,7 @@ export class Quotas {
       });
       if (out === COUNT) {
         counts++;
-        await this.count();
+        await this.countFor(owner.uid);
       } else if (out !== AGAIN) return out as T;
     }
   }
@@ -301,7 +303,7 @@ export class Quotas {
       if (out === undefined) return;
       if (out !== COUNT) continue;
       counts++;
-      await this.count();
+      await this.countFor(to);
     }
   }
 
@@ -613,7 +615,17 @@ export class Quotas {
     this.channel?.postMessage({ gen: this.gen });
   }
 
-  private count(strict = false): Promise<void> {
+  private async countFor(uid: number, strict = false): Promise<void> {
+    const until = performance.now() + COUNT_WAIT_MS;
+    const only = new Set([uid]);
+    while ((await this.host.halfMoved(only)).size > 0 || (await this.count(strict)).has(uid)) {
+      if (performance.now() > until)
+        throw fsError('EBUSY', 'a move of files of a user with a ceiling was not finished in time');
+      await delay(HALF_MS);
+    }
+  }
+
+  private count(strict = false): Promise<ReadonlySet<number>> {
     if (strict) {
       const mine = this.running.catch(() => undefined).then(() => this.counted(true));
       this.running = mine;
@@ -623,13 +635,14 @@ export class Quotas {
       .catch(() => undefined)
       .then(() => {
         this.next = undefined;
-        this.running = this.counted(false);
-        return this.running;
+        const mine = this.counted(false);
+        this.running = mine;
+        return mine;
       });
     return this.next;
   }
 
-  private async counted(strict: boolean): Promise<void> {
+  private async counted(strict: boolean): Promise<ReadonlySet<number>> {
     const began = performance.now();
     await this.tx((record) =>
       strict || Object.values(record.users).some((user) => !sureUnder(user))
@@ -638,7 +651,9 @@ export class Quotas {
     );
     await this.told();
     await this.adoptedBy(this.gen, began + ADOPT_WAIT_MS, strict);
-    while (!(await this.countedAlone())) {
+    for (;;) {
+      const skipped = await this.countedAlone();
+      if (skipped) return skipped;
       if (performance.now() - began > COUNT_WAIT_MS)
         throw fsError('EBUSY', 'the files of the users with a ceiling were not counted in time');
       await delay(RETRY_MS + Math.random() * RETRY_MS);
@@ -664,33 +679,36 @@ export class Quotas {
     }
   }
 
-  private async countedAlone(): Promise<boolean> {
-    let done = false;
+  private async countedAlone(): Promise<ReadonlySet<number> | undefined> {
+    let skipped: ReadonlySet<number> | undefined;
     await this.locks.request(
       this.lock('steady'),
       { mode: 'exclusive', ifAvailable: true },
       async (lock) => {
         if (lock === null) return;
         const record = await this.read();
-        if (!record) {
-          done = true;
-          return;
-        }
+        const uids = Object.keys(record?.users ?? {}).map(Number);
+        const half = await this.host.halfMoved(new Set(uids));
+        skipped = half;
+        if (!record) return;
         const { marks } = await this.look();
         this.unsettled = false;
-        const sums = await this.host.scan(new Set(Object.keys(record.users).map(Number)));
+        const sums = await this.host.scan(new Set(uids.filter((uid) => !half.has(uid))));
         await this.tx((now) => {
+          const seq = now.seq + 1;
           const users = { ...now.users };
           for (const [uid, { over, under }] of Object.entries(record.users)) {
             const user = users[uid];
-            if (user) users[uid] = { ...user, used: sums.get(Number(uid)) ?? 0, at: [over, under] };
+            if (!user) continue;
+            users[uid] = half.has(Number(uid))
+              ? { ...user, over: seq }
+              : { ...user, used: sums.get(Number(uid)) ?? 0, at: [over, under] };
           }
           const tabs = now.tabs.filter((tab) => tab === this.tab || marks.has(tab));
-          return { ...now, tabs, users };
+          return { ...now, seq, tabs, users };
         });
-        done = true;
       }
     );
-    return done;
+    return skipped;
   }
 }

@@ -55,7 +55,7 @@
      src/fs/opfs.ts OpfsFs.chmodIdentified 76bece34
      src/fs/opfs.ts OpfsFs.chmodBound 84856cee
      src/fs/opfs.ts OpfsFs.carried f0692f4a
-     src/fs/opfs.ts OpfsFs.moveTo 3bede73b
+     src/fs/opfs.ts OpfsFs.moveTo ef403899
      src/fs/opfs.ts OpfsFs.prepareCreation e7933717
      src/fs/opfs.ts sidecar a1a26005
      src/fs/meta.ts MemoryMeta.move 1362a971

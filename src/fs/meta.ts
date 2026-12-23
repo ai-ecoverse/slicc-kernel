@@ -34,6 +34,7 @@ export interface MetaEntry {
     to: string;
     at: number;
     replace?: true;
+    unmoved?: true;
     privateCopy?: true;
     migration?: {
       generation: number;

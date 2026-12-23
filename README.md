@@ -311,14 +311,13 @@ if (kernel.supports('user-quota')) await kernel.users.setQuota('cone', 500 * 102
 - Only the page can set it. It is kept outside the file system, so no program can change it, root included. It stays for later boots, until `users.remove` ends the user.
 - Users without a ceiling aren't counted, and their writes take no extra lock. For a user with one, each write that makes a file longer costs a transaction in the metadata store.
 
-A user can still end up past the ceiling in two ways:
+When root gives the user a file (`chown`) that another program is still writing to, a write already running at that moment can pass the ceiling by at most that write's own size. After that, no write that needs more space succeeds until the user is below the ceiling again. A program that had a file open before the ceiling was set can hear of `EDQUOT` from `fsync` or `close` instead of `write`.
 
-- Root gives the user a file (`chown`) that another program is still writing to. A write already running at that moment can pass the ceiling by at most that write's own size.
-- A tab goes away in the middle of moving a directory of the user's into another user's directory, and the user's files are counted before another tab has finished the move. The files being moved can be missing from that count, so the user can end up over the ceiling by at most their size.
+`setQuota` counts the user's files first. It fails with `EBUSY` and changes nothing while a tab on the root runs a kernel that doesn't enforce ceilings: an older one, or one with `users: 'off'`. If such a tab opens later, its own writes aren't refused. They still count, so the user's next write in a newer tab is. Files that a page writes into OPFS itself count from the next boot, or once it calls `postFsNotice`.
 
-After the `chown`, or once the move is finished, no write that needs more space succeeds until the user is below the ceiling again. A program that had a file open before the ceiling was set can hear of `EDQUOT` from `fsync` or `close` instead of `write`.
+When a tab goes away in the middle of moving a directory with files of the user's, counting them waits until another tab has finished the move. A write that needs a new count waits too, and so do `setQuota` and `quota()`. If the move isn't finished within about 15 seconds, they fail with `EBUSY` and change nothing. Deleting files, and writes that don't need a new count, go on meanwhile.
 
-`setQuota` counts the user's files first. It fails with `EBUSY` and changes nothing while a tab on the root runs a kernel that doesn't enforce ceilings: an older one, or one with `users: 'off'`. If such a tab opens later, its own writes aren't refused. They still count, so the user's next write in a newer tab is. Files that a page writes into OPFS itself count from the next boot, or once it calls `postFsNotice`. `kernel.supports('user-quota')` is true only when the kernel enforces ceilings, so not with `users: 'off'`, and an older kernel answers `false` or has no `supports`.
+`kernel.supports('user-quota')` is true only when the kernel enforces ceilings, so not with `users: 'off'`, and an older kernel answers `false` or has no `supports`.
 
 A new user gets the next free uid from 1000 up, a private group and a home under `/home`. Its pnpm settings, `~/.config/pnpm/config.yaml`, skip releases less than a day old, except those of `@ai-ecoverse` packages. A config file that already exists is left as it is. A process that isn't root sees only its own user's processes in `ps` and `/proc`. `'report'` checks without refusing (every failure goes to `onDenial`), and `'off'` has no owners at all.
 

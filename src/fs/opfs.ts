@@ -1125,6 +1125,7 @@ export class OpfsFs implements KernelFs {
       replayed: this.replayedEarly,
       owner: (path) => this.fileOwner(path),
       scan: (uids) => this.storedBy(uids),
+      halfMoved: (uids) => this.halfMoved(uids),
       forget: () => this.meta.forgetTrees?.(['/']),
     });
   }
@@ -1180,6 +1181,38 @@ export class OpfsFs implements KernelFs {
       if (handle?.kind === 'directory' && uids.has(handed)) await walk(entry.path, handle, handed);
     }
     return sums;
+  }
+
+  private async halfMoved(uids: ReadonlySet<number>): Promise<ReadonlySet<number>> {
+    const found = new Set<number>();
+    for (const entry of await this.meta.under(RENAMES)) {
+      const { rename } = entry;
+      if (!rename || rename.unmoved || rename.cleanupOnly || rename.sourceCleanup !== undefined)
+        continue;
+      const wait = this.replayWait(entry.path, rename);
+      if (wait) this.nudgeReplay(entry, wait);
+      const { from, to, root } = rename;
+      const above = await (this.meta.fresh ?? this.meta.get).call(this.meta, chain(from));
+      const rows = [...(await this.meta.under(from)), ...(await this.meta.under(to))];
+      const owners = rows.flatMap(({ uid, heir }) => [uid, heir?.[0]]);
+      for (const uid of [root?.uid, inherit(above).uid, ...owners])
+        if (uid !== undefined && uids.has(uid)) found.add(uid);
+    }
+    return found;
+  }
+
+  private unmoved(): Pick<RenameRecord, 'unmoved'> {
+    return this.quota?.active ? { unmoved: true } : {};
+  }
+
+  private moves(intents: ReadonlyArray<string | undefined>): Promise<void> {
+    const started = (entry: MetaEntry | undefined) => {
+      if (!entry?.rename?.unmoved) return entry;
+      const { unmoved: _, ...rename } = entry.rename;
+      return { ...entry, rename };
+    };
+    const paths = intents.filter((path) => path !== undefined);
+    return this.batched(paths.map((path) => ({ path, change: started })));
   }
 
   private async everyChild(dir: FileSystemDirectoryHandle): Promise<Iterable<Handle>> {
@@ -3257,17 +3290,25 @@ export class OpfsFs implements KernelFs {
       return this.heldMove(source.path, destination, target !== null, () =>
         this.privateCopy(source, parent, destination, target?.handle, moving)
       );
+    const flag = this.unmoved();
     const placing = async () => {
       this.forget(destination);
       const root = { ino: sourceStat.ino, ...moving };
       const owned = lock ? { lock } : {};
       hooks.notify?.();
       const first = copying
-        ? await this.intend({ from: source.path, to: staged, root, ...owned })
+        ? await this.intend({ from: source.path, to: staged, root, ...owned, ...flag })
         : undefined;
       const second =
         copying && swap
-          ? await this.intend({ from: staged, to: destination, replace: true, root, ...owned })
+          ? await this.intend({
+              from: staged,
+              to: destination,
+              replace: true,
+              root,
+              ...owned,
+              ...flag,
+            })
           : undefined;
       const copies = new Copies(this.meta, first);
       await hooks.started?.().catch(async (err: unknown) => {
@@ -3289,11 +3330,12 @@ export class OpfsFs implements KernelFs {
     ) => {
       const root = { ino: sourceStat.ino, ...moving };
       const owned = lock ? { lock } : {};
-      const moved = await this.replacingTarget(targetStat !== null, () =>
-        this.dropped(destination, target?.handle, () =>
+      const moved = await this.replacingTarget(targetStat !== null, async () => {
+        await this.moves(flag.unmoved ? [first, second] : []);
+        return this.dropped(destination, target?.handle, () =>
           this.place(source.handle as Handle, dir, staging, copies, copying)
-        )
-      ).catch(async (err) => {
+        );
+      }).catch(async (err) => {
         if (first) await this.rollBack(staged, source.path, [first, second]);
         throw err;
       });
@@ -4817,6 +4859,7 @@ export class OpfsFs implements KernelFs {
         this.holdReplay(entry.path, current.rename, wait);
         if (waitingToReplay(wait)) return;
       }
+      if (current.rename.unmoved) await this.moving(undefined, () => this.moves([entry.path]));
       const fs = wait ? view(this, { recoveringIntent: entry.path }) : this;
       await fs.replayRecord(current, current.rename);
     } catch (err) {

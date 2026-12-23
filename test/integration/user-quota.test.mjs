@@ -6,6 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import wabtInit from 'wabt';
 import { createKernel } from '../../dist/index.js';
+import { postFsNotice } from '../../dist/meta.js';
 import { createNodeKernel, memoryRoot } from '../../dist/node.js';
 import { setTestRootChannel } from '../../dist/testing.js';
 import { MemoryMeta } from '../../src/fs/meta.ts';
@@ -498,7 +499,7 @@ test(
   }
 );
 
-async function leaver(t, channel, lock) {
+async function leaver(t, channel, lock, shared) {
   const gone = Promise.withResolvers();
   const locks = {
     query: () => navigator.locks.query(),
@@ -509,7 +510,14 @@ async function leaver(t, channel, lock) {
       );
     },
   };
-  const fs = new OpfsFs(memoryRoot(), new MemoryMeta(), channel, { locks });
+  const meta = new Proxy(new MemoryMeta(), {
+    get(target, key) {
+      const value = Reflect.get(target, key);
+      if (typeof value !== 'function') return value;
+      return (...args) => value.apply([args[0]].flat()[0] === QUOTA_KEY ? shared : target, args);
+    },
+  });
+  const fs = new OpfsFs(memoryRoot(), meta, channel, { locks });
   fs.trackOwners();
   await fs.peers().joined();
   await new Promise((held) => {
@@ -526,7 +534,7 @@ async function leaver(t, channel, lock) {
   return { leave, announce: (from, to) => void fs.remote.renamingTree({ from, to, lock }) };
 }
 
-async function halfMoved(t, meta, { half = [], second = meta, announced = false } = {}) {
+async function halfMoved(t, meta, { half = [], second = meta, announced = false, more = {} } = {}) {
   const { first, open, channel, root: files } = await tabs(t, { meta });
   const kernels = [first, await open({ meta: second })];
   const root = (script) => first.run(['bash', '-c', script], { cwd: '/' });
@@ -540,12 +548,15 @@ async function halfMoved(t, meta, { half = [], second = meta, announced = false 
   const { uid, gid } = (await first.users.list()).find(({ name }) => name === 'cone');
   const low = await limited(first, 4000);
   const lock = `slicc-rename:${channel}:${crypto.randomUUID()}`;
-  const { leave, announce } = await leaver(t, channel, lock);
+  const { leave, announce } = await leaver(t, channel, lock, meta);
   for (const [i, name] of names.entries()) {
     const path = `/.slicc-renames/${name}`;
     const move = { from: `${HOME}/${name}`, to: `/srv/${name}`, at: i + 1, lock };
     half.push(path);
-    await meta.update(path, () => ({ path, rename: { ...move, root: { ino: 71 + i, uid, gid } } }));
+    await meta.update(path, () => ({
+      path,
+      rename: { ...move, ...more, root: { ino: 71 + i, uid, gid } },
+    }));
     if (announced) announce(move.from, move.to);
   }
   await sleep(500);
@@ -555,7 +566,12 @@ async function halfMoved(t, meta, { half = [], second = meta, announced = false 
     const { stdout } = await root('stat -c %U:%s /srv/out1 /srv/out1/* /srv/out2 /srv/out2/*');
     return stdout.match(/cone/g)?.length;
   };
-  return { kernels, leave, left, low, owned };
+  const recount = async () => {
+    const metadata = channel.slice('slicc-kernel-dirs:'.length);
+    postFsNotice({ paths: [`${HOME}/noticed`] }, { metadata });
+    await sleep(200);
+  };
+  return { kernels, leave, left, low, owned, recount };
 }
 
 const raises = (was, now) =>
@@ -632,3 +648,70 @@ for (const ask of ['write', 'quota()'])
       assert.equal(await owned(), 4);
     }
   );
+
+const GAP = 'head -c 4000 /dev/zero > gap; echo $?; stat -c %s gap';
+const ASKS = {
+  write: async (kernel) => (await sh(kernel, GAP)).stdout,
+  'quota()': (kernel) => kernel.users.quota('cone'),
+  'setQuota()': (kernel, limit) => kernel.users.setQuota('cone', limit),
+};
+
+for (const [ask, run] of Object.entries(ASKS))
+  test(
+    `a ${ask} that needs a count waits until a move of the user's files that a tab left half done is finished`,
+    TIMEOUT,
+    async (t) => {
+      const { kernels, leave, left, low, recount } = await halfMoved(t, new MemoryMeta());
+      const limit = low + 4000;
+      await recount();
+      let answered = false;
+      const asked = run(kernels[1], limit).then((answer) => {
+        answered = true;
+        return answer;
+      });
+      await sleep(1000);
+      assert.deepEqual([answered, await left()], [false, 2]);
+      leave();
+      const answer = await asked;
+      assert.equal(await left(), 0);
+      if (ask === 'write') assert.equal(answer, '1\n0\n');
+      for (const kernel of kernels)
+        assert.deepEqual(await kernel.users.quota('cone'), { limit, used: low + 6000 });
+    }
+  );
+
+test(
+  'a count that waits too long for such a move is EBUSY and changes nothing, and other users are counted meanwhile',
+  TIMEOUT,
+  async (t) => {
+    const { kernels, left, recount } = await halfMoved(t, new MemoryMeta());
+    const [first, second] = kernels;
+    await first.users.add({ name: 'other' });
+    await recount();
+    const late = Promise.all([
+      sh(second, 'head -c 10 /dev/zero > gap'),
+      assert.rejects(first.users.quota('cone'), code('EBUSY')),
+      assert.rejects(second.users.setQuota('cone', 1), code('EBUSY')),
+    ]);
+    const settled = late.then(() => 'late');
+    const others = first.users.setQuota('other', 500).then(() => first.users.quota('other'));
+    assert.equal((await Promise.race([others, settled])).limit, 500);
+    const [write] = await late;
+    assert.equal(write.status, 1);
+    assert.match(write.stderr, /busy/);
+    assert.equal((await sh(second, 'stat -c %s gap')).stdout, '0\n');
+    assert.equal(await left(), 2);
+    assert.equal((await sh(second, 'rm gap')).status, 0);
+  }
+);
+
+test('a count does not wait for a move that has moved nothing yet', TIMEOUT, async (t) => {
+  const { kernels, left, low, recount } = await halfMoved(t, new MemoryMeta(), {
+    more: { unmoved: true },
+  });
+  await recount();
+  const began = performance.now();
+  assert.deepEqual(await kernels[1].users.quota('cone'), { limit: low + 4000, used: low });
+  assert.ok(performance.now() - began < 5000);
+  assert.equal(await left(), 2);
+});

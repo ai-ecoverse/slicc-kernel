@@ -25,37 +25,50 @@
    Give       root gives b to u: reserves its size, and raises under (FixGiven), since a loose write
               that began before may still land.
    Move       renames a file from one directory to the other, with the lock shared (FixMove).
+   Carry      moves the directory of a, which is u's, into one whose owner isn't u, by copying, once.
+              The record in the journal (mv.j) says that nothing has moved yet (Intend, "unmoved";
+              FixUnmoved), and then the tab waits until no other tab is busy near a (Ack). With the
+              lock shared (Take) it says that files are moving (Start, "half"). From Hide until Show
+              a scan doesn't see a as u's. Retire takes the record away. While there is one, new
+              operations on a wait. A tab that knew of no ceiling writes "half" at once.
+   Replay     when the tab that carries is gone, another tab starts over from the record (RStart ..
+              RRetire) and raises under (RMark). It takes the lock shared to turn "unmoved" into
+              "half" (FixReplay), so no scan is running then.
    Count      starts a new generation when there is no count or under was raised (Bump), waits until
               every tab that is there has taken it up (Adopt; FixAdopt), which a tab does once its
               loose writes have ended, takes the lock alone (FixSteady), adds up one directory after
               the other (Scan1, Scan2), and stores the sum. It drops the tabs that were gone when it
               began, not those that went since (FixPrune): they may have removed files it counted.
               An exclusive lock is only taken when it is free at once, so nobody waits behind it.
+              It doesn't scan while a record says "half" (FixHalf).
    Crash      a tab ends at any step. Its locks are free, its reservation stays in the count. A
               refusal therefore counts again first when such a tab is in tabs (FixDead).
 
    Under: from the end of Set the files of u hold no more than top, which is Limit or what they held
-   already, unless a loose write landed in b while or after it was given to u. Later: no write with a lock is let through while the files
-   of u and its own byte are above Limit, not even after such a loose write. Honest: a write is refused only if it doesn't fit with what is stored,
-   what other writes have reserved and what a removal that hasn't ended yet still has to give back.
+   already, unless a loose write landed in b while or after it was given to u. Later: no write with a
+   lock is let through while the files of u and its own byte are above Limit, not even after such a
+   loose write. Honest: a write is refused only if it doesn't fit with what is stored, what other
+   writes have reserved and what a removal that hasn't ended yet still has to give back. Free: a tab
+   that is about to carry never waits for a write that waits for a count that waits for that carry.
 
    Left out: a tab with an older kernel. Setting a ceiling fails while one is there, and while one
    is there later every write counts first (Quotas.older). Its own writes aren't held back. Also a
-   write that fails (its bytes are measured again), and a rename's crash replay: OpfsFs.replayWithLock
-   and OpfsFs.peerMoved raise under (Quotas.replayed), and when the store refuses that, each tab raises
-   it before it next reserves or answers quota() (Quotas.remark). A count that runs before the replay
-   has ended can miss the files being moved, so u can end above Limit by their size.
+   write that fails (its bytes are measured again), and a store that refuses to raise under after a
+   replay: then each tab raises it before it next reserves or answers quota() (Quotas.remark). The
+   time after which a count that waits gives up with EBUSY (Quotas.countFor). A second user: a count leaves out
+   only the users whose files are moving, and raises over for them. Files that are being moved into a
+   directory of u's but aren't u's: until the replay has ended a scan can count them as u's.
    A browser can cut a listing short while another tab removes a file next to it, so a scan lists a
    directory until a pass finds nothing new (OpfsFs.everyChild). Here a scan sees every file.
 
-   Bounds: two tabs, two files, one Set, Ops operations per tab.
+   Bounds: two tabs, two files, one Set, one Carry, Ops operations per tab.
 
    Code (compared with this model; `npm run models -- --stamp UserQuota` after comparing again):
-     src/fs/quota.ts Quotas.set 2653657e
-     src/fs/quota.ts Quotas.resize 3b1e019c
+     src/fs/quota.ts Quotas.set 47ce503c
+     src/fs/quota.ts Quotas.resize 7c607202
      src/fs/quota.ts Quotas.removing 096c3ede
      src/fs/quota.ts Quotas.wiping b350ebca
-     src/fs/quota.ts Quotas.give 48effb19
+     src/fs/quota.ts Quotas.give 2b4192a9
      src/fs/quota.ts Quotas.moving cd0b81e2
      src/fs/quota.ts Quotas.alone ec5d9c14
      src/fs/quota.ts Quotas.resized 57c2e7b8
@@ -65,22 +78,30 @@
      src/fs/quota.ts Quotas.doubtful dcd84fe9
      src/fs/quota.ts Quotas.join a03ee4b1
      src/fs/quota.ts Quotas.adopt 4ad3eff1
-     src/fs/quota.ts Quotas.counted b5e0fa02
+     src/fs/quota.ts Quotas.countFor 0ac8b769
+     src/fs/quota.ts Quotas.counted dc979a3d
      src/fs/quota.ts Quotas.adoptedBy e73639d6
-     src/fs/quota.ts Quotas.countedAlone e5fa5118
+     src/fs/quota.ts Quotas.countedAlone cfc8ad07
+     src/fs/opfs.ts OpfsFs.halfMoved 38d56388
+     src/fs/opfs.ts OpfsFs.moves c4516d95
+     src/fs/opfs.ts OpfsFs.moveTo ef403899
+     src/fs/opfs.ts OpfsFs.peerMoved 30e0669e
+     src/fs/opfs.ts OpfsFs.replayWithLock 5362b0b7
+     src/fs/opfs.ts OpfsFs.finishRename 7798733c
      src/fs/opfs.ts OpfsFs.everyChild fc0ba49e
      src/fs/opfs.ts OpfsFs.storedBy 5926e2d2
 *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Limit, Ops, Crashes, FixReserve, FixAdopt, FixSteady, FixGiven, FixDead, FixMove, FixPrune
+CONSTANTS Limit, Ops, Crashes, FixReserve, FixAdopt, FixSteady, FixGiven, FixDead, FixMove, FixPrune,
+          FixHalf, FixUnmoved, FixReplay
 
 Tabs == {1, 2}
 Files == {"a", "b"}
 
-VARIABLES size, owner, place, rec, tab, shared, excl, flock, set, top, raced, bad, wrong
+VARIABLES size, owner, place, rec, tab, shared, excl, flock, set, top, raced, bad, wrong, mv
 
-vars == <<size, owner, place, rec, tab, shared, excl, flock, set, top, raced, bad, wrong>>
+vars == <<size, owner, place, rec, tab, shared, excl, flock, set, top, raced, bad, wrong, mv>>
 
 Max(x, y) == IF x > y THEN x ELSE y
 Minus(x, y) == IF x > y THEN x - y ELSE 0
@@ -115,6 +136,7 @@ Init ==
   /\ raced = FALSE
   /\ bad = FALSE
   /\ wrong = FALSE
+  /\ mv = [j |-> "none", by |-> 0, hid |-> FALSE, shown |-> FALSE, rp |-> "none", used |-> FALSE]
 
 Merge(new, old) == [x \in DOMAIN old |-> IF x \in DOMAIN new THEN new[x] ELSE old[x]]
 Step(t, change) == tab' = [tab EXCEPT ![t] = Merge(change, @)]
@@ -138,13 +160,16 @@ Metered(t, f) == tab[t].lim /\ owner[f] = "u"
 Begin(t) ==
   /\ tab[t].pc = "idle"
   /\ tab[t].left > 0
-  /\ \E op \in {"write", "cut", "wipe", "give", "move"}, f \in Files :
+  /\ \E op \in {"write", "cut", "wipe", "give", "move", "carry"}, f \in Files :
+       /\ f = "a" => mv.j = "none"
+       /\ op = "carry" => f = "a" /\ ~mv.used /\ \A s \in Tabs : tab[s].op # "carry"
        /\ op = "give" => f = "b" /\ owner[f] = "root" /\ tab[t].lim
        /\ op \in {"cut", "wipe"} => size[f] > 0 /\ Metered(t, f)
        /\ op = "move" => tab[t].lim
        /\ op = "write" => size[f] < Limit + 1
        /\ Step(t, [op |-> op, f |-> f, left |-> tab[t].left - 1,
                    pc |-> IF op = "wipe" THEN "wiping"
+                          ELSE IF op = "carry" THEN "carry"
                           ELSE IF op = "move" THEN (IF FixMove THEN "steady" ELSE "move")
                           ELSE IF op = "give" \/ Metered(t, f) THEN "lock" ELSE "loose"])
   /\ UNCHANGED <<size, owner, place, rec, shared, excl, flock, set, raced, bad, wrong, top>>
@@ -272,8 +297,11 @@ Bump(t) ==
   /\ Step(t, [pc |-> "wait", gen |-> rec'.gen, lim |-> rec.on])
   /\ UNCHANGED <<size, owner, place, shared, excl, flock, set, raced, bad, wrong, top>>
 
+Moving == {"start", "hide", "show", "retire"}
+
 Adopt(t) ==
   /\ tab[t].pc \notin {"dead", "loose"}
+  /\ tab[t].pc \in Moving => t \in shared
   /\ tab[t].gen < rec.gen
   /\ Step(t, [gen |-> rec.gen, lim |-> rec.on])
   /\ UNCHANGED <<size, owner, place, rec, shared, excl, flock, set, raced, bad, wrong, top>>
@@ -283,12 +311,13 @@ Wait(t) ==
   /\ FixAdopt => \A s \in Alive : tab[s].gen >= tab[t].gen
   /\ excl = 0
   /\ FixSteady => shared = {}
+  /\ FixHalf => mv.j # "half"
   /\ excl' = t
   /\ Step(t, [pc |-> "scan1", o |-> rec.over, u |-> rec.under, sum |-> 0, there |-> Alive])
   /\ UNCHANGED <<size, owner, place, rec, shared, flock, set, raced, bad, wrong, top>>
 
 In(p) ==
-  (IF place["a"] = p THEN Of(size, owner, "a") ELSE 0)
+  (IF place["a"] = p /\ ~mv.hid THEN Of(size, owner, "a") ELSE 0)
     + (IF place["b"] = p THEN Of(size, owner, "b") ELSE 0)
 
 Scan1(t) ==
@@ -319,12 +348,96 @@ Crash ==
   /\ excl' = IF excl = 2 THEN 0 ELSE excl
   /\ UNCHANGED <<size, owner, place, rec, set, raced, bad, wrong, top>>
 
+Flag(t) == IF tab[t].lim /\ FixUnmoved THEN "unmoved" ELSE "half"
+Near(s) == tab[s].op \in {"write", "cut", "wipe", "move"} /\ tab[s].f = "a"
+
+Intend(t) ==
+  /\ tab[t].pc = "carry"
+  /\ mv' = [mv EXCEPT !.j = Flag(t), !.by = t, !.used = TRUE]
+  /\ Step(t, [pc |-> "ack"])
+  /\ UNCHANGED <<size, owner, place, rec, shared, excl, flock, set, raced, bad, wrong, top>>
+
+Ack(t) ==
+  /\ tab[t].pc = "ack"
+  /\ \A s \in Alive \ {t} : ~Near(s)
+  /\ Step(t, [pc |-> "take"])
+  /\ UNCHANGED <<size, owner, place, rec, shared, excl, flock, set, raced, bad, wrong, top, mv>>
+
+Take(t) ==
+  /\ tab[t].pc = "take"
+  /\ tab[t].lim => excl = 0
+  /\ shared' = IF tab[t].lim THEN shared \cup {t} ELSE shared
+  /\ Step(t, [pc |-> "start"])
+  /\ UNCHANGED <<size, owner, place, rec, excl, flock, set, raced, bad, wrong, top, mv>>
+
+Start(t) ==
+  /\ tab[t].pc = "start"
+  /\ mv' = [mv EXCEPT !.j = "half"]
+  /\ Step(t, [pc |-> "hide"])
+  /\ UNCHANGED <<size, owner, place, rec, shared, excl, flock, set, raced, bad, wrong, top>>
+
+Hide(t) ==
+  /\ tab[t].pc = "hide"
+  /\ mv' = [mv EXCEPT !.hid = TRUE]
+  /\ Step(t, [pc |-> "show"])
+  /\ UNCHANGED <<size, owner, place, rec, shared, excl, flock, set, raced, bad, wrong, top>>
+
+Shown == /\ mv' = [mv EXCEPT !.hid = FALSE, !.shown = TRUE, !.rp = IF @ = "none" THEN @ ELSE "retire"]
+         /\ place' = [place EXCEPT !["a"] = 3 - @]
+
+Show(t) ==
+  /\ tab[t].pc = "show"
+  /\ Shown
+  /\ Step(t, [pc |-> "retire"])
+  /\ UNCHANGED <<size, owner, rec, shared, excl, flock, set, raced, bad, wrong, top>>
+
+Retire(t) ==
+  /\ tab[t].pc = "retire"
+  /\ mv' = [mv EXCEPT !.j = "none"]
+  /\ Unlock(t)
+  /\ End(t)
+  /\ UNCHANGED <<size, owner, place, rec, excl, set, raced, bad, wrong, top>>
+
+Same == UNCHANGED <<size, owner, tab, shared, excl, flock, set, raced, bad, wrong, top>>
+
+RStart ==
+  /\ mv.rp = "none"
+  /\ mv.j # "none"
+  /\ mv.by \notin Alive
+  /\ FixReplay /\ mv.j = "unmoved" => excl = 0
+  /\ mv' = [mv EXCEPT !.j = "half", !.rp = IF mv.shown THEN "retire" ELSE "hide"]
+  /\ Same /\ UNCHANGED <<place, rec>>
+
+RHide ==
+  /\ mv.rp = "hide"
+  /\ mv' = [mv EXCEPT !.hid = TRUE, !.rp = "show"]
+  /\ Same /\ UNCHANGED <<place, rec>>
+
+RShow == mv.rp = "show" /\ Shown /\ Same /\ UNCHANGED rec
+
+RRetire ==
+  /\ mv.rp = "retire"
+  /\ mv' = [mv EXCEPT !.j = "none", !.rp = "mark"]
+  /\ Same /\ UNCHANGED <<place, rec>>
+
+RMark ==
+  /\ mv.rp = "mark"
+  /\ mv' = [mv EXCEPT !.rp = "none"]
+  /\ rec' = [rec EXCEPT !.under = @ + 1]
+  /\ Same /\ UNCHANGED place
+
 Finished ==
   /\ set = "yes"
+  /\ mv.j = "none"
+  /\ mv.rp = "none"
   /\ \A t \in Alive : tab[t].pc = "idle"
   /\ UNCHANGED vars
 
-Next ==
+Carry ==
+  \/ RStart \/ RHide \/ RShow \/ RRetire \/ RMark
+  \/ \E t \in Tabs : Intend(t) \/ Ack(t) \/ Take(t) \/ Start(t) \/ Hide(t) \/ Show(t) \/ Retire(t)
+
+Rest ==
   \/ Set
   \/ Finished
   \/ Crash
@@ -333,11 +446,16 @@ Next ==
        \/ Enlist(t) \/ Cut(t) \/ Settle(t) \/ Wiping(t) \/ Wipe(t) \/ Wiped(t) \/ Steady(t) \/ Move(t)
        \/ Bump(t) \/ Adopt(t) \/ Wait(t) \/ Scan1(t) \/ Scan2(t) \/ Store(t)
 
+Next == Carry \/ (Rest /\ UNCHANGED mv)
+
 Spec == Init /\ [][Next]_vars
 
 Under == set = "yes" /\ ~raced => Total(size, owner) <= top
 Later == ~bad
 Honest == ~wrong
+Free == \A t \in Alive : tab[t].pc = "ack" =>
+  \A s \in Alive \ {t} : ~(Near(s) /\ tab[s].pc = "wait" /\ mv.j = "half")
+ReachReplay == ~(mv.rp = "mark" /\ rec.known)
 ReachRefused == ~(set = "yes" /\ tab[2].pc = "held" /\ rec.used >= Limit /\ SureOver)
 ReachRaced == ~(raced /\ Total(size, owner) > Limit)
 ====
