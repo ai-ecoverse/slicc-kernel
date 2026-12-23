@@ -382,6 +382,16 @@ function datesOf(real: object | undefined): Record<string, Date> {
   return dates;
 }
 
+function namedAttrs(node: ProcessStream['node'], held: object | undefined): object | undefined {
+  try {
+    return node.node_ops?.getattr?.(node);
+  } catch (err) {
+    if (!held) throw err;
+    const { id = 0, mode } = node as typeof node & { id?: number };
+    return { dev: 1, ino: id, mode, nlink: 1, uid: 0, gid: 0, rdev: 0, blksize: 4096 };
+  }
+}
+
 function openMode(flags: number | string): number {
   if (typeof flags === 'number') return flags;
   return (
@@ -986,10 +996,10 @@ export class KernelStreams {
     if (!size) return undefined;
     const node = stream.node;
     return () => {
-      const base = node.node_ops?.getattr?.(node);
       const live = this.call(() => size.call(this.sys, kfd));
       const real = fdStat && this.call(() => fdStat.call(this.sys, kfd));
-      return { ...base, ...real, ...datesOf(real), size: live };
+      const blocks = Math.ceil(live / 4096) * 8;
+      return { ...namedAttrs(node, real), ...real, ...datesOf(real), size: live, blocks };
     };
   }
 

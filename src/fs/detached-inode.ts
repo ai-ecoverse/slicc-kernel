@@ -6,6 +6,8 @@ export interface DetachedInode {
   gid: number;
   mode: number;
   readonly: boolean;
+  ino?: number;
+  dev?: number;
 }
 
 export interface DetachedShown {
@@ -31,6 +33,8 @@ export function detachedInode(st?: Partial<DetachedInode>): DetachedInode {
     gid: st?.gid ?? 0,
     mode: st?.mode ?? 0o600,
     readonly: !!st?.readonly,
+    ...(st?.ino !== undefined && { ino: st.ino }),
+    ...(st?.dev !== undefined && { dev: st.dev }),
   };
 }
 

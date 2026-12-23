@@ -1205,7 +1205,7 @@ async function keptStat(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<Sy
   const hidden = entry.keptFor?.(handle)?.hidden;
   if (hidden === undefined)
     return { ok: false, errno: 'ENOENT', message: 'the handle keeps no file' };
-  return json(statJson(await entry.fs.stat(hidden)));
+  return json({ nlink: 0, ...statJson(await entry.fs.stat(hidden)) });
 }
 
 async function owned(

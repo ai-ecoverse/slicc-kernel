@@ -367,7 +367,7 @@ export function fdStat(ctx: EmContext, fd: number, seen = new Set<number>()): Em
     }
     const bound = file.buffer.bound;
     if (st && bound?.ino !== undefined && st.ino !== bound.ino) st = kept() ?? bound;
-    const base = st ?? { isFile: true, isDirectory: false, size: 0, nlink: 0 };
+    const base = st ?? { isFile: true, isDirectory: false, size: 0, ...bound, nlink: 0 };
     const orphan = file.buffer.isOrphan();
     return emStat(ctx, file.path, orphan ? { ...base, nlink: 0 } : base, file.size());
   }
