@@ -1,3 +1,4 @@
+import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import type { DeviceMetaChange, DeviceNodeInfo } from '../kernel/devices.ts';
 import { type HeldMeta, PATH_ONLY, type PollState } from '../kernel/fd-table.ts';
 import type { BinfmtLine, MountLine, ProcessListing, ProcOwner } from '../kernel/proc-info.ts';
@@ -211,7 +212,7 @@ export interface ProcessSys {
     }
   ): number;
 
-  reopen?(fd: number, flags: number): number | null;
+  reopen?(fd: number, flags: number, fresh?: true): number | null;
   fileName?(fd: number): { path: string; orphan?: true; kept?: true };
   seek(fd: number, offset: number, whence: number): number;
 
@@ -910,15 +911,17 @@ export class KernelStreams {
     if (kfd === undefined || stream.sliccKernelData) return undefined;
     const name = stream.sliccKernelFile ? this.call(() => this.sys.fileName?.(kfd)) : undefined;
     const detached = name?.orphan || name?.kept;
-    if (detached && mode & O_DIRECTORY) throw new this.Fs.ErrnoError(wasiErrno('ENOTDIR'));
+    const held = name && !detached && !(mode & PATH_ONLY) && heldDirectoryPath(name.path);
+    if ((detached || held) && mode & O_DIRECTORY)
+      throw new this.Fs.ErrnoError(wasiErrno('ENOTDIR'));
     const fresh = this.call(() =>
-      name && !detached && !name.path.startsWith('/dev/')
+      name && !detached && !held && !name.path.startsWith('/dev/')
         ? this.sys.openVfs(name.path, mode & ~O_CREAT, 0, {
             existing: true,
             truncate: !!(mode & O_TRUNC),
             directory: !!(mode & O_DIRECTORY),
           })
-        : this.restarting(() => this.sys.reopen?.(kfd, mode))
+        : this.restarting(() => this.sys.reopen?.(kfd, mode, held || undefined))
     );
     if (fresh == null) {
       if (detached) throw new this.Fs.ErrnoError(wasiErrno('ENOENT'));

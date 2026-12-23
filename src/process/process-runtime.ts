@@ -241,10 +241,9 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
         )
       ) as number;
     },
-    reopen(fd, flags) {
-      return json(call({ op: 'fd-reopen', fd, flags, ifAvailable: true }, 'fd-reopen')) as
-        | number
-        | null;
+    reopen(fd, flags, fresh) {
+      const req = { op: 'fd-reopen' as const, fd, flags, ifAvailable: true };
+      return json(call({ ...req, ...(fresh && { fresh }) }, 'fd-reopen')) as number | null;
     },
     seek(fd, offset, whence) {
       return json(call({ op: 'fd-seek', fd, offset, whence }, `fd-seek ${fd}`)) as number;

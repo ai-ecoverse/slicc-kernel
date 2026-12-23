@@ -228,6 +228,11 @@ async function readsAs(g: Guard, op: string, path: string, shown: string): Promi
   if (target !== undefined) await need(g, op, target, R_OK, { directory: false }, shown);
 }
 
+export async function reopenable(g: Guard, path: string, want: number): Promise<void> {
+  if (want & W_OK) await fence(g, 'open', path);
+  if (want & R_OK) await readsAs(g, 'open', path, path);
+}
+
 function entryIn(dir: Walked, path: string): string {
   return joinName(dir.path, path.slice(path.lastIndexOf('/') + 1));
 }
