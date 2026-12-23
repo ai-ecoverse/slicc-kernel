@@ -42,6 +42,31 @@ const WASI = {
   xallocown: wasi(OPENED, WASIX),
 };
 
+const EMOWN = `(module
+  (import "env" "__syscall_openat" (func $open (param i32 i32 i32 i32) (result i32)))
+  (import "env" "__syscall_fallocate" (func $allocate (param i32 i32 i64 i64) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (table (export "__indirect_function_table") 1 funcref)
+  (data (i32.const 1024) "f")
+  (data (i32.const 1040) "\\18\\04\\00\\00\\03\\00\\00\\00ok\\0a")
+  (global $sp (mut i32) (i32.const 65536))
+  (func (export "__wasm_call_ctors"))
+  (func (export "__funcs_on_exit"))
+  (func (export "fflush") (param i32) (result i32) (i32.const 0))
+  (func (export "emscripten_stack_get_current") (result i32) (global.get $sp))
+  (func (export "_emscripten_stack_restore") (param i32) (global.set $sp (local.get 0)))
+  (func (export "_emscripten_stack_alloc") (param i32) (result i32)
+    (global.set $sp (i32.and (i32.sub (global.get $sp) (local.get 0)) (i32.const -16)))
+    (global.get $sp))
+  (func (export "__main_argc_argv") (param i32 i32) (result i32) (local $fd i32)
+    (local.set $fd (call $open (i32.const -100) (i32.const 1024) (i32.const 2) (i32.const 0)))
+    (if (i32.lt_s (local.get $fd) (i32.const 0)) (then (return (i32.const 1))))
+    (if (call $allocate (local.get $fd) (i32.const 0) (i64.const 0) (i64.const ${SIZE}))
+      (then (return (i32.const 2))))
+    (drop (call $write (i32.const 1) (i32.const 1040) (i32.const 1) (i32.const 1056)))
+    (i32.const 0)))`;
+
 const RUNTIMES = {
   'a program in its glue': {
     shared: `fallocfd 7 0 ${SIZE}`,
@@ -111,7 +136,7 @@ async function tabs(t, options = {}) {
     );
   }
   const wabt = await wabtInit();
-  for (const [name, wat] of Object.entries(WASI)) {
+  for (const [name, wat] of Object.entries({ ...WASI, emown: EMOWN })) {
     const mod = wabt.parseWat(`${name}.wat`, wat);
     await first.writeFile(
       `/node_modules/${name}/main.wasm`,
@@ -123,6 +148,12 @@ async function tabs(t, options = {}) {
       JSON.stringify({ slicc: { abi: 'wasi', commands: { [name]: { wasm: 'main.wasm' } } } })
     );
   }
+  await first.writeFile('/node_modules/emown/main.js', glue);
+  const emown = { glue: 'main.js', wasm: 'main.wasm' };
+  await first.writeFile(
+    '/node_modules/emown/package.json',
+    JSON.stringify({ slicc: { abi: 'emscripten', commands: { emown } } })
+  );
   const stored = async () => {
     const file = await (await root.getDirectoryHandle('tmp')).getFileHandle('f');
     return (await file.getFile()).text();
@@ -167,20 +198,28 @@ for (const [runtime, commands] of Object.entries(RUNTIMES))
       );
     }
 
-const ASYNC = { emscripten: 'kernel', blocking: 'async' };
+const KERNEL = { emscripten: 'kernel' };
+const ASYNC = { ...KERNEL, blocking: 'async' };
 const JSPI = typeof WebAssembly.Suspending === 'function';
 const X = { shared: 'xallocfd <&7', own: 'xallocown' };
+const EM = { shared: `fallocfd 7 0 ${SIZE}`, own: 'emown' };
+const withoutJspi = (options) =>
+  options.blocking && !JSPI ? 'this Node has no WebAssembly.Suspending (JSPI)' : false;
 
-for (const [runtime, options, commands] of [
+for (const [runtime, options, commands, by = 'another process'] of [
   ['a WASIX program', {}, X],
   ['a WASI program on the async host', ASYNC, RUNTIMES['a WASI program']],
   ['a WASIX program on the async host', ASYNC, X],
+  ['an Emscripten program the kernel runs itself', KERNEL, EM],
+  ['an Emscripten program the kernel runs itself', KERNEL, EM, 'a process in another tab'],
+  ['an Emscripten program on the async host', ASYNC, EM],
+  ['an Emscripten program on the async host', ASYNC, EM, 'a process in another tab'],
 ])
-  test(`fallocate by ${runtime} keeps what another process wrote past the new end while the call was on its way, on a shared descriptor and on its own`, {
+  test(`fallocate by ${runtime} keeps what ${by} wrote past the new end while the call was on its way, on a shared descriptor and on its own`, {
     timeout: 120_000,
-    skip: options.blocking && !JSPI ? 'this Node has no WebAssembly.Suspending (JSPI)' : false,
+    skip: withoutJspi(options),
   }, async (t) => {
-    const { first, stored } = await tabs(t, options);
+    const { first, second, stored } = await tabs(t, options);
     const got = {};
     for (const [descriptor, { grows }] of Object.entries(DESCRIPTORS)) {
       await first.writeFile('/tmp/f', START);
@@ -189,7 +228,7 @@ for (const [runtime, options, commands] of [
       const growing = first.run(['bash', '-c', script], { cwd: '/tmp' });
       const at = await Promise.race([gate.reached, growing]);
       assert.equal(at, 'held', `the call never reached the resize: ${JSON.stringify(at)}`);
-      await write(first);
+      await write(by === 'another process' ? first : second);
       gate.resume();
       got[descriptor] = [await growing, await stored()];
     }
@@ -322,11 +361,16 @@ export default function () {
 }
 `;
 
-test(
-  "fallocate on a mount whose driver can't grow a file in one step is ENOTSUP and leaves it alone, or succeeds if it is long enough already, and ftruncate still cuts and grows it",
-  TIMEOUT,
-  async (t) => {
-    const { first } = await tabs(t);
+for (const [where, options] of [
+  ['', {}],
+  [', by an Emscripten program the kernel runs itself,', KERNEL],
+  [', by an Emscripten program on the async host,', ASYNC],
+])
+  test(`fallocate on a mount whose driver can't grow a file in one step${where} is ENOTSUP and leaves it alone, or succeeds if it is long enough already, and ftruncate still cuts and grows it`, {
+    timeout: 120_000,
+    skip: withoutJspi(options),
+  }, async (t) => {
+    const { first } = await tabs(t, options);
     const slicc = { filesystems: { plain: { module: 'd.mjs' } } };
     await first.writeFile('/node_modules/plainfs/package.json', JSON.stringify({ slicc }));
     await first.writeFile('/node_modules/plainfs/d.mjs', PLAIN);
@@ -354,8 +398,7 @@ test(
       '',
     ]);
     assert.equal(r.stderr, '');
-  }
-);
+  });
 
 function accessible(file, log) {
   let bytes;

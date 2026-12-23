@@ -17,7 +17,7 @@ import type { DenialHook } from './fs/dac.ts';
 import type { MetaStore } from './fs/meta.ts';
 import { OpfsFs } from './fs/opfs.ts';
 import type { Protection } from './fs/protect.ts';
-import { DEFAULT_USERS, fsError, modeOption, type UsersMode } from './fs/types.ts';
+import { DEFAULT_USERS, emptyWithMode, fsError, modeOption, type UsersMode } from './fs/types.ts';
 import { pidOwner } from './fs/unlinked.ts';
 import type {
   ConnectOptions,
@@ -880,10 +880,7 @@ export async function createNodeKernel(options: NodeKernelOptions = {}): Promise
       const mode = options.mode === undefined ? undefined : modeOption(options.mode);
       const parent = path.slice(0, path.lastIndexOf('/')) || '/';
       await launcher.fs.mkdir(parent, { recursive: true });
-      if (mode !== undefined) {
-        await launcher.fs.writeFile(path, '');
-        await launcher.fs.chmod(path, mode);
-      }
+      if (mode !== undefined) await emptyWithMode(launcher.fs, path, mode);
       await launcher.fs.writeFile(path, data);
     },
     chmod: async (path, mode) => launcher.fs.chmod(path, modeOption(mode)),

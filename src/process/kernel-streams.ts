@@ -1,3 +1,4 @@
+import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import type { DeviceMetaChange, DeviceNodeInfo } from '../kernel/devices.ts';
 import { type HeldMeta, PATH_ONLY, type PollState } from '../kernel/fd-table.ts';
 import type { BinfmtLine, MountLine, ProcessListing, ProcOwner } from '../kernel/proc-info.ts';
@@ -211,7 +212,7 @@ export interface ProcessSys {
     }
   ): number;
 
-  reopen?(fd: number, flags: number): number | null;
+  reopen?(fd: number, flags: number, fresh?: true): number | null;
   fileName?(fd: number): { path: string; orphan?: true; kept?: true };
   seek(fd: number, offset: number, whence: number): number;
 
@@ -237,7 +238,7 @@ export interface ProcessSys {
   fdStat?(fd: number): object | undefined;
   fifoStat?(fd: number): SyncFsBridgeStat | undefined;
   fdResize?(fd: number, size: number, grow?: true): void;
-  fdChmod?(fd: number, mode: number, viaAlias?: true): void;
+  fdChmod?(fd: number, mode: number, viaAlias?: boolean, made?: boolean): void;
   fdChown?(fd: number, uid: number | undefined, gid: number | undefined): void;
   fdUtimes?(fd: number, atimeMs: number | null, mtimeMs: number | null, now: boolean): void;
 
@@ -379,6 +380,16 @@ function datesOf(real: object | undefined): Record<string, Date> {
     if (/^[amc]time(?:Ms)?$/.test(key) && (typeof value === 'string' || typeof value === 'number'))
       dates[key.replace(/Ms$/, '')] = new Date(value);
   return dates;
+}
+
+function namedAttrs(node: ProcessStream['node'], held: object | undefined): object | undefined {
+  try {
+    return node.node_ops?.getattr?.(node);
+  } catch (err) {
+    if (!held) throw err;
+    const { id = 0, mode } = node as typeof node & { id?: number };
+    return { dev: 1, ino: id, mode, nlink: 1, uid: 0, gid: 0, rdev: 0, blksize: 4096 };
+  }
 }
 
 function openMode(flags: number | string): number {
@@ -910,15 +921,17 @@ export class KernelStreams {
     if (kfd === undefined || stream.sliccKernelData) return undefined;
     const name = stream.sliccKernelFile ? this.call(() => this.sys.fileName?.(kfd)) : undefined;
     const detached = name?.orphan || name?.kept;
-    if (detached && mode & O_DIRECTORY) throw new this.Fs.ErrnoError(wasiErrno('ENOTDIR'));
+    const held = name && !detached && !(mode & PATH_ONLY) && heldDirectoryPath(name.path);
+    if ((detached || held) && mode & O_DIRECTORY)
+      throw new this.Fs.ErrnoError(wasiErrno('ENOTDIR'));
     const fresh = this.call(() =>
-      name && !detached && !name.path.startsWith('/dev/')
+      name && !detached && !held && !name.path.startsWith('/dev/')
         ? this.sys.openVfs(name.path, mode & ~O_CREAT, 0, {
             existing: true,
             truncate: !!(mode & O_TRUNC),
             directory: !!(mode & O_DIRECTORY),
           })
-        : this.restarting(() => this.sys.reopen?.(kfd, mode))
+        : this.restarting(() => this.sys.reopen?.(kfd, mode, held || undefined))
     );
     if (fresh == null) {
       if (detached) throw new this.Fs.ErrnoError(wasiErrno('ENOENT'));
@@ -983,10 +996,10 @@ export class KernelStreams {
     if (!size) return undefined;
     const node = stream.node;
     return () => {
-      const base = node.node_ops?.getattr?.(node);
       const live = this.call(() => size.call(this.sys, kfd));
       const real = fdStat && this.call(() => fdStat.call(this.sys, kfd));
-      return { ...base, ...real, ...datesOf(real), size: live };
+      const blocks = Math.ceil(live / 4096) * 8;
+      return { ...namedAttrs(node, real), ...real, ...datesOf(real), size: live, blocks };
     };
   }
 

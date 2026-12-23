@@ -4,7 +4,13 @@ import { attachKernel, createKernel } from '../../dist/index.js';
 import { createNodeKernel } from '../../dist/node.js';
 import { serveKernel } from '../../src/serve.ts';
 
-const ALL = ['connect-sudo-false', 'connect-spawn-false', 'connect-readonly', 'users-remove'];
+const ALL = [
+  'connect-sudo-false',
+  'connect-spawn-false',
+  'connect-readonly',
+  'mount-noother',
+  'users-remove',
+];
 const RESTRICTED = [
   [{ sudo: false }, ['connect-sudo-false']],
   [{ spawn: false }, ['connect-spawn-false']],

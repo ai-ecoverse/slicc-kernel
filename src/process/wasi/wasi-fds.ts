@@ -1367,13 +1367,33 @@ export class WasiFds {
     if (alias === undefined) return undefined;
     if (this.nofollow) throw new WasiError('ELOOP');
     const named = oflags & OFLAGS.TRUNC ? this.heldName(alias) : undefined;
-    if (named !== undefined) return this.open(named, oflags & ~OFLAGS.CREAT, rights, fdflags);
+    if (named !== undefined && !heldDirectoryPath(named))
+      return this.open(named, oflags & ~OFLAGS.CREAT, rights, fdflags);
+    if (named !== undefined && oflags & OFLAGS.DIRECTORY) throw new WasiError('ENOTDIR');
     const { readable, writable } = openAccess(undefined, oflags, rights);
     const flags =
       fileFlags(readable, writable, !!(fdflags & FDFLAGS.APPEND)) |
       (fdflags & FDFLAGS.NONBLOCK ? O_NONBLOCK : 0) |
       (oflags & OFLAGS.TRUNC ? 0o1000 : 0);
+    if (named !== undefined) return this.reopenHeld(alias, named, flags);
     return this.reopen(alias, flags, oflags, rights);
+  }
+
+  reopenHeld(held: number, path: string, flags: number): number {
+    this.followRenames();
+    this.promote(held);
+    const buffer = this.buffers.get(path);
+    if (buffer) this.promoteFiles(buffer);
+    const req = { op: 'fd-reopen' as const, fd: held, flags, fresh: true as const };
+    const fd = this.restarting(() => this.kernel.call(req)) as number;
+    const nonblock = !!(flags & O_NONBLOCK);
+    const append = !!(flags & O_APPEND);
+    const ino = flags & 3 || flags & 0o1000 ? this.openedIno(fd) : undefined;
+    if (flags & 0o1000)
+      (this.fs as { touched?(path?: string, ino?: number): void }).touched?.(path, ino);
+    this.table.set(fd, { type: 'kernel', kind: 'file', nonblock, append, path, ino });
+    this.bump(fd);
+    return fd;
   }
 
   private heldName(fd: number): string | undefined {

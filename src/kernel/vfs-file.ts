@@ -64,7 +64,7 @@ export interface VfsFileFs extends Partial<Pick<KernelFs, 'pread' | 'pwrite' | '
   lstat?(path: string): Promise<unknown>;
   realpath?(path: string, follow: boolean): Promise<string>;
   chown?(path: string, change: OwnerChange): Promise<void>;
-  chmod?(path: string, mode: number): Promise<void>;
+  chmod?(path: string, mode: number, exact?: boolean): Promise<void>;
   links?(path: string): boolean;
   exclusive?<T>(path: string, run: () => Promise<T>): Promise<T>;
 }
@@ -984,6 +984,12 @@ export class VfsNodes implements UnlinkHolder {
     return false;
   }
 
+  reopened(node: VfsNode, writable: boolean): void {
+    node.reopened();
+    node.opens++;
+    if (writable && ++node.writers === 1) this.writing?.(node, true);
+  }
+
   closed(node: VfsNode, writable = false): void {
     node.opens--;
     if (writable && --node.writers === 0) this.writing?.(node, false);
@@ -1485,6 +1491,25 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
   return description(node, opts.orphan ? undefined : nodes, opts, readable, writable);
 }
 
+async function inodeOf(
+  node: VfsNode,
+  nodes: VfsNodes | undefined,
+  named = false
+): Promise<DetachedInode | undefined> {
+  for (;;) {
+    if (node.orphaned) return node.owner;
+    if (!nodes || !(named || nodes.keptNode(node))) return undefined;
+    const { path } = node;
+    const moved = () => node.orphaned || node.path !== path;
+    try {
+      const inode = await nodes.keptInode(node);
+      if (!moved()) return inode;
+    } catch (err) {
+      if (!moved()) throw err;
+    }
+  }
+}
+
 function description(
   node: VfsNode,
   nodes: VfsNodes | undefined,
@@ -1529,19 +1554,16 @@ function description(
         false
       );
     },
-    async reopen(flags, _, authorize) {
-      const owner = node.orphaned
-        ? node.owner
-        : nodes?.keptNode(node)
-          ? await nodes.keptInode(node)
-          : undefined;
+    async reopen(flags, _, authorize, named) {
+      const owner = await inodeOf(node, nodes, named);
       if (!owner) return undefined;
       const error = reopenError(owner, flags);
       if (error) throw new KernelError(error);
       authorize(owner, node.path);
       if (flags & O_TRUNC) await serial(() => node.truncate(0));
       const access = flags & O_ACCMODE;
-      if (nodes) {
+      if (nodes && named) nodes.reopened(node, access !== 0);
+      else if (nodes) {
         node.opens++;
         if (access !== 0) node.writers++;
       }

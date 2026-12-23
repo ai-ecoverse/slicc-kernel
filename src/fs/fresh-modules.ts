@@ -1,5 +1,6 @@
 import {
   type BoundOptions,
+  fullMode,
   type KernelFs,
   normalizePath,
   type PwriteOptions,
@@ -73,8 +74,8 @@ export class FreshModules {
       const want = isModule(bytes) ? 0o111 & ~fresh.umask : 0;
       fresh.setup = false;
       if (want === fresh.added) return;
-      const mode = (await fs.stat(path)).mode & 0o7777;
-      await fs.chmod(path, (mode & ~fresh.added) | want);
+      const mode = fullMode(await fs.stat(path)) & 0o7777;
+      await fs.chmod(path, (mode & ~fresh.added) | want, true);
       fresh.added = want;
     };
     const overrides: Partial<Record<keyof KernelFs, unknown>> = {
@@ -92,11 +93,11 @@ export class FreshModules {
           );
         }
       },
-      chmod: async (path: string, mode: number) => {
+      chmod: async (path: string, mode: number, exact?: boolean) => {
         const fresh = this.fresh.get(normalizePath(path));
         if (fresh?.setup && (mode & 0o7777) === (0o666 & ~fresh.umask)) fresh.setup = false;
         else if (fresh) this.drop(fresh);
-        await fs.chmod(path, mode);
+        await fs.chmod(path, mode, exact);
       },
       rm: async (path: string, options?: Parameters<KernelFs['rm']>[1]) => {
         await fs.rm(path, options);
