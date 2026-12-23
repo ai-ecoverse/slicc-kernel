@@ -466,6 +466,12 @@ const ATTEST_OPS: ReadonlySet<string> = new Set([
   'integrity-revoke',
 ]);
 
+const MOUNT_OPS: ReadonlySet<string> = new Set(['mount', 'umount', 'mounts', 'insert']);
+
+function isMountRequest(req: KernelRequest): req is MountRequest {
+  return MOUNT_OPS.has(req.op);
+}
+
 function isAttestRequest(req: KernelRequest): req is AttestRequest {
   return ATTEST_OPS.has(req.op);
 }
@@ -701,6 +707,14 @@ function processOps(ready: () => Promise<Launcher>, reply: (id: number, body: ob
     }
   }
 
+  async function run(req: RunRequest): Promise<unknown> {
+    return (await ready()).run(req.argv, {
+      ...req.options,
+      onStdout: (bytes) => reply(req.id, { fd: 1, bytes }),
+      onStderr: (bytes) => reply(req.id, { fd: 2, bytes }),
+    });
+  }
+
   async function sudoRun(req: SudoRunKernelRequest): Promise<{ status: number; signal?: number }> {
     const running = await (await ready()).sudoRun(req.replay, req.options);
     reply(req.id, { started: running.pid });
@@ -714,7 +728,7 @@ function processOps(ready: () => Promise<Launcher>, reply: (id: number, body: ob
     return true;
   }
 
-  return { terminal, sudoRun, act: onTerminal };
+  return { terminal, run, sudoRun, act: onTerminal };
 }
 
 function lockHolder(): (locks: LockManagerLike) => Promise<string> {
@@ -951,14 +965,10 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
       return networkOp(await ready(), req, remote);
     }
     if (req.op === 'dial') return dial(await ready(), req);
-    if (req.op === 'mount' || req.op === 'umount' || req.op === 'mounts' || req.op === 'insert')
-      return mountOp(req);
+    if (isMountRequest(req)) return mountOp(req);
     if (req.op === 'terminal') return processes.act(req);
-    return (await ready()).run(req.argv, {
-      ...req.options,
-      onStdout: (bytes) => reply(req.id, { fd: 1, bytes }),
-      onStderr: (bytes) => reply(req.id, { fd: 2, bytes }),
-    });
+    if (req.op === 'run') return processes.run(req);
+    throw fsError('ENOSYS', `unknown op ${String((req as { op: unknown }).op)}`);
   }
 
   const { ask: askGrant, granted } = grantAsker(port);
