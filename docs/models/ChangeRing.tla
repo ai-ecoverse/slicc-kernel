@@ -125,7 +125,7 @@
      src/fs/ranged.ts RangedFile.wrote 839b0770
      src/fs/ranged.ts RangedFile.read 6c7f997b
      src/fs/ranged.ts RangedFile.write 9da4b085
-     src/fs/ranged.ts RangedFile.truncate d15ab928
+     src/fs/ranged.ts RangedFile.truncate 7519e4e1
      src/fs/ranged.ts RangedFile.flush 20b80dc2
      src/fs/pages.ts Pages.missing 3c558f06
      src/fs/pages.ts Pages.partial 702ebbe8
@@ -146,7 +146,7 @@
      src/process/wasi/wasi-fds.ts WasiFds.freshBuffer 8848178a
      src/process/wasi/slicc-lock.ts lockImports 67dfdd69
      src/realm/live-vfs-fs.ts rangedFileOf 5fe7b5e6
-     src/realm/sync-fs-dispatch.ts created a225c211
+     src/realm/sync-fs-dispatch.ts created f3d6a76b
      src/kernel/host-ops.ts recordLock 46934039
      src/kernel/host-ops.ts grantedAcross 7c067f97
      src/kernel/lock-service.ts LockService.fresh 1dcdcea1

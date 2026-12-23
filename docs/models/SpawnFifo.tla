@@ -8,7 +8,7 @@
    requesting the exclusive Web Lock under MountTable.atDirectory. No same-tab naming
    operation competes in this model, so registration and the snapshot of older naming
    operations are internal steps before the grant. Check: spawnOpen validates the held
-   directory and openNamed checks the path and access. checked is an id, not a live handle.
+   directory and openChecked checks the path and access. checked is an id, not a live handle.
    Bind: bindNamedFifo stats the target; FifoTable.bind registers a reader in the table
    keyed by dev:ino and snapshots writeOpens before returning the waiting function. No
    await separates entry creation, incrementing the reader count and notifying waiters.
@@ -46,7 +46,8 @@
    src/mount/mount-fs.ts MountTable.atDirectory cd54c2b0
    src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
    src/kernel/process.ts WasmProcess.spawnOpen ee16676c
-   src/kernel/process.ts WasmProcess.openNamed 3450b8a5
+   src/kernel/process.ts WasmProcess.openNamed a5e93e76
+   src/kernel/process.ts WasmProcess.openChecked 0c9a16fe
    src/kernel/process.ts WasmProcess.bindNamedFifo 1b8e35ca
    src/kernel/process.ts WasmProcess.bindFifo 3b64b7c2
    src/kernel/process.ts WasmProcess.openVfs f040ed38

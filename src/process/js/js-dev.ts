@@ -1,5 +1,5 @@
 import { detachedLinks } from '../../fs/detached-inode.ts';
-import { inShm } from '../../fs/dev-removal.ts';
+import { heldDirectoryPath, inShm } from '../../fs/dev-removal.ts';
 import { bootTime } from '../../kernel/boot-time.ts';
 import {
   BY_ID,
@@ -400,6 +400,7 @@ function* aliasOf(
 ): DevStep<Omit<DevOpened, 'read' | 'write'>> {
   const info = yield* fdInfo(fd, abs);
   const file = info.kind === 'file';
+  let fresh = false;
   if (file) {
     const at = (yield { op: 'fd-vfs-stat', fd }) as {
       path: string;
@@ -407,7 +408,8 @@ function* aliasOf(
       kept?: true;
       stat?: { isSymbolicLink?: boolean };
     };
-    if (!at.orphan && !at.kept && !at.stat?.isSymbolicLink)
+    fresh = !at.orphan && !at.kept && !at.stat?.isSymbolicLink;
+    if (fresh && !heldDirectoryPath(at.path))
       return {
         fd: (yield { ...openRequest(at.path, { ...o, create: false }), flags }) as number,
         file,
@@ -417,6 +419,7 @@ function* aliasOf(
     op: 'fd-reopen',
     fd,
     flags: flags | (file && o.truncate ? 0o1000 : 0),
+    ...(fresh && { fresh }),
   }) as number;
   return { fd: copy, file };
 }

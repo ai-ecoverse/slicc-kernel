@@ -379,6 +379,11 @@ export async function socketSyscall(
       return datagram(req, proc);
   }
 }
+async function connector(proc: SocketProcess): Promise<PeerCred | undefined> {
+  const caller = await proc.caller();
+  const cred = proc.cred?.();
+  return cred && { ...cred, caller };
+}
 async function connect(
   req: Extract<SocketSyscall, { op: 'sock-connect' }>,
   proc: SocketProcess
@@ -397,7 +402,8 @@ async function connect(
   const stamp = proc.net.dials(req.addr)
     ? await proc.caller()
     : proc.net.stampsPeers(req.addr) && (await proc.stamp?.());
-  const dialing = target.connect(req.addr, true, proc.cred?.(), stamp || undefined, true, name);
+  const cred = proc.net.namesConnector(req.addr) ? await connector(proc) : proc.cred?.();
+  const dialing = target.connect(req.addr, true, cred, stamp || undefined, true, name);
   if (req.nonblock) {
     dialing?.catch(() => undefined);
     throw new KernelError('EINPROGRESS');
@@ -651,7 +657,7 @@ async function tlsOverTransport(
     servername.includes(':') && !servername.startsWith('[') ? `[${servername}]` : servername;
   const origin = req.port === 443 ? `https://${host}` : `https://${host}:${req.port}`;
   const stamp = proc.net.originsStamped ? await proc.stamp?.() : undefined;
-  const [mine, theirs] = KernelSocket.pair(proc.net, 'inet', proc.cred?.());
+  const [mine, theirs] = KernelSocket.pair(proc.net, 'inet', await connector(proc));
   theirs.peerStamp = stamp;
   mine.peer = { family: 'inet', host: req.host, port: req.port };
   try {

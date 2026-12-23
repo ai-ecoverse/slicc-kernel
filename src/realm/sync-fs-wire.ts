@@ -108,6 +108,7 @@ export interface SyncFsRequest {
   mtimeMs?: number;
   offset?: number;
   length?: number;
+  grow?: true;
   version?: string;
   handle?: number;
   gen?: number;
@@ -115,6 +116,8 @@ export interface SyncFsRequest {
   uid?: number;
   gid?: number;
   exclusive?: boolean;
+  keepsMode?: true;
+  made?: true;
   identity?: boolean;
   now?: boolean;
   nofollow?: boolean;
@@ -186,7 +189,7 @@ export interface SyncFsBridgeStat {
   gen?: number;
 }
 
-export type SyncFsCreated = SyncFsBridgeStat & { seen?: number };
+export type SyncFsCreated = SyncFsBridgeStat & { seen?: number; hidden?: number };
 
 export interface SyncFsUsage {
   quota: number;
@@ -237,7 +240,7 @@ export interface SyncFsPosixBridge {
   escape?(path: string): string | undefined;
   physicalTop?(top: 'proc' | 'sys'): boolean;
   tops?(): string[] | undefined;
-  chmod(path: string, mode: number): void;
+  chmod(path: string, mode: number, made?: boolean): void;
   utimes(path: string, atimeMs: number, mtimeMs: number, now?: boolean): void;
   lutimes(path: string, atimeMs: number, mtimeMs: number, now?: boolean): void;
   hold?(
@@ -267,7 +270,7 @@ export interface SyncFsPosixBridge {
     exclusive?: boolean
   ): SyncFsCreated | undefined | void;
   mkfifo?(path: string, mode: number): void;
-  copy?(from: string, to: string, mode: number, exclusive: boolean): void;
+  copy?(from: string, to: string, mode: number, exclusive: boolean, keepsMode?: boolean): void;
   chown?(path: string, ...rest: ChownArgs): void;
   owners?: boolean;
   links?: boolean;
@@ -275,7 +278,7 @@ export interface SyncFsPosixBridge {
   statfs?(path?: string): SyncFsUsage | null;
   pread?(path: string, offset: number, length: number, version?: string): Uint8Array;
   pwrite?(path: string, offset: number, bytes: Uint8Array, transfer?: boolean): void;
-  truncate?(path: string, size: number): void;
+  truncate?(path: string, size: number, grow?: boolean): void;
   append?(path: string, bytes: Uint8Array): number;
   identify?(): void;
   identifyNext?(): void;

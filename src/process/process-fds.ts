@@ -14,7 +14,7 @@ import {
 } from '../realm/live-vfs-fs.ts';
 import { withWriteHold } from '../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../version.ts';
-import { signed64 } from './emscripten/i64.ts';
+import { pair64, signed64 } from './emscripten/i64.ts';
 import { descriptorPath } from './fd-path.ts';
 import {
   O_NONBLOCK,
@@ -490,6 +490,7 @@ export interface KernelImports {
   faccessat?: unknown;
   linkat?: unknown;
   truncate64?: unknown;
+  fallocate?: unknown;
   symlinkat?: unknown;
   uname?: unknown;
   utimensat?: unknown;
@@ -526,6 +527,7 @@ export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
   faccessat: '__syscall_faccessat',
   linkat: '__syscall_linkat',
   truncate64: '__syscall_truncate64',
+  fallocate: '__syscall_fallocate',
   symlinkat: '__syscall_symlinkat',
   uname: '__syscall_uname',
   utimensat: '__syscall_utimensat',
@@ -1024,6 +1026,9 @@ function syntheticAttr(mode: number, ino: number, owner?: ProcOwner): object {
 
 interface FdDirNode {
   id?: number;
+  mode?: number;
+  sliccFd?: number;
+  stream_ops?: object;
   node_ops?: {
     lookup?: (parent: FdDirNode, name: string) => FdDirNode;
     readlink?: () => string;
@@ -1061,7 +1066,7 @@ function describeFdDir(Fs: ProcessFs, owner?: () => ProcOwner): void {
               : {}),
         getattr: () => syntheticAttr(LINK_MODE, entry.id ?? 0, owner?.()),
       };
-      return entry;
+      return Object.assign(entry, { mode: CHAR_DEVICE, sliccFd: Number(name), stream_ops: {} });
     },
   };
 }
@@ -1235,6 +1240,7 @@ function fdLink(
   path: string
 ): ProcessStream {
   const node = lookup(path, { follow: false }).node as ProcessStream['node'];
+  if ((node as FdDirNode).sliccFd !== undefined) node.mode = LINK_MODE;
   node.mode ??= LINK_MODE;
   return fs.createStream({
     node,
@@ -1317,7 +1323,13 @@ export function useDevFd(
   };
   Fs.open = (path, flags, mode) => {
     const fd = fdOf(path);
-    if (fd === undefined) return open(path, flags, mode);
+    if (fd === undefined) {
+      const opened = open(path, flags, mode);
+      const linked = (opened.node as FdDirNode | undefined)?.sliccFd;
+      if (linked === undefined) return opened;
+      Fs.closeStream(opened.fd);
+      return Fs.open(`/proc/self/fd/${linked}`, flags, mode);
+    }
     const stream = target(fd);
     if (typeof flags === 'number' && flags & O_PATH) {
       const copy = pathOnly(stream, path, flags, mode);
@@ -1936,6 +1948,40 @@ export function kernelTruncate(
         return length > MAX_LENGTH && Fs?.lookupPath && heap
           ? tooLarge(Fs, heap, path)
           : own(path, ...words);
+      },
+    true
+  );
+}
+
+export function kernelAllocate(
+  imports: WebAssembly.Imports,
+  fs: () => ProcessFs | undefined,
+  sys: Pick<ProcessSys, 'fdResize'>,
+  glue?: KernelImports
+): void {
+  wrapImport(
+    imports,
+    'fallocate',
+    glue,
+    (own) =>
+      (fd, mode, ...words) => {
+        const Fs = fs();
+        const stream = Fs?.getStream(fd);
+        const [at, length] = pair64(words);
+        const size = Number(at + length);
+        const refused = mode !== 0 || at < 0n || length < 0n || !Number.isSafeInteger(size);
+        if (!stream || refused || stream.flags & O_PATH || !(stream.flags & O_ACCMODE))
+          return own(fd, mode, ...words);
+        const kernel = stream.sliccKernelFile ? stream.sliccKernelFd : undefined;
+        const live = (stream.node as Partial<LiveFsNode>).live && Fs?.isFile(stream.node.mode);
+        try {
+          if (kernel !== undefined && sys.fdResize) sys.fdResize(kernel, size, true);
+          else if (kernel === undefined && live && Fs?.sliccGrow) Fs.sliccGrow(stream, size);
+          else return own(fd, mode, ...words);
+          return 0;
+        } catch (err) {
+          return -errnoOf(err);
+        }
       },
     true
   );

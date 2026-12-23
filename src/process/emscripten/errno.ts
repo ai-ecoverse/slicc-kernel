@@ -15,6 +15,7 @@ export const EM = {
   LOOP: 32,
   MLINK: 34,
   NAMETOOLONG: 37,
+  NODEV: 43,
   NOENT: 44,
   NOMEM: 48,
   NOSYS: 52,

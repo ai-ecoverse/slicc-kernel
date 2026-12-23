@@ -9,6 +9,7 @@ import {
   SYNC_FS_READ_ONLY,
   SYNC_FS_REQUEST_TIMEOUT_MS,
   type SyncFsBridgeStat,
+  type SyncFsCreated,
   type SyncFsFileIo,
   type SyncFsPosixBridge,
   type SyncFsRenames,
@@ -367,6 +368,21 @@ function accessMethods(
   };
 }
 
+function createdStat(json: unknown): SyncFsCreated | undefined {
+  const st = parseSyncFsStat(json);
+  if (!st) return undefined;
+  const { seen, hidden } = json as { seen?: unknown; hidden?: unknown };
+  return {
+    ...st,
+    ...(typeof seen === 'number' ? { seen } : {}),
+    ...(typeof hidden === 'number' ? { hidden } : {}),
+  };
+}
+
+function copyFlags(exclusive: boolean, keepsMode?: boolean) {
+  return { ...(exclusive ? { exclusive } : {}), ...(keepsMode ? { keepsMode } : {}) };
+}
+
 export function createSyncFsSabBridge(
   transport: SyncSabTransport,
   opts: BridgeOptions = {}
@@ -420,8 +436,8 @@ export function createSyncFsSabBridge(
       const transferred = owned ? [body.buffer as ArrayBuffer] : [];
       changing({ op: 'pwrite', path, offset, body, ...id }, path, transferred);
     },
-    truncate: (path, length) => {
-      changing({ op: 'truncate', path, length, ...id }, path);
+    truncate: (path, length, grow) => {
+      changing({ op: 'truncate', path, length, ...(grow && { grow }), ...id }, path);
     },
     append: (path, body) => json({ op: 'append', path, body, ...id }, path) as number,
   });
@@ -496,8 +512,8 @@ export function createSyncFsSabBridge(
       if (typeof target !== 'string') throw errnoError('EIO', path);
       return target;
     },
-    chmod: (path, mode) => {
-      changing({ op: 'chmod', path, mode }, path);
+    chmod: (path, mode, made) => {
+      changing({ op: 'chmod', path, mode, ...(made ? { made } : {}) }, path);
     },
     utimes: (path, atimeMs, mtimeMs, now) => {
       changing({ op: 'utimes', path, atimeMs, mtimeMs, ...(now ? { now } : {}) }, path);
@@ -519,17 +535,13 @@ export function createSyncFsSabBridge(
     mkfifo: (path, mode) => {
       run({ op: 'mkfifo', path, mode }, path);
     },
-    copy: (from, to, mode, exclusive) => {
-      run({ op: 'copy', path: from, arg2: to, mode, ...(exclusive ? { exclusive } : {}) }, to);
+    copy: (from, to, mode, exclusive, keepsMode) => {
+      run({ op: 'copy', path: from, arg2: to, mode, ...copyFlags(exclusive, keepsMode) }, to);
     },
     create: (path, mode, opening, exclusive = true) => {
       const flags = { ...(mode !== undefined ? { mode } : {}), ...(opening ? { opening } : {}) };
       const r = run({ op: 'create', path, ...flags, exclusive, identity: true }, path);
-      if (!r.ok || r.kind !== 'json') return undefined;
-      const st = parseSyncFsStat(r.json);
-      if (!st) return undefined;
-      const { seen } = r.json as { seen?: unknown };
-      return typeof seen === 'number' ? { ...st, seen } : st;
+      return r.ok && r.kind === 'json' ? createdStat(r.json) : undefined;
     },
     chown: (path, uid, gid, follow, handle) => {
       const ids = { ...(uid !== undefined ? { uid } : {}), ...(gid !== undefined ? { gid } : {}) };

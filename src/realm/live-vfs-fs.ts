@@ -40,6 +40,7 @@ import {
   ReplacedLookup,
   retryOpenLookup,
   type SyncFsBridgeStat,
+  type SyncFsCreated,
   type SyncFsFileIo,
   type SyncFsPosixBridge,
   type SyncFsUsage,
@@ -95,6 +96,8 @@ interface LiveNodeState {
   handle?: number;
   handles?: Map<number, number>;
   created?: boolean;
+  making?: object | undefined;
+  hidden?: number | undefined;
 }
 
 export interface LiveFsNode {
@@ -203,6 +206,7 @@ export interface LiveFsApi {
   ErrnoError: new (errno: number) => Error & { errno: number };
   closeStream?(fd: number): void;
   doTruncate?(stream: LiveFsStream | null, node: LiveFsNode, size: number): void;
+  sliccGrow?(stream: LiveFsStream, size: number): void;
   sliccTouch?: boolean;
   sliccReading?: LiveFsNode | undefined;
   sliccCred?: LiveCred;
@@ -235,6 +239,7 @@ export interface LiveVfsPlugin {
   node_ops: LiveNodeOps;
   stream_ops: LiveStreamOps;
   flushDirty(): void;
+  follow(node: LiveFsNode): boolean;
 
   mounts: Set<LiveFsMount>;
   handled?: Set<LiveFsNode>;
@@ -771,9 +776,27 @@ function heldRangedIo(node: LiveFsNode, path: () => string): RangedIo {
       fileOperand(node, HOLD_READ, path, (io, p) => io.pread!(p, at, n, version)),
     pwrite: (_: string, at: number, bytes: Uint8Array, transfer?: boolean) =>
       fileOperand(node, HOLD_WRITE, path, (io, p) => io.pwrite!(p, at, bytes, transfer)),
-    truncate: (_: string, size: number) =>
-      fileOperand(node, HOLD_WRITE, path, (io, p) => io.truncate!(p, size)),
+    truncate: (_: string, size: number, grow?: boolean) =>
+      fileOperand(node, HOLD_WRITE, path, (io, p) => io.truncate!(p, size, grow)),
   };
+}
+
+function resizeByName(
+  bridge: SyncFsPosixBridge,
+  path: string,
+  size: number,
+  inPlace: boolean
+): void {
+  if (inPlace && bridge.truncate) {
+    bridge.truncate(path, size);
+    return;
+  }
+  const bytes = new Uint8Array(size);
+  if (size > 0) {
+    const cur = bridge.readFile(path);
+    bytes.set(cur.subarray(0, Math.min(size, cur.length)));
+  }
+  bridge.writeFile(path, bytes);
 }
 
 function checkResize(
@@ -932,12 +955,17 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
     if (!s.orphan) s.stat = undefined;
   }
 
-  function truncate(node: LiveFsNode, size: number, stream?: LiveFsStream | null): void {
+  function truncate(
+    node: LiveFsNode,
+    size: number,
+    stream?: LiveFsStream | null,
+    grow = false
+  ): void {
     checkResize(Fs, node, size, stream, statOf);
     const s = node.live;
     const ranged = s.openCount > 0 ? rangedOf(node) : undefined;
     if (ranged) {
-      const cut = () => call(() => ranged.truncate(size));
+      const cut = () => call(() => ranged.truncate(size, grow));
       followingOnce(cut, () => renames.follow(node, true));
       markDirty(node);
       return;
@@ -945,6 +973,7 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
     if (s.openCount > 0) {
       if (size > 0) ensureLoaded(node);
       else s.loaded = true;
+      if (grow && size <= s.len) return;
       const buf = ensureCapacity(node, size);
       if (size > s.len) buf.fill(0, s.len, size);
       s.len = size;
@@ -952,19 +981,8 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
       return;
     }
 
-    const path = liveNodePath(node);
-    const bridge = bridgeOf(node);
-    if (statOf(node).ranged && bridge.truncate) {
-      call(() => bridge.truncate?.(path, size));
-      s.stat = undefined;
-      return;
-    }
-    const bytes = new Uint8Array(size);
-    if (size > 0) {
-      const cur = call(() => bridgeOf(node).readFile(path));
-      bytes.set(cur.subarray(0, Math.min(size, cur.length)));
-    }
-    call(() => bridgeOf(node).writeFile(path, bytes));
+    const { ranged: inPlace } = statOf(node);
+    call(() => resizeByName(bridgeOf(node), liveNodePath(node), size, inPlace === true));
     s.stat = undefined;
   }
 
@@ -1113,8 +1131,10 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       if (attr.mode !== undefined && attr.mode !== null) {
         if (Fs.isLink(node.mode)) throw new Fs.ErrnoError(wasiErrno('EOPNOTSUPP'));
         const perm = attr.mode & PERM_MASK;
-        if (perm !== (node.mode & PERM_MASK)) {
-          metadataCall(() => bridgeOf(node).chmod(path, perm));
+        const { making, hidden = 0 } = node.live;
+        const made = making !== undefined && making === opening.get(Fs);
+        if (perm !== ((made ? node.mode | hidden : node.mode) & PERM_MASK)) {
+          metadataCall(() => bridgeOf(node).chmod(path, perm, made));
           node.mode = (node.mode & ~PERM_MASK) | perm;
         }
       }
@@ -1150,14 +1170,15 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       const path = childPath(parent, name);
       const bridge = bridgeOf(parent);
       const perm = mode & PERM_MASK;
+      let made: SyncFsCreated | undefined;
       if (Fs.isDir(mode)) {
         call(() => bridge.mkdir(path, perm));
       } else if (Fs.isFile(mode)) {
         const exclusive = opening.get(h.Fs)?.exclusive;
-        call(() =>
+        made = call(() =>
           bridge.create
-            ? bridge.create(path, perm, exclusive !== undefined, exclusive)
-            : bridge.writeFile(path, new Uint8Array(0))
+            ? bridge.create(path, perm, exclusive !== undefined, exclusive) || undefined
+            : void bridge.writeFile(path, new Uint8Array(0))
         );
       } else if ((mode & S_IFMT) === S_IFIFO && bridge.mkfifo) {
         call(() => bridge.mkfifo?.(path, mode & PERM_MASK));
@@ -1176,6 +1197,8 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
 
       node.live.stat = undefined;
       if (Fs.isFile(mode)) node.live.created = true;
+      if (made?.hidden !== undefined)
+        Object.assign(node.live, { making: opening.get(Fs), hidden: made.hidden });
       return node;
     },
     rename(oldNode, newDir, newName) {
@@ -1679,6 +1702,10 @@ export function createLiveVfsPlugin(Fs: LiveFsApi): LiveVfsPlugin {
   const ops: LiveOpsTables = {};
   const h = createHelpers(Fs, ops);
   trackOpenFlags(Fs);
+  Fs.sliccGrow = (stream, size) => {
+    h.truncate(stream.node, size, stream, true);
+    if (!stream.node.live.orphan) stream.node.live.stat = undefined;
+  };
   const doTruncate = Fs.doTruncate?.bind(Fs);
   if (doTruncate) {
     Fs.doTruncate = (stream, node, size) => {
@@ -1719,6 +1746,7 @@ export function createLiveVfsPlugin(Fs: LiveFsApi): LiveVfsPlugin {
     stream_ops: streamOps,
     handled: h.handled,
     flushDirty: () => h.flushDirty(),
+    follow: (node) => h.follow(node),
     mount(mount) {
       const st = h.call(() => mount.opts.bridge.stat(mount.opts.root));
       h.watchRenames(mount.opts.bridge);
@@ -1991,7 +2019,9 @@ function guardStaleNodes(Fs: LiveMountFsApi, plugin: LiveVfsPlugin): void {
   Fs.lookupNode = (parent, name) => {
     const view = parent.live ? liveBridge(parent).changes : undefined;
     const before = view?.now() ?? 0;
-    const node = lookupNode(parent, name);
+    const found = lookupNode(parent, name);
+    const renamed = ownedBy(plugin, found) && found.live.openCount > 0 && plugin.follow(found);
+    const node = renamed ? lookupNode(parent, name) : found;
     if (!ownedBy(plugin, node)) return node;
     const pendingOpen =
       node.live.pendingIdentity && !node.live.created && opening.get(Fs)?.exclusive === false;

@@ -18,7 +18,8 @@ const MAX_GID = 0xfffffffe;
 const USERS_GROUP = 'users';
 const HOME_DIR = /^\/home\/[^/]+$/;
 export const SYSTEM_PNPM_HOME = '/usr/local/share/pnpm';
-export const PNPM_CONFIG = 'minimumReleaseAge: 1440\n';
+export const PNPM_CONFIG =
+  "minimumReleaseAge: 1440\nminimumReleaseAgeExclude:\n  - '@ai-ecoverse/*'\n";
 
 export interface Account {
   name: string;
@@ -249,7 +250,7 @@ export class UserDb {
     const pnpm = `${row.home}/.local/share/pnpm`;
     if (!(await this.fs.exists(pnpm))) {
       await this.fs.mkdir(pnpm, made);
-      await this.fs.chmod(pnpm, row.name.startsWith('scoop-') ? 0o750 : 0o700);
+      await this.fs.chmod(pnpm, row.name.startsWith('scoop-') ? 0o750 : 0o700, true);
     }
     const config = `${row.home}/.config/pnpm/config.yaml`;
     if (!(await this.fs.exists(config))) {

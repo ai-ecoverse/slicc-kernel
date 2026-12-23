@@ -7,6 +7,7 @@ const chrome = await launch();
 after(() => chrome.close());
 
 const N = 50;
+
 const CAP_MS = 100;
 const IN_FLIGHT_MS = 25;
 

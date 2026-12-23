@@ -8,6 +8,7 @@ const chrome = await launch();
 after(() => chrome.close());
 
 const N = 40;
+
 const turn = (n) => `'/root/ap/t%d' % (${n})`;
 const appender = [
   'import os',

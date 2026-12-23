@@ -35,7 +35,10 @@ export interface MkdirOptions extends Partial<CheckedParent> {
   owner?: NewOwner;
 }
 
+export const HIDDEN_BITS = Symbol('permission bits a mount hides');
+
 export interface FsStat {
+  [HIDDEN_BITS]?: number;
   [directoryRef]?: object | null;
   [fileRef]?: object;
   [publishForOpen]?: () => Promise<void>;
@@ -63,6 +66,14 @@ export interface FsStat {
   uid?: number;
   gid?: number;
   fat?: true;
+}
+
+export const fullMode = (st: FsStat): number => st.mode | (st[HIDDEN_BITS] ?? 0);
+
+export async function emptyWithMode(fs: KernelFs, path: string, mode: number): Promise<void> {
+  const made = !(await fs.exists(path));
+  await fs.writeFile(path, '');
+  await fs.chmod(path, mode, made);
 }
 
 export type UsersMode = 'off' | 'report' | 'enforce';
@@ -172,7 +183,7 @@ export interface KernelFs {
   crossings?(mounted: (path: string) => boolean): void;
   ancestry?(path: string): Promise<Array<Perm | undefined>>;
   hasOwner?(path: string): Promise<boolean>;
-  chmod(path: string, mode: number): Promise<void>;
+  chmod(path: string, mode: number, exact?: boolean): Promise<void>;
   chmodDirectory?(
     ref: object,
     mode: DirectoryMode,
@@ -197,7 +208,7 @@ export interface KernelFs {
     transfer?: boolean,
     options?: PwriteOptions
   ): Promise<void>;
-  truncate?(path: string, size: number, options?: BoundOptions): Promise<void>;
+  truncate?(path: string, size: number, options?: TruncateOptions): Promise<void>;
   protect?(prefixes: readonly string[], versions?: boolean): void;
   unguarded?(): KernelFs;
   noLinks?(): KernelFs;
@@ -274,6 +285,10 @@ export interface PeerKeeps {
 
 export interface BoundOptions {
   bound?: object;
+}
+
+export interface TruncateOptions extends BoundOptions {
+  grow?: true;
 }
 
 export interface PwriteOptions extends BoundOptions {

@@ -1,6 +1,6 @@
 import { renameWait } from '../../fs/changes.ts';
 import { type DetachedShown, detachedInode } from '../../fs/detached-inode.ts';
-import { heldDirectoryPath, inSys } from '../../fs/dev-removal.ts';
+import { heldDirectoryPath, inDevTree, inSys } from '../../fs/dev-removal.ts';
 import { MAX_LINKS } from '../../fs/limits.ts';
 import { linkedWatch } from '../../fs/ranged.ts';
 import { parentOf } from '../../fs/walk.ts';
@@ -1366,12 +1366,50 @@ export class WasiFds {
     const alias = stdioAlias(path);
     if (alias === undefined) return undefined;
     if (this.nofollow) throw new WasiError('ELOOP');
+    const named = oflags & OFLAGS.TRUNC ? this.heldName(alias) : undefined;
+    if (named !== undefined && !heldDirectoryPath(named))
+      return this.open(named, oflags & ~OFLAGS.CREAT, rights, fdflags);
+    if (named !== undefined && oflags & OFLAGS.DIRECTORY) throw new WasiError('ENOTDIR');
     const { readable, writable } = openAccess(undefined, oflags, rights);
     const flags =
       fileFlags(readable, writable, !!(fdflags & FDFLAGS.APPEND)) |
       (fdflags & FDFLAGS.NONBLOCK ? O_NONBLOCK : 0) |
       (oflags & OFLAGS.TRUNC ? 0o1000 : 0);
+    if (named !== undefined) return this.reopenHeld(alias, named, flags);
     return this.reopen(alias, flags, oflags, rights);
+  }
+
+  reopenHeld(held: number, path: string, flags: number): number {
+    this.followRenames();
+    this.promote(held);
+    const buffer = this.buffers.get(path);
+    if (buffer) this.promoteFiles(buffer);
+    const req = { op: 'fd-reopen' as const, fd: held, flags, fresh: true as const };
+    const fd = this.restarting(() => this.kernel.call(req)) as number;
+    const nonblock = !!(flags & O_NONBLOCK);
+    const append = !!(flags & O_APPEND);
+    const ino = flags & 3 || flags & 0o1000 ? this.openedIno(fd) : undefined;
+    if (flags & 0o1000)
+      (this.fs as { touched?(path?: string, ino?: number): void }).touched?.(path, ino);
+    this.table.set(fd, { type: 'kernel', kind: 'file', nonblock, append, path, ino });
+    this.bump(fd);
+    return fd;
+  }
+
+  private heldName(fd: number): string | undefined {
+    const e = this.get(fd);
+    let path: string | undefined;
+    if (e.type === 'file') path = e.file.buffer.isOrphan() ? undefined : e.file.path;
+    else if (e.type === 'kernel' && this.kind(fd, e) === 'file') {
+      const held = this.kernel.call({ op: 'fd-vfs-stat', fd }) as {
+        path: string;
+        orphan?: boolean;
+        kept?: boolean;
+        stat?: { isSymbolicLink?: boolean };
+      };
+      if (!held.orphan && !held.kept && !held.stat?.isSymbolicLink) path = held.path;
+    }
+    return path === undefined || inDevTree(path) ? undefined : path;
   }
 
   private escaped(path: string, oflags: number, rights: bigint): string | undefined {

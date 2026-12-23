@@ -64,7 +64,7 @@ export interface VfsFileFs extends Partial<Pick<KernelFs, 'pread' | 'pwrite' | '
   lstat?(path: string): Promise<unknown>;
   realpath?(path: string, follow: boolean): Promise<string>;
   chown?(path: string, change: OwnerChange): Promise<void>;
-  chmod?(path: string, mode: number): Promise<void>;
+  chmod?(path: string, mode: number, exact?: boolean): Promise<void>;
   links?(path: string): boolean;
   exclusive?<T>(path: string, run: () => Promise<T>): Promise<T>;
 }
@@ -96,8 +96,6 @@ export interface VfsFileOptions {
   pin?: VersionPin;
 
   truncate?: boolean;
-
-  create?: boolean;
 
   id?: string;
 
@@ -150,8 +148,6 @@ export class VfsNode {
 
   writers = 0;
 
-  private missing = false;
-
   made = false;
 
   private revoked: 'EIO' | 'ESTALE' | false = false;
@@ -186,7 +182,7 @@ export class VfsNode {
       pread: (path, offset, length, version) => io.pread(path, offset, length, version, via),
       pwrite: (path, offset, bytes, transfer) =>
         io.pwrite(path, offset, bytes, transfer, { create: false, ...via }),
-      truncate: (path, size) => io.truncate(path, size, via),
+      truncate: (path, size, options) => io.truncate(path, size, { ...options, ...via }),
     };
   }
 
@@ -356,7 +352,6 @@ export class VfsNode {
         if (this.path !== at) continue;
         if (!this.made) throw new KernelError(onFd ? 'EIO' : 'ENOENT');
         this.data = new Uint8Array(0);
-        this.missing = true;
       }
       this.length = this.data.length;
     }
@@ -383,23 +378,7 @@ export class VfsNode {
     this.ranged = undefined;
     this.data = new Uint8Array(contents);
     this.length = this.data.length;
-    this.missing = false;
     this.markDirty();
-  }
-
-  async materialize(): Promise<void> {
-    if (await this.prepare()) return;
-    if (!this.missing || this.orphaned) return;
-    this.missing = false;
-    await this.fs.writeFile(
-      this.path,
-      (this.data as Uint8Array).slice(0, this.length),
-      undefined,
-      this.via
-    );
-    if (this.bound === undefined && this.fs.bindsFiles)
-      this.bound = (await this.fs.stat?.(this.path).catch(() => undefined))?.[fileRef];
-    if (!this.dirty) this.data = undefined;
   }
 
   async size(): Promise<number> {
@@ -583,15 +562,17 @@ export class VfsNode {
     return bytes.length;
   }
 
-  async truncate(size: number, opening = false): Promise<void> {
+  async truncate(size: number, opening = false, grow = false): Promise<void> {
     await this.settled();
     await this.fits(size);
     const ranged = await this.prepare();
     if (ranged) {
-      if (!opening || ranged.size() !== size) await this.followed(() => ranged.truncate(size));
+      if (!opening || ranged.size() !== size)
+        await this.followed(() => ranged.truncate(size, grow));
       this.markDirty();
       return;
     }
+    if (grow && size <= (this.detached?.size() ?? this.length)) return;
     if (this.detached) {
       this.detached.truncate(size);
       this.markDirty();
@@ -775,15 +756,27 @@ export class VfsNodes implements UnlinkHolder {
     return found;
   }
 
-  async claimed(path: string, op: () => Promise<void>): Promise<void> {
+  async claimed(path: string, op: () => Promise<void>, over = false): Promise<void> {
     const held = this.heldAcross(path);
-    for (const [, node] of held)
+    for (const [, node] of over ? [] : held)
       if (node.bound === undefined && (await node.serial(async () => node.holds())))
         throw fsError('EEXIST', path);
     const retire = this.retiring?.(path);
     await op();
     if (retire && !retire()) return;
     for (const [nodes, node] of held) await node.serial(async () => nodes.displaced(path, node));
+  }
+
+  async createNew(path: string, owner: NewOwner): Promise<boolean> {
+    const { createExclusive } = this.fs as Partial<Pick<KernelFs, 'createExclusive'>>;
+    if (!createExclusive) throw fsError('ENOTSUP', path);
+    try {
+      await this.claimed(path, () => createExclusive.call(this.fs, path, owner), true);
+      return true;
+    } catch (err) {
+      if (errCode(err) !== 'EEXIST') throw err;
+      return false;
+    }
   }
 
   private async claim(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
@@ -991,6 +984,12 @@ export class VfsNodes implements UnlinkHolder {
     return false;
   }
 
+  reopened(node: VfsNode, writable: boolean): void {
+    node.reopened();
+    node.opens++;
+    if (writable && ++node.writers === 1) this.writing?.(node, true);
+  }
+
   closed(node: VfsNode, writable = false): void {
     node.opens--;
     if (writable && --node.writers === 0) this.writing?.(node, false);
@@ -1174,9 +1173,9 @@ export async function refuseReadonly(
   path: string,
   flags: number,
   opts: { create?: boolean; truncate?: boolean } = {}
-): Promise<void> {
+): Promise<boolean | undefined> {
   const writes = (flags & O_ACCMODE) !== 0 || opts.truncate === true;
-  if ((!writes && !opts.create) || !fs.stat) return;
+  if ((!writes && !opts.create) || !fs.stat) return undefined;
   const stat = (p: string) =>
     fs.stat?.(p).catch((err: unknown) => {
       const code = (err as { code?: unknown } | null)?.code;
@@ -1184,9 +1183,10 @@ export async function refuseReadonly(
       throw err;
     });
   const own = await stat(path);
-  if (own && !writes) return;
+  if (own && !writes) return true;
   const st = own ?? (await stat(await targetDir(fs, path)));
   if (st?.readonly) throw new KernelError('EROFS');
+  return own !== undefined;
 }
 
 const baseName = (path: string) => path.slice(path.lastIndexOf('/') + 1);
@@ -1491,6 +1491,25 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
   return description(node, opts.orphan ? undefined : nodes, opts, readable, writable);
 }
 
+async function inodeOf(
+  node: VfsNode,
+  nodes: VfsNodes | undefined,
+  named = false
+): Promise<DetachedInode | undefined> {
+  for (;;) {
+    if (node.orphaned) return node.owner;
+    if (!nodes || !(named || nodes.keptNode(node))) return undefined;
+    const { path } = node;
+    const moved = () => node.orphaned || node.path !== path;
+    try {
+      const inode = await nodes.keptInode(node);
+      if (!moved()) return inode;
+    } catch (err) {
+      if (!moved()) throw err;
+    }
+  }
+}
+
 function description(
   node: VfsNode,
   nodes: VfsNodes | undefined,
@@ -1504,8 +1523,7 @@ function description(
       openError ??= { err };
     });
   };
-  if (opts.create || opts.truncate) node.made = true;
-  if (opts.create) atOpen(() => node.materialize());
+  if (opts.truncate) node.made = true;
   if (opts.truncate) atOpen(() => node.truncate(0, true));
   const takeOpenError = (): void => {
     if (!openError) return;
@@ -1536,19 +1554,16 @@ function description(
         false
       );
     },
-    async reopen(flags, _, authorize) {
-      const owner = node.orphaned
-        ? node.owner
-        : nodes?.keptNode(node)
-          ? await nodes.keptInode(node)
-          : undefined;
+    async reopen(flags, _, authorize, named) {
+      const owner = await inodeOf(node, nodes, named);
       if (!owner) return undefined;
       const error = reopenError(owner, flags);
       if (error) throw new KernelError(error);
       authorize(owner, node.path);
       if (flags & O_TRUNC) await serial(() => node.truncate(0));
       const access = flags & O_ACCMODE;
-      if (nodes) {
+      if (nodes && named) nodes.reopened(node, access !== 0);
+      else if (nodes) {
         node.opens++;
         if (access !== 0) node.writers++;
       }
@@ -1596,10 +1611,10 @@ function description(
         if (!writable) throw new KernelError('EBADF');
         return node.pwrite(bytes, at);
       }),
-    resize: (size) =>
+    resize: (size, grow) =>
       serial(() => {
         if (!writable) throw new KernelError('EBADF');
-        return node.truncate(size);
+        return node.truncate(size, false, grow);
       }),
     stat: () =>
       serial(async () => ({

@@ -12,6 +12,7 @@ export interface DriverCapabilities {
   owners?: boolean;
   linkTimes?: boolean;
   ranges?: boolean;
+  growth?: boolean;
   sessions?: boolean;
   listingStats?: boolean;
   caseInsensitive?: boolean;
@@ -101,6 +102,7 @@ export type DriverCall =
       mtime?: number;
       atime?: number;
       size?: number;
+      grow?: true;
       uid?: number;
       gid?: number;
     }

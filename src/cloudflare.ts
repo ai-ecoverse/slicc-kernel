@@ -1,5 +1,6 @@
 import { HOST_SOURCE, PROCESS_SOURCE } from 'slicc:cloudflare-sources';
 import { remoteWorker } from './async/remote-worker.ts';
+import { kernelSupports, supported } from './capabilities.ts';
 import { checkedLease, leaseHook } from './cdp/lease.ts';
 import type { MessagePortLike } from './client/protocol.ts';
 import { type ServedClient, serveClient } from './client/serve-client.ts';
@@ -18,7 +19,7 @@ import { PIECE_BYTES } from './cloudflare/rpc-pack.ts';
 import { sqliteMeta } from './cloudflare/sqlite-meta.ts';
 import { sqliteRoot } from './cloudflare/sqlite-root.ts';
 import { OpfsFs } from './fs/opfs.ts';
-import { DEFAULT_USERS, fsError, modeOption } from './fs/types.ts';
+import { DEFAULT_USERS, emptyWithMode, fsError, modeOption } from './fs/types.ts';
 import type { ConnectOptions } from './index.ts';
 import { dmiOption } from './kernel/dmi.ts';
 import { type EmbedderHook, kindsOf } from './kernel/embedder.ts';
@@ -29,6 +30,7 @@ import { Launcher, type ModuleUrl, tagOption } from './launcher.ts';
 import { isMemoryRoot, memoryRoot } from './node/memory-root.ts';
 import { localPorts } from './ports.ts';
 import { signalNumber } from './serve.ts';
+import { withheldBy } from './withheld.ts';
 
 export {
   CDP_LEASE_VERSION,
@@ -198,10 +200,12 @@ let sessions = 0;
 function client(
   launcher: Launcher,
   clients: Set<ServedClient>,
-  { user, tag, requests, devices }: ConnectOptions,
+  { user, tag, requests, devices, ...limits }: ConnectOptions,
   flush: () => void
 ): MessagePort {
   tagOption(tag);
+  supported(limits, kernelSupports);
+  const withheld = withheldBy({ ...limits, requests, devices });
   const session = ++sessions;
   const endLease = launcher.cdp.bindClient(session, tag, requests || devices);
   const ports = launcher.ports();
@@ -211,6 +215,7 @@ function client(
     launcher: async () => launcher,
     signal: signalNumber,
     session,
+    withheld,
     ...(requests === 'attach' ? { attachRequests: true } : {}),
     ...(user !== undefined ? { user } : {}),
     ...(tag !== undefined ? { tag } : {}),
@@ -355,10 +360,7 @@ export async function createCloudflareKernel(
       const mode = writeOptions.mode === undefined ? undefined : modeOption(writeOptions.mode);
       const parent = path.slice(0, path.lastIndexOf('/')) || '/';
       await launcher.fs.mkdir(parent, { recursive: true });
-      if (mode !== undefined) {
-        await launcher.fs.writeFile(path, '');
-        await launcher.fs.chmod(path, mode);
-      }
+      if (mode !== undefined) await emptyWithMode(launcher.fs, path, mode);
       await launcher.fs.writeFile(path, data).finally(flush);
     },
     chmod: async (path, mode) => launcher.fs.chmod(path, modeOption(mode)).finally(flush),
@@ -379,6 +381,7 @@ export async function createCloudflareKernel(
       addMember: (group, user) => guard(() => launcher.users.addMember(group, user)),
       removeMember: (group, user) => guard(() => launcher.users.removeMember(group, user)),
     },
+    supports: (name) => !terminated && kernelSupports(name),
     async connect(connectOptions = {}) {
       if (terminated) throw new Error(TERMINATED);
       const { user } = connectOptions;

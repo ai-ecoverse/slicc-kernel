@@ -15,6 +15,7 @@ import {
   type Walked,
   X_OK,
 } from './access.ts';
+import { generatedDev } from './dev-removal.ts';
 import { chain, inGroup } from './owners.ts';
 import {
   type CreateTarget,
@@ -227,6 +228,11 @@ async function readsAs(g: Guard, op: string, path: string, shown: string): Promi
   if (target !== undefined) await need(g, op, target, R_OK, { directory: false }, shown);
 }
 
+export async function reopenable(g: Guard, path: string, want: number): Promise<void> {
+  if (want & W_OK) await fence(g, 'open', path);
+  if (want & R_OK) await readsAs(g, 'open', path, path);
+}
+
 function entryIn(dir: Walked, path: string): string {
   return joinName(dir.path, path.slice(path.lastIndexOf('/') + 1));
 }
@@ -418,6 +424,7 @@ export async function exclusiveEntryTarget(
 export async function followedCreationTarget(g: Guard, path: string): Promise<CreateTarget> {
   await fence(g, 'create', path);
   const leaf = await need(g, 'create', path, 0, { follow: true });
+  if (generatedDev(leaf.path)) throw fsError('ENOENT', path);
   const target = leaf.denied === undefined ? leaf.path : await realTarget(g.fs, path);
   return exclusiveEntryTarget(g, 'create', target);
 }
@@ -637,6 +644,7 @@ export async function creatable(
 ): Promise<void> {
   await fence(g, op, path);
   const target = await need(g, op, path, 0);
+  if (generatedDev(target.path)) throw fsError('ENOENT', path);
   if (target.denied !== undefined) return;
   const parent = await parentAccess(g, parentOf(target.path), refreshed);
   const denied = await unwritable(g, op, path, parent);
