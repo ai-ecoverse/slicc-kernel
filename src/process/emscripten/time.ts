@@ -432,6 +432,7 @@ export function timeImports(ctx: EmContext): WebAssembly.ModuleImports {
         i32(tm),
         0
       );
+      if (Number.isNaN(time)) return -1n;
       const date = new Date(time);
       put(tm + 24, date.getUTCDay());
       const start = Date.UTC(date.getUTCFullYear(), 0, 1, 0, 0, 0, 0);

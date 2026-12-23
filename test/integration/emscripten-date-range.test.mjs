@@ -45,9 +45,32 @@ const fills = (name, seconds, year, code) => `${call(name, seconds, false)}
     (if (i32.ne (i32.load (i32.const 1044)) (i32.const ${year - 1900}))
       (then (return (i32.const ${code}))))`;
 
+const setYear = (year) => `
+    (memory.fill (i32.const 1024) (i32.const 0) (i32.const 44))
+    (i32.store (i32.const 1036) (i32.const 1))
+    (i32.store (i32.const 1044) (i32.const ${year - 1900}))
+    (i32.store (i32.const 1048) (i32.const 77))
+    (i32.store (i32.const 1052) (i32.const 77))`;
+
+const converts = (year, seconds, weekDay, code) => `${setYear(year)}
+    (if (i64.ne (call $timegm (i32.const 1024)) (i64.const ${seconds}))
+      (then (return (i32.const ${code}))))
+    (if (i32.ne (i32.load (i32.const 1048)) (i32.const ${weekDay}))
+      (then (return (i32.const ${code}))))
+    (if (i32.load (i32.const 1052)) (then (return (i32.const ${code}))))`;
+
+const refuses = (year, code) => `${setYear(year)}
+    (if (i64.ne (call $timegm (i32.const 1024)) (i64.const -1))
+      (then (return (i32.const ${code}))))
+    (if (i32.or
+          (i32.ne (i32.load (i32.const 1048)) (i32.const 77))
+          (i32.ne (i32.load (i32.const 1052)) (i32.const 77)))
+      (then (return (i32.const ${code}))))`;
+
 const program = (returns, body) => `(module
   (import "env" "_gmtime_js" (func $gmtime (param i64 i32) ${returns ? '(result i32)' : ''}))
   (import "env" "_localtime_js" (func $localtime (param i64 i32) ${returns ? '(result i32)' : ''}))
+  (import "env" "_timegm_js" (func $timegm (param i32) (result i64)))
   (memory (export "memory") 2)
   (table (export "__indirect_function_table") 1 funcref)
   (global $sp (mut i32) (i32.const 65536))
@@ -77,6 +100,10 @@ const VOID = NAMES.flatMap((name, i) => [
   fills(name, 1000000000n, 2001, i * 10 + 1),
   zeroes(name, LAST + 1n, i * 10 + 2),
 ]).join('');
+
+const TIMEGM = [converts(2001, 978307200n, 1, 31), refuses(300000, 32), refuses(-300000, 33)].join(
+  ''
+);
 
 async function runWat(t, options, wat) {
   const kernel = await createNodeKernel({ users: 'off', ...options });
@@ -115,7 +142,44 @@ for (const [where, options] of ROUTES) {
     assert.match(past.stderr, /^date: time .?8640000000001.? is out of range\n$/);
   });
 
+  test(`jq ${where} gives its own error for a date JavaScript cannot represent (#2875)`, {
+    ...TIMEOUT,
+    skip,
+  }, async (t) => {
+    const kernel = await createNodeKernel({ users: 'off', ...options });
+    t.after(() => kernel.terminate());
+    const jq = new URL('../../node_modules/@ai-ecoverse/wasm-jq/', import.meta.url);
+    for (const file of ['package.json', 'bin/jq', 'bin/jq.wasm'])
+      await kernel.writeFile(
+        `/node_modules/@ai-ecoverse/wasm-jq/${file}`,
+        await readFile(new URL(file, jq))
+      );
+    const mktime = (year) =>
+      kernel.run(['jq', '-nc', `[${year},0,1,0,0,0,0,0]|mktime`], { cwd: '/' });
+    assert.deepEqual(await mktime(2001), { status: 0, stdout: '978307200\n', stderr: '' });
+    assert.deepEqual(await mktime(300000), {
+      status: 5,
+      stdout: '',
+      stderr: 'jq: error (at <unknown>): invalid gmtime representation\n',
+    });
+  });
+
   if (options.emscripten === 'glue') continue;
+
+  for (const [version, returns] of [
+    [6, true],
+    [4, false],
+  ])
+    test(`timegm returns -1 to an Emscripten ${version} program ${where} for a year without a date and leaves its fields alone (#2875)`, {
+      ...TIMEOUT,
+      skip,
+    }, async (t) => {
+      assert.deepEqual(await runWat(t, options, program(returns, TIMEGM)), {
+        status: 0,
+        stdout: '',
+        stderr: '',
+      });
+    });
 
   test(`gmtime and localtime tell an Emscripten 6 program ${where} which times have no date (#2875)`, {
     ...TIMEOUT,
