@@ -1929,9 +1929,37 @@ function tooLarge(Fs: TruncateFs, heap: WebAssembly.Memory, path: number): numbe
   }
 }
 
+function truncateAlias(
+  Fs: ProcessFs,
+  heap: WebAssembly.Memory,
+  path: number,
+  length: bigint,
+  sys: Pick<ProcessSys, 'fdTruncate'>
+): number {
+  const refused = -wasiErrno('EINVAL');
+  try {
+    const captured = capturePath(Fs as unknown as AccessFs, heap, path);
+    if (captured === null || typeof captured === 'number') return refused;
+    const abs = operandPath(Fs as unknown as AccessFs, AT_FDCWD, captured.name);
+    const node = Fs.lookupPath?.(abs, { follow: true }).node as FdDirNode | undefined;
+    const stream = node?.sliccFd === undefined ? undefined : Fs.getStream(node.sliccFd);
+    if (!stream || !Fs.isFile(stream.node.mode)) return refused;
+    if (length > MAX_LENGTH) return -wasiErrno('EFBIG');
+    const kernel = stream.sliccKernelFile ? stream.sliccKernelFd : undefined;
+    if (kernel !== undefined && sys.fdTruncate) sys.fdTruncate(kernel, Number(length));
+    else if (kernel === undefined && (stream.node as Partial<LiveFsNode>).live && Fs.sliccCut)
+      Fs.sliccCut(stream.node, Number(length));
+    else return refused;
+    return 0;
+  } catch (err) {
+    return -errnoOf(err);
+  }
+}
+
 export function kernelTruncate(
   imports: WebAssembly.Imports,
   fs: () => ProcessFs | undefined,
+  sys: Pick<ProcessSys, 'fdTruncate'>,
   memory: () => WebAssembly.Memory | undefined,
   glue?: KernelImports
 ): void {
@@ -1945,12 +1973,32 @@ export function kernelTruncate(
         if (length < 0n) return -wasiErrno('EINVAL');
         const Fs = fs() as TruncateFs | undefined;
         const heap = memory();
-        return length > MAX_LENGTH && Fs?.lookupPath && heap
-          ? tooLarge(Fs, heap, path)
-          : own(path, ...words);
+        if (!Fs?.lookupPath || !heap) return own(path, ...words);
+        const result = length > MAX_LENGTH ? tooLarge(Fs, heap, path) : own(path, ...words);
+        return result === -wasiErrno('EINVAL')
+          ? truncateAlias(Fs as unknown as ProcessFs, heap, path, length, sys)
+          : result;
       },
     true
   );
+}
+
+function refusedAllocation(
+  Fs: ProcessFs,
+  fd: number,
+  mode: number,
+  at: bigint,
+  length: bigint
+): string | undefined {
+  const stream = Fs.getStream(fd);
+  if (!stream || stream.flags & O_PATH) return 'EBADF';
+  if (at < 0n || length <= 0n) return 'EINVAL';
+  if (mode !== 0) return 'ENOTSUP';
+  if (Fs.isDir(stream.node.mode) || !(stream.flags & O_ACCMODE)) return 'EBADF';
+  const shown = (Fs.fstat?.(fd) as { mode?: number } | undefined)?.mode ?? stream.node.mode;
+  if ((shown & S_IFMT_BITS) === S_IFIFO_BITS) return 'ESPIPE';
+  if (!Fs.isFile(shown)) return 'ENODEV';
+  return Number.isSafeInteger(Number(at + length)) ? undefined : 'EFBIG';
 }
 
 export function kernelAllocate(
@@ -1969,9 +2017,9 @@ export function kernelAllocate(
         const stream = Fs?.getStream(fd);
         const [at, length] = pair64(words);
         const size = Number(at + length);
-        const refused = mode !== 0 || at < 0n || length < 0n || !Number.isSafeInteger(size);
-        if (!stream || refused || stream.flags & O_PATH || !(stream.flags & O_ACCMODE))
-          return own(fd, mode, ...words);
+        if (!Fs) return own(fd, mode, ...words);
+        const refused = refusedAllocation(Fs, fd, mode, at, length);
+        if (refused || !stream) return -wasiErrno(refused ?? 'EBADF');
         const kernel = stream.sliccKernelFile ? stream.sliccKernelFd : undefined;
         const live = (stream.node as Partial<LiveFsNode>).live && Fs?.isFile(stream.node.mode);
         try {

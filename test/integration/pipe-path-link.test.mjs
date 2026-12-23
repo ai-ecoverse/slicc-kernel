@@ -98,7 +98,8 @@ for (const [name, options] of MODES) {
     assert.equal(named(ends, 'reused file source 7'), '/home/cone/plain');
     assert.equal(named(ends, 'ref file 11'), '/home/cone/plain');
     assert.equal(end(ends, 'ref file 11').id, end(ends, 'source 11').id);
-    for (const label of ['ref fifo 10', 'ref stdin 0', 'ref stdout 1']) {
+    namesPipe(ends, 'ref stdout 1', end(ends, 'ref stdout 1'));
+    for (const label of ['ref fifo 10', 'ref stdin 0']) {
       assert.doesNotMatch(named(ends, label), /^pipe:/, label);
       assert.equal(end(ends, label).access, 'inert', label);
     }

@@ -291,6 +291,9 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
       const req = { op: 'fd-resize' as const, fd, size, posix: true as const };
       call(grow ? { ...req, grow } : req, `fd-resize ${fd}`);
     },
+    fdTruncate(fd, size) {
+      call({ op: 'fd-truncate', fd, size }, `fd-truncate ${fd}`);
+    },
     fdChmod(fd, mode, viaAlias, made) {
       const how = { ...(viaAlias && { viaAlias: true as const }), ...(made && { made }) };
       call({ op: 'fd-chmod', fd, mode, ...how }, `fd-chmod ${fd}`);
@@ -791,7 +794,7 @@ function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: Wrap
   goneCwdGetcwd(imports, fsOf, kernelGlue);
   removedCwdStat(imports, module, deps);
   kernelLink(imports, fsOf, memory, kernelGlue, deps.stack);
-  kernelTruncate(imports, fsOf, memory, kernelGlue);
+  kernelTruncate(imports, fsOf, sys, memory, kernelGlue);
   kernelAllocate(imports, fsOf, sys, kernelGlue);
   devCreations(imports, fsOf, memory, kernelGlue, deps.stack);
   kernelUname(imports, initHostname(init), memory, kernelGlue);

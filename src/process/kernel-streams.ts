@@ -238,6 +238,7 @@ export interface ProcessSys {
   fdStat?(fd: number): object | undefined;
   fifoStat?(fd: number): SyncFsBridgeStat | undefined;
   fdResize?(fd: number, size: number, grow?: true): void;
+  fdTruncate?(fd: number, size: number): void;
   fdChmod?(fd: number, mode: number, viaAlias?: boolean, made?: boolean): void;
   fdChown?(fd: number, uid: number | undefined, gid: number | undefined): void;
   fdUtimes?(fd: number, atimeMs: number | null, mtimeMs: number | null, now: boolean): void;
@@ -317,6 +318,7 @@ export interface ProcessFs extends EmscriptenFsForHook {
   sliccPid?: number;
   sliccCreating?: boolean;
   sliccGrow?(stream: object, size: number): void;
+  sliccCut?(node: object, size: number): void;
   streams: (ProcessStream | null | undefined)[];
   createStream(stream: object, fd?: number): ProcessStream;
   getStream(fd: number): ProcessStream | null;

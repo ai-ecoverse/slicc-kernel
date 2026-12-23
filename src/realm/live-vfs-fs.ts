@@ -207,6 +207,7 @@ export interface LiveFsApi {
   closeStream?(fd: number): void;
   doTruncate?(stream: LiveFsStream | null, node: LiveFsNode, size: number): void;
   sliccGrow?(stream: LiveFsStream, size: number): void;
+  sliccCut?(node: LiveFsNode, size: number): void;
   sliccTouch?: boolean;
   sliccReading?: LiveFsNode | undefined;
   sliccCred?: LiveCred;
@@ -1705,6 +1706,15 @@ export function createLiveVfsPlugin(Fs: LiveFsApi): LiveVfsPlugin {
   Fs.sliccGrow = (stream, size) => {
     h.truncate(stream.node, size, stream, true);
     if (!stream.node.live.orphan) stream.node.live.stat = undefined;
+  };
+  Fs.sliccCut = (node, size) => {
+    if (!node.live.orphan) {
+      h.truncate(node, size);
+      node.live.stat = undefined;
+      return;
+    }
+    checkLiveInode(Fs, node, 'open', 1);
+    h.truncate(node, size, { node, flags: 1 } as LiveFsStream);
   };
   const doTruncate = Fs.doTruncate?.bind(Fs);
   if (doTruncate) {

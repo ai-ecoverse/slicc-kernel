@@ -106,7 +106,7 @@ for (const [where, options] of MODES) {
   );
 
   test(
-    `through /dev/fd/N of a file the shell holds, a program ${where} cuts and grows that file with truncate(1) and O_TRUNC, never the one now at its name; truncate(2) there and a writable shared mapping are refused and change nothing (#2766)`,
+    `through /dev/fd/N of a file the shell holds, a program ${where} cuts and grows that file with truncate(1), truncate(2) and O_TRUNC, never the one now at its name; a writable shared mapping is refused and changes nothing (#2766, #2781)`,
     how,
     async (t) => {
       const { sh } = await booted(t, options);
@@ -120,10 +120,9 @@ for (const [where, options] of MODES) {
         `pathfd change open /dev/fd/7 0; echo "[$(cat /dev/fd/7)]"`,
         'cat f',
       ]);
-      assert.match(out[2], /^(Invalid argument|No such file or directory)$/);
       assert.deepEqual(
-        out.toSpliced(2, 1).map((line) => line.replace(/\s+/g, ' ').trim()),
-        ['a b', 'a b \\0 \\0', 'a b \\0 \\0', 'No such device', 'a b \\0 \\0', 'ok', '[]', '123456']
+        out.map((line) => line.replace(/\s+/g, ' ').trim()),
+        ['a b', 'a b \\0 \\0', 'ok', 'a', 'No such device', 'a', 'ok', '[]', '123456']
       );
     }
   );
