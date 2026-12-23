@@ -157,3 +157,44 @@ for (const [where, options, skip] of [
       )
     );
   });
+
+const JS = `export default async (ctx) => {
+  const seen = ({ ino, size, nlink }) => [ino, size, nlink].join(' ');
+  const path = '/dev/fd/7';
+  const [plain, sync] = [seen(await ctx.fs.stat(path)), seen(ctx.sync.fs.stat(path))];
+  await ctx.write(1, plain + (plain === sync ? '' : ', but ctx.sync ' + sync) + '\\n');
+  return 0;
+};`;
+
+const PASSED = `printf abcdef > gone
+was=$(stat -c %i gone)
+ln gone moved 2>/dev/null
+exec 7<>gone
+seen() { echo "$(jsstat | sed "s/^$was /same /")"; }
+seen
+rm gone
+seen
+rm -f moved
+seen`;
+
+test(
+  'a JS program that stats /dev/fd/N of a file its shell passed on gets the open file from ctx.fs and ctx.sync.fs: 0 links once its name is unlinked, and on a file system with hard links the names left (#2779)',
+  TIMEOUT,
+  async (t) => {
+    const kernel = await createNodeKernel({ users: 'enforce' });
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils', 'wasm-sed']) await install(kernel, name);
+    const slicc = { commands: { jsstat: { abi: 'js', module: 'main.mjs' } } };
+    await kernel.writeFile('/node_modules/jsstat/package.json', JSON.stringify({ slicc }));
+    await kernel.writeFile('/node_modules/jsstat/main.mjs', JS);
+    const got = {};
+    for (const cwd of ['/tmp', '/dev/shm']) {
+      const { stdout, stderr } = await kernel.run(['bash', '-c', PASSED], { cwd });
+      got[cwd] = (stdout + stderr).trimEnd().split('\n');
+    }
+    assert.deepEqual(got, {
+      '/tmp': ['same 6 ', 'same 6 0', 'same 6 0'],
+      '/dev/shm': ['same 6 2', 'same 6 1', 'same 6 0'],
+    });
+  }
+);
