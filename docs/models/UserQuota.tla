@@ -42,8 +42,9 @@
    Left out: a tab with an older kernel. Setting a ceiling fails while one is there, and while one
    is there later every write counts first (Quotas.older). Its own writes aren't held back. Also a
    write that fails (its bytes are measured again), and a rename's crash replay: OpfsFs.replayWithLock
-   raises under (Quotas.replayed), and when the store refuses that, each tab raises it before it next
-   reserves or answers quota() (Quotas.remark).
+   and OpfsFs.peerMoved raise under (Quotas.replayed), and when the store refuses that, each tab raises
+   it before it next reserves or answers quota() (Quotas.remark). A count that runs before the replay
+   has ended can miss the files being moved, so u can end above Limit by their size.
    A browser can cut a listing short while another tab removes a file next to it, so a scan lists a
    directory until a pass finds nothing new (OpfsFs.everyChild). Here a scan sees every file.
 

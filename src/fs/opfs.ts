@@ -3567,7 +3567,11 @@ export class OpfsFs implements KernelFs {
           const left = (await this.meta.under(RENAMES))
             .filter((entry) => entry.rename?.lock === move.lock)
             .sort(byIntent);
-          for (const entry of left) await this.finishRename(entry);
+          for (const entry of left) {
+            await this.finishRename(entry);
+            this.replayedEarly = true;
+            await this.quota?.replayed();
+          }
         });
       for (const entry of await this.meta.under(RENAMES)) {
         if (entry.rename?.lock !== move.lock) continue;

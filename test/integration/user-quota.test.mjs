@@ -523,7 +523,39 @@ async function leaver(t, channel, lock) {
     gone.resolve();
   };
   t.after(leave);
-  return leave;
+  return { leave, announce: (from, to) => void fs.remote.renamingTree({ from, to, lock }) };
+}
+
+async function halfMoved(t, meta, { half = [], second = meta, announced = false } = {}) {
+  const { first, open, channel, root: files } = await tabs(t, { meta });
+  const kernels = [first, await open({ meta: second })];
+  const root = (script) => first.run(['bash', '-c', script], { cwd: '/' });
+  const names = ['out1', 'out2'];
+  for (const name of names) {
+    await sh(first, `mkdir ${name}`);
+    await root(`mkdir -p /srv/${name}; head -c 3000 /dev/zero > /srv/${name}/x`);
+  }
+  const home = await (await files.getDirectoryHandle('home')).getDirectoryHandle('cone');
+  for (const name of names) await home.removeEntry(name);
+  const { uid, gid } = (await first.users.list()).find(({ name }) => name === 'cone');
+  const low = await limited(first, 4000);
+  const lock = `slicc-rename:${channel}:${crypto.randomUUID()}`;
+  const { leave, announce } = await leaver(t, channel, lock);
+  for (const [i, name] of names.entries()) {
+    const path = `/.slicc-renames/${name}`;
+    const move = { from: `${HOME}/${name}`, to: `/srv/${name}`, at: i + 1, lock };
+    half.push(path);
+    await meta.update(path, () => ({ path, rename: { ...move, root: { ino: 71 + i, uid, gid } } }));
+    if (announced) announce(move.from, move.to);
+  }
+  await sleep(500);
+  const left = async () => (await meta.get(half)).filter(Boolean).length;
+  assert.equal(await left(), 2, 'both renames wait for their tab');
+  const owned = async () => {
+    const { stdout } = await root('stat -c %U:%s /srv/out1 /srv/out1/* /srv/out2 /srv/out2/*');
+    return stdout.match(/cone/g)?.length;
+  };
+  return { kernels, leave, left, low, owned };
 }
 
 const raises = (was, now) =>
@@ -541,9 +573,7 @@ for (const [who, survivor] of [
       TIMEOUT,
       async (t) => {
         const meta = new MemoryMeta();
-        const { first, open, channel, root: files } = await tabs(t, { meta });
         const half = [];
-        const left = async () => (await meta.get(half)).filter(Boolean).length;
         const finished = Promise.withResolvers();
         const late = new Proxy(meta, {
           get(target, key) {
@@ -555,30 +585,10 @@ for (const [who, survivor] of [
             };
           },
         });
-        const kernels = [first, await open({ meta: late })];
-        const root = (script) => first.run(['bash', '-c', script], { cwd: '/' });
-        const names = ['out1', 'out2'];
-        for (const name of names) {
-          await sh(first, `mkdir ${name}`);
-          await root(`mkdir -p /srv/${name}; head -c 3000 /dev/zero > /srv/${name}/x`);
-        }
-        const home = await (await files.getDirectoryHandle('home')).getDirectoryHandle('cone');
-        for (const name of names) await home.removeEntry(name);
-        const { uid, gid } = (await first.users.list()).find(({ name }) => name === 'cone');
-        const low = await limited(first, 4000);
-        const lock = `slicc-rename:${channel}:${crypto.randomUUID()}`;
-        const leave = await leaver(t, channel, lock);
-        for (const [i, name] of names.entries()) {
-          const path = `/.slicc-renames/${name}`;
-          const move = { from: `${HOME}/${name}`, to: `/srv/${name}`, at: i + 1, lock };
-          half.push(path);
-          await meta.update(path, () => ({
-            path,
-            rename: { ...move, root: { ino: 71 + i, uid, gid } },
-          }));
-        }
-        await sleep(500);
-        assert.equal(await left(), 2, 'both renames wait for their tab');
+        const { kernels, leave, left, low, owned } = await halfMoved(t, meta, {
+          half,
+          second: late,
+        });
         let refused = 0;
         const update = meta.update.bind(meta);
         meta.update = async (path, change) => {
@@ -600,10 +610,25 @@ for (const [who, survivor] of [
         meta.update = update;
         if (ask === 'write') assert.equal((await sh(kernel, 'echo x > more')).status, 1);
         assert.deepEqual(await kernel.users.quota('cone'), { limit: low + 4000, used: low + 6000 });
-        for (const name of names)
-          assert.equal(
-            (await root(`stat -c %U:%s /srv/${name} /srv/${name}/*`)).stdout.match(/cone/g)?.length,
-            2
-          );
+        assert.equal(await owned(), 4);
       }
     );
+
+for (const ask of ['write', 'quota()'])
+  test(
+    `renames that a tab had announced and left half done count for the next ${ask} once another tab has finished them`,
+    TIMEOUT,
+    async (t) => {
+      const meta = new MemoryMeta();
+      const { kernels, leave, left, low, owned } = await halfMoved(t, meta, { announced: true });
+      leave();
+      for (let i = 0; i < 200 && (await left()) > 0; i++) await sleep(25);
+      assert.equal(await left(), 0, 'every rename is finished');
+      await sleep(200);
+      for (const kernel of kernels) {
+        if (ask === 'write') assert.equal((await sh(kernel, 'echo x > more')).status, 1);
+        assert.deepEqual(await kernel.users.quota('cone'), { limit: low + 4000, used: low + 6000 });
+      }
+      assert.equal(await owned(), 4);
+    }
+  );
