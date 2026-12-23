@@ -82,7 +82,7 @@ Every option is optional. The ones you are most likely to set:
 | --- | --- |
 | `cwd` | working directory, default `/`; created if missing, unless `cwdMissing: 'error'` |
 | `user` | the user to run as, by name or uid; default `root` |
-| `env` | extra environment, on top of the user's `HOME`, `USER`, `PATH`, `TZ` and `PWD` |
+| `env` | extra environment, on top of the user's `HOME`, `USER`, `SHELL` (from `/etc/passwd`), `PATH`, `TZ` and `PWD` |
 | `tag` | a label the kernel keeps with the process and everything it starts, so the embedder can tell which agent asked |
 | `stdin` | a string or bytes (`run` only); without it stdin is `/dev/null` |
 | `onStdout`, `onStderr` | called with output as it arrives (`run` only) |
