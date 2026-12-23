@@ -2074,7 +2074,8 @@ export class WasmProcess {
     if (checked !== undefined && there !== checked) return false;
     if (!there && !(await nodes.createNew(path, this.creatorOf(req.mode)))) return false;
     const bound = await this.openedRef(req, fs, path);
-    this.fds.installAt(fd, this.openVfsFile(req, await nodes.identify(path), fs, bound));
+    const open = { ...req, created: !there || req.created === true };
+    this.fds.installAt(fd, this.openVfsFile(open, await nodes.identify(path), fs, bound));
     try {
       await this.fds.get(fd).file.stat?.();
     } catch (err) {
@@ -2471,6 +2472,7 @@ export class WasmProcess {
         ...(req.contents !== undefined ? { contents: req.contents } : {}),
         ...(req.orphan ? { orphan: req.orphan } : {}),
         ...(req.truncate ? { truncate: true } : {}),
+        ...(req.created ? { created: true } : {}),
         ...(req.pin ? { pin: req.pin } : {}),
         ...(id !== undefined && !req.orphan ? { id } : {}),
         ...(!req.orphan && this.mountedIdentity(req.handle)),

@@ -97,6 +97,8 @@ export interface VfsFileOptions {
 
   truncate?: boolean;
 
+  created?: boolean;
+
   id?: string;
 
   ino?: number;
@@ -562,12 +564,12 @@ export class VfsNode {
     return bytes.length;
   }
 
-  async truncate(size: number, opening = false, grow = false): Promise<void> {
+  async truncate(size: number, created = false, grow = false): Promise<void> {
     await this.settled();
     await this.fits(size);
     const ranged = await this.prepare();
     if (ranged) {
-      if (!opening || ranged.size() !== size)
+      if (!created || ranged.size() !== size)
         await this.followed(() => ranged.truncate(size, grow));
       this.markDirty();
       return;
@@ -1524,7 +1526,7 @@ function description(
     });
   };
   if (opts.truncate) node.made = true;
-  if (opts.truncate) atOpen(() => node.truncate(0, true));
+  if (opts.truncate) atOpen(() => node.truncate(0, opts.created));
   const takeOpenError = (): void => {
     if (!openError) return;
     const { err } = openError;
