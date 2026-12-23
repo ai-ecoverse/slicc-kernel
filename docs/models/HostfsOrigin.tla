@@ -1,6 +1,8 @@
 ---- MODULE HostfsOrigin ----
 (* Who mounted one host folder, kept across reloads, with two tabs on one root.
-   Each write to the kernel's database is one transaction: Keep stores a record and, for the
+   A tab has one mount of the folder at a time: MountTable.exclusive refuses a second one with
+   EBUSY before its Keep or Restore, and holds the folder until a mount that fails has ended its
+   token. Each write to the kernel's database is one transaction: Keep stores a record and, for the
    page, clears a stored no and ends the folder's other tokens; StoreNo and Drop are one write each. A tab can crash between any
    two steps. Its mount is gone then, and what it wrote stays.
    New starts a mount with a fresh token, Restore one with a token the page kept. The hook is
@@ -24,7 +26,8 @@
      src/mount/hostfs-origins.ts HostfsOrigins.failed 290358ea
      src/mount/hostfs-origins.ts HostfsOrigins.forget 4f2148e0
      src/mount/hostfs-records.ts openRecords d252f308
-     src/launcher.ts Launcher.attachHostfs 5f3a755e
+     src/mount/mount-fs.ts MountTable.exclusive 9328f8ea
+     src/launcher.ts Launcher.attachHostfs dd25949a
      src/launcher.ts Launcher.refusedLater 7049b4fe
      src/launcher.ts Launcher.unmountFor 7bc73703
 *)

@@ -240,6 +240,7 @@ import type { HostfsOrigin, HostfsRecords } from './mount/hostfs-records.ts';
 import { openInProcess } from './mount/in-process.ts';
 import { type MediaStore, memoryMedia } from './mount/media.ts';
 import {
+  type AttachMount,
   HeldPaths,
   HeldSet,
   heldUnder,
@@ -5135,8 +5136,8 @@ export class Launcher {
     if (origins && spec.type === 'hostfs') {
       const target = normalizePath(at.target);
       if (this.mounts.mounted(target)) throw fsError('EBUSY', `${target} is already mounted`);
-      const use = await origins.fromPage(at, spec.target, how);
-      return origins.shown(await this.attachHostfs(origins, at, use));
+      const begin = await origins.fromPage(at, spec.target, how);
+      return origins.shown(await this.attachHostfs(origins, at, begin));
     }
     if (how !== undefined)
       throw fsError('EINVAL', 'only a hostfs mount of a page with hostfsOrigins has an origin');
@@ -5151,7 +5152,7 @@ export class Launcher {
     const at = { ...spec, target: await this.physicalMount(spec.target) };
     const { origins } = this;
     if (!origins || spec.type !== 'hostfs') return this.attachMount(at);
-    return this.attachHostfs(origins, at, origins.fromFstab());
+    return this.attachHostfs(origins, at, async () => origins.fromFstab());
   }
 
   private async attachFor(
@@ -5161,30 +5162,33 @@ export class Launcher {
   ): Promise<MountEntry> {
     const { origins } = this;
     if (!origins || spec.type !== 'hostfs') return this.attachMount(spec);
-    const use = await origins.record(spec, await originOf());
-    return this.attachHostfs(origins, spec, use, known);
+    const begin = async () => origins.record(spec, await originOf());
+    return this.attachHostfs(origins, spec, begin, known);
   }
 
-  private async attachHostfs(
+  private attachHostfs(
     origins: HostfsOrigins,
     spec: MountSpec,
-    use: HostfsUse,
+    begin: () => Promise<HostfsUse>,
     known: () => void = () => undefined
   ): Promise<MountEntry> {
-    let entry: MountEntry;
-    try {
-      known();
-      entry = await this.attachMount(withUse(spec, use));
-    } catch (err) {
-      await origins.failed(use, spec, err);
-      throw err;
-    }
-    origins.attach(entry.target, use);
-    if (use.refused) {
-      await this.refusedLater(spec, use);
-      throw new HostfsRefused(spec.source);
-    }
-    return entry;
+    return this.mounts.exclusive(spec.target, async (attach) => {
+      const use = await begin();
+      let entry: MountEntry;
+      try {
+        known();
+        entry = await this.attachMount(withUse(spec, use), attach);
+      } catch (err) {
+        await origins.failed(use, spec, err);
+        throw err;
+      }
+      origins.attach(entry.target, use);
+      if (use.refused) {
+        await this.refusedLater(spec, use);
+        throw new HostfsRefused(spec.source);
+      }
+      return entry;
+    });
   }
 
   private async refusedLater(spec: MountSpec, use: HostfsUse): Promise<void> {
@@ -5212,11 +5216,14 @@ export class Launcher {
     return at;
   }
 
-  private async attachMount(spec: MountSpec): Promise<MountEntry> {
+  private async attachMount(
+    spec: MountSpec,
+    attach: AttachMount = (at, fs) => this.mounts.mount(at, fs)
+  ): Promise<MountEntry> {
     if (this.cdp.leaseOnly)
       throw fsError('EACCES', 'a lease-only kernel cannot mount host services');
     const fsa = spec.type === 'fsa' && !spec.source.startsWith('fsa:');
-    const entry = await this.mounts.mount(
+    const entry = await attach(
       fsa ? { ...spec, source: `fsa:${crypto.randomUUID()}` } : spec,
       this.fs
     );

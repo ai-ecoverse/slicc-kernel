@@ -103,10 +103,10 @@ export class HostfsOrigins {
     return { origin, token, asked: false };
   }
 
-  async fromPage(spec: MountSpec, given: string, how: unknown): Promise<HostfsUse> {
+  async fromPage(spec: MountSpec, given: string, how: unknown): Promise<() => Promise<HostfsUse>> {
     const claim = claimOf(how);
-    if ('token' in claim) return this.restore(spec, given, claim.token);
-    if (claim.origin === 'page') return this.record(spec, { kind: 'page' });
+    if ('token' in claim) return () => this.restore(spec, given, claim.token);
+    if (claim.origin === 'page') return () => this.record(spec, { kind: 'page' });
     return this.unknown(spec);
   }
 

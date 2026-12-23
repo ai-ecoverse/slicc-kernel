@@ -158,6 +158,23 @@ test('on the page a new mount by the page ends the old token in IndexedDB, and a
   });
 });
 
+test('on the page two mounts of a folder at once make one, and its token in IndexedDB outlives a new kernel', async (t) => {
+  const { page, bash } = await booted(chrome, t);
+  await bash('mkdir -p /mnt/page', { cwd: '/' });
+  const at = spec('/mnt/page');
+  await page.evaluate(prepare);
+  const { said, token } = await page.evaluate(async (at) => {
+    const twice = [1, 2].map(() => window.tryMount(at, { origin: 'page' }));
+    const said = await Promise.all(twice);
+    const [entry] = await window.origins.mounts();
+    return { said, token: entry.token };
+  }, at);
+  assert.deepEqual(said.sort(), ['EBUSY', 'mounted']);
+  await page.evaluate(prepare);
+  const again = await page.evaluate((at, how) => window.tryMount(at, how), at, { token });
+  assert.equal(again, 'mounted');
+});
+
 test('a page kernel without a metadata database refuses host folders that need a record', async (t) => {
   const { page, bash } = await booted(chrome, t);
   await bash('mkdir -p /mnt/page', { cwd: '/' });

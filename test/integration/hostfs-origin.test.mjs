@@ -548,6 +548,87 @@ test(
   }
 );
 
+const OVERLAPPED = {
+  'the page': (kernel) => kernel.mount(spec('/mnt/a'), PAGE),
+  'a saved token': (kernel, { token }) => kernel.mount(spec('/mnt/a'), { token }),
+  'a client': (_, { client }) => client.mount(spec('/mnt/a')),
+  'a program': (kernel) =>
+    kernel.run(['mounttest', 'mount', 'project', '/mnt/a', 'hostfs', '0', ''], { cwd: '/' }),
+};
+
+for (const [who, mount] of Object.entries(OVERLAPPED))
+  test(
+    `while ${who} mounts a folder, a mount of it by the page is EBUSY, asks nobody and leaves the first one's token good`,
+    TIMEOUT,
+    async (t) => {
+      const given = page(t);
+      const root = memoryRoot();
+      const seed = await boot(t, given, { root });
+      await programs(seed);
+      await seed.writeFile('/mnt/a/.keep', '');
+      const { token } = await seed.mount(spec('/mnt/a'), PAGE);
+      seed.terminate();
+      given.take();
+
+      const kernel = await boot(t, given, { root });
+      const client = await clientOf(t, kernel, {});
+      const answered = Promise.withResolvers();
+      given.answer = () => answered.promise;
+      const first = mount(kernel, { token, client });
+      await until(() => given.asked.length === 1);
+      for (let i = 0; i < 2; i++)
+        assert.equal(await code(() => kernel.mount(spec('/mnt/a'), PAGE)), 'EBUSY');
+      assert.equal(given.take().length, 1);
+      answered.resolve(given.host.grant());
+      const { status = 0, stderr } = await first;
+      assert.equal(status, 0, stderr);
+      const [made] = await folders(kernel);
+      kernel.terminate();
+
+      given.answer = () => given.host.grant();
+      const last = await boot(t, given, { root });
+      const back = await last.mount(spec('/mnt/a'), { token: made.token });
+      assert.deepEqual([back.state, back.token, back.origin], ['ok', made.token, made.origin]);
+    }
+  );
+
+test(
+  'of several mounts of a folder at once one is made and its token lasts, whoever asks, and a question to the page holds none up',
+  TIMEOUT,
+  async (t) => {
+    const given = page(t);
+    const root = memoryRoot();
+    let kernel = await boot(t, given, { root });
+    await kernel.writeFile('/mnt/a/.keep', '');
+    const byPage = () => code(() => kernel.mount(spec('/mnt/a'), PAGE));
+    for (const order of [
+      [byPage, byPage],
+      ['client', byPage],
+      [byPage, 'client', byPage],
+    ]) {
+      const client = await clientOf(t, kernel, {});
+      const byClient = () => code(() => client.mount(spec('/mnt/a')));
+      const said = await Promise.all(order.map((by) => (by === 'client' ? byClient() : by())));
+      assert.deepEqual(said.sort(), [...order.slice(1).map(() => 'EBUSY'), 'mounted']);
+      const [{ token }] = await folders(kernel);
+      kernel.terminate();
+      kernel = await boot(t, given, { root });
+      assert.equal((await kernel.mount(spec('/mnt/a'), { token })).state, 'ok');
+      await kernel.umount('/mnt/a');
+    }
+
+    given.take();
+    const answered = Promise.withResolvers();
+    given.answer = () => answered.promise;
+    const unknown = code(() => kernel.mount(spec('/mnt/a'), UNKNOWN));
+    await until(() => given.asked.length === 1);
+    given.answer = () => given.host.grant();
+    assert.equal(await byPage(), 'mounted');
+    answered.resolve(undefined);
+    assert.equal(await unknown, 'EACCES');
+  }
+);
+
 for (const [name, answer] of [
   ['', (given) => given.host.grant()],
   [' while the host is offline', OFFLINE],
