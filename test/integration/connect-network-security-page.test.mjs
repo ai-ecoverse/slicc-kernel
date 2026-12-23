@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { after, before, test } from 'node:test';
+import { after, test } from 'node:test';
 import { WORKER_POLICY } from '../../dist/index.js';
 import { launch } from './chrome.mjs';
 import { installPackage } from './kernel.mjs';
@@ -41,35 +41,74 @@ export default function () {
   };
 }
 `;
-const chrome = await launch();
-const served = new Set();
-let server;
+const loads = (origins) => `async function loads() {
+  const out = {};
+  for (const [name, origin] of Object.entries(${JSON.stringify(origins)})) {
+    const at = origin + '/loads/' + name;
+    const tried = (load) => load.then(() => 'loaded', () => 'refused');
+    out[name + ' script'] = await tried(import(at + '.mjs?dummy'));
+    out[name + ' json'] = await tried(import(at + '.json?dummy', { with: { type: 'json' } }));
+  }
+  return JSON.stringify(out);
+}
+`;
+const LOADS_PROGRAM = `export default async function main(ctx) {
+  await ctx.write(1, await loads());
+}
+`;
 
-before(async () => {
-  server = createServer(async (req, res) => {
+const chrome = await launch();
+const open = [];
+
+async function origin(policy) {
+  const asked = [];
+  const server = createServer(async (req, res) => {
+    asked.push({ path: req.url, from: req.headers.referer ?? '' });
+    if (req.url.startsWith('/loads/')) {
+      const json = req.url.includes('.json');
+      res.writeHead(200, {
+        'content-type': json ? 'application/json' : 'text/javascript',
+        'access-control-allow-origin': '*',
+        'cross-origin-resource-policy': 'cross-origin',
+      });
+      return res.end(json ? '{}' : 'export default 1;');
+    }
     const { status, headers, body } = await fetch(new URL(req.url, chrome.url));
-    const script = WORKERS.find((name) => req.url === `/dist/${name}-worker.js`);
-    if (script) served.add(script);
+    const script = WORKERS.some((name) => req.url === `/dist/${name}-worker.js`);
     res.writeHead(status, {
       ...Object.fromEntries(headers),
-      ...(script ? { 'content-security-policy': WORKER_POLICY } : {}),
+      ...(script && policy ? { 'content-security-policy': policy } : {}),
     });
     for await (const chunk of body ?? []) res.write(chunk);
     res.end();
   });
   await new Promise((done) => server.listen(0, '127.0.0.1', done));
-});
+  open.push(server);
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const loaded = () => asked.map(({ path }) => path).filter((path) => path.startsWith('/loads/'));
+  const byKernelWorker = () =>
+    asked.filter(({ from }) => from === `${url}/dist/kernel-worker.js`).map(({ path }) => path);
+  return { url, asked, loaded, byKernelWorker };
+}
 
 after(async () => {
-  server.closeAllConnections();
-  await new Promise((done) => server.close(done));
+  for (const server of open) {
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+  }
   await chrome.close();
 });
 
-test('on the page, with each worker script served as declared, network: false keeps programs off the network and other connections as they are', async (t) => {
+async function opened(t, { url }) {
   const page = await chrome.page(t);
-  await page.goto(`http://127.0.0.1:${server.address().port}/`);
+  await page.goto(`${url}/`);
   await page.until(() => typeof window.boot === 'function');
+  return page;
+}
+
+test('on the page, with each worker script served as declared, network: false keeps programs off the network and other connections as they are', async (t) => {
+  const at = await origin(WORKER_POLICY);
+  const page = await opened(t, at);
   await installPackage(page, 'wasm-bash');
   await installPackage(page, 'wasm-coreutils');
   const got = await page.evaluate(
@@ -152,7 +191,12 @@ test('on the page, with each worker script served as declared, network: false ke
     },
     { policy: WORKER_POLICY, manifest: PACKAGE, program: PROGRAM, driver: DRIVER }
   );
-  assert.deepEqual([...served].sort(), ['driver', 'kernel', 'process']);
+  for (const name of WORKERS)
+    assert.ok(
+      at.asked.some(({ path }) => path === `/dist/${name}-worker.js`),
+      name
+    );
+  assert.deepEqual(at.byKernelWorker(), []);
   assert.deepEqual(got.undeclared, [false, ['NetworkPolicyError', 'EPERM']]);
   assert.equal(got.supported, true);
   const off = 'ENETUNREACH';
@@ -165,4 +209,55 @@ test('on the page, with each worker script served as declared, network: false ke
   assert.equal(got.normal.js.tcp, 'reached');
   assert.equal(got.normal.shell, '0\nfrom the driver');
   for (const refused of [got.fetch, got.dial]) assert.equal(refused[1], 'EPERM');
+});
+
+test('under the declared policy, neither a program nor a file system driver loads a module from an origin, and the kernel worker requests nothing', async (t) => {
+  const other = await origin();
+  for (const policy of [undefined, WORKER_POLICY]) {
+    const at = await origin(policy);
+    const page = await opened(t, at);
+    const source = loads({ same: at.url, other: other.url });
+    const got = await page.evaluate(
+      async ({ policy, manifest, program, driver }) => {
+        const { attachKernel, createKernel } = await import('/dist/index.js');
+        await window.opfs.write('node_modules/netcalls/package.json', manifest);
+        await window.opfs.write('node_modules/netcalls/main.mjs', program);
+        await window.opfs.write('node_modules/netcalls/notes.mjs', driver);
+        const kernel = await createKernel({
+          root: await navigator.storage.getDirectory(),
+          ...(policy ? { workerPolicy: { kernel: policy, process: policy, driver: policy } } : {}),
+        });
+        const client = await attachKernel(await kernel.connect(policy ? { network: false } : {}));
+        const ran = await client.run(['netcalls'], { cwd: '/tmp' });
+        await client.fs.mkdir('/mnt/notes');
+        await kernel.mount({ type: 'notes', source: 'none', target: '/mnt/notes' });
+        const note = await client.fs.readText('/mnt/notes/note');
+        kernel.terminate();
+        return { stderr: ran.stderr, program: ran.stdout, driver: note };
+      },
+      {
+        policy,
+        manifest: PACKAGE,
+        program: source + LOADS_PROGRAM,
+        driver: source + DRIVER.replace("'from the driver'", 'await loads()'),
+      }
+    );
+    assert.equal(got.stderr, '');
+    const all = (answer) => ({
+      'same script': answer,
+      'same json': answer,
+      'other script': answer,
+      'other json': answer,
+    });
+    const expected = all(policy ? 'refused' : 'loaded');
+    assert.deepEqual(JSON.parse(got.program), expected);
+    assert.deepEqual(JSON.parse(got.driver), expected);
+    assert.equal(at.loaded().length > 0, !policy);
+    assert.equal(other.loaded().length > 0, !policy);
+    assert.deepEqual(
+      at.byKernelWorker(),
+      policy ? [] : ['/dist/process-worker.js', '/dist/driver-worker.js']
+    );
+    other.asked.length = 0;
+  }
 });

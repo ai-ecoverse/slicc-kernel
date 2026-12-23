@@ -236,12 +236,12 @@ test('a file whose suffix a package maps (binfmt) runs with that command, unless
   );
 });
 
-test('a JS program gets WebCodecs in its process worker, and no network or storage of its own', async (t) => {
+test('a JS program gets WebCodecs in its process worker, and no network, fonts or storage of its own', async (t) => {
   const { run } = await booted(chrome, t);
   const g = await run(['jstest', 'globals']);
   assert.match(
     g.stdout,
-    /fetch=undefined XMLHttpRequest=undefined WebSocket=undefined Worker=undefined indexedDB=undefined caches=undefined postMessage=undefined importScripts=undefined webkitRequestFileSystem=undefined webkitRequestFileSystemSync=undefined webkitResolveLocalFileSystemURL=undefined webkitResolveLocalFileSystemSyncURL=undefined storage=undefined locks=undefined/
+    /fetch=undefined XMLHttpRequest=undefined WebSocket=undefined Worker=undefined indexedDB=undefined caches=undefined postMessage=undefined importScripts=undefined webkitRequestFileSystem=undefined webkitRequestFileSystemSync=undefined webkitResolveLocalFileSystemURL=undefined webkitResolveLocalFileSystemSyncURL=undefined FontFace=undefined FontFaceSet=undefined fonts=undefined storage=undefined locks=undefined/
   );
   assert.match(
     g.stdout,

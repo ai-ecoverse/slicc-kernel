@@ -1,5 +1,5 @@
 export const WORKER_POLICY =
-  "script-src 'self' 'unsafe-eval' blob: data:; connect-src 'self' blob: data:; font-src 'none'";
+  "default-src 'none'; script-src 'unsafe-eval' blob: data:; worker-src blob:; connect-src blob: data:";
 
 const SCRIPTS = ['kernel', 'process', 'driver'] as const;
 
@@ -12,16 +12,24 @@ export interface MissingPolicy {
   directive: string;
 }
 
-const SCRIPT_SOURCES = ["'self'", "'unsafe-eval'", "'wasm-unsafe-eval'", 'blob:', 'data:'];
+const NONE = ["'none'"];
+const SCRIPT_SOURCES = ["'unsafe-eval'", "'wasm-unsafe-eval'", 'blob:', 'data:'];
 const REQUIRED: Readonly<Record<string, readonly string[]>> = {
+  'default-src': NONE,
   'script-src': SCRIPT_SOURCES,
-  'connect-src': ["'self'", 'blob:', 'data:'],
-  'font-src': ["'none'"],
+  'worker-src': ['blob:'],
+  'connect-src': ['blob:', 'data:'],
 };
-const OVERRIDES: Readonly<Record<string, readonly string[]>> = {
+const ALLOWED: Readonly<Record<string, readonly string[]>> = {
+  ...REQUIRED,
   'script-src-elem': SCRIPT_SOURCES,
-  'worker-src': ["'self'", 'blob:'],
 };
+const NO_LOADS: ReadonlySet<string> = new Set([
+  'frame-ancestors',
+  'base-uri',
+  'form-action',
+  'upgrade-insecure-requests',
+]);
 const PLAIN = /^[\x20-\x2b\x2d-\x7e]*$/;
 
 export class NetworkPolicyError extends Error {
@@ -47,21 +55,21 @@ function directivesOf(policy: string): Map<string, string[][]> {
   return found;
 }
 
+function kept(name: string, [sources = [], ...repeated]: readonly string[][]): boolean {
+  if (NO_LOADS.has(name)) return true;
+  const allowed = [...NONE, ...(ALLOWED[name] ?? [])];
+  return (
+    sources.length > 0 && repeated.length === 0 && sources.every((each) => allowed.includes(each))
+  );
+}
+
 function lacking(policy: unknown): string[] {
   if (typeof policy !== 'string' || !PLAIN.test(policy)) return Object.keys(REQUIRED);
   const found = directivesOf(policy);
-  const kept = (name: string, allowed: readonly string[]) => {
-    const [sources = [], ...repeated] = found.get(name) ?? [];
-    return (
-      sources.length > 0 && repeated.length === 0 && sources.every((each) => allowed.includes(each))
-    );
-  };
   return [
-    ...Object.entries(REQUIRED).filter(([name, allowed]) => !kept(name, allowed)),
-    ...Object.entries(OVERRIDES).filter(
-      ([name, allowed]) => found.has(name) && !kept(name, allowed)
-    ),
-  ].map(([name]) => name);
+    ...Object.keys(REQUIRED).filter((name) => !found.has(name)),
+    ...[...found].filter(([name, given]) => !kept(name, given)).map(([name]) => name),
+  ];
 }
 
 export interface DeclaredPolicy {

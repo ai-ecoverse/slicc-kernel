@@ -44,6 +44,7 @@ import type { MediumHandle } from './mount/fsa.ts';
 import type { HostfsGrantHook } from './mount/hostfs.ts';
 import type { MountEntry, MountSpec } from './mount/mount-fs.ts';
 import type { ProcessMountPolicy, ProcessMountRequest } from './mount/syscall.ts';
+import { readScripts } from './pin.ts';
 import { sealedAnswerer } from './sealed-relay.ts';
 import type { FileChanged, InitRequest, KernelCall, TerminalAction } from './serve.ts';
 import type { ApproveHook, SudoReplay, SudoRequest } from './sudo.ts';
@@ -961,6 +962,13 @@ function pageOnly(call: (req: KernelCall) => Promise<unknown>): Pick<Kernel, 'at
   };
 }
 
+async function declaration(
+  { worker }: KernelOptions,
+  { complete }: DeclaredPolicy
+): Promise<Pick<InitRequest, 'workerPolicy' | 'workerScripts'>> {
+  return complete ? { workerPolicy: complete, workerScripts: await readScripts(worker) } : {};
+}
+
 async function bootWorker(
   options: KernelOptions,
   leaseTag: string | undefined,
@@ -974,7 +982,7 @@ async function bootWorker(
     const initialized = await call(
       {
         ...init,
-        ...(declared.complete ? { workerPolicy: declared.complete } : {}),
+        ...(await declaration(options, declared)),
         ...(leaseTag ? { leaseTag, leaseMemory: true as const } : {}),
       },
       { capabilities: take }

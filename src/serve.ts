@@ -58,6 +58,7 @@ import type { MediaStore } from './mount/media.ts';
 import type { MountSpec } from './mount/mount-fs.ts';
 import type { ProcessMountRequest } from './mount/syscall.ts';
 import { leaseMemoryRoot } from './node/memory-root.ts';
+import type { WorkerScripts } from './pin.ts';
 import { type SealedReply, sealedAsker } from './sealed-relay.ts';
 import type { ApproveHook, SudoReply } from './sudo.ts';
 import type { AddUser, RemoveUser } from './users.ts';
@@ -104,6 +105,7 @@ export interface InitRequest {
   leaseMemory?: true;
   capabilities?: true;
   workerPolicy?: WorkerPolicies;
+  workerScripts?: WorkerScripts;
   facades?: Record<string, { port: number; hook?: boolean }>;
 }
 
@@ -280,6 +282,7 @@ export interface ServeDeps {
   syncAccess?: boolean;
   createWorker: () => WasmWorkerLike;
   createDriverWorker?: () => WasmWorkerLike;
+  pin?: (scripts: WorkerScripts | undefined) => void;
   moduleUrl?: ModuleUrlMaker;
   metadata?: (name: string) => Promise<MetaStore>;
   media?: (name: string) => Promise<MediaStore>;
@@ -869,7 +872,8 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
   const processes = processOps(ready, reply);
 
   async function init(req: InitRequest): Promise<true | 'cdp-lease-v1'> {
-    supports = pageSupports(req.workerPolicy);
+    supports = pageSupports(req.workerScripts && req.workerPolicy);
+    deps.pin?.(req.workerScripts);
     if (req.leaseTag || req.leaseMemory) {
       launcher = leaseWorker.boot(req, deps, port, launcher !== undefined);
       await launcher;
