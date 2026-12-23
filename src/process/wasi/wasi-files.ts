@@ -87,8 +87,8 @@ export class FileBuffer {
     return this.where;
   }
 
-  emptied(empty: boolean): this {
-    if (empty && this.ranged && this.ranged.size() > 0) this.truncate(0);
+  emptied(truncate: boolean, created: boolean): this {
+    if (truncate && this.ranged && (!created || this.ranged.size() > 0)) this.truncate(0);
     return this;
   }
 

@@ -143,7 +143,7 @@
      src/process/wasi/wasi-files.ts FileBuffer.pwrite 249691ef
      src/process/wasi/wasi-files.ts FileBuffer.reread b3d3eb75
      src/process/wasi/wasi-files.ts FileBuffer.flush 0721b9f2
-     src/process/wasi/wasi-fds.ts WasiFds.freshBuffer 4c8e9fb2
+     src/process/wasi/wasi-fds.ts WasiFds.freshBuffer 648fb64b
      src/process/wasi/slicc-lock.ts lockImports 67dfdd69
      src/realm/live-vfs-fs.ts rangedFileOf 5fe7b5e6
      src/realm/sync-fs-dispatch.ts created f3d6a76b
