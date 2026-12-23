@@ -137,6 +137,7 @@ export function userEnv(account: Account, system?: string): Record<string, strin
     HOME: account.home,
     USER: account.name,
     LOGNAME: account.name,
+    SHELL: account.shell || '/bin/sh',
     PNPM_HOME: pnpm,
     NPM_CONFIG_PREFIX: account.uid === 0 ? '/usr/local' : `${account.home}/.local`,
     PATH: `${pnpm}/bin:/usr/local/bin:/usr/bin:/bin`,
