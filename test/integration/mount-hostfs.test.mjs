@@ -62,6 +62,7 @@ test('hostfs over a port the page drops: Chromium sends no close, the heartbeat 
   await mkdir(stage, { recursive: true });
   const dir = await mkdtemp(join(stage, 'port-'));
   await writeFile(join(dir, 'a.txt'), 'over a port\n');
+
   const proxy = await hostfsProxy({ folders: { project: dir } });
   t.after(async () => {
     await proxy.close();
