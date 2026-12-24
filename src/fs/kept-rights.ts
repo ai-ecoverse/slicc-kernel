@@ -4,26 +4,61 @@ export type Rights = Pick<MetaEntry, 'uid' | 'gid' | 'mode' | 'heir'>;
 
 interface Row {
   rights: Rights;
-  stored: string;
+  stored: string | undefined;
   gone?: { left: MetaEntry | undefined };
 }
 
 const storedOf = (entry: MetaEntry | undefined) =>
   JSON.stringify([entry?.uid, entry?.gid, entry?.mode, entry?.heir, entry?.vacated]);
 
+const recordOf = (entry: MetaEntry | undefined) =>
+  entry && JSON.stringify({ ...entry, path: '', dir: entry.dir && '' });
+
 const within = (path: string, tree: string) =>
   tree === '/' || path === tree || path.startsWith(`${tree}/`);
 
 export class KeptRights {
   private readonly rows = new Map<string, Row>();
+  private store: MetaStore | undefined;
+  private sweeping = false;
 
   has(path: string, right?: keyof Rights): boolean {
     const row = this.rows.get(path);
     return row !== undefined && (right === undefined || right in row.rights);
   }
 
-  drop(seen: MetaEntry, left: MetaEntry | undefined): void {
-    this.rows.set(seen.path, { rights: {}, stored: JSON.stringify(seen), gone: { left } });
+  drop(path: string, seen: MetaEntry | undefined, left: MetaEntry | undefined): void {
+    this.rows.set(path, { rights: {}, stored: recordOf(seen), gone: { left } });
+  }
+
+  async removed(tree: string, left: MetaEntry | undefined): Promise<void> {
+    for (const path of this.paths(tree)) this.rows.delete(path);
+    if (left) this.drop(tree, undefined, left);
+    const entries = (await this.store?.under(tree).catch(() => undefined)) ?? [];
+    for (const entry of entries)
+      this.drop(entry.path, entry, entry.path === tree ? left : undefined);
+  }
+
+  private async sweep(): Promise<void> {
+    if (this.sweeping) return;
+    this.sweeping = true;
+    try {
+      for (const [path, row] of [...this.rows]) {
+        const { gone, stored } = row;
+        if (!gone || this.rows.get(path) !== row) continue;
+        await this.store?.update(path, (now) => (recordOf(now) === stored ? gone.left : now));
+        if (this.rows.get(path) === row) this.rows.delete(path);
+      }
+    } catch {
+    } finally {
+      this.sweeping = false;
+    }
+  }
+
+  private written(...paths: string[]): void {
+    if (this.rows.size === 0) return;
+    for (const path of paths) this.rows.delete(path);
+    void this.sweep();
   }
 
   keep(path: string, rights: Rights, seen: MetaEntry | undefined): void {
@@ -35,8 +70,8 @@ export class KeptRights {
   private merged(path: string, entry: MetaEntry | undefined): MetaEntry | undefined {
     const row = this.rows.get(path);
     if (!row) return entry;
-    if (row.gone && JSON.stringify(entry) === row.stored) return row.gone.left;
-    if (storedOf(entry) === row.stored) {
+    if (row.gone && recordOf(entry) === row.stored) return row.gone.left;
+    if (!row.gone && storedOf(entry) === row.stored) {
       const { vacated: _, ...rest } = entry ?? { path };
       return { ...rest, ...row.rights };
     }
@@ -73,7 +108,7 @@ export class KeptRights {
   private write(op: (path: string, change: MetaChange) => Promise<void>) {
     return async (path: string, change: MetaChange) => {
       await op(path, this.change(path, change));
-      this.rows.delete(path);
+      this.written(path);
     };
   }
 
@@ -83,13 +118,17 @@ export class KeptRights {
     for (const path of this.paths(from)) {
       const row = this.rows.get(path) as Row;
       this.rows.delete(path);
-      if (path !== from) this.rows.set(to + path.slice(from.length), row);
+      if (path === from) continue;
+      const at = to + path.slice(from.length);
+      const left = row.gone?.left && { ...row.gone.left, path: at };
+      this.rows.set(at, row.gone ? { ...row, gone: { left } } : row);
     }
   }
 
   over(store: MetaStore): MetaStore {
     const { fresh, recoveryRead, updateDurably, quietly, updateMany } = store;
     const { moveIfVacant, removeFile, absent } = store;
+    this.store = store;
     return {
       ...store,
       get: this.read(store.get),
@@ -101,7 +140,7 @@ export class KeptRights {
       ...(updateMany && {
         updateMany: async (changes) => {
           await updateMany(changes.map((c) => ({ ...c, change: this.change(c.path, c.change) })));
-          for (const { path } of changes) this.rows.delete(path);
+          this.written(...changes.map(({ path }) => path));
         },
       }),
       move: async (from, to, root, left) => {
@@ -120,13 +159,12 @@ export class KeptRights {
       }),
       remove: async (paths, left) => {
         await store.remove(paths, left);
-        if (this.rows.size === 0) return;
-        for (const tree of paths) for (const path of this.paths(tree)) this.rows.delete(path);
+        this.written(...paths.flatMap((tree) => this.paths(tree)));
       },
       ...(removeFile && {
         removeFile: async (path) => {
           await removeFile(path);
-          this.rows.delete(path);
+          this.written(path);
         },
       }),
       ...(absent && { absent: (path) => !this.rows.has(path) && absent(path) }),

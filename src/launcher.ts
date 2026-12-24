@@ -78,13 +78,14 @@ import { TextBusy } from './fs/text-busy.ts';
 import type {
   HeardChange,
   KernelFs,
+  MakeStep,
   NewOwner,
   OwnerChange,
   PeerKeeps,
   Peers,
   UsersMode,
 } from './fs/types.ts';
-import { fsError, normalizePath } from './fs/types.ts';
+import { fsError, normalizePath, writeNew } from './fs/types.ts';
 import {
   DIRECTORY_NAMESPACE,
   type KeptFile,
@@ -1345,6 +1346,7 @@ export class Launcher {
   private readonly pnpmHome: string;
   private readonly pnpmChain: ReadonlySet<string>;
   private rootOpen = false;
+  private unmade = false;
   private pnpmMade: Promise<void> | undefined;
   private pnpmEpoch = 0;
   readonly mounts: MountTable;
@@ -5325,8 +5327,24 @@ export class Launcher {
     }
   }
 
+  private async made(what: string, step: () => Promise<unknown>): Promise<void> {
+    try {
+      await step();
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code !== 'ENOSPC' && !(this.unmade && code === 'ENOENT')) throw err;
+      this.unmade = true;
+      if (!this.warned.has(`made ${what}`))
+        console.warn(`slicc-kernel: ${what} could not be made: ${String(err)}`);
+      this.warned.add(`made ${what}`);
+    }
+  }
+
   private async privateRoot(): Promise<void> {
-    this.rootOpen = false;
+    if (!(await this.base.exists(ROOT_HOME)))
+      await this.made(ROOT_HOME, () => this.base.mkdir(ROOT_HOME, { recursive: true }));
+    this.rootOpen = !(await this.base.exists(ROOT_HOME));
+    if (this.rootOpen) return;
     if (isProtected(this.prefixes, ROOT_HOME) || (await this.base.hasMode?.(ROOT_HOME))) return;
     if (!(await this.base.lstat(ROOT_HOME)).isDirectory) return;
     this.rootOpen = !(await this.rights(ROOT_HOME, { mode: 0o700 }));
@@ -5350,8 +5368,7 @@ export class Launcher {
         () => true,
         () => false
       );
-      if (there) return;
-      await this.base.writeFile(RESOLV_CONF_PATH, RESOLV_CONF);
+      if (!there) await writeNew(this.base, RESOLV_CONF_PATH, RESOLV_CONF);
     } catch {
       return;
     }
@@ -5555,14 +5572,15 @@ export class Launcher {
 
   async prepare(): Promise<void> {
     await this.resolvePrefixes();
-    for (const dir of SHARED_DIRS) await this.base.mkdir(dir, { recursive: true });
+    const make: MakeStep = (what, step) => this.made(what, step);
+    for (const dir of SHARED_DIRS) await make(dir, () => this.base.mkdir(dir, { recursive: true }));
     if (this.owners) await this.ownTmp();
-    await this.mountShm();
+    await make(SHM, () => this.mountShm());
     await this.pnpmReady();
-    await this.users.ensure();
+    await this.users.ensure(make);
     await this.privateRoot();
     await this.resolvConf();
-    if (this.owners) await this.sudoer.provision();
+    if (this.owners) await this.sudoer.provision(make);
     await this.cron.provision().catch(() => undefined);
     if (this.owners) await this.stampLayout();
     await writeCaFile(this.base, this.ca).catch(() => undefined);

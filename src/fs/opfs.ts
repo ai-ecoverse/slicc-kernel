@@ -3285,15 +3285,18 @@ export class OpfsFs implements KernelFs {
         return;
       }
       if (file && this.meta.removeFile) {
-        await this.meta.removeFile(found.path);
+        await this.meta
+          .removeFile(found.path)
+          .catch(() => this.kept.removed(found.path, undefined));
         this.touch(stamp, parentOf(found.path));
         return;
       }
     }
-    await this.meta.remove(
-      [found.path],
-      found.handle?.kind === 'directory' ? vacatedAt(found.path) : undefined
-    );
+    const left = found.handle?.kind === 'directory' ? vacatedAt(found.path) : undefined;
+    await this.meta.remove([found.path], left).catch((err: unknown) => {
+      if (!found.handle) throw err;
+      return this.kept.removed(found.path, left);
+    });
     const changed = stamp ?? directoryStamp();
     if (removed)
       this.channel?.postMessage({ removed, descendants, parentId, order: changed.order });
@@ -5603,7 +5606,7 @@ export class OpfsFs implements KernelFs {
         .update(entry.path, (now) =>
           now === undefined || JSON.stringify(now) === seen ? left : now
         )
-        .catch(() => this.kept.drop(entry, left));
+        .catch(() => this.kept.drop(entry.path, entry, left));
       removed++;
     }
     return removed;

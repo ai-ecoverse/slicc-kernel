@@ -56,7 +56,7 @@
      src/fs/opfs.ts OpfsFs.moveTo 41b5b311
      src/fs/opfs.ts OpfsFs.apart ad4b167c
      src/fs/opfs.ts OpfsFs.separateInodes 18fc1a0a
-     src/fs/opfs.ts OpfsFs.reconcile d5763a48
+     src/fs/opfs.ts OpfsFs.reconcile 8cae32e3
      src/fs/opfs.ts OpfsFs.statOf f2a46263
      src/fs/opfs.ts OpfsFs.prepareCreation 2172bbfc
 *)

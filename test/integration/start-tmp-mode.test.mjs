@@ -1,10 +1,15 @@
+import 'fake-indexeddb/auto';
 import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeKernel, memoryRoot } from '../../dist/node.js';
-import { MemoryMeta } from '../../src/fs/meta.ts';
+import { MemoryMeta, openMeta } from '../../src/fs/meta.ts';
+import { OpfsFs } from '../../src/fs/opfs.ts';
+import { memoryCaStore, writeCaFile } from '../../src/kernel/net/network.ts';
+import { indexedDbCaStore, realmCa } from '../../src/kernel/net/realm-ca.ts';
+import { smallDisk } from './full-disk.mjs';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 const WRITES = new Set([
@@ -42,13 +47,12 @@ function refusing(meta, refused) {
   });
 }
 
-async function disk(t, options = {}) {
-  const root = memoryRoot();
-  const meta = new MemoryMeta();
+async function onDisk(t, options = {}) {
+  const { root = memoryRoot(), meta = new MemoryMeta(), ...rest } = options;
   const warnings = [];
   t.mock.method(console, 'warn', (text) => warnings.push(text));
   const start = async (store = meta) => {
-    const kernel = await createNodeKernel({ root, meta: store, ...options });
+    const kernel = await createNodeKernel({ root, meta: store, ...rest });
     t.after(() => kernel.terminate());
     return kernel;
   };
@@ -68,7 +72,7 @@ for (const [what, before, warned] of [
   ['stored without an owner', { mode: 0o755 }, 1],
 ]) {
   test(`a kernel starts with every metadata write refused and removes a file: /tmp ${what}`, async (t) => {
-    const { meta, warnings, start, tmp, setTmp } = await disk(t);
+    const { meta, warnings, start, tmp, setTmp } = await onDisk(t);
     const first = await start();
     for (const name of ['wasm-bash', 'wasm-coreutils']) await install(first, name);
     await first.writeFile('/work/old', 'x');
@@ -91,7 +95,7 @@ for (const [what, before, warned] of [
 }
 
 test('a start leaves the mode of a /tmp that root and others can use, and sets any other to 1777', async (t) => {
-  const { warnings, start, tmp, setTmp } = await disk(t);
+  const { warnings, start, tmp, setTmp } = await onDisk(t);
   (await start()).terminate();
   for (const [uid, mode, after] of [
     [0, 0o1777, 0o1777],
@@ -118,7 +122,7 @@ for (const [path, fields] of [
   ['/root', { mode: 0o700 }],
 ]) {
   test(`a kernel starts with every metadata write refused and removes a file: ${path} has no owner`, async (t) => {
-    const { meta, warnings, start } = await disk(t);
+    const { meta, warnings, start } = await onDisk(t);
     const first = await start();
     for (const name of ['wasm-bash', 'wasm-coreutils']) await install(first, name);
     await first.writeFile('/work/old', 'x');
@@ -144,7 +148,7 @@ for (const [path, fields] of [
 
 for (const users of ['enforce', 'report', 'off']) {
   test(`the first start, with every metadata write refused, reaches a shell where rm works, and the next one makes /root private (users: ${users})`, async (t) => {
-    const { meta, warnings, start } = await disk(t, { users });
+    const { meta, warnings, start } = await onDisk(t, { users });
     const modeOf = async (path) => (await meta.get([path]))[0]?.mode;
     const kernel = await start(refusing(meta, []));
     for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
@@ -173,14 +177,14 @@ for (const users of ['enforce', 'report', 'off']) {
 }
 
 test('a start keeps a mode of /root that was stored, and leaves the target of a linked /root alone', async (t) => {
-  const { meta, warnings, start } = await disk(t);
+  const { meta, warnings, start } = await onDisk(t);
   const first = await start();
   await first.chmod('/root', 0o755);
   first.terminate();
   (await start()).terminate();
   assert.equal((await meta.get(['/root']))[0]?.mode, 0o755);
 
-  const linked = await disk(t);
+  const linked = await onDisk(t);
   await linked.root.getDirectoryHandle('elsewhere', { create: true });
   await linked.meta.update('/root', () => ({ path: '/root', link: '/elsewhere', dir: '/' }));
   (await linked.start()).terminate();
@@ -198,7 +202,7 @@ async function addHomes(kernel) {
 }
 
 async function withUsers(t, options) {
-  const made = await disk(t, options);
+  const made = await onDisk(t, options);
   const first = await made.start();
   for (const name of ['wasm-bash', 'wasm-coreutils']) await install(first, name);
   await first.writeFile('/etc/sudoers.d/root', 'NOPASSWD root (ALL) Cmnd *\n', { mode: 0o440 });
@@ -374,4 +378,127 @@ test('records of files that are gone do not stop a refused start, nor reach new 
   const { stdout } = await kernel.run(['stat', '-c', '%a %U', '/work/again']);
   assert.equal(stdout, '644 root\n');
   assert.deepEqual((await meta.get(['/work/again']))[0], stale);
+});
+
+function filling(meta) {
+  const refuse = refusing(meta, []);
+  const state = { full: true };
+  const store = new Proxy(meta, {
+    get: (target, name) => {
+      if (typeof target[name] !== 'function') return target[name];
+      return (...args) => (state.full ? refuse : target)[name](...args);
+    },
+  });
+  return { state, store };
+}
+
+for (const [kind, open] of [
+  ['in memory', async () => new MemoryMeta()],
+  ['in IndexedDB', () => openMeta(`rm-${crypto.randomUUID()}`, indexedDB)],
+]) {
+  test(`rm of what has metadata of its own succeeds while no metadata can be written, and leaves none behind (${kind})`, async (t) => {
+    const { meta, start, first } = await withUsers(t, { meta: await open() });
+    const make =
+      'umask 077; mkdir -p /work/d/e; for f in a d/b d/e/c; do echo x > /work/$f; done; chown cone /work/a';
+    assert.equal((await first.run(['bash', '-c', make])).stderr, '');
+    await settled(first);
+    await settled(await start());
+    const { state, store } = filling(meta);
+    const kernel = await start(store);
+    const run = async (script) => {
+      const { status, stdout, stderr } = await kernel.run(['bash', '-c', script]);
+      return `${status} ${stdout}${stderr}`;
+    };
+    assert.equal(await run('rm /work/a && rm -r /work/d && ls -A /work'), '0 ');
+    await kernel.writeFile('/work/a', 'y');
+    assert.equal(await run('stat -c "%a %U" /work/a'), '0 644 root\n');
+    state.full = false;
+    assert.equal(await run('mkdir /work/d && stat -c "%a %U" /work/d'), '0 755 root\n');
+    await settled(kernel);
+    const again = await start();
+    const stat = await again.run(['stat', '-c', '%a %U', '/work/a', '/work/d']);
+    assert.equal(stat.stdout, '644 root\n755 root\n');
+    assert.deepEqual(await meta.under('/work/d/e'), []);
+  });
+}
+
+test('rm of a link that only the refused metadata holds still fails, and the link stays', async (t) => {
+  const { meta, start, first } = await withUsers(t);
+  await first.writeFile('/work/f', 'x');
+  await first.run(['ln', '-s', '/work/f', '/work/ln']);
+  await settled(first);
+  await settled(await start());
+  const kernel = await start(refusing(meta, []));
+  const { stdout, stderr } = await kernel.run(['bash', '-c', 'rm /work/ln; readlink /work/ln']);
+  assert.match(stderr, /cannot remove '\/work\/ln': No space left on device/);
+  assert.equal(stdout, '/work/f\n');
+});
+
+test('the certificate file is written only when its certificate changes', async () => {
+  const fs = new OpfsFs(memoryRoot());
+  let writes = 0;
+  const counting = new Proxy(fs, {
+    get(target, name) {
+      const value = target[name];
+      if (typeof value !== 'function') return value;
+      if (name === 'writeFile' || name === 'mkdir') writes++;
+      return value.bind(target);
+    },
+  });
+  const store = memoryCaStore();
+  const put = (ca) => writeCaFile(counting, ca, undefined);
+  await put(() => realmCa('kernel', store));
+  assert.ok(writes > 0);
+  writes = 0;
+  await put(() => realmCa('kernel', store));
+  assert.equal(writes, 0);
+  await put(() => realmCa('kernel', memoryCaStore()));
+  assert.ok(writes > 0);
+});
+
+test('a certificate authority that cannot be stored is still used', {
+  timeout: 10_000,
+}, async (t) => {
+  const { put } = IDBObjectStore.prototype;
+  t.mock.method(IDBObjectStore.prototype, 'put', function (...args) {
+    const request = put.apply(this, args);
+    this.transaction.abort();
+    return request;
+  });
+  const ca = await realmCa('kernel', indexedDbCaStore(`ca-${crypto.randomUUID()}`));
+  assert.match(ca.pem, /BEGIN CERTIFICATE/);
+});
+
+test('a start on a full disk goes on, and the next one makes what is missing', async (t) => {
+  const disk = smallDisk();
+  const { warnings, start, first } = await withUsers(t, { root: disk.root });
+  await first.writeFile('/work/big', 'x'.repeat(10_000));
+  await first.run(['bash', '-c', 'rm -r /tmp /etc /root']);
+  await settled(first);
+  disk.leave(0);
+  const kernel = await start();
+  assert.ok(warnings.some((text) => text.includes('/etc could not be made')));
+  await assert.rejects(kernel.run(['ls', '/'], { user: 65534 }), { code: 'EACCES' });
+  const gone = await kernel.run(['bash', '-c', 'rm /work/big && echo gone'], { cwd: '/' });
+  assert.deepEqual(gone, { status: 0, stdout: 'gone\n', stderr: '' });
+  kernel.terminate();
+
+  const next = await start();
+  const stat = await next.run(['stat', '-c', '%a', '/tmp', '/root', '/etc/passwd', '/etc/sudoers']);
+  assert.equal(stat.stdout, '1777\n700\n644\n440\n');
+  assert.match(await next.run(['cat', '/etc/passwd']).then((r) => r.stdout), /^root:/);
+});
+
+test('an account file that did not fit is not left behind empty', async (t) => {
+  const disk = smallDisk();
+  const { start } = await onDisk(t, { root: disk.root });
+  disk.leave(20);
+  (await start()).terminate();
+  disk.leave(100_000);
+  const kernel = await start();
+  assert.deepEqual(
+    (await kernel.users.list()).map(({ name }) => name),
+    ['root', 'nobody']
+  );
+  assert.match(String(Buffer.from(await kernel.readFile('/etc/passwd'))), /^root:/);
 });

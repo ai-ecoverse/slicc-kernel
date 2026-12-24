@@ -3,8 +3,8 @@ import { access, permits, permOf, X_OK } from './fs/access.ts';
 import { sha256 } from './fs/integrity.ts';
 import { MAX_LINKS, storedSize } from './fs/limits.ts';
 import { physicalPathAsync } from './fs/physical-path.ts';
-import type { FsStat, KernelFs, UsersMode } from './fs/types.ts';
-import { fsError, normalizePath } from './fs/types.ts';
+import type { FsStat, KernelFs, MakeStep, UsersMode } from './fs/types.ts';
+import { fsError, makeStep, normalizePath, writeNew } from './fs/types.ts';
 import { askedPath, joinName, parentOf } from './fs/walk.ts';
 import type { Cred } from './kernel/cred.ts';
 import { TICKET_ENV } from './kernel/exec-ticket.ts';
@@ -744,10 +744,11 @@ export class Sudo {
     (this.o.warn ?? console.warn)(message);
   }
 
-  async provision(): Promise<void> {
+  async provision(make: MakeStep = makeStep): Promise<void> {
     const { fs } = this.o;
-    if (!(await fs.exists(SUDOERS))) await fs.writeFile(SUDOERS, DEFAULT_SUDOERS);
-    if (!(await fs.exists(SUDOERS_D))) await fs.mkdir(SUDOERS_D, { recursive: true });
+    await make(SUDOERS, () => writeNew(fs, SUDOERS, DEFAULT_SUDOERS));
+    if (!(await fs.exists(SUDOERS_D)))
+      await make(SUDOERS_D, () => fs.mkdir(SUDOERS_D, { recursive: true }));
   }
 
   async trusted(path: string, allowMissing = false): Promise<boolean> {

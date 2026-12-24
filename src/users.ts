@@ -1,7 +1,7 @@
 import { chain, ROOT_OWNER } from './fs/owners.ts';
 import { type QuotaUsage, quotaLimit } from './fs/quota.ts';
-import type { KernelFs, Owner, OwnerChange } from './fs/types.ts';
-import { fsError, normalizePath } from './fs/types.ts';
+import type { KernelFs, MakeStep, Owner, OwnerChange } from './fs/types.ts';
+import { fsError, makeStep, normalizePath, writeNew } from './fs/types.ts';
 import { parentOf, realTarget } from './fs/walk.ts';
 import { type Cred, userCred } from './kernel/cred.ts';
 
@@ -457,15 +457,13 @@ export class UserDb {
     await this.fs.writeFile(REMOVED_UIDS, `${[...removed, uid].join('\n')}\n`, owner);
   }
 
-  async ensure(): Promise<void> {
-    await this.fs.mkdir('/etc', { recursive: true });
+  async ensure(make: MakeStep = makeStep): Promise<void> {
+    await make('/etc', () => this.fs.mkdir('/etc', { recursive: true }));
     for (const [path, text] of [
       [PASSWD, DEFAULT_PASSWD],
       [GROUP, DEFAULT_GROUP],
-    ]) {
-      if (!(await this.fs.exists(path))) await this.fs.writeFile(path, text);
-    }
-    if (!(await this.fs.exists(ROOT_HOME))) await this.fs.mkdir(ROOT_HOME, { recursive: true });
+    ] as const)
+      await make(path, () => writeNew(this.fs, path, text));
   }
 
   private account(row: PasswdRow, groups: GroupRow[]): Account {
