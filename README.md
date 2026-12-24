@@ -330,7 +330,7 @@ await kernel.users.add({ name: 'cone', home: '/srv/homes/cone', homeMode: 0o750 
 ```
 
 - Folders above it that are missing are made as root's with mode `0755`. Those that are there stay as they are.
-- A folder outside `/home` that is already there stays as it is, unless you pass `homeMode` or `homeGroup`. Then the user gets the folder, but not what is in it. That also works for a user who already exists, whose home an older kernel made as root's. A folder behind a symlink is never given away, and neither is `/`.
+- A folder outside `/home` that is already there stays as it is, unless you pass `homeMode` or `homeGroup`. Then the user gets the folder, but not what is in it. That also works for a user who already exists, whose home an older kernel made as root's. A folder behind a symlink is never given away, and neither are `/`, `/home`, `/etc`, `/usr`, `/bin`, `/root`, `/tmp`, `/var`, `/proc`, `/dev` and `/sys`. Folders below these, such as `/var/homes/cone`, can be given.
 - A mount that keeps no owners, such as a linked folder, decides owner and mode itself.
 
 `kernel.supports('users-home')` says whether a kernel does this outside `/home`. It is `false` with `users: 'off'`.

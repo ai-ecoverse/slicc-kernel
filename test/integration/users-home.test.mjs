@@ -175,12 +175,11 @@ test(
     await kernel.users.add({ name: 'given', home: '/srv/given', homeMode: 0o700 });
     await kernel.users.add({ name: 'group', home: '/srv/group', homeGroup: 'users' });
     await kernel.users.add({ name: 'link', home: '/srv/link', homeMode: 0o700 });
-    await kernel.users.add({ name: 'top', home: '/', homeMode: 0o700 });
     await kernel.users.add({ name: 'old', home: '/srv/old' });
     assert.equal(await modes(kernel, '/srv/old'), 'root:root 755');
     await kernel.users.add({ name: 'old', homeMode: 0o711 });
     assert.equal(
-      await modes(kernel, '/srv/{kept,given,group,real,old}', '/srv/{given,old}/f', '/'),
+      await modes(kernel, '/srv/{kept,given,group,real,old}', '/srv/{given,old}/f'),
       [
         'root:root 755',
         'given:given 700',
@@ -189,7 +188,6 @@ test(
         'old:old 711',
         'root:root 644',
         'root:root 644',
-        'root:root 755',
       ].join('\n')
     );
     await assert.rejects(kernel.users.add({ name: 'file', home: '/srv/kept/f' }), code('ENOTDIR'));
@@ -197,6 +195,62 @@ test(
       (await kernel.users.list()).some(({ name }) => name === 'file'),
       false
     );
+  }
+);
+
+const SYSTEM = '/ /home /etc /usr /bin /root /tmp /var /proc /dev /sys'.split(' ');
+
+test(
+  'a system folder is never given to a user, with homeMode or homeGroup, for a new user or one already there',
+  TIMEOUT,
+  async (t) => {
+    const kernel = await boot(t);
+    const look = () => sh(kernel, `stat -c '%n %U:%G %a' ${SYSTEM.join(' ')}`);
+    const before = await look();
+    for (const line of before.split('\n')) assert.match(line, / root:root /);
+    await kernel.users.add({ name: 'mover' });
+    for (const [n, home] of SYSTEM.entries()) {
+      await kernel.users.add({ name: `mode${n}`, home, homeMode: 0o755 });
+      await kernel.users.add({ name: `mode${n}`, homeMode: 0o700 });
+      await kernel.users.add({ name: `group${n}`, home: `/srv/..${home}/`, homeGroup: 'users' });
+      await kernel.users.setHome('mover', home);
+      await kernel.users.add({ name: 'mover', homeMode: 0o700 });
+    }
+    assert.equal(await look(), before);
+    for (const [home, script] of [
+      ['/etc', 'mv /etc/passwd /etc/p2'],
+      ['/home', 'mv /home/mover /home/gone'],
+    ]) {
+      const user = `mode${SYSTEM.indexOf(home)}`;
+      const moved = await kernel.run(['bash', '-c', script], { user, cwd: '/' });
+      assert.match(moved.stderr, /Permission denied/);
+    }
+    await sh(kernel, 'rm -r /var');
+    await kernel.users.add({ name: 'late', home: '/var', homeMode: 0o700 });
+    assert.equal(await modes(kernel, '/var'), 'root:root 755');
+  }
+);
+
+test(
+  'a folder below a system folder is given with homeMode, also when it has files',
+  TIMEOUT,
+  async (t) => {
+    const kernel = await boot(t);
+    await sh(kernel, 'mkdir -p /var/homes/cone/sub; echo x > /var/homes/cone/f');
+    await kernel.users.add({ name: 'cone', home: '/var/homes/cone', homeMode: 0o700 });
+    await kernel.users.add({ name: 'dot', home: '/var/homes/dot', homeMode: 0o700 });
+    assert.equal(
+      await modes(kernel, '/var', '/var/homes', '/var/homes/{cone,dot,cone/sub,cone/f}'),
+      [
+        'root:root 755',
+        'root:root 755',
+        'cone:cone 700',
+        'dot:dot 700',
+        'root:root 755',
+        'root:root 644',
+      ].join('\n')
+    );
+    assert.equal(await sh(kernel, 'cat ~/f; echo y > ~/g; cat ~/g', { user: 'cone' }), 'x\ny');
   }
 );
 

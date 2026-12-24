@@ -21,6 +21,19 @@ const LAST_UID = 60000;
 const MAX_GID = 0xfffffffe;
 const USERS_GROUP = 'users';
 const HOME_DIR = /^\/home\/[^/]+$/;
+const SYSTEM_DIRS: ReadonlySet<string> = new Set([
+  '/',
+  '/home',
+  '/etc',
+  '/usr',
+  '/bin',
+  '/root',
+  '/tmp',
+  '/var',
+  '/proc',
+  '/dev',
+  '/sys',
+]);
 const S_ISGID = 0o2000;
 export const SYSTEM_PNPM_HOME = '/usr/local/share/pnpm';
 export const PNPM_CONFIG =
@@ -250,7 +263,7 @@ export class UserDb {
   private async makeHome(row: PasswdRow, owner: OwnedMode): Promise<boolean> {
     const home = this.fs.resolvePath('/', row.home);
     if (!(await this.fs.exists(home))) {
-      const [root, own] = this.owners ? [ROOT_DIR, owner] : [];
+      const [root, own] = this.owners ? [ROOT_DIR, SYSTEM_DIRS.has(home) ? ROOT_DIR : owner] : [];
       for (const at of chain(parentOf(home)))
         if (!(await this.fs.exists(at))) await this.makeDir(at, root);
       if (await this.makeDir(home, own)) return true;
@@ -276,7 +289,7 @@ export class UserDb {
   private async stampHome(row: PasswdRow, owner: OwnedMode, asked: boolean): Promise<void> {
     const home = this.fs.resolvePath('/', row.home);
     const inHome = HOME_DIR.test(home);
-    if (!this.owners || !this.fs.chown || !(inHome || (asked && home !== '/'))) return;
+    if (!this.owners || !this.fs.chown || !(inHome || (asked && !SYSTEM_DIRS.has(home)))) return;
     if (!(await this.realDir(home))) return;
     if (!inHome) return this.give(home, owner, 'chown');
     const { uid, gid, mode } = owner;
