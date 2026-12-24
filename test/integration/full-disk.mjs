@@ -6,7 +6,11 @@ const CHUNK = 1024 * 1024;
 
 export function smallDisk({ drops = false, handles = false } = {}) {
   const top = memoryRoot();
-  const disk = { limit: Number.POSITIVE_INFINITY, root: undefined, used, leave };
+  const disk = { limit: Number.POSITIVE_INFINITY, root: undefined, used, leave, names };
+
+  function names() {
+    return top.children.keys();
+  }
 
   function used(at = top) {
     if (at.kind === 'file') return at.data.size;
@@ -138,6 +142,8 @@ export function smallDisk({ drops = false, handles = false } = {}) {
   limited(top);
   disk.root = new Proxy(top, {
     get(target, key) {
+      if (key === 'resolve')
+        return (handle) => target.resolve(handle === disk.root ? target : handle);
       const value = Reflect.get(target, key);
       return typeof value === 'function' ? value.bind(target) : value;
     },

@@ -1,7 +1,11 @@
 export const SLACK = 2 * 1024 * 1024;
 export const PROOF_MS = 20;
 export const HELD_MS = 100;
-export const ROOM_FILE = '.slicc-room';
+
+const TRIAL_PREFIX = '.slicc-room-';
+const TRIAL = /^\.slicc-room-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+type Child = FileSystemFileHandle | FileSystemDirectoryHandle;
 
 export interface RoomProbe {
   bytes: number;
@@ -15,16 +19,35 @@ interface Access {
 
 type InPlace = FileSystemFileHandle & { createSyncAccessHandle(): Promise<Access> };
 
-async function trying(
-  dir: FileSystemDirectoryHandle,
-  store: (file: FileSystemFileHandle) => Promise<void>
-): Promise<void> {
-  const file = await dir.getFileHandle(ROOM_FILE, { create: true });
-  try {
-    await store(file);
-  } finally {
-    await dir.removeEntry(ROOM_FILE).catch(() => undefined);
-  }
+async function isTrial(child: Child, bytes: number): Promise<boolean | undefined> {
+  if (child.kind !== 'file' || !TRIAL.test(child.name)) return false;
+  const file = await child.getFile().catch(() => undefined);
+  return file && (file.size === 0 || file.size === bytes);
+}
+
+async function sweep(dir: FileSystemDirectoryHandle, bytes: number): Promise<void> {
+  const left: string[] = [];
+  for await (const child of dir.values()) if (await isTrial(child, bytes)) left.push(child.name);
+  for (const name of left) await dir.removeEntry(name).catch(() => undefined);
+}
+
+function trials(
+  top: () => Promise<FileSystemDirectoryHandle>,
+  store: (file: FileSystemFileHandle, bytes: number) => Promise<void>
+): RoomProbe['store'] {
+  let swept: Promise<void> | undefined;
+  return async (bytes) => {
+    const dir = await top();
+    swept ??= sweep(dir, bytes).catch(() => undefined);
+    await swept;
+    const name = `${TRIAL_PREFIX}${crypto.randomUUID()}`;
+    const file = await dir.getFileHandle(name, { create: true });
+    try {
+      await store(file, bytes);
+    } finally {
+      await dir.removeEntry(name).catch(() => undefined);
+    }
+  };
 }
 
 function reserved(access: Access, bytes: number): void {
@@ -43,18 +66,18 @@ function reserved(access: Access, bytes: number): void {
 export function opfsProbe(top: () => Promise<FileSystemDirectoryHandle>): RoomProbe {
   return {
     bytes: 32 * 1024 * 1024,
-    store: async (bytes) =>
-      trying(await top(), async (file) =>
-        reserved(await (file as InPlace).createSyncAccessHandle(), bytes)
-      ),
+    store: trials(top, async (file, bytes) =>
+      reserved(await (file as InPlace).createSyncAccessHandle(), bytes)
+    ),
   };
 }
 
 export function rootProbe(root: FileSystemDirectoryHandle): RoomProbe {
   return {
     bytes: 4 * 1024 * 1024,
-    store: (bytes) =>
-      trying(root, async (file) => {
+    store: trials(
+      async () => root,
+      async (file, bytes) => {
         const writable = await file.createWritable();
         try {
           await writable.write(new Uint8Array(bytes));
@@ -64,7 +87,8 @@ export function rootProbe(root: FileSystemDirectoryHandle): RoomProbe {
           throw err;
         }
         if ((await file.getFile()).size < bytes) throw new Error('the root kept fewer bytes');
-      }),
+      }
+    ),
   };
 }
 
@@ -76,6 +100,13 @@ export class Room {
 
   constructor(probe: RoomProbe) {
     this.probe = probe;
+  }
+
+  async hide(children: Map<string, unknown>): Promise<void> {
+    for (const [name, child] of children) {
+      if (!TRIAL.test(name)) continue;
+      if ((await isTrial(child as Child, this.probe.bytes)) !== false) children.delete(name);
+    }
   }
 
   async ask(): Promise<number> {

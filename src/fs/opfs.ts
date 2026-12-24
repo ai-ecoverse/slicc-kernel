@@ -2812,6 +2812,7 @@ export class OpfsFs implements KernelFs {
     const children = new Map<string, Handle | MetaEntry>();
     this.others++;
     for await (const child of handle.values()) children.set(child.name, child);
+    if (found.path === '/') await this.room?.hide(children);
     if (this.absent.size > 0) {
       const base = found.path === '/' ? '' : found.path;
       for (const name of children.keys()) this.absent.delete(`${base}/${name}`);

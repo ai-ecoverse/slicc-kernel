@@ -286,3 +286,44 @@ test(
     assert.equal(await size('/tmp/old'), 5);
   }
 );
+
+for (const [name, options] of HOSTS)
+  test(
+    `asking for room leaves every other file alone, also one called .slicc-room, and leaves nothing behind, on ${name}`,
+    skipped(options),
+    async (t) => {
+      const { kernel, disk } = await started(t, options);
+      const sh = (script) => kernel.run(['bash', '-c', script], { cwd: '/' });
+      const rooms = async () => {
+        const { stdout } = await sh('ls -A /');
+        return stdout.split('\n').filter((file) => file.includes('room'));
+      };
+      const trial = (id) => `.slicc-room-00000000-0000-4000-8000-${String(id).padStart(12, '0')}`;
+      const put = async (file, bytes) => {
+        const handle = await disk.root.getFileHandle(file, { create: true });
+        const writable = await handle.createWritable();
+        await writable.write(bytes);
+        await writable.close();
+      };
+      await put(trial(1), '');
+      await put(trial(2), new Uint8Array(4 * 1024 * 1024));
+      await put(trial(3), 'data');
+      const made = await sh(
+        `echo mine > .slicc-room; mkdir /tmp/d; for f in .slicc-room ${trial(4)}; do echo yours > /tmp/d/$f; done`
+      );
+      assert.deepEqual([made.status, made.stderr], [0, '']);
+      assert.deepEqual(await rooms(), ['.slicc-room', trial(3)]);
+
+      const wrote = await sh('seq 1 300000 > /tmp/big; seq 1 300000 | tail -c 3 >> /tmp/big');
+      assert.deepEqual([wrote.status, wrote.stderr], [0, '']);
+      assert.equal((await sh('cat .slicc-room /tmp/d/.slicc-room')).stdout, 'mine\nyours\n');
+      assert.deepEqual(await rooms(), ['.slicc-room', trial(3)]);
+      assert.equal((await sh('ls -A /tmp/d')).stdout, `.slicc-room\n${trial(4)}\n`);
+      const gone = await sh('rm -r /tmp/d && rm .slicc-room');
+      assert.deepEqual([gone.status, gone.stderr], [0, '']);
+      assert.deepEqual(await rooms(), [trial(3)]);
+
+      const left = [...disk.names()].filter((file) => file.startsWith('.slicc-room'));
+      assert.deepEqual(left, [trial(3)]);
+    }
+  );

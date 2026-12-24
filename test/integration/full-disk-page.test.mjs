@@ -112,6 +112,14 @@ test(
   TIMEOUT,
   async (t) => {
     const { page, bash, list } = await booted(chrome, t, { worker: '/store-count-worker.js' });
+    const crashed = '.slicc-room-00000000-0000-4000-8000-000000000001';
+    await page.evaluate((name) => window.opfs.write(name, ''), crashed);
+    const mine = await bash('echo mine > .slicc-room; ls -A', { cwd: '/' });
+    assert.deepEqual(
+      mine.stdout.split('\n').filter((name) => name.includes('room')),
+      ['.slicc-room'],
+      mine.stderr
+    );
     const wrote = await bash(
       'dd if=/dev/zero of=many bs=1000 count=4000; seq 1 200000 > lines; stat -c %s many lines',
       { cwd: '/tmp' }
@@ -130,7 +138,8 @@ test(
     assert.ok(stores.lines < 400, `${stores.lines} of 1259 writes`);
     assert.deepEqual(
       (await list('')).filter((name) => name.startsWith('.slicc-room')),
-      []
+      ['.slicc-room']
     );
+    assert.equal((await bash('cat .slicc-room', { cwd: '/' })).stdout, 'mine\n');
   }
 );
