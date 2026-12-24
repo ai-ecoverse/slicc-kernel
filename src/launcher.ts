@@ -809,6 +809,8 @@ const NOT_EXECUTABLE = 126;
 const DECIDE_MS = 100;
 const INIT_PID = 1;
 const SHARED_DIRS = ['/tmp', '/home'];
+const TMP_MODE = 0o1777;
+const TMP_NEEDS = 0o1303;
 
 const LAYOUT: ReadonlyArray<[string, number]> = [
   ['/', 0o755],
@@ -825,6 +827,10 @@ const IN_TREE: ReadonlySet<string> = new Set([SUDO_PATH, VISUDO_PATH, CRONTAB_PA
 const LOAD_SAMPLE_MS = 5000;
 const LOAD_WINDOWS_MS = [60_000, 300_000, 900_000] as const;
 const encoder = new TextEncoder();
+
+function tmpNotStored(err: unknown): void {
+  console.warn(`slicc-kernel users: the mode of /tmp could not be stored: ${String(err)}`);
+}
 
 const USERS_MODES: readonly UsersMode[] = ['off', 'report', 'enforce'];
 
@@ -5278,10 +5284,16 @@ export class Launcher {
       if (removed > 0) {
         console.warn(`slicc-kernel users: removed ${removed} entries from /tmp that had no owner`);
       }
-      if (left === 0)
-        await this.base.chown?.(real, { uid: 0, gid: 0, mode: 0o1777, follow: false });
+      if (left === 0) {
+        await this.base
+          .chown?.(real, { uid: 0, gid: 0, mode: TMP_MODE, follow: false })
+          .catch(tmpNotStored);
+        return;
+      }
     }
-    if (st?.isDirectory) await this.base.chmod(real as string, 0o1777);
+    if (real === undefined || !st?.isDirectory) return;
+    if (st.uid === 0 && (st.mode & TMP_NEEDS) === TMP_NEEDS) return;
+    await this.base.chmod(real, TMP_MODE).catch(tmpNotStored);
   }
 
   private inUse(path: string): boolean {
