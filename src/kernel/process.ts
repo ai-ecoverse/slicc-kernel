@@ -2056,7 +2056,8 @@ export class WasmProcess {
   ): Promise<void> {
     const { path } = req;
     const plain = this.plainMode(req.mode);
-    await this.nodes.createExclusive(path, this.newOwner(req.mode), into);
+    const { plainCreate: _, ...owner } = this.creatorOf(req.mode);
+    await this.nodes.createExclusive(path, owner, into);
     if (plain !== undefined) await fs.chmod?.(path, plain, true);
     const bound = await this.openedRef(req, fs, path);
     this.fds.installAt(fd, this.openVfsFile({ ...req, truncate: false }, undefined, fs, bound));
