@@ -11,6 +11,7 @@ import { smallDisk } from './full-disk.mjs';
 const TIMEOUT = { timeout: 300_000 };
 const JSPI = typeof WebAssembly.Suspending === 'function';
 const ROOM = 10_000;
+const PART = 500;
 const PROOF_AGES_MS = 50;
 const NO_SPACE = /No space left on device/;
 
@@ -128,8 +129,8 @@ async function command(kernel, name, abi, file, bytes) {
 }
 
 async function started(t, options = {}, packages = ['wasm-bash', 'wasm-coreutils']) {
-  const { drops, ...rest } = options;
-  const disk = smallDisk({ drops });
+  const { drops, handles, ...rest } = options;
+  const disk = smallDisk({ drops, handles });
   const kernel = await createNodeKernel({ root: disk.root, ...rest });
   t.after(() => kernel.terminate());
   for (const name of packages)
@@ -158,26 +159,32 @@ const HOSTS = [
   ['the async host', { blocking: 'async', emscripten: 'kernel' }],
 ];
 
+const ROOTS = [
+  ['a root written in parts', { ranged: true }],
+  ['a root written whole', { ranged: false }],
+  ['a root whose access handles store the part that fits', { ranged: true, handles: true }],
+];
+
 const skipped = (options) => ({ ...TIMEOUT, skip: options.blocking === 'async' && !JSPI });
 
 for (const [name, options] of HOSTS)
-  for (const ranged of [true, false])
+  for (const [kind, root] of ROOTS)
     test(
-      `${name} gets ENOSPC from the write that does not fit, and the file has what the others stored (ranged: ${ranged})`,
+      `${name} gets ENOSPC from the write that does not fit, and the file has what the others stored, on ${kind}`,
       skipped(options),
       async (t) => {
-        const { sh, size } = await started(t, { ...options, ranged });
+        const { sh, size } = await started(t, { ...options, ...root });
         const echo = await sh(3, 'echo hello > f');
         assert.equal(echo.status, 1);
         assert.match(echo.stderr, NO_SPACE);
         assert.equal(await size('/tmp/f'), 0);
 
-        const dd = await sh(ROOM, 'dd if=/dev/zero bs=1000 count=20 > f');
+        const dd = await sh(ROOM + PART, 'dd if=/dev/zero bs=1000 count=20 > f');
         assert.match(dd.stderr, /error writing 'standard output': No space/);
         assert.match(dd.stderr, /10\+0 records out/);
         assert.equal(await size('/tmp/f'), ROOM);
 
-        const own = await sh(ROOM, 'dd if=/dev/zero of=f bs=1000 count=20');
+        const own = await sh(ROOM + PART, 'dd if=/dev/zero of=f bs=1000 count=20');
         assert.match(own.stderr, /error writing 'f': No space/);
         assert.match(own.stderr, /10\+0 records out/);
         assert.equal(await size('/tmp/f'), ROOM);
@@ -232,7 +239,12 @@ for (const [name, options] of HOSTS)
     }
   );
 
-for (const [name, options] of [HOSTS[0], HOSTS[2]])
+for (const [name, options] of [
+  [HOSTS[0][0], HOSTS[0][1]],
+  [HOSTS[2][0], HOSTS[2][1]],
+  [ROOTS[2][0], ROOTS[2][1]],
+  [`${HOSTS[2][0]} and ${ROOTS[2][0]}`, { ...HOSTS[2][1], ...ROOTS[2][1] }],
+])
   test(
     `WASI, WASIX, pthread and JS programs get ENOSPC from the write that does not fit, and their sync and close lose nothing, on ${name}`,
     skipped(options),
@@ -246,16 +258,16 @@ for (const [name, options] of [HOSTS[0], HOSTS[2]])
         within(room, ['python3', '-c', PYTHON, path, ...more]);
       for (const more of [[], ['thread']]) await python(1e9, '/tmp/warm', ...more);
 
-      assert.equal((await within(ROOM, ['wgrow'])).status, WASI_ENOSPC);
+      assert.equal((await within(ROOM + PART, ['wgrow'])).status, WASI_ENOSPC);
       assert.equal(await size('/tmp/wasi'), ROOM);
       const exact = `open, write ENOSPC, sync, close, ${ROOM}, ${ROOM}`;
       for (const more of [[], ['thread']]) {
-        const r = await python(ROOM, '/tmp/py', ...more);
+        const r = await python(ROOM + PART, '/tmp/py', ...more);
         assert.equal(r.stdout, exact, r.stderr);
         assert.equal((await python(0, '/tmp/py', ...more)).stdout, 'open ENOSPC');
       }
       for (const how of options.blocking === 'async' ? [] : ['async', 'sync'])
-        assert.equal((await within(ROOM, ['grow', how, '/tmp/js'])).stdout, exact);
+        assert.equal((await within(ROOM + PART, ['grow', how, '/tmp/js'])).stdout, exact);
     }
   );
 

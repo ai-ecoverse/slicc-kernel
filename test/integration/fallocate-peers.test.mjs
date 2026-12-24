@@ -452,13 +452,14 @@ test(
     const grown = grower.truncate('/f', SIZE, { grow: true });
     await Promise.all([appended, grown]);
     assert.equal(await text(), START + RECORD);
-    assert.deepEqual(log, [`write ${START.length}+${RECORD.length}`]);
+    const last = START.length + RECORD.length - 1;
+    assert.deepEqual(log, [`write ${last}+1`, `write ${START.length}+${RECORD.length}`]);
     await grower.truncate('/f', 40, { grow: true });
     assert.equal(await text(), (START + RECORD).padEnd(40, '\0'));
-    assert.deepEqual(log.slice(1), ['write 39+1']);
+    assert.deepEqual(log.slice(2), ['write 39+1']);
     await grower.truncate('/f', 2);
     assert.equal(await text(), 'ab');
-    assert.deepEqual(log.slice(2), ['truncate 2']);
+    assert.deepEqual(log.slice(3), ['truncate 2']);
   }
 );
 

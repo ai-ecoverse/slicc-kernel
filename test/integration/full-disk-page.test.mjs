@@ -48,7 +48,11 @@ for (const holdFiles of [false, true])
     async (t) => {
       const { page, bash, run } = await booted(chrome, t, { holdFiles });
       const disk = await limits(page);
-      const sh = (script) => bash(script, { cwd: '/tmp' });
+      const sh = async (script) => {
+        const r = await bash(script, { cwd: '/tmp' });
+        t.diagnostic(`${script}: ${JSON.stringify(r)}`);
+        return r;
+      };
       await page.evaluate(async (source) => {
         await window.opfs.write(
           'node_modules/grow/package.json',
@@ -70,8 +74,13 @@ for (const holdFiles of [false, true])
         assert.equal((await sh('stat -c %s big')).stdout, `${stored}\n`, dd.stderr);
         assert.equal((await sh('rm big')).status, 0);
       }
+      const cut = await sh('truncate -s 64M cut');
+      assert.equal(cut.status, 1);
+      assert.match(cut.stderr, NO_SPACE);
+      assert.equal((await sh('stat -c %s cut; rm cut')).stdout, '0\n');
       for (const how of ['async', 'sync']) {
         const js = await run(['grow', how, '/tmp/js'], { cwd: '/' });
+        t.diagnostic(`grow ${how}: ${JSON.stringify(js)}`);
         const { said, at, size } = JSON.parse(js.stdout);
         assert.deepEqual([said, size], ['write ENOSPC, sync, close', at], js.stderr);
         assert.equal((await sh('rm js')).status, 0);

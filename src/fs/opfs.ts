@@ -520,8 +520,11 @@ function accessed(access: SyncAccess, op: (io: Positioned) => unknown): void {
   const extent = new Extent();
   op({
     write: (at, bytes) => {
+      const end = at + bytes.length;
+      const grows = access.getSize !== undefined && access.getSize() < end;
+      if (grows && bytes.length > 1) writeAll(access, end - 1, bytes.subarray(-1));
       writeAll(access, at, bytes);
-      extent.wrote(at + bytes.length);
+      extent.wrote(end);
     },
     truncate: (n) => {
       access.truncate(n);

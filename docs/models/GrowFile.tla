@@ -21,7 +21,9 @@
               and the open of a file that was there waits for the other tabs to hear. Without
               access handles W takes the lock whenever another tab is there (FixStreamLock).
               append and truncate always do (ending).
-   Write      W's bytes land.
+   Write      W's bytes land. A write past the end on an access handle writes its last byte first,
+              so that one that doesn't fit changes nothing (accessed), and then all of them, that
+              byte too. Both are in W's one cell: what G does in between, W writes over.
 
    NoShrink: the file never gets shorter than it was. Kept: once W has written, its record stays.
    Grown: once G has grown the file, it has at least Want cells, until a whole-file write.
@@ -44,7 +46,7 @@
    Bounds: one grow, one record.
 
    Code (compared with this model; `npm run models -- --stamp GrowFile` after comparing again):
-     src/fs/opfs.ts accessed cf307d7f
+     src/fs/opfs.ts accessed 793075b8
      src/fs/opfs.ts positioned 185e73f2
      src/fs/opfs.ts OpfsFs.contents ecac3a54
      src/fs/opfs.ts OpfsFs.streamed f6265265

@@ -2,7 +2,9 @@ import { memoryRoot } from '../../dist/node.js';
 
 const full = () => new DOMException('no space left', 'QuotaExceededError');
 
-export function smallDisk({ drops = false } = {}) {
+const CHUNK = 1024 * 1024;
+
+export function smallDisk({ drops = false, handles = false } = {}) {
   const top = memoryRoot();
   const disk = { limit: Number.POSITIVE_INFINITY, root: undefined, used, leave };
 
@@ -18,8 +20,57 @@ export function smallDisk({ drops = false } = {}) {
   const lacks = (file, size) =>
     size > file.data.size && used() - file.data.size + size > disk.limit;
 
+  function accessTo(file) {
+    let bytes;
+    let loaded;
+    const keep = (next) => {
+      bytes = next;
+      const blobs = [];
+      for (let at = 0; at < next.length; at += CHUNK)
+        blobs.push(new Blob([next.slice(at, at + CHUNK)]));
+      loaded = Object.assign(Object.create(Object.getPrototypeOf(file.data)), {
+        blobs,
+        size: next.length,
+      });
+      file.data = loaded;
+      file.version++;
+      file.lastModified = Date.now();
+    };
+    const resized = (size) => {
+      const next = new Uint8Array(size);
+      next.set(bytes.subarray(0, size));
+      return next;
+    };
+    return async () => {
+      if (loaded !== file.data) {
+        const { data } = file;
+        bytes = new Uint8Array(await new Blob(data.blobs).arrayBuffer());
+        loaded = data;
+      }
+      return {
+        getSize: () => bytes.length,
+        flush: () => {},
+        close: () => {},
+        truncate: (size) => {
+          if (lacks(file, size)) throw full();
+          keep(resized(size));
+        },
+        write: (data, { at }) => {
+          const most = Math.max(bytes.length, disk.limit - used() + bytes.length);
+          const part = data.subarray(0, Math.max(0, most - at));
+          if (part.length === 0) return 0;
+          const next = resized(Math.max(bytes.length, at + part.length));
+          next.set(part, at);
+          keep(next);
+          return part.length;
+        },
+      };
+    };
+  }
+
   function limitedFile(file) {
     if (Object.hasOwn(file, 'createWritable')) return file;
+    if (handles) file.createSyncAccessHandle = accessTo(file);
     const open = file.createWritable;
     file.createWritable = async (options) => {
       const writable = await open.call(file, options);
