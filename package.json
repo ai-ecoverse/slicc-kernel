@@ -99,7 +99,7 @@
     "@ai-ecoverse/wasm-rsync": "3.5.2-2",
     "@ai-ecoverse/wasm-screen": "5.0.1-16",
     "@ai-ecoverse/wasm-sqlite3": "3.55.0-2",
-    "@ai-ecoverse/wasm-tar": "1.35.0-10",
+    "@ai-ecoverse/wasm-tar": "1.35.0-11",
     "@ai-ecoverse/wasm-tls-engine": "4.3.0-4",
     "@ai-ecoverse/wasm-util-linux": "2.42.4-9",
     "@biomejs/biome": "2.6.11",
