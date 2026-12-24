@@ -1,0 +1,236 @@
+---- MODULE InodeNumbers ----
+(* No two files have one inode number, whatever tabs rename, remove and make at the same time,
+   where one of them stops, and after the next start.
+
+   A file without a row in the metadata has the number of its path (H, inodeOf), so a rename
+   carries that number away with the file and the path must not give it out again. The names are
+   two in folder d (dp, dx), one in folder e (ep) and one elsewhere (k). at is the names at which
+   there is a file. row is a name's metadata: here, vac (vacated, a mark left where nothing is),
+   ino (0 for none) and taken: the number of this path is on a file elsewhere.
+
+   Each of two tabs runs one operation at a time, in the steps of OpfsFs: the files first, then
+   the metadata in one transaction (rowsAfterMove, rowsAfterRemove). A tab may stop between the
+   two (Stop). Once no operation is half done the tabs may close and the kernel start again
+   (Start: reconcile).
+     Make(n)        a file at n; the row there is left as it is, so a mark gives its number
+     MoveP, MoveM   a file renamed from a to b; MoveP is a stat of a (describe) and the move
+     DirP, DirM     folder d renamed to e or e to d onto an empty one: the rows below move too.
+                    Nothing else runs in the two folders meanwhile: a rename that peers can see
+                    waits for them and they for it, and is finished from its journal
+                    (RenameJournal, RenameListing). A native one has no peers, so a stop there
+                    ends the kernel and Start is next
+     RemP, RemM     one name, or folder d with all in it, removed
+     Look(n)        a stat or a listing of n (apart), which gives a file whose number a saved
+                    row elsewhere has a number of its own
+   With FixTaken a rename marks the row it leaves with taken, also below a renamed folder, and
+   a row that lands on a taken name gets a number of its own unless it brings a number, and is
+   taken itself unless that is the name's own come home. With FixRemove a removal leaves a taken
+   mark, unless the file that has the number goes in the same removal. With FixStale the start
+   keeps a taken row whose file is gone as a mark while a file has the number. With FixLost a
+   rename whose row another tab removed since the stat takes a fresh number, not its path's.
+   Older kernels did none of this, so with Saved the metadata starts with any two files on one
+   number, or one on the number of a free name: with FixSplit the start gives the second of two
+   rows that name one number a fresh one, and with FixLook it notes the numbers no taken row
+   guards (carried) for Look to compare.
+
+   Unique: while the kernel runs, no two names show one number (Shown: what stat answers, which
+   is Look's answer). Kept: a file renamed while its row stays has the number it had.
+
+   Configurations: InodeNumbers (two tabs, stops and starts) and InodeNumbersSaved (metadata of
+   an older kernel) hold. Broken: one for each guard, and BrokenReach* show that a mark is taken
+   over, that a number comes home and that Look finds a pair.
+
+   Bounds: Ops operations and two tabs; a fresh number is one no row, tab or carried has. Left
+   out: folders' own numbers and childIdentity, which only add fresh numbers; a rename of d with
+   something at dx; the copy of a rename without a move (RenameJournal); writers outside the
+   kernel; a tab that starts while another runs, which does FixSplit and FixLook but not the
+   removal of stale rows; the row FixSplit changed, which the same start does not remove.
+
+   Code (compared with this model; `npm run models -- --stamp InodeNumbers` after comparing again):
+     src/fs/meta.ts rowsAfterMove 185fb6a4
+     src/fs/meta.ts rowsAfterRemove 2f975b92
+     src/fs/meta.ts vacatedAt 82835766
+     src/fs/meta.ts IndexedDbMeta.moveTree cbf4fd83
+     src/fs/meta.ts IndexedDbMeta.removeFile 63a2051d
+     src/fs/meta.ts IndexedDbMeta.removeNow 11834e94
+     src/fs/opfs.ts OpfsFs.moveTo 41b5b311
+     src/fs/opfs.ts OpfsFs.apart ad4b167c
+     src/fs/opfs.ts OpfsFs.separateInodes 18fc1a0a
+     src/fs/opfs.ts OpfsFs.reconcile 06486fe2
+     src/fs/opfs.ts OpfsFs.statOf f2a46263
+     src/fs/opfs.ts OpfsFs.prepareCreation 2172bbfc
+*)
+EXTENDS Naturals, FiniteSets
+
+CONSTANTS Ops, Saved, FixTaken, FixRemove, FixStale, FixSplit, FixLook, FixLost, Reach
+
+Names == {"dp", "dx", "ep", "k"}
+Tabs == {1, 2}
+H == [n \in Names |-> CASE n = "dp" -> 1 [] n = "dx" -> 2 [] n = "ep" -> 3 [] n = "k" -> 4]
+None == [here |-> FALSE, vac |-> FALSE, ino |-> 0, taken |-> FALSE]
+Row(i, t) == [here |-> TRUE, vac |-> FALSE, ino |-> i, taken |-> t]
+Mark(i, t) == [here |-> TRUE, vac |-> TRUE, ino |-> i, taken |-> t]
+Idle == [op |-> "idle", a |-> "k", b |-> "k", was |-> 0]
+
+VARIABLES at, row, tab, ops, on, carried, kept, reached
+vars == <<at, row, tab, ops, on, carried, kept, reached>>
+
+Number(n) == IF row[n].ino # 0 THEN row[n].ino ELSE H[n]
+Free == (5..24) \ ({row[n].ino : n \in Names} \cup {tab[t].was : t \in Tabs} \cup carried)
+Fresh(k) == CHOOSE i \in Free : Cardinality({j \in Free : j < i}) = k
+Holds(i) == \E n \in Names : row[n].here /\ ~row[n].vac /\ row[n].ino = i
+Pair(n) == FixLook /\ row[n].ino = 0 /\ H[n] \in carried /\ Holds(H[n])
+Shown(n) == IF Pair(n) THEN 1000 + H[n] ELSE Number(n)
+
+Init ==
+  /\ ops = 0 /\ carried = {} /\ kept = TRUE /\ reached = {}
+  /\ tab = [t \in Tabs |-> Idle]
+  /\ on = ~Saved
+  /\ IF ~Saved
+     THEN /\ at = {}
+          /\ row = [n \in Names |-> None]
+     ELSE \E a, b \in Names, i \in {1, 3}, second \in BOOLEAN, there \in BOOLEAN :
+            /\ a # b /\ H[a] # i
+            /\ second \/ H[b] = i
+            /\ at = IF there THEN {a, b} ELSE {a}
+            /\ row = [n \in Names |->
+                 IF n = a THEN Row(i, FALSE)
+                 ELSE IF n = b /\ second /\ there THEN Row(i, FALSE) ELSE None]
+
+Busy == \E t \in Tabs : tab[t].op # "idle"
+Renaming == \E t \in Tabs : tab[t].op = "dir"
+Begin(t) == on /\ tab[t].op = "idle" /\ ops < Ops /\ ~Renaming
+
+Make(t, n) ==
+  /\ Begin(t) /\ n \notin at
+  /\ at' = at \cup {n}
+  /\ ops' = ops + 1
+  /\ reached' = IF Reach /\ row[n].vac /\ row[n].taken THEN reached \cup {"mark"} ELSE reached
+  /\ UNCHANGED <<row, tab, on, carried, kept>>
+
+Landed(r, n, over, fresh) ==
+  IF ~r.here THEN (IF over.taken /\ FixTaken THEN Row(fresh, TRUE) ELSE None)
+  ELSE IF ~(over.taken /\ FixTaken) \/ r.ino = H[n] THEN [r EXCEPT !.taken = FALSE]
+  ELSE [r EXCEPT !.taken = TRUE, !.ino = IF r.ino = 0 THEN fresh ELSE r.ino]
+Gone(r, n) == r.taken \/ r.ino = H[n]
+
+MoveP(t, a, b) ==
+  /\ Begin(t) /\ a # b /\ a \in at
+  /\ at' = (at \ {a}) \cup {b}
+  /\ tab' = [tab EXCEPT ![t] = [op |-> "move", a |-> a, b |-> b,
+                               was |-> IF Pair(a) THEN Fresh(0) ELSE Number(a)]]
+  /\ row' = IF Pair(a) THEN [row EXCEPT ![a] = Row(Fresh(0), TRUE)] ELSE row
+  /\ ops' = ops + 1
+  /\ UNCHANGED <<on, carried, kept, reached>>
+
+MoveM(t) ==
+  /\ tab[t].op = "move"
+  /\ LET a == tab[t].a
+         b == tab[t].b
+         src == Row(IF FixLost /\ row[a].ino = 0 /\ tab[t].was # H[a]
+                    THEN Fresh(2) ELSE Number(a), FALSE)
+         to == Landed(src, b, row[b], Fresh(0))
+         left == Mark(Fresh(1), FixTaken /\ (row[a].taken \/ to.ino = H[a]))
+     IN /\ row' = [row EXCEPT ![a] = left, ![b] = to]
+        /\ reached' = IF Reach /\ row[b].taken /\ to.ino = H[b] THEN reached \cup {"home"} ELSE reached
+        /\ kept' = (kept /\ (Number(a) = tab[t].was => to.ino = tab[t].was))
+  /\ tab' = [tab EXCEPT ![t] = Idle]
+  /\ UNCHANGED <<at, ops, on, carried>>
+
+Below(f) == IF f = "d" THEN {"dp", "dx"} ELSE {"ep"}
+
+DirP(t, f, g) ==
+  /\ Begin(t) /\ ~Busy /\ f # g /\ (f = "d" => "dx" \notin at /\ ~row["dx"].here)
+  /\ Below(f) \cap at # {} /\ Below(g) \cap at = {}
+  /\ at' = (at \ Below(f)) \cup (IF f = "d" THEN {"ep"} ELSE {"dp"})
+  /\ tab' = [tab EXCEPT ![t] = [op |-> "dir", a |-> f, b |-> g, was |-> 0]]
+  /\ ops' = ops + 1
+  /\ UNCHANGED <<row, on, carried, kept, reached>>
+
+DirM(t) ==
+  /\ tab[t].op = "dir"
+  /\ LET a == IF tab[t].a = "d" THEN "dp" ELSE "ep"
+         b == IF tab[t].a = "d" THEN "ep" ELSE "dp"
+         other == IF b = "dp" /\ row["dx"].here
+                  THEN IF row["dx"].taken /\ FixTaken THEN Row(Fresh(2), TRUE) ELSE None
+                  ELSE row["dx"]
+     IN row' = [row EXCEPT
+                  ![b] = Landed(row[a], b, row[b], Fresh(0)),
+                  ![a] = IF FixTaken /\ row[a].here /\ Gone(row[a], a)
+                         THEN Mark(Fresh(1), TRUE) ELSE None,
+                  !["dx"] = other]
+  /\ tab' = [tab EXCEPT ![t] = Idle]
+  /\ UNCHANGED <<at, ops, on, carried, kept, reached>>
+
+RemP(t, ns) ==
+  /\ Begin(t) /\ ns \cap at # {}
+  /\ at' = at \ ns
+  /\ tab' = [tab EXCEPT ![t] =
+       [op |-> IF ns = {"dp", "dx"} THEN "remdir" ELSE "rem",
+        a |-> CHOOSE n \in ns : TRUE, b |-> "k", was |-> 0]]
+  /\ ops' = ops + 1
+  /\ UNCHANGED <<row, on, carried, kept, reached>>
+
+RemM(t) ==
+  /\ tab[t].op \in {"rem", "remdir"}
+  /\ LET ns == IF tab[t].op = "remdir" THEN {"dp", "dx"} ELSE {tab[t].a}
+         dying == {row[n].ino : n \in ns}
+     IN row' = [n \in Names |->
+          IF n \notin ns THEN row[n]
+          ELSE IF FixRemove /\ row[n].taken /\ H[n] \notin dying
+               THEN Mark(Fresh(H[n]), TRUE) ELSE None]
+  /\ tab' = [tab EXCEPT ![t] = Idle]
+  /\ UNCHANGED <<at, ops, on, carried, kept, reached>>
+
+Look(t, n) ==
+  /\ on /\ tab[t].op = "idle" /\ ~Renaming /\ n \in at /\ Pair(n)
+  /\ row' = [row EXCEPT ![n] = Row(Fresh(0), TRUE)]
+  /\ reached' = IF Reach THEN reached \cup {"pair"} ELSE reached
+  /\ UNCHANGED <<at, tab, ops, on, carried, kept>>
+
+Stop(t) ==
+  /\ tab[t].op # "idle"
+  /\ tab' = [tab EXCEPT ![t] = Idle]
+  /\ on' = (tab[t].op # "dir")
+  /\ UNCHANGED <<at, row, ops, carried, kept, reached>>
+
+Rank(n) == IF row[n].ino = H[n] THEN 0 ELSE H[n]
+Second(n) ==
+  /\ row[n].here /\ ~row[n].vac /\ row[n].ino # 0
+  /\ \E m \in Names \ {n} :
+       row[m].here /\ ~row[m].vac /\ row[m].ino = row[n].ino /\ Rank(m) < Rank(n)
+
+Start ==
+  /\ ~Busy /\ (~on \/ ops < Ops)
+  /\ LET split == [n \in Names |->
+           IF FixSplit /\ Second(n) THEN [row[n] EXCEPT !.ino = Fresh(H[n])] ELSE row[n]]
+         has(i) == \E n \in Names : split[n].here /\ ~split[n].vac /\ split[n].ino = i
+         after == [n \in Names |->
+           IF ~split[n].here \/ n \in at \/ (split[n].vac /\ has(H[n])) THEN split[n]
+           ELSE IF FixStale /\ split[n].ino # H[n] /\ has(H[n])
+                THEN Mark(Fresh(4 + H[n]), TRUE) ELSE None]
+     IN /\ row' = after
+        /\ carried' = {split[n].ino : n \in {m \in Names :
+             split[m].here /\ ~split[m].vac /\ split[m].ino \notin {0, H[m]}}}
+             \ {H[n] : n \in {m \in Names : split[m].taken}}
+  /\ on' = TRUE
+  /\ ops' = IF on THEN ops + 1 ELSE ops
+  /\ UNCHANGED <<at, tab, kept, reached>>
+
+Next ==
+  \/ Start
+  \/ \E t \in Tabs :
+       \/ MoveM(t) \/ DirM(t) \/ RemM(t) \/ Stop(t)
+       \/ DirP(t, "d", "e") \/ DirP(t, "e", "d")
+       \/ RemP(t, {"dp", "dx"})
+       \/ \E n \in Names : Make(t, n) \/ RemP(t, {n}) \/ Look(t, n)
+       \/ \E a, b \in Names : MoveP(t, a, b)
+
+Spec == Init /\ [][Next]_vars
+
+Unique == on /\ ~Renaming => \A a, b \in at : a # b => Shown(a) # Shown(b)
+Kept == kept
+NotReachMark == "mark" \notin reached
+NotReachHome == "home" \notin reached
+NotReachPair == "pair" \notin reached
+====

@@ -153,7 +153,7 @@
      src/cloudflare/sqlite-root.ts SqliteDirectoryHandle.removeEntry b44f5eee
      src/cloudflare/sqlite-meta.ts SqliteMeta.write de4ac945
      src/cloudflare/sqlite-meta.ts SqliteMeta.updateDurably 580e4c04
-     src/cloudflare/sqlite-meta.ts SqliteMeta.moveIfVacant 9b7f4721
+     src/cloudflare/sqlite-meta.ts SqliteMeta.moveIfVacant 22ad3d23
      src/cloudflare/sqlite-meta.ts SqliteMeta.flushInto f7d3668c
      src/cloudflare/sqlite-meta.ts SqliteMeta.flushed 86ecd069
      src/cloudflare/durable.ts settled bf0f7a10
