@@ -2,6 +2,7 @@ import {
   capabilitiesOf,
   declaredSupports,
   needsUserQuota,
+  needsUsersSetHome,
   type Supports,
   supported,
 } from './capabilities.ts';
@@ -365,6 +366,7 @@ export interface KernelUsers {
   remove(name: string, options?: RemoveUser): Promise<boolean>;
   setQuota(name: string, bytes: number | null): Promise<void>;
   quota(name: string): Promise<QuotaUsage | undefined>;
+  setHome(name: string, path: string): Promise<Account>;
   list(): Promise<Account[]>;
 }
 
@@ -674,6 +676,10 @@ function kernelUsers(
     quota: async (name) => {
       needsUserQuota(supports);
       return (await call({ op: 'users-quota', name })) as QuotaUsage | undefined;
+    },
+    setHome: async (name, path) => {
+      needsUsersSetHome(supports);
+      return (await call({ op: 'users-set-home', name, path })) as Account;
     },
     list: async () => (await call({ op: 'users-list' })) as Account[],
   };

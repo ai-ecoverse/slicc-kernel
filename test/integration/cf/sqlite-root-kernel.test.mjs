@@ -123,6 +123,29 @@ for (const [mode, sqlite] of MODES) {
   });
 }
 
+for (const [mode, sqlite] of MODES)
+  test(`a home outside /home and a changed one are the same for a second kernel on the same database (${mode})`, async (t) => {
+    const path = await scratch(t);
+    const first = sqlStorage(path);
+    const kernel = await sqliteKernel(first, {}, sqlite);
+    for (const name of ['users-home', 'users-set-home']) assert.equal(kernel.supports(name), true);
+    await install(kernel);
+    await kernel.users.add({ name: 'alice', home: '/srv/a/alice', homeMode: 0o710 });
+    await kernel.users.add({ name: 'bob' });
+    await kernel.users.setHome('bob', '/srv/bob');
+    const check = "stat -c '%U:%G %a' /srv/a /srv/a/alice; echo ~alice ~bob";
+    const seen = 'root:root 755\nalice:alice 710\n/srv/a/alice /srv/bob\n';
+    assert.equal((await bash(kernel, check)).stdout, seen);
+    kernel.terminate();
+    closeSql(first);
+
+    const second = sqlStorage(path);
+    t.after(() => closeSql(second));
+    const again = await sqliteKernel(second, {}, sqlite);
+    t.after(() => again.terminate());
+    assert.equal((await bash(again, check)).stdout, seen);
+  });
+
 for (const [name, boot] of [
   ['the SQLite root', () => sqliteKernel(sqlStorage())],
   ['memoryRoot()', () => memoryKernel()],

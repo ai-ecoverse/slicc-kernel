@@ -301,7 +301,7 @@ await kernel.run(['bash', '-lc', 'id; touch ~/x'], { user: 'cone' });
 - Its crontab is deleted.
 - Its uid is never given to a later user. The kernel lists removed uids in `/etc/removed-uids`, so keep that file. No program can start as, or switch to, a removed uid.
 
-Its home goes too, unless you pass `keepHome`. If the programs don't stop within 15 seconds, or a tab on the root runs a kernel too old to stop them, `remove` fails with `EBUSY` and the user stays, though its programs may have been stopped. A program the page started with `sudoRun` for the user, running as another user, isn't stopped. A uid removed by an older kernel isn't in the list, so a later user can still get it. A kernel that does all this answers `true` to `kernel.supports('users-remove')`. An older one doesn't, and only removes the account and the home.
+Its home goes too if it is directly under `/home`, unless you pass `keepHome`. A home anywhere else stays. If the programs don't stop within 15 seconds, or a tab on the root runs a kernel too old to stop them, `remove` fails with `EBUSY` and the user stays, though its programs may have been stopped. A program the page started with `sudoRun` for the user, running as another user, isn't stopped. A uid removed by an older kernel isn't in the list, so a later user can still get it. A kernel that does all this answers `true` to `kernel.supports('users-remove')`. An older one doesn't, and only removes the account and the home.
 
 `kernel.users.setQuota(name, bytes)` gives a user a byte ceiling, and `null` takes it away. `kernel.users.quota(name)` answers `{ limit, used }`, or `undefined` without one:
 
@@ -323,7 +323,29 @@ When a tab goes away in the middle of moving a directory with files of the user'
 
 `kernel.supports('user-quota')` is true only when the kernel enforces ceilings, so not with `users: 'off'`, and an older kernel answers `false` or has no `supports`.
 
-A new user gets the next free uid from 1000 up, a private group and a home under `/home`. Its pnpm settings, `~/.config/pnpm/config.yaml`, skip releases less than a day old, except those of `@ai-ecoverse` packages. A config file that already exists is left as it is. A process that isn't root sees only its own user's processes in `ps` and `/proc`. `'report'` checks without refusing (every failure goes to `onDenial`), and `'off'` has no owners at all.
+A new user gets the next free uid from 1000 up, a private group and a home under `/home`, or at `home`. The home belongs to the user from the moment it exists, with the mode you pass as `homeMode` (by default `0700`, or `2750` with a `homeGroup`):
+
+```js
+await kernel.users.add({ name: 'cone', home: '/srv/homes/cone', homeMode: 0o750 });
+```
+
+- Folders above it that are missing are made as root's with mode `0755`. Those that are there stay as they are.
+- A folder outside `/home` that is already there stays as it is, unless you pass `homeMode` or `homeGroup`. Then the user gets the folder, but not what is in it. That also works for a user who already exists, whose home an older kernel made as root's. A folder behind a symlink is never given away.
+- `users.add` never gives a user `/`, `/home`, `/etc`, `/usr`, `/bin`, `/lib`, `/root`, `/tmp`, `/var`, `/proc`, `/dev` or `/sys`. Folders below these, such as `/var/homes/cone`, can be given.
+- It never gives a user another account's home, or a folder with another account's home in it, also under `/home`. The account is made all the same. The folder stays as it is, or is made as root's if it is missing. A user who already owns such a folder keeps it, and `homeMode` still changes its mode.
+- A mount that keeps no owners, such as a linked folder, decides owner and mode itself.
+
+`kernel.supports('users-home')` says whether a kernel does this outside `/home`. It is `false` with `users: 'off'`.
+
+`kernel.users.setHome(name, path)` changes the home of an existing user, which `users.add` never does:
+
+```js
+if (kernel.supports('users-set-home')) await kernel.users.setHome('cone', '/srv/homes/cone');
+```
+
+It changes only the record in `/etc/passwd`. Programs that start afterwards get the new `HOME`, `PNPM_HOME` and `PATH`. Programs that are running keep the old ones, and no longer find commands the user installed with `pnpm add -g`. No file is moved and no folder is made: move the old home yourself first, or call `users.add({ name })` afterwards to make the new one. `root` and other system accounts are refused with `EPERM`.
+
+A new user's pnpm settings, `~/.config/pnpm/config.yaml`, skip releases less than a day old, except those of `@ai-ecoverse` packages. A config file that already exists is left as it is. A process that isn't root sees only its own user's processes in `ps` and `/proc`. `'report'` checks without refusing (every failure goes to `onDenial`), and `'off'` has no owners at all.
 
 **Sudo** is the kernel's own command. The policy is `/etc/sudoers` and `/etc/sudoers.d/`, in the kernel's own form or the common sudoers(5) subset, and by default lets members of `sudo` ask for any command. A request that needs approval goes to the page's `approve` hook, which answers `'once'`, `'always'` or `'deny'`. With no hook, it's denied. `visudo -c` checks a policy file before you install it. `sudo` elevates only under `'enforce'`.
 

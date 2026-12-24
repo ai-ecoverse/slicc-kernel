@@ -36,7 +36,7 @@ import {
 import type { HostfsOrigin } from '../mount/hostfs-records.ts';
 import type { MountSpec } from '../mount/mount-fs.ts';
 import { serveTransport, type TransportServer } from '../transport.ts';
-import { type Account, credOf } from '../users.ts';
+import { type Account, credOf, isAccountUid } from '../users.ts';
 import type { Withheld } from '../withheld.ts';
 import {
   type ClientHello,
@@ -280,8 +280,14 @@ async function accountOf(l: Launcher, user: string | number): Promise<Account> {
   return found;
 }
 
+async function withHome(l: Launcher, self: Account): Promise<Account> {
+  if (!isAccountUid(self.uid)) return self;
+  const now = await l.users.lookup(self.name).catch(() => undefined);
+  return now?.uid === self.uid ? { ...self, home: now.home } : self;
+}
+
 async function runAs(l: Launcher, self: Account, requested?: string | number): Promise<Account> {
-  if (requested === undefined) return self;
+  if (requested === undefined) return withHome(l, self);
   const target = await accountOf(l, requested);
   if (self.uid !== 0 && target.uid !== self.uid) {
     throw fsError('EPERM', `${self.name} may not run as ${target.name}`);

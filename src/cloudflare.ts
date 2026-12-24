@@ -1,4 +1,5 @@
 import { HOST_SOURCE, PROCESS_SOURCE } from 'slicc:cloudflare-sources';
+import { accountsOf } from './accounts.ts';
 import { remoteWorker } from './async/remote-worker.ts';
 import { kernelSupports, supported, usersSupport } from './capabilities.ts';
 import { checkedLease, leaseHook } from './cdp/lease.ts';
@@ -369,20 +370,7 @@ export async function createCloudflareKernel(
     umount: (target) => guard(async () => launcher.umount(target)),
     mounts: async () => launcher.mounts.listed(),
     setRoutes: (routes) => guard(async () => launcher.setRoutes(routes)),
-    users: {
-      mode: launcher.usersMode,
-      add: (user) => guard(() => launcher.users.add(user)),
-      remove: (name, removeOptions) => guard(() => launcher.users.remove(name, removeOptions)),
-      setQuota: (name, bytes) => guard(() => launcher.users.setQuota(name, bytes)),
-      quota: (name) => guard(() => launcher.users.quota(name)),
-      list: () => guard(() => launcher.users.list()),
-    },
-    groups: {
-      list: () => guard(() => launcher.users.groups()),
-      add: (name, groupOptions) => guard(() => launcher.users.addGroup(name, groupOptions?.gid)),
-      addMember: (group, user) => guard(() => launcher.users.addMember(group, user)),
-      removeMember: (group, user) => guard(() => launcher.users.removeMember(group, user)),
-    },
+    ...accountsOf(launcher, guard),
     supports: (name) => !terminated && usersSupport(kernelSupports, launcher.usersMode)(name),
     async connect(connectOptions = {}) {
       if (terminated) throw new Error(TERMINATED);
