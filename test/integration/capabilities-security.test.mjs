@@ -11,6 +11,8 @@ const ALL = [
   'mount-noother',
   'users-remove',
   'user-quota',
+  'users-home',
+  'users-set-home',
 ];
 const RESTRICTED = [
   [{ sudo: false }, ['connect-sudo-false']],

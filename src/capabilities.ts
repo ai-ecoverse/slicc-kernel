@@ -9,12 +9,17 @@ const CONNECT = {
 } as const;
 
 const USER_QUOTA = 'user-quota';
+const USERS_HOME = 'users-home';
+const USERS_SET_HOME = 'users-set-home';
+const WITH_OWNERS: readonly string[] = [USER_QUOTA, USERS_HOME];
 
 export const KERNEL_CAPABILITIES: readonly string[] = Object.freeze([
   ...Object.values(CONNECT),
   'mount-noother',
   'users-remove',
   USER_QUOTA,
+  USERS_HOME,
+  USERS_SET_HOME,
 ]);
 
 export const PORT_CAPABILITIES: readonly string[] = Object.freeze([]);
@@ -28,12 +33,16 @@ export function declaredSupports(supports: Supports, { missing }: DeclaredPolicy
 }
 
 export function usersSupport(supports: Supports, mode: unknown): Supports {
-  return (name) => supports(name) && (name !== USER_QUOTA || mode !== 'off');
+  return (name) => supports(name) && (mode !== 'off' || !WITH_OWNERS.includes(name));
 }
 
-export function needsUserQuota(supports: Supports): void {
-  if (!supports(USER_QUOTA)) throw fsError('ENOSYS', `this kernel has no ${USER_QUOTA}`);
+function needs(supports: Supports, name: string): void {
+  if (!supports(name)) throw fsError('ENOSYS', `this kernel has no ${name}`);
 }
+
+export const needsUserQuota = (supports: Supports): void => needs(supports, USER_QUOTA);
+
+export const needsUsersSetHome = (supports: Supports): void => needs(supports, USERS_SET_HOME);
 
 export function capabilitiesOf(answer: unknown): ReadonlySet<string> {
   const valid = Array.isArray(answer) && answer.every((name) => typeof name === 'string');

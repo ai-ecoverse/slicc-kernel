@@ -158,7 +158,7 @@
      src/cloudflare/sqlite-meta.ts SqliteMeta.flushed 86ecd069
      src/cloudflare/durable.ts settled bf0f7a10
      src/cloudflare/durable.ts flushOf b8a3cd3f
-     src/cloudflare.ts createCloudflareKernel 7d94e843
+     src/cloudflare.ts createCloudflareKernel e4c0d854
 *)
 EXTENDS Integers, FiniteSets, TLC
 

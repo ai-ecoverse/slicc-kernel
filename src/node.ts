@@ -3,6 +3,7 @@ import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { MessageChannel, type MessagePort, type Worker } from 'node:worker_threads';
+import { accountsOf } from './accounts.ts';
 import { type AsyncProcessOptions, nodeAsyncHost } from './async/node-host.ts';
 import { kernelSupports, supported, usersSupport } from './capabilities.ts';
 import { type CdpLeaseOptions, checkedLease, leaseHook } from './cdp/lease.ts';
@@ -708,28 +709,6 @@ function processWorkers(
   };
 }
 
-function nodeAccounts(
-  launcher: Launcher,
-  guard: <T>(work: () => Promise<T>) => Promise<T>
-): Pick<NodeKernel, 'users' | 'groups'> {
-  return {
-    users: {
-      mode: launcher.usersMode,
-      add: (user) => guard(() => launcher.users.add(user)),
-      remove: (name, options) => guard(() => launcher.users.remove(name, options)),
-      setQuota: (name, bytes) => guard(() => launcher.users.setQuota(name, bytes)),
-      quota: (name) => guard(() => launcher.users.quota(name)),
-      list: () => guard(() => launcher.users.list()),
-    },
-    groups: {
-      list: () => guard(() => launcher.users.groups()),
-      add: (name, options) => guard(() => launcher.users.addGroup(name, options?.gid)),
-      addMember: (group, user) => guard(() => launcher.users.addMember(group, user)),
-      removeMember: (group, user) => guard(() => launcher.users.removeMember(group, user)),
-    },
-  };
-}
-
 async function nodeSudoRun(
   launcher: Launcher,
   guard: <T>(work: () => Promise<T>) => Promise<T>,
@@ -914,7 +893,7 @@ export async function createNodeKernel(options: NodeKernelOptions = {}): Promise
     mounts: async () => launcher.pageMounts(),
     setRoutes: (routes) => guard(async () => launcher.setRoutes(routes)),
     updateTransportTraits: () => guard(async () => launcher.updateTransportTraits()),
-    ...nodeAccounts(launcher, guard),
+    ...accountsOf(launcher, guard),
     sudoRun: (replay, sudoOptions = {}) => nodeSudoRun(launcher, guard, replay, sudoOptions),
     sudoAudit: () => guard(async () => launcher.sudoAudit()),
     devices: nodeDevices(launcher, guard),
