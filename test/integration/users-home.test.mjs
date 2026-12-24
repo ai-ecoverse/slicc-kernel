@@ -198,13 +198,14 @@ test(
   }
 );
 
-const SYSTEM = '/ /home /etc /usr /bin /root /tmp /var /proc /dev /sys'.split(' ');
+const SYSTEM = '/ /home /etc /usr /bin /lib /root /tmp /var /proc /dev /sys'.split(' ');
 
 test(
   'a system folder is never given to a user, with homeMode or homeGroup, for a new user or one already there',
   TIMEOUT,
   async (t) => {
     const kernel = await boot(t);
+    await sh(kernel, 'mkdir -p /lib');
     const look = () => sh(kernel, `stat -c '%n %U:%G %a' ${SYSTEM.join(' ')}`);
     const before = await look();
     for (const line of before.split('\n')) assert.match(line, / root:root /);
@@ -228,6 +229,75 @@ test(
     await sh(kernel, 'rm -r /var');
     await kernel.users.add({ name: 'late', home: '/var', homeMode: 0o700 });
     assert.equal(await modes(kernel, '/var'), 'root:root 755');
+  }
+);
+
+test(
+  "another account's home, or a folder with one in it, is never given to a user, also under /home or through a symlink",
+  TIMEOUT,
+  async (t) => {
+    const kernel = await boot(t);
+    await kernel.users.add({ name: 'cone' });
+    await kernel.users.add({ name: 'far', home: '/srv/a/far', homeMode: 0o700 });
+    await sh(kernel, 'mkdir -p /disk/b; ln -s /disk /link; ln -s / /top');
+    await kernel.users.add({ name: 'linked', home: '/link/b/linked', homeMode: 0o700 });
+    const homes = [
+      '/home/cone',
+      '/srv/a/far',
+      '/srv/a',
+      '/srv',
+      '/disk/b/linked',
+      '/disk/b',
+      '/disk',
+    ];
+    const before = await modes(kernel, ...homes);
+    await kernel.users.add({ name: 'mover' });
+    for (const [n, home] of homes.entries()) {
+      await kernel.users.add({ name: `plain${n}`, home });
+      await kernel.users.add({ name: `mode${n}`, home, homeMode: 0o755 });
+      await kernel.users.add({ name: `mode${n}`, homeMode: 0o711 });
+      await kernel.users.add({ name: `group${n}`, home: `${home}/`, homeGroup: 'users' });
+      await kernel.users.setHome('mover', home);
+      await kernel.users.add({ name: 'mover', homeMode: 0o711 });
+    }
+    assert.equal(await modes(kernel, ...homes), before);
+    const move = ['bash', '-c', 'mv /srv/a/far /srv/a/gone'];
+    const moved = await kernel.run(move, { user: `mode${homes.indexOf('/srv/a')}`, cwd: '/' });
+    assert.match(moved.stderr, /Permission denied/);
+
+    await kernel.users.setHome('mover', '/opt/x/mover');
+    await kernel.users.add({ name: 'early', home: '/opt/x/mover', homeMode: 0o700 });
+    await kernel.users.add({ name: 'above', home: '/opt', homeMode: 0o700 });
+    await sh(kernel, 'rm -r /var');
+    await kernel.users.add({ name: 'top', home: '/top/var', homeMode: 0o700 });
+    assert.equal(
+      await modes(kernel, '/opt/x/mover', '/opt', '/var'),
+      'root:root 755\nroot:root 755\nroot:root 755'
+    );
+  }
+);
+
+test(
+  'a user keeps the folder it has when another home is made in it, and one next to other homes is given',
+  TIMEOUT,
+  async (t) => {
+    const kernel = await boot(t);
+    await sh(kernel, 'mkdir -p /var/guests/{one,on}; echo x > /var/guests/on/f');
+    await kernel.users.add({ name: 'one', home: '/var/guests/one', homeMode: 0o700 });
+    await kernel.users.add({ name: 'on', home: '/var/guests/on', homeMode: 0o700 });
+    await kernel.users.add({ name: 'cone' });
+    await kernel.users.add({ name: 'inner', home: '/home/cone/inner', homeMode: 0o700 });
+    await kernel.users.add({ name: 'below', home: '/var/guests/one/below', homeMode: 0o700 });
+    await kernel.users.add({ name: 'cone', homeMode: 0o711 });
+    await kernel.users.add({ name: 'one', homeMode: 0o711 });
+    assert.equal(
+      await modes(kernel, '/var/guests/{one,on,one/below}', '/home/cone', '/home/cone/inner'),
+      'one:one 711\non:on 700\nbelow:below 700\ncone:cone 711\ninner:inner 700'
+    );
+    await kernel.users.setHome('one', '/var/guests/moved');
+    await kernel.users.remove('below', { keepHome: true });
+    await kernel.users.add({ name: 'next', home: '/var/guests/one', homeMode: 0o700 });
+    assert.equal(await modes(kernel, '/var/guests/one'), 'next:next 700');
   }
 );
 

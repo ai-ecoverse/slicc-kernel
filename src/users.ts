@@ -2,7 +2,7 @@ import { chain, ROOT_OWNER } from './fs/owners.ts';
 import { type QuotaUsage, quotaLimit } from './fs/quota.ts';
 import type { KernelFs, Owner } from './fs/types.ts';
 import { fsError, normalizePath } from './fs/types.ts';
-import { parentOf } from './fs/walk.ts';
+import { parentOf, realTarget } from './fs/walk.ts';
 import { type Cred, userCred } from './kernel/cred.ts';
 
 export const PASSWD = '/etc/passwd';
@@ -27,6 +27,7 @@ const SYSTEM_DIRS: ReadonlySet<string> = new Set([
   '/etc',
   '/usr',
   '/bin',
+  '/lib',
   '/root',
   '/tmp',
   '/var',
@@ -260,10 +261,28 @@ export class UserDb {
     return true;
   }
 
+  private real(path: string): Promise<string> {
+    const at = this.fs.resolvePath('/', path);
+    return realTarget(this.fs, at).catch(() => at);
+  }
+
+  private async mayHave(row: PasswdRow, users: PasswdRow[]): Promise<boolean> {
+    const home = await this.real(row.home);
+    if (SYSTEM_DIRS.has(home)) return false;
+    const st = await this.fs.lstat(home).catch(() => undefined);
+    if (st?.uid === row.uid) return true;
+    for (const other of users) {
+      if (other.uid === row.uid) continue;
+      const theirs = await this.real(other.home);
+      if (theirs === home || theirs.startsWith(`${home}/`)) return false;
+    }
+    return true;
+  }
+
   private async makeHome(row: PasswdRow, owner: OwnedMode): Promise<boolean> {
     const home = this.fs.resolvePath('/', row.home);
     if (!(await this.fs.exists(home))) {
-      const [root, own] = this.owners ? [ROOT_DIR, SYSTEM_DIRS.has(home) ? ROOT_DIR : owner] : [];
+      const [root, own] = this.owners ? [ROOT_DIR, owner] : [];
       for (const at of chain(parentOf(home)))
         if (!(await this.fs.exists(at))) await this.makeDir(at, root);
       if (await this.makeDir(home, own)) return true;
@@ -289,7 +308,7 @@ export class UserDb {
   private async stampHome(row: PasswdRow, owner: OwnedMode, asked: boolean): Promise<void> {
     const home = this.fs.resolvePath('/', row.home);
     const inHome = HOME_DIR.test(home);
-    if (!this.owners || !this.fs.chown || !(inHome || (asked && !SYSTEM_DIRS.has(home)))) return;
+    if (!this.fs.chown || !(inHome || asked)) return;
     if (!(await this.realDir(home))) return;
     if (!inHome) return this.give(home, owner, 'chown');
     const { uid, gid, mode } = owner;
@@ -302,16 +321,19 @@ export class UserDb {
 
   private async giveHome(
     row: PasswdRow,
+    users: PasswdRow[],
     options: AddUser,
     shared: GroupRow | undefined,
     then?: () => Promise<void>
   ): Promise<void> {
     const homeMode = homeModeOf(options.homeMode);
     const owner = homeOwner(row, shared, homeMode);
-    const made = await this.makeHome(row, owner);
+    const asked = homeMode !== undefined || shared !== undefined;
+    const gets = this.owners && (await this.mayHave(row, users));
+    const made = await this.makeHome(row, gets ? owner : ROOT_DIR);
     try {
       await this.provision(row, this.umaskFor(options), shared);
-      await this.stampHome(row, owner, !made && (homeMode !== undefined || shared !== undefined));
+      if (gets) await this.stampHome(row, owner, asked && !made);
       await then?.();
     } catch (err) {
       if (made) await this.fs.rm(row.home, { recursive: true, force: true });
@@ -517,7 +539,7 @@ export class UserDb {
           throw fsError('EINVAL', `a user is no member of its own group ${name}`);
         }
         if (isAccountUid(found.uid)) {
-          await this.giveHome(found, options, shared);
+          await this.giveHome(found, users, options, shared);
         }
         if (joined(name, more)) await this.fs.writeFile(GROUP, formatGroup(group));
         remember();
@@ -531,7 +553,7 @@ export class UserDb {
       joined(name, extra);
       group.push({ name, gid: uid, members: [] });
       passwd.push(row);
-      await this.giveHome(row, options, shared, async () => {
+      await this.giveHome(row, users, options, shared, async () => {
         await this.fs.mkdir('/etc', { recursive: true });
         await this.commit(formatPasswd(passwd), formatGroup(group));
       });
