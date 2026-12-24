@@ -75,7 +75,7 @@
     "models": "node --disable-warning=ExperimentalWarning test/integration/models.mjs"
   },
   "devDependencies": {
-    "@ai-ecoverse/py-numpy": "2.5.4-7",
+    "@ai-ecoverse/py-numpy": "2.5.5-1",
     "@ai-ecoverse/slicc-cdp": "2.17.7",
     "@ai-ecoverse/slicc-scrub": "1.1.1",
     "@ai-ecoverse/slicc-shared-web": "3.17.3",
