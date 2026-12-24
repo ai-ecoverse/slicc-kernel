@@ -1,6 +1,8 @@
+import { chain, ROOT_OWNER } from './fs/owners.ts';
 import { type QuotaUsage, quotaLimit } from './fs/quota.ts';
-import type { KernelFs } from './fs/types.ts';
+import type { KernelFs, Owner } from './fs/types.ts';
 import { fsError, normalizePath } from './fs/types.ts';
+import { parentOf } from './fs/walk.ts';
 import { type Cred, userCred } from './kernel/cred.ts';
 
 export const PASSWD = '/etc/passwd';
@@ -19,6 +21,7 @@ const LAST_UID = 60000;
 const MAX_GID = 0xfffffffe;
 const USERS_GROUP = 'users';
 const HOME_DIR = /^\/home\/[^/]+$/;
+const S_ISGID = 0o2000;
 export const SYSTEM_PNPM_HOME = '/usr/local/share/pnpm';
 export const PNPM_CONFIG =
   "minimumReleaseAge: 1440\nminimumReleaseAgeExclude:\n  - '@ai-ecoverse/*'\n";
@@ -71,6 +74,12 @@ interface GroupRow {
   members: string[];
 }
 
+interface OwnedMode extends Owner {
+  mode: number;
+}
+
+const ROOT_DIR: OwnedMode = { ...ROOT_OWNER, mode: 0o755 };
+
 type Rows<T> = Array<T | string>;
 
 export const isAccountUid = (uid: number) => uid >= FIRST_UID && uid <= LAST_UID;
@@ -106,6 +115,8 @@ function formatGroup(rows: Rows<GroupRow>): string {
   const line = (r: GroupRow) => `${r.name}:x:${r.gid}:${r.members.join(',')}`;
   return `${rows.map((r) => (typeof r === 'string' ? r : line(r))).join('\n')}\n`;
 }
+
+const codeOf = (err: unknown) => (err as { code?: unknown } | null)?.code;
 
 const parsed = <T>(rows: Rows<T>): T[] => rows.filter((r): r is T => typeof r !== 'string');
 
@@ -161,6 +172,18 @@ function homeModeOf(mode: unknown): number | undefined {
   return mode as number;
 }
 
+function homeOwner(row: PasswdRow, shared: GroupRow | undefined, asked?: number): OwnedMode {
+  const mode = shared ? 0o2750 : row.name.startsWith('scoop-') ? 0o750 : 0o700;
+  return { uid: row.uid, gid: shared?.gid ?? row.gid, mode: asked ?? mode };
+}
+
+function userRow(passwd: Rows<PasswdRow>, name: string): PasswdRow {
+  const row = parsed(passwd).find((r) => r.name === name);
+  if (!row) throw fsError('ENOENT', `no user ${String(name)}`);
+  if (!isAccountUid(row.uid)) throw fsError('EPERM', `${name} is a system account`);
+  return row;
+}
+
 function joined(name: string, rows: GroupRow[]): boolean {
   let changed = false;
   for (const g of rows) {
@@ -204,20 +227,83 @@ export class UserDb {
     this.owners = owners;
   }
 
-  private async stampHome(
-    row: PasswdRow,
-    shared: GroupRow | undefined,
-    homeMode: number | undefined
-  ): Promise<void> {
+  private async makeDir(path: string, owner: OwnedMode | undefined): Promise<boolean> {
+    const parent = owner && (await this.fs.stat(parentOf(path)));
+    const inherits = ((parent?.mode ?? 0) & S_ISGID) !== 0;
+    const first = owner && { ...owner, mode: inherits ? owner.mode & 0o700 : owner.mode };
+    try {
+      await this.fs.mkdir(path, first ? { owner: first } : {});
+    } catch (err) {
+      if (codeOf(err) === 'EEXIST') return false;
+      throw err;
+    }
+    if (!owner || !inherits) return true;
+    try {
+      await this.give(path, owner, 'adopt');
+    } catch (err) {
+      await this.fs.rm(path, { recursive: true, force: true });
+      throw err;
+    }
+    return true;
+  }
+
+  private async makeHome(row: PasswdRow, owner: OwnedMode): Promise<boolean> {
     const home = this.fs.resolvePath('/', row.home);
-    if (!this.owners || !this.fs.chown || !HOME_DIR.test(home)) return;
+    if (!(await this.fs.exists(home))) {
+      const [root, own] = this.owners ? [ROOT_DIR, owner] : [];
+      for (const at of chain(parentOf(home)))
+        if (!(await this.fs.exists(at))) await this.makeDir(at, root);
+      if (await this.makeDir(home, own)) return true;
+    }
+    await this.fs.mkdir(home, { recursive: true });
+    return false;
+  }
+
+  private async give(
+    path: string,
+    { uid, gid, mode }: OwnedMode,
+    kind: 'adopt' | 'chown'
+  ): Promise<void> {
+    try {
+      await this.fs.chown?.(path, { uid, gid, follow: false, kind });
+    } catch (err) {
+      if (codeOf(err) === 'EPERM') return;
+      throw err;
+    }
+    await this.fs.chmod(path, mode);
+  }
+
+  private async stampHome(row: PasswdRow, owner: OwnedMode, asked: boolean): Promise<void> {
+    const home = this.fs.resolvePath('/', row.home);
+    const inHome = HOME_DIR.test(home);
+    if (!this.owners || !this.fs.chown || !(inHome || (asked && home !== '/'))) return;
     if (!(await this.realDir(home))) return;
-    const gid = shared?.gid ?? row.gid;
-    await this.fs.chown(home, { uid: row.uid, gid, follow: false, kind: 'adopt' });
-    const scoop = row.name.startsWith('scoop-');
-    await this.fs.chmod(home, homeMode ?? (shared ? 0o2750 : scoop ? 0o750 : 0o700));
+    if (!inHome) return this.give(home, owner, 'chown');
+    const { uid, gid, mode } = owner;
+    await this.fs.chown(home, { uid, gid, follow: false, kind: 'adopt' });
+    await this.fs.chmod(home, mode);
     const pnpm = `${home}/.local/share/pnpm`;
+    const scoop = row.name.startsWith('scoop-');
     if (await this.realDir(pnpm)) await this.fs.chmod(pnpm, scoop ? 0o750 : 0o700);
+  }
+
+  private async giveHome(
+    row: PasswdRow,
+    options: AddUser,
+    shared: GroupRow | undefined,
+    then?: () => Promise<void>
+  ): Promise<void> {
+    const homeMode = homeModeOf(options.homeMode);
+    const owner = homeOwner(row, shared, homeMode);
+    const made = await this.makeHome(row, owner);
+    try {
+      await this.provision(row, this.umaskFor(options), shared);
+      await this.stampHome(row, owner, !made && (homeMode !== undefined || shared !== undefined));
+      await then?.();
+    } catch (err) {
+      if (made) await this.fs.rm(row.home, { recursive: true, force: true });
+      throw err;
+    }
   }
 
   private umaskFor(options: AddUser): number {
@@ -238,7 +324,7 @@ export class UserDb {
     try {
       return await this.fs.readFile(path);
     } catch (err) {
-      if ((err as { code?: unknown })?.code === 'ENOENT') return fallback;
+      if (codeOf(err) === 'ENOENT') return fallback;
       throw err;
     }
   }
@@ -411,15 +497,14 @@ export class UserDb {
       const groups = parsed(group);
       const found = users.find((r) => r.name === name);
       const shared = homeGroupOf(groups, options.homeGroup);
-      const homeMode = homeModeOf(options.homeMode);
+      homeModeOf(options.homeMode);
       if (found) {
         const more = groupsOf(groups, options.groups ?? []);
         if (more.some((g) => g.gid === found.gid)) {
           throw fsError('EINVAL', `a user is no member of its own group ${name}`);
         }
         if (isAccountUid(found.uid)) {
-          await this.provision(found, this.umaskFor(options), shared);
-          await this.stampHome(found, shared, homeMode);
+          await this.giveHome(found, options, shared);
         }
         if (joined(name, more)) await this.fs.writeFile(GROUP, formatGroup(group));
         remember();
@@ -433,18 +518,24 @@ export class UserDb {
       joined(name, extra);
       group.push({ name, gid: uid, members: [] });
       passwd.push(row);
-      const fresh = !(await this.fs.exists(home));
-      await this.fs.mkdir(home, { recursive: true });
-      try {
-        await this.provision(row, this.umaskFor(options), shared);
-        await this.stampHome(row, shared, homeMode);
+      await this.giveHome(row, options, shared, async () => {
         await this.fs.mkdir('/etc', { recursive: true });
         await this.commit(formatPasswd(passwd), formatGroup(group));
-      } catch (err) {
-        if (fresh) await this.fs.rm(home, { recursive: true, force: true });
-        throw err;
-      }
+      });
       remember();
+      return this.account(row, parsed(group));
+    });
+  }
+
+  setHome(name: string, path: string): Promise<Account> {
+    return this.serial(async () => {
+      const home = homeOf(path);
+      const { passwd, group } = await this.tables();
+      const row = userRow(passwd, name);
+      if (row.home !== home) {
+        row.home = home;
+        await this.commit(formatPasswd(passwd), formatGroup(group));
+      }
       return this.account(row, parsed(group));
     });
   }
@@ -502,10 +593,7 @@ export class UserDb {
   private async quotaOf(name: string) {
     const { quota } = this.hooks;
     if (!quota) throw fsError('ENOTSUP', 'this kernel keeps no user ceilings');
-    const row = parsed((await this.tables()).passwd).find((r) => r.name === name);
-    if (!row) throw fsError('ENOENT', `no user ${String(name)}`);
-    if (!isAccountUid(row.uid)) throw fsError('EPERM', `${name} is a system account`);
-    return { quota, uid: row.uid };
+    return { quota, uid: userRow((await this.tables()).passwd, name).uid };
   }
 
   setQuota(name: string, bytes: number | null): Promise<void> {
