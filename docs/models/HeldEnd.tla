@@ -62,7 +62,7 @@
      src/fs/opfs.ts OpfsFs.append 3bd904fa
      src/fs/opfs.ts OpfsFs.ending 43a3403a
      src/fs/opfs.ts OpfsFs.pwrite 34d7bd66
-     src/fs/opfs.ts OpfsFs.writeAt 8ec7e764
+     src/fs/opfs.ts OpfsFs.writeAt 82b1b3e6
      src/fs/opfs.ts OpfsFs.wrote 941a2a44
      src/fs/opfs.ts OpfsFs.forget b574f265
      src/fs/opfs.ts OpfsFs.notifyDirectories edf1fd1e
@@ -81,14 +81,14 @@
      src/kernel/vfs-file.ts VfsNode.size 94440089
      src/kernel/vfs-file.ts VfsNode.peerHeld ab744ada
      src/kernel/vfs-file.ts VfsNode.exact 669247aa
-     src/kernel/vfs-file.ts VfsNode.pwrite 325c9111
+     src/kernel/vfs-file.ts VfsNode.pwrite f8d6ac81
      src/kernel/vfs-file.ts VfsNode.landed 75ff6f9a
      src/kernel/vfs-file.ts VfsNode.markDirty 5a6958d0
      src/kernel/vfs-file.ts VfsNode.flush 0d852cdc
      src/process/wasi/wasi-files.ts FileBuffer.crowded 4cb7c8fc
      src/process/wasi/wasi-files.ts FileBuffer.exact 9f71ab31
      src/process/wasi/wasi-files.ts FileBuffer.size c16d0dc8
-     src/process/wasi/wasi-files.ts FileBuffer.pwrite 249691ef
+     src/process/wasi/wasi-files.ts FileBuffer.pwrite 411eb881
 *)
 EXTENDS Naturals, Sequences, FiniteSets
 

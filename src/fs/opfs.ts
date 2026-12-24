@@ -51,7 +51,9 @@ import {
   removeLegacyEntry,
 } from './rename-cleanup.ts';
 import { manifestRoot, RenameManifest, storedStamps } from './rename-manifest.ts';
+import type { Room } from './room.ts';
 import {
+  askRoom,
   type BoundOptions,
   type CheckedParent,
   type CopyOptions,
@@ -439,6 +441,8 @@ const unstored = () =>
 
 const CHECKED_BYTES = 16 * 1024 * 1024;
 
+const inPlace = (handle: FileSystemFileHandle) => 'createSyncAccessHandle' in handle;
+
 class Extent {
   floor = 0;
   exact: number | undefined;
@@ -516,8 +520,11 @@ function accessed(access: SyncAccess, op: (io: Positioned) => unknown): void {
   const extent = new Extent();
   op({
     write: (at, bytes) => {
+      const end = at + bytes.length;
+      const grows = access.getSize !== undefined && access.getSize() < end;
+      if (grows && bytes.length > 1) writeAll(access, end - 1, bytes.subarray(-1));
       writeAll(access, at, bytes);
-      extent.wrote(at + bytes.length);
+      extent.wrote(end);
     },
     truncate: (n) => {
       access.truncate(n);
@@ -577,7 +584,7 @@ async function positioned(
     throw err;
   }
   await writable.close();
-  if (extent.big()) extent.check((await handle.getFile()).size);
+  if (extent.big() || !inPlace(handle)) extent.check((await handle.getFile()).size);
 }
 
 export interface WriteSession {
@@ -621,6 +628,7 @@ export class OpfsFs implements KernelFs {
   private readonly channel: BroadcastChannel | undefined;
   private readonly remote: RemoteWatch | undefined;
   private readonly ranged: boolean;
+  private readonly room: Room | undefined;
   private owners = false;
   private rejectLinks = false;
   private readonly mounts: { mounted?: (path: string) => boolean } = {};
@@ -638,7 +646,12 @@ export class OpfsFs implements KernelFs {
     root: FileSystemDirectoryHandle,
     meta: MetaStore = new MemoryMeta(),
     channel?: string,
-    options: { ranged?: boolean; locks?: LockManagerLike | null; holdFiles?: boolean } = {}
+    options: {
+      ranged?: boolean;
+      locks?: LockManagerLike | null;
+      holdFiles?: boolean;
+      room?: Room | undefined;
+    } = {}
   ) {
     this.root = root;
     this.holding = options.holdFiles === true && channel !== undefined;
@@ -650,6 +663,7 @@ export class OpfsFs implements KernelFs {
     this.privateRename = channel === undefined ? new PrivateRename() : undefined;
     this.meta = sidecar(meta);
     this.ranged = options.ranged === true;
+    this.room = options.room;
     this.locks = options.locks === undefined ? lockManager() : (options.locks ?? undefined);
     this.lockPrefix = `slicc-excl:${channel ?? ''}:`;
     this.appendPrefix = `slicc-append:${escapeRoot(channel ?? '')}:`;
@@ -911,13 +925,24 @@ export class OpfsFs implements KernelFs {
     size: () => number,
     op: () => Promise<void>
   ): Promise<void> {
-    if ('createSyncAccessHandle' in handle)
-      return this.sized(target, handle, size, () => this.held(target, op));
+    const whole = async () => {
+      await op();
+      const want = size();
+      if (inPlace(handle) && want < CHECKED_BYTES) return;
+      if ((await handle.getFile()).size < want) throw unstored();
+    };
+    if (inPlace(handle)) return this.sized(target, handle, size, () => this.held(target, whole));
     return this.endingAt(target, () =>
       this.sized(target, handle, size, () =>
-        this.held(target, () => this.streamed(target, handle, op))
+        this.held(target, () => this.streamed(target, handle, whole))
       )
     );
+  }
+
+  failed(err: unknown, path: unknown, op: OpfsOp): Error {
+    const error = translate(err, String(path), op, false);
+    if ((error as { code?: unknown }).code === 'ENOSPC') this.room?.refused();
+    return error;
   }
 
   private async held<T>(
@@ -2213,14 +2238,20 @@ export class OpfsFs implements KernelFs {
     const touched = this.timesOf(found.path);
     if (!this.owners) {
       const [meta] = await this.meta.get([found.path]);
-      return this.statOf(found.path, found.handle as Handle, meta, touched);
+      return this.allowed(await this.statOf(found.path, found.handle as Handle, meta, touched));
     }
     const entries = await this.meta.get(chain(found.path));
     const meta = entries.pop();
     const stat = await this.statOf(found.path, found.handle as Handle, meta, touched);
     const owner = ownOf(meta) ?? inherit(entries);
-    const metered = stat.isFile && this.quota?.limits(owner.uid);
-    return { ...stat, ...owner, ...(metered && { metered: true as const }) };
+    return this.allowed({ ...stat, ...owner });
+  }
+
+  private allowed(stat: FsStat): FsStat {
+    if (!stat.isFile) return stat;
+    if (this.quota?.limits(stat.uid)) return { ...stat, metered: true };
+    const { room } = this;
+    return room ? { ...stat, [askRoom]: () => room.ask() } : stat;
   }
 
   async stat(path: string, options?: BoundOptions): Promise<FsStat> {
@@ -2435,6 +2466,7 @@ export class OpfsFs implements KernelFs {
       this.wrote(handle);
       await this.recounting(handle, target);
     }
+    this.room?.stored(bytes.length);
     this.written(target);
   }
 
@@ -2615,6 +2647,7 @@ export class OpfsFs implements KernelFs {
       this.wrote(handle);
       await this.recounting(handle, target);
     }
+    this.room?.stored(size);
     this.written(target);
   }
 
@@ -2762,11 +2795,6 @@ export class OpfsFs implements KernelFs {
         await writable.write(content as FileSystemWriteChunkType);
         await writable.close();
       });
-      if (typeof content !== 'string' && content.length >= CHECKED_BYTES) {
-        const extent = new Extent();
-        extent.cut(content.length);
-        extent.check((await file.getFile()).size);
-      }
     } catch (err) {
       await writable?.abort().catch(() => undefined);
       throw translate(err, path, 'commit', false);
@@ -2774,6 +2802,7 @@ export class OpfsFs implements KernelFs {
       this.wrote(file);
     }
     this.committed(target);
+    this.room?.stored(content.length);
   }
 
   private async listing(path: string): Promise<[string, Array<[string, Handle | MetaEntry]>]> {
@@ -2783,6 +2812,7 @@ export class OpfsFs implements KernelFs {
     const children = new Map<string, Handle | MetaEntry>();
     this.others++;
     for await (const child of handle.values()) children.set(child.name, child);
+    if (found.path === '/') await this.room?.hide(children);
     if (this.absent.size > 0) {
       const base = found.path === '/' ? '' : found.path;
       for (const name of children.keys()) this.absent.delete(`${base}/${name}`);
@@ -2821,7 +2851,7 @@ export class OpfsFs implements KernelFs {
         const stat = await this.statOf(`${base}/${name}`, child, metas[i], touched[i]).catch(
           () => null
         );
-        return [name, stat && owned(stat, metas[i])];
+        return [name, stat && this.allowed(owned(stat, metas[i]))];
       })
     );
   }
@@ -5560,7 +5590,9 @@ const WRITES = [
   >;
   const inner = proto.createExclusive as (...args: unknown[]) => Promise<unknown>;
   proto.createExclusive = function (this: OpfsFs, ...args: unknown[]) {
-    return this.creationOp('createExclusive', args, inner);
+    return this.creationOp('createExclusive', args, inner).catch((err: unknown) => {
+      throw this.failed(err, args[0], 'write');
+    });
   };
 }
 
@@ -5591,7 +5623,7 @@ for (const [names, op] of [
         return await this.alonePlain(name, inner, args);
       } catch (err) {
         if (err instanceof ListingAfter) throw err;
-        throw translate(err, String(args[0]), op, false);
+        throw this.failed(err, args[0], op);
       }
     };
     proto[name] = REMOVALS.has(name)

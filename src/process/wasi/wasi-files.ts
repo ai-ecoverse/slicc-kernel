@@ -4,6 +4,7 @@ import { overName } from '../../fs/limits.ts';
 export { SHARED_TTL_MS };
 
 import { RangedFile, type RangedWatch, watchedChange } from '../../fs/ranged.ts';
+import { Slack } from '../../fs/room.ts';
 import type { DeviceAccess, KernelFdKind } from '../../kernel/fd-table.ts';
 import {
   type ChownArgs,
@@ -44,7 +45,8 @@ export class FileBuffer {
   private seen = 0;
 
   maxFile: number | undefined;
-  metered = false;
+  readonly slack = new Slack();
+  room: () => number = () => 0;
   handle: number | undefined;
   moved: ((missing: boolean) => boolean) | undefined;
   bound: SyncFsBridgeStat | undefined;
@@ -229,8 +231,7 @@ export class FileBuffer {
     const end = at + bytes.length;
     this.fits(end);
     const { pwrite } = this.fs;
-    const through = this.crowded() || (this.metered && !this.orphaned);
-    if (pwrite && through && end > this.size()) {
+    if (pwrite && this.through(end)) {
       if (this.dirty) this.flush();
       const copy = bytes.slice();
       this.retried(() => pwrite.call(this.fs, this.where, at, copy, true));
@@ -251,6 +252,18 @@ export class FileBuffer {
     buf.set(bytes, at);
     this.length = Math.max(this.length, end);
     return bytes.length;
+  }
+
+  private through(end: number): boolean {
+    const crowded = this.crowded();
+    if (!crowded && (this.orphaned || !this.slack.limited)) return false;
+    const growth = end - this.size();
+    if (growth <= 0 || crowded) return growth > 0;
+    if (this.slack.due(growth)) {
+      this.flush();
+      this.slack.renew(this.room());
+    }
+    return !this.slack.holds(growth);
   }
 
   append(bytes: Uint8Array): number | undefined {
@@ -278,7 +291,7 @@ export class FileBuffer {
     this.load();
     if (grow && size <= this.length) return;
     const { truncate } = this.fs;
-    if (this.metered && !this.orphaned && truncate && size > this.length) {
+    if (this.slack.limited && !this.orphaned && truncate && size > this.length) {
       this.flush();
       this.retried(() => truncate.call(this.fs, this.where, size));
     }
@@ -950,9 +963,10 @@ function cachedRoutes(
   bridge: SyncFsPosixBridge,
   now: () => number,
   shared?: Int32Array
-): Pick<SyncFsPosixBridge, 'fromDirectory' | 'unscoped'> {
+): Pick<SyncFsPosixBridge, 'fromDirectory' | 'unscoped' | 'room'> {
   const { fromDirectory, unscoped } = bridge;
   return {
+    ...(bridge.room && { room: bridge.room.bind(bridge) }),
     ...(fromDirectory && {
       fromDirectory: (from, to) => cachingBridge(fromDirectory.call(bridge, from, to), now, shared),
     }),

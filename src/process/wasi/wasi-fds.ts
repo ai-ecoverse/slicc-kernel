@@ -27,6 +27,7 @@ import {
   HOLD_RELOOKUP,
   HOLD_WRITE,
   retryOpenLookup,
+  roomLeft,
   type SyncFsBridgeStat,
   type SyncFsPosixBridge,
   withWriteHold,
@@ -1616,7 +1617,8 @@ export class WasiFds {
       (oflags & OFLAGS.TRUNC) !== 0,
       made
     );
-    buffer.metered = st.metered === true;
+    buffer.slack.opened(st.metered, st.slack !== undefined);
+    buffer.room = () => roomLeft(this.fs, buffer.path, buffer.handle);
     buffer.moved = (missing) => this.followRenames(missing);
     buffer.bound = st;
     buffer.handle = handle;

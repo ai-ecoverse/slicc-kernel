@@ -7,7 +7,9 @@ import {
 } from '../fs/detached-inode.ts';
 import { DetachedWrites } from '../fs/detached-writes.ts';
 import { AsyncRangedFile, type AsyncRangedIo } from '../fs/ranged.ts';
+import { Slack } from '../fs/room.ts';
 import {
+  askRoom,
   type BoundOptions,
   type CheckedParent,
   type FsStat,
@@ -46,6 +48,7 @@ export interface VfsFileFs extends Partial<Pick<KernelFs, 'pread' | 'pwrite' | '
     isDirectory?: boolean;
     maxFile?: number;
     metered?: true;
+    [askRoom]?: () => Promise<number>;
     size?: number;
     ranged?: boolean;
     version?: string;
@@ -476,14 +479,14 @@ export class VfsNode {
 
   private seen: { path: string; ino: number; size: number | undefined } | undefined;
 
-  private metered = false;
+  private readonly slack = new Slack();
 
   private note(
     path: string,
-    st: { ino?: number; dev?: number; pathIno?: true; size?: number; metered?: true } | undefined
+    st: Awaited<ReturnType<NonNullable<VfsFileFs['stat']>>> | undefined
   ): void {
     if (this.orphaned || st?.ino === undefined || this.path !== path) return;
-    this.metered = st.metered === true;
+    this.slack.seen(st.metered, st[askRoom] !== undefined);
     if (
       !st.pathIno &&
       st.dev !== undefined &&
@@ -546,10 +549,11 @@ export class VfsNode {
     if (bytes.length === 0) return 0;
     await this.settled();
     await this.fits(at + bytes.length);
-    const io = this.peerHeld() || this.metered ? this.io() : undefined;
-    if (io && at + bytes.length > (await this.size()) && !this.orphaned) {
+    const peered = this.peerHeld();
+    const io = peered || this.slack.limited ? this.io() : undefined;
+    if (io && (await this.through(at + bytes.length, peered)) && !this.orphaned) {
       const copy = bytes.slice();
-      if (this.metered) await this.flush();
+      if (this.slack.limited) await this.flush();
       await this.followed(() => io.pwrite(this.path, at, copy, true));
       this.landed(at, bytes);
       return bytes.length;
@@ -569,6 +573,22 @@ export class VfsNode {
     return bytes.length;
   }
 
+  private async room(): Promise<number> {
+    const st = await this.fs.stat?.(this.path, this.via);
+    return (await st?.[askRoom]?.()) ?? 0;
+  }
+
+  private async through(end: number, peered: boolean): Promise<boolean> {
+    const growth = end - (await this.size());
+    if (growth <= 0 || this.orphaned) return false;
+    if (peered) return true;
+    if (this.slack.due(growth)) {
+      await this.flush();
+      this.slack.renew(await this.room().catch(() => 0));
+    }
+    return !this.slack.holds(growth);
+  }
+
   async truncate(size: number, created = false, grow = false): Promise<void> {
     await this.settled();
     await this.fits(size);
@@ -585,7 +605,7 @@ export class VfsNode {
       this.markDirty();
       return;
     }
-    const io = this.metered && !this.orphaned && size > this.length ? this.io() : undefined;
+    const io = this.slack.limited && !this.orphaned && size > this.length ? this.io() : undefined;
     if (io) {
       await this.flush();
       await this.followed(() => io.truncate(this.path, size));

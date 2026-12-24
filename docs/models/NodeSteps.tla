@@ -20,6 +20,10 @@
    Look, Made   prepare: with no object, the step reads the file's size, waits, and makes one.
    Ask, Fill    AsyncRangedFile.fetch: the step asks for a page that isn't there and waits; what
                 it gets is the page as it was when it asked.
+   Renew        a write that grows the file saves what the node holds back before it asks whether
+                the root has room for more (VfsNode.through, flush). Renewed: they are in the
+                file and the write goes on with the object it chose. RenewFail: the node is dirty
+                again and the write fails, so the program isn't told that it succeeded.
    Put          the write puts its bytes into the object it chose and marks the node dirty
                 (AsyncRangedFile.write, markDirty). The program is told the write succeeded.
    Answer       the read returns what the object holds.
@@ -47,7 +51,8 @@
      src/kernel/vfs-file.ts VfsNode.reopened f8ecc573
      src/kernel/vfs-file.ts VfsNode.prepare 6e54ec3f
      src/kernel/vfs-file.ts VfsNode.pread 6f3b9a46
-     src/kernel/vfs-file.ts VfsNode.pwrite 325c9111
+     src/kernel/vfs-file.ts VfsNode.pwrite f8d6ac81
+     src/kernel/vfs-file.ts VfsNode.through c17e7727
      src/kernel/vfs-file.ts VfsNode.markDirty 5a6958d0
      src/kernel/vfs-file.ts VfsNode.flush 0d852cdc
      src/kernel/vfs-file.ts VfsNodes.rewritten 1f3a2dba
@@ -94,7 +99,7 @@ Reread ==
        /\ UNCHANGED <<node, mine, detached>>
   ELSE /\ outdated' = FALSE
        /\ node' = NoObject
-       /\ IF at \in {"ask", "fill", "put", "answer", "landing"} /\ ~detached
+       /\ IF at \in {"ask", "fill", "put", "answer", "landing", "renewing"} /\ ~detached
           THEN mine' = node /\ detached' = TRUE
           ELSE UNCHANGED <<mine, detached>>
 
@@ -151,6 +156,29 @@ Fill ==
   /\ at' = Then
   /\ UNCHANGED <<own, peer, heard, opens, detached, dirty, outdated, op, snap, since, written,
                  promised, fails, stale, closed>>
+
+Renew ==
+  /\ at = "ask" /\ op = "write" /\ dirty
+  /\ dirty' = FALSE
+  /\ at' = "renewing"
+  /\ UNCHANGED <<own, peer, heard, opens, node, mine, detached, outdated, op, snap, since,
+                 written, promised, fails, stale, closed>>
+
+Renewed ==
+  /\ at = "renewing"
+  /\ own' = IF Object.unsaved THEN Object.own ELSE own
+  /\ Keep([Object EXCEPT !.unsaved = FALSE])
+  /\ at' = "ask"
+  /\ UNCHANGED <<peer, heard, opens, detached, dirty, outdated, op, snap, since, written,
+                 promised, fails, stale, closed>>
+
+RenewFail ==
+  /\ at = "renewing" /\ fails < Fails
+  /\ fails' = fails + 1
+  /\ dirty' = TRUE
+  /\ at' = "end"
+  /\ UNCHANGED <<own, peer, heard, opens, node, mine, detached, outdated, op, snap, since,
+                 written, promised, stale, closed>>
 
 Put ==
   /\ at = "put"
@@ -213,7 +241,7 @@ Over == closed /\ at = "idle" /\ UNCHANGED vars
 Next ==
   \/ Peer \/ Hear \/ Open
   \/ \E o \in {"write", "read"} \cup Saves : Begin(o)
-  \/ Look \/ Made \/ Ask \/ Fill \/ Put \/ Answer \/ Save \/ Land \/ Fail \/ End \/ Over
+  \/ Look \/ Made \/ Renew \/ Renewed \/ RenewFail \/ Ask \/ Fill \/ Put \/ Answer \/ Save \/ Land \/ Fail \/ End \/ Over
 
 Spec == Init /\ [][Next]_vars
 
@@ -221,7 +249,8 @@ TypeOK ==
   /\ own \in 0..Writes /\ peer \in 0..Changes /\ heard \in 0..peer /\ opens \in 0..Opens
   /\ written \in 0..Writes /\ promised \in 0..written /\ fails \in 0..Fails
   /\ {detached, dirty, outdated, stale, closed} \subseteq BOOLEAN
-  /\ at \in {"idle", "look", "made", "ask", "fill", "put", "answer", "save", "landing", "end"}
+  /\ at \in {"idle", "look", "made", "ask", "renewing", "fill", "put", "answer", "save", "landing",
+             "end"}
   /\ op \in {"none", "write", "read"} \cup Saves
 
 Kept == own >= promised
@@ -230,5 +259,6 @@ Remembered == at = "idle" /\ outdated => dirty
 
 NotReachKept == ~(closed /\ promised = Writes /\ own = Writes /\ heard = Changes /\ opens = Opens)
 NotReachOutdatedWrite == ~(at = "put" /\ outdated)
+NotReachOutdatedRenew == ~(at = "renewing" /\ outdated)
 NotReachOutdatedSave == ~(at = "landing" /\ outdated)
 ====

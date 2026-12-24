@@ -30,6 +30,7 @@ import { chownAs, ownerOf } from '../fs/owners.ts';
 import { checkPathAccess } from '../fs/path-access.ts';
 import { enteredAsync, physicalPathAsync } from '../fs/physical-path.ts';
 import {
+  askRoom,
   type BoundOptions,
   type CheckedParent,
   type FsStat,
@@ -93,6 +94,7 @@ export interface SyncFsStatJson {
   readonly?: boolean;
   maxFile?: number;
   metered?: true;
+  slack?: number;
   ranged?: boolean;
   linkable?: boolean;
   hidesOther?: true;
@@ -121,6 +123,7 @@ export function statJson(s: FsStat): SyncFsStatJson {
     ...(s.readonly ? { readonly: true } : {}),
     ...(s.maxFile ? { maxFile: s.maxFile } : {}),
     ...(s.metered ? { metered: true } : {}),
+    ...(s[askRoom] ? { slack: 0 } : {}),
     ...(s.ranged ? { ranged: true } : {}),
     ...(s.linkable ? { linkable: true } : {}),
     ...(s.version !== undefined ? { version: s.version } : {}),
@@ -328,6 +331,11 @@ async function runLink(
   return done;
 }
 
+async function roomStat(st: FsStat, req: SyncFsRequest): Promise<SyncFsStatJson> {
+  const shown = statJson(st);
+  return req.room && st[askRoom] ? { ...shown, slack: await st[askRoom]() } : shown;
+}
+
 async function requestStat(
   entry: SyncFsTokenEntry,
   path: string,
@@ -377,7 +385,7 @@ async function run(
       const gen = entry.replacements?.generation();
       const found = await shownAs(entry, path, await requestStat(entry, path, req));
       const st = {
-        ...statJson(found),
+        ...(await roomStat(found, req)),
         ...(found.isDirectory && found.directoryPath === req.path ? { plainDir: true } : {}),
       };
       return json(gen === undefined ? st : { ...st, gen });
@@ -1206,7 +1214,7 @@ async function keptStat(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<Sy
   const handle = req.handle!;
   if (req.identity) {
     const path = await keptOr(entry, req.path, handle);
-    return json(statJson(await entry.fs.stat(path, boundTo(entry, handle))));
+    return json(await roomStat(await entry.fs.stat(path, boundTo(entry, handle)), req));
   }
   const hidden = entry.keptFor?.(handle)?.hidden;
   if (hidden === undefined)

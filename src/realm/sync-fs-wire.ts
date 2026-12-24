@@ -124,6 +124,7 @@ export interface SyncFsRequest {
   direct?: boolean;
   freshParent?: true;
   forOpen?: true;
+  room?: true;
   opening?: boolean;
   devs?: true;
   trees?: true;
@@ -182,6 +183,7 @@ export interface SyncFsBridgeStat {
   readonly?: boolean;
   maxFile?: number;
   metered?: true;
+  slack?: number;
   ranged?: boolean;
   linkable?: boolean;
   hidesOther?: true;
@@ -227,6 +229,7 @@ export interface SyncFsPosixBridge {
   readFile(path: string): Uint8Array;
   writeFile(path: string, bytes: Uint8Array, open?: boolean): void;
   stat(path: string): SyncFsBridgeStat;
+  room?(path: string, handle?: number): number;
   lstat(path: string, freshParent?: true): SyncFsBridgeStat;
   openStat?(path: string, follow: boolean, want: number): SyncFsBridgeStat;
   readdir(path: string): string[];
@@ -345,6 +348,23 @@ export function syncError(code: string, label: string): Error & { code: string }
   return Object.assign(new Error(`${code}: ${label}`), { code });
 }
 
+export function roomLeft(
+  bridge: SyncFsPosixBridge,
+  path: string,
+  handle: number | undefined
+): number {
+  try {
+    return bridge.room?.(path, handle) ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
+function allowanceIn(s: Partial<SyncFsBridgeStat>): Pick<SyncFsBridgeStat, 'metered' | 'slack'> {
+  if (s.metered === true) return { metered: true };
+  return typeof s.slack === 'number' ? { slack: s.slack } : {};
+}
+
 export function parseSyncFsStat(json: unknown): SyncFsBridgeStat | null {
   const s = json as Partial<SyncFsBridgeStat> | null;
   if (
@@ -374,7 +394,7 @@ export function parseSyncFsStat(json: unknown): SyncFsBridgeStat | null {
     ...(typeof s.dev === 'number' ? { dev: s.dev } : {}),
     ...(s.readonly === true ? { readonly: true } : {}),
     ...(typeof s.maxFile === 'number' ? { maxFile: s.maxFile } : {}),
-    ...(s.metered === true ? { metered: true } : {}),
+    ...allowanceIn(s),
     ...(s.ranged === true ? { ranged: true } : {}),
     ...(s.linkable === true ? { linkable: true } : {}),
     ...(s.hidesOther === true ? { hidesOther: true } : {}),

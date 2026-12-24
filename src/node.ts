@@ -17,6 +17,7 @@ import type { DenialHook } from './fs/dac.ts';
 import type { MetaStore } from './fs/meta.ts';
 import { OpfsFs } from './fs/opfs.ts';
 import type { Protection } from './fs/protect.ts';
+import { Room, rootProbe } from './fs/room.ts';
 import { DEFAULT_USERS, emptyWithMode, fsError, modeOption, type UsersMode } from './fs/types.ts';
 import { pidOwner } from './fs/unlinked.ts';
 import type {
@@ -49,7 +50,7 @@ import { type HostfsRecords, memoryRecords } from './mount/hostfs-records.ts';
 import type { MountSpec } from './mount/mount-fs.ts';
 import type { ProcessMountPolicy } from './mount/syscall.ts';
 import { guardedLoopback, type HostLoopback } from './node/loopback.ts';
-import { isMemoryRoot, memoryRoot } from './node/memory-root.ts';
+import { isMemoryRoot, isUnlimited, memoryRoot } from './node/memory-root.ts';
 import { bootWorker } from './node/worker-boot.ts';
 import { diagnosing } from './node/ws-diagnose.ts';
 import { signalNumber } from './serve.ts';
@@ -674,6 +675,7 @@ function checkedRequests(hook: EmbedderHook): EmbedderHook {
 function rootFs(root: FileSystemDirectoryHandle, options: NodeKernelOptions): OpfsFs {
   return new OpfsFs(root, options.meta, testRootChannel(), {
     ranged: options.ranged ?? isMemoryRoot(root),
+    room: isUnlimited(root) ? undefined : new Room(rootProbe(root)),
   });
 }
 

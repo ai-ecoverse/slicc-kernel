@@ -9,6 +9,7 @@ import {
   type RangedWatch,
   watchedChange,
 } from '../fs/ranged.ts';
+import { Slack } from '../fs/room.ts';
 import { inodeOf } from '../fs/types.ts';
 import { parentOf } from '../fs/walk.ts';
 import type { Cred } from '../kernel/cred.ts';
@@ -39,6 +40,7 @@ import {
   HOLD_WRITE,
   ReplacedLookup,
   retryOpenLookup,
+  roomLeft,
   type SyncFsBridgeStat,
   type SyncFsCreated,
   type SyncFsFileIo,
@@ -89,7 +91,7 @@ interface LiveNodeState {
   listedGen?: number | undefined;
 
   maxFile?: number;
-  metered?: boolean;
+  slack?: Slack;
 
   ranges?: boolean;
   ranged?: RangedFile;
@@ -501,7 +503,6 @@ function freshState(stat?: SyncFsBridgeStat): LiveNodeState {
         statAt: syncCallCount(),
         filledAt: performance.now(),
         seenAt: syncEpoch(),
-        metered: stat.metered === true,
         ...base,
       }
     : base;
@@ -991,7 +992,7 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
       if (size > s.len) buf.fill(0, s.len, size);
       s.len = size;
       markDirty(node);
-      if (s.metered && size > before) flushGrown(s, before, () => flushNode(node));
+      if (s.slack?.limited && size > before) flushGrown(s, before, () => flushNode(node));
       return;
     }
 
@@ -1323,6 +1324,16 @@ function appendThrough(h: LiveHelpers, stream: LiveFsStream, bytes: () => Uint8A
   return true;
 }
 
+function heldBack(h: LiveHelpers, node: LiveFsNode, growth: number): boolean {
+  const slack = node.live.slack as Slack;
+  if (slack.due(growth)) {
+    h.flushNode(node);
+    const path = liveNodePath(h.linked.holder(node));
+    slack.renew(roomLeft(h.bridgeOf(node), path, node.live.handle));
+  }
+  return slack.holds(growth);
+}
+
 function growThrough(
   h: LiveHelpers,
   node: LiveFsNode,
@@ -1333,7 +1344,8 @@ function growThrough(
   const s = node.live;
   const ranged = h.rangedOf(node);
   if (!ranged) h.ensureLoaded(node);
-  if (end <= (ranged ? ranged.size() : s.len)) return false;
+  const growth = end - (ranged ? ranged.size() : s.len);
+  if (growth <= 0 || heldBack(h, node, growth)) return false;
   const path = () => liveNodePath(h.linked.holder(node));
   const written = fileOperand(node, HOLD_WRITE, path, (io, at) => {
     const { pwrite } = io;
@@ -1409,6 +1421,8 @@ function attachCurrent(
     if (inCache(h.Fs, node)) h.Fs.hashRemoveNode?.(node);
     const fresh = h.makeNode(node.parent, node.name, truncate ? { ...stat, size: 0 } : stat);
     fresh.live.maxFile = stat.maxFile;
+    fresh.live.slack = new Slack();
+    fresh.live.slack.opened(stat.metered, stat.slack !== undefined);
     if (stat.ranged && pinned.pread && pinned.pwrite && pinned.truncate) {
       fresh.live.ranges = true;
       const path = () => liveNodePath(fresh);
@@ -1502,7 +1516,7 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
           const st = statOf(stream.node);
           if (st.readonly) throw new Fs.ErrnoError(wasiErrno('EROFS'));
           stream.node.live.maxFile = st.maxFile;
-          stream.node.live.metered = st.metered === true;
+          (stream.node.live.slack ??= new Slack()).opened(st.metered, st.slack !== undefined);
         } catch (err) {
           if (stream.fd !== undefined) Fs.closeStream?.(stream.fd);
           throw err;
@@ -1585,7 +1599,8 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
       if (s.maxFile !== undefined && end > s.maxFile) throw new Fs.ErrnoError(wasiErrno('EFBIG'));
       const bytes = () => new Uint8Array(buffer.buffer, buffer.byteOffset + offset, length).slice();
       if (!stale(s) && stream.flags & O_APPEND && appendThrough(h, stream, bytes)) return length;
-      if (s.metered && !stale(s) && growThrough(h, node, bytes, position, end)) return length;
+      if (s.slack?.limited && !stale(s) && growThrough(h, node, bytes, position, end))
+        return length;
       const ranged = rangedOf(node);
       if (ranged) {
         const bytes = new Uint8Array(buffer.buffer, buffer.byteOffset + offset, length);
