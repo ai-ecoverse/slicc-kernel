@@ -79,7 +79,7 @@
     "@ai-ecoverse/slicc-cdp": "2.17.7",
     "@ai-ecoverse/slicc-scrub": "1.1.1",
     "@ai-ecoverse/slicc-shared-web": "3.17.3",
-    "@ai-ecoverse/wasi-cargo": "0.99.0-7",
+    "@ai-ecoverse/wasi-cargo": "0.101.0-3",
     "@ai-ecoverse/wasi-pnpm": "12.30.1-1",
     "@ai-ecoverse/wasi-ripgrep": "16.0.0-3",
     "@ai-ecoverse/wasi-rustc": "1.98.1-12",
