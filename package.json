@@ -100,7 +100,7 @@
     "@ai-ecoverse/wasm-screen": "5.0.4-1",
     "@ai-ecoverse/wasm-sqlite3": "3.55.0-3",
     "@ai-ecoverse/wasm-tar": "1.35.0-11",
-    "@ai-ecoverse/wasm-tls-engine": "4.3.0-4",
+    "@ai-ecoverse/wasm-tls-engine": "4.3.0-5",
     "@ai-ecoverse/wasm-util-linux": "2.42.4-9",
     "@biomejs/biome": "2.6.11",
     "@cloudflare/computer": "0.11.6",
