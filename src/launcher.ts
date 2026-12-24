@@ -5314,7 +5314,8 @@ export class Launcher {
     }
   }
 
-  private async stampLayout(): Promise<void> {
+  private async stampLayout(): Promise<boolean> {
+    let stored = true;
     const layout: Array<[string, number]> = [
       ...LAYOUT,
       [this.modulesDir, 0o755],
@@ -5325,8 +5326,19 @@ export class Launcher {
       if (isProtected(this.prefixes, normalizePath(path))) continue;
       const real = await this.realLayoutPath(path);
       const fresh = real !== undefined && !(await this.base.hasOwner?.(real));
-      if (fresh) await this.base.chown?.(real, { uid: 0, gid: 0, mode, follow: false });
+      if (!fresh) continue;
+      try {
+        await this.base.chown?.(real, { uid: 0, gid: 0, mode, follow: false });
+      } catch (err) {
+        if (path === '/root' && (await this.base.lstat(real)).mode & 0o077) throw err;
+        stored = false;
+        const key = `owner of ${path}`;
+        if (this.warned.has(key)) continue;
+        this.warned.add(key);
+        console.warn(`slicc-kernel users: the ${key} could not be stored: ${String(err)}`);
+      }
     }
+    return stored;
   }
 
   private async realLayoutPath(given: string): Promise<string | undefined> {
@@ -5341,9 +5353,10 @@ export class Launcher {
     const epoch = this.pnpmEpoch;
     const made = this.base
       .mkdir(this.pnpmHome, { recursive: true })
-      .then(() => (this.owners ? this.stampLayout() : undefined))
-      .catch(() => {
-        if (this.pnpmEpoch === epoch) this.pnpmMade = undefined;
+      .then(() => (this.owners ? this.stampLayout() : true))
+      .catch(() => false)
+      .then((stored) => {
+        if (!stored && this.pnpmEpoch === epoch) this.pnpmMade = undefined;
       });
     this.pnpmMade = made;
     return made;

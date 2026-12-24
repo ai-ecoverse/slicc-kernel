@@ -111,3 +111,46 @@ test('a start leaves the mode of a /tmp that root and others can use, and sets a
   }
   assert.deepEqual(warnings, []);
 });
+
+for (const [path, fields] of [
+  ['/node_modules', undefined],
+  ['/usr/local', undefined],
+  ['/root', { mode: 0o700 }],
+]) {
+  test(`a kernel starts with every metadata write refused and removes a file: ${path} has no owner`, async (t) => {
+    const { meta, warnings, start } = await disk(t);
+    const first = await start();
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(first, name);
+    await first.writeFile('/work/old', 'x');
+    first.terminate();
+    (await start()).terminate();
+    await meta.update(path, () => fields && { path, ...fields });
+
+    const kernel = await start(refusing(meta, []));
+    assert.deepEqual(
+      await kernel.run(['bash', '-c', 'rm /work/old && ! test -e /work/old && echo gone']),
+      { status: 0, stdout: 'gone\n', stderr: '' }
+    );
+    assert.equal(warnings.length, 1, warnings.join('\n'));
+    assert.match(warnings[0], /the owner of \S+ could not be stored: .*no room for metadata/);
+    assert.ok(warnings[0].includes(`owner of ${path} could`));
+    kernel.terminate();
+
+    (await start()).terminate();
+    assert.equal((await meta.get([path]))[0]?.uid, 0);
+    assert.equal(warnings.length, 1);
+  });
+}
+
+test('a start that cannot make /root private fails', async (t) => {
+  const fresh = await disk(t);
+  await assert.rejects(fresh.start(refusing(fresh.meta, [])), { code: 'ENOSPC' });
+
+  const { meta, start } = await disk(t);
+  (await start()).terminate();
+  (await start()).terminate();
+  await meta.update('/root', () => undefined);
+  await assert.rejects(start(refusing(meta, [])), { code: 'ENOSPC' });
+  (await start()).terminate();
+  assert.equal((await meta.get(['/root']))[0]?.mode, 0o700);
+});
