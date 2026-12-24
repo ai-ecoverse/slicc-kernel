@@ -7,6 +7,7 @@ import { type Cred, userCred } from './kernel/cred.ts';
 
 export const PASSWD = '/etc/passwd';
 export const GROUP = '/etc/group';
+export const ROOT_HOME = '/root';
 export const REMOVED_UIDS = '/etc/removed-uids';
 
 export const DEFAULT_PASSWD =
@@ -453,15 +454,7 @@ export class UserDb {
     ]) {
       if (!(await this.fs.exists(path))) await this.fs.writeFile(path, text);
     }
-    if (!(await this.fs.exists('/root'))) {
-      await this.fs.mkdir('/root', { recursive: true });
-      try {
-        await this.fs.chmod('/root', 0o700);
-      } catch (err) {
-        await this.fs.rm('/root', { recursive: true, force: true });
-        throw err;
-      }
-    }
+    if (!(await this.fs.exists(ROOT_HOME))) await this.fs.mkdir(ROOT_HOME, { recursive: true });
   }
 
   private account(row: PasswdRow, groups: GroupRow[]): Account {

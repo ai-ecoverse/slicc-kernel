@@ -297,13 +297,14 @@ import {
   VISUDO_SOURCE,
 } from './sudo-command.ts';
 import { HEADER_BYTES as SHEBANG_MAX, type SudoFiles, type SudoReads } from './sudo-files.ts';
-import { wordDisplay } from './sudoers.ts';
+import { SUDOERS, SUDOERS_D, wordDisplay } from './sudoers.ts';
 import {
   type Account,
   credOf,
   GROUP,
   PASSWD,
   pnpmHomeOf,
+  ROOT_HOME,
   SYSTEM_PNPM_HOME,
   UserDb,
   type UserDbHooks,
@@ -814,12 +815,14 @@ const TMP_NEEDS = 0o1303;
 
 const LAYOUT: ReadonlyArray<[string, number]> = [
   ['/', 0o755],
-  ['/root', 0o700],
+  [ROOT_HOME, 0o700],
   ['/home', 0o755],
   ['/etc', 0o755],
   [PASSWD, 0o644],
   [GROUP, 0o644],
   [RESOLV_CONF_PATH, 0o644],
+  [SUDOERS, 0o440],
+  [SUDOERS_D, 0o750],
   ['/usr', 0o755],
   ['/usr/local', 0o755],
 ];
@@ -827,10 +830,6 @@ const IN_TREE: ReadonlySet<string> = new Set([SUDO_PATH, VISUDO_PATH, CRONTAB_PA
 const LOAD_SAMPLE_MS = 5000;
 const LOAD_WINDOWS_MS = [60_000, 300_000, 900_000] as const;
 const encoder = new TextEncoder();
-
-function tmpNotStored(err: unknown): void {
-  console.warn(`slicc-kernel users: the mode of /tmp could not be stored: ${String(err)}`);
-}
 
 const USERS_MODES: readonly UsersMode[] = ['off', 'report', 'enforce'];
 
@@ -5287,13 +5286,27 @@ export class Launcher {
       if (left === 0) {
         await this.base
           .chown?.(real, { uid: 0, gid: 0, mode: TMP_MODE, follow: false })
-          .catch(tmpNotStored);
+          .catch(this.notStored('mode of /tmp'));
         return;
       }
     }
     if (real === undefined || !st?.isDirectory) return;
     if (st.uid === 0 && (st.mode & TMP_NEEDS) === TMP_NEEDS) return;
-    await this.base.chmod(real, TMP_MODE).catch(tmpNotStored);
+    await this.base.chmod(real, TMP_MODE).catch(this.notStored('mode of /tmp'));
+  }
+
+  private notStored(what: string): (err: unknown) => void {
+    return (err) => {
+      if (this.warned.has(what)) return;
+      this.warned.add(what);
+      console.warn(`slicc-kernel users: the ${what} could not be stored: ${String(err)}`);
+    };
+  }
+
+  private async privateRoot(): Promise<void> {
+    if (isProtected(this.prefixes, ROOT_HOME) || (await this.base.hasMode?.(ROOT_HOME))) return;
+    if (!(await this.base.lstat(ROOT_HOME)).isDirectory) return;
+    await this.base.chmod(ROOT_HOME, 0o700).catch(this.notStored(`mode of ${ROOT_HOME}`));
   }
 
   private inUse(path: string): boolean {
@@ -5330,12 +5343,8 @@ export class Launcher {
       try {
         await this.base.chown?.(real, { uid: 0, gid: 0, mode, follow: false });
       } catch (err) {
-        if (path === '/root' && (await this.base.lstat(real)).mode & 0o077) throw err;
         stored = false;
-        const key = `owner of ${path}`;
-        if (this.warned.has(key)) continue;
-        this.warned.add(key);
-        console.warn(`slicc-kernel users: the ${key} could not be stored: ${String(err)}`);
+        this.notStored(`owner of ${path}`)(err);
       }
     }
     return stored;
@@ -5526,9 +5535,10 @@ export class Launcher {
     await this.mountShm();
     await this.pnpmReady();
     await this.users.ensure();
+    await this.privateRoot();
     await this.resolvConf();
-    if (this.owners) await this.stampLayout();
     if (this.owners) await this.sudoer.provision();
+    if (this.owners) await this.stampLayout();
     await writeCaFile(this.base, this.ca).catch(() => undefined);
     await this.cron.provision().catch(() => undefined);
     this.fstab = this.mountFstab();

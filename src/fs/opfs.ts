@@ -1288,6 +1288,10 @@ export class OpfsFs implements KernelFs {
     return ownOf((await this.meta.get([path]))[0]) !== undefined;
   }
 
+  async hasMode(path: string): Promise<boolean> {
+    return (await this.meta.get([path]))[0]?.mode !== undefined;
+  }
+
   async ancestry(path: string): Promise<Perm[]> {
     const entries = await this.meta.get(chain(path));
     const out: Perm[] = [];

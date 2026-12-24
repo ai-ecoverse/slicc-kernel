@@ -42,13 +42,13 @@ function refusing(meta, refused) {
   });
 }
 
-async function disk(t) {
+async function disk(t, options = {}) {
   const root = memoryRoot();
   const meta = new MemoryMeta();
   const warnings = [];
   t.mock.method(console, 'warn', (text) => warnings.push(text));
   const start = async (store = meta) => {
-    const kernel = await createNodeKernel({ root, meta: store });
+    const kernel = await createNodeKernel({ root, meta: store, ...options });
     t.after(() => kernel.terminate());
     return kernel;
   };
@@ -57,7 +57,7 @@ async function disk(t) {
     return { uid: entry?.uid, mode: entry?.mode };
   };
   const setTmp = (fields) => meta.update('/tmp', () => ({ path: '/tmp', ...fields }));
-  return { meta, warnings, start, tmp, setTmp };
+  return { root, meta, warnings, start, tmp, setTmp };
 }
 
 for (const [what, before, warned] of [
@@ -142,15 +142,48 @@ for (const [path, fields] of [
   });
 }
 
-test('a start that cannot make /root private fails', async (t) => {
-  const fresh = await disk(t);
-  await assert.rejects(fresh.start(refusing(fresh.meta, [])), { code: 'ENOSPC' });
+for (const users of ['enforce', 'report', 'off']) {
+  test(`the first start, with every metadata write refused, reaches a shell where rm works, and the next one makes /root private (users: ${users})`, async (t) => {
+    const { meta, warnings, start } = await disk(t, { users });
+    const modeOf = async (path) => (await meta.get([path]))[0]?.mode;
+    const kernel = await start(refusing(meta, []));
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    await kernel.writeFile('/work/old', 'x');
+    const remove = 'cd && pwd && rm /work/old && ! test -e /work/old && echo gone';
+    assert.deepEqual(await kernel.run(['bash', '-c', remove]), {
+      status: 0,
+      stdout: '/root\ngone\n',
+      stderr: '',
+    });
+    assert.equal(await modeOf('/root'), undefined);
+    assert.equal(new Set(warnings).size, warnings.length, warnings.join('\n'));
+    assert.ok(warnings.some((text) => text.includes('the mode of /root could not be stored')));
+    kernel.terminate();
 
-  const { meta, start } = await disk(t);
+    warnings.length = 0;
+    (await start()).terminate();
+    assert.equal(await modeOf('/root'), 0o700);
+    if (users !== 'off') {
+      assert.equal(await modeOf('/tmp'), 0o1777);
+      assert.equal(await modeOf('/etc/sudoers'), 0o440);
+      assert.equal(await modeOf('/etc/sudoers.d'), 0o750);
+    }
+    assert.deepEqual(warnings, []);
+  });
+}
+
+test('a start keeps a mode of /root that was stored, and leaves the target of a linked /root alone', async (t) => {
+  const { meta, warnings, start } = await disk(t);
+  const first = await start();
+  await first.chmod('/root', 0o755);
+  first.terminate();
   (await start()).terminate();
-  (await start()).terminate();
-  await meta.update('/root', () => undefined);
-  await assert.rejects(start(refusing(meta, [])), { code: 'ENOSPC' });
-  (await start()).terminate();
-  assert.equal((await meta.get(['/root']))[0]?.mode, 0o700);
+  assert.equal((await meta.get(['/root']))[0]?.mode, 0o755);
+
+  const linked = await disk(t);
+  await linked.root.getDirectoryHandle('elsewhere', { create: true });
+  await linked.meta.update('/root', () => ({ path: '/root', link: '/elsewhere', dir: '/' }));
+  (await linked.start()).terminate();
+  assert.equal((await linked.meta.get(['/elsewhere']))[0]?.mode, undefined);
+  assert.deepEqual(warnings, []);
 });

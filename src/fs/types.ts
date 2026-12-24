@@ -189,6 +189,7 @@ export interface KernelFs {
   crossings?(mounted: (path: string) => boolean): void;
   ancestry?(path: string): Promise<Array<Perm | undefined>>;
   hasOwner?(path: string): Promise<boolean>;
+  hasMode?(path: string): Promise<boolean>;
   chmod(path: string, mode: number, exact?: boolean): Promise<void>;
   chmodDirectory?(
     ref: object,
