@@ -27,6 +27,7 @@ import { chain, inherit, ownOf, ROOT_OWNER, sameOwner } from './owners.ts';
 import { PathMap } from './path-map.ts';
 import { PrivatePaths, PrivateRename } from './private-rename.ts';
 import { holdsProtected, isProtected } from './protect.ts';
+import { type FileOwner, type QuotaLocks, Quotas, type QuotaUsage } from './quota.ts';
 import {
   type HoldAsk,
   type HoldOutcome,
@@ -115,6 +116,8 @@ const HOLD_ENDS = 4096;
 const STALE: ReadonlySet<string> = new Set(['NotFoundError', 'TypeMismatchError']);
 const REPLACED_ATTEMPTS = 4;
 const RECONCILE_LISTINGS = 8;
+const COUNTED_AT_ONCE = 16;
+const COUNT_PASSES = 8;
 const EXECUTABLE = /\/node_modules\/(?:@[^/]+\/)?[^/]+\/bin\//;
 
 type Handle = FileSystemFileHandle | FileSystemDirectoryHandle;
@@ -230,7 +233,12 @@ export function translate(err: unknown, path: string, op: OpfsOp = 'lookup', map
 const META_OPS = ['get', 'update', 'move', 'remove', 'links', 'under', 'all'] as const;
 
 type MetaOp =
-  (typeof META_OPS)[number] | 'fresh' | 'recoveryRead' | 'moveIfVacant' | 'updateDurably';
+  | (typeof META_OPS)[number]
+  | 'fresh'
+  | 'recoveryRead'
+  | 'moveIfVacant'
+  | 'updateDurably'
+  | 'quietly';
 
 const FILE_ID_TRIES = 3;
 
@@ -250,6 +258,7 @@ function sidecar(meta: MetaStore): MetaStore {
   if (meta.recoveryRead) names.push('recoveryRead');
   if (meta.moveIfVacant) names.push('moveIfVacant');
   if (meta.updateDurably) names.push('updateDurably');
+  if (meta.quietly) names.push('quietly');
   const ops = Object.fromEntries(names.map((op) => [op, guarded(op)])) as unknown as MetaStore;
   const { updateMany } = meta;
   ops.updateMany = updateMany
@@ -715,6 +724,7 @@ export class OpfsFs implements KernelFs {
         }
         const { paths, trees, outside } = noticeOf(data);
         for (const path of [...paths, ...trees]) this.forget(normalizePath(path));
+        if (outside) void this.quota?.doubt('under').catch(nothing);
         if (!outside) remote?.emit({ paths, trees });
         else
           void this.noticed(paths.map(normalizePath), Date.now()).finally(() =>
@@ -898,10 +908,16 @@ export class OpfsFs implements KernelFs {
   private contents(
     target: string,
     handle: FileSystemFileHandle,
+    size: () => number,
     op: () => Promise<void>
   ): Promise<void> {
-    if ('createSyncAccessHandle' in handle) return this.held(target, op);
-    return this.endingAt(target, () => this.held(target, () => this.streamed(target, handle, op)));
+    if ('createSyncAccessHandle' in handle)
+      return this.sized(target, handle, size, () => this.held(target, op));
+    return this.endingAt(target, () =>
+      this.sized(target, handle, size, () =>
+        this.held(target, () => this.streamed(target, handle, op))
+      )
+    );
   }
 
   private async held<T>(
@@ -1086,6 +1102,154 @@ export class OpfsFs implements KernelFs {
 
   trackOwners(): void {
     this.owners = true;
+    this.quota ??= this.startQuotas();
+  }
+
+  private quota: Quotas | undefined;
+  private replayedEarly = false;
+
+  private startQuotas(): Quotas {
+    const { remote } = this;
+    return new Quotas({
+      meta: this.meta,
+      root: escapeRoot(this.rootName ?? ''),
+      peers: remote && {
+        tab: remote.tab,
+        name: remote.name,
+        locks: this.locks as QuotaLocks | undefined,
+        onPeer: (listener) => {
+          remote.newPeer = listener;
+          for (const peer of remote.peerTabs()) listener(peer);
+        },
+      },
+      replayed: this.replayedEarly,
+      owner: (path) => this.fileOwner(path),
+      scan: (uids) => this.storedBy(uids),
+      halfMoved: (uids) => this.halfMoved(uids),
+      forget: () => this.meta.forgetTrees?.(['/']),
+    });
+  }
+
+  async setUserQuota(uid: number, limit: number | undefined): Promise<void> {
+    if (!this.quota) throw fsError('ENOTSUP', 'a user ceiling needs owners');
+    return this.quota.set(uid, limit).catch(uncounted);
+  }
+
+  async userQuota(uid: number): Promise<QuotaUsage | undefined> {
+    return this.quota?.usage(uid).catch(uncounted);
+  }
+
+  private async fileOwner(path: string): Promise<FileOwner> {
+    const entries = await this.meta.get(chain(path));
+    const self = entries.at(-1);
+    const { uid } = ownOf(self) ?? inherit(entries.slice(0, -1));
+    return { uid, key: self?.ino ?? inodeOf(path) };
+  }
+
+  private async storedBy(uids: ReadonlySet<number>): Promise<Map<number, number>> {
+    const sums = new Map<number, number>();
+    const entries = new Map((await this.meta.all()).map((entry) => [entry.path, entry]));
+    const add = async (uid: number, file: FileSystemFileHandle) => {
+      const { size } = await this.io(file.getFile()).catch((err: unknown) => {
+        if (missing(translate(err, file.name))) return { size: 0 };
+        throw err;
+      });
+      sums.set(uid, (sums.get(uid) ?? 0) + size);
+    };
+    const walk = async (at: string, dir: FileSystemDirectoryHandle, uid: number) => {
+      const files: FileSystemFileHandle[] = [];
+      const dirs: FileSystemDirectoryHandle[] = [];
+      for (const child of await this.everyChild(dir)) {
+        const entry = entries.get(resolvePath(at, child.name));
+        if (ownOf(entry) || entry?.heir) continue;
+        if (child.kind === 'file') files.push(child);
+        else dirs.push(child);
+      }
+      while (files.length > 0)
+        await Promise.all(files.splice(0, COUNTED_AT_ONCE).map((file) => add(uid, file)));
+      for (const child of dirs) await walk(resolvePath(at, child.name), child, uid);
+    };
+    for (const entry of entries.values()) {
+      const own = ownOf(entry)?.uid;
+      const handed = inherit([entry]).uid;
+      if (!uids.has(own ?? 0) && !uids.has(handed)) continue;
+      const handle = await this.exactly(() => this.handle(entry.path)).catch((err: unknown) => {
+        if (missing(err)) return undefined;
+        throw err;
+      });
+      if (handle?.kind === 'file' && own !== undefined && uids.has(own)) await add(own, handle);
+      if (handle?.kind === 'directory' && uids.has(handed)) await walk(entry.path, handle, handed);
+    }
+    return sums;
+  }
+
+  private async halfMoved(uids: ReadonlySet<number>): Promise<ReadonlySet<number>> {
+    const found = new Set<number>();
+    for (const entry of await this.meta.under(RENAMES)) {
+      const { rename } = entry;
+      if (!rename || rename.unmoved || rename.cleanupOnly || rename.sourceCleanup !== undefined)
+        continue;
+      const wait = this.replayWait(entry.path, rename);
+      if (wait) this.nudgeReplay(entry, wait);
+      const { from, to, root } = rename;
+      const above = await (this.meta.fresh ?? this.meta.get).call(this.meta, chain(from));
+      const rows = [...(await this.meta.under(from)), ...(await this.meta.under(to))];
+      const owners = rows.flatMap(({ uid, heir }) => [uid, heir?.[0]]);
+      for (const uid of [root?.uid, inherit(above).uid, ...owners])
+        if (uid !== undefined && uids.has(uid)) found.add(uid);
+    }
+    return found;
+  }
+
+  private unmoved(): Pick<RenameRecord, 'unmoved'> {
+    return this.quota?.active ? { unmoved: true } : {};
+  }
+
+  private moves(intents: ReadonlyArray<string | undefined>): Promise<void> {
+    const started = (entry: MetaEntry | undefined) => {
+      if (!entry?.rename?.unmoved) return entry;
+      const { unmoved: _, ...rename } = entry.rename;
+      return { ...entry, rename };
+    };
+    const paths = intents.filter((path) => path !== undefined);
+    return this.batched(paths.map((path) => ({ path, change: started })));
+  }
+
+  private async everyChild(dir: FileSystemDirectoryHandle): Promise<Iterable<Handle>> {
+    const known = new Map<string, Handle>();
+    for (let pass = 0; pass < COUNT_PASSES; pass++) {
+      const before = known.size;
+      this.others++;
+      for await (const child of dir.values())
+        if (!known.has(child.name)) known.set(child.name, child);
+      if (pass > 0 && known.size === before) break;
+    }
+    return known.values();
+  }
+
+  private sized<T>(
+    target: string,
+    handle: FileSystemFileHandle,
+    want: (before: number) => number,
+    op: () => Promise<T>
+  ): Promise<T> {
+    if (!this.quota) return op();
+    const size = async () => (await this.io(handle.getFile())).size;
+    return this.quota.resize(target, { size, want }, op);
+  }
+
+  private dropped<T>(path: string, handle: Handle | undefined, op: () => Promise<T>): Promise<T> {
+    if (!this.quota || handle?.kind !== 'file') return op();
+    const size = async () => (await this.io(handle.getFile())).size;
+    return this.quota.removing(path, size, op);
+  }
+
+  private moving<T>(uids: readonly (number | undefined)[] | undefined, op: () => Promise<T>) {
+    return this.quota ? this.quota.moving(uids, op) : op();
+  }
+
+  private wiping<T>(op: () => Promise<T>): Promise<T> {
+    return this.quota ? this.quota.wiping(op) : op();
   }
 
   crossings(mounted: (path: string) => boolean): void {
@@ -1364,17 +1528,24 @@ export class OpfsFs implements KernelFs {
           (handing ? ([current.uid, current.gid] as [number, number]) : undefined));
     const ctimeMs = Date.now();
     const stamp = found.handle?.kind === 'directory' ? directoryStamp(ctimeMs) : undefined;
-    await this.meta.update(found.path, (entry) => {
-      const { heir: _, ...rest } = entry ?? found.link ?? { path: found.path };
-      return {
-        ...rest,
-        path: found.path,
-        ...next,
-        ...(heir ? { heir } : {}),
-        ...(change.mode !== undefined ? { mode: change.mode & PERM_MASK } : {}),
-        ...(stamp ? dirCtime(entry, stamp) : { ctimeMs }),
-      };
-    });
+    const apply = () =>
+      this.meta.update(found.path, (entry) => {
+        const { heir: _, ...rest } = entry ?? found.link ?? { path: found.path };
+        return {
+          ...rest,
+          path: found.path,
+          ...next,
+          ...(heir ? { heir } : {}),
+          ...(change.mode !== undefined ? { mode: change.mode & PERM_MASK } : {}),
+          ...(stamp ? dirCtime(entry, stamp) : { ctimeMs }),
+        };
+      });
+    if (!this.quota) return apply();
+    if (stamp && change.kind === 'adopt') return this.quota.adopting(apply);
+    const handle = found.handle?.kind === 'file' ? found.handle : undefined;
+    if (!handle || next.uid === current.uid) return apply();
+    const size = async () => (await this.io(handle.getFile())).size;
+    return this.quota.give(found.path, next.uid, size, apply);
   }
 
   private async movedOwner(source: Located): Promise<Owner | undefined> {
@@ -2047,7 +2218,9 @@ export class OpfsFs implements KernelFs {
     const entries = await this.meta.get(chain(found.path));
     const meta = entries.pop();
     const stat = await this.statOf(found.path, found.handle as Handle, meta, touched);
-    return { ...stat, ...(ownOf(meta) ?? inherit(entries)) };
+    const owner = ownOf(meta) ?? inherit(entries);
+    const metered = stat.isFile && this.quota?.limits(owner.uid);
+    return { ...stat, ...owner, ...(metered && { metered: true as const }) };
   }
 
   async stat(path: string, options?: BoundOptions): Promise<FsStat> {
@@ -2249,7 +2422,13 @@ export class OpfsFs implements KernelFs {
     try {
       await this.retrying(
         path,
-        () => this.io(this.positionedAt(target, handle, (io) => io.write(offset, bytes))),
+        () =>
+          this.sized(
+            target,
+            handle,
+            (before) => Math.max(before, offset + bytes.length),
+            () => this.io(this.positionedAt(target, handle, (io) => io.write(offset, bytes)))
+          ),
         true
       );
     } finally {
@@ -2421,7 +2600,17 @@ export class OpfsFs implements KernelFs {
     await this.counting(target);
     this.wrote(handle);
     try {
-      await this.retrying(path, () => this.io(this.positionedAt(target, handle, op, grow)), true);
+      await this.retrying(
+        path,
+        () =>
+          this.sized(
+            target,
+            handle,
+            (before) => (grow ? Math.max(before, size) : size),
+            () => this.io(this.positionedAt(target, handle, op, grow))
+          ),
+        true
+      );
     } finally {
       this.wrote(handle);
       await this.recounting(handle, target);
@@ -2431,6 +2620,7 @@ export class OpfsFs implements KernelFs {
 
   async writeSession(path: string, truncate: boolean): Promise<WriteSession> {
     const [handle, , target] = await this.fileFor(path);
+    if (this.quota?.limits((await this.fileOwner(target)).uid)) throw fsError('ENOTSUP', path);
     this.privateSession?.bind(target);
     const resume = this.holding ? await this.heldFiles.pause(target) : undefined;
     const writable = await this.retrying(
@@ -2565,7 +2755,9 @@ export class OpfsFs implements KernelFs {
     let writable: FileSystemWritableFileStream | undefined;
     this.wrote(file);
     try {
-      await this.contents(target, file, async () => {
+      const size = () =>
+        typeof content === 'string' ? new TextEncoder().encode(content).length : content.length;
+      await this.contents(target, file, size, async () => {
         writable = await this.io(file.createWritable());
         await writable.write(content as FileSystemWriteChunkType);
         await writable.close();
@@ -2900,11 +3092,18 @@ export class OpfsFs implements KernelFs {
     return parent.isDirectory ? `${parent.dev ?? 0}:${parent.ino}` : undefined;
   }
 
-  private async removePhysical(path: string, recursive: boolean): Promise<void> {
+  private removeHandle(path: string, recursive: boolean, handle: Handle): Promise<void> {
+    const remove = () => this.removePhysical(path, recursive, handle);
+    return recursive && handle.kind === 'directory' ? this.wiping(remove) : remove();
+  }
+
+  private async removePhysical(path: string, recursive: boolean, handle?: Handle): Promise<void> {
     const [dir, name] = await this.parent(path);
     const remove = () =>
-      this.inDir(dir, (parent) =>
-        unlocked(name, () => this.io(parent.removeEntry(name, { recursive })))
+      this.dropped(normalizePath(path), handle, () =>
+        this.inDir(dir, (parent) =>
+          unlocked(name, () => this.io(parent.removeEntry(name, { recursive })))
+        )
       );
     await this.held(normalizePath(path), remove, () => undefined).catch((err: unknown) => {
       throw translate(err, path);
@@ -2930,7 +3129,7 @@ export class OpfsFs implements KernelFs {
     let stamp: DirectoryStamp | undefined;
     if (found.handle) {
       try {
-        await this.removePhysical(found.path, options.recursive === true);
+        await this.removeHandle(found.path, options.recursive === true, found.handle);
       } catch (err) {
         if (options.force && (err as { code?: string }).code === 'ENOENT') return;
         throw err;
@@ -3091,17 +3290,25 @@ export class OpfsFs implements KernelFs {
       return this.heldMove(source.path, destination, target !== null, () =>
         this.privateCopy(source, parent, destination, target?.handle, moving)
       );
+    const flag = this.unmoved();
     const placing = async () => {
       this.forget(destination);
       const root = { ino: sourceStat.ino, ...moving };
       const owned = lock ? { lock } : {};
       hooks.notify?.();
       const first = copying
-        ? await this.intend({ from: source.path, to: staged, root, ...owned })
+        ? await this.intend({ from: source.path, to: staged, root, ...owned, ...flag })
         : undefined;
       const second =
         copying && swap
-          ? await this.intend({ from: staged, to: destination, replace: true, root, ...owned })
+          ? await this.intend({
+              from: staged,
+              to: destination,
+              replace: true,
+              root,
+              ...owned,
+              ...flag,
+            })
           : undefined;
       const copies = new Copies(this.meta, first);
       await hooks.started?.().catch(async (err: unknown) => {
@@ -3110,9 +3317,25 @@ export class OpfsFs implements KernelFs {
         }
         throw err;
       });
-      const moved = await this.replacingTarget(targetStat !== null, () =>
-        this.place(source.handle as Handle, dir, staging, copies, copying)
-      ).catch(async (err) => {
+      const uids = sourceStat.isDirectory ? undefined : [sourceStat.uid, targetStat?.uid];
+      await this.moving(uids, () => settling(copies, first, second));
+      await this.restamp(destination, copies);
+      this.changed(source.path, destination);
+      this.touch(directoryStamp(), parentOf(source.path), parent.path);
+    };
+    const settling = async (
+      copies: Copies,
+      first: string | undefined,
+      second: string | undefined
+    ) => {
+      const root = { ino: sourceStat.ino, ...moving };
+      const owned = lock ? { lock } : {};
+      const moved = await this.replacingTarget(targetStat !== null, async () => {
+        await this.moves(flag.unmoved ? [first, second] : []);
+        return this.dropped(destination, target?.handle, () =>
+          this.place(source.handle as Handle, dir, staging, copies, copying)
+        );
+      }).catch(async (err) => {
         if (first) await this.rollBack(staged, source.path, [first, second]);
         throw err;
       });
@@ -3134,9 +3357,6 @@ export class OpfsFs implements KernelFs {
           await this.releaseSource(second, staged, destination, mark.ino, lock);
         } else await this.retireIntent(second);
       }
-      await this.restamp(destination, copies);
-      this.changed(source.path, destination);
-      this.touch(directoryStamp(), parentOf(source.path), parent.path);
     };
     const place = () => this.heldMove(source.path, destination, target !== null, placing);
     if (!copying) return sourceStat.isDirectory ? place() : this.movingFile(source.path, place);
@@ -3389,7 +3609,11 @@ export class OpfsFs implements KernelFs {
           const left = (await this.meta.under(RENAMES))
             .filter((entry) => entry.rename?.lock === move.lock)
             .sort(byIntent);
-          for (const entry of left) await this.finishRename(entry);
+          for (const entry of left) {
+            await this.finishRename(entry);
+            this.replayedEarly = true;
+            await this.quota?.replayed();
+          }
         });
       for (const entry of await this.meta.under(RENAMES)) {
         if (entry.rename?.lock !== move.lock) continue;
@@ -3678,10 +3902,11 @@ export class OpfsFs implements KernelFs {
       const backup = '.slicc-empty-' + crypto.randomUUID();
       const emptyBackup = resolvePath(parent.path, backup);
       const intent = await this.intend({ from: source.path, to, root, emptyBackup });
-      if (await this.swapNative(source, dir, name, target, emptyBackup, intent)) {
+      const swapped = await this.moving(undefined, async () => {
+        if (!(await this.swapNative(source, dir, name, target, emptyBackup, intent))) return false;
         this.forget(source.path);
         this.forget(to);
-        await this.commitPrivateCopy(
+        return this.commitPrivateCopy(
           source.path,
           to,
           root,
@@ -3689,14 +3914,26 @@ export class OpfsFs implements KernelFs {
           new Copies(this.meta, intent),
           emptyBackup
         );
-        return;
-      }
+      });
+      if (swapped) return;
     }
     await this.beforePrivateCopy?.();
+    await this.moving(undefined, () => this.privateCopied(source, dir, to, target, root));
+  }
+
+  private async privateCopied(
+    source: Located,
+    dir: FileSystemDirectoryHandle,
+    to: string,
+    target: Handle | undefined,
+    root: RenameRoot
+  ): Promise<void> {
+    const handle = source.handle as Handle;
+    const name = baseOf(to);
     const intent = await this.intend({ from: source.path, to, root, privateCopy: true });
     const copies = new Copies(this.meta, intent);
     try {
-      await this.duplicate(handle, dir, name, copies, '');
+      await this.dropped(to, target, () => this.duplicate(handle, dir, name, copies, ''));
       await copies.manifest?.flush();
     } catch (err) {
       if (!target)
@@ -3933,7 +4170,8 @@ export class OpfsFs implements KernelFs {
         const [reservation] = await this.recoveryRead([from]);
         if (reservation?.vacated && reservation.ino === id) {
           try {
-            await this.removeReserved(intent, from, reservation, current.rename, signal);
+            const { rename } = current;
+            await this.wiping(() => this.removeReserved(intent, from, reservation, rename, signal));
           } catch (err) {
             if (!missing(err) && (err as { name?: string }).name !== 'NotFoundError') return;
           }
@@ -4230,6 +4468,9 @@ export class OpfsFs implements KernelFs {
       else await this.finishRename(entry);
     } catch (err) {
       await this.deferReplay(entry, err);
+    } finally {
+      this.replayedEarly = true;
+      await this.quota?.replayed();
     }
   }
 
@@ -4618,6 +4859,7 @@ export class OpfsFs implements KernelFs {
         this.holdReplay(entry.path, current.rename, wait);
         if (waitingToReplay(wait)) return;
       }
+      if (current.rename.unmoved) await this.moving(undefined, () => this.moves([entry.path]));
       const fs = wait ? view(this, { recoveringIntent: entry.path }) : this;
       await fs.replayRecord(current, current.rename);
     } catch (err) {
@@ -4768,11 +5010,16 @@ export class OpfsFs implements KernelFs {
       }
       this.wrote(handle);
       const into = handle;
-      await this.contents(target, into, async () => {
-        writable = await into.createWritable();
-        await writable.write(file);
-        await writable.close();
-      });
+      await this.contents(
+        target,
+        into,
+        () => file.size,
+        async () => {
+          writable = await into.createWritable();
+          await writable.write(file);
+          await writable.close();
+        }
+      );
     } catch (err) {
       await writable?.abort().catch(() => undefined);
       if (created) await PLAIN.rm.call(this, target, { file: true }).catch(() => undefined);
@@ -5235,6 +5482,10 @@ function movedOf(moved: unknown): { from: string; to: string; order?: number } |
         ...(typeof m.order === 'number' && Number.isSafeInteger(m.order) && { order: m.order }),
       }
     : undefined;
+}
+
+function uncounted(err: unknown): never {
+  throw translate(err, 'the files of a user with a ceiling', 'read');
 }
 
 function nothing(): undefined {

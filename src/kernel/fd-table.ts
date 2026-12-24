@@ -342,8 +342,32 @@ export function memoryFile(
   });
 }
 
+export function capturedPipe(): Required<Pick<KernelFile, 'identity' | 'fifoStat'>> {
+  const identity = {};
+  const at = new Date();
+  return {
+    identity,
+    fifoStat: {
+      isFile: false,
+      isDirectory: false,
+      isSymbolicLink: false,
+      isFifo: true,
+      size: 0,
+      mode: 0o010600,
+      mtime: at,
+      atime: at,
+      ctime: at,
+      dev: PIPEFS_DEV,
+      ino: fileIdOf(identity),
+      uid: 0,
+      gid: 0,
+    },
+  };
+}
+
 export function sinkFile(onData: (bytes: Uint8Array) => void): OpenFile {
   return new OpenFile({
+    ...capturedPipe(),
     write: async (bytes) => {
       onData(bytes.slice());
       return bytes.length;

@@ -704,6 +704,8 @@ interface WriteSession {
 
 export type AtRoot = <T>(version: number, run: (release: () => void) => Promise<T>) => Promise<T>;
 
+export type AttachMount = (spec: MountSpec, fs: KernelFs) => Promise<MountEntry>;
+
 export class MountTable {
   private readonly mounts = new Map<string, Mount>();
   private readonly sessions = new Map<string, WriteSession>();
@@ -843,14 +845,18 @@ export class MountTable {
     return { mount: best, rel: rel || '/' };
   }
 
-  async mount(spec: MountSpec, fs: KernelFs): Promise<MountEntry> {
-    const target = normalizePath(spec.target);
+  mount(spec: MountSpec, fs: KernelFs): Promise<MountEntry> {
+    return this.exclusive(spec.target, (attach) => attach(spec, fs));
+  }
+
+  async exclusive<T>(path: string, work: (attach: AttachMount) => Promise<T>): Promise<T> {
+    const target = normalizePath(path);
     if (this.mounts.has(target) || this.pending.has(target)) {
       throw errnoError('EBUSY', `${target} is already mounted`);
     }
     this.pending.add(target);
     try {
-      return await this.attach(spec, target, fs);
+      return await work((spec, fs) => this.attach(spec, target, fs));
     } finally {
       this.pending.delete(target);
     }

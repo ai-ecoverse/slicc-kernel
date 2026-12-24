@@ -41,10 +41,10 @@
    src/fs/opfs.ts OpfsFs.peerOp 9589d3ac
    src/fs/opfs.ts OpfsFs.alonePlain ab21f74b
    src/fs/opfs.ts OpfsFs.copyFile 6f334aa2
-   src/fs/opfs.ts OpfsFs.copyInto 46bdfaff
-   src/fs/opfs.ts OpfsFs.rm 8585ec3f
+   src/fs/opfs.ts OpfsFs.copyInto bb0042f2
+   src/fs/opfs.ts OpfsFs.rm 970db907
    src/fs/opfs.ts OpfsFs.orphans 5b642d37
-   src/fs/opfs.ts OpfsFs.finishRename 67f74c21
+   src/fs/opfs.ts OpfsFs.finishRename 7798733c
    src/fs/opfs.ts OpfsFs.replayRecord cc79b787
    src/fs/opfs.ts OpfsFs.deferReplay bae127d0
    src/fs/opfs.ts OpfsFs.reservedOp 89ed1144

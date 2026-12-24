@@ -4,6 +4,7 @@ import {
   kernelSupports,
   received,
   type Supports,
+  usersSupport,
 } from './capabilities.ts';
 import { LEASE_USER, LeaseCliImage, type LeaseCliInput } from './cdp/lease-cli.ts';
 import { portCdpHook } from './cdp/port.ts';
@@ -24,6 +25,7 @@ import { dirsChannel } from './fs/notice.ts';
 import { OpfsFs } from './fs/opfs.ts';
 import { clonable, directoryAt, type Portable } from './fs/portable.ts';
 import { type ProtectInit, type Protection, protectInit } from './fs/protect.ts';
+import { lockManager } from './fs/remote.ts';
 import { metadataName } from './fs/roots.ts';
 import { fsError, modeOption, type UsersMode } from './fs/types.ts';
 import { type IntegrityReply, integrityAsker } from './integrity-relay.ts';
@@ -53,7 +55,9 @@ import {
   tagOption,
 } from './launcher.ts';
 import type { MediumHandle } from './mount/fsa.ts';
-import type { HostfsGrantHook, HostfsPortGrant } from './mount/hostfs.ts';
+import type { HostfsGrantHook, HostfsPortGrant, HostfsRefusal } from './mount/hostfs.ts';
+import type { HostfsMountOrigin } from './mount/hostfs-origins.ts';
+import { type HostfsRecords, noRecords } from './mount/hostfs-records.ts';
 import type { MediaStore } from './mount/media.ts';
 import type { MountSpec } from './mount/mount-fs.ts';
 import type { ProcessMountRequest } from './mount/syscall.ts';
@@ -85,6 +89,7 @@ export interface InitRequest {
   uplink?: { traits: UplinkTraits; routes?: RouteTable; nameserver?: string };
   doh?: string | false;
   hostfs?: boolean;
+  hostfsOrigins?: boolean;
   hostname?: string;
   dmi?: Dmi;
   timeZone?: string;
@@ -159,6 +164,8 @@ export type DevicesRequest =
 export type UsersRequest =
   | { id: number; op: 'users-add'; user: AddUser }
   | { id: number; op: 'users-remove'; name: string; options?: RemoveUser }
+  | { id: number; op: 'users-set-quota'; name: string; bytes: number | null }
+  | { id: number; op: 'users-quota'; name: string }
   | { id: number; op: 'users-list' }
   | { id: number; op: 'groups-list' }
   | { id: number; op: 'groups-add'; name: string; gid: number }
@@ -177,7 +184,7 @@ export interface TraitsRequest {
 }
 
 export type MountRequest =
-  | { id: number; op: 'mount'; spec: MountSpec }
+  | { id: number; op: 'mount'; spec: MountSpec; how?: HostfsMountOrigin }
   | { id: number; op: 'umount'; target: string }
   | { id: number; op: 'mounts' }
   | ({ id: number; op: 'insert'; target: string; source?: string } & Portable<MediumHandle>);
@@ -286,6 +293,7 @@ export interface ServeDeps {
   moduleUrl?: ModuleUrlMaker;
   metadata?: (name: string) => Promise<MetaStore>;
   media?: (name: string) => Promise<MediaStore>;
+  hostfsRecords?: (name: string) => Promise<HostfsRecords>;
   locks?: LockManagerLike | null;
 }
 
@@ -339,6 +347,19 @@ async function stores(
     ...(name === false ? {} : { meta: await deps.metadata?.(name) }),
     ...(handles === false ? {} : { media: await deps.media?.(handles) }),
   };
+}
+
+async function hostfsHooks(
+  deps: ServeDeps,
+  req: InitRequest,
+  name: string | false,
+  hostfs: HostfsGrantHook
+): Promise<Pick<LauncherOptions, 'hostfs' | 'hostfsRecords'>> {
+  if (!req.hostfs) return {};
+  if (!req.hostfsOrigins) return { hostfs };
+  if (name === false || !deps.hostfsRecords) return { hostfs, hostfsRecords: noRecords() };
+  const hostfsRecords = await deps.hostfsRecords(`${name}:hostfs`).catch(noRecords);
+  return { hostfs, hostfsRecords };
 }
 
 function cdpOption(req: InitRequest, port: KernelPort): { cdp?: CdpHook; leaseTag?: string } {
@@ -444,13 +465,15 @@ function answered(
 
 export interface GrantReply {
   id: number;
-  grant?: HostfsPortGrant;
+  grant?: HostfsPortGrant | HostfsRefusal;
   error?: string;
 }
 
 const USERS_OPS: ReadonlySet<string> = new Set([
   'users-add',
   'users-remove',
+  'users-set-quota',
+  'users-quota',
   'users-list',
   'groups-list',
   'groups-add',
@@ -465,6 +488,12 @@ const ATTEST_OPS: ReadonlySet<string> = new Set([
   'chmod',
   'integrity-revoke',
 ]);
+
+const MOUNT_OPS: ReadonlySet<string> = new Set(['mount', 'umount', 'mounts', 'insert']);
+
+function isMountRequest(req: KernelRequest): req is MountRequest {
+  return MOUNT_OPS.has(req.op);
+}
 
 function isAttestRequest(req: KernelRequest): req is AttestRequest {
   return ATTEST_OPS.has(req.op);
@@ -540,6 +569,8 @@ function usersOp(l: Launcher, req: UsersRequest | DevicesRequest): Promise<unkno
   if (req.op === 'devices-add' || req.op === 'devices-remove') return devicesOp(l, req);
   if (req.op === 'users-add') return l.users.add(req.user);
   if (req.op === 'users-remove') return l.users.remove(req.name, req.options);
+  if (req.op === 'users-set-quota') return l.users.setQuota(req.name, req.bytes);
+  if (req.op === 'users-quota') return l.users.quota(req.name);
   if (req.op === 'groups-list') return l.users.groups();
   if (req.op === 'groups-add') return l.users.addGroup(req.name, req.gid);
   if (req.op === 'groups-add-member') return l.users.addMember(req.group, req.user);
@@ -701,6 +732,14 @@ function processOps(ready: () => Promise<Launcher>, reply: (id: number, body: ob
     }
   }
 
+  async function run(req: RunRequest): Promise<unknown> {
+    return (await ready()).run(req.argv, {
+      ...req.options,
+      onStdout: (bytes) => reply(req.id, { fd: 1, bytes }),
+      onStderr: (bytes) => reply(req.id, { fd: 2, bytes }),
+    });
+  }
+
   async function sudoRun(req: SudoRunKernelRequest): Promise<{ status: number; signal?: number }> {
     const running = await (await ready()).sudoRun(req.replay, req.options);
     reply(req.id, { started: running.pid });
@@ -714,7 +753,7 @@ function processOps(ready: () => Promise<Launcher>, reply: (id: number, body: ob
     return true;
   }
 
-  return { terminal, sudoRun, act: onTerminal };
+  return { terminal, run, sudoRun, act: onTerminal };
 }
 
 function lockHolder(): (locks: LockManagerLike) => Promise<string> {
@@ -812,12 +851,12 @@ export function grantAsker(port: KernelPort): {
   ask: HostfsGrantHook;
   granted(reply: GrantReply): void;
 } {
-  const grants = new Map<number, PromiseWithResolvers<HostfsPortGrant>>();
+  const grants = new Map<number, PromiseWithResolvers<HostfsPortGrant | HostfsRefusal>>();
   let nextGrant = 0;
   return {
     ask(source, options) {
       const id = ++nextGrant;
-      const waiting = Promise.withResolvers<HostfsPortGrant>();
+      const waiting = Promise.withResolvers<HostfsPortGrant | HostfsRefusal>();
       grants.set(id, waiting);
       port.postMessage({ hostfs: { id, source, ...options } });
       return waiting.promise;
@@ -872,7 +911,8 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
   const processes = processOps(ready, reply);
 
   async function init(req: InitRequest): Promise<true | 'cdp-lease-v1'> {
-    supports = pageSupports(req.workerScripts && req.workerPolicy);
+    const users = lockManager() ? req.users : 'off';
+    supports = usersSupport(pageSupports(req.workerScripts && req.workerPolicy), users);
     deps.pin?.(req.workerScripts);
     if (req.leaseTag || req.leaseMemory) {
       launcher = leaseWorker.boot(req, deps, port, launcher !== undefined);
@@ -910,7 +950,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
         ...net,
         ...(media ? { media } : {}),
         onMountPending: (medium) => port.postMessage({ medium: crossable(medium) }),
-        ...(req.hostfs ? { hostfs: askGrant } : {}),
+        ...(await hostfsHooks(deps, req, name, askGrant)),
         ...pageHooks(req, port),
         ...mountPolicy(req.processMounts),
         caStore: caStore(deps.metadata ? caDb(req) : false),
@@ -924,11 +964,11 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
 
   async function mountOp(req: MountRequest): Promise<unknown> {
     const l = await ready();
-    if (req.op === 'mount') return l.mount(req.spec);
+    if (req.op === 'mount') return l.mount(req.spec, req.how);
     if (req.op === 'umount') return l.umount(req.target);
     if (req.op === 'insert')
       return l.insert(req.target, await insertedHandle(deps, req), req.source);
-    return l.mounts.listed();
+    return l.pageMounts();
   }
 
   const attestOp = attestOps(port);
@@ -951,14 +991,10 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
       return networkOp(await ready(), req, remote);
     }
     if (req.op === 'dial') return dial(await ready(), req);
-    if (req.op === 'mount' || req.op === 'umount' || req.op === 'mounts' || req.op === 'insert')
-      return mountOp(req);
+    if (isMountRequest(req)) return mountOp(req);
     if (req.op === 'terminal') return processes.act(req);
-    return (await ready()).run(req.argv, {
-      ...req.options,
-      onStdout: (bytes) => reply(req.id, { fd: 1, bytes }),
-      onStderr: (bytes) => reply(req.id, { fd: 2, bytes }),
-    });
+    if (req.op === 'run') return processes.run(req);
+    throw fsError('ENOSYS', `unknown op ${String((req as { op: unknown }).op)}`);
   }
 
   const { ask: askGrant, granted } = grantAsker(port);

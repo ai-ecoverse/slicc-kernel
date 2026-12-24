@@ -161,11 +161,12 @@ async function entryAt(g: Guard, path: string): Promise<string> {
   return real ? joinName(real, path.slice(path.lastIndexOf('/') + 1)) : path;
 }
 
-async function fencedNames(g: Guard, path: string): Promise<string[]> {
+async function fencedNames(g: Guard, path: string, follow: boolean): Promise<string[]> {
   const names = [normalizePath(path)];
   let at = await entryAt(g, names[0] as string);
   for (let hop = 0; hop < FENCE_HOPS; hop++) {
     names.push(at);
+    if (!follow) break;
     const link = await g.fs.readlink(at).catch(() => undefined);
     if (link === undefined) break;
     at = await entryAt(g, normalizePath(g.fs.resolvePath(parentOf(at), link)));
@@ -173,9 +174,9 @@ async function fencedNames(g: Guard, path: string): Promise<string[]> {
   return names;
 }
 
-async function fence(g: Guard, op: string, path: string): Promise<void> {
+async function fence(g: Guard, op: string, path: string, follow = true): Promise<void> {
   if (!g.pid || !g.dac.fenced(g.pid, '/')) return;
-  const names = await fencedNames(g, path);
+  const names = await fencedNames(g, path, follow);
   if (!names.some((name) => g.dac.fenced(g.pid, name))) return;
   const tag = g.tag === undefined ? {} : { tag: g.tag };
   g.dac.fence({ pid: g.pid, uid: g.cred.euid, op, path, errno: 'EACCES', ...tag });
@@ -338,7 +339,7 @@ export async function inParent(
   path: string,
   old: boolean | 'replaced' | 'exclusive' = false
 ): Promise<void> {
-  await fence(g, op, path);
+  await fence(g, op, path, false);
   const dir = await parentAccess(g, parentOf(path));
   if (old !== true) return destinationIn(g, op, path, dir, old);
   if (dir.denied === undefined) {
@@ -520,7 +521,7 @@ function linkStat(fs: KernelFs, path: string, follow: boolean): Promise<FsStat> 
 }
 
 async function linkDestination(g: Guard, to: string) {
-  await fence(g, 'link', to);
+  await fence(g, 'link', to, false);
   const dir = await linkPath(g, parentOf(to), true);
   const parent = await linkStat(g.fs, dir, true);
   if (!parent.isDirectory) throw fsError('ENOTDIR', to);

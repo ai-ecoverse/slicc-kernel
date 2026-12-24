@@ -3,6 +3,7 @@ import type { SudoFiles } from '../sudo-files.ts';
 import type { Cred } from './cred.ts';
 import {
   bytesSource,
+  capturedPipe,
   type DeviceMeta,
   deviceFile,
   FdTable,
@@ -185,6 +186,7 @@ function captureFile(onData: (bytes: Uint8Array) => void, control?: CaptureContr
   if (!control) return sinkFile(onData);
   control.opened = true;
   return new OpenFile({
+    ...capturedPipe(),
     write: async (bytes) => {
       if (control.shut) throw new KernelError('EPIPE');
       onData(bytes.slice());

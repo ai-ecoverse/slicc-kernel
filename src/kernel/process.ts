@@ -271,6 +271,7 @@ export type WasmSyscall = { rootVersion?: number } & (
   | { op: 'fd-info'; fd: number }
   | { op: 'fd-dup'; fd: number; min?: number; floor?: number }
   | { op: 'fd-reopen'; fd: number; flags: number; ifAvailable?: boolean; fresh?: true }
+  | { op: 'fd-truncate'; fd: number; size: number }
   | {
       op: 'fd-reserve';
       fd?: number;
@@ -514,6 +515,7 @@ function isVfsSyscall(req: FdSyscall): req is VfsSyscall {
 
 const PATH_FD_OPS: ReadonlySet<string> = new Set([
   'fd-reopen',
+  'fd-truncate',
   'fd-info',
   'fd-vfs-stat',
   'fd-close',
@@ -581,6 +583,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'fd-info',
   'fd-dup',
   'fd-reopen',
+  'fd-truncate',
   'fd-reserve',
   'fd-directory-track',
   'fd-directory-inspect',
@@ -684,6 +687,7 @@ const MAX_READ = 1024 * 1024;
 const MAX_PREAD = 16 * 1024 * 1024;
 const O_NONBLOCK = 0o4000;
 const WRITE_ACCESS = 0o3;
+const WRITE_ONLY = 0o1;
 const PATH_FLAGS = O_PATH | 0o200000 | 0o400000;
 const KEYBOARD: ReadonlySet<number> = new Set([SIG.INT, SIG.QUIT, SIG.TSTP]);
 
@@ -768,6 +772,8 @@ export interface PlanningChild {
 }
 
 export interface WasmProcessOptions {
+  entering?: ((cred: Readonly<Cred>) => Promise<void> | undefined) | undefined;
+  entered?: ((cred: Readonly<Cred>) => void) | undefined;
   boot?: number;
   dmi?: Dmi | undefined;
   atRoot?: AtRoot | undefined;
@@ -2068,7 +2074,8 @@ export class WasmProcess {
     if (checked !== undefined && there !== checked) return false;
     if (!there && !(await nodes.createNew(path, this.creatorOf(req.mode)))) return false;
     const bound = await this.openedRef(req, fs, path);
-    this.fds.installAt(fd, this.openVfsFile(req, await nodes.identify(path), fs, bound));
+    const open = { ...req, created: !there || req.created === true };
+    this.fds.installAt(fd, this.openVfsFile(open, await nodes.identify(path), fs, bound));
     try {
       await this.fds.get(fd).file.stat?.();
     } catch (err) {
@@ -2465,6 +2472,7 @@ export class WasmProcess {
         ...(req.contents !== undefined ? { contents: req.contents } : {}),
         ...(req.orphan ? { orphan: req.orphan } : {}),
         ...(req.truncate ? { truncate: true } : {}),
+        ...(req.created ? { created: true } : {}),
         ...(req.pin ? { pin: req.pin } : {}),
         ...(id !== undefined && !req.orphan ? { id } : {}),
         ...(!req.orphan && this.mountedIdentity(req.handle)),
@@ -2513,11 +2521,32 @@ export class WasmProcess {
     return this.fds.install(pathReference(path, stat), 3);
   }
 
+  private async truncateHeld(
+    req: Extract<FdSyscall, { op: 'fd-truncate' }>,
+    cancelled: AbortSignal
+  ): Promise<void> {
+    const source = this.fds.get(req.fd).retain();
+    try {
+      const opened = source.file.stat
+        ? await this.reopenFile(source, WRITE_ONLY, cancelled, 'anywhere')
+        : undefined;
+      if (!opened) throw new KernelError('EINVAL');
+      try {
+        if (!opened.file.resize) throw new KernelError('EINVAL');
+        await opened.file.resize(req.size);
+      } finally {
+        await opened.release();
+      }
+    } finally {
+      await source.release();
+    }
+  }
+
   private async reopenFile(
     source: OpenFile,
     flags: number,
     cancelled: AbortSignal,
-    fresh = false
+    fresh: boolean | 'anywhere' = false
   ): Promise<OpenFile | undefined> {
     const { file } = source;
     if (file instanceof KernelSocket || isDatagram(file)) throw new KernelError('ENXIO');
@@ -2535,7 +2564,7 @@ export class WasmProcess {
     }
     if (!file.stat && file.clockOwner) check(file.clockOwner, 'pipe');
     if (file.reopen) {
-      const named = fresh && (await this.reopensNamed(file, flags));
+      const named = fresh !== false && (await this.reopensNamed(file, flags, fresh === 'anywhere'));
       const inner: ReopenFile = (held) => this.reopenFile(held, flags, cancelled, fresh);
       return file.reopen(flags, inner, check, named);
     }
@@ -2544,9 +2573,10 @@ export class WasmProcess {
     return source.retain().withAccess(openAccess(flags));
   }
 
-  private async reopensNamed(file: KernelFile, flags: number): Promise<boolean> {
+  private async reopensNamed(file: KernelFile, flags: number, anywhere: boolean): Promise<boolean> {
     const held = await file.stat?.();
-    if (!held || held.orphan || held.kept || !heldDirectoryPath(held.path)) return false;
+    if (!held || held.orphan || held.kept) return false;
+    if (!anywhere && !heldDirectoryPath(held.path)) return false;
     const { path } = held;
     const truncate = (flags & 0o1000) !== 0;
     const req = { op: 'fd-open-vfs' as const, path, flags, position: 0, truncate };
@@ -2649,6 +2679,9 @@ export class WasmProcess {
         return { ok: true, kind: 'void' };
       case 'fd-reopen':
         return { ok: true, kind: 'json', json: await this.reopenFd(req, cancelled) };
+      case 'fd-truncate':
+        await this.truncateHeld(req, cancelled);
+        return { ok: true, kind: 'void' };
       case 'fd-dup':
         this.fds.beneath(req.floor ?? -1, 'EINVAL');
         return { ok: true, kind: 'json', json: this.fds.dup(req.fd, req.min ?? 3) };
@@ -3678,10 +3711,22 @@ export class WasmProcess {
     return 0;
   }
 
-  private setCred(change: CredChange): Cred {
-    const next = changeCred(this.cred, change);
+  private async setCred(change: CredChange): Promise<Cred> {
+    let next = changeCred(this.cred, change);
+    try {
+      for (;;) {
+        const waiting = this.options.entering?.(next);
+        if (waiting === undefined) break;
+        await waiting;
+        next = changeCred(this.cred, change);
+      }
+    } catch (err) {
+      this.options.entered?.(this.cred);
+      throw err;
+    }
     if (next.euid !== this.cred.euid || next.egid !== this.cred.egid) this.dumpable = false;
     this.cred = next;
+    this.options.entered?.(next);
     return copyCred(next);
   }
 
@@ -3788,7 +3833,7 @@ export class WasmProcess {
       case 'proc-cred':
         return { ok: true, kind: 'json', json: copyCred(this.cred) };
       case 'proc-setcred':
-        return { ok: true, kind: 'json', json: this.setCred(req.change) };
+        return { ok: true, kind: 'json', json: await this.setCred(req.change) };
       case 'proc-prctl':
         return { ok: true, kind: 'json', json: this.prctl(req.option, req.arg) };
       case 'proc-fd-owner':

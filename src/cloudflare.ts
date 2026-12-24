@@ -1,6 +1,6 @@
 import { HOST_SOURCE, PROCESS_SOURCE } from 'slicc:cloudflare-sources';
 import { remoteWorker } from './async/remote-worker.ts';
-import { kernelSupports, supported } from './capabilities.ts';
+import { kernelSupports, supported, usersSupport } from './capabilities.ts';
 import { checkedLease, leaseHook } from './cdp/lease.ts';
 import type { MessagePortLike } from './client/protocol.ts';
 import { type ServedClient, serveClient } from './client/serve-client.ts';
@@ -373,6 +373,8 @@ export async function createCloudflareKernel(
       mode: launcher.usersMode,
       add: (user) => guard(() => launcher.users.add(user)),
       remove: (name, removeOptions) => guard(() => launcher.users.remove(name, removeOptions)),
+      setQuota: (name, bytes) => guard(() => launcher.users.setQuota(name, bytes)),
+      quota: (name) => guard(() => launcher.users.quota(name)),
       list: () => guard(() => launcher.users.list()),
     },
     groups: {
@@ -381,7 +383,7 @@ export async function createCloudflareKernel(
       addMember: (group, user) => guard(() => launcher.users.addMember(group, user)),
       removeMember: (group, user) => guard(() => launcher.users.removeMember(group, user)),
     },
-    supports: (name) => !terminated && kernelSupports(name),
+    supports: (name) => !terminated && usersSupport(kernelSupports, launcher.usersMode)(name),
     async connect(connectOptions = {}) {
       if (terminated) throw new Error(TERMINATED);
       const { user } = connectOptions;

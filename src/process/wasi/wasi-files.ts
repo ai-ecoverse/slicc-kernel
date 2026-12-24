@@ -44,6 +44,7 @@ export class FileBuffer {
   private seen = 0;
 
   maxFile: number | undefined;
+  metered = false;
   handle: number | undefined;
   moved: ((missing: boolean) => boolean) | undefined;
   bound: SyncFsBridgeStat | undefined;
@@ -86,8 +87,8 @@ export class FileBuffer {
     return this.where;
   }
 
-  emptied(empty: boolean): this {
-    if (empty && this.ranged && this.ranged.size() > 0) this.truncate(0);
+  emptied(truncate: boolean, created: boolean): this {
+    if (truncate && this.ranged && (!created || this.ranged.size() > 0)) this.truncate(0);
     return this;
   }
 
@@ -185,10 +186,11 @@ export class FileBuffer {
       this.ranged.wrote(at, bytes.length);
       return;
     }
-    const view = (this.watch as RangedWatch).view;
-    const { now, changed } = view.changedSince(this.seen, this.where);
-    this.seen = now;
-    if (changed) this.data = undefined;
+    if (this.watch) {
+      const { now, changed } = this.watch.view.changedSince(this.seen, this.where);
+      this.seen = now;
+      if (changed) this.data = undefined;
+    }
     if (!this.data) return;
     const end = at + bytes.length;
     this.ensure(end);
@@ -227,7 +229,9 @@ export class FileBuffer {
     const end = at + bytes.length;
     this.fits(end);
     const { pwrite } = this.fs;
-    if (pwrite && this.crowded() && end > this.size()) {
+    const through = this.crowded() || (this.metered && !this.orphaned);
+    if (pwrite && through && end > this.size()) {
+      if (this.dirty) this.flush();
       const copy = bytes.slice();
       this.retried(() => pwrite.call(this.fs, this.where, at, copy, true));
       this.wrote(at, bytes);
@@ -273,6 +277,11 @@ export class FileBuffer {
     }
     this.load();
     if (grow && size <= this.length) return;
+    const { truncate } = this.fs;
+    if (this.metered && !this.orphaned && truncate && size > this.length) {
+      this.flush();
+      this.retried(() => truncate.call(this.fs, this.where, size));
+    }
     this.dirty = true;
     this.ensure(size);
     this.whole = true;

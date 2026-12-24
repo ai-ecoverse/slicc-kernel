@@ -47,7 +47,7 @@
      src/kernel/vfs-file.ts VfsNode.reopened f8ecc573
      src/kernel/vfs-file.ts VfsNode.prepare 6e54ec3f
      src/kernel/vfs-file.ts VfsNode.pread 6f3b9a46
-     src/kernel/vfs-file.ts VfsNode.pwrite b1918ae9
+     src/kernel/vfs-file.ts VfsNode.pwrite 325c9111
      src/kernel/vfs-file.ts VfsNode.markDirty 5a6958d0
      src/kernel/vfs-file.ts VfsNode.flush 0d852cdc
      src/kernel/vfs-file.ts VfsNodes.rewritten 1f3a2dba

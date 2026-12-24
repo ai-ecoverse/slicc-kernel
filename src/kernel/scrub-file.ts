@@ -161,6 +161,7 @@ export function scrubbed(inner: OpenFile, scrubber: Scrubber, idleMs = SCRUB_IDL
       identity: file.identity ?? file,
       clock: file.clock,
       clockOwner: file.clockOwner,
+      ...(file.fifoStat ? { fifoStat: file.fifoStat } : {}),
       ...(file.clipboard ? { clipboard: file.clipboard } : {}),
       ...(file.embedder ? { embedder: file.embedder } : {}),
       ...(file.device ? { device: file.device } : {}),

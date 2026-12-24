@@ -82,7 +82,7 @@ Every option is optional. The ones you are most likely to set:
 | --- | --- |
 | `cwd` | working directory, default `/`; created if missing, unless `cwdMissing: 'error'` |
 | `user` | the user to run as, by name or uid; default `root` |
-| `env` | extra environment, on top of the user's `HOME`, `USER`, `PATH`, `TZ` and `PWD` |
+| `env` | extra environment, on top of the user's `HOME`, `USER`, `SHELL` (from `/etc/passwd`), `PATH`, `TZ` and `PWD` |
 | `tag` | a label the kernel keeps with the process and everything it starts, so the embedder can tell which agent asked |
 | `stdin` | a string or bytes (`run` only); without it stdin is `/dev/null` |
 | `onStdout`, `onStderr` | called with output as it arrives (`run` only) |
@@ -257,6 +257,15 @@ It only takes effect while every kernel tab on the root was started with `holdFi
 | `hostfs` | a folder a host exports over a `MessagePort` the page serves, such as a linked slicc-cli's `--mount` folder |
 | package drivers | a package can declare its own file system type, run in a worker of its own |
 
+With `createKernel({ hostfs, hostfsOrigins: true })` the `hostfs` hook is also told who mounts a folder, as `origin`: a program, a client, the page or `/etc/fstab`. It can answer `{ refused: true }`, and then the folder isn't mounted and the kernel stops trying; a line of `/etc/fstab` is tried again at the next boot. The kernel keeps each origin in its own database, so a page that restores its folders gives back what `kernel.mounts()` listed:
+
+```js
+const { token, type, source, target, options } = saved;
+await kernel.mount({ type, source, target, options }, { token });
+```
+
+The kernel mounts it only if all of them are as listed. An unmount ends the token, and so does mounting the folder anew with `{ origin: 'page' }`. A hook that fails, for example because the host is offline, doesn't: the folder is mounted without its files, and the kernel keeps trying. A folder the person picks now is mounted with `{ origin: 'page' }`. One remembered from before there were tokens is tried with `{ origin: 'unknown' }`: that only asks the hook and mounts nothing, a refusal is remembered, and after a yes the page mounts it with `{ origin: 'page' }`. Only the page sees tokens and origins, not clients or programs.
+
 With the option `noother`, everything on a mount is closed to the kernel's users who are neither its owner nor in its group, whatever modes the host gives its files. It hides the permission bits for others and leaves them alone on the host: a `chmod` there sets the bits for the owner and the group only. So neither `chmod 600` nor `mkdir -m 700` on such a mount makes anything private on the computer. `kernel.supports('mount-noother')` says whether a kernel has the option; an older one ignores it.
 
 At boot the kernel mounts what `/etc/fstab` lists, in the usual format:
@@ -281,6 +290,34 @@ Every process has Linux credentials, and with `users: 'enforce'` (the default) f
 await kernel.users.add({ name: 'cone', groups: ['sudo'] });
 await kernel.run(['bash', '-lc', 'id; touch ~/x'], { user: 'cone' });
 ```
+
+`kernel.users.remove(name, { keepHome }?)` ends the user:
+
+- Every program of the user stops, in every kernel tab on the root, before the promise resolves. That includes what it started with `sudo`. Unwritten output of a killed program can be lost, as with `kill -9`.
+- Its crontab is deleted.
+- Its uid is never given to a later user. The kernel lists removed uids in `/etc/removed-uids`, so keep that file. No program can start as, or switch to, a removed uid.
+
+Its home goes too, unless you pass `keepHome`. If the programs don't stop within 15 seconds, or a tab on the root runs a kernel too old to stop them, `remove` fails with `EBUSY` and the user stays, though its programs may have been stopped. A program the page started with `sudoRun` for the user, running as another user, isn't stopped. A uid removed by an older kernel isn't in the list, so a later user can still get it. A kernel that does all this answers `true` to `kernel.supports('users-remove')`. An older one doesn't, and only removes the account and the home.
+
+`kernel.users.setQuota(name, bytes)` gives a user a byte ceiling, and `null` takes it away. `kernel.users.quota(name)` answers `{ limit, used }`, or `undefined` without one:
+
+```js
+if (kernel.supports('user-quota')) await kernel.users.setQuota('cone', 500 * 1024 * 1024);
+```
+
+- A write that would take the user's files past the ceiling fails with `EDQUOT` and changes nothing in the file, from any program and in every kernel tab on the root. `ENOSPC` still means the disk is full. Deleting or shortening a file gives the space back, and a user already over a new ceiling can still do that, and overwrite in place.
+- It counts the contents of the files the user owns in the kernel's root, whoever writes them, so `chown` to the user can fail with `EDQUOT` too. What the user makes as root with `sudo` belongs to root and doesn't count. Names, directories and links don't count, and neither does anything on a mount, such as a folder on the computer.
+- `tmpfs` and `/dev/shm` don't count either, so a user with a ceiling can still fill them, and they take the page's memory.
+- Only the page can set it. It is kept outside the file system, so no program can change it, root included. It stays for later boots, until `users.remove` ends the user.
+- Users without a ceiling aren't counted, and their writes take no extra lock. For a user with one, each write that makes a file longer costs a transaction in the metadata store.
+
+When root gives the user a file (`chown`) that another program is still writing to, a write already running at that moment can pass the ceiling by at most that write's own size. After that, no write that needs more space succeeds until the user is below the ceiling again. A program that had a file open before the ceiling was set can hear of `EDQUOT` from `fsync` or `close` instead of `write`.
+
+`setQuota` counts the user's files first. It fails with `EBUSY` and changes nothing while a tab on the root runs a kernel that doesn't enforce ceilings: an older one, or one with `users: 'off'`. If such a tab opens later, its own writes aren't refused. They still count, so the user's next write in a newer tab is. Files that a page writes into OPFS itself count from the next boot, or once it calls `postFsNotice`.
+
+When a tab goes away in the middle of moving a directory with files of the user's, counting them waits until another tab has finished the move. A write that needs a new count waits too, and so do `setQuota` and `quota()`. If the move isn't finished within about 15 seconds, they fail with `EBUSY` and change nothing. Deleting files, and writes that don't need a new count, go on meanwhile.
+
+`kernel.supports('user-quota')` is true only when the kernel enforces ceilings, so not with `users: 'off'`, and an older kernel answers `false` or has no `supports`.
 
 A new user gets the next free uid from 1000 up, a private group and a home under `/home`. Its pnpm settings, `~/.config/pnpm/config.yaml`, skip releases less than a day old, except those of `@ai-ecoverse` packages. A config file that already exists is left as it is. A process that isn't root sees only its own user's processes in `ps` and `/proc`. `'report'` checks without refusing (every failure goes to `onDenial`), and `'off'` has no owners at all.
 

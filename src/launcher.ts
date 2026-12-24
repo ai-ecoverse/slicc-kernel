@@ -201,6 +201,7 @@ import { childGroup } from './kernel/spawn-setup.ts';
 import { inSys, SysTree } from './kernel/sysfs.ts';
 import { type TraceDraft, TraceHub } from './kernel/trace.ts';
 import { KernelTty } from './kernel/tty.ts';
+import { sharedUsers, type UserProgram, UserPrograms } from './kernel/user-programs.ts';
 import { keepingOpen, type VfsFileFs, type VfsNode, VfsNodes, vfsFile } from './kernel/vfs-file.ts';
 import { defaultCeiling, WasmMemories } from './kernel/wasm-memories.ts';
 import { visibleTo, type WatchSource } from './kernel/watch-ops.ts';
@@ -222,12 +223,24 @@ import {
 import {
   grantConnect,
   type HostfsGrantHook,
+  HostfsRefused,
   type HostfsTiming,
   openHostfs,
 } from './mount/hostfs.ts';
+import {
+  type HostfsMountOrigin,
+  type HostfsOrigins,
+  type HostfsUse,
+  hostfsOrigins,
+  type PageMountEntry,
+  useOf,
+  withUse,
+} from './mount/hostfs-origins.ts';
+import type { HostfsOrigin, HostfsRecords } from './mount/hostfs-records.ts';
 import { openInProcess } from './mount/in-process.ts';
 import { type MediaStore, memoryMedia } from './mount/media.ts';
 import {
+  type AttachMount,
   HeldPaths,
   HeldSet,
   heldUnder,
@@ -293,6 +306,7 @@ import {
   pnpmHomeOf,
   SYSTEM_PNPM_HOME,
   UserDb,
+  type UserDbHooks,
   userEnv,
 } from './users.ts';
 import type { Withheld } from './withheld.ts';
@@ -311,6 +325,7 @@ export interface LauncherOptions {
   media?: MediaStore;
   onMountPending?: (pending: PendingMedium) => void;
   hostfs?: HostfsGrantHook;
+  hostfsRecords?: HostfsRecords;
   hostfsTiming?: HostfsTiming;
   processMounts?: ProcessMountPolicy;
   fstabRetries?: readonly number[];
@@ -771,6 +786,11 @@ function processAttributes(req: StartRequest) {
     ...(req.cpuSpent !== undefined && { cpuSpent: req.cpuSpent }),
     ...(req.dumpable === false && { dumpable: false }),
   };
+}
+
+function programUids(req: StartRequest, { ruid, euid, suid }: Readonly<Cred>): number[] {
+  const session = (req.session ?? req.parent?.session)?.uid;
+  return [...new Set([ruid, euid, suid, ...(session === undefined ? [] : [session])])];
 }
 
 function linksOf(req: StartRequest): { links?: number } {
@@ -1263,6 +1283,7 @@ export class Launcher {
   private readonly imageReleases = new Map<number, () => void>();
   private readonly granted = new Map<number, number>();
   readonly users: UserDb;
+  private readonly userPrograms: UserPrograms;
   private readonly sudoer: Sudo;
   private readonly jobs = new JobTable();
   private readonly locks: KernelLocks;
@@ -1317,6 +1338,7 @@ export class Launcher {
   private readonly onMountPending: ((pending: PendingMedium) => void) | undefined;
   private readonly removable = new Map<string, Removable>();
   private readonly hostfs: Pick<LauncherOptions, 'hostfs' | 'hostfsTiming' | 'ports'>;
+  private readonly origins: HostfsOrigins | undefined;
 
   get ports(): MakePortPair {
     return this.hostfs.ports ?? messageChannel;
@@ -1438,7 +1460,7 @@ export class Launcher {
     ({ moduleUrl: this.moduleUrl, createDriverWorker: this.createDriverWorker } = options);
     this.media = options.media ?? memoryMedia();
     this.onMountPending = options.onMountPending;
-    this.hostfs = options;
+    [this.hostfs, this.origins] = [options, hostfsOrigins(options)];
     this.fstabRetries = options.fstabRetries ?? FSTAB_RETRIES;
     this.processMounts = options.processMounts ?? true;
     this.pnpmHome = options.env?.PNPM_HOME ?? SYSTEM_PNPM_HOME;
@@ -1537,7 +1559,8 @@ export class Launcher {
         options.onDenial?.(event)
       );
     }
-    this.users = new UserDb(this.fs, this.owners);
+    this.userPrograms = this.programsByUser(options.fs.rootName ?? options.cron?.lock);
+    this.users = this.userDb();
     const { sudoClock } = options;
     this.sudoer = new Sudo({
       fs: this.fs,
@@ -1554,6 +1577,35 @@ export class Launcher {
     });
     this.cron = this.cronService(options.cron);
     this.watchCatalogs();
+  }
+
+  private programsByUser(root: string | undefined): UserPrograms {
+    return new UserPrograms(sharedUsers(root, this.locks), (uid) => this.users.wasRemoved(uid));
+  }
+
+  private userDb(): UserDb {
+    return new UserDb(this.fs, this.owners, {
+      exclusive: (run) => this.userPrograms.exclusive(run),
+      leaving: ({ name, uid }, remove) =>
+        this.userPrograms.finish(uid, name, async () => {
+          await this.cronTables().drop(name);
+          await remove();
+          if (this.owners) await this.rootFs.setUserQuota?.(uid, undefined).catch(() => undefined);
+        }),
+      ...this.quotaHooks(),
+    });
+  }
+
+  private quotaHooks(): Pick<UserDbHooks, 'quota'> {
+    const fs = this.rootFs;
+    const { setUserQuota, userQuota } = fs;
+    if (!this.owners || !setUserQuota || !userQuota) return {};
+    return {
+      quota: {
+        set: (uid, limit) => setUserQuota.call(fs, uid, limit),
+        usage: (uid) => userQuota.call(fs, uid),
+      },
+    };
   }
 
   private watchCatalogs() {
@@ -3765,11 +3817,25 @@ export class Launcher {
     this.processRoots.delete(pid);
   }
 
-  private start(given: StartRequest): WasmProcessHandle {
-    return this.startImage({ ...given, ...tagsAtStart(given) });
+  private async start(given: StartRequest): Promise<WasmProcessHandle> {
+    const req = { ...given, ...tagsAtStart(given) };
+    const program: UserProgram = { uids: new Set() };
+    try {
+      const waiting = this.userPrograms.enter(program, programUids(req, req.cred));
+      if (waiting !== undefined) await waiting;
+      this.userPrograms.check(program);
+      const handle = this.startImage(req, program);
+      program.end = () => handle.signal(SIG.KILL);
+      void handle.exited.finally(() => this.userPrograms.keep(program));
+      return handle;
+    } catch (err) {
+      this.userPrograms.keep(program);
+      await req.fds.closeAll();
+      throw err;
+    }
   }
 
-  private startImage(req: StartRequest): WasmProcessHandle {
+  private startImage(req: StartRequest, user: UserProgram): WasmProcessHandle {
     this.mayStart(req);
     this.sampling();
     const pid = req.pid ?? this.reservePid();
@@ -3797,6 +3863,8 @@ export class Launcher {
       },
       settling: () => this.settling.isSettling(pid),
       durable: this.durable,
+      entering: (cred) => this.userPrograms.enter(user, programUids(req, cred)),
+      entered: (cred) => this.userPrograms.keep(user, programUids(req, cred)),
       ...(req.ignored ? { ignored: req.ignored } : {}),
       ...(anyBlocked(req.blocked) ? { blocked: req.blocked } : {}),
       ...processAttributes(req),
@@ -4189,17 +4257,22 @@ export class Launcher {
     return threads ? { threads } : {};
   }
 
+  private cronTables(): Crontabs {
+    this.crontabs ??= new Crontabs({
+      fs: this.fs,
+      owners: this.owners,
+      lookup: (user) => this.users.lookup(user),
+      serial: (work) => this.users.serial(work),
+    });
+    return this.crontabs;
+  }
+
   private crontab(
     pid: number,
     call: CrontabCall,
     withheld: Withheld | undefined
   ): Promise<CrontabResult> {
-    this.crontabs ??= new Crontabs({
-      fs: this.fs,
-      owners: this.owners,
-      lookup: (user) => this.users.lookup(user),
-    });
-    return this.crontabs.request(this.credOf(pid), call, {
+    return this.cronTables().request(this.credOf(pid), call, {
       tags: this.tagsOf(pid),
       base: this.tagBases.get(pid),
       withheld: withheld !== undefined,
@@ -4901,7 +4974,15 @@ export class Launcher {
       const { hostfs, hostfsTiming } = this.hostfs;
       if (!hostfs)
         throw fsError('ENODEV', 'this kernel has no hostfs hook (createKernel({ hostfs }))');
-      return openHostfs(spec, grantConnect(hostfs, hostfsTiming), hostfsTiming, this.ports);
+      const { origins } = this;
+      if (!origins)
+        return openHostfs(spec, grantConnect(hostfs, hostfsTiming), hostfsTiming, this.ports);
+      const use = useOf(spec);
+      const connect = grantConnect(origins.asking(use), hostfsTiming);
+      return openHostfs(spec, connect, hostfsTiming, this.ports, () => {
+        use.refused = true;
+        void this.refusedLater(spec, use);
+      });
     }
     if (type === 'tmpfs') {
       const { port1, port2 } = this.ports();
@@ -5064,8 +5145,81 @@ export class Launcher {
     return this.fileWatches.watch(paths, notify);
   }
 
-  async mount(spec: MountSpec): Promise<MountEntry> {
-    return this.attachMount({ ...spec, target: await this.physicalMount(spec.target) });
+  async mount(spec: MountSpec, how?: HostfsMountOrigin): Promise<PageMountEntry> {
+    const at = { ...spec, target: await this.physicalMount(spec.target) };
+    const { origins } = this;
+    if (origins && spec.type === 'hostfs') {
+      const target = normalizePath(at.target);
+      if (this.mounts.mounted(target)) throw fsError('EBUSY', `${target} is already mounted`);
+      const begin = await origins.fromPage(at, spec.target, how);
+      return origins.shown(await this.attachHostfs(origins, at, begin));
+    }
+    if (how !== undefined)
+      throw fsError('EINVAL', 'only a hostfs mount of a page with hostfsOrigins has an origin');
+    return this.attachMount(at);
+  }
+
+  pageMounts(): PageMountEntry[] {
+    return this.mounts.listed().map((entry) => this.origins?.shown(entry) ?? entry);
+  }
+
+  private async mountLine(spec: MountSpec): Promise<MountEntry> {
+    const at = { ...spec, target: await this.physicalMount(spec.target) };
+    const { origins } = this;
+    if (!origins || spec.type !== 'hostfs') return this.attachMount(at);
+    return this.attachHostfs(origins, at, async () => origins.fromFstab());
+  }
+
+  private async attachFor(
+    spec: MountSpec,
+    originOf: () => Promise<HostfsOrigin>,
+    known: () => void = () => undefined
+  ): Promise<MountEntry> {
+    const { origins } = this;
+    if (!origins || spec.type !== 'hostfs') return this.attachMount(spec);
+    const begin = async () => origins.record(spec, await originOf());
+    return this.attachHostfs(origins, spec, begin, known);
+  }
+
+  private attachHostfs(
+    origins: HostfsOrigins,
+    spec: MountSpec,
+    begin: () => Promise<HostfsUse>,
+    known: () => void = () => undefined
+  ): Promise<MountEntry> {
+    return this.mounts.exclusive(spec.target, async (attach) => {
+      const use = await begin();
+      let entry: MountEntry;
+      try {
+        known();
+        entry = await this.attachMount(withUse(spec, use), attach);
+      } catch (err) {
+        await origins.failed(use, spec, err);
+        throw err;
+      }
+      origins.attach(entry.target, use);
+      if (use.refused) {
+        await this.refusedLater(spec, use);
+        throw new HostfsRefused(spec.source);
+      }
+      return entry;
+    });
+  }
+
+  private async refusedLater(spec: MountSpec, use: HostfsUse): Promise<void> {
+    const { origins } = this;
+    const target = normalizePath(spec.target);
+    if (origins?.at(target) !== use) return;
+    this.unmountAt(target, true);
+    await origins.refused(use, spec).catch((err: unknown) => console.warn(String(err)));
+  }
+
+  private async processOrigin(pid: number): Promise<HostfsOrigin> {
+    const tags = [...(this.tagsOf(pid) ?? [])];
+    const caller = await this.liveStamp(pid);
+    if (!caller) throw new KernelError('ESRCH');
+    const { tag: _, tags: __, ...who } = caller;
+    return { kind: 'process', ...who, tags };
   }
 
   private async physicalMount(target: string, follow = true): Promise<string> {
@@ -5077,11 +5231,14 @@ export class Launcher {
     return at;
   }
 
-  private async attachMount(spec: MountSpec): Promise<MountEntry> {
+  private async attachMount(
+    spec: MountSpec,
+    attach: AttachMount = (at, fs) => this.mounts.mount(at, fs)
+  ): Promise<MountEntry> {
     if (this.cdp.leaseOnly)
       throw fsError('EACCES', 'a lease-only kernel cannot mount host services');
     const fsa = spec.type === 'fsa' && !spec.source.startsWith('fsa:');
-    const entry = await this.mounts.mount(
+    const entry = await attach(
       fsa ? { ...spec, source: `fsa:${crypto.randomUUID()}` } : spec,
       this.fs
     );
@@ -5227,11 +5384,18 @@ export class Launcher {
   }
 
   async umount(target: string, detach = false): Promise<void> {
-    this.unmountAt(await realDir(this.fs, target), detach);
+    await this.unmountFor(await realDir(this.fs, target), detach);
+  }
+
+  private async unmountFor(at: string, detach = false): Promise<void> {
+    const use = this.origins?.at(normalizePath(at));
+    this.unmountAt(at, detach);
+    await this.origins?.forget(use);
   }
 
   private unmountAt(at: string, detach = false): void {
     this.mounts.umount(at, detach);
+    this.origins?.detach(normalizePath(at));
     this.pnpmStale();
     if (!detach) return;
     for (const nodes of this.openFiles) nodes.revoke(at);
@@ -5247,6 +5411,7 @@ export class Launcher {
 
   unmountAll(): void {
     this.cron.stop();
+    this.userPrograms.close();
     this.booting.abort();
     const targets = this.mounts.list().map((m) => m.target);
     for (const target of targets.sort((a, b) => b.length - a.length)) this.unmountAt(target, true);
@@ -5282,20 +5447,24 @@ export class Launcher {
       spec.target,
       async () => (await this.fs.stat(spec.target)).uid
     );
-    const entry = await this.attachMount(this.mountedBy(spec, this.credOf(pid)));
-    if (signal.aborted) this.unmountAt(entry.target, true);
+    const entry = await this.attachFor(
+      this.mountedBy(spec, this.credOf(pid)),
+      () => this.processOrigin(pid),
+      () => void this.credOf(pid)
+    );
+    if (signal.aborted) await this.unmountFor(entry.target, true);
   }
 
-  async mountAs(cred: Cred, spec: MountSpec): Promise<MountEntry> {
+  async mountAs(cred: Cred, spec: MountSpec, origin: HostfsOrigin): Promise<MountEntry> {
     const target = await this.physicalMount(spec.target);
     await this.mountsOwn(cred, target, async () => (await this.fs.stat(target)).uid);
-    return this.attachMount(this.mountedBy({ ...spec, target }, cred));
+    return this.attachFor(this.mountedBy({ ...spec, target }, cred), async () => origin);
   }
 
   async umountAs(cred: Cred, target: string): Promise<void> {
     const at = await this.physicalMount(target);
     await this.mountsOwn(cred, at, async () => Number(this.mounts.mounted(at)?.options.uid));
-    this.unmountAt(at);
+    await this.unmountFor(at);
   }
 
   private async mountsOwn(cred: Cred, target: string, owner: () => Promise<unknown>) {
@@ -5322,7 +5491,7 @@ export class Launcher {
       if (this.mounts.mounted(call.target) === mounted) break;
     }
     await this.mountsOwn(this.credOf(pid), call.target, async () => Number(mounted?.options.uid));
-    this.unmountAt(call.target, call.detach);
+    await this.unmountFor(call.target, call.detach);
   }
 
   async prepare(): Promise<void> {
@@ -5348,7 +5517,7 @@ export class Launcher {
     return mountFstab(
       lines,
       (spec) =>
-        this.mount(spec).catch((err: unknown) => {
+        this.mountLine(spec).catch((err: unknown) => {
           this.mounts.note(spec, 'pending', (err as Error)?.message ?? String(err));
           throw err;
         }),

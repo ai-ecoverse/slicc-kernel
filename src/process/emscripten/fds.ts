@@ -288,6 +288,20 @@ function storeBits(ctx: EmContext, set: number, n: number, ready: number[]): voi
   }
 }
 
+function pollNow(ctx: EmContext, ptr: number, n: number): number {
+  let count = 0;
+  const v = () => ctx.mem.view();
+  for (let i = 0; i < n; i++) {
+    const at = ptr + 8 * i;
+    const fd = v().getInt32(at, true);
+    const events = v().getInt16(at + 4, true);
+    const flags = pollMask(ctx, fd) & (events | POLLERR | POLLHUP | POLLNVAL);
+    if (flags) count++;
+    v().setInt16(at + 6, flags, true);
+  }
+  return count;
+}
+
 function blockingPoll(ctx: EmContext, ptr: number, n: number, timeoutMs: number): number {
   const IN = POLLIN | POLLRDNORM;
   const OUT = POLLOUT | POLLWRNORM;
@@ -337,6 +351,10 @@ function pipe(ctx: EmContext, ptr: number, flags: number): number {
 
 export function fdImports(ctx: EmContext): WebAssembly.ModuleImports {
   const { fds } = ctx.host;
+  const look = negated((ptr: number, n: number) => pollNow(ctx, ptr, n));
+  const wait = negated((ptr: number, n: number, timeoutMs: number) =>
+    blockingPoll(ctx, ptr, n, timeoutMs)
+  );
   return {
     __syscall_dup: negated((fd: number) => fds.dup(fd, 0, false)),
     __syscall_dup3: negated((fd: number, newfd: number, flags: number) => {
@@ -366,27 +384,15 @@ export function fdImports(ctx: EmContext): WebAssembly.ModuleImports {
       const r = flock(fd, op);
       return r === 0 ? 0 : -emscriptenErrno(r);
     }),
-    _poll_js: negated((ptr: number, nfds: number) => {
-      let count = 0;
-      const v = () => ctx.mem.view();
-      for (let i = 0; i < nfds; i++) {
-        const at = ptr + 8 * i;
-        const fd = v().getInt32(at, true);
-        const events = v().getInt16(at + 4, true);
-        const flags = pollMask(ctx, fd) & (events | POLLERR | POLLHUP | POLLNVAL);
-        if (flags) count++;
-        v().setInt16(at + 6, flags, true);
-      }
-      return count;
-    }),
+    _poll_js: look,
+    __syscall_poll_nonblocking: look,
+    __syscall_poll: wait,
     slicc_select_js: negated((n: number, rfds: number, wfds: number, timeoutMs: number) => {
       const r = select(ctx, bitsOf(ctx, rfds, n), bitsOf(ctx, wfds, n), timeoutMs);
       storeBits(ctx, rfds, n, r.read);
       storeBits(ctx, wfds, n, r.write);
       return r.read.length + r.write.length;
     }),
-    slicc_poll_js: negated((ptr: number, n: number, timeoutMs: number) =>
-      blockingPoll(ctx, ptr, n, timeoutMs)
-    ),
+    slicc_poll_js: wait,
   };
 }

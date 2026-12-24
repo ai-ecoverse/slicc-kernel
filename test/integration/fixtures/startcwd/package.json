@@ -1,0 +1,13 @@
+{
+  "name": "startcwd",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "startcwd": {
+        "glue": "bin/startcwd",
+        "wasm": "bin/startcwd.wasm"
+      }
+    }
+  }
+}

@@ -1,4 +1,10 @@
-import { capabilitiesOf, declaredSupports, type Supports, supported } from './capabilities.ts';
+import {
+  capabilitiesOf,
+  declaredSupports,
+  needsUserQuota,
+  type Supports,
+  supported,
+} from './capabilities.ts';
 import { type CdpLeaseOptions, checkedLease, leaseHook } from './cdp/lease.ts';
 import { checkCli, type LeaseCliInput } from './cdp/lease-cli.ts';
 import { type CdpOpen, serveCdpPort } from './cdp/port.ts';
@@ -22,6 +28,7 @@ import type { Denial, DenialHook } from './fs/dac.ts';
 import { integrityOptions } from './fs/integrity.ts';
 import { type Portable, portable } from './fs/portable.ts';
 import { type Protection, protectInit } from './fs/protect.ts';
+import type { QuotaUsage } from './fs/quota.ts';
 import { DEFAULT_USERS, type UsersMode } from './fs/types.ts';
 import { integrityAnswerer } from './integrity-relay.ts';
 import type { ClipboardHook } from './kernel/clipboard.ts';
@@ -41,8 +48,9 @@ import {
 import { quiet, signalField } from './kernel/signals.ts';
 import type { PendingMedium } from './launcher.ts';
 import type { MediumHandle } from './mount/fsa.ts';
-import type { HostfsGrantHook } from './mount/hostfs.ts';
-import type { MountEntry, MountSpec } from './mount/mount-fs.ts';
+import type { HostfsGrantHook, HostfsGrantOptions } from './mount/hostfs.ts';
+import type { HostfsMountOrigin, PageMountEntry } from './mount/hostfs-origins.ts';
+import type { MountSpec } from './mount/mount-fs.ts';
 import type { ProcessMountPolicy, ProcessMountRequest } from './mount/syscall.ts';
 import { readScripts } from './pin.ts';
 import { sealedAnswerer } from './sealed-relay.ts';
@@ -105,6 +113,7 @@ export type {
 } from './facade/types.ts';
 export type { Attestation, AttestedDir, AttestOptions, AttestTombstone } from './fs/attest.ts';
 export type { Denial, DenialHook } from './fs/dac.ts';
+export type { QuotaUsage } from './fs/quota.ts';
 export type { ClipboardHook, ClipboardStamp } from './kernel/clipboard.ts';
 export type {
   DeviceHook,
@@ -155,10 +164,14 @@ export type { ConnectorStamp } from './kernel/socket.ts';
 export type {
   HostfsEvent,
   HostfsGrantHook,
+  HostfsGrantOptions,
   HostfsPortGrant,
+  HostfsRefusal,
   HostfsTransport,
 } from './mount/hostfs.ts';
 export { serveHostfsPort } from './mount/hostfs.ts';
+export type { HostfsMountOrigin, PageMountEntry } from './mount/hostfs-origins.ts';
+export type { HostfsOrigin } from './mount/hostfs-records.ts';
 export type { MountEntry, MountSpec } from './mount/mount-fs.ts';
 export type { ProcessMountPolicy, ProcessMountRequest } from './mount/syscall.ts';
 export type { JsChild, JsExited, JsSpawnOptions, JsStdio } from './process/js/js-children.ts';
@@ -264,6 +277,7 @@ export interface KernelOptions {
   requestDirectory?: () => Promise<FileSystemDirectoryHandle>;
   onMountPending?: (pending: MountPending) => void;
   hostfs?: HostfsGrantHook;
+  hostfsOrigins?: boolean;
   processMounts?: ProcessMountPolicy;
   cdp?: CdpHook;
   cdpLease?: CdpLeaseOptions;
@@ -284,10 +298,9 @@ export interface KernelOptions {
   workerPolicy?: WorkerPolicies;
 }
 
-interface HostfsRequest {
+interface HostfsRequest extends HostfsGrantOptions {
   id: number;
   source: string;
-  readonly: boolean;
 }
 
 export interface MountPending {
@@ -350,6 +363,8 @@ export interface KernelUsers {
   readonly mode: UsersMode;
   add(user: AddUser): Promise<Account>;
   remove(name: string, options?: RemoveUser): Promise<boolean>;
+  setQuota(name: string, bytes: number | null): Promise<void>;
+  quota(name: string): Promise<QuotaUsage | undefined>;
   list(): Promise<Account[]>;
 }
 
@@ -379,9 +394,9 @@ export interface Kernel {
   updateTransportTraits(): Promise<boolean>;
   dial(options: DialOptions): Promise<DialledSocket>;
   loopbackFetch(input: RequestInfo | URL, options: LoopbackFetchOptions): Promise<Response>;
-  mount(spec: MountSpec): Promise<MountEntry>;
+  mount(spec: MountSpec, how?: HostfsMountOrigin): Promise<PageMountEntry>;
   umount(target: string): Promise<void>;
-  mounts(): Promise<MountEntry[]>;
+  mounts(): Promise<PageMountEntry[]>;
   insert(target: string, handle: FileSystemDirectoryHandle): Promise<void>;
   attest(path: string): Promise<Attestation>;
   attest(path: string, options: { absent: 'allow' }): Promise<Attestation | AttestTombstone>;
@@ -498,6 +513,11 @@ const loopSignalsOf = (on: boolean | undefined): { loopSignals?: true } =>
 const holdFilesOf = (on: boolean | undefined): { holdFiles?: true } =>
   on === true ? { holdFiles: true } : {};
 
+function hostfsInit(options: KernelOptions): Pick<InitRequest, 'hostfs' | 'hostfsOrigins'> {
+  if (!options.hostfs) return {};
+  return { hostfs: true, ...(options.hostfsOrigins === true ? { hostfsOrigins: true } : {}) };
+}
+
 async function initCall(
   options: KernelOptions,
   transport: NetworkTransport | undefined
@@ -516,7 +536,7 @@ async function initCall(
     ...(transport ? { transport: transport.traits } : {}),
     ...uplinkInit(options.network?.uplink),
     ...(options.network?.doh !== undefined ? { doh: options.network.doh } : {}),
-    ...(options.hostfs ? { hostfs: true } : {}),
+    ...hostfsInit(options),
     ...(options.cdp ? { cdp: true } : {}),
     ...facadesInit(options.facades),
     ...(options.hostname !== undefined ? { hostname: options.hostname } : {}),
@@ -631,13 +651,15 @@ function kernelGroups(call: (req: KernelCall) => Promise<unknown>): KernelGroups
 
 function accounts(
   call: (req: KernelCall) => Promise<unknown>,
+  supports: Supports,
   mode: UsersMode | undefined
 ): { users: KernelUsers; groups: KernelGroups } {
-  return { users: kernelUsers(call, mode), groups: kernelGroups(call) };
+  return { users: kernelUsers(call, supports, mode), groups: kernelGroups(call) };
 }
 
 function kernelUsers(
   call: (req: KernelCall) => Promise<unknown>,
+  supports: Supports,
   mode: UsersMode = DEFAULT_USERS
 ): KernelUsers {
   return {
@@ -645,6 +667,14 @@ function kernelUsers(
     add: async (user) => (await call({ op: 'users-add', user })) as Account,
     remove: async (name, options) =>
       (await call({ op: 'users-remove', name, ...(options ? { options } : {}) })) as boolean,
+    setQuota: async (name, bytes) => {
+      needsUserQuota(supports);
+      await call({ op: 'users-set-quota', name, bytes });
+    },
+    quota: async (name) => {
+      needsUserQuota(supports);
+      return (await call({ op: 'users-quota', name })) as QuotaUsage | undefined;
+    },
     list: async () => (await call({ op: 'users-list' })) as Account[],
   };
 }
@@ -1026,6 +1056,21 @@ function installer(call: (req: KernelCall) => Promise<unknown>) {
   };
 }
 
+function mountCalls(
+  call: (request: KernelCall) => Promise<unknown>
+): Pick<Kernel, 'mount' | 'umount' | 'mounts'> {
+  return {
+    mount: async (spec, how) =>
+      (await call({
+        op: 'mount',
+        spec,
+        ...(how !== undefined ? { how } : {}),
+      })) as PageMountEntry,
+    umount: async (target) => void (await call({ op: 'umount', target })),
+    mounts: async () => (await call({ op: 'mounts' })) as PageMountEntry[],
+  };
+}
+
 export async function createKernel(options: KernelOptions = {}): Promise<Kernel> {
   const lease = checkOptions(options);
   const offered = offers(() => failure === undefined, options.workerPolicy);
@@ -1069,11 +1114,12 @@ export async function createKernel(options: KernelOptions = {}): Promise<Kernel>
     if (!options.requestDirectory) throw new Error('this page cannot ask for a folder');
     return options.requestDirectory();
   }
-  async function grantHostfs({ id, source, readonly }: HostfsRequest): Promise<void> {
+  async function grantHostfs({ id, source, ...asked }: HostfsRequest): Promise<void> {
     try {
       if (!options.hostfs) throw new Error('this page gives no host folders');
-      const grant = await options.hostfs(source, { readonly });
-      worker.postMessage({ hostfsGrant: { id, grant } }, 'port' in grant ? [grant.port] : []);
+      const grant = await options.hostfs(source, asked);
+      const ports = grant && 'port' in grant ? [grant.port] : [];
+      worker.postMessage({ hostfsGrant: { id, grant } }, ports);
     } catch (err) {
       worker.postMessage({ hostfsGrant: { id, error: (err as Error).message ?? String(err) } });
     }
@@ -1182,7 +1228,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Kernel>
     sudoRun: (replay, sudoOptions = {}) => sudoRunOn(request, replay, sudoOptions),
     sudoAudit: async () => (await call({ op: 'sudo-audit' })) as string[],
     ...clientApi(call, bound),
-    ...accounts(call, options.users === undefined ? DEFAULT_USERS : options.users),
+    ...accounts(call, bound.supports, options.users === undefined ? DEFAULT_USERS : options.users),
     setRoutes: async (routes) => void (await call({ op: 'routes', routes })),
     chmod: async (path, mode) => void (await call({ op: 'chmod', path, mode })),
     integrity: {
@@ -1192,9 +1238,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Kernel>
     updateTransportTraits: traitsUpdater(transport, call),
     dial: dials.dial,
     loopbackFetch: (input, fetchOptions) => loopbackFetch(dials.dial, input, fetchOptions),
-    mount: async (spec) => (await call({ op: 'mount', spec })) as MountEntry,
-    umount: async (target) => void (await call({ op: 'umount', target })),
-    mounts: async () => (await call({ op: 'mounts' })) as MountEntry[],
+    ...mountCalls(call),
     insert: async (target, handle) => void (await call(await insertCall(target, handle))),
     ...pageOnly(call),
     watch: files.watch,

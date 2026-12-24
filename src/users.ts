@@ -1,9 +1,11 @@
+import { type QuotaUsage, quotaLimit } from './fs/quota.ts';
 import type { KernelFs } from './fs/types.ts';
 import { fsError, normalizePath } from './fs/types.ts';
 import { type Cred, userCred } from './kernel/cred.ts';
 
 export const PASSWD = '/etc/passwd';
 export const GROUP = '/etc/group';
+export const REMOVED_UIDS = '/etc/removed-uids';
 
 export const DEFAULT_PASSWD =
   'root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n';
@@ -71,6 +73,8 @@ interface GroupRow {
 
 type Rows<T> = Array<T | string>;
 
+export const isAccountUid = (uid: number) => uid >= FIRST_UID && uid <= LAST_UID;
+
 const isId = (text: string | undefined) => text !== undefined && /^\d+$/.test(text);
 
 function lines(text: string): string[] {
@@ -112,8 +116,8 @@ function homeOf(home: unknown): string {
   return normalizePath(home);
 }
 
-function freeId(users: PasswdRow[], groups: GroupRow[]): number {
-  const taken = new Set([...users.map((r) => r.uid), ...groups.map((r) => r.gid)]);
+function freeId(users: PasswdRow[], groups: GroupRow[], removed: readonly number[]): number {
+  const taken = new Set([...users.map((r) => r.uid), ...groups.map((r) => r.gid), ...removed]);
   let uid = FIRST_UID;
   while (taken.has(uid)) uid++;
   if (uid > LAST_UID) throw fsError('ENOSPC', 'no free user id');
@@ -134,6 +138,7 @@ export function userEnv(account: Account, system?: string): Record<string, strin
     HOME: account.home,
     USER: account.name,
     LOGNAME: account.name,
+    SHELL: account.shell || '/bin/sh',
     PNPM_HOME: pnpm,
     NPM_CONFIG_PREFIX: account.uid === 0 ? '/usr/local' : `${account.home}/.local`,
     PATH: `${pnpm}/bin:/usr/local/bin:/usr/bin:/bin`,
@@ -173,16 +178,29 @@ function homeGroupOf(groups: GroupRow[], name: string | undefined): GroupRow | u
   return found;
 }
 
+export interface UserDbHooks {
+  exclusive<T>(run: () => Promise<T>): Promise<T>;
+  leaving(user: { name: string; uid: number }, remove: () => Promise<void>): Promise<void>;
+  quota?: {
+    set(uid: number, limit: number | undefined): Promise<void>;
+    usage(uid: number): Promise<QuotaUsage | undefined>;
+  };
+}
+
+const ALONE: UserDbHooks = { exclusive: (run) => run(), leaving: (_, remove) => remove() };
+
 export class UserDb {
   private readonly fs: KernelFs;
   private readonly owners: boolean;
+  private readonly hooks: UserDbHooks;
   private readonly umasks = new Map<string, number>();
   private writing: Promise<unknown> = Promise.resolve();
   private stable: readonly [string, string] | undefined;
   private commits = 0;
 
-  constructor(fs: KernelFs, owners = false) {
+  constructor(fs: KernelFs, owners = false, hooks: UserDbHooks = ALONE) {
     this.fs = fs;
+    this.hooks = hooks;
     this.owners = owners;
   }
 
@@ -282,10 +300,28 @@ export class UserDb {
     }
   }
 
-  private serial<T>(work: () => Promise<T>): Promise<T> {
-    const next = this.writing.then(work);
+  serial<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.writing.then(() => this.hooks.exclusive(work));
     this.writing = next.catch(() => undefined);
     return next;
+  }
+
+  private async removedUids(): Promise<number[]> {
+    return lines(await this.read(REMOVED_UIDS, ''))
+      .filter(isId)
+      .map(Number);
+  }
+
+  async wasRemoved(uid: number): Promise<boolean> {
+    if (!(await this.removedUids()).includes(uid)) return false;
+    return !parsed((await this.tables()).passwd).some((row) => row.uid === uid);
+  }
+
+  private async retire(uid: number): Promise<void> {
+    const removed = await this.removedUids();
+    if (removed.includes(uid)) return;
+    const owner = this.owners ? { uid: 0, gid: 0, mode: 0o644 } : undefined;
+    await this.fs.writeFile(REMOVED_UIDS, `${[...removed, uid].join('\n')}\n`, owner);
   }
 
   async ensure(): Promise<void> {
@@ -381,7 +417,7 @@ export class UserDb {
         if (more.some((g) => g.gid === found.gid)) {
           throw fsError('EINVAL', `a user is no member of its own group ${name}`);
         }
-        if (found.uid >= FIRST_UID && found.uid <= LAST_UID) {
+        if (isAccountUid(found.uid)) {
           await this.provision(found, this.umaskFor(options), shared);
           await this.stampHome(found, shared, homeMode);
         }
@@ -392,7 +428,7 @@ export class UserDb {
       const home = homeOf(options.home ?? `/home/${name}`);
       const extra = groupsOf(groups, [USERS_GROUP, ...(options.groups ?? [])]);
       if (groups.some((r) => r.name === name)) throw fsError('EEXIST', `group ${name} exists`);
-      const uid = freeId(users, groups);
+      const uid = freeId(users, groups, await this.removedUids());
       const row = { name, uid, gid: uid, gecos: name, home, shell: '/bin/bash' };
       joined(name, extra);
       group.push({ name, gid: uid, members: [] });
@@ -463,34 +499,61 @@ export class UserDb {
     });
   }
 
+  private async quotaOf(name: string) {
+    const { quota } = this.hooks;
+    if (!quota) throw fsError('ENOTSUP', 'this kernel keeps no user ceilings');
+    const row = parsed((await this.tables()).passwd).find((r) => r.name === name);
+    if (!row) throw fsError('ENOENT', `no user ${String(name)}`);
+    if (!isAccountUid(row.uid)) throw fsError('EPERM', `${name} is a system account`);
+    return { quota, uid: row.uid };
+  }
+
+  setQuota(name: string, bytes: number | null): Promise<void> {
+    return this.serial(async () => {
+      const limit = bytes === null ? undefined : quotaLimit(bytes);
+      const { quota, uid } = await this.quotaOf(name);
+      await quota.set(uid, limit);
+    });
+  }
+
+  async quota(name: string): Promise<QuotaUsage | undefined> {
+    const { quota, uid } = await this.quotaOf(name);
+    return quota.usage(uid);
+  }
+
   remove(name: string, options: RemoveUser = {}): Promise<boolean> {
     return this.serial(async () => {
-      const { passwd, group } = await this.tables();
-      const row = parsed(passwd).find((r) => r.name === name);
+      const row = parsed((await this.tables()).passwd).find((r) => r.name === name);
       if (!row) return false;
-      if (row.uid < FIRST_UID || row.uid > LAST_UID) {
-        throw fsError('EPERM', `${name} is a system account`);
-      }
-      const keptGroups = group.filter(
-        (r) => typeof r === 'string' || !(r.name === name && r.gid === row.gid)
-      );
-      for (const r of parsed(keptGroups)) r.members = r.members.filter((m) => m !== name);
-      const home = this.fs.resolvePath('/', row.home);
-      const shared = parsed(passwd).some(
-        (r) => r !== row && this.fs.resolvePath('/', r.home) === home
-      );
-      const removeHome =
-        !options.keepHome && !shared && HOME_DIR.test(home) && (await this.fs.exists(home));
-      const staged = `/home/.${name}.removed-${Date.now()}`;
-      await this.commit(
-        formatPasswd(passwd.filter((r) => r !== row)),
-        formatGroup(keptGroups),
-        removeHome ? () => this.fs.rename(home, staged) : undefined
-      );
+      if (!isAccountUid(row.uid)) throw fsError('EPERM', `${name} is a system account`);
+      await this.hooks.leaving({ name, uid: row.uid }, () => this.drop(name, row.uid, options));
       this.umasks.delete(name);
-      if (removeHome)
-        await this.fs.rm(staged, { recursive: true, force: true }).catch(() => undefined);
       return true;
     });
+  }
+
+  private async drop(name: string, uid: number, options: RemoveUser): Promise<void> {
+    const { passwd, group } = await this.tables();
+    const row = parsed(passwd).find((r) => r.name === name && r.uid === uid);
+    if (!row) throw fsError('EBUSY', `${name} changed while it was removed`);
+    await this.retire(uid);
+    const keptGroups = group.filter(
+      (r) => typeof r === 'string' || !(r.name === name && r.gid === row.gid)
+    );
+    for (const r of parsed(keptGroups)) r.members = r.members.filter((m) => m !== name);
+    const home = this.fs.resolvePath('/', row.home);
+    const shared = parsed(passwd).some(
+      (r) => r !== row && this.fs.resolvePath('/', r.home) === home
+    );
+    const removeHome =
+      !options.keepHome && !shared && HOME_DIR.test(home) && (await this.fs.exists(home));
+    const staged = `/home/.${name}.removed-${Date.now()}`;
+    await this.commit(
+      formatPasswd(passwd.filter((r) => r !== row)),
+      formatGroup(keptGroups),
+      removeHome ? () => this.fs.rename(home, staged) : undefined
+    );
+    if (removeHome)
+      await this.fs.rm(staged, { recursive: true, force: true }).catch(() => undefined);
   }
 }
