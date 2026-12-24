@@ -50,14 +50,14 @@ for (const holdFiles of [false, true])
       const disk = await limits(page);
       const sh = (script) => bash(script, { cwd: '/tmp' });
       await page.evaluate(async (source) => {
-        await window.kernel.writeFile(
-          '/node_modules/grow/package.json',
+        await window.opfs.write(
+          'node_modules/grow/package.json',
           JSON.stringify({
             name: 'grow',
             slicc: { commands: { grow: { abi: 'js', module: 'main.mjs' } } },
           })
         );
-        await window.kernel.writeFile('/node_modules/grow/main.mjs', source);
+        await window.opfs.write('node_modules/grow/main.mjs', source);
       }, GROW);
       assert.equal((await sh('echo kept > old')).status, 0);
 

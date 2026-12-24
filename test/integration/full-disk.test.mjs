@@ -6,12 +6,12 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import wabtInit from 'wabt';
 import { createNodeKernel } from '../../dist/node.js';
-import { PROOF_MS } from '../../src/fs/room.ts';
 import { smallDisk } from './full-disk.mjs';
 
 const TIMEOUT = { timeout: 300_000 };
 const JSPI = typeof WebAssembly.Suspending === 'function';
 const ROOM = 10_000;
+const PROOF_AGES_MS = 50;
 const NO_SPACE = /No space left on device/;
 
 const JS = `export default async function main(ctx) {
@@ -140,7 +140,7 @@ async function started(t, options = {}, packages = ['wasm-bash', 'wasm-coreutils
     disk.limit = Number.POSITIVE_INFINITY;
     await kernel.run(['bash', '-c', 'rm -rf /tmp/*; echo kept > /tmp/old'], { cwd: '/' });
     disk.leave(room);
-    await sleep(PROOF_MS);
+    await sleep(PROOF_AGES_MS);
     return kernel.run(argv, { cwd: '/tmp' });
   };
   return {
