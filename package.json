@@ -93,7 +93,7 @@
     "@ai-ecoverse/wasm-git": "2.56.1-1",
     "@ai-ecoverse/wasm-gmake": "4.4.1-12",
     "@ai-ecoverse/wasm-gzip": "1.15.0-7",
-    "@ai-ecoverse/wasm-imagemagick": "7.1.2-38-3",
+    "@ai-ecoverse/wasm-imagemagick": "7.1.2-38-4",
     "@ai-ecoverse/wasm-imagemagick-heif": "7.1.2-38-4",
     "@ai-ecoverse/wasm-jq": "1.8.2-8",
     "@ai-ecoverse/wasm-procps": "4.0.8-6",
