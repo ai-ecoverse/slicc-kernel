@@ -95,6 +95,7 @@ export interface SyncFsStatJson {
   metered?: true;
   ranged?: boolean;
   linkable?: boolean;
+  hidesOther?: true;
   version?: string;
   uid?: number;
   gid?: number;
@@ -125,7 +126,10 @@ export function statJson(s: FsStat): SyncFsStatJson {
     ...(s.version !== undefined ? { version: s.version } : {}),
     ...(s.uid !== undefined ? { uid: s.uid } : {}),
     ...(s.gid !== undefined ? { gid: s.gid } : {}),
-    ...(s[HIDDEN_BITS] !== undefined && { [HIDDEN_BITS]: s[HIDDEN_BITS] }),
+    ...(s[HIDDEN_BITS] !== undefined && {
+      hidesOther: true as const,
+      [HIDDEN_BITS]: s[HIDDEN_BITS],
+    }),
   };
 }
 

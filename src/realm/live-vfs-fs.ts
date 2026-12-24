@@ -1147,7 +1147,8 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
         const perm = attr.mode & PERM_MASK;
         const { making, hidden = 0 } = node.live;
         const made = making !== undefined && making === opening.get(Fs);
-        if (perm !== ((made ? node.mode | hidden : node.mode) & PERM_MASK)) {
+        const shown = (made ? node.mode | hidden : node.mode) & PERM_MASK;
+        if (perm !== shown || (!made && statOf(node).hidesOther)) {
           metadataCall(() => bridgeOf(node).chmod(path, perm, made));
           node.mode = (node.mode & ~PERM_MASK) | perm;
         }
