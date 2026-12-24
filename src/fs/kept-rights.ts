@@ -1,0 +1,138 @@
+import type { MetaChange, MetaEntry, MetaStore } from './meta.ts';
+
+export type Rights = Pick<MetaEntry, 'uid' | 'gid' | 'mode' | 'heir'>;
+
+interface Row {
+  rights: Rights;
+  stored: string;
+  gone?: { left: MetaEntry | undefined };
+}
+
+const storedOf = (entry: MetaEntry | undefined) =>
+  JSON.stringify([entry?.uid, entry?.gid, entry?.mode, entry?.heir, entry?.vacated]);
+
+const within = (path: string, tree: string) =>
+  tree === '/' || path === tree || path.startsWith(`${tree}/`);
+
+export class KeptRights {
+  private readonly rows = new Map<string, Row>();
+
+  has(path: string, right?: keyof Rights): boolean {
+    const row = this.rows.get(path);
+    return row !== undefined && (right === undefined || right in row.rights);
+  }
+
+  drop(seen: MetaEntry, left: MetaEntry | undefined): void {
+    this.rows.set(seen.path, { rights: {}, stored: JSON.stringify(seen), gone: { left } });
+  }
+
+  keep(path: string, rights: Rights, seen: MetaEntry | undefined): void {
+    const row = this.rows.get(path);
+    if (row && !row.gone) Object.assign(row.rights, rights);
+    else this.rows.set(path, { rights: { ...rights }, stored: storedOf(seen) });
+  }
+
+  private merged(path: string, entry: MetaEntry | undefined): MetaEntry | undefined {
+    const row = this.rows.get(path);
+    if (!row) return entry;
+    if (row.gone && JSON.stringify(entry) === row.stored) return row.gone.left;
+    if (storedOf(entry) === row.stored) {
+      const { vacated: _, ...rest } = entry ?? { path };
+      return { ...rest, ...row.rights };
+    }
+    this.rows.delete(path);
+    return entry;
+  }
+
+  private paths(tree: string): string[] {
+    return [...this.rows.keys()].filter((path) => within(path, tree));
+  }
+
+  private read(op: (paths: readonly string[]) => Promise<Array<MetaEntry | undefined>>) {
+    return async (paths: readonly string[]) => {
+      const entries = await op(paths);
+      if (this.rows.size === 0) return entries;
+      return entries.map((entry, i) => this.merged(paths[i] as string, entry));
+    };
+  }
+
+  private list(entries: MetaEntry[], tree?: string): MetaEntry[] {
+    if (this.rows.size === 0) return entries;
+    const listed = new Set(entries.map(({ path }) => path));
+    const more = tree === undefined ? [] : this.paths(tree).filter((path) => !listed.has(path));
+    return [
+      ...entries.flatMap((entry) => this.merged(entry.path, entry) ?? []),
+      ...more.flatMap((path) => this.merged(path, undefined) ?? []),
+    ];
+  }
+
+  private change(path: string, change: MetaChange): MetaChange {
+    return this.rows.has(path) ? (entry) => change(this.merged(path, entry)) : change;
+  }
+
+  private write(op: (path: string, change: MetaChange) => Promise<void>) {
+    return async (path: string, change: MetaChange) => {
+      await op(path, this.change(path, change));
+      this.rows.delete(path);
+    };
+  }
+
+  private moved(from: string, to: string): void {
+    if (this.rows.size === 0) return;
+    for (const path of this.paths(to)) this.rows.delete(path);
+    for (const path of this.paths(from)) {
+      const row = this.rows.get(path) as Row;
+      this.rows.delete(path);
+      if (path !== from) this.rows.set(to + path.slice(from.length), row);
+    }
+  }
+
+  over(store: MetaStore): MetaStore {
+    const { fresh, recoveryRead, updateDurably, quietly, updateMany } = store;
+    const { moveIfVacant, removeFile, absent } = store;
+    return {
+      ...store,
+      get: this.read(store.get),
+      ...(fresh && { fresh: this.read(fresh) }),
+      ...(recoveryRead && { recoveryRead: this.read(recoveryRead) }),
+      update: this.write(store.update),
+      ...(updateDurably && { updateDurably: this.write(updateDurably) }),
+      ...(quietly && { quietly: this.write(quietly) }),
+      ...(updateMany && {
+        updateMany: async (changes) => {
+          await updateMany(changes.map((c) => ({ ...c, change: this.change(c.path, c.change) })));
+          for (const { path } of changes) this.rows.delete(path);
+        },
+      }),
+      move: async (from, to, root, left) => {
+        await store.move(from, to, (entry) => root(this.merged(from, entry)), left);
+        this.moved(from, to);
+      },
+      ...(moveIfVacant && {
+        moveIfVacant: async (from, to, root, left, guard) => {
+          const accepts = (rows: readonly (MetaEntry | undefined)[]) =>
+            guard.accepts(rows.map((row, i) => this.merged(guard.paths[i] as string, row)));
+          const carry = (entry: MetaEntry | undefined) => root(this.merged(from, entry));
+          const done = await moveIfVacant(from, to, carry, left, { ...guard, accepts });
+          if (done) this.moved(from, to);
+          return done;
+        },
+      }),
+      remove: async (paths, left) => {
+        await store.remove(paths, left);
+        if (this.rows.size === 0) return;
+        for (const tree of paths) for (const path of this.paths(tree)) this.rows.delete(path);
+      },
+      ...(removeFile && {
+        removeFile: async (path) => {
+          await removeFile(path);
+          this.rows.delete(path);
+        },
+      }),
+      ...(absent && { absent: (path) => !this.rows.has(path) && absent(path) }),
+      links: async (dir) => this.list(await store.links(dir)),
+      under: async (path) => this.list(await store.under(path), path),
+      all: async () => this.list(await store.all(), '/'),
+    };
+  }
+}

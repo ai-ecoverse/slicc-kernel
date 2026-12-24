@@ -54,7 +54,9 @@
    Left out: a tab with an older kernel. Setting a ceiling fails while one is there, and while one
    is there later every write counts first (Quotas.older). Its own writes aren't held back. Also a
    write that fails (its bytes are measured again), and a store that refuses to raise under after a
-   replay: then each tab raises it before it next reserves or answers quota() (Quotas.remark). The
+   replay, or refuses the mark of a removal or of the first tab (Quotas.missed): then each tab raises
+   under before it next reserves or answers quota() (Quotas.remark), so it counts again. A first tab
+   that finds no count writes no mark, since a write counts first then anyway. The
    time after which a count that waits gives up with EBUSY (Quotas.countFor). A second user: a count leaves out
    only the users whose files are moving, and raises over for them. Files that are being moved into a
    directory of u's but aren't u's: until the replay has ended a scan can count them as u's.
@@ -66,8 +68,8 @@
    Code (compared with this model; `npm run models -- --stamp UserQuota` after comparing again):
      src/fs/quota.ts Quotas.set 47ce503c
      src/fs/quota.ts Quotas.resize 7c607202
-     src/fs/quota.ts Quotas.removing 096c3ede
-     src/fs/quota.ts Quotas.wiping b350ebca
+     src/fs/quota.ts Quotas.removing 44505c4f
+     src/fs/quota.ts Quotas.wiping fea137f0
      src/fs/quota.ts Quotas.give 2b4192a9
      src/fs/quota.ts Quotas.moving cd0b81e2
      src/fs/quota.ts Quotas.alone ec5d9c14
@@ -76,7 +78,7 @@
      src/fs/quota.ts Quotas.settle 6e323c41
      src/fs/quota.ts Quotas.doubt d778a01a
      src/fs/quota.ts Quotas.doubtful dcd84fe9
-     src/fs/quota.ts Quotas.join a03ee4b1
+     src/fs/quota.ts Quotas.join 77f165a2
      src/fs/quota.ts Quotas.adopt 4ad3eff1
      src/fs/quota.ts Quotas.countFor 0ac8b769
      src/fs/quota.ts Quotas.counted dc979a3d

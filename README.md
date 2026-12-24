@@ -335,6 +335,8 @@ await kernel.users.add({ name: 'cone', home: '/srv/homes/cone', homeMode: 0o750 
 - It never gives a user another account's home, or a folder with another account's home in it, also under `/home`. The account is made all the same. The folder stays as it is, or is made as root's if it is missing. A user who already owns such a folder keeps it, and `homeMode` still changes its mode.
 - A mount that keeps no owners, such as a linked folder, decides owner and mode itself.
 
+A kernel also starts when the browser takes no more metadata, for example because its storage is full. Modes and owners that the start or `users.add` could not store hold until that kernel ends, with a warning on the console for each. The next start stores them. If `/root` has never been made private and that can't be stored either, only root can run programs, so that root can remove files. Starting one as another user fails with `EACCES` until `/root` can be made private.
+
 `kernel.supports('users-home')` says whether a kernel does this outside `/home`. It is `false` with `users: 'off'`.
 
 `kernel.users.setHome(name, path)` changes the home of an existing user, which `users.add` never does:

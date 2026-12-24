@@ -11,6 +11,11 @@ import { type CronJob, parseCrontab, SPOOL_DIR, SYSTEM_CRONTAB } from './table.t
 export const CRON_DIR = '/var/spool/cron';
 export const STAMP_PATH = `${CRON_DIR}/stamp`;
 export const LOG_DIR = '/var/log/cron';
+export const CRON_DIRS: ReadonlyArray<[string, number]> = [
+  [CRON_DIR, 0o755],
+  [SPOOL_DIR, 0o700],
+  [LOG_DIR, 0o755],
+];
 export const ERR_LOG = `${LOG_DIR}/cron.err`;
 export const LOG_CAP = 256 * 1024;
 export const JOBS_PER_USER = 16;
@@ -204,16 +209,9 @@ export class CronService {
   }
 
   async provision(): Promise<void> {
-    const { fs, owners } = this.host;
-    for (const [dir, mode] of [
-      [CRON_DIR, 0o755],
-      [SPOOL_DIR, 0o700],
-      [LOG_DIR, 0o755],
-    ] as const) {
-      if (await fs.exists(dir)) continue;
-      await fs.mkdir(dir, { recursive: true });
-      if (owners) await fs.chown?.(dir, { uid: 0, gid: 0, mode, follow: false });
-    }
+    const { fs } = this.host;
+    for (const [dir] of CRON_DIRS)
+      if (!(await fs.exists(dir))) await fs.mkdir(dir, { recursive: true });
   }
 
   private latestWake(now: number): number {

@@ -80,7 +80,7 @@ for (const [what, before, warned] of [
     const kernel = await start(refusing(meta, refused));
     assert.equal(warnings.length, warned, warnings.join('\n'));
     for (const text of warnings)
-      assert.match(text, /the mode of \/tmp could not be stored: .*no room for metadata/);
+      assert.match(text, /the (mode|owner) of \/tmp could not be stored, .*no room for metadata/);
     assert.equal(refused.length, warned);
     assert.deepEqual(await tmp(), { uid: before.uid, mode: before.mode });
     assert.deepEqual(
@@ -132,7 +132,7 @@ for (const [path, fields] of [
       { status: 0, stdout: 'gone\n', stderr: '' }
     );
     assert.equal(warnings.length, 1, warnings.join('\n'));
-    assert.match(warnings[0], /the owner of \S+ could not be stored: .*no room for metadata/);
+    assert.match(warnings[0], /the owner of \S+ could not be stored, .*no room for metadata/);
     assert.ok(warnings[0].includes(`owner of ${path} could`));
     kernel.terminate();
 
@@ -186,4 +186,192 @@ test('a start keeps a mode of /root that was stored, and leaves the target of a 
   (await linked.start()).terminate();
   assert.equal((await linked.meta.get(['/elsewhere']))[0]?.mode, undefined);
   assert.deepEqual(warnings, []);
+});
+
+const HOMES = [
+  { name: 'cone', umask: 0o077 },
+  { name: 'scoop-a', homeGroup: 'users' },
+];
+
+async function addHomes(kernel) {
+  for (const home of HOMES) await kernel.users.add(home);
+}
+
+async function withUsers(t, options) {
+  const made = await disk(t, options);
+  const first = await made.start();
+  for (const name of ['wasm-bash', 'wasm-coreutils']) await install(first, name);
+  await first.writeFile('/etc/sudoers.d/root', 'NOPASSWD root (ALL) Cmnd *\n', { mode: 0o440 });
+  await addHomes(first);
+  return { ...made, first };
+}
+
+async function settled(kernel) {
+  await kernel.run(['bash', '-c', ':']);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  kernel.terminate();
+}
+
+test('an unchanged start writes no metadata, also with homes to add and a user with a ceiling', async (t) => {
+  const { meta, start, first } = await withUsers(t);
+  await settled(first);
+  await settled(await start());
+  const written = [];
+  const unchanged = async () => {
+    const before = await meta.all();
+    const kernel = await start(refusing(meta, written));
+    await addHomes(kernel);
+    await settled(kernel);
+    assert.deepEqual(await meta.all(), before);
+    assert.deepEqual(written, []);
+  };
+  await unchanged();
+
+  const limited = await start();
+  await limited.users.setQuota('cone', 1_000_000);
+  await settled(limited);
+  await settled(await start());
+  await unchanged();
+});
+
+test('chown to the owner a file already has stores nothing, and to another it does', async (t) => {
+  const { meta, first } = await withUsers(t);
+  const chown = async (who) => {
+    const [before] = await meta.get(['/work/f']);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal((await first.run(['chown', who, '/work/f'])).status, 0);
+    const [after] = await meta.get(['/work/f']);
+    return after !== before;
+  };
+  await first.writeFile('/work/f', 'x');
+  assert.equal(await chown('cone:cone'), true);
+  assert.equal(await chown('cone:cone'), false);
+  assert.equal(await chown('cone:users'), true);
+  assert.equal(await chown('root:users'), true);
+  assert.equal(await chown('root:users'), false);
+});
+
+test('modes and owners that cannot be stored hold while the kernel runs, with the umask of a user', async (t) => {
+  const { meta, warnings, start, first } = await withUsers(t);
+  await first.writeFile('/home/cone/old', 'x');
+  first.terminate();
+  (await start()).terminate();
+  const lost = ['/tmp', '/etc/sudoers', '/var/spool/cron/crontabs', '/home/cone'];
+  for (const path of lost) await meta.update(path, () => undefined);
+
+  const kernel = await start(refusing(meta, []));
+  await kernel.users.add(HOMES[0]);
+  const stat = ['stat', '-c', '%n %a %U', ...lost, '/home/cone/old'];
+  assert.deepEqual((await kernel.run(stat)).stdout.trim().split('\n'), [
+    '/tmp 1777 root',
+    '/etc/sudoers 440 root',
+    '/var/spool/cron/crontabs 700 root',
+    '/home/cone 700 cone',
+    '/home/cone/old 644 cone',
+  ]);
+  const cone = await kernel.run(['bash', '-c', 'umask; ls /home/cone; cat /etc/sudoers'], {
+    user: 'cone',
+  });
+  assert.equal(cone.stdout, '0077\nold\n');
+  assert.match(cone.stderr, /sudoers: Permission denied/);
+  const other = await kernel.run(['ls', '/home/cone'], { user: 'scoop-a' });
+  assert.match(other.stderr, /Permission denied/);
+  assert.deepEqual(await meta.get(lost), [undefined, undefined, undefined, undefined]);
+  assert.ok(warnings.some((text) => text.includes('the owner of /home/cone could not')));
+  kernel.terminate();
+
+  (await start()).terminate();
+  assert.equal((await meta.get(['/tmp']))[0]?.mode, 0o1777);
+});
+
+test('the umask of a user holds even when its home cannot be finished', async (t) => {
+  const { meta, start, first } = await withUsers(t);
+  first.terminate();
+  (await start()).terminate();
+  const kernel = await start();
+  await kernel.run(['rm', '-r', '/home/cone/.config']);
+  kernel.terminate();
+  const full = await start(refusing(meta, []));
+  await assert.rejects(full.users.add(HOMES[0]), { code: 'ENOSPC' });
+  assert.equal((await full.run(['bash', '-c', 'umask'], { user: 'cone' })).stdout, '0077\n');
+});
+
+test('while /root cannot be made private, only root starts programs, until it can', async (t) => {
+  const { meta, start, first } = await withUsers(t);
+  first.terminate();
+  (await start()).terminate();
+  await meta.update('/root', () => undefined);
+  let full = true;
+  const refuse = refusing(meta, []);
+  const store = new Proxy(meta, {
+    get: (target, name) => {
+      const value = (full ? refuse : target)[name];
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const kernel = await start(store);
+  const root = (script) => kernel.run(['bash', '-c', script]);
+  assert.equal((await root('stat -c %a /root')).stdout, '700\n');
+  await assert.rejects(kernel.run(['ls', '/'], { user: 'cone' }), {
+    code: 'EACCES',
+    message: /only root may run programs/,
+  });
+  const other = await root('sudo -u cone touch /tmp/ran; test -e /tmp/ran || echo no');
+  assert.equal(other.stdout, 'no\n');
+  await kernel.writeFile('/work/old', 'x');
+  assert.equal((await root('rm /work/old && echo gone')).stdout, 'gone\n');
+  assert.equal((await meta.get(['/root']))[0], undefined);
+
+  full = false;
+  const again = await kernel.run(['id', '-un'], { user: 'cone' });
+  assert.deepEqual(again, { status: 0, stdout: 'cone\n', stderr: '' });
+  assert.equal((await meta.get(['/root']))[0]?.mode, 0o700);
+});
+
+test('root removes the files of a user with a ceiling while every metadata write is refused', async (t) => {
+  const { meta, start, first } = await withUsers(t);
+  await first.users.add({ name: 'plain' });
+  await first.users.setQuota('plain', 10_000);
+  await first.writeFile('/home/plain/f', 'x'.repeat(4000));
+  await first.writeFile('/home/plain/kept', 'x'.repeat(1000));
+  await settled(first);
+  await settled(await start());
+  let full = true;
+  const refuse = refusing(meta, []);
+  const store = new Proxy(meta, {
+    get: (target, name) => {
+      const value = (full ? refuse : target)[name];
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const kernel = await start(store);
+  const rm = 'rm /home/plain/f && test ! -e /home/plain/f && echo gone';
+  assert.deepEqual(await kernel.run(['bash', '-c', rm]), {
+    status: 0,
+    stdout: 'gone\n',
+    stderr: '',
+  });
+  full = false;
+  const files = await kernel.run([
+    'bash',
+    '-c',
+    'cat /home/plain/kept /home/plain/.config/pnpm/config.yaml | wc -c',
+  ]);
+  assert.deepEqual(await kernel.users.quota('plain'), {
+    limit: 10_000,
+    used: Number(files.stdout),
+  });
+});
+
+test('records of files that are gone do not stop a refused start, nor reach new files there', async (t) => {
+  const { meta, start, first } = await withUsers(t);
+  first.terminate();
+  (await start()).terminate();
+  const stale = { path: '/work/again', uid: 1000, gid: 1000, mode: 0o4777 };
+  await meta.update('/work/again', () => stale);
+  const kernel = await start(refusing(meta, []));
+  await kernel.writeFile('/work/again', 'x');
+  const { stdout } = await kernel.run(['stat', '-c', '%a %U', '/work/again']);
+  assert.equal(stdout, '644 root\n');
+  assert.deepEqual((await meta.get(['/work/again']))[0], stale);
 });
