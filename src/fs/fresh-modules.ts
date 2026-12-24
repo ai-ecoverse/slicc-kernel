@@ -1,6 +1,7 @@
 import {
   type BoundOptions,
   fullMode,
+  HIDDEN_BITS,
   type KernelFs,
   normalizePath,
   type PwriteOptions,
@@ -74,8 +75,10 @@ export class FreshModules {
       const want = isModule(bytes) ? 0o111 & ~fresh.umask : 0;
       fresh.setup = false;
       if (want === fresh.added) return;
-      const mode = fullMode(await fs.stat(path)) & 0o7777;
-      await fs.chmod(path, (mode & ~fresh.added) | want, true);
+      const st = await fs.stat(path);
+      const mode = fullMode(st) & 0o7777;
+      const adds = st[HIDDEN_BITS] === 0 ? want & ~0o007 : want;
+      await fs.chmod(path, (mode & ~fresh.added) | adds, true);
       fresh.added = want;
     };
     const overrides: Partial<Record<keyof KernelFs, unknown>> = {

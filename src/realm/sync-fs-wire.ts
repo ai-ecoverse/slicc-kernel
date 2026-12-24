@@ -184,6 +184,7 @@ export interface SyncFsBridgeStat {
   metered?: true;
   ranged?: boolean;
   linkable?: boolean;
+  hidesOther?: true;
   version?: string;
   uid?: number;
   gid?: number;
@@ -376,6 +377,7 @@ export function parseSyncFsStat(json: unknown): SyncFsBridgeStat | null {
     ...(s.metered === true ? { metered: true } : {}),
     ...(s.ranged === true ? { ranged: true } : {}),
     ...(s.linkable === true ? { linkable: true } : {}),
+    ...(s.hidesOther === true ? { hidesOther: true } : {}),
     ...(typeof s.version === 'string' ? { version: s.version } : {}),
     ...(typeof s.gen === 'number' ? { gen: s.gen } : {}),
     ...(typeof s.uid === 'number' ? { uid: s.uid } : {}),

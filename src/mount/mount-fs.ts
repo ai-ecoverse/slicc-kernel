@@ -96,6 +96,7 @@ interface Mount extends MountEntry {
 }
 
 const S_ISGID = 0o2000;
+const GROUP_BITS = 0o070;
 const OTHER_BITS = 0o007;
 const ID = /^\d{1,10}$/;
 const MASK = /^0*[0-7]{1,4}$/;
@@ -134,6 +135,11 @@ function checkNoOther({ noother }: Record<string, string>): void {
 }
 
 const hidesOther = (mount: Mount): boolean => mount.options.noother !== undefined;
+
+const closesOther = (mount: Mount, mode: number | undefined): mode is number =>
+  mode !== undefined && (mode & GROUP_BITS) === 0 && hidesOther(mount);
+
+type ModeChange = 'create' | 'chmod' | 'chown';
 
 function modesOf(attr: DriverAttr, mount: Mount): Pick<FsStat, 'mode' | typeof HIDDEN_BITS> {
   const mode = maskedMode(attr, mount);
@@ -1338,12 +1344,12 @@ class MountFs implements KernelFs {
   ): Promise<DriverOwner | undefined> {
     const { mount, rel } = found;
     if (!owner) return undefined;
+    let mode = closesOther(mount, owner.mode) ? owner.mode & ~OTHER_BITS : owner.mode;
     if (!mount.owners || !mount.caps.owners)
-      return directory || owner.mode === undefined ? undefined : { mode: owner.mode };
+      return directory || mode === undefined ? undefined : { mode };
     const dir = parentOf(real);
     const above = statOf(await this.table.getattr(mount, dir, parentOf(rel)), dir, mount);
     const setgid = (above.mode & S_ISGID) !== 0;
-    let mode = owner.mode;
     if (directory && setgid) mode = (mode ?? 0o755) | S_ISGID;
     return {
       uid: owner.uid,
@@ -1437,6 +1443,10 @@ class MountFs implements KernelFs {
       );
     }
     const made = owner?.existing ? undefined : await this.driverOwner(found, real, owner, false);
+    if (made && closesOther(mount, owner?.mode))
+      await this.createMounted(found, real, owner).catch((err: unknown) => {
+        if ((err as { code?: unknown }).code !== 'EEXIST') throw err;
+      });
     for (let attempt = 1; ; attempt++) {
       try {
         return await this.writeWhole(mount, real, rel, bytes, made, owner?.existing !== true);
@@ -1454,6 +1464,7 @@ class MountFs implements KernelFs {
     this.table.forget(mount, real);
     try {
       await mount.conn.call({ op: 'mkfifo', path: rel, ...made });
+      await this.closeNew(found, real, owner.mode);
     } finally {
       this.table.forget(mount, real);
     }
@@ -1788,6 +1799,7 @@ class MountFs implements KernelFs {
       if (typeof fh !== 'number' || !Number.isSafeInteger(fh) || fh < 0)
         throw errnoError('EIO', real);
       await mount.conn.call({ op: 'release', fh });
+      await this.closeNew(found, real, owner?.mode);
     } finally {
       this.table.forget(mount, real);
     }
@@ -1811,6 +1823,7 @@ class MountFs implements KernelFs {
         kind: owner?.fifo ? 'fifo' : 'file',
         ...made,
       });
+      await this.closeNew(found, real, owner?.mode);
     } finally {
       this.table.forget(mount, real);
     }
@@ -1943,7 +1956,7 @@ class MountFs implements KernelFs {
         ...(parentId !== undefined && { parentId }),
         ...made,
       });
-      return;
+      return this.closeNew(found, real, owner?.mode);
     }
     const parts = rel.split('/').filter(Boolean);
     for (let n = 1; n <= parts.length; n++) {
@@ -1956,6 +1969,7 @@ class MountFs implements KernelFs {
       const made = await this.driverOwner({ mount, rel: sub }, full, own, true);
       this.table.forget(mount, full);
       await mount.conn.call({ op: 'mkdir', path: sub, ...made });
+      await this.closeNew({ mount, rel: sub }, full, own?.mode);
     }
   }
 
@@ -2337,21 +2351,40 @@ class MountFs implements KernelFs {
       { mount, rel },
       real,
       Object.fromEntries(attrs.filter(([, value]) => value !== undefined)),
-      fresh !== false
+      fresh ? 'create' : 'chown'
     );
+  }
+
+  private async closeNew({ mount, rel }: Located, real: string, asked?: number): Promise<void> {
+    if (!closesOther(mount, asked) || !mount.caps.chmod) return;
+    const attr = (await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr;
+    const { mode = asked | OTHER_BITS } = attr;
+    if ((mode & OTHER_BITS) === 0) return;
+    await this.setPermissions({ mount, rel }, real, { mode: mode & 0o7770 }, 'create');
+  }
+
+  private async modeUnderNoOther(
+    { mount, rel }: Located,
+    mode: number,
+    by: ModeChange
+  ): Promise<number> {
+    const most = by === 'chown' ? OTHER_BITS : (mode >> 3) & OTHER_BITS;
+    if (most === 0) return mode & ~OTHER_BITS;
+    if (by === 'create') return mode;
+    const attr = (await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr;
+    return (mode & ~OTHER_BITS) | ((attr.mode ?? 0) & most);
   }
 
   private async setPermissions(
     { mount, rel }: Located,
     real: string,
     change: DriverOwner,
-    exact: boolean
+    by: ModeChange
   ) {
     this.table.forget(mount, real);
     try {
-      if (change.mode !== undefined && !exact && hidesOther(mount)) {
-        const attr = (await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr;
-        const mode = (change.mode & ~OTHER_BITS) | (driverMode(attr) & OTHER_BITS);
+      if (change.mode !== undefined && hidesOther(mount)) {
+        const mode = await this.modeUnderNoOther({ mount, rel }, change.mode, by);
         change = { ...change, mode };
       }
       await mount.conn.call({ op: 'setattr', path: rel, ...change });
@@ -2373,7 +2406,7 @@ class MountFs implements KernelFs {
     }
     this.writable(found.mount, real);
     if (!found.mount.caps.chmod) return;
-    await this.setPermissions(found, real, { mode }, exact);
+    await this.setPermissions(found, real, { mode }, exact ? 'create' : 'chmod');
   }
 
   async utimes(path: string, atime: Date, mtime: Date, redirects = 0): Promise<void> {
