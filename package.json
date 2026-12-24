@@ -114,7 +114,7 @@
     "monocart-coverage-reports": "3.3.2",
     "pg-gateway": "0.3.0-beta.4",
     "semantic-release": "26.0.2",
-    "typescript": "7.0.2",
+    "typescript": "7.1.2",
     "wabt": "1.0.39",
     "wrangler": "4.175.0"
   }
