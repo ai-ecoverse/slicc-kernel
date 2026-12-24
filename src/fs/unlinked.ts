@@ -1,4 +1,5 @@
 import { type ReleaseGate, ReleaseGates } from './release-gate.ts';
+import { ROOM_FILE } from './room.ts';
 import {
   type FsStat,
   fsError,
@@ -418,7 +419,7 @@ export class UnlinkedKeeper {
           unreplaced(path, () => call.call(fs, path, ...rest)),
       } as Partial<KernelFs>;
     };
-    const visible = (names: string[]) => names.filter((name) => name !== UNLINKED_DIR);
+    const shown = (name: string) => name !== UNLINKED_DIR && name !== ROOM_FILE;
     const counted = (st: FsStat): FsStat => {
       const hidden = keeper.links.get(`${st.dev ?? 0}:${st.ino}`) ?? 0;
       return hidden === 0 || st.nlink === undefined
@@ -470,10 +471,10 @@ export class UnlinkedKeeper {
       }),
       symlink: (target, path, owner) =>
         keeper.marks.around([fs.resolvePath('/', path)], () => fs.symlink(target, path, owner)),
-      readdir: async (path) => visible(await fs.readdir(path)),
+      readdir: async (path) => (await fs.readdir(path)).filter(shown),
       readdirStat: async (path) =>
         (await fs.readdirStat(path))
-          .filter(([name]) => name !== UNLINKED_DIR)
+          .filter(([name]) => shown(name))
           .map(([name, st]) => [name, st && counted(st)]),
     };
   }

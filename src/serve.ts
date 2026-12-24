@@ -26,6 +26,7 @@ import { OpfsFs } from './fs/opfs.ts';
 import { clonable, directoryAt, type Portable } from './fs/portable.ts';
 import { type ProtectInit, type Protection, protectInit } from './fs/protect.ts';
 import { lockManager } from './fs/remote.ts';
+import { opfsProbe, Room, rootProbe } from './fs/room.ts';
 import { metadataName } from './fs/roots.ts';
 import { fsError, modeOption, type UsersMode } from './fs/types.ts';
 import { type IntegrityReply, integrityAsker } from './integrity-relay.ts';
@@ -779,6 +780,7 @@ async function memoryLauncher(
   const fs = new OpfsFs(root, new MemoryMeta(LEASE_FS_ENTRIES), undefined, {
     ranged: true,
     locks: null,
+    room: new Room(rootProbe(root)),
   });
   const image = new LeaseCliImage(fs.unguarded());
   const l = new Launcher({
@@ -926,7 +928,12 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
       const net = remotes(port, req);
       ({ transport: remote, uplink } = net);
       const ranged = await inOpfs(deps, root);
-      const fs = new OpfsFs(root, meta, dirsChannelOf(name), { ranged, ...holdFilesOf(req) });
+      const room = ranged ? new Room(opfsProbe(deps.storage)) : undefined;
+      const fs = new OpfsFs(root, meta, dirsChannelOf(name), {
+        ranged,
+        room,
+        ...holdFilesOf(req),
+      });
       await fs.reconcile();
       const started = new Launcher({
         fs,

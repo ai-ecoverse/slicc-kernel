@@ -62,7 +62,9 @@
      Flush                    RangedFile.flush: at close, fsync, an unlock, WRITEBACK bytes, or
                               before any call into the kernel (WasiHost's flushEarly)
      Through, TSend, TFresh   FileBuffer.pwrite while another tab holds the file (Crowded),
-                              after exact() wrote back: the pwrite, then FileBuffer.wrote:
+                              after exact() wrote back, or past the end while the root isn't
+                              known to have room, after a Flush: the pwrite, then
+                              FileBuffer.wrote:
                               RangedFile.wrote (Pages.landed, fresh()), or for a whole-file
                               buffer the check, keeping its bytes only if nothing changed. With
                               FixThrough (767398ae) the check is after the pwrite; without it,
@@ -140,10 +142,11 @@
      src/fs/pages.ts Pages.refresh 9565164a
      src/process/wasi/wasi-files.ts FileBuffer.load 5e0f7e36
      src/process/wasi/wasi-files.ts FileBuffer.wrote 9893116b
-     src/process/wasi/wasi-files.ts FileBuffer.pwrite 249691ef
+     src/process/wasi/wasi-files.ts FileBuffer.pwrite 411eb881
+     src/process/wasi/wasi-files.ts FileBuffer.through ac6d4b6f
      src/process/wasi/wasi-files.ts FileBuffer.reread b3d3eb75
      src/process/wasi/wasi-files.ts FileBuffer.flush 0721b9f2
-     src/process/wasi/wasi-fds.ts WasiFds.freshBuffer 648fb64b
+     src/process/wasi/wasi-fds.ts WasiFds.freshBuffer 1a80e254
      src/process/wasi/slicc-lock.ts lockImports 67dfdd69
      src/realm/live-vfs-fs.ts rangedFileOf 5fe7b5e6
      src/realm/sync-fs-dispatch.ts created f3d6a76b

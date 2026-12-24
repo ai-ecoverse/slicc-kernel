@@ -15,6 +15,7 @@ export interface HeardChange {
 export const directoryRef = Symbol('directoryRef');
 export const fileRef = Symbol('fileRef');
 export const publishForOpen = Symbol('publishForOpen');
+export const askRoom = Symbol('askRoom');
 
 export interface MkdirGuard {
   cred: Readonly<Cred>;
@@ -43,6 +44,7 @@ export interface FsStat {
   [directoryRef]?: object | null;
   [fileRef]?: object;
   [publishForOpen]?: () => Promise<void>;
+  [askRoom]?: () => Promise<number>;
   directoryPath?: string;
   isFile: boolean;
   isDirectory: boolean;

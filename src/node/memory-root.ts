@@ -224,6 +224,8 @@ class MemoryFile {
   }
 }
 
+const unlimited = new WeakSet<object>();
+
 class MemoryDirectory {
   async getUniqueId(): Promise<string> {
     return entryId(this);
@@ -238,6 +240,7 @@ class MemoryDirectory {
 
   constructor(name: string, parent: MemoryDirectory | null, budget = parent?.budget) {
     this.budget = budget;
+    if (!budget) unlimited.add(this);
     this.name = name;
     this.parent = parent;
   }
@@ -444,4 +447,8 @@ export function memoryRoot(): FileSystemDirectoryHandle {
 
 export function isMemoryRoot(handle: FileSystemDirectoryHandle): boolean {
   return (handle as unknown) instanceof MemoryDirectory;
+}
+
+export function isUnlimited(handle: FileSystemDirectoryHandle): boolean {
+  return unlimited.has(handle);
 }

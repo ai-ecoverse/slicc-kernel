@@ -450,6 +450,10 @@ export function createSyncFsSabBridge(
     keptStat: (handle, identity) =>
       statReply(json({ op: 'stat', path: '/', handle, ...(identity && { identity }) }, '/'), '/'),
     stat: (path) => statReply(json({ op: 'stat', path, ...direct }, path), path),
+    room: (path, handle) => {
+      const held = handle === undefined ? { path } : { path: '/', handle, identity: true };
+      return statReply(json({ op: 'stat', ...held, room: true }, path), path).slack ?? 0;
+    },
     openStat: (path, follow, want) =>
       statReply(
         json({ op: follow ? 'stat' : 'lstat', path, forOpen: true, mode: want }, path),

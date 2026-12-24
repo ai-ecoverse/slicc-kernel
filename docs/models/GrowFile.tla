@@ -45,15 +45,15 @@
 
    Code (compared with this model; `npm run models -- --stamp GrowFile` after comparing again):
      src/fs/opfs.ts accessed cf307d7f
-     src/fs/opfs.ts positioned e93f1c93
-     src/fs/opfs.ts OpfsFs.contents b8bb80f5
+     src/fs/opfs.ts positioned 185e73f2
+     src/fs/opfs.ts OpfsFs.contents ecac3a54
      src/fs/opfs.ts OpfsFs.streamed f6265265
      src/fs/opfs.ts OpfsFs.ending 43a3403a
      src/fs/opfs.ts OpfsFs.endingAt 34943189
      src/fs/opfs.ts OpfsFs.placed 71691490
      src/fs/opfs.ts OpfsFs.pwrite 34d7bd66
      src/fs/opfs.ts OpfsFs.truncate c1ce85e7
-     src/fs/opfs.ts OpfsFs.truncateAt ffe3121e
+     src/fs/opfs.ts OpfsFs.truncateAt d5a98f7d
 *)
 EXTENDS Naturals, Sequences
 
