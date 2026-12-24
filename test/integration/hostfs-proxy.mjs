@@ -58,12 +58,14 @@ function json(res, value) {
   res.end(JSON.stringify(value));
 }
 
-function attrOf(st) {
+const windowsMode = (mode) => (mode & 0o200 ? 0o666 : 0o444);
+
+function attrOf(st, windows = false) {
   return {
     kind: st.isDirectory() ? 'directory' : st.isSymbolicLink() ? 'symlink' : 'file',
     size: Number(st.size),
     mtime: Number(st.mtimeMs),
-    mode: Number(st.mode),
+    mode: windows && st.isFile() ? windowsMode(Number(st.mode)) : Number(st.mode),
     ino: Number(st.ino),
     etag: `"${st.size.toString(16)}-${st.mtimeNs.toString(16)}-${st.ino.toString(16)}"`,
   };
@@ -77,7 +79,12 @@ export async function hostfsProxy({
   pingMs = 15000,
   maxIo = 16 * 1024 * 1024,
   capabilities = {},
+  umask = 0o022,
+  ignoresMode = false,
+  windows = false,
 }) {
+  const shown = (st) => attrOf(st, windows);
+  const kept = (mode) => (windows ? windowsMode(mode) : mode & 0o7777);
   const roots = new Map();
   for (const [name, path] of Object.entries(folders)) roots.set(name, await fsp.realpath(path));
   const tokens = new Map();
@@ -103,13 +110,13 @@ export async function hostfsProxy({
     const at = (rel) => inside(root, rel);
     switch (req.op) {
       case 'stat':
-        return attrOf(await lstatOf(at(req.path)));
+        return shown(await lstatOf(at(req.path)));
       case 'list': {
         const dir = at(req.path);
         const entries = [];
         for (const name of await fsp.readdir(dir)) {
           const st = await lstatOf(join(dir, name)).catch(() => null);
-          if (st) entries.push({ name, attr: attrOf(st) });
+          if (st) entries.push({ name, attr: shown(st) });
         }
         return { entries };
       }
@@ -151,7 +158,7 @@ export async function hostfsProxy({
           if ((await fsp.lstat(path)).isDirectory()) throw fail('EISDIR', req.path);
           await fsp.truncate(path, req.size);
         }
-        if (req.mode !== undefined) await fsp.chmod(path, req.mode & 0o7777);
+        if (req.mode !== undefined) await fsp.chmod(path, kept(req.mode));
         if (req.mtime !== undefined) {
           const st = await fsp.lstat(path);
           await fsp.utimes(path, st.atime, new Date(req.mtime));
@@ -169,7 +176,8 @@ export async function hostfsProxy({
         if (!h) throw fail('EBADF', `handle ${req.fh}`);
         handles.delete(req.fh);
         if (!h.write) return {};
-        return { attr: attrOf(await lstatOf(h.path)) };
+        await h.file.close();
+        return { attr: shown(await lstatOf(h.path)) };
       }
       default:
         throw fail('EINVAL', `unknown op ${req.op}`);
@@ -187,14 +195,18 @@ export async function hostfsProxy({
     if (!st && !req.create) throw fail('ENOENT', req.path);
     const fh = ++nextFh;
     if (!req.write) {
+      await (await fsp.open(path, 'r')).close();
       handles.set(fh, { path });
-      return { fh, attr: attrOf(st) };
+      return { fh, attr: shown(st) };
     }
     if (grant.readonly) throw fail('EROFS', 'read-only folder');
-    if (!st) await fsp.writeFile(path, '', { flag: 'wx' });
-    else if (req.truncate) await fsp.truncate(path, 0);
-    handles.set(fh, { path, write: true });
-    return { fh, ...(st ? { attr: attrOf(st) } : {}) };
+    const { mode = 0o666 } = req;
+    if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777) throw fail('EINVAL', 'mode');
+    const file = await fsp.open(path, st ? 'r+' : 'wx+', 0o600);
+    if (!st) await file.chmod(kept((ignoresMode ? 0o666 : mode) & ~umask));
+    else if (req.truncate) await file.truncate(0);
+    handles.set(fh, { path, write: true, file });
+    return { fh, attr: shown(await file.stat({ bigint: true })), created: req.exclusive === true };
   }
 
   async function read(req, res) {
@@ -222,12 +234,7 @@ export async function hostfsProxy({
     if (!h?.write) throw fail('EBADF', `handle ${head.fh}`);
     const bytes = await body(req);
     if (bytes.length > maxIo) throw fail('EFBIG', `a chunk is at most ${maxIo} bytes`);
-    const file = await fsp.open(h.path, 'r+');
-    try {
-      await file.write(bytes, 0, bytes.length, head.offset);
-    } finally {
-      await file.close();
-    }
+    await h.file.write(bytes, 0, bytes.length, head.offset);
     json(res, {});
   }
 
@@ -315,6 +322,7 @@ export async function hostfsProxy({
       if (call.op === 'read') return await read(call, res);
       json(res, await op(grant, call));
     } catch (err) {
+      if (windows && err.code === 'EACCES') err.code = 'EPERM';
       errno(res, err);
     }
   }
@@ -368,6 +376,8 @@ export async function hostfsProxy({
     },
     async close() {
       for (const stop of served) stop();
+      for (const { file } of handles.values()) await file?.close();
+      handles.clear();
       for (const socket of sockets) socket.destroy();
       if (server.listening) await new Promise((done) => server.close(done));
     },

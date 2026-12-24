@@ -2,10 +2,10 @@ const fail = (code, message = code) => Object.assign(new Error(message), { code 
 
 const names = (path) => path.split('/').filter(Boolean);
 
-export function memoryHost(serveHostfsPort, { checked = true, creates = false } = {}) {
+export function memoryHost(serveHostfsPort, { checked = true, creates = false, fields } = {}) {
   let made = 0;
   const directory = () => ({ key: `d${++made}`, entries: new Map() });
-  const file = (text = '') => ({ text, ino: ++made });
+  const file = (text = '', mode = 0o666) => ({ text, mode, ino: ++made });
   const handles = new Map();
   let nextFh = 0;
   const root = directory();
@@ -37,7 +37,7 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false } 
           kind: 'file',
           size: node.text.length,
           mtime: 0,
-          mode: 0o100666,
+          mode: 0o100000 | node.mode,
           ino: node.ino,
           etag: `${node.ino}-${node.text.length}`,
         };
@@ -54,7 +54,10 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false } 
       into.entries.set(name, directory());
       return {};
     },
-    open({ path, create, exclusive, parent }) {
+    open({ path, create, exclusive, parent, mode, ...rest }) {
+      const asked = Object.keys({ ...rest, ...(mode !== undefined && { mode }) });
+      if (parent !== undefined && fields && asked.some((name) => !fields.includes(name)))
+        throw fail('ENOTSUP', path);
       const [dir, name] = split(path);
       const into = at(dir);
       if (parent !== undefined && (!creates || into.key !== parent)) throw fail('ESTALE', path);
@@ -63,7 +66,7 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false } 
       const created = !node;
       if (!node) {
         if (!create) throw fail('ENOENT', path);
-        node = file();
+        node = file('', mode);
         into.entries.set(name, node);
       }
       handles.set(++nextFh, node);
@@ -73,7 +76,10 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false } 
       handles.delete(fh);
       return {};
     },
-    setattr: () => ({}),
+    setattr({ path, mode }) {
+      if (mode !== undefined) at(path).mode = mode;
+      return {};
+    },
     statfs: () => ({ bsize: 4096, blocks: 1024, bfree: 1024 }),
   };
   const host = {
@@ -81,6 +87,7 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false } 
     keyOf: (path) => at(path).key,
     list: (path) => [...at(path).entries.keys()].sort(),
     text: (path) => at(path).text,
+    mode: (path) => (at(path).mode & 0o7777).toString(8),
     held: () => handles.size,
     write(path, text) {
       const [dir, name] = split(path);
