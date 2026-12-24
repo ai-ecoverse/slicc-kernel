@@ -1015,6 +1015,7 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
     ensureCapacity,
     rangedOf,
     flushNode,
+    dirty,
     markDirty,
     flushDirty,
     truncate,
@@ -1022,6 +1023,18 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
 }
 
 type LiveHelpers = ReturnType<typeof createHelpers>;
+
+function flushInode(h: LiveHelpers, node: LiveFsNode): void {
+  h.flushNode(node);
+  const others = [...h.dirty].filter((other) => other !== node && other.live.dirty);
+  if (others.length === 0 || !h.Fs.isFile(node.mode)) return;
+  const { dev, ino } = h.statOf(node);
+  if (ino === undefined) return;
+  for (const other of others) {
+    const { bound } = other.live;
+    if (bound?.ino === ino && bound.dev === dev) h.flushNode(other);
+  }
+}
 
 function freshStat(h: LiveHelpers, node: LiveFsNode): SyncFsBridgeStat {
   const { statOf } = h;
@@ -1112,7 +1125,7 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       metadataCall(() => bridgeOf(node).lutimes(path, atime, mtime, now));
       return;
     }
-    flushNode(node);
+    flushInode(h, node);
     metadataCall(() => bridgeOf(node).utimes(path, atime, mtime, now));
   };
   const stamped = typeof (Fs as { doSetAttr?: unknown }).doSetAttr !== 'function';
