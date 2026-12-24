@@ -127,7 +127,7 @@
    Code (compared with this model; `npm run models -- --stamp RenameJournal` after comparing again):
      src/fs/opfs.ts OpfsFs.privateOp d5741eaf
      src/fs/opfs.ts OpfsFs.usePrivateCopy 8736f574
-     src/fs/opfs.ts OpfsFs.moveTo ef403899
+     src/fs/opfs.ts OpfsFs.moveTo 41b5b311
      src/fs/opfs.ts OpfsFs.privateCopy 3d7edd05
      src/fs/opfs.ts OpfsFs.commitPrivateFile 492ad851
      src/fs/opfs.ts OpfsFs.ownCommit 0774ed9d
@@ -136,7 +136,7 @@
      src/fs/opfs.ts OpfsFs.retireIntent 09e36c82
      src/fs/opfs.ts OpfsFs.releaseSource 91d5bae7
      src/fs/opfs.ts OpfsFs.removeReserved b4ba061e
-     src/fs/opfs.ts OpfsFs.cleanSource 1b1c7ba0
+     src/fs/opfs.ts OpfsFs.cleanSource 2579776e
      src/fs/opfs.ts OpfsFs.duplicate fa37f0d9
      src/fs/opfs.ts OpfsFs.copyBytes 4a7c450e
      src/fs/opfs.ts OpfsFs.deferReplay bae127d0
@@ -150,7 +150,7 @@
      src/fs/opfs.ts OpfsFs.finishRename 7798733c
      src/fs/opfs.ts OpfsFs.replayRecord cc79b787
      src/fs/opfs.ts OpfsFs.resumeCopiedTree 809274ea
-     src/fs/opfs.ts OpfsFs.reconcile 0b75ecbd
+     src/fs/opfs.ts OpfsFs.reconcile 06486fe2
      src/fs/rename-cleanup.ts localCleanup 0009d9c7
      src/fs/rename-cleanup.ts removeChecked ef04b02f
      src/fs/rename-cleanup.ts removeOne c342bcb5

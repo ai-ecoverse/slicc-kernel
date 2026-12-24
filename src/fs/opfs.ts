@@ -13,6 +13,7 @@ import {
 } from './legacy-partial.ts';
 import { longParent, overName, overPath } from './limits.ts';
 import {
+  freshInode,
   MemoryMeta,
   type MetaEntry,
   type MetaMoveGuard,
@@ -20,6 +21,7 @@ import {
   type MetaStore,
   type MetaTransactions,
   type MetaUpdate,
+  vacatedAt,
 } from './meta.ts';
 import { noticeOf } from './notice.ts';
 import { crossesReplay, OrphanPass } from './orphan-pass.ts';
@@ -289,6 +291,15 @@ function occupied(entry: MetaEntry | undefined): Partial<MetaEntry> {
   return kept;
 }
 
+function linkInode(path: string, entry: MetaEntry | undefined, carried: boolean) {
+  const taken = entry?.taken === true || carried;
+  const vacant = entry?.vacated ? entry.ino : undefined;
+  return {
+    ino: vacant ?? (taken ? freshInode(path) : inodeOf(path)),
+    ...(taken && { taken }),
+  };
+}
+
 interface DirectoryStamp {
   ms: number;
   order: number;
@@ -354,18 +365,6 @@ function statTimes(
     mtime: new Date(mtime),
     atime: new Date(meta?.atimeMs ?? mtime),
     ctime: new Date(modified === undefined ? ctime : Math.max(ctime, modified)),
-  };
-}
-
-function vacatedAt(
-  path: string,
-  copyCommit?: MetaEntry['copyCommit']
-): MetaEntry & { ino: number } {
-  return {
-    path,
-    ino: inodeOf(`${path}\0${crypto.randomUUID()}`),
-    vacated: true,
-    ...(copyCommit && { copyCommit }),
   };
 }
 
@@ -1357,7 +1356,7 @@ export class OpfsFs implements KernelFs {
         : owner?.fifo
           ? 'fifo'
           : undefined;
-    const unique = kind === 'fifo' ? { ino: inodeOf(`${path}\0${crypto.randomUUID()}`) } : {};
+    const unique = kind === 'fifo' ? { ino: freshInode(path) } : {};
     const fields = kind ? { ...owned, ...unique, [kind]: true as const } : owned;
     if (fields) await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
   }
@@ -2143,6 +2142,71 @@ export class OpfsFs implements KernelFs {
     };
   }
 
+  private readonly carriedInodes = new Set<number>();
+
+  private async apart(
+    paths: readonly string[],
+    entries: Array<MetaEntry | undefined>
+  ): Promise<Array<MetaEntry | undefined>> {
+    if (this.carriedInodes.size === 0) return entries;
+    const shared = paths.filter(
+      (path, i) => entries[i]?.ino === undefined && this.carriedInodes.has(inodeOf(path))
+    );
+    if (shared.length === 0) return entries;
+    const live = new Set(
+      (await this.meta.all()).filter((entry) => !entry.vacated).map(({ ino }) => ino)
+    );
+    const doubled = shared.filter((path) => live.has(inodeOf(path)));
+    try {
+      await this.batched(
+        doubled.map((path) => ({
+          path,
+          change: (entry) =>
+            entry?.ino === undefined
+              ? { ...entry, path, ino: freshInode(path), taken: true }
+              : entry,
+        }))
+      );
+    } catch {
+      return entries;
+    }
+    for (const path of shared) this.carriedInodes.delete(inodeOf(path));
+    return this.meta.get(paths);
+  }
+
+  private async separateInodes(entries: readonly MetaEntry[]): Promise<void> {
+    const live = entries.filter((entry) => !entry.vacated && entry.ino !== undefined);
+    const holders = new Map<number | undefined, string>();
+    for (const { path, ino } of live) if (ino === inodeOf(path)) holders.set(ino, path);
+    const doubled: MetaEntry[] = [];
+    for (const entry of live) {
+      const holder = holders.get(entry.ino);
+      if (holder === undefined) holders.set(entry.ino, entry.path);
+      else if (holder !== entry.path && !this.deferred(entry.path)) doubled.push(entry);
+    }
+    await this.batched(
+      doubled.map((entry) => {
+        const { path } = entry;
+        const seen = JSON.stringify(entry);
+        return {
+          path,
+          change: (now) =>
+            now && JSON.stringify(now) === seen ? { ...now, ino: freshInode(path) } : now,
+        };
+      })
+    ).catch(nothing);
+    const guarded = new Set(entries.filter((e) => e.taken).map((e) => inodeOf(e.path)));
+    for (const [ino, path] of holders)
+      if (ino !== undefined && ino !== inodeOf(path) && !guarded.has(ino))
+        this.carriedInodes.add(ino);
+  }
+
+  private deferred(path: string): boolean {
+    for (const { from, to } of this.stalled.values())
+      if (within(path, from) || within(path, to)) return true;
+    return false;
+  }
+
   private linkStat(entry: MetaEntry): FsStat {
     const time = new Date(entry.mtimeMs ?? 0);
     return {
@@ -2237,11 +2301,11 @@ export class OpfsFs implements KernelFs {
     if (found.link) return this.owned(this.linkStat(found.link), found.path, found.link);
     const touched = this.timesOf(found.path);
     if (!this.owners) {
-      const [meta] = await this.meta.get([found.path]);
+      const [meta] = await this.apart([found.path], await this.meta.get([found.path]));
       return this.allowed(await this.statOf(found.path, found.handle as Handle, meta, touched));
     }
     const entries = await this.meta.get(chain(found.path));
-    const meta = entries.pop();
+    const [meta] = await this.apart([found.path], [entries.pop()]);
     const stat = await this.statOf(found.path, found.handle as Handle, meta, touched);
     const owner = ownOf(meta) ?? inherit(entries);
     return this.allowed({ ...stat, ...owner });
@@ -2841,7 +2905,8 @@ export class OpfsFs implements KernelFs {
     const [dir, children] = await this.listing(path);
     const base = dir === '/' ? '' : dir;
     const touched = children.map(([name]) => this.timesOf(`${base}/${name}`));
-    const metas = await this.meta.get(children.map(([name]) => `${base}/${name}`));
+    const paths = children.map(([name]) => `${base}/${name}`);
+    const metas = await this.apart(paths, await this.meta.get(paths));
     const handed = this.owners ? await this.handedTo(dir) : undefined;
     const owned = (stat: FsStat, entry: MetaEntry | undefined): FsStat =>
       handed ? { ...stat, ...(ownOf(entry) ?? handed) } : stat;
@@ -2860,8 +2925,11 @@ export class OpfsFs implements KernelFs {
     const read = exclusive || this.shared() ? (this.meta.fresh ?? this.meta.get) : this.meta.get;
     const [self, parent] = await read.call(this.meta, [path, parentOf(path)]);
     if (self?.link !== undefined) throw fsError('EEXIST', path);
-    if (exclusive && self && !self.vacated) await this.meta.remove([path]);
-    else if (self?.ino !== undefined) return self.ino;
+    if (exclusive && self && !self.vacated) {
+      await this.meta.remove([path]);
+      const [left] = self.taken ? await read.call(this.meta, [path]) : [];
+      if (left?.ino !== undefined) return left.ino;
+    } else if (self?.ino !== undefined) return self.ino;
     return this.childIdentity(path, parent);
   }
 
@@ -3295,7 +3363,7 @@ export class OpfsFs implements KernelFs {
     const stamp = sourceStat.isDirectory ? directoryStamp(now) : undefined;
     const moving = await this.movedOwner(source);
     const carry = (entry: MetaEntry | undefined): MetaEntry => ({
-      ino: inodeOf(source.path),
+      ino: (sourceStat.pathIno ? inodeOf : freshInode)(source.path),
       ...occupied(entry),
       ...moving,
       path: destination,
@@ -4206,7 +4274,9 @@ export class OpfsFs implements KernelFs {
             if (!missing(err) && (err as { name?: string }).name !== 'NotFoundError') return;
           }
           await this.meta.update(from, (current) =>
-            current?.vacated && current.ino === reservation.ino ? vacatedAt(from) : current
+            current?.vacated && current.ino === reservation.ino
+              ? vacatedAt(from, undefined, current.taken)
+              : current
           );
         }
         await this.retireIntent(intent);
@@ -4857,7 +4927,8 @@ export class OpfsFs implements KernelFs {
         }),
         mark
       );
-    } else if (mark) await this.meta.update(from, () => mark);
+    } else if (mark)
+      await this.meta.update(from, (entry) => ({ ...mark, ...(entry?.taken && { taken: true }) }));
     if (mark) await this.releaseSource(intent, from, to, mark.ino, rename.lock);
     else await this.retireIntent(intent);
     this.remote?.emit({ paths: [], trees: [], moved: { from, to } });
@@ -5246,7 +5317,7 @@ export class OpfsFs implements KernelFs {
         path: at,
         link: target,
         dir: parent.path,
-        ino: entry?.vacated && entry.ino !== undefined ? entry.ino : inodeOf(at),
+        ...linkInode(at, entry, this.carriedInodes.has(inodeOf(at))),
         mtimeMs: now,
         ctimeMs: now,
         ...fields,
@@ -5456,19 +5527,20 @@ export class OpfsFs implements KernelFs {
   async reconcile(): Promise<number> {
     if (this.remote && (await this.remote.peered())) {
       await this.orphans();
+      await this.separateInodes(await this.meta.all());
       return 0;
     }
     await this.finishRenames();
     let removed = 0;
     const entries = await this.meta.all();
+    await this.separateInodes(entries);
     const carried = new Set(entries.filter((e) => !e.vacated).map((e) => e.ino));
-    const deferred = [...this.stalled.values()];
     const checked = entries.filter(
       (e) =>
         !e.rename &&
         !e.copyStamp &&
         !(e.vacated && carried.has(inodeOf(e.path))) &&
-        !deferred.some((r) => within(e.path, r.from) || within(e.path, r.to))
+        !this.deferred(e.path)
     );
     const real = await this.present(
       checked.flatMap((e) => (e.link === undefined ? [e.path] : [e.path, parentOf(e.path)]))
@@ -5480,8 +5552,11 @@ export class OpfsFs implements KernelFs {
           : (await real(entry.path)) || !(await real(parentOf(entry.path)));
       if (!stale) continue;
       const seen = JSON.stringify(entry);
+      const own = inodeOf(entry.path);
+      const left =
+        entry.ino !== own && carried.has(own) ? vacatedAt(entry.path, undefined, true) : undefined;
       await this.meta.update(entry.path, (now) =>
-        now === undefined || JSON.stringify(now) === seen ? undefined : now
+        now === undefined || JSON.stringify(now) === seen ? left : now
       );
       removed++;
     }

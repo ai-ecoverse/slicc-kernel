@@ -55,10 +55,10 @@
      src/fs/opfs.ts OpfsFs.chmodIdentified 76bece34
      src/fs/opfs.ts OpfsFs.chmodBound 84856cee
      src/fs/opfs.ts OpfsFs.carried f0692f4a
-     src/fs/opfs.ts OpfsFs.moveTo ef403899
-     src/fs/opfs.ts OpfsFs.prepareCreation e7933717
+     src/fs/opfs.ts OpfsFs.moveTo 41b5b311
+     src/fs/opfs.ts OpfsFs.prepareCreation 2172bbfc
      src/fs/opfs.ts sidecar a1a26005
-     src/fs/meta.ts MemoryMeta.move 1362a971
+     src/fs/meta.ts MemoryMeta.move 6a5a7bb6
 *)
 EXTENDS Naturals
 
