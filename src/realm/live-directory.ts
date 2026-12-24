@@ -59,9 +59,18 @@ function moveView(a: Anchor, path: string): void {
   }
 }
 
+function mounted(node: LiveFsNode): boolean {
+  let at = node;
+  while (at !== at.mount.root) {
+    if (anchors.has(at) || at === at.parent) return false;
+    at = at.parent;
+  }
+  return true;
+}
+
 export function namedSource(node: LiveFsNode): LiveFsNode | undefined {
   const a = anchors.get(node);
-  if (!a?.source || anchor(a.source) || liveNodePath(a.source) !== a.route.root) return undefined;
+  if (!a?.source || !mounted(a.source) || liveNodePath(a.source) !== a.route.root) return undefined;
   const st = a.source.live.stat;
   return st && a.route.id === `${st.dev ?? 0}:${st.ino}` ? a.source : undefined;
 }
