@@ -19,7 +19,9 @@
                 a save in the background, a sync or the close, each a save.
    Look, Made   prepare: with no object, the step reads the file's size, waits, and makes one.
    Ask, Fill    AsyncRangedFile.fetch: the step asks for a page that isn't there and waits; what
-                it gets is the page as it was when it asked.
+                it gets is the page as it was when it asked. If the file was cut since Look, the
+                object ends where the file ends (Pages.ended), as in ChangeRing. Here the other
+                tab only writes, so the file never gets shorter.
    Renew        a write that grows the file saves what the node holds back before it asks whether
                 the root has room for more (VfsNode.through, flush). Renewed: they are in the
                 file and the write goes on with the object it chose. RenewFail: the node is dirty
@@ -56,7 +58,7 @@
      src/kernel/vfs-file.ts VfsNode.markDirty 5a6958d0
      src/kernel/vfs-file.ts VfsNode.flush 0d852cdc
      src/kernel/vfs-file.ts VfsNodes.rewritten 1f3a2dba
-     src/fs/ranged.ts AsyncRangedFile.fetch e9c3704d
+     src/fs/ranged.ts AsyncRangedFile.fetch 104bf48d
      src/fs/ranged.ts AsyncRangedFile.read c86671e1
      src/fs/ranged.ts AsyncRangedFile.write 6acfea29
      src/fs/ranged.ts AsyncRangedFile.writeBack 81aed5a9

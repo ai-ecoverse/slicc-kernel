@@ -255,6 +255,45 @@ test('a tab that reads a file by name or copies it while another tab writes past
   assert.deepEqual(await copied, ok('copy copied: ok\nrecord\n'));
 });
 
+const ROUNDS = 40;
+const rewriter = [
+  'import os',
+  "fd = os.open('/root/ap/log', os.O_RDWR)",
+  "while not os.path.exists('/root/ap/reading'): pass",
+  `for _ in range(${ROUNDS}):`,
+  '    os.ftruncate(fd, 0)',
+  "    os.pwrite(fd, b'record\\n', 0)",
+  '    os.fsync(fd)',
+  'os.close(fd)',
+  "open('/root/ap/done', 'w').close()",
+].join('\n');
+const rereader = [
+  'import os, collections',
+  'seen = collections.Counter()',
+  "open('/root/ap/reading', 'w').close()",
+  "while not os.path.exists('/root/ap/done'):",
+  "    with open('/root/ap/log', 'rb') as f: seen[f.read()] += 1",
+  "print(sorted(b for b in seen if b not in (b'', b'record\\n')), seen[b'record\\n'] > 0)",
+].join('\n');
+
+for (const holdFiles of [false, true])
+  test(`with one tab open, a program that reads a file while another program empties it and writes it again gets nothing or the record, never zeros${holdFiles ? ', with holdFiles' : ''}`, {
+    timeout: 600_000,
+  }, async (t) => {
+    const { page } = await booted(chrome, t, { worker: SLOW_HEAD, holdFiles });
+    await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
+    await installPackage(page, 'wasm-coreutils');
+    assert.deepEqual(
+      await sh(page, 'rm -rf /root/ap && mkdir -p /root/ap && : > /root/ap/log'),
+      ok()
+    );
+    const python = (source) =>
+      page.evaluate((s) => window.kernel.run(['python3', '-c', s], { cwd: '/' }), source);
+    const [wrote, read] = await Promise.all([python(rewriter), python(rereader)]);
+    assert.deepEqual(wrote, ok());
+    assert.deepEqual(read, ok('[] True\n'));
+  });
+
 test('a tab that joins while another tab is slow writing back its appends keeps every record of both exactly once (#1546 guard)', {
   timeout: 600_000,
 }, async (t) => {
