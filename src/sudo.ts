@@ -759,13 +759,13 @@ export class Sudo {
       await make(SUDOERS_D, () => fs.mkdir(SUDOERS_D, { recursive: true }));
   }
 
-  async trusted(path: string, allowMissing = false): Promise<boolean> {
+  async trusted(path: string, allowMissing = false, fs = this.o.fs): Promise<boolean> {
     const parts = path.split('/').filter(Boolean);
     let at = '/';
     for (let i = 0; ; i++) {
       let st: FsStat;
       try {
-        st = await this.o.fs.lstat(at);
+        st = await fs.lstat(at);
       } catch (err) {
         return (
           allowMissing &&
@@ -870,17 +870,17 @@ export class Sudo {
     }
   }
 
-  private async policyFile(path: string): Promise<PolicyFile> {
+  private async policyFile(path: string, fs: KernelFs): Promise<PolicyFile> {
     const skipped = (message: string) => ({ path, rules: [], problems: [{ message }], ok: false });
-    if (!(await this.o.fs.lstat(path).catch(() => undefined))) {
+    if (!(await fs.lstat(path).catch(() => undefined))) {
       return { path, rules: [], problems: [], ok: false };
     }
-    if (!(await this.trusted(path))) {
+    if (!(await this.trusted(path, false, fs))) {
       return skipped("it must be root's, no symlink, and writable by root only");
     }
     let text: string;
     try {
-      text = await this.o.fs.readFile(path);
+      text = await fs.readFile(path);
     } catch (err) {
       const code = (err as { code?: unknown }).code;
       return skipped(`it can't be read (${typeof code === 'string' ? code : 'error'})`);
@@ -889,17 +889,17 @@ export class Sudo {
     return { path, rules, defaults, problems: errors, ok: true };
   }
 
-  private async policy(): Promise<PolicyFile[]> {
-    const files = [await this.policyFile(SUDOERS)];
-    const names = await this.o.fs.readdir(SUDOERS_D).catch(() => [] as string[]);
-    if (names.length > 0 && !(await this.trusted(SUDOERS_D))) {
+  private async policy(fs = this.o.fs): Promise<PolicyFile[]> {
+    const files = [await this.policyFile(SUDOERS, fs)];
+    const names = await fs.readdir(SUDOERS_D).catch(() => [] as string[]);
+    if (names.length > 0 && !(await this.trusted(SUDOERS_D, false, fs))) {
       const message = "it must be root's and writable by root only";
       files.push({ path: SUDOERS_D, rules: [], problems: [{ message }], ok: false });
       return files;
     }
     for (const name of [...names].sort()) {
       if (name.startsWith('.') || name.endsWith('~')) continue;
-      files.push(await this.policyFile(`${SUDOERS_D}/${name}`));
+      files.push(await this.policyFile(`${SUDOERS_D}/${name}`, fs));
     }
     return files;
   }
@@ -908,27 +908,27 @@ export class Sudo {
     caller: SudoCaller
   ): Promise<{ rules: Rule[]; defaults: DefaultsEntry[] }> {
     const files = await this.policy();
-    const detailed = caller.cred.euid === 0;
-    let skipped = 0;
+    let hidden = 0;
     for (const { path, problems } of files) {
+      const detailed = caller.cred.euid === 0 && (caller.folders?.has(path) ?? true);
       for (const problem of problems) {
         const text =
           problem.line === undefined
             ? `sudo: ${path} skipped: ${problem.message}`
             : `sudo: ${path}:${problem.line}: line skipped: ${problem.message}`;
         this.warn(text);
-        skipped++;
         if (detailed) await caller.report?.(text);
+        else hidden++;
       }
     }
-    if (!detailed && skipped > 0) await caller.report?.(skippedNotice(skipped));
+    if (hidden > 0) await caller.report?.(skippedNotice(hidden));
     return {
       rules: files.flatMap((f) => f.rules),
       defaults: files.flatMap((f) => f.defaults ?? []),
     };
   }
 
-  async check(cred: Cred, call: VisudoCall): Promise<VisudoResult> {
+  async check(cred: Cred, call: VisudoCall, fs = this.o.fs): Promise<VisudoResult> {
     const lines: VisudoResult['lines'] = [];
     let ok = true;
     const report = ({ path, problems, ok: read }: PolicyFile) => {
@@ -957,7 +957,7 @@ export class Sudo {
       const hint = 'check the policy as root (sudo visudo -c), or a file with visudo -c -f <file>';
       return { lines: [[2, `visudo: ${SUDOERS}: Permission denied: ${hint}`]], ok: false };
     }
-    const files = await this.policy();
+    const files = await this.policy(fs);
     for (const file of files) report(file);
     values(files.flatMap((f) => f.defaults ?? []));
     return { lines, ok };

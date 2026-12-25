@@ -290,7 +290,8 @@ function lookups(p: Places): Pick<View, Looks> {
     links: (path) => mayLink(open, path),
     mayMatchDirectory: bound(open, 'mayMatchDirectory'),
     commandTarget:
-      commandTarget && ((path) => p.look(path, true, (at) => commandTarget.call(open, at))),
+      commandTarget &&
+      ((path) => p.look(path, true, (at) => commandTarget.call(open, at)).catch(absent)),
     pread: pread && ((path, ...rest) => p.read(path, (at) => pread.call(open, at, ...rest))),
   };
 }

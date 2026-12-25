@@ -212,6 +212,14 @@ test("a client's own calls find only what is on the list, after links, and modes
 });
 
 const SHELL = [
+  [
+    'ls -a /dev/pts; ls /proc/sys; ls /proc/self/ | head -2; ls /sys/class; cd /proc && ls . > /srv/work/in/ps; cd /srv/work; ls /proc > /dev/null && echo listed; wc -l < in/ps | tr 0-9 n | cut -c1; rm in/ps',
+    '.\n..\nfs\nkernel\ncmdline\ncomm\ntty\nlisted\nn\n',
+  ],
+  [
+    'test -r out || test -r /srv/other/secret || test -r /srv/top || test -r near && echo near',
+    'near\n',
+  ],
   ['cat in/file near', 'inside\ninside\n'],
   ['ls /srv; ls', 'work\nin\nlocked\nnear\nout\noutdir\n'],
   ['cd /srv && ls && cd work/in && pwd && cat ../near', 'work\n/srv/work/in\ninside\n'],
@@ -464,6 +472,10 @@ test('a program off the list is not found, by name, by path, through a link or a
   assert.equal((await few.sh('own 2> /dev/null; echo $?')).stdout, '127\n');
   assert.equal(await code(few.client.run(['own'], { cwd: '/' })), 'ENOENT');
   assert.equal(await code(few.client.fs.readFile('/usr/bin/own')), 'ENOENT');
+  const shown = await few.sh(
+    'cat /usr/bin/own; cat < /usr/bin/own; cp /usr/bin/own copied; cat copied'
+  );
+  assert.equal(shown.stdout, '', shown.stderr);
 });
 
 test('processes keep the list after their parent and their connection are gone, on a terminal and through sudo', async (t) => {
@@ -504,6 +516,46 @@ test('processes keep the list after their parent and their connection are gone, 
   await client.close();
   await kernel.writeFile('/srv/work/go', '');
   assert.equal(await written('/srv/work/late'), `${nothing(uid)}end\n`);
+});
+
+test('visudo and the notices of sudo tell only about policy files on the list, and sudo still follows all of them', async (t) => {
+  const { root, connect } = await boot(t);
+  await root(`
+    printf 'Defaults unused\\n' >> /etc/sudoers
+    printf 'Defaults timestamp_timeout=123\\nnot a rule\\nNOPASSWD cone Cmnd /usr/bin/id\\n' > /etc/sudoers.d/private
+    printf 'nor this\\n' > /etc/sudoers.d/shared
+    chmod 440 /etc/sudoers /etc/sudoers.d/*
+  `);
+  const all = ['/etc/sudoers', '/etc/sudoers.d/private', '/etc/sudoers.d/shared'];
+  const count = (n) => new RegExp(`^sudo: ${n} policy lines? or files? (was|were) skipped`, 'm');
+  for (const [folders, shown] of [
+    [undefined, all],
+    [['/etc'], all],
+    [['/etc/sudoers'], ['/etc/sudoers']],
+    [
+      ['/etc/sudoers', '/etc/sudoers.d/shared'],
+      ['/etc/sudoers', '/etc/sudoers.d/shared'],
+    ],
+    [[], []],
+  ]) {
+    const { sh } = await connect({
+      user: 'root',
+      folders: folders && [...folders, ...FOLDERS],
+    });
+    const named = (text) => all.filter((path) => new RegExp(`${path}:\\d`).test(text));
+    const checked = await sh('visudo -c');
+    const said = checked.stdout + checked.stderr;
+    assert.deepEqual(named(said), shown, said);
+    assert.equal(said.includes('timestamp_timeout=123'), shown.includes(all[1]), said);
+    if (shown.length === 0) assert.equal(said, `visudo: /etc/sudoers: ${GONE}\n`);
+    const ran = await sh('sudo id -u');
+    assert.equal(ran.stdout, '0\n', ran.stderr);
+    assert.deepEqual(named(ran.stderr), shown, ran.stderr);
+    if (shown.length < all.length) assert.match(ran.stderr, count(all.length - shown.length));
+    else assert.doesNotMatch(ran.stderr, count('\\d'));
+  }
+  const limited = await connect({ folders: ['/etc/sudoers', ...FOLDERS] });
+  assert.equal((await limited.sh('sudo -n /usr/bin/id -u')).stdout, '0\n');
 });
 
 test('/proc, ps, traces and the mount list do not lead to or name what is off the list', async (t) => {

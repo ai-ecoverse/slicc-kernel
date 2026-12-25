@@ -4502,7 +4502,7 @@ export class Launcher {
   ): Promise<VisudoResult> {
     if (folders && !folders.has(SUDOERS) && call.files === undefined)
       return { lines: [[2, `visudo: ${SUDOERS}: No such file or directory`]], ok: false };
-    return this.sudoer.check(this.credOf(pid), call);
+    return this.sudoer.check(this.credOf(pid), call, folders && this.seen(folders).fs);
   }
 
   private async bindSpawnCwd(req: ChildSpawnRequest, cwd: { slot: number | undefined }) {
