@@ -422,6 +422,59 @@ for (const [kind, open] of [
   });
 }
 
+for (const [kind, open] of [
+  ['in memory', async () => new MemoryMeta()],
+  ['in IndexedDB', () => openMeta(`ino-${crypto.randomUUID()}`, indexedDB)],
+]) {
+  test(`a file made again at a name whose removal was refused never has the number of the file renamed from it (${kind})`, async (t) => {
+    const { meta, start, first } = await withUsers(t, { meta: await open() });
+    const make =
+      'mkdir -p /work/d; for f in a d/a; do echo old > /work/$f; mv /work/$f /work/$f.was; echo new > /work/$f; done; mv /work/d/a.was /work/da';
+    assert.equal((await first.run(['bash', '-c', make])).stderr, '');
+    await settled(first);
+    const { state, store } = filling(meta);
+    state.full = false;
+    const kernel = await start(store);
+    const run = async (script, on = kernel) => {
+      const { status, stdout, stderr } = await on.run(['bash', '-c', script]);
+      return `${status} ${stdout}${stderr}`;
+    };
+    const pairs = [
+      ['/work/a', '/work/a.was'],
+      ['/work/d/a', '/work/da'],
+    ];
+    const distinct = async (on, step, some = pairs) => {
+      for (const pair of some) {
+        const { stdout } = await on.run(['stat', '-c', '%i', ...pair]);
+        const [one, two] = stdout.trim().split('\n');
+        assert.ok(one && two && one !== two, `${step}: ${pair} are ${one} and ${two}`);
+      }
+    };
+    const again = async (step) => {
+      for (const pair of pairs) {
+        await kernel.writeFile(pair[0], 'again\n');
+        await distinct(kernel, step, [pair]);
+      }
+    };
+    await distinct(kernel, 'before');
+
+    state.full = true;
+    for (const step of ['removed', 'removed twice']) {
+      assert.equal(await run('rm /work/a && rm -r /work/d'), '0 ');
+      await again(step);
+    }
+    state.full = false;
+    assert.equal(await run('touch /work/other; chmod 600 /work/other'), '0 ');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await distinct(kernel, 'stored again');
+    assert.equal(await run('rm /work/a && rm -r /work/d'), '0 ');
+    await again('removed with a store');
+    assert.equal(await run('cp /work/a.was /work/a && cat /work/a'), '0 old\n');
+    await settled(kernel);
+    await distinct(await start(), 'started again');
+  });
+}
+
 test('rm of a link that only the refused metadata holds still fails, and the link stays', async (t) => {
   const { meta, start, first } = await withUsers(t);
   await first.writeFile('/work/f', 'x');

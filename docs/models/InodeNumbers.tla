@@ -33,18 +33,24 @@
    rows that name one number a fresh one, and with FixLook it notes the numbers no taken row
    guards (carried) for Look to compare.
 
+   With Refuse the store may refuse the metadata of a removal (RemF). The files are gone, so the tab
+   hides the rows that stay in its memory (mem, KeptRights.removed) and reads what the removal would
+   have left there, with FixRefused also the taken marks, even if the file with the number goes too:
+   the rows are written one by one, so another tab may still see that file's row. Before its next move or removal lands it
+   writes those rows (Sweep). A tab that stops forgets them; the rows in the store still say taken.
+
    Unique: while the kernel runs, no two names show one number (Shown: what stat answers, which
    is Look's answer). Kept: a file renamed while its row stays has the number it had.
 
    Configurations: InodeNumbers (two tabs, stops and starts) and InodeNumbersSaved (metadata of
-   an older kernel) hold. Broken: one for each guard, and BrokenReach* show that a mark is taken
+   an older kernel) and InodeNumbersRefused (at most one refused removal) hold. Broken: one for each guard, and BrokenReach* show that a mark is taken
    over, that a number comes home and that Look finds a pair.
 
    Bounds: Ops operations and two tabs; a fresh number is one no row, tab or carried has. Left
    out: folders' own numbers and childIdentity, which only add fresh numbers; a rename of d with
    something at dx; the copy of a rename without a move (RenameJournal); writers outside the
    kernel; a tab that starts while another runs, which does FixSplit and FixLook but not the
-   removal of stale rows; the row FixSplit changed, which the same start does not remove.
+   removal of stale rows; a start whose writes are refused; the row FixSplit changed, which the same start does not remove.
 
    Code (compared with this model; `npm run models -- --stamp InodeNumbers` after comparing again):
      src/fs/meta.ts rowsAfterMove 185fb6a4
@@ -53,6 +59,8 @@
      src/fs/meta.ts IndexedDbMeta.moveTree cbf4fd83
      src/fs/meta.ts IndexedDbMeta.removeFile 63a2051d
      src/fs/meta.ts IndexedDbMeta.removeNow 11834e94
+     src/fs/kept-rights.ts KeptRights.removed 5ed767c2
+     src/fs/kept-rights.ts KeptRights.sweepRows 5800a296
      src/fs/opfs.ts OpfsFs.moveTo 41b5b311
      src/fs/opfs.ts OpfsFs.apart ad4b167c
      src/fs/opfs.ts OpfsFs.separateInodes 18fc1a0a
@@ -62,7 +70,8 @@
 *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Ops, Saved, FixTaken, FixRemove, FixStale, FixSplit, FixLook, FixLost, Reach
+CONSTANTS Ops, Saved, FixTaken, FixRemove, FixStale, FixSplit, FixLook, FixLost, Reach,
+          Refuse, FixRefused
 
 Names == {"dp", "dx", "ep", "k"}
 Tabs == {1, 2}
@@ -72,17 +81,22 @@ Row(i, t) == [here |-> TRUE, vac |-> FALSE, ino |-> i, taken |-> t]
 Mark(i, t) == [here |-> TRUE, vac |-> TRUE, ino |-> i, taken |-> t]
 Idle == [op |-> "idle", a |-> "k", b |-> "k", was |-> 0]
 
-VARIABLES at, row, tab, ops, on, carried, kept, reached
-vars == <<at, row, tab, ops, on, carried, kept, reached>>
+VARIABLES at, row, tab, ops, on, carried, kept, reached, mem, refused
+vars == <<at, row, tab, ops, on, carried, kept, reached, mem, refused>>
 
-Number(n) == IF row[n].ino # 0 THEN row[n].ino ELSE H[n]
-Free == (5..24) \ ({row[n].ino : n \in Names} \cup {tab[t].was : t \in Tabs} \cup carried)
+NoMem == [on |-> FALSE, seen |-> None, left |-> None]
+Clean == [n \in Names |-> NoMem]
+View(t, n) == IF mem[t][n].on /\ mem[t][n].seen = row[n] THEN mem[t][n].left ELSE row[n]
+Number(t, n) == IF View(t, n).ino # 0 THEN View(t, n).ino ELSE H[n]
+Free == (5..24) \ ({row[n].ino : n \in Names} \cup {tab[t].was : t \in Tabs} \cup carried
+                   \cup {mem[t][n].left.ino : t \in Tabs, n \in Names})
 Fresh(k) == CHOOSE i \in Free : Cardinality({j \in Free : j < i}) = k
-Holds(i) == \E n \in Names : row[n].here /\ ~row[n].vac /\ row[n].ino = i
-Pair(n) == FixLook /\ row[n].ino = 0 /\ H[n] \in carried /\ Holds(H[n])
-Shown(n) == IF Pair(n) THEN 1000 + H[n] ELSE Number(n)
+Holds(t, i) == \E n \in Names : View(t, n).here /\ ~View(t, n).vac /\ View(t, n).ino = i
+Pair(t, n) == FixLook /\ View(t, n).ino = 0 /\ H[n] \in carried /\ Holds(t, H[n])
+Shown(t, n) == IF Pair(t, n) THEN 1000 + H[n] ELSE Number(t, n)
 
 Init ==
+  /\ mem = [t \in Tabs |-> Clean] /\ refused = FALSE
   /\ ops = 0 /\ carried = {} /\ kept = TRUE /\ reached = {}
   /\ tab = [t \in Tabs |-> Idle]
   /\ on = ~Saved
@@ -105,8 +119,8 @@ Make(t, n) ==
   /\ Begin(t) /\ n \notin at
   /\ at' = at \cup {n}
   /\ ops' = ops + 1
-  /\ reached' = IF Reach /\ row[n].vac /\ row[n].taken THEN reached \cup {"mark"} ELSE reached
-  /\ UNCHANGED <<row, tab, on, carried, kept>>
+  /\ reached' = IF Reach /\ View(t, n).vac /\ View(t, n).taken THEN reached \cup {"mark"} ELSE reached
+  /\ UNCHANGED <<row, tab, on, carried, kept, mem, refused>>
 
 Landed(r, n, over, fresh) ==
   IF ~r.here THEN (IF over.taken /\ FixTaken THEN Row(fresh, TRUE) ELSE None)
@@ -118,24 +132,25 @@ MoveP(t, a, b) ==
   /\ Begin(t) /\ a # b /\ a \in at
   /\ at' = (at \ {a}) \cup {b}
   /\ tab' = [tab EXCEPT ![t] = [op |-> "move", a |-> a, b |-> b,
-                               was |-> IF Pair(a) THEN Fresh(0) ELSE Number(a)]]
-  /\ row' = IF Pair(a) THEN [row EXCEPT ![a] = Row(Fresh(0), TRUE)] ELSE row
+                               was |-> IF Pair(t, a) THEN Fresh(0) ELSE Number(t, a)]]
+  /\ row' = IF Pair(t, a) THEN [row EXCEPT ![a] = Row(Fresh(0), TRUE)] ELSE row
   /\ ops' = ops + 1
-  /\ UNCHANGED <<on, carried, kept, reached>>
+  /\ UNCHANGED <<on, carried, kept, reached, mem, refused>>
 
 MoveM(t) ==
   /\ tab[t].op = "move"
+  /\ mem[t] = Clean
   /\ LET a == tab[t].a
          b == tab[t].b
          src == Row(IF FixLost /\ row[a].ino = 0 /\ tab[t].was # H[a]
-                    THEN Fresh(2) ELSE Number(a), FALSE)
+                    THEN Fresh(2) ELSE Number(t, a), FALSE)
          to == Landed(src, b, row[b], Fresh(0))
          left == Mark(Fresh(1), FixTaken /\ (row[a].taken \/ to.ino = H[a]))
      IN /\ row' = [row EXCEPT ![a] = left, ![b] = to]
         /\ reached' = IF Reach /\ row[b].taken /\ to.ino = H[b] THEN reached \cup {"home"} ELSE reached
-        /\ kept' = (kept /\ (Number(a) = tab[t].was => to.ino = tab[t].was))
+        /\ kept' = (kept /\ (Number(t, a) = tab[t].was => to.ino = tab[t].was))
   /\ tab' = [tab EXCEPT ![t] = Idle]
-  /\ UNCHANGED <<at, ops, on, carried>>
+  /\ UNCHANGED <<at, ops, on, carried, mem, refused>>
 
 Below(f) == IF f = "d" THEN {"dp", "dx"} ELSE {"ep"}
 
@@ -145,10 +160,11 @@ DirP(t, f, g) ==
   /\ at' = (at \ Below(f)) \cup (IF f = "d" THEN {"ep"} ELSE {"dp"})
   /\ tab' = [tab EXCEPT ![t] = [op |-> "dir", a |-> f, b |-> g, was |-> 0]]
   /\ ops' = ops + 1
-  /\ UNCHANGED <<row, on, carried, kept, reached>>
+  /\ UNCHANGED <<row, on, carried, kept, reached, mem, refused>>
 
 DirM(t) ==
   /\ tab[t].op = "dir"
+  /\ mem[t] = Clean
   /\ LET a == IF tab[t].a = "d" THEN "dp" ELSE "ep"
          b == IF tab[t].a = "d" THEN "ep" ELSE "dp"
          other == IF b = "dp" /\ row["dx"].here
@@ -160,7 +176,7 @@ DirM(t) ==
                          THEN Mark(Fresh(1), TRUE) ELSE None,
                   !["dx"] = other]
   /\ tab' = [tab EXCEPT ![t] = Idle]
-  /\ UNCHANGED <<at, ops, on, carried, kept, reached>>
+  /\ UNCHANGED <<at, ops, on, carried, kept, reached, mem, refused>>
 
 RemP(t, ns) ==
   /\ Begin(t) /\ ns \cap at # {}
@@ -169,10 +185,11 @@ RemP(t, ns) ==
        [op |-> IF ns = {"dp", "dx"} THEN "remdir" ELSE "rem",
         a |-> CHOOSE n \in ns : TRUE, b |-> "k", was |-> 0]]
   /\ ops' = ops + 1
-  /\ UNCHANGED <<row, on, carried, kept, reached>>
+  /\ UNCHANGED <<row, on, carried, kept, reached, mem, refused>>
 
 RemM(t) ==
   /\ tab[t].op \in {"rem", "remdir"}
+  /\ mem[t] = Clean
   /\ LET ns == IF tab[t].op = "remdir" THEN {"dp", "dx"} ELSE {tab[t].a}
          dying == {row[n].ino : n \in ns}
      IN row' = [n \in Names |->
@@ -180,19 +197,38 @@ RemM(t) ==
           ELSE IF FixRemove /\ row[n].taken /\ H[n] \notin dying
                THEN Mark(Fresh(H[n]), TRUE) ELSE None]
   /\ tab' = [tab EXCEPT ![t] = Idle]
-  /\ UNCHANGED <<at, ops, on, carried, kept, reached>>
+  /\ UNCHANGED <<at, ops, on, carried, kept, reached, mem, refused>>
+
+RemF(t) ==
+  /\ Refuse /\ ~refused /\ tab[t].op \in {"rem", "remdir"}
+  /\ LET ns == IF tab[t].op = "remdir" THEN {"dp", "dx"} ELSE {tab[t].a}
+     IN mem' = [mem EXCEPT ![t] = [n \in Names |->
+          IF n \notin ns \/ ~(row[n].here \/ View(t, n).here) THEN mem[t][n]
+          ELSE [on |-> TRUE, seen |-> row[n],
+                left |-> IF FixRefused /\ View(t, n).taken
+                         THEN Mark(Fresh(H[n]), TRUE) ELSE None]]]
+  /\ tab' = [tab EXCEPT ![t] = Idle]
+  /\ refused' = TRUE
+  /\ UNCHANGED <<at, row, ops, on, carried, kept, reached>>
+
+Sweep(t, n) ==
+  /\ mem[t][n].on
+  /\ row' = [row EXCEPT ![n] = View(t, n)]
+  /\ mem' = [mem EXCEPT ![t][n] = NoMem]
+  /\ UNCHANGED <<at, tab, ops, on, carried, kept, reached, refused>>
 
 Look(t, n) ==
-  /\ on /\ tab[t].op = "idle" /\ ~Renaming /\ n \in at /\ Pair(n)
+  /\ on /\ tab[t].op = "idle" /\ ~Renaming /\ n \in at /\ Pair(t, n)
   /\ row' = [row EXCEPT ![n] = Row(Fresh(0), TRUE)]
   /\ reached' = IF Reach THEN reached \cup {"pair"} ELSE reached
-  /\ UNCHANGED <<at, tab, ops, on, carried, kept>>
+  /\ UNCHANGED <<at, tab, ops, on, carried, kept, mem, refused>>
 
 Stop(t) ==
   /\ tab[t].op # "idle"
   /\ tab' = [tab EXCEPT ![t] = Idle]
   /\ on' = (tab[t].op # "dir")
-  /\ UNCHANGED <<at, row, ops, carried, kept, reached>>
+  /\ mem' = [mem EXCEPT ![t] = Clean]
+  /\ UNCHANGED <<at, row, ops, carried, kept, reached, refused>>
 
 Rank(n) == IF row[n].ino = H[n] THEN 0 ELSE H[n]
 Second(n) ==
@@ -215,20 +251,21 @@ Start ==
              \ {H[n] : n \in {m \in Names : split[m].taken}}
   /\ on' = TRUE
   /\ ops' = IF on THEN ops + 1 ELSE ops
-  /\ UNCHANGED <<at, tab, kept, reached>>
+  /\ mem' = [t \in Tabs |-> Clean]
+  /\ UNCHANGED <<at, tab, kept, reached, refused>>
 
 Next ==
   \/ Start
   \/ \E t \in Tabs :
-       \/ MoveM(t) \/ DirM(t) \/ RemM(t) \/ Stop(t)
+       \/ MoveM(t) \/ DirM(t) \/ RemM(t) \/ RemF(t) \/ Stop(t)
        \/ DirP(t, "d", "e") \/ DirP(t, "e", "d")
        \/ RemP(t, {"dp", "dx"})
-       \/ \E n \in Names : Make(t, n) \/ RemP(t, {n}) \/ Look(t, n)
+       \/ \E n \in Names : Make(t, n) \/ RemP(t, {n}) \/ Look(t, n) \/ Sweep(t, n)
        \/ \E a, b \in Names : MoveP(t, a, b)
 
 Spec == Init /\ [][Next]_vars
 
-Unique == on /\ ~Renaming => \A a, b \in at : a # b => Shown(a) # Shown(b)
+Unique == on /\ ~Renaming => \A t \in Tabs, a, b \in at : a # b => Shown(t, a) # Shown(t, b)
 Kept == kept
 NotReachMark == "mark" \notin reached
 NotReachHome == "home" \notin reached
