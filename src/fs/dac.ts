@@ -16,6 +16,7 @@ import {
   X_OK,
 } from './access.ts';
 import { generatedDev } from './dev-removal.ts';
+import type { Folders } from './folders.ts';
 import { chain, inGroup } from './owners.ts';
 import {
   type CreateTarget,
@@ -130,6 +131,7 @@ export interface Guard {
   start?: string | undefined;
   tag?: string | undefined;
   links?: number | undefined;
+  folders?: Folders | undefined;
   reported?: Set<string>;
 }
 

@@ -337,6 +337,7 @@ export interface ConnectOptions {
   spawn?: boolean;
   network?: boolean;
   readonly?: boolean;
+  folders?: readonly string[];
   requests?: EmbedderHook | 'attach';
   devices?: DeviceHook | 'attach';
 }

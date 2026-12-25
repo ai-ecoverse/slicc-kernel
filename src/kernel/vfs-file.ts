@@ -799,11 +799,11 @@ export class VfsNodes implements UnlinkHolder {
     for (const [nodes, node] of held) await node.serial(async () => nodes.displaced(path, node));
   }
 
-  async createNew(path: string, owner: NewOwner): Promise<boolean> {
+  async createNew(path: string, owner: NewOwner, into?: CheckedParent): Promise<boolean> {
     const { createExclusive } = this.fs as Partial<Pick<KernelFs, 'createExclusive'>>;
     if (!createExclusive) throw fsError('ENOTSUP', path);
     try {
-      await this.claimed(path, () => createExclusive.call(this.fs, path, owner), true);
+      await this.claimed(path, () => createExclusive.call(this.fs, path, owner, into), true);
       return true;
     } catch (err) {
       if (errCode(err) !== 'EEXIST') throw err;

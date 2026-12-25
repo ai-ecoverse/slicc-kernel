@@ -92,7 +92,7 @@ A `Terminal` has `pid`, `write(data)`, `resize(cols, rows)`, `signal(name)`, `cl
 
 ### Other tabs and workers
 
-`kernel.connect({ user, tag, sudo, spawn, network, readonly }?)` makes a `MessagePort` for another client of the same kernel. Hand it to a worker, or through a `SharedWorker` to another tab. `attachKernel(port)` turns it into a client:
+`kernel.connect({ user, tag, sudo, spawn, network, readonly, folders }?)` makes a `MessagePort` for another client of the same kernel. Hand it to a worker, or through a `SharedWorker` to another tab. `attachKernel(port)` turns it into a client:
 
 ```js
 import { attachKernel } from '@ai-ecoverse/slicc-kernel';
@@ -104,7 +104,7 @@ await client.fs.writeFile('/tmp/note.txt', 'hello');
 
 All clients share one process table, so a terminal on the page can `ps` and `kill` what a worker started. A client has `spawn`, `run`, `openTerminal`, `ps`, `kill`, `fs` (with `watch`), `fetch`, `trace`, mounts and `close`. A port made with `user` is bound to that user; without it, the client is root.
 
-Four more options keep rights from a connection. They hold for every process it starts, also after it closes, and other connections of the same user keep theirs:
+Five more options keep rights from a connection. They hold for every process it starts, also after it closes, and other connections of the same user keep theirs:
 
 | option | |
 | --- | --- |
@@ -112,12 +112,34 @@ Four more options keep rights from a connection. They hold for every process it 
 | `spawn: false` | the client can't start programs (`run`, `spawn`, `openTerminal`, `sudoRun`); files still work |
 | `network: false` | programs get no network: no TCP or UDP, no Unix sockets (abstract ones included), no loopback, proxy, facades, name lookups beyond `/etc/hosts`, `fetch` or WebSocket, and no `mount`. An unnamed `socketpair` still works, as a pipe does. The client's `dial`, `fetch` and mounts are refused too, and so is installing a crontab |
 | `readonly: true` | the client can only read and watch files. `readFile` takes regular files on the root and on `tmpfs`; on any other mount it fails with `ENOTSUP`, while `stat`, `lstat` and `realpath` work there too. A link on the root into such a mount changes nothing: `readFile` still fails with `ENOTSUP`. In a directory the user can't search, all four fail with `EACCES`, which comes before `ENOTSUP` |
+| `folders: [paths]` | the client and its programs find only what is in these folders (see [A connection limited to folders](#a-connection-limited-to-folders)) |
 
-A kernel says which of them it enforces: `kernel.supports('connect-sudo-false')`, `'connect-spawn-false'`, `'connect-network-false'` and `'connect-readonly'`. With an option its worker doesn't enforce, `connect` fails with `ENOSYS`. A kernel from before these options has no `supports` and ignores them, so check first if you rely on one.
+A kernel says which of them it enforces: `kernel.supports('connect-sudo-false')`, `'connect-spawn-false'`, `'connect-network-false'`, `'connect-readonly'` and `'connect-folders'`. With an option its worker doesn't enforce, `connect` fails with `ENOSYS`. A kernel from before these options has no `supports` and ignores them, so check first if you rely on one.
 
 They aren't a boundary between a user's own programs. The connection still acts as its user, so unless it's read-only it can change that user's files, such as `~/.bashrc`, and with `sudo: false` its programs can drive the user's other running programs, such as a `screen` session. A root connection can change the `sudo` policy itself. For a real boundary, use a separate user without `sudo` rights.
 
 In a page, `network: false` also needs a declaration from the code that makes the kernel. Serve `kernel-worker.js`, `process-worker.js` and `driver-worker.js` with the `Content-Security-Policy` in `WORKER_POLICY`, or a tighter one, and pass the policy you serve for each to `createKernel({ workerPolicy: { kernel, process, driver } })`. The page then reads the process and driver scripts and hands them to the kernel worker, which requests nothing itself. Do both: with the policy but no declaration, the kernel worker can't read them. A policy that allows more than `WORKER_POLICY`, such as the page's own origin for scripts or connections, is too wide. If one is missing or too wide, `kernel.supports('connect-network-false')` is false and `connect` rejects with `NetworkPolicyError` and makes no port. The kernel checks the declaration, not what the browser applies. Node and Cloudflare don't need it, and the Node entry is for tests, not a browser sandbox. The page's own hooks, such as `requests` and `sealed`, still answer these programs: a hook that uses the network decides by its caller.
+
+#### A connection limited to folders
+
+```js
+if (!kernel.supports('connect-folders')) throw new Error('this kernel cannot limit a connection');
+const port = await kernel.connect({
+  user: 'cone',
+  folders: ['/srv/project', '/tmp', '/usr', '/bin', '/etc', '/node_modules'],
+});
+```
+
+- **Everything else is missing.** Outside the list a name fails with `ENOENT`, as if it weren't there. The check comes after links are resolved, so a link that leads off the list finds nothing, and neither does a link that is itself off the list.
+- **Modes still apply.** The list gives no rights. In its folders the user can do what owners and modes allow.
+- **Listings** show only names on the list, and the directories above them. Those can be entered and listed, but not changed. The mount list and watches are cut the same way.
+- **Programs keep the list:** every child, whatever kind of program it is, what `sudo` runs, and what is still running after the connection closes. A `sudo` request carries it as `folders`, so `sudoRun` keeps it too.
+- **A program runs only if its package is on the list**, and a shell looks for it in `/usr/bin`. Many programs also expect `/tmp` and `/etc`.
+- **Nothing is left behind.** `crontab`, `mount` and `umount`, and the client's `mount`, `umount`, `serveCdp` and `serveFacade` are refused and start nothing. `/etc/crontab`, `/var/spool/cron` and `/etc/fstab` can't be changed even when they are on the list.
+- **The list never changes** while the connection exists. Give each folder by its own path, not through a link: a link isn't followed to find a folder. A folder that doesn't exist yet can be listed. With `[]` the connection finds nothing.
+- **`/dev`, `/proc` and `/sys` stay**, because the kernel makes them. Links in `/proc` that lead off the list don't work, and `/dev/shm` is a folder like any other. A process of the same user outside the connection still shows in `ps`, with its arguments.
+
+It limits files only. A program can still reach the user's other programs over the network and abstract sockets, or signal them, so add `network: false` and use a user of its own if that matters. It needs `users: 'enforce'`; in the other modes `supports` is false and `connect` fails with `ENOSYS`.
 
 ### Headless in Node, for tests
 

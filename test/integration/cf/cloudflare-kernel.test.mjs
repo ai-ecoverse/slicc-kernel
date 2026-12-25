@@ -66,7 +66,7 @@ describe('the real kernel in a Durable Object with processes in Dynamic Workers'
     assert.ok(Array.isArray(r.mounts));
   });
 
-  test('connect takes sudo: false, spawn: false, network: false and readonly: true', async (t) => {
+  test('connect takes sudo: false, spawn: false, network: false, folders and readonly: true', async (t) => {
     if (skipped(t)) return;
     const argv = ['fake', 'out'];
     const replay = {
@@ -94,7 +94,14 @@ describe('the real kernel in a Durable Object with processes in Dynamic Workers'
     for (const via of ['fetch', 'dial', 'mount'])
       assert.equal((await limited({ network: false }, { via })).code, 'EPERM', via);
     const { supports } = await limited({}, { via: 'supports' });
-    assert.deepEqual(supports, [true, false]);
+    assert.deepEqual(supports, [true, true, false]);
+    const folders = ['/usr', '/node_modules'];
+    assert.equal((await limited({ folders })).status, 7);
+    assert.equal((await limited({ folders: ['/usr'] })).code, 'ENOENT');
+    assert.equal((await limited({ folders }, { via: 'mount' })).code, 'EPERM');
+    const { names } = await limited({ folders }, { via: 'readdir', path: '/' });
+    assert.deepEqual(names, ['node_modules', 'usr']);
+    assert.equal((await limited({ folders }, { via: 'readdir', path: '/tmp' })).code, 'ENOENT');
     const wrong = await limited({ sudo: 'no' });
     assert.equal(wrong.thrown, 'connect: sudo must be true or false', JSON.stringify(wrong));
     assert.equal(wrong.name, 'TypeError');

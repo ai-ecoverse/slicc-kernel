@@ -205,7 +205,7 @@ function client(
   flush: () => void
 ): MessagePort {
   tagOption(tag);
-  supported(limits, kernelSupports);
+  supported(limits, usersSupport(kernelSupports, launcher.usersMode));
   const withheld = withheldBy({ ...limits, requests, devices });
   const session = ++sessions;
   const endLease = launcher.cdp.bindClient(session, tag, requests || devices);

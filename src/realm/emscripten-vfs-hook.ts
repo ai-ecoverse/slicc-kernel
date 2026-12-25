@@ -57,6 +57,18 @@ function kernelDevDirs(bridge: SyncFsPosixBridge): string[] {
   });
 }
 
+const MEMORY_DIRS = ['/tmp', '/home/web_user', '/home', '/dev/shm/tmp', '/dev/shm'];
+
+function dropMemoryDirs(Fs: EmscriptenFsForHook, stored: readonly string[]): void {
+  const kept = (path: string) => stored.some((dir) => path === dir || path.startsWith(`${dir}/`));
+  for (const path of MEMORY_DIRS) {
+    if (kept(path)) continue;
+    try {
+      Fs.rmdir?.(path);
+    } catch {}
+  }
+}
+
 function topLevelDirs(
   bridge: SyncFsPosixBridge,
   warn: (message: string) => void
@@ -132,13 +144,10 @@ export function mountVfsIntoEmscripten(
 ): EmscriptenVfsHandle {
   const { bridge, warn } = deps;
   const dirs = topLevelDirs(bridge, warn);
+  const stored = [...(dirs ?? []), ...kernelDevDirs(bridge)];
+  if (dirs) dropMemoryDirs(Fs, stored);
   storeSymlinks(Fs);
-  const { plugin, mounted } = mountLiveVfsDirs(
-    Fs,
-    bridge,
-    [...(dirs ?? []), ...kernelDevDirs(bridge)],
-    warn
-  );
+  const { plugin, mounted } = mountLiveVfsDirs(Fs, bridge, stored, warn);
   if (dirs) liveRoot(Fs, bridge);
   if (bridge.owners && Fs.lookupPath) useLiveChown(Fs as Parameters<typeof useLiveChown>[0]);
   if (bridge.links && Fs.lookupPath) readingLinks(Fs as Parameters<typeof readingLinks>[0]);

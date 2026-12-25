@@ -456,9 +456,11 @@ function missing(err: unknown): boolean {
 export function openPath(ctx: EmContext, path: string, asked: number, mode: number): number {
   const flags = asked & O_PATH ? asked & PATH_FLAGS : asked;
   const writes = (flags & (O_ACCMODE | O_CREAT)) !== 0;
-  const text = path.startsWith('/etc/') ? etcDefaults(ctx)[path] : undefined;
+  const own = !ctx.init.noEtc;
+  const text = own && path.startsWith('/etc/') ? etcDefaults(ctx)[path] : undefined;
   if (text !== undefined && writes) seed(ctx, path, text);
-  if ((text === undefined && path !== '/etc/mtab') || writes) return openAt(ctx, path, flags, mode);
+  if (writes || (text === undefined && !(own && path === '/etc/mtab')))
+    return openAt(ctx, path, flags, mode);
   try {
     return openAt(ctx, path, flags, mode);
   } catch (err) {

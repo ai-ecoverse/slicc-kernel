@@ -1061,7 +1061,7 @@ export async function runWasmProcess(
     streams.quitting = on;
   });
   atExit = () => streams.exiting();
-  useMounts(running.FS, { ...init.env, HOSTNAME: initHostname(init) }, true);
+  if (!init.noEtc) useMounts(running.FS, { ...init.env, HOSTNAME: initHostname(init) }, true);
   useZeroDevices(running.FS);
   useProcfs(running.FS as unknown as ProcFs, sys, id.pid, undefined, rootWalk);
   if (init.fork) restoreForkedStreams(running.FS, streams, init.fork.streams ?? [], transport);

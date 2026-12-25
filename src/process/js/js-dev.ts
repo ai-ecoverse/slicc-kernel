@@ -366,6 +366,7 @@ export function* devReaddir(abs: string): DevStep<string[]> {
   }
   const names = (yield { op: 'fd-tty-names' }) as string[];
   const ttys = names.filter((n) => /^\/dev\/tty\d+$/.test(n)).map((n) => n.slice(5));
+  const mounts = (yield { op: 'mount-list' }) as Array<{ target: string }>;
   const nodes = yield* deviceNodes();
   const serial = nodes.map((n) => n.path.slice(5));
   if (nodes.some((n) => n.links.length > 0)) serial.push('serial');
@@ -378,7 +379,7 @@ export function* devReaddir(abs: string): DevStep<string[]> {
     'tty',
     'fd',
     'pts',
-    'shm',
+    ...(mounts.some(({ target }) => target === '/dev/shm') ? ['shm'] : []),
     ...STDIO,
     ...ttys,
   ].sort();

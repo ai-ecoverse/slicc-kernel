@@ -47,8 +47,8 @@
    src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
    src/kernel/process.ts WasmProcess.spawnOpen ee16676c
    src/kernel/process.ts WasmProcess.openNamed a5e93e76
-   src/kernel/process.ts WasmProcess.openChecked 0c9a16fe
-   src/kernel/process.ts WasmProcess.bindNamedFifo 1b8e35ca
+   src/kernel/process.ts WasmProcess.openChecked 6fc69c4e
+   src/kernel/process.ts WasmProcess.bindNamedFifo eab7f884
    src/kernel/process.ts WasmProcess.bindFifo 3b64b7c2
    src/kernel/process.ts WasmProcess.openVfs f040ed38
    src/kernel/process.ts WasmProcess.spawnFrame d8abde57
@@ -62,7 +62,7 @@
    src/kernel/fifo.ts FifoTable.release 2a60ac4d
    src/kernel/fifo.ts FifoTable.drop fc0de8f0
    src/kernel/fifo.ts FifoTable.end bef9908a
-   src/launcher.ts Launcher.heldFor b184fbce
+   src/launcher.ts Launcher.heldFor 42fe4f9d
    src/fs/opfs.ts OpfsFs.directoryChange dd0d524b
    src/fs/opfs.ts OpfsFs.directoryNamespace 7de314c8
 *)

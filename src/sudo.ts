@@ -1,5 +1,6 @@
 import { CatalogPathError } from './catalog-env.ts';
 import { access, permits, permOf, X_OK } from './fs/access.ts';
+import { type Folders, folderList, foldersOption, shownFs } from './fs/folders.ts';
 import { sha256 } from './fs/integrity.ts';
 import { MAX_LINKS, storedSize } from './fs/limits.ts';
 import { physicalPathAsync } from './fs/physical-path.ts';
@@ -224,6 +225,7 @@ export interface SudoRequest {
   validate?: true;
   timestamp?: true;
   network?: false;
+  folders?: readonly string[];
 }
 
 export interface SudoFile {
@@ -249,6 +251,7 @@ export type SudoReplay = Pick<
   | 'tags'
   | 'validate'
   | 'network'
+  | 'folders'
 >;
 
 export interface SudoReplayed {
@@ -257,6 +260,7 @@ export interface SudoReplayed {
   target: Account;
   tags: readonly string[];
   offline: boolean;
+  folders: Folders | undefined;
 }
 
 const REPLAY_ID = /^[!-~]{1,256}$/;
@@ -349,6 +353,7 @@ interface Replay {
   chainSha256?: string;
   tags: string[];
   offline: boolean;
+  folders: Folders | undefined;
 }
 
 function replayOf(value: unknown): Replay | Failure {
@@ -358,7 +363,7 @@ function replayOf(value: unknown): Replay | Failure {
   if (r.stdin === 'pipe' || r.stdin === 'file') {
     return failed('EINVAL', `sudo: the request read a ${r.stdin}, and that input is gone`);
   }
-  const { id, user, uid, target, argv, path, cwd, stdin, tag, tags, network } = r;
+  const { id, user, uid, target, argv, path, cwd, stdin, tag, tags, network, folders } = r;
   const rootOnly = flagsOf(r.rootOnly);
   const bound = filesOf(r.userWritable);
   const { routeSha256, chainSha256 } = r;
@@ -382,6 +387,7 @@ function replayOf(value: unknown): Replay | Failure {
     (tag === undefined || typeof tag === 'string') &&
     (tags === undefined || strings(tags, REPLAY_TAGS_MAX)) &&
     (network === undefined || network === false) &&
+    (folders === undefined || folderList(folders)) &&
     rootOnly !== undefined &&
     bound !== undefined;
   if (!valid) return failed('EINVAL', NOT_A_REQUEST);
@@ -401,6 +407,7 @@ function replayOf(value: unknown): Replay | Failure {
     ...(chainSha256 === undefined ? {} : { chainSha256 }),
     tags: [...new Set(all)],
     offline: network === false,
+    folders: foldersOption(folders),
   };
 }
 
@@ -461,6 +468,7 @@ export interface SudoCaller {
   stdin: SudoStdin;
   withheld?: boolean;
   offline?: boolean;
+  folders?: Folders | undefined;
   report?: ((line: string) => Promise<void>) | undefined;
 }
 
@@ -974,8 +982,12 @@ export class Sudo {
     return this.o.users.lookup(key);
   }
 
-  private async canonical(cwd: string, cred?: Readonly<Cred>): Promise<string | undefined> {
-    const { fs } = this.o;
+  private async canonical(
+    cwd: string,
+    cred?: Readonly<Cred>,
+    folders?: Folders
+  ): Promise<string | undefined> {
+    const fs = shownFs(this.o.fs, folders);
     try {
       const path = cred
         ? await this.searched(fs, cred, cwd)
@@ -986,10 +998,11 @@ export class Sudo {
     }
   }
 
-  async reachable(cred: Cred, cwd: string): Promise<boolean> {
-    const walked = await access(this.o.fs, cred, cwd, X_OK, { directory: true });
+  async reachable(cred: Cred, cwd: string, folders?: Folders): Promise<boolean> {
+    const fs = shownFs(this.o.fs, folders);
+    const walked = await access(fs, cred, cwd, X_OK, { directory: true });
     if (walked.denied !== undefined || walked.missing) return false;
-    return (await this.o.fs.stat(cwd).catch(() => undefined))?.isDirectory === true;
+    return (await fs.stat(cwd).catch(() => undefined))?.isDirectory === true;
   }
 
   async real(file: string): Promise<string> {
@@ -1098,9 +1111,10 @@ export class Sudo {
     argv: readonly string[],
     cwd: string,
     reads: SudoReads,
-    target: Account
+    target: Account,
+    folders?: Folders
   ): Promise<{ path: string; asked: string } | Failure | undefined> {
-    const fs = this.o.planFs?.(reads) ?? this.o.fs;
+    const fs = shownFs(this.o.planFs?.(reads) ?? this.o.fs, folders);
     const [word = ''] = argv;
     const candidates = word.includes('/')
       ? [askedPath(cwd, word)]
@@ -1235,9 +1249,14 @@ export class Sudo {
     });
   }
 
-  async replay(value: unknown, withheld = false): Promise<SudoReplayed | Failure> {
-    const r = replayOf(value);
-    if ('error' in r) return r;
+  async replay(
+    value: unknown,
+    withheld = false,
+    folders?: Folders
+  ): Promise<SudoReplayed | Failure> {
+    const given = replayOf(value);
+    if ('error' in given) return given;
+    const r = { ...given, folders: given.folders?.and(folders) ?? folders };
     if (!withheld && this.o.mode !== 'enforce') {
       return failed('EINVAL', `sudo: users are '${this.o.mode}', so no request needed approval`);
     }
@@ -1277,20 +1296,20 @@ export class Sudo {
         )
       );
     if (rules?.length === 0) return denied();
-    if ((await this.canonical(r.cwd)) !== r.cwd) {
+    if ((await this.canonical(r.cwd, undefined, r.folders)) !== r.cwd) {
       return failed('EACCES', `sudo: ${r.cwd} changed since it was requested`);
     }
-    if (!(await this.reachable(cred, r.cwd))) {
+    if (!(await this.reachable(cred, r.cwd, r.folders))) {
       return failed(
         'EACCES',
         `sudo: cannot run in ${r.cwd}: it isn't a directory ${self.name} can enter`
       );
     }
     const reads = this.reads();
-    const located = await this.locate(r.argv, r.cwd, reads, target);
+    const located = await this.locate(r.argv, r.cwd, reads, target, r.folders);
     if (located && 'error' in located) return located;
     if (!located) {
-      const gone = await this.missingBacking(r.bound, r.path);
+      const gone = !r.folders && (await this.missingBacking(r.bound, r.path));
       return gone
         ? failed('EPERM', await requestedText(r.argv))
         : failed('ENOENT', await wordDisplay(r.argv, ': command not found'));
@@ -1329,7 +1348,7 @@ export class Sudo {
       caller: cred,
       files: bound,
     };
-    return { grant, caller: self, target, tags: r.tags, offline: r.offline };
+    return { grant, caller: self, target, tags: r.tags, offline: r.offline, folders: r.folders };
   }
 
   private async replayRules(
@@ -1375,8 +1394,9 @@ export class Sudo {
       );
     };
     if (!root && mine.length === 0) return notAllowed();
-    const cwd = await this.canonical(call.cwd, cred);
-    if (cwd === undefined || !(await this.reachable(cred, cwd))) {
+    const { folders } = caller;
+    const cwd = await this.canonical(call.cwd, cred, folders);
+    if (cwd === undefined || !(await this.reachable(cred, cwd, folders))) {
       decision.reason = 'working directory inaccessible';
       return failed(
         'EACCES',
@@ -1384,7 +1404,7 @@ export class Sudo {
       );
     }
     const reads = this.reads();
-    const located = await this.locate(parsed.command, cwd, reads, target);
+    const located = await this.locate(parsed.command, cwd, reads, target, folders);
     if (located && 'error' in located) return located;
     if (!located) return failed('ENOENT', await wordDisplay(parsed.command, ': command not found'));
     const env = this.grantEnv(
@@ -1463,7 +1483,8 @@ export class Sudo {
         return answer;
       }
       decision.allowed = `ALLOWED=${answer.answer}`;
-      if ((await this.canonical(call.cwd, cred)) !== cwd || !(await this.reachable(cred, cwd))) {
+      const still = await this.canonical(call.cwd, cred, folders);
+      if (still !== cwd || !(await this.reachable(cred, cwd, folders))) {
         return failed('EACCES', `sudo: ${call.cwd} changed while the request waited`);
       }
       decision.reason = 'command changed after approval';
@@ -1617,6 +1638,7 @@ export class Sudo {
       ...proofOf(asked),
       ...(asked.validate ? { validate: true as const } : {}),
       ...(caller.offline ? { network: false as const } : {}),
+      ...(caller.folders ? { folders: caller.folders.entries } : {}),
       ...(asked.writableEnvFacts
         ? { writableSearchPaths: shownPaths.map((f) => f.path), writableEnvFacts: shownPaths }
         : { timestamp: true as const }),
