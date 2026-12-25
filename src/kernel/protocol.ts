@@ -148,6 +148,7 @@ export interface WasmProcessInitMsg {
   cred?: Cred;
   owners?: boolean;
   links?: boolean;
+  noEtc?: true;
   fork?: ForkState;
   fds?: InheritedFd[];
 }

@@ -51,7 +51,7 @@
      src/fs/opfs.ts OpfsFs.restamp b0c850f8
      src/fs/file-bindings.ts FileBindings.refOf d2ba913d
      src/fs/file-bindings.ts FileBindings.handOver f1fdf949
-     src/realm/sync-fs-dispatch.ts registerHold 2fe6ccfe
+     src/realm/sync-fs-dispatch.ts registerHold 496e790d
      src/realm/sync-fs-dispatch.ts openedRef 1e29898b
      src/realm/sync-fs-dispatch.ts keptOr 0a1ce7a5
      src/kernel/vfs-file.ts VfsNodes.open fd4fc6ea

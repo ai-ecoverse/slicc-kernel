@@ -1,3 +1,5 @@
+import type { Folders } from '../fs/folders.ts';
+import { joinName } from '../fs/walk.ts';
 import type { TypedWatch } from '../fs/watch.ts';
 import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
 import { KernelError } from './fd-table.ts';
@@ -39,6 +41,19 @@ export function visibleTo(
         })
       );
       return notes.filter((_note, i) => shown[i]);
+    },
+  };
+}
+
+export function namedWithin(watch: TypedWatch, root: string, folders: Folders): TypedWatch {
+  return {
+    ...watch,
+    next: async (signal) => {
+      const notes = await watch.next(signal);
+      const at = watch.root?.() ?? root;
+      return notes.filter(
+        (note) => !('filename' in note) || folders.shows(joinName(at, note.filename))
+      );
     },
   };
 }

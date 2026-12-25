@@ -1,5 +1,6 @@
 import type { ChangeView } from '../fs/changes.ts';
 import type { Created, Dac } from '../fs/dac.ts';
+import type { Confined } from '../fs/folders.ts';
 import type { Made } from '../fs/made.ts';
 import type { CreateTarget, KernelFs, LinkSource } from '../fs/types.ts';
 import type { KeptFile, Replacements } from '../fs/unlinked.ts';
@@ -11,6 +12,7 @@ export interface SyncFsTokenEntry {
   linkSource?: LinkSource;
   createIn?: CreateTarget['createIn'];
   noLinks?: KernelFs;
+  confined?: Confined;
   cwd: string;
   directoryPath?(fd: number, id: string, cancelled?: AbortSignal): Promise<string>;
   start?: string;

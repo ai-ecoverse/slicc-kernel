@@ -42,6 +42,7 @@ export const READ_ONLY_FS = {
 } as const satisfies Record<FsMethod, boolean>;
 
 const DIALS: ReadonlySet<string> = new Set(['dial', 'mount', 'umount']);
+const LEAVES: ReadonlySet<string> = new Set(['mount', 'umount', 'serve-cdp', 'serve-facade']);
 const STARTS: ReadonlySet<string> = new Set(['spawn', 'open-terminal', 'sudo-run']);
 
 function allowed(table: Readonly<Record<string, boolean>>, name: string): boolean {
@@ -57,6 +58,8 @@ export function refuseWithheld(req: ClientRequest, withheld: Withheld | undefine
   }
   if (withheld?.spawn && STARTS.has(req.op))
     throw fsError('EPERM', `${req.op}: this connection may not start programs`);
+  if (withheld?.folders && LEAVES.has(req.op))
+    throw fsError('EPERM', `${req.op}: this connection has only the folders it was given`);
   if (withheld?.network && DIALS.has(req.op))
     throw fsError('EPERM', `${req.op}: this connection may not use the network`);
 }

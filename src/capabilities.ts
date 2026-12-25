@@ -6,6 +6,7 @@ const CONNECT = {
   spawn: 'connect-spawn-false',
   readonly: 'connect-readonly',
   network: 'connect-network-false',
+  folders: 'connect-folders',
 } as const;
 
 const USER_QUOTA = 'user-quota';
@@ -33,7 +34,10 @@ export function declaredSupports(supports: Supports, { missing }: DeclaredPolicy
 }
 
 export function usersSupport(supports: Supports, mode: unknown): Supports {
-  return (name) => supports(name) && (mode !== 'off' || !WITH_OWNERS.includes(name));
+  return (name) =>
+    supports(name) &&
+    (mode !== 'off' || !WITH_OWNERS.includes(name)) &&
+    (name !== CONNECT.folders || mode === 'enforce');
 }
 
 function needs(supports: Supports, name: string): void {
@@ -54,15 +58,17 @@ export interface Restrictions {
   spawn?: unknown;
   readonly?: unknown;
   network?: unknown;
+  folders?: unknown;
 }
 
-function requiredBy({ sudo, spawn, readonly, network }: Restrictions): string[] {
+function requiredBy({ sudo, spawn, readonly, network, folders }: Restrictions): string[] {
   return [
     ...(sudo === false ? [CONNECT.sudo] : []),
     ...(sudo === 'ask' ? ['connect-sudo-ask'] : []),
     ...(spawn === false ? [CONNECT.spawn] : []),
     ...(readonly === true ? [CONNECT.readonly] : []),
     ...(network === false ? [CONNECT.network] : []),
+    ...(folders !== undefined ? [CONNECT.folders] : []),
   ];
 }
 

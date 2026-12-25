@@ -375,8 +375,9 @@ export class KernelRoutes {
             if (args.via === 'fetch') await limited.fetch(request);
             if (args.via === 'dial') await limited.dial({ port: 8099 });
             if (args.via === 'mount') await limited.mount(mount);
+            if (args.via === 'readdir') return json({ names: await limited.fs.readdir(args.path) });
             if (args.via === 'supports') {
-              const names = ['connect-network-false', 'connect-sudo-ask'];
+              const names = ['connect-network-false', 'connect-folders', 'connect-sudo-ask'];
               return json({ supports: names.map((name) => this.kernel.supports(name)) });
             }
             if (args.replay) {

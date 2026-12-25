@@ -16,6 +16,7 @@ import {
   searchable,
   writable,
 } from '../fs/dac.ts';
+import type { Folders } from '../fs/folders.ts';
 import { physicalPathAsync } from '../fs/physical-path.ts';
 import { fsError, type KernelFs, type NewOwner, type Owner } from '../fs/types.ts';
 import { joinName, parentOf } from '../fs/walk.ts';
@@ -28,6 +29,8 @@ import { type TraceBatch, type TraceSubscription, traceLimit } from '../kernel/t
 import {
   cronPath,
   type Launcher,
+  laterPath,
+  shownTo,
   sudoFailure,
   type TerminalSession,
   tagList,
@@ -132,9 +135,10 @@ const CRON_CHANGES: Readonly<Record<string, readonly number[]>> = {
 async function refuseCron(
   l: Launcher,
   self: Account | undefined,
-  tag: string | undefined,
+  { tag, withheld }: Pick<ClientHost, 'tag' | 'withheld'>,
   { method, args }: Extract<ClientRequest, { op: 'fs' }>
 ): Promise<void> {
+  const fenced = withheld?.folders ? laterPath : cronPath;
   for (const i of CRON_CHANGES[method] ?? []) {
     const path = l.fs.resolvePath('/', String(args[i]));
     const real =
@@ -144,7 +148,7 @@ async function refuseCron(
             await physicalPathAsync(l.fs, parentOf(path)),
             path.slice(path.lastIndexOf('/') + 1)
           );
-    if (!cronPath(real)) continue;
+    if (!fenced(real)) continue;
     const tagged = tag === undefined ? {} : { tag };
     l.dac?.fence({ pid: 0, uid: self?.uid ?? 0, op: method, path, errno: 'EACCES', ...tagged });
     throw fsError('EACCES', path);
@@ -161,13 +165,15 @@ async function clientFs(
   if (!(FS_METHODS as readonly string[]).includes(method)) {
     throw new Error(`unknown file system call ${method}`);
   }
-  if (withheld) await refuseCron(l, self, tag, req);
-  const guard = guardFor(l, self, tag);
+  const folders = withheld?.folders;
+  const fs = l.fsFor(tag, folders);
+  if (withheld) await refuseCron(l, self, { tag, withheld }, req);
+  const guard = guardFor(l, self, tag, folders);
   if (withheld?.writes && method === 'readFile') {
-    const bytes = fresh(await l.readRegular(String(args[0]), guard));
+    const bytes = fresh(await l.readRegular(String(args[0]), guard, folders));
     return { result: bytes, transfer: [bytes.buffer] };
   }
-  return fsCall(l.fsFor(tag), method, args, ownerFor(l, self), guard);
+  return fsCall(fs, method, args, ownerFor(l, self), guard);
 }
 
 async function fsCall(
@@ -269,9 +275,20 @@ function ownerFor(l: Launcher, self: Account | undefined): (Owner & { umask: num
   return { uid: self.uid, gid: self.gid, umask: self.umask ?? 0o022 };
 }
 
-function guardFor(l: Launcher, self: Account | undefined, tag?: string): Guard | undefined {
+function guardFor(
+  l: Launcher,
+  self: Account | undefined,
+  tag?: string,
+  folders?: Folders
+): Guard | undefined {
   if (!l.dac || !self) return undefined;
-  return { fs: l.fs, cred: credOf(self), pid: 0, dac: l.dac, tag };
+  return {
+    fs: folders ? l.fsFor(tag, folders) : l.fs,
+    cred: credOf(self),
+    pid: 0,
+    dac: l.dac,
+    tag,
+  };
 }
 
 async function accountOf(l: Launcher, user: string | number): Promise<Account> {
@@ -335,16 +352,21 @@ async function runTagged(
   };
 }
 
-function processes(l: Launcher, self: Account): ProcessEntry[] {
+function processes(l: Launcher, self: Account, folders: Folders | undefined): ProcessEntry[] {
   const viewer = credOf(self);
   return l
     .list(viewer)
+    .map((info) => shownTo(folders, info))
     .map(({ tid: _, cred = viewer, umask: _umask, threads: _threads, ...entry }) => ({
       ...entry,
       rss: entry.memory,
       uid: cred.euid,
       gid: cred.egid,
     }));
+}
+
+function mountsFor(l: Launcher, folders: Folders | undefined) {
+  return l.mounts.listed().filter(({ target }) => folders?.shows(target) ?? true);
 }
 
 function killAs(
@@ -494,21 +516,30 @@ async function watchOp(
   req: Extract<ClientRequest, { op: 'watch' | 'unwatch' }>,
   watches: Map<number, () => void>,
   send: (message: object) => void,
-  g?: Guard
+  g?: Guard,
+  folders?: Folders
 ): Promise<Answer> {
   if (req.op === 'unwatch') {
     watches.get(req.watch)?.();
     watches.delete(req.watch);
     return { result: true };
   }
+  if (folders) for (const path of req.paths) await l.fsFor(undefined, folders).stat(path);
   if (g) for (const path of req.paths) await readable(g, 'watch', l.fs.resolvePath('/', path));
-  const notify = visibleTo(g, (change) => send({ watch: req.id, change }));
+  const tell = (change: WatchChange) => {
+    const shown =
+      folders && 'paths' in change
+        ? { paths: change.paths.filter((path) => folders.shows(path)) }
+        : change;
+    if (!('paths' in shown) || shown.paths.length > 0) send({ watch: req.id, change: shown });
+  };
+  const notify = visibleTo(g, tell);
   const unwatch = l.watchers.watch(req.paths, { recursive: req.recursive, peers: true }, notify);
   watches.set(req.id, unwatch);
   return { result: req.id };
 }
 
-function traceRegistry(send: (message: object) => void) {
+function traceRegistry(send: (message: object) => void, folders: Folders | undefined) {
   const traces = new Map<number, TraceSubscription>();
   return {
     answer(
@@ -526,7 +557,11 @@ function traceRegistry(send: (message: object) => void) {
       const limit = traceLimit(req.limit);
       const id = req.id;
       const deliver = ({ events, dropped }: TraceBatch) =>
-        send({ trace: id, events, ...(dropped > 0 ? { dropped } : {}) });
+        send({
+          trace: id,
+          events: events.map((e) => ('exe' in e ? shownTo(folders, e) : e)),
+          ...(dropped > 0 ? { dropped } : {}),
+        });
       traces.set(id, l.traces.subscribe(req.tag, credOf(self), deliver, limit));
       return { result: id };
     },
@@ -671,7 +706,7 @@ function mayAsk(host: ClientHost, req: ClientRequest): void {
 export function serveClient(port: MessagePortLike, host: ClientHost): ServedClient {
   let state: 'new' | 'open' | 'closed' = 'new';
   let self: Account | undefined;
-  const guard = (l: Launcher) => guardFor(l, self, host.tag);
+  const guard = (l: Launcher) => guardFor(l, self, host.tag, host.withheld?.folders);
   const terminals = new Map<number, TerminalSession>();
   const groups = new Set<number>();
   const sessions = new Set<number>();
@@ -684,7 +719,7 @@ export function serveClient(port: MessagePortLike, host: ClientHost): ServedClie
   const reply = (id: number, body: object, transfer?: Transferable[]) =>
     send({ id, ...body }, transfer);
   const hosts = hostRegistries(send, ended.promise, port);
-  const traces = traceRegistry(send);
+  const traces = traceRegistry(send, host.withheld?.folders);
 
   function detach(kill = false, bye = 'the slicc-kernel detached this client'): void {
     if (state === 'closed') return;
@@ -786,18 +821,18 @@ export function serveClient(port: MessagePortLike, host: ClientHost): ServedClie
       case 'kill':
         return killAs(l, host, self as Account, req);
       case 'ps':
-        return { result: processes(l, self as Account) };
+        return { result: processes(l, self as Account, host.withheld?.folders) };
       case 'fs':
         return clientFs(l, host, self, req);
       case 'watch':
       case 'unwatch':
-        return watchOp(l, req, watches, send, guard(l));
+        return watchOp(l, req, watches, send, guard(l), host.withheld?.folders);
       case 'mount':
         return clientMount(l, host, self as Account, req.spec);
       case 'umount':
         return { result: await l.umountAs(credOf(self as Account), req.target).then(() => true) };
       case 'mounts':
-        return { result: l.mounts.listed() };
+        return { result: mountsFor(l, host.withheld?.folders) };
       case 'dial':
         return dialFor(l, req, watches);
       case 'serve-cdp':

@@ -1,6 +1,7 @@
 import { headerNotified } from '../async/header-hook.ts';
 import { ChangeView } from '../fs/changes.ts';
 import { Created, type Dac } from '../fs/dac.ts';
+import type { Confined } from '../fs/folders.ts';
 import { type PathGate, type Replacements, UNLINKED_DIR } from '../fs/unlinked.ts';
 import { type AtRoot, HeldPaths, type MountedFileExtent } from '../mount/mount-fs.ts';
 import { dispatchSyncFs, toErrno } from '../realm/sync-fs-dispatch.ts';
@@ -157,6 +158,7 @@ export interface SpawnWasmOptions {
   fds: FdTable;
   fs: SyncFsTokenEntry['fs'];
   noLinks: SyncFsTokenEntry['fs'];
+  confined?: Confined | undefined;
   createWorker: () => WasmWorkerLike;
   onError?: (message: string) => void;
   onOom?: () => boolean;
@@ -523,6 +525,7 @@ export function processInit(
     ...heldInit(opts),
     ...(opts.owners ? { owners: true } : {}),
     ...(opts.links !== undefined ? { links: true } : {}),
+    ...(opts.confined?.folders.has('/etc') === false ? { noEtc: true as const } : {}),
     ...(opts.ppid !== undefined ? { ppid: opts.ppid } : {}),
   } as const;
   if (opts.program.abi === 'js') {
@@ -604,6 +607,7 @@ function holdingToken(
     ...(opts.changes ? { changes: new ChangeView(opts.changes) } : {}),
     fs: opts.fs,
     noLinks: opts.noLinks,
+    ...(opts.confined ? { confined: opts.confined } : {}),
     cwd: opts.cwd,
     ...(opts.statfs ? { statfs: opts.statfs } : {}),
     ...(opts.renames ? { renames: opts.renames } : {}),
@@ -675,6 +679,7 @@ export function processOptions(
     ...(opts.readonlyAt ? { readonlyAt: opts.readonlyAt } : {}),
     ...(opts.source ? { source: opts.source } : {}),
     noLinks: opts.noLinks,
+    confined: opts.confined,
     ...(opts.dac ? { guard: { dac: opts.dac, fs: opts.fs, created, ...linksOf(opts) } } : {}),
     ...(opts.identity ? { identity: opts.identity } : {}),
     ...(opts.onSyscall ? { onSyscall: opts.onSyscall } : {}),
@@ -751,6 +756,7 @@ export function threadInit(
     cred: copyCred(cred),
     owners: opts.owners === true,
     ...(opts.links !== undefined ? { links: true } : {}),
+    ...(opts.confined?.folders.has('/etc') === false ? { noEtc: true as const } : {}),
     ...(opts.changes ? { changes: opts.changes } : {}),
     ...heldInit(opts),
     ...(opts.ppid !== undefined ? { ppid: opts.ppid } : {}),

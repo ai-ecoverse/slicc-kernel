@@ -652,6 +652,7 @@ const ACCESS_BITS = HOLD_READ | HOLD_WRITE;
 async function holdOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
   const mode = req.mode ?? 0;
   const [on, open] = [(mode & 1) === 1, (mode & 2) === 2];
+  if (req.handle === undefined) await entry.confined?.content(path, !req.nofollow);
   if (!(on && open)) {
     entry.hold?.(path, on, open, undefined, req.handle);
     return done;
@@ -677,7 +678,8 @@ async function registerHold(
     if (req.nofollow && (await entry.fs.lstat(path).catch(() => undefined))?.isSymbolicLink) {
       throw syncError('ELOOP', path);
     }
-    const real = await entry.fs.realpath?.(path, true).catch(() => undefined);
+    const asked = (await entry.confined?.content(path, !req.nofollow)) ?? path;
+    const real = await entry.fs.realpath?.(asked, true).catch(() => undefined);
     await writing(entry, real ?? path, mode);
     if (mode & ACCESS_BITS) await entry.source?.open(path, real);
     const at = real ?? path;
@@ -929,10 +931,10 @@ async function guarded(
   entry: SyncFsTokenEntry,
   path: string,
   req: SyncFsRequest
-): Promise<{ result: SyncFsResult } | { paths?: GuardPaths }> {
+): Promise<{ result: SyncFsResult } | { paths?: GuardPaths; kept?: true }> {
   const g = operationGuard(guardOf(entry));
   if (!g) return (await inShadowedTree(entry, req, path)) ? { result: treeMiss(req, path) } : {};
-  if (LOOKS.has(req.op) && (await entry.holdsKept?.(path))) return {};
+  if (LOOKS.has(req.op) && (await entry.holdsKept?.(path))) return { kept: true };
   try {
     const target = entry.targetStart === g.start ? g : { ...g, start: entry.targetStart };
     if (await inShadowedTree(entry, req, path)) {
@@ -1153,7 +1155,10 @@ async function gatedByHandle(
   if (req.handle !== undefined) await opEntry.replacements?.landed?.(heldAt() ?? path);
   const at = heldAt() ?? path;
   const bound = boundTo(opEntry, req.handle);
-  const serve = async () => run(opEntry, await keptOr(opEntry, at, req.handle), opReq, bound);
+  const serve = async () => {
+    const real = await keptOr(opEntry, at, req.handle);
+    return run(real === at ? opEntry : opened(opEntry), real, opReq, bound);
+  };
   return entry.gate ? entry.gate(at, serve) : serve();
 }
 
@@ -1275,10 +1280,15 @@ export async function dispatchSyncFs(
   if (req.handle !== undefined && req.op !== 'access') {
     const path = entry.heldAt?.(req.handle);
     if (path === undefined) return { ok: false, errno: 'EBADF', message: req.path };
-    return serveRequest(entry, { ...req, path });
+    return serveRequest(opened(entry), { ...req, path });
   }
   if (!req.directory && !req.targetDirectory) return serveRequest(entry, req);
   return routedRequest(entry, req, cancelled);
+}
+
+function opened(entry: SyncFsTokenEntry): SyncFsTokenEntry {
+  const open = entry.confined?.open;
+  return open ? { ...entry, fs: open, noLinks: open } : entry;
 }
 
 function beneath(path: string, root: string): boolean {
@@ -1573,6 +1583,7 @@ async function guardAndResolve(
   if ('result' in result) return result.result;
   const { noLinks } = entry;
   const { paths } = result;
+  if (result.kept) return { path, entry: opened(entry) };
   if (paths?.expected || paths?.createIn)
     return {
       ...paths,

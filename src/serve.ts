@@ -153,6 +153,7 @@ export interface ConnectRequest {
   spawn?: boolean;
   readonly?: boolean;
   network?: boolean;
+  folders?: readonly string[];
   require?: readonly string[];
   requests?: Record<string, EmbedderKindPolicy> | 'attach';
   devices?: true | 'attach';

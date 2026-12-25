@@ -23,6 +23,7 @@ import {
   reopenAccess,
 } from '../fs/detached-inode.ts';
 import { heldDirectoryPath } from '../fs/dev-removal.ts';
+import type { Confined } from '../fs/folders.ts';
 import { storedSize } from '../fs/limits.ts';
 import { Made } from '../fs/made.ts';
 import { chownAs } from '../fs/owners.ts';
@@ -826,6 +827,8 @@ export interface WasmProcessOptions {
 
   noLinks?: KernelFs;
 
+  confined?: Confined | undefined;
+
   identity?: () => Promise<{ pid: number; ppid: number }>;
 
   onSyscall?: (req: WasmSyscall) => void;
@@ -1589,10 +1592,12 @@ export class WasmProcess {
     const want = kind === 'read' ? R_OK : kind === 'write' ? W_OK : 0;
     const path = await this.lockPath(target, want);
     if (known !== undefined) return known;
-    const st = await this.options.fs.stat?.(path).catch((err: unknown) => {
-      if (!file) throw err;
-      return undefined;
-    });
+    const st = await this.openedFs(file !== undefined)
+      .stat?.(path)
+      .catch((err: unknown) => {
+        if (!file) throw err;
+        return undefined;
+      });
     if (!st && !file) throw new KernelError('ENOENT');
     const key = st ? identityKey(st, path) : `open:${nextOpenKey++}`;
     if (kind === 'close') return key;
@@ -1636,14 +1641,18 @@ export class WasmProcess {
     const meta = file.heldMeta;
     if (meta && 'device' in meta) return `device:${meta.device}`;
     if (meta && 'dir' in meta) {
-      const st = await this.options.fs.stat?.(meta.dir).catch(() => undefined);
+      const st = await this.openedFs()
+        .stat?.(meta.dir)
+        .catch(() => undefined);
       return st ? identityKey(st, meta.dir) : objectKey(file);
     }
     const known = fileKeys.get(open);
     if (known !== undefined) return known;
     const vfs = await file.stat?.().catch(() => undefined);
     if (!vfs || vfs.orphan) return objectKey(file);
-    const st = await this.options.fs.stat?.(vfs.path).catch(() => undefined);
+    const st = await this.openedFs()
+      .stat?.(vfs.path)
+      .catch(() => undefined);
     if (!st) return objectKey(file);
     const key = identityKey(st, vfs.path);
     fileKeys.set(open, key);
@@ -2015,7 +2024,7 @@ export class WasmProcess {
     }
     const marked = await this.markedPath(req, checked?.path);
     await this.sourceOpen(marked === undefined ? req : { ...req, path: marked });
-    const fs = marked === undefined ? this.options.fs : (this.options.noLinks as KernelFs);
+    const fs = this.openedFs(true, marked === undefined ? undefined : this.options.noLinks);
     const fd = this.fds.install(heldFile(), 3);
     try {
       const nodes = this.nodes;
@@ -2073,7 +2082,7 @@ export class WasmProcess {
     const { path } = req;
     const there = await present(fs, path, true);
     if (checked !== undefined && there !== checked) return false;
-    if (!there && !(await nodes.createNew(path, this.creatorOf(req.mode)))) return false;
+    if (!there && !(await this.createNew(path, this.creatorOf(req.mode)))) return false;
     const bound = await this.openedRef(req, fs, path);
     const open = { ...req, created: !there || req.created === true };
     this.fds.installAt(fd, this.openVfsFile(open, await nodes.identify(path), fs, bound));
@@ -2084,6 +2093,18 @@ export class WasmProcess {
       return false;
     }
     return true;
+  }
+
+  private async createNew(path: string, owner: NewOwner): Promise<boolean> {
+    const g = this.options.confined && this.guarded();
+    if (!g) return this.nodes.createNew(path, owner);
+    try {
+      const target = await exclusiveEntryTarget(g, 'open', path);
+      return await this.nodes.createNew(target.path, owner, target.createIn);
+    } catch (err) {
+      if ((err as { code?: unknown }).code !== 'EEXIST') throw err;
+      return false;
+    }
   }
 
   private async spawnOpen(
@@ -2134,7 +2155,9 @@ export class WasmProcess {
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     cancelled: AbortSignal
   ) {
-    const path = await this.nodes.targetKey(req.path);
+    const path =
+      (await this.options.confined?.place(req.path, true)) ??
+      (await this.nodes.targetKey(req.path));
     let st: FsStat;
     try {
       st = await (this.heldFs() as KernelFs).stat(path);
@@ -2187,7 +2210,7 @@ export class WasmProcess {
     if (first.orphan) return first;
     const ino = known?.();
     if (ino !== undefined) return { ...first, ino };
-    const { fs } = this.options;
+    const fs = this.openedFs();
     const look = async () => {
       const now = await stat();
       if (now.path !== first.path || now.orphan) return now;
@@ -2287,11 +2310,25 @@ export class WasmProcess {
   ): Promise<string> {
     const nodes = this.nodes;
     if (req.orphan) return req.path;
+    const { confined } = this.options;
+    if (confined && req.handle === undefined)
+      return this.confinedPath(confined, req, marked ?? req.path);
     if (req.exclusive) return nodes.entryKey(marked ?? req.path);
     if (marked !== undefined) return marked;
     if (req.create) return nodes.targetKey(req.path);
     if (unfollowed(req)) return nodes.entryKey(req.path);
     return this.keptOr(await nodes.targetKey(req.path), req.handle);
+  }
+
+  private async confinedPath(
+    confined: Confined,
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    path: string
+  ): Promise<string> {
+    const follow = !req.exclusive && req.nofollow !== true;
+    const reads = openAccess(req.flags) !== 'write' && !(req.flags & O_PATH);
+    const at = await (reads ? confined.content(path, follow) : confined.place(path, follow));
+    return follow && !req.create ? this.keptOr(at) : at;
   }
 
   private async mayOpen(
@@ -2461,7 +2498,7 @@ export class WasmProcess {
   private openVfsFile(
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     id?: string,
-    fs = this.options.fs,
+    fs = this.openedFs(),
     bound?: object
   ): OpenFile {
     const file = vfsFile(
@@ -2558,7 +2595,8 @@ export class WasmProcess {
     };
     if (file.fifo && file.fifoId) {
       const path = file.fifo;
-      const st = await this.heldStat({ path: this.options.fifos?.backing(file.fifoId) });
+      const backing = { path: this.options.fifos?.backing(file.fifoId) };
+      const st = await this.heldStat(backing, this.options.confined?.open);
       if (identityKey(st, path) !== file.fifoId) throw new KernelError('ESTALE');
       check(permOf(st), path);
       return this.bindFifo(path, st, flags, cancelled)();
@@ -2784,17 +2822,8 @@ export class WasmProcess {
 
   private async vfsSyscall(req: VfsSyscall): Promise<SyncFsResult> {
     if ('path' in req || 'from' in req) {
-      const nodes = this.nodes;
-      if (req.op === 'fd-path-flush') {
-        await nodes.flush(await nodes.targetKey(req.path).catch(() => req.path));
-        if (req.durable) await this.options.durable?.();
-      } else if (req.op === 'fd-path-unlinking')
-        await nodes.unlinking(await nodes.entryKey(req.path));
-      else if (!nodes.keepsOnDisk) {
-        if (req.op === 'fd-path-unlinked') nodes.unlinked(await nodes.entryKey(req.path));
-        else if (req.op === 'fd-path-renamed')
-          nodes.renamed(await nodes.entryKey(req.from), await nodes.entryKey(req.to));
-      }
+      if (await this.shows('path' in req ? [req.path] : [req.from, req.to]))
+        await this.pathNoted(req);
       return { ok: true, kind: 'void' };
     }
     const open = this.fds.get(req.fd);
@@ -2823,6 +2852,26 @@ export class WasmProcess {
       case 'fd-chown':
         return this.heldMetadata(file.stat.bind(file), req, file);
     }
+  }
+
+  private async pathNoted(req: Extract<VfsSyscall, { path: string } | { from: string }>) {
+    const nodes = this.nodes;
+    if (req.op === 'fd-path-flush') {
+      await nodes.flush(await nodes.targetKey(req.path).catch(() => req.path));
+      if (req.durable) await this.options.durable?.();
+    } else if (req.op === 'fd-path-unlinking')
+      await nodes.unlinking(await nodes.entryKey(req.path));
+    else if (!nodes.keepsOnDisk) {
+      if (req.op === 'fd-path-unlinked') nodes.unlinked(await nodes.entryKey(req.path));
+      else nodes.renamed(await nodes.entryKey(req.from), await nodes.entryKey(req.to));
+    }
+  }
+
+  private async shows(paths: readonly string[]): Promise<boolean> {
+    const { confined } = this.options;
+    if (!confined) return true;
+    const placed = await Promise.allSettled(paths.map((path) => confined.place(path, false)));
+    return placed.every(({ status }) => status === 'fulfilled');
   }
 
   private async vfsStat(
@@ -2854,7 +2903,8 @@ export class WasmProcess {
           },
         },
       };
-    const st = vfs.orphan ? undefined : await this.heldStat(vfs).catch(() => undefined);
+    const look = () => this.heldStat(vfs, this.options.confined?.open).catch(() => undefined);
+    const st = vfs.orphan ? undefined : await look();
     const links = vfs.kept && st?.nlink === undefined && { nlink: 0 };
     const stat = st && { ...statJson(st), ...links };
     return { ok: true, kind: 'json', json: { ...vfs, ...(stat && { stat }) } };
@@ -2955,7 +3005,7 @@ export class WasmProcess {
     });
     this.fds.requireCapacity(needed);
     const describe = detachedDescriptions(
-      this.options.fs,
+      this.openedFs(),
       req.path,
       req.orphan,
       req.contents,
@@ -2997,7 +3047,7 @@ export class WasmProcess {
     const install = ([path, id]: readonly [string, string | undefined]) => {
       if (!this.fds.get(req.fd).file.held) throw new KernelError('EBADF');
       const file = vfsFile(
-        this.options.fs,
+        this.openedFs(),
         {
           path,
           flags,
@@ -3017,7 +3067,10 @@ export class WasmProcess {
     };
     if (req.orphan) return install([asked, undefined]);
     await this.unmissed(
-      () => this.nodes.targetKey(asked),
+      async () =>
+        this.options.confined && req.handle === undefined
+          ? this.options.confined.content(asked, true)
+          : this.nodes.targetKey(asked),
       async (target) => {
         const at = await this.keptOr(target, req.handle);
         await this.stillOpen(at, req.handle);
@@ -3365,7 +3418,7 @@ export class WasmProcess {
     return fd;
   }
 
-  private heldPath(vfs: { path?: string; orphan?: boolean }): string {
+  private heldPath(vfs: { path?: string | undefined; orphan?: boolean }): string {
     if (!vfs.path) throw new KernelError('EBADF');
     if (vfs.orphan) throw new KernelError('EOPNOTSUPP');
     return vfs.path;
@@ -3375,10 +3428,16 @@ export class WasmProcess {
     return this.options.guard?.fs ?? (this.options.fs as Partial<KernelFs>);
   }
 
-  private async heldStat(vfs: { path?: string; orphan?: boolean }): Promise<FsStat> {
-    const stat = this.heldFs().stat;
-    if (!stat) throw new KernelError('ENOSYS');
-    return stat.call(this.heldFs(), this.heldPath(vfs));
+  private openedFs(opened = true, named = this.options.fs): VfsFileFs {
+    return (opened ? this.options.confined?.open : undefined) ?? named;
+  }
+
+  private async heldStat(
+    vfs: { path?: string | undefined; orphan?: boolean },
+    fs: Pick<Partial<KernelFs>, 'stat'> = this.heldFs()
+  ): Promise<FsStat> {
+    if (!fs.stat) throw new KernelError('ENOSYS');
+    return fs.stat(this.heldPath(vfs));
   }
 
   private specialFileMetadata(open: OpenFile, req: VfsSyscall) {
@@ -3449,11 +3508,11 @@ export class WasmProcess {
         return { ok: true, kind: 'void' };
       }
       if (!keeper?.metadata || !vfs.path || vfs.orphan || kernelTree(vfs.path))
-        return this.fdMetadata(vfs, req);
+        return this.fdMetadata(vfs, req, this.options.confined?.open);
       const result = await keeper.metadata(vfs.path, async () => {
         const live = await stat();
         if (live.path !== vfs.path || live.orphan) return undefined;
-        return this.fdMetadata(live, req);
+        return this.fdMetadata(live, req, this.options.confined?.open);
       });
       if (result) return result;
     }
@@ -3462,23 +3521,23 @@ export class WasmProcess {
 
   private async fdMetadata(
     vfs: { path?: string; orphan?: boolean },
-    req: Extract<VfsSyscall, { op: 'fd-chmod' | 'fd-chown' | 'fd-utimes' }>
+    req: Extract<VfsSyscall, { op: 'fd-chmod' | 'fd-chown' | 'fd-utimes' }>,
+    fs: Partial<KernelFs> = this.heldFs()
   ): Promise<SyncFsResult> {
     if (req.op === 'fd-utimes' && (vfs.orphan || !vfs.path || kernelTree(vfs.path)))
       return { ok: true, kind: 'void' };
     const path = this.heldPath(vfs);
-    const fs = this.heldFs();
     const g = this.guarded();
     if (req.op === 'fd-chown') {
       const ids = {
         ...(req.uid !== undefined ? { uid: req.uid } : {}),
         ...(req.gid !== undefined ? { gid: req.gid } : {}),
       };
-      if (!this.options.owners || !fs.chown || !fs.stat) await this.heldStat(vfs);
+      if (!this.options.owners || !fs.chown || !fs.stat) await this.heldStat(vfs, fs);
       else await chownAs(fs as KernelFs, this.cred, path, { ...ids, follow: true });
       return { ok: true, kind: 'void' };
     }
-    const st = await this.heldStat(vfs);
+    const st = await this.heldStat(vfs, fs);
     if (req.op === 'fd-chmod') {
       if (!fs.chmod) throw new KernelError('ENOSYS');
       const mode = g ? heldChmodMode(g, path, st, req.mode) : req.mode;
@@ -3662,7 +3721,11 @@ export class WasmProcess {
       names: socketNames({
         fs: this.heldFs() as KernelFs,
         guard: () => this.guarded(),
-        create: (path, owner) => this.nodes.createExclusive(path, owner),
+        create: async (path, owner) => {
+          const g = this.options.confined && this.guarded();
+          const target = g && (await exclusiveEntryTarget(g, 'create', path));
+          await this.nodes.createExclusive(target?.path ?? path, owner, target?.createIn);
+        },
         owner: () => ({
           uid: this.cred.euid,
           gid: this.cred.egid,

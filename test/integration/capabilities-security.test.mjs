@@ -8,6 +8,7 @@ const ALL = [
   'connect-sudo-false',
   'connect-spawn-false',
   'connect-readonly',
+  'connect-folders',
   'mount-noother',
   'users-remove',
   'user-quota',
@@ -18,6 +19,7 @@ const RESTRICTED = [
   [{ sudo: false }, ['connect-sudo-false']],
   [{ spawn: false }, ['connect-spawn-false']],
   [{ readonly: true }, ['connect-readonly']],
+  [{ folders: ['/srv'] }, ['connect-folders']],
   [{ sudo: false, spawn: false }, ['connect-sudo-false', 'connect-spawn-false']],
 ];
 const UNKNOWN = [
@@ -156,6 +158,8 @@ test('a worker answers an older page as before, and checks what a page requires'
     { sudo: false, require: ['connect-sudo-false', 'connect-sudo-false'] },
     { sudo: false, require: 'connect-sudo-false' },
     { sudo: false, require: ['later'] },
+    { folders: ['/srv'], require: ['connect-sudo-false'] },
+    { require: ['connect-folders'] },
   ]) {
     const answer = await ask({ op: 'connect', ...message });
     assert.deepEqual([answer.code, answer.result], ['ENOSYS', undefined], JSON.stringify(message));

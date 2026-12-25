@@ -42,7 +42,7 @@
      src/fs/unlinked.ts UnlinkedKeeper.wrap 7f4c71aa
      src/fs/unlinked.ts UnlinkedKeeper.pin 78f2f6ff
      src/fs/unlinked.ts UnlinkedKeeper.settled f59dda6f
-     src/launcher.ts Launcher.heldFor b184fbce
+     src/launcher.ts Launcher.heldFor 42fe4f9d
      src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
      src/fs/opfs.ts OpfsFs.directoryChange dd0d524b
      src/fs/opfs.ts OpfsFs.directoryNamespace 7de314c8
