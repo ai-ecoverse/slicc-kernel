@@ -440,8 +440,10 @@ function workerCalls(
   };
 }
 
-function threadSignalsOf(sab: SharedArrayBuffer): ThreadSignals {
-  return { header: new Int32Array(sab, 0, SAB_HEADER_I32), interrupt: new AbortController() };
+function threadSignalsOf(sab: SharedArrayBuffer, blocked?: BlockedMask): ThreadSignals {
+  const header = new Int32Array(sab, 0, SAB_HEADER_I32);
+  if (blocked) storeBlocked(header, blocked);
+  return { header, interrupt: new AbortController() };
 }
 
 function threadCancel(thread: ThreadSignals): AbortSignal {
@@ -931,25 +933,25 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
       finish(CRASHED);
       return;
     }
+    const { tid } = thread;
     const tsab = new SharedArrayBuffer(SAB_HEADER_BYTES + SAB_DEFAULT_WINDOW_BYTES);
     const tw = opts.createWorker();
-    const tsignals = threadSignalsOf(tsab);
+    const tsignals = threadSignalsOf(tsab, thread.blocked);
     nofile(tsignals.header);
-    if (thread.blocked) storeBlocked(tsignals.header, thread.blocked);
-    threadSignals.set(thread.tid, tsignals);
+    threadSignals.set(tid, tsignals);
     const calls = workerCalls(process, token, dying, program.abi, opts.atRoot, tsignals);
     const tresponder = attachSyncSabResponder(tw, tsab, token, {
-      dispatch: clocks.timed(clocks.thread(thread.tid, tsab), calls.dispatch),
+      dispatch: clocks.timed(clocks.thread(tid, tsab), calls.dispatch),
     });
     const onThreadMessage = (event: MessageEvent): void => {
       const data = event.data as WorkerSays | undefined;
-      if (data?.type === WASM_THREAD_EXIT) endThread(thread.tid);
+      if (data?.type === WASM_THREAD_EXIT) endThread(tid);
       else handle(data);
     };
     tw.addEventListener('message', onThreadMessage);
     tw.addEventListener('error', onError);
-    threads.set(thread.tid, () => {
-      threadSignals.delete(thread.tid);
+    threads.set(tid, () => {
+      threadSignals.delete(tid);
       tw.removeEventListener('message', onThreadMessage);
       tw.removeEventListener('error', onError);
       calls.close();
