@@ -25,6 +25,9 @@
    A rewrite swaps the file whole when its writable closes (FixSwap) instead of truncating and
    writing in place.
    FixHold: a descriptor holds its handle while open; without it, only for each write.
+   A write past the end may wait for another tab's read of the file before it uses the handle
+   (OpfsFs.lengthening, GrowRead). It stays a write in flight, which a pause drains, and the read
+   waits for nothing here.
 
    With Page, the page or a service worker that does not ask removes or replaces P once: Chrome
    refuses it with NoModificationAllowedError while anyone holds a handle on the file.
@@ -48,14 +51,14 @@
 
    Code (compared with this model; `npm run models -- --stamp HeldHandles` after comparing again):
      src/fs/held-files.ts HeldFiles.hold 5bc4858f
-     src/fs/held-files.ts HeldFiles.use 13a6675f
+     src/fs/held-files.ts HeldFiles.use a15c72c6
      src/fs/held-files.ts HeldFiles.pause ba2ca29a
      src/fs/held-files.ts HeldFiles.freed ddac57a8
      src/fs/opfs.ts OpfsFs.held c27441b5
      src/fs/opfs.ts OpfsFs.heldOnce 906f744f
      src/fs/opfs.ts OpfsFs.heldMove 9b3419d8
      src/fs/opfs.ts OpfsFs.peerPausing 4cf2a85d
-     src/fs/opfs.ts OpfsFs.positionedAt 40a3da00
+     src/fs/opfs.ts OpfsFs.positionedAt 21e6d2a6
      src/fs/opfs.ts OpfsFs.pauseHolds bdd4bb54
      src/fs/remote.ts RemoteWatch.holdRelease 0efe1301
      src/fs/remote.ts RemoteWatch.holdAsked ecd62a7c
