@@ -159,13 +159,16 @@ test(
   (t) => racedCreate(t, ['t = threading.Thread(target=lambda: None)', 't.start()', 't.join()'])
 );
 
-test('a tab appending while another tab truncates once and pwrites in the middle keeps every record after the truncation, with no hole (#1520)', {
-  timeout: 600_000,
-}, async (t) => {
-  const { page } = await booted(chrome, t);
+const SLOW_HEAD = '/slow-head-worker.js?name=log';
+const ONCE =
+  'a tab appending while another tab truncates once and pwrites in the middle keeps every record after the truncation, with no hole (#1520)';
+
+async function truncatedOnce(t, holdFiles) {
+  const worker = SLOW_HEAD;
+  const { page } = await booted(chrome, t, { worker, holdFiles });
   await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
   await installPackage(page, 'wasm-coreutils');
-  const other = await peerTab(page);
+  const other = await peerTab(page, { worker, holdFiles });
   assert.deepEqual(
     await sh(page, 'rm -rf /root/ap && mkdir -p /root/ap && : > /root/ap/log && echo made'),
     ok('made\n')
@@ -205,6 +208,51 @@ test('a tab appending while another tab truncates once and pwrites in the middle
     check
   );
   assert.match(checked.stdout, /^ok \d+\n$/, JSON.stringify(checked));
+}
+
+for (const [name, holdFiles] of [
+  [ONCE, false],
+  [`${ONCE}, with holdFiles`, true],
+])
+  test(name, { timeout: 600_000 }, (t) => truncatedOnce(t, holdFiles));
+
+test('a tab that reads a file by name or copies it while another tab writes past its end gets the finished write, not zeros', {
+  timeout: 600_000,
+}, async (t) => {
+  const { page } = await booted(chrome, t, { worker: `${SLOW_HEAD}&ms=3000` });
+  await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
+  await installPackage(page, 'wasm-coreutils');
+  await page.evaluate(
+    (n) => window.copyTree('fixtures/copytest/', 'node_modules/copytest/', n),
+    ['package.json', 'bin/copytest.wasm']
+  );
+  const other = await peerTab(page);
+  const made = await sh(other, 'rm -rf /root/ap && mkdir -p /root/ap && : > /root/ap/log');
+  assert.deepEqual(made, ok());
+  const read = other.evaluate(async () => {
+    const { fs } = await window.attachKernel(await window.kernel.connect());
+    for (;;) {
+      const text = await fs.readText('/root/ap/log');
+      if (text) return text;
+    }
+  });
+  const copied = sh(
+    other,
+    'cd /root/ap; until [ -s log ]; do :; done; copytest copy log copied 644 0; cat copied'
+  );
+  const writer = [
+    'import os',
+    "fd = os.open('/root/ap/log', os.O_WRONLY)",
+    "os.pwrite(fd, b'record\\n', 0)",
+    'os.close(fd)',
+  ].join('\n');
+  const wrote = await page.evaluate(
+    (s) => window.kernel.run(['python3', '-c', s], { cwd: '/' }),
+    writer
+  );
+  assert.deepEqual(wrote, ok());
+  assert.equal(await read, 'record\n');
+  assert.deepEqual(await copied, ok('copy copied: ok\nrecord\n'));
 });
 
 test('a tab that joins while another tab is slow writing back its appends keeps every record of both exactly once (#1546 guard)', {

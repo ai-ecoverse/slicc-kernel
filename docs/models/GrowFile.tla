@@ -24,6 +24,8 @@
    Write      W's bytes land. A write past the end on an access handle writes its last byte first,
               so that one that doesn't fit changes nothing (accessed), and then all of them, that
               byte too. Both are in W's one cell: what G does in between, W writes over.
+              Before them W waits for the readers of the file (OpfsFs.lengthening, GrowRead), who
+              never wait for the append lock, so this only makes the write later.
 
    NoShrink: the file never gets shorter than it was. Kept: once W has written, its record stays.
    Grown: once G has grown the file, it has at least Want cells, until a whole-file write.
@@ -47,7 +49,7 @@
 
    Code (compared with this model; `npm run models -- --stamp GrowFile` after comparing again):
      src/fs/opfs.ts accessed 793075b8
-     src/fs/opfs.ts positioned 185e73f2
+     src/fs/opfs.ts positioned 2669c0c0
      src/fs/opfs.ts OpfsFs.contents ecac3a54
      src/fs/opfs.ts OpfsFs.streamed f6265265
      src/fs/opfs.ts OpfsFs.ending 43a3403a
@@ -55,7 +57,7 @@
      src/fs/opfs.ts OpfsFs.placed 71691490
      src/fs/opfs.ts OpfsFs.pwrite 34d7bd66
      src/fs/opfs.ts OpfsFs.truncate c1ce85e7
-     src/fs/opfs.ts OpfsFs.truncateAt d5a98f7d
+     src/fs/opfs.ts OpfsFs.truncateAt bb4b05f8
 *)
 EXTENDS Naturals, Sequences
 

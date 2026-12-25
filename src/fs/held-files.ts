@@ -119,12 +119,12 @@ export class HeldFiles {
     };
   }
 
-  use(path: string, op: (access: HeldAccess) => void): Promise<boolean> {
+  use(path: string, op: (access: HeldAccess) => Promise<void>): Promise<boolean> {
     const entry = this.entries.get(path);
     if (!entry) return Promise.resolve(false);
     return this.step(entry, async () => {
       if (!entry.access) return false;
-      op(entry.access);
+      await op(entry.access);
       return true;
     });
   }
