@@ -249,14 +249,14 @@ export class Quotas {
       this.locks.request(this.fileLock(owner), { ifAvailable: true }, async (lock) => {
         const known = lock !== null && (await this.still(path, owner));
         const before = known ? await size().catch(() => undefined) : undefined;
-        await this.enlist();
+        await this.enlist().catch(() => this.missed());
         try {
           out = await op();
         } catch (err) {
           await this.doubt('over');
           throw err;
         }
-        if (before === undefined) await this.doubt('over');
+        if (before === undefined) await this.doubt('over').catch(() => this.missed());
         else await this.settle(owner.uid, -before);
       })
     );
@@ -265,11 +265,11 @@ export class Quotas {
 
   async wiping<T>(op: () => Promise<T>): Promise<T> {
     if (!this.started) await this.ready;
-    if (this.active) await this.enlist();
+    if (this.active) await this.enlist().catch(() => this.missed());
     try {
       return await op();
     } finally {
-      await this.doubt('over');
+      await this.doubt('over').catch(() => this.missed());
     }
   }
 
@@ -346,10 +346,12 @@ export class Quotas {
   }
 
   async replayed(): Promise<void> {
-    await this.doubt('under').catch(() => {
-      this.unmarked++;
-      this.channel?.postMessage({ unmarked: true });
-    });
+    await this.doubt('under').catch(() => this.missed());
+  }
+
+  private missed(): void {
+    this.unmarked++;
+    this.channel?.postMessage({ unmarked: true });
   }
 
   private async remark(): Promise<void> {
@@ -577,14 +579,15 @@ export class Quotas {
     await this.locks.request(this.lock('join'), {}, async () => {
       const first = (await this.look()).marks.size === 0;
       const record = await this.read();
-      if (record && Object.keys(record.users).length > 0 && (first || this.host.replayed))
+      const counted = Object.values(record?.users ?? {}).some((user) => user.used !== undefined);
+      if (counted && (first || this.host.replayed))
         await this.tx((now) => {
           const seq = now.seq + 1;
           const users = Object.entries(now.users).map(
             ([uid, { limit }]) => [uid, { limit, over: 0, under: seq }] as const
           );
           return { ...now, seq, users: Object.fromEntries(users) };
-        });
+        }).catch(() => this.missed());
       await this.adopt();
     });
     this.started = true;

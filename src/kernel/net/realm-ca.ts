@@ -68,6 +68,7 @@ export function indexedDbCaStore(dbName = 'slicc-realm-ca'): CaStore {
       await new Promise<void>((resolve, reject) => {
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
       });
       return stored;
     },
@@ -88,7 +89,7 @@ export class RealmCa {
     const stored = await store.get(owner).catch(() => undefined);
     if (stored && stored.notAfter - now > CA_RENEW_BEFORE) return new RealmCa(stored);
     const record = await RealmCa.create(owner, now);
-    return new RealmCa(await store.swap(owner, stored, record));
+    return new RealmCa(await store.swap(owner, stored, record).catch(() => record));
   }
   private static async create(owner: string, now: number): Promise<CaRecord> {
     const pair = await crypto.subtle.generateKey(ECDSA, false, ['sign', 'verify']);

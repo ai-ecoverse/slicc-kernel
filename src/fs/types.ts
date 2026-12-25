@@ -80,6 +80,20 @@ export async function emptyWithMode(fs: KernelFs, path: string, mode: number): P
   await fs.chmod(path, mode, made);
 }
 
+export async function writeNew(fs: KernelFs, path: string, text: string): Promise<void> {
+  if (await fs.exists(path)) return;
+  try {
+    await fs.writeFile(path, text);
+  } catch (err) {
+    await fs.rm(path, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
+export type MakeStep = (what: string, step: () => Promise<unknown>) => Promise<void>;
+
+export const makeStep: MakeStep = async (_, step) => void (await step());
+
 export type UsersMode = 'off' | 'report' | 'enforce';
 
 export const DEFAULT_USERS: UsersMode = 'enforce';
@@ -189,6 +203,8 @@ export interface KernelFs {
   crossings?(mounted: (path: string) => boolean): void;
   ancestry?(path: string): Promise<Array<Perm | undefined>>;
   hasOwner?(path: string): Promise<boolean>;
+  hasMode?(path: string): Promise<boolean>;
+  keepRights?(path: string, change: OwnerChange): Promise<boolean>;
   chmod(path: string, mode: number, exact?: boolean): Promise<void>;
   chmodDirectory?(
     ref: object,

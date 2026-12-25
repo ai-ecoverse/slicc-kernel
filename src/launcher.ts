@@ -24,7 +24,7 @@ import {
 import { type CronClock, clockZone } from './cron/clock.ts';
 import { CRONTAB_COMMAND, CRONTAB_PATH, CRONTAB_SOURCE } from './cron/command.ts';
 import { type CrontabCall, type CrontabResult, Crontabs } from './cron/crontab.ts';
-import { type CronLocks, CronService } from './cron/service.ts';
+import { CRON_DIRS, type CronLocks, CronService } from './cron/service.ts';
 import { FacadeHosts } from './facade/hosts.ts';
 import type { FacadeSpecs } from './facade/types.ts';
 import { access, permits, permOf, R_OK, walk, X_OK } from './fs/access.ts';
@@ -75,8 +75,17 @@ import {
 } from './fs/protect.ts';
 import { ReleaseGate, ReleaseGates } from './fs/release-gate.ts';
 import { TextBusy } from './fs/text-busy.ts';
-import type { HeardChange, KernelFs, NewOwner, PeerKeeps, Peers, UsersMode } from './fs/types.ts';
-import { fsError, normalizePath } from './fs/types.ts';
+import type {
+  HeardChange,
+  KernelFs,
+  MakeStep,
+  NewOwner,
+  OwnerChange,
+  PeerKeeps,
+  Peers,
+  UsersMode,
+} from './fs/types.ts';
+import { fsError, normalizePath, writeNew } from './fs/types.ts';
 import {
   DIRECTORY_NAMESPACE,
   type KeptFile,
@@ -297,13 +306,14 @@ import {
   VISUDO_SOURCE,
 } from './sudo-command.ts';
 import { HEADER_BYTES as SHEBANG_MAX, type SudoFiles, type SudoReads } from './sudo-files.ts';
-import { wordDisplay } from './sudoers.ts';
+import { SUDOERS, SUDOERS_D, wordDisplay } from './sudoers.ts';
 import {
   type Account,
   credOf,
   GROUP,
   PASSWD,
   pnpmHomeOf,
+  ROOT_HOME,
   SYSTEM_PNPM_HOME,
   UserDb,
   type UserDbHooks,
@@ -809,15 +819,20 @@ const NOT_EXECUTABLE = 126;
 const DECIDE_MS = 100;
 const INIT_PID = 1;
 const SHARED_DIRS = ['/tmp', '/home'];
+const TMP_MODE = 0o1777;
+const TMP_NEEDS = 0o1303;
 
 const LAYOUT: ReadonlyArray<[string, number]> = [
   ['/', 0o755],
-  ['/root', 0o700],
+  [ROOT_HOME, 0o700],
   ['/home', 0o755],
   ['/etc', 0o755],
   [PASSWD, 0o644],
   [GROUP, 0o644],
   [RESOLV_CONF_PATH, 0o644],
+  [SUDOERS, 0o440],
+  [SUDOERS_D, 0o750],
+  ...CRON_DIRS,
   ['/usr', 0o755],
   ['/usr/local', 0o755],
 ];
@@ -1330,6 +1345,8 @@ export class Launcher {
   private readonly cwdSlots = new Map<number, number>();
   private readonly pnpmHome: string;
   private readonly pnpmChain: ReadonlySet<string>;
+  private rootOpen = false;
+  private unmade = false;
   private pnpmMade: Promise<void> | undefined;
   private pnpmEpoch = 0;
   readonly mounts: MountTable;
@@ -1592,6 +1609,7 @@ export class Launcher {
           await remove();
           if (this.owners) await this.rootFs.setUserQuota?.(uid, undefined).catch(() => undefined);
         }),
+      rights: async (path, change) => void (await this.rights(path, change, this.fs)),
       ...this.quotaHooks(),
     });
   }
@@ -3821,7 +3839,9 @@ export class Launcher {
     const req = { ...given, ...tagsAtStart(given) };
     const program: UserProgram = { uids: new Set() };
     try {
-      const waiting = this.userPrograms.enter(program, programUids(req, req.cred));
+      const uids = programUids(req, req.cred);
+      await this.rootOnly(uids);
+      const waiting = this.userPrograms.enter(program, uids);
       if (waiting !== undefined) await waiting;
       this.userPrograms.check(program);
       const handle = this.startImage(req, program);
@@ -5278,10 +5298,63 @@ export class Launcher {
       if (removed > 0) {
         console.warn(`slicc-kernel users: removed ${removed} entries from /tmp that had no owner`);
       }
-      if (left === 0)
-        await this.base.chown?.(real, { uid: 0, gid: 0, mode: 0o1777, follow: false });
+      if (left === 0) {
+        await this.rights(real, { uid: 0, gid: 0, mode: TMP_MODE });
+        return;
+      }
     }
-    if (st?.isDirectory) await this.base.chmod(real as string, 0o1777);
+    if (real === undefined || !st?.isDirectory) return;
+    if (st.uid === 0 && (st.mode & TMP_NEEDS) === TMP_NEEDS) return;
+    await this.rights(real, { mode: TMP_MODE });
+  }
+
+  private async rights(path: string, change: OwnerChange, fs = this.base): Promise<boolean> {
+    const { uid, mode } = change;
+    try {
+      if (uid !== undefined) await fs.chown?.(path, { ...change, follow: false });
+      else if (mode !== undefined) await fs.chmod(path, mode);
+      return true;
+    } catch (err) {
+      const onRoot = this.mounts.locate(path) === undefined;
+      if (!onRoot || !(await this.rootFs.keepRights?.(path, change))) throw err;
+      const what = `${uid === undefined ? 'mode' : 'owner'} of ${path}`;
+      if (!this.warned.has(what))
+        console.warn(
+          `slicc-kernel users: the ${what} could not be stored, so it holds only until this kernel ends: ${String(err)}`
+        );
+      this.warned.add(what);
+      return false;
+    }
+  }
+
+  private async made(what: string, step: () => Promise<unknown>): Promise<void> {
+    try {
+      await step();
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code !== 'ENOSPC' && !(this.unmade && code === 'ENOENT')) throw err;
+      this.unmade = true;
+      if (!this.warned.has(`made ${what}`))
+        console.warn(`slicc-kernel: ${what} could not be made: ${String(err)}`);
+      this.warned.add(`made ${what}`);
+    }
+  }
+
+  private async privateRoot(): Promise<void> {
+    if (!(await this.base.exists(ROOT_HOME)))
+      await this.made(ROOT_HOME, () => this.base.mkdir(ROOT_HOME, { recursive: true }));
+    this.rootOpen = !(await this.base.exists(ROOT_HOME));
+    if (this.rootOpen) return;
+    if (isProtected(this.prefixes, ROOT_HOME) || (await this.base.hasMode?.(ROOT_HOME))) return;
+    if (!(await this.base.lstat(ROOT_HOME)).isDirectory) return;
+    this.rootOpen = !(await this.rights(ROOT_HOME, { mode: 0o700 }));
+  }
+
+  private async rootOnly(uids: readonly number[]): Promise<void> {
+    if (!this.rootOpen || uids.every((uid) => uid === 0)) return;
+    await this.privateRoot();
+    if (this.rootOpen)
+      throw fsError('EACCES', `${ROOT_HOME} could not be made private: only root may run programs`);
   }
 
   private inUse(path: string): boolean {
@@ -5295,14 +5368,14 @@ export class Launcher {
         () => true,
         () => false
       );
-      if (there) return;
-      await this.base.writeFile(RESOLV_CONF_PATH, RESOLV_CONF);
+      if (!there) await writeNew(this.base, RESOLV_CONF_PATH, RESOLV_CONF);
     } catch {
       return;
     }
   }
 
-  private async stampLayout(): Promise<void> {
+  private async stampLayout(): Promise<boolean> {
+    let stored = true;
     const layout: Array<[string, number]> = [
       ...LAYOUT,
       [this.modulesDir, 0o755],
@@ -5313,8 +5386,10 @@ export class Launcher {
       if (isProtected(this.prefixes, normalizePath(path))) continue;
       const real = await this.realLayoutPath(path);
       const fresh = real !== undefined && !(await this.base.hasOwner?.(real));
-      if (fresh) await this.base.chown?.(real, { uid: 0, gid: 0, mode, follow: false });
+      if (!fresh) continue;
+      if (!(await this.rights(real, { uid: 0, gid: 0, mode }))) stored = false;
     }
+    return stored;
   }
 
   private async realLayoutPath(given: string): Promise<string | undefined> {
@@ -5329,9 +5404,10 @@ export class Launcher {
     const epoch = this.pnpmEpoch;
     const made = this.base
       .mkdir(this.pnpmHome, { recursive: true })
-      .then(() => (this.owners ? this.stampLayout() : undefined))
-      .catch(() => {
-        if (this.pnpmEpoch === epoch) this.pnpmMade = undefined;
+      .then(() => (this.owners ? this.stampLayout() : true))
+      .catch(() => false)
+      .then((stored) => {
+        if (!stored && this.pnpmEpoch === epoch) this.pnpmMade = undefined;
       });
     this.pnpmMade = made;
     return made;
@@ -5496,16 +5572,18 @@ export class Launcher {
 
   async prepare(): Promise<void> {
     await this.resolvePrefixes();
-    for (const dir of SHARED_DIRS) await this.base.mkdir(dir, { recursive: true });
+    const make: MakeStep = (what, step) => this.made(what, step);
+    for (const dir of SHARED_DIRS) await make(dir, () => this.base.mkdir(dir, { recursive: true }));
     if (this.owners) await this.ownTmp();
-    await this.mountShm();
+    await make(SHM, () => this.mountShm());
     await this.pnpmReady();
-    await this.users.ensure();
+    await this.users.ensure(make);
+    await this.privateRoot();
     await this.resolvConf();
-    if (this.owners) await this.stampLayout();
-    if (this.owners) await this.sudoer.provision();
-    await writeCaFile(this.base, this.ca).catch(() => undefined);
+    if (this.owners) await this.sudoer.provision(make);
     await this.cron.provision().catch(() => undefined);
+    if (this.owners) await this.stampLayout();
+    await writeCaFile(this.base, this.ca).catch(() => undefined);
     this.fstab = this.mountFstab();
     if (!this.leaseImage) void this.cron.start();
   }

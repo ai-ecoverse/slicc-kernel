@@ -2,6 +2,7 @@ import { SHARED_TTL_MS } from './changes.ts';
 import { devCreation, generatedDev } from './dev-removal.ts';
 import { FileBindings } from './file-bindings.ts';
 import { type HeldFile, HeldFiles } from './held-files.ts';
+import { KeptRights } from './kept-rights.ts';
 import { bindDirectory, canClaimChild, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
 import {
   fillMissing,
@@ -611,6 +612,7 @@ export class OpfsFs implements KernelFs {
   private insidePrivateOp = false;
   private privateRedirect?: (from: string, to: string) => Promise<void>;
   private privateSession?: PrivatePaths;
+  private readonly kept = new KeptRights();
   private readonly meta: MetaStore;
   private readonly dirs = new PathMap<CachedDirectory>();
   private readonly files = new PathMap<FileSystemFileHandle>();
@@ -662,7 +664,7 @@ export class OpfsFs implements KernelFs {
       this.bindsFiles = true;
     }
     this.privateRename = channel === undefined ? new PrivateRename() : undefined;
-    this.meta = sidecar(meta);
+    this.meta = this.kept.over(sidecar(meta));
     this.ranged = options.ranged === true;
     this.room = options.room;
     this.locks = options.locks === undefined ? lockManager() : (options.locks ?? undefined);
@@ -1316,7 +1318,11 @@ export class OpfsFs implements KernelFs {
   }
 
   async hasOwner(path: string): Promise<boolean> {
-    return ownOf((await this.meta.get([path]))[0]) !== undefined;
+    return !this.kept.has(path, 'uid') && ownOf((await this.meta.get([path]))[0]) !== undefined;
+  }
+
+  async hasMode(path: string): Promise<boolean> {
+    return !this.kept.has(path, 'mode') && (await this.meta.get([path]))[0]?.mode !== undefined;
   }
 
   async ancestry(path: string): Promise<Perm[]> {
@@ -1572,15 +1578,14 @@ export class OpfsFs implements KernelFs {
     }
     const found = await this.locate(path, change.follow !== false);
     this.refuse(found.path);
-    const [stored] = found.link ? [found.link] : await this.meta.get([found.path]);
-    const current = await this.ownerAt(found.path, stored);
-    const next = { uid: change.uid ?? current.uid, gid: change.gid ?? current.gid };
-    const handing = found.handle?.kind === 'directory' && !sameOwner(next, current);
-    const heir =
-      change.kind === 'adopt'
-        ? undefined
-        : (stored?.heir ??
-          (handing ? ([current.uid, current.gid] as [number, number]) : undefined));
+    const { stored, current, next, heir } = await this.handOver(found, change);
+    const own = ownOf(stored);
+    const same =
+      own !== undefined &&
+      sameOwner(own, next) &&
+      stored?.heir === heir &&
+      this.modeStays(found, stored, change.mode);
+    if (same && !this.kept.has(found.path)) return;
     const ctimeMs = Date.now();
     const stamp = found.handle?.kind === 'directory' ? directoryStamp(ctimeMs) : undefined;
     const apply = () =>
@@ -1601,6 +1606,44 @@ export class OpfsFs implements KernelFs {
     if (!handle || next.uid === current.uid) return apply();
     const size = async () => (await this.io(handle.getFile())).size;
     return this.quota.give(found.path, next.uid, size, apply);
+  }
+
+  private modeStays(found: Located, stored: MetaEntry | undefined, mode: number | undefined) {
+    if (mode === undefined) return true;
+    const now = this.mode(found.path, found.handle?.kind === 'directory', stored);
+    return (now & PERM_MASK) === (mode & PERM_MASK);
+  }
+
+  private async handOver(found: Located, change: OwnerChange) {
+    const [stored] = found.link ? [found.link] : await this.meta.get([found.path]);
+    const current = await this.ownerAt(found.path, stored);
+    const next = { uid: change.uid ?? current.uid, gid: change.gid ?? current.gid };
+    const handing = found.handle?.kind === 'directory' && !sameOwner(next, current);
+    const heir =
+      change.kind === 'adopt'
+        ? undefined
+        : (stored?.heir ??
+          (handing ? ([current.uid, current.gid] as [number, number]) : undefined));
+    return { stored, current, next, heir };
+  }
+
+  async keepRights(path: string, change: OwnerChange): Promise<boolean> {
+    const found = await this.locate(path, false);
+    this.refuse(found.path);
+    if (!found.handle) return false;
+    const { stored, current, next, heir } = await this.handOver(found, change);
+    const { uid, mode } = change;
+    this.kept.keep(
+      found.path,
+      {
+        ...(uid !== undefined && { ...next, heir }),
+        ...(mode !== undefined &&
+          !this.modeStays(found, stored, mode) && { mode: mode & PERM_MASK }),
+      },
+      stored
+    );
+    if (!sameOwner(next, current)) await this.quota?.replayed();
+    return true;
   }
 
   private async movedOwner(source: Located): Promise<Owner | undefined> {
@@ -3277,15 +3320,18 @@ export class OpfsFs implements KernelFs {
         return;
       }
       if (file && this.meta.removeFile) {
-        await this.meta.removeFile(found.path);
+        await this.meta
+          .removeFile(found.path)
+          .catch(() => this.kept.removed(found.path, undefined));
         this.touch(stamp, parentOf(found.path));
         return;
       }
     }
-    await this.meta.remove(
-      [found.path],
-      found.handle?.kind === 'directory' ? vacatedAt(found.path) : undefined
-    );
+    const left = found.handle?.kind === 'directory' ? vacatedAt(found.path) : undefined;
+    await this.meta.remove([found.path], left).catch((err: unknown) => {
+      if (!found.handle) throw err;
+      return this.kept.removed(found.path, left);
+    });
     const changed = stamp ?? directoryStamp();
     if (removed)
       this.channel?.postMessage({ removed, descendants, parentId, order: changed.order });
@@ -5383,7 +5429,8 @@ export class OpfsFs implements KernelFs {
     this.refuse(found.path);
     const [known] = await this.meta.get([found.path]);
     const directory = found.handle?.kind === 'directory';
-    if ((this.mode(found.path, directory, known) & PERM_MASK) === (mode & PERM_MASK)) return;
+    const same = (this.mode(found.path, directory, known) & PERM_MASK) === (mode & PERM_MASK);
+    if (same && !this.kept.has(found.path)) return;
     const ctimeMs = Date.now();
     const stamp = directory ? directoryStamp(ctimeMs) : undefined;
     await this.meta.update(found.path, (entry) => ({
@@ -5597,9 +5644,11 @@ export class OpfsFs implements KernelFs {
       const own = inodeOf(entry.path);
       const left =
         entry.ino !== own && carried.has(own) ? vacatedAt(entry.path, undefined, true) : undefined;
-      await this.meta.update(entry.path, (now) =>
-        now === undefined || JSON.stringify(now) === seen ? left : now
-      );
+      await this.meta
+        .update(entry.path, (now) =>
+          now === undefined || JSON.stringify(now) === seen ? left : now
+        )
+        .catch(() => this.kept.drop(entry.path, entry, left));
       removed++;
     }
     return removed;

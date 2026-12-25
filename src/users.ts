@@ -1,12 +1,13 @@
 import { chain, ROOT_OWNER } from './fs/owners.ts';
 import { type QuotaUsage, quotaLimit } from './fs/quota.ts';
-import type { KernelFs, Owner } from './fs/types.ts';
-import { fsError, normalizePath } from './fs/types.ts';
+import type { KernelFs, MakeStep, Owner, OwnerChange } from './fs/types.ts';
+import { fsError, makeStep, normalizePath, writeNew } from './fs/types.ts';
 import { parentOf, realTarget } from './fs/walk.ts';
 import { type Cred, userCred } from './kernel/cred.ts';
 
 export const PASSWD = '/etc/passwd';
 export const GROUP = '/etc/group';
+export const ROOT_HOME = '/root';
 export const REMOVED_UIDS = '/etc/removed-uids';
 
 export const DEFAULT_PASSWD =
@@ -218,6 +219,7 @@ function homeGroupOf(groups: GroupRow[], name: string | undefined): GroupRow | u
 export interface UserDbHooks {
   exclusive<T>(run: () => Promise<T>): Promise<T>;
   leaving(user: { name: string; uid: number }, remove: () => Promise<void>): Promise<void>;
+  rights?(path: string, change: OwnerChange): Promise<void>;
   quota?: {
     set(uid: number, limit: number | undefined): Promise<void>;
     usage(uid: number): Promise<QuotaUsage | undefined>;
@@ -291,18 +293,25 @@ export class UserDb {
     return false;
   }
 
+  private async rights(path: string, change: OwnerChange): Promise<void> {
+    if (this.hooks.rights) return this.hooks.rights(path, change);
+    const { mode, ...owner } = change;
+    if (owner.uid !== undefined) await this.fs.chown?.(path, { ...owner, follow: false });
+    if (mode !== undefined) await this.fs.chmod(path, mode);
+  }
+
   private async give(
     path: string,
     { uid, gid, mode }: OwnedMode,
     kind: 'adopt' | 'chown'
   ): Promise<void> {
     try {
-      await this.fs.chown?.(path, { uid, gid, follow: false, kind });
+      await this.rights(path, { uid, gid, kind });
     } catch (err) {
       if (codeOf(err) === 'EPERM') return;
       throw err;
     }
-    await this.fs.chmod(path, mode);
+    await this.rights(path, { mode });
   }
 
   private async stampHome(row: PasswdRow, owner: OwnedMode, asked: boolean): Promise<void> {
@@ -312,11 +321,11 @@ export class UserDb {
     if (!(await this.realDir(home))) return;
     if (!inHome) return this.give(home, owner, 'chown');
     const { uid, gid, mode } = owner;
-    await this.fs.chown(home, { uid, gid, follow: false, kind: 'adopt' });
-    await this.fs.chmod(home, mode);
+    await this.rights(home, { uid, gid, kind: 'adopt' });
+    await this.rights(home, { mode });
     const pnpm = `${home}/.local/share/pnpm`;
     const scoop = row.name.startsWith('scoop-');
-    if (await this.realDir(pnpm)) await this.fs.chmod(pnpm, scoop ? 0o750 : 0o700);
+    if (await this.realDir(pnpm)) await this.rights(pnpm, { mode: scoop ? 0o750 : 0o700 });
   }
 
   private async giveHome(
@@ -332,8 +341,11 @@ export class UserDb {
     const gets = this.owners && (await this.mayHave(row, users));
     const made = await this.makeHome(row, gets ? owner : ROOT_DIR);
     try {
-      await this.provision(row, this.umaskFor(options), shared);
-      if (gets) await this.stampHome(row, owner, asked && !made);
+      try {
+        await this.provision(row, this.umaskFor(options), shared);
+      } finally {
+        if (gets) await this.stampHome(row, owner, asked && !made);
+      }
       await then?.();
     } catch (err) {
       if (made) await this.fs.rm(row.home, { recursive: true, force: true });
@@ -445,23 +457,13 @@ export class UserDb {
     await this.fs.writeFile(REMOVED_UIDS, `${[...removed, uid].join('\n')}\n`, owner);
   }
 
-  async ensure(): Promise<void> {
-    await this.fs.mkdir('/etc', { recursive: true });
+  async ensure(make: MakeStep = makeStep): Promise<void> {
+    await make('/etc', () => this.fs.mkdir('/etc', { recursive: true }));
     for (const [path, text] of [
       [PASSWD, DEFAULT_PASSWD],
       [GROUP, DEFAULT_GROUP],
-    ]) {
-      if (!(await this.fs.exists(path))) await this.fs.writeFile(path, text);
-    }
-    if (!(await this.fs.exists('/root'))) {
-      await this.fs.mkdir('/root', { recursive: true });
-      try {
-        await this.fs.chmod('/root', 0o700);
-      } catch (err) {
-        await this.fs.rm('/root', { recursive: true, force: true });
-        throw err;
-      }
-    }
+    ] as const)
+      await make(path, () => writeNew(this.fs, path, text));
   }
 
   private account(row: PasswdRow, groups: GroupRow[]): Account {
@@ -538,11 +540,11 @@ export class UserDb {
         if (more.some((g) => g.gid === found.gid)) {
           throw fsError('EINVAL', `a user is no member of its own group ${name}`);
         }
+        remember();
         if (isAccountUid(found.uid)) {
           await this.giveHome(found, users, options, shared);
         }
         if (joined(name, more)) await this.fs.writeFile(GROUP, formatGroup(group));
-        remember();
         return this.account(found, groups);
       }
       const home = homeOf(options.home ?? `/home/${name}`);
