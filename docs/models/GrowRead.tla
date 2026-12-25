@@ -57,7 +57,7 @@
      src/fs/opfs.ts OpfsFs.readVersioned f061b379
      src/fs/opfs.ts OpfsFs.pread 5dcb13cc
      src/fs/opfs.ts OpfsFs.copyFile c670a133
-     src/fs/opfs.ts OpfsFs.copyInto e3a341d0
+     src/fs/opfs.ts OpfsFs.copyInto bae1e062
      src/fs/held-files.ts HeldFiles.use a15c72c6
 *)
 EXTENDS Naturals, Sequences
