@@ -53,7 +53,11 @@
      Read, RFresh, RFetch     RangedFile.read (FileBuffer.pread): fresh(), which keeps the new
                               position and on a change rereads (RangedFile.reread: unless the
                               file has unwritten changes, the stat and Pages.refresh, which drops
-                              the clean pages), then the pread of a missing page (Pages.missing)
+                              the clean pages), then the pread of a missing page (Pages.missing).
+                              The file may have been cut since its size was read, so the pread may
+                              bring fewer bytes than were asked for. With FixShort (Pages.ended)
+                              the file then ends there for this worker, up to what it wrote
+                              itself; without it, the page holds zeros up to the old size (Hole)
      LSeen, LRead             FileBuffer.load for a whole-file buffer: the check, and when the
                               buffer was dropped or never loaded, the position, then readFile
      Write, WFresh, WWrite    RangedFile.write from a descriptor open for reading: fresh(), then
@@ -85,6 +89,8 @@
              other tab's write once its notice has been heard, and under a lock across kernels
              what the other tab wrote before it released the lock. A worker's own unwritten
              bytes are excluded, and so is a write that a cut took away since (Gone, Live).
+     NoZeros a read never returns zeros in place of cells that a cut took away before the pread:
+             it ends where the file ends. Zeros below a write past the end are the program's own
      Kept    no write that returned is undone in storage by a write-back over it, nor by a
              cut, unless a truncate that returned or took effect after the write made it (Gone)
 
@@ -113,7 +119,9 @@
    keep both cells in one page. Must-hold configurations keep FixCut. In ChangeRingCut one worker
    shrinks and grows the file while the other tab writes and another worker writes and reads,
    and it holds; without FixCut, ChangeRingBrokenCut's write-back cuts the other tab's write
-   that came after the truncate had returned (#2693).
+   that came after the truncate had returned (#2693). ChangeRingShort is the same with both cells
+   in one page. Without FixShort, a worker that opened the file before the cut and reads after it
+   gets zeros: ChangeRingBrokenShort.
 
    Code (compared with this model; `npm run models -- --stamp ChangeRing` after comparing again):
      src/fs/changes.ts FileChanges.publish 3b7d8314
@@ -125,6 +133,7 @@
      src/fs/ranged.ts RangedFile.fresh 34a7c0fa
      src/fs/ranged.ts RangedFile.reread a3a1b952
      src/fs/ranged.ts RangedFile.wrote 839b0770
+     src/fs/ranged.ts RangedFile.fetch f2e9c6fb
      src/fs/ranged.ts RangedFile.read 6c7f997b
      src/fs/ranged.ts RangedFile.write 9da4b085
      src/fs/ranged.ts RangedFile.truncate 7519e4e1
@@ -132,6 +141,8 @@
      src/fs/pages.ts Pages.missing 3c558f06
      src/fs/pages.ts Pages.partial 702ebbe8
      src/fs/pages.ts Pages.fill dcbc779c
+     src/fs/pages.ts Pages.ended 87323e9e
+     src/fs/pages.ts Pages.dirtyEnd a6768215
      src/fs/pages.ts Pages.write cadf2f89
      src/fs/pages.ts Pages.truncate b2961e53
      src/fs/pages.ts Pages.mark 99086692
@@ -161,11 +172,12 @@ EXTENDS Integers, FiniteSets
 CONSTANTS Procs, Whole, Split, FixExact, Eager, Size, M, R, Start,
           Readers, Reads, Writes, Throughs, Others, PeerWrites, Lockers, Crowded, Throughers,
           Cutters, Cuts,
-          FixWrap, FixSeenFirst, FixThrough, FixGrant, FixDirty, FixCut
+          FixWrap, FixSeenFirst, FixThrough, FixGrant, FixDirty, FixCut, FixShort
 
 None == "none"
 NoCut == 3
 Absent == -2
+Hole == -3
 Mine == -1
 Cells == {1, 2}
 PageOf == [c \in Cells |-> IF Split THEN c ELSE 1]
@@ -221,7 +233,7 @@ Init ==
   /\ seen = [p \in Procs |-> 0]
   /\ fc = [p \in Procs |-> NoCache]
   /\ op = [p \in Procs |-> Blank]
-  /\ stale = [p \in Procs |-> FALSE]
+  /\ stale = [p \in Procs |-> {}]
   /\ req = [p \in Procs |-> NoReq]
   /\ n = [p \in Procs |-> [reads |-> 0, writes |-> 0, throughs |-> 0, cuts |-> 0,
                            locked |-> FALSE]]
@@ -269,9 +281,13 @@ Check(p, next) ==
   /\ pc' = [pc EXCEPT ![p] = "c_gen"]
   /\ op' = [op EXCEPT ![p].cont = next]
 
+Num(v) == IF v = Hole THEN 0 ELSE v
+
 Got(p, v) ==
-  stale' = [stale EXCEPT ![p] = @ \/ (v # Mine /\ v < op[p].floor
-                                      /\ ~(v = 0 /\ op[p].floor <= gone[op[p].cell]))]
+  LET old == /\ v # Mine /\ Num(v) < op[p].floor
+             /\ ~(Num(v) = 0 /\ op[p].floor <= gone[op[p].cell])
+  IN stale' = [stale EXCEPT ![p] = @ \cup (IF old THEN {"old"} ELSE {})
+                                     \cup (IF v = Hole THEN {"zeros"} ELSE {})]
 
 Back(p, res) ==
   /\ pc' = [pc EXCEPT ![p] = op[p].cont]
@@ -367,8 +383,21 @@ RFresh(p) ==
 
 Snap(f, x) ==
   [c \in Cells |-> IF PageOf[c] = x
-                   THEN IF c <= f.stored /\ c <= len THEN store[c] ELSE 0
+                   THEN IF c <= f.stored /\ c <= len THEN store[c] ELSE Hole
                    ELSE f.cache[c]]
+
+\* Pages.ended: storage has no more than size cells
+Ended(f, size) ==
+  [f EXCEPT !.cache = [c \in Cells |-> IF First(PageOf[c]) > size /\ ~DirtyPage(f, PageOf[c])
+                                       THEN Absent ELSE @[c]],
+            !.stored = size,
+            !.len = IF f.len = f.stored THEN Max({size} \cup f.dirty) ELSE @]
+
+\* RangedFile.fetch: the pread of page x, which may bring fewer cells than were asked for
+Fetched(f, x) ==
+  LET g == [f EXCEPT !.cache = Snap(f, x)]
+      short == \E c \in CellsOf(x) : c <= f.stored /\ c > len
+  IN IF FixShort /\ short THEN Ended(g, Max({First(x) - 1, len})) ELSE g
 
 RFetch(p) ==
   /\ pc[p] = "r_fetch"
@@ -376,7 +405,7 @@ RFetch(p) ==
          c == op[p].cell
          x == PageOf[c]
          fetch == ~Cached(f, x) /\ First(x) <= f.stored /\ First(x) <= f.len
-         g == IF fetch THEN [f EXCEPT !.cache = Snap(f, x)] ELSE f
+         g == IF fetch THEN Fetched(f, x) ELSE f
      IN /\ fc' = [fc EXCEPT ![p] = g]
         /\ Got(p, Value(g, c))
   /\ Done(p)
@@ -422,10 +451,11 @@ WWrite(p) ==
          c == op[p].cell
          x == PageOf[c]
          fetch == ~Cached(f, x) /\ CellsOf(x) # {c} /\ First(x) <= f.stored
-         base == IF fetch THEN Snap(f, x)
-                 ELSE IF Cached(f, x) THEN f.cache
-                 ELSE [d \in Cells |-> IF PageOf[d] = x THEN 0 ELSE f.cache[d]]
-     IN fc' = [fc EXCEPT ![p] = [f EXCEPT !.cache = [base EXCEPT ![c] = Mine],
+         g == IF fetch THEN Fetched(f, x) ELSE f
+         base == IF Cached(g, x) THEN g.cache
+                 ELSE [d \in Cells |-> IF PageOf[d] = x THEN 0 ELSE g.cache[d]]
+         gap == [d \in Cells |-> IF base[d] = Hole /\ d < c /\ c > g.len THEN 0 ELSE base[d]]
+     IN fc' = [fc EXCEPT ![p] = [g EXCEPT !.cache = [gap EXCEPT ![c] = Mine],
                                           !.dirty = @ \cup {c},
                                           !.len = Max({@, c})]]
   /\ Done(p)
@@ -546,7 +576,7 @@ KWriteBack(p) ==
          base == IF cut THEN Zeroed(store, f.shrink) ELSE store
          wrote == [c \in Cells |-> IF c \notin cs THEN base[c]
                                    ELSE IF c \in f.dirty THEN seq + 1
-                                   ELSE Value(f, c)]
+                                   ELSE Num(Value(f, c))]
          grown == Max({IF cut THEN f.shrink ELSE len} \cup cs)
          extend == ~FixCut /\ f.len > Max({f.stored} \cup cs)
      IN /\ store' = IF extend THEN Zeroed(wrote, f.len) ELSE wrote
@@ -690,7 +720,9 @@ TypeOK ==
   /\ kpc \in {"idle", "add", "tag0", "hash", "tag"}
   /\ \A p \in Procs : fc[p].dirty \subseteq Cells
 
-Fresh == \A p \in Procs : ~stale[p]
+Fresh == \A p \in Procs : "old" \notin stale[p]
+
+NoZeros == \A p \in Procs : "zeros" \notin stale[p]
 
 Kept == \A c \in Cells : /\ (store[c] >= retd[c] \/ retd[c] <= gone[c])
                         /\ (store[c] >= peerSeq[c] \/ peerSeq[c] <= gone[c])

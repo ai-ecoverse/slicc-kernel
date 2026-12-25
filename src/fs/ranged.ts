@@ -144,7 +144,12 @@ export class RangedFile {
 
   private fetch(runs: Array<[number, number]>): void {
     for (const [start, n] of runs) {
-      this.pages.fill(start, this.io.pread(this.path, start, n, this.version));
+      const bytes = this.io.pread(this.path, start, n, this.version);
+      this.pages.fill(start, bytes);
+      if (bytes.length < n) {
+        this.pages.ended(start + bytes.length);
+        return;
+      }
     }
   }
 
@@ -273,7 +278,12 @@ export class AsyncRangedFile {
   private async fetch(runs: Array<[number, number]>): Promise<void> {
     for (const [start, n] of runs) {
       if (!this.io) break;
-      this.pages.fill(start, await this.io.pread(this.path, start, n, this.version));
+      const bytes = await this.io.pread(this.path, start, n, this.version);
+      this.pages.fill(start, bytes);
+      if (bytes.length < n) {
+        this.pages.ended(start + bytes.length);
+        return;
+      }
     }
   }
 

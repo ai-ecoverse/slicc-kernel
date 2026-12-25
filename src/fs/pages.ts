@@ -78,6 +78,21 @@ export class Pages {
     }
   }
 
+  ended(size: number): void {
+    if (size >= this.stored) return;
+    if (this.length === this.stored) this.length = Math.max(size, this.dirtyEnd());
+    this.stored = size;
+    for (const page of [...this.pages.keys()])
+      if (page * PAGE >= size && !this.dirty.has(page)) this.drop(page);
+  }
+
+  private dirtyEnd(): number {
+    let end = 0;
+    for (const [page, extents] of this.dirty)
+      for (const [, to] of extentsOf(extents)) end = Math.max(end, page * PAGE + to);
+    return end;
+  }
+
   read(at: number, length: number): Uint8Array {
     const out = new Uint8Array(Math.max(0, Math.min(this.length, at + length) - at));
     this.readInto(at, out);
