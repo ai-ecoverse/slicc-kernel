@@ -7,14 +7,19 @@ import { smallDisk } from './full-disk.mjs';
 import {
   ALICE,
   BOB,
+  due,
   guarded,
+  journaled,
   leave,
   movable,
   ownLocks,
   ROOT,
+  ROUTES,
+  readers,
   refused,
   rights,
   STORES,
+  TARGETS,
 } from './rename-keeps-rights.mjs';
 
 const TREE = {
@@ -29,22 +34,6 @@ const TREE = {
 };
 
 const LEFT = '0:0 700';
-
-const ROUTES = [
-  ['a root of its own, by copying', { channel: false, moves: 'none', room: [3, 2] }],
-  [
-    'a root shared by tabs, whose files move as in Chrome',
-    { channel: true, moves: 'files', room: [3, 3] },
-  ],
-  ['a root shared by tabs, by copying', { channel: true, moves: 'none', room: [3, 3] }],
-  ['a root of its own, whose folders move', { channel: false, moves: 'all', room: [2, 2] }],
-  ['a root shared by tabs, whose folders move', { channel: true, moves: 'all', room: [2, 3] }],
-];
-const TARGETS = [
-  ['a new name', false],
-  ["bob's empty folder", true],
-];
-const journaled = ({ moves }, existing) => moves !== 'all' || existing;
 
 async function prepared(t, { channel, moves }, existing, options = {}) {
   const { root = memoryRoot(), meta = new MemoryMeta() } = options;
@@ -82,22 +71,30 @@ async function prepared(t, { channel, moves }, existing, options = {}) {
   return { root, meta, start, fs };
 }
 
-async function closed(fs) {
+const READERS = {
+  'given/roots': ['alice'],
+  'open/shared': ['alice'],
+  'open/theirs': [],
+  'private/key': ['alice'],
+};
+
+async function closed(fs, tops = [TREE[''], LEFT]) {
   let found = 0;
   for (const name of await fs.readdir('/srv')) {
     if ((await fs.readdir(`/srv/${name}`)).length === 0) continue;
     const now = await rights(fs, `/srv/${name}`);
-    if (name === 'old') assert.ok([TREE[''], LEFT].includes(now), now);
-    else {
-      assert.equal(now, TREE[''], name);
-      found++;
-    }
+    assert.ok((name === 'old' ? [TREE[''], LEFT] : tops).includes(now), `${name}: ${now}`);
+    if (name !== 'old') found++;
+    for (const [file, allowed] of Object.entries(READERS))
+      if (await fs.exists(`/srv/${name}/${file}`))
+        for (const user of await readers(fs, `/srv/${name}/${file}`))
+          assert.ok(allowed.includes(user), `${user} reads ${name}/${file}`);
   }
   return found;
 }
 
 async function placed(fs) {
-  await closed(fs);
+  await closed(fs, [TREE['']]);
   const names = await fs.readdir('/srv');
   const found = [];
   for (const name of names) {
@@ -123,13 +120,6 @@ const refuse = () => Promise.reject(refused());
 
 const journal = async (meta) =>
   (await meta.under('/.slicc-renames')).map(({ path, rename }) => ({ path, rename }));
-
-async function due(meta) {
-  for (const { path, rename } of await journal(meta)) {
-    const { retry: _, ...now } = rename;
-    await meta.update(path, () => ({ path, rename: now }));
-  }
-}
 
 const halfJournaled = (records) =>
   records.length === 1 && records[0].rename.to.startsWith('/srv/.new.');
@@ -191,7 +181,9 @@ async function watched(root, fs, moves) {
     const rows = await fs.meta.under('/srv');
     const top = rows.filter(({ path, uid, mode }) => {
       const at = path.slice('/srv/'.length);
-      return at !== 'old' && !at.includes('/') && uid === ALICE.uid && mode === 0o700;
+      return (
+        at !== 'old' && !at.includes('/') && [ALICE.uid, ROOT.uid].includes(uid) && mode === 0o700
+      );
     });
     seen.push(top.length);
   };
@@ -312,7 +304,7 @@ for (const [where, route] of ROUTES)
 
 for (const [where, route] of ROUTES)
   for (const [target, existing] of TARGETS)
-    test(`a rename to ${target} with few free metadata rows whose move is refused leaves the new folder closed to others, also after a start that is refused too, until a later start finishes it: ${where}`, async (t) => {
+    test(`a rename to ${target} with few free metadata rows whose move is refused leaves the new folder, which holds files of more than one owner, closed to everybody, also after a start that is refused too, until a later start finishes it: ${where}`, async (t) => {
       const { meta, start } = await prepared(t, route, existing);
       const fs = start(
         guarded(meta, (name) => {
@@ -322,18 +314,18 @@ for (const [where, route] of ROUTES)
       const { ino } = await fs.stat('/srv/old');
       await leave(meta, route.room[Number(existing)]);
       await assert.rejects(fs.rename('/srv/old', '/srv/new'), { code: 'ENOSPC' });
-      assert.equal(await closed(fs), 1);
+      assert.equal(await closed(fs, [LEFT]), 1);
       for (let i = 0; i < 2; i++) {
         const full = start(guarded(meta, refuse));
         await full.reconcile();
-        assert.equal(await closed(full), 1);
+        assert.equal(await closed(full, [LEFT]), 1);
       }
       meta.limit = Number.POSITIVE_INFINITY;
       const later = start();
       await later.reconcile();
       if (journaled(route, existing))
         assert.equal(await settled(later, meta, existing, ino), 'new');
-      else assert.equal(await closed(later), 1);
+      else assert.equal(await closed(later, [LEFT]), 1);
     });
 
 for (const [where, route] of ROUTES.filter(([, { channel }]) => channel))

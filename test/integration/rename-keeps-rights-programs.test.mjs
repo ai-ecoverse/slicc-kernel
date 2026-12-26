@@ -273,6 +273,56 @@ for (const [host, options] of HOSTS)
   });
 
 for (const [host, options] of HOSTS)
+  test(`a folder with another user's private file that ${host} rename with little room for metadata is closed to its owner, and a later start gives it back`, {
+    timeout: 300_000,
+    skip: options.blocking === 'async' && !JSPI,
+  }, async (t) => {
+    const { root, meta, start, as, programs, names, ok } = await prepared(t, options);
+    foldersStay(t, root);
+    const each = names.join(' ');
+    const made = await as(
+      'alice',
+      `for n in ${each}; do
+        mkdir -m 755 $n-old && mkdir -m 777 $n-old/open && for i in {1..12}; do echo mine > $n-old/f$i; done &&
+        chmod 600 $n-old/f* || exit 1
+      done`
+    );
+    assert.deepEqual(made, ok);
+    const theirs = `for n in ${each}; do echo secret > $n-old/open/bobs && chmod 600 $n-old/open/bobs; done`;
+    assert.deepEqual(await as('bob', theirs), ok);
+
+    meta.full = true;
+    for (const name of names) {
+      meta.limit = (await meta.all()).length + 6;
+      await fails(name, await programs[name]('/srv'));
+    }
+    meta.limit = Number.POSITIVE_INFINITY;
+    const look = "stat -c '%n %U %a' *-new | sort";
+    const shut = names.map((n) => `${n}-new root 700\n`).sort();
+    for (const user of ['alice', 'bob']) {
+      assert.deepEqual(await as(user, look), { ...ok, stdout: shut.join('') }, user);
+      const read = names.map((n) => `cat ${n}-new/open/bobs ${n}-new/f1`).join('; ');
+      const tried = await as(user, read);
+      assert.equal(tried.stdout, '', user);
+      assert.equal(
+        tried.stderr.match(/Permission denied/g)?.length,
+        2 * names.length,
+        tried.stderr
+      );
+    }
+
+    meta.full = false;
+    const later = await start();
+    const kept = names.map((n) => `${n}-new alice 755\n${n}-new/open/bobs bob 600\n`);
+    const again = `for n in ${each}; do stat -c '%n %U %a' $n-new $n-new/open/bobs; done; cat *-new/open/bobs`;
+    const alice = await as('alice', again, '/srv', later);
+    assert.equal(alice.stdout, kept.join(''));
+    assert.equal(alice.stderr.match(/Permission denied/g)?.length, names.length, alice.stderr);
+    const bob = await as('bob', again, '/srv', later);
+    assert.deepEqual(bob, { ...ok, stdout: kept.join('') + 'secret\n'.repeat(names.length) });
+  });
+
+for (const [host, options] of HOSTS)
   test(`a file that ${host} rename without room for its metadata stays its owner's: at its old name, or, where it has replaced a file, at the new one, which a later start finishes`, {
     timeout: 300_000,
     skip: options.blocking === 'async' && !JSPI,

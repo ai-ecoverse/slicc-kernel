@@ -94,6 +94,74 @@ for (const [target, existing] of [
   });
 
 for (const [target, existing] of [
+  ['a new name', false],
+  ["bob's empty folder", true],
+])
+  test(`in OPFS a folder with a private file of bob's, renamed to ${target} with little room for metadata, is closed to its owner until the next start finishes it`, {
+    timeout: 300_000,
+  }, async (t) => {
+    const { page } = await booted(chrome, t);
+    await installPackage(page, 'wasm-coreutils');
+    await start(page);
+    const as = (user, script) =>
+      page.evaluate(
+        (s, u) => window.kernel.run(['bash', '-c', s], { cwd: '/srv', user: u }),
+        script,
+        user
+      );
+    const made = await page.evaluate(() =>
+      window.kernel.run(['bash', '-c', 'rm -rf /srv && mkdir -m 777 /srv'], { cwd: '/' })
+    );
+    assert.deepEqual(made, ok());
+    const mine = `mkdir -m 755 old && mkdir -m 777 old/open &&
+      for i in $(seq ${FILES}); do echo mine > old/key$i; done && chmod 600 old/key*`;
+    assert.deepEqual(await as('alice', mine), ok());
+    const theirs = 'echo secret > old/open/bobs && chmod 600 old/open/bobs';
+    assert.deepEqual(await as('bob', theirs), ok());
+    if (existing) assert.deepEqual(await as('bob', 'mkdir -m 777 new'), ok());
+
+    await holdMoves(page);
+    await page.evaluate(() => window.channel.postMessage('tighten'));
+    await page.until(() => window.steps.has('tight'));
+    await page.evaluate(
+      (argv) => {
+        window.moved = window.kernel.run(argv, { cwd: '/srv', user: 'alice' });
+      },
+      ['mv', ...(existing ? ['-T'] : []), 'old', 'new']
+    );
+    await page.until(() => window.steps.has('moving'));
+    const moved = await page.evaluate(() => {
+      window.channel.postMessage('fill');
+      return window.moved;
+    });
+    assert.equal(moved.status, 1);
+    assert.match(moved.stderr, /No space left on device/);
+
+    const left = (await page.evaluate(() => window.opfs.list('srv'))).filter(
+      (name) => name !== 'old' && name !== 'new'
+    );
+    assert.equal(left.length, existing ? 1 : 0);
+    const at = left[0] ?? 'new';
+    assert.deepEqual(await page.evaluate((path) => window.opfs.list(path), `srv/${at}/open`), [
+      'bobs',
+    ]);
+    for (const user of ['alice', 'bob']) {
+      assert.deepEqual(await as(user, `stat -c '%U %a' ${at}`), ok('root 700\n'));
+      const read = await as(user, `cat ${at}/open/bobs ${at}/key1; ls ${at}`);
+      assert.equal(read.stdout, '', user);
+      assert.equal(read.stderr.match(/Permission denied/g)?.length, 3, read.stderr);
+    }
+
+    await start(page);
+    const look = "stat -c '%U %a' new new/key1 new/open/bobs; ls -A";
+    assert.deepEqual(await as('alice', look), ok('alice 755\nalice 600\nbob 600\nnew\n'));
+    assert.deepEqual(await as('bob', 'cat new/open/bobs'), ok('secret\n'));
+    const alice = await as('alice', 'cat new/open/bobs');
+    assert.equal(alice.stdout, '');
+    assert.match(alice.stderr, /Permission denied/);
+  });
+
+for (const [target, existing] of [
   ['a new name stays where it was', false],
   ["the name of bob's file stays its owner's, and the next start finishes it", true],
 ])

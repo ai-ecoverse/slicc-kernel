@@ -1,10 +1,15 @@
 const channel = new BroadcastChannel('hold-move');
 let held;
 let full = false;
+let tight = false;
 channel.onmessage = ({ data }) => {
   if (data === 'hold') {
     held = Promise.withResolvers();
     channel.postMessage('holding');
+  }
+  if (data === 'tighten') {
+    tight = true;
+    channel.postMessage('tight');
   }
   if (data === 'fill') {
     full = true;
@@ -24,4 +29,13 @@ IDBDatabase.prototype.transaction = function (stores, mode, ...rest) {
   if (full && mode === 'readwrite')
     throw new DOMException('no room for metadata', 'QuotaExceededError');
   return transaction.call(this, stores, mode, ...rest);
+};
+const ROWS = 8;
+const puts = new WeakMap();
+const put = IDBObjectStore.prototype.put;
+IDBObjectStore.prototype.put = function (...args) {
+  const count = (puts.get(this.transaction) ?? 0) + 1;
+  puts.set(this.transaction, count);
+  if (!tight || count <= ROWS) return put.apply(this, args);
+  if (count === ROWS + 1) this.transaction.abort();
 };

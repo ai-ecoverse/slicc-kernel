@@ -23,9 +23,12 @@
               is a mark (FixStaged), so that an older kernel that replays j2 doesn't take it for
               O's own row (FolderRightsOlder: such a kernel has neither FixNumber nor FixMissing).
               The rows are extra until Commit replaces them, so the store may have no room for them
-              though the rename fits. Then N gets one row (topAlone), "closed" to others if something
-              below needs it. S is extra to the end: if not even one row fits there, but the store
-              still writes, the rights are held in memory (held, KeptRights).
+              though the rename fits. Then N gets one row (topAlone), "closed" if something below needs
+              it: to others, or to everybody but root when someone else than the owner has files below
+              (severalOwners, FixSeveral). Without that the row is "open": the owner of the folder gets
+              in, and the files below have no rights of their own (#2960). S is extra to the end: if
+              not even one row fits there, but the store still writes, the rights are held in memory
+              (held, KeptRights).
      CommitHeld  the row at S takes the room that Commit needs: its rights go to memory, and Commit
               is tried again. If that is refused too, the row is written again if it fits.
      Copy     one file. CopyFail: no room for its bytes. Back*: the files go back (rollBack, the
@@ -48,20 +51,25 @@
               (FixPlaced). A replay of "swap" that finds O still there puts the empty folder back,
               and its rights, which the journal keeps (FixReplaced), also from "closed" (FixClosed).
               Before a record is replayed, or waits, the rights that the store lacks for its folder at
-              S or N are held in memory (holdMissing, FixMissing).
+              S or N are held in memory (holdMissing, FixMissing), also those that an "open" row lacks
+              (leavesOpen, FixOpen).
+     Upgrade  until the first Stop the kernel is one without severalOwners, which writes "open" rows.
+              The start after it is this kernel. UnSwap knows such a row too (olderTopAlone).
      Retry    the same kernel replays again. What it holds in memory for S isn't O's row: the rows
               don't move again once N has O's number (FixNumber).
 
    Private: while calls are served, a folder at N or S that has files and isn't hidden has the rights
-   of O, is closed to others, or has those its owner gave it since. So has O once its row has moved,
-   while the files that were copied are still there.
+   of O, is closed, or has those its owner gave it since. So has O once its row has moved, while the
+   files that were copied are still there. With Upgrade this is so from the first start on.
    Settled: with an empty journal either O is as it was, and so is the empty folder, or N has all
    files, the links, O's number and the rights, and O and S are gone.
 
-   Left out: files and folders below the folder, whose rights go in the same write; a rename by one
+   Left out: files and folders below the folder, whose rights go in the same write, or, in a store
+   that takes only one row at a time, before the folder's own (giveRights); a rename by one
    native move onto a free name, which has no journal (InodeNumbers); a single file (FileRights). The
    quota's "unmoved" (UserQuota), listings (RenameListing), cleaning (RenameJournal), records of older
-   kernels, other tabs while the rights are only held in memory, and mv's second try into N, which
+   kernels but for Upgrade, other tabs while the rights are only held in memory (they see a folder at S
+   that anyone may read until they take up the rename themselves), and mv's second try into N, which
    refuseUnfinished() stops while the journal has the first.
 
    Bounds: two files, Stops stops, one Chmod.
@@ -69,17 +77,17 @@
    Code (compared with this model; `npm run models -- --stamp FolderRights` after comparing again):
      src/fs/handed-rights.ts handedRights 1152e846
      src/fs/handed-rights.ts handOver 43264be1
-     src/fs/handed-rights.ts topAlone 819e9b66
+     src/fs/handed-rights.ts topAlone 82df0433
      src/fs/handed-rights.ts covered 3b441f45
-     src/fs/handed-rights.ts leftRights 73445a29
+     src/fs/handed-rights.ts leftRights 88bdff0b
      src/fs/handed-rights.ts takeBack d1bca5e0
      src/fs/handed-rights.ts withRights 54126db9
      src/fs/opfs.ts OpfsFs.moveTo 8bd5e140
      src/fs/opfs.ts OpfsFs.handRights 9b06b779
-     src/fs/opfs.ts OpfsFs.giveRights 0af1b746
-     src/fs/opfs.ts OpfsFs.holdMissing ac8bfb36
+     src/fs/opfs.ts OpfsFs.giveRights fb1edcc1
+     src/fs/opfs.ts OpfsFs.holdMissing 2079ac30
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
-     src/fs/opfs.ts OpfsFs.returnRights c6fab1e5
+     src/fs/opfs.ts OpfsFs.returnRights bbc2d010
      src/fs/opfs.ts OpfsFs.swapNative 2c150e26
      src/fs/opfs.ts OpfsFs.privateCopy 0990ae30
      src/fs/opfs.ts OpfsFs.privateCopied b070f737
@@ -94,7 +102,7 @@
 EXTENDS Naturals
 
 CONSTANTS Mode, Existing, Moves, Stops, FixHand, FixStaged, FixBack, FixMark, FixPlaced,
-          FixReplaced, FixMissing, FixClosed, FixNumber, FixLeft, Tight
+          FixReplaced, FixMissing, FixClosed, FixNumber, FixLeft, FixSeveral, FixOpen, Upgrade, Tight
 
 ASSUME Mode \in {"staged", "swap"} => Existing
 
@@ -103,7 +111,6 @@ O == "old"
 N == "new"
 S == "side"
 Names == {O, N, S}
-Given == IF Tight THEN {"src", "closed"} ELSE {"src"}
 T == IF Mode = "staged" THEN S ELSE N
 
 None == [here |-> FALSE, vac |-> FALSE, own |-> "root", num |-> "none", links |-> FALSE, com |-> FALSE]
@@ -114,6 +121,8 @@ Committed == [Mark EXCEPT !.com = TRUE]
 Left == IF FixLeft THEN {[Committed EXCEPT !.own = own] : own \in {"src", "closed"}} ELSE {Committed}
 
 VARIABLES files, dir, tgt, row, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr
+Older == Upgrade /\ stops = 0
+Given == {"src"} \cup (IF ~Tight THEN {} ELSE IF FixSeveral /\ ~Older THEN {"closed"} ELSE {"open"})
 vars == <<files, dir, tgt, row, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr>>
 
 Init ==
@@ -322,7 +331,8 @@ CommitSwap ==
   /\ pc = "commitswap"
   /\ IF full THEN Failed
      ELSE /\ row' = [row EXCEPT ![N] = row[O], ![O] = Mark] /\ pc' = "cleanswap"
-          /\ UNCHANGED <<files, dir, tgt, j1, j2, saved, before, replay, hidden, held, full, stops, usr>>
+          /\ held' = held \ {N}
+          /\ UNCHANGED <<files, dir, tgt, j1, j2, saved, before, replay, hidden, full, stops, usr>>
 CleanSwap ==
   /\ pc = "cleanswap"
   /\ dir' = [dir EXCEPT ![S] = FALSE] /\ tgt' = "none"
@@ -333,7 +343,9 @@ UnSwap ==
   /\ pc = "unswap"
   /\ dir' = [dir EXCEPT ![S] = FALSE, ![N] = TRUE] /\ tgt' = N
   /\ IF full THEN pc' = "retire" /\ UNCHANGED row
-     ELSE /\ row' = IF FixReplaced /\ (row[N].own = "src" \/ (FixClosed /\ row[N].own = "closed")) THEN [row EXCEPT ![N].own = saved] ELSE row
+     ELSE /\ row' = IF FixReplaced /\ (\/ row[N].own = "src" \/ (FixClosed /\ row[N].own = "closed")
+                                       \/ (FixOpen /\ row[N].own = "open"))
+                    THEN [row EXCEPT ![N].own = saved] ELSE row
           /\ pc' = "retire"
   /\ UNCHANGED <<files, j1, j2, saved, before, replay, hidden, held, full, stops, usr>>
 
@@ -359,9 +371,12 @@ Boot ==
                   ELSE IF j1 = "clean" THEN "clean"
                   ELSE IF row[O].com THEN "release" ELSE "hand"
      IN pc' = first /\ replay' = (first # "idle")
-  /\ held' = held \cup {n \in {N, S} : /\ FixMissing /\ Mode # "swap" /\ row[n].own = "root" /\ dir[n]
-                                       /\ (n = T /\ j1 = "copy" /\ ~row[O].com)
-                                          \/ (n = S /\ j2 = "copy" /\ row[N].num = "src")}
+  /\ held' = held \cup
+       {n \in {N, S} : /\ dir[n]
+                       /\ (FixMissing /\ row[n].own = "root") \/ (FixOpen /\ row[n].own = "open")
+                       /\ IF Mode = "swap" THEN n = N /\ j1 = "copy" /\ row[N].num # "src" /\ ~dir[O]
+                          ELSE \/ (n = T /\ j1 = "copy" /\ ~row[O].com)
+                               \/ (j2 = "copy" /\ n = (IF row[N].num = "src" THEN S ELSE N))}
   /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, hidden, full, stops, usr>>
 
 Next == \/ Intend \/ Aside \/ Hand \/ HandFail \/ Copy \/ CopyFail \/ Back \/ TakeBack \/ Retire
@@ -372,9 +387,10 @@ Next == \/ Intend \/ Aside \/ Hand \/ HandFail \/ Copy \/ CopyFail \/ Back \/ Ta
 Spec == Init /\ [][Next]_vars
 
 Own(n) == IF n = N /\ usr THEN "usr" ELSE "src"
-Private == ~replay => /\ \A n \in {N, S} :
-                            files[n] # {} /\ n \notin hidden => View(n) \in {Own(n), "closed"}
-                      /\ row[O].com /\ files[O] # {} /\ O \notin hidden => row[O].own \in {"src", "closed"}
+Private == (~replay /\ ~Older) =>
+             /\ \A n \in {N, S} :
+                   (files[n] # {} /\ n \notin hidden) => View(n) \in {Own(n), "closed"}
+             /\ (row[O].com /\ files[O] # {} /\ O \notin hidden) => row[O].own \in {"src", "closed"}
 
 AsBefore == /\ files[O] = Files /\ row[O] = Real /\ files[N] = {}
             /\ dir[N] = Existing /\ (Existing => row[N].own = "tgt")
