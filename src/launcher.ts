@@ -189,7 +189,12 @@ import {
   type ProcessInfo,
   traceCredentials,
 } from './kernel/proc-info.ts';
-import { DEFAULT_UMASK, type LimitTarget, type PlanningChild } from './kernel/process.ts';
+import {
+  DEFAULT_UMASK,
+  type Dispositions,
+  type LimitTarget,
+  type PlanningChild,
+} from './kernel/process.ts';
 import type { ForkState, Program } from './kernel/protocol.ts';
 import { PtyTable } from './kernel/pty.ts';
 import { RenameLog } from './kernel/rename-log.ts';
@@ -756,6 +761,7 @@ interface StartRequest {
   group?: 'lead' | 'session';
   terminalClaim?: ChildSpawnRequest['terminalClaim'];
   ignored?: number;
+  dispositions?: Dispositions | undefined;
   blocked?: BlockedMask;
   umask?: number;
   limits?: Rlimits | undefined;
@@ -4033,6 +4039,7 @@ export class Launcher {
         this.nproc.entered(counted, cred.euid);
       },
       ...(req.ignored ? { ignored: req.ignored } : {}),
+      ...(req.dispositions ? { dispositions: req.dispositions } : {}),
       ...(anyBlocked(req.blocked) ? { blocked: req.blocked } : {}),
       ...processAttributes(req),
       ...(this.owners && req.program.abi === 'wasi'
@@ -4934,6 +4941,7 @@ export class Launcher {
           ppid,
           fork: forkInCwd(state, cwd),
           ignored: this.ignoredBy(ppid, true),
+          dispositions: this.processes.get(ppid)?.dispositions?.(),
           blocked: this.blockedBy(ppid),
           umask,
           limits,

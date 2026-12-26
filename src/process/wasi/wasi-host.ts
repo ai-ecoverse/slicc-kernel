@@ -1458,6 +1458,11 @@ export class WasiHost {
     });
   }
 
+  ignoredAtStart(): number[] {
+    const bits = libcBits(this.o.kernel.call({ op: 'sig-inherited' }) as number);
+    return Array.from({ length: 31 }, (_, i) => i + 1).filter((sig) => bits & (1 << (sig - 1)));
+  }
+
   private poll(inPtr: number, outPtr: number, n: number, nevents: number, resume = true): number {
     const ran = this.signals?.ran ?? 0;
     try {

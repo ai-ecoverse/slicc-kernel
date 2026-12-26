@@ -60,6 +60,7 @@ import type { HttpHandles } from './net/http-syscalls.ts';
 import type { Resolver } from './net/resolver.ts';
 import type { BinfmtLine, MountLine } from './proc-info.ts';
 import {
+  type Dispositions,
   isWasmSyscall,
   type StateListener,
   WasmProcess,
@@ -126,6 +127,7 @@ export interface SpawnWasmOptions {
   cwdRoute?: () => { root: string; id: string } | null;
   cwdChdir?: ChangeDirectory;
   ignored?: number;
+  dispositions?: Dispositions | undefined;
   blocked?: BlockedMask;
   umask?: number;
   limits?: Rlimits | undefined;
@@ -222,6 +224,7 @@ export interface WasmProcessHandle {
   ignoredSignals(fork?: boolean): number;
   blockedSignals?(): BlockedMask;
   signalMasks?(): { ignored: number; caught: number };
+  dispositions?(): Dispositions;
   umask?(): number;
   limits?(): Rlimits;
   cred(): Cred;
@@ -559,10 +562,19 @@ function inherited(
   opts: SpawnWasmOptions
 ): Pick<
   WasmProcessOptions,
-  'ignored' | 'umask' | 'limits' | 'prlimitTarget' | 'cred' | 'dumpable' | 'boot' | 'dmi'
+  | 'ignored'
+  | 'dispositions'
+  | 'umask'
+  | 'limits'
+  | 'prlimitTarget'
+  | 'cred'
+  | 'dumpable'
+  | 'boot'
+  | 'dmi'
 > {
   return {
     ...(opts.ignored ? { ignored: opts.ignored } : {}),
+    ...(opts.dispositions ? { dispositions: opts.dispositions } : {}),
     ...(opts.boot !== undefined ? { boot: opts.boot } : {}),
     dmi: opts.dmi,
     ...(opts.umask !== undefined ? { umask: opts.umask } : {}),
@@ -1060,12 +1072,20 @@ function processViews(
   header: Int32Array
 ): Pick<
   WasmProcessHandle,
-  'ignoredSignals' | 'blockedSignals' | 'signalMasks' | 'umask' | 'limits' | 'cred' | 'dumpable'
+  | 'ignoredSignals'
+  | 'blockedSignals'
+  | 'signalMasks'
+  | 'dispositions'
+  | 'umask'
+  | 'limits'
+  | 'cred'
+  | 'dumpable'
 > {
   return {
     ignoredSignals: (fork) => process.inheritable(fork),
     blockedSignals: () => (opts.program.abi === 'wasi' ? loadBlocked(header) : [0, 0]),
     signalMasks: () => process.signalMasks(),
+    dispositions: () => process.dispositions(),
     umask: () => process.umask,
     limits: () => process.limits,
     cred: () => copyCred(process.cred),
