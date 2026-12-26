@@ -977,7 +977,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   };
   const kill = (code = 137): void =>
     finish(code, code > 128 && code < 160 ? code - 128 : undefined);
-  cpu = cpuLimit(clocks, process, signal, opts.cpuSpent);
+  cpu = cpuLimit(clocks, process, signal, opts.cpuSpent, () => done);
   return {
     pid: opts.pid,
     exited,
@@ -1012,15 +1012,18 @@ function cpuLimit(
   clocks: ProcessClocks,
   process: WasmProcess,
   signal: (sig: number) => void,
-  spent: number | undefined
+  spent: number | undefined,
+  ended: () => boolean
 ): CpuLimit {
-  return new CpuLimit({
+  const limit = new CpuLimit({
     times: () => clocks.times(),
     running: () => clocks.running(),
     limits: process.limits,
     signal: (sig) => signal(sig),
     spent,
   });
+  if (ended()) limit.stop();
+  return limit;
 }
 
 function jsThreadsOf(
