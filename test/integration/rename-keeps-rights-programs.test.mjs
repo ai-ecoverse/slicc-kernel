@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import wabtInit from 'wabt';
 import { createNodeKernel, memoryRoot } from '../../dist/node.js';
@@ -76,6 +77,7 @@ function foldersStay(t, root) {
 
 class FullMeta extends MemoryMeta {
   full = false;
+  slow = 0;
   late = false;
 
   async update(path, change) {
@@ -85,6 +87,7 @@ class FullMeta extends MemoryMeta {
   }
 
   async move(...args) {
+    if (this.full && this.slow) await setTimeout(this.slow);
     if (this.full) throw new DOMException('no room for metadata', 'QuotaExceededError');
     return super.move(...args);
   }
@@ -126,8 +129,8 @@ async function prepared(t, options) {
   return { root, meta, start, as, programs, names: Object.keys(programs), ok };
 }
 
-async function fails(name, { status, stdout, stderr }) {
-  if (name === 'mv') assert.match(stderr, /No space left on device/);
+async function fails(name, { status, stdout, stderr }, said = /No space left on device/) {
+  if (name === 'mv') assert.match(stderr, said);
   else if (name === 'wasi') assert.equal(status, WASI_ENOSPC, stderr);
   else assert.equal(stdout, 'ENOSPC', `${name}: ${stderr}`);
 }
@@ -270,6 +273,62 @@ for (const [host, options] of HOSTS)
       `${n}-new/open alice 644`,
     ]);
     assert.deepEqual(left.stdout.trim().split('\n').sort(), all.sort());
+  });
+
+for (const [host, options] of HOSTS)
+  test(`a folder with another user's private file that ${host} rename with little room for metadata is closed to its owner, and a later start gives it back`, {
+    timeout: 300_000,
+    skip: options.blocking === 'async' && !JSPI,
+  }, async (t) => {
+    const { root, meta, start, as, programs, names, ok } = await prepared(t, options);
+    foldersStay(t, root);
+    const each = names.join(' ');
+    const made = await as(
+      'alice',
+      `for n in ${each}; do
+        mkdir -m 755 $n-old && mkdir -m 777 $n-old/open && for i in {1..12}; do echo mine > $n-old/f$i; done &&
+        chmod 600 $n-old/f* || exit 1
+      done`
+    );
+    assert.deepEqual(made, ok);
+    const theirs = `for n in ${each}; do echo secret > $n-old/open/bobs && chmod 600 $n-old/open/bobs; done`;
+    assert.deepEqual(await as('bob', theirs), ok);
+
+    meta.full = true;
+    meta.slow = 150;
+    const ends = [];
+    for (const name of names) {
+      meta.limit = (await meta.all()).length + 6;
+      ends.push([name, await programs[name]('/srv')]);
+    }
+    meta.limit = Number.POSITIVE_INFINITY;
+    const there = await as('root', `for n in ${each}; do cat $n-{old,new}/{open/bobs,f1}; done`);
+    assert.deepEqual(there, { ...ok, stdout: 'secret\nmine\n'.repeat(2 * names.length) });
+    const look = "stat -c '%n %U %a' *-new | sort";
+    const shut = names.map((n) => `${n}-new root 700\n`).sort();
+    for (const user of ['alice', 'bob']) {
+      assert.deepEqual(await as(user, look), { ...ok, stdout: shut.join('') }, user);
+      const read = names.map((n) => `cat ${n}-new/open/bobs ${n}-new/f1`).join('; ');
+      const tried = await as(user, read);
+      assert.equal(tried.stdout, '', user);
+      assert.equal(
+        tried.stderr.match(/Permission denied/g)?.length,
+        2 * names.length,
+        tried.stderr
+      );
+    }
+
+    meta.full = false;
+    const later = await start();
+    const kept = names.map((n) => `${n}-new alice 755\n${n}-new/open/bobs bob 600\n`);
+    const again = `for n in ${each}; do stat -c '%n %U %a' $n-new $n-new/open/bobs; done; cat *-new/open/bobs`;
+    const alice = await as('alice', again, '/srv', later);
+    assert.equal(alice.stdout, kept.join(''));
+    assert.equal(alice.stderr.match(/Permission denied/g)?.length, names.length, alice.stderr);
+    const bob = await as('bob', again, '/srv', later);
+    assert.deepEqual(bob, { ...ok, stdout: kept.join('') + 'secret\n'.repeat(names.length) });
+    const said = /^mv: cannot stat 'mv-new\/mv-old': Permission denied\n$/;
+    for (const [name, end] of ends) await fails(name, end, said);
   });
 
 for (const [host, options] of HOSTS)
