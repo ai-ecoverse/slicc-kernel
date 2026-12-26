@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { permits, R_OK } from '../../src/fs/access.ts';
 import { MemoryMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
@@ -47,6 +48,12 @@ const TARGETS = [
 const CASES = SOURCES.flatMap(([source, from, owner]) =>
   TARGETS.map(([target, over]) => ({ name: `${source} renamed to ${target}`, from, owner, over }))
 );
+CASES.push({
+  name: "alice's file for her team renamed to bob's file for the same team that he can't read himself",
+  from: '/srv/old',
+  owner: { uid: ALICE.uid, gid: TEAM, mode: 0o640 },
+  over: { uid: BOB.uid, gid: TEAM, mode: 0o040 },
+});
 const SECRETS = CASES.filter(({ from, owner }) => owner?.mode === 0o600 || from !== '/srv/old');
 
 const TO = '/srv/new';
@@ -86,15 +93,15 @@ async function prepared(t, { channel, moves }, { from, owner, over }, meta = new
 
 const full = (meta) => guarded(meta, () => Promise.reject(refused()));
 
+const GROUPS = [[], [TEAM], [TEAM + 1], [TEAM, TEAM + 1]];
+const PEOPLE = [ALICE, BOB, CAROL].flatMap(({ uid, gid }) =>
+  GROUPS.map((groups) => ({ euid: uid, egid: gid, groups }))
+);
+
 const readers = (rule) => {
-  const [, uid, gid, mode] = rule.match(/^(\d+):(\d+) (\d+)$/).map((part) => Number(part));
-  const bits = Number.parseInt(String(mode), 8);
-  const people = { alice: ALICE, bob: BOB, carol: CAROL, mate: { uid: 1003, gid: TEAM } };
-  return Object.keys(people).filter((name) => {
-    const who = people[name];
-    const shift = who.uid === uid ? 6 : who.gid === gid ? 3 : 0;
-    return ((bits >> shift) & 4) !== 0;
-  });
+  const [, uid, gid, mode] = rule.match(/^(\d+):(\d+) (\d+)$/);
+  const perm = { uid: Number(uid), gid: Number(gid), mode: Number.parseInt(mode, 8) };
+  return PEOPLE.filter((cred) => permits(cred, perm, R_OK, false));
 };
 
 async function safe(fs, { from, want, had }) {
@@ -422,6 +429,37 @@ test("a file that an older kernel copied without its owner and mode is closed wh
   await later.reconcile();
   assert.equal(await settled(later, state), 'new');
 });
+
+for (const [where, route] of ROUTES)
+  test(`a file that replaces another one lets nobody read either of them who could not before, whatever their owners, groups and modes: ${where}`, async (t) => {
+    const READ = Array.from({ length: 8 }, (_, bits) =>
+      [0o400, 0o040, 0o004].reduce((mode, bit, i) => ((bits >> i) & 1 ? mode | bit : mode), 0)
+    );
+    const wrong = [];
+    for (const uid of [ALICE.uid, BOB.uid])
+      for (const gid of [TEAM, TEAM + 1])
+        for (const mode of READ)
+          for (const had of READ) {
+            const owner = { uid: ALICE.uid, gid: TEAM, mode };
+            const over = { uid, gid, mode: had };
+            const { meta, start } = await prepared(t, route, { from: '/srv/old', owner, over });
+            const reached = Promise.withResolvers();
+            const fs = start(
+              guarded(meta, (name) => {
+                if (name !== 'move') return;
+                reached.resolve();
+                return new Promise(() => {});
+              })
+            );
+            void fs.rename('/srv/old', TO);
+            await reached.promise;
+            const now = await rights(start(), TO);
+            const both = readers(text(owner)).filter((who) => readers(text(over)).includes(who));
+            if (readers(now).some((who) => !both.includes(who)))
+              wrong.push(`${text(owner)} over ${text(over)}: ${now}`);
+          }
+    assert.deepEqual(wrong, []);
+  });
 
 test('a file that is made where a rename was cut short gets its own owner and mode', async (t) => {
   const { meta, root, start } = await prepared(t, ROUTES[2][1], CASES[0]);

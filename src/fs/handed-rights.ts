@@ -61,8 +61,11 @@ export function narrowed(want: Perm, now: Perm): Perm {
     number,
   ];
   const either = group & other;
+  const joined = uid ? 7 : owner;
   const seen =
-    ((uid ? owner : either) << 6) | ((gid ? group : either) << 3) | (gid ? other : either);
+    ((uid ? owner : either) << 6) |
+    (((gid ? group : either) & joined) << 3) |
+    ((gid ? other : either) & joined);
   return { ...want, mode: want.mode & (seen | (uid && gid ? now.mode & SPECIAL : 0)) };
 }
 

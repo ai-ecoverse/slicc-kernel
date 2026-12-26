@@ -59,7 +59,7 @@
    Bounds: one rename, Stops stops, Users things that users do.
 
    Code (compared with this model; `npm run models -- --stamp FileRights` after comparing again):
-     src/fs/handed-rights.ts narrowed c8558853
+     src/fs/handed-rights.ts narrowed 8e23af09
      src/fs/handed-rights.ts arrive af3bc9d5
      src/fs/handed-rights.ts arrived 70c0acf7
      src/fs/handed-rights.ts retract 3ac6520e
