@@ -40,11 +40,11 @@ export class WasiMemory {
     return path;
   }
 
-  cString(ptr: number): string {
+  cString(ptr: number, text: TextDecoder = decoder): string {
     const bytes = new Uint8Array(this.buffer());
     let end = ptr;
     while (end < bytes.length && bytes[end] !== 0) end++;
-    return decoder.decode(bytes.slice(ptr, end));
+    return text.decode(bytes.slice(ptr, end));
   }
 
   size(): number {

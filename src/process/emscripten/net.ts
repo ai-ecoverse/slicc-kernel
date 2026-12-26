@@ -4,6 +4,7 @@ import { WasiExit } from '../wasi/wasi-host.ts';
 import type { EmContext } from './context.ts';
 import { AT_FDCWD } from './cwd.ts';
 import { EM, EmError, errnoOf } from './errno.ts';
+import { pathName } from './path-name.ts';
 
 const KILLED_BY_SIGPIPE = 128 + SIG.PIPE;
 
@@ -76,7 +77,7 @@ export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
         const host = [ip >>> 24, (ip >>> 16) & 255, (ip >>> 8) & 255, ip & 255].join('.');
         const given: SockAddr =
           family === 1
-            ? { family: 'unix', path: mem.cString(path) }
+            ? { family: 'unix', path: pathName(mem, path) }
             : { family: 'inet', host, port };
         socketFd(ctx, fd);
         const addr = resolved(ctx, given);

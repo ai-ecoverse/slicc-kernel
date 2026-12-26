@@ -189,6 +189,7 @@ The Worker needs a Worker Loader binding and a SQLite-backed Durable Object clas
 - **Threads take turns**, so they never make a program faster. An Emscripten program built with `-pthread` runs on one thread, and its `pthread_create` fails.
 - **Program size and memory:** a Dynamic Worker's code must be under 64 MiB, and it has 128 MB of memory, so a program whose wasm memory starts larger can't run.
 - **CPU and signals:** a process that computes for 30 s without a system call is ended by Cloudflare, and a signal, `SIGKILL` included, takes effect only at its next system call, or inside its loops with `loopSignals`.
+- **File names** are UTF-8. An Emscripten program that uses any other name gets `EILSEQ` ("Illegal byte sequence"), so `unzip` skips such an entry and says so.
 - **HTTPS** needs the TLS engine passed in as `network.tlsEngine`, because Workers can't compile it at run time.
 
 `createNodeKernel({ blocking: 'async', emscripten: 'kernel' })` runs the same runtime on Node, for tests.

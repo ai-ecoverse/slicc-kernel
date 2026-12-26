@@ -8,6 +8,7 @@ export const EM = {
   EXIST: 20,
   FBIG: 22,
   FAULT: 21,
+  ILSEQ: 25,
   INTR: 27,
   INVAL: 28,
   IO: 29,
