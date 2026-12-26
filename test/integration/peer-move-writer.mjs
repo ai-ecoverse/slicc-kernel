@@ -1,8 +1,8 @@
 const PUT = [
   'import errno, json, os, sys, time',
-  'def put(fd):',
+  'def put(fd, at=0):',
   '    try:',
-  "        got = os.pwrite(fd, b'x', 0)",
+  "        got = os.pwrite(fd, b'x', at)",
   '    except OSError as e:',
   "        return 'pwrite', e.errno, None",
   '    try:',
@@ -23,7 +23,7 @@ export const WRITER = [
   'errs = {}; calls = {}; first = []; n = 0',
   'end = time.time() + 40',
   'while time.time() < end:',
-  '    op, code, got = put(fd)',
+  '    op, code, got = put(fd, 3 + n)',
   '    if op:',
   '        errs[code] = errs.get(code, 0) + 1',
   '    if op or got != 1:',
@@ -35,6 +35,9 @@ export const WRITER = [
   'print(n, errs)',
   "if calls: print(json.dumps({'calls': calls, 'first': first}), file=sys.stderr)",
 ].join('\n');
+
+export const lostWrites = (text, writes) =>
+  [...Array(writes).keys()].filter((i) => text.charAt(3 + i) !== 'x');
 
 export const LATE = [
   ...PUT,
