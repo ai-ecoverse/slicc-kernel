@@ -134,17 +134,23 @@ for (const [target, existing] of [
       window.channel.postMessage('fill');
       return window.moved;
     });
+    t.diagnostic(JSON.stringify(moved));
     assert.equal(moved.status, 1);
-    assert.match(moved.stderr, /No space left on device/);
 
     const left = (await page.evaluate(() => window.opfs.list('srv'))).filter(
       (name) => name !== 'old' && name !== 'new'
     );
     assert.equal(left.length, existing ? 1 : 0);
     const at = left[0] ?? 'new';
-    assert.deepEqual(await page.evaluate((path) => window.opfs.list(path), `srv/${at}/open`), [
-      'bobs',
-    ]);
+    const list = (path) => page.evaluate((p) => window.opfs.list(p), `srv/${path}`);
+    const text = (path) => page.evaluate((p) => window.opfs.read(p), `srv/${path}`);
+    const keys = Array.from({ length: FILES }, (_, i) => `key${i + 1}`);
+    assert.deepEqual(await list('old'), ['open']);
+    assert.deepEqual(await list('old/open'), []);
+    assert.deepEqual(await list(at), [...keys, 'open'].sort());
+    assert.deepEqual(await list(`${at}/open`), ['bobs']);
+    assert.equal(await text(`${at}/open/bobs`), 'secret\n');
+    assert.equal(await text(`${at}/key1`), 'mine\n');
     for (const user of ['alice', 'bob']) {
       assert.deepEqual(await as(user, `stat -c '%U %a' ${at}`), ok('root 700\n'));
       const read = await as(user, `cat ${at}/open/bobs ${at}/key1; ls ${at}`);
@@ -159,6 +165,10 @@ for (const [target, existing] of [
     const alice = await as('alice', 'cat new/open/bobs');
     assert.equal(alice.stdout, '');
     assert.match(alice.stderr, /Permission denied/);
+    const said = existing
+      ? "mv: cannot overwrite 'new': No space left on device\n"
+      : "mv: cannot stat 'new/old': Permission denied\n";
+    assert.equal(moved.stderr, said);
   });
 
 for (const [target, existing] of [
