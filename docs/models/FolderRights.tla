@@ -1,6 +1,7 @@
 ---- MODULE FolderRights ----
-(* A folder that is renamed by copying never shows its files to others under the new name, whatever
-   the metadata store refuses, wherever the kernel stops, and after the next start (#2928).
+(* A folder that is renamed by copying never shows its files to others, under the new name (#2928) or
+   the old one (#2955), whatever the metadata store refuses, wherever the kernel stops, and after the
+   next start.
 
    The folder "old" (O) has the files Files, an owner and mode ("src") that only its row in the
    metadata knows, and links, which are rows too. It is renamed to "new" (N), where with Existing
@@ -30,9 +31,12 @@
      Copy     one file. CopyFail: no room for its bytes. Back*: the files go back (rollBack, the
               catch of privateCopied, reset in swapNative), takeBack() gives N the rights it had
               (FixBack), the journal is retired. A refusal there leaves the journal.
-     Drop     the empty folder at N is removed. Commit: meta.move. A refusal here is #2928.
+     Drop     the empty folder at N is removed. Commit: meta.move. A refusal here is #2928. The mark
+              it leaves at O has rights (Left, FixLeft; Copies.mark, leftRights): those of O, or
+              "closed" to others, or to everybody but root when someone else has files below.
      Release  the journal says that only cleaning is left and the source is hidden (hidden); then
-              Clean removes it. The mark of S keeps the rights until then (FixMark).
+              Clean removes it, and then the rights of its mark. A refusal of Release is #2955: O is
+              seen until the next start. The mark of S keeps the rights until then (FixMark).
      Aside, Place, Commit, Clean: the steps of "swap".
      Tight    the store may refuse a row more though it still writes, as one with a limit does.
      Fill     from now on the store refuses every write, until there is Room again.
@@ -49,13 +53,13 @@
               don't move again once N has O's number (FixNumber).
 
    Private: while calls are served, a folder at N or S that has files and isn't hidden has the rights
-   of O, is closed to others, or has those its owner gave it since.
+   of O, is closed to others, or has those its owner gave it since. So has O once its row has moved,
+   while the files that were copied are still there.
    Settled: with an empty journal either O is as it was, and so is the empty folder, or N has all
    files, the links, O's number and the rights, and O and S are gone.
 
    Left out: files and folders below the folder, whose rights go in the same write; a rename by one
-   native move onto a free name, which has no journal (InodeNumbers); O itself between Commit and
-   Clean: when the store refuses Release, O has files and no rights until the next start (#2955). The
+   native move onto a free name, which has no journal (InodeNumbers); a single file (FileRights). The
    quota's "unmoved" (UserQuota), listings (RenameListing), cleaning (RenameJournal), records of older
    kernels, other tabs while the rights are only held in memory, and mv's second try into N, which
    refuseUnfinished() stops while the journal has the first.
@@ -65,30 +69,32 @@
    Code (compared with this model; `npm run models -- --stamp FolderRights` after comparing again):
      src/fs/handed-rights.ts handedRights 1152e846
      src/fs/handed-rights.ts handOver 43264be1
-     src/fs/handed-rights.ts topAlone 72e26bfe
+     src/fs/handed-rights.ts topAlone 819e9b66
+     src/fs/handed-rights.ts covered 3b441f45
+     src/fs/handed-rights.ts leftRights 73445a29
      src/fs/handed-rights.ts takeBack d1bca5e0
-     src/fs/handed-rights.ts withRights 4bb36112
-     src/fs/opfs.ts OpfsFs.moveTo 5b266ad8
-     src/fs/opfs.ts OpfsFs.handRights 109192a3
+     src/fs/handed-rights.ts withRights 54126db9
+     src/fs/opfs.ts OpfsFs.moveTo 8bd5e140
+     src/fs/opfs.ts OpfsFs.handRights 9b06b779
      src/fs/opfs.ts OpfsFs.giveRights 0af1b746
-     src/fs/opfs.ts OpfsFs.holdMissing 2cebe79e
-     src/fs/opfs.ts OpfsFs.commitHeld eed49302
+     src/fs/opfs.ts OpfsFs.holdMissing ac8bfb36
+     src/fs/opfs.ts OpfsFs.commitHeld d15537fd
      src/fs/opfs.ts OpfsFs.returnRights c6fab1e5
      src/fs/opfs.ts OpfsFs.swapNative 2c150e26
      src/fs/opfs.ts OpfsFs.privateCopy 0990ae30
-     src/fs/opfs.ts OpfsFs.privateCopied 49f479b1
-     src/fs/opfs.ts OpfsFs.commitPrivateCopy ba1b1ff2
+     src/fs/opfs.ts OpfsFs.privateCopied b070f737
+     src/fs/opfs.ts OpfsFs.commitPrivateCopy 6e835c13
      src/fs/opfs.ts OpfsFs.rollBack 3fe1c6b2
      src/fs/opfs.ts OpfsFs.finishRename 9c3def80
      src/fs/opfs.ts OpfsFs.finishPrivateSwap 177f90a2
-     src/fs/opfs.ts OpfsFs.resumeCopiedTree a6e67358
-     src/fs/opfs.ts OpfsFs.resumeCoordinatedCopy 558d2f04
+     src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4
+     src/fs/opfs.ts OpfsFs.resumeCoordinatedCopy 3cc325f2
      src/fs/opfs.ts OpfsFs.deferReplay bae127d0
 *)
 EXTENDS Naturals
 
 CONSTANTS Mode, Existing, Moves, Stops, FixHand, FixStaged, FixBack, FixMark, FixPlaced,
-          FixReplaced, FixMissing, FixClosed, FixNumber, Tight
+          FixReplaced, FixMissing, FixClosed, FixNumber, FixLeft, Tight
 
 ASSUME Mode \in {"staged", "swap"} => Existing
 
@@ -105,6 +111,7 @@ Real == [here |-> TRUE, vac |-> FALSE, own |-> "src", num |-> "src", links |-> T
 Empty == [Real EXCEPT !.own = "tgt", !.num = "tgt", !.links = FALSE]
 Mark == [None EXCEPT !.here = TRUE, !.vac = TRUE, !.num = "fresh"]
 Committed == [Mark EXCEPT !.com = TRUE]
+Left == IF FixLeft THEN {[Committed EXCEPT !.own = own] : own \in {"src", "closed"}} ELSE {Committed}
 
 VARIABLES files, dir, tgt, row, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr
 vars == <<files, dir, tgt, row, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr>>
@@ -211,8 +218,9 @@ Commit ==
   /\ pc \in {"commit", "commit2"}
   /\ IF full THEN Failed
      ELSE /\ LET to == IF replay THEN T ELSE N
-             IN /\ row' = IF row[O].vac THEN [row EXCEPT ![O] = Committed]
-                          ELSE [row EXCEPT ![to] = row[O], ![O] = Committed]
+             IN /\ \E left \in Left :
+                     row' = IF row[O].vac THEN [row EXCEPT ![O] = left]
+                            ELSE [row EXCEPT ![to] = row[O], ![O] = left]
                 /\ held' = held \ {to}
           /\ pc' = "release"
           /\ UNCHANGED <<files, dir, tgt, j1, j2, saved, before, replay, hidden, full, stops, usr>>
@@ -364,7 +372,9 @@ Next == \/ Intend \/ Aside \/ Hand \/ HandFail \/ Copy \/ CopyFail \/ Back \/ Ta
 Spec == Init /\ [][Next]_vars
 
 Own(n) == IF n = N /\ usr THEN "usr" ELSE "src"
-Private == ~replay => \A n \in {N, S} : files[n] # {} /\ n \notin hidden => View(n) \in {Own(n), "closed"}
+Private == ~replay => /\ \A n \in {N, S} :
+                            files[n] # {} /\ n \notin hidden => View(n) \in {Own(n), "closed"}
+                      /\ row[O].com /\ files[O] # {} /\ O \notin hidden => row[O].own \in {"src", "closed"}
 
 AsBefore == /\ files[O] = Files /\ row[O] = Real /\ files[N] = {}
             /\ dir[N] = Existing /\ (Existing => row[N].own = "tgt")

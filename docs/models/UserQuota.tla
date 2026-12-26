@@ -24,7 +24,9 @@
    Wipe       puts its tab in tabs, removes files without looking at each (rm -r), and raises over.
    Give       root gives b to u: reserves its size, and raises under (FixGiven), since a loose write
               that began before may still land.
-   Move       renames a file from one directory to the other, with the lock shared (FixMove).
+   Move       renames a file from one directory to the other, with the lock shared (FixMove). The new
+              name gets the owner of the file first (handFile), after the size of a file that is
+              replaced was taken for the owner it had (Quotas.removing).
    Carry      moves the directory of a, which is u's, into one whose owner isn't u, by copying, once.
               The record in the journal (mv.j) says that nothing has moved yet (Intend, "unmoved";
               FixUnmoved), and then the tab waits until no other tab is busy near a (Ack). With the
@@ -51,9 +53,10 @@
    writes have reserved and what a removal that hasn't ended yet still has to give back. Free: a tab
    that is about to carry never waits for a write that waits for a count that waits for that carry.
 
-   Left out: a tab with an older kernel. Setting a ceiling fails while one is there, and while one
-   is there later every write counts first (Quotas.older). Its own writes aren't held back. Also a
-   write that fails (its bytes are measured again), and a store that refuses to raise under after a
+   Left out: a file whose move a start with no other tab finishes or undoes (finishArrivals), which
+   raises under as a replay does. A tab with an older kernel: setting a ceiling fails while one is there,
+   and while one is there later every write counts first (Quotas.older). Its own writes aren't held
+   back. Also a write that fails (its bytes are measured again), and a store that refuses to raise under after a
    replay, or refuses the mark of a removal or of the first tab (Quotas.missed): then each tab raises
    under before it next reserves or answers quota() (Quotas.remark), so it counts again. A first tab
    that finds no count writes no mark, since a write counts first then anyway. The
@@ -86,7 +89,7 @@
      src/fs/quota.ts Quotas.countedAlone cfc8ad07
      src/fs/opfs.ts OpfsFs.halfMoved 38d56388
      src/fs/opfs.ts OpfsFs.moves c4516d95
-     src/fs/opfs.ts OpfsFs.moveTo 5b266ad8
+     src/fs/opfs.ts OpfsFs.moveTo 8bd5e140
      src/fs/opfs.ts OpfsFs.peerMoved 30e0669e
      src/fs/opfs.ts OpfsFs.replayWithLock 5362b0b7
      src/fs/opfs.ts OpfsFs.finishRename 9c3def80

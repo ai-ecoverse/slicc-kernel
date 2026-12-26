@@ -31,6 +31,16 @@ export interface MetaEntry {
   quota?: QuotaRecord;
   copyStamp?: Omit<CleanupEntry, 'path'>;
   copyCommit?: { intent: string; to: string; entries: CleanupEntry[]; indexed?: true };
+  arriving?: {
+    from: string;
+    ino: number;
+    mode?: number;
+    over?: {
+      rights: { uid?: number; gid?: number; mode?: number; heir?: [number, number] };
+      size?: number;
+      mtime?: number;
+    };
+  };
   rename?: {
     from: string;
     to: string;

@@ -52,11 +52,11 @@
      src/kernel/process.ts WasmProcess.identifiedChmod 563d3160
      src/kernel/process.ts WasmProcess.boundChmod 81e27981
      src/kernel/open-directory.ts OpenDirectory.stat 9c4385fc
-     src/fs/opfs.ts OpfsFs.chmodIdentified 76bece34
+     src/fs/opfs.ts OpfsFs.chmodIdentified b8515be6
      src/fs/opfs.ts OpfsFs.chmodBound 84856cee
      src/fs/opfs.ts OpfsFs.carried f0692f4a
-     src/fs/opfs.ts OpfsFs.handRights 109192a3
-     src/fs/opfs.ts OpfsFs.moveTo 5b266ad8
+     src/fs/opfs.ts OpfsFs.handRights 9b06b779
+     src/fs/opfs.ts OpfsFs.moveTo 8bd5e140
      src/fs/opfs.ts OpfsFs.prepareCreation 2172bbfc
      src/fs/opfs.ts sidecar a1a26005
      src/fs/meta.ts MemoryMeta.move 6a5a7bb6

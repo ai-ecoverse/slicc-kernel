@@ -16,9 +16,11 @@
      RRead/RWrite  duplicate() -> copyBytes(): getFile() of the source, then getFileHandle(create),
                    createWritable, write, close at "new", which replaces its bytes in one step.
                    A failure is undone by privateCopy's catch: a "new" it created is removed
-                   (RUndo), then retireIntent() (RDrop)
-     RCommit       meta.move, which leaves at "old" a vacated mark with a new inode and the copy's
-                   manifest (copyCommit: the stamp of the source as copyBytes read it). The rename's
+                   (RUndo), then retireIntent() (RDrop). Before the copy the row at "new" gets the
+                   owner and mode of the source, and the undo takes them back (hand, retract); no
+                   step here reads them (FileRights, FolderRights)
+     RCommit       meta.move, which leaves at "old" a vacated mark with a new inode, rights that
+                   close it, and the copy's manifest (copyCommit: the stamp of the source as copyBytes read it). The rename's
                    commitPrivateFile() always moves (FixOwnMove); a move that throws may have
                    landed, and ownCommit() rereads both rows and goes on only for this attempt's
                    mark and destination inode (FixLiveCommit), else the error returns. The
@@ -127,12 +129,12 @@
    Code (compared with this model; `npm run models -- --stamp RenameJournal` after comparing again):
      src/fs/opfs.ts OpfsFs.privateOp d5741eaf
      src/fs/opfs.ts OpfsFs.usePrivateCopy 8736f574
-     src/fs/opfs.ts OpfsFs.moveTo 5b266ad8
+     src/fs/opfs.ts OpfsFs.moveTo 8bd5e140
      src/fs/opfs.ts OpfsFs.privateCopy 0990ae30
-     src/fs/opfs.ts OpfsFs.commitPrivateFile 492ad851
+     src/fs/opfs.ts OpfsFs.commitPrivateFile 6524b9ed
      src/fs/opfs.ts OpfsFs.ownCommit 0774ed9d
      src/fs/opfs.ts OpfsFs.ownCleanup 261d07ef
-     src/fs/opfs.ts OpfsFs.commitPrivateCopy ba1b1ff2
+     src/fs/opfs.ts OpfsFs.commitPrivateCopy 6e835c13
      src/fs/opfs.ts OpfsFs.retireIntent 98aae301
      src/fs/opfs.ts OpfsFs.releaseSource 91d5bae7
      src/fs/opfs.ts OpfsFs.removeReserved b4ba061e
@@ -149,8 +151,8 @@
      src/fs/opfs.ts OpfsFs.replayWithLock 5362b0b7
      src/fs/opfs.ts OpfsFs.finishRename 9c3def80
      src/fs/opfs.ts OpfsFs.replayRecord 0ec0f594
-     src/fs/opfs.ts OpfsFs.resumeCopiedTree a6e67358
-     src/fs/opfs.ts OpfsFs.reconcile 8cae32e3
+     src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4
+     src/fs/opfs.ts OpfsFs.reconcile f754c117
      src/fs/rename-cleanup.ts localCleanup 0009d9c7
      src/fs/rename-cleanup.ts removeChecked ef04b02f
      src/fs/rename-cleanup.ts removeOne c342bcb5

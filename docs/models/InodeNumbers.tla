@@ -11,9 +11,17 @@
    Each of two tabs runs one operation at a time, in the steps of OpfsFs: the files first, then
    the metadata in one transaction (rowsAfterMove, rowsAfterRemove). A tab may stop between the
    two (Stop). Once no operation is half done the tabs may close and the kernel start again
-   (Start: reconcile).
+   (Start: reconcile). If a row names where its file came from, there is no file there and the row
+   there still has the number, the start moves that row first, as MoveM does (Fin, finishArrival).
      Make(n)        a file at n; the row there is left as it is, so a mark gives its number
      MoveP, MoveM   a file renamed from a to b; MoveP is a stat of a (describe) and the move
+     MoveH, MoveG   the same when a's owner and mode aren't those that b has already: before the move
+                    (MoveG) b's row takes them (handFile), names a and its number (by, n), and keeps
+                    the number and taken it had, and stays a mark or not (FixHanded), since it can be
+                    that of a file that another tab has moved; a's row gets its number if it names none.
+                    Only the tabs in Hands do this. MoveX: the
+                    move failed, or a is gone, and b's row is as before (retract). MoveB: the store
+                    refused MoveM and there was no file at b, so the file moves back (moveBack)
      DirH, DirP, DirM
                     folder d renamed to e or e to d onto an empty one: the rows below move too.
                     Before the folder moves (DirP) a name below with rights of its own hands them to
@@ -48,10 +56,13 @@
    is Look's answer). Kept: a file renamed while its row stays has the number it had.
 
    Configurations: InodeNumbers (two tabs, stops and starts) and InodeNumbersSaved (metadata of
-   an older kernel) and InodeNumbersRefused (at most one refused removal) hold. Broken: one for each guard, and BrokenReach* show that a mark is taken
+   an older kernel) and InodeNumbersRefused (at most one refused removal or move) hold, and so do the
+   three with Handed in their name, in which both tabs hand rights over. Broken: one for each guard, and BrokenReach* show that a mark is taken
    over, that a number comes home and that Look finds a pair.
 
-   Bounds: Ops operations and two tabs; a fresh number is one no row, tab or carried has. Left
+   Bounds: Ops operations and two tabs; a fresh number is one no row, tab or carried has. The Handed
+   configurations have fewer operations. With as many as the others they hold too (10, 23 and 23 M
+   states, 3.7 GB, up to 9 minutes on one core): run those by hand after changing the model. Left
    out: folders' own numbers and childIdentity, which only add fresh numbers; a rename of d with
    something at dx; the copy of a rename without a move (RenameJournal); writers outside the
    kernel; a tab that starts while another runs, which does FixSplit and FixLook but not the
@@ -68,26 +79,34 @@
      src/fs/kept-rights.ts KeptRights.sweepRows 5800a296
      src/fs/handed-rights.ts handOver 43264be1
      src/fs/handed-rights.ts takeBack d1bca5e0
-     src/fs/opfs.ts OpfsFs.handRights 109192a3
-     src/fs/opfs.ts OpfsFs.moveTo 5b266ad8
+     src/fs/handed-rights.ts withRights 54126db9
+     src/fs/handed-rights.ts arrive af3bc9d5
+     src/fs/handed-rights.ts arrived 70c0acf7
+     src/fs/handed-rights.ts retract 3ac6520e
+     src/fs/opfs.ts OpfsFs.handRights 9b06b779
+     src/fs/opfs.ts OpfsFs.handFile d99727aa
+     src/fs/opfs.ts OpfsFs.moveBack b14c82b6
+     src/fs/opfs.ts OpfsFs.commitHeld d15537fd
+     src/fs/opfs.ts OpfsFs.finishArrival bb943156
+     src/fs/opfs.ts OpfsFs.moveTo 8bd5e140
      src/fs/opfs.ts OpfsFs.apart ad4b167c
      src/fs/opfs.ts OpfsFs.separateInodes 18fc1a0a
-     src/fs/opfs.ts OpfsFs.reconcile 8cae32e3
+     src/fs/opfs.ts OpfsFs.reconcile f754c117
      src/fs/opfs.ts OpfsFs.statOf f2a46263
      src/fs/opfs.ts OpfsFs.prepareCreation 2172bbfc
 *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Ops, Saved, FixTaken, FixRemove, FixStale, FixSplit, FixLook, FixLost, Reach,
-          Refuse, FixRefused
+          Refuse, FixRefused, Hands, FixHanded
 
 Names == {"dp", "dx", "ep", "k"}
 Tabs == {1, 2}
 H == [n \in Names |-> CASE n = "dp" -> 1 [] n = "dx" -> 2 [] n = "ep" -> 3 [] n = "k" -> 4]
-None == [here |-> FALSE, vac |-> FALSE, ino |-> 0, taken |-> FALSE]
-Row(i, t) == [here |-> TRUE, vac |-> FALSE, ino |-> i, taken |-> t]
-Mark(i, t) == [here |-> TRUE, vac |-> TRUE, ino |-> i, taken |-> t]
-Idle == [op |-> "idle", a |-> "k", b |-> "k", was |-> 0, old |-> None]
+None == [here |-> FALSE, vac |-> FALSE, ino |-> 0, taken |-> FALSE, by |-> "none", n |-> 0]
+Row(i, t) == [None EXCEPT !.here = TRUE, !.ino = i, !.taken = t]
+Mark(i, t) == [Row(i, t) EXCEPT !.vac = TRUE]
+Idle == [op |-> "idle", a |-> "k", b |-> "k", was |-> 0, old |-> None, free |-> FALSE]
 
 VARIABLES at, row, tab, ops, on, carried, kept, reached, mem, refused
 vars == <<at, row, tab, ops, on, carried, kept, reached, mem, refused>>
@@ -96,7 +115,7 @@ NoMem == [on |-> FALSE, seen |-> None, left |-> None]
 Clean == [n \in Names |-> NoMem]
 View(t, n) == IF mem[t][n].on /\ mem[t][n].seen = row[n] THEN mem[t][n].left ELSE row[n]
 Number(t, n) == IF View(t, n).ino # 0 THEN View(t, n).ino ELSE H[n]
-Free == (5..24) \ ({row[n].ino : n \in Names} \cup {tab[t].was : t \in Tabs} \cup carried
+Free == (5..40) \ ({row[n].ino : n \in Names} \cup {tab[t].was : t \in Tabs} \cup carried
                    \cup {mem[t][n].left.ino : t \in Tabs, n \in Names})
 Fresh(k) == CHOOSE i \in Free : Cardinality({j \in Free : j < i}) = k
 Holds(t, i) == \E n \in Names : View(t, n).here /\ ~View(t, n).vac /\ View(t, n).ino = i
@@ -139,11 +158,51 @@ Gone(r, n) == r.taken \/ r.ino = H[n]
 MoveP(t, a, b) ==
   /\ Begin(t) /\ a # b /\ a \in at
   /\ at' = (at \ {a}) \cup {b}
-  /\ tab' = [tab EXCEPT ![t] = [op |-> "move", a |-> a, b |-> b,
+  /\ tab' = [tab EXCEPT ![t] = [op |-> "move", a |-> a, b |-> b, free |-> Refuse /\ b \notin at,
                                was |-> IF Pair(t, a) THEN Fresh(0) ELSE Number(t, a), old |-> None]]
   /\ row' = IF Pair(t, a) THEN [row EXCEPT ![a] = Row(Fresh(0), TRUE)] ELSE row
   /\ ops' = ops + 1
   /\ UNCHANGED <<on, carried, kept, reached, mem, refused>>
+
+MoveH(t, a, b) ==
+  /\ t \in Hands /\ Begin(t) /\ a # b /\ a \in at
+  /\ LET was == IF Pair(t, a) THEN Fresh(0) ELSE Number(t, a)
+         own == [row[a] EXCEPT !.here = TRUE, !.vac = FALSE, !.ino = was, !.by = "none", !.n = 0,
+                               !.taken = @ \/ Pair(t, a)]
+     IN /\ tab' = [tab EXCEPT ![t] = [op |-> "given", a |-> a, b |-> b, free |-> Refuse /\ b \notin at,
+                                     was |-> was, old |-> row[b]]]
+        /\ row' = [row EXCEPT ![a] = own, ![b] = [@ EXCEPT !.here = TRUE, !.vac = @ \/ ~row[b].here \/ (~FixHanded /\ b \notin at),
+                                                         !.by = a, !.n = was]]
+  /\ mem[t] = Clean
+  /\ ops' = ops + 1
+  /\ UNCHANGED <<at, on, carried, kept, reached, mem, refused>>
+
+MoveG(t) ==
+  /\ tab[t].op = "given" /\ tab[t].a \in at
+  /\ at' = (at \ {tab[t].a}) \cup {tab[t].b}
+  /\ tab' = [tab EXCEPT ![t].op = "move", ![t].old = IF tab[t].free THEN @ ELSE None]
+  /\ UNCHANGED <<row, ops, on, carried, kept, reached, mem, refused>>
+
+TakenBack(t) ==
+  LET b == tab[t].b
+      now == [row[b] EXCEPT !.by = "none", !.n = 0, !.vac = @ /\ tab[t].old.vac]
+  IN IF row[b].by # tab[t].a THEN row
+     ELSE [row EXCEPT ![b] = IF now.ino = 0 /\ ~now.taken /\ ~tab[t].old.here THEN None ELSE now]
+
+MoveX(t) ==
+  /\ tab[t].op = "given"
+  /\ row' = TakenBack(t)
+  /\ tab' = [tab EXCEPT ![t] = Idle]
+  /\ UNCHANGED <<at, ops, on, carried, kept, reached, mem, refused>>
+
+MoveB(t) ==
+  /\ Refuse /\ ~refused /\ tab[t].op = "move" /\ tab[t].free
+  /\ tab[t].a \notin at /\ tab[t].b \in at
+  /\ at' = (at \ {tab[t].b}) \cup {tab[t].a}
+  /\ row' = TakenBack(t)
+  /\ tab' = [tab EXCEPT ![t] = Idle]
+  /\ refused' = TRUE
+  /\ UNCHANGED <<ops, on, carried, kept, reached, mem>>
 
 MoveM(t) ==
   /\ tab[t].op = "move"
@@ -170,7 +229,8 @@ DirH(t, f, g, rights) ==
   /\ LET b == BelowNew(g)
      IN /\ row' = IF ~rights THEN row
                   ELSE [row EXCEPT ![b] = IF @.here THEN [@ EXCEPT !.vac = FALSE] ELSE Row(0, FALSE)]
-        /\ tab' = [tab EXCEPT ![t] = [op |-> "hand", a |-> f, b |-> g, was |-> 0, old |-> row[b]]]
+        /\ tab' = [tab EXCEPT ![t] = [op |-> "hand", a |-> f, b |-> g, was |-> 0, old |-> row[b],
+                                     free |-> TRUE]]
   /\ ops' = ops + 1
   /\ UNCHANGED <<at, on, carried, kept, reached, mem, refused>>
 
@@ -207,7 +267,7 @@ RemP(t, ns) ==
   /\ at' = at \ ns
   /\ tab' = [tab EXCEPT ![t] =
        [op |-> IF ns = {"dp", "dx"} THEN "remdir" ELSE "rem",
-        a |-> CHOOSE n \in ns : TRUE, b |-> "k", was |-> 0, old |-> None]]
+        a |-> CHOOSE n \in ns : TRUE, b |-> "k", was |-> 0, old |-> None, free |-> FALSE]]
   /\ ops' = ops + 1
   /\ UNCHANGED <<row, on, carried, kept, reached, mem, refused>>
 
@@ -254,16 +314,30 @@ Stop(t) ==
   /\ mem' = [mem EXCEPT ![t] = Clean]
   /\ UNCHANGED <<at, row, ops, carried, kept, reached, refused>>
 
-Rank(n) == IF row[n].ino = H[n] THEN 0 ELSE H[n]
-Second(n) ==
-  /\ row[n].here /\ ~row[n].vac /\ row[n].ino # 0
+Fin(r, b) ==
+  LET a == r[b].by
+      own == [r[b] EXCEPT !.by = "none", !.n = 0]
+      to == Landed(Row(r[b].n, FALSE), b, r[b], 0)
+      left == Mark(Fresh(8 + H[b]), FixTaken /\ (r[a].taken \/ to.ino = H[a]))
+  IN IF a = "none" THEN r
+     ELSE IF b \notin at
+     THEN [r EXCEPT ![b] = IF own.ino = 0 /\ ~own.taken THEN None ELSE own]
+     ELSE IF a \notin at /\ r[a].here /\ ~r[a].vac /\ r[a].ino = r[b].n
+     THEN [r EXCEPT ![a] = left, ![b] = to]
+     ELSE [r EXCEPT ![b] = [own EXCEPT !.vac = FALSE]]
+Arrived == Fin(Fin(Fin(Fin(row, "dp"), "dx"), "ep"), "k")
+
+Rank(r, n) == IF r[n].ino = H[n] THEN 0 ELSE H[n]
+Second(r, n) ==
+  /\ r[n].here /\ ~r[n].vac /\ r[n].ino # 0
   /\ \E m \in Names \ {n} :
-       row[m].here /\ ~row[m].vac /\ row[m].ino = row[n].ino /\ Rank(m) < Rank(n)
+       r[m].here /\ ~r[m].vac /\ r[m].ino = r[n].ino /\ Rank(r, m) < Rank(r, n)
 
 Start ==
   /\ ~Busy /\ (~on \/ ops < Ops)
-  /\ LET split == [n \in Names |->
-           IF FixSplit /\ Second(n) THEN [row[n] EXCEPT !.ino = Fresh(H[n])] ELSE row[n]]
+  /\ LET done == Arrived
+         split == [n \in Names |->
+           IF FixSplit /\ Second(done, n) THEN [done[n] EXCEPT !.ino = Fresh(H[n])] ELSE done[n]]
          has(i) == \E n \in Names : split[n].here /\ ~split[n].vac /\ split[n].ino = i
          after == [n \in Names |->
            IF ~split[n].here \/ n \in at \/ (split[n].vac /\ has(H[n])) THEN split[n]
@@ -281,12 +355,12 @@ Start ==
 Next ==
   \/ Start
   \/ \E t \in Tabs :
-       \/ MoveM(t) \/ DirM(t) \/ RemM(t) \/ RemF(t) \/ Stop(t)
+       \/ MoveG(t) \/ MoveX(t) \/ MoveB(t) \/ MoveM(t) \/ DirM(t) \/ RemM(t) \/ RemF(t) \/ Stop(t)
        \/ DirP(t) \/ DirU(t)
        \/ \E rights \in BOOLEAN : DirH(t, "d", "e", rights) \/ DirH(t, "e", "d", rights)
        \/ RemP(t, {"dp", "dx"})
        \/ \E n \in Names : Make(t, n) \/ RemP(t, {n}) \/ Look(t, n) \/ Sweep(t, n)
-       \/ \E a, b \in Names : MoveP(t, a, b)
+       \/ \E a, b \in Names : MoveP(t, a, b) \/ MoveH(t, a, b)
 
 Spec == Init /\ [][Next]_vars
 
