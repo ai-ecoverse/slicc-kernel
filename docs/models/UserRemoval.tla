@@ -54,8 +54,8 @@
      src/users.ts UserDb.retire 74567d89
      src/users.ts UserDb.wasRemoved 81a3a955
      src/cron/crontab.ts Crontabs.request cd95629a
-     src/launcher.ts Launcher.userDb 85ce7c5a
-     src/launcher.ts Launcher.start c6d67674
+     src/launcher.ts Launcher.userDb 76cb35c9
+     src/launcher.ts Launcher.start a64afc26
 *)
 EXTENDS Naturals, FiniteSets
 

@@ -66,6 +66,7 @@ export interface KernelLocks {
   flockFree?(key: string, owner: object, kind: FlockKind): boolean;
   unlock(pid: number, path: string): void;
   closed(pid: number, fd: number): void;
+  close?(): void;
 }
 
 interface Pending {
@@ -95,6 +96,7 @@ export interface LockServiceOptions {
 
 export class LockService implements KernelLocks {
   readonly kernel = crypto.randomUUID();
+  private readonly closing = Promise.withResolvers<void>();
   private table = new LockTable();
   private leader = false;
   private readonly role: Promise<void>;
@@ -130,7 +132,7 @@ export class LockService implements KernelLocks {
     this.channel.onmessage = ({ data }) => {
       if (isMessage(data)) void this.receive(data);
     };
-    void this.locks.request(this.aliveOf(this.kernel), () => new Promise<void>(() => {}));
+    void this.locks.request(this.aliveOf(this.kernel), () => this.closing.promise);
     const peers = options.peers;
     this.role = peers
       ? Promise.all([this.elect(), peers.joined()]).then(() => undefined)
@@ -525,6 +527,10 @@ export class LockService implements KernelLocks {
 
   closed(pid: number, fd: number): void {
     this.table.closed(pid, fd);
+  }
+
+  close(): void {
+    this.closing.resolve();
   }
 }
 

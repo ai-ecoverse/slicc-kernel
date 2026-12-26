@@ -99,6 +99,7 @@ export class AsyncifyDriver {
   private pending: (() => number) | undefined;
 
   private answer = 0;
+  private refused: { err: unknown } | undefined;
   private readonly snapshots = new Map<number, Snapshot>();
   private nextSnapshot = 1;
 
@@ -158,6 +159,9 @@ export class AsyncifyDriver {
   rewound(): number | undefined {
     if (this.exports.asyncify_get_state?.() !== REWINDING) return undefined;
     this.exports.asyncify_stop_rewind?.();
+    const { refused } = this;
+    this.refused = undefined;
+    if (refused) throw refused.err;
     return this.answer;
   }
 
@@ -167,7 +171,12 @@ export class AsyncifyDriver {
     const sp = this.stackPointer();
     const globals = this.globals();
     return this.unwind((data) => {
-      this.answer = fork(data, globals, sp);
+      try {
+        this.answer = fork(data, globals, sp);
+      } catch (err) {
+        if (typeof (err as { code?: unknown } | null)?.code !== 'string') throw err;
+        this.refused = { err };
+      }
     });
   }
 

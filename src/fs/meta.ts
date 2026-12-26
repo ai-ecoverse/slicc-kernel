@@ -1,4 +1,5 @@
 import { BatchedReads, Invalidations, type ReadBatch, type ReadResult } from './meta-reads.ts';
+import type { NprocRecord } from './nproc.ts';
 import { PathMap } from './path-map.ts';
 import type { QuotaRecord } from './quota.ts';
 import type { CleanupEntry } from './rename-cleanup.ts';
@@ -29,6 +30,7 @@ export interface MetaEntry {
   vacated?: true;
   taken?: true;
   quota?: QuotaRecord;
+  nproc?: NprocRecord;
   copyStamp?: Omit<CleanupEntry, 'path'>;
   copyCommit?: { intent: string; to: string; entries: CleanupEntry[]; indexed?: true };
   arriving?: {

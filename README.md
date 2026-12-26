@@ -345,6 +345,22 @@ When a tab goes away in the middle of moving a directory with files of the user'
 
 `kernel.supports('user-quota')` is true only when the kernel enforces ceilings, so not with `users: 'off'`, and an older kernel answers `false` or has no `supports`.
 
+`kernel.users.setNproc(name, programs)` gives a user a ceiling on how many of its programs run at the same time, and `null` takes it away. `kernel.users.nproc(name)` answers `{ limit, used }`, or `undefined` without one:
+
+```js
+if (kernel.supports('user-nproc')) await kernel.users.setNproc('cone', 64);
+```
+
+- At the ceiling every further start fails with `EAGAIN`: a program's `fork`, `posix_spawn` or spawn, and also `run` or `openTerminal` from the page. An `exec` replaces a program and starts none, so it still works.
+- It counts the programs that run as the user, in every kernel tab on the root. What the user runs with `sudo` runs as root, so it doesn't count, but `sudo` itself does while it waits. When a program of root switches to the user it counts from then on. If that is past the ceiling, it goes on but can't `exec`, as on Linux.
+- Threads don't count, and neither does a program that has ended and that its parent hasn't waited for yet.
+- Only the page can set it, for the same users as a byte ceiling. It is kept outside the file system, and `ulimit -u` doesn't change it, so no program can raise it, root included. It stays for later boots, until `users.remove` ends the user.
+- Users without a ceiling aren't counted, and their programs start without an extra lock.
+
+`setNproc` counts what already runs, and a ceiling below that ends no program. It fails with `EBUSY` and changes nothing while a tab on the root runs a kernel that doesn't count programs: an older one, or one with `users: 'off'`. If such a tab opens later, its programs are neither counted nor refused.
+
+`kernel.supports('user-nproc')` is true only when the kernel enforces this ceiling, so not with `users: 'off'`.
+
 A new user gets the next free uid from 1000 up, a private group and a home under `/home`, or at `home`. The home belongs to the user from the moment it exists, with the mode you pass as `homeMode` (by default `0700`, or `2750` with a `homeGroup`):
 
 ```js

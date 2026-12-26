@@ -168,6 +168,8 @@ export type UsersRequest =
   | { id: number; op: 'users-remove'; name: string; options?: RemoveUser }
   | { id: number; op: 'users-set-quota'; name: string; bytes: number | null }
   | { id: number; op: 'users-quota'; name: string }
+  | { id: number; op: 'users-set-nproc'; name: string; programs: number | null }
+  | { id: number; op: 'users-nproc'; name: string }
   | { id: number; op: 'users-set-home'; name: string; path: string }
   | { id: number; op: 'users-list' }
   | { id: number; op: 'groups-list' }
@@ -477,6 +479,8 @@ const USERS_OPS: ReadonlySet<string> = new Set([
   'users-remove',
   'users-set-quota',
   'users-quota',
+  'users-set-nproc',
+  'users-nproc',
   'users-set-home',
   'users-list',
   'groups-list',
@@ -575,6 +579,8 @@ function usersOp(l: Launcher, req: UsersRequest | DevicesRequest): Promise<unkno
   if (req.op === 'users-remove') return l.users.remove(req.name, req.options);
   if (req.op === 'users-set-quota') return l.users.setQuota(req.name, req.bytes);
   if (req.op === 'users-quota') return l.users.quota(req.name);
+  if (req.op === 'users-set-nproc') return l.users.setNproc(req.name, req.programs);
+  if (req.op === 'users-nproc') return l.users.nproc(req.name);
   if (req.op === 'users-set-home') return l.users.setHome(req.name, req.path);
   if (req.op === 'groups-list') return l.users.groups();
   if (req.op === 'groups-add') return l.users.addGroup(req.name, req.gid);
