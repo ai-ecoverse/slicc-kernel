@@ -6,8 +6,8 @@
    descriptor is the kernel's OpenDirectory: the path its tracker last saw (tracked), the ino it
    opened (1) and, on a root with directory object ids, the directory object itself.
 
-   Peer: another kernel frontend on the same root and metadata renames P to Q in two steps, as
-   OpfsFs.moveTo does: PeerPlace moves the directory (place, a native move), PeerMeta moves its
+   Peer: another kernel frontend on the same root and metadata renames P to Q in three steps, as
+   OpfsFs.moveTo does: PeerHand gives Q an entry with P's mode and no ino (handRights), PeerPlace moves the directory (place, a native move), PeerMeta moves its
    metadata (meta.move: Q's entry is dropped, P's entry is carried to Q, P is left vacated with a
    fresh ino). PeerHeard is this kernel's tracker hearing the rename; it may never happen.
    PeerMake makes a directory R at P; prepareCreation reuses the vacated ino, so R's ino is 2.
@@ -55,7 +55,8 @@
      src/fs/opfs.ts OpfsFs.chmodIdentified 76bece34
      src/fs/opfs.ts OpfsFs.chmodBound 84856cee
      src/fs/opfs.ts OpfsFs.carried f0692f4a
-     src/fs/opfs.ts OpfsFs.moveTo 41b5b311
+     src/fs/opfs.ts OpfsFs.handRights 109192a3
+     src/fs/opfs.ts OpfsFs.moveTo 5b266ad8
      src/fs/opfs.ts OpfsFs.prepareCreation 2172bbfc
      src/fs/opfs.ts sidecar a1a26005
      src/fs/meta.ts MemoryMeta.move 6a5a7bb6
@@ -98,7 +99,12 @@ Answer(r) == /\ pc' = "done"
 Again == IF tries < 1 THEN /\ pc' = "idle" /\ tries' = tries + 1 /\ UNCHANGED <<at, res>>
          ELSE Answer("eagain")
 
-PeerPlace == /\ peer = "start" /\ phys["P"] = "O" /\ phys["Q"] = None
+PeerHand == /\ peer = "start" /\ phys["P"] = "O" /\ phys["Q"] = None
+            /\ meta' = [meta EXCEPT !["Q"] = Entry(0, meta["P"].mode)]
+            /\ peer' = "handed"
+            /\ UNCHANGED <<phys, tracked, named, pc, at, tries, res, wrote, outside>>
+
+PeerPlace == /\ peer = "handed" /\ phys["P"] = "O" /\ phys["Q"] = None
              /\ phys' = [phys EXCEPT !["P"] = None, !["Q"] = "O"]
              /\ peer' = "placed"
              /\ UNCHANGED <<meta, tracked, named, pc, at, tries, res, wrote, outside>>
@@ -171,7 +177,7 @@ Bind == /\ pc = "carried"
                   /\ Answer("ok")
         /\ UNCHANGED <<phys, tracked, named, peer, outside>>
 
-Next == \/ PeerPlace \/ PeerMeta \/ PeerHeard \/ PeerMake \/ OutsideMove \/ OutsideMake
+Next == \/ PeerHand \/ PeerPlace \/ PeerMeta \/ PeerHeard \/ PeerMake \/ OutsideMove \/ OutsideMake
         \/ Check \/ Write \/ Resolve \/ Carry \/ Bind
 
 Spec == Init /\ [][Next]_vars

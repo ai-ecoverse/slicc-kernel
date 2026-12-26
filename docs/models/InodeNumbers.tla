@@ -14,10 +14,15 @@
    (Start: reconcile).
      Make(n)        a file at n; the row there is left as it is, so a mark gives its number
      MoveP, MoveM   a file renamed from a to b; MoveP is a stat of a (describe) and the move
-     DirP, DirM     folder d renamed to e or e to d onto an empty one: the rows below move too.
+     DirH, DirP, DirM
+                    folder d renamed to e or e to d onto an empty one: the rows below move too.
+                    Before the folder moves (DirP) a name below with rights of its own hands them to
+                    its new name (DirH, handOver): a mark there becomes a row with the mark's number,
+                    and where there was none the new row names none. DirU: the move failed and the row
+                    is as before (takeBack).
                     Nothing else runs in the two folders meanwhile: a rename that peers can see
                     waits for them and they for it, and is finished from its journal
-                    (RenameJournal, RenameListing). A native one has no peers, so a stop there
+                    (RenameJournal, RenameListing, FolderRights). A native one has no peers, so a stop there
                     ends the kernel and Start is next
      RemP, RemM     one name, or folder d with all in it, removed
      Look(n)        a stat or a listing of n (apart), which gives a file whose number a saved
@@ -61,7 +66,10 @@
      src/fs/meta.ts IndexedDbMeta.removeNow 11834e94
      src/fs/kept-rights.ts KeptRights.removed 5ed767c2
      src/fs/kept-rights.ts KeptRights.sweepRows 5800a296
-     src/fs/opfs.ts OpfsFs.moveTo 41b5b311
+     src/fs/handed-rights.ts handOver 43264be1
+     src/fs/handed-rights.ts takeBack d1bca5e0
+     src/fs/opfs.ts OpfsFs.handRights 109192a3
+     src/fs/opfs.ts OpfsFs.moveTo 5b266ad8
      src/fs/opfs.ts OpfsFs.apart ad4b167c
      src/fs/opfs.ts OpfsFs.separateInodes 18fc1a0a
      src/fs/opfs.ts OpfsFs.reconcile 8cae32e3
@@ -79,7 +87,7 @@ H == [n \in Names |-> CASE n = "dp" -> 1 [] n = "dx" -> 2 [] n = "ep" -> 3 [] n 
 None == [here |-> FALSE, vac |-> FALSE, ino |-> 0, taken |-> FALSE]
 Row(i, t) == [here |-> TRUE, vac |-> FALSE, ino |-> i, taken |-> t]
 Mark(i, t) == [here |-> TRUE, vac |-> TRUE, ino |-> i, taken |-> t]
-Idle == [op |-> "idle", a |-> "k", b |-> "k", was |-> 0]
+Idle == [op |-> "idle", a |-> "k", b |-> "k", was |-> 0, old |-> None]
 
 VARIABLES at, row, tab, ops, on, carried, kept, reached, mem, refused
 vars == <<at, row, tab, ops, on, carried, kept, reached, mem, refused>>
@@ -112,7 +120,7 @@ Init ==
                  ELSE IF n = b /\ second /\ there THEN Row(i, FALSE) ELSE None]
 
 Busy == \E t \in Tabs : tab[t].op # "idle"
-Renaming == \E t \in Tabs : tab[t].op = "dir"
+Renaming == \E t \in Tabs : tab[t].op \in {"hand", "dir"}
 Begin(t) == on /\ tab[t].op = "idle" /\ ops < Ops /\ ~Renaming
 
 Make(t, n) ==
@@ -132,7 +140,7 @@ MoveP(t, a, b) ==
   /\ Begin(t) /\ a # b /\ a \in at
   /\ at' = (at \ {a}) \cup {b}
   /\ tab' = [tab EXCEPT ![t] = [op |-> "move", a |-> a, b |-> b,
-                               was |-> IF Pair(t, a) THEN Fresh(0) ELSE Number(t, a)]]
+                               was |-> IF Pair(t, a) THEN Fresh(0) ELSE Number(t, a), old |-> None]]
   /\ row' = IF Pair(t, a) THEN [row EXCEPT ![a] = Row(Fresh(0), TRUE)] ELSE row
   /\ ops' = ops + 1
   /\ UNCHANGED <<on, carried, kept, reached, mem, refused>>
@@ -154,13 +162,29 @@ MoveM(t) ==
 
 Below(f) == IF f = "d" THEN {"dp", "dx"} ELSE {"ep"}
 
-DirP(t, f, g) ==
+BelowNew(g) == IF g = "e" THEN "ep" ELSE "dp"
+
+DirH(t, f, g, rights) ==
   /\ Begin(t) /\ ~Busy /\ f # g /\ (f = "d" => "dx" \notin at /\ ~row["dx"].here)
   /\ Below(f) \cap at # {} /\ Below(g) \cap at = {}
-  /\ at' = (at \ Below(f)) \cup (IF f = "d" THEN {"ep"} ELSE {"dp"})
-  /\ tab' = [tab EXCEPT ![t] = [op |-> "dir", a |-> f, b |-> g, was |-> 0]]
+  /\ LET b == BelowNew(g)
+     IN /\ row' = IF ~rights THEN row
+                  ELSE [row EXCEPT ![b] = IF @.here THEN [@ EXCEPT !.vac = FALSE] ELSE Row(0, FALSE)]
+        /\ tab' = [tab EXCEPT ![t] = [op |-> "hand", a |-> f, b |-> g, was |-> 0, old |-> row[b]]]
   /\ ops' = ops + 1
-  /\ UNCHANGED <<row, on, carried, kept, reached, mem, refused>>
+  /\ UNCHANGED <<at, on, carried, kept, reached, mem, refused>>
+
+DirP(t) ==
+  /\ tab[t].op = "hand"
+  /\ at' = (at \ Below(tab[t].a)) \cup {BelowNew(tab[t].b)}
+  /\ tab' = [tab EXCEPT ![t].op = "dir"]
+  /\ UNCHANGED <<row, ops, on, carried, kept, reached, mem, refused>>
+
+DirU(t) ==
+  /\ tab[t].op = "hand"
+  /\ row' = [row EXCEPT ![BelowNew(tab[t].b)] = tab[t].old]
+  /\ tab' = [tab EXCEPT ![t] = Idle]
+  /\ UNCHANGED <<at, ops, on, carried, kept, reached, mem, refused>>
 
 DirM(t) ==
   /\ tab[t].op = "dir"
@@ -183,7 +207,7 @@ RemP(t, ns) ==
   /\ at' = at \ ns
   /\ tab' = [tab EXCEPT ![t] =
        [op |-> IF ns = {"dp", "dx"} THEN "remdir" ELSE "rem",
-        a |-> CHOOSE n \in ns : TRUE, b |-> "k", was |-> 0]]
+        a |-> CHOOSE n \in ns : TRUE, b |-> "k", was |-> 0, old |-> None]]
   /\ ops' = ops + 1
   /\ UNCHANGED <<row, on, carried, kept, reached, mem, refused>>
 
@@ -226,7 +250,7 @@ Look(t, n) ==
 Stop(t) ==
   /\ tab[t].op # "idle"
   /\ tab' = [tab EXCEPT ![t] = Idle]
-  /\ on' = (tab[t].op # "dir")
+  /\ on' = (tab[t].op \notin {"hand", "dir"})
   /\ mem' = [mem EXCEPT ![t] = Clean]
   /\ UNCHANGED <<at, row, ops, carried, kept, reached, refused>>
 
@@ -258,7 +282,8 @@ Next ==
   \/ Start
   \/ \E t \in Tabs :
        \/ MoveM(t) \/ DirM(t) \/ RemM(t) \/ RemF(t) \/ Stop(t)
-       \/ DirP(t, "d", "e") \/ DirP(t, "e", "d")
+       \/ DirP(t) \/ DirU(t)
+       \/ \E rights \in BOOLEAN : DirH(t, "d", "e", rights) \/ DirH(t, "e", "d", rights)
        \/ RemP(t, {"dp", "dx"})
        \/ \E n \in Names : Make(t, n) \/ RemP(t, {n}) \/ Look(t, n) \/ Sweep(t, n)
        \/ \E a, b \in Names : MoveP(t, a, b)
