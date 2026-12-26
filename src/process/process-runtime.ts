@@ -545,6 +545,7 @@ const GLUE_TRAILER = [
   '  const at = SYSCALLS.calculateAt.bind(SYSCALLS);',
   '  SYSCALLS.calculateAt = (fd, path, ...rest) => at(fd, fd === -100 && FS.sliccCwdOperand ? FS.sliccCwdOperand(path) : path, ...rest);',
   '}',
+  "if (typeof SYSCALLS !== 'undefined' && 'currentUmask' in SYSCALLS) SYSCALLS.currentUmask = 0;",
   "if (typeof callMain === 'function') __sliccTake('callMain', callMain);",
   "if (typeof sliccRunMain === 'function') __sliccTake('sliccRunMain', sliccRunMain);",
   "if (typeof sliccForkChild === 'function') __sliccTake('sliccForkChild', sliccForkChild);",
