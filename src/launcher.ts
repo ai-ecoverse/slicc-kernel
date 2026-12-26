@@ -211,6 +211,7 @@ import { childGroup } from './kernel/spawn-setup.ts';
 import { inSys, SysTree } from './kernel/sysfs.ts';
 import { type TraceDraft, TraceHub } from './kernel/trace.ts';
 import { KernelTty } from './kernel/tty.ts';
+import { type CountedProgram, UserNproc } from './kernel/user-nproc.ts';
 import { sharedUsers, type UserProgram, UserPrograms } from './kernel/user-programs.ts';
 import { keepingOpen, type VfsFileFs, type VfsNode, VfsNodes, vfsFile } from './kernel/vfs-file.ts';
 import { defaultCeiling, WasmMemories } from './kernel/wasm-memories.ts';
@@ -1333,6 +1334,7 @@ export class Launcher {
   private readonly granted = new Map<number, number>();
   readonly users: UserDb;
   private readonly userPrograms: UserPrograms;
+  private readonly nproc: UserNproc;
   private readonly sudoer: Sudo;
   private readonly jobs = new JobTable();
   private readonly locks: KernelLocks;
@@ -1610,7 +1612,7 @@ export class Launcher {
         options.onDenial?.(event)
       );
     }
-    this.userPrograms = this.programsByUser(options.fs.rootName ?? options.cron?.lock);
+    [this.userPrograms, this.nproc] = this.programsByUser(options);
     this.users = this.userDb();
     const { sudoClock } = options;
     this.sudoer = new Sudo({
@@ -1630,8 +1632,15 @@ export class Launcher {
     this.watchCatalogs();
   }
 
-  private programsByUser(root: string | undefined): UserPrograms {
-    return new UserPrograms(sharedUsers(root, this.locks), (uid) => this.users.wasRemoved(uid));
+  private programsByUser({ cron }: LauncherOptions): [UserPrograms, UserNproc] {
+    const { nproc, rootName } = this.rootFs;
+    const users = sharedUsers(rootName ?? cron?.lock, this.locks);
+    const shared = rootName === undefined ? undefined : users;
+    const counts = this.owners && (rootName === undefined || shared !== undefined);
+    return [
+      new UserPrograms(users, (uid) => this.users.wasRemoved(uid)),
+      new UserNproc(counts ? nproc : undefined, shared),
+    ];
   }
 
   private userDb(): UserDb {
@@ -1641,10 +1650,13 @@ export class Launcher {
         this.userPrograms.finish(uid, name, async () => {
           await this.cronTables().drop(name);
           await remove();
-          if (this.owners) await this.rootFs.setUserQuota?.(uid, undefined).catch(() => undefined);
+          if (!this.owners) return;
+          await this.rootFs.setUserQuota?.(uid, undefined).catch(() => undefined);
+          await this.nproc.set(uid, undefined).catch(() => undefined);
         }),
       rights: async (path, change) => void (await this.rights(path, change, this.fs)),
       ...this.quotaHooks(),
+      ...(this.nproc.supported ? { nproc: this.nproc } : {}),
     });
   }
 
@@ -3951,24 +3963,39 @@ export class Launcher {
   private async start(given: StartRequest): Promise<WasmProcessHandle> {
     const req = { ...given, ...tagsAtStart(given) };
     const program: UserProgram = { uids: new Set() };
+    const counted = this.nproc.program(req.exec ? req.ppid : undefined);
     try {
       const uids = programUids(req, req.cred);
       await this.rootOnly(uids);
       const waiting = this.userPrograms.enter(program, uids);
       if (waiting !== undefined) await waiting;
+      for (;;) {
+        const place = this.nproc.enter(counted, req.cred.euid);
+        if (place === undefined) break;
+        await place;
+      }
       this.userPrograms.check(program);
-      const handle = this.startImage(req, program);
+      const handle = this.startImage(req, program, counted);
+      this.nproc.began(counted, handle.pid, req.cred.euid);
       program.end = () => handle.signal(SIG.KILL);
-      void handle.exited.finally(() => this.userPrograms.keep(program));
+      void handle.exited.finally(() => {
+        this.userPrograms.keep(program);
+        this.nproc.ended(counted, handle.pid);
+      });
       return handle;
     } catch (err) {
       this.userPrograms.keep(program);
+      this.nproc.failed(counted);
       await req.fds.closeAll();
       throw err;
     }
   }
 
-  private startImage(req: StartRequest, user: UserProgram): WasmProcessHandle {
+  private startImage(
+    req: StartRequest,
+    user: UserProgram,
+    counted: CountedProgram
+  ): WasmProcessHandle {
     this.mayStart(req);
     this.sampling();
     const pid = req.pid ?? this.reservePid();
@@ -3998,8 +4025,13 @@ export class Launcher {
       },
       settling: () => this.settling.isSettling(pid),
       durable: this.durable,
-      entering: (cred) => this.userPrograms.enter(user, programUids(req, cred)),
-      entered: (cred) => this.userPrograms.keep(user, programUids(req, cred)),
+      entering: (cred) =>
+        this.userPrograms.enter(user, programUids(req, cred)) ??
+        this.nproc.switching(counted, cred.euid),
+      entered: (cred) => {
+        this.userPrograms.keep(user, programUids(req, cred));
+        this.nproc.entered(counted, cred.euid);
+      },
       ...(req.ignored ? { ignored: req.ignored } : {}),
       ...(anyBlocked(req.blocked) ? { blocked: req.blocked } : {}),
       ...processAttributes(req),
@@ -5634,6 +5666,7 @@ export class Launcher {
   unmountAll(): void {
     this.cron.stop();
     this.userPrograms.close();
+    this.nproc.close();
     this.booting.abort();
     const targets = this.mounts.list().map((m) => m.target);
     for (const target of targets.sort((a, b) => b.length - a.length)) this.unmountAt(target, true);

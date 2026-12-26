@@ -85,6 +85,7 @@ const KERNEL_ONLY = [
   'keepRights',
   'metaTransactions',
   'noLinks',
+  'nproc',
   'onPeer',
   'onRelease',
   'opfsCalls',

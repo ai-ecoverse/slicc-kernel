@@ -100,8 +100,8 @@ export class LocalLocks implements QuotaLocks {
     }
   }
 
-  async query(): Promise<{ held?: Array<{ name?: string }> }> {
-    return {};
+  async query(): Promise<{ held: Array<{ name: string }> }> {
+    return { held: [...this.slots.keys()].map((name) => ({ name })) };
   }
 }
 

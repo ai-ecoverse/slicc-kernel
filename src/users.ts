@@ -1,3 +1,4 @@
+import { type NprocUsage, nprocLimit } from './fs/nproc.ts';
 import { chain, ROOT_OWNER } from './fs/owners.ts';
 import { type QuotaUsage, quotaLimit } from './fs/quota.ts';
 import type { KernelFs, MakeStep, Owner, OwnerChange } from './fs/types.ts';
@@ -223,6 +224,10 @@ export interface UserDbHooks {
   quota?: {
     set(uid: number, limit: number | undefined): Promise<void>;
     usage(uid: number): Promise<QuotaUsage | undefined>;
+  };
+  nproc?: {
+    set(uid: number, limit: number | undefined): Promise<void>;
+    usage(uid: number): Promise<NprocUsage | undefined>;
   };
 }
 
@@ -644,6 +649,25 @@ export class UserDb {
   async quota(name: string): Promise<QuotaUsage | undefined> {
     const { quota, uid } = await this.quotaOf(name);
     return quota.usage(uid);
+  }
+
+  private async nprocOf(name: string) {
+    const { nproc } = this.hooks;
+    if (!nproc) throw fsError('ENOTSUP', 'this kernel does not count programs');
+    return { nproc, uid: userRow((await this.tables()).passwd, name).uid };
+  }
+
+  setNproc(name: string, programs: number | null): Promise<void> {
+    return this.serial(async () => {
+      const limit = programs === null ? undefined : nprocLimit(programs);
+      const { nproc, uid } = await this.nprocOf(name);
+      await nproc.set(uid, limit);
+    });
+  }
+
+  async nproc(name: string): Promise<NprocUsage | undefined> {
+    const { nproc, uid } = await this.nprocOf(name);
+    return nproc.usage(uid);
   }
 
   remove(name: string, options: RemoveUser = {}): Promise<boolean> {

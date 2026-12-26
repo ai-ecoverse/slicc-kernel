@@ -10,15 +10,17 @@ const CONNECT = {
 } as const;
 
 const USER_QUOTA = 'user-quota';
+const USER_NPROC = 'user-nproc';
 const USERS_HOME = 'users-home';
 const USERS_SET_HOME = 'users-set-home';
-const WITH_OWNERS: readonly string[] = [USER_QUOTA, USERS_HOME];
+const WITH_OWNERS: readonly string[] = [USER_QUOTA, USER_NPROC, USERS_HOME];
 
 export const KERNEL_CAPABILITIES: readonly string[] = Object.freeze([
   ...Object.values(CONNECT),
   'mount-noother',
   'users-remove',
   USER_QUOTA,
+  USER_NPROC,
   USERS_HOME,
   USERS_SET_HOME,
 ]);
@@ -45,6 +47,8 @@ function needs(supports: Supports, name: string): void {
 }
 
 export const needsUserQuota = (supports: Supports): void => needs(supports, USER_QUOTA);
+
+export const needsUserNproc = (supports: Supports): void => needs(supports, USER_NPROC);
 
 export const needsUsersSetHome = (supports: Supports): void => needs(supports, USERS_SET_HOME);
 

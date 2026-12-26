@@ -43,6 +43,7 @@ import {
   vacatedAt,
 } from './meta.ts';
 import { noticeOf } from './notice.ts';
+import { type NprocStore, nprocStore } from './nproc.ts';
 import { crossesReplay, OrphanPass } from './orphan-pass.ts';
 import { chain, inherit, ownOf, ROOT_OWNER, sameOwner } from './owners.ts';
 import { PathMap } from './path-map.ts';
@@ -668,6 +669,7 @@ export class OpfsFs implements KernelFs {
   private privateSession?: PrivatePaths;
   private readonly kept = new KeptRights();
   private readonly meta: MetaStore;
+  readonly nproc: NprocStore;
   private readonly dirs = new PathMap<CachedDirectory>();
   private readonly files = new PathMap<FileSystemFileHandle>();
   private readonly absent = new PathMap<{ at: number; op: number }>();
@@ -719,6 +721,7 @@ export class OpfsFs implements KernelFs {
     }
     this.privateRename = channel === undefined ? new PrivateRename() : undefined;
     this.meta = this.kept.over(sidecar(meta));
+    this.nproc = nprocStore(this.meta, unread);
     this.ranged = options.ranged === true;
     this.room = options.room;
     this.locks = options.locks === undefined ? lockManager() : (options.locks ?? undefined);
@@ -6061,6 +6064,10 @@ function movedOf(moved: unknown): { from: string; to: string; order?: number } |
 
 function uncounted(err: unknown): never {
   throw translate(err, 'the files of a user with a ceiling', 'read');
+}
+
+function unread(err: unknown): never {
+  throw translate(err, 'the program ceilings', 'read');
 }
 
 function nothing(): undefined {

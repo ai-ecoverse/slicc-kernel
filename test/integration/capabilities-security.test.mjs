@@ -12,6 +12,7 @@ const ALL = [
   'mount-noother',
   'users-remove',
   'user-quota',
+  'user-nproc',
   'users-home',
   'users-set-home',
 ];

@@ -1,4 +1,5 @@
 import type { Cred } from '../kernel/cred.ts';
+import type { NprocStore } from './nproc.ts';
 import type { QuotaUsage } from './quota.ts';
 
 export interface HeardChange {
@@ -192,6 +193,7 @@ export interface KernelFs {
   trackOwners?(): void;
   setUserQuota?(uid: number, limit: number | undefined): Promise<void>;
   userQuota?(uid: number): Promise<QuotaUsage | undefined>;
+  readonly nproc?: NprocStore;
   onPeer?(settle: () => Promise<void>): void;
   heldBy?(held: (dir: string) => readonly string[]): void;
   directoryHolds?(held: (dir: string) => string[]): void;

@@ -1,6 +1,7 @@
 import {
   capabilitiesOf,
   declaredSupports,
+  needsUserNproc,
   needsUserQuota,
   needsUsersSetHome,
   type Supports,
@@ -27,6 +28,7 @@ import type { FacadeSpecs } from './facade/types.ts';
 import type { Attestation, AttestOptions, AttestTombstone } from './fs/attest.ts';
 import type { Denial, DenialHook } from './fs/dac.ts';
 import { integrityOptions } from './fs/integrity.ts';
+import type { NprocUsage } from './fs/nproc.ts';
 import { type Portable, portable } from './fs/portable.ts';
 import { type Protection, protectInit } from './fs/protect.ts';
 import type { QuotaUsage } from './fs/quota.ts';
@@ -114,6 +116,7 @@ export type {
 } from './facade/types.ts';
 export type { Attestation, AttestedDir, AttestOptions, AttestTombstone } from './fs/attest.ts';
 export type { Denial, DenialHook } from './fs/dac.ts';
+export type { NprocUsage } from './fs/nproc.ts';
 export type { QuotaUsage } from './fs/quota.ts';
 export type { ClipboardHook, ClipboardStamp } from './kernel/clipboard.ts';
 export type {
@@ -367,6 +370,8 @@ export interface KernelUsers {
   remove(name: string, options?: RemoveUser): Promise<boolean>;
   setQuota(name: string, bytes: number | null): Promise<void>;
   quota(name: string): Promise<QuotaUsage | undefined>;
+  setNproc(name: string, programs: number | null): Promise<void>;
+  nproc(name: string): Promise<NprocUsage | undefined>;
   setHome(name: string, path: string): Promise<Account>;
   list(): Promise<Account[]>;
 }
@@ -677,6 +682,14 @@ function kernelUsers(
     quota: async (name) => {
       needsUserQuota(supports);
       return (await call({ op: 'users-quota', name })) as QuotaUsage | undefined;
+    },
+    setNproc: async (name, programs) => {
+      needsUserNproc(supports);
+      await call({ op: 'users-set-nproc', name, programs });
+    },
+    nproc: async (name) => {
+      needsUserNproc(supports);
+      return (await call({ op: 'users-nproc', name })) as NprocUsage | undefined;
     },
     setHome: async (name, path) => {
       needsUsersSetHome(supports);
