@@ -1140,6 +1140,9 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
   };
   return {
     getattr(node) {
+      try {
+        flushNode(node);
+      } catch {}
       const owned = bridgeOf(node).owners === true;
       if (owned && Fs.isLink(node.mode) && statOf(node).uid === undefined)
         node.live.stat = undefined;
@@ -1489,11 +1492,7 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
     }
   };
   return {
-    getattr(stream) {
-      const node = stream.node;
-      if (stream.flags & O_PATH && !node.live.orphan && Fs.isFile(node.mode)) flushNode(node);
-      return node.node_ops.getattr(node);
-    },
+    getattr: ({ node }) => node.node_ops.getattr(node),
     open(stream) {
       if (!Fs.isFile(stream.node.mode)) return directory(stream);
       const s = stream.node.live;

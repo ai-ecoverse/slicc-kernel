@@ -1,0 +1,17 @@
+{
+  "name": "closetime",
+  "private": true,
+  "slicc": {
+    "commands": {
+      "closetime": {
+        "abi": "emscripten",
+        "glue": "bin/closetime",
+        "wasm": "bin/closetime.wasm"
+      },
+      "closetime-wasix": {
+        "abi": "wasi",
+        "wasm": "bin/closetime-wasix.wasm"
+      }
+    }
+  }
+}
