@@ -36,7 +36,7 @@ if (process.argv.includes('--list')) {
 }
 const members = process.argv.indexOf('--members');
 if (members > 0) {
-  const { SyntaxKind } = await import('typescript/unstable/ast');
+  const { SyntaxKind } = await import('typescript/ast');
   const wanted = new Set(process.argv[members + 1].split(','));
   for (const sf of analysis.sources.values()) {
     for (const st of sf.statements) {
