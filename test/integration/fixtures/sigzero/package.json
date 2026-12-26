@@ -1,0 +1,12 @@
+{
+  "name": "sigzero",
+  "private": true,
+  "slicc": {
+    "abi": "wasi",
+    "commands": {
+      "sigzero": {
+        "wasm": "bin/sigzero.wasm"
+      }
+    }
+  }
+}

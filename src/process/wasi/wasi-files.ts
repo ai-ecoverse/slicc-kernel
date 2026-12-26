@@ -6,6 +6,7 @@ export { SHARED_TTL_MS };
 import { RangedFile, type RangedWatch, watchedChange } from '../../fs/ranged.ts';
 import { Slack } from '../../fs/room.ts';
 import type { DeviceAccess, KernelFdKind } from '../../kernel/fd-table.ts';
+import { WASM_MAX_THREADS } from '../../kernel/protocol.ts';
 import {
   type ChownArgs,
   type SyncFsBridgeStat,
@@ -658,7 +659,8 @@ export const FD_RING = RING + RING_SIZE * SLOT;
 export const FD_RING_SIZE = 64;
 export const DISPOSITIONS = FD_RING + FD_RING_SIZE * 2;
 export const DISPOSITION_WORDS = 8;
-export const SHARED_IDS_BYTES = (DISPOSITIONS + DISPOSITION_WORDS) * 4;
+export const LIVE_TIDS = DISPOSITIONS + DISPOSITION_WORDS;
+export const SHARED_IDS_BYTES = (LIVE_TIDS + WASM_MAX_THREADS) * 4;
 
 type Cached = SyncFsBridgeStat | Miss;
 
