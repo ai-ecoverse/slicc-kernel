@@ -32,21 +32,32 @@
               counted as any other. When it was past the ceiling the program is late: its next exec
               counts again (Again) and fails if that is still so.
    Crash      a tab ends at any step, and may boot again.
+   Close      a kernel is terminated in a process that goes on (UserNproc.close). Its programs are killed
+              and their places come free, but what it was doing goes on: a start leaves the lock per user
+              when it notices (Quit), and a record that was being taken up is taken up to the end. A
+              ceiling it was setting stays as it is in the record, as after a crash. The
+              kernel gives back its mark (FixClose), and takes no other when that ends (FixLate). It
+              also gives back the lock that says it is there (alive, LockService.close; FixAlive):
+              with that and no mark it would look like an older kernel. It boots again after all that.
 
    Sure: a start is let through only while the user runs fewer than Limit programs. Counted: from Done
    on, each program of the user has a place, so every tab gets the same count. Under: from Done on no
    more run than Limit, or than ran already or were switched to the user. Honest: a start is refused
-   only when Limit programs run, are about to, or have ended in another tab just now.
+   only when Limit programs run, are about to, or have ended in another tab just now. Gone: a tab that
+   ended or was closed holds no mark that others would wait for, and doesn't look like an older kernel.
 
    Left out: a ceiling that is changed: that is one transaction with the lock per user, and since stays.
    One that the page takes away goes as in Fail, without the wait. Two tabs that set a ceiling at the
    same time: the users lock keeps them apart (UserDb.serial). The time limits: a count that waits for a
    tab fails with EAGAIN after NPROC_WAIT_MS. A tab with an older kernel that opens later: its programs
-   are never counted. Memory that runs out during a start, which begins it again.
+   are never counted. Memory that runs out during a start, which begins it again. A place that a start
+   takes when its kernel was closed meanwhile, and gives back at once.
 
    Bounds: two tabs, two programs in each (one with Switches), a ceiling that is set at most twice.
 
    Code (compared with this model; `npm run models -- --stamp UserNproc` after comparing again):
+     src/kernel/user-nproc.ts UserNproc.close 2f7d757f
+     src/kernel/lock-service.ts LockService.close 30bfdb68
      src/kernel/user-nproc.ts UserNproc.program 5bb86c30
      src/kernel/user-nproc.ts UserNproc.enter 881011da
      src/kernel/user-nproc.ts UserNproc.switching 6417f3d9
@@ -54,26 +65,26 @@
      src/kernel/user-nproc.ts UserNproc.began cce019db
      src/kernel/user-nproc.ts UserNproc.failed 6d6cd30f
      src/kernel/user-nproc.ts UserNproc.ended 27b80ad6
-     src/kernel/user-nproc.ts UserNproc.set 49b17400
-     src/kernel/user-nproc.ts UserNproc.needs f4ebf0c2
+     src/kernel/user-nproc.ts UserNproc.set 1c872d00
+     src/kernel/user-nproc.ts UserNproc.needs 56a94400
      src/kernel/user-nproc.ts UserNproc.take e689799f
-     src/kernel/user-nproc.ts UserNproc.counted fd303dab
-     src/kernel/user-nproc.ts UserNproc.everyTab 6c01e8c8
+     src/kernel/user-nproc.ts UserNproc.counted 569e53d8
+     src/kernel/user-nproc.ts UserNproc.everyTab 8d1e0464
      src/kernel/user-nproc.ts UserNproc.look 80a679f4
      src/kernel/user-nproc.ts UserNproc.hold 32096b91
      src/kernel/user-nproc.ts UserNproc.change 372cd96c
      src/kernel/user-nproc.ts UserNproc.joined da334bcd
-     src/kernel/user-nproc.ts UserNproc.told c08fbfee
-     src/kernel/user-nproc.ts UserNproc.adopt a3aefeaa
+     src/kernel/user-nproc.ts UserNproc.told 986a1309
+     src/kernel/user-nproc.ts UserNproc.adopt c7ad7f66
      src/kernel/user-nproc.ts UserNproc.recount 840ef7da
-     src/kernel/user-nproc.ts UserNproc.mark a2bf801b
+     src/kernel/user-nproc.ts UserNproc.mark bb41e16c
      src/kernel/user-nproc.ts UserNproc.over 843b7c3f
      src/launcher.ts Launcher.start a64afc26
 *)
 EXTENDS Integers, FiniteSets
 
 CONSTANTS Limit, PerTab, Older, Crashes, Switches, FixAlone, FixAdopt, FixOlder, FixReread, FixRecount,
-          FixBehind, FixRelease, FixImages
+          FixBehind, FixRelease, FixImages, FixClose, FixLate, FixAlive
 
 Tabs == {1, 2}
 Slots == 1..PerTab
@@ -86,7 +97,7 @@ vars == <<rec, set, tab, prog, place, admit, top, bad, unfair>>
 Max(x, y) == IF x > y THEN x ELSE y
 
 NewTab == [st |-> "boot", mark |-> 0, pc |-> "read", knows |-> FALSE, told |-> FALSE,
-           gen |-> 0, on |-> FALSE]
+           gen |-> 0, on |-> FALSE, alive |-> TRUE]
 NoProgram == [st |-> "none", images |-> 0, switch |-> FALSE, late |-> FALSE]
 
 Init ==
@@ -107,7 +118,7 @@ Is(p, states) == prog[p].st \in states
 Running == {p \in Programs : Is(p, {"runs"})}
 Starting == {p \in Programs : Is(p, {"fits", "holds"})}
 Behind == \E t \in Tabs : tab[t].mark > 0 /\ tab[t].mark < rec.since
-OlderHere == \E t \in Tabs : tab[t].st = "older"
+OlderHere == \E t \in Tabs : tab[t].st = "older" \/ (tab[t].st = "dead" /\ tab[t].alive)
 
 Write ==
   /\ set = "no" \/ (set = "failed" /\ rec.gen = 3)
@@ -170,8 +181,10 @@ Uncount(t) ==
 Mark(t) ==
   /\ tab[t].pc = "mark" \/ (tab[t].pc = "recount" /\ tab[t].on)
   /\ (FixRecount /\ tab[t].on) => (Mine(t) \cap Running) \subseteq place
-  /\ tab' = [tab EXCEPT ![t].mark = tab[t].gen, ![t].pc = IF FixReread THEN "read" ELSE "idle",
-                          ![t].st = IF FixReread THEN @ ELSE "up"]
+  /\ tab' = IF tab[t].st = "dead"
+            THEN [tab EXCEPT ![t].mark = IF FixLate THEN @ ELSE tab[t].gen, ![t].pc = "idle"]
+            ELSE [tab EXCEPT ![t].mark = tab[t].gen, ![t].pc = IF FixReread THEN "read" ELSE "idle",
+                             ![t].st = IF FixReread THEN @ ELSE "up"]
   /\ UNCHANGED <<rec, set, prog, place, admit, top, bad, unfair>>
 
 Free(p) ==
@@ -266,25 +279,46 @@ Release(p) ==
 
 Crash(t) ==
   /\ Crashes /\ Lives(t)
-  /\ tab' = [tab EXCEPT ![t] = [NewTab EXCEPT !.st = "dead", !.pc = "idle"]]
+  /\ tab' = [tab EXCEPT ![t] = [NewTab EXCEPT !.st = "dead", !.pc = "idle", !.alive = FALSE]]
   /\ prog' = [p \in Programs |-> IF p[1] = t THEN NoProgram ELSE prog[p]]
   /\ place' = place \ Mine(t)
   /\ admit' = IF admit[1] = t THEN None ELSE admit
   /\ set' = IF t = 1 /\ set \in {"no", "written", "waits"} THEN "crashed" ELSE set
   /\ UNCHANGED <<rec, top, bad, unfair>>
 
+Close(t) ==
+  /\ Crashes /\ tab[t].st \in {"boot", "up"}
+  /\ tab' = [tab EXCEPT ![t] = [@ EXCEPT !.st = "dead", !.told = FALSE, !.alive = ~FixAlive,
+                                         !.mark = IF FixClose THEN 0 ELSE @,
+                                         !.pc = IF @ = "read" THEN "idle" ELSE @]]
+  /\ prog' = [p \in Programs |-> IF p[1] # t THEN prog[p]
+                                 ELSE IF admit = p THEN [NoProgram EXCEPT !.st = "quits"]
+                                 ELSE NoProgram]
+  /\ place' = place \ Mine(t)
+  /\ set' = IF t = 1 /\ set \in {"no", "written", "waits"} THEN "crashed" ELSE set
+  /\ UNCHANGED <<rec, admit, top, bad, unfair>>
+
+Quit(p) ==
+  /\ prog[p].st = "quits"
+  /\ prog' = [prog EXCEPT ![p] = NoProgram]
+  /\ LetGo(p)
+  /\ UNCHANGED <<rec, set, tab, place, top, bad, unfair>>
+
 Reboot(t) ==
-  /\ tab[t].st = "dead"
+  /\ tab[t].st = "dead" /\ tab[t].pc = "idle"
+  /\ \A p \in Mine(t) : prog[p].st # "quits"
   /\ tab' = [tab EXCEPT ![t] = NewTab]
   /\ UNCHANGED <<rec, set, prog, place, admit, top, bad, unfair>>
 
 Next ==
   \/ Write \/ Tell \/ Done \/ Fail
-  \/ \E t \in Tabs : Read(t) \/ Know(t) \/ Uncount(t) \/ Mark(t) \/ Crash(t) \/ Reboot(t)
+  \/ \E t \in Tabs : Read(t) \/ Know(t) \/ Uncount(t) \/ Mark(t) \/ Crash(t) \/ Close(t)
+                    \/ Reboot(t)
   \/ \E t \in Tabs, p \in Programs : Recount(t, p)
   \/ \E p \in Programs :
        \/ Free(p) \/ Ask(p, FALSE) \/ (Switches /\ Ask(p, TRUE)) \/ Alone(p) \/ Count(p) \/ Waits(p)
        \/ Lifted(p) \/ Place(p) \/ Run(p) \/ Exec(p) \/ Again(p) \/ ImageEnds(p) \/ Release(p)
+       \/ Quit(p)
 
 Spec == Init /\ [][Next]_vars
 
@@ -292,11 +326,14 @@ Sure == ~bad
 Counted == set = "done" => Running \subseteq place
 Under == set = "done" => Cardinality(Running) <= top
 Honest == ~unfair
+Gone == \A t \in Tabs : tab[t].st = "dead" => tab[t].mark = 0 /\ ~tab[t].alive
 
 NotReachRefused == ~(set = "done" /\ Cardinality(Running) = 2 /\ \E p \in Programs : prog[p].st = "alone")
 NotReachAhead == ~(set = "done" /\ top > Limit)
 NotReachCrashed == ~(set = "crashed" /\ rec.on /\ tab[1].st = "up" /\ tab[1].knows
                      /\ tab[2].st = "up" /\ ~tab[2].knows /\ prog[<<1, 1>>].st = "alone")
 NotReachLater == ~(set = "done" /\ tab[2].st = "boot" /\ tab[2].mark = 1)
+NotReachClosing == ~(tab[2].st = "dead" /\ tab[2].pc = "mark" /\ set = "failed")
+NotReachQuits == ~(set = "waits" /\ tab[2].st = "dead" /\ \E p \in Programs : prog[p].st = "quits")
 NotReachLate == ~(set = "done" /\ \E p \in Programs : prog[p].st = "runs" /\ prog[p].late)
 ====

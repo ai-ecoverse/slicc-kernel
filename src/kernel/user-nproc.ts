@@ -76,6 +76,9 @@ export class UserNproc {
   close(): void {
     this.closed = true;
     for (const program of new Set(this.images.values())) this.over(program);
+    this.marked?.release();
+    this.marked = undefined;
+    this.channel?.close();
   }
 
   program(replaced: number | undefined): CountedProgram {
@@ -134,6 +137,7 @@ export class UserNproc {
   async set(uid: number, limit: number | undefined): Promise<void> {
     await this.joined();
     if (limit !== undefined) await this.everyTab(0);
+    if (this.closed) return;
     let before: NprocCeiling | undefined;
     let since = 0;
     await this.change(uid, (now, gen) => {
@@ -162,7 +166,7 @@ export class UserNproc {
     uid: number,
     switching: boolean
   ): Promise<void> | undefined {
-    if (program.ended || !isAccountUid(uid)) return undefined;
+    if (this.closed || program.ended || !isAccountUid(uid)) return undefined;
     if (!this.started) return this.joined();
     if (!this.limited.has(uid)) return undefined;
     if (program.places.has(uid) && (switching || program.late !== uid)) return undefined;
@@ -189,6 +193,7 @@ export class UserNproc {
     const until = performance.now() + NPROC_WAIT_MS;
     for (;;) {
       await Promise.allSettled([...this.releasing]);
+      if (this.closed) return undefined;
       const ceiling = (await this.stored()).users[uid];
       if (!ceiling) return undefined;
       const { limit, since } = ceiling;
@@ -204,7 +209,7 @@ export class UserNproc {
 
   private async everyTab(since: number): Promise<void> {
     const until = performance.now() + NPROC_WAIT_MS;
-    for (;;) {
+    while (!this.closed) {
       const { behind, older } = await this.look(since);
       if (!behind && !older) return;
       if (performance.now() > until)
@@ -303,12 +308,12 @@ export class UserNproc {
 
   private async told(): Promise<void> {
     await this.adopt();
-    this.channel?.postMessage({ gen: this.marked?.gen });
+    if (!this.closed) this.channel?.postMessage({ gen: this.marked?.gen });
   }
 
   private adopt(): Promise<void> {
     const adopted = this.adopting.then(async () => {
-      for (;;) {
+      while (!this.closed) {
         const { gen, users } = await this.stored();
         if (this.marked?.gen === gen) return;
         this.limited = new Set(Object.keys(users).map(Number));
@@ -333,6 +338,7 @@ export class UserNproc {
 
   private async mark(gen: number): Promise<void> {
     const release = await this.hold(`${this.lock('tab')}${this.kernel}:${gen}`);
+    if (this.closed) return release();
     this.marked?.release();
     this.marked = { gen, release };
   }

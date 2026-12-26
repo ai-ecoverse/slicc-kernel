@@ -5665,6 +5665,7 @@ export class Launcher {
 
   unmountAll(): void {
     this.cron.stop();
+    this.locks.close?.();
     this.userPrograms.close();
     this.nproc.close();
     this.booting.abort();
