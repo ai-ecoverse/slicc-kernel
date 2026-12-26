@@ -2223,6 +2223,9 @@ export class WasiHost {
       if (!bound) return this.statOrphanable(file.path, file.size(), false, true);
       return { ...this.sized(file.path, bound, file.size()), nlink: 0n };
     }
+    try {
+      buffer.flush();
+    } catch {}
     let s: SyncFsBridgeStat | undefined;
     try {
       s = this.o.fs.stat(file.path);

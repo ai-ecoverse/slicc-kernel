@@ -2903,6 +2903,7 @@ export class WasmProcess {
           },
         },
       };
+    if (!vfs.orphan) await file.flush?.().catch(() => undefined);
     const look = () => this.heldStat(vfs, this.options.confined?.open).catch(() => undefined);
     const st = vfs.orphan ? undefined : await look();
     const links = vfs.kept && st?.nlink === undefined && { nlink: 0 };

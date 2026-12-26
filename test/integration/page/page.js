@@ -659,6 +659,7 @@ window.boot = async (options = {}) => {
       ...(options.devices ? { devices: fakeDevices('page') } : {}),
       ...(options.worker ? { worker: new URL(options.worker, location.href) } : {}),
       ...(options.holdFiles ? { holdFiles: true } : {}),
+      ...(options.emscripten ? { emscripten: options.emscripten } : {}),
     })
   );
   return true;
