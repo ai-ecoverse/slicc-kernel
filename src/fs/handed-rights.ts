@@ -1,6 +1,9 @@
 import type { Rights } from './kept-rights.ts';
 import type { MetaEntry, MetaUpdate } from './meta.ts';
 
+const OPEN = 0o755;
+const OWNER_ONLY = 0o700;
+
 export interface Handed {
   path: string;
   rights: Rights;
@@ -16,9 +19,10 @@ export function rightsOf(entry: Rights | undefined): Rights {
   };
 }
 
-const some = (rights: Rights) => Object.keys(rights).length > 0;
+export const hasRights = (entry: Rights | undefined) => Object.keys(rightsOf(entry)).length > 0;
 
-const same = (a: Rights, b: Rights) => JSON.stringify(rightsOf(a)) === JSON.stringify(rightsOf(b));
+export const sameRights = (a: Rights | undefined, b: Rights) =>
+  JSON.stringify(rightsOf(a)) === JSON.stringify(rightsOf(b));
 
 function withRights(
   path: string,
@@ -49,8 +53,24 @@ export function handedRights(
   const below = rows
     .filter((row) => row.path !== from && row.link === undefined)
     .map((row) => ({ path: to + row.path.slice(from.length), rights: rightsOf(row) }))
-    .filter(({ rights }) => some(rights));
-  return some(top) || some(rightsOf(over)) ? [{ path: to, rights: top }, ...below] : below;
+    .filter(({ rights }) => hasRights(rights));
+  return hasRights(top) || hasRights(over) ? [{ path: to, rights: top }, ...below] : below;
+}
+
+export function topAlone(to: string, handed: readonly Handed[]): Handed[] {
+  const top = handed.find(({ path }) => path === to);
+  const { rights = {} } = top ?? {};
+  const [uid, gid] = rights.heir ?? [rights.uid, rights.gid];
+  const covered = handed.every(
+    (each) =>
+      each === top ||
+      (each.rights.heir === undefined &&
+        (each.rights.uid ?? uid) === uid &&
+        (each.rights.gid ?? gid) === gid &&
+        ((each.rights.mode ?? OPEN) & OPEN) === OPEN)
+  );
+  if (covered) return top ? [top] : [];
+  return [{ path: to, rights: { ...rights, mode: (rights.mode ?? OPEN) & OWNER_ONLY } }];
 }
 
 export function handOver(
@@ -71,7 +91,7 @@ export function takeBack({ path, rights }: Handed, before: MetaEntry | undefined
   return {
     path,
     change: (entry) => {
-      if (!entry || !same(entry, rights)) return entry;
+      if (!entry || !sameRights(entry, rights)) return entry;
       const row = withRights(path, entry, rightsOf(before), before?.vacated === true);
       return Object.keys(row).length > 1 ? row : undefined;
     },

@@ -39,11 +39,14 @@ const STORES = {
 };
 
 const ROUTES = [
-  ['a root of its own, by copying', { channel: false, moves: 'none' }],
-  ['a root shared by tabs, whose files move as in Chrome', { channel: true, moves: 'files' }],
-  ['a root shared by tabs, by copying', { channel: true, moves: 'none' }],
-  ['a root of its own, whose folders move', { channel: false, moves: 'all' }],
-  ['a root shared by tabs, whose folders move', { channel: true, moves: 'all' }],
+  ['a root of its own, by copying', { channel: false, moves: 'none', room: [3, 2] }],
+  [
+    'a root shared by tabs, whose files move as in Chrome',
+    { channel: true, moves: 'files', room: [3, 3] },
+  ],
+  ['a root shared by tabs, by copying', { channel: true, moves: 'none', room: [3, 3] }],
+  ['a root of its own, whose folders move', { channel: false, moves: 'all', room: [2, 2] }],
+  ['a root shared by tabs, whose folders move', { channel: true, moves: 'all', room: [2, 3] }],
 ];
 const TARGETS = [
   ['a new name', false],
@@ -67,16 +70,12 @@ function guarded(meta, before) {
   });
 }
 
-function movable(t, root, file, moves) {
-  const lacking = { none: [root, file], files: [root], all: [] }[moves];
-  for (const handle of lacking) {
-    const proto = Object.getPrototypeOf(handle);
-    const { move } = proto;
-    proto.move = undefined;
-    t.after(() => {
-      proto.move = move;
-    });
-  }
+const native = new Map();
+
+function movable(handle, moves) {
+  const proto = Object.getPrototypeOf(handle);
+  if (!native.has(proto)) native.set(proto, proto.move);
+  proto.move = moves ? native.get(proto) : undefined;
 }
 
 function ownLocks() {
@@ -115,9 +114,10 @@ async function prepared(t, { channel, moves }, existing, options = {}) {
   }
   await fs.symlink('open/shared', '/srv/old/link');
   if (existing) await fs.mkdir('/srv/new', { owner: { ...BOB, mode: 0o777 } });
-  const srv = await (await root.getDirectoryHandle('srv')).getDirectoryHandle('old');
-  const open = await srv.getDirectoryHandle('open');
-  movable(t, srv, await open.getFileHandle('shared'), moves);
+  const old = await (await root.getDirectoryHandle('srv')).getDirectoryHandle('old');
+  const open = await old.getDirectoryHandle('open');
+  movable(old, moves === 'all');
+  movable(await open.getFileHandle('shared'), moves !== 'none');
   t.mock.method(console, 'warn', () => {});
   return { root, meta, start, fs };
 }
@@ -127,6 +127,21 @@ async function rights(fs, path) {
     assert.equal(err.code, 'ENOENT', err.stack);
   });
   return st && `${st.uid}:${st.gid} ${(st.mode & 0o7777).toString(8)}`;
+}
+
+const leave = async (meta, room) => {
+  meta.limit = (await meta.all()).length + room;
+};
+
+async function closed(fs) {
+  const names = (await fs.readdir('/srv')).filter((name) => name !== 'old');
+  let found = 0;
+  for (const name of names) {
+    if ((await fs.readdir(`/srv/${name}`)).length === 0) continue;
+    assert.equal(await rights(fs, `/srv/${name}`), TREE[''], name);
+    found++;
+  }
+  return found;
 }
 
 async function placed(fs) {
@@ -213,44 +228,49 @@ for (const [where, route] of ROUTES)
         else assert.deepEqual((await placed(later)).sort(), Object.keys(TREE).sort());
       });
 
+async function watched(root, fs, moves) {
+  const seen = [];
+  const look = async () => {
+    const rows = await fs.meta.under('/srv');
+    const top = rows.filter(({ path, uid, mode }) => {
+      const at = path.slice('/srv/'.length);
+      return at !== 'old' && !at.includes('/') && uid === ALICE.uid && mode === 0o700;
+    });
+    seen.push(top.length);
+  };
+  const watch = (handle, method) => {
+    const own = handle[method];
+    if (own)
+      Object.defineProperty(handle, method, {
+        configurable: true,
+        value: async (...args) => {
+          await look();
+          return own.apply(handle, args);
+        },
+      });
+  };
+  const old = await (await root.getDirectoryHandle('srv')).getDirectoryHandle('old');
+  if (moves === 'all') watch(old, 'move');
+  else
+    for (const [dir, file] of [
+      ['given', 'roots'],
+      ['open', 'shared'],
+      ['open', 'theirs'],
+      ['private', 'key'],
+    ])
+      watch(
+        await (await old.getDirectoryHandle(dir)).getFileHandle(file),
+        moves === 'files' ? 'move' : 'getFile'
+      );
+  return seen;
+}
+
 for (const [where, route] of ROUTES)
   for (const [target, existing] of TARGETS)
     test(`a folder renamed to ${target} has its owner and mode before the first file is there: ${where}`, async (t) => {
       const { root, start } = await prepared(t, route, existing);
       const fs = start();
-      const seen = [];
-      const look = async () => {
-        const rows = await fs.meta.under('/srv');
-        const top = rows.filter(({ path, uid, mode }) => {
-          const at = path.slice('/srv/'.length);
-          return at !== 'old' && !at.includes('/') && uid === ALICE.uid && mode === 0o700;
-        });
-        seen.push(top.length);
-      };
-      const watch = (handle, method) => {
-        const own = handle[method];
-        if (own)
-          Object.defineProperty(handle, method, {
-            configurable: true,
-            value: async (...args) => {
-              await look();
-              return own.apply(handle, args);
-            },
-          });
-      };
-      const old = await (await root.getDirectoryHandle('srv')).getDirectoryHandle('old');
-      if (route.moves === 'all') watch(old, 'move');
-      else
-        for (const [dir, file] of [
-          ['given', 'roots'],
-          ['open', 'shared'],
-          ['open', 'theirs'],
-          ['private', 'key'],
-        ])
-          watch(
-            await (await old.getDirectoryHandle(dir)).getFileHandle(file),
-            route.moves === 'files' ? 'move' : 'getFile'
-          );
+      const seen = await watched(root, fs, route.moves);
       await fs.rename('/srv/old', '/srv/new');
       assert.ok(seen.length >= 1);
       assert.ok(
@@ -261,13 +281,120 @@ for (const [where, route] of ROUTES)
 
 for (const [where, route] of ROUTES)
   for (const [target, existing] of TARGETS)
+    test(`a rename to ${target} succeeds with as few free metadata rows as the finished move needs, and the new folder has its owner and mode before the first file is there: ${where}`, async (t) => {
+      const need = route.room[Number(existing)];
+      const owned = Object.keys(TREE).length;
+      for (let room = need; room <= need + owned + 4; room++) {
+        const { root, meta, start } = await prepared(t, route, existing);
+        const fs = start();
+        const { ino } = await fs.stat('/srv/old');
+        const seen = await watched(root, fs, route.moves);
+        await leave(meta, room);
+        await fs.rename('/srv/old', '/srv/new').catch((err) => {
+          assert.fail(`${room} free rows: ${err.stack}`);
+        });
+        assert.ok(seen.length >= 1 && seen.every((count) => count > 0), `${room}: ${seen}`);
+        for (const each of [fs, start()])
+          assert.equal(await settled(each, meta, existing, ino), 'new', `${room} free rows`);
+      }
+    });
+
+for (const [where, route] of ROUTES)
+  for (const [target, existing] of TARGETS)
+    test(`a rename to ${target} with few free metadata rows whose move is refused leaves the new folder closed to others, also after a start that is refused too, until a later start finishes it: ${where}`, async (t) => {
+      const { meta, start } = await prepared(t, route, existing);
+      const fs = start(
+        guarded(meta, (name) => {
+          if (name === 'move') throw refused();
+        })
+      );
+      const { ino } = await fs.stat('/srv/old');
+      await leave(meta, route.room[Number(existing)]);
+      await assert.rejects(fs.rename('/srv/old', '/srv/new'), { code: 'ENOSPC' });
+      assert.equal(await closed(fs), 1);
+      for (let i = 0; i < 2; i++) {
+        const full = start(guarded(meta, () => Promise.reject(refused())));
+        await full.reconcile();
+        assert.equal(await closed(full), 1);
+      }
+      meta.limit = Number.POSITIVE_INFINITY;
+      const later = start();
+      await later.reconcile();
+      if (journaled(route, existing))
+        assert.equal(await settled(later, meta, existing, ino), 'new');
+      else assert.equal(await closed(later), 1);
+    });
+
+for (const [where, route] of ROUTES.filter(([, { channel }]) => channel))
+  for (const refuse of [false, true])
+    test(`a rename to bob's empty folder with no row left for its temporary folder ${refuse ? 'keeps that folder to its owner when the move is refused' : 'succeeds'}: ${where}`, async (t) => {
+      const { root, meta, start, fs: first } = await prepared(t, route, true);
+      await first.rm('/srv/old/link');
+      const fs = start(
+        guarded(meta, (name) => {
+          if (refuse && name === 'move') throw refused();
+        })
+      );
+      const { ino } = await fs.stat('/srv/old');
+      const seen = await watched(root, fs, route.moves);
+      await leave(meta, 2);
+      const renamed = fs.rename('/srv/old', '/srv/new');
+      if (refuse) await assert.rejects(renamed, { code: 'ENOSPC' });
+      else await renamed;
+      assert.ok(seen.length >= 1 && seen.every((count) => count > 0), seen.join());
+      if (refuse) {
+        assert.equal((await placed(fs)).length, Object.keys(TREE).length);
+        const full = start(guarded(meta, () => Promise.reject(refused())));
+        await full.reconcile();
+        assert.equal((await placed(full)).length, Object.keys(TREE).length);
+        meta.limit = Number.POSITIVE_INFINITY;
+      }
+      const later = start();
+      await later.reconcile();
+      for (const each of refuse ? [later] : [fs, later]) {
+        assert.deepEqual(await each.readdir('/srv'), ['new']);
+        assert.equal((await placed(each)).length, Object.keys(TREE).length);
+        assert.equal((await each.stat('/srv/new')).ino, ino);
+      }
+      assert.deepEqual(await journal(meta), []);
+    });
+
+for (const [below, hide, mode] of [
+  ['a private file', true, 0o700],
+  ['only files that everybody may read', false, 0o755],
+])
+  test(`a public folder with ${below} is ${mode.toString(8)} under its new name while only one row fits and the move is refused, and 755 once it is finished`, async (t) => {
+    const { meta, start, fs: first } = await prepared(t, ROUTES[0][1], false);
+    await first.mkdir('/srv/public', { owner: { ...ALICE, mode: 0o755 } });
+    for (let i = 0; i < 20; i++) {
+      await first.writeFile(`/srv/public/f${i}`, 'x');
+      await first.chown(`/srv/public/f${i}`, ALICE);
+    }
+    if (hide) await first.chmod('/srv/public/f7', 0o600);
+    const fs = start(
+      guarded(meta, (name) => {
+        if (name === 'move') throw refused();
+      })
+    );
+    await leave(meta, 2);
+    await assert.rejects(fs.rename('/srv/public', '/srv/moved'), { code: 'ENOSPC' });
+    assert.deepEqual(await fs.readdir('/srv'), ['moved', 'old', 'public']);
+    assert.equal(await rights(fs, '/srv/moved'), `1000:1000 ${mode.toString(8)}`);
+    assert.match(await rights(fs, '/srv/moved/f3'), /^1000:1000 644$/);
+    const later = start();
+    await later.reconcile();
+    assert.equal(await rights(later, '/srv/moved'), '1000:1000 755');
+    assert.equal(await rights(later, '/srv/moved/f7'), `1000:1000 ${hide ? '600' : '644'}`);
+  });
+
+for (const [where, route] of ROUTES)
+  for (const [target, existing] of TARGETS.filter(([, over]) => !over || !route.channel))
     test(`a rename to ${target} moves nothing when the store refuses the owner and mode of the new folder: ${where}`, async (t) => {
       const { meta, start } = await prepared(t, route, existing);
       const { ino } = await start().stat('/srv/old');
-      const held = (path) => /^\/srv\/(new|\.new\.[^/]*)$/.test(path);
       let count = 0;
       const full = guarded(meta, (name, [at]) => {
-        if (name !== 'update' || !held(at)) return;
+        if (name !== 'update' || at !== '/srv/new') return;
         count++;
         throw refused();
       });
@@ -300,17 +427,25 @@ for (const [target, existing] of TARGETS)
 
 for (const [where, route] of ROUTES)
   for (const [target, existing] of TARGETS)
-    for (const [how, cut] of [
+    for (const [how, cut, tight] of [
       ['a kernel that ends before', () => new Promise(() => {})],
       ['a store that refuses everything from', () => Promise.reject(refused())],
+      ['with few free rows, a kernel that ends before', () => new Promise(() => {}), true],
+      [
+        'with few free rows, a store that refuses everything from',
+        () => Promise.reject(refused()),
+        true,
+      ],
     ])
       test(`${how} any one metadata write of a rename to ${target} leaves no folder without its owner and mode, and the next start settles it: ${where}`, async (t) => {
-        const ending = how.startsWith('a kernel');
+        const ending = how.includes('a kernel');
         const ends = new Set();
         for (let at = 1, hit = true; hit; at++) {
           assert.ok(at < 60);
           const { meta, start } = await prepared(t, route, existing);
           const { ino } = await start().stat('/srv/old');
+          if (tight) await leave(meta, route.room[Number(existing)]);
+          const shut = tight ? closed : placed;
           const reached = Promise.withResolvers();
           let writes = 0;
           const store = guarded(meta, () => {
@@ -328,14 +463,15 @@ for (const [where, route] of ROUTES)
           if (halfJournaled(records)) continue;
           const cleaning = records.some(({ rename }) => rename.sourceCleanup !== undefined);
           if (ending && cleaning) continue;
-          if (!ending) await placed(fs);
+          if (!ending) await shut(fs);
           const full = start(guarded(meta, () => Promise.reject(refused())));
           await full.reconcile();
-          await placed(full);
+          await shut(full);
+          meta.limit = Number.POSITIVE_INFINITY;
           const later = start();
           await later.reconcile();
           if (journaled(route, existing)) ends.add(await settled(later, meta, existing, ino));
-          else await placed(later);
+          else await shut(later);
         }
         if (journaled(route, existing)) assert.deepEqual([...ends].sort(), ['new', 'old']);
       });

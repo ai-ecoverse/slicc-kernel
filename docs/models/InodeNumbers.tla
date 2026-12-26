@@ -67,9 +67,9 @@
      src/fs/kept-rights.ts KeptRights.removed 5ed767c2
      src/fs/kept-rights.ts KeptRights.sweepRows 5800a296
      src/fs/handed-rights.ts handOver 43264be1
-     src/fs/handed-rights.ts takeBack ff106b0f
-     src/fs/opfs.ts OpfsFs.handRights 9ea205b9
-     src/fs/opfs.ts OpfsFs.moveTo 1e1dd348
+     src/fs/handed-rights.ts takeBack d1bca5e0
+     src/fs/opfs.ts OpfsFs.handRights 109192a3
+     src/fs/opfs.ts OpfsFs.moveTo 5b266ad8
      src/fs/opfs.ts OpfsFs.apart ad4b167c
      src/fs/opfs.ts OpfsFs.separateInodes 18fc1a0a
      src/fs/opfs.ts OpfsFs.reconcile 8cae32e3

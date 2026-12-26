@@ -179,3 +179,35 @@ for (const [host, options] of HOSTS)
     assert.deepEqual(listed.stdout.trim().split('\n').sort(), all.sort());
     assert.deepEqual(await meta.under('/.slicc-renames'), []);
   });
+
+for (const [host, options] of HOSTS)
+  test(`mv of a folder with more owned files than there are free metadata rows still succeeds: ${host}`, {
+    timeout: 300_000,
+    skip: options.blocking === 'async' && !JSPI,
+  }, async (t) => {
+    const root = memoryRoot();
+    const meta = new FullMeta();
+    const kernel = await createNodeKernel({ root, meta, users: 'enforce', ...options });
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    await kernel.users.add({ name: 'alice' });
+    const as = (user, script) => kernel.run(['bash', '-c', script], { user, cwd: '/srv' });
+    const ok = { status: 0, stdout: '', stderr: '' };
+    assert.deepEqual(await kernel.run(['mkdir', '-m', '777', '/srv'], { cwd: '/' }), ok);
+    assert.deepEqual(
+      await as(
+        'alice',
+        'mkdir old && cd old && for i in {1..60}; do echo $i > f$i; done && chmod 600 f*'
+      ),
+      ok
+    );
+    const before = (await meta.all()).length;
+    meta.limit = before + 8;
+    assert.deepEqual(await as('alice', 'mv old new'), ok);
+    const seen = await as('alice', "stat -c '%U %a' new new/f* | sort | uniq -c; cat new/f60; ls");
+    assert.deepEqual(seen, {
+      status: 0,
+      stdout: '     60 alice 600\n      1 alice 755\n60\nnew\n',
+      stderr: '',
+    });
+  });
