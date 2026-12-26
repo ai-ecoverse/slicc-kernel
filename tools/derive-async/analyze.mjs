@@ -1,11 +1,5 @@
-import { SyntaxKind } from 'typescript/unstable/ast';
-import {
-  API,
-  ModifierFlags,
-  SignatureKind,
-  SymbolFlags,
-  TypeFlags,
-} from 'typescript/unstable/sync';
+import { SyntaxKind } from 'typescript/ast';
+import { API, ModifierFlags, SignatureKind, SymbolFlags, TypeFlags } from 'typescript/sync';
 
 const FUNCTIONS = new Set([
   SyntaxKind.FunctionDeclaration,
@@ -153,7 +147,7 @@ export class Analysis {
     this.root = root;
     this.entries = entries;
     this.api = new API({ cwd: root });
-    const snapshot = this.api.updateSnapshot({ openProject: tsconfig });
+    const snapshot = this.api.createSnapshot({ openProjects: [tsconfig] });
     this.project = snapshot.getProjects()[0];
     this.checker = this.project.checker;
     this.files = files;

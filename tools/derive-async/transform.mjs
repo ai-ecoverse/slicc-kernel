@@ -1,6 +1,6 @@
 import { dirname, join, relative } from 'node:path';
-import { SyntaxKind } from 'typescript/unstable/ast';
-import { ModifierFlags } from 'typescript/unstable/sync';
+import { SyntaxKind } from 'typescript/ast';
+import { ModifierFlags } from 'typescript/sync';
 import { lineOf } from './analyze.mjs';
 
 const PASSING = new Set([SyntaxKind.ParenthesizedExpression]);
