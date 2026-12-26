@@ -24,6 +24,7 @@ import {
   rangedOps,
 } from '../fs/types.ts';
 import type { KeptFile, UnlinkHolder } from '../fs/unlinked.ts';
+import { view } from '../fs/view.ts';
 import { joinName, parentOf, realDir, realTarget } from '../fs/walk.ts';
 import { KernelError, OpenFile, PATH_ONLY, STATUS_FLAGS } from './fd-table.ts';
 import { InodeTimes } from './inode-times.ts';
@@ -1367,6 +1368,17 @@ function heldIo(fs: KernelFs, nodes: VfsNodes, changed: (path: string) => void):
         }
       : {}),
   };
+}
+
+export function straightKeys(nodes: VfsNodes): VfsNodes {
+  const straight = (key: (path: string) => Promise<string>) => async (path: string) => {
+    if ((await key.call(nodes, path)) !== path) throw fsError('ELOOP', path);
+    return path;
+  };
+  return view(nodes, {
+    entryKey: straight(nodes.entryKey),
+    targetKey: straight(nodes.targetKey),
+  });
 }
 
 export function keepingOpen(

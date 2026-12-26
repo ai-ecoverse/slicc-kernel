@@ -5,7 +5,11 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { attachKernel, createNodeKernel, memoryRoot } from '../../dist/node.js';
+import { MemoryMeta } from '../../src/fs/meta.ts';
+import { inProcessMount } from '../../src/mount/in-process.ts';
+import { tmpfs } from '../../src/mount/tmpfs.ts';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
 const PROGRAMS = ['/usr', '/bin', '/node_modules'];
@@ -368,11 +372,13 @@ const JS_SAID = ['', 'sync '].flatMap((at) => [
   ...['mkdir', 'take', 'link', 'unlink'].map((name) => `${at}${name} ENOENT`),
 ]);
 
-for (const [name, options] of [
+const ROUTES = [
   ['', {}],
   [" with emscripten: 'kernel'", { emscripten: 'kernel' }],
   [' on the async host', { emscripten: 'kernel', blocking: 'async' }],
-]) {
+];
+
+for (const [name, options] of ROUTES) {
   const async = options.blocking === 'async';
   test(`every kind of program finds only what is on the list${name}`, {
     timeout: 170_000,
@@ -772,6 +778,142 @@ test('a folder swapped for a link while it is used never leads off the list', as
   assert.ok(read.has('mine\n'));
   assert.equal(await outside(), before);
 });
+
+function watchedMeta() {
+  const meta = new MemoryMeta();
+  const get = meta.get.bind(meta);
+  const watched = { meta, onRead: undefined };
+  meta.get = async (paths) => {
+    await watched.onRead?.(paths);
+    return get(paths);
+  };
+  return watched;
+}
+
+const HOLDER = `
+import sys
+always = open(sys.argv[1], 'r+')
+for path in sys.stdin:
+    held = open(path.strip(), 'r+'); print('held', flush=True)
+`;
+
+const steppedTmpfs = (watched, top) => {
+  const handlers = tmpfs();
+  const stepped = Object.entries(handlers).map(([name, handler]) => [
+    name,
+    async (...args) => {
+      await watched.onRead?.([`${top}${args[0]}`]);
+      return handler(...args);
+    },
+  ]);
+  return { handlers, stepped: Object.fromEntries(stepped) };
+};
+
+for (const [where, top] of [
+  ['', '/srv'],
+  [' on a mount', '/mnt/m'],
+]) {
+  test(`a folder or a name that becomes a link at any step of a change leads nothing off the list, not even a file open elsewhere${where}`, {
+    timeout: 170_000,
+  }, async (t) => {
+    const watched = watchedMeta();
+    const packages = ['wasix-python'];
+    const { kernel, connect, text } = await boot(t, { packages, meta: watched.meta });
+    for (const path of ['package.json', 'bin/copytest.wasm']) {
+      const fixture = new URL(`fixtures/copytest/${path}`, import.meta.url);
+      await kernel.writeFile(`/node_modules/copytest/${path}`, await readFile(fixture));
+    }
+    const { fs, openTerminal } = await attachKernel(await kernel.connect());
+    const [work, other, a] = [`${top}/work`, `${top}/other`, `${top}/work/a`];
+    const [aside, file, got, made] = [`${work}/aside`, `${a}/f`, `${work}/got`, `${a}/new`];
+    let linked = () =>
+      watched.meta.update(made, (entry) => ({
+        ...entry,
+        path: made,
+        link: `${other}/new`,
+        dir: a,
+      }));
+    if (where) {
+      await fs.mkdir(top);
+      const { handlers, stepped } = steppedTmpfs(watched, top);
+      linked = () => handlers.symlink(`${other}/new`, '/work/a/new');
+      const names = ['checkedMkdir', 'checkedCreate', 'symlinks', 'links', 'chmod', 'owners'];
+      const capabilities = { ...Object.fromEntries(names.map((name) => [name, true])), attrTtl: 0 };
+      const spec = { type: 'stepped', source: 'none', target: top };
+      await kernel.mount(inProcessMount(spec, { handlers: stepped, capabilities }));
+    }
+    for (const path of [work, other]) await fs.mkdir(path);
+    await fs.writeFile(`${other}/f`, 'secret\n');
+    await fs.writeFile(`${work}/s`, 'mine');
+    const left = async () => [await text(`${other}/f`), ...(await fs.readdir(other)).sort()];
+    const before = await left();
+    const { client } = await connect({ user: 'root', folders: [work, ...PROGRAMS] });
+    let said = '';
+    const holder = await openTerminal(['python3', '-c', HOLDER, `${other}/f`], {
+      cwd: '/',
+      onData: (bytes) => (said += new TextDecoder().decode(bytes)),
+    });
+    const hold = async (path) => {
+      said = '';
+      holder.write(`${path}\n`);
+      for (let i = 0; i < 4000 && !said.includes('held'); i++) await delay(2);
+    };
+    await hold(`${work}/s`);
+    const away = async () => {
+      await fs.rename(a, aside);
+      await fs.symlink(other, a);
+    };
+    const back = async () => {
+      await fs.rm(a);
+      await fs.rename(aside, a);
+    };
+    const changes = {
+      remove: () => client.fs.rm(file),
+      write: () => client.fs.writeFile(file, 'mine'),
+      create: () => client.fs.writeFile(made, 'mine'),
+      mkdir: () => client.fs.mkdir(made),
+      symlink: () => client.fs.symlink('t', made),
+      'rename from': () => client.fs.rename(file, got),
+      'rename over': () => client.fs.rename(`${work}/s`, file),
+      copy: () => client.run(['copytest', 'copy', file, got, '644', '0'], { cwd: '/' }),
+    };
+    const swaps = { away: [away], 'away and back': [away, back], linked: [linked] };
+    const reached = [];
+    const attempt = async (name, how, step) => {
+      for (const path of [a, aside, got]) await code(fs.rm(path));
+      await fs.mkdir(a);
+      for (const path of [file, `${work}/s`, got]) await fs.writeFile(path, 'mine');
+      if (name === 'remove' || name === 'rename over') await hold(file);
+      let swapping = Promise.resolve();
+      let seen = name === 'copy' ? Number.NEGATIVE_INFINITY : 0;
+      watched.onRead = async (paths) => {
+        if (seen < 0 && paths.includes(file)) seen = 0;
+        const swap = swaps[how][++seen - step];
+        if (!swap) return;
+        const { onRead } = watched;
+        watched.onRead = undefined;
+        swapping = swapping.then(swap).catch(() => {});
+        await Promise.race([swapping, delay(50)]);
+        watched.onRead = onRead;
+      };
+      await code(changes[name]());
+      watched.onRead = undefined;
+      await swapping;
+      const kept = isDeepStrictEqual(await left(), before);
+      if (!kept || (await text(got))?.includes('secret')) {
+        reached.push(`${name}, ${how} at step ${step}`);
+        await code(fs.rm(`${other}/new`));
+        await fs.writeFile(`${other}/f`, 'secret\n');
+      }
+      return seen >= step;
+    };
+    for (const name of Object.keys(changes))
+      for (const how of Object.keys(swaps))
+        for (let step = 1; await attempt(name, how, step); ) step++;
+    holder.close();
+    assert.deepEqual(reached, []);
+  });
+}
 
 const MOVED = `
 import os, time

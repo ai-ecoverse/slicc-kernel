@@ -2908,6 +2908,7 @@ export class OpfsFs implements KernelFs {
       if (!missing(err)) throw err;
     }
     const [entry, above] = await this.meta.get(create ? [path, parentOf(path)] : [path]);
+    if (entry?.link !== undefined && this.rejectLinks) throw fsError('ELOOP', path);
     const wanted = entry?.link === undefined ? path : resolvePath(parentOf(path), entry.link);
     const parent = await this.exactly(() => this.locate(parentOf(wanted), true));
     const target = resolvePath(parent.path, baseOf(wanted));

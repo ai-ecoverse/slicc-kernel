@@ -1714,7 +1714,8 @@ class MountFs implements KernelFs {
   }
 
   async copyFile(from: string, to: string, options: CopyOptions, redirects = 0): Promise<void> {
-    const source = await realTarget(this, normalizePath(from));
+    const named = normalizePath(from);
+    const source = this.rejectLinks ? named : await realTarget(this, named);
     const a = this.at(source);
     const b = this.at(to);
     const copy = this.base.copyFile?.bind(this.base);
