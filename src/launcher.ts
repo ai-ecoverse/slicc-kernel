@@ -2739,6 +2739,12 @@ export class Launcher {
     return view;
   }
 
+  placed(folders: Folders, path: string, follow: boolean): Promise<string> {
+    return this.seen(folders)
+      .place(path, follow)
+      .catch(() => path);
+  }
+
   private async planShown(
     { file, cwd }: { file: string; cwd: string },
     { planned }: Plan,

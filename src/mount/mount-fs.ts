@@ -2453,4 +2453,8 @@ class MountFs implements KernelFs {
     const noLinkBase = (this.base.noLinks as () => KernelFs).call(this.base);
     return view(this, { rejectLinks: true, base: noLinkBase }) as unknown as KernelFs;
   }
+
+  refusesLinks(path: string): boolean {
+    return !this.at(path) && this.base.refusesLinks?.(path) === true;
+  }
 }

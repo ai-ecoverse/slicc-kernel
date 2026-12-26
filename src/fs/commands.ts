@@ -111,6 +111,7 @@ function permissionLookups(fs: KernelFs) {
     ...(fs.linkEntryStat && { linkEntryStat: fs.linkEntryStat.bind(fs) }),
     ...(fs.refreshParentMiss && { refreshParentMiss: fs.refreshParentMiss.bind(fs) }),
     ...(fs.ancestry && { ancestry: fs.ancestry.bind(fs) }),
+    ...(fs.refusesLinks && { refusesLinks: fs.refusesLinks.bind(fs) }),
   };
 }
 

@@ -1471,6 +1471,10 @@ export class OpfsFs implements KernelFs {
     return view(this, { rejectLinks: true }) as unknown as KernelFs;
   }
 
+  refusesLinks(): boolean {
+    return this.rejectLinks;
+  }
+
   private readonly forPrograms: boolean = false;
 
   programs(): KernelFs {

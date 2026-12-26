@@ -790,6 +790,84 @@ function watchedMeta() {
   return watched;
 }
 
+const NAMER = `
+import os, sys
+for i in range(10):
+    at = sys.argv[1] + '/'
+    os.mkdir(at + 'd'); os.rename(at + 'd', at + 'e'); os.rmdir(at + 'e')
+    os.symlink('t', at + 'l'); os.unlink(at + 'l')
+`;
+
+const JS_NAMER = `
+export default async ({ argv, sync: { fs } }) => {
+  for (let i = 0; i < 10; i++) {
+    const at = argv[1] + '/';
+    fs.writeFile(at + 'd', ''); fs.rename(at + 'd', at + 'e'); fs.unlink(at + 'e');
+    fs.symlink('t', at + 'l'); fs.unlink(at + 'l');
+  }
+};
+`;
+
+for (const [name, options] of ROUTES) {
+  test(`in a deep folder a change costs a connection with a list no more lookups than one without${name}`, {
+    skip: options.blocking === 'async' && typeof WebAssembly.Suspending !== 'function',
+  }, async (t) => {
+    const watched = watchedMeta();
+    const { kernel, root, connect } = await boot(t, {
+      packages: ['wasix-python'],
+      meta: watched.meta,
+      ...options,
+    });
+    const deep = `/srv/work${'/deep'.repeat(20)}`;
+    await root(`mkdir -p ${deep} && chown -R cone /srv/work/deep`);
+    await kernel.writeFile('/srv/work/in/namer.py', NAMER);
+    const changes = {
+      client: async ({ fs }, at) => {
+        for (let i = 0; i < 10; i++) {
+          await fs.writeFile(`${at}/f`, 'new');
+          await fs.writeFile(`${at}/f`, 'again');
+          await fs.rename(`${at}/f`, `${at}/g`);
+          await fs.symlink('g', `${at}/l`);
+          await fs.rm(`${at}/l`);
+          await fs.rm(`${at}/g`);
+        }
+      },
+      python: (client, at) => client.run(['python3', '/srv/work/in/namer.py', at], { cwd: '/' }),
+      coreutils: (client, at) =>
+        client.run(['bash', '-c', `for i in {1..5}; do ln -s t ${at}/l; rm ${at}/l; done`], {
+          cwd: '/',
+        }),
+    };
+    if (options.blocking !== 'async') {
+      await program(kernel, 'namer', JS_NAMER);
+      changes.js = (client, at) => client.run(['namer', at], { cwd: '/' });
+    }
+    const cost = async (client, change, at) => {
+      let reads = 0;
+      watched.onRead = () => void reads++;
+      const ran = await change(client, at);
+      watched.onRead = undefined;
+      assert.equal(ran?.status ?? 0, 0, ran?.stderr);
+      return reads;
+    };
+    const { client: limited } = await connect({ folders: [...FOLDERS, '/etc'] });
+    const { client: normal } = await connect({ folders: undefined });
+    const more = {};
+    for (const [who, change] of Object.entries(changes)) {
+      const [without, within] = [[], []];
+      for (const [client, grown] of [
+        [normal, without],
+        [limited, within],
+      ])
+        for (const at of ['/srv/work', '/srv/work', deep])
+          grown.push(await cost(client, change, at));
+      more[who] = within[2] - within[1] - (without[2] - without[1]);
+    }
+    const costly = Object.entries(more).filter(([, lookups]) => lookups >= 40);
+    assert.deepEqual(costly, [], 'lookups that 20 more folders add only with a list');
+  });
+}
+
 const HOLDER = `
 import sys
 always = open(sys.argv[1], 'r+')
