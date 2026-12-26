@@ -1,12 +1,21 @@
 import type { Rights } from './kept-rights.ts';
 import type { MetaEntry, MetaUpdate } from './meta.ts';
+import { ROOT_OWNER } from './owners.ts';
+
+type Arriving = NonNullable<MetaEntry['arriving']>;
+type Perm = Pick<Rights, 'uid' | 'gid'> & { mode: number };
 
 const OPEN = 0o755;
+const SPECIAL = 0o7000;
 const OWNER_ONLY = 0o700;
 
 export interface Handed {
   path: string;
   rights: Rights;
+}
+
+export interface Given extends Handed {
+  arriving?: Arriving | undefined;
 }
 
 export function rightsOf(entry: Rights | undefined): Rights {
@@ -24,7 +33,7 @@ export const hasRights = (entry: Rights | undefined) => Object.keys(rightsOf(ent
 export const sameRights = (a: Rights | undefined, b: Rights) =>
   JSON.stringify(rightsOf(a)) === JSON.stringify(rightsOf(b));
 
-function withRights(
+export function withRights(
   path: string,
   entry: MetaEntry | undefined,
   rights: Rights,
@@ -37,9 +46,47 @@ function withRights(
     heir: _heir,
     vacated: _vacated,
     copyCommit: _copy,
+    arriving: _arriving,
     ...rest
   } = entry ?? {};
   return { ...rest, path, ...rights, ...(vacated && { vacated }) };
+}
+
+export function narrowed(want: Perm, now: Perm): Perm {
+  const uid = want.uid === now.uid;
+  const gid = want.gid === now.gid;
+  const [owner, group, other] = [6, 3, 0].map((at) => (now.mode >> at) & 7) as [
+    number,
+    number,
+    number,
+  ];
+  const either = group & other;
+  const joined = uid ? 7 : owner;
+  const seen =
+    ((uid ? owner : either) << 6) |
+    (((gid ? group : either) & joined) << 3) |
+    ((gid ? other : either) & joined);
+  return { ...want, mode: want.mode & (seen | (uid && gid ? now.mode & SPECIAL : 0)) };
+}
+
+export function arrived(entry: MetaEntry | undefined): MetaEntry | undefined {
+  if (!entry?.arriving) return entry;
+  const { arriving: _, vacated: _vacated, link: _link, dir: _dir, ...rest } = entry;
+  return rest;
+}
+
+export function arrive(
+  { path, rights, arriving }: Given,
+  seen: (before: MetaEntry | undefined) => void
+): MetaUpdate {
+  return {
+    path,
+    change: (entry) => {
+      seen(entry);
+      const vacated = entry ? entry.vacated === true : arriving !== undefined;
+      return { ...withRights(path, entry, rights, vacated), ...(arriving && { arriving }) };
+    },
+  };
 }
 
 export function handedRights(
@@ -57,11 +104,10 @@ export function handedRights(
   return hasRights(top) || hasRights(over) ? [{ path: to, rights: top }, ...below] : below;
 }
 
-export function topAlone(to: string, handed: readonly Handed[]): Handed[] {
-  const top = handed.find(({ path }) => path === to);
+function covered(top: Handed | undefined, handed: readonly Handed[]): boolean {
   const { rights = {} } = top ?? {};
   const [uid, gid] = rights.heir ?? [rights.uid, rights.gid];
-  const covered = handed.every(
+  return handed.every(
     (each) =>
       each === top ||
       (each.rights.heir === undefined &&
@@ -69,8 +115,21 @@ export function topAlone(to: string, handed: readonly Handed[]): Handed[] {
         (each.rights.gid ?? gid) === gid &&
         ((each.rights.mode ?? OPEN) & OPEN) === OPEN)
   );
-  if (covered) return top ? [top] : [];
+}
+
+export function topAlone(to: string, handed: readonly Handed[]): Handed[] {
+  const top = handed.find(({ path }) => path === to);
+  if (covered(top, handed)) return top ? [top] : [];
+  const { rights = {} } = top ?? {};
   return [{ path: to, rights: { ...rights, mode: (rights.mode ?? OPEN) & OWNER_ONLY } }];
+}
+
+export function leftRights(to: string, handed: readonly Handed[]): Rights {
+  const top = handed.find(({ path }) => path === to);
+  const owners = handed.flatMap(({ rights: { uid, heir } }) => [uid ?? [], heir?.[0] ?? []].flat());
+  if (covered(top, handed) || new Set(owners).size < 2)
+    return topAlone(to, handed)[0]?.rights ?? {};
+  return { ...ROOT_OWNER, mode: OWNER_ONLY };
 }
 
 export function handOver(
@@ -93,6 +152,22 @@ export function takeBack({ path, rights }: Handed, before: MetaEntry | undefined
     change: (entry) => {
       if (!entry || !sameRights(entry, rights)) return entry;
       const row = withRights(path, entry, rightsOf(before), before?.vacated === true);
+      return Object.keys(row).length > 1 ? row : undefined;
+    },
+  };
+}
+
+export const stillGiven = (entry: MetaEntry | undefined, { rights, arriving }: Given) =>
+  sameRights(entry, rights) && JSON.stringify(entry?.arriving) === JSON.stringify(arriving);
+
+export function retract(given: Given, before: MetaEntry | undefined): MetaUpdate {
+  const { path } = given;
+  return {
+    path,
+    change: (entry) => {
+      if (!stillGiven(entry, given)) return entry;
+      const vacated = before?.vacated === true && entry?.vacated === true;
+      const row = withRights(path, entry, rightsOf(before), vacated);
       return Object.keys(row).length > 1 ? row : undefined;
     },
   };

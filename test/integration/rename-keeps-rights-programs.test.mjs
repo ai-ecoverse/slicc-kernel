@@ -76,11 +76,60 @@ function foldersStay(t, root) {
 
 class FullMeta extends MemoryMeta {
   full = false;
+  late = false;
+
+  async update(path, change) {
+    if (this.late && path.startsWith('/.slicc-renames/') && (await this.get([path]))[0])
+      throw new DOMException('no room for metadata', 'QuotaExceededError');
+    return super.update(path, change);
+  }
 
   async move(...args) {
     if (this.full) throw new DOMException('no room for metadata', 'QuotaExceededError');
     return super.move(...args);
   }
+}
+
+async function prepared(t, options) {
+  const root = memoryRoot();
+  const meta = new FullMeta();
+  let kernel;
+  const start = async () => {
+    await kernel?.terminate();
+    kernel = await createNodeKernel({ root, meta, users: 'enforce', ...options });
+    t.after(() => kernel.terminate());
+    return kernel;
+  };
+  await start();
+  for (const name of ['wasm-bash', 'wasm-coreutils', 'wasix-python']) await install(kernel, name);
+  await command(kernel, 'jsmv', 'js', 'main.mjs', JS);
+  const wabt = await wabtInit();
+  const wasm = wabt.parseWat('move.wat', WASI).toBinary({}).buffer;
+  await command(kernel, 'wasimv', 'wasi', 'move.wasm', new Uint8Array(wasm));
+  for (const name of ['alice', 'bob']) await kernel.users.add({ name });
+  const ok = { status: 0, stdout: '', stderr: '' };
+  assert.deepEqual(await kernel.run(['mkdir', '-m', '777', '/srv'], { cwd: '/' }), ok);
+
+  const as = (user, script, cwd = '/srv', on = kernel) =>
+    on.run(['bash', '-c', script], { user, cwd });
+  const run = (argv) => (cwd) => kernel.run(argv, { user: 'alice', cwd });
+  const python = (name, ...more) =>
+    run(['python3', '-c', PYTHON, `${name}-old`, `${name}-new`, ...more]);
+  const js = (how) => (cwd) => run(['jsmv', how, `${cwd}/${how}-old`, `${cwd}/${how}-new`])(cwd);
+  const programs = {
+    mv: run(['mv', 'mv-old', 'mv-new']),
+    wasi: run(['wasimv']),
+    wasix: python('wasix'),
+    pthread: python('pthread', 'thread'),
+    ...(options.blocking !== 'async' && { async: js('async'), sync: js('sync') }),
+  };
+  return { root, meta, start, as, programs, names: Object.keys(programs), ok };
+}
+
+async function fails(name, { status, stdout, stderr }) {
+  if (name === 'mv') assert.match(stderr, /No space left on device/);
+  else if (name === 'wasi') assert.equal(status, WASI_ENOSPC, stderr);
+  else assert.equal(stdout, 'ENOSPC', `${name}: ${stderr}`);
 }
 
 for (const [host, options] of HOSTS)
@@ -181,6 +230,87 @@ for (const [host, options] of HOSTS)
   });
 
 for (const [host, options] of HOSTS)
+  test(`the old name of a folder that ${host} rename without room for the end of the move is closed, and a later start removes it`, {
+    timeout: 300_000,
+    skip: options.blocking === 'async' && !JSPI,
+  }, async (t) => {
+    const { root, meta, start, as, programs, names, ok } = await prepared(t, options);
+    foldersStay(t, root);
+    const made = await as(
+      'alice',
+      `for n in ${names.join(' ')}; do
+        mkdir -m 755 $n-old && echo open > $n-old/open && echo secret > $n-old/key && chmod 600 $n-old/key || exit 1
+      done`
+    );
+    assert.deepEqual(made, ok);
+
+    meta.late = true;
+    for (const name of names) await fails(name, await programs[name]('/srv'));
+    const seen = await as(
+      'alice',
+      `for n in ${names.join(' ')}; do stat -c '%n %U %a' $n-old $n-new; cat $n-old/key $n-new/key; done`
+    );
+    const expected = names.map((n) => `${n}-old alice 700\n${n}-new alice 755\nsecret\nsecret\n`);
+    assert.deepEqual(seen, { ...ok, stdout: expected.join('') });
+    for (const name of names) {
+      const bob = await as(
+        'bob',
+        `cat ${name}-old/key ${name}-old/open ${name}-new/key; ls ${name}-old`
+      );
+      assert.equal(bob.stdout, '', name);
+      assert.equal(bob.stderr.match(/Permission denied/g)?.length, 4, bob.stderr);
+    }
+
+    meta.late = false;
+    const later = await start();
+    const left = await as('alice', "shopt -s globstar; stat -c '%n %U %a' **", '/srv', later);
+    const all = names.flatMap((n) => [
+      `${n}-new alice 755`,
+      `${n}-new/key alice 600`,
+      `${n}-new/open alice 644`,
+    ]);
+    assert.deepEqual(left.stdout.trim().split('\n').sort(), all.sort());
+  });
+
+for (const [host, options] of HOSTS)
+  test(`a file that ${host} rename without room for its metadata stays its owner's: at its old name, or, where it has replaced a file, at the new one, which a later start finishes`, {
+    timeout: 300_000,
+    skip: options.blocking === 'async' && !JSPI,
+  }, async (t) => {
+    const { meta, start, as, programs, names, ok } = await prepared(t, options);
+    const each = names.join(' ');
+    const made = await as(
+      'alice',
+      `mkdir -m 777 free taken && for d in free taken; do for n in ${each}; do
+        echo secret > $d/$n-old && chmod 600 $d/$n-old || exit 1
+      done; done; ls -i */*-old | sort`
+    );
+    assert.equal(made.stderr, '');
+    assert.deepEqual(await as('bob', `for n in ${each}; do echo old > taken/$n-new; done`), ok);
+
+    meta.full = true;
+    for (const dir of ['free', 'taken'])
+      for (const name of names) await fails(name, await programs[name](`/srv/${dir}`));
+    const there = await as('alice', 'ls free taken');
+    const lines = (end) => names.map((n) => `${n}-${end}\n`).sort();
+    const places = `free:\n${lines('old').join('')}\ntaken:\n${lines('new').join('')}`;
+    assert.deepEqual(there, { ...ok, stdout: places });
+    const look = `stat -c '%U %a' */* | sort | uniq -c; cat */* | sort | uniq -c`;
+    const count = String(2 * names.length).padStart(7);
+    const expected = { ...ok, stdout: `${count} alice 600\n${count} secret\n` };
+    assert.deepEqual(await as('alice', look), expected);
+    const bob = await as('bob', 'cat */*');
+    assert.equal(bob.stdout, '');
+    assert.equal(bob.stderr.match(/Permission denied/g)?.length, 2 * names.length, bob.stderr);
+
+    meta.full = false;
+    const later = await start();
+    assert.deepEqual(await as('alice', look, '/srv', later), expected);
+    const listed = await as('alice', 'ls -i */* | sort', '/srv', later);
+    assert.equal(listed.stdout, made.stdout.replaceAll(/(taken.*)-old/g, '$1-new'));
+  });
+
+for (const [host, options] of HOSTS)
   test(`mv of a folder with more owned files than there are free metadata rows still succeeds: ${host}`, {
     timeout: 300_000,
     skip: options.blocking === 'async' && !JSPI,
@@ -210,4 +340,29 @@ for (const [host, options] of HOSTS)
       stdout: '     60 alice 600\n      1 alice 755\n60\nnew\n',
       stderr: '',
     });
+  });
+
+for (const users of ['off', 'enforce'])
+  test(`an open file is neither removed nor replaced when its metadata has no room, and both names stay as they were: users: ${users}`, async (t) => {
+    const meta = new FullMeta();
+    const kernel = await createNodeKernel({ root: memoryRoot(), meta, users });
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    const run = (script) => kernel.run(['bash', '-c', script], { cwd: '/srv' });
+    await kernel.run(['mkdir', '/srv'], { cwd: '/' });
+    const files = 'stat -c "%n %a %i" *; cat *';
+    const { stdout: before } = await run(
+      `echo removed > a; echo replaced > b; echo new > c; chmod 600 *; ${files}`
+    );
+    meta.full = true;
+    const tried = await run('exec 3<a 4<b; rm a; echo $?; mv c b; echo $?; cat <&3; cat <&4');
+    assert.deepEqual(tried, {
+      status: 0,
+      stdout: '1\n1\nremoved\nreplaced\n',
+      stderr: "rm: cannot remove 'a': Resource busy\nmv: cannot move 'c' to 'b': Resource busy\n",
+    });
+    assert.deepEqual(await run(files), { status: 0, stdout: before, stderr: '' });
+    meta.full = false;
+    const later = await run('exec 3<a; rm a; mv c b; cat <&3; stat -c "%n %a" *; cat *');
+    assert.deepEqual(later, { status: 0, stdout: 'removed\nb 600\nnew\n', stderr: '' });
   });

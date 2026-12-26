@@ -1,18 +1,22 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import 'fake-indexeddb/auto';
-import { IDBFactory } from 'fake-indexeddb';
-import { sqliteMeta } from '../../src/cloudflare/sqlite-meta.ts';
-import { MemoryMeta, openMeta } from '../../src/fs/meta.ts';
+import { MemoryMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
-import { sqlStorage } from './cf/sqlite-root-adapter.mjs';
 import { smallDisk } from './full-disk.mjs';
+import {
+  ALICE,
+  BOB,
+  guarded,
+  leave,
+  movable,
+  ownLocks,
+  ROOT,
+  refused,
+  rights,
+  STORES,
+} from './rename-keeps-rights.mjs';
 
-const ALICE = { uid: 1000, gid: 1000 };
-const BOB = { uid: 1001, gid: 1001 };
-const ROOT = { uid: 0, gid: 0 };
-const WRITES = new Set(['update', 'updateDurably', 'updateMany', 'move', 'moveIfVacant', 'remove']);
 const TREE = {
   '': '1000:1000 700',
   '/given': '1000:1000 755',
@@ -24,19 +28,7 @@ const TREE = {
   '/private/key': '1000:1000 600',
 };
 
-const STORES = {
-  memory: () => new MemoryMeta(),
-  IndexedDB: async (t) => {
-    const db = await openMeta(crypto.randomUUID(), new IDBFactory());
-    t.after(() => db.close());
-    return db;
-  },
-  SQLite: (t) => {
-    const sql = sqlStorage();
-    t.after(() => sql.close());
-    return sqliteMeta(sql);
-  },
-};
+const LEFT = '0:0 700';
 
 const ROUTES = [
   ['a root of its own, by copying', { channel: false, moves: 'none', room: [3, 2] }],
@@ -53,38 +45,6 @@ const TARGETS = [
   ["bob's empty folder", true],
 ];
 const journaled = ({ moves }, existing) => moves !== 'all' || existing;
-
-const refused = () => Object.assign(new Error('no room for metadata'), { code: 'ENOSPC' });
-
-function guarded(meta, before) {
-  return new Proxy(meta, {
-    get(target, name) {
-      const value = target[name];
-      if (typeof value !== 'function') return value;
-      if (!WRITES.has(name)) return value.bind(target);
-      return async (...args) => {
-        await before(name, args);
-        return value.apply(target, args);
-      };
-    },
-  });
-}
-
-const native = new Map();
-
-function movable(handle, moves) {
-  const proto = Object.getPrototypeOf(handle);
-  if (!native.has(proto)) native.set(proto, proto.move);
-  proto.move = moves ? native.get(proto) : undefined;
-}
-
-function ownLocks() {
-  const id = crypto.randomUUID();
-  return {
-    request: (name, ...rest) => navigator.locks.request(`${id}:${name}`, ...rest),
-    query: async () => ({ held: [], pending: [] }),
-  };
-}
 
 async function prepared(t, { channel, moves }, existing, options = {}) {
   const { root = memoryRoot(), meta = new MemoryMeta() } = options;
@@ -122,29 +82,22 @@ async function prepared(t, { channel, moves }, existing, options = {}) {
   return { root, meta, start, fs };
 }
 
-async function rights(fs, path) {
-  const st = await fs.lstat(path).catch((err) => {
-    assert.equal(err.code, 'ENOENT', err.stack);
-  });
-  return st && `${st.uid}:${st.gid} ${(st.mode & 0o7777).toString(8)}`;
-}
-
-const leave = async (meta, room) => {
-  meta.limit = (await meta.all()).length + room;
-};
-
 async function closed(fs) {
-  const names = (await fs.readdir('/srv')).filter((name) => name !== 'old');
   let found = 0;
-  for (const name of names) {
+  for (const name of await fs.readdir('/srv')) {
     if ((await fs.readdir(`/srv/${name}`)).length === 0) continue;
-    assert.equal(await rights(fs, `/srv/${name}`), TREE[''], name);
-    found++;
+    const now = await rights(fs, `/srv/${name}`);
+    if (name === 'old') assert.ok([TREE[''], LEFT].includes(now), now);
+    else {
+      assert.equal(now, TREE[''], name);
+      found++;
+    }
   }
   return found;
 }
 
 async function placed(fs) {
+  await closed(fs);
   const names = await fs.readdir('/srv');
   const found = [];
   for (const name of names) {
@@ -165,6 +118,8 @@ async function whole(fs, at) {
     assert.equal(await fs.readFile(`${at}/${file}`), file);
   assert.equal(await fs.readlink(`${at}/link`), 'open/shared');
 }
+
+const refuse = () => Promise.reject(refused());
 
 const journal = async (meta) =>
   (await meta.under('/.slicc-renames')).map(({ path, rename }) => ({ path, rename }));
@@ -196,7 +151,9 @@ async function settled(fs, meta, existing, ino) {
   const rows = await meta.all();
   assert.deepEqual(
     rows.filter(({ path, vacated, uid, mode }) =>
-      /\/\.new\./.test(path) ? !vacated || uid !== undefined || mode : /slicc-/.test(path)
+      /\/\.new\./.test(path) || vacated
+        ? !vacated || uid !== undefined || mode !== undefined
+        : /slicc-/.test(path)
     ),
     []
   );
@@ -265,6 +222,60 @@ async function watched(root, fs, moves) {
   return seen;
 }
 
+const fullAfterMove = (meta) => {
+  let moved = false;
+  return guarded(meta, (name) => {
+    if (moved) throw refused();
+    moved = name === 'move';
+  });
+};
+
+for (const [where, route] of ROUTES.filter(([, { moves }]) => moves !== 'all'))
+  for (const [target, existing] of TARGETS)
+    for (const [store, open] of Object.entries(STORES))
+      test(`the old name of a folder with files of others that is renamed to ${target} is closed to everybody when the store refuses everything once the metadata has moved, and a later start removes it: ${where}, ${store}`, async (t) => {
+        const { meta, start } = await prepared(t, route, existing, { meta: await open(t) });
+        const fs = start(fullAfterMove(meta));
+        const { ino } = await fs.stat('/srv/old');
+        await assert.rejects(fs.rename('/srv/old', '/srv/new'), { code: 'ENOSPC' });
+        const seen = route.channel ? [fs, start(guarded(meta, refuse))] : [fs];
+        for (const each of seen) {
+          await each.exists('/srv');
+          assert.equal(await rights(each, '/srv/old'), LEFT);
+          assert.equal(await each.exists('/srv/old/open/theirs'), route.moves === 'none');
+        }
+
+        const full = start(guarded(meta, refuse));
+        await full.reconcile();
+        await closed(full);
+
+        const later = start(meta);
+        await due(meta);
+        await later.reconcile();
+        assert.equal(await settled(later, meta, existing, ino), 'new');
+        await later.mkdir('/srv/old', { owner: { ...BOB, mode: 0o755 } });
+        assert.equal(await rights(later, '/srv/old'), '1001:1001 755');
+      });
+
+for (const [below, hide, mode] of [
+  ['a private file of its owner', true, 0o700],
+  ['only files that everybody may read', false, 0o755],
+])
+  test(`the old name of a public folder with ${below} is ${mode.toString(8)} when the store refuses everything once the metadata has moved`, async (t) => {
+    const { meta, start, fs: first } = await prepared(t, ROUTES[2][1], false);
+    await first.mkdir('/srv/public', { owner: { ...ALICE, mode: 0o755 } });
+    await first.writeFile('/srv/public/f', 'x', { ...ALICE, mode: hide ? 0o600 : 0o644 });
+    const fs = start(fullAfterMove(meta));
+    await assert.rejects(fs.rename('/srv/public', '/srv/moved'), { code: 'ENOSPC' });
+    assert.equal(await fs.readFile('/srv/public/f'), 'x');
+    assert.equal(await rights(fs, '/srv/public'), `1000:1000 ${mode.toString(8)}`);
+    assert.equal(await rights(fs, '/srv/moved/f'), `1000:1000 ${hide ? 600 : 644}`);
+    const later = start();
+    await later.reconcile();
+    assert.deepEqual(await later.readdir('/srv'), ['moved', 'old']);
+    assert.equal(await rights(later, '/srv/moved'), '1000:1000 755');
+  });
+
 for (const [where, route] of ROUTES)
   for (const [target, existing] of TARGETS)
     test(`a folder renamed to ${target} has its owner and mode before the first file is there: ${where}`, async (t) => {
@@ -313,7 +324,7 @@ for (const [where, route] of ROUTES)
       await assert.rejects(fs.rename('/srv/old', '/srv/new'), { code: 'ENOSPC' });
       assert.equal(await closed(fs), 1);
       for (let i = 0; i < 2; i++) {
-        const full = start(guarded(meta, () => Promise.reject(refused())));
+        const full = start(guarded(meta, refuse));
         await full.reconcile();
         assert.equal(await closed(full), 1);
       }
@@ -344,7 +355,7 @@ for (const [where, route] of ROUTES.filter(([, { channel }]) => channel))
       assert.ok(seen.length >= 1 && seen.every((count) => count > 0), seen.join());
       if (refuse) {
         assert.equal((await placed(fs)).length, Object.keys(TREE).length);
-        const full = start(guarded(meta, () => Promise.reject(refused())));
+        const full = start(guarded(meta, refuse));
         await full.reconcile();
         assert.equal((await placed(full)).length, Object.keys(TREE).length);
         meta.limit = Number.POSITIVE_INFINITY;
@@ -429,13 +440,9 @@ for (const [where, route] of ROUTES)
   for (const [target, existing] of TARGETS)
     for (const [how, cut, tight] of [
       ['a kernel that ends before', () => new Promise(() => {})],
-      ['a store that refuses everything from', () => Promise.reject(refused())],
+      ['a store that refuses everything from', refuse],
       ['with few free rows, a kernel that ends before', () => new Promise(() => {}), true],
-      [
-        'with few free rows, a store that refuses everything from',
-        () => Promise.reject(refused()),
-        true,
-      ],
+      ['with few free rows, a store that refuses everything from', refuse, true],
     ])
       test(`${how} any one metadata write of a rename to ${target} leaves no folder without its owner and mode, and the next start settles it: ${where}`, async (t) => {
         const ending = how.includes('a kernel');
@@ -459,12 +466,13 @@ for (const [where, route] of ROUTES)
           });
           await (ending ? Promise.race([reached.promise, renamed]) : renamed);
           hit = writes >= at;
+          if (route.channel && !tight) await shut(start(guarded(meta, refuse)));
           const records = await journal(meta);
           if (halfJournaled(records)) continue;
           const cleaning = records.some(({ rename }) => rename.sourceCleanup !== undefined);
           if (ending && cleaning) continue;
           if (!ending) await shut(fs);
-          const full = start(guarded(meta, () => Promise.reject(refused())));
+          const full = start(guarded(meta, refuse));
           await full.reconcile();
           await shut(full);
           meta.limit = Number.POSITIVE_INFINITY;
