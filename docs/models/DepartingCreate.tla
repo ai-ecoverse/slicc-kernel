@@ -41,7 +41,7 @@
    src/fs/opfs.ts OpfsFs.creationBlocked 67d602c9
    src/fs/opfs.ts OpfsFs.orphans 5b642d37
    src/fs/opfs.ts OpfsFs.finishRenames 15b6ed10
-   src/fs/opfs.ts OpfsFs.replayRecord cc79b787
+   src/fs/opfs.ts OpfsFs.replayRecord 0ec0f594
    src/fs/opfs.ts OpfsFs.resolvedForms 157eef3c
    src/fs/orphan-pass.ts OrphanPass.blocked b3d51375
    src/fs/orphan-pass.ts OrphanPass.dispatch a1cfb7bc

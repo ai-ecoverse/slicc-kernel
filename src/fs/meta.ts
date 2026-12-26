@@ -52,6 +52,7 @@ export interface MetaEntry {
     copiedEntries?: CleanupEntry[];
     emptyBackup?: string;
     cleanupOnly?: true;
+    replaced?: { uid?: number; gid?: number; mode?: number; heir?: [number, number] };
     lock?: string;
     root?: { ino: number; uid?: number; gid?: number; mode?: number };
   };

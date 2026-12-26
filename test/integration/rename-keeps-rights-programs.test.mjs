@@ -1,0 +1,181 @@
+import assert from 'node:assert/strict';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import wabtInit from 'wabt';
+import { createNodeKernel, memoryRoot } from '../../dist/node.js';
+import { MemoryMeta } from '../../src/fs/meta.ts';
+
+const JSPI = typeof WebAssembly.Suspending === 'function';
+
+const JS = `export default async function main(ctx) {
+  const [, how, from, to] = ctx.argv;
+  try {
+    if (how === 'sync') ctx.sync.fs.rename(from, to);
+    else await ctx.fs.rename(from, to);
+  } catch (err) { await ctx.write(1, err.code); }
+}`;
+
+const PYTHON = `
+import errno, os, sys, threading
+def move():
+    try: os.rename(sys.argv[1], sys.argv[2])
+    except OSError as err: print(errno.errorcode[err.errno], end='')
+if sys.argv[3:]:
+    t = threading.Thread(target=move); t.start(); t.join()
+else: move()
+`;
+
+const WASI = `(module
+  (import "wasi_snapshot_preview1" "path_rename"
+    (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "wasi-oldwasi-new")
+  (func (export "_start")
+    (call $exit (call $rename (i32.const 3) (i32.const 0) (i32.const 8)
+      (i32.const 3) (i32.const 8) (i32.const 8)))))`;
+const WASI_ENOSPC = 51;
+
+const HOSTS = [
+  ['programs in their Emscripten glue', {}],
+  ["Emscripten programs with emscripten: 'kernel'", { emscripten: 'kernel' }],
+  ['the async host', { blocking: 'async', emscripten: 'kernel' }],
+];
+
+async function install(kernel, name) {
+  const base = fileURLToPath(new URL(`../../node_modules/@ai-ecoverse/${name}/`, import.meta.url));
+  for (const entry of await readdir(base, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || /^libpython.*\.a$/.test(entry.name)) continue;
+    const file = join(entry.parentPath, entry.name);
+    await kernel.writeFile(
+      `/node_modules/@ai-ecoverse/${name}/${relative(base, file)}`,
+      await readFile(file)
+    );
+  }
+}
+
+async function command(kernel, name, abi, file, bytes) {
+  const commands = { [name]: { abi, [abi === 'js' ? 'module' : 'wasm']: file } };
+  await kernel.writeFile(
+    `/node_modules/${name}/package.json`,
+    JSON.stringify({ name, slicc: { commands } })
+  );
+  await kernel.writeFile(`/node_modules/${name}/${file}`, bytes);
+}
+
+function foldersStay(t, root) {
+  const proto = Object.getPrototypeOf(root);
+  const { move } = proto;
+  proto.move = undefined;
+  t.after(() => {
+    proto.move = move;
+  });
+}
+
+class FullMeta extends MemoryMeta {
+  full = false;
+
+  async move(...args) {
+    if (this.full) throw new DOMException('no room for metadata', 'QuotaExceededError');
+    return super.move(...args);
+  }
+}
+
+for (const [host, options] of HOSTS)
+  test(`a folder that ${host} rename without room for its metadata stays its owner's, and a later start finishes it`, {
+    timeout: 300_000,
+    skip: options.blocking === 'async' && !JSPI,
+  }, async (t) => {
+    const root = memoryRoot();
+    foldersStay(t, root);
+    const meta = new FullMeta();
+    const start = async () => {
+      const kernel = await createNodeKernel({ root, meta, users: 'enforce', ...options });
+      t.after(() => kernel.terminate());
+      return kernel;
+    };
+    const kernel = await start();
+    for (const name of ['wasm-bash', 'wasm-coreutils', 'wasix-python']) await install(kernel, name);
+    await command(kernel, 'jsmv', 'js', 'main.mjs', JS);
+    const wabt = await wabtInit();
+    const wasm = wabt.parseWat('move.wat', WASI).toBinary({}).buffer;
+    await command(kernel, 'wasimv', 'wasi', 'move.wasm', new Uint8Array(wasm));
+    for (const name of ['alice', 'bob']) await kernel.users.add({ name });
+
+    const as = (user, argv, on = kernel) => on.run(argv, { user, cwd: '/srv' });
+    const python = (name, ...more) => [
+      'python3',
+      '-c',
+      PYTHON,
+      `${name}-old`,
+      `${name}-new`,
+      ...more,
+    ];
+    const js = (how) => ['jsmv', how, `/srv/${how}-old`, `/srv/${how}-new`];
+    const programs = {
+      mv: ['mv', 'mv-old', 'mv-new'],
+      wasi: ['wasimv'],
+      wasix: python('wasix'),
+      pthread: python('pthread', 'thread'),
+      ...(options.blocking !== 'async' && { async: js('async'), sync: js('sync') }),
+    };
+    const names = Object.keys(programs);
+    const made = await kernel.run(['bash', '-c', 'mkdir -m 777 /srv'], { cwd: '/' });
+    assert.deepEqual(made, { status: 0, stdout: '', stderr: '' });
+    const folders = await as('alice', [
+      'bash',
+      '-c',
+      `for n in ${names.join(' ')}; do
+        mkdir -m 700 $n-old && mkdir -m 755 $n-old/open && mkdir -m 700 $n-old/open/private &&
+        echo secret > $n-old/key && echo secret > $n-old/open/private/key || exit 1
+      done`,
+    ]);
+    assert.deepEqual(folders, { status: 0, stdout: '', stderr: '' });
+
+    meta.full = true;
+    for (const [name, argv] of Object.entries(programs)) {
+      const r = await as('alice', argv);
+      if (name === 'mv') assert.match(r.stderr, /No space left on device/);
+      else if (name === 'wasi') assert.equal(r.status, WASI_ENOSPC, r.stderr);
+      else assert.equal(r.stdout, 'ENOSPC', `${name}: ${r.stderr}`);
+    }
+    const look = `for n in ${names.join(' ')}; do
+      stat -c '%n %U %a' $n-new $n-new/open $n-new/open/private; cat $n-new/key; done`;
+    const expected = names
+      .map(
+        (n) =>
+          `${n}-new alice 700\n${n}-new/open alice 755\n${n}-new/open/private alice 700\nsecret\n`
+      )
+      .join('');
+    assert.deepEqual(await as('alice', ['bash', '-c', look]), {
+      status: 0,
+      stdout: expected,
+      stderr: '',
+    });
+    for (const name of names) {
+      const bob = await as('bob', [
+        'bash',
+        '-c',
+        `cat ${name}-new/key ${name}-new/open/private/key; ls ${name}-new`,
+      ]);
+      assert.equal(bob.stdout, '', name);
+      assert.equal(bob.stderr.match(/Permission denied/g)?.length, 3, bob.stderr);
+    }
+
+    meta.full = false;
+    await kernel.terminate();
+    const later = await start();
+    assert.deepEqual(await as('alice', ['bash', '-c', look], later), {
+      status: 0,
+      stdout: expected,
+      stderr: '',
+    });
+    const all = names.flatMap((n) =>
+      ['', '/key', '/open', '/open/private', '/open/private/key'].map((at) => `${n}-new${at}`)
+    );
+    const listed = await as('alice', ['bash', '-c', 'shopt -s globstar; printf "%s\\n" **'], later);
+    assert.deepEqual(listed.stdout.trim().split('\n').sort(), all.sort());
+    assert.deepEqual(await meta.under('/.slicc-renames'), []);
+  });
