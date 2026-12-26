@@ -5096,9 +5096,9 @@ export class Launcher {
     }
     if (pid < 0) return this.jobs.killGroup(-pid, sig, (member) => may(this.imageOf(member)), info);
     const handle = this.processes.get(pid);
-    if (!handle) return false;
+    if (!handle && !this.zombies.has(pid)) return false;
     if (!may(this.imageOf(pid))) throw fsError('EPERM', `pid ${pid}`);
-    if (sig !== 0) handle.signal(sig, info);
+    if (sig !== 0) handle?.signal(sig, info);
     return true;
   }
 
@@ -5113,16 +5113,19 @@ export class Launcher {
     may: (pid: number) => boolean,
     info?: SigInfo
   ): boolean {
+    const allowed = (pid: number) => may(this.imageOf(pid));
     const candidates = [...this.processes].filter(([pid]) => pid !== 1 && other(pid));
-    const targets = candidates.filter(([pid]) => may(this.imageOf(pid)));
-    if (targets.length === 0 && candidates.length > 0) throw fsError('EPERM', 'kill -1');
+    const targets = candidates.filter(([pid]) => allowed(pid));
+    const ended = [...this.zombies].filter(other);
+    const found = targets.length > 0 || ended.some(allowed);
+    if (!found && candidates.length + ended.length > 0) throw fsError('EPERM', 'kill -1');
     const pids = new Set(targets.map(([pid]) => pid));
     const parents = new Map(this.jobs.list().map((m) => [m.pid, m.execParent]));
     for (const [pid, handle] of targets) {
       const parent = parents.get(pid);
       if (sig !== 0 && (parent === undefined || !pids.has(parent))) handle.signal(sig, info);
     }
-    return targets.length > 0;
+    return found;
   }
 
   private async driver(type: string, spec: MountSpec): Promise<OpenedDriver> {

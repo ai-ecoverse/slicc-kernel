@@ -518,7 +518,10 @@ export class WasixHost {
       },
 
       thread_signal: (tid: number, sig: number) => {
-        if (!(this.threads?.known(tid) ?? tid === MAIN_TID)) throw new WasiError('ESRCH');
+        const { threads } = this;
+        const found = sig === 0 ? threads?.alive(tid) : threads?.known(tid);
+        if (!(found ?? tid === MAIN_TID)) throw new WasiError('ESRCH');
+        if (sig === 0) return;
         const posix = posixSignal(sig);
         if (host.onRaise?.(posix)) return;
         host.o.kernel.call({ op: 'thread-kill', tid, sig: posix });

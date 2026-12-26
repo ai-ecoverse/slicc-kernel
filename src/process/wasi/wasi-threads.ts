@@ -7,7 +7,7 @@ import {
 import type { SabPostLike } from '../../realm/sync-sab-bridge.ts';
 import { anyBlocked, type BlockedMask } from '../../realm/sync-sab-wire.ts';
 import { SyscallError } from '../kernel-streams.ts';
-import { SHARED_IDS_BYTES } from './wasi-files.ts';
+import { LIVE_TIDS, SHARED_IDS_BYTES } from './wasi-files.ts';
 
 const LAST_TID = 0;
 const RUNNING = 1;
@@ -69,6 +69,7 @@ export class WasiThreads {
       return -1;
     }
     const tid = Atomics.add(this.ids, LAST_TID, 1) + 1;
+    this.swapLive(0, tid);
     const modules = this.modules?.();
     const blocked = this.blocked?.();
     this.port.postMessage({
@@ -86,12 +87,25 @@ export class WasiThreads {
   }
 
   exited(): void {
+    this.swapLive(this.tid, 0);
     Atomics.sub(this.ids, RUNNING, 1);
     this.port.postMessage({ type: WASM_THREAD_EXIT });
   }
 
   known(tid: number): boolean {
     return tid >= MAIN_TID && tid <= Atomics.load(this.ids, LAST_TID);
+  }
+
+  alive(tid: number): boolean {
+    if (tid === MAIN_TID) return true;
+    for (let i = 0; tid > 0 && i < WASM_MAX_THREADS; i++)
+      if (Atomics.load(this.ids, LIVE_TIDS + i) === tid) return true;
+    return false;
+  }
+
+  private swapLive(from: number, to: number): void {
+    for (let i = 0; ; i = (i + 1) % WASM_MAX_THREADS)
+      if (Atomics.compareExchange(this.ids, LIVE_TIDS + i, from, to) === from) return;
   }
 
   parallelism(): number {
