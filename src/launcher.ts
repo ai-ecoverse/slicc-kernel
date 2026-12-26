@@ -213,7 +213,14 @@ import { type TraceDraft, TraceHub } from './kernel/trace.ts';
 import { KernelTty } from './kernel/tty.ts';
 import { type CountedProgram, UserNproc } from './kernel/user-nproc.ts';
 import { sharedUsers, type UserProgram, UserPrograms } from './kernel/user-programs.ts';
-import { keepingOpen, type VfsFileFs, type VfsNode, VfsNodes, vfsFile } from './kernel/vfs-file.ts';
+import {
+  keepingOpen,
+  straightKeys,
+  type VfsFileFs,
+  type VfsNode,
+  VfsNodes,
+  vfsFile,
+} from './kernel/vfs-file.ts';
 import { defaultCeiling, WasmMemories } from './kernel/wasm-memories.ts';
 import { namedWithin, visibleTo, type WatchSource } from './kernel/watch-ops.ts';
 import { type ServedFilesystem, serveFilesystem } from './mount/driver.ts';
@@ -1578,8 +1585,9 @@ export class Launcher {
         ...holders.flatMap((set) => [...set].flatMap((holder) => [...holder.held()])),
       ].filter((p) => p.startsWith(`${dir}/`) && this.mounts.locate(p) === undefined)
     );
+    if (!options.fs.noLinks) throw new TypeError('the root file system needs a noLinks view');
     this.unlinked = new UnlinkedKeeper(
-      fs,
+      this.commandFs(this.rooted(this.noLinksOf(this.mounted))),
       { [Symbol.iterator]: () => holders.flatMap((set) => [...set]).values() },
       (path) => this.mountRoot(path),
       {
@@ -1596,14 +1604,13 @@ export class Launcher {
     if (this.writerTags.size > 0 && options.fs.protect && !options.fs.unguarded) {
       throw new TypeError('protect.writers needs a root file system with an unguarded view');
     }
-    if (!options.fs.noLinks) throw new TypeError('the root file system needs a noLinks view');
     this.unguardedRoot = programView(options.fs.unguarded?.() ?? options.fs);
     this.prefixes = protectedPrefixes(options.protect?.paths ?? []);
     this.protection = this.prefixes.length > 0 ? new ProtectedFs(this.prefixes) : undefined;
     this.programFs = this.guestChain(guestFs);
     this.processFs = this.shielded(this.programFs);
     const noLinks = this.commandFs(this.rooted(this.noLinksOf(guests)));
-    this.noLinksFs = this.shielded(this.guestChain(noLinks));
+    this.noLinksFs = this.shielded(this.guestChain(noLinks, straightKeys(this.nodes)));
     const integrity = options.protect?.integrity;
     integrityOptions(integrity);
     options.fs.protect?.(this.prefixes, Boolean(integrity));
@@ -2730,6 +2737,12 @@ export class Launcher {
     let view = this.views.get(folders);
     if (!view) this.views.set(folders, (view = confined(folders, this.noLinksFs)));
     return view;
+  }
+
+  placed(folders: Folders, path: string, follow: boolean): Promise<string> {
+    return this.seen(folders)
+      .place(path, follow)
+      .catch(() => path);
   }
 
   private async planShown(
@@ -6155,8 +6168,9 @@ export class Launcher {
     const nodes = this.openNodes(fs, this.nodes.entries);
     nodes.keepsOnDisk = true;
     this.openFiles.add(nodes);
+    const noLinks = this.commandFs(this.rooted(this.noLinksOf(mounted)));
     const unlinked = new UnlinkedKeeper(
-      fs,
+      noLinks,
       { [Symbol.iterator]: () => [this.held, this.openFiles].flatMap((set) => [...set]).values() },
       (path) => this.mountRoot(path),
       {
@@ -6169,10 +6183,9 @@ export class Launcher {
         ...(this.owners ? { dirOwner: { uid: 0, gid: 0, mode: 0o700 } } : {}),
       }
     );
-    const noLinks = this.commandFs(this.rooted(this.noLinksOf(mounted)));
     return {
       fs: this.processChain(fs, nodes, unlinked),
-      noLinks: this.processChain(noLinks, nodes, unlinked),
+      noLinks: this.processChain(noLinks, straightKeys(nodes), unlinked),
       nodes,
       unlinked,
       writer: true,
@@ -6245,8 +6258,8 @@ export class Launcher {
     return this.processView(fs, nodes, unlinked);
   }
 
-  private guestChain(fs: KernelFs): KernelFs {
-    return this.processChain(fs, this.nodes, this.unlinked);
+  private guestChain(fs: KernelFs, nodes = this.nodes): KernelFs {
+    return this.processChain(fs, nodes, this.unlinked);
   }
 
   private shielded(fs: KernelFs): KernelFs {

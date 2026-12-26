@@ -1714,7 +1714,8 @@ class MountFs implements KernelFs {
   }
 
   async copyFile(from: string, to: string, options: CopyOptions, redirects = 0): Promise<void> {
-    const source = await realTarget(this, normalizePath(from));
+    const named = normalizePath(from);
+    const source = this.rejectLinks ? named : await realTarget(this, named);
     const a = this.at(source);
     const b = this.at(to);
     const copy = this.base.copyFile?.bind(this.base);
@@ -2451,5 +2452,9 @@ class MountFs implements KernelFs {
   noLinks(): KernelFs {
     const noLinkBase = (this.base.noLinks as () => KernelFs).call(this.base);
     return view(this, { rejectLinks: true, base: noLinkBase }) as unknown as KernelFs;
+  }
+
+  refusesLinks(path: string): boolean {
+    return !this.at(path) && this.base.refusesLinks?.(path) === true;
   }
 }
