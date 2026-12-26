@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { after, test } from 'node:test';
 import wabtInit from 'wabt';
 import { createNodeKernel, memoryRoot } from '../../dist/node.js';
+import { MemoryMeta } from '../../src/fs/meta.ts';
 import {
   checkedOut,
   EMSCRIPTEN,
@@ -143,6 +144,39 @@ test('on tmpfs, a file written and closed keeps its times (#2962)', async () => 
       assert.deepEqual(r, still(written, r), name);
     }
 });
+
+async function behind(t, ms) {
+  const root = memoryRoot();
+  const files = Object.getPrototypeOf(await root.getFileHandle('any', { create: true }));
+  const { getFile } = files;
+  t.mock.method(files, 'getFile', async function () {
+    const at = await getFile.call(this);
+    return new File([at], at.name, { lastModified: at.lastModified - ms });
+  });
+  return root;
+}
+
+function savedLate(ms) {
+  const meta = new MemoryMeta();
+  meta.updateMany = async (changes) => {
+    await new Promise((done) => setTimeout(done, ms));
+    for (const { path, change } of changes) await meta.update(path, change);
+  };
+  return meta;
+}
+
+for (const [kind, command] of [
+  ['Emscripten', EMSCRIPTEN],
+  ['WASIX', WASIX],
+])
+  test(`${kind}: a file keeps its times where the clock of the file system is 3 ms behind and metadata is saved 80 ms late (#2962)`, async (t) => {
+    const kernel = await boot({ root: await behind(t, 3), meta: savedLate(80) });
+    t.after(() => kernel.terminate());
+    for (const { name, script, written } of rowsOf(command)) {
+      const r = shift(await kernel.run(['bash', '-c', script], { cwd: '/tmp' }));
+      assert.deepEqual(r, still(written, r), name);
+    }
+  });
 
 test('git checkout leaves the times of its files as its index has them (#2962)', async () => {
   const kernel = await booted(...hosts[0]);

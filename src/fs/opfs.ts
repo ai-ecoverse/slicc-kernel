@@ -360,6 +360,7 @@ interface DirectoryStamp {
   ms: number;
   order: number;
   ino?: number | undefined;
+  file?: true;
 }
 
 let lastOrder = 0;
@@ -403,6 +404,15 @@ function directoryTime(
   };
 }
 
+function createdTime(
+  path: string,
+  entry: MetaEntry | undefined,
+  stamp: DirectoryStamp
+): MetaEntry | undefined {
+  if (!stamp.file) return directoryTime(path, entry, stamp);
+  return { ...entry, path, ctimeMs: Math.max(entry?.ctimeMs ?? 0, stamp.ms) };
+}
+
 function statTimes(
   meta: MetaEntry | undefined,
   touched: DirectoryStamp | number | undefined,
@@ -411,6 +421,14 @@ function statTimes(
   const base = modified ?? 0;
   const saved = meta?.mtimeFor === base ? (meta.mtimeMs ?? base) : base;
   const pending = typeof touched === 'number' ? touched : touched?.ms;
+  if (typeof touched === 'object' && touched.file) {
+    const ctime = Math.max(touched.ms, meta?.ctimeMs ?? 0, base);
+    return {
+      mtime: new Date(saved),
+      atime: new Date(meta?.atimeMs ?? saved),
+      ctime: new Date(ctime),
+    };
+  }
   const order = typeof touched === 'object' ? touched.order : undefined;
   const mtime =
     order !== undefined && directoryOrder(meta, 'mtimeAt') >= order ? saved : (pending ?? saved);
@@ -2095,7 +2113,10 @@ export class OpfsFs implements KernelFs {
   }
 
   private timesOf(path: string): DirectoryStamp | number | undefined {
-    return this.dirTimes.get(path) ?? this.fileTimes.get(path);
+    const made = this.dirTimes.get(path);
+    const written = this.fileTimes.get(path);
+    if (!made) return written;
+    return made.file && written !== undefined && written >= made.ms ? written : made;
   }
 
   private explicitWins(entry: MetaEntry | undefined, ms: number): boolean {
@@ -2160,10 +2181,11 @@ export class OpfsFs implements KernelFs {
     this.saveDirectoryTimes();
   }
 
-  private touchCreated(stamp: DirectoryStamp, parent: string, path: string, ino?: number): void {
+  private touchCreated(stamp: DirectoryStamp, path: string, own: DirectoryStamp): void {
+    const parent = parentOf(path);
     this.notifyDirectories([parent, path]);
     this.queueDirTime(parent, stamp);
-    this.queueDirTime(path, ino === undefined ? stamp : { ...stamp, ino });
+    this.queueDirTime(path, own);
     this.saveDirectoryTimes();
   }
 
@@ -2197,9 +2219,9 @@ export class OpfsFs implements KernelFs {
           }),
           change: (entry) => {
             if (this.dirTimes.get(path) !== stamp) return entry;
-            if (!entry?.vacated) return directoryTime(path, entry, stamp);
+            if (!entry?.vacated) return createdTime(path, entry, stamp);
             if (stamp.ino !== undefined && stamp.ino === entry.ino)
-              return directoryTime(path, { ...occupied(entry), path }, stamp);
+              return createdTime(path, { ...occupied(entry), path }, stamp);
             retired.add(path);
             return entry;
           },
@@ -3158,7 +3180,7 @@ export class OpfsFs implements KernelFs {
         }
         if (fields)
           await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
-        return () => this.touchCreated(stamp, parentOf(path), path, ino);
+        return () => this.touchCreated(stamp, path, { ...stamp, ino });
       }
     );
   }
@@ -3257,9 +3279,10 @@ export class OpfsFs implements KernelFs {
     return this.createInParent(path, into?.parent, (dir, name, physical, checked) =>
       this.creating(dir, name, physical, 'file', true, checked, async (made, handle, ino) => {
         const stamp = directoryStamp();
+        const own = { ...stamp, file: true as const, ino };
         void this.remember(made, handle, true);
         await this.stampNew(made, owner, false);
-        return () => this.touchCreated(stamp, parentOf(made), made, ino);
+        return () => this.touchCreated(stamp, made, own);
       })
     );
   }
