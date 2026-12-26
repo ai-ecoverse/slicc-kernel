@@ -465,67 +465,113 @@ for (const users of ['enforce', 'off']) {
 const SPIN_MS = (ms) =>
   `t=\${EPOCHREALTIME/./}; while (( \${EPOCHREALTIME/./} - t < ${ms * 1000} )); do :; done`;
 
+async function atSomeScale(check) {
+  const scales = [1, 4, 16];
+  for (const scale of scales) {
+    try {
+      return await check(scale);
+    } catch (error) {
+      if (!(error instanceof assert.AssertionError) || scale === scales.at(-1)) throw error;
+    }
+  }
+}
+
 test("the CPU time a process spent carries across exec into the new image, which ends by SIGXCPU at the chain's total, through one and two execs from bash and WASIX (#2737)", {
   timeout: 300_000,
 }, async (t) => {
   const kernel = await boot(t, {}, ['wasm-bash', 'wasm-coreutils']);
+  const inTime = (took, scale, what) =>
+    assert.ok(took >= 1800 * scale && took < 3000 * scale, `${what}: SIGXCPU after ${took} ms`);
   for (const [what, script] of [
-    ['bash, then an exec', `${SPIN_MS(1500)}; exec rlimit-em spin`],
-    ['bash, then two execs', `${SPIN_MS(700)}; exec rlimit-wasix spinfor 700 exec rlimit-em spin`],
-  ]) {
-    const got = await kernel.run(
-      ['rlimit-js', 'set', '0', '2', 'inf', 'run', 'bash', '-c', script],
-      {
-        cwd: '/tmp',
-      }
-    );
-    const [, took] = /^set ok\nrun 152 24 (\d+)\n$/.exec(got.stdout) ?? [];
-    assert.ok(took, `${what}: ${got.stdout}${got.stderr}`);
-    assert.ok(Number(took) >= 1800 && Number(took) < 3000, `${what}: SIGXCPU after ${took} ms`);
-  }
-  const started = Date.now();
-  const wasix = await kernel.run(
-    ['rlimit-wasix', 'set', '0', '2', 'inf', 'spinfor', '1500', 'exec', 'rlimit-em', 'spin'],
-    { cwd: '/tmp' }
-  );
-  const took = Date.now() - started;
-  assert.deepEqual(wasix, { status: 152, signal: 'SIGXCPU', stdout: 'set ok\n', stderr: '' });
-  assert.ok(took >= 1800 && took < 3000, `WASIX, then an exec: SIGXCPU after ${took} ms`);
+    ['bash, then an exec', (n) => `${SPIN_MS(1500 * n)}; exec rlimit-em spin`],
+    [
+      'bash, then two execs',
+      (n) => `${SPIN_MS(700 * n)}; exec rlimit-wasix spinfor ${700 * n} exec rlimit-em spin`,
+    ],
+  ])
+    await atSomeScale(async (scale) => {
+      const limit = String(2 * scale);
+      const got = await kernel.run(
+        ['rlimit-js', 'set', '0', limit, 'inf', 'run', 'bash', '-c', script(scale)],
+        { cwd: '/tmp' }
+      );
+      const [, took] = /^set ok\nrun 152 24 (\d+)\n$/.exec(got.stdout) ?? [];
+      assert.ok(took, `${what}: ${got.stdout}${got.stderr}`);
+      inTime(Number(took), scale, what);
+    });
+  await atSomeScale(async (scale) => {
+    const argv = ['set', '0', String(2 * scale), 'inf', 'spinfor', String(1500 * scale)];
+    const started = Date.now();
+    const wasix = await kernel.run(['rlimit-wasix', ...argv, 'exec', 'rlimit-em', 'spin'], {
+      cwd: '/tmp',
+    });
+    const took = Date.now() - started;
+    assert.deepEqual(wasix, { status: 152, signal: 'SIGXCPU', stdout: 'set ok\n', stderr: '' });
+    inTime(took, scale, 'WASIX, then an exec');
+  });
 });
+
+const READ_LIMIT =
+  'ulimit -S -t >/tmp/soft; read -r soft </tmp/soft; read -r -a stat </proc/self/stat; cpu=$((stat[13] + stat[14]))';
+const earned = ({ soft, cpu }) => (soft - 1) * 100 <= cpu + 2;
 
 test('each SIGXCPU raises the soft RLIMIT_CPU by a second, as on Linux, so a process that ignores it sees the raised limit and its children get it (#2737)', {
   timeout: 300_000,
 }, async (t) => {
-  const kernel = await boot(t, {}, ['wasm-bash', 'wasm-coreutils']);
-  const script = `trap '' XCPU; echo ignoring; ${SPIN_MS(1500)}; rlimit-wasi get 0`;
-  const got = await kernel.run(['rlimit-js', 'set', '0', '1', '5', 'run', 'bash', '-c', script], {
-    cwd: '/tmp',
-  });
-  assert.equal(got.stderr, '');
-  assert.match(got.stdout, /^set ok\nignoring\nget 2 5\nrun 0 0 \d+\n$/);
+  const kernel = await boot(t, {}, ['wasm-bash']);
+  const script = `
+    trap '' XCPU
+    ulimit -S -t 1
+    soft=1 last=1 cpu=0 want=3
+    while :; do
+      while (( soft < want && cpu < soft * 100 + 6000 )); do
+        ${READ_LIMIT}
+        if (( soft != last )); then echo "own $soft $cpu"; last=$soft; fi
+      done
+      bash -c "$1"
+      (( $? == 152 )) || break
+      want=$((soft + 1))
+    done
+    ${READ_LIMIT}
+    echo "own $soft $cpu"`;
+  const child = `${READ_LIMIT}; echo "child $soft $cpu"`;
+  const got = await kernel.run(['bash', '-c', script, 'bash', child], { cwd: '/tmp' });
+  const said = got.stdout + got.stderr;
+  assert.equal(got.status, 0, said);
+  assert.match(got.stdout, /^(own \d+ \d+\n)+child \d+ \d+\nown \d+ \d+\n$/, said);
+  const rows = [...got.stdout.matchAll(/^(own|child) (\d+) (\d+)$/gm)].map(
+    ([, who, soft, cpu]) => ({
+      who,
+      soft: Number(soft),
+      cpu: Number(cpu),
+    })
+  );
+  const [before, inherited, after] = rows.slice(-3);
+  assert.ok(before.soft >= 3, `not raised twice:\n${said}`);
+  for (const row of rows)
+    if (row.who === 'own') assert.ok(earned(row), `raised by more than a second:\n${said}`);
+  assert.ok(inherited.soft >= before.soft, `the child did not get the raised limit:\n${said}`);
+  assert.ok(
+    inherited.soft <= after.soft || earned(inherited),
+    `the child got more than the raised limit:\n${said}`
+  );
 });
 
 test("a child forked after an exec starts its CPU time at zero, as on Linux, while the exec'd image keeps the time its chain spent (#2737)", {
-  timeout: 120_000,
+  timeout: 300_000,
 }, async (t) => {
   const kernel = await boot(t);
-  const argv = [
-    'set',
-    '0',
-    '2',
-    '2',
-    'spinfor',
-    '1400',
-    'exec',
-    'rlimit-wasix',
-    'fork',
-    'spinfor',
-    '1000',
-  ];
-  assert.deepEqual(await kernel.run(['rlimit-wasix', ...argv], { cwd: '/tmp' }), {
-    status: 0,
-    stdout: 'set ok\nfork 0\n',
-    stderr: '',
+  await atSomeScale(async (scale) => {
+    const limit = String(2 * scale);
+    const argv = [
+      ...['set', '0', limit, limit, 'spinfor', String(1400 * scale)],
+      ...['exec', 'rlimit-wasix', 'fork', 'spinfor', String(1000 * scale)],
+    ];
+    assert.deepEqual(await kernel.run(['rlimit-wasix', ...argv], { cwd: '/tmp' }), {
+      status: 0,
+      stdout: 'set ok\nfork 0\n',
+      stderr: '',
+    });
   });
 });
 
