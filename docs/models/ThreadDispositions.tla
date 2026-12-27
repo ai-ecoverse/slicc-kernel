@@ -25,20 +25,31 @@
    the message is posted and the thread goes on, and its threads take turns in one realm, which
    the model over-approximates by letting them interleave at every step.
 
+   With Fork the process is a forked child (#2974). The kernel starts it with its parent's
+   dispositions, before any report (kseq 0). Its own words start at the default with version 0
+   and get the parent's when the image is restored (Release: WasiSignals.restore, then
+   SignalGate.release), which bumps the version, so the first report after it goes out. Until
+   then the gate is held (FixHold) and reports nothing, whatever the words say. StartReport is a
+   startup call without that hold, whose report would carry the fresh words with a newer version
+   than the kernel's. WasiSignals answers no masks that early, so for WASIX the hold is a second
+   guard; an Emscripten image does answer then (LoopSignals has that case). The child starts
+   with one thread, and no thread runs its code before Release.
+
    Reached: once a thread's sigaction has returned and no sigaction came after it, the kernel
    has the disposition it set, or in the async host a message carrying it is still on its way.
    Consistent: the kernel's disposition is the one of the version it took. Settled: when no
    message is in flight and no thread is reporting, the kernel has the process's disposition.
 
-   Configurations: ThreadDispositions (sync host) and ThreadDispositionsAsync (async host)
-   hold. Broken: BrokenShared is today's pthread, and Reached and Settled fail; BrokenSeq has
-   the kernel take every report in arrival order, so an older report from the other thread
-   overwrites a newer one; BrokenLock reads the words outside the lock, so a report can carry a
-   version newer than its disposition.
+   Configurations: ThreadDispositions (sync host) and ThreadDispositionsAsync (async host) hold,
+   and so do ThreadDispositionsFork and ThreadDispositionsForkAsync for a forked child. Broken:
+   BrokenHold reports the fresh words during startup, and Settled fails; BrokenShared is today's
+   pthread, and Reached and Settled fail; BrokenSeq has the kernel take every report in arrival
+   order, so an older report from the other thread overwrites a newer one; BrokenLock reads the
+   words outside the lock, so a report can carry a version newer than its disposition.
 
-   Bounds: two threads, two sigactions each, one signal, three dispositions. Delivery, signal
-   masks and the defaults bits are left out: defaults only clear the kernel's inherited ignore
-   bits, and the kernel applies them from every message, older or not.
+   Bounds: two threads, two sigactions each, one signal, three dispositions, one startup report.
+   Delivery, signal masks and the defaults bits are left out: defaults only clear the kernel's
+   inherited ignore bits, and the kernel applies them from every message, older or not.
 
    Code (compared with this model; `npm run models -- --stamp ThreadDispositions` after
    comparing again):
@@ -47,30 +58,38 @@
      src/process/wasi/wasi-signals.ts WasiSignals.disposition a69f8328
      src/process/wasi/wasi-signals.ts WasiSignals.hookedMasks cabb26c0
      src/process/wasi/wasi-signals.ts WasiSignals.locked 0835f88c
-     src/process/process-signals.ts SignalGate.report bf0c2ede
-     src/kernel/process.ts WasmProcess.signalSyscall b49d34bc
+     src/process/wasi/wasi-signals.ts WasiSignals.restore 913726da
+     src/process/process-signals.ts SignalGate.constructor 8ebc3495
+     src/process/process-signals.ts SignalGate.release 78aac027
+     src/kernel/process.ts WasmProcess.dispose ce4e4207
+     src/process/process-signals.ts SignalGate.report e8eaf78e
+     src/kernel/process.ts WasmProcess.signalSyscall 0cd6a530
      src/process/wasi/wasi-runtime.ts mainThreads 59bc5d74
      src/process/wasi/wasi-runtime.ts runWasiThread 37a52fef
 *)
 EXTENDS Naturals
 
-CONSTANTS Async, FixShared, FixSeq, FixLock
+CONSTANTS Async, FixShared, FixSeq, FixLock, Fork, FixHold
 
 T == {1, 2}
 D == {"default", "ignore", "handler"}
 K == 2
-MaxVer == 4
+MaxVer == 6
 
-VARIABLES prog, disp, ver, hist, pc, seen, out, acts, returned, latest, msgs, kseq, kdisp
+VARIABLES prog, disp, ver, hist, pc, seen, out, acts, returned, latest, msgs, kseq, kdisp, up
 
-vars == <<prog, disp, ver, hist, pc, seen, out, acts, returned, latest, msgs, kseq, kdisp>>
+vars == <<prog, disp, ver, hist, pc, seen, out, acts, returned, latest, msgs, kseq, kdisp,
+          up>>
+
+Parent == IF Fork THEN {"ignore", "handler"} ELSE {"default"}
 
 Shares(t) == FixShared \/ t = 1
 
-Init == /\ prog = "default"
+Init == /\ prog \in Parent
+        /\ up = ~Fork
         /\ disp = "default"
         /\ ver = 0
-        /\ hist = [v \in 0..MaxVer |-> "default"]
+        /\ hist = [v \in 0..MaxVer |-> IF v = 0 THEN prog ELSE "default"]
         /\ pc = [t \in T |-> "idle"]
         /\ seen = [t \in T |-> 0]
         /\ out = [t \in T |-> [seq |-> 0, d |-> "default", sig |-> FALSE]]
@@ -79,9 +98,22 @@ Init == /\ prog = "default"
         /\ latest = 0
         /\ msgs = {}
         /\ kseq = 0
-        /\ kdisp = "default"
+        /\ kdisp = prog
 
-Set(t, d) == /\ pc[t] = "idle" /\ acts[t] < K
+StartReport == /\ ~up /\ ~FixHold /\ ver = 0
+               /\ ver' = 1
+               /\ pc' = [pc EXCEPT ![1] = "snap"]
+               /\ UNCHANGED <<prog, disp, hist, seen, out, acts, returned, latest, msgs, kseq,
+                              kdisp, up>>
+
+Release == /\ ~up /\ pc[1] = "idle"
+           /\ up' = TRUE
+           /\ disp' = prog
+           /\ ver' = ver + 1
+           /\ hist' = [hist EXCEPT ![ver + 1] = prog]
+           /\ UNCHANGED <<prog, pc, seen, out, acts, returned, latest, msgs, kseq, kdisp>>
+
+Set(t, d) == /\ up /\ pc[t] = "idle" /\ acts[t] < K
              /\ prog' = d
              /\ acts' = [acts EXCEPT ![t] = acts[t] + 1]
              /\ latest' = t
@@ -94,32 +126,32 @@ Set(t, d) == /\ pc[t] = "idle" /\ acts[t] < K
                        /\ returned' = [returned EXCEPT ![t] = FALSE]
                   ELSE /\ returned' = [returned EXCEPT ![t] = TRUE]
                        /\ UNCHANGED <<disp, ver, hist, pc, out>>
-             /\ UNCHANGED <<seen, msgs, kseq, kdisp>>
+             /\ UNCHANGED <<seen, msgs, kseq, kdisp, up>>
 
-Report(t) == /\ pc[t] = "idle" /\ Shares(t) /\ ver # seen[t]
+Report(t) == /\ up /\ pc[t] = "idle" /\ Shares(t) /\ ver # seen[t]
              /\ pc' = [pc EXCEPT ![t] = "snap"]
              /\ out' = [out EXCEPT ![t].sig = FALSE]
              /\ UNCHANGED <<prog, disp, ver, hist, seen, acts, returned, latest, msgs, kseq,
-                            kdisp>>
+                            kdisp, up>>
 
 Snap(t) == /\ pc[t] = "snap" /\ FixLock
            /\ seen' = [seen EXCEPT ![t] = ver]
            /\ out' = [out EXCEPT ![t].seq = ver, ![t].d = disp]
            /\ pc' = [pc EXCEPT ![t] = "send"]
-           /\ UNCHANGED <<prog, disp, ver, hist, acts, returned, latest, msgs, kseq, kdisp>>
+           /\ UNCHANGED <<prog, disp, ver, hist, acts, returned, latest, msgs, kseq, kdisp, up>>
 
 SnapWords(t) == /\ pc[t] = "snap" /\ ~FixLock
                 /\ out' = [out EXCEPT ![t].d = disp]
                 /\ pc' = [pc EXCEPT ![t] = "version"]
                 /\ UNCHANGED <<prog, disp, ver, hist, seen, acts, returned, latest, msgs, kseq,
-                               kdisp>>
+                               kdisp, up>>
 
 SnapVersion(t) == /\ pc[t] = "version"
                   /\ seen' = [seen EXCEPT ![t] = ver]
                   /\ out' = [out EXCEPT ![t].seq = ver]
                   /\ pc' = [pc EXCEPT ![t] = "send"]
                   /\ UNCHANGED <<prog, disp, ver, hist, acts, returned, latest, msgs, kseq,
-                                 kdisp>>
+                                 kdisp, up>>
 
 Send(t) == /\ pc[t] = "send"
            /\ msgs' = msgs \cup {[from |-> t, seq |-> out[t].seq, d |-> out[t].d]}
@@ -128,23 +160,24 @@ Send(t) == /\ pc[t] = "send"
                      /\ returned' = [returned EXCEPT ![t] = out[t].sig]
                 ELSE /\ pc' = [pc EXCEPT ![t] = "wait"]
                      /\ UNCHANGED returned
-           /\ UNCHANGED <<prog, disp, ver, hist, seen, out, acts, latest, kseq, kdisp>>
+           /\ UNCHANGED <<prog, disp, ver, hist, seen, out, acts, latest, kseq, kdisp, up>>
 
 Answered(t) == /\ pc[t] = "wait"
                /\ \A m \in msgs : m.from # t
                /\ pc' = [pc EXCEPT ![t] = "idle"]
                /\ returned' = [returned EXCEPT ![t] = out[t].sig]
                /\ UNCHANGED <<prog, disp, ver, hist, seen, out, acts, latest, msgs, kseq,
-                              kdisp>>
+                              kdisp, up>>
 
 Apply(m) == /\ msgs' = msgs \ {m}
             /\ IF ~FixSeq \/ m.seq > kseq
                  THEN /\ kseq' = m.seq
                       /\ kdisp' = m.d
                  ELSE UNCHANGED <<kseq, kdisp>>
-            /\ UNCHANGED <<prog, disp, ver, hist, pc, seen, out, acts, returned, latest>>
+            /\ UNCHANGED <<prog, disp, ver, hist, pc, seen, out, acts, returned, latest, up>>
 
-Next == \/ \E t \in T, d \in D : Set(t, d)
+Next == \/ StartReport \/ Release
+        \/ \E t \in T, d \in D : Set(t, d)
         \/ \E t \in T : Report(t) \/ Snap(t) \/ SnapWords(t) \/ SnapVersion(t) \/ Send(t)
                         \/ Answered(t)
         \/ \E m \in msgs : Apply(m)
@@ -161,6 +194,7 @@ TypeOK == /\ prog \in D
           /\ latest \in {0} \cup T
           /\ kseq \in 0..MaxVer
           /\ kdisp \in D
+          /\ up \in BOOLEAN
 
 Reached == \A t \in T :
              (returned[t] /\ latest = t)
