@@ -98,6 +98,21 @@ export function ownLocks() {
   };
 }
 
+export function sharedLocks() {
+  const id = `${crypto.randomUUID()}:`;
+  const own = (locks) =>
+    locks
+      .filter(({ name }) => name.startsWith(id))
+      .map((lock) => ({ ...lock, name: lock.name.slice(id.length) }));
+  return {
+    request: (name, ...rest) => navigator.locks.request(`${id}${name}`, ...rest),
+    query: async () => {
+      const { held, pending } = await navigator.locks.query();
+      return { held: own(held), pending: own(pending) };
+    },
+  };
+}
+
 export async function rights(fs, path) {
   const st = await fs.lstat(path).catch((err) => {
     assert.equal(err.code, 'ENOENT', err.stack);

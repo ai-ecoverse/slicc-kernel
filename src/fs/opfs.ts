@@ -2372,7 +2372,9 @@ export class OpfsFs implements KernelFs {
   private async awaited(path: string): Promise<boolean> {
     if (!this.deferred(path)) return false;
     const [entry] = await this.meta.get([path]);
-    return entry !== undefined && !entry.vacated && !entry.link && !(await this.swapEntry(path));
+    if (!entry || entry.vacated || entry.link || (await this.swapEntry(path))) return false;
+    this.forgetFinished(await this.meta.under(RENAMES));
+    return this.deferred(path);
   }
 
   private linkStat(entry: MetaEntry): FsStat {
@@ -4958,6 +4960,13 @@ export class OpfsFs implements KernelFs {
     return this.replaying;
   }
 
+  private forgetFinished(records: readonly MetaEntry[]): void {
+    const live = new Set(records.map(({ path }) => path));
+    for (const intent of this.stalled.keys())
+      if (!live.has(intent)) this.syncSourceReservation(intent);
+    for (const intent of this.behind.keys()) if (!live.has(intent)) this.behind.delete(intent);
+  }
+
   private async finishRenames(orphaned = false, pass?: OrphanPass): Promise<number> {
     const locks = this.locks;
     const held = new Set<string | undefined>();
@@ -4966,11 +4975,7 @@ export class OpfsFs implements KernelFs {
       for (const lock of [...h, ...pending]) held.add(lock.name);
     }
     const records = await this.meta.under(RENAMES);
-    if (this.stalled.size) {
-      const live = new Set(records.map((e) => e.path));
-      for (const intent of this.stalled.keys())
-        if (!live.has(intent)) this.syncSourceReservation(intent);
-    }
+    this.forgetFinished(records);
     for (const entry of records) {
       const r = entry.rename,
         wait = this.replayWait(entry.path, r);
