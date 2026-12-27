@@ -894,6 +894,8 @@ export interface WasmProcessOptions {
 
   threadKill?: (tid: number, sig: number) => boolean;
 
+  threadAlive?: (tid: number) => Promise<boolean>;
+
   unblockedThread?: (sig: number) => number | undefined;
 
   unparked?: (sig: number) => number | undefined;
@@ -1081,6 +1083,7 @@ export class WasmProcess {
 
   private async threadKill(tid: number, sig: number): Promise<void> {
     const info = await this.threadSender(sig);
+    if ((await this.options.threadAlive?.(tid)) === false) throw new KernelError('ESRCH');
     if (this.options.threadKill?.(tid, sig)) this.sigInfos.set(`${tid}:${sig}`, info);
     else this.options.raise?.(sig, info);
   }

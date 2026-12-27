@@ -18,7 +18,9 @@
    not the one this thread last read (seen): it takes a snapshot of the words and their
    version under the lock (Snap; without FixLock it reads the words, then the version, and a
    Set can come between: SnapWords, SnapVersion), and sends sig-mask with the version as seq
-   (Send). Messages from different threads reach the kernel in any order: each thread has its
+   (Send). A new thread's gate is held until its instance is ready (#2953), so what register
+   bumped is reported from then on; the model lets any thread report at any time.
+   Messages from different threads reach the kernel in any order: each thread has its
    own channel. The kernel (Apply: WasmProcess.signalSyscall) takes a message only when its seq
    is newer than the last one it took (FixSeq; without it, every message in arrival order). In
    the sync host a thread waits for the kernel's answer (Answered); in the async host (Async)
@@ -65,7 +67,7 @@
      src/process/process-signals.ts SignalGate.report e8eaf78e
      src/kernel/process.ts WasmProcess.signalSyscall 0cd6a530
      src/process/wasi/wasi-runtime.ts mainThreads 59bc5d74
-     src/process/wasi/wasi-runtime.ts runWasiThread 37a52fef
+     src/process/wasi/wasi-runtime.ts runWasiThread 457b5351
 *)
 EXTENDS Naturals
 
