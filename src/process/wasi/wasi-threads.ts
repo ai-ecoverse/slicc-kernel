@@ -92,10 +92,6 @@ export class WasiThreads {
     this.port.postMessage({ type: WASM_THREAD_EXIT });
   }
 
-  known(tid: number): boolean {
-    return tid >= MAIN_TID && tid <= Atomics.load(this.ids, LAST_TID);
-  }
-
   alive(tid: number): boolean {
     if (tid === MAIN_TID) return true;
     for (let i = 0; tid > 0 && i < WASM_MAX_THREADS; i++)

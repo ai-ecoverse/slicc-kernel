@@ -383,7 +383,7 @@ function kernelOf(
 ) {
   const raw = transports(init.sab, port, memory);
   const header = new Int32Array(init.sab, 0, SAB_HEADER_I32);
-  const gate = new SignalGate(raw, header, hooks, init.fork !== undefined);
+  const gate = new SignalGate(raw, header, hooks, 'thread' in init || init.fork !== undefined);
   const rootWalk = new ProcRootWalk(gate.transport());
   const transport = rootWalk.transport;
   const sys = kernelSys(transport);
@@ -1158,6 +1158,7 @@ export async function runWasiThread(
     host.threadEntry = { tid: thread.tid, arg: thread.arg, low };
   }
   const start = threadStart(instance);
+  gate.release();
   try {
     untilDone(() => start(thread.tid, thread.arg), driver);
     threads.exited();
