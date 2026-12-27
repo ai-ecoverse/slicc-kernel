@@ -161,6 +161,14 @@ async function refuseCron(
   }
 }
 
+function cronFence({ dac, cred, tag }: Guard): NonNullable<Guard['changing']> {
+  return (op, path) => {
+    if (!cronPath(path)) return;
+    const tagged = tag === undefined ? {} : { tag };
+    dac.fence({ pid: 0, uid: cred.euid, op, path, errno: 'EACCES', ...tagged });
+  };
+}
+
 async function clientFs(
   l: Launcher,
   { tag, withheld }: ClientHost,
@@ -174,7 +182,9 @@ async function clientFs(
   const folders = withheld?.folders;
   const fs = l.fsFor(tag, folders);
   if (withheld) await refuseCron(l, self, { tag, withheld }, req);
-  const guard = guardFor(l, self, tag, folders);
+  const plain = guardFor(l, self, tag, folders);
+  const fenced = tag !== undefined && method in CRON_CHANGES;
+  const guard = plain && fenced ? { ...plain, changing: cronFence(plain) } : plain;
   if (withheld?.writes && method === 'readFile') {
     const bytes = fresh(await l.readRegular(String(args[0]), guard, folders));
     return { result: bytes, transfer: [bytes.buffer] };
@@ -371,8 +381,12 @@ function processes(l: Launcher, self: Account, folders: Folders | undefined): Pr
     }));
 }
 
-function mountsFor(l: Launcher, folders: Folders | undefined) {
-  return l.mounts.listed().filter(({ target }) => folders?.shows(target) ?? true);
+async function mountsFor(
+  l: Launcher,
+  self: Account,
+  folders: Folders | undefined
+): Promise<Answer> {
+  return { result: await l.mountsFor(credOf(self), folders, l.mounts.listed()) };
 }
 
 function killAs(
@@ -838,7 +852,7 @@ export function serveClient(port: MessagePortLike, host: ClientHost): ServedClie
       case 'umount':
         return { result: await l.umountAs(credOf(self as Account), req.target).then(() => true) };
       case 'mounts':
-        return { result: mountsFor(l, host.withheld?.folders) };
+        return mountsFor(l, self as Account, host.withheld?.folders);
       case 'dial':
         return dialFor(l, req, watches);
       case 'serve-cdp':

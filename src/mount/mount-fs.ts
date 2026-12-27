@@ -831,6 +831,10 @@ export class MountTable {
     return false;
   }
 
+  holds(path: string): boolean {
+    return [...this.mounts.keys(), ...this.pending].some((target) => within(target, path));
+  }
+
   linksAt(path: string): boolean {
     return this.locate(path)?.mount.caps.links === true;
   }

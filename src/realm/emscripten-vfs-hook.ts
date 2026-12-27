@@ -32,6 +32,7 @@ export interface EmscriptenFsForHook extends LiveMountFsApi {
 
 export interface EmscriptenVfsHandle {
   mounted: string[];
+  enterCwd(): void;
   flush(): void;
   flushDirty(): void;
   invalidate(): void;
@@ -87,7 +88,7 @@ function topLevelDirs(
   const dirs: string[] = [];
   for (const dir of candidates) {
     try {
-      if (bridge.stat(dir).isDirectory) dirs.push(dir);
+      if (bridge.lstat(dir).isDirectory) dirs.push(dir);
     } catch {}
   }
   return dirs;
@@ -154,12 +155,14 @@ export function mountVfsIntoEmscripten(
   linuxRmdir(Fs);
   finalDots(Fs);
   if (deps.cred) Fs.sliccCred = deps.cred;
-  if (!deps.held || deps.held.alive()) {
+  const chdir = Fs.sliccChdirAt ?? Fs.chdir;
+  const enterCwd = () => {
+    if (deps.held && !deps.held.alive()) return;
     const cwd = deps.held?.path ?? deps.cwd;
     const previous = Fs.ignorePermissions;
     try {
       if (!bridge.owners) Fs.ignorePermissions = true;
-      (Fs.sliccChdirAt ?? Fs.chdir).call(Fs, cwd);
+      chdir.call(Fs, cwd);
     } catch (err) {
       const errno = (err as { errno?: unknown }).errno;
       if (errno !== wasiErrno('ENOENT') || !deps.held || deps.held.alive())
@@ -167,9 +170,10 @@ export function mountVfsIntoEmscripten(
     } finally {
       Fs.ignorePermissions = previous;
     }
-  }
+  };
   return {
     mounted,
+    enterCwd,
     flush: () => flushLiveVfs(Fs, plugin),
     flushDirty: () => plugin.flushDirty(),
     invalidate: () => invalidateLiveVfs(Fs, plugin),

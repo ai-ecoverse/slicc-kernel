@@ -1,3 +1,4 @@
+import { inodeOf } from '../fs/types.ts';
 import { ROOT } from '../kernel/cred.ts';
 import {
   type BinfmtLine,
@@ -382,6 +383,11 @@ export interface ProcFs {
   ErrnoError: new (errno: number) => Error;
 }
 
+function procPath(node: ProcNode): string {
+  const { parent } = node;
+  return parent && parent !== node ? `${procPath(parent)}/${node.name}` : '';
+}
+
 function attr(node: ProcNode): object {
   const now = new Date();
   return {
@@ -534,6 +540,7 @@ export function useProcfs(
   const fresh = (parent: ProcNode, name: string, mode: number): ProcNode => {
     const node = createNode.call(Fs, parent, name, mode, 0) as ProcNode;
     hashRemoveNode.call(Fs, node);
+    node.id = inodeOf(procPath(node));
     if (parent.sliccProcInfo) node.sliccProcInfo = parent.sliccProcInfo;
     node.node_ops = { getattr: attr, setattr: () => {} };
     node.stream_ops = {

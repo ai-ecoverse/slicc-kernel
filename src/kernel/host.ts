@@ -180,6 +180,7 @@ export interface SpawnWasmOptions {
   crontab?: WasmProcessOptions['crontab'];
   openFiles?: Set<VfsNodes>;
   nodes?: VfsNodes;
+  holdsMount?: (path: string) => boolean;
   statfs?: (path: string) => Promise<{ quota: number; usage: number } | undefined>;
   renames?: (
     since: number,
@@ -193,7 +194,7 @@ export interface SpawnWasmOptions {
     created: boolean
   ) => Promise<void> | undefined;
   renameSeq?: (from: string, to: string) => number | undefined;
-  mounts?: () => MountLine[];
+  mounts?: (viewer: Cred) => Promise<MountLine[]>;
   binfmts?: (viewer: Cred) => Promise<BinfmtLine[]>;
   mount?: WasmProcessOptions['mount'];
   umount?: WasmProcessOptions['umount'];
@@ -635,6 +636,7 @@ function holdingToken(
     noLinks: opts.noLinks,
     ...(opts.confined ? { confined: opts.confined } : {}),
     cwd: opts.cwd,
+    holdsMount: opts.holdsMount,
     ...(opts.statfs ? { statfs: opts.statfs } : {}),
     ...(opts.renames ? { renames: opts.renames } : {}),
     ...(opts.fileId ? { fileId: opts.fileId } : {}),

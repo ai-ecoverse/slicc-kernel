@@ -272,6 +272,7 @@ import {
   MountTable,
   type OpenedDriver,
 } from './mount/mount-fs.ts';
+import { shownSources } from './mount/shown-sources.ts';
 import {
   type MountCall,
   mountCall,
@@ -662,6 +663,11 @@ class ExecRootWalk {
     if (this.version !== undefined && this.version !== version)
       throw fsError('ENOENT', '/proc root changed');
   }
+}
+
+function refusedCwd(cwd: string, code = 'EIO'): Error {
+  const reason = ERRNO_TEXT[code] ?? code;
+  return Object.assign(new Error(`cannot change to ${cwd}: ${reason}`), { code });
 }
 
 function describe(req: StartRequest, tty: string | null) {
@@ -3789,6 +3795,11 @@ export class Launcher {
     return { ...this.offline, http, mount: refuse, umount: refuse };
   }
 
+  mountsFor(cred: Readonly<Cred>, folders?: Folders, all = this.mounts.list()) {
+    const mounts = all.filter(({ target }) => folders?.shows(target) ?? true);
+    return shownSources(mounts, this.execGuard(cred, 0, undefined, folders));
+  }
+
   private shownWithin(
     folders: Folders | undefined
   ): Pick<SpawnWasmOptions, 'mount' | 'umount' | 'mounts' | 'statfs' | 'renames' | 'binfmts'> {
@@ -3799,7 +3810,7 @@ export class Launcher {
     return {
       mount: refuse,
       umount: refuse,
-      mounts: () => this.mounts.list().filter(({ target }) => folders.shows(target)),
+      mounts: (viewer) => this.mountsFor(viewer, folders),
       statfs: async (path) => {
         if (!folders.shows(path)) throw fsError('ENOENT', path);
         return this.mounts.statfs(path);
@@ -4116,6 +4127,7 @@ export class Launcher {
       held: this.held,
       unlinkGate: stack.unlinked.gate,
       replacements: stack.unlinked,
+      holdsMount: (path) => this.mounts.holds(path),
       statfs: (path) => this.mounts.statfs(path),
       renames: (since, held) => this.renameLog.since(since, held),
       fileId: (path) => (this.locks.shared?.() === true ? this.rootFileId(path) : undefined),
@@ -4125,7 +4137,7 @@ export class Launcher {
           ? this.rootFs.announceHolds?.([[path, fid]], [], !created)
           : undefined,
       renameSeq: (from, to) => this.renameLog.seqOf(from, to),
-      mounts: () => this.mounts.list(),
+      mounts: (viewer) => this.mountsFor(viewer),
       binfmts: (viewer) => this.binfmtLines(viewer),
       jobs: this.jobs,
       ptys: this.ptys,
@@ -6285,12 +6297,21 @@ export class Launcher {
     tags: readonly string[] | undefined,
     base: number | undefined,
     missing: CwdMissing,
-    folders: Folders | undefined
+    folders: Folders | undefined,
+    generatedAt: (path: string) => Promise<string>
   ): Promise<string> {
     for (;;) {
-      const cwd = folders
-        ? await this.seen(folders).place(dir, true)
-        : await physicalPathAsync(this.base, dir);
+      const cwd =
+        folders && !(generated(dir) && !dir.split('/').includes('..'))
+          ? await this.seen(folders).place(dir, true)
+          : await physicalPathAsync(this.base, dir);
+      if (generated(cwd)) {
+        dir = await generatedAt(cwd).catch((err: unknown) => {
+          throw refusedCwd(cwd, codeOf(err) as string | undefined);
+        });
+        if (generated(dir)) return dir;
+        continue;
+      }
       const waiting = this.swaps.waitFor(cwd);
       if (waiting !== undefined) {
         await waiting;
@@ -6303,10 +6324,7 @@ export class Launcher {
         await moved;
         continue;
       }
-      if (missing === 'error')
-        throw Object.assign(new Error(`cannot change to ${cwd}: No such file or directory`), {
-          code: 'ENOENT',
-        });
+      if (missing === 'error') throw refusedCwd(cwd, 'ENOENT');
       const { fs, noLinks } = this.stackFor(tags, base);
       await (folders ? confined(folders, noLinks).fs : fs).mkdir(cwd, { recursive: true });
       return cwd;
@@ -6327,8 +6345,6 @@ export class Launcher {
     const scope = account.uid === 0 ? '' : pnpmHomeOf(account, this.pnpmHome);
     const guard = this.execGuard(credOf(account), 0, tag, folders);
     const at = '/' + (dir ?? '');
-    const cwd = await this.startingDirectory(at, guard, tags, base, missing, folders);
-    const asked = argv[0] ?? '';
     const rootId = await this.heldRoot();
     const reserved: { pid?: number; rootId?: string | undefined } = { rootId };
     let planning: ProcessInfo | undefined;
@@ -6336,6 +6352,10 @@ export class Launcher {
       () =>
         (planning ??= initialInfo((reserved.pid ??= this.reservePid()), credOf(account), rootId))
     );
+    const cwd = await this.startingDirectory(at, guard, tags, base, missing, folders, (path) =>
+      this.execDirectory(path, guard, reserved.pid, undefined, rootWalk)
+    );
+    const asked = argv[0] ?? '';
     let entry: ExecFile;
     try {
       await checkSpelling(asked, {

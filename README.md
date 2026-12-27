@@ -80,7 +80,7 @@ Every option is optional. The ones you are most likely to set:
 
 | option | |
 | --- | --- |
-| `cwd` | working directory, default `/`; created if missing, unless `cwdMissing: 'error'` |
+| `cwd` | working directory, default `/`; created if missing, unless `cwdMissing: 'error'`. In `/proc`, `/sys` and `/dev` only folders that are there can be used |
 | `user` | the user to run as, by name or uid; default `root` |
 | `env` | extra environment, on top of the user's `HOME`, `USER`, `SHELL` (from `/etc/passwd`), `PATH`, `TZ` and `PWD` |
 | `tag` | a label the kernel keeps with the process and everything it starts, so the embedder can tell which agent asked |
@@ -394,7 +394,7 @@ A new user's pnpm settings, `~/.config/pnpm/config.yaml`, skip releases less tha
 
 ### Protected paths
 
-`createKernel({ protect: { paths: ['/node_modules', '/os'] } })` makes directories that hold code every later process runs read-only for every process, root included, in every `users` mode. Any change there fails with `EROFS`, and the check is made on the path a change really lands on, so a symlink can't get around it. Only processes carrying one of the `writers` tags are exempt.
+`createKernel({ protect: { paths: ['/node_modules', '/os'] } })` makes directories that hold code every later process runs read-only for every process, root included, in every `users` mode. Any change there fails with `EROFS`, and the check is made on the path a change really lands on, so a symlink can't get around it. A directory that holds a protected path can't be moved either: `mv` fails before it copies anything. Only processes carrying one of the `writers` tags are exempt.
 
 ## Devices
 
@@ -427,7 +427,7 @@ Serial ports the page can reach (Web Serial, in seven) appear as `/dev/ttyUSB<n>
 
 ### `/proc`
 
-Every process has `/proc/<pid>/` with `cmdline`, `status`, `stat`, `fd/`, `cwd`, `exe` and the rest procps reads, so `ps` and `pgrep` work. `/proc/mounts`, `/proc/version` and a few `/proc/sys` files describe the kernel.
+Every process has `/proc/<pid>/` with `cmdline`, `status`, `stat`, `fd/`, `cwd`, `exe` and the rest procps reads, so `ps` and `pgrep` work. `/proc/mounts`, `/proc/version` and a few `/proc/sys` files describe the kernel. With `users: 'enforce'`, `/proc/mounts` and a client's `mounts()` give `none` as a mount's source to a user it is not for. A source that is a path in the kernel, such as another user's private home, is for those who can enter it. Any other source, such as a folder of the computer (`hostfs`, `fsa`) or `s3://…`, is for those who can enter the mount itself. Root sees every source.
 
 ### `/sys`
 
