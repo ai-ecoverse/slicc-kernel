@@ -55,7 +55,7 @@
    src/kernel/process.ts WasmProcess.bindFifoAt 253b1856
    src/kernel/process.ts WasmProcess.bindFifo 3b64b7c2
    src/kernel/process.ts WasmProcess.openVfs f040ed38
-   src/kernel/process.ts WasmProcess.spawnFrame d8abde57
+   src/kernel/process.ts WasmProcess.spawnFrame 66a5ff7b
    src/kernel/process.ts WasmProcess.die 9e26e954
    src/kernel/spawn-setup.ts SpawnLane.step bdbe6869
    src/kernel/spawn-setup.ts SpawnLane.close 2e964af3
