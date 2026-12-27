@@ -14,6 +14,7 @@ import {
   linkable,
   listable,
   mkdirParents,
+  movable,
   need,
   operationGuard,
   readable,
@@ -849,6 +850,11 @@ async function accessOp(entry: SyncFsTokenEntry, path: string, req: SyncFsReques
           )
         : false
     );
+  }
+  if (req.arg2 === 'move') {
+    if (g) await movable(g, path);
+    await entry.fs.mayChange?.(path, false, true);
+    return done;
   }
   if (!g) return done;
   if (req.arg2 === 'resize') return resizeAccess(entry, path, req.handle ?? -1, g);

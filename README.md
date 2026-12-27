@@ -392,7 +392,7 @@ A new user's pnpm settings, `~/.config/pnpm/config.yaml`, skip releases less tha
 
 ### Protected paths
 
-`createKernel({ protect: { paths: ['/node_modules', '/os'] } })` makes directories that hold code every later process runs read-only for every process, root included, in every `users` mode. Any change there fails with `EROFS`, and the check is made on the path a change really lands on, so a symlink can't get around it. Only processes carrying one of the `writers` tags are exempt.
+`createKernel({ protect: { paths: ['/node_modules', '/os'] } })` makes directories that hold code every later process runs read-only for every process, root included, in every `users` mode. Any change there fails with `EROFS`, and the check is made on the path a change really lands on, so a symlink can't get around it. A directory that holds a protected path can't be moved either: `mv` fails before it copies anything. Only processes carrying one of the `writers` tags are exempt.
 
 ## Devices
 

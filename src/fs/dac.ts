@@ -492,6 +492,10 @@ export async function removable(g: Guard, op: string, path: string): Promise<voi
   }
 }
 
+export async function movable(g: Guard, path: string): Promise<void> {
+  await fence(g, 'rename', path, false);
+}
+
 export async function renamable(
   g: Guard,
   from: string,
