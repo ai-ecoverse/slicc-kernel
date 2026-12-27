@@ -1,0 +1,12 @@
+{
+  "name": "absname-wasix",
+  "private": true,
+  "slicc": {
+    "abi": "wasi",
+    "commands": {
+      "absname-wasix": {
+        "wasm": "bin/absname-wasix.wasm"
+      }
+    }
+  }
+}
