@@ -95,6 +95,7 @@ import { SIG, type SigInfo, sigbit } from './signals.ts';
 import { KernelSocket, type LoopbackNet } from './socket.ts';
 import { SpawnLane } from './spawn-setup.ts';
 import { testSyscallHook } from './test-hooks.ts';
+import { ThreadTable } from './thread-table.ts';
 import { isDatagram } from './unix-dgram.ts';
 import type { VfsNodes } from './vfs-file.ts';
 
@@ -379,6 +380,19 @@ function unparked(
   if (tid === undefined) return undefined;
   const bit = sigbit(sig);
   return (Atomics.and(header, SAB_I_SIGNALS, ~bit) & bit) !== 0 ? tid : undefined;
+}
+
+function threadHooks(
+  threads: ThreadTable<ThreadSignals>,
+  header: Int32Array,
+  caught: () => number
+): Pick<WasmProcessOptions, 'threadKill' | 'threadAlive' | 'unblockedThread' | 'unparked'> {
+  return {
+    threadKill: (tid, sig) => killThread(threads.get(tid), caught(), sig),
+    threadAlive: (tid) => threads.alive(tid),
+    unblockedThread: (sig) => unblockedThread(threads, sig),
+    unparked: (sig) => unparked(header, threads, sig),
+  };
 }
 
 function unblocked(header: Int32Array): number {
@@ -672,7 +686,13 @@ export function processOptions(
   header: Int32Array,
   hooks: Pick<
     WasmProcessOptions,
-    'raise' | 'threadKill' | 'unblockedThread' | 'unparked' | 'exitNow' | 'exitSignal'
+    | 'raise'
+    | 'threadKill'
+    | 'threadAlive'
+    | 'unblockedThread'
+    | 'unparked'
+    | 'exitNow'
+    | 'exitSignal'
   >,
   created: Created
 ): WasmProcessOptions {
@@ -735,6 +755,7 @@ export function processOptions(
     hasPending: () => unblocked(header) !== 0 || Atomics.load(header, SAB_I_TIMERS) !== 0,
     raise: hooks.raise,
     threadKill: hooks.threadKill,
+    threadAlive: hooks.threadAlive,
     unblockedThread: hooks.unblockedThread,
     unparked: hooks.unparked,
     ...(hooks.exitNow ? { exitNow: hooks.exitNow } : {}),
@@ -836,7 +857,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   const header = new Int32Array(sab, 0, SAB_HEADER_I32);
   const blocked = opts.fork?.wasi?.blocked ?? opts.blocked;
   if (blocked && anyBlocked(blocked) && opts.program.abi === 'wasi') storeBlocked(header, blocked);
-  const threadSignals = new Map<number, ThreadSignals>();
+  const threadSignals = new ThreadTable<ThreadSignals>(opts.program.abi === 'wasi');
   const created = new Created();
   const process: WasmProcess = new WasmProcess(
     opts.pid,
@@ -846,10 +867,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
       header,
       {
         raise: (sig, info) => signal(sig, info),
-        threadKill: (tid, sig) =>
-          killThread(threadSignals.get(tid), process.signalMasks().caught, sig),
-        unblockedThread: (sig) => unblockedThread(threadSignals, sig),
-        unparked: (sig) => unparked(header, threadSignals, sig),
+        ...threadHooks(threadSignals, header, () => process.signalMasks().caught),
         ...(opts.program.abi === 'js'
           ? {
               exitNow: (code: number) => exitNow(code),
@@ -900,6 +918,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     worker.removeEventListener('message', onMessage);
     worker.removeEventListener('error', onError);
     for (const tid of [...threads.keys()]) endThread(tid);
+    threadSignals.close();
     jsThreads?.close();
     close();
     responder.dispose();

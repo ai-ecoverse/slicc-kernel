@@ -203,13 +203,13 @@ function ownerFor(entry: SyncFsTokenEntry, mode?: number): NewOwner | undefined 
   return ownerOf(cred, mode === undefined ? undefined : mode & ~(entry.umask?.() ?? 0o022));
 }
 
+function madeBy(entry: SyncFsTokenEntry, mode: number): NewOwner {
+  const { umask } = entry;
+  return ownerFor(entry, mode) ?? { uid: 0, gid: 0, mode: mode & ~(umask?.() ?? 0o022) };
+}
+
 function createOwner(entry: SyncFsTokenEntry, req: SyncFsRequest): NewOwner {
-  const mode = (req.mode ?? 0o666) & 0o7777;
-  const owner = ownerFor(entry, mode) ?? {
-    uid: 0,
-    gid: 0,
-    mode: mode & ~(entry.umask?.() ?? 0o022),
-  };
+  const owner = madeBy(entry, (req.mode ?? 0o666) & 0o7777);
   if (req.op === 'mkfifo') return { ...owner, fifo: true };
   return req.exclusive === false ? { ...owner, plainCreate: true } : owner;
 }
@@ -248,16 +248,13 @@ async function missingParents(
   };
 }
 
-function mkdirOptions(entry: SyncFsTokenEntry, mode = 0o777) {
-  const owner = ownerFor(entry, mode);
-  if (!owner) return { recursive: true };
+function mkdirOptions(entry: SyncFsTokenEntry, mode?: number) {
   const parents = (0o777 & ~(entry.umask?.() ?? 0o022)) | 0o300;
-  return { recursive: true, owner: { ...owner, parents } };
+  return { recursive: true, owner: { ...madeBy(entry, mode ?? 0o777), parents } };
 }
 
 async function mkdirExclusive(entry: SyncFsTokenEntry, path: string, mode?: number) {
-  const owner = ownerFor(entry, mode ?? 0o777);
-  await entry.fs.mkdir(path, { ...entry.createIn, ...(owner && { owner }) });
+  await entry.fs.mkdir(path, { ...entry.createIn, owner: madeBy(entry, mode ?? 0o777) });
 }
 
 async function chown(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {

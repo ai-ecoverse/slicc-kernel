@@ -16,13 +16,16 @@ channel.onmessage = ({ data }) => {
     held?.resolve();
   }
 };
+const fullAfter = Number(new URL(self.location.href).searchParams.get('moves') ?? Infinity);
+let moves = 0;
 const move = FileSystemFileHandle.prototype.move;
 FileSystemFileHandle.prototype.move = async function (...args) {
   if (held) {
     channel.postMessage('moving');
     await held.promise;
   }
-  return move.apply(this, args);
+  await move.apply(this, args);
+  if (++moves >= fullAfter) full = true;
 };
 const transaction = IDBDatabase.prototype.transaction;
 IDBDatabase.prototype.transaction = function (stores, mode, ...rest) {
