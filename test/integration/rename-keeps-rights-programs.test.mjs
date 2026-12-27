@@ -331,6 +331,64 @@ for (const [host, options] of HOSTS)
     for (const [name, end] of ends) await fails(name, end, said);
   });
 
+const WASI_EBUSY = 10;
+
+for (const [host, options] of HOSTS)
+  test(`${host} can't make the old name of a folder again while its rename is unfinished, so its symlinks stay with it, and can once there is room`, {
+    timeout: 300_000,
+    skip: options.blocking === 'async' && !JSPI,
+  }, async (t) => {
+    const { meta, as, programs, names, ok } = await prepared(t, options);
+    const each = names.join(' ');
+    const made = await as(
+      'alice',
+      `for n in ${each}; do
+        mkdir $n-new $n-moved $n-old && echo mine > $n-new/key && ln -s key $n-new/link && echo other > $n-old/other || exit 1
+      done`
+    );
+    assert.deepEqual(made, ok);
+    meta.full = true;
+    const moved = await as('alice', `for n in ${each}; do mv -T $n-new $n-moved; done`);
+    assert.equal(
+      moved.stderr.match(/No space left on device/g)?.length,
+      names.length,
+      moved.stderr
+    );
+
+    for (const name of names) {
+      const { status, stdout, stderr } = await programs[name]('/srv');
+      if (name === 'mv') assert.match(stderr, /busy/);
+      else if (name === 'wasi') assert.equal(status, WASI_EBUSY, stderr);
+      else assert.equal(stdout, 'EBUSY', `${name}: ${stderr}`);
+    }
+    const others = [
+      'mkdir',
+      'mkdir -p',
+      ': >',
+      'echo x >',
+      'ln -s key',
+      'mkfifo',
+      'cp mv-old/other',
+    ];
+    const tried = await as('alice', others.map((make) => `${make} mv-new`).join('\n'));
+    assert.equal(tried.stderr.match(/busy/g)?.length, others.length, tried.stderr);
+
+    meta.full = false;
+    for (const name of names)
+      for (let i = 0; ; i++) {
+        const { status, stdout } = await programs[name]('/srv');
+        if (status === 0 && stdout === '') break;
+        assert.ok(i < 100, name);
+        await setTimeout(50);
+      }
+    const look = `for n in ${each}; do cat $n-new/other $n-moved/link; readlink $n-moved/link; done; ls`;
+    const all = names.flatMap((n) => [`${n}-moved\n`, `${n}-new\n`]).sort();
+    assert.deepEqual(await as('alice', look), {
+      ...ok,
+      stdout: 'other\nmine\nkey\n'.repeat(names.length) + all.join(''),
+    });
+  });
+
 for (const [host, options] of HOSTS)
   test(`a file that ${host} rename without room for its metadata stays its owner's: at its old name, or, where it has replaced a file, at the new one, which a later start finishes`, {
     timeout: 300_000,

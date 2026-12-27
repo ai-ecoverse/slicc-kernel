@@ -93,7 +93,7 @@ for (const [where, route] of SHARED)
     ['with room for its rights', false],
   ])
     for (const refuses of [true, false])
-      test(`no other tab reads or changes anything through the temporary folder of a rename ${rows}, ${refuses ? 'that the store refuses' : 'from its first file to its end'}, nor lists it: ${where}`, async (t) => {
+      test(`no other tab reads anything through the temporary folder of a rename ${rows}, ${refuses ? 'that the store refuses' : 'from its first file to its end'}, nor lists it: ${where}`, async (t) => {
         const all = await prepared(t, route, { peers: true });
         const { srv, meta, file, start, ino } = all;
         const peer = start();
@@ -133,7 +133,7 @@ for (const [where, route] of SHARED)
         if (refuses) {
           assert.ok(at);
           for (const each of [fs, all.alone()]) {
-            assert.deepEqual(await reached(each, at, { ...LOOKS, ...CHANGES }), []);
+            assert.deepEqual(await reached(each, at, LOOKS), []);
             await unlisted(each);
           }
         }
@@ -148,6 +148,29 @@ for (const [where, route] of SHARED)
         if (!tight) await whole(last, '/srv/new', ino);
         assert.deepEqual(await journal(meta), []);
       });
+
+for (const [where, route] of SHARED)
+  test(`no program changes anything through the temporary folder of a rename that has failed, in the tab that renamed or in one that has just started: ${where}`, async (t) => {
+    const { srv, meta, start, ino } = await prepared(t, route);
+    const fs = start(
+      guarded(meta, (name) => {
+        if (name === 'move') throw refused();
+      })
+    );
+    await fs.writeFile('/srv/bobs', "bob's", AS_BOB);
+    await assert.rejects(fs.rename('/srv/old', '/srv/new'), { code: 'ENOSPC' });
+    const at = await staged(srv);
+    for (const each of [fs, start()]) {
+      assert.deepEqual(await reached(each, at, { ...LOOKS, ...CHANGES }), []);
+      await unlisted(each);
+    }
+    await due(meta);
+    const later = start();
+    await later.reconcile();
+    assert.deepEqual(await later.readdir('/srv'), ['bobs', 'new']);
+    await whole(later, '/srv/new', ino);
+    assert.equal(await later.readFile('/srv/bobs'), "bob's");
+  });
 
 for (const [where, route] of SHARED)
   test(`the temporary folder stays closed wherever a rename over an empty folder ends, also through symlinks and after a refused start: ${where}`, async (t) => {

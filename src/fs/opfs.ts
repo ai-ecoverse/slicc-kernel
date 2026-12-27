@@ -245,6 +245,18 @@ function stagedFolder({ from, to, home, sourceCleanup }: RenameRecord): string |
   return name !== undefined && (known || own) ? from : undefined;
 }
 
+const unfinishedAt = ({ from, to, home, sourceCleanup }: RenameRecord, path: string) =>
+  sourceCleanup === undefined && [from, to, home].includes(path);
+
+const takesWhatIsAt = (
+  { from, home, emptyBackup, root }: RenameRecord,
+  path: string,
+  ino: number | undefined
+) =>
+  from === path ||
+  (home === undefined && emptyBackup === undefined) ||
+  (ino !== undefined && ino === root?.ino);
+
 function needsCopy(handle: Handle, swap: boolean): boolean {
   return swap || (handle.kind === 'directory' && !movable(handle));
 }
@@ -1538,7 +1550,7 @@ export class OpfsFs implements KernelFs {
 
   private async mayMake(path: string, code?: 'ENOENT'): Promise<void> {
     this.refuseName(path, code);
-    if (await this.temporary(path)) throw fsError('EBUSY', path);
+    if ((await this.temporary(path)) || (await this.awaited(path))) throw fsError('EBUSY', path);
   }
 
   private refuse(path: string, holding = false): void {
@@ -2400,12 +2412,24 @@ export class OpfsFs implements KernelFs {
     return false;
   }
 
+  private failedHere(path: string): boolean {
+    for (const [from, { to }] of this.unfinished) if (path === from || path === to) return true;
+    return false;
+  }
+
   private async awaited(path: string): Promise<boolean> {
-    if (!this.deferred(path)) return false;
+    if (!this.failedHere(path) && !this.deferred(path)) return false;
+    if (await this.swapEntry(path)) return false;
+    const records = await this.meta.under(RENAMES);
+    this.forgetFinished(records);
+    const left = records.filter(({ rename }) => rename && unfinishedAt(rename, path));
     const [entry] = await this.meta.get([path]);
-    if (!entry || entry.vacated || entry.link || (await this.swapEntry(path))) return false;
-    this.forgetFinished(await this.meta.under(RENAMES));
-    return this.deferred(path);
+    const ino = entry?.vacated ? undefined : entry?.ino;
+    if (!left.some(({ rename }) => takesWhatIsAt(rename as RenameRecord, path, ino))) return false;
+    const locks = left.flatMap(({ rename }) => rename?.lock ?? []);
+    const lockOf = ({ rename }: MetaEntry) => rename?.lock ?? '';
+    this.finishLeft(records.filter((e) => left.includes(e) || locks.includes(lockOf(e))));
+    return true;
   }
 
   private linkStat(entry: MetaEntry): FsStat {
@@ -3168,7 +3192,6 @@ export class OpfsFs implements KernelFs {
     commit: (at: string, handle: Handle, ino?: number) => Promise<() => void>
   ): Promise<void> {
     await this.mayMake(path, kind === 'file' ? 'ENOENT' : undefined);
-    if (exclusive && (await this.awaited(path))) throw fsError('EBUSY', path);
     const claimed = exclusive ? await this.claimNew(dir, name, kind, path, checked) : undefined;
     let at = path;
     let publish: () => void;
@@ -4833,11 +4856,23 @@ export class OpfsFs implements KernelFs {
     }
   }
 
-  private nudgeReplay(entry: MetaEntry, wait: ReplayWait) {
+  private nudgeReplay(entry: MetaEntry, wait: ReplayWait, rest: readonly MetaEntry[] = []) {
     if (waitingToReplay(wait) || this.nudged.has(entry.path)) return false;
     this.nudged.add(entry.path);
-    void this.replayWithLock(entry).finally(() => this.nudged.delete(entry.path));
+    const replay = async () => {
+      await this.replayWithLock(entry);
+      const behind = [...this.behind].map(([path, rename]) => ({ path, rename }));
+      for (const next of rest.length > 0 ? rest : behind) await this.replayWithLock(next);
+    };
+    void replay().finally(() => this.nudged.delete(entry.path));
     return true;
+  }
+
+  private finishLeft(records: MetaEntry[]): void {
+    const [first, ...rest] = records.sort(byIntent) as [MetaEntry, ...MetaEntry[]];
+    if (this.renamingDirs.size > 0) return;
+    const wait = this.replayWait(first.path, first.rename) ?? { delay: 0, until: 0 };
+    this.nudgeReplay(first, wait, rest);
   }
 
   private async retrySource(

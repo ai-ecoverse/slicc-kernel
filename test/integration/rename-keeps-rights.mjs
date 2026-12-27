@@ -152,7 +152,7 @@ export async function leaks(root, fs, before) {
   for (const top of await Array.fromAsync(srv.keys()))
     for (const [file, allowed] of Object.entries(before)) {
       if (!(await has(srv, [top, ...file.split('/')]))) continue;
-      if (await fs.temporary(`/srv/${top}/${file}`)) continue;
+      if (await fs.temporary?.(`/srv/${top}/${file}`)) continue;
       for (const name of await readers(fs, `/srv/${top}/${file}`))
         if (!allowed.includes(name)) found.push(`${name} reads ${top}/${file}`);
     }
@@ -160,7 +160,8 @@ export async function leaks(root, fs, before) {
 }
 
 export function asOlder(fs) {
-  Object.defineProperty(fs, 'temporary', { value: async () => false });
+  for (const name of ['temporary', 'awaited'])
+    Object.defineProperty(fs, name, { value: async () => false });
   return fs;
 }
 

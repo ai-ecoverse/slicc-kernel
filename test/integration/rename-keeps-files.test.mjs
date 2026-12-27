@@ -11,7 +11,7 @@ import {
   SHARED,
   whole,
 } from './rename-cut-short.mjs';
-import { BOB, due, guarded, refused, rights } from './rename-keeps-rights.mjs';
+import { asOlder, BOB, due, guarded, refused, rights } from './rename-keeps-rights.mjs';
 
 async function finished({ srv, meta, start, ino }, when) {
   await due(meta);
@@ -245,7 +245,7 @@ for (const [where, route] of SHARED) {
 }
 
 for (const [where, route] of SHARED)
-  test(`the files stay together, with their owners, when a program has made the new name again after the metadata had moved there and the next start ends after the first file: ${where}`, async (t) => {
+  test(`the files stay together, with their owners, when a program in a tab with an older kernel has made the new name again after the metadata had moved there and the next start ends after the first file: ${where}`, async (t) => {
     const all = await prepared(t, route);
     const { srv, meta, start } = all;
     let moved = false;
@@ -258,7 +258,7 @@ for (const [where, route] of SHARED)
     );
     await assert.rejects(fs.rename('/srv/old', '/srv/new'), { code: 'ENOSPC' });
     full = false;
-    await fs.mkdir('/srv/new', { owner: { ...BOB, mode: 0o777 } });
+    await asOlder(fs).mkdir('/srv/new', { owner: { ...BOB, mode: 0o777 } });
     const method = route.moves === 'none' ? 'createWritable' : 'move';
     const files = Object.getPrototypeOf(all.file);
     const own = files[method];

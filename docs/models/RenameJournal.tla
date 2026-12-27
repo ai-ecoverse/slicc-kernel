@@ -142,7 +142,7 @@
      src/fs/opfs.ts OpfsFs.duplicate fa37f0d9
      src/fs/opfs.ts OpfsFs.copyBytes 4a7c450e
      src/fs/opfs.ts OpfsFs.deferReplay bae127d0
-     src/fs/opfs.ts OpfsFs.nudgeReplay 721d1f0e
+     src/fs/opfs.ts OpfsFs.nudgeReplay 538fcbe2
      src/fs/opfs.ts OpfsFs.retrySource 199dc525
      src/fs/opfs.ts OpfsFs.syncSourceReservation d5f850c4
      src/fs/opfs.ts OpfsFs.reservedOp 89ed1144
