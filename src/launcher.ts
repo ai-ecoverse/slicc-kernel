@@ -4,6 +4,7 @@ import { enableCdp } from './cdp/facade.ts';
 import { CdpHosts } from './cdp/hosts.ts';
 import { CLI_FILE, CLI_MAX, type LeaseCliImage } from './cdp/lease-cli.ts';
 import type { CdpHook } from './cdp/types.ts';
+import type { FileViews } from './client/claimed-files.ts';
 import { refusedTransport } from './client/refusals.ts';
 import { readRegular } from './client/regular-file.ts';
 import { serveClient } from './client/serve-client.ts';
@@ -28,6 +29,7 @@ import { CRON_DIRS, type CronLocks, CronService } from './cron/service.ts';
 import { FacadeHosts } from './facade/hosts.ts';
 import type { FacadeSpecs } from './facade/types.ts';
 import { access, permits, permOf, R_OK, walk, X_OK } from './fs/access.ts';
+import { acting } from './fs/acting.ts';
 import {
   type Attestation,
   type AttestOptions,
@@ -37,7 +39,7 @@ import {
   type RemoteFs,
 } from './fs/attest.ts';
 import { FileChanges } from './fs/changes.ts';
-import { type EntryTarget, followLinks, withCommandDirs } from './fs/commands.ts';
+import { BIN_ENTRY, type EntryTarget, followLinks, withCommandDirs } from './fs/commands.ts';
 import {
   Dac,
   type DenialHook,
@@ -532,6 +534,7 @@ interface Target {
   variants?: readonly CommandVariant[];
   copy?: string;
   shim?: string;
+  file?: string;
 }
 
 interface Compiled {
@@ -564,7 +567,13 @@ interface Planned {
   execBinding?: ReturnType<CwdTable['binding']>;
   defaults?: Record<string, string>;
   replan?: Replan;
+  rights?: Rights | undefined;
   recheck?: ((planned: Planned) => Promise<void>) | undefined;
+}
+
+interface Rights {
+  gen: number;
+  paths: string[];
 }
 
 interface PlanContext {
@@ -619,6 +628,7 @@ interface Redeemer {
 interface WriterStack {
   fs: KernelFs;
   noLinks: KernelFs;
+  acts: KernelFs;
   nodes: VfsNodes;
   unlinked: UnlinkedKeeper;
   writer: boolean;
@@ -840,6 +850,7 @@ const PACKAGE_ROOT = /^(.*\/node_modules\/(?:@[^/]+\/)?[^/]+)\//;
 const NODE_MODULES = /\/node_modules(?:\/|$)/;
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d];
 const MAX_INTERPRETERS = 4;
+const LOAD_TRIES = 8;
 const NOT_FOUND = 127;
 const NOT_EXECUTABLE = 126;
 const DECIDE_MS = 100;
@@ -1282,6 +1293,7 @@ export class Launcher {
   readonly processFs: KernelFs;
   private readonly programFs: KernelFs;
   private readonly noLinksFs: KernelFs;
+  private readonly actsFs: KernelFs;
   private readonly mounted: KernelFs;
   private protection: ProtectedFs | undefined;
   private readonly prefixes: string[];
@@ -1419,7 +1431,11 @@ export class Launcher {
   private readonly fstabRetries: readonly number[];
   private readonly inserted = new Map<string, MediumHandle>();
   private readonly openFiles = new Set<VfsNodes>();
-  private readonly pathMarks = new PathMarks();
+  private readonly pathMarks = new PathMarks(
+    (path) => this.mounts.locate(path)?.mount.target ?? '/',
+    (target) => this.mounts.stuck(target),
+    () => this.usersMode === 'enforce'
+  );
   private readonly deciding = new Map<number, Set<(byParent: boolean) => void>>();
   readonly identities = { asked: 0, timedOut: 0 };
   private readonly nodes: VfsNodes;
@@ -1623,7 +1639,7 @@ export class Launcher {
     this.programFs = this.guestChain(guestFs);
     this.processFs = this.shielded(this.programFs);
     const noLinks = this.commandFs(this.rooted(this.noLinksOf(guests)));
-    this.noLinksFs = this.shielded(this.guestChain(noLinks, straightKeys(this.nodes)));
+    [this.noLinksFs, this.actsFs] = this.straightViews(noLinks);
     const integrity = options.protect?.integrity;
     integrityOptions(integrity);
     options.fs.protect?.(this.prefixes, Boolean(integrity));
@@ -2092,6 +2108,28 @@ export class Launcher {
     }
     const path = this.fs.resolvePath(cwd, file);
     const glue = await this.followCommand(path, reads, parentHops);
+    const target = await this.resolveAt(glue, { file, path, argv0, cwd, scope, reads });
+    return target && (COMMAND.test(glue) ? target : { ...target, file: glue });
+  }
+
+  private async resolveAt(
+    glue: string,
+    {
+      file,
+      path,
+      argv0,
+      cwd,
+      scope,
+      reads,
+    }: {
+      file: string;
+      path: string;
+      argv0: string;
+      cwd: string;
+      scope: string;
+      reads: SudoReads | undefined;
+    }
+  ): Promise<Target | undefined> {
     const asked = glue === path ? {} : { asked: path };
     const linked = COMMAND.exec(glue)?.[1];
     if (linked !== undefined) {
@@ -2581,10 +2619,11 @@ export class Launcher {
       folders?: Folders | undefined;
     },
     { planned, examined }: Plan,
+    gen: number,
     reads?: SudoReads
-  ): Promise<void> {
+  ): Promise<Rights | undefined> {
     const { dac } = this;
-    if (!dac) return;
+    if (!dac) return undefined;
     const files = reads ? this.sudoFs(reads) : this.fs;
     const g = {
       fs: shownFs(files, req.folders),
@@ -2596,15 +2635,24 @@ export class Launcher {
     };
     const byPath = (file: string) => file.includes('/') && !COMMAND.test(file);
     const path = byPath(req.file) ? this.fs.resolvePath(req.cwd, req.file) : examined;
-    if (path !== undefined) await need(g, 'exec', path, planned?.script ? R_OK | X_OK : X_OK);
+    const paths: string[] = [];
+    const may = async (at: string, want: number) => {
+      const { path: real, links = [] } = await need(g, 'exec', at, want);
+      paths.push(real, ...links);
+    };
+    if (path !== undefined) await may(path, planned?.script ? R_OK | X_OK : X_OK);
     const via = planned?.walkedVia ?? [];
     for (const [i, file] of via.entries()) {
       if (!byPath(file)) continue;
       const want = i < via.length - 1 ? R_OK | X_OK : X_OK;
-      await need(g, 'exec', this.fs.resolvePath(req.cwd, file), want);
+      await may(this.fs.resolvePath(req.cwd, file), want);
     }
-    for (const bin of planned?.bins ?? []) await need(g, 'exec', bin, R_OK | X_OK);
-    if (planned?.target.copy) await need(g, 'exec', planned.target.copy, R_OK | X_OK);
+    for (const bin of planned?.bins ?? []) await may(bin, R_OK | X_OK);
+    if (planned?.target.copy) await may(planned.target.copy, R_OK | X_OK);
+    const file = planned?.target.file;
+    if (dac.enforcing && !reads && file !== undefined && !paths.includes(file))
+      return { gen: Number.NEGATIVE_INFINITY, paths: [file] };
+    return dac.enforcing && !reads ? { gen, paths } : undefined;
   }
 
   private async checkedPlan(
@@ -2650,6 +2698,7 @@ export class Launcher {
     catalogOnly = false,
     prepared?: SudoReads
   ): Promise<Planned> {
+    const gen = this.pathMarks.generation();
     const rootWalk = new ExecRootWalk(initial);
     if (req.rootVersion !== undefined) {
       rootWalk.hold(req.rootVersion);
@@ -2691,10 +2740,11 @@ export class Launcher {
       folders,
     });
     if (!(await this.planShown({ ...req, file }, plan, folders))) throw new SpawnError('ENOENT');
-    await this.mayExec(cred, { ...req, file, pid: ppid, folders }, plan, reads);
+    const rights = await this.mayExec(cred, { ...req, file, pid: ppid, folders }, plan, gen, reads);
     if (plan.planned)
       return {
         ...plan.planned,
+        rights,
         rootWalk,
         ...(reads && { reads }),
         ...(bound && cwdBinding ? { cwdBinding } : {}),
@@ -3226,7 +3276,9 @@ export class Launcher {
     const key =
       sum === undefined ? await this.cacheKey(path, asked, caller.view) : `${path}:sha256:${sum}`;
     const checked = this.leaseImage ? await this.leaseImage.bytes(path) : undefined;
-    const loaded = this.cached(loops ? this.looped : this.compiled, key, async () => {
+    const version = `:v${this.pathMarks.version(destination ?? path)}`;
+    const seen = key + version;
+    const loaded = this.cached(loops ? this.looped : this.compiled, seen, async () => {
       const { bytes: read, key: readKey } = checked
         ? { bytes: checked, key }
         : await this.keyed(path, caller, asked, destination);
@@ -3244,7 +3296,7 @@ export class Launcher {
       if (libc !== undefined) this.libcs.set(compiled, libc);
       return {
         value: { module: compiled, ...(memory ? { memory } : {}), foreign, pathImports, named },
-        key: sum === undefined ? readKey : key,
+        key: sum !== undefined ? seen : readKey && readKey + version,
       };
     });
     const value = await loaded;
@@ -3689,6 +3741,7 @@ export class Launcher {
       pinned: req.pinned,
       view: folders && this.seen(folders).fs,
     };
+    if (planned.rights) await this.mayLoad(planned.target, planned.rights, req, folders);
     if (this.integrity) await this.checkedSources(planned, caller, this.integrity);
     const [program, exeId] = await this.loaded(planned.target, env, caller);
     const libc = program.abi === 'js' ? undefined : this.libcs.get(program.module);
@@ -3704,6 +3757,22 @@ export class Launcher {
     const ready =
       req.pinned && planned.script ? this.scriptArgs(planned, req.pinned, req.fds) : planned;
     return { planned: ready, env, program: image, exeId };
+  }
+
+  private async mayLoad(
+    target: Target,
+    rights: Rights,
+    req: Pick<StartRequest, 'cred' | 'ppid' | 'tags'>,
+    folders: Folders | undefined
+  ): Promise<void> {
+    const g = this.execGuard(req.cred, req.ppid ?? 0, req.tags?.[0], folders);
+    const system = [this.modulesDir, ...this.appended, this.pnpmHome].map(normalizePath);
+    for (const path of new Set([target.glue, target.wasm, target.imports])) {
+      if (!g || !path?.startsWith('/') || path === target.file || path === REFUSED_PATH) continue;
+      if (IN_TREE.has(path) || isProtected(system, normalizePath(path))) continue;
+      const { path: real, links = [] } = await need(g, 'exec', path, R_OK, { directory: false });
+      rights.paths.push(real, ...links);
+    }
   }
 
   private packageRootIs(path: string): boolean {
@@ -3726,8 +3795,33 @@ export class Launcher {
     return [...roots].sort();
   }
 
-  private async loadedUnder<T>(asked: Planned, load: (planned: Planned) => Promise<T>): Promise<T> {
+  private async loadedAs<T>(
+    given: Planned,
+    { replan, recheck }: Pick<Planned, 'replan' | 'recheck'>,
+    load: (planned: Planned) => Promise<T>
+  ): Promise<T> {
+    let planned = given;
+    for (let tries = 1; ; tries++) {
+      const loaded = await load(planned);
+      const { gen, paths } = planned.rights ?? { gen: 0, paths: [] };
+      const changed = (path: string) =>
+        BIN_ENTRY.test(path) ? this.pathMarks.moved(path, gen) : this.pathMarks.replaced(path, gen);
+      if (!paths.some(changed)) return loaded;
+      if (!replan || tries >= LOAD_TRIES) throw fsError('ENOENT', planned.target.argv0);
+      for (const path of paths) await this.pathMarks.landed(path);
+      const next = await replan();
+      if (!next) throw fsError('ENOENT', planned.target.argv0);
+      planned = next;
+      await recheck?.(planned);
+    }
+  }
+
+  private async loadedUnder<T>(
+    asked: Planned,
+    loads: (planned: Planned) => Promise<T>
+  ): Promise<T> {
     const { replan, recheck } = asked;
+    const load = (planned: Planned) => this.loadedAs(planned, asked, loads);
     let planned = asked;
     let roots = this.packageRoots(planned);
     let stale = false;
@@ -4527,25 +4621,30 @@ export class Launcher {
   private filesFor(
     stack: WriterStack,
     withheld: Withheld | undefined
-  ): Pick<SpawnWasmOptions, 'fs' | 'noLinks' | 'readonlyAt' | 'confined'> {
+  ): Pick<SpawnWasmOptions, 'fs' | 'noLinks' | 'readonlyAt' | 'confined' | 'acts' | 'claims'> {
     const view =
       withheld?.folders && confined(withheld.folders, this.swaps.atLaunch(stack.noLinks));
     const fs = view?.fs ?? this.swaps.atLaunch(stack.fs);
     const noLinks = view?.fs ?? this.swaps.atLaunch(stack.noLinks);
     const prefixes = stack.writer ? [] : this.prefixes;
-    const confinement = view && { confined: view };
+    const shared = {
+      acts: stack.acts,
+      claims: this.pathMarks,
+      ...(view && { confined: view }),
+    };
     if (withheld && !this.dac) {
       return {
         fs: CRON_FENCE.view(fs),
         noLinks: CRON_FENCE.view(noLinks),
+        ...shared,
         readonlyAt: (path) => isProtected(CRON_PATHS, path) || isProtected(prefixes, path),
       };
     }
-    if (prefixes.length === 0) return { fs, noLinks, ...confinement };
+    if (prefixes.length === 0) return { fs, noLinks, ...shared };
     return {
       fs,
       noLinks,
-      ...confinement,
+      ...shared,
       readonlyAt: (path) => isProtected(prefixes, path),
     };
   }
@@ -4885,8 +4984,9 @@ export class Launcher {
       cwdSlot: slot,
       cwdState: this.cwds.stateOf(slot),
       atDirectory: (root, path, op) =>
-        this.pathMarks.metadata(
-          this.rootFs.rootName === undefined ? root : DIRECTORY_NAMESPACE,
+        this.pathMarks.claimed(
+          [],
+          [this.rootFs.rootName === undefined ? root : DIRECTORY_NAMESPACE, path],
           () =>
             this.mounts.atDirectory([root, path], () =>
               this.rootFs.withoutDirectoryChanges ? this.rootFs.withoutDirectoryChanges(op) : op()
@@ -5274,6 +5374,7 @@ export class Launcher {
     ]);
     return {
       port: driver.port1,
+      callsBack: true,
       dispose: () => {
         worker.terminate();
         served.detach();
@@ -5905,6 +6006,12 @@ export class Launcher {
     return folders ? confined(folders, stack.noLinks, { dev: false }).fs : stack.fs;
   }
 
+  claimedFor(tag: string | undefined, folders?: Folders): FileViews {
+    const { noLinks, acts } = this.stackFor(withTag(undefined, tag));
+    const looks = folders ? confined(folders, noLinks, { dev: false }).fs : noLinks;
+    return { looks, acts, claims: this.pathMarks };
+  }
+
   isWriter(tags: readonly string[] | undefined, base = tags?.length ?? 0): boolean {
     if (!tags?.length || base === 0 || this.prefixes.length === 0) return false;
     return tags.every((tag) => this.writerTags.has(tag));
@@ -5915,6 +6022,7 @@ export class Launcher {
       return {
         fs: this.processFs,
         noLinks: this.noLinksFs,
+        acts: this.actsFs,
         nodes: this.nodes,
         unlinked: this.unlinked,
         writer: false,
@@ -6128,6 +6236,7 @@ export class Launcher {
     nodes.retiring = (path) => this.retiring(path);
     nodes.others = () => this.openFiles;
     nodes.gated = (path) => this.unlinked.released(path);
+    nodes.claims = this.pathMarks;
     return nodes;
   }
 
@@ -6218,6 +6327,7 @@ export class Launcher {
     return {
       fs: this.processChain(fs, nodes, unlinked),
       noLinks: this.processChain(noLinks, straightKeys(nodes), unlinked),
+      acts: this.processView(noLinks, straightKeys(nodes), unlinked, true),
       nodes,
       unlinked,
       writer: true,
@@ -6294,13 +6404,28 @@ export class Launcher {
     return this.processChain(fs, nodes, this.unlinked);
   }
 
+  private straightViews(noLinks: KernelFs): [KernelFs, KernelFs] {
+    const nodes = straightKeys(this.nodes);
+    const acts = this.processView(noLinks, nodes, this.unlinked, true);
+    return [this.guestChain(noLinks, nodes), acts].map((fs) => this.shielded(fs)) as [
+      KernelFs,
+      KernelFs,
+    ];
+  }
+
   private shielded(fs: KernelFs): KernelFs {
     return this.protection?.view(fs) ?? fs;
   }
 
-  private processView(fs: KernelFs, nodes: VfsNodes, unlinked: UnlinkedKeeper): KernelFs {
+  private processView(
+    fs: KernelFs,
+    nodes: VfsNodes,
+    unlinked: UnlinkedKeeper,
+    claimed = false
+  ): KernelFs {
     const kept = keepingOpen(fs, nodes, (path) => this.changes.publish(path));
-    return this.textBusy.view(this.swaps.wrap(unlinked.wrap(kept, (p) => nodes.entryKey(p))));
+    const wrapped = unlinked.wrap(kept, (p) => nodes.entryKey(p), claimed);
+    return this.textBusy.view(this.swaps.wrap(wrapped));
   }
 
   private async startingDirectory(
@@ -6395,6 +6520,7 @@ export class Launcher {
     }
     const { file, parentHops } = entry;
     const plan = async () => {
+      const gen = this.pathMarks.generation();
       const found = await this.plan(file, argv, cwd, scope, {
         reader: credOf(account),
         pid: reserved.pid,
@@ -6403,9 +6529,10 @@ export class Launcher {
         folders,
       });
       if (!(await this.planShown({ file, cwd }, found, folders))) return undefined;
-      await this.mayExec(credOf(account), { file, cwd, pid: 0, tag, folders }, found);
+      const who = { file, cwd, pid: 0, tag, folders };
+      const rights = await this.mayExec(credOf(account), who, found, gen);
       rootWalk.check(this.mounts.rootVersion);
-      return found.planned && { ...found.planned, rootWalk };
+      return found.planned && { ...found.planned, rootWalk, rights };
     };
     const planned = await plan();
     const missingFile = !planned && !(await this.planShown({ file, cwd }, {}, folders));
@@ -6639,31 +6766,30 @@ export class Launcher {
       throw sudoFailure('EINVAL', `sudo: ${String(path)} is not an absolute path`);
     }
     const cred = credOf(caller);
-    const view = folders && confined(folders, stack.noLinks).fs;
-    const walked = await walk(view ?? this.fs, cred, normalizePath(path), true, caller.uid);
-    const real = walked.path;
-    const same = opened.get(real);
-    if (same) return same.retain();
-    try {
+    const g = { ...(this.execGuard(cred, 0, undefined, folders) as Guard), links: caller.uid };
+    const owner = { uid: caller.uid, gid: caller.gid, mode: OUTPUT_MODE };
+    const check = async () => {
+      const walked = await walk(g.fs, cred, normalizePath(path), true, caller.uid);
       if (walked.denied !== undefined) throw fsError('EACCES', path);
-      const g = this.execGuard(cred, 0, undefined, folders) as Guard;
-      await writable({ ...g, links: caller.uid }, 'open', real);
-      const owner = { uid: caller.uid, gid: caller.gid, mode: OUTPUT_MODE };
-      await (view ?? stack.noLinks).writeFile(real, new Uint8Array(0), owner);
+      const { path: at } = await writable(g, 'open', walked.path);
+      if (folders && !folders.has(at)) throw fsError('ENOENT', path);
+      return { names: [at] };
+    };
+    const open = async ({ names: [at = ''] }: { names: string[] }) => {
+      const same = opened.get(at);
+      if (same) return same.retain();
+      await stack.acts.writeFile(at, new Uint8Array(0), owner);
+      if (!(await stack.noLinks.lstat(at)).isFile) throw fsError('EACCES', path);
+      const file = vfsFile(stack.noLinks, { path: at, flags: O_WRONLY, position: 0 }, stack.nodes);
+      opened.set(at, file);
+      return file;
+    };
+    try {
+      return await acting(this.pathMarks, [normalizePath(path)], check, open);
     } catch (err) {
       const code = sudoCause(err);
       throw sudoFailure(code, `sudo: ${path}: ${ERRNO_TEXT[code] ?? code}`);
     }
-    const at = { path: real, flags: O_WRONLY, position: 0 };
-    const file = vfsFile(view ? stack.noLinks : stack.fs, at, stack.nodes);
-    const again = await walk(view ?? this.fs, cred, real, true, caller.uid);
-    const st = await stack.noLinks.lstat(real).catch(() => undefined);
-    if (again.path !== real || again.denied !== undefined || !st?.isFile) {
-      await file.release();
-      throw sudoFailure('EACCES', `sudo: ${path} changed while it was opened`);
-    }
-    opened.set(real, file);
-    return file;
   }
 }
 

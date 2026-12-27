@@ -1361,7 +1361,7 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
     ),
     ...moreFileImports(ctx, state, str),
   };
-  return routedFiles(ctx, table, (saved, fn) => {
+  const routed = routedFiles(ctx, table, (saved, fn) => {
     const old = names;
     names = saved;
     try {
@@ -1370,6 +1370,20 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
       names = old;
     }
   });
+  return followed(ctx, routed);
+}
+
+function followed(ctx: EmContext, table: WebAssembly.ModuleImports): WebAssembly.ModuleImports {
+  for (const [name, pairs] of [...Object.entries(ALIAS_PATHS), ['utimensat', [[0, 1]]] as const]) {
+    const key = `__syscall_${name}`;
+    const fn = table[key] as (...args: number[]) => number;
+    table[key] = (...args: number[]) => {
+      const dirs: number[] = [];
+      for (const [fd] of pairs) if (fd !== -1) dirs.push(args[fd] as number);
+      return ctx.cwd.following(() => fn(...args), dirs);
+    };
+  }
+  return table;
 }
 
 function aliasOperand(ctx: EmContext, dirfd: number, raw: string): string | undefined {

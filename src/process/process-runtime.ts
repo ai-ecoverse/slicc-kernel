@@ -55,6 +55,7 @@ import { createProcessKernel, inheritedSignals, type ProcessKernel } from './pro
 import {
   devCreations,
   type FdImports,
+  followCwd,
   type GlueSyscalls,
   goneCwdGetcwd,
   type KernelImports,
@@ -585,6 +586,12 @@ const GLUE_TRAILER = [
   '};',
   'Module.sliccKernelImports ??= {',
   "  openat: typeof ___syscall_openat === 'function' ? ___syscall_openat : undefined,",
+  "  chdir: typeof ___syscall_chdir === 'function' ? ___syscall_chdir : undefined,",
+  "  chmod: typeof ___syscall_chmod === 'function' ? ___syscall_chmod : undefined,",
+  "  stat64: typeof ___syscall_stat64 === 'function' ? ___syscall_stat64 : undefined,",
+  "  lstat64: typeof ___syscall_lstat64 === 'function' ? ___syscall_lstat64 : undefined,",
+  "  statfs64: typeof ___syscall_statfs64 === 'function' ? ___syscall_statfs64 : undefined,",
+  "  rmdir: typeof ___syscall_rmdir === 'function' ? ___syscall_rmdir : undefined,",
   "  open: typeof ___syscall_open === 'function' ? ___syscall_open : undefined,",
   "  mkdir: typeof ___syscall_mkdir === 'function' ? ___syscall_mkdir : undefined,",
   "  mknod: typeof ___syscall_mknod === 'function' ? ___syscall_mknod : undefined,",
@@ -838,6 +845,7 @@ function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: Wrap
   const glue = ownValue<FdImports>(module, 'sliccFdImports');
   syncFsync(imports, fsOf, glue);
   positionalIo(imports, { glue, fs: fsOf, sys, memory });
+  followCwd(imports, fsOf, kernelGlue);
   const grown = () => publishMemory(init.sab, memory()?.buffer.byteLength ?? 0);
   reportGrowth(imports, grown, kernelGlue);
   holdWhileStopped(imports, new Int32Array(init.sab, 0, SAB_HEADER_I32), kernelGlue, deps.poll);

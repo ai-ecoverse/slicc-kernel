@@ -321,6 +321,27 @@ test('two renames over a held file from another tab whose requests overlap at th
   assert.equal(h.stdout, 'old kept\n');
 });
 
+test('while a rename over a file that another tab holds waits for that tab, a program here still reads the file it has open', {
+  timeout: 900_000,
+}, async (t) => {
+  const dir = '/root/pk9';
+  const { page, other } = await setup(t, dir);
+  while (!(await sh(other, 'cat /proc/sys/kernel/slicc_peer_held')).stdout.includes(`${dir}/f`))
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  await steer(page, { set: { freeze: true } });
+  const script = `cd ${dir} && echo A > a && exec 3< f && { mv a f; echo "rc=$?" > moved; } & cd ${dir}; exec 3< f; sleep 0.5; read -r x <&3; [ -e moved ] && x="late $x"; echo "$x" > read; wait; cat moved read f`;
+  const both = other.evaluate((s) => window.kernel.run(['bash', '-c', s], { cwd: '/' }), script);
+  const there = () => other.evaluate((p) => window.opfs.exists(p), `${dir.slice(1)}/read`);
+  const until = Date.now() + 8000;
+  while (Date.now() < until && !(await there())) await new Promise((r) => setTimeout(r, 20));
+  const early = await there();
+  await steer(page, { thaw: true });
+  const r = await both;
+  assert.deepEqual([early, r.stdout, r.stderr], [true, 'rc=0\nold\nA\n', '']);
+  await sh(page, `: > ${dir}/go`);
+  assert.equal((await page.evaluate(() => window.holder)).stdout, 'old kept\n');
+});
+
 for (const occupy of [false, true]) {
   test(`a rename over another tab's held file that fails after the file was set aside ${occupy ? 'leaves it kept for the holder when its name was taken meanwhile' : 'puts it back, and the holder reads it there'} (#1608 d, guard)`, {
     timeout: 900_000,

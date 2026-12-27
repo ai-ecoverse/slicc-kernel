@@ -9,7 +9,7 @@ import { localCpuNanos } from '../../kernel/cpu-clock.ts';
 import { type Cred, type CredChange, MAX_GROUPS } from '../../kernel/cred.ts';
 import { DEVICE_NAME, type DeviceMetaChange } from '../../kernel/devices.ts';
 import type { DeviceMeta, KernelFdKind } from '../../kernel/fd-table.ts';
-import type { HeldCwd } from '../../kernel/held-cwd.ts';
+import { followingCwd, type HeldCwd } from '../../kernel/held-cwd.ts';
 import type { ProcOwner } from '../../kernel/proc-info.ts';
 import type { FdInfo } from '../../kernel/process.ts';
 import { prlimitAt, type Rlimit } from '../../kernel/rlimits.ts';
@@ -196,6 +196,25 @@ const METADATA_PATHS = {
   path_chmod: 1,
   path_mkfifo: 1,
   path_copy_file: [
+    [0, 1],
+    [3, 4],
+  ],
+} as const;
+
+const PREVIEW_PATHS = {
+  path_open: 2,
+  path_filestat_get: 2,
+  path_filestat_set_times: 2,
+  path_create_directory: 1,
+  path_remove_directory: 1,
+  path_unlink_file: 1,
+  path_readlink: 1,
+  path_symlink: [[2, 3]],
+  path_link: [
+    [0, 2],
+    [4, 5],
+  ],
+  path_rename: [
     [0, 1],
     [3, 4],
   ],
@@ -641,6 +660,25 @@ export class WasiHost {
           return { dir: args[dir] as number, p, l, raw: this.mem.path(p, l) };
         });
         return this.withRoutes(operands, () => fn(...args));
+      };
+    }
+    return table;
+  }
+
+  followed(
+    table: Record<string, WasiFunction>,
+    paths: Record<string, PathSlots>
+  ): Record<string, WasiFunction> {
+    for (const [name, spec] of Object.entries(paths)) {
+      const fn = table[name] as (...args: never[]) => number;
+      const dirs = typeof spec === 'number' ? [0] : spec.map(([dir]) => dir);
+      table[name] = (...args: never[]) => {
+        const at = () => {
+          const from = [this.fds.cwd() ?? ''];
+          for (const dir of dirs) from.push(this.fds.directoryAt(args[dir] as number));
+          return from.join('\0');
+        };
+        return followingCwd(at, E.NOENT, () => fn(...args));
       };
     }
     return table;
@@ -1194,7 +1232,7 @@ export class WasiHost {
         mem.view().setUint32(out, mode, true);
       },
     };
-    return wrap(this.routedImports(table, METADATA_PATHS));
+    return this.followed(wrap(this.routedImports(table, METADATA_PATHS)), METADATA_PATHS);
   }
 
   private kernelMetaFd(ref: FdRef): boolean {
@@ -1549,32 +1587,16 @@ export class WasiHost {
   }
 
   imports(): Record<string, WasiFunction> {
-    this.cache ??= wrap({
+    const table = () => ({
       ...this.processImports(),
       ...this.ioImports(),
       ...this.statImports(),
-      ...this.routedImports(this.pathImports(), {
-        path_open: 2,
-        path_filestat_get: 2,
-        path_filestat_set_times: 2,
-        path_create_directory: 1,
-        path_remove_directory: 1,
-        path_unlink_file: 1,
-        path_readlink: 1,
-        path_symlink: [[2, 3]],
-        path_link: [
-          [0, 2],
-          [4, 5],
-        ],
-        path_rename: [
-          [0, 1],
-          [3, 4],
-        ],
-      }),
+      ...this.routedImports(this.pathImports(), PREVIEW_PATHS),
       ...this.socketImports(),
       poll_oneoff: (inPtr: number, outPtr: number, n: number, nevents: number) =>
         this.poll(inPtr, outPtr, n, nevents),
     });
+    this.cache ??= this.followed(wrap(table()), PREVIEW_PATHS);
     return this.cache;
   }
 

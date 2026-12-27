@@ -63,6 +63,7 @@ export interface OpenedDriver {
   onCrash?(listener: (error: Error) => void): void;
   present?(): boolean;
   idle?: true;
+  callsBack?: true;
 }
 
 export interface MountDeps {
@@ -92,6 +93,7 @@ interface Mount extends MountEntry {
   lists: Map<string, Cached<DriverEntry[]>>;
   epoch: number;
   owners: boolean;
+  callsBack: boolean;
   dispose(): void;
   present?(): boolean;
 }
@@ -845,6 +847,11 @@ export class MountTable {
     return found !== undefined && readonly(found.mount);
   }
 
+  stuck(target: string): boolean {
+    const mount = this.mounts.get(target);
+    return mount?.callsBack === true && mount.conn.stuck();
+  }
+
   locate(path: string): { mount: Mount; rel: string } | undefined {
     let best: Mount | undefined;
     for (const mount of this.mounts.values()) {
@@ -935,6 +942,7 @@ export class MountTable {
       lists: new Map(),
       epoch: 0,
       owners: this.deps.owners === true,
+      callsBack: opened.callsBack === true,
       dispose: () => opened.dispose(),
       ...(opened.present ? { present: opened.present } : {}),
     };

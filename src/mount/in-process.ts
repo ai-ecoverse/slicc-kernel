@@ -32,6 +32,7 @@ export function openInProcess(
   driver.served?.(served);
   return {
     port: port1,
+    callsBack: true,
     dispose: () => {
       port1.close();
       port2.close();

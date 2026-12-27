@@ -269,7 +269,7 @@ test('a detached OPFS parent refuses a checked file or FIFO without creating a c
         dir === parent ? Promise.resolve(null) : resolve(dir)
       );
     },
-    `check('ESTALE',()=>create('/tmp/held-file-parent/file'));check('ESTALE',()=>fifo('/tmp/held-file-parent/pipe'));`
+    `check('ENOENT',()=>create('/tmp/held-file-parent/file'));check('ENOENT',()=>fifo('/tmp/held-file-parent/pipe'));`
   );
   assert.deepEqual(await Array.fromAsync(parent.keys()), ['kept']);
 });

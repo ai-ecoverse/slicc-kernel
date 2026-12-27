@@ -1,6 +1,13 @@
 import { W_OK } from '../fs/access.ts';
-import { type Guard, inParent, need } from '../fs/dac.ts';
-import { type FsStat, type KernelFs, type NewOwner, normalizePath } from '../fs/types.ts';
+import { acting, type Claims, looking } from '../fs/acting.ts';
+import { exclusiveEntryTarget, type Guard, inParent, need } from '../fs/dac.ts';
+import {
+  type CheckedParent,
+  type FsStat,
+  type KernelFs,
+  type NewOwner,
+  normalizePath,
+} from '../fs/types.ts';
 import { KernelError } from './fd-table.ts';
 import type { SockAddr, SocketName } from './socket.ts';
 
@@ -18,7 +25,10 @@ export type SocketNameFs = Pick<KernelFs, 'stat' | 'lstat' | 'chmod' | 'rm'>;
 export interface SocketNameDeps {
   fs: SocketNameFs;
   guard(): Guard | undefined;
-  create(path: string, owner: NewOwner): Promise<void>;
+  create(path: string, owner: NewOwner, into?: CheckedParent): Promise<void>;
+  claimed?:
+    | { fs: SocketNameFs; claims: Claims; within(path: string, create?: boolean): string }
+    | undefined;
   owner(): NewOwner;
   owners: boolean;
 }
@@ -42,24 +52,51 @@ export function socketNames(deps: SocketNameDeps): SocketNames {
     async make(path) {
       const g = deps.guard();
       const owner = deps.owner();
+      const bound = async (at: string, names: SocketNameFs, into?: CheckedParent) => {
+        await deps.create(at, owner, into).catch((err: unknown) => {
+          throw codeOf(err) === 'EEXIST' ? new KernelError('EADDRINUSE') : err;
+        });
+        const remove = () => fs.rm(at, { file: true }).catch(() => undefined);
+        try {
+          if (!deps.owners && owner.mode !== undefined) await names.chmod(at, owner.mode, true);
+          return { ...nameOf(await names.lstat(at)), remove };
+        } catch (err) {
+          await names.rm(at, { file: true }).catch(() => undefined);
+          throw err;
+        }
+      };
+      const { claimed } = deps;
+      if (g && claimed) {
+        const check = async () => {
+          const target = await exclusiveEntryTarget(g, 'create', path);
+          return { ...target, names: [claimed.within(target.path, true)] };
+        };
+        return acting(claimed.claims, [path], check, ({ path: at, createIn }) =>
+          bound(at, claimed.fs, createIn)
+        ).catch((err: unknown) => {
+          throw codeOf(err) === 'EEXIST' ? new KernelError('EADDRINUSE') : err;
+        });
+      }
       try {
         if (g) await inParent(g, 'bind', path, 'exclusive');
-        await deps.create(path, owner);
       } catch (err) {
         if (codeOf(err) === 'EEXIST') throw new KernelError('EADDRINUSE');
         throw err;
       }
-      const remove = () => fs.rm(path, { file: true }).catch(() => undefined);
-      try {
-        if (!deps.owners && owner.mode !== undefined) await fs.chmod(path, owner.mode, true);
-        return { ...nameOf(await fs.lstat(path)), remove };
-      } catch (err) {
-        await remove();
-        throw err;
-      }
+      return bound(path, fs);
     },
     async find(path) {
       const g = deps.guard();
+      const { claimed } = deps;
+      if (g && claimed) {
+        const check = async () => ({
+          files: [
+            claimed.within((await need(g, 'connect', path, W_OK, { directory: false })).path),
+          ],
+        });
+        const look = ({ files }: { files: string[] }) => claimed.fs.stat(files[0] as string);
+        return nameOf(await looking(claimed.claims, [path], check, look));
+      }
       if (g) await need(g, 'connect', path, W_OK, { directory: false });
       return nameOf(await fs.stat(path));
     },

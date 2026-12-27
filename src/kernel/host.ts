@@ -1,4 +1,5 @@
 import { headerNotified } from '../async/header-hook.ts';
+import type { Claims } from '../fs/acting.ts';
 import { ChangeView } from '../fs/changes.ts';
 import { Created, type Dac } from '../fs/dac.ts';
 import type { Confined } from '../fs/folders.ts';
@@ -161,6 +162,8 @@ export interface SpawnWasmOptions {
   fds: FdTable;
   fs: SyncFsTokenEntry['fs'];
   noLinks: SyncFsTokenEntry['fs'];
+  acts?: SyncFsTokenEntry['fs'];
+  claims?: Claims;
   confined?: Confined | undefined;
   createWorker: () => WasmWorkerLike;
   onError?: (message: string) => void;
@@ -634,6 +637,8 @@ function holdingToken(
     ...(opts.changes ? { changes: new ChangeView(opts.changes) } : {}),
     fs: opts.fs,
     noLinks: opts.noLinks,
+    acts: opts.acts,
+    claims: opts.claims,
     ...(opts.confined ? { confined: opts.confined } : {}),
     cwd: opts.cwd,
     holdsMount: opts.holdsMount,
@@ -713,6 +718,8 @@ export function processOptions(
     ...(opts.readonlyAt ? { readonlyAt: opts.readonlyAt } : {}),
     ...(opts.source ? { source: opts.source } : {}),
     noLinks: opts.noLinks,
+    acts: opts.acts,
+    claims: opts.claims,
     confined: opts.confined,
     ...(opts.dac ? { guard: { dac: opts.dac, fs: opts.fs, created, ...linksOf(opts) } } : {}),
     ...(opts.identity ? { identity: opts.identity } : {}),
@@ -858,7 +865,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   const blocked = opts.fork?.wasi?.blocked ?? opts.blocked;
   if (blocked && anyBlocked(blocked) && opts.program.abi === 'wasi') storeBlocked(header, blocked);
   const threadSignals = new ThreadTable<ThreadSignals>(opts.program.abi === 'wasi');
-  const created = new Created();
+  const created = new Created(opts.claims);
   const process: WasmProcess = new WasmProcess(
     opts.pid,
     opts.fds,

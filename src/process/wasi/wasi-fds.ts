@@ -499,6 +499,11 @@ export class WasiFds {
     return e as Extract<WasiEntry, { type: 'dir' }> & { preopen: string };
   }
 
+  directoryAt(fd: number): string {
+    const e = this.find(fd);
+    return e?.type === 'dir' && e.preopen === undefined ? this.dir(fd).path : '';
+  }
+
   dir(fd: number): Extract<WasiEntry, { type: 'dir' }> {
     const e = this.get(fd);
     if (e.type !== 'dir') throw new WasiError('ENOTDIR');
