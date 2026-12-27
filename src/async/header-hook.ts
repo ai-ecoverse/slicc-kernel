@@ -13,6 +13,9 @@ export function watchHeader(sab: SharedArrayBuffer, watcher: HeaderWatcher): () 
   };
 }
 
+export const headerWatched = (header: Int32Array): boolean =>
+  watching > 0 && watchers.has(header.buffer);
+
 export function headerNotified(header: Int32Array, index: number, bits = 0): void {
   if (watching === 0) return;
   watchers.get(header.buffer)?.(index, bits);

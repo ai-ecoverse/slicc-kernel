@@ -82,8 +82,8 @@
    LiveThreadsTight, and holds because ids are bounded: a start could miss the free slot again
    and again only while other threads keep starting and ending. Left out: a postMessage that
    throws, after which the start's place and slot stay taken and a signal to it is answered ESRCH
-   after START_WAIT_MS; more than one signal at a time, and masks; and the kernel's own
-   count of a process's threads (spawnThread in
+   after START_WAIT_MS; more than one signal at a time, and masks; a signal for the process,
+   which SharedSignals has; and the kernel's own count of a process's threads (spawnThread in
    src/kernel/host.ts). On the async host the same functions run with fewer interleavings,
    because its threads take turns in one realm.
 
@@ -92,7 +92,8 @@
      src/process/wasi/wasi-threads.ts WasiThreads.constructor 36b0623d
      src/process/wasi/wasi-threads.ts WasiThreads.spawn 35c70d14
      src/process/wasi/wasi-threads.ts WasiThreads.exited 4b39a2ba
-     src/process/wasi/wasi-threads.ts WasiThreads.alive ab88d8ec
+     src/process/wasi/wasi-threads.ts WasiThreads.alive 2af07dcc
+     src/process/wasi/wasi-threads.ts holdsThread 30ccd489
      src/process/wasi/wasi-threads.ts WasiThreads.swapLive a6bd7732
      src/process/wasi/wasi-threads.ts threadCap 707da379
      src/kernel/protocol.ts WASM_MAX_THREADS 81e69d5b
@@ -103,11 +104,11 @@
      src/kernel/thread-table.ts ThreadTable.alive 127eb4d3
      src/kernel/thread-table.ts ThreadTable.started 36439477
      src/kernel/process.ts WasmProcess.threadKill 71a6d246
-     src/kernel/host.ts threadHooks a8140fbf
-     src/kernel/host.ts killThread 18d88cc3
-     src/process/process-signals.ts SignalGate.release 78aac027
-     src/process/process-signals.ts SignalGate.deliver bf303fa3
-     src/process/wasi/wasi-runtime.ts kernelOf 391ccd91
+     src/kernel/host.ts threadHooks 13cc264c
+     src/kernel/host.ts killThread 693f6ddb
+     src/process/process-signals.ts SignalGate.release 1a69de18
+     src/process/process-signals.ts SignalGate.deliver 985c70d3
+     src/process/wasi/wasi-runtime.ts kernelOf 7dc8b786
      src/process/wasi/wasi-runtime.ts mainThreads 59bc5d74
      src/process/wasi/wasi-runtime.ts runWasiThread 457b5351
 *)

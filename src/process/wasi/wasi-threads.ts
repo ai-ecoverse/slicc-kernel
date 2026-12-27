@@ -25,6 +25,12 @@ export function threadCap(env: Readonly<Record<string, string>>): number {
   return asked >= 1 ? Math.min(asked, WASM_MAX_THREADS) : WASM_DEFAULT_THREADS;
 }
 
+export function holdsThread(ids: Int32Array, tid: number): boolean {
+  for (let i = 0; i < WASM_MAX_THREADS; i++)
+    if (Atomics.load(ids, LIVE_TIDS + i) === tid) return true;
+  return false;
+}
+
 export class WasiThreads {
   readonly ids: Int32Array;
 
@@ -93,10 +99,7 @@ export class WasiThreads {
   }
 
   alive(tid: number): boolean {
-    if (tid === MAIN_TID) return true;
-    for (let i = 0; tid > 0 && i < WASM_MAX_THREADS; i++)
-      if (Atomics.load(this.ids, LIVE_TIDS + i) === tid) return true;
-    return false;
+    return tid === MAIN_TID || (tid > 0 && holdsThread(this.ids, tid));
   }
 
   private swapLive(from: number, to: number): void {

@@ -60,6 +60,7 @@ export interface SyncSabTransport {
     sink?: Uint8Array
   ): SyncFsResult;
   publish?(): void;
+  wakeOn?(taken: () => boolean): void;
 }
 
 export type AtomicsWaitLike = (

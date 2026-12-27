@@ -5,7 +5,9 @@ import {
   SAB_I_BLOCKED,
   SAB_I_KILLED,
   SAB_I_SIGNALS,
+  SAB_I_TAKES,
   SAB_I_TIMERS,
+  takeShared,
 } from '../realm/sync-sab-wire.ts';
 
 export interface SignalMasks {
@@ -59,6 +61,8 @@ export class SignalGate {
 
   private readonly hooks: SignalHooks;
 
+  private readonly process: Int32Array | undefined;
+
   constructor(
     raw: SyncSabTransport,
 
@@ -66,7 +70,9 @@ export class SignalGate {
 
     hooks: SignalHooks,
 
-    held = false
+    held = false,
+
+    process?: Int32Array
   ) {
     this.raw = raw;
 
@@ -74,8 +80,16 @@ export class SignalGate {
 
     this.hooks = hooks;
 
+    this.process = process;
+
     this.held = held;
     if (held) this.reported = undefined;
+    if (process) raw.wakeOn?.(() => this.share());
+  }
+
+  private share(): boolean {
+    if (!this.process || this.quieted > 0 || this.held) return false;
+    return takeShared(this.process, this.header);
   }
 
   transport(): SyncSabTransport {
@@ -110,6 +124,12 @@ export class SignalGate {
 
   release(): void {
     this.held = false;
+    this.opens();
+  }
+
+  private opens(): void {
+    const open = !this.held && this.quieted === 0;
+    if (this.process) Atomics.store(this.header, SAB_I_TAKES, open ? 1 : 0);
   }
 
   deliveries(): number {
@@ -157,15 +177,18 @@ export class SignalGate {
 
   quiet<T>(fn: () => T): T {
     this.quieted++;
+    this.opens();
     try {
       return fn();
     } finally {
       this.quieted--;
+      this.opens();
     }
   }
 
-  interrupt(): boolean {
+  interrupt(own = false): boolean {
     this.report();
+    if (!own) this.share();
     const header = this.header;
     const pending =
       (Atomics.load(header, SAB_I_SIGNALS) & ~Atomics.load(header, SAB_I_BLOCKED)) |
@@ -175,7 +198,7 @@ export class SignalGate {
     if (this.entering === 0) this.raised = this.quieted > 0 ? -1 : 0;
     this.entering++;
     try {
-      this.deliver();
+      this.deliver(true);
     } finally {
       this.entering--;
     }
@@ -186,8 +209,9 @@ export class SignalGate {
     return this.raised;
   }
 
-  deliver(): void {
+  deliver(own = false): void {
     if (this.quieted > 0 || this.held) return;
+    if (!own) this.share();
     const killed = Atomics.load(this.header, SAB_I_KILLED);
     if (killed !== 0 && !this.unwinding && this.hooks.killed) {
       this.unwinding = true;

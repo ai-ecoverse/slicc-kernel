@@ -7,6 +7,7 @@ import {
   SAB_I_SIGNALS,
   SAB_I_STOP,
   storeBlocked,
+  takeShared,
 } from '../../realm/sync-sab-wire.ts';
 import { E } from './wasi-abi.ts';
 
@@ -75,7 +76,7 @@ export class WasiSigmask {
     const now = kernelBits(this.lo);
     storeBlocked(this.header, [now, this.hi]);
     this.published?.();
-    this.adopt(now);
+    this.adopt();
     if ((Atomics.load(this.header, SAB_I_SIGNALS) & ~now) !== 0) this.deliver();
     return E.SUCCESS;
   }
@@ -87,21 +88,16 @@ export class WasiSigmask {
     const now = kernelBits(this.lo);
     storeBlocked(this.header, [now, this.hi]);
     this.published?.();
-    this.adopt(now);
+    this.adopt();
     return old;
   }
 
-  private adopt(now: number): void {
-    const process = this.process;
-    if (!process) return;
-    const offered =
-      Atomics.load(process, SAB_I_SIGNALS) & Atomics.load(process, SAB_I_BLOCKED) & ~now;
-    if (offered === 0) return;
-    const taken = Atomics.and(process, SAB_I_SIGNALS, ~offered) & offered;
-    if (taken !== 0) Atomics.or(this.header, SAB_I_SIGNALS, taken);
+  private adopt(): void {
+    if (this.process) takeShared(this.process, this.header);
   }
 
   private unblocked(): boolean {
+    this.adopt();
     const now = Atomics.load(this.header, SAB_I_BLOCKED);
     return (Atomics.load(this.header, SAB_I_SIGNALS) & ~now) !== 0;
   }

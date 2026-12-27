@@ -8,6 +8,7 @@ import {
   SAB_HEADER_BYTES,
   SAB_HEADER_I32,
   SAB_I_ASYNC,
+  SAB_I_AWAITED,
   SAB_I_BLOCKED,
   SAB_I_BLOCKED_HI,
   SAB_I_KILLED,
@@ -190,6 +191,7 @@ class Mirrors {
     Atomics.store(header, SAB_I_KILLED, m.killed);
     Atomics.store(header, SAB_I_ASYNC, m.async);
     Atomics.store(header, SAB_I_STOP, m.stop);
+    Atomics.store(header, SAB_I_AWAITED, m.awaited ?? 0);
     Atomics.store(this.clock, CLOCK_BLOCKED, BigInt(m.clock));
     if (this.changesView) applyRuns(this.changesView, m.changes);
     if (this.cwdsView) applyRuns(this.cwdsView, m.cwds);

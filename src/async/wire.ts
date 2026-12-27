@@ -70,6 +70,7 @@ export interface ProcessWords {
 }
 
 export interface MirrorUpdate {
+  awaited?: number;
   seq: number;
   signals: number;
   timers: number;
