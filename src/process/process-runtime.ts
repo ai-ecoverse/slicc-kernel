@@ -941,6 +941,12 @@ function ownDirs(
   useSysfs(Fs as unknown as SysFs, sys);
 }
 
+function specialFiles(Fs: ProcessFs, streams: KernelStreams, sys: ProcessSys): void {
+  useDevFd(Fs, (stream, flags) => streams.reopenFile(stream, flags), sys.procFdOwner);
+  useDevRemoval(Fs);
+  useFifoOpens(Fs, (stream, path) => streams.attachFifo(stream, path));
+}
+
 export async function runWasmProcess(
   init: WasmProcessInitMsg,
   port: SabPostLike,
@@ -1076,9 +1082,8 @@ export async function runWasmProcess(
   limitStreams(running.FS, () => loadNofile(header), pipefs);
   streams.useControllingTerminal();
   streams.useKernelFdMetadata();
-  useDevFd(running.FS, (stream, flags) => streams.reopenFile(stream, flags), sys.procFdOwner);
-  useDevRemoval(running.FS);
-  useFifoOpens(running.FS, (stream, path) => streams.attachFifo(stream, path));
+  specialFiles(running.FS, streams, sys);
+  vfs.enterCwd();
   useFileMmap(running.FS, {
     sys,
     memory: () => memory,
