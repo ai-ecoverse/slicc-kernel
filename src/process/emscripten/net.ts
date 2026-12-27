@@ -4,9 +4,22 @@ import { WasiExit } from '../wasi/wasi-host.ts';
 import type { EmContext } from './context.ts';
 import { AT_FDCWD } from './cwd.ts';
 import { EM, EmError, errnoOf } from './errno.ts';
-import { pathName } from './path-name.ts';
+import { pathName, pathText } from './path-name.ts';
 
 const KILLED_BY_SIGPIPE = 128 + SIG.PIPE;
+
+const AF_UNIX = 1;
+const AF_INET = 2;
+const SOCK_STREAM = 1;
+const SOCK_NONBLOCK = 0o4000;
+const SOCK_CLOEXEC = 0o2000000;
+const IPPROTO_TCP = 6;
+const SUN_PATH = 2;
+const SOCKADDR_UN = 110;
+const SOCKADDR_IN = 16;
+const MSG_DONTWAIT = 0x40;
+const MSG_NOSIGNAL = 0x4000;
+const MSG_HINTS = 0x80 | 0x800 | 0x8000;
 
 function guard(ctx: EmContext, op: () => number): number {
   for (;;) {
@@ -37,6 +50,60 @@ function install(ctx: EmContext, fd: number, nonblock: boolean, cloexec: boolean
   return fd;
 }
 
+function openStream(ctx: EmContext, unix: boolean, nonblock: boolean, cloexec: boolean): number {
+  const fd = ctx.call({ op: 'sock-open', domain: unix ? 'unix' : 'inet' }) as number;
+  return install(ctx, fd, nonblock, cloexec);
+}
+
+function connect(ctx: EmContext, fd: number, addr: SockAddr): void {
+  ctx.call({ op: 'sock-connect', fd, addr: resolved(ctx, addr), nonblock: false });
+}
+
+function readSockaddr(ctx: EmContext, at: number, len: number): SockAddr {
+  if (len < SUN_PATH) throw new EmError(EM.INVAL);
+  const family = ctx.mem.view().getUint16(at, true);
+  if (family === AF_UNIX) {
+    if (len === SUN_PATH || len > SOCKADDR_UN) throw new EmError(EM.INVAL);
+    const name = ctx.mem.bytes(at + SUN_PATH, len - SUN_PATH);
+    const end = name.indexOf(0);
+    return { family: 'unix', path: pathText(end > 0 ? name.subarray(0, end) : name) };
+  }
+  if (family !== AF_INET) throw new EmError(EM.AFNOSUPPORT);
+  if (len < SOCKADDR_IN) throw new EmError(EM.INVAL);
+  const host = ctx.mem.bytes(at + 4, 4).join('.');
+  return { family: 'inet', host, port: ctx.mem.view().getUint16(at + 2) };
+}
+
+function gathered(ctx: EmContext, iov: number, count: number): Uint8Array {
+  const v = ctx.mem.view();
+  const parts: Uint8Array[] = [];
+  for (let i = 0; i < count; i++)
+    parts.push(ctx.mem.bytes(v.getUint32(iov + i * 8, true), v.getUint32(iov + i * 8 + 4, true)));
+  const out = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+function send(
+  ctx: EmContext,
+  fd: number,
+  bytes: Uint8Array,
+  nonblock: boolean,
+  nosignal: boolean
+): number {
+  try {
+    return ctx.sys.write(fd, bytes, { nonblock });
+  } catch (err) {
+    const broken = (err as { code?: unknown }).code === 'EPIPE';
+    if (broken && !nosignal && !sigpipeSpared(ctx)) throw new WasiExit(KILLED_BY_SIGPIPE);
+    throw err;
+  }
+}
+
 function writeAddr(ctx: EmContext, out: number, a: SockAddr | undefined): void {
   if (!a) return;
   const v = ctx.mem.view();
@@ -61,9 +128,30 @@ export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
   return {
     slicc_net_ready: () => 1,
     slicc_socket_js: (unix: number, nonblock: number, cloexec: number) =>
+      guard(ctx, () => openStream(ctx, !!unix, !!nonblock, !!cloexec)),
+    __syscall_socket: (domain: number, type: number, protocol: number) =>
       guard(ctx, () => {
-        const fd = json({ op: 'sock-open', domain: unix ? 'unix' : 'inet' }) as number;
-        return install(ctx, fd, !!nonblock, !!cloexec);
+        if (domain !== AF_UNIX && domain !== AF_INET) return -EM.AFNOSUPPORT;
+        const known = protocol === 0 || (domain === AF_INET && protocol === IPPROTO_TCP);
+        if (!known || (type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) !== SOCK_STREAM)
+          return -EM.PROTONOSUPPORT;
+        const [nonblock, cloexec] = [(type & SOCK_NONBLOCK) !== 0, (type & SOCK_CLOEXEC) !== 0];
+        return openStream(ctx, domain === AF_UNIX, nonblock, cloexec);
+      }),
+    __syscall_connect: (fd: number, addr: number, len: number) =>
+      guard(ctx, () => {
+        socketFd(ctx, fd);
+        connect(ctx, fd, readSockaddr(ctx, addr, len));
+        return 0;
+      }),
+    __syscall_sendmsg: (fd: number, msg: number, flags: number) =>
+      guard(ctx, () => {
+        socketFd(ctx, fd);
+        if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_HINTS)) return -EM.NOTSUP;
+        const v = mem.view();
+        if (v.getUint32(msg + 20, true) !== 0) return -EM.NOTSUP;
+        const bytes = gathered(ctx, v.getUint32(msg + 8, true), v.getInt32(msg + 12, true));
+        return send(ctx, fd, bytes, (flags & MSG_DONTWAIT) !== 0, (flags & MSG_NOSIGNAL) !== 0);
       }),
     slicc_bind_js: (
       fd: number,
@@ -71,7 +159,7 @@ export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
       ip: number,
       port: number,
       path: number,
-      connect: number
+      dial: number
     ) =>
       guard(ctx, () => {
         const host = [ip >>> 24, (ip >>> 16) & 255, (ip >>> 8) & 255, ip & 255].join('.');
@@ -80,9 +168,8 @@ export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
             ? { family: 'unix', path: pathName(mem, path) }
             : { family: 'inet', host, port };
         socketFd(ctx, fd);
-        const addr = resolved(ctx, given);
-        if (connect) json({ op: 'sock-connect', fd, addr, nonblock: false });
-        else json({ op: 'sock-bind', fd, addr });
+        if (dial) connect(ctx, fd, given);
+        else json({ op: 'sock-bind', fd, addr: resolved(ctx, given) });
         return 0;
       }),
     slicc_socketpair_js: (unix: number, nonblock: number, cloexec: number, out: number) =>
@@ -137,14 +224,7 @@ export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
     slicc_send_js: (fd: number, buf: number, len: number, dontwait: number, nosignal: number) =>
       guard(ctx, () => {
         socketFd(ctx, fd);
-        const bytes = mem.bytes(buf, len).slice();
-        try {
-          return ctx.sys.write(fd, bytes, { nonblock: !!dontwait });
-        } catch (err) {
-          const broken = (err as { code?: unknown }).code === 'EPIPE';
-          if (broken && !nosignal && !sigpipeSpared(ctx)) throw new WasiExit(KILLED_BY_SIGPIPE);
-          throw err;
-        }
+        return send(ctx, fd, mem.bytes(buf, len).slice(), !!dontwait, !!nosignal);
       }),
     slicc_recv_js: (fd: number, buf: number, len: number, dontwait: number, peek: number) =>
       guard(ctx, () => {

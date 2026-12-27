@@ -13,6 +13,8 @@ const WNOHANG = 1;
 const WUNTRACED = 2;
 const WCONTINUED = 8;
 
+const SHELL = '/bin/sh';
+
 const IDS = ['ruid', 'euid', 'suid', 'rgid', 'egid', 'sgid'] as const;
 
 export interface ProcState {
@@ -232,6 +234,30 @@ function credOf(ctx: EmContext): Cred {
   return ctx.call({ op: 'proc-cred' }) as Cred;
 }
 
+function currentEnv(ctx: EmContext): Record<string, string> | null {
+  const envp = ctx.environ?.current();
+  return envp === undefined ? null : (envOf(ctx, envp) ?? {});
+}
+
+function system(ctx: EmContext, command: number): number {
+  if (!command) return ctx.host.o.fs.exists(SHELL) ? 1 : 0;
+  const pid = spawnChild(ctx, {
+    file: SHELL,
+    argv: ['sh', '-c', ctx.mem.cString(command)],
+    env: currentEnv(ctx),
+    cwd: null,
+    stdio: [0, 1, 2],
+    actions: [],
+    exec: false,
+  });
+  if (pid < 0) return pid;
+  for (;;) {
+    const waited = kernelWait(ctx, pid, false);
+    if (typeof waited !== 'number') return waited[1];
+    if (waited !== -EM.INTR) return waited;
+  }
+}
+
 export function procImports(ctx: EmContext, state: ProcState): WebAssembly.ModuleImports {
   const { mem } = ctx;
   const cred = ctx.host.sliccImports();
@@ -272,6 +298,7 @@ export function procImports(ctx: EmContext, state: ProcState): WebAssembly.Modul
       if (statusPtr && r[0] > 0) mem.view().setInt32(statusPtr, r[1], true);
       return r[0];
     },
+    _emscripten_system: negated((command: number) => system(ctx, command)),
     slicc_exec_detach: () => 0,
     slicc_exec_wait_js: (pid: number) => execWait(ctx, pid),
     slicc_execve_js: negated((path: number, argv: number, envp: number) => {
