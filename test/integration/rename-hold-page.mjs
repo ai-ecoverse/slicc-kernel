@@ -9,12 +9,16 @@ export const start = (page, moves) =>
         await window.kernel.users.add({ name });
   }, moves);
 
-export const holdMoves = async (page) => {
-  await page.evaluate(() => {
-    window.steps = new Set();
-    window.channel = new BroadcastChannel('hold-move');
-    window.channel.onmessage = ({ data }) => window.steps.add(data);
-    window.channel.postMessage('hold');
-  });
-  await page.until(() => window.steps.has('holding'));
+export const tell = async (page, message, answer) => {
+  await page.evaluate((data) => {
+    window.steps ??= new Set();
+    if (!window.channel) {
+      window.channel = new BroadcastChannel('hold-move');
+      window.channel.onmessage = ({ data }) => window.steps.add(data);
+    }
+    window.channel.postMessage(data);
+  }, message);
+  await page.until((expected) => window.steps.has(expected), answer);
 };
+
+export const holdMoves = (page) => tell(page, 'hold', 'holding');

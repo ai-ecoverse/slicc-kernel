@@ -64,7 +64,7 @@
    src/kernel/fifo.ts FifoTable.end bef9908a
    src/launcher.ts Launcher.heldFor 42fe4f9d
    src/fs/opfs.ts OpfsFs.directoryChange dd0d524b
-   src/fs/opfs.ts OpfsFs.directoryNamespace 7de314c8
+   src/fs/opfs.ts OpfsFs.directoryNamespace f772e7f7
 *)
 CONSTANTS FixBind, FixUnlock, FixCancel
 VARIABLES reader, peer, lock, name, checked, bound, writer, written, closing

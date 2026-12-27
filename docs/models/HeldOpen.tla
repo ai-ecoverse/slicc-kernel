@@ -45,7 +45,7 @@
      src/launcher.ts Launcher.heldFor 42fe4f9d
      src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
      src/fs/opfs.ts OpfsFs.directoryChange dd0d524b
-     src/fs/opfs.ts OpfsFs.directoryNamespace 7de314c8
+     src/fs/opfs.ts OpfsFs.directoryNamespace f772e7f7
      src/kernel/vfs-file.ts keepingOpen 3e931489
      src/kernel/vfs-file.ts VfsNodes.onEntry 69eb1f5b
      src/kernel/open-directory.ts OpenDirectory.stat 9c4385fc

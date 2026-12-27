@@ -98,6 +98,21 @@ export function ownLocks() {
   };
 }
 
+export function sharedLocks() {
+  const id = `${crypto.randomUUID()}:`;
+  const own = (locks) =>
+    locks
+      .filter(({ name }) => name.startsWith(id))
+      .map((lock) => ({ ...lock, name: lock.name.slice(id.length) }));
+  return {
+    request: (name, ...rest) => navigator.locks.request(`${id}${name}`, ...rest),
+    query: async () => {
+      const { held, pending } = await navigator.locks.query();
+      return { held: own(held), pending: own(pending) };
+    },
+  };
+}
+
 export async function rights(fs, path) {
   const st = await fs.lstat(path).catch((err) => {
     assert.equal(err.code, 'ENOENT', err.stack);
@@ -131,16 +146,23 @@ async function has(dir, [name, ...rest]) {
   }
 }
 
-export async function leaks(root, fs, before, tops) {
+export async function leaks(root, fs, before) {
   const srv = await root.getDirectoryHandle('srv');
   const found = [];
-  for (const top of tops ?? (await Array.fromAsync(srv.keys())))
+  for (const top of await Array.fromAsync(srv.keys()))
     for (const [file, allowed] of Object.entries(before)) {
       if (!(await has(srv, [top, ...file.split('/')]))) continue;
+      if (await fs.temporary?.(`/srv/${top}/${file}`)) continue;
       for (const name of await readers(fs, `/srv/${top}/${file}`))
         if (!allowed.includes(name)) found.push(`${name} reads ${top}/${file}`);
     }
   return found;
+}
+
+export function asOlder(fs) {
+  for (const name of ['temporary', 'awaited'])
+    Object.defineProperty(fs, name, { value: async () => false });
+  return fs;
 }
 
 export async function due(meta) {

@@ -2,6 +2,8 @@ const channel = new BroadcastChannel('hold-move');
 let held;
 let full = false;
 let tight = false;
+let unplaced = false;
+let fullFrom;
 channel.onmessage = ({ data }) => {
   if (data === 'hold') {
     held = Promise.withResolvers();
@@ -14,6 +16,19 @@ channel.onmessage = ({ data }) => {
   if (data === 'fill') {
     full = true;
     held?.resolve();
+  }
+  if (data === 'unplaced') {
+    unplaced = true;
+    channel.postMessage('refusing');
+  }
+  if (data.fullFrom) {
+    fullFrom = data.fullFrom;
+    channel.postMessage('waiting');
+  }
+  if (data === 'empty') {
+    full = false;
+    fullFrom = undefined;
+    channel.postMessage('emptied');
   }
 };
 const fullAfter = Number(new URL(self.location.href).searchParams.get('moves') ?? Infinity);
@@ -39,6 +54,13 @@ const put = IDBObjectStore.prototype.put;
 IDBObjectStore.prototype.put = function (...args) {
   const count = (puts.get(this.transaction) ?? 0) + 1;
   puts.set(this.transaction, count);
+  const path = args[0]?.path;
+  if (fullFrom !== undefined && path === fullFrom) full = true;
+  if (unplaced && typeof path === 'string' && path.includes('/.new.')) {
+    this.transaction.abort();
+    return undefined;
+  }
   if (!tight || count <= ROWS) return put.apply(this, args);
   if (count === ROWS + 1) this.transaction.abort();
+  return undefined;
 };
