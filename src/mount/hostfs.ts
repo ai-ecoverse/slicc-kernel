@@ -91,12 +91,15 @@ type Restore = { path: string; mode: number; client: HostfsTransport; ino?: numb
 type Opened = { fh: number; attr?: DriverAttr; created?: boolean };
 
 const MODE_BITS = 0o7777;
+const S_ISGID = 0o2000;
 const BITS_A_WRITE_KEEPS = 0o1777;
 const FIXED_MODES = new Set<unknown>(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
 const REFUSED_WRITE = new Set<unknown>(['EACCES', 'EPERM']);
 const OPEN_ROUNDS = 3;
 
-const askedMode = (owner: DriverOwner | undefined): { mode?: number } =>
+type Asked = { mode?: number };
+
+const askedMode = (owner: DriverOwner | undefined): Asked =>
   owner?.mode === undefined ? {} : { mode: owner.mode & MODE_BITS };
 
 const wasThere = ({ created, attr }: Opened): boolean =>
@@ -105,8 +108,8 @@ const wasThere = ({ created, attr }: Opened): boolean =>
 async function giveMode(
   client: HostfsTransport,
   path: string,
-  { attr }: Opened,
-  { mode }: { mode?: number }
+  { attr }: Pick<Opened, 'attr'>,
+  { mode }: Asked
 ): Promise<void> {
   if (mode === undefined || (attr?.mode !== undefined && (attr.mode & MODE_BITS) === mode)) return;
   await client.call('setattr', { path: rel(path), mode }).catch((err: unknown) => {
@@ -247,7 +250,42 @@ async function openOrCreate(
   }
 }
 
-const modeless = new WeakSet<HostfsTransport>();
+function modeRefusals() {
+  const refusing = new WeakSet<HostfsTransport>();
+  return async <T>(
+    client: HostfsTransport,
+    mode: Asked,
+    create: (how: Asked) => Promise<T>
+  ): Promise<T> => {
+    const sent = refusing.has(client) ? {} : mode;
+    return create(sent).catch(async (err: unknown) => {
+      if (codeOf(err) !== 'ENOTSUP' || sent.mode === undefined) throw err;
+      const made = await create({});
+      refusing.add(client);
+      return made;
+    });
+  };
+}
+
+const createWithMode = modeRefusals();
+const mkdirWithMode = modeRefusals();
+
+async function makeDirectory(
+  client: HostfsTransport,
+  path: string,
+  owner: DriverOwner | undefined,
+  parent: { parent?: string }
+): Promise<void> {
+  const asked = askedMode(owner);
+  const made = await mkdirWithMode(client, asked, (how) =>
+    client.call<{ attr?: DriverAttr } | null>('mkdir', { path: rel(path), ...how, ...parent })
+  );
+  if (asked.mode === undefined || client.capabilities.chmod === false) return;
+  const attr = made?.attr ?? (await client.call<DriverAttr>('stat', { path: rel(path) }));
+  if (attr.kind !== 'directory') throw fsError('ESTALE', `${path} was replaced on the host`);
+  const mode = asked.mode | ((attr.mode ?? 0) & S_ISGID);
+  await giveMode(client, path, { attr }, { mode });
+}
 
 async function createIn(
   client: HostfsTransport,
@@ -256,7 +294,7 @@ async function createIn(
   owner: DriverOwner | undefined
 ): Promise<void> {
   const mode = askedMode(owner);
-  const create = (how: { mode?: number }) =>
+  const opened = await createWithMode(client, mode, (how) =>
     client.call<Opened>('open', {
       path: rel(path),
       write: true,
@@ -266,14 +304,8 @@ async function createIn(
       ...(owner ? { owner } : {}),
       ...how,
       parent,
-    });
-  const sent = modeless.has(client) ? {} : mode;
-  const opened = await create(sent).catch(async (err: unknown) => {
-    if (codeOf(err) !== 'ENOTSUP' || sent.mode === undefined) throw err;
-    const made = await create({});
-    modeless.add(client);
-    return made;
-  });
+    })
+  );
   try {
     if (wasThere(opened)) throw fsError('EEXIST', path);
     await giveMode(client, path, opened, mode);
@@ -373,11 +405,13 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
         if (remote.restore) await lending.settle(current(), remote.restore);
       }
     },
-    async mkdir(path, _owner, parentId) {
+    async mkdir(path, owner, parentId) {
       const client = current();
-      if (parentId === undefined) return void (await client.call('mkdir', { path: rel(path) }));
-      const parent = hostParent(client, scope(client), path, parentId, 'checkedMkdir');
-      await client.call('mkdir', { path: rel(path), parent });
+      const parent =
+        parentId === undefined
+          ? {}
+          : { parent: hostParent(client, scope(client), path, parentId, 'checkedMkdir') };
+      await makeDirectory(client, path, owner, parent);
     },
     createChecked: async (path, parentId, kind, owner) => {
       if (kind !== 'file') throw fsError('EPERM', `${path}: this folder has no FIFOs`);

@@ -6,10 +6,15 @@ const names = (path) => path.split('/').filter(Boolean);
 
 export function memoryHost(
   serveHostfsPort,
-  { checked = true, creates = false, fields, keepsModes = false, ranges = false } = {}
+  { checked = true, creates = false, fields, folders = {}, keepsModes = false, ranges = false } = {}
 ) {
   let made = 0;
-  const directory = () => ({ key: `d${++made}`, entries: new Map() });
+  const { takes = false, refuses = false, reports = false, umask = 0, chmods } = folders;
+  const directory = (mode = 0o777) => ({
+    key: `d${++made}`,
+    entries: new Map(),
+    mode: mode & ~umask,
+  });
   const file = (text = '', mode = 0o666) => ({ text, mode, ino: ++made });
   const refuseWrite = (node, path) => {
     if (keepsModes && node.text !== undefined && !(node.mode & 0o200)) throw fail('EACCES', path);
@@ -39,7 +44,7 @@ export function memoryHost(
           kind: 'directory',
           size: 0,
           mtime: 0,
-          mode: 0o40777,
+          mode: 0o40000 | node.mode,
           ...(checked ? { directoryKey: node.key } : {}),
         }
       : {
@@ -55,13 +60,16 @@ export function memoryHost(
     list: ({ path }) => ({
       entries: [...at(path).entries].map(([name, node]) => ({ name, attr: attrOf(node) })),
     }),
-    mkdir({ path, parent }) {
+    mkdir({ path, parent, mode }) {
+      if (refuses && mode !== undefined) throw fail('ENOTSUP', path);
       const [dir, name] = split(path);
       const into = at(dir);
       if (parent !== undefined && into.key !== parent) throw fail('ESTALE', path);
       if (into.entries.has(name)) throw fail('EEXIST', path);
-      into.entries.set(name, directory());
-      return {};
+      const node = directory(takes ? mode : undefined);
+      node.mode |= into.mode & 0o2000;
+      into.entries.set(name, node);
+      return reports ? { attr: attrOf(node) } : {};
     },
     open({ path, create, exclusive, parent, mode, ...rest }) {
       const asked = Object.keys({ ...rest, ...(mode !== undefined && { mode }) });
@@ -110,6 +118,10 @@ export function memoryHost(
     make(path) {
       ops.mkdir({ path });
     },
+    remove(path) {
+      const [dir, name] = split(path);
+      at(dir).entries.delete(name);
+    },
     replace(path) {
       const [dir, name] = split(path);
       const into = at(dir);
@@ -137,6 +149,7 @@ export function memoryHost(
         ...(checked ? { checkedMkdir: true } : {}),
         ...(creates ? { checkedCreate: true } : {}),
         ...(ranges ? { ranges: true } : {}),
+        ...(chmods === undefined ? {} : { chmod: chmods }),
       };
       const transport = {
         capabilities,

@@ -188,8 +188,8 @@ for (const users of ['enforce', 'report'])
           [
             ...(users === 'enforce'
               ? []
-              : [{ connection: 0, op: 'mkdir', path: `shared/${route}` }]),
-            { connection: 0, op: 'mkdir', path: route },
+              : [{ connection: 0, op: 'mkdir', path: `shared/${route}`, mode: 0o755 }]),
+            { connection: 0, op: 'mkdir', path: route, mode: 0o755 },
           ],
           route
         );
@@ -209,6 +209,7 @@ test('without users, a checked hostfs grant still gets the parent identity with 
       connection: 0,
       op: 'mkdir',
       path: `p/${route}`,
+      mode: 0o755,
       parent: host.keyOf('p'),
     }))
   );
@@ -259,6 +260,7 @@ test('after a regrant, a checked hostfs mkdir goes to the new folder with its ow
       connection: 0,
       op: 'mkdir',
       path: `p/${name}`,
+      mode: 0o755,
       parent: second.keyOf('p'),
     }))
   );
@@ -290,7 +292,7 @@ test('a hostfs mount that came up without a grant keeps the legacy checks after 
   assert.equal(await mkdir.wasi('/mnt/h/top'), 'ok');
   assert.deepEqual(
     host.calls.filter((c) => c.op === 'mkdir'),
-    [{ connection: 0, op: 'mkdir', path: 'top' }]
+    [{ connection: 0, op: 'mkdir', path: 'top', mode: 0o755 }]
   );
 });
 

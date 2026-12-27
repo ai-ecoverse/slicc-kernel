@@ -1345,8 +1345,7 @@ class MountFs implements KernelFs {
     const { mount, rel } = found;
     if (!owner) return undefined;
     let mode = closesOther(mount, owner.mode) ? owner.mode & ~OTHER_BITS : owner.mode;
-    if (!mount.owners || !mount.caps.owners)
-      return directory || mode === undefined ? undefined : { mode };
+    if (!mount.owners || !mount.caps.owners) return mode === undefined ? undefined : { mode };
     const dir = parentOf(real);
     const above = statOf(await this.table.getattr(mount, dir, parentOf(rel)), dir, mount);
     const setgid = (above.mode & S_ISGID) !== 0;

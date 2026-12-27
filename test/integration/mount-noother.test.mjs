@@ -486,7 +486,7 @@ test(
         'cp-note': '640',
         'cp-tool': '750',
         open: '644',
-        'cp-sub': '775',
+        'cp-sub': '770',
         'cp-sub/in': '600',
         kept: '644',
         'py-copy': '644',
