@@ -1,5 +1,5 @@
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
-import { decodeNameAt, encodeName, escapes, invalidNameAt } from '../fs/name-bytes.ts';
+import { decodeName, decodeNameAt, encodeName, invalidNameAt } from '../fs/name-bytes.ts';
 import { STATUS_FLAGS } from '../kernel/fd-table.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
 import { type MountLine, PROC_FD_DIR_MODE, type ProcOwner } from '../kernel/proc-info.ts';
@@ -15,6 +15,7 @@ import {
 } from '../realm/live-vfs-fs.ts';
 import { withWriteHold } from '../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../version.ts';
+import { SUN_PATH, socketBytes } from './abstract-name.ts';
 import { pair64, signed64 } from './emscripten/i64.ts';
 import { descriptorPath } from './fd-path.ts';
 import {
@@ -642,28 +643,50 @@ export function refuseInvalidNames(
 }
 
 const SUN_AT = 12;
-const SUN_MAX = 107;
+
+export interface SocketNames {
+  given?: string | undefined;
+  seen?: string | undefined;
+}
 
 export function rawSocketPaths(
   imports: WebAssembly.Imports,
   memory: () => WebAssembly.Memory | undefined,
-  last: () => string | undefined,
+  names: () => SocketNames | undefined,
   glue?: KernelImports
 ): void {
+  const heapOf = () => {
+    const heap = memory();
+    return heap && new Uint8Array(heap.buffer);
+  };
+  wrapImport(
+    imports,
+    'bind',
+    glue,
+    (own) =>
+      (...args) => {
+        const [, family, , length = 0, ptr = 0] = args;
+        const [heap, named] = [heapOf(), names()];
+        const at = ptr >>> 0;
+        const abstract = family === AF_UNIX && length > 0 && length <= SUN_PATH && heap?.[at] === 0;
+        if (!abstract || !named) return own(...args);
+        named.given = decodeName(heap.subarray(at, at + length));
+        try {
+          return own(...args);
+        } finally {
+          named.given = undefined;
+        }
+      },
+    true
+  );
   wrapImport(
     imports,
     'addrCall',
     glue,
     (own) => (op, fd, arg, out) => {
       const result = own(op, fd, arg, out);
-      const path = result < 0 ? undefined : last();
-      const heap = memory();
-      if (path === undefined || !heap || !escapes(path)) return result;
-      const bytes = encodeName(path).subarray(0, SUN_MAX);
-      const at = (out >>> 0) + SUN_AT;
-      const view = new Uint8Array(heap.buffer);
-      view.set(bytes, at);
-      view[at + bytes.length] = 0;
+      const seen = result < 0 ? undefined : names()?.seen;
+      if (seen !== undefined) heapOf()?.set(socketBytes(seen), (out >>> 0) + SUN_AT);
       return result;
     },
     true

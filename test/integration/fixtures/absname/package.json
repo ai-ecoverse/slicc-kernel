@@ -1,0 +1,13 @@
+{
+  "name": "absname",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "absname": {
+        "glue": "bin/absname",
+        "wasm": "bin/absname.wasm"
+      }
+    }
+  }
+}

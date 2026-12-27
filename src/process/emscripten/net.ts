@@ -1,6 +1,7 @@
 import { decodeName, encodeName } from '../../fs/name-bytes.ts';
 import { SIG } from '../../kernel/signals.ts';
 import type { SockAddr } from '../../kernel/socket.ts';
+import { abstractBytes, isAbstract, SUN_PATH } from '../abstract-name.ts';
 import { WasiExit } from '../wasi/wasi-host.ts';
 import type { EmContext } from './context.ts';
 import { AT_FDCWD } from './cwd.ts';
@@ -14,8 +15,7 @@ const SOCK_STREAM = 1;
 const SOCK_NONBLOCK = 0o4000;
 const SOCK_CLOEXEC = 0o2000000;
 const IPPROTO_TCP = 6;
-const SUN_PATH = 2;
-const SOCKADDR_UN = 110;
+const SUN_FAMILY = 2;
 const SOCKADDR_IN = 16;
 const MSG_DONTWAIT = 0x40;
 const MSG_NOSIGNAL = 0x4000;
@@ -60,11 +60,11 @@ function connect(ctx: EmContext, fd: number, addr: SockAddr): void {
 }
 
 function readSockaddr(ctx: EmContext, at: number, len: number): SockAddr {
-  if (len < SUN_PATH) throw new EmError(EM.INVAL);
+  if (len < SUN_FAMILY) throw new EmError(EM.INVAL);
   const family = ctx.mem.view().getUint16(at, true);
   if (family === AF_UNIX) {
-    if (len === SUN_PATH || len > SOCKADDR_UN) throw new EmError(EM.INVAL);
-    const name = ctx.mem.bytes(at + SUN_PATH, len - SUN_PATH);
+    if (len === SUN_FAMILY || len > SUN_FAMILY + SUN_PATH) throw new EmError(EM.INVAL);
+    const name = ctx.mem.bytes(at + SUN_FAMILY, len - SUN_FAMILY);
     const end = name.indexOf(0);
     return { family: 'unix', path: decodeName(end > 0 ? name.subarray(0, end) : name) };
   }
@@ -72,6 +72,12 @@ function readSockaddr(ctx: EmContext, at: number, len: number): SockAddr {
   if (len < SOCKADDR_IN) throw new EmError(EM.INVAL);
   const host = ctx.mem.bytes(at + 4, 4).join('.');
   return { family: 'inet', host, port: ctx.mem.view().getUint16(at + 2) };
+}
+
+function unixName(ctx: EmContext, at: number, length: number): string {
+  if (length === 0 || ctx.mem.bytes(at, 1)[0] !== 0) return ctx.mem.cString(at);
+  if (length < 0 || length > SUN_PATH) throw new EmError(EM.INVAL);
+  return decodeName(ctx.mem.bytes(at, length));
 }
 
 function gathered(ctx: EmContext, iov: number, count: number): Uint8Array {
@@ -109,6 +115,13 @@ function writeAddr(ctx: EmContext, out: number, a: SockAddr | undefined): void {
   const v = ctx.mem.view();
   if (a.family === 'unix') {
     v.setInt32(out, 1, true);
+    if (isAbstract(a.path)) {
+      const name = abstractBytes(a.path);
+      v.setInt32(out + 8, name.length, true);
+      ctx.mem.bytes(out + 12, name.length).set(name);
+      return;
+    }
+    v.setInt32(out + 8, 0, true);
     const bytes = encodeName(a.path).subarray(0, 107);
     ctx.mem.bytes(out + 12, bytes.length + 1).set(bytes);
     ctx.mem.bytes(out + 12 + bytes.length, 1)[0] = 0;
@@ -150,7 +163,9 @@ export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
         if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_HINTS)) return -EM.NOTSUP;
         const v = mem.view();
         if (v.getUint32(msg + 20, true) !== 0) return -EM.NOTSUP;
-        const bytes = gathered(ctx, v.getUint32(msg + 8, true), v.getInt32(msg + 12, true));
+        const count = v.getInt32(msg + 12, true);
+        if (count < 0) return -EM.INVAL;
+        const bytes = gathered(ctx, v.getUint32(msg + 8, true), count);
         return send(ctx, fd, bytes, (flags & MSG_DONTWAIT) !== 0, (flags & MSG_NOSIGNAL) !== 0);
       }),
     slicc_bind_js: (
@@ -165,7 +180,7 @@ export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
         const host = [ip >>> 24, (ip >>> 16) & 255, (ip >>> 8) & 255, ip & 255].join('.');
         const given: SockAddr =
           family === 1
-            ? { family: 'unix', path: mem.cString(path) }
+            ? { family: 'unix', path: unixName(ctx, path, port) }
             : { family: 'inet', host, port };
         socketFd(ctx, fd);
         if (dial) connect(ctx, fd, given);

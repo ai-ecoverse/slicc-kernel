@@ -834,7 +834,7 @@ function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: Wrap
   if (!ownValue<GlueNames>(module, 'sliccNames')?.whole)
     refuseInvalidNames(imports, memory, kernelGlue);
   const kernel = () => ownValue<ProcessKernel>(module, 'sliccKernel');
-  rawSocketPaths(imports, memory, () => kernel()?.net?.unixPath?.(), kernelGlue);
+  rawSocketPaths(imports, memory, () => kernel()?.net?.names, kernelGlue);
   const glue = ownValue<FdImports>(module, 'sliccFdImports');
   syncFsync(imports, fsOf, glue);
   positionalIo(imports, { glue, fs: fsOf, sys, memory });

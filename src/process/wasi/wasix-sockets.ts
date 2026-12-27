@@ -2,6 +2,7 @@ import { decodeName, encodeName } from '../../fs/name-bytes.ts';
 import { decodeReceived } from '../../kernel/net/datagram-wire.ts';
 import { ipv6Groups } from '../../kernel/net/routes.ts';
 import type { SockAddr } from '../../kernel/socket.ts';
+import { abstractBytes, isAbstract, SUN_PATH } from '../abstract-name.ts';
 import { E, FDFLAGS } from './wasi-abi.ts';
 import { WasiError } from './wasi-files.ts';
 import type { WasiFunction, WasiHost } from './wasi-host.ts';
@@ -32,9 +33,18 @@ const OPTIONS: Readonly<Record<number, readonly [number, number]>> = {
   25: [1, 3],
 };
 
+function abstractAt(view: DataView, ptr: number): string | undefined {
+  const length = view.getUint8(ptr + 1);
+  if (length === 0 || view.getUint8(ptr + 2) !== 0) return undefined;
+  if (length > SUN_PATH) throw new WasiError('EINVAL');
+  return decodeName(new Uint8Array(view.buffer, ptr + 2, length));
+}
+
 export function readAddr(view: DataView, ptr: number): SockAddr {
   const tag = view.getUint8(ptr);
   if (tag === UNIX) {
+    const name = abstractAt(view, ptr);
+    if (name !== undefined) return { family: 'unix', path: name };
     let end = ptr + 2;
     while (end < ptr + 110 && view.getUint8(end) !== 0) end++;
     const path = decodeName(new Uint8Array(view.buffer, ptr + 2, end - ptr - 2));
@@ -67,6 +77,12 @@ export function writeAddr(view: DataView, ptr: number, addr: SockAddr | undefine
   if (!addr) return;
   if (addr.family === 'unix') {
     view.setUint8(ptr, UNIX);
+    if (isAbstract(addr.path)) {
+      const name = abstractBytes(addr.path);
+      view.setUint8(ptr + 1, name.length);
+      new Uint8Array(view.buffer, ptr + 2, name.length).set(name);
+      return;
+    }
     new Uint8Array(view.buffer, ptr + 2, 107).set(encodeName(addr.path).subarray(0, 107));
     return;
   }
