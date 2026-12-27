@@ -1,3 +1,4 @@
+import { sameBytesArgs } from '../fs/name-bytes.ts';
 export const TICKET_ENV = 'SLICC_SEALED_TICKET';
 export const TICKET_TTL_MS = 30_000;
 export const MAX_TICKETS = 256;
@@ -54,7 +55,7 @@ export class TicketBook {
       path: await this.normalise(path),
       requested: path,
       requestedCwd: cwd,
-      argv: await argvDigest(argv),
+      argv: await argvDigest(sameBytesArgs(argv)),
       cwd: await this.normalise(cwd),
       at: this.now(),
     };

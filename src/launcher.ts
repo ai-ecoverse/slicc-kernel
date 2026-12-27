@@ -66,6 +66,13 @@ import {
 } from './fs/integrity.ts';
 import { longParent, overPath } from './fs/limits.ts';
 import { META_DB } from './fs/meta.ts';
+import {
+  decodeName,
+  nameError,
+  namesItself,
+  sameBytesArgs,
+  sameBytesEnv,
+} from './fs/name-bytes.ts';
 import { chain } from './fs/owners.ts';
 import { physicalPathAsync } from './fs/physical-path.ts';
 import {
@@ -1113,11 +1120,10 @@ function isWasm(bytes: Uint8Array): boolean {
 
 function shebang(head: Uint8Array): string[] | undefined {
   if (head[0] !== 0x23 || head[1] !== 0x21) return undefined;
-  return new TextDecoder()
-    .decode(head.subarray(0, SHEBANG_MAX))
-    .slice(2)
-    .split('\n')[0]
-    .trim()
+  const line = head.subarray(2, SHEBANG_MAX);
+  const end = line.indexOf(0x0a);
+  return decodeName(end < 0 ? line : line.subarray(0, end))
+    .replace(/^[ \t]+|[ \t\r]+$/g, '')
     .split(/[ \t]+/);
 }
 
@@ -1562,14 +1568,14 @@ export class Launcher {
     this.hostname = hostname;
     this.dmi = dmiOf(options.dmi);
     this.timeZone = systemTimeZone(options.timeZone, clockZone(options.cron?.clock));
-    this.env = {
+    this.env = sameBytesEnv({
       ...networkEnv(hostname),
       HOSTNAME: hostname,
       TZ: this.timeZone,
       ...this.cdp.env(),
       ...this.facades.env(),
       ...options.env,
-    };
+    });
     this.ca = kernelCa(options.caStore ?? memoryCaStore());
     this.transport = this.floored(options);
     this.announcedTraits = JSON.stringify(this.transport.traits);
@@ -5915,7 +5921,7 @@ export class Launcher {
   }
 
   private async mountFstab(): Promise<FstabResult[]> {
-    const text = await this.base.readFile(FSTAB_PATH).catch(() => '');
+    const text = await this.base.readFile(FSTAB_PATH, true).catch(() => '');
     const lines = parseFstab(text);
     for (const { spec } of lines) this.mounts.note(spec, 'pending');
     return mountFstab(
@@ -5953,7 +5959,7 @@ export class Launcher {
       ...extra,
     };
     delete env[TICKET_ENV];
-    return env;
+    return sameBytesEnv(env);
   }
 
   private async account(user: string | number | Account | undefined): Promise<Account> {
@@ -6493,6 +6499,7 @@ export class Launcher {
       this.execDirectory(path, guard, reserved.pid, undefined, rootWalk)
     );
     const asked = argv[0] ?? '';
+    if (!namesItself(asked)) throw nameError(asked);
     let entry: ExecFile;
     try {
       await checkSpelling(asked, {
@@ -6521,7 +6528,7 @@ export class Launcher {
     const { file, parentHops } = entry;
     const plan = async () => {
       const gen = this.pathMarks.generation();
-      const found = await this.plan(file, argv, cwd, scope, {
+      const found = await this.plan(file, sameBytesArgs(argv), cwd, scope, {
         reader: credOf(account),
         pid: reserved.pid,
         parentHops,

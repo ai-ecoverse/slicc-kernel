@@ -2,6 +2,7 @@ import { permits, X_OK } from '../fs/access.ts';
 import { type ChangeView, renameWait, SHARED_TTL_MS } from '../fs/changes.ts';
 import { detachedInode } from '../fs/detached-inode.ts';
 import { longParent, overName, overPath } from '../fs/limits.ts';
+import { nameSize } from '../fs/name-bytes.ts';
 import {
   linkedWatch,
   RangedFile,
@@ -1283,7 +1284,7 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
         isFile: false,
         isDirectory: false,
         isSymbolicLink: true,
-        size: new TextEncoder().encode(target).length,
+        size: nameSize(target),
       });
     },
     readlink(node) {
