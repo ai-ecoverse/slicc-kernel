@@ -316,6 +316,32 @@ function credOps(
   };
 }
 
+function mountOps(
+  Fs: ProcessFs,
+  call: (req: WasmSyscall, label: string) => SyncFsResult
+): Pick<ProcessKernel, 'mount' | 'umount2'> {
+  const placed = (path: string, send: (at: string) => SyncFsResult): number => {
+    let to = path;
+    try {
+      if (path !== '' && !path.startsWith('/')) to = `${Fs.cwd()}/${path}`;
+    } catch (err) {
+      if (!(err instanceof Fs.ErrnoError)) throw err;
+      return -(err as Error & { errno: number }).errno;
+    }
+    return status(send(to));
+  };
+  return {
+    mount(source, target, type, flags, data) {
+      return placed(target, (to) =>
+        call({ op: 'mount', source, target: to, type, flags, data }, `mount ${target}`)
+      );
+    },
+    umount2(target, flags) {
+      return placed(target, (to) => call({ op: 'umount', target: to, flags }, `umount ${target}`));
+    },
+  };
+}
+
 export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
   const { transport, Fs } = deps;
   if (deps.stdioPromoter) lockPromoters.set(Fs, deps.stdioPromoter);
@@ -323,8 +349,6 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
 
   const call = (req: WasmSyscall, label: string): SyncFsResult =>
     transport.call(req, Infinity, label);
-
-  const at = (path: string) => (path === '' || path.startsWith('/') ? path : `${Fs.cwd()}/${path}`);
 
   const slot = (fd: number, n: number, promote?: (stream: ProcessStream) => void): ChildStdio => {
     const stream = fd >= 0 ? Fs.getStream(fd) : null;
@@ -453,13 +477,7 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
       return 0;
     },
     sigInherited: () => inheritedOf(call({ op: 'sig-inherited' }, 'sig-inherited')),
-    mount(source, target, type, flags, data) {
-      const req = { op: 'mount' as const, source, target: at(target), type, flags, data };
-      return status(call(req, `mount ${target}`));
-    },
-    umount2(target, flags) {
-      return status(call({ op: 'umount', target: at(target), flags }, `umount ${target}`));
-    },
+    ...mountOps(Fs, call),
     kill(pid, sig) {
       if (pid === deps.pid && !throughKernel(sig)) {
         if (sig !== 0) deps.raise?.(sig);
