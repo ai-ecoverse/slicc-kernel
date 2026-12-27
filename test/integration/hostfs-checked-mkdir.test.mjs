@@ -6,8 +6,7 @@ import { fileURLToPath } from 'node:url';
 import wabtInit from 'wabt';
 import { createNodeKernel, serveHostfsPort } from '../../dist/node.js';
 import { grantConnect, openHostfs } from '../../src/mount/hostfs.ts';
-import { DRIVER_PROTOCOL } from '../../src/mount/protocol.ts';
-import { memoryHost } from './hostfs-memory-host.mjs';
+import { driverClient, memoryHost } from './hostfs-memory-host.mjs';
 
 const coreutils = new URL('../../node_modules/@ai-ecoverse/wasm-coreutils/', import.meta.url);
 
@@ -189,8 +188,8 @@ for (const users of ['enforce', 'report'])
           [
             ...(users === 'enforce'
               ? []
-              : [{ connection: 0, op: 'mkdir', path: `shared/${route}` }]),
-            { connection: 0, op: 'mkdir', path: route },
+              : [{ connection: 0, op: 'mkdir', path: `shared/${route}`, mode: 0o755 }]),
+            { connection: 0, op: 'mkdir', path: route, mode: 0o755 },
           ],
           route
         );
@@ -210,6 +209,7 @@ test('without users, a checked hostfs grant still gets the parent identity with 
       connection: 0,
       op: 'mkdir',
       path: `p/${route}`,
+      mode: 0o755,
       parent: host.keyOf('p'),
     }))
   );
@@ -260,6 +260,7 @@ test('after a regrant, a checked hostfs mkdir goes to the new folder with its ow
       connection: 0,
       op: 'mkdir',
       path: `p/${name}`,
+      mode: 0o755,
       parent: second.keyOf('p'),
     }))
   );
@@ -291,41 +292,9 @@ test('a hostfs mount that came up without a grant keeps the legacy checks after 
   assert.equal(await mkdir.wasi('/mnt/h/top'), 'ok');
   assert.deepEqual(
     host.calls.filter((c) => c.op === 'mkdir'),
-    [{ connection: 0, op: 'mkdir', path: 'top' }]
+    [{ connection: 0, op: 'mkdir', path: 'top', mode: 0o755 }]
   );
 });
-
-function driverClient(port) {
-  const waiting = new Map();
-  const invalidated = [];
-  let hello;
-  let next = 0;
-  port.addEventListener('message', ({ data }) => {
-    if (data.hello) hello(data.hello);
-    else if (data.invalidate) invalidated.push(data.invalidate);
-    else waiting.get(data.id)?.(data);
-  });
-  port.start?.();
-  return {
-    invalidated,
-    hello: () =>
-      new Promise((resolve) => {
-        hello = resolve;
-        port.postMessage({
-          hello: { protocol: DRIVER_PROTOCOL, mount: { source: 'project', options: {} } },
-        });
-      }),
-    ask: (request) =>
-      new Promise((resolve) => {
-        const id = ++next;
-        waiting.set(id, (reply) => {
-          waiting.delete(id);
-          resolve(reply);
-        });
-        port.postMessage({ id, ...request });
-      }),
-  };
-}
 
 async function regranted(client, host) {
   const seen = client.invalidated.length;

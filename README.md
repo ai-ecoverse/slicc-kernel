@@ -307,7 +307,9 @@ Renaming a mount point, or a directory that contains one, fails with `EBUSY`: un
 
 On a `hostfs` folder owned by another user, as seven mounts a linked folder for the cone, root can make directories and files below the top level only when the host binds each create to the directory it checked (`checkedMkdir` and `checkedCreate` in its grant). A host without them keeps the stricter rule: every directory above the new entry must be root's or the caller's.
 
-A file created in a `hostfs` folder gets the mode its program asked for on the computer too, less the program's umask. The kernel sends the `mode` with the `open` that creates the file, and sets it with `setattr` if the host gave the file another. Where the computer keeps no such modes, the file has the one it was given.
+A file or folder created in a `hostfs` folder gets the mode its program asked for on the computer too, less the program's umask. The kernel sends the `mode` with the `open` or `mkdir` that creates it, and sets it with `setattr` if the host gave it another. A host that answers a `mkdir` with the folder's `attr`, as it does an `open`, saves the kernel a `stat`. Where the computer keeps no such modes, the file or folder has the one it was given.
+
+To write a read-only file in a `hostfs` folder, the kernel lets its owner write it for that time and then gives it back the mode it had. That also holds if a program renames the file or its folder in that time. A `chmod` in that time wins, whether a program makes it or someone on the computer. One change can't be told from the kernel's own: if someone on the computer only adds the write permission for the owner, as `chmod u+w` does, it is taken away again when the write ends. If the kernel's tab ends during the write, the file stays writable for its owner.
 
 ## Users and permissions
 

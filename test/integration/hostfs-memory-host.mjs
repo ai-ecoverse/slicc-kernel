@@ -1,16 +1,38 @@
+import { DRIVER_PROTOCOL } from '../../src/mount/protocol.ts';
+
 const fail = (code, message = code) => Object.assign(new Error(message), { code });
 
 const names = (path) => path.split('/').filter(Boolean);
 
-export function memoryHost(serveHostfsPort, { checked = true, creates = false, fields } = {}) {
+export function memoryHost(
+  serveHostfsPort,
+  {
+    checked = true,
+    creates = false,
+    fields,
+    folders = {},
+    keepsModes = false,
+    inodes = true,
+    ranges = false,
+  } = {}
+) {
   let made = 0;
-  const directory = () => ({ key: `d${++made}`, entries: new Map() });
+  const { takes = false, refuses = false, reports = false, umask = 0, chmods } = folders;
+  const directory = (mode = 0o777) => ({
+    key: `d${++made}`,
+    entries: new Map(),
+    mode: mode & ~umask,
+  });
   const file = (text = '', mode = 0o666) => ({ text, mode, ino: ++made });
+  const refuseWrite = (node, path) => {
+    if (keepsModes && node.text !== undefined && !(node.mode & 0o200)) throw fail('EACCES', path);
+  };
   const handles = new Map();
   let nextFh = 0;
   const root = directory();
   const calls = [];
   const armed = new Map();
+  let hook = () => {};
   const connections = [];
   const at = (path) => {
     let node = root;
@@ -30,7 +52,7 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
           kind: 'directory',
           size: 0,
           mtime: 0,
-          mode: 0o40777,
+          mode: 0o40000 | node.mode,
           ...(checked ? { directoryKey: node.key } : {}),
         }
       : {
@@ -38,7 +60,7 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
           size: node.text.length,
           mtime: 0,
           mode: 0o100000 | node.mode,
-          ino: node.ino,
+          ...(inodes ? { ino: node.ino } : {}),
           etag: `${node.ino}-${node.text.length}`,
         };
   const ops = {
@@ -46,13 +68,16 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
     list: ({ path }) => ({
       entries: [...at(path).entries].map(([name, node]) => ({ name, attr: attrOf(node) })),
     }),
-    mkdir({ path, parent }) {
+    mkdir({ path, parent, mode }) {
+      if (refuses && mode !== undefined) throw fail('ENOTSUP', path);
       const [dir, name] = split(path);
       const into = at(dir);
       if (parent !== undefined && into.key !== parent) throw fail('ESTALE', path);
       if (into.entries.has(name)) throw fail('EEXIST', path);
-      into.entries.set(name, directory());
-      return {};
+      const node = directory(takes ? mode : undefined);
+      node.mode |= into.mode & 0o2000;
+      into.entries.set(name, node);
+      return reports ? { attr: attrOf(node) } : {};
     },
     open({ path, create, exclusive, parent, mode, ...rest }) {
       const asked = Object.keys({ ...rest, ...(mode !== undefined && { mode }) });
@@ -68,7 +93,7 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
         if (!create) throw fail('ENOENT', path);
         node = file('', mode);
         into.entries.set(name, node);
-      }
+      } else if (rest.write) refuseWrite(node, path);
       handles.set(++nextFh, node);
       return { fh: nextFh, attr: attrOf(node), created };
     },
@@ -76,8 +101,31 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
       handles.delete(fh);
       return {};
     },
-    setattr({ path, mode }) {
-      if (mode !== undefined) at(path).mode = mode;
+    setattr({ path, mode, size }) {
+      const node = at(path);
+      if (size !== undefined) {
+        refuseWrite(node, path);
+        node.text = node.text.padEnd(size, '\0').slice(0, size);
+      }
+      if (mode !== undefined) node.mode = mode & 0o7777;
+      return {};
+    },
+    rename({ from, to }) {
+      const node = at(from);
+      const [dir, name] = split(from);
+      const [toDir, toName] = split(to);
+      const into = at(toDir);
+      at(dir).entries.delete(name);
+      into.entries.set(toName, node);
+      return {};
+    },
+    rmdir({ path }) {
+      if (at(path).entries.size > 0) throw fail('ENOTEMPTY', path);
+      return ops.unlink({ path });
+    },
+    unlink({ path }) {
+      at(path);
+      host.remove(path);
       return {};
     },
     statfs: () => ({ bsize: 4096, blocks: 1024, bfree: 1024 }),
@@ -96,6 +144,10 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
     make(path) {
       ops.mkdir({ path });
     },
+    remove(path) {
+      const [dir, name] = split(path);
+      at(dir).entries.delete(name);
+    },
     replace(path) {
       const [dir, name] = split(path);
       const into = at(dir);
@@ -104,6 +156,12 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
     },
     before(path, change) {
       armed.set(path, change);
+    },
+    chmod(path, mode) {
+      at(path).mode = mode;
+    },
+    during(next) {
+      hook = next;
     },
     connection(number) {
       return connections[number];
@@ -116,6 +174,8 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
       const capabilities = {
         ...(checked ? { checkedMkdir: true } : {}),
         ...(creates ? { checkedCreate: true } : {}),
+        ...(ranges ? { ranges: true } : {}),
+        ...(chmods === undefined ? {} : { chmod: chmods }),
       };
       const transport = {
         capabilities,
@@ -123,13 +183,16 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
         maxIo: 1024 * 1024,
         async call(op, body = {}) {
           calls.push({ connection: number, op, ...body });
+          await hook({ op, connection: number, ...body });
           if (!ops[op]) throw fail('ENOSYS', op);
           const change = (op === 'mkdir' || op === 'open') && armed.get(body.path);
           if (change) {
             armed.delete(body.path);
             change();
           }
-          return ops[op](body);
+          const answer = ops[op](body);
+          await hook({ op: `${op} done`, ...body });
+          return answer;
         },
         read: async (fh, offset, size) => {
           const node = handles.get(fh);
@@ -142,6 +205,7 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
           const text = node.text.padEnd(offset, '\0');
           const added = new TextDecoder().decode(bytes);
           node.text = text.slice(0, offset) + added + text.slice(offset + added.length);
+          await hook({ op: 'write' });
         },
         watch: (signal, _onEvent, onOpen) =>
           new Promise((resolve) => {
@@ -160,4 +224,36 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
     },
   };
   return host;
+}
+
+export function driverClient(port) {
+  const waiting = new Map();
+  const invalidated = [];
+  let hello;
+  let next = 0;
+  port.addEventListener('message', ({ data }) => {
+    if (data.hello) hello(data.hello);
+    else if (data.invalidate) invalidated.push(data.invalidate);
+    else waiting.get(data.id)?.(data);
+  });
+  port.start?.();
+  return {
+    invalidated,
+    hello: () =>
+      new Promise((resolve) => {
+        hello = resolve;
+        port.postMessage({
+          hello: { protocol: DRIVER_PROTOCOL, mount: { source: 'project', options: {} } },
+        });
+      }),
+    ask: (request) =>
+      new Promise((resolve) => {
+        const id = ++next;
+        waiting.set(id, (reply) => {
+          waiting.delete(id);
+          resolve(reply);
+        });
+        port.postMessage({ id, ...request });
+      }),
+  };
 }
