@@ -1310,7 +1310,9 @@ export class WasiHost {
     const { mem } = this;
     const path = (p: number, l: number) => {
       const text = this.readPath(AT_FDCWD, p, l);
-      return text === '' || text.startsWith('/') ? text : normalize(`${this.workingDir()}/${text}`);
+      if (text === '' || text.startsWith('/')) return text;
+      if (this.fds.removedCwd()) throw new WasiError('ENOENT');
+      return normalize(`${this.workingDir()}/${text}`);
     };
     return wrap({
       mount: (
