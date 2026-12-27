@@ -44,6 +44,7 @@ import {
   type MetaUpdate,
   vacatedAt,
 } from './meta.ts';
+import { Invalidations } from './meta-reads.ts';
 import { noticeOf } from './notice.ts';
 import { type NprocStore, nprocStore } from './nproc.ts';
 import { crossesReplay, OrphanPass } from './orphan-pass.ts';
@@ -95,6 +96,7 @@ import {
   normalizePath,
   type Owner,
   type OwnerChange,
+  outdated,
   type PeerKeeps,
   type Peers,
   type Perm,
@@ -723,6 +725,7 @@ export class OpfsFs implements KernelFs {
   private readonly dirs = new PathMap<CachedDirectory>();
   private readonly files = new PathMap<FileSystemFileHandle>();
   private readonly absent = new PathMap<{ at: number; op: number }>();
+  private readonly forgets = new Invalidations();
   private lookups = 0;
   private changes = 0;
   private replacing: Promise<void> = Promise.resolve();
@@ -1674,9 +1677,9 @@ export class OpfsFs implements KernelFs {
     if (!canClaimChild(dir)) return undefined;
     const where = this.root.resolve(dir);
     const parts = checked ? await this.io(where).catch(() => null) : await where;
-    if (!parts) throw fsError('ESTALE', path);
+    if (!parts) throw outdated(path);
     const at = resolvePath('/' + parts.join('/'), name);
-    if (checked && at !== path) throw fsError('ESTALE', path);
+    if (checked && at !== path) throw outdated(path);
     const read = this.meta.fresh ?? this.meta.get;
     if ((await read.call(this.meta, [at]))[0]?.link !== undefined) throw this.taken(at, path);
     const child = await this.io(claimChild(dir, name, kind));
@@ -1691,14 +1694,14 @@ export class OpfsFs implements KernelFs {
     path: string
   ) {
     const parts = await this.root.resolve(dir);
-    if (!parts) throw fsError('ESTALE', path);
+    if (!parts) throw outdated(path);
     const at = resolvePath('/' + parts.join('/'), name);
     if (at !== path) {
       const found =
         child.kind === 'file' ? await dir.getFileHandle(name) : await dir.getDirectoryHandle(name);
       if (found !== child) {
         const id = await cleanupId(child);
-        if (id === undefined || (await cleanupId(found)) !== id) throw fsError('ESTALE', path);
+        if (id === undefined || (await cleanupId(found)) !== id) throw outdated(path);
       }
       this.forget(path);
     }
@@ -1792,12 +1795,18 @@ export class OpfsFs implements KernelFs {
 
   private async walk(parts: string[], from: number, start: FileSystemDirectoryHandle) {
     let dir = start;
-    for (let at = from; at < parts.length; at++) {
-      this.calls++;
-      dir = await dir.getDirectoryHandle(parts[at] as string);
-      const path = `/${parts.slice(0, at + 1).join('/')}`;
-      this.dirs.set(path, { handle: dir, observed: performance.now() });
-      this.foundParent(path);
+    const began = this.forgets.start();
+    try {
+      for (let at = from; at < parts.length; at++) {
+        this.calls++;
+        dir = await dir.getDirectoryHandle(parts[at] as string);
+        const path = `/${parts.slice(0, at + 1).join('/')}`;
+        if (this.forgets.entryStale(began, path)) continue;
+        this.dirs.set(path, { handle: dir, observed: performance.now() });
+        this.foundParent(path);
+      }
+    } finally {
+      this.forgets.end(began);
     }
     return dir;
   }
@@ -1891,6 +1900,7 @@ export class OpfsFs implements KernelFs {
 
   private forget(path: string): void {
     this.changes++;
+    this.forgets.note({ trees: [path] });
     this.dirs.deleteTree(path);
     this.files.deleteTree(path);
     this.absent.deleteTree(path);
@@ -1967,6 +1977,19 @@ export class OpfsFs implements KernelFs {
   }
 
   private async handle(path: string): Promise<Handle> {
+    const began = this.forgets.start();
+    try {
+      return await this.handleSince(path, began);
+    } finally {
+      this.forgets.end(began);
+    }
+  }
+
+  private rememberSince(path: string, began: number, handle: Handle, looked = false): Handle {
+    return this.forgets.entryStale(began, path) ? handle : this.remember(path, handle, looked);
+  }
+
+  private async handleSince(path: string, began: number): Promise<Handle> {
     if (this.sourceReservation(path)) throw fsError('ENOENT', path);
     this.lookups++;
     if (split(path).length === 0) return this.root;
@@ -1977,7 +2000,7 @@ export class OpfsFs implements KernelFs {
       if (this.glanced(cached)) return this.remember(path, cached);
       try {
         await this.glance(cached, path);
-        return this.remember(path, cached);
+        return this.rememberSince(path, began, cached);
       } catch (err) {
         if (!STALE.has((err as { name?: string })?.name as string))
           throw translate(err, path, 'read');
@@ -1999,11 +2022,11 @@ export class OpfsFs implements KernelFs {
         ? (['directory', 'file'] as const)
         : (['file', 'directory'] as const);
       try {
-        return this.remember(path, await this.child(parent, name, first), true);
+        return this.rememberSince(path, began, await this.child(parent, name, first), true);
       } catch (err) {
         if ((err as { name?: unknown })?.name !== 'TypeMismatchError') throw err;
       }
-      return this.remember(path, await this.child(parent, name, second), true);
+      return this.rememberSince(path, began, await this.child(parent, name, second), true);
     }).catch((err) => {
       const error = translate(err, path) as Error & { code?: string };
       if (error.code === 'ENOENT' && seen === this.changes) this.missed(path);
@@ -3057,6 +3080,7 @@ export class OpfsFs implements KernelFs {
     const create = owner?.existing !== true;
     const make = async () => {
       const found = await this.fileFor(path, create);
+      if (found[1] && owner?.fresh) throw outdated(path);
       if (!found[1]) await this.stampNew(found[2], owner, false);
       return found;
     };
@@ -3313,7 +3337,7 @@ export class OpfsFs implements KernelFs {
     const parent = ref
       ? this.directoryRefs.get(ref)
       : await this.exactly(() => this.locate(at, true));
-    if (!parent || (ref && parent.path !== at)) throw fsError('ESTALE', path);
+    if (!parent || (ref && parent.path !== at)) throw outdated(path);
     if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', path);
     const dir = parent.handle;
     const name = baseOf(path);
@@ -3326,7 +3350,7 @@ export class OpfsFs implements KernelFs {
           const cached = this.dirs.get(parent.path),
             observed = performance.now();
           const where = await this.io(this.root.resolve(dir)).catch(() => null);
-          if (!where || `/${where.join('/')}` !== parent.path) throw fsError('ESTALE', path);
+          if (!where || `/${where.join('/')}` !== parent.path) throw outdated(path);
           this.recordObservation(parent.path, dir, cached, observed);
         }
         await this.checkCreation(dir, name, physical, path, checkedClaim);

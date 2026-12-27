@@ -1,5 +1,6 @@
 import { type ReleaseGate, ReleaseGates } from './release-gate.ts';
 import {
+  type CheckedParent,
   type FsStat,
   fsError,
   type KernelFs,
@@ -24,84 +25,164 @@ export interface Replacements {
   metadata?<T>(path: string, op: () => Promise<T>): Promise<T>;
 }
 
+interface Held {
+  readonly at: Mark;
+  readonly top: string;
+}
+
+interface Claim {
+  readonly names: readonly Held[];
+  readonly files: readonly Held[];
+  older?: readonly Claim[];
+  ended?: PromiseWithResolvers<void>;
+}
+
+const STUCK_CHECK_MS = 250;
+
+function covers(name: Held, held: Held): boolean {
+  if (held.at === DIRECTORY_NAMESPACE) return true;
+  return name.top === held.top && within(held.at as string, name.at as string);
+}
+
+function clash(a: Claim, b: Claim, turns: boolean): boolean {
+  const over = (names: readonly Held[], held: readonly Held[]) =>
+    names.some((name) => held.some((one) => covers(name, one)));
+  if (over(a.names, b.files) || over(b.names, a.files)) return true;
+  return turns && (over(a.names, b.names) || over(b.names, a.names));
+}
+
 export class PathMarks {
   private gen = 0;
   private floor = 0;
   private readonly touched = new Map<string, number>();
+  private readonly arrived = new Map<string, number>();
   private readonly flying = new Map<string, number>();
+  private readonly arriving = new Map<string, number>();
   private readonly waiting = new Set<() => void>();
-  private readonly active = new Map<Promise<void>, Mark>();
-  private readonly naming = new Map<Promise<void>, readonly string[]>();
+  private readonly claims = new Set<Claim>();
+  private readonly topOf: (path: string) => string;
+  private readonly stuck: (top: string) => boolean;
+  private readonly turns: () => boolean;
+
+  constructor(
+    topOf: (path: string) => string = () => '/',
+    stuck: (top: string) => boolean = () => false,
+    turns: () => boolean = () => true
+  ) {
+    this.topOf = topOf;
+    this.stuck = stuck;
+    this.turns = turns;
+  }
 
   generation(): number {
     return this.gen;
   }
 
-  touch(target: string): void {
+  touch(target: string, left = false): void {
     this.gen += 1;
-    this.touched.delete(target);
-    this.touched.set(target, this.gen);
-    if (this.touched.size <= TOUCHED_MAX) return;
-    const [oldest, at] = this.touched.entries().next().value as [string, number];
-    this.touched.delete(oldest);
-    this.floor = at;
+    for (const last of left ? [this.touched] : [this.touched, this.arrived]) {
+      last.delete(target);
+      last.set(target, this.gen);
+      if (last.size <= TOUCHED_MAX) continue;
+      const [oldest, at] = last.entries().next().value as [string, number];
+      last.delete(oldest);
+      this.floor = Math.max(this.floor, at);
+    }
   }
 
-  changedSince(path: string, gen: number): boolean {
+  changedSince(path: string, gen: number, last = this.touched): boolean {
     if (gen < this.floor) return true;
-    for (let p = path; this.touched.size > 0; p = parentOf(p)) {
-      if ((this.touched.get(p) ?? 0) > gen) return true;
+    for (let p = path; last.size > 0; p = parentOf(p)) {
+      if ((last.get(p) ?? 0) > gen) return true;
       if (p === '/') return false;
     }
     return false;
   }
 
-  async around<T>(paths: readonly string[], op: () => Promise<T>): Promise<T> {
+  version(path: string): number {
+    let last = 0;
+    for (let p = path; this.touched.size > 0; p = parentOf(p)) {
+      last = Math.max(last, this.touched.get(p) ?? 0);
+      if (p === '/') break;
+    }
+    return last;
+  }
+
+  moved(path: string, gen: number): boolean {
+    return this.changedSince(path, gen) || this.inFlight(path);
+  }
+
+  replaced(path: string, gen: number): boolean {
+    return this.changedSince(path, gen, this.arrived) || this.inFlight(path, this.arriving);
+  }
+
+  async around<T>(paths: readonly string[], op: () => Promise<T>, left = false): Promise<T> {
+    const flights = left ? [this.flying] : [this.flying, this.arriving];
     for (const p of paths) {
-      this.flying.set(p, (this.flying.get(p) ?? 0) + 1);
-      this.touch(p);
+      for (const flight of flights) flight.set(p, (flight.get(p) ?? 0) + 1);
+      this.touch(p, left);
     }
     try {
       return await op();
     } finally {
       for (const p of paths) {
-        const n = (this.flying.get(p) ?? 1) - 1;
-        if (n > 0) this.flying.set(p, n);
-        else this.flying.delete(p);
+        for (const flight of flights) {
+          const n = (flight.get(p) ?? 1) - 1;
+          if (n > 0) flight.set(p, n);
+          else flight.delete(p);
+        }
         for (const wake of [...this.waiting]) wake();
-        this.touch(p);
+        this.touch(p, left);
       }
     }
   }
 
-  async namingOperation<T>(paths: readonly string[], op: () => Promise<T>): Promise<T> {
-    const { promise, resolve } = Promise.withResolvers<void>();
-    this.naming.set(promise, paths);
+  async claimed<T>(
+    names: readonly string[],
+    files: readonly Mark[],
+    op: () => Promise<T>
+  ): Promise<T> {
+    const held = (at: Mark): Held => ({ at, top: typeof at === 'string' ? this.topOf(at) : '/' });
+    const claim: Claim = { names: names.map(held), files: files.map(held) };
+    const older = [...this.claims].filter((other) => clash(claim, other, this.turns()));
+    if (older.length > 0) claim.older = older;
+    this.claims.add(claim);
     try {
-      if (this.active.size) {
-        const pending = [...this.active].filter(([, at]) => conflicts(at, paths));
-        await Promise.all(pending.map(([done]) => done));
-      }
+      if (older.length > 0) await this.after(older, names[0] ?? String(files[0]));
       return await op();
     } finally {
-      this.naming.delete(promise);
-      resolve();
+      this.claims.delete(claim);
+      claim.ended?.resolve();
     }
   }
 
-  async metadata<T>(path: Mark, op: () => Promise<T>): Promise<T> {
-    const { promise, resolve } = Promise.withResolvers<void>();
-    this.active.set(promise, path);
+  private async after(older: readonly Claim[], path: string): Promise<void> {
+    const ended = older.map((claim) => {
+      claim.ended ??= Promise.withResolvers<void>();
+      return claim.ended.promise;
+    });
+    const chain = new Set(older);
+    for (const claim of chain) for (const before of claim.older ?? []) chain.add(before);
+    const held = [...chain].flatMap(({ names, files }) => [...names, ...files]);
+    const tops = new Set(held.map(({ top }) => top).filter((top) => top !== '/'));
+    if (tops.size === 0) return void (await Promise.all(ended));
+    const stuck = Promise.withResolvers<never>();
+    const timer = setInterval(() => {
+      if ([...tops].some(this.stuck)) stuck.reject(fsError('EBUSY', path));
+    }, STUCK_CHECK_MS);
     try {
-      if (this.naming.size) {
-        const pending = [...this.naming].filter(([, paths]) => conflicts(path, paths));
-        await Promise.all(pending.map(([done]) => done));
-      }
-      return await op();
+      await Promise.race([Promise.all(ended), stuck.promise]);
     } finally {
-      this.active.delete(promise);
-      resolve();
+      clearInterval(timer);
     }
+  }
+
+  namingOperation<T>(paths: readonly string[], op: () => Promise<T>): Promise<T> {
+    return this.claimed(paths, [], op);
+  }
+
+  metadata<T>(path: Mark, op: () => Promise<T>): Promise<T> {
+    return this.claimed([], [path], op);
   }
 
   async landed(path: string): Promise<void> {
@@ -116,9 +197,9 @@ export class PathMarks {
     });
   }
 
-  inFlight(path: string): boolean {
-    for (let p = path; this.flying.size > 0; p = parentOf(p)) {
-      if (this.flying.has(p)) return true;
+  inFlight(path: string, flights = this.flying): boolean {
+    for (let p = path; flights.size > 0; p = parentOf(p)) {
+      if (flights.has(p)) return true;
       if (p === '/') return false;
     }
     return false;
@@ -175,6 +256,8 @@ export function webLocks(): UnlinkLocks | undefined {
   return (globalThis as { navigator?: { locks?: UnlinkLocks } }).navigator?.locks;
 }
 
+type CreateExclusive = NonNullable<KernelFs['createExclusive']>;
+
 const LOOKUP_OPS = [
   'exists',
   'readFile',
@@ -190,9 +273,6 @@ type LookupOp = (typeof LOOKUP_OPS)[number];
 
 const within = (path: string, target: string) =>
   path === target || target === '/' || path.startsWith(`${target}/`);
-
-const conflicts = (at: Mark, names: readonly string[]) =>
-  at === DIRECTORY_NAMESPACE || names.some((name) => within(at, name));
 
 const TOUCHED_MAX = 4096;
 const parentOf = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/';
@@ -368,13 +448,24 @@ export class UnlinkedKeeper {
 
   wrap(
     fs: KernelFs = this.fs,
-    entryKey: (p: string) => Promise<string> = async (p) => p
+    entryKey: (p: string) => Promise<string> = async (p) => p,
+    claimed = false
   ): KernelFs {
     const keeper = this;
+    const naming = (paths: readonly string[], op: () => Promise<void>) =>
+      claimed ? op() : keeper.marks.namingOperation(paths, op);
+    const made = async <T>(path: string, op: () => Promise<T>): Promise<T> => {
+      try {
+        return await op();
+      } finally {
+        keeper.marks.touch(fs.resolvePath('/', path));
+      }
+    };
     const { replacing } = this;
     const replace = async (
       target: string,
-      op: (gated: () => void, sealed: () => void) => Promise<void>
+      op: (gated: () => void, sealed: () => void) => Promise<void>,
+      left = false
     ) => {
       const { promise, resolve } = Promise.withResolvers<void>();
       let mine: Replacing | undefined;
@@ -387,7 +478,7 @@ export class UnlinkedKeeper {
         if (mine) mine.sealed = true;
       };
       try {
-        await keeper.marks.around([target], () => op(gated, sealed));
+        await keeper.marks.around([target], () => op(gated, sealed), left);
       } finally {
         keeper.replaced += 1;
         resolve();
@@ -433,17 +524,21 @@ export class UnlinkedKeeper {
       lstat: (path) => unreplaced(path, async () => counted(await fs.lstat(path))),
       async rm(path, options) {
         const target = await entryKey(fs.resolvePath('/', path));
-        await keeper.marks.namingOperation([target], async () => {
+        await naming([target], async () => {
           const kept = await keeper.peerKeep(target, false, () =>
             keeper.removable(target, options)
           );
           if (kept.whole) return kept.undoing(async () => undefined);
           await kept.undoing(() =>
-            replace(target, async (gated, sealed) => {
-              const pinned = await keeper.pin(target, gated, sealed);
-              if (pinned.moved.has(target)) pinned.commit();
-              else await keeper.settle(pinned, () => fs.rm(path, options));
-            })
+            replace(
+              target,
+              async (gated, sealed) => {
+                const pinned = await keeper.pin(target, gated, sealed);
+                if (pinned.moved.has(target)) pinned.commit();
+                else await keeper.settle(pinned, () => fs.rm(path, options));
+              },
+              true
+            )
           );
         });
       },
@@ -452,21 +547,30 @@ export class UnlinkedKeeper {
           [from, to].map((p) => entryKey(fs.resolvePath('/', p)))
         );
         const beforeKeep = check && (() => check(fs));
-        await keeper.marks.namingOperation([source, target], async () => {
+        await naming([source, target], async () => {
           if (target === source) return move();
           const kept = await keeper.peerKeep(target, true, async () => {
             if (beforeKeep) await beforeKeep();
             return keeper.renamable(source, target);
           });
           await kept.undoing(() =>
-            keeper.marks.around([source], () =>
-              replace(target, async (gated, sealed) => {
-                const pinned = await keeper.pin(target, gated, sealed, beforeKeep);
-                await keeper.settle(pinned, move);
-              })
+            keeper.marks.around(
+              [source],
+              () =>
+                replace(target, async (gated, sealed) => {
+                  const pinned = await keeper.pin(target, gated, sealed, beforeKeep);
+                  await keeper.settle(pinned, move);
+                }),
+              true
             )
           );
         });
+      }),
+      mkdir: (path, options) => made(path, () => fs.mkdir(path, options)),
+      link: (from, to, ...rest) => made(to, () => fs.link(from, to, ...rest)),
+      ...(fs.createExclusive && {
+        createExclusive: (path: string, ...rest: [NewOwner?, CheckedParent?]) =>
+          made(path, () => (fs.createExclusive as CreateExclusive)(path, ...rest)),
       }),
       symlink: (target, path, owner) =>
         keeper.marks.around([fs.resolvePath('/', path)], () => fs.symlink(target, path, owner)),

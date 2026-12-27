@@ -118,6 +118,11 @@ export interface NewOwner extends Owner {
   fifo?: boolean;
   existing?: true;
   plainCreate?: true;
+  fresh?: true;
+}
+
+export function outdated(path: string): Error & { code: string; outdated: true } {
+  return Object.assign(fsError('ESTALE', path), { outdated: true as const });
 }
 
 export interface CopyOptions {

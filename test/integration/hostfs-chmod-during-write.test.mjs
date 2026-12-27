@@ -209,30 +209,28 @@ for (const users of ['enforce', 'off'])
 
 for (const users of ['enforce', 'off'])
   for (const [name, options] of HOSTS)
-    test(`a read-only file in a linked folder that is renamed while it is written is read-only after, with users: '${users}'${name}`, {
-      ...TIMEOUT,
-      skip: skipped(options),
-    }, async (t) => {
-      const { host, run, writeDuring } = await booted(t, { ...options, users });
-      const modes = {};
-      const renaming = async (key, writer, renamer, what) => {
+    for (const what of ['file', 'folder'])
+      test(`a read-only file in a linked folder is read-only after ${what === 'file' ? 'it' : 'its folder'} is renamed while it is written, with users: '${users}'${name}`, {
+        ...TIMEOUT,
+        skip: skipped(options),
+      }, async (t) => {
+        const { host, run, writeDuring } = await booted(t, { ...options, users });
+        const modes = {};
         const [file, left] = what === 'file' ? ['from', 'to'] : ['from/in', 'to/in'];
-        if (what === 'folder') await run('mkdir', 'from');
-        const rename = () =>
-          run(...renamer, ...(renamer[0] === 'wasi-rename' ? [] : ['from', 'to']));
-        modes[key] = await writeDuring(writer, file, rename, left);
-        assert.deepEqual(host.list(''), ['to'], key);
-        await run('rm', '-rf', 'to');
-      };
-      for (const what of ['file', 'folder']) {
+        const renaming = async (key, writer, renamer) => {
+          if (what === 'folder') await run('mkdir', 'from');
+          const rename = () =>
+            run(...renamer, ...(renamer[0] === 'wasi-rename' ? [] : ['from', 'to']));
+          modes[key] = await writeDuring(writer, file, rename, left);
+          assert.deepEqual(host.list(''), ['to'], key);
+          await run('rm', '-rf', 'to');
+        };
         for (const [route, writer] of routes(WRITERS, options))
-          if (route !== 'wasi')
-            await renaming(`${what} written by ${route}`, writer, RENAMERS.sh, what);
+          if (route !== 'wasi') await renaming(`written by ${route}`, writer, RENAMERS.sh);
         for (const [route, renamer] of routes(RENAMERS, options))
-          await renaming(`${what} renamed by ${route}`, WRITERS.python, renamer, what);
-      }
-      assert.deepEqual(modes, Object.fromEntries(Object.keys(modes).map((key) => [key, '444'])));
-    });
+          await renaming(`renamed by ${route}`, WRITERS.python, renamer);
+        assert.deepEqual(modes, Object.fromEntries(Object.keys(modes).map((key) => [key, '444'])));
+      });
 
 const FILE = '/file';
 const WRITE = { op: 'open', path: FILE, write: true, create: false, truncate: true };

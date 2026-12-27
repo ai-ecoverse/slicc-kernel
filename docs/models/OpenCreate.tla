@@ -10,7 +10,8 @@
                 under the create lock; a whole-file write takes it too (OpfsFs.makingAmongPeers).
    PeerRemove   the other tab removes it.
    Look         the open looks whether the file is there (protectOpen, refuseReadonly) and then
-                checks what it may do: create in the directory, or open this file (mayOpen).
+                checks what it may do: create in the directory, or open this file (mayOpen). With
+                users: 'enforce' openTarget does both, and acting (CheckedTarget) runs the open.
    Again        with the name's turn in this kernel (onEntry), it looks again (openOrCreate). With
                 FixRecheck, another answer than before starts the open again from Look.
    Make         nothing was there: it creates the file (VfsNodes.createNew). FixAtomic: only if
@@ -21,7 +22,7 @@
    Open         it opens the file at the name. With FixGone, a file that is gone by now starts the
                 open again; without it, the open answers ENOENT.
    Truncate     with Trunc (O_TRUNC), it then empties the file it opened.
-   GiveUp       after Tries starts it answers EAGAIN.
+   GiveUp       after Tries starts it answers EAGAIN, or ENOENT where acting counts the starts.
 
    Kept: the open never empties a file the other tab made, unless it was asked to truncate it.
    Labels: it never sets the owner or mode of a file the other tab made.
@@ -37,17 +38,21 @@
    exclusive creates and whole-file writes of the other kernels take too.
 
    Code (compared with this model; `npm run models -- --stamp OpenCreate` after comparing again):
-     src/kernel/process.ts WasmProcess.openNamed a5e93e76
-     src/kernel/process.ts WasmProcess.openChecked 6fc69c4e
+     src/kernel/process.ts WasmProcess.openNamed c849329e
+     src/kernel/process.ts WasmProcess.openChecked 87108c11
+     src/kernel/process.ts WasmProcess.openPlain d3c6fb38
+     src/kernel/process.ts WasmProcess.openClaimed 1a4f5e0d
+     src/kernel/process.ts WasmProcess.openTarget 1213a778
+     src/kernel/process.ts WasmProcess.openAt 8204340e
      src/kernel/process.ts WasmProcess.protectOpen 4e7f09f3
      src/kernel/vfs-file.ts refuseReadonly d603aedd
-     src/kernel/process.ts WasmProcess.openOrCreate 5b91e00e
+     src/kernel/process.ts WasmProcess.openOrCreate 3d95375b
      src/kernel/vfs-file.ts VfsNodes.createNew 0dc279c3
      src/kernel/vfs-file.ts VfsNodes.claimed 47af201e
      src/fs/opfs.ts OpfsFs.createExclusive 1aee39b6
-     src/fs/opfs.ts OpfsFs.createInParent ac745ea8
+     src/fs/opfs.ts OpfsFs.createInParent 965ae89d
      src/fs/opfs.ts OpfsFs.creating db8124ac
-     src/fs/opfs.ts OpfsFs.writeFile 8e54210a
+     src/fs/opfs.ts OpfsFs.writeFile 98e622ac
      src/fs/opfs.ts OpfsFs.makingAmongPeers d9cd54ee
      src/fs/opfs.ts OpfsFs.locked 7a0d5309
 *)

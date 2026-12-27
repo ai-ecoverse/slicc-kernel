@@ -243,6 +243,8 @@ A facade is a loopback port that only programs in the kernel can reach, and whos
 
 `/` is the OPFS root. Files are shared by every process and visible through the OPFS API as soon as the process that wrote them has closed them. `createKernel` creates `/tmp` and `/home`. The kernel provides `/dev`, `/proc` and `/sys` itself. Two tabs on the same origin can run kernels on the same root: they see each other's changes, share `fcntl` and `flock` locks, and agree on renames.
 
+With `users: 'enforce'`, changes to the same names in one tab take turns, so that each acts on the file whose rights it checked. Renaming a file or a folder therefore waits for a copy or a write of that file, or of a file in that folder, that has already begun. Linux would let the rename through at once.
+
 When the browser has no space left for the origin, the write, `truncate` or new file that needs more fails with `ENOSPC`, for every kind of program, and the file keeps exactly the bytes whose writes succeeded. The first bytes an open file grows by go straight to OPFS. After that, up to 2 MiB per open file can wait in memory, and only if Chrome has just granted 32 MiB to a trial file. That file exists for a moment at the top of OPFS, as `.slicc-room-` and a new random UUID each time, so it never takes the place of one of yours. Programs don't see it. If a tab crashes and leaves one, the next kernel removes it, as long as it is empty or 32 MiB. If the space goes before those bytes are stored, the next write, `fsync` or `close` fails with `ENOSPC`. `df` can show space that isn't there, because the quota Chrome reports to a page isn't the one it enforces.
 
 In Node and in a Durable Object, an open file stays the file it opened: reads, writes and appends through the descriptor follow it when it or its directory is renamed, and never reach a file that later takes its name. Once that file is gone (removed through the root around the kernel, replaced, or moved by another kernel that had to copy it), they fail with `ESTALE`, and so do `fsync` and `close` for unwritten bytes, which a JS program keeps. In the browser a descriptor still follows its name, because OPFS can't tell a file from the one that replaced it.
@@ -302,6 +304,8 @@ project        /mnt/project  hostfs  ro           0 0
 ```
 
 Renaming a mount point, or a directory that contains one, fails with `EBUSY`: unmount, rename, then mount again.
+
+A driver whose code changes its own mount through the kernel while it answers a call waits for that call. After 15 seconds the change fails with `EBUSY`, so the call can end and the mount stays up.
 
 `fallocate` on a mounted folder fails with `ENOTSUP`, unless the file is already long enough. Only `tmpfs`, and package drivers that declare the `growth` capability, can grow a file safely while others write to it.
 

@@ -64,7 +64,7 @@
      src/fs/opfs.ts OpfsFs.pwrite 34d7bd66
      src/fs/opfs.ts OpfsFs.writeAt 0968dd29
      src/fs/opfs.ts OpfsFs.wrote 941a2a44
-     src/fs/opfs.ts OpfsFs.forget b574f265
+     src/fs/opfs.ts OpfsFs.forget ccc0fe59
      src/fs/opfs.ts OpfsFs.notifyDirectories edf1fd1e
      src/fs/opfs.ts OpfsFs.recent 8013c4d2
      src/fs/opfs.ts OpfsFs.glanced ffce550c
@@ -73,7 +73,7 @@
      src/fs/opfs.ts OpfsFs.fileOf 8f7ae402
      src/fs/opfs.ts OpfsFs.statOf f2a46263
      src/fs/opfs.ts OpfsFs.flushFileTimes af81dd15
-     src/fs/opfs.ts OpfsFs.handle c17817b2
+     src/fs/opfs.ts OpfsFs.handle 2af85e64
      src/fs/opfs.ts OpfsFs.holdsMoved 79cc0476
      src/fs/opfs.ts OpfsFs.unheld 6a8237d0
      src/fs/remote.ts RemoteWatch.hold 8763aae7
@@ -83,7 +83,7 @@
      src/kernel/vfs-file.ts VfsNode.exact 669247aa
      src/kernel/vfs-file.ts VfsNode.pwrite f8d6ac81
      src/kernel/vfs-file.ts VfsNode.landed 75ff6f9a
-     src/kernel/vfs-file.ts VfsNode.markDirty 5a6958d0
+     src/kernel/vfs-file.ts VfsNode.markDirty 29c7ffd9
      src/kernel/vfs-file.ts VfsNode.flush 0d852cdc
      src/process/wasi/wasi-files.ts FileBuffer.crowded 4cb7c8fc
      src/process/wasi/wasi-files.ts FileBuffer.exact 9f71ab31

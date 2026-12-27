@@ -41,6 +41,7 @@ import type { MountSpec } from '../mount/mount-fs.ts';
 import { serveTransport, type TransportServer } from '../transport.ts';
 import { type Account, credOf, isAccountUid } from '../users.ts';
 import type { Withheld } from '../withheld.ts';
+import { claimedCall, type FileViews } from './claimed-files.ts';
 import {
   type ClientHello,
   type ClientRequest,
@@ -169,6 +170,33 @@ function cronFence({ dac, cred, tag }: Guard): NonNullable<Guard['changing']> {
   };
 }
 
+function refuseCronAt(
+  l: Launcher,
+  self: Account | undefined,
+  { tag, withheld }: Pick<ClientHost, 'tag' | 'withheld'>,
+  op: string,
+  path: string
+): void {
+  if (!withheld || !(withheld.folders ? laterPath : cronPath)(path)) return;
+  const tagged = tag === undefined ? {} : { tag };
+  l.dac?.fence({ pid: 0, uid: self?.uid ?? 0, op, path, errno: 'EACCES', ...tagged });
+}
+
+async function claimedAnswer(
+  views: FileViews,
+  g: Guard,
+  method: string,
+  args: unknown[],
+  owner: (Owner & { umask: number }) | undefined,
+  limits: Parameters<typeof claimedCall>[5]
+): Promise<Answer> {
+  const owners = { file: created(owner, 0o666), directory: owner && made(owner) };
+  const found = await claimedCall(views, g, method, args, owners, limits);
+  if (method !== 'readFile') return { result: found };
+  const bytes = fresh(found as Uint8Array);
+  return { result: bytes, transfer: [bytes.buffer] };
+}
+
 async function clientFs(
   l: Launcher,
   { tag, withheld }: ClientHost,
@@ -180,16 +208,26 @@ async function clientFs(
     throw new Error(`unknown file system call ${method}`);
   }
   const folders = withheld?.folders;
+  const guard = guardFor(l, self, tag, folders);
+  const fenced = tag !== undefined && method in CRON_CHANGES;
+  const views = guard?.dac.enforcing ? l.claimedFor(tag, folders) : undefined;
+  if (guard && views && !(withheld?.writes && method === 'readFile')) {
+    const refuse = (path: string) => refuseCronAt(l, self, { tag, withheld }, method, path);
+    const g = {
+      ...guard,
+      fs: folders ? views.looks : l.fsFor(tag),
+      ...(fenced && { changing: cronFence(guard) }),
+    };
+    return claimedAnswer(views, g, method, args, ownerFor(l, self), { folders, refuse });
+  }
   const fs = l.fsFor(tag, folders);
   if (withheld) await refuseCron(l, self, { tag, withheld }, req);
-  const plain = guardFor(l, self, tag, folders);
-  const fenced = tag !== undefined && method in CRON_CHANGES;
-  const guard = plain && fenced ? { ...plain, changing: cronFence(plain) } : plain;
+  const plain = guard && fenced ? { ...guard, changing: cronFence(guard) } : guard;
   if (withheld?.writes && method === 'readFile') {
-    const bytes = fresh(await l.readRegular(String(args[0]), guard, folders));
+    const bytes = fresh(await l.readRegular(String(args[0]), plain, folders));
     return { result: bytes, transfer: [bytes.buffer] };
   }
-  return fsCall(fs, method, args, ownerFor(l, self), guard);
+  return fsCall(fs, method, args, ownerFor(l, self), plain);
 }
 
 async function fsCall(

@@ -449,15 +449,16 @@ for (const when of ['after', 'start', 'removed', 'twice']) {
     removed:
       'removed right after the kernel has read it still starts, from the bytes it read (#1468)',
     twice:
-      'replaced by another file twice, once after each read, runs the second read and its /proc/self/exe shows it deleted (#1468)',
+      'replaced by another file twice, once after each read, runs the file that is there at last, and its /proc/self/exe names it (#1468)',
   }[when];
   test(`a program ${phrase}`, {
     timeout: 120_000,
   }, async (t) => {
     const { memoryRoot } = await import('../../dist/node.js');
-    const second = await readFile(new URL('bin/exetest.wasm', fixture));
-    const first =
-      when === 'removed' ? second : await readFile(new URL('../idtest/bin/idtest.wasm', fixture));
+    const says = await readFile(new URL('bin/exetest.wasm', fixture));
+    const other = await readFile(new URL('../idtest/bin/idtest.wasm', fixture));
+    const first = when === 'removed' || when === 'twice' ? says : other;
+    const second = when === 'twice' ? other : says;
     let swap;
     let reads = 0;
 
@@ -523,7 +524,7 @@ for (const when of ['after', 'start', 'removed', 'twice']) {
       else await kernel.writeFile('/tmp/p/prog', second);
     };
     const r = await kernel.run(['/tmp/p/prog'], { cwd: '/' });
-    const exe = when === 'removed' || when === 'twice' ? '/tmp/p/prog (deleted)' : '/tmp/p/prog';
+    const exe = when === 'removed' ? '/tmp/p/prog (deleted)' : '/tmp/p/prog';
     assert.deepEqual(r, { status: 0, stdout: `exe=${exe} argv0=/tmp/p/prog\n`, stderr: '' });
   });
 }

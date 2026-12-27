@@ -4,9 +4,9 @@
    by mkdir/write at its old name. Both changes may hold shared together. The
    directory fd originally referred to Held; the old pathname is not its id.
 
-   Register: PathMarks.metadata and namingOperation publish themselves, then
-   snapshot the other map before their first await. Older is the one possible
-   local predecessor. FixAdmission is the whole-namespace mark; without it
+   Register: PathMarks.claimed, for metadata and for names, publishes the
+   claim, then notes the older ones that clash before its first await. Older
+   is the one possible local predecessor. FixAdmission is the whole-namespace mark; without it
    the held directory is not under the child's name, so neither waits.
    Admit: the older operation returned. Gate: UnlinkedKeeper.wrap's pin sets
    replacing[target]. The peer is in a different kernel and has no such gate
@@ -23,7 +23,7 @@
    Ungate drops the local replacement; Finish frees the PathMarks registration.
    For a same-name rename onto a create open's target, the local wait is the
    onEntry chain in keepingOpen instead of replacing[target]; it too ends
-   before namingOperation returns. Recreate and
+   before the rename's claim ends. Recreate and
    Write are separate operations; neither needs the directory Web Lock. Close
    discards that tab's local state, queued requests and grants, not its files.
 
@@ -36,20 +36,21 @@
    must not come from the replacement directory.
 
    Code:
-     src/fs/unlinked.ts conflicts fcb92ef3
-     src/fs/unlinked.ts PathMarks.metadata b5127326
-     src/fs/unlinked.ts PathMarks.namingOperation a40ea744
-     src/fs/unlinked.ts UnlinkedKeeper.wrap 7f4c71aa
+     src/fs/unlinked.ts clash 1cbe8a95
+     src/fs/unlinked.ts covers c451caea
+     src/fs/unlinked.ts PathMarks.claimed aa710262
+     src/fs/unlinked.ts PathMarks.after dfb6ef28
+     src/fs/unlinked.ts UnlinkedKeeper.wrap bd7019eb
      src/fs/unlinked.ts UnlinkedKeeper.pin 78f2f6ff
      src/fs/unlinked.ts UnlinkedKeeper.settled f59dda6f
-     src/launcher.ts Launcher.heldFor 42fe4f9d
+     src/launcher.ts Launcher.heldFor 3eba2205
      src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
      src/fs/opfs.ts OpfsFs.directoryChange dd0d524b
      src/fs/opfs.ts OpfsFs.directoryNamespace f772e7f7
      src/kernel/vfs-file.ts keepingOpen 3e931489
      src/kernel/vfs-file.ts VfsNodes.onEntry 69eb1f5b
      src/kernel/open-directory.ts OpenDirectory.stat 9c4385fc
-     src/kernel/process.ts WasmProcess.spawnOpen ee16676c
+     src/kernel/process.ts WasmProcess.spawnOpen bb11467b
 *)
 EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS FixAdmission, FixNamespace, FixIdentity

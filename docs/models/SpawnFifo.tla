@@ -4,12 +4,12 @@
    one peer tab on the root. The peer renames f to moved and may create a different FIFO at f. The writer
    can require that rename first, then try either name. The tabs do not share pipe ends.
 
-   Enter: Launcher.heldFor registers DIRECTORY_NAMESPACE with PathMarks.metadata before
+   Enter: Launcher.heldFor registers DIRECTORY_NAMESPACE with PathMarks.claimed before
    requesting the exclusive Web Lock under MountTable.atDirectory. No same-tab naming
    operation competes in this model, so registration and the snapshot of older naming
    operations are internal steps before the grant. Check: spawnOpen validates the held
    directory and openChecked checks the path and access. checked is an id, not a live handle.
-   Bind: bindNamedFifo stats the target; FifoTable.bind registers a reader in the table
+   Bind: bindFifoAt stats the target; FifoTable.bind registers a reader in the table
    keyed by dev:ino and snapshots writeOpens before returning the waiting function. No
    await separates entry creation, incrementing the reader count and notifying waiters.
    LeaveAdmission: the callback returns the bound wait function. The Web Lock is released,
@@ -42,13 +42,17 @@
    src/kernel/fifo.ts FifoTable.notify 77b1e4c6
    src/kernel/process.ts WasmProcess.cancelSignal 97ab4d60
    src/kernel/process.ts WasmProcess.blockingSignal 04648781
-   src/fs/unlinked.ts PathMarks.metadata b5127326
+   src/fs/unlinked.ts PathMarks.claimed aa710262
    src/mount/mount-fs.ts MountTable.atDirectory cd54c2b0
    src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
-   src/kernel/process.ts WasmProcess.spawnOpen ee16676c
-   src/kernel/process.ts WasmProcess.openNamed a5e93e76
-   src/kernel/process.ts WasmProcess.openChecked 6fc69c4e
-   src/kernel/process.ts WasmProcess.bindNamedFifo eab7f884
+   src/kernel/process.ts WasmProcess.spawnOpen bb11467b
+   src/kernel/process.ts WasmProcess.openNamed c849329e
+   src/kernel/process.ts WasmProcess.openChecked 87108c11
+   src/kernel/process.ts WasmProcess.openPlain d3c6fb38
+   src/kernel/process.ts WasmProcess.openClaimed 1a4f5e0d
+   src/kernel/process.ts WasmProcess.openAt 8204340e
+   src/kernel/process.ts WasmProcess.bindNamedFifo 14e866fc
+   src/kernel/process.ts WasmProcess.bindFifoAt 253b1856
    src/kernel/process.ts WasmProcess.bindFifo 3b64b7c2
    src/kernel/process.ts WasmProcess.openVfs f040ed38
    src/kernel/process.ts WasmProcess.spawnFrame d8abde57
@@ -62,7 +66,7 @@
    src/kernel/fifo.ts FifoTable.release 2a60ac4d
    src/kernel/fifo.ts FifoTable.drop fc0de8f0
    src/kernel/fifo.ts FifoTable.end bef9908a
-   src/launcher.ts Launcher.heldFor 42fe4f9d
+   src/launcher.ts Launcher.heldFor 3eba2205
    src/fs/opfs.ts OpfsFs.directoryChange dd0d524b
    src/fs/opfs.ts OpfsFs.directoryNamespace f772e7f7
 *)

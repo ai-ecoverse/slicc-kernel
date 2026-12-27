@@ -145,9 +145,9 @@ test('a relative open arriving during same-tab replacement waits outside the nam
   const removed = host.fs.rm('/held/x');
   await replacing.promise;
   const registered = Promise.withResolvers();
-  const metadata = host.pathMarks.metadata.bind(host.pathMarks);
-  t.mock.method(host.pathMarks, 'metadata', (...args) => {
-    const result = metadata(...args);
+  const claimed = host.pathMarks.claimed.bind(host.pathMarks);
+  t.mock.method(host.pathMarks, 'claimed', (...args) => {
+    const result = claimed(...args);
     registered.resolve();
     return result;
   });
