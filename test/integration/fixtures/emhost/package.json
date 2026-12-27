@@ -1,0 +1,13 @@
+{
+  "name": "emhost",
+  "private": true,
+  "slicc": {
+    "abi": "emscripten",
+    "commands": {
+      "emhost": {
+        "glue": "bin/emhost",
+        "wasm": "bin/emhost.wasm"
+      }
+    }
+  }
+}
