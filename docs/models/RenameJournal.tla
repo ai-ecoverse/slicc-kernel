@@ -129,7 +129,7 @@
    Code (compared with this model; `npm run models -- --stamp RenameJournal` after comparing again):
      src/fs/opfs.ts OpfsFs.privateOp d5741eaf
      src/fs/opfs.ts OpfsFs.usePrivateCopy 8736f574
-     src/fs/opfs.ts OpfsFs.moveTo 8bd5e140
+     src/fs/opfs.ts OpfsFs.moveTo a47e8043
      src/fs/opfs.ts OpfsFs.privateCopy 0990ae30
      src/fs/opfs.ts OpfsFs.commitPrivateFile 6524b9ed
      src/fs/opfs.ts OpfsFs.ownCommit 0774ed9d
@@ -146,10 +146,10 @@
      src/fs/opfs.ts OpfsFs.retrySource 199dc525
      src/fs/opfs.ts OpfsFs.syncSourceReservation d5f850c4
      src/fs/opfs.ts OpfsFs.reservedOp 89ed1144
-     src/fs/opfs.ts OpfsFs.intend 0c3503c7
-     src/fs/opfs.ts OpfsFs.finishRenames 15b6ed10
+     src/fs/opfs.ts OpfsFs.intend e5bc16e5
+     src/fs/opfs.ts OpfsFs.finishRenames e600503a
      src/fs/opfs.ts OpfsFs.replayWithLock 5362b0b7
-     src/fs/opfs.ts OpfsFs.finishRename 9c3def80
+     src/fs/opfs.ts OpfsFs.finishRename 577b8929
      src/fs/opfs.ts OpfsFs.replayRecord 0ec0f594
      src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4
      src/fs/opfs.ts OpfsFs.reconcile f754c117

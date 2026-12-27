@@ -2363,9 +2363,16 @@ export class OpfsFs implements KernelFs {
   }
 
   private deferred(path: string): boolean {
-    for (const { from, to } of this.stalled.values())
-      if (within(path, from) || within(path, to)) return true;
+    for (const waits of [this.stalled, this.behind])
+      for (const { from, to } of waits.values())
+        if (within(path, from) || within(path, to)) return true;
     return false;
+  }
+
+  private async awaited(path: string): Promise<boolean> {
+    if (!this.deferred(path)) return false;
+    const [entry] = await this.meta.get([path]);
+    return entry !== undefined && !entry.vacated && !entry.link && !(await this.swapEntry(path));
   }
 
   private linkStat(entry: MetaEntry): FsStat {
@@ -3123,6 +3130,7 @@ export class OpfsFs implements KernelFs {
     commit: (at: string, handle: Handle, ino?: number) => Promise<() => void>
   ): Promise<void> {
     this.refuseName(path, kind === 'file' ? 'ENOENT' : undefined);
+    if (exclusive && (await this.awaited(path))) throw fsError('EBUSY', path);
     const claimed = exclusive ? await this.claimNew(dir, name, kind, path, checked) : undefined;
     let at = path;
     let publish: () => void;
@@ -3581,25 +3589,25 @@ export class OpfsFs implements KernelFs {
         this.privateCopy(source, parent, destination, target?.handle, moving)
       );
     const flag = this.unmoved();
+    const onward = { from: staged, to: destination, home: source.path };
     const placing = async () => {
       this.forget(destination);
       const root = { ino: sourceStat.ino, ...moving };
       const owned = lock ? { lock } : {};
       hooks.notify?.();
-      const first = copying
-        ? await this.intend({ from: source.path, to: staged, root, ...owned, ...flag })
-        : undefined;
+      const at = this.intentStamp();
       const second =
         copying && swap
-          ? await this.intend({
-              from: staged,
-              to: destination,
-              replace: true,
-              root,
-              ...owned,
-              ...flag,
-            })
+          ? await this.intend({ ...onward, replace: true, root, ...owned, ...flag, at: at + 1 })
           : undefined;
+      const first = copying
+        ? await this.intend({ from: source.path, to: staged, root, ...owned, ...flag, at }).catch(
+            async (err: unknown) => {
+              if (second) await this.meta.update(second, nothing).catch(nothing);
+              throw err;
+            }
+          )
+        : undefined;
       const copies = new Copies(this.meta, first);
       await hooks.started?.().catch(async (err: unknown) => {
         for (const intent of [first, second]) {
@@ -3635,7 +3643,7 @@ export class OpfsFs implements KernelFs {
         throw err;
       });
       if (swap) await PLAIN.rm.call(this, destination);
-      if (second) await this.intend({ from: staged, to: destination, root, ...owned }, second);
+      if (second) await this.intend({ ...onward, root, ...owned }, second);
       Object.assign(left, await copies.leftBehind(destination));
       const commit = () => this.meta.move(source.path, destination, carry, left);
       await commit().catch((err: unknown) => this.commitHeld(err, commit, given, left));
@@ -4570,11 +4578,13 @@ export class OpfsFs implements KernelFs {
     for (const [i, { path, rights }] of handed.entries()) this.kept.keep(path, rights, rows[i]);
   }
 
-  private async holdMissing({ from, to, root, sourceCleanup, emptyBackup }: RenameRecord) {
+  private async holdMissing(rename: RenameRecord) {
+    const { from, to, home, root, sourceCleanup, emptyBackup } = rename;
     if (sourceCleanup !== undefined) return;
     const [mark] = await this.meta.get([from]);
     if (mark?.vacated && mark.ino !== undefined && mark.ino !== root?.ino) return;
     const placed = await this.carriesNumber(to, root);
+    if (home !== undefined && !placed) return;
     if (emptyBackup && (placed || (await this.swapEntry(from)))) return;
     const [source, target] = placed ? [to, from] : [from, to];
     if (!(await this.swapEntry(target))) return;
@@ -4731,6 +4741,7 @@ export class OpfsFs implements KernelFs {
     string,
     { at: number; from: string; to: string; wait: ReplayWait }
   >();
+  private readonly behind = new Map<string, RenameRecord>();
   private readonly nudged = new Set<string>();
   private recoveringIntent?: string;
 
@@ -4887,14 +4898,18 @@ export class OpfsFs implements KernelFs {
 
   private intents = 0;
 
+  private intentStamp(): number {
+    return Date.now() * 1000 + (this.intents++ % 1000);
+  }
+
   private async intend(
-    rename: Omit<NonNullable<MetaEntry['rename']>, 'at'>,
-    at = `${RENAMES}/${crypto.randomUUID()}`
+    rename: Omit<RenameRecord, 'at'> & { at?: number },
+    path = `${RENAMES}/${crypto.randomUUID()}`
   ): Promise<string> {
-    const record = { ...rename, at: Date.now() * 1000 + (this.intents++ % 1000) };
-    await this.meta.update(at, () => ({ path: at, rename: record }));
+    const record = { ...rename, at: rename.at ?? this.intentStamp() };
+    await this.meta.update(path, () => ({ path, rename: record }));
     if (rename.emptyBackup) this.hiddenBackups.add(rename.emptyBackup);
-    return at;
+    return path;
   }
 
   private async rollBack(
@@ -4972,11 +4987,7 @@ export class OpfsFs implements KernelFs {
               entry.rename.lock !== undefined &&
               !held.has(entry.rename.lock)))
       )
-      .sort(
-        (a, b) =>
-          (a.rename as NonNullable<MetaEntry['rename']>).at -
-          (b.rename as NonNullable<MetaEntry['rename']>).at
-      );
+      .sort(byIntent);
     for (const entry of intents) {
       if (entry.rename) pass?.dispatch(entry.rename);
       await this.replayWithLock(entry);
@@ -5327,20 +5338,71 @@ export class OpfsFs implements KernelFs {
     return root !== undefined && entry?.ino === root.ino;
   }
 
+  private async takenBy(path: string): Promise<'folder' | 'empty' | 'other' | undefined> {
+    if (this.sourceReservation(path)) throw fsError('EBUSY', path);
+    const there = await this.swapEntry(path);
+    if (there?.kind === 'directory')
+      return (await this.listing(path))[1].length === 0 ? 'empty' : 'folder';
+    const [entry] = await this.meta.get([path]);
+    return there || entry?.link !== undefined ? 'other' : undefined;
+  }
+
+  private async placeFor(intent: string, rename: RenameRecord): Promise<string> {
+    const { to, replace, home } = rename;
+    const taken = await this.takenBy(to);
+    const goesHome = taken === 'other' || (taken === 'folder' && home !== undefined);
+    if (goesHome && (home === undefined || (await this.takenBy(home))))
+      throw fsError('ENOTEMPTY', to);
+    const at = goesHome ? (home as string) : to;
+    if (replace || at !== to)
+      await this.meta.update(intent, (entry) => {
+        if (!entry?.rename) return entry;
+        const { replace: _, ...rest } = entry.rename;
+        return { ...entry, rename: { ...rest, to: at } };
+      });
+    if (taken === 'empty') await PLAIN.rm.call(this, to);
+    return at;
+  }
+
+  private async rowsFirst(
+    from: string,
+    to: string,
+    root: RenameRoot | undefined,
+    carry: MetaMoveRoot
+  ): Promise<boolean> {
+    if (!(await this.carriesNumber(from, root))) return false;
+    const rights = leftRights(from, await this.handedTree(from, from, root));
+    const left = hasRights(rights) ? { path: from, vacated: true as const, ...rights } : undefined;
+    await this.meta.move(from, to, carry, left);
+    return true;
+  }
+
   private async resumeCoordinatedCopy(
     intent: string,
-    rename: NonNullable<MetaEntry['rename']>,
+    rename: RenameRecord,
     left: boolean
   ): Promise<void> {
-    const { from, to, replace, root } = rename;
+    const { from, to, replace, home, root } = rename;
     const copies = new Copies(this.meta, intent);
-    if (left && replace && (await this.real(to)))
-      await PLAIN.rm.call(this, to, { recursive: true });
+    const carry: MetaMoveRoot = (moved) => ({
+      ...occupied(moved),
+      ...root,
+      ino: occupied(moved).ino ?? root?.ino ?? inodeOf(from),
+      path: to,
+    });
+    const staged = replace || home !== undefined;
+    if (left && !(await this.carriesNumber(to, root))) {
+      const at = staged ? await this.placeFor(intent, rename) : to;
+      if (at !== to) return this.finishRename({ path: intent });
+      if (!staged || !(await this.rowsFirst(from, to, root, carry))) {
+        copies.left = (await this.handRights(from, to, root)).left;
+        if (staged && root)
+          await this.meta.update(to, (entry) => ({ ...entry, path: to, ino: root.ino }));
+      }
+    }
     if (left) {
       const source = await this.locate(from, false);
       const target = await this.locate(parentOf(to), true);
-      if (!(await this.carriesNumber(to, root)))
-        copies.left = (await this.handRights(from, to, root)).left;
       await this.copy(
         source.handle as Handle,
         target.handle as FileSystemDirectoryHandle,
@@ -5353,17 +5415,7 @@ export class OpfsFs implements KernelFs {
     const mark = left ? await copies.mark(from, to) : undefined;
     const placed = await this.carriesNumber(to, root);
     if (!placed && (await this.meta.under(from)).some((entry) => !entry.vacated)) {
-      await this.meta.move(
-        from,
-        to,
-        (moved) => ({
-          ...occupied(moved),
-          ...root,
-          ino: occupied(moved).ino ?? root?.ino ?? inodeOf(from),
-          path: to,
-        }),
-        mark
-      );
+      await this.meta.move(from, to, carry, mark);
     } else if (mark)
       await this.meta.update(from, (entry) => ({
         ...rightsOf(entry),
@@ -5376,6 +5428,7 @@ export class OpfsFs implements KernelFs {
   }
 
   private earlierReplay(intent: string, r: RenameRecord): boolean {
+    if (r.sourceCleanup !== undefined) return false;
     for (const [path, other] of this.stalled) {
       if (path === intent || other.at > r.at || (other.at === r.at && path > intent)) continue;
       if (
@@ -5396,7 +5449,11 @@ export class OpfsFs implements KernelFs {
       }
       latest = current;
       await this.holdMissing(current.rename);
-      if (this.earlierReplay(entry.path, current.rename)) return;
+      this.behind.delete(entry.path);
+      if (this.earlierReplay(entry.path, current.rename)) {
+        this.behind.set(entry.path, current.rename);
+        return;
+      }
       const wait = this.replayWait(entry.path, current.rename);
       if (wait) {
         this.holdReplay(entry.path, current.rename, wait);
@@ -6125,10 +6182,9 @@ function touches(
 }
 
 function byIntent(a: MetaEntry, b: MetaEntry): number {
-  return (
-    (a.rename as NonNullable<MetaEntry['rename']>).at -
-    (b.rename as NonNullable<MetaEntry['rename']>).at
-  );
+  const [first, second] = [a.rename, b.rename] as [RenameRecord, RenameRecord];
+  const cleaning = (r: RenameRecord) => Number(r.sourceCleanup !== undefined);
+  return cleaning(second) - cleaning(first) || first.at - second.at;
 }
 
 const PLAIN = {

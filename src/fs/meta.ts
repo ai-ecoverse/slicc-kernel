@@ -48,6 +48,7 @@ export interface MetaEntry {
     to: string;
     at: number;
     replace?: true;
+    home?: string;
     unmoved?: true;
     privateCopy?: true;
     migration?: {

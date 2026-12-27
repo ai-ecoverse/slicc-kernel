@@ -2,31 +2,12 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { launch } from './chrome.mjs';
 import { booted, installPackage, ok } from './kernel.mjs';
+import { holdMoves, start } from './rename-hold-page.mjs';
 
 const chrome = await launch();
 after(() => chrome.close());
 
 const FILES = 12;
-
-const start = (page) =>
-  page.evaluate(async () => {
-    window.kernel.terminate();
-    const worker = new URL('/rename/hold-move-worker.js', location.href);
-    await window.secondKernel({ users: 'enforce', worker }, 'kernel');
-    for (const name of ['alice', 'bob'])
-      if (!(await window.kernel.users.list()).some((user) => user.name === name))
-        await window.kernel.users.add({ name });
-  });
-
-const holdMoves = async (page) => {
-  await page.evaluate(() => {
-    window.steps = new Set();
-    window.channel = new BroadcastChannel('hold-move');
-    window.channel.onmessage = ({ data }) => window.steps.add(data);
-    window.channel.postMessage('hold');
-  });
-  await page.until(() => window.steps.has('holding'));
-};
 
 for (const [target, existing] of [
   ['a new name', false],
