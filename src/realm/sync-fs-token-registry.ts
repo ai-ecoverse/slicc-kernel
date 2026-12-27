@@ -17,6 +17,7 @@ export interface SyncFsTokenEntry {
   directoryPath?(fd: number, id: string, cancelled?: AbortSignal): Promise<string>;
   start?: string;
   targetStart?: string;
+  holdsMount?: (path: string) => boolean;
   statfs?: (path: string) => Promise<{ quota: number; usage: number } | undefined>;
   hold?: (
     path: string,

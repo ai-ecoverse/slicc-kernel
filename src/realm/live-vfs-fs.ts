@@ -11,7 +11,7 @@ import {
 } from '../fs/ranged.ts';
 import { Slack } from '../fs/room.ts';
 import { inodeOf } from '../fs/types.ts';
-import { parentOf } from '../fs/walk.ts';
+import { joinName, parentOf } from '../fs/walk.ts';
 import type { Cred } from '../kernel/cred.ts';
 import { wasiErrno } from '../process/wasi-errno.ts';
 import { departedPath } from './emscripten-held-cwd.ts';
@@ -2018,9 +2018,13 @@ export function liveRoot(Fs: LiveMountFsApi, bridge: SyncFsPosixBridge): void {
   };
 }
 
+function entryName(path: string): string {
+  return path.replace(/\/+$/, '').split('/').pop() ?? '';
+}
+
 function crosses(Fs: LiveMountFsApi, from: string, to: string): boolean {
   if (!Fs.lookupPath) return false;
-  const name = from.replace(/\/+$/, '').split('/').pop() ?? '';
+  const name = entryName(from);
   try {
     const fromDir = Fs.lookupPath(from, { parent: true }).node as LiveFsNode;
     const node = Fs.lookupNode?.(fromDir, name);
@@ -2174,9 +2178,26 @@ function guardRenames(Fs: LiveMountFsApi): void {
   if (!rename || Fs.sliccRename) return;
   Fs.sliccRename = true;
   Fs.rename = (from, to) => {
-    if (crosses(Fs, from, to)) throw new Fs.ErrnoError(wasiErrno('EXDEV'));
-    rename(from, to);
+    try {
+      if (crosses(Fs, from, to)) throw new Fs.ErrnoError(wasiErrno('EXDEV'));
+      rename(from, to);
+    } catch (err) {
+      if ((err as { errno?: number }).errno === wasiErrno('EXDEV')) checkMovable(Fs, from);
+      throw err;
+    }
   };
+}
+
+function checkMovable(Fs: LiveMountFsApi, from: string): void {
+  const dir = Fs.lookupPath?.(from, { parent: true }).node as LiveFsNode | undefined;
+  const node = dir?.live ? dir : (Fs.lookupPath?.(from, { follow: false }).node as LiveFsNode);
+  if (!node?.live) return;
+  const at = liveNodePath(node);
+  try {
+    liveBridge(node).access?.(node === dir ? joinName(at, entryName(from)) : at, 0, 'move');
+  } catch (err) {
+    throw toErrno(Fs, err);
+  }
 }
 
 function retryMissingLookup<T>(Fs: LiveFsApi, lookup: () => T, onMiss?: () => void): T {

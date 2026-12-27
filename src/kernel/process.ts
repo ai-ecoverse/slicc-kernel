@@ -34,6 +34,7 @@ import {
   fileRef,
   type KernelFs,
   type NewOwner,
+  normalizePath,
   type Perm,
 } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
@@ -878,7 +879,7 @@ export interface WasmProcessOptions {
 
   nodes?: VfsNodes;
 
-  mounts?: () => MountLine[];
+  mounts?: (viewer: Cred) => Promise<MountLine[]>;
 
   mount?: (call: MountCall, signal: AbortSignal) => Promise<unknown>;
 
@@ -2511,10 +2512,11 @@ export class WasmProcess {
       return memoryFile(sys.read(path), path, req.position, false, new InodeTimes(st.mtimeMs), st);
     }
     const binfmts = inBinfmtMisc(path) ? await this.binfmtList() : [];
+    const mounts = normalizePath(path) === '/proc/mounts' ? await this.mountList() : [];
     const tree = new ProcTree(
       {
         procList: () => this.options.processes?.(this.cred) ?? { boot: 0, processes: [] },
-        mountList: () => this.options.mounts?.() ?? [],
+        mountList: () => mounts,
         binfmtList: () => binfmts,
       },
       this.setupProcPid ?? (await this.options.identity?.())?.pid ?? this.pid
@@ -3889,7 +3891,7 @@ export class WasmProcess {
           json: this.options.processes?.(this.cred) ?? { boot: 0, processes: [] },
         };
       case 'mount-list':
-        return { ok: true, kind: 'json', json: this.options.mounts?.() ?? [] };
+        return { ok: true, kind: 'json', json: await this.mountList() };
       case 'binfmt-list':
         return { ok: true, kind: 'json', json: await this.binfmtList() };
       case 'mount':
@@ -3984,6 +3986,10 @@ export class WasmProcess {
       case 'proc-crontab':
         return { ok: true, kind: 'json', json: await this.crontab(req) };
     }
+  }
+
+  private async mountList(): Promise<MountLine[]> {
+    return (await this.options.mounts?.(this.cred)) ?? [];
   }
 
   private async binfmtList(): Promise<BinfmtLine[]> {

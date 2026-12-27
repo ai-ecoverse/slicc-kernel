@@ -37,7 +37,7 @@ export const SYNC_FS_OPS = [
   'tops',
 ] as const;
 
-export type AccessKind = 'open' | 'access' | 'eaccess' | 'follow';
+export type AccessKind = 'open' | 'access' | 'eaccess' | 'follow' | 'move';
 
 export const HOLD_READ = 4;
 export const HOLD_WRITE = 8;

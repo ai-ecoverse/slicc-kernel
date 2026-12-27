@@ -1078,6 +1078,7 @@ function renamePath(
   }
   if (mountOf(parentOf(source)) !== mountOf(parentOf(target))) {
     fs.lstat(source);
+    fs.access?.(source, 0, 'move');
     throw new EmError(EM.XDEV);
   }
   fds.flushPath(from);
