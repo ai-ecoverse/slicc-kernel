@@ -40,10 +40,10 @@ test("in OPFS the symlinks of a folder stay with it when a program makes its new
     String(names)
   );
 
-  await tell(page, 'empty', 'emptied');
   const tried = await as('bob', 'mkdir new');
   assert.equal(tried.status, 1);
   assert.match(tried.stderr, /busy/);
+  await tell(page, 'empty', 'emptied');
   const again = `[ "$(ls new | wc -l)" -eq ${FILES + 1} ] && mkdir -m 755 old`;
   for (let i = 0; (await as('bob', again)).status !== 0; i++) {
     assert.ok(i < 100);

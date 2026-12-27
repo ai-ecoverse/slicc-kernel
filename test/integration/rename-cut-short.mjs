@@ -93,12 +93,11 @@ export async function whole(fs, at, ino) {
 }
 
 export function clock(t) {
-  const now = Date.now;
-  let ahead = 0;
-  t.mock.method(Date, 'now', () => now.call(Date) + ahead);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
   return {
     skip: (ms) => {
-      ahead += ms;
+      now += ms;
     },
   };
 }

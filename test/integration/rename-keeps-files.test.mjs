@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   allThere,
+  clock,
   FILES,
   journal,
   never,
@@ -222,6 +223,7 @@ for (const [where, route] of SHARED) {
   });
 
   test(`nobody can make the new name while a start has moved only the metadata there, so the files keep their owners and links: ${where}`, async (t) => {
+    clock(t);
     const all = await toReplay(t, route);
     const { srv, meta, start } = all;
     const make = srv.getDirectoryHandle;
@@ -246,6 +248,7 @@ for (const [where, route] of SHARED) {
 
 for (const [where, route] of SHARED)
   test(`the files stay together, with their owners, when a program in a tab with an older kernel has made the new name again after the metadata had moved there and the next start ends after the first file: ${where}`, async (t) => {
+    clock(t);
     const all = await prepared(t, route);
     const { srv, meta, start } = all;
     let moved = false;

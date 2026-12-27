@@ -89,6 +89,7 @@ const JOURNALED = ROUTES.flatMap(([where, route]) =>
 for (const [how, route, existing] of JOURNALED)
   for (const [what, { make, kept }] of Object.entries(MAKES))
     test(`the symlinks, owners and modes of a folder whose rename was refused part way stay with it when a program makes one of its names again, as ${what}, renamed to ${how}`, async (t) => {
+      clock(t);
       let busy = 0;
       for (let write = 1, hit = true; hit; write++) {
         assert.ok(write < 60);
