@@ -86,6 +86,44 @@ for (const host of HOSTS) {
   });
 
   test(
+    `mv of a folder that has to stay in / fails and leaves every file in it (${host.name})`,
+    title,
+    async (t) => {
+      const { sh, out } = await boot(t, host);
+      await out(`for at in /home/cone/deep /home/plain /tmp/work /usr/local /dev/shm/in; do
+      mkdir -p $at && echo "$at" > $at/file; done; echo top > /tmp/top; mkdir -p /srv /empty`);
+      const list = () =>
+        out(`ls -AR /home /tmp /usr /bin /dev/shm /srv /empty; ls /
+        cat /home/*/file /home/cone/deep/file /tmp/*/file /tmp/top /usr/local/file /dev/shm/in/file`);
+      const before = await list();
+      for (const from of [
+        '/home',
+        '/tmp',
+        '/usr',
+        '/bin',
+        '/dev',
+        '/proc',
+        '/sys',
+        '/dev/shm',
+        '/home/',
+      ])
+        for (const to of ['/moved', '/srv/moved', '/srv', '/dev/shm/moved']) {
+          if (to.startsWith(from)) continue;
+          const r = await sh(`mv ${from} ${to}`);
+          assert.equal(r.status, 1, `${from} ${to}`);
+          assert.match(r.stderr, /^mv: cannot move .*: Resource busy\n$/, `${from} ${to}`);
+          assert.equal(await list(), before, `${from} ${to}`);
+        }
+      for (const to of ['/home', '/tmp', '/usr', '/bin'])
+        assert.equal((await sh(`mv -T /empty ${to}`)).status, 1, to);
+      await sh('mv /home /tmp/moved', { user: 'cone' });
+      assert.equal(await list(), before);
+      await out('mv /home/plain /srv/plain && mv /tmp/top /srv/top && mv /srv/plain /home/plain');
+      assert.equal(await out('cat /home/plain/file /srv/top'), '/home/plain\ntop\n');
+    }
+  );
+
+  test(
     `mv renames a top-level link, wherever it points (${host.name}, #2990)`,
     title,
     async (t) => {

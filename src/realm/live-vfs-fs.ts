@@ -2188,13 +2188,19 @@ function guardRenames(Fs: LiveMountFsApi): void {
   };
 }
 
+const KEPT_DIRS = new Set([...EMSCRIPTEN_FIXED_DIRS, '/dev', '/proc', '/sys']);
+
 function checkMovable(Fs: LiveMountFsApi, from: string): void {
   const dir = Fs.lookupPath?.(from, { parent: true }).node as LiveFsNode | undefined;
   const node = dir?.live ? dir : (Fs.lookupPath?.(from, { follow: false }).node as LiveFsNode);
   if (!node?.live) return;
-  const at = liveNodePath(node);
+  const at = node === dir ? joinName(liveNodePath(node), entryName(from)) : liveNodePath(node);
+  if (KEPT_DIRS.has(at)) {
+    const kept = Fs.lookupPath?.(from, { follow: false }).node as LiveFsNode;
+    if (Fs.isDir(kept.mode)) throw new Fs.ErrnoError(wasiErrno('EBUSY'));
+  }
   try {
-    liveBridge(node).access?.(node === dir ? joinName(at, entryName(from)) : at, 0, 'move');
+    liveBridge(node).access?.(at, 0, 'move');
   } catch (err) {
     throw toErrno(Fs, err);
   }
