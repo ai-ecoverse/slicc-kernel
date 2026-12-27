@@ -45,6 +45,7 @@ import {
   vacatedAt,
 } from './meta.ts';
 import { Invalidations } from './meta-reads.ts';
+import { decodeText, nameSize } from './name-bytes.ts';
 import { noticeOf } from './notice.ts';
 import { type NprocStore, nprocStore } from './nproc.ts';
 import { crossesReplay, OrphanPass } from './orphan-pass.ts';
@@ -2469,7 +2470,7 @@ export class OpfsFs implements KernelFs {
       isFile: false,
       isDirectory: false,
       isSymbolicLink: true,
-      size: new TextEncoder().encode(entry.link).length,
+      size: nameSize(entry.link as string),
       mode: S_IFLNK | 0o777,
       mtime: time,
       atime: entry.atimeMs === undefined ? time : new Date(entry.atimeMs),
@@ -3014,8 +3015,8 @@ export class OpfsFs implements KernelFs {
     };
   }
 
-  async readFile(path: string): Promise<string> {
-    return new TextDecoder().decode(await this.readFileBuffer(path));
+  async readFile(path: string, names?: true): Promise<string> {
+    return decodeText(await this.readFileBuffer(path), names);
   }
 
   private async writeTarget(path: string, create = false): Promise<[string, boolean]> {

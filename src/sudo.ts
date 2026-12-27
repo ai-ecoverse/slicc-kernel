@@ -3,7 +3,7 @@ import { access, permits, permOf, X_OK } from './fs/access.ts';
 import { type Folders, folderList, foldersOption, shownFs } from './fs/folders.ts';
 import { sha256 } from './fs/integrity.ts';
 import { MAX_LINKS, storedSize } from './fs/limits.ts';
-import { encodeName } from './fs/name-bytes.ts';
+import { encodeName, sameBytesArgs } from './fs/name-bytes.ts';
 import { writeNames } from './fs/name-files.ts';
 import { physicalPathAsync } from './fs/physical-path.ts';
 import type { FsStat, KernelFs, MakeStep, UsersMode } from './fs/types.ts';
@@ -401,7 +401,7 @@ function replayOf(value: unknown): Replay | Failure {
     user,
     uid: uid as number,
     target,
-    argv,
+    argv: sameBytesArgs(argv),
     path,
     cwd,
     stdin,

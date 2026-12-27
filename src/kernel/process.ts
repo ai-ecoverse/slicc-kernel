@@ -29,7 +29,7 @@ import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import type { Confined } from '../fs/folders.ts';
 import { storedSize } from '../fs/limits.ts';
 import { Made } from '../fs/made.ts';
-import { encodeName, namesItself } from '../fs/name-bytes.ts';
+import { encodeName, namesItself, sameBytesArgs, sameBytesName } from '../fs/name-bytes.ts';
 import { chownAs } from '../fs/owners.ts';
 import {
   type CheckedParent,
@@ -737,7 +737,7 @@ function sudoVariables(
     const entry = input[name];
     if (!fits(name, typeof entry === 'string' ? entry : '')) return undefined;
     if (typeof entry === 'string' && /^[^=\0]+$/.test(name) && !entry.includes('\0'))
-      env[name] = entry;
+      env[sameBytesName(name)] = sameBytesName(entry);
   }
   if (term !== undefined && env.TERM !== term && !fits('TERM', term)) return undefined;
   return env;
@@ -4217,7 +4217,7 @@ export class WasmProcess {
       return { errno: 'E2BIG', error: 'sudo: the submitted environment is too large' };
     const call: SudoCall = {
       op: 'proc-sudo',
-      args: [...req.args],
+      args: sameBytesArgs(req.args),
       cwd: typeof req.cwd === 'string' && req.cwd.startsWith('/') ? req.cwd : '/',
       ...(term !== undefined ? { term } : {}),
       env: submitted,

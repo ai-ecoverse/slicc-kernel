@@ -1,3 +1,4 @@
+import { sameBytesArgs, sameBytesEnv, sameBytesName } from '../fs/name-bytes.ts';
 import type { BlockedMask } from '../realm/sync-sab-wire.ts';
 import type { SudoFiles } from '../sudo-files.ts';
 import type { Cred } from './cred.ts';
@@ -249,12 +250,14 @@ export class ChildTable {
   }
 
   async spawn(
-    req: ChildSpawnRequest,
+    asked: ChildSpawnRequest,
     stdio: readonly ChildStdio[],
     inherit: readonly InheritedSlot[] = [],
     grant?: SpawnGrant,
     prepared?: { fds: FdTable; cred: Cred }
   ): Promise<number> {
+    const req = { ...asked, argv: sameBytesArgs(asked.argv), env: sameBytesEnv(asked.env) };
+    if (typeof asked.argv0 === 'string') req.argv0 = sameBytesName(asked.argv0);
     const source = prepared?.fds ?? this.parentFds;
     const { spawner } = this;
     if (!spawner) throw new SpawnError('ENOSYS');

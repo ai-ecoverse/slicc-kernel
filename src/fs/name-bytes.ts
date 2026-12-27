@@ -151,6 +151,20 @@ export function sameBytesName(text: string): string {
   return escapes(text) ? decodeName(encodeName(text)) : text;
 }
 
+const madeUp = (text: unknown): boolean => typeof text === 'string' && !namesItself(text);
+const settled = <T>(text: T): T => (madeUp(text) ? (sameBytesName(text as string) as T) : text);
+
+export function sameBytesArgs(args: string[]): string[] {
+  return args.some(madeUp) ? args.map(settled) : args;
+}
+
+export function sameBytesEnv(env: Record<string, string>): Record<string, string> {
+  const entries = Object.entries(env);
+  return entries.some(([name, value]) => madeUp(name) || madeUp(value))
+    ? Object.fromEntries(entries.map(([name, value]) => [settled(name), settled(value)]))
+    : env;
+}
+
 export function invalidNameAt(heap: Uint8Array, ptr: number): boolean {
   return toOutsideName(decodeNameAt(heap, ptr)) === undefined;
 }
