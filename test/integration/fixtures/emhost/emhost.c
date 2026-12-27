@@ -113,6 +113,9 @@ static int socket_errors(void) {
   printf("short %d\n", errno_of(connect(fd, (struct sockaddr *)&addr, 1)));
   printf("unconnected %d\n", errno_of(sendmsg(fd, &msg, MSG_NOSIGNAL)));
   printf("oob %d\n", errno_of(sendmsg(fd, &msg, MSG_OOB)));
+  msg.msg_iovlen = -1;
+  printf("negative count %d\n", errno_of(sendmsg(fd, &msg, MSG_NOSIGNAL)));
+  msg.msg_iovlen = 1;
   char control[16];
   msg.msg_control = control;
   msg.msg_controllen = sizeof control;

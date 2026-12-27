@@ -163,7 +163,9 @@ export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
         if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_HINTS)) return -EM.NOTSUP;
         const v = mem.view();
         if (v.getUint32(msg + 20, true) !== 0) return -EM.NOTSUP;
-        const bytes = gathered(ctx, v.getUint32(msg + 8, true), v.getInt32(msg + 12, true));
+        const count = v.getInt32(msg + 12, true);
+        if (count < 0) return -EM.INVAL;
+        const bytes = gathered(ctx, v.getUint32(msg + 8, true), count);
         return send(ctx, fd, bytes, (flags & MSG_DONTWAIT) !== 0, (flags & MSG_NOSIGNAL) !== 0);
       }),
     slicc_bind_js: (
