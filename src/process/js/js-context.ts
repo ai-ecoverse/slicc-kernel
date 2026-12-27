@@ -70,7 +70,12 @@ import {
   umaskRequest,
 } from './js-kernel.ts';
 import { type JsNet, type NetIo, netOps } from './js-net.ts';
-import { limitFilesystem, limitOperation } from './js-path-limits.ts';
+import {
+  followFilesystem,
+  followOperation,
+  limitFilesystem,
+  limitOperation,
+} from './js-path-limits.ts';
 import { procFsAsync, procOpenAsync } from './js-proc.ts';
 import {
   type JsReceived,
@@ -851,10 +856,15 @@ function limitPaths(
   ctx: JsProgramContext,
   o: ContextOptions,
   syncKernel: JsSyncKernel,
-  operand: (p: string) => string
+  operand: (p: string) => string,
+  held: HeldCwd | undefined
 ): void {
-  const fs = ctx.fs;
-  const sync = ctx.sync.fs;
+  const cwd = () => {
+    held?.alive();
+    return held?.path;
+  };
+  const fs = followFilesystem(ctx.fs, cwd, true);
+  const sync = followFilesystem(ctx.sync.fs, cwd);
   const check = async (prefix: string, create?: { mode?: number }) => {
     if (create) await fs.mkdir(prefix, { ...create, recursive: true });
     const st = await fs.stat(prefix);
@@ -883,8 +893,9 @@ function limitPaths(
   };
   ctx.fs = limitFilesystem(fs, check, true);
   ctx.sync.fs = limitFilesystem(sync, syncCheck);
-  ctx.open = limitOperation('open', ctx.open, check, true);
-  ctx.sync.open = limitOperation('open', ctx.sync.open, syncCheck);
+  const [open, openSync] = [ctx.open, ctx.sync.open];
+  ctx.open = limitOperation('open', followOperation(open, cwd, true), check, true);
+  ctx.sync.open = limitOperation('open', followOperation(openSync, cwd), syncCheck);
 }
 
 function socketIo(
@@ -1079,7 +1090,7 @@ export function createContext(o: ContextOptions): CreatedContext {
     }
     await terminal.restore();
   };
-  limitPaths(ctx, o, syncKernel, operand);
+  limitPaths(ctx, o, syncKernel, operand, held);
   return { ctx, drain };
 }
 

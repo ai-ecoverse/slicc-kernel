@@ -210,7 +210,7 @@ export class WasixHost {
   }
 
   imports(): Record<string, WasiFunction> {
-    return wrap({
+    const table = wrap({
       ...this.startupImports(),
       ...this.fdImports(),
       ...this.processImports(),
@@ -252,6 +252,7 @@ export class WasixHost {
       ...wasixSocketImports(this.host, this.host.imports()),
       ...wasixEpollImports(this.host),
     });
+    return this.host.followed(table, { sock_bind: [], sock_connect: [], sock_send_to: [] });
   }
 
   preview1(): Record<string, WasiFunction> {

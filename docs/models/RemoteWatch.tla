@@ -28,10 +28,16 @@
      PruneWrite / PruneRun wrote() at least PRUNE_EVERY_MS after the last prune: prune()'s
                            query, then its loop
      RmCheck / KeepTimeout / RmAside / KeptTimeout / RmDone
-                           rm f: peerKeep()'s shared() and heldWithin, the `keeping` asks and
-                           their caps, setAside() and the removal, undoing()'s `kept` asks (with
+                           rm f: askPeers()'s shared() and heldWithin, the `keeping` asks and
+                           their caps, peerKeep()'s setAside() and the removal, undoing()'s `kept`
+                           asks (with
                            SHARED_ACK_MS, never in the model, when the file is kept for more than
                            one holder, the remover's own handles included), and their end
+                           Between the answers and setAside() the rm waits for its turn in its
+                           own tab (CheckedTarget), for at most PEER_RENAME_MS from the ask, so
+                           inside the holder's gate. peerKeep() then looks again: a holder that
+                           was not asked, or a later turn, gives the answers back and asks
+                           anew. That repeats RmCheck and is not modelled.
      Close                 a tab closes at any point: its locks pass on, its messages in flight
                            are still delivered, messages to it are lost
    A recount() that finds the root shared calls the launcher's crowd callback, whose
@@ -152,7 +158,8 @@
      src/fs/remote.ts RemoteWatch.prune afcc7c7f
      src/fs/remote.ts RemoteWatch.wrote 67a3773f
      src/fs/remote.ts RemoteWatch.acks 6d4e9f43
-     src/fs/unlinked.ts UnlinkedKeeper.peerKeep 94eaa962
+     src/fs/unlinked.ts UnlinkedKeeper.askPeers af6d65b8
+     src/fs/unlinked.ts UnlinkedKeeper.peerKeep d3404a29
      src/fs/unlinked.ts UnlinkedKeeper.setAside b0f5281a
      src/fs/unlinked.ts UnlinkedKeeper.asideOne ab66a2a4
      src/fs/unlinked.ts UnlinkedKeeper.undoing 368810c4

@@ -17,7 +17,7 @@ import {
 const S_IFDIR = 0o040000;
 const S_IFREG = 0o100000;
 const COMMAND = /^\/(?:usr\/)?bin\/([^/]+)$/;
-const BIN_ENTRY = /\/bin\/[^/]+$/;
+export const BIN_ENTRY = /\/bin\/[^/]+$/;
 
 function missing(err: unknown): boolean {
   return (err as { code?: unknown })?.code === 'ENOENT';

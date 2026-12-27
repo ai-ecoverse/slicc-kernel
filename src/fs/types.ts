@@ -118,6 +118,11 @@ export interface NewOwner extends Owner {
   fifo?: boolean;
   existing?: true;
   plainCreate?: true;
+  fresh?: true;
+}
+
+export function outdated(path: string): Error & { code: string; outdated: true } {
+  return Object.assign(fsError('ESTALE', path), { outdated: true as const });
 }
 
 export interface CopyOptions {
@@ -268,6 +273,7 @@ export interface KernelFs {
   holdWrite?(path: string): Promise<{ readonly path: string; release(): void } | undefined>;
   pauseHolds?(path: string): Promise<((replaced: boolean) => void) | undefined>;
   peerKeeps?(): PeerKeeps | undefined;
+  askPeers?(target: string, how: PeerQuestion): Promise<() => void>;
   servePeerKeeps?(
     instance: string,
     handlers: {
@@ -284,6 +290,11 @@ export interface KernelFs {
       left(tab: string): void;
     }
   ): void;
+}
+
+export interface PeerQuestion {
+  from?: string;
+  recursive?: boolean;
 }
 
 export interface PeerKeeps {

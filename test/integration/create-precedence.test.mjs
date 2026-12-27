@@ -525,7 +525,7 @@ test('a guest mkdir reports a detached OPFS parent without making a child', asyn
   );
   const path = '/tmp/held2286/child';
   const ops = ['mkdir', 'sync-mkdir', 'mkdir-p'];
-  assert.equal(await js('root', ops, path), rows(ops, [path], 'ESTALE'));
+  assert.equal(await js('root', ops, path), rows(ops, [path], 'ENOENT'));
   await assert.rejects(dir.getDirectoryHandle('child'), { name: 'NotFoundError' });
 });
 

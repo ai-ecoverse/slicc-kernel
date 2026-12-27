@@ -1,3 +1,4 @@
+import type { Claims } from '../fs/acting.ts';
 import type { ChangeView } from '../fs/changes.ts';
 import type { Created, Dac } from '../fs/dac.ts';
 import type { Confined } from '../fs/folders.ts';
@@ -10,13 +11,17 @@ import type { MountedFileExtent } from '../mount/mount-fs.ts';
 export interface SyncFsTokenEntry {
   fs: KernelFs;
   linkSource?: LinkSource;
+  absent?: true;
   createIn?: CreateTarget['createIn'];
   noLinks?: KernelFs;
+  acts?: KernelFs | undefined;
+  claims?: Claims | undefined;
   confined?: Confined;
   cwd: string;
   directoryPath?(fd: number, id: string, cancelled?: AbortSignal): Promise<string>;
   start?: string;
   targetStart?: string;
+  strayed?: () => boolean;
   holdsMount?: (path: string) => boolean;
   statfs?: (path: string) => Promise<{ quota: number; usage: number } | undefined>;
   hold?: (

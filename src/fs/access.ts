@@ -21,6 +21,8 @@ export interface Walked {
   denied?: string;
   missing?: boolean;
   link?: true;
+  content?: string;
+  links?: readonly string[];
 }
 
 export function permOf(st: FsStat, link?: string): Perm {
@@ -83,6 +85,11 @@ function parts(path: string): string[] {
   return path.split('/').filter((part) => part !== '' && part !== '.');
 }
 
+function steps(link: string): string[] {
+  const names = link.split('/').filter((part) => part !== '');
+  return link.endsWith('/') ? [...names, '.'] : names;
+}
+
 export function trustedLink(perm: Perm, links: number | undefined): boolean {
   return links === undefined || perm.uid === 0 || perm.uid === links;
 }
@@ -90,6 +97,22 @@ export function trustedLink(perm: Perm, links: number | undefined): boolean {
 function walkStart(path: string, held?: string): string {
   if (!held || held === '/') return '/';
   return path === held || path.startsWith(`${held}/`) ? held : '/';
+}
+
+async function climbed(
+  fs: AccessFs,
+  at: string,
+  part: string,
+  entered: string | undefined,
+  path: string
+): Promise<string> {
+  if (at === entered && !(await fs.lstat(at)).isDirectory) throw fsError('ENOTDIR', path);
+  return part === '..' ? parentOf(at) : at;
+}
+
+function beyond(at: string, names: readonly string[]): string {
+  const rest = names.filter((name) => name !== '.');
+  return rest.length > 0 ? joinName(at, rest.join('/')) : at;
 }
 
 export async function walk(
@@ -104,13 +127,21 @@ export async function walk(
   await perms.learn(path);
   let at = walkStart(path, start);
   const queue = parts(at === '/' ? path : path.slice(at.length));
+  const passed: string[] = [];
+  const found = (path: string, perm: Perm | undefined): Walked => ({
+    path,
+    perm,
+    ...(passed.length > 0 && { links: passed }),
+  });
+  let entered: string | undefined;
   for (let hops = 0; queue.length > 0; ) {
     const part = queue.shift() as string;
     const dir = await perms.at(at);
-    if (!dir) return { path: joinName(at, [part, ...queue].join('/')), perm: undefined };
+    if (!dir) return { path: beyond(at, [part, ...queue]), perm: undefined };
     if (!permits(cred, dir, X_OK)) return { path, perm: undefined, denied: at };
-    if (part === '..') {
-      at = parentOf(at);
+    if (part === '..' || part === '.') {
+      at = await climbed(fs, at, part, entered, path);
+      entered = undefined;
       continue;
     }
     const next = joinName(at, part);
@@ -118,15 +149,16 @@ export async function walk(
     const last = queue.length === 0;
     if (perm?.link !== undefined && (!last || follow)) {
       if (!trustedLink(perm, links)) return { path, perm: undefined, denied: next, link: true };
-      if (++hops > MAX_LINKS) return { path: next, perm: undefined };
-      queue.unshift(...parts(perm.link));
+      if (++hops > MAX_LINKS) throw fsError('ELOOP', path);
+      passed.push(next);
+      queue.unshift(...steps(perm.link));
       if (perm.link.startsWith('/')) at = '/';
       continue;
     }
-    if (last) return { path: next, perm };
-    at = next;
+    if (last) return found(next, perm);
+    entered = at = next;
   }
-  return { path: at, perm: await perms.at(at) };
+  return found(at, await perms.at(at));
 }
 
 export async function present(fs: AccessFs, path: string, directory: boolean): Promise<boolean> {
@@ -168,7 +200,9 @@ export async function access(
 ): Promise<Walked> {
   const walked = await walk(fs, cred, path, options.follow !== false, options.links, options.start);
   if (walked.denied !== undefined) {
-    if (walked.link || (await present(fs, walked.denied, true))) return walked;
+    const st = walked.link ? undefined : await fs.lstat(walked.denied).catch(() => undefined);
+    if (walked.link || st?.isDirectory) return walked;
+    if (st) throw fsError('ENOTDIR', path);
     return { path, perm: undefined, missing: true };
   }
   if (!walked.perm) return { ...walked, missing: true };

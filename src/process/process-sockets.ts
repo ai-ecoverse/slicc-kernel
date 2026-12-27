@@ -1,5 +1,6 @@
 import { escapes } from '../fs/name-bytes.ts';
 import { normalizePath } from '../fs/types.ts';
+import { followingCwd } from '../kernel/held-cwd.ts';
 import type { SockAddr, SocketDomain } from '../kernel/socket.ts';
 import type { SocketSyscall } from '../kernel/socket-syscalls.ts';
 import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
@@ -117,6 +118,10 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
       }
     }
   };
+  const named = (op: () => number): number => {
+    const call = () => guard(op);
+    return Fs.sliccHeldCwd ? followingCwd(Fs.sliccHeldCwd, -wasiErrno('ENOENT'), call) : call();
+  };
   const socketAt = (
     fd: number
   ): ProcessStream & {
@@ -178,7 +183,7 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
         }
       }),
     bind: (fd, given) =>
-      guard(() => done({ op: 'sock-bind', fd: kfd(fd), addr: resolved(Fs, meant(given)) })),
+      named(() => done({ op: 'sock-bind', fd: kfd(fd), addr: resolved(Fs, meant(given)) })),
     listen: (fd, backlog) => guard(() => done({ op: 'sock-listen', fd: kfd(fd), backlog })),
     accept: (fd, nonblock, cloexec) =>
       guard(() => {
@@ -195,7 +200,7 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
         return { fd: install(got.fd, nonblock, cloexec), peer: shown(got.peer) };
       }),
     connect: (fd, addr) =>
-      guard(() => {
+      named(() => {
         const stream = socketAt(fd);
         return done({
           op: 'sock-connect',

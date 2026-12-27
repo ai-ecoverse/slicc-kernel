@@ -1,4 +1,4 @@
-import type { HeldCwd } from '../kernel/held-cwd.ts';
+import { cwdMoves, type HeldCwd } from '../kernel/held-cwd.ts';
 import { wasiErrno } from '../process/wasi-errno.ts';
 import {
   finalDots,
@@ -157,16 +157,25 @@ export function mountVfsIntoEmscripten(
   if (deps.cred) Fs.sliccCred = deps.cred;
   const chdir = Fs.sliccChdirAt ?? Fs.chdir;
   const enterCwd = () => {
-    if (deps.held && !deps.held.alive()) return;
-    const cwd = deps.held?.path ?? deps.cwd;
+    const { held } = deps;
     const previous = Fs.ignorePermissions;
+    const moved = cwdMoves(() => (held?.alive() ? held.path : undefined));
+    const enter = (): number | undefined => {
+      if (held && !held.alive()) return undefined;
+      const cwd = held?.path ?? deps.cwd;
+      try {
+        chdir.call(Fs, cwd);
+        return undefined;
+      } catch (err) {
+        const { errno } = err as { errno?: number };
+        if (errno === wasiErrno('ENOENT') && held && (moved() || !held.alive())) return errno;
+        warn(`cannot chdir to ${cwd}: errno ${errno}`);
+        return undefined;
+      }
+    };
     try {
       if (!bridge.owners) Fs.ignorePermissions = true;
-      chdir.call(Fs, cwd);
-    } catch (err) {
-      const errno = (err as { errno?: unknown }).errno;
-      if (errno !== wasiErrno('ENOENT') || !deps.held || deps.held.alive())
-        warn(`cannot chdir to ${cwd}: errno ${errno}`);
+      while (enter() !== undefined);
     } finally {
       Fs.ignorePermissions = previous;
     }

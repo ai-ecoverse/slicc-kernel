@@ -30,6 +30,7 @@ interface Waiting {
   resolve(value: unknown): void;
   reject(error: Error): void;
   timer: ReturnType<typeof setTimeout>;
+  since: number;
 }
 
 export const DRIVER_TIMEOUT_MS = 30_000;
@@ -172,9 +173,14 @@ export class DriverConnection {
         }, this.timeoutMs)
       );
       if (this.idle && this.waiting.size === 0) this.port.ref?.();
-      this.waiting.set(id, { resolve, reject, timer });
+      this.waiting.set(id, { resolve, reject, timer, since: performance.now() });
       this.port.postMessage({ ...call, id }, transfer);
     });
+  }
+
+  stuck(): boolean {
+    const [oldest] = this.waiting.values();
+    return oldest !== undefined && performance.now() - oldest.since > this.timeoutMs / 2;
   }
 
   fail(error: Error): void {

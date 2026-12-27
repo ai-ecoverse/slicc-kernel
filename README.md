@@ -242,6 +242,8 @@ A facade is a loopback port that only programs in the kernel can reach, and whos
 
 `/` is the OPFS root. Files are shared by every process and visible through the OPFS API as soon as the process that wrote them has closed them. `createKernel` creates `/tmp` and `/home`. The kernel provides `/dev`, `/proc` and `/sys` itself. Two tabs on the same origin can run kernels on the same root: they see each other's changes, share `fcntl` and `flock` locks, and agree on renames.
 
+Renaming a file or a folder waits for a read, a write or a copy of that file, or of a file in that folder, that has already begun in the same tab. Linux would let the rename through at once. A look can answer `ENOENT` while a parent is renamed over and over. One rename doesn't cause that, but starting a program by a relative name can still fail then. With `users: 'enforce'`, changes to the same names in one tab also take turns, so that each acts on the file whose rights it checked.
+
 File names, arguments and environment variables are bytes, as on Linux, so a name doesn't have to be UTF-8: `tar` and `unzip` unpack an old archive with Latin-1 names, and `ls`, Python and `/proc` show the same bytes. OPFS, JS programs, the page and clients have text instead. There, each byte that isn't UTF-8 is one character from U+10F780 to U+10F7FF: byte `e9` is U+10F7E9. Pass such a name back as you got it from `readdir`, and you get the same file. To show it to people, replace those characters. A name in which they would spell valid UTF-8 isn't the name of any file and gets `EILSEQ`. File systems outside the kernel, such as `hostfs` and folders the user picked, only take names that are UTF-8; for any other name a program gets `EILSEQ` ("Illegal byte sequence").
 
 When the browser has no space left for the origin, the write, `truncate` or new file that needs more fails with `ENOSPC`, for every kind of program, and the file keeps exactly the bytes whose writes succeeded. The first bytes an open file grows by go straight to OPFS. After that, up to 2 MiB per open file can wait in memory, and only if Chrome has just granted 32 MiB to a trial file. That file exists for a moment at the top of OPFS, as `.slicc-room-` and a new random UUID each time, so it never takes the place of one of yours. Programs don't see it. If a tab crashes and leaves one, the next kernel removes it, as long as it is empty or 32 MiB. If the space goes before those bytes are stored, the next write, `fsync` or `close` fails with `ENOSPC`. `df` can show space that isn't there, because the quota Chrome reports to a page isn't the one it enforces.
@@ -303,6 +305,8 @@ project        /mnt/project  hostfs  ro           0 0
 ```
 
 Renaming a mount point, or a directory that contains one, fails with `EBUSY`: unmount, rename, then mount again.
+
+A driver whose code changes its own mount through the kernel while it answers a call waits for that call. After 15 seconds the change fails with `EBUSY`, so the call can end and the mount stays up.
 
 `fallocate` on a mounted folder fails with `ENOTSUP`, unless the file is already long enough. Only `tmpfs`, and package drivers that declare the `growth` capability, can grow a file safely while others write to it.
 

@@ -1,3 +1,4 @@
+import type { Claims } from '../fs/acting.ts';
 import { copyByBytes } from '../fs/copy.ts';
 import {
   type DetachedInode,
@@ -161,6 +162,8 @@ export class VfsNode {
 
   gated: ((path: string) => Promise<void> | undefined) | undefined;
 
+  claims: Pick<Claims, 'claimed'> | undefined;
+
   private readonly fs: VfsFileFs;
 
   path: string;
@@ -237,6 +240,17 @@ export class VfsNode {
     else if (orphaned) this.data = new Uint8Array(0);
     this.length = this.data?.length ?? 0;
     if (dirty && contents !== undefined) this.markDirty();
+  }
+
+  async claimed<T>(op: () => Promise<T>): Promise<T> {
+    for (;;) {
+      if (!this.claims || this.orphaned || this.bound !== undefined) return op();
+      const at = this.path;
+      const done = await this.claims.claimed([], [at], async () =>
+        this.path === at ? { value: await op() } : undefined
+      );
+      if (done) return done.value;
+    }
   }
 
   serial<T>(op: () => Promise<T>): Promise<T> {
@@ -642,7 +656,7 @@ export class VfsNode {
     const delay = Math.max(WRITEBACK_MS, this.writeBackCost * WRITEBACK_COST_FACTOR);
     this.writeBack = setTimeout(() => {
       this.writeBack = undefined;
-      this.serial(() => this.flush()).catch(() => {
+      this.claimed(() => this.serial(() => this.flush())).catch(() => {
         this.failed = true;
       });
     }, delay);
@@ -713,6 +727,8 @@ export class VfsNodes implements UnlinkHolder {
   retiring: ((path: string) => () => boolean) | undefined;
 
   gated: ((path: string) => Promise<void> | undefined) | undefined;
+
+  claims: Pick<Claims, 'claimed'> | undefined;
 
   others: (() => Iterable<VfsNodes>) | undefined;
 
@@ -937,6 +953,7 @@ export class VfsNodes implements UnlinkHolder {
     node.onDirtyState = (on) => this.dirtied?.(on ? 1 : -1);
     node.crowded = (at) => this.crowded?.(at) === true;
     node.gated = (at) => this.gated?.(at);
+    node.claims = this.claims;
     node.recount();
     this.byPath.set(path, node);
     if (id !== undefined) this.know(node, id);
@@ -1576,15 +1593,17 @@ function description(
     throw err;
   };
   let offset = opts.position;
-  const serial = <T>(op: () => Promise<T>) => {
-    const run = () =>
-      node.serial(() => {
-        takeOpenError();
-        return op();
-      });
+  const bare = <T>(op: () => Promise<T>) =>
+    node.serial(() => {
+      takeOpenError();
+      return op();
+    });
+  const held = <T>(op: () => Promise<T>) => {
+    const run = () => node.claimed(op);
     const gate = node.gated?.(node.path);
     return gate === undefined ? run() : gate.then(run);
   };
+  const serial = <T>(op: () => Promise<T>) => held(() => bare(op));
 
   const open: OpenFile = new OpenFile({
     ...(opts.flags & PATH_ONLY ? { pathOnly: true } : {}),
@@ -1599,12 +1618,16 @@ function description(
       );
     },
     async reopen(flags, _, authorize, named) {
-      const owner = await inodeOf(node, nodes, named);
-      if (!owner) return undefined;
-      const error = reopenError(owner, flags);
-      if (error) throw new KernelError(error);
-      authorize(owner, node.path);
-      if (flags & O_TRUNC) await serial(() => node.truncate(0));
+      const permitted = await held(async () => {
+        const owner = await inodeOf(node, nodes, named);
+        if (!owner) return false;
+        const error = reopenError(owner, flags);
+        if (error) throw new KernelError(error);
+        authorize(owner, node.path);
+        if (flags & O_TRUNC) await bare(() => node.truncate(0));
+        return true;
+      });
+      if (!permitted) return undefined;
       const access = flags & O_ACCMODE;
       if (nodes && named) nodes.reopened(node, access !== 0);
       else if (nodes) {
@@ -1660,8 +1683,8 @@ function description(
         if (!writable) throw new KernelError('EBADF');
         return node.truncate(size, false, grow);
       }),
-    stat: () =>
-      serial(async () => ({
+    stat: (claimed) =>
+      (claimed ? bare : serial)(async () => ({
         path: node.path,
         size: await node.statSize(),
         ...(node.orphaned
@@ -1676,14 +1699,16 @@ function description(
     reread: () => serial(async () => node.reread()),
 
     close: () =>
-      node.serial(async () => {
-        try {
-          takeOpenError();
-          await node.flush();
-        } finally {
-          nodes?.closed(node, writable);
-        }
-      }),
+      node.claimed(() =>
+        node.serial(async () => {
+          try {
+            takeOpenError();
+            await node.flush();
+          } finally {
+            nodes?.closed(node, writable);
+          }
+        })
+      ),
   });
   open.statusFlags = opts.flags;
   return open;

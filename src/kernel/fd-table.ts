@@ -129,7 +129,7 @@ export interface KernelFile {
 
   resize?(size: number, grow?: boolean): Promise<void>;
 
-  stat?(): Promise<{
+  stat?(claimed?: boolean): Promise<{
     path: string;
     size: number;
     orphan?: true;

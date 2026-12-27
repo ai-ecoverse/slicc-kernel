@@ -55,7 +55,7 @@
      src/kernel/vfs-file.ts VfsNode.pread 6f3b9a46
      src/kernel/vfs-file.ts VfsNode.pwrite f8d6ac81
      src/kernel/vfs-file.ts VfsNode.through c17e7727
-     src/kernel/vfs-file.ts VfsNode.markDirty 5a6958d0
+     src/kernel/vfs-file.ts VfsNode.markDirty 29c7ffd9
      src/kernel/vfs-file.ts VfsNode.flush 0d852cdc
      src/kernel/vfs-file.ts VfsNodes.rewritten 1f3a2dba
      src/fs/ranged.ts AsyncRangedFile.fetch 104bf48d

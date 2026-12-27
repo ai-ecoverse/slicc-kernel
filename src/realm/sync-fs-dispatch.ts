@@ -1,4 +1,5 @@
 import { permits, permOf, present, R_OK, trustedLink, W_OK, walk, X_OK } from '../fs/access.ts';
+import { acting, type Claims, looking, steady, type Targets } from '../fs/acting.ts';
 import { type Seen, unchanged } from '../fs/changes.ts';
 import { callerStat } from '../fs/command-stat.ts';
 import { copyByBytes } from '../fs/copy.ts';
@@ -19,10 +20,11 @@ import {
   operationGuard,
   readable,
   realIds,
-  removable,
+  refuseFenced,
   renamable,
   retimable,
   searchable,
+  treeRemovable,
   writable,
 } from '../fs/dac.ts';
 import { detachedError } from '../fs/detached-inode.ts';
@@ -216,6 +218,7 @@ function createOwner(entry: SyncFsTokenEntry, req: SyncFsRequest): NewOwner {
 
 function writeOwner(entry: SyncFsTokenEntry, req: SyncFsRequest): NewOwner | undefined {
   const owner = ownerFor(entry, 0o666);
+  if (entry.absent && owner) return { ...owner, fresh: true };
   if (req.handle === undefined || req.mode !== 1) return owner;
   return { ...(owner ?? ({} as NewOwner)), existing: true };
 }
@@ -400,9 +403,12 @@ async function run(
       return json(await readdirStat(fs, path, guardOf(entry)));
     case 'mkdir':
       return runMkdir(entry, path, req);
-    case 'rm':
+    case 'rm': {
+      const g = guardOf(entry);
+      if (g?.claims) await treeRemovable(g, 'rm', path);
       await fs.rm(path, { recursive: true });
       return done;
+    }
     case 'rename':
       return runRename(entry, path, fs.resolvePath(cwd, req.arg2 ?? ''), req.path);
     case 'link':
@@ -420,7 +426,7 @@ async function run(
     case 'mkfifo':
     case 'create': {
       await createExclusive(fs, path, createOwner(entry, req), entry.createIn);
-      if (req.op === 'create' && req.opening) entry.created?.add(path);
+      if (req.op === 'create' && req.opening && !claimsOf(entry)) entry.created?.add(path);
       entry.fresh?.(path);
       return done;
     }
@@ -472,9 +478,34 @@ export function guardOf(entry: SyncFsTokenEntry): Guard | undefined {
   const cred = entry.dac && entry.cred?.();
   if (!cred || !entry.dac) return undefined;
   const links = entry.links === undefined ? {} : { links: entry.links };
-  return { fs: entry.fs, cred, pid: entry.pid ?? 0, dac: entry.dac, start: entry.start, ...links };
+  const claims = claimsOf(entry);
+  return {
+    fs: entry.fs,
+    cred,
+    pid: entry.pid ?? 0,
+    dac: entry.dac,
+    start: entry.start,
+    ...links,
+    ...(claims && { claims, refuse: (path: string) => refuseOutside(entry, [path]) }),
+  };
 }
 
+function claimsOf(entry: SyncFsTokenEntry): Claims | undefined {
+  const ruled = entry.dac?.enforcing && entry.cred && entry.noLinks && entry.acts;
+  return ruled ? entry.claims : undefined;
+}
+
+const LOOKING = new Set<SyncFsOp>([
+  'read',
+  'pread',
+  'exists',
+  'stat',
+  'lstat',
+  'readlink',
+  'readdir',
+  'readdir-stat',
+  'statfs',
+]);
 const FOLLOWING = new Set<SyncFsOp>(['exists', 'stat', 'chown', 'statfs']);
 const LOOKS = new Set<SyncFsOp>(['exists', 'stat', 'lstat']);
 const NOT_FOLLOWING = new Set<SyncFsOp>(['lstat', 'readlink', 'lchown']);
@@ -493,6 +524,7 @@ interface GuardPaths {
   createIn?: NonNullable<SyncFsTokenEntry['createIn']>;
   path: string;
   arg2?: string;
+  absent?: true;
 }
 
 const CONTENT_NEEDS: ReadonlyMap<SyncFsOp, number> = new Map<SyncFsOp, number>([
@@ -517,7 +549,7 @@ function validHandle(entry: SyncFsTokenEntry, req: SyncFsRequest): boolean {
   return need !== undefined && (access & need) === need;
 }
 
-async function copyDestination(target: Guard, to: string, exclusive: boolean): Promise<void> {
+async function copyDestination(target: Guard, to: string, exclusive: boolean): Promise<string> {
   if (exclusive) return inParent(target, 'copy', to, 'exclusive');
   const refreshed = target.fs.refreshParentMiss?.(parentOf(to)) === true;
   const walked = await need(target, 'copy', to, 0, { follow: true });
@@ -525,8 +557,10 @@ async function copyDestination(target: Guard, to: string, exclusive: boolean): P
     if (err.code !== 'ENOENT') throw err;
   });
   if (st?.readonly) throw syncError('EROFS', to);
-  if (st) await writable(target, 'copy', to);
-  else await creatable(target, 'copy', to, refreshed);
+  const checked = st
+    ? await writable(target, 'copy', to)
+    : await creatable(target, 'copy', to, refreshed);
+  return checked.path;
 }
 
 async function guard(
@@ -537,6 +571,7 @@ async function guard(
   target: Guard
 ): Promise<GuardPaths | undefined> {
   const { op } = req;
+  if (g.claims && req.handle !== undefined && CONTENT_NEEDS.has(op)) return { path };
   if (FOLLOWING.has(op) || NOT_FOLLOWING.has(op)) {
     const walked = await need(g, op, path, 0, { follow: FOLLOWING.has(op) });
     return { path: walked.path };
@@ -545,9 +580,7 @@ async function guard(
   switch (op) {
     case 'readdir':
     case 'readdir-stat': {
-      await listable(g, op, path);
-      const w = await walkSafe(g, path, true);
-      return { path: w };
+      return { path: (await listable(g, op, path)).path };
     }
     case 'mkdir':
     case 'mkfifo':
@@ -557,31 +590,22 @@ async function guard(
         ? followedCreationTarget(g, path)
         : exclusiveEntryTarget(g, op, path);
     case 'symlink':
-      await inParent(g, op, path, 'exclusive');
-      return { path: await walkSafe(g, path, false) };
+      return { path: await inParent(g, op, path, 'exclusive') };
     case 'unlink':
-    case 'rmdir': {
-      await inParent(g, op, path, true);
-      const w = await walkSafe(g, path, false);
-      return { path: w };
-    }
+    case 'rmdir':
+      return { path: await inParent(g, op, path, true) };
     case 'rm': {
-      await removable(g, op, path);
-      const w = await walkSafe(g, path, false);
-      return { path: w };
+      const at = await inParent(g, op, path, true);
+      if (!g.claims) await treeRemovable(g, op, at);
+      return { path: at };
     }
     case 'rename': {
-      const to = other();
-      await renamable(g, path, to, target);
-      const fromWalked = await walkSafe(g, path, false);
-      const toWalked = await walkSafe(target, to, false);
-      return { path: fromWalked, arg2: toWalked };
+      const [from, to] = await renamable(g, path, other(), target);
+      return { path: from, arg2: to };
     }
     case 'copy': {
-      const to = other();
-      await readable(g, op, path);
-      await copyDestination(target, to, req.exclusive === true);
-      return { path: await walkSafe(g, path, true), arg2: await walkSafe(target, to, false) };
+      const { path: from } = await readable(g, op, path);
+      return { path: from, arg2: await copyDestination(target, other(), req.exclusive === true) };
     }
     case 'link': {
       const to = other();
@@ -589,36 +613,41 @@ async function guard(
       return linkable(g, path, to, follow, target);
     }
     case 'utimes':
-    case 'lutimes': {
-      await retimable(g, op, path, req.now === true);
-      const follow = op === 'utimes';
-      const w = await walkSafe(g, path, follow);
-      return { path: w };
-    }
+    case 'lutimes':
+      return { path: await retimable(g, op, path, req.now === true) };
     case 'read':
-    case 'pread':
-      if (req.handle === undefined) await readable(g, op, path);
-      return { path: await walkSafe(g, path, true) };
+    case 'pread': {
+      if (req.handle !== undefined) return { path: await walkSafe(g, path, true) };
+      const { path: at, content = at } = await readable(g, op, path);
+      return { path: content };
+    }
     case 'pwrite':
     case 'append':
     case 'truncate':
-      if (req.handle === undefined) await fileWritable(g, op, path);
-      return { path: await walkSafe(g, path, true) };
-    case 'write':
-      if (req.handle === undefined) await writable(g, op, path);
-      return { path: await walkSafe(g, path, true) };
+      if (req.handle !== undefined) return { path: await walkSafe(g, path, true) };
+      return { path: (await fileWritable(g, op, path)).path };
+    case 'write': {
+      if (req.handle !== undefined) return { path: await walkSafe(g, path, true) };
+      const { path: at, absent } = await writable(g, op, path);
+      return { path: at, ...(absent && { absent }) };
+    }
     default:
       return { path: await walkSafe(g, path, true) };
   }
 }
 
-async function opening(entry: SyncFsTokenEntry, path: string, mode: number): Promise<void> {
+async function opening(
+  entry: SyncFsTokenEntry,
+  path: string,
+  mode: number,
+  follow = true
+): Promise<string | undefined> {
   const g = guardOf(entry);
   const want = (mode & HOLD_READ ? R_OK : 0) | (mode & HOLD_WRITE ? W_OK : 0);
-  const created = (mode & HOLD_CREATED) !== 0 && entry.created?.take(path) === true;
-  if (g && !created) {
-    await need(g, 'open', path, want, { directory: false });
-  }
+  const created = (mode & HOLD_CREATED) !== 0 ? entry.created?.take(path) : undefined;
+  if (created !== undefined || !g) return created;
+  const walked = await need(g, 'open', path, want, { directory: false, follow });
+  return walked.missing ? undefined : walked.path;
 }
 
 type LookupState = 'same' | 'missing' | 'replaced';
@@ -650,15 +679,53 @@ const ACCESS_BITS = HOLD_READ | HOLD_WRITE;
 async function holdOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
   const mode = req.mode ?? 0;
   const [on, open] = [(mode & 1) === 1, (mode & 2) === 2];
-  if (req.handle === undefined) await entry.confined?.content(path, !req.nofollow);
+  const claims = claimsOf(entry);
+  if (req.handle === undefined && entry.confined && !(claims && on && open)) {
+    const shown = async () => entry.confined?.content(path, !req.nofollow);
+    await (claims ? steady(claims, [path], shown) : shown());
+  }
   if (!(on && open)) {
     entry.hold?.(path, on, open, undefined, req.handle);
     return done;
   }
   const r = entry.replacements;
   const current = !!(mode & HOLD_CURRENT && mode & HOLD_RELOOKUP && !(mode & HOLD_CREATED));
+  if (claims) return claimedHold(entry, claims, path, req, current);
   const openIt = () => registerHold(entry, path, req, mode, current);
   return current && r?.metadata ? r.metadata(path, openIt) : openIt();
+}
+
+async function claimedHold(
+  given: SyncFsTokenEntry,
+  claims: Claims,
+  path: string,
+  req: SyncFsRequest,
+  current: boolean
+) {
+  const mode = req.mode ?? 0;
+  const entry = { ...given, fs: given.noLinks as KernelFs };
+  await entry.replacements?.settled(path);
+  const check = async () => {
+    const real = await opening(given, path, mode, !req.nofollow);
+    const at = real ?? path;
+    if (req.nofollow && (await entry.fs.lstat(at).catch(() => undefined))?.isSymbolicLink)
+      throw syncError('ELOOP', path);
+    refuseOutside(entry, [at]);
+    await writing(entry, at, mode);
+    if (mode & ACCESS_BITS) await entry.source?.open(path, real);
+    return { real, files: [at] };
+  };
+  const look = async ({ real }: { real: string | undefined }) => {
+    const { stat, bound, state } = await observedHold(entry, path, real, req, current);
+    const [fid, mounted] = await holdIds(entry, real ?? path, bound.ino);
+    const ref = await openedRef(entry, real ?? path, stat);
+    return { stat, bound, state, held: [fid, mounted, ref] as const };
+  };
+  return json(
+    await looking(claims, [path], check, look, ({ stat, bound, state, held }, { real }) =>
+      heldOpen(entry, path, real, bound, held, state, stat)
+    )
+  );
 }
 
 async function registerHold(
@@ -953,7 +1020,8 @@ async function guarded(
     if (req.op === 'mkdir' && !req.exclusive) {
       const owner = mkdirOptions(entry, req.mode).owner;
       if (entry.revoked?.(path)) throw syncError('EIO', path);
-      const fs = g.links !== undefined && entry.noLinks ? entry.noLinks : entry.fs;
+      const plain = g.links !== undefined && entry.noLinks ? entry.noLinks : entry.fs;
+      const fs = (g.claims && entry.acts) ?? plain;
       await mkdirParents(g, path, fs, owner);
       return { result: done };
     }
@@ -963,7 +1031,8 @@ async function guarded(
     if (removing) await mayChange(entry, path, req, g, target);
     return { paths };
   } catch (err) {
-    const refusal = (err as { code?: unknown }).code === 'EACCES';
+    const { code } = err as { code?: unknown };
+    const refusal = code === 'EACCES' || code === 'ENOTDIR' || code === 'ELOOP';
     const refused = req.op === 'exists' && refusal ? json(false) : toErrno(err);
     return { result: refused };
   }
@@ -1287,16 +1356,36 @@ export async function dispatchSyncFs(
     return { ok: false, errno: 'EINVAL', message: 'invalid detached access request' };
   if (!validHandle(entry, req)) return { ok: false, errno: 'EBADF', message: req.path };
   if (req.handle !== undefined && req.op !== 'access') {
-    const path = entry.heldAt?.(req.handle);
-    if (path === undefined) return { ok: false, errno: 'EBADF', message: req.path };
-    return serveRequest(opened(entry), { ...req, path });
+    return heldRequest(entry, req, req.handle);
   }
   if (!req.directory && !req.targetDirectory) return serveRequest(entry, req);
   return routedRequest(entry, req, cancelled);
 }
 
+const HELD_OPS = new Set<SyncFsOp>([...CONTENT_NEEDS.keys(), 'chown', 'lchown']);
+
+async function heldRequest(
+  entry: SyncFsTokenEntry,
+  req: SyncFsRequest,
+  handle: number
+): Promise<SyncFsResult> {
+  const claims = HELD_OPS.has(req.op) ? claimsOf(entry) : undefined;
+  for (;;) {
+    const path = entry.heldAt?.(handle);
+    if (path === undefined) return { ok: false, errno: 'EBADF', message: req.path };
+    const serve = () => serveRequest(opened(entry), { ...req, path });
+    if (!claims || entry.heldRef?.(handle) !== undefined || entry.keptFor?.(handle)) return serve();
+    const result = await claims
+      .claimed([], [path], async () =>
+        entry.heldAt?.(handle) === path && !entry.keptFor?.(handle) ? serve() : undefined
+      )
+      .catch(toErrno);
+    if (result) return result;
+  }
+}
+
 function opened(entry: SyncFsTokenEntry): SyncFsTokenEntry {
-  const open = entry.confined?.open;
+  const open = entry.confined?.open ?? (claimsOf(entry) && entry.noLinks);
   return open ? { ...entry, fs: open, noLinks: open } : entry;
 }
 
@@ -1317,6 +1406,8 @@ async function rebase(
   return { path: tail ? joinName(root, tail) : root, start: root };
 }
 
+const REBASES = 8;
+
 async function routedRequest(
   entry: SyncFsTokenEntry,
   req: SyncFsRequest,
@@ -1326,18 +1417,26 @@ async function routedRequest(
     const pair = NAMING.has(req.op);
     const src =
       !pair && req.targetDirectory?.path === req.path ? req.targetDirectory : req.directory;
-    const from = await rebase(entry, src, req.path, cancelled);
-    const to = pair
-      ? await rebase(entry, req.targetDirectory, req.arg2 ?? '', cancelled)
-      : undefined;
-    return await serveRequest(
-      {
-        ...entry,
-        ...(from.start && { start: from.start }),
-        ...(to?.start && { targetStart: to.start }),
-      },
-      { ...req, path: from.path, ...(to && { arg2: to.path }) }
-    );
+    const claims = claimsOf(entry);
+    for (let tries = 1; ; tries++) {
+      const gen = claims?.generation() ?? 0;
+      const from = await rebase(entry, src, req.path, cancelled);
+      const to = pair
+        ? await rebase(entry, req.targetDirectory, req.arg2 ?? '', cancelled)
+        : undefined;
+      const starts = [from.start, to?.start].filter((start) => start !== undefined);
+      const strayed = () => starts.some((start) => claims?.changedSince(start, gen));
+      const result = await serveRequest(
+        {
+          ...entry,
+          ...(from.start && { start: from.start }),
+          ...(to?.start && { targetStart: to.start }),
+          strayed,
+        },
+        { ...req, path: from.path, ...(to && { arg2: to.path }) }
+      );
+      if (result.ok || result.errno !== 'ENOENT' || tries >= REBASES || !strayed()) return result;
+    }
   } catch (e) {
     return toErrno(e);
   }
@@ -1356,7 +1455,8 @@ async function topsOp(entry: SyncFsTokenEntry, token: string): Promise<SyncFsRes
 
 async function serveRequest(entry: SyncFsTokenEntry, req: SyncFsRequest): Promise<SyncFsResult> {
   if (req.identity && req.op === 'create') return created(entry, req);
-  if (!req.identity || !IDENTITY_OPS.has(req.op))
+  const claimed = req.handle === undefined && claimsOf(entry) !== undefined;
+  if (claimed || !req.identity || !IDENTITY_OPS.has(req.op))
     return devsOf(entry, req, await dispatchOne(entry, req));
   const { fs, cwd } = entry;
   const path = fs.resolvePath(cwd, req.path);
@@ -1556,6 +1656,7 @@ async function rmPermitted(
   }
   if (first) return first;
   const g = guardOf(entry);
+  if (g?.claims) return dispatchPath(entry, { ...req, op: 'rmdir' });
   if (g) {
     try {
       await inParent(g, 'rm', path, true);
@@ -1593,22 +1694,115 @@ async function guardAndResolve(
   const { noLinks } = entry;
   const { paths } = result;
   if (result.kept) return { path, entry: opened(entry) };
+  const plain = entry.links === undefined ? undefined : noLinks;
+  const fs =
+    claimsOf(entry) && !LOOKING.has(req.op) ? entry.acts : claimsOf(entry) ? noLinks : plain;
   if (paths?.expected || paths?.createIn)
     return {
       ...paths,
       entry: {
         ...entry,
-        fs: entry.links !== undefined && noLinks ? noLinks : entry.fs,
+        fs: fs ?? entry.fs,
         ...(paths.expected && { linkSource: paths.expected }),
         ...(paths.createIn && { createIn: paths.createIn }),
       },
     };
-  if (entry.links === undefined || !noLinks || !paths) return { path, entry };
+  if (!fs || !paths) return { path, entry };
   return {
     path: paths.path,
     ...(paths.arg2 ? { arg2: paths.arg2 } : {}),
-    entry: { ...entry, fs: noLinks },
+    entry: { ...entry, fs, ...(paths.absent && { absent: true }) },
   };
+}
+
+function refuseOutside(entry: SyncFsTokenEntry, paths: readonly string[]): void {
+  const folders = entry.confined?.folders;
+  for (const path of folders ? paths : [])
+    if (!folders?.has(path)) throw syncError(folders?.shows(path) ? 'EACCES' : 'ENOENT', path);
+}
+
+function targetsOf({ op }: SyncFsRequest, { path, arg2 = path, entry }: Resolved): Targets {
+  if (op === 'rename') return { names: [path, arg2], left: path === arg2 ? [] : [path] };
+  if (NAMING.has(op)) return { files: [path], names: [arg2] };
+  if (REMOVALS.has(op)) return { names: [path], left: [path] };
+  if (CREATIONS.has(op) && (op !== 'write' || entry.absent)) return { names: [path] };
+  return { files: [path] };
+}
+
+class Answered extends Error {
+  readonly result: SyncFsResult;
+
+  constructor(result: SyncFsResult) {
+    super('answered');
+    this.result = result;
+  }
+}
+
+interface Served extends Targets {
+  answer?: SyncFsResult;
+  resolved?: Resolved;
+}
+
+async function claimedOp(
+  entry: SyncFsTokenEntry,
+  claims: Claims,
+  path: string,
+  req: SyncFsRequest
+): Promise<SyncFsResult> {
+  const pair = NAMING.has(req.op);
+  const asked = pair ? [path, entry.fs.resolvePath(entry.cwd, req.arg2 ?? '')] : [path];
+  const g = guardOf(entry) as Guard;
+  const check = async (): Promise<Served> => {
+    if (entry.strayed?.()) throw syncError('ENOENT', path);
+    const resolved = await guardAndResolve(entry, path, req);
+    if (!('entry' in resolved)) {
+      if (!resolved.ok) throw new Answered(resolved);
+      return { answer: resolved };
+    }
+    const targets = targetsOf(req, resolved);
+    if (LOOKING.has(req.op)) return { ...targets, resolved };
+    const changed = [...(targets.names ?? []), ...(pair ? [] : (targets.files ?? []))];
+    refuseOutside(entry, [...(targets.names ?? []), ...(targets.files ?? [])]);
+    if (asked[0] !== asked[1]) for (const at of changed) refuseFenced(g, req.op, at);
+    return { ...targets, resolved };
+  };
+  const serve = async ({ answer, resolved }: Served) => {
+    if (!resolved) return answer as SyncFsResult;
+    if (!req.identity || !IDENTITY_OPS.has(req.op)) return serveResolved(entry, resolved, req);
+    return identifiedOp(entry, resolved, path, req);
+  };
+  if (LOOKING.has(req.op)) return looking(claims, asked, check, serve);
+  const opened = req.op === 'create' && req.opening === true;
+  const done = ({ resolved }: Served) => {
+    if (opened && resolved) entry.created?.add(path, resolved.path);
+  };
+  const before = async ({ resolved, names = [] }: Served) => {
+    const how = req.op === 'rename' ? { from: names[0] as string } : { recursive: req.op === 'rm' };
+    const ask = resolved?.entry.fs.askPeers;
+    return (await ask?.(names.at(-1) as string, how)) ?? (() => undefined);
+  };
+  const leaves = req.op === 'rename' || REMOVALS.has(req.op);
+  return acting(claims, asked, check, serve, done, leaves ? before : undefined);
+}
+
+async function identifiedOp(
+  entry: SyncFsTokenEntry,
+  resolved: Resolved,
+  path: string,
+  req: SyncFsRequest
+): Promise<SyncFsResult> {
+  const { fs } = resolved.entry;
+  const run = async (held?: HeldEntry): Promise<SyncFsResult> => {
+    const own = held ? { ...fs, writeFile: held.writeFile } : fs;
+    const at = { ...resolved, entry: { ...resolved.entry, fs: own } };
+    const result = await serveResolved(entry, at, req);
+    if (!result.ok) return result;
+    if (resolved.path !== path) return json(null);
+    const look = req.op === 'lchown' ? fs.lstat : fs.stat;
+    const st = await look.call(fs, path).catch(() => undefined);
+    return json(st ? statJson(st) : null);
+  };
+  return fs.exclusive ? fs.exclusive(resolved.path, run, false) : run();
 }
 
 const REMOVALS: ReadonlySet<SyncFsOp> = new Set<SyncFsOp>(['unlink', 'rmdir', 'rm']);
@@ -1681,29 +1875,42 @@ async function dispatchPath(entry: SyncFsTokenEntry, req: SyncFsRequest): Promis
     if (held) return held;
     if (req.op === 'access') return await accessOp(entry, path, req);
     if (req.op === 'hold') return await holdOp(entry, path, req);
+    const claims = req.handle === undefined ? claimsOf(entry) : undefined;
+    if (claims) {
+      const result = await claimedOp(entry, claims, path, req).catch(answered);
+      return req.op === 'rm' && !result.ok && DENIED.has(result.errno)
+        ? await rmPermitted(entry, path, req, result)
+        : result;
+    }
     const resolved = await guardAndResolve(entry, path, req);
-    if (!('entry' in resolved)) {
-      if (req.op === 'rm' && !resolved.ok && DENIED.has(resolved.errno))
-        return await rmPermitted(entry, path, req, resolved);
-      return resolved;
-    }
-    const { path: resolvedPath, arg2: resolvedArg2, entry: opEntry } = resolved;
-    const opReq = resolvedArg2 ? { ...req, arg2: resolvedArg2 } : req;
-    if (req.op === 'statfs')
-      return json((await usageAt(entry, resolvedPath)) ?? (await storageUsage()));
-    if (entry.revoked?.(resolvedPath))
-      return { ok: false, errno: 'EIO', message: `${resolvedPath} was unmounted` };
-    if (
-      (req.op === 'write' && (req.mode === 1 || req.handle !== undefined)) ||
-      UNLINKED_OPS.has(req.op)
-    ) {
-      return await gatedByHandle(entry, opEntry, resolvedPath, req, opReq);
-    }
-    if (!entry.own || !OWN_OPS.has(req.op)) return await run(opEntry, resolvedPath, opReq);
-    const target =
-      resolvedArg2 ?? (TWO_PATHS.has(req.op) ? fs.resolvePath(cwd, req.arg2 ?? '') : resolvedPath);
-    return await owned(opEntry, entry.own, opReq, resolvedPath, target);
+    if ('entry' in resolved) return await serveResolved(entry, resolved, req);
+    if (req.op === 'rm' && !resolved.ok && DENIED.has(resolved.errno))
+      return await rmPermitted(entry, path, req, resolved);
+    return resolved;
   } catch (err) {
     return toErrno(err);
   }
+}
+
+function answered(err: unknown): SyncFsResult {
+  return err instanceof Answered ? err.result : toErrno(err);
+}
+
+async function serveResolved(
+  entry: SyncFsTokenEntry,
+  { path, arg2, entry: opEntry }: Resolved,
+  req: SyncFsRequest
+): Promise<SyncFsResult> {
+  const opReq = arg2 ? { ...req, arg2 } : req;
+  if (req.op === 'statfs') return json((await usageAt(entry, path)) ?? (await storageUsage()));
+  if (entry.revoked?.(path)) return { ok: false, errno: 'EIO', message: `${path} was unmounted` };
+  if (
+    (req.op === 'write' && (req.mode === 1 || req.handle !== undefined)) ||
+    UNLINKED_OPS.has(req.op)
+  ) {
+    return gatedByHandle(entry, opEntry, path, req, opReq);
+  }
+  if (!entry.own || !OWN_OPS.has(req.op)) return run(opEntry, path, opReq);
+  const named = TWO_PATHS.has(req.op) ? entry.fs.resolvePath(entry.cwd, req.arg2 ?? '') : path;
+  return owned(opEntry, entry.own, opReq, path, arg2 ?? named);
 }

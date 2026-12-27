@@ -15,6 +15,7 @@ import {
   type Walked,
   X_OK,
 } from './access.ts';
+import { acting, type Claims } from './acting.ts';
 import { generatedDev } from './dev-removal.ts';
 import type { Folders } from './folders.ts';
 import { chain, inGroup } from './owners.ts';
@@ -111,15 +112,23 @@ export class Dac {
 const MAX_CREATED = 1024;
 
 export class Created {
-  private readonly paths = new Set<string>();
+  private readonly paths = new Map<string, { at: string; gen: number }>();
+  private readonly claims: Pick<Claims, 'generation' | 'moved'> | undefined;
 
-  add(path: string): void {
-    if (this.paths.size >= MAX_CREATED) this.paths.clear();
-    this.paths.add(normalizePath(path));
+  constructor(claims?: Pick<Claims, 'generation' | 'moved'>) {
+    this.claims = claims;
   }
 
-  take(path: string): boolean {
-    return this.paths.delete(normalizePath(path));
+  add(path: string, at = path): void {
+    if (this.paths.size >= MAX_CREATED) this.paths.clear();
+    this.paths.set(normalizePath(path), { at, gen: this.claims?.generation() ?? 0 });
+  }
+
+  take(path: string): string | undefined {
+    const asked = normalizePath(path);
+    const made = this.paths.get(asked);
+    this.paths.delete(asked);
+    return made && !this.claims?.moved(made.at, made.gen) ? made.at : undefined;
   }
 }
 
@@ -132,6 +141,8 @@ export interface Guard {
   tag?: string | undefined;
   links?: number | undefined;
   folders?: Folders | undefined;
+  claims?: Claims | undefined;
+  refuse?: ((path: string) => void) | undefined;
   reported?: Set<string>;
   changing?: (op: string, path: string) => void;
 }
@@ -186,6 +197,12 @@ async function fence(g: Guard, op: string, path: string, follow = true): Promise
   g.dac.fence({ pid: g.pid, uid: g.cred.euid, op, path, errno: 'EACCES', ...tag });
 }
 
+export function refuseFenced(g: Guard, op: string, path: string): void {
+  if (!g.pid || !g.dac.fenced(g.pid, path)) return;
+  const tag = g.tag === undefined ? {} : { tag: g.tag };
+  g.dac.fence({ pid: g.pid, uid: g.cred.euid, op, path, errno: 'EACCES', ...tag });
+}
+
 export const TTY_MODE = 0o620;
 
 export function ttyOpenable(
@@ -225,13 +242,24 @@ export async function need(
   const walked = await access(g.fs, g.cred, path, want, linked(g, options));
   if (want & W_OK) g.changing?.(op, walked.path);
   if (walked.denied !== undefined) deny(g, op, walked.link ? walked.denied : shown);
-  else if (want & R_OK && g.fs.commandTarget) await readsAs(g, op, walked.path, shown);
+  else if (want & R_OK && g.fs.commandTarget) {
+    const content = await readsAs(g, op, walked.path, shown);
+    if (content !== undefined) return { ...walked, content };
+  }
   return walked;
 }
 
-async function readsAs(g: Guard, op: string, path: string, shown: string): Promise<void> {
+async function readsAs(
+  g: Guard,
+  op: string,
+  path: string,
+  shown: string
+): Promise<string | undefined> {
   const target = await g.fs.commandTarget?.(path);
-  if (target !== undefined) await need(g, op, target, R_OK, { directory: false }, shown);
+  if (target === undefined) return undefined;
+  const { path: content, missing } = await need(g, op, target, R_OK, { directory: false }, shown);
+  if (missing) throw fsError('ENOENT', shown);
+  return content;
 }
 
 export async function reopenable(g: Guard, path: string, want: number): Promise<void> {
@@ -343,11 +371,16 @@ export async function inParent(
   op: string,
   path: string,
   old: boolean | 'replaced' | 'exclusive' = false
-): Promise<void> {
+): Promise<string> {
   await fence(g, op, path, false);
   const dir = await parentAccess(g, parentOf(path));
   g.changing?.(op, entryIn(dir, path));
-  if (old !== true) return destinationIn(g, op, path, dir, old);
+  if (old === true) await removedFrom(g, op, path, dir);
+  else await destinationIn(g, op, path, dir, old);
+  return entryIn(dir, path);
+}
+
+async function removedFrom(g: Guard, op: string, path: string, dir: Walked): Promise<void> {
   if (dir.denied === undefined) {
     if (dir.perm && (await readonlyParent(g.fs, dir.path))) throw fsError('EROFS', path);
     return stickyEntry(g, op, path, dir);
@@ -410,6 +443,7 @@ async function creationTarget(
       throw fsError('EEXIST', path);
   }
   if (parent.readonly) throw fsError('EROFS', path);
+  g.refuse?.(entryIn(dir, path));
   await fs.mayChange?.(path, false);
   if (!writable) deny(g, exclusiveOp ?? 'mkdir', path);
   const ref = parent[directoryRef];
@@ -444,11 +478,16 @@ async function makeDirectory(
   checkedAs: MkdirGuard | 'report',
   owner?: NewOwner
 ): Promise<void> {
-  const dir = await need(g, 'mkdir', parentOf(path), X_OK, DIR);
-  await fence(g, 'mkdir', path);
-  const target = await creationTarget(g, fs, path, dir, checkedAs);
+  const place = async () => {
+    const dir = await need(g, 'mkdir', parentOf(path), X_OK, DIR);
+    await fence(g, 'mkdir', path);
+    const target = await creationTarget(g, fs, path, dir, checkedAs);
+    return { ...target, names: [target.path] };
+  };
   const mode = owner && !leaf ? { ...owner, mode: owner.parents } : owner;
-  await fs.mkdir(target.path, { ...target.createIn, ...(mode && { owner: mode }) });
+  const make = ({ path: at, createIn }: CreateTarget) =>
+    fs.mkdir(at, { ...createIn, ...(mode && { owner: mode }) });
+  await (g.claims ? acting(g.claims, [path], place, make) : place().then(make));
 }
 
 export async function mkdirParents(
@@ -473,6 +512,14 @@ export async function mkdirParents(
   }
 }
 
+export async function treeRemovable(g: Guard, op: string, path: string): Promise<void> {
+  if (g.cred.euid === 0) return;
+  const st = await g.fs.lstat(path).catch(() => undefined);
+  if (!st?.isDirectory) return;
+  if (st.readonly) throw fsError('EROFS', path);
+  await tree(g, op, path, permOf(st));
+}
+
 async function tree(g: Guard, op: string, dir: string, perm: Perm): Promise<void> {
   if (!permits(g.cred, perm, R_OK | W_OK | X_OK)) return deny(g, op, dir);
   for (const [name, st] of await g.fs.readdirStat(dir)) {
@@ -488,12 +535,7 @@ async function tree(g: Guard, op: string, dir: string, perm: Perm): Promise<void
 
 export async function removable(g: Guard, op: string, path: string): Promise<void> {
   await inParent(g, op, path, true);
-  if (g.cred.euid === 0) return;
-  const st = await g.fs.lstat(path).catch(() => undefined);
-  if (st?.isDirectory) {
-    if (st.readonly) throw fsError('EROFS', path);
-    await tree(g, op, path, permOf(st));
-  }
+  await treeRemovable(g, op, path);
 }
 
 export async function movable(g: Guard, path: string): Promise<void> {
@@ -505,17 +547,18 @@ export async function renamable(
   from: string,
   to: string,
   target: Guard = g
-): Promise<void> {
+): Promise<[string, string]> {
   if (from === to) {
-    await need(g, 'rename', from, 0, { follow: false });
-    if (target !== g) await need(target, 'rename', to, 0, { follow: false });
-    return;
+    const { path } = await need(g, 'rename', from, 0, { follow: false });
+    if (target === g) return [path, path];
+    return [path, (await need(target, 'rename', to, 0, { follow: false })).path];
   }
-  await inParent(g, 'rename', from, true);
-  await inParent(target, 'rename', to, 'replaced');
-  if (g.cred.euid === 0 || parentOf(from) === parentOf(to)) return;
-  const st = await g.fs.lstat(from).catch(() => undefined);
+  const source = await inParent(g, 'rename', from, true);
+  const dest = await inParent(target, 'rename', to, 'replaced');
+  if (g.cred.euid === 0 || parentOf(source) === parentOf(dest)) return [source, dest];
+  const st = await g.fs.lstat(source).catch(() => undefined);
   if (st?.isDirectory && !permits(g.cred, permOf(st), W_OK)) deny(g, 'rename', from);
+  return [source, dest];
 }
 
 async function linkPath(g: Guard, path: string, follow: boolean): Promise<string> {
@@ -611,40 +654,46 @@ export async function retimable(g: Guard, op: string, path: string, now = false)
   const follow = op !== 'lutimes';
   const walked = await need(g, op, path, 0, { follow });
   const perm = walked.perm;
-  if (!perm || g.cred.euid === 0 || perm.uid === g.cred.euid) return;
+  if (!perm || g.cred.euid === 0 || perm.uid === g.cred.euid) return walked.path;
   const look = follow ? g.fs.stat : g.fs.lstat;
   const st = await look.call(g.fs, walked.path).catch(() => undefined);
   if (now || st?.fat) {
     if (!permits(g.cred, perm, W_OK, false) && (await present(g.fs, walked.path, false))) {
       deny(g, op, path);
     }
-    return;
+    return walked.path;
   }
   if (await present(g.fs, walked.path, false)) deny(g, op, path, 'EPERM');
+  return walked.path;
 }
 
-export async function fileWritable(g: Guard, op: string, path: string): Promise<void> {
-  await need(g, op, path, W_OK, { directory: false });
+export function fileWritable(g: Guard, op: string, path: string): Promise<Walked> {
+  return need(g, op, path, W_OK, { directory: false });
 }
 
 export function realIds(cred: Readonly<Cred>): Cred {
   return { ...cred, groups: [...cred.groups], euid: cred.ruid, egid: cred.rgid };
 }
 
-export async function listable(g: Guard, op: string, path: string): Promise<void> {
-  await need(g, op, path, R_OK | X_OK, { directory: true });
+export function listable(g: Guard, op: string, path: string): Promise<Walked> {
+  return need(g, op, path, R_OK | X_OK, { directory: true });
 }
 
-export async function searchable(g: Guard, op: string, path: string, follow: boolean) {
-  await need(g, op, path, 0, { follow });
+export function searchable(g: Guard, op: string, path: string, follow: boolean): Promise<Walked> {
+  return need(g, op, path, 0, { follow });
 }
 
-export async function readable(g: Guard, op: string, path: string): Promise<void> {
-  await need(g, op, path, R_OK, { directory: false });
+export function readable(g: Guard, op: string, path: string): Promise<Walked> {
+  return need(g, op, path, R_OK, { directory: false });
 }
 
-export async function writable(g: Guard, op: string, path: string): Promise<void> {
-  await openable(g, op, path, W_OK, true);
+export function writable(g: Guard, op: string, path: string): Promise<Openable> {
+  return openable(g, op, path, W_OK, true);
+}
+
+export interface Openable {
+  path: string;
+  absent?: true;
 }
 
 export async function creatable(
@@ -652,15 +701,16 @@ export async function creatable(
   op: string,
   path: string,
   refreshed = false
-): Promise<void> {
+): Promise<Openable> {
   await fence(g, op, path);
   const target = await need(g, op, path, 0);
   g.changing?.(op, target.path);
   if (generatedDev(target.path)) throw fsError('ENOENT', path);
-  if (target.denied !== undefined) return;
+  if (target.denied !== undefined) return target;
   const parent = await parentAccess(g, parentOf(target.path), refreshed);
   const denied = await unwritable(g, op, path, parent);
   if (denied) refuseWrite(g, op, path, denied);
+  return { path: entryIn(parent, target.path), absent: true };
 }
 
 export async function openable(
@@ -668,8 +718,9 @@ export async function openable(
   op: string,
   path: string,
   want: number,
-  create: boolean
-): Promise<void> {
+  create: boolean,
+  follow = true
+): Promise<Openable> {
   const refreshed = create && g.fs.refreshParentMiss?.(parentOf(path)) === true;
   const st = create
     ? await (refreshed ? linkStat(g.fs, path, true) : g.fs.stat(path)).catch((err: unknown) => {
@@ -678,5 +729,5 @@ export async function openable(
       })
     : undefined;
   if (create && !st) return creatable(g, op, path, refreshed);
-  await need(g, op, path, want, { directory: st?.isDirectory ?? false });
+  return need(g, op, path, want, { directory: st?.isDirectory ?? false, follow });
 }

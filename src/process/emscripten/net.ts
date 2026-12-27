@@ -138,6 +138,7 @@ function writeAddr(ctx: EmContext, out: number, a: SockAddr | undefined): void {
 export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
   const { mem } = ctx;
   const json = (req: Parameters<EmContext['call']>[0]) => ctx.call(req);
+  const named = (call: () => number) => ctx.cwd.following(() => guard(ctx, call));
   return {
     slicc_net_ready: () => 1,
     slicc_socket_js: (unix: number, nonblock: number, cloexec: number) =>
@@ -152,7 +153,7 @@ export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
         return openStream(ctx, domain === AF_UNIX, nonblock, cloexec);
       }),
     __syscall_connect: (fd: number, addr: number, len: number) =>
-      guard(ctx, () => {
+      named(() => {
         socketFd(ctx, fd);
         connect(ctx, fd, readSockaddr(ctx, addr, len));
         return 0;
@@ -176,7 +177,7 @@ export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
       path: number,
       dial: number
     ) =>
-      guard(ctx, () => {
+      named(() => {
         const host = [ip >>> 24, (ip >>> 16) & 255, (ip >>> 8) & 255, ip & 255].join('.');
         const given: SockAddr =
           family === 1

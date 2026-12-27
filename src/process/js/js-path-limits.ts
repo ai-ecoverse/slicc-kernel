@@ -1,4 +1,5 @@
 import { longParent, overPath } from '../../fs/limits.ts';
+import { type Cwd, cwdMoves } from '../../kernel/held-cwd.ts';
 import { JsCallError } from './js-kernel.ts';
 
 type Check = (prefix: string, create?: { mode?: number }) => void | Promise<void>;
@@ -66,5 +67,39 @@ export function limitFilesystem<T extends object>(ops: T, check: Check, async = 
       name,
       limitOperation(name, fn as Operation, check, async),
     ])
+  ) as T;
+}
+
+const lost = (error: unknown): boolean => (error as { code?: unknown } | null)?.code === 'ENOENT';
+
+export function followOperation<F extends Operation>(fn: F, cwd: Cwd, async = false): F {
+  const run = (...args: never[]) => {
+    const moved = cwdMoves(cwd);
+    for (;;) {
+      try {
+        const found = fn(...args);
+        if (found !== false || !moved()) return found;
+      } catch (err) {
+        if (!lost(err) || !moved()) throw err;
+      }
+    }
+  };
+  const wait = async (...args: never[]) => {
+    const moved = cwdMoves(cwd);
+    for (;;) {
+      try {
+        const found = await fn(...args);
+        if (found !== false || !moved()) return found;
+      } catch (err) {
+        if (!lost(err) || !moved()) throw err;
+      }
+    }
+  };
+  return (async ? wait : run) as F;
+}
+
+export function followFilesystem<T extends object>(ops: T, cwd: Cwd, async = false): T {
+  return Object.fromEntries(
+    Object.entries(ops).map(([name, fn]) => [name, followOperation(fn as Operation, cwd, async)])
   ) as T;
 }

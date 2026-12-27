@@ -1,5 +1,6 @@
 import { type CrontabCall, type CrontabResult, crontabCall } from '../cron/crontab.ts';
 import { permits, permOf, R_OK, W_OK, walk, X_OK } from '../fs/access.ts';
+import { acting, type Claims, looking, steady, type Targets } from '../fs/acting.ts';
 import {
   type Created,
   type Dac,
@@ -8,8 +9,10 @@ import {
   type Guard,
   heldChmodMode,
   heldRetimable,
+  type Openable,
   openable,
   operationGuard,
+  refuseFenced,
   reopenable,
   searchable,
   TTY_MODE,
@@ -36,6 +39,7 @@ import {
   type KernelFs,
   type NewOwner,
   normalizePath,
+  outdated,
   type Perm,
 } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
@@ -852,6 +856,8 @@ export interface WasmProcessOptions {
   guard?: { dac: Dac; fs: KernelFs; created?: Created; links?: number };
 
   noLinks?: KernelFs;
+  acts?: KernelFs | undefined;
+  claims?: Claims | undefined;
 
   confined?: Confined | undefined;
 
@@ -1621,13 +1627,8 @@ export class WasmProcess {
     setting = false
   ): Promise<string> {
     const file = target.fd === undefined ? undefined : this.fds.get(target.fd);
-    const wantHandle = !setting
-      ? 0
-      : kind === 'write'
-        ? HOLD_WRITE
-        : kind === 'read'
-          ? HOLD_READ
-          : 0;
+    const holds = kind === 'write' ? HOLD_WRITE : kind === 'read' ? HOLD_READ : 0;
+    const wantHandle = setting ? holds : 0;
     if (file) {
       const held = await this.openLockKey(file, wantHandle);
       if (held !== undefined) return held;
@@ -1635,8 +1636,16 @@ export class WasmProcess {
     const known = file ? undefined : this.pathKeys.get(target.path ?? '');
     if (kind === 'close' && !file && target.path !== undefined) this.pathKeys.delete(target.path);
     const want = kind === 'read' ? R_OK : kind === 'write' ? W_OK : 0;
+    if (!file && this.claims) return known ?? this.pathLockKey(target, want, this.claims);
     const path = await this.lockPath(target, want);
-    if (known !== undefined) return known;
+    return known ?? this.lockKeyAt(path, kind, file);
+  }
+
+  private async lockKeyAt(
+    path: string,
+    kind: LockKind | 'unlock' | 'close',
+    file: OpenFile | undefined
+  ): Promise<string> {
     const st = await this.openedFs(file !== undefined)
       .stat?.(path)
       .catch((err: unknown) => {
@@ -1649,6 +1658,21 @@ export class WasmProcess {
     if (file) fileKeys.set(file, key);
     else if (this.pathKeys.size < 4096) this.pathKeys.set(path, key);
     return key;
+  }
+
+  private async pathLockKey(target: LockTarget, want: number, claims: Claims): Promise<string> {
+    const { path } = target;
+    if (path === undefined || !path.startsWith('/')) throw new KernelError('EINVAL');
+    const g = this.guarded() as Guard;
+    const check = async () => ({
+      files: [this.inFolders((await openable(g, 'lock', path, want, false)).path)],
+    });
+    const look = ({ files: [at] }: { files: string[] }) => this.heldStat({ path: at });
+    return looking(claims, [path], check, look, (st, { files: [at] }) => {
+      const key = identityKey(st, at as string);
+      if (this.pathKeys.size < 4096) this.pathKeys.set(path, key);
+      return key;
+    });
   }
 
   private async openLockKey(file: OpenFile, want: number): Promise<string | undefined> {
@@ -2036,10 +2060,11 @@ export class WasmProcess {
 
   private async openNamed(
     asked: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
-    cancelled: AbortSignal
+    cancelled: AbortSignal,
+    claimed = false
   ) {
     for (let i = 0; i < DIRECTORY_RETRIES; i++) {
-      const opened = await this.openChecked(asked, cancelled);
+      const opened = await this.openChecked(asked, cancelled, claimed);
       if (opened !== undefined) return opened;
     }
     throw new KernelError('EAGAIN');
@@ -2047,7 +2072,8 @@ export class WasmProcess {
 
   private async openChecked(
     asked: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
-    cancelled: AbortSignal
+    cancelled: AbortSignal,
+    claimed: boolean
   ) {
     const req = pathOpen(asked);
     if (req.handle !== undefined)
@@ -2057,10 +2083,23 @@ export class WasmProcess {
     const device = deviceAt(req.path);
     if (device) return this.openDevice(req, device);
     const guard = operationGuard(req.handle === undefined ? this.guarded() : undefined);
-    const alias = await this.openAlias(req, guard);
+    const alias =
+      guard && this.claims
+        ? await steady(this.claims, [req.path], () => this.openAlias(req, guard))
+        : await this.openAlias(req, guard);
     if (alias !== undefined) return alias;
+    if (guard && this.claims) return this.openClaimed(req, guard, this.claims, cancelled, claimed);
+    return this.openPlain(req, guard, cancelled);
+  }
+
+  private async openPlain(
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    guard: Guard | undefined,
+    cancelled: AbortSignal
+  ) {
     const there = await this.protectOpen(req);
-    const checked = await this.mayOpen(req, guard);
+    const checked = req.exclusive ? await this.mayOpen(req, guard) : undefined;
+    if (!req.exclusive) await this.mayOpen(req, guard);
     if (req.fifo && !req.exclusive && !(req.flags & O_PATH)) {
       const opened = await this.bindNamedFifo(req, cancelled);
       if (opened !== undefined) return opened;
@@ -2100,6 +2139,93 @@ export class WasmProcess {
     return fd;
   }
 
+  private get claims(): Claims | undefined {
+    const { acts, claims, guard } = this.options;
+    return acts && guard?.dac.enforcing ? claims : undefined;
+  }
+
+  private async openClaimed(
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    guard: Guard,
+    claims: Claims,
+    cancelled: AbortSignal,
+    claimed: boolean
+  ) {
+    const check = () => this.openTarget(req, guard);
+    const act = (target: OpenTarget) => this.openAt(req, target, cancelled);
+    if (!claimed) return acting(claims, [req.path], check, act);
+    return check()
+      .then(act)
+      .catch((err: unknown) => {
+        if ((err as { outdated?: unknown }).outdated !== true) throw err;
+        return undefined;
+      });
+  }
+
+  private inFolders(path: string, create = false): string {
+    const folders = this.options.confined?.folders;
+    if (folders && !folders.has(path))
+      throw new KernelError(create && folders.shows(path) ? 'EACCES' : 'ENOENT');
+    return path;
+  }
+
+  private async openTarget(
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    guard: Guard
+  ): Promise<OpenTarget> {
+    await this.protectOpen(req);
+    const checked = (await this.mayOpen(req, guard)) as OpenTarget;
+    const { path: at, absent } = checked;
+    const path = req.exclusive || req.create ? at : await this.keptOr(at);
+    if (path === at) this.inFolders(path, req.create);
+    if (this.writesAt(req)) refuseFenced(guard, 'open', path);
+    await this.sourceOpen({ ...req, path });
+    const make = req.exclusive === true || (req.create === true && absent === true);
+    return { ...checked, path, ...(make ? { names: [path] } : { files: [path] }) };
+  }
+
+  private async openAt(
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    { path, createIn, absent }: OpenTarget,
+    cancelled: AbortSignal
+  ) {
+    if (req.fifo && !req.exclusive && !(req.flags & O_PATH) && !absent) {
+      const opened = await this.bindFifoAt(path, req, cancelled);
+      if (opened !== undefined) return opened;
+    }
+    const { nodes } = this;
+    const fs = this.openedFs(true, this.options.noLinks);
+    const fd = this.fds.install(heldFile(), 3);
+    try {
+      await this.replacements?.settled(path);
+      if (inProc(path)) {
+        this.fds.installAt(fd, await this.procFile(req, path));
+        return fd;
+      }
+      await this.refuseWrites(req, path);
+      const open = { ...req, path };
+      if (req.exclusive) await this.openExclusive(open, fd, fs, createIn);
+      else if (req.create) {
+        const there = !absent;
+        if (!(await nodes.onEntry(path, () => this.openOrCreate(open, fd, fs, there, true))))
+          throw outdated(path);
+      } else {
+        if (unfollowed(req)) await notLink(fs, path);
+        if (req.directory && !(await this.heldStat({ path }, fs as KernelFs)).isDirectory)
+          throw new KernelError('ENOTDIR');
+        const id = await nodes.identify(path);
+        const bound = await this.openedRef(req, fs, path);
+        this.fds.installAt(fd, this.openVfsFile(open, id, fs, bound));
+        if (req.truncate) await this.fds.get(fd).file.stat?.(true);
+      }
+      if (req.existing && !(await present(fs, path, true))) throw new KernelError('ENOENT');
+    } catch (err) {
+      await Promise.resolve(this.fds.close(fd));
+      throw err;
+    }
+    return fd;
+  }
+
   private async openExclusive(
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     fd: number,
@@ -2119,18 +2245,21 @@ export class WasmProcess {
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     fd: number,
     fs: KernelFs | VfsFileFs,
-    checked: boolean | undefined
+    checked: boolean | undefined,
+    claimed = false
   ): Promise<boolean> {
     const { nodes } = this;
     const { path } = req;
     const there = await present(fs, path, true);
     if (checked !== undefined && there !== checked) return false;
-    if (!there && !(await this.createNew(path, this.creatorOf(req.mode)))) return false;
+    const owner = this.creatorOf(req.mode);
+    const make = () => (claimed ? nodes.createNew(path, owner) : this.createNew(path, owner));
+    if (!there && !(await make())) return false;
     const bound = await this.openedRef(req, fs, path);
     const open = { ...req, created: !there || req.created === true };
     this.fds.installAt(fd, this.openVfsFile(open, await nodes.identify(path), fs, bound));
     try {
-      await this.fds.get(fd).file.stat?.();
+      await this.fds.get(fd).file.stat?.(claimed);
     } catch (err) {
       if (await present(fs, path, true).catch(() => true)) throw err;
       return false;
@@ -2184,7 +2313,7 @@ export class WasmProcess {
         if ((await dir.current()) !== root || (!below && root !== base))
           throw new KernelError('ENOENT');
         this.searchParent(await dir.stat());
-        return this.openNamed({ ...req, path, existing: !req.create }, cancelled);
+        return this.openNamed({ ...req, path, existing: !req.create }, cancelled, true);
       };
       const locked = async () => (root !== dir.meta.dir ? undefined : run());
       if (!this.options.atDirectory) throw new KernelError('ENOTSUP');
@@ -2201,6 +2330,14 @@ export class WasmProcess {
     const path =
       (await this.options.confined?.place(req.path, true)) ??
       (await this.nodes.targetKey(req.path));
+    return this.bindFifoAt(path, req, cancelled);
+  }
+
+  private async bindFifoAt(
+    path: string,
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    cancelled: AbortSignal
+  ) {
     let st: FsStat;
     try {
       st = await (this.heldFs() as KernelFs).stat(path);
@@ -2246,7 +2383,7 @@ export class WasmProcess {
   }
 
   private async identified(
-    stat: () => Promise<{ path: string; size: number; orphan?: true }>,
+    stat: (claimed?: boolean) => Promise<{ path: string; size: number; orphan?: true }>,
     known?: () => number | undefined
   ): Promise<{ path: string; size: number; orphan?: true; ino?: number }> {
     const first = await stat();
@@ -2255,12 +2392,13 @@ export class WasmProcess {
     if (ino !== undefined) return { ...first, ino };
     const fs = this.openedFs();
     const look = async () => {
-      const now = await stat();
+      const now = await stat(true);
       if (now.path !== first.path || now.orphan) return now;
       const st = await fs.stat?.(now.path).catch(() => undefined);
       return st?.ino === undefined ? now : { ...now, ino: st.ino };
     };
-    return fs.exclusive ? fs.exclusive(first.path, look) : look();
+    const run = () => (fs.exclusive ? fs.exclusive(first.path, look) : look());
+    return this.claims ? this.claims.claimed([], [first.path], run) : run();
   }
 
   private async refuseWrites(
@@ -2377,13 +2515,14 @@ export class WasmProcess {
   private async mayOpen(
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     g = this.guarded()
-  ): Promise<CreateTarget | undefined> {
+  ): Promise<OpenTarget | undefined> {
     const { guard } = this.options;
     if (!g || req.orphan || req.handle !== undefined) return;
     if (req.exclusive) return exclusiveEntryTarget(g, 'open', req.path);
-    if (req.created && guard?.created?.take(req.path)) return;
-    const want = openWants(req.flags, req.truncate);
-    await openable(g, 'open', req.path, accessBits(want), req.create === true);
+    const made = req.created ? guard?.created?.take(req.path) : undefined;
+    if (made !== undefined) return { path: made };
+    const want = accessBits(openWants(req.flags, req.truncate));
+    return openable(g, 'open', req.path, want, req.create === true, !unfollowed(req));
   }
 
   private heldTarget(handle: number, want: number): string {
@@ -3081,14 +3220,17 @@ export class WasmProcess {
     }
     const asked = req.handle === undefined ? req.path : this.heldTarget(req.handle, want);
     if (asked === undefined) throw new KernelError('EINVAL');
-    await this.mayOpen({
-      op: 'fd-open-vfs',
-      path: asked,
-      flags,
-      position: 0,
-      ...(req.orphan ? { orphan: true } : {}),
-      ...(req.handle !== undefined ? { handle: req.handle } : {}),
-    });
+    const permitted = () =>
+      this.mayOpen({
+        op: 'fd-open-vfs',
+        path: asked,
+        flags,
+        position: 0,
+        ...(req.orphan ? { orphan: true } : {}),
+        ...(req.handle !== undefined ? { handle: req.handle } : {}),
+      });
+    const ruled = this.claims !== undefined && !req.orphan && req.handle === undefined;
+    if (!ruled) await permitted();
     const install = ([path, id]: readonly [string, string | undefined]) => {
       if (!this.fds.get(req.fd).file.held) throw new KernelError('EBADF');
       const file = vfsFile(
@@ -3113,9 +3255,11 @@ export class WasmProcess {
     if (req.orphan) return install([asked, undefined]);
     await this.unmissed(
       async () =>
-        this.options.confined && req.handle === undefined
-          ? this.options.confined.content(asked, true)
-          : this.nodes.targetKey(asked),
+        ruled
+          ? this.inFolders(((await permitted()) as OpenTarget).path)
+          : this.options.confined && req.handle === undefined
+            ? this.options.confined.content(asked, true)
+            : this.nodes.targetKey(asked),
       async (target) => {
         const at = await this.keptOr(target, req.handle);
         await this.stillOpen(at, req.handle);
@@ -3555,7 +3699,7 @@ export class WasmProcess {
       if (!keeper?.metadata || !vfs.path || vfs.orphan || kernelTree(vfs.path))
         return this.fdMetadata(vfs, req, this.options.confined?.open);
       const result = await keeper.metadata(vfs.path, async () => {
-        const live = await stat();
+        const live = await stat(true);
         if (live.path !== vfs.path || live.orphan) return undefined;
         return this.fdMetadata(live, req, this.options.confined?.open);
       });
@@ -3766,7 +3910,13 @@ export class WasmProcess {
       names: socketNames({
         fs: this.heldFs() as KernelFs,
         guard: () => this.guarded(),
-        create: async (path, owner) => {
+        claimed: this.claims && {
+          fs: this.options.acts as KernelFs,
+          claims: this.claims,
+          within: (path, create) => this.inFolders(path, create),
+        },
+        create: async (path, owner, into) => {
+          if (this.claims) return this.nodes.createExclusive(path, owner, into);
           const g = this.options.confined && this.guarded();
           const target = g && (await exclusiveEntryTarget(g, 'create', path));
           await this.nodes.createExclusive(target?.path ?? path, owner, target?.createIn);
@@ -4288,6 +4438,10 @@ function pathReference(path: string, stat: SyncFsBridgeStat): OpenFile {
     }),
     close: () => {},
   });
+}
+
+interface OpenTarget extends Targets, Openable {
+  createIn?: CreateTarget['createIn'];
 }
 
 function pathOpen(
