@@ -425,7 +425,7 @@ Serial ports the page can reach (Web Serial, in seven) appear as `/dev/ttyUSB<n>
 
 ### `/proc`
 
-Every process has `/proc/<pid>/` with `cmdline`, `status`, `stat`, `fd/`, `cwd`, `exe` and the rest procps reads, so `ps` and `pgrep` work. `/proc/mounts`, `/proc/version` and a few `/proc/sys` files describe the kernel. With `users: 'enforce'`, `/proc/mounts` and a client's `mounts()` give `none` as the source of a mount whose source is a path the user can't enter in the kernel's file system, such as another user's private home or a folder of the host. Root sees every source.
+Every process has `/proc/<pid>/` with `cmdline`, `status`, `stat`, `fd/`, `cwd`, `exe` and the rest procps reads, so `ps` and `pgrep` work. `/proc/mounts`, `/proc/version` and a few `/proc/sys` files describe the kernel. With `users: 'enforce'`, `/proc/mounts` and a client's `mounts()` give `none` as a mount's source to a user it is not for. A source that is a path in the kernel, such as another user's private home, is for those who can enter it. Any other source, such as a folder of the computer (`hostfs`, `fsa`) or `s3://…`, is for those who can enter the mount itself. Root sees every source.
 
 ### `/sys`
 
