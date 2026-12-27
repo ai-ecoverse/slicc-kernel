@@ -398,19 +398,22 @@ export function timeImports(ctx: EmContext): WebAssembly.ModuleImports {
         i32(tm),
         0
       );
-      const dst = i32(tm + 32);
+      if (Number.isNaN(date.getTime())) return -1n;
+      let dst = i32(tm + 32);
       const guessed = date.getTimezoneOffset();
       const start = new Date(date.getFullYear(), 0, 1);
       const summer = new Date(date.getFullYear(), 6, 1).getTimezoneOffset();
       const winter = start.getTimezoneOffset();
       const dstOffset = Math.min(winter, summer);
       if (dst < 0) {
-        put(tm + 32, Number(summer !== winter && dstOffset === guessed));
+        dst = Number(summer !== winter && dstOffset === guessed);
       } else if (dst > 0 !== (dstOffset === guessed)) {
         const nonDst = Math.max(winter, summer);
         const trueOffset = dst > 0 ? dstOffset : nonDst;
         date.setTime(date.getTime() + (trueOffset - guessed) * 60000);
+        if (Number.isNaN(date.getTime())) return -1n;
       }
+      put(tm + 32, dst);
       put(tm + 24, date.getDay());
       put(tm + 28, yday(date) | 0);
       put(tm, date.getSeconds());
@@ -419,8 +422,7 @@ export function timeImports(ctx: EmContext): WebAssembly.ModuleImports {
       put(tm + 12, date.getDate());
       put(tm + 16, date.getMonth());
       put(tm + 20, date.getFullYear() - 1900);
-      const ms = date.getTime();
-      return BigInt(Number.isNaN(ms) ? -1 : Math.trunc(ms / 1000));
+      return BigInt(Math.trunc(date.getTime() / 1000));
     },
     _timegm_js: (tm: number) => {
       const time = Date.UTC(

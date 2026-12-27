@@ -132,23 +132,29 @@ const CRON_CHANGES: Readonly<Record<string, readonly number[]>> = {
   symlink: [1],
 };
 
+async function landing(
+  l: Launcher,
+  path: string,
+  follow: boolean,
+  folders: Folders | undefined
+): Promise<string> {
+  if (folders) return l.placed(folders, path, follow);
+  if (follow) return physicalPathAsync(l.fs, path);
+  const parent = await physicalPathAsync(l.fs, parentOf(path));
+  return joinName(parent, path.slice(path.lastIndexOf('/') + 1));
+}
+
 async function refuseCron(
   l: Launcher,
   self: Account | undefined,
   { tag, withheld }: Pick<ClientHost, 'tag' | 'withheld'>,
   { method, args }: Extract<ClientRequest, { op: 'fs' }>
 ): Promise<void> {
-  const fenced = withheld?.folders ? laterPath : cronPath;
+  const folders = withheld?.folders;
+  const fenced = folders ? laterPath : cronPath;
   for (const i of CRON_CHANGES[method] ?? []) {
     const path = l.fs.resolvePath('/', String(args[i]));
-    const real =
-      method === 'writeFile'
-        ? await physicalPathAsync(l.fs, path)
-        : joinName(
-            await physicalPathAsync(l.fs, parentOf(path)),
-            path.slice(path.lastIndexOf('/') + 1)
-          );
-    if (!fenced(real)) continue;
+    if (!fenced(await landing(l, path, method === 'writeFile', folders))) continue;
     const tagged = tag === undefined ? {} : { tag };
     l.dac?.fence({ pid: 0, uid: self?.uid ?? 0, op: method, path, errno: 'EACCES', ...tagged });
     throw fsError('EACCES', path);

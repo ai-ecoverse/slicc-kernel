@@ -98,6 +98,7 @@ const KERNEL_ONLY = [
   'protect',
   'readVersioned',
   'refresh',
+  'refusesLinks',
   'rehold',
   'remoteChanges',
   'renameWaits',
@@ -187,6 +188,20 @@ class Places {
     return left;
   }
 
+  private async straight(path: string, follow: boolean): Promise<boolean> {
+    const { open } = this;
+    if (!this.folders.has(path) || !open.refusesLinks?.(path) || !open.realpath) return false;
+    const at = follow ? path : parentOf(path);
+    return open.realpath(at, true).then(
+      (real) => real === at,
+      (err) => codeOf(err) === 'ENOENT'
+    );
+  }
+
+  async reach(path: string, follow: boolean): Promise<string> {
+    return (await this.straight(path, follow)) ? path : this.place(path, follow);
+  }
+
   async look<T>(path: string, follow: boolean, op: (at: string) => Promise<T>): Promise<T> {
     const asked = normalizePath(path);
     if (this.how.links === undefined && this.folders.has(asked)) {
@@ -201,7 +216,7 @@ class Places {
 
   async change(path: string, follow: boolean): Promise<string> {
     const asked = normalizePath(path);
-    const at = await this.place(asked, follow);
+    const at = await this.reach(asked, follow);
     if (!this.folders.has(at)) throw fsError('EACCES', path);
     return path.endsWith('/') && asked !== '/' ? `${at}/` : at;
   }
@@ -282,7 +297,7 @@ function lookups(p: Places): Pick<View, Looks> {
       p.look(path, true, async (at) => p.listed(at, await open.readdirStat(at), ([name]) => name)),
     readlink: (path) => p.look(path, false, (at) => open.readlink(at)),
     realpath: async (path, follow) => {
-      const at = await p.place(normalizePath(path), follow);
+      const at = await p.reach(normalizePath(path), follow);
       if (realpath) return realpath.call(open, at, false);
       await open.lstat(at);
       return at;
@@ -340,7 +355,7 @@ function contents(p: Places): Pick<View, Contents> {
       exclusive &&
       (async <T>(path: string, run: (held: HeldEntry) => Promise<T>, follow?: boolean) => {
         const asked = normalizePath(path);
-        const at = await p.place(asked, follow !== false);
+        const at = await p.reach(asked, follow !== false);
         const placed = (held: HeldEntry) =>
           run({
             writeFile: async (name, ...rest) => held.writeFile(await p.change(name, true), ...rest),
@@ -416,7 +431,7 @@ export function confined(folders: Folders, open: KernelFs, how: ViewOptions = {}
     folders,
     open,
     fs: Object.fromEntries(kept) as unknown as KernelFs,
-    place: (path, follow) => p.place(normalizePath(path), follow),
+    place: (path, follow) => p.reach(normalizePath(path), follow),
     content: (path, follow) => p.content(path, follow),
   };
 }

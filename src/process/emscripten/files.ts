@@ -52,6 +52,7 @@ import {
   writeStat,
   writeStatfs,
 } from './layout.ts';
+import { pathName } from './path-name.ts';
 
 export const O_ACCMODE = 0o3;
 export const O_WRONLY = 0o1;
@@ -1213,7 +1214,7 @@ function readlink(ctx: EmContext, path: string): string {
 export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleImports {
   const { mem } = ctx;
   let names: Map<number, string> | undefined;
-  const str = (ptr: number) => names?.get(ptr) ?? mem.cString(ptr);
+  const str = (ptr: number) => names?.get(ptr) ?? pathName(mem, ptr);
   const at = (dirfd: number, ptr: number, empty = false, follow = true) =>
     lookup(ctx, dirfd, str(ptr), empty, undefined, follow);
   const fds = () => ctx.host.fds;
@@ -1423,8 +1424,8 @@ function routedFiles(
       fn = table[key] as (...args: number[]) => number;
     table[key] = negated((...args: number[]) => {
       const names = new Map<number, string>();
-      for (const [, ptr] of pair) names.set(args[ptr]!, ctx.mem.cString(args[ptr]!));
-      if (name === 'symlinkat') names.set(args[0]!, ctx.mem.cString(args[0]!));
+      for (const [, ptr] of pair) names.set(args[ptr]!, pathName(ctx.mem, args[ptr]!));
+      if (name === 'symlinkat') names.set(args[0]!, pathName(ctx.mem, args[0]!));
       const paths = [];
       for (const [fd, ptr] of pair)
         paths.push(aliasOperand(ctx, fd === -1 ? AT_FDCWD : args[fd]!, names.get(args[ptr]!)!));
@@ -1638,9 +1639,10 @@ function moreFileImports(
       removeDir(ctx, state, named(ctx, dirfd, raw, EM.INVAL, EM.NOTEMPTY));
     }),
     __syscall_utimensat: negated((dirfd: number, p: number, ptr: number, flags: number) => {
+      const raw = p ? str(p) : '';
       const [atime, mtime] = times(ctx, ptr);
       if ((mtime ?? atime) === null) return;
-      if (dirfd !== AT_FDCWD && (!p || (flags & AT_EMPTY_PATH && !str(p)))) {
+      if (dirfd !== AT_FDCWD && (!p || (flags & AT_EMPTY_PATH && !raw))) {
         if (!p) refusePathOnly(ctx, dirfd);
         const entry = ctx.host.fds.get(dirfd);
         if (kernelMetadataFd(ctx, dirfd, entry)) {
@@ -1654,7 +1656,6 @@ function moreFileImports(
           return;
         }
       }
-      const raw = str(p);
       const run = () =>
         setTimes(
           ctx,

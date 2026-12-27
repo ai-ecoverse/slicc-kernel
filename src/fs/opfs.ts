@@ -9,8 +9,10 @@ import {
   handedRights,
   handOver,
   hasRights,
+  leavesOpen,
   leftRights,
   narrowed,
+  olderTopAlone,
   retract,
   rightsOf,
   sameRights,
@@ -1489,6 +1491,10 @@ export class OpfsFs implements KernelFs {
     return view(this, { rejectLinks: true }) as unknown as KernelFs;
   }
 
+  refusesLinks(): boolean {
+    return this.rejectLinks;
+  }
+
   private readonly forPrograms: boolean = false;
 
   programs(): KernelFs {
@@ -2930,6 +2936,7 @@ export class OpfsFs implements KernelFs {
       if (!missing(err)) throw err;
     }
     const [entry, above] = await this.meta.get(create ? [path, parentOf(path)] : [path]);
+    if (entry?.link !== undefined && this.rejectLinks) throw fsError('ELOOP', path);
     const wanted = entry?.link === undefined ? path : resolvePath(parentOf(path), entry.link);
     const parent = await this.exactly(() => this.locate(parentOf(wanted), true));
     const target = resolvePath(parent.path, baseOf(wanted));
@@ -4527,9 +4534,11 @@ export class OpfsFs implements KernelFs {
       if (given.length > 0)
         await this.batched(given.map((each) => takeBack(each, before.get(each.path))));
     };
+    const held = handed.some(({ path }) => this.kept.has(path));
+    const topLast = held ? handed : handed.toReversed();
     try {
       if (handed.length > 0)
-        await this.batched(handed.map((each) => handOver(each, staged, before)));
+        await this.batched(topLast.map((each) => handOver(each, staged, before)));
     } catch (err) {
       await undo().catch(nothing);
       throw err;
@@ -4562,14 +4571,17 @@ export class OpfsFs implements KernelFs {
   }
 
   private async holdMissing({ from, to, root, sourceCleanup, emptyBackup }: RenameRecord) {
-    if (sourceCleanup !== undefined || emptyBackup) return;
+    if (sourceCleanup !== undefined) return;
     const [mark] = await this.meta.get([from]);
     if (mark?.vacated && mark.ino !== undefined && mark.ino !== root?.ino) return;
-    const [source, target] = (await this.carriesNumber(to, root)) ? [to, from] : [from, to];
+    const placed = await this.carriesNumber(to, root);
+    if (emptyBackup && (placed || (await this.swapEntry(from)))) return;
+    const [source, target] = placed ? [to, from] : [from, to];
     if (!(await this.swapEntry(target))) return;
     const handed = await this.handedTree(source, target, root);
     const rows = await this.meta.get(handed.map(({ path }) => path));
-    if (!rows.some(hasRights)) this.holdRights(handed, rows);
+    const stored = rows[handed.findIndex(({ path }) => path === target)];
+    if (leavesOpen(target, handed, stored) && !rows.every(hasRights)) this.holdRights(handed, rows);
   }
 
   private async returnRights(from: string, to: string, root: RenameRoot, replaced: Rights) {
@@ -4578,13 +4590,13 @@ export class OpfsFs implements KernelFs {
     const handed = await this.handedTree(from, to, root);
     if (handed.length === 0) return;
     const rows = await this.meta.get(handed.map(({ path }) => path));
+    const alone = [...topAlone(to, handed), ...olderTopAlone(to, handed)];
     await this.batched(
       handed.map((each, i) => {
         const { path } = each;
         if (path !== to)
           return takeBack(each, rows[i]?.ino === undefined ? undefined : { path, vacated: true });
-        const [alone = each] = topAlone(to, handed);
-        const given = sameRights(rows[i], alone.rights) ? alone : each;
+        const given = alone.find(({ rights }) => sameRights(rows[i], rights)) ?? each;
         return takeBack(given, { path, ...replaced });
       })
     );

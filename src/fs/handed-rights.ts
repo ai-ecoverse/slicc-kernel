@@ -117,20 +117,44 @@ function covered(top: Handed | undefined, handed: readonly Handed[]): boolean {
   );
 }
 
-export function topAlone(to: string, handed: readonly Handed[]): Handed[] {
-  const top = handed.find(({ path }) => path === to);
-  if (covered(top, handed)) return top ? [top] : [];
-  const { rights = {} } = top ?? {};
-  return [{ path: to, rights: { ...rights, mode: (rights.mode ?? OPEN) & OWNER_ONLY } }];
+const topOf = (to: string, handed: readonly Handed[]) => handed.find(({ path }) => path === to);
+
+const ownerOnly = ({ mode = OPEN, ...rights }: Rights = {}): Rights => ({
+  ...rights,
+  mode: mode & OWNER_ONLY,
+});
+
+function severalOwners(top: Handed | undefined, handed: readonly Handed[]): boolean {
+  const owners = handed.flatMap(({ rights: { uid, heir } }) => [uid ?? [], heir?.[0] ?? []].flat());
+  return new Set(owners).size > (top?.rights.uid === undefined ? 0 : 1);
 }
 
-export function leftRights(to: string, handed: readonly Handed[]): Rights {
-  const top = handed.find(({ path }) => path === to);
-  const owners = handed.flatMap(({ rights: { uid, heir } }) => [uid ?? [], heir?.[0] ?? []].flat());
-  if (covered(top, handed) || new Set(owners).size < 2)
-    return topAlone(to, handed)[0]?.rights ?? {};
-  return { ...ROOT_OWNER, mode: OWNER_ONLY };
+export function topAlone(to: string, handed: readonly Handed[]): Handed[] {
+  const top = topOf(to, handed);
+  if (covered(top, handed)) return top ? [top] : [];
+  const shut = severalOwners(top, handed);
+  const rights = shut ? { ...ROOT_OWNER, mode: OWNER_ONLY } : ownerOnly(top?.rights);
+  return [{ path: to, rights }];
 }
+
+export function olderTopAlone(to: string, handed: readonly Handed[]): Handed[] {
+  const top = topOf(to, handed);
+  if (covered(top, handed) || !severalOwners(top, handed)) return [];
+  return [{ path: to, rights: ownerOnly(top?.rights) }];
+}
+
+export function leavesOpen(
+  to: string,
+  handed: readonly Handed[],
+  stored: MetaEntry | undefined
+): boolean {
+  const is = ({ rights }: Pick<Handed, 'rights'>) => sameRights(stored, rights);
+  if (topAlone(to, handed).some(is)) return false;
+  return [{ rights: {} }, topOf(to, handed) ?? [], olderTopAlone(to, handed)].flat().some(is);
+}
+
+export const leftRights = (to: string, handed: readonly Handed[]): Rights =>
+  topAlone(to, handed)[0]?.rights ?? {};
 
 export function handOver(
   { path, rights }: Handed,
