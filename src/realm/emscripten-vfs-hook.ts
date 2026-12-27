@@ -88,7 +88,7 @@ function topLevelDirs(
   const dirs: string[] = [];
   for (const dir of candidates) {
     try {
-      if (bridge.stat(dir).isDirectory) dirs.push(dir);
+      if (bridge.lstat(dir).isDirectory) dirs.push(dir);
     } catch {}
   }
   return dirs;

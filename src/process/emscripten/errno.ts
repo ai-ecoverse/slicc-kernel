@@ -1,6 +1,7 @@
 import { wasiErrno } from '../wasi-errno.ts';
 
 export const EM = {
+  AFNOSUPPORT: 5,
   AGAIN: 6,
   BADF: 8,
   BUSY: 10,
@@ -28,6 +29,7 @@ export const EM = {
   OVERFLOW: 61,
   PERM: 63,
   PIPE: 64,
+  PROTONOSUPPORT: 66,
   RANGE: 68,
   SPIPE: 70,
   XDEV: 75,

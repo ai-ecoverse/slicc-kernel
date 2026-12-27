@@ -7,10 +7,10 @@ import { joinName } from '../../fs/walk.ts';
 import type { Cred } from '../../kernel/cred.ts';
 import { PIPEFS_DEV } from '../../kernel/fd-table.ts';
 import { hostnameOf, hostsFile, initHostname } from '../../kernel/net/loopback-names.ts';
-import { PROC_FD_DIR_MODE } from '../../kernel/proc-info.ts';
+import { type MountLine, PROC_FD_DIR_MODE } from '../../kernel/proc-info.ts';
 import type { FdInfo } from '../../kernel/process.ts';
 import { EMSCRIPTEN_FIXED_DIRS } from '../../realm/emscripten-mounts.ts';
-import type { SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
+import type { SyncFsBridgeStat, SyncFsUsage } from '../../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../../version.ts';
 import { descriptorPath } from '../fd-path.ts';
 import {
@@ -32,10 +32,11 @@ import {
   type WasiEntry,
   dirOf as within,
 } from '../wasi/wasi-files.ts';
+import type { WasiMemory } from '../wasi/wasi-memory.ts';
 import { wasiErrno } from '../wasi-errno.ts';
 import type { EmContext } from './context.ts';
 import { AT_FDCWD } from './cwd.ts';
-import { EM, EmError, negated } from './errno.ts';
+import { EM, EmError, errnoOf, negated } from './errno.ts';
 import { pair64, signed64 } from './i64.ts';
 import {
   DIRENT_SIZE,
@@ -93,7 +94,6 @@ interface Listing {
 
 export interface FilesState {
   listings: WeakMap<object, { listing: Listing; pos: number }>;
-  mounts?: Set<string>;
 }
 
 export function fdAlias(ctx: EmContext, path: string): number | undefined {
@@ -338,6 +338,40 @@ function kernelFdStat(ctx: EmContext, fd: number, kind: string, pathOnly = false
     mode: type | 0o600,
     mtimeMs: now,
   });
+}
+
+function writeUsage(mem: WasiMemory, buf: number, usage: SyncFsUsage | null): void {
+  const free = usage ? Math.max(0, Math.floor((usage.quota - usage.usage) / 4096)) : 500000;
+  writeStatfs(mem, buf, {
+    bsize: 4096,
+    blocks: usage ? Math.ceil(usage.quota / 4096) : 1000000,
+    bfree: free,
+    bavail: free,
+    files: 1000000,
+    ffree: 500000,
+    fsid: 42,
+    flags: 2,
+    namelen: 255,
+  });
+}
+
+function openPathOf(ctx: EmContext, fd: number): string {
+  const e = ctx.host.fds.get(fd);
+  if (e.type !== 'kernel' || ctx.host.fds.kind(fd, e) !== 'file') return fdTarget(ctx, fd);
+  return (ctx.call({ op: 'fd-vfs-stat', fd }) as { path: string }).path;
+}
+
+function fdUsage(ctx: EmContext, fd: number): SyncFsUsage | null {
+  const path = openPathOf(ctx, fd);
+  if (!path.startsWith('/')) return null;
+  try {
+    return ctx.statfs(path);
+  } catch (e) {
+    if (errnoOf(e) === undefined) throw e;
+    const targets = (ctx.call({ op: 'mount-list' }) as MountLine[]).map(({ target }) => target);
+    const above = targets.filter((target) => path.startsWith(`${target}/`));
+    return ctx.statfs(above.reduce((far, at) => (at.length > far.length ? at : far), '/'));
+  }
 }
 
 export function fdStat(ctx: EmContext, fd: number, seen = new Set<number>()): EmStat {
@@ -1011,25 +1045,14 @@ function mountOf(dir: string): string {
 
 const OWN_MOUNTS: ReadonlySet<string> = new Set(['dev', 'proc', 'sys']);
 
-function mountPoints(ctx: EmContext, state: FilesState): Set<string> {
-  if (state.mounts) return state.mounts;
-  const fs = ctx.host.o.fs;
-  const out = new Set<string>(['/dev', '/proc', '/sys']);
-  let names: string[] = [];
+function fixedPoint(fs: Pick<EmContext['host']['o']['fs'], 'lstat'>, path: string): boolean {
+  if (OWN_MOUNTS.has(path.slice(1))) return true;
+  if (!EMSCRIPTEN_FIXED_DIRS.includes(path)) return false;
   try {
-    names = fs.readdir('/');
-  } catch {}
-  for (const name of [...names, 'usr', 'bin']) {
-    if (!name || name.includes('/') || OWN_MOUNTS.has(name)) continue;
-    try {
-      if (fs.stat(`/${name}`).isDirectory) out.add(`/${name}`);
-    } catch {}
+    return fs.lstat(path).isDirectory;
+  } catch {
+    return false;
   }
-  try {
-    if (fs.stat('/dev/shm').isDirectory) out.add('/dev/shm');
-  } catch {}
-  state.mounts = out;
-  return out;
 }
 
 const FIXED_LEAVES = new Set([
@@ -1047,7 +1070,7 @@ function physicalEntry(
     : joinName(physicalPath(fs, parent), path.slice(path.lastIndexOf('/') + 1));
 }
 
-function removeDir(ctx: EmContext, state: FilesState, path: string): void {
+function removeDir(ctx: EmContext, path: string): void {
   const fs = ctx.host.o.fs;
   const name = path.slice(path.lastIndexOf('/') + 1);
   const entry = FIXED_LEAVES.has(name) ? physicalEntry(fs, path) : path;
@@ -1057,22 +1080,14 @@ function removeDir(ctx: EmContext, state: FilesState, path: string): void {
     throw new EmError(EM.BUSY);
   }
   fs.rmdir(entry);
-  state.mounts?.delete(entry);
 }
 
-function renamePath(
-  ctx: EmContext,
-  state: FilesState,
-  from: string,
-  to: string,
-  directory: boolean
-): void {
+function renamePath(ctx: EmContext, from: string, to: string, directory: boolean): void {
   const fs = ctx.host.o.fs;
   const { fds } = ctx.host;
-  const points = mountPoints(ctx, state);
   const source = physicalEntry(fs, from);
   const target = physicalEntry(fs, to);
-  if (points.has(source) || points.has(target)) {
+  if (fixedPoint(fs, source) || fixedPoint(fs, target)) {
     fs.lstat(source);
     throw new EmError(EM.BUSY);
   }
@@ -1327,21 +1342,11 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
     __syscall_statfs64: negated((p: number, _size: number, buf: number) => {
       const path = at(AT_FDCWD, p);
       bridgeStat(ctx, path, true);
-      const usage = ctx.statfs(path);
-      const blocks = usage ? Math.ceil(usage.quota / 4096) : 1000000;
-      const free = usage ? Math.max(0, Math.floor((usage.quota - usage.usage) / 4096)) : 500000;
-      writeStatfs(mem, buf, {
-        bsize: 4096,
-        blocks,
-        bfree: free,
-        bavail: free,
-        files: 1000000,
-        ffree: 500000,
-        fsid: 42,
-        flags: 2,
-        namelen: 255,
-      });
+      writeUsage(mem, buf, ctx.statfs(path));
     }),
+    __syscall_fstatfs64: negated((fd: number, _size: number, buf: number) =>
+      writeUsage(mem, buf, fdUsage(ctx, fd))
+    ),
     __syscall_truncate64: negated((p: number, low: number | bigint, high?: number) => {
       const length = signed64(low, high);
       if (length < 0n) return -EM.INVAL;
@@ -1599,14 +1604,14 @@ function moreFileImports(
           lookup(ctx, od, `${within(from)}.`);
           lookup(ctx, nd, `${within(to)}.`);
         }
-        return void renamePath(ctx, state, source, target, directory);
+        return void renamePath(ctx, source, target, directory);
       }
       parentsOf(ctx, od, from);
       parentsOf(ctx, nd, to);
       throw new EmError(EM.BUSY);
     }),
     __syscall_rmdir: negated((p: number) =>
-      removeDir(ctx, state, named(ctx, AT_FDCWD, str(p), EM.INVAL, EM.NOTEMPTY))
+      removeDir(ctx, named(ctx, AT_FDCWD, str(p), EM.INVAL, EM.NOTEMPTY))
     ),
     __syscall_symlinkat: negated((target: number, dirfd: number, p: number) => {
       const [to, raw] = [str(target), str(p)];
@@ -1637,7 +1642,7 @@ function moreFileImports(
         throw new EmError(st.isDirectory ? EM.ISDIR : EM.NOTDIR);
       }
       if (flags === 0) return void unlinkPath(ctx, named(ctx, dirfd, raw, EM.ISDIR));
-      removeDir(ctx, state, named(ctx, dirfd, raw, EM.INVAL, EM.NOTEMPTY));
+      removeDir(ctx, named(ctx, dirfd, raw, EM.INVAL, EM.NOTEMPTY));
     }),
     __syscall_utimensat: negated((dirfd: number, p: number, ptr: number, flags: number) => {
       const raw = p ? str(p) : '';
