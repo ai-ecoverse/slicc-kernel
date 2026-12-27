@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { before, test } from 'node:test';
 import { crc32 } from 'node:zlib';
-import { encodeName } from '../../src/fs/name-bytes.ts';
 import { install as installed } from './packages.mjs';
 import {
   boot,
@@ -312,7 +311,13 @@ function stored(files) {
   return Buffer.concat([...parts, directory, end]);
 }
 
-const raw = (text) => Buffer.from(encodeName(text)).toString('hex');
+const raw = (text) => {
+  const parts = [...text].map((ch) => {
+    const n = ch.codePointAt(0);
+    return n >= 0x10f780 && n <= 0x10f7ff ? Buffer.of(n - 0x10f700) : Buffer.from(ch);
+  });
+  return Buffer.concat(parts).toString('hex');
+};
 
 async function unpacked(kernel, names) {
   const listed = await tree(await kernel.root.getDirectoryHandle('tmp'));

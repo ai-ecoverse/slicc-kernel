@@ -443,6 +443,35 @@ for n in $'caf\\xe9' $'\\xc0\\xae'; do printf x > "$n"; ln -s "$n" bad; mkdir "$
     ]
   );
   assert.deepEqual([...links], [['/link', real]]);
-  for (const path of asked)
-    assert.ok(!/^\/(caf|bad\/|[^\x00-\x7f]+$)/.test(path) || path === '/größe', path);
+  for (const path of asked) assert.ok(path.isWellFormed() && !path.includes('caf'), path);
+
+  files.clear();
+  links.clear();
+  asked.clear();
+  const list = names(80, 19);
+  const strict = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  const valid = list.flatMap((name) => {
+    try {
+      return [strict.decode(name)];
+    } catch {
+      return [];
+    }
+  });
+  assert.ok(valid.length > 9 && valid.length < 71);
+  await kernel.writeFile(
+    '/tmp/run.sh',
+    `for n in ${list.map(quoted).join(' ')}; do printf x > "./$n" && printf '%s\\0' "$n"; done 2> /dev/null`
+  );
+  const kept = await kernel.run(
+    ['bash', '-c', '. /tmp/run.sh > /tmp/kept; ls -A --zero > /tmp/listed'],
+    {
+      cwd: '/mnt/out',
+    }
+  );
+  assert.equal(kept.stderr, '');
+  const shown = valid.map((name) => Buffer.from(name));
+  assert.deepEqual([...files.keys()].sort(), valid.map((name) => `/${name}`).sort());
+  assert.deepEqual(sorted(split(await kernel.readFile('/tmp/kept'))), sorted(shown));
+  assert.deepEqual(sorted(split(await kernel.readFile('/tmp/listed'))), sorted(shown));
+  for (const path of asked) assert.ok(path === '/' || valid.includes(path.slice(1)), path);
 });
