@@ -6,7 +6,15 @@ const names = (path) => path.split('/').filter(Boolean);
 
 export function memoryHost(
   serveHostfsPort,
-  { checked = true, creates = false, fields, folders = {}, keepsModes = false, ranges = false } = {}
+  {
+    checked = true,
+    creates = false,
+    fields,
+    folders = {},
+    keepsModes = false,
+    inodes = true,
+    ranges = false,
+  } = {}
 ) {
   let made = 0;
   const { takes = false, refuses = false, reports = false, umask = 0, chmods } = folders;
@@ -52,7 +60,7 @@ export function memoryHost(
           size: node.text.length,
           mtime: 0,
           mode: 0o100000 | node.mode,
-          ino: node.ino,
+          ...(inodes ? { ino: node.ino } : {}),
           etag: `${node.ino}-${node.text.length}`,
         };
   const ops = {
@@ -175,14 +183,16 @@ export function memoryHost(
         maxIo: 1024 * 1024,
         async call(op, body = {}) {
           calls.push({ connection: number, op, ...body });
-          await hook({ op, ...body });
+          await hook({ op, connection: number, ...body });
           if (!ops[op]) throw fail('ENOSYS', op);
           const change = (op === 'mkdir' || op === 'open') && armed.get(body.path);
           if (change) {
             armed.delete(body.path);
             change();
           }
-          return ops[op](body);
+          const answer = ops[op](body);
+          await hook({ op: `${op} done`, ...body });
+          return answer;
         },
         read: async (fh, offset, size) => {
           const node = handles.get(fh);

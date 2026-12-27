@@ -96,6 +96,7 @@ const BITS_A_WRITE_KEEPS = 0o1777;
 const FIXED_MODES = new Set<unknown>(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
 const REFUSED_WRITE = new Set<unknown>(['EACCES', 'EPERM']);
 const OPEN_ROUNDS = 3;
+const LEND_ROUNDS = 3;
 
 type Asked = { mode?: number };
 
@@ -166,6 +167,26 @@ class Lending {
     path: string,
     write: () => Promise<T>
   ) {
+    for (let round = 1; ; round++) {
+      let refusal: unknown;
+      const attempt = () =>
+        write().catch((err: unknown) => {
+          if (REFUSED_WRITE.has(codeOf(err))) refusal = err;
+          throw err;
+        });
+      try {
+        return await this.lendOnce(client, path, attempt);
+      } catch (err) {
+        if (err !== refusal || round >= LEND_ROUNDS) throw err;
+      }
+    }
+  }
+
+  private async lendOnce<T extends { attr?: DriverAttr }>(
+    client: HostfsTransport,
+    path: string,
+    write: () => Promise<T>
+  ) {
     if (this.restores.get(path)?.client === client)
       try {
         return { done: await write(), restore: undefined };
@@ -182,8 +203,8 @@ class Lending {
       if (done.attr?.mode !== undefined) restore.lent = lentMode(done.attr);
       return { done, restore };
     } catch (err) {
-      this.restores.delete(path);
       await putBack(client, restore).catch(() => {});
+      this.restores.delete(path);
       throw err;
     }
   }
@@ -193,8 +214,7 @@ class Lending {
     return this.inTurn([path], async () => {
       if (this.restores.get(restore.path) !== restore) return undefined;
       if (restore.path !== path) return () => this.settle(client, restore);
-      this.restores.delete(path);
-      await putBack(client, restore);
+      await putBack(client, restore).finally(() => this.restores.delete(path));
       return undefined;
     }).then((again) => again?.());
   }
@@ -221,8 +241,11 @@ class Lending {
   }
 
   shown(client: HostfsTransport, path: string, attr: DriverAttr): DriverAttr {
-    const restore = this.restores.get(path);
-    if (restore?.client !== client || restore.ino !== attr.ino) return attr;
+    const restore = [...this.restores.values()].find(
+      ({ ino, ...lent }) =>
+        lent.client === client && ino === attr.ino && (ino || lent.path === path)
+    );
+    if (!restore) return attr;
     if (restore.lent !== undefined && restore.lent !== lentMode(attr)) return attr;
     return { ...attr, mode: restore.mode };
   }

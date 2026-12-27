@@ -240,6 +240,10 @@ const WRITE = { op: 'open', path: FILE, write: true, create: false, truncate: tr
 async function driver(t, options) {
   const host = memoryHost(serveHostfsPort, { keepsModes: true, ...options });
   t.after(() => host.close());
+  return driverOn(t, host);
+}
+
+async function driverOn(t, host) {
   const opened = await openHostfs(
     { type: 'hostfs', source: 'h', target: '/mnt/h' },
     grantConnect(async () => host.grant())
@@ -283,7 +287,7 @@ for (const [what, options, change] of [
         await change(d);
         await chmod;
         d.host.during(() => {});
-        steps = Math.max(steps, step - 1);
+        steps = Math.max(steps, step - 2);
         assert.deepEqual([at, d.host.mode('file')], [at, mode.toString(8)]);
       }
     assert.ok(steps >= 5, `${steps} steps`);
@@ -374,7 +378,7 @@ test('wherever a rename comes while a read-only file in a linked folder is writt
       await Promise.all([write('/a/file').catch(missed), write('/b/file').catch(missed)]);
       await moved;
       host.during(() => {});
-      steps = Math.max(steps, step - 1);
+      steps = Math.max(steps, step - 2);
       const left = Object.keys(want).map((path) => [path, host.mode(path)]);
       assert.deepEqual([from, to, at, Object.fromEntries(left)], [from, to, at, want]);
       assert.equal(host.held(), 0);
@@ -402,4 +406,107 @@ test('a rename in a linked folder asks the computer nothing more', async (t) => 
   seed(0o444);
   await ask({ op: 'rename', from: FILE, to: '/moved' });
   assert.deepEqual(ops(), ['rename']);
+});
+
+for (const step of ['stat', 'setattr'])
+  test(`a write is not refused because another tab puts the mode of the read-only file back, after its own ${step}`, async (t) => {
+    const host = memoryHost(serveHostfsPort, { keepsModes: true });
+    t.after(() => host.close());
+    const tab = await driverOn(t, host);
+    const other = await driverOn(t, host);
+    host.write('file', 'old');
+    host.chmod('file', 0o444);
+    const [asked, lent, opening, over] = Array.from({ length: 4 }, () => Promise.withResolvers());
+    let opens = 0;
+    host.during(async ({ op, connection }) => {
+      if (connection !== 1) return;
+      if (op === step) {
+        asked.resolve();
+        await lent.promise;
+      }
+      if (op === 'open' && ++opens === 2) {
+        opening.resolve();
+        await over.promise;
+      }
+    });
+    const written = other.write();
+    await asked.promise;
+    const fh = await tab.ask({ ...WRITE, exclusive: false });
+    lent.resolve();
+    await opening.promise;
+    await tab.ask({ op: 'release', fh });
+    over.resolve();
+    await written;
+    assert.deepEqual([host.text('file'), host.mode('file'), host.held()], ['new', '444', 0]);
+  });
+
+test('a write the computer keeps refusing ends with its own error, and leaves the mode', async (t) => {
+  const { host, write, seed, ops } = await driver(t);
+  for (const [mode, rounds] of [
+    [0o444, ['stat', 'setattr', 'open', 'setattr']],
+    [0o644, ['stat', 'open']],
+  ]) {
+    seed(mode);
+    host.during(({ op }) => {
+      if (op === 'open') throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+    });
+    await assert.rejects(write(), /EPERM/);
+    assert.deepEqual(ops(), ['open', ...rounds, ...rounds, ...rounds]);
+    assert.equal(host.mode('file'), mode.toString(8));
+  }
+  seed(0o444);
+  host.during(({ op }) => {
+    if (op === 'setattr') throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+  });
+  await assert.rejects(write(), /EPERM/);
+  assert.deepEqual(ops(), ['open', 'stat', 'setattr', 'setattr']);
+});
+
+test('stat never shows the lent permission, at any step of a write or a rename, so chmod g+w does not keep it', async (t) => {
+  const { host, ask, seed } = await driver(t);
+  let at = 0;
+  for (let reached = true; reached; at++) {
+    host.during(() => {});
+    if (host.list('').includes('moved')) host.remove('moved');
+    seed(0o444);
+    let step = 0;
+    let changed;
+    let looking = false;
+    reached = false;
+    host.during(async () => {
+      if (looking || step++ !== at) return;
+      looking = true;
+      reached = true;
+      const [name] = host.list('');
+      const { mode } = await ask({ op: 'getattr', path: `/${name}` });
+      const [listed] = await ask({ op: 'readdir', path: '/' });
+      assert.deepEqual([at, mode, listed.attr.mode], [at, 0o100444, 0o100444]);
+      changed = ask({ op: 'setattr', path: `/${name}`, mode: (mode | 0o020) & 0o777 }).then(
+        () => '464',
+        () => '444'
+      );
+      looking = false;
+    });
+    const fh = await ask({ ...WRITE, exclusive: false });
+    await ask({ op: 'rename', from: FILE, to: '/moved' });
+    await ask({ op: 'release', fh });
+    const want = await changed;
+    host.during(() => {});
+    if (want) assert.deepEqual([at, host.mode('moved')], [at, want]);
+  }
+  assert.ok(at >= 15, `${at} steps`);
+});
+
+test('a computer without inode numbers also gets the mode back, and stat shows it meanwhile', async (t) => {
+  const { host, ask, seed } = await driver(t, { inodes: false });
+  seed(0o444);
+  host.write('other', 'other');
+  host.chmod('other', 0o644);
+  const fh = await ask({ ...WRITE, exclusive: false });
+  const modes = await Promise.all(
+    [FILE, '/other'].map(async (path) => (await ask({ op: 'getattr', path })).mode & 0o777)
+  );
+  assert.deepEqual([modes, host.mode('file')], [[0o444, 0o644], '644']);
+  await ask({ op: 'release', fh });
+  assert.deepEqual([host.mode('file'), host.mode('other')], ['444', '644']);
 });
