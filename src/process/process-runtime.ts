@@ -48,6 +48,7 @@ import {
   SyscallError,
   type TtyOwner,
 } from './kernel-streams.ts';
+import { nameError } from './name-bytes.ts';
 import { ProcRootWalk } from './proc-root-walk.ts';
 import { createProcessKernel, inheritedSignals, type ProcessKernel } from './process-children.ts';
 import {
@@ -70,6 +71,7 @@ import {
   O_PATH,
   pathOpensLinks,
   positionalIo,
+  refuseInvalidNames,
   type Stack,
   syncFsync,
   trackCloseOnExec,
@@ -538,7 +540,8 @@ const GLUE_TRAILER = [
   '  const get = SYSCALLS.getStr.bind(SYSCALLS);',
   '  FS.sliccPathArg = name => { const arg = Object.freeze(Object.create(null)); names.set(arg, name); return arg; };',
   '  FS.sliccOperandLengths = true;',
-  '  SYSCALLS.getStr = (ptr, ...args) => { const path = names.has(ptr) ? names.get(ptr) : get(ptr, ...args); FS.sliccOperandSize?.(path); return path; };',
+  '  const read = (ptr, args) => { const refused = Module.sliccNameError(ptr); if (refused) throw new FS.ErrnoError(refused); return get(ptr, ...args); };',
+  '  SYSCALLS.getStr = (ptr, ...args) => { const path = names.has(ptr) ? names.get(ptr) : read(ptr, args); FS.sliccOperandSize?.(path); return path; };',
   '}',
   "if (typeof FS !== 'undefined' && typeof SYSCALLS !== 'undefined' && typeof SYSCALLS.calculateAt === 'function') {",
   "  if (typeof SYSCALLS.writeStat === 'function') FS.sliccWriteStat = (buf, stat) => SYSCALLS.writeStat(buf, stat);",
@@ -599,6 +602,11 @@ const GLUE_TRAILER = [
   "  fdRead: typeof _fd_read === 'function' ? _fd_read : undefined,",
   "  sleepMs: typeof slicc_sleep_ms === 'function' ? slicc_sleep_ms : undefined,",
   "  flock: typeof __syscall_flock === 'function' ? __syscall_flock : undefined,",
+  "  spawnCapture: typeof slicc_spawn_capture_js === 'function' ? slicc_spawn_capture_js : undefined,",
+  "  execve: typeof slicc_execve_js === 'function' ? slicc_execve_js : undefined,",
+  "  bind: typeof slicc_bind_js === 'function' ? slicc_bind_js : undefined,",
+  "  mount: typeof slicc_mount_js === 'function' ? slicc_mount_js : undefined,",
+  "  umount2: typeof slicc_umount2_js === 'function' ? slicc_umount2_js : undefined,",
   '};',
   'Module.sliccFdImports ??= {',
   "  fd_sync: typeof _fd_sync === 'function' ? _fd_sync : undefined,",
@@ -807,6 +815,7 @@ function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: Wrap
     () => kernelFlock({ fs: fsOf, flock: (fd, kind, wait) => sys.flock?.(fd, kind, wait) }),
     true
   );
+  refuseInvalidNames(imports, memory, kernelGlue);
   const glue = ownValue<FdImports>(module, 'sliccFdImports');
   syncFsync(imports, fsOf, glue);
   positionalIo(imports, { glue, fs: fsOf, sys, memory });
@@ -992,6 +1001,7 @@ export async function runWasmProcess(
     sliccPid: id.pid,
     sliccPpid: id.ppid,
     sliccEnv: init.env,
+    sliccNameError: (ptr: number) => nameError(memory, ptr),
     sliccKernel: { sigInherited: () => seedInherited(transport, seeded) },
     print: say(1),
     printErr: say(2),

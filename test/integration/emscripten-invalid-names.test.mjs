@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { before, test } from 'node:test';
 import { crc32 } from 'node:zlib';
-import { boot, emit, i32, ROUTES, runGuest, Strings, wasmZip } from './zip-glue-guest.mjs';
+import { install as installed } from './packages.mjs';
+import {
+  boot,
+  emit,
+  i32,
+  ROUTES,
+  runGuest,
+  Strings,
+  wasmMount,
+  wasmZip,
+} from './zip-glue-guest.mjs';
 
 const EILSEQ = 25;
 const AT_FDCWD = -100;
@@ -20,6 +31,17 @@ const INVALID = [
   ['a Latin-1 letter in a directory', latin1('d\xe9/file')],
   ['a character cut short', hex('61e697')],
   ['an overlong slash', hex('61c0af62')],
+  ['an overlong slash in three bytes', hex('61e080af62')],
+  ['an overlong slash in four bytes', hex('61f08080af62')],
+  ['overlong punctuation', hex('c0aec0ae2f62')],
+  ['overlong punctuation in three bytes', hex('e080aee080ae2f62')],
+  ['overlong punctuation in four bytes', hex('f08080aef08080ae2f62')],
+  ['overlong punctuation in a long name', hex(`c0aec0ae2f${'62'.repeat(20)}`)],
+  ['a lone last byte', hex('6180')],
+  ['two bytes of an emoji', hex('61f09f')],
+  ['three bytes of an emoji in a long name', hex(`${'61'.repeat(20)}f09f98`)],
+  ['16 bytes, the last one cut short', hex(`${'61'.repeat(15)}c3`)],
+  ['17 bytes, the last one cut short', hex(`${'61'.repeat(16)}c3`)],
   ['half of a surrogate pair', hex('61eda080')],
   ['a character past the last one', hex('f4908080')],
 ];
@@ -55,6 +77,13 @@ const SLICC = {
   slicc_bind_js: [P, P, P, P, P, P],
 };
 
+const MOUNTS = {
+  slicc_mount_js: [P, P, P, P, P],
+  slicc_umount2_js: [P, P],
+};
+
+const signature = (name) => CALLS[name] ?? SLICC[name] ?? MOUNTS[name];
+
 const GLUE = {
   zip: [
     'chmod',
@@ -70,19 +99,49 @@ const GLUE = {
     'utimensat',
   ],
   unzip: ['mkdirat', 'symlinkat', 'fchownat'],
+  coreutils: Object.keys(CALLS).filter((name) => !['linkat', 'truncate64'].includes(name)),
+  bash: [
+    'chdir',
+    'chmod',
+    'stat64',
+    'lstat64',
+    'openat',
+    'newfstatat',
+    'readlinkat',
+    'renameat',
+    'unlinkat',
+    'faccessat',
+    'fchownat',
+    ...Object.keys(SLICC),
+  ],
+  pathtrunc: ['truncate64'],
+  mount: ['slicc_mount_js'],
+  umount: ['slicc_umount2_js'],
+};
+
+const packed = (path) => (kernel) => kernel.readFile(`/node_modules/@ai-ecoverse/${path}`);
+const local = (path) => () => readFile(new URL(path, import.meta.url));
+const glueOf = {
+  zip: packed('wasm-zip/bin/zip'),
+  unzip: packed('wasm-zip/bin/unzip'),
+  coreutils: local('../../node_modules/@ai-ecoverse/wasm-coreutils/bin/coreutils'),
+  bash: local('../../node_modules/@ai-ecoverse/wasm-bash/bin/bash'),
+  pathtrunc: local('fixtures/pathtrunc/bin/pathtrunc'),
+  mount: packed('wasm-mount/bin/mount'),
+  umount: packed('wasm-mount/bin/umount'),
 };
 
 const imported = (names) =>
   names
     .map((name) => {
-      const params = CALLS[name] ?? SLICC[name];
+      const params = signature(name);
       const field = CALLS[name] ? `__syscall_${name}` : name;
       return `(import "env" "${field}" (func $${name} (param ${params.join(' ')}) (result i32)))`;
     })
     .join('\n');
 
 const call = (name, ...args) => {
-  const params = CALLS[name] ?? SLICC[name];
+  const params = signature(name);
   const given = args.map((arg, n) =>
     typeof arg === 'string' ? arg : `(${params[n]}.const ${arg})`
   );
@@ -117,6 +176,12 @@ const syscalls = (bad, good, fresh) => [
   ['utimensat', AT_FDCWD, bad, 0, 0],
 ];
 
+const mounts = (bad, good) => [
+  ['slicc_mount_js', bad, good, good, 0, 0],
+  ['slicc_mount_js', good, bad, good, 0, 0],
+  ['slicc_umount2_js', bad, 0],
+];
+
 const slicc = (bad, good, argv) => [
   ['slicc_execve_js', bad, argv, 0],
   ['slicc_spawn_capture_js', bad, argv, 0, 0, 0, 1, 2, 0, 0],
@@ -125,21 +190,26 @@ const slicc = (bad, good, argv) => [
   ['slicc_bind_js', call('slicc_socket_js', 1, 0, 0), 1, 0, 0, bad, 1],
 ];
 
-async function refusals(kernel, glue, own) {
+async function refusals(kernel, glue, offered) {
   const strings = new Strings();
   const good = strings.at('good.txt');
   const fresh = strings.at('fresh');
   const cases = INVALID.flatMap(([what, name]) => {
     const bad = strings.at(name);
-    return [...syscalls(bad, good, fresh), ...(own ? slicc(bad, good, BUFFER + 4096) : [])]
-      .filter(([name]) => own || GLUE[glue].includes(name))
+    const calls = [
+      ...syscalls(bad, good, fresh),
+      ...slicc(bad, good, BUFFER + 4096),
+      ...mounts(bad, good),
+    ];
+    return calls
+      .filter(([name]) => offered.includes(name))
       .map((made) => [`${made[0]} with ${what}`, call(...made)]);
   });
   const out = await runGuest(kernel, {
-    imports: imported(own ? [...Object.keys(CALLS), ...Object.keys(SLICC)] : GLUE[glue]),
+    imports: imported(offered),
     data: strings.data(),
     body: cases.map(([, made]) => emit(made)).join('\n'),
-    glue,
+    glue: await glueOf[glue](kernel),
     cwd: '/tmp/names',
   });
   return cases.map(([name], i) => [name, out[i]]);
@@ -159,13 +229,48 @@ const VALID = [
   '\uFFFD',
   '\uFEFFmark',
   'mark',
+  'é'.repeat(8),
+  `${'é'.repeat(8)}a`,
+  '日本語ひら1',
+  '日本語ひらが',
+  '😀'.repeat(4),
+  `${'😀'.repeat(4)}a`,
 ];
 
 let install;
 
 before(async () => {
-  install = await wasmZip();
+  const packages = await Promise.all([wasmZip(), wasmMount()]);
+  install = async (kernel) => {
+    for (const add of packages) await add(kernel);
+  };
 });
+
+function tarred(files) {
+  const blocks = files.flatMap(([name, text]) => {
+    const header = Buffer.alloc(512);
+    name.copy(header);
+    header.write('0000644\0' + '0000000\0'.repeat(2), 100, 'latin1');
+    header.write(`${text.length.toString(8).padStart(11, '0')}\0`, 124, 'latin1');
+    header.write('00000000000\0        0', 136, 'latin1');
+    header.write('ustar  \0', 257, 'latin1');
+    const sum = header.reduce((n, b) => n + b, 0);
+    header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'latin1');
+    const body = Buffer.alloc(512);
+    body.write(text);
+    return [header, body];
+  });
+  return Buffer.concat([...blocks, Buffer.alloc(1024)]);
+}
+
+async function tree(dir, at = '') {
+  const found = [];
+  for await (const [name, handle] of dir.entries()) {
+    if (handle.kind === 'directory') found.push(...(await tree(handle, `${at}${name}/`)));
+    else found.push(at + name);
+  }
+  return found.sort();
+}
 
 function stored(files) {
   const parts = [];
@@ -198,6 +303,29 @@ function stored(files) {
   return Buffer.concat([...parts, directory, end]);
 }
 
+async function keeps(kernel, glue) {
+  await kernel.writeFile('/tmp/names/target', '');
+  const strings = new Strings();
+  const temporary = strings.at('temporary ü');
+  const body = VALID.flatMap((name) => {
+    const at = strings.at(name);
+    return [
+      ['openat', AT_FDCWD, temporary, O_CREAT_WRONLY, 0],
+      ['renameat', AT_FDCWD, temporary, AT_FDCWD, at],
+      ['stat64', at, BUFFER],
+    ];
+  });
+  const out = await runGuest(kernel, {
+    imports: imported(['openat', 'renameat', 'stat64']),
+    data: strings.data(),
+    body: body.map((made) => emit(`(i32.lt_s ${call(...made)} ${i32(0)})`)).join('\n'),
+    glue: await glueOf[glue](kernel),
+    cwd: '/tmp/names',
+  });
+  assert.deepEqual(out, Array(body.length).fill(0));
+  assert.deepEqual(await listing(kernel), [...VALID, 'target'].sort());
+}
+
 for (const { where, options, skip, timeout } of ROUTES) {
   const own = options.emscripten === 'kernel';
 
@@ -224,36 +352,59 @@ for (const { where, options, skip, timeout } of ROUTES) {
   }, async (t) => {
     const kernel = await boot(t, options, install);
     await kernel.writeFile('/tmp/names/good.txt', 'good');
-    for (const glue of own ? ['zip'] : Object.keys(GLUE)) {
-      const got = await refusals(kernel, glue, own);
+    const all = [...Object.keys(CALLS), ...Object.keys(SLICC)];
+    for (const [glue, offered] of own ? [['zip', all]] : Object.entries(GLUE)) {
+      const got = await refusals(kernel, glue, offered);
       assert.deepEqual(
         got,
-        got.map(([name]) => [name, -EILSEQ])
+        got.map(([name]) => [name, -EILSEQ]),
+        glue
       );
     }
     assert.deepEqual(await listing(kernel), ['good.txt']);
   });
 
+  test(`tar ${where} refuses a name that is not UTF-8 and unpacks the others (#2979)`, {
+    skip,
+    timeout,
+  }, async (t) => {
+    const kernel = await boot(t, options, async (k) => installed(k, 'wasm-tar'));
+    const files = [...INVALID.map(([, name]) => name), ...VALID.map((name) => Buffer.from(name))];
+    await kernel.writeFile('/tmp/a.tar', tarred(files.map((name) => [name, 'text'])));
+    await kernel.writeFile('/tmp/work/names/kept', '');
+    const cwd = '/tmp/work/names';
+    const { status, stderr } = await kernel.run(['tar', 'xf', '/tmp/a.tar'], { cwd });
+    assert.equal(stderr.match(/Illegal byte sequence/g)?.length, INVALID.length, stderr);
+    assert.equal(status, 2);
+    assert.deepEqual(
+      await tree(await kernel.root.getDirectoryHandle('tmp')),
+      ['a.tar', 'work/names/kept', ...VALID.map((name) => `work/names/${name}`)].sort()
+    );
+  });
+
+  test(`programs and folders with a valid name start ${where} (#2979)`, {
+    skip,
+    timeout,
+  }, async (t) => {
+    const kernel = await boot(t, options, async (k) => installed(k, 'wasm-bash', 'wasm-coreutils'));
+    const names = VALID.filter((name) => !name.startsWith('\uFEFF'));
+    const script = names
+      .map(
+        (name) => `mkdir '${name}' && cd '${name}' && printf '#!/bin/bash\\npwd' > '${name}' \\
+        && chmod +x '${name}' && './${name}' && (exec './${name}') && cd ..`
+      )
+      .join('\n');
+    await kernel.writeFile('/tmp/names/kept', '');
+    const got = await kernel.run(['bash', '-c', script], { cwd: '/tmp/names' });
+    const lines = names.flatMap((name) => [`/tmp/names/${name}`, `/tmp/names/${name}`]);
+    assert.deepEqual(
+      { status: got.status, stderr: got.stderr, lines: got.stdout.split('\n').slice(0, -1) },
+      { status: 0, stderr: '', lines }
+    );
+  });
+
   test(`calls ${where} keep every valid name as it is (#2888)`, { skip, timeout }, async (t) => {
-    const kernel = await boot(t, options, install);
-    await kernel.writeFile('/tmp/names/target', '');
-    const strings = new Strings();
-    const temporary = strings.at('temporary ü');
-    const body = VALID.flatMap((name) => {
-      const at = strings.at(name);
-      return [
-        ['openat', AT_FDCWD, temporary, O_CREAT_WRONLY, 0],
-        ['renameat', AT_FDCWD, temporary, AT_FDCWD, at],
-        ['stat64', at, BUFFER],
-      ];
-    });
-    const out = await runGuest(kernel, {
-      imports: imported(['openat', 'renameat', 'stat64']),
-      data: strings.data(),
-      body: body.map((made) => emit(`(i32.lt_s ${call(...made)} ${i32(0)})`)).join('\n'),
-      cwd: '/tmp/names',
-    });
-    assert.deepEqual(out, Array(body.length).fill(0));
-    assert.deepEqual(await listing(kernel), [...VALID, 'target'].sort());
+    for (const glue of own ? ['zip'] : ['zip', 'coreutils', 'bash'])
+      await keeps(await boot(t, options, install), glue);
   });
 }

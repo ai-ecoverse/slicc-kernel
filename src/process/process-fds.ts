@@ -23,6 +23,7 @@ import {
   type ProcessStream,
   type ProcessSys,
 } from './kernel-streams.ts';
+import { invalidName, nameError } from './name-bytes.ts';
 import { type LockDeps, recordLock } from './process-locks.ts';
 import { type PtyKernel, ptyIoctl } from './process-pty.ts';
 import { wasiErrno } from './wasi-errno.ts';
@@ -501,6 +502,11 @@ export interface KernelImports {
   sleepMs?: unknown;
   flock?: unknown;
   getcwd?: unknown;
+  spawnCapture?: unknown;
+  execve?: unknown;
+  bind?: unknown;
+  mount?: unknown;
+  umount2?: unknown;
 }
 
 export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
@@ -538,6 +544,11 @@ export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
   sleepMs: 'slicc_sleep_ms',
   flock: '__syscall_flock',
   getcwd: '__syscall_getcwd',
+  spawnCapture: 'slicc_spawn_capture_js',
+  execve: 'slicc_execve_js',
+  bind: 'slicc_bind_js',
+  mount: 'slicc_mount_js',
+  umount2: 'slicc_umount2_js',
 };
 
 const originals = new WeakMap<Syscall, Syscall>();
@@ -593,6 +604,38 @@ export function wrapImport(
   if (!wrapped && !optional && typeof glue?.[name] === 'function') {
     throw new Error(`slicc-kernel cannot find the glue's ${LITERALS[name]} among its imports`);
   }
+}
+
+const AF_UNIX = 1;
+
+const NAMED: ReadonlyArray<[keyof KernelImports, (args: number[]) => Array<number | undefined>]> = [
+  ['spawnCapture', ([file, , , cwd]) => [file, cwd]],
+  ['execve', ([file]) => [file]],
+  ['bind', ([, family, , , path]) => [family === AF_UNIX ? path : 0]],
+  ['mount', ([source, target]) => [source, target]],
+  ['umount2', ([target]) => [target]],
+];
+
+export function refuseInvalidNames(
+  imports: WebAssembly.Imports,
+  memory: () => WebAssembly.Memory | undefined,
+  glue?: KernelImports
+): void {
+  for (const [name, named] of NAMED)
+    wrapImport(
+      imports,
+      name,
+      glue,
+      (own) =>
+        (...args) => {
+          for (const ptr of named(args)) {
+            const refused = nameError(memory(), ptr ?? 0);
+            if (refused) return -refused;
+          }
+          return own(...args);
+        },
+      true
+    );
 }
 
 export interface UmaskDeps {
@@ -1509,10 +1552,10 @@ function capturePath(
     if (i >= heap.length) return -wasiErrno('EFAULT');
     const b = heap[i++] as number;
     if (b === 0) {
-      const length = bytes.length;
-      bytes.push(0, heap[i] ?? 0, heap[i + 1] ?? 0, 0, 0, 0, 0);
-      const copy = Uint8Array.from(bytes);
-      const name = Fs.sliccPathText?.(copy) ?? new TextDecoder().decode(copy.subarray(0, length));
+      const copy = new Uint8Array(bytes.length + 1);
+      copy.set(bytes);
+      if (invalidName(copy)) return -wasiErrno('EILSEQ');
+      const name = Fs.sliccPathText?.(copy) ?? new TextDecoder().decode(copy.subarray(0, -1));
       return { bytes: copy, name };
     }
     bytes.push(b);
