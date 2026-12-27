@@ -20,6 +20,7 @@ import {
   type TransportFactory,
 } from '../process/wasi/wasi-runtime.ts';
 import { registerSignalWait, type SignalWait } from '../process/wasi/wasi-sigmask.ts';
+import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
 import type { SabPostLike, SyncSabTransport } from '../realm/sync-sab-bridge.ts';
 import { asyncFutexes, FutexHub } from './futexes.ts';
 import { type AsyncWaiter, jspiAvailable, localWaiter, registerWaiter } from './jspi.ts';
@@ -84,17 +85,33 @@ export class KernelGone extends Error {
   }
 }
 
-function guarded(transport: AsyncTransport): SyncSabTransport {
+function guarded(transport: AsyncTransport, main?: AsyncTransport): SyncSabTransport {
+  let taken: (() => boolean) | undefined;
+  const answered = async (answer: Promise<SyncFsResult>): Promise<SyncFsResult> => {
+    if (!main || !taken) return answer;
+    const watch = main.watch(taken);
+    watch.changed.catch(() => undefined);
+    try {
+      const first = taken() ? undefined : await Promise.race([answer, watch.changed]);
+      if (first === undefined) transport.cancel();
+      return await answer;
+    } finally {
+      watch.forget();
+    }
+  };
   const call = async (...args: Parameters<AsyncTransport['call']>) => {
     if (transport.closed) throw new KernelGone();
     try {
-      return await transport.call(...args);
+      return await answered(transport.call(...args));
     } catch (err) {
       if (transport.closed) throw new KernelGone();
       throw err;
     }
   };
-  return { call, publish: () => transport.publish() } as unknown as SyncSabTransport;
+  const wakeOn = (take: () => boolean): void => {
+    taken = take;
+  };
+  return { call, publish: () => transport.publish(), wakeOn } as unknown as SyncSabTransport;
 }
 
 export const KERNEL_WAIT = 'kernel-wait';
@@ -288,12 +305,12 @@ interface Running {
 }
 
 function running(transport: AsyncTransport, threads: ProcessThreads): Running {
-  const kernel = guarded(transport);
+  const main = threads.main === transport ? undefined : threads.main;
+  const kernel = guarded(transport, main);
   const mirrored = kernelWaiter(transport, kernel, true);
   waitsOn(mirrored, transport.buffer);
   waitsOn(mirrored, transport.changes);
   waitsOn(mirrored, transport.cwds);
-  const main = threads.main === transport ? undefined : threads.main;
   registerSignalWait(transport.buffer, signalWaiter(transport, main));
   const port: SabPostLike = {
     postMessage: (message, transfer) => transport.post(threads.outgoing(message), transfer),
@@ -341,7 +358,7 @@ export async function threadStarted(
   try {
     await runWasiThread(threadInit(init, transport, module, local, main), port, {
       transport: () => kernel,
-      futexes: asyncFutexes(threads.hub, transport),
+      futexes: asyncFutexes(threads.hub, transport, main),
       ...(create ? { imports: create } : {}),
     });
   } finally {

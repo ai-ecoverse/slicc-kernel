@@ -61,8 +61,8 @@
      src/process/wasi/wasi-signals.ts WasiSignals.hookedMasks cabb26c0
      src/process/wasi/wasi-signals.ts WasiSignals.locked 0835f88c
      src/process/wasi/wasi-signals.ts WasiSignals.restore 913726da
-     src/process/process-signals.ts SignalGate.constructor 8ebc3495
-     src/process/process-signals.ts SignalGate.release 78aac027
+     src/process/process-signals.ts SignalGate.constructor b0c481ac
+     src/process/process-signals.ts SignalGate.release 1a69de18
      src/kernel/process.ts WasmProcess.dispose ce4e4207
      src/process/process-signals.ts SignalGate.report e8eaf78e
      src/kernel/process.ts WasmProcess.signalSyscall 0cd6a530

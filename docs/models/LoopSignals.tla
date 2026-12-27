@@ -59,26 +59,25 @@
    Bounds: one thread, one signal, two raises, one startup call, one WASI call before the loop,
    one block and unblock, one reset in a forked child, one rewind, a check every two iterations.
    Threads, timers and the kernel's choice of a thread for a process-directed signal are left
-   out: each thread has its own header and gate, and the kernel's choice is unchanged by this
-   change.
+   out: each thread has its own header and gate, and SharedSignals has that choice.
 
    Code (compared with this model; `npm run models -- --stamp LoopSignals` after comparing
    again):
      src/process/wasi/wasi-runtime.ts loopCheck 256e2996
      src/async/jspi.ts breathe 24573fcb
-     src/process/process-signals.ts SignalGate.interrupt b7dc6f65
+     src/process/process-signals.ts SignalGate.interrupt e139f778
      src/process/process-signals.ts SignalGate.report e8eaf78e
-     src/process/process-signals.ts SignalGate.deliver bf303fa3
-     src/process/process-signals.ts SignalGate.constructor 8ebc3495
-     src/process/process-signals.ts SignalGate.release 78aac027
+     src/process/process-signals.ts SignalGate.deliver 985c70d3
+     src/process/process-signals.ts SignalGate.constructor b0c481ac
+     src/process/process-signals.ts SignalGate.release 1a69de18
      src/kernel/process.ts WasmProcess.dispose ce4e4207
      src/process/wasi/wasi-signals.ts WasiSignals.restore 913726da
      src/process/process-runtime.ts runWithFlush e7b58feb
      src/process/emscripten/fork.ts EmFork.child d5551ce0
-     src/process/wasi/wasi-sigmask.ts WasiSigmask.set 3b512761
+     src/process/wasi/wasi-sigmask.ts WasiSigmask.set 0e8915cf
      src/process/wasi/loop-checks.ts Code.open 0e208e26
      src/process/wasi/loop-checks.ts Code.close ccb9d3d6
-     src/kernel/host.ts killThread 18d88cc3
+     src/kernel/host.ts killThread 693f6ddb
      src/process/process-signals.ts SignalGate.reportDispositions 9c03138b
      src/process/wasi/wasi-host.ts WasiHost.sliccImports edde55aa
      src/process/emscripten/proc.ts procImports 5d97a65c

@@ -1,10 +1,11 @@
-import { headerNotified } from '../async/header-hook.ts';
+import { headerNotified, headerWatched } from '../async/header-hook.ts';
 import type { Claims } from '../fs/acting.ts';
 import { ChangeView } from '../fs/changes.ts';
 import { Created, type Dac } from '../fs/dac.ts';
 import type { Confined } from '../fs/folders.ts';
 import { type PathGate, type Replacements, UNLINKED_DIR } from '../fs/unlinked.ts';
 import { type AtRoot, HeldPaths, type MountedFileExtent } from '../mount/mount-fs.ts';
+import { holdsThread } from '../process/wasi/wasi-threads.ts';
 import { dispatchSyncFs, toErrno } from '../realm/sync-fs-dispatch.ts';
 import {
   mintSyncFsToken,
@@ -26,14 +27,17 @@ import {
   SAB_HEADER_BYTES,
   SAB_HEADER_I32,
   SAB_I_ASYNC,
+  SAB_I_AWAITED,
   SAB_I_BLOCKED,
   SAB_I_KILLED,
   SAB_I_MEMORY,
   SAB_I_SIGNALS,
   SAB_I_STOP,
+  SAB_I_TAKES,
   SAB_I_TIMERS,
   storeBlocked,
   storeNofile,
+  takeShared,
 } from '../realm/sync-sab-wire.ts';
 import type { ChildForker, ChildSpawner } from './children.ts';
 import type { ClipboardBroker } from './clipboard.ts';
@@ -351,6 +355,8 @@ class Dying {
 interface ThreadSignals {
   header: Int32Array;
   interrupt: AbortController;
+  live: () => boolean;
+  call: object | undefined;
 }
 
 function killThread(thread: ThreadSignals | undefined, caught: number, sig: number): boolean {
@@ -360,41 +366,89 @@ function killThread(thread: ThreadSignals | undefined, caught: number, sig: numb
   Atomics.or(thread.header, SAB_I_SIGNALS, sigbit(sig));
   Atomics.notify(thread.header, SAB_I_SIGNALS);
   headerNotified(thread.header, SAB_I_SIGNALS, sigbit(sig));
-  if (held) return true;
-  const blocked = thread.interrupt;
-  thread.interrupt = new AbortController();
-  blocked.abort();
+  if (!held) interruptThread(thread);
   return true;
 }
 
-function unblockedThread(threads: Map<number, ThreadSignals>, sig: number): number | undefined {
+function interruptThread(thread: ThreadSignals): void {
+  const blocked = thread.interrupt;
+  thread.interrupt = new AbortController();
+  blocked.abort();
+}
+
+function unblockedThread(
+  threads: Map<number, ThreadSignals>,
+  sig: number,
+  where: (thread: ThreadSignals) => boolean
+): number | undefined {
   for (const [tid, thread] of threads) {
-    if ((Atomics.load(thread.header, SAB_I_BLOCKED) & sigbit(sig)) === 0) return tid;
+    const blocked = Atomics.load(thread.header, SAB_I_BLOCKED) & sigbit(sig);
+    if (blocked === 0 && where(thread)) return tid;
   }
   return undefined;
 }
 
-function unparked(
-  header: Int32Array,
-  threads: Map<number, ThreadSignals>,
-  sig: number
-): number | undefined {
-  const tid = unblockedThread(threads, sig);
-  if (tid === undefined) return undefined;
-  const bit = sigbit(sig);
-  return (Atomics.and(header, SAB_I_SIGNALS, ~bit) & bit) !== 0 ? tid : undefined;
+function takes({ header, call }: ThreadSignals): boolean {
+  return call !== undefined && Atomics.load(header, SAB_I_TAKES) !== 0 && !headerWatched(header);
 }
+
+function certainThread(
+  threads: Map<number, ThreadSignals>,
+  sig: number,
+  caught: boolean
+): number | undefined {
+  if (caught) return unblockedThread(threads, sig, takes);
+  return unblockedThread(threads, sig, (t) => t.call !== undefined || headerWatched(t.header));
+}
+
+function unshare(header: Int32Array, threads: Map<number, ThreadSignals>, sig: number): boolean {
+  if (unblockedThread(threads, sig, (thread) => thread.live()) === undefined) return false;
+  return (Atomics.and(header, SAB_I_SIGNALS, ~sigbit(sig)) & sigbit(sig)) !== 0;
+}
+
+function handShared(header: Int32Array, thread: ThreadSignals): void {
+  if (takes(thread) && takeShared(header, thread.header)) interruptThread(thread);
+}
+
+function threadCalls<A extends unknown[], T>(
+  header: Int32Array,
+  thread: ThreadSignals,
+  dispatch: (...args: A) => Promise<T>
+): (...args: A) => Promise<T> {
+  return (...args) => {
+    const call = {};
+    thread.call = call;
+    handShared(header, thread);
+    return dispatch(...args).finally(() => {
+      if (thread.call === call) thread.call = undefined;
+    });
+  };
+}
+
+type ThreadHooks = Pick<
+  WasmProcessOptions,
+  'threadKill' | 'threadAlive' | 'certainThread' | 'onShared' | 'unshare' | 'onSigwait'
+>;
 
 function threadHooks(
   threads: ThreadTable<ThreadSignals>,
   header: Int32Array,
   caught: () => number
-): Pick<WasmProcessOptions, 'threadKill' | 'threadAlive' | 'unblockedThread' | 'unparked'> {
+): ThreadHooks {
   return {
     threadKill: (tid, sig) => killThread(threads.get(tid), caught(), sig),
     threadAlive: (tid) => threads.alive(tid),
-    unblockedThread: (sig) => unblockedThread(threads, sig),
-    unparked: (sig) => unparked(header, threads, sig),
+    certainThread: (sig, caught) => certainThread(threads, sig, caught),
+    onShared: (sig) => {
+      for (const thread of threads.values()) Atomics.notify(thread.header, SAB_I_SIGNALS);
+      return unblockedThread(threads, sig, () => true) !== undefined;
+    },
+    unshare: (sig) => unshare(header, threads, sig),
+    onSigwait: (sigs) => {
+      Atomics.store(header, SAB_I_AWAITED, sigs);
+      headerNotified(header, SAB_I_AWAITED);
+      for (const thread of threads.values()) handShared(header, thread);
+    },
   };
 }
 
@@ -463,10 +517,12 @@ function workerCalls(
   };
 }
 
-function threadSignalsOf(sab: SharedArrayBuffer, blocked?: BlockedMask): ThreadSignals {
+function threadSignalsOf(sab: SharedArrayBuffer, thread: WasmThread): ThreadSignals {
+  const { tid, ids, blocked } = thread;
   const header = new Int32Array(sab, 0, SAB_HEADER_I32);
   if (blocked) storeBlocked(header, blocked);
-  return { header, interrupt: new AbortController() };
+  const live = () => holdsThread(new Int32Array(ids), tid);
+  return { header, interrupt: new AbortController(), live, call: undefined };
 }
 
 function threadCancel(thread: ThreadSignals): AbortSignal {
@@ -689,16 +745,7 @@ function embedderOptions(opts: SpawnWasmOptions): Partial<WasmProcessOptions> {
 export function processOptions(
   opts: SpawnWasmOptions,
   header: Int32Array,
-  hooks: Pick<
-    WasmProcessOptions,
-    | 'raise'
-    | 'threadKill'
-    | 'threadAlive'
-    | 'unblockedThread'
-    | 'unparked'
-    | 'exitNow'
-    | 'exitSignal'
-  >,
+  hooks: Pick<WasmProcessOptions, 'raise' | keyof ThreadHooks | 'exitNow' | 'exitSignal'>,
   created: Created
 ): WasmProcessOptions {
   return {
@@ -763,8 +810,10 @@ export function processOptions(
     raise: hooks.raise,
     threadKill: hooks.threadKill,
     threadAlive: hooks.threadAlive,
-    unblockedThread: hooks.unblockedThread,
-    unparked: hooks.unparked,
+    certainThread: hooks.certainThread,
+    onShared: hooks.onShared,
+    unshare: hooks.unshare,
+    onSigwait: hooks.onSigwait,
     ...(hooks.exitNow ? { exitNow: hooks.exitNow } : {}),
     ...(hooks.exitSignal ? { exitSignal: hooks.exitSignal } : {}),
     ...(opts.program.abi === 'wasi' || opts.program.abi === 'js'
@@ -982,12 +1031,13 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     const { tid } = thread;
     const tsab = new SharedArrayBuffer(SAB_HEADER_BYTES + SAB_DEFAULT_WINDOW_BYTES);
     const tw = opts.createWorker();
-    const tsignals = threadSignalsOf(tsab, thread.blocked);
+    const tsignals = threadSignalsOf(tsab, thread);
     nofile(tsignals.header);
     threadSignals.set(tid, tsignals);
     const calls = workerCalls(process, token, dying, program.abi, opts.atRoot, tsignals);
+    const followed = threadCalls(header, tsignals, calls.dispatch);
     const tresponder = attachSyncSabResponder(tw, tsab, token, {
-      dispatch: clocks.timed(clocks.thread(tid, tsab), calls.dispatch),
+      dispatch: clocks.timed(clocks.thread(tid, tsab), followed),
     });
     const onThreadMessage = (event: MessageEvent): void => {
       const data = event.data as WorkerSays | undefined;

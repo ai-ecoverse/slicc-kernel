@@ -1,4 +1,5 @@
 import type { Futexes } from '../process/wasi/wasi-futex.ts';
+import { sharedPending } from '../realm/sync-sab-wire.ts';
 import type { AsyncTransport } from './transport.ts';
 
 export const FUTEX_WAIT = 'futex-wait';
@@ -52,8 +53,11 @@ export class FutexHub {
 
 export function asyncFutexes(
   hub: FutexHub,
-  transport: Pick<AsyncTransport, 'call' | 'watch' | 'cancel'>
+  transport: Pick<AsyncTransport, 'call' | 'watch' | 'cancel' | 'header'>,
+  main?: Pick<AsyncTransport, 'watch' | 'header'>
 ): Futexes {
+  const due = (): boolean =>
+    main !== undefined && sharedPending(main.header, transport.header) !== 0;
   const timed = async (ms: number, woken: Promise<void>): Promise<boolean> => {
     const timeoutMs = Math.max(1, Math.ceil(ms));
     const waited = transport.call(
@@ -71,19 +75,23 @@ export function asyncFutexes(
     async wait(view: Int32Array, index: number, expected: number, ms: number) {
       if (Atomics.load(view, index) !== expected) return true;
       if (!(ms > 0)) return false;
+      if (due()) return true;
       const sleep = hub.sleep(index);
+      const shared = main?.watch(due);
+      const woken = shared ? Promise.race([sleep.woken, shared.changed]) : sleep.woken;
       try {
         if (Number.isFinite(ms)) {
-          return (await timed(ms, sleep.woken)) || Atomics.load(view, index) !== expected;
+          return (await timed(ms, woken)) || Atomics.load(view, index) !== expected;
         }
         const watch = transport.watch();
         try {
-          await Promise.race([sleep.woken, watch.changed]);
+          await Promise.race([woken, watch.changed]);
         } finally {
           watch.forget();
         }
         return true;
       } finally {
+        shared?.forget();
         sleep.cancel();
       }
     },

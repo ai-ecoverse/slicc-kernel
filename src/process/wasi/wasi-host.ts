@@ -382,7 +382,7 @@ export class WasiHost {
 
   linkedModules: (() => Record<string, WebAssembly.Module>) | undefined;
 
-  interrupted: (() => boolean) | undefined;
+  interrupted: ((own?: boolean) => boolean) | undefined;
   dispositions: (() => void) | undefined;
 
   quietly: <T>(fn: () => T) => T = UNGATED.quiet;

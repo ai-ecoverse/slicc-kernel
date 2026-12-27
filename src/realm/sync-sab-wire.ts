@@ -17,7 +17,7 @@ export function copyWindow(out: Uint8Array, window: Uint8Array, chunk: number, a
   setBytes.call(out, bytesPart.call(window, 0, chunk), at);
 }
 
-export const SAB_HEADER_I32 = 19;
+export const SAB_HEADER_I32 = 21;
 export const SAB_CLOCK_OFFSET = Math.ceil((SAB_HEADER_I32 * 4) / 8) * 8;
 export const SAB_CLOCK_I64 = 3;
 export const SAB_HEADER_BYTES = SAB_CLOCK_OFFSET + SAB_CLOCK_I64 * 8;
@@ -53,6 +53,10 @@ export const SAB_I_BLOCKED_HI = 17;
 
 export const SAB_I_NOFILE = 18;
 
+export const SAB_I_AWAITED = 19;
+
+export const SAB_I_TAKES = 20;
+
 export function storeNofile(header: Int32Array, soft: number): void {
   sabStore(header, SAB_I_NOFILE, Math.min(soft, 0x7ffffffe) + 1);
 }
@@ -71,6 +75,21 @@ export function loadBlocked(header: Int32Array): BlockedMask {
 export function storeBlocked(header: Int32Array, [low, high]: BlockedMask): void {
   sabStore(header, SAB_I_BLOCKED_HI, high);
   sabStore(header, SAB_I_BLOCKED, low);
+}
+
+export function sharedPending(process: Int32Array, thread: Int32Array): number {
+  const pending = sabLoad(process, SAB_I_SIGNALS);
+  if (pending === 0) return 0;
+  const free = sabLoad(process, SAB_I_BLOCKED) & ~sabLoad(process, SAB_I_AWAITED);
+  return pending & free & ~sabLoad(thread, SAB_I_BLOCKED);
+}
+
+export function takeShared(process: Int32Array, thread: Int32Array): boolean {
+  const offered = sharedPending(process, thread);
+  if (offered === 0) return false;
+  const taken = Atomics.and(process, SAB_I_SIGNALS, ~offered) & offered;
+  if (taken !== 0) Atomics.or(thread, SAB_I_SIGNALS, taken);
+  return taken !== 0;
 }
 
 export const anyBlocked = (mask: BlockedMask | undefined): boolean =>

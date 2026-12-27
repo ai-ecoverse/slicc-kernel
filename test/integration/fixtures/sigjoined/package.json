@@ -1,0 +1,12 @@
+{
+  "name": "sigjoined",
+  "private": true,
+  "slicc": {
+    "abi": "wasi",
+    "commands": {
+      "sigjoined": {
+        "wasm": "bin/sigjoined.wasm"
+      }
+    }
+  }
+}

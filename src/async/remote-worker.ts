@@ -20,6 +20,7 @@ import {
   SAB_CLOCK_I64,
   SAB_CLOCK_OFFSET,
   SAB_I_ASYNC,
+  SAB_I_AWAITED,
   SAB_I_CHUNK,
   SAB_I_KILLED,
   SAB_I_MEMORY,
@@ -139,7 +140,7 @@ class KernelSide {
   private readonly unwatch: () => void;
   private readonly history: Array<{ seq: number; signals: number; timers: number }> = [];
   private raised = { signals: 0, timers: 0 };
-  private sent = { killed: 0, async: 0, stop: 0, clock: 0 };
+  private sent = { killed: 0, async: 0, stop: 0, awaited: 0, clock: 0 };
   private seq = 0;
   private words = 0;
   private requests = 0;
@@ -170,7 +171,7 @@ class KernelSide {
     this.emit = emit;
     this.push = push;
     this.unwatch = watchHeader(init.sab, (index, bits) => this.notified(index, bits));
-    this.sent = this.words4();
+    this.sent = this.kernelWords();
   }
 
   threadWire(init: WasmThreadInitMsg, image: string): AsyncThreadInit {
@@ -234,11 +235,12 @@ class KernelSide {
     };
   }
 
-  private words4(): { killed: number; async: number; stop: number; clock: number } {
+  private kernelWords(): Required<Pick<MirrorUpdate, keyof typeof this.sent>> {
     return {
       killed: Atomics.load(this.header, SAB_I_KILLED),
       async: Atomics.load(this.header, SAB_I_ASYNC),
       stop: Atomics.load(this.header, SAB_I_STOP),
+      awaited: Atomics.load(this.header, SAB_I_AWAITED),
       clock: Number(Atomics.load(this.clock, CLOCK_BLOCKED)),
     };
   }
@@ -268,7 +270,7 @@ class KernelSide {
   private mirror(always: true): MirrorUpdate;
   private mirror(always: boolean): MirrorUpdate | undefined;
   private mirror(always: boolean): MirrorUpdate | undefined {
-    const now = this.words4();
+    const now = this.kernelWords();
     const { signals, timers } = this.raised;
     const changes = this.changes ? diffRuns(this.changes.last, this.changes.view) : undefined;
     const cwds = this.cwds ? diffRuns(this.cwds.last, this.cwds.view) : undefined;
@@ -276,6 +278,7 @@ class KernelSide {
       now.killed === this.sent.killed &&
       now.async === this.sent.async &&
       now.stop === this.sent.stop &&
+      now.awaited === this.sent.awaited &&
       now.clock === this.sent.clock;
     if (!always && same && signals === 0 && timers === 0 && !changes && !cwds) return undefined;
     const seq = ++this.seq;

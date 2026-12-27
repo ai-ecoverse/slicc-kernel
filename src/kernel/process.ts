@@ -697,6 +697,8 @@ const O_NONBLOCK = 0o4000;
 const WRITE_ACCESS = 0o3;
 const WRITE_ONLY = 0o1;
 const PATH_FLAGS = O_PATH | 0o200000 | 0o400000;
+const SHARED_DEFAULT_MS = 100;
+
 const KEYBOARD: ReadonlySet<number> = new Set([SIG.INT, SIG.QUIT, SIG.TSTP]);
 
 const STUCK_ESCAPES: ReadonlySet<number> = new Set([SIG.INT, SIG.TERM, SIG.QUIT, SIG.HUP]);
@@ -920,9 +922,13 @@ export interface WasmProcessOptions {
 
   threadAlive?: (tid: number) => Promise<boolean>;
 
-  unblockedThread?: (sig: number) => number | undefined;
+  certainThread?: (sig: number, caught: boolean) => number | undefined;
 
-  unparked?: (sig: number) => number | undefined;
+  onShared?: (sig: number) => boolean;
+
+  unshare?: (sig: number) => boolean;
+
+  onSigwait?: (sigs: number) => void;
 
   settling?: () => boolean;
 
@@ -1179,17 +1185,26 @@ export class WasmProcess {
   }
 
   private routeBlocked(sig: number, bit: number): boolean {
-    const waiter = this.waiterFor(bit);
-    let tid = waiter ?? this.options.unblockedThread?.(sig);
-    if (tid === undefined || tid === 1) {
+    const caught = (this.caught & bit) !== 0;
+    const awaited = (this.awaited & bit) !== 0;
+    const tid = awaited ? undefined : this.options.certainThread?.(sig, caught);
+    if (tid === undefined) {
       this.options.onPending?.(sig);
-      if (tid === 1) return true;
-      tid = this.options.unparked?.(sig);
-      if (tid === undefined) return true;
+      if (this.options.onShared?.(sig) && !caught && !awaited)
+        setTimeout(() => this.defaultShared(sig, bit), SHARED_DEFAULT_MS);
+      return true;
     }
-    if (waiter === undefined && !(this.caught & bit)) return false;
-    this.options.threadKill?.(tid, sig);
-    return true;
+    if (caught) this.options.threadKill?.(tid, sig);
+    return caught;
+  }
+
+  private defaultShared(sig: number, bit: number): void {
+    const blocked = this.options.blockedBits?.() ?? 0;
+    if (this.exited || (blocked & ~this.awaited & ~this.caught & bit) === 0) return;
+    if (!this.options.unshare?.(sig)) return;
+    const action = defaultAction(sig);
+    if (action === 'stop') this.stop(sig);
+    else if (action === 'terminate') this.options.exitSignal?.(sig);
   }
 
   private async spawn(
@@ -1409,15 +1424,14 @@ export class WasmProcess {
 
   private readonly sigwaiters = new Map<number, number>();
 
+  private awaited = 0;
+
   private setSigwaiter(tid: number, set: number): void {
     if (set === 0) this.sigwaiters.delete(tid);
     else this.sigwaiters.set(tid, set);
-  }
-
-  private waiterFor(bit: number): number | undefined {
-    if (((this.sigwaiters.get(1) ?? 0) & bit) !== 0) return 1;
-    for (const [tid, set] of this.sigwaiters) if (set & bit) return tid;
-    return undefined;
+    this.awaited = 0;
+    for (const sigs of this.sigwaiters.values()) this.awaited |= sigs;
+    this.options.onSigwait?.(this.awaited);
   }
 
   async syscall(

@@ -107,10 +107,12 @@ export const UNDELIVERED: Readonly<Record<string, readonly string[]>> = {
   wasi: ['thread-spawn'],
 };
 
+const WAKES = new Set(['futex_wake', 'futex_wake_all']);
+
 const DELIVERED = [PREVIEW1, WASIX, SLICC, SLICC_FS, SLICC_TTY];
 
 export function wireSignals(host: WasiHost, gate: SignalGate): void {
-  host.interrupted = () => gate.interrupt();
+  host.interrupted = (own) => gate.interrupt(own);
   host.dispositions = () => gate.reportDispositions();
   host.raisedOnEntry = () => gate.raisedOnEntry();
   host.quietly = (fn) => gate.quiet(fn);
@@ -177,7 +179,7 @@ export function delivering(
       host.entered = false;
       if (driver.idle) {
         before?.();
-        host.entered = host.interrupted?.() === true;
+        host.entered = host.interrupted?.(WAKES.has(name)) === true;
         host.enteredSignals = host.entered ? (host.raisedOnEntry?.() ?? -1) : 0;
       }
       return fn(...args);
@@ -375,7 +377,12 @@ const sabTransport: TransportFactory = (sab, port, memory) =>
   createSyncSabTransport(sab, port, memory ? { memory } : {});
 
 function kernelOf(
-  init: { sab: SharedArrayBuffer; argv0: string; fork?: ForkState },
+  init: {
+    sab: SharedArrayBuffer;
+    argv0: string;
+    fork?: ForkState;
+    signals?: SharedArrayBuffer;
+  },
   port: SabPostLike,
 
   hooks: SignalHooks = { masks: () => null, raise: () => {} },
@@ -384,7 +391,9 @@ function kernelOf(
 ) {
   const raw = transports(init.sab, port, memory);
   const header = new Int32Array(init.sab, 0, SAB_HEADER_I32);
-  const gate = new SignalGate(raw, header, hooks, 'thread' in init || init.fork !== undefined);
+  const held = 'thread' in init || init.fork !== undefined;
+  const process = init.signals && new Int32Array(init.signals, 0, SAB_HEADER_I32);
+  const gate = new SignalGate(raw, header, hooks, held, process);
   const rootWalk = new ProcRootWalk(gate.transport());
   const transport = rootWalk.transport;
   const sys = kernelSys(transport);
