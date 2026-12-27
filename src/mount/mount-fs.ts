@@ -1,6 +1,7 @@
 import { fresh } from '../bytes.ts';
 import { ancestryOf, permits, permOf, W_OK, X_OK } from '../fs/access.ts';
 import { copyByBytes } from '../fs/copy.ts';
+import { decodeText, nameError, namesItself, toOutsideName } from '../fs/name-bytes.ts';
 import { chain } from '../fs/owners.ts';
 import {
   type BoundOptions,
@@ -880,7 +881,8 @@ export class MountTable {
     checkMasks(options);
     checkNoOther(options);
     const maxFile = options.maxfile !== undefined ? parseSize(options.maxfile) : undefined;
-    const opened = await this.deps.open(spec.type, { ...spec, target, options });
+    const source = toOutsideName(spec.source) ?? spec.source;
+    const opened = await this.deps.open(spec.type, { ...spec, source, target, options });
     let mounted: Mount | undefined;
     const started = Promise.withResolvers<never>();
     opened.onCrash?.((error) => {
@@ -895,7 +897,7 @@ export class MountTable {
       conn = await Promise.race([
         DriverConnection.open(
           opened.port,
-          { source: spec.source, options },
+          { source, options },
           {
             ...(this.deps.timeoutMs ? { timeoutMs: this.deps.timeoutMs } : {}),
             ...(opened.idle ? { idle: true } : {}),
@@ -1193,6 +1195,18 @@ const RELINKED: ReadonlyArray<readonly [string, readonly number[]]> = [
   ['lutimes', [0]],
 ];
 
+const NAMED: ReadonlyArray<readonly [string, readonly number[]]> = [
+  ...RELINKED.filter(([name]) => name !== 'symlink'),
+  ['symlink', [0, 1]],
+  ['readFile', [0]],
+  ['copyFile', [0, 1]],
+  ['createExclusive', [0]],
+  ['link', [0, 1]],
+  ['realpath', [0]],
+  ['linkEntryStat', [0]],
+  ['chmodIdentified', [0]],
+];
+
 class MountFs implements KernelFs {
   private readonly table: MountTable;
   private readonly base: KernelFs;
@@ -1231,6 +1245,13 @@ class MountFs implements KernelFs {
           if (!moved) throw err;
           return ((this as unknown as Record<string, Relinkable>)[name] as Relinkable)(...moved);
         }
+      };
+    }
+    for (const [name, at] of NAMED) {
+      const run = proto[name] as Relinkable;
+      proto[name] = async function (this: MountFs, ...args: unknown[]) {
+        for (const i of at) if (!namesItself(args[i] as string)) throw nameError(args[i] as string);
+        return run.apply(this, args);
       };
     }
   }
@@ -1365,8 +1386,8 @@ class MountFs implements KernelFs {
     return this.base.resolvePath(base, path);
   }
 
-  async readFile(path: string): Promise<string> {
-    return new TextDecoder().decode(await this.readFileBuffer(path));
+  async readFile(path: string, names?: true): Promise<string> {
+    return decodeText(await this.readFileBuffer(path), names);
   }
 
   async readFileBuffer(path: string, options?: BoundOptions, redirects = 0): Promise<Uint8Array> {
@@ -1905,7 +1926,7 @@ class MountFs implements KernelFs {
       return this.based(
         [path],
         redirects,
-        () => this.base.readdir(path),
+        async () => (await this.base.readdir(path)).filter(namesItself),
         ([to], n) => this.readdir(to as string, n)
       );
     }
@@ -1917,7 +1938,7 @@ class MountFs implements KernelFs {
       return this.based(
         [path],
         redirects,
-        () => this.base.readdirStat(path),
+        async () => (await this.base.readdirStat(path)).filter(([name]) => namesItself(name)),
         ([to], n) => this.readdirStat(to as string, n)
       );
     }

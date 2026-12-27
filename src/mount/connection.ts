@@ -1,7 +1,9 @@
+import { fromOutsideName, outsideName } from '../fs/name-bytes.ts';
 import {
   DRIVER_PROTOCOL,
   type DriverCall,
   type DriverCapabilities,
+  type DriverEntry,
   type DriverHello,
   type DriverReply,
   driverVersionError,
@@ -39,6 +41,27 @@ function unref(timer: ReturnType<typeof setTimeout>): ReturnType<typeof setTimeo
 
 export function errnoError(code: string, message: string): Error & { code: string } {
   return Object.assign(new Error(`${code}: ${message}`), { code });
+}
+
+const NAMES = ['path', 'from', 'to', 'target'] as const;
+
+function namesTo(call: DriverCall): DriverCall {
+  const named: Partial<Record<(typeof NAMES)[number], string>> = {};
+  for (const key of NAMES) {
+    const name = (call as typeof named)[key];
+    if (name === undefined) continue;
+    const outside = outsideName(name);
+    if (outside !== name) named[key] = outside;
+  }
+  return Object.keys(named).length > 0 ? { ...call, ...named } : call;
+}
+
+function namesFrom(op: DriverCall['op'], result: unknown): unknown {
+  if (op === 'readlink') return fromOutsideName(result as string);
+  return (result as DriverEntry[]).map((entry) => {
+    const name = fromOutsideName(entry.name);
+    return name === entry.name ? entry : { ...entry, name };
+  });
 }
 
 export class DriverConnection {
@@ -85,7 +108,10 @@ export class DriverConnection {
         invalidate?: string[] | true;
       } & DriverReply;
       if (data.hello) return greeted.resolve(data.hello);
-      if (data.invalidate !== undefined) return options.onInvalidate?.(data.invalidate);
+      if (data.invalidate !== undefined)
+        return options.onInvalidate?.(
+          data.invalidate === true ? true : data.invalidate.map(fromOutsideName)
+        );
       const call = waiting.get(data.id);
       if (!call) return;
       waiting.delete(data.id);
@@ -115,6 +141,20 @@ export class DriverConnection {
   }
 
   call(call: DriverCall, transfer: Transferable[] = []): Promise<unknown> {
+    if (this.capabilities.anyName || 'fh' in call) return this.send(call, transfer);
+    let named: DriverCall;
+    try {
+      named = namesTo(call);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const answered = this.send(named, transfer);
+    return call.op === 'readdir' || call.op === 'readlink'
+      ? answered.then((result) => namesFrom(call.op, result))
+      : answered;
+  }
+
+  private send(call: DriverCall, transfer: Transferable[]): Promise<unknown> {
     if (this.failure) return Promise.reject(this.failure);
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {

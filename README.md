@@ -189,7 +189,6 @@ The Worker needs a Worker Loader binding and a SQLite-backed Durable Object clas
 - **Threads take turns**, so they never make a program faster. An Emscripten program built with `-pthread` runs on one thread, and its `pthread_create` fails.
 - **Program size and memory:** a Dynamic Worker's code must be under 64 MiB, and it has 128 MB of memory, so a program whose wasm memory starts larger can't run.
 - **CPU and signals:** a process that computes for 30 s without a system call is ended by Cloudflare, and a signal, `SIGKILL` included, takes effect only at its next system call, or inside its loops with `loopSignals`.
-- **File names** are UTF-8. An Emscripten program that uses any other name gets `EILSEQ` ("Illegal byte sequence"), so `unzip` skips such an entry and says so.
 - **HTTPS** needs the TLS engine passed in as `network.tlsEngine`, because Workers can't compile it at run time.
 
 `createNodeKernel({ blocking: 'async', emscripten: 'kernel' })` runs the same runtime on Node, for tests.
@@ -242,6 +241,8 @@ A facade is a loopback port that only programs in the kernel can reach, and whos
 ## Filesystem
 
 `/` is the OPFS root. Files are shared by every process and visible through the OPFS API as soon as the process that wrote them has closed them. `createKernel` creates `/tmp` and `/home`. The kernel provides `/dev`, `/proc` and `/sys` itself. Two tabs on the same origin can run kernels on the same root: they see each other's changes, share `fcntl` and `flock` locks, and agree on renames.
+
+File names, arguments and environment variables are bytes, as on Linux, so a name doesn't have to be UTF-8: `tar` and `unzip` unpack an old archive with Latin-1 names, and `ls`, Python and `/proc` show the same bytes. OPFS, JS programs, the page and clients have text instead. There, each byte that isn't UTF-8 is one character from U+10F780 to U+10F7FF: byte `e9` is U+10F7E9. Pass such a name back as you got it from `readdir`, and you get the same file. To show it to people, replace those characters. A name in which they would spell valid UTF-8 isn't the name of any file and gets `EILSEQ`. File systems outside the kernel, such as `hostfs` and folders the user picked, only take names that are UTF-8; for any other name a program gets `EILSEQ` ("Illegal byte sequence").
 
 When the browser has no space left for the origin, the write, `truncate` or new file that needs more fails with `ENOSPC`, for every kind of program, and the file keeps exactly the bytes whose writes succeeded. The first bytes an open file grows by go straight to OPFS. After that, up to 2 MiB per open file can wait in memory, and only if Chrome has just granted 32 MiB to a trial file. That file exists for a moment at the top of OPFS, as `.slicc-room-` and a new random UUID each time, so it never takes the place of one of yours. Programs don't see it. If a tab crashes and leaves one, the next kernel removes it, as long as it is empty or 32 MiB. If the space goes before those bytes are stored, the next write, `fsync` or `close` fails with `ENOSPC`. `df` can show space that isn't there, because the quota Chrome reports to a page isn't the one it enforces.
 

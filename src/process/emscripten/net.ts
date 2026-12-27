@@ -1,10 +1,10 @@
+import { decodeName, encodeName } from '../../fs/name-bytes.ts';
 import { SIG } from '../../kernel/signals.ts';
 import type { SockAddr } from '../../kernel/socket.ts';
 import { WasiExit } from '../wasi/wasi-host.ts';
 import type { EmContext } from './context.ts';
 import { AT_FDCWD } from './cwd.ts';
 import { EM, EmError, errnoOf } from './errno.ts';
-import { pathName, pathText } from './path-name.ts';
 
 const KILLED_BY_SIGPIPE = 128 + SIG.PIPE;
 
@@ -66,7 +66,7 @@ function readSockaddr(ctx: EmContext, at: number, len: number): SockAddr {
     if (len === SUN_PATH || len > SOCKADDR_UN) throw new EmError(EM.INVAL);
     const name = ctx.mem.bytes(at + SUN_PATH, len - SUN_PATH);
     const end = name.indexOf(0);
-    return { family: 'unix', path: pathText(end > 0 ? name.subarray(0, end) : name) };
+    return { family: 'unix', path: decodeName(end > 0 ? name.subarray(0, end) : name) };
   }
   if (family !== AF_INET) throw new EmError(EM.AFNOSUPPORT);
   if (len < SOCKADDR_IN) throw new EmError(EM.INVAL);
@@ -109,7 +109,7 @@ function writeAddr(ctx: EmContext, out: number, a: SockAddr | undefined): void {
   const v = ctx.mem.view();
   if (a.family === 'unix') {
     v.setInt32(out, 1, true);
-    const bytes = new TextEncoder().encode(a.path).subarray(0, 107);
+    const bytes = encodeName(a.path).subarray(0, 107);
     ctx.mem.bytes(out + 12, bytes.length + 1).set(bytes);
     ctx.mem.bytes(out + 12 + bytes.length, 1)[0] = 0;
     return;
@@ -165,7 +165,7 @@ export function netImports(ctx: EmContext): WebAssembly.ModuleImports {
         const host = [ip >>> 24, (ip >>> 16) & 255, (ip >>> 8) & 255, ip & 255].join('.');
         const given: SockAddr =
           family === 1
-            ? { family: 'unix', path: pathName(mem, path) }
+            ? { family: 'unix', path: mem.cString(path) }
             : { family: 'inet', host, port };
         socketFd(ctx, fd);
         if (dial) connect(ctx, fd, given);

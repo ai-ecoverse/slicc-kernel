@@ -1,3 +1,4 @@
+import { decodeName, encodeName } from '../../fs/name-bytes.ts';
 import { decodeReceived } from '../../kernel/net/datagram-wire.ts';
 import { ipv6Groups } from '../../kernel/net/routes.ts';
 import type { SockAddr } from '../../kernel/socket.ts';
@@ -36,9 +37,7 @@ export function readAddr(view: DataView, ptr: number): SockAddr {
   if (tag === UNIX) {
     let end = ptr + 2;
     while (end < ptr + 110 && view.getUint8(end) !== 0) end++;
-    const path = new TextDecoder().decode(
-      new Uint8Array(view.buffer, ptr + 2, end - ptr - 2).slice()
-    );
+    const path = decodeName(new Uint8Array(view.buffer, ptr + 2, end - ptr - 2));
     return { family: 'unix', path };
   }
   const port = view.getUint16(ptr + 2, true);
@@ -68,9 +67,7 @@ export function writeAddr(view: DataView, ptr: number, addr: SockAddr | undefine
   if (!addr) return;
   if (addr.family === 'unix') {
     view.setUint8(ptr, UNIX);
-    new Uint8Array(view.buffer, ptr + 2, 107).set(
-      new TextEncoder().encode(addr.path).subarray(0, 107)
-    );
+    new Uint8Array(view.buffer, ptr + 2, 107).set(encodeName(addr.path).subarray(0, 107));
     return;
   }
   view.setUint16(ptr + 2, addr.port, true);

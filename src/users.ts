@@ -1,3 +1,4 @@
+import { writeNames } from './fs/name-files.ts';
 import { type NprocUsage, nprocLimit } from './fs/nproc.ts';
 import { chain, ROOT_OWNER } from './fs/owners.ts';
 import { type QuotaUsage, quotaLimit } from './fs/quota.ts';
@@ -374,7 +375,7 @@ export class UserDb {
 
   private async read(path: string, fallback: string): Promise<string> {
     try {
-      return await this.fs.readFile(path);
+      return await this.fs.readFile(path, true);
     } catch (err) {
       if (codeOf(err) === 'ENOENT') return fallback;
       throw err;
@@ -423,14 +424,14 @@ export class UserDb {
     this.stable = before;
     this.commits++;
     try {
-      await this.fs.writeFile(GROUP, group);
-      await this.fs.writeFile(PASSWD, passwd);
+      await writeNames(this.fs, GROUP, group);
+      await writeNames(this.fs, PASSWD, passwd);
       this.stable = undefined;
       await then?.();
     } catch (err) {
       this.stable = before;
-      await this.fs.writeFile(GROUP, before[1]);
-      await this.fs.writeFile(PASSWD, before[0]);
+      await writeNames(this.fs, GROUP, before[1]);
+      await writeNames(this.fs, PASSWD, before[0]);
       throw err;
     } finally {
       this.stable = undefined;
@@ -549,7 +550,7 @@ export class UserDb {
         if (isAccountUid(found.uid)) {
           await this.giveHome(found, users, options, shared);
         }
-        if (joined(name, more)) await this.fs.writeFile(GROUP, formatGroup(group));
+        if (joined(name, more)) await writeNames(this.fs, GROUP, formatGroup(group));
         return this.account(found, groups);
       }
       const home = homeOf(options.home ?? `/home/${name}`);
@@ -603,7 +604,7 @@ export class UserDb {
       if (taken) throw fsError('EEXIST', `group id ${gid} is group ${taken.name}`);
       group.push({ name, gid, members: [] });
       await this.fs.mkdir('/etc', { recursive: true });
-      await this.fs.writeFile(GROUP, formatGroup(group));
+      await writeNames(this.fs, GROUP, formatGroup(group));
       return { name, gid, members: [] };
     });
   }
@@ -626,7 +627,7 @@ export class UserDb {
       if (who.gid === row.gid) throw fsError('EINVAL', `${name} is the own group of ${user}`);
       if (row.members.includes(user) !== on) {
         row.members = on ? [...row.members, user] : row.members.filter((m) => m !== user);
-        await this.fs.writeFile(GROUP, formatGroup(group));
+        await writeNames(this.fs, GROUP, formatGroup(group));
       }
       return { name: row.name, gid: row.gid, members: [...row.members] };
     });

@@ -1,7 +1,6 @@
-import { PATH_MAX, storedSize } from '../../fs/limits.ts';
+import { PATH_MAX } from '../../fs/limits.ts';
+import { decodeName, decodeNameAt, encodeName, nameSize } from '../../fs/name-bytes.ts';
 import { WasiError } from './wasi-files.ts';
-
-const decoder = new TextDecoder();
 
 export class WasiMemory {
   private memory: WebAssembly.Memory | undefined;
@@ -24,14 +23,15 @@ export class WasiMemory {
   }
 
   string(ptr: number, len: number): string {
-    return decoder.decode(this.bytes(ptr, len).slice());
+    return decodeName(this.bytes(ptr, len));
   }
 
   measured(ptr: number, len: number, trimNul = false): { path: string; pathLength: number } {
-    if (len >>> 0 >= PATH_MAX + 3 + Number(trimNul)) return { path: '', pathLength: PATH_MAX };
-    const text = this.string(ptr, len);
-    const path = trimNul && text.endsWith('\0') ? text.slice(0, -1) : text;
-    return { path, pathLength: storedSize(path) };
+    const size = len >>> 0;
+    if (size > PATH_MAX) return { path: '', pathLength: PATH_MAX };
+    const bytes = this.bytes(ptr, size);
+    const name = trimNul && bytes.at(-1) === 0 ? bytes.subarray(0, -1) : bytes;
+    return { path: decodeName(name), pathLength: name.length };
   }
 
   path(ptr: number, len: number, trimNul = false): string {
@@ -40,11 +40,8 @@ export class WasiMemory {
     return path;
   }
 
-  cString(ptr: number, text: TextDecoder = decoder): string {
-    const bytes = new Uint8Array(this.buffer());
-    let end = ptr;
-    while (end < bytes.length && bytes[end] !== 0) end++;
-    return text.decode(bytes.slice(ptr, end));
+  cString(ptr: number): string {
+    return decodeNameAt(new Uint8Array(this.buffer()), ptr);
   }
 
   size(): number {
@@ -88,11 +85,10 @@ export class WasiMemory {
   }
 
   putStrings(list: readonly string[], ptrs: number, buf: number): void {
-    const encoder = new TextEncoder();
     const v = this.view();
     let at = buf;
     list.forEach((s, i) => {
-      const b = encoder.encode(s);
+      const b = encodeName(s);
       v.setUint32(ptrs + i * 4, at, true);
       this.bytes(at, b.length).set(b);
       v.setUint8(at + b.length, 0);
@@ -101,12 +97,11 @@ export class WasiMemory {
   }
 
   putSizes(list: readonly string[], countPtr: number, sizePtr: number): void {
-    const encoder = new TextEncoder();
     const v = this.view();
     v.setUint32(countPtr, list.length, true);
     v.setUint32(
       sizePtr,
-      list.reduce((n, s) => n + encoder.encode(s).length + 1, 0),
+      list.reduce((n, s) => n + nameSize(s) + 1, 0),
       true
     );
   }

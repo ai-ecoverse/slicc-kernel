@@ -1381,14 +1381,21 @@ test('a once request marks exactly which escaped environment paths have content 
   const dir = '/mutable';
   const file = dir + '/file\nname';
   const pipe = dir + '/pipe';
+  const bytes = dir + '/caf\u{10F7E9}';
   await fs.writeFile(file, '');
+  await fs.writeFile(bytes, '');
   await fs.writeFile(pipe, 'fixture');
   special.add(pipe);
-  setPaths([pipe, file, dir, file]);
+  setPaths([pipe, file, dir, file, bytes]);
   assert.equal((await request('/probe')).grant.file, '/probe');
   const req = asked[0];
   assert.deepEqual(req.writableEnvFacts, [
     { path: dir, kind: 'directory', sha256: null },
+    {
+      path: '/mutable/caf\\xe9',
+      kind: 'file',
+      sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    },
     {
       path: '/mutable/file\\nname',
       kind: 'file',

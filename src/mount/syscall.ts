@@ -1,3 +1,4 @@
+import { nameError, namesItself } from '../fs/name-bytes.ts';
 import { normalizePath } from '../fs/types.ts';
 import type { SealedCaller } from '../kernel/sealed.ts';
 import { errnoError } from './connection.ts';
@@ -94,6 +95,7 @@ export function refusedTarget(target: string): void {
 function absolute(target: string): string {
   if (!target) throw errnoError('ENOENT', 'no mount point');
   if (!target.startsWith('/')) throw errnoError('EINVAL', `not an absolute path: ${target}`);
+  if (!namesItself(target)) throw nameError(target);
   return normalizePath(target);
 }
 

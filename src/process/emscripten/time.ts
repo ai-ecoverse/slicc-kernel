@@ -1,3 +1,4 @@
+import { nameSize } from '../../fs/name-bytes.ts';
 import { lookedOutside } from '../../realm/sync-sab-bridge.ts';
 import type { EmContext } from './context.ts';
 import { putString } from './layout.ts';
@@ -325,7 +326,7 @@ function strptime(ctx: EmContext, buf: number, format: number, tm: number): numb
   put(tm + 28, yday(date));
   put(tm + 32, 0);
   put(tm + 36, got('z') ? offsetOf(got('z')) : 0);
-  return buf + new TextEncoder().encode(found[0]).length;
+  return buf + nameSize(found[0]);
 }
 
 export function timeImports(ctx: EmContext): WebAssembly.ModuleImports {

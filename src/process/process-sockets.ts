@@ -18,6 +18,7 @@ import { wasiErrno } from './wasi-errno.ts';
 const O_RDWR = 2;
 const KILLED_BY_SIGPIPE = 128 + 13;
 export interface SocketKernel {
+  unixPath?(): string | undefined;
   socket(domain: SocketDomain, nonblock: boolean, cloexec?: boolean): number;
   socketpair(domain: SocketDomain, nonblock: boolean, cloexec?: boolean): [number, number] | number;
   bind(fd: number, addr: SockAddr): number;
@@ -128,6 +129,11 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
     };
   };
   const kfd = (fd: number): number => socketAt(fd).sliccKernelFd;
+  let unixPath: string | undefined;
+  const shown = (addr: SockAddr): SockAddr => {
+    unixPath = addr?.family === 'unix' ? addr.path : undefined;
+    return addr;
+  };
   const install = (k: number, nonblock: boolean, cloexec = false): number => {
     let stream: ProcessStream;
     try {
@@ -142,6 +148,7 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
     return stream.fd;
   };
   return {
+    unixPath: () => unixPath,
     socket: (domain, nonblock, cloexec) =>
       guard(() => install(json({ op: 'sock-open', domain }) as number, nonblock, cloexec)),
     socketpair: (domain, nonblock, cloexec) =>
@@ -178,7 +185,7 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
           fd: number;
           peer: SockAddr;
         };
-        return { fd: install(got.fd, nonblock, cloexec), peer: got.peer };
+        return { fd: install(got.fd, nonblock, cloexec), peer: shown(got.peer) };
       }),
     connect: (fd, addr) =>
       guard(() => {
@@ -191,7 +198,8 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
         });
       }),
     shutdown: (fd, how) => guard(() => done({ op: 'sock-shutdown', fd: kfd(fd), how })),
-    name: (fd, peer) => guard(() => json({ op: 'sock-name', fd: kfd(fd), peer }) as SockAddr),
+    name: (fd, peer) =>
+      guard(() => shown(json({ op: 'sock-name', fd: kfd(fd), peer }) as SockAddr)),
     getopt: (fd, level, name) =>
       guard(() => ({ value: json({ op: 'sock-getopt', fd: kfd(fd), level, name }) as number })),
     setopt: (fd, level, name, value) =>

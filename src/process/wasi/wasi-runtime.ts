@@ -1,3 +1,4 @@
+import { encodeName } from '../../fs/name-bytes.ts';
 import { physicalPath } from '../../fs/physical-path.ts';
 import type { DeviceNodeInfo } from '../../kernel/devices.ts';
 import { type CwdAnswer, HeldCwd } from '../../kernel/held-cwd.ts';
@@ -388,7 +389,7 @@ function kernelOf(
   const transport = rootWalk.transport;
   const sys = kernelSys(transport);
   const call = (req: WasmSyscall) => kernelResult(transport, req);
-  const say = (text: string) => sys.write(2, new TextEncoder().encode(`${init.argv0}: ${text}\n`));
+  const say = (text: string) => sys.write(2, encodeName(`${init.argv0}: ${text}\n`));
   const published = raw.publish && (() => raw.publish?.());
   return { transport, sys, call, say, gate, published, rootWalk };
 }

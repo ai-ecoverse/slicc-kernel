@@ -67,15 +67,14 @@ const JS = `export default async function main(ctx) {
 }
 `;
 
-test('Bash refuses a short name that is not UTF-8 and makes nothing', async (t) => {
+test('Bash creates a short Latin-1 pathname that coreutils can read back', async (t) => {
   const kernel = await createNodeKernel({ users: 'off' });
   t.after(() => kernel.terminate());
   for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
-  const r = await kernel.run(['bash', '-c', String.raw`echo hi > $'caf\xe9'; echo $?; ls -A`], {
+  const r = await kernel.run(['bash', '-c', String.raw`echo hi > $'caf\xe9' && cat $'caf\xe9'`], {
     cwd: '/tmp',
   });
-  assert.deepEqual([r.status, r.stdout], [0, '1\n']);
-  assert.match(r.stderr, /Illegal byte sequence\n$/);
+  assert.deepEqual([r.status, r.stdout, r.stderr], [0, 'hi\n', '']);
 });
 
 const bytes = (n) => Buffer.byteLength(n);

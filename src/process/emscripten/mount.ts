@@ -1,10 +1,9 @@
 import { overPath } from '../../fs/limits.ts';
 import type { EmContext } from './context.ts';
 import { EM, EmError, negated } from './errno.ts';
-import { pathName } from './path-name.ts';
 
 function mountPoint(ctx: EmContext, ptr: number): string {
-  const raw = ptr ? pathName(ctx.mem, ptr) : '';
+  const raw = ptr ? ctx.mem.cString(ptr) : '';
   if (overPath(raw)) throw new EmError(EM.NAMETOOLONG);
   if (raw === '' || raw.startsWith('/')) return raw;
   if (ctx.cwd.gone()) throw new EmError(EM.NOENT);

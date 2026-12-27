@@ -1,3 +1,4 @@
+import { encodeName } from './fs/name-bytes.ts';
 import { normalizePath } from './fs/types.ts';
 import { argvDigest } from './kernel/exec-ticket.ts';
 
@@ -16,8 +17,8 @@ const RUNAS = /^\(([^()]*)\)\s*/;
 const TAG = /^([A-Z_]+)\s*:\s*/;
 const OPTION = /^([A-Z_]+)=/;
 const PLAIN = /^[A-Za-z0-9_@%+=:,./-]+$/;
-const CONTROL = /[\p{Cc}\u2028\u2029]/u;
-const CONTROLS = /[\p{Cc}\u2028\u2029]/gu;
+const CONTROL = /[\p{Cc}\u2028\u2029\u{10F780}-\u{10F7FF}]/u;
+const CONTROLS = /[\p{Cc}\u2028\u2029\u{10F780}-\u{10F7FF}]/gu;
 const SHOWN_MAX = 60;
 const DISPLAY_BYTES = 4096;
 const encoder = new TextEncoder();
@@ -88,6 +89,7 @@ function withoutControl(text: string): string {
     if (n === 9) return '\\t';
     if (n === 10) return '\\n';
     if (n === 13) return '\\r';
+    if (ch.length > 1) return `\\x${(encodeName(ch)[0] as number).toString(16)}`;
     if (n > 0xff) return `\\u${n.toString(16)}`;
     return `\\x${n.toString(16).padStart(2, '0')}`;
   });

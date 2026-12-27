@@ -1,4 +1,5 @@
 import { detachedLinks } from '../fs/detached-inode.ts';
+import { encodeName } from '../fs/name-bytes.ts';
 import type { Cred } from '../kernel/cred.ts';
 import type { DeviceNodeInfo } from '../kernel/devices.ts';
 import type { DeviceMeta, HeldMeta, PollState } from '../kernel/fd-table.ts';
@@ -39,6 +40,7 @@ import {
   type SyncSabRequestBody,
 } from '../realm/sync-sab-wire.ts';
 import { identifyPathImports } from './emscripten/import-names.ts';
+import { type GlueNames, glueNames } from './glue-names.ts';
 import {
   KernelStreams,
   type ProcessFs,
@@ -48,7 +50,6 @@ import {
   SyscallError,
   type TtyOwner,
 } from './kernel-streams.ts';
-import { nameError } from './name-bytes.ts';
 import { ProcRootWalk } from './proc-root-walk.ts';
 import { createProcessKernel, inheritedSignals, type ProcessKernel } from './process-children.ts';
 import {
@@ -71,6 +72,7 @@ import {
   O_PATH,
   pathOpensLinks,
   positionalIo,
+  rawSocketPaths,
   refuseInvalidNames,
   type Stack,
   syncFsync,
@@ -534,13 +536,26 @@ const GLUE_TRAILER = [
   '  Object.defineProperty(Module, name, { value, writable: true, configurable: true, enumerable: true });',
   '};',
   "if (typeof FS !== 'undefined') __sliccTake('FS', FS);",
-  "if (typeof FS !== 'undefined' && typeof UTF8ArrayToString === 'function') FS.sliccPathText = bytes => UTF8ArrayToString(bytes, 0);",
+  "if (typeof UTF8ArrayToString === 'function' && typeof stringToUTF8Array === 'function' && typeof lengthBytesUTF8 === 'function') {",
+  '  const { decode, encode, escapes, size } = Module.sliccNames;',
+  '  const put = stringToUTF8Array;',
+  '  const measure = lengthBytesUTF8;',
+  '  UTF8ArrayToString = decode;',
+  '  stringToUTF8Array = (text, heap, at, max) => (escapes(text) ? encode(text, heap, at, max) : put(text, heap, at, max));',
+  '  lengthBytesUTF8 = text => (escapes(text) ? size(text) : measure(text));',
+  '  Module.sliccNames.whole = true;',
+  "  if (typeof FS !== 'undefined') FS.sliccNameBytes = true;",
+  '}',
   "if (typeof FS !== 'undefined' && typeof SYSCALLS !== 'undefined' && typeof SYSCALLS.getStr === 'function') {",
   '  const names = new WeakMap();',
   '  const get = SYSCALLS.getStr.bind(SYSCALLS);',
   '  FS.sliccPathArg = name => { const arg = Object.freeze(Object.create(null)); names.set(arg, name); return arg; };',
   '  FS.sliccOperandLengths = true;',
-  '  const read = (ptr, args) => { const refused = Module.sliccNameError(ptr); if (refused) throw new FS.ErrnoError(refused); return get(ptr, ...args); };',
+  '  const read = (ptr, args) => {',
+  '    if (FS.sliccNameBytes) return UTF8ToString(ptr);',
+  '    if (Module.sliccNames.invalid(ptr)) throw new FS.ErrnoError(Module.sliccNames.errno);',
+  '    return get(ptr, ...args);',
+  '  };',
   '  SYSCALLS.getStr = (ptr, ...args) => { const path = names.has(ptr) ? names.get(ptr) : read(ptr, args); FS.sliccOperandSize?.(path); return path; };',
   '}',
   "if (typeof FS !== 'undefined' && typeof SYSCALLS !== 'undefined' && typeof SYSCALLS.calculateAt === 'function') {",
@@ -607,6 +622,7 @@ const GLUE_TRAILER = [
   "  bind: typeof slicc_bind_js === 'function' ? slicc_bind_js : undefined,",
   "  mount: typeof slicc_mount_js === 'function' ? slicc_mount_js : undefined,",
   "  umount2: typeof slicc_umount2_js === 'function' ? slicc_umount2_js : undefined,",
+  "  addrCall: typeof slicc_addr_call_js === 'function' ? slicc_addr_call_js : undefined,",
   '};',
   'Module.sliccFdImports ??= {',
   "  fd_sync: typeof _fd_sync === 'function' ? _fd_sync : undefined,",
@@ -815,7 +831,10 @@ function kernelWrappers(imports: WebAssembly.Imports, module: object, deps: Wrap
     () => kernelFlock({ fs: fsOf, flock: (fd, kind, wait) => sys.flock?.(fd, kind, wait) }),
     true
   );
-  refuseInvalidNames(imports, memory, kernelGlue);
+  if (!ownValue<GlueNames>(module, 'sliccNames')?.whole)
+    refuseInvalidNames(imports, memory, kernelGlue);
+  const kernel = () => ownValue<ProcessKernel>(module, 'sliccKernel');
+  rawSocketPaths(imports, memory, () => kernel()?.net?.unixPath?.(), kernelGlue);
   const glue = ownValue<FdImports>(module, 'sliccFdImports');
   syncFsync(imports, fsOf, glue);
   positionalIo(imports, { glue, fs: fsOf, sys, memory });
@@ -981,8 +1000,7 @@ export async function runWasmProcess(
   const rootWalk = new ProcRootWalk(credSyncTransport(gated, () => early(), init.cred));
   const transport = rootWalk.transport;
   const sys = kernelSys(transport);
-  const encoder = new TextEncoder();
-  const say = (fd: number) => (text: string) => sys.write(fd, encoder.encode(`${text}\n`));
+  const say = (fd: number) => (text: string) => sys.write(fd, encodeName(`${text}\n`));
   let ready!: () => void;
   let failed!: (error: unknown) => void;
   let memory: WebAssembly.Memory | undefined;
@@ -1001,7 +1019,7 @@ export async function runWasmProcess(
     sliccPid: id.pid,
     sliccPpid: id.ppid,
     sliccEnv: init.env,
-    sliccNameError: (ptr: number) => nameError(memory, ptr),
+    sliccNames: glueNames(() => memory),
     sliccKernel: { sigInherited: () => seedInherited(transport, seeded) },
     print: say(1),
     printErr: say(2),

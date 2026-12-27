@@ -1,5 +1,6 @@
 import type { Cred } from '../kernel/cred.ts';
 import { access, R_OK } from './access.ts';
+import { decodeText } from './name-bytes.ts';
 import { physicalPathAsync } from './physical-path.ts';
 import {
   directoryRef,
@@ -256,10 +257,10 @@ export function withCommandDirs(
 
   return boundThrough(fs, {
     resolvePath: (base, path) => fs.resolvePath(base, path),
-    readFile: (path) =>
-      fs.readFile(path).catch(async (err) => {
+    readFile: (path, names) =>
+      fs.readFile(path, names).catch(async (err) => {
         if (!BIN_ENTRY.test(await followLinks(fs, path))) throw err;
-        return new TextDecoder().decode(await content(path, err));
+        return decodeText(await content(path, err), names);
       }),
     readFileBuffer: (path) => fs.readFileBuffer(path).catch((err) => content(path, err)),
     commandTarget: async (path) => (await entryTarget(path))?.path,

@@ -11,6 +11,7 @@ export interface DriverCapabilities {
   chmod?: boolean;
   owners?: boolean;
   linkTimes?: boolean;
+  anyName?: boolean;
   ranges?: boolean;
   growth?: boolean;
   sessions?: boolean;

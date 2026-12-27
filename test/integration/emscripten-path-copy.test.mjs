@@ -71,7 +71,7 @@ test('a checked Emscripten path reserves and restores one stack slot containing 
   assert.equal(r.status, 0, `status ${r.status}: ${r.stderr}`);
 });
 
-test('the JS path snapshot and the unwrapped glue read a short name alike, and refuse one that is not UTF-8', async (t) => {
+test('the JS path snapshot and the unwrapped glue read a short name alike, also one that is not UTF-8', async (t) => {
   const kernel = await createNodeKernel({ users: 'off' });
   t.after(() => kernel.terminate());
   const withoutBounds = probe
@@ -87,8 +87,8 @@ test('the JS path snapshot and the unwrapped glue read a short name alike, and r
       (if (call $mkdir (i32.const -100) (i32.const 1024) (i32.const 511)) (then (return (i32.const 1))))
       (if (call $access (i32.const -100) (i32.const 1024) (i32.const 0) (i32.const 0)) (then (return (i32.const 2))))
       (if (global.get $allocs) (then (return (i32.const 3))))
-      (if (i32.ne (call $mkdir (i32.const -100) (i32.const 1040) (i32.const 511)) (i32.const -25)) (then (return (i32.const 4))))
-      (if (i32.ne (call $access (i32.const -100) (i32.const 1040) (i32.const 0) (i32.const 0)) (i32.const -25)) (then (return (i32.const 5))))
+      (if (call $mkdir (i32.const -100) (i32.const 1040) (i32.const 511)) (then (return (i32.const 4))))
+      (if (call $access (i32.const -100) (i32.const 1040) (i32.const 0) (i32.const 0)) (then (return (i32.const 5))))
       (i32.const 0)))`;
   const wabt = await wabtInit();
   const mod = wabt.parseWat('short-name.wat', src);
@@ -106,7 +106,7 @@ test('the JS path snapshot and the unwrapped glue read a short name alike, and r
     const name=SYSCALLS.getStr(p);
     if(typeof p==="number")return -28;
     FS.mkdir(name,mode);
-    return FS.lookupPath(UTF8ToString(1024)).node?0:-44;
+    return FS.lookupPath([1024,1040].map(at=>UTF8ToString(at)).find(at=>at===name)).node?0:-44;
   }${key}__syscall_mkdirat:___syscall_mkdirat,`
   );
   await kernel.writeFile('/node_modules/fallback/probe.js', glue);
