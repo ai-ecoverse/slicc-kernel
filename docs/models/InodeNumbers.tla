@@ -88,7 +88,7 @@
      src/fs/opfs.ts OpfsFs.moveBack b14c82b6
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
      src/fs/opfs.ts OpfsFs.finishArrival bb943156
-     src/fs/opfs.ts OpfsFs.moveTo 8bd5e140
+     src/fs/opfs.ts OpfsFs.moveTo a47e8043
      src/fs/opfs.ts OpfsFs.apart ad4b167c
      src/fs/opfs.ts OpfsFs.separateInodes 18fc1a0a
      src/fs/opfs.ts OpfsFs.reconcile f754c117
