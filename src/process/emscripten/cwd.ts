@@ -1,6 +1,6 @@
 import { longParent, overPath } from '../../fs/limits.ts';
 import { physicalPath } from '../../fs/physical-path.ts';
-import { type CwdAnswer, HeldCwd, type HeldCwdReply } from '../../kernel/held-cwd.ts';
+import { type CwdAnswer, followingCwd, HeldCwd, type HeldCwdReply } from '../../kernel/held-cwd.ts';
 import type { WasmSyscall } from '../../kernel/process.ts';
 import type { HeldCwdInit } from '../../kernel/protocol.ts';
 import { departedPath, parentStep } from '../../realm/emscripten-held-cwd.ts';
@@ -40,6 +40,16 @@ export class EmCwd {
     const renamed = this.held.path;
     if (alive && renamed !== undefined) this.path = renamed;
     return !alive;
+  }
+
+  following(call: () => number, dirs: readonly number[] = []): number {
+    const at = () => {
+      this.gone();
+      const from = [this.path];
+      for (const dir of dirs) from.push(this.host.fds.directoryAt(dir));
+      return from.join('\0');
+    };
+    return followingCwd(at, -EM.NOENT, call);
   }
 
   base(dirfd: number, empty = false): string {

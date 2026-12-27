@@ -1,6 +1,7 @@
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { decodeName, decodeNameAt, encodeName, invalidNameAt } from '../fs/name-bytes.ts';
 import { STATUS_FLAGS } from '../kernel/fd-table.ts';
+import { followingCwd } from '../kernel/held-cwd.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
 import { type MountLine, PROC_FD_DIR_MODE, type ProcOwner } from '../kernel/proc-info.ts';
 import { type PrlimitRequest, prlimitAt, type Rlimit } from '../kernel/rlimits.ts';
@@ -470,6 +471,12 @@ type Syscall = (...args: number[]) => number;
 
 export interface KernelImports {
   openat?: unknown;
+  chdir?: unknown;
+  chmod?: unknown;
+  stat64?: unknown;
+  lstat64?: unknown;
+  statfs64?: unknown;
+  rmdir?: unknown;
   open?: unknown;
   rename?: unknown;
   renameat?: unknown;
@@ -513,6 +520,12 @@ export interface KernelImports {
 
 export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
   openat: '__syscall_openat',
+  chdir: '__syscall_chdir',
+  chmod: '__syscall_chmod',
+  stat64: '__syscall_stat64',
+  lstat64: '__syscall_lstat64',
+  statfs64: '__syscall_statfs64',
+  rmdir: '__syscall_rmdir',
   open: '__syscall_open',
   rename: '__syscall_rename',
   renameat: '__syscall_renameat',
@@ -1783,6 +1796,58 @@ export function goneCwdGetcwd(
         fs()?.sliccCwdGone?.() === true ? -44 : own(...args),
     true
   );
+}
+
+const FROM_CWD = [
+  'openat',
+  'open',
+  'chdir',
+  'chmod',
+  'stat64',
+  'lstat64',
+  'statfs64',
+  'newfstatat',
+  'faccessat',
+  'readlinkat',
+  'truncate64',
+  'utimensat',
+  'fchmodat',
+  'fchmodat2',
+  'fchownat',
+  'mkdir',
+  'mkdirat',
+  'mknod',
+  'mknodat',
+  'symlink',
+  'symlinkat',
+  'link',
+  'linkat',
+  'rename',
+  'renameat',
+  'renameat2',
+  'rmdir',
+  'unlinkat',
+] as const satisfies readonly (keyof KernelImports)[];
+
+export function followCwd(
+  imports: WebAssembly.Imports,
+  fs: () => { sliccHeldCwd?(): string } | undefined,
+  glue?: KernelImports
+): void {
+  const missing = -wasiErrno('ENOENT');
+  for (const name of FROM_CWD)
+    wrapImport(
+      imports,
+      name,
+      glue,
+      (own) =>
+        (...args) => {
+          const Fs = fs();
+          if (!Fs?.sliccHeldCwd) return own(...args);
+          return followingCwd(Fs.sliccHeldCwd, missing, () => own(...args));
+        },
+      true
+    );
 }
 
 function checkedAccess(

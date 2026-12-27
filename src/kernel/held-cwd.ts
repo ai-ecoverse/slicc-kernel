@@ -605,6 +605,38 @@ export class HeldCwd {
   }
 }
 
+const CWD_FOLLOWS = 8;
+
+export type Cwd = () => string | undefined;
+
+function placed(cwd: Cwd): string | undefined {
+  try {
+    return cwd();
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+    return undefined;
+  }
+}
+
+export function cwdMoves(cwd: Cwd): () => boolean {
+  let from = placed(cwd);
+  let left = CWD_FOLLOWS;
+  return () => {
+    if (left-- === 0) return false;
+    const at = placed(cwd);
+    const moved = at !== undefined && at !== from;
+    from = at;
+    return moved;
+  };
+}
+
+export function followingCwd(cwd: Cwd, missing: number, call: () => number): number {
+  const moved = cwdMoves(cwd);
+  let result = call();
+  while (result === missing && moved()) result = call();
+  return result;
+}
+
 export interface HeldOptions {
   atDirectory?<T>(root: string, path: string, op: () => Promise<T>): Promise<T>;
   trackDirectory?: TrackDirectory;
