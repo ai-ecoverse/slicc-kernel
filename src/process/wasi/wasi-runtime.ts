@@ -4,6 +4,7 @@ import { type CwdAnswer, HeldCwd } from '../../kernel/held-cwd.ts';
 import type { BinfmtLine, MountLine, ProcessListing } from '../../kernel/proc-info.ts';
 import type { WasmSyscall } from '../../kernel/process.ts';
 import {
+  type ForkState,
   type HeldCwdInit,
   WASM_PROCESS_EXIT,
   WASM_PROCESS_READY,
@@ -373,7 +374,7 @@ const sabTransport: TransportFactory = (sab, port, memory) =>
   createSyncSabTransport(sab, port, memory ? { memory } : {});
 
 function kernelOf(
-  init: { sab: SharedArrayBuffer; argv0: string },
+  init: { sab: SharedArrayBuffer; argv0: string; fork?: ForkState },
   port: SabPostLike,
 
   hooks: SignalHooks = { masks: () => null, raise: () => {} },
@@ -381,7 +382,8 @@ function kernelOf(
   transports: TransportFactory = sabTransport
 ) {
   const raw = transports(init.sab, port, memory);
-  const gate = new SignalGate(raw, new Int32Array(init.sab, 0, SAB_HEADER_I32), hooks);
+  const header = new Int32Array(init.sab, 0, SAB_HEADER_I32);
+  const gate = new SignalGate(raw, header, hooks, init.fork !== undefined);
   const rootWalk = new ProcRootWalk(gate.transport());
   const transport = rootWalk.transport;
   const sys = kernelSys(transport);
@@ -1005,6 +1007,7 @@ export async function runWasiProcess(
     ? () => threadStart(instance)(entry.tid, entry.arg)
     : () => reentered(exports._start)();
   try {
+    gate.release();
     if (fork) driver.startChild(fork);
 
     untilDone(run, driver);

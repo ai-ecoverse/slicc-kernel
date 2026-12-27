@@ -424,6 +424,7 @@ export type WasmSyscall = { rootVersion?: number } & (
       ignored: number;
       defaults?: number;
       nocldwait?: boolean;
+      assumed?: boolean;
       seq?: number;
     }
   | { op: 'sig-inherited' }
@@ -772,6 +773,13 @@ export interface PlanningChild {
   directory: HeldDirectory | undefined;
 }
 
+export interface Dispositions {
+  caught: number;
+  ignored: number;
+  nocldwait: boolean;
+  assumed: boolean;
+}
+
 export interface WasmProcessOptions {
   entering?: ((cred: Readonly<Cred>) => Promise<void> | undefined) | undefined;
   entered?: ((cred: Readonly<Cred>) => void) | undefined;
@@ -781,6 +789,7 @@ export interface WasmProcessOptions {
   dumpable?: boolean;
   perCallNonblock?: boolean;
   ignored?: number;
+  dispositions?: Dispositions | undefined;
 
   cwdCheck?: () => Promise<CwdAnswer>;
   cwdParent?: HeldOptions['cwdParent'];
@@ -950,6 +959,7 @@ export class WasmProcess {
   private inherited = 0;
 
   private nocldwait = false;
+  private assumed = false;
 
   private maskSeq = 0;
 
@@ -1015,6 +1025,7 @@ export class WasmProcess {
     this.options = options;
     this.watches = new ProcessWatches(options.watches);
     this.inherited = options.ignored ?? 0;
+    this.dispose(options.dispositions);
     this.umask = options.umask ?? DEFAULT_UMASK;
     this.limits = new Rlimits(options.limits);
     fds.limit = () => this.limits.soft(RLIMIT.NOFILE);
@@ -1041,7 +1052,20 @@ export class WasmProcess {
   }
 
   inheritable(fork = false): number {
-    return ((fork ? 0 : this.ignored) | this.inherited) & ~this.caught;
+    const own = fork ? 0 : this.ignored;
+    return this.assumed ? own | this.inherited : (own | this.inherited) & ~this.caught;
+  }
+
+  dispositions(): Dispositions {
+    const { caught, ignored, nocldwait, assumed } = this;
+    return { caught, ignored, nocldwait, assumed };
+  }
+
+  private dispose(given: Partial<Dispositions> = {}): void {
+    this.caught = given.caught ?? 0;
+    this.ignored = given.ignored ?? 0;
+    this.nocldwait = given.nocldwait === true;
+    this.assumed = given.assumed === true;
   }
 
   private readonly sigInfos = new Map<string, SigInfo>();
@@ -3990,9 +4014,7 @@ export class WasmProcess {
       if (req.seq <= this.maskSeq) return { ok: true, kind: 'void' };
       this.maskSeq = req.seq;
     }
-    this.caught = req.caught;
-    this.ignored = req.ignored;
-    this.nocldwait = req.nocldwait === true;
+    this.dispose(req);
     return { ok: true, kind: 'void' };
   }
 

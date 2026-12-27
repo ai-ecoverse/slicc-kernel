@@ -1,0 +1,12 @@
+{
+  "name": "forksig",
+  "private": true,
+  "slicc": {
+    "abi": "wasi",
+    "commands": {
+      "forksig": {
+        "wasm": "bin/forksig.wasm"
+      }
+    }
+  }
+}

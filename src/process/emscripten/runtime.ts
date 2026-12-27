@@ -352,7 +352,8 @@ export async function runEmscriptenProcess(
       masks: () => rt.masks(),
       raise: (sig) => rt.raise(sig),
       timer: (which) => rt.timer(which),
-    }
+    },
+    init.fork !== undefined
   );
   const rootWalk = new ProcRootWalk(gate.transport());
   const transport = rootWalk.transport;
@@ -447,6 +448,7 @@ export async function runEmscriptenProcess(
     if (typeof ctors === 'function') rt.enter('__wasm_call_ctors', ctors as WasmExport, []);
     if (init.fork) {
       if (!rt.fork.supported()) throw new EmError(EM.NOSYS);
+      gate.release();
       const ret = rt.fork.child(init.fork);
       return rt.exit(Number(ret ?? 0));
     }

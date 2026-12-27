@@ -25,6 +25,7 @@ const SETSIGDEF = 4;
 const SETSIGMASK = 8;
 const SCHEDULING = 16 | 32;
 const USEVFORK = 64;
+const IGNORE = 1;
 const SETSID = 128;
 const SPAWN_FLAGS = RESETIDS | SETPGROUP | SETSIGDEF | SETSIGMASK | SCHEDULING | USEVFORK | SETSID;
 
@@ -270,8 +271,12 @@ export class WasixHost {
         throw new WasiExit(code);
       },
 
-      proc_signals_sizes_get: (out: number) => void mem.view().setUint32(out, 0, true),
-      proc_signals_get: () => E.SUCCESS,
+      proc_signals_sizes_get: (out: number) =>
+        void mem.view().setUint32(out, host.ignoredAtStart().length, true),
+      proc_signals_get: (out: number) => {
+        for (const [i, sig] of host.ignoredAtStart().entries())
+          mem.view().setUint16(out + i * 2, sig | (IGNORE << 8), true);
+      },
 
       callback_signal: (name: number, len: number) =>
         void this.signals?.register(this.str(name, len)),

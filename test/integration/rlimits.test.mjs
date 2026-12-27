@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { createNodeKernel } from '../../dist/node.js';
 
 const fixture = new URL('fixtures/rlimit/', import.meta.url);
@@ -573,6 +575,14 @@ test("a child forked after an exec starts its CPU time at zero, as on Linux, whi
       stderr: '',
     });
   });
+});
+
+test('Node exits after a program that had used up its RLIMIT_CPU before an exec was ended by SIGXCPU as the new image started (#2973)', {
+  timeout: 60_000,
+}, async () => {
+  const script = fileURLToPath(new URL('fixtures/rlimit/spent-before-exec.mjs', import.meta.url));
+  const { stdout } = await promisify(execFile)(process.execPath, [script], { timeout: 30_000 });
+  assert.equal(stdout, 'SIGXCPU, terminated\n');
 });
 
 const BASH_ROUTES = [

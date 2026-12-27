@@ -164,7 +164,12 @@ export class WasiSignals implements SignalHooks {
   masks(): SignalMasks | null {
     if (this.hooked) return this.hookedMasks();
     if (!this.handler()) return null;
-    return { caught: DELIVERED_MASK & ~this.uncaught & ~KERNEL_DEFAULTS, ignored: 0, restart: 0 };
+    return {
+      caught: DELIVERED_MASK & ~this.uncaught & ~KERNEL_DEFAULTS,
+      ignored: 0,
+      restart: 0,
+      assumed: true,
+    };
   }
 
   raise(sig: number): void {

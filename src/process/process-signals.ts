@@ -14,6 +14,7 @@ export interface SignalMasks {
   restart: number;
   defaults?: number;
   nocldwait?: boolean;
+  assumed?: boolean;
   seq?: number;
 }
 
@@ -28,7 +29,12 @@ export interface SignalHooks {
 }
 
 export class SignalGate {
-  private reported = { caught: 0, ignored: 0, nocldwait: false };
+  private reported: { caught: number; ignored: number; nocldwait: boolean } | undefined = {
+    caught: 0,
+    ignored: 0,
+    nocldwait: false,
+  };
+  private held: boolean;
   private restart = 0;
 
   private lastDelivered = 0;
@@ -58,13 +64,18 @@ export class SignalGate {
 
     header: Int32Array,
 
-    hooks: SignalHooks
+    hooks: SignalHooks,
+
+    held = false
   ) {
     this.raw = raw;
 
     this.header = header;
 
     this.hooks = hooks;
+
+    this.held = held;
+    if (held) this.reported = undefined;
   }
 
   transport(): SyncSabTransport {
@@ -97,6 +108,10 @@ export class SignalGate {
     };
   }
 
+  release(): void {
+    this.held = false;
+  }
+
   deliveries(): number {
     return this.delivered;
   }
@@ -106,7 +121,7 @@ export class SignalGate {
   }
 
   private report(): void {
-    if (this.reporting) return;
+    if (this.reporting || this.held) return;
     this.reporting = true;
     let masks: ReturnType<SignalHooks['masks']>;
     try {
@@ -121,7 +136,7 @@ export class SignalGate {
     const { caught, ignored, defaults = 0, seq } = masks;
     const nocldwait = masks.nocldwait === true;
     const was = this.reported;
-    const same = caught === was.caught && ignored === was.ignored && nocldwait === was.nocldwait;
+    const same = caught === was?.caught && ignored === was.ignored && nocldwait === was.nocldwait;
     if (same && defaults === 0 && seq === undefined) return;
     this.reported = { caught, ignored, nocldwait };
     const req = {
@@ -130,6 +145,7 @@ export class SignalGate {
       ignored,
       ...(defaults ? { defaults } : {}),
       ...(nocldwait ? { nocldwait } : {}),
+      ...(masks.assumed ? { assumed: true } : {}),
       ...(seq !== undefined ? { seq } : {}),
     };
     this.raw.call(req, Number.POSITIVE_INFINITY, 'sig-mask');
@@ -171,7 +187,7 @@ export class SignalGate {
   }
 
   deliver(): void {
-    if (this.quieted > 0) return;
+    if (this.quieted > 0 || this.held) return;
     const killed = Atomics.load(this.header, SAB_I_KILLED);
     if (killed !== 0 && !this.unwinding && this.hooks.killed) {
       this.unwinding = true;

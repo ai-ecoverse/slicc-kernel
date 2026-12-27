@@ -958,7 +958,8 @@ export async function runWasmProcess(
         const running = module as unknown as RunningModule;
         if (!running.sliccTimerFire?.(which)) running.sliccRaise?.(SIG.ALRM);
       },
-    }
+    },
+    init.fork !== undefined
   );
   const gated = signals.transport();
   let early = (): void => {};
@@ -1111,15 +1112,17 @@ export async function runWasmProcess(
     sigpipe,
     restartable,
   });
-  return runWithFlush(running, init, streams, vfs);
+  return runWithFlush(running, init, streams, vfs, signals);
 }
 
 function runWithFlush(
   running: RunningModule,
   init: WasmProcessInitMsg,
   streams: KernelStreams,
-  vfs: { flush(): void }
+  vfs: { flush(): void },
+  signals: SignalGate
 ): number {
+  signals.release();
   try {
     return streams.exitStatus(runMain(running, init));
   } finally {

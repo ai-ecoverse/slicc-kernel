@@ -60,6 +60,7 @@ import type { HttpHandles } from './net/http-syscalls.ts';
 import type { Resolver } from './net/resolver.ts';
 import type { BinfmtLine, MountLine } from './proc-info.ts';
 import {
+  type Dispositions,
   isWasmSyscall,
   type StateListener,
   WasmProcess,
@@ -126,6 +127,7 @@ export interface SpawnWasmOptions {
   cwdRoute?: () => { root: string; id: string } | null;
   cwdChdir?: ChangeDirectory;
   ignored?: number;
+  dispositions?: Dispositions | undefined;
   blocked?: BlockedMask;
   umask?: number;
   limits?: Rlimits | undefined;
@@ -222,6 +224,7 @@ export interface WasmProcessHandle {
   ignoredSignals(fork?: boolean): number;
   blockedSignals?(): BlockedMask;
   signalMasks?(): { ignored: number; caught: number };
+  dispositions?(): Dispositions;
   umask?(): number;
   limits?(): Rlimits;
   cred(): Cred;
@@ -559,10 +562,19 @@ function inherited(
   opts: SpawnWasmOptions
 ): Pick<
   WasmProcessOptions,
-  'ignored' | 'umask' | 'limits' | 'prlimitTarget' | 'cred' | 'dumpable' | 'boot' | 'dmi'
+  | 'ignored'
+  | 'dispositions'
+  | 'umask'
+  | 'limits'
+  | 'prlimitTarget'
+  | 'cred'
+  | 'dumpable'
+  | 'boot'
+  | 'dmi'
 > {
   return {
     ...(opts.ignored ? { ignored: opts.ignored } : {}),
+    ...(opts.dispositions ? { dispositions: opts.dispositions } : {}),
     ...(opts.boot !== undefined ? { boot: opts.boot } : {}),
     dmi: opts.dmi,
     ...(opts.umask !== undefined ? { umask: opts.umask } : {}),
@@ -977,7 +989,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   };
   const kill = (code = 137): void =>
     finish(code, code > 128 && code < 160 ? code - 128 : undefined);
-  cpu = cpuLimit(clocks, process, signal, opts.cpuSpent);
+  cpu = cpuLimit(clocks, process, signal, opts.cpuSpent, () => done);
   return {
     pid: opts.pid,
     exited,
@@ -1012,15 +1024,18 @@ function cpuLimit(
   clocks: ProcessClocks,
   process: WasmProcess,
   signal: (sig: number) => void,
-  spent: number | undefined
+  spent: number | undefined,
+  ended: () => boolean
 ): CpuLimit {
-  return new CpuLimit({
+  const limit = new CpuLimit({
     times: () => clocks.times(),
     running: () => clocks.running(),
     limits: process.limits,
     signal: (sig) => signal(sig),
     spent,
   });
+  if (ended()) limit.stop();
+  return limit;
 }
 
 function jsThreadsOf(
@@ -1057,12 +1072,20 @@ function processViews(
   header: Int32Array
 ): Pick<
   WasmProcessHandle,
-  'ignoredSignals' | 'blockedSignals' | 'signalMasks' | 'umask' | 'limits' | 'cred' | 'dumpable'
+  | 'ignoredSignals'
+  | 'blockedSignals'
+  | 'signalMasks'
+  | 'dispositions'
+  | 'umask'
+  | 'limits'
+  | 'cred'
+  | 'dumpable'
 > {
   return {
     ignoredSignals: (fork) => process.inheritable(fork),
     blockedSignals: () => (opts.program.abi === 'wasi' ? loadBlocked(header) : [0, 0]),
     signalMasks: () => process.signalMasks(),
+    dispositions: () => process.dispositions(),
     umask: () => process.umask,
     limits: () => process.limits,
     cred: () => copyCred(process.cred),
