@@ -665,6 +665,11 @@ class ExecRootWalk {
   }
 }
 
+function refusedCwd(cwd: string, code = 'EIO'): Error {
+  const reason = ERRNO_TEXT[code] ?? code;
+  return Object.assign(new Error(`cannot change to ${cwd}: ${reason}`), { code });
+}
+
 function describe(req: StartRequest, tty: string | null) {
   const exe = {
     ...(req.exe === undefined ? {} : { exe: req.exe }),
@@ -6292,12 +6297,21 @@ export class Launcher {
     tags: readonly string[] | undefined,
     base: number | undefined,
     missing: CwdMissing,
-    folders: Folders | undefined
+    folders: Folders | undefined,
+    generatedAt: (path: string) => Promise<string>
   ): Promise<string> {
     for (;;) {
-      const cwd = folders
-        ? await this.seen(folders).place(dir, true)
-        : await physicalPathAsync(this.base, dir);
+      const cwd =
+        folders && !(generated(dir) && !dir.split('/').includes('..'))
+          ? await this.seen(folders).place(dir, true)
+          : await physicalPathAsync(this.base, dir);
+      if (generated(cwd)) {
+        dir = await generatedAt(cwd).catch((err: unknown) => {
+          throw refusedCwd(cwd, codeOf(err) as string | undefined);
+        });
+        if (generated(dir)) return dir;
+        continue;
+      }
       const waiting = this.swaps.waitFor(cwd);
       if (waiting !== undefined) {
         await waiting;
@@ -6310,10 +6324,7 @@ export class Launcher {
         await moved;
         continue;
       }
-      if (missing === 'error')
-        throw Object.assign(new Error(`cannot change to ${cwd}: No such file or directory`), {
-          code: 'ENOENT',
-        });
+      if (missing === 'error') throw refusedCwd(cwd, 'ENOENT');
       const { fs, noLinks } = this.stackFor(tags, base);
       await (folders ? confined(folders, noLinks).fs : fs).mkdir(cwd, { recursive: true });
       return cwd;
@@ -6334,8 +6345,6 @@ export class Launcher {
     const scope = account.uid === 0 ? '' : pnpmHomeOf(account, this.pnpmHome);
     const guard = this.execGuard(credOf(account), 0, tag, folders);
     const at = '/' + (dir ?? '');
-    const cwd = await this.startingDirectory(at, guard, tags, base, missing, folders);
-    const asked = argv[0] ?? '';
     const rootId = await this.heldRoot();
     const reserved: { pid?: number; rootId?: string | undefined } = { rootId };
     let planning: ProcessInfo | undefined;
@@ -6343,6 +6352,10 @@ export class Launcher {
       () =>
         (planning ??= initialInfo((reserved.pid ??= this.reservePid()), credOf(account), rootId))
     );
+    const cwd = await this.startingDirectory(at, guard, tags, base, missing, folders, (path) =>
+      this.execDirectory(path, guard, reserved.pid, undefined, rootWalk)
+    );
+    const asked = argv[0] ?? '';
     let entry: ExecFile;
     try {
       await checkSpelling(asked, {
