@@ -153,6 +153,8 @@ interface MovableHandle {
 }
 
 const RENAMES = '/.slicc-renames';
+const STAGED = /^\.(.+)\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const ORDINARY_KEPT = 1024;
 const legacyGate = new PathGate();
 const RENAME_LOCK = 'slicc-rename:';
 const RENAME_ADMIT = 'slicc-rename-admit:';
@@ -234,6 +236,13 @@ interface PrivateSwap {
   root: RenameRoot;
   emptyBackup: string;
   replaced: Rights;
+}
+
+function stagedFolder({ from, to, home, sourceCleanup }: RenameRecord): string | undefined {
+  const name = STAGED.exec(baseOf(from))?.[1];
+  const known = home !== undefined || sourceCleanup !== undefined;
+  const own = name === baseOf(to) && parentOf(from) === parentOf(to);
+  return name !== undefined && (known || own) ? from : undefined;
 }
 
 function needsCopy(handle: Handle, swap: boolean): boolean {
@@ -1506,8 +1515,30 @@ export class OpfsFs implements KernelFs {
     if (refused) throw fsError(code ?? refused, path);
   }
 
-  private ignoreGenerated(at: string, path: string): void {
+  private ignoreGenerated(at: string, path: string): Promise<void> | undefined {
     if (this.forPrograms && generatedDev(at)) throw fsError('ENOENT', path);
+    if (!at.includes('/.')) return undefined;
+    return this.temporary(at).then((hidden) => {
+      if (hidden) throw fsError('ENOENT', path);
+    });
+  }
+
+  private readonly ordinary = new Set<string>();
+
+  private async temporary(path: string): Promise<boolean> {
+    const like = prefixes(path).filter((at) => STAGED.test(baseOf(at)) && !this.ordinary.has(at));
+    if (like.length === 0) return false;
+    const records = await this.meta.under(RENAMES);
+    const staged = new Set(records.map(({ rename }) => rename && stagedFolder(rename)));
+    if (like.some((at) => staged.has(at))) return true;
+    if (this.ordinary.size + like.length > ORDINARY_KEPT) this.ordinary.clear();
+    for (const at of like) this.ordinary.add(at);
+    return false;
+  }
+
+  private async mayMake(path: string, code?: 'ENOENT'): Promise<void> {
+    this.refuseName(path, code);
+    if (await this.temporary(path)) throw fsError('EBUSY', path);
   }
 
   private refuse(path: string, holding = false): void {
@@ -1992,7 +2023,7 @@ export class OpfsFs implements KernelFs {
   private async located(path: string, follow: boolean): Promise<Located> {
     let current = path;
     for (let hops = 0; hops <= MAX_LINKS; hops++) {
-      this.ignoreGenerated(current, path);
+      await this.ignoreGenerated(current, path);
       try {
         return { path: current, handle: await this.handle(current) };
       } catch (err) {
@@ -2950,7 +2981,7 @@ export class OpfsFs implements KernelFs {
     const parent = await this.exactly(() => this.locate(parentOf(wanted), true));
     const target = resolvePath(parent.path, baseOf(wanted));
     if (create) {
-      this.refuseName(target, 'ENOENT');
+      await this.mayMake(target, 'ENOENT');
       this.refuse(target);
       if (target !== path) await this.prepareCreation(target);
       else if (entry?.ino === undefined) await this.childIdentity(target, above);
@@ -3044,6 +3075,19 @@ export class OpfsFs implements KernelFs {
     this.room?.stored(content.length);
   }
 
+  private async hideNames(dir: string, children: Map<string, Handle | MetaEntry>): Promise<void> {
+    for (const [intent, source] of this.pendingSources)
+      if (intent !== this.recoveringIntent && parentOf(source) === dir)
+        children.delete(baseOf(source));
+    for (const backup of this.hiddenBackups)
+      if (parentOf(backup) === dir) children.delete(baseOf(backup));
+    for (const name of children.keys()) {
+      const at = resolvePath(dir, name);
+      const generated = this.forPrograms && dir === '/dev' && generatedDev(at);
+      if (generated || (STAGED.test(name) && (await this.temporary(at)))) children.delete(name);
+    }
+  }
+
   private async listing(path: string): Promise<[string, Array<[string, Handle | MetaEntry]>]> {
     const found = await this.locate(path, true);
     const handle = found.handle as Handle;
@@ -3060,15 +3104,7 @@ export class OpfsFs implements KernelFs {
       const name = baseOf(link.path);
       if (!children.has(name)) children.set(name, link);
     }
-    for (const [intent, source] of this.pendingSources) {
-      if (intent !== this.recoveringIntent && parentOf(source) === found.path)
-        children.delete(baseOf(source));
-    }
-    for (const backup of this.hiddenBackups) {
-      if (parentOf(backup) === found.path) children.delete(baseOf(backup));
-    }
-    if (this.forPrograms && found.path === '/dev')
-      for (const name of children.keys()) if (generatedDev(`/dev/${name}`)) children.delete(name);
+    await this.hideNames(found.path, children);
     return [found.path, [...children].sort(([a], [b]) => (a < b ? -1 : 1))];
   }
 
@@ -3131,7 +3167,7 @@ export class OpfsFs implements KernelFs {
     checked: boolean,
     commit: (at: string, handle: Handle, ino?: number) => Promise<() => void>
   ): Promise<void> {
-    this.refuseName(path, kind === 'file' ? 'ENOENT' : undefined);
+    await this.mayMake(path, kind === 'file' ? 'ENOENT' : undefined);
     if (exclusive && (await this.awaited(path))) throw fsError('EBUSY', path);
     const claimed = exclusive ? await this.claimNew(dir, name, kind, path, checked) : undefined;
     let at = path;
@@ -3509,7 +3545,7 @@ export class OpfsFs implements KernelFs {
     const parent = await this.exactly(() => this.locate(parentOf(to), true));
     if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', to);
     const destination = resolvePath(parent.path, baseOf(to));
-    this.refuseName(destination);
+    await this.mayMake(destination);
     this.refuse(destination, true);
     if (directory && source.handle?.kind !== 'directory') throw fsError('ENOTDIR', from);
     if (source.path === destination) return;
@@ -4922,14 +4958,11 @@ export class OpfsFs implements KernelFs {
   ) {
     try {
       if (await this.real(from)) {
-        const moved = await this.locate(from, false);
+        const moved = await this.exactly(() => this.handle(from));
         const back = await this.locate(parentOf(to), true);
-        await this.copy(
-          moved.handle as Handle,
-          back.handle as FileSystemDirectoryHandle,
-          baseOf(to),
-          { restoring: true }
-        );
+        await this.copy(moved, back.handle as FileSystemDirectoryHandle, baseOf(to), {
+          restoring: true,
+        });
         const [dir, name] = await this.parent(from);
         await this.inDir(dir, (parent) => parent.removeEntry(name, { recursive: true }));
       }
@@ -5152,8 +5185,7 @@ export class OpfsFs implements KernelFs {
     generation: number
   ): Promise<boolean> {
     const { from, to, root } = rename;
-    const stage = /^\..+\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-    if (!root || rename.replace || stage.test(baseOf(from)) || stage.test(baseOf(to))) return false;
+    if (!root || rename.replace || [from, to].some((at) => STAGED.test(baseOf(at)))) return false;
     const lookup = (
       this.root as FileSystemDirectoryHandle & { directoryIdAt?(path: string): string | undefined }
     ).directoryIdAt;
@@ -5406,14 +5438,9 @@ export class OpfsFs implements KernelFs {
       }
     }
     if (left) {
-      const source = await this.locate(from, false);
+      const source = await this.exactly(() => this.handle(from));
       const target = await this.locate(parentOf(to), true);
-      await this.copy(
-        source.handle as Handle,
-        target.handle as FileSystemDirectoryHandle,
-        baseOf(to),
-        { copies }
-      );
+      await this.copy(source, target.handle as FileSystemDirectoryHandle, baseOf(to), { copies });
       this.forget(from);
       this.forget(to);
     }
@@ -5812,7 +5839,7 @@ export class OpfsFs implements KernelFs {
     const parent = await this.exactly(() => this.locate(parentOf(path), true));
     if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', path);
     const at = resolvePath(parent.path, baseOf(path));
-    this.refuseName(at);
+    await this.mayMake(at);
     this.refuse(at);
     if (
       await this.exactly(() => this.locate(at, false)).then(

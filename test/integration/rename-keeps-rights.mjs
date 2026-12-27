@@ -146,16 +146,22 @@ async function has(dir, [name, ...rest]) {
   }
 }
 
-export async function leaks(root, fs, before, tops) {
+export async function leaks(root, fs, before) {
   const srv = await root.getDirectoryHandle('srv');
   const found = [];
-  for (const top of tops ?? (await Array.fromAsync(srv.keys())))
+  for (const top of await Array.fromAsync(srv.keys()))
     for (const [file, allowed] of Object.entries(before)) {
       if (!(await has(srv, [top, ...file.split('/')]))) continue;
+      if (await fs.temporary(`/srv/${top}/${file}`)) continue;
       for (const name of await readers(fs, `/srv/${top}/${file}`))
         if (!allowed.includes(name)) found.push(`${name} reads ${top}/${file}`);
     }
   return found;
+}
+
+export function asOlder(fs) {
+  Object.defineProperty(fs, 'temporary', { value: async () => false });
+  return fs;
 }
 
 export async function due(meta) {

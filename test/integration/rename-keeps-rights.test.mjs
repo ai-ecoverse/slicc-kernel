@@ -6,6 +6,7 @@ import { memoryRoot } from '../../src/node/memory-root.ts';
 import { smallDisk } from './full-disk.mjs';
 import {
   ALICE,
+  asOlder,
   BOB,
   due,
   guarded,
@@ -42,7 +43,7 @@ async function prepared(t, { channel, moves }, existing, options = {}) {
       locks: ownLocks(),
     });
     fs.trackOwners();
-    return fs;
+    return asOlder(fs);
   };
   const fs = start();
   const mode = (value) => ({ owner: { ...ALICE, mode: value } });

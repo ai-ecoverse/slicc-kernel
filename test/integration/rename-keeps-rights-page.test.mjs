@@ -64,10 +64,13 @@ for (const [target, existing] of [
     const look = (name) =>
       `stat -c '%U %a' ${name} ${name}/open ${name}/open/private; cat ${name}/key* ${name}/open/private/key* | wc -l`;
     const kept = ok(`alice 700\nalice 755\nalice 700\n${2 * FILES}\n`);
-    assert.deepEqual(await as('alice', look(at)), kept);
-    const bob = await as('bob', `cat ${at}/key1 ${at}/open/private/key1; ls ${at}`);
-    assert.equal(bob.stdout, '');
-    assert.equal(bob.stderr.match(/Permission denied/g)?.length, 3, bob.stderr);
+    if (!existing) assert.deepEqual(await as('alice', look(at)), kept);
+    const refusal = existing ? /No such file or directory/g : /Permission denied/g;
+    for (const user of existing ? ['root', 'alice', 'bob'] : ['bob']) {
+      const seen = await as(user, `cat ${at}/key1 ${at}/open/private/key1; ls ${at}`);
+      assert.equal(seen.stdout, '', user);
+      assert.equal(seen.stderr.match(refusal)?.length, 3, seen.stderr);
+    }
 
     await start(page);
     assert.deepEqual(await as('alice', look('new')), kept);
@@ -133,10 +136,11 @@ for (const [target, existing] of [
     assert.equal(await text(`${at}/open/bobs`), 'secret\n');
     assert.equal(await text(`${at}/key1`), 'mine\n');
     for (const user of ['alice', 'bob']) {
-      assert.deepEqual(await as(user, `stat -c '%U %a' ${at}`), ok('root 700\n'));
+      if (!existing) assert.deepEqual(await as(user, `stat -c '%U %a' ${at}`), ok('root 700\n'));
       const read = await as(user, `cat ${at}/open/bobs ${at}/key1; ls ${at}`);
       assert.equal(read.stdout, '', user);
-      assert.equal(read.stderr.match(/Permission denied/g)?.length, 3, read.stderr);
+      const refusal = existing ? /No such file or directory/g : /Permission denied/g;
+      assert.equal(read.stderr.match(refusal)?.length, 3, read.stderr);
     }
 
     await start(page);

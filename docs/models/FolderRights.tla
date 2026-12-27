@@ -77,13 +77,16 @@
    Settled: with an empty journal either O is as it was, and so is the empty folder, or what a program
    has made of it, or N has all files, the links, O's number and the rights, and O and S are gone.
    Kept: every file is under O, S or N, and so is the program's. Its folder is never taken for O's.
+   Named: while S has files the journal has j2, which says that it is S. A kernel refuses S to every
+   program by that, whatever its rows say (temporary, stagedFolder; #2971). So Private matters at S
+   only for an older kernel in another tab, which doesn't.
 
    Left out: files and folders below the folder, whose rights go in the same write, or, in a store
    that takes only one row at a time, before the folder's own (giveRights); a rename by one
    native move onto a free name, which has no journal (InodeNumbers); a single file (FileRights). The
    quota's "unmoved" (UserQuota), listings (RenameListing), cleaning (RenameJournal), records of older
    kernels but for Upgrade, an older kernel's stop between its two records and its second replay
-   (Retries; both lose what this one keeps, so FolderRightsOlder has one start of it), other tabs while the rights are only held in memory (they see a folder at S
+   (Retries; both lose what this one keeps, so FolderRightsOlder has one start of it), older tabs while the rights are only held in memory (they see a folder at S
    that anyone may read until they take up the rename themselves), and mv's second try into N, which
    refuseUnfinished() stops while the journal has the first. Also a program that makes O or N again
    after a failed rename and before any start, which drops the rows that wait there (their files stay,
@@ -100,6 +103,8 @@
      src/fs/handed-rights.ts leftRights 88bdff0b
      src/fs/handed-rights.ts takeBack d1bca5e0
      src/fs/handed-rights.ts withRights 54126db9
+     src/fs/opfs.ts stagedFolder a5654b4c
+     src/fs/opfs.ts OpfsFs.temporary f97220e8
      src/fs/opfs.ts OpfsFs.moveTo a47e8043
      src/fs/opfs.ts OpfsFs.handRights 9b06b779
      src/fs/opfs.ts OpfsFs.giveRights fb1edcc1
@@ -110,11 +115,11 @@
      src/fs/opfs.ts OpfsFs.privateCopy 0990ae30
      src/fs/opfs.ts OpfsFs.privateCopied b070f737
      src/fs/opfs.ts OpfsFs.commitPrivateCopy 6e835c13
-     src/fs/opfs.ts OpfsFs.rollBack 3fe1c6b2
+     src/fs/opfs.ts OpfsFs.rollBack a2ae4e33
      src/fs/opfs.ts OpfsFs.finishRename 577b8929
      src/fs/opfs.ts OpfsFs.finishPrivateSwap 177f90a2
      src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4
-     src/fs/opfs.ts OpfsFs.resumeCoordinatedCopy dc47732b
+     src/fs/opfs.ts OpfsFs.resumeCoordinatedCopy a957abcb
      src/fs/opfs.ts OpfsFs.deferReplay bae127d0
 *)
 EXTENDS Naturals
@@ -465,6 +470,7 @@ Settled == (pc = "idle" /\ j1 = "none" /\ j2 = "none") =>
 Kept == /\ \A f \in Files : \E n \in Names : f \in files[n]
         /\ guest # "gone"
         /\ (guest = "theirs" /\ (home \/ Upgrade = 0)) => dir[N] /\ row[N].num # "src" /\ N \notin held
+Named == files[S] # {} => j2 # "none"
 NotRenamed == ~(pc = "idle" /\ stops > 0 /\ j1 = "none" /\ j2 = "none" /\ Renamed)
 NotUnfinished == ~(pc = "idle" /\ j1 # "none" /\ files[T] # {} /\ T \notin hidden)
 NotHome == ~(pc = "idle" /\ j1 = "none" /\ j2 = "none" /\ goal = O /\ files[O] = Files)

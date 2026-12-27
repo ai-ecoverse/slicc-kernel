@@ -46,7 +46,7 @@
      src/kernel/vfs-file.ts VfsNodes.claimed 47af201e
      src/fs/opfs.ts OpfsFs.createExclusive 1aee39b6
      src/fs/opfs.ts OpfsFs.createInParent ac745ea8
-     src/fs/opfs.ts OpfsFs.creating fea1116f
+     src/fs/opfs.ts OpfsFs.creating b31de450
      src/fs/opfs.ts OpfsFs.writeFile 8e54210a
      src/fs/opfs.ts OpfsFs.makingAmongPeers d9cd54ee
      src/fs/opfs.ts OpfsFs.locked 7a0d5309

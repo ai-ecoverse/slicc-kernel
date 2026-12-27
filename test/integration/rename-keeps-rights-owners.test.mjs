@@ -5,6 +5,7 @@ import { OpfsFs } from '../../src/fs/opfs.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 import {
   ALICE,
+  asOlder,
   BOB,
   due,
   guarded,
@@ -108,8 +109,8 @@ async function prepared(t, { channel, moves }, existing, { make, parent = ROOT }
   return { root, meta, start, before, whole, kept: await whole(first, '/srv/old') };
 }
 
-const isPrivate = async (root, fs, before, when, tops) =>
-  assert.deepEqual(await leaks(root, fs, before, tops), [], when);
+const isPrivate = async (root, fs, before, when) =>
+  assert.deepEqual(await leaks(root, fs, before), [], when);
 
 const watching = (meta, look, before) => {
   let looking = Promise.resolve();
@@ -146,7 +147,7 @@ for (const [what, folder] of FOLDERS)
               meta,
               async () => {
                 await isPrivate(root, fs, before, `${when}, during the rename`);
-                if (tab) await isPrivate(root, tab, before, `${when}, another tab`, ['old', 'new']);
+                if (tab) await isPrivate(root, tab, before, `${when}, another tab`);
               },
               (name) => {
                 if (refuses && name === 'move') throw refused();
@@ -157,12 +158,13 @@ for (const [what, folder] of FOLDERS)
             const renamed = fs.rename('/srv/old', '/srv/new');
             if (refuses) await assert.rejects(renamed, { code: 'ENOSPC' });
             else await renamed;
-            const seen = [start(), ...(folder.users === false ? [] : [fs])];
+            const older = asOlder(start());
+            const seen = [older, start(), ...(folder.users === false ? [] : [fs])];
             for (const each of seen) await isPrivate(root, each, before, `${when}, afterwards`);
             if (refuses) {
-              if (room === need) assert.equal(await rights(seen[0], await filledTop(root)), SHUT);
-              for (let i = 0; i < 2; i++) {
-                const full = start(guarded(meta, refuse));
+              if (room === need) assert.equal(await rights(older, await filledTop(root)), SHUT);
+              for (const as of [asOlder, (it) => it]) {
+                const full = as(start(guarded(meta, refuse)));
                 await full.reconcile();
                 await isPrivate(root, full, before, `${when}, a refused start`);
               }
@@ -225,7 +227,7 @@ for (const [how, route, existing] of UNFINISHED)
       await part.reconcile();
       hit = writes >= at;
       await isPrivate(root, part, before, `refused from write ${at}`);
-      const full = start(guarded(meta, refuse));
+      const full = asOlder(start(guarded(meta, refuse)));
       await full.reconcile();
       await isPrivate(root, full, before, `refused from write ${at}, the next start`);
     }
@@ -237,8 +239,8 @@ for (const [how, route, existing] of UNFINISHED)
     const { root, meta, start, before } = all;
     const top = await filledTop(root);
     await meta.update(top, (entry) => ({ ...entry, ...ALICE, mode: 0o700 }));
-    assert.notDeepEqual(await leaks(root, start(), before), []);
-    const full = start(guarded(meta, refuse));
+    assert.notDeepEqual(await leaks(root, asOlder(start()), before), []);
+    const full = asOlder(start(guarded(meta, refuse)));
     await full.reconcile();
     await isPrivate(root, full, before, 'a refused start');
     await finishes(all);
