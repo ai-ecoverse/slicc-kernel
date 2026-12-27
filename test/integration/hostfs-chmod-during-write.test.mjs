@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import wabtInit from 'wabt';
 import { createNodeKernel, serveHostfsPort } from '../../dist/node.js';
@@ -9,6 +10,7 @@ import { grantConnect, openHostfs } from '../../src/mount/hostfs.ts';
 import { driverClient, memoryHost } from './hostfs-memory-host.mjs';
 
 const modules = new URL('../../node_modules/@ai-ecoverse/', import.meta.url);
+const WAITS_FOR_THE_WRITE = 2000;
 const TIMEOUT = { timeout: 180_000 };
 
 const JS = `const data = new TextEncoder().encode('dat\\n');
@@ -25,6 +27,8 @@ export default async function main(ctx) {
     file.write(0, data);
     file.close();
   }
+  if (what === 'rename') await ctx.fs.rename(path, ctx.argv[3]);
+  if (what === 'rename-sync') ctx.sync.fs.rename(path, ctx.argv[3]);
   if (what === 'chmod') await ctx.fs.chmod(path, 0o640);
   if (what === 'chmod-sync') ctx.sync.fs.chmod(path, 0o640);
 }`;
@@ -46,6 +50,15 @@ const WASI_WRITER = `(module
       (call $write (i32.load (i32.const 0)) (i32.const 48) (i32.const 1) (i32.const 8)))))
     (call $exit (local.get $failed))))`;
 
+const WASI_RENAME = `(module
+  (import "wasi_snapshot_preview1" "path_rename" (func $rename
+    (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "from/to")
+  (func (export "_start") (call $exit (call $rename
+    (i32.const 3) (i32.const 0) (i32.const 4) (i32.const 3) (i32.const 5) (i32.const 2)))))`;
+
 const PYTHON = {
   write: `import os, sys
 fd = os.open(sys.argv[1], os.O_CREAT | os.O_WRONLY, 0o666)
@@ -57,6 +70,8 @@ def write():
 thread = threading.Thread(target=write)
 thread.start()
 thread.join()`,
+  rename: `import os, sys
+os.rename(sys.argv[1], sys.argv[2])`,
   chmod: `import os, sys
 os.chmod(sys.argv[1], 0o640)`,
   fchmod: `import os, sys
@@ -79,6 +94,14 @@ const CHANGERS = {
   'python-fd': ['python3', '-c', PYTHON.fchmod],
   js: ['asker', 'chmod'],
   'js-sync': ['asker', 'chmod-sync'],
+};
+
+const RENAMERS = {
+  sh: ['mv'],
+  python: ['python3', '-c', PYTHON.rename],
+  wasi: ['wasi-rename'],
+  js: ['asker', 'rename'],
+  'js-sync': ['asker', 'rename-sync'],
 };
 
 const HOSTS = [
@@ -122,32 +145,36 @@ async function booted(t, options) {
     JS
   );
   const wabt = await wabtInit();
-  const wasi = wabt.parseWat('writer.wat', WASI_WRITER);
-  await command(
-    'wasi-writer',
-    { abi: 'wasi', commands: { 'wasi-writer': { wasm: 'writer.wasm' } } },
-    'writer.wasm',
-    new Uint8Array(wasi.toBinary({}).buffer)
-  );
-  wasi.destroy();
+  for (const [name, wat] of [
+    ['wasi-writer', WASI_WRITER],
+    ['wasi-rename', WASI_RENAME],
+  ]) {
+    const wasi = wabt.parseWat(`${name}.wat`, wat);
+    const slicc = { abi: 'wasi', commands: { [name]: { wasm: 'main.wasm' } } };
+    await command(name, slicc, 'main.wasm', new Uint8Array(wasi.toBinary({}).buffer));
+    wasi.destroy();
+  }
   await kernel.writeFile('/mnt/h/.keep', '');
   await kernel.mount({ type: 'hostfs', source: 'h', target: '/mnt/h' });
   const run = async (...argv) => {
     const { status, stderr } = await kernel.run(argv, { cwd: '/mnt/h' });
     assert.deepEqual([argv, status, stderr], [argv, 0, '']);
   };
-  const writeDuring = async (writer, file, change) => {
+  const writeDuring = async (writer, file, change, left = file) => {
     let changed = 0;
+    let changing;
     host.during(async ({ op }) => {
       if (op !== 'write' || changed++) return;
-      await change();
+      changing = change();
+      await Promise.race([changing, sleep(WAITS_FOR_THE_WRITE)]);
     });
     await run('bash', '-c', 'umask 222; "$@"', 'bash', ...writer, file);
+    await changing;
     host.during(() => {});
     assert.notEqual(changed, 0, file);
-    assert.equal(host.text(file), 'dat\n', file);
-    assert.equal(host.held(), 0, file);
-    return host.mode(file);
+    assert.equal(host.text(left), 'dat\n', left);
+    assert.equal(host.held(), 0, left);
+    return host.mode(left);
   };
   return { host, kernel, run, writeDuring };
 }
@@ -180,6 +207,33 @@ for (const users of ['enforce', 'off'])
       );
     });
 
+for (const users of ['enforce', 'off'])
+  for (const [name, options] of HOSTS)
+    test(`a read-only file in a linked folder that is renamed while it is written is read-only after, with users: '${users}'${name}`, {
+      ...TIMEOUT,
+      skip: skipped(options),
+    }, async (t) => {
+      const { host, run, writeDuring } = await booted(t, { ...options, users });
+      const modes = {};
+      const renaming = async (key, writer, renamer, what) => {
+        const [file, left] = what === 'file' ? ['from', 'to'] : ['from/in', 'to/in'];
+        if (what === 'folder') await run('mkdir', 'from');
+        const rename = () =>
+          run(...renamer, ...(renamer[0] === 'wasi-rename' ? [] : ['from', 'to']));
+        modes[key] = await writeDuring(writer, file, rename, left);
+        assert.deepEqual(host.list(''), ['to'], key);
+        await run('rm', '-rf', 'to');
+      };
+      for (const what of ['file', 'folder']) {
+        for (const [route, writer] of routes(WRITERS, options))
+          if (route !== 'wasi')
+            await renaming(`${what} written by ${route}`, writer, RENAMERS.sh, what);
+        for (const [route, renamer] of routes(RENAMERS, options))
+          await renaming(`${what} renamed by ${route}`, WRITERS.python, renamer, what);
+      }
+      assert.deepEqual(modes, Object.fromEntries(Object.keys(modes).map((key) => [key, '444'])));
+    });
+
 const FILE = '/file';
 const WRITE = { op: 'open', path: FILE, write: true, create: false, truncate: true };
 
@@ -198,8 +252,8 @@ async function driver(t, options) {
     assert.equal(errno, undefined, `${request.op}: ${errno}`);
     return result;
   };
-  const write = async () => {
-    const fh = await ask({ ...WRITE, exclusive: false });
+  const write = async (path = FILE) => {
+    const fh = await ask({ ...WRITE, path, exclusive: false });
     await ask({ op: 'write', fh, offset: 0, bytes: new TextEncoder().encode('new') });
     await ask({ op: 'release', fh });
   };
@@ -289,4 +343,63 @@ test('two programs that write one read-only file at once both write it, and it i
   seed(0o444);
   await Promise.all([write(), write(), write()]);
   assert.deepEqual([host.mode('file'), host.text('file'), host.held()], ['444', 'new', 0]);
+});
+
+test('wherever a rename comes while a read-only file in a linked folder is written, no file is left writable', async (t) => {
+  const { host, ask, write } = await driver(t);
+  const files = { 'a/file': 0o444, 'b/file': 0o400 };
+  const moves = [
+    ['/a/file', '/a/new', { 'a/new': '444', 'b/file': '400' }],
+    ['/a/file/', '/a/new', { 'a/new': '444', 'b/file': '400' }],
+    ['/a', '/c', { 'c/file': '444', 'b/file': '400' }],
+    ['/a/file', '/b/file', { 'b/file': '444' }],
+    ['/b/file', '/a/file', { 'a/file': '400' }],
+    ['/a/file', '/a/file', { 'a/file': '444', 'b/file': '400' }],
+  ];
+  const missed = (err) => assert.match(err.message, /ENOENT/);
+  for (const [from, to, want] of moves) {
+    let steps = 1;
+    for (let at = 0; at < steps; at++) {
+      for (const name of host.list('')) host.remove(name);
+      for (const [path, mode] of Object.entries(files)) {
+        host.make(path[0]);
+        host.write(path, 'old');
+        host.chmod(path, mode);
+      }
+      let step = 0;
+      let moved;
+      host.during(() => {
+        if (step++ === at) moved = ask({ op: 'rename', from, to });
+      });
+      await Promise.all([write('/a/file').catch(missed), write('/b/file').catch(missed)]);
+      await moved;
+      host.during(() => {});
+      steps = Math.max(steps, step - 1);
+      const left = Object.keys(want).map((path) => [path, host.mode(path)]);
+      assert.deepEqual([from, to, at, Object.fromEntries(left)], [from, to, at, want]);
+      assert.equal(host.held(), 0);
+    }
+    assert.ok(steps >= 10, `${steps} steps`);
+  }
+});
+
+test('a chmod of the new name wins too, whether it comes before or while the write ends', async (t) => {
+  const { host, ask, seed } = await driver(t);
+  for (const late of [false, true]) {
+    seed(0o444);
+    const fh = await ask({ ...WRITE, exclusive: false });
+    const renamed = ask({ op: 'rename', from: FILE, to: '/moved' });
+    if (!late) await renamed;
+    const ended = late && ask({ op: 'release', fh });
+    await ask({ op: 'setattr', path: '/moved', mode: 0o644 });
+    await (ended || ask({ op: 'release', fh }));
+    assert.equal(host.mode('moved'), '644');
+  }
+});
+
+test('a rename in a linked folder asks the computer nothing more', async (t) => {
+  const { ask, seed, ops } = await driver(t);
+  seed(0o444);
+  await ask({ op: 'rename', from: FILE, to: '/moved' });
+  assert.deepEqual(ops(), ['rename']);
 });

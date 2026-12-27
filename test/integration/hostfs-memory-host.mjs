@@ -102,6 +102,24 @@ export function memoryHost(
       if (mode !== undefined) node.mode = mode & 0o7777;
       return {};
     },
+    rename({ from, to }) {
+      const node = at(from);
+      const [dir, name] = split(from);
+      const [toDir, toName] = split(to);
+      const into = at(toDir);
+      at(dir).entries.delete(name);
+      into.entries.set(toName, node);
+      return {};
+    },
+    rmdir({ path }) {
+      if (at(path).entries.size > 0) throw fail('ENOTEMPTY', path);
+      return ops.unlink({ path });
+    },
+    unlink({ path }) {
+      at(path);
+      host.remove(path);
+      return {};
+    },
     statfs: () => ({ bsize: 4096, blocks: 1024, bfree: 1024 }),
   };
   const host = {

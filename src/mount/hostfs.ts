@@ -132,16 +132,18 @@ async function putBack(client: HostfsTransport, { path, mode, ino, lent }: Resto
   }
 }
 
+const holds = (at: string, path: string) => path === at || path.startsWith(`${at}/`);
+
 class Lending {
   private readonly restores = new Map<string, Restore>();
-  private readonly turns = new Map<string, Promise<unknown>>();
+  private readonly turns = new Map<Promise<unknown>, string[]>();
 
-  private inTurn<T>(path: string, work: () => Promise<T>): Promise<T> {
-    const turn = (this.turns.get(path) ?? Promise.resolve()).then(work, work);
-    this.turns.set(path, turn);
-    const done = () => {
-      if (this.turns.get(path) === turn) this.turns.delete(path);
-    };
+  private inTurn<T>(paths: string[], work: () => Promise<T>): Promise<T> {
+    const meets = (other: string) => paths.some((own) => holds(own, other) || holds(other, own));
+    const before = [...this.turns].filter(([, others]) => others.some(meets));
+    const turn = Promise.allSettled(before.map(([earlier]) => earlier)).then(work);
+    this.turns.set(turn, paths);
+    const done = () => this.turns.delete(turn);
     turn.then(done, done);
     return turn;
   }
@@ -155,7 +157,7 @@ class Lending {
       return { done: await write(), restore: undefined };
     } catch (err) {
       if (!REFUSED_WRITE.has(codeOf(err))) throw err;
-      return this.inTurn(path, () => this.lend(client, path, write));
+      return this.inTurn([path], () => this.lend(client, path, write));
     }
   }
 
@@ -187,15 +189,32 @@ class Lending {
   }
 
   settle(client: HostfsTransport, restore: Restore): Promise<void> {
-    return this.inTurn(restore.path, async () => {
-      if (this.restores.get(restore.path) !== restore) return;
-      this.restores.delete(restore.path);
+    const { path } = restore;
+    return this.inTurn([path], async () => {
+      if (this.restores.get(restore.path) !== restore) return undefined;
+      if (restore.path !== path) return () => this.settle(client, restore);
+      this.restores.delete(path);
       await putBack(client, restore);
+      return undefined;
+    }).then((again) => again?.());
+  }
+
+  rename(from: string, to: string, move: () => Promise<unknown>): Promise<void> {
+    return this.inTurn([from, to], async () => {
+      await move();
+      const all = [...this.restores];
+      for (const [path] of all)
+        if (holds(from, path) || holds(to, path)) this.restores.delete(path);
+      for (const [path, restore] of all) {
+        if (!holds(from, path)) continue;
+        restore.path = to + path.slice(from.length);
+        this.restores.set(restore.path, restore);
+      }
     });
   }
 
   chmod(path: string, change: () => Promise<unknown>): Promise<void> {
-    return this.inTurn(path, async () => {
+    return this.inTurn([path], async () => {
       await change();
       this.restores.delete(path);
     });
@@ -421,7 +440,10 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
     },
     rmdir: async (path) => void (await call('rmdir', { path: rel(path) })),
     unlink: async (path) => void (await call('unlink', { path: rel(path) })),
-    rename: async (from, to) => void (await call('rename', { from: rel(from), to: rel(to) })),
+    rename: (from, to) =>
+      lending.rename(rel(from).replace(/\/+$/, ''), rel(to), () =>
+        call('rename', { from: rel(from), to: rel(to) })
+      ),
     symlink: async (target, path) => void (await call('symlink', { target, path: rel(path) })),
     readlink: async (path) =>
       (await call<{ target: string }>('readlink', { path: rel(path) })).target,
