@@ -20,6 +20,12 @@ export const wasmZip = () =>
     'bin/unzip.wasm': 'f60cabfa4b17f28ec2a4358e39f14eed66005be04513cedf8b8873b36b42d59d',
   });
 
+export const wasmMount = () =>
+  published('wasm-mount', '1.0.0-6', {
+    'bin/mount': 'f8f31463c893b65d821c497e7b868219d177e10b5a5a2c702da02bb955065ec6',
+    'bin/umount': 'cb816467d4981c875302e841da8a7a904ce251c3b816c4a4f17be65486de525b',
+  });
+
 export async function boot(t, options, install) {
   const kernel = await createNodeKernel({ users: 'off', ...options });
   t.after(() => kernel.terminate());
@@ -89,7 +95,7 @@ const guest = (imports, data, body) => `(module
           (select (i32.const 87) (i32.const 48) (i32.gt_u (local.get $digit) (i32.const 9)))))
       (global.set $out (i32.add (global.get $out) (i32.const 1)))
       (br_if $next (local.tee $left (i32.sub (local.get $left) (i32.const 1))))))
-  (func (export "__main_argc_argv") (param i32 i32) (result i32)
+  (func (export "main") (export "__main_argc_argv") (param i32 i32) (result i32)
     ${body}
     (i32.store (i32.const 512) (i32.const ${OUT}))
     (i32.store (i32.const 516) (i32.sub (global.get $out) (i32.const ${OUT})))
@@ -102,7 +108,9 @@ export async function runGuest(kernel, { imports, data = '', body, glue = 'zip',
   mod.destroy();
   await kernel.writeFile(
     '/node_modules/guest/main.js',
-    await kernel.readFile(`/node_modules/@ai-ecoverse/wasm-zip/bin/${glue}`)
+    typeof glue === 'string'
+      ? await kernel.readFile(`/node_modules/@ai-ecoverse/wasm-zip/bin/${glue}`)
+      : glue
   );
   const slicc = { abi: 'emscripten', commands: { guest: { glue: 'main.js', wasm: 'main.wasm' } } };
   await kernel.writeFile('/node_modules/guest/package.json', JSON.stringify({ slicc }));

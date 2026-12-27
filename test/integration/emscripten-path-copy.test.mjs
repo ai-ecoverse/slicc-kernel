@@ -13,7 +13,8 @@ const probe = `(module
   (global $word (mut i32) (i32.const 0))
   (global $budget (mut i32) (i32.const 1024))
   (global $padding (mut i32) (i32.const -1))
-  (data (i32.const 1024) "x\\e9\\00y!")
+  (data (i32.const 1024) "x\\c3\\a9\\00y!")
+  (data (i32.const 1040) "x\\e9\\00y!")
   (func (export "emscripten_stack_get_free") (result i32) (global.get $budget))
   (func (export "__wasm_call_ctors"))
   (func (export "__funcs_on_exit"))
@@ -70,7 +71,7 @@ test('a checked Emscripten path reserves and restores one stack slot containing 
   assert.equal(r.status, 0, `status ${r.status}: ${r.stderr}`);
 });
 
-test('the JS path snapshot and the unwrapped glue decode a short incomplete UTF-8 pathname identically', async (t) => {
+test('the JS path snapshot and the unwrapped glue read a short name alike, and refuse one that is not UTF-8', async (t) => {
   const kernel = await createNodeKernel({ users: 'off' });
   t.after(() => kernel.terminate());
   const withoutBounds = probe
@@ -86,6 +87,8 @@ test('the JS path snapshot and the unwrapped glue decode a short incomplete UTF-
       (if (call $mkdir (i32.const -100) (i32.const 1024) (i32.const 511)) (then (return (i32.const 1))))
       (if (call $access (i32.const -100) (i32.const 1024) (i32.const 0) (i32.const 0)) (then (return (i32.const 2))))
       (if (global.get $allocs) (then (return (i32.const 3))))
+      (if (i32.ne (call $mkdir (i32.const -100) (i32.const 1040) (i32.const 511)) (i32.const -25)) (then (return (i32.const 4))))
+      (if (i32.ne (call $access (i32.const -100) (i32.const 1040) (i32.const 0) (i32.const 0)) (i32.const -25)) (then (return (i32.const 5))))
       (i32.const 0)))`;
   const wabt = await wabtInit();
   const mod = wabt.parseWat('short-name.wat', src);
