@@ -792,6 +792,7 @@ export interface PlanningChild {
   dumpable: boolean;
   moved: boolean;
   directory: HeldDirectory | undefined;
+  attrs: Pick<SpawnAttributes, 'pgid' | 'session'>;
 }
 
 export interface Dispositions {
@@ -1255,7 +1256,13 @@ export class WasmProcess {
       cred,
       dumpable,
       processes: (viewer) =>
-        listing?.(viewer, { pid, dumpable, moved: state.moved, directory: state.held?.dir }) ?? {
+        listing?.(viewer, {
+          pid,
+          dumpable,
+          moved: state.moved,
+          directory: state.held?.dir,
+          attrs,
+        }) ?? {
           boot: 0,
           processes: [],
         },

@@ -647,6 +647,7 @@ function initialInfo(pid: number, cred: Readonly<Cred>, rootId: string | undefin
     ppid: INIT_PID,
     pgid: pid,
     sid: pid,
+    tpgid: -1,
     cred,
     ...(rootId && { root: { id: rootId } }),
     argv: [],
@@ -4530,6 +4531,7 @@ export class Launcher {
         ppid: shown(root.ppid),
         pgid: member.pgid,
         sid: member.sid,
+        tpgid: this.jobs.foregroundOf(member.pid),
         ...this.procLinks(member.pid, described, viewer, cred, self === root.pid),
         started: (this.described.get(root.pid) ?? described).started,
         state: this.stateOf(member.pid),
@@ -4900,9 +4902,19 @@ export class Launcher {
       ...this.list(cred, child.pid),
       {
         ...this.childInfo(child.pid, pid, cred, inherited, child.directory),
+        ...this.childJob(child, pid),
         ...(!child.dumpable && { dumpable: false as const }),
       },
     ];
+  }
+
+  private childJob(
+    { pid, attrs }: PlanningChild,
+    ppid: number
+  ): Partial<Pick<ProcessInfo, 'pgid' | 'sid' | 'tpgid'>> {
+    if (attrs.session) return {};
+    const pgid = attrs.pgid === undefined ? this.jobs.pgidOf(ppid) : attrs.pgid || pid;
+    return { pgid, sid: this.jobs.sidOf(ppid), tpgid: this.jobs.foregroundOf(ppid) };
   }
 
   private planningChild(

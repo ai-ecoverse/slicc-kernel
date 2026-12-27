@@ -171,7 +171,7 @@ export function pidStat(info: ProcessInfo, boot: number, state: string = info.st
     info.pgid,
     info.sid,
     ttyNumber(info.tty),
-    info.tty ? info.pgid : -1,
+    info.tpgid,
     0x400000,
     0,
     0,

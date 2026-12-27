@@ -7,6 +7,7 @@ export interface ProcessInfo {
   ppid: number;
   pgid: number;
   sid: number;
+  tpgid: number;
   argv: string[];
   exe?: string;
   root?: { id: string; version?: number } | { denied: true };
