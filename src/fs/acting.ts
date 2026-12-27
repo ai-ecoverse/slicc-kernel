@@ -23,7 +23,8 @@ const lost = (err: unknown): boolean =>
 
 let warned = false;
 
-function givenUp(path: string): Error {
+function givenUp(path: string, err?: unknown): unknown {
+  if (codeOf(err) === 'EBUSY') return err;
   if (!warned) {
     warned = true;
     console.warn(
@@ -65,7 +66,8 @@ export async function acting<C extends Targets, T>(
   asked: readonly string[],
   check: () => Promise<C>,
   act: (target: C) => Promise<T>,
-  done?: (target: C) => void
+  done?: (target: C) => void,
+  before?: (target: C) => Promise<() => void>
 ): Promise<T> {
   let known: { target: C; gen: number } | undefined;
   for (let tries = 1; tries <= TRIES; tries++) {
@@ -73,7 +75,8 @@ export async function acting<C extends Targets, T>(
     const first = known ?? { gen, target: await steady(claims, asked, check) };
     known = undefined;
     const { names = [], files = [] } = first.target;
-    const result = await claims.claimed(names, files, async () => {
+    const release = await before?.(first.target);
+    const turn = claims.claimed(names, files, async () => {
       let { target } = first;
       if (pathsOf(target).some((path) => claims.changedSince(path, first.gen))) {
         const now = claims.generation();
@@ -88,12 +91,13 @@ export async function acting<C extends Targets, T>(
       } catch (err) {
         if (!lost(err)) throw err;
         if (tries < TRIES) return MOVED;
-        throw givenUp(asked[0] as string);
+        throw givenUp(asked[0] as string, err);
       } finally {
         for (const name of names) claims.touch(name, target.left?.includes(name));
         done?.(target);
       }
     });
+    const result = await turn.finally(release);
     if (result !== MOVED) return result;
   }
   throw givenUp(asked[0] as string);

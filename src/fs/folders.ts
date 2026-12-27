@@ -93,6 +93,7 @@ const KERNEL_ONLY = [
   'pauseHolds',
   'peerHolds',
   'peerKeeps',
+  'askPeers',
   'peers',
   'programs',
   'protect',

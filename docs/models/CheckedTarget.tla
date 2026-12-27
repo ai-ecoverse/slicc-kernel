@@ -22,6 +22,10 @@
    PathMarks.after ends the wait with EBUSY (FixStuck). It looks along the
    whole chain of older claims, not only at the ones i waits for (FixChain).
 
+   Other tabs: a rename or removal asks the tabs that hold the file between
+   Check and Claim (UnlinkedKeeper.askPeers, RemoteWatch), so no turn is held
+   during that wait. Here it is time between the two steps.
+
    Turns: names wait for names only with users: 'enforce', which is what is
    modelled; in the other modes only names and files wait for each other.
    Not modelled: a mark also says whether a name was only left (removed, or the
@@ -35,7 +39,7 @@
    claim here and are out of scope.
 
    Code:
-     src/fs/acting.ts acting 138cfbd4
+     src/fs/acting.ts acting e4f7df90
      src/fs/acting.ts looking 2d148faf
      src/fs/acting.ts steady a83f5ff0
      src/fs/unlinked.ts clash 1cbe8a95

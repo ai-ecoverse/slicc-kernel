@@ -185,6 +185,13 @@ export class PathMarks {
     return this.claimed([], [path], op);
   }
 
+  async free(names: readonly string[]): Promise<void> {
+    const asked = names.map((at) => ({ at, top: this.topOf(at) }));
+    const claim = { names: asked, files: [] };
+    const older = [...this.claims].filter((other) => clash(claim, other, this.turns()));
+    if (older.length > 0) await this.after(older, names[0] as string);
+  }
+
   async landed(path: string): Promise<void> {
     if (!this.inFlight(path)) return;
     await new Promise<void>((resolve) => {
@@ -294,6 +301,18 @@ interface Send {
 export interface PeerKept {
   whole: boolean;
   undoing<T>(op: () => Promise<T>): Promise<T>;
+}
+
+interface Heard {
+  readonly at: number;
+  readonly asked: ReadonlyArray<{ tab: string; paths: string[] }>;
+  readonly answers: readonly boolean[];
+}
+
+const ASKS = 8;
+
+function unheard(path: string): Error {
+  return Object.assign(fsError('EBUSY', `${path}: open in another tab`), { outdated: true });
 }
 
 export const PEER_RM_MS = 1000;
@@ -452,8 +471,24 @@ export class UnlinkedKeeper {
     claimed = false
   ): KernelFs {
     const keeper = this;
-    const naming = (paths: readonly string[], op: () => Promise<void>) =>
-      claimed ? op() : keeper.marks.namingOperation(paths, op);
+    const naming = async (
+      [target, from]: readonly [string, string?],
+      valid: () => Promise<boolean>,
+      op: () => Promise<void>
+    ): Promise<void> => {
+      if (claimed) return op();
+      const names = from === undefined ? [target] : [from, target];
+      for (let tries = 1; ; tries++) {
+        const release = await keeper.askPeers(target, from, valid);
+        try {
+          return await keeper.marks.namingOperation(names, op);
+        } catch (err) {
+          if (tries >= ASKS || !(err as { outdated?: unknown } | null)?.outdated) throw err;
+        } finally {
+          release();
+        }
+      }
+    };
     const made = async <T>(path: string, op: () => Promise<T>): Promise<T> => {
       try {
         return await op();
@@ -524,10 +559,9 @@ export class UnlinkedKeeper {
       lstat: (path) => unreplaced(path, async () => counted(await fs.lstat(path))),
       async rm(path, options) {
         const target = await entryKey(fs.resolvePath('/', path));
-        await naming([target], async () => {
-          const kept = await keeper.peerKeep(target, false, () =>
-            keeper.removable(target, options)
-          );
+        const valid = () => keeper.removable(target, options);
+        await naming([target], valid, async () => {
+          const kept = await keeper.peerKeep(target, valid);
           if (kept.whole) return kept.undoing(async () => undefined);
           await kept.undoing(() =>
             replace(
@@ -547,12 +581,14 @@ export class UnlinkedKeeper {
           [from, to].map((p) => entryKey(fs.resolvePath('/', p)))
         );
         const beforeKeep = check && (() => check(fs));
-        await naming([source, target], async () => {
-          if (target === source) return move();
-          const kept = await keeper.peerKeep(target, true, async () => {
-            if (beforeKeep) await beforeKeep();
-            return keeper.renamable(source, target);
-          });
+        if (target === source)
+          return claimed ? move() : keeper.marks.namingOperation([source, target], move);
+        const valid = async () => {
+          if (beforeKeep) await beforeKeep();
+          return keeper.renamable(source, target);
+        };
+        await naming([target, source], valid, async () => {
+          const kept = await keeper.peerKeep(target, valid);
           await kept.undoing(() =>
             keeper.marks.around(
               [source],
@@ -566,6 +602,14 @@ export class UnlinkedKeeper {
           );
         });
       }),
+      askPeers: async (to, { from, recursive = false }) => {
+        const target = await entryKey(fs.resolvePath('/', to));
+        const source = from && (await entryKey(fs.resolvePath('/', from)));
+        if (source === target) return () => undefined;
+        const valid = () =>
+          source ? keeper.renamable(source, target) : keeper.removable(target, { recursive });
+        return keeper.askPeers(target, source, valid);
+      },
       mkdir: (path, options) => made(path, () => fs.mkdir(path, options)),
       link: (from, to, ...rest) => made(to, () => fs.link(from, to, ...rest)),
       ...(fs.createExclusive && {
@@ -760,34 +804,74 @@ export class UnlinkedKeeper {
     return this.keptFile(hidden, { refs });
   }
 
+  private readonly heard = new Map<string, Heard[]>();
+
+  private peerHolders(target: string) {
+    const { peers } = this;
+    if (!peers?.shared() || this.rootOf(target) !== '/') return [];
+    return peers.heldWithin(target).filter((holder) => holder.instance !== undefined);
+  }
+
+  private letGo({ asked }: Pick<Heard, 'asked'>): void {
+    for (const { tab, paths } of asked)
+      void this.peers?.ask(tab, { kept: { items: [], paths } }, PEER_RM_MS);
+  }
+
+  async askPeers(target: string, from: string | undefined, valid: () => Promise<boolean>) {
+    const none = () => undefined;
+    if (this.peerHolders(target).length === 0) return none;
+    await this.marks.free(from === undefined ? [target] : [from, target]);
+    if (!(await valid().catch(() => false))) return none;
+    const tabs = Map.groupBy(this.peerHolders(target), ({ tab }) => tab);
+    if (tabs.size === 0) return none;
+    const asked = [...tabs].map(([tab, holders]) => ({ tab, paths: holders.map((h) => h.path) }));
+    const at = performance.now();
+    const cap = from === undefined ? PEER_RM_MS : PEER_RENAME_MS;
+    const peers = this.peers as PeerKeeps;
+    const answers = await Promise.all(
+      asked.map(({ tab, paths }) => peers.ask(tab, { keeping: { paths } }, cap))
+    );
+    const mine = { at, asked, answers };
+    if (from !== undefined && answers.includes(false)) {
+      this.letGo(mine);
+      throw fsError('EBUSY', `${target}: open in another tab that did not answer`);
+    }
+    this.heard.set(target, [...(this.heard.get(target) ?? []), mine]);
+    return () => {
+      if (this.taken(target, mine)) this.letGo(mine);
+    };
+  }
+
+  private taken(target: string, one: Heard): boolean {
+    const all = this.heard.get(target) ?? [];
+    const left = all.filter((other) => other !== one);
+    if (left.length > 0) this.heard.set(target, left);
+    else this.heard.delete(target);
+    return left.length < all.length;
+  }
+
   async peerKeep(
     target: string,
-    over: boolean,
     valid: () => Promise<boolean> = async () => true
   ): Promise<PeerKept> {
     const none: PeerKept = { whole: false, undoing: (op) => op() };
-    const peers = this.peers;
-    if (!peers?.shared() || this.rootOf(target) !== '/') return none;
-    const held = peers.heldWithin(target).filter((holder) => holder.instance !== undefined);
-    if (held.length === 0 || !(await valid())) return none;
-    const tabs = new Map<string, typeof held>();
-    for (const holder of held) tabs.set(holder.tab, [...(tabs.get(holder.tab) ?? []), holder]);
-    const asked = [...tabs].map(([tab, holders]) => {
-      const paths = holders.map((holder) => holder.path);
-      return { tab, holders, paths };
-    });
-    const heard = await Promise.all(
-      asked.map(({ tab, paths }) =>
-        peers.ask(tab, { keeping: { paths } }, over ? PEER_RENAME_MS : PEER_RM_MS)
-      )
-    );
-    if (over && heard.includes(false)) {
-      for (const { tab, paths } of asked)
-        void peers.ask(tab, { kept: { items: [], paths } }, PEER_RM_MS);
-      throw fsError('EBUSY', `${target}: open in another tab that did not answer`);
-    }
+    if (this.peerHolders(target).length === 0 || !(await valid())) return none;
+    const held = this.peerHolders(target);
+    const known = ({ asked, at }: Heard) =>
+      performance.now() - at <= PEER_RENAME_MS &&
+      held.every((h) => asked.some(({ tab, paths }) => tab === h.tab && paths.includes(h.path)));
+    const heard = this.heard.get(target)?.find(known);
+    if (held.length > 0 && !heard) throw unheard(target);
+    if (!heard) return none;
+    this.taken(target, heard);
+    const asked = heard.asked.map(({ tab, paths }) => ({
+      tab,
+      paths,
+      holders: held.filter((holder) => holder.tab === tab),
+    }));
     const { whole, sends, shared } = await this.setAside(target, asked);
-    return { whole, undoing: (op) => this.undoing(op, peers, sends, heard, shared) };
+    const peers = this.peers as PeerKeeps;
+    return { whole, undoing: (op) => this.undoing(op, peers, sends, heard.answers, shared) };
   }
 
   private async setAside(

@@ -148,6 +148,18 @@ export async function claimedCall(
   };
   const asked = method === 'rename' ? [at(0), at(1)] : [at(method === 'symlink' ? 1 : 0)];
   const own = { ...g, fs: acts };
-  await acting(claims, asked, check, (found) => act(own, acts, method, args, found, owners));
+  const before = async ({ path, names = [] }: Target) => {
+    const how = method === 'rename' ? { from: path } : { recursive: true };
+    return (await acts.askPeers?.(names.at(-1) as string, how)) ?? (() => undefined);
+  };
+  const leaves = method === 'rename' || method === 'rm';
+  await acting(
+    claims,
+    asked,
+    check,
+    (found) => act(own, acts, method, args, found, owners),
+    undefined,
+    leaves ? before : undefined
+  );
   return true;
 }

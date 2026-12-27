@@ -1773,9 +1773,16 @@ async function claimedOp(
   };
   if (LOOKING.has(req.op)) return looking(claims, asked, check, serve);
   const opened = req.op === 'create' && req.opening === true;
-  return acting(claims, asked, check, serve, ({ resolved }) => {
+  const done = ({ resolved }: Served) => {
     if (opened && resolved) entry.created?.add(path, resolved.path);
-  });
+  };
+  const before = async ({ resolved, names = [] }: Served) => {
+    const how = req.op === 'rename' ? { from: names[0] as string } : { recursive: req.op === 'rm' };
+    const ask = resolved?.entry.fs.askPeers;
+    return (await ask?.(names.at(-1) as string, how)) ?? (() => undefined);
+  };
+  const leaves = req.op === 'rename' || REMOVALS.has(req.op);
+  return acting(claims, asked, check, serve, done, leaves ? before : undefined);
 }
 
 async function identifiedOp(
