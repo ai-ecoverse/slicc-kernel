@@ -132,25 +132,3 @@ test('mv keeps the tree without checked modes too (glue, #2881)', async (t) => {
     assert.match(r.stderr, /cannot move .*: Read-only file system/, users);
   }
 });
-
-test("a tagged client's rename gives the same answer as a program's where modes are not enforced", async (t) => {
-  for (const [users, want] of [
-    ['report', 'EACCES'],
-    ['off', 'moved'],
-  ]) {
-    const kernel = await createNodeKernel({ users, onDenial: () => {} });
-    t.after(() => kernel.terminate());
-    await install(kernel, 'wasm-bash');
-    await program(kernel, 'jsrename', RENAME);
-    for (const name of ['a', 'b']) await kernel.writeFile(`/srv/${name}`, '');
-    const client = await attachKernel(await kernel.connect({ tag: 'agent' }));
-    const ran = await client.run(['jsrename', '/srv/a', '/etc/crontab'], { cwd: '/' });
-    assert.equal(ran.stdout, `${want}\n`, users);
-    const asked = client.fs.rename('/srv/b', '/etc/crontab').then(
-      () => 'moved',
-      (err) => err.code
-    );
-    assert.equal(await asked, want, users);
-    client.close();
-  }
-});

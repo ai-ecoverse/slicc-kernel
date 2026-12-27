@@ -133,6 +133,7 @@ export interface Guard {
   links?: number | undefined;
   folders?: Folders | undefined;
   reported?: Set<string>;
+  changing?: (op: string, path: string) => void;
 }
 
 export function operationGuard(g: Guard | undefined): Guard | undefined {
@@ -177,6 +178,7 @@ async function fencedNames(g: Guard, path: string, follow: boolean): Promise<str
 }
 
 async function fence(g: Guard, op: string, path: string, follow = true): Promise<void> {
+  g.changing?.(op, normalizePath(path));
   if (!g.pid || !g.dac.fenced(g.pid, '/')) return;
   const names = await fencedNames(g, path, follow);
   if (!names.some((name) => g.dac.fenced(g.pid, name))) return;
@@ -221,6 +223,7 @@ export async function need(
 ): Promise<Walked> {
   if (want & W_OK && shown === path) await fence(g, op, path);
   const walked = await access(g.fs, g.cred, path, want, linked(g, options));
+  if (want & W_OK) g.changing?.(op, walked.path);
   if (walked.denied !== undefined) deny(g, op, walked.link ? walked.denied : shown);
   else if (want & R_OK && g.fs.commandTarget) await readsAs(g, op, walked.path, shown);
   return walked;
@@ -343,6 +346,7 @@ export async function inParent(
 ): Promise<void> {
   await fence(g, op, path, false);
   const dir = await parentAccess(g, parentOf(path));
+  g.changing?.(op, entryIn(dir, path));
   if (old !== true) return destinationIn(g, op, path, dir, old);
   if (dir.denied === undefined) {
     if (dir.perm && (await readonlyParent(g.fs, dir.path))) throw fsError('EROFS', path);
@@ -651,6 +655,7 @@ export async function creatable(
 ): Promise<void> {
   await fence(g, op, path);
   const target = await need(g, op, path, 0);
+  g.changing?.(op, target.path);
   if (generatedDev(target.path)) throw fsError('ENOENT', path);
   if (target.denied !== undefined) return;
   const parent = await parentAccess(g, parentOf(target.path), refreshed);

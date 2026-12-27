@@ -161,6 +161,14 @@ async function refuseCron(
   }
 }
 
+function cronFence({ dac, cred, tag }: Guard): NonNullable<Guard['changing']> {
+  return (op, path) => {
+    if (!cronPath(path)) return;
+    const tagged = tag === undefined ? {} : { tag };
+    dac.fence({ pid: 0, uid: cred.euid, op, path, errno: 'EACCES', ...tagged });
+  };
+}
+
 async function clientFs(
   l: Launcher,
   { tag, withheld }: ClientHost,
@@ -173,9 +181,10 @@ async function clientFs(
   }
   const folders = withheld?.folders;
   const fs = l.fsFor(tag, folders);
-  const fenced = withheld || (l.dac && tag !== undefined && method === 'rename');
-  if (fenced) await refuseCron(l, self, { tag, withheld }, req);
-  const guard = guardFor(l, self, tag, folders);
+  if (withheld) await refuseCron(l, self, { tag, withheld }, req);
+  const plain = guardFor(l, self, tag, folders);
+  const fenced = tag !== undefined && method in CRON_CHANGES;
+  const guard = plain && fenced ? { ...plain, changing: cronFence(plain) } : plain;
   if (withheld?.writes && method === 'readFile') {
     const bytes = fresh(await l.readRegular(String(args[0]), guard, folders));
     return { result: bytes, transfer: [bytes.buffer] };
