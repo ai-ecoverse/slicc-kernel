@@ -44,9 +44,9 @@
    src/fs/opfs.ts OpfsFs.copyInto bae1e062
    src/fs/opfs.ts OpfsFs.rm 536fd2c0
    src/fs/opfs.ts OpfsFs.orphans 5b642d37
-   src/fs/opfs.ts OpfsFs.finishRename 577b8929
+   src/fs/opfs.ts OpfsFs.finishRename ff3f0aa4
    src/fs/opfs.ts OpfsFs.replayRecord 0ec0f594
-   src/fs/opfs.ts OpfsFs.deferReplay bae127d0
+   src/fs/opfs.ts OpfsFs.deferReplay 34689f5e
    src/fs/opfs.ts OpfsFs.reservedOp 89ed1144
    src/fs/orphan-pass.ts OrphanPass.dispatch a1cfb7bc
    src/fs/orphan-pass.ts OrphanPass.end 64dce890

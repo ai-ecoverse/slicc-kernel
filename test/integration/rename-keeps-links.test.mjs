@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { allThere, journal, prepared, whole } from './rename-cut-short.mjs';
+import { allThere, clock, journal, prepared, whole } from './rename-cut-short.mjs';
 import {
   BOB,
   due,
@@ -49,10 +49,6 @@ const MAKES = {
       assert.equal(await fs.readFile(`${at}/theirs`), "bob's");
     },
   },
-};
-
-const settled = async (fs) => {
-  while (fs.nudged.size > 0) await new Promise((resolve) => setTimeout(resolve, 0));
 };
 
 async function topOf(fs) {
@@ -122,7 +118,6 @@ for (const [how, route, existing] of JOURNALED)
             );
             assert.ok(['made', 'EBUSY'].includes(code), `${when}: ${code}`);
             if (code === 'EBUSY') busy++;
-            await settled(fs);
             await allThere(srv, when);
             await due(meta);
             const later = start();
@@ -136,7 +131,8 @@ for (const [how, route, existing] of JOURNALED)
     });
 
 for (const [how, route, existing] of JOURNALED.filter(([, { moves }]) => moves === 'all'))
-  test(`a program that made one of the names again too early makes it at its second try, once there is room, and the rename is finished by then: ${how}`, async (t) => {
+  test(`a program that made one of the names again too early makes it once there has been room for a few seconds, and the rename is finished by then: ${how}`, async (t) => {
+    const { skip } = clock(t);
     let tried = 0;
     for (let write = 1, hit = true; hit; write++) {
       const all = await prepared(t, route, { existing });
@@ -151,7 +147,7 @@ for (const [how, route, existing] of JOURNALED.filter(([, { moves }]) => moves =
       if (first === 'made') continue;
       tried++;
       assert.equal(first, 'EBUSY');
-      await settled(cut.fs);
+      skip(3000);
       await cut.fs.mkdir('/srv/old', BOBS);
       await whole(cut.fs, '/srv/new', ino);
       assert.deepEqual(await cut.fs.readdir('/srv/old'), []);

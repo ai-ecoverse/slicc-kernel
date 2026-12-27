@@ -141,15 +141,15 @@
      src/fs/opfs.ts OpfsFs.cleanSource 2579776e
      src/fs/opfs.ts OpfsFs.duplicate fa37f0d9
      src/fs/opfs.ts OpfsFs.copyBytes 4a7c450e
-     src/fs/opfs.ts OpfsFs.deferReplay bae127d0
-     src/fs/opfs.ts OpfsFs.nudgeReplay 538fcbe2
+     src/fs/opfs.ts OpfsFs.deferReplay 34689f5e
+     src/fs/opfs.ts OpfsFs.nudgeReplay 721d1f0e
      src/fs/opfs.ts OpfsFs.retrySource 199dc525
      src/fs/opfs.ts OpfsFs.syncSourceReservation d5f850c4
      src/fs/opfs.ts OpfsFs.reservedOp 89ed1144
      src/fs/opfs.ts OpfsFs.intend e5bc16e5
      src/fs/opfs.ts OpfsFs.finishRenames 8a7725bd
      src/fs/opfs.ts OpfsFs.replayWithLock 5362b0b7
-     src/fs/opfs.ts OpfsFs.finishRename 577b8929
+     src/fs/opfs.ts OpfsFs.finishRename ff3f0aa4
      src/fs/opfs.ts OpfsFs.replayRecord 0ec0f594
      src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4
      src/fs/opfs.ts OpfsFs.reconcile f754c117

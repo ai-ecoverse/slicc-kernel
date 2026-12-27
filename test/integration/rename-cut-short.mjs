@@ -92,4 +92,15 @@ export async function whole(fs, at, ino) {
   assert.equal((await fs.stat(at)).ino, ino);
 }
 
+export function clock(t) {
+  const now = Date.now;
+  let ahead = 0;
+  t.mock.method(Date, 'now', () => now.call(Date) + ahead);
+  return {
+    skip: (ms) => {
+      ahead += ms;
+    },
+  };
+}
+
 export const journal = async (meta) => (await meta.under(JOURNAL)).filter(({ rename }) => rename);
