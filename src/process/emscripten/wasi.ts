@@ -216,6 +216,7 @@ export function wasiImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
         mem.bytes(at + bytes.length, 1)[0] = 0;
         at += bytes.length + 1;
       }
+      ctx.environ?.filled(envp);
       return 0;
     },
     clock_time_get: (id: number, _precision: bigint, out: number) => {

@@ -9,6 +9,7 @@ import type { SignalGate } from '../process-signals.ts';
 import type { WasiHost } from '../wasi/wasi-host.ts';
 import type { WasiMemory } from '../wasi/wasi-memory.ts';
 import type { EmCwd } from './cwd.ts';
+import type { Environ } from './environ.ts';
 import type { Reentry, WasmExport } from './reentry.ts';
 
 export type Kernel = ProcessSys & PtyKernel & LockKernel;
@@ -44,6 +45,7 @@ export interface EmContext {
   readonly pid: number;
   ppid: number;
   readonly credAbi: boolean;
+  environ?: Environ;
   statfs(path: string): SyncFsUsage | null;
   readonly quit: { atExit: boolean; failed: boolean };
   call(req: WasmSyscall): unknown;

@@ -24,6 +24,7 @@ import { sysfsBridge } from '../wasi/wasi-sysfs.ts';
 import type { EmContext, EmExports } from './context.ts';
 import { EmCwd } from './cwd.ts';
 import { dnsImports } from './dns.ts';
+import { Environ } from './environ.ts';
 import { EM, EmError } from './errno.ts';
 import { exceptionImports, missingExceptionExports } from './exceptions.ts';
 import { fdImports } from './fds.ts';
@@ -32,6 +33,7 @@ import { EmFork } from './fork.ts';
 import { putString } from './layout.ts';
 import { invoke, invokeImports, LONGJMP } from './longjmp.ts';
 import { mmapImport } from './mmap.ts';
+import { mountImports } from './mount.ts';
 import { netImports } from './net.ts';
 import { procImports } from './proc.ts';
 import { pthreadImports } from './pthread.ts';
@@ -124,9 +126,9 @@ function missingImports(module: WebAssembly.Module, imports: WebAssembly.Imports
   return missing;
 }
 
-function importsCred(module: WebAssembly.Module): boolean {
+function importsEnv(module: WebAssembly.Module, name: string): boolean {
   for (const imp of WebAssembly.Module.imports(module)) {
-    if (imp.module === 'env' && imp.name === 'slicc_cred_js') return true;
+    if (imp.module === 'env' && imp.name === name) return true;
   }
   return false;
 }
@@ -280,6 +282,7 @@ export function buildImports(
     ...procImports(ctx, { seeded: rt.seeded, raise: (sig) => rt.raise(sig) }),
     ...timeImports(ctx),
     ...netImports(ctx),
+    ...mountImports(ctx),
     ...mmapImport(ctx),
     ...dnsImports(ctx),
     ...pthreadImports(ctx),
@@ -403,7 +406,7 @@ export async function runEmscriptenProcess(
     reentry: rt.reentry,
     pid: init.pid,
     ppid: id.ppid,
-    credAbi: importsCred(init.program.module),
+    credAbi: importsEnv(init.program.module, 'slicc_cred_js'),
     statfs: (path) => raw.statfs?.(path) ?? null,
     quit: { atExit: false, failed: false },
     call,
@@ -415,6 +418,7 @@ export async function runEmscriptenProcess(
   };
   rt.ctx = ctx;
   const { module } = init.program;
+  if (importsEnv(module, '_emscripten_system')) ctx.environ = new Environ(ctx);
   const imports = buildImports(ctx, rt, module);
   imports.env = rootWalk.imports(imports.env!);
   imports.wasi_snapshot_preview1 = rootWalk.imports(imports.wasi_snapshot_preview1!);
@@ -444,6 +448,7 @@ export async function runEmscriptenProcess(
   rt.fork = new EmFork(ctx);
   try {
     rt.up = true;
+    ctx.environ?.starting();
     const ctors = instance.exports.__wasm_call_ctors;
     if (typeof ctors === 'function') rt.enter('__wasm_call_ctors', ctors as WasmExport, []);
     if (init.fork) {
