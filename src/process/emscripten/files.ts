@@ -93,7 +93,6 @@ interface Listing {
 
 export interface FilesState {
   listings: WeakMap<object, { listing: Listing; pos: number }>;
-  mounts?: Set<string>;
 }
 
 export function fdAlias(ctx: EmContext, path: string): number | undefined {
@@ -1011,25 +1010,14 @@ function mountOf(dir: string): string {
 
 const OWN_MOUNTS: ReadonlySet<string> = new Set(['dev', 'proc', 'sys']);
 
-function mountPoints(ctx: EmContext, state: FilesState): Set<string> {
-  if (state.mounts) return state.mounts;
-  const fs = ctx.host.o.fs;
-  const out = new Set<string>(['/dev', '/proc', '/sys']);
-  let names: string[] = [];
+function fixedPoint(fs: Pick<EmContext['host']['o']['fs'], 'lstat'>, path: string): boolean {
+  if (OWN_MOUNTS.has(path.slice(1))) return true;
+  if (!EMSCRIPTEN_FIXED_DIRS.includes(path)) return false;
   try {
-    names = fs.readdir('/');
-  } catch {}
-  for (const name of [...names, 'usr', 'bin']) {
-    if (!name || name.includes('/') || OWN_MOUNTS.has(name)) continue;
-    try {
-      if (fs.stat(`/${name}`).isDirectory) out.add(`/${name}`);
-    } catch {}
+    return fs.lstat(path).isDirectory;
+  } catch {
+    return false;
   }
-  try {
-    if (fs.stat('/dev/shm').isDirectory) out.add('/dev/shm');
-  } catch {}
-  state.mounts = out;
-  return out;
 }
 
 const FIXED_LEAVES = new Set([
@@ -1047,7 +1035,7 @@ function physicalEntry(
     : joinName(physicalPath(fs, parent), path.slice(path.lastIndexOf('/') + 1));
 }
 
-function removeDir(ctx: EmContext, state: FilesState, path: string): void {
+function removeDir(ctx: EmContext, path: string): void {
   const fs = ctx.host.o.fs;
   const name = path.slice(path.lastIndexOf('/') + 1);
   const entry = FIXED_LEAVES.has(name) ? physicalEntry(fs, path) : path;
@@ -1057,22 +1045,14 @@ function removeDir(ctx: EmContext, state: FilesState, path: string): void {
     throw new EmError(EM.BUSY);
   }
   fs.rmdir(entry);
-  state.mounts?.delete(entry);
 }
 
-function renamePath(
-  ctx: EmContext,
-  state: FilesState,
-  from: string,
-  to: string,
-  directory: boolean
-): void {
+function renamePath(ctx: EmContext, from: string, to: string, directory: boolean): void {
   const fs = ctx.host.o.fs;
   const { fds } = ctx.host;
-  const points = mountPoints(ctx, state);
   const source = physicalEntry(fs, from);
   const target = physicalEntry(fs, to);
-  if (points.has(source) || points.has(target)) {
+  if (fixedPoint(fs, source) || fixedPoint(fs, target)) {
     fs.lstat(source);
     throw new EmError(EM.BUSY);
   }
@@ -1599,14 +1579,14 @@ function moreFileImports(
           lookup(ctx, od, `${within(from)}.`);
           lookup(ctx, nd, `${within(to)}.`);
         }
-        return void renamePath(ctx, state, source, target, directory);
+        return void renamePath(ctx, source, target, directory);
       }
       parentsOf(ctx, od, from);
       parentsOf(ctx, nd, to);
       throw new EmError(EM.BUSY);
     }),
     __syscall_rmdir: negated((p: number) =>
-      removeDir(ctx, state, named(ctx, AT_FDCWD, str(p), EM.INVAL, EM.NOTEMPTY))
+      removeDir(ctx, named(ctx, AT_FDCWD, str(p), EM.INVAL, EM.NOTEMPTY))
     ),
     __syscall_symlinkat: negated((target: number, dirfd: number, p: number) => {
       const [to, raw] = [str(target), str(p)];
@@ -1637,7 +1617,7 @@ function moreFileImports(
         throw new EmError(st.isDirectory ? EM.ISDIR : EM.NOTDIR);
       }
       if (flags === 0) return void unlinkPath(ctx, named(ctx, dirfd, raw, EM.ISDIR));
-      removeDir(ctx, state, named(ctx, dirfd, raw, EM.INVAL, EM.NOTEMPTY));
+      removeDir(ctx, named(ctx, dirfd, raw, EM.INVAL, EM.NOTEMPTY));
     }),
     __syscall_utimensat: negated((dirfd: number, p: number, ptr: number, flags: number) => {
       const raw = p ? str(p) : '';
