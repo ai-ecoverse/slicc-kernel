@@ -192,7 +192,7 @@ export interface SpawnWasmOptions {
     created: boolean
   ) => Promise<void> | undefined;
   renameSeq?: (from: string, to: string) => number | undefined;
-  mounts?: () => MountLine[];
+  mounts?: (viewer: Cred) => Promise<MountLine[]>;
   binfmts?: (viewer: Cred) => Promise<BinfmtLine[]>;
   mount?: WasmProcessOptions['mount'];
   umount?: WasmProcessOptions['umount'];

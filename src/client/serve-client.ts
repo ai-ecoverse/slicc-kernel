@@ -371,8 +371,12 @@ function processes(l: Launcher, self: Account, folders: Folders | undefined): Pr
     }));
 }
 
-function mountsFor(l: Launcher, folders: Folders | undefined) {
-  return l.mounts.listed().filter(({ target }) => folders?.shows(target) ?? true);
+async function mountsFor(
+  l: Launcher,
+  self: Account,
+  folders: Folders | undefined
+): Promise<Answer> {
+  return { result: await l.mountsFor(credOf(self), folders, l.mounts.listed()) };
 }
 
 function killAs(
@@ -838,7 +842,7 @@ export function serveClient(port: MessagePortLike, host: ClientHost): ServedClie
       case 'umount':
         return { result: await l.umountAs(credOf(self as Account), req.target).then(() => true) };
       case 'mounts':
-        return { result: mountsFor(l, host.withheld?.folders) };
+        return mountsFor(l, self as Account, host.withheld?.folders);
       case 'dial':
         return dialFor(l, req, watches);
       case 'serve-cdp':

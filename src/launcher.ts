@@ -272,6 +272,7 @@ import {
   MountTable,
   type OpenedDriver,
 } from './mount/mount-fs.ts';
+import { shownSources } from './mount/shown-sources.ts';
 import {
   type MountCall,
   mountCall,
@@ -3789,6 +3790,11 @@ export class Launcher {
     return { ...this.offline, http, mount: refuse, umount: refuse };
   }
 
+  mountsFor(cred: Readonly<Cred>, folders?: Folders, all = this.mounts.list()) {
+    const mounts = all.filter(({ target }) => folders?.shows(target) ?? true);
+    return shownSources(mounts, this.execGuard(cred, 0, undefined, folders));
+  }
+
   private shownWithin(
     folders: Folders | undefined
   ): Pick<SpawnWasmOptions, 'mount' | 'umount' | 'mounts' | 'statfs' | 'renames' | 'binfmts'> {
@@ -3799,7 +3805,7 @@ export class Launcher {
     return {
       mount: refuse,
       umount: refuse,
-      mounts: () => this.mounts.list().filter(({ target }) => folders.shows(target)),
+      mounts: (viewer) => this.mountsFor(viewer, folders),
       statfs: async (path) => {
         if (!folders.shows(path)) throw fsError('ENOENT', path);
         return this.mounts.statfs(path);
@@ -4125,7 +4131,7 @@ export class Launcher {
           ? this.rootFs.announceHolds?.([[path, fid]], [], !created)
           : undefined,
       renameSeq: (from, to) => this.renameLog.seqOf(from, to),
-      mounts: () => this.mounts.list(),
+      mounts: (viewer) => this.mountsFor(viewer),
       binfmts: (viewer) => this.binfmtLines(viewer),
       jobs: this.jobs,
       ptys: this.ptys,
