@@ -828,6 +828,14 @@ function validDetached(req: SyncFsRequest): boolean {
   );
 }
 
+async function moveAccess(entry: SyncFsTokenEntry, path: string, g: Guard | undefined) {
+  if (g) await movable(g, path);
+  await entry.fs.mayChange?.(path, false, true);
+  const real = (await entry.fs.realpath?.(path, false)) ?? path;
+  if (entry.holdsMount?.(real)) throw syncError('EBUSY', path);
+  return done;
+}
+
 async function accessOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
   const g = guardOf(entry);
   if (req.detached) {
@@ -851,11 +859,7 @@ async function accessOp(entry: SyncFsTokenEntry, path: string, req: SyncFsReques
         : false
     );
   }
-  if (req.arg2 === 'move') {
-    if (g) await movable(g, path);
-    await entry.fs.mayChange?.(path, false, true);
-    return done;
-  }
+  if (req.arg2 === 'move') return moveAccess(entry, path, g);
   if (!g) return done;
   if (req.arg2 === 'resize') return resizeAccess(entry, path, req.handle ?? -1, g);
   if (req.arg2 === 'follow') return followed(g, path);
@@ -999,14 +1003,14 @@ async function runRename(
   if (preopened && fs.checkedRename) {
     try {
       await fs.checkedRename(source, to, async (view) => {
-        if (await samePreopen(view, preopened, from, to)) throw SAME_PREOPEN;
+        if (await samePreopen(view, entry, preopened, from, to)) throw SAME_PREOPEN;
       });
     } catch (err) {
       if (err === SAME_PREOPEN) return done;
       throw err;
     }
   } else {
-    if (preopened && (await samePreopen(fs, preopened, from, to))) return done;
+    if (preopened && (await samePreopen(fs, entry, preopened, from, to))) return done;
     await fs.rename(source, to);
   }
   entry.renamed?.(from, to);
@@ -1016,6 +1020,7 @@ async function runRename(
 
 async function samePreopen(
   fs: KernelFs,
+  { holdsMount }: Pick<SyncFsTokenEntry, 'holdsMount'>,
   preopened: NonNullable<SyncFsTokenEntry['preopened']>,
   from: string,
   to: string
@@ -1040,9 +1045,10 @@ async function samePreopen(
   const parent = parentOf(to);
   const dir = await fs.stat(parent);
   if (!dir.isDirectory) throw syncError('ENOTDIR', to);
-  if ((source.dev ?? 0) !== (dir.dev ?? 0)) throw syncError('EXDEV', to);
-  const physical = (await fs.realpath?.(parent, true)) ?? parent;
   const old = (await fs.realpath?.(from, false)) ?? from;
+  if ((source.dev ?? 0) !== (dir.dev ?? 0))
+    throw syncError(holdsMount?.(old) ? 'EBUSY' : 'EXDEV', to);
+  const physical = (await fs.realpath?.(parent, true)) ?? parent;
   if (physical === old || physical.startsWith(old === '/' ? '/' : old + '/'))
     throw syncError('EINVAL', to);
   if (dest && !dest.isDirectory) throw syncError('ENOTDIR', to);

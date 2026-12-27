@@ -2190,10 +2190,11 @@ function guardRenames(Fs: LiveMountFsApi): void {
 
 function checkMovable(Fs: LiveMountFsApi, from: string): void {
   const dir = Fs.lookupPath?.(from, { parent: true }).node as LiveFsNode | undefined;
-  if (!dir?.live) return;
-  const at = joinName(liveNodePath(dir), entryName(from));
+  const node = dir?.live ? dir : (Fs.lookupPath?.(from, { follow: false }).node as LiveFsNode);
+  if (!node?.live) return;
+  const at = liveNodePath(node);
   try {
-    liveBridge(dir).access?.(at, 0, 'move');
+    liveBridge(node).access?.(node === dir ? joinName(at, entryName(from)) : at, 0, 'move');
   } catch (err) {
     throw toErrno(Fs, err);
   }

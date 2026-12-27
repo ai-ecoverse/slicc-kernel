@@ -4122,6 +4122,7 @@ export class Launcher {
       held: this.held,
       unlinkGate: stack.unlinked.gate,
       replacements: stack.unlinked,
+      holdsMount: (path) => this.mounts.holds(path),
       statfs: (path) => this.mounts.statfs(path),
       renames: (since, held) => this.renameLog.since(since, held),
       fileId: (path) => (this.locks.shared?.() === true ? this.rootFileId(path) : undefined),

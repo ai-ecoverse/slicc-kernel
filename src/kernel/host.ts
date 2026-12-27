@@ -179,6 +179,7 @@ export interface SpawnWasmOptions {
   crontab?: WasmProcessOptions['crontab'];
   openFiles?: Set<VfsNodes>;
   nodes?: VfsNodes;
+  holdsMount?: (path: string) => boolean;
   statfs?: (path: string) => Promise<{ quota: number; usage: number } | undefined>;
   renames?: (
     since: number,
@@ -621,6 +622,7 @@ function holdingToken(
     noLinks: opts.noLinks,
     ...(opts.confined ? { confined: opts.confined } : {}),
     cwd: opts.cwd,
+    holdsMount: opts.holdsMount,
     ...(opts.statfs ? { statfs: opts.statfs } : {}),
     ...(opts.renames ? { renames: opts.renames } : {}),
     ...(opts.fileId ? { fileId: opts.fileId } : {}),
