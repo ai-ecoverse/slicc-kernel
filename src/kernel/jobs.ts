@@ -244,6 +244,11 @@ export class JobTable {
     return this.foreground.get(tty) ?? fallback;
   }
 
+  foregroundOf(pid: number): number {
+    const tty = this.controllingTerminal(pid);
+    return tty ? this.tcgetpgrp(tty, this.member(pid).sid) : -1;
+  }
+
   tcsetpgrp(caller: number, tty: KernelTty, pgid: number, settling = false): void {
     const self = this.member(caller);
     const inSession = [...this.members.values()].some((m) => m.pgid === pgid && m.sid === self.sid);

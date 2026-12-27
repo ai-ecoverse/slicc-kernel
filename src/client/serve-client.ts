@@ -373,12 +373,14 @@ function processes(l: Launcher, self: Account, folders: Folders | undefined): Pr
   return l
     .list(viewer)
     .map((info) => shownTo(folders, info))
-    .map(({ tid: _, cred = viewer, umask: _umask, threads: _threads, ...entry }) => ({
-      ...entry,
-      rss: entry.memory,
-      uid: cred.euid,
-      gid: cred.egid,
-    }));
+    .map(
+      ({ tid: _, tpgid: _tpgid, cred = viewer, umask: _umask, threads: _threads, ...entry }) => ({
+        ...entry,
+        rss: entry.memory,
+        uid: cred.euid,
+        gid: cred.egid,
+      })
+    );
 }
 
 async function mountsFor(
