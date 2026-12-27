@@ -308,6 +308,8 @@ On a `hostfs` folder owned by another user, as seven mounts a linked folder for 
 
 A file created in a `hostfs` folder gets the mode its program asked for on the computer too, less the program's umask. The kernel sends the `mode` with the `open` that creates the file, and sets it with `setattr` if the host gave the file another. Where the computer keeps no such modes, the file has the one it was given.
 
+To write a read-only file in a `hostfs` folder, the kernel lets its owner write it for that time and then gives it back the mode it had. A `chmod` in that time wins, whether a program makes it or someone on the computer. One change can't be told from the kernel's own: if someone on the computer only adds the write permission for the owner, as `chmod u+w` does, it is taken away again when the write ends.
+
 ## Users and permissions
 
 Every process has Linux credentials, and with `users: 'enforce'` (the default) files have owners and modes that the kernel checks for every kind of program. `/etc/passwd` and `/etc/group` are real files with `root`, `nobody` and a few standard groups. Add users from the page:

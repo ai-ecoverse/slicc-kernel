@@ -6,8 +6,7 @@ import { fileURLToPath } from 'node:url';
 import wabtInit from 'wabt';
 import { createNodeKernel, serveHostfsPort } from '../../dist/node.js';
 import { grantConnect, openHostfs } from '../../src/mount/hostfs.ts';
-import { DRIVER_PROTOCOL } from '../../src/mount/protocol.ts';
-import { memoryHost } from './hostfs-memory-host.mjs';
+import { driverClient, memoryHost } from './hostfs-memory-host.mjs';
 
 const coreutils = new URL('../../node_modules/@ai-ecoverse/wasm-coreutils/', import.meta.url);
 
@@ -294,38 +293,6 @@ test('a hostfs mount that came up without a grant keeps the legacy checks after 
     [{ connection: 0, op: 'mkdir', path: 'top' }]
   );
 });
-
-function driverClient(port) {
-  const waiting = new Map();
-  const invalidated = [];
-  let hello;
-  let next = 0;
-  port.addEventListener('message', ({ data }) => {
-    if (data.hello) hello(data.hello);
-    else if (data.invalidate) invalidated.push(data.invalidate);
-    else waiting.get(data.id)?.(data);
-  });
-  port.start?.();
-  return {
-    invalidated,
-    hello: () =>
-      new Promise((resolve) => {
-        hello = resolve;
-        port.postMessage({
-          hello: { protocol: DRIVER_PROTOCOL, mount: { source: 'project', options: {} } },
-        });
-      }),
-    ask: (request) =>
-      new Promise((resolve) => {
-        const id = ++next;
-        waiting.set(id, (reply) => {
-          waiting.delete(id);
-          resolve(reply);
-        });
-        port.postMessage({ id, ...request });
-      }),
-  };
-}
 
 async function regranted(client, host) {
   const seen = client.invalidated.length;

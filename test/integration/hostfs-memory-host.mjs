@@ -1,16 +1,25 @@
+import { DRIVER_PROTOCOL } from '../../src/mount/protocol.ts';
+
 const fail = (code, message = code) => Object.assign(new Error(message), { code });
 
 const names = (path) => path.split('/').filter(Boolean);
 
-export function memoryHost(serveHostfsPort, { checked = true, creates = false, fields } = {}) {
+export function memoryHost(
+  serveHostfsPort,
+  { checked = true, creates = false, fields, keepsModes = false, ranges = false } = {}
+) {
   let made = 0;
   const directory = () => ({ key: `d${++made}`, entries: new Map() });
   const file = (text = '', mode = 0o666) => ({ text, mode, ino: ++made });
+  const refuseWrite = (node, path) => {
+    if (keepsModes && node.text !== undefined && !(node.mode & 0o200)) throw fail('EACCES', path);
+  };
   const handles = new Map();
   let nextFh = 0;
   const root = directory();
   const calls = [];
   const armed = new Map();
+  let hook = () => {};
   const connections = [];
   const at = (path) => {
     let node = root;
@@ -68,7 +77,7 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
         if (!create) throw fail('ENOENT', path);
         node = file('', mode);
         into.entries.set(name, node);
-      }
+      } else if (rest.write) refuseWrite(node, path);
       handles.set(++nextFh, node);
       return { fh: nextFh, attr: attrOf(node), created };
     },
@@ -76,8 +85,13 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
       handles.delete(fh);
       return {};
     },
-    setattr({ path, mode }) {
-      if (mode !== undefined) at(path).mode = mode;
+    setattr({ path, mode, size }) {
+      const node = at(path);
+      if (size !== undefined) {
+        refuseWrite(node, path);
+        node.text = node.text.padEnd(size, '\0').slice(0, size);
+      }
+      if (mode !== undefined) node.mode = mode & 0o7777;
       return {};
     },
     statfs: () => ({ bsize: 4096, blocks: 1024, bfree: 1024 }),
@@ -105,6 +119,12 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
     before(path, change) {
       armed.set(path, change);
     },
+    chmod(path, mode) {
+      at(path).mode = mode;
+    },
+    during(next) {
+      hook = next;
+    },
     connection(number) {
       return connections[number];
     },
@@ -116,6 +136,7 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
       const capabilities = {
         ...(checked ? { checkedMkdir: true } : {}),
         ...(creates ? { checkedCreate: true } : {}),
+        ...(ranges ? { ranges: true } : {}),
       };
       const transport = {
         capabilities,
@@ -123,6 +144,7 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
         maxIo: 1024 * 1024,
         async call(op, body = {}) {
           calls.push({ connection: number, op, ...body });
+          await hook({ op, ...body });
           if (!ops[op]) throw fail('ENOSYS', op);
           const change = (op === 'mkdir' || op === 'open') && armed.get(body.path);
           if (change) {
@@ -142,6 +164,7 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
           const text = node.text.padEnd(offset, '\0');
           const added = new TextDecoder().decode(bytes);
           node.text = text.slice(0, offset) + added + text.slice(offset + added.length);
+          await hook({ op: 'write' });
         },
         watch: (signal, _onEvent, onOpen) =>
           new Promise((resolve) => {
@@ -160,4 +183,36 @@ export function memoryHost(serveHostfsPort, { checked = true, creates = false, f
     },
   };
   return host;
+}
+
+export function driverClient(port) {
+  const waiting = new Map();
+  const invalidated = [];
+  let hello;
+  let next = 0;
+  port.addEventListener('message', ({ data }) => {
+    if (data.hello) hello(data.hello);
+    else if (data.invalidate) invalidated.push(data.invalidate);
+    else waiting.get(data.id)?.(data);
+  });
+  port.start?.();
+  return {
+    invalidated,
+    hello: () =>
+      new Promise((resolve) => {
+        hello = resolve;
+        port.postMessage({
+          hello: { protocol: DRIVER_PROTOCOL, mount: { source: 'project', options: {} } },
+        });
+      }),
+    ask: (request) =>
+      new Promise((resolve) => {
+        const id = ++next;
+        waiting.set(id, (reply) => {
+          waiting.delete(id);
+          resolve(reply);
+        });
+        port.postMessage({ id, ...request });
+      }),
+  };
 }

@@ -86,11 +86,12 @@ interface Remote {
   restore: Restore | undefined;
 }
 
-type Restore = { path: string; mode: number };
+type Restore = { path: string; mode: number; client: HostfsTransport; ino?: number; lent?: number };
 
 type Opened = { fh: number; attr?: DriverAttr; created?: boolean };
 
 const MODE_BITS = 0o7777;
+const BITS_A_WRITE_KEEPS = 0o1777;
 const FIXED_MODES = new Set<unknown>(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
 const REFUSED_WRITE = new Set<unknown>(['EACCES', 'EPERM']);
 const OPEN_ROUNDS = 3;
@@ -113,39 +114,105 @@ async function giveMode(
   });
 }
 
-const settle = (client: HostfsTransport, restore: Restore) =>
-  client.call('setattr', restore).catch((err: unknown) => {
-    if (!client.gone || !client.cleanup) throw err;
-    void client.cleanup('setattr', restore).catch(() => {});
-  });
+const lentMode = ({ mode = 0 }: DriverAttr) => mode & BITS_A_WRITE_KEEPS;
 
-async function writable<T>(client: HostfsTransport, path: string, write: () => Promise<T>) {
+async function putBack(client: HostfsTransport, { path, mode, ino, lent }: Restore) {
   try {
-    return { done: await write(), restore: undefined };
+    if (lent !== undefined) {
+      const now = await client.call<DriverAttr>('stat', { path });
+      if (now.ino !== ino || lentMode(now) !== lent) return;
+    }
+    await client.call('setattr', { path, mode });
   } catch (err) {
-    if (!REFUSED_WRITE.has(codeOf(err))) throw err;
-    const was = await client.call<DriverAttr>('stat', { path: rel(path) });
-    const mode = was.mode ?? 0;
-    if (mode & 0o200) throw err;
-    const restore = { path: rel(path), mode };
-    const done = await client
-      .call('setattr', { path: rel(path), mode: mode | 0o200 })
-      .then(write)
-      .catch(async (again: unknown) => {
-        await settle(client, restore).catch(() => {});
-        throw again;
-      });
-    return { done, restore };
+    if (!client.gone || !client.cleanup) throw err;
+    void client.cleanup('setattr', { path, mode }).catch(() => {});
   }
 }
 
-async function openAs(client: HostfsTransport, path: string, flags: OpenFlags) {
+class Lending {
+  private readonly restores = new Map<string, Restore>();
+  private readonly turns = new Map<string, Promise<unknown>>();
+
+  private inTurn<T>(path: string, work: () => Promise<T>): Promise<T> {
+    const turn = (this.turns.get(path) ?? Promise.resolve()).then(work, work);
+    this.turns.set(path, turn);
+    const done = () => {
+      if (this.turns.get(path) === turn) this.turns.delete(path);
+    };
+    turn.then(done, done);
+    return turn;
+  }
+
+  async write<T extends { attr?: DriverAttr }>(
+    client: HostfsTransport,
+    path: string,
+    write: () => Promise<T>
+  ): Promise<{ done: T; restore: Restore | undefined }> {
+    try {
+      return { done: await write(), restore: undefined };
+    } catch (err) {
+      if (!REFUSED_WRITE.has(codeOf(err))) throw err;
+      return this.inTurn(path, () => this.lend(client, path, write));
+    }
+  }
+
+  private async lend<T extends { attr?: DriverAttr }>(
+    client: HostfsTransport,
+    path: string,
+    write: () => Promise<T>
+  ) {
+    if (this.restores.get(path)?.client === client)
+      try {
+        return { done: await write(), restore: undefined };
+      } catch (err) {
+        if (!REFUSED_WRITE.has(codeOf(err))) throw err;
+      }
+    const { mode = 0, ino } = await client.call<DriverAttr>('stat', { path });
+    if (mode & 0o200) return { done: await write(), restore: undefined };
+    const restore: Restore = { path, mode, client, ino };
+    this.restores.set(path, restore);
+    try {
+      await client.call('setattr', { path, mode: mode | 0o200 });
+      const done = await write();
+      if (done.attr?.mode !== undefined) restore.lent = lentMode(done.attr);
+      return { done, restore };
+    } catch (err) {
+      this.restores.delete(path);
+      await putBack(client, restore).catch(() => {});
+      throw err;
+    }
+  }
+
+  settle(client: HostfsTransport, restore: Restore): Promise<void> {
+    return this.inTurn(restore.path, async () => {
+      if (this.restores.get(restore.path) !== restore) return;
+      this.restores.delete(restore.path);
+      await putBack(client, restore);
+    });
+  }
+
+  chmod(path: string, change: () => Promise<unknown>): Promise<void> {
+    return this.inTurn(path, async () => {
+      await change();
+      this.restores.delete(path);
+    });
+  }
+
+  shown(client: HostfsTransport, path: string, attr: DriverAttr): DriverAttr {
+    const restore = this.restores.get(path);
+    if (restore?.client !== client || restore.ino !== attr.ino) return attr;
+    if (restore.lent !== undefined && restore.lent !== lentMode(attr)) return attr;
+    return { ...attr, mode: restore.mode };
+  }
+}
+
+async function openAs(lending: Lending, client: HostfsTransport, path: string, flags: OpenFlags) {
   const { ifMatch, ...asked } = flags;
   const mode = flags.create ? askedMode(flags.owner) : {};
   const opening = () => client.call<Opened>('open', { path: rel(path), ...asked, ...mode });
   const { done: opened, restore } =
     flags.write && !flags.exclusive
-      ? await writable(client, path, opening)
+      ? await lending.write(client, rel(path), opening)
       : { done: await opening(), restore: undefined };
   try {
     if (flags.exclusive && wasThere(opened)) throw fsError('EEXIST', path);
@@ -154,20 +221,26 @@ async function openAs(client: HostfsTransport, path: string, flags: OpenFlags) {
     if (flags.exclusive) await giveMode(client, path, opened, mode);
   } catch (err) {
     await client.call('release', { fh: opened.fh }, true);
+    if (restore) await lending.settle(client, restore);
     throw err;
   }
   return { opened, restore };
 }
 
-async function openOrCreate(client: HostfsTransport, path: string, flags: OpenFlags) {
+async function openOrCreate(
+  lending: Lending,
+  client: HostfsTransport,
+  path: string,
+  flags: OpenFlags
+) {
   for (let round = 1; ; round++) {
     try {
-      return await openAs(client, path, { ...flags, create: false });
+      return await openAs(lending, client, path, { ...flags, create: false });
     } catch (err) {
       if (codeOf(err) !== 'ENOENT') throw err;
     }
     try {
-      return await openAs(client, path, { ...flags, exclusive: true });
+      return await openAs(lending, client, path, { ...flags, exclusive: true });
     } catch (err) {
       if (codeOf(err) !== 'EEXIST' || round >= OPEN_ROUNDS) throw err;
     }
@@ -211,6 +284,7 @@ async function createIn(
 
 export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
   const handles = new Map<number, Remote>();
+  const lending = new Lending();
   const scopes = new WeakMap<HostfsTransport, string>();
   let nextFh = 0;
   let nextScope = 0;
@@ -238,7 +312,8 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
   const handlers: MediumHandlers = {
     async getattr(path) {
       const client = current();
-      return identified(client, await client.call<DriverAttr>('stat', { path: rel(path) }));
+      const attr = await client.call<DriverAttr>('stat', { path: rel(path) });
+      return identified(client, lending.shown(client, rel(path), attr));
     },
     async readdir(path) {
       const client = current();
@@ -246,14 +321,23 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
         entries: Array<{ name: string; attr: DriverAttr }>;
       }>('list', { path: rel(path) });
       return entries.map(
-        ({ name, attr }): DriverEntry => ({ name, kind: attr.kind, attr: identified(client, attr) })
+        ({ name, attr }): DriverEntry => ({
+          name,
+          kind: attr.kind,
+          attr: identified(client, lending.shown(client, rel(`${path}/${name}`), attr)),
+        })
       );
     },
     async open(path: string, flags: OpenFlags) {
       const client = current();
       const token = client.token;
       const mayCreate = flags.create && !flags.exclusive && flags.owner?.mode !== undefined;
-      const { opened, restore } = await (mayCreate ? openOrCreate : openAs)(client, path, flags);
+      const { opened, restore } = await (mayCreate ? openOrCreate : openAs)(
+        lending,
+        client,
+        path,
+        flags
+      );
       handles.set(++nextFh, {
         client,
         token,
@@ -286,7 +370,7 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
       try {
         await fresh(remote).client.call('release', { fh: remote.fh }, true);
       } finally {
-        if (remote.restore) await settle(current(), remote.restore);
+        if (remote.restore) await lending.settle(current(), remote.restore);
       }
     },
     async mkdir(path, _owner, parentId) {
@@ -310,11 +394,16 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
     async setattr(path, { size, ...change }) {
       const client = current();
       if (size !== undefined && client.capabilities.ranges) {
-        const cut = () => client.call('setattr', { path: rel(path), size });
-        const { restore } = await writable(client, path, cut);
-        if (restore) await settle(client, restore);
+        const cut = async () => {
+          await client.call('setattr', { path: rel(path), size });
+          return {};
+        };
+        const { restore } = await lending.write(client, rel(path), cut);
+        if (restore) await lending.settle(client, restore);
       } else if (size !== undefined) await resize(handlers, path, size);
-      if (Object.keys(change).length > 0) await call('setattr', { path: rel(path), ...change });
+      if (Object.keys(change).length === 0) return;
+      const set = () => call('setattr', { path: rel(path), ...change });
+      await (change.mode === undefined ? set() : lending.chmod(rel(path), set));
     },
     statfs: () => call<DriverStatfs>('statfs'),
   };
