@@ -4972,10 +4972,13 @@ export class Launcher {
       cwdSlot: slot,
       cwdState: this.cwds.stateOf(slot),
       atDirectory: (root, path, op) =>
-        this.pathMarks.claimed([], [DIRECTORY_NAMESPACE, path], () =>
-          this.mounts.atDirectory([root, path], () =>
-            this.rootFs.withoutDirectoryChanges ? this.rootFs.withoutDirectoryChanges(op) : op()
-          )
+        this.pathMarks.claimed(
+          [],
+          [this.rootFs.rootName === undefined ? root : DIRECTORY_NAMESPACE, path],
+          () =>
+            this.mounts.atDirectory([root, path], () =>
+              this.rootFs.withoutDirectoryChanges ? this.rootFs.withoutDirectoryChanges(op) : op()
+            )
         ),
       directoryParent: (dir, search, blocking) =>
         this.cwds.directoryParent(dir, (at) => this.base.lstat(at), search, blocking),

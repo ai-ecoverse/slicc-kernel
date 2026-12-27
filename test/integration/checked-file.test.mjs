@@ -15,6 +15,7 @@ const PACKAGES = ['wasm-bash', 'wasm-coreutils', 'wasix-python'];
 const FOLDERS = ['/srv/w', '/mnt/m', '/usr', '/bin', '/etc', '/node_modules'];
 const SETUP = `
 for d in /srv/w /mnt/m; do
+  mkdir -m 700 $d/shut; printf x > $d/shut/in
   printf mine > $d/mine; printf alice > $d/alice; printf root > $d/root
   chown cone $d $d/mine; chown alice $d/alice; chmod 600 $d/alice
 done`;
@@ -109,6 +110,9 @@ for (const [mode, options] of MODES)
         assert.equal(await code(fs.readFile(`${cwd}/alice`)), 'EACCES');
         for (const name of ['alice', 'root'])
           assert.equal(await code(fs.writeFile(`${cwd}/${name}`, 'x')), 'EACCES');
+        const there = ['mine', 'alice', 'none', 'shut', 'shut/in', 'mine/in'];
+        const exists = await Promise.all(there.map((name) => fs.exists(`${cwd}/${name}`)));
+        assert.deepEqual(exists, [true, true, false, true, false, false]);
         await fs.rename(`${cwd}/mine`, `${cwd}/moved`);
         await fs.symlink('moved', `${cwd}/mine`);
         assert.equal(await code(fs.readFile(`${cwd}/mine`)), 'mine');

@@ -138,7 +138,8 @@ export async function claimedCall(
       const { path, content = path } = await seen(g, at);
       return { path: content, files: [content] };
     };
-    return looking(claims, [at(0)], check, ({ path }) => look(looks, method, path));
+    const found = looking(claims, [at(0)], check, ({ path }) => look(looks, method, path));
+    return method === 'exists' ? found.catch(() => false) : found;
   }
   const check = async () => {
     const found = await target(g, looks, method, at);
