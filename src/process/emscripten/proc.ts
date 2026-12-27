@@ -6,6 +6,7 @@ import { identify } from '../process-runtime.ts';
 import type { WasiForkFd } from '../wasi/wasi-fds.ts';
 import type { EmContext } from './context.ts';
 import { EM, errnoOf, negated } from './errno.ts';
+import { pathName } from './path-name.ts';
 import { afterStopped, holdStopped, sleepIn } from './wasi.ts';
 
 const WNOHANG = 1;
@@ -235,34 +236,36 @@ export function procImports(ctx: EmContext, state: ProcState): WebAssembly.Modul
   const { mem } = ctx;
   const cred = ctx.host.sliccImports();
   return {
-    slicc_spawn_capture_js: (
-      path: number,
-      argv: number,
-      envp: number,
-      cwd: number,
-      inFd: number,
-      outFd: number,
-      errFd: number,
-      actions: number,
-      nactions: number
-    ) => {
-      const file = mem.cString(path);
-      if (!file) return -EM.NOENT;
-      const pairs: Array<[number, number]> = [];
-      const v = mem.view();
-      for (let i = 0; i < nactions; i++) {
-        pairs.push([v.getInt32(actions + 8 * i, true), v.getInt32(actions + 8 * i + 4, true)]);
+    slicc_spawn_capture_js: negated(
+      (
+        path: number,
+        argv: number,
+        envp: number,
+        cwd: number,
+        inFd: number,
+        outFd: number,
+        errFd: number,
+        actions: number,
+        nactions: number
+      ) => {
+        const file = pathName(mem, path);
+        if (!file) return -EM.NOENT;
+        const pairs: Array<[number, number]> = [];
+        const v = mem.view();
+        for (let i = 0; i < nactions; i++) {
+          pairs.push([v.getInt32(actions + 8 * i, true), v.getInt32(actions + 8 * i + 4, true)]);
+        }
+        return spawnChild(ctx, {
+          file,
+          argv: strings(ctx, argv),
+          env: envOf(ctx, envp),
+          cwd: cwd ? pathName(mem, cwd) : null,
+          stdio: [inFd === -2 ? 0 : inFd, outFd, errFd],
+          actions: pairs,
+          exec: false,
+        });
       }
-      return spawnChild(ctx, {
-        file,
-        argv: strings(ctx, argv),
-        env: envOf(ctx, envp),
-        cwd: cwd ? mem.cString(cwd) : null,
-        stdio: [inFd === -2 ? 0 : inFd, outFd, errFd],
-        actions: pairs,
-        exec: false,
-      });
-    },
+    ),
     slicc_wait_js: (pid: number, statusPtr: number, options: number) => {
       const r = kernelWait(ctx, pid, (options & WNOHANG) !== 0, options);
       if (typeof r === 'number') return r;
@@ -271,8 +274,8 @@ export function procImports(ctx: EmContext, state: ProcState): WebAssembly.Modul
     },
     slicc_exec_detach: () => 0,
     slicc_exec_wait_js: (pid: number) => execWait(ctx, pid),
-    slicc_execve_js: (path: number, argv: number, envp: number) => {
-      const file = mem.cString(path);
+    slicc_execve_js: negated((path: number, argv: number, envp: number) => {
+      const file = pathName(mem, path);
       if (!file) return -EM.NOENT;
       const pid = spawnChild(ctx, {
         file,
@@ -285,7 +288,7 @@ export function procImports(ctx: EmContext, state: ProcState): WebAssembly.Modul
       });
       if (pid < 0) return pid;
       return execWait(ctx, pid);
-    },
+    }),
     slicc_in_emulated_fork: () => 0,
     slicc_getpid_js: () => ctx.pid,
     slicc_getppid_js: () => identify(ctx.transport, ctx.init).ppid,
