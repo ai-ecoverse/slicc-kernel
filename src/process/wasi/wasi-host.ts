@@ -2,6 +2,7 @@ import { sticky, W_OK } from '../../fs/access.ts';
 import { detachedLinks } from '../../fs/detached-inode.ts';
 import { heldDirectoryPath, inDevTree } from '../../fs/dev-removal.ts';
 import { longParent } from '../../fs/limits.ts';
+import { encodeName, nameSize } from '../../fs/name-bytes.ts';
 import { physicalLeaf, physicalPath } from '../../fs/physical-path.ts';
 import { parentOf } from '../../fs/walk.ts';
 import { localCpuNanos } from '../../kernel/cpu-clock.ts';
@@ -1679,12 +1680,12 @@ export class WasiHost {
         if (flags & TIMES) this.fdTimes(this.ref(fd), atim, mtim, flags);
       },
       fd_prestat_get: (fd: number, out: number) => {
-        const name = new TextEncoder().encode(fds.preopen(fd).preopen);
+        const name = encodeName(fds.preopen(fd).preopen);
         mem.view().setUint8(out, PREOPENTYPE_DIR);
         mem.view().setUint32(out + 4, name.length, true);
       },
       fd_prestat_dir_name: (fd: number, buf: number, len: number) => {
-        const name = new TextEncoder().encode(fds.preopen(fd).preopen);
+        const name = encodeName(fds.preopen(fd).preopen);
         mem.bytes(buf, Math.min(len, name.length)).set(name.subarray(0, len));
       },
       fd_readdir: (fd: number, buf: number, len: number, cookie: bigint, used: number) =>
@@ -1846,7 +1847,7 @@ export class WasiHost {
         const path = this.nodeAt(dirfd, this.readPath(dirfd, p, l), false);
         if (typeof path !== 'string') throw new WasiError('EINVAL');
         const alias = this.fdAlias(path);
-        const target = new TextEncoder().encode(alias ? this.fdTarget(alias) : o.fs.readlink(path));
+        const target = encodeName(alias ? this.fdTarget(alias) : o.fs.readlink(path));
         const n = Math.min(len, target.length);
         mem.bytes(buf, n).set(target.subarray(0, n));
         mem.view().setUint32(used, n, true);
@@ -2432,7 +2433,7 @@ export class WasiHost {
       const target = this.fdTarget(alias);
       return this.local({
         filetype: FILETYPE.SYMBOLIC_LINK,
-        size: BigInt(new TextEncoder().encode(target).length),
+        size: BigInt(nameSize(target)),
         ino: pathInode(path),
         mtimeNs: 0n,
       });
@@ -2595,7 +2596,7 @@ export class WasiHost {
 }
 
 function direntRecord(next: number, ino: bigint, name: string, filetype: number): Uint8Array {
-  const nameBytes = new TextEncoder().encode(name);
+  const nameBytes = encodeName(name);
   const record = new Uint8Array(SIZE.DIRENT + nameBytes.length);
   const v = new DataView(record.buffer);
   v.setBigUint64(0, BigInt(next), true);

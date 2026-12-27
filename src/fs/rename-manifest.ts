@@ -1,4 +1,3 @@
-import { storedSize } from './limits.ts';
 import type { MetaEntry, MetaStore, MetaUpdate } from './meta.ts';
 import { type CleanupEntry, MANIFEST_BATCH } from './rename-cleanup.ts';
 
@@ -23,6 +22,8 @@ export async function storedStamps(
   return found;
 }
 
+const encoder = new TextEncoder();
+
 export class RenameManifest {
   private readonly meta: MetaStore;
   private readonly intent: string;
@@ -38,7 +39,7 @@ export class RenameManifest {
 
   async record(entry: CleanupEntry): Promise<void> {
     if (!this.indexed) {
-      this.bytes += storedSize(JSON.stringify(entry)) + 1;
+      this.bytes += encoder.encode(JSON.stringify(entry)).length + 1;
       if (this.bytes <= INLINE_BYTES) {
         this.entries.push(entry);
         return;

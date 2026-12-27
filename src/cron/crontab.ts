@@ -1,3 +1,5 @@
+import { decodeName } from '../fs/name-bytes.ts';
+import { writeNames } from '../fs/name-files.ts';
 import type { KernelFs, NewOwner } from '../fs/types.ts';
 import type { Cred } from '../kernel/cred.ts';
 import type { Account } from '../users.ts';
@@ -47,10 +49,10 @@ export interface CrontabCall {
   op: 'proc-crontab';
   action: 'list' | 'remove' | 'install';
   user?: string;
-  text?: string;
+  text?: string | Uint8Array;
 }
 
-export type CrontabResult = { text: string } | { error: string };
+export type CrontabResult = { text: string; raw?: string } | { error: string };
 
 export interface CrontabsOptions {
   fs: KernelFs;
@@ -67,13 +69,21 @@ export function crontabCall(req: Partial<CrontabCall>): CrontabCall | undefined 
   const { action, user, text } = req;
   if (typeof action !== 'string' || !ACTIONS.has(action)) return undefined;
   if (user !== undefined && typeof user !== 'string') return undefined;
-  if (action === 'install' && typeof text !== 'string') return undefined;
+  const given = text instanceof Uint8Array ? decodeName(text) : text;
+  if (action === 'install' && typeof given !== 'string') return undefined;
   return {
     op: 'proc-crontab',
     action: action as CrontabCall['action'],
     ...(user !== undefined ? { user } : {}),
-    ...(action === 'install' ? { text: text as string } : {}),
+    ...(action === 'install' ? { text: given as string } : {}),
   };
+}
+
+function listed(bytes: Uint8Array): CrontabResult {
+  let raw = '';
+  for (let at = 0; at < bytes.length; at += 0x8000)
+    raw += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  return { text: decodeName(bytes), raw };
 }
 
 export class Crontabs {
@@ -119,7 +129,7 @@ export class Crontabs {
     const { fs } = this.o;
     if (call.action === 'install') return this.install(path, target, call.text as string, caller);
     if (!(await fs.exists(path))) return none;
-    if (call.action === 'list') return { text: await fs.readFile(path) };
+    if (call.action === 'list') return listed(await fs.readFileBuffer(path));
     await this.retag(path, '', {});
     await fs.rm(path);
     return { text: '' };
@@ -128,7 +138,7 @@ export class Crontabs {
   private async retag(path: string, text: string, caller: CrontabCaller): Promise<void> {
     const { fs, owners } = this.o;
     const all = await readTags(fs);
-    const before = await fs.readFile(path).catch(() => '');
+    const before = await fs.readFile(path, true).catch(() => '');
     const old = new Set(parseCrontab(before, path).jobs.map((job) => job.id));
     const recorded = all[path] ?? {};
     const table: Record<string, JobTags> = {};
@@ -169,7 +179,7 @@ export class Crontabs {
       ? { uid: target.uid, gid: target.gid, mode: 0o600 }
       : undefined;
     await this.retag(path, text, caller);
-    await fs.writeFile(fresh, text, owner);
+    await writeNames(fs, fresh, text, owner);
     await fs.rename(fresh, path);
     return { text: '' };
   }

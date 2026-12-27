@@ -1,3 +1,4 @@
+import { encodeName, nameSize } from '../../fs/name-bytes.ts';
 import { lookedOutside } from '../../realm/sync-sab-bridge.ts';
 import {
   SAB_HEADER_I32,
@@ -14,8 +15,6 @@ import { sigpipeSpared } from './net.ts';
 
 const EINTR = 27;
 const KILLED_BY_SIGPIPE = 141;
-
-const encoder = new TextEncoder();
 
 export function holdStopped(ctx: EmContext): void {
   const header = new Int32Array(ctx.init.sab, 0, SAB_HEADER_I32);
@@ -93,10 +92,7 @@ export function commitStdout(ctx: EmContext): void {
     if (typeof code !== 'string') throw err;
     ctx.quit.failed = true;
     try {
-      ctx.sys.write(
-        2,
-        encoder.encode(`${ctx.init.argv0}: write error: ${STRERROR[code] ?? code}\n`)
-      );
+      ctx.sys.write(2, encodeName(`${ctx.init.argv0}: write error: ${STRERROR[code] ?? code}\n`));
     } catch {}
   }
 }
@@ -200,7 +196,7 @@ export function wasiImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
     environ_sizes_get: (count: number, size: number) => {
       const list = envStrings(ctx);
       let bytes = 0;
-      for (const s of list) bytes += encoder.encode(s).length + 1;
+      for (const s of list) bytes += nameSize(s) + 1;
       const v = mem.view();
       v.setUint32(count, list.length, true);
       v.setUint32(size, bytes, true);
@@ -210,7 +206,7 @@ export function wasiImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
       const list = envStrings(ctx);
       let at = buf;
       for (let i = 0; i < list.length; i++) {
-        const bytes = encoder.encode(list[i]);
+        const bytes = encodeName(list[i]);
         mem.view().setUint32(envp + i * 4, at, true);
         mem.bytes(at, bytes.length + 1).set(bytes);
         mem.bytes(at + bytes.length, 1)[0] = 0;

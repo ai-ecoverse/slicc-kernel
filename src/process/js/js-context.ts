@@ -292,11 +292,11 @@ async function selectOp(
 export interface JsCrontabCall {
   action: 'list' | 'remove' | 'install';
   user?: string;
-  text?: string;
+  text?: string | Uint8Array;
 }
 
 export type JsCrontabAnswer =
-  { text: string; error?: undefined } | { error: string; text?: undefined };
+  { text: string; raw?: string; error?: undefined } | { error: string; text?: undefined };
 
 export interface JsVisudoCall {
   files?: { name: string; text: string }[];

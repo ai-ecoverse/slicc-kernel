@@ -381,7 +381,7 @@ const SPAWN = [
   "spawn('create before long program', ('early', os.O_CREAT | os.O_WRONLY), program=b'/' * 4096)",
   "print('early exists', os.path.exists('early'), flush=True)",
   "spawn('overlong stored component', b'\\xff' * 1366 + b'x')",
-  "spawn('leading BOM is not stored', b'\\xef\\xbb\\xbf' + b'/' * 4093)",
+  "spawn('a leading BOM counts', b'\\xef\\xbb\\xbf' + b'/' * 4093)",
 ].join('\n');
 
 for (const users of ['off', 'enforce']) {
@@ -479,9 +479,8 @@ for (const users of ['off', 'enforce']) {
       'early exists True',
       'overlong stored component',
       '  ENAMETOOLONG',
-      'leading BOM is not stored',
-      '  in /',
-      '  exit 0',
+      'a leading BOM counts',
+      '  ENAMETOOLONG',
     ]);
   });
 }

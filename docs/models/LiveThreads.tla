@@ -107,7 +107,7 @@
      src/kernel/host.ts killThread 18d88cc3
      src/process/process-signals.ts SignalGate.release 78aac027
      src/process/process-signals.ts SignalGate.deliver bf303fa3
-     src/process/wasi/wasi-runtime.ts kernelOf bda29662
+     src/process/wasi/wasi-runtime.ts kernelOf 391ccd91
      src/process/wasi/wasi-runtime.ts mainThreads 59bc5d74
      src/process/wasi/wasi-runtime.ts runWasiThread 457b5351
 *)

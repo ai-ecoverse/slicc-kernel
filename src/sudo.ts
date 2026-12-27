@@ -3,6 +3,8 @@ import { access, permits, permOf, X_OK } from './fs/access.ts';
 import { type Folders, folderList, foldersOption, shownFs } from './fs/folders.ts';
 import { sha256 } from './fs/integrity.ts';
 import { MAX_LINKS, storedSize } from './fs/limits.ts';
+import { encodeName } from './fs/name-bytes.ts';
+import { writeNames } from './fs/name-files.ts';
 import { physicalPathAsync } from './fs/physical-path.ts';
 import type { FsStat, KernelFs, MakeStep, UsersMode } from './fs/types.ts';
 import { fsError, makeStep, normalizePath, writeNew } from './fs/types.ts';
@@ -281,11 +283,13 @@ function words(value: unknown): value is string[] {
 const FACT_OVERHEAD = 66;
 
 function promptPath(path: string): string {
-  return path.replace(/[\\\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/gu, (ch) => {
+  return path.replace(/[\\\p{Cc}\p{Cf}\p{Cs}\u2028\u2029\u{10F780}-\u{10F7FF}]/gu, (ch) => {
     if (ch === '\\') return '\\\\';
     if (ch === '\n') return '\\n';
     if (ch === '\r') return '\\r';
     if (ch === '\t') return '\\t';
+    const bytes = encodeName(ch);
+    if (bytes.length === 1 && ch.length > 1) return `\\x${(bytes[0] as number).toString(16)}`;
     const n = ch.codePointAt(0) as number;
     return n > 0xffff ? `\\u{${n.toString(16)}}` : `\\u${n.toString(16).padStart(4, '0')}`;
   });
@@ -880,7 +884,7 @@ export class Sudo {
     }
     let text: string;
     try {
-      text = await fs.readFile(path);
+      text = await fs.readFile(path, true);
     } catch (err) {
       const code = (err as { code?: unknown }).code;
       return skipped(`it can't be read (${typeof code === 'string' ? code : 'error'})`);
@@ -1676,11 +1680,11 @@ export class Sudo {
       if (!(await this.trusted(SUDOERS_D))) return false;
       const st = await fs.lstat(path).catch(() => undefined);
       if (st && !(await this.trusted(path))) return false;
-      const old = st ? await fs.readFile(path) : '';
+      const old = st ? await fs.readFile(path, true) : '';
       const words = recordedCommand(argv);
       const line = `NOPASSWD ${self.name} (${target.name}) Cwd ${quoteWord(cwd)} Stdin none ${sha256Text(bound, routeSha256, chainSha256)}Cmnd ${words}\n`;
       const text = old === '' || old.endsWith('\n') ? `${old}${line}` : `${old}\n${line}`;
-      await fs.writeFile(path, text);
+      await writeNames(fs, path, text);
       await fs.chown?.(path, { uid: 0, gid: 0, mode: 0o440, follow: false });
       return true;
     } catch {

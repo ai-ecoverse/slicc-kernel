@@ -1,3 +1,4 @@
+import { encodeName } from '../../fs/name-bytes.ts';
 import type { WasiMemory } from '../wasi/wasi-memory.ts';
 
 export interface EmStat {
@@ -74,8 +75,6 @@ export function writeStatfs(mem: WasiMemory, buf: number, s: EmStatfs): void {
 
 export const DIRENT_SIZE = 280;
 
-const encoder = new TextEncoder();
-
 export function writeDirent(
   mem: WasiMemory,
   at: number,
@@ -94,7 +93,7 @@ export function writeDirent(
 
 export function putString(mem: WasiMemory, at: number, text: string, max: number): number {
   if (max <= 0) return 0;
-  const bytes = encoder.encode(text);
+  const bytes = encodeName(text);
   let n = Math.min(bytes.length, max - 1);
   while (n > 0 && n < bytes.length && ((bytes[n] as number) & 0xc0) === 0x80) n--;
   const out = mem.bytes(at, n + 1);

@@ -1,20 +1,21 @@
+import { nameSize } from './name-bytes.ts';
+
 export const PATH_MAX = 4096;
 export const MAX_LINKS = 40;
 export const NAME_MAX = 255;
-const encoder = new TextEncoder();
 
-export function storedSize(text: string): number {
-  return encoder.encode(text).length;
+export const storedSize = nameSize;
+
+function over(text: string, max: number): boolean {
+  return text.length > 2 * max || (text.length > max / 3 && storedSize(text) > max);
 }
 
 export function overPath(path: string): boolean {
-  return (
-    path.length >= PATH_MAX || (path.length > (PATH_MAX - 1) / 3 && storedSize(path) >= PATH_MAX)
-  );
+  return over(path, PATH_MAX - 1);
 }
 
 export function overName(part: string): boolean {
-  return part.length > NAME_MAX || (part.length > NAME_MAX / 3 && storedSize(part) > NAME_MAX);
+  return over(part, NAME_MAX);
 }
 
 export function longParent(path: string): string | undefined {

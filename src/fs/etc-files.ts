@@ -1,3 +1,4 @@
+import { decodeText, encodeName } from './name-bytes.ts';
 import {
   type BoundOptions,
   type FsStat,
@@ -76,7 +77,7 @@ function materializer(
 export function withEtcFiles(fs: KernelFs, files: ReadonlyMap<string, () => string>): KernelFs {
   const bytesOf = (path: string): Uint8Array | undefined => {
     const text = files.get(path)?.();
-    return text === undefined ? undefined : new TextEncoder().encode(text);
+    return text === undefined ? undefined : encodeName(text);
   };
   const absent = (path: string) => fs.lstat(path).then(() => false, missing);
   const follow = linkFollower(fs, files);
@@ -113,7 +114,8 @@ export function withEtcFiles(fs: KernelFs, files: ReadonlyMap<string, () => stri
           },
         }
       : {}),
-    readFile: (path) => fs.readFile(path).catch(fallback(path, (b) => new TextDecoder().decode(b))),
+    readFile: (path, names) =>
+      fs.readFile(path, names).catch(fallback(path, (b) => decodeText(b, names))),
     writeFile: async (path, content, owner, options) => {
       if (options?.bound) return fs.writeFile(path, content, owner, options);
       if (owner?.existing && files.has(path)) await materialize(path);

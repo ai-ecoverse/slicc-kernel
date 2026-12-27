@@ -1,4 +1,5 @@
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
+import { decodeName, decodeNameAt, encodeName, invalidNameAt } from '../fs/name-bytes.ts';
 import { STATUS_FLAGS } from '../kernel/fd-table.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
 import { type MountLine, PROC_FD_DIR_MODE, type ProcOwner } from '../kernel/proc-info.ts';
@@ -14,6 +15,7 @@ import {
 } from '../realm/live-vfs-fs.ts';
 import { withWriteHold } from '../realm/sync-fs-wire.ts';
 import { OS_RELEASE } from '../version.ts';
+import { SUN_PATH, socketBytes } from './abstract-name.ts';
 import { pair64, signed64 } from './emscripten/i64.ts';
 import { descriptorPath } from './fd-path.ts';
 import {
@@ -23,7 +25,6 @@ import {
   type ProcessStream,
   type ProcessSys,
 } from './kernel-streams.ts';
-import { invalidName, nameError } from './name-bytes.ts';
 import { type LockDeps, recordLock } from './process-locks.ts';
 import { type PtyKernel, ptyIoctl } from './process-pty.ts';
 import { wasiErrno } from './wasi-errno.ts';
@@ -507,6 +508,7 @@ export interface KernelImports {
   bind?: unknown;
   mount?: unknown;
   umount2?: unknown;
+  addrCall?: unknown;
 }
 
 export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
@@ -549,6 +551,7 @@ export const LITERALS: Readonly<Record<keyof KernelImports, string>> = {
   bind: 'slicc_bind_js',
   mount: 'slicc_mount_js',
   umount2: 'slicc_umount2_js',
+  addrCall: 'slicc_addr_call_js',
 };
 
 const originals = new WeakMap<Syscall, Syscall>();
@@ -629,13 +632,65 @@ export function refuseInvalidNames(
       (own) =>
         (...args) => {
           for (const ptr of named(args)) {
-            const refused = nameError(memory(), ptr ?? 0);
-            if (refused) return -refused;
+            const heap = memory();
+            if (ptr && heap && invalidNameAt(new Uint8Array(heap.buffer), ptr))
+              return -wasiErrno('EILSEQ');
           }
           return own(...args);
         },
       true
     );
+}
+
+const SUN_AT = 12;
+
+export interface SocketNames {
+  given?: string | undefined;
+  seen?: string | undefined;
+}
+
+export function rawSocketPaths(
+  imports: WebAssembly.Imports,
+  memory: () => WebAssembly.Memory | undefined,
+  names: () => SocketNames | undefined,
+  glue?: KernelImports
+): void {
+  const heapOf = () => {
+    const heap = memory();
+    return heap && new Uint8Array(heap.buffer);
+  };
+  wrapImport(
+    imports,
+    'bind',
+    glue,
+    (own) =>
+      (...args) => {
+        const [, family, , length = 0, ptr = 0] = args;
+        const [heap, named] = [heapOf(), names()];
+        const at = ptr >>> 0;
+        const abstract = family === AF_UNIX && length > 0 && length <= SUN_PATH && heap?.[at] === 0;
+        if (!abstract || !named) return own(...args);
+        named.given = decodeName(heap.subarray(at, at + length));
+        try {
+          return own(...args);
+        } finally {
+          named.given = undefined;
+        }
+      },
+    true
+  );
+  wrapImport(
+    imports,
+    'addrCall',
+    glue,
+    (own) => (op, fd, arg, out) => {
+      const result = own(op, fd, arg, out);
+      const seen = result < 0 ? undefined : names()?.seen;
+      if (seen !== undefined) heapOf()?.set(socketBytes(seen), (out >>> 0) + SUN_AT);
+      return result;
+    },
+    true
+  );
 }
 
 export interface UmaskDeps {
@@ -1406,7 +1461,10 @@ const O_CREAT = 0o100;
 const O_EXCL = 0o200;
 
 const field = (text: string) =>
-  (text || 'none').replace(/[\s\\]/g, (c) => `\\${c.charCodeAt(0).toString(8).padStart(3, '0')}`);
+  (text || 'none').replace(
+    /[ \t\n\\]/g,
+    (c) => `\\${c.charCodeAt(0).toString(8).padStart(3, '0')}`
+  );
 
 let pinnedRoot: string | undefined;
 
@@ -1476,7 +1534,7 @@ export function useMounts(Fs: ProcessFs, env: Record<string, string> = {}, live 
       return;
     }
     try {
-      const bytes = new TextEncoder().encode(text);
+      const bytes = encodeName(text);
       Fs.write(stream, bytes, 0, bytes.length);
     } finally {
       Fs.closeStream(stream.fd);
@@ -1500,7 +1558,7 @@ const AT_FDCWD = -100;
 const AT_EACCESS = 0x200;
 
 interface AccessFs {
-  sliccPathText?(bytes: Uint8Array): string;
+  sliccNameBytes?: boolean;
   sliccPathArg?(name: string): object;
   sliccOperandSize?(path: string): void;
   sliccCwdOperand?(path: string): string;
@@ -1528,7 +1586,7 @@ function atOperand(fs: ProcessFs, fd: number, snap: Snapshot | null): Snapshot |
     return snap;
   const root = '/proc/self/fd/' + fd + '/';
   const bytes = new Uint8Array(root.length + snap.bytes.length);
-  bytes.set(new TextEncoder().encode(root));
+  bytes.set(encodeName(root));
   bytes.set(snap.bytes, root.length);
   return { name: root + snap.name, bytes, original: snap.name };
 }
@@ -1554,9 +1612,8 @@ function capturePath(
     if (b === 0) {
       const copy = new Uint8Array(bytes.length + 1);
       copy.set(bytes);
-      if (invalidName(copy)) return -wasiErrno('EILSEQ');
-      const name = Fs.sliccPathText?.(copy) ?? new TextDecoder().decode(copy.subarray(0, -1));
-      return { bytes: copy, name };
+      if (!Fs.sliccNameBytes && invalidNameAt(copy, 0)) return -wasiErrno('EILSEQ');
+      return { bytes: copy, name: decodeNameAt(copy, 0) };
     }
     bytes.push(b);
   }

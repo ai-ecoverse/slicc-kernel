@@ -1,3 +1,4 @@
+import { decodeName, encodeName } from '../fs/name-bytes.ts';
 import { inodeOf } from '../fs/types.ts';
 import { ROOT } from '../kernel/cred.ts';
 import {
@@ -143,7 +144,7 @@ export interface MemorySource {
 
 export function commOf(info: ProcessInfo): string {
   const name = info.argv[0] ?? '';
-  return name.slice(name.lastIndexOf('/') + 1).slice(0, 15);
+  return decodeName(encodeName(name.slice(name.lastIndexOf('/') + 1)).subarray(0, 15));
 }
 
 export function ttyNumber(tty: string | null): number {
@@ -556,7 +557,7 @@ export function useProcfs(
     const node = fresh(parent, name, FILE_MODE);
     node.stream_ops = {
       open: (stream: ProcStream) => {
-        stream.sliccProc = new TextEncoder().encode(content());
+        stream.sliccProc = encodeName(content());
       },
       read: (
         stream: ProcStream,

@@ -1,4 +1,5 @@
 import { permits, R_OK, W_OK } from '../fs/access.ts';
+import { nameSize } from '../fs/name-bytes.ts';
 import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
 import type { Cred } from './cred.ts';
 import { type ForkedHandles, KernelError } from './fd-table.ts';
@@ -195,7 +196,7 @@ export function semName(raw: string): string {
   if (name === '' || name.includes('/') || name === '.' || name === '..') {
     throw new KernelError('EINVAL');
   }
-  if (new TextEncoder().encode(name).length > NAME_MAX) throw new KernelError('ENAMETOOLONG');
+  if (nameSize(name) > NAME_MAX) throw new KernelError('ENAMETOOLONG');
   return name;
 }
 

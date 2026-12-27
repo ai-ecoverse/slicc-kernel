@@ -732,16 +732,16 @@ spawn('first', 'true', '/usr/bin:' + 'a' * 256)
 spawn('prefix missing', 'true', '/missing/' + 'a' * 256 + ':/usr/bin')
 os.mkdir('/tmp/roundtrip')
 os.chdir('/tmp/roundtrip')
-os.mkdir(bytes([255]) * 85)
+os.mkdir(bytes([255]) * 255)
 name, = os.listdir(b'.')
 print('stored', len(name), os.path.isdir(name))
 os.rmdir(name)
 try:
-    os.mkdir(bytes([255]) * 86)
+    os.mkdir(bytes([255]) * 256)
 except OSError as e:
     print('create', errno.errorcode[e.errno])
 os.mkdir(bytes.fromhex('efbbbf') + b'x')
-print('BOM', os.listdir(b'.') == [b'x'])
+print('BOM', os.listdir(b'.') == [bytes.fromhex('efbbbf') + b'x'])
 try:
     os.execv('/' * 4096 + 'absent', ['absent'])
 except OSError as e:

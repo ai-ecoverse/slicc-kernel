@@ -34,16 +34,16 @@ export const CRONTAB_SOURCE = `export default async function crontab(ctx) {
     } else return usage();
   }
   if ((action === undefined) === (file === undefined)) return usage();
+  const bytesOf = (raw) => Uint8Array.from(raw, (c) => c.charCodeAt(0));
   const call = (c) => ctx.crontab(user === undefined ? c : { ...c, user });
   const failed = async (answer) => {
     await say(2, answer.error + "\\n");
     return 1;
   };
-  const decode = (bytes) => new TextDecoder().decode(bytes);
   if (action === "l") {
     const answer = await call({ action: "list" });
     if (answer.error !== undefined) return failed(answer);
-    await say(1, answer.text);
+    await say(1, bytesOf(answer.raw));
     return 0;
   }
   if (action === "r") {
@@ -54,15 +54,14 @@ export const CRONTAB_SOURCE = `export default async function crontab(ctx) {
   let text;
   try {
     if (file === "-") {
-      const stream = new TextDecoder();
       const parts = [];
       for (;;) {
         const chunk = await ctx.read(0);
         if (chunk.length === 0) break;
-        parts.push(stream.decode(chunk, { stream: true }));
+        parts.push(chunk);
       }
-      text = parts.join("") + stream.decode();
-    } else text = decode(await ctx.fs.readFile(ctx.resolve(file)));
+      text = new Uint8Array(await new Blob(parts).arrayBuffer());
+    } else text = await ctx.fs.readFile(ctx.resolve(file));
   } catch (err) {
     await say(2, "crontab: " + file + ": " + (err && err.code ? err.code : String(err)) + "\\n");
     return 1;
@@ -77,12 +76,12 @@ export const CRONTAB_SOURCE = `export default async function crontab(ctx) {
       return 1;
     }
     const current = await call({ action: "list" });
-    const before = current.error === undefined ? current.text : "";
+    const before = bytesOf(current.error === undefined ? current.raw : "");
     if (current.error !== undefined && !current.error.startsWith("no crontab for ")) return failed(current);
     const tmp = "/tmp/crontab." + ctx.pid + "." + crypto.randomUUID();
     try {
       const file = await ctx.open(tmp, { write: true, create: true, exclusive: true, mode: 0o600 });
-      await file.write(0, new TextEncoder().encode(before));
+      await file.write(0, before);
       await file.close();
     } catch (err) {
       await say(2, "crontab: " + tmp + ": " + (err && err.code ? err.code : String(err)) + "\\n");
@@ -95,8 +94,8 @@ export const CRONTAB_SOURCE = `export default async function crontab(ctx) {
       await ctx.fs.rm(tmp).catch(() => undefined);
       return 1;
     }
-    const after = decode(await ctx.fs.readFile(tmp));
-    if (after === before) {
+    const after = await ctx.fs.readFile(tmp);
+    if (after.length === before.length && after.every((b, i) => b === before[i])) {
       await say(2, "crontab: no changes made to crontab\\n");
       await ctx.fs.rm(tmp).catch(() => undefined);
       return 0;

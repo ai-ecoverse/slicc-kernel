@@ -276,7 +276,7 @@ function lookups(p: Places): Pick<View, Looks> {
   return {
     bindsFiles: open.bindsFiles,
     resolvePath: bound(open, 'resolvePath'),
-    readFile: (path) => p.read(path, (at) => open.readFile(at)),
+    readFile: (path, names) => p.read(path, (at) => open.readFile(at, names)),
     readFileBuffer: (path, options) => p.read(path, (at) => open.readFileBuffer(at, options)),
     exists: (path) =>
       stat(path).then(

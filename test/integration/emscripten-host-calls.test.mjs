@@ -155,7 +155,7 @@ for (const [where, given] of [GLUE, ...MODES])
 
 for (const [where, given] of MODES)
   test(
-    `a mount point of an Emscripten program ${where} is a path as elsewhere: not too long, no invalid UTF-8, and not in a removed working directory (#2844)`,
+    `a mount point of an Emscripten program ${where} is a path as elsewhere: not too long, any bytes, and not in a removed working directory (#2844)`,
     options(given),
     async (t) => {
       const { kernel, as } = await boot(t, given);
@@ -166,7 +166,7 @@ for (const [where, given] of MODES)
       emhost badmount
       mkdir gone; cd gone; rmdir ../gone; mkdir ../gone
       emhost mount none . tmpfs 0 ''`);
-      assert.equal(stdout, `${ENAMETOOLONG}\n25\n${ENOENT}\n`);
+      assert.equal(stdout, `${ENAMETOOLONG}\n${ENOENT}\n${ENOENT}\n`);
       assert.deepEqual(await kernel.mounts(), []);
     }
   );

@@ -63,10 +63,12 @@ const NAMES = {
   'NULs inside and at the end': hex('\0a\0b\0\0'),
   'the NUL alone': '00',
   'not ASCII': hex('\0ü€'),
+  'not UTF-8': '0063e9c0aeff',
+  'not UTF-8 and as long as can be': `00${'e9'.repeat(107)}`,
   'the longest': hex(`\0${'n'.repeat(107)}`),
 };
 const LOCAL = hex('\0client');
-const [ENOENT, EADDRINUSE, ECONNREFUSED, EILSEQ, EINVAL, EPERM] = [44, 3, 14, 25, 28, 63];
+const [ENOENT, EADDRINUSE, ECONNREFUSED, EINVAL, EPERM] = [44, 3, 14, 28, 63];
 
 for (const [where, given] of MODES)
   test(
@@ -107,13 +109,13 @@ const WITH_LENGTH = [
   [`${hex('g')} 5`, `bound ${hex('/tmp/here/g')}`],
   [`${NAMES.plain} 3`, `bound ${hex('\0ab')}`],
   [`${NAMES.plain} 109`, `bind errno ${EINVAL}`],
-  ['0061ff 3', `bind errno ${EILSEQ}`],
+  ['0061ff 3', 'bound 0061ff'],
 ];
 
 const RAW_TESTS = [
   ['without a length a name is what it was before, a file or nothing', RAW, ['@abs', 'f'], MODES],
   [
-    'the length counts only for a leading NUL, and a bad length or bad UTF-8 is refused',
+    'the length counts only for a leading NUL, and a bad length is refused',
     WITH_LENGTH,
     ['g'],
     KERNEL,

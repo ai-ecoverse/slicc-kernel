@@ -1,4 +1,5 @@
 import { unchanged } from '../../fs/changes.ts';
+import { encodeName, nameSize } from '../../fs/name-bytes.ts';
 import type { Cred } from '../../kernel/cred.ts';
 import {
   type BinfmtLine,
@@ -276,12 +277,12 @@ export class ProcTree {
       readonly: true,
     };
     if (node.kind === 'dir') return { ...base, isDirectory: true };
-    if (node.kind === 'link') return { ...base, isSymbolicLink: true, size: node.target.length };
+    if (node.kind === 'link') return { ...base, isSymbolicLink: true, size: nameSize(node.target) };
     return { ...base, isFile: true, size: this.bytes(node).length };
   }
 
   private bytes(node: Node): Uint8Array {
-    return new TextEncoder().encode(node.kind === 'file' ? node.content() : '');
+    return encodeName(node.kind === 'file' ? node.content() : '');
   }
 
   read(path: string): Uint8Array {
