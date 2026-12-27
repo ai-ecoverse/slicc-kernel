@@ -173,7 +173,8 @@ async function clientFs(
   }
   const folders = withheld?.folders;
   const fs = l.fsFor(tag, folders);
-  if (withheld) await refuseCron(l, self, { tag, withheld }, req);
+  const fenced = withheld || (l.dac && tag !== undefined && method === 'rename');
+  if (fenced) await refuseCron(l, self, { tag, withheld }, req);
   const guard = guardFor(l, self, tag, folders);
   if (withheld?.writes && method === 'readFile') {
     const bytes = fresh(await l.readRegular(String(args[0]), guard, folders));

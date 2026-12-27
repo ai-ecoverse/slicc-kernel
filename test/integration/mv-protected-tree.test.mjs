@@ -83,12 +83,17 @@ for (const { name, options, js, skip } of HOSTS)
           assert.equal(python.stdout, `${code}\n${code}\n`, python.stderr);
           if (js) assert.equal((await sh(`jsrename ${from} ${to}`, { tag })).stdout, `${code}\n`);
         }
-      if (protect) {
-        const client = await attachKernel(await kernel.connect({ user: 'root' }));
-        for (const from of trees)
-          await assert.rejects(client.fs.rename(from, '/moved'), { code }, from);
-        await client.close();
+      const client = await attachKernel(await kernel.connect({ user: 'root', tag }));
+      for (const from of trees)
+        await assert.rejects(client.fs.rename(from, '/moved'), { code }, from);
+      if (tag) {
+        const table = '/var/spool/cron/crontabs/root';
+        for (const to of ['/etc/crontab', table])
+          await assert.rejects(client.fs.rename('/two/f', to), { code }, to);
       }
+      await client.fs.rename('/two/f', '/two/g');
+      await client.fs.rename('/two/g', '/two/f');
+      await client.close();
       assert.equal(await list(), before);
 
       assert.deepEqual(
@@ -125,5 +130,27 @@ test('mv keeps the tree without checked modes too (glue, #2881)', async (t) => {
     });
     assert.equal(r.stdout, 'akept', users);
     assert.match(r.stderr, /cannot move .*: Read-only file system/, users);
+  }
+});
+
+test("a tagged client's rename gives the same answer as a program's where modes are not enforced", async (t) => {
+  for (const [users, want] of [
+    ['report', 'EACCES'],
+    ['off', 'moved'],
+  ]) {
+    const kernel = await createNodeKernel({ users, onDenial: () => {} });
+    t.after(() => kernel.terminate());
+    await install(kernel, 'wasm-bash');
+    await program(kernel, 'jsrename', RENAME);
+    for (const name of ['a', 'b']) await kernel.writeFile(`/srv/${name}`, '');
+    const client = await attachKernel(await kernel.connect({ tag: 'agent' }));
+    const ran = await client.run(['jsrename', '/srv/a', '/etc/crontab'], { cwd: '/' });
+    assert.equal(ran.stdout, `${want}\n`, users);
+    const asked = client.fs.rename('/srv/b', '/etc/crontab').then(
+      () => 'moved',
+      (err) => err.code
+    );
+    assert.equal(await asked, want, users);
+    client.close();
   }
 });
