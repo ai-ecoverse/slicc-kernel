@@ -4,8 +4,10 @@ import { MemoryMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 import { smallDisk } from './full-disk.mjs';
+import { clock } from './rename-cut-short.mjs';
 import {
   ALICE,
+  asOlder,
   BOB,
   due,
   guarded,
@@ -42,7 +44,7 @@ async function prepared(t, { channel, moves }, existing, options = {}) {
       locks: ownLocks(),
     });
     fs.trackOwners();
-    return fs;
+    return asOlder(fs);
   };
   const fs = start();
   const mode = (value) => ({ owner: { ...ALICE, mode: value } });
@@ -479,6 +481,7 @@ for (const [where, route] of ROUTES)
 for (const [where, route] of ROUTES.filter(([, { moves }]) => moves !== 'all'))
   for (const [target, existing] of TARGETS)
     test(`an unfinished rename to ${target} is not tried again into the new folder, as mv does, until a later start has finished it: ${where}`, async (t) => {
+      clock(t);
       const { meta, start } = await prepared(t, route, existing);
       let full = true;
       const fs = start(

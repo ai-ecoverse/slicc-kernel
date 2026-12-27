@@ -1,89 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { OpfsFs } from '../../src/fs/opfs.ts';
-import { memoryRoot } from '../../src/node/memory-root.ts';
 import {
-  ALICE,
-  BOB,
-  due,
-  guarded,
-  movable,
-  ownLocks,
-  ROUTES,
-  refused,
-  rights,
-  WholeMeta,
-} from './rename-keeps-rights.mjs';
-
-const SHARED = ROUTES.filter(([, { channel }]) => channel);
-const FILES = { a: 'file a', 'below/b': 'file b', 'below/c': 'file c' };
-const RIGHTS = {
-  '': '1000:1000 755',
-  '/a': '1000:1000 600',
-  '/below': '1000:1000 700',
-  '/below/b': '1000:1000 600',
-  '/below/c': '1000:1000 644',
-};
-const JOURNAL = '/.slicc-renames';
-const never = () => new Promise(() => {});
-const refuse = () => Promise.reject(refused());
-const alices = (mode) => ({ owner: { ...ALICE, mode } });
-
-async function prepared(t, { moves }) {
-  t.mock.method(console, 'warn', () => {});
-  const root = memoryRoot();
-  const meta = new WholeMeta();
-  const start = (store = meta) => {
-    const fs = new OpfsFs(root, store, crypto.randomUUID(), { locks: ownLocks() });
-    fs.trackOwners();
-    return fs;
-  };
-  const fs = start();
-  await fs.mkdir('/srv', { owner: { uid: 0, gid: 0, mode: 0o777 } });
-  await fs.mkdir('/srv/old', alices(0o755));
-  await fs.mkdir('/srv/old/below', alices(0o700));
-  for (const [file, text] of Object.entries(FILES)) {
-    await fs.writeFile(`/srv/old/${file}`, text);
-    await fs.chown(`/srv/old/${file}`, { ...ALICE, mode: file === 'below/c' ? 0o644 : 0o600 });
-  }
-  await fs.symlink('a', '/srv/old/link');
-  await fs.mkdir('/srv/new', { owner: { ...BOB, mode: 0o777 } });
-  const srv = await root.getDirectoryHandle('srv');
-  const old = await srv.getDirectoryHandle('old');
-  movable(old, moves === 'all');
-  const file = await old.getFileHandle('a');
-  movable(file, moves !== 'none');
-  return { srv, file, meta, start, ino: (await fs.stat('/srv/old')).ino };
-}
-
-async function found(dir, at = '') {
-  const files = [];
-  for await (const child of dir.values())
-    if (child.kind === 'file')
-      files.push([`${at}${child.name}`, await (await child.getFile()).text()]);
-    else files.push(...(await found(child, `${at}${child.name}/`)));
-  return files;
-}
-
-async function allThere(srv, when, more = {}) {
-  const files = await found(srv);
-  for (const [name, text] of Object.entries({ ...FILES, ...more }))
-    assert.ok(
-      files.some(([path, content]) => path.endsWith(`/${name}`) && content === text),
-      `${when}: ${name} is gone, left are ${files.map(([path]) => path)}`
-    );
-}
-
-async function whole(fs, at, ino) {
-  for (const [below, expected] of Object.entries(RIGHTS))
-    assert.equal(await rights(fs, `${at}${below}`), expected, `${at}${below}`);
-  for (const [file, text] of Object.entries(FILES))
-    assert.equal(await fs.readFile(`${at}/${file}`), text);
-  assert.equal(await fs.readlink(`${at}/link`), 'a');
-  assert.equal((await fs.stat(at)).ino, ino);
-}
-
-const journal = async (meta) => (await meta.under(JOURNAL)).filter(({ rename }) => rename);
+  allThere,
+  clock,
+  FILES,
+  journal,
+  never,
+  prepared,
+  RIGHTS,
+  refuse,
+  SHARED,
+  whole,
+} from './rename-cut-short.mjs';
+import { asOlder, BOB, due, guarded, refused, rights } from './rename-keeps-rights.mjs';
 
 async function finished({ srv, meta, start, ino }, when) {
   await due(meta);
@@ -294,6 +223,7 @@ for (const [where, route] of SHARED) {
   });
 
   test(`nobody can make the new name while a start has moved only the metadata there, so the files keep their owners and links: ${where}`, async (t) => {
+    clock(t);
     const all = await toReplay(t, route);
     const { srv, meta, start } = all;
     const make = srv.getDirectoryHandle;
@@ -317,7 +247,8 @@ for (const [where, route] of SHARED) {
 }
 
 for (const [where, route] of SHARED)
-  test(`the files stay together, with their owners, when a program has made the new name again after the metadata had moved there and the next start ends after the first file: ${where}`, async (t) => {
+  test(`the files stay together, with their owners, when a program in a tab with an older kernel has made the new name again after the metadata had moved there and the next start ends after the first file: ${where}`, async (t) => {
+    clock(t);
     const all = await prepared(t, route);
     const { srv, meta, start } = all;
     let moved = false;
@@ -330,7 +261,7 @@ for (const [where, route] of SHARED)
     );
     await assert.rejects(fs.rename('/srv/old', '/srv/new'), { code: 'ENOSPC' });
     full = false;
-    await fs.mkdir('/srv/new', { owner: { ...BOB, mode: 0o777 } });
+    await asOlder(fs).mkdir('/srv/new', { owner: { ...BOB, mode: 0o777 } });
     const method = route.moves === 'none' ? 'createWritable' : 'move';
     const files = Object.getPrototypeOf(all.file);
     const own = files[method];
@@ -354,6 +285,28 @@ for (const [where, route] of SHARED)
     for (const [file, text] of Object.entries(FILES))
       assert.equal(await later.readFile(`/srv/new/${file}`), text);
     assert.deepEqual(await journal(meta), []);
+  });
+
+for (const [where, route] of SHARED)
+  test(`a tab whose start could not finish a rename lets programs make its names again once another tab has finished it: ${where}`, async (t) => {
+    const all = await prepared(t, route, { peers: true });
+    const { srv, meta, start } = all;
+    assert.equal(await leftAt(all, 4, refuse), 'unfinished');
+    let full = true;
+    const tab = start(
+      guarded(meta, () => {
+        if (full) throw refused();
+      })
+    );
+    await tab.reconcile();
+    full = false;
+    await due(meta);
+    await start().reconcile();
+    assert.deepEqual(await tab.readdir('/srv'), ['new']);
+    await srv.removeEntry('new', { recursive: true });
+    await tab.mkdir('/srv/new', { owner: { ...BOB, mode: 0o755 } });
+    assert.equal(await rights(tab, '/srv/new'), '1001:1001 755');
+    assert.deepEqual(await tab.readdir('/srv/new'), []);
   });
 
 for (const [where, route] of SHARED)

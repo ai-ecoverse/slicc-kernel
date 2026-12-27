@@ -40,7 +40,7 @@
    src/fs/opfs.ts OpfsFs.peerOp 9589d3ac
    src/fs/opfs.ts OpfsFs.creationBlocked 67d602c9
    src/fs/opfs.ts OpfsFs.orphans 5b642d37
-   src/fs/opfs.ts OpfsFs.finishRenames e600503a
+   src/fs/opfs.ts OpfsFs.finishRenames 8a7725bd
    src/fs/opfs.ts OpfsFs.replayRecord 0ec0f594
    src/fs/opfs.ts OpfsFs.resolvedForms 157eef3c
    src/fs/orphan-pass.ts OrphanPass.blocked b3d51375

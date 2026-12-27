@@ -92,7 +92,7 @@
      src/fs/opfs.ts OpfsFs.moveTo a47e8043
      src/fs/opfs.ts OpfsFs.peerMoved 30e0669e
      src/fs/opfs.ts OpfsFs.replayWithLock 5362b0b7
-     src/fs/opfs.ts OpfsFs.finishRename 577b8929
+     src/fs/opfs.ts OpfsFs.finishRename ff3f0aa4
      src/fs/opfs.ts OpfsFs.everyChild fc0ba49e
      src/fs/opfs.ts OpfsFs.storedBy 5926e2d2
 *)
