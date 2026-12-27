@@ -1,4 +1,5 @@
 import { heldDirectoryPath } from '../fs/dev-removal.ts';
+import { encodeName } from '../fs/name-bytes.ts';
 import type { DeviceMetaChange, DeviceNodeInfo } from '../kernel/devices.ts';
 import { type HeldMeta, PATH_ONLY, type PollState } from '../kernel/fd-table.ts';
 import type { BinfmtLine, MountLine, ProcessListing, ProcOwner } from '../kernel/proc-info.ts';
@@ -630,7 +631,7 @@ export class KernelStreams {
     if (stderr === undefined) return;
     const line = `${this.options.program ?? 'program'}: write error: ${STRERROR[code] ?? code}\n`;
     try {
-      this.sys.write(stderr, new TextEncoder().encode(line));
+      this.sys.write(stderr, encodeName(line));
     } catch {}
   }
 

@@ -1,8 +1,10 @@
+import { escapes } from '../fs/name-bytes.ts';
 import { normalizePath } from '../fs/types.ts';
 import type { SockAddr, SocketDomain } from '../kernel/socket.ts';
 import type { SocketSyscall } from '../kernel/socket-syscalls.ts';
 import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
 import type { SyncSabTransport } from '../realm/sync-sab-bridge.ts';
+import { socketBytes } from './abstract-name.ts';
 import {
   type KernelStreams,
   O_NONBLOCK,
@@ -12,12 +14,14 @@ import {
   type ProcessSys,
   SyscallError,
 } from './kernel-streams.ts';
+import type { SocketNames } from './process-fds.ts';
 import { setCloseOnExec } from './process-fds.ts';
 import { wasiErrno } from './wasi-errno.ts';
 
 const O_RDWR = 2;
 const KILLED_BY_SIGPIPE = 128 + 13;
 export interface SocketKernel {
+  names?: SocketNames;
   socket(domain: SocketDomain, nonblock: boolean, cloexec?: boolean): number;
   socketpair(domain: SocketDomain, nonblock: boolean, cloexec?: boolean): [number, number] | number;
   bind(fd: number, addr: SockAddr): number;
@@ -128,6 +132,15 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
     };
   };
   const kfd = (fd: number): number => socketAt(fd).sliccKernelFd;
+  const names: SocketNames = {};
+  const shown = (addr: SockAddr): SockAddr => {
+    names.seen = addr?.family === 'unix' && escapes(addr.path) ? addr.path : undefined;
+    if (names.seen === undefined) return addr;
+    const plain = Array.from(socketBytes(names.seen), (b) => (b === 0 ? '\0' : 'x')).join('');
+    return { family: 'unix', path: plain };
+  };
+  const meant = (addr: SockAddr): SockAddr =>
+    names.given === undefined ? addr : { family: 'unix', path: names.given };
   const install = (k: number, nonblock: boolean, cloexec = false): number => {
     let stream: ProcessStream;
     try {
@@ -142,6 +155,7 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
     return stream.fd;
   };
   return {
+    names,
     socket: (domain, nonblock, cloexec) =>
       guard(() => install(json({ op: 'sock-open', domain }) as number, nonblock, cloexec)),
     socketpair: (domain, nonblock, cloexec) =>
@@ -164,7 +178,7 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
         }
       }),
     bind: (fd, given) =>
-      guard(() => done({ op: 'sock-bind', fd: kfd(fd), addr: resolved(Fs, given) })),
+      guard(() => done({ op: 'sock-bind', fd: kfd(fd), addr: resolved(Fs, meant(given)) })),
     listen: (fd, backlog) => guard(() => done({ op: 'sock-listen', fd: kfd(fd), backlog })),
     accept: (fd, nonblock, cloexec) =>
       guard(() => {
@@ -178,7 +192,7 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
           fd: number;
           peer: SockAddr;
         };
-        return { fd: install(got.fd, nonblock, cloexec), peer: got.peer };
+        return { fd: install(got.fd, nonblock, cloexec), peer: shown(got.peer) };
       }),
     connect: (fd, addr) =>
       guard(() => {
@@ -186,12 +200,13 @@ export function createSocketKernel(deps: SocketKernelDeps): SocketKernel {
         return done({
           op: 'sock-connect',
           fd: stream.sliccKernelFd,
-          addr: resolved(Fs, addr),
+          addr: resolved(Fs, meant(addr)),
           nonblock: false,
         });
       }),
     shutdown: (fd, how) => guard(() => done({ op: 'sock-shutdown', fd: kfd(fd), how })),
-    name: (fd, peer) => guard(() => json({ op: 'sock-name', fd: kfd(fd), peer }) as SockAddr),
+    name: (fd, peer) =>
+      guard(() => shown(json({ op: 'sock-name', fd: kfd(fd), peer }) as SockAddr)),
     getopt: (fd, level, name) =>
       guard(() => ({ value: json({ op: 'sock-getopt', fd: kfd(fd), level, name }) as number })),
     setopt: (fd, level, name, value) =>

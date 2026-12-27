@@ -1,3 +1,4 @@
+import { encodeName } from '../../fs/name-bytes.ts';
 import type { DeviceNodeInfo } from '../../kernel/devices.ts';
 import type { BinfmtLine, MountLine, ProcessListing } from '../../kernel/proc-info.ts';
 import type { WasmSyscall } from '../../kernel/process.ts';
@@ -313,9 +314,8 @@ function argvOnStack(ctx: EmContext, args: readonly string[]): number {
   const ex = ctx.exports();
   const alloc = ex._emscripten_stack_alloc as (n: number) => number;
   const argv = alloc((args.length + 1) * 4);
-  const encoder = new TextEncoder();
   for (let i = 0; i < args.length; i++) {
-    const bytes = encoder.encode(args[i]);
+    const bytes = encodeName(args[i]);
     const at = alloc(bytes.length + 1);
     ctx.mem.bytes(at, bytes.length + 1).set(bytes);
     ctx.mem.bytes(at + bytes.length, 1)[0] = 0;
@@ -366,8 +366,7 @@ export async function runEmscriptenProcess(
     if (!r.ok) throw new SyscallError(r.errno);
     return r.kind === 'json' ? r.json : r.kind === 'bytes' ? r.bytes : undefined;
   };
-  const encoder = new TextEncoder();
-  const say = (text: string) => void sys.write(2, encoder.encode(`${text}\n`));
+  const say = (text: string) => void sys.write(2, encodeName(`${text}\n`));
   const id = identify(transport, init);
   const fork = init.fork?.wasi;
   const raw = createSyncFsSabBridge(transport, { ...ownersOf(init), direct: true });

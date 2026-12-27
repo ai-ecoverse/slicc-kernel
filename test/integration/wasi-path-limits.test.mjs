@@ -3,14 +3,14 @@ import { test } from 'node:test';
 import wabtInit from 'wabt';
 import { createNodeKernel } from '../../dist/node.js';
 
-test('WASI path lookup counts the stored UTF-8 spelling before normalization (#2035)', async (t) => {
+test('WASI path lookup counts the bytes before normalization (#2035)', async (t) => {
   const kernel = await createNodeKernel({ users: 'off' });
   t.after(() => kernel.terminate());
   const wasm = await wabtInit();
   const statuses = [];
   for (const [name, bytes] of [
-    ['max-name', Buffer.alloc(85, 0xff)],
-    ['long-invalid-name', Buffer.alloc(86, 0xff)],
+    ['max-name', Buffer.alloc(255, 0xff)],
+    ['long-invalid-name', Buffer.alloc(256, 0xff)],
     ['missing-parent', Buffer.from(`/absent/${'x'.repeat(256)}`)],
     ['long-name', Buffer.from('é'.repeat(128))],
     ['long-parent', Buffer.from(`${'x'.repeat(256)}/../tmp`)],

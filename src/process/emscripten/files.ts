@@ -1,6 +1,7 @@
 import { detachedLinks } from '../../fs/detached-inode.ts';
 import { devCreation, devRemoval, heldDirectoryPath } from '../../fs/dev-removal.ts';
 import { longParent, overPath } from '../../fs/limits.ts';
+import { encodeName, nameSize } from '../../fs/name-bytes.ts';
 import { physicalPath } from '../../fs/physical-path.ts';
 import { inodeOf } from '../../fs/types.ts';
 import { joinName } from '../../fs/walk.ts';
@@ -53,7 +54,6 @@ import {
   writeStat,
   writeStatfs,
 } from './layout.ts';
-import { pathName } from './path-name.ts';
 
 export const O_ACCMODE = 0o3;
 export const O_WRONLY = 0o1;
@@ -83,8 +83,6 @@ const DT_CHR = 2;
 const DT_DIR = 4;
 const DT_REG = 8;
 const DT_LNK = 10;
-
-const encoder = new TextEncoder();
 
 interface Listing {
   names: string[];
@@ -224,7 +222,7 @@ function linkStat(target: string): SyncFsBridgeStat {
     isFile: false,
     isDirectory: false,
     isSymbolicLink: true,
-    size: encoder.encode(target).length,
+    size: nameSize(target),
     mode: S_IFLNK | 0o777,
     mtimeMs: Date.now(),
   };
@@ -479,7 +477,7 @@ function seed(ctx: EmContext, path: string, text: string): void {
   if (fs.exists(path)) return;
   try {
     fs.create?.(path, fs.owners ? 0o644 : undefined, false);
-    fs.writeFile(path, encoder.encode(text));
+    fs.writeFile(path, encodeName(text));
     if (((fs.stat(path).mode ?? 0o644) & 0o7777) !== 0o644) fs.chmod(path, 0o644);
   } catch {}
 }
@@ -502,7 +500,7 @@ export function openPath(ctx: EmContext, path: string, asked: number, mode: numb
     if (!missing(err)) throw err;
     if (text === undefined) return openAt(ctx, '/proc/mounts', flags, mode);
     const fd = ctx.sys.openVfs(path, flags & O_PATH, 0, {
-      contents: encoder.encode(text),
+      contents: encodeName(text),
       orphan: { uid: 0, gid: 0, mode: 0o444, readonly: true },
     });
     if (flags & O_PATH) ctx.host.fds.adoptPathOnly(fd, path);
@@ -1230,7 +1228,7 @@ function readlink(ctx: EmContext, path: string): string {
 export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleImports {
   const { mem } = ctx;
   let names: Map<number, string> | undefined;
-  const str = (ptr: number) => names?.get(ptr) ?? pathName(mem, ptr);
+  const str = (ptr: number) => names?.get(ptr) ?? mem.cString(ptr);
   const at = (dirfd: number, ptr: number, empty = false, follow = true) =>
     lookup(ctx, dirfd, str(ptr), empty, undefined, follow);
   const fds = () => ctx.host.fds;
@@ -1248,7 +1246,7 @@ export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.Modu
       if (size === 0) return -EM.INVAL;
       if (ctx.cwd.gone()) return -EM.NOENT;
       const cwd = ctx.cwd.path;
-      const n = encoder.encode(cwd).length + 1;
+      const n = nameSize(cwd) + 1;
       if (size < n) return -EM.RANGE;
       putString(mem, buf, cwd, size);
       return n;
@@ -1430,8 +1428,8 @@ function routedFiles(
       fn = table[key] as (...args: number[]) => number;
     table[key] = negated((...args: number[]) => {
       const names = new Map<number, string>();
-      for (const [, ptr] of pair) names.set(args[ptr]!, pathName(ctx.mem, args[ptr]!));
-      if (name === 'symlinkat') names.set(args[0]!, pathName(ctx.mem, args[0]!));
+      for (const [, ptr] of pair) names.set(args[ptr]!, ctx.mem.cString(args[ptr]!));
+      if (name === 'symlinkat') names.set(args[0]!, ctx.mem.cString(args[0]!));
       const paths = [];
       for (const [fd, ptr] of pair)
         paths.push(aliasOperand(ctx, fd === -1 ? AT_FDCWD : args[fd]!, names.get(args[ptr]!)!));
@@ -1587,7 +1585,7 @@ function moreFileImports(
     __syscall_readlinkat: negated((dirfd: number, p: number, buf: number, bufsize: number) => {
       const path = at(dirfd, p, false, false);
       if (bufsize <= 0) return -EM.INVAL;
-      const target = encoder.encode(readlink(ctx, path));
+      const target = encodeName(readlink(ctx, path));
       const n = Math.min(bufsize, target.length);
       mem.bytes(buf, n).set(target.subarray(0, n));
       return n;

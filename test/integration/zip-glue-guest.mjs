@@ -22,6 +22,9 @@ export const wasmZip = () =>
 
 export const wasmMount = () =>
   published('wasm-mount', '1.0.0-6', {
+    'package.json': '277edaf6c3d718ea6120a37d0611fe0d0b474752cf9a703da253a6b8848aa82b',
+    'bin/mount.wasm': '5af18edbfccd368b956de4869ec340a1f0201d30782526f36913f0940227658a',
+    'bin/umount.wasm': 'a561686bdd594379791ec2070c9237845bb1d78b1fd05723949858d6f2bc2a04',
     'bin/mount': 'f8f31463c893b65d821c497e7b868219d177e10b5a5a2c702da02bb955065ec6',
     'bin/umount': 'cb816467d4981c875302e841da8a7a904ce251c3b816c4a4f17be65486de525b',
   });

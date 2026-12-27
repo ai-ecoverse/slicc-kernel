@@ -1,3 +1,4 @@
+import { decodeName, encodeName } from '../fs/name-bytes.ts';
 import type { MountEntry, MountSpec } from './mount-fs.ts';
 import { parseMountOptions } from './syscall.ts';
 
@@ -22,9 +23,11 @@ export interface FstabResult {
 }
 
 function unescape(field: string): string {
-  return field.replace(/\\([0-7]{3})/g, (_, octal: string) =>
-    String.fromCharCode(Number.parseInt(octal, 8))
-  );
+  const parts = field.split(/\\([0-3][0-7]{2})/);
+  const bytes = parts.flatMap((part, i) => {
+    return i % 2 === 1 ? [Number.parseInt(part, 8)] : [...encodeName(part)];
+  });
+  return decodeName(Uint8Array.from(bytes));
 }
 
 export function parseFstab(text: string): FstabLine[] {
@@ -32,7 +35,7 @@ export function parseFstab(text: string): FstabLine[] {
   text.split('\n').forEach((raw, index) => {
     const content = raw.replace(/#.*$/, '').trim();
     if (!content) return;
-    const [source, target, type, options = 'defaults'] = content.split(/\s+/).map(unescape);
+    const [source, target, type, options = 'defaults'] = content.split(/[ \t]+/).map(unescape);
     if (source === undefined || target === undefined || type === undefined) return;
     if (options.split(',').includes('noauto')) return;
     const spec = { source, target, type, options: {} };

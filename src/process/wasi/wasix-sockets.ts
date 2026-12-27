@@ -1,3 +1,4 @@
+import { decodeName, encodeName } from '../../fs/name-bytes.ts';
 import { decodeReceived } from '../../kernel/net/datagram-wire.ts';
 import { ipv6Groups } from '../../kernel/net/routes.ts';
 import type { SockAddr } from '../../kernel/socket.ts';
@@ -32,17 +33,11 @@ const OPTIONS: Readonly<Record<number, readonly [number, number]>> = {
   25: [1, 3],
 };
 
-const strict = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-
 function abstractAt(view: DataView, ptr: number): string | undefined {
   const length = view.getUint8(ptr + 1);
   if (length === 0 || view.getUint8(ptr + 2) !== 0) return undefined;
   if (length > SUN_PATH) throw new WasiError('EINVAL');
-  try {
-    return strict.decode(new Uint8Array(view.buffer, ptr + 2, length).slice());
-  } catch {
-    throw new WasiError('EILSEQ');
-  }
+  return decodeName(new Uint8Array(view.buffer, ptr + 2, length));
 }
 
 export function readAddr(view: DataView, ptr: number): SockAddr {
@@ -52,9 +47,7 @@ export function readAddr(view: DataView, ptr: number): SockAddr {
     if (name !== undefined) return { family: 'unix', path: name };
     let end = ptr + 2;
     while (end < ptr + 110 && view.getUint8(end) !== 0) end++;
-    const path = new TextDecoder().decode(
-      new Uint8Array(view.buffer, ptr + 2, end - ptr - 2).slice()
-    );
+    const path = decodeName(new Uint8Array(view.buffer, ptr + 2, end - ptr - 2));
     return { family: 'unix', path };
   }
   const port = view.getUint16(ptr + 2, true);
@@ -90,9 +83,7 @@ export function writeAddr(view: DataView, ptr: number, addr: SockAddr | undefine
       new Uint8Array(view.buffer, ptr + 2, name.length).set(name);
       return;
     }
-    new Uint8Array(view.buffer, ptr + 2, 107).set(
-      new TextEncoder().encode(addr.path).subarray(0, 107)
-    );
+    new Uint8Array(view.buffer, ptr + 2, 107).set(encodeName(addr.path).subarray(0, 107));
     return;
   }
   view.setUint16(ptr + 2, addr.port, true);

@@ -1,3 +1,4 @@
+import { decodeName, encodeName } from '../../fs/name-bytes.ts';
 import { SIG } from '../../kernel/signals.ts';
 import type { SockAddr } from '../../kernel/socket.ts';
 import { abstractBytes, isAbstract, SUN_PATH } from '../abstract-name.ts';
@@ -5,7 +6,6 @@ import { WasiExit } from '../wasi/wasi-host.ts';
 import type { EmContext } from './context.ts';
 import { AT_FDCWD } from './cwd.ts';
 import { EM, EmError, errnoOf } from './errno.ts';
-import { pathName, pathText } from './path-name.ts';
 
 const KILLED_BY_SIGPIPE = 128 + SIG.PIPE;
 
@@ -66,7 +66,7 @@ function readSockaddr(ctx: EmContext, at: number, len: number): SockAddr {
     if (len === SUN_FAMILY || len > SUN_FAMILY + SUN_PATH) throw new EmError(EM.INVAL);
     const name = ctx.mem.bytes(at + SUN_FAMILY, len - SUN_FAMILY);
     const end = name.indexOf(0);
-    return { family: 'unix', path: pathText(end > 0 ? name.subarray(0, end) : name) };
+    return { family: 'unix', path: decodeName(end > 0 ? name.subarray(0, end) : name) };
   }
   if (family !== AF_INET) throw new EmError(EM.AFNOSUPPORT);
   if (len < SOCKADDR_IN) throw new EmError(EM.INVAL);
@@ -75,9 +75,9 @@ function readSockaddr(ctx: EmContext, at: number, len: number): SockAddr {
 }
 
 function unixName(ctx: EmContext, at: number, length: number): string {
-  if (length === 0 || ctx.mem.bytes(at, 1)[0] !== 0) return pathName(ctx.mem, at);
+  if (length === 0 || ctx.mem.bytes(at, 1)[0] !== 0) return ctx.mem.cString(at);
   if (length < 0 || length > SUN_PATH) throw new EmError(EM.INVAL);
-  return pathText(ctx.mem.bytes(at, length));
+  return decodeName(ctx.mem.bytes(at, length));
 }
 
 function gathered(ctx: EmContext, iov: number, count: number): Uint8Array {
@@ -122,7 +122,7 @@ function writeAddr(ctx: EmContext, out: number, a: SockAddr | undefined): void {
       return;
     }
     v.setInt32(out + 8, 0, true);
-    const bytes = new TextEncoder().encode(a.path).subarray(0, 107);
+    const bytes = encodeName(a.path).subarray(0, 107);
     ctx.mem.bytes(out + 12, bytes.length + 1).set(bytes);
     ctx.mem.bytes(out + 12 + bytes.length, 1)[0] = 0;
     return;

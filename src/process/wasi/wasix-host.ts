@@ -1,3 +1,4 @@
+import { encodeName } from '../../fs/name-bytes.ts';
 import { sigbit } from '../../kernel/signals.ts';
 import type { SpawnAttributes } from '../../kernel/spawn-setup.ts';
 import { E, wasiErrnoOf, wasixSignal } from './wasi-abi.ts';
@@ -307,7 +308,7 @@ export class WasixHost {
       },
       getcwd: (buf: number, lenPtr: number) => {
         if (host.cwdFd && host.fds.held && !host.fds.held.alive()) return E.NOENT;
-        const bytes = new TextEncoder().encode(host.workingDir());
+        const bytes = encodeName(host.workingDir());
         const max = mem.view().getUint32(lenPtr, true);
         mem.view().setUint32(lenPtr, bytes.length, true);
         if (bytes.length > max) return E.RANGE;

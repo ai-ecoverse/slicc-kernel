@@ -26,6 +26,7 @@ import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import type { Confined } from '../fs/folders.ts';
 import { storedSize } from '../fs/limits.ts';
 import { Made } from '../fs/made.ts';
+import { encodeName, namesItself } from '../fs/name-bytes.ts';
 import { chownAs } from '../fs/owners.ts';
 import {
   type CheckedParent,
@@ -697,6 +698,21 @@ const KEYBOARD: ReadonlySet<number> = new Set([SIG.INT, SIG.QUIT, SIG.TSTP]);
 const STUCK_ESCAPES: ReadonlySet<number> = new Set([SIG.INT, SIG.TERM, SIG.QUIT, SIG.HUP]);
 
 export const DEFAULT_UMASK = 0o022;
+
+interface Named {
+  path?: unknown;
+  file?: unknown;
+  cwd?: unknown;
+  target?: unknown;
+  name?: unknown;
+  addr?: { path?: unknown };
+}
+
+function refuseMadeUpNames(req: object): void {
+  const { path, file, cwd, target, name, addr } = req as Named;
+  for (const text of [path, file, cwd, target, name, addr?.path])
+    if (typeof text === 'string' && !namesItself(text)) throw new KernelError('EILSEQ');
+}
 
 function sudoVariables(
   value: unknown,
@@ -1481,6 +1497,7 @@ export class WasmProcess {
     preparedSpawn?: () => Promise<number>
   ): Promise<SyncFsResult> {
     try {
+      refuseMadeUpNames(req);
       if (
         'fd' in req &&
         typeof req.fd === 'number' &&
@@ -1822,9 +1839,7 @@ export class WasmProcess {
     if (!stderr?.write || stderr.clipboard || stderr.embedder || stderr.sealed) return;
     const timeout = new Promise<0>((r) => setTimeout(() => r(0), 1000));
     await Promise.race([
-      stderr
-        .write(new TextEncoder().encode(`${line}\n`), AbortSignal.timeout(1000), this.caller)
-        .catch(() => 0),
+      stderr.write(encodeName(`${line}\n`), AbortSignal.timeout(1000), this.caller).catch(() => 0),
       timeout,
     ]);
   }
@@ -1940,7 +1955,7 @@ export class WasmProcess {
   async complain(line: string): Promise<boolean> {
     const stderr = this.fds.has(2) ? this.fds.get(2).file : undefined;
     if (!stderr?.write || stderr.sealed || stderr.clipboard) return false;
-    const bytes = new TextEncoder().encode(`${line}\n`);
+    const bytes = encodeName(`${line}\n`);
     const timeout = new Promise<0>((r) => setTimeout(() => r(0), 1000));
     const sending = stderr.write(bytes, AbortSignal.timeout(1000), this.caller);
     const sent = await Promise.race([sending, timeout]).then(

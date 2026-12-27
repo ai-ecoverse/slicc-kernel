@@ -315,7 +315,7 @@ export class CronService {
       await this.once(path, 'untrusted', [why]);
       return undefined;
     }
-    const text = await fs.readFile(path).catch(() => '');
+    const text = await fs.readFile(path, true).catch(() => '');
     const table = parseCrontab(text, path, system);
     const errors = table.errors.map(({ line, message }) => `${path}:${line}: ${message}`);
     for (const job of table.jobs) {

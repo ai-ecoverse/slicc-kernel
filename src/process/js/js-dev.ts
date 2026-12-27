@@ -1,5 +1,6 @@
 import { detachedLinks } from '../../fs/detached-inode.ts';
 import { heldDirectoryPath, inShm } from '../../fs/dev-removal.ts';
+import { nameSize } from '../../fs/name-bytes.ts';
 import { bootTime } from '../../kernel/boot-time.ts';
 import {
   BY_ID,
@@ -244,7 +245,7 @@ function serialStat(node: DeviceNodeInfo): SyncFsBridgeStat {
 }
 
 function linkStat(target: string, owner?: ProcOwner): SyncFsBridgeStat {
-  return nodeStat(LINK | 0o777, target.length, owner);
+  return nodeStat(LINK | 0o777, nameSize(target), owner);
 }
 
 export function* devStat(abs: string, follow: boolean): DevStep<SyncFsBridgeStat> {
