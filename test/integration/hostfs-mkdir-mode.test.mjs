@@ -52,8 +52,8 @@ const COMPUTERS = {
   'ignores the mode': { folders: { umask: 0o022 } },
   'ignores the mode and checks no parent': { checked: false, folders: { umask: 0o022 } },
   'refuses the mode': { folders: { refuses: true, umask: 0o022 } },
-  'is open to the group, with users': { folders: { umask: 0o002 } },
-  'is private, with users': { folders: { takes: true, umask: 0o077 } },
+  'is open to the group': { folders: { umask: 0o002 } },
+  'is private': { folders: { takes: true, umask: 0o077 } },
 };
 
 const skipped = ({ blocking }) =>
@@ -124,7 +124,6 @@ for (const users of ['enforce', 'off'])
     }, async (t) => {
       const hosts = {};
       for (const [source, how] of Object.entries(COMPUTERS)) {
-        if (users === 'off' && source.endsWith('with users')) continue;
         hosts[source] = memoryHost(serveHostfsPort, how);
         t.after(() => hosts[source].close());
       }
