@@ -11,7 +11,7 @@ import { MemoryMeta } from '../../src/fs/meta.ts';
 const JSPI = typeof WebAssembly.Suspending === 'function';
 const TIMEOUT = { timeout: 300_000 };
 const WAIT = 20_000;
-const WAITING = 300;
+const POLL = 5;
 const NOTICED = 20;
 const NATIVE = ['directoryIdAt', 'createExclusiveChild', 'discardEmptyClaim', 'getUniqueId'];
 
@@ -44,6 +44,26 @@ const inTime = (promise, what) =>
       throw new Error(`waited too long for ${what}`);
     }),
   ]);
+
+async function isLocked(name, how) {
+  const locks = await navigator.locks.query();
+  return (locks[how] ?? []).some((lock) => lock.name === name);
+}
+
+async function endsOrWaits(acting, lock) {
+  const held = await isLocked(lock, 'held');
+  const work = acting();
+  let ended = false;
+  const end = work.then(() => {
+    ended = true;
+  });
+  for (const started = performance.now(); performance.now() - started < WAIT; ) {
+    await Promise.race([end, sleep(POLL)]);
+    if (ended) return { work, waits: false };
+    if (held && (await isLocked(lock, 'pending'))) return { work, waits: true };
+  }
+  throw new Error(`the other tab neither ended nor waits for ${lock}`);
+}
 
 const OPENER = `export default async function main(ctx) {
   const [, path, how, ...more] = ctx.argv;
@@ -79,7 +99,8 @@ async function tabs(t, { root = memoryRoot(), options = {}, packages = [] } = {}
     },
   });
   t.after(() => hold.resume?.resolve());
-  setTestRootChannel(`slicc-kernel-dirs:create-${process.pid}-${roots++}`);
+  const channel = `slicc-kernel-dirs:create-${process.pid}-${roots++}`;
+  setTestRootChannel(channel);
   const kernel = await createNodeKernel({ root, meta, ...options });
   t.after(() => kernel.terminate());
   const other = await createNodeKernel({ root, meta: store, ...options });
@@ -122,13 +143,13 @@ async function tabs(t, { root = memoryRoot(), options = {}, packages = [] } = {}
       return { ended: true, says: stdout.trim() + stderr, bytes: await stored(name), path };
     }
     const found = await stored(name);
-    const acting = act(path, found);
-    const waits = !(await Promise.race([acting.then(() => true), sleep(WAITING, false)]));
+    const lock = `slicc-excl:${channel}:${path}`;
+    const { work, waits } = await endsOrWaits(() => act(path, found), lock);
     if (!waits) await sleep(NOTICED);
     const made = waits ? undefined : await facts(path);
     hold.resume.resolve();
     const { stdout, stderr } = await inTime(run, 'the program');
-    await inTime(acting, 'the other tab');
+    await inTime(work, 'the other tab');
     return {
       says: stdout.trim() + stderr,
       found,
