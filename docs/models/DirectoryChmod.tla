@@ -50,7 +50,8 @@
    Mounts are left out: MountFs.chmodMounted sends the identity of the opened directory with the
    setattr, and the driver compares it with the directory at the path and sets the mode in one
    step (ESTALE otherwise), which is the identity route's Write with FixCas. A driver without
-   checkedChmod is never asked (ENOTSUP).
+   checkedChmod still gets the mode by path after the kernel's check, which is Write without
+   FixCas: another directory that takes the name in between is changed (BrokenCas).
 
    Code (compared with this model; `npm run models -- --stamp DirectoryChmod` after comparing
    again):

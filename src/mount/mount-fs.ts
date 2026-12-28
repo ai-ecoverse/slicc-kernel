@@ -1249,6 +1249,11 @@ class MountFs implements KernelFs {
     return this.base.chmodDirectory !== undefined || this.at(path) !== undefined;
   }
 
+  chmodsByPath(path: string): boolean {
+    const found = this.at(path);
+    return found !== undefined && !found.mount.caps.checkedChmod;
+  }
+
   async chmodDirectory(
     ref: object,
     mode: DirectoryMode,
@@ -1266,6 +1271,7 @@ class MountFs implements KernelFs {
       return (await this.chmodMounted(known, () => mode)) !== undefined;
     }
     const real = await this.follow(path);
+    if (this.chmodsByPath(real)) return false;
     if (this.at(real)) throw errnoError('ENOTSUP', path);
     if (!this.base.chmodIdentified) return false;
     return this.base.chmodIdentified(real, mode, expected);
@@ -1276,7 +1282,7 @@ class MountFs implements KernelFs {
     mode: DirectoryMode,
     named: DirectoryEntry = { path: openedAt }
   ): Promise<string | undefined> {
-    if (!mount.caps.chmod) return undefined;
+    if (!mount.caps.chmod || !mount.caps.checkedChmod) return undefined;
     const path = normalizePath(named.path);
     for (let attempt = 1; ; attempt++) {
       const found = this.at(path);
@@ -1286,7 +1292,7 @@ class MountFs implements KernelFs {
         throw errnoError('ENOENT', path);
       const wanted = mode(statOf(attr, path, mount), path);
       this.writable(mount, path);
-      if (bound === undefined || !mount.caps.checkedChmod) throw errnoError('ENOTSUP', path);
+      if (bound === undefined) throw errnoError('ENOTSUP', path);
       try {
         await this.setPermissions(found, path, { mode: wanted }, 'chmod', { id: bound, attr });
         return path;

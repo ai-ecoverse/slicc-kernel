@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import * as fsp from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import wabtInit from 'wabt';
 import { inProcessMount } from '../../dist/driver.js';
 import { createNodeKernel, serveHostfsPort } from '../../dist/node.js';
 import { setTestSyscallHook } from '../../dist/testing.js';
+import { workspaceDriver } from '../../src/cloudflare/computer-driver.ts';
 import { tmpfs } from '../../src/mount/tmpfs.ts';
 import { memoryHost } from './hostfs-memory-host.mjs';
+import { hostfsProxy } from './hostfs-proxy.mjs';
 
 const TIMEOUT = { timeout: 180_000 };
 const JSPI =
@@ -104,8 +108,16 @@ const CAPABILITIES = {
   attrTtl: 0,
 };
 
-async function driverMount(t, kernel, target = '/mnt/m', options = {}, capabilities = {}) {
+async function driverMount(
+  t,
+  kernel,
+  target = '/mnt/m',
+  options = {},
+  capabilities = {},
+  checked = true
+) {
   const handlers = tmpfs();
+  if (!checked) handlers.mount = undefined;
   const { setattr } = handlers;
   let before;
   handlers.setattr = async (...args) => {
@@ -195,21 +207,25 @@ for (const [route, extra, options, skip] of ROUTES) {
     assert.deepEqual(late, each(['ENOENT', '755', '755', '755']));
   });
 
-  test(`${route}: on a driver without checkedChmod, fd_chmod on a directory is ENOTSUP and changes nothing (#2726)`, {
+  test(`${route}: on a driver without checkedChmod, fd_chmod on a directory still works, also at its new name, and is ENOENT once another took its name before the check (#2726)`, {
     ...TIMEOUT,
     skip,
   }, async (t) => {
     const { kernel, run } = await booted(t, extra, options);
-    const handlers = tmpfs();
-    handlers.mount = () => CAPABILITIES;
-    await handlers.mkdir('/d');
-    await kernel.mount(
-      inProcessMount({ type: 'plain', source: 'none', target: '/mnt/m' }, { handlers })
-    );
-    const got = {};
-    for (const kind of KINDS)
-      got[kind] = [await run(kind), ((await handlers.getattr('/d')).mode & 0o777).toString(8)];
-    assert.deepEqual(got, each(['ENOTSUP', '755']));
+    const mount = await driverMount(t, kernel, '/mnt/m', {}, {}, false);
+    const [still, moved, early] = [{}, {}, {}];
+    for (const kind of KINDS) {
+      await mount.fresh();
+      still[kind] = [await run(kind), ...(await mount.modes())];
+      await mount.fresh();
+      moved[kind] = [await run(kind, { steps: MOVE }), ...(await mount.modes())];
+      await mount.fresh();
+      atChmod(mount.replace);
+      early[kind] = [await run(kind), ...(await mount.modes())];
+    }
+    assert.deepEqual(still, each(['ok', 'absent', '701', '755']));
+    assert.deepEqual(moved, each(['ok', '701', '755', '755']));
+    assert.deepEqual(early, each(['ENOENT', '755', '755', '755']));
   });
 
   for (const numbered of [true, false])
@@ -318,7 +334,7 @@ for (const [name, options, skip] of [
     for (const file of ['package.json', 'bin/fdtail', 'bin/fdtail.wasm'])
       await kernel.writeFile(
         `/node_modules/fdtail/${file}`,
-        await readFile(new URL(`fixtures/fdtail/${file}`, import.meta.url))
+        await fsp.readFile(new URL(`fixtures/fdtail/${file}`, import.meta.url))
       );
     const { handlers, beforeSet } = await driverMount(t, kernel);
     let out = '';
@@ -344,3 +360,90 @@ for (const [name, options, skip] of [
       modes.push(((await handlers.getattr(path)).mode & 0o777).toString(8));
     assert.deepEqual([r.status, replaced, modes], [4, true, ['700', '755']]);
   });
+
+function diskWorkspace(root) {
+  const at = (path) => join(root, path);
+  const shown = (st) => ({
+    isFile: st.isFile(),
+    isDirectory: st.isDirectory(),
+    isSymbolicLink: st.isSymbolicLink(),
+    size: st.size,
+    mode: st.mode,
+    mtime: st.mtime,
+  });
+  return {
+    stat: async (path) => shown(await fsp.stat(at(path))),
+    lstat: async (path) => shown(await fsp.lstat(at(path))),
+    readdir: (path) => fsp.readdir(at(path), { withFileTypes: true }),
+    mkdir: async (path, options) => void (await fsp.mkdir(at(path), options)),
+    chmod: (path, mode) => fsp.chmod(at(path), mode),
+    rename: (from, to) => fsp.rename(at(from), at(to)),
+    rm: (path, options) => fsp.rm(at(path), options),
+  };
+}
+
+const COMMANDS = `cd /mnt/m
+mkdir -m 2750 made; echo mkdir $?
+mkdir there; install -d -m 700 there; echo install $?
+rsync -a /tree/ copy/; echo rsync $?
+chmod 711 /tree/a/b; rsync -a /tree/ copy/; echo again $?
+rsync -a --chmod=D700 /tree/ private/; echo private $?`;
+
+const FOLDERS = [
+  ['a linked folder', 'project', {}],
+  ['a linked folder with checkedChmod', 'project', { checkedChmod: true }],
+  ['the workspace driver', undefined, {}],
+];
+
+for (const [folder, source, capabilities] of FOLDERS)
+  for (const [host, options, skip] of [
+    ['users off', { users: 'off' }, false],
+    ['users on', { users: 'enforce' }, false],
+    ["emscripten: 'kernel'", { emscripten: 'kernel' }, false],
+    ['JSPI', { emscripten: 'kernel', blocking: 'async' }, NO_JSPI],
+  ])
+    test(`${host}: mkdir -m, install -d and rsync -a set the modes of directories on ${folder} (#2726)`, {
+      ...TIMEOUT,
+      skip,
+    }, async (t) => {
+      const dir = await fsp.mkdtemp(join(tmpdir(), 'slicc-directory-modes-'));
+      t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+      const proxy = await hostfsProxy({ folders: { project: dir }, capabilities });
+      t.after(() => proxy.close());
+      const hostfs = (name) => proxy.grant(name);
+      const { kernel } = await booted(t, '', { ...options, hostfs });
+      for (const name of ['wasm-bash', 'wasm-coreutils', 'wasm-rsync']) {
+        const base = join(import.meta.dirname, '../../node_modules/@ai-ecoverse', name);
+        for (const entry of await fsp.readdir(base, { recursive: true, withFileTypes: true })) {
+          if (!entry.isFile()) continue;
+          const file = join(entry.parentPath, entry.name);
+          const to = `/node_modules/@ai-ecoverse/${name}/${relative(base, file)}`;
+          await kernel.writeFile(to, await fsp.readFile(file));
+        }
+      }
+      if (source) await kernel.mount({ type: 'hostfs', source, target: '/mnt/m' });
+      else {
+        const driver = workspaceDriver(diskWorkspace(dir));
+        const { capabilities, served } = driver;
+        const spec = { type: 'workspace', source: 'none', target: '/mnt/m' };
+        await kernel.mount(inProcessMount(spec, { handlers: driver, capabilities, served }));
+      }
+      const tree = 'mkdir -p /tree/a/b; chmod 750 /tree/a; chmod 700 /tree/a/b';
+      const r = await kernel.run(['bash', '-c', `${tree}; ${COMMANDS}`], { cwd: '/' });
+      assert.deepEqual(r, {
+        status: 0,
+        stdout: 'mkdir 0\ninstall 0\nrsync 0\nagain 0\nprivate 0\n',
+        stderr: '',
+      });
+      const modes = {};
+      for (const name of ['made', 'there', 'copy/a', 'copy/a/b', 'private', 'private/a/b'])
+        modes[name] = ((await fsp.stat(join(dir, name))).mode & 0o7777).toString(8);
+      assert.deepEqual(modes, {
+        made: '2750',
+        there: '700',
+        'copy/a': '750',
+        'copy/a/b': '711',
+        private: '700',
+        'private/a/b': '700',
+      });
+    });

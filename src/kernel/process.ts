@@ -3401,7 +3401,10 @@ export class WasmProcess {
   ): Promise<SyncFsResult> {
     for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
       const dir = this.namedDirectory(meta);
-      if (!dir) throw new KernelError('ENOTSUP');
+      if (!dir) {
+        if (this.heldFs().chmodsByPath?.(meta.dir)) return this.fdMetadata({ path: meta.dir }, req);
+        throw new KernelError('ENOTSUP');
+      }
       try {
         return await this.directoryMetadata(dir, req);
       } catch (err) {

@@ -118,10 +118,7 @@ async function folder(t) {
   await writeFile(join(dir, 'tool'), '#!/bin/bash\necho ran\n');
   await symlink('note', join(dir, 'link'));
   for (const [name, mode] of Object.entries(HOST_MODES)) await chmod(join(dir, name), mode);
-  const proxy = await hostfsProxy({
-    folders: { project: dir },
-    capabilities: { checkedChmod: true },
-  });
+  const proxy = await hostfsProxy({ folders: { project: dir } });
   t.after(async () => {
     await proxy.close();
     await rm(dir, { recursive: true, force: true });

@@ -222,6 +222,7 @@ export interface KernelFs {
   ): Promise<string | undefined>;
   chmodIdentified?(path: string, mode: number, expected: CheckedDirectory): Promise<boolean>;
   bindsDirectory?(path: string): boolean;
+  chmodsByPath?(path: string): boolean;
   readonly bindsFiles?: true;
   append?(path: string, bytes: Uint8Array, options?: PwriteOptions): Promise<number>;
   utimes(path: string, atime: Date, mtime: Date): Promise<void>;
