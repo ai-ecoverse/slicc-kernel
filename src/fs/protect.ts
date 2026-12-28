@@ -1,6 +1,7 @@
 import { type IntegrityOptions, integritySources, integrityUnknown } from './integrity.ts';
 import {
   type BoundOptions,
+  type CheckedDirectory,
   type DirectoryEntry,
   type DirectoryMode,
   type FsStat,
@@ -200,7 +201,7 @@ export class ProtectedFs {
         : {}),
       ...(fs.chmodIdentified
         ? {
-            async chmodIdentified(path: string, mode: number, expected: Pick<FsStat, 'ino'>) {
+            async chmodIdentified(path: string, mode: number, expected: CheckedDirectory) {
               await check(path, true);
               return (await fs.chmodIdentified?.(path, mode, expected)) === true;
             },

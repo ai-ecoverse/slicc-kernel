@@ -5,9 +5,12 @@ import { decodeText, nameError, namesItself, toOutsideName } from '../fs/name-by
 import { chain } from '../fs/owners.ts';
 import {
   type BoundOptions,
+  type CheckedDirectory,
   type CheckedParent,
   type CopyOptions,
+  type DirectoryEntry,
   type DirectoryMatch,
+  type DirectoryMode,
   directoryRef,
   type FsStat,
   HIDDEN_BITS,
@@ -592,15 +595,28 @@ function inodeless(mount: Mount, attr: DriverAttr): boolean {
   return true;
 }
 
-const directoryRefs = new WeakMap<
-  object,
-  { mount: Mount; dev: number; path: string; id: number | string | undefined }
->();
+interface MountedDirectory {
+  mount: Mount;
+  dev: number;
+  path: string;
+  id: number | string | undefined;
+  bound: number | string | undefined;
+}
+
+const directoryRefs = new WeakMap<object, MountedDirectory>();
+
+const boundId = (attr: DriverAttr) => attr.directoryKey ?? (attr.pathIno ? undefined : attr.ino);
 
 function mountedDirectory(attr: DriverAttr, path: string, mount: Mount) {
   if (attr.kind !== 'directory') return {};
   const ref = {};
-  directoryRefs.set(ref, { mount, dev: mount.dev, path, id: attr.directoryKey ?? attr.ino });
+  directoryRefs.set(ref, {
+    mount,
+    dev: mount.dev,
+    path,
+    id: attr.directoryKey ?? attr.ino,
+    bound: boundId(attr),
+  });
   return { [directoryRef]: ref };
 }
 
@@ -1220,25 +1236,70 @@ class MountFs implements KernelFs {
   private readonly base: KernelFs;
   private readonly rejectLinks: boolean;
 
-  readonly chmodDirectory?: KernelFs['chmodDirectory'];
   readonly bindsFiles?: true;
 
   constructor(table: MountTable, base: KernelFs, rejectLinks = false) {
     this.table = table;
     this.base = base;
     this.rejectLinks = rejectLinks;
-    if (base.chmodDirectory) this.chmodDirectory = base.chmodDirectory.bind(base);
     if (base.bindsFiles) this.bindsFiles = true;
   }
 
-  async chmodIdentified(
-    path: string,
-    mode: number,
-    expected: Pick<FsStat, 'ino'>
-  ): Promise<boolean> {
+  bindsDirectory(path: string): boolean {
+    return this.base.chmodDirectory !== undefined || this.at(path) !== undefined;
+  }
+
+  chmodsByPath(path: string): boolean {
+    const found = this.at(path);
+    return found !== undefined && !found.mount.caps.checkedChmod;
+  }
+
+  async chmodDirectory(
+    ref: object,
+    mode: DirectoryMode,
+    named?: DirectoryEntry
+  ): Promise<string | undefined> {
+    const opened = directoryRefs.get(ref);
+    if (!opened) return this.base.chmodDirectory?.(ref, mode, named);
+    return this.chmodMounted(opened, mode, named);
+  }
+
+  async chmodIdentified(path: string, mode: number, expected: CheckedDirectory): Promise<boolean> {
+    const opened = directoryRefs.get(expected[directoryRef] ?? {});
+    if (opened) {
+      const known = expected.pathIno ? { ...opened, bound: undefined } : opened;
+      return (await this.chmodMounted(known, () => mode)) !== undefined;
+    }
     const real = await this.follow(path);
-    if (this.at(real) || !this.base.chmodIdentified) return false;
+    if (this.chmodsByPath(real)) return false;
+    if (this.at(real)) throw errnoError('ENOTSUP', path);
+    if (!this.base.chmodIdentified) return false;
     return this.base.chmodIdentified(real, mode, expected);
+  }
+
+  private async chmodMounted(
+    { mount, dev, path: openedAt, bound }: MountedDirectory,
+    mode: DirectoryMode,
+    named: DirectoryEntry = { path: openedAt }
+  ): Promise<string | undefined> {
+    if (!mount.caps.chmod || !mount.caps.checkedChmod) return undefined;
+    const path = normalizePath(named.path);
+    for (let attempt = 1; ; attempt++) {
+      const found = this.at(path);
+      if (found?.mount !== mount || mount.dev !== dev) throw errnoError('ENOENT', path);
+      const attr = (await mount.conn.call({ op: 'getattr', path: found.rel })) as DriverAttr;
+      if (attr.kind !== 'directory' || (bound !== undefined && boundId(attr) !== bound))
+        throw errnoError('ENOENT', path);
+      const wanted = mode(statOf(attr, path, mount), path);
+      this.writable(mount, path);
+      if (bound === undefined) throw errnoError('ENOTSUP', path);
+      try {
+        await this.setPermissions(found, path, { mode: wanted }, 'chmod', { id: bound, attr });
+        return path;
+      } catch (err) {
+        if ((err as { code?: unknown }).code !== 'ESTALE' || attempt >= STALE_RETRIES) throw err;
+      }
+    }
   }
 
   static {
@@ -2404,12 +2465,13 @@ class MountFs implements KernelFs {
   private async modeUnderNoOther(
     { mount, rel }: Located,
     mode: number,
-    by: ModeChange
+    by: ModeChange,
+    known?: DriverAttr
   ): Promise<number> {
     const most = by === 'chown' ? OTHER_BITS : (mode >> 3) & OTHER_BITS;
     if (most === 0) return mode & ~OTHER_BITS;
     if (by === 'create') return mode;
-    const attr = (await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr;
+    const attr = known ?? ((await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr);
     return (mode & ~OTHER_BITS) | ((attr.mode ?? 0) & most);
   }
 
@@ -2417,15 +2479,21 @@ class MountFs implements KernelFs {
     { mount, rel }: Located,
     real: string,
     change: DriverOwner,
-    by: ModeChange
+    by: ModeChange,
+    directory?: { id: number | string; attr: DriverAttr }
   ) {
     this.table.forget(mount, real);
     try {
       if (change.mode !== undefined && hidesOther(mount)) {
-        const mode = await this.modeUnderNoOther({ mount, rel }, change.mode, by);
+        const mode = await this.modeUnderNoOther({ mount, rel }, change.mode, by, directory?.attr);
         change = { ...change, mode };
       }
-      await mount.conn.call({ op: 'setattr', path: rel, ...change });
+      await mount.conn.call({
+        op: 'setattr',
+        path: rel,
+        ...change,
+        ...(directory && { directoryId: directory.id }),
+      });
     } finally {
       this.table.forget(mount, real);
     }
