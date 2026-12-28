@@ -1309,6 +1309,7 @@ export class Launcher {
   private readonly unlinkOwnerOption: UnlinkOwner | undefined;
   private readonly durable: (() => void | Promise<void>) | undefined;
   private readonly base: KernelFs;
+  private readonly commandBase: KernelFs;
   readonly leaseImage: LeaseCliImage | undefined;
   private disposing = false;
   private readonly createWorker: () => WasmWorkerLike;
@@ -1409,10 +1410,7 @@ export class Launcher {
   private peerHeldPaths: ReadonlySet<string> = new Set();
   private readonly renameLog = new RenameLog(this.changes);
   readonly cwds = new CwdTable(
-    async (path) => {
-      const { dev, ino } = await this.base.stat(path);
-      return `${dev ?? 0}:${ino}`;
-    },
+    (path) => this.commandBase.stat(path),
     (path) => this.changes.renamed(path),
     () => this.rootFs.peers?.()?.crowded() === true
   );
@@ -1600,7 +1598,7 @@ export class Launcher {
     enableDnsStub(this.net, new DnsStub({ resolver: this.resolver, forward }));
     enableCdp(this.net, this.cdp);
     this.facades.enable(this.net);
-    const fs = this.commandFs(this.base);
+    const fs = (this.commandBase = this.commandFs(this.base));
     this.textBusy = this.busyImages(fs);
     const guests = this.mounts.wrap(programView(options.fs));
     const guestFs = this.commandFs(this.rooted(guests));
@@ -3318,6 +3316,7 @@ export class Launcher {
     }
     this.textBusy?.removed(target);
     this.watchers.reshaped();
+    this.cwds.remounted(target);
   }
 
   private busyImages(fs: KernelFs): TextBusy {
@@ -4710,6 +4709,7 @@ export class Launcher {
           throw err;
         });
       }
+      if (req.directory) await this.cwds.noticeGenerated(cwd.slot);
       const cwdBinding = inherited ?? (await this.bindSpawnCwd(req, cwd));
       const cwdFrom = cwd.slot;
       const scope = grant ? '' : await this.scopeOf(cred.euid);
@@ -5046,6 +5046,7 @@ export class Launcher {
 
   private async chdirHeld(pid: number, path: string, dir?: HeldDirectory): Promise<HeldCwdReply> {
     const slot = dir ? this.cwds.holdDirectory(dir) : await this.cwds.hold(path);
+    if (dir) await this.cwds.noticeGenerated(slot);
     return this.installCwd(pid, slot, dir?.meta.dir ?? path);
   }
 
