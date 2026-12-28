@@ -3,6 +3,7 @@ import { access, R_OK } from './access.ts';
 import { decodeText } from './name-bytes.ts';
 import { type AsyncLinkReader, physicalPathAsync } from './physical-path.ts';
 import {
+  crossedLink,
   directoryRef,
   type FsStat,
   fsError,
@@ -13,7 +14,6 @@ import {
   type NewOwner,
   rangedOps,
 } from './types.ts';
-import { parentOf } from './walk.ts';
 
 const S_IFDIR = 0o040000;
 const S_IFREG = 0o100000;
@@ -52,21 +52,29 @@ function withGenerated(fs: KernelFs): AsyncLinkReader {
   };
 }
 
-export async function followLinks(fs: KernelFs, path: string, parentHops = 0): Promise<string> {
-  const st = await fs.lstat(path).catch(() => undefined);
-  if (!st?.isSymbolicLink) return path;
-  return physicalPathAsync(withGenerated(fs), path, true, parentHops);
+export interface FolderLinks {
+  mayBe(name: string): Promise<boolean>;
+  accepts(real: string): Promise<boolean>;
 }
 
-export async function followFolders(fs: KernelFs, path: string): Promise<string> {
-  const parent = parentOf(path);
-  if ((await fs.realpath?.(parent, true).catch(() => undefined)) === parent) return path;
-  return physicalPathAsync(withGenerated(fs), path, true).catch(() => path);
-}
+const ANY_MISSING: FolderLinks = { mayBe: async () => false, accepts: async () => true };
 
-async function followed(fs: KernelFs, path: string): Promise<string> {
-  const at = await followLinks(fs, path);
-  return at === path ? followFolders(fs, path) : at;
+export async function followLinks(
+  fs: KernelFs,
+  path: string,
+  parentHops = 0,
+  { mayBe, accepts } = ANY_MISSING
+): Promise<string> {
+  let linked = false;
+  const st = await fs.lstat(path).catch((err: unknown) => {
+    linked = crossedLink(err);
+  });
+  if (st?.isSymbolicLink) return physicalPathAsync(withGenerated(fs), path, true, parentHops);
+  if (st && (await mayBe(path.slice(path.lastIndexOf('/') + 1))))
+    linked = (await fs.realpath?.(path, true).catch(() => path)) !== path;
+  if (!linked) return path;
+  const real = await physicalPathAsync(withGenerated(fs), path, true).catch(() => path);
+  return (await accepts(real)) ? real : path;
 }
 
 export type UserCommandDir = (dir: string) => Promise<ReadonlySet<string> | undefined>;
@@ -241,7 +249,7 @@ export function withCommandDirs(
   }
 
   async function linked(path: string): Promise<FsStat | undefined> {
-    return (await shown(path)) ?? shown(await followed(fs, path));
+    return (await shown(path)) ?? shown(await followLinks(fs, path));
   }
 
   async function entryTarget(path: string): Promise<EntryTarget | undefined> {
@@ -252,7 +260,7 @@ export function withCommandDirs(
   }
 
   async function redirected(path: string): Promise<string | undefined> {
-    const target = (await entryTarget(path)) ?? (await entryTarget(await followed(fs, path)));
+    const target = (await entryTarget(path)) ?? (await entryTarget(await followLinks(fs, path)));
     if (owners && target?.owner && !(await readsAs(fs, target.owner, target.path))) {
       throw fsError('EACCES', path);
     }
@@ -286,7 +294,7 @@ export function withCommandDirs(
     resolvePath: (base, path) => fs.resolvePath(base, path),
     readFile: (path, names) =>
       fs.readFile(path, names).catch(async (err) => {
-        if (!BIN_ENTRY.test(await followed(fs, path))) throw err;
+        if (!BIN_ENTRY.test(await followLinks(fs, path))) throw err;
         return decodeText(await content(path, err), names);
       }),
     readFileBuffer: (path) => fs.readFileBuffer(path).catch((err) => content(path, err)),

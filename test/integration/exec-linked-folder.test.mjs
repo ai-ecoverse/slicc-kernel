@@ -104,6 +104,24 @@ for (const { name, options, js, skip } of HOSTS)
       );
     });
 
+    row('a command runs through a link to its folder that crosses a mount', async (t) => {
+      const kernel = await booted(t);
+      await kernel.run(['mkdir', '/mnt'], { cwd: '/' });
+      await kernel.mount({ type: 'tmpfs', source: 'none', target: '/mnt' });
+      const links =
+        'chmod 755 /mnt; ln -s /usr/bin /mnt/dir; ln -s /opt/t/dir /mnt/two; ln -s /mnt/dir /opt/t/mnt';
+      const made = await kernel.run(['bash', '-c', links], { cwd: '/' });
+      assert.equal(made.status, 0, made.stderr);
+      const calls = [];
+      for (const folder of ['/mnt/dir', '/mnt/two', '/opt/t/mnt'])
+        calls.push(
+          [[`${folder}/echo`, 'y'], 'y\n'],
+          [['bash', '-c', `${folder}/echo y`], 'y\n'],
+          [['bash', '-c', `PATH=${folder}; env echo y`], 'y\n']
+        );
+      await all(kernel, calls);
+    });
+
     row('a script of its own runs through a symlink to its folder', async (t) => {
       const kernel = await booted(t);
       const listed = '#!/usr/bin/bash\necho listed\n';

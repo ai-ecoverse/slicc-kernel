@@ -370,6 +370,17 @@ export function fsError(code: string, path: string): Error & { code: string } {
   return Object.assign(new Error(`${code}: ${path}`), { code });
 }
 
+const crossings = new WeakSet<object>();
+
+export function acrossLink(err: unknown): unknown {
+  if (typeof err === 'object' && err !== null) crossings.add(err);
+  return err;
+}
+
+export function crossedLink(err: unknown): boolean {
+  return crossings.has(err as object);
+}
+
 export function wrapRename(
   fs: KernelFs,
   around: (

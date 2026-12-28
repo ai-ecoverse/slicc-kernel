@@ -39,13 +39,7 @@ import {
   type RemoteFs,
 } from './fs/attest.ts';
 import { FileChanges } from './fs/changes.ts';
-import {
-  BIN_ENTRY,
-  type EntryTarget,
-  followFolders,
-  followLinks,
-  withCommandDirs,
-} from './fs/commands.ts';
+import { BIN_ENTRY, type EntryTarget, followLinks, withCommandDirs } from './fs/commands.ts';
 import {
   Dac,
   type DenialHook,
@@ -2117,7 +2111,7 @@ export class Launcher {
       return command && !command.script ? targetOf(command, reads) : undefined;
     }
     const path = this.fs.resolvePath(cwd, file);
-    const glue = await this.followCommand(path, reads, parentHops);
+    const glue = await this.followCommand(path, scope, reads, parentHops);
     const target = await this.resolveAt(glue, { file, path, argv0, cwd, scope, reads });
     return target && (COMMAND.test(glue) ? target : { ...target, file: glue });
   }
@@ -2340,16 +2334,18 @@ export class Launcher {
     }
   }
 
-  private async followCommand(path: string, reads?: SudoReads, parentHops = 0): Promise<string> {
-    let at = await followLinks(this.base, path, parentHops);
-    if (at === path) at = await this.commandThroughFolder(path, reads);
+  private async followCommand(
+    path: string,
+    scope: string,
+    reads?: SudoReads,
+    parentHops = 0
+  ): Promise<string> {
+    const at = await followLinks(this.base, path, parentHops, {
+      mayBe: async (name) => (await this.commands(scope, reads)).has(name),
+      accepts: async (real) => (await this.commandAt(real, '', reads)) !== undefined,
+    });
     if (at !== path) await reads?.through(path, at);
     return at;
-  }
-
-  private async commandThroughFolder(path: string, reads?: SudoReads): Promise<string> {
-    const real = await followFolders(this.base, path);
-    return real !== path && (await this.commandAt(real, '', reads)) ? real : path;
   }
 
   private async scriptCommand(
@@ -2362,7 +2358,7 @@ export class Launcher {
     const direct = !file.includes('/') || COMMAND.test(file);
     const at = direct
       ? file
-      : await this.followCommand(this.fs.resolvePath(cwd, file), reads, parentHops);
+      : await this.followCommand(this.fs.resolvePath(cwd, file), scope, reads, parentHops);
     const command = await this.commandAt(at, scope, reads);
     if (!command?.script) return undefined;
     reads?.include(command.manifests);
