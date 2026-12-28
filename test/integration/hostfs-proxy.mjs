@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { watch } from 'node:fs';
+import { constants, watch } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join, relative, resolve, sep } from 'node:path';
@@ -83,7 +83,20 @@ export async function hostfsProxy({
   ignoresMode = false,
   windows = false,
 }) {
-  const shown = (st) => attrOf(st, windows);
+  const keyOf = (st) => `${st.dev}-${st.ino}-${st.birthtimeNs}`;
+  const shown = (st) => ({
+    ...attrOf(st, windows),
+    ...(capabilities.checkedChmod && st.isDirectory() ? { directoryKey: keyOf(st) } : {}),
+  });
+  const chmodDirectory = async (path, key, mode) => {
+    const dir = await fsp.open(path, constants.O_RDONLY | constants.O_DIRECTORY);
+    try {
+      if (keyOf(await dir.stat({ bigint: true })) !== key) throw fail('ESTALE', path);
+      await dir.chmod(mode);
+    } finally {
+      await dir.close();
+    }
+  };
   const kept = (mode) => (windows ? windowsMode(mode) : mode & 0o7777);
   const roots = new Map();
   for (const [name, path] of Object.entries(folders)) roots.set(name, await fsp.realpath(path));
@@ -158,7 +171,8 @@ export async function hostfsProxy({
           if ((await fsp.lstat(path)).isDirectory()) throw fail('EISDIR', req.path);
           await fsp.truncate(path, req.size);
         }
-        if (req.mode !== undefined) await fsp.chmod(path, kept(req.mode));
+        if (req.directory !== undefined) await chmodDirectory(path, req.directory, kept(req.mode));
+        else if (req.mode !== undefined) await fsp.chmod(path, kept(req.mode));
         if (req.mtime !== undefined) {
           const st = await fsp.lstat(path);
           await fsp.utimes(path, st.atime, new Date(req.mtime));
