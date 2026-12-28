@@ -62,6 +62,7 @@ export interface FilesystemHandlers {
 }
 
 export interface DriverSetAttr {
+  directoryId?: number | string;
   mode?: number;
   mtime?: number;
   atime?: number;
@@ -102,6 +103,7 @@ const SET_ATTRS = ['mode', 'mtime', 'atime', 'size', 'uid', 'gid'] as const;
 
 function setAttrOf(req: DriverSetAttr): DriverSetAttr {
   const attr: DriverSetAttr = {};
+  if (req.directoryId !== undefined) attr.directoryId = req.directoryId;
   for (const key of SET_ATTRS) if (req[key] !== undefined) attr[key] = req[key];
   if (req.grow) attr.grow = true;
   return attr;
@@ -210,6 +212,8 @@ async function dispatch(
       if (!h.readlink) throw fsError('EINVAL', `${req.path} is not a symlink`);
       return h.readlink(req.path);
     case 'setattr':
+      if (req.directoryId !== undefined && !(caps.checkedChmod && h.setattr))
+        throw fsError('ENOTSUP', req.path);
       return h.setattr?.(req.path, setAttrOf(req));
     case 'statfs':
       return h.statfs?.() ?? null;

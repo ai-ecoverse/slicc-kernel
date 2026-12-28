@@ -9,6 +9,8 @@ export function memoryHost(
   {
     checked = true,
     creates = false,
+    binds = false,
+    numbered = false,
     fields,
     folders = {},
     keepsModes = false,
@@ -20,6 +22,7 @@ export function memoryHost(
   const { takes = false, refuses = false, reports = false, umask = 0, chmods } = folders;
   const directory = (mode = 0o777) => ({
     key: `d${++made}`,
+    ino: made,
     entries: new Map(),
     mode: mode & ~umask,
   });
@@ -54,6 +57,7 @@ export function memoryHost(
           mtime: 0,
           mode: 0o40000 | node.mode,
           ...(checked ? { directoryKey: node.key } : {}),
+          ...(numbered ? { ino: node.ino } : {}),
         }
       : {
           kind: 'file',
@@ -101,8 +105,9 @@ export function memoryHost(
       handles.delete(fh);
       return {};
     },
-    setattr({ path, mode, size }) {
+    setattr({ path, mode, size, directory }) {
       const node = at(path);
+      if (directory !== undefined && node.key !== directory) throw fail('ESTALE', path);
       if (size !== undefined) {
         refuseWrite(node, path);
         node.text = node.text.padEnd(size, '\0').slice(0, size);
@@ -174,6 +179,7 @@ export function memoryHost(
       const capabilities = {
         ...(checked ? { checkedMkdir: true } : {}),
         ...(creates ? { checkedCreate: true } : {}),
+        ...(binds ? { checkedChmod: true } : {}),
         ...(ranges ? { ranges: true } : {}),
         ...(chmods === undefined ? {} : { chmod: chmods }),
       };

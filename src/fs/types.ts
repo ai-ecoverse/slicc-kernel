@@ -159,6 +159,8 @@ export interface DirectoryEntry {
   ino?: number;
 }
 
+export type CheckedDirectory = Pick<FsStat, 'ino' | 'pathIno' | typeof directoryRef>;
+
 export interface KernelFs {
   resolvePath(base: string, path: string): string;
   exclusive?<T>(path: string, run: (held: HeldEntry) => Promise<T>, follow?: boolean): Promise<T>;
@@ -218,7 +220,8 @@ export interface KernelFs {
     mode: DirectoryMode,
     named?: DirectoryEntry
   ): Promise<string | undefined>;
-  chmodIdentified?(path: string, mode: number, expected: Pick<FsStat, 'ino'>): Promise<boolean>;
+  chmodIdentified?(path: string, mode: number, expected: CheckedDirectory): Promise<boolean>;
+  bindsDirectory?(path: string): boolean;
   readonly bindsFiles?: true;
   append?(path: string, bytes: Uint8Array, options?: PwriteOptions): Promise<number>;
   utimes(path: string, atime: Date, mtime: Date): Promise<void>;

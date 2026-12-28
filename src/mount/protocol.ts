@@ -1,9 +1,10 @@
-export const DRIVER_PROTOCOL: readonly [number, number] = [1, 6];
+export const DRIVER_PROTOCOL: readonly [number, number] = [1, 7];
 
 export interface DriverCapabilities {
   deferredCreate?: boolean;
   checkedMkdir?: boolean;
   checkedCreate?: boolean;
+  checkedChmod?: boolean;
   readonly?: boolean;
   symlinks?: boolean;
   links?: boolean;
@@ -99,6 +100,7 @@ export type DriverCall =
   | {
       op: 'setattr';
       path: string;
+      directoryId?: number | string;
       mode?: number;
       mtime?: number;
       atime?: number;

@@ -452,13 +452,13 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
       const parent =
         parentId === undefined
           ? {}
-          : { parent: hostParent(client, scope(client), path, parentId, 'checkedMkdir') };
+          : { parent: hostDirectory(client, scope(client), path, parentId, 'checkedMkdir') };
       await makeDirectory(client, path, owner, parent);
     },
     createChecked: async (path, parentId, kind, owner) => {
       if (kind !== 'file') throw fsError('EPERM', `${path}: this folder has no FIFOs`);
       const client = current();
-      const parent = hostParent(client, scope(client), path, parentId, 'checkedCreate');
+      const parent = hostDirectory(client, scope(client), path, parentId, 'checkedCreate');
       await createIn(client, path, parent, owner);
     },
     rmdir: async (path) => void (await call('rmdir', { path: rel(path) })),
@@ -470,8 +470,12 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
     symlink: async (target, path) => void (await call('symlink', { target, path: rel(path) })),
     readlink: async (path) =>
       (await call<{ target: string }>('readlink', { path: rel(path) })).target,
-    async setattr(path, { size, ...change }) {
+    async setattr(path, { size, directoryId, ...change }) {
       const client = current();
+      const directory =
+        directoryId === undefined
+          ? {}
+          : { directory: hostDirectory(client, scope(client), path, directoryId, 'checkedChmod') };
       if (size !== undefined && client.capabilities.ranges) {
         const cut = async () => {
           await client.call('setattr', { path: rel(path), size });
@@ -481,7 +485,7 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
         if (restore) await lending.settle(client, restore);
       } else if (size !== undefined) await resize(handlers, path, size);
       if (Object.keys(change).length === 0) return;
-      const set = () => call('setattr', { path: rel(path), ...change });
+      const set = () => client.call('setattr', { path: rel(path), ...change, ...directory });
       await (change.mode === undefined ? set() : lending.chmod(rel(path), set));
     },
     statfs: () => call<DriverStatfs>('statfs'),
@@ -489,18 +493,18 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
   return handlers;
 }
 
-function hostParent(
+function hostDirectory(
   client: HostfsTransport,
   prefix: string,
   path: string,
-  parentId: number | string,
-  capability: 'checkedMkdir' | 'checkedCreate'
+  id: number | string,
+  capability: 'checkedMkdir' | 'checkedCreate' | 'checkedChmod'
 ): string {
-  if (client.capabilities[capability] !== true || typeof parentId !== 'string')
+  if (client.capabilities[capability] !== true || typeof id !== 'string')
     throw fsError('ENOTSUP', `${path}: this folder has no ${capability}`);
-  if (!parentId.startsWith(prefix))
-    throw fsError('ESTALE', `${path}: the folder was granted again since its parent was looked up`);
-  return parentId.slice(prefix.length);
+  if (!id.startsWith(prefix))
+    throw fsError('ESTALE', `${path}: the folder was granted again since it was looked up`);
+  return id.slice(prefix.length);
 }
 
 const KEEP: OpenFlags = { write: false, create: false, truncate: false, exclusive: false };
@@ -1052,6 +1056,7 @@ export async function openHostfs(
     ...(active?.capabilities.ranges === true ? { ranges: true } : {}),
     ...(active?.capabilities.checkedMkdir === true ? { checkedMkdir: true } : {}),
     ...(active?.capabilities.checkedCreate === true ? { checkedCreate: true } : {}),
+    ...(active?.capabilities.checkedChmod === true ? { checkedChmod: true } : {}),
     ...(active ? { maxIo: Math.min(active.maxIo, HOSTFS_IO) } : {}),
   });
   const served = serveFilesystem(

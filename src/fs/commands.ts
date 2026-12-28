@@ -116,8 +116,11 @@ function permissionLookups(fs: KernelFs) {
   };
 }
 
-function directoryModes(fs: KernelFs): Pick<KernelFs, 'chmodDirectory' | 'chmodIdentified'> {
+function directoryModes(
+  fs: KernelFs
+): Pick<KernelFs, 'chmodDirectory' | 'chmodIdentified' | 'bindsDirectory'> {
   return {
+    ...(fs.bindsDirectory && { bindsDirectory: fs.bindsDirectory.bind(fs) }),
     ...(fs.chmodDirectory && { chmodDirectory: fs.chmodDirectory.bind(fs) }),
     ...(fs.chmodIdentified && { chmodIdentified: fs.chmodIdentified.bind(fs) }),
   };

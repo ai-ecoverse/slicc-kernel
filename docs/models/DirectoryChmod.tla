@@ -43,14 +43,20 @@
 
    Bounds: one descriptor, one fd_chmod with two attempts, one peer rename and re-creation, one
    outside move and replacement. Removal is left out: a kernel removal detaches the descriptor
-   (changeDetached) and one outside answers ENOENT on both routes. Mounts and the DAC check
-   (heldChmodMode) are left out; modes are old and new.
+   (changeDetached) and one outside answers ENOENT on both routes. The DAC check (heldChmodMode)
+   is left out; modes are old and new. When either route is ENOENT and the tracker has meanwhile
+   followed the directory, the kernel tries again at the new name; the object route has no such
+   step here, since its ENOENT means the object is gone.
+   Mounts are left out: MountFs.chmodMounted sends the identity of the opened directory with the
+   setattr, and the driver compares it with the directory at the path and sets the mode in one
+   step (ESTALE otherwise), which is the identity route's Write with FixCas. A driver without
+   checkedChmod is never asked (ENOTSUP).
 
    Code (compared with this model; `npm run models -- --stamp DirectoryChmod` after comparing
    again):
-     src/kernel/process.ts WasmProcess.directoryMetadata 9b424fe2
+     src/kernel/process.ts WasmProcess.directoryMetadata 5960f68f
      src/kernel/process.ts WasmProcess.identifiedChmod 563d3160
-     src/kernel/process.ts WasmProcess.boundChmod 81e27981
+     src/kernel/process.ts WasmProcess.boundChmod cdb37069
      src/kernel/open-directory.ts OpenDirectory.stat 9c4385fc
      src/fs/opfs.ts OpfsFs.chmodIdentified b8515be6
      src/fs/opfs.ts OpfsFs.chmodBound 84856cee

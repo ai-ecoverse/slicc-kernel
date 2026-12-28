@@ -1,8 +1,8 @@
 import {
+  type CheckedDirectory,
   type CopyOptions,
   type DirectoryEntry,
   type DirectoryMode,
-  type FsStat,
   type KernelFs,
   lutimesOf,
   type MkdirOptions,
@@ -323,7 +323,7 @@ export class FsWatchers {
         },
       }),
       ...(identified && {
-        chmodIdentified: async (path: string, mode: number, expected: Pick<FsStat, 'ino'>) => {
+        chmodIdentified: async (path: string, mode: number, expected: CheckedDirectory) => {
           const done = await identified(path, mode, expected);
           this.changedDirectory(done ? normalizePath(path) : undefined);
           return done;

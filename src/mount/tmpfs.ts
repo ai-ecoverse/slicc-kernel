@@ -146,7 +146,7 @@ export function tmpfs(): FilesystemHandlers {
     mount(info) {
       root.uid = idOption(info.options.uid);
       root.gid = idOption(info.options.gid);
-      return { anyName: true };
+      return { anyName: true, checkedChmod: true };
     },
     async getattr(path) {
       return attr(find(path));
@@ -253,6 +253,8 @@ export function tmpfs(): FilesystemHandlers {
     },
     async setattr(path, change) {
       const node = find(path);
+      if (change.directoryId !== undefined && node.ino !== change.directoryId)
+        throw fsError('ESTALE', path);
       if (change.mode !== undefined) node.mode = (node.mode & ~0o7777) | (change.mode & 0o7777);
       if (change.size !== undefined) {
         if (node.kind !== 'file')
