@@ -39,7 +39,13 @@ import {
   type RemoteFs,
 } from './fs/attest.ts';
 import { FileChanges } from './fs/changes.ts';
-import { BIN_ENTRY, type EntryTarget, followLinks, withCommandDirs } from './fs/commands.ts';
+import {
+  BIN_ENTRY,
+  type EntryTarget,
+  followFolders,
+  followLinks,
+  withCommandDirs,
+} from './fs/commands.ts';
 import {
   Dac,
   type DenialHook,
@@ -2335,9 +2341,15 @@ export class Launcher {
   }
 
   private async followCommand(path: string, reads?: SudoReads, parentHops = 0): Promise<string> {
-    const at = await followLinks(this.base, path, parentHops);
+    let at = await followLinks(this.base, path, parentHops);
+    if (at === path) at = await this.commandThroughFolder(path, reads);
     if (at !== path) await reads?.through(path, at);
     return at;
+  }
+
+  private async commandThroughFolder(path: string, reads?: SudoReads): Promise<string> {
+    const real = await followFolders(this.base, path);
+    return real !== path && (await this.commandAt(real, '', reads)) ? real : path;
   }
 
   private async scriptCommand(
