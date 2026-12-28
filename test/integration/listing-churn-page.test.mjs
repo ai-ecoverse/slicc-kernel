@@ -8,88 +8,35 @@ after(() => chrome.close());
 
 const DIR = '/root/churn';
 const KEEP = 250;
+const RUNS = 200;
 
-for (const emscripten of [undefined, 'kernel'])
-  test(`probe: names missed while another tab deletes, by layer (emscripten: ${emscripten ?? 'glue'})`, {
-    timeout: 600_000,
-  }, async (t) => {
-    const { page } = await booted(chrome, t, emscripten ? { emscripten } : {});
-    const other = await peerTab(page);
-    await sh(
-      page,
-      `mkdir -p ${DIR} && cd ${DIR} && for i in $(seq 1000 ${999 + KEEP}); do : > k$i; done`
-    );
-    for (const how of ['raw', 'kernel']) {
-      await other.evaluate(
-        async (path, keep, by) => {
-          let dir = await navigator.storage.getDirectory();
-          for (const part of path.split('/').filter(Boolean))
-            dir = await dir.getDirectoryHandle(part);
-          const client = await window.attachKernel(await window.kernel.connect());
-          window.churning = true;
-          window.churned = 0;
-          window.churn = (async () => {
-            while (window.churning) {
-              const names = Array.from({ length: 60 }, (_, i) => `k${1000 + i * 4}x`);
-              await Promise.all(names.map((n) => dir.getFileHandle(n, { create: true })));
-              const remove = (n) =>
-                by === 'raw' ? dir.removeEntry(n) : client.fs.rm(`${path}/${n}`);
-              for (let i = 0; i < names.length; i += 4) {
-                await Promise.all(names.slice(i, i + 4).map(remove));
-                window.churned += 4;
-              }
-            }
-          })();
-        },
-        DIR,
-        KEEP,
-        how
-      );
-      const raw = await page.evaluate(
-        async (path, keep) => {
-          let dir = await navigator.storage.getDirectory();
-          for (const part of path.split('/').filter(Boolean))
-            dir = await dir.getDirectoryHandle(part);
-          const client = await window.attachKernel(await window.kernel.connect());
-          const count = (names) => names.filter((n) => /^k\d+$/.test(n)).length;
-          const out = { iterator: [], readdir: [] };
-          let extra = 0;
-          for (let i = 0; i < 1000; i++) {
-            const names = [];
-            for await (const child of dir.values()) names.push(child.name);
-            extra += names.length - count(names);
-            if (count(names) !== keep) out.iterator.push(count(names));
-          }
-          for (let i = 0; i < 300; i++) {
-            const n = count(await client.fs.readdir(path));
-            if (n !== keep) out.readdir.push(n);
-          }
-          return { ...out, extra };
-        },
-        DIR,
-        KEEP
-      );
-      const glob = await page.evaluate(
-        (dir) =>
-          window.kernel.run(
-            [
-              'bash',
-              '-c',
-              'for i in {1..300}; do n=0; for f in *; do [[ $f == k???? ]] && n=$((n+1)); done; echo $n; done',
-            ],
-            { cwd: dir }
-          ),
-        DIR
-      );
-      const globbed = glob.stdout.trim().split('\n').map(Number);
-      const short = globbed.filter((n) => n !== KEEP);
-      const churned = await other.evaluate(async () => {
-        window.churning = false;
-        await window.churn.catch((err) => console.log(String(err)));
-        return window.churned;
-      });
+const GLOBS = `cd ${DIR}; for i in {1..${RUNS}}; do n=0; for f in *; do [[ $f == k???? ]] && n=$((n+1)); done; echo $n; done`;
+const LISTS = `cd ${DIR}; for i in {1..${RUNS / 4}}; do n=0; for f in $(ls); do [[ $f == k???? ]] && n=$((n+1)); done; echo $n; done`;
+const CHURN = `cd ${DIR}; while [[ ! -e /root/stop ]]; do for i in {1000..1059}; do : > k\${i}x; done; rm k????x; echo; done`;
+const BESIDE = `cd ${DIR}; for i in {1..${RUNS}}; do : > k1005x; rm k1005x; n=0; for f in *; do [[ $f == k???? ]] && n=$((n+1)); done; echo $n; done`;
+
+const short = ({ stdout, stderr }) => {
+  const counts = stdout.trim().split('\n').map(Number);
+  return `${counts.filter((n) => n !== KEEP).length} of ${counts.length} short${stderr.slice(0, 200)}`;
+};
+
+for (const by of ['another tab', 'another program in the tab', 'nobody else'])
+  test(`probe: listings while ${by} removes files`, { timeout: 600_000 }, async (t) => {
+    const { page } = await booted(chrome, t);
+    const remover = by === 'another tab' ? await peerTab(page) : page;
+    await sh(page, `mkdir -p ${DIR} && cd ${DIR} && for i in {1000..1249}; do : > k$i; done`);
+    if (by === 'nobody else') {
       console.log(
-        `probe ${emscripten ?? 'glue'}, deletes by ${how}: ${JSON.stringify({ ...raw, glob: { runs: globbed.length, short } })}, ${churned} deletes ${glob.stderr.slice(0, 200)}`
+        `probe, a program that removes files itself: glob ${short(await sh(page, BESIDE))}`
       );
+      return;
     }
+    await remover.evaluate((script) => {
+      window.churn = window.kernel.run(['bash', '-c', script], { cwd: '/' });
+    }, CHURN);
+    const globs = short(await sh(page, GLOBS));
+    const lists = short(await sh(page, LISTS));
+    await sh(remover, ': > /root/stop');
+    const rounds = await remover.evaluate(async () => (await window.churn).stdout.length);
+    console.log(`probe, ${by}: glob ${globs}; ls ${lists}; ${rounds * 60} removals`);
   });
