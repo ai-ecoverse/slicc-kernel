@@ -1,5 +1,5 @@
 import { RENAME_WAIT_SHARED_MS } from '../fs/changes.ts';
-import { type FsStat, fsError } from '../fs/types.ts';
+import { directoryRef, type FsStat, fsError } from '../fs/types.ts';
 import { parentOf } from '../fs/walk.ts';
 import type { SyncFsBridgeStat } from '../realm/sync-fs-wire.ts';
 import { HeldIndex } from './held-index.ts';
@@ -41,11 +41,12 @@ interface Held {
   refs: number;
   dead: boolean;
   verified: number;
+  generated?: boolean;
   stat?: FsStat;
   parent?: TrackedDirectory;
 }
 
-export type InodeOf = (path: string) => Promise<string | number | undefined>;
+type StatOf = (path: string) => Promise<FsStat>;
 
 type Enclosing = (at: string) => TrackedDirectory | undefined;
 
@@ -89,18 +90,39 @@ export class CwdTable {
   private readonly changed: (path: string) => void;
   private next = 0;
   checks = 0;
-  private readonly inodeOf: InodeOf;
+  private readonly statOf: StatOf;
   private readonly crowded: () => boolean;
 
-  constructor(inodeOf: InodeOf, changed: (path: string) => void = () => {}, crowded = () => false) {
-    this.inodeOf = inodeOf;
+  constructor(statOf: StatOf, changed: (path: string) => void = () => {}, crowded = () => false) {
+    this.statOf = statOf;
     this.changed = changed;
     this.crowded = crowded;
   }
 
   async hold(path: string): Promise<number> {
-    const ino = await this.inodeOf(path).catch(() => undefined);
-    return this.holdKnown(path, ino);
+    const found = await this.identify(path).catch(() => undefined);
+    const slot = this.holdKnown(path, found?.id);
+    const held = this.location(slot);
+    if (held && found?.generated) held.generated = true;
+    return slot;
+  }
+
+  private async identify(path: string): Promise<{ id: string; generated: boolean }> {
+    const st = await this.statOf(path);
+    if (!st.isDirectory) throw fsError('ENOTDIR', path);
+    return { id: `${st.dev ?? 0}:${st.ino}`, generated: st[directoryRef] === null };
+  }
+
+  async noticeGenerated(slot: number | undefined): Promise<void> {
+    const held = this.location(slot);
+    if (!held || held.dead) return;
+    const found = await this.identify(held.path).catch(() => undefined);
+    if (found?.generated && found.id === held.ino) held.generated = true;
+  }
+
+  private isStill(held: Held, id: string): boolean {
+    if (held.generated) held.ino = id;
+    return held.ino === id;
   }
 
   holdKnown(path: string, ino: Held['ino'], dead = false, stat?: FsStat): number {
@@ -176,8 +198,10 @@ export class CwdTable {
       check,
       verify: async () => {
         const current = check();
-        if ((await this.inodeOf(current.path)) !== current.ino)
-          throw fsError('ENOENT', current.path);
+        const { path } = current;
+        const found = await this.identify(path);
+        if (check().path !== path || !this.isStill(current, found.id))
+          throw fsError('ENOENT', path);
       },
     };
   }
@@ -198,7 +222,24 @@ export class CwdTable {
 
   touched(paths: readonly string[], trees: readonly string[] = []): void {
     const slots = new Set([...paths, ...trees].flatMap((p) => this.slots.under(p)));
-    for (const slot of slots) Atomics.add(this.view, slot, 1);
+    for (const slot of slots) {
+      Atomics.add(this.view, slot, 1);
+      if (this.held.get(slot)?.generated) void this.adopt(slot);
+    }
+  }
+
+  remounted(target: string): void {
+    for (const slot of this.slots.under(target))
+      if (this.held.get(slot)?.generated) void this.adopt(slot);
+  }
+
+  private async adopt(slot: number): Promise<void> {
+    const held = this.location(slot);
+    const generation = Atomics.load(this.view, slot);
+    if (!held) return;
+    const found = await this.identify(held.path).catch(() => undefined);
+    if (!found || held.dead || held !== this.location(slot)) return;
+    if (generation === Atomics.load(this.view, slot)) this.isStill(held, found.id);
   }
 
   heldPaths(root: string): string[] {
@@ -457,7 +498,7 @@ export class CwdTable {
     for (let i = 0; i < DIRECTORY_RETRIES; i++) {
       const path = parent.meta.dir;
       if (parent.meta.detached || this.location(slot) !== h) throw fsError('ENOENT', '..');
-      const id = await this.inodeOf(path).catch(() => undefined);
+      const id = (await this.identify(path).catch(() => undefined))?.id;
       if (path !== parent.meta.dir) continue;
       if (parent.meta.detached || this.location(slot) !== h) throw fsError('ENOENT', '..');
       if (id !== parent.id) {
@@ -520,6 +561,7 @@ export class CwdTable {
       if (dirs.length) this.changed(path);
       for (const [slot, h] of cwds) {
         if (this.held.get(slot) !== h || !under(h.path, path)) continue;
+        if (h.generated && !snapshots.has(h.path)) continue;
         this.detach(h, snapshots.get(h.path), enclosing);
         this.slots.delete(h.path, slot);
         Atomics.add(this.view, slot, 1);
@@ -534,10 +576,10 @@ export class CwdTable {
       const gen = Atomics.load(this.view, slot);
       if (!held) return { gen, alive: slot === UNTRACKED };
       if (held.dead) return { gen, alive: false };
-      const ino = await this.inodeOf(held.path).catch(() => null);
+      const found = await this.identify(held.path).catch(() => undefined);
       if (this.held.get(slot) !== held) throw fsError('EAGAIN', 'working directory changed');
       if (gen !== Atomics.load(this.view, slot)) continue;
-      if (ino === null || (held.ino !== undefined && ino !== held.ino))
+      if (!found || (held.ino !== undefined && !this.isStill(held, found.id)))
         throw fsError('ENOENT', held.path);
       held.verified = gen;
       return { gen, alive: true, path: held.path };
