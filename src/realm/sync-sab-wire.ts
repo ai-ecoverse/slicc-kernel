@@ -17,7 +17,7 @@ export function copyWindow(out: Uint8Array, window: Uint8Array, chunk: number, a
   setBytes.call(out, bytesPart.call(window, 0, chunk), at);
 }
 
-export const SAB_HEADER_I32 = 21;
+export const SAB_HEADER_I32 = 22;
 export const SAB_CLOCK_OFFSET = Math.ceil((SAB_HEADER_I32 * 4) / 8) * 8;
 export const SAB_CLOCK_I64 = 3;
 export const SAB_HEADER_BYTES = SAB_CLOCK_OFFSET + SAB_CLOCK_I64 * 8;
@@ -56,6 +56,14 @@ export const SAB_I_NOFILE = 18;
 export const SAB_I_AWAITED = 19;
 
 export const SAB_I_TAKES = 20;
+
+export const SAB_I_FIRST = 21;
+
+export const PENDING_WORDS = [SAB_I_FIRST, SAB_I_SIGNALS] as const;
+
+export function threadPending(header: Int32Array): number {
+  return sabLoad(header, SAB_I_FIRST) | sabLoad(header, SAB_I_SIGNALS);
+}
 
 export function storeNofile(header: Int32Array, soft: number): void {
   sabStore(header, SAB_I_NOFILE, Math.min(soft, 0x7ffffffe) + 1);

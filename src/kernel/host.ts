@@ -29,6 +29,7 @@ import {
   SAB_I_ASYNC,
   SAB_I_AWAITED,
   SAB_I_BLOCKED,
+  SAB_I_FIRST,
   SAB_I_KILLED,
   SAB_I_MEMORY,
   SAB_I_SIGNALS,
@@ -38,6 +39,7 @@ import {
   storeBlocked,
   storeNofile,
   takeShared,
+  threadPending,
 } from '../realm/sync-sab-wire.ts';
 import type { ChildForker, ChildSpawner } from './children.ts';
 import type { ClipboardBroker } from './clipboard.ts';
@@ -452,8 +454,13 @@ function threadHooks(
   };
 }
 
+function pendingIn(header: Int32Array, first?: boolean): number {
+  if (first === undefined) return threadPending(header);
+  return Atomics.load(header, first ? SAB_I_FIRST : SAB_I_SIGNALS);
+}
+
 function unblocked(header: Int32Array): number {
-  return Atomics.load(header, SAB_I_SIGNALS) & ~Atomics.load(header, SAB_I_BLOCKED);
+  return threadPending(header) & ~Atomics.load(header, SAB_I_BLOCKED);
 }
 
 function processCall(
@@ -531,12 +538,16 @@ function threadCancel(thread: ThreadSignals): AbortSignal {
 
 const asyncFanout = new WeakMap<Int32Array, Set<Int32Array>>();
 
-function notifiers(header: Int32Array): { onPending(sig: number): void; onAsync(): void } {
+function notifiers(header: Int32Array): {
+  onPending(sig: number, first?: boolean): void;
+  onAsync(): void;
+} {
   return {
-    onPending(sig) {
-      Atomics.or(header, SAB_I_SIGNALS, sigbit(sig));
+    onPending(sig, first = false) {
+      const word = first ? SAB_I_FIRST : SAB_I_SIGNALS;
+      Atomics.or(header, word, sigbit(sig));
       Atomics.notify(header, SAB_I_SIGNALS);
-      headerNotified(header, SAB_I_SIGNALS, sigbit(sig));
+      headerNotified(header, word, sigbit(sig));
     },
     onAsync() {
       for (const at of [header, ...(asyncFanout.get(header) ?? [])]) {
@@ -817,7 +828,7 @@ export function processOptions(
     ...(hooks.exitNow ? { exitNow: hooks.exitNow } : {}),
     ...(hooks.exitSignal ? { exitSignal: hooks.exitSignal } : {}),
     ...(opts.program.abi === 'wasi' || opts.program.abi === 'js'
-      ? { pendingBits: () => Atomics.load(header, SAB_I_SIGNALS) }
+      ? { pendingBits: (first) => pendingIn(header, first) }
       : {}),
     ...(opts.program.abi === 'wasi'
       ? { blockedBits: () => Atomics.load(header, SAB_I_BLOCKED) }
@@ -922,7 +933,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
       opts,
       header,
       {
-        raise: (sig, info) => signal(sig, info),
+        raise: (sig, info, first) => signal(sig, info, first),
         ...threadHooks(threadSignals, header, () => process.signalMasks().caught),
         ...(opts.program.abi === 'js'
           ? {
@@ -1061,8 +1072,8 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     if (opts.program.abi !== 'wasi' || done) finish(code, sig);
     else dying.start(code, sig, header, process, () => finish(code, sig));
   };
-  const signal = (sig: number, info?: SigInfo): void => {
-    if (process.signal(sig, info) === 'terminate')
+  const signal = (sig: number, info?: SigInfo, first?: boolean): void => {
+    if (process.signal(sig, info, first) === 'terminate')
       terminate(sig === SIG.KILL ? 137 : 128 + sig, sig);
   };
   const kill = (code = 137): void =>

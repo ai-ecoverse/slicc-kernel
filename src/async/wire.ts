@@ -63,6 +63,7 @@ export interface ProcessWords {
   n: number;
   seen: number;
   signals: number;
+  first?: number;
   timers: number;
   blocked: [number, number];
   memory: number;
@@ -73,6 +74,7 @@ export interface MirrorUpdate {
   awaited?: number;
   seq: number;
   signals: number;
+  first?: number;
   timers: number;
   killed: number;
   async: number;

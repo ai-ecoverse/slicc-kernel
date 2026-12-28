@@ -22,6 +22,7 @@ import {
   SAB_I_ASYNC,
   SAB_I_AWAITED,
   SAB_I_CHUNK,
+  SAB_I_FIRST,
   SAB_I_KILLED,
   SAB_I_MEMORY,
   SAB_I_OFFSET,
@@ -131,6 +132,12 @@ interface Part {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface Raised {
+  signals: number;
+  first: number;
+  timers: number;
+}
+
 class KernelSide {
   private readonly header: Int32Array;
   private readonly window: Uint8Array;
@@ -138,8 +145,8 @@ class KernelSide {
   private readonly changes: Mirror | undefined;
   private readonly cwds: Mirror | undefined;
   private readonly unwatch: () => void;
-  private readonly history: Array<{ seq: number; signals: number; timers: number }> = [];
-  private raised = { signals: 0, timers: 0 };
+  private readonly history: Array<{ seq: number } & Raised> = [];
+  private raised: Raised = { signals: 0, first: 0, timers: 0 };
   private sent = { killed: 0, async: 0, stop: 0, awaited: 0, clock: 0 };
   private seq = 0;
   private words = 0;
@@ -252,6 +259,7 @@ class KernelSide {
       return;
     }
     if (index === SAB_I_SIGNALS) this.raised.signals |= bits;
+    else if (index === SAB_I_FIRST) this.raised.first |= bits;
     else if (index === SAB_I_TIMERS) this.raised.timers |= bits;
     this.schedulePush();
   }
@@ -271,7 +279,8 @@ class KernelSide {
   private mirror(always: boolean): MirrorUpdate | undefined;
   private mirror(always: boolean): MirrorUpdate | undefined {
     const now = this.kernelWords();
-    const { signals, timers } = this.raised;
+    const { signals, first, timers } = this.raised;
+    const quiet = (signals | first | timers) === 0;
     const changes = this.changes ? diffRuns(this.changes.last, this.changes.view) : undefined;
     const cwds = this.cwds ? diffRuns(this.cwds.last, this.cwds.view) : undefined;
     const same =
@@ -280,14 +289,15 @@ class KernelSide {
       now.stop === this.sent.stop &&
       now.awaited === this.sent.awaited &&
       now.clock === this.sent.clock;
-    if (!always && same && signals === 0 && timers === 0 && !changes && !cwds) return undefined;
+    if (!always && same && quiet && !changes && !cwds) return undefined;
     const seq = ++this.seq;
-    this.raised = { signals: 0, timers: 0 };
+    this.raised = { signals: 0, first: 0, timers: 0 };
     this.sent = now;
-    if (signals !== 0 || timers !== 0) this.history.push({ seq, signals, timers });
+    if (!quiet) this.history.push({ seq, signals, first, timers });
     return {
       seq,
       signals,
+      ...(first ? { first } : {}),
       timers,
       ...now,
       ...(changes ? { changes } : {}),
@@ -302,12 +312,15 @@ class KernelSide {
       this.history.shift();
     }
     let signals = words.signals | this.raised.signals;
+    let first = (words.first ?? 0) | this.raised.first;
     let timers = words.timers | this.raised.timers;
     for (const entry of this.history) {
       signals |= entry.signals;
+      first |= entry.first;
       timers |= entry.timers;
     }
     Atomics.store(this.header, SAB_I_SIGNALS, signals);
+    Atomics.store(this.header, SAB_I_FIRST, first);
     Atomics.store(this.header, SAB_I_TIMERS, timers);
     storeBlocked(this.header, words.blocked);
     Atomics.store(this.header, SAB_I_MEMORY, words.memory);
