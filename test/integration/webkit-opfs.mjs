@@ -1,3 +1,5 @@
+import { createNodeKernel } from '../../dist/node.js';
+import { setTestRootChannel } from '../../dist/testing.js';
 import { sharedLocks, tabLocks } from './rename-keeps-rights.mjs';
 
 const fail = (name) => {
@@ -218,7 +220,19 @@ export function webkitDisk(shared = sharedLocks()) {
       return node?.kind === 'file' ? new TextDecoder().decode(node.bytes) : undefined;
     },
     held: async () => (await shared.query()).held.map(({ name }) => name),
+    pending: async () => (await shared.query()).pending.map(({ name }) => name),
   };
 }
 
 export const ended = (err) => err === DEAD;
+
+export async function createKernelOn(disk, options = {}, tab = disk.tab()) {
+  globalThis.FileSystemSyncAccessHandle = class {};
+  setTestRootChannel(`slicc-kernel-dirs:webkit-${crypto.randomUUID()}`);
+  try {
+    return await createNodeKernel({ root: tab.root, ranged: true, ...options });
+  } finally {
+    setTestRootChannel(undefined);
+    delete globalThis.FileSystemSyncAccessHandle;
+  }
+}

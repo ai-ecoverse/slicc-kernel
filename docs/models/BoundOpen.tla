@@ -46,7 +46,7 @@
      src/fs/opfs.ts OpfsFs.staled c0fa7a21
      src/fs/opfs.ts OpfsFs.boundWrite 8082770a
      src/fs/opfs.ts OpfsFs.pwrite 34d7bd66
-     src/fs/opfs.ts OpfsFs.writeFile 98e622ac
+     src/fs/opfs.ts OpfsFs.writeFile 6d3e9647
      src/fs/opfs.ts OpfsFs.copyBytes 0c6a6240
      src/fs/opfs.ts OpfsFs.restamp b86666b0
      src/fs/file-bindings.ts FileBindings.refOf d2ba913d

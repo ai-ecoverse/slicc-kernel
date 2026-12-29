@@ -3375,11 +3375,18 @@ export class OpfsFs implements KernelFs {
       if (!found[1]) await this.stampNew(found[2], owner, false);
       return found;
     };
-    const [file, existed, target] = await (create && this.shared()
-      ? this.makingAmongPeers(path, make)
-      : make());
-    if (!existed && content.length === 0) return;
-    await this.rewrite(file, target, path, content);
+    for (let tries = 1; ; tries++) {
+      const [file, existed, target] = await (create && this.shared()
+        ? this.makingAmongPeers(path, make)
+        : make());
+      if (!existed && content.length === 0) return;
+      try {
+        return await this.rewrite(file, target, path, content);
+      } catch (err) {
+        if (!this.aside || !create || !missing(err) || tries === MAKE_TRIES) throw err;
+        this.forget(target);
+      }
+    }
   }
 
   private async makingAmongPeers<T>(path: string, make: () => Promise<T>): Promise<T> {

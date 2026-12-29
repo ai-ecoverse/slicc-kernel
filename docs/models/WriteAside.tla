@@ -12,8 +12,10 @@
              FixAnnounce: before the first of them is there.
    Turn      A takes the file's turn, the lock slicc-append:<path>. P does too for all but a read
              (FixTurns), unless its kernel is an older one (Older).
-   Look      in its turn, A looks whether F is there (FixLook), and else answers ENOENT. WebKit's
-             createSyncAccessHandle() would make the file again.
+   Look      in its turn, A looks whether F is there (FixLook), and else fails. WebKit's
+             createSyncAccessHandle() would make the file again. A pwrite, or a writeFile that may not
+             create, answers ENOENT. A writeFile that may begins again with a new file, as if it had
+             begun after the removal (OpfsFs.writeFile); that second write is left out.
    Choose    a whole-file write goes in place if F is empty (FixEmpty), and aside if it has bytes.
    Put, Put2 in place: one write() of all bytes. Another tab can see half of it, but the end of A's
              tab can't cut it, as long as it is small: WebKit makes one system call of it, and killing
@@ -50,6 +52,7 @@
      src/fs/write-aside.ts WriteAside.inPlace 3f542c4d
      src/fs/write-aside.ts WriteAside.aside b12d5872
      src/fs/write-aside.ts ReadGate.run 831910f4
+     src/fs/opfs.ts OpfsFs.writeFile 6d3e9647
      src/fs/opfs.ts OpfsFs.putAside 10539507
      src/fs/opfs.ts OpfsFs.there 1f637ffe
      src/fs/opfs.ts OpfsFs.turn 0b42a65e

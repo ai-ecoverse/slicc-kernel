@@ -42,7 +42,7 @@ const streams = (page) =>
       new Promise((resolve) => {
         const counts = new BroadcastChannel('webkit-streams');
         const seen = [];
-        counts.onmessage = ({ data }) => seen.push(data);
+        counts.onmessage = ({ data }) => seen.push(data.streams);
         counts.postMessage('ask');
         setTimeout(() => resolve(seen), 500);
       })

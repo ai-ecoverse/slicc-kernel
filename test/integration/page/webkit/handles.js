@@ -1,6 +1,8 @@
 const counts = new BroadcastChannel('webkit-streams');
 let streams = 0;
-counts.onmessage = () => counts.postMessage(streams);
+counts.onmessage = ({ data }) => {
+  if (data === 'ask') counts.postMessage({ streams });
+};
 delete FileSystemSyncAccessHandle.prototype.mode;
 const open = FileSystemFileHandle.prototype.createSyncAccessHandle;
 FileSystemFileHandle.prototype.createSyncAccessHandle = function () {
