@@ -37,6 +37,7 @@ export interface WasiSignalState {
   ignoring: number;
   restarting: number;
   uncaught: number;
+  startedIgnoring?: number;
   nocldwait?: true;
 }
 
@@ -53,6 +54,8 @@ export class WasiSignals implements SignalHooks {
   private callback: string | undefined;
 
   private uncaught = 0;
+
+  startedIgnoring = 0;
 
   private delivering: number | undefined;
 
@@ -128,6 +131,7 @@ export class WasiSignals implements SignalHooks {
       ignoring: Atomics.load(words, IGNORING),
       restarting: Atomics.load(words, RESTARTING),
       uncaught: this.uncaught,
+      startedIgnoring: this.startedIgnoring,
       ...(Atomics.load(words, NOCLDWAIT) ? { nocldwait: true as const } : {}),
     }));
   }
@@ -167,7 +171,7 @@ export class WasiSignals implements SignalHooks {
     return {
       caught: DELIVERED_MASK & ~this.uncaught & ~KERNEL_DEFAULTS,
       ignored: 0,
-      restart: 0,
+      restart: this.startedIgnoring,
       assumed: true,
     };
   }

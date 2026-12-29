@@ -276,8 +276,11 @@ export class WasixHost {
       proc_signals_sizes_get: (out: number) =>
         void mem.view().setUint32(out, host.ignoredAtStart().length, true),
       proc_signals_get: (out: number) => {
-        for (const [i, sig] of host.ignoredAtStart().entries())
+        const ignored = host.ignoredAtStart();
+        for (const [i, sig] of ignored.entries())
           mem.view().setUint16(out + i * 2, sig | (IGNORE << 8), true);
+        if (this.signals)
+          this.signals.startedIgnoring = ignored.reduce((bits, sig) => bits | sigbit(sig), 0);
       },
 
       callback_signal: (name: number, len: number) =>
