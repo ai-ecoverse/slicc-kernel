@@ -86,6 +86,10 @@ const outside = (page, op, path) =>
           await (await at.getFileHandle(name)).move(at, `${name}.1`);
           await put(at, name, 'P1');
         },
+        renameOver: async () => {
+          await put(at, `${name}.new`, 'RENAMED');
+          await (await at.getFileHandle(`${name}.new`)).move(at, name);
+        },
         integrity: () =>
           navigator.locks.request('slicc-storage-writers', { mode: 'shared' }, async () => {
             const file = await at.getFileHandle(name);
@@ -317,6 +321,43 @@ async function letGo(page, tab, dir) {
   const held = await tab.evaluate((d) => window.holdings[d], dir);
   assert.equal(held.status, 0, held.stderr);
 }
+
+test("a file that is held open can't be replaced by a rename in another tab", {
+  timeout: 300_000,
+}, async (t) => {
+  const { page } = await booted(chrome, t, HOLD);
+  const other = await peerTab(page, HOLD);
+  assert.deepEqual(await sh(page, HOLDER), ok('installed\n'));
+  const setup = 'mkdir -p /root/hhr /os/hhr && cd /os/hhr && printf ORIGINAL > a && printf OLD > b';
+  assert.deepEqual(await sh(page, `${setup} && echo ready`), ok('ready\n'));
+  await heldBy(page, '/os/hhr/a', '/root/hhr');
+  await until(page, '/root/hhr/opened');
+  const handle = { held: await outside(other, 'renameOver', '/os/hhr/a') };
+  await letGo(page, page, '/root/hhr');
+  handle.kept = await stored(page, '/os/hhr/a');
+  handle.closed = await outside(other, 'renameOver', '/os/hhr/a');
+  handle.now = await stored(page, '/os/hhr/a');
+  await page.evaluate(async () => {
+    const os = await (await navigator.storage.getDirectory()).getDirectoryHandle('os');
+    const file = await (await os.getDirectoryHandle('hhr')).getFileHandle('b');
+    window.writing = await file.createWritable({ keepExistingData: true });
+    await window.writing.write('NEW');
+  });
+  const stream = { held: await outside(other, 'renameOver', '/os/hhr/b') };
+  await page.evaluate(() => window.writing.close());
+  stream.kept = await stored(page, '/os/hhr/b');
+  stream.closed = await outside(other, 'renameOver', '/os/hhr/b');
+  stream.now = await stored(page, '/os/hhr/b');
+  const refused = { error: 'NoModificationAllowedError', fast: true };
+  const renamed = { closed: { error: null, fast: true }, now: 'RENAMED' };
+  assert.deepEqual(
+    { handle, stream },
+    {
+      handle: { held: refused, kept: 'LATEGEDL', ...renamed },
+      stream: { held: refused, kept: 'NEW', ...renamed },
+    }
+  );
+});
 
 for (const [what, options, peer] of [
   ['without holdFiles, Chrome behaves as before: the page', {}, null],
