@@ -93,7 +93,24 @@ const program = (ops, argv) =>
   );
 const js = (how) => program({ ...PYTHON }, (op, d) => ['link-js', how, op, d]);
 const shell = program(SHELL, (op, d) => ['bash', '-c', `d=${d}; ${SHELL[op]}`]);
-const python = program(HELD, (op, d) => ['python3', '-c', `import os; d='${d}'\n${HELD[op]}`]);
+const many = (op, dirs) => `import os, sys
+for d in ${JSON.stringify(dirs)}:
+    try:
+        ${HELD[op]}
+    except OSError as e:
+        print(e)
+    print(end='\\0', flush=True)`;
+const python = Object.fromEntries(
+  Object.keys(HELD).map((op) => {
+    const all = async (c, dirs) => {
+      const { stdout, stderr } = await c.run(['python3', '-c', many(op, dirs)], { cwd: '/' });
+      const each = stdout.split('\0').slice(0, -1);
+      assert.equal(each.length, dirs.length, stderr);
+      return each;
+    };
+    return [op, Object.assign(async (c, d) => (await all(c, [d]))[0], { all })];
+  })
+);
 const wasi = { 'write in place': async (c, d) => said(await c.run(['link-wasi'], { cwd: d })) };
 
 const ROUTES = [
@@ -164,7 +181,7 @@ async function linked(t, { nofollow = true, ranges, options = {}, packages = [] 
 
 let runs = 0;
 
-async function swapped({ host }, client, act, at) {
+function prepared(host, at) {
   const name = `r${runs++}`;
   const dir = join(host.top, 'work', name);
   const other = join(host.top, 'other', name);
@@ -176,21 +193,42 @@ async function swapped({ host }, client, act, at) {
     fs.writeFileSync(join(path, 'f'), text);
     fs.chmodSync(join(path, 'f'), 0o644);
   }
-  let steps = 0;
-  host.before = (call) => {
-    if (![call.path, call.from].some((path) => path?.includes(name)) || ++steps !== at) return;
+  const run = { at, steps: 0, path: `${MOUNT}/work/${name}/a` };
+  run.before = (call) => {
+    if (![call.path, call.from].some((path) => path?.split('/').includes(name))) return;
+    if (++run.steps !== at) return;
     fs.renameSync(join(dir, 'a'), join(dir, 'b'));
     fs.symlinkSync(`../../other/${name}`, join(dir, 'a'));
   };
-  const says = await act(client, `${MOUNT}/work/${name}/a`).catch((err) => String(err.code));
-  host.before = () => {};
-  const seen = fs.readdirSync(other).map((file) => {
-    const path = join(other, file);
-    const { mode } = fs.statSync(path);
-    return `${file} ${fs.readFileSync(path)} ${(mode & 0o777).toString(8)}`;
-  });
-  return { steps, says, seen };
+  run.seen = () =>
+    fs.readdirSync(other).map((file) => {
+      const path = join(other, file);
+      const { mode } = fs.statSync(path);
+      return `${file} ${fs.readFileSync(path)} ${(mode & 0o777).toString(8)}`;
+    });
+  return run;
 }
+
+async function swappedAt({ host }, client, act, steps) {
+  const all = steps.map((at) => prepared(host, at));
+  host.before = (call) => {
+    for (const run of all) run.before(call);
+  };
+  const says = [];
+  if (act.all)
+    says.push(
+      ...(await act.all(
+        client,
+        all.map(({ path }) => path)
+      ))
+    );
+  else
+    for (const { path } of all) says.push(await act(client, path).catch((err) => String(err.code)));
+  host.before = () => {};
+  return all.map((run, i) => ({ at: run.at, steps: run.steps, says: says[i], seen: run.seen() }));
+}
+
+const swapped = async (k, client, act, at) => (await swappedAt(k, client, act, [at]))[0];
 
 const LIST = [`${MOUNT}/work`, '/usr', '/bin', '/etc', '/node_modules'];
 const CHANGES = new Set(['open', 'setattr', 'mkdir', 'rename', 'unlink']);
@@ -213,10 +251,13 @@ for (const [who, ops, setup] of ROUTES)
       const first = await swapped(k, client, act, 0);
       assert.ok(first.steps > 0 && first.steps < MORE, `${op}: ${first.steps} calls`);
       assert.ok(op !== 'read' || first.says.includes('mine'), `${op}: ${first.says}`);
-      for (let at = 1; at <= first.steps; at++) {
-        const got = await swapped(k, client, act, at);
+      const steps = Array.from({ length: first.steps }, (_, n) => n + 1);
+      const all = await swappedAt(k, client, act, steps);
+      const reached = all.filter((got) => got.steps >= got.at).length;
+      assert.ok(reached > steps.length / 2, `${op}: ${reached} of ${steps.length} became a link`);
+      for (const got of all) {
         const same = got.seen.join() === 'f theirs 644' && !`${got.says}`.includes('theirs');
-        if (!same) followed.push({ op, at, ...got });
+        if (!same) followed.push({ op, ...got });
       }
     }
     assert.deepEqual(followed, []);
