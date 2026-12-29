@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import * as fsp from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import wabtInit from 'wabt';
 import { inProcessMount } from '../../dist/driver.js';
@@ -10,6 +12,7 @@ import { setTestSyscallHook } from '../../dist/testing.js';
 import { MemoryMeta } from '../../src/fs/meta.ts';
 import { tmpfs } from '../../src/mount/tmpfs.ts';
 import { memoryHost } from './hostfs-memory-host.mjs';
+import { hostfsProxy } from './hostfs-proxy.mjs';
 
 const TIMEOUT = { timeout: 180_000 };
 const JSPI =
@@ -356,6 +359,95 @@ for (const [route, extra, options, how] of ROUTES)
     }
   );
 
+for (const [route, extra, options, how] of ROUTES)
+  test(
+    `${route}: fstat of an open directory on a hostfs folder keeps answering when its directoryKey changes but its inode does not, as when a Mac moves a creation time (#2837)`,
+    how,
+    async (t) => {
+      const host = memoryHost(serveHostfsPort, { binds: true, numbered: true });
+      t.after(() => host.close());
+      const { kernel, run } = await booted(t, extra, {
+        ...options,
+        hostfs: async () => host.grant(),
+      });
+      host.make('d');
+      host.chmod('d', 0o711);
+      await kernel.mount({ type: 'hostfs', source: 'project', target: MOUNT });
+      const rekeyed = async () => {
+        host.rekey('d');
+        await kernel.chmod(`${MOUNT}/d`, 0o711);
+      };
+      const got = {};
+      for (const kind of KINDS) got[kind] = await run(kind, MOUNT, 'outside', rekeyed);
+      assert.deepEqual(got, each(OPEN));
+    }
+  );
+
+async function answered(ask) {
+  for (const deadline = Date.now() + 20_000; Date.now() < deadline; await sleep(20))
+    if (await ask().catch(() => false)) return;
+  assert.fail('the folder was never granted again');
+}
+
+for (const [route, extra, options, how] of ROUTES)
+  test(
+    `${route}: once a hostfs folder with checkedChmod is granted again, fstat of a directory opened before still describes it, and is ENOENT if its inode shows that it was replaced since (#2837)`,
+    how,
+    async (t) => {
+      const got = {};
+      for (const numbered of [true, false]) {
+        const host = memoryHost(serveHostfsPort, { binds: true, numbered });
+        t.after(() => host.close());
+        let grants = 0;
+        const { kernel, run } = await booted(t, extra, {
+          ...options,
+          hostfs: async () => {
+            grants++;
+            return host.grant();
+          },
+        });
+        const again = async (mode) => {
+          const before = grants;
+          host.connection(before - 1).drop();
+          await answered(async () => {
+            await kernel.chmod(`${MOUNT}/d`, mode);
+            return host.calls.some(
+              ({ op, connection }) => op === 'setattr' && connection >= before
+            );
+          });
+        };
+        for (const kind of KINDS)
+          for (const [name, replaced] of [
+            ['same', false],
+            ['replaced', true],
+          ]) {
+            for (const old of host.list('')) host.remove(old);
+            host.make('d');
+            host.chmod('d', 0o711);
+            await kernel.mount({ type: 'hostfs', source: 'project', target: MOUNT });
+            got[`${kind}, ${numbered ? 'inode' : 'no inode'}, ${name}`] = await run(
+              kind,
+              MOUNT,
+              'outside',
+              async () => {
+                if (replaced) host.replace('d');
+                await again(replaced ? 0o755 : 0o711);
+              }
+            );
+            await kernel.umount(MOUNT);
+          }
+      }
+      const wanted = {};
+      for (const kind of KINDS) {
+        wanted[`${kind}, inode, same`] = OPEN;
+        wanted[`${kind}, inode, replaced`] = OTHER;
+        wanted[`${kind}, no inode, same`] = OPEN;
+        wanted[`${kind}, no inode, replaced`] = ['the same inode', '755', 'nlink 1'];
+      }
+      assert.deepEqual(got, wanted);
+    }
+  );
+
 async function install(kernel, ...names) {
   for (const name of names) {
     const base = join(import.meta.dirname, '../../node_modules/@ai-ecoverse', name);
@@ -429,6 +521,56 @@ for (const [name, options, skip] of EMSCRIPTEN)
       stderr: '',
     });
   });
+
+const STAYED = `cd repo; git init -q .; git config user.name t; git config user.email t@t
+echo one > one; mkdir sub; echo two > sub/two; git add .; git commit -qm one; cd sub; exec 3< .
+stat -L -c %i /proc/self/fd/3; mkdir /tmp/now
+stat -L -c %i /proc/self/fd/3; stat -c %i .; pwd; ls; ls /proc/self/fd/3; ls -d ../one; cat two
+echo three > three; mkdir made; git add .; git status --short; git commit -qm two; git log --format=%s
+cd ..; ls; cd sub; rm three; git status --short; echo done`;
+
+for (const [name, options, skip] of EMSCRIPTEN)
+  for (const checkedChmod of [true, false])
+    test(`Emscripten ${name}: a shell that stayed in a linked folder ${checkedChmod ? 'with' : 'without'} checkedChmod while it was granted again goes on there, with bash, ls, stat and git (#2837)`, {
+      ...TIMEOUT,
+      skip,
+    }, async (t) => {
+      const dir = await fsp.mkdtemp(join(tmpdir(), 'slicc-granted-again-'));
+      t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+      await fsp.mkdir(join(dir, 'repo'));
+      const proxy = await hostfsProxy({
+        folders: { project: dir },
+        capabilities: { checkedChmod },
+      });
+      t.after(() => proxy.close());
+      const { kernel } = await booted(t, '', {
+        users: 'off',
+        ...options,
+        hostfs: (n) => proxy.grant(n),
+      });
+      await install(kernel, 'wasm-bash', 'wasm-coreutils', 'wasm-git');
+      await kernel.mount({ type: 'hostfs', source: 'project', target: MOUNT });
+      let again = false;
+      setTestSyscallHook(async (call) => {
+        if (again || call.path !== '/tmp/now') return;
+        again = true;
+        await proxy.stop();
+        proxy.revoke();
+        await proxy.start();
+        await answered(() => kernel.readFile(`${MOUNT}/repo/one`));
+      });
+      const r = await kernel.run(['bash', '-c', STAYED], { cwd: MOUNT });
+      setTestSyscallHook(undefined);
+      const { ino } = await fsp.stat(join(dir, 'repo/sub'));
+      assert.equal(again, true);
+      assert.deepEqual(r, {
+        status: 0,
+        stdout: [ino, ino, ino, `${MOUNT}/repo/sub`, 'two', 'two', '../one', 'two', 'A  three']
+          .concat(['two', 'one', 'one', 'sub', ' D three', 'done', ''])
+          .join('\n'),
+        stderr: '',
+      });
+    });
 
 async function driverMount(kernel, { checkedChmod = false, inodes = true }) {
   const handlers = tmpfs();

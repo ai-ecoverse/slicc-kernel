@@ -1,7 +1,7 @@
 import { type Guard, heldChmodMode, heldRetimable } from '../fs/dac.ts';
 import { mayChown } from '../fs/owners.ts';
 import { directoryRef, type FsStat, fsError } from '../fs/types.ts';
-import { sameDirectory } from '../realm/sync-fs-wire.ts';
+import { sameDirectory, sameKey } from '../realm/sync-fs-wire.ts';
 import type { Cred } from './cred.ts';
 import { DIRECTORY_RETRIES, type HeldDirectory } from './held-cwd.ts';
 import type { WasmSyscall } from './process.ts';
@@ -65,8 +65,9 @@ export class OpenDirectory implements HeldDirectory {
 
   private names(st: FsStat): boolean {
     if (sameDirectory(this, st)) return true;
-    const unknown = st.dev !== undefined && st.pathIno === true && st.directoryKey === undefined;
-    return st.isDirectory && unknown;
+    const unknown =
+      st.dev !== undefined && st.pathIno && sameKey(this.key, st.directoryKey) === undefined;
+    return st.isDirectory && unknown === true;
   }
 
   async describe(

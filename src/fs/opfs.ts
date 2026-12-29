@@ -2501,7 +2501,7 @@ export class OpfsFs implements KernelFs {
       }
       const root = this.root as DirectoryIds;
       const key = root.freeDirectoryIds ? root.directoryIdAt?.(found.path) : undefined;
-      if (key !== undefined) st.directoryKey = key;
+      if (key !== undefined) st.directoryKey = `:${key}`;
     } else if (this.objects && found.handle?.kind === 'file') {
       const ref = await this.bindings.refOf(found.handle as FileSystemFileHandle);
       if (ref) st[fileRef] = ref;

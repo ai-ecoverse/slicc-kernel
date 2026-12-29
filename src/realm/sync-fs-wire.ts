@@ -194,14 +194,19 @@ export interface SyncFsBridgeStat {
   gen?: number;
 }
 
+const scopeOf = (key: string): string => key.slice(0, key.indexOf(':'));
+
+export function sameKey(known?: string, found?: string): boolean | undefined {
+  if (known === undefined || found === undefined) return undefined;
+  return scopeOf(known) === scopeOf(found) ? known === found : undefined;
+}
+
 export function sameDirectory(
   known: { id?: string | undefined; key?: string | undefined },
   st: Pick<SyncFsBridgeStat, 'isDirectory' | 'dev' | 'ino' | 'directoryKey'>
 ): boolean {
   if (!st.isDirectory) return false;
-  if (known.key !== undefined && st.directoryKey !== undefined)
-    return known.key === st.directoryKey;
-  return known.id === `${st.dev ?? 0}:${st.ino}`;
+  return sameKey(known.key, st.directoryKey) ?? known.id === `${st.dev ?? 0}:${st.ino}`;
 }
 
 export type SyncFsCreated = SyncFsBridgeStat & { seen?: number; hidden?: number };
