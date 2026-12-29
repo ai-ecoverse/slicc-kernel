@@ -1183,12 +1183,20 @@ export class WasmProcess {
       if (STUCK_ESCAPES.has(sig) && this.pendingAt.get(sig) === this.calls) return 'terminate';
     } else this.pendingAt.set(sig, this.calls);
     this.options.onPending?.(sig, first);
-    if (this.options.jobs?.keyboard && KEYBOARD.has(sig) && this.waiting.size === 0)
-      this.owed = true;
+    if (this.owes(sig, bit)) this.owed = true;
+    this.interruptCalls();
+    return 'deliver';
+  }
+
+  private owes(sig: number, bit: number): boolean {
+    if (this.assumed && (this.inherited & bit) !== 0) return false;
+    return this.options.jobs?.keyboard === true && KEYBOARD.has(sig) && this.waiting.size === 0;
+  }
+
+  private interruptCalls(): void {
     const blocked = this.interrupt;
     this.interrupt = new AbortController();
     blocked.abort();
-    return 'deliver';
   }
 
   private routeBlocked(sig: number, bit: number, first: boolean): boolean {
@@ -1416,9 +1424,10 @@ export class WasmProcess {
     this.stopped = sig;
     this.stops++;
     this.resumed = new Promise((resolve) => (this.wake = resolve));
-    const blocked = this.interrupt;
-    this.interrupt = new AbortController();
-    blocked.abort();
+    const halted = this.halt;
+    this.halt = new AbortController();
+    halted.abort();
+    this.interruptCalls();
     for (const listener of this.stateListeners) listener('stopped', sig);
     return 'stop';
   }
@@ -1431,6 +1440,10 @@ export class WasmProcess {
   }
 
   private readonly blocks = new WeakMap<AbortSignal, () => void>();
+
+  private readonly threadScopes = new WeakSet<AbortSignal>();
+
+  private halt = new AbortController();
 
   private readonly sizesRead = new WeakMap<KernelTty, string>();
 
@@ -1450,7 +1463,8 @@ export class WasmProcess {
     req: WasmSyscall,
     cancelled?: AbortSignal,
     block?: () => void,
-    preparedSpawn?: () => Promise<number>
+    preparedSpawn?: () => Promise<number>,
+    inThread = false
   ): Promise<SyncFsResult> {
     const hook = testSyscallHook();
     if (hook) {
@@ -1480,6 +1494,7 @@ export class WasmProcess {
       if (cancelled?.aborted) scope.abort();
       cancelled?.addEventListener('abort', forward, { once: true });
       if (block) this.blocks.set(scope.signal, block);
+      if (inThread) this.threadScopes.add(scope.signal);
       const result = await this.dispatchBound(current, scope.signal, preparedSpawn).finally(() => {
         cancelled?.removeEventListener('abort', forward);
         this.waiting.delete(scope.signal);
@@ -1487,7 +1502,7 @@ export class WasmProcess {
       if (this.dying) return DYING;
 
       const restart = !result.ok && result.errno === 'EINTR' && this.stops !== stops;
-      if (restart && !this.options.hasPending?.() && req.op !== 'epoll-wait') {
+      if (restart && !this.signalled(scope.signal) && req.op !== 'epoll-wait') {
         restarted = true;
         continue;
       }
@@ -1507,6 +1522,7 @@ export class WasmProcess {
     if (this.dying) return;
     this.dying = true;
     for (const child of this.setupChildren ?? []) child.die();
+    this.halt.abort();
     this.interrupt.abort();
     this.wake?.();
   }
@@ -1783,31 +1799,40 @@ export class WasmProcess {
       inGroup: this.waitGroup(req.pid),
     };
     if (this.owed && !req.nohang) {
-      const now = await this.children.wait(req.pid, true, this.interrupt.signal, flags);
+      const now = await this.children.wait(req.pid, true, this.interruption(cancelled), flags);
       if (now[0] !== 0) return now;
     }
-    const signal = req.nohang ? this.interrupt.signal : this.blockingSignal(cancelled);
+    const signal = req.nohang ? this.interruption(cancelled) : this.blockingSignal(cancelled);
     const waited = await this.children.wait(req.pid, req.nohang, signal, flags);
     return waited;
   }
 
   private blockingSignal(cancelled: AbortSignal, owing = true): AbortSignal {
-    if (owing && this.owed) {
+    if (owing && this.owed && !this.threadScopes.has(cancelled)) {
       this.owed = false;
       throw new KernelError('EINTR');
     }
-    if (this.options.hasPending?.() || cancelled.aborted) throw new KernelError('EINTR');
+    if (this.signalled(cancelled)) throw new KernelError('EINTR');
     if (owing) this.block(cancelled);
     return this.cancelSignal(cancelled);
   }
 
+  private signalled(cancelled: AbortSignal): boolean {
+    if (cancelled.aborted) return true;
+    return !this.threadScopes.has(cancelled) && this.options.hasPending?.() === true;
+  }
+
   private block(cancelled: AbortSignal): void {
-    this.waiting.add(cancelled);
+    if (!this.threadScopes.has(cancelled)) this.waiting.add(cancelled);
     this.blocks.get(cancelled)?.();
   }
 
   private cancelSignal(cancelled: AbortSignal): AbortSignal {
-    return AbortSignal.any([this.interrupt.signal, cancelled]);
+    return AbortSignal.any([this.interruption(cancelled), cancelled]);
+  }
+
+  private interruption(cancelled: AbortSignal): AbortSignal {
+    return (this.threadScopes.has(cancelled) ? this.halt : this.interrupt).signal;
   }
 
   private async read(
@@ -1829,7 +1854,7 @@ export class WasmProcess {
     if (file instanceof KernelSocket && file.unconnected) throw new KernelError('ENOTCONN');
     const ready = pollFile(file).readable;
     if (!ready && req.nonblock) throw new KernelError('EAGAIN');
-    const signal = ready ? this.interrupt.signal : this.blockingSignal(cancelled);
+    const signal = ready ? this.interruption(cancelled) : this.blockingSignal(cancelled);
     return read.call(file, Math.max(0, Math.min(req.max, MAX_READ)), signal);
   }
 
@@ -1841,7 +1866,7 @@ export class WasmProcess {
     if (channel.access === 'write') throw new KernelError('EBADF');
     if (req.max <= 0) return new Uint8Array(0);
     if (channel.unread) channel.stamp = await this.clipboardStamp();
-    const signal = channel.settled ? this.interrupt.signal : this.blockingSignal(cancelled);
+    const signal = channel.settled ? this.interruption(cancelled) : this.blockingSignal(cancelled);
     try {
       return await channel.read(Math.min(req.max, MAX_READ), signal);
     } catch (err) {
@@ -2062,7 +2087,7 @@ export class WasmProcess {
 
     return file.write(
       body,
-      this.options.hasPending?.() ? AbortSignal.abort() : this.cancelSignal(cancelled),
+      this.signalled(cancelled) ? AbortSignal.abort() : this.cancelSignal(cancelled),
       this.caller
     );
   }
@@ -3013,17 +3038,8 @@ export class WasmProcess {
         return this.devTimes(req.path);
       case 'fd-tty-owner':
         return { ok: true, kind: 'json', json: this.terminalByName(req.name).owner ?? null };
-      case 'fd-select': {
-        const { read, write, timeoutMs, fileId } = req;
-        if (this.owed && timeoutMs !== 0) {
-          const ready = await selectFds(this.fds, read, write, 0, this.interrupt.signal, fileId);
-          if (ready.read.length + ready.write.length > 0)
-            return { ok: true, kind: 'json', json: ready };
-        }
-        const signal = this.blockingSignal(cancelled, timeoutMs !== 0);
-        const selected = await selectFds(this.fds, read, write, timeoutMs, signal, fileId);
-        return { ok: true, kind: 'json', json: selected };
-      }
+      case 'fd-select':
+        return { ok: true, kind: 'json', json: await this.select(req, cancelled) };
       case 'fd-seek': {
         const file = this.fds.get(req.fd).file;
         if (!file.seek) throw new KernelError('ESPIPE');
@@ -3036,6 +3052,19 @@ export class WasmProcess {
         return { ok: true, kind: 'void' };
       }
     }
+  }
+
+  private async select(
+    { read, write, timeoutMs, fileId }: Extract<FdSyscall, { op: 'fd-select' }>,
+    cancelled: AbortSignal
+  ) {
+    if (this.owed && timeoutMs !== 0) {
+      const now = this.interruption(cancelled);
+      const ready = await selectFds(this.fds, read, write, 0, now, fileId);
+      if (ready.read.length + ready.write.length > 0) return ready;
+    }
+    const signal = this.blockingSignal(cancelled, timeoutMs !== 0);
+    return selectFds(this.fds, read, write, timeoutMs, signal, fileId);
   }
 
   private async vfsSyscall(req: VfsSyscall): Promise<SyncFsResult> {
