@@ -205,7 +205,7 @@ Commands come from installed packages in npm's `node_modules` layout. A package 
 { "slicc": { "commands": { "jstool": { "abi": "js", "module": "dist/jstool.mjs" } } } }
 ```
 
-- **Emscripten programs** name their glue and module. **WASI preview1 and WASIX programs** (Zig, Rust, Go, C on wasi-libc or wasix-libc) name only their module. A command can also be a `#!` script, which its interpreter runs as `execve` would.
+- **Emscripten programs** name their glue and module. **WASI preview1 and WASIX programs** (Zig, Rust, Go, C on wasi-libc or wasix-libc) name only their module. A command can also be a `#!` script, which its interpreter runs as `execve` would. After `#!/usr/bin/env`, a name is looked up on `PATH`, among commands and files.
 - **Working directory of WASI preview1 programs:** a program on wasi-libc, such as one built with Rust's std, gets `PWD`, but its own `getcwd()` starts at `/`. Started below `/`, it can report success and create in the wrong place: an absolute path whose top-level name doesn't exist, such as `/new`, lands under the working directory, and a relative path that starts with a top-level name, such as `tmp/x`, lands under `/tmp`. The `preopenRoot` entry flag and taking the directory from `PWD` don't fix both, alone or together. If the job can run from `/`, start it there and pass absolute paths.
 - **JS programs** are one self-contained ES module. Its default export is called with a context (`argv`, `env`, `cwd`, stdio streams, `open`, `fs`, `spawn`, `fetch` and more) and returns the exit status. Each run is a real process in its own worker: it has a pid, takes part in pipes and job control, and `^C` reaches it. [slicc-jsh](https://github.com/ai-ecoverse/slicc-jsh) runs Node programs on this ABI.
 - **Entries** may set `argv0`, `args` and `env`, and `variants` that pick another build by environment.
@@ -406,6 +406,8 @@ It changes only the record in `/etc/passwd`. Programs that start afterwards get 
 A new user's pnpm settings, `~/.config/pnpm/config.yaml`, skip releases less than a day old, except those of `@ai-ecoverse` packages. A config file that already exists is left as it is. A process that isn't root sees only its own user's processes in `ps` and `/proc`. `'report'` checks without refusing (every failure goes to `onDenial`), and `'off'` has no owners at all.
 
 **Sudo** is the kernel's own command. The policy is `/etc/sudoers` and `/etc/sudoers.d/`, in the kernel's own form or the common sudoers(5) subset, and by default lets members of `sudo` ask for any command. A request that needs approval goes to the page's `approve` hook, which answers `'once'`, `'always'` or `'deny'`. With no hook, it's denied. `visudo -c` checks a policy file before you install it. `sudo` elevates only under `'enforce'`.
+
+With `sudo`, a program started through a link that others can change gets its own name, not the link's, as `argv[0]`. If only root can change the link, it gets the name it always did, which for a program file is the link's. That goes for the interpreter of a script too. The name after `#!/usr/bin/env` is looked up on `sudo`'s own `PATH`, or on one that the line sets with `env -S PATH=…`, and what is found there is part of the approval.
 
 ### Protected paths
 
