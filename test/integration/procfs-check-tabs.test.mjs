@@ -236,7 +236,7 @@ test('with an idle peer on the root, pnpm installing a package of many files ask
   await page.evaluate(() => window.secondKernel({}));
   assert.deepEqual(await sh('cat /proc/sys/kernel/slicc_shared_root'), ok('1\n'));
   const peered = await add(2);
-  const limit = AT_ONCE + (2 * peered.ms) / 100;
+  const limit = Math.min(AT_ONCE + (2 * peered.ms) / 100, alone.made / 3);
   const said = `alone ${alone.made} in ${alone.ms} ms, with a peer ${peered.made} in ${peered.ms} ms`;
   console.log(`kernel calls for 240 files: ${said}, ${Math.round(limit)} more allowed`);
   assert.ok(alone.made > 0, 'the kernel counts its calls');
