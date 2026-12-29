@@ -1,5 +1,6 @@
 const channel = new BroadcastChannel('hold-move');
 let held;
+let after;
 let full = false;
 let tight = false;
 let unplaced = false;
@@ -9,6 +10,11 @@ channel.onmessage = ({ data }) => {
     held = Promise.withResolvers();
     channel.postMessage('holding');
   }
+  if (data === 'hold after') {
+    after = Promise.withResolvers();
+    channel.postMessage('holding after');
+  }
+  if (data === 'go on') after?.resolve();
   if (data === 'tighten') {
     tight = true;
     channel.postMessage('tight');
@@ -40,6 +46,11 @@ FileSystemFileHandle.prototype.move = async function (...args) {
     await held.promise;
   }
   await move.apply(this, args);
+  if (after) {
+    channel.postMessage('moved');
+    await after.promise;
+    after = undefined;
+  }
   if (++moves >= fullAfter) full = true;
 };
 const transaction = IDBDatabase.prototype.transaction;

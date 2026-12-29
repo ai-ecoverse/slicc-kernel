@@ -111,7 +111,9 @@
 
    Left out: files and folders below the folder, whose rights go in the same write, or, in a store
    that takes only one row at a time, before the folder's own (giveRights); a single file (FileRights); for
-   "native", a folder above that is renamed while N waits (EBUSY too, handRights). The
+   "native", a folder above that is renamed while N waits (EBUSY too, handRights), and another tab that makes
+   something at O between NMove and NCommit: the rows at O are then the new one's, and N keeps the rights
+   that NHand gave it (moveRecord, moveBeside, as for a file in FileRights). The
    quota's "unmoved" (UserQuota), listings (RenameListing), cleaning (RenameJournal), records of older
    kernels but for Upgrade, an older kernel's stop between its two records and its second replay
    (Retries; both lose what this one keeps, so FolderRightsOlder has one start of it), tabs with an
@@ -148,10 +150,10 @@
      src/fs/opfs.ts OpfsFs.replayIntent a8996dec
      src/fs/opfs.ts OpfsFs.placeFor 6cd157fe
      src/fs/opfs.ts OpfsFs.rowsFirst cc00d673
-     src/fs/opfs.ts OpfsFs.moveTo 1663f574
-     src/fs/opfs.ts OpfsFs.handRights f0089700
-     src/fs/opfs.ts OpfsFs.handFolder 9c315771
-     src/fs/opfs.ts OpfsFs.moveBack b14c82b6
+     src/fs/opfs.ts OpfsFs.moveTo eaf4ea13
+     src/fs/opfs.ts OpfsFs.handRights f3e23d23
+     src/fs/opfs.ts OpfsFs.handFolder e6990ef3
+     src/fs/opfs.ts OpfsFs.moveBack e7cfb9c8
      src/fs/opfs.ts OpfsFs.finishArrivals 1537b66e
      src/fs/opfs.ts OpfsFs.finishArrival da74da77
      src/fs/opfs.ts OpfsFs.finishFolder c9d74f3e

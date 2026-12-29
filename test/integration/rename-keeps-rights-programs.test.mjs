@@ -6,6 +6,7 @@ import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import wabtInit from 'wabt';
 import { createNodeKernel, memoryRoot } from '../../dist/node.js';
+import { setTestRootChannel } from '../../dist/testing.js';
 import { MemoryMeta } from '../../src/fs/meta.ts';
 import { clock } from './rename-cut-short.mjs';
 
@@ -81,6 +82,7 @@ class FullMeta extends MemoryMeta {
   slow = 0;
   late = false;
   cut;
+  go = { promise: new Promise(() => {}) };
 
   async update(path, change) {
     if (this.late && path.startsWith('/.slicc-renames/') && (await this.get([path]))[0])
@@ -89,7 +91,7 @@ class FullMeta extends MemoryMeta {
   }
 
   async move(...args) {
-    if (this.cut?.(args[0])) await new Promise(() => {});
+    if (this.cut?.(args[0])) await this.go.promise;
     if (this.full && this.slow) await setTimeout(this.slow);
     if (this.full) throw new DOMException('no room for metadata', 'QuotaExceededError');
     return super.move(...args);
@@ -424,6 +426,94 @@ for (const [host, options] of HOSTS)
     meta.full = false;
     meta.limit = Number.POSITIVE_INFINITY;
     await whole('new', await start());
+  });
+
+const NEW_AT_OLD = [
+  ['echo new > $n-old', '600'],
+  ['echo new > $n-made && cp $n-made $n-old && rm $n-made', '600'],
+  ['mkdir $n-old', '700'],
+  ['echo new > $n-made && mv $n-made $n-old', '600'],
+  ['set -C; echo new > $n-old', '600'],
+  ['ln -s nowhere $n-old', '777'],
+];
+
+for (const [host, options] of HOSTS)
+  test(`a file that ${host} rename keeps its own owner and mode when another tab makes something new at the old name, and so does what is new`, {
+    timeout: 300_000,
+    skip: options.blocking === 'async' && !JSPI,
+  }, async (t) => {
+    setTestRootChannel(crypto.randomUUID());
+    t.after(() => setTestRootChannel(undefined));
+    const { root, meta, as, programs, names, ok } = await prepared(t, options);
+    const other = await createNodeKernel({ root, meta, users: 'enforce', ...options });
+    t.after(() => other.terminate());
+    for (let from = 0; from < 2; from++) {
+      const made = `rm -rf *; for n in ${names.join(' ')}; do echo sent > $n-old && chmod 600 $n-old; done`;
+      assert.deepEqual(await as('root', 'rm -rf *'), ok);
+      assert.deepEqual(await as('alice', made), ok);
+      for (const [i, name] of names.entries()) {
+        const [make, mode] = NEW_AT_OLD[(i + from * 3) % NEW_AT_OLD.length];
+        const reached = Promise.withResolvers();
+        meta.go = Promise.withResolvers();
+        meta.cut = (path) => {
+          if (path !== `/srv/${name}-old`) return false;
+          meta.cut = undefined;
+          reached.resolve();
+          return true;
+        };
+        const renaming = programs[name]('/srv');
+        await reached.promise;
+        const making = await as('bob', `umask 077; n=${name}; ${make}`, '/srv', other);
+        assert.deepEqual(making, ok, `${name}: ${make}`);
+        meta.go.resolve();
+        assert.equal((await renaming).status, 0, name);
+        const look = `stat -c '%n %U %a' ${name}-new ${name}-old; cat ${name}-new`;
+        const seen = `${name}-new alice 600\n${name}-old bob ${mode}\nsent\n`;
+        for (const kernel of [undefined, other])
+          assert.deepEqual(await as('alice', look, '/srv', kernel), { ...ok, stdout: seen }, make);
+      }
+    }
+  });
+
+for (const users of ['report', 'off'])
+  test(`what a program renames and what another one of the same tab makes at its old name before the rename is stored both keep their own owner and mode: users: ${users}`, {
+    timeout: 300_000,
+  }, async (t) => {
+    const meta = new FullMeta();
+    const kernel = await createNodeKernel({ root: memoryRoot(), meta, users });
+    t.after(() => kernel.terminate());
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    if (users === 'report') for (const name of ['alice', 'bob']) await kernel.users.add({ name });
+    const as = (user, script) =>
+      kernel.run(['bash', '-c', script], { cwd: '/srv', ...(users === 'report' && { user }) });
+    const ok = { status: 0, stdout: '', stderr: '' };
+    assert.deepEqual(await kernel.run(['mkdir', '-m', '777', '/srv'], { cwd: '/' }), ok);
+    const [alice, bob] = users === 'report' ? ['alice', 'bob'] : ['root', 'root'];
+    for (const folder of [false, true])
+      for (const [make, mode] of NEW_AT_OLD) {
+        assert.deepEqual(await as('alice', 'rm -rf *'), ok);
+        const old = folder
+          ? 'mkdir -m 750 old && echo sent > old/f && chmod 640 old/f && ln -s f old/link'
+          : 'echo sent > old && chmod 640 old';
+        assert.deepEqual(await as('alice', old), ok);
+        const reached = Promise.withResolvers();
+        meta.go = Promise.withResolvers();
+        meta.cut = (path) => {
+          if (path !== '/srv/old') return false;
+          meta.cut = undefined;
+          reached.resolve();
+          return true;
+        };
+        const renaming = as('alice', 'mv old new');
+        await reached.promise;
+        const making = as('bob', `umask 077; ${make.replaceAll('$n-', '')}`);
+        await setTimeout(300);
+        meta.go.resolve();
+        assert.deepEqual([await renaming, await making], [ok, ok], make);
+        const look = `stat -c '%n %U %a' new old; cat new${folder ? '/link; stat -c %a new/f' : ''}`;
+        const seen = `new ${alice} ${folder ? 750 : 640}\nold ${bob} ${mode}\nsent\n${folder ? '640\n' : ''}`;
+        assert.deepEqual(await as('alice', look), { ...ok, stdout: seen }, `${folder} ${make}`);
+      }
   });
 
 const WASI_EBUSY = 10;
