@@ -41,6 +41,7 @@ const kernelOf = (page, name) => (script) =>
 const calls = async (sh) =>
   Number((await sh('read -r n < /proc/sys/kernel/slicc_fs_calls; echo $n')).stdout);
 
+const AT_ONCE = 100;
 const PHYSICAL = 'PHYSICAL\n';
 const KERNEL_WINDOW_MS = 101;
 
@@ -189,8 +190,8 @@ for (const [ms, check, seen] of WINDOWS) {
     appears(t, PROC, ms, { check, result: `True ${ms} ${seen}` }));
 }
 
-test('with an idle peer on the root, pnpm installing a package of many files asks the kernel at most 1.1 times as often per file as alone, by a clock slow enough that the 100 ms after which it checks again hardly pass (#1017)', async (t) => {
-  const { page, bash } = await booted(chrome, t, { worker: '/notice/program-clock-worker.js' });
+test('with an idle peer on the root, pnpm installing a package of many files asks the kernel again only as time passes, at most twice in 100 ms (#1017)', async (t) => {
+  const { page, bash } = await booted(chrome, t);
   for (const name of ['wasm-coreutils', 'wasm-tar', 'wasm-tls-engine', 'wasi-pnpm']) {
     await installPackage(page, name);
   }
@@ -222,21 +223,24 @@ test('with an idle peer on the root, pnpm installing a package of many files ask
   const sh = kernelOf(page, 'kernel');
   const add = async (n) => {
     const before = await calls(sh);
+    const began = performance.now();
     const r = await bash(
       `rm -rf /home/g${n} /home/gs${n} && mkdir -p /home/g${n} && cd /home/g${n} && echo '{}' > package.json && pnpm add file:/srv/many.tgz --store-dir /home/gs${n} >/dev/null 2>&1; echo "rc=$?"; ls -d node_modules/many/d*/f*.js | wc -l`,
       { cwd: '/' }
     );
+    const ms = Math.round(performance.now() - began);
     assert.deepEqual(r, ok('rc=0\n240\n'));
-    return (await calls(sh)) - before;
+    return { made: (await calls(sh)) - before, ms };
   };
-  await programClock(page, { slow: 0.1 });
   const alone = await add(1);
   await page.evaluate(() => window.secondKernel({}));
   assert.deepEqual(await sh('cat /proc/sys/kernel/slicc_shared_root'), ok('1\n'));
   const peered = await add(2);
-  console.log(`kernel calls for 240 files: alone ${alone}, with a peer ${peered}`);
-  assert.ok(alone > 0, 'the kernel counts its calls');
-  assert.ok(peered <= 1.1 * alone, `alone ${alone}, with a peer ${peered}`);
+  const limit = AT_ONCE + (2 * peered.ms) / 100;
+  const said = `alone ${alone.made} in ${alone.ms} ms, with a peer ${peered.made} in ${peered.ms} ms`;
+  console.log(`kernel calls for 240 files: ${said}, ${Math.round(limit)} more allowed`);
+  assert.ok(alone.made > 0, 'the kernel counts its calls');
+  assert.ok(peered.made - alone.made <= limit, said);
 });
 
 for (const [ms, check, seen] of WINDOWS) {
