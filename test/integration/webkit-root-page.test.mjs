@@ -48,6 +48,15 @@ const streams = (page) =>
       })
   );
 
+const hidden = (page) =>
+  page.evaluate(async () => {
+    const top = await navigator.storage.getDirectory();
+    const dir = await top.getDirectoryHandle('.slicc-unlinked').catch((err) => {
+      if (err.name !== 'NotFoundError') throw err;
+    });
+    return dir ? Array.fromAsync(dir.keys()) : [];
+  });
+
 for (const [what, options] of [
   ['the default', {}],
   ["emscripten: 'kernel'", { emscripten: 'kernel' }],
@@ -56,7 +65,7 @@ for (const [what, options] of [
   test(`with the handles of WebKit, two tabs write the same files without a stream, ${what} (#3093)`, {
     timeout: 600_000,
   }, async (t) => {
-    const { page, list } = await booted(chrome, t, { worker });
+    const { page } = await booted(chrome, t, { worker });
     await page.evaluate(
       async (path, given) => {
         window.kernel.terminate();
@@ -97,6 +106,6 @@ for (const [what, options] of [
       await sh(other, `cd /root/w; cat ${names.join(' ')}`),
       ok('three and more'.repeat(names.length))
     );
-    assert.deepEqual(await list('.slicc-unlinked'), []);
+    assert.deepEqual(await hidden(page), []);
     assert.deepEqual(await streams(page), [0, 0]);
   });
