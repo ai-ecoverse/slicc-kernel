@@ -371,7 +371,11 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
   };
   const identified = (client: HostfsTransport, { directoryKey, ...attr }: DriverAttr) =>
     attr.kind === 'directory' && typeof directoryKey === 'string'
-      ? { ...attr, directoryKey: scope(client) + directoryKey }
+      ? {
+          ...attr,
+          directoryKey: scope(client) + directoryKey,
+          directoryScope: scope(client).slice(0, -1),
+        }
       : attr;
   const fresh = (remote: Remote): Remote => {
     if (remote.client.token === remote.token && !remote.client.gone) return remote;

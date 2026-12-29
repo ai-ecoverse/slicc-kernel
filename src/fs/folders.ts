@@ -370,7 +370,7 @@ function contents(p: Places): Pick<View, Contents> {
 function names(p: Places): Omit<View, Looks | Contents> {
   const { open, folders } = p;
   const { checkedRename, mayChange, chown, chmodDirectory, chmodIdentified } = open;
-  const { bindsDirectory, chmodsByPath } = open;
+  const { bindsDirectory, chmodsByPath, statDirectory } = open;
   return {
     mayChange: async (path, follow, whole) => {
       const at = await p.change(path, follow);
@@ -416,6 +416,7 @@ function names(p: Places): Omit<View, Looks | Contents> {
           named
         )),
     chmodsByPath: chmodsByPath && ((path) => chmodsByPath.call(open, path)),
+    statDirectory: statDirectory && ((ref) => statDirectory.call(open, ref)),
     bindsDirectory: bindsDirectory && ((path) => bindsDirectory.call(open, path)),
     chmodIdentified:
       chmodIdentified &&

@@ -285,6 +285,8 @@ It only takes effect while every kernel tab on the root was started with `holdFi
 | `hostfs` | a folder a host exports over a `MessagePort` the page serves, such as a linked slicc-cli's `--mount` folder |
 | package drivers | a package can declare its own file system type, run in a worker of its own |
 
+A picked folder can be on a disk that ignores case, as a Mac's usually does. `Topic` and `topic` are one folder there. A rename that changes only the case of a folder's name is refused with `ENOTSUP` and moves nothing, and `mv -T` says that both are the same file. Rename the folder to another name first and then to the new one. The name of a file can change its case. A folder that someone removes on the computer or in another tab is gone here within about two seconds.
+
 With `createKernel({ hostfs, hostfsOrigins: true })` the `hostfs` hook is also told who mounts a folder, as `origin`: a program, a client, the page or `/etc/fstab`. It can answer `{ refused: true }`, and then the folder isn't mounted and the kernel stops trying; a line of `/etc/fstab` is tried again at the next boot. The kernel keeps each origin in its own database, so a page that restores its folders gives back what `kernel.mounts()` listed:
 
 ```js
@@ -313,6 +315,8 @@ A driver whose code changes its own mount through the kernel while it answers a 
 On a `hostfs` folder owned by another user, as seven mounts a linked folder for the cone, root can make directories and files below the top level only when the host binds each create to the directory it checked (`checkedMkdir` and `checkedCreate` in its grant). A host without them keeps the stricter rule: every directory above the new entry must be root's or the caller's.
 
 A program that changes the mode of a directory it has open, as `fchmod` does, changes that directory and never another one that took its name since. On a mount this needs a driver, or a `hostfs` host, that declares `checkedChmod`: it gets the directory's identity with the `setattr` (`directoryId` for a driver, the `directoryKey` as `directory` for a host) and answers `ESTALE` if the path names another directory. If such a mount gives a directory no identity, the change can fail with `ENOTSUP`. A driver or host without `checkedChmod` gets the change by path after the kernel's own check, so there a directory that takes the name at that moment can still be changed. `tmpfs` always supports it.
+
+`fstat` of an open directory describes that directory as well, not another one that took its name since. It is `ENOENT` if the directory is no longer where the kernel knows it. A driver that gives its directories neither an inode nor a `directoryKey` with `checkedChmod` can't tell two of them apart, so there `fstat` describes what has the name. Where a directory has an inode, that decides. A `directoryKey` alone decides until the folder is granted again.
 
 A file or folder created in a `hostfs` folder gets the mode its program asked for on the computer too, less the program's umask. The kernel sends the `mode` with the `open` or `mkdir` that creates it, and sets it with `setattr` if the host gave it another. A host that answers a `mkdir` with the folder's `attr`, as it does an `open`, saves the kernel a `stat`. Where the computer keeps no such modes, the file or folder has the one it was given.
 
