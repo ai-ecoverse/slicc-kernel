@@ -101,7 +101,7 @@ describe('kernel port pairs inside the Durable Object', { concurrency: false }, 
     assert.equal(result.stdout, `${createHash('sha256').update(stdin).digest('hex')}  -\n`);
     assert.equal(result.wrote, text);
     assert.equal(result.read, text);
-    const seen = await exec('cat client.txt');
-    assert.equal(seen.stdout, text);
+    const { exitCode, stdout, stderr } = await exec('cat client.txt');
+    assert.deepEqual({ exitCode, stdout, stderr }, { exitCode: 0, stdout: text, stderr: '' });
   });
 });
