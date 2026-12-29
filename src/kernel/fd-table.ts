@@ -182,8 +182,17 @@ export function openAccess(flags: number): OpenAccess {
 
 export type KernelDevice = 'null' | 'zero' | 'full' | 'random' | 'urandom';
 
+const UNPOLLED: ReadonlySet<KernelFdKind> = new Set(['file', 'held', 'device']);
+
+export function unpolled(file: KernelFile): boolean {
+  return UNPOLLED.has(kernelFdKind(file));
+}
+
 export function pollFile(file: KernelFile): PollState {
-  return file.poll?.() ?? { readable: !!file.read, writable: !!file.write, hangup: false };
+  const state = file.poll?.();
+  if (state) return state;
+  const always = !file.pathOnly && unpolled(file);
+  return { readable: always || !!file.read, writable: always || !!file.write, hangup: false };
 }
 
 export type ReopenFile = (source: OpenFile) => Promise<OpenFile | undefined>;
@@ -210,14 +219,16 @@ export class OpenFile {
       ...file,
       read: access === 'write' ? undefined : file.read,
       write: access === 'read' ? undefined : file.write,
-      poll: () => {
-        const state = pollFile(file);
-        return {
-          ...state,
-          readable: access !== 'write' && state.readable,
-          writable: access !== 'read' && state.writable,
-        };
-      },
+      poll:
+        file.poll &&
+        (() => {
+          const state = pollFile(file);
+          return {
+            ...state,
+            readable: access !== 'write' && state.readable,
+            writable: access !== 'read' && state.writable,
+          };
+        }),
       reopen: (_, open) => open(this),
       close: () => this.release(),
     });
