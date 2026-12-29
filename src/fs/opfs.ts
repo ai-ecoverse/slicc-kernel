@@ -3482,19 +3482,20 @@ export class OpfsFs implements KernelFs {
     name: string,
     path: string,
     kind: Handle['kind'],
-    exclusive: boolean,
+    exclusive: boolean | 'unclaimed',
     checked: boolean,
     commit: (at: string, handle: Handle, ino?: number) => Promise<() => void>
   ): Promise<void> {
     await this.mayMake(path, kind === 'file' ? 'ENOENT' : undefined);
-    const claimed = exclusive ? await this.claimNew(dir, name, kind, path, checked) : undefined;
+    const claimed =
+      exclusive === true ? await this.claimNew(dir, name, kind, path, checked) : undefined;
     let at = path;
     let publish: () => void;
     try {
       if (claimed) at = await this.claimedLocation(dir, name, claimed, path);
       const there = async () =>
         claimed ? !(await this.stillClaimed(dir, name, claimed)) : this.handleExists(dir, name);
-      const ino = await this.prepareCreation(at, exclusive, there);
+      const ino = await this.prepareCreation(at, exclusive !== false, there);
       const handle =
         claimed ??
         (await this.io<Handle>(
@@ -3524,7 +3525,7 @@ export class OpfsFs implements KernelFs {
     name: string,
     requested: string,
     owner: NewOwner | undefined,
-    exclusive = false,
+    exclusive: boolean | 'unclaimed' = false,
     checked = false
   ) {
     return this.creating(
@@ -3583,7 +3584,7 @@ export class OpfsFs implements KernelFs {
     this.refuse(made);
     const among = this.amongPeers();
     try {
-      await this.createDirectory(parent.handle, baseOf(path), made, owner, among);
+      await this.createDirectory(parent.handle, baseOf(path), made, owner, among && 'unclaimed');
     } catch (err) {
       const taken = among && (err as { code?: unknown }).code === 'EEXIST';
       if (!taken || !(await this.isFolder(path))) throw err;

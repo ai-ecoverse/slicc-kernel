@@ -16,7 +16,7 @@
    Commit   moveRecord(): the row is that of the renamed file.
    Stop     A's tab ends anywhere in between.
    Look     checkCreation(): if there is something at N, B answers EEXIST. On a root with an exclusive
-            create (Claims), B makes N in this step (claimNew).
+            create (Claims), B makes N in this step (claimNew); mkdir -p never does.
    Read     prepareCreation() reads the row. With FixWait, it waits while the row is arr (arrivedAt),
             and if A's tab has ended, Settle does what a start does (takeOver, finishArrival).
    There    if the row is one of a file, B looks whether N is there (handleExists), or no longer what
@@ -46,10 +46,10 @@
      src/fs/opfs.ts OpfsFs.cleared a43a4b40
      src/fs/opfs.ts OpfsFs.childIdentity b360b55c
      src/fs/opfs.ts OpfsFs.stillClaimed 745f5507
-     src/fs/opfs.ts OpfsFs.creating 81d482d6
+     src/fs/opfs.ts OpfsFs.creating ce116925
      src/fs/opfs.ts OpfsFs.createDirectory 64c898df
      src/fs/opfs.ts OpfsFs.createExclusive 93a4bfda
-     src/fs/opfs.ts OpfsFs.mkdir 60b23378
+     src/fs/opfs.ts OpfsFs.mkdir f6b70e51
      src/fs/opfs.ts OpfsFs.handFile dfe31ab7
      src/fs/opfs.ts OpfsFs.takeOver a38f10a7
 *)
