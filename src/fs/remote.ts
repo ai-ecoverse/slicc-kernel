@@ -1,3 +1,4 @@
+import type { QuotaLocks } from './quota.ts';
 import { fsError, type HeardChange } from './types.ts';
 
 export interface RemoteChange extends HeardChange {
@@ -208,6 +209,7 @@ export class RemoteWatch {
   private readonly flushes = new Map<string, PromiseWithResolvers<void>>();
   private readonly unheard = new Set<string>();
   private settled = false;
+  locked = false;
   private unsent: object[] | undefined = [];
   quiet: (() => Promise<void>) | undefined;
   crowd: ((crowded: boolean) => void) | undefined;
@@ -257,6 +259,7 @@ export class RemoteWatch {
     const tabLock = () =>
       new Promise<void>((resolve) => {
         void this.locks?.request(this.lockOf(this.tab), () => {
+          this.locked = true;
           this.send();
           resolve();
           return new Promise<void>(() => {});
@@ -684,6 +687,17 @@ export class RemoteWatch {
     this.recount();
     void this.mourn(peer);
     this.answered(peer);
+  }
+
+  async ifGone(tab: string, run: () => Promise<void>): Promise<boolean> {
+    let gone = false;
+    const free = { ifAvailable: true } as const;
+    await (this.locks as QuotaLocks | undefined)?.request(this.lockOf(tab), free, async (lock) => {
+      if (!lock) return;
+      gone = true;
+      await run();
+    });
+    return gone;
   }
 
   private async mourn(peer: string, tries = MOURN_TRIES): Promise<void> {

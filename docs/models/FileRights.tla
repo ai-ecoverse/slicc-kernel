@@ -24,17 +24,25 @@
             Else, over another file, whose content is gone, the rights of the source are held in memory
             and the rename is left as it is. Else the file moves back (moveBack), if there is nothing at
             O now (FixLook), and then Undo.
-   Chmod, Make, Unmake, Remove, Write: what users do: a new mode for N, which ends arr (FixTouched), a
-            new file at O, which may take over the number in O's row, that file removed, by the kernel
-            or around it, N removed, new bytes in N.
+   Ask, Chmod, Make, Unmake, Remove, Write, Replace: what users do, in any tab: a new mode for N, which
+            ends arr (FixTouched), a new file at O, which may take over the number in O's row, that file
+            removed, by the kernel or around it, N removed, new bytes in N, another file renamed to N.
+            Ask is the look before a new mode, owner or name (replacement(), steady()): while N still is
+            the file to be replaced, it is refused (EBUSY, FixOwner), and so is a change that finds
+            another arr than Ask did (changeRights(), FixAgain). Ask waits a while before it refuses, and
+            goes on if N is another file by then, or refuses if the owner in N's row is another one.
    Stop     the kernel ends: held is forgotten. Boot: a start with no other tab finishes the row with
             arr (finishArrival): if there is no file at N, or if it has the size and time of the one
-            that was to be replaced (FixTold), the rights go back. If nothing is at O, and its row still
+            that was to be replaced (FixTold), or if O has those of the file that was to be renamed
+            (FixStamp, unmovedYet), the rights go back. If nothing is at O, and its row still
             has the number (FixNumber), that row goes to N, with the rights that arr knows. Else N keeps
             the rights it has. A refusal leaves the row for the next start, and what is known to be
             right is held in memory. Then reconcile() removes the rows without a file, but not those two
-            (FixWaiting). Shared: a start with other tabs, or another tab that goes on: it does nothing.
-   Peer     another tab starts while this one renames. It leaves the row alone (FixPeer).
+            (FixWaiting). Shared: a start with other tabs, or another tab that goes on: it does nothing yet.
+   Look     a program in another tab looks at N (seen(), takeOver()). If the tab that arr names has ended
+            (FixPeer), this tab does what a start does, and holds what is known to be right if it can't.
+            Settle: the write. It leaves N's row alone if it isn't the one that Look saw (FixGiven), and
+            both if O's row isn't (FixSame, land()).
    CIntend, CHand, Copy, CopyFail, CUndo, CRetire, CCommit, Release, Clean: the copy (privateCopied,
             commitPrivateFile). N gets its rights in the same way, but without arr, since the journal
             has the record. The mark that CCommit leaves at O has the rights of the source (FixLeft),
@@ -48,15 +56,17 @@
    Settled: once no row has arr, the journal is empty and no user did anything, the rename has happened
    as a whole, with the number, or not at all. Kept: no start undoes a mode that a user set. Whole: no
    content is lost but that of the file that is replaced. Numbers: N never gets the number of a file
-   made later.
+   made later. Theirs: the owner of the source never changes the mode of the file that is to be replaced.
+   Others: a file made at O or renamed to N after the tab ended keeps its rights (mine).
 
    Left out: what users do to a copy whose record is left (RenameJournal); another rename of one of the
    two names at the same time; older kernels, which don't know arr: with one of them the rights stay as
-   they are. The owner in "both" is that of the source, who can change the mode: after a stop between
-   Hand and Move, and until a start with no other tab, that is the mode of the file that was to be
-   replaced.
+   they are. A tab that is open but whose rename was refused: the other tabs leave its row alone until it
+   ends. A file made at O between Move and Commit, whose row Commit takes along.
 
-   Bounds: one rename, Stops stops, Users things that users do.
+   Bounds: one rename, Stops stops, Users things that users do, one tab at a time that settles (the others
+   wait for the lock of the tab that ended). FixOwner to FixAgain are TRUE but where a configuration
+   replaces them by Off.
 
    Code (compared with this model; `npm run models -- --stamp FileRights` after comparing again):
      src/fs/handed-rights.ts narrowed 8e23af09
@@ -66,10 +76,10 @@
      src/fs/handed-rights.ts stillGiven b234da0e
      src/fs/handed-rights.ts withRights 54126db9
      src/fs/opfs.ts occupied 896979f5
-     src/fs/opfs.ts OpfsFs.moveTo a47e8043
-     src/fs/opfs.ts OpfsFs.handFile d99727aa
+     src/fs/opfs.ts OpfsFs.moveTo 1663f574
+     src/fs/opfs.ts OpfsFs.handFile ad55ad0c
      src/fs/opfs.ts OpfsFs.holdGiven d8bcf671
-     src/fs/opfs.ts OpfsFs.toldApart 2f8f4a6b
+     src/fs/opfs.ts OpfsFs.toldApart e5c22c7c
      src/fs/opfs.ts OpfsFs.moveBack b14c82b6
      src/fs/opfs.ts OpfsFs.privateCopied b070f737
      src/fs/opfs.ts OpfsFs.commitPrivateFile 6524b9ed
@@ -77,11 +87,19 @@
      src/fs/opfs.ts OpfsFs.cleanSource 2579776e
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
      src/fs/opfs.ts OpfsFs.finishArrivals 1537b66e
-     src/fs/opfs.ts OpfsFs.finishArrival b28d758c
+     src/fs/opfs.ts OpfsFs.finishArrival da74da77
+     src/fs/opfs.ts OpfsFs.land 4003058d
+     src/fs/opfs.ts OpfsFs.seen f324be58
+     src/fs/opfs.ts OpfsFs.takeOver a38f10a7
+     src/fs/opfs.ts OpfsFs.unmovedYet cfee45e5
+     src/fs/opfs.ts OpfsFs.replacement 2ca2d1bc
+     src/fs/opfs.ts OpfsFs.changeRights 0fc56729
+     src/fs/opfs.ts OpfsFs.steady fcef3c25
+     src/fs/remote.ts RemoteWatch.ifGone eb89413c
      src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
-     src/fs/opfs.ts OpfsFs.chmod 06154ad0
-     src/fs/opfs.ts OpfsFs.chmodIdentified b8515be6
-     src/fs/opfs.ts OpfsFs.chown f45351ba
+     src/fs/opfs.ts OpfsFs.chmod 4f8a53ee
+     src/fs/opfs.ts OpfsFs.chmodIdentified 199864b8
+     src/fs/opfs.ts OpfsFs.chown cfd0d958
 *)
 EXTENDS Naturals
 
@@ -91,23 +109,30 @@ CONSTANTS Moves, Over, Stops, Users, FixHand, FixBoth, FixLanded, FixLook, FixTo
 O == "old"
 N == "new"
 
+Off == FALSE
+FixOwner == TRUE
+FixStamp == TRUE
+FixGiven == TRUE
+FixSame == TRUE
+FixAgain == TRUE
+
 None == [here |-> FALSE, own |-> "open", num |-> "none", arr |-> FALSE, was |-> "open", told |-> FALSE]
 Source == [None EXCEPT !.here = TRUE, !.own = "src", !.num = "src"]
 Target == [None EXCEPT !.here = TRUE, !.own = "tgt", !.num = "tgt"]
 Mark == [None EXCEPT !.here = TRUE, !.num = "mark"]
 
-VARIABLES at, row, held, pc, full, stops, users, touched, set, before, lost, did, j, hidden
-vars == <<at, row, held, pc, full, stops, users, touched, set, before, lost, did, j, hidden>>
+VARIABLES at, row, held, pc, full, stops, users, touched, set, before, lost, did, j, hidden, take, mine, ask
+vars == <<at, row, held, pc, full, stops, users, touched, set, before, lost, did, j, hidden, take, mine, ask>>
 
 Init ==
   /\ at = [n \in {O, N} |-> IF n = O THEN "src" ELSE IF Over = "file" THEN "tgt" ELSE "none"]
   /\ row = [n \in {O, N} |-> IF n = O THEN Source ELSE IF Over = "none" THEN None ELSE Target]
   /\ held = "none" /\ pc = "start" /\ full \in BOOLEAN /\ stops = 0 /\ users = 0
   /\ touched = FALSE /\ set = FALSE /\ before = None /\ lost = FALSE /\ did = {}
-  /\ j = "none" /\ hidden = FALSE
+  /\ j = "none" /\ hidden = FALSE /\ take = [on |-> FALSE] /\ mine = {} /\ ask = [on |-> FALSE]
 
-Handed == [None EXCEPT !.here = TRUE, !.num = row[N].num, !.arr = TRUE, !.was = row[N].own,
-                       !.told = Over = "file",
+Handed(told) == [None EXCEPT !.here = TRUE, !.num = row[N].num, !.arr = TRUE, !.was = row[N].own,
+                       !.told = told,
                        !.own = IF Over = "file" /\ FixBoth THEN "both" ELSE "src"]
 
 Hand ==
@@ -115,7 +140,7 @@ Hand ==
   /\ before' = row[N]
   /\ IF ~FixHand THEN pc' = "move" /\ UNCHANGED row
      ELSE IF full THEN pc' = "idle" /\ UNCHANGED row
-     ELSE pc' = "move" /\ row' = [row EXCEPT ![N] = Handed]
+     ELSE pc' = "move" /\ \E told \in {FALSE, Over = "file"} : row' = [row EXCEPT ![N] = Handed(told)]
   /\ UNCHANGED <<at, held, full, stops, users, touched, set, lost, did>>
 
 Move == /\ pc = "move" /\ pc' = "commit"
@@ -149,11 +174,25 @@ Refused ==
 BackFail == /\ pc = "refused" /\ Over # "file" /\ row[O].num # "mark" /\ pc' = "idle"
             /\ UNCHANGED <<at, row, held, full, stops, users, touched, set, before, lost, did>>
 
+There(n) == at[n] \notin {"none", "gone"}
+Same == \/ row[N].told /\ (at[N] = "tgt" \/ ~FixTold)
+        \/ FixStamp /\ Over = "file" /\ at[O] = "src"
+Hers == held = "none" /\ row[N].own \in {"both", "src"}
+
 User == users < Users /\ users' = users + 1 /\ touched' = TRUE
-Chmod == /\ pc = "idle" /\ ~full /\ at[N] \notin {"none", "gone"} /\ User
-         /\ row' = [row EXCEPT ![N].here = TRUE, ![N].own = "usr", ![N].arr = @ /\ ~FixTouched]
-         /\ held' = "none" /\ set' = TRUE
-         /\ UNCHANGED <<at, pc, full, stops, before, lost, did>>
+Arriving == IF row[N].arr THEN <<row[N].was, row[N].told>> ELSE <<>>
+Ask == /\ Moves /\ pc \in {"start", "move", "commit", "refused", "idle"} /\ There(N) /\ at[N] # "oth"
+       /\ ~ask.on /\ users < Users
+       /\ ~(FixOwner /\ Over = "file" /\ row[N].arr /\ held = "none" /\ Same)
+       /\ ask' = [on |-> TRUE, known |-> Arriving]
+       /\ UNCHANGED <<at, row, held, pc, full, stops, users, touched, set, before, lost, did>>
+Chmod == /\ ask.on /\ ask' = [on |-> FALSE] /\ pc # "boot" /\ ~full /\ There(N) /\ at[N] # "oth" /\ User
+         /\ IF FixAgain /\ Over = "file" /\ row[N].arr /\ Arriving # ask.known
+            THEN UNCHANGED <<row, did, held, set>>
+            ELSE /\ row' = [row EXCEPT ![N].here = TRUE, ![N].own = "usr", ![N].arr = @ /\ ~FixTouched]
+                 /\ did' = IF Hers /\ at[N] = "tgt" THEN did \cup {"theirs"} ELSE did
+                 /\ held' = "none" /\ set' = (pc = "idle")
+         /\ UNCHANGED <<at, pc, full, stops, before, lost>>
 Make == /\ pc \in {"idle", "refused", "commit"} /\ at[O] = "none" /\ User
         /\ at' = [at EXCEPT ![O] = "made"]
         /\ IF full THEN UNCHANGED row
@@ -168,12 +207,10 @@ Remove == /\ pc = "idle" /\ at[N] \notin {"none", "gone"} /\ ~full /\ User
           /\ at' = [at EXCEPT ![N] = "gone"] /\ row' = [row EXCEPT ![N] = None]
           /\ held' = "none" /\ set' = FALSE
           /\ UNCHANGED <<pc, full, stops, before, lost, did>>
-Write == /\ pc = "idle" /\ at[N] \notin {"none", "gone"} /\ row[N].told /\ User
+Write == /\ pc \in {"move", "idle"} /\ There(N) /\ row[N].told /\ User
          /\ row' = [row EXCEPT ![N].told = FALSE]
          /\ UNCHANGED <<at, held, pc, full, stops, set, before, lost, did>>
 
-There(n) == at[n] \notin {"none", "gone"}
-Same == row[N].told /\ (at[N] = "tgt" \/ ~FixTold)
 Back == ~There(N) \/ Same
 Finishes == There(N) /\ ~Same /\ ~There(O) /\ row[O].here
             /\ row[O].num # "mark" /\ (row[O].num = "src" \/ ~FixNumber)
@@ -193,7 +230,8 @@ Swept(rows) ==
 Stop == /\ pc # "start" /\ stops < Stops
         /\ stops' = stops + 1 /\ pc' = "boot" /\ held' = "none" /\ full' \in BOOLEAN
         /\ hidden' = FALSE /\ UNCHANGED j
-        /\ UNCHANGED <<at, row, users, touched, set, before, lost, did>>
+        /\ take' = [on |-> FALSE] /\ ask' = [on |-> FALSE]
+        /\ UNCHANGED <<at, row, users, touched, set, before, lost, did, mine>>
 Boot ==
   /\ Moves /\ pc = "boot" /\ pc' = "idle"
   /\ IF full
@@ -203,10 +241,39 @@ Boot ==
   /\ UNCHANGED <<at, full, stops, users, touched, set, before, lost>>
 Shared == /\ Moves /\ pc = "boot" /\ pc' = "idle"
           /\ UNCHANGED <<at, row, held, full, stops, users, touched, set, before, lost, did>>
-Peer ==
-  /\ ~FixPeer /\ pc \in {"move", "commit"} /\ ~full
-  /\ row' = Finished
-  /\ UNCHANGED <<at, held, pc, full, stops, users, touched, set, before, lost, did>>
+
+Replace == /\ pc = "idle" /\ There(N) /\ ~full /\ User
+           /\ at' = [at EXCEPT ![N] = "oth"]
+           /\ row' = [row EXCEPT ![N] = [None EXCEPT !.here = TRUE, !.own = "oth", !.num = "oth"]]
+           /\ mine' = mine \cup {N} /\ held' = "none" /\ set' = FALSE
+           /\ UNCHANGED <<pc, full, stops, before, lost, did, take, ask>>
+Began == IF pc = "idle" /\ at[O] # "made" /\ at'[O] = "made" /\ row'[O].own = "made" THEN mine \cup {O}
+         ELSE mine \ {n \in {O, N} : at'[n] # (IF n = O THEN "made" ELSE "oth")}
+
+Gone == stops > 0 /\ pc = "idle"
+Way == IF Back THEN "back" ELSE IF Finishes THEN "finish" ELSE "end"
+Look ==
+  /\ Moves /\ ~take.on /\ row[N].arr
+  /\ Gone \/ (~FixPeer /\ pc \in {"move", "commit"})
+  /\ take' = [on |-> TRUE, way |-> Way, there |-> There(N), new |-> row[N], old |-> row[O], known |-> Known, did |-> Done]
+  /\ UNCHANGED <<at, row, held, pc, full, stops, users, touched, set, before, lost, did, mine, ask>>
+Settle ==
+  /\ take.on
+  /\ take' = [on |-> FALSE]
+  /\ LET given == row[N] = take.new \/ ~FixGiven
+         same == row[O] = take.old \/ ~FixSame
+         was == take.new
+     IN IF full THEN /\ held' = (IF take.known # "none" /\ row[N] = take.new THEN take.known ELSE held)
+                     /\ UNCHANGED <<row, did>>
+        ELSE IF ~given \/ (take.way = "finish" /\ ~same) THEN UNCHANGED <<row, held, did>>
+        ELSE /\ did' = did \cup take.did \cup {"taken"} /\ held' = "none"
+             /\ row' = CASE take.way = "back" ->
+                              [row EXCEPT ![N] = IF take.there \/ Over = "link"
+                                                 THEN [row[N] EXCEPT !.own = was.was, !.arr = FALSE, !.was = "open", !.told = FALSE]
+                                                 ELSE None]
+                         [] take.way = "finish" -> [row EXCEPT ![N] = [take.old EXCEPT !.own = "src"], ![O] = Mark]
+                         [] take.way = "end" -> [row EXCEPT ![N] = Ended(row[N].own)]
+  /\ UNCHANGED <<at, pc, full, stops, users, touched, set, before, lost, mine, ask>>
 
 Fill == /\ ~full /\ pc # "start" /\ full' = TRUE
         /\ UNCHANGED <<at, row, held, pc, stops, users, touched, set, before, lost, did>>
@@ -224,7 +291,7 @@ CHand ==
   /\ IF full THEN /\ IF Again THEN Deferred ELSE pc' = "cretire" /\ UNCHANGED hidden
                   /\ UNCHANGED row
      ELSE /\ pc' = "copy" /\ UNCHANGED hidden
-          /\ row' = IF FixHand THEN [row EXCEPT ![N] = [Handed EXCEPT !.arr = FALSE, !.told = FALSE]] ELSE row
+          /\ row' = IF FixHand THEN [row EXCEPT ![N] = [Handed(FALSE) EXCEPT !.arr = FALSE]] ELSE row
   /\ UNCHANGED <<at, j, held>>
 Copy == /\ pc = "copy" /\ pc' = "ccommit" /\ at' = [at EXCEPT ![N] = "src"]
         /\ UNCHANGED <<row, before, j, hidden, held>>
@@ -265,11 +332,14 @@ Replay ==
   /\ hidden' = (j # "none" /\ (full \/ j = "clean"))
   /\ UNCHANGED <<at, row, before, j, held>>
 Copies == /\ CIntend \/ CHand \/ Copy \/ CopyFail \/ CUndo \/ CRetire \/ CCommit \/ Release \/ Clean \/ Replay
-          /\ UNCHANGED <<full, stops, users, touched, set, lost, did>>
+          /\ UNCHANGED <<full, stops, users, touched, set, lost, did, take, mine, ask>>
 
-Natives == /\ \/ Hand \/ Move \/ MoveFail \/ Undo \/ Commit \/ Refused \/ BackFail
-              \/ (Moves /\ (Chmod \/ Make \/ Unmake \/ Remove \/ Write))
-              \/ Boot \/ Shared \/ Peer \/ Fill \/ Room
+Natives == /\ \/ /\ \/ Hand \/ Move \/ MoveFail \/ Undo \/ Commit \/ Refused \/ BackFail
+                    \/ (Moves /\ (Make \/ Unmake \/ Remove \/ Write))
+                    \/ Boot \/ Shared \/ Fill \/ Room
+                 /\ mine' = Began /\ UNCHANGED <<take, ask>>
+              \/ (Moves /\ (Ask \/ Chmod)) /\ mine' = Began /\ UNCHANGED take
+              \/ (Moves /\ Replace) \/ Look \/ Settle
            /\ UNCHANGED <<j, hidden>>
 Next == Natives \/ Copies \/ Stop
 
@@ -285,8 +355,12 @@ AsBefore == /\ at[O] = "src" /\ row[O] = Source
 Renamed == at[N] = "src" /\ row[N] = Source /\ at[O] = "none"
 Settled == (pc = "idle" /\ ~row[N].arr /\ j = "none" /\ ~touched) => AsBefore \/ Renamed
 Kept == set => View(N) = "usr"
-Whole == ~lost /\ (at[N] # "gone" => \E n \in {O, N} : at[n] = "src")
+Whole == ~lost /\ (at[N] \notin {"gone", "oth"} => \E n \in {O, N} : at[n] = "src")
 Numbers == row[N].num # "made"
+Theirs == "theirs" \notin did
+Others == /\ (O \in mine /\ at[O] = "made") => row[O].own = "made"
+          /\ (N \in mine /\ at[N] = "oth") => row[N].own = "oth"
+NotTaken == ~({"taken", "finished"} \subseteq did)
 NotFinished == "finished" \notin did
 NotRestored == "restored" \notin did
 NotBack == ~(pc = "idle" /\ "back" \in did)

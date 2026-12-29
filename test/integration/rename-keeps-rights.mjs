@@ -113,6 +113,27 @@ export function sharedLocks() {
   };
 }
 
+export function tabLocks(locks = sharedLocks()) {
+  const stop = new AbortController();
+  const end = Promise.withResolvers();
+  return {
+    request(name, ...rest) {
+      const run = rest.pop();
+      const options = rest[0]?.ifAvailable ? rest[0] : { ...rest[0], signal: stop.signal };
+      return locks
+        .request(name, options, (lock) => Promise.race([run(lock), end.promise]))
+        .catch((err) => {
+          if (!stop.signal.aborted) throw err;
+        });
+    },
+    query: () => locks.query(),
+    end() {
+      stop.abort();
+      end.resolve();
+    },
+  };
+}
+
 export async function rights(fs, path) {
   const st = await fs.lstat(path).catch((err) => {
     assert.equal(err.code, 'ENOENT', err.stack);
