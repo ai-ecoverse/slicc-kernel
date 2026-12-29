@@ -130,7 +130,7 @@
      src/fs/opfs.ts OpfsFs.privateOp d5741eaf
      src/fs/opfs.ts OpfsFs.usePrivateCopy 8736f574
      src/fs/opfs.ts OpfsFs.moveTo a47e8043
-     src/fs/opfs.ts OpfsFs.privateCopy 0990ae30
+     src/fs/opfs.ts OpfsFs.privateCopy 97dae84c
      src/fs/opfs.ts OpfsFs.commitPrivateFile 6524b9ed
      src/fs/opfs.ts OpfsFs.ownCommit 0774ed9d
      src/fs/opfs.ts OpfsFs.ownCleanup 261d07ef
@@ -159,9 +159,9 @@
      src/fs/rename-cleanup.ts removeCopied 14fcbce2
      src/fs/rename-cleanup.ts copiedEntry 30cadfa3
      src/fs/rename-manifest.ts RenameManifest.marker 3cd5bc3a
-     src/fs/private-rename.ts PrivateRename.enter dd77fa08
+     src/fs/private-rename.ts PrivateRename.enter 3c402b75
      src/fs/private-rename.ts PrivateRename.drain 098cd253
-     src/fs/private-rename.ts PrivateRename.exclusive f68db424
+     src/fs/private-rename.ts PrivateRename.exclusive 0071232d
 *)
 EXTENDS Naturals, FiniteSets, TLC
 

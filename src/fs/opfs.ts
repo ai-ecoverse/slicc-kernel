@@ -80,7 +80,13 @@ import {
   removeCopied,
   removeLegacyEntry,
 } from './rename-cleanup.ts';
-import { manifestRoot, RenameManifest, storedStamps } from './rename-manifest.ts';
+import {
+  type CopyRecord,
+  manifestRoot,
+  type RecordCopy,
+  RenameManifest,
+  storedStamps,
+} from './rename-manifest.ts';
 import type { Room } from './room.ts';
 import { anySpelling } from './spelling.ts';
 import {
@@ -217,9 +223,9 @@ class Copies extends Map<
   manifest?: RenameManifest;
   left: Rights | undefined;
 
-  constructor(meta: MetaStore, intent?: string) {
+  constructor(meta: MetaStore, intent?: string, kept?: CopyRecord) {
     super();
-    if (intent) this.manifest = new RenameManifest(meta, intent);
+    if (intent) this.manifest = new RenameManifest(meta, intent, kept);
   }
 
   async leftBehind(to: string): Promise<Partial<MetaEntry>> {
@@ -777,6 +783,7 @@ export class OpfsFs implements KernelFs {
   readonly bindsFiles?: true;
   private readonly objects: boolean;
   private readonly onDisk: boolean;
+  private readonly recordCopy: RecordCopy | undefined;
   private readonly bindings = new FileBindings();
 
   constructor(
@@ -789,10 +796,12 @@ export class OpfsFs implements KernelFs {
       holdFiles?: boolean;
       room?: Room | undefined;
       onDisk?: boolean;
+      recordCopy?: RecordCopy;
     } = {}
   ) {
     this.root = root;
     this.onDisk = options.onDisk === true;
+    this.recordCopy = options.recordCopy;
     const Names = this.onDisk ? SpelledMap : PathMap;
     this.dirs = new Names();
     this.files = new Names();
@@ -4430,7 +4439,35 @@ export class OpfsFs implements KernelFs {
       if (swapped) return;
     }
     await this.beforePrivateCopy?.();
-    await this.moving(undefined, () => this.privateCopied(source, dir, to, target, root));
+    await this.moving(undefined, () => this.recordedCopy(source, dir, to, target, root));
+  }
+
+  private async recordedCopy(
+    source: Located,
+    dir: FileSystemDirectoryHandle,
+    to: string,
+    target: Handle | undefined,
+    root: RenameRoot
+  ): Promise<void> {
+    const { kind } = source.handle as Handle;
+    const step = { from: source.path, to, kind, onto: target !== undefined };
+    const record = await this.recordCopy?.(step);
+    try {
+      await this.privateCopied(source, dir, to, target, root, record);
+      const whole = (await record?.moved()) ?? true;
+      if (!whole) await this.showSource(source.path);
+    } finally {
+      record?.release();
+    }
+  }
+
+  private async showSource(from: string): Promise<void> {
+    for (const [intent, source] of this.pendingSources) {
+      if (source !== from) continue;
+      await this.retireIntent(intent);
+      this.syncSourceReservation(intent);
+    }
+    await this.meta.remove([from]);
   }
 
   private async privateCopied(
@@ -4438,13 +4475,14 @@ export class OpfsFs implements KernelFs {
     dir: FileSystemDirectoryHandle,
     to: string,
     target: Handle | undefined,
-    root: RenameRoot
+    root: RenameRoot,
+    record?: CopyRecord
   ): Promise<void> {
     const handle = source.handle as Handle;
     const name = baseOf(to);
     const directory = handle.kind === 'directory';
     const intent = await this.intend({ from: source.path, to, root, privateCopy: true });
-    const copies = new Copies(this.meta, intent);
+    const copies = new Copies(this.meta, intent, record);
     let given: GivenRights | undefined;
     try {
       await this.dropped(to, target, async () => {
@@ -4453,6 +4491,7 @@ export class OpfsFs implements KernelFs {
         await this.duplicate(handle, dir, name, copies, '');
       });
       await copies.manifest?.flush();
+      await record?.copied();
     } catch (err) {
       if (!target)
         await dir.removeEntry(name, { recursive: true }).catch((e) => {
@@ -4465,6 +4504,7 @@ export class OpfsFs implements KernelFs {
       this.forget(to);
       await given?.undo();
       await this.retireIntent(intent);
+      await record?.undone();
       throw translate(err, to, 'write');
     }
     if (directory) await this.commitPrivateCopy(source.path, to, root, intent, copies);
