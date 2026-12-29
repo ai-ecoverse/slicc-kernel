@@ -61,6 +61,11 @@ export class PrivateRename {
   private readonly active = new Set<PrivatePaths>();
   private readonly barriers = new Map<PrivatePaths, Set<PrivatePaths>>();
   private readonly waiters = new Set<() => void>();
+  private readonly admissionMs: number;
+
+  constructor(admissionMs = ADMISSION_MS) {
+    this.admissionMs = admissionMs;
+  }
 
   private wait(take: () => boolean, ms: number): Promise<void> {
     if (take()) return Promise.resolve();
@@ -95,7 +100,7 @@ export class PrivateRename {
       if (this.blocked(op)) return false;
       this.active.add(op);
       return true;
-    }, ADMISSION_MS);
+    }, this.admissionMs);
   }
 
   leave(op: PrivatePaths): void {
@@ -111,7 +116,7 @@ export class PrivateRename {
       if (this.blocked(op, names)) return false;
       for (const name of names) op.names.add(name);
       return true;
-    }, ADMISSION_MS);
+    }, this.admissionMs);
   }
 
   moved(from: string, to: string): void {
@@ -134,7 +139,7 @@ export class PrivateRename {
       for (const active of this.active) if (active.touches(op.names)) draining.add(active);
       this.barriers.set(op, draining);
       return true;
-    }, ADMISSION_MS);
+    }, this.admissionMs);
     try {
       await this.drain(op, native);
       return await run();

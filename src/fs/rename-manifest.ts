@@ -3,6 +3,23 @@ import { type CleanupEntry, MANIFEST_BATCH } from './rename-cleanup.ts';
 
 const INLINE_BYTES = 256 * 1024;
 
+export interface CopyStep {
+  from: string;
+  to: string;
+  kind: 'file' | 'directory';
+  onto: boolean;
+}
+
+export interface CopyRecord {
+  entry(entry: CleanupEntry): void;
+  copied(): Promise<void>;
+  undone(): Promise<void>;
+  moved(): Promise<boolean>;
+  release(): void;
+}
+
+export type RecordCopy = (step: CopyStep) => Promise<CopyRecord | undefined>;
+
 export function manifestRoot(intent: string): string {
   return 'rename-manifest:' + intent;
 }
@@ -27,17 +44,20 @@ const encoder = new TextEncoder();
 export class RenameManifest {
   private readonly meta: MetaStore;
   private readonly intent: string;
+  private readonly kept: CopyRecord | undefined;
   private readonly entries: CleanupEntry[] = [];
   private readonly pending: MetaUpdate[] = [];
   private bytes = 2;
   private indexed = false;
 
-  constructor(meta: MetaStore, intent: string) {
+  constructor(meta: MetaStore, intent: string, kept?: CopyRecord) {
     this.meta = meta;
     this.intent = intent;
+    this.kept = kept;
   }
 
   async record(entry: CleanupEntry): Promise<void> {
+    this.kept?.entry(entry);
     if (!this.indexed) {
       this.bytes += encoder.encode(JSON.stringify(entry)).length + 1;
       if (this.bytes <= INLINE_BYTES) {

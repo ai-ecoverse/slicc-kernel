@@ -1,11 +1,20 @@
 import { freshInode, MemoryMeta } from '../fs/meta.ts';
 import { OpfsFs, type WriteSession } from '../fs/opfs.ts';
 import { SpelledMap } from '../fs/path-map.ts';
+import { PrivatePaths, PrivateRename } from '../fs/private-rename.ts';
+import type { LockManagerLike } from '../fs/remote.ts';
 import { anySpelling } from '../fs/spelling.ts';
 import { directoryRef, type FsStat, type KernelFs, normalizePath } from '../fs/types.ts';
 import { joinName, parentOf } from '../fs/walk.ts';
 import { type FilesystemHandlers, fsError, type OpenFlags } from './driver.ts';
 import { mediumSlot } from './medium.ts';
+import {
+  asideOf,
+  type LeftRename,
+  listingOf,
+  PickedRenames,
+  type RenameStore,
+} from './picked-rename.ts';
 import type { DriverAttr, DriverCapabilities, DriverEntry } from './protocol.ts';
 
 export const FSA_CAPABILITIES: DriverCapabilities = {
@@ -128,20 +137,99 @@ function numbers() {
   };
 }
 
-async function renamed(fs: SessionFs, from: string, to: string): Promise<void> {
+type Move = (from: string, to: string) => Promise<void>;
+
+async function renamed(
+  fs: SessionFs,
+  from: string,
+  to: string,
+  move: Move,
+  respell: Move
+): Promise<void> {
   const [source, target] = [normalizePath(from), normalizePath(to)];
   const [old, next] = [anySpelling(source), anySpelling(target)];
   const above = target.split('/').slice(0, source.split('/').length).join('/');
   const respelled = above !== source && (next === old || next.startsWith(`${old}/`));
-  if (!respelled || !(await onePath(source, above, askedOnce(fs)))) return fs.rename(from, to);
+  if (!respelled || !(await onePath(source, above, askedOnce(fs)))) return move(from, to);
   if (target !== above) throw fsError('EINVAL', to);
-  if (!(await fs.lstat(source)).isDirectory) return fs.rename(from, to);
-  if (baseOf(source) !== baseOf(target)) throw fsError('ENOTSUP', to);
+  if (!(await fs.lstat(source)).isDirectory) return move(from, to);
+  if (baseOf(source) !== baseOf(target)) return respell(source, target);
 }
 
 const quiet = () => undefined;
 
-export function kernelFsHandlers(fs: SessionFs): Handlers {
+const HOLD_MS = 10_000;
+
+const NAMES: Record<Exclude<keyof Handlers, 'read' | 'write' | 'release' | 'rename'>, number> = {
+  getattr: 0,
+  readdir: 0,
+  open: 0,
+  createChecked: 0,
+  mkdir: 0,
+  rmdir: 0,
+  unlink: 0,
+  symlink: 1,
+  readlink: 0,
+  setattr: 0,
+};
+
+function held(
+  handlers: Handlers,
+  pathOf: (fh: number) => string | undefined,
+  renames: PickedRenames | undefined
+): Handlers {
+  const gate = new PrivateRename(HOLD_MS);
+  let looking: Promise<void> | undefined = renames
+    ?.recover(gate)
+    .catch((err: unknown) => console.warn(`slicc-kernel: cut-off renames: ${String(err)}`))
+    .finally(() => {
+      looking = undefined;
+    });
+  const admitted = async <T>(paths: string[], removing: boolean, run: () => Promise<T>) => {
+    if (looking !== undefined) await looking;
+    const op = new PrivatePaths(paths.map(anySpelling), false, removing);
+    await gate.enter(op);
+    try {
+      return await run();
+    } finally {
+      gate.leave(op);
+    }
+  };
+  const byPath = Object.entries(NAMES).map(([name, at]) => {
+    const run = handlers[name as keyof typeof NAMES] as (...args: unknown[]) => Promise<unknown>;
+    return [
+      name,
+      (...args: unknown[]) => {
+        const path = args[at] as string;
+        const paths = name === 'readdir' ? [path, listingOf(path)] : [path];
+        return admitted(paths, name === 'rmdir', () => run(...args));
+      },
+    ];
+  });
+  const byHandle = <A extends unknown[], T>(run: (fh: number, ...args: A) => Promise<T>) => {
+    return (fh: number, ...args: A) => {
+      const path = pathOf(fh);
+      return admitted(path === undefined ? [] : [path], false, () => run(fh, ...args));
+    };
+  };
+  return {
+    ...(Object.fromEntries(byPath) as Pick<Handlers, keyof typeof NAMES>),
+    read: byHandle(handlers.read),
+    write: byHandle(handlers.write),
+    release: byHandle(handlers.release),
+    async rename(from, to, alive) {
+      const run = () => handlers.rename(from, to, alive);
+      const [source, target] = [normalizePath(from), normalizePath(to)];
+      if (source === target || anySpelling(source) !== anySpelling(target))
+        return admitted([source, target], true, run);
+      if (looking !== undefined) await looking;
+      const names = [source, listingOf(parentOf(source))].map(anySpelling);
+      return gate.exclusive(new PrivatePaths(names, false, true), run);
+    },
+  };
+}
+
+export function kernelFsHandlers(fs: SessionFs, renames?: PickedRenames): Handlers {
   const handles = new Map<number, Opened>();
   const keys = new WeakMap<object, string>();
   const parents = new Map<string, { path: string; ref: object }>();
@@ -175,7 +263,18 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
     return ref;
   }
   const inodes = numbers();
-  return {
+  const move = async (from: string, to: string) => {
+    await fs.rename(from, to);
+    inodes.moved(normalizePath(from), normalizePath(to));
+    await fs.dropSpellings(normalizePath(from));
+  };
+  const respell = async (source: string, target: string) => {
+    if (!renames) throw fsError('ENOTSUP', target);
+    const at = (await fs.realpath?.(parentOf(source), true)) ?? parentOf(source);
+    const [from, to] = [source, target].map((path) => joinName(at, baseOf(path)));
+    await renames.respell(from as string, to as string, asideOf(from as string, target), move);
+  };
+  const handlers: Handlers = {
     async getattr(path) {
       const st = await fs.lstat(path);
       const attr = await inodes.shown(path, attrOf(st), askedOnce(fs)),
@@ -247,9 +346,7 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
       await fs.dropSpellings(path);
     },
     async rename(from, to, alive = quiet) {
-      await fs.reporting(alive, () => renamed(fs, from, to));
-      inodes.moved(normalizePath(from), normalizePath(to));
-      await fs.dropSpellings(normalizePath(from));
+      await fs.reporting(alive, () => renamed(fs, from, to, move, respell));
     },
     symlink: (target, path) => fs.symlink(target, path),
     readlink: (path) => fs.readlink(path),
@@ -275,6 +372,7 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
       }
     },
   };
+  return held(handlers, (fh) => handles.get(fh)?.path, renames);
 }
 
 export interface Medium {
@@ -282,6 +380,13 @@ export interface Medium {
   present(): boolean;
   insert(handle: MediumHandle): void;
   eject(): void;
+  leftRenames(): readonly LeftRename[];
+}
+
+export interface MediumOptions {
+  renames?: RenameStore | undefined;
+  locks?: LockManagerLike | undefined;
+  changed?: (() => void) | undefined;
 }
 
 export function granted(handle: PermissionHandle): Promise<boolean> {
@@ -294,9 +399,9 @@ export function granted(handle: PermissionHandle): Promise<boolean> {
 
 export function removableMedium(
   onLost: (handle: MediumHandle) => void,
-  open: (handle: MediumHandle) => SessionFs = (handle) =>
-    new OpfsFs(handle, new MemoryMeta(Infinity, new SpelledMap()), undefined, { onDisk: true })
+  { renames: store, locks, changed }: MediumOptions = {}
 ): Medium {
+  let current: PickedRenames | undefined;
   const slot = mediumSlot<MediumHandle>(
     async (err, handle) => denied(err) && !(await granted(handle)),
     onLost
@@ -304,7 +409,17 @@ export function removableMedium(
   return {
     handlers: slot.handlers,
     present: slot.present,
-    insert: (handle) => slot.insert(handle, kernelFsHandlers(open(handle))),
+    insert(handle) {
+      const renames = new PickedRenames(handle, { store, locks, changed });
+      current = renames;
+      const meta = new MemoryMeta(Infinity, new SpelledMap());
+      const fs = new OpfsFs(handle, meta, undefined, {
+        onDisk: true,
+        recordCopy: renames.recordCopy,
+      });
+      slot.insert(handle, kernelFsHandlers(fs, renames));
+    },
+    leftRenames: () => current?.left ?? [],
     eject: slot.eject,
   };
 }

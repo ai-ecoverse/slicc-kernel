@@ -81,7 +81,7 @@
      src/fs/opfs.ts OpfsFs.holdGiven d8bcf671
      src/fs/opfs.ts OpfsFs.toldApart e5c22c7c
      src/fs/opfs.ts OpfsFs.moveBack b14c82b6
-     src/fs/opfs.ts OpfsFs.privateCopied b070f737
+     src/fs/opfs.ts OpfsFs.privateCopied 7d12d820
      src/fs/opfs.ts OpfsFs.commitPrivateFile 6524b9ed
      src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4
      src/fs/opfs.ts OpfsFs.cleanSource 2579776e

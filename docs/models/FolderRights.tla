@@ -161,8 +161,8 @@
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
      src/fs/opfs.ts OpfsFs.returnRights bbc2d010
      src/fs/opfs.ts OpfsFs.swapNative 2c150e26
-     src/fs/opfs.ts OpfsFs.privateCopy 0990ae30
-     src/fs/opfs.ts OpfsFs.privateCopied b070f737
+     src/fs/opfs.ts OpfsFs.privateCopy 97dae84c
+     src/fs/opfs.ts OpfsFs.privateCopied 7d12d820
      src/fs/opfs.ts OpfsFs.commitPrivateCopy 6e835c13
      src/fs/opfs.ts OpfsFs.rollBack a2ae4e33
      src/fs/opfs.ts OpfsFs.finishRename ff3f0aa4

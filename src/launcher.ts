@@ -5566,12 +5566,15 @@ export class Launcher {
     const ask = (handle?: MediumHandle) =>
       this.onMountPending?.({ target, source, ...(handle ? { handle } : {}) });
     const { port1, port2 } = this.ports();
-    const medium = removableMedium((handle) => {
-      if (this.removable.get(target)?.medium !== medium) return;
-      this.mounts.replaceMedium(target, false);
-      served.invalidate(true);
-      ask(handle);
-    });
+    const medium = removableMedium(
+      (handle) => {
+        if (this.removable.get(target)?.medium !== medium) return;
+        this.mounts.replaceMedium(target, false);
+        served.invalidate(true);
+        ask(handle);
+      },
+      { renames: this.media.renames, changed: () => served.invalidate(true) }
+    );
     const served = serveFilesystem(port2, medium.handlers, FSA_CAPABILITIES);
     const id = source.slice('fsa:'.length);
     const slot: Removable = { id, medium, served };
@@ -5583,6 +5586,7 @@ export class Launcher {
     return {
       port: port1,
       present: () => medium.present(),
+      leftRenames: () => medium.leftRenames(),
       dispose: () => {
         if (this.removable.get(target) === slot) this.removable.delete(target);
         port1.close();
