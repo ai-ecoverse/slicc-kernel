@@ -1,4 +1,5 @@
 import type { FsStat, Perm } from '../fs/types.ts';
+import { lost } from '../mount/unsaved.ts';
 import type { SyncFsBridgeStat } from '../realm/sync-fs-wire.ts';
 import type { ClipboardChannel } from './clipboard.ts';
 import type { DeviceChannel } from './devices.ts';
@@ -121,6 +122,8 @@ export interface KernelFile {
   seek?(offset: number, whence: number): Promise<number>;
 
   flush?(): Promise<void>;
+
+  sync?(): Promise<void>;
 
   reread?(): Promise<void>;
 
@@ -639,10 +642,10 @@ export class FdTable {
     this.fds.set(fd, file);
     this.cloexec.delete(fd);
     if (previous && previous.file !== file.file) this.removed(fd);
-    void Promise.resolve(previous?.release()).catch(() => undefined);
+    void Promise.resolve(previous?.release()).catch(lost);
   }
 
-  async replaceAt(fd: number, file: OpenFile): Promise<void> {
+  async replaceAt(fd: number, file: OpenFile): Promise<unknown> {
     if (fd < 0 || fd >= FdTable.MAX_FDS) {
       void Promise.resolve(file.release()).catch(() => undefined);
       throw new KernelError('EBADF');
@@ -652,7 +655,7 @@ export class FdTable {
     this.fds.set(fd, file);
     this.cloexec.delete(fd);
     if (previous && previous.file !== file.file) this.removed(fd);
-    await Promise.resolve(previous?.release()).catch(() => undefined);
+    return Promise.resolve(previous?.release()).catch((err: unknown) => err);
   }
 
   async reopen(
@@ -687,10 +690,9 @@ export class FdTable {
     return newFd;
   }
 
-  async dup2Clipboard(oldFd: number, newFd: number): Promise<number> {
+  async dup2Clipboard(oldFd: number, newFd: number): Promise<unknown> {
     const file = this.get(oldFd);
-    if (oldFd !== newFd) await this.replaceAt(newFd, file.retain());
-    return newFd;
+    return oldFd === newFd ? undefined : this.replaceAt(newFd, file.retain());
   }
 
   take(fd: number, fileId?: number): OpenFile {
@@ -724,6 +726,7 @@ export class FdTable {
     this.fds.clear();
     this.cloexec.clear();
     this.handles?.clear();
-    await Promise.allSettled(files.map((file) => Promise.resolve().then(() => file.release())));
+    const closing = files.map((file) => Promise.resolve().then(() => file.release()));
+    await Promise.all(closing.map((closed) => closed.catch(lost)));
   }
 }

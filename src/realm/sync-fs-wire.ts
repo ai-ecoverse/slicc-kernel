@@ -46,6 +46,9 @@ export const HOLD_RELOOKUP = 32;
 
 export const HOLD_CURRENT = 64;
 
+export const HOLD_SYNC = 128;
+export const HOLD_QUIET = 256;
+
 export class ReplacedLookup extends Error {}
 
 const MAX_OPEN_RELOOKUPS = 16;
@@ -285,6 +288,7 @@ export interface SyncFsPosixBridge {
     want?: number,
     seen?: { gen?: number; nofollow?: boolean; ino?: number }
   ): number | undefined;
+  sync?(path: string, handle?: number): void;
   heldReal?(handle: number): string | undefined;
   openedStat?(handle: number): SyncFsBridgeStat | undefined;
   checkPath?(

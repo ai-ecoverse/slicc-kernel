@@ -2,6 +2,7 @@ import type { SealedCaller } from '../sealed.ts';
 import {
   FORBIDDEN_HEADER,
   type HeaderList,
+  handsRedirects,
   type NetworkCaller,
   type RealmRedirectHop,
   type RealmRedirectPolicy,
@@ -12,6 +13,7 @@ import {
   type RealmWebSocket,
   type RealmWebSocketMessage,
   type RealmWebSocketRequest,
+  unfollowed,
 } from './transport.ts';
 import { MessageQueue, payloadSize } from './ws-queue.ts';
 
@@ -92,15 +94,9 @@ export class TransportError extends Error {
   }
 }
 
-export function unfollowed(redirect?: RealmRedirectPolicy): boolean {
-  return redirect !== undefined && redirect !== 'follow';
-}
-
 function honors(traits: RealmTransportTraits, redirect?: RealmRedirectPolicy): boolean {
   if (traits.redirectPolicy === true) return true;
-  const hops = traits.redirectHops as unknown;
-  const raw = traits.manualRedirects === true && (hops === undefined || hops === false);
-  return redirect === 'manual' && raw;
+  return redirect === 'manual' && handsRedirects(traits);
 }
 
 function refused(message: string): TransportError {

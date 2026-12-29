@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { launch } from './chrome.mjs';
+import { dropped } from './dropped-folder.mjs';
 import { booted } from './kernel.mjs';
 
 const chrome = await launch();
@@ -116,27 +117,6 @@ test('Chrome: a second tab leaves a folder rename alone that another tab still d
   assert.equal((await bash(other, `cat ${TARGET}/a/*`)).stdout, 'onetwothree');
   assert.deepEqual(await folder(other, 'a'), FILES);
 });
-
-async function dropped(page, paths) {
-  await page.evaluate(() => {
-    window.drops = new Promise((resolve, reject) => {
-      addEventListener('dragover', (event) => event.preventDefault());
-      addEventListener('drop', (event) => {
-        event.preventDefault();
-        const items = [...event.dataTransfer.items];
-        Promise.all(items.map((item) => item.getAsFileSystemHandle())).then((handles) => {
-          window.handles = handles;
-          resolve(handles.map(({ kind }) => kind));
-        }, reject);
-      });
-    });
-    window.drops.catch(() => {});
-  });
-  const data = { items: [], files: paths, dragOperationsMask: 1 };
-  for (const type of ['dragEnter', 'dragOver', 'drop'])
-    await page.send('Input.dispatchDragEvent', { type, x: 50, y: 50, data });
-  return page.evaluate(() => window.drops);
-}
 
 test('Chrome: a stored folder on the computer is recognised before the page has permission for it again (#3007)', async (t) => {
   const top = await mkdtemp(join(tmpdir(), 'slicc-picked-'));

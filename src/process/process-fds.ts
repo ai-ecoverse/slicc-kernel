@@ -233,9 +233,13 @@ function quietTarget(dup3: GlueSyscall, deps: CloexecDeps): GlueSyscall {
     const Fs = deps.fs();
     const target = fd === newfd || flags !== 0 ? undefined : Fs?.getStream(newfd);
     if (target && Fs?.getStream(fd)) {
+      Fs.sliccQuietClose = true;
       try {
         Fs.close?.(target);
-      } catch {}
+      } catch {
+      } finally {
+        Fs.sliccQuietClose = false;
+      }
     }
     return dup3(fd, newfd, flags, ...rest);
   };

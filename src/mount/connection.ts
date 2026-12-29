@@ -150,7 +150,11 @@ export class DriverConnection {
     return new DriverConnection(port, hello.capabilities ?? {}, waiting, timeoutMs, heard, options);
   }
 
-  call(call: DriverCall, transfer: Transferable[] = []): Promise<unknown> {
+  straight(call: DriverCall, transfer: Transferable[] = []): Promise<unknown> {
+    return this.call({ ...call, nofollow: true }, transfer);
+  }
+
+  call(call: DriverCall & { nofollow?: true }, transfer: Transferable[] = []): Promise<unknown> {
     if (this.capabilities.anyName || 'fh' in call) return this.send(call, transfer);
     let named: DriverCall;
     try {

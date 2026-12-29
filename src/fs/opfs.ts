@@ -196,6 +196,7 @@ const SOURCE_BACKOFF_MS = 1000;
 const MAX_REPLAY_BACKOFF_MS = 60000;
 const TRY_AGAIN_MS = 3000;
 const REPLACE_WAIT_MS = 500;
+const MAKE_TRIES = 5;
 const RECORD_TRIES = 8;
 const TRY_WAIT_MS = 1000;
 const TRY_AGAIN_SHARE = 10;
@@ -3577,18 +3578,31 @@ export class OpfsFs implements KernelFs {
       ...(mode !== undefined ? { mode, parents: mode } : {}),
     };
     await this.mkdir(parentOf(path), { recursive: true, ...(above ? { owner: above } : {}) });
+    for (let tries = 1; ; tries++) {
+      try {
+        return await this.makeFolder(path, owner);
+      } catch (err) {
+        if ((err as { code?: unknown }).code !== 'EEXIST') throw err;
+        if (await this.isFolder(path)) return;
+        if (tries === MAKE_TRIES) throw err;
+      }
+    }
+  }
+
+  private async makeFolder(path: string, owner: NewOwner | undefined): Promise<void> {
     const parent = await this.locate(parentOf(path), true);
     if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', path);
-    const made = resolvePath(parent.path, baseOf(path));
+    const dir = parent.handle;
+    const name = baseOf(path);
+    const made = resolvePath(parent.path, name);
     this.forget(made);
     this.refuse(made);
-    const among = this.amongPeers();
-    try {
-      await this.createDirectory(parent.handle, baseOf(path), made, owner, among && 'unclaimed');
-    } catch (err) {
-      const taken = among && (err as { code?: unknown }).code === 'EEXIST';
-      if (!taken || !(await this.isFolder(path))) throw err;
-    }
+    const make = async () => {
+      if (await this.handleExists(dir, name)) throw this.taken(made, path);
+      const among = this.amongPeers();
+      await this.createDirectory(dir, name, made, owner, among && 'unclaimed');
+    };
+    await this.locked(made, make, dir);
   }
 
   private async isFolder(path: string): Promise<boolean> {

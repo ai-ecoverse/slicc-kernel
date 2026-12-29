@@ -239,7 +239,7 @@ import { defaultCeiling, WasmMemories } from './kernel/wasm-memories.ts';
 import { namedWithin, visibleTo, type WatchSource } from './kernel/watch-ops.ts';
 import { type ServedFilesystem, serveFilesystem } from './mount/driver.ts';
 import {
-  FSA_CAPABILITIES,
+  fsaCapabilities,
   granted,
   type Medium,
   type MediumHandle,
@@ -1483,7 +1483,8 @@ export class Launcher {
     (from, to) => {
       if (this.mounts.locate(to) === undefined) this.rootFs.rehold?.(from, to);
     },
-    (holds, id, path, on) => this.handleWriting(holds, id, path, on)
+    (holds, id, path, on) => this.handleWriting(holds, id, path, on),
+    (path) => this.saved(path)
   );
 
   private readonly writeHolds = new WeakMap<object, Map<number, Promise<HeldWrite | undefined>>>();
@@ -4299,7 +4300,7 @@ export class Launcher {
         this.settling.syscall(pid, call.op);
       },
       settling: () => this.settling.isSettling(pid),
-      durable: this.durable,
+      ...this.storing,
       entering: (cred) =>
         this.userPrograms.enter(user, programUids(req, cred)) ??
         this.nproc.switching(counted, cred.euid),
@@ -5394,8 +5395,24 @@ export class Launcher {
       [...this.held].some((holds) => holds.holding(at)) ||
       [...this.openFiles].some((open) => open.holdsAt(at));
     if (!holding) void this.rootFs.announceHolds?.([], [at], false);
-    const open = [...this.openFiles].some((nodes) => nodes.writes(at)) || heldUnder(this.held, at);
-    if (!open) void this.mounts.commit(at).catch(() => undefined);
+    if (!this.written(at)) void this.mounts.commit(at).catch(() => undefined);
+  }
+
+  private written(at: string): boolean {
+    return [...this.openFiles].some((nodes) => nodes.writes(at)) || heldUnder(this.held, at);
+  }
+
+  private saved(path: string): Promise<void> | undefined {
+    const at = normalizePath(path);
+    return this.written(at) ? undefined : this.synced(at);
+  }
+
+  private get storing() {
+    return { durable: this.durable, synced: (path: string) => this.synced(normalizePath(path)) };
+  }
+
+  private synced(path: string): Promise<void> | undefined {
+    return this.mounts.locate(path) === undefined ? undefined : this.mounts.saved(path);
   }
 
   private signalMasksOf(
@@ -5575,7 +5592,7 @@ export class Launcher {
       },
       { renames: this.media.renames, changed: () => served.invalidate(true) }
     );
-    const served = serveFilesystem(port2, medium.handlers, FSA_CAPABILITIES);
+    const served = serveFilesystem(port2, medium.handlers, fsaCapabilities());
     const id = source.slice('fsa:'.length);
     const slot: Removable = { id, medium, served };
     this.removable.set(target, slot);
@@ -6407,6 +6424,8 @@ export class Launcher {
 
   private openNodes(fs: VfsFileFs, entries?: Map<string, Promise<unknown>>): VfsNodes {
     const nodes = new VfsNodes(fs, (path) => this.released(path), entries);
+    nodes.saving = (path) => this.saved(path);
+    nodes.syncing = (path) => this.synced(path);
     nodes.opened = (node) => this.nodeOpened(node);
     nodes.writing = (node, on) => this.nodeWriting(node, on);
     nodes.crowded = (path) => this.peerHeldPaths.has(path);

@@ -364,7 +364,7 @@ export function fdImports(ctx: EmContext): WebAssembly.ModuleImports {
       if (flags === 0 && fds.find(newfd) && newfd >= softNofile(ctx)) return -EM.BADF;
       if (flags === 0 && fds.find(newfd)) {
         try {
-          fds.close(newfd);
+          fds.closeQuietly(newfd);
         } catch {}
       }
       fds.renumber(fd, newfd, true);
