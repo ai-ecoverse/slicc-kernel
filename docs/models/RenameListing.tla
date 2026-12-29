@@ -12,7 +12,8 @@
    Settle: peerOp waits in peerSettled while P's move is known, then inPeers adds c to inflight.
    Joined creates additionally check orphan work (DepartingCreate); a listing does not.
    Resolve: walkLink may look up an intermediate directory for '..'. A final symlink redirects to
-   the tree in located. If either reaches an earlier, unfinished rename, Yield unwinds the peer
+   the tree in locatedAlong; located only notes on a failure that a link was followed, and throws
+   the same error on. If either reaches an earlier, unfinished rename, Yield unwinds the peer
    call; Leave drops the listing before waiting outside admission. Retry checks the original path after R.
    Enumerate reads the directory; a younger rename cannot make an earlier listing yield.
    Finish/Fail: the finally of admittedListing removes c from listings; peerOp's done drops inflight.
@@ -53,7 +54,8 @@
    src/fs/opfs.ts OpfsFs.inPeers 42d8fa45
    src/fs/opfs.ts OpfsFs.heardRename 1e97a008
    src/fs/opfs.ts OpfsFs.listing 911c8b3b
-   src/fs/opfs.ts OpfsFs.located 63b16f5e
+   src/fs/opfs.ts OpfsFs.located 77fde2ee
+   src/fs/opfs.ts OpfsFs.locatedAlong 1bef11c5
 *)
 EXTENDS Naturals
 CONSTANTS K, Peer, FixRecheck, FixDrain, FixScope, FixOlder, FixRelease, FixCallFirst, FixOrder, FixTarget
