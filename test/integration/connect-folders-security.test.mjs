@@ -844,7 +844,9 @@ for (const [name, options] of ROUTES) {
     }
     const cost = async (client, change, at) => {
       let reads = 0;
-      watched.onRead = () => void reads++;
+      watched.onRead = (paths) => {
+        if (paths.some((path) => path.startsWith('/srv/work'))) reads++;
+      };
       const ran = await change(client, at);
       watched.onRead = undefined;
       assert.equal(ran?.status ?? 0, 0, ran?.stderr);
