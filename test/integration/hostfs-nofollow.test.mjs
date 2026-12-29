@@ -249,7 +249,10 @@ for (const [who, ops, setup] of ROUTES)
     const followed = [];
     for (const [op, act] of Object.entries(ops)) {
       const first = await swapped(k, client, act, 0);
-      assert.ok(first.steps > 0 && first.steps < MORE, `${op}: ${first.steps} calls`);
+      assert.ok(
+        first.steps > 0 && first.steps < MORE,
+        `${op}: ${first.steps} calls, and it said ${JSON.stringify(first.says)}`
+      );
       assert.ok(op !== 'read' || first.says.includes('mine'), `${op}: ${first.says}`);
       const steps = Array.from({ length: first.steps }, (_, n) => n + 1);
       const all = await swappedAt(k, client, act, steps);

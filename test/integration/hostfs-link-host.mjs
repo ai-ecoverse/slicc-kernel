@@ -112,9 +112,10 @@ export function linkHost(t, serveHostfsPort, { nofollow = true, ranges = true } 
       step('write', { path });
       fs.writeSync(fd, bytes, 0, bytes.length, offset);
     },
-    watch: (signal, _event, open) =>
+    watch: (signal, event, open) =>
       new Promise((resolve) => {
-        signal.addEventListener('abort', resolve, { once: true });
+        const ping = setInterval(() => event({ ping: 1 }), 15_000);
+        signal.addEventListener('abort', () => resolve(clearInterval(ping)), { once: true });
         open?.();
       }),
   };
