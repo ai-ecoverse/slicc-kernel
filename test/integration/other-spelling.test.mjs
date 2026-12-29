@@ -121,11 +121,9 @@ for (const { name, options, js, skip } of HOSTS) {
     assert.deepEqual(disk.tree(), { Topic: { g: 'x\n' } });
     const inside = 'stat Topic > /dev/null; cd topic; (cd ..; mv topic Other); /bin/pwd; cat g';
     assert.deepEqual(await sh(inside), [`${MOUNT}/Other`, 'x']);
-    assert.deepEqual(await sh('rm -r Other; echo z > A.md; cat a.md; mv A.md a.md; ls; cat A.md'), [
-      'z',
-      'a.md',
-      'z',
-    ]);
+    const twice =
+      'rm -r Other; echo z > A.md; cat a.md; mv A.md other; mv other a.md; ls; cat A.md';
+    assert.deepEqual(await sh(twice), ['z', 'a.md', 'z']);
   });
 }
 
