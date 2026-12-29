@@ -6002,11 +6002,12 @@ export class OpfsFs implements KernelFs {
   private readonly watching = new Set<() => void>();
 
   async reporting<T>(step: () => void, op: () => Promise<T>): Promise<T> {
-    this.watching.add(step);
+    const watch = () => step();
+    this.watching.add(watch);
     try {
       return await op();
     } finally {
-      this.watching.delete(step);
+      this.watching.delete(watch);
     }
   }
 

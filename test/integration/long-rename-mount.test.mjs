@@ -97,6 +97,27 @@ test('a rename of a big folder that takes longer than a driver has to answer fin
   assert.equal((await fs.readdir('/kb/moved')).length, 12);
 });
 
+test('a save that ends while a long rename runs leaves the rename its time (#3042)', {
+  timeout: 60_000,
+}, async (t) => {
+  const { disk, fs, slow, state, commit } = await mounted(t);
+  for (let i = 0; i < 12; i++) await fs.writeFile(`/kb/big/${i}`, `file ${i}`);
+  slow.start();
+  const began = performance.now();
+  const renaming = outcome(fs.rename('/kb/big', '/kb/moved'));
+  for (const text of ['first', 'again']) {
+    await sleep(SLOW);
+    await fs.pwrite('/kb/other.txt', 0, new TextEncoder().encode(text));
+    await commit();
+    assert.equal(disk.tree()['other.txt'], text);
+  }
+  assert.ok(disk.tree().big, 'the rename still runs');
+  assert.equal(await renaming, 'ok');
+  assert.ok(performance.now() - began > LIMIT);
+  assert.equal(state(), 'ok');
+  assert.equal(Object.keys(disk.tree().moved).length, 12);
+});
+
 test('one big file in a renamed folder counts as progress while its parts are written, and arrives whole (#3042)', {
   timeout: 60_000,
 }, async (t) => {
