@@ -2157,15 +2157,17 @@ export class WasiHost {
     let filetype: number = FILETYPE.CHARACTER_DEVICE;
     let seeks = true;
     let flags = 0;
+    let access = e.type === 'device' ? e.access : undefined;
     if (e.type === 'kernel') {
       const kind = this.fds.kind(fd, e);
       if (kind === 'device') this.interrupted?.();
       ({ filetype, seeks } = kernelFiletype(this.fds.datagram(fd, e) ? 'dgram' : kind));
     }
     if (e.type === 'kernel' || e.type === 'device') {
-      const status = this.fds.statusFlags(fd);
-      if (status & O_NONBLOCK) flags |= FDFLAGS.NONBLOCK;
-      if (status & O_APPEND) flags |= FDFLAGS.APPEND;
+      const status = this.fds.status(fd);
+      if (status.flags & O_NONBLOCK) flags |= FDFLAGS.NONBLOCK;
+      if (status.flags & O_APPEND) flags |= FDFLAGS.APPEND;
+      if (e.type === 'kernel' && status.access !== 'path') access = status.access;
     } else if (e.type === 'file') {
       filetype = FILETYPE.REGULAR_FILE;
       if (e.file.nonblock) flags |= FDFLAGS.NONBLOCK;
@@ -2176,12 +2178,6 @@ export class WasiHost {
     v.setUint16(out + 2, flags, true);
 
     let rights = seeks ? RIGHTS.ALL : RIGHTS.ALL & ~(RIGHTS.FD_SEEK | RIGHTS.FD_TELL);
-    const access =
-      e.type === 'device'
-        ? e.access
-        : e.type === 'kernel'
-          ? this.o.kernel.sys.access?.(fd)
-          : undefined;
     if (access === 'read') rights &= ~RIGHTS.FD_WRITE;
     else if (access === 'write') rights &= ~RIGHTS.FD_READ;
     v.setBigUint64(out + 8, rights, true);

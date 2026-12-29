@@ -381,8 +381,9 @@ export class WasiFds {
     return out;
   }
 
-  statusFlags(fd: number): number {
-    return (this.kernel.call({ op: 'fd-info', fd }) as FdInfo).flags ?? 0;
+  status(fd: number): { flags: number; access: 'read' | 'write' | 'path' | undefined } {
+    const info = this.kernel.call({ op: 'fd-info', fd }) as FdInfo;
+    return { flags: info.flags ?? 0, access: info.pathOnly ? 'path' : info.access };
   }
 
   private publishFlags(fd: number, e: { nonblock: boolean; append: boolean }): void {
