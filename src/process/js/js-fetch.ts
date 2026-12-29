@@ -1,14 +1,13 @@
 import type { HttpHead } from '../../kernel/net/http-syscalls.ts';
 import { isKernelLoopbackHost } from '../../kernel/net/loopback-names.ts';
-import type { HeaderList } from '../../kernel/net/transport.ts';
+import {
+  type HeaderList,
+  type RealmTransportTraits,
+  stopsAtRedirects,
+} from '../../kernel/net/transport.ts';
 import { JsCallError, type JsKernel } from './js-kernel.ts';
 
-interface FetchTraits {
-  manualRedirects: boolean;
-  encodedBodies: boolean;
-  maxRequestBody: number;
-  streamingBodies?: boolean;
-}
+type FetchTraits = RealmTransportTraits;
 
 interface Hop {
   url: string;
@@ -16,6 +15,7 @@ interface Hop {
   headers: [string, string][];
   body: Uint8Array | undefined;
   stream?: ReadableStream<Uint8Array>;
+  redirect?: 'error';
 }
 
 const CHUNK = 64 * 1024;
@@ -260,6 +260,33 @@ function withMeta(response: Response, url: string, redirected: boolean): Respons
   return response;
 }
 
+function movedTo(head: HttpHead): string | undefined {
+  if (!REDIRECTS.has(head.status)) return undefined;
+  return head.headers.find(([name]) => name.toLowerCase() === 'location')?.[1];
+}
+
+function refusesRedirect(traits: FetchTraits, redirect: RequestRedirect): boolean {
+  if (redirect === 'manual') return !traits.manualRedirects;
+  return redirect === 'error' && !stopsAtRedirects(traits);
+}
+
+function firstHop(
+  request: Request,
+  init: RequestInit | undefined,
+  url: string,
+  body: Uint8Array | undefined,
+  streamed: boolean
+): Hop {
+  return {
+    url,
+    method: request.method,
+    headers: inOrder(request.headers, init?.headers),
+    body,
+    ...(request.redirect === 'error' ? { redirect: 'error' } : {}),
+    ...(streamed && request.body ? { stream: request.body } : {}),
+  };
+}
+
 function bytesOf(chunk: unknown): Uint8Array {
   if (typeof chunk === 'string') return new TextEncoder().encode(chunk);
   if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
@@ -387,6 +414,7 @@ export function fetchOp(kernel: JsKernel) {
       url: hop.url,
       method: hop.method,
       headers: hop.headers,
+      ...(hop.redirect ? { redirect: hop.redirect } : {}),
       ...(hop.stream ? { stream: true } : hop.body ? { body: hop.body } : {}),
     })) as number;
     if (hop.stream) void pump(kernel, handle, hop.stream, signal);
@@ -492,6 +520,15 @@ export function fetchOp(kernel: JsKernel) {
     return [next, local(next.url) === local(hop.url) ? known : await traitsAt(next.url)];
   };
 
+  const sendOnce = async (request: Request, hop: Hop, known: FetchTraits): Promise<Response> => {
+    const head = await send(hop, request.signal);
+    if (request.redirect === 'error' && (head.opaqueRedirect || movedTo(head) !== undefined)) {
+      await close(head.handle);
+      throw failed(new Error('unexpected redirect'));
+    }
+    return respond(head, hop.method, head.redirected === true, known.encodedBodies, request);
+  };
+
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const request = new Request(input, init);
     const { signal } = request;
@@ -500,7 +537,7 @@ export function fetchOp(kernel: JsKernel) {
     if (protocol === 'data:') return dataResponse(request);
     checkUrl(request.url);
     let known = await traitsAt(request.url);
-    if (!known.manualRedirects && request.redirect !== 'follow') {
+    if (refusesRedirect(known, request.redirect)) {
       throw failed(new JsCallError('ENOTSUP', `redirect: ${request.redirect}`));
     }
     const url = withoutFragment(new URL(request.url));
@@ -509,27 +546,16 @@ export function fetchOp(kernel: JsKernel) {
     if (bytes === OVER) {
       return withMeta(plain(413, `request body over ${known.maxRequestBody} bytes`), url, false);
     }
-    let hop: Hop = {
-      url,
-      method: request.method,
-      headers: inOrder(request.headers, init?.headers),
-      body: bytes,
-      ...(streamed && request.body ? { stream: request.body } : {}),
-    };
+    let hop = firstHop(request, init, url, bytes, streamed);
+    if (request.redirect !== 'follow') return sendOnce(request, hop, known);
     for (let hops = 0; ; hops++) {
       const head = await send(hop, signal);
-      const location = head.headers.find(([name]) => name.toLowerCase() === 'location')?.[1];
-      const follow =
-        known.manualRedirects &&
-        REDIRECTS.has(head.status) &&
-        location !== undefined &&
-        request.redirect !== 'manual';
-      if (!follow) {
+      const location = known.manualRedirects ? movedTo(head) : undefined;
+      if (location === undefined) {
         const redirected = hops > 0 || head.redirected === true;
         return respond(head, hop.method, redirected, known.encodedBodies, request);
       }
       await close(head.handle);
-      if (request.redirect === 'error') throw failed(new Error('unexpected redirect'));
       if (hops >= MAX_REDIRECTS) throw failed(new JsCallError('ELOOP', hop.url));
       [hop, known] = await redirect(hop, head.status, location, known);
     }

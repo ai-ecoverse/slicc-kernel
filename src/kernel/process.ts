@@ -46,6 +46,7 @@ import type { Replacements } from '../fs/unlinked.ts';
 import { joinName } from '../fs/walk.ts';
 import type { AtRoot, MountedFileExtent } from '../mount/mount-fs.ts';
 import type { MountCall } from '../mount/syscall.ts';
+import { UnsavedError, whileAlive } from '../mount/unsaved.ts';
 import { inBinfmtMisc, inProc, ProcTree, procAlias } from '../process/wasi/wasi-procfs.ts';
 import { MAIN_TID } from '../process/wasi/wasi-threads.ts';
 import type { LinkRecord } from '../process/wasi/wasix-linker.ts';
@@ -228,7 +229,7 @@ export type WasmSyscall = { rootVersion?: number } & (
       peek?: boolean;
     }
   | { op: 'fd-write'; fd: number; fileId?: number; body: Uint8Array; nonblock?: boolean }
-  | { op: 'fd-close'; fd: number; fileId?: number; directoryLease?: true }
+  | { op: 'fd-close'; fd: number; fileId?: number; directoryLease?: true; quiet?: true }
   | { op: 'fd-pipe' }
   | { op: 'fd-poll'; fd: number }
   | {
@@ -876,6 +877,8 @@ export interface WasmProcessOptions {
 
   durable?: () => void | Promise<void>;
 
+  synced?: ((path: string) => Promise<void> | undefined) | undefined;
+
   spawner?: ChildSpawner;
 
   forker?: ChildForker;
@@ -1283,6 +1286,7 @@ export class WasmProcess {
     this.passPending(req.pid, req.pending ?? 0, req.tid);
     this.options.jobs?.exec(this.pid, req.pid);
     this.options.directoryTickets?.close();
+    this.execed?.();
     await this.fds.closeAll();
     try {
       const waited = await this.children.wait(req.pid, false);
@@ -1471,7 +1475,10 @@ export class WasmProcess {
 
   private readonly threadScopes = new WeakSet<AbortSignal>();
 
+  execed: (() => void) | undefined;
+
   private halt = new AbortController();
+  private readonly ended = new AbortController();
 
   private readonly sizesRead = new WeakMap<KernelTty, string>();
 
@@ -1549,6 +1556,7 @@ export class WasmProcess {
   die(): void {
     if (this.dying) return;
     this.dying = true;
+    this.ended.abort();
     for (const child of this.setupChildren ?? []) child.die();
     this.halt.abort();
     this.interrupt.abort();
@@ -1937,6 +1945,27 @@ export class WasmProcess {
     }
   }
 
+  untilDead<T>(saving: Promise<T>): Promise<T | undefined> {
+    return whileAlive(this.ended.signal, saving);
+  }
+
+  private async replaced(quiet: boolean, closing: Promise<unknown>): Promise<void> {
+    await closing.catch(async (err: unknown) => {
+      if (!quiet) throw err;
+      await this.unsaved(err);
+    });
+  }
+
+  endsOn(sig: number): boolean {
+    if (sig === SIG.KILL) return true;
+    return defaultAction(sig) === 'terminate' && !this.ignores(sigbit(sig));
+  }
+
+  async unsaved(err: unknown): Promise<void> {
+    if (!(err instanceof UnsavedError)) return;
+    await this.complainLine(`${this.options.clipboardName ?? 'kernel'}: ${err.text}`);
+  }
+
   private async deviceComplaint(path: string, err: unknown): Promise<void> {
     const name = this.options.clipboardName;
     if (name === undefined || !(err instanceof KernelError) || err.detail === undefined) return;
@@ -1985,11 +2014,13 @@ export class WasmProcess {
     const channel = closing.clipboard;
     if (channel) channel.stamp = await this.clipboardStamp();
     if (closing.embedder) closing.embedder.caller = await this.embedderCaller();
-    await Promise.resolve(this.fds.close(fd, fileId)).catch(async (err: unknown) => {
-      if (channel) await this.clipboardComplaint(err);
-      if (closing.embedder) await this.deviceComplaint(EMBEDDER_PATH, err);
-      throw err;
-    });
+    await this.untilDead(Promise.resolve(this.fds.close(fd, fileId))).catch(
+      async (err: unknown) => {
+        if (channel) await this.clipboardComplaint(err);
+        if (closing.embedder) await this.deviceComplaint(EMBEDDER_PATH, err);
+        throw err;
+      }
+    );
   }
 
   private async openDev(path: string, flags: number, cancelled: AbortSignal): Promise<number> {
@@ -2721,7 +2752,20 @@ export class WasmProcess {
 
   private creatorOf(mode: number | undefined): NewOwner {
     const wanted = mode === undefined ? {} : { mode: mode & 0o7777 & ~this.umask };
-    return { uid: 0, gid: 0, ...wanted, ...this.newOwner(mode), plainCreate: true };
+    return {
+      uid: 0,
+      gid: 0,
+      ...wanted,
+      ...this.newOwner(mode),
+      plainCreate: true,
+      ...(this.straight && { nofollow: true as const }),
+    };
+  }
+
+  private get straight(): boolean {
+    const g = this.guarded();
+    if (this.options.confined !== undefined) return true;
+    return g?.dac.enforcing === true && g.cred.euid !== 0;
   }
 
   private async openProc(
@@ -2784,6 +2828,7 @@ export class WasmProcess {
         ...(id !== undefined && !req.orphan ? { id } : {}),
         ...(!req.orphan && this.mountedIdentity(req.handle)),
         ...(!req.orphan && (bound === undefined ? this.boundOf(req.handle) : { bound })),
+        ...(this.straight && { nofollow: true as const }),
         ...this.staleOf(req.handle),
       },
       this.nodes
@@ -2946,7 +2991,7 @@ export class WasmProcess {
           ),
         };
       case 'fd-close':
-        await this.closeFd(req.fd, req.fileId);
+        await this.replaced(req.quiet === true, this.closeFd(req.fd, req.fileId));
         return { ok: true, kind: 'void' };
       case 'fd-pipe':
         return { ok: true, kind: 'json', json: await this.pipeFds() };
@@ -3033,7 +3078,7 @@ export class WasmProcess {
       case 'fd-renumber':
         if (req.from !== req.to) {
           this.fds.beneath(req.to, 'EBADF');
-          await this.fds.dup2Clipboard(req.from, req.to);
+          await this.unsaved(await this.untilDead(this.fds.dup2Clipboard(req.from, req.to)));
           if (!req.keep) await Promise.resolve(this.fds.close(req.from));
         }
         return { ok: true, kind: 'void' };
@@ -3075,7 +3120,7 @@ export class WasmProcess {
       }
       case 'fd-flush': {
         const file = this.fds.get(req.fd).file;
-        if (file.flush) await file.flush();
+        await this.untilDead(Promise.resolve((file.sync ?? file.flush)?.call(file)));
         await this.options.durable?.();
         return { ok: true, kind: 'void' };
       }
@@ -3133,7 +3178,9 @@ export class WasmProcess {
     const nodes = this.nodes;
     if (req.op === 'fd-path-flush') {
       await nodes.flush(await nodes.targetKey(req.path).catch(() => req.path));
-      if (req.durable) await this.options.durable?.();
+      if (!req.durable) return;
+      await this.untilDead(Promise.resolve(this.options.synced?.(req.path)));
+      await this.options.durable?.();
     } else if (req.op === 'fd-path-unlinking')
       await nodes.unlinking(await nodes.entryKey(req.path));
     else if (!nodes.keepsOnDisk) {

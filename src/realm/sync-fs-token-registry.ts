@@ -36,6 +36,8 @@ export interface SyncFsTokenEntry {
     mounted?: MountedFileExtent,
     ref?: object
   ) => number | undefined;
+  synced?: (path: string) => Promise<unknown> | undefined;
+  saved?: (quiet: boolean) => Promise<void>;
   accessOf?: (handle: number) => number | undefined;
   heldRef?: (handle: number) => object | undefined;
   keptFor?: (handle: number) => KeptFile | undefined;

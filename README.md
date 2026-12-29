@@ -227,6 +227,7 @@ await kernel.run(['curl', '-sS', 'https://registry.npmjs.org/@ai-ecoverse/wasm-b
 
 - **The proxy:** programs start with `http_proxy` and `https_proxy` set to the kernel's proxy on `127.0.0.1:3128`, which ends TLS with a certificate from the kernel's own CA and hands each request to the transport, as JS programs' `fetch` does.
 - **Transports:** `fetchTransport()` is the page's `fetch`, bound by CORS, and `nodeTransport()` is Node's. An embedder with a way around CORS, such as slicc-extension or a linked slicc-cli, passes its own. Without one, every request gets `502`.
+- **Redirects in JS programs' `fetch`:** `redirect: 'error'` stops at the first host, so a key in a header doesn't reach the next one. `redirect: 'manual'` works where the transport shows the redirect, as `nodeTransport()` does. With the page's own `fetch` it fails with `ENOTSUP` and nothing is sent, because a page only gets an opaque answer to it, without the status or `Location`.
 - **The host machine** is `host.slicc.internal`, as `host.docker.internal` is in Docker. `localhost` stays the kernel's own loopback.
 - **DNS:** the kernel answers names itself on `127.0.0.53`, from `/etc/hosts`, its own names and the uplink. Other names go to the uplink's nameserver or a DNS-over-HTTPS forwarder (`network.doh`) when there is one; otherwise they fail and nothing leaves the kernel. Programs share lookups and cached answers, so one `uplink.resolve` can stand for several processes or none, and it isn't told who asked.
 - **Uplink:** `network.uplink` gives the kernel a page-owned way into another network, such as a tailnet. It supplies names, routes and raw TCP (and optionally UDP), so programs can speak any protocol to hosts it routes.
@@ -312,9 +313,13 @@ project        /mnt/project  hostfs  ro           0 0
 
 Renaming a mount point, or a directory that contains one, fails with `EBUSY`: unmount, rename, then mount again.
 
+A program that closes a file in a picked folder, or calls `fsync`, waits until the file is saved and gets the error if that fails, such as `ENOSPC`; `echo new > file` in a shell only shows it on stderr. The file on the computer can be empty until then, and a save that fails loses what was there (#3110). If a program ends with the file open, only the console says that a save failed. Ctrl-C ends the waiting, and the save goes on. Package drivers that declare `sessions` work the same way.
+
 A driver has 30 seconds to answer a call. After that the kernel gives up on it, and the whole mount fails until it is mounted again. Two things in a picked folder can take longer and don't fail the mount: renaming a folder, as long as the copy the browser needs for it moves on, and saving a change to a big file, which gets another second for every 4 MB. The `rename`, `write`, `release` and `setattr` of a package driver get a function as their last argument, and can call it while they are still at work.
 
 A driver whose code changes its own mount through the kernel while it answers a call waits for that call. After 15 seconds the change fails with `EBUSY`, so the call can end and the mount stays up.
+
+With `users: 'enforce'`, or for a connection with `folders`, the kernel looks up every link in a path itself before it acts. A `hostfs` host or a package driver that declares `nofollow` is then asked to act on exactly that path: a host gets `nofollow: true` with the call, a driver has a second set of handlers for it, as `nofollow`, for all calls that take a path. If a name on the way is a link by then, it answers `ELOOP` and changes nothing, and the kernel looks again. slicc-cli does this from v1.100.0 on, except on Windows. A driver that never follows links declares `nofollow: 'always'`. Any other mount has `followsLinks: true` in `kernel.mounts()`: a folder that becomes a link at that moment is followed there. A picked folder has it only below Chrome 161, or if the browser can't be told. From 161 on Chrome checks every name before it acts, so a link that is made on the computer in that instant can still be followed.
 
 `fallocate` on a mounted folder fails with `ENOTSUP`, unless the file is already long enough. Only `tmpfs`, and package drivers that declare the `growth` capability, can grow a file safely while others write to it.
 

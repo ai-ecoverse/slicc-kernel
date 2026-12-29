@@ -36,6 +36,7 @@ import {
   type DirectoryRoute,
   HOLD_CREATED,
   HOLD_CURRENT,
+  HOLD_QUIET,
   HOLD_READ,
   HOLD_RELOOKUP,
   HOLD_WRITE,
@@ -199,9 +200,11 @@ export interface LiveStreamOps {
   ): number;
   llseek(stream: LiveFsStream, offset: number, whence: number): number;
   fsync(stream: LiveFsStream): void;
+  sliccFlush(stream: LiveFsStream): void;
 }
 
 export interface LiveFsApi {
+  sliccQuietClose?: boolean;
   createNode(parent: LiveFsNode | null, name: string, mode: number, dev?: number): LiveFsNode;
   getPath?(node: LiveFsNode): string;
   isDir(mode: number): boolean;
@@ -1449,10 +1452,11 @@ function releaseHold(h: LiveHelpers, stream: LiveFsStream): void {
   if (!hold || --hold.refs !== 0) return;
   const { node } = stream;
   const s = node.live;
-  h.bridgeOf(node).hold?.('/', false, true, hold.handle);
   s.handles?.delete(hold.handle);
   s.handle = s.handles?.keys().next().value;
   if (s.handle === undefined) h.handled.delete(node);
+  const quiet = h.Fs.sliccQuietClose ? HOLD_QUIET : 0;
+  h.call(() => h.bridgeOf(node).hold?.('/', false, true, hold.handle, quiet));
 }
 
 function dropOpen(s: LiveNodeState): boolean {
@@ -1627,10 +1631,16 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
       if (pos < 0) throw new Fs.ErrnoError(wasiErrno('EINVAL'));
       return pos;
     },
-    fsync(stream) {
+    sliccFlush(stream) {
       if (stream.flags & O_PATH) throw new Fs.ErrnoError(wasiErrno('EBADF'));
       h.follow(stream.node);
       flushNode(stream.node);
+    },
+    fsync(stream) {
+      this.sliccFlush(stream);
+      const handle = stream.sliccHold?.handle;
+      if (handle !== undefined && !stream.node.live.orphan)
+        h.call(() => bridgeOf(stream.node).sync?.('/', handle));
     },
   };
 }

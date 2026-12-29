@@ -31,6 +31,7 @@ import {
   type PwriteOptions,
   publishForOpen,
   redirectOf,
+  refusesLinks,
   type TruncateOptions,
 } from '../fs/types.ts';
 import type { KeptFile, UnlinkHolder } from '../fs/unlinked.ts';
@@ -41,12 +42,14 @@ import { DriverConnection, type DriverPortLike, errnoError } from './connection.
 import type { LeftRename } from './picked-rename.ts';
 import type {
   DriverAttr,
+  DriverCall,
   DriverCapabilities,
   DriverEntry,
   DriverLinkSource,
   DriverOwner,
   DriverStatfs,
 } from './protocol.ts';
+import { lost, UnsavedError } from './unsaved.ts';
 
 export interface MountSpec {
   type: string;
@@ -63,6 +66,7 @@ export interface MountEntry {
   state: 'ok' | 'failed' | 'nomedium' | 'pending';
   error?: string;
   leftRenames?: LeftRename[];
+  followsLinks?: true;
 }
 
 export interface OpenedDriver {
@@ -228,20 +232,24 @@ export class HeldSet extends Set<HeldPaths> {
   private readonly idle: (path: string) => void;
   private readonly moved: ((from: string, to: string) => void) | undefined;
   private readonly writer: HeldWriter | undefined;
+  private readonly save: ((path: string) => Promise<void> | undefined) | undefined;
 
   constructor(
     idle: (path: string) => void,
     moved?: (from: string, to: string) => void,
-    writer?: HeldWriter
+    writer?: HeldWriter,
+    save?: (path: string) => Promise<void> | undefined
   ) {
     super();
     this.idle = idle;
     this.moved = moved;
     this.writer = writer;
+    this.save = save;
   }
 
   override add(holds: HeldPaths): this {
     holds.onIdle = this.idle;
+    holds.onSave = (path) => this.save?.(path);
     holds.onMoved = this.moved;
     const { writer } = this;
     if (writer) holds.onWriter = (id, path, on) => writer(holds, id, path, on);
@@ -277,10 +285,24 @@ export class HeldSet extends Set<HeldPaths> {
   }
 
   override delete(holds: HeldPaths): boolean {
-    const removed = super.delete(holds);
+    const there = this.has(holds);
+    for (const saving of this.ended(holds)) void saving?.catch(lost);
+    return there;
+  }
+
+  execed(holds: HeldPaths): void {
+    const written = [...holds.keys()];
+    holds.clear();
+    for (const path of written) this.idle(path);
+    for (const path of holds.writtenPaths()) void this.save?.(path)?.catch(lost);
+  }
+
+  ended(holds: HeldPaths): Array<Promise<void> | undefined> {
+    super.delete(holds);
     for (const path of new Set([...holds.keys(), ...holds.opens.keys()])) this.idle(path);
+    const saving = holds.writtenPaths().map((path) => this.save?.(path));
     holds.releaseAll();
-    return removed;
+    return saving;
   }
 }
 
@@ -302,6 +324,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   private readonly handles = new Map<number, string>();
   private readonly keptHandles = new Map<number, KeptFile>();
   private readonly uses = new Map<KeptFile, number>();
+  private saving: Promise<void> | undefined;
   private lastHandle = 0;
   private owning: string | undefined;
   private readonly bound = new Map<
@@ -316,6 +339,21 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   private doubts = 0;
 
   onIdle?: (path: string) => void;
+
+  onSave?: (path: string) => Promise<void> | undefined;
+
+  takeSaving(): Promise<void> | undefined {
+    const { saving } = this;
+    this.saving = undefined;
+    return saving;
+  }
+
+  writtenPaths(): string[] {
+    const paths = new Set<string>();
+    for (const [id, mode] of this.modes)
+      if (mode & HOLD_WRITE && !this.keptHandles.has(id)) paths.add(this.handles.get(id) as string);
+    return [...paths];
+  }
 
   onWriter?: (id: number, path: string, on: boolean) => void;
 
@@ -525,6 +563,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     const known = handle === undefined ? undefined : this.handles.get(handle);
     const key = known ?? real ?? this.keyOf(path);
     if (key !== path) this.aliases.set(path, key);
+    const wrote = !on && this.writtenPaths().includes(key);
     if (handle !== undefined) {
       const kept = this.keptHandles.get(handle);
       this.handles.delete(handle);
@@ -550,6 +589,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
       for (const [alias, target] of this.aliases) if (target === key) this.aliases.delete(alias);
       this.onIdle?.(key);
     }
+    if (wrote && !this.writtenPaths().includes(key)) this.saving = this.onSave?.(key);
     if (!on) return undefined;
     this.handles.set(++this.lastHandle, key);
     return this.lastHandle;
@@ -768,6 +808,7 @@ interface WriteSession {
   fh: Promise<number>;
   extents: Array<[number, number]>;
   truncated: boolean;
+  writes: Set<Promise<unknown>>;
 }
 
 export type AtRoot = <T>(version: number, run: (release: () => void) => Promise<T>) => Promise<T>;
@@ -778,6 +819,7 @@ export class MountTable {
   private readonly mounts = new Map<string, Mount>();
   private readonly sessions = new Map<string, WriteSession>();
   private readonly committing = new Map<string, { mount: Mount; done: Promise<void> }>();
+  private readonly unsaved = new Map<string, unknown>();
   private devices = 0;
   private rootGeneration = 0;
   private rootUsers = 0;
@@ -850,13 +892,24 @@ export class MountTable {
 
   list(): MountEntry[] {
     const mounted = [...this.mounts.values()].map(
-      ({ type, source, target, options, state, error, present, renamesLeft }): MountEntry => ({
+      ({
+        type,
+        source,
+        target,
+        options,
+        state,
+        error,
+        present,
+        renamesLeft,
+        caps,
+      }): MountEntry => ({
         type,
         source,
         target,
         options: { ...options },
         state: state === 'ok' && present?.() === false ? 'nomedium' : state,
         ...(error ? { error } : {}),
+        ...(caps.nofollow ? {} : { followsLinks: true as const }),
         ...leftIn(target, renamesLeft?.()),
       })
     );
@@ -1032,7 +1085,7 @@ export class MountTable {
     this.reshaped(at);
     const waits = [...this.sessions]
       .filter(([, s]) => s.mount === mount)
-      .map(([real]) => this.commit(real));
+      .map(([real]) => this.saved(real).catch(lost));
     for (const c of this.committing.values()) if (c.mount === mount) waits.push(c.done);
     const close = () => {
       mount.conn.close();
@@ -1042,21 +1095,40 @@ export class MountTable {
     else void Promise.allSettled(waits).then(close);
   }
 
-  session(mount: Mount, real: string, rel: string): WriteSession {
+  async ask(
+    mount: Mount,
+    call: DriverCall,
+    straight: boolean,
+    transfer: Transferable[] = []
+  ): Promise<unknown> {
+    if (!straight || mount.caps.nofollow !== true) return mount.conn.call(call, transfer);
+    try {
+      return await mount.conn.straight(call, transfer);
+    } catch (err) {
+      if ((err as { code?: unknown }).code === 'ELOOP') this.forget(mount, mount.target);
+      throw err;
+    }
+  }
+
+  session(mount: Mount, real: string, rel: string, straight: boolean): WriteSession {
     let session = this.sessions.get(real);
     if (!session) {
       const open = () =>
-        mount.conn.call({
-          op: 'open',
-          path: rel,
-          write: true,
-          create: true,
-          truncate: false,
-          exclusive: false,
-        }) as Promise<number>;
+        this.ask(
+          mount,
+          {
+            op: 'open',
+            path: rel,
+            write: true,
+            create: true,
+            truncate: false,
+            exclusive: false,
+          },
+          straight
+        ) as Promise<number>;
       const before = this.committing.get(real)?.done ?? Promise.resolve();
       const fh = before.then(open, open);
-      session = { mount, fh, extents: [], truncated: false };
+      session = { mount, fh, extents: [], truncated: false, writes: new Set() };
       this.sessions.set(real, session);
       fh.catch(() => this.sessions.delete(real));
     }
@@ -1074,7 +1146,12 @@ export class MountTable {
     session.mount.epoch++;
     const done = (async () => {
       try {
-        await session.mount.conn.call({ op: 'release', fh: await session.fh });
+        const fh = await session.fh;
+        await Promise.allSettled(session.writes);
+        await session.mount.conn.call({ op: 'release', fh });
+      } catch (err) {
+        this.unsaved.set(real, err);
+        throw err;
       } finally {
         this.forget(session.mount, real);
       }
@@ -1086,6 +1163,24 @@ export class MountTable {
     };
     done.then(settle, settle);
     return done;
+  }
+
+  async saved(real: string): Promise<void> {
+    await this.commit(real).catch(() => undefined);
+    if (!this.unsaved.has(real)) return;
+    const err = this.unsaved.get(real);
+    this.unsaved.delete(real);
+    throw new UnsavedError(real, err);
+  }
+
+  async during<T>(session: WriteSession, op: (fh: number) => Promise<T>): Promise<T> {
+    const run = session.fh.then(op);
+    session.writes.add(run);
+    try {
+      return await run;
+    } finally {
+      session.writes.delete(run);
+    }
   }
 
   async commitUnder(prefix: string): Promise<void> {
@@ -1157,7 +1252,13 @@ export class MountTable {
     if (others.length > 0) this.deps.changed?.(...others);
   }
 
-  async getattr(mount: Mount, path: string, rel: string, settled = false): Promise<DriverAttr> {
+  async getattr(
+    mount: Mount,
+    path: string,
+    rel: string,
+    straight: boolean,
+    settled = false
+  ): Promise<DriverAttr> {
     for (let round = 1; ; round++) {
       if (mount.conn.failure) throw mount.conn.failure;
       if (settled) await this.committing.get(path)?.done.catch(() => undefined);
@@ -1166,7 +1267,7 @@ export class MountTable {
       const seen = mount.epoch;
       mount.asked?.set(path, true);
       const session = this.sessions.get(path);
-      const attr = (await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr;
+      const attr = (await this.ask(mount, { op: 'getattr', path: rel }, straight)) as DriverAttr;
       if (mount.epoch !== seen) {
         const moved = this.sessions.get(path) !== session || this.committing.has(path);
         if (settled && moved && round < SETTLE_ROUNDS) continue;
@@ -1183,7 +1284,7 @@ export class MountTable {
     if (!found) return undefined;
     const { mount, rel } = found;
     const dev = mount.dev;
-    return this.getattr(mount, path, rel, true).then(
+    return this.getattr(mount, path, rel, false, true).then(
       (attr) =>
         !attr.pathIno && attr.ino === ino && this.locate(path)?.mount === mount && mount.dev === dev
           ? { dev, size: attr.size }
@@ -1196,7 +1297,8 @@ export class MountTable {
     mount: Mount,
     path: string,
     rel: string,
-    expected: number | string | undefined | null
+    expected: number | string | undefined | null,
+    straight: boolean
   ) {
     if (mount.conn.failure) throw mount.conn.failure;
     const hit = mount.attrs.get(path),
@@ -1212,7 +1314,7 @@ export class MountTable {
       return hit.value;
     const epoch = mount.epoch;
     mount.asked?.set(path, true);
-    const value = (await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr;
+    const value = (await this.ask(mount, { op: 'getattr', path: rel }, straight)) as DriverAttr;
     const id = value.directoryKey ?? value.ino,
       ttl = mount.caps.attrTtl ?? 1000;
     if (epoch === mount.epoch && value.kind === 'directory' && id !== undefined && ttl > 0) {
@@ -1225,12 +1327,21 @@ export class MountTable {
     return value;
   }
 
-  async readdir(mount: Mount, path: string, rel: string): Promise<DriverEntry[]> {
+  async readdir(
+    mount: Mount,
+    path: string,
+    rel: string,
+    straight: boolean
+  ): Promise<DriverEntry[]> {
     if (mount.conn.failure) throw mount.conn.failure;
     const cached = mount.lists.get(path);
     if (cached && cached.expires > Date.now()) return cached.value;
     mount.asked?.set(path, true);
-    const entries = (await mount.conn.call({ op: 'readdir', path: rel })) as DriverEntry[];
+    const entries = (await this.ask(
+      mount,
+      { op: 'readdir', path: rel },
+      straight
+    )) as DriverEntry[];
     if (mount.asked) for (const { name } of entries) mount.asked.set(joinName(path, name), true);
     const ttl = mount.caps.entryTtl ?? mount.caps.attrTtl ?? 1000;
     if (ttl > 0) mount.lists.set(path, { value: entries, expires: Date.now() + ttl });
@@ -1358,7 +1469,7 @@ class MountFs implements KernelFs {
     for (let attempt = 1; ; attempt++) {
       const found = this.at(path);
       if (found?.mount !== mount || mount.dev !== dev) throw errnoError('ENOENT', path);
-      const attr = (await mount.conn.call({ op: 'getattr', path: found.rel })) as DriverAttr;
+      const attr = (await this.ask(mount, { op: 'getattr', path: found.rel })) as DriverAttr;
       const same = sameDirectory(opened, attr);
       if (attr.kind !== 'directory' || same === false) throw errnoError('ENOENT', path);
       const wanted = mode(statOf(attr, path, mount), path);
@@ -1395,9 +1506,18 @@ class MountFs implements KernelFs {
       const run = proto[name] as Relinkable;
       proto[name] = async function (this: MountFs, ...args: unknown[]) {
         for (const i of at) if (!namesItself(args[i] as string)) throw nameError(args[i] as string);
-        return run.apply(this, args);
+        return run.apply(this.viewFor(args, at), args);
       };
     }
+  }
+
+  private refusing: MountFs | undefined;
+
+  private viewFor(args: readonly unknown[], at: readonly number[]): MountFs {
+    if (this.rejectLinks || !refusesLinks(args)) return this;
+    if (!at.some((i) => this.at(args[i] as string))) return this;
+    this.refusing ??= new MountFs(this.table, this.base, true);
+    return this.refusing;
   }
 
   private async relinked(
@@ -1418,6 +1538,10 @@ class MountFs implements KernelFs {
       changed = true;
     }
     return changed ? moved : undefined;
+  }
+
+  private ask(mount: Mount, call: DriverCall): Promise<unknown> {
+    return this.table.ask(mount, call, this.rejectLinks);
   }
 
   private at(path: string): Located | undefined {
@@ -1477,7 +1601,7 @@ class MountFs implements KernelFs {
     const real = normalizePath(path);
     let attr: DriverAttr;
     try {
-      attr = await this.table.getattr(found.mount, real, found.rel);
+      attr = await this.table.getattr(found.mount, real, found.rel, this.rejectLinks);
     } catch (err) {
       if (create && (err as { code?: unknown }).code === 'ENOENT') return real;
       throw err;
@@ -1485,7 +1609,7 @@ class MountFs implements KernelFs {
     if (attr.kind !== 'symlink') return real;
     if (this.rejectLinks) throw errnoError('ELOOP', path);
     if (hops >= MAX_LINKS) throw errnoError('ELOOP', path);
-    const target = (await found.mount.conn.call({ op: 'readlink', path: found.rel })) as string;
+    const target = (await this.ask(found.mount, { op: 'readlink', path: found.rel })) as string;
     return this.follow(this.base.resolvePath(parentOf(real), target), hops + 1, create);
   }
 
@@ -1496,7 +1620,7 @@ class MountFs implements KernelFs {
     owner?: DriverOwner,
     create = write
   ): Promise<number> {
-    return (await mount.conn.call({
+    return (await this.ask(mount, {
       op: 'open',
       path: rel,
       write,
@@ -1518,7 +1642,11 @@ class MountFs implements KernelFs {
     let mode = closesOther(mount, owner.mode) ? owner.mode & ~OTHER_BITS : owner.mode;
     if (!mount.owners || !mount.caps.owners) return mode === undefined ? undefined : { mode };
     const dir = parentOf(real);
-    const above = statOf(await this.table.getattr(mount, dir, parentOf(rel)), dir, mount);
+    const above = statOf(
+      await this.table.getattr(mount, dir, parentOf(rel), this.rejectLinks),
+      dir,
+      mount
+    );
     const setgid = (above.mode & S_ISGID) !== 0;
     if (directory && setgid) mode = (mode ?? 0o755) | S_ISGID;
     return {
@@ -1560,7 +1688,7 @@ class MountFs implements KernelFs {
 
   private async readWhole(mount: Mount, real: string, rel: string): Promise<Uint8Array> {
     await this.table.commit(real);
-    const attr = await this.table.getattr(mount, real, rel);
+    const attr = await this.table.getattr(mount, real, rel, this.rejectLinks);
     if (attr.kind === 'directory') throw errnoError('EISDIR', real);
     if (mount.maxFile > 0 && attr.size > mount.maxFile) {
       throw errnoError('EFBIG', `${real} is larger than this mount's maxfile (${mount.maxFile})`);
@@ -1633,7 +1761,7 @@ class MountFs implements KernelFs {
     await this.table.commit(real);
     this.table.forget(mount, real);
     try {
-      await mount.conn.call({ op: 'mkfifo', path: rel, ...made });
+      await this.ask(mount, { op: 'mkfifo', path: rel, ...made });
       await this.closeNew(found, real, owner.mode);
     } finally {
       this.table.forget(mount, real);
@@ -1692,21 +1820,22 @@ class MountFs implements KernelFs {
     }
     if (!found) return (await this.base.readFileBuffer(real)).slice(offset, offset + length);
     const { mount, rel } = found;
-    if ((await this.table.getattr(mount, real, rel).catch(gone(real))).kind === 'directory') {
+    if (
+      (await this.table.getattr(mount, real, rel, this.rejectLinks).catch(gone(real))).kind ===
+      'directory'
+    ) {
       throw errnoError('EISDIR', real);
     }
     await this.table.commitOverlapping(real, offset, length);
-    const fh = (await mount.conn
-      .call({
-        op: 'open',
-        path: rel,
-        write: false,
-        create: false,
-        truncate: false,
-        exclusive: false,
-        ...(version !== undefined ? { ifMatch: version } : {}),
-      })
-      .catch(gone(real))) as number;
+    const fh = (await this.ask(mount, {
+      op: 'open',
+      path: rel,
+      write: false,
+      create: false,
+      truncate: false,
+      exclusive: false,
+      ...(version !== undefined ? { ifMatch: version } : {}),
+    }).catch(gone(real))) as number;
     const chunk = mount.caps.maxIo ?? DEFAULT_IO;
     const chunks: Uint8Array[] = [];
     let total = 0;
@@ -1788,14 +1917,14 @@ class MountFs implements KernelFs {
     this.fits(mount, real, offset + bytes.length);
     this.table.forget(mount, real);
     if (mount.caps.sessions) {
-      const session = this.table.session(mount, real, rel);
+      const session = this.table.session(mount, real, rel, this.rejectLinks);
       const end = offset + bytes.length;
-      await this.writeRuns(mount, await session.fh, offset, bytes, transfer);
+      await this.table.during(session, (fh) => this.writeRuns(mount, fh, offset, bytes, transfer));
       noteExtent(session.extents, offset, end);
       this.table.forget(mount, real);
       return;
     }
-    const fh = (await mount.conn.call({
+    const fh = (await this.ask(mount, {
       op: 'open',
       path: rel,
       write: true,
@@ -1857,8 +1986,9 @@ class MountFs implements KernelFs {
     this.table.forget(mount, real);
     const session = this.table.writing(real);
     if (session) session.truncated = true;
+    const resize = () => this.ask(mount, { op: 'setattr', path: rel, size, ...grow });
     try {
-      await mount.conn.call({ op: 'setattr', path: rel, size, ...grow });
+      await (session ? this.table.during(session, resize) : resize());
     } finally {
       this.table.forget(mount, real);
     }
@@ -1938,7 +2068,7 @@ class MountFs implements KernelFs {
   ): Promise<void> {
     const { mount, rel } = found;
     if (rel === '/') throw errnoError('EEXIST', real);
-    await mount.conn.call({ op: 'getattr', path: rel }).then(
+    await this.ask(mount, { op: 'getattr', path: rel }).then(
       () => {
         throw errnoError('EEXIST', real);
       },
@@ -1957,7 +2087,7 @@ class MountFs implements KernelFs {
     await this.table.commit(real);
     this.table.forget(mount, real);
     try {
-      const fh = await mount.conn.call({
+      const fh = await this.ask(mount, {
         op: 'open',
         path: rel,
         write: true,
@@ -1987,7 +2117,7 @@ class MountFs implements KernelFs {
     await this.table.commit(real);
     this.table.forget(mount, real);
     try {
-      await mount.conn.call({
+      await this.ask(mount, {
         op: 'create-checked',
         path: rel,
         parentId,
@@ -2016,7 +2146,7 @@ class MountFs implements KernelFs {
     const real = normalizePath(path);
     if (this.table.writing(real)?.truncated) await this.table.commit(real);
     return this.statWriting(
-      await this.table.getattr(found.mount, real, found.rel, true),
+      await this.table.getattr(found.mount, real, found.rel, this.rejectLinks, true),
       real,
       found.mount
     );
@@ -2031,7 +2161,7 @@ class MountFs implements KernelFs {
         if (found?.mount !== mount) throw errnoError('ESTALE', real);
         await this.table.commit(real);
         try {
-          await mount.conn.call({ op: 'getattr', path: found.rel, forOpen: true });
+          await this.ask(mount, { op: 'getattr', path: found.rel, forOpen: true });
         } finally {
           this.table.forget(mount, real);
         }
@@ -2063,7 +2193,7 @@ class MountFs implements KernelFs {
     return {
       real,
       mount: found.mount,
-      list: await this.table.readdir(found.mount, real, found.rel),
+      list: await this.table.readdir(found.mount, real, found.rel, this.rejectLinks),
     };
   }
 
@@ -2121,7 +2251,7 @@ class MountFs implements KernelFs {
       if (rel === '/') throw errnoError('EEXIST', real);
       const made = await this.driverOwner(found, real, owner, true);
       this.forgetMkdir(mount, real, options.checkedAs);
-      await mount.conn.call({
+      await this.ask(mount, {
         op: 'mkdir',
         path: rel,
         ...(parentId !== undefined && { parentId }),
@@ -2133,13 +2263,15 @@ class MountFs implements KernelFs {
     for (let n = 1; n <= parts.length; n++) {
       const sub = `/${parts.slice(0, n).join('/')}`;
       const full = normalizePath(`${mount.target}${sub}`);
-      const exists = await this.table.getattr(mount, full, sub).catch(() => undefined);
+      const exists = await this.table
+        .getattr(mount, full, sub, this.rejectLinks)
+        .catch(() => undefined);
       if (exists?.kind === 'directory') continue;
       if (exists) throw errnoError('ENOTDIR', full);
       const own = n === parts.length ? owner : owner && { ...owner, mode: owner.parents };
       const made = await this.driverOwner({ mount, rel: sub }, full, own, true);
       this.table.forget(mount, full);
-      await mount.conn.call({ op: 'mkdir', path: sub, ...made });
+      await this.ask(mount, { op: 'mkdir', path: sub, ...made });
       await this.closeNew({ mount, rel: sub }, full, own?.mode);
     }
   }
@@ -2199,7 +2331,13 @@ class MountFs implements KernelFs {
         : chain(parent);
     for (const at of next) {
       const path = normalizePath(mount.target + '/' + at);
-      const attr = await this.table.mkdirAttr(mount, path, at, at === parent ? id : null);
+      const attr = await this.table.mkdirAttr(
+        mount,
+        path,
+        at,
+        at === parent ? id : null,
+        this.rejectLinks
+      );
       if (
         attr.kind !== 'directory' ||
         (at === parent && id !== undefined && id !== (attr.directoryKey ?? attr.ino))
@@ -2262,7 +2400,7 @@ class MountFs implements KernelFs {
     await this.table.commitUnder(real);
     let attr: DriverAttr;
     try {
-      attr = await this.table.getattr(mount, real, rel);
+      attr = await this.table.getattr(mount, real, rel, this.rejectLinks);
     } catch (err) {
       if (options.force && (err as { code?: unknown }).code === 'ENOENT') return;
       throw err;
@@ -2273,7 +2411,7 @@ class MountFs implements KernelFs {
       await this.rmEach(real, mount, rel, { recursive: true, force: options.force ?? false });
       this.table.forget(mount, real);
     }
-    await mount.conn.call({ op: attr.kind === 'directory' ? 'rmdir' : 'unlink', path: rel });
+    await this.ask(mount, { op: attr.kind === 'directory' ? 'rmdir' : 'unlink', path: rel });
     this.table.forget(mount, real);
   }
 
@@ -2284,7 +2422,7 @@ class MountFs implements KernelFs {
     options: { recursive?: boolean; force?: boolean }
   ): Promise<void> {
     let first: unknown;
-    for (const entry of await this.table.readdir(mount, real, rel)) {
+    for (const entry of await this.table.readdir(mount, real, rel, this.rejectLinks)) {
       await this.removeEntry(joinName(real, entry.name), options).catch((err: unknown) => {
         first ??= err;
       });
@@ -2344,7 +2482,7 @@ class MountFs implements KernelFs {
     this.table.forget(a.mount, normalizePath(from));
     this.table.forget(a.mount, normalizePath(to));
     try {
-      await a.mount.conn.call({ op: 'rename', from: source(a.rel), to: b.rel });
+      await this.ask(a.mount, { op: 'rename', from: source(a.rel), to: b.rel });
     } finally {
       this.table.forget(a.mount, normalizePath(from));
       this.table.forget(a.mount, normalizePath(to));
@@ -2364,10 +2502,16 @@ class MountFs implements KernelFs {
     return found ? found.mount.caps.links === true : mayLink(this.base, path);
   }
 
+  private elsewhere(path: string): Error {
+    const mount = this.at(path)?.mount;
+    if (mount) this.table.forget(mount, mount.target);
+    return errnoError('ELOOP', path);
+  }
+
   private async named(path: string): Promise<string> {
     const at = normalizePath(path);
     const entry = joinName(await realDir(this, parentOf(at)), at.slice(at.lastIndexOf('/') + 1));
-    if (this.rejectLinks && entry !== at) throw errnoError('ELOOP', path);
+    if (this.rejectLinks && entry !== at) throw this.elsewhere(path);
     return entry;
   }
 
@@ -2377,7 +2521,7 @@ class MountFs implements KernelFs {
     rel: string,
     expected: LinkSource
   ): Promise<DriverLinkSource> {
-    const attr = (await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr;
+    const attr = (await this.ask(mount, { op: 'getattr', path: rel })) as DriverAttr;
     const st = statOf(attr, path, mount);
     if (attr.ino === undefined) throw errnoError('EPERM', path);
     if (
@@ -2416,7 +2560,7 @@ class MountFs implements KernelFs {
     await this.table.commitUnder(from);
     try {
       const checked = expected && (await this.checkedSource(a.mount, from, a.rel, expected));
-      await a.mount.conn.call({
+      await this.ask(a.mount, {
         op: 'link',
         from: a.rel,
         to: b.rel,
@@ -2442,7 +2586,7 @@ class MountFs implements KernelFs {
     const link = owner && { uid: owner.uid, gid: owner.gid };
     const made = await this.driverOwner(found, normalizePath(path), link, false);
     this.table.forget(found.mount, normalizePath(path));
-    await found.mount.conn.call({ op: 'symlink', target, path: found.rel, ...made });
+    await this.ask(found.mount, { op: 'symlink', target, path: found.rel, ...made });
   }
 
   async realpath(path: string, follow: boolean): Promise<string> {
@@ -2455,7 +2599,7 @@ class MountFs implements KernelFs {
       if (real !== undefined && !this.at(real)) return real;
     }
     const real = follow ? await realTarget(this, normalizePath(path)) : await this.named(path);
-    if (this.rejectLinks && real !== normalizePath(path)) throw errnoError('ELOOP', path);
+    if (this.rejectLinks && real !== normalizePath(path)) throw this.elsewhere(path);
     await this.lstat(real);
     return real;
   }
@@ -2495,7 +2639,7 @@ class MountFs implements KernelFs {
         ([to], n) => this.readlink(to as string, n)
       );
     }
-    return (await found.mount.conn.call({ op: 'readlink', path: found.rel })) as string;
+    return (await this.ask(found.mount, { op: 'readlink', path: found.rel })) as string;
   }
 
   async chown(path: string, change: OwnerChange, redirects = 0): Promise<void> {
@@ -2533,7 +2677,7 @@ class MountFs implements KernelFs {
 
   private async closeNew({ mount, rel }: Located, real: string, asked?: number): Promise<void> {
     if (!closesOther(mount, asked) || !mount.caps.chmod) return;
-    const attr = (await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr;
+    const attr = (await this.ask(mount, { op: 'getattr', path: rel })) as DriverAttr;
     const { mode = asked | OTHER_BITS } = attr;
     if ((mode & OTHER_BITS) === 0) return;
     await this.setPermissions({ mount, rel }, real, { mode: mode & 0o7770 }, 'create');
@@ -2548,7 +2692,7 @@ class MountFs implements KernelFs {
     const most = by === 'chown' ? OTHER_BITS : (mode >> 3) & OTHER_BITS;
     if (most === 0) return mode & ~OTHER_BITS;
     if (by === 'create') return mode;
-    const attr = known ?? ((await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr);
+    const attr = known ?? ((await this.ask(mount, { op: 'getattr', path: rel })) as DriverAttr);
     return (mode & ~OTHER_BITS) | ((attr.mode ?? 0) & most);
   }
 
@@ -2565,7 +2709,7 @@ class MountFs implements KernelFs {
         const mode = await this.modeUnderNoOther({ mount, rel }, change.mode, by, directory?.attr);
         change = { ...change, mode };
       }
-      await mount.conn.call({
+      await this.ask(mount, {
         op: 'setattr',
         path: rel,
         ...change,
@@ -2623,7 +2767,7 @@ class MountFs implements KernelFs {
     this.writable(found.mount, real);
     this.table.forget(found.mount, real);
     const times = { mtime: mtime.getTime(), atime: atime.getTime() };
-    await found.mount.conn.call({ op: 'setattr', path: found.rel, ...times });
+    await this.ask(found.mount, { op: 'setattr', path: found.rel, ...times });
   }
 
   noLinks(): KernelFs {

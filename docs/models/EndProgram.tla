@@ -19,7 +19,7 @@
    the first worker.terminate(). Take is Node acting on it: the thread ends, but a stop that
    arrives between Reject and Handled is lost (nodejs/node#67770). Again tells the worker once
    more after a pause, up to Tries times in all, and GiveUp warns and names the program
-   (endWorker). Report settles the program's end (EndingWorkers.last).
+   (endWorker). Report settles the program's end (Exit.start).
 
    Inline: the program shares the kernel's thread, so there is no worker to stop and the kernel
    can only take a step while the program has left the thread.
@@ -56,7 +56,8 @@
      src/node/worker-end.ts ended 4bef0926
      src/node/worker-end.ts endWorker 014ade5c
      src/kernel/host.ts EndingWorkers.end c3206783
-     src/kernel/host.ts EndingWorkers.last 679cf40d
+     src/kernel/host.ts EndingWorkers.gone c961634a
+     src/kernel/host.ts Exit.start bde36d45
      src/async/remote-worker.ts KernelSide.syscall d0d4ee91
      src/async/remote-worker.ts KernelSide.end 6c584ab3
      src/async/node-host.ts threadOpen fc8b3688

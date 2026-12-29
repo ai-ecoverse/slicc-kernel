@@ -4,7 +4,8 @@ import { ChangeView } from '../fs/changes.ts';
 import { Created, type Dac } from '../fs/dac.ts';
 import type { Confined } from '../fs/folders.ts';
 import { type PathGate, type Replacements, UNLINKED_DIR } from '../fs/unlinked.ts';
-import { type AtRoot, HeldPaths, type MountedFileExtent } from '../mount/mount-fs.ts';
+import { type AtRoot, HeldPaths, type HeldSet, type MountedFileExtent } from '../mount/mount-fs.ts';
+import { lost } from '../mount/unsaved.ts';
 import { holdsThread } from '../process/wasi/wasi-threads.ts';
 import { dispatchSyncFs, toErrno } from '../realm/sync-fs-dispatch.ts';
 import {
@@ -159,6 +160,7 @@ export interface SpawnWasmOptions {
   identity?: () => Promise<{ pid: number; ppid: number }>;
   onSyscall?: (req: WasmSyscall) => void;
   durable?: (() => void | Promise<void>) | undefined;
+  synced?: ((path: string) => Promise<void> | undefined) | undefined;
 
   settling?: () => boolean;
   program: Program;
@@ -208,7 +210,7 @@ export interface SpawnWasmOptions {
   binfmts?: (viewer: Cred) => Promise<BinfmtLine[]>;
   mount?: WasmProcessOptions['mount'];
   umount?: WasmProcessOptions['umount'];
-  held?: Set<HeldPaths>;
+  held?: HeldSet;
   unlinkGate?: PathGate;
   replacements?: Replacements;
   jobs?: JobTable;
@@ -680,7 +682,12 @@ function inherited(
   };
 }
 
-function heldBy(process: WasmProcess, holds: HeldPaths, replacements?: Replacements): void {
+function heldBy(
+  process: WasmProcess,
+  holds: HeldPaths,
+  { held, replacements }: Pick<SpawnWasmOptions, 'held' | 'replacements'>
+): void {
+  process.execed = () => held?.execed(holds);
   process.keptPath = (path) => holds.keptAt(path)?.hidden;
   process.keptHandle = (handle) => holds.keptFor(handle)?.hidden ?? holds.pathOf(handle);
   process.holdsHandle = (handle) => holds.holdsHandle(handle);
@@ -727,6 +734,15 @@ function holdingToken(
     ...(opts.renameSeq ? { renameSeq: opts.renameSeq } : {}),
     ...(opts.program.abi === 'wasi' && { preopened: opts.fds.preopened.bind(opts.fds) }),
     hold: holds.hold.bind(holds),
+    synced: (path) => process.untilDead(Promise.resolve(opts.synced?.(path))),
+    saved: async (quiet) => {
+      const saving = holds.takeSaving();
+      if (saving === undefined) return;
+      await process.untilDead(saving).catch(async (err: unknown) => {
+        if (!quiet) throw err;
+        await process.unsaved(err);
+      });
+    },
     accessOf: (handle) => holds.accessOf(handle),
     heldRef: holds.refOf.bind(holds),
     boundIno: holds.boundIno.bind(holds),
@@ -785,6 +801,7 @@ export function processOptions(
     devices: opts.devices,
     ...(opts.readonlyAt ? { readonlyAt: opts.readonlyAt } : {}),
     ...(opts.source ? { source: opts.source } : {}),
+    synced: opts.synced,
     noLinks: opts.noLinks,
     acts: opts.acts,
     claims: opts.claims,
@@ -899,10 +916,39 @@ class EndingWorkers {
     void over.then(() => this.still.delete(over));
   };
 
-  async last(worker: WasmWorkerLike, exit: Promise<unknown>): Promise<void> {
-    this.end(worker);
-    await exit.catch(() => undefined);
+  async gone(): Promise<void> {
     await Promise.all(this.still);
+  }
+}
+
+class Exit {
+  private readonly cut = Promise.withResolvers<void>();
+  private readonly process: WasmProcess;
+  private readonly workers: EndingWorkers;
+  private running = false;
+
+  constructor(process: WasmProcess, workers: EndingWorkers) {
+    this.process = process;
+    this.workers = workers;
+  }
+
+  signal(sig: number): void {
+    if (this.running && this.process.endsOn(sig)) this.cut.resolve();
+  }
+
+  start(
+    worker: WasmWorkerLike,
+    saving: ReadonlyArray<Promise<void> | undefined>,
+    settle: (status: number) => void,
+    code: number
+  ): void {
+    this.running = true;
+    this.workers.end(worker);
+    const saved = saving.map((one) => one?.catch(lost));
+    const over = Promise.all([this.process.exit().catch(() => undefined), ...saved]);
+    void Promise.race([over, this.cut.promise])
+      .then(() => this.workers.gone())
+      .then(() => settle(code & 0xff));
   }
 }
 
@@ -991,7 +1037,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     holdsKept: async (path) =>
       path.includes(`/${UNLINKED_DIR}/`) && (holds.keeps(path) || (await process.holds(path))),
   });
-  heldBy(process, holds, opts.replacements);
+  heldBy(process, holds, opts);
   const worker = opts.createWorker();
   const dying = new Dying();
   const workers = new EndingWorkers(dying, `${opts.argv0} (pid ${opts.shownPid ?? opts.pid})`);
@@ -1008,9 +1054,10 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   let cpu: CpuLimit | undefined;
   const crash = new CrashSlot((message) => crashReport(process, opts.onError, message));
   let endedBy: number | undefined;
+  const exit = new Exit(process, workers);
 
   const finish = (code: number, sig?: number): void => {
-    if (done) return;
+    if (done) return void exit.signal(SIG.KILL);
     if (crash.status && !crash.reported) return;
     done = true;
     started(true);
@@ -1027,8 +1074,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     responder.dispose();
     lane?.dispose();
     revokeSyncFsToken(token);
-    opts.held?.delete(holds);
-    void workers.last(worker, process.exit()).then(() => settle(code & 0xff));
+    exit.start(worker, opts.held?.ended(holds) ?? [], settle, code);
   };
   const exitNow = (code: number): void => {
     queueMicrotask(() => finish(...dying.status(workers.said(worker, code))));
@@ -1108,6 +1154,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     else dying.start(code, sig, header, process, () => finish(code, sig));
   };
   const signal = (sig: number, info?: SigInfo, first?: boolean): void => {
+    exit.signal(sig);
     if (process.signal(sig, info, first) === 'terminate')
       terminate(sig === SIG.KILL ? 137 : 128 + sig, sig);
   };

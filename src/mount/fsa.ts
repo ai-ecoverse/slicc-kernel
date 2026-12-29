@@ -26,6 +26,16 @@ export const FSA_CAPABILITIES: DriverCapabilities = {
   sessions: true,
 };
 
+const CHECKS_LINKS = 161;
+
+export const fsaCapabilities = (): DriverCapabilities =>
+  browserChecksLinks() ? { ...FSA_CAPABILITIES, nofollow: 'always' } : FSA_CAPABILITIES;
+
+function browserChecksLinks(): boolean {
+  const [, version] = globalThis.navigator?.userAgent?.match(/Chrome\/(\d+)\./) ?? [];
+  return version !== undefined && Number(version) >= CHECKS_LINKS;
+}
+
 export interface PermissionHandle {
   queryPermission?(descriptor: { mode: 'read' | 'readwrite' }): Promise<PermissionState>;
   requestPermission?(descriptor: { mode: 'read' | 'readwrite' }): Promise<PermissionState>;
@@ -33,7 +43,9 @@ export interface PermissionHandle {
 
 export type MediumHandle = FileSystemDirectoryHandle & PermissionHandle;
 
-type Handlers = Required<Omit<FilesystemHandlers, 'mount' | 'statfs' | 'link' | 'mkfifo'>>;
+type Handlers = Required<
+  Omit<FilesystemHandlers, 'mount' | 'statfs' | 'link' | 'mkfifo' | 'nofollow'>
+>;
 
 export type SessionFs = KernelFs &
   Pick<OpfsFs, 'writeSession' | 'pread' | 'dropSpellings' | 'reporting' | 'patiently'>;

@@ -111,6 +111,7 @@ export interface VfsFileOptions {
   dev?: number;
   heldSize?: number;
   bound?: object;
+  nofollow?: true;
   stale?: true;
 }
 
@@ -178,10 +179,15 @@ export class VfsNode {
   ino: number | undefined;
   dev: number | undefined;
   bound: object | undefined;
+  nofollow = false;
   private heldSize: number | undefined;
 
   private get via(): BoundOptions | undefined {
-    return this.bound === undefined ? undefined : { bound: this.bound };
+    if (this.bound === undefined && !this.nofollow) return undefined;
+    return {
+      ...(this.bound && { bound: this.bound }),
+      ...(this.nofollow && { nofollow: true as const }),
+    };
   }
 
   private io(): AsyncRangedIo | undefined {
@@ -416,7 +422,7 @@ export class VfsNode {
       return await this.size();
     } catch (err) {
       if (errCode(err) !== 'EISDIR' || this.orphaned) throw err;
-      const st = await this.fs.stat?.(this.path);
+      const st = await this.fs.stat?.(this.path, this.via);
       if (!st?.isDirectory) throw err;
       return st.size ?? 0;
     }
@@ -718,6 +724,9 @@ export class VfsNodes implements UnlinkHolder {
   movedAway: ((from: string, to: string) => void) | undefined;
   opened: ((node: VfsNode) => void) | undefined;
 
+  saving: ((path: string) => Promise<void> | undefined) | undefined;
+  syncing: ((path: string) => Promise<void> | undefined) | undefined;
+
   writing: ((node: VfsNode, on: boolean) => void) | undefined;
 
   dirtied: ((delta: number) => void) | undefined;
@@ -779,6 +788,8 @@ export class VfsNodes implements UnlinkHolder {
     }
     return walk();
   }
+
+  readonly nofollow: boolean = false;
 
   createExclusive(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
     return this.onEntry(path, () => this.claimed(path, () => this.claim(path, owner, into)));
@@ -1040,17 +1051,20 @@ export class VfsNodes implements UnlinkHolder {
     if (writable && ++node.writers === 1) this.writing?.(node, true);
   }
 
-  closed(node: VfsNode, writable = false): void {
+  closed(node: VfsNode, writable = false): Promise<void> | undefined {
     node.opens--;
-    if (writable && --node.writers === 0) this.writing?.(node, false);
+    const last = writable && --node.writers === 0;
+    const saves = last && !this.kept.has(node) && !node.orphaned;
+    if (last) this.writing?.(node, false);
     if (node.opens > 0) {
-      if (writable && node.writers === 0) this.onClosed?.(node.path);
-      return;
+      if (last) this.onClosed?.(node.path);
+      return saves ? this.saving?.(node.path) : undefined;
     }
     this.forget(node);
     this.kept.get(node)?.release();
     this.kept.delete(node);
     this.onClosed?.(node.path);
+    return saves ? this.saving?.(node.path) : undefined;
   }
 
   held(): Iterable<string> {
@@ -1302,6 +1316,7 @@ function heldIo(fs: KernelFs, nodes: VfsNodes, changed: (path: string) => void):
   ) => {
     const held = await node(path, options);
     if (!held) return fallback();
+    if (nodes.nofollow) held.nofollow = true;
     const out = await held.byName(async () => {
       const done = await op(held);
       await held.flush();
@@ -1329,7 +1344,10 @@ function heldIo(fs: KernelFs, nodes: VfsNodes, changed: (path: string) => void):
               return undefined;
             });
           if (end !== undefined) return end;
-          const via = options?.bound === undefined ? undefined : { bound: options.bound };
+          const via = options && {
+            ...(options.bound && { bound: options.bound }),
+            ...(options.nofollow && { nofollow: true as const }),
+          };
           const at = (await fs.stat(path, via)).size;
           if (ranged) await ranged.pwrite(path, at, bytes, true, via);
           else {
@@ -1395,6 +1413,9 @@ export function straightKeys(nodes: VfsNodes): VfsNodes {
   return view(nodes, {
     entryKey: straight(nodes.entryKey),
     targetKey: straight(nodes.targetKey),
+    nofollow: true,
+    createExclusive: (path: string, owner?: NewOwner, into?: CheckedParent) =>
+      nodes.createExclusive(path, { uid: 0, gid: 0, ...owner, nofollow: true }, into),
   });
 }
 
@@ -1547,6 +1568,7 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
             opts.bound
           );
 
+  if (opts.nofollow) node.nofollow = true;
   if (!nodes && !opts.orphan && opts.bound !== undefined) node.bound = opts.bound;
   if (typeof opts.orphan === 'object') Object.assign(node.owner, detachedInode(opts.orphan));
   return description(node, opts.orphan ? undefined : nodes, opts, readable, writable);
@@ -1696,19 +1718,30 @@ function description(
     clockOwner: node.owner,
     known: () => node.known(),
     flush: () => serial(() => node.flush()),
+    sync: async () => {
+      await serial(() => node.flush());
+      if (!node.orphaned) await nodes?.syncing?.(node.path);
+    },
     reread: () => serial(async () => node.reread()),
 
-    close: () =>
-      node.claimed(() =>
+    close: async () => {
+      let saving: Promise<void> | undefined;
+      const flushed = node.claimed(() =>
         node.serial(async () => {
           try {
             takeOpenError();
             await node.flush();
           } finally {
-            nodes?.closed(node, writable);
+            saving = nodes?.closed(node, writable);
           }
         })
-      ),
+      );
+      await flushed.catch(async (err: unknown) => {
+        await saving?.catch(() => undefined);
+        throw err;
+      });
+      await saving;
+    },
   });
   open.statusFlags = opts.flags;
   return open;

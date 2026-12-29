@@ -1,3 +1,4 @@
+import { errnoText } from '../errno-text.ts';
 import { heldDirectoryPath } from '../fs/dev-removal.ts';
 import { encodeName } from '../fs/name-bytes.ts';
 import type { DeviceMetaChange, DeviceNodeInfo } from '../kernel/devices.ts';
@@ -118,15 +119,6 @@ function ptyStat(path: string): object {
 
 const SEALED_PATH = '/dev/sealed';
 
-const STRERROR: Readonly<Record<string, string>> = {
-  EACCES: 'Permission denied',
-  EIO: 'I/O error',
-  ENOTSUP: 'Not supported',
-  EOPNOTSUPP: 'Not supported',
-  EFBIG: 'File too large',
-  EILSEQ: 'Illegal byte sequence',
-  EINTR: 'Interrupted system call',
-};
 const CLIPBOARD_PATH = '/dev/clipboard';
 const EMBEDDER_PATH = '/dev/embedder';
 const DEVICE_INO: Readonly<Record<number, number>> = { 250: 1, 251: 2, 252: 3 };
@@ -185,7 +177,7 @@ export interface ProcessSys {
   read(fd: number, max: number, opts?: ReadOptions): Uint8Array;
 
   write(fd: number, bytes: Uint8Array, opts?: { nonblock?: boolean }): number;
-  close(fd: number): void;
+  close(fd: number, quiet?: boolean): void;
 
   pipe(): [number, number];
   poll(fd: number): PollState;
@@ -280,6 +272,7 @@ export interface StreamOps {
   dup?: (stream: ProcessStream) => void;
   poll?: (stream: ProcessStream) => number;
   fsync?: (stream: ProcessStream) => unknown;
+  sliccFlush?: (stream: ProcessStream) => unknown;
   mmap?: unknown;
 }
 
@@ -317,6 +310,7 @@ export interface ProcessStream {
 
 export interface ProcessFs extends EmscriptenFsForHook {
   sliccPid?: number;
+  sliccQuietClose?: boolean;
   sliccCreating?: boolean;
   sliccGrow?(stream: object, size: number): void;
   sliccCut?(node: object, size: number): void;
@@ -629,7 +623,7 @@ export class KernelStreams {
     this.failedAtExit = true;
     const stderr = this.Fs.getStream(2)?.sliccKernelFd;
     if (stderr === undefined) return;
-    const line = `${this.options.program ?? 'program'}: write error: ${STRERROR[code] ?? code}\n`;
+    const line = `${this.options.program ?? 'program'}: write error: ${errnoText(code)}\n`;
     try {
       this.sys.write(stderr, encodeName(line));
     } catch {}
@@ -970,6 +964,7 @@ export class KernelStreams {
 
   attachFile(stream: ProcessStream, kfd: number): void {
     this.attach(stream, kfd, false);
+    this.reportClose(kfd);
     stream.seekable = true;
     stream.sliccKernelFile = true;
     stream.stream_ops = {
@@ -1395,6 +1390,11 @@ export class KernelStreams {
         }
         this.refs.delete(kfd);
         if (this.committed.size > 0 && this.committed.delete(kfd)) return;
+        if (this.Fs.sliccQuietClose) {
+          this.reporting.delete(kfd);
+          this.sys.close(kfd, true);
+          return;
+        }
         if (this.reporting.size > 0 && this.reporting.delete(kfd)) {
           this.reportedClose(stream, kfd);
           return;
