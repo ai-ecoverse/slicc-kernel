@@ -613,10 +613,11 @@ const boundId = (attr: DriverAttr) => attr.directoryKey ?? inodeIn(attr);
 function sameDirectory(opened: DriverAttr | undefined, now: DriverAttr): boolean | undefined {
   if (!opened) return undefined;
   const ino = inodeIn(opened);
-  if (ino !== undefined && inodeIn(now) !== undefined) return ino === inodeIn(now);
-  if (opened.directoryKey === undefined || now.directoryKey === undefined) return undefined;
-  if (opened.directoryScope !== now.directoryScope) return undefined;
-  return opened.directoryKey === now.directoryKey;
+  const keyed = opened.directoryKey !== undefined;
+  if (ino !== inodeIn(now) || keyed !== (now.directoryKey !== undefined)) return false;
+  if (keyed && opened.directoryScope === now.directoryScope)
+    return opened.directoryKey === now.directoryKey;
+  return ino === undefined ? undefined : true;
 }
 
 function mountedDirectory(attr: DriverAttr, path: string, mount: Mount) {

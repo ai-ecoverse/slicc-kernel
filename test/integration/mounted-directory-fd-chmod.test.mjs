@@ -43,6 +43,8 @@ const OPENS = {
 };
 const MOVE = `(call $check (call $rename (i32.const 3) ${at(0, 8)} (i32.const 3) ${at(16, 10)}))
   (call $check (call $mkdir (i32.const 3) ${at(0, 8)}))`;
+const AGE = `(call $check (call $times (local.get $fd)
+  (i64.const 978307200000000000) (i64.const 978307200000000000) (i32.const 5)))`;
 const REMOVE = `(call $check (call $rmdir (i32.const 3) ${at(0, 8)}))
   (call $check (call $mkdir (i32.const 3) ${at(0, 8)}))`;
 
@@ -54,6 +56,7 @@ const program = (extra, steps) => `(module ${extra}
   (import "${wasi}" "fd_prestat_get" (func $prestat (param i32 i32) (result i32)))
   (import "${wasi}" "fd_prestat_dir_name" (func $name (param i32 i32 i32) (result i32)))
   (import "${wasi}" "proc_exit" (func $exit (param i32)))
+  (import "${wasi}" "fd_filestat_set_times" (func $times (param i32 i64 i64 i32) (result i32)))
   (import "slicc_fs" "fd_chmod" (func $fchmod (param i32 i32) (result i32)))
   (memory (export "memory") 1)
   (data (i32.const 0) "/mnt/m/d") (data (i32.const 16) "/mnt/m/old") (data (i32.const 32) "/vol")
@@ -295,7 +298,7 @@ for (const [route, extra, options, skip] of ROUTES) {
       });
     });
 
-  test(`${route}: on a hostfs folder with checkedChmod, fd_chmod goes by the inode when the directoryKey changed or the folder was granted again, and is ENOTSUP after a new grant without inodes (#2726)`, {
+  test(`${route}: on a hostfs folder with checkedChmod, fd_chmod of an open directory leaves alone one made again with the same inode, and fd_chmod goes by the inode once the folder was granted again, and is ENOTSUP then without inodes (#2726)`, {
     ...TIMEOUT,
     skip,
   }, async (t) => {
@@ -319,7 +322,7 @@ for (const [route, extra, options, skip] of ROUTES) {
         assert.fail('the folder was never granted again');
       };
       const changes = {
-        rekeyed: async () => host.rekey('d'),
+        remade: async () => host.remake('d'),
         again,
         replaced: async () => {
           host.replace('d');
@@ -328,7 +331,7 @@ for (const [route, extra, options, skip] of ROUTES) {
       };
       for (const kind of numbered ? KINDS : [UNTRACKED, HELD])
         for (const [what, change] of Object.entries(changes)) {
-          if (!numbered && what === 'rekeyed') continue;
+          if (kind === PREOPEN && what === 'remade') continue;
           for (const name of host.list('')) host.remove(name);
           host.make('d');
           host.chmod('d', 0o755);
@@ -342,14 +345,43 @@ for (const [route, extra, options, skip] of ROUTES) {
     }
     const wanted = {};
     for (const kind of KINDS) {
-      wanted[`${kind}, inodes, rekeyed`] = ['ok', 'd 701'];
       wanted[`${kind}, inodes, again`] = ['ok', 'd 701'];
       wanted[`${kind}, inodes, replaced`] = ['ENOENT', 'd 777', 'd-old 755'];
       if (kind === PREOPEN) continue;
+      wanted[`${kind}, inodes, remade`] = ['ENOENT', 'd 777'];
+      wanted[`${kind}, no inodes, remade`] = ['ENOENT', 'd 777'];
       wanted[`${kind}, no inodes, again`] = ['ENOTSUP', 'd 755'];
       wanted[`${kind}, no inodes, replaced`] = ['ENOTSUP', 'd 777', 'd-old 755'];
     }
     assert.deepEqual(got, wanted);
+  });
+
+  test(`${route}: on a linked folder with checkedChmod, fd_chmod works after the program gave the directory an older time than it was made at (#2726)`, {
+    ...TIMEOUT,
+    skip,
+  }, async (t) => {
+    const dir = await fsp.mkdtemp(join(tmpdir(), 'slicc-older-time-'));
+    t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+    const proxy = await hostfsProxy({
+      folders: { project: dir },
+      capabilities: { checkedChmod: true },
+    });
+    t.after(() => proxy.close());
+    const { kernel, run } = await booted(t, extra, {
+      ...options,
+      hostfs: (name) => proxy.grant(name),
+    });
+    const got = {};
+    for (const kind of KINDS) {
+      await fsp.rm(join(dir, 'd'), { recursive: true, force: true });
+      await fsp.mkdir(join(dir, 'd'), { mode: 0o755 });
+      await kernel.mount({ type: 'hostfs', source: 'project', target: '/mnt/m' });
+      const answer = await run(kind, { steps: AGE });
+      const st = await fsp.stat(join(dir, 'd'));
+      got[kind] = [answer, (st.mode & 0o7777).toString(8), st.mtimeMs];
+      await kernel.umount('/mnt/m');
+    }
+    assert.deepEqual(got, each(['ok', '701', 978307200000]));
   });
 
   test(`${route}: fd_chmod on a mounted directory keeps EROFS on a read-only mount and the retained mode of a removed directory${options.users === 'off' ? '' : ', and EPERM for a user who does not own it'} (#2726)`, {

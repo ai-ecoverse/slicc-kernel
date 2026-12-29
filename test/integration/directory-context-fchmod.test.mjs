@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import wabtInit from 'wabt';
-import { attachKernel, createNodeKernel } from '../../dist/node.js';
+import { attachKernel, createNodeKernel, serveHostfsPort } from '../../dist/node.js';
+import { setTestSyscallHook } from '../../dist/testing.js';
+import { memoryHost } from './hostfs-memory-host.mjs';
 
 const JSPI =
   typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function';
@@ -36,28 +38,35 @@ const guest = (name, a, w) => `export function ${name}(ctx) {
   } } };
 }`;
 
-for (const [name, extra, options, skip] of [
+async function booted(t, extra, options) {
+  const kernel = await createNodeKernel(options);
+  t.after(() => kernel.terminate());
+  const { fs } = await attachKernel(await kernel.connect());
+  const module = (await wabtInit()).parseWat('main.wat', program(extra));
+  const commands = { fchmods: { abi: 'wasi', wasm: 'main.wasm', imports: 'guest.mjs' } };
+  const at = '/node_modules/fchmods';
+  await kernel.writeFile(`${at}/package.json`, JSON.stringify({ slicc: { commands } }));
+  await kernel.writeFile(`${at}/main.wasm`, module.toBinary({}).buffer);
+  await kernel.writeFile(
+    `${at}/guest.mjs`,
+    `${guest('createImports', '', '')}\n${guest('createAsyncImports', 'async', 'await')}`
+  );
+  return { kernel, fs };
+}
+
+const ROUTES = [
   ['WASI', '', {}, false],
   ['WASIX', WASIX, {}, false],
   ['WASIX, JSPI', WASIX, { blocking: 'async', emscripten: 'kernel' }, NO_JSPI],
-])
+];
+
+for (const [name, extra, options, skip] of ROUTES)
   for (const users of ['off', 'enforce'])
     test(`${name}, users ${users === 'off' ? 'off' : 'on'}: ctx.fds.fchmod on a directory changes the one that was opened, not another that took its name, on the kernel's root and on tmpfs (#3036)`, {
       timeout: 120_000,
       skip,
     }, async (t) => {
-      const kernel = await createNodeKernel({ users, ...options });
-      t.after(() => kernel.terminate());
-      const { fs } = await attachKernel(await kernel.connect());
-      const module = (await wabtInit()).parseWat('main.wat', program(extra));
-      const commands = { fchmods: { abi: 'wasi', wasm: 'main.wasm', imports: 'guest.mjs' } };
-      const at = '/node_modules/fchmods';
-      await kernel.writeFile(`${at}/package.json`, JSON.stringify({ slicc: { commands } }));
-      await kernel.writeFile(`${at}/main.wasm`, module.toBinary({}).buffer);
-      await kernel.writeFile(
-        `${at}/guest.mjs`,
-        `${guest('createImports', '', '')}\n${guest('createAsyncImports', 'async', 'await')}`
-      );
+      const { kernel, fs } = await booted(t, extra, { users, ...options });
       for (const dir of ['/w', '/mnt', '/mnt/m']) await fs.mkdir(dir);
       await kernel.mount({ type: 'tmpfs', source: 'tmpfs', target: '/mnt/m' });
       const got = {};
@@ -79,4 +88,29 @@ for (const [name, extra, options, skip] of [
           wanted[`${base} ${how} remove`] = how === 'cwd' ? 'ENOTSUP - 755' : 'ok - 755';
         }
       assert.deepEqual(got, wanted);
+    });
+
+for (const [name, extra, options, skip] of ROUTES)
+  for (const users of ['off', 'enforce'])
+    test(`${name}, users ${users === 'off' ? 'off' : 'on'}: ctx.fds.fchmod on an opened directory of a hostfs folder with checkedChmod is ENOENT, and changes nothing, once the host made it again with the same inode (#3036)`, {
+      timeout: 120_000,
+      skip,
+    }, async (t) => {
+      const host = memoryHost(serveHostfsPort, { binds: true, numbered: true });
+      t.after(() => host.close());
+      const hostfs = async () => host.grant();
+      const { kernel, fs } = await booted(t, extra, { users, ...options, hostfs });
+      for (const dir of ['/mnt', '/mnt/m']) await fs.mkdir(dir);
+      host.make('d');
+      host.chmod('d', 0o755);
+      await kernel.mount({ type: 'hostfs', source: 'project', target: '/mnt/m' });
+      t.after(() => setTestSyscallHook(undefined));
+      setTestSyscallHook(({ op }) => {
+        if (op !== 'fd-chmod') return;
+        setTestSyscallHook(undefined);
+        host.remake('d');
+        host.chmod('d', 0o750);
+      });
+      const r = await kernel.run(['fchmods', '/mnt/m', 'open', 'still'], { cwd: '/' });
+      assert.deepEqual([r.stdout.split(' ')[0], r.stderr, host.mode('d')], ['ENOENT', '', '750']);
     });

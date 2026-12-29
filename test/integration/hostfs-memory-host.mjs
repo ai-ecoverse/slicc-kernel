@@ -153,14 +153,16 @@ export function memoryHost(
       const [dir, name] = split(path);
       at(dir).entries.delete(name);
     },
+    remake(path) {
+      const { ino } = at(path);
+      const [dir, name] = split(path);
+      at(dir).entries.set(name, { ...directory(), ino });
+    },
     replace(path) {
       const [dir, name] = split(path);
       const into = at(dir);
       into.entries.set(`${name}-old`, into.entries.get(name));
       into.entries.set(name, directory());
-    },
-    rekey(path) {
-      at(path).key = `d${++made}`;
     },
     before(path, change) {
       armed.set(path, change);

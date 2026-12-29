@@ -48,11 +48,13 @@
    followed the directory, the kernel tries again at the new name; the object route has no such
    step here, since its ENOENT means the object is gone.
    Mounts are left out: MountFs.chmodMounted looks the path up and compares what is there with
-   the opened directory (Check): by inode, or without inodes by directoryKey within one grant.
+   the opened directory (Check): inode and directoryKey must both be the same. After a new
+   grant the keys say nothing, and the inode alone decides (without one it is ENOTSUP).
    It sends the identity it has just looked up with the setattr, and the driver compares that
    with the directory at the path and sets the mode in one step (ESTALE otherwise, and the
-   kernel checks again), which is the identity route's Write with FixCas. As ino stands for the
-   directory here, a host that reuses an inode for a new directory is outside this model. A driver without
+   kernel checks again), which is the identity route's Write with FixCas. ino stands
+   for both here. A host that reuses an inode for a new directory is told apart by the key, but
+   not after a new grant, which is outside this model. A driver without
    checkedChmod still gets the mode by path after the kernel's check, which is Write without
    FixCas: another directory that takes the name in between is changed (BrokenCas).
 
