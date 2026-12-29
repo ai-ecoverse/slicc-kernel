@@ -40,8 +40,8 @@
 
    Code:
    src/kernel/fifo.ts FifoTable.notify 77b1e4c6
-   src/kernel/process.ts WasmProcess.cancelSignal 97ab4d60
-   src/kernel/process.ts WasmProcess.blockingSignal 04648781
+   src/kernel/process.ts WasmProcess.cancelSignal a02b8fb6
+   src/kernel/process.ts WasmProcess.blockingSignal eece7f03
    src/fs/unlinked.ts PathMarks.claimed aa710262
    src/mount/mount-fs.ts MountTable.atDirectory cd54c2b0
    src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
@@ -56,7 +56,7 @@
    src/kernel/process.ts WasmProcess.bindFifo 3b64b7c2
    src/kernel/process.ts WasmProcess.openVfs f040ed38
    src/kernel/process.ts WasmProcess.spawnFrame 66a5ff7b
-   src/kernel/process.ts WasmProcess.die 9e26e954
+   src/kernel/process.ts WasmProcess.die c8b193ec
    src/kernel/spawn-setup.ts SpawnLane.step ad69ab89
    src/kernel/spawn-setup.ts SpawnLane.close 2e964af3
    src/kernel/fifo.ts FifoTable.bind 0ea009f5

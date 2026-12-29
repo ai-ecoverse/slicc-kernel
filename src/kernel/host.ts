@@ -468,7 +468,8 @@ function processCall(
   req: SyncSabDispatchRequest,
   setup: SpawnLane | undefined,
   cancelled?: AbortSignal,
-  block?: () => void
+  block?: () => void,
+  inThread = false
 ): Promise<SyncFsResult> {
   const abort = callAbort(req);
   const signal = abort && cancelled ? AbortSignal.any([cancelled, abort]) : (abort ?? cancelled);
@@ -481,7 +482,7 @@ function processCall(
       : Promise.resolve({ ok: false, errno: 'ENOSYS', message: 'not a WASI worker' });
   }
   return isWasmSyscall(req)
-    ? process.syscall(req, signal, block)
+    ? process.syscall(req, signal, block, undefined, inThread)
     : dispatchSyncFs(req, undefined, signal);
 }
 
@@ -513,7 +514,15 @@ function workerCalls(
             ...(req.op === 'hold' && req.mode !== undefined && { holdMode: req.mode }),
             onBlock: () => {},
           });
-        const run = () => processCall(process, req, setup, thread && threadCancel(thread), block);
+        const run = () =>
+          processCall(
+            process,
+            req,
+            setup,
+            thread && threadCancel(thread),
+            block,
+            thread !== undefined
+          );
         if (req.rootVersion === undefined) return run();
         const step = req.op === 'spawn-step' ? req.step : req;
         if (isWasmSyscall(step)) return run();
