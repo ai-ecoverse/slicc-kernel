@@ -5,6 +5,10 @@ export const IN_PLACE_BYTES = 64 * 1024;
 const PART = 4 * 1024 * 1024;
 const BUSY_MS = [5, 10, 20, 40, 80];
 const BUSY = new Set(['NotReadableError', 'NoModificationAllowedError', 'InvalidStateError']);
+const GONE: Readonly<Record<string, string>> = {
+  NotFoundError: 'ENOENT',
+  TypeMismatchError: 'EISDIR',
+};
 const FOLDER_TRIES = 3;
 
 interface Access {
@@ -54,11 +58,47 @@ export function bytesSource(content: Uint8Array | string): Source {
   return { size: bytes.length, part: (from, to) => bytes.subarray(from, to) };
 }
 
-export function fileSource(file: File): Source {
+export function fileSource(
+  file: File,
+  now: () => Promise<File>,
+  shown: AsideSteps['shown'] = (op) => op()
+): Source {
   return {
     size: file.size,
-    part: async (from, to) => new Uint8Array(await file.slice(from, to).arrayBuffer()),
+    part: (from, to) =>
+      shown(async () => {
+        const { size, lastModified } = await now();
+        if (size !== file.size || lastModified !== file.lastModified)
+          throw new DOMException(`${file.name} has changed`, 'NotReadableError');
+        return new Uint8Array(await file.slice(from, to).arrayBuffer());
+      }),
   };
+}
+
+interface Reading {
+  mode: 'shared' | 'exclusive';
+  done: Promise<void>;
+}
+
+export class ReadGate {
+  private readonly queues = new Map<string, Reading[]>();
+
+  async run<T>(path: string, mode: Reading['mode'], op: () => Promise<T>): Promise<T> {
+    const before = this.queues.get(path) ?? [];
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const mine = { mode, done: promise };
+    this.queues.set(path, [...before, mine]);
+    try {
+      for (const other of before)
+        if (mode === 'exclusive' || other.mode === 'exclusive') await other.done;
+      return await op();
+    } finally {
+      const left = (this.queues.get(path) as Reading[]).filter((each) => each !== mine);
+      if (left.length > 0) this.queues.set(path, left);
+      else this.queues.delete(path);
+      resolve();
+    }
+  }
 }
 
 const nameOf = (err: unknown) => (err as { name?: unknown } | null)?.name as string;
@@ -80,7 +120,8 @@ async function patient<T>(name: string, op: () => Promise<T>): Promise<T> {
 
 export async function placed({ dir, name }: Place): Promise<FileSystemFileHandle> {
   return dir.getFileHandle(name).catch((err: unknown) => {
-    throw nameOf(err) === 'NotFoundError' ? fsError('ENOENT', name) : err;
+    const code = GONE[nameOf(err)];
+    throw code === undefined ? err : fsError(code, name);
   });
 }
 

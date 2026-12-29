@@ -21,6 +21,26 @@ export function webkitDisk() {
     nodes.set(path, { kind: 'file', bytes, lastModified: ++clock });
   };
 
+  function liveFile(path, name, { bytes, lastModified }) {
+    const part = (from, to) => ({
+      name,
+      lastModified,
+      size: to - from,
+      slice: (start = 0, end = to - from) =>
+        part(Math.min(to, from + start), Math.min(to, from + end)),
+      async arrayBuffer() {
+        if (!has(path, 'file')) fail('NotReadableError');
+        const out = new Uint8Array(to - from);
+        out.set(nodes.get(path).bytes.subarray(from, to));
+        return out.buffer;
+      },
+      async text() {
+        return new TextDecoder().decode(await this.arrayBuffer());
+      },
+    });
+    return part(0, bytes.length);
+  }
+
   function moved(from, to) {
     for (const at of [from, ...under(from)]) {
       nodes.set(to + at.slice(from.length), nodes.get(at));
@@ -103,9 +123,10 @@ export function webkitDisk() {
         move: (dir, name) =>
           call('move', path, () => {
             if (mine.has(path)) fail('InvalidStateError');
-            const to = `${dir.path()}/${name}`;
+            const at = `${dir.path()}/${name}`;
             if (!nodes.has(path) || !has(dir.path(), 'directory')) fail('UnknownError');
-            if (has(to, 'directory') && (kind === 'file' || under(to).length > 0))
+            const to = kind === 'file' && has(at, 'directory') ? `${at}/${baseOf(path)}` : at;
+            if (kind === 'directory' && (has(at, 'file') || under(at).length > 0))
               fail('UnknownError');
             moved(path, to);
             path = to;
@@ -120,8 +141,7 @@ export function webkitDisk() {
         call('getFile', made.path(), () => {
           const node = nodes.get(made.path());
           if (node?.kind !== 'file') fail('NotFoundError');
-          const { bytes, lastModified } = node;
-          return new File([bytes], made.name, { lastModified });
+          return liveFile(made.path(), made.name, node);
         }),
       createSyncAccessHandle: () =>
         call('createSyncAccessHandle', made.path(), () => access(made.path())),

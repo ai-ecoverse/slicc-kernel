@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { bytesSource, IN_PLACE_BYTES, leavesCopies, WriteAside } from '../../src/fs/write-aside.ts';
+import {
+  bytesSource,
+  fileSource,
+  IN_PLACE_BYTES,
+  leavesCopies,
+  ReadGate,
+  WriteAside,
+} from '../../src/fs/write-aside.ts';
 import { ended, webkitDisk } from './webkit-opfs.mjs';
 
 const HIDDEN = '/.slicc-unlinked';
@@ -115,6 +122,51 @@ test('a file that another tab has removed is not made again', async () => {
     await assert.rejects(write(text), { code: 'ENOENT' });
     assert.deepEqual(disk.names(), []);
   }
+});
+
+test('a folder that took the name keeps what is in it, and nothing is put inside', async () => {
+  const disk = webkitDisk();
+  await put(disk, 'old');
+  const other = await opened(disk);
+  const { write } = await opened(disk, {
+    before: async (name) => {
+      if (name !== 'make') return;
+      await other.place.dir.removeEntry('f');
+      await other.place.dir.getDirectoryHandle('f', { create: true });
+    },
+  });
+  await assert.rejects(write(SMALL), { code: 'EISDIR' });
+  assert.deepEqual(disk.names(), []);
+});
+
+test('a file that is copied while it changes is an error, not a mix', async () => {
+  const disk = webkitDisk();
+  await put(disk, 'x'.repeat(5 * 1024 * 1024));
+  const { tab, place } = await opened(disk);
+  const source = await place.dir.getFileHandle('f');
+  const from = fileSource(await source.getFile(), () => source.getFile());
+  assert.equal((await from.part(0, 9)).length, 9);
+  await put(disk, 'y');
+  await assert.rejects(async () => from.part(0, 9), { name: 'NotReadableError' });
+  assert.equal(tab.state.dead, false);
+});
+
+test('a reader and the write that replaces its file take turns, and readers do not', async () => {
+  const gate = new ReadGate();
+  const seen = [];
+  const step = (name, ms) => async () => {
+    seen.push(name);
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    seen.push(`${name} ends`);
+  };
+  await Promise.all([
+    gate.run('/f', 'shared', step('one', 20)),
+    gate.run('/f', 'shared', step('two', 5)),
+    gate.run('/f', 'exclusive', step('move', 5)),
+    gate.run('/f', 'shared', step('three', 0)),
+  ]);
+  const order = ['one', 'two', 'two ends', 'one ends', 'move', 'move ends', 'three', 'three ends'];
+  assert.deepEqual(seen, order);
 });
 
 test('without room, a new file is empty again, and one with bytes keeps them', async () => {

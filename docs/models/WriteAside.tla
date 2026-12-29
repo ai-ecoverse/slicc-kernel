@@ -19,11 +19,15 @@
              tab can't cut it, as long as it is small: WebKit makes one system call of it, and killing
              it cut those of 16 MiB (#3093). FixOne: only up to IN_PLACE_BYTES, and at once. Over
              bytes that are there it would need a cut first (Cut), and A could end in between.
-             A tab that reads holds the lock slicc-grow:<path>, and Put waits for it (FixRead).
+
+   PRead     a file that was opened for reading is no snapshot in WebKit: its bytes are read later
+             (PBytes), at the length from before, whatever is there by then. So a tab that reads
+             holds the lock slicc-grow:<path> for both, and Put and Move wait for it (FixRead).
    Aside     A makes the hidden file, with half of its bytes; Fill writes the rest.
    Move      the hidden file takes the name, in one step. WebKit doesn't look whether F is open, or
-             there. A looks again right before (Again). While every kernel takes turns, that isn't
-             needed; it leaves an older kernel, or a page, less time to remove F unseen.
+             there, and puts the file inside if F is a folder. A looks again right before (Again).
+             While every kernel takes turns, that isn't needed; it leaves an older kernel, or a page,
+             less time to change F unseen.
    List/Drop a start lists the hidden files, asks which locks are held, and removes those of nobody.
 
    Whole: F never has half a file once nobody is writing it, and a file that had bytes is never empty.
@@ -92,7 +96,7 @@ Again == /\ alive /\ w = "again"
          /\ IF f = "none" THEN w' = "failed" /\ turn' = "none" /\ hid' = "none"
             ELSE w' = "move" /\ UNCHANGED <<turn, hid>>
          /\ UNCHANGED <<Fixed, Peer, Sweep, f, held, grow, alive>>
-Move == /\ alive /\ w = "move" /\ hid = "a" /\ f' = "a" /\ hid' = "none" /\ w' = "done"
+Move == /\ alive /\ w = "move" /\ (FixRead => grow = "none") /\ hid = "a" /\ f' = "a" /\ hid' = "none" /\ w' = "done"
         /\ turn' = "none"
         /\ UNCHANGED <<Fixed, Peer, Sweep, held, grow, alive>>
 Crash == /\ alive /\ (w = "put2" => ~FixOne)
@@ -117,8 +121,9 @@ PAct == /\ p = "act" /\ kind \in {"remove", "away", "onto"} /\ ~Open /\ PEnd /\ 
 PWrite == /\ p = "act" /\ kind = "write" /\ ~Open /\ PEnd /\ p' = "done" /\ f' = "p"
           /\ UNCHANGED <<Fixed, Sweep, saw, g, hid, held, grow, w, alive>>
 PRead == /\ p = "act" /\ kind = "read" /\ grow = "none" /\ grow' = "P" /\ p' = "bytes"
-         /\ UNCHANGED <<Fixed, Sweep, saw, g, f, hid, held, turn, w, alive>>
-PBytes == /\ p = "bytes" /\ saw' = f /\ p' = "done" /\ grow' = "none"
+         /\ saw' = f
+         /\ UNCHANGED <<Fixed, Sweep, g, f, hid, held, turn, w, alive>>
+PBytes == /\ p = "bytes" /\ saw' = (IF f \in {saw, "none"} THEN f ELSE "mixed") /\ p' = "done" /\ grow' = "none"
           /\ UNCHANGED <<Fixed, Sweep, g, f, hid, held, turn, w, alive>>
 
 (* a start in a third tab *)
@@ -135,7 +140,7 @@ Spec == Init /\ [][Next]_vars
 
 Writing == alive /\ w = "put2"
 Whole == ~Writing => f \in Whole1 \cup {"none"} \cup (IF had = "empty" THEN {"empty"} ELSE {})
-Seen == saw \in Whole1 \cup {"none"} \cup (IF had = "empty" THEN {"empty"} ELSE {})
+Seen == p = "done" => saw \in Whole1 \cup {"none"} \cup (IF had = "empty" THEN {"empty"} ELSE {})
 Gone == p = "done" /\ kind \in {"remove", "away"} => f = "none"
 Kept == p = "done" => /\ (kind = "away" => g # "none")
                       /\ (kind = "onto" /\ w \notin {"done", "put2"} => f = "x")
