@@ -4,6 +4,7 @@ import { copyByBytes } from '../fs/copy.ts';
 import { decodeText, nameError, namesItself, toOutsideName } from '../fs/name-bytes.ts';
 import { chain } from '../fs/owners.ts';
 import {
+  acrossLink,
   type BoundOptions,
   type CheckedDirectory,
   type CheckedParent,
@@ -1312,7 +1313,10 @@ class MountFs implements KernelFs {
         } catch (err) {
           const moved = await this.relinked(err, args, at);
           if (!moved) throw err;
-          return ((this as unknown as Record<string, Relinkable>)[name] as Relinkable)(...moved);
+          const again = (this as unknown as Record<string, Relinkable>)[name] as Relinkable;
+          return again.apply(this, moved).catch((failed: unknown) => {
+            throw acrossLink(failed);
+          });
         }
       };
     }
@@ -1390,7 +1394,9 @@ class MountFs implements KernelFs {
           ? normalizePath(moved.to + real.slice(moved.of.length))
           : real;
       });
-      return again(at, redirects + 1);
+      return again(at, redirects + 1).catch((failed: unknown) => {
+        throw acrossLink(failed);
+      });
     }
   }
 

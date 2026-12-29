@@ -79,6 +79,7 @@ import {
 import { manifestRoot, RenameManifest, storedStamps } from './rename-manifest.ts';
 import type { Room } from './room.ts';
 import {
+  acrossLink,
   askRoom,
   type BoundOptions,
   type CheckedParent,
@@ -2069,6 +2070,19 @@ export class OpfsFs implements KernelFs {
   }
 
   private async located(path: string, follow: boolean): Promise<Located> {
+    const walk = { path, crossed: false };
+    try {
+      return await this.locatedAlong(walk, follow);
+    } catch (err) {
+      throw walk.crossed ? acrossLink(err) : err;
+    }
+  }
+
+  private async locatedAlong(
+    walk: { readonly path: string; crossed: boolean },
+    follow: boolean
+  ): Promise<Located> {
+    const { path } = walk;
     let current = path;
     for (let hops = 0; hops <= MAX_LINKS; hops++) {
       await this.ignoreGenerated(current, path);
@@ -2080,6 +2094,7 @@ export class OpfsFs implements KernelFs {
         if (!link) throw err;
         if (link.path === current && !follow) return { path: current, link };
         if (this.rejectLinks) throw fsError('ELOOP', path);
+        walk.crossed = true;
         const stored = link.link as string;
         if (overPath(stored)) throw fsError('ENAMETOOLONG', link.path);
         const previous = current;

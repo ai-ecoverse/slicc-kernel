@@ -1,8 +1,9 @@
 import type { Cred } from '../kernel/cred.ts';
 import { access, R_OK } from './access.ts';
 import { decodeText } from './name-bytes.ts';
-import { physicalPathAsync } from './physical-path.ts';
+import { type AsyncLinkReader, physicalPathAsync } from './physical-path.ts';
 import {
+  crossedLink,
   directoryRef,
   type FsStat,
   fsError,
@@ -17,6 +18,7 @@ import {
 const S_IFDIR = 0o040000;
 const S_IFREG = 0o100000;
 const COMMAND = /^\/(?:usr\/)?bin\/([^/]+)$/;
+const GENERATED: ReadonlySet<string> = new Set(['/usr', '/bin', '/usr/bin']);
 export const BIN_ENTRY = /\/bin\/[^/]+$/;
 
 function missing(err: unknown): boolean {
@@ -39,9 +41,40 @@ function synthetic(directory: boolean, path: string): FsStat {
   };
 }
 
-export async function followLinks(fs: KernelFs, path: string, parentHops = 0): Promise<string> {
-  const st = await fs.lstat(path).catch(() => undefined);
-  return st?.isSymbolicLink ? physicalPathAsync(fs, path, true, parentHops) : path;
+function withGenerated(fs: KernelFs): AsyncLinkReader {
+  return {
+    readlink: (path) => fs.readlink(path),
+    lstat: (path) =>
+      fs.lstat(path).catch((err) => {
+        if (missing(err) && GENERATED.has(path)) return { isDirectory: true };
+        throw err;
+      }),
+  };
+}
+
+export interface FolderLinks {
+  mayBe(name: string): Promise<boolean>;
+  accepts(real: string): Promise<boolean>;
+}
+
+const ANY_MISSING: FolderLinks = { mayBe: async () => false, accepts: async () => true };
+
+export async function followLinks(
+  fs: KernelFs,
+  path: string,
+  parentHops = 0,
+  { mayBe, accepts } = ANY_MISSING
+): Promise<string> {
+  let linked = false;
+  const st = await fs.lstat(path).catch((err: unknown) => {
+    linked = crossedLink(err);
+  });
+  if (st?.isSymbolicLink) return physicalPathAsync(withGenerated(fs), path, true, parentHops);
+  if (st && (await mayBe(path.slice(path.lastIndexOf('/') + 1))))
+    linked = (await fs.realpath?.(path, true).catch(() => path)) !== path;
+  if (!linked) return path;
+  const real = await physicalPathAsync(withGenerated(fs), path, true).catch(() => path);
+  return (await accepts(real)) ? real : path;
 }
 
 export type UserCommandDir = (dir: string) => Promise<ReadonlySet<string> | undefined>;
@@ -177,9 +210,7 @@ export function withCommandDirs(
   }
 
   async function virtual(path: string): Promise<FsStat | undefined> {
-    if (path === '/usr' || path === '/bin' || path === '/usr/bin') {
-      return owned(synthetic(true, path));
-    }
+    if (GENERATED.has(path)) return owned(synthetic(true, path));
     const name = COMMAND.exec(path)?.[1];
     if (name !== undefined) {
       return (await names()).has(name) ? owned(synthetic(false, path)) : undefined;
