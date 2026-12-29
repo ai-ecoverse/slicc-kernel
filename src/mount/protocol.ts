@@ -40,6 +40,7 @@ export interface DriverAttr {
   gid?: number;
   readonly?: boolean;
   directoryKey?: string;
+  directoryScope?: string;
 }
 
 export type DriverLinkSource = Pick<DriverAttr, 'ino' | 'mode' | 'uid' | 'gid' | 'kind'>;

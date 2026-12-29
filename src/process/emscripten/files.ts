@@ -374,6 +374,11 @@ function fdUsage(ctx: EmContext, fd: number): SyncFsUsage | null {
 
 export function fdStat(ctx: EmContext, fd: number, seen = new Set<number>()): EmStat {
   const { fds } = ctx.host;
+  const dir = fds.find(fd);
+  if (dir?.type === 'dir' && heldDirectoryPath(dir.path)) {
+    unvisited(seen, fd);
+    return emStat(ctx, dir.path, fds.directoryStat(fd));
+  }
   const e = fds.get(fd);
   unvisited(seen, fd);
   if (e.type === 'dir')

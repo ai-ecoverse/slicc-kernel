@@ -30,6 +30,7 @@ import {
   roomLeft,
   type SyncFsBridgeStat,
   type SyncFsPosixBridge,
+  sameDirectory,
   withWriteHold,
 } from '../../realm/sync-fs-wire.ts';
 import type { ProcessSys } from '../kernel-streams.ts';
@@ -479,11 +480,13 @@ export class WasiFds {
         const state = this.kernel.call({ op: 'fd-directory-state', fd }) as {
           path: string;
           id: string;
+          key?: string;
           detached?: SyncFsBridgeStat;
         } | null;
         if (state) {
           e.held = true;
           e.heldId = state.id;
+          e.heldKey = state.key;
           e.path = state.path;
           if (state.detached) e.detached = state.detached;
         }
@@ -1046,6 +1049,45 @@ export class WasiFds {
 
   held: HeldCwd | undefined;
 
+  directoryStat(fd: number): SyncFsBridgeStat {
+    const e = this.find(fd);
+    if (e?.type !== 'dir') throw new WasiError(e ? 'ENOTDIR' : 'EBADF');
+    if (!heldDirectoryPath(e.path)) return e.detached ?? this.fs.stat(e.path);
+    const known = this.openedDirectory(fd, e);
+    if (e.detached) return e.detached;
+    if (known) {
+      try {
+        const st = this.fs.stat(known.path);
+        if (sameDirectory(known, st)) return st;
+      } catch (err) {
+        if (typeof (err as { code?: unknown })?.code !== 'string') throw err;
+      }
+    }
+    const opened = this.kernel.call({ op: 'fd-directory-stat', fd }) as SyncFsBridgeStat | null;
+    return opened ?? this.fs.stat(e.path);
+  }
+
+  private openedDirectory(
+    fd: number,
+    e: Extract<WasiEntry, { type: 'dir' }>
+  ): { path: string; id?: string | undefined; key?: string | undefined } | undefined {
+    if (e.preopen === undefined) {
+      try {
+        this.get(fd);
+      } catch (err) {
+        if ((err as { code?: unknown })?.code !== 'ENOENT') throw err;
+        return undefined;
+      }
+      return e.heldId === undefined ? undefined : { path: e.path, id: e.heldId, key: e.heldKey };
+    }
+    if (!this.cwdEntry(e)) return { path: e.path, id: e.rootId };
+    const cwd = this.kernel.call({ op: 'cwd-route' }) as {
+      root: string;
+      id: string;
+    } | null;
+    return cwd ? { path: cwd.root, id: cwd.id } : undefined;
+  }
+
   private cwdEntry(dir: Extract<WasiEntry, { type: 'dir' }>): boolean {
     return dir.preopen === '.' || dir.preopen === './';
   }
@@ -1312,7 +1354,7 @@ export class WasiFds {
       type: 'dir',
       path: real,
       ...(pathOnly && { pathOnly: true }),
-      ...(id !== undefined && { held: true as const, heldId: id }),
+      ...(id !== undefined && { held: true as const, heldId: id, heldKey: st.directoryKey }),
     };
     const seen = this.fs.changes?.renames();
     const fd = this.install(e, 3, id, id !== undefined ? parent : undefined);
@@ -1334,6 +1376,7 @@ export class WasiFds {
       pathOnly: true,
       held: true,
       heldId: e.heldId,
+      heldKey: e.heldKey,
       ...(e.detached && { detached: e.detached }),
     };
     const at = this.install(copy, 3, e.heldId, { fd, id: e.heldId, suffix: '' });

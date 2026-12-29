@@ -304,6 +304,7 @@ export type WasmSyscall = { rootVersion?: number } & (
   | { op: 'fd-search-dir'; fd: number; hold?: true }
   | { op: 'fd-directory-route'; fd: number; directoryLease?: true }
   | { op: 'fd-directory-state'; fd: number; full?: true; directoryLease?: true }
+  | { op: 'fd-directory-stat'; fd: number }
   | { op: 'fd-hold-dir'; path: string; id: string }
   | { op: 'fd-meta'; fd: number; meta: HeldMeta }
   | { op: 'fd-setfl'; fd: number; flags: number }
@@ -533,6 +534,7 @@ const PATH_FD_OPS: ReadonlySet<string> = new Set([
   'fd-search-dir',
   'fd-directory-route',
   'fd-directory-state',
+  'fd-directory-stat',
   'cwd-chdir',
 ]);
 
@@ -603,6 +605,7 @@ const SYSCALL_OPS: ReadonlySet<string> = new Set([
   'cwd-route',
   'cwd-parent',
   'fd-directory-state',
+  'fd-directory-stat',
   'fd-hold-dir',
   'fd-meta',
   'fd-setfl',
@@ -2955,6 +2958,8 @@ export class WasmProcess {
           kind: 'json',
           json: await this.directoryState(this.fds.get(req.fd), req.full),
         };
+      case 'fd-directory-stat':
+        return { ok: true, kind: 'json', json: await this.openedDirectoryStat(req.fd) };
       case 'fd-directory-route': {
         const held = directories.get(this.fds.get(req.fd));
         return {
@@ -3462,14 +3467,41 @@ export class WasmProcess {
   private async directoryState(file: OpenFile, full?: true) {
     const held = directories.get(file);
     if (!held) return null;
-    const st = await held.stat();
+    const st = await (full ? this.describe(held) : held.stat());
     return {
       path: held.meta.dir,
       id: held.id,
+      ...(held.key !== undefined && { key: held.key }),
       ...(full && file.file.pathOnly && { pathOnly: true }),
       ...(full && { stat: statJson(st) }),
       ...(held.meta.detached && { detached: statJson(st) }),
     };
+  }
+
+  private describe(dir: OpenDirectory): Promise<FsStat> {
+    const fs = this.heldFs();
+    return dir.describe(async (ref) => fs.statDirectory?.(ref));
+  }
+
+  private async openedDirectoryStat(fd: number) {
+    const file = this.fds.get(fd);
+    const held = directories.get(file);
+    if (held) return statJson(await this.describe(held));
+    const meta = file.file.heldMeta;
+    if (!meta || !('dir' in meta)) return null;
+    for (let attempt = 0; attempt < DIRECTORY_RETRIES; attempt++) {
+      const dir = this.namedDirectory(meta);
+      if (!dir) break;
+      try {
+        return statJson(await this.describe(dir));
+      } catch (err) {
+        const now = meta.rootId === undefined ? this.options.cwdRoute?.() : undefined;
+        const moved = now === null || (now !== undefined && now.root !== dir.meta.dir);
+        if ((err as { code?: unknown })?.code !== 'ENOENT' || !moved) throw err;
+      }
+    }
+    const cwd = meta.preopen === '.' || meta.preopen === './';
+    return (cwd && (await this.options.cwdCheck?.())?.stat) || null;
   }
 
   private async changeDirectory(path: string, fd: number | undefined, cancelled: AbortSignal) {

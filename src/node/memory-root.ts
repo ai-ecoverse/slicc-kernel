@@ -230,6 +230,7 @@ class MemoryDirectory {
   async getUniqueId(): Promise<string> {
     return entryId(this);
   }
+  readonly freeDirectoryIds = true;
   readonly kind = 'directory';
   name: string;
   parent: MemoryDirectory | null;

@@ -621,6 +621,13 @@ function mountedDirectory(attr: DriverAttr, path: string, mount: Mount) {
   return { [directoryRef]: ref };
 }
 
+function keyOf(attr: DriverAttr, mount: Mount): Pick<FsStat, 'directoryKey'> {
+  const { kind, directoryKey, directoryScope = '' } = attr;
+  if (kind !== 'directory' || !mount.caps.checkedChmod || directoryKey === undefined) return {};
+  if (attr.ino !== undefined && !attr.pathIno) return {};
+  return { directoryKey: `${directoryScope}:${directoryKey}` };
+}
+
 function statOf(attr: DriverAttr, path: string, mount: Mount): FsStat {
   const mtime = new Date(attr.mtime);
   return {
@@ -636,6 +643,7 @@ function statOf(attr: DriverAttr, path: string, mount: Mount): FsStat {
     ctime: mtime,
     ino: attr.ino ?? inodeOf(path),
     ...((attr.ino === undefined || attr.pathIno) && { pathIno: true as const }),
+    ...keyOf(attr, mount),
     ...(!inodeless(mount, attr) && attr.nlink !== undefined ? { nlink: attr.nlink } : {}),
     dev: mount.dev,
     ...(readonly(mount) || attr.readonly === true ? { readonly: true } : {}),
@@ -1248,6 +1256,10 @@ class MountFs implements KernelFs {
 
   bindsDirectory(path: string): boolean {
     return this.base.chmodDirectory !== undefined || this.at(path) !== undefined;
+  }
+
+  async statDirectory(ref: object): Promise<FsStat | undefined> {
+    return directoryRefs.has(ref) ? undefined : this.base.statDirectory?.(ref);
   }
 
   chmodsByPath(path: string): boolean {
