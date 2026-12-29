@@ -2,7 +2,7 @@ import type { Rights } from './kept-rights.ts';
 import type { MetaEntry, MetaUpdate } from './meta.ts';
 import { ROOT_OWNER } from './owners.ts';
 
-type Arriving = NonNullable<MetaEntry['arriving']>;
+export type Arriving = NonNullable<MetaEntry['arriving']>;
 type Perm = Pick<Rights, 'uid' | 'gid'> & { mode: number };
 
 const OPEN = 0o755;
@@ -143,6 +143,44 @@ export function olderTopAlone(to: string, handed: readonly Handed[]): Handed[] {
   return [{ path: to, rights: ownerOnly(top?.rights) }];
 }
 
+export function sentFolder(
+  from: string,
+  ino: number,
+  rows: readonly MetaEntry[],
+  owner: Rights | undefined
+): Arriving {
+  const source = rows.find(({ path }) => path === from);
+  return {
+    from,
+    ino: source?.ino ?? ino,
+    folder: { rows: rows.length, owner: rightsOf(owner) },
+  };
+}
+
+export function sentWhole({ from, ino, folder }: Arriving, rows: readonly MetaEntry[]): boolean {
+  const source = rows.find(({ path }) => path === from);
+  const same = source?.link === undefined && (source?.ino ?? ino) === ino;
+  return same && folder !== undefined && rows.length >= folder.rows;
+}
+
+export function untouched(
+  to: string,
+  handed: readonly Handed[],
+  rows: readonly MetaEntry[]
+): boolean {
+  const given = handed.filter(({ path }) => path !== to);
+  const found = new Map(
+    rows
+      .filter((row) => row.path !== to && (row.link !== undefined || hasRights(row)))
+      .map((row) => [row.path, row])
+  );
+  if (found.size === 0) return true;
+  return (
+    found.size === given.length &&
+    given.every(({ path, rights }) => sameRights(found.get(path), rights))
+  );
+}
+
 export function leavesOpen(
   to: string,
   handed: readonly Handed[],
@@ -157,7 +195,7 @@ export const leftRights = (to: string, handed: readonly Handed[]): Rights =>
   topAlone(to, handed)[0]?.rights ?? {};
 
 export function handOver(
-  { path, rights }: Handed,
+  { path, rights, arriving }: Given,
   staged: boolean,
   before: Map<string, MetaEntry | undefined>
 ): MetaUpdate {
@@ -165,7 +203,7 @@ export function handOver(
     path,
     change: (entry) => {
       before.set(path, entry);
-      return withRights(path, entry, rights, staged);
+      return { ...withRights(path, entry, rights, staged), ...(arriving && { arriving }) };
     },
   };
 }

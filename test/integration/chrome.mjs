@@ -19,7 +19,7 @@ const options = {
     : {}),
 };
 
-export const launch = (args = []) => start({ ...options, args });
+export const launch = (args = [], more = {}) => start({ ...options, ...more, args });
 
 const real = (path) => {
   try {

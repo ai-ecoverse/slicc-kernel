@@ -44,6 +44,10 @@ export interface MetaEntry {
       mtime?: number;
       sent?: { size: number; mtime: number };
     };
+    folder?: {
+      rows: number;
+      owner: { uid?: number; gid?: number; mode?: number };
+    };
   };
   rename?: {
     from: string;

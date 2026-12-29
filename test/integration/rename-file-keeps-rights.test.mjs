@@ -437,7 +437,6 @@ for (const [where, route] of ROUTES)
       [0o400, 0o040, 0o004].reduce((mode, bit, i) => ((bits >> i) & 1 ? mode | bit : mode), 0)
     );
     const wrong = [];
-    const tabs = { name: crypto.randomUUID(), locks: sharedLocks() };
     for (const uid of [ALICE.uid, BOB.uid])
       for (const gid of [TEAM, TEAM + 1])
         for (const mode of READ)
@@ -445,6 +444,7 @@ for (const [where, route] of ROUTES)
             const owner = { uid: ALICE.uid, gid: TEAM, mode };
             const over = { uid, gid, mode: had };
             const each = { from: '/srv/old', owner, over };
+            const tabs = { name: crypto.randomUUID(), locks: sharedLocks() };
             const { meta, start } = await prepared(t, route, each, new MemoryMeta(), tabs);
             const reached = Promise.withResolvers();
             const fs = start(

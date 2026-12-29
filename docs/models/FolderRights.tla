@@ -1,5 +1,5 @@
 ---- MODULE FolderRights ----
-(* A folder that is renamed by copying never shows its files to others, under the new name (#2928) or
+(* A folder that is renamed never shows its files to others, under the new name (#2928) or
    the old one (#2955), whatever the metadata store refuses, wherever the kernel stops, and after the
    next start. No start deletes a file of it, or one that a program has put in its way (#2970).
 
@@ -13,6 +13,7 @@
            the rows go from O to N (Commit), then the files from S to N.
            "swap": over an empty folder, by native moves (swapNative): the empty folder goes to S,
            then O to N in one step.
+           "native": to a free name, by one native move (handFolder). There is no journal.
    Moves   the files move one by one, as in Chrome; else they are copied and O keeps its own.
 
    A row: here, vac (a mark where nothing is, or nothing is known yet), own (its rights), num (whose
@@ -77,6 +78,27 @@
               one that fails hides nothing more. What it holds in memory for S isn't O's row: the rows
               don't move again once N has O's number (FixNumber).
 
+   The steps of "native" (#2976):
+     NHand    as Hand, and N's row also says that the folder comes from O, with O's number and how many
+              rows are stored for it (sent, sentFolder, FixSent). It is the same row, not one more.
+     NMove    the native move, or it fails (TakeBack). NCommit: meta.move. If the store refuses that, the
+              folder moves back (NBack, moveBack), and N's row is taken back; or it can't, and waits at N.
+     NChmod   while it waits, root gives N a mode or owner, which ends sent (arrived, FixChosen).
+     NInside  somebody makes a file in it that has a row. NMake: another folder takes the name O, and may
+              be removed again. The kernel that knows that N waits refuses that (EBUSY, sentFrom), but
+              another tab doesn't. The rows of the folder at O are gone then, or, if nothing was stored for it,
+              can't be told from those of the new one (like). NAgain: N is renamed again, which would
+              drop sent, so it is EBUSY (FixBusy).
+     NBoot    the start finishes what sent says (finishFolder): O's rows move to N, as in NCommit. Not
+              if some of them are gone (FixWhole, sentWhole), if somebody has made something at N
+              (FixInside, untouched) or if there is something at O (FixTaken): then N stays as it is, for
+              good. A start that is refused leaves the rows at O, though nothing is there (FixWaits). So
+              does one with other tabs, and no tab that looks at N finishes it, as one does for a file
+              (takeOver, FileRights): sent names no tab. An older kernel's start (saved = "older") removes
+              O's rows or some of them.
+   Returned: if none of that has come between, the folder is as before or renamed, once no row has sent.
+   Chosen: no start undoes the mode or owner that root gave it.
+
    Private: while calls are served, a folder at N or S that has files and isn't hidden has the rights
    of O, is closed, or has those its owner gave it since. So has O once its row has moved, while the
    files that were copied are still there. With Upgrade this is so from the first start on.
@@ -88,8 +110,8 @@
    only for an older kernel in another tab, which doesn't.
 
    Left out: files and folders below the folder, whose rights go in the same write, or, in a store
-   that takes only one row at a time, before the folder's own (giveRights); a rename by one
-   native move onto a free name, which has no journal (InodeNumbers); a single file (FileRights). The
+   that takes only one row at a time, before the folder's own (giveRights); a single file (FileRights); for
+   "native", a folder above that is renamed while N waits (EBUSY too, handRights). The
    quota's "unmoved" (UserQuota), listings (RenameListing), cleaning (RenameJournal), records of older
    kernels but for Upgrade, an older kernel's stop between its two records and its second replay
    (Retries; both lose what this one keeps, so FolderRightsOlder has one start of it), tabs with an
@@ -99,20 +121,26 @@
    writes a file at N which S still has, which the replay copies over (#2424); and that reconcile()
    keeps the rows of a rename that waits, or waits for another (deferred).
 
-   Bounds: two files, Stops stops, one Chmod, one Put, one PutOld.
+   Bounds: two files, Stops stops, one Chmod, one Put, one PutOld. The guards of "native" are TRUE but
+   where a configuration replaces them by Off.
 
    Code (compared with this model; `npm run models -- --stamp FolderRights` after comparing again):
      src/fs/handed-rights.ts handedRights 1152e846
-     src/fs/handed-rights.ts handOver 43264be1
+     src/fs/handed-rights.ts handOver cd1f0080
      src/fs/handed-rights.ts topAlone 82df0433
      src/fs/handed-rights.ts covered 3b441f45
      src/fs/handed-rights.ts leftRights 88bdff0b
      src/fs/handed-rights.ts takeBack d1bca5e0
+     src/fs/handed-rights.ts sentFolder 31c62c46
+     src/fs/handed-rights.ts sentWhole 9753ce0f
+     src/fs/handed-rights.ts untouched 2c697c92
+     src/fs/handed-rights.ts arrived 70c0acf7
      src/fs/handed-rights.ts withRights 54126db9
      src/fs/opfs.ts stagedFolder a5654b4c
      src/fs/opfs.ts takesWhatIsAt cd2daff5
      src/fs/opfs.ts OpfsFs.temporary f97220e8
-     src/fs/opfs.ts OpfsFs.awaited 6e9b93b2
+     src/fs/opfs.ts OpfsFs.awaited fafef283
+     src/fs/opfs.ts OpfsFs.sentFrom a071e7df
      src/fs/opfs.ts OpfsFs.tryAgain 81b5b013
      src/fs/opfs.ts OpfsFs.finishLeft 89f7c75f
      src/fs/opfs.ts OpfsFs.finishAgain 5018f049
@@ -121,7 +149,13 @@
      src/fs/opfs.ts OpfsFs.placeFor 6cd157fe
      src/fs/opfs.ts OpfsFs.rowsFirst cc00d673
      src/fs/opfs.ts OpfsFs.moveTo 1663f574
-     src/fs/opfs.ts OpfsFs.handRights 9b06b779
+     src/fs/opfs.ts OpfsFs.handRights f0089700
+     src/fs/opfs.ts OpfsFs.handFolder 9c315771
+     src/fs/opfs.ts OpfsFs.moveBack b14c82b6
+     src/fs/opfs.ts OpfsFs.finishArrivals 1537b66e
+     src/fs/opfs.ts OpfsFs.finishArrival da74da77
+     src/fs/opfs.ts OpfsFs.finishFolder c9d74f3e
+     src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
      src/fs/opfs.ts OpfsFs.giveRights fb1edcc1
      src/fs/opfs.ts OpfsFs.holdMissing e322df67
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
@@ -145,6 +179,15 @@ CONSTANTS Mode, Existing, Moves, Stops, FixHand, FixStaged, FixBack, FixMark, Fi
 
 ASSUME Mode \in {"staged", "swap"} => Existing
 
+Off == FALSE
+FixSent == TRUE
+FixWaits == TRUE
+FixWhole == TRUE
+FixInside == TRUE
+FixTaken == TRUE
+FixBusy == TRUE
+FixChosen == TRUE
+
 Files == {1, 2}
 O == "old"
 N == "new"
@@ -152,8 +195,9 @@ S == "side"
 Names == {O, N, S}
 T == IF Mode = "staged" THEN S ELSE N
 
-None == [here |-> FALSE, vac |-> FALSE, own |-> "root", num |-> "none", links |-> FALSE, com |-> FALSE]
-Real == [here |-> TRUE, vac |-> FALSE, own |-> "src", num |-> "src", links |-> TRUE, com |-> FALSE]
+None == [here |-> FALSE, vac |-> FALSE, own |-> "root", num |-> "none", links |-> FALSE, com |-> FALSE,
+         sent |-> FALSE]
+Real == [None EXCEPT !.here = TRUE, !.own = "src", !.num = "src", !.links = TRUE]
 Empty == [Real EXCEPT !.own = "tgt", !.num = "tgt", !.links = FALSE]
 Mark == [None EXCEPT !.here = TRUE, !.vac = TRUE, !.num = "fresh"]
 Committed == [Mark EXCEPT !.com = TRUE]
@@ -185,7 +229,7 @@ Failed ==
 
 Second == /\ j2' = "copy" /\ rep' = TRUE /\ home' = (FixHome /\ ~Older)
 Intend ==
-  /\ pc = "start"
+  /\ pc = "start" /\ Mode # "native"
   /\ IF full THEN /\ pc' = "idle" /\ UNCHANGED <<j1, j2, saved, rep, home>>
      ELSE /\ saved' = row[N].own
           /\ j1' = IF Mode = "staged" /\ FixPair /\ ~Older THEN "none" ELSE "copy"
@@ -455,7 +499,7 @@ PutOld == /\ Waits /\ tenant = "none" /\ Free(O)
 Retry == /\ Retries /\ ~Older /\ pc = "idle" /\ (j1 # "none" \/ j2 # "none") /\ pc' = "boot" /\ replay' = TRUE /\ look' \in BOOLEAN
          /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, hidden, held, full, stops, usr, rep, home, goal, guest, tenant>>
 Boot ==
-  /\ pc = "boot"
+  /\ pc = "boot" /\ Mode # "native"
   /\ LET first == IF j1 = "none" THEN After
                   ELSE IF Mode = "swap"
                        THEN IF row[N].num = "src" THEN "cleanswap"
@@ -472,7 +516,75 @@ Boot ==
                                \/ (j2 = "copy" /\ row[goal].num # "src" /\ n = goal /\ ~home)}
   /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, hidden, full, stops, usr, plan>>
 
-Next == \/ Intend \/ Intend2 \/ Aside \/ Hand \/ HandFail \/ Copy \/ CopyFail \/ Back \/ TakeBack \/ Retire
+Sent == row[N].sent
+NHand ==
+  /\ pc = "start"
+  /\ IF full THEN pc' = "idle" /\ UNCHANGED <<row, before>>
+     ELSE /\ before' = row[N] /\ pc' = "nmove"
+          /\ \E own \in Given : row' = [row EXCEPT ![N] = [Handed(N, own, FALSE) EXCEPT !.sent = FixSent]]
+  /\ UNCHANGED <<files, dir, tgt, j1, j2, saved, replay, hidden, held, full, stops, usr, plan>>
+NMove ==
+  /\ pc = "nmove"
+  /\ \/ /\ pc' = "ncommit"
+        /\ files' = [files EXCEPT ![O] = {}, ![N] = Files]
+        /\ dir' = [dir EXCEPT ![O] = FALSE, ![N] = TRUE]
+     \/ pc' = "takeback" /\ UNCHANGED <<files, dir>>
+  /\ UNCHANGED <<tgt, row, j1, j2, saved, before, replay, hidden, held, full, stops, usr, plan>>
+NCommit ==
+  /\ pc = "ncommit"
+  /\ IF full THEN pc' = "nback" /\ UNCHANGED row
+     ELSE pc' = "idle" /\ row' = [row EXCEPT ![N] = row[O], ![O] = Mark]
+  /\ UNCHANGED <<files, dir, tgt, j1, j2, saved, before, replay, hidden, held, full, stops, usr, plan>>
+NBack ==
+  /\ pc = "nback"
+  /\ \/ /\ pc' = "takeback"
+        /\ files' = [files EXCEPT ![O] = Files, ![N] = {}]
+        /\ dir' = [dir EXCEPT ![O] = TRUE, ![N] = FALSE]
+     \/ pc' = "idle" /\ UNCHANGED <<files, dir>>
+  /\ UNCHANGED <<tgt, row, j1, j2, saved, before, replay, hidden, held, full, stops, usr, plan>>
+
+Waiting == pc = "idle" /\ files[N] # {} /\ row[N].num # "src"
+NChmod ==
+  /\ Waiting /\ ~full /\ ~usr
+  /\ usr' = TRUE /\ row' = [row EXCEPT ![N].own = "usr", ![N].sent = @ /\ ~FixChosen]
+  /\ UNCHANGED <<files, dir, tgt, j1, j2, saved, before, pc, replay, hidden, held, full, stops, plan>>
+NInside ==
+  /\ Waiting /\ guest = "none" /\ guest' = "inside"
+  /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, rep, home, goal, tenant, look>>
+NMake ==
+  /\ Waiting /\ tenant = "none" /\ ~full
+  /\ tenant' \in {"theirs", "was"}
+  /\ dir' = [dir EXCEPT ![O] = tenant' = "theirs"]
+  /\ IF tenant' = "was" THEN row' = [row EXCEPT ![O] = None]
+     ELSE \E like \in BOOLEAN :
+            row' = [row EXCEPT ![O] = IF like THEN [Guest EXCEPT !.num = "src", !.links = TRUE] ELSE Guest]
+  /\ UNCHANGED <<files, tgt, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, rep, home, goal, guest, look>>
+NAgain ==
+  /\ Waiting /\ Sent /\ ~FixBusy
+  /\ row' = [row EXCEPT ![N].sent = FALSE]
+  /\ UNCHANGED <<files, dir, tgt, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, plan>>
+
+Lost == {[row EXCEPT ![O] = None], [row EXCEPT ![O].links = FALSE]}
+Whole == row[O].num = "src" /\ row[O].links
+Stays == \/ (FixWhole /\ ~Whole) \/ (FixInside /\ guest = "inside") \/ (FixTaken /\ dir[O])
+Arrives == [row EXCEPT ![O] = Mark, ![N] = [Real EXCEPT !.own = IF Whole THEN "src" ELSE "open"]]
+Alone == [row EXCEPT ![N].sent = FALSE, ![O] = IF dir[O] THEN @ ELSE None]
+NBoot ==
+  /\ pc = "boot" /\ Mode = "native" /\ pc' = "idle" /\ replay' = FALSE
+  /\ \/ UNCHANGED <<row, guest, tenant, saved>>
+     \/ /\ full /\ Sent /\ ~FixWaits /\ row' \in Lost /\ UNCHANGED <<guest, tenant, saved>>
+     \/ /\ ~full /\ files[N] = {} /\ row' = [row EXCEPT ![N] = None] /\ UNCHANGED <<guest, tenant, saved>>
+     \/ /\ ~full /\ files[N] # {} /\ row[N].num # "src" /\ (~Sent \/ Stays)
+        /\ row' = Alone /\ UNCHANGED <<guest, tenant, saved>>
+     \/ /\ ~full /\ files[N] # {} /\ Sent /\ ~Stays
+        /\ row' = Arrives /\ saved' = "arrived"
+        /\ guest' = (IF guest = "inside" THEN "gone" ELSE guest)
+        /\ tenant' = (IF tenant = "theirs" THEN "gone" ELSE tenant)
+     \/ /\ files[N] # {} /\ Sent /\ ~dir[O] /\ row' \in Lost /\ saved' = "older" /\ UNCHANGED <<guest, tenant>>
+  /\ UNCHANGED <<files, dir, tgt, j1, j2, before, hidden, held, full, stops, usr, rep, home, goal, look>>
+Natives == Mode = "native" /\ (NHand \/ NMove \/ NCommit \/ NBack \/ NChmod \/ NInside \/ NMake \/ NAgain \/ NBoot)
+
+Next == \/ Natives \/ Intend \/ Intend2 \/ Aside \/ Hand \/ HandFail \/ Copy \/ CopyFail \/ Back \/ TakeBack \/ Retire
         \/ Drop \/ Commit \/ CommitHeld \/ CommitRefused \/ Again \/ Release \/ Clean \/ Hand2 \/ Hand2Fail \/ Copy2 \/ Copy2Fail \/ Mark2 \/ Release2
         \/ Clean2 \/ Place \/ PlaceFail \/ CommitSwap \/ CleanSwap \/ UnSwap
         \/ Fill \/ Room \/ Chmod \/ Put \/ PutOld \/ Stop \/ Retry \/ Boot
@@ -496,9 +608,13 @@ Settled == (pc = "idle" /\ j1 = "none" /\ j2 = "none") =>
              /\ files[S] = {} /\ (dir[S] => tgt = S) /\ ~(row[S].here /\ ~row[S].vac)
 Kept == /\ \A f \in Files : \E n \in Names : f \in files[n]
         /\ guest # "gone" /\ tenant # "gone"
-        /\ tenant = "theirs" => dir[O] /\ row[O] = Guest
+        /\ tenant = "theirs" => dir[O] /\ (row[O] = Guest \/ (Mode = "native" /\ row[O].own = "guest"))
         /\ (guest = "theirs" /\ (home \/ Upgrade = 0)) => dir[N] /\ row[N].num # "src" /\ N \notin held
 Named == files[S] # {} => j2 # "none"
+Returned == (pc = "idle" /\ ~Sent /\ ~usr /\ guest = "none" /\ tenant = "none" /\ saved # "older") =>
+              AsBefore \/ Renamed
+Chosen == usr => View(N) = "usr"
+NotArrived == saved # "arrived"
 NotRenamed == ~(pc = "idle" /\ stops > 0 /\ j1 = "none" /\ j2 = "none" /\ Renamed)
 NotUnfinished == ~(pc = "idle" /\ j1 # "none" /\ files[T] # {} /\ T \notin hidden)
 NotHome == ~(pc = "idle" /\ j1 = "none" /\ j2 = "none" /\ goal = O /\ files[O] = Files)

@@ -155,7 +155,7 @@ async function settled(fs, meta, existing, ino) {
 for (const [where, route] of ROUTES)
   for (const [target, existing] of TARGETS)
     for (const [store, open] of Object.entries(STORES))
-      test(`a folder renamed to ${target} has its owner and mode when the store refuses to move its metadata, and a later start finishes it: ${where}, ${store}`, async (t) => {
+      test(`a folder renamed to ${target} has its owner and mode when the store refuses to move its metadata, and ${journaled(route, existing) ? 'a later start finishes it' : 'is whole again at its old name'}: ${where}, ${store}`, async (t) => {
         const { meta, start } = await prepared(t, route, existing, { meta: await open(t) });
         const full = guarded(meta, (name) => {
           if (name === 'move') throw refused();
@@ -163,18 +163,21 @@ for (const [where, route] of ROUTES)
         const fs = start(full);
         const { ino } = await fs.stat('/srv/old');
         await assert.rejects(fs.rename('/srv/old', '/srv/new'), { code: 'ENOSPC' });
-        assert.deepEqual((await placed(fs)).sort(), Object.keys(TREE).sort());
+        const ends = journaled(route, existing) ? 'new' : 'old';
+        const kept = async (each) => {
+          if (ends === 'old') assert.equal(await settled(each, meta, existing, ino), 'old');
+          else assert.deepEqual((await placed(each)).sort(), Object.keys(TREE).sort());
+        };
+        await kept(fs);
 
         const still = start(full);
         await still.reconcile();
-        assert.deepEqual((await placed(still)).sort(), Object.keys(TREE).sort());
+        await kept(still);
 
         const later = start(meta);
         await due(meta);
         await later.reconcile();
-        if (journaled(route, existing))
-          assert.equal(await settled(later, meta, existing, ino), 'new');
-        else assert.deepEqual((await placed(later)).sort(), Object.keys(TREE).sort());
+        assert.equal(await settled(later, meta, existing, ino), ends);
       });
 
 async function watched(root, fs, moves) {
@@ -306,7 +309,7 @@ for (const [where, route] of ROUTES)
 
 for (const [where, route] of ROUTES)
   for (const [target, existing] of TARGETS)
-    test(`a rename to ${target} with few free metadata rows whose move is refused leaves the new folder, which holds files of more than one owner, closed to everybody, also after a start that is refused too, until a later start finishes it: ${where}`, async (t) => {
+    test(`a rename to ${target} with few free metadata rows whose move is refused ${journaled(route, existing) ? 'leaves the new folder, which holds files of more than one owner, closed to everybody, also after a start that is refused too, until a later start finishes it' : 'leaves the folder, which holds files of more than one owner, whole at its old name'}: ${where}`, async (t) => {
       const { meta, start } = await prepared(t, route, existing);
       const fs = start(
         guarded(meta, (name) => {
@@ -316,18 +319,21 @@ for (const [where, route] of ROUTES)
       const { ino } = await fs.stat('/srv/old');
       await leave(meta, route.room[Number(existing)]);
       await assert.rejects(fs.rename('/srv/old', '/srv/new'), { code: 'ENOSPC' });
-      assert.equal(await closed(fs, [LEFT]), 1);
+      const ends = journaled(route, existing) ? 'new' : 'old';
+      const kept = async (each) => {
+        if (ends === 'old') assert.equal(await settled(each, meta, existing, ino), 'old');
+        else assert.equal(await closed(each, [LEFT]), 1);
+      };
+      await kept(fs);
       for (let i = 0; i < 2; i++) {
         const full = start(guarded(meta, refuse));
         await full.reconcile();
-        assert.equal(await closed(full, [LEFT]), 1);
+        await kept(full);
       }
       meta.limit = Number.POSITIVE_INFINITY;
       const later = start();
       await later.reconcile();
-      if (journaled(route, existing))
-        assert.equal(await settled(later, meta, existing, ino), 'new');
-      else assert.equal(await closed(later, [LEFT]), 1);
+      assert.equal(await settled(later, meta, existing, ino), ends);
     });
 
 for (const [where, route] of ROUTES.filter(([, { channel }]) => channel))
@@ -472,10 +478,9 @@ for (const [where, route] of ROUTES)
           meta.limit = Number.POSITIVE_INFINITY;
           const later = start();
           await later.reconcile();
-          if (journaled(route, existing)) ends.add(await settled(later, meta, existing, ino));
-          else await shut(later);
+          ends.add(await settled(later, meta, existing, ino));
         }
-        if (journaled(route, existing)) assert.deepEqual([...ends].sort(), ['new', 'old']);
+        assert.deepEqual([...ends].sort(), ['new', 'old']);
       });
 
 for (const [where, route] of ROUTES.filter(([, { moves }]) => moves !== 'all'))
@@ -544,9 +549,10 @@ test('a folder whose owner comes from its parent keeps it under another one', as
       })
     );
     await assert.rejects(full.rename('/home/alice/plain', '/srv/plain'), { code: 'ENOSPC' });
+    const at = moves === 'all' ? '/home/alice/plain' : '/srv/plain';
     for (const each of [full, start()]) {
       await each.reconcile();
-      for (const path of ['/srv/plain', '/srv/plain/f'])
+      for (const path of [at, `${at}/f`])
         assert.match(await rights(each, path), /^1000:1000 /, `${path} ${moves}`);
     }
     assert.deepEqual([ROOT.uid, ROOT.gid].join(':'), (await rights(full, '/srv')).split(' ')[0]);

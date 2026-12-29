@@ -21,9 +21,8 @@
               and the open of a file that was there waits for the other tabs to hear. Without
               access handles W takes the lock whenever another tab is there (FixStreamLock).
               append and truncate always do (ending).
-   Write      W's bytes land. A write past the end on an access handle writes its last byte first,
-              so that one that doesn't fit changes nothing (accessed), and then all of them, that
-              byte too. Both are in W's one cell: what G does in between, W writes over.
+   Write      W's bytes land, in order, the ones past the end before the ones inside it
+              (accessed). They are W's one cell: what G does in between, W writes over.
               Before them W waits for the readers of the file (OpfsFs.lengthening, GrowRead), who
               never wait for the append lock, so this only makes the write later.
 
@@ -41,14 +40,15 @@
    Writers of the same kernel queue per file for the same span (OpfsFs.streamed), which is the
    same as the lock here.
 
-   Left out: with access handles, a whole-file write, since a writable stream and an access handle
+   Left out: a write the disk refuses, which cuts the file back to the size it had (cutBack,
+   GrowRead); with access handles, a whole-file write, since a writable stream and an access handle
    exclude each other in the browser; and a rename over the name, which gives the name another
    file, which G doesn't have open.
 
    Bounds: one grow, one record.
 
    Code (compared with this model; `npm run models -- --stamp GrowFile` after comparing again):
-     src/fs/opfs.ts accessed 793075b8
+     src/fs/opfs.ts accessed 203db6b3
      src/fs/opfs.ts positioned 2669c0c0
      src/fs/opfs.ts OpfsFs.contents ecac3a54
      src/fs/opfs.ts OpfsFs.streamed f6265265

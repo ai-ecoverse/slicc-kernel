@@ -86,8 +86,8 @@
      src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4
      src/fs/opfs.ts OpfsFs.cleanSource 2579776e
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
-     src/fs/opfs.ts OpfsFs.finishArrivals 9aec77da
-     src/fs/opfs.ts OpfsFs.finishArrival 3a0cf850
+     src/fs/opfs.ts OpfsFs.finishArrivals 1537b66e
+     src/fs/opfs.ts OpfsFs.finishArrival da74da77
      src/fs/opfs.ts OpfsFs.land 4003058d
      src/fs/opfs.ts OpfsFs.seen f324be58
      src/fs/opfs.ts OpfsFs.takeOver a38f10a7
@@ -96,7 +96,7 @@
      src/fs/opfs.ts OpfsFs.changeRights 0fc56729
      src/fs/opfs.ts OpfsFs.steady fcef3c25
      src/fs/remote.ts RemoteWatch.ifGone eb89413c
-     src/fs/opfs.ts OpfsFs.reconcile f754c117
+     src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
      src/fs/opfs.ts OpfsFs.chmod 4f8a53ee
      src/fs/opfs.ts OpfsFs.chmodIdentified 199864b8
      src/fs/opfs.ts OpfsFs.chown cfd0d958

@@ -219,7 +219,7 @@ for (const [name, holdFiles] of [
 test('a tab that reads a file by name or copies it while another tab writes past its end gets the finished write, not zeros', {
   timeout: 600_000,
 }, async (t) => {
-  const { page } = await booted(chrome, t, { worker: `${SLOW_HEAD}&ms=3000` });
+  const { page } = await booted(chrome, t, { worker: `${SLOW_HEAD}&halves&ms=3000` });
   await installPackage(page, 'wasix-python', { skip: /^lib\/libpython[^/]*\.a$/ });
   await installPackage(page, 'wasm-coreutils');
   await page.evaluate(
