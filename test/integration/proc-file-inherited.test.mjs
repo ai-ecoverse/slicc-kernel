@@ -103,6 +103,14 @@ for (const [how, options] of MODES)
       assert.deepEqual(await bash(VERSION, 'python3 /tmp/read.py 13 34 <&34'), [LINUX]);
       assert.deepEqual(await bash(VERSION, 'python3 /tmp/read.py 13 34 34<&-'), ['errno 8']);
     });
+    await t.test('one link, in a forked subshell and in bash after the fork', async () => {
+      for (const line of ['(X; true)', '(true); X']) {
+        const links = line.replace('X', "stat -L -c '%h %a' /proc/self/fd/34");
+        assert.deepEqual(await bash(VERSION, links), ['1 444'], line);
+        const [shown] = await bash(VERSION, line.replace('X', 'python3 /tmp/stat.py'));
+        assert.equal(shown, '100444 1 /proc/version', line);
+      }
+    });
     await t.test('its mode and name, and only for reading', async () => {
       assert.deepEqual(await bash(VERSION, 'python3 /tmp/stat.py'), [
         '100444 1 /proc/version',

@@ -166,6 +166,7 @@ import {
   SIG,
   type SigInfo,
   sigbit,
+  signalsIn,
 } from './signals.ts';
 import { KernelSocket, LoopbackNet } from './socket.ts';
 import { socketNames } from './socket-nodes.ts';
@@ -419,7 +420,7 @@ export type WasmSyscall = { rootVersion?: number } & (
   | { op: 'binfmt-list' }
   | ({ op: 'mount' } & MountCall)
   | { op: 'umount'; target: string; flags: number }
-  | { op: 'proc-exec'; pid: number }
+  | { op: 'proc-exec'; pid: number; pending?: number; tid?: number }
   | { op: 'proc-identity' }
   | { op: 'proc-setpgid'; pid: number; pgid: number }
   | { op: 'proc-getpgid'; pid: number }
@@ -1269,9 +1270,35 @@ export class WasmProcess {
     );
     if (deathSignal !== undefined) this.onDeath(pgid === 0 || session ? -pid : pid, deathSignal);
     if (!exec) return pid;
-    if (this.killed) void Promise.allSettled([this.options.kill?.(pid, SIG.KILL)]);
+    if (this.killed || this.dying || this.exited)
+      void Promise.allSettled([this.options.kill?.(pid, SIG.KILL)]);
     else this.adoptExec(pid);
     return pid;
+  }
+
+  private async awaitExec(
+    req: Extract<WasmSyscall, { op: 'proc-exec' }>
+  ): Promise<[number, number]> {
+    this.adoptExec(req.pid);
+    this.passPending(req.pid, req.pending ?? 0, req.tid);
+    this.options.jobs?.exec(this.pid, req.pid);
+    this.options.directoryTickets?.close();
+    await this.fds.closeAll();
+    try {
+      const waited = await this.children.wait(req.pid, false);
+      const termsig = waited[1] & 0x7f;
+      if (termsig) this.execTermsig = termsig;
+      return waited;
+    } finally {
+      this.execChild = undefined;
+    }
+  }
+
+  private passPending(pid: number, pending: number, tid = MAIN_TID): void {
+    for (const sig of signalsIn(pending)) {
+      const info = this.takeSigInfo(sig, tid) ?? undefined;
+      void Promise.allSettled([this.options.kill?.(pid, sig, info)]);
+    }
   }
 
   spawnFrame(attrs: SpawnAttributes, cwd: string): SpawnFrame {
@@ -4151,22 +4178,9 @@ export class WasmProcess {
         return this.selfKill(req);
       case 'proc-identity':
         return { ok: true, kind: 'json', json: (await this.options.identity?.()) ?? null };
-      case 'proc-exec': {
+      case 'proc-exec':
         this.blocks.get(cancelled)?.();
-        this.adoptExec(req.pid);
-        this.options.jobs?.exec(this.pid, req.pid);
-
-        this.options.directoryTickets?.close();
-        await this.fds.closeAll();
-        try {
-          const waited = await this.children.wait(req.pid, false);
-          const termsig = waited[1] & 0x7f;
-          if (termsig) this.execTermsig = termsig;
-          return { ok: true, kind: 'json', json: waited };
-        } finally {
-          this.execChild = undefined;
-        }
-      }
+        return { ok: true, kind: 'json', json: await this.awaitExec(req) };
       case 'proc-kill':
         if (req.sig !== 0 && !isSignal(req.sig)) throw new KernelError('EINVAL');
 

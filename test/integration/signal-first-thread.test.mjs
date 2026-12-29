@@ -9,6 +9,13 @@ const JSPI = typeof WebAssembly.Suspending === 'function';
 const held = (what) =>
   `${what}: pending, handled while blocked 0, after unblocking 1 by the first thread, 0 by another`;
 
+const TO = {
+  first: 'the first thread',
+  own: 'the thread that execs',
+  other: 'a thread that the exec ends',
+  process: 'the process',
+};
+
 const rows = [
   [
     'a signal to the first thread, which blocks it, stays pending for it alone until it unblocks',
@@ -55,6 +62,20 @@ const rows = [
     ['alive, SIGTERM pending'],
     { status: 143, signal: 'SIGTERM' },
   ],
+  ...[
+    ['exec', 'first', true],
+    ['exec', 'process', true],
+    ['exec', 'other', false],
+    ['thread-exec', 'own', true],
+    ['thread-exec', 'process', true],
+    ['thread-exec', 'first', false],
+    ['thread-exec', 'other', false],
+  ].map(([mode, to, kept]) => [
+    `a blocked signal to ${TO[to]} ${kept ? 'stays pending' : 'is gone'} after an exec by ${mode === 'exec' ? 'the first thread' : 'another thread'}`,
+    `${mode} ${to}`,
+    kept ? ['SIGTERM pending'] : ['SIGTERM not pending', 'alive'],
+    kept ? { status: 143, signal: 'SIGTERM' } : { status: 0 },
+  ]),
 ];
 
 for (const [host, options] of [
@@ -73,7 +94,7 @@ for (const [host, options] of [
           `/node_modules/sigfirst/${file}`,
           await readFile(new URL(file, fixture))
         );
-      assert.deepEqual(await kernel.run(['sigfirst', mode], { cwd: '/' }), {
+      assert.deepEqual(await kernel.run(['sigfirst', ...mode.split(' ')], { cwd: '/' }), {
         ...end,
         stdout: lines.map((line) => `${line}\n`).join(''),
         stderr: '',
