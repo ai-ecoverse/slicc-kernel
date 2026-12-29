@@ -114,6 +114,7 @@ import type { FifoTable } from './fifo.ts';
 import {
   type ChangeDirectory,
   type CwdAnswer,
+  type CwdRoute,
   DIRECTORY_RETRIES,
   type HeldDirectory,
   type HeldOptions,
@@ -825,7 +826,7 @@ export interface WasmProcessOptions {
   cwdUp?: HeldOptions['cwdUp'];
   atDirectory?: HeldOptions['atDirectory'];
   directoryParent?: HeldOptions['directoryParent'];
-  cwdRoute?: () => { root: string; id: string } | null;
+  cwdRoute?: () => CwdRoute | null;
   trackDirectory?: TrackDirectory;
   directoryTickets?: DirectoryTickets;
 
@@ -2305,7 +2306,7 @@ export class WasmProcess {
       }
       if (req.existing && !(await present(fs, path, true))) throw new KernelError('ENOENT');
     } catch (err) {
-      await Promise.resolve(this.fds.close(fd));
+      void Promise.resolve(this.fds.close(fd)).catch(() => undefined);
       throw err;
     }
     return fd;
@@ -3426,7 +3427,9 @@ export class WasmProcess {
     const g = this.guarded();
     const mode = g ? heldChmodMode(g, path, st, req.mode) : req.mode;
     try {
-      if (!(await fs.chmodIdentified(path, mode, st))) return false;
+      const keyed = dir.keyed(st);
+      if (keyed === false) throw new KernelError('ENOENT');
+      if (!(await fs.chmodIdentified(path, mode, keyed ? { ...st, keyed } : st))) return false;
     } catch (err) {
       if ((err as { code?: unknown })?.code === 'ENOENT' && dir.meta.dir !== path) return undefined;
       throw err;
@@ -3459,10 +3462,12 @@ export class WasmProcess {
       return this.heldStat({ path });
     };
     if (meta.preopen === undefined) return undefined;
-    if (meta.rootId !== undefined) return new OpenDirectory({ dir: meta.dir }, meta.rootId, lookup);
+    const named = (dir: string, known: string, key?: string) =>
+      new OpenDirectory({ dir }, { known, key }, lookup);
+    if (meta.rootId !== undefined) return named(meta.dir, meta.rootId, meta.rootKey);
     if (meta.preopen !== '.' && meta.preopen !== './') return undefined;
     const cwd = this.options.cwdRoute?.();
-    return cwd ? new OpenDirectory({ dir: cwd.root }, cwd.id, lookup) : undefined;
+    return cwd ? named(cwd.root, cwd.id, cwd.key) : undefined;
   }
 
   private async namedDirectoryMetadata(
@@ -3717,7 +3722,8 @@ export class WasmProcess {
   ): number {
     const file = heldFile(meta);
     if (st) {
-      const held = new OpenDirectory(meta, st, async (path) => {
+      const opened = typeof st === 'string' ? { known: st } : st;
+      const held = new OpenDirectory(meta, opened, async (path) => {
         await this.replacements?.landed?.(path);
         return this.heldStat({ path });
       });

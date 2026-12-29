@@ -445,6 +445,7 @@ export type WasiEntry =
 
       preopen?: string;
       rootId?: string;
+      rootKey?: string;
       twin?: number;
       listing?: DirListing;
     }

@@ -241,10 +241,16 @@ function shareKernel(streams: KernelStreams, stream: ProcessStream, kfd: number)
   stream.sliccKernelData = true;
 }
 
-function shareSnapshots(Fs: ProcessFs, sys: ProcessSys, streams: KernelStreams): void {
+function shareSnapshots(
+  Fs: ProcessFs,
+  sys: ProcessSys,
+  streams: KernelStreams,
+  wanted?: ReadonlySet<object>
+): void {
   const groups = new Map<object, ProcessStream[]>();
   for (const stream of Fs.streams) {
     if (!stream || stream.sliccKernelFd !== undefined || !snapshotOf(stream)) continue;
+    if (wanted && !wanted.has(stream.shared)) continue;
     const group = groups.get(stream.shared) ?? [];
     group.push(stream);
     groups.set(stream.shared, group);
@@ -254,12 +260,13 @@ function shareSnapshots(Fs: ProcessFs, sys: ProcessSys, streams: KernelStreams):
     for (const group of groups.values()) {
       const first = group[0]!;
       const snapshot = snapshotMeta(Fs, first);
-      const { uid, gid, mode } = snapshot.attrs;
+      const { uid, gid, mode, nlink } = snapshot.attrs;
       const [kfd] = sys.promoteDetached({
         op: 'fd-detached-group',
         path: snapshot.path,
         contents: snapshotOf(first)!,
         orphan: detachedInode({ uid, gid, mode: (mode as number) & 0o7777, readonly: true }),
+        shown: nlink === undefined ? {} : { nlink },
         descriptions: [{ flags: first.flags & O_ACCMODE, position: first.position }],
       });
       shared.push([group, snapshot, kfd!]);
@@ -342,6 +349,7 @@ export function describeInherited(
   for (const [fd, { stream, cloexec }] of table) {
     if (fd > 2 && !cloexec) slots.set(fd, stream);
   }
+  shareSnapshots(Fs, sys, streams, new Set([...slots.values()].map((stream) => stream.shared)));
   const promote = vfsPromoter(Fs, sys, streams, livePath);
   const out: InheritedSlot[] = [];
   for (const [fd, stream] of slots) {
@@ -373,7 +381,6 @@ function inheritedSlot(
   fd: number,
   stream: ProcessStream
 ): InheritedSlot | undefined {
-  if (stream.sliccKernelData) return undefined;
   if (stream.sliccKernelFd !== undefined) return { fd, kernel: stream.sliccKernelFd };
   const dir = directorySlot(Fs, stream);
   if (dir) return 'fd' in dir ? { fd, kernel: dir.fd } : { fd, ...dir };

@@ -50,7 +50,7 @@
    src/kernel/process.ts WasmProcess.openChecked 87108c11
    src/kernel/process.ts WasmProcess.openPlain d3c6fb38
    src/kernel/process.ts WasmProcess.openClaimed 1a4f5e0d
-   src/kernel/process.ts WasmProcess.openAt 8204340e
+   src/kernel/process.ts WasmProcess.openAt e32d5aab
    src/kernel/process.ts WasmProcess.bindNamedFifo 14e866fc
    src/kernel/process.ts WasmProcess.bindFifoAt 253b1856
    src/kernel/process.ts WasmProcess.bindFifo 3b64b7c2
@@ -66,7 +66,7 @@
    src/kernel/fifo.ts FifoTable.release 2a60ac4d
    src/kernel/fifo.ts FifoTable.drop fc0de8f0
    src/kernel/fifo.ts FifoTable.end bef9908a
-   src/launcher.ts Launcher.heldFor 1c1e7ec1
+   src/launcher.ts Launcher.heldFor 389e5748
    src/fs/opfs.ts OpfsFs.directoryChange dd0d524b
    src/fs/opfs.ts OpfsFs.directoryNamespace f772e7f7
 *)

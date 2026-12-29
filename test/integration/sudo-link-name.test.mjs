@@ -41,10 +41,24 @@ const setup = (dir) =>
     'mkdir list && ln -s /usr/bin/ls list/rm && ln -s rm list/mv',
     `script list/script ${dir}/list/rm`,
   ].join('\n');
+const SETUP_MS = 120_000;
+const CASE_MS = 20_000;
+async function within(ms, what, work) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} did not end within ${ms / 1000} s`)), ms);
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const said = (text) => /argv0=(.*)\n/.exec(text)?.[1] ?? text;
 
 for (const { name, options } of HOSTS.filter(({ js }) => js)) {
-  const row = (title, run) => test(`${title} (${name}, #3010)`, { timeout: 170_000 }, run);
+  const row = (title, run, timeout = 170_000) =>
+    test(`${title} (${name}, #3010)`, { timeout }, run);
   const boot = async (t, more = {}) => {
     const asked = [];
     const box = { approve: () => 'deny' };
@@ -127,21 +141,30 @@ for (const { name, options } of HOSTS.filter(({ js }) => js)) {
     ];
   };
 
+  const calls = [OPEN, SHUT].flatMap((dir) =>
+    Object.entries(PROGRAMS).flatMap(([kind, path]) =>
+      forms(dir, path).map(([script, want]) => ({ dir, kind, script, want }))
+    )
+  );
   row(
     "with sudo, a program started through a link that others can change gets its own name, not the link's",
     async (t) => {
-      const { cone, allow } = await boot(t);
+      const { cone, allow } = await within(SETUP_MS, 'the setup', boot(t));
       await allow('ALL');
       for (const dir of [OPEN, SHUT]) {
-        const calls = Object.values(PROGRAMS).flatMap((path) => forms(dir, path));
+        const here = calls.filter((call) => call.dir === dir);
         const got = [];
-        for (const [script] of calls) {
-          const { stdout, stderr } = await cone(script);
+        for (const { kind, script } of here) {
+          const { stdout, stderr } = await within(CASE_MS, `${kind}: ${script}`, cone(script));
           got.push([script, said(stdout) || stderr]);
         }
-        assert.deepEqual(got, calls);
+        assert.deepEqual(
+          got,
+          here.map(({ script, want }) => [script, want])
+        );
       }
-    }
+    },
+    1.5 * (SETUP_MS + calls.length * CASE_MS)
   );
 
   row('a link called rm to ls lists the file, with a rule for ls', async (t) => {

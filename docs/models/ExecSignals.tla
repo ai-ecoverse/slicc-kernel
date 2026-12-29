@@ -59,7 +59,7 @@
      src/realm/sync-sab-wire.ts takeShared 9f890b89
      src/process/wasi/wasix-process.ts WasixProcess.exec dacaf458
      src/process/emscripten/proc.ts execWait 7efd2d04
-     src/process/process-children.ts createProcessKernel 2fdc8033
+     src/process/process-children.ts createProcessKernel 0c8b183a
 *)
 EXTENDS Naturals
 

@@ -17,6 +17,7 @@ import type { HeldCwd, HeldCwdReply } from '../../kernel/held-cwd.ts';
 import type { FdInfo, WasmSyscall } from '../../kernel/process.ts';
 import {
   backedOpenStat,
+  boundKeyOf,
   checkDetachedAccess,
   type DirectoryBasis,
   type DirectoryRoute,
@@ -72,6 +73,7 @@ export type WasiForkFd =
       path: string;
       preopen?: string;
       rootId?: string;
+      rootKey?: string;
       twin?: number;
       pathOnly?: true;
     }
@@ -1081,12 +1083,13 @@ export class WasiFds {
       }
       return e.heldId === undefined ? undefined : { path: e.path, id: e.heldId, key: e.heldKey };
     }
-    if (!this.cwdEntry(e)) return { path: e.path, id: e.rootId };
+    if (!this.cwdEntry(e)) return { path: e.path, id: e.rootId, key: e.rootKey };
     const cwd = this.kernel.call({ op: 'cwd-route' }) as {
       root: string;
       id: string;
+      key?: string;
     } | null;
-    return cwd ? { path: cwd.root, id: cwd.id } : undefined;
+    return cwd ? { path: cwd.root, id: cwd.id, key: cwd.key } : undefined;
   }
 
   private cwdEntry(dir: Extract<WasiEntry, { type: 'dir' }>): boolean {
@@ -1861,19 +1864,26 @@ function namedPreopen(
   preopen: string,
   st: SyncFsBridgeStat
 ): Extract<WasiEntry, { type: 'dir' }> {
-  const rootId = directoryId(st);
-  return { type: 'dir', path, preopen, ...(rootId !== undefined && { rootId }) };
+  const [rootId, rootKey] = [directoryId(st), boundKeyOf(st)];
+  return {
+    type: 'dir',
+    path,
+    preopen,
+    ...(rootId !== undefined && { rootId }),
+    ...(rootKey !== undefined && { rootKey }),
+  };
 }
 
-function preopenOf(e: { preopen?: string; rootId?: string; twin?: number; pathOnly?: true }): {
-  pathOnly?: true;
-  preopen?: string;
-  rootId?: string;
-  twin?: number;
-} {
+type Preopened = Pick<
+  Extract<WasiEntry, { type: 'dir' }>,
+  'preopen' | 'rootId' | 'rootKey' | 'twin' | 'pathOnly'
+>;
+
+function preopenOf(e: Preopened): Preopened {
   return {
     ...(e.pathOnly && { pathOnly: true }),
     ...(e.rootId !== undefined && { rootId: e.rootId }),
+    ...(e.rootKey !== undefined && { rootKey: e.rootKey }),
     ...(e.preopen ? { preopen: e.preopen } : {}),
     ...(e.twin !== undefined ? { twin: e.twin } : {}),
   };

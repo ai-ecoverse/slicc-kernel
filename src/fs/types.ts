@@ -60,6 +60,7 @@ export interface FsStat {
   ino: number;
   pathIno?: true;
   directoryKey?: string;
+  boundKey?: string;
   fid?: string;
   nlink?: number;
   dev?: number;
@@ -160,7 +161,9 @@ export interface DirectoryEntry {
   ino?: number;
 }
 
-export type CheckedDirectory = Pick<FsStat, 'ino' | 'pathIno' | typeof directoryRef>;
+export type CheckedDirectory = Pick<FsStat, 'ino' | 'pathIno' | typeof directoryRef> & {
+  keyed?: true;
+};
 
 export interface KernelFs {
   resolvePath(base: string, path: string): string;

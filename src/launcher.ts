@@ -5180,7 +5180,7 @@ export class Launcher {
         const loc = this.cwds.location(this.cwdSlots.get(pid));
         const shown = loc && (view?.folders.shows(loc.path) ?? true);
         return shown && !loc.dead && typeof loc.ino === 'string'
-          ? { root: loc.path, id: loc.ino }
+          ? { root: loc.path, id: loc.ino, ...(loc.key !== undefined && { key: loc.key }) }
           : null;
       },
       cwdCheck: async () => {
