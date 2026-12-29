@@ -116,6 +116,6 @@
     "semantic-release": "26.0.2",
     "typescript": "7.1.2",
     "wabt": "1.0.39",
-    "wrangler": "4.176.2"
+    "wrangler": "4.177.0"
   }
 }
