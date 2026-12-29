@@ -4,9 +4,12 @@ import type { SyncSabTransport } from '../realm/sync-sab-bridge.ts';
 import {
   PENDING_WORDS,
   SAB_I_BLOCKED,
+  SAB_I_FIRST,
   SAB_I_KILLED,
+  SAB_I_SIGNALS,
   SAB_I_TAKES,
   SAB_I_TIMERS,
+  type SyncSabRequestBody,
   takeShared,
   threadPending,
 } from '../realm/sync-sab-wire.ts';
@@ -38,6 +41,7 @@ export class SignalGate {
     nocldwait: false,
   };
   private held: boolean;
+  private passing = 0;
   private restart = 0;
 
   private lastDelivered = 0;
@@ -100,8 +104,9 @@ export class SignalGate {
         this.depth++;
         try {
           for (;;) {
-            const result = this.raw.call(req, timeoutMs, label);
-            this.deliver();
+            const result = this.raw.call(this.handing(req), timeoutMs, label);
+            if (result.ok && req.op === 'proc-spawn' && req.exec) this.replaced();
+            else this.deliver();
             if (
               result.ok ||
               result.errno !== 'EINTR' ||
@@ -121,6 +126,21 @@ export class SignalGate {
         }
       },
     };
+  }
+
+  private replaced(): void {
+    const take = (header: Int32Array, word: number) => Atomics.exchange(header, word, 0);
+    for (const word of PENDING_WORDS) this.passing |= take(this.header, word);
+    if (!this.process) return;
+    this.passing |= take(this.process, SAB_I_SIGNALS);
+    take(this.process, SAB_I_FIRST);
+  }
+
+  private handing(req: SyncSabRequestBody): SyncSabRequestBody {
+    if (req.op !== 'proc-exec' || this.passing === 0) return req;
+    const pending = this.passing;
+    this.passing = 0;
+    return { ...req, pending };
   }
 
   release(): void {
