@@ -1,4 +1,6 @@
+import { MemoryMeta } from '../fs/meta.ts';
 import { OpfsFs, type WriteSession } from '../fs/opfs.ts';
+import { SpelledMap } from '../fs/path-map.ts';
 import { anySpelling } from '../fs/spelling.ts';
 import { directoryRef, type FsStat, type KernelFs, normalizePath } from '../fs/types.ts';
 import { joinName, parentOf } from '../fs/walk.ts';
@@ -7,6 +9,7 @@ import { mediumSlot } from './medium.ts';
 import type { DriverAttr, DriverCapabilities, DriverEntry } from './protocol.ts';
 
 export const FSA_CAPABILITIES: DriverCapabilities = {
+  caseInsensitive: true,
   checkedMkdir: true,
   checkedCreate: true,
   listingStats: true,
@@ -247,7 +250,7 @@ export function granted(handle: PermissionHandle): Promise<boolean> {
 export function removableMedium(
   onLost: (handle: MediumHandle) => void,
   open: (handle: MediumHandle) => SessionFs = (handle) =>
-    new OpfsFs(handle, undefined, undefined, { onDisk: true })
+    new OpfsFs(handle, new MemoryMeta(Infinity, new SpelledMap()), undefined, { onDisk: true })
 ): Medium {
   const slot = mediumSlot<MediumHandle>(
     async (err, handle) => denied(err) && !(await granted(handle)),

@@ -64,7 +64,7 @@
      src/fs/opfs.ts OpfsFs.pwrite 34d7bd66
      src/fs/opfs.ts OpfsFs.writeAt 0968dd29
      src/fs/opfs.ts OpfsFs.wrote 941a2a44
-     src/fs/opfs.ts OpfsFs.forget 9c99e21e
+     src/fs/opfs.ts OpfsFs.forget 5b0beceb
      src/fs/opfs.ts OpfsFs.notifyDirectories edf1fd1e
      src/fs/opfs.ts OpfsFs.recent 8013c4d2
      src/fs/opfs.ts OpfsFs.glanced ffce550c

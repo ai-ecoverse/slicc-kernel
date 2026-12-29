@@ -3,9 +3,10 @@ import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { inProcessMount } from '../../dist/driver.js';
 import { attachKernel, createNodeKernel, memoryRoot } from '../../dist/node.js';
-import { MemoryMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
+import { serveFilesystem } from '../../src/mount/driver.ts';
 import { FSA_CAPABILITIES, removableMedium } from '../../src/mount/fsa.ts';
+import { MountTable } from '../../src/mount/mount-fs.ts';
 import { diskFolder } from './disk-folder.mjs';
 import { HOSTS, install, program } from './packages.mjs';
 
@@ -123,28 +124,28 @@ test(
 
 const watchPython = (pause) => `import os, sys, threading, time
 def watch():
-    print(os.path.exists('topic'), flush=True)
+    name = sys.argv[1]
+    os.listdir(os.path.dirname(name) or '.')
+    print(os.path.exists(name), flush=True)
     end = time.monotonic() + 5
-    while os.path.exists('topic') and time.monotonic() < end: ${pause ? 'time.sleep(0.01)' : 'pass'}
-    print(os.path.exists('topic'))
-    if sys.argv[1] == 'folder': os.mkdir('topic')
+    while os.path.exists(name) and time.monotonic() < end: ${pause ? 'time.sleep(0.01)' : 'pass'}
+    print(os.path.exists(name))
 if sys.argv[2:]:
     t = threading.Thread(target=watch); t.start(); t.join()
 else: watch()`;
 
-const watchShell = (pause) => `there() { [ -e topic ] && echo True || echo False; }
-there; SECONDS=0
-while [ -e topic ] && [ $SECONDS -lt 5 ]; do ${pause ? 'sleep 0.05' : ':'}; done
-there; [ $1 = file ] || mkdir topic`;
+const watchShell = (pause) => `there() { [ -e $1 ] && echo True || echo False; }
+ls $(dirname $1) > /dev/null; there $1; SECONDS=0
+while [ -e $1 ] && [ $SECONDS -lt 5 ]; do ${pause ? 'sleep 0.05' : ':'}; done
+there $1`;
 
 const WATCH_JS = `export default async (ctx) => {
   const { fs } = ctx.argv[2] === 'sync' ? ctx.sync : ctx;
-  const there = async () => { try { await fs.stat('topic'); return 'True'; } catch { return 'False'; } };
+  const there = async () => { try { await fs.stat(ctx.argv[1]); return 'True'; } catch { return 'False'; } };
   await ctx.write(1, (await there()) + '\\n');
   const end = Date.now() + 5000;
   while ((await there()) === 'True' && Date.now() < end) await new Promise((ready) => setTimeout(ready, 10));
   await ctx.write(1, (await there()) + '\\n');
-  if (ctx.argv[1] === 'folder') await fs.mkdir('topic');
 };`;
 
 for (const { name, options, js, skip } of HOSTS)
@@ -155,35 +156,35 @@ for (const { name, options, js, skip } of HOSTS)
     const { kernel, disk, sh } = await picked(t, { ...options, packages: ['wasix-python'] });
     if (js) await program(kernel, 'watch', WATCH_JS);
     const client = await attachKernel(await kernel.connect());
-    const topic = `${MOUNT}/Topic`;
-    const watchers = (kind) => [
-      ['bash', '-c', watchShell(!js), 'bash', kind],
-      ['python3', '-c', watchPython(!js), kind],
-      ['python3', '-c', watchPython(!js), kind, 'thread'],
+    const watchers = (name) => [
+      ['bash', '-c', watchShell(!js), 'bash', name],
+      ['python3', '-c', watchPython(!js), name],
+      ['python3', '-c', watchPython(!js), name, 'thread'],
       ...(js
         ? [
-            ['watch', kind],
-            ['watch', kind, 'sync'],
+            ['watch', name],
+            ['watch', name, 'sync'],
           ]
         : []),
     ];
-    for (const [kind, make] of [
-      ['folder', () => client.fs.mkdir(topic)],
-      ['file', () => client.fs.writeFile(topic, 'x')],
+    const at = (path) => `${MOUNT}/${path}`;
+    for (const [gone, other, make] of [
+      ['Topic', 'topic', () => client.fs.mkdir(at('Topic'))],
+      ['Topic', 'topic', () => client.fs.writeFile(at('Topic'), 'x')],
+      ['Topic/In', 'topic/In', () => client.fs.mkdir(at('Topic/In'), { recursive: true })],
     ])
-      for (const argv of watchers(kind)) {
+      for (const argv of watchers(other)) {
         const label = argv.filter((arg) => !arg.includes('\n')).join(' ');
-        assert.deepEqual(await sh('rm -rf topic'), [], label);
         await make();
-        await client.fs.stat(`${MOUNT}/topic`);
         const seen = Promise.withResolvers();
         const running = kernel.run(argv, { cwd: MOUNT, onStdout: () => seen.resolve() });
         await Promise.race([seen.promise, running]);
-        await client.fs.rm(topic);
-        await assert.rejects(client.fs.stat(`${MOUNT}/topic`), { code: 'ENOENT' });
+        await client.fs.rm(at(gone));
+        await assert.rejects(client.fs.stat(at(other)), { code: 'ENOENT' });
         const { status, stdout, stderr } = await running;
         assert.deepEqual([status, stdout, stderr], [0, 'True\nFalse\n', ''], label);
-        assert.deepEqual(disk.tree(), kind === 'folder' ? { topic: {} } : {}, label);
+        assert.deepEqual(disk.tree(), gone === 'Topic' ? {} : { Topic: {} }, label);
+        await sh('mkdir topic; rmdir topic');
       }
   });
 
@@ -336,20 +337,46 @@ test(
   }
 );
 
+test('on the kernel’s own root, removing topic costs a separate Topic no lookup (#3014)', async () => {
+  const disk = diskFolder({ ignoresCase: false });
+  const fs = new OpfsFs(disk.handle);
+  for (const path of ['/Topic', '/Topic/In', '/topic']) await fs.mkdir(path);
+  for (const path of ['/Topic/In', '/topic']) await fs.stat(path);
+  await fs.rm('/topic');
+  disk.forgetCalls();
+  assert.ok((await fs.stat('/Topic/In')).isDirectory);
+  assert.deepEqual(disk.calls, {});
+});
+
 test(
-  'a tab that has seen another spelling hears of the removal from the tab that removes the folder (#3014)',
+  'a name known only from a listing under another spelling goes from that listing and from the programs that saw it (#3014)',
   TIMEOUT,
-  async () => {
+  async (t) => {
     const disk = diskFolder();
-    const channel = crypto.randomUUID();
-    const meta = new MemoryMeta();
-    const [here, there] = [1, 2].map(() => new OpfsFs(disk.handle, meta, channel));
-    assert.ok(await here.peers().joined());
-    await here.mkdir('/Work');
-    await here.mkdir('/Work/Topic');
-    assert.ok((await here.stat('/work/topic')).isDirectory);
-    await there.rm('/Work/Topic');
-    for (let i = 0; i < 100 && (await here.exists('/work/topic')); i++) await sleep(5);
-    assert.equal(await here.exists('/work/topic'), false);
+    const base = new OpfsFs(memoryRoot());
+    await base.mkdir('/kb');
+    const told = [];
+    const table = new MountTable({
+      async open() {
+        const { port1, port2 } = new MessageChannel();
+        serveFilesystem(port2, inMedium(disk), FSA_CAPABILITIES);
+        return { port: port1, dispose: () => port1.close() };
+      },
+      busy: () => false,
+      changed: (...paths) => told.push(...paths),
+    });
+    await table.mount({ type: 'picked', source: 'none', target: '/kb' }, base);
+    t.after(() => table.umount('/kb'));
+    const fs = table.wrap(base);
+    await fs.mkdir('/kb/Topic');
+    await fs.mkdir('/kb/Topic/In');
+    assert.deepEqual(
+      (await fs.readdirStat('/kb/topic')).map(([name]) => name),
+      ['In']
+    );
+    told.length = 0;
+    await fs.rm('/kb/Topic/In', { recursive: true });
+    assert.deepEqual(told, ['/kb/topic/In']);
+    assert.deepEqual(await fs.readdir('/kb/topic'), []);
   }
 );

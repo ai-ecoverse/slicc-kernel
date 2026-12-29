@@ -3,6 +3,7 @@ import { ancestryOf, permits, permOf, W_OK, X_OK } from '../fs/access.ts';
 import { copyByBytes } from '../fs/copy.ts';
 import { decodeText, nameError, namesItself, toOutsideName } from '../fs/name-bytes.ts';
 import { chain } from '../fs/owners.ts';
+import { SpelledMap } from '../fs/path-map.ts';
 import { anySpelling } from '../fs/spelling.ts';
 import {
   type BoundOptions,
@@ -82,7 +83,6 @@ export interface MountDeps {
 
 interface Cached<T> {
   value: T;
-  name: string;
   expires: number;
 }
 
@@ -96,6 +96,7 @@ interface Mount extends MountEntry {
     Cached<DriverAttr> & { directoryIdentity?: { dev: number; id: number | string } }
   >;
   lists: Map<string, Cached<DriverEntry[]>>;
+  asked?: SpelledMap<true>;
   epoch: number;
   owners: boolean;
   callsBack: boolean;
@@ -198,11 +199,6 @@ function linkedTo(mount: Mount, path: string): (attr: DriverAttr | undefined) =>
     return own?.kind !== 'directory' && (attr.nlink ?? 1) > 1;
   };
 }
-
-const until = (path: string, ttl: number) => ({
-  name: anySpelling(path),
-  expires: Date.now() + ttl,
-});
 
 const within = (path: string, target: string) =>
   path === target || target === '/' || path.startsWith(`${target}/`);
@@ -963,6 +959,7 @@ export class MountTable {
       maxFile: maxFile ?? caps.maxFile ?? 0,
       attrs: new Map(),
       lists: new Map(),
+      ...(caps.caseInsensitive && { asked: new SpelledMap<true>() }),
       epoch: 0,
       owners: this.deps.owners === true,
       callsBack: opened.callsBack === true,
@@ -1050,9 +1047,13 @@ export class MountTable {
   }
 
   async commitUnder(prefix: string): Promise<void> {
-    const at = anySpelling(normalizePath(prefix));
+    const at = normalizePath(prefix);
+    const found = this.locate(at);
+    const plain = (p: string) => (found?.mount.asked ? anySpelling(p) : p);
     await Promise.all(
-      [...this.sessions.keys()].filter((p) => within(anySpelling(p), at)).map((p) => this.commit(p))
+      [...this.sessions.keys()]
+        .filter((p) => within(plain(p), plain(at)))
+        .map((p) => this.commit(p))
     );
   }
 
@@ -1093,18 +1094,25 @@ export class MountTable {
 
   forget(mount: Mount, path: string): void {
     mount.epoch++;
-    const name = anySpelling(path);
-    const above = parentOf(name);
     const linked = mount.caps.links ? linkedTo(mount, path) : () => false;
     for (const [key, cached] of [...mount.attrs])
-      if (within(cached.name, name) || linked(cached.value)) mount.attrs.delete(key);
+      if (within(key, path) || linked(cached.value)) mount.attrs.delete(key);
+    mount.lists.delete(path);
+    mount.lists.delete(parentOf(path));
     for (const [key, cached] of [...mount.lists])
-      if (
-        cached.name === above ||
-        within(cached.name, name) ||
-        cached.value.some((e) => linked(e.attr))
-      )
-        mount.lists.delete(key);
+      if (within(key, path) || cached.value.some((e) => linked(e.attr))) mount.lists.delete(key);
+    if (mount.asked) this.forgetSpellings(mount, mount.asked, path);
+  }
+
+  private forgetSpellings(mount: Mount, asked: SpelledMap<true>, path: string): void {
+    const others = asked.spellings(path).flatMap((tree) => asked.subtree(tree));
+    asked.forgetTree(path);
+    for (const dir of asked.spellings(parentOf(path))) mount.lists.delete(dir);
+    for (const other of others) {
+      mount.attrs.delete(other);
+      mount.lists.delete(other);
+    }
+    if (others.length > 0) this.deps.changed?.(...others);
   }
 
   async getattr(mount: Mount, path: string, rel: string, settled = false): Promise<DriverAttr> {
@@ -1114,6 +1122,7 @@ export class MountTable {
       const cached = mount.attrs.get(path);
       if (cached && cached.expires > Date.now()) return cached.value;
       const seen = mount.epoch;
+      mount.asked?.set(path, true);
       const session = this.sessions.get(path);
       const attr = (await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr;
       if (mount.epoch !== seen) {
@@ -1122,7 +1131,7 @@ export class MountTable {
         return attr;
       }
       const ttl = mount.caps.attrTtl ?? 1000;
-      if (ttl > 0) mount.attrs.set(path, { value: attr, ...until(path, ttl) });
+      if (ttl > 0) mount.attrs.set(path, { value: attr, expires: Date.now() + ttl });
       return attr;
     }
   }
@@ -1160,13 +1169,14 @@ export class MountTable {
     )
       return hit.value;
     const epoch = mount.epoch;
+    mount.asked?.set(path, true);
     const value = (await mount.conn.call({ op: 'getattr', path: rel })) as DriverAttr;
     const id = value.directoryKey ?? value.ino,
       ttl = mount.caps.attrTtl ?? 1000;
     if (epoch === mount.epoch && value.kind === 'directory' && id !== undefined && ttl > 0) {
       mount.attrs.set(path, {
         value,
-        ...until(path, ttl),
+        expires: Date.now() + ttl,
         directoryIdentity: { dev: mount.dev, id },
       });
     }
@@ -1177,9 +1187,11 @@ export class MountTable {
     if (mount.conn.failure) throw mount.conn.failure;
     const cached = mount.lists.get(path);
     if (cached && cached.expires > Date.now()) return cached.value;
+    mount.asked?.set(path, true);
     const entries = (await mount.conn.call({ op: 'readdir', path: rel })) as DriverEntry[];
+    if (mount.asked) for (const { name } of entries) mount.asked.set(joinName(path, name), true);
     const ttl = mount.caps.entryTtl ?? mount.caps.attrTtl ?? 1000;
-    if (ttl > 0) mount.lists.set(path, { value: entries, ...until(path, ttl) });
+    if (ttl > 0) mount.lists.set(path, { value: entries, expires: Date.now() + ttl });
     return entries;
   }
 

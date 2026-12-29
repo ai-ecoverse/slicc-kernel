@@ -50,7 +50,7 @@ import { noticeOf } from './notice.ts';
 import { type NprocStore, nprocStore } from './nproc.ts';
 import { crossesReplay, OrphanPass } from './orphan-pass.ts';
 import { chain, inherit, ownOf, ROOT_OWNER, sameOwner } from './owners.ts';
-import { SpelledMap } from './path-map.ts';
+import { PathMap, SpelledMap } from './path-map.ts';
 import { PrivatePaths, PrivateRename } from './private-rename.ts';
 import { holdsProtected, isProtected } from './protect.ts';
 import { type FileOwner, type QuotaLocks, Quotas, type QuotaUsage } from './quota.ts';
@@ -725,9 +725,9 @@ export class OpfsFs implements KernelFs {
   private readonly kept = new KeptRights();
   private readonly meta: MetaStore;
   readonly nproc: NprocStore;
-  private readonly dirs = new SpelledMap<CachedDirectory>();
-  private readonly files = new SpelledMap<FileSystemFileHandle>();
-  private readonly absent = new SpelledMap<{ at: number; op: number }>();
+  private readonly dirs: PathMap<CachedDirectory>;
+  private readonly files: PathMap<FileSystemFileHandle>;
+  private readonly absent: PathMap<{ at: number; op: number }>;
   private readonly forgets = new Invalidations();
   private lookups = 0;
   private changes = 0;
@@ -772,6 +772,10 @@ export class OpfsFs implements KernelFs {
   ) {
     this.root = root;
     this.onDisk = options.onDisk === true;
+    const Names = this.onDisk ? SpelledMap : PathMap;
+    this.dirs = new Names();
+    this.files = new Names();
+    this.absent = new Names();
     this.holding = options.holdFiles === true && channel !== undefined;
     this.objects = typeof (root as DirectoryIds).directoryIdAt === 'function';
     if (this.objects) {
@@ -1807,7 +1811,7 @@ export class OpfsFs implements KernelFs {
         this.calls++;
         dir = await dir.getDirectoryHandle(parts[at] as string);
         const path = `/${parts.slice(0, at + 1).join('/')}`;
-        if (this.forgets.entryStale(began, anySpelling(path))) continue;
+        if (this.outdated(began, path)) continue;
         this.dirs.set(path, { handle: dir, observed: performance.now() });
         this.foundParent(path);
       }
@@ -1921,7 +1925,7 @@ export class OpfsFs implements KernelFs {
 
   private forget(path: string): void {
     this.changes++;
-    this.forgets.note({ trees: [anySpelling(path)] });
+    this.forgets.note({ trees: [this.onDisk ? anySpelling(path) : path] });
     this.dirs.forgetTree(path);
     this.files.forgetTree(path);
     this.absent.forgetTree(path);
@@ -2007,9 +2011,11 @@ export class OpfsFs implements KernelFs {
   }
 
   private rememberSince(path: string, began: number, handle: Handle, looked = false): Handle {
-    return this.forgets.entryStale(began, anySpelling(path))
-      ? handle
-      : this.remember(path, handle, looked);
+    return this.outdated(began, path) ? handle : this.remember(path, handle, looked);
+  }
+
+  private outdated(began: number, path: string): boolean {
+    return this.forgets.entryStale(began, this.onDisk ? anySpelling(path) : path);
   }
 
   private async handleSince(path: string, began: number): Promise<Handle> {

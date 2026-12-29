@@ -68,6 +68,14 @@ export class PathMap<V> {
     this.prune(root);
   }
 
+  forgetTree(root: string): void {
+    this.deleteTree(root);
+  }
+
+  spellings(_root: string): string[] {
+    return [];
+  }
+
   clear(): void {
     this.values.clear();
     this.children.clear();
@@ -109,13 +117,13 @@ export class PathMap<V> {
 export class SpelledMap<V> extends PathMap<V> {
   private readonly spelled = new Map<string, Set<string>>();
 
-  spellings(root: string): string[] {
+  override spellings(root: string): string[] {
     const plain = anySpelling(root);
     const known = [plain, ...(this.spelled.get(plain) ?? [])];
     return known.filter((at) => at !== root && this.holds(at));
   }
 
-  forgetTree(root: string): void {
+  override forgetTree(root: string): void {
     for (const tree of [root, ...this.spellings(root)]) this.deleteTree(tree);
   }
 
