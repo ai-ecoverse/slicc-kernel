@@ -50,48 +50,68 @@ function attrOf(st: FsStat): DriverAttr {
 
 const baseOf = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 
-type Names = (dir: string) => Promise<readonly string[]>;
+interface Disk {
+  names(dir: string): Promise<readonly string[]>;
+  has(path: string): Promise<boolean>;
+}
 
-function namesOnce(fs: SessionFs): Names {
-  const known = new Map<string, Promise<readonly string[]>>();
-  return (dir) => {
-    const names = known.get(dir) ?? fs.readdir(dir);
-    known.set(dir, names);
-    return names;
+function askedOnce(fs: SessionFs): Disk {
+  const listed = new Map<string, Promise<readonly string[]>>();
+  const found = new Map<string, Promise<boolean>>();
+  return {
+    names(dir) {
+      const names = listed.get(dir) ?? fs.readdir(dir);
+      listed.set(dir, names);
+      return names;
+    },
+    has(path) {
+      const there = found.get(path) ?? fs.exists(path);
+      found.set(path, there);
+      return there;
+    },
   };
 }
 
-async function onePath(a: string, b: string, namesIn: Names): Promise<boolean> {
+async function onePath(a: string, b: string, disk: Disk): Promise<boolean> {
   const others = b.split('/').slice(1);
   let at = '/';
   for (const [i, name] of a.split('/').slice(1).entries()) {
     const other = others[i] as string;
     if (name !== other) {
-      const there = await namesIn(at);
-      if (there.includes(name) && there.includes(other)) return false;
+      const listed = await disk.names(at);
+      const unlisted = [name, other].filter((each) => !listed.includes(each));
+      if (unlisted.length === 0) return false;
+      for (const each of unlisted) if (!(await disk.has(joinName(at, each)))) return false;
     }
     at = joinName(at, name);
   }
   return true;
 }
 
+type Numbered = number | { own: number; shown: number };
+
+const both = (number: Numbered) =>
+  typeof number === 'number' ? { own: number, shown: number } : number;
+
 function numbers() {
-  const known = new SpelledMap<{ own: number; shown: number }>();
+  const known = new SpelledMap<Numbered>();
   const lent = new Set<number>();
   return {
-    async shown(path: string, attr: DriverAttr, namesIn: Names): Promise<DriverAttr> {
-      const { ino: own, kind } = attr;
-      if (own === undefined || kind !== 'directory') return attr;
+    async shown(path: string, attr: DriverAttr, disk: Disk): Promise<DriverAttr> {
+      const { ino: own } = attr;
+      if (own === undefined) return attr;
       const before = known.get(path);
-      if (before?.own === own) return { ...attr, ino: before.shown };
+      if (before === own) return attr;
+      if (before !== undefined && both(before).own === own)
+        return { ...attr, ino: both(before).shown };
       let shown = lent.has(own) ? freshInode(path) : own;
       for (const other of known.spellings(path)) {
-        const number = known.get(other)?.shown;
-        if (number === undefined || !(await onePath(path, other, namesIn))) continue;
-        shown = number;
+        const number = known.get(other);
+        if (number === undefined || !(await onePath(path, other, disk))) continue;
+        shown = both(number).shown;
         break;
       }
-      known.set(path, { own, shown });
+      known.set(path, shown === own ? own : { own, shown });
       return { ...attr, ino: shown };
     },
     gone: (path: string) => known.forgetTree(path),
@@ -99,9 +119,9 @@ function numbers() {
       const held = known.subtree(from).map((path) => [path, known.get(path)] as const);
       for (const path of [from, to]) known.forgetTree(path);
       for (const [path, number] of held) {
-        if (!number) continue;
+        if (number === undefined) continue;
         known.set(to + path.slice(from.length), number);
-        if (number.shown !== number.own) lent.add(number.shown);
+        if (typeof number !== 'number') lent.add(number.shown);
       }
     },
   };
@@ -112,8 +132,7 @@ async function renamed(fs: SessionFs, from: string, to: string): Promise<void> {
   const [old, next] = [anySpelling(source), anySpelling(target)];
   const above = target.split('/').slice(0, source.split('/').length).join('/');
   const respelled = above !== source && (next === old || next.startsWith(`${old}/`));
-  const there = respelled && (await fs.exists(above));
-  if (!there || !(await onePath(source, above, namesOnce(fs)))) return fs.rename(from, to);
+  if (!respelled || !(await onePath(source, above, askedOnce(fs)))) return fs.rename(from, to);
   if (target !== above) throw fsError('EINVAL', to);
   if (!(await fs.lstat(source)).isDirectory) return fs.rename(from, to);
   if (baseOf(source) !== baseOf(target)) throw fsError('ENOTSUP', to);
@@ -156,7 +175,7 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
   return {
     async getattr(path) {
       const st = await fs.lstat(path);
-      const attr = await inodes.shown(path, attrOf(st), namesOnce(fs)),
+      const attr = await inodes.shown(path, attrOf(st), askedOnce(fs)),
         ref = st[directoryRef];
       if (!ref) return attr;
       const key = keys.get(ref) ?? crypto.randomUUID();
@@ -168,10 +187,10 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
     },
     async readdir(path) {
       const entries: DriverEntry[] = [];
-      const namesIn = namesOnce(fs);
+      const disk = askedOnce(fs);
       for (const [name, st] of await fs.readdirStat(path)) {
         if (!st) continue;
-        const attr = await inodes.shown(joinName(path, name), attrOf(st), namesIn);
+        const attr = await inodes.shown(joinName(path, name), attrOf(st), disk);
         entries.push({ name, kind: attr.kind, attr });
       }
       return entries;
