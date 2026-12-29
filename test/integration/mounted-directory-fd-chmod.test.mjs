@@ -104,6 +104,18 @@ async function booted(t, extra, options) {
   return { kernel, run };
 }
 
+async function install(kernel, ...names) {
+  for (const name of names) {
+    const base = join(import.meta.dirname, '../../node_modules/@ai-ecoverse', name);
+    for (const entry of await fsp.readdir(base, { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const file = join(entry.parentPath, entry.name);
+      const to = `/node_modules/@ai-ecoverse/${name}/${relative(base, file)}`;
+      await kernel.writeFile(to, await fsp.readFile(file));
+    }
+  }
+}
+
 const CAPABILITIES = {
   checkedMkdir: true,
   symlinks: true,
@@ -166,6 +178,27 @@ function atChmod(change) {
     setTestSyscallHook(undefined);
     await change();
   });
+}
+
+function regranting(host, kernel) {
+  let grants = 0;
+  return {
+    hostfs: async () => {
+      grants++;
+      return host.grant();
+    },
+    again: async () => {
+      const before = grants;
+      host.connection(before - 1).drop();
+      for (const deadline = Date.now() + 20_000; Date.now() < deadline; await sleep(10)) {
+        await kernel()
+          .readFile('/mnt/m/d/none')
+          .catch(() => {});
+        if (host.calls.some(({ connection }) => connection >= before)) return;
+      }
+      assert.fail('the folder was never granted again');
+    },
+  };
 }
 
 const KINDS = [PREOPEN, UNTRACKED, HELD];
@@ -306,21 +339,8 @@ for (const [route, extra, options, skip] of ROUTES) {
     for (const numbered of [true, false]) {
       const host = memoryHost(serveHostfsPort, { binds: true, numbered });
       t.after(() => host.close());
-      let grants = 0;
-      const hostfs = async () => {
-        grants++;
-        return host.grant();
-      };
+      const { hostfs, again } = regranting(host, () => kernel);
       const { kernel, run } = await booted(t, extra, { ...options, hostfs });
-      const again = async () => {
-        const before = grants;
-        host.connection(before - 1).drop();
-        for (const deadline = Date.now() + 20_000; Date.now() < deadline; await sleep(10)) {
-          await kernel.readFile('/mnt/m/d/none').catch(() => {});
-          if (host.calls.some(({ connection }) => connection >= before)) return;
-        }
-        assert.fail('the folder was never granted again');
-      };
       const changes = {
         remade: async () => host.remake('d'),
         again,
@@ -411,11 +431,13 @@ for (const [route, extra, options, skip] of ROUTES) {
   });
 }
 
-for (const [name, options, skip] of [
+const EMSCRIPTEN = [
   ['glue', {}, false],
   ['kernel', { emscripten: 'kernel' }, false],
   ['JSPI', { emscripten: 'kernel', blocking: 'async' }, NO_JSPI],
-])
+];
+
+for (const [name, options, skip] of EMSCRIPTEN)
   test(`Emscripten ${name}: fchmod on an open mounted directory that another one replaces between the check and the change changes neither (#2726)`, {
     ...TIMEOUT,
     skip,
@@ -449,6 +471,82 @@ for (const [name, options, skip] of [
     for (const path of ['/after', '/before'])
       modes.push(((await handlers.getattr(path)).mode & 0o777).toString(8));
     assert.deepEqual([r.status, replaced, modes], [4, true, ['700', '755']]);
+  });
+
+for (const [name, options, skip] of EMSCRIPTEN)
+  test(`Emscripten ${name}: on a hostfs folder with checkedChmod, fchmod and chmod of an open directory leave alone one made again with the same inode, go by the inode once the folder was granted again, and are ENOTSUP then without inodes (#2726)`, {
+    ...TIMEOUT,
+    skip,
+  }, async (t) => {
+    const got = {};
+    for (const numbered of [true, false]) {
+      const host = memoryHost(serveHostfsPort, { binds: true, numbered });
+      t.after(() => host.close());
+      const { hostfs, again } = regranting(host, () => kernel);
+      const { kernel } = await booted(t, '', { users: 'off', ...options, hostfs });
+      await install(kernel, 'wasm-bash', 'wasm-coreutils');
+      for (const file of ['package.json', 'bin/fdtail', 'bin/fdtail.wasm'])
+        await kernel.writeFile(
+          `/node_modules/fdtail/${file}`,
+          await fsp.readFile(new URL(`fixtures/fdtail/${file}`, import.meta.url))
+        );
+      const changes = {
+        remade: async (dir) => host.remake(dir),
+        again,
+        replaced: async (dir) => {
+          host.replace(dir);
+          await again();
+        },
+      };
+      for (const [what, change] of Object.entries(changes)) {
+        const mounted = async (run) => {
+          for (const old of host.list('')) host.remove(old);
+          await kernel.mount({ type: 'hostfs', source: 'project', target: '/mnt/m' });
+          const answer = await run();
+          const modes = host.list('').map((dir) => `${dir} ${host.mode(dir)}`);
+          await kernel.umount('/mnt/m');
+          return [answer, ...modes.filter((line) => !line.startsWith('go '))];
+        };
+        const label = `${numbered ? 'inodes' : 'no inodes'}, ${what}`;
+        got[`chmod, ${label}`] = await mounted(async () => {
+          atChmod(() => change('d'));
+          const script = 'mkdir -m 755 d; exec 3< d; chmod -v 701 /dev/fd/3';
+          const r = await kernel.run(['bash', '-c', script], { cwd: '/mnt/m' });
+          return `${r.stdout}${r.stderr}`;
+        });
+        got[`fchmod, ${label}`] = await mounted(async () => {
+          const ready = Promise.withResolvers();
+          const holder = kernel.run(['fdtail', 'peer-dir-metadata'], {
+            cwd: '/mnt/m',
+            onStdout: (text) => text.includes('ready') && ready.resolve(),
+          });
+          await Promise.race([ready.promise, holder]);
+          atChmod(() => change('before'));
+          await kernel.writeFile('/mnt/m/go', '');
+          return (await holder).status;
+        });
+      }
+    }
+    const said = (text) => (typeof text === 'string' ? text.trim() : text);
+    for (const answer of Object.values(got)) answer[0] = said(answer[0]);
+    const done = "mode of '/dev/fd/3' changed from 0755 (rwxr-xr-x) to 0701 (rwx-----x)";
+    const gone = got['chmod, inodes, remade'][0];
+    assert.match(gone, /No such file or directory$/m);
+    const unknown = "neither symbolic link '/dev/fd/3' nor referent has been changed";
+    assert.deepEqual(got, {
+      'chmod, inodes, remade': [gone, 'd 777'],
+      'fchmod, inodes, remade': [4, 'before 777'],
+      'chmod, inodes, again': [done, 'd 701'],
+      'fchmod, inodes, again': [4, 'before 710'],
+      'chmod, inodes, replaced': [gone, 'd 777', 'd-old 755'],
+      'fchmod, inodes, replaced': [4, 'before 777', 'before-old 700'],
+      'chmod, no inodes, remade': [gone, 'd 777'],
+      'fchmod, no inodes, remade': [4, 'before 777'],
+      'chmod, no inodes, again': [unknown, 'd 755'],
+      'fchmod, no inodes, again': [4, 'before 700'],
+      'chmod, no inodes, replaced': [unknown, 'd 777', 'd-old 755'],
+      'fchmod, no inodes, replaced': [4, 'before 777', 'before-old 700'],
+    });
   });
 
 function diskWorkspace(root) {
@@ -502,15 +600,7 @@ for (const [folder, source, capabilities] of FOLDERS)
       t.after(() => proxy.close());
       const hostfs = (name) => proxy.grant(name);
       const { kernel } = await booted(t, '', { ...options, hostfs });
-      for (const name of ['wasm-bash', 'wasm-coreutils', 'wasm-rsync']) {
-        const base = join(import.meta.dirname, '../../node_modules/@ai-ecoverse', name);
-        for (const entry of await fsp.readdir(base, { recursive: true, withFileTypes: true })) {
-          if (!entry.isFile()) continue;
-          const file = join(entry.parentPath, entry.name);
-          const to = `/node_modules/@ai-ecoverse/${name}/${relative(base, file)}`;
-          await kernel.writeFile(to, await fsp.readFile(file));
-        }
-      }
+      await install(kernel, 'wasm-bash', 'wasm-coreutils', 'wasm-rsync');
       if (source) await kernel.mount({ type: 'hostfs', source, target: '/mnt/m' });
       else {
         const driver = workspaceDriver(diskWorkspace(dir));
