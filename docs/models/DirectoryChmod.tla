@@ -50,6 +50,8 @@
    Mounts are left out: MountFs.chmodMounted looks the path up and compares what is there with
    the opened directory (Check): inode and directoryKey must both be the same. After a new
    grant the keys say nothing, and the inode alone decides (without one it is ENOTSUP).
+   A preopen is known by its ino and key alone: identifiedChmod compares both with the stat of
+   Check, and chmodMounted goes on from that stat.
    It sends the identity it has just looked up with the setattr, and the driver compares that
    with the directory at the path and sets the mode in one step (ESTALE otherwise, and the
    kernel checks again), which is the identity route's Write with FixCas. ino stands
@@ -61,7 +63,7 @@
    Code (compared with this model; `npm run models -- --stamp DirectoryChmod` after comparing
    again):
      src/kernel/process.ts WasmProcess.directoryMetadata 5960f68f
-     src/kernel/process.ts WasmProcess.identifiedChmod 563d3160
+     src/kernel/process.ts WasmProcess.identifiedChmod 20f2569c
      src/kernel/process.ts WasmProcess.boundChmod cdb37069
      src/kernel/open-directory.ts OpenDirectory.stat 9c4385fc
      src/fs/opfs.ts OpfsFs.chmodIdentified 199864b8

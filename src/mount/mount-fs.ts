@@ -655,11 +655,11 @@ function mountedDirectory(attr: DriverAttr, path: string, mount: Mount) {
   return { [directoryRef]: ref };
 }
 
-function keyOf(attr: DriverAttr, mount: Mount): Pick<FsStat, 'directoryKey'> {
+function keyOf(attr: DriverAttr, mount: Mount): Pick<FsStat, 'directoryKey' | 'boundKey'> {
   const { kind, directoryKey, directoryScope = '' } = attr;
   if (kind !== 'directory' || !mount.caps.checkedChmod || directoryKey === undefined) return {};
-  if (attr.ino !== undefined && !attr.pathIno) return {};
-  return { directoryKey: `${directoryScope}:${directoryKey}` };
+  const key = `${directoryScope}:${directoryKey}`;
+  return inodeIn(attr) === undefined ? { directoryKey: key } : { boundKey: key };
 }
 
 function statOf(attr: DriverAttr, path: string, mount: Mount): FsStat {
@@ -1337,7 +1337,8 @@ class MountFs implements KernelFs {
   async chmodIdentified(path: string, mode: number, expected: CheckedDirectory): Promise<boolean> {
     const opened = directoryRefs.get(expected[directoryRef] ?? {});
     if (opened) {
-      const known = expected.pathIno ? { ...opened, opened: undefined } : opened;
+      const unknown = expected.pathIno && !expected.keyed;
+      const known = unknown ? { ...opened, opened: undefined } : opened;
       return (await this.chmodMounted(known, () => mode)) !== undefined;
     }
     const real = await this.follow(path);

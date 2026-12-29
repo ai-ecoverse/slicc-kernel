@@ -121,6 +121,7 @@ export function statJson(s: FsStat): SyncFsStatJson {
     ino: s.ino,
     ...(s[publishForOpen] && { pendingIdentity: true as const }),
     ...(s.directoryKey !== undefined ? { directoryKey: s.directoryKey } : {}),
+    ...(s.boundKey !== undefined ? { boundKey: s.boundKey } : {}),
     ...(s.fid !== undefined ? { fid: s.fid } : {}),
     ...(s.nlink !== undefined ? { nlink: s.nlink } : {}),
     ...(s.dev !== undefined ? { dev: s.dev } : {}),

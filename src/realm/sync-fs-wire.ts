@@ -177,6 +177,7 @@ export interface SyncFsBridgeStat {
   ctimeMs?: number;
   ino?: number;
   directoryKey?: string;
+  boundKey?: string;
   fid?: string;
   escape?: string;
   nlink?: number;
@@ -200,6 +201,18 @@ export function sameKey(known?: string, found?: string): boolean | undefined {
   if (known === undefined || found === undefined) return undefined;
   return scopeOf(known) === scopeOf(found) ? known === found : undefined;
 }
+
+function keysIn({ directoryKey, boundKey }: Partial<SyncFsBridgeStat>) {
+  return {
+    ...(typeof directoryKey === 'string' && { directoryKey }),
+    ...(typeof boundKey === 'string' && { boundKey }),
+  };
+}
+
+export const boundKeyOf = (st: {
+  directoryKey?: string | undefined;
+  boundKey?: string | undefined;
+}): string | undefined => st.boundKey ?? st.directoryKey;
 
 export function sameDirectory(
   known: { id?: string | undefined; key?: string | undefined },
@@ -405,7 +418,7 @@ export function parseSyncFsStat(json: unknown): SyncFsBridgeStat | null {
     ...(typeof s.atimeMs === 'number' ? { atimeMs: s.atimeMs } : {}),
     ...(typeof s.ctimeMs === 'number' ? { ctimeMs: s.ctimeMs } : {}),
     ...(typeof s.ino === 'number' ? { ino: s.ino } : {}),
-    ...(typeof s.directoryKey === 'string' ? { directoryKey: s.directoryKey } : {}),
+    ...keysIn(s),
     ...(typeof s.fid === 'string' ? { fid: s.fid } : {}),
     ...(typeof s.nlink === 'number' ? { nlink: s.nlink } : {}),
     ...(typeof s.dev === 'number' ? { dev: s.dev } : {}),

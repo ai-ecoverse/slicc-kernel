@@ -154,11 +154,13 @@ export function memoryHost(
       at(dir).entries.delete(name);
     },
     remake(path) {
+      if (path === '') return void Object.assign(root, { key: `d${++made}`, mode: 0o777 });
       const { ino } = at(path);
       const [dir, name] = split(path);
       at(dir).entries.set(name, { ...directory(), ino });
     },
     replace(path) {
+      if (path === '') return void Object.assign(root, { ...directory(), entries: root.entries });
       const [dir, name] = split(path);
       const into = at(dir);
       into.entries.set(`${name}-old`, into.entries.get(name));
