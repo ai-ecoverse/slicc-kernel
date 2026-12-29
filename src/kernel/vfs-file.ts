@@ -724,6 +724,9 @@ export class VfsNodes implements UnlinkHolder {
   movedAway: ((from: string, to: string) => void) | undefined;
   opened: ((node: VfsNode) => void) | undefined;
 
+  saving: ((path: string) => Promise<void> | undefined) | undefined;
+  syncing: ((path: string) => Promise<void> | undefined) | undefined;
+
   writing: ((node: VfsNode, on: boolean) => void) | undefined;
 
   dirtied: ((delta: number) => void) | undefined;
@@ -1048,17 +1051,20 @@ export class VfsNodes implements UnlinkHolder {
     if (writable && ++node.writers === 1) this.writing?.(node, true);
   }
 
-  closed(node: VfsNode, writable = false): void {
+  closed(node: VfsNode, writable = false): Promise<void> | undefined {
     node.opens--;
-    if (writable && --node.writers === 0) this.writing?.(node, false);
+    const last = writable && --node.writers === 0;
+    const saves = last && !this.kept.has(node) && !node.orphaned;
+    if (last) this.writing?.(node, false);
     if (node.opens > 0) {
-      if (writable && node.writers === 0) this.onClosed?.(node.path);
-      return;
+      if (last) this.onClosed?.(node.path);
+      return saves ? this.saving?.(node.path) : undefined;
     }
     this.forget(node);
     this.kept.get(node)?.release();
     this.kept.delete(node);
     this.onClosed?.(node.path);
+    return saves ? this.saving?.(node.path) : undefined;
   }
 
   held(): Iterable<string> {
@@ -1712,19 +1718,30 @@ function description(
     clockOwner: node.owner,
     known: () => node.known(),
     flush: () => serial(() => node.flush()),
+    sync: async () => {
+      await serial(() => node.flush());
+      if (!node.orphaned) await nodes?.syncing?.(node.path);
+    },
     reread: () => serial(async () => node.reread()),
 
-    close: () =>
-      node.claimed(() =>
+    close: async () => {
+      let saving: Promise<void> | undefined;
+      const flushed = node.claimed(() =>
         node.serial(async () => {
           try {
             takeOpenError();
             await node.flush();
           } finally {
-            nodes?.closed(node, writable);
+            saving = nodes?.closed(node, writable);
           }
         })
-      ),
+      );
+      await flushed.catch(async (err: unknown) => {
+        await saving?.catch(() => undefined);
+        throw err;
+      });
+      await saving;
+    },
   });
   open.statusFlags = opts.flags;
   return open;

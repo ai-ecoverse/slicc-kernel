@@ -311,6 +311,8 @@ project        /mnt/project  hostfs  ro           0 0
 
 Renaming a mount point, or a directory that contains one, fails with `EBUSY`: unmount, rename, then mount again.
 
+A program that closes a file in a picked folder, or calls `fsync`, waits until the file is saved and gets the error if that fails, such as `ENOSPC`; `echo new > file` in a shell only shows it on stderr. The file on the computer can be empty until then, and a save that fails loses what was there (#3110). If a program ends with the file open, only the console says that a save failed. Ctrl-C ends the waiting, and the save goes on. Package drivers that declare `sessions` work the same way.
+
 A driver has 30 seconds to answer a call. After that the kernel gives up on it, and the whole mount fails until it is mounted again. Two things in a picked folder can take longer and don't fail the mount: renaming a folder, as long as the copy the browser needs for it moves on, and saving a change to a big file, which gets another second for every 4 MB. The `rename`, `write`, `release` and `setattr` of a package driver get a function as their last argument, and can call it while they are still at work.
 
 A driver whose code changes its own mount through the kernel while it answers a call waits for that call. After 15 seconds the change fails with `EBUSY`, so the call can end and the mount stays up.

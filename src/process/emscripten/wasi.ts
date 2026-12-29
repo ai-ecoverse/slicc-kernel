@@ -1,3 +1,4 @@
+import { errnoText } from '../../errno-text.ts';
 import { encodeName, nameSize } from '../../fs/name-bytes.ts';
 import { lookedOutside } from '../../realm/sync-sab-bridge.ts';
 import {
@@ -70,17 +71,7 @@ function restarting(
   }
 }
 
-const STRERROR: Readonly<Record<string, string>> = {
-  EACCES: 'Permission denied',
-  EIO: 'I/O error',
-  ENOTSUP: 'Not supported',
-  EOPNOTSUPP: 'Not supported',
-  EFBIG: 'File too large',
-  EILSEQ: 'Illegal byte sequence',
-  EINTR: 'Interrupted system call',
-};
-
-const REPORTING: ReadonlySet<string> = new Set(['clipboard', 'embedder']);
+const REPORTING: ReadonlySet<string> = new Set(['clipboard', 'embedder', 'file']);
 
 export function commitStdout(ctx: EmContext): void {
   const e = ctx.host.fds.find(1);
@@ -92,7 +83,7 @@ export function commitStdout(ctx: EmContext): void {
     if (typeof code !== 'string') throw err;
     ctx.quit.failed = true;
     try {
-      ctx.sys.write(2, encodeName(`${ctx.init.argv0}: write error: ${STRERROR[code] ?? code}\n`));
+      ctx.sys.write(2, encodeName(`${ctx.init.argv0}: write error: ${errnoText(code)}\n`));
     } catch {}
   }
 }

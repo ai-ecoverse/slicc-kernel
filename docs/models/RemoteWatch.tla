@@ -168,7 +168,7 @@
      src/launcher.ts Launcher.peerKept 4114d8c0
      src/launcher.ts Launcher.announceHeld 8473e378
      src/launcher.ts Launcher.flushingPeers d5a43ddc
-     src/launcher.ts Launcher.released 4789972f
+     src/launcher.ts Launcher.released db40be84
      src/realm/sync-fs-dispatch.ts heldOpen 7a73d910
 *)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
