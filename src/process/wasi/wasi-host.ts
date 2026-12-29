@@ -1298,6 +1298,10 @@ export class WasiHost {
     this.o.fs.chmod(this.refPath(ref), mode & 0o7777, made);
   }
 
+  chmodDirectory(fd: number, mode: number): void {
+    this.fdChmod(this.ref(fd), mode);
+  }
+
   private kernelDirectory(ref: FdRef): boolean {
     return ref.entry.type === 'dir' && heldDirectoryPath(ref.entry.path);
   }

@@ -244,6 +244,7 @@ export function importsContext({
       return described(path, fs.stat(path), size);
     },
     fchmod(fd, mode) {
+      if (host.fds.get(fd).type === 'dir') return host.chmodDirectory(fd, mode);
       fs.chmod(requirePath(fd), mode);
     },
     tryLock(fd, exclusive) {
