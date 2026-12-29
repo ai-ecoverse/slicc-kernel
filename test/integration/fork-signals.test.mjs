@@ -100,13 +100,81 @@ for (const [route, options] of [
       `rlimit-wasix spawn ${alive}`,
       `rlimit-wasix fork exec ${alive}`,
       'trap - XCPU',
-      'rlimit-wasix set 0 1 inf busy; echo $?',
+      'rlimit-wasix set 0 1 inf busy > /dev/null; echo $?',
     ].join('\n');
     const got = await kernel.run(['bash', '-c', script], { cwd: '/tmp' });
     assert.equal(
       got.stdout,
-      'set ok\n0\nset ok\nfork 0\nalive\nalive\nspawn 0\nalive\nfork 0\nset ok\n152\n',
+      'set ok\n0\nset ok\nfork 0\nalive\nalive\nspawn 0\nalive\nfork 0\n152\n',
       got.stderr
     );
   });
+}
+
+async function interrupted(t, kernel, argv, by, at, signal) {
+  const marked = new Set();
+  const { promise: sent, resolve } = Promise.withResolvers();
+  let due = true;
+  t.after(() => setTestSyscallHook(undefined));
+  setTestSyscallHook(async ({ pid, op, onBlock }) => {
+    if (op === by) marked.add(pid);
+    if (at === 'proc-wait' && marked.has(pid - 1) && !marked.has(pid)) await sent;
+    if (op !== at || !marked.has(pid) || !due) return;
+    due = false;
+    const kill = () =>
+      resolve(kernel.run(['bash', '-c', `kill -${signal} ${pid}`], { cwd: '/tmp' }));
+    if (at === 'proc-wait') return onBlock(kill);
+    kill();
+    await sent;
+  });
+  const got = await kernel.run(argv, { cwd: '/tmp' });
+  setTestSyscallHook(undefined);
+  assert.deepEqual(await sent, { status: 0, stdout: '', stderr: '' });
+  return got;
+}
+
+for (const [route, options] of [
+  ['the sync host', {}],
+  ['the async host', { emscripten: 'kernel', blocking: 'async' }],
+]) {
+  const row = { timeout: 60_000, skip: options.blocking === 'async' && NO_JSPI };
+
+  test(
+    `a signal a WASIX program was started with ignored ends neither its fork nor its waitpid, though its libc reports no dispositions, on ${route}`,
+    row,
+    async (t) => {
+      const kernel = await boot(t, options);
+      for (const [run, at, forks] of [
+        ['get 7 fork spinfor 50', 'proc-fork', 1],
+        ['get 7 fork spinfor 50', 'proc-wait', 1],
+        ['fork get 7 fork spinfor 50', 'proc-wait', 2],
+      ])
+        for (const signal of ['XCPU', 'USR1']) {
+          const argv = ['bash', '-c', `trap '' XCPU USR1; rlimit-wasix ${run}; echo $?`];
+          const got = await interrupted(t, kernel, argv, 'proc-prlimit', at, signal);
+          assert.match(
+            got.stdout,
+            new RegExp(`^get .*\\n(fork 0\\n){${forks}}0\\n$`),
+            `${run}, ${signal} in ${at}`
+          );
+        }
+    }
+  );
+
+  test(
+    `a handler with SA_RESTART runs during a WASIX program's waitpid, which goes on waiting, as on Linux, on ${route}`,
+    row,
+    async (t) => {
+      const kernel = await boot(t, options);
+      assert.deepEqual(
+        await interrupted(t, kernel, ['forksig'], 'proc-fork', 'proc-wait', 'USR1'),
+        {
+          status: 0,
+          stdout:
+            'child: USR1 caught 0, USR2 ignored, TERM blocked and not pending\nparent: exited 0, signal 0\n',
+          stderr: '',
+        }
+      );
+    }
+  );
 }

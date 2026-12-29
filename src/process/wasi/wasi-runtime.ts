@@ -44,7 +44,7 @@ import { type ForeignResults, type ImportedMemory, RESERVED_NAMESPACES } from '.
 import { ProcTree, procfsBridge } from './wasi-procfs.ts';
 import { ptsBridge } from './wasi-ptsfs.ts';
 import { WasiSigmask } from './wasi-sigmask.ts';
-import { WasiSignals } from './wasi-signals.ts';
+import { type WasiSignalState, WasiSignals } from './wasi-signals.ts';
 import { WasiStats } from './wasi-stats.ts';
 import { sysfsBridge } from './wasi-sysfs.ts';
 import { MAIN_TID, ThreadExit, threadCap, WasiThreads } from './wasi-threads.ts';
@@ -919,6 +919,12 @@ export interface WasiProcessHost {
   imports?: CreateImports;
 }
 
+function restoreSignals(signals: WasiSignals, state: WasiSignalState | undefined): void {
+  if (!state) return;
+  signals.restore(state);
+  signals.startedIgnoring = state.startedIgnoring ?? 0;
+}
+
 export async function runWasiProcess(
   init: WasmProcessInitMsg,
   port: SabPostLike,
@@ -1001,7 +1007,7 @@ export async function runWasiProcess(
   port.postMessage({ type: WASM_PROCESS_READY });
   signals.bind(instance.exports);
   if (importsSigactionHook(module)) signals.useHook();
-  if (fork?.signals) signals.restore(fork.signals);
+  restoreSignals(signals, fork?.signals);
   host.signals = signals;
   wireSignals(host, gate);
   host.onRaise = (sig) => signals.raised(sig);

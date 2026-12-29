@@ -291,12 +291,14 @@ export class WasixProcess {
     const v = this.host.mem.view();
     const pid = v.getUint8(pidPtr) === 1 ? v.getUint32(pidPtr + 4, true) : -1;
     this.host.mem.bytes(statusPtr, 6).fill(0);
-    const [child, status] = this.call({
-      op: 'proc-wait',
-      pid,
-      nohang: (flags & JOIN_NON_BLOCKING) !== 0,
-      ...(flags & JOIN_WAKE_STOPPED ? { untraced: true } : {}),
-    }) as [number, number];
+    const [child, status] = this.host.fds.restarting(() =>
+      this.call({
+        op: 'proc-wait',
+        pid,
+        nohang: (flags & JOIN_NON_BLOCKING) !== 0,
+        ...(flags & JOIN_WAKE_STOPPED ? { untraced: true } : {}),
+      })
+    ) as [number, number];
     if (child === 0) return;
 
     this.host.o.fs.invalidate?.();
