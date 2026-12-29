@@ -1,3 +1,12 @@
 import { hunt } from './hunt.mjs';
 
-hunt('7: one CPU', { side: 1, pick: true, cpus: '0' });
+hunt(
+  'without the kernel, loaded',
+  './hunt-pure.mjs',
+  [
+    ['async', '8'],
+    ['await', '8'],
+    ['sync', '8'],
+  ],
+  1
+);

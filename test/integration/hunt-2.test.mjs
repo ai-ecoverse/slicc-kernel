@@ -1,3 +1,3 @@
 import { hunt } from './hunt.mjs';
 
-hunt('2: as in CI', { side: 3, pick: true });
+hunt('kill on the async host, more', './hunt-kill.mjs', [['async', '14']], 0);
