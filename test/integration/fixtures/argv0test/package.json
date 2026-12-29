@@ -1,0 +1,12 @@
+{
+  "name": "argv0test",
+  "private": true,
+  "slicc": {
+    "abi": "wasi",
+    "commands": {
+      "argv0test": {
+        "wasm": "bin/argv0test.wasm"
+      }
+    }
+  }
+}

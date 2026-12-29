@@ -2105,7 +2105,8 @@ export class Launcher {
     cwd: string,
     scope = '',
     reads?: SudoReads,
-    parentHops = 0
+    parentHops = 0,
+    own?: string
   ): Promise<Target | undefined> {
     if (!file.includes('/') || COMMAND.test(file)) {
       const command = await this.commandAt(file, scope, reads);
@@ -2113,7 +2114,7 @@ export class Launcher {
     }
     const path = this.fs.resolvePath(cwd, file);
     const glue = await this.followCommand(path, scope, reads, parentHops);
-    const target = await this.resolveAt(glue, { file, path, argv0, cwd, scope, reads });
+    const target = await this.resolveAt(glue, { file, path, argv0, cwd, scope, reads, own });
     return target && (COMMAND.test(glue) ? target : { ...target, file: glue });
   }
 
@@ -2126,6 +2127,7 @@ export class Launcher {
       cwd,
       scope,
       reads,
+      own: real,
     }: {
       file: string;
       path: string;
@@ -2133,23 +2135,27 @@ export class Launcher {
       cwd: string;
       scope: string;
       reads: SudoReads | undefined;
+      own: string | undefined;
     }
   ): Promise<Target | undefined> {
+    const name = baseName(real ?? file);
     const asked = glue === path ? {} : { asked: path };
     const linked = COMMAND.exec(glue)?.[1];
     if (linked !== undefined) {
       const found = await this.resolve(`/bin/${linked}`, argv0, cwd, '', reads);
       const target = found && { ...found, ...asked };
       const byPath =
-        !COMMAND.test(path) && (await this.commands('', reads)).get(linked)?.argv0Path === true;
+        real === undefined &&
+        !COMMAND.test(path) &&
+        (await this.commands('', reads)).get(linked)?.argv0Path === true;
       return target && byPath ? { ...target, argv0: path } : target;
     }
-    const own = await this.ownOrRefused(glue, baseName(file), scope, reads);
+    const own = await this.ownOrRefused(glue, name, scope, reads);
     if (own) return own.script ? undefined : { ...targetOf(own, reads), ...asked };
     const head = await this.head(glue, reads);
     if (!head) return undefined;
     if (isWasm(head)) {
-      const owner = await this.wasmOwner(glue, baseName(file).replace(/\.wasm$/, ''), scope, reads);
+      const owner = await this.wasmOwner(glue, name.replace(/\.wasm$/, ''), scope, reads);
       if (owner) return { ...targetOf(owner, reads), ...asked };
       return {
         abi: 'wasi',
@@ -2165,9 +2171,9 @@ export class Launcher {
     if (await this.base.exists(wasm)) {
       return { abi: 'emscripten', glue, wasm, argv0: baseName(argv0 || file), ...asked };
     }
-    const owner = await this.glueOwner(glue, baseName(file), scope, reads);
+    const owner = await this.glueOwner(glue, name, scope, reads);
     if (!owner) {
-      const shim = await this.shimOwner(glue, baseName(file), scope, reads);
+      const shim = await this.shimOwner(glue, name, scope, reads);
       return shim && { ...targetOf(shim, reads), ...asked, shim: glue };
     }
     return { ...targetOf(owner, reads), ...asked, ...(owner.glue === glue ? {} : { copy: glue }) };
@@ -2448,6 +2454,21 @@ export class Launcher {
     }
   }
 
+  private async interpreterTarget(
+    interp: string,
+    { file, parentHops }: ExecFile,
+    cwd: string,
+    scope: string,
+    reads: SudoReads | undefined
+  ): Promise<{ found: Target | undefined; called: string }> {
+    const own = interp.includes('/')
+      ? await reads?.behindOpenLink(askedPath(cwd, interp))
+      : undefined;
+    const called = own ?? interp;
+    const found = await this.resolve(file, called, cwd, scope, reads, parentHops, own);
+    return { found, called };
+  }
+
   private async interpreted(
     file: string,
     argv: string[],
@@ -2490,13 +2511,13 @@ export class Launcher {
     );
     if (!entry) return undefined;
     const { file: walked, parentHops } = entry;
-    const found = await this.resolve(walked, interp, cwd, scope, who.reads, parentHops);
+    const { found, called } = await this.interpreterTarget(interp, entry, cwd, scope, who.reads);
     if (!found) {
       const next = await this.scriptCommand(walked, cwd, scope, who.reads, parentHops);
       if (!next && !walked.includes('/')) return undefined;
       const inner = await this.interpreted(
         walked,
-        [interp, ...passed],
+        [called, ...passed],
         cwd,
         { ...who, argv0: undefined },
         next,
@@ -2739,7 +2760,9 @@ export class Launcher {
         .catch(lost);
       if (destination !== file) throw new ChangedError();
     }
-    const plan = await this.plan(file, req.argv, req.cwd, scope, {
+    const own = grant?.asked && (await reads?.behindOpenLink(grant.asked));
+    const argv = own ? [file, ...req.argv.slice(1)] : req.argv;
+    const plan = await this.plan(file, argv, req.cwd, scope, {
       argv0: req.argv0,
       rootWalk,
       parentHops,
@@ -3091,6 +3114,7 @@ export class Launcher {
     const tree = this.sudoTrees.get(ppid);
     if (!tree) return undefined;
     const reads = this.sudoer.reads();
+    reads.descendant = true;
     let cache = this.descendantCatalogs.get(tree);
     if (!cache) {
       cache = new CatalogCache();
