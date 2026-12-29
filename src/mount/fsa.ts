@@ -1,4 +1,4 @@
-import { MemoryMeta } from '../fs/meta.ts';
+import { freshInode, MemoryMeta } from '../fs/meta.ts';
 import { OpfsFs, type WriteSession } from '../fs/opfs.ts';
 import { SpelledMap } from '../fs/path-map.ts';
 import { anySpelling } from '../fs/spelling.ts';
@@ -50,67 +50,73 @@ function attrOf(st: FsStat): DriverAttr {
 
 const baseOf = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 
-async function onePath(fs: SessionFs, a: string, b: string): Promise<boolean> {
-  const [names, others] = [a, b].map((path) => path.split('/').slice(1)) as [string[], string[]];
+type Names = (dir: string) => Promise<readonly string[]>;
+
+function namesOnce(fs: SessionFs): Names {
+  const known = new Map<string, Promise<readonly string[]>>();
+  return (dir) => {
+    const names = known.get(dir) ?? fs.readdir(dir);
+    known.set(dir, names);
+    return names;
+  };
+}
+
+async function onePath(a: string, b: string, namesIn: Names): Promise<boolean> {
+  const others = b.split('/').slice(1);
   let at = '/';
-  for (const [i, name] of names.entries()) {
+  for (const [i, name] of a.split('/').slice(1).entries()) {
     const other = others[i] as string;
     if (name !== other) {
-      const there = await fs.readdir(at);
+      const there = await namesIn(at);
       if (there.includes(name) && there.includes(other)) return false;
     }
     at = joinName(at, name);
   }
-  return fs.lstat(b).then(
-    () => true,
-    () => false
-  );
+  return true;
 }
 
-async function respelled(fs: SessionFs, from: string, to: string): Promise<void> {
+function numbers() {
+  const known = new SpelledMap<{ own: number; shown: number }>();
+  const lent = new Set<number>();
+  return {
+    async shown(path: string, attr: DriverAttr, namesIn: Names): Promise<DriverAttr> {
+      const { ino: own, kind } = attr;
+      if (own === undefined || kind !== 'directory') return attr;
+      const before = known.get(path);
+      if (before?.own === own) return { ...attr, ino: before.shown };
+      let shown = lent.has(own) ? freshInode(path) : own;
+      for (const other of known.spellings(path)) {
+        const number = known.get(other)?.shown;
+        if (number === undefined || !(await onePath(path, other, namesIn))) continue;
+        shown = number;
+        break;
+      }
+      known.set(path, { own, shown });
+      return { ...attr, ino: shown };
+    },
+    gone: (path: string) => known.forgetTree(path),
+    moved(from: string, to: string): void {
+      const held = known.subtree(from).map((path) => [path, known.get(path)] as const);
+      for (const path of [from, to]) known.forgetTree(path);
+      for (const [path, number] of held) {
+        if (!number) continue;
+        known.set(to + path.slice(from.length), number);
+        if (number.shown !== number.own) lent.add(number.shown);
+      }
+    },
+  };
+}
+
+async function renamed(fs: SessionFs, from: string, to: string): Promise<void> {
   const [source, target] = [normalizePath(from), normalizePath(to)];
   const [old, next] = [anySpelling(source), anySpelling(target)];
   const above = target.split('/').slice(0, source.split('/').length).join('/');
-  if (above === source || (next !== old && !next.startsWith(`${old}/`))) return fs.rename(from, to);
-  if (!(await onePath(fs, source, above))) return fs.rename(from, to);
+  const respelled = above !== source && (next === old || next.startsWith(`${old}/`));
+  const there = respelled && (await fs.exists(above));
+  if (!there || !(await onePath(source, above, namesOnce(fs)))) return fs.rename(from, to);
   if (target !== above) throw fsError('EINVAL', to);
   if (!(await fs.lstat(source)).isDirectory) return fs.rename(from, to);
-  if (baseOf(source) === baseOf(target)) return;
-  const aside = joinName(parentOf(source), `.${baseOf(target)}.${crypto.randomUUID()}`);
-  await fs.rename(source, aside);
-  try {
-    await fs.rename(aside, target);
-  } catch (err) {
-    await fs.rename(aside, source).catch((stuck: unknown) => {
-      console.error(`slicc-kernel: ${source} is left as ${aside}: ${String(stuck)}`);
-    });
-    throw err;
-  }
-}
-
-function inTurn(handlers: Handlers): Handlers {
-  let renaming: Promise<unknown> | undefined;
-  const waiting = Object.entries(handlers).map(([name, op]) => [
-    name,
-    async (...args: unknown[]) => {
-      while (renaming !== undefined) await renaming;
-      return (op as (...given: unknown[]) => Promise<unknown>)(...args);
-    },
-  ]);
-  const held: Handlers = Object.fromEntries(waiting);
-  return {
-    ...held,
-    async rename(from, to) {
-      if (anySpelling(normalizePath(from)) !== anySpelling(normalizePath(to)))
-        return held.rename(from, to);
-      while (renaming !== undefined) await renaming;
-      const done = handlers.rename(from, to).finally(() => {
-        renaming = undefined;
-      });
-      renaming = done.catch(() => undefined);
-      return done;
-    },
-  };
+  if (baseOf(source) !== baseOf(target)) throw fsError('ENOTSUP', to);
 }
 
 export function kernelFsHandlers(fs: SessionFs): Handlers {
@@ -146,10 +152,11 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
     if (!ref || keys.get(ref) !== key) throw fsError('ESTALE', path);
     return ref;
   }
-  return inTurn({
+  const inodes = numbers();
+  return {
     async getattr(path) {
       const st = await fs.lstat(path);
-      const attr = attrOf(st),
+      const attr = await inodes.shown(path, attrOf(st), namesOnce(fs)),
         ref = st[directoryRef];
       if (!ref) return attr;
       const key = keys.get(ref) ?? crypto.randomUUID();
@@ -159,12 +166,16 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
       parents.set(key, { path, ref });
       return { ...attr, directoryKey: key };
     },
-    readdir: async (path) =>
-      (await fs.readdirStat(path)).flatMap(([name, st]): DriverEntry[] => {
-        if (!st) return [];
-        const attr = attrOf(st);
-        return [{ name, kind: attr.kind, attr }];
-      }),
+    async readdir(path) {
+      const entries: DriverEntry[] = [];
+      const namesIn = namesOnce(fs);
+      for (const [name, st] of await fs.readdirStat(path)) {
+        if (!st) continue;
+        const attr = await inodes.shown(joinName(path, name), attrOf(st), namesIn);
+        entries.push({ name, kind: attr.kind, attr });
+      }
+      return entries;
+    },
     async open(path: string, flags: OpenFlags) {
       if (flags.create && flags.exclusive) {
         if (!fs.createExclusive) throw fsError('ENOTSUP', path);
@@ -203,15 +214,18 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
       if (!(await fs.lstat(path)).isDirectory) throw fsError('ENOTDIR', path);
       if ((await fs.readdir(path)).length > 0) throw fsError('ENOTEMPTY', path);
       await fs.rm(path);
+      inodes.gone(path);
       await fs.dropSpellings(path);
     },
     async unlink(path) {
       if ((await fs.lstat(path)).isDirectory) throw fsError('EISDIR', path);
       await fs.rm(path);
+      inodes.gone(path);
       await fs.dropSpellings(path);
     },
     async rename(from, to) {
-      await respelled(fs, from, to);
+      await renamed(fs, from, to);
+      inodes.moved(normalizePath(from), normalizePath(to));
       await fs.dropSpellings(normalizePath(from));
     },
     symlink: (target, path) => fs.symlink(target, path),
@@ -229,7 +243,7 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
         await fs.utimes(path, new Date(change.mtime), new Date(change.mtime));
       }
     },
-  });
+  };
 }
 
 export interface Medium {

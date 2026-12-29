@@ -53,7 +53,12 @@ const GONE = [
   ['rm of a file', 'echo x > Topic; [ -f topic ] && echo here', `rm Topic; ${HERE}`, {}],
 ];
 
-for (const { name, options, skip } of HOSTS) {
+const RENAME_JS = `export default async (ctx) => {
+  const [, from, to] = ctx.argv;
+  await ctx.write(1, await ctx.fs.rename(from, to).then(() => 'renamed', (err) => err.code));
+};`;
+
+for (const { name, options, js, skip } of HOSTS) {
   test(`in a picked folder on a disk that ignores case, a name that is gone is gone in every spelling (${name}, #3014)`, {
     ...TIMEOUT,
     skip,
@@ -71,35 +76,52 @@ for (const { name, options, skip } of HOSTS) {
     }
   });
 
-  test(`in a picked folder on a disk that ignores case, a folder can change only the case of its name (${name}, #3014)`, {
+  test(`in a picked folder on a disk that ignores case, a rename that changes only the case of a folder is refused and moves nothing (${name}, #3014)`, {
+    ...TIMEOUT,
+    skip,
+  }, async (t) => {
+    const { disk, kernel, sh } = await picked(t, { ...options, packages: ['wasix-python'] });
+    if (js) await program(kernel, 'rename', RENAME_JS);
+    const files = { f: 'x\n', sub: { g: 'y\n' } };
+    const fill = 'mkdir -p Topic/sub; echo x > Topic/f; echo y > Topic/sub/g';
+    const python = (call) => ['python3', '-c', `import os, shutil\n${call}('Topic', 'topic')`];
+    for (const [make, tree] of [
+      ['mkdir Topic', {}],
+      [`${fill}; ${HERE}`, files],
+    ])
+      for (const [argv, said] of [
+        [['mv', '-T', 'Topic', 'topic'], /'Topic' and 'topic' are the same file/],
+        [['mv', 'Topic', 'topic'], /cannot move 'Topic' to a subdirectory of itself/],
+        [['cp', '-rT', 'Topic', 'topic'], /'Topic' and 'topic' are the same file/],
+        [python('os.rename'), /OSError: \[Errno 58\] Not supported/],
+        [python('shutil.move'), /OSError: \[Errno 58\] Not supported/],
+        ...(js ? [[['rename', 'Topic', 'topic'], /^ENOTSUP$/]] : []),
+      ]) {
+        await sh(make);
+        const { stdout, stderr } = await kernel.run(argv, { cwd: MOUNT });
+        assert.match(stdout + stderr, said, argv.join(' '));
+        assert.deepEqual(disk.tree(), { Topic: tree }, argv.join(' '));
+        await sh('rm -r topic');
+      }
+  });
+
+  test(`in a picked folder on a disk that ignores case, what else changes only the case of a name still works (${name}, #3014)`, {
     ...TIMEOUT,
     skip,
   }, async (t) => {
     const { disk, sh } = await picked(t, options);
-    const files = { f: 'x\n', sub: { g: 'y\n' } };
-    const fill = 'mkdir -p Topic/sub; echo x > Topic/f; echo y > Topic/sub/g';
-    for (const look of ['', `; ${HERE}`]) {
-      assert.deepEqual(await sh(`${fill}${look}`), look ? ['here'] : []);
-      assert.deepEqual(await sh('mv -T Topic topic; ls; cat topic/f Topic/sub/g'), [
-        'topic',
-        'x',
-        'y',
-      ]);
-      assert.deepEqual(disk.tree(), { topic: files });
-      assert.deepEqual(await sh(`rm -r topic; ${HERE}; [ -e Topic ] || echo gone`), [
-        'gone',
-        'gone',
-      ]);
-    }
-    assert.deepEqual(await sh(`${fill}; mv Topic topic`), [
-      "mv: cannot move 'Topic' to a subdirectory of itself, 'topic/Topic'",
-    ]);
-    assert.deepEqual(disk.tree(), { Topic: files });
     const byHand =
-      'mkdir aside; mv topic/f topic/sub aside; rmdir Topic; mkdir topic; mv aside/* topic; rmdir aside; ls';
-    assert.deepEqual(await sh(`${HERE}; ${byHand}`), ['here', 'topic']);
-    assert.deepEqual(disk.tree(), { topic: files });
-    assert.deepEqual(await sh('rm -r topic; echo z > A.md; cat a.md; mv A.md a.md; ls; cat A.md'), [
+      'mkdir aside; mv topic/f aside; rmdir Topic; mkdir topic; mv aside/f topic; rmdir aside; ls';
+    assert.deepEqual(await sh(`mkdir Topic; echo x > Topic/f; ${HERE}; ${byHand}`), [
+      'here',
+      'topic',
+    ]);
+    assert.deepEqual(disk.tree(), { topic: { f: 'x\n' } });
+    assert.deepEqual(await sh('mv topic/f Topic/g; mv topic Other; mv Other Topic; ls'), ['Topic']);
+    assert.deepEqual(disk.tree(), { Topic: { g: 'x\n' } });
+    const inside = 'stat Topic > /dev/null; cd topic; (cd ..; mv topic Other); /bin/pwd; cat g';
+    assert.deepEqual(await sh(inside), [`${MOUNT}/Other`, 'x']);
+    assert.deepEqual(await sh('rm -r Other; echo z > A.md; cat a.md; mv A.md a.md; ls; cat A.md'), [
       'z',
       'a.md',
       'z',
@@ -294,49 +316,6 @@ const inMedium = (disk) => {
   return medium.handlers;
 };
 
-test(
-  'nobody finds a folder missing while only the case of its name changes (#3014)',
-  TIMEOUT,
-  async () => {
-    const disk = diskFolder();
-    const fs = inMedium(disk);
-    await fs.mkdir('/Topic');
-    for (let i = 0; i < 20; i++) await fs.mkdir(`/Topic/d${i}`);
-    let renaming = true;
-    const renamed = fs.rename('/Topic', '/topic').finally(() => {
-      renaming = false;
-    });
-    let looks = 0;
-    while (renaming) {
-      assert.equal((await fs.getattr('/topic')).kind, 'directory');
-      assert.equal((await fs.readdir('/topic')).length, 20);
-      looks++;
-    }
-    await renamed;
-    assert.ok(looks > 0);
-    assert.deepEqual(Object.keys(disk.tree()), ['topic']);
-  }
-);
-
-test(
-  'a change of case that fails leaves the folder under its old name (#3014)',
-  TIMEOUT,
-  async () => {
-    const disk = diskFolder();
-    const fs = inMedium(disk);
-    await fs.mkdir('/Topic');
-    await fs.mkdir('/Topic/In');
-    const { getDirectoryHandle } = disk.handle;
-    disk.handle.getDirectoryHandle = async function (name, options) {
-      if (name === 'topic' && options?.create) throw new DOMException('full', 'QuotaExceededError');
-      return getDirectoryHandle.call(this, name, options);
-    };
-    await assert.rejects(fs.rename('/Topic', '/topic'), { code: 'ENOSPC' });
-    assert.deepEqual(disk.tree(), { Topic: { In: {} } });
-    assert.equal((await fs.getattr('/topic/In')).kind, 'directory');
-  }
-);
-
 test('on the kernel’s own root, removing topic costs a separate Topic no lookup (#3014)', async () => {
   const disk = diskFolder({ ignoresCase: false });
   const fs = new OpfsFs(disk.handle);
@@ -380,3 +359,33 @@ test(
     assert.deepEqual(await fs.readdir('/kb/topic'), []);
   }
 );
+
+test('both spellings of a folder have one inode number, and two folders have two (#3014)', async () => {
+  for (const ignoresCase of [true, false]) {
+    const disk = diskFolder({ ignoresCase });
+    const fs = inMedium(disk);
+    const number = async (path) => (await fs.getattr(path)).ino;
+    const listed = async (path) =>
+      Object.fromEntries((await fs.readdir(path)).map(({ name, attr }) => [name, attr.ino]));
+    for (const path of ['/Topic', '/Topic/In']) await fs.mkdir(path);
+    if (!ignoresCase) for (const path of ['/topic', '/topic/In']) await fs.mkdir(path);
+    const same = ignoresCase ? assert.equal : assert.notEqual;
+    same(await number('/topic/In'), await number('/Topic/In'));
+    same(await number('/Topic'), await number('/topic'));
+    assert.equal((await listed('/')).Topic, await number('/Topic'));
+    same((await listed('/topic')).In, (await listed('/Topic')).In);
+    disk.forgetCalls();
+    await number('/topic');
+    assert.deepEqual(disk.calls, {}, 'the next look costs nothing');
+    await fs.rmdir('/Topic/In');
+    const before = await number('/topic');
+    await fs.rename(ignoresCase ? '/topic' : '/Topic', '/Other');
+    if (ignoresCase) assert.equal(await number('/Other'), before);
+    const other = await number('/Other');
+    for (const path of ['/Topic', '/topic', '/TOPIC']) {
+      if (ignoresCase || path !== '/topic') await fs.mkdir(path);
+      assert.notEqual(await number(path), other, path);
+      if (ignoresCase) await fs.rmdir(path);
+    }
+  }
+});
