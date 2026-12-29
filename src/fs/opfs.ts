@@ -628,14 +628,27 @@ function lockedOut(err: unknown): boolean {
   return error?.code === 'EBUSY' || LOCKED.has(error?.name as string);
 }
 
+function cutBack(access: SyncAccess, size: number, end: number): void {
+  try {
+    const now = access.getSize?.() ?? size;
+    if (now > size && now <= end) access.truncate(size);
+  } catch {}
+}
+
 function accessed(access: SyncAccess, op: (io: Positioned) => unknown): void {
   const extent = new Extent();
   op({
     write: (at, bytes) => {
       const end = at + bytes.length;
-      const grows = access.getSize !== undefined && access.getSize() < end;
-      if (grows && bytes.length > 1) writeAll(access, end - 1, bytes.subarray(-1));
-      writeAll(access, at, bytes);
+      const size = access.getSize?.() ?? end;
+      const inside = Math.min(bytes.length, Math.max(0, size - at));
+      try {
+        writeAll(access, at + inside, bytes.subarray(inside));
+        writeAll(access, at, bytes.subarray(0, inside));
+      } catch (err) {
+        cutBack(access, size, end);
+        throw err;
+      }
       extent.wrote(end);
     },
     truncate: (n) => {
@@ -5847,7 +5860,9 @@ export class OpfsFs implements KernelFs {
     if (parent.handle?.kind !== 'directory') throw fsError('ENOTDIR', to);
     const destination = resolvePath(parent.path, baseOf(to));
     if (destination === source.path) throw fsError('EINVAL', `${from}: copied onto itself`);
-    const file = await this.reading(source.path, (handle) => handle.getFile());
+    const file = await this.reading(source.path, (handle, at) =>
+      this.lengthening(at, 'shared', () => handle.getFile())
+    );
     const { promise, resolve } = Promise.withResolvers<void>();
     while (this.copying.has(destination)) await this.copying.get(destination)?.done;
     this.copying.set(destination, { done: promise });

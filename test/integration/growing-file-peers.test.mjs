@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { after, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import wabtInit from 'wabt';
 import { createNodeKernel, memoryRoot } from '../../dist/node.js';
 import { setTestRootChannel } from '../../dist/testing.js';
@@ -10,21 +12,39 @@ import { install } from './cut-guests.mjs';
 const TIMEOUT = { timeout: 300_000 };
 const JSPI = typeof WebAssembly.Suspending === 'function';
 const LINE = 'a whole line\n';
-const WINDOW_MS = 5000;
+const WHOLE_MS = 15_000;
+const PARTS_MS = 3000;
+const POLL_MS = 20;
+const GLANCE_MS = 150;
 
 function slowly(file) {
   let bytes = new Uint8Array(0);
   let shown;
   let lastModified = 0;
-  const started = Promise.withResolvers();
-  const ended = Promise.withResolvers();
-  const state = { slow: false, started: started.promise, ended: ended.promise, end: ended.resolve };
-  void ended.promise.then(() => {
-    shown = undefined;
-  });
+  let started;
+  let ended;
+  const state = {
+    slow: false,
+    next() {
+      started = Promise.withResolvers();
+      ended = Promise.withResolvers();
+      state.slow = true;
+      return started.promise;
+    },
+    end() {
+      shown = undefined;
+      ended.resolve();
+    },
+  };
   const resized = (size) => {
     const next = new Uint8Array(size);
     next.set(bytes.subarray(0, size));
+    return next;
+  };
+  const written = (data, at) => {
+    const next = new Uint8Array(Math.max(bytes.length, at + data.length));
+    next.set(bytes);
+    next.set(data, at);
     return next;
   };
   const part = (from, to) =>
@@ -32,7 +52,7 @@ function slowly(file) {
       arrayBuffer: async () => (shown ?? bytes).slice(from, to).buffer,
       slice: (start = 0, end = to - from) => part(from + start, Math.min(from + end, to)),
     });
-  file.getFile = async () => part(0, bytes.length);
+  file.getFile = async () => part(0, (shown ?? bytes).length);
   file.createSyncAccessHandle = async () => ({
     getSize: () => bytes.length,
     flush() {},
@@ -42,15 +62,13 @@ function slowly(file) {
       lastModified = Date.now();
     },
     write(data, { at }) {
-      bytes = resized(Math.max(bytes.length, at + data.length));
-      bytes.set(data, at);
-      lastModified = Date.now();
       if (state.slow) {
         state.slow = false;
-        shown = bytes;
-        setTimeout(ended.resolve, WINDOW_MS);
+        shown = written(data.subarray(0, Math.ceil(data.length / 2)), at);
         started.resolve();
       }
+      bytes = written(data, at);
+      lastModified = Date.now();
       return data.length;
     },
   });
@@ -120,20 +138,27 @@ const HOSTS = [
   ['the async host', { blocking: 'async', emscripten: 'kernel' }],
 ];
 
+const COPIED = '/tmp/copied';
 const PROGRAMS = [
   ['an Emscripten program', ['cat', 'log']],
   ['a WASI program', ['wread']],
   ['a WASIX program', ['python3', '-c', PYTHON]],
   ['a WASIX thread', ['python3', '-c', PYTHON, 'thread']],
   ['a JS program with the file open', ['jread']],
-  ['a JS program that reads by name', ['jread', 'name']],
-  ['the embedder', undefined],
+  ['a JS program that reads by name', ['jread', 'name'], 'whole'],
+  ['a program that copies the file', ['copytest', 'copy', 'log', COPIED, '644', '0'], 'whole'],
+  ['the embedder', undefined, 'whole'],
 ];
 
 const kernels = [];
 after(() => Promise.all(kernels.map((kernel) => kernel.terminate())));
 
-async function readings(options) {
+const waiting = async () =>
+  (await navigator.locks.query()).pending.filter(
+    ({ name }) => name.startsWith('slicc-grow:') && name.endsWith(':/tmp/log')
+  ).length;
+
+async function readings(options, heard) {
   const root = memoryRoot();
   const channel = `slicc-kernel-dirs:growing-${crypto.randomUUID()}`;
   setTestRootChannel(channel);
@@ -145,38 +170,67 @@ async function readings(options) {
   const wasm = (await wabtInit()).parseWat('read.wat', WASI).toBinary({}).buffer;
   await command(kernel, 'wread', 'wasi', 'read.wasm', new Uint8Array(wasm));
   await command(kernel, 'jread', 'js', 'main.mjs', JS);
+  for (const name of ['package.json', 'bin/copytest.wasm'])
+    await kernel.writeFile(
+      `/node_modules/copytest/${name}`,
+      await readFile(new URL(`fixtures/copytest/${name}`, import.meta.url))
+    );
   await kernel.writeFile('/tmp/log', '');
   const file = await (await root.getDirectoryHandle('tmp')).getFileHandle('log');
   const { state, locks } = slowly(file);
-  const peer = new OpfsFs(root, new MemoryMeta(), channel, { ranged: true, locks });
-  assert.ok(await peer.peers().joined());
+  const peer = new OpfsFs(root, new MemoryMeta(), heard ? channel : undefined, {
+    ranged: true,
+    locks,
+  });
+  if (heard) assert.ok(await peer.peers().joined());
   const line = new TextEncoder().encode(LINE);
-  await peer.append('/tmp/log', line);
-  state.slow = true;
-  const writing = peer.append('/tmp/log', line);
-  await state.started;
-  const reads = await Promise.all(
-    PROGRAMS.map(async ([program, argv]) => {
-      if (argv) return [program, await kernel.run(argv, { cwd: '/tmp' })];
-      const stdout = new TextDecoder().decode(await kernel.readFile('/tmp/log'));
-      return [program, { status: 0, stdout }];
-    })
-  );
-  state.end();
-  await writing;
-  return new Map(reads);
+  const append = () => peer.append('/tmp/log', line, heard ? {} : { alone: true });
+  const text = async (path) => new TextDecoder().decode(await kernel.readFile(path));
+  const read = async ([program, argv]) => {
+    if (!argv) return [program, { status: 0, stdout: await text('/tmp/log') }];
+    const r = await kernel.run(argv, { cwd: '/tmp' });
+    if (argv.includes(COPIED) && r.status === 0) r.stdout = await text(COPIED);
+    return [program, r];
+  };
+  const during = async (programs, ms) => {
+    await peer.truncate('/tmp/log', 0);
+    await append();
+    const started = state.next();
+    const writing = append();
+    await started;
+    await sleep(GLANCE_MS);
+    let done = 0;
+    const reading = Promise.all(programs.map((one) => read(one).finally(() => done++)));
+    const until = Date.now() + ms;
+    while (done + (await waiting()) < programs.length && Date.now() < until) await sleep(POLL_MS);
+    state.end();
+    await writing;
+    return reading;
+  };
+  const parts = PROGRAMS.filter(([, , how]) => how !== 'whole');
+  const whole = PROGRAMS.filter(([, , how]) => how === 'whole');
+  return new Map([...(await during(whole, WHOLE_MS)), ...(await during(parts, PARTS_MS))]);
 }
 
-for (const [host, options] of HOSTS) {
-  let read;
-  for (const [program, argv] of PROGRAMS)
-    test(`${program} reads the previous bytes or the finished write of a file another tab is making longer, never zeros (${host})`, {
-      ...TIMEOUT,
-      skip: options.blocking === 'async' && (!JSPI || argv?.[0] === 'jread'),
-    }, async () => {
-      read ??= readings(options);
-      const { status, stdout, stderr } = (await read).get(program);
-      assert.equal(status, 0, stderr);
-      assert.match(stdout, new RegExp(`^(${LINE})+$`), JSON.stringify(stdout));
-    });
-}
+for (const [host, options] of HOSTS)
+  for (const heard of [true, false]) {
+    let read;
+    for (const [program, argv, how] of PROGRAMS) {
+      const whole = heard && how === 'whole';
+      const who = heard ? 'another tab' : "a tab that hasn't heard of this one yet";
+      const reads = whole
+        ? 'gets the previous bytes or the finished write'
+        : 'gets the first bytes or all of them, never zeros,';
+      test(`${program} ${reads} of a file ${who} is making longer (${host})`, {
+        ...TIMEOUT,
+        skip: options.blocking === 'async' && (!JSPI || argv?.[0] === 'jread'),
+      }, async () => {
+        read ??= readings(options, heard);
+        const { status, stdout, stderr } = (await read).get(program);
+        assert.equal(status, 0, stderr);
+        assert.ok(stdout.length >= LINE.length, JSON.stringify(stdout));
+        if (whole) assert.match(stdout, new RegExp(`^(${LINE})+$`), JSON.stringify(stdout));
+        else assert.equal(stdout, (LINE + LINE).slice(0, stdout.length));
+      });
+    }
+  }
