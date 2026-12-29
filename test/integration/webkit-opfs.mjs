@@ -8,10 +8,9 @@ const parentOf = (path) => path.slice(0, path.lastIndexOf('/'));
 const baseOf = (path) => path.slice(path.lastIndexOf('/') + 1);
 const DEAD = Symbol('the tab has ended');
 
-export function webkitDisk() {
+export function webkitDisk(shared = sharedLocks()) {
   const nodes = new Map([['', { kind: 'directory' }]]);
   const open = new Map();
-  const shared = sharedLocks();
   const counts = { createWritable: 0 };
   let clock = Date.now();
 
@@ -21,19 +20,22 @@ export function webkitDisk() {
     nodes.set(path, { kind: 'file', bytes, lastModified: ++clock });
   };
 
-  function liveFile(path, name, { bytes, lastModified }) {
+  function liveFile(path, name, { bytes }, read) {
     const part = (from, to) => ({
       name,
-      lastModified,
+      get lastModified() {
+        return nodes.get(path)?.lastModified ?? 0;
+      },
       size: to - from,
       slice: (start = 0, end = to - from) =>
         part(Math.min(to, from + start), Math.min(to, from + end)),
-      async arrayBuffer() {
-        if (!has(path, 'file')) fail('NotReadableError');
-        const out = new Uint8Array(to - from);
-        out.set(nodes.get(path).bytes.subarray(from, to));
-        return out.buffer;
-      },
+      arrayBuffer: () =>
+        read(() => {
+          if (!has(path, 'file')) fail('NotReadableError');
+          const out = new Uint8Array(to - from);
+          out.set(nodes.get(path).bytes.subarray(from, to));
+          return out.buffer;
+        }),
       async text() {
         return new TextDecoder().decode(await this.arrayBuffer());
       },
@@ -141,7 +143,7 @@ export function webkitDisk() {
         call('getFile', made.path(), () => {
           const node = nodes.get(made.path());
           if (node?.kind !== 'file') fail('NotFoundError');
-          return liveFile(made.path(), made.name, node);
+          return liveFile(made.path(), made.name, node, (op) => call('bytes', made.path(), op));
         }),
       createSyncAccessHandle: () =>
         call('createSyncAccessHandle', made.path(), () => access(made.path())),

@@ -1,6 +1,7 @@
 import { openMeta } from './fs/meta.ts';
 import { syncAccessHandles } from './fs/opfs.ts';
 import { rootId } from './fs/roots.ts';
+import { leavesCopies } from './fs/write-aside.ts';
 import type { WasmWorkerLike } from './kernel/host.ts';
 import { blobModuleUrl } from './launcher.ts';
 import { openRecords } from './mount/hostfs-records.ts';
@@ -13,6 +14,7 @@ let scripts: ScriptUrls;
 serveKernel(globalThis as unknown as KernelPort, {
   storage: () => navigator.storage.getDirectory(),
   syncAccess: syncAccessHandles(),
+  leavesCopies: leavesCopies(),
   pin: (given) => {
     scripts = scriptUrls(given, {
       process: new URL('./process-worker.js', import.meta.url),

@@ -45,16 +45,18 @@
    exclude each other in the browser; and a rename over the name, which gives the name another
    file, which G doesn't have open.
 
+   On WebKit (WriteAside) every writer takes the append lock, heard of or not, as with FixStreamLock.
+
    Bounds: one grow, one record.
 
    Code (compared with this model; `npm run models -- --stamp GrowFile` after comparing again):
      src/fs/opfs.ts accessed 203db6b3
      src/fs/opfs.ts positioned 2669c0c0
-     src/fs/opfs.ts OpfsFs.contents ecac3a54
+     src/fs/opfs.ts OpfsFs.contents 7785c611
      src/fs/opfs.ts OpfsFs.streamed f6265265
-     src/fs/opfs.ts OpfsFs.ending 43a3403a
-     src/fs/opfs.ts OpfsFs.endingAt 34943189
-     src/fs/opfs.ts OpfsFs.placed 71691490
+     src/fs/opfs.ts OpfsFs.ending cbec5e4d
+     src/fs/opfs.ts OpfsFs.endingAt 9c82b1a3
+     src/fs/opfs.ts OpfsFs.placed 4c346e20
      src/fs/opfs.ts OpfsFs.pwrite 34d7bd66
      src/fs/opfs.ts OpfsFs.truncate c1ce85e7
      src/fs/opfs.ts OpfsFs.truncateAt bb4b05f8

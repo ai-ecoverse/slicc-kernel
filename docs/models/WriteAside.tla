@@ -22,7 +22,8 @@
 
    PRead     a file that was opened for reading is no snapshot in WebKit: its bytes are read later
              (PBytes), at the length from before, whatever is there by then. So a tab that reads
-             holds the lock slicc-grow:<path> for both, and Put and Move wait for it (FixRead).
+             holds the lock slicc-grow:<path> for both, and Put, Move and a rename onto F wait for
+             it (FixRead); within one tab ReadGate does the same.
    Aside     A makes the hidden file, with half of its bytes; Fill writes the rest.
    Move      the hidden file takes the name, in one step. WebKit doesn't look whether F is open, or
              there, and puts the file inside if F is a folder. A looks again right before (Again).
@@ -40,13 +41,28 @@
    rest does (Older), so no file is lost.
 
    Left out: the folder above F, which another tab can move away between Look and Move; if it makes
-   one at the old name, the file lands there. Pages that write around the kernel. A power loss.
+   one at the old name, the file lands there. The copy of a folder's files in a rename (copyBytes), which
+   takes no turns, as its journal would do it again. Pages that write around the kernel. A power loss.
    The owner, mode and number, which belong to the name and which no step here touches.
 
    Code (compared with this model; `npm run models -- --stamp WriteAside` after comparing again):
      src/fs/write-aside.ts WriteAside.whole eaacca0e
      src/fs/write-aside.ts WriteAside.inPlace 3f542c4d
      src/fs/write-aside.ts WriteAside.aside b12d5872
+     src/fs/write-aside.ts ReadGate.run 831910f4
+     src/fs/opfs.ts OpfsFs.putAside 10539507
+     src/fs/opfs.ts OpfsFs.there 1f637ffe
+     src/fs/opfs.ts OpfsFs.turn 0b42a65e
+     src/fs/opfs.ts OpfsFs.renaming f25ddb38
+     src/fs/opfs.ts OpfsFs.removePhysical dfaacdbb
+     src/fs/opfs.ts OpfsFs.contents 7785c611
+     src/fs/opfs.ts OpfsFs.placed 4c346e20
+     src/fs/opfs.ts OpfsFs.ending cbec5e4d
+     src/fs/opfs.ts OpfsFs.endingAt 9c82b1a3
+     src/fs/opfs.ts OpfsFs.positionedAt 8d3d87b1
+     src/fs/opfs.ts OpfsFs.lengthening e798ed4b
+     src/fs/opfs.ts OpfsFs.bytesOf c3dc6bc3
+     src/fs/opfs.ts OpfsFs.copyBytes 0c6a6240
      src/fs/write-aside.ts WriteAside.hidden 2bb96bd9
 *)
 

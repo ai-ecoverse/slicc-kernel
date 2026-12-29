@@ -89,7 +89,7 @@
      src/fs/quota.ts Quotas.countedAlone cfc8ad07
      src/fs/opfs.ts OpfsFs.halfMoved 38d56388
      src/fs/opfs.ts OpfsFs.moves c4516d95
-     src/fs/opfs.ts OpfsFs.moveTo eaf4ea13
+     src/fs/opfs.ts OpfsFs.moveTo fb48476f
      src/fs/opfs.ts OpfsFs.peerMoved 30e0669e
      src/fs/opfs.ts OpfsFs.replayWithLock 5362b0b7
      src/fs/opfs.ts OpfsFs.finishRename ff3f0aa4

@@ -63,6 +63,7 @@
    so are those of a grow (GrowFile); where a write goes when others write too, which the append
    lock decides (GrowFile); a root without access handles, where a write is a whole new file; what a
    program does with the size of a stat, which takes no lock and can be from the middle of a write;
+   WebKit, where the readers and writers of one tab take the same turns (WriteAside); and
    a power cut, after which the file system decides what was stored.
 
    Bounds: two writes, one cut, records of three cells, a file of at most two old cells at first.
@@ -71,14 +72,14 @@
      src/fs/opfs.ts accessed 203db6b3
      src/fs/opfs.ts cutBack cc8a2b66
      src/fs/opfs.ts positioned 2669c0c0
-     src/fs/opfs.ts OpfsFs.positionedAt 21e6d2a6
-     src/fs/opfs.ts OpfsFs.lengthening 90db7f50
-     src/fs/opfs.ts OpfsFs.bytesOf 7e4b336d
+     src/fs/opfs.ts OpfsFs.positionedAt 8d3d87b1
+     src/fs/opfs.ts OpfsFs.lengthening e798ed4b
+     src/fs/opfs.ts OpfsFs.bytesOf c3dc6bc3
      src/fs/opfs.ts OpfsFs.readFileBuffer 93c3fd92
      src/fs/opfs.ts OpfsFs.readVersioned f061b379
-     src/fs/opfs.ts OpfsFs.pread 5dcb13cc
-     src/fs/opfs.ts OpfsFs.copyFile bef64d05
-     src/fs/opfs.ts OpfsFs.copyInto bae1e062
+     src/fs/opfs.ts OpfsFs.pread b5746a40
+     src/fs/opfs.ts OpfsFs.copyFile 1dac2f40
+     src/fs/opfs.ts OpfsFs.copyInto 350f92cd
      src/fs/held-files.ts HeldFiles.use a15c72c6
 *)
 EXTENDS Naturals, Sequences

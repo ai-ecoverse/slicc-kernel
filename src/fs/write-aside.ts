@@ -63,12 +63,13 @@ export function fileSource(
   now: () => Promise<File>,
   shown: AsideSteps['shown'] = (op) => op()
 ): Source {
+  const was = { size: file.size, lastModified: file.lastModified };
   return {
-    size: file.size,
+    size: was.size,
     part: (from, to) =>
       shown(async () => {
         const { size, lastModified } = await now();
-        if (size !== file.size || lastModified !== file.lastModified)
+        if (size !== was.size || lastModified !== was.lastModified)
           throw new DOMException(`${file.name} has changed`, 'NotReadableError');
         return new Uint8Array(await file.slice(from, to).arrayBuffer());
       }),
@@ -118,12 +119,12 @@ async function patient<T>(name: string, op: () => Promise<T>): Promise<T> {
   }
 }
 
-export async function placed({ dir, name }: Place): Promise<FileSystemFileHandle> {
-  return dir.getFileHandle(name).catch((err: unknown) => {
-    const code = GONE[nameOf(err)];
-    throw code === undefined ? err : fsError(code, name);
-  });
+export function gone(err: unknown, path: string): unknown {
+  const code = GONE[nameOf(err)];
+  return code === undefined ? err : fsError(code, path);
 }
+
+const placed = ({ dir, name }: Place) => dir.getFileHandle(name);
 
 export class WriteAside {
   private readonly host: AsideHost;

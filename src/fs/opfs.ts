@@ -120,8 +120,9 @@ import {
   resolvePath,
   type TruncateOptions,
 } from './types.ts';
-import { PathGate } from './unlinked.ts';
+import { PathGate, UNLINKED_DIR } from './unlinked.ts';
 import { view } from './view.ts';
+import { bytesSource, fileSource, gone, ReadGate, type Source, WriteAside } from './write-aside.ts';
 
 const S_IFDIR = 0o040000;
 const S_IFREG = 0o100000;
@@ -173,6 +174,7 @@ interface MovableHandle {
 }
 
 const RENAMES = '/.slicc-renames';
+const HIDDEN = `/${UNLINKED_DIR}`;
 const STAGED = /^\.(.+)\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const ORDINARY_KEPT = 1024;
 const legacyGate = new PathGate();
@@ -827,6 +829,9 @@ export class OpfsFs implements KernelFs {
   private readonly objects: boolean;
   private readonly onDisk: boolean;
   private readonly recordCopy: RecordCopy | undefined;
+  private readonly aside: WriteAside | undefined;
+  private readonly turnGate = new PathGate();
+  private readonly readGate = new ReadGate();
   private readonly bindings = new FileBindings();
 
   constructor(
@@ -840,6 +845,7 @@ export class OpfsFs implements KernelFs {
       room?: Room | undefined;
       onDisk?: boolean;
       recordCopy?: RecordCopy;
+      aside?: boolean | undefined;
     } = {}
   ) {
     this.root = root;
@@ -849,7 +855,8 @@ export class OpfsFs implements KernelFs {
     this.dirs = new Names();
     this.files = new Names();
     this.absent = new Names();
-    this.holding = options.holdFiles === true && channel !== undefined;
+    const aside = options.aside === true && options.ranged === true;
+    this.holding = options.holdFiles === true && channel !== undefined && !aside;
     this.objects = typeof (root as DirectoryIds).directoryIdAt === 'function';
     if (this.objects) {
       this.chmodDirectory = this.chmodBound;
@@ -862,6 +869,11 @@ export class OpfsFs implements KernelFs {
     this.ranged = options.ranged === true;
     this.room = options.room;
     this.locks = options.locks === undefined ? lockManager() : (options.locks ?? undefined);
+    if (aside)
+      this.aside = new WriteAside({
+        locks: this.locks,
+        folder: (again) => this.hiddenFolder(again),
+      });
     this.lockPrefix = `slicc-excl:${channel ?? ''}:`;
     this.appendPrefix = `slicc-append:${escapeRoot(channel ?? '')}:`;
     this.growPrefix = `slicc-grow:${escapeRoot(channel ?? '')}:`;
@@ -1102,12 +1114,74 @@ export class OpfsFs implements KernelFs {
       if (access.getSize === undefined || access.getSize() >= end) return accessed(access, op);
       await this.lengthening(target, 'exclusive', async () => accessed(access, op));
     };
+    if (this.aside) return this.there(target).then((file) => positioned(file, op, store, true));
     const apart = () => this.streamed(target, handle, () => positioned(handle, op, store, growing));
     if (this.heldFiles.size === 0) return apart();
     return this.heldFiles.use(target, store).then((used) => (used ? undefined : apart()));
   }
 
-  private async lengthening<T>(
+  private there(target: string): Promise<FileSystemFileHandle> {
+    return this.inDir(parentOf(target), (dir) => this.io(dir.getFileHandle(baseOf(target)))).catch(
+      (err: unknown) => {
+        throw gone(err, target);
+      }
+    );
+  }
+
+  private async hiddenFolder(again: boolean): Promise<FileSystemDirectoryHandle> {
+    if (again) this.forget(HIDDEN);
+    try {
+      return await this.dir(HIDDEN);
+    } catch (err) {
+      if (!missing(err)) throw err;
+    }
+    const owner = this.owners ? { uid: 0, gid: 0, mode: 0o700 } : undefined;
+    await this.makeFolder(HIDDEN, owner).catch((err: unknown) => {
+      if ((err as { code?: unknown }).code !== 'EEXIST') throw err;
+    });
+    return this.dir(HIDDEN);
+  }
+
+  private putAside(aside: WriteAside, target: string, source: Source): Promise<void> {
+    const steps = {
+      shown: <T>(op: () => Promise<T>) => this.lengthening(target, 'exclusive', op),
+      step: () => this.step(),
+    };
+    return this.inDir(parentOf(target), (dir) =>
+      aside.whole({ dir, name: baseOf(target) }, source, steps)
+    ).catch((err: unknown) => {
+      throw gone(err, target);
+    });
+  }
+
+  private async turn<T>(paths: readonly string[], op: () => Promise<T>): Promise<T> {
+    const [first, ...rest] = paths;
+    if (first === undefined) return op();
+    const next = () => this.turn(rest, op);
+    const { locks } = this;
+    if (!locks || !this.remote) return this.turnGate.run(first, next);
+    let result!: T;
+    await locks.request(`${this.appendPrefix}${first}`, async () => {
+      result = await next();
+    });
+    return result;
+  }
+
+  private renaming<T>(from: string, to: string, op: () => Promise<T>): Promise<T> {
+    if (!this.aside) return op();
+    return this.turn([from, to].sort(), () => this.lengthening(to, 'exclusive', op));
+  }
+
+  private lengthening<T>(
+    physical: string,
+    mode: 'shared' | 'exclusive',
+    op: () => Promise<T>
+  ): Promise<T> {
+    const among = () => this.lengtheningAmongPeers(physical, mode, op);
+    return this.aside ? this.readGate.run(physical, mode, among) : among();
+  }
+
+  private async lengtheningAmongPeers<T>(
     physical: string,
     mode: 'shared' | 'exclusive',
     op: () => Promise<T>
@@ -1125,11 +1199,12 @@ export class OpfsFs implements KernelFs {
     handle: FileSystemFileHandle,
     from = 0,
     to?: number
-  ): Promise<{ file: File; bytes: Uint8Array }> {
+  ): Promise<{ file: { size: number; lastModified: number }; bytes: Uint8Array }> {
     return this.lengthening(physical, 'shared', async () => {
       const file = await this.io(handle.getFile());
+      const { size, lastModified } = file;
       const part = to === undefined ? file : file.slice(from, to);
-      return { file, bytes: new Uint8Array(await part.arrayBuffer()) };
+      return { file: { size, lastModified }, bytes: new Uint8Array(await part.arrayBuffer()) };
     });
   }
 
@@ -1156,6 +1231,7 @@ export class OpfsFs implements KernelFs {
     size: () => number,
     op: () => Promise<void>
   ): Promise<void> {
+    if (this.aside) return this.endingAt(target, () => this.sized(target, handle, size, op));
     const whole = async () => {
       await op();
       const want = size();
@@ -2889,7 +2965,7 @@ export class OpfsFs implements KernelFs {
         async () => (await this.bytesOf(bound.at, bound.handle, offset, end)).bytes
       );
     return this.reading(path, async (handle, at) => {
-      const seen = this.glanced(handle);
+      const seen = this.aside ? undefined : this.glanced(handle);
       if (seen && length > 0 && end <= seen.size) {
         const bytes = await this.lengthening(at, 'shared', () =>
           this.io(seen.slice(offset, end).arrayBuffer())
@@ -3115,7 +3191,7 @@ export class OpfsFs implements KernelFs {
   }
 
   private async ending<T>(path: string, op: () => Promise<T>): Promise<T> {
-    if (!this.locks || !this.remote || !this.shared()) return op();
+    if (!this.aside && (!this.locks || !this.remote || !this.shared())) return op();
     return this.endingAt((await this.locate(path, true)).path, op);
   }
 
@@ -3124,11 +3200,13 @@ export class OpfsFs implements KernelFs {
     handle: FileSystemFileHandle,
     op: () => Promise<void>
   ): Promise<void> {
-    const alone = 'createSyncAccessHandle' in handle && !this.remote?.peerHeld(target).length;
+    const alone =
+      !this.aside && 'createSyncAccessHandle' in handle && !this.remote?.peerHeld(target).length;
     return alone ? op() : this.endingAt(target, op);
   }
 
   private async endingAt<T>(physical: string, op: () => Promise<T>): Promise<T> {
+    if (this.aside) return this.turn([physical], op);
     if (!this.locks || !this.remote || !this.shared()) return op();
     let result!: T;
     await this.locks.request(`${this.appendPrefix}${physical}`, async () => {
@@ -3330,6 +3408,7 @@ export class OpfsFs implements KernelFs {
       const size = () =>
         typeof content === 'string' ? new TextEncoder().encode(content).length : content.length;
       await this.contents(target, file, size, async () => {
+        if (this.aside) return this.putAside(this.aside, target, bytesSource(content));
         writable = await this.io(file.createWritable());
         await writable.write(content as FileSystemWriteChunkType);
         await writable.close();
@@ -3759,6 +3838,12 @@ export class OpfsFs implements KernelFs {
   }
 
   private async removePhysical(path: string, recursive: boolean, handle?: Handle): Promise<void> {
+    if (this.aside && handle?.kind === 'file')
+      return this.turn([normalizePath(path)], () => this.removeNow(path, recursive, handle));
+    return this.removeNow(path, recursive, handle);
+  }
+
+  private async removeNow(path: string, recursive: boolean, handle?: Handle): Promise<void> {
     const [dir, name] = await this.parent(path);
     const remove = () =>
       this.dropped(normalizePath(path), handle, () =>
@@ -4061,7 +4146,10 @@ export class OpfsFs implements KernelFs {
       }
     };
     const place = () => this.heldMove(source.path, destination, target !== null, placing);
-    if (!copying) return sourceStat.isDirectory ? place() : this.movingFile(source.path, place);
+    if (!copying)
+      return sourceStat.isDirectory
+        ? place()
+        : this.movingFile(source.path, () => this.renaming(source.path, destination, place));
     if (this.remote && !this.locks) throw fsError('EBUSY', source.path);
     const { promise, resolve } = Promise.withResolvers<void>();
     const entry = { from: source.path, to: destination, done: promise };
@@ -6271,7 +6359,12 @@ export class OpfsFs implements KernelFs {
     const destination = resolvePath(parent.path, baseOf(to));
     if (destination === source.path) throw fsError('EINVAL', `${from}: copied onto itself`);
     const file = await this.reading(source.path, (handle, at) =>
-      this.lengthening(at, 'shared', () => handle.getFile())
+      this.lengthening(at, 'shared', async () => {
+        const now = () => handle.getFile();
+        const found = await now();
+        if (!this.aside) return found;
+        return fileSource(found, now, (op) => this.lengthening(at, 'shared', op));
+      })
     );
     const { promise, resolve } = Promise.withResolvers<void>();
     while (this.copying.has(destination)) await this.copying.get(destination)?.done;
@@ -6285,7 +6378,7 @@ export class OpfsFs implements KernelFs {
   }
 
   private async copyInto(
-    file: File,
+    file: File | Source,
     source: string,
     destination: string,
     to: string,
@@ -6322,9 +6415,10 @@ export class OpfsFs implements KernelFs {
         into,
         () => file.size,
         async () => {
+          if (this.aside) return this.putAside(this.aside, target, file as Source);
           const copy = await into.createWritable();
           writable = copy;
-          await this.lengthening(source, 'shared', () => copy.write(file));
+          await this.lengthening(source, 'shared', () => copy.write(file as File));
           await copy.close();
         }
       );
@@ -6520,6 +6614,21 @@ export class OpfsFs implements KernelFs {
     const file = await this.io(handle.getFile());
     await options.copies?.manifest?.record(await copiedEntry(handle, rest, file));
     const made = await this.io(dir.getFileHandle(name, { create: true }));
+    const { aside } = this;
+    const copied = () => {
+      this.step();
+      options.copies?.set(rest, {
+        before: options.copies.get(rest)?.before ?? file.lastModified,
+        made,
+        source: handle,
+      });
+    };
+    if (aside) {
+      const source = fileSource(file, () => handle.getFile());
+      const steps = { shown: <T>(op: () => Promise<T>) => op(), step: () => this.step() };
+      await aside.whole({ dir, name }, source, steps);
+      return copied();
+    }
     const writable = await this.io(made.createWritable());
     try {
       for (let at = 0; at < file.size; at += COPY_PART) {
@@ -6534,12 +6643,7 @@ export class OpfsFs implements KernelFs {
       await writable.abort().catch(nothing);
       throw err;
     }
-    this.step();
-    options.copies?.set(rest, {
-      before: options.copies.get(rest)?.before ?? file.lastModified,
-      made,
-      source: handle,
-    });
+    copied();
   }
 
   async symlink(target: string, path: string, owner?: NewOwner): Promise<void> {

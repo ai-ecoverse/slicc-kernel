@@ -21,6 +21,7 @@ import type { Protection } from './fs/protect.ts';
 import { Room, rootProbe } from './fs/room.ts';
 import { DEFAULT_USERS, emptyWithMode, fsError, modeOption, type UsersMode } from './fs/types.ts';
 import { pidOwner } from './fs/unlinked.ts';
+import { leavesCopies } from './fs/write-aside.ts';
 import type {
   ConnectOptions,
   DeviceAddOptions,
@@ -676,6 +677,7 @@ function checkedRequests(hook: EmbedderHook): EmbedderHook {
 function rootFs(root: FileSystemDirectoryHandle, options: NodeKernelOptions): OpfsFs {
   return new OpfsFs(root, options.meta, testRootChannel(), {
     ranged: options.ranged ?? isMemoryRoot(root),
+    aside: leavesCopies(),
     room: isUnlimited(root) ? undefined : new Room(rootProbe(root)),
   });
 }

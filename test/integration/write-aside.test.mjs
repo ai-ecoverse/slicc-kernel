@@ -119,7 +119,7 @@ test('a file that another tab has removed is not made again', async () => {
       },
     });
     armed = true;
-    await assert.rejects(write(text), { code: 'ENOENT' });
+    await assert.rejects(write(text), { name: 'NotFoundError' });
     assert.deepEqual(disk.names(), []);
   }
 });
@@ -135,7 +135,7 @@ test('a folder that took the name keeps what is in it, and nothing is put inside
       await other.place.dir.getDirectoryHandle('f', { create: true });
     },
   });
-  await assert.rejects(write(SMALL), { code: 'EISDIR' });
+  await assert.rejects(write(SMALL), { name: 'TypeMismatchError' });
   assert.deepEqual(disk.names(), []);
 });
 
