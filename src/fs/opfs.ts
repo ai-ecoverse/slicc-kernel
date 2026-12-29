@@ -190,6 +190,7 @@ const SOURCE_BACKOFF_MS = 1000;
 const MAX_REPLAY_BACKOFF_MS = 60000;
 const TRY_AGAIN_MS = 3000;
 const REPLACE_WAIT_MS = 500;
+const RECORD_TRIES = 8;
 const TRY_WAIT_MS = 1000;
 const TRY_AGAIN_SHARE = 10;
 type RenameRecord = NonNullable<MetaEntry['rename']>;
@@ -244,6 +245,7 @@ interface Handing {
 }
 interface GivenRights {
   left: Rights;
+  started?: MetaEntry | undefined;
   undo: () => Promise<void>;
   refused?: () => Promise<unknown>;
   hold?: () => Promise<void>;
@@ -397,6 +399,31 @@ function occupied(stored: MetaEntry | undefined, linked = false): Partial<MetaEn
   if (!entry?.vacated) return entry ?? {};
   const { vacated: _, copyCommit: _copy, ...kept } = entry;
   return kept;
+}
+
+function newRecord(path: string, entry: MetaEntry | undefined): Partial<MetaEntry> {
+  if (!entry || entry.vacated) return occupied(entry);
+  return { ino: freshInode(path), ...(entry.taken && { taken: true }) };
+}
+
+const numberAt = (path: string, row: MetaEntry | undefined) => row?.ino ?? inodeOf(path);
+
+function startedWith(
+  path: string,
+  started: MetaEntry | undefined,
+  row: MetaEntry | undefined
+): boolean {
+  if (!started || !row) return started === row;
+  const known =
+    started.ino === undefined
+      ? numberAt(path, row) === inodeOf(path) && sameRights(row, rightsOf(started))
+      : row.ino === started.ino;
+  return (
+    known &&
+    row.vacated === started.vacated &&
+    row.link === started.link &&
+    JSON.stringify(row.arriving) === JSON.stringify(started.arriving)
+  );
 }
 
 function linkInode(path: string, entry: MetaEntry | undefined, carried: boolean) {
@@ -1539,7 +1566,13 @@ export class OpfsFs implements KernelFs {
     return Object.keys(fields).length > 0 ? fields : undefined;
   }
 
-  private async stampNew(path: string, owner: NewOwner | undefined, directory: boolean) {
+  private async stampNew(
+    path: string,
+    owner: NewOwner | undefined,
+    directory: boolean,
+    record = newRecord
+  ) {
+    await this.movedOff(path);
     const owned = await this.newFields(path, owner, directory);
     if (owner?.socket && owner.fifo) throw new Error('a new node is a socket or a FIFO, not both');
     const kind = directory
@@ -1551,7 +1584,8 @@ export class OpfsFs implements KernelFs {
           : undefined;
     const unique = kind === 'fifo' ? { ino: freshInode(path) } : {};
     const fields = kind ? { ...owned, ...unique, [kind]: true as const } : owned;
-    if (fields) await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
+    if (fields)
+      await this.meta.update(path, (entry) => ({ ...record(path, entry), path, ...fields }));
   }
 
   private guarded: readonly string[] = [];
@@ -1605,7 +1639,25 @@ export class OpfsFs implements KernelFs {
     return false;
   }
 
+  private readonly movingOff = new Map<string, Promise<void>>();
+
+  private async movedOff(path: string): Promise<void> {
+    for (let done = this.movingOff.get(path); done; done = this.movingOff.get(path)) await done;
+  }
+
+  private async moveOff<T>(path: string, op: () => Promise<T>): Promise<T> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.movingOff.set(path, promise);
+    try {
+      return await op();
+    } finally {
+      if (this.movingOff.get(path) === promise) this.movingOff.delete(path);
+      resolve();
+    }
+  }
+
   private async mayMake(path: string, code?: 'ENOENT'): Promise<void> {
+    await this.movedOff(path);
     this.refuseName(path, code);
     if ((await this.temporary(path)) || (await this.awaited(path))) throw fsError('EBUSY', path);
   }
@@ -1759,7 +1811,8 @@ export class OpfsFs implements KernelFs {
       const at = resolvePath((await this.locate(parentOf(path), true)).path, baseOf(path));
       this.refuse(at);
       const { uid = 0, gid = 0, mode } = change;
-      return this.stampNew(at, { uid, gid, ...(mode !== undefined ? { mode } : {}) }, false);
+      const kept = (_: string, entry: MetaEntry | undefined) => occupied(entry);
+      return this.stampNew(at, { uid, gid, ...(mode !== undefined ? { mode } : {}) }, false, kept);
     }
     const found = await this.locate(path, change.follow !== false);
     this.refuse(found.path);
@@ -3174,13 +3227,17 @@ export class OpfsFs implements KernelFs {
     const [dir, name] = await this.parent(target);
     try {
       const handle = await this.inDir(dir, (parent) =>
-        this.io(parent.getFileHandle(name, { create }))
+        this.io(parent.getFileHandle(name, { create: create && !existed }))
       );
       if (!existed) this.touch(directoryStamp(), parentOf(target));
       return [handle, existed, target];
     } catch (err) {
-      const code = (err as { name?: unknown })?.name === 'TypeMismatchError' ? 'EISDIR' : null;
-      throw code ? fsError(code, path) : translate(err, path);
+      const reason = (err as { name?: unknown })?.name;
+      if (existed && create && reason === 'NotFoundError') {
+        this.forget(target);
+        return this.fileFor(path);
+      }
+      throw reason === 'TypeMismatchError' ? fsError('EISDIR', path) : translate(err, path);
     }
   }
 
@@ -3306,14 +3363,16 @@ export class OpfsFs implements KernelFs {
   }
 
   private async prepareCreation(path: string, exclusive = false): Promise<number | undefined> {
+    await this.movedOff(path);
     const read = exclusive || this.shared() ? (this.meta.fresh ?? this.meta.get) : this.meta.get;
     const [self, parent] = await read.call(this.meta, [path, parentOf(path)]);
     if (self?.link !== undefined) throw fsError('EEXIST', path);
     if (exclusive && self && !self.vacated) {
-      await this.meta.remove([path]);
-      const [left] = self.taken ? await read.call(this.meta, [path]) : [];
-      if (left?.ino !== undefined) return left.ino;
-    } else if (self?.ino !== undefined) return self.ino;
+      const mark = vacatedAt(path);
+      await this.meta.remove([path], mark);
+      return mark.ino;
+    }
+    if (self?.ino !== undefined) return self.vacated ? self.ino : undefined;
     return this.childIdentity(path, parent);
   }
 
@@ -3404,7 +3463,7 @@ export class OpfsFs implements KernelFs {
           return () => this.notifyDirectories([parent, path]);
         }
         if (fields)
-          await this.meta.update(path, (entry) => ({ ...occupied(entry), path, ...fields }));
+          await this.meta.update(path, (entry) => ({ ...newRecord(path, entry), path, ...fields }));
         return () => this.touchCreated(stamp, path, { ...stamp, ino });
       }
     );
@@ -3787,7 +3846,7 @@ export class OpfsFs implements KernelFs {
     const left = vacatedAt(source.path);
     if (source.link) {
       if (target?.handle) await this.rm(destination);
-      await this.meta.move(source.path, destination, carry, left);
+      await this.moveRecord(source, destination, carry, left, source.link);
       this.touch(directoryStamp(), parentOf(source.path), parent.path);
       return;
     }
@@ -3831,7 +3890,8 @@ export class OpfsFs implements KernelFs {
         throw err;
       });
       const uids = sourceStat.isDirectory ? undefined : [sourceStat.uid, targetStat?.uid];
-      await this.moving(uids, () => settling(copies, first, second));
+      const settle = () => settling(copies, first, second);
+      await this.moving(uids, () => (copying ? settle() : this.moveOff(source.path, settle)));
       await this.restamp(destination, copies);
       this.changed(source.path, destination);
       this.touch(directoryStamp(), parentOf(source.path), parent.path);
@@ -3860,7 +3920,10 @@ export class OpfsFs implements KernelFs {
       if (swap) await PLAIN.rm.call(this, destination);
       if (second) await this.intend({ ...onward, root, ...owned }, second);
       Object.assign(left, await copies.leftBehind(destination));
-      const commit = () => this.meta.move(source.path, destination, carry, left);
+      const commit = () =>
+        copying
+          ? this.meta.move(source.path, destination, carry, left)
+          : this.moveRecord(source, destination, carry, left, given?.started);
       await commit().catch((err: unknown) => this.commitHeld(err, commit, given, left));
       this.movePending(source.path, destination);
       if (!moved && first)
@@ -4659,7 +4722,8 @@ export class OpfsFs implements KernelFs {
         this.holdRights(handed, []);
       };
       const again = () => this.handRights(from, to, owner, staging);
-      return { left, undo, ...(staged && { hold, again }) };
+      const started = stored.find(({ path }) => path === from);
+      return { left, started, undo, ...(staged && { hold, again }) };
     };
     try {
       return await give(handed);
@@ -4682,7 +4746,7 @@ export class OpfsFs implements KernelFs {
   ): Promise<GivenRights> {
     const given = await this.handRights(from, to, root, undefined, { ino });
     const refused = async () => {
-      if (await this.moveBack(from, to)) await given.undo().catch(nothing);
+      if (await this.moveBack(from, to, given.started)) await given.undo().catch(nothing);
       else this.foldersSent.set(from, to);
     };
     return { ...given, refused };
@@ -4712,9 +4776,11 @@ export class OpfsFs implements KernelFs {
     const left = { ...rightsOf(row), ...rightsOf(root) };
     const want = await this.rightsAt(to, { path: to, ...left });
     const now = await this.rightsAt(to, over);
-    const back = () => this.moveBack(from, to);
-    if (sameRights(want, now))
-      return { left, undo: async () => {}, ...(!target && !intent && { refused: back }) };
+    let started = row;
+    const back = () => this.moveBack(from, to, started);
+    const stale = !target && over !== undefined && !over.vacated && over.link === undefined;
+    if (sameRights(want, now) && !stale)
+      return { left, started, undo: async () => {}, ...(!target && !intent && { refused: back }) };
     const taken = target !== undefined || over?.link !== undefined;
     const { ino = root.ino } = occupied(row);
     const replaced = taken && {
@@ -4734,7 +4800,7 @@ export class OpfsFs implements KernelFs {
     if (!intent)
       changes.unshift({
         path: from,
-        change: (entry) => ({ ino, ...occupied(entry), path: from }),
+        change: (entry) => (started = { ino, ...occupied(entry), path: from }),
       });
     await this.batched(changes);
     const undo = () =>
@@ -4746,11 +4812,16 @@ export class OpfsFs implements KernelFs {
       if (target) await this.holdGiven(given, want);
       else if (!intent && (await back())) await undo().catch(nothing);
     };
-    return { left, undo, refused };
+    return { left, started, undo, refused };
   }
 
-  private async moveBack(from: string, to: string): Promise<boolean> {
+  private async moveBack(
+    from: string,
+    to: string,
+    started: MetaEntry | undefined
+  ): Promise<boolean> {
     try {
+      if (!startedWith(from, started, (await this.recoveryRead([from]))[0])) return false;
       const [dir, name] = await this.parent(from);
       const file = await this.swapEntry(to);
       return await this.inDir(dir, async (parent) => {
@@ -4857,6 +4928,63 @@ export class OpfsFs implements KernelFs {
       throw err;
     }
     return undo;
+  }
+
+  private async moveRecord(
+    source: Located,
+    to: string,
+    carry: MetaMoveRoot,
+    left: MetaEntry,
+    started: MetaEntry | undefined
+  ): Promise<void> {
+    const { path: from, handle } = source;
+    let own = started;
+    for (let tries = 0; ; tries++) {
+      let other = false;
+      const root: MetaMoveRoot = (entry) => {
+        other = !startedWith(from, own, entry);
+        if (other) throw fsError('EBUSY', from);
+        return carry(entry);
+      };
+      try {
+        return await this.meta.move(from, to, root, left);
+      } catch (err) {
+        if (!other || tries === RECORD_TRIES) throw err;
+      }
+      if (!handle) {
+        this.meta.forgetTrees?.([from]);
+        throw RETRY;
+      }
+      const [row] = await this.recoveryRead([from]);
+      if (!(await this.stillOwn(from, own, row)))
+        return this.moveBeside(source, to, own, carry, left);
+      own = row;
+    }
+  }
+
+  private async stillOwn(
+    from: string,
+    own: MetaEntry | undefined,
+    row: MetaEntry | undefined
+  ): Promise<boolean> {
+    if (!row || row.vacated || row.arriving || row.link !== undefined) return false;
+    const known = numberAt(from, row) === numberAt(from, own) || sameRights(row, rightsOf(own));
+    return known && !(await this.swapEntry(from));
+  }
+
+  private moveBeside(
+    { path: from, handle }: Located,
+    to: string,
+    own: MetaEntry | undefined,
+    carry: MetaMoveRoot,
+    left: MetaEntry
+  ): Promise<void> {
+    const ino = freshInode(from);
+    return this.meta.update(to, (now) => {
+      if (handle?.kind === 'directory') return { ...arrived(now), path: to, ino };
+      const over = now ? [now] : [];
+      return rowsAfterMove(from, to, carry, [{ ...own, path: from, ino }], over, left)[0];
+    });
   }
 
   private async commitHeld(
