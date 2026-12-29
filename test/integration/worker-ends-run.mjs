@@ -3,13 +3,30 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMainThread, Worker } from 'node:worker_threads';
 import { asyncProcessEntry } from '../../dist/async-process.js';
-import { createNodeKernel } from '../../dist/node.js';
-import { install, program } from './packages.mjs';
+import { createNodeKernel, serveHostfsPort } from '../../dist/node.js';
+import { memoryHost } from './hostfs-memory-host.mjs';
+import { HOSTS, install, program } from './packages.mjs';
 
 const REJECTS = `export default async function main(ctx) {
   await ctx.write(1, 'spinning');
   for (;;) try { await (async () => { throw 1; })(); } catch {}
 }`;
+
+const SPIN = `import threading
+def spin():
+    while True: pass
+threading.Thread(target=spin).start()
+print('spinning', flush=True)
+spin()`;
+
+const PROGRAMS = {
+  killspin: { argv: ['killspin'] },
+  rejects: { argv: ['rejects'] },
+  bash: { argv: ['bash', '-c', 'echo spinning; while :; do :; done'], package: 'wasm-bash' },
+  python3: { argv: ['python3', '-c', SPIN], package: 'wasix-python' },
+};
+
+const optionsOf = (host) => HOSTS.find(({ name }) => name === host).options;
 
 const { postMessage, terminate } = Worker.prototype;
 const started = new Set();
@@ -49,7 +66,9 @@ async function booted(options = {}) {
   return kernel;
 }
 
-async function spinning(kernel, argv, user = 'root') {
+async function spinning(kernel, name, user = 'root') {
+  const { argv, package: from } = PROGRAMS[name];
+  if (from) await install(kernel, from);
   let shown = '';
   const terminal = await kernel.openTerminal(argv, {
     cwd: '/',
@@ -66,9 +85,9 @@ const running = () => [...stops.keys()].filter((worker) => worker.threadId !== -
 const again = () => [...stops.values()].filter((n) => n > 1).length;
 
 const cases = {
-  async lost(name, blocking, count) {
-    const kernel = await booted({ blocking });
-    const terminal = await spinning(kernel, [name]);
+  async lost(name, host, count) {
+    const kernel = await booted(optionsOf(host));
+    const terminal = await spinning(kernel, name);
     lost = Number(count);
     on = true;
     terminal.signal('SIGKILL');
@@ -81,7 +100,7 @@ const cases = {
   async removed(name) {
     const kernel = await booted({ users: 'enforce', blocking: 'sync' });
     await kernel.users.add({ name: 'cone' });
-    await spinning(kernel, [name], 'cone');
+    await spinning(kernel, name, 'cone');
     lost = 1;
     on = true;
     await kernel.users.remove('cone');
@@ -90,13 +109,46 @@ const cases = {
     return told;
   },
 
-  async many(name, blocking, total, side) {
-    const kernel = await booted({ blocking });
+  async execs(host) {
+    const folder = memoryHost(serveHostfsPort);
+    const kernel = await booted({ ...optionsOf(host), hostfs: async () => folder.grant() });
+    await install(kernel, 'wasm-bash', 'wasm-coreutils');
+    const run = (script, more) => kernel.run(['bash', '-c', script], { cwd: '/', ...more });
+    await kernel.writeFile('/mnt/h/.keep', '');
+    await kernel.mount({ type: 'hostfs', source: 'h', target: '/mnt/h' });
+    await kernel.writeFile('/mnt/h/next', '#!/usr/bin/bash\necho next\n', { mode: 0o755 });
+    let pid;
+    let sent;
+    folder.during(async ({ op }) => {
+      if (op !== 'open' || pid === undefined || sent) return;
+      lost = 1;
+      on = true;
+      sent = run(`kill -KILL ${pid}`);
+      await sent;
+    });
+    const { status, signal } = await run('exec /mnt/h/next', {
+      onStarted: (started) => {
+        pid = started;
+      },
+    });
+    const late = performance.now() + 5000;
+    let left;
+    do {
+      const { stdout } = await run('cat /proc/[0-9]*/stat 2>/dev/null');
+      left = stdout.split('\n').filter((line) => line.includes(') Z ')).length;
+    } while (left > 0 && performance.now() < late);
+    kernel.terminate();
+    folder.close();
+    return { status, signal, zombies: left };
+  },
+
+  async many(name, host, total, side) {
+    const kernel = await booted(optionsOf(host));
     let left = Number(total);
     on = true;
     const kill = async () => {
       while (left-- > 0) {
-        const terminal = await spinning(kernel, [name]);
+        const terminal = await spinning(kernel, name);
         terminal.signal('SIGKILL');
         await terminal.ended;
       }

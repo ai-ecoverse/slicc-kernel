@@ -878,27 +878,29 @@ export function threadInit(
 }
 
 class EndingWorkers {
-  private itself = false;
+  private readonly done = new Set<WasmWorkerLike>();
   private readonly still = new Set<Promise<void>>();
+  private readonly dying: Dying;
   private readonly who: string;
-  constructor(who: string) {
+  constructor(dying: Dying, who: string) {
+    this.dying = dying;
     this.who = who;
   }
 
-  said<T>(code: T): T {
-    this.itself = true;
+  said<T>(worker: WasmWorkerLike, code: T): T {
+    this.done.add(worker);
     return code;
   }
 
-  readonly end = (worker: WasmWorkerLike, itself = false): void => {
+  readonly end = (worker: WasmWorkerLike): void => {
     const over = worker.terminate(this.who);
-    if (!over || itself) return;
+    if (!over || (this.done.has(worker) && !this.dying.ending)) return;
     this.still.add(over);
     void over.then(() => this.still.delete(over));
   };
 
   async last(worker: WasmWorkerLike, exit: Promise<unknown>): Promise<void> {
-    this.end(worker, this.itself);
+    this.end(worker);
     await exit.catch(() => undefined);
     await Promise.all(this.still);
   }
@@ -991,8 +993,8 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   });
   heldBy(process, holds, opts.replacements);
   const worker = opts.createWorker();
-  const workers = new EndingWorkers(`${opts.argv0} (pid ${opts.shownPid ?? opts.pid})`);
   const dying = new Dying();
+  const workers = new EndingWorkers(dying, `${opts.argv0} (pid ${opts.shownPid ?? opts.pid})`);
   const { dispatch, close } = workerCalls(process, token, dying, opts.program.abi, opts.atRoot);
   const clocks = new ProcessClocks(sab, opts.program.abi !== 'js', process);
   const responder = attachSyncSabResponder(worker, sab, token, {
@@ -1029,16 +1031,16 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     void workers.last(worker, process.exit()).then(() => settle(code & 0xff));
   };
   const exitNow = (code: number): void => {
-    queueMicrotask(() => finish(...dying.status(workers.said(code))));
+    queueMicrotask(() => finish(...dying.status(workers.said(worker, code))));
   };
-  const handle = (data: WorkerSays | undefined): void => {
+  const handle = (data: WorkerSays | undefined, from = worker): void => {
     if (data?.type === WASM_PROCESS_READY) {
       started(true);
     } else if (outOfMemory(opts, data)) {
       started(false);
       finish(NO_MEMORY);
     } else if (data?.type === WASM_PROCESS_EXIT) {
-      finish(...dying.status(workers.said(data.code)));
+      finish(...dying.status(workers.said(from, data.code)));
     } else if (data?.type === WASM_PROCESS_ERROR) {
       const status = dying.status(data.code);
       if (dying.ending) finish(...status);
@@ -1056,13 +1058,13 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   };
   worker.addEventListener('message', onMessage);
   worker.addEventListener('error', onError);
-  const threads = new Map<number, (itself: boolean) => void>();
-  const endThread = (tid: number, ofItself = false): void => {
+  const threads = new Map<number, () => void>();
+  const endThread = (tid: number): void => {
     const end = threads.get(tid);
     threads.delete(tid);
     clocks.threadEnded(tid);
     process.threadEnded(tid);
-    end?.(ofItself);
+    end?.();
   };
   const spawnThread = (thread: WasmThread): void => {
     const { program } = opts;
@@ -1085,18 +1087,18 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     });
     const onThreadMessage = (event: MessageEvent): void => {
       const data = event.data as WorkerSays | undefined;
-      if (data?.type === WASM_THREAD_EXIT) endThread(tid, true);
-      else handle(data);
+      if (data?.type === WASM_THREAD_EXIT) endThread(workers.said(tw, tid));
+      else handle(data, tw);
     };
     tw.addEventListener('message', onThreadMessage);
     tw.addEventListener('error', onError);
-    threads.set(tid, (ofItself) => {
+    threads.set(tid, () => {
       threadSignals.delete(tid);
       tw.removeEventListener('message', onThreadMessage);
       tw.removeEventListener('error', onError);
       calls.close();
       tresponder.dispose();
-      workers.end(tw, ofItself);
+      workers.end(tw);
     });
     tw.postMessage(threadInit(opts, program, tsab, process.cred, thread, sab));
   };

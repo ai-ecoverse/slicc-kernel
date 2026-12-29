@@ -55,8 +55,8 @@
      src/node/worker-end.ts stopped 3b2e7b76
      src/node/worker-end.ts ended 4bef0926
      src/node/worker-end.ts endWorker 014ade5c
-     src/kernel/host.ts EndingWorkers.end 68f2e310
-     src/kernel/host.ts EndingWorkers.last 593d9284
+     src/kernel/host.ts EndingWorkers.end c3206783
+     src/kernel/host.ts EndingWorkers.last 679cf40d
      src/async/remote-worker.ts KernelSide.syscall d0d4ee91
      src/async/remote-worker.ts KernelSide.end 6c584ab3
      src/async/node-host.ts threadOpen fc8b3688

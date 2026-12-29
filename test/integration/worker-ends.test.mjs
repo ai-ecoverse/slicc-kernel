@@ -33,34 +33,40 @@ function told({ stdout, stderr }) {
   return JSON.parse(stdout);
 }
 
-const HOSTS = [
-  ['killspin', 'sync', 'a WASI program on the default host'],
-  ['rejects', 'sync', 'a JS program on the default host'],
-  ['killspin', 'async', 'a WASI program on the async host'],
+const ROUTES = [
+  ['killspin', 'glue/sync', 'a WASI program', true],
+  ['python3', 'glue/sync', 'a WASIX program with a pthread', false],
+  ['bash', 'glue/sync', 'an Emscripten program with its glue', false],
+  ['bash', 'kernel/sync', "an Emscripten program with emscripten: 'kernel'", false],
+  ['rejects', 'glue/sync', 'a JS program', true],
+  ['killspin', 'kernel/async', 'a WASI program on the async host', true],
+  ['bash', 'kernel/async', 'an Emscripten program on the async host', false],
 ];
 const NO_JSPI = JSPI ? false : 'this Node has no WebAssembly.Suspending (JSPI)';
 const KILLED = { status: 137, signal: 'SIGKILL' };
 
-for (const [name, blocking, what] of HOSTS) {
-  const how = { timeout: 90_000, skip: blocking === 'async' ? NO_JSPI : false };
+for (const [name, host, what, always] of ROUTES) {
+  const async = host.endsWith('/async');
+  const how = { timeout: 90_000, skip: async ? NO_JSPI : false };
 
   test(
     `${what} that is killed is over only once its worker has ended, also when Node loses the first stop (#3097)`,
     how,
     async () => {
-      const result = await run(['lost', name, blocking, '1']);
+      const result = await run(['lost', name, host, '1']);
       const { ended, running } = told(result);
       assert.deepEqual({ ended, running }, { ended: KILLED, running: 0 });
       assert.deepEqual([result.code, result.stderr], [0, '']);
     }
   );
 
-  if (blocking === 'sync')
+  if (!always) continue;
+  if (!async)
     test(
       `${what} whose worker never stops is named in a warning and doesn't keep Node alive (#3097)`,
       how,
       async () => {
-        const result = await run(['lost', name, blocking, '1000']);
+        const result = await run(['lost', name, host, '1000']);
         assert.match(
           result.stderr,
           new RegExp(
@@ -76,13 +82,28 @@ for (const [name, blocking, what] of HOSTS) {
       `${what} waits at its next call once it is killed, so its worker ends even when Node loses every stop (#3097)`,
       how,
       async () => {
-        const result = await run(['lost', name, blocking, '1000']);
+        const result = await run(['lost', name, host, '1000']);
         const { ended, running } = told(result);
         assert.deepEqual({ ended, running }, { ended: KILLED, running: 0 });
         assert.deepEqual([result.code, result.stderr], [0, '']);
       }
     );
 }
+
+for (const [host, where] of [
+  ['glue/sync', 'the default host'],
+  ['kernel/async', 'the async host'],
+])
+  test(`a program killed while its exec loads the next image leaves no zombie, though its worker takes a second stop, on ${where} (#3097)`, {
+    timeout: 90_000,
+    skip: host.endsWith('/async') ? NO_JSPI : false,
+  }, async () => {
+    assert.deepEqual(told(await run(['execs', host])), {
+      status: 137,
+      signal: 'SIGKILL',
+      zombies: 0,
+    });
+  });
 
 test('users.remove resolves only once the workers of the programs it stopped have ended, also when Node loses the first stop (#3097)', {
   timeout: 90_000,
@@ -93,20 +114,20 @@ test('users.remove resolves only once the workers of the programs it stopped hav
 test('no worker is left of 200 killed JS programs that keep rejecting promises, though Node loses some of the stops (#3097)', {
   timeout: 90_000,
 }, async (t) => {
-  const { again, ...rest } = told(await run(['many', 'rejects', 'sync', '200', '8']));
+  const { again, ...rest } = told(await run(['many', 'rejects', 'glue/sync', '200', '8']));
   assert.deepEqual(rest, { kills: 200, running: 0 });
   t.diagnostic(`${again} of 200 workers had to be told twice`);
 });
 
-for (const [blocking, where] of [
-  ['sync', 'the default host'],
-  ['async', 'the async host'],
+for (const [host, where] of [
+  ['glue/sync', 'the default host'],
+  ['kernel/async', 'the async host'],
 ])
   test(`no worker is left of 48 killed WASI programs that ignore every error, on ${where} (#3097)`, {
     timeout: 90_000,
-    skip: blocking === 'async' ? NO_JSPI : false,
+    skip: host.endsWith('/async') ? NO_JSPI : false,
   }, async (t) => {
-    const { again, ...rest } = told(await run(['many', 'killspin', blocking, '48', '12']));
+    const { again, ...rest } = told(await run(['many', 'killspin', host, '48', '12']));
     assert.deepEqual(rest, { kills: 48, running: 0 });
     t.diagnostic(`${again} of 48 workers on ${where} had to be told twice`);
   });
