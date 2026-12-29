@@ -8,7 +8,7 @@ import { inProcessMount } from '../../src/mount/in-process.ts';
 import { tmpfs } from '../../src/mount/tmpfs.ts';
 import { linkHost } from './hostfs-link-host.mjs';
 import { namedRoot, namedStore } from './named-root.mjs';
-import { twoTabs } from './opened-file.mjs';
+import { crossed, twoTabs } from './opened-file.mjs';
 
 const NAME = 'connect-folders-checked';
 
@@ -120,4 +120,32 @@ test('a file that another tab replaces by a rename again and again is always the
     assert.ok((await renames) > 3);
     assert.deepEqual([...said], ['old'], mode.toString(8));
   }
+});
+
+test('a program writes on through its descriptor when it has renamed the file and another tab makes one at the old name', async (t) => {
+  const tabs = await twoTabs(t);
+  const client = await tabs.connect(true);
+  const script = 'cd $1; exec 3>>f; mv f g; echo more >&3 && exec 3>&-; cat g';
+  let made = 0;
+  for (const numbered of [true, false])
+    for (let at = 1; at <= 12; at++) {
+      const dir = `/srv/work/${numbered}-${at}-`;
+      await client.fs.mkdir(dir);
+      await client.fs.writeFile(`${dir}/f`, 'sent\n');
+      if (numbered) await client.run(['chmod', '600', `${dir}/f`], { cwd: '/' });
+      else await tabs.store.update(`${dir}/f`, () => undefined);
+      const run = () => client.run(['bash', '-c', script, 'bash', dir], { cwd: '/' });
+      const { answer } = await crossed(tabs, dir, { from: 'move ', at }, run, async () => {
+        if (await tabs.admin.exists(`${dir}/f`)) return;
+        await tabs.admin.writeFile(`${dir}/f`, 'new');
+        made++;
+      });
+      const { status, stdout, stderr } = answer;
+      assert.deepEqual(
+        [status, stdout, stderr],
+        [0, 'sent\nmore\n', ''],
+        `step ${at}, ${numbered}`
+      );
+    }
+  assert.ok(made > 10, `${made} files made`);
 });

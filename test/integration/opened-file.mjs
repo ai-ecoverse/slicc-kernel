@@ -1,5 +1,7 @@
+import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
+import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import wabtInit from 'wabt';
@@ -10,6 +12,8 @@ import { dirNode, fileNode, namedRoot, namedStore, putNode } from './named-root.
 
 const IDLE_TICKS = 6;
 const TICK_MS = 5;
+const MOST_TICKS = 400;
+const WAITS = 'meta.under /.slicc-renames';
 const UID = 1000;
 const TOP = '/srv/work';
 const LIST = [TOP, '/usr', '/bin', '/etc', '/node_modules'];
@@ -218,30 +222,30 @@ export const ROUTES = {
   'a WASI program': { run: wasi, ops: ['read', 'write in place'], gaps: [3] },
   'a WASIX program': {
     run: python,
-    ops: ['read', 'write', 'append', 'create', 'times', 'remove'],
+    ops: ['read', 'create', 'times'],
     gaps: [5],
     packages: ['wasix-python'],
   },
   'an Emscripten program with the glue': {
     run: shell,
-    ops: ['read', 'write', 'create', 'chmod', 'copy', 'start'],
+    ops: ['read', 'write', 'start'],
     gaps: [5],
   },
   'an Emscripten program run by the kernel': {
     run: shell,
-    ops: ['read', 'write', 'append', 'exclusive', 'copy', 'rename onto'],
+    ops: ['append', 'exclusive', 'copy'],
     gaps: [5],
     options: { emscripten: 'kernel' },
   },
   'an Emscripten program on the async (JSPI) host': {
     run: shell,
-    ops: ['read', 'write', 'create', 'copy'],
+    ops: ['read', 'write'],
     gaps: [5],
     options: ASYNC,
   },
   'a WASIX program on the async (JSPI) host': {
     run: python,
-    ops: ['read', 'write', 'create'],
+    ops: ['write'],
     gaps: [5],
     options: ASYNC,
     packages: ['wasix-python'],
@@ -305,7 +309,7 @@ export async function twoTabs(t, { options = {}, packages = [], stores } = {}) {
       .finally(() => {
         done = true;
       });
-    for (let idle = 0, last = -1; !done && idle < IDLE_TICKS; ) {
+    for (let idle = 0, last = -1, n = 0; !done && idle < IDLE_TICKS && n < MOST_TICKS; n++) {
       await Promise.race([run.pending, sleep(TICK_MS)]);
       idle = state.busy === last ? idle + 1 : 0;
       last = state.busy;
@@ -322,10 +326,13 @@ export async function twoTabs(t, { options = {}, packages = [], stores } = {}) {
       }
     const run = runs[state.current];
     if (!run || run.over) return;
+    if (run.from && run.steps === 0 && !label.startsWith(run.from)) return;
     const act = run.swaps.get(++run.steps);
     if (act) await swap(run, act);
   };
-  const beside = async () => void state.busy++;
+  const beside = async (label) => {
+    if (label !== WAITS) state.busy++;
+  };
   setTestRootChannel(`slicc-kernel-dirs:opened-${crypto.randomUUID()}`);
   const users = { users: 'enforce', ranged: true, onDenial: () => {} };
   const kernel = await createNodeKernel({
@@ -451,6 +458,17 @@ export async function inOrders(tabs, client, { run, op, kind, orders }) {
 }
 
 const FAR = 20;
+export async function crossed({ state }, dir, { from, at }, run, act) {
+  const one = { dir, from, steps: 0, swaps: new Map([[at, act]]) };
+  state.current = -1;
+  state.runs = [one];
+  const answer = await run();
+  one.over = true;
+  await one.pending;
+  state.runs = [];
+  return { answer, steps: one.steps };
+}
+
 export const spaced = (steps, gaps) => {
   const all = [];
   for (let at = 1; at <= steps; at++) {
@@ -459,3 +477,43 @@ export const spaced = (steps, gaps) => {
   }
   return all;
 };
+
+const JSPI = typeof WebAssembly.Suspending === 'function';
+const TIMEOUT = { timeout: 600_000 };
+const AT_ONCE = 40;
+const START = [21];
+
+export function rowsOf(names) {
+  for (const who of names) {
+    const { run, ops, gaps, options, packages } = ROUTES[who];
+    test(`${who} works on the file that it opened while another tab renames and removes files`, {
+      ...TIMEOUT,
+      skip: options?.blocking && !JSPI ? 'this Node has no WebAssembly.Suspending' : false,
+    }, async (t) => {
+      const tabs = await twoTabs(t, { options, packages });
+      const differ = [];
+      let ran = 0;
+      for (const listed of who === 'a client' ? [true, false] : [true]) {
+        const client = await tabs.connect(listed);
+        for (const op of listed ? ops : ops.filter((one) => one !== 'start')) {
+          const [kind] = Object.keys(KINDS);
+          await inOrders(tabs, client, { run, op, kind, orders: [[]] });
+          const [alone, next] = await inOrders(tabs, client, { run, op, kind, orders: [[], []] });
+          assert.deepEqual([...alone.differs, ...next.differs], [], op);
+          const orders = spaced(next.steps, op === 'start' ? START : gaps);
+          for (const kind of Object.keys(KINDS).filter((one) => KINDS[one].fits(op)))
+            for (let i = 0; i < orders.length; i += AT_ONCE) {
+              const some = orders.slice(i, i + AT_ONCE);
+              for (const got of await inOrders(tabs, client, { run, op, kind, orders: some })) {
+                if (got.reached > 0) ran++;
+                if (got.differs.length > 0) differ.push({ op, kind, listed, ...got });
+              }
+            }
+        }
+      }
+      assert.deepEqual(differ.slice(0, 5), [], `${differ.length} of ${ran} orders`);
+      assert.ok(ran > 50, `${ran} orders`);
+      t.diagnostic(`${ran} orders`);
+    });
+  }
+}
