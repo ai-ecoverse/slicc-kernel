@@ -76,7 +76,7 @@ for (const { name, options, js, skip } of HOSTS) {
     }
   });
 
-  test(`in a picked folder on a disk that ignores case, a rename that changes only the case of a folder is refused and moves nothing (${name}, #3014)`, {
+  test(`in a picked folder on a disk that ignores case, a program can change only the case of a folder’s name, and mv refuses (${name}, #3014, #3007)`, {
     ...TIMEOUT,
     skip,
   }, async (t) => {
@@ -89,18 +89,19 @@ for (const { name, options, js, skip } of HOSTS) {
       ['mkdir Topic', {}],
       [`${fill}; ${HERE}`, files],
     ])
-      for (const [argv, said] of [
+      for (const [argv, said, now = 'Topic'] of [
         [['mv', '-T', 'Topic', 'topic'], /'Topic' and 'topic' are the same file/],
         [['mv', 'Topic', 'topic'], /cannot move 'Topic' to a subdirectory of itself/],
         [['cp', '-rT', 'Topic', 'topic'], /'Topic' and 'topic' are the same file/],
-        [python('os.rename'), /OSError: \[Errno 58\] Not supported/],
-        [python('shutil.move'), /OSError: \[Errno 58\] Not supported/],
-        ...(js ? [[['rename', 'Topic', 'topic'], /^ENOTSUP$/]] : []),
+        [python('os.rename'), /^$/, 'topic'],
+        [python('shutil.move'), /^$/, 'topic'],
+        ...(js ? [[['rename', 'Topic', 'topic'], /^renamed$/, 'topic']] : []),
       ]) {
         await sh(make);
         const { stdout, stderr } = await kernel.run(argv, { cwd: MOUNT });
         assert.match(stdout + stderr, said, argv.join(' '));
-        assert.deepEqual(disk.tree(), { Topic: tree }, argv.join(' '));
+        assert.deepEqual(disk.tree(), { [now]: tree }, argv.join(' '));
+        assert.deepEqual(await sh('ls'), [now], argv.join(' '));
         await sh('rm -r topic');
       }
   });

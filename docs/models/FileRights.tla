@@ -96,7 +96,7 @@
      src/fs/opfs.ts OpfsFs.prepareCreation 3ae7f740
      src/fs/opfs.ts startedWith 132c1cbf
      src/fs/opfs.ts newRecord e8c9eb30
-     src/fs/opfs.ts OpfsFs.privateCopied b070f737
+     src/fs/opfs.ts OpfsFs.privateCopied 7d12d820
      src/fs/opfs.ts OpfsFs.commitPrivateFile 6524b9ed
      src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4
      src/fs/opfs.ts OpfsFs.cleanSource 2579776e

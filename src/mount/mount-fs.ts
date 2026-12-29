@@ -38,6 +38,7 @@ import { view } from '../fs/view.ts';
 import { joinName, realDir, realTarget } from '../fs/walk.ts';
 import { HOLD_WRITE } from '../realm/sync-fs-wire.ts';
 import { DriverConnection, type DriverPortLike, errnoError } from './connection.ts';
+import type { LeftRename } from './picked-rename.ts';
 import type {
   DriverAttr,
   DriverCapabilities,
@@ -61,6 +62,7 @@ export interface MountEntry {
   options: Record<string, string>;
   state: 'ok' | 'failed' | 'nomedium' | 'pending';
   error?: string;
+  leftRenames?: LeftRename[];
 }
 
 export interface OpenedDriver {
@@ -68,6 +70,7 @@ export interface OpenedDriver {
   dispose(): void;
   onCrash?(listener: (error: Error) => void): void;
   present?(): boolean;
+  leftRenames?(): readonly LeftRename[];
   idle?: true;
   callsBack?: true;
 }
@@ -103,6 +106,7 @@ interface Mount extends MountEntry {
   callsBack: boolean;
   dispose(): void;
   present?(): boolean;
+  renamesLeft?(): readonly LeftRename[];
 }
 
 const S_ISGID = 0o2000;
@@ -111,6 +115,21 @@ const OTHER_BITS = 0o007;
 const ID = /^\d{1,10}$/;
 const MASK = /^0*[0-7]{1,4}$/;
 const MAX_ID = 0xfffffffe;
+
+function leftIn(
+  target: string,
+  renames: readonly LeftRename[] = []
+): Pick<MountEntry, 'leftRenames'> {
+  if (renames.length === 0) return {};
+  const at = (path: string) => joinName(target, path.slice(1));
+  return {
+    leftRenames: renames.map(({ from, to, left }) => ({
+      from: at(from),
+      to: at(to),
+      left: left.map(at),
+    })),
+  };
+}
 
 function idOption(value: string | undefined): number {
   return value === undefined ? 0 : Number(value);
@@ -831,13 +850,14 @@ export class MountTable {
 
   list(): MountEntry[] {
     const mounted = [...this.mounts.values()].map(
-      ({ type, source, target, options, state, error, present }): MountEntry => ({
+      ({ type, source, target, options, state, error, present, renamesLeft }): MountEntry => ({
         type,
         source,
         target,
         options: { ...options },
         state: state === 'ok' && present?.() === false ? 'nomedium' : state,
         ...(error ? { error } : {}),
+        ...leftIn(target, renamesLeft?.()),
       })
     );
     const noted = [...this.notes.values()].filter((note) => !this.mounts.has(note.target));
@@ -986,6 +1006,7 @@ export class MountTable {
       callsBack: opened.callsBack === true,
       dispose: () => opened.dispose(),
       ...(opened.present ? { present: opened.present } : {}),
+      ...(opened.leftRenames ? { renamesLeft: opened.leftRenames } : {}),
     };
     mounted = mount;
     this.mounts.set(target, mount);
