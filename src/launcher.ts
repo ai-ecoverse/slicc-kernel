@@ -1412,7 +1412,8 @@ export class Launcher {
   readonly cwds = new CwdTable(
     (path) => this.commandBase.stat(path),
     (path) => this.changes.renamed(path),
-    () => this.rootFs.peers?.()?.crowded() === true
+    () => this.rootFs.peers?.()?.crowded() === true,
+    { has: generated, stands: (path) => this.generatedStands(path) }
   );
   private readonly cwdSlots = new Map<number, number>();
   private readonly pnpmHome: string;
@@ -4673,10 +4674,26 @@ export class Launcher {
     return this.sudoer.check(this.credOf(pid), call, folders && this.seen(folders).fs);
   }
 
-  private async bindSpawnCwd(req: ChildSpawnRequest, cwd: { slot: number | undefined }) {
+  private async generatedStands(path: string, initial?: InitialProcess): Promise<boolean> {
+    const walk = new ExecRootWalk(initial);
+    const at = this.execDirectory(path, undefined, undefined, undefined, walk);
+    return (await at.catch(() => undefined)) === path;
+  }
+
+  private async holdSpawnCwd(
+    req: ChildSpawnRequest,
+    cwd: { slot: number | undefined },
+    guard: Guard | undefined,
+    ppid: number,
+    initial: InitialProcess | undefined
+  ): Promise<void> {
     if (!req.chdir || req.directory || cwd.slot !== undefined) return;
-    cwd.slot = await this.cwds.hold(await physicalPathAsync(this.base, req.cwd));
-    return this.cwds.binding(cwd.slot);
+    let at = await physicalPathAsync(this.base, req.cwd);
+    if (generated(at)) {
+      const walk = new ExecRootWalk(initial);
+      at = await this.execDirectory(req.cwd, guard, ppid, undefined, walk).catch(() => at);
+    }
+    cwd.slot = await this.cwds.hold(at);
   }
 
   private spawner(
@@ -4693,27 +4710,29 @@ export class Launcher {
       const limits = this.limitsOf(ppid);
       const umask = this.umaskOf(ppid);
       const booked = this.takeTicket(req);
-      const inherited = this.cwds.bindingFor(cwd.slot);
+      const { reserve, reserved, initial } = this.planningChild(ppid, req, cred, cwd, grant);
+      const stands = (path: string) => this.generatedStands(path, initial);
+      const inherited = this.cwds.bindingFor(cwd.slot, stands);
       req = { ...req, cwd: req.directory?.meta.dir ?? inherited?.path ?? req.cwd };
       if (grant && !(await this.grantedCwd(grant.caller, req.cwd))) {
         await fds.closeAll();
         throw new SpawnError('EACCES');
       }
       const group = await this.spawnGroup(ppid, req, fds, prepared);
+      const g = this.execGuard(cred, ppid, undefined, folders);
       if (req.chdir && !grant) {
-        const g = this.execGuard(cred, ppid, undefined, folders);
         await this.enterable(g, req.cwd, req.directory).catch(async (err: unknown) => {
           await fds.closeAll();
           throw err;
         });
       }
       if (req.directory) await this.cwds.noticeGenerated(cwd.slot);
-      const cwdBinding = inherited ?? (await this.bindSpawnCwd(req, cwd));
+      await this.holdSpawnCwd(req, cwd, g, ppid, initial);
+      const cwdBinding = inherited ?? this.cwds.bindingFor(cwd.slot, stands);
       const cwdFrom = cwd.slot;
       const scope = grant ? '' : await this.scopeOf(cred.euid);
       const file = booked === undefined ? req.file : await this.ticketFile(req, fds);
-      const { reserve, reserved, initial } = this.planningChild(ppid, req, cred, cwdFrom, grant);
-      const execBinding = this.cwds.bindingFor(cwd.exec);
+      const execBinding = this.cwds.bindingFor(cwd.exec, stands);
       const ctx = { ppid, cred, scope, grant, cwdBinding, initial, execBinding, folders };
       const planned = await this.checkedPlan({ ...req, file }, ctx, fds);
       const pin = await this.unchanged(planned, file, req.cwd, grant);
@@ -4925,7 +4944,7 @@ export class Launcher {
     ppid: number,
     req: ChildSpawnRequest,
     cred: Cred,
-    slot?: number,
+    cwd: { slot: number | undefined },
     grant?: SpawnGrant
   ) {
     const reserved: { pid?: number } = req.childPid === undefined ? {} : { pid: req.childPid };
@@ -4933,7 +4952,10 @@ export class Launcher {
     const initial =
       req.exec && !grant
         ? undefined
-        : () => this.childInfo(reserve(), ppid, cred, slot, req.directory);
+        : () => {
+            const slot = cwd.slot ?? this.cwdSlots.get(ppid);
+            return this.childInfo(reserve(), ppid, cred, slot, req.directory);
+          };
     return { reserve, reserved, initial };
   }
 

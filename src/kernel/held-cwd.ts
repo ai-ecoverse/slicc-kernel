@@ -42,11 +42,19 @@ interface Held {
   dead: boolean;
   verified: number;
   generated?: boolean;
+  virtual?: boolean;
   stat?: FsStat;
   parent?: TrackedDirectory;
 }
 
 type StatOf = (path: string) => Promise<FsStat>;
+
+export interface VirtualDirectories {
+  has(path: string): boolean;
+  stands(path: string): Promise<boolean>;
+}
+
+const NO_VIRTUAL: VirtualDirectories = { has: () => false, stands: async () => false };
 
 type Enclosing = (at: string) => TrackedDirectory | undefined;
 
@@ -92,8 +100,15 @@ export class CwdTable {
   checks = 0;
   private readonly statOf: StatOf;
   private readonly crowded: () => boolean;
+  private readonly virtual: VirtualDirectories;
 
-  constructor(statOf: StatOf, changed: (path: string) => void = () => {}, crowded = () => false) {
+  constructor(
+    statOf: StatOf,
+    changed: (path: string) => void = () => {},
+    crowded = () => false,
+    virtual = NO_VIRTUAL
+  ) {
+    this.virtual = virtual;
     this.statOf = statOf;
     this.changed = changed;
     this.crowded = crowded;
@@ -104,6 +119,7 @@ export class CwdTable {
     const slot = this.holdKnown(path, found?.id);
     const held = this.location(slot);
     if (held && found?.generated) held.generated = true;
+    if (held && !found && this.virtual.has(path)) held.virtual = true;
     return slot;
   }
 
@@ -111,6 +127,13 @@ export class CwdTable {
     const st = await this.statOf(path);
     if (!st.isDirectory) throw fsError('ENOTDIR', path);
     return { id: `${st.dev ?? 0}:${st.ino}`, generated: st[directoryRef] === null };
+  }
+
+  private idAt(path: string): Promise<string | undefined> {
+    return this.identify(path).then(
+      ({ id }) => id,
+      () => undefined
+    );
   }
 
   async noticeGenerated(slot: number | undefined): Promise<void> {
@@ -175,17 +198,18 @@ export class CwdTable {
     this.free.push(slot as number);
   }
 
-  bindingFor(slot: number | undefined) {
-    return slot === undefined ? undefined : this.binding(slot);
+  bindingFor(slot: number | undefined, stands?: VirtualDirectories['stands']) {
+    return slot === undefined ? undefined : this.binding(slot, stands);
   }
 
-  binding(slot: number) {
+  binding(slot: number, stands: VirtualDirectories['stands'] = this.virtual.stands) {
     const held = this.location(slot);
     const path = held?.path;
     const generation = Atomics.load(this.view, slot);
     const check = () => {
       if (
-        held?.ino === undefined ||
+        held === undefined ||
+        (held.ino === undefined && !held.virtual) ||
         held.dead ||
         held !== this.location(slot) ||
         Atomics.load(this.view, slot) !== generation
@@ -199,6 +223,10 @@ export class CwdTable {
       verify: async () => {
         const current = check();
         const { path } = current;
+        if (current.virtual) {
+          if (!(await stands(path))) throw fsError('ENOENT', path);
+          return;
+        }
         const found = await this.identify(path);
         if (check().path !== path || !this.isStill(current, found.id))
           throw fsError('ENOENT', path);
@@ -498,7 +526,7 @@ export class CwdTable {
     for (let i = 0; i < DIRECTORY_RETRIES; i++) {
       const path = parent.meta.dir;
       if (parent.meta.detached || this.location(slot) !== h) throw fsError('ENOENT', '..');
-      const id = (await this.identify(path).catch(() => undefined))?.id;
+      const id = await this.idAt(path);
       if (path !== parent.meta.dir) continue;
       if (parent.meta.detached || this.location(slot) !== h) throw fsError('ENOENT', '..');
       if (id !== parent.id) {
@@ -576,10 +604,11 @@ export class CwdTable {
       const gen = Atomics.load(this.view, slot);
       if (!held) return { gen, alive: slot === UNTRACKED };
       if (held.dead) return { gen, alive: false };
-      const found = await this.identify(held.path).catch(() => undefined);
+      const id = held.virtual ? undefined : await this.idAt(held.path);
+      const stands = held.virtual ? await this.virtual.stands(held.path) : id !== undefined;
       if (this.held.get(slot) !== held) throw fsError('EAGAIN', 'working directory changed');
       if (gen !== Atomics.load(this.view, slot)) continue;
-      if (!found || (held.ino !== undefined && !this.isStill(held, found.id)))
+      if (!stands || (id !== undefined && held.ino !== undefined && !this.isStill(held, id)))
         throw fsError('ENOENT', held.path);
       held.verified = gen;
       return { gen, alive: true, path: held.path };
