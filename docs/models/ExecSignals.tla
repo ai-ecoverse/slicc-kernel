@@ -51,7 +51,7 @@
      src/process/process-signals.ts SignalGate.replaced c5ab739e
      src/process/process-signals.ts SignalGate.handing a9dc0eda
      src/kernel/process.ts WasmProcess.spawn 674ac75b
-     src/kernel/process.ts WasmProcess.awaitExec 42b26b96
+     src/kernel/process.ts WasmProcess.awaitExec 06f6b1eb
      src/kernel/process.ts WasmProcess.passPending 0f4ebc75
      src/kernel/process.ts WasmProcess.adoptExec 13cdbf90
      src/kernel/process.ts WasmProcess.signalOutcome e8360fee
