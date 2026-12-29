@@ -255,15 +255,15 @@ for (const { name, options, js, skip } of HOSTS)
         for (const [dir, name, plain, elevated] of [
           [open, 'file', 'file', wasm],
           [open, 'command', `${open}/command`, 'bypath'],
-          [`${open}/folder`, 'tool', undefined, wasm],
+          [`${open}/folder`, 'tool', 'tool', wasm],
           [shut, 'file', 'file', 'file'],
           [shut, 'command', `${shut}/command`, `${shut}/command`],
-          [`${shut}/folder`, 'tool', undefined, 'tool'],
+          [`${shut}/folder`, 'tool', 'tool', 'tool'],
         ]) {
           const line = `#!/usr/bin/env -S PATH=${dir} ${name}\n`;
           await kernel.writeFile('/proj/s/linked', line, { mode: 0o755 });
           for (const [start, argv0] of [
-            ...(plain ? [['/proj/s/linked', plain]] : []),
+            ['/proj/s/linked', plain],
             ['/usr/bin/sudo /proj/s/linked', elevated],
           ]) {
             const { stdout, stderr } = await kernel.run(['/usr/bin/bash', '-c', start], as);
