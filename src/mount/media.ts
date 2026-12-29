@@ -1,6 +1,6 @@
 import { directoryAt, portable } from '../fs/portable.ts';
 import type { MediumHandle } from './fsa.ts';
-import { type CutRename, memoryRenames, type RenameStore } from './picked-rename.ts';
+import { type CutRename, expired, memoryRenames, type RenameStore } from './picked-rename.ts';
 
 export interface MediaStore {
   get(id: string): Promise<MediumHandle | undefined>;
@@ -71,8 +71,13 @@ function openRenames(name: string, factory: IDBFactory, top: Top): RenameStore {
   };
   return {
     async list() {
-      const rows = await Promise.all((await read((store) => store.getAll())).map(back));
-      return rows.filter((row) => row !== undefined);
+      const found: CutRename[] = [];
+      for (const kept of (await read((store) => store.getAll())) as CutRename[]) {
+        const record = await back(kept);
+        if (record) found.push(record);
+        else if (expired(kept)) await write((store) => store.delete(kept.id));
+      }
+      return found;
     },
     get: async (id) => back(await read((store) => store.get(id))),
     async put(record) {

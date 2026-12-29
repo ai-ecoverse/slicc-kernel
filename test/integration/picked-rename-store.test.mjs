@@ -15,7 +15,12 @@ async function computer() {
   disk.handle.notClonable = () => {};
   const factory = new IDBFactory();
   const names = async () => (await factory.databases()).map(({ name }) => name).sort();
-  return { disk, names, media: () => openMedia('kb:media', factory, async () => disk.handle) };
+  return {
+    disk,
+    factory,
+    names,
+    media: () => openMedia('kb:media', factory, async () => disk.handle),
+  };
 }
 
 async function booted(t, media) {
@@ -149,5 +154,32 @@ test(
       await assert.rejects(kernel.fs.stat('/mnt/kb/b'), { code: 'ENOENT' });
       assert.deepEqual(disk.tree(), { a: FILES });
     }
+  }
+);
+
+test(
+  'a record whose folder is gone for good goes too after 30 days, and not before (#3007)',
+  TIMEOUT,
+  async () => {
+    const { disk, factory, media } = await computer();
+    const root = await disk.handle.getDirectoryHandle('gone', { create: true });
+    root.notClonable = () => {};
+    const { renames } = await media();
+    const days = (count) => Date.now() - count * 24 * 60 * 60 * 1000;
+    const record = { root, names: ['/a', '/b'], kind: 'directory', leg: 1, phase: 'copy' };
+    for (const [id, at] of Object.entries({ old: days(31), recent: days(29) }))
+      await renames.put({ ...record, id, at });
+    assert.deepEqual((await renames.list()).map(({ id }) => id).sort(), ['old', 'recent']);
+    await disk.remove('/gone');
+    assert.deepEqual(await renames.list(), []);
+    const kept = await new Promise((resolve, reject) => {
+      const request = factory.open('kb:media:renames');
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const keys = request.result.transaction('renames').objectStore('renames').getAllKeys();
+        keys.onsuccess = () => resolve(keys.result);
+      };
+    });
+    assert.deepEqual(kept, ['recent']);
   }
 );

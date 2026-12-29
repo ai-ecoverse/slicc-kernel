@@ -46,6 +46,7 @@ export function memoryRenames(): RenameStore {
 }
 
 const KEPT_MS = 30 * 24 * 60 * 60 * 1000;
+export const expired = ({ at }: CutRename) => Date.now() - at > KEPT_MS;
 const PART = 4 * 1024 * 1024;
 const LOCKED_MS = [20, 50, 100, 200, 400, 800, 1600, 3200, 3200];
 const ABSENT = new Set(['NotFoundError', 'TypeMismatchError']);
@@ -462,7 +463,7 @@ export class PickedRenames {
   private async cut(): Promise<{ record: CutRename; names: string[] }[]> {
     const found: { record: CutRename; names: string[] }[] = [];
     for (const record of await this.store.list()) {
-      if (Date.now() - record.at > KEPT_MS) await this.store.drop(record.id);
+      if (expired(record)) await this.store.drop(record.id);
       else {
         const names = await namesIn(this.folder, record);
         if (names) found.push({ record, names });
