@@ -113,6 +113,7 @@ export interface Perm {
   mode?: number;
   link?: string;
   ino?: number;
+  was?: number;
   there?: true;
 }
 

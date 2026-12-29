@@ -216,7 +216,7 @@ export const reachLook = (g: Guard | undefined): Reach | undefined => reaching(g
 export const reachSame =
   (ino: number): Reach =>
   (perms) =>
-    lastOf(perms).ino === ino;
+    lastOf(perms).ino === ino || lastOf(perms).was === ino;
 
 export const reachNew = (g: Guard | undefined): Reach | undefined => reaching(g, changesIn);
 

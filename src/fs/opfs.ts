@@ -427,6 +427,8 @@ function newRecord(path: string, entry: MetaEntry | undefined): Partial<MetaEntr
   return entry.taken ? { ino: made, taken: true, made } : { made };
 }
 
+const occupiedAt = (_path: string, entry: MetaEntry | undefined) => occupied(entry);
+
 const landed = (entry: MetaEntry | undefined): boolean =>
   entry !== undefined &&
   !entry.vacated &&
@@ -1578,7 +1580,14 @@ export class OpfsFs implements KernelFs {
     const last = perms.at(-1) as Perm;
     const row = rows.at(-1);
     const there = row !== undefined && !row.vacated;
-    perms[perms.length - 1] = { ...last, ino: numberAt(at, row), ...(there && { there }) };
+    const ino = numberAt(at, row);
+    const was = this.renumbered.get(ino);
+    perms[perms.length - 1] = {
+      ...last,
+      ino,
+      ...(was !== undefined && { was }),
+      ...(there && { there }),
+    };
     if (!may(perms, at)) throw outdated(at);
   }
 
@@ -1677,7 +1686,22 @@ export class OpfsFs implements KernelFs {
           : undefined;
     const unique = kind === 'fifo' ? { ino: freshInode(path) } : {};
     const fields = kind ? { ...owned, ...unique, [kind]: true as const } : owned;
-    return fields === undefined || this.stampRow(path, fields, record, leave);
+    if (fields === undefined) return true;
+    const adopts = record === occupiedAt;
+    return this.stampRow(
+      path,
+      fields,
+      directory || adopts ? record : this.ownNumber(record),
+      leave
+    );
+  }
+
+  private ownNumber(record: typeof newRecord): typeof newRecord {
+    if (!this.amongPeers()) {
+      this.renumbered.clear();
+      return record;
+    }
+    return (path, entry) => ({ ino: freshInode(path), ...record(path, entry) });
   }
 
   private async stampRow(
@@ -1924,8 +1948,8 @@ export class OpfsFs implements KernelFs {
       const at = resolvePath((await this.locate(parentOf(path), true)).path, baseOf(path));
       this.refuse(at);
       const { uid = 0, gid = 0, mode } = change;
-      const kept = (_: string, entry: MetaEntry | undefined) => occupied(entry);
-      await this.stampNew(at, { uid, gid, ...(mode !== undefined ? { mode } : {}) }, false, kept);
+      const own = { uid, gid, ...(mode !== undefined ? { mode } : {}) };
+      await this.stampNew(at, own, false, occupiedAt);
       return;
     }
     const still = await this.sameAs(change[reach], path);
@@ -2646,6 +2670,7 @@ export class OpfsFs implements KernelFs {
   }
 
   private readonly carriedInodes = new Set<number>();
+  private readonly renumbered = new Map<number, number>();
 
   private async apart(
     paths: readonly string[],
@@ -5291,6 +5316,7 @@ export class OpfsFs implements KernelFs {
     left: MetaEntry
   ): Promise<void> {
     const ino = freshInode(from);
+    this.renumbered.set(ino, numberAt(from, own));
     return this.meta.update(to, (now) => {
       if (handle?.kind === 'directory') return { ...arrived(now), path: to, ino };
       const over = now ? [now] : [];

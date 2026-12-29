@@ -35,6 +35,9 @@
    Change   Before, as for a read. Set: the mode or times in the record, in one transaction, only if it
             is the same (sameAs, FixOnly).
 
+   A file that is open keeps its number (reachSame). If this tab's own rename of it has to give it another
+   one (moveBeside), the tab knows both (renumbered); no other file has the number from before (ownNumber).
+
    NotRead: what is closed isn't handed out. NotWritten: nor written. NotTaken: nor does its record get
    the user as owner, or another mode.
 
@@ -48,9 +51,11 @@
      src/fs/handed-rights.ts narrowed 8e23af09
      src/fs/keeps-open.ts keepsOpenFiles c7bb3c2e
      src/fs/opfs.ts sameFile 76633293
+     src/fs/opfs.ts OpfsFs.ownNumber 1278d418
+     src/fs/opfs.ts OpfsFs.moveBeside e303c90d
      src/fs/opfs.ts OpfsFs.handFile dfe31ab7
      src/fs/opfs.ts OpfsFs.moveTo eaf4ea13
-     src/fs/opfs.ts OpfsFs.mayReach 9cf8710a
+     src/fs/opfs.ts OpfsFs.mayReach a170b6fe
      src/fs/opfs.ts OpfsFs.sameWhile 87f84bb0
      src/fs/opfs.ts OpfsFs.copyFile 293a15be
      src/fs/opfs.ts OpfsFs.copyInto de43903d
