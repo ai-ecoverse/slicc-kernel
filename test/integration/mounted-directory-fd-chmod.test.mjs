@@ -3,6 +3,7 @@ import * as fsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import wabtInit from 'wabt';
 import { inProcessMount } from '../../dist/driver.js';
 import { createNodeKernel, serveHostfsPort } from '../../dist/node.js';
@@ -293,6 +294,63 @@ for (const [route, extra, options, skip] of ROUTES) {
         [HELD]: opened,
       });
     });
+
+  test(`${route}: on a hostfs folder with checkedChmod, fd_chmod goes by the inode when the directoryKey changed or the folder was granted again, and is ENOTSUP after a new grant without inodes (#2726)`, {
+    ...TIMEOUT,
+    skip,
+  }, async (t) => {
+    const got = {};
+    for (const numbered of [true, false]) {
+      const host = memoryHost(serveHostfsPort, { binds: true, numbered });
+      t.after(() => host.close());
+      let grants = 0;
+      const hostfs = async () => {
+        grants++;
+        return host.grant();
+      };
+      const { kernel, run } = await booted(t, extra, { ...options, hostfs });
+      const again = async () => {
+        const before = grants;
+        host.connection(before - 1).drop();
+        for (const deadline = Date.now() + 20_000; Date.now() < deadline; await sleep(10)) {
+          await kernel.readFile('/mnt/m/d/none').catch(() => {});
+          if (host.calls.some(({ connection }) => connection >= before)) return;
+        }
+        assert.fail('the folder was never granted again');
+      };
+      const changes = {
+        rekeyed: async () => host.rekey('d'),
+        again,
+        replaced: async () => {
+          host.replace('d');
+          await again();
+        },
+      };
+      for (const kind of numbered ? KINDS : [UNTRACKED, HELD])
+        for (const [what, change] of Object.entries(changes)) {
+          if (!numbered && what === 'rekeyed') continue;
+          for (const name of host.list('')) host.remove(name);
+          host.make('d');
+          host.chmod('d', 0o755);
+          await kernel.mount({ type: 'hostfs', source: 'project', target: '/mnt/m' });
+          atChmod(change);
+          const answer = await run(kind);
+          const modes = host.list('').map((name) => `${name} ${host.mode(name)}`);
+          got[`${kind}, ${numbered ? 'inodes' : 'no inodes'}, ${what}`] = [answer, ...modes];
+          await kernel.umount('/mnt/m');
+        }
+    }
+    const wanted = {};
+    for (const kind of KINDS) {
+      wanted[`${kind}, inodes, rekeyed`] = ['ok', 'd 701'];
+      wanted[`${kind}, inodes, again`] = ['ok', 'd 701'];
+      wanted[`${kind}, inodes, replaced`] = ['ENOENT', 'd 777', 'd-old 755'];
+      if (kind === PREOPEN) continue;
+      wanted[`${kind}, no inodes, again`] = ['ENOTSUP', 'd 755'];
+      wanted[`${kind}, no inodes, replaced`] = ['ENOTSUP', 'd 777', 'd-old 755'];
+    }
+    assert.deepEqual(got, wanted);
+  });
 
   test(`${route}: fd_chmod on a mounted directory keeps EROFS on a read-only mount and the retained mode of a removed directory${options.users === 'off' ? '' : ', and EPERM for a user who does not own it'} (#2726)`, {
     ...TIMEOUT,

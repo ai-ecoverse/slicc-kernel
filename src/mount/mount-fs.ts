@@ -601,12 +601,23 @@ interface MountedDirectory {
   dev: number;
   path: string;
   id: number | string | undefined;
-  bound: number | string | undefined;
+  opened: DriverAttr | undefined;
 }
 
 const directoryRefs = new WeakMap<object, MountedDirectory>();
 
-const boundId = (attr: DriverAttr) => attr.directoryKey ?? (attr.pathIno ? undefined : attr.ino);
+const inodeIn = (attr: DriverAttr) => (attr.pathIno ? undefined : attr.ino);
+
+const boundId = (attr: DriverAttr) => attr.directoryKey ?? inodeIn(attr);
+
+function sameDirectory(opened: DriverAttr | undefined, now: DriverAttr): boolean | undefined {
+  if (!opened) return undefined;
+  const ino = inodeIn(opened);
+  if (ino !== undefined && inodeIn(now) !== undefined) return ino === inodeIn(now);
+  if (opened.directoryKey === undefined || now.directoryKey === undefined) return undefined;
+  if (opened.directoryScope !== now.directoryScope) return undefined;
+  return opened.directoryKey === now.directoryKey;
+}
 
 function mountedDirectory(attr: DriverAttr, path: string, mount: Mount) {
   if (attr.kind !== 'directory') return {};
@@ -616,7 +627,7 @@ function mountedDirectory(attr: DriverAttr, path: string, mount: Mount) {
     dev: mount.dev,
     path,
     id: attr.directoryKey ?? attr.ino,
-    bound: boundId(attr),
+    opened: attr,
   });
   return { [directoryRef]: ref };
 }
@@ -1268,7 +1279,7 @@ class MountFs implements KernelFs {
   async chmodIdentified(path: string, mode: number, expected: CheckedDirectory): Promise<boolean> {
     const opened = directoryRefs.get(expected[directoryRef] ?? {});
     if (opened) {
-      const known = expected.pathIno ? { ...opened, bound: undefined } : opened;
+      const known = expected.pathIno ? { ...opened, opened: undefined } : opened;
       return (await this.chmodMounted(known, () => mode)) !== undefined;
     }
     const real = await this.follow(path);
@@ -1279,7 +1290,7 @@ class MountFs implements KernelFs {
   }
 
   private async chmodMounted(
-    { mount, dev, path: openedAt, bound }: MountedDirectory,
+    { mount, dev, path: openedAt, opened }: MountedDirectory,
     mode: DirectoryMode,
     named: DirectoryEntry = { path: openedAt }
   ): Promise<string | undefined> {
@@ -1289,13 +1300,14 @@ class MountFs implements KernelFs {
       const found = this.at(path);
       if (found?.mount !== mount || mount.dev !== dev) throw errnoError('ENOENT', path);
       const attr = (await mount.conn.call({ op: 'getattr', path: found.rel })) as DriverAttr;
-      if (attr.kind !== 'directory' || (bound !== undefined && boundId(attr) !== bound))
-        throw errnoError('ENOENT', path);
+      const same = sameDirectory(opened, attr);
+      if (attr.kind !== 'directory' || same === false) throw errnoError('ENOENT', path);
       const wanted = mode(statOf(attr, path, mount), path);
       this.writable(mount, path);
-      if (bound === undefined) throw errnoError('ENOTSUP', path);
+      const id = boundId(attr);
+      if (!same || id === undefined) throw errnoError('ENOTSUP', path);
       try {
-        await this.setPermissions(found, path, { mode: wanted }, 'chmod', { id: bound, attr });
+        await this.setPermissions(found, path, { mode: wanted }, 'chmod', { id, attr });
         return path;
       } catch (err) {
         if ((err as { code?: unknown }).code !== 'ESTALE' || attempt >= STALE_RETRIES) throw err;

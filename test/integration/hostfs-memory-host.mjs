@@ -159,6 +159,9 @@ export function memoryHost(
       into.entries.set(`${name}-old`, into.entries.get(name));
       into.entries.set(name, directory());
     },
+    rekey(path) {
+      at(path).key = `d${++made}`;
+    },
     before(path, change) {
       armed.set(path, change);
     },
