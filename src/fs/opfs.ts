@@ -413,6 +413,11 @@ function newRecord(path: string, entry: MetaEntry | undefined): Partial<MetaEntr
   return entry.taken ? { ino: made, taken: true, made } : { made };
 }
 
+const landed = (entry: MetaEntry | undefined): boolean =>
+  entry !== undefined &&
+  !entry.vacated &&
+  (entry.arriving !== undefined || entry.ino !== undefined);
+
 const numberAt = (path: string, row: MetaEntry | undefined) => row?.ino ?? inodeOf(path);
 
 function startedWith(
@@ -1581,8 +1586,9 @@ export class OpfsFs implements KernelFs {
     path: string,
     owner: NewOwner | undefined,
     directory: boolean,
-    record = newRecord
-  ) {
+    record = newRecord,
+    leave?: (entry: MetaEntry | undefined) => boolean
+  ): Promise<boolean> {
     await this.movedOff(path);
     const owned = await this.newFields(path, owner, directory);
     if (owner?.socket && owner.fifo) throw new Error('a new node is a socket or a FIFO, not both');
@@ -1595,8 +1601,21 @@ export class OpfsFs implements KernelFs {
           : undefined;
     const unique = kind === 'fifo' ? { ino: freshInode(path) } : {};
     const fields = kind ? { ...owned, ...unique, [kind]: true as const } : owned;
-    if (fields)
-      await this.meta.update(path, (entry) => ({ ...record(path, entry), path, ...fields }));
+    return fields === undefined || this.stampRow(path, fields, record, leave);
+  }
+
+  private async stampRow(
+    path: string,
+    fields: Partial<MetaEntry>,
+    record: typeof newRecord,
+    leave?: (entry: MetaEntry | undefined) => boolean
+  ): Promise<boolean> {
+    let left = false;
+    await this.meta.update(path, (entry) => {
+      left = leave?.(entry) === true;
+      return left ? entry : { ...record(path, entry), path, ...fields };
+    });
+    return !left;
   }
 
   private guarded: readonly string[] = [];
@@ -1805,15 +1824,22 @@ export class OpfsFs implements KernelFs {
     if (!parts) throw outdated(path);
     const at = resolvePath('/' + parts.join('/'), name);
     if (at !== path) {
-      const found =
-        child.kind === 'file' ? await dir.getFileHandle(name) : await dir.getDirectoryHandle(name);
-      if (found !== child) {
-        const id = await cleanupId(child);
-        if (id === undefined || (await cleanupId(found)) !== id) throw outdated(path);
-      }
+      if (!(await this.stillClaimed(dir, name, child))) throw outdated(path);
       this.forget(path);
     }
     return at;
+  }
+
+  private async stillClaimed(
+    dir: FileSystemDirectoryHandle,
+    name: string,
+    child: Handle
+  ): Promise<boolean> {
+    const found =
+      child.kind === 'file' ? await dir.getFileHandle(name) : await dir.getDirectoryHandle(name);
+    if (found === child) return true;
+    const id = await cleanupId(child);
+    return id !== undefined && (await cleanupId(found)) === id;
   }
 
   async chown(path: string, change: OwnerChange): Promise<void> {
@@ -1823,7 +1849,8 @@ export class OpfsFs implements KernelFs {
       this.refuse(at);
       const { uid = 0, gid = 0, mode } = change;
       const kept = (_: string, entry: MetaEntry | undefined) => occupied(entry);
-      return this.stampNew(at, { uid, gid, ...(mode !== undefined ? { mode } : {}) }, false, kept);
+      await this.stampNew(at, { uid, gid, ...(mode !== undefined ? { mode } : {}) }, false, kept);
+      return;
     }
     const found = await this.locate(path, change.follow !== false);
     this.refuse(found.path);
@@ -3373,19 +3400,67 @@ export class OpfsFs implements KernelFs {
     );
   }
 
-  private async prepareCreation(path: string, exclusive = false): Promise<number | undefined> {
+  private async prepareCreation(
+    path: string,
+    exclusive = false,
+    there?: () => Promise<boolean>
+  ): Promise<number | undefined> {
     await this.movedOff(path);
     const read = exclusive || this.shared() ? (this.meta.fresh ?? this.meta.get) : this.meta.get;
-    const [self, parent] = await read.call(this.meta, [path, parentOf(path)]);
+    const [found, parent] = await read.call(this.meta, [path, parentOf(path)]);
+    const self = exclusive && found?.arriving ? await this.arrivedAt(path) : found;
     if (self?.link !== undefined) throw fsError('EEXIST', path);
     if (exclusive && self && !self.vacated) {
       const left = { path, ...newRecord(path, self) };
-      await this.meta.remove([path], left.taken ? { ...left, vacated: true } : left);
+      const mark = left.taken ? { ...left, vacated: true as const } : left;
+      if (!this.amongPeers()) await this.meta.remove([path], mark);
+      else if ((await there?.()) || !(await this.cleared(path, self, mark)))
+        throw this.taken(path, path);
       if (left.ino !== undefined) return left.ino;
       return this.childIdentity(path, parent);
     }
     if (self?.ino !== undefined) return self.vacated ? self.ino : undefined;
     return this.childIdentity(path, parent);
+  }
+
+  private async arrivedAt(path: string): Promise<MetaEntry | undefined> {
+    const end = performance.now() + REPLACE_WAIT_MS;
+    for (;;) {
+      const [row] = await this.recoveryRead([path]);
+      const tab = row?.arriving?.tab;
+      if (!row || !tab || tab === this.remote?.tab) return row;
+      if (await this.takeOver(row).catch(() => false)) continue;
+      if (performance.now() >= end) throw fsError('EBUSY', path);
+      await new Promise((resolve) => setTimeout(resolve, INTENT_POLL_MS));
+    }
+  }
+
+  private async stampMade(
+    path: string,
+    stamp: (leave?: (entry: MetaEntry | undefined) => boolean) => Promise<boolean>
+  ): Promise<void> {
+    const leave = this.amongPeers() ? landed : undefined;
+    while (!(await stamp(leave)))
+      if (landed(await this.arrivedAt(path))) throw this.taken(path, path);
+  }
+
+  private async cleared(path: string, stale: MetaEntry, mark: MetaEntry): Promise<boolean> {
+    let kept = false;
+    const below = (await this.meta.under(path)).filter((row) => row.path !== path);
+    await this.batched([
+      {
+        path,
+        change: (entry) => {
+          kept = !startedWith(path, stale, entry);
+          return kept ? entry : mark;
+        },
+      },
+      ...below.map((row) => ({
+        path: row.path,
+        change: (entry: MetaEntry | undefined) => (kept ? entry : undefined),
+      })),
+    ]);
+    return !kept;
   }
 
   private async childIdentity(
@@ -3396,7 +3471,7 @@ export class OpfsFs implements KernelFs {
     let ino: number | undefined;
     await this.meta.update(path, (entry) => {
       const stamped = entry?.ino !== undefined ? entry : { ...entry, ...vacatedAt(path) };
-      ino = stamped.ino;
+      ino = stamped.vacated ? stamped.ino : undefined;
       return stamped;
     });
     return ino;
@@ -3417,7 +3492,9 @@ export class OpfsFs implements KernelFs {
     let publish: () => void;
     try {
       if (claimed) at = await this.claimedLocation(dir, name, claimed, path);
-      const ino = await this.prepareCreation(at, exclusive);
+      const there = async () =>
+        claimed ? !(await this.stillClaimed(dir, name, claimed)) : this.handleExists(dir, name);
+      const ino = await this.prepareCreation(at, exclusive, there);
       const handle =
         claimed ??
         (await this.io<Handle>(
@@ -3436,7 +3513,8 @@ export class OpfsFs implements KernelFs {
         } catch {}
         this.forget(at);
       }
-      throw error;
+      const other = (error as { name?: unknown } | null)?.name === 'TypeMismatchError';
+      throw other && exclusive ? this.taken(at, path) : error;
     }
     return publish();
   }
@@ -3462,20 +3540,26 @@ export class OpfsFs implements KernelFs {
         const fields = await this.newFields(path, owner, true);
         if (ino !== undefined && fields) {
           const parent = parentOf(path);
-          await this.batched([
-            { path: parent, change: (entry) => directoryTime(parent, entry, stamp) },
-            {
-              path,
-              change: (entry) =>
-                entry?.ino === ino
-                  ? directoryTime(path, { ...occupied(entry), path, ...fields }, stamp)
-                  : entry,
-            },
-          ]);
+          await this.stampMade(path, async (leave) => {
+            let left = false;
+            await this.batched([
+              { path: parent, change: (entry) => directoryTime(parent, entry, stamp) },
+              {
+                path,
+                change: (entry) => {
+                  left = leave?.(entry) === true;
+                  return entry?.ino === ino && !left
+                    ? directoryTime(path, { ...occupied(entry), path, ...fields }, stamp)
+                    : entry;
+                },
+              },
+            ]);
+            return !left;
+          });
           return () => this.notifyDirectories([parent, path]);
         }
         if (fields)
-          await this.meta.update(path, (entry) => ({ ...newRecord(path, entry), path, ...fields }));
+          await this.stampMade(path, (leave) => this.stampRow(path, fields, newRecord, leave));
         return () => this.touchCreated(stamp, path, { ...stamp, ino });
       }
     );
@@ -3483,17 +3567,7 @@ export class OpfsFs implements KernelFs {
 
   async mkdir(path: string, options: MkdirOptions = {}): Promise<void> {
     if (!options.recursive || options.parent) return this.mkdirExcl(path, options);
-    let found: Located | undefined;
-    try {
-      found = await this.exactly(() => this.locate(path, true));
-    } catch (err) {
-      if (!missing(err)) throw err;
-    }
-    if (found) {
-      const directory = found.handle?.kind === 'directory';
-      if (directory) return;
-      throw fsError('ENOTDIR', path);
-    }
+    if (await this.isFolder(path)) return;
     const { owner } = options;
     const mode = owner?.parents;
     const above = owner && {
@@ -3507,7 +3581,25 @@ export class OpfsFs implements KernelFs {
     const made = resolvePath(parent.path, baseOf(path));
     this.forget(made);
     this.refuse(made);
-    await this.createDirectory(parent.handle, baseOf(path), made, owner);
+    const among = this.amongPeers();
+    try {
+      await this.createDirectory(parent.handle, baseOf(path), made, owner, among);
+    } catch (err) {
+      const taken = among && (err as { code?: unknown }).code === 'EEXIST';
+      if (!taken || !(await this.isFolder(path))) throw err;
+    }
+  }
+
+  private async isFolder(path: string): Promise<boolean> {
+    let found: Located | undefined;
+    try {
+      found = await this.exactly(() => this.locate(path, true));
+    } catch (err) {
+      if (!missing(err)) throw err;
+    }
+    if (!found) return false;
+    if (found.handle?.kind !== 'directory') throw fsError('ENOTDIR', path);
+    return true;
   }
 
   private async createInParent(
@@ -3577,7 +3669,7 @@ export class OpfsFs implements KernelFs {
         const stamp = directoryStamp();
         const own = { ...stamp, file: true as const, ino };
         void this.remember(made, handle, true);
-        await this.stampNew(made, owner, false);
+        await this.stampMade(made, (leave) => this.stampNew(made, owner, false, newRecord, leave));
         return () => this.touchCreated(stamp, made, own);
       })
     );

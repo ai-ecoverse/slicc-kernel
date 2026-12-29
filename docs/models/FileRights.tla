@@ -92,8 +92,8 @@
      src/fs/opfs.ts OpfsFs.moveRecord 092378cc
      src/fs/opfs.ts OpfsFs.stillOwn 245a1eff
      src/fs/opfs.ts OpfsFs.moveBeside 626503db
-     src/fs/opfs.ts OpfsFs.stampNew c6cd747c
-     src/fs/opfs.ts OpfsFs.prepareCreation 3ae7f740
+     src/fs/opfs.ts OpfsFs.stampNew 52af16be
+     src/fs/opfs.ts OpfsFs.prepareCreation d23f17ac
      src/fs/opfs.ts startedWith 132c1cbf
      src/fs/opfs.ts newRecord e8c9eb30
      src/fs/opfs.ts OpfsFs.privateCopied 7d12d820
@@ -114,7 +114,7 @@
      src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
      src/fs/opfs.ts OpfsFs.chmod 4f8a53ee
      src/fs/opfs.ts OpfsFs.chmodIdentified 199864b8
-     src/fs/opfs.ts OpfsFs.chown a24d2721
+     src/fs/opfs.ts OpfsFs.chown c681695b
 *)
 EXTENDS Naturals
 
