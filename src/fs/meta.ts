@@ -112,6 +112,7 @@ export interface MetaStore {
   all(): Promise<MetaEntry[]>;
   moveIfVacant?: GuardedMove;
   absent?(path: string): boolean;
+  spellings?(path: string): string[];
   removeFile?(path: string): Promise<void>;
   forgetTrees?(trees: readonly string[]): void;
   transactions?(): MetaTransactions;
@@ -197,10 +198,11 @@ export function rowsAfterMove(
 }
 
 export class MemoryMeta implements MetaStore {
-  private readonly entries = new PathMap<MetaEntry>();
+  private readonly entries: PathMap<MetaEntry>;
   private readonly limit: number;
-  constructor(limit = Infinity) {
+  constructor(limit = Infinity, entries = new PathMap<MetaEntry>()) {
     this.limit = limit;
+    this.entries = entries;
   }
 
   async get(paths: readonly string[]): Promise<Array<MetaEntry | undefined>> {
@@ -266,6 +268,10 @@ export class MemoryMeta implements MetaStore {
 
   absent(path: string): boolean {
     return !this.entries.has(path);
+  }
+
+  spellings(path: string): string[] {
+    return this.entries.spellings(path);
   }
 
   async links(dir: string): Promise<MetaEntry[]> {
