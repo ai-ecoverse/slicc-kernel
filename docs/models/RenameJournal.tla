@@ -137,10 +137,10 @@
      src/fs/opfs.ts OpfsFs.commitPrivateCopy 6e835c13
      src/fs/opfs.ts OpfsFs.retireIntent 98aae301
      src/fs/opfs.ts OpfsFs.releaseSource 91d5bae7
-     src/fs/opfs.ts OpfsFs.removeReserved b4ba061e
+     src/fs/opfs.ts OpfsFs.removeReserved d6b33e1a
      src/fs/opfs.ts OpfsFs.cleanSource 2579776e
      src/fs/opfs.ts OpfsFs.duplicate fa37f0d9
-     src/fs/opfs.ts OpfsFs.copyBytes 4a7c450e
+     src/fs/opfs.ts OpfsFs.copyBytes 2160642f
      src/fs/opfs.ts OpfsFs.deferReplay 34689f5e
      src/fs/opfs.ts OpfsFs.nudgeReplay 721d1f0e
      src/fs/opfs.ts OpfsFs.retrySource 199dc525
@@ -152,7 +152,7 @@
      src/fs/opfs.ts OpfsFs.finishRename ff3f0aa4
      src/fs/opfs.ts OpfsFs.replayRecord 0ec0f594
      src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4
-     src/fs/opfs.ts OpfsFs.reconcile f754c117
+     src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
      src/fs/rename-cleanup.ts localCleanup 0009d9c7
      src/fs/rename-cleanup.ts removeChecked ef04b02f
      src/fs/rename-cleanup.ts removeOne c342bcb5

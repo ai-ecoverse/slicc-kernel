@@ -47,8 +47,8 @@
      src/fs/opfs.ts OpfsFs.boundWrite 8082770a
      src/fs/opfs.ts OpfsFs.pwrite 34d7bd66
      src/fs/opfs.ts OpfsFs.writeFile 98e622ac
-     src/fs/opfs.ts OpfsFs.copyBytes 4a7c450e
-     src/fs/opfs.ts OpfsFs.restamp b0c850f8
+     src/fs/opfs.ts OpfsFs.copyBytes 2160642f
+     src/fs/opfs.ts OpfsFs.restamp b86666b0
      src/fs/file-bindings.ts FileBindings.refOf d2ba913d
      src/fs/file-bindings.ts FileBindings.handOver f1fdf949
      src/realm/sync-fs-dispatch.ts registerHold 496e790d

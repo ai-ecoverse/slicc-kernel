@@ -6,7 +6,15 @@ const CHUNK = 1024 * 1024;
 
 export function smallDisk({ drops = false, handles = false } = {}) {
   const top = memoryRoot();
-  const disk = { limit: Number.POSITIVE_INFINITY, root: undefined, used, leave, names };
+  const disk = {
+    limit: Number.POSITIVE_INFINITY,
+    blocks: Number.POSITIVE_INFINITY,
+    seen: () => undefined,
+    root: undefined,
+    used,
+    leave,
+    names,
+  };
 
   function names() {
     return top.children.keys();
@@ -45,6 +53,11 @@ export function smallDisk({ drops = false, handles = false } = {}) {
       next.set(bytes.subarray(0, size));
       return next;
     };
+    const written = (part, at) => {
+      const next = resized(Math.max(bytes.length, at + part.length));
+      next.set(part, at);
+      return next;
+    };
     return async () => {
       if (loaded !== file.data) {
         const { data } = file;
@@ -61,11 +74,13 @@ export function smallDisk({ drops = false, handles = false } = {}) {
         },
         write: (data, { at }) => {
           const most = Math.max(bytes.length, disk.limit - used() + bytes.length);
-          const part = data.subarray(0, Math.max(0, most - at));
+          const part = data.subarray(0, Math.min(disk.blocks, Math.max(0, most - at)));
           if (part.length === 0) return 0;
-          const next = resized(Math.max(bytes.length, at + part.length));
-          next.set(part, at);
-          keep(next);
+          disk.blocks -= part.length;
+          if (part.length > 1)
+            disk.seen(file.name, written(part.subarray(0, part.length >> 1), at));
+          keep(written(part, at));
+          disk.seen(file.name, bytes);
           return part.length;
         },
       };
