@@ -1012,7 +1012,14 @@ export class Sudo {
   async real(file: string): Promise<string> {
     const { fs } = this.o;
     if (file.split('/').includes('..')) return physicalPathAsync(fs, file, true);
-    return (await fs.realpath?.(file, true).catch(() => file)) ?? file;
+    return (await fs.realpath?.(file, true).catch(() => this.generatedAt(file))) ?? file;
+  }
+
+  private async generatedAt(file: string): Promise<string | undefined> {
+    const { fs } = this.o;
+    const real = await physicalPathAsync(fs, file, true).catch(() => file);
+    const st = real === file ? undefined : await fs.lstat(real).catch(() => undefined);
+    return st?.isFile ? real : undefined;
   }
 
   async moved({ routes }: SudoFiles): Promise<boolean> {
