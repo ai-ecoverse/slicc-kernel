@@ -200,6 +200,43 @@ static int fatal(void) {
   return 0;
 }
 
+static const char *aim;
+
+static void *holds(void *arg) {
+  int32_t tid;
+  k_thread_id(&tid);
+  k_thread_signal(tid, SIGTERM);
+  return sleeps(arg);
+}
+
+static void *execs(void *arg) {
+  int32_t tid;
+  k_thread_id(&tid);
+  if (!strcmp(aim, "first")) k_thread_signal(first_tid, SIGTERM);
+  if (!strcmp(aim, "own")) k_thread_signal(tid, SIGTERM);
+  if (!strcmp(aim, "process")) kill(getpid(), SIGTERM);
+  if (!strcmp(aim, "other")) start(holds, 0);
+  execlp("sigfirst", "sigfirst", "after", NULL);
+  return arg;
+}
+
+static int replaced(const char *to, int threaded) {
+  pthread_t runs;
+  aim = to;
+  mask(SIG_BLOCK, SIGTERM);
+  if (threaded && !pthread_create(&runs, NULL, execs, NULL)) pthread_join(runs, NULL);
+  else execs(NULL);
+  return 3;
+}
+
+static int after(void) {
+  printf("SIGTERM %s\n", pending(SIGTERM) ? "pending" : "not pending");
+  fflush(stdout);
+  mask(SIG_UNBLOCK, SIGTERM);
+  printf("alive\n");
+  return 0;
+}
+
 int main(int argc, char **argv) {
   first = pthread_self();
   k_thread_id(&first_tid);
@@ -213,5 +250,8 @@ int main(int argc, char **argv) {
   if (!strcmp(mode, "broken")) return broken();
   if (!strcmp(mode, "waited")) return waited();
   if (!strcmp(mode, "fatal")) return fatal();
+  if (!strcmp(mode, "exec") && argc > 2) return replaced(argv[2], 0);
+  if (!strcmp(mode, "thread-exec") && argc > 2) return replaced(argv[2], 1);
+  if (!strcmp(mode, "after")) return after();
   return 2;
 }

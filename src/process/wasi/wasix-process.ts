@@ -282,7 +282,7 @@ export class WasixProcess {
 
   exec(req: ChildRequest): never {
     const pid = this.spawn(req, true);
-    const [, status] = this.call({ op: 'proc-exec', pid }) as [number, number];
+    const [, status] = this.call({ op: 'proc-exec', pid, tid: this.host.tid }) as [number, number];
     const sig = status & 0x7f;
     throw new WasiExit(sig ? 128 + sig : (status >> 8) & 0xff);
   }

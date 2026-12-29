@@ -16,6 +16,19 @@ const python = (before) => [
   '-c',
   `import os, signal\n${before}\nos.execv('$NEXT', ['next'])`,
 ];
+const pythonThread = (before) => [
+  'python3',
+  '-c',
+  `import os, signal, threading
+signal.signal(signal.SIGTERM, lambda *_: print('handler', flush=True))
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])
+def run():
+    ${before || 'pass'}
+    os.execv('$NEXT', ['next'])
+thread = threading.Thread(target=run)
+thread.start()
+thread.join()`,
+];
 const STAYS = `#!/usr/bin/bash
 echo next
 while :; do sleep 0.05; done
@@ -42,6 +55,18 @@ const CASES = [
   [
     'a program that blocks it, whose new image unblocks it',
     python('signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])'),
+    UNBLOCKS,
+    { ...KILLED, stdout: 'blocked\n' },
+  ],
+  [
+    'a thread of a program with a handler, whose first thread blocks it',
+    pythonThread('signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGTERM])'),
+    FINISHES,
+    KILLED,
+  ],
+  [
+    'a thread that blocks it as the first thread does, whose new image unblocks it',
+    pythonThread(''),
     UNBLOCKS,
     { ...KILLED, stdout: 'blocked\n' },
   ],
