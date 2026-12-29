@@ -68,6 +68,7 @@ export class SudoReads {
   chainSha256?: string;
   env: Readonly<Record<string, string>> | undefined;
   uncertainEnv = false;
+  descendant = false;
 
   readonly operandsFromEnd = new Map<number, string>();
   readonly snapshots: ReadonlyMap<string, Uint8Array>;
@@ -169,6 +170,13 @@ export class SudoReads {
   private saw(path: string, real: string): void {
     const seen = this.names.get(path);
     this.names.set(path, seen === undefined || seen === real ? real : '');
+  }
+
+  async behindOpenLink(path: string): Promise<string | undefined> {
+    if (this.descendant || (await this.access.trusted(path))) return undefined;
+    const real = await this.access.real(path);
+    this.saw(path, real);
+    return real === path ? undefined : real;
   }
 
   async through(path: string, resolved: string): Promise<void> {

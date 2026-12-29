@@ -115,12 +115,14 @@ export class PathMap<V> {
 }
 
 export class SpelledMap<V> extends PathMap<V> {
-  private readonly spelled = new Map<string, Set<string>>();
+  private readonly spelled = new Map<string, string | Set<string>>();
 
   override spellings(root: string): string[] {
     const plain = anySpelling(root);
-    const known = [plain, ...(this.spelled.get(plain) ?? [])];
-    return known.filter((at) => at !== root && this.holds(at));
+    const known = this.spelled.get(plain) ?? [];
+    return [plain, ...(typeof known === 'string' ? [known] : known)].filter(
+      (at) => at !== root && this.holds(at)
+    );
   }
 
   override forgetTree(root: string): void {
@@ -136,14 +138,16 @@ export class SpelledMap<V> extends PathMap<V> {
     const plain = anySpelling(path);
     if (plain === path) return;
     const known = this.spelled.get(plain);
-    if (known) known.add(path);
-    else this.spelled.set(plain, new Set([path]));
+    if (known === undefined) this.spelled.set(plain, path);
+    else if (typeof known === 'string') this.spelled.set(plain, new Set([known, path]));
+    else known.add(path);
   }
 
   protected override left(path: string): void {
     const plain = anySpelling(path);
     const known = this.spelled.get(plain);
-    known?.delete(path);
-    if (known?.size === 0) this.spelled.delete(plain);
+    if (known === path) this.spelled.delete(plain);
+    else if (known instanceof Set && known.delete(path) && known.size === 0)
+      this.spelled.delete(plain);
   }
 }

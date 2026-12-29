@@ -225,4 +225,58 @@ for (const { name, options, js, skip } of HOSTS)
       };
       await refused(/changed since it was approved/);
     });
+
+    row(
+      'under sudo an interpreter found on PATH through a link others can change gets its own name',
+      async (t) => {
+        const asked = [];
+        const kernel = await boot(t, {
+          approve: (req) => {
+            asked.push(req);
+            return 'once';
+          },
+        });
+        const wasm = '/proj/tools/tool';
+        const fixture = new URL('fixtures/exetest/bin/exetest.wasm', import.meta.url);
+        await kernel.writeFile(wasm, await readFile(fixture), { mode: 0o755 });
+        const reports = { wasm: 'bin/exetest.wasm', argv0Path: true };
+        const manifest = { name: 'exetest', slicc: { abi: 'wasi', commands: { bypath: reports } } };
+        await kernel.writeFile('/node_modules/exetest/package.json', JSON.stringify(manifest));
+        const links = (dir) =>
+          `mkdir -p ${dir} && cd ${dir} && ln -s ${wasm} file && ln -s /usr/bin/bypath command && ln -s /proj/tools folder`;
+        const [open, shut] = ['/home/cone/links', '/opt/links'];
+        for (const [script, user] of [
+          [`chmod 755 /home/cone; ${links(shut)}`, 'root'],
+          [links(open), 'cone'],
+        ]) {
+          const made = await kernel.run(['bash', '-c', script], { cwd: '/', user });
+          assert.equal(made.status, 0, made.stderr);
+        }
+        for (const [dir, name, plain, elevated] of [
+          [open, 'file', 'file', wasm],
+          [open, 'command', `${open}/command`, 'bypath'],
+          [`${open}/folder`, 'tool', undefined, wasm],
+          [shut, 'file', 'file', 'file'],
+          [shut, 'command', `${shut}/command`, `${shut}/command`],
+          [`${shut}/folder`, 'tool', undefined, 'tool'],
+        ]) {
+          const line = `#!/usr/bin/env -S PATH=${dir} ${name}\n`;
+          await kernel.writeFile('/proj/s/linked', line, { mode: 0o755 });
+          for (const [start, argv0] of [
+            ...(plain ? [['/proj/s/linked', plain]] : []),
+            ['/usr/bin/sudo /proj/s/linked', elevated],
+          ]) {
+            const { stdout, stderr } = await kernel.run(['/usr/bin/bash', '-c', start], as);
+            assert.equal(
+              /argv0=(.*)\n/.exec(stdout)?.[1],
+              argv0,
+              `${dir} ${name} ${start} ${stderr}`
+            );
+          }
+          const bound = (asked.at(-1).userWritable ?? []).map(({ path }) => path);
+          const real = name === 'command' ? '/usr/bin/bypath' : wasm;
+          assert.deepEqual(bound, dir.startsWith(open) ? [real] : [], `${dir} ${name}`);
+        }
+      }
+    );
   }

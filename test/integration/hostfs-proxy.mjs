@@ -83,7 +83,19 @@ export async function hostfsProxy({
   ignoresMode = false,
   windows = false,
 }) {
-  const keyOf = (st) => `${st.dev}-${st.ino}-${st.birthtimeNs}`;
+  const directories = new Map();
+  let nextKey = 0;
+  const inodeOf = (st) => `${st.dev}-${st.ino}`;
+  const keyOf = (st) => {
+    const inode = inodeOf(st);
+    if (!directories.has(inode)) directories.set(inode, `d${++nextKey}`);
+    return directories.get(inode);
+  };
+  const removeDirectory = async (path) => {
+    const st = await lstatOf(path);
+    await fsp.rmdir(path);
+    directories.delete(inodeOf(st));
+  };
   const shown = (st) => ({
     ...attrOf(st, windows),
     ...(capabilities.checkedChmod && st.isDirectory() ? { directoryKey: keyOf(st) } : {}),
@@ -139,7 +151,7 @@ export async function hostfsProxy({
         return {};
       case 'rmdir':
         write();
-        await fsp.rmdir(at(req.path));
+        await removeDirectory(at(req.path));
         return {};
       case 'unlink': {
         write();
@@ -156,6 +168,7 @@ export async function hostfsProxy({
         const [a, b] = await Promise.all([lstatOf(from), lstatOf(to).catch(() => null)]);
         if (b && a.ino === b.ino && a.dev === b.dev) return {};
         await fsp.rename(from, to);
+        if (b?.isDirectory()) directories.delete(inodeOf(b));
         return {};
       }
       case 'symlink':

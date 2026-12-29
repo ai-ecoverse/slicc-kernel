@@ -153,6 +153,11 @@ export function memoryHost(
       const [dir, name] = split(path);
       at(dir).entries.delete(name);
     },
+    remake(path) {
+      const { ino } = at(path);
+      const [dir, name] = split(path);
+      at(dir).entries.set(name, { ...directory(), ino });
+    },
     replace(path) {
       const [dir, name] = split(path);
       const into = at(dir);
