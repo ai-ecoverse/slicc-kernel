@@ -2,9 +2,9 @@ import { type FilesystemHandlers, fsError } from './driver.ts';
 import type { DriverAttr, DriverStatfs } from './protocol.ts';
 
 export type MediumHandlers = Required<
-  Omit<FilesystemHandlers, 'mount' | 'statfs' | 'link' | 'mkfifo' | 'createChecked'>
+  Omit<FilesystemHandlers, 'mount' | 'statfs' | 'link' | 'mkfifo' | 'createChecked' | 'nofollow'>
 > &
-  Pick<FilesystemHandlers, 'statfs' | 'createChecked'>;
+  Pick<FilesystemHandlers, 'statfs' | 'createChecked'> & { nofollow?: MediumHandlers };
 
 export interface MediumSlot<K> {
   readonly handlers: FilesystemHandlers;
@@ -40,31 +40,39 @@ export function mediumSlot<K>(
       }
     };
   }
-  const getattr = wrap((h) => h.getattr);
-  const readdir = wrap((h) => h.readdir);
-  const statfs = wrap((h) => async () => (await h.statfs?.()) ?? null);
-  const createChecked = wrap((h) => {
-    if (!h.createChecked) throw fsError('ENOTSUP');
-    return h.createChecked;
-  });
-  return {
-    handlers: {
+  const served = (of: (h: MediumHandlers) => MediumHandlers): FilesystemHandlers => {
+    const on = <A extends unknown[], R>(pick: (h: MediumHandlers) => (...args: A) => Promise<R>) =>
+      wrap((h) => pick(of(h)));
+    const getattr = on((h) => h.getattr);
+    const readdir = on((h) => h.readdir);
+    const statfs = on((h) => async () => (await h.statfs?.()) ?? null);
+    return {
       getattr: (path) => (current || path !== '/' ? getattr(path) : Promise.resolve(EMPTY_ROOT)),
       readdir: (path) => (current || path !== '/' ? readdir(path) : Promise.resolve([])),
-      open: wrap((h) => h.open),
-      read: wrap((h) => h.read),
-      write: wrap((h) => h.write),
-      release: wrap((h) => h.release),
-      createChecked,
-      mkdir: wrap((h) => h.mkdir),
-      rmdir: wrap((h) => h.rmdir),
-      unlink: wrap((h) => h.unlink),
-      rename: wrap((h) => h.rename),
-      symlink: wrap((h) => h.symlink),
-      readlink: wrap((h) => h.readlink),
-      setattr: wrap((h) => h.setattr),
+      open: on((h) => h.open),
+      read: on((h) => h.read),
+      write: on((h) => h.write),
+      release: on((h) => h.release),
+      createChecked: on((h) => {
+        if (!h.createChecked) throw fsError('ENOTSUP');
+        return h.createChecked;
+      }),
+      mkdir: on((h) => h.mkdir),
+      rmdir: on((h) => h.rmdir),
+      unlink: on((h) => h.unlink),
+      rename: on((h) => h.rename),
+      symlink: on((h) => h.symlink),
+      readlink: on((h) => h.readlink),
+      setattr: on((h) => h.setattr),
       statfs: () => (current ? statfs() : Promise.resolve(null)) as Promise<DriverStatfs>,
-    },
+    };
+  };
+  const straight = (h: MediumHandlers) => {
+    if (!h.nofollow) throw fsError('ENOTSUP');
+    return h.nofollow;
+  };
+  return {
+    handlers: { ...served((h) => h), nofollow: served(straight) },
     present: () => current !== undefined,
     insert(key, handlers) {
       current = { key, handlers };

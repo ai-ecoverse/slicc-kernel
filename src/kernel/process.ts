@@ -2694,7 +2694,20 @@ export class WasmProcess {
 
   private creatorOf(mode: number | undefined): NewOwner {
     const wanted = mode === undefined ? {} : { mode: mode & 0o7777 & ~this.umask };
-    return { uid: 0, gid: 0, ...wanted, ...this.newOwner(mode), plainCreate: true };
+    return {
+      uid: 0,
+      gid: 0,
+      ...wanted,
+      ...this.newOwner(mode),
+      plainCreate: true,
+      ...(this.straight && { nofollow: true as const }),
+    };
+  }
+
+  private get straight(): boolean {
+    const g = this.guarded();
+    if (this.options.confined !== undefined) return true;
+    return g?.dac.enforcing === true && g.cred.euid !== 0;
   }
 
   private async openProc(
@@ -2757,6 +2770,7 @@ export class WasmProcess {
         ...(id !== undefined && !req.orphan ? { id } : {}),
         ...(!req.orphan && this.mountedIdentity(req.handle)),
         ...(!req.orphan && (bound === undefined ? this.boundOf(req.handle) : { bound })),
+        ...(this.straight && { nofollow: true as const }),
         ...this.staleOf(req.handle),
       },
       this.nodes

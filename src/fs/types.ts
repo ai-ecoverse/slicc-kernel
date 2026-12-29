@@ -113,7 +113,7 @@ export interface Perm {
   link?: string;
 }
 
-export interface NewOwner extends Owner {
+export interface NewOwner extends Owner, LinkOptions {
   mode?: number;
   parents?: number;
   socket?: boolean;
@@ -328,7 +328,16 @@ export interface PeerKeeps {
   ): Promise<boolean>;
 }
 
-export interface BoundOptions {
+export interface LinkOptions {
+  nofollow?: true;
+}
+
+export const refusesLinks = (args: readonly unknown[]): boolean =>
+  args.some(
+    (arg) => typeof arg === 'object' && arg !== null && (arg as LinkOptions).nofollow === true
+  );
+
+export interface BoundOptions extends LinkOptions {
   bound?: object;
 }
 

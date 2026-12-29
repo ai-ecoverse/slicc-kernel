@@ -59,7 +59,13 @@ export interface FilesystemHandlers {
   readlink?(path: string): Promise<string>;
   setattr?(path: string, attr: DriverSetAttr, alive?: () => void): Promise<void>;
   statfs?(): Promise<DriverStatfs>;
+  nofollow?: PathHandlers;
 }
+
+export type PathHandlers = Omit<
+  FilesystemHandlers,
+  'mount' | 'read' | 'write' | 'release' | 'statfs' | 'nofollow'
+>;
 
 export interface DriverSetAttr {
   directoryId?: number | string;
@@ -152,12 +158,24 @@ function checkedCreate(
   return h.createChecked(req.path, req.parentId, req.kind, ownerOf(req));
 }
 
-async function dispatch(
+function handlersFor(
   h: FilesystemHandlers,
+  req: DriverRequest,
+  caps: DriverCapabilities
+): FilesystemHandlers {
+  if (!req.nofollow) return h;
+  if (caps.nofollow !== true || !h.nofollow)
+    throw fsError('ENOTSUP', 'this driver has no nofollow');
+  return h.nofollow as FilesystemHandlers;
+}
+
+async function dispatch(
+  all: FilesystemHandlers,
   req: DriverRequest,
   caps: DriverCapabilities,
   alive: () => void
 ): Promise<unknown> {
+  const h = handlersFor(all, req, caps);
   switch (req.op) {
     case 'getattr':
       return h.getattr(req.path, req.forOpen);
