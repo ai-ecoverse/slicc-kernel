@@ -33,12 +33,13 @@ jobs:
       PIPELINE_TEST_SECRET_1: ${{ secrets.SLICC_KERNEL_STAGING_KEY_SECRET }}
     with:
       node-version: '>=26.13.0 <27'
+      chrome: '161'
       test-glob: test/integration/{,cf/}*.test.mjs
       strict-tests: |
         **/*guard*.test.*
         **/*security*.test.*
         test/integration/models.test.mjs
-      test-model: select
+      test-model: 'off'
       test-model-always: |
         **/*guard*.test.*
         **/*security*.test.*
