@@ -13,6 +13,9 @@
    two (Stop). Once no operation is half done the tabs may close and the kernel start again
    (Start: reconcile). If a row names where its file came from, there is no file there and the row
    there still has the number, the start moves that row first, as MoveM does (Fin, finishArrival).
+   If the tab that wrote it has stopped (who is 0), another tab that looks at the name does so while
+   the kernel runs (TakeP, takeOver): it notes both rows, and writes (TakeM, land) only if they are as
+   they were (FixTook for the row of the old name).
      Make(n)        a file at n; the row there is left as it is, so a mark gives its number
      MoveP, MoveM   a file renamed from a to b; MoveP is a stat of a (describe) and the move
      MoveH, MoveG   the same when a's owner and mode aren't those that b has already: before the move
@@ -84,11 +87,13 @@
      src/fs/handed-rights.ts arrived 70c0acf7
      src/fs/handed-rights.ts retract 3ac6520e
      src/fs/opfs.ts OpfsFs.handRights 9b06b779
-     src/fs/opfs.ts OpfsFs.handFile d99727aa
+     src/fs/opfs.ts OpfsFs.handFile ad55ad0c
      src/fs/opfs.ts OpfsFs.moveBack b14c82b6
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
-     src/fs/opfs.ts OpfsFs.finishArrival bb943156
-     src/fs/opfs.ts OpfsFs.moveTo a47e8043
+     src/fs/opfs.ts OpfsFs.finishArrival 3a0cf850
+     src/fs/opfs.ts OpfsFs.takeOver a38f10a7
+     src/fs/opfs.ts OpfsFs.land 4003058d
+     src/fs/opfs.ts OpfsFs.moveTo 1663f574
      src/fs/opfs.ts OpfsFs.apart ad4b167c
      src/fs/opfs.ts OpfsFs.separateInodes 18fc1a0a
      src/fs/opfs.ts OpfsFs.reconcile f754c117
@@ -97,16 +102,19 @@
 *)
 EXTENDS Naturals, FiniteSets
 
+Off == FALSE
+FixTook == TRUE
+
 CONSTANTS Ops, Saved, FixTaken, FixRemove, FixStale, FixSplit, FixLook, FixLost, Reach,
           Refuse, FixRefused, Hands, FixHanded
 
 Names == {"dp", "dx", "ep", "k"}
 Tabs == {1, 2}
 H == [n \in Names |-> CASE n = "dp" -> 1 [] n = "dx" -> 2 [] n = "ep" -> 3 [] n = "k" -> 4]
-None == [here |-> FALSE, vac |-> FALSE, ino |-> 0, taken |-> FALSE, by |-> "none", n |-> 0]
+None == [here |-> FALSE, vac |-> FALSE, ino |-> 0, taken |-> FALSE, by |-> "none", n |-> 0, who |-> 0]
 Row(i, t) == [None EXCEPT !.here = TRUE, !.ino = i, !.taken = t]
 Mark(i, t) == [Row(i, t) EXCEPT !.vac = TRUE]
-Idle == [op |-> "idle", a |-> "k", b |-> "k", was |-> 0, old |-> None, free |-> FALSE]
+Idle == [op |-> "idle", a |-> "k", b |-> "k", was |-> 0, old |-> None, free |-> FALSE, src |-> None]
 
 VARIABLES at, row, tab, ops, on, carried, kept, reached, mem, refused
 vars == <<at, row, tab, ops, on, carried, kept, reached, mem, refused>>
@@ -159,7 +167,7 @@ MoveP(t, a, b) ==
   /\ Begin(t) /\ a # b /\ a \in at
   /\ at' = (at \ {a}) \cup {b}
   /\ tab' = [tab EXCEPT ![t] = [op |-> "move", a |-> a, b |-> b, free |-> Refuse /\ b \notin at,
-                               was |-> IF Pair(t, a) THEN Fresh(0) ELSE Number(t, a), old |-> None]]
+                               was |-> IF Pair(t, a) THEN Fresh(0) ELSE Number(t, a), old |-> None, src |-> None]]
   /\ row' = IF Pair(t, a) THEN [row EXCEPT ![a] = Row(Fresh(0), TRUE)] ELSE row
   /\ ops' = ops + 1
   /\ UNCHANGED <<on, carried, kept, reached, mem, refused>>
@@ -167,12 +175,12 @@ MoveP(t, a, b) ==
 MoveH(t, a, b) ==
   /\ t \in Hands /\ Begin(t) /\ a # b /\ a \in at
   /\ LET was == IF Pair(t, a) THEN Fresh(0) ELSE Number(t, a)
-         own == [row[a] EXCEPT !.here = TRUE, !.vac = FALSE, !.ino = was, !.by = "none", !.n = 0,
+         own == [row[a] EXCEPT !.here = TRUE, !.vac = FALSE, !.ino = was, !.by = "none", !.n = 0, !.who = 0,
                                !.taken = @ \/ Pair(t, a)]
      IN /\ tab' = [tab EXCEPT ![t] = [op |-> "given", a |-> a, b |-> b, free |-> Refuse /\ b \notin at,
-                                     was |-> was, old |-> row[b]]]
+                                     was |-> was, old |-> row[b], src |-> None]]
         /\ row' = [row EXCEPT ![a] = own, ![b] = [@ EXCEPT !.here = TRUE, !.vac = @ \/ ~row[b].here \/ (~FixHanded /\ b \notin at),
-                                                         !.by = a, !.n = was]]
+                                                         !.by = a, !.n = was, !.who = t]]
   /\ mem[t] = Clean
   /\ ops' = ops + 1
   /\ UNCHANGED <<at, on, carried, kept, reached, mem, refused>>
@@ -185,7 +193,7 @@ MoveG(t) ==
 
 TakenBack(t) ==
   LET b == tab[t].b
-      now == [row[b] EXCEPT !.by = "none", !.n = 0, !.vac = @ /\ tab[t].old.vac]
+      now == [row[b] EXCEPT !.by = "none", !.n = 0, !.who = 0, !.vac = @ /\ tab[t].old.vac]
   IN IF row[b].by # tab[t].a THEN row
      ELSE [row EXCEPT ![b] = IF now.ino = 0 /\ ~now.taken /\ ~tab[t].old.here THEN None ELSE now]
 
@@ -230,7 +238,7 @@ DirH(t, f, g, rights) ==
      IN /\ row' = IF ~rights THEN row
                   ELSE [row EXCEPT ![b] = IF @.here THEN [@ EXCEPT !.vac = FALSE] ELSE Row(0, FALSE)]
         /\ tab' = [tab EXCEPT ![t] = [op |-> "hand", a |-> f, b |-> g, was |-> 0, old |-> row[b],
-                                     free |-> TRUE]]
+                                     free |-> TRUE, src |-> None]]
   /\ ops' = ops + 1
   /\ UNCHANGED <<at, on, carried, kept, reached, mem, refused>>
 
@@ -267,7 +275,7 @@ RemP(t, ns) ==
   /\ at' = at \ ns
   /\ tab' = [tab EXCEPT ![t] =
        [op |-> IF ns = {"dp", "dx"} THEN "remdir" ELSE "rem",
-        a |-> CHOOSE n \in ns : TRUE, b |-> "k", was |-> 0, old |-> None, free |-> FALSE]]
+        a |-> CHOOSE n \in ns : TRUE, b |-> "k", was |-> 0, old |-> None, free |-> FALSE, src |-> None]]
   /\ ops' = ops + 1
   /\ UNCHANGED <<row, on, carried, kept, reached, mem, refused>>
 
@@ -312,11 +320,12 @@ Stop(t) ==
   /\ tab' = [tab EXCEPT ![t] = Idle]
   /\ on' = (tab[t].op \notin {"hand", "dir"})
   /\ mem' = [mem EXCEPT ![t] = Clean]
-  /\ UNCHANGED <<at, row, ops, carried, kept, reached, refused>>
+  /\ row' = [n \in Names |-> IF row[n].who = t THEN [row[n] EXCEPT !.who = 0] ELSE row[n]]
+  /\ UNCHANGED <<at, ops, carried, kept, reached, refused>>
 
 Fin(r, b) ==
   LET a == r[b].by
-      own == [r[b] EXCEPT !.by = "none", !.n = 0]
+      own == [r[b] EXCEPT !.by = "none", !.n = 0, !.who = 0]
       to == Landed(Row(r[b].n, FALSE), b, r[b], 0)
       left == Mark(Fresh(8 + H[b]), FixTaken /\ (r[a].taken \/ to.ino = H[a]))
   IN IF a = "none" THEN r
@@ -325,6 +334,31 @@ Fin(r, b) ==
      ELSE IF a \notin at /\ r[a].here /\ ~r[a].vac /\ r[a].ino = r[b].n
      THEN [r EXCEPT ![a] = left, ![b] = to]
      ELSE [r EXCEPT ![b] = [own EXCEPT !.vac = FALSE]]
+TakeP(t, b) ==
+  /\ t \in Hands /\ Begin(t) /\ row[b].by # "none" /\ row[b].who = 0 /\ mem[t] = Clean
+  /\ LET a == row[b].by
+         way == IF b \notin at THEN 0
+                ELSE IF a \notin at /\ row[a].here /\ ~row[a].vac /\ row[a].ino = row[b].n THEN 1 ELSE 2
+     IN tab' = [tab EXCEPT ![t] = [op |-> "take", a |-> a, b |-> b, was |-> way, old |-> row[b],
+                                  free |-> FALSE, src |-> row[a]]]
+  /\ ops' = ops + 1
+  /\ UNCHANGED <<at, row, on, carried, kept, reached, mem, refused>>
+
+TakeM(t) ==
+  /\ tab[t].op = "take"
+  /\ LET a == tab[t].a
+         b == tab[t].b
+         own == [tab[t].old EXCEPT !.by = "none", !.n = 0]
+         to == Landed(Row(tab[t].old.n, FALSE), b, row[b], 0)
+         left == Mark(Fresh(1), FixTaken /\ (row[a].taken \/ to.ino = H[a]))
+     IN row' = IF row[b] # tab[t].old \/ (tab[t].was = 1 /\ FixTook /\ row[a] # tab[t].src) THEN row
+               ELSE IF tab[t].was = 0
+               THEN [row EXCEPT ![b] = IF own.ino = 0 /\ ~own.taken THEN None ELSE own]
+               ELSE IF tab[t].was = 1 THEN [row EXCEPT ![a] = left, ![b] = to]
+               ELSE [row EXCEPT ![b] = [own EXCEPT !.vac = FALSE]]
+  /\ tab' = [tab EXCEPT ![t] = Idle]
+  /\ UNCHANGED <<at, ops, on, carried, kept, reached, mem, refused>>
+
 Arrived == Fin(Fin(Fin(Fin(row, "dp"), "dx"), "ep"), "k")
 
 Rank(r, n) == IF r[n].ino = H[n] THEN 0 ELSE H[n]
@@ -355,6 +389,7 @@ Start ==
 Next ==
   \/ Start
   \/ \E t \in Tabs :
+       \/ TakeM(t) \/ (\E b \in Names : TakeP(t, b))
        \/ MoveG(t) \/ MoveX(t) \/ MoveB(t) \/ MoveM(t) \/ DirM(t) \/ RemM(t) \/ RemF(t) \/ Stop(t)
        \/ DirP(t) \/ DirU(t)
        \/ \E rights \in BOOLEAN : DirH(t, "d", "e", rights) \/ DirH(t, "e", "d", rights)

@@ -36,12 +36,14 @@ import { longParent, overName, overPath } from './limits.ts';
 import {
   freshInode,
   MemoryMeta,
+  type MetaChange,
   type MetaEntry,
   type MetaMoveGuard,
   type MetaMoveRoot,
   type MetaStore,
   type MetaTransactions,
   type MetaUpdate,
+  rowsAfterMove,
   vacatedAt,
 } from './meta.ts';
 import { Invalidations } from './meta-reads.ts';
@@ -181,6 +183,7 @@ const SOURCE_RETRY_MS = 250;
 const SOURCE_BACKOFF_MS = 1000;
 const MAX_REPLAY_BACKOFF_MS = 60000;
 const TRY_AGAIN_MS = 3000;
+const REPLACE_WAIT_MS = 500;
 const TRY_WAIT_MS = 1000;
 const TRY_AGAIN_SHARE = 10;
 type RenameRecord = NonNullable<MetaEntry['rename']>;
@@ -227,6 +230,7 @@ class Copies extends Map<
 }
 type RenameRoot = NonNullable<NonNullable<MetaEntry['rename']>['root']>;
 type Arriving = NonNullable<MetaEntry['arriving']>;
+type Stamp = { size?: number; mtime?: number };
 interface Handing {
   target?: Handle | undefined;
   intent?: string | undefined;
@@ -274,6 +278,10 @@ const takesWhatIsAt = (
 
 function needsCopy(handle: Handle, swap: boolean): boolean {
   return swap || (handle.kind === 'directory' && !movable(handle));
+}
+
+function sameStamp(a: Stamp | undefined, b: Stamp | undefined): boolean {
+  return a?.size !== undefined && a.size === b?.size && a.mtime === b.mtime;
 }
 
 function modeOf({ mode }: Rights): Pick<Rights, 'mode'> {
@@ -939,6 +947,11 @@ export class OpfsFs implements KernelFs {
     if (this.remote) this.remote.directoriesUnder = held;
   }
 
+  private async steady(path: string, directory: boolean): Promise<void> {
+    if (directory) await this.pinHeld(this.heldUnder(path));
+    else await this.replacement(path);
+  }
+
   private async pinHeld(held: readonly string[]): Promise<void> {
     if (held.length === 0) return;
     const known = await this.meta.get(held);
@@ -1450,7 +1463,7 @@ export class OpfsFs implements KernelFs {
   }
 
   async ancestry(path: string): Promise<Perm[]> {
-    const entries = await this.meta.get(chain(path));
+    const entries = await this.seen(chain(path));
     const out: Perm[] = [];
     for (const [i, entry] of entries.entries()) {
       const link = entry?.link !== undefined && !(await this.real(entry.path));
@@ -1743,7 +1756,7 @@ export class OpfsFs implements KernelFs {
     const ctimeMs = Date.now();
     const stamp = found.handle?.kind === 'directory' ? directoryStamp(ctimeMs) : undefined;
     const apply = () =>
-      this.meta.update(found.path, (entry) => {
+      this.changeRights(found.path, (entry) => {
         const now = found.link ? entry : arrived(entry);
         const { heir: _, ...rest } = now ?? found.link ?? { path: found.path };
         return {
@@ -1786,6 +1799,7 @@ export class OpfsFs implements KernelFs {
     const found = await this.locate(path, false);
     this.refuse(found.path);
     if (!found.handle) return false;
+    await this.replacement(found.path);
     const { stored, current, next, heir } = await this.handOver(found, change);
     const { uid, mode } = change;
     this.kept.keep(
@@ -2621,10 +2635,10 @@ export class OpfsFs implements KernelFs {
     if (found.link) return this.owned(this.linkStat(found.link), found.path, found.link);
     const touched = this.timesOf(found.path);
     if (!this.owners) {
-      const [meta] = await this.apart([found.path], await this.meta.get([found.path]));
+      const [meta] = await this.apart([found.path], await this.seen([found.path]));
       return this.allowed(await this.statOf(found.path, found.handle as Handle, meta, touched));
     }
-    const entries = await this.meta.get(chain(found.path));
+    const entries = await this.seen(chain(found.path));
     const [meta] = await this.apart([found.path], [entries.pop()]);
     const stat = await this.statOf(found.path, found.handle as Handle, meta, touched);
     const owner = ownOf(meta) ?? inherit(entries);
@@ -3237,7 +3251,7 @@ export class OpfsFs implements KernelFs {
     const base = dir === '/' ? '' : dir;
     const touched = children.map(([name]) => this.timesOf(`${base}/${name}`));
     const paths = children.map(([name]) => `${base}/${name}`);
-    const metas = await this.apart(paths, await this.meta.get(paths));
+    const metas = await this.apart(paths, await this.seen(paths));
     const handed = this.owners ? await this.handedTo(dir) : undefined;
     const owned = (stat: FsStat, entry: MetaEntry | undefined): FsStat =>
       handed ? { ...stat, ...(ownOf(entry) ?? handed) } : stat;
@@ -3719,7 +3733,7 @@ export class OpfsFs implements KernelFs {
     if (targetStat?.isDirectory && (await this.readdir(destination)).length > 0) {
       throw fsError('ENOTEMPTY', to);
     }
-    if (sourceStat.isDirectory) await this.pinHeld(this.heldUnder(source.path));
+    await this.steady(source.path, sourceStat.isDirectory);
     const now = Date.now();
     const stamp = sourceStat.isDirectory ? directoryStamp(now) : undefined;
     const moving = await this.movedOwner(source);
@@ -4639,12 +4653,13 @@ export class OpfsFs implements KernelFs {
       rights: rightsOf(over),
       ...(target && !intent && (await this.toldApart(source.handle as Handle, target))),
     };
+    const tab = this.remote?.locked ? { tab: this.remote.tab } : {};
     const given: Given = {
       path: to,
       rights: target ? narrowed(want, now) : left,
       arriving: intent
         ? undefined
-        : { from, ino, ...modeOf(left), ...(replaced && { over: replaced }) },
+        : { from, ino, ...modeOf(left), ...tab, ...(replaced && { over: replaced }) },
     };
     let before: MetaEntry | undefined;
     const changes = [arrive(given, (entry) => (before = entry))];
@@ -4687,11 +4702,71 @@ export class OpfsFs implements KernelFs {
   }
 
   private async toldApart(source: Handle, target: Handle) {
-    const [from, to] = await Promise.all(
-      [source, target].map((file) => this.io((file as FileSystemFileHandle).getFile()))
+    const [sent, there] = await Promise.all([source, target].map((file) => this.stampOf(file)));
+    return { ...(sent && { sent }), ...(!sameStamp(sent, there) && there) };
+  }
+
+  private async stampOf(handle: Handle | undefined): Promise<Required<Stamp> | undefined> {
+    if (handle?.kind !== 'file') return undefined;
+    const { size, lastModified } = await this.io(handle.getFile());
+    return { size, mtime: lastModified };
+  }
+
+  private async unmovedYet(there: Handle, { from, over }: Arriving): Promise<boolean> {
+    if (over && sameStamp(await this.stampOf(there), over)) return true;
+    return (
+      over?.sent !== undefined &&
+      sameStamp(await this.stampOf(await this.swapEntry(from)), over.sent)
     );
-    const same = from?.size === to?.size && from?.lastModified === to?.lastModified;
-    return same || !to ? {} : { size: to.size, mtime: to.lastModified };
+  }
+
+  private async replacement(path: string): Promise<string | undefined> {
+    const end = performance.now() + REPLACE_WAIT_MS;
+    let owner: Rights | undefined;
+    for (let [row] = await this.meta.get([path]); ; [row] = await this.recoveryRead([path])) {
+      const { uid, arriving } = row ?? {};
+      if (owner && owner.uid !== uid) throw fsError('EBUSY', path);
+      if (!arriving?.over || this.kept.has(path)) return JSON.stringify(arriving);
+      const there = await this.swapEntry(path);
+      if (there?.kind !== 'file' || !(await this.unmovedYet(there, arriving)))
+        return JSON.stringify(arriving);
+      if (performance.now() >= end) throw fsError('EBUSY', path);
+      owner = { ...(uid !== undefined && { uid }) };
+      await new Promise((resolve) => setTimeout(resolve, INTENT_POLL_MS));
+    }
+  }
+
+  private async changeRights(path: string, change: MetaChange): Promise<void> {
+    const known = await this.replacement(path);
+    let busy = false;
+    await this.meta.update(path, (entry) => {
+      busy = entry?.arriving?.over !== undefined && JSON.stringify(entry.arriving) !== known;
+      return busy ? entry : change(entry);
+    });
+    if (busy) throw fsError('EBUSY', path);
+  }
+
+  private takeOverAfter = Number.NEGATIVE_INFINITY;
+
+  private async seen(paths: readonly string[]): Promise<Array<MetaEntry | undefined>> {
+    const rows = await this.meta.get(paths);
+    let taken = false;
+    for (const row of rows)
+      if (row?.arriving?.tab) taken = (await this.takeOver(row).catch(() => false)) || taken;
+    return taken ? this.meta.get(paths) : rows;
+  }
+
+  private async takeOver({ path, arriving }: MetaEntry): Promise<boolean> {
+    const { remote } = this;
+    const tab = arriving?.tab;
+    if (!remote || !tab || tab === remote.tab || performance.now() < this.takeOverAfter)
+      return false;
+    return remote.ifGone(tab, async () => {
+      const [row] = await this.recoveryRead([path]);
+      if (row?.arriving?.tab !== tab) return;
+      if ((await this.finishArrivals([row])).size > 0)
+        this.takeOverAfter = performance.now() + TRY_AGAIN_MS;
+    });
   }
 
   private async giveRights(
@@ -6127,7 +6202,7 @@ export class OpfsFs implements KernelFs {
     if (same && !this.kept.has(found.path)) return;
     const ctimeMs = Date.now();
     const stamp = directory ? directoryStamp(ctimeMs) : undefined;
-    await this.meta.update(found.path, (entry) => ({
+    await this.changeRights(found.path, (entry) => ({
       ...arrived(entry),
       path: found.path,
       mode: mode & PERM_MASK,
@@ -6151,7 +6226,7 @@ export class OpfsFs implements KernelFs {
     const ctimeMs = Date.now();
     const stamp = directory ? directoryStamp(ctimeMs) : undefined;
     let replaced = false;
-    await this.meta.update(at, (entry) => {
+    await this.changeRights(at, (entry) => {
       if (!same(entry)) {
         replaced = true;
         return entry;
@@ -6340,22 +6415,24 @@ export class OpfsFs implements KernelFs {
     const { from, ino, over } = arriving;
     const given = { path, rights: rightsOf(entry), arriving };
     const here = await this.swapEntry(path);
-    const file = here?.kind === 'file' ? await this.io(here.getFile()) : undefined;
+    const file = here?.kind === 'file' ? here : undefined;
     const settle = async (rights: Rights, write: () => Promise<void>) => {
       try {
         await write();
+        this.changed(from, path);
       } catch (err) {
         if (file) await this.holdGiven(given, await this.rightsAt(path, { path, ...rights }));
         throw err;
       }
     };
-    if (!here || (file && over?.size === file.size && over.mtime === file.lastModified)) {
+    if (!here || (file && (await this.unmovedYet(file, arriving)))) {
       const before = { path, ...over?.rights, ...(vacated && { vacated }) };
       return settle(before, () => this.batched([retract(given, before)]));
     }
-    const [source] = await this.meta.get([from]);
+    const [source] = await this.recoveryRead([from]);
     const live = source?.ino === ino && !source.vacated && source.link === undefined;
-    if (!file || !live || (await this.swapEntry(from))) return this.meta.update(path, arrived);
+    if (!file || !live || (await this.swapEntry(from)))
+      return this.meta.update(path, (now) => (stillGiven(now, given) ? arrived(now) : now));
     const { mode: _, ...owner } = given.rights;
     const rights = { ...owner, ...modeOf(arriving) };
     const carry: MetaMoveRoot = (moved) => ({
@@ -6363,7 +6440,41 @@ export class OpfsFs implements KernelFs {
       ino,
       ctimeMs: Date.now(),
     });
-    await settle(rights, () => this.meta.move(from, path, carry, vacatedAt(from)));
+    await settle(rights, () => this.land(given, source, carry));
+  }
+
+  private land(given: Given, source: MetaEntry, carry: MetaMoveRoot): Promise<void> {
+    const { path } = given;
+    const from = source.path;
+    const seen = JSON.stringify(source);
+    let same = false;
+    let left: MetaEntry | undefined;
+    return this.batched([
+      {
+        path: from,
+        change: (now) => {
+          same = JSON.stringify(now) === seen;
+          return now;
+        },
+      },
+      {
+        path,
+        change: (now) => {
+          if (!same || !now || !stillGiven(now, given)) return now;
+          const [placed, ...rows] = rowsAfterMove(
+            from,
+            path,
+            carry,
+            [source],
+            [now],
+            vacatedAt(from)
+          );
+          left = rows.find((row) => row.path === from);
+          return placed;
+        },
+      },
+      { path: from, change: (now) => left ?? now },
+    ]);
   }
 
   async reconcile(): Promise<number> {

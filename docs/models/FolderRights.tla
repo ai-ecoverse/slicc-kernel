@@ -120,7 +120,7 @@
      src/fs/opfs.ts OpfsFs.replayIntent a8996dec
      src/fs/opfs.ts OpfsFs.placeFor 6cd157fe
      src/fs/opfs.ts OpfsFs.rowsFirst cc00d673
-     src/fs/opfs.ts OpfsFs.moveTo a47e8043
+     src/fs/opfs.ts OpfsFs.moveTo 1663f574
      src/fs/opfs.ts OpfsFs.handRights 9b06b779
      src/fs/opfs.ts OpfsFs.giveRights fb1edcc1
      src/fs/opfs.ts OpfsFs.holdMissing e322df67

@@ -37,10 +37,12 @@ export interface MetaEntry {
     from: string;
     ino: number;
     mode?: number;
+    tab?: string;
     over?: {
       rights: { uid?: number; gid?: number; mode?: number; heir?: [number, number] };
       size?: number;
       mtime?: number;
+      sent?: { size: number; mtime: number };
     };
   };
   rename?: {

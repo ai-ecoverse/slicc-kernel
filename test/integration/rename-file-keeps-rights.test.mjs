@@ -15,6 +15,7 @@ import {
   refused,
   rights,
   STORES,
+  sharedLocks,
 } from './rename-keeps-rights.mjs';
 
 const CAROL = { uid: 1002, gid: 1002 };
@@ -62,12 +63,12 @@ const REPLACED = 'what was there';
 
 const text = ({ uid, gid, mode = 0o644 }) => `${uid}:${gid} ${mode.toString(8)}`;
 
-async function prepared(t, { channel, moves }, { from, owner, over }, meta = new MemoryMeta()) {
+async function prepared(t, { channel, moves }, each, meta = new MemoryMeta(), tabs = undefined) {
+  const { from, owner, over } = each;
   const root = memoryRoot();
   const start = (store = meta) => {
-    const fs = new OpfsFs(root, store, channel ? crypto.randomUUID() : undefined, {
-      locks: ownLocks(),
-    });
+    const { name, locks } = tabs ?? { name: crypto.randomUUID(), locks: ownLocks() };
+    const fs = new OpfsFs(root, store, channel ? name : undefined, { locks });
     fs.trackOwners();
     return fs;
   };
@@ -436,13 +437,15 @@ for (const [where, route] of ROUTES)
       [0o400, 0o040, 0o004].reduce((mode, bit, i) => ((bits >> i) & 1 ? mode | bit : mode), 0)
     );
     const wrong = [];
+    const tabs = { name: crypto.randomUUID(), locks: sharedLocks() };
     for (const uid of [ALICE.uid, BOB.uid])
       for (const gid of [TEAM, TEAM + 1])
         for (const mode of READ)
           for (const had of READ) {
             const owner = { uid: ALICE.uid, gid: TEAM, mode };
             const over = { uid, gid, mode: had };
-            const { meta, start } = await prepared(t, route, { from: '/srv/old', owner, over });
+            const each = { from: '/srv/old', owner, over };
+            const { meta, start } = await prepared(t, route, each, new MemoryMeta(), tabs);
             const reached = Promise.withResolvers();
             const fs = start(
               guarded(meta, (name) => {
