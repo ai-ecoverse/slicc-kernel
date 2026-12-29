@@ -18,7 +18,8 @@
    while the kernel runs (TakeP, takeOver): it notes both rows, and writes (TakeM, land) only if they are
    as they were (FixTook for the row of the old name). A folder's row names no tab, so that is for the start.
      Make(n)        a file at n; the row there is left as it is, so a mark gives its number, but a row that
-                    is still there usually becomes a mark with a fresh number (prepareCreation, newRecord)
+                    is still there usually goes, so that the file has the number of its path again, or, if that is
+                    on a file elsewhere (taken), a fresh one (prepareCreation, newRecord)
      MoveP, MoveM   a file renamed from a to b; MoveP is a stat of a (describe) and the move
      MoveH, MoveG   the same when a's owner and mode aren't those that b has already: before the move
                     (MoveG) b's row takes them (handFile), names a and its number (by, n), and keeps
@@ -98,8 +99,8 @@
      src/fs/opfs.ts OpfsFs.moveBack e7cfb9c8
      src/fs/opfs.ts OpfsFs.moveRecord 092378cc
      src/fs/opfs.ts OpfsFs.moveBeside 626503db
-     src/fs/opfs.ts startedWith 4d72bdb3
-     src/fs/opfs.ts newRecord 94fa5459
+     src/fs/opfs.ts startedWith 132c1cbf
+     src/fs/opfs.ts newRecord e8c9eb30
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
      src/fs/opfs.ts OpfsFs.finishArrival da74da77
      src/fs/opfs.ts OpfsFs.handFolder e6990ef3
@@ -111,7 +112,7 @@
      src/fs/opfs.ts OpfsFs.separateInodes 18fc1a0a
      src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
      src/fs/opfs.ts OpfsFs.statOf f2a46263
-     src/fs/opfs.ts OpfsFs.prepareCreation ba4935d9
+     src/fs/opfs.ts OpfsFs.prepareCreation 3ae7f740
 *)
 EXTENDS Naturals, FiniteSets
 
@@ -170,7 +171,8 @@ Make(t, n) ==
   /\ at' = at \cup {n}
   /\ ops' = ops + 1
   /\ reached' = IF Reach /\ View(t, n).vac /\ View(t, n).taken THEN reached \cup {"mark"} ELSE reached
-  /\ row' \in {row, IF Live(row[n]) /\ ~mem[t][n].on THEN [row EXCEPT ![n] = Mark(Fresh(0), @.taken)] ELSE row}
+  /\ row' \in {row, IF ~Live(row[n]) \/ mem[t][n].on THEN row
+                    ELSE [row EXCEPT ![n] = IF @.taken THEN Mark(Fresh(0), TRUE) ELSE None]}
   /\ UNCHANGED <<tab, on, carried, kept, mem, refused>>
 
 Landed(r, n, over, fresh) ==

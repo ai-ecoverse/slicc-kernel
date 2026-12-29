@@ -69,7 +69,7 @@
      src/fs/opfs.ts OpfsFs.carried f0692f4a
      src/fs/opfs.ts OpfsFs.handRights f3e23d23
      src/fs/opfs.ts OpfsFs.moveTo eaf4ea13
-     src/fs/opfs.ts OpfsFs.prepareCreation ba4935d9
+     src/fs/opfs.ts OpfsFs.prepareCreation 3ae7f740
      src/fs/opfs.ts sidecar 58ef653b
      src/fs/meta.ts MemoryMeta.move 6a5a7bb6
 *)

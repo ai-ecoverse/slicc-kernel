@@ -547,6 +547,19 @@ test('a file that has just been made keeps its inode number when it gets its own
   assert.equal((await first.stat('/srv/made')).ino, ino);
 });
 
+test('a new file at a name whose file was removed around the kernel has the inode number of its name and its own owner and mode', async (t) => {
+  const owner = SOURCES[0][1];
+  for (const by of [owner, carols(0o640)]) {
+    const { root, first, ino } = await prepared(t, owner);
+    await (await root.getDirectoryHandle('srv')).removeEntry('old');
+    await first.createExclusive(FROM, by);
+    const st = await first.stat(FROM);
+    assert.equal(st.ino, ino);
+    assert.equal(st.pathIno, true);
+    assert.equal(await rights(first, FROM), text(by));
+  }
+});
+
 test('a rename that nobody comes between writes no more than before', async (t) => {
   for (const [, owner] of SOURCES)
     for (const [, over] of TARGETS) {

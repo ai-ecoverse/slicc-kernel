@@ -20,7 +20,7 @@
    Move     the native move. MoveFail: the browser has locked the file. Then Undo: N gets its rights
             back (retract), or, if the store refuses that, they are held in memory (held).
    Commit   meta.move (moveRecord): O's row goes to N, and O keeps a mark, but only if it is the row that
-            the rename started with (FixOwn, startedWith), as its number tells. Another tab may have made
+            the rename started with (FixOwn, startedWith), as its number and made tell. Another tab may have made
             a new file at O since. Then that row stays, and N gets the rights that the rename knows, with
             a new number (Beside, moveBeside). Lost: it is stored, but the reply is an
             error. Refused: commitHeld() reads O's row. If it is a mark, the move was stored (FixLanded).
@@ -28,8 +28,9 @@
             and the rename is left as it is. Else the file moves back (moveBack), if there is nothing at
             O now (FixLook) and O's row is still its own (FixHome), and then Undo.
    Ask, Chmod, Make, Unmake, Remove, Write, Replace: what users do, in any tab: a new mode for N, which
-            ends arr (FixTouched), a new file at O (Make), whose rights come in a second step (Stamp) with a
-            number that isn't that of a row which is still there (FixRecord, newRecord, prepareCreation), that file
+            ends arr (FixTouched), a new file at O (Make), whose rights come in a second step (Stamp). If
+            there still is a row at O, its number and a mark of its own (made) say that the new one isn't that
+            row (FixRecord, newRecord, prepareCreation), that file
             removed, by the kernel or around it, N removed, new bytes in N, another file renamed to N.
             Ask is the look before a new mode, owner or name (replacement(), steady()): while N still is
             the file to be replaced, it is refused (EBUSY, FixOwner), and so is a change that finds
@@ -89,12 +90,12 @@
      src/fs/opfs.ts OpfsFs.toldApart e5c22c7c
      src/fs/opfs.ts OpfsFs.moveBack e7cfb9c8
      src/fs/opfs.ts OpfsFs.moveRecord 092378cc
-     src/fs/opfs.ts OpfsFs.stillOwn b67960c4
+     src/fs/opfs.ts OpfsFs.stillOwn 245a1eff
      src/fs/opfs.ts OpfsFs.moveBeside 626503db
      src/fs/opfs.ts OpfsFs.stampNew c6cd747c
-     src/fs/opfs.ts OpfsFs.prepareCreation ba4935d9
-     src/fs/opfs.ts startedWith 4d72bdb3
-     src/fs/opfs.ts newRecord 94fa5459
+     src/fs/opfs.ts OpfsFs.prepareCreation 3ae7f740
+     src/fs/opfs.ts startedWith 132c1cbf
+     src/fs/opfs.ts newRecord e8c9eb30
      src/fs/opfs.ts OpfsFs.privateCopied b070f737
      src/fs/opfs.ts OpfsFs.commitPrivateFile 6524b9ed
      src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4

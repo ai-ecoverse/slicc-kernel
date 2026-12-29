@@ -29,6 +29,7 @@ export interface MetaEntry {
   epoch?: number;
   vacated?: true;
   taken?: true;
+  made?: number;
   quota?: QuotaRecord;
   nproc?: NprocRecord;
   copyStamp?: Omit<CleanupEntry, 'path'>;

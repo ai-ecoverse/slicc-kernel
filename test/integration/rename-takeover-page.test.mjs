@@ -170,7 +170,8 @@ for (const [what, make, mode] of [
 
     await tell(page, 'hold after', 'holding after');
     await page.evaluate(() => {
-      window.moved = window.kernel.run(['mv', 'old', 'new'], { cwd: '/srv', user: 'alice' });
+      const script = 'exec 3>>old; mv old new; echo more >&3 && exec 3>&-';
+      window.moved = window.kernel.run(['bash', '-c', script], { cwd: '/srv', user: 'alice' });
     });
     await page.until(() => window.steps.has('moved'));
     assert.deepEqual(await as('bob', make, other), ok());
@@ -180,7 +181,7 @@ for (const [what, make, mode] of [
     });
     assert.deepEqual(moved, ok());
     const look = "stat -c '%n %U %a' new old; cat new";
-    const seen = ok(`new alice 600\nold bob ${mode}\nsent\n`);
+    const seen = ok(`new alice 600\nold bob ${mode}\nsent\nmore\n`);
     for (const tab of [page, other]) assert.deepEqual(await as('alice', look, tab), seen);
     await start(page);
     assert.deepEqual(await as('alice', look), seen);

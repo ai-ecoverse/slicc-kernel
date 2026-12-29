@@ -403,7 +403,8 @@ function occupied(stored: MetaEntry | undefined, linked = false): Partial<MetaEn
 
 function newRecord(path: string, entry: MetaEntry | undefined): Partial<MetaEntry> {
   if (!entry || entry.vacated) return occupied(entry);
-  return { ino: freshInode(path), ...(entry.taken && { taken: true }) };
+  const made = freshInode(path);
+  return entry.taken ? { ino: made, taken: true, made } : { made };
 }
 
 const numberAt = (path: string, row: MetaEntry | undefined) => row?.ino ?? inodeOf(path);
@@ -420,6 +421,7 @@ function startedWith(
       : row.ino === started.ino;
   return (
     known &&
+    row.made === started.made &&
     row.vacated === started.vacated &&
     row.link === started.link &&
     JSON.stringify(row.arriving) === JSON.stringify(started.arriving)
@@ -3368,9 +3370,10 @@ export class OpfsFs implements KernelFs {
     const [self, parent] = await read.call(this.meta, [path, parentOf(path)]);
     if (self?.link !== undefined) throw fsError('EEXIST', path);
     if (exclusive && self && !self.vacated) {
-      const mark = vacatedAt(path);
-      await this.meta.remove([path], mark);
-      return mark.ino;
+      const left = { path, ...newRecord(path, self) };
+      await this.meta.remove([path], left.taken ? { ...left, vacated: true } : left);
+      if (left.ino !== undefined) return left.ino;
+      return this.childIdentity(path, parent);
     }
     if (self?.ino !== undefined) return self.vacated ? self.ino : undefined;
     return this.childIdentity(path, parent);
@@ -4968,6 +4971,7 @@ export class OpfsFs implements KernelFs {
     row: MetaEntry | undefined
   ): Promise<boolean> {
     if (!row || row.vacated || row.arriving || row.link !== undefined) return false;
+    if (row.made !== own?.made) return false;
     const known = numberAt(from, row) === numberAt(from, own) || sameRights(row, rightsOf(own));
     return known && !(await this.swapEntry(from));
   }
