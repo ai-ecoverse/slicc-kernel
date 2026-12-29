@@ -2465,6 +2465,7 @@ export class Launcher {
     if (!head) return undefined;
     const words = await this.interpreterWords(head, script, { ...who, argv: [...argv, file] });
     if (!words) return undefined;
+    if (depth > MAX_INTERPRETERS) throw fsError('ELOOP', file);
     const { interp, args } = shebangCommand(words.words);
     const passed = [...args, command ? script : file, ...words.kept, ...argv.slice(1)];
     if (!interp) return undefined;
@@ -2483,11 +2484,8 @@ export class Launcher {
     const { file: walked, parentHops } = entry;
     const found = await this.resolve(walked, interp, cwd, scope, who.reads, parentHops);
     if (!found) {
-      const next =
-        depth < MAX_INTERPRETERS
-          ? await this.scriptCommand(walked, cwd, scope, who.reads, parentHops)
-          : undefined;
-      if (!next) return undefined;
+      const next = await this.scriptCommand(walked, cwd, scope, who.reads, parentHops);
+      if (!next && !walked.includes('/')) return undefined;
       const inner = await this.interpreted(
         walked,
         [interp, ...passed],
