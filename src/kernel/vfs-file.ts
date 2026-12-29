@@ -111,6 +111,7 @@ export interface VfsFileOptions {
   dev?: number;
   heldSize?: number;
   bound?: object;
+  nofollow?: true;
   stale?: true;
 }
 
@@ -178,10 +179,15 @@ export class VfsNode {
   ino: number | undefined;
   dev: number | undefined;
   bound: object | undefined;
+  nofollow = false;
   private heldSize: number | undefined;
 
   private get via(): BoundOptions | undefined {
-    return this.bound === undefined ? undefined : { bound: this.bound };
+    if (this.bound === undefined && !this.nofollow) return undefined;
+    return {
+      ...(this.bound && { bound: this.bound }),
+      ...(this.nofollow && { nofollow: true as const }),
+    };
   }
 
   private io(): AsyncRangedIo | undefined {
@@ -416,7 +422,7 @@ export class VfsNode {
       return await this.size();
     } catch (err) {
       if (errCode(err) !== 'EISDIR' || this.orphaned) throw err;
-      const st = await this.fs.stat?.(this.path);
+      const st = await this.fs.stat?.(this.path, this.via);
       if (!st?.isDirectory) throw err;
       return st.size ?? 0;
     }
@@ -779,6 +785,8 @@ export class VfsNodes implements UnlinkHolder {
     }
     return walk();
   }
+
+  readonly nofollow: boolean = false;
 
   createExclusive(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
     return this.onEntry(path, () => this.claimed(path, () => this.claim(path, owner, into)));
@@ -1302,6 +1310,7 @@ function heldIo(fs: KernelFs, nodes: VfsNodes, changed: (path: string) => void):
   ) => {
     const held = await node(path, options);
     if (!held) return fallback();
+    if (nodes.nofollow) held.nofollow = true;
     const out = await held.byName(async () => {
       const done = await op(held);
       await held.flush();
@@ -1329,7 +1338,10 @@ function heldIo(fs: KernelFs, nodes: VfsNodes, changed: (path: string) => void):
               return undefined;
             });
           if (end !== undefined) return end;
-          const via = options?.bound === undefined ? undefined : { bound: options.bound };
+          const via = options && {
+            ...(options.bound && { bound: options.bound }),
+            ...(options.nofollow && { nofollow: true as const }),
+          };
           const at = (await fs.stat(path, via)).size;
           if (ranged) await ranged.pwrite(path, at, bytes, true, via);
           else {
@@ -1395,6 +1407,9 @@ export function straightKeys(nodes: VfsNodes): VfsNodes {
   return view(nodes, {
     entryKey: straight(nodes.entryKey),
     targetKey: straight(nodes.targetKey),
+    nofollow: true,
+    createExclusive: (path: string, owner?: NewOwner, into?: CheckedParent) =>
+      nodes.createExclusive(path, { uid: 0, gid: 0, ...owner, nofollow: true }, into),
   });
 }
 
@@ -1547,6 +1562,7 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
             opts.bound
           );
 
+  if (opts.nofollow) node.nofollow = true;
   if (!nodes && !opts.orphan && opts.bound !== undefined) node.bound = opts.bound;
   if (typeof opts.orphan === 'object') Object.assign(node.owner, detachedInode(opts.orphan));
   return description(node, opts.orphan ? undefined : nodes, opts, readable, writable);

@@ -239,7 +239,7 @@ import { defaultCeiling, WasmMemories } from './kernel/wasm-memories.ts';
 import { namedWithin, visibleTo, type WatchSource } from './kernel/watch-ops.ts';
 import { type ServedFilesystem, serveFilesystem } from './mount/driver.ts';
 import {
-  FSA_CAPABILITIES,
+  fsaCapabilities,
   granted,
   type Medium,
   type MediumHandle,
@@ -5575,7 +5575,7 @@ export class Launcher {
       },
       { renames: this.media.renames, changed: () => served.invalidate(true) }
     );
-    const served = serveFilesystem(port2, medium.handlers, FSA_CAPABILITIES);
+    const served = serveFilesystem(port2, medium.handlers, fsaCapabilities());
     const id = source.slice('fsa:'.length);
     const slot: Removable = { id, medium, served };
     this.removable.set(target, slot);

@@ -171,17 +171,17 @@ function boundThrough(fs: KernelFs, named: KernelFs): KernelFs {
     ...named,
     bindsFiles: true,
     readFileBuffer: (path, options) =>
-      options?.bound ? fs.readFileBuffer(path, options) : named.readFileBuffer(path),
+      options?.bound ? fs.readFileBuffer(path, options) : named.readFileBuffer(path, options),
     writeFile: (path, content, owner, options) =>
       options?.bound
         ? fs.writeFile(path, content, owner, options)
-        : named.writeFile(path, content, owner),
-    stat: (path, options) => (options?.bound ? fs.stat(path, options) : named.stat(path)),
+        : named.writeFile(path, content, owner, options),
+    stat: (path, options) => (options?.bound ? fs.stat(path, options) : named.stat(path, options)),
     ...(pread && {
       pread: (path, offset, length, version, options) =>
         options?.bound
           ? (fs.pread as NonNullable<KernelFs['pread']>)(path, offset, length, version, options)
-          : pread(path, offset, length, version),
+          : pread(path, offset, length, version, options),
     }),
   };
 }
@@ -301,15 +301,16 @@ export function withCommandDirs(
         if (!BIN_ENTRY.test(await followLinks(fs, path))) throw err;
         return decodeText(await content(path, err), names);
       }),
-    readFileBuffer: (path) => fs.readFileBuffer(path).catch((err) => content(path, err)),
+    readFileBuffer: (path, options) =>
+      fs.readFileBuffer(path, options).catch((err) => content(path, err)),
     commandTarget: async (path) => (await entryTarget(path))?.path,
-    writeFile: async (path, content, owner) =>
-      fs.writeFile(path, content, await madeFor(owner, () => entryTarget(path))),
+    writeFile: async (path, content, owner, options) =>
+      fs.writeFile(path, content, await madeFor(owner, () => entryTarget(path)), options),
     link: (...args) => fs.link(...args),
     links: (path) => mayLink(fs, path),
     ...permissionLookups(fs),
     exists: (path) => exists(fs, path, linked),
-    stat: (path) => stat(path, (p) => fs.stat(p)),
+    stat: (path, options) => stat(path, (p) => fs.stat(p, options)),
     lstat: (path) => stat(path, (p) => fs.lstat(p)),
     async readdir(path) {
       const extra = await children(path);
@@ -359,8 +360,8 @@ export function withCommandDirs(
     ...(ranged
       ? {
           ...ranged,
-          pread: (path, offset, length, version) =>
-            ranged.pread(path, offset, length, version).catch(async (err) => {
+          pread: (path, offset, length, version, options) =>
+            ranged.pread(path, offset, length, version, options).catch(async (err) => {
               const target = missing(err) ? await redirected(path) : undefined;
               if (target === undefined) throw err;
               return ranged.pread(target, offset, length).catch(absent);
