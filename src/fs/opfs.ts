@@ -2,6 +2,7 @@ import { SHARED_TTL_MS } from './changes.ts';
 import { devCreation, generatedDev } from './dev-removal.ts';
 import { FileBindings } from './file-bindings.ts';
 import {
+  type Arriving,
   arrive,
   arrived,
   type Given,
@@ -16,9 +17,12 @@ import {
   retract,
   rightsOf,
   sameRights,
+  sentFolder,
+  sentWhole,
   stillGiven,
   takeBack,
   topAlone,
+  untouched,
   withRights,
 } from './handed-rights.ts';
 import { type HeldFile, HeldFiles } from './held-files.ts';
@@ -226,7 +230,6 @@ class Copies extends Map<
   }
 }
 type RenameRoot = NonNullable<NonNullable<MetaEntry['rename']>['root']>;
-type Arriving = NonNullable<MetaEntry['arriving']>;
 interface Handing {
   target?: Handle | undefined;
   intent?: string | undefined;
@@ -2513,7 +2516,19 @@ export class OpfsFs implements KernelFs {
     return false;
   }
 
+  private readonly foldersSent = new Map<string, string>();
+
+  private async sentFrom(path: string): Promise<boolean> {
+    const to = this.foldersSent.get(path);
+    if (to === undefined) return false;
+    const [row] = await this.meta.get([to]);
+    if (row?.arriving?.folder && row.arriving.from === path) return true;
+    this.foldersSent.delete(path);
+    return false;
+  }
+
   private async awaited(path: string): Promise<boolean> {
+    if (await this.sentFrom(path)) return true;
     if (!this.failedHere(path) && !this.deferred(path)) return false;
     if (await this.swapEntry(path)) return false;
     const records = await this.meta.under(RENAMES);
@@ -4571,8 +4586,13 @@ export class OpfsFs implements KernelFs {
     return cleanupId(handle);
   }
 
-  private async handedTree(from: string, to: string, owner: RenameRoot | undefined) {
-    const rows = await this.meta.under(from);
+  private async handedTree(
+    from: string,
+    to: string,
+    owner: RenameRoot | undefined,
+    stored?: readonly MetaEntry[]
+  ) {
+    const rows = stored ?? (await this.meta.under(from));
     const [over] = await this.meta.get([to]);
     return handedRights(from, to, owner, rows, over);
   }
@@ -4581,13 +4601,21 @@ export class OpfsFs implements KernelFs {
     from: string,
     to: string,
     owner: RenameRoot | undefined,
-    staging?: string
+    staging?: string,
+    native?: { ino: number }
   ): Promise<GivenRights> {
-    const handed = await this.handedTree(from, to, owner);
+    const stored = await this.meta.under(from);
+    for (const { path, arriving } of stored)
+      if (arriving?.folder && (await this.swapEntry(path))) throw fsError('EBUSY', path);
+    const handed = await this.handedTree(from, to, owner, stored);
+    const arriving = native && sentFolder(from, native.ino, stored, owner);
     const left = leftRights(to, handed);
     const staged = staging !== undefined;
     const give = async (rows: readonly Handed[]): Promise<GivenRights> => {
-      const undo = await this.giveRights(rows, staged);
+      const given = rows.map((each) =>
+        arriving && each.path === to ? { ...each, arriving } : each
+      );
+      const undo = await this.giveRights(given, staged);
       const hold = async () => {
         await undo();
         this.holdRights(handed, []);
@@ -4608,14 +4636,30 @@ export class OpfsFs implements KernelFs {
     return { left, undo: () => this.batched(handed.map((each) => takeBack(each, undefined))) };
   }
 
+  private async handFolder(
+    from: string,
+    to: string,
+    root: RenameRoot,
+    ino = root.ino
+  ): Promise<GivenRights> {
+    const given = await this.handRights(from, to, root, undefined, { ino });
+    const refused = async () => {
+      if (await this.moveBack(from, to)) await given.undo().catch(nothing);
+      else this.foldersSent.set(from, to);
+    };
+    return { ...given, refused };
+  }
+
   private async rightsAt(path: string, entry: MetaEntry | undefined) {
     const owner = this.owners ? await this.ownerAt(path, entry) : undefined;
     return { ...owner, mode: this.mode(path, false, entry) & PERM_MASK };
   }
 
   private hand(source: Located, to: string, root: RenameRoot, how: Handing): Promise<GivenRights> {
-    if (source.handle?.kind === 'directory')
+    if (source.handle?.kind === 'directory') {
+      if (!how.intent) return this.handFolder(source.path, to, root, how.ino);
       return this.handRights(source.path, to, root, how.staged ? how.intent : undefined);
+    }
     return this.handFile(source, to, { ...root, ino: how.ino ?? root.ino }, how);
   }
 
@@ -4695,7 +4739,7 @@ export class OpfsFs implements KernelFs {
   }
 
   private async giveRights(
-    handed: readonly Handed[],
+    handed: readonly Given[],
     staged: boolean
   ): Promise<() => Promise<void>> {
     const before = new Map<string, MetaEntry | undefined>();
@@ -6212,7 +6256,9 @@ export class OpfsFs implements KernelFs {
         path: at,
         change: (entry) => {
           moved = !here();
-          return moved ? entry : { ...entry, path: at, mode: want, ...dirCtime(entry, stamp) };
+          if (moved) return entry;
+          const now = left === undefined ? arrived(entry) : entry;
+          return { ...now, path: at, mode: want, ...dirCtime(entry, stamp) };
         },
       });
       await this.batched(changes);
@@ -6326,6 +6372,7 @@ export class OpfsFs implements KernelFs {
       const arriving = entry.arriving as Arriving;
       await this.finishArrival(entry, arriving).catch(() => {
         waiting.add(entry.path).add(arriving.from);
+        if (arriving.folder) this.foldersSent.set(arriving.from, entry.path);
       });
     }
     if (entries.length > 0) {
@@ -6340,6 +6387,8 @@ export class OpfsFs implements KernelFs {
     const { from, ino, over } = arriving;
     const given = { path, rights: rightsOf(entry), arriving };
     const here = await this.swapEntry(path);
+    if (here?.kind === 'directory' && arriving.folder)
+      return this.finishFolder(path, arriving, arriving.folder);
     const file = here?.kind === 'file' ? await this.io(here.getFile()) : undefined;
     const settle = async (rights: Rights, write: () => Promise<void>) => {
       try {
@@ -6366,6 +6415,26 @@ export class OpfsFs implements KernelFs {
     await settle(rights, () => this.meta.move(from, path, carry, vacatedAt(from)));
   }
 
+  private async finishFolder(
+    path: string,
+    arriving: Arriving,
+    { owner }: NonNullable<Arriving['folder']>
+  ): Promise<void> {
+    const { from, ino } = arriving;
+    const root = { ino, ...owner };
+    const rows = await this.meta.under(from);
+    const handed = await this.handedTree(from, path, root, rows);
+    const whole = sentWhole(arriving, rows) && untouched(path, handed, await this.meta.under(path));
+    if (!whole || (await this.swapEntry(from))) return this.meta.update(path, arrived);
+    const carry: MetaMoveRoot = (moved) => ({
+      ...occupied(moved),
+      ...root,
+      path,
+      ...dirCtime(moved, directoryStamp()),
+    });
+    await this.meta.move(from, path, carry, vacatedAt(from));
+  }
+
   async reconcile(): Promise<number> {
     if (this.remote && (await this.remote.peered())) {
       await this.orphans();
@@ -6376,7 +6445,7 @@ export class OpfsFs implements KernelFs {
     let removed = 0;
     let entries = await this.meta.all();
     const arrivals = entries.filter((e) => e.arriving);
-    const waiting = await this.finishArrivals(arrivals);
+    const waiting = [...(await this.finishArrivals(arrivals))];
     if (arrivals.length > 0) entries = await this.meta.all();
     await this.separateInodes(entries);
     const carried = new Set(entries.filter((e) => !e.vacated).map((e) => e.ino));
@@ -6386,7 +6455,7 @@ export class OpfsFs implements KernelFs {
         !e.copyStamp &&
         !(e.vacated && carried.has(inodeOf(e.path))) &&
         !this.deferred(e.path) &&
-        !waiting.has(e.path)
+        !waiting.some((at) => within(e.path, at))
     );
     const real = await this.present(
       checked.flatMap((e) => (e.link === undefined ? [e.path] : [e.path, parentOf(e.path)]))

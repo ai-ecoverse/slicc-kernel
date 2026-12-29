@@ -162,7 +162,9 @@ for (const [what, folder] of FOLDERS)
             const seen = [older, start(), ...(folder.users === false ? [] : [fs])];
             for (const each of seen) await isPrivate(root, each, before, `${when}, afterwards`);
             if (refuses) {
-              if (room === need) assert.equal(await rights(older, await filledTop(root)), SHUT);
+              const top = await filledTop(root);
+              if (!journaled(route, existing)) assert.equal(top, undefined, when);
+              else if (room === need) assert.equal(await rights(older, top), SHUT);
               for (const as of [asOlder, (it) => it]) {
                 const full = as(start(guarded(meta, refuse)));
                 await full.reconcile();
@@ -174,10 +176,9 @@ for (const [what, folder] of FOLDERS)
             const later = start();
             await later.reconcile();
             await isPrivate(root, later, before, `${when}, a later start`);
-            if (!refuses || journaled(route, existing)) {
-              assert.deepEqual(await later.readdir('/srv'), ['new']);
-              assert.deepEqual(await whole(later, '/srv/new'), kept);
-            }
+            const at = !refuses || journaled(route, existing) ? 'new' : 'old';
+            assert.deepEqual(await later.readdir('/srv'), [at]);
+            assert.deepEqual(await whole(later, `/srv/${at}`), kept);
           }
       });
 

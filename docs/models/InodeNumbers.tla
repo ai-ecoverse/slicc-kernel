@@ -12,7 +12,8 @@
    the metadata in one transaction (rowsAfterMove, rowsAfterRemove). A tab may stop between the
    two (Stop). Once no operation is half done the tabs may close and the kernel start again
    (Start: reconcile). If a row names where its file came from, there is no file there and the row
-   there still has the number, the start moves that row first, as MoveM does (Fin, finishArrival).
+   there still has the number, the start moves that row first, as MoveM does (Fin, finishArrival). If
+   it names the old name of a folder, it moves the rows of the whole folder, as DirM does (finishFolder).
      Make(n)        a file at n; the row there is left as it is, so a mark gives its number
      MoveP, MoveM   a file renamed from a to b; MoveP is a stat of a (describe) and the move
      MoveH, MoveG   the same when a's owner and mode aren't those that b has already: before the move
@@ -26,8 +27,9 @@
                     folder d renamed to e or e to d onto an empty one: the rows below move too.
                     Before the folder moves (DirP) a name below with rights of its own hands them to
                     its new name (DirH, handOver): a mark there becomes a row with the mark's number,
-                    and where there was none the new row names none. DirU: the move failed and the row
-                    is as before (takeBack).
+                    and where there was none the new row names none. The folder's own new row says where
+                    it comes from (sent; it is kept in by of the name below). DirU: the move failed and the row
+                    is as before (takeBack). DirB: the store refused DirM, so the folder moves back.
                     Nothing else runs in the two folders meanwhile: a rename that peers can see
                     waits for them and they for it, and is finished from its journal
                     (RenameJournal, RenameListing, FolderRights). A native one has no peers, so a stop there
@@ -77,21 +79,23 @@
      src/fs/meta.ts IndexedDbMeta.removeNow 11834e94
      src/fs/kept-rights.ts KeptRights.removed 5ed767c2
      src/fs/kept-rights.ts KeptRights.sweepRows 5800a296
-     src/fs/handed-rights.ts handOver 43264be1
+     src/fs/handed-rights.ts handOver cd1f0080
      src/fs/handed-rights.ts takeBack d1bca5e0
      src/fs/handed-rights.ts withRights 54126db9
      src/fs/handed-rights.ts arrive af3bc9d5
      src/fs/handed-rights.ts arrived 70c0acf7
      src/fs/handed-rights.ts retract 3ac6520e
-     src/fs/opfs.ts OpfsFs.handRights 9b06b779
+     src/fs/opfs.ts OpfsFs.handRights f0089700
      src/fs/opfs.ts OpfsFs.handFile d99727aa
      src/fs/opfs.ts OpfsFs.moveBack b14c82b6
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
-     src/fs/opfs.ts OpfsFs.finishArrival bb943156
+     src/fs/opfs.ts OpfsFs.finishArrival b28d758c
+     src/fs/opfs.ts OpfsFs.handFolder 9c315771
+     src/fs/opfs.ts OpfsFs.finishFolder c9d74f3e
      src/fs/opfs.ts OpfsFs.moveTo a47e8043
      src/fs/opfs.ts OpfsFs.apart ad4b167c
      src/fs/opfs.ts OpfsFs.separateInodes 18fc1a0a
-     src/fs/opfs.ts OpfsFs.reconcile f754c117
+     src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
      src/fs/opfs.ts OpfsFs.statOf f2a46263
      src/fs/opfs.ts OpfsFs.prepareCreation 2172bbfc
 *)
@@ -222,13 +226,15 @@ MoveM(t) ==
 Below(f) == IF f = "d" THEN {"dp", "dx"} ELSE {"ep"}
 
 BelowNew(g) == IF g = "e" THEN "ep" ELSE "dp"
+Folder == 1000
 
-DirH(t, f, g, rights) ==
+DirH(t, f, g, rights, sent) ==
   /\ Begin(t) /\ ~Busy /\ f # g /\ (f = "d" => "dx" \notin at /\ ~row["dx"].here)
   /\ Below(f) \cap at # {} /\ Below(g) \cap at = {}
   /\ LET b == BelowNew(g)
-     IN /\ row' = IF ~rights THEN row
-                  ELSE [row EXCEPT ![b] = IF @.here THEN [@ EXCEPT !.vac = FALSE] ELSE Row(0, FALSE)]
+         given == IF ~rights THEN row[b]
+                  ELSE IF row[b].here THEN [row[b] EXCEPT !.vac = FALSE] ELSE Row(0, FALSE)
+     IN /\ row' = [row EXCEPT ![b] = IF sent THEN [given EXCEPT !.by = BelowNew(f), !.n = Folder] ELSE given]
         /\ tab' = [tab EXCEPT ![t] = [op |-> "hand", a |-> f, b |-> g, was |-> 0, old |-> row[b],
                                      free |-> TRUE]]
   /\ ops' = ops + 1
@@ -246,19 +252,27 @@ DirU(t) ==
   /\ tab' = [tab EXCEPT ![t] = Idle]
   /\ UNCHANGED <<at, ops, on, carried, kept, reached, mem, refused>>
 
+DirB(t) ==
+  /\ Refuse /\ ~refused /\ tab[t].op = "dir"
+  /\ at' = (at \ {BelowNew(tab[t].b)}) \cup {BelowNew(tab[t].a)}
+  /\ row' = [row EXCEPT ![BelowNew(tab[t].b)] = tab[t].old]
+  /\ tab' = [tab EXCEPT ![t] = Idle]
+  /\ refused' = TRUE
+  /\ UNCHANGED <<ops, on, carried, kept, reached, mem>>
+
+DirRows(r, a, k) ==
+  LET b == IF a = "dp" THEN "ep" ELSE "dp"
+      other == IF b = "dp" /\ r["dx"].here
+               THEN IF r["dx"].taken /\ FixTaken THEN Row(Fresh(k + 2), TRUE) ELSE None
+               ELSE r["dx"]
+  IN [r EXCEPT ![b] = Landed(r[a], b, r[b], Fresh(k)),
+               ![a] = IF FixTaken /\ r[a].here /\ Gone(r[a], a) THEN Mark(Fresh(k + 1), TRUE) ELSE None,
+               !["dx"] = other]
+
 DirM(t) ==
   /\ tab[t].op = "dir"
   /\ mem[t] = Clean
-  /\ LET a == IF tab[t].a = "d" THEN "dp" ELSE "ep"
-         b == IF tab[t].a = "d" THEN "ep" ELSE "dp"
-         other == IF b = "dp" /\ row["dx"].here
-                  THEN IF row["dx"].taken /\ FixTaken THEN Row(Fresh(2), TRUE) ELSE None
-                  ELSE row["dx"]
-     IN row' = [row EXCEPT
-                  ![b] = Landed(row[a], b, row[b], Fresh(0)),
-                  ![a] = IF FixTaken /\ row[a].here /\ Gone(row[a], a)
-                         THEN Mark(Fresh(1), TRUE) ELSE None,
-                  !["dx"] = other]
+  /\ row' = DirRows(row, BelowNew(tab[t].a), 0)
   /\ tab' = [tab EXCEPT ![t] = Idle]
   /\ UNCHANGED <<at, ops, on, carried, kept, reached, mem, refused>>
 
@@ -320,6 +334,9 @@ Fin(r, b) ==
       to == Landed(Row(r[b].n, FALSE), b, r[b], 0)
       left == Mark(Fresh(8 + H[b]), FixTaken /\ (r[a].taken \/ to.ino = H[a]))
   IN IF a = "none" THEN r
+     ELSE IF r[b].n = Folder
+     THEN IF b \in at /\ a \notin at THEN DirRows(r, a, 12)
+          ELSE [r EXCEPT ![b] = IF own.here THEN own ELSE None]
      ELSE IF b \notin at
      THEN [r EXCEPT ![b] = IF own.ino = 0 /\ ~own.taken THEN None ELSE own]
      ELSE IF a \notin at /\ r[a].here /\ ~r[a].vac /\ r[a].ino = r[b].n
@@ -357,7 +374,10 @@ Next ==
   \/ \E t \in Tabs :
        \/ MoveG(t) \/ MoveX(t) \/ MoveB(t) \/ MoveM(t) \/ DirM(t) \/ RemM(t) \/ RemF(t) \/ Stop(t)
        \/ DirP(t) \/ DirU(t)
-       \/ \E rights \in BOOLEAN : DirH(t, "d", "e", rights) \/ DirH(t, "e", "d", rights)
+       \/ \E rights, sent \in BOOLEAN :
+            /\ rights => sent
+            /\ DirH(t, "d", "e", rights, sent) \/ DirH(t, "e", "d", rights, sent)
+       \/ DirB(t)
        \/ RemP(t, {"dp", "dx"})
        \/ \E n \in Names : Make(t, n) \/ RemP(t, {n}) \/ Look(t, n) \/ Sweep(t, n)
        \/ \E a, b \in Names : MoveP(t, a, b) \/ MoveH(t, a, b)

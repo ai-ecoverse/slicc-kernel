@@ -76,9 +76,9 @@
      src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4
      src/fs/opfs.ts OpfsFs.cleanSource 2579776e
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
-     src/fs/opfs.ts OpfsFs.finishArrivals 9aec77da
-     src/fs/opfs.ts OpfsFs.finishArrival bb943156
-     src/fs/opfs.ts OpfsFs.reconcile f754c117
+     src/fs/opfs.ts OpfsFs.finishArrivals 1537b66e
+     src/fs/opfs.ts OpfsFs.finishArrival b28d758c
+     src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
      src/fs/opfs.ts OpfsFs.chmod 06154ad0
      src/fs/opfs.ts OpfsFs.chmodIdentified b8515be6
      src/fs/opfs.ts OpfsFs.chown f45351ba
