@@ -29,18 +29,22 @@ print('handled after unblocking', len(ran))
 const JOINING = `
 import sys, threading, time
 first = threading.main_thread().ident
+stop = threading.Event()
 def work():
     while sys._current_frames()[first].f_code.co_name != 'join':
         time.sleep(0.01)
     print('joining', flush=True)
-    time.sleep(30)
-thread = threading.Thread(target=work, daemon=True)
+    stop.wait(30)
+thread = threading.Thread(target=work)
 thread.start()
 try:
     thread.join()
     print('the join returned')
 except KeyboardInterrupt:
     print('KeyboardInterrupt while the thread runs:', thread.is_alive())
+stop.set()
+thread.join()
+print('the thread ended:', not thread.is_alive())
 `;
 
 async function joined(kernel, env) {
@@ -99,7 +103,8 @@ for (const [host, options] of [
           await joined(kernel, env),
           {
             status: 0,
-            screen: 'joining\r\n^CKeyboardInterrupt while the thread runs: True\r\n',
+            screen:
+              'joining\r\n^CKeyboardInterrupt while the thread runs: True\r\nthe thread ended: True\r\n',
           },
           build
         );
