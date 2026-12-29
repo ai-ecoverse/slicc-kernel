@@ -4,6 +4,7 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import wabtInit from 'wabt';
 import { createNodeKernel, memoryRoot } from '../../dist/node.js';
 import { setTestRootChannel } from '../../dist/testing.js';
 import { MemoryMeta } from '../../src/fs/meta.ts';
@@ -249,6 +250,29 @@ test(
   }
 );
 
+const GOING = {
+  removes: (k) => (path) => k.other.run(['rm', '-f', path], { cwd: '/' }),
+  'renames it away': (k) => (path) =>
+    k.other.run(['bash', '-c', `[ ! -e ${path} ] || mv ${path} ${path}.gone`], { cwd: '/' }),
+};
+
+const ends = async (k, argv, act) => {
+  const all = await k.everywhere(argv, act, { user: 'cone' });
+  return all.filter((got) => got.found !== 'absent').length;
+};
+
+for (const how of ['async', 'sync'])
+  test(
+    `with users enforced, an open that creates a file ends when another tab removes or renames that file before it has, at whichever lookup that falls, ${how === 'sync' ? 'through ctx.sync' : 'through ctx.open'} (#3075)`,
+    TIMEOUT,
+    async (t) => {
+      const k = await tabs(t, { options: { users: 'enforce' } });
+      await k.kernel.users.add({ name: 'cone' });
+      for (const [what, act] of Object.entries(GOING))
+        assert.ok((await ends(k, opener(how), act(k))) > 0, what);
+    }
+  );
+
 test(
   'with users enforced, an open that may create a file is checked against the file another tab made during it, and leaves that file as it is (#2815)',
   TIMEOUT,
@@ -305,11 +329,45 @@ const PROGRAMS = {
   'a WASIX posix_spawn file action': SPAWN,
 };
 
-for (const [where, options] of [
+const WASI_OPENER = `(module
+  (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (func (export "_start")
+    (local $end i32)
+    (drop (call $args (i32.const 0) (i32.const 64)))
+    (local.set $end (i32.load (i32.const 4)))
+    (loop $next
+      (local.set $end (i32.add (local.get $end) (i32.const 1)))
+      (br_if $next (i32.load8_u (local.get $end))))
+    (call $exit (call $open (i32.const 3) (i32.const 0) (i32.load (i32.const 4)) (i32.sub (local.get $end) (i32.load (i32.const 4))) (i32.const 1) (i64.const 0x1fffffff) (i64.const 0x1fffffff) (i32.const 0) (i32.const 32)))))`;
+
+async function installWasiOpener(kernel) {
+  const mod = (await wabtInit()).parseWat('wasi-opener.wat', WASI_OPENER);
+  await kernel.writeFile(
+    '/node_modules/wasi-opener/package.json',
+    JSON.stringify({ slicc: { abi: 'wasi', commands: { 'wasi-opener': { wasm: 'main.wasm' } } } })
+  );
+  await kernel.writeFile(
+    '/node_modules/wasi-opener/main.wasm',
+    new Uint8Array(mod.toBinary({}).buffer)
+  );
+  mod.destroy();
+}
+
+const OPENERS = {
+  ...PROGRAMS,
+  'a WASI program': (path) => ['wasi-opener', path.slice('/tmp/'.length)],
+};
+
+const HOSTS = [
   ['with the Emscripten glue', {}],
   ['with Emscripten run by the kernel', { emscripten: 'kernel' }],
   ['on the async (JSPI) host', { emscripten: 'kernel', blocking: 'async' }],
-])
+];
+
+for (const [where, options] of HOSTS)
   test(`an Emscripten or WASIX program's open that may create a file keeps the bytes, owner and mode of one another tab makes during it, ${where} (#2815)`, {
     ...TIMEOUT,
     skip: options.blocking && !JSPI ? 'this Node has no WebAssembly.Suspending (JSPI)' : false,
@@ -326,4 +384,20 @@ for (const [where, options] of [
       );
     }
     assert.deepEqual(got, Object.fromEntries(Object.keys(PROGRAMS).map((who) => [who, []])));
+  });
+
+for (const [where, options] of HOSTS)
+  test(`with users enforced, an Emscripten, WASI or WASIX program's open that creates a file ends when another tab removes that file before it has, ${where} (#3075)`, {
+    ...TIMEOUT,
+    skip: options.blocking && !JSPI ? 'this Node has no WebAssembly.Suspending (JSPI)' : false,
+  }, async (t) => {
+    const k = await tabs(t, {
+      options: { users: 'enforce', ...options },
+      packages: ['wasix-python'],
+    });
+    await installWasiOpener(k.kernel);
+    await k.kernel.users.add({ name: 'cone' });
+    let made = 0;
+    for (const argv of Object.values(OPENERS)) made += await ends(k, argv, GOING.removes(k));
+    assert.ok(made > 5, `${made} lookups after the file was made`);
   });
