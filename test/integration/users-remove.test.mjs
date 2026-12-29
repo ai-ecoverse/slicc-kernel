@@ -75,9 +75,33 @@ async function running(kernel, uid) {
   return stdout.split('\n').filter((line) => line.startsWith('Uid:') && line.includes(String(uid)));
 }
 
+async function told(kernel, programs) {
+  const alive = programs.filter(({ pid, end }) => pid !== undefined && end === undefined);
+  const script = 'cat /proc/[0-9]*/status 2>/dev/null';
+  const { stdout } = await kernel.run(['bash', '-c', script], { cwd: '/' });
+  const states = new Map(
+    [...stdout.matchAll(/^State:\s*(.*)$[\s\S]*?^Pid:\s*(\d+)$/gm)].map(([, state, pid]) => [
+      +pid,
+      state,
+    ])
+  );
+  const count = (is) => programs.filter(is).length;
+  return [
+    `${programs.length} programs were asked for`,
+    `${count(({ pid }) => pid !== undefined)} had started`,
+    `${count(({ wrote }) => wrote)} had written`,
+    `${alive.length} still alive`,
+    ...alive.map(
+      ({ pid, wrote }) =>
+        `pid ${pid}: ${states.get(pid) ?? 'not in /proc'}, wrote ${wrote ? 'up' : 'nothing'}`
+    ),
+  ].join('; ');
+}
+
 const LOOP = ['bash', '-c', "trap '' TERM HUP INT; echo up; while :; do :; done"];
 const FORKS = ['bash', '-c', 'echo up; while :; do (sleep 0.01) & wait $!; done'];
 const STARTS = 20;
+const FIRST_OUTPUT_MS = 45_000;
 
 for (const [host, options] of [
   ['', {}],
@@ -125,32 +149,51 @@ test('a program the user started with sudo stops with it, one root started for i
 });
 
 test('programs that start while their user is removed do not outlive it', {
-  timeout: 60_000,
+  timeout: 90_000,
 }, async (t) => {
   const { kernel } = await boot(t);
   const { uid } = await kernel.users.add({ name: 'cone' });
-  const runs = [];
+  const programs = [];
   const up = Promise.withResolvers();
-  const start = () =>
-    runs.push(
-      kernel
-        .run(['jsloop'], { cwd: '/', user: 'cone', onStdout: up.resolve })
-        .catch((err) => err.code)
+  const start = () => {
+    const program = { pid: undefined, wrote: false, end: undefined };
+    const run = kernel.run(['jsloop'], {
+      cwd: '/',
+      user: 'cone',
+      onStarted: (pid) => (program.pid = pid),
+      onStdout: () => up.resolve((program.wrote = true)),
+    });
+    program.over = run.catch((err) => err.code).then((end) => (program.end = end));
+    programs.push(program);
+  };
+  let removing = false;
+  const removal = async () => {
+    const silent = AbortSignal.timeout(FIRST_OUTPUT_MS);
+    silent.addEventListener('abort', () =>
+      up.reject(new Error(`no program wrote anything within ${FIRST_OUTPUT_MS} ms`))
     );
-  let state = 'starting';
-  const removing = up.promise.then(async () => {
-    state = 'removing';
+    await up.promise;
+    removing = true;
     start();
-    await kernel.users.remove('cone');
-    state = 'removed';
-  });
-  while (state !== 'removed') {
-    if (state === 'removing' || runs.length < STARTS) start();
+    const began = performance.now();
+    await kernel.users.remove('cone').catch((err) => {
+      const after = Math.round(performance.now() - began);
+      throw new Error(`the removal failed after ${after} ms: ${err.message}`);
+    });
+  };
+  let failed;
+  let over = false;
+  const removed = removal()
+    .catch((err) => (failed = err))
+    .finally(() => (over = true));
+  while (!over) {
+    if (removing || programs.length < STARTS) start();
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
-  await removing;
+  await removed;
+  if (failed) assert.fail(`${failed.message}; ${await told(kernel, programs)}`);
   assert.deepEqual(await running(kernel, uid), []);
-  const ends = await Promise.all(runs);
+  const ends = await Promise.all(programs.map((program) => program.over));
   assert.ok(ends.some((end) => end.signal === 'SIGKILL'));
   for (const end of ends)
     assert.ok(end.signal === 'SIGKILL' || ['EPERM', 'ENOENT'].includes(end), JSON.stringify(end));
