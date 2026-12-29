@@ -2668,8 +2668,10 @@ export class Launcher {
     const byPath = (file: string) => file.includes('/') && !COMMAND.test(file);
     const path = byPath(req.file) ? this.fs.resolvePath(req.cwd, req.file) : examined;
     const paths: string[] = [];
+    const walked = new Set<string>();
     const may = async (at: string, want: number) => {
       const { path: real, links = [] } = await need(g, 'exec', at, want);
+      walked.add(at);
       paths.push(real, ...links);
     };
     if (path !== undefined) await may(path, planned?.script ? R_OK | X_OK : X_OK);
@@ -2682,7 +2684,7 @@ export class Launcher {
     for (const bin of planned?.bins ?? []) await may(bin, R_OK | X_OK);
     if (planned?.target.copy) await may(planned.target.copy, R_OK | X_OK);
     const file = planned?.target.file;
-    if (dac.enforcing && !reads && file !== undefined && !paths.includes(file))
+    if (dac.enforcing && !reads && file !== undefined && !walked.has(file) && !paths.includes(file))
       return { gen: Number.NEGATIVE_INFINITY, paths: [file] };
     return dac.enforcing && !reads ? { gen, paths } : undefined;
   }
