@@ -55,8 +55,19 @@ async function mounted(t, { rename } = {}) {
       };
     },
   };
+  const hold = (step, ms) => {
+    file.createWritable = async function (...args) {
+      if (step === 'createWritable' && args[0]?.keepExistingData) await sleep(ms);
+      const writable = await createWritable.apply(this, args);
+      if (step !== 'close') return writable;
+      return {
+        ...writable,
+        close: () => (ms ? sleep(ms).then(() => writable.close()) : new Promise(() => {})),
+      };
+    };
+  };
   const state = () => table.list().find(({ target }) => target === '/kb').state;
-  return { disk, fs, slow, state };
+  return { disk, fs, slow, state, hold, commit: () => table.commitUnder('/kb') };
 }
 
 const names = (disk) => Object.keys(disk.tree()).sort();
@@ -124,3 +135,62 @@ test('a driver that says nothing while it renames has the limit it had (#3042)',
   assert.ok(performance.now() - began < 2 * LIMIT);
   assert.equal(state(), 'failed');
 });
+
+const FILM = new Uint8Array(4 * PART).fill(7);
+
+for (const step of ['createWritable', 'close'])
+  test(`saving a change to a big file can take longer than a driver has to answer, when ${step}() does (#3042)`, {
+    timeout: 60_000,
+  }, async (t) => {
+    const { disk, fs, state, hold, commit } = await mounted(t);
+    await fs.writeFile('/kb/film', FILM);
+    hold(step, 1.4 * LIMIT);
+    const append = async () => {
+      await fs.pwrite('/kb/film', FILM.length, new Uint8Array([1, 2, 3]));
+      await commit();
+    };
+    for (const [change, size] of [
+      [append, FILM.length + 3],
+      [() => fs.pwrite('/kb/film', 0, new Uint8Array([9])).then(commit), FILM.length + 3],
+      [() => fs.truncate('/kb/film', 5), 5],
+      [() => fs.truncate('/kb/film', FILM.length), FILM.length],
+    ]) {
+      const began = performance.now();
+      const changing = outcome(change());
+      await sleep(LIMIT / 2);
+      assert.equal(await outcome(fs.readFile('/kb/other.txt')), 'ok');
+      assert.equal(await changing, 'ok');
+      assert.ok(performance.now() - began > LIMIT);
+      assert.equal(disk.tree().film.length, size);
+    }
+    assert.equal(state(), 'ok');
+  });
+
+test('a big file in a renamed folder can take longer to close than a driver has to answer (#3042)', {
+  timeout: 60_000,
+}, async (t) => {
+  const { disk, fs, state, hold } = await mounted(t);
+  await fs.writeFile('/kb/big/film', FILM);
+  hold('close', 1.4 * LIMIT);
+  assert.equal(await outcome(fs.rename('/kb/big', '/kb/moved')), 'ok');
+  assert.equal(state(), 'ok');
+  assert.equal(disk.tree().moved.film.length, FILM.length);
+});
+
+for (const [label, size, allowed] of [
+  ['small', 10, 0],
+  ['big', 2 * PART, 2000],
+])
+  test(`closing a ${label} file that never ends still fails the mount (#3042)`, {
+    timeout: 60_000,
+  }, async (t) => {
+    const { fs, state, hold, commit } = await mounted(t);
+    await fs.writeFile('/kb/film', new Uint8Array(size));
+    hold('close');
+    const began = performance.now();
+    await fs.pwrite('/kb/film', 0, new Uint8Array([1]));
+    assert.equal(await outcome(commit()), 'EIO');
+    const took = performance.now() - began;
+    assert.ok(took >= LIMIT - 50 && took < allowed + LIMIT + 1000, `${took} ms`);
+    assert.equal(state(), 'failed');
+  });

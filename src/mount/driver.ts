@@ -41,8 +41,8 @@ export interface FilesystemHandlers {
   readdir(path: string): Promise<DriverEntry[]>;
   open(path: string, flags: OpenFlags): Promise<number>;
   read(fh: number, offset: number, size: number): Promise<Uint8Array>;
-  write(fh: number, offset: number, bytes: Uint8Array): Promise<void>;
-  release(fh: number): Promise<void>;
+  write(fh: number, offset: number, bytes: Uint8Array, alive?: () => void): Promise<void>;
+  release(fh: number, alive?: () => void): Promise<void>;
   createChecked?(
     path: string,
     parentId: number | string,
@@ -57,7 +57,7 @@ export interface FilesystemHandlers {
   symlink?(target: string, path: string, owner?: DriverOwner): Promise<void>;
   mkfifo?(path: string, owner?: DriverOwner): Promise<void>;
   readlink?(path: string): Promise<string>;
-  setattr?(path: string, attr: DriverSetAttr): Promise<void>;
+  setattr?(path: string, attr: DriverSetAttr, alive?: () => void): Promise<void>;
   statfs?(): Promise<DriverStatfs>;
 }
 
@@ -181,9 +181,9 @@ async function dispatch(
     case 'read':
       return h.read(req.fh, req.offset, req.size);
     case 'write':
-      return h.write(req.fh, req.offset, req.bytes);
+      return h.write(req.fh, req.offset, req.bytes, alive);
     case 'release':
-      return h.release(req.fh);
+      return h.release(req.fh, alive);
     case 'create-checked':
       return checkedCreate(h, req, caps);
     case 'mkdir':
@@ -215,7 +215,7 @@ async function dispatch(
     case 'setattr':
       if (req.directoryId !== undefined && !(caps.checkedChmod && h.setattr))
         throw fsError('ENOTSUP', req.path);
-      return h.setattr?.(req.path, setAttrOf(req));
+      return h.setattr?.(req.path, setAttrOf(req), alive);
     case 'statfs':
       return h.statfs?.() ?? null;
     default:

@@ -308,7 +308,7 @@ project        /mnt/project  hostfs  ro           0 0
 
 Renaming a mount point, or a directory that contains one, fails with `EBUSY`: unmount, rename, then mount again.
 
-A driver has 30 seconds to answer a call. After that the kernel gives up on it, and the whole mount fails until it is mounted again. Renaming a folder in a picked folder can take longer, because the browser has to copy it, and doesn't count against that as long as the copy moves on. A package driver whose `rename` can take that long gets a function as its third argument and calls it whenever it has made progress.
+A driver has 30 seconds to answer a call. After that the kernel gives up on it, and the whole mount fails until it is mounted again. Two things in a picked folder can take longer and don't fail the mount: renaming a folder, as long as the copy the browser needs for it moves on, and saving a change to a big file, which gets another second for every 4 MB. The `rename`, `write`, `release` and `setattr` of a package driver get a function as their last argument, and can call it while they are still at work.
 
 A driver whose code changes its own mount through the kernel while it answers a call waits for that call. After 15 seconds the change fails with `EBUSY`, so the call can end and the mount stays up.
 

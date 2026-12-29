@@ -126,6 +126,7 @@ type DirectoryIds = FileSystemDirectoryHandle & {
 const S_ISGID = 0o2000;
 const READ_ATTEMPTS = 3;
 const COPY_PART = 4 * 1024 * 1024;
+const PART_MS = 1000;
 
 async function swapped<T>(op: () => Promise<T>): Promise<T> {
   for (let attempt = 1; ; attempt++) {
@@ -3045,29 +3046,38 @@ export class OpfsFs implements KernelFs {
     if (this.quota?.limits((await this.fileOwner(target)).uid)) throw fsError('ENOTSUP', path);
     this.privateSession?.bind(target);
     const resume = this.holding ? await this.heldFiles.pause(target) : undefined;
+    const stored = async () => (await handle.getFile()).size;
+    let end = 0;
     const writable = await this.retrying(
       path,
-      () => this.io(handle.createWritable({ keepExistingData: !truncate })),
+      () =>
+        this.patiently(stored, () =>
+          this.io(handle.createWritable({ keepExistingData: !truncate }))
+        ),
       true
     ).catch((err: unknown) => {
       resume?.();
       throw err;
     });
     return {
-      write: (at, bytes) =>
-        writable
+      write: (at, bytes) => {
+        end = Math.max(end, at + bytes.length);
+        return writable
           .write({ type: 'write', position: at, data: bytes as Uint8Array<ArrayBuffer> })
           .catch((err: unknown) => {
             throw translate(err, path, 'write', false);
-          }),
+          });
+      },
       truncate: (size) =>
         writable.truncate(size).catch((err: unknown) => {
           throw translate(err, path, 'write', false);
         }),
       close: async () => {
         this.wrote(handle);
-        await writable
-          .close()
+        await this.patiently(
+          async () => Math.max(end, await stored()),
+          () => writable.close()
+        )
           .catch((err: unknown) => {
             this.wrote(handle);
             throw translate(err, path, 'commit', false);
@@ -5991,7 +6001,7 @@ export class OpfsFs implements KernelFs {
 
   private readonly watching = new Set<() => void>();
 
-  async whileCopying<T>(step: () => void, op: () => Promise<T>): Promise<T> {
+  async reporting<T>(step: () => void, op: () => Promise<T>): Promise<T> {
     this.watching.add(step);
     try {
       return await op();
@@ -6002,6 +6012,22 @@ export class OpfsFs implements KernelFs {
 
   private step(): void {
     for (const watch of this.watching) watch();
+  }
+
+  async patiently<T>(size: () => number | Promise<number>, op: () => Promise<T>): Promise<T> {
+    if (this.watching.size === 0) return op();
+    const began = performance.now();
+    let allowed: number | undefined;
+    const timer = setInterval(async () => {
+      allowed ??= (await Promise.resolve(size()).catch(() => 0)) * (PART_MS / COPY_PART);
+      if (performance.now() - began < allowed) this.step();
+      else clearInterval(timer);
+    }, PART_MS);
+    try {
+      return await op();
+    } finally {
+      clearInterval(timer);
+    }
   }
 
   private async moved(
@@ -6086,7 +6112,10 @@ export class OpfsFs implements KernelFs {
         await writable.write(file.size > COPY_PART ? file.slice(at, at + COPY_PART) : file);
         this.step();
       }
-      await writable.close();
+      await this.patiently(
+        () => file.size,
+        () => writable.close()
+      );
     } catch (err) {
       await writable.abort().catch(nothing);
       throw err;
