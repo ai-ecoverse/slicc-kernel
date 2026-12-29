@@ -567,7 +567,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 
 export interface Watching {
   ready: Promise<void>;
-  kick(): void;
+  lost(client: HostfsTransport): void;
 }
 
 export function keepWatching(loop: WatchLoop, signal: AbortSignal): Watching {
@@ -580,10 +580,9 @@ export function keepWatching(loop: WatchLoop, signal: AbortSignal): Watching {
   signal.addEventListener('abort', uncap, { once: true });
   let wait = first;
   let up = false;
-  let current: AbortController | undefined;
+  let current: { client: HostfsTransport; stop: () => void } | undefined;
   async function session(): Promise<boolean> {
     const session = new AbortController();
-    current = session;
     const stop = () => session.abort();
     signal.addEventListener('abort', stop);
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -594,6 +593,7 @@ export function keepWatching(loop: WatchLoop, signal: AbortSignal): Watching {
     let opened = false;
     try {
       const client = await loop.connect();
+      current = { client, stop };
       quiet();
       await client.watch(
         session.signal,
@@ -635,7 +635,12 @@ export function keepWatching(loop: WatchLoop, signal: AbortSignal): Watching {
       wait = Math.min(wait * 2, most);
     }
   })();
-  return { ready: ready.promise, kick: () => current?.abort() };
+  return {
+    ready: ready.promise,
+    lost(client) {
+      if (current?.client === client) current.stop();
+    },
+  };
 }
 
 export function invalidation(event: HostfsEvent): string[] | true {
@@ -1051,7 +1056,7 @@ export async function openHostfs(
   const { port1, port2 } = ports();
   const slot = mediumSlot<HostfsTransport>(
     async (err) => unreachable(err),
-    () => watching.kick()
+    (client) => watching.lost(client)
   );
   const stop = new AbortController();
   let active: HostfsTransport | undefined;
