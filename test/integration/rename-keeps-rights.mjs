@@ -141,7 +141,7 @@ async function has(dir, [name, ...rest]) {
     if (rest.length > 0) return await has(await dir.getDirectoryHandle(name), rest);
     return Boolean(await dir.getFileHandle(name));
   } catch (err) {
-    assert.equal(err.name, 'NotFoundError', err.stack);
+    assert.match(err.name, /^(NotFound|TypeMismatch)Error$/, err.stack);
     return false;
   }
 }

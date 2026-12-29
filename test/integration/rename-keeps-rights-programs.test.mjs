@@ -80,6 +80,7 @@ class FullMeta extends MemoryMeta {
   full = false;
   slow = 0;
   late = false;
+  cut;
 
   async update(path, change) {
     if (this.late && path.startsWith('/.slicc-renames/') && (await this.get([path]))[0])
@@ -88,6 +89,7 @@ class FullMeta extends MemoryMeta {
   }
 
   async move(...args) {
+    if (this.cut?.(args[0])) await new Promise(() => {});
     if (this.full && this.slow) await setTimeout(this.slow);
     if (this.full) throw new DOMException('no room for metadata', 'QuotaExceededError');
     return super.move(...args);
@@ -346,6 +348,83 @@ for (const [host, options] of HOSTS)
       const said = /^mv: cannot stat 'mv-new\/mv-old': Permission denied\n$/;
       for (const [name, end] of ends) await fails(name, end, said);
     });
+
+const SHARED_FOLDER = `mkdir -m 755 $n-old && mkdir -m 777 $n-old/open &&
+  for i in {1..12}; do echo mine > $n-old/f$i; done && chmod 600 $n-old/f* && ln -s f1 $n-old/link || exit 1`;
+
+for (const [host, options] of HOSTS)
+  test(`a folder with another user's private file that ${host} move in one step stays at its old name without room for its metadata, and a later start finishes a move that was cut off`, {
+    timeout: 300_000,
+    skip: options.blocking === 'async' && !JSPI,
+  }, async (t) => {
+    const { meta, start, as, programs, names, ok } = await prepared(t, options);
+    const each = names.join(' ');
+    const loop = (body) => `for n in ${each}; do ${body}; done`;
+    assert.deepEqual(await as('alice', loop(SHARED_FOLDER)), ok);
+    const theirs = 'echo secret > $n-old/open/bobs && chmod 600 $n-old/open/bobs';
+    assert.deepEqual(await as('bob', loop(theirs)), ok);
+    const tight = async () => {
+      meta.limit = (await meta.all()).length + 6;
+    };
+    const look = (at) =>
+      loop(`stat -c '%n %U %a' $n-${at} $n-${at}/open/bobs; cat $n-${at}/link $n-${at}/open/bobs`);
+    const whole = async (at, kernel) => {
+      const kept = names.map((n) => `${n}-${at} alice 755\n${n}-${at}/open/bobs bob 600\n`);
+      const alice = await as('alice', look(at), '/srv', kernel);
+      assert.equal(alice.stdout, kept.map((lines) => `${lines}mine\n`).join(''));
+      assert.equal(alice.stderr.match(/Permission denied/g)?.length, names.length, alice.stderr);
+      const bob = await as('bob', look(at), '/srv', kernel);
+      assert.equal(bob.stdout, kept.map((lines) => `${lines}secret\n`).join(''));
+      const list = await as('alice', 'ls', '/srv', kernel);
+      assert.deepEqual(list, {
+        ...ok,
+        stdout: names
+          .map((n) => `${n}-${at}\n`)
+          .sort()
+          .join(''),
+      });
+    };
+
+    meta.full = true;
+    for (const name of names) {
+      await tight();
+      await fails(name, await programs[name]('/srv'));
+    }
+    await whole('old');
+
+    meta.full = false;
+    const reached = new Map(names.map((name) => [`/srv/${name}-old`, Promise.withResolvers()]));
+    meta.cut = (from) => {
+      reached.get(from)?.resolve();
+      return reached.has(from);
+    };
+    for (const name of names) {
+      await tight();
+      void programs[name]('/srv').catch(() => {});
+      await reached.get(`/srv/${name}-old`).promise;
+    }
+    meta.limit = (await meta.all()).length;
+    const shut = async (kernel) => {
+      const mine = names.map((n) => `${n}-new root 700\n`).join('');
+      for (const user of ['alice', 'bob']) {
+        const tried = await as(
+          user,
+          loop("stat -c '%n %U %a' $n-new; cat $n-new/f1 $n-new/open/bobs"),
+          '/srv',
+          kernel
+        );
+        assert.equal(tried.stdout, mine, user);
+        assert.equal(tried.stderr.match(/Permission denied/g)?.length, 2 * names.length, user);
+      }
+    };
+
+    meta.cut = undefined;
+    meta.full = true;
+    await shut(await start());
+    meta.full = false;
+    meta.limit = Number.POSITIVE_INFINITY;
+    await whole('new', await start());
+  });
 
 const WASI_EBUSY = 10;
 
