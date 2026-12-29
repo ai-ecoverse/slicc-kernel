@@ -20,7 +20,8 @@
    after creating its child, recording a mode and staging its bytes. CopyAbort,
    CopyUnlink and CopyRemoveMeta run inside admission; CopyReturn occurs after
    unwinding the copy. The normal rollback case erases the staged data, created
-   file and mode. CopyRemoveError separately permits rm itself to fail: the
+   file and mode. A copy that finds another file at the name than the one it made leaves it there
+   (outdated, CheckedFile). CopyRemoveError separately permits rm itself to fail: the
    copy reports ENOSPC, but physical rollback is not then guaranteed. No
    result here authorizes deleting a name newly occupied by another actor.
    No authority is inferred for the destination after a failed replay; later
@@ -40,8 +41,8 @@
    src/fs/opfs.ts OpfsFs.creationBlocked 67d602c9
    src/fs/opfs.ts OpfsFs.peerOp 9589d3ac
    src/fs/opfs.ts OpfsFs.alonePlain ab21f74b
-   src/fs/opfs.ts OpfsFs.copyFile bef64d05
-   src/fs/opfs.ts OpfsFs.copyInto bae1e062
+   src/fs/opfs.ts OpfsFs.copyFile 293a15be
+   src/fs/opfs.ts OpfsFs.copyInto de43903d
    src/fs/opfs.ts OpfsFs.rm 536fd2c0
    src/fs/opfs.ts OpfsFs.orphans 5b642d37
    src/fs/opfs.ts OpfsFs.finishRename ff3f0aa4

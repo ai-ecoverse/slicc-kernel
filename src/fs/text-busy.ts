@@ -157,9 +157,9 @@ export class TextBusy {
                 (held: HeldEntry) =>
                   run({
                     ...held,
-                    writeFile: async (at, content, owner) => {
-                      await check(at);
-                      return held.writeFile(at, content, owner);
+                    writeFile: async (...args) => {
+                      await check(args[0]);
+                      return held.writeFile(...args);
                     },
                   }),
                 follow

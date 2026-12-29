@@ -33,7 +33,7 @@
    Bounds: Makes files made by the other tab, Tries starts of the open, one name. Left out: two
    opens in one kernel, which take turns (onEntry); the other tab removing the file that was
    checked, or the one this open just made, and making another before the open, which any open by
-   name may meet; and writers that take no part in the lock. The create is one step because the
+   name may meet (whether the user may have that file is CheckedFile's); and writers that take no part in the lock. The create is one step because the
    root has an exclusive create, or, on OPFS, which has none, because it takes a lock that
    exclusive creates and whole-file writes of the other kernels take too.
 
@@ -43,16 +43,16 @@
      src/kernel/process.ts WasmProcess.openPlain d3c6fb38
      src/kernel/process.ts WasmProcess.openClaimed 1a4f5e0d
      src/kernel/process.ts WasmProcess.openTarget 1213a778
-     src/kernel/process.ts WasmProcess.openAt e32d5aab
+     src/kernel/process.ts WasmProcess.openAt a9722fca
      src/kernel/process.ts WasmProcess.protectOpen 4e7f09f3
      src/kernel/vfs-file.ts refuseReadonly d603aedd
-     src/kernel/process.ts WasmProcess.openOrCreate 3d95375b
+     src/kernel/process.ts WasmProcess.openOrCreate 25fc1772
      src/kernel/vfs-file.ts VfsNodes.createNew 0dc279c3
      src/kernel/vfs-file.ts VfsNodes.claimed 47af201e
      src/fs/opfs.ts OpfsFs.createExclusive 93a4bfda
      src/fs/opfs.ts OpfsFs.createInParent 965ae89d
      src/fs/opfs.ts OpfsFs.creating ce116925
-     src/fs/opfs.ts OpfsFs.writeFile 98e622ac
+     src/fs/opfs.ts OpfsFs.writeFile 1170c23e
      src/fs/opfs.ts OpfsFs.makingAmongPeers d9cd54ee
      src/fs/opfs.ts OpfsFs.locked 7a0d5309
 *)

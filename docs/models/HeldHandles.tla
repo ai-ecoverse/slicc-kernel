@@ -58,7 +58,7 @@
      src/fs/opfs.ts OpfsFs.heldOnce 906f744f
      src/fs/opfs.ts OpfsFs.heldMove 9b3419d8
      src/fs/opfs.ts OpfsFs.peerPausing 4cf2a85d
-     src/fs/opfs.ts OpfsFs.positionedAt 21e6d2a6
+     src/fs/opfs.ts OpfsFs.positionedAt 6f7ac56a
      src/fs/opfs.ts OpfsFs.pauseHolds bdd4bb54
      src/fs/remote.ts RemoteWatch.holdRelease 0efe1301
      src/fs/remote.ts RemoteWatch.holdAsked ecd62a7c

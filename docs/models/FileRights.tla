@@ -112,9 +112,9 @@
      src/fs/opfs.ts OpfsFs.steady fcef3c25
      src/fs/remote.ts RemoteWatch.ifGone eb89413c
      src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
-     src/fs/opfs.ts OpfsFs.chmod 4f8a53ee
+     src/fs/opfs.ts OpfsFs.chmod dedda8b7
      src/fs/opfs.ts OpfsFs.chmodIdentified 199864b8
-     src/fs/opfs.ts OpfsFs.chown c681695b
+     src/fs/opfs.ts OpfsFs.chown 16025786
 *)
 EXTENDS Naturals
 

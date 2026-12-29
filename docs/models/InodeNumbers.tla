@@ -83,9 +83,9 @@
      src/fs/meta.ts rowsAfterMove 185fb6a4
      src/fs/meta.ts rowsAfterRemove 2f975b92
      src/fs/meta.ts vacatedAt 82835766
-     src/fs/meta.ts IndexedDbMeta.moveTree cbf4fd83
+     src/fs/meta.ts IndexedDbMeta.moveTree 8171659d
      src/fs/meta.ts IndexedDbMeta.removeFile 63a2051d
-     src/fs/meta.ts IndexedDbMeta.removeNow 11834e94
+     src/fs/meta.ts IndexedDbMeta.removeNow 47eb27f1
      src/fs/kept-rights.ts KeptRights.removed 5ed767c2
      src/fs/kept-rights.ts KeptRights.sweepRows 5800a296
      src/fs/handed-rights.ts handOver cd1f0080

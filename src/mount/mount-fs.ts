@@ -30,6 +30,8 @@ import {
   type Perm,
   type PwriteOptions,
   publishForOpen,
+  type Reaching,
+  type RmOptions,
   redirectOf,
   refusesLinks,
   type TruncateOptions,
@@ -66,6 +68,7 @@ export interface MountEntry {
   error?: string;
   leftRenames?: LeftRename[];
   followsLinks?: true;
+  checksByName?: true;
 }
 
 export interface OpenedDriver {
@@ -203,6 +206,7 @@ function maskedMode(attr: DriverAttr, mount: Mount): number {
 
 const MAX_LINKS = 40;
 const STALE_RETRIES = 3;
+const CHECKED_HERE = new Set(['tmpfs', 'fsa']);
 const SETTLE_ROUNDS = 4;
 const DEFAULT_IO = 8 * 1024 * 1024;
 const UNITS: Record<string, number> = { '': 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3, t: 1024 ** 4 };
@@ -871,6 +875,7 @@ export class MountTable {
         state: state === 'ok' && present?.() === false ? 'nomedium' : state,
         ...(error ? { error } : {}),
         ...(caps.nofollow ? {} : { followsLinks: true as const }),
+        ...(CHECKED_HERE.has(type) ? {} : { checksByName: true as const }),
         ...leftIn(target, renamesLeft?.()),
       })
     );
@@ -1610,8 +1615,8 @@ class MountFs implements KernelFs {
       return this.based(
         [real],
         redirects,
-        () => this.base.readFileBuffer(real),
-        ([to], n) => this.readFileBuffer(to as string, undefined, n)
+        () => this.base.readFileBuffer(real, options),
+        ([to], n) => this.readFileBuffer(to as string, options, n)
       );
     }
     for (let attempt = 1; ; attempt++) {
@@ -1663,9 +1668,9 @@ class MountFs implements KernelFs {
     const real = await this.follow(path, 0, true);
     const found = this.at(real);
     if (!found) {
-      const write = () => this.base.writeFile(real, content, owner);
+      const write = () => this.base.writeFile(real, content, owner, options);
       return this.based([real], redirects, write, ([to], n) =>
-        this.writeFile(to as string, content, owner, undefined, n)
+        this.writeFile(to as string, content, owner, options, n)
       );
     }
     const { mount, rel } = found;
@@ -1752,8 +1757,8 @@ class MountFs implements KernelFs {
       return this.based(
         [real],
         redirects,
-        () => pread.call(this.base, real, offset, length),
-        ([to], n) => this.pread(to as string, offset, length, version, undefined, n)
+        () => pread.call(this.base, real, offset, length, undefined, options),
+        ([to], n) => this.pread(to as string, offset, length, version, options, n)
       );
     }
     if (!found) return (await this.base.readFileBuffer(real)).slice(offset, offset + length);
@@ -1931,13 +1936,13 @@ class MountFs implements KernelFs {
     }
   }
 
-  async exists(path: string, redirects = 0): Promise<boolean> {
+  async exists(path: string, options?: Reaching, redirects = 0): Promise<boolean> {
     if (!this.at(path)) {
       return this.based(
         [path],
         redirects,
-        () => this.base.exists(path),
-        ([to], n) => this.exists(to as string, n)
+        () => this.base.exists(path, options),
+        ([to], n) => this.exists(to as string, options, n)
       );
     }
     try {
@@ -2067,7 +2072,7 @@ class MountFs implements KernelFs {
     }
   }
 
-  async lstat(path: string, redirects = 0, exact = false): Promise<FsStat> {
+  async lstat(path: string, options?: Reaching, redirects = 0, exact = false): Promise<FsStat> {
     const found = this.at(path);
     if (!found) {
       return this.based(
@@ -2075,9 +2080,9 @@ class MountFs implements KernelFs {
         redirects,
         () =>
           exact && this.base.linkEntryStat
-            ? this.base.linkEntryStat(path, false)
-            : this.base.lstat(path),
-        ([to], n) => this.lstat(to as string, n, exact)
+            ? this.base.linkEntryStat(path, false, options)
+            : this.base.lstat(path, options),
+        ([to], n) => this.lstat(to as string, options, n, exact)
       );
     }
     const real = normalizePath(path);
@@ -2109,15 +2114,15 @@ class MountFs implements KernelFs {
   async stat(path: string, options?: BoundOptions, redirects = 0, exact = false): Promise<FsStat> {
     if (options?.bound) return this.base.stat(path, options);
     const real = await this.follow(path);
-    if (this.at(real)) return this.lstat(real, redirects, exact);
+    if (this.at(real)) return this.lstat(real, options, redirects, exact);
     return this.based(
       [real],
       redirects,
       () =>
         exact && this.base.linkEntryStat
-          ? this.base.linkEntryStat(real, true)
-          : this.base.stat(real),
-      ([to], n) => this.stat(to as string, undefined, n, exact)
+          ? this.base.linkEntryStat(real, true, options)
+          : this.base.stat(real, options),
+      ([to], n) => this.stat(to as string, options, n, exact)
     );
   }
 
@@ -2134,25 +2139,30 @@ class MountFs implements KernelFs {
     };
   }
 
-  async readdir(path: string, redirects = 0): Promise<string[]> {
+  async readdir(path: string, options?: Reaching, redirects = 0): Promise<string[]> {
     if (!this.at(path)) {
       return this.based(
         [path],
         redirects,
-        async () => (await this.base.readdir(path)).filter(namesItself),
-        ([to], n) => this.readdir(to as string, n)
+        async () => (await this.base.readdir(path, options)).filter(namesItself),
+        ([to], n) => this.readdir(to as string, options, n)
       );
     }
     return (await this.entries(path)).list.map((e) => e.name);
   }
 
-  async readdirStat(path: string, redirects = 0): Promise<Array<[string, FsStat | null]>> {
+  async readdirStat(
+    path: string,
+    options?: Reaching,
+    redirects = 0
+  ): Promise<Array<[string, FsStat | null]>> {
     if (!this.at(path)) {
       return this.based(
         [path],
         redirects,
-        async () => (await this.base.readdirStat(path)).filter(([name]) => namesItself(name)),
-        ([to], n) => this.readdirStat(to as string, n)
+        async () =>
+          (await this.base.readdirStat(path, options)).filter(([name]) => namesItself(name)),
+        ([to], n) => this.readdirStat(to as string, options, n)
       );
     }
     const { real, mount, list } = await this.entries(path);
@@ -2302,20 +2312,12 @@ class MountFs implements KernelFs {
     }
   }
 
-  async rm(
-    path: string,
-    options: { recursive?: boolean; force?: boolean; file?: boolean } = {},
-    redirects = 0
-  ): Promise<void> {
+  async rm(path: string, options: RmOptions = {}, redirects = 0): Promise<void> {
     const at = options.recursive || this.table.attaching.size ? await this.named(path) : path;
     return this.removeEntry(at, options, redirects);
   }
 
-  private async removeEntry(
-    path: string,
-    options: { recursive?: boolean; force?: boolean; file?: boolean },
-    redirects = 0
-  ): Promise<void> {
+  private async removeEntry(path: string, options: RmOptions, redirects = 0): Promise<void> {
     this.checkAttaching(path, options);
     const found = this.at(path);
     if (options.recursive && this.table.under(path) && found?.rel !== '/')
@@ -2387,7 +2389,7 @@ class MountFs implements KernelFs {
     return this.base.mayMatchDirectory?.(paths, matches) ?? true;
   }
 
-  async rename(from: string, to: string, redirects = 0): Promise<void> {
+  async rename(from: string, to: string, options?: Reaching, redirects = 0): Promise<void> {
     const operand = (path: string, original: string) =>
       original.endsWith('/') && !path.endsWith('/') ? path + '/' : path;
     const source = (path: string) => operand(path, from);
@@ -2404,13 +2406,13 @@ class MountFs implements KernelFs {
       return this.based(
         [from, to],
         redirects,
-        () => this.base.rename(from, to),
-        ([f, t], n) => this.rename(source(f as string), t as string, n)
+        () => this.base.rename(from, to, options),
+        ([f, t], n) => this.rename(source(f as string), t as string, options, n)
       );
     }
     if (!a || !b) {
       const [f, t] = await this.across(from, to, redirects);
-      return this.rename(source(f), t, redirects + 1);
+      return this.rename(source(f), t, options, redirects + 1);
     }
     if (a.mount !== b.mount) throw errnoError('EXDEV', `${from} -> ${to}`);
     this.writable(a.mount, normalizePath(to));
@@ -2430,8 +2432,8 @@ class MountFs implements KernelFs {
     return !this.at(path) && (this.base.refreshParentMiss?.(path) ?? false);
   }
 
-  async linkEntryStat(path: string, follow: boolean): Promise<FsStat> {
-    return follow ? this.stat(path, undefined, 0, true) : this.lstat(path, 0, true);
+  async linkEntryStat(path: string, follow: boolean, options?: Reaching): Promise<FsStat> {
+    return follow ? this.stat(path, options, 0, true) : this.lstat(path, options, 0, true);
   }
 
   links(path: string): boolean {
@@ -2566,14 +2568,14 @@ class MountFs implements KernelFs {
     return out;
   }
 
-  async readlink(path: string, redirects = 0): Promise<string> {
+  async readlink(path: string, options?: Reaching, redirects = 0): Promise<string> {
     const found = this.at(path);
     if (!found) {
       return this.based(
         [path],
         redirects,
-        () => this.base.readlink(path),
-        ([to], n) => this.readlink(to as string, n)
+        () => this.base.readlink(path, options),
+        ([to], n) => this.readlink(to as string, options, n)
       );
     }
     return (await this.ask(found.mount, { op: 'readlink', path: found.rel })) as string;
@@ -2657,15 +2659,21 @@ class MountFs implements KernelFs {
     }
   }
 
-  async chmod(path: string, mode: number, exact = false, redirects = 0): Promise<void> {
+  async chmod(
+    path: string,
+    mode: number,
+    exact = false,
+    options?: Reaching,
+    redirects = 0
+  ): Promise<void> {
     const real = await this.follow(path);
     const found = this.at(real);
     if (!found) {
       return this.based(
         [real],
         redirects,
-        () => this.base.chmod(real, mode),
-        ([to], n) => this.chmod(to as string, mode, exact, n)
+        () => this.base.chmod(real, mode, exact, options),
+        ([to], n) => this.chmod(to as string, mode, exact, options, n)
       );
     }
     this.writable(found.mount, real);
@@ -2673,24 +2681,36 @@ class MountFs implements KernelFs {
     await this.setPermissions(found, real, { mode }, exact ? 'create' : 'chmod');
   }
 
-  async utimes(path: string, atime: Date, mtime: Date, redirects = 0): Promise<void> {
+  async utimes(
+    path: string,
+    atime: Date,
+    mtime: Date,
+    options?: Reaching,
+    redirects = 0
+  ): Promise<void> {
     const real = await this.follow(path);
     const found = this.at(real);
     if (!found) {
-      const set = () => this.base.utimes(real, atime, mtime);
+      const set = () => this.base.utimes(real, atime, mtime, options);
       return this.based([real], redirects, set, ([to], n) =>
-        this.utimes(to as string, atime, mtime, n)
+        this.utimes(to as string, atime, mtime, options, n)
       );
     }
     await this.setTimes(found, real, atime, mtime);
   }
 
-  async lutimes(path: string, atime: Date, mtime: Date, redirects = 0): Promise<void> {
+  async lutimes(
+    path: string,
+    atime: Date,
+    mtime: Date,
+    options?: Reaching,
+    redirects = 0
+  ): Promise<void> {
     const found = this.at(path);
     if (!found) {
-      const set = () => lutimesOf(this.base, path, atime, mtime);
+      const set = () => lutimesOf(this.base, path, atime, mtime, options);
       return this.based([path], redirects, set, ([to], n) =>
-        this.lutimes(to as string, atime, mtime, n)
+        this.lutimes(to as string, atime, mtime, options, n)
       );
     }
     const real = normalizePath(path);
