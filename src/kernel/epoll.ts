@@ -4,10 +4,10 @@ import {
   type FdTable,
   KernelError,
   type KernelFile,
-  kernelFdKind,
   OpenFile,
   type PollState,
   pollFile,
+  unpolled,
 } from './fd-table.ts';
 import { timerAfter, timerAt } from './timer.ts';
 
@@ -25,7 +25,6 @@ export const EPOLL = {
 const ALWAYS = EPOLL.ERR | EPOLL.HUP;
 const ASKED = EPOLL.IN | EPOLL.OUT | EPOLL.RDHUP;
 const RETRY_MS = 50;
-const UNPOLLABLE: ReadonlySet<string> = new Set(['file', 'held', 'device']);
 
 export type EpollOp = 'add' | 'mod' | 'del' | 'set';
 
@@ -120,7 +119,7 @@ export class EpollFile implements KernelFile {
     const current = known?.open === open ? known : undefined;
     if (how === 'add' || (how === 'set' && !current)) {
       if (current) throw new KernelError('EEXIST');
-      if (UNPOLLABLE.has(kernelFdKind(open.file))) throw new KernelError('EPERM');
+      if (unpolled(open.file)) throw new KernelError('EPERM');
       if (open.file instanceof EpollFile && open.file.reaches(this)) throw new KernelError('ELOOP');
       if (known) this.drop(known);
       this.register(fd, open, events, data);
