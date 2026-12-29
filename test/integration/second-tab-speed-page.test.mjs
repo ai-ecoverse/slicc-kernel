@@ -123,22 +123,26 @@ test('how fast a second tab leaves searches, git and program starts', {
     const made = await page.evaluate(
       async (name, list, modules, count) => {
         const kernel = window[name];
+        const { fs } = await window[`attach-${name}`](await kernel.connect({}));
+        const folders = [...list.map(([, path]) => path), '/node_modules/modules/x'];
+        for (const at of new Set(folders.map((path) => path.slice(0, path.lastIndexOf('/')))))
+          await fs.mkdir(at, { recursive: true });
         for (let i = 0; i < list.length; i += 16)
           await Promise.all(
             list.slice(i, i + 16).map(async ([from, path]) => {
               const r = await fetch(from);
               if (!r.ok) return;
-              await kernel.writeFile(path, new Uint8Array(await r.arrayBuffer()));
+              await fs.writeFile(path, new Uint8Array(await r.arrayBuffer()));
             })
           );
-        await kernel.writeFile(
+        await fs.writeFile(
           '/node_modules/modules/package.json',
           JSON.stringify({
             name: 'modules',
             slicc: { commands: { modules: { abi: 'js', module: 'main.mjs' } } },
           })
         );
-        await kernel.writeFile('/node_modules/modules/main.mjs', modules);
+        await fs.writeFile('/node_modules/modules/main.mjs', modules);
         await kernel.users.add({ name: 'cone' });
         const setup = `mkdir -p /srv/work/many && cd /srv/work/many && for i in $(seq ${count}); do echo "export const v$i = 'needle $i'; // some text that a small module could have" > f$i.js; done
           mkdir -p /srv/work/app/m && cd /srv/work/app && for i in $(seq 600); do echo "exports.v = $i; exports.name = 'module $i';" > m/f$i.js; done
