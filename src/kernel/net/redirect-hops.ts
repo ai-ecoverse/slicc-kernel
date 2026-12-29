@@ -1,12 +1,12 @@
 import type { SealedCaller } from '../sealed.ts';
-import { unfollowed } from './remote-transport.ts';
-import type {
-  HeaderList,
-  NetworkCaller,
-  RealmRedirectHop,
-  RealmTransport,
-  RealmTransportRequest,
-  RealmTransportResponse,
+import {
+  type HeaderList,
+  type NetworkCaller,
+  type RealmRedirectHop,
+  type RealmTransport,
+  type RealmTransportRequest,
+  type RealmTransportResponse,
+  unfollowed,
 } from './transport.ts';
 
 export const HELD_MS = 30_000;

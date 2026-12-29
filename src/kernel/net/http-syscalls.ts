@@ -7,9 +7,13 @@ import { PlaceholderRefused } from './placeholder-floor.ts';
 import {
   FORBIDDEN_HEADER,
   type HeaderList,
+  handsRedirects,
+  type RealmRedirectPolicy,
   type RealmTransport,
   type RealmTransportRequest,
   type RealmTransportResponse,
+  takesRedirect,
+  unfollowed,
 } from './transport.ts';
 import { WS_OPS, WsHandles, type WsSyscall } from './ws-syscalls.ts';
 
@@ -19,6 +23,7 @@ export interface HttpRequestBody {
   headers: HeaderList;
   body?: Uint8Array;
   stream?: boolean;
+  redirect?: RealmRedirectPolicy;
 }
 
 export type HttpSyscall =
@@ -50,6 +55,7 @@ export interface HttpHead {
   statusText: string;
   url: string;
   redirected?: boolean;
+  opaqueRedirect?: true;
   headers: HeaderList;
 }
 
@@ -233,7 +239,32 @@ export class HttpHandles {
     return caller;
   }
 
-  private async outside(request: RealmTransportRequest): Promise<RealmTransportResponse> {
+  private async outside(
+    asked: RealmTransportRequest,
+    redirect: RealmRedirectPolicy = 'follow'
+  ): Promise<RealmTransportResponse> {
+    const { traits } = this.transport;
+    if (!takesRedirect(traits, redirect)) {
+      throw Object.assign(new Error(`this transport can't take redirect: ${redirect}`), {
+        code: 'ENOTSUP',
+        status: 502,
+        detail: 'transport',
+      });
+    }
+    const asks = traits.redirectPolicy === true && !handsRedirects(traits);
+    if (!unfollowed(redirect) || !(asks || handsRedirects(traits))) return this.send(asked);
+    const response = await this.send(asks ? { ...asked, redirect } : asked);
+    if (response.redirected || response.redirects?.length) {
+      await response.cancel().catch(() => undefined);
+      throw Object.assign(
+        new Error(`this transport followed a redirect despite redirect: ${redirect}`),
+        { code: 'EPROTO', status: 502, detail: 'transport' }
+      );
+    }
+    return response;
+  }
+
+  private async send(request: RealmTransportRequest): Promise<RealmTransportResponse> {
     const stamp = await this.known(this.stamp);
     const caller = await this.known(this.identify);
     return this.transport.fetch(request, this.owner, stamp, ...(caller ? [caller] : []));
@@ -252,14 +283,16 @@ export class HttpHandles {
       };
       const response =
         port === undefined
-          ? await this.outside(request)
+          ? await this.outside(request, req.redirect)
           : await (this.local as KernelLoopback).fetch(request, port);
       entry.body = response.body[Symbol.asyncIterator]();
       entry.cancel = () => response.cancel();
       if (!this.open.has(handle)) await entry.cancel().catch(() => undefined);
       const shown = response.url && response.url !== target ? response.url : req.url;
       const head = this.headOf(handle, shown, response);
-      return response.redirected ? { ...head, json: { ...head.json, redirected: true } } : head;
+      if (response.redirected) head.json.redirected = true;
+      if (response.opaqueRedirect) head.json.opaqueRedirect = true;
+      return head;
     } catch (e) {
       entry.upload?.cancel();
       if (port !== undefined) return { ok: false, errno: codeOf(e), message: message(e) };
